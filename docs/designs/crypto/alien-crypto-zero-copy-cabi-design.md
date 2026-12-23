@@ -33,34 +33,34 @@ The unverified claim from the earlier session is **confirmed as real, large, and
 
 - **Zero pre-built C-ABI crypto wrappers exist in `lib/crypto*.aln`.** A repository-wide `git grep "export-c" lib/` confirms that no module in `lib/crypto*.aln` defines `(export-c ...)` entry points. The only crypto-adjacent C-ABI exports are application-specific AlienDB Mobile frame sealing exports in `lib/db_mobile/profile_seal*.aln` (`adm_seal_*`) and a test fixture in `tests/crypto/secret_slot_mt_lib_test.aln`.
 - A C caller embedding Alien crypto via `--lib` must author a custom `.aln` facade exporting wrappers around the compiler builtins:
-  - `bytes-aes128-gcm-seal`, `bytes-aes128-gcm-open`, `bytes-aes256-gcm-seal`, `bytes-aes256-gcm-open` (`src/xa_air_rt_w1_data_aead.aln:860-874`)
-  - `bytes-chacha20-poly1305-seal`, `bytes-chacha20-poly1305-open` (`src/xa_air_rt_w1_data_aead.aln:925-985`)
-  - `sha256`, `hmac-sha256` (`src/xa_air_rt_w1_data_str.aln:1126,1353`)
-  - `bytes-hmac-sha256-init`, `bytes-hmac-sha256-mac` (`src/xa_air_rt_w1_data_hmac.aln:126,253`)
-  - `secret-slot-from-ffi`, `secret-slot-aead-seal`, `secret-slot-aead-open`, `secret-slot-aead-seal-into`, `secret-slot-aead-open-into` (`src/xa_air_rt_w1_data_siv.aln:476,839-960`)
+  - `bytes-aes128-gcm-seal`, `bytes-aes128-gcm-open`, `bytes-aes256-gcm-seal`, `bytes-aes256-gcm-open` (`src/air/rt/xa_air_rt_w1_data_aead.aln:860-874`)
+  - `bytes-chacha20-poly1305-seal`, `bytes-chacha20-poly1305-open` (`src/air/rt/xa_air_rt_w1_data_aead.aln:925-985`)
+  - `sha256`, `hmac-sha256` (`src/air/rt/xa_air_rt_w1_data_str.aln:1126,1353`)
+  - `bytes-hmac-sha256-init`, `bytes-hmac-sha256-mac` (`src/air/rt/xa_air_rt_w1_data_hmac.aln:126,253`)
+  - `secret-slot-from-ffi`, `secret-slot-aead-seal`, `secret-slot-aead-open`, `secret-slot-aead-seal-into`, `secret-slot-aead-open-into` (`src/air/rt/xa_air_rt_w1_data_siv.aln:476,839-960`)
 
 ### 1.2 How Borrowed Buffers Cross the C-ABI Boundary Today
 
 - **`c-bytes` (read-only input slice, `(const uint8_t *p, size_t n)` -> Alien `str`):**
-  - Marshaled by `rt_ffi_cbytes_to_val` (`src/xa_air_rt_pal_ffi.aln:152-164`).
+  - Marshaled by `rt_ffi_cbytes_to_val` (`src/air/rt/xa_air_rt_pal_ffi.aln:152-164`).
   - **Not zero-copy:** Validates `0 <= n <= 1 GiB`, checks `p != 0` and pointer wraparound, then calls `rt_str_alloc(n)` on the 4 MiB GC nursery and copies all `n` bytes via `memcpy` (lowered to `rep movsq` for `>= 64 B` in `crypto_gs.o`).
   - For a one-shot AEAD call taking `key`, `nonce`, `aad`, and `pt`/`ct` as `c-bytes`, this performs **4 GC nursery allocations and 4 copies on entry**, and places raw secret key bytes onto the moving GC heap.
 - **`c-mut-bytes` (commit `2a85301f9`, mutable output slice, `(uint8_t *p, size_t n)` -> Alien `mut-bytes`, heap tag 5, subtag 96):**
-  - Marshaled by `rt_ffi_cmutbytes_to_val` (`src/xa_air_rt_pal.aln:2384-2437`).
+  - Marshaled by `rt_ffi_cmutbytes_to_val` (`src/air/rt/xa_air_rt_pal.aln:2384-2437`).
   - Avoids copying the output buffer *on entry*, instead allocating a 32-byte GC nursery descriptor, executing an atomic `lock xadd` on global `rt_mut_bytes_gen`, registering a 48-byte LIFO revocation slot at `TC+74240..77311` (revoked automatically by `rt_ffi_cleanup_free_node` on normal exit or trap unwind), and setting sticky bit 2 on `rt_ext_bytes_state`.
   - **Gap for crypto:** Only the media/generic `mut-bytes-*` builtins (`mut-bytes-copy-from!`, `mut-bytes-swizzle4!`, `mut-bytes-color-conv!`, `mut-bytes-yuv420-to-rgba!`, `mut-bytes-png-unfilter-row!`) resolve subtag 96 via `rt_mut_bytes_resolve` / `rt_mut_bytes_src_resolve`. **Zero crypto builtins accept `mut-bytes`, `ext-bytes`, or raw `c-ptr`.**
   - Every `bytes-aes*-gcm-*`, `bytes-chacha20-poly1305-*`, `sha256`, and `hmac-sha256` builtin requires tag 2 (`str`) on every input and unconditionally allocates a fresh GC `str` for its output (`plen + 16` or `32` bytes). `secret-slot-aead-{seal,open}-into` requires tag 5 / subtag 248 (`u8-vec`) for `src`/`dst` and tag 2 (`str`) for `nonce`/`aad`.
   - Consequently, even with commit `2a85301f9`, an AEAD `export-c` wrapper must copy all inputs from C to GC `str`, let the builtin allocate a fresh GC `str` output, and then copy that output from GC `str` to C via `mut-bytes-copy-from!` (or `ffi-write-bytes` with `c-ptr`). That is **2 full payload copies + 3 small copies + 5 to 6 GC nursery allocations per call**, sweeping cold L2/L3 cache lines across the 4 MiB nursery and triggering periodic minor GC collections (every ~124 calls at 16 KiB).
 - **`c-ptr` + `ffi-read-str` / `ffi-write-bytes`:**
   - Eliminates the `c-mut-bytes` 32 B descriptor, `lock xadd`, and LIFO cleanup unwind on the output side (saving ~20 to 168 ns/op in our measurements), but still pays the exact same 2 full payload copies, 5 GC allocations, and general `--lib` trampoline.
-- **Why TC-free leaf C-ABI (`src/xa_be_x64_leaf.aln`, `src/xa_be_leaf_frame.aln`, `src/xa_be_leaf_a64.aln`) does not fire today:**
-  - Unified TC-free leaf C-ABI rejects `c-bytes`, `c-mut-bytes`, and any `call.rt` into the crypto runtime. Even the `c-str` TC-free leaf path (`src/xa_ffi_abi.aln:1934`) only whitelists 7 read-only string scanners (`rt_lib_cstr_*`).
+- **Why TC-free leaf C-ABI (`src/be/x64/xa_be_x64_leaf.aln`, `src/be/xa_be_leaf_frame.aln`, `src/be/xa_be_leaf_a64.aln`) does not fire today:**
+  - Unified TC-free leaf C-ABI rejects `c-bytes`, `c-mut-bytes`, and any `call.rt` into the crypto runtime. Even the `c-str` TC-free leaf path (`src/comp/xa_ffi_abi.aln:1934`) only whitelists 7 read-only string scanners (`rt_lib_cstr_*`).
   - Therefore every crypto `export-c` today pays the full general `--lib` trampoline (`rt_lib_enter`, `pthread_getspecific`, `rdgsbase`/`wrgsbase` under `--lib-tc=gs`, counted GC frame setup, and 4-slot TC save/restore).
 - **Pre-existing AArch64 `--lib` hardware-dispatch bug discovered during inspection:**
   - On `aarch64-linux`, `aarch64-linux-android`, and `aarch64-apple-{darwin,ios,ios-sim}` `--lib` builds, `_start` never runs so `rt_cli_envp == 0`.
-  - `rt_aead_hw_probe` (`src/xa_comp_aead_a64.aln:1070-1078`) returns `1` (portable software fallback!) immediately when `rt_cli_envp == 0`, silently disabling AESE/AESMC/PMULL AES-GCM and NEON ChaCha20-Poly1305 in **every** AArch64 `--lib` binary.
-  - Likewise, `a64_detect_cpu_features` is skipped when `lib-p` is true (`src/xa_comp_mod_obj.aln:1508`) and `rt_pal_init_fsgsbase` is `(portable (ret))` on AArch64 (`src/xa_air_rt_pal.aln:234`), leaving `rt_has_sha_ni == 0` (scalar SHA-256 fallback) on `aarch64-linux --lib` and `aarch64-linux-android --lib` (Apple arm64 statically initializes `rt_has_sha_ni = 1`).
-  - Furthermore, all hand-emitted AArch64 AEAD leaves in `src/xa_comp_aead_a64.aln` end with `str xzr, [x28, #224]` (clearing `TC.mv-marker`), whereas `rt_sha256_blocks_shani` (`src/xa_be_a64_prog_a.aln:2728-2765`) does not touch `x28`. Any TC-free AArch64 entry point calling those AEAD leaves would dereference the C caller's uninitialized `x28` unless those spurious `str-x 31 28 224` instructions are removed.
+  - `rt_aead_hw_probe` (`src/comp/xa_comp_aead_a64.aln:1070-1078`) returns `1` (portable software fallback!) immediately when `rt_cli_envp == 0`, silently disabling AESE/AESMC/PMULL AES-GCM and NEON ChaCha20-Poly1305 in **every** AArch64 `--lib` binary.
+  - Likewise, `a64_detect_cpu_features` is skipped when `lib-p` is true (`src/xa_comp_mod_obj.aln:1508`) and `rt_pal_init_fsgsbase` is `(portable (ret))` on AArch64 (`src/air/rt/xa_air_rt_pal.aln:234`), leaving `rt_has_sha_ni == 0` (scalar SHA-256 fallback) on `aarch64-linux --lib` and `aarch64-linux-android --lib` (Apple arm64 statically initializes `rt_has_sha_ni = 1`).
+  - Furthermore, all hand-emitted AArch64 AEAD leaves in `src/comp/xa_comp_aead_a64.aln` end with `str xzr, [x28, #224]` (clearing `TC.mv-marker`), whereas `rt_sha256_blocks_shani` (`src/be/a64/xa_be_a64_prog_a.aln:2728-2765`) does not touch `x28`. Any TC-free AArch64 entry point calling those AEAD leaves would dereference the C caller's uninitialized `x28` unless those spurious `str-x 31 28 224` instructions are removed.
 
 ---
 
@@ -334,10 +334,10 @@ Every validation runs on **public** pointers and lengths before any cryptographi
     - HMAC-SHA256 `out[0..32)` vs `key[0..key_len)`: must be disjoint (reject overlap -> `-1`).
   - Read-only inputs may alias each other freely.
 - **In-place safety verification across every shipped kernel:**
-  - Verified line-by-line in `src/xa_comp_aead_x64.aln`, `src/xa_comp_aead_simd_x64.aln`, `src/xa_comp_aead_a64.aln`, `src/xa_air_rt_w1_data_aead.aln`, and `src/xa_air_rt_w1_data_str.aln`: every x86-64 AES-GCM path (16-block ZMM `zaes-ctr`, 11/8/4-block ZMM tails `ztail11`/`ztail`, 8-block YMM VAES, 4-block AES-NI, 1-block, and byte tail), AArch64 AESE/PMULL AES-GCM, x86-64 AVX-512/AVX2 and AArch64 NEON ChaCha20-Poly1305, portable SW AES-GCM and ChaCha20-Poly1305, and SHA-256 / HMAC-SHA256 are 100% safe when `dst == src`.
+  - Verified line-by-line in `src/xa_comp_aead_x64.aln`, `src/comp/xa_comp_aead_simd_x64.aln`, `src/comp/xa_comp_aead_a64.aln`, `src/air/rt/xa_air_rt_w1_data_aead.aln`, and `src/air/rt/xa_air_rt_w1_data_str.aln`: every x86-64 AES-GCM path (16-block ZMM `zaes-ctr`, 11/8/4-block ZMM tails `ztail11`/`ztail`, 8-block YMM VAES, 4-block AES-NI, 1-block, and byte tail), AArch64 AESE/PMULL AES-GCM, x86-64 AVX-512/AVX2 and AArch64 NEON ChaCha20-Poly1305, portable SW AES-GCM and ChaCha20-Poly1305, and SHA-256 / HMAC-SHA256 are 100% safe when `dst == src`.
 - **Constant-time tag compare:**
   - Hardware leaves compare both 64-bit tag words via `pxor` + `or` (`rt_aead_aes*_gcm_hw`, `rt_aead_chacha20_*`) or `eor` + `orr` (AArch64) with at most 1 verdict branch (`--ct-leaf` audited).
-  - Portable SW fallback `rt_w1d_aead_tag_eq` (`src/xa_air_rt_w1_data_aead.aln:736`): replace `(if (== d 0) 1 0)` with branchless `(select (== d 0) 1 0)` so `-O1` never lowers `tag_eq` to a secret conditional branch.
+  - Portable SW fallback `rt_w1d_aead_tag_eq` (`src/air/rt/xa_air_rt_w1_data_aead.aln:736`): replace `(if (== d 0) 1 0)` with branchless `(select (== d 0) 1 0)` so `-O1` never lowers `tag_eq` to a secret conditional branch.
 - **Mandatory output zeroing on authentication failure:**
   - AArch64 AES-GCM open, all ChaCha20-Poly1305 open paths (x86-64 AVX-512/AVX2, AArch64 NEON, SW), and SW AES-GCM open are two-pass (they verify before decrypting and return `0` leaving `dst` untouched).
   - On `rc != 1`, both `rt_zc_aes_gcm_open_ctx` and `rt_zc_chacha_open_ctx` unconditionally wipe `dst[0..src_len)` (when `src_len > 0`) via `rt_zc_zero_bytes(dst, src_len)` (8-byte `store-rel i64` + tail `store-rel i8` + `fence`, immune to dead-store elimination) and return `-2`. This adds zero cost to the happy path while guaranteeing a uniform zero-output-on-failure contract on every target and CPU fallback.
@@ -347,25 +347,25 @@ Every validation runs on **public** pointers and lengths before any cryptographi
 #### Runtime Changes (Portable Alien-S v2 + AArch64 HW Probe & Leaves)
 
 1. **Mark raw crypto kernels `(attrs noguard no-tc)`** (eliminating the `movq $0, %gs:0xe0` / `[r15+0xe0]` / `str xzr, [x28, #224]` `TC.mv-marker` epilogue write that `objdump -d` revealed on every non-`no-tc` routine):
-   - `src/xa_air_rt_w1_data_aead.aln`: `rt_w1d_aead_hw_flags` (upgrade to `load-acq`/`store-rel` for lock-free thread-safe lazy init), `rt_w1d_aead_tag_eq` (use branchless `select`), `rt_w1d_aead_zero_buf`, `rt_w1d_aes_gcm_dispatch`, `rt_w1d_aes_gcm_sw*`, `rt_w1d_aes_*`, `rt_w1d_ghash_*`, `rt_w1d_gcm_tag_sw`, `rt_w1d_cc_aead_hw`, `rt_w1d_cc_ctx_init`, `rt_w1d_chacha20_*_sw`, `rt_w1d_poly1305_*`.
-   - `src/xa_air_rt_w1_data_str.aln` & `src/xa_air_rt_w1_data.aln`: `rt_sha256_raw`, `rt_hmac_sha256_raw`, `rt_w1d_sha256_blocks_scalar`, plus a `no-tc` lock-free lazy probe `rt_w1d_sha256_hw_flag()` (`0=unprobed`, `1=scalar`, `2=HW SHA-NI/ARMv8-SHA2`, `load-acq`/`store-rel`) so SHA-256/HMAC-SHA256 dispatch to hardware even before `alien_lib_init()`.
-2. **Add `src/xa_air_rt_w1_data_zc_crypto.aln` (new Stage-0 runtime shard, `<= 450 LOC`, every routine `<= 100 LOC`, wired into `Makefile` `COMPILER_MODULES` and all 5 synced module lists checked by Phase 0):**
+   - `src/air/rt/xa_air_rt_w1_data_aead.aln`: `rt_w1d_aead_hw_flags` (upgrade to `load-acq`/`store-rel` for lock-free thread-safe lazy init), `rt_w1d_aead_tag_eq` (use branchless `select`), `rt_w1d_aead_zero_buf`, `rt_w1d_aes_gcm_dispatch`, `rt_w1d_aes_gcm_sw*`, `rt_w1d_aes_*`, `rt_w1d_ghash_*`, `rt_w1d_gcm_tag_sw`, `rt_w1d_cc_aead_hw`, `rt_w1d_cc_ctx_init`, `rt_w1d_chacha20_*_sw`, `rt_w1d_poly1305_*`.
+   - `src/air/rt/xa_air_rt_w1_data_str.aln` & `src/air/rt/xa_air_rt_w1_data.aln`: `rt_sha256_raw`, `rt_hmac_sha256_raw`, `rt_w1d_sha256_blocks_scalar`, plus a `no-tc` lock-free lazy probe `rt_w1d_sha256_hw_flag()` (`0=unprobed`, `1=scalar`, `2=HW SHA-NI/ARMv8-SHA2`, `load-acq`/`store-rel`) so SHA-256/HMAC-SHA256 dispatch to hardware even before `alien_lib_init()`.
+2. **Add `src/air/rt/xa_air_rt_w1_data_zc_crypto.aln` (new Stage-0 runtime shard, `<= 450 LOC`, every routine `<= 100 LOC`, wired into `Makefile` `COMPILER_MODULES` and all 5 synced module lists checked by Phase 0):**
    - `no-tc` helpers: `rt_zc_span_bad`, `rt_zc_overlaps`, `rt_zc_zero_bytes`, `rt_zc_aead_check_seal`, `rt_zc_aead_check_open`.
    - `no-tc` single-pointer (`args ptr`, 12 x `i64` = `96 B`) AEAD kernels (avoiding Alien's `TC[512..]` extra-argument convention completely!): `rt_zc_aes128_gcm_seal_ctx`, `rt_zc_aes128_gcm_open_ctx`, `rt_zc_aes256_gcm_seal_ctx`, `rt_zc_aes256_gcm_open_ctx`, `rt_zc_chacha20_poly1305_seal_ctx`, `rt_zc_chacha20_poly1305_open_ctx`.
    - `no-tc` direct register-arg hash kernels: `rt_zc_sha256_raw(mp, mlen, op, ocap)` (4 regs) and `rt_zc_hmac_sha256_raw(kp, klen, mp, mlen, op, ocap)` (6 regs).
    - Boxed `!ffi` fallback wrappers `rt_ffi_zc_*` (checking `sandbox == 2 -> -3`, unboxing `val` ptr/len via `rt_ffi_val_to_u64`/`rt_ffi_val_to_i64` with Wasm32 linear-memory bounds check on `wasm32`, packing `args[12]` on stack, and calling `rt_zc_*`).
-   - Update `src/xa_air_rt_link.aln` reachability graph and `xa-rt-aead-needed-p` (`src/xa_comp_aead_{x64,simd_x64,a64}.aln`) so zero crypto code is linked when unused (`HELLO_WORLD_CRYPTO_SYMS=0` preserved).
-   - Regenerate x86-64 templates via `make templates` (`src/xa_air_rt_x64_tmpl_{data,pal}.aln`).
+   - Update `src/air/rt/xa_air_rt_link.aln` reachability graph and `xa-rt-aead-needed-p` (`src/xa_comp_aead_{x64,simd_x64,a64}.aln`) so zero crypto code is linked when unused (`HELLO_WORLD_CRYPTO_SYMS=0` preserved).
+   - Regenerate x86-64 templates via `make templates` (`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_{data,pal}.aln`).
 3. **Fix AArch64 `--lib` hardware dispatch & `no-tc` compliance (closes Findings A64-1 and A64-2):**
-   - `src/xa_comp_aead_a64.aln`: remove the spurious `(cons (list 'str-x 31 28 224))` epilogue write from raw `i64`-returning leaves (`rt_aead_aes128_gcm_hw`, `rt_aead_aes256_gcm_hw`, `rt_aead_chacha20_avx2`, `rt_aead_hw_probe`), making every AArch64 crypto leaf truly `no-tc` (zero `x28`, zero `x18`, zero `TPIDR_EL0`).
-   - `src/xa_air_rt_pal.aln` + `src/xa_air_rt_w1_data_aead.aln`: in `--lib`/`--out-obj` builds (`rt_cli_envp == 0`), probe `getauxval(AT_HWCAP=16)` + `getenv("ALIEN_NO_HW_AEAD")` / `getenv("ALIEN_NO_SHA_NI")` on `aarch64-linux` / `aarch64-linux-android` (bits 1=ASIMD, 3=AES, 4=PMULL, 6=SHA2), and honor Apple arm64's mandatory AES+PMULL+NEON+SHA2 baseline + `getenv` overrides on `aarch64-apple-{darwin,ios,ios-sim}`. Static zero-libc `aarch64-linux --out-elf` keeps its existing `rt_cli_envp` `auxv` walk with zero libc imports. Also honor `getenv("ALIEN_NO_HW_AEAD")` in x86-64 `--lib` builds.
+   - `src/comp/xa_comp_aead_a64.aln`: remove the spurious `(cons (list 'str-x 31 28 224))` epilogue write from raw `i64`-returning leaves (`rt_aead_aes128_gcm_hw`, `rt_aead_aes256_gcm_hw`, `rt_aead_chacha20_avx2`, `rt_aead_hw_probe`), making every AArch64 crypto leaf truly `no-tc` (zero `x28`, zero `x18`, zero `TPIDR_EL0`).
+   - `src/air/rt/xa_air_rt_pal.aln` + `src/air/rt/xa_air_rt_w1_data_aead.aln`: in `--lib`/`--out-obj` builds (`rt_cli_envp == 0`), probe `getauxval(AT_HWCAP=16)` + `getenv("ALIEN_NO_HW_AEAD")` / `getenv("ALIEN_NO_SHA_NI")` on `aarch64-linux` / `aarch64-linux-android` (bits 1=ASIMD, 3=AES, 4=PMULL, 6=SHA2), and honor Apple arm64's mandatory AES+PMULL+NEON+SHA2 baseline + `getenv` overrides on `aarch64-apple-{darwin,ios,ios-sim}`. Static zero-libc `aarch64-linux --out-elf` keeps its existing `rt_cli_envp` `auxv` walk with zero libc imports. Also honor `getenv("ALIEN_NO_HW_AEAD")` in x86-64 `--lib` builds.
 
 #### Compiler Changes (Builtins & Direct TC-Free C-ABI Leaf Shims)
 
-1. **Builtin & Type/Cap Registration (`src/xa_air_lower.aln`, `src/xa_comp_word.aln`, `src/xa_comp_types.aln`, `src/xa_comp_caps.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64_abi.aln`, `src/xa_be_wasm*.aln`, `tools/ir_verify/xa_irv_{air,core,mir_policy,a64_csp*}.aln`):**
+1. **Builtin & Type/Cap Registration (`src/air/xa_air_lower.aln`, `src/comp/xa_comp_word.aln`, `src/comp/xa_comp_types.aln`, `src/comp/xa_comp_caps.aln`, `src/be/x64/xa_be_x64.aln`, `src/be/a64/xa_be_a64_abi.aln`, `src/xa_be_wasm*.aln`, `tools/ir_verify/xa_irv_{air,core,mir_policy,a64_csp*}.aln`):**
    - Register the 8 `!ffi` builtins (`ffi-aes128-gcm-seal`, `ffi-aes128-gcm-open`, `ffi-aes256-gcm-seal`, `ffi-aes256-gcm-open`, `ffi-chacha20-poly1305-seal`, `ffi-chacha20-poly1305-open`, `ffi-sha256`, `ffi-hmac-sha256`) with signature `(int ...) -> i64 !ffi`, adding `xa-word-rt-arity12-p` for the 6 12-arg AEAD fallback wrappers.
    - Because all 8 are `!ffi`, `--caps none` and Tier-1 sandboxes continue to reject foreign pointer access fail-closed.
-2. **Direct TC-Free C-ABI Leaf Emitter (`src/xa_be_x64_leaf.aln` and `src/xa_be_leaf_a64.aln`, ~80 LOC per backend):**
+2. **Direct TC-Free C-ABI Leaf Emitter (`src/be/x64/xa_be_x64_leaf.aln` and `src/be/xa_be_leaf_a64.aln`, ~80 LOC per backend):**
    - Recognize an `(export-c "c_sym" fn ...)` whose AIR-L target `fn` is a direct forwarder from its `N` `(c-ptr, i64)` parameters in exact order to one of the 8 `rt_ffi_zc_*` builtins returning `i64`.
    - Emit the standard 3-symbol leaf layout (`c_sym` / `xa_lf_fast_<c_sym>` / `xa_lf_slow_<c_sym>`) with `.note.alien.leaf` metadata and `-g` DWARF CFI:
      - `c_sym`: 2 acquire loads (`rt_lib_init_state != 1` or `rt_lib_err_active != 0` or `rt_lib_init_errbuf[0] != 0` -> branch to `xa_lf_slow_<c_sym>`). This preserves lazy `alien_lib_init()` and `alien_last_error()` clearing equivalence at `~0.5 ns` cost.
@@ -423,10 +423,10 @@ The goal is **zero unverified exemptions**: every new instruction executed on se
 - **Wave 1 (Runtime `no-tc` kernels + AArch64 `--lib` HW probe/leaf fix, ~1.5-2 days):**
   - Promote raw AEAD/SHA-256/HMAC routines to `(attrs noguard no-tc)` (`load-acq`/`store-rel` lazy HW flags, branchless `select` in `rt_w1d_aead_tag_eq`).
   - Fix AArch64 `--lib` hardware probing (`getauxval(AT_HWCAP)` on Linux/Android, mandatory baseline + `getenv` on Apple) and remove spurious `str-x 31 28 224` from AArch64 AEAD leaves; add x86-64 `--lib` `getenv("ALIEN_NO_HW_AEAD")`.
-  - Add `src/xa_air_rt_w1_data_zc_crypto.aln` (`rt_zc_*` + `rt_ffi_zc_*`), wire into `Makefile` + all 5 module lists + runtime shaker (`HELLO_WORLD_CRYPTO_SYMS=0`), regenerate templates (`make templates`), verify Stage-2 == Stage-3 fixed point.
+  - Add `src/air/rt/xa_air_rt_w1_data_zc_crypto.aln` (`rt_zc_*` + `rt_ffi_zc_*`), wire into `Makefile` + all 5 module lists + runtime shaker (`HELLO_WORLD_CRYPTO_SYMS=0`), regenerate templates (`make templates`), verify Stage-2 == Stage-3 fixed point.
 - **Wave 2 (Compiler builtins + TC-free C-ABI leaf shims + `lib/crypto_cabi.aln`, ~1-1.5 days):**
   - Register the 8 `!ffi` builtins (`arity12` for AEAD, `4`/`6` for SHA-256/HMAC-SHA256) in lowering, word/type/cap/MIR-policy tables, and Wasm32 backend.
-  - Add the 3-symbol TC-free leaf emitter for `rt_ffi_zc_*` forwarders in `src/xa_be_x64_leaf.aln` (`--lib-tc=gs` and `--lib-tc=r15`) and `src/xa_be_leaf_a64.aln` (Linux/Android/Apple arm64) with `.note.alien.leaf` + `-g` DWARF CFI metadata.
+  - Add the 3-symbol TC-free leaf emitter for `rt_ffi_zc_*` forwarders in `src/be/x64/xa_be_x64_leaf.aln` (`--lib-tc=gs` and `--lib-tc=r15`) and `src/be/xa_be_leaf_a64.aln` (Linux/Android/Apple arm64) with `.note.alien.leaf` + `-g` DWARF CFI metadata.
   - Add `lib/crypto_cabi.aln` and docs updates (`docs/CRYPTOGRAPHY.md`, `docs/MULTI-TARGET.md`, `docs/api-reference.md`).
 - **Wave 3 (Zero-exemption CT verification + C/AArch64/ASan test suite + benchmarks, ~1.5 days):**
   - Add `p` raw-buffer spec, `l.alloca` + `v.load`/`v.store` modeling, and non-exempt leaf summaries to `tools/ir_verify/xa_irv_ct*.aln` + runtime MIR dump support; verify all `rt_zc_*` + SW fallbacks at `-O1`/`-O2` on x86-64 and AArch64 plus `--ct-leaf` on `.o` libraries (`gs`, `r15`, `aarch64`) + negative CT tests.

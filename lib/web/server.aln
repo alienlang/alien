@@ -76,13 +76,13 @@
     (make-webserveropts (webserveropts-acceptors opts) (webserveropts-max-ka-reqs opts)
       (webserveropts-header-timeout-ms opts) (webserveropts-idle-timeout-ms opts)
       (webserveropts-body-timeout-ms opts) (webserveropts-max-body-bytes opts) (webserveropts-budget opts) assets))
-  ;; Non-inlinable ACR TCP read stub rewritten by src/xa_acr_pass.aln.
+  ;; Non-inlinable ACR TCP read stub rewritten by src/acr/xa_acr_pass.aln.
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
     (let ((_t (sys-time-ns))) (if (or (fx= _t 0) (fx< fd 0) (fx< max-bytes 0) (fx< timeout-ms -1)) nil "")))
-  ;; Non-inlinable ACR TCP write stub rewritten by src/xa_acr_pass.aln.
+  ;; Non-inlinable ACR TCP write stub rewritten by src/acr/xa_acr_pass.aln.
   (def- __acr_rt_tcp_write ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
     (let ((_t (sys-time-ns))) (if (or (fx= _t 0) (fx< fd 0) (not (stringp data)) (fx< timeout-ms -1)) nil 0)))
-  ;; Non-inlinable ACR monotonic nanosecond clock stub rewritten by src/xa_acr_pass.aln.
+  ;; Non-inlinable ACR monotonic nanosecond clock stub rewritten by src/acr/xa_acr_pass.aln.
   (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io (fx+ (sys-time-ns) unused))
   ;; Write data[off..n) completely to fd within timeout-ms per syscall, returning nil on short/failed write.
   (def- write-all-loop ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io

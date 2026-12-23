@@ -1,5 +1,5 @@
 ;;; lib/acr_net.aln -- Non-blocking ACR IPv4/IPv6 TCP, UDP, and Pure-Alien RFC-1035 DNS library
-;;; Backed by sharded Linux epoll + eventfd2 reactor threads in src/xa_acr_reactor.aln.
+;;; Backed by sharded Linux epoll + eventfd2 reactor threads in src/acr/xa_acr_reactor.aln.
 ;;; Usage:
 ;;;   (import acr_net)
 ;;;   Compile with: alien --acr --lib-dir lib --file app.aln ...
@@ -34,7 +34,7 @@
   (type DnsParsedResp (pair sym (list str)))
 
   ;; ============================================================================
-  ;; 1. Non-Inlinable Runtime Hook Stubs (rewritten by src/xa_acr_pass.aln)
+  ;; 1. Non-Inlinable Runtime Hook Stubs (rewritten by src/acr/xa_acr_pass.aln)
   ;; ============================================================================
 
   ;; Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.

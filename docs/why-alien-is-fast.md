@@ -35,7 +35,7 @@ Most managed runtimes pay a permanent tax for mutability: concurrent GC write ba
 
 ### Affine Uniqueness (`!T`) and Borrows (`&T`): Value Semantics With In-Place Machine Code
 
-Immutability alone would still pay copy overhead on container updates. Alien closes that gap through **Functional-But-In-Place (FBIP)** linear ownership ([`xa_comp_o2_fbip.aln`](../src/xa_comp_o2_fbip.aln), [`xa_comp_borrow.aln`](../src/xa_comp_borrow.aln)):
+Immutability alone would still pay copy overhead on container updates. Alien closes that gap through **Functional-But-In-Place (FBIP)** linear ownership ([`xa_comp_o2_fbip.aln`](../src/comp/xa_comp_o2_fbip.aln), [`xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln)):
 
 - **Compile-time single ownership:** Affine containers (`!vec`, `!map`, `!strbuf`, `!u8-vec`, `!i32-vec`, `!i64-vec`, `!f32-vec`, `!f64-vec`) lower updates to destructive in-place reuse ops (`h.vec.set.reuse`, `h.map.put.reuse`, `h.rev.reuse`, `rt_fbip_strbuf_to_str`).
 - **Zero GC tracing on packed scalars:** Homogeneous packed vectors store raw unboxed scalars with zero GC scanning and zero write barriers even in old space.
@@ -46,14 +46,14 @@ Immutability alone would still pay copy overhead on container updates. Alien clo
 Alien compiles itself and user programs through a single modular self-hosted compiler (assembled into `build/xa_compiler_all.aln`; see [`internals.md`](internals.md) for the live module inventory) with **zero LLVM, GCC, `as`, `ld`, or `libc` dependencies**:
 
 - **Direct multi-target emission ([`multi-target.md`](multi-target.md)):** One pipeline (`AST -> AIR-H -> AIR-L -> target MIR -> raw machine bytes`) emits static Linux ELF64, relocatable ELF64, Apple Mach-O 64, Win64 COFF64, WebAssembly (`wasm32`), authenticated `XAO7`/`XAO8` objects, and in-process W^X JIT buffers directly.
-- **Preassembled x86-64 runtime template shards ([`xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)):** Runtime routines link directly as preassembled machine-code shards instead of being re-lowered on every compile.
+- **Preassembled x86-64 runtime template shards ([`xa_air_rt_x64_tmpl.aln`](../src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln)):** Runtime routines link directly as preassembled machine-code shards instead of being re-lowered on every compile.
 - **Cold compile speed ([`bench/results.json`](../bench/results.json), `mini_alien.aln`):**
   - Alien `-O1`: **58.24 ms** (**#1**: **1.37x** faster than Go `80.02 ms`, **3.59x** faster than `gcc -O0` `209.01 ms`, **18.55x** faster than `gcc -O2` `1,080.18 ms`, **45.10x** faster than `rustc -O` `2,626.39 ms`).
   - Alien `-O2`: **157.44 ms** (**6.86x** faster than `gcc -O2`, **16.68x** faster than `rustc -O`).
 
 ### Pay Only for What You Use (Zero Ambient Runtime Tax)
 
-- **Default whole-program tree-shaking (`--shake`):** Prunes unreachable user functions, runtime routines, `.data` records, closures, and trampolines before code emission (`xa-shake-mod-opts`, `xa-air-rt-shake-scan-mod-fns`, [`xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln)).
+- **Default whole-program tree-shaking (`--shake`):** Prunes unreachable user functions, runtime routines, `.data` records, closures, and trampolines before code emission (`xa-shake-mod-opts`, `xa-air-rt-shake-scan-mod-fns`, [`xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln)).
 - **Mechanically enforced zero-bloat closures:**
   - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
   - Wired AlienOS builds carry **0** wireless modules.
@@ -74,7 +74,7 @@ In Alien, verification does not compete with optimization; it makes aggressive o
   - [`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) statically catches and eliminates 32-way GPU shared-memory bank conflicts.
   - `alien-opt` ([`xa_opt.aln`](../tools/xa_opt.aln)) applies **53** Lean-4-proved algebraic and stream-fusion rewrite laws in parallel.
   - Thousands of machine-checked Lean 4.36.0 theorems (`0 sorry` inside Lean; live public/total inventory in [`verification-and-security.md`](verification-and-security.md#complete-lean-4-verification-inventory)) certify compiler, ACR, OS, crypto, DB, DW, ML, browser, touch, games, audio, and media invariants.
-- **Architectural precision note:** Arbitrary Lean 4 `requires`/`ensures` contracts are erased before AIR lowering ([`xa_air_lower.aln`](../src/xa_air_lower.aln)) so they carry zero runtime cost in release builds (checked only under `--check-contracts`). Machine-code bounds-check elimination comes from length-indexed vector types, pinned AIR `h.refine` facts, and `-O2` counted-loop versioning.
+- **Architectural precision note:** Arbitrary Lean 4 `requires`/`ensures` contracts are erased before AIR lowering ([`xa_air_lower.aln`](../src/air/xa_air_lower.aln)) so they carry zero runtime cost in release builds (checked only under `--check-contracts`). Machine-code bounds-check elimination comes from length-indexed vector types, pinned AIR `h.refine` facts, and `-O2` counted-loop versioning.
 
 ---
 
@@ -82,7 +82,7 @@ In Alien, verification does not compete with optimization; it makes aggressive o
 
 ### Compact Tagged Representation and Unboxed Data
 
-- **61-bit tagged words with tag-folded addressing ([`xa_air.aln`](../src/xa_air.aln)):**
+- **61-bit tagged words with tag-folded addressing ([`xa_air.aln`](../src/air/xa_air.aln)):**
   - 3-bit low tags: `0` fixnum (`n<<3`), `1` pair, `2` string, `3` symbol, `4` closure, `5` boxed-other, `6` BigInt, `7` immediate.
   - Tags fold directly into x86-64 ModRM/SIB displacements (`[p+7]`, `[p+15]`, `[v+11+8i]`) and AArch64 unscaled `ldur`/`stur` offsets with zero untag instructions.
 - **Unboxed structs and vectors:** `SUBTAG_RAW_F64_STRUCT` (header kind `120`), `SUBTAG_RAW_I64_STRUCT` (kind `152`), and packed vectors (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, `u8-vec`) keep raw scalars contiguous with zero per-element boxing.
@@ -96,36 +96,36 @@ In Alien, verification does not compete with optimization; it makes aggressive o
 
 ### Type System and Compiler Interplay
 
-Alien's type system is not a separate linter bolted onto a dynamic runtime; it directly feeds facts into AIR lowering and optimization so stronger types translate straight into faster machine code ([`xa_comp_types.aln`](../src/xa_comp_types.aln), [`xa_air_lower.aln`](../src/xa_air_lower.aln)):
+Alien's type system is not a separate linter bolted onto a dynamic runtime; it directly feeds facts into AIR lowering and optimization so stronger types translate straight into faster machine code ([`xa_comp_types.aln`](../src/comp/xa_comp_types.aln), [`xa_air_lower.aln`](../src/air/xa_air_lower.aln)):
 
-- **Zero-cost nominal `newtype` and effect-parameter erasure ([`xa_comp_newtype.aln`](../src/xa_comp_newtype.aln)):**
+- **Zero-cost nominal `newtype` and effect-parameter erasure ([`xa_comp_newtype.aln`](../src/comp/xa_comp_newtype.aln)):**
   - `newtype` wrappers are checked nominally by the typechecker and erased inside `xa-infer-types-mod-core` before codegen type tables and unboxed `f64` lowering, emitting byte-identical AIR-L to their raw underlying types.
   - Effect parameters on `struct`, `data`, and `type` (such as `(Router !io)` vs `(Router !pure)`) erase completely before lowering, preserving static effect variance at zero runtime cost.
-- **Type-directed unboxed `f64` calling convention ([`xa_comp_o2_rewrite.aln`](../src/xa_comp_o2_rewrite.aln), [`xa_air_lower_dual.aln`](../src/xa_air_lower_dual.aln)):**
+- **Type-directed unboxed `f64` calling convention ([`xa_comp_o2_rewrite.aln`](../src/comp/xa_comp_o2_rewrite.aln), [`xa_air_lower_dual.aln`](../src/air/xa_air_lower_dual.aln)):**
   - Static `f64` parameter and return types feed `xa-o2-attach-f64abi` so internal `def-` callers jump directly to raw XMM/D-register workers (`__air_lam_<name>_f64`) while exported functions expose a dual entry (raw worker plus guarded boxed wrapper).
   - Running with `--no-typecheck` explicitly turns off both closed-world guard elision and the unboxed `f64` ABI while retaining safety via runtime guards, illustrating how directly typechecking drives codegen speed.
-- **Static monomorphization of traits and constrained generics ([`xa_comp_traits_mono.aln`](../src/xa_comp_traits_mono.aln)):**
+- **Static monomorphization of traits and constrained generics ([`xa_comp_traits_mono.aln`](../src/comp/xa_comp_traits_mono.aln)):**
   - `trait` and `impl` calls, multi-parameter traits, associated types, and constrained generic headers (`(a Ord)`) monomorphize statically into direct calls with zero runtime dictionaries and zero vtables (dynamic dispatch is strictly opt-in via `(dyn Trait)`).
-- **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/xa_comp_rec.aln), [`internals.md`](internals.md)):**
+- **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/comp/xa_comp_rec.aln), [`internals.md`](internals.md)):**
   - Public entry guards enforce safety once at module boundaries, while closed-world `def-` helpers drop parameter and return guards that every call site provably satisfies.
   - Self-recursive guarded functions compile a second loop header (`xa-air-l-s1-*`) entered by self-tail calls that forward guarded struct, record, or length-indexed vector parameters unchanged, running entry checks once per outer call instead of once per iteration.
   - Closed-world hypothesis solving (`xa-cwh-solve`) infers canonical record and plain-vector kinds even for unannotated `def-` loops from their typed call sites:
     - An untyped 8-field record loop calling a typed helper drops from **164M** to **35M** instructions (**4.69x** fewer, matching the fully typed loop's `33M`).
     - A `(vec i64 N)` dot-product loop (`N = 1024`, 50k reps) drops from **1,488M** to **771M** instructions (**1.93x** fewer) by hoisting the `__xa_plain_vec_p` check out of the loop.
-- **Length-indexed vectors and shared length variables driving BCE ([`xa_air_lower_tvec.aln`](../src/xa_air_lower_tvec.aln), [`xa_air_lower_h2l_flow.aln`](../src/xa_air_lower_h2l_flow.aln)):**
+- **Length-indexed vectors and shared length variables driving BCE ([`xa_air_lower_tvec.aln`](../src/air/xa_air_lower_tvec.aln), [`xa_air_lower_h2l_flow.aln`](../src/air/xa_air_lower_h2l_flow.aln)):**
   - Literal lengths (`(f64-vec N)`) and shared generic length variables (`(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)`) erase to one entry guard whose `len == K` or `len b == len a` edge feeds AIR facts (`(len-is K)`, `(len-class ID)`, `(range 0 MAX)` via `bcetbl`), folding `len` to constants and eliminating inner-loop bounds checks across equal-length vectors.
   - Compound linear-length guards like `(vec T (+ M N))` qualify for self-tail bypass, cutting a `(+ M N)` read loop from **2.99** to **1.21 ns/elem** (**2.47x** faster, matching raw `i64-vec`).
   - Certified `len-lin` and `shape` relations (`xa-air-wproof-certify-fns`, re-verified on AIR-L by `xa-air-wproof-l-check`) clone guard-free verified twins (`__air_u_<name>`) entered strictly from certified direct call sites.
 - **Guard-to-fact handshake for unboxed structs and singleton unions:**
   - Even when a public `struct` parameter guard stays, its success edge pins a known-struct fact onto the refined SSA value so every subsequent `SUBTAG_RAW_F64_STRUCT` and `SUBTAG_RAW_I64_STRUCT` field read compiles to an unchecked, unboxed scalar load; statically rejecting `vec-set` on declared `struct`/`data` types prevents raw-struct forgery without extra runtime tags.
   - Singleton symbol unions (`(or 'get 'post 'put 'delete)`) check `case` exhaustiveness statically before lowering to O(1) multiplicative perfect-hash jump tables, and each membership check reduces to one tag test plus one interned-pointer compare.
-- **Affine `!T`, borrows `&T`, and capability types steering optimization ([`xa_comp_borrow.aln`](../src/xa_comp_borrow.aln), [`xa_comp_caps_check.aln`](../src/xa_comp_caps_check.aln)):**
+- **Affine `!T`, borrows `&T`, and capability types steering optimization ([`xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln), [`xa_comp_caps_check.aln`](../src/comp/xa_comp_caps_check.aln)):**
   - Uniqueness and borrow types directly emit FBIP destructive reuse ops (`h.vec.set.reuse`, `rt_fbip_strbuf_to_str`) and zero-copy concurrent `par-let` borrows.
   - Static capability/effect types (`--caps none`, cross-unit `XIF1` effect stubs) populate compiler purity and totality tables (`totaltbl`) for safe CSE, dead-call elimination, and lock-free parallelization.
 
 ### Two-Tier, Parallel, and Cached Compilation Pipeline
 
-- **Two-tier compilation ([`xa_comp_o2.aln`](../src/xa_comp_o2.aln), [`xa_comp_mod_m4b.aln`](../src/xa_comp_mod_m4b.aln)):**
+- **Two-tier compilation ([`xa_comp_o2.aln`](../src/comp/xa_comp_o2.aln), [`xa_comp_mod_m4b.aln`](../src/xa_comp_mod_m4b.aln)):**
   - `-O1` delivers sub-40 ms cold builds while still running guard elision, unboxed `f64`, GVN, LICM, and hole-aware linear-scan RA.
   - `-O2` adds single-pass cached AST analysis, 4/8/16-worker parallel AST rewriting, and full loop, SROA, and SIMD passes.
 - **Deterministic parallel per-chunk codegen ([`xa_comp_mod.aln`](../src/xa_comp_mod.aln)):** Modules with `>= 64` functions split into 4 `pmap-vec` chunks (`8` at `>= 160` functions) with disjoint label ranges, preserving the exact byte-identical **Stage-2 == Stage-3** fixed point (the compiler compiles itself twice into byte-identical binaries).
@@ -135,36 +135,36 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 
 ### AIR-H and AIR-L Optimization Passes
 
-- **Pinned `h.refine` / `vtag` facts & verified twins ([`xa_air_opt_airh.aln`](../src/xa_air_opt_airh.aln), [`xa_air_lower_h2l_flow.aln`](../src/xa_air_lower_h2l_flow.aln)):**
+- **Pinned `h.refine` / `vtag` facts & verified twins ([`xa_air_opt_airh.aln`](../src/air/opt/xa_air_opt_airh.aln), [`xa_air_lower_h2l_flow.aln`](../src/air/xa_air_lower_h2l_flow.aln)):**
   - Flow-sensitive facts (`kind`, `tag`, `fix`, `range`, `len-of`, `len-lin`, `shape`, `nonzero`, `unique`, `young`) attach via pinned `h.refine` instructions that cannot float above their justifying check edge.
   - Certified `len-lin` and `shape` relations emit guard-free twin functions (`__air_u_<name>`) and drive length-indexed BCE (`xa-air-h2l-bce-eqlen`).
-- **Known-bits abstract interpretation ([`xa_air_opt_kb.aln`](../src/xa_air_opt_kb.aln)):** Tracks `(src, shift, mask, lo, hi)` and literal string lengths (`slen`), eliminating constant-table bounds checks (e.g., `(byte tbl (fxand x 255))`) and collapsing redundant tagged-fixnum shift-mask chains.
-- **Unboxed `f64` everywhere ([`xa_air_lower_dual.aln`](../src/xa_air_lower_dual.aln), [`xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln)):**
+- **Known-bits abstract interpretation ([`xa_air_opt_kb.aln`](../src/air/opt/xa_air_opt_kb.aln)):** Tracks `(src, shift, mask, lo, hi)` and literal string lengths (`slen`), eliminating constant-table bounds checks (e.g., `(byte tbl (fxand x 255))`) and collapsing redundant tagged-fixnum shift-mask chains.
+- **Unboxed `f64` everywhere ([`xa_air_lower_dual.aln`](../src/air/xa_air_lower_dual.aln), [`xa_air_opt_licm.aln`](../src/air/opt/xa_air_opt_licm.aln)):**
   - Loop-carried and join `f64` values stay in FP registers; exported `f64` functions emit dual entries (`__air_lam_<name>_f64` raw worker plus boxed wrapper).
   - Closed-world `raw-f64-v2` passes up to 32 raw `f64` args; `raw-mv` returns `2..8` typed values in GPR+FP registers.
   - `xa-air-opt-licm-sink-fn` sinks cold `f64` boxes off hot paths; `xa-air-opt-l-fminmax-fn` fuses branchless `l.fmin`/`l.fmax`.
-- **Multi-round SROA, HOF specialization & IPA ([`xa_air_opt_sroa.aln`](../src/xa_air_opt_sroa.aln), [`xa_air_opt_ipa.aln`](../src/xa_air_opt_ipa.aln), [`xa_air_opt_ipa_ret.aln`](../src/xa_air_opt_ipa_ret.aln)):**
+- **Multi-round SROA, HOF specialization & IPA ([`xa_air_opt_sroa.aln`](../src/air/opt/xa_air_opt_sroa.aln), [`xa_air_opt_ipa.aln`](../src/air/opt/xa_air_opt_ipa.aln), [`xa_air_opt_ipa_ret.aln`](../src/air/opt/xa_air_opt_ipa_ret.aln)):**
   - Up to 4 nested rounds of SROA scalarize non-escaping pairs, structs, tuples, ADTs, and phi-groups.
   - Return-value SROA (`xa-air-ipa-ret-sroa`) returns fresh pairs, structs, and `Result` values in registers.
   - Escape-free closures devirtualize, HOFs specialize per callee (`xa-air-ipa-spec-hof`), and leaf loops inline directly.
-- **Availability GVN & register-pressure-budgeted LICM ([`xa_air_opt_airl_b.aln`](../src/xa_air_opt_airl_b.aln), [`xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln)):** Cold-block-aware GVN eliminates duplicate `vtag` checks, fixnum compares, and immutable byte loads; LICM hoists invariant ALU, float, length loads, and constants under an explicit `<= 8` live register budget.
-- **Counted-loop BCE, writable versioning & window BCE ([`xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln), [`xa_air_opt_loop_bw.aln`](../src/xa_air_opt_loop_bw.aln), [`xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln)):**
+- **Availability GVN & register-pressure-budgeted LICM ([`xa_air_opt_airl_b.aln`](../src/air/opt/xa_air_opt_airl_b.aln), [`xa_air_opt_licm.aln`](../src/air/opt/xa_air_opt_licm.aln)):** Cold-block-aware GVN eliminates duplicate `vtag` checks, fixnum compares, and immutable byte loads; LICM hoists invariant ALU, float, length loads, and constants under an explicit `<= 8` live register budget.
+- **Counted-loop BCE, writable versioning & window BCE ([`xa_air_opt_loop.aln`](../src/air/opt/xa_air_opt_loop.aln), [`xa_air_opt_loop_bw.aln`](../src/air/opt/xa_air_opt_loop_bw.aln), [`xa_air_opt_pwf.aln`](../src/air/opt/xa_air_opt_pwf.aln)):**
   - Versions innermost counted loops behind one non-trapping range dispatch for affine indices, hoisting bounds checks, IV overflow checks, and FBIP `rt_w1d_vec_writable` probes.
   - Coalesces straight-line offset runs (`v[3i]..v[3i+2]`) into one min/max guard and threads 1-bit loop-carried writability flags across `!vec`/`!strbuf` chains.
-- **Cross-target SIMD auto-vectorization & 5-type SLP ([`xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln), [`xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln)):**
+- **Cross-target SIMD auto-vectorization & 5-type SLP ([`xa_air_opt_loop_vec.aln`](../src/air/opt/xa_air_opt_loop_vec.aln), [`xa_air_opt_loop_slp.aln`](../src/air/opt/xa_air_opt_loop_slp.aln)):**
   - Auto-vectorizes reductions (`v16i8`, `v2i64`, `v4i32` dot), elementwise maps (`f64`/`f32`/`i64`/`i32`/`u8`), clamp trees, and unrolled multi-store loops.
   - Emits 256-bit AVX2+FMA3 on x86-64, unconditionally legalized to 2x128-bit NEON (`ldp`/`stp q` pairing) on AArch64 and 2x128-bit SIMD128 (paired `offset=16` bounds-check fusion) on Wasm32.
-- **O(1) `case` dispatch ([`xa_air_lower_plan.aln`](../src/xa_air_lower_plan.aln)):** Compiles symbol `case` into multiplicative perfect-hash tables (up to 256 slots) and fixnum `case` into dense jump tables or balanced BSTs.
+- **O(1) `case` dispatch ([`xa_air_lower_plan.aln`](../src/air/xa_air_lower_plan.aln)):** Compiles symbol `case` into multiplicative perfect-hash tables (up to 256 slots) and fixnum `case` into dense jump tables or balanced BSTs.
 
 ### Shared Register Allocator and Multi-Target Direct Backends
 
-- **Hole-aware linear-scan MIR RA ([`xa_air_ra.aln`](../src/xa_air_ra.aln), [`xa_air_ra_alloc.aln`](../src/xa_air_ra_alloc.aln)):** Exact lifetime holes, loop-depth-weighted spill costs, relocation before eviction, edge-weighted coalescing, lookahead chain hints, constant rematerialization, and cold-safepoint save plans that keep hot caller-saved registers live across `l.alloc` slow paths.
-- **x86-64 direct encoder ([`xa_ir_asm.aln`](../src/xa_ir_asm.aln), [`xa_be_x64_peep.aln`](../src/xa_be_x64_peep.aln)):**
+- **Hole-aware linear-scan MIR RA ([`xa_air_ra.aln`](../src/air/xa_air_ra.aln), [`xa_air_ra_alloc.aln`](../src/air/xa_air_ra_alloc.aln)):** Exact lifetime holes, loop-depth-weighted spill costs, relocation before eviction, edge-weighted coalescing, lookahead chain hints, constant rematerialization, and cold-safepoint save plans that keep hot caller-saved registers live across `l.alloc` slow paths.
+- **x86-64 direct encoder ([`xa_ir_asm.aln`](../src/ir/xa_ir_asm.aln), [`xa_be_x64_peep.aln`](../src/be/x64/xa_be_x64_peep.aln)):**
   - Encodes opcodes `0..386` directly to ELF64, `XAO7`-`XAO9`, or W^X JIT: scalar GPR/FP, CPUID-gated BMI2 non-destructive shifts (`shlx`/`shrx`/`sarx`), AVX2+FMA3+F16C, SHA-NI/VAES, and all four runtime CPUID+XGETBV-gated **512-bit EVEX `%zmm` AVX-512 pillars** (8-wide `f64`/`i64`, 16-wide `f32`/`i32`, and 64-wide AVX-512BW `u8` byte scanners with opmask `k1`).
   - Applies streaming peepholes, SIB FP loads, read-modify-write ops, `tzcnt`/`ror`/`bt-rr` idioms, leaf-CFG shrink-wrapping, CPUID-gated SSE4.1 `roundsd` hardware `f64-floor`/`ceil`/`trunc` (`1.03 ns/elem` matching GCC 15.2, alongside AArch64 `frint*` and Wasm32 `f64.floor`/`ceil`/`trunc`), CPUID/XGETBV-gated AVX-512VL EVEX `vpmullq`/`vprolq` (`u64` hash loops), `align32` hot leaves, `r12`/`r13` NHR register unlocking, IPRA clobber masks for Typed Alien-S leaves, and dynamic `-O2` running GC-slot counts (`xa-gcd-run`).
   - Cross-ISA vectorization and tag-elimination passes add forward `tag0` product-witness dataflow (dropping redundant `and $-8` masks in constant-seeded hash loops), 16-byte `u8-vec` range-select SIMD (up to **22.2x** faster ASCII lowercase/`u8` saturating add and **2.48x** faster ASCII validation than Clang/GCC `-O3`), and auto-vectorized `i32` constant `div`/`mod` plus multi-output civil-date loops (`v.umulhs`/`v.shr`/`v.shl` across x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128: **13.06x** faster `days_to_ymd`, beating GCC `-O3` by `6.8%` and Clang AVX2 by `2.5%`).
-- **AArch64 & Apple Mach-O ([`xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln), [`xa_obj_macho.aln`](../src/xa_obj_macho.aln)):** Direct ARMv8-A encoder, `ldp`/`stp q` NEON pairing, NHR frameless call-graph fixpoint, `cbz`/`cbnz`/`csel` fusion, and ARMv8.1-A LSE atomics (`--a64-lse`).
-- **WebAssembly ([`xa_be_wasm_cfg.aln`](../src/xa_be_wasm_cfg.aln), [`xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln), [`xa_be_wasm_vec.aln`](../src/xa_be_wasm_vec.aln), [`xa_obj_wasm.aln`](../src/xa_obj_wasm.aln)):**
+- **AArch64 & Apple Mach-O ([`xa_be_a64_peep.aln`](../src/be/a64/xa_be_a64_peep.aln), [`xa_obj_macho.aln`](../src/obj/xa_obj_macho.aln)):** Direct ARMv8-A encoder, `ldp`/`stp q` NEON pairing, NHR frameless call-graph fixpoint, `cbz`/`cbnz`/`csel` fusion, and ARMv8.1-A LSE atomics (`--a64-lse`).
+- **WebAssembly ([`xa_be_wasm_cfg.aln`](../src/be/wasm/xa_be_wasm_cfg.aln), [`xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln), [`xa_be_wasm_vec.aln`](../src/be/wasm/xa_be_wasm_vec.aln), [`xa_obj_wasm.aln`](../src/obj/xa_obj_wasm.aln)):**
   - Structured CFG lowering eliminates `$pc` `br_table` dispatchers on reducible loops and applies forward-meet bounds-check elimination.
   - `--wasm-compact` plus `--wasm-strip` diet shrinks `hello.wasm` to **3,568 B** raw (**1,962 B** gzipped).
   - Globally hash-consed 8B/cell static-quote DAGs unpack lazily into `.bss` with zero nursery churn.
@@ -172,14 +172,14 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 
 ### Runtime, Typed Alien-S, Zero-Stack-Map GC, Arenas, and SWAR Symtab
 
-- **Typed Alien-S portable leaves ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln), [`alien-s.md`](alien-s.md)):** No-GC raw `i64` plus borrowed `(slice u8 [mut])` leaf dialect with automatic difference-constraint BCE, loop versioning, and zero MIR safepoints, powering hot byte/string kernels (`rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`) and bare-metal OS/HAL/FS leaves.
-- **Counted-slot precise GC with pinned `hp`/`hl` registers ([`xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln)):**
+- **Typed Alien-S portable leaves ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln), [`alien-s.md`](alien-s.md)):** No-GC raw `i64` plus borrowed `(slice u8 [mut])` leaf dialect with automatic difference-constraint BCE, loop versioning, and zero MIR safepoints, powering hot byte/string kernels (`rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`) and bare-metal OS/HAL/FS leaves.
+- **Counted-slot precise GC with pinned `hp`/`hl` registers ([`xa_air_rt_w1_sys_gc.aln`](../src/air/rt/xa_air_rt_w1_sys_gc.aln)):**
   - Inline bump allocation takes 3-5 instructions using pinned registers (`r12`/`r13` x86-64, `x27`/`x26` AArch64).
   - Precise collection needs zero stack maps (each GC frame records slot count `N` at `[fp-8]`; pure leaves stay frameless `N=0`).
   - Per-thread private heaps eliminate global stop-the-world pauses.
   - Post-init globals freeze into immortal read-only memory (`0` static roots scanned); objects `>= 256 KiB` promote into non-moving Large-Object Space, backed by a bounded process-wide `>= 1 MiB` slab reuse pool (`rt_slab_pool`, `<= 32 MiB`) and zero-copy warm worker leaf handoff (`-35%` wall time on 8-core Morlet CWT and `~1.8x` faster large-object churn).
 - **Scoped pure bump arenas `(with-arena ...)`:** 64-deep thread-local bump stack with `MAP_NORESERVE` nursery expansion; normal exit runs Cheney evacuation on only the live return value and rewinds `hp` in O(1), reclaiming all temporaries without running GC.
-- **65,536-bucket lock-free SWAR symbol table ([`xa_air_rt_core_str.aln`](../src/xa_air_rt_core_str.aln)):** Lock-free reads with 8-byte SWAR ASCII-lowercase compares, `getrandom`-keyed `wymix` hashing, and a young-symbol bitmap so minor GC sweeps only dirty buckets (16,384 buckets on Wasm32).
+- **65,536-bucket lock-free SWAR symbol table ([`xa_air_rt_core_str.aln`](../src/air/rt/xa_air_rt_core_str.aln)):** Lock-free reads with 8-byte SWAR ASCII-lowercase compares, `getrandom`-keyed `wymix` hashing, and a young-symbol bitmap so minor GC sweeps only dirty buckets (16,384 buckets on Wasm32).
 
 ### Verified Core Benchmark Evidence ([`bench/results.json`](../bench/results.json))
 
@@ -206,12 +206,12 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 
 ### M:N Preemptive Green Actors (`--acr`) and Zero-Copy Fork-Join
 
-- **Zero-syscall context switches ([`xa_acr_x64_switch.aln`](../src/xa_acr_x64_switch.aln), [`xa_acr_a64_switch.aln`](../src/xa_acr_a64_switch.aln)):** Saves a 56-byte callee-saved frame and switches Thread Context via a single 5-byte `wrgsbase` (`HWCAP2_FSGSBASE`) on x86-64 or pinned `x28` on AArch64.
-- **3-instruction reduction polls ([`xa_acr_pass.aln`](../src/xa_acr_pass.aln)):** Post-RA CFG verification ([`PreemptSafe.lean`](../bench/verify/acr/PreemptSafe.lean)) guarantees bounded preemption with zero poll-free cycles.
-- **256-slot Split Chase-Lev work-stealing deque ([`xa_acr_compile.aln`](../src/xa_acr_compile.aln), [`xa_acr_runtime_sched.aln`](../src/xa_acr_runtime_sched.aln)):** Cache-line-separated `CL_TOP`/`CL_SPLIT`/`CL_BOT` keep up to 8 items private for fence-free local pops and zero-atomic empty checks while publishing immediately whenever any peer sleeps.
+- **Zero-syscall context switches ([`xa_acr_x64_switch.aln`](../src/acr/xa_acr_x64_switch.aln), [`xa_acr_a64_switch.aln`](../src/acr/xa_acr_a64_switch.aln)):** Saves a 56-byte callee-saved frame and switches Thread Context via a single 5-byte `wrgsbase` (`HWCAP2_FSGSBASE`) on x86-64 or pinned `x28` on AArch64.
+- **3-instruction reduction polls ([`xa_acr_pass.aln`](../src/acr/xa_acr_pass.aln)):** Post-RA CFG verification ([`PreemptSafe.lean`](../bench/verify/acr/PreemptSafe.lean)) guarantees bounded preemption with zero poll-free cycles.
+- **256-slot Split Chase-Lev work-stealing deque ([`xa_acr_compile.aln`](../src/acr/xa_acr_compile.aln), [`xa_acr_runtime_sched.aln`](../src/acr/xa_acr_runtime_sched.aln)):** Cache-line-separated `CL_TOP`/`CL_SPLIT`/`CL_BOT` keep up to 8 items private for fence-free local pops and zero-atomic empty checks while publishing immediately whenever any peer sleeps.
 - **Direct actor-to-actor handoff & sub-KiB template-delta parking:** `runnext` LIFO direct handoff skips the scheduler stack on untimed `recv`, lock-free Treiber lanes handle fan-in, and parked actors detach their 128 KiB TC into compact template-delta images (`0.64 KiB/actor` at 50k and `0.57 KiB/actor` at 500k live actors in the separate fan-out and scale benchmarks).
 - **Zero-copy messaging & `mremap` page transfers ([`acr_linear.aln`](../lib/acr_linear.aln)):** Immutable binaries `>= 4 KiB` share atomically ref-counted `SHARED_BIN` buffers; sending affine `!i64-vec`/`!f64-vec` `>= 64 KiB` transfers whole 4 KiB pages via Linux `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)`.
-- **Per-worker `epoll` shards & opt-in `io_uring` ([`xa_acr_uring_pbuf.aln`](../src/xa_acr_uring_pbuf.aln), [`acr.md`](acr.md)):**
+- **Per-worker `epoll` shards & opt-in `io_uring` ([`xa_acr_uring_pbuf.aln`](../src/acr/xa_acr_uring_pbuf.aln), [`acr.md`](acr.md)):**
   - Generational socket tables use asymmetric `sys_membarrier` hazard pins (zero atomic RMW on hot borrows).
   - Opt-in `SINGLE_ISSUER | DEFER_TASKRUN` `io_uring` with 256-entry provided buffer rings reaches **481.6k req/s** keep-alive HTTP (**1.087x** over `epoll`).
 - **Verified concurrency results ([`conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`proto_bench/results.json`](../bench/acr/proto_bench/results.json)):**
@@ -243,8 +243,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 ### Built-In Constant-Time SIMD Cryptography ([`cryptography.md`](cryptography.md))
 
-- **Zero OpenSSL/EVP indirection:** Eliminates OpenSSL's `EVP_*` provider dispatch, heap-allocated context structs, `OSSL_PARAM` lookups, and PLT calls by invoking CPUID-gated, tree-shaken machine-code SIMD leaves directly ([`xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln), [`xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln)).
-- **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/xa_air_rt_w1_data_siv.aln)):** Lock-free 16-shard pre-expanded AES-GCM, TLS 1.3, and zero-frame AES-128-ECB HP key caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing, zero per-call key expansion, linear multi-core scaling, and Linux x86-64 `--lib` HW parity, feeding affine `AeadStream` into TLS 1.3, gRPC, QUIC, and Noise.
+- **Zero OpenSSL/EVP indirection:** Eliminates OpenSSL's `EVP_*` provider dispatch, heap-allocated context structs, `OSSL_PARAM` lookups, and PLT calls by invoking CPUID-gated, tree-shaken machine-code SIMD leaves directly ([`xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`xa_comp_aead_simd_x64.aln`](../src/comp/xa_comp_aead_simd_x64.aln), [`xa_comp_aead_a64.aln`](../src/comp/xa_comp_aead_a64.aln)).
+- **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln)):** Lock-free 16-shard pre-expanded AES-GCM, TLS 1.3, and zero-frame AES-128-ECB HP key caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing, zero per-call key expansion, linear multi-core scaling, and Linux x86-64 `--lib` HW parity, feeding affine `AeadStream` into TLS 1.3, gRPC, QUIC, and Noise.
 - **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (864 suite checks: 608 ELF/object/negative + 1 JIT fuel + 255 synthetic `--ct-leaf-hex`, plus 96 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (3,926 IR/MIR checks):**
   - 16-block ZMM VAES + Karatsuba GHASH (with fused 11/8/4-block AVX-512 tails and stitched seal flush) and Montgomery POLYVAL: **7,743 MB/s** `AES-256-GCM-SIV` (**22.6x** OpenSSL `342 MB/s`, separate pinned measurement).
   - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **2,180 MB/s** (**1.33x** OpenSSL).
@@ -412,7 +412,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Voice vs WebRTC 1.3: **8.58x** C11 (`9.19` vs `78.85 us/10ms`) / **6.66x** direct x86-64 (`12.09` vs `80.54 us/10ms`, `54.36` vs `29.51 dB` speech ERLE) faster AEC, **2.58x-2.61x** RNN-VAD (`F1=1.000`), and **1.91x-2.28x** full APM.
   - Neural speech denoiser & pure-Alien RFC 6716 Opus: `w8b_neural_ns` beats native C `xiph/rnnoise v0.1.1` across Linux x86-64, Wasm32, Apple M4 Pro, and Android C11 (**1.05x-3.75x**: vs `158.81 us` Linux C, **3.75x** C11 `42.30 us`, **2.96x** direct x86-64 AVX2 `53.64 us`, **2.43x** Node V8 Wasm32 SIMD128 `65.31 us`, **2.09x** Bun JSC `76.05 us`; Apple M4 Pro **1.70x** direct NEON / **2.76x** C11 vs `80.00 us` C; Android C11 **1.05x** `44.24` vs `46.39 us` C); pure-Alien Opus passes **12/12 RFC 8251** vectors, **4/4 `100.0%`** `opus_compare` DEC, and sweeps **all 6/6 audited DSP kernels #1** vs `libopus 1.5.2` AVX2 (**2.18x-5.00x** direct x86-64 AVX2: `celt_imdct_960` `1.30` vs `3.02 us` **2.32x**, `celt_mdct_960` `1.50` vs `3.27 us` **2.18x**, `pitch_xcorr` `0.52` vs `2.11 us` **4.06x**, `silk_resamp_{8,12,16}k` `0.52-0.56` vs `2.26-2.80 us` **4.35x-5.00x**; plus **6/6** direct NEON wins over Clang `-O3` on M4 Pro **1.27x-1.89x** and Android 17 Galaxy S25 **1.45x-2.31x**).
 - **Mobile Media:**
-  - Pure-Alien 61-bit SWAR PNG unfiltering + hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
+  - Pure-Alien 61-bit SWAR PNG unfiltering + hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/be/x64/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/be/a64/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/be/wasm/xa_be_wasm_media_leaf.aln)).
   - Exploratory 23-row codec suite vs C libraries (`publishable: false`; **23 of 23 primary arms `#1`** over every matched C/assembly rival, including an 8/8 PNG decode sweep over `Wuffs` and `libpng` despite safe zero-init):
     - **PNG encode (`libpng 1.6.59`):** **1.31x-2.34x** faster across all 4 images (`26.31` vs `34.54 ms` up to `115.74` vs `271.28 ms`) at `0.98x-0.99x` file size
     - **PNG decode (`Wuffs` & `libpng`):** **1.09x-1.78x** faster than `Wuffs` across all 8 images (`ui840_pal8` `0.823` vs `0.901 ms` `Wuffs` / `2.190 ms` `libpng`, `ui840_rgba8` `3.24` vs `4.24 ms`, `photo12mp_rgb8` `135.75` vs `207.30 ms`) and **1.66x-2.66x** faster than `libpng` on all 8

@@ -36,11 +36,11 @@ Alien separates high-level application code from low-level runtime, bare-metal, 
 - **Ordinary Alien ([`language-guide.md`](language-guide.md)):**
   - Pure, immutable, GC-managed language with tagged values, gradual-to-strict types, affine `!T` in-place reuse, scoped `(with-arena ...)`, capabilities, green actors, and 12 hosted native/WebAssembly/AlienOS targets (16 canonical targets total including the four freestanding targets below).
   - Best for applications, standard libraries, compilers, databases, web services, UI, and pure decision kernels.
-- **Typed Alien-S (this page; [`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)):**
+- **Typed Alien-S (this page; [`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)):**
   - No-GC, allocation-free, safepoint-free leaf subset over unboxed `i64` scalars and borrowed `(slice u8)` / `(slice u8 mut)` views, lowered directly through `AIR-L` to x86-64, AArch64, and WebAssembly 32-bit relocatable objects (including first-class freestanding bare-metal targets `x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and `wasm32-none`).
   - Enforces checked memory, alignment, MMIO, and atomic access with automatic difference-constraint bounds-check elimination, verifiable under `alien-ir-verify --strict-unpriv`.
   - Best for runtime byte/string/numeric leaves, freestanding Ring-0 KVM microkernels, NVMe/ACPI/FDT/GICv3 HAL drivers, AlienFS data-plane leaves, and bare-metal verified-boot Stage-1 kernels.
-- **Alien-S v2 ([`xa_air_rt.aln`](../src/xa_air_rt.aln), [`air.md`](air.md#9-the-runtime-in-alien-s-v2)):**
+- **Alien-S v2 ([`xa_air_rt.aln`](../src/air/rt/xa_air_rt.aln), [`air.md`](air.md#9-the-runtime-in-alien-s-v2)):**
   - Lower-level, unsafe privileged runtime `routine` DSL supporting `ptr`, `val`, `f64`, explicit tag/header manipulation, GC safepoints, Thread Context (`TC`) slots, and raw `(sys ...)` syscalls.
   - Typed Alien-S expands into a safe, restricted subset of Alien-S v2 `routine` forms; Alien-S v2 itself is reserved for the allocator, GC, runtime syscalls, and tagged-value intrinsics.
 - **Alien-S-GPU ([`lib/ml/gpu_ir.aln`](../lib/ml/gpu_ir.aln), [`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln)):**
@@ -85,7 +85,7 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
 
 ## Surface Language Reference
 
-The expander ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)) is a strict **whitelist**, not a general macro system: any unrecognized form, allocation, tagged value, closure, raw pointer cast, or inline assembly is rejected at expansion time. Identifiers must be nonempty symbols other than `nil` and `t`, and the `xa-s-` prefix is reserved for compiler-generated temporaries.
+The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a strict **whitelist**, not a general macro system: any unrecognized form, allocation, tagged value, closure, raw pointer cast, or inline assembly is rejected at expansion time. Identifiers must be nonempty symbols other than `nil` and `t`, and the `xa-s-` prefix is reserved for compiler-generated temporaries.
 
 ### Bindings and Control Flow
 
@@ -141,7 +141,7 @@ All multi-byte slice accesses are unaligned little-endian and fail closed with a
 
 ## Multi-Leaf Modules: `struct-layout` and `call-leaf`
 
-Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) add fixed-layout plain-data records and acyclic cross-leaf calls while keeping every routine allocation-free and safepoint-free:
+Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt/xa_air_rt_expand.aln) add fixed-layout plain-data records and acyclic cross-leaf calls while keeping every routine allocation-free and safepoint-free:
 
 ### Fixed-Layout Plain-Data Structs (`struct-layout`)
 
@@ -195,7 +195,7 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 
 - The expander tracks exact mathematical-integer constraints `a - b <= c` over scalar locals, slice lengths (`xa-s-len-NAME`), and `0` (`xa-s-zero`) across `if`, `and`/`or`/`not`, `let`/`let*`, `set!`, and validated inductive `while` steps.
 - Recognized idioms include `(sizeof S)`, `(offsetof S f)`, non-wrapping index arithmetic, and `sar`-scaled table entry counts such as `(>= slot (sar (len table) 5))` for 32-byte struct or page-table indexing.
-- **Canonical sum atoms, 3-variable exact sum invariants, and Zero-Trip Witness (`src/xa_air_opt_r8.aln`):** Tracks wrapping 64-bit sums of pipe-free locals (`xa-s-sum|a|b`) with the exact signed non-overflow theorem (`0 <= a`, `0 <= b`, `0 <= a +_64 b` implies `a + b <= INT64_MAX`), verifies exact mod-2^64 `a + b == c` loop invariants (`xa-air-rt-s-sum3-after-while`) with loop-invariant bounds, single-increment inner scans, and strict `let`-shadowing/scope checks, and uses post-loop zero-trip returns (`xa-air-rt-s-while-nonzero-trip`) to establish `1 <= bnd` and entry lower bounds.
+- **Canonical sum atoms, 3-variable exact sum invariants, and Zero-Trip Witness (`src/air/opt/xa_air_opt_r8.aln`):** Tracks wrapping 64-bit sums of pipe-free locals (`xa-s-sum|a|b`) with the exact signed non-overflow theorem (`0 <= a`, `0 <= b`, `0 <= a +_64 b` implies `a + b <= INT64_MAX`), verifies exact mod-2^64 `a + b == c` loop invariants (`xa-air-rt-s-sum3-after-while`) with loop-invariant bounds, single-increment inner scans, and strict `let`-shadowing/scope checks, and uses post-loop zero-trip returns (`xa-air-rt-s-while-nonzero-trip`) to establish `1 <= bnd` and entry lower bounds.
 - A successful checked access establishes bounds facts for subsequent accesses on the same slice; any unproven lower or upper check stays emitted, and sub-64-bit `put*!` value checks are retained unless storing an in-range literal.
 
 ### Loop Versioning, Inversion, Unrolling, Hoisting, and Branchless Conditions
@@ -209,9 +209,9 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 ### Backend Leaf Optimizations
 
 - **Address-base reuse:** Checked struct accesses with a variable `base-off` compute `ptr + base` once and fold each constant field offset directly into the ModRM/SIB or `ldur`/`stur` memory operand along dominating guard chains.
-- **No-heap-regs (`r12`/`r13`) propagation:** On x86-64, [`xa-be-x64-leaf-call-p`](../src/xa_be_x64_api_b.aln) treats `call-leaf` edges as call-graph leaves so callers of NHR leaves also unlock pinned GC heap registers `r12` and `r13` (and AArch64 unlocks `x26`/`x27`).
-- **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved GPRs and XMM clobber bit (bit 16) their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or untracked XMM write falls back conservatively to the full caller-saved set).
-- **Compact `noguard` leaf codegen & layout (`src/xa_be_x64_isel_c.aln`, `src/xa_be_x64_peep.aln`):** 64-bit `bt` bit-test branch fusion (`bt-rr` + `jb`/`jae`), REX-free 32-bit `mov` encoding for low GPRs, volatile-safe R2 store-to-load forwarding, bitfield/byte-store/ALU peepholes, shallow-DAG block ordering (`nb >= 80`), dead callee-saved `push`/`pop` stripping, single-`mov` trampoline tail-merging, compact loop-latch tail-duplication, and 16-byte backedge loop alignment.
+- **No-heap-regs (`r12`/`r13`) propagation:** On x86-64, [`xa-be-x64-leaf-call-p`](../src/be/x64/xa_be_x64_api_b.aln) treats `call-leaf` edges as call-graph leaves so callers of NHR leaves also unlock pinned GC heap registers `r12` and `r13` (and AArch64 unlocks `x26`/`x27`).
+- **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved GPRs and XMM clobber bit (bit 16) their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/be/x64/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or untracked XMM write falls back conservatively to the full caller-saved set).
+- **Compact `noguard` leaf codegen & layout (`src/be/x64/xa_be_x64_isel_c.aln`, `src/be/x64/xa_be_x64_peep.aln`):** 64-bit `bt` bit-test branch fusion (`bt-rr` + `jb`/`jae`), REX-free 32-bit `mov` encoding for low GPRs, volatile-safe R2 store-to-load forwarding, bitfield/byte-store/ALU peepholes, shallow-DAG block ordering (`nb >= 80`), dead callee-saved `push`/`pop` stripping, single-`mov` trampoline tail-merging, compact loop-latch tail-duplication, and 16-byte backedge loop alignment.
 - **32-byte hot-leaf alignment (`align32`):** Module-internal leaves align on 32-byte boundaries (and Ring-0 KVM handlers align on 64-byte cache lines) to avoid front-end decode starvation.
 
 ---
@@ -388,16 +388,16 @@ Ordinary Alien  ──► AIR-H ─── legalize ──┐
 Typed Alien-S   ──► Alien-S v2 `routine` ┘
 ```
 
-[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln) (single runtime leaves) and [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) (multi-leaf modules) validate the typed surface subset, run difference-constraint BCE and loop versioning, split slice parameters into `(base, len)` ABI words, and emit ordinary portable Alien-S v2 `routine` forms. The standard runtime lowerer ([`xa_air_rt.aln`](../src/xa_air_rt.aln)) lowers those forms to AIR-L, and the existing x86-64 and AArch64 backends select instructions, allocate registers, and encode machine bytes with zero separate backend.
+[`xa-air-rt-s-expand`](../src/air/rt/xa_air_rt_expand.aln) (single runtime leaves) and [`xa-air-rt-s-expand-mod`](../src/air/rt/xa_air_rt_expand.aln) (multi-leaf modules) validate the typed surface subset, run difference-constraint BCE and loop versioning, split slice parameters into `(base, len)` ABI words, and emit ordinary portable Alien-S v2 `routine` forms. The standard runtime lowerer ([`xa_air_rt.aln`](../src/air/rt/xa_air_rt.aln)) lowers those forms to AIR-L, and the existing x86-64 and AArch64 backends select instructions, allocate registers, and encode machine bytes with zero separate backend.
 
 ### Runtime Core Leaves & x86-64 Template Shards
 
 Typed Alien-S already implements hot portable runtime routines shared across all native builds:
 
-- **Byte & string primitives ([`xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln)):** `rt_w1d_cmp_bytes` (unsigned lexicographic comparator for `map-keys` strings, symbols, and slices), `rt_w1d_eq_bytes_raw` (slice/string equality), and `rt_w1d_find_byte_raw` (`u8-vec-find`).
+- **Byte & string primitives ([`xa_air_rt_w1_data.aln`](../src/air/rt/xa_air_rt_w1_data.aln)):** `rt_w1d_cmp_bytes` (unsigned lexicographic comparator for `map-keys` strings, symbols, and slices), `rt_w1d_eq_bytes_raw` (slice/string equality), and `rt_w1d_find_byte_raw` (`u8-vec-find`).
 - **Numeric scanning ([`xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)):** `rt_w1n_scan_dec_exp` (shared by Eisel-Lemire `rt_el_scan` and `rt_f64_parse_exact`; verified by [`tests/alien_s/run_alien_s_num_selftest.aln`](../tests/alien_s/run_alien_s_num_selftest.aln)).
 
-On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves) are preassembled into template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln). After editing a runtime leaf, regenerate shards with `make templates` and check freshness with `make templates-check`; AArch64 builds lower reachable runtime routines directly during compilation.
+On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves) are preassembled into template shards read by [`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`](../src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln). After editing a runtime leaf, regenerate shards with `make templates` and check freshness with `make templates-check`; AArch64 builds lower reachable runtime routines directly during compilation.
 
 ### Machine-IR Verification (`--strict-unpriv`) and Fuzzing Gates
 

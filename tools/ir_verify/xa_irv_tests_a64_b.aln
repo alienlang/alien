@@ -2316,8 +2316,8 @@
     (list "a64-neg-gc-u60-boundary-2p60" nil (xav-a64-gc-u60-dump "xfn_u60_n1" 4096 3)
       "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons")))
 
-;; Real-compile AArch64 `-v2` backend regression kernels: 7-value MV tail-merge `x16` discipline (`src/xa_be_a64_asm_a.aln`),
-;; `mat-mul-t-loop` same-imm `own-source`, and `os-ui-derive-shape-ok-p` `csel` cascade monotonicity (`src/xa_be_a64_peep.aln`).
+;; Real-compile AArch64 `-v2` backend regression kernels: 7-value MV tail-merge `x16` discipline (`src/be/a64/xa_be_a64_asm_a.aln`),
+;; `mat-mul-t-loop` same-imm `own-source`, and `os-ui-derive-shape-ok-p` `csel` cascade monotonicity (`src/be/a64/xa_be_a64_peep.aln`).
 (def- xav-a64-gfp-real-src () -> str
   (cat "(def mv7-cal ((x i64)) -> (values i64 i64 i64 i64 i64 i64 i64)\n"
        "  (values x (fx+ x 1) (fx+ x 2) (fx+ x 3) (fx+ x 4) (fx+ x 5) (fx+ x 6)))\n"

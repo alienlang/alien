@@ -697,7 +697,7 @@
       (equal op "h.vec.new") (equal op "h.vec.set") (equal op "h.vec.set.reuse")
       (equal op "h.arena.exit") (equal op "h.catch.exit")))
 
-;; Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p for the unprivileged modules
+;; Classify safepointing AIR instructions (matches src/air/xa_air.aln xa-air-v-is-safepoint-p for the unprivileged modules
 ;; alien-ir-verify accepts: a `nogc` attribute is honored only in privileged modules, so every call.rt is a safepoint).
 (def xav-air-inst-is-safepoint-p ((ins list) (fn-eff-map xai-str-set)) -> bool
   (let* ((op (nth 1 ins))
@@ -914,14 +914,14 @@
 
 ;;; ---- AIR type discipline behind Rule P1 ----
 ;;; The P1 dataflow trusts every SSA value's declared type, so this independent pass mirrors the per-op typing of
-;;; src/xa_air.aln (xa-air-v-check-inst-typing, xa-air-v-check-tc-op, xa-air-v-check-term-struct) for unprivileged
+;;; src/air/xa_air.aln (xa-air-v-check-inst-typing, xa-air-v-check-tc-op, xa-air-v-check-term-struct) for unprivileged
 ;;; modules, the only kind alien-ir-verify accepts (as xa-air-verify-str), and adds the provenance rules that keep a
 ;;; raw `ptr` inside SSA: it is defined only by l.addr, l.alloc(.fill), a select or refine of ptrs, or a typed edge
 ;;; (no function signature may declare one, so no call or return carries one), never crosses memory, a TC slot, a
 ;;; closure or a function boundary, and is consumed only as a memory base, by l.tag, l.memcpy/l.memset, a comparison,
 ;;; a select or refine, an l.sys or call argument (refused at a safepointing call by Rule P1), or a typed edge.
 
-;; AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
+;; AIR op table mirrored from xa-air-op-info (src/air/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
 ;; One deliberate difference: the C calls call.ext and call.ext.raw (privileged in the compiler, whose FFI lowering
 ;; marks its module privileged) are admitted with the C callee trusted, typed by xav-air-ext-call-typing-err.
 (def xav-air-op-rows () -> list
@@ -978,7 +978,7 @@
       (xav-air-build-op-map (cdr rows) (put m (car r) (vec (nth 1 r) (nth 2 r) (nth 3 r)))))))
 
 ;; TC slot table mirrored from xa-air-tc-slot-info, xa-air-tc-slot-qwords and xa-air-tc-slot-public-p
-;; (src/xa_air.aln): (name gc-scanned-p qwords public-p).
+;; (src/air/xa_air.aln): (name gc-scanned-p qwords public-p).
 (def xav-air-tc-slot-rows () -> list
   '(
     ("arena-base" nil 1 nil) ("arena-depth" nil 1 nil) ("arena-epoch" nil 1 nil) ("arena-epoch-gen" nil 1 nil)
@@ -1004,9 +1004,9 @@
     ((equal (car (car rows)) name) (car rows))
     (t (xav-air-tc-slot-row name (cdr rows)))))
 
-;; Static builtin closure names, covering every xa-builtin-info entry (src/xa_comp_mac.aln) whose closure label
-;; xa-air-rt-bclo-table (src/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
-;; (src/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
+;; Static builtin closure names, covering every xa-builtin-info entry (src/comp/xa_comp_mac.aln) whose closure label
+;; xa-air-rt-bclo-table (src/air/rt/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
+;; (src/air/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
 (def xav-air-builtin-clo-names () -> xai-str-list
   '(
     "*" "+" "-" "/" "<" "<=" "=" ">" ">=" "__xa_contract_fail" "__xa_contract_nonnegative" "__xa_fixp" "__xa_future"
@@ -2002,7 +2002,7 @@
         (xav-air-fn-has-ffi-cap-p (cdr attrs))))))
 
 ;; Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege
-;; (except `(cap ffi)` `l.i64.to.ptr` inside an `ffi`-capable fn, mirroring `src/xa_air_verify.aln`), no
+;; (except `(cap ffi)` `l.i64.to.ptr` inside an `ffi`-capable fn, mirroring `src/air/xa_air_verify.aln`), no
 ;; (type ptr) operand, valid destination types, its per-op typing, and the raw ptr operand and destination rules;
 ;; `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set fn-ffi-p).
 (def xav-air-check-inst-types (ins (env vec) (pfx str)) -> (? str)

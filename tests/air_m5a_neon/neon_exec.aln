@@ -1,6 +1,6 @@
 ;;; tests/air_m5a_neon/neon_exec.aln -- AArch64 NEON execution fixture for tests/run_air_m5a_selftest.aln.
 ;;; Three privileged AIR-L functions (each `(po ptr) (pi ptr) -> (i64)`, returning 0) run the `v.*` lowering of
-;;; src/xa_be_a64.aln on the inputs at "nin" and store results to po; the m5a script appends a raw `_start`
+;;; src/be/a64/xa_be_a64.aln on the inputs at "nin" and store results to po; the m5a script appends a raw `_start`
 ;;; driver that calls them (full and fast register allocator) and compares every output word with "nexp".
 ;;;   c_press: 26 f64x2 loads and 31 FMA/mul/add results all live at once (spilled operands and results, FMLA
 ;;;            accumulator aliasing, both multiplicands spilled), stored in reverse.            -> 62 words

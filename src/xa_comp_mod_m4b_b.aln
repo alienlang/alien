@@ -829,7 +829,7 @@
 (def- xa-air-m4b-take-n (xs (n i64) acc)
   (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs)
     (xa-air-m4b-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-;; Parse nonempty `ALIEN_POOL_MAX_WORKERS` value identically to `rt_w2p_env_max_workers` (`src/xa_air_rt_w2_par_pool.aln`):
+;; Parse nonempty `ALIEN_POOL_MAX_WORKERS` value identically to `rt_w2p_env_max_workers` (`src/air/rt/xa_air_rt_w2_par_pool.aln`):
 ;; non-digit, signed-i64 overflow, or 0 yields 1 total worker; 1..4 returns that low-worker cap; > 4 returns 0 (uncapped).
 (def xa-air-m4b-parse-pool-cap ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)

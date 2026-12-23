@@ -425,7 +425,7 @@
                 ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
                 (t (make-grpcattemptres 'retry "otlp-grpc-transport-error" -1)))))))))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to rt_acr_pid_alive (zero monitor/alloc).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to rt_acr_pid_alive (zero monitor/alloc).
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
     (let ((_s (self))) (if (eq p _s) t (pidp p))))
 

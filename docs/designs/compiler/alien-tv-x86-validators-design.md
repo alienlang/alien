@@ -4,7 +4,7 @@
 **Proof Checker:** Lean 4.36.0 (`Init`-only, `0 sorry`, standard core axioms `propext`, `Classical.choice`, `Quot.sound` only, zero `native_decide` / metaprogramming).
 **Scope (`+0` LOC in `src/`, `0 B` user-binary delta, `0` Perf-Guard raises):**
 
-- **H1 (`bench/verify/tv/x86/`):** Clean-room executable x86-64 subset syntax, canonical decoder/encoder, silicon-accurate `hw`-parameterized bit-definedness semantics (`LA48`), closed ELF64 validator, and Layer-3A/3B bridges closing the binutils/GAS/`src/xa_ir_asm_enc.aln` TCB gap.
+- **H1 (`bench/verify/tv/x86/`):** Clean-room executable x86-64 subset syntax, canonical decoder/encoder, silicon-accurate `hw`-parameterized bit-definedness semantics (`LA48`), closed ELF64 validator, and Layer-3A/3B bridges closing the binutils/GAS/`src/ir/xa_ir_asm_enc.aln` TCB gap.
 - **H2 (`bench/verify/tv/` + `tools/ir_verify/`):** Clean-room untrusted-search + proved-check standalone validators for register allocation (`check_alloc`, Rideau-Leroy) and CFG reshaping (`check_reshape`, origin-map + stuttering rank + DAG).
 - **Attribution:** Clean-room design inspired by CompCert, Rideau-Leroy, and `anthropics/rattle`; zero external code copied.
 
@@ -27,7 +27,7 @@ Core Translation Validation ([`alien-tv-design.md`](alien-tv-design.md)) proves 
 
 ## 1. Exact Trusted Computing Base (TCB) Impact
 
-- **Removed from the x86-64 Stage-3 TCB by H1/H2:** GNU binutils (`as`, `ld`, `objcopy`, `objdump`, `nm`, `readelf` -- never launched on Lean ELF routes, audited via sealed `execve` /`execveat`), GAS listing formatter and `verify-x64-gas-congruent`, direct encoder/relaxer/fusions/ELF emitter ([`src/xa_ir_asm_enc.aln`](../../../src/xa_ir_asm_enc.aln)), and all untrusted RA/CFG heuristics and witnesses (`AllocWitness`, `blockInitGc`
+- **Removed from the x86-64 Stage-3 TCB by H1/H2:** GNU binutils (`as`, `ld`, `objcopy`, `objdump`, `nm`, `readelf` -- never launched on Lean ELF routes, audited via sealed `execve` /`execveat`), GAS listing formatter and `verify-x64-gas-congruent`, direct encoder/relaxer/fusions/ELF emitter ([`src/ir/xa_ir_asm_enc.aln`](../../../src/ir/xa_ir_asm_enc.aln)), and all untrusted RA/CFG heuristics and witnesses (`AllocWitness`, `blockInitGc`
   , `ReshapeWitness` ).
 - **Remaining explicitly in the TCB:**
   - Lean 4.36.0 kernel & `Init`-only prelude (`0 sorry`, core axioms only).
@@ -44,7 +44,7 @@ Core Translation Validation ([`alien-tv-design.md`](alien-tv-design.md)) proves 
 
 - `X64Syntax.lean`: `Reg64 := Fin 16`, 16 `CondCode` nibbles, widths `W8..W64`, `MemAddr` (`baseDisp`, `sibDisp`, `absDisp32`, `ripRel`, `gsAbs`), `CpuProfile`/`CpuFeatures`.
 - `X64Decode.lean`: Verified balanced 256-byte GMP `Nat` `ByteTree` (`ByteTree.wf`, `O(log B)` reads), total prefix-free canonical `decodeInst`.
-- `X64Encode.lean`: Canonical `encodeInst` matching `src/xa_ir_asm_enc.aln` + `decode_encode_roundtrip` and `encode_decode_canonical`.
+- `X64Encode.lean`: Canonical `encodeInst` matching `src/ir/xa_ir_asm_enc.aln` + `decode_encode_roundtrip` and `encode_decode_canonical`.
 - `X64Sem.lean`: Concrete `hw`-parameterized `Val64`/`X64Flags`/`X64Mem`/`X64HwFault`/`X64StepRes`, `stepX64 hw`, `tzcnt_profile_invariant`, and 9 fusion/narrowing/compaction/NOP equivalence theorems.
 - `X64Elf.lean`: Closed packed ELF64 validator (`parseElf64Packed`), RX/RW page mapping, `.bss` zero-fill, 24-byte `xa_exports_table` + `BTBL2` + `@LBL` grounding, 3-class RW manifest (`rwConst`, `rwInitOnce` = `rwInitCpu` + `rwInitConst`, `rwRuntimeMut`).
 - `X64Mir.lean`: Concrete `X64MirMod` (107 Tier-1 opcodes + 9 pseudo-ops), `X64HelperAbi`, `ProjProcObs`/`AirLauncherObs`, `ValidPCs`, `FrameState`, and split `(stackInit, extraSafe : SafePrefixTree)`.
@@ -53,7 +53,7 @@ Core Translation Validation ([`alien-tv-design.md`](alien-tv-design.md)) proves 
 
 ### 2.2 Exact Tier-1 Certified Instruction Subset (107 MIR Opcodes + 5 Fusions + 2 Narrowings + 1 TC-Store Compaction + Canonical NOPs)
 
-Matches `xa-op-id` (`src/xa_ir_asm.aln`) and `xa-enc-inst-raw` (`src/xa_ir_asm_enc.aln:423`):
+Matches `xa-op-id` (`src/ir/xa_ir_asm.aln`) and `xa-enc-inst-raw` (`src/ir/xa_ir_asm_enc.aln:423`):
 
 - **107 Tier-1 opcodes:** Moves (`30`), Address (`5`: `lea*` ), 64-bit ALU/Cmp/Test (`26`, incl. closed 5-op `alu-idx-mr` op `190` ), 32-bit Zero-Ext ALU/Div (`11`), Shifts/Rotates/Bit-Ops/BMI2 (`18`, incl. `popcnt`, `bsf`, `bsr`, `tzcnt`, `bt`, `shlx` /`shrx`/`sarx`), Control/Cond (`11`: `jcc`, `jmp`, `call`, `ret`, `jmp-r`, `pause`, `cmovcc`, `setcc`; `call-r` decoded & rejected in Tier-1), Stack (`3`: `push`, `pop`,
   `push-i` ), GS TC (`3`: `mov-rgs`, `mov-gsr`, `mov-gsi64` ).
@@ -151,7 +151,7 @@ Adds `--check-alloc[-pair]` and `--check-reshape[-pair]` to `tools/xa_ir_verify.
   - H2-A: Lean `SlotTree` `O(log(2 + M_slots))` point / `O(M_slots)` merge; Alien `!vec` `O(1)` point / `O(M_slots)` merge with direct in-place edge checks.
   - H2-B: `O((|Src| + |Tgt| + |Wit| + W_ops) * log N)` with `maxThread <= 8`, `L_br <= 16`.
 - **Differential silicon, real-ELF & sealed no-binutils gate (`tests/tv/tv_x86_model_test.aln`):**
-  - 107-opcode + REX/ModR/M/SIB edge-case matrix parity against `src/xa_ir_asm_enc.aln`; 38+ concrete silicon execution vectors; Route A/B/C CLI, formatter-alias, trap-provenance, and startup helper fidelity controls.
+  - 107-opcode + REX/ModR/M/SIB edge-case matrix parity against `src/ir/xa_ir_asm_enc.aln`; 38+ concrete silicon execution vectors; Route A/B/C CLI, formatter-alias, trap-provenance, and startup helper fidelity controls.
   - Wave 2A real unmodified Alien ELF64 + `(rt-air-v1 ...)` Layer-3A pilots (`k_scalar_arith`, `k_scalar_loop_div`, ML-KEM, AES, Zstd, dual Route B+C, `k_vec_alloc_gc`, `k_fbip_vec_inc`).
   - Wave 4 immutable sealed-environment `execve`/`execveat` allowlist audit verifying zero binutils (`as`/`readelf`/alias/`#!` disallowed-interpreter controls) on both Lean ELF routes.
 - **125 strictly atomic planted-fault mutants (1 mutation + 1 positive partner each):**

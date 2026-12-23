@@ -1,5 +1,5 @@
 ;;; lib/surface/sexpr.aln -- One-Reader-compliant span/comment/raw-lexeme S-expression reader
-;;; Pure (--caps none) parser matching src/xa_stdlib.aln xa-std-parse-loop, plus heap-stack
+;;; Pure (--caps none) parser matching src/stdlib/xa_stdlib.aln xa-std-parse-loop, plus heap-stack
 ;;; bit-exact ast-exact-eq (f64->bits), ASCII-folded bar-escaper, and !strbuf .aln emitter.
 
 (module surface.sexpr
@@ -148,7 +148,7 @@
         (if (fx= k j) -1 k))
       i))
 
-  ;; Recognizes Alien f64 literals matching src/xa_stdlib.aln xa-std-fl-lit-p exactly.
+  ;; Recognizes Alien f64 literals matching src/stdlib/xa_stdlib.aln xa-std-fl-lit-p exactly.
   (def- is-fl-lit ((s str)) -> bool
     (let* ((n (len s))
            (c0 (if (fx> n 0) (byte s 0) 0))
@@ -665,7 +665,7 @@
         (t
          (handle-atom s idx1 next n line1 col1 cc lead items pfx kind parents shebang fdepth)))))
 
-  ;; Main iterative tail-recursive S-expression parser matching src/xa_stdlib.aln xa-std-parse-loop.
+  ;; Main iterative tail-recursive S-expression parser matching src/stdlib/xa_stdlib.aln xa-std-parse-loop.
   (def- parse-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool)
                     (items list) (pfx list) (kind i64) (parents list)
                     (shebang any) (fdepth i64) (pdepth i64)) -> (tuple sym any)

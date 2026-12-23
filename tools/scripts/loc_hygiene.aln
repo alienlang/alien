@@ -46,11 +46,18 @@
     (let ((t10 (if pct (/ (fx+ (fx* num 1000) (/ den 2)) den) (/ (fx* num 10) den)))) (cat (str (/ t10 10)) "." (str (mod t10 10)) (if pct "%" "")))))
 ;; Appends s0 and LF to linear !strbuf sb in O(|s0|).
 (def- push-line! ((sb !strbuf) (s0 str)) -> !strbuf (strbuf-push-byte! (strbuf-push-str! sb s0) 10))
+;; True when `base` is one of the exact 7 generated x86-64 template shard basenames.
+(def- x64-tmpl-shard-name-p ((base str)) -> bool
+  (or (equal base "xa_air_rt_x64_tmpl_core.aln") (equal base "xa_air_rt_x64_tmpl_num.aln")
+      (equal base "xa_air_rt_x64_tmpl_data.aln") (equal base "xa_air_rt_x64_tmpl_sys.aln")
+      (equal base "xa_air_rt_x64_tmpl_sb.aln") (equal base "xa_air_rt_x64_tmpl_par.aln")
+      (equal base "xa_air_rt_x64_tmpl_pal.aln")))
 ;; Classifies repo path p into 0 (effective hand-written) or 1..6 (separated generated/data/fixture buckets).
 (def- classify-gen-bucket ((p str)) -> i64
   (let ((lo (ascii-lower-loop p 0 (len p) (strbuf-new (len p)))))
     (cond ((equal p "src/xa_compiler_all.aln") 1)
-          ((and (s/starts-with p "src/xa_air_rt_x64_tmpl_") (fx< (bytes-find-byte-in p 4 (len p) 47) 0) (s/ends-with p ".aln")) 2)
+          ((or (and (s/starts-with p "src/air/rt/x64_tmpl/") (x64-tmpl-shard-name-p (sub p 20 (len p))))
+               (and (s/starts-with p "src/") (x64-tmpl-shard-name-p (sub p 4 (len p))))) 2)
           ((and (s/starts-with p "bench/") (s/ends-with lo ".json")) 3) ((s/ends-with p "Extracted.lean") 4)
           ((and (s/starts-with p "docs/rendered/") (not (equal p "docs/rendered/README.md"))) 5) ((s/starts-with p "tests/data/") 6) (t 0))))
 ;; True when path p counts toward 72h organic git net endpoint delta (excludes ext/ and src/xa_compiler_all.aln).
@@ -200,7 +207,7 @@
            (cat "  Effective Hand-Written LOC  : " (s/fmt-commas eff) " (" (fmt-ratio1 eff raw t) " of raw)"))
            (cat "  Generated/Data/Fixture LOC  : " (s/fmt-commas gen) " (" (fmt-ratio1 gen raw t) " of raw)")))
          ((sb1 !strbuf) (push-line! (push-line! (push-line! (push-line! (push-line! (push-line! sb0
-           (cat "    - src/xa_compiler_all.aln     : " (s/fmt-commas b1))) (cat "    - src/xa_air_rt_x64_tmpl_*.aln: " (s/fmt-commas b2)))
+           (cat "    - src/xa_compiler_all.aln     : " (s/fmt-commas b1))) (cat "    - src/air/rt/x64_tmpl/*.aln   : " (s/fmt-commas b2)))
            (cat "    - bench/**/*.json             : " (s/fmt-commas b3))) (cat "    - *Extracted.lean             : " (s/fmt-commas b4)))
            (cat "    - docs/rendered/              : " (s/fmt-commas b5))) (cat "    - tests/data/                 : " (s/fmt-commas b6))))
          ((sb2 !strbuf) (append-dir-lines (s/sort-strings (dir-sort-keys (map-keys draw) draw nil)) draw deff (push-line! sb1 "  By top-level directory (effective / raw):"))))
@@ -296,12 +303,14 @@
                                    (put (put (make-map) "tests/shrink.aln" -5) "tests/grow.aln" 2) nil))
          (b-ok (and (fx= (len rc) 2) (fx= (len (dedup-paths (list "a" "b" "a" "") (make-map) nil)) 2) (fx= (classify-gen-bucket "src/xa_compiler_all.aln") 1)
                     (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl.aln") 0) (fx= (classify-gen-bucket "src/nested/xa_air_rt_x64_tmpl_core.aln") 0)
-                    (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl_core.aln") 2) (fx= (classify-gen-bucket "bench/ml/results.json") 3)
+                    (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl_core.aln") 2) (fx= (classify-gen-bucket "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln") 2)
+                    (fx= (classify-gen-bucket "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_fake.aln") 0) (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl_fake.aln") 0)
+                    (fx= (classify-gen-bucket "bench/ml/results.json") 3)
                     (fx= (classify-gen-bucket "bench/verify/x/FooExtracted.lean") 4) (fx= (classify-gen-bucket "docs/rendered/README.md") 0) (fx= (classify-gen-bucket "docs/rendered/cpp/a.cpp") 5)
                     (fx= (classify-gen-bucket "tests/data/u.txt") 6) (not (organic-72h-path-p "ext/ml/a.c")) (not (organic-72h-path-p "src/xa_compiler_all.aln"))))
          (sb (sh/with-temp-dir "loc-hyg-st-" (lambda ((td str)) -> (vec any)
                (let* ((wr (lambda ((rel str) (txt str)) -> bool (progn (sh/mkdir-p (sh/dirname (cat td "/" rel))) (sh/write-atomic (cat td "/" rel) txt nil))))
-                      (_w (list (wr "src/xa_compiler_all.aln" "a\nb\nc\nd\n") (wr "src/xa_air_rt_x64_tmpl_core.aln" "t1\nt2\n") (wr "src/xa_air_rt_x64_tmpl.aln" "h1\n") (wr "lib/foo.aln" "1\n2\n3\n4\n5\n")
+                      (_w (list (wr "src/xa_compiler_all.aln" "a\nb\nc\nd\n") (wr "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" "t1\nt2\n") (wr "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln" "h1\n") (wr "lib/foo.aln" "1\n2\n3\n4\n5\n")
                                 (wr "bench/sub/r.json" "{\n\"x\":1\n}\n") (wr "bench/sub/AExtracted.lean" "l1\n") (wr "docs/rendered/README.md" "m1\n") (wr "docs/rendered/a.txt" "r1\nr2\n") (wr "tests/data/f.txt" "d1\nd2\nd3\n")))
                       (st (scan-summary-loop td (at (list-repo-files td) 1) (build-bin-set (list ".png") (make-map)) (make-map) 0 0 0 0 0 0 0 0 (make-map) (make-map)))
                       (bad-d (put (make-map) (cat "d" (s/hex-to-bytes "c29b")) 1)))

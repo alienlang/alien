@@ -512,7 +512,7 @@
   (cond
     ((fx>= i 28) nil)
     ((not (equal (vec-ref vp i) (vec-ref vs i)))
-     (cat nm " compiled slot " (str i) " drifted from src/xa_air_ra.aln"))
+     (cat nm " compiled slot " (str i) " drifted from src/air/xa_air_ra.aln"))
     ((and (fx>= i 12) (fx<= i 18))
      (let ((cls (vec-ref vm (fx- i 10))))
        (if (and (equal (vec-ref vp i) (flat-set-str cls))
@@ -547,12 +547,12 @@
 
 ;; Check 5: Verify full map key/value entry equality on slots 12..18 & 24, predicate/index probe parity,
 ;; and all 28 slots (including shared x64 slots 1/3/4/6/9/10/11 against `xa-air-ra-target-win64`) across both
-;; live `src/xa_air_ra.aln` definitions (`--jit-aln`) and the compiled `build/alien-compiler` binary.
+;; live `src/air/xa_air_ra.aln` definitions (`--jit-aln`) and the compiled `build/alien-compiler` binary.
 (def- check-ra-target-x64-parity ((comp str) (cpfx (list str)) (dir str)) -> (? str) (!exec !fs)
-  (let* ((e-low (extract-defs-from-file "src/xa_air_lower.aln" (list "xa-tbl-find")))
-         (e-mac (extract-defs-from-file "src/xa_comp_mac.aln"
+  (let* ((e-low (extract-defs-from-file "src/air/xa_air_lower.aln" (list "xa-tbl-find")))
+         (e-mac (extract-defs-from-file "src/comp/xa_comp_mac.aln"
                   (list "xa-kv-pos" "xa-kv-uint-loop" "xa-kv-uint" "xa-set-find" "xa-set-has")))
-         (e-ra (extract-defs-from-file "src/xa_air_ra.aln"
+         (e-ra (extract-defs-from-file "src/air/xa_air_ra.aln"
                  (list "xa-air-ra-reg-list" "xa-air-ra-map-from-list-loop" "xa-air-ra-map-from-list"
                        "xa-air-ra-mk-target" "xa-air-ra-tgt-idx-pools" "xa-air-ra-tgt-idx-mask"
                        "xa-air-ra-tgt-pool-masks" "xa-air-ra-idx-list-mask" "xa-air-ra-set-has" "xa-air-ra-idx-get"

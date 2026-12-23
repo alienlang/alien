@@ -1021,12 +1021,12 @@
 
 ;; Builtins whose closure label xa-air-rt-bclo-table defines but the verifier's h.clo.new list omits.
 (def- irvr-clo-missing () -> (list str) (!fs-ro !try)
-  (let* ((mac-forms (irvr-forms "src/xa_comp_mac.aln"))
+  (let* ((mac-forms (irvr-forms "src/comp/xa_comp_mac.aln"))
          (tbls (irvr-collect mac-forms irvr-bi-tbl-p (lambda (x) (nth 2 x)) nil))
          (pairs (irvr-bi-tbls-pairs tbls
                   (irvr-collect mac-forms irvr-bi-clause-p
                                 (lambda (x) (cons (nth 2 (car x)) (nth 3 (cadr x)))) nil)))
-         (bclo-defs (irvr-defs-named (irvr-forms "src/xa_air_rt_link.aln")
+         (bclo-defs (irvr-defs-named (irvr-forms "src/air/rt/xa_air_rt_link.aln")
                                      (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b") nil))
          (descs (irvr-bclo-flats-descs
                   (irvr-collect bclo-defs

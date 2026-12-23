@@ -6,14 +6,14 @@
 ;;;   2. [VERIFY-TARGET-DOC] brace-group sync: verifies every `make verify` (`verify-{a,b,...}`) brace
 ;;;      summary stays in exact sync with Makefile `verify:` prerequisites.
 ;;;   3. [CODE-HOME-LEAK]: catches hardcoded local /home/<user>/, /Users/<user>/, /data/repos/<repo>/, and /data/users/<user>/ paths in code/tests.
-;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/xa_ir_asm.aln.
+;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/ir/xa_ir_asm.aln.
 ;;;   5. [BENCH-OUTPUT-COUNT]: verifies managed benchmark output and A100/H100 chart counts match live bench scripts.
 ;;;   6. [BROWSER-BENCH-SYNC]: verifies AlienBrowser export, gate, assertion, and iOS Mach-O byte counts match bench/browser/results.json.
 ;;;   7. [TOOL-COUNT]: verifies explicit native tool counts in core docs match live Makefile `tools:` prerequisites.
 
 (module sync_doc_extra
   (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
-          sde-extract-x64-max-opcode sde-check-x64-opcode-doc
+          sde-extract-x64-max-opcode sde-check-x64-opcode-doc sde-check-x64-opcode-doc-at
           sde-extract-bench-core-total sde-extract-recsys-svg-count sde-extract-audio-rt-svg-count
           sde-check-bench-output-doc
           sde-extract-browser-bench sde-check-browser-bench-doc
@@ -529,7 +529,7 @@
           ((and (not in-str) (fx= b 59)) i)
           (t (sde-lisp-code-end line (fx+ i 1) n in-str))))))
 
-  ;; Scans code prefix [pos..n) of one src/xa_ir_asm.aln line for ((equal op "...") N) clauses.
+  ;; Scans code prefix [pos..n) of one src/ir/xa_ir_asm.aln line for ((equal op "...") N) clauses.
   (def- sde-scan-asm-line-loop ((line str) (pos i64) (n i64) (best i64)) -> i64
     (let ((hit (string-find line "((equal op \"" pos)))
       (if (or (fx< hit 0) (fx>= hit n))
@@ -547,7 +547,7 @@
                        best)))
               (sde-scan-asm-line-loop line (fx+ q2 2) n next-best)))))))
 
-  ;; Iterates over src/xa_ir_asm.aln lines to find the highest numeric opcode ID, or -1 if absent.
+  ;; Iterates over src/ir/xa_ir_asm.aln lines to find the highest numeric opcode ID, or -1 if absent.
   (def- sde-extract-x64-max-loop ((lines (list str)) (best i64)) -> i64
     (if (null lines)
       best
@@ -556,7 +556,7 @@
              (next-best (if (fx> code-n 0) (sde-scan-asm-line-loop line 0 code-n best) best)))
         (sde-extract-x64-max-loop (cdr lines) next-best))))
 
-  ;; Extracts the highest numeric x86-64 opcode ID declared in src/xa_ir_asm.aln, or -1 when unparseable.
+  ;; Extracts the highest numeric x86-64 opcode ID declared in src/ir/xa_ir_asm.aln, or -1 when unparseable.
   (def sde-extract-x64-max-opcode ((raw str)) -> i64
     (sde-extract-x64-max-loop (sde-split-byte raw 10) -1))
 
@@ -601,9 +601,9 @@
            (post-ok (and (fx> e2 e1) (sde-opcode-word-at-p lline e2 n))))
       (or pre-ok post-ok)))
 
-  ;; Scans visible text of one doc line for adjacent opcode 0..N ranges diverging from live-max.
+  ;; Scans visible text of one doc line for adjacent opcode 0..N ranges diverging from live-max at src-rel.
   (def- sde-scan-opcode-doc-line ((doc-rel str) (ln i64) (lline str) (pos i64) (n i64)
-                                  (live-max i64) (errs-rev (list str))) -> (list str)
+                                  (live-max i64) (src-rel str) (errs-rev (list str))) -> (list str)
     (let ((hit (string-find lline "0.." pos)))
       (if (fx< hit 0)
         errs-rev
@@ -620,14 +620,14 @@
                           (not (fx= (car pr) live-max)))
                    (cons (cat "[X64-OPCODE-MAX] " doc-rel ":" (str ln)
                               ": stale x86-64 opcode ceiling '0.." (str (car pr))
-                              "' (live src/xa_ir_asm.aln max is '0.." (str live-max) "')")
+                              "' (live " src-rel " max is '0.." (str live-max) "')")
                          errs-rev)
                    errs-rev)))
-          (sde-scan-opcode-doc-line doc-rel ln lline (fx+ hit 3) n live-max next-errs)))))
+          (sde-scan-opcode-doc-line doc-rel ln lline (fx+ hit 3) n live-max src-rel next-errs)))))
 
   ;; Iterates over lines of doc-rel outside code fences and HTML comments checking 0..N opcode ceilings.
   (def- sde-check-x64-opcode-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
-                                   (in-comm bool) (live-max i64) (errs-rev (list str))) -> (list str)
+                                   (in-comm bool) (live-max i64) (src-rel str) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (reverse errs-rev)
       (let* ((line (sde-strip-cr (car lines)))
@@ -635,7 +635,7 @@
              (is-code (car fst))
              (next-f (cdr fst)))
         (if is-code
-          (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f in-comm live-max errs-rev)
+          (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f in-comm live-max src-rel errs-rev)
           (let* ((hc (sde-strip-html-comm-loop line 0 (len line) in-comm nil))
                  (next-c (car hc))
                  (vis (cdr hc))
@@ -643,13 +643,17 @@
                  (next-errs
                    (if (and (fx>= (string-find lline "0.." 0) 0)
                             (fx>= (string-find lline "opcode" 0) 0))
-                     (sde-scan-opcode-doc-line doc-rel ln lline 0 (len lline) live-max errs-rev)
+                     (sde-scan-opcode-doc-line doc-rel ln lline 0 (len lline) live-max src-rel errs-rev)
                      errs-rev)))
-            (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f next-c live-max next-errs))))))
+            (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f next-c live-max src-rel next-errs))))))
 
-  ;; Verifies that adjacent x86-64 opcode ceiling ranges (0..N) in doc-rel match live-max from src/xa_ir_asm.aln.
+  ;; Verifies that adjacent x86-64 opcode ceiling ranges (0..N) in doc-rel match live-max from resolved src-rel.
+  (def sde-check-x64-opcode-doc-at ((doc-rel str) (lines (list str)) (live-max i64) (src-rel str)) -> (list str)
+    (sde-check-x64-opcode-loop doc-rel lines 1 nil nil live-max src-rel nil))
+
+  ;; Verifies that adjacent x86-64 opcode ceiling ranges (0..N) in doc-rel match live-max from src/ir/xa_ir_asm.aln.
   (def sde-check-x64-opcode-doc ((doc-rel str) (lines (list str)) (live-max i64)) -> (list str)
-    (sde-check-x64-opcode-loop doc-rel lines 1 nil nil live-max nil))
+    (sde-check-x64-opcode-loop doc-rel lines 1 nil nil live-max "src/ir/xa_ir_asm.aln" nil))
   ;; ===========================================================================
   ;; Guard 5: [BENCH-OUTPUT-COUNT] Managed Benchmark Output & Chart Count Sync
   ;; ===========================================================================

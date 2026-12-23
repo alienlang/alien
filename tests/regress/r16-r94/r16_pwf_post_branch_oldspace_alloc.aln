@@ -1,5 +1,5 @@
 ;; regress: modes=o2,noa64
-;; Packed-put writable flags at -O2 (src/xa_air_opt_pwf.aln), checked on r16_pwf_post_branch_oldspace's loops and on
+;; Packed-put writable flags at -O2 (src/air/opt/xa_air_opt_pwf.aln), checked on r16_pwf_post_branch_oldspace's loops and on
 ;; copies of two of them here. (1) `--emit-air-l -O2` of that test: the loops with more than six loop-carried values
 ;; whose every trip stores (wide-fmax, wide-arms with a store in each arm, sw-wide, u8-mm, gc-wide) and the stores
 ;; behind a `case` jump table (sw-loop, sw-wide) test one loop-carried flag (a `pwfc-` header flag tested by `l.eq`)

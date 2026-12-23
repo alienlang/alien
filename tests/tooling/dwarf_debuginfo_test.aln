@@ -1165,12 +1165,12 @@
                        (check-row syms rows "build.lambdas" "tail.aln" (line-of src "(def build.lambdas"))))
              (check-stdlib-row syms rows))))))
 
-;; The embedded library function `xa-pvec-ref` has the row of its `(defun` in src/xa_stdlib_embed.aln (a runtime
+;; The embedded library function `xa-pvec-ref` has the row of its `(defun` in src/stdlib/xa_stdlib_embed.aln (a runtime
 ;; source, named relative to the checkout); [SKIP] when the test does not run from a checkout.
 (def check-stdlib-row ((syms any) (rows any)) -> i64 (!io !fs-ro)
-  (let ((embed "src/xa_stdlib_embed.aln"))
+  (let ((embed "src/stdlib/xa_stdlib_embed.aln"))
     (if (not (sh/file-p embed))
-      (progn (print "[SKIP] embedded library line rows: src/xa_stdlib_embed.aln not found") 0)
+      (progn (print "[SKIP] embedded library line rows: src/stdlib/xa_stdlib_embed.aln not found") 0)
       (let* ((sy (get syms "xa-pvec-ref"))
              (row (if (null sy) nil (row-for rows (car sy))))
              (txt (read-file embed))
@@ -1270,7 +1270,7 @@
                      "(def xa-dwa-mark-call-brackets (a b c d) a)\n"
                      "(def xa-dwa-cs-scan (a b c d e) nil)\n"
                      "(def xa-dwa-cs-mark (a b c) a)\n"))
-         (_w (write-file src-p (cat stubs (read-file "src/xa_dwarf_cfi.aln") "\n" tail "\n")))
+         (_w (write-file src-p (cat stubs (read-file "src/dwarf/xa_dwarf_cfi.aln") "\n" tail "\n")))
          (cr (run (list cli "--file" src-p "--bin" bin-p))))
     (if (not (fx= (car cr) 0))
       (check "CFI unit: compile xa_dwarf_cfi add-rsp-neg test" nil (cdr cr))
@@ -1317,7 +1317,7 @@
                      "(def xa-dwa-mark-call-brackets (a b c d) a)\n"
                      "(def xa-dwa-cs-scan (a b c d e) nil)\n"
                      "(def xa-dwa-cs-mark (a b c) a)\n"))
-         (_w (write-file src-p (cat stubs (read-file "src/xa_dwarf_cfi.aln") "\n" tail "\n")))
+         (_w (write-file src-p (cat stubs (read-file "src/dwarf/xa_dwarf_cfi.aln") "\n" tail "\n")))
          (cr (run (list cli "--file" src-p "--bin" bin-p))))
     (if (not (fx= (car cr) 0))
       (check "CFI unit: compile xa_dwarf_cfi raw-frame-saves test" nil (cdr cr))

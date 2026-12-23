@@ -170,7 +170,7 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
      never candidate module declarations. It separates typed **ABI infrastructure imports**
      (`env.__linear_memory` with validated memory limits and non-shared flag, mutable `i32`
      `env.__stack_pointer` when framed per
-     [`src/xa_be_wasm_vec_c.aln`](../../../src/xa_be_wasm_vec_c.aln#L2662-L2665) (lines 2662-2665), and
+     [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2662-L2665) (lines 2662-2665), and
      `env.__indirect_function_table` `funcref` strictly under `--allow-extern-c`) from **foreign function
      imports** validated by name, kind, and full Wasm signature against `--allow-extern-c`. It runs a
      **direct-call-graph SCC check** on decoded function bodies (rejecting direct recursion unless
@@ -178,7 +178,7 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
      `<= --max-stack-bytes`), restricts all `global.set` writes to `env.__stack_pointer` strictly to
      verified balanced prologue/epilogue frame transitions, audits internal element segments,
      default-denies all indirect calls (`call_indirect` and `return_call_indirect`, cf.
-     [`src/xa_obj_wasm.aln`](../../../src/xa_obj_wasm.aln#L2108-L2121) (lines 2108-2121)) without
+     [`src/obj/xa_obj_wasm.aln`](../../../src/obj/xa_obj_wasm.aln#L2108-L2121) (lines 2108-2121)) without
      `--allow-extern-c`, default-denies all table mutations (`table.init`, `table.set`, `table.grow`,
      `table.fill`, `table.copy`) and exported mutable tables, rejects forbidden `start` functions and
      shared/atomic memories, and rejects valid objects linked into policy-invalid modules. For an
@@ -208,8 +208,8 @@ capabilities:
   down directly: `and rsp, -A` (with unaligned `rbp` frame anchor) on x86-64, **`mov x9, sp; and sp, x9,
   #-A`** (encoded as `add x9, sp, #0; and sp, x9, #-A`, or `sub x9, sp, #F; and sp, x9, #-A` when folding
   fixed frame `F`, with unaligned `x29` frame anchor) on AArch64, and on `wasm32-none`
-  ([`src/xa_be_wasm_vec_c.aln`](../../../src/xa_be_wasm_vec_c.aln#L1885-L1901) (lines 1885-1901) and
-  [`src/xa_be_wasm_vec_c.aln`](../../../src/xa_be_wasm_vec_c.aln#L2400-L2406) (lines 2400-2406)) saving
+  ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L1885-L1901) (lines 1885-1901) and
+  [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2400-L2406) (lines 2400-2406)) saving
   `old_sp` in a Wasm local, forming `aligned_sp = (old_sp - fsz) & -A`, and restoring
   `env.__stack_pointer = old_sp` directly in the epilogue. Across all three targets, for every incoming
   16-byte-aligned `sp`, rounding down adds `0 .. (A - 16)` bytes of padding (exactly matching the
@@ -262,7 +262,7 @@ capabilities:
   and rejection on `wasm32-none`). Adds `(leaf-addr f) -> (c-fn ...)` across all three targets: x86-64
   `lea reg, [rip + sym]`, AArch64 `ADRP+ADD`, and Wasm32 `i32.const 0` with `R_WASM_TABLE_INDEX_SLEB`
   referencing the **function symbol** `f` (matching
-  [`src/xa_dwarf_a64.aln`](../../../src/xa_dwarf_a64.aln#L2483-L2506) (lines 2483-2506); distinct from
+  [`src/dwarf/xa_dwarf_a64.aln`](../../../src/dwarf/xa_dwarf_a64.aln#L2483-L2506) (lines 2483-2506); distinct from
   linear-memory `c-ptr`; rejected on `hw-isr`/`hw-isr-err` and `max-depth` SCC members). On
   `wasm32-none`, `(call-fn-ptr ...)` imports `env.__indirect_function_table` (`funcref`, `SYMTAB_TABLE` +
   `WASM_SYM_UNDEFINED`) and emits `call_indirect` with `R_WASM_TYPE_INDEX_LEB` (signature) and
@@ -482,18 +482,18 @@ section plumbing), `--allow-fp-simd`.
 **Exact Opcode Inventory (`> 418`), Cached `isa-dispatch`, and Ordered `with-fp-ctrl`:**
 
 - Live x86-64 opcode ceiling on `d3343ef220` is **`418`**
-  ([`src/xa_ir_asm.aln`](../../../src/xa_ir_asm.aln#L80) (line 80), `maxss-xx:418`). Existing YMM/ZMM opcodes
+  ([`src/ir/xa_ir_asm.aln`](../../../src/ir/xa_ir_asm.aln#L80) (line 80), `maxss-xx:418`). Existing YMM/ZMM opcodes
   are reused by explicit mnemonic. Net-new x86-64 opcodes start at **`419`** (YMM saturating
   `vpaddusb-yyy`/`vpsubusb-yyy`, 128-bit `vfmadd231ps-xxx`, 256-bit F16C `vcvtph2ps-yx`/`vcvtps2ph-xyi`,
   variable shifts `vpsllvd`/`vpsrlvd`/`vpsravd`, `stmxcsr`/`ldmxcsr`, and required `avx512bw`/`avx512dq`/
   `avx512vl`/`avx512vnni`/`avx512bf16` forms) in `src/xa_ir_asm_enc_p3.aln` (proposed), keeping the
-  max-opcode clause in `src/xa_ir_asm.aln` and updating `[X64-OPCODE-MAX]` docs.
+  max-opcode clause in `src/ir/xa_ir_asm.aln` and updating `[X64-OPCODE-MAX]` docs.
 - **Zero-CPUID Hot Path `isa-dispatch` (`--allow-isa <list>`):**
   Supported feature tags: `avx2`, `fma`, `f16c`, `sse4.1`, `avx512f`, `avx512bw`, `avx512dq`, `avx512vl`,
   `avx512vnni`, `avx512bf16` (x86-64); `neon-dotprod`, `neon-fp16`, `neon-i8mm`, `neon-bf16` (AArch64).
   To avoid per-call `CPUID` serialization and KVM VM exits, feature detection runs **once** via a cold
   probe helper (`CPUID.1:ECX.OSXSAVE` checked strictly before `XGETBV` XCR0 YMM/ZMM bits on x86-64,
-  matching [`src/xa_be_x64_isel_b.aln`](../../../src/xa_be_x64_isel_b.aln#L829-L860) (lines 829-860)) storing into
+  matching [`src/be/x64/xa_be_x64_isel_b.aln`](../../../src/be/x64/xa_be_x64_isel_b.aln#L829-L860) (lines 829-860)) storing into
   the compiler-owned `STB_LOCAL` profile symbol defined in Section 2 item 2 (or accepting a
   caller-supplied HWCAP feature word on AArch64 and on flat `--out-bin`). Hot callers route via
   **`(isa-dispatch ((feat ...) leaf-fast args...) ... (t leaf-base args...))`**, reading cached CPU
@@ -511,7 +511,7 @@ section plumbing), `--allow-fp-simd`.
 - **Ordered Scoped FP Control (`(with-fp-ctrl mode-bits body...)`):**
   Modeled as an ordered IR effect barrier with a mode token threaded onto in-scope FP ops so `-O2` LICM,
   CSE, and compile-time FP constant folding
-  ([`src/xa_air_opt_kb.aln`](../../../src/xa_air_opt_kb.aln#L1868-L1878) (lines 1868-1878)) cannot hoist, sink, or
+  ([`src/air/opt/xa_air_opt_kb.aln`](../../../src/air/opt/xa_air_opt_kb.aln#L1868-L1878) (lines 1868-1878)) cannot hoist, sink, or
   fold mode-dependent FP expressions inside or across scope boundaries. Saves `MXCSR` (x86-64) or both
   `FPCR` and `FPSR` (AArch64), masks strictly to supported control bits (FTZ/DAZ/rounding; rejecting
   reserved bits fail-closed), forbids `call-leaf`, `extern-c`, and `call-fn-ptr` inside `body`, routes
@@ -569,18 +569,18 @@ section plumbing), `--allow-fp-simd`.
     zero-filled. (Multi-return IPC projections remain a deferred follow-up via `let-mv`.)
 - **Required Backend and RA Fixes:**
   - Fix x86-64 `l.sys` RA fixed-uses and clobbers in
-    [`src/xa_air_ra.aln`](../../../src/xa_air_ra.aln#L897-L935) (lines 897-935) and
-    [`src/xa_air_ra.aln`](../../../src/xa_air_ra.aln#L1035) (line 1035) to reserve and clobber
+    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L897-L935) (lines 897-935) and
+    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L1035) (line 1035) to reserve and clobber
     `rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11`.
   - Keep Linux AArch64 `l.sys` RA clobbers at `x0..x5, x8` in
-    [`src/xa_be_a64_abi.aln`](../../../src/xa_be_a64_abi.aln#L1224-L1227) (lines 1224-1227) (matching the Linux
+    [`src/be/a64/xa_be_a64_abi.aln`](../../../src/be/a64/xa_be_a64_abi.aln#L1224-L1227) (lines 1224-1227) (matching the Linux
     ARM64 `svc #0` kernel ABI) and wire bare-metal `a64-svc0` in
-    [`src/xa_be_a64_abi.aln`](../../../src/xa_be_a64_abi.aln#L1233) (line 1233) to clobber `x0..x18` (matching
+    [`src/be/a64/xa_be_a64_abi.aln`](../../../src/be/a64/xa_be_a64_abi.aln#L1233) (line 1233) to clobber `x0..x18` (matching
     `a64-hvc0`/`a64-smc0`).
   - Add an explicit non-Linux target guard in
-    [`src/xa_be_x64_isel_c.aln`](../../../src/xa_be_x64_isel_c.aln#L888) (line 888).
-  - Update [`src/xa_air_verify.aln`](../../../src/xa_air_verify.aln#L1547-L1559) (lines 1547-1559) and
-    [`src/xa_air_verify.aln`](../../../src/xa_air_verify.aln#L2554) (line 2554) to authorize numeric `l.sys`
+    [`src/be/x64/xa_be_x64_isel_c.aln`](../../../src/be/x64/xa_be_x64_isel_c.aln#L888) (line 888).
+  - Update [`src/air/xa_air_verify.aln`](../../../src/air/xa_air_verify.aln#L1547-L1559) (lines 1547-1559) and
+    [`src/air/xa_air_verify.aln`](../../../src/air/xa_air_verify.aln#L2554) (line 2554) to authorize numeric `l.sys`
     strictly from the driver's CLI `--allow-syscall` policy (never via in-module metadata).
 - **Independent Verifier Contract (`tools/xa_ir_verify.aln` + `tools/ir_verify/xa_irv_fs_p3.aln` (proposed)):**
   CLI `--allow-syscall` and `--target` are the sole policy authority. Plain `--strict-unpriv` rejects
@@ -606,7 +606,7 @@ section plumbing), `--allow-fp-simd`.
 `S3-2` (for `tools/ir_verify/xa_irv_wasm_fs.aln` Wasm32 stack-budget and multivalue auditing).
 
 1. **Cost-Gated Small `def-` Inlining (Extending Existing AIR-L Inliner):**
-   Extends [`src/xa_air_opt_airl_c.aln`](../../../src/xa_air_opt_airl_c.aln#L1409) (line 1409) via a sibling
+   Extends [`src/air/opt/xa_air_opt_airl_c.aln`](../../../src/air/opt/xa_air_opt_airl_c.aln#L1409) (line 1409) via a sibling
    helper in `src/xa_fs_s3_p3.aln` (proposed). Indexes call sites once in `O(E)`, budgets copied ops,
    excludes address-taken (`leaf-addr`) and recursive callees, never inlines across incompatible
    `(attrs (isa ...))` sets, and at `-Os` inlines only when `(sites - 1) * callee_size <= sites *
@@ -618,7 +618,7 @@ section plumbing), `--allow-fp-simd`.
    ARM64 `x29`/`x30` frame chains). Emits valid DWARF CFI/unwind info and extends `xav-raw-s-t2-verify-mod`.
 3. **Multi-Word Scalar Returns `(values T0 T1)` With Extended `let-mv` Expansion:**
    Because live `let-mv`
-   ([`src/xa_air_rt_expand.aln`](../../../src/xa_air_rt_expand.aln#L2850-L2878) (lines 2850-2878),
+   ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln#L2850-L2878) (lines 2850-2878),
    [`docs/alien-s.md`](../../alien-s.md) (line 94)) currently accepts only `i64|u64` bindings on recognized
    multi-result ISA intrinsics, Wave `S3-5` adds **net-new typed `let-mv` expansion and verifier
    support** for `(let-mv ((a T0) (b T1)) (call-leaf ...) body...)` with per-result ABI classes (`i64`,
@@ -642,7 +642,7 @@ section plumbing), `--allow-fp-simd`.
    x9, #-A`), failure/trap paths, and downstream SCCs; opaque `extern-c` / `extern-leaf` / `call-fn-ptr`
    edges are rejected inside a certified stack-budget graph unless supplied with a separately trusted
    stack bound. On `wasm32-none`
-   ([`src/xa_be_wasm_vec_c.aln`](../../../src/xa_be_wasm_vec_c.aln#L2367-L2401) (lines 2367-2401)),
+   ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2367-L2401) (lines 2367-2401)),
    `xa_irv_wasm_fs.aln` certifies **two separate bounds**: activation depth (`<= N + 1` calls across the
    SCC, noting native Wasm engine call-stack capacity is host-dependent) and linear-memory shadow-stack
    bytes (`<= --max-stack-bytes <B>` against the integrator's linear-stack reservation).
@@ -773,7 +773,7 @@ and AArch64 nested EL0 exception veneers
 **AArch64 EL1 `--allow-priv-isa` Intrinsics (`--target aarch64-none --allow-priv-isa` only):**
 
 - Adds 11 net-new EL1 sysregs to `xa-air-a64-sysreg-info`
-  ([`src/xa_air.aln`](../../../src/xa_air.aln#L2132-L2161) (lines 2132-2161)) plus strict-mode sync for
+  ([`src/air/xa_air.aln`](../../../src/air/xa_air.aln#L2132-L2161) (lines 2132-2161)) plus strict-mode sync for
   `TTBR0_EL1` (`16640`, already hardcoded in
   [`tools/ir_verify/xa_irv_a64_frame.aln`](../../../tools/ir_verify/xa_irv_a64_frame.aln#L177-L196) (lines 177-196)),
   yielding 12 EL1 sysregs verified against `llvm-mc`: `SCTLR_EL1` (rw), `TCR_EL1` (rw), `MAIR_EL1` (rw),
@@ -796,7 +796,7 @@ and AArch64 nested EL0 exception veneers
   `PT_LOAD` segments (`RX` `.text`, `R` `.rodata`/blobs, `RW` `.data`/`.bss`) with optional
   `--rodata-addr` / `--data-addr` overrides. Every segment independently preserves the live per-segment
   rules at
-  [`src/xa_comp_mod_freestanding.aln`](../../../src/xa_comp_mod_freestanding.aln#L1646-L1671) (lines 1646-1671)
+  [`src/comp/xa_comp_mod_freestanding.aln`](../../../src/comp/xa_comp_mod_freestanding.aln#L1646-L1671) (lines 1646-1671)
   (checked page-rounded extent, canonical low/high 48-bit VA half without crossing the non-canonical hole,
   low PA range, and zero address wraparound) before pairwise VA/PA overlap and exact per-relocation-site
   signed displacement checks (`[-2^31, 2^31 - 1]` for x86-64 `PC32`, `[-4 GiB, +4 GiB)` page delta for
@@ -855,14 +855,14 @@ and AArch64 nested EL0 exception veneers
 ### 4.1 Saturated Files and Reconciled Sibling Module Plan
 
 Live line counts at `d3343ef220` on saturated compiler/verifier files:
-[`src/xa_be_x64_api.aln`](../../../src/xa_be_x64_api.aln) (3,000), `tools/ir_verify/xa_irv_a64_frame.aln`
-(3,000), `src/xa_obj_wasm.aln` (2,999), `src/xa_air.aln` (2,981), `src/xa_ir_asm.aln` (2,980),
-[`src/xa_ir_asm_enc.aln`](../../../src/xa_ir_asm_enc.aln) (2,980),
-[`src/xa_be_x64_leaf.aln`](../../../src/xa_be_x64_leaf.aln) (2,980),
-[`src/xa_obj_elf.aln`](../../../src/xa_obj_elf.aln) (2,975), `src/xa_comp_mod_freestanding.aln` (2,975),
-[`src/xa_air_rt.aln`](../../../src/xa_air_rt.aln) (2,975),
-[`src/xa_be_a64.aln`](../../../src/xa_be_a64.aln) (2,968), `src/xa_be_x64_isel_c.aln` (2,945), and
-`src/xa_be_x64_isel_b.aln` (2,917). Freestanding Wasm32 object emission lives in `src/xa_be_wasm_vec_c.aln`
+[`src/be/x64/xa_be_x64_api.aln`](../../../src/be/x64/xa_be_x64_api.aln) (3,000), `tools/ir_verify/xa_irv_a64_frame.aln`
+(3,000), `src/obj/xa_obj_wasm.aln` (2,999), `src/air/xa_air.aln` (2,981), `src/ir/xa_ir_asm.aln` (2,980),
+[`src/ir/xa_ir_asm_enc.aln`](../../../src/ir/xa_ir_asm_enc.aln) (2,980),
+[`src/be/x64/xa_be_x64_leaf.aln`](../../../src/be/x64/xa_be_x64_leaf.aln) (2,980),
+[`src/obj/xa_obj_elf.aln`](../../../src/obj/xa_obj_elf.aln) (2,975), `src/comp/xa_comp_mod_freestanding.aln` (2,975),
+[`src/air/rt/xa_air_rt.aln`](../../../src/air/rt/xa_air_rt.aln) (2,975),
+[`src/be/a64/xa_be_a64.aln`](../../../src/be/a64/xa_be_a64.aln) (2,968), `src/be/x64/xa_be_x64_isel_c.aln` (2,945), and
+`src/be/x64/xa_be_x64_isel_b.aln` (2,917). Freestanding Wasm32 object emission lives in `src/be/wasm/xa_be_wasm_vec_c.aln`
 (2,838 LOC), while the other nine `src/xa_be_wasm*.aln` files sit at `2,948..2,998` LOC
 (`xa_be_wasm_vec.aln` 2,948, `xa_be_wasm_vec_b.aln` 2,952, `xa_be_wasm_isel.aln` 2,969, through
 `xa_be_wasm_media_leaf.aln` 2,998).
@@ -878,7 +878,7 @@ saturated files with dispatch-only hooks:
   [`tests/alien_s/run_alien_s_num_selftest.aln`](../../../tests/alien_s/run_alien_s_num_selftest.aln),
   plus `[COMPILER-MOD-COUNT]` docs):
   - `src/xa_ir_asm_enc_p3.aln` (proposed; new x86-64 opcode encoders starting at `419` for `S3-2` `fs:`,
-    `S3-3` SIMD, `S3-6` priv ISA; max-opcode clause stays in `src/xa_ir_asm.aln`)
+    `S3-3` SIMD, `S3-6` priv ISA; max-opcode clause stays in `src/ir/xa_ir_asm.aln`)
   - `src/xa_fs_s3_syscall.aln` (proposed; `S3-4`)
   - `src/xa_fs_s3_static.aln` and `src/xa_obj_fs_static.aln` (proposed; `S3-2`)
   - `src/xa_fs_s3_priv.aln` (proposed; `S3-6`)

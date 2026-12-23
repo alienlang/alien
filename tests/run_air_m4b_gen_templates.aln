@@ -14,16 +14,16 @@
 (import sh :as sh)
 (import testkit :as tk)
 
-;; Return the shard names in the order src/xa_air_rt_x64_tmpl.aln lists their tables; the generator's manifest must
+;; Return the shard names in the order src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln lists their tables; the generator's manifest must
 ;; agree, so adding or renaming a shard fails closed here instead of silently dropping routines.
 (def shard-names ()
   (list "core" "num" "data" "sys" "sb" "par" "pal"))
 
 ;; Return the module that holds the reader and the shard list.
-(def tmpl-module () "src/xa_air_rt_x64_tmpl.aln")
+(def tmpl-module () "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln")
 
 ;; Return the generated module that holds one shard's table.
-(def shard-module (name) (cat "src/xa_air_rt_x64_tmpl_" name ".aln"))
+(def shard-module (name) (cat "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_" name ".aln"))
 
 ;; Return the compiler-side generator source appended to the live compiler.
 (def gen-source () "tests/air_m4b_gen_templates.aln")

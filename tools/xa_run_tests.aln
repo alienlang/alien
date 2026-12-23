@@ -175,28 +175,45 @@
 
 ;; Test whether path is a non-symlink regular file with at least one read permission bit via sys-lstat.
 (def xrt-plain-reg-file-p (path) !fs-ro
-  (if (or (not (stringp path)) (fx= (len path) 0))
-    nil
+  (if (or (not (stringp path)) (fx= (len path) 0)) nil
     (let ((st (sys-lstat path)))
-      (and (not (null st))
-           (not (nth 3 st))
-           (fx= (fxand (nth 2 st) 61440) 32768)
-           (not (fx= (fxand (nth 2 st) 292) 0))))))
+      (and (not (null st)) (not (nth 3 st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 292) 0))))))
 
 ;; Filter sys-readdir entries (excluding hidden dotfiles) by prefix, suffix, exclusion, and regular-file status.
 (def xrt-filter-dir-files (abs-dir rel-dir entries pfx sfx excl acc) !fs-ro
-  (if (null entries)
-    (s/sort-strings acc)
+  (if (null entries) (s/sort-strings acc)
+    (let* ((nm (car entries))
+           (ok (and (fx> (len nm) 0) (not (fx= (at nm 0) 46)) (or (fx= (len pfx) 0) (s/starts-with nm pfx))
+                    (or (fx= (len sfx) 0) (s/ends-with nm sfx)) (or (null excl) (not (equal nm excl)))
+                    (sh/file-p (sh/path-join abs-dir nm)))))
+      (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl (if ok (cons (sh/path-join rel-dir nm) acc) acc)))))
+
+;; Tail-recursively process directory entries for `xrt-src-files`, failing closed on `lstat` errors or symlinks.
+(def- xrt-src-files-step (abs-d rel-d entries excl work acc) (!fs-ro !try)
+  (if (null entries) (xrt-src-files-work work excl acc)
     (let ((nm (car entries)))
-      (if (and (fx> (len nm) 0)
-               (not (fx= (at nm 0) 46))
-               (or (fx= (len pfx) 0) (s/starts-with nm pfx))
-               (or (fx= (len sfx) 0) (s/ends-with nm sfx))
-               (or (null excl) (not (equal nm excl)))
-               (sh/file-p (sh/path-join abs-dir nm)))
-        (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl
-                              (cons (sh/path-join rel-dir nm) acc))
-        (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl acc)))))
+      (if (or (fx= (len nm) 0) (equal nm ".") (equal nm "..")) (xrt-src-files-step abs-d rel-d (cdr entries) excl work acc)
+        (let* ((abs-p (sh/path-join abs-d nm)) (rel-p (sh/path-join rel-d nm)) (r (xa-try (lambda () (sys-lstat abs-p)))))
+          (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)))) (error (cat "xrt-src-files: lstat failed: " abs-p))
+            (let ((k (fxand (nth 2 (at r 1)) 61440)))
+              (cond ((fx= k 40960) (error (cat "xrt-src-files: symlink forbidden under src/: " rel-p)))
+                    ((fx= k 16384) (xrt-src-files-step abs-d rel-d (cdr entries) excl (cons (cons abs-p rel-p) work) acc))
+                    ((and (fx= k 32768) (s/ends-with nm ".aln") (not (and (equal rel-d "src") (not (null excl)) (equal nm excl))))
+                     (xrt-src-files-step abs-d rel-d (cdr entries) excl work (cons rel-p acc)))
+                    (t (xrt-src-files-step abs-d rel-d (cdr entries) excl work acc))))))))))
+
+;; Tail-recursively drain pending `(abs-dir . rel-dir)` worklist for `xrt-src-files`, failing closed on unreadable dirs.
+(def- xrt-src-files-work (work excl acc) (!fs-ro !try)
+  (if (null work) (s/sort-strings acc)
+    (let* ((cur (car work)) (es (sys-readdir-result (car cur))))
+      (if (numberp es) (error (cat "xrt-src-files: cannot read dir " (car cur) " (errno " (str es) ")"))
+        (xrt-src-files-step (car cur) (cdr cur) es excl (cdr work) acc)))))
+
+;; List sorted repo-relative `.aln` modules recursively under `repo-root/src` (fail-closed on unreadable dirs/symlinks).
+(def xrt-src-files (repo-root) (!fs-ro !try)
+  (let ((abs-dir (sh/path-join repo-root "src")))
+    (if (not (xrt-lstat-kind-p abs-dir 16384)) (error (cat "xrt-src-files: missing, symlink, or non-dir: " abs-dir))
+      (xrt-src-files-work (list (cons abs-dir "src")) "xa_compiler_all.aln" nil))))
 
 ;; List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
 (def xrt-list-matching-files (repo-root rel-dir pfx sfx excl) !fs-ro
@@ -204,11 +221,6 @@
     (if (not (sh/dir-p abs-dir))
       nil
       (xrt-filter-dir-files abs-dir rel-dir (sys-readdir abs-dir) pfx sfx excl nil))))
-
-;; Concatenate the .aln files of each pillar package directory in rel-dirs, in list order.
-(def- xrt-list-pillar-files (repo-root rel-dirs) !fs-ro
-  (if (null rel-dirs) nil
-    (append (xrt-list-matching-files repo-root (car rel-dirs) "" ".aln" nil) (xrt-list-pillar-files repo-root (cdr rel-dirs)))))
 
 ;; Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
 (def- xrt-parse-proc-env-loop ((buf str) (pos i64) (n i64) (want xrt-str-set) (acc (map str str))) -> (map str str)
@@ -891,21 +903,19 @@
                        (cons (cat "duplicate top-level definition in " rel ":\n" (string-join dups "\n") "\n") out1))))
           (xrt-dup-defs-tools-loop root-dir (cdr files) out2 (or fail-p (not (null bad)) (not (null dups)))))))))
 
-;; Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
-(def xrt-dup-defs-check ((root-dir str)) -> xrt-cmd-res !fs-ro
-  (let* ((tool-files (xrt-list-matching-files root-dir "tools" "" ".aln" nil))
-         (src-files (xrt-list-matching-files root-dir "src" "xa_" ".aln" "xa_compiler_all.aln")))
-    (bind ((fail1 bool) (out1 xrt-str-list)) (xrt-dup-defs-tools-loop root-dir tool-files nil nil)
-      (bind ((src-names xrt-str-list) (src-bad xrt-str-list)) (xrt-collect-def-names-files root-dir src-files nil nil)
-        (let* ((src-dups (xrt-dup-names-only src-names))
-               (out1b (if (null src-bad) out1 (cons (xrt-unterminated-msg src-bad) out1)))
-               (fail2 (or fail1 (not (null src-bad)) (not (null src-dups))))
-               (out2 (if (null src-dups)
-                       out1b
-                       (cons (cat "duplicate top-level definition across src/xa_*.aln:\n"
-                                  (string-join src-dups "\n") "\n")
-                             out1b))))
-          (vec (if fail2 1 0) (bytes-concat (reverse out2)) ""))))))
+;; Check tools/*.aln (per file) and src/**/*.aln (across modules, excluding src/xa_compiler_all.aln) for duplicate defs.
+(def xrt-dup-defs-check ((root-dir str)) -> xrt-cmd-res (!fs-ro !try)
+  (let ((sr (xa-try (lambda () (xrt-src-files root-dir)))))
+    (if (not (eq (at sr 0) 'ok)) (vec 1 "" (cat (str (at sr 1)) "\n"))
+      (let ((tool-files (xrt-list-matching-files root-dir "tools" "" ".aln" nil)) (src-files (at sr 1)))
+        (bind ((fail1 bool) (out1 xrt-str-list)) (xrt-dup-defs-tools-loop root-dir tool-files nil nil)
+          (bind ((src-names xrt-str-list) (src-bad xrt-str-list)) (xrt-collect-def-names-files root-dir src-files nil nil)
+            (let* ((src-dups (xrt-dup-names-only src-names))
+                   (out1b (if (null src-bad) out1 (cons (xrt-unterminated-msg src-bad) out1)))
+                   (fail2 (or fail1 (not (null src-bad)) (not (null src-dups))))
+                   (out2 (if (null src-dups) out1b
+                           (cons (cat "duplicate top-level definition across src/**/*.aln:\n" (string-join src-dups "\n") "\n") out1b))))
+              (vec (if fail2 1 0) (bytes-concat (reverse out2)) ""))))))))
 
 ;; Scan one line of tools/bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
 (def xrt-scan-vm-builtins-line (ln pos n have)
@@ -1055,23 +1065,12 @@
 
 ;; Canonical ordered list of the compiler modules matching Makefile COMPILER_MODULES.
 (def xrt-compiler-modules ()
-  (list "src/xa_ir_asm.aln" "src/xa_ir_asm_enc.aln" "src/xa_obj_elf.aln" "src/xa_obj_macho.aln" "src/xa_obj_coff.aln" "src/xa_obj_wasm.aln" "src/xa_stdlib.aln"
-        "src/xa_stdlib_embed.aln" "src/xa_air.aln" "src/xa_air_fmt.aln" "src/xa_air_verify.aln" "src/xa_air_verify_term.aln" "src/xa_air_verify_b.aln" "src/xa_air_lower.aln" "src/xa_air_lower_plan.aln" "src/xa_air_lower_expr.aln" "src/xa_air_lower_mod.aln" "src/xa_air_lower_dual.aln" "src/xa_air_lower_h2l.aln" "src/xa_air_lower_h2l_ops.aln" "src/xa_air_lower_h2l_flow.aln" "src/xa_air_lower_tvec.aln" "src/xa_ffi_abi.aln"
-        "src/xa_air_rt.aln" "src/xa_air_rt_expand.aln" "src/xa_air_rt_core.aln" "src/xa_air_rt_core_str.aln" "src/xa_air_rt_link.aln" "src/xa_air_rt_link_b.aln" "src/xa_air_rt_pal.aln" "src/xa_air_rt_pal_ffi.aln" "src/xa_air_rt_pal_lib.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_num_big.aln" "src/xa_air_rt_w1_data.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_hamt_b.aln" "src/xa_air_rt_w1_data_str.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_data_bytes.aln" "src/xa_air_rt_w1_data_poly.aln" "src/xa_air_rt_w1_data_aead.aln" "src/xa_air_rt_w1_data_blake2b.aln" "src/xa_air_rt_w1_data_sha1.aln" "src/xa_air_rt_w1_data_hmac.aln" "src/xa_air_rt_w1_data_modexp.aln" "src/xa_air_rt_w1_data_siv.aln" "src/xa_air_rt_w1_data_zc_crypto.aln"
-        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w1_sys_gc.aln" "src/xa_air_rt_w1_sys_gc_b.aln" "src/xa_air_rt_w1_sys_io.aln" "src/xa_air_rt_w1_fd.aln" "src/xa_air_rt_w1_r5.aln" "src/xa_air_rt_w1_uring.aln" "src/xa_air_rt_w1_otel.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_sb_iso.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_lock.aln" "src/xa_air_rt_w2_par_pool.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_x64_tmpl.aln"
-        "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
-        "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
-        "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt_dense.aln" "src/xa_air_opt.aln" "src/xa_air_opt_b.aln" "src/xa_air_opt_b_b.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_ipa.aln" "src/xa_air_opt_ipa_ret.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a_b.aln" "src/xa_air_opt_airl_a2.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_loop_inv.aln" "src/xa_air_opt_simd_bce.aln" "src/xa_air_opt_loop_vec.aln" "src/xa_air_opt_loop_vec_u8.aln" "src/xa_air_opt_loop_vec_f32.aln" "src/xa_air_opt_loop_vec_f32_b.aln" "src/xa_air_opt_loop_vec_f32_c.aln" "src/xa_air_opt_loop_slp.aln" "src/xa_air_opt_vec_alias.aln" "src/xa_air_opt_loop_bw.aln" "src/xa_air_opt_vec_outer.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_c.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_airl_b_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_pgo.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln" "src/xa_be_x64_tramp.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_leaf_iv.aln" "src/xa_be_leaf_rw.aln" "src/xa_be_leaf_rw2.aln" "src/xa_be_leaf_rw3.aln" "src/xa_be_leaf_unify.aln" "src/xa_be_leaf_splice.aln" "src/xa_be_leaf_frame.aln" "src/xa_be_leaf_mir.aln" "src/xa_be_leaf_a64.aln" "src/xa_be_leaf_unwind.aln" "src/xa_be_leaf_meta.aln" "src/xa_be_x64_media_leaf.aln" "src/xa_be_x64_r5_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_peep.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_media_leaf.aln" "src/xa_be_a64_r5_leaf.aln" "src/xa_be_a64_r5_leaf_b.aln" "src/xa_be_a64_tramp.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln" "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln" "src/xa_be_wasm_vec_c.aln" "src/xa_be_wasm_diet.aln" "src/xa_be_wasm_cfg.aln" "src/xa_be_wasm_media_leaf.aln" "src/xa_be_wasm_r5_leaf.aln"
-        "src/xa_comp_mac.aln" "src/xa_comp_mac_struct.aln" "src/xa_comp_newtype.aln" "src/xa_comp_mac_match.aln" "src/xa_comp_mpat.aln" "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_expand_b.aln" "src/xa_comp_mac_hygiene.aln" "src/xa_comp_mac_module.aln" "src/xa_comp_traits.aln" "src/xa_comp_traits_mono.aln" "src/xa_comp_traits_prepass.aln" "src/xa_comp_traits_mp.aln" "src/xa_comp_traits_at.aln" "src/xa_comp_traits_xu.aln" "src/xa_comp_tref.aln" "src/xa_comp_trdyn.aln" "src/xa_comp_types.aln" "src/xa_comp_types_unify.aln" "src/xa_comp_types_join.aln" "src/xa_comp_types_bipoly.aln" "src/xa_comp_types_apply.aln" "src/xa_comp_types_chk.aln" "src/xa_comp_types_strict.aln" "src/xa_comp_nt_erase.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_air_opt_r2.aln" "src/xa_air_opt_r3.aln" "src/xa_air_opt_r3_b.aln" "src/xa_air_opt_r4.aln" "src/xa_air_opt_lsr.aln" "src/xa_air_opt_lsr_b.aln" "src/xa_air_opt_r5.aln" "src/xa_air_opt_r6.aln" "src/xa_air_opt_r7.aln" "src/xa_air_opt_r8.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln" "src/xa_comp_caps_check.aln" "src/xa_comp_borrow.aln" "src/xa_comp_effclaim.aln" "src/xa_comp_sym.aln" "src/xa_comp_vecn.aln" "src/xa_comp_vecn_lin.aln" "src/xa_comp_vecn_unify.aln" "src/xa_comp_cnt_bce.aln" "src/xa_comp_refine.aln" "src/xa_comp_refine_ctr.aln" "src/xa_comp_rec.aln" "src/xa_comp_rec_ty.aln" "src/xa_comp_mty.aln"
-        "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_xis.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_mod_lib_rt.aln" "src/xa_comp_mod_freestanding.aln" "src/xa_opt_notes.aln" "src/xa_air_opt_twin.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_modexp_x64.aln" "src/xa_comp_aead_a64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
-        "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
-        "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln"
-        "src/xa_acr_runtime_sched.aln" "src/xa_acr_dirty_io.aln"
-        "src/xa_acr_dirty_io_pool.aln" "src/xa_acr_reactor.aln" "src/xa_acr_reactor_uring.aln" "src/xa_acr_reactor_core.aln"
-        "src/xa_acr_reactor_net.aln" "src/xa_acr_reactor_node.aln" "src/xa_acr_reactor_tcp.aln" "src/xa_acr_uring_pbuf.aln"
-        "src/xa_acr_par.aln" "src/xa_acr_pass.aln" "src/xa_acr_compile.aln"
-        "src/xa_acr_compile_a64.aln"))
+  (list "src/ir/xa_ir_asm.aln" "src/ir/xa_ir_asm_enc.aln" "src/obj/xa_obj_elf.aln" "src/obj/xa_obj_macho.aln" "src/obj/xa_obj_coff.aln" "src/obj/xa_obj_wasm.aln" "src/stdlib/xa_stdlib.aln" "src/stdlib/xa_stdlib_embed.aln" "src/air/xa_air.aln" "src/air/xa_air_fmt.aln" "src/air/xa_air_verify.aln" "src/air/xa_air_verify_term.aln" "src/air/xa_air_verify_b.aln" "src/air/xa_air_lower.aln" "src/air/xa_air_lower_plan.aln" "src/air/xa_air_lower_expr.aln" "src/air/xa_air_lower_mod.aln" "src/air/xa_air_lower_dual.aln" "src/air/xa_air_lower_h2l.aln" "src/air/xa_air_lower_h2l_ops.aln" "src/air/xa_air_lower_h2l_flow.aln" "src/air/xa_air_lower_tvec.aln" "src/comp/xa_ffi_abi.aln"
+        "src/air/rt/xa_air_rt.aln" "src/air/rt/xa_air_rt_expand.aln" "src/air/rt/xa_air_rt_core.aln" "src/air/rt/xa_air_rt_core_str.aln" "src/air/rt/xa_air_rt_link.aln" "src/air/rt/xa_air_rt_link_b.aln" "src/air/rt/xa_air_rt_pal.aln" "src/air/rt/xa_air_rt_pal_ffi.aln" "src/xa_air_rt_pal_lib.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/air/rt/xa_air_rt_w1_num_big.aln" "src/air/rt/xa_air_rt_w1_data.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/air/rt/xa_air_rt_w1_data_hamt_b.aln" "src/air/rt/xa_air_rt_w1_data_str.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/air/rt/xa_air_rt_w1_data_bytes.aln" "src/air/rt/xa_air_rt_w1_data_poly.aln" "src/air/rt/xa_air_rt_w1_data_aead.aln" "src/air/rt/xa_air_rt_w1_data_blake2b.aln" "src/air/rt/xa_air_rt_w1_data_sha1.aln" "src/air/rt/xa_air_rt_w1_data_hmac.aln" "src/air/rt/xa_air_rt_w1_data_modexp.aln" "src/air/rt/xa_air_rt_w1_data_siv.aln" "src/air/rt/xa_air_rt_w1_data_zc_crypto.aln" "src/xa_air_rt_w1_sys.aln" "src/air/rt/xa_air_rt_w1_sys_gc.aln" "src/air/rt/xa_air_rt_w1_sys_gc_b.aln" "src/air/rt/xa_air_rt_w1_sys_io.aln" "src/air/rt/xa_air_rt_w1_fd.aln" "src/air/rt/xa_air_rt_w1_r5.aln" "src/air/rt/xa_air_rt_w1_uring.aln" "src/air/rt/xa_air_rt_w1_otel.aln" "src/xa_air_rt_w2_sb.aln" "src/air/rt/xa_air_rt_w2_sb_iso.aln" "src/air/rt/xa_air_rt_w2_par.aln" "src/air/rt/xa_air_rt_w2_par_lock.aln" "src/air/rt/xa_air_rt_w2_par_pool.aln" "src/air/rt/xa_air_rt_w2_par_tcp.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_num.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sys.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sb.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_par.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln"
+        "src/air/opt/xa_air_opt_dense.aln" "src/air/opt/xa_air_opt.aln" "src/air/opt/xa_air_opt_b.aln" "src/air/opt/xa_air_opt_b_b.aln" "src/air/opt/xa_air_opt_airh.aln" "src/air/opt/xa_air_opt_sroa.aln" "src/air/opt/xa_air_opt_ipa.aln" "src/air/opt/xa_air_opt_ipa_ret.aln" "src/air/opt/xa_air_opt_airl_a.aln" "src/air/opt/xa_air_opt_airl_a_b.aln" "src/air/opt/xa_air_opt_airl_a2.aln" "src/air/opt/xa_air_opt_licm.aln" "src/air/opt/xa_air_opt_loop.aln" "src/air/opt/xa_air_opt_loop_inv.aln" "src/air/opt/xa_air_opt_simd_bce.aln" "src/air/opt/xa_air_opt_loop_vec.aln" "src/air/opt/xa_air_opt_loop_vec_u8.aln" "src/air/opt/xa_air_opt_loop_vec_f32.aln" "src/air/opt/xa_air_opt_loop_vec_f32_b.aln" "src/air/opt/xa_air_opt_loop_vec_f32_c.aln" "src/air/opt/xa_air_opt_loop_slp.aln" "src/xa_air_opt_vec_alias.aln" "src/air/opt/xa_air_opt_loop_bw.aln" "src/air/opt/xa_air_opt_vec_outer.aln" "src/air/opt/xa_air_opt_kb.aln" "src/air/opt/xa_air_opt_airl_c.aln" "src/air/opt/xa_air_opt_airl_b.aln" "src/air/opt/xa_air_opt_airl_b_b.aln" "src/air/opt/xa_air_opt_pwf.aln" "src/air/xa_air_pgo.aln" "src/air/xa_air_ra.aln" "src/air/xa_air_ra_live.aln" "src/air/xa_air_ra_alloc.aln" "src/air/xa_air_ra_emit.aln" "src/be/x64/xa_be_x64.aln" "src/be/x64/xa_be_x64_isel_a.aln" "src/be/x64/xa_be_x64_isel_a2.aln" "src/be/x64/xa_be_x64_isel_b.aln" "src/be/x64/xa_be_x64_isel_c.aln" "src/be/x64/xa_be_x64_term.aln" "src/be/x64/xa_be_x64_peep.aln" "src/be/x64/xa_be_x64_peep_b.aln" "src/be/x64/xa_be_x64_opts_a.aln" "src/be/x64/xa_be_x64_opts_a2.aln" "src/be/x64/xa_be_x64_opts_b.aln" "src/be/x64/xa_be_x64_api.aln" "src/be/x64/xa_be_x64_api_b.aln" "src/be/x64/xa_be_x64_tramp.aln" "src/be/x64/xa_be_x64_leaf.aln" "src/be/xa_be_leaf_iv.aln" "src/be/xa_be_leaf_rw.aln" "src/be/xa_be_leaf_rw2.aln" "src/be/xa_be_leaf_rw3.aln" "src/be/xa_be_leaf_unify.aln" "src/be/xa_be_leaf_splice.aln" "src/be/xa_be_leaf_frame.aln" "src/be/xa_be_leaf_mir.aln" "src/be/xa_be_leaf_a64.aln" "src/be/xa_be_leaf_unwind.aln" "src/be/xa_be_leaf_meta.aln" "src/be/x64/xa_be_x64_media_leaf.aln" "src/be/x64/xa_be_x64_r5_leaf.aln" "src/be/a64/xa_be_a64.aln" "src/be/a64/xa_be_a64_asm_a.aln" "src/be/a64/xa_be_a64_asm_b.aln" "src/be/a64/xa_be_a64_elf.aln" "src/be/a64/xa_be_a64_abi.aln" "src/be/a64/xa_be_a64_isel_a.aln" "src/be/a64/xa_be_a64_isel_b.aln" "src/be/a64/xa_be_a64_term.aln" "src/be/a64/xa_be_a64_api_a.aln" "src/be/a64/xa_be_a64_api_b.aln" "src/be/a64/xa_be_a64_peep.aln" "src/be/a64/xa_be_a64_prog_a.aln" "src/be/a64/xa_be_a64_prog_b.aln" "src/be/a64/xa_be_a64_media_leaf.aln" "src/be/a64/xa_be_a64_r5_leaf.aln" "src/be/a64/xa_be_a64_r5_leaf_b.aln" "src/be/a64/xa_be_a64_tramp.aln" "src/be/wasm/xa_be_wasm.aln" "src/be/wasm/xa_be_wasm_isel.aln" "src/be/wasm/xa_be_wasm_isel_b.aln" "src/be/wasm/xa_be_wasm_vec.aln" "src/be/wasm/xa_be_wasm_vec_b.aln" "src/be/wasm/xa_be_wasm_vec_c.aln" "src/be/wasm/xa_be_wasm_diet.aln" "src/be/wasm/xa_be_wasm_cfg.aln" "src/be/wasm/xa_be_wasm_media_leaf.aln" "src/be/wasm/xa_be_wasm_r5_leaf.aln"
+        "src/comp/xa_comp_mac.aln" "src/comp/xa_comp_mac_struct.aln" "src/comp/xa_comp_newtype.aln" "src/comp/xa_comp_mac_match.aln" "src/comp/xa_comp_mpat.aln" "src/comp/xa_comp_mac_expand.aln" "src/comp/xa_comp_mac_expand_b.aln" "src/comp/xa_comp_mac_hygiene.aln" "src/comp/xa_comp_mac_module.aln" "src/comp/xa_comp_traits.aln" "src/comp/xa_comp_traits_mono.aln" "src/comp/xa_comp_traits_prepass.aln" "src/comp/xa_comp_traits_mp.aln" "src/comp/xa_comp_traits_at.aln" "src/comp/xa_comp_traits_xu.aln" "src/comp/xa_comp_tref.aln" "src/comp/xa_comp_trdyn.aln" "src/comp/xa_comp_types.aln" "src/comp/xa_comp_types_unify.aln" "src/comp/xa_comp_types_join.aln" "src/comp/xa_comp_types_bipoly.aln" "src/comp/xa_comp_types_apply.aln" "src/comp/xa_comp_types_chk.aln" "src/comp/xa_comp_types_strict.aln" "src/comp/xa_comp_nt_erase.aln" "src/comp/xa_comp_o2.aln" "src/comp/xa_comp_o2_rewrite.aln" "src/comp/xa_comp_o2_fbip.aln" "src/air/opt/xa_air_opt_r2.aln" "src/air/opt/xa_air_opt_r3.aln" "src/air/opt/xa_air_opt_r3_b.aln" "src/air/opt/xa_air_opt_r4.aln" "src/air/opt/xa_air_opt_lsr.aln" "src/air/opt/xa_air_opt_lsr_b.aln" "src/air/opt/xa_air_opt_r5.aln" "src/air/opt/xa_air_opt_r6.aln" "src/air/opt/xa_air_opt_r7.aln" "src/air/opt/xa_air_opt_r8.aln" "src/comp/xa_comp_o2_noalloc.aln" "src/comp/xa_comp_caps.aln" "src/comp/xa_comp_caps_check.aln" "src/comp/xa_comp_borrow.aln" "src/comp/xa_comp_effclaim.aln" "src/comp/xa_comp_sym.aln" "src/comp/xa_comp_vecn.aln" "src/comp/xa_comp_vecn_lin.aln" "src/comp/xa_comp_vecn_unify.aln" "src/comp/xa_comp_cnt_bce.aln" "src/comp/xa_comp_refine.aln" "src/comp/xa_comp_refine_ctr.aln" "src/comp/xa_comp_rec.aln" "src/comp/xa_comp_rec_ty.aln" "src/comp/xa_comp_mty.aln"
+        "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/comp/xa_comp_mod_xis.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln" "src/comp/xa_comp_mod_lib_rt.aln" "src/comp/xa_comp_mod_freestanding.aln" "src/comp/xa_opt_notes.aln" "src/air/opt/xa_air_opt_twin.aln" "src/comp/xa_comp_modscope.aln" "src/comp/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_simd_x64.aln" "src/comp/xa_comp_modexp_x64.aln" "src/comp/xa_comp_aead_a64.aln" "src/dwarf/xa_dwarf_cfi.aln" "src/dwarf/xa_dwarf.aln" "src/dwarf/xa_dwarf_obj.aln" "src/dwarf/xa_dwarf_stmt.aln" "src/dwarf/xa_dwarf_a64.aln" "src/dwarf/xa_dwarf_loc.aln"
+        "src/acr/xa_acr_driver.aln" "src/acr/xa_acr_x64_switch.aln" "src/acr/xa_acr_a64_switch.aln" "src/acr/xa_acr_links.aln" "src/acr/xa_acr_runtime.aln" "src/acr/xa_acr_runtime_core.aln" "src/acr/xa_acr_runtime_sched.aln" "src/acr/xa_acr_dirty_io.aln" "src/acr/xa_acr_dirty_io_pool.aln" "src/acr/xa_acr_reactor.aln" "src/acr/xa_acr_reactor_uring.aln" "src/acr/xa_acr_reactor_core.aln" "src/acr/xa_acr_reactor_net.aln" "src/acr/xa_acr_reactor_node.aln" "src/acr/xa_acr_reactor_tcp.aln" "src/acr/xa_acr_uring_pbuf.aln" "src/acr/xa_acr_par.aln" "src/acr/xa_acr_pass.aln" "src/acr/xa_acr_compile.aln" "src/acr/xa_acr_compile_a64.aln"))
 
 ;; True iff every byte in `s[i..n)` is an allowed stub compiler module path byte ([A-Za-z0-9._-/]).
 (def- xrt-stub-chars-ok-p (s i n)
@@ -1755,20 +1754,29 @@
       nil
       (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
 
+;; Tail-recursively prepend elements of `xs` onto `acc` in reverse order.
+(def- xrt-rev-onto (xs acc) (if (null xs) acc (xrt-rev-onto (cdr xs) (cons (car xs) acc))))
+
+;; Tail-recursively collect regular `.aln` files across an ordered list of pillar `lib/<sub/>` dirs preserving order.
+(def- xrt-list-pillar-files (repo-root dirs acc) !fs-ro
+  (if (null dirs) (reverse acc)
+    (xrt-list-pillar-files repo-root (cdr dirs)
+      (xrt-rev-onto (xrt-list-matching-files repo-root (car dirs) "" ".aln" nil) acc))))
+
 ;; Collect all source files checked by alien-fmt --check (excluding the generated build/xa_compiler_all.aln). The
 ;; stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
-(def xrt-fmt-check-files (repo-root) !fs-ro
-  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
+(def xrt-fmt-check-files (repo-root) (!fs-ro !try)
+  (let* ((src-fs (xrt-src-files repo-root))
          (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
          (tool-shard-fs (xrt-tool-shard-files repo-root))
          (tool-main-fs (list "tools/cli/xa_compiler_main.aln" "tools/mvc/alien_mvc.aln" "tools/ml/alien_serve.aln"
                              "tools/os_lean_extract.aln"))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
          (ml-fs (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil))
-         (pillar-fs (xrt-list-pillar-files repo-root (list "lib/db" "lib/mvc" "lib/web" "lib/browser" "lib/touch" "lib/surface"
-                                                           "lib/series" "lib/stats" "lib/num" "lib/text" "lib/doc" "lib/data"
-                                                           "lib/os" "lib/store" "lib/query" "lib/devtools" "lib/compress"
-                                                           "lib/jtools" "lib/http")))
+         (pillar-fs (xrt-list-pillar-files repo-root
+                      (list "lib/db" "lib/mvc" "lib/web" "lib/browser" "lib/touch" "lib/surface" "lib/series"
+                            "lib/stats" "lib/num" "lib/text" "lib/doc" "lib/data" "lib/os" "lib/store" "lib/query"
+                            "lib/devtools" "lib/compress" "lib/jtools" "lib/http") nil))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
@@ -2724,7 +2732,7 @@
     (xrt-st-check (fx= (car r3) 1) "case3 fail rc" f10)))
 
 ;; Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees.
-(def- xrt-st-dup-defs-cases (dd-root dd-tools dd-src f) (!io !fs)
+(def- xrt-st-dup-defs-cases (dd-root dd-tools dd-src f) (!io !fs !try)
   (let* (;; Case 3b: dup_defs_check rejects duplicates in tools/ (per-file) and src/ (cross-module) and ignores xa_compiler_all.aln
          (_m1 (sh/mkdir-p dd-tools))
          (_m2 (sh/mkdir-p dd-src))

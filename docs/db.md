@@ -326,22 +326,22 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 
 Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienDW, plus two pure CRC32C builtins:
 
-- **15 fd syscalls ([`src/xa_air_rt_w1_fd.aln`](../src/xa_air_rt_w1_fd.aln))**:
+- **15 fd syscalls ([`src/air/rt/xa_air_rt_w1_fd.aln`](../src/air/rt/xa_air_rt_w1_fd.aln))**:
   - `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8` (alias `fd-pwrite-u8-slice`), `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
   - Allocation calls: `fd-fallocate` (`fallocate(fd, 0, off, len)`: reserves and zero-extends EOF) and `fd-fallocate-keep-size` (`FALLOC_FL_KEEP_SIZE`: reserves blocks, EOF unchanged).
   - Error guards: a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing; `fd-fallocate*` return `-22` for `off < 0` or `len <= 0` and `-38` (`-ENOSYS`) on the Apple and Windows PAL.
-- **2 pure CRC32C builtins (`src/xa_air_rt_w1_fd.aln`, allowed under `--caps none`)**:
+- **2 pure CRC32C builtins (`src/air/rt/xa_air_rt_w1_fd.aln`, allowed under `--caps none`)**:
   - `(crc32c-u8-vec seed buf off len)` and `(crc32c-str seed s off len)` chain a finished Castagnoli CRC exactly like `dbt/crc32c-update`.
   - x86-64 uses the SSE4.2 `crc32` instruction (`rt_crc32c_hw`, about 18 ns per 128 bytes) when the startup CPUID probe (or, in C-hosted objects and libraries, the first call) finds SSE4.2 and `ALIEN_NO_SSE42=1` is unset; AArch64, Wasm and older x86-64 CPUs use a bit-identical slicing-by-4 loop (about 0.9 ns per byte).
-- **7 read-only `mmap` handle builtins ([`src/xa_air_rt_w1_uring.aln`](../src/xa_air_rt_w1_uring.aln))**:
+- **7 read-only `mmap` handle builtins ([`src/air/rt/xa_air_rt_w1_uring.aln`](../src/air/rt/xa_air_rt_w1_uring.aln))**:
   - `fd-mmap-ro` (`S_IFREG` + `fstat` EOF guard `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, and `fd-mmap-read-i64`.
   - Zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` allocate genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes.
-- **7 `io_uring` batch & persistent-ring builtins (`src/xa_air_rt_w1_uring.aln`)**:
+- **7 `io_uring` batch & persistent-ring builtins (`src/air/rt/xa_air_rt_w1_uring.aln`)**:
   - Ephemeral `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8`.
   - 64-slot persistent mapped ring handles: `uring-open` (maps SQ/CQ/SQEs once with `IORING_FEAT_SINGLE_MMAP` & transparent fallback) and `uring-close` (drains active users before unmap/close while preserving monotonic generation).
   - Direct submission: `uring-ring-pwrite-sync` and `uring-ring-pread-u8` (zero-GC direct `io_uring_enter` submission with `-EBUSY` concurrency guard and `>sq_entries` chunking).
   - In [`db.storage`](../lib/db/storage.aln), `disk-db-read-ckpt-mmap`, `disk-db-put-row-fast`, and `disk-db-exec-batch-uring` build directly on these primitives.
-- **8 pure SIMD gather-dot & best-first beam builtins ([`src/xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln), [`src/xa_air_rt_w1_data_bytes.aln`](../src/xa_air_rt_w1_data_bytes.aln), allowed under `--caps none`)**:
+- **8 pure SIMD gather-dot & best-first beam builtins ([`src/air/rt/xa_air_rt_w1_data.aln`](../src/air/rt/xa_air_rt_w1_data.aln), [`src/air/rt/xa_air_rt_w1_data_bytes.aln`](../src/air/rt/xa_air_rt_w1_data_bytes.aln), allowed under `--caps none`)**:
   - `f32-vec-dot-batch`, `f32-vec-dot-rows`, `f32-vec-dot-at` (4-row interleaved AVX2+FMA / NEON / scalar), `f64-beam-{reset,merge,pop,sort}`, `f32-beam-step`, and `f32-vec-rng-select`.
   - Powers [`db.vector`](../lib/db/vector.aln) with zero-allocation old-space FBIP updates when unshared and live `qemu-aarch64` parity.
 

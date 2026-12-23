@@ -11,9 +11,9 @@ Its preemptive reduction scheduling, isolated per-actor heaps, and link/supervis
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
 - **Compiler & runtime modules ([`src/`](../src/), 20 of 261 `COMPILER_MODULES`):**
-  - Core & switching: [`src/xa_acr_driver.aln`](../src/xa_acr_driver.aln), [`src/xa_acr_x64_switch.aln`](../src/xa_acr_x64_switch.aln), [`src/xa_acr_a64_switch.aln`](../src/xa_acr_a64_switch.aln), [`src/xa_acr_links.aln`](../src/xa_acr_links.aln), [`src/xa_acr_pass.aln`](../src/xa_acr_pass.aln), [`src/xa_acr_compile.aln`](../src/xa_acr_compile.aln), [`src/xa_acr_compile_a64.aln`](../src/xa_acr_compile_a64.aln).
-  - Runtime & parallelism: [`src/xa_acr_runtime.aln`](../src/xa_acr_runtime.aln), [`src/xa_acr_runtime_core.aln`](../src/xa_acr_runtime_core.aln), `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln).
-  - Reactor & `io_uring`: `src/xa_acr_reactor.aln`, `src/xa_acr_reactor_uring.aln`, `src/xa_acr_reactor_core.aln`, `src/xa_acr_reactor_net.aln`, `src/xa_acr_reactor_node.aln`, `src/xa_acr_reactor_tcp.aln`, [`src/xa_acr_uring_pbuf.aln`](../src/xa_acr_uring_pbuf.aln).
+  - Core & switching: [`src/acr/xa_acr_driver.aln`](../src/acr/xa_acr_driver.aln), [`src/acr/xa_acr_x64_switch.aln`](../src/acr/xa_acr_x64_switch.aln), [`src/acr/xa_acr_a64_switch.aln`](../src/acr/xa_acr_a64_switch.aln), [`src/acr/xa_acr_links.aln`](../src/acr/xa_acr_links.aln), [`src/acr/xa_acr_pass.aln`](../src/acr/xa_acr_pass.aln), [`src/acr/xa_acr_compile.aln`](../src/acr/xa_acr_compile.aln), [`src/acr/xa_acr_compile_a64.aln`](../src/acr/xa_acr_compile_a64.aln).
+  - Runtime & parallelism: [`src/acr/xa_acr_runtime.aln`](../src/acr/xa_acr_runtime.aln), [`src/acr/xa_acr_runtime_core.aln`](../src/acr/xa_acr_runtime_core.aln), `src/acr/xa_acr_runtime_sched.aln`, `src/acr/xa_acr_dirty_io.aln`, `src/acr/xa_acr_dirty_io_pool.aln`, [`src/acr/xa_acr_par.aln`](../src/acr/xa_acr_par.aln).
+  - Reactor & `io_uring`: `src/acr/xa_acr_reactor.aln`, `src/acr/xa_acr_reactor_uring.aln`, `src/acr/xa_acr_reactor_core.aln`, `src/acr/xa_acr_reactor_net.aln`, `src/acr/xa_acr_reactor_node.aln`, `src/acr/xa_acr_reactor_tcp.aln`, [`src/acr/xa_acr_uring_pbuf.aln`](../src/acr/xa_acr_uring_pbuf.aln).
 - **Standard libraries ([`lib/`](../lib/), 60 `lib/acr_*.aln` modules):**
   - **Supervision, OTP, ETS, hot reload, QoS, linear moves, refs & chaos (12):**
     - `acr_supervisor`: `link`, `unlink`, `spawn-link`, `trap-exit`, `exit-actor`, `start-supervisor`, `start-supervisor-opts` (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart windows).
@@ -83,10 +83,10 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 ### Context switching (x86-64 FSGSBASE and AArch64 `x28`)
 
-- **Linux x86-64 (`src/xa_acr_x64_switch.aln`):**
+- **Linux x86-64 (`src/acr/xa_acr_x64_switch.aln`):**
   - `rt_acr_ctx_switch(out_sp_ptr, in_sp, in_tc)` validates preconditions, saves SysV callee-saved GPRs (`rbx`, `rbp`, `r12`..`r15`), stores outgoing SP, switches `GS` to `in_tc`, switches `rsp`, and restores incoming callee-saves.
   - Scheduler init probes `/proc/self/auxv` for `HWCAP2_FSGSBASE` (overrideable via `ALIEN_ACR_FSGSBASE=0|1`), switching via a single `wrgsbase rdx` (`F3 48 0F AE DA`) with zero syscalls and falling back to `arch_prctl(ARCH_SET_GS, in_tc)`.
-- **Linux AArch64 (`src/xa_acr_a64_switch.aln`):**
+- **Linux AArch64 (`src/acr/xa_acr_a64_switch.aln`):**
   - `rt_acr_a64_ctx_switch` saves AAPCS64 integer and FP callee-saves (`x19`..`x27`, `x29`, `x30`, `d8`..`d15`), switches TC in `x28` and `TPIDR_EL0` without syscalls, maintains 16-byte SP alignment, and routes fresh frames through a non-returning trampoline (fail-stop exit `124`/`125`).
 
 ### Isolation, scheduling, work-stealing, pooling, and fault tolerance
@@ -99,7 +99,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - On wake, `rt_acr_stk_attach` restores TC and stack at the new slot top; when the heap block holds only pid boxes and pairs with no old-gen/remset/arena/FFI state, `rt_acr_park_heap_direct` copies and rebases roots without running GC (otherwise `rt_acr_park_restore` runs minor GC). OOM on re-attach reaps the actor cleanly as an `error` exit.
   - Deep stacks, live `xa-try`/arena/FFI state, and guard-page/legacy modes keep their slot. Small 1- or 2-arg spawns call directly from stack (`rt_acr_apply_list_entry`) without touching `TC+69800`. Backlog receivers pop a page of immediate messages into a private batch (`act+232`, unread count at `act+224` counted toward `ALIEN_ACR_MAX_MBOX`).
 - **Guarded stacks & stack-overflow containment:**
-  - `ALIEN_ACR_GUARD_PAGES=1` or `ALIEN_ACR_SLAB=0` maps a 4 KiB `PROT_NONE` guard page with 256 KiB runtime headroom plus `acr_max_frame` across `spawn` (`src/xa_acr_runtime.aln`) and `future`/`pmap` (`src/xa_acr_par.aln`).
+  - `ALIEN_ACR_GUARD_PAGES=1` or `ALIEN_ACR_SLAB=0` maps a 4 KiB `PROT_NONE` guard page with 256 KiB runtime headroom plus `acr_max_frame` across `spawn` (`src/acr/xa_acr_runtime.aln`) and `future`/`pmap` (`src/acr/xa_acr_par.aln`).
   - `rt_w1d_eq_rec` enforces a stack floor 16 KiB above the guard page, and `recv-match` compiles clause and `:after` bodies in tail position (`t27_recv_match_tco`), containing deep recursion or `equal` faults to the offending actor (`t15_small_stack_deep_equal`, `t16_guard_headroom`).
 - **M:N scheduler, direct handoff & work-stealing:**
   - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(allowed CPUs, online CPUs, 4))`, range `1..256`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), a 4x64-bit cache-line-separated sleeping-worker bitset (`acr_sleep_bits` + hardware `ctz`), and destination caching (`+104`/`+112`).
@@ -127,7 +127,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **Distinct `ST_WAITING_IO` (state 5):**
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
-- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
+- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/acr/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
 - **Linear packed-vector moves (`t44_acr_linear_send`):**
   - Sending a unique `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local PID lowers to `rt_acr_send_move`: on x86-64, `rt_acr_mv_detach` remaps whole 4 KiB data pages via `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)` (old-gen moves freely; reused nursery/ring regions draw on a 4,096-move `acr_mv_pin_budget`), shrinking the sender's vector to empty.
   - When the budget is spent, across VMAs, on non-4 KiB page sizes, or on AArch64 (qemu-user compatibility), it copies once and drops source pages with `MADV_DONTNEED`.
@@ -137,17 +137,17 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 ACR parks green actors waiting on supported kernel operations without blocking scheduler workers:
 
-- **Bounded dirty I/O thread pool ([worker routines](../src/xa_acr_dirty_io_pool.aln), [ABI wrappers](../src/xa_acr_dirty_io.aln)):**
+- **Bounded dirty I/O thread pool ([worker routines](../src/acr/xa_acr_dirty_io_pool.aln), [ABI wrappers](../src/acr/xa_acr_dirty_io.aln)):**
   - `ALIEN_ACR_DIRTY_WORKERS` sets each lane's base size. Offloads file reads/writes, directory/metadata ops, `fd-fdatasync`, `fd-fsync-dir`, `read-line`, `sys-exec`, and `proc-*` with off-heap arguments while callers park in `ST_WAITING_IO`.
   - On Linux and Apple (Darwin/iOS), filesystem syncs (`fd-fdatasync`, `fd-fsync-dir`) run on the slow lane separate from fast-lane regular-file `read-file`/`sys-stat`.
 - **File locks (`fd-flock`, Linux and Apple):**
   - Native main and non-blocking/unlock calls (`LOCK_NB`, `LOCK_UN`) run directly. Blocking green-actor locks try `LOCK_NB` first, parking on `EWOULDBLOCK` for slow-lane deferred retries (5 ms alone; backing off to 25 ms after four retries when others are queued, with separate deadline FIFOs and optional retry-worker expansion below pool cap).
   - Contended calls record `(st_dev, st_ino)` via `fstat` (on Linux) or normalized `rt_pal_fstat` (on Apple) and recheck before each retry (returning `-EBADF` / `-9` on mismatch). `fd-flock` and `fd-fdatasync` borrow the original descriptor without duplicating/closing it (preserving POSIX record locks); killing a parked actor does not issue `LOCK_UN`, so the descriptor owner or supervisor remains responsible for unlocking or closing.
   - `fd-open`, `fd-close`, `fd-size`, `fd-ftruncate`, `fd-fallocate*`, `fd-write-append`, and positional reads/writes run synchronously on both Linux and Apple.
-- **Linux socket reactor ([manifest](../src/xa_acr_reactor.aln), [shards](../src/xa_acr_reactor_core.aln), [io_uring](../src/xa_acr_reactor_uring.aln), [sockets](../src/xa_acr_reactor_net.aln), [nodes](../src/xa_acr_reactor_node.aln)):**
+- **Linux socket reactor ([manifest](../src/acr/xa_acr_reactor.aln), [shards](../src/acr/xa_acr_reactor_core.aln), [io_uring](../src/acr/xa_acr_reactor_uring.aln), [sockets](../src/acr/xa_acr_reactor_net.aln), [nodes](../src/acr/xa_acr_reactor_node.aln)):**
   - Worker-local `epoll` shards and fallback reactors multiplex `unix-*`, IPv4/IPv6 TCP/UDP, zero-copy `sendfile(2)`/`splice(2)` (`acr-net-sendfile*`, `acr-net-splice`, `acr-net-uring-probe`, `acr-http-send-file`), and distributed ACR v2 node transport.
   - The 1,048,576-slot demand-paged handle table (`MAP_NORESERVE` + `MADV_NOHUGEPAGE`, `fd < 1,048,576`, 40-bit generations, 64 cache-line-separated stripes, lock-free CAS borrow/release `rt_acr_tcp_fd_get`/`put`, `MSG_NOSIGNAL` writes) tracks per-fd waiters.
-  - TCP reads ([`src/xa_acr_reactor_tcp.aln`](../src/xa_acr_reactor_tcp.aln)) use a lazily reserved 64 KiB per-worker scratch buffer (re-derived after every park; non-worker threads use a 4 KiB stack buffer), leaving zero receive buffers resident while parked.
+  - TCP reads ([`src/acr/xa_acr_reactor_tcp.aln`](../src/acr/xa_acr_reactor_tcp.aln)) use a lazily reserved 64 KiB per-worker scratch buffer (re-derived after every park; non-worker threads use a 4 KiB stack buffer), leaving zero receive buffers resident while parked.
   - Each shard uses a deadline min-heap (O(1) next timeout, O(log N) insert/remove) with `epoll_pwait2` nanosecond waits (falling back to `epoll_pwait`).
   - `__acr_rt_tcp_sendfile` requires `!io` + `!fs-ro`, opens with `O_NONBLOCK|O_CLOEXEC` (`+ O_NOFOLLOW` in sandbox mode), and checks deadlines/kills. Readiness keys use `fd + 1` plus generation; close retires the handle before canceling waiters.
 
@@ -158,7 +158,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 
 ### Structured parallelism on green actors
 
-- `future`/`force`, `pmap`, `pmap-vec`, `pfold`, and `par-run` (`par-let`) run on [ACR's parallel runtime](../src/xa_acr_par.aln) under `--acr`, letting one program mix actors and fork-join on the same scheduler (`force` parks green actors).
+- `future`/`force`, `pmap`, `pmap-vec`, `pfold`, and `par-run` (`par-let`) run on [ACR's parallel runtime](../src/acr/xa_acr_par.aln) under `--acr`, letting one program mix actors and fork-join on the same scheduler (`force` parks green actors).
 - Read-only borrows of outer `!T`/`&T` inside `par-let` follow rules B1..B3. Spawned branches take private deep copies (`rt_acr_copy_capture`, or `rt_w2p_copy_capture` above 4 KiB / 16 KiB AArch64) so caller GC or unwind never reaches running branches; unmappable branches run lazily at join.
 - Large borrowed inputs remain cheaper on stock's zero-copy pool ([AIR runtime contract](air.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)).
 - `pfold` preserves the exact stock reduction tree (`clamp(n / 32, 1, 4096)` chunks across up to 256 green actors) for identical results across all worker counts and `alien-eval`. `spawn` rejects improper argument lists before creating an actor.
@@ -170,7 +170,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 
 ## 3. Compiler Preemption Pass and Post-RA CFG Verifier
 
-`src/xa_acr_pass.aln` runs on AIR-L after Stage 1 optimization and before register allocation (`src/xa_acr_compile.aln` on x86-64, `src/xa_acr_compile_a64.aln` on AArch64):
+`src/acr/xa_acr_pass.aln` runs on AIR-L after Stage 1 optimization and before register allocation (`src/acr/xa_acr_compile.aln` on x86-64, `src/acr/xa_acr_compile_a64.aln` on AArch64):
 
 1. **Static feature audit (fail-closed):** Walks user `call.rt`, `tailcall.rt`, `h.clo.new`, `l.sym.addr`, quotes, data, and `bclo-refs`. Rejects in-process JIT/sandboxes (`xa-jit-call`, `xa-jit-sandbox*`) and `mmap-file` (`node-listen`/`node-connect` rewrite onto non-blocking ACR dirty-I/O + HMAC-SHA256 transport).
 2. **Runtime rewriting:** Rewrites actor/parallel builtins (including first-class closures), routes `unix-*` and `acr_net` hooks to the socket reactor, routes filesystem/stdin/subprocess ops to the dirty pool, and lowers supervision/net hooks directly to `call.rt`/`tailcall.rt`.
@@ -207,7 +207,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1022). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1022). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`

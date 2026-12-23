@@ -324,7 +324,7 @@ build/alien-run bench/touch/render_iteration_gif.aln --combine
 ### Remaining Roadmap
 
 - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, Flutter, and React Native Fabric/Hermes builds.
-- Core [`src/xa_be_a64.aln`](../src/xa_be_a64.aln) `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
+- Core [`src/be/a64/xa_be_a64.aln`](../src/be/a64/xa_be_a64.aln) `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
 
 ---
 
