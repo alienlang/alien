@@ -16,7 +16,6 @@
           json-escape encode encode-pretty decode
           jget-str jget-int jget-f64 jget-bool jget-map jget-vec)
   (import json_scan :as scan)
-  (import internal_util :as _iu)
 
   ;; Persistent map representing a strict JSON object with string keys.
   (type (JsonObj v) (map str v))
@@ -937,6 +936,27 @@
           -1
           (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
 
+  ;; Encodes a Unicode scalar value (decode-str-unicode yields at most U+10FFFF) into out
+  ;; as 1..4 UTF-8 bytes via inline strbuf word pushes. Kept private: run_verify.aln imports
+  ;; sjson, so every sjson import joins the pinned `alien-tv --check-tcb-closure` driver TCB.
+  (def- push-utf8! ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048)
+       (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6))
+                                   (fxshl (fxor 128 (fxand cp 63)) 8))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12))
+                                     (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-u32! out
+         (fxor (fxor 240 (fxshr cp 18))
+               (fxor (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8)
+                     (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16)
+                           (fxshl (fxor 128 (fxand cp 63)) 24))))))))
+
   ;; Decodes a \uXXXX escape (and required paired \uYYYY for high surrogates), returning (values ok cp err next-pos).
   (def- decode-str-unicode ((s str) (j i64) (n i64)) -> (values bool i64 str i64)
     (let ((u1 (parse-hex4 s (fx+ j 2) n)))
@@ -986,7 +1006,7 @@
                 (bind ((ok bool) (cp i64) (err str) (nx i64)) (decode-str-unicode s j n)
                   (if (not ok)
                     (values nil err nx)
-                    (let (((o2 !strbuf) (_iu/push-utf8! o1 cp)))
+                    (let (((o2 !strbuf) (push-utf8! o1 cp)))
                       (parse-str-sb s nx (scan-str-stop s nx n) n o2)))))
                (t (values nil (cat "sjson: invalid escape sequence at offset " (str j)) j)))))))))
 

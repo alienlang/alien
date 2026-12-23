@@ -357,6 +357,16 @@
          (_23 (assert-ok-eq "dec-str-esc"
                 (j/decode "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u00e9\\u4e2d\\uD83D\\uDE80\"")
                 (cat "\"\\/" (bytes-byte 8) (bytes-byte 12) "\n\r\t" nul e-acute zhong rocket)))
+         (u8-edges (bytes-concat
+                     (list (bytes-byte 127) (bytes-byte 194) (bytes-byte 128) (bytes-byte 223)
+                           (bytes-byte 191) (bytes-byte 224) (bytes-byte 160) (bytes-byte 128)
+                           (bytes-byte 239) (bytes-byte 191) (bytes-byte 191) (bytes-byte 240)
+                           (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) (bytes-byte 244)
+                           (bytes-byte 143) (bytes-byte 191) (bytes-byte 191))))
+         (_23a (assert-ok-eq "dec-str-utf8-edges"
+                 (j/decode (cat "\"\\u007f\\u0080\\u07ff\\u0800\\uFFFF"
+                                "\\uD800\\uDC00\\uDBFF\\uDFFF\""))
+                 u8-edges))
          (d128-arr (cat (s/repeat "[" 128) (s/repeat "]" 128)))
          (d129-arr (cat (s/repeat "[" 129) (s/repeat "]" 129)))
          (d128-obj (cat (s/repeat "{\"a\":" 128) "1" (s/repeat "}" 128)))

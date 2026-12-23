@@ -14,7 +14,8 @@
 ;;;      site-tagged guard that reports `alloc_len > 256` through the traced `xa-t2s0-hit`: dense selftests at Stage-0
 ;;;      sizes, real `-O1` / `-O2` compiles byte-identical to native with exact oracles, and the Stage-0-sim self-compile
 ;;;      of `build/xa_compiler_all.aln` byte-identical to `build/alien-compiler`. Lane B modules must report zero sites;
-;;;      pre-existing RA / x86-64 / object-writer sites must EQUAL the exact pinned sets (24 workload, 36 self-compile).
+;;;      pre-existing RA / x86-64 / object-writer sites must EQUAL the exact pinned sets
+;;;      (24 workload, 29 self-compile).
 ;;;   6. Stage-0 VM hook scoping (only the exact compiler stub is rebound, also under `--gc-stress`) and `--self-test`.
 ;;;   7. A genuine large EH CFG (`catch-return` over a 150-arm dispatch: > 260 AIR-L blocks with an `h.catch.enter`
 ;;;      transfer and a `"handler"` root at `-O1` and `-O2`) and tri-target `-O1 == -O2 == -O2 --gc-size 65536` parity
