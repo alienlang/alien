@@ -444,10 +444,11 @@
   (if (and (>= kind 1) (<= kind 3)) (return (call-leaf am_uikit_pres_card kind io)))
   (return -1))
 
-;; syncChromeLayout blur frame over io[6] = {bounds x, y, w, h, safe top, safe bottom}: AMC_NAV (2) extends up by the
-;; safe top (1); AMC_TABBAR (3) with w >= 200 && h >= 44 insets (12, 4) into a floating capsule with io[4] = radius
-;; MIN(26, h / 2) (3), else extends down by the safe bottom (2). Other roles keep the bounds (0); NULL io -> -1.
-(def am_uikit_s_chrome_frame ((id i64) (io (ptr f64 mut))) -> i64
+;; syncChromeLayout blur frame over io[7] = {bounds x, y, w, h, safe top, safe bottom, view corner radius}: AMC_NAV (2)
+;; extends up by the safe top (1); AMC_TABBAR (3) with w >= 200 && h >= 44 insets (12, 4) into a floating capsule with
+;; io[4] = radius MIN(26, h / 2) (3), else extends down by the safe bottom (2); AMC_GLASS_PILL (4) keeps the bounds with
+;; io[4] = the view radius (4). Other roles keep the bounds (0); NULL io -> -1.
+(def am_uikit_s_chrome_frame_v2 ((id i64) (io (ptr f64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (let ((y f64 (ptr-load-f64 io 1)) (w f64 (ptr-load-f64 io 2)) (h f64 (ptr-load-f64 io 3)))
     (cond
@@ -468,6 +469,9 @@
       ((= id 3)
        (ptr-put-f64! io 3 (f64+ h (ptr-load-f64 io 5)))
        (return 2))
+      ((= id 4)
+       (ptr-put-f64! io 4 (ptr-load-f64 io 6))
+       (return 4))
       (t (return 0)))))
 
 ;; Hero transition AmHeroRect (6 x float: x, y, w, h, radius, opacity) -> out[6] = {bounds w, bounds h, center x,
@@ -820,20 +824,19 @@
       ((= ev 11) (return (bit-or 5 (bit-or 64 1280))))
       (t (return 0)))))
 
-;; `llround(clampFinite(gv[k], -32767, 32767, 0))` (ties away from zero) as a u32 two's-complement pan velocity in q[k].
-(def- am_uikit_vel_at ((gv (ptr f64)) (q (ptr u32 mut)) (k i64)) -> i64
+;; Pan velocity `llround(clampFinite(gv[k], -32767, 32767, 0))` (ties away from zero) as a u16 two's complement.
+(def- am_uikit_vel_at ((gv (ptr f64)) (k i64)) -> i64
   (let ((v f64 (ptr-load-f64 gv k)) (r i64 0))
     (if (= (f64-eq (f64- v v) 0.0) 1)
       (let* ((c f64 (cond ((= (f64-lt v -32767.0) 1) -32767.0) ((= (f64-gt v 32767.0) 1) 32767.0) (t v)))
              (ti i64 (f64->i64 c))
              (fr f64 (f64- c (i64->f64 ti))))
         (set! r (cond ((= (f64-ge fr 0.5) 1) (+ ti 1)) ((= (f64-le fr -0.5) 1) (- ti 1)) (t ti)))))
-    (ptr-put-u32! q k (bit-and r 4294967295))
-    (return r)))
+    (return (bit-and r 65535))))
 
-;; Pinch scale Q8 into q[6]: a begin stores clampFinite(gv[6], 0.01, 1000, 1) as the start scale gv[7] and pins 1.0;
+;; Pinch scale Q8: a begin stores clampFinite(gv[6], 0.01, 1000, 1) as the start scale gv[7] and pins 1.0;
 ;; else gv[6] / start with both clamped to [0.01, 1000] (non-finite scale -> start, start -> 1). Q8 clamps [16, 4096].
-(def- am_uikit_pinch_at ((gv (ptr f64 mut)) (q (ptr u32 mut)) (begin i64)) -> i64
+(def- am_uikit_pinch_at ((gv (ptr f64 mut)) (begin i64)) -> i64
   (let ((st f64 (ptr-load-f64 gv 7)) (sc f64 (ptr-load-f64 gv 6)) (rel f64 1.0))
     (if (!= begin 0)
       (progn
@@ -852,46 +855,58 @@
       (if (= (f64-lt u 16.0) 1) (set! u 16.0))
       (if (= (f64-gt u 4096.0) 1) (set! u 4096.0))
       (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))) (r i64 (if (= (f64-ge fr 0.5) 1) (+ ti 1) ti)))
-        (ptr-put-u32! q 6 r)
         (return r)))))
+
+;; Stores the AMEV record args {a0, a1, a2, a4} (low 32 bits each) into q[0..3].
+(def- am_uikit_args4 ((q (ptr u32 mut)) (a0 i64) (a1 i64) (a2 i64) (a4 i64)) -> i64
+  (ptr-put-u32! q 0 (bit-and a0 4294967295))
+  (ptr-put-u32! q 1 (bit-and a1 4294967295))
+  (ptr-put-u32! q 2 (bit-and a2 4294967295))
+  (ptr-put-u32! q 3 (bit-and a4 4294967295))
+  (return 0))
+
+;; AM_EV_PAN args for phase ph over the Q4 location / translation q[0..3]: {dx, (u16 vx) << 16 | u16 vy, dy, ph} with
+;; the translation zeroed at begin and the velocity zeroed at begin / cancel (am_ios_s_event_op mode 0 packing).
+(def- am_uikit_pan_args ((gv (ptr f64)) (q (ptr u32 mut)) (ph i64)) -> i64
+  (let* ((mv i64 (if (or (= ph 0) (= ph 3)) 0 1))
+         (vx i64 (if (= mv 0) 0 (call-leaf am_uikit_vel_at gv 4)))
+         (vy i64 (if (= mv 0) 0 (call-leaf am_uikit_vel_at gv 5)))
+         (dx i64 (if (= ph 0) 0 (ptr-load-u32 q 2)))
+         (dy i64 (if (= ph 0) 0 (ptr-load-u32 q 3))))
+    (return (call-leaf am_uikit_args4 q dx (bit-or (shl vx 16) vy) dy ph))))
+
+;; AM_EV_SWIPE args for slot 5..8 (left / right / up / down): {dx Q4, direction, dy Q4, 120 ms}.
+(def- am_uikit_swipe_args ((q (ptr u32 mut)) (slot i64)) -> i64
+  (let* ((sw i64 (call-leaf am_uikit_s_ui_enum 5 (cond ((= slot 5) 2) ((= slot 6) 1) ((= slot 7) 4) (t 8))))
+         (dx i64 (bit-and (shr sw 8) 65535))
+         (dy i64 (bit-and (shr sw 24) 65535)))
+    (return (call-leaf am_uikit_args4 q (if (>= dx 32768) (- dx 65536) dx) (bit-and sw 255)
+                       (if (>= dy 32768) (- dy 65536) dy) 120))))
 
 ;; Touch fire plan for slot (0 tap, 1 double tap, 2 pinch, 3 pan, 4 long press, 5..8 swipe left / right / up / down,
 ;; 9 button TouchUpInside, 10 UIRefreshControl pull) at UIGestureRecognizerState `state`. gv[8] = {location x, y,
-;; translation x, y, velocity x, y, pinch scale, pinch start scale}; q[10] (i32) = {location x, y Q4 (always populated),
-;; pan translation x, y Q4 (0 at begin), pan velocity x, y pt/s (0 at begin / cancel), pinch scale Q8, swipe dx /
-;; refresh pull, swipe dy Q4, swipe direction}, unused q[2..9] entries 0. Returns AM_EV_* | AM_GEST_PHASE_* << 8 |
-;; 0x10000 tap-pop feedback (slot 0), 0 to drop (long press outside Began), -1 on a NULL buffer / bad slot.
-(def am_uikit_s_gesture_fire ((slot i64) (state i64) (gv (ptr f64 mut)) (q (ptr u32 mut))) -> i64
+;; translation x, y, velocity x, y, pinch scale, pinch start scale}. Fills q[4] (i32) = the AMEV record args {a0, a1,
+;; a2, a4} of am_ios_host_send_gesture: double tap {x, 0, y, 0} Q4, pinch {scale Q8, x, y Q4, phase}, pan per
+;; am_uikit_pan_args, swipe per am_uikit_swipe_args, refresh {1024 pull, 0, 0, 0}, else 0. Returns AM_EV_* | 0x10000
+;; tap-pop feedback (slot 0), 0 to drop (long press outside Began), -1 on a NULL buffer / bad slot (q untouched).
+(def am_uikit_s_gesture_fire_v2 ((slot i64) (state i64) (gv (ptr f64 mut)) (q (ptr u32 mut))) -> i64
   (if (or (ptr-null? gv) (ptr-null? q) (< slot 0) (> slot 10)) (return -1))
   (call-leaf am_uikit_s_q4_vec gv q 4)
-  (let* ((ph i64 (call-leaf am_uikit_s_ui_enum 4 state))
-         (sw i64 (if (and (>= slot 5) (<= slot 8))
-                   (call-leaf am_uikit_s_ui_enum 5 (cond ((= slot 5) 2) ((= slot 6) 1) ((= slot 7) 4) (t 8)))
-                   0))
-         (k i64 4))
-    (while (< k 10)
-      (ptr-put-u32! q k 0)
-      (set! k (+ k 1)))
-    (if (or (!= slot 3) (= ph 0))
-      (progn (ptr-put-u32! q 2 0) (ptr-put-u32! q 3 0)))
-    (if (and (= slot 3) (!= ph 0) (!= ph 3))
-      (progn (call-leaf am_uikit_vel_at gv q 4) (call-leaf am_uikit_vel_at gv q 5)))
-    (if (= slot 2) (call-leaf am_uikit_pinch_at gv q (if (= ph 0) 1 0)))
-    (if (!= sw 0)
-      (let ((dx i64 (bit-and (shr sw 8) 65535)) (dy i64 (bit-and (shr sw 24) 65535)))
-        (ptr-put-u32! q 7 (bit-and (if (>= dx 32768) (- dx 65536) dx) 4294967295))
-        (ptr-put-u32! q 8 (bit-and (if (>= dy 32768) (- dy 65536) dy) 4294967295))
-        (ptr-put-u32! q 9 (bit-and sw 255))))
-    (if (= slot 10) (ptr-put-u32! q 7 1024))
+  (let* ((ph i64 (call-leaf am_uikit_s_ui_enum 4 state)) (x i64 (ptr-load-u32 q 0)) (y i64 (ptr-load-u32 q 1)))
     (cond
-      ((= slot 0) (return (bit-or 2 (bit-or (shl ph 8) 65536))))
-      ((= slot 1) (return (bit-or 17 (shl ph 8))))
-      ((= slot 2) (return (bit-or 15 (shl ph 8))))
-      ((= slot 3) (return (bit-or 16 (shl ph 8))))
+      ((= slot 1) (call-leaf am_uikit_args4 q x 0 y 0) (return 17))
+      ((= slot 2)
+       (let ((sc i64 (call-leaf am_uikit_pinch_at gv (if (= ph 0) 1 0))))
+         (call-leaf am_uikit_args4 q sc x y ph)
+         (return 15)))
+      ((= slot 3) (call-leaf am_uikit_pan_args gv q ph) (return 16))
+      ((and (>= slot 5) (<= slot 8)) (call-leaf am_uikit_swipe_args q slot) (return 11)))
+    (call-leaf am_uikit_args4 q (if (= slot 10) 1024 0) 0 0 0)
+    (cond
+      ((= slot 0) (return 65538))
       ((= slot 4) (return (if (= state 1) 3 0)))
-      ((= slot 9) (return (bit-or 2 (shl ph 8))))
-      ((= slot 10) (return 12))
-      (t (return (bit-or 11 (shl ph 8)))))))
+      ((= slot 9) (return 2))
+      (t (return 12)))))
 
 ;; Saturating a + b (no signed-overflow wrap).
 (def- am_uikit_sat_add ((a i64) (b i64)) -> i64
@@ -1280,7 +1295,8 @@ expand=arrow.up.left.and.arrow.down.right
       ((or (= p 16) (= p 19) (and (>= p 27) (<= p 29)) (< p 1)) (return 0))
       (t (return 1)))))
 
-;; ios_index_hash(k) & mask over u32 key k: k ^= k >> 16, k *= 0x7feb352d (mod 2^32), k ^ (k >> 15).
+;; Home bucket of the u32 key k in a power-of-2 table (mask = cap - 1), a 2-round multiply / xorshift mix:
+;; k1 = k ^ (k >> 16), k2 = (k1 * 0x7feb352d) mod 2^32, bucket = (k2 ^ (k2 >> 15)) & mask.
 (def- am_uikit_node_hash ((k i64) (mask i64)) -> i64
   (let* ((k1 i64 (bit-xor k (shr k 16))) (k2 i64 (bit-and (* k1 2146121005) 4294967295)))
     (return (bit-and (bit-xor k2 (shr k2 15)) mask))))

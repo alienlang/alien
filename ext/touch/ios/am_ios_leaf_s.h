@@ -12,6 +12,10 @@
 #else
 #define AM_IOS_LEAF_HIDDEN
 #endif
+/* am_ios_s_index_* open-addressed entry: key 0 is empty, value 0 is missing. */
+typedef struct {
+  uint32_t key, value;
+} AmIosIndexEntry;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,7 +70,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_a11y_role(const uint8_t *s_base, int64_t s
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_a11y_traits(int64_t cur, int64_t mask, int64_t hdr, int64_t sel, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r_len);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pres_layout(int64_t kind, double *io);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_frame(int64_t id, double *io);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_frame_v2(int64_t id, double *io);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_hero_geom(const float *hr, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_frame_geom(double *io);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_xform(int64_t tx, int64_t ty, int64_t rot, int64_t sc, double *out);
@@ -83,7 +87,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_state(uint32_t *st, int64_t op, int64
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_slot(uint16_t *hs, int64_t *st, const uint16_t *h, int64_t op);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_press_plan(int64_t phase, int64_t flags, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_bind(int64_t ev, int64_t kind, double *out);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_fire(int64_t slot, int64_t state, double *gv, uint32_t *q);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_fire_v2(int64_t slot, int64_t state, double *gv, uint32_t *q);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_state(int64_t *st, int64_t op, const int64_t *w,
                                                  int64_t a, int64_t b, int64_t c);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_window(int64_t *st, const int64_t *w, int64_t scale_q4, double *io);
