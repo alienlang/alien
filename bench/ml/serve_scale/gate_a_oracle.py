@@ -75,6 +75,9 @@ from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
+
 # ============================================================================
 # Frozen C-ABI & Additive TP=2 Constants (alien_serve_cuda.h)
 # ============================================================================
@@ -3172,8 +3175,7 @@ def main():
     def _save():
         if args.out:
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-            with open(args.out, "w") as f:
-                json.dump(report, f, indent=2, default=str)
+            write_compact_json(args.out, report, default=str)
 
     failed = []
     for name in suites:

@@ -21,18 +21,11 @@
 (import ml.dist_4gpu :as d4)
 (import ml.deepseek_r1_tp8 :as ds)
 (import ml.kimi_k2_1t_tp8 :as km)
+(import bench_ml_llm_common :as bmc)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any
   (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
-
-;; Value after `flag`, or `default`.
-(def- option ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((equal (car args) flag)
-     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
-    (t (option (cdr args) flag default))))
 
 ;; Strict integer in [lo, hi].
 (def- number ((text str) (lo i64) (hi i64)) -> i64
@@ -112,19 +105,19 @@
 ;; Generation worker for one rank.
 (def- gen-rank! ((sess rt/RtSession) (md ds/DsModel) (rank i64) (args (list str)) (load-ms f64)) -> i64
   (!io !fs !fs-ro !net !try)
-  (let* ((dec (must "spec" (sj/decode (read-file (option args "--spec" "")))))
+  (let* ((dec (must "spec" (sj/decode (read-file (bmc/option args "--spec" "")))))
          (pv (sj/jget-vec dec "prompts" (vec)))
          (sv (sj/jget-vec dec "stop_ids" (vec)))
          (stops (vec-ints sv 0 (len sv) nil))
          (e (must "engine" (ds/ds-engine-new! sess md 1 (spec-capacity pv 0 64) t)))
-         (res (gen-all! sess e pv 0 stops (number (option args "--chunk" "1024") 16 8192) nil))
+         (res (gen-all! sess e pv 0 stops (number (bmc/option args "--chunk" "1024") 16 8192) nil))
          (used (vram-used sess))
          (info (must "info" (rt/rt-info sess)))
          (plan (km/kimi-plan (ds/dsmodel-cfg md) (ds/dsmodel-shard md)))
-         (dir (option args "--dir" "/tmp")))
+         (dir (bmc/option args "--dir" "/tmp")))
     (sh/write-atomic (sh/path-join dir (cat "gen-rank-" (str rank) ".txt")) (string-join (res-part res nil nil) "\n") 384)
     (if (fx= rank 0)
-      (sh/write-atomic (option args "--out" "/tmp/w6_kimi_gen.json")
+      (sh/write-atomic (bmc/option args "--out" "/tmp/w6_kimi_gen.json")
                        (cat "{\"load_ms\":" (s/fmt-f64-1 load-ms) ",\"weight_bytes\":" (str (ds/dsmodel-weight-bytes md))
                             ",\"routed_w4_bytes\":" (str (km/kimiplan-routed plan))
                             ",\"bf16_bytes\":" (str (km/kimiplan-dense plan))
@@ -179,38 +172,30 @@
 
 ;; One rank: daemon, NCCL group with the host channel, model load, then the requested mode.
 (def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (bmc/option args "--rt" "build/alien-ml-rt") "cuda" rank)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
          (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "w6-km-" (str port)) 600000)))
-         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg (number (option args "--oneshot-bytes" "1048576") 0 1048576) "")))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg (number (bmc/option args "--oneshot-bytes" "1048576") 0 1048576) "")))
          (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
          (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
          (t0 (sys-time-ns))
-         (md (must "load" (km/kimi-load-dir! sess (option args "--weights" "") rank world pg
-                                             (number (option args "--moe-tp" "0") 0 8))))
+         (md (must "load" (km/kimi-load-dir! sess (bmc/option args "--weights" "") rank world pg
+                                             (number (bmc/option args "--moe-tp" "0") 0 8))))
          (load-ms (ms-since t0))
          (plan (km/kimi-plan (ds/dsmodel-cfg md) (ds/dsmodel-shard md)))
          (_p (print (cat "W6_KIMI_LOADED rank=" (str rank) " load_ms=" (s/fmt-f64-1 load-ms) " weight_bytes="
                          (str (ds/dsmodel-weight-bytes md)) " routed_w4_gib=" (gib (km/kimiplan-routed plan))
                          " bf16_gib=" (gib (km/kimiplan-dense plan)) " vram_used=" (str (vram-used sess)) " ("
                          (gib (vram-used sess)) " GiB)")))
-         (rc (if (equal (option args "--mode" "bench") "gen")
+         (rc (if (equal (bmc/option args "--mode" "bench") "gen")
                (gen-rank! sess md rank args load-ms)
-               (bench-rank! sess md rank (int-list (option args "--batches" "1,4,8,16,32") 1 64)
-                            (int-list (option args "--contexts" "512,2048,8192") 1 32700)
-                            (number (option args "--steps" "32") 1 1000) (number (option args "--warmup" "4") 1 100)
-                            (number (option args "--kv-gib" "9") 1 60)))))
+               (bench-rank! sess md rank (int-list (bmc/option args "--batches" "1,4,8,16,32") 1 64)
+                            (int-list (bmc/option args "--contexts" "512,2048,8192") 1 32700)
+                            (number (bmc/option args "--steps" "32") 1 1000) (number (bmc/option args "--warmup" "4") 1 100)
+                            (number (bmc/option args "--kv-gib" "9") 1 60)))))
     (ds/ds-model-free! sess md)
     (must "destroy" (rt/rt-dist-destroy sess pg))
     (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
-
-;; Spawns `world` rank processes.
-(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
-  (if (fx= rank world)
-    (reverse out)
-    (spawn! exe args world port dir (fx+ rank 1)
-            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir) args))
-                  out))))
 
 ;; Relays a worker's output and returns its exit status.
 (def- relay! ((p i64)) -> i64 (!io !exec)
@@ -233,8 +218,8 @@
   (sh/with-temp-dir "w6-km"
     (lambda (dir)
       (print "KM_COLUMNS rank batch context steps decode_us tok_s")
-      (if (not (collect! (spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
-      (if (equal (option args "--mode" "bench") "gen")
+      (if (not (collect! (bmc/spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
+      (if (equal (bmc/option args "--mode" "bench") "gen")
         (if (consensus dir 1 world)
           (print (cat "W6_KIMI_CONSENSUS PASS ranks=" (str world) " (sampled IDs bit-identical)"))
           (error "W6_KIMI_CONSENSUS FAIL"))
@@ -245,9 +230,9 @@
 ;; Entry: coordinator without --rank, else one rank.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (world (number (option args "--world" "8") 2 8))
-         (rank (number (option args "--rank" "-1") -1 7))
-         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+         (world (number (bmc/option args "--world" "8") 2 8))
+         (rank (number (bmc/option args "--rank" "-1") -1 7))
+         (port (number (bmc/option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
     (if (fx>= rank 0) (rank-main args rank world port) (coordinator args world port))))
 
 ;; Allows direct execution by alien-run.

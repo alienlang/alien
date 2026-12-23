@@ -9,10 +9,14 @@ Matches bench_a100_recsys_fullstack.aln cell-for-cell:
   6. 8-task x 6-expert MMoE (softmax + bmm, H=256)
   7. 8-task head + weighted masked BCE loss (+ full autograd backward in train mode).
 """
-import time
+import sys
+from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import time_eager_and_cudagraph
 
 torch.backends.cuda.matmul.allow_tf32 = False
 
@@ -79,26 +83,7 @@ def run_cell(cell, mode, b_req, l_seq, iters):
 
     ctx = torch.no_grad() if not req_grad else torch.enable_grad()
     with ctx:
-        for _ in range(15): step()
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(iters): step()
-        torch.cuda.synchronize()
-        eager_us = (time.perf_counter() - t0) * 1e6 / iters
-
-        s = torch.cuda.Stream()
-        with torch.cuda.stream(s):
-            for _ in range(3): step()
-        torch.cuda.current_stream().wait_stream(s)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            _out = step()
-        for _ in range(15): g.replay()
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(iters): g.replay()
-        torch.cuda.synchronize()
-        cg_us = (time.perf_counter() - t0) * 1e6 / iters
+        eager_us, cg_us = time_eager_and_cudagraph(step, warmup=15, iters=iters, prewarm_stream=True, prewarm_steps=3)
     print(f"PT_6K {cell} mode={mode} eager_us={eager_us:.1f} cg_us={cg_us:.1f}")
 
 if __name__ == "__main__":

@@ -16,6 +16,10 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 # ---------------------------------------------------------------------------
 # Independent Strict Python JSON / Schema / Regex Validator for all 5 Schemas
@@ -376,8 +380,7 @@ def main():
         bs = [int(x) for x in args.batches.split(",") if x.strip()]
         out["pytorch"] = run_pytorch_bench(args.ckpt, bs, args.ctx, args.steps, args.warmup)
     if args.out_json:
-        with open(args.out_json, "w") as f:
-            json.dump(out, f, indent=2)
+        write_compact_json(args.out_json, out)
     print("BENCH_SD_PT_JSON " + json.dumps(out))
 
 

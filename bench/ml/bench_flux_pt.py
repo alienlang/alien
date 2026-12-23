@@ -36,7 +36,7 @@ import torch.nn.functional as F
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
-from _bench_common import st_load, st_load_dir, st_save, time_cuda_events
+from _bench_common import bytes_to_unicode, st_load, st_load_dir, st_save, time_cuda_events
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -438,15 +438,7 @@ def clip_tokenize(ckpt, text, max_len=77):
     vocab = json.load(open(os.path.join(tok, 'vocab.json'), encoding='utf-8'))
     merges = open(os.path.join(tok, 'merges.txt'), encoding='utf-8').read().split('\n')[1:49152 - 256 - 2 + 1]
     ranks = {tuple(m.split()): i for i, m in enumerate(merges)}
-    bs = list(range(ord('!'), ord('~') + 1)) + list(range(ord('\xa1'), ord('\xac') + 1)) + \
-        list(range(ord('\xae'), ord('\xff') + 1))
-    cs, n = bs[:], 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    byte_enc = dict(zip(bs, map(chr, cs)))
+    byte_enc = bytes_to_unicode()
 
     def bpe(token):
         word = tuple(token[:-1]) + (token[-1] + '</w>',)

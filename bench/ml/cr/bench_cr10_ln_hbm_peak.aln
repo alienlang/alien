@@ -15,6 +15,7 @@
 (import ml.gpu_ir :as ir)
 (import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -152,17 +153,9 @@
   (if (null ts) nil
     (let ((p (parse-shape (car ts)))) (if (null p) (keep-shapes (cdr ts)) (cons p (keep-shapes (cdr ts)))))))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (resolve-daemon!))
+  (let* ((bin (bmc/resolve-daemon! "bench_cr10_ln_hbm_peak"))
          (sess (ok "cuda daemon" (rt/rt-start bin "cuda")))
          (k (env-int "ALIEN_BENCH_GRAPH_K" 20))
          (iters (env-int "ALIEN_BENCH_ITERS" 20))

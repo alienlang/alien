@@ -31,10 +31,14 @@ import re
 import sys
 import time
 import wave
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import format_compact_json, write_compact_json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_qwen3_omni_pt as om  # noqa: E402
@@ -683,8 +687,7 @@ def run_ref(a):
         res.append(r)
     out = {"torch": torch.__version__, "peak_vram_gib": torch.cuda.max_memory_allocated() / 2 ** 30,
            "greedy": a.greedy, "seed": a.seed, "speaker": a.speaker, "cases": res}
-    with open(os.path.join(a.out_dir, "pt_voice_ref.json"), "w") as f:
-        json.dump(out, f, indent=1)
+    write_compact_json(os.path.join(a.out_dir, "pt_voice_ref.json"), out)
     print(f"[PT] peak VRAM {out['peak_vram_gib']:.2f} GiB", flush=True)
 
 
@@ -780,10 +783,9 @@ def run_bench(a):
         print(f"[PT] {r['name']}: E2E {r['e2e_ms']:.0f} ms for {r['audio_s']:.2f} s audio, TTFA {r['ttfa_ms']:.0f} ms", flush=True)
     out["peak_vram_gib"] = torch.cuda.max_memory_allocated() / 2 ** 30
     out["peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2 ** 30
-    print(json.dumps(out, indent=1), flush=True)
+    print(format_compact_json(out), end="", flush=True)
     if a.out_json:
-        with open(a.out_json, "w") as f:
-            json.dump(out, f, indent=1)
+        write_compact_json(a.out_json, out)
 
 
 def main():

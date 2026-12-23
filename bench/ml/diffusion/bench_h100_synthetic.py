@@ -28,6 +28,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
+
 
 def write_safetensors_fast(path: Path, specs: list[tuple[str, tuple[int, ...]]]) -> None:
     """Write a BF16 safetensors file by streaming a deterministic 1 MiB finite tile."""
@@ -784,7 +787,7 @@ def main() -> None:
     }
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(payload, indent=2) + "\n")
+    write_compact_json(out_p, payload)
     print(f"[OK] Wrote {out_p} ({payload['summary']})")
 
 

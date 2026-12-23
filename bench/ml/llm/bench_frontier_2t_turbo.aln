@@ -28,18 +28,11 @@
 (import ml.deepseek_r1_tp8 :as ds)
 (import ml.kimi_k2_1t_tp8 :as km)
 (import ml.llama4_maverick_tp8 :as l4)
+(import bench_ml_llm_common :as bmc)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any
   (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
-
-;; Value after `flag`, or `default`.
-(def- option ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((equal (car args) flag)
-     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
-    (t (option (cdr args) flag default))))
 
 ;; Strict integer in [lo, hi].
 (def- number ((text str) (lo i64) (hi i64)) -> i64
@@ -191,15 +184,15 @@
 ;; Generation worker for one rank.
 (def- gen-rank! ((sess rt/RtSession) (md FtModel) (rank i64) (args (list str)) (load-ms f64)) -> i64
   (!io !fs !fs-ro !net !try)
-  (let* ((dec (must "spec" (sj/decode (read-file (option args "--spec" "")))))
+  (let* ((dec (must "spec" (sj/decode (read-file (bmc/option args "--spec" "")))))
          (pv (sj/jget-vec dec "prompts" (vec)))
          (sv (sj/jget-vec dec "stop_ids" (vec)))
-         (cap (number (option args "--cap" (str (spec-capacity pv 0 64))) 64 1048576))
-         (arms (parse-arms (s/split-char (option args "--arms" "bf16:0") 44) nil))
-         (recs (gen-arms! sess md rank arms 0 pv (vec-ints sv 0 (len sv) nil) (number (option args "--chunk" "1024") 16 8192)
-                          cap (option args "--dir" "/tmp") nil)))
+         (cap (number (bmc/option args "--cap" (str (spec-capacity pv 0 64))) 64 1048576))
+         (arms (parse-arms (s/split-char (bmc/option args "--arms" "bf16:0") 44) nil))
+         (recs (gen-arms! sess md rank arms 0 pv (vec-ints sv 0 (len sv) nil) (number (bmc/option args "--chunk" "1024") 16 8192)
+                          cap (bmc/option args "--dir" "/tmp") nil)))
     (if (fx= rank 0)
-      (sh/write-atomic (option args "--out" "/tmp/ft_gen.json")
+      (sh/write-atomic (bmc/option args "--out" "/tmp/ft_gen.json")
                        (cat "{\"model\":\"" (ftmodel-family md) "\",\"load_ms\":" (s/fmt-f64-1 load-ms) ",\"capacity\":"
                             (str cap) ",\"arms\":[" (string-join recs ",") "]}") 420)
       nil)
@@ -239,12 +232,12 @@
 ;; layer --layer on the SIMT and the DSTC_ kernels; rank r saves OUT-T<T>-rank<r>.safetensors
 ;; (tests/ml/m11_moe_w4_tc_ref.py slice-check compares them).
 (def- slice-rank! ((sess rt/RtSession) (md FtModel) (rank i64) (args (list str))) -> i64 (!io !fs !fs-ro !net !try)
-  (let* ((dec (must "spec" (sj/decode (read-file (option args "--spec" "")))))
+  (let* ((dec (must "spec" (sj/decode (read-file (bmc/option args "--spec" "")))))
          (pv (sj/jget-vec dec "prompts" (vec)))
          (best (longest-prompt pv 0 (vec)))
          (ids (vec-ints best 0 (len best) nil))
-         (layer (number (option args "--layer" "3") 0 200)))
-    (slice-each! sess md rank args ids layer (int-list (option args "--slice-t" "32,2048") 1 65536))
+         (layer (number (bmc/option args "--layer" "3") 0 200)))
+    (slice-each! sess md rank args ids layer (int-list (bmc/option args "--slice-t" "32,2048") 1 65536))
     0))
 
 ;; The first n elements of xs.
@@ -264,7 +257,7 @@
   (if (null ts)
     t
     (let* ((tt (imin (car ts) (length ids)))
-           (path (cat (option args "--out" "/tmp/ft_slice") "-T" (str tt) "-rank" (str rank) ".safetensors")))
+           (path (cat (bmc/option args "--out" "/tmp/ft_slice") "-T" (str tt) "-rank" (str rank) ".safetensors")))
       (ds/ds-moe-slice! sess (ftmodel-ds md) layer (first-n ids tt nil) path)
       (if (fx= rank 0) (print (cat "FT_SLICE layer=" (str layer) " T=" (str tt) " " path)) nil)
       (slice-each! sess md rank args ids layer (cdr ts)))))
@@ -272,7 +265,7 @@
 ;; Loads the model of --model.
 (def- load-model! ((sess rt/RtSession) (args (list str)) (rank i64) (world i64) (pg i64)) -> FtModel
   (!io !fs !fs-ro !net !try)
-  (let ((fam (option args "--model" "ds")) (dir (option args "--weights" "")) (tc (equal (option args "--tcmoe" "0") "1")))
+  (let ((fam (bmc/option args "--model" "ds")) (dir (bmc/option args "--weights" "")) (tc (equal (bmc/option args "--tcmoe" "0") "1")))
     (cond
       ((equal fam "l4") (make-ftmodel fam nil (must "load" (l4/l4-load-dir! sess dir rank world pg 0)) nil))
       ((equal fam "kimi") (make-ftmodel fam (must "load" (km/kimi-load-dir! sess dir rank world pg 0)) nil tc))
@@ -281,7 +274,7 @@
 
 ;; One rank: daemon, NCCL group with the host channel (1 MiB one-shot / two-shot threshold), model load, mode.
 (def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (bmc/option args "--rt" "build/alien-ml-rt") "cuda" rank)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
          (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "w6-ft-" (str port)) 600000)))
          (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
@@ -292,29 +285,21 @@
          (load-ms (ms-since t0))
          (_p (print (cat "FT_LOADED rank=" (str rank) " model=" (ftmodel-family md) " load_ms=" (s/fmt-f64-1 load-ms)
                          " vram_used_gib=" (gib (vram-used sess)) " tcmoe=" (if (ftmodel-tc md) "1" "0"))))
-         (mode (option args "--mode" "gen"))
+         (mode (bmc/option args "--mode" "gen"))
          (rc (cond
                ((equal mode "gen") (gen-rank! sess md rank args load-ms))
                ((equal mode "slice") (slice-rank! sess md rank args))
                (t
-               (bench-all! sess (ftmodel-ds md) rank (equal (option args "--kv" "bf16") "fp8")
-                           (int-list (option args "--batches" "1,32") 1 64)
-                           (int-list (option args "--contexts" "512,8192") 1 1048000)
-                           (int-list (option args "--contexts" "512,8192") 1 1048000)
-                           (number (option args "--steps" "32") 1 1000) (number (option args "--warmup" "4") 1 100)
-                           (fx* (number (option args "--kv-gib" "12") 1 70) 1073741824) (ftmodel-tc md)
-                           (equal (option args "--seed" "same") "distinct"))))))
+               (bench-all! sess (ftmodel-ds md) rank (equal (bmc/option args "--kv" "bf16") "fp8")
+                           (int-list (bmc/option args "--batches" "1,32") 1 64)
+                           (int-list (bmc/option args "--contexts" "512,8192") 1 1048000)
+                           (int-list (bmc/option args "--contexts" "512,8192") 1 1048000)
+                           (number (bmc/option args "--steps" "32") 1 1000) (number (bmc/option args "--warmup" "4") 1 100)
+                           (fx* (number (bmc/option args "--kv-gib" "12") 1 70) 1073741824) (ftmodel-tc md)
+                           (equal (bmc/option args "--seed" "same") "distinct"))))))
     (if (equal (ftmodel-family md) "l4") (l4/l4-model-free! sess (ftmodel-l4 md)) (ds/ds-model-free! sess (ftmodel-ds md)))
     (must "destroy" (rt/rt-dist-destroy sess pg))
     (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
-
-;; Spawns `world` rank processes.
-(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
-  (if (fx= rank world)
-    (reverse out)
-    (spawn! exe args world port dir (fx+ rank 1)
-            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir) args))
-                  out))))
 
 ;; Relays a worker's output and returns its exit status.
 (def- relay! ((p i64)) -> i64 (!io !exec)
@@ -366,9 +351,9 @@
   (sh/with-temp-dir "w6-ft"
     (lambda (dir)
       (print "FT_COLUMNS rank kv batch context steps decode_us tok_s")
-      (if (not (collect! (spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
-      (if (equal (option args "--mode" "gen") "gen")
-        (print (cat "FT_ARMS_PARITY " (if (check-arms dir (s/split-char (option args "--arms" "bf16:0") 44) 0 world t)
+      (if (not (collect! (bmc/spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
+      (if (equal (bmc/option args "--mode" "gen") "gen")
+        (print (cat "FT_ARMS_PARITY " (if (check-arms dir (s/split-char (bmc/option args "--arms" "bf16:0") 44) 0 world t)
                                         "ALL_IDENTICAL" "SOME_DIFFERENT")))
         nil)
       (print "W6_FRONTIER_2T_TURBO_DONE")
@@ -377,9 +362,9 @@
 ;; Entry: coordinator without --rank, else one rank.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (world (number (option args "--world" "8") 1 8))
-         (rank (number (option args "--rank" "-1") -1 7))
-         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+         (world (number (bmc/option args "--world" "8") 1 8))
+         (rank (number (bmc/option args "--rank" "-1") -1 7))
+         (port (number (bmc/option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
     (if (fx>= rank 0) (rank-main args rank world port) (coordinator args world port))))
 
 ;; Allows direct execution by alien-run.

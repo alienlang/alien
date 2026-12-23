@@ -15,6 +15,7 @@
 (import ml.gpu_verify :as gv)
 (import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -194,17 +195,9 @@
            (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (resolve-daemon!))
+  (let* ((bin (bmc/resolve-daemon! "bench_cr9_bf16_kernels"))
          (dir (sh/mktemp-dir "alien-cr9-bench"))
          (s-cr9 (ok "cr9 daemon" (rt/rt-start (launcher! dir bin "cuda-cr9" "ALIEN_ML_FUSED_SILU_GEMM=1 ALIEN_ML_HSTU_TC=1") "cuda")))
          (s-cr8 (ok "cr8 daemon" (rt/rt-start (launcher! dir bin "cuda-cr8" "ALIEN_ML_FUSED_SILU_GEMM=0 ALIEN_ML_HSTU_TC=1") "cuda")))
