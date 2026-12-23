@@ -2610,10 +2610,11 @@
             (xa-air-pwf-ro2-seed (cdr lst) m (cdr rr) wl)
             (xa-air-pwf-ro2-seed (cdr lst) (del m nm) (cdr rr) (cons nm wl))))))))
 
-;; Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
+;; Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`: `t` or `'al`).
 (def xa-air-pwf-ro2-fns (fns acc)
   (let* ((_ acc) (cr (xa-air-pwf-ro2-cands fns (map) nil)))
-    (if (fx= (map-len (car cr)) 0) (car cr) (xa-air-pwf-ro2-seed (cdr cr) (car cr) (map) nil))))
+    (if (fx= (map-len (car cr)) 0) (car cr)
+      (xa-air-ptw-ro-tag-map fns (xa-air-pwf-ro2-seed (cdr cr) (car cr) (map) nil)))))
 
 ;; True when param list `ps` contains at least one `"i64"` block parameter (`uiv2`-unboxed IV).
 (def- xa-air-r10-has-i64-p (ps) -> bool

@@ -2882,66 +2882,460 @@
     (xa-o2r2-check-obj-prof cm-o2 "x86_64-linux" t t "obj-x64-o2-ctrl")
     t))
 
-;; Check Opus R3 LOW-1 & Opus R4 LOW-1 gates directly: `xa-air-ptw-wc-mask-f16` (WC), `xa-air-ptw-worth-p` (WP),
-;; `xa-air-ptw-filter-nonloop-ro` (RO), deferred `xa-air-ptw-mod-pass` fast exit, and `xa-air-ptw-any-root-elig-p`
-;; root-only twin emission (kills always-skip mutant D2) plus `xa-air-opt-l-mod-prof` profile isolation.
+;; Helper: assert every name in `nms` maps to expected tag `want` (`t` or `'al`) in map `m`.
+(def- xa-o2r2-all-tag-p (m nms want) -> bool
+  (cond ((null nms) t) ((eq (get m (car nms)) want) (xa-o2r2-all-tag-p m (cdr nms) want)) (t nil)))
+
+;; Count `call.rt (sym rtn)` occurrences across blocks `b..nb` of `fn`.
+(def- xa-o2r2-cnt-rt-iv (iv (i i64) (n i64) rtn (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ins (xa-air-v-inst-at iv i)))
+      (xa-o2r2-cnt-rt-iv iv (fx+ i 1) n rtn
+        (if (and (equal (xa-air-pwf-op ins) "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) rtn))
+          (fx+ acc 1) acc)))))
+(def- xa-o2r2-cnt-rt-blks ((blks vec) (b i64) (nb i64) rtn (acc i64)) -> i64
+  (if (fx>= b nb) acc
+    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+      (xa-o2r2-cnt-rt-blks blks (fx+ b 1) nb rtn (xa-o2r2-cnt-rt-iv iv 0 (xa-air-v-ninsts iv) rtn acc)))))
+(def- xa-o2r2-cnt-rt (fn rtn) -> i64
+  (let ((blks (xa-air-fn-blocks fn))) (xa-o2r2-cnt-rt-blks blks 0 (vec-len blks) rtn 0)))
+
+;; Build one 2-site PWF AIR function named `nm` with entry prelude `pre` and between-site body `mid` jumping to `h2`.
+(def- xa-o2r2-mk-pwf-fn (nm pre mid) -> str
+  (cat "  (func " nm " ((w val) (aux val) (c b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+       "    (block e ((w val) (aux val) (c b1)) " pre
+       "(= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo1 b1) (l.ne sb1 (i 2))) (br sbo1 (w1) (fl1)))\n"
+       "    (block w1 () (= (wb1 i64) (l.val.bits w)) (= (obj1 i64) (l.sub wb1 (i 5))) (= (own1 i64) (call.rt (sym rt_w1d_vec_writable) obj1)) (= (ok1 b1) (l.ne own1 (i 0))) (br ok1 (ip1) (fl1)))\n"
+       "    (block ip1 () " mid ")\n"
+       "    (block fl1 () (= (rw1 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (ret rw1))\n"
+       "    (block h2 () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo2 b1) (l.ne sb2 (i 2))) (br sbo2 (w2) (fl2)))\n"
+       "    (block w2 () (= (wb2 i64) (l.val.bits w)) (= (obj2 i64) (l.sub wb2 (i 5))) (= (own2 i64) (call.rt (sym rt_w1d_vec_writable) obj2)) (= (ok2 b1) (l.ne own2 (i 0))) (br ok2 (ip2) (fl2)))\n"
+       "    (block ip2 () (ret w))\n"
+       "    (block fl2 () (= (rw2 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 1) (i 1))) (ret rw2)))\n"))
+
+;; Build one exit-allocating root-PTW AIR function named `nm` (2 loop sites + allocating exit) with entry `pre` and `ip1` body `mid`.
+(def- xa-o2r2-mk-root-fn (nm pre mid) -> str
+  (cat "  (func " nm " ((w0 val) (aux0 val) (c0 b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+       "    (block e ((w0 val) (aux0 val) (c0 b1)) " pre "(jump (h0 w0 aux0 c0)))\n"
+       "    (block h0 ((w val) (aux val) (c b1)) (attrs loop-header) (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo1 b1) (l.ne sb1 (i 2))) (br sbo1 (w1) (fl1)))\n"
+       "    (block w1 () (= (wb1 i64) (l.val.bits w)) (= (obj1 i64) (l.sub wb1 (i 5))) (= (own1 i64) (call.rt (sym rt_w1d_vec_writable) obj1)) (= (ok1 b1) (l.ne own1 (i 0))) (br ok1 (ip1) (fl1)))\n"
+       "    (block ip1 () " mid " (jump (h2 w)))\n"
+       "    (block fl1 () (= (rw1 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (jump (h2 rw1)))\n"
+       "    (block h2 ((wa val)) (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo2 b1) (l.ne sb2 (i 2))) (br sbo2 (w2) (fl2)))\n"
+       "    (block w2 () (= (wb2 i64) (l.val.bits wa)) (= (obj2 i64) (l.sub wb2 (i 5))) (= (own2 i64) (call.rt (sym rt_w1d_vec_writable) obj2)) (= (ok2 b1) (l.ne own2 (i 0))) (br ok2 (ip2) (fl2)))\n"
+       "    (block ip2 () (br c (h0 wa aux c) (ex wa)))\n"
+       "    (block fl2 () (= (rw2 val) (call.rt (sym rt_fbip_i32_vec_set) wa (i 1) (i 1))) (br c (h0 rw2 aux c) (ex rw2)))\n"
+       "    (block ex ((r val)) (= (p val) (call.rt (sym rt_b_cons) r nil)) (ret p)))\n"))
+
+;; Build `n` sequential PWF probe chains on distinct params `w0..w{n-1}` followed by `tail-blk`.
+(def- xa-o2r2-mk-pwf-chain ((i i64) (n i64) tail-blk acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (let* ((si (str i)) (wn (cat "w" si)) (nx (if (fx= (fx+ i 1) n) tail-blk (cat "h" (str (fx+ i 1)))))
+           (b (cat "    (block h" si " () (= (sb" si " i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo" si " b1) (l.ne sb" si " (i 2))) (br sbo" si " (p" si ") (fl" si ")))\n"
+                   "    (block p" si " () (= (wb" si " i64) (l.val.bits " wn ")) (= (ob" si " i64) (l.sub wb" si " (i 5))) (= (ow" si " i64) (call.rt (sym rt_w1d_vec_writable) ob" si ")) (= (ok" si " b1) (l.ne ow" si " (i 0))) (br ok" si " (k" si ") (fl" si ")))\n"
+                   "    (block k" si " () (jump (" nx ")))\n"
+                   "    (block fl" si " () (= (rw" si " val) (call.rt (sym rt_fbip_i32_vec_set) " wn " (i 0) (i 0))) (ret rw" si "))")))
+      (xa-o2r2-mk-pwf-chain (fx+ i 1) n tail-blk (cons b acc)))))
+
+;; Build a 9-container (>8 seeds) PWF AIR function `nm` pinning the merged-bit fallback (forward or backward ancestor).
+(def- xa-o2r2-mk-pwf-9s (nm p8 pvar cvar) -> str
+  (let ((ps (cat "((w0 val) (w1 val) (w2 val) (w3 val) (w4 val) (w5 val) (w6 val) (w7 val) (" p8 " val))")))
+    (cat "  (func " nm " " ps " -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+         "    (block e " ps " (= (v8 val) (h.refine " p8 " (fact (kind i32-vec)))) (jump (h0)))\n"
+         (xa-o2r2-mk-pwf-chain 0 8 "h8" nil) "\n"
+         "    (block h8 () (= (sb8 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo8 b1) (l.ne sb8 (i 2))) (br sbo8 (p8) (fl8)))\n"
+         "    (block p8 () (= (wb8 i64) (l.val.bits " pvar ")) (= (ob8 i64) (l.sub wb8 (i 5))) (= (ow8 i64) (call.rt (sym rt_w1d_vec_writable) ob8)) (= (ok8 b1) (l.ne ow8 (i 0))) (br ok8 (k8) (fl8)))\n"
+         "    (block k8 () (jump (mid)))\n"
+         "    (block fl8 () (= (rw8 val) (call.rt (sym rt_fbip_i32_vec_set) " pvar " (i 0) (i 0))) (ret rw8))\n"
+         "    (block mid () (= (a val) (call (sym al_id) " cvar ")) (jump (h9)))\n"
+         "    (block h9 () (= (sb9 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo9 b1) (l.ne sb9 (i 2))) (br sbo9 (p9) (fl9)))\n"
+         "    (block p9 () (= (wb9 i64) (l.val.bits " pvar ")) (= (ob9 i64) (l.sub wb9 (i 5))) (= (ow9 i64) (call.rt (sym rt_w1d_vec_writable) ob9)) (= (ok9 b1) (l.ne ow9 (i 0))) (br ok9 (ip9) (fl9)))\n"
+         "    (block ip9 () (ret " pvar "))\n"
+         "    (block fl9 () (= (rw9 val) (call.rt (sym rt_fbip_i32_vec_set) " pvar " (i 1) (i 1))) (ret rw9)))\n")))
+
+;; Check PWF `'al` + may-alias (single/multi-value `'al` call edges, 2nd `l.select` arm, FBIP, backward ancestors, >8 seeds)
+;; AND strict root-PTW `'al` + discovery gates.
+(def- xa-o2r2-check-ptw-ro-root-pwf () (!io !fs-ro !try !jit)
+  (let* ((s-pwf (cat "(air-module m_pwfal\n"
+                     "  (func al_id ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                     "  (func mv_al1 ((v val)) -> (val val) (attrs (effects) loop-opt) (block e ((v val)) (ret v nil)))\n"
+                     "  (func mv_al2 ((v val)) -> (val val) (attrs (effects) loop-opt) (block e ((v val)) (ret nil v)))\n"
+                     (xa-o2r2-mk-pwf-fn "pwf_al_aux" "" "(= (a val) (call (sym al_id) aux)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_w" "" "(= (a val) (call (sym al_id) w)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_ref" "" "(= (v val) (h.refine w (fact (kind i32-vec)))) (= (a val) (call (sym al_id) v)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_sel" "" "(= (v val) (l.select c w aux)) (= (a val) (call (sym al_id) v)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_sel2" "" "(= (v val) (l.select c aux w)) (= (a val) (call (sym al_id) v)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_sel_pre" "(= (v val) (l.select c w aux)) " "(= (a val) (call (sym al_id) v)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_sel_aux" "" "(= (v val) (l.select c w aux)) (= (a val) (call (sym al_id) aux)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_pre_sel" "(= (v val) (call (sym al_id) w)) (= (r val) (l.select c v aux)) " "(= (a val) (call (sym al_id) r)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_pre_ref" "(= (v val) (call (sym al_id) w)) " "(= (r val) (h.refine v (fact (kind i32-vec)))) (= (a val) (call (sym al_id) r)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_pre_aux" "(= (v val) (call (sym al_id) aux)) " "(= (r val) (h.refine v (fact (kind i32-vec)))) (= (a val) (call (sym al_id) r)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_mv_l1" "(= ((v1 val) (v2 val)) (call (sym mv_al1) w)) (= (r val) (l.select c v1 aux)) " "(= (a val) (call (sym al_id) r)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_mv_l2" "(= ((v1 val) (v2 val)) (call (sym mv_al2) w)) " "(= (r val) (h.refine v2 (fact (kind i32-vec)))) (= (a val) (call (sym al_id) r)) (jump (h2))")
+                     (xa-o2r2-mk-pwf-fn "pwf_al_fbip" "(= (v val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) " "(= (a val) (call (sym al_id) v)) (jump (h2))")
+                     "  (func pwf_al_anc ((u val) (aux val) (c b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                     "    (block e ((u val) (aux val) (c b1)) (= (w val) (h.refine u (fact (kind i32-vec)))) (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo1 b1) (l.ne sb1 (i 2))) (br sbo1 (w1) (fl1)))\n"
+                     "    (block w1 () (= (wb1 i64) (l.val.bits w)) (= (obj1 i64) (l.sub wb1 (i 5))) (= (own1 i64) (call.rt (sym rt_w1d_vec_writable) obj1)) (= (ok1 b1) (l.ne own1 (i 0))) (br ok1 (ip1) (fl1)))\n"
+                     "    (block ip1 () (= (a val) (call (sym al_id) u)) (jump (h2)))\n"
+                     "    (block fl1 () (= (rw1 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (ret rw1))\n"
+                     "    (block h2 () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo2 b1) (l.ne sb2 (i 2))) (br sbo2 (w2) (fl2)))\n"
+                     "    (block w2 () (= (wb2 i64) (l.val.bits w)) (= (obj2 i64) (l.sub wb2 (i 5))) (= (own2 i64) (call.rt (sym rt_w1d_vec_writable) obj2)) (= (ok2 b1) (l.ne own2 (i 0))) (br ok2 (ip2) (fl2)))\n"
+                     "    (block ip2 () (ret w))\n"
+                     "    (block fl2 () (= (rw2 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 1) (i 1))) (ret rw2)))\n"
+                     "  (func pwf_al_phi ((w val) (aux val) (c b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                     "    (block e ((w val) (aux val) (c b1)) (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo1 b1) (l.ne sb1 (i 2))) (br sbo1 (w1) (fl1)))\n"
+                     "    (block w1 () (= (wb1 i64) (l.val.bits w)) (= (obj1 i64) (l.sub wb1 (i 5))) (= (own1 i64) (call.rt (sym rt_w1d_vec_writable) obj1)) (= (ok1 b1) (l.ne own1 (i 0))) (br ok1 (ip1) (fl1)))\n"
+                     "    (block ip1 () (br c (ja w) (jb aux)))\n"
+                     "    (block ja ((x val)) (jump (jn x)))\n"
+                     "    (block jb ((y val)) (jump (jn y)))\n"
+                     "    (block jn ((v val)) (= (a val) (call (sym al_id) v)) (jump (h2)))\n"
+                     "    (block fl1 () (= (rw1 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (ret rw1))\n"
+                     "    (block h2 () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo2 b1) (l.ne sb2 (i 2))) (br sbo2 (w2) (fl2)))\n"
+                     "    (block w2 () (= (wb2 i64) (l.val.bits w)) (= (obj2 i64) (l.sub wb2 (i 5))) (= (own2 i64) (call.rt (sym rt_w1d_vec_writable) obj2)) (= (ok2 b1) (l.ne own2 (i 0))) (br ok2 (ip2) (fl2)))\n"
+                     "    (block ip2 () (ret w))\n"
+                     "    (block fl2 () (= (rw2 val) (call.rt (sym rt_fbip_i32_vec_set) w (i 1) (i 1))) (ret rw2)))\n"
+                     (xa-o2r2-mk-pwf-9s "pwf_al_9s" "w8" "w8" "v8")
+                     (xa-o2r2-mk-pwf-9s "pwf_al_9s_anc" "k8" "v8" "k8") ")\n"))
+         (pfns (xa-air-mod-funcs (xa-o2r2-parse-ok s-pwf "m_pwfal")))
+         (ro (xa-air-pwf-ro-fns-gfp pfns))
+         (f9 (xa-o2r2-find-fn pfns "pwf_al_9s"))
+         (f9a (xa-o2r2-find-fn pfns "pwf_al_9s_anc"))
+         (mal9 (xa-air-ptw-build-mal (xa-air-fn-blocks f9) (vec-len (xa-air-fn-blocks f9)) (xa-air-fn-blkidx f9)
+                 '("w0" "w1" "w2" "w3" "w4" "w5" "w6" "w7" "w8") ro nil (xa-air-fn-valtbl f9)))
+         (mal9a (xa-air-ptw-build-mal (xa-air-fn-blocks f9a) (vec-len (xa-air-fn-blocks f9a)) (xa-air-fn-blkidx f9a)
+                  '("w0" "w1" "w2" "w3" "w4" "w5" "w6" "w7" "v8") ro nil (xa-air-fn-valtbl f9a)))
+         (s-rt (cat "(air-module m_rtal\n"
+                    "  (func al_id ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                    (xa-o2r2-mk-root-fn "root_al_aux" "(= (a0 val) (call (sym al_id) aux0)) " "(= (a1 val) (call (sym al_id) aux))")
+                    (xa-o2r2-mk-root-fn "root_al_w" "" "(= (a1 val) (call (sym al_id) w))")
+                    (xa-o2r2-mk-root-fn "root_al_sel" "" "(= (v val) (l.select c w aux)) (= (a1 val) (call (sym al_id) v))")
+                    (xa-o2r2-mk-root-fn "root_al_sel_aux" "" "(= (v val) (l.select c w aux)) (= (a1 val) (call (sym al_id) aux))")
+                    ")\n"))
+         (rpost (xa-air-ptw-mod-pass (xa-air-mod-funcs (xa-o2r2-parse-ok s-rt "m_rtal")) nil)))
+    (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_aux") ro) "rt_w1d_vec_writable") 1)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_sel_aux") ro) "rt_w1d_vec_writable") 1)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_pre_aux") ro) "rt_w1d_vec_writable") 1)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_w") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_ref") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_sel") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_sel2") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_sel_pre") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_pre_sel") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_pre_ref") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_mv_l1") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_mv_l2") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_fbip") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_anc") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro (xa-o2r2-find-fn pfns "pwf_al_phi") ro) "rt_w1d_vec_writable") 2)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro f9 ro) "rt_w1d_vec_writable") 10)
+                         (fx= (xa-o2r2-cnt-rt (xa-air-opt-pwf-fn-ro f9a ro) "rt_w1d_vec_writable") 10)
+                         (fx= (get mal9 "w8") 1) (fx= (get mal9 "v8") 1)
+                         (fx= (get mal9a "v8") 1) (fx= (get mal9a "k8") 1))
+                    "PWF 'al + may-alias gate: aux kept; w/ref/sel/sel2/pre-al/mv-al/fbip/anc/phi/>8-seeds(+anc) killed")
+    (xa-o2r2-assert (and (not (null (xa-o2r2-find-fn rpost "root_al_aux__pwf")))
+                         (not (null (xa-o2r2-find-fn rpost "root_al_sel_aux__pwf")))
+                         (null (xa-o2r2-find-fn rpost "root_al_w__pwf"))
+                         (null (xa-o2r2-find-fn rpost "root_al_sel__pwf")))
+                    "root-PTW discovery + strict 'al/may-alias gate: aux kept; w & select(w,aux) rejected")
+    t))
+
+;; Build one PTW candidate function named `nm` with entry prelude `pre`, `ip` body `ipb`, and exit terminator `ext`.
+(def- xa-o2r2-mk-ptw-cand (nm pre ipb ext) -> str
+  (cat "  (func " nm " ((w0 val) (aux0 val) (c0 b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+       "    (block e ((w0 val) (aux0 val) (c0 b1)) " pre "(jump (h0 w0 aux0 c0)))\n"
+       "    (block h0 ((w val) (aux val) (c b1)) (attrs loop-header) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo b1) (l.ne sb (i 2))) (br sbo (w1) (fl)))\n"
+       "    (block w1 () (= (wb i64) (l.val.bits w)) (= (obj i64) (l.sub wb (i 5))) (= (own i64) (call.rt (sym rt_w1d_vec_writable) obj)) (= (ok b1) (l.ne own (i 0))) (br ok (ip) (fl)))\n"
+       "    (block ip () " ipb ")\n"
+       "    (block fl () (= (rw val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (br c (h0 rw aux c) (ex rw)))\n"
+       "    (block ex ((r val)) " ext "))\n"))
+
+;; Check pass-level PTW twin gating: `'al` single/multi-value edges, 2nd `l.select` arm, twin-call edge, `phi`, and `tailcall`.
+(def- xa-o2r2-check-ptw-ro-fixa () (!io !fs-ro !try !jit)
+  (let* ((s (cat "(air-module m_fixa\n"
+                 "  (func al_id ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                 "  (func mv_al2 ((v val)) -> (val val) (attrs (effects) loop-opt) (block e ((v val)) (ret nil v)))\n"
+                 "  (func ok_ovf ((v val) (x i64)) -> (val) (attrs (effects) loop-opt) (block e ((v val) (x i64)) (= ((m i64) (o b1)) (l.mul.ovf x (i 8))) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 (xa-o2r2-mk-ptw-cand "tw_norets" "" "(= (sv val) (l.select c w aux)) (br c (h0 w aux c) (ex sv))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_aux" "(= (a val) (call (sym al_id) aux0)) " "(= (a2 val) (call (sym al_id) aux)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_w" "" "(= (a2 val) (call (sym al_id) w)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_tc_w" "" "(br c (h0 w aux c) (ex w))" "(tailcall (sym al_id) r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_sel" "" "(= (sv val) (l.select c w aux)) (= (a2 val) (call (sym al_id) sv)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_sel2" "" "(= (sv val) (l.select c aux w)) (= (a2 val) (call (sym al_id) sv)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_sel_aux" "" "(= (sv val) (l.select c w aux)) (= (a2 val) (call (sym al_id) aux)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_entry_sel" "(= (v val) (l.select c0 w0 aux0)) (= (a val) (call (sym al_id) v)) " "(br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_pre_sel" "(= (v val) (call (sym al_id) w0)) " "(= (rv val) (l.select c v aux)) (= (a2 val) (call (sym al_id) rv)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_mv_ref" "(= ((v1 val) (v2 val)) (call (sym mv_al2) w0)) " "(= (rv val) (h.refine v2 (fact (kind i32-vec)))) (= (a2 val) (call (sym al_id) rv)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_al_tw" "" "(= (t1 val) (call (sym tw_norets) w aux c)) (= (a2 val) (call (sym al_id) t1)) (br c (h0 w aux c) (ex w))" "(ret r)")
+                 (xa-o2r2-mk-ptw-cand "cand_tc_sel" "" "(= (sv val) (l.select c w aux)) (br c (h0 w aux c) (ex sv))" "(tailcall (sym al_id) r)")
+                 "  (func cand_al_phi ((w0 val) (aux0 val) (c0 b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                 "    (block e ((w0 val) (aux0 val) (c0 b1)) (jump (h0 w0 aux0 c0)))\n"
+                 "    (block h0 ((w val) (aux val) (c b1)) (attrs loop-header) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo b1) (l.ne sb (i 2))) (br sbo (w1) (fl)))\n"
+                 "    (block w1 () (= (wb i64) (l.val.bits w)) (= (obj i64) (l.sub wb (i 5))) (= (own i64) (call.rt (sym rt_w1d_vec_writable) obj)) (= (ok b1) (l.ne own (i 0))) (br ok (ip) (fl)))\n"
+                 "    (block ip () (br c (ja w) (jb aux)))\n"
+                 "    (block ja ((x val)) (jump (jn x)))\n"
+                 "    (block jb ((y val)) (jump (jn y)))\n"
+                 "    (block jn ((pv val)) (= (a2 val) (call (sym al_id) pv)) (br c (h0 w aux c) (ex w)))\n"
+                 "    (block fl () (= (rw val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (br c (h0 rw aux c) (ex rw)))\n"
+                 "    (block ex ((r val)) (ret r)))\n"
+                 "  (func cand_fix_w ((w0 val) (x0 i64) (c0 b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                 "    (block e ((w0 val) (x0 i64) (c0 b1)) (jump (h0 w0 x0 c0)))\n"
+                 "    (block h0 ((w val) (x i64) (c b1)) (attrs loop-header) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo b1) (l.ne sb (i 2))) (br sbo (w1) (fl)))\n"
+                 "    (block w1 () (= (wb i64) (l.val.bits w)) (= (obj i64) (l.sub wb (i 5))) (= (own i64) (call.rt (sym rt_w1d_vec_writable) obj)) (= (ok b1) (l.ne own (i 0))) (br ok (ip) (fl)))\n"
+                 "    (block ip () (= (a2 val) (call (sym ok_ovf) w x)) (br c (h0 w x c) (ex w)))\n"
+                 "    (block fl () (= (rw val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (br c (h0 rw x c) (ex rw)))\n"
+                 "    (block ex ((r val)) (ret r))))\n"))
+         (post (xa-air-ptw-mod-pass (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_fixa")) nil)))
+    (xa-o2r2-assert (and (not (null (xa-o2r2-find-fn post "tw_norets__pwf")))
+                         (not (null (xa-o2r2-find-fn post "cand_al_aux__pwf")))
+                         (not (null (xa-o2r2-find-fn post "cand_al_sel_aux__pwf")))
+                         (not (null (xa-o2r2-find-fn post "cand_fix_w__pwf")))
+                         (null (xa-o2r2-find-fn post "cand_al_w__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_tc_w__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_sel__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_sel2__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_entry_sel__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_pre_sel__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_mv_ref__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_tw__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_al_phi__pwf"))
+                         (null (xa-o2r2-find-fn post "cand_tc_sel__pwf")))
+                    "PTW pass may-alias gating: aux/ok_ovf/tw_norets kept; w/sel/sel2/pre-al/mv-al/tw/phi/tc rejected")
+    (xa-o2r2-check-ptw-ro-root-pwf)))
+
+;; Check soundness of `xa-air-ptw-collect-leafs`, `xa-air-pwf-ro-fns`, and `xa-air-pwf-ro-fns-gfp`:
+;; rejects mutating leaves; tags alias-returning helpers `'al` (incl. 2-hop call/tc, multi-value `'al` lanes & `"ptr"` lane);
+;; tags clean helpers `t` (incl. `l.fix.word`, `(facts fix)`, clean multi-value calls, and tight ret-only `cdeps`).
+(def- xa-o2r2-check-ptw-ro-sound () (!io !fs-ro !try !jit)
+  (let* ((s (cat "(air-module m_rosnd\n"
+                 "  (func mut_vstore ((p ptr) (v (vec f64 2))) -> (i64) (attrs (effects read write) loop-opt) (block e ((p ptr) (v (vec f64 2))) (v.store (type (vec f64 2)) p (i 0) v) (ret (i 1))))\n"
+                 "  (func mut_u8move ((a i64) (b i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((a i64) (b i64) (n i64)) (call.rt (sym rt_w1d_u8_move) a b n) (ret n)))\n"
+                 "  (func mut_u8copy ((a i64) (b i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((a i64) (b i64) (n i64)) (call.rt (sym rt_w1f_u8_copy_fast) a b n) (ret n)))\n"
+                 "  (func mut_u8fill ((a i64) (b i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((a i64) (b i64) (n i64)) (call.rt (sym rt_w1f_u8_fill_avx) a b n) (ret n)))\n"
+                 "  (func al_param ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                 "  (func al_ref ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (= (c val) (h.refine v (fact (kind i32-vec)))) (ret c)))\n"
+                 "  (func al_sel ((v val) (c b1)) -> (val) (attrs (effects) loop-opt) (block e ((v val) (c b1)) (= (r val) (l.select c nil v)) (ret r)))\n"
+                 "  (func al_phi ((v val) (c b1)) -> (val) (attrs (effects div) loop-opt) (block e ((v val) (c b1)) (jump (lp v))) (block lp ((x val)) (attrs loop-header) (br c (lp x) (ex x))) (block ex ((r val)) (ret r)))\n"
+                 "  (func al_fw ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (= (b i64) (l.val.bits v)) (= (r val) (l.fix.word b)) (ret r)))\n"
+                 "  (func al_i64fw ((x i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64)) (= (r val) (l.fix.word x)) (ret r)))\n"
+                 "  (func al_mulbad ((x i64) (y i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64) (y i64)) (= (m i64) (l.mul x y)) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 "  (func al_mulself ((x i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64)) (= (m i64) (l.mul x x)) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 "  (func al_mulovf_bad ((x i64) (y i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64) (y i64)) (= ((m i64) (o b1)) (l.mul.ovf x y)) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 "  (func al_addovf_bad ((x i64) (y i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64) (y i64)) (= ((a i64) (o1 b1)) (l.mul.ovf x (i 8))) (= ((s i64) (o2 b1)) (l.add.ovf a y)) (= (r val) (l.fix.word s)) (ret r)))\n"
+                 "  (func al_shl1 ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (= (b i64) (l.val.bits v)) (= (s i64) (l.shl b (i 1))) (= (r val) (l.fix.word s)) (ret r)))\n"
+                 "  (func al_tag1 ((p ptr)) -> (val) (attrs (effects) loop-opt) (block e ((p ptr)) (= (r val) (l.tag p (i 1))) (ret r)))\n"
+                 "  (func al_tag5 ((p ptr)) -> (val) (attrs (effects) loop-opt) (block e ((p ptr)) (= (r val) (l.tag p (i 5))) (ret r)))\n"
+                 "  (func al_load ((p ptr)) -> (val) (attrs (effects read) loop-opt) (block e ((p ptr)) (= (r val) (l.load (type val) p (i 0))) (ret r)))\n"
+                 "  (func al_car ((v val)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((v val)) (= (r val) (call.rt (sym rt_b_car) v)) (ret r)))\n"
+                 "  (func al_ptr ((p ptr)) -> (ptr) (attrs (effects) loop-opt) (block e ((p ptr)) (ret p)))\n"
+                 "  (func al_call ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (= (r val) (call (sym al_param) v)) (ret r)))\n"
+                 "  (func al_hop2 ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (= (r val) (call (sym al_call) v)) (ret r)))\n"
+                 "  (func al_hop2_tc ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (tailcall (sym al_call) v)))\n"
+                 "  (func al_tc ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (tailcall (sym al_param) v)))\n"
+                 "  (func al_gvec ((v val)) -> (val) (attrs (effects trap noreturn) loop-opt) (block e ((v val)) (= (b i64) (l.val.bits v)) (= (m i64) (l.and b (i 7))) (= (c b1) (l.eq m (i 5))) (br c (ok) (fl))) (block ok () (ret v)) (block fl () (trap (sym type) v)))\n"
+                 "  (func mv_al ((v val)) -> (val val) (attrs (effects) loop-opt) (block e ((v val)) (ret v nil)))\n"
+                 "  (func al_mv_fwd ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (= ((l val) (d val)) (call (sym mv_al) v)) (ret l)))\n"
+                 "  (func mv_al_i64 ((v val)) -> (val i64) (attrs (effects) loop-opt) (block e ((v val)) (ret v (i 8))))\n"
+                 "  (func ok_mv_i64_lane ((v val)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val)) (= ((l val) (d i64)) (call (sym mv_al_i64) v)) (= (r val) (l.fix.word d)) (ret r)))\n"
+                 "  (func mv_ok ((v val) (x i64)) -> (val val) (attrs (effects) loop-opt) (block e ((v val) (x i64)) (= (r val) (l.fix.word x)) (ret r nil)))\n"
+                 "  (func ok_mv_fwd ((v val) (x i64)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val) (x i64)) (= ((l val) (d val)) (call (sym mv_ok) v x)) (ret l)))\n"
+                 "  (func ok_gfix ((v val)) -> (val) (attrs (effects trap noreturn) loop-opt) (block e ((v val)) (= (b i64) (l.val.bits v)) (= (m i64) (l.and b (i 7))) (= (c b1) (l.eq m (i 0))) (br c (ok) (fl))) (block ok () (ret v)) (block fl () (trap (sym i64) v)))\n"
+                 "  (func ok_i64 ((v val)) -> (i64) (attrs (effects read) loop-opt) (block e ((v val)) (= (n i64) (l.load (type i64) v (i 3))) (ret n)))\n"
+                 "  (func ok_bool ((c b1)) -> (val) (attrs (effects) loop-opt) (block e ((c b1)) (br c (yt) (yn))) (block yt () (jump (jn t))) (block yn () (jump (jn nil))) (block jn ((r val)) (ret r)))\n"
+                 "  (func ok_fw ((x i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64)) (= (s i64) (l.shl x (i 3))) (= (r val) (l.fix.word s)) (ret r)))\n"
+                 "  (func ok_mulovf ((x i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64)) (= ((m i64) (o b1)) (l.mul.ovf x (i 8))) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 "  (func ok_addovf ((x i64) (y i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64) (y i64)) (= ((a i64) (o1 b1)) (l.mul.ovf x (i 8))) (= ((b i64) (o2 b1)) (l.mul.ovf y (i 8))) (= ((s i64) (o3 b1)) (l.add.ovf a b)) (= (r val) (l.fix.word s)) (ret r)))\n"
+                 "  (func ok_load_fix ((p ptr)) -> (val) (attrs (effects read) loop-opt) (block e ((p ptr)) (= (r val) (l.load (type val) p (i 8)) (facts fix)) (ret r)))\n"
+                 "  (func ok_rt_fix ((v val)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((v val)) (= (r val) (call.rt (sym rt_b_car) v) (facts fix)) (ret r)))\n"
+                 "  (func ok_ref_fix ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (= (r val) (h.refine v (fact fix))) (ret r)))\n"
+                 "  (func ok_phi_fix ((v val) (c b1)) -> (val) (attrs (effects) loop-opt) (block e ((v val) (c b1)) (br c (b1 v) (b2 nil))) (block b1 ((a val)) (jump (jn a))) (block b2 ((b val)) (jump (jn b))) (block jn ((r val (fix))) (ret r)))\n"
+                 "  (func ok_mult0 ((x i64) (y i64)) -> (val) (attrs (effects) loop-opt) (block e ((x i64) (y i64)) (= (s i64) (l.shl y (i 3))) (= (m i64) (l.mul x s)) (= (r val) (l.fix.word m)) (ret r)))\n"
+                 "  (func ok_shl1 ((v val (fix))) -> (val) (attrs (effects) loop-opt) (block e ((v val (fix))) (= (b i64) (l.val.bits v)) (= (s i64) (l.shl b (i 1))) (= (r val) (l.fix.word s)) (ret r)))\n"
+                 "  (func ok_fixp ((v val (fix)) (x i64)) -> (val) (attrs (effects) loop-opt) (block e ((v val (fix)) (x i64)) (= (b i64) (l.val.bits v)) (= (s i64) (l.shl x (i 3))) (= (u i64) (l.add b s)) (= (r val) (l.fix.word u)) (ret r)))\n"
+                 "  (func ok_car_eq ((v val) (k val)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((v val) (k val)) (= (x val) (call.rt (sym rt_b_car) v)) (= (eq val) (call.rt (sym rt_b_str_eq) x k)) (ret eq)))\n"
+                 "  (func ok_call_bool ((c b1)) -> (val) (attrs (effects trap) loop-opt) (block e ((c b1)) (= (r val) (call (sym ok_bool) c)) (ret r)))\n"
+                 "  (func ok_call_al_i64 ((v val)) -> (i64) (attrs (effects read trap) loop-opt) (block e ((v val)) (= (a val) (call (sym al_param) v)) (= (n i64) (l.load (type i64) a (i 3))) (ret n)))\n"
+                 "  (func ok_call_al_eq ((v val) (k val)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((v val) (k val)) (= (a val) (call (sym al_param) v)) (= (eq val) (call.rt (sym rt_b_str_eq) a k)) (ret eq)))\n"
+                 "  (func ok_dead_al_and_ok ((v val) (c b1)) -> (val) (attrs (effects trap) loop-opt) (block e ((v val) (c b1)) (= (a val) (call (sym al_param) v)) (= (ab i64) (l.val.bits a)) (= (az b1) (l.eq ab (i 0))) (= (b val) (call (sym ok_bool) az)) (ret b))))\n"))
+         (fns (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_rosnd")))
+         (lf (xa-air-ptw-collect-leafs fns (map)))
+         (r2 (xa-air-pwf-ro-fns fns (map)))
+         (rg (xa-air-pwf-ro-fns-gfp fns))
+         (ro (xa-air-ptw-collect-leafs fns r2))
+         (s-pl "(air-module m_pl (func ok_i64 ((x i64)) -> (i64) (attrs (effects) loop-opt) (block e ((x i64)) (ret x))) (func ptr_lane_al ((x i64)) -> (val) (attrs (effects trap) loop-opt) (block e ((x i64)) (= (p ptr) (call (sym ok_i64) x)) (= (r val) (h.refine p (fact (kind i32-vec)))) (ret r))))\n")
+         (pl-p (xa-air-parse-str s-pl))
+         (pl-fn (if (xa-air-err-p pl-p) nil (xa-o2r2-find-fn (xa-air-mod-funcs (cdr pl-p)) "ptr_lane_al")))
+         (mut-cs '((call "mut_vstore") (call "mut_u8move") (call "mut_u8copy") (call "mut_u8fill")))
+         (al-leaf '("al_param" "al_ref" "al_sel" "al_phi" "al_tag1" "al_tag5" "al_load" "al_car" "al_ptr" "al_gvec" "mv_al" "mv_al_i64"))
+         (al-all (append '("al_call" "al_hop2" "al_hop2_tc" "al_tc" "al_mv_fwd") al-leaf))
+         (ok-leaf '("al_fw" "al_i64fw" "al_mulbad" "al_mulself" "al_mulovf_bad" "al_addovf_bad" "al_shl1"
+                    "mv_ok" "ok_gfix" "ok_i64" "ok_bool" "ok_fw" "ok_mulovf" "ok_addovf" "ok_load_fix" "ok_rt_fix"
+                    "ok_ref_fix" "ok_phi_fix" "ok_mult0" "ok_shl1" "ok_fixp" "ok_car_eq"))
+         (ok-all (append '("ok_call_bool" "ok_call_al_i64" "ok_call_al_eq" "ok_dead_al_and_ok" "ok_mv_fwd" "ok_mv_i64_lane") ok-leaf))
+         (st-w (put (map) "w" (cons 'i32 "w"))))
+    (xa-o2r2-assert (and (not (xa-air-ptw-calls-cand-p mut-cs lf)) (not (xa-air-ptw-calls-cand-p mut-cs r2))
+                         (not (xa-air-ptw-calls-cand-p mut-cs rg)) (not (xa-air-ptw-calls-cand-p mut-cs ro)))
+                    "ro-fns/collect-leafs must reject all mutating leaves")
+    (xa-o2r2-assert (and (xa-o2r2-all-tag-p lf al-leaf 'al) (xa-o2r2-all-tag-p r2 al-all 'al)
+                         (xa-o2r2-all-tag-p rg al-all 'al) (xa-o2r2-all-tag-p ro al-all 'al)
+                         (not (null pl-fn)) (eq (xa-air-ptw-ro-ret-info pl-fn) 'al))
+                    "alias-returning helpers (incl. 2-hop call/tc, multi-value 'al lane & ptr lane) must be tagged 'al")
+    (xa-o2r2-assert (and (xa-o2r2-all-tag-p lf ok-leaf t) (xa-o2r2-all-tag-p r2 ok-all t)
+                         (xa-o2r2-all-tag-p rg ok-all t) (xa-o2r2-all-tag-p ro ok-all t))
+                    "clean helpers (l.fix.word/fix-fact/clean-mv/dead-al-callee) must be tagged t")
+    (xa-o2r2-assert (and (car (xa-air-ptw-ro-call-safe-ms ro "ok_mulovf" '((var "w")) st-w nil nil))
+                         (car (xa-air-ptw-ro-call-safe-ms ro "ok_load_fix" '((var "w")) st-w nil nil))
+                         (car (xa-air-ptw-ro-call-safe-ms ro "ok_mv_fwd" '((var "w") (var "x")) st-w nil nil))
+                         (car (xa-air-ptw-ro-call-safe-ms ro "ok_dead_al_and_ok" '((var "w") (var "c")) st-w nil nil))
+                         (car (xa-air-ptw-ro-call-safe-ms ro "al_param" '((var "aux")) st-w nil nil))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "al_param" '((var "w")) st-w nil nil)))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "al_hop2" '((var "w")) st-w nil nil)))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "al_hop2_tc" '((var "w")) st-w nil nil)))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "al_mv_fwd" '((var "w")) st-w nil nil)))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "al_tc" '((var "w")) st-w nil nil)))
+                         (not (car (xa-air-ptw-ro-call-safe-ms ro "mut_vstore" '((var "aux")) st-w nil nil))))
+                    "call-site gating: clean t allows w; 'al (1/2-hop/mv) allows aux & rejects w; mutators rejected")
+    (xa-o2r2-check-ptw-ro-fixa)))
+
+;; Check PTW gates directly: `xa-air-ptw-wc-mask-f16`, `xa-air-ptw-worth-p`, `xa-air-ptw-heavy-ro-set` /
+;; `xa-air-ptw-heavy-ro-small-p` / `xa-air-ptw-prune-empty-twins`, fast exit, `any-root-elig-p`, and `opt-l-mod-prof`.
 (def- xa-o2r2-check-ptw-gates () (!io !fs-ro !try !jit)
-  (let* ((s-f16 (cat "(air-module m_wc\n"
-                     "  (func has_f16 ((x i64)) -> (f32) (attrs (effects) loop-opt)\n"
-                     "    (block entry ((x i64)) (= (w f32) (l.f16.widen x)) (ret w)))\n"
-                     "  (func no_f16 ((x f64)) -> (f64) (attrs (effects) loop-opt)\n"
-                     "    (block entry ((x f64)) (= (r f64) (l.fadd x x)) (ret r))))\n"))
+  (let* ((_snd (xa-o2r2-check-ptw-ro-sound))
+         (s-f16 (cat "(air-module m_wc\n"
+                     "  (func has_f16 ((x i64)) -> (f32) (attrs (effects) loop-opt) (block entry ((x i64)) (= (w f32) (l.f16.widen x)) (ret w)))\n"
+                     "  (func no_f16 ((x f64)) -> (f64) (attrs (effects) loop-opt) (block entry ((x f64)) (= (r f64) (l.fadd x x)) (ret r))))\n"))
          (fwc (xa-air-ptw-wc-mask-f16 (xa-air-mod-funcs (xa-o2r2-parse-ok s-f16 "m_wc")) nil))
          (f-h (xa-o2r2-find-fn fwc "has_f16")) (f-n (xa-o2r2-find-fn fwc "no_f16"))
          (s-wp (cat "(air-module m_wp\n"
                     "  (func f_o2 ((x i64)) -> (i64) (attrs (effects) loop-opt) (block entry ((x i64)) (ret x)))\n"
                     "  (func f_os ((x i64)) -> (i64) (attrs (effects) loop-opt opt-size) (block entry ((x i64)) (ret x)))\n"
                     "  (func f_wc ((x i64)) -> (i64) (attrs (effects) loop-opt wasm-compact) (block entry ((x i64)) (ret x)))\n"
-                    "  (func f_tw ((x i64)) -> (i64) (attrs (effects) loop-opt tgt-wasm) (block entry ((x i64)) (ret x))))\n"))
+                    "  (func f_tw ((x i64)) -> (i64) (attrs (effects) loop-opt tgt-wasm) (block entry ((x i64)) (ret x)))\n"
+                    "  (func f_wd ((x i64)) -> (i64) (attrs (effects) loop-opt) (block entry ((x i64)) (attrs lv-wdisp) (ret x))))\n"))
          (fwp (xa-air-mod-funcs (xa-o2r2-parse-ok s-wp "m_wp")))
          (r-ext (vec (car fwp) nil nil nil nil (list (list 'call "ext_other"))))
          (pads (xa-o2r2-seq 0 260 "(= (t" " i64) (l.add xh xh)) " nil))
          (s-ro (cat "(air-module m_ro\n"
-                    "  (func big_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt)\n"
-                    "    (block entry ((x i64) (c b1)) (jump (hdr x)))\n"
-                    "    (block hdr ((xh i64)) (attrs loop-header) " pads "(br c (hdr xh) (exit xh)))\n"
-                    "    (block exit ((xe i64)) (ret xe)))\n"
-                    "  (func small_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt)\n"
-                    "    (block entry ((x i64) (c b1)) (jump (hdr x)))\n"
-                    "    (block hdr ((xh i64)) (attrs loop-header) (= (t0 i64) (l.add xh xh)) (br c (hdr t0) (exit t0)))\n"
-                    "    (block exit ((xe i64)) (ret xe))))\n"))
+                    "  (func small_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt) (block entry ((x i64) (c b1)) (jump (hdr x))) (block hdr ((xh i64)) (attrs loop-header) (= (t0 i64) (l.add xh xh)) (br c (hdr t0) (exit t0))) (block exit ((xe i64)) (ret xe)))\n"
+                    "  (func big_ro ((x i64) (c b1)) -> (i64) (attrs (effects div trap) loop-opt) (block entry ((x i64) (c b1)) (jump (hdr x))) (block hdr ((xh i64)) (attrs loop-header) (= (tc i64) (call (sym small_ro) xh c)) " pads "(br c (hdr tc) (exit tc))) (block exit ((xe i64)) (ret xe)))\n"
+                    "  (func leaf_big_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt) (block entry ((x i64) (c b1)) (jump (hdr x))) (block hdr ((xh i64)) (attrs loop-header) " pads "(br c (hdr xh) (exit xh))) (block exit ((xe i64)) (ret xe)))\n"
+                    "  (func big_noloop_ro ((xh i64) (c b1)) -> (i64) (attrs (effects div trap) loop-opt) (block entry ((xh i64) (c b1)) (= (tc i64) (call (sym small_ro) xh c)) " pads "(ret tc))))\n"))
          (fro (xa-air-mod-funcs (xa-o2r2-parse-ok s-ro "m_ro")))
-         (ro1 (xa-air-ptw-filter-nonloop-ro fro (put (put (map) "big_ro" t) "small_ro" t)))
+         (ro-all (put (put (put (put (map) "big_ro" t) "small_ro" t) "leaf_big_ro" t) "big_noloop_ro" t))
+         (hro (xa-air-ptw-heavy-ro-set fro ro-all (map)))
+         (f-o2 (xa-o2r2-find-fn fwp "f_o2")) (f-tw (xa-o2r2-find-fn fwp "f_tw")) (f-wd (xa-o2r2-find-fn fwp "f_wd"))
+         (km-i32 (put (map) 0 'i32)) (km-sb (put (map) 0 'strbuf))
+         (r-h2 (vec f-o2 nil nil km-i32 '(s0 s1) '((call "big_ro"))))
+         (r-h3 (vec f-o2 nil nil km-i32 '(s0 s1 s2) '((call "big_ro"))))
+         (r-both (vec f-o2 nil nil km-i32 '(s0 s1) '((call "big_ro") (call "other_cand"))))
+         (r-wd0 (vec f-wd nil nil km-i32 nil nil))
+         (r-wdr (vec f-o2 nil nil km-i32 nil '((call "wd0"))))
+         (r-mid (vec f-o2 nil nil km-i32 nil '((tc "drop_sm"))))
+         (r-wr (vec f-o2 nil nil km-i32 '(s0 s1 s2) '((call "mid0"))))
+         (r-sbw (vec f-o2 nil nil km-sb '(s0 s1 s2) '((call "sb_sm"))))
+         (r-sbs (vec f-o2 nil nil km-sb '(s0) nil))
+         (conv-m (put (put (put (put (put (put (put (put (put (map) "w0" (vec f-o2 nil nil km-i32 nil '((tc "w1"))))
+                                                              "w1" (vec f-o2 nil nil km-i32 nil '((tc "drop_sm"))))
+                                                         "ok0" (vec f-o2 nil nil km-i32 nil '((tc "real"))))
+                                                    "real" r-h3)
+                                               "wd0" r-wd0)
+                                          "wd_w" r-wdr)
+                                     "mid0" r-mid)
+                                "writer" r-wr)
+                           "drop_sm" r-h2))
+         (conv-m (put (put conv-m "sb_w" r-sbw) "sb_sm" r-sbs))
+         (tw-in (del (del conv-m "drop_sm") "sb_sm"))
+         (tw-p (xa-air-ptw-prune-empty-twins tw-in conv-m))
+         (sc-m (xa-air-ptw-site-called-set (xa-air-ptw-map-keys-unsorted conv-m) conv-m (map)))
          (rsrc (cat "(def root-only ((v !u8-vec) (i i64) (n i64)) -> any\n"
                     "  (if (fx>= i n) (list v i n) (let* (((v1 !u8-vec) (u8-vec-set v i 1)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) 2))) (root-only v2 (fx+ i 2) n))))\n"
                     "(def main () -> i64 (len (root-only (u8-vec-make 8 0) 0 4)))\n"))
          (rcmod (xa-air-prep-cmod-opts (xa-std-parse-lisp rsrc) "all" t nil t t nil nil t))
          (rlr (xa-air-l-lower-mod-cmod-opts rcmod (xa-air-pick-top-fn (xa-cmod-xcmfuns rcmod) 0) (list "m_root" t nil)))
-         (rh1 (cdr (xa-air-opt-h-mod-opts-pgo-prof (cdr rlr) nil nil 'o2)))
-         (rl0 (cdr (xa-air-h2l-mod rh1)))
-         (rfn0 (xa-o2r2-find-fn (xa-air-mod-funcs rl0) "root-only"))
-         (froot (list (xa-air-opt-l-fn-pre rfn0)))
+         (rl0 (cdr (xa-air-h2l-mod (cdr (xa-air-opt-h-mod-opts-pgo-prof (cdr rlr) nil nil 'o2)))))
+         (rfn0 (xa-o2r2-find-fn (xa-air-mod-funcs rl0) "root-only")) (froot (list (xa-air-opt-l-fn-pre rfn0)))
          (lmod-root (xa-air-mk-mod "m_root" (xa-air-mod-data rl0) (list rfn0) (xa-air-mod-attrs rl0)))
          (rpost (xa-air-ptw-mod-pass froot (xa-air-mod-data rl0)))
-         (lm-o1 (cdr (xa-air-opt-l-mod-prof lmod-root 'o1)))
-         (lm-os (cdr (xa-air-opt-l-mod-prof lmod-root 'os)))
-         (lm-o2 (cdr (xa-air-opt-l-mod-prof lmod-root 'o2)))
-         (lm-au (cdr (xa-air-opt-l-mod-prof lmod-root 'auto))))
-    (xa-o2r2-assert (xa-air-v-has-attr-p (xa-air-fn-attrs f-h) "wasm-compact") "wc-mask must tag has_f16")
-    (xa-o2r2-assert (not (xa-air-v-has-attr-p (xa-air-fn-attrs f-n) "wasm-compact")) "wc-mask must not tag no_f16")
-    (xa-o2r2-assert (not (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_o2") "f_o2" r-ext (map) (map) nil)) "worth-p native -O2 must require cand callee")
-    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_os") "f_os" r-ext (map) (map) nil) "worth-p opt-size preserves pairp cs")
-    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_wc") "f_wc" r-ext (map) (map) nil) "worth-p wasm-compact preserves pairp cs")
-    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_tw") "f_tw" r-ext (map) (map) nil) "worth-p tgt-wasm preserves pairp cs")
-    (xa-o2r2-assert (and (not (has ro1 "big_ro")) (has ro1 "small_ro")) "filter-nonloop-ro must drop >=250-inst looper and keep small_ro")
+         (lm-o1 (cdr (xa-air-opt-l-mod-prof lmod-root 'o1))) (lm-os (cdr (xa-air-opt-l-mod-prof lmod-root 'os)))
+         (lm-o2 (cdr (xa-air-opt-l-mod-prof lmod-root 'o2))) (lm-au (cdr (xa-air-opt-l-mod-prof lmod-root 'auto))))
+    (xa-o2r2-assert (and (xa-air-v-has-attr-p (xa-air-fn-attrs f-h) "wasm-compact") (not (xa-air-v-has-attr-p (xa-air-fn-attrs f-n) "wasm-compact"))) "wc-mask f16")
+    (xa-o2r2-assert (not (xa-air-ptw-worth-p f-o2 "f_o2" r-ext (map) (map) nil)) "worth-p native -O2 must require cand callee")
+    (xa-o2r2-assert (and (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_os") "f_os" r-ext (map) (map) nil)
+                         (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_wc") "f_wc" r-ext (map) (map) nil)
+                         (xa-air-ptw-worth-p f-tw "f_tw" r-ext (map) (map) nil)) "worth-p opt-size/wc/wasm preserves pairp cs")
+    (xa-o2r2-assert (and (has hro "big_ro") (not (has hro "small_ro"))
+                         (not (has hro "leaf_big_ro")) (not (has hro "big_noloop_ro"))) "heavy-ro-set: non-leaf looper >=250 only")
+    (xa-o2r2-assert (and (xa-air-ptw-heavy-ro-small-p f-o2 "f_o2" r-h2 (map) (map) hro 2)
+                         (xa-air-ptw-heavy-ro-small-p f-tw "f_tw" r-h2 (map) (map) hro 2)
+                         (not (xa-air-ptw-heavy-ro-small-p f-o2 "f_o2" r-h3 (map) (map) hro 3))
+                         (not (xa-air-ptw-heavy-ro-small-p f-o2 "f_o2" r-h2 (map) (put (map) "f_o2" t) hro 2))
+                         (not (xa-air-ptw-heavy-ro-small-p f-wd "f_wd" r-h2 (map) (map) hro 2))
+                         (not (xa-air-ptw-heavy-ro-small-p f-o2 "f_o2" r-both (put (map) "other_cand" t) (map) hro 2))
+                         (has sc-m "mid0") (not (has sc-m "w1")) (not (has sc-m "drop_sm"))) "heavy-ro-small-p & site-called-set guards")
+    (xa-o2r2-assert (and (has tw-p "real") (has tw-p "ok0") (has tw-p "wd0") (has tw-p "wd_w")
+                         (has tw-p "writer") (has tw-p "mid0") (has tw-p "drop_sm") (has tw-p "sb_w")
+                         (not (has tw-p "w0")) (not (has tw-p "w1")) (not (has tw-p "sb_sm")))
+                    "prune-empty-twins: lv-wdisp seed, dead drop, non-strbuf conv closure")
     (xa-o2r2-assert (eq (xa-air-ptw-mod-pass fro nil) fro) "ptw-mod-pass no-cand fast exit")
-    (xa-o2r2-assert (and (not (null rfn0)) (xa-air-ptw-any-root-elig-p froot)) "root-only must satisfy xa-air-ptw-any-root-elig-p")
-    (xa-o2r2-assert (not (null (xa-o2r2-find-fn rpost "root-only__pwf"))) "root-only must emit root-only__pwf even when c0 is empty (kills D2)")
-    (xa-o2r2-assert (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o1) "root-only__pwf")) "opt-l-mod-prof 'o1 skips PTW")
-    (xa-o2r2-assert (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-os) "root-only__pwf")) "opt-l-mod-prof 'os skips PTW")
-    (xa-o2r2-assert (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o2) "root-only__pwf"))) "opt-l-mod-prof 'o2 emits root-only__pwf")
-    (xa-o2r2-assert (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-au) "root-only__pwf"))) "opt-l-mod-prof 'auto emits root-only__pwf")
+    (xa-o2r2-assert (and (not (null rfn0)) (xa-air-ptw-any-root-elig-p froot) (not (null (xa-o2r2-find-fn rpost "root-only__pwf")))) "root-only twin (kills D2)")
+    (xa-o2r2-assert (and (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o1) "root-only__pwf"))
+                         (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-os) "root-only__pwf"))
+                         (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o2) "root-only__pwf")))
+                         (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-au) "root-only__pwf")))) "opt-l-mod-prof profile isolation")
     t))
+
+;; Build `n` leading `h.refine` defs growing `|st|` to `n+1`, followed by `n` `'al` calls in `ip`.
+(def- xa-o2r2-ptw-al-refs ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ")
+    (let ((prev (if (fx= i 0) "w" (cat "v" (str (fx- i 1))))) (si (str i)))
+      (xa-o2r2-ptw-al-refs (fx+ i 1) n (cons (cat "(= (v" si " val) (h.refine " prev " (fact (kind i32-vec))))") acc)))))
+(def- xa-o2r2-ptw-al-calls ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ")
+    (xa-o2r2-ptw-al-calls (fx+ i 1) n (cons (cat "(= (a" (str i) " val) (call (sym al_id) aux))") acc))))
+
+;; Time `xa-air-ptw-mod-pass` on a candidate with `n` live proven vars in `st` and `n` `'al` calls (must be O(n)).
+(def- xa-o2r2-bench-ptw-al ((n i64)) -> i64 !io
+  (let* ((body (cat (xa-o2r2-ptw-al-refs 0 n nil) " " (xa-o2r2-ptw-al-calls 0 n nil) " (br c (h0 w aux c) (ex w))"))
+         (s (cat "(air-module m_ptwal\n"
+                 "  (func al_id ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                 (xa-o2r2-mk-ptw-cand "cand_al_scale" "" body "(ret r)")
+                 ")\n"))
+         (fns (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_ptwal")))
+         (t0 (sys-time-ns))
+         (post (xa-air-ptw-mod-pass fns nil))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (not (null (xa-o2r2-find-fn post "cand_al_scale__pwf"))) "bench-ptw-al must emit twin")
+    dt))
+
+;; Build `n` sequential diamond joins (`la{i}`/`lb{i}` -> `jn{i}`) each calling `al_id(aux)` with identical proof maps.
+(def- xa-o2r2-ptw-join-blks ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (let* ((si (str i))
+           (nxt (if (fx< (fx+ i 1) n)
+                  (let ((s1 (str (fx+ i 1)))) (cat "(br c (la" s1 ") (lb" s1 "))"))
+                  "(br c (h0 w aux c) (ex w))"))
+           (b (cat "    (block la" si " () (jump (jn" si ")))\n"
+                   "    (block lb" si " () (jump (jn" si ")))\n"
+                   "    (block jn" si " () (= (a" si " val) (call (sym al_id) aux)) " nxt ")")))
+      (xa-o2r2-ptw-join-blks (fx+ i 1) n (cons b acc)))))
+
+;; Time `xa-air-ptw-mod-pass` on `n` live proven vars across `n` multi-pred diamond joins calling `'al` (must be O(n)).
+(def- xa-o2r2-bench-ptw-join ((n i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_ptwjn\n"
+                 "  (func al_id ((v val)) -> (val) (attrs (effects) loop-opt) (block e ((v val)) (ret v)))\n"
+                 "  (func cand_al_join ((w0 val) (aux0 val) (c0 b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                 "    (block e ((w0 val) (aux0 val) (c0 b1)) (jump (h0 w0 aux0 c0)))\n"
+                 "    (block h0 ((w val) (aux val) (c b1)) (attrs loop-header) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (sbo b1) (l.ne sb (i 2))) (br sbo (w1) (fl)))\n"
+                 "    (block w1 () (= (wb i64) (l.val.bits w)) (= (obj i64) (l.sub wb (i 5))) (= (own i64) (call.rt (sym rt_w1d_vec_writable) obj)) (= (ok b1) (l.ne own (i 0))) (br ok (ip) (fl)))\n"
+                 "    (block ip () " (xa-o2r2-ptw-al-refs 0 n nil) " (br c (la0) (lb0)))\n"
+                 (xa-o2r2-ptw-join-blks 0 n nil) "\n"
+                 "    (block fl () (= (rw val) (call.rt (sym rt_fbip_i32_vec_set) w (i 0) (i 0))) (br c (h0 rw aux c) (ex rw)))\n"
+                 "    (block ex ((r val)) (ret r))))\n"))
+         (fns (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_ptwjn")))
+         (t0 (sys-time-ns))
+         (post (xa-air-ptw-mod-pass fns nil))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (not (null (xa-o2r2-find-fn post "cand_al_join__pwf"))) "bench-ptw-join must emit twin")
+    dt))
 
 ;; Dispatch one Big-O probe by tag `tg` and size `n`.
 (def- xa-o2r2-run-probe (tg (n i64)) -> i64 !io
@@ -2953,6 +3347,8 @@
     ((eq tg 'ucalls) (xa-o2r2-bench-ufp-calls n))
     ((eq tg 'rret) (xa-o2r2-bench-rmv-ret n))
     ((eq tg 'irej) (xa-o2r2-bench-ipa-rej n 0))
+    ((eq tg 'ptwal) (xa-o2r2-bench-ptw-al n))
+    ((eq tg 'ptwjn) (xa-o2r2-bench-ptw-join n))
     (t (xa-o2r2-bench-ipa-hub n))))
 
 ;; Return minimum of 3 samples of probe `tg` at size `n` to eliminate single-sample scheduler spikes under host load.
@@ -2961,7 +3357,7 @@
          (m (if (fx< a b) a b)))
     (if (fx< c m) c m)))
 
-;; CLI entrypoint for R2/R3/R4 pass-level selftests and isolated Big-O probes (`-- all | bench-* <N>`).
+;; CLI entrypoint for pass-level selftests and isolated Big-O probes (`-- all | bench-* <N>`).
 (def xa-o2-r2-pass-selftest-cli () (!io !fs !try !jit)
   (let* ((args (xa-obj-cli-after-dd (sys-argv)))
          (mode (if (pairp args) (car args) "all"))
@@ -2976,6 +3372,8 @@
       ((equal mode "bench-ipa-rej") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-rej n 0)))) 0)
       ((equal mode "bench-ipa-rej-inst") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-rej n 500)))) 0)
       ((equal mode "bench-ipa-hub") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-hub n)))) 0)
+      ((equal mode "bench-ptw-al") (print (cat "DT_NS:" (str (xa-o2r2-bench-ptw-al n)))) 0)
+      ((equal mode "bench-ptw-join") (print (cat "DT_NS:" (str (xa-o2r2-bench-ptw-join n)))) 0)
       (t
        (let* ((_e (xa-o2r2-check-effects))
               (_b (xa-o2r2-check-bf64-gfp))
@@ -2990,6 +3388,8 @@
               (w1 (xa-o2r2-min3 'rret 256)) (w4 (xa-o2r2-min3 'rret 1024))
               (i1 (xa-o2r2-min3 'irej 512)) (i4 (xa-o2r2-min3 'irej 2048))
               (h1 (xa-o2r2-min3 'ihub 256)) (h4 (xa-o2r2-min3 'ihub 2048))
+              (p1 (xa-o2r2-min3 'ptwal 256)) (p4 (xa-o2r2-min3 'ptwal 1024))
+              (j1 (xa-o2r2-min3 'ptwjn 256)) (j4 (xa-o2r2-min3 'ptwjn 1024))
               (_i_inst (xa-o2r2-bench-ipa-rej 50 500)))
          (xa-o2r2-assert (fx<= r4 (fx+ (fx* r1 12) 10000000)) (cat "bf64-rot superlinear: " (str r1) " -> " (str r4)))
          (xa-o2r2-assert (fx<= c4 (fx+ (fx* c1 10) 10000000)) (cat "bf64-chain superlinear: " (str c1) " -> " (str c4)))
@@ -2999,10 +3399,13 @@
          (xa-o2r2-assert (fx<= w4 (fx+ (fx* w1 10) 10000000)) (cat "rmv-ret superlinear: " (str w1) " -> " (str w4)))
          (xa-o2r2-assert (fx<= i4 (fx+ (fx* i1 10) 10000000)) (cat "ipa-rej superlinear: " (str i1) " -> " (str i4)))
          (xa-o2r2-assert (fx<= h4 (fx+ (fx* h1 20) 10000000)) (cat "ipa-hub superlinear: " (str h1) " -> " (str h4)))
+         (xa-o2r2-assert (fx<= p4 (fx+ (fx* p1 9) 10000000)) (cat "ptw-al superlinear: " (str p1) " -> " (str p4)))
+         (xa-o2r2-assert (fx<= j4 (fx+ (fx* j1 9) 10000000)) (cat "ptw-join superlinear: " (str j1) " -> " (str j4)))
          (print (cat "O2_R2_SELFTEST_OK: eff+bf64+fmm+profiso+ptw+bigO rot=" (str r1) "/" (str r4) " ch=" (str c1) "/" (str c4)
                      " dm=" (str d1) "/" (str d4) " uch=" (str u1) "/" (str u4)
                      " ucalls=" (str m1) "/" (str m4) " rret=" (str w1) "/" (str w4)
-                     " irej=" (str i1) "/" (str i4) " ihub=" (str h1) "/" (str h4)))
+                     " irej=" (str i1) "/" (str i4) " ihub=" (str h1) "/" (str h4)
+                     " ptwal=" (str p1) "/" (str p4) " ptwjn=" (str j1) "/" (str j4)))
          0)))))
 
 ;; [Wave-4H] Isolated AIR-L & RA unit pins: ABI tags, `(vec f32 8)` witness & `(vec f64 ...)` reject (incl. `v.movemask`

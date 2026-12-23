@@ -885,16 +885,20 @@
 ;; Record non-kept (`'strbuf`) proofs in `st` (outside `keep`) as killed by `reason` into 2-level `lm`.
 (def- xa-on-pwf-kill-dropped (ks st keep reason lm) (if (null ks) lm (let* ((v (car ks)) (pf (if (has keep v) nil (get st v))))
       (xa-on-pwf-kill-dropped (cdr ks) st keep reason (if (pairp pf) (xa-on-pwf-put-loss lm v (car pf) reason) lm)))))
-;; Full-block PWF companion transfer over `insts[i..n)` sharing exact `xa-air-pwf-xfer` (`pvec-make-p` + `safe-inst-ro-p`).
-(def- xa-on-pwf-xfer-both (insts (i i64) (n i64) st lm ro-fns) (if (fx>= i n) (cons st lm) (let ((ins (vec-ref insts i)))
+;; Full-block PWF companion transfer over `insts[i..n)` sharing exact `xa-air-pwf-xfer` (`pvec-make-p` + `safe-inst-ro-ms`).
+(def- xa-on-pwf-xfer-both-mal (insts (i i64) (n i64) st lm ro-fns mal ms) (if (fx>= i n) (cons st lm) (let ((ins (vec-ref insts i)))
       (cond ((xa-air-pwf-pvec-make-p ins)
              (let* ((keep (xa-air-pwf-keep-pvec-st (map-keys st) st (map)))
                     (lm1 (if (fx= (map-len keep) (map-len st)) lm (xa-on-pwf-kill-dropped (map-keys st) st keep (cat "proof_killed:op=call.rt,callee=" (xa-air-v-callee-name (xa-air-inst-args ins))) lm))))
-               (xa-on-pwf-xfer-both insts (fx+ i 1) n (xa-air-pwf-kill keep (xa-air-pwf-dst ins)) lm1 ro-fns)))
-            ((xa-air-pwf-safe-inst-ro-p ins ro-fns) (xa-on-pwf-xfer-both insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst ins)) lm ro-fns))
-            (t (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-                      (cn (if (and (pairp as) (or (equal op "call") (equal op "call.rt") (equal op "call.u"))) (xa-air-v-callee-name as) nil)))
-                 (xa-on-pwf-xfer-both insts (fx+ i 1) n (map) (xa-on-pwf-kill-all (map-keys st) st (cat "proof_killed:" (if (stringp cn) (cat "op=" op ",callee=" cn) (cat "op=" op))) lm) ro-fns)))))))
+               (xa-on-pwf-xfer-both-mal insts (fx+ i 1) n (xa-air-pwf-kill keep (xa-air-pwf-dst ins)) lm1 ro-fns mal (if (null mal) nil 'uninit))))
+            (t (let ((sr (xa-air-pwf-safe-inst-ro-ms ins st ro-fns mal ms)))
+                 (if (car sr)
+                   (let ((dst (xa-air-pwf-dst ins)))
+                     (xa-on-pwf-xfer-both-mal insts (fx+ i 1) n (xa-air-pwf-kill st dst) lm ro-fns mal (xa-air-ptw-mal-ms-kill st dst mal (cdr sr))))
+                   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+                          (cn (if (and (pairp as) (or (equal op "call") (equal op "call.rt") (equal op "call.u"))) (xa-air-v-callee-name as) nil)))
+                     (xa-on-pwf-xfer-both-mal insts (fx+ i 1) n (map) (xa-on-pwf-kill-all (map-keys st) st (cat "proof_killed:" (if (stringp cn) (cat "op=" op ",callee=" cn) (cat "op=" op))) lm) ro-fns mal nil)))))))))
+(def- xa-on-pwf-xfer-both (insts (i i64) (n i64) st lm ro-fns) (xa-on-pwf-xfer-both-mal insts i n st lm ro-fns nil nil))
 ;; Build incoming loss states `lsts` for edges `es` from `lexits`, clearing site container on the true probe arm.
 (def- xa-on-pwf-edge-lsts (es lexits wsite acc) (if (null es) (reverse acc) (let* ((e (car es)) (p (nth 0 e)) (lm0 (or (get lexits p) (map))) (site (get wsite p)))
       (xa-on-pwf-edge-lsts (cdr es) lexits wsite (cons (if (and (pairp site) (fx= (nth 1 e) 1) (has lm0 (nth 4 site))) (del lm0 (nth 4 site)) lm0) acc)))))
@@ -907,7 +911,7 @@
 ;; Build a list of `n` `'init` entries for Stage-0 vector initialization (no `vec-make`).
 (def- xa-on-init-list ((n i64) acc) (if (fx<= n 0) acc (xa-on-init-list (fx- n 1) (cons 'init acc))))
 ;; Companion PWF loss walk over final selected walk's `exits` with linear `O(sum |st_i|)` sparse join & loop-barrier param remapping!
-(def- xa-on-pwf-loss-walk (rpo blocks preds irr rn wsite exits lexits pass2 ev-h ro-fns da) (if (null rpo) lexits
+(def- xa-on-pwf-loss-walk (rpo blocks preds irr rn wsite exits lexits pass2 ev-h ro-fns da mal) (if (null rpo) lexits
     (let* ((b (car rpo)) (blk (vec-ref blocks b)) (es (get preds b)) (rb (xa-air-opt-rn-get rn b))
            (hard (xa-air-pwf-barrier-p b blk es irr rn)) (cyc (and (not hard) (xa-air-pwf-retreat-p es rb rn)))
            (carry (and cyc (xa-air-pwf-carry-ok-p blk b es blocks ev-h))) (bar-p (or hard (and cyc (not (and pass2 carry)))))
@@ -920,8 +924,8 @@
                   (t (let* ((j0 (xa-on-pwf-join-sparse sts lsts ne b (if cyc pass2 nil) rb da)) (li0 (car j0)) (lm0 (cdr j0))) (if (fx= np 0) (cons li0 lm0)
                          (let ((pacc (xa-on-pwf-param-fold-edges ps es sts lsts (xa-air-list-to-vec (xa-on-init-list np nil)))))
                            (xa-on-pwf-param-commit ps 0 pacc li0 lm0 rb da)))))))
-           (insts (xa-air-blk-insts blk)) (xr (xa-on-pwf-xfer-both insts 0 (xa-air-v-ninsts insts) (car pr0) (cdr pr0) ro-fns)))
-      (xa-on-pwf-loss-walk (cdr rpo) blocks preds irr rn wsite exits (put lexits b (xa-air-pwf-prune-st (cdr xr) rb da)) pass2 ev-h ro-fns da))))
+           (insts (xa-air-blk-insts blk)) (xr (xa-on-pwf-xfer-both-mal insts 0 (xa-air-v-ninsts insts) (car pr0) (cdr pr0) ro-fns mal (if (null mal) nil 'uninit))))
+      (xa-on-pwf-loss-walk (cdr rpo) blocks preds irr rn wsite exits (put lexits b (xa-air-pwf-prune-st (cdr xr) rb da)) pass2 ev-h ro-fns da mal))))
 ;; Index decided/eliminated PWF sites `(site-blk . t)` from `decs` so dynamic-flag-eliminated sites emit zero notes.
 (def- xa-on-pwf-dec-map (decs m) (if (null decs) m (xa-on-pwf-dec-map (cdr decs) (put m (nth 0 (car (car decs))) t))))
 ;; Emit exact Design §4.7 PWF notes (`proof_killed` = `fallback`, `proof_cleared_at_loop_header` = `info`) skipping decided sites.
@@ -946,14 +950,15 @@
          (defs (if fused (xa-air-pwf-defs blocks 0 nb nil 0 (map)) defs0)) (uses (if fused (xa-air-pwf-uses blocks 0 nb (map)) uses0))
          (sites (if fused (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil) sites0)) (rr (if (null sites) nil (xa-air-opt-blks-rpo blocks blkidx)))
          (wsite (if (null sites) nil (xa-air-pwf-wsite sites (map))))
-         (wr (if (null sites) nil (xa-air-pwf-walks rr blocks preds (cdr cfg) wsite (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites ro-fns)))
+         (mal (if (null sites) nil (xa-air-ptw-build-mal blocks nb blkidx (xa-air-ptw-pwf-site-vars sites nil) ro-fns nil (xa-air-fn-valtbl fn))))
+         (wr (if (null sites) nil (xa-air-pwf-walks rr blocks preds (cdr cfg) wsite (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites ro-fns mal)))
          (decs (if (null wr) nil (xa-air-pwf-decide sites (nth 0 wr) nil)))
          (ev0 (if (and on-p sz-skip) (list (xa-on-ev-n (xa-air-fn-name fn) "pwf" "info" "opt_size_chain_skipped" "entry" "" nil)) nil)) (ev (cond ((not on-p) nil)
              ((null sites) (cons (xa-on-ev-n (xa-air-fn-name fn) "pwf" "info" "no_writable_site_matched" "entry" "" nil) ev0)) (t
               (let* ((da (xa-air-pwf-dead-after (car rr) preds (cdr rr) sites))
                      (ev-h (xa-air-pwf-every-hdrs (car rr) blocks preds (cdr rr) (xa-air-sroa-defs-dsts sites (map)) (xa-air-pwf-succ-map (map-keys preds) preds (map)) (map)))
                      (p2dom (if (fx> (map-len (nth 2 wr)) 0) (xa-air-pwf-dom-info rr blocks nb preds) nil))
-                     (lex (xa-on-pwf-loss-walk (car rr) blocks preds (cdr cfg) (cdr rr) wsite (nth 0 wr) (map) p2dom ev-h ro-fns da)))
+                     (lex (xa-on-pwf-loss-walk (car rr) blocks preds (cdr cfg) (cdr rr) wsite (nth 0 wr) (map) p2dom ev-h ro-fns da mal)))
                 (xa-on-pwf-emit-sites sites (xa-air-fn-name fn) blocks (xa-on-pwf-dec-map decs (map)) lex ev0)))))) (if (null decs) (xa-on-ret fn ev on-p)
       (let* ((fl (nth 1 wr)) (recs (xa-air-pwf-sanitize (nth 1 fl) (xa-obj-x64-sym-map (nth 1 fl) (map)) nil))
              (need (xa-air-pwf-need (xa-air-pwf-dec-flags decs nil) (xa-obj-x64-sym-map recs (map)) (map)))

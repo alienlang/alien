@@ -2207,12 +2207,13 @@
     ((pairp wl) (xa-air-pwf-ro-prop (get rev (car wl)) (cdr wl) rev m))
     (t m)))
 
-;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions in `O(V + E)`.
+;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions in `O(V + E)`,
+;; tagging clean functions `t` and alias-capable functions `'al`.
 (def xa-air-pwf-ro-fns-gfp (fns)
   (let ((cr (xa-air-pwf-ro-cands fns (map) nil)))
     (if (fx= (map-len (car cr)) 0)
       (car cr)
-      (xa-air-pwf-ro-seed (cdr cr) (car cr) (map) nil))))
+      (xa-air-ptw-ro-tag-map fns (xa-air-pwf-ro-seed (cdr cr) (car cr) (map) nil)))))
 
 ;; Filter `vps` in original parameter order to entries whose index is present in `used`.
 (def xa-air-ptw-filter-vps (vps used acc)
