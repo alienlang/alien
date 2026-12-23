@@ -1,16 +1,16 @@
 ;;; AlienDB Mobile Typed Alien-S POSIX storage adapter leaf (`ext/db_mobile/core/adm_store_posix_leaf_s.aln`).
 ;;; Compiled via `build/alien --alien-s --hidden --out-obj` for Linux/Android x86-64+AArch64 and Apple Mach-O64
 ;;; (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, zero undefined symbols, and hidden visibility.
-;;; Retires the section 5 ancestry barrier path walk, the edition-delete directory batch filter, the bounded
-;;; edition-dir/engine-file listing row append, the zero-GC canonical log/segment sequence-name parser, the S9
-;;; destroy per-edition action plan, (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
+;;; Retires the section 5 ancestry barrier path walk (Wave 13S: also the nearest-existing-dir walk), the bounded
+;;; edition-dir/engine-file/delete-batch listing row append, the zero-GC canonical log/segment sequence-name parser, the
+;;; S9 destroy per-edition action plan, (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
 ;;; descriptor routing, the engine-listing cache handoff, a zero-GC edition-dir/engine-file name classifier, and
 ;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, (Wave 12S) the
 ;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name,
-;;; (Wave 13C) the zero-GC /proc boot id intake, and (Wave 13H) the zero-GC edition evidence of use + 6-state verdict
-;;; from ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11
-;;; prototypes are the verbatim --emit-header lines: Waves 10F/11D in adm_leaf_s.h, Waves 12F/12L/12S/12Z/13C/13H in
-;;; adm_store_posix.c.
+;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
+;;; (Wave 13S) the zero-GC manifest open plan and log ledger step from ext/db_mobile/core/adm_store_posix.c; the
+;;; syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11 prototypes are the verbatim --emit-header lines:
+;;; Waves 10F/11D in adm_leaf_s.h, Waves 12F to 13S in adm_store_posix.c.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.
@@ -58,35 +58,20 @@
     (if (and (= clen 1) (= (at cur 0) 47)) (return 0))
     (return (call-leaf adm_sp_s_parent_into cur clen))))
 
-;; Append directory entry dname as row cnt of the 64 x 256 delete batch (the geometry of
-;; delete_edition_contents_except_depth: names must be strictly shorter than a row to fit with a NUL) unless it is ".",
-;; "..", or keep (keep may be NULL/empty for "keep nothing"). Returns the new row count (cnt when skipped, cnt+1 when
-;; appended), -4 when dname does not fit a 256-byte row (caller maps to ADM_ERR_CORRUPT), or -2 on
-;; NULL/undersized/out-of-range arguments (fail closed).
-(def adm_sp_s_batch_push ((batch (slice u8 mut)) (cnt i64) (dname (slice u8)) (keep (slice u8))) -> i64
-  (if (or (slice-null? batch) (slice-null? dname)) (return -2))
-  (let ((rows i64 64) (stride i64 256) (n i64 (len dname)) (kl i64 (len keep)))
-    (if (or (< (len batch) (* rows stride)) (< cnt 0) (>= cnt rows) (<= n 0) (< kl 0)) (return -2))
-    (if (and (> kl 0) (slice-null? keep)) (return -2))
-    (if (and (= n 1) (= (at dname 0) 46)) (return cnt))
-    (if (and (= n 2) (= (at dname 0) 46) (= (at dname 1) 46)) (return cnt))
-    (if (and (> kl 0) (= (call-leaf adm_sp_s_prefix_eq dname n keep) 1)) (return cnt))
-    (if (>= n stride) (return -4))
-    (let ((base i64 (* cnt stride)) (i i64 0))
-      (while (< i n) (put! batch (+ base i) (at dname i)) (set! i (+ i 1)))
-      (put! batch (+ base n) 0)
-      (return (+ cnt 1)))))
-
-;; Append name as NUL-terminated row cnt of a (len rows / stride) x stride listing table (ed-* dirs use a
-;; 20-byte stride, engine files 64). Returns cnt+1, -3 when the table is already full (caller maps to
-;; ADM_ERR_CAPACITY_EXCEEDED), or -2 on NULL/empty/oversized/out-of-range arguments; rows is untouched on reject.
+;; Append name as NUL-terminated row cnt of a (len rows / stride) x stride listing table (ed-* dirs use a 20-byte
+;; stride, engine files 64, and the 64-row edition-delete batch 256) unless it is "." or "..". Returns the new row
+;; count (cnt when skipped, else cnt+1), -3 when the table is already full (listings: ADM_ERR_CAPACITY_EXCEEDED; the
+;; delete batch: empty it and list again), -4 when name does not fit a row with its NUL (delete: ADM_ERR_CORRUPT), or
+;; -2 on NULL/empty/out-of-range arguments; rows is untouched on reject.
 (def adm_sp_s_row_push ((rows (slice u8 mut)) (cnt i64) (stride i64) (name (slice u8))) -> i64
   (let ((rl i64 (len rows)) (n i64 (len name)))
     (if (or (slice-null? name) (< rl 0) (and (slice-null? rows) (!= rl 0))) (return -2))
-    (if (or (< stride 2) (< cnt 0) (<= n 0) (>= n stride)) (return -2))
+    (if (or (< stride 2) (< cnt 0) (<= n 0)) (return -2))
     (let ((cap i64 (/ rl stride)))
       (if (> cnt cap) (return -2))
+      (if (and (<= n 2) (= (at name 0) 46) (= (at name (- n 1)) 46)) (return cnt))
       (if (= cnt cap) (return -3))
+      (if (>= n stride) (return -4))
       (let ((base i64 (* cnt stride)) (i i64 0))
         (while (< i n) (put! rows (+ base i) (at name i)) (set! i (+ i 1)))
         (put! rows (+ base n) 0)
@@ -489,3 +474,52 @@
       ((and (!= hc 0) (= ev 0)) (return 4))
       ((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))
       (t (return 6)))))
+
+;; Wave 13S verdict bits of one manifest row (see adm_sp_s_man_plan): 1 the slot blocks the fast pair read (open but not
+;; a regular 64 KiB file, or closed for an error other than ENOENT), 4 its descriptor may stay pinned (open O_RDWR,
+;; regular, single-linked). Unknown flag bits invalidate the entire plan.
+(def- adm_sp_s_man_row ((fl i64) (size i64) (nlink i64)) -> i64
+  (if (u> fl 31) (return -1))
+  (if (= (bit-and fl 1) 0) (return (if (= fl 2) 0 1)))
+  (return (bit-or (if (and (= (bit-and fl 24) 24) (= size 65536)) 0 1)
+                  (if (and (= (bit-and fl 28) 28) (= nlink 1)) 4 0))))
+
+;; Wave 13S zero-GC manifest open plan replacing the adm_s_ed_fast_slot_plan mode 0 / mode 1 and adm_s_store_policy
+;; mode 5 vectors of the open classifier. rows is EdManPref.m (adm_store_posix.c), two 40-byte rows of 5 i64: fl bits 1
+;; open, 2 absent (ENOENT), 4 O_RDWR, 8 stat ok, 16 regular file, then size, nlink, mtime sec, mtime nsec. Returns bits:
+;; 1 the fast pair read applies (a slot is open and neither blocks it), 2 manifest.1 is the one to read first (open, and
+;; alone or strictly newer with both stats ok), 4 / 8 the manifest.0 / manifest.1 descriptor may stay pinned; 0 on NULL
+;; or short rows.
+(def adm_sp_s_man_plan ((rows (slice u8))) -> i64
+  (if (or (slice-null? rows) (< (len rows) 80)) (return 0))
+  (let* ((f0 i64 (load-u64 rows 0)) (f1 i64 (load-u64 rows 40)) (s0 i64 (load-u64 rows 24)) (s1 i64 (load-u64 rows 64))
+         (r0 i64 (call-leaf adm_sp_s_man_row f0 (load-u64 rows 8) (load-u64 rows 16)))
+         (r1 i64 (call-leaf adm_sp_s_man_row f1 (load-u64 rows 48) (load-u64 rows 56)))
+         (m i64 (bit-or (bit-and r0 4) (shl (bit-and r1 4) 1))))
+    (if (< (bit-or r0 r1) 0) (return 0))
+    (if (= (bit-and (bit-or r0 r1) 1) 0) (set! m (bit-or m (bit-and (bit-or f0 f1) 1))))
+    (if (= (bit-and f1 1) 0) (return m))
+    (if (= (bit-and f0 1) 0) (return (bit-or m 2)))
+    (if (or (= (bit-and (bit-and f0 f1) 8) 0) (< s1 s0)) (return m))
+    (return (if (or (> s1 s0) (> (load-u64 rows 72) (load-u64 rows 32))) (bit-or m 2) m))))
+
+;; Wave 13S zero-GC log ledger step replacing the adm_s_store_log_update vectors of append_log and flush_log over row
+;; idx of the 16 x 40-byte AdmLogLedger table (end_offset at 16, appended_lsn at 24, flushed_lsn at 32). op 0 returns
+;; the append offset for flen bytes; op 1 records them appended (end_offset + flen, appended_lsn raised to lsn,
+;; unsigned) and returns the new end_offset; op 2 returns the flush target (appended_lsn); op 3 records it flushed and
+;; returns it.
+;; Ops 0 / 1 return -1 for a negative flen or offset or an INT64_MAX overflow. A NULL or short table, an idx outside
+;; 0..15, or an unknown op returns -1, or 0 (no ledger, nothing to flush) for ops 2 / 3; logs is untouched on reject.
+(def adm_sp_s_log_step ((logs (slice u8 mut)) (idx i64) (op i64) (flen i64) (lsn i64)) -> i64
+  (if (or (slice-null? logs) (< (len logs) 640) (u> idx 15) (u> op 3)) (return (if (= (bit-and op -2) 2) 0 -1)))
+  (let ((r (slice u8 mut) (slice-sub logs (* idx 40) 40)))
+    (let ((eoff i64 (load-u64 r 16)) (alsn i64 (load-u64 r 24)))
+      (if (> op 1)
+        (progn
+          (if (= op 3) (put-u64! r 32 alsn))
+          (return alsn)))
+      (if (or (< flen 0) (u> eoff (- 9223372036854775807 flen))) (return -1))
+      (if (= op 0) (return eoff))
+      (put-u64! r 16 (+ eoff flen))
+      (if (u> lsn alsn) (put-u64! r 24 lsn))
+      (return (+ eoff flen)))))
