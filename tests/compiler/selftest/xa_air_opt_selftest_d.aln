@@ -4595,10 +4595,10 @@
                 (uses (xa-air-opt-count-uses-blks blks 0 nb (map)))
                 (run-rpo
                  (lambda (jc)
-                   (car (xa-air-opt-sf-rpo (nth 1 pri) blks bi (nth 2 pri)
+                   (car (xa-air-opt-sf-rpo-bm (nth 1 pri) blks bi (nth 2 pri)
                           (car (cddr (cddr pri))) vt uses (map) (map) (map) (map) (map)
                           (map) (map) (map) (map) inc-nv jc (xa-air-opt-nil-vec nb)
-                          (xa-air-opt-nil-vec nb) (map) (map) 0 (map)))))
+                          (xa-air-opt-nil-vec nb) (map) (map) 0 0 (map)))))
                 (ed-hit (funcall run-rpo jc1))
                 (ed-miss (funcall run-rpo (map)))
                 (ok-rp (and (has ed-hit 2) (has ed-hit 3) (fx= (map-len ed-miss) 0))))

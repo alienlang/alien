@@ -1332,28 +1332,32 @@
           (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim
             (if (null wlim) w (cdr dyn))))))))
 
-;; Single-pass index builder over `st0` keys collecting raw signatures, function type/effect params, `" ?user_std:"`,
+;; Single-pass `!map` index builder over `st0` keys collecting raw signatures, function type/effect params, `" ?user_std:"`,
 ;; and whether any `struct:`/`data:` entries exist.
-(def- xa-gtyp-index-all (keys st0 gidx tpidx efidx has-ustd has-sd)
+(def- xa-gtyp-index-all (keys st0 (gidx !map) (tpidx !map) (efidx !map) has-ustd has-sd)
   (if (null keys)
     (list gidx tpidx efidx has-ustd has-sd)
-    (let* ((k (car keys)) (n (len k)))
+    (let* ((k (car keys)) (n (len k)) (c0 (if (fx> n 0) (byte k 0) 0)))
       (cond
-        ((and (fx>= n 6) (string-eq-at k 0 " ?gfn:"))
-         (xa-gtyp-index-all (cdr keys) st0 (put gidx (sub k 6 n) (get st0 k)) tpidx efidx has-ustd has-sd))
-        ((and (fx>= n 8) (string-eq-at k 0 " ?gfntp:"))
-         (xa-gtyp-index-all (cdr keys) st0 gidx (put tpidx (sub k 8 n) (get st0 k)) efidx has-ustd has-sd))
-        ((and (fx>= n 9) (string-eq-at k 0 " ?gfneff:"))
-         (xa-gtyp-index-all (cdr keys) st0 gidx tpidx (put efidx (sub k 9 n) (get st0 k)) has-ustd has-sd))
-        ((and (null has-ustd) (fx>= n 11) (string-eq-at k 0 " ?user_std:"))
-         (xa-gtyp-index-all (cdr keys) st0 gidx tpidx efidx t has-sd))
-        ((and (null has-sd) (or (and (fx>= n 7) (string-eq-at k 0 "struct:")) (and (fx>= n 5) (string-eq-at k 0 "data:"))))
+        ((fx= c0 32)
+         (cond
+           ((and (fx>= n 6) (string-eq-at k 0 " ?gfn:"))
+            (xa-gtyp-index-all (cdr keys) st0 (put gidx (sub k 6 n) (get st0 k)) tpidx efidx has-ustd has-sd))
+           ((and (fx>= n 8) (string-eq-at k 0 " ?gfntp:"))
+            (xa-gtyp-index-all (cdr keys) st0 gidx (put tpidx (sub k 8 n) (get st0 k)) efidx has-ustd has-sd))
+           ((and (fx>= n 9) (string-eq-at k 0 " ?gfneff:"))
+            (xa-gtyp-index-all (cdr keys) st0 gidx tpidx (put efidx (sub k 9 n) (get st0 k)) has-ustd has-sd))
+           ((and (null has-ustd) (fx>= n 11) (string-eq-at k 0 " ?user_std:"))
+            (xa-gtyp-index-all (cdr keys) st0 gidx tpidx efidx t has-sd))
+           (t (xa-gtyp-index-all (cdr keys) st0 gidx tpidx efidx has-ustd has-sd))))
+        ((and (null has-sd) (or (and (fx= c0 115) (fx>= n 7) (string-eq-at k 0 "struct:"))
+                                (and (fx= c0 100) (fx>= n 5) (string-eq-at k 0 "data:"))))
          (xa-gtyp-index-all (cdr keys) st0 gidx tpidx efidx has-ustd t))
         (t (xa-gtyp-index-all (cdr keys) st0 gidx tpidx efidx has-ustd has-sd))))))
 
 ;; Precomputes evaluated monomorphic signatures `#(argc iptypes has-rawret iret has-compound all-nil-p)` for every
 ;; non-generic, non-effect-poly function in `gidx` so call sites and body checks skip raw-type re-evaluation.
-(def- xa-gtyp-build-mono (ks gidx tpidx efidx alltp st0 acc)
+(def- xa-gtyp-build-mono (ks gidx tpidx efidx alltp st0 (acc !map)) -> !map
   (if (null ks)
     acc
     (let* ((fn (car ks)) (ghit (get gidx fn)) (rawps (car ghit)) (rawret (cdr ghit)))
@@ -1378,7 +1382,7 @@
                  (put acc fn (vec (xa-list-len rawps) iptypes hasret iret hasc allnil)))))))))))
 
 ;; Pre-normalizes `ft2` signatures not covered by `gidx` into `#(argc ptypes ret has-compound all-nil-p)`.
-(def- xa-gtyp-build-ft2-norm (ks ft2 gidx has-gen st0 acc)
+(def- xa-gtyp-build-ft2-norm (ks ft2 gidx has-gen st0 (acc !map)) -> !map
   (if (null ks)
     acc
     (let ((fn (car ks)))

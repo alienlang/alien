@@ -20,42 +20,38 @@
               ((let ((c0 (byte top 0))) (or (fx= c0 114) (fx= c0 116) (fx= c0 117))) nil)
               ((and (equal top "br") (pairp args)) (cdr args)) (t args))))))
 
-;; Decodes a terminator operand `a` to `(tid . edge-args)` if it targets a valid block ID in `[0, nblks)`, else nil.
-(def- xa-air-opt-l-sc-targ-edge (a blkidx (nblks i64))
-  (let* ((tag (if (pairp a) (car a) nil))
-         (bref (cond ((eq tag 'blk-ref) a)
-                     ((and (eq tag 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref)) (nth 2 a)) (t nil)))
-         (tid (if (null bref) nil (get blkidx (cadr bref)))))
-    (if (and (numberp tid) (fx>= tid 0) (fx< tid nblks)) (cons tid (nth 2 bref)) nil)))
-
 ;; Unified dense/sparse RPO block scanner collecting incoming edges, counts, and abnormal/catch-enter flags.
 (def- xa-air-opt-l-sc-scan (use-d rpo (blocks vec) (nblks i64) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
                             (ie-v !vec) (ic-v !i64-vec) (ab-bs !i64-vec) (ce-bs !i64-vec) ab-any ce-any
                             (ie-m !map) (ic-m !map) (ab-m !map) (ce-m !map))
   (cond
     ((pairp targs)
-     (let ((te (xa-air-opt-l-sc-targ-edge (car targs) blkidx nblks)))
-       (if (null te)
+     (let* ((a (car targs)) (tag (if (pairp a) (car a) nil))
+            (bref (cond ((eq tag 'blk-ref) a)
+                        ((and (eq tag 'sw-arm) (pairp (car (cddr a))) (eq (car (car (cddr a))) 'blk-ref)) (car (cddr a))) (t nil)))
+            (tid (if (null bref) nil (get blkidx (cadr bref)))))
+       (if (not (and (numberp tid) (fx>= tid 0) (fx< tid nblks)))
          (xa-air-opt-l-sc-scan use-d rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil ie-v ic-v ab-bs ce-bs ab-any ce-any ie-m ic-m ab-m ce-m)
-         (let* (((tid i64) (car te)) (has-p (pairp (vec-ref (vec-ref blocks tid) 3))))
+         (let ((has-p (pairp (vec-ref (vec-ref blocks tid) 3))))
            (if use-d
              (xa-air-opt-l-sc-scan t rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil
-               (if has-p (vec-set ie-v tid (cons (cdr te) (vec-ref ie-v tid))) ie-v)
+               (if has-p (vec-set ie-v tid (cons (car (cddr bref)) (vec-ref ie-v tid))) ie-v)
                (i64-vec-set ic-v tid (fx+ (i64-vec-ref ic-v tid) 1)) ab-bs ce-bs ab-any ce-any ie-m ic-m ab-m ce-m)
              (let ((c0 (get ic-m tid)))
                (xa-air-opt-l-sc-scan nil rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil ie-v ic-v ab-bs ce-bs ab-any ce-any
-                 (if has-p (put ie-m tid (cons (cdr te) (get ie-m tid))) ie-m)
+                 (if has-p (put ie-m tid (cons (car (cddr bref)) (get ie-m tid))) ie-m)
                  (put ic-m tid (if (null c0) 1 (fx+ c0 1))) ab-m ce-m)))))))
     ((pairp ab-args)
-     (let* ((a (car ab-args)) (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
+     (let* ((a (car ab-args)) (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (car (cddr a)) a))
             (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (cadr ref)) nil)))
        (xa-air-opt-l-sc-scan use-d rpo blocks nblks blkidx scan-body-p b nil insts i ni (cdr ab-args)
          ie-v ic-v (if (or (null s) (not use-d)) ab-bs (xa-dense-bs-set ab-bs s)) ce-bs (or ab-any (not (null s))) ce-any
          ie-m ic-m (if (or (null s) use-d) ab-m (put ab-m s t)) ce-m)))
     ((fx< i ni)
-     (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2))
-            (is-ce (or (equal op "h.catch.enter") (eq op 'h.catch.enter)))
-            (is-hc (and (not is-ce) (or (equal op "h.case") (eq op 'h.case)))))
+     (let* (((ins vec) (vec-ref insts i)) (op (vec-ref ins 2))
+            (h-p (if (stringp op) (and (fx>= (len op) 6) (fx= (byte op 0) 104)) (symbolp op)))
+            (is-ce (and h-p (or (equal op "h.catch.enter") (eq op 'h.catch.enter))))
+            (is-hc (and h-p (not is-ce) (or (equal op "h.case") (eq op 'h.case)))))
        (xa-air-opt-l-sc-scan use-d rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (if (or is-ce is-hc) (vec-ref ins 3) nil)
          ie-v ic-v ab-bs (if (and is-ce use-d) (xa-dense-bs-set ce-bs b) ce-bs) ab-any (or ce-any is-ce)
          ie-m ic-m ab-m (if (and is-ce (not use-d)) (put ce-m b t) ce-m))))
@@ -141,8 +137,8 @@
         (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           (cons p kept-acc) (cons t mask-acc) subst any-drop)))))
 
-;; Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-(def- xa-air-opt-l-sc-find-elim (rpo blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
+;; Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks into `!map`s.
+(def- xa-air-opt-l-sc-find-elim (rpo blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m (drop-m !map) (new-bp-m !map) subst)
   (if (null rpo)
     (list drop-m new-bp-m subst)
     (let* ((b (car rpo)) (blk (vec-ref blocks b)) (bparams (xa-air-blk-params blk)))
@@ -163,9 +159,9 @@
 
 ;; Strips eliminated parameter slots from a single 'blk-ref operand without self-recursion.
 (def- xa-air-opt-l-sc-strip-blkref (opnd drop-m)
-  (if (eq (xa-air-v-op-tag opnd) 'blk-ref)
-    (let ((mask (get drop-m (nth 1 opnd))))
-      (if (null mask) opnd (list 'blk-ref (nth 1 opnd) (xa-air-dbp-filter (nth 2 opnd) mask nil))))
+  (if (and (pairp opnd) (eq (car opnd) 'blk-ref))
+    (let ((mask (get drop-m (cadr opnd))))
+      (if (null mask) opnd (list 'blk-ref (cadr opnd) (xa-air-dbp-filter (car (cddr opnd)) mask nil))))
     opnd))
 
 ;; Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand.
@@ -176,32 +172,35 @@
       (cond
         ((eq tag 'blk-ref) (xa-air-opt-l-sc-strip-blkref opnd drop-m))
         ((eq tag 'sw-arm)
-         (let* ((bref (nth 2 opnd)) (nbref (xa-air-opt-l-sc-strip-blkref bref drop-m)))
-           (if (eq nbref bref) opnd (list 'sw-arm (nth 1 opnd) nbref))))
+         (let* ((bref (car (cddr opnd))) (nbref (xa-air-opt-l-sc-strip-blkref bref drop-m)))
+           (if (eq nbref bref) opnd (list 'sw-arm (cadr opnd) nbref))))
         (t opnd)))))
 
-;; Strips eliminated parameter slots across a terminator's operand list, preserving identity when unchanged.
-(def- xa-air-opt-l-sc-strip-ops (ops drop-m acc chg)
+;; Zero-alloc scan over terminator operand list `ops`, only building a new list at the first stripped `blk-ref`.
+(def- xa-air-opt-l-sc-strip-ops (ops orig drop-m acc chg)
   (if (null ops)
     (if chg (reverse acc) nil)
     (let* ((o0 (car ops)) (o1 (xa-air-opt-l-sc-strip-op o0 drop-m)))
-      (xa-air-opt-l-sc-strip-ops (cdr ops) drop-m (cons o1 acc) (or chg (not (eq o0 o1)))))))
+      (if (eq o0 o1)
+        (xa-air-opt-l-sc-strip-ops (cdr ops) orig drop-m (if chg (cons o0 acc) acc) chg)
+        (xa-air-opt-l-sc-strip-ops (cdr ops) orig drop-m (cons o1 (if chg acc (xa-x64-compact-tc-prefix orig ops nil))) t)))))
 
 ;; Rewrites a terminator's blk-ref argument lists to match stripped target block parameters.
 (def- xa-air-opt-l-sc-strip-term (term drop-m)
   (if (or (null term) (fx= (map-len drop-m) 0))
     term
-    (let* ((args (vec-ref term 2)) (nargs (xa-air-opt-l-sc-strip-ops args drop-m nil nil)))
+    (let* ((args (vec-ref term 2)) (nargs (if (null args) nil (xa-air-opt-l-sc-strip-ops args args drop-m nil nil))))
       (if (null nargs) term (xa-air-mk-term (vec-ref term 1) nargs (vec-ref term 3) (vec-ref term 4))))))
 
 ;; Rewrites one block for `xa-air-opt-l-sc-apply-rpo{,-v}`, returning the new block or `nil` when unchanged.
-(def- xa-air-opt-l-sc-apply-one ((b i64) blk drop-m new-bp-m subst (sbm i64))
+(def- xa-air-opt-l-sc-apply-one ((b i64) (blk vec) drop-m new-bp-m subst (sbm i64))
   (let* ((has-sub (not (fx= sbm 0)))
-         (bp0 (if (has new-bp-m b) (get new-bp-m b) (vec-ref blk 3)))
-         (bp1 (if has-sub (xa-air-opt-subst-params bp0 subst) bp0))
-         (has-nbp (or (has new-bp-m b) (not (eq bp1 bp0))))
-         (insts0 (vec-ref blk 4))
-         (insts1 (if has-sub (xa-air-opt-subst-insts-if-changed-bm insts0 0 (vec-len insts0) subst sbm) insts0))
+         (has-nbp0 (has new-bp-m b))
+         (bp0 (if has-nbp0 (get new-bp-m b) (vec-ref blk 3)))
+         (bp1 (if (and has-sub (pairp bp0)) (xa-air-opt-subst-params bp0 subst) bp0))
+         (has-nbp (or has-nbp0 (not (eq bp1 bp0))))
+         (insts0 (vec-ref blk 4)) (ni (vec-len insts0))
+         (insts1 (if (and has-sub (fx> ni 0)) (xa-air-opt-subst-insts-if-changed-bm insts0 0 ni subst sbm) insts0))
          (term0 (vec-ref blk 5)) (term1 (xa-air-opt-l-sc-strip-term term0 drop-m))
          (term2 (if has-sub (xa-air-opt-subst-term-bm term1 subst sbm) term1)))
     (if (or has-nbp (not (eq insts1 insts0)) (not (eq term2 term0)))
@@ -365,7 +364,7 @@
              (rr (if (or (null rr-opt) no-pf) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
              (rpo-num (cdr rr))
-             (use-d (xa-dense-alloc-ok-p nb))
+             (use-d (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb)))
              (scan-b (or has-hnd has-hcase))
              (bs-nw (if (and use-d scan-b) (xa-dense-bs-words nb) 0))
              (sc (xa-air-opt-l-sc-scan use-d rpo blocks nb blkidx scan-b 0 nil nil 0 0 nil

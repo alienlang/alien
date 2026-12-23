@@ -2265,14 +2265,19 @@
         (xa-m4b-filter-df64-data r1 live-m (cons e0 acc) chg)))))
 
 ;; Drop dead `"F:..."` static `.data` f64 entries from slot-22 map `tbl` whose label is absent from `live-m` in O(|tbl|),
-;; returning `(cons tbl nil)` with zero rebuilds when every entry survives.
+;; short-circuiting in O(1) when `"F"` is absent and clearing `"F"` if no `"F:..."` entry survives.
 (def- xa-m4b-filter-df64-qlbls (tbl live-m)
-  (map-fold (lambda (st k v)
-              (if (and (stringp k) (fx>= (len k) 2) (string-eq-at k 0 "F:")
-                       (stringp v) (not (xa-sb-has-p v live-m)))
-                (cons (del (car st) k) t)
-                st))
-    (cons tbl nil) tbl))
+  (if (not (has tbl "F"))
+    (cons tbl nil)
+    (let* ((st (map-fold (lambda (st k v)
+                           (if (and (stringp k) (fx>= (len k) 2) (string-eq-at k 0 "F:"))
+                             (if (and (stringp v) (not (xa-sb-has-p v live-m)))
+                               (list (del (nth 0 st) k) t (nth 2 st))
+                               (list (nth 0 st) (nth 1 st) t))
+                             st))
+                 (list tbl nil nil) tbl))
+           (t1 (nth 0 st)) (chg (nth 1 st)) (has-f (nth 2 st)))
+      (if (not has-f) (cons (del t1 "F") t) (cons t1 chg)))))
 
 ;; Shake unreferenced pre-interned `xq_*` quotes, dead `xsym_*`/`xstr_*`/`xbig_*` literals, and dead static
 ;; `xbx_df64_*` boxes not referenced in `live-m` (or by surviving quotes) from `cmod`.

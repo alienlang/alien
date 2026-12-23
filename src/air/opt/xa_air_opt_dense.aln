@@ -3,9 +3,9 @@
 ;;; checked Euler dominance (dense or `!map` timestamps), and the revisioned `(fn_id, cfg_rev, graph_kind)` `cfg-ctx`.
 ;;; Stage-0 compliant compiler module (single-level flat `!vec` / `!i64-vec` only).
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; 1. Stage-0 Predicate & Actual-Allocation Caps
-;;; ============================================================================
+;;; =====================================================================
 
 ;; Compiler stub for the Stage-0 predicate: constant nil natively; the Stage-0 VM rebinds exactly this stub form
 ;; (`(def xa-stage0-p () nil)`) to a builtin returning t while it interprets the compiler.
@@ -20,9 +20,9 @@
 (def xa-dense-alloc-ok-p ((alloc-len i64)) -> bool
   (and (fx> alloc-len 0) (fx<= alloc-len (if (xa-stage0-p) 256 32768))))
 
-;; True iff a CHK `idom` table (`alloc_len = nb + 2`) fits within the mutable cap (`nb <= 254` under Stage-0).
+;; True iff a CHK `idom` table (`alloc_len = nb + 10`) fits within the mutable cap (`nb <= 246` under Stage-0).
 (def xa-dense-idom-ok-p ((nb i64)) -> bool
-  (and (fx> nb 0) (xa-dense-alloc-ok-p (fx+ nb 2))))
+  (and (fx> nb 0) (xa-dense-alloc-ok-p (fx+ nb 10))))
 
 ;; Reads slot `i` of a dense `i64-vec` table or its `!map` twin, returning `dflt` when absent or out of range.
 (def xa-dense-i64-at (tv (i i64) (dflt i64)) -> i64
@@ -45,9 +45,9 @@
 (def- xa-dense-m2l (m (k i64) (dflt i64) acc)
   (if (fx< k 0) acc (xa-dense-m2l m (fx- k 1) dflt (cons (let ((v (get m k))) (if (numberp v) v dflt)) acc))))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; 2. Fixnum-Safe 32-Bit/Word Bitsets (`xa-dense-bs-*`)
-;;; ============================================================================
+;;; =====================================================================
 
 ;; Number of 32-bit fixnum words required to store `nbits` bits (`ceil(nbits / 32)`).
 (def xa-dense-bs-words ((nbits i64)) -> i64
@@ -81,9 +81,9 @@
         (let* ((pos (fx+ p-off w)) (m (fxshl 1 (fxand idx 31))) (old (i64-vec-ref planes pos)))
           (if (not (fx= (fxand old m) 0)) planes (i64-vec-set planes pos (fxor old m))))))))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; 3. Compacted Canonical SSA Slot Plans with Plan-Owned Overflow Slots
-;;; ============================================================================
+;;; =====================================================================
 ;;; A plan is `#(base-v max-v width cap ov-m)`: canonical names (`l_`, `v`, `_r`, `r`, `c`, `t`, `_t`, `x` + decimal
 ;;; id) occupy `[0, width)` at `base[pfx] + id`; non-canonical names own overflow slots `width <= slot < cap`
 ;;; (`ov-m`: name -> first-occurrence ordinal, assigned by the scan's cursor). Enumeration walks a slot-indexed
@@ -208,9 +208,9 @@
 (def xa-dense-plan-dense-p ((plan vec) (bits i64-vec)) -> bool
   (let ((w (vec-ref plan 2))) (fx>= (fx* (xa-dense-bs-count bits 0 (i64-vec-len bits) 0) 4) w)))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; 4. Checked Euler Dominance (dense or `!map` timestamps, O(1) queries in both modes)
-;;; ============================================================================
+;;; =====================================================================
 
 ;; Builds the checked Euler dominance handle `#('euler tin tout nb root)` over `nn = max(nb, root + 1)` nodes from
 ;; `idom` (`i64-vec` or map): one O(nn) tour (dense) or O(nn log nn) tour (`!map` above the cap), never re-walked.
@@ -234,9 +234,9 @@
         (t (let ((ta (xa-dense-i64-at tin a -1)) (tb (xa-dense-i64-at tin b -1)))
              (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (xa-dense-i64-at (vec-ref dom 2) a -1)))))))))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; 5. Revisioned `cfg-ctx`: `#(fn-id cfg-rev fact-rev graph-kind rr dom)`
-;;; ============================================================================
+;;; =====================================================================
 ;;; `cfg-rev` advances on ANY edit to block count/names, terminator destinations, `"handler"` roots, or `h.case` /
 ;;; `h.catch.enter` opcodes, positions and targets, dropping every cached CFG analysis and reclassifying the graph kind
 ;;; from the edited blocks only (so the first handler root or transfer of a `'normal` graph is a CFG edit). `fact-rev`
@@ -415,9 +415,9 @@
     (t (let ((dom (xa-air-dense-dom-euler (nth 2 (xa-air-opt-blks-pri-v blocks blkidx)) (vec-len blocks) 0)))
          (cons (xa-dense-cfg-ctx-with-dom ctx dom) dom)))))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; Wave-4J Post-BCE Indexed Address Folding & Exact f32 Quiet-Copy Lowering
-;;; ============================================================================
+;;; =====================================================================
 
 ;; Zero-alloc 2-bit prescan over `iv[i..n)`: bit 1 = `l.loadx`/`l.storex` with var idx, bit 2 = `l.add`/`l.sub` with imm-i.
 (def- xa-sibf-prescan-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
@@ -599,7 +599,7 @@
 
 ;; True iff function attrs `fa` indicate a C-ABI / foreign entry point or module with foreign entry points
 ;; (`export-c`, `ffi-callback`, `ffi-lib`, `c-abi`, `alien-s`, `isr`). AIR executes under round-to-nearest-even
-;; (`src/air/opt/xa_air_opt_kb.aln:1819`), and foreign-entry modules skip the `addss -0.0f` rewrite defensively so callers
+;; (`src/air/opt/xa_air_opt_kb.aln:1798`), and foreign-entry modules skip the `addss -0.0f` rewrite defensively so callers
 ;; running under `FE_DOWNWARD` cannot diverge (`addss(+0.0f, -0.0f)` produces `-0.0f` under `FE_DOWNWARD`).
 (def- xa-f32q-foreign-attr-p (fa) -> bool
   (or (xa-air-v-has-attr-p fa "c-abi") (xa-air-v-has-attr-p fa "leaf-c-abi")
@@ -881,7 +881,7 @@
 ;; Strictly `-O2` x86-64 AIR-L pass replacing `l.cvt.f32.f64 (l.cvt.f64.f32 raw_f32)` (and narrowed `f64`
 ;; block-param relays) in call/AVX2/EH/foreign-free internal functions with exact IEEE-754 RN-even sNaN-quieting
 ;; `(l.fadd raw_f32 -0.0f)` (`addss`: bit-exact across all 2^32 binary32 patterns under round-to-nearest-even, the
-;; rounding mode AIR executes in per `src/air/opt/xa_air_opt_kb.aln:1819`; modules with foreign entry points `export-c`,
+;; rounding mode AIR executes in per `src/air/opt/xa_air_opt_kb.aln:1798`; modules with foreign entry points `export-c`,
 ;; `ffi-callback`, `ffi-lib`, and functions with `call.ext*` skip the rewrite defensively so callers running under
 ;; `FE_DOWNWARD` cannot diverge).
 (def xa-air-opt-l-f32-quiet-copy-fn (fn)
@@ -1044,3 +1044,334 @@
     (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (ni (vec-len iv)))
       (xa-air-m4b-o1-scan-mask blocks (fx+ b 1) nb
         (xa-air-m4b-o1-mask-insts iv 0 ni m (if (or (fx< ni 2) (not (fx= (fxand m 64) 0))) -1 0))))))
+
+;;; =====================================================================
+;;; 6. Single-Allocation Dense CHK Immediate Dominators (Lane B Zero-Tolerance)
+;;; =====================================================================
+
+;; Record backedge-receiving block `b` into the 8-slot inline buffer `idv[nb+1..nb+8]` (`idv[nb]` = count, `9` = overflow).
+(def- xa-air-opt-idom-d-rec-be ((b i64) (nb i64) (idv !i64-vec)) -> !i64-vec
+  (let ((k (i64-vec-ref idv nb)))
+    (cond ((or (fx>= k 9) (and (fx> k 0) (fx= (i64-vec-ref idv (fx+ nb k)) b))) idv)
+          ((fx= k 8) (i64-vec-set idv nb 9))
+          (t (i64-vec-set (i64-vec-set idv (fx+ (fx+ nb 1) k) b) nb (fx+ k 1))))))
+;; 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (result stored at `idv[len-1]`).
+(def- xa-air-opt-idom-d-inter2 ((f1 i64) (f2 i64) (r1 i64) (r2 i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (cond ((fx= f1 f2) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f1))
+        ((fx> r1 r2)
+         (if (fx= f2 0) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0)
+           (let ((nf1 (i64-vec-ref idv f1)))
+             (cond ((fx= nf1 f2) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f2))
+                   ((fx<= nf1 0) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0))
+                   (t (xa-air-opt-idom-d-inter2 nf1 f2 (i64-vec-ref rnv nf1) r2 idv rnv))))))
+        ((fx= f1 0) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0))
+        (t (let ((nf2 (i64-vec-ref idv f2)))
+             (cond ((fx= nf2 f1) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f1))
+                   ((fx<= nf2 0) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0))
+                   (t (xa-air-opt-idom-d-inter2 f1 nf2 r1 (i64-vec-ref rnv nf2) idv rnv)))))))
+;; Pack `(dep << 30) | (jmp << 15) | p` into `idv[b]` using Myers skew-binary jump pointers (O(1) space, O(log V) LCA).
+(def- xa-air-opt-idom-d-set ((b i64) (p i64) (idv !i64-vec)) -> !i64-vec
+  (let* ((wp (i64-vec-ref idv p)) (dp (fxshr wp 30)) (j1 (fxand (fxshr wp 15) 32767))
+         (wj1 (i64-vec-ref idv j1)) (dj1 (fxshr wj1 30)) (j2 (fxand (fxshr wj1 15) 32767))
+         (dj2 (fxshr (i64-vec-ref idv j2) 30))
+         (jb (if (fx= (fx- dp dj1) (fx- dj1 dj2)) j2 p)))
+    (i64-vec-set idv b (fxor (fxshl (fx+ dp 1) 30) (fxor (fxshl jb 15) p)))))
+;; Climb equal-depth distinct nodes `u`, `v` in O(log V) via skew-binary jump pointers; result in `idv[nb+9]`.
+(def- xa-air-opt-idom-d-climb ((u i64) (v i64) (idv !i64-vec) (nb i64)) -> !i64-vec
+  (if (fx= u v) (i64-vec-set idv (fx+ nb 9) u)
+    (let* ((wu (i64-vec-ref idv u)) (wv (i64-vec-ref idv v))
+           (ju (fxand (fxshr wu 15) 32767)) (jv (fxand (fxshr wv 15) 32767)))
+      (if (fx= ju jv)
+        (xa-air-opt-idom-d-climb (fxand wu 32767) (fxand wv 32767) idv nb)
+        (xa-air-opt-idom-d-climb ju jv idv nb)))))
+;; Lift `u` to target depth `td` in O(log V) via skew-binary jump pointers, then climb against `v`.
+(def- xa-air-opt-idom-d-lift ((u i64) (td i64) (v i64) (idv !i64-vec) (nb i64)) -> !i64-vec
+  (let* ((wu (i64-vec-ref idv u)) (du (fxshr wu 30)))
+    (if (fx<= du td)
+      (if (fx= u v) (i64-vec-set idv (fx+ nb 9) u) (xa-air-opt-idom-d-climb u v idv nb))
+      (let* ((ju (fxand (fxshr wu 15) 32767)) (dju (fxshr (i64-vec-ref idv ju) 30)))
+        (xa-air-opt-idom-d-lift (if (fx>= dju td) ju (fxand wu 32767)) td v idv nb)))))
+;; O(log V) worst-case LCA of visited nodes `a`, `b` in packed `idv` (handles arbitrary distinct-pair DAGs); result in `idv[nb+9]`.
+(def- xa-air-opt-idom-d-lca ((a i64) (b i64) (idv !i64-vec) (nb i64)) -> !i64-vec
+  (let ((da (fxshr (i64-vec-ref idv a) 30)) (db (fxshr (i64-vec-ref idv b) 30)))
+    (cond ((fx> da db) (xa-air-opt-idom-d-lift a db b idv nb))
+          ((fx> db da) (xa-air-opt-idom-d-lift b da a idv nb))
+          (t (xa-air-opt-idom-d-climb a b idv nb)))))
+;; Strip packed `(dep << 30) | (jmp << 15)` metadata from `idv[0..nb)` leaving plain `idom[b]` (`-1` preserved).
+(def- xa-air-opt-idom-d-unpack ((i i64) (nb i64) (idv !i64-vec)) -> !i64-vec
+  (if (fx>= i nb) idv
+    (let ((w (i64-vec-ref idv i)))
+      (xa-air-opt-idom-d-unpack (fx+ i 1) nb (if (fx< w 0) idv (i64-vec-set idv i (fxand w 32767)))))))
+;; Sweep-1 3+-pred block intersection using O(1) fast paths + O(log V) skew-binary jump-pointer LCA.
+(def- xa-air-opt-idom-d-s1-multi (ps (b i64) (cur i64) rpo-rest (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (if (null ps)
+    (xa-air-opt-idom-d-sweep1 rpo-rest pv nb (if (fx>= cur 0) (xa-air-opt-idom-d-set b cur idv) idv) rnv)
+    (let* ((p (car ps)) (wp (i64-vec-ref idv p)))
+      (cond ((fx< wp 0)
+             (let ((rp (i64-vec-ref rnv p)))
+               (xa-air-opt-idom-d-s1-multi (cdr ps) b cur rpo-rest pv nb
+                 (if (fx>= rp (i64-vec-ref rnv b)) (xa-air-opt-idom-d-rec-be b nb idv) idv) rnv)))
+            ((fx< cur 0) (xa-air-opt-idom-d-s1-multi (cdr ps) b p rpo-rest pv nb idv rnv))
+            (t (let ((ip (fxand wp 32767)) (ic (fxand (i64-vec-ref idv cur) 32767)))
+                 (cond ((or (fx= cur 0) (fx= cur p) (fx= ip cur)) (xa-air-opt-idom-d-s1-multi (cdr ps) b cur rpo-rest pv nb idv rnv))
+                       ((fx= ic p) (xa-air-opt-idom-d-s1-multi (cdr ps) b p rpo-rest pv nb idv rnv))
+                       ((fx= ip ic) (xa-air-opt-idom-d-s1-multi (cdr ps) b ip rpo-rest pv nb idv rnv))
+                       (t (let (((v1 !i64-vec) (xa-air-opt-idom-d-lca p cur idv nb)))
+                            (xa-air-opt-idom-d-s1-multi (cdr ps) b (i64-vec-ref v1 (fx+ nb 9)) rpo-rest pv nb v1 rnv))))))))))
+;; Sweep 1 over `rpo` into packed `idv[0..nb+10)`: zero-`rnv` 1-pred/2-pred diamond fast paths + O(log V) LCA.
+(def- xa-air-opt-idom-d-sweep1 (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (if (null rpo) idv
+    (let* ((b (car rpo)) (ps (if (fx= b 0) nil (vec-ref pv b))))
+      (cond ((null ps) (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb idv rnv))
+            ((null (cdr ps))
+             (let ((p0 (car ps)))
+               (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb
+                 (cond ((fx>= (i64-vec-ref idv p0) 0) (xa-air-opt-idom-d-set b p0 idv))
+                       ((fx>= (i64-vec-ref rnv p0) (i64-vec-ref rnv b)) (xa-air-opt-idom-d-rec-be b nb idv))
+                       (t idv)) rnv)))
+            ((null (cddr ps))
+             (let* ((p0 (car ps)) (p1 (cadr ps)) (w0 (i64-vec-ref idv p0)) (w1 (i64-vec-ref idv p1)))
+               (cond
+                 ((and (fx>= w0 0) (fx>= w1 0))
+                  (let ((i0 (fxand w0 32767)) (i1 (fxand w1 32767)))
+                    (cond ((or (fx= p0 p1) (fx= i1 p0)) (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb (xa-air-opt-idom-d-set b p0 idv) rnv))
+                          ((fx= i0 p1) (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb (xa-air-opt-idom-d-set b p1 idv) rnv))
+                          ((fx= i0 i1) (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb (xa-air-opt-idom-d-set b i0 idv) rnv))
+                          ((or (fx= p0 0) (fx= p1 0)) (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb (xa-air-opt-idom-d-set b 0 idv) rnv))
+                          (t (let* (((v1 !i64-vec) (xa-air-opt-idom-d-lca p0 p1 idv nb))
+                                    (res (i64-vec-ref v1 (fx+ nb 9))))
+                               (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb (xa-air-opt-idom-d-set b res v1) rnv))))))
+                 ((fx>= w0 0)
+                  (let (((v1 !i64-vec) (xa-air-opt-idom-d-set b p0 idv)))
+                    (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb
+                      (if (fx>= (i64-vec-ref rnv p1) (i64-vec-ref rnv b)) (xa-air-opt-idom-d-rec-be b nb v1) v1) rnv)))
+                 ((fx>= w1 0)
+                  (let (((v1 !i64-vec) (xa-air-opt-idom-d-set b p1 idv)))
+                    (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb
+                      (if (fx>= (i64-vec-ref rnv p0) (i64-vec-ref rnv b)) (xa-air-opt-idom-d-rec-be b nb v1) v1) rnv)))
+                 (t (let ((rb (i64-vec-ref rnv b)))
+                      (xa-air-opt-idom-d-sweep1 (cdr rpo) pv nb
+                        (if (or (fx>= (i64-vec-ref rnv p0) rb) (fx>= (i64-vec-ref rnv p1) rb))
+                          (xa-air-opt-idom-d-rec-be b nb idv) idv) rnv))))))
+            (t (xa-air-opt-idom-d-s1-multi ps b -1 (cdr rpo) pv nb idv rnv))))))
+;; Backedge-only predecessor intersection on packed `idv` using O(log V) LCA (short-circuits reducible latches).
+(def- xa-air-opt-idom-d-merge-be (ps (b i64) (cur i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
+  (if (or (null ps) (fx= cur 0)) (i64-vec-set idv (fx+ nb 9) cur)
+    (let* ((p (car ps)) (rp (i64-vec-ref rnv p)) (wp (i64-vec-ref idv p)))
+      (cond ((or (fx< rp (i64-vec-ref rnv b)) (fx< wp 0)) (xa-air-opt-idom-d-merge-be (cdr ps) b cur idv rnv nb))
+            ((fx< cur 0) (xa-air-opt-idom-d-merge-be (cdr ps) b p idv rnv nb))
+            (t (let ((ip (fxand wp 32767)))
+                 (if (or (fx= cur p) (fx= p b) (fx= ip b) (fx= ip cur))
+                   (xa-air-opt-idom-d-merge-be (cdr ps) b cur idv rnv nb)
+                   (let (((v1 !i64-vec) (xa-air-opt-idom-d-lca p cur idv nb)))
+                     (xa-air-opt-idom-d-merge-be (cdr ps) b (i64-vec-ref v1 (fx+ nb 9)) v1 rnv nb)))))))))
+;; Sweep-2 check over ONLY the `k <= 8` buffered backedge headers on packed `idv` (breaks immediately on irreducible change).
+(def- xa-air-opt-idom-d-chk-be-buf ((idx i64) (k i64) (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (if (fx>= idx k) idv
+    (let* ((b (i64-vec-ref idv (fx+ (fx+ nb 1) idx))) (w0 (i64-vec-ref idv b)) (cur0 (if (fx< w0 0) -1 (fxand w0 32767))))
+      (if (fx= cur0 0) (xa-air-opt-idom-d-chk-be-buf (fx+ idx 1) k pv nb idv rnv)
+        (let* (((v1 !i64-vec) (xa-air-opt-idom-d-merge-be (vec-ref pv b) b cur0 idv rnv nb))
+               (cur (i64-vec-ref v1 (fx+ nb 9))))
+          (if (or (fx< cur 0) (fx= cur cur0))
+            (xa-air-opt-idom-d-chk-be-buf (fx+ idx 1) k pv nb v1 rnv)
+            (i64-vec-set v1 nb 1)))))))
+;; Overflow sweep-2 check over `rpo` on packed `idv` when `> 8` backedge headers exist (breaks immediately on irreducible change).
+(def- xa-air-opt-idom-d-chk-be (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (if (null rpo) idv
+    (let* ((b (car rpo)) (ps (if (fx= b 0) nil (vec-ref pv b))))
+      (cond ((null ps) (xa-air-opt-idom-d-chk-be (cdr rpo) pv nb idv rnv))
+            ((null (cdr ps))
+             (let ((p0 (car ps)))
+               (if (or (fx>= (i64-vec-ref idv b) 0) (fx< (i64-vec-ref idv p0) 0))
+                 (xa-air-opt-idom-d-chk-be (cdr rpo) pv nb idv rnv)
+                 (i64-vec-set idv nb 1))))
+            ((and (null (cddr ps))
+                  (let ((rb (i64-vec-ref rnv b)))
+                    (and (fx< (i64-vec-ref rnv (car ps)) rb) (fx< (i64-vec-ref rnv (cadr ps)) rb))))
+             (xa-air-opt-idom-d-chk-be (cdr rpo) pv nb idv rnv))
+            (t (let* ((w0 (i64-vec-ref idv b)) (cur0 (if (fx< w0 0) -1 (fxand w0 32767)))
+                      ((v1 !i64-vec) (xa-air-opt-idom-d-merge-be ps b cur0 idv rnv nb))
+                      (cur (i64-vec-ref v1 (fx+ nb 9))))
+                 (if (or (fx< cur 0) (fx= cur cur0))
+                   (xa-air-opt-idom-d-chk-be (cdr rpo) pv nb v1 rnv)
+                   (i64-vec-set v1 nb 1))))))))
+;; Intersect all processed predecessors in `ps` into `cur` (irreducible fallback).
+(def- xa-air-opt-idom-d-merge (ps (cur i64) (rc i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
+  (if (or (null ps) (fx= cur 0)) (i64-vec-set idv (fx+ nb 9) cur)
+    (let ((p (car ps)))
+      (if (fx< (i64-vec-ref idv p) 0) (xa-air-opt-idom-d-merge (cdr ps) cur rc idv rnv nb)
+        (let ((rp (i64-vec-ref rnv p)))
+          (cond ((fx< cur 0) (xa-air-opt-idom-d-merge (cdr ps) p rp idv rnv nb))
+                ((fx= cur p) (xa-air-opt-idom-d-merge (cdr ps) cur rc idv rnv nb))
+                (t (let* (((v1 !i64-vec) (xa-air-opt-idom-d-inter2 p cur rp rc idv rnv))
+                          (nc (i64-vec-ref v1 (fx+ nb 9))))
+                     (xa-air-opt-idom-d-merge (cdr ps) nc (i64-vec-ref rnv nc) v1 rnv nb)))))))))
+;; Full RPO sweep (only entered on irreducible CFGs when a backedge header changed).
+(def- xa-air-opt-idom-d-step (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (if (null rpo) idv
+    (let* ((b (car rpo)) (ps (if (fx= b 0) nil (vec-ref pv b))))
+      (cond ((null ps) (xa-air-opt-idom-d-step (cdr rpo) pv nb idv rnv))
+            ((null (cdr ps))
+             (let ((p0 (car ps)))
+               (if (or (fx< (i64-vec-ref idv p0) 0) (fx= (i64-vec-ref idv b) p0))
+                 (xa-air-opt-idom-d-step (cdr rpo) pv nb idv rnv)
+                 (xa-air-opt-idom-d-step (cdr rpo) pv nb (i64-vec-set (i64-vec-set idv b p0) nb 1) rnv))))
+            (t (let* (((v1 !i64-vec) (xa-air-opt-idom-d-merge ps -1 -1 idv rnv nb))
+                      (cur (i64-vec-ref v1 (fx+ nb 9))))
+                 (xa-air-opt-idom-d-step (cdr rpo) pv nb
+                   (if (or (fx< cur 0) (fx= (i64-vec-ref v1 b) cur)) v1 (i64-vec-set (i64-vec-set v1 b cur) nb 1)) rnv)))))))
+;; Converges dense CHK dominators in place (irreducible fallback).
+(def- xa-air-opt-idom-d-fix (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
+  (let (((v1 !i64-vec) (xa-air-opt-idom-d-step rpo pv nb (i64-vec-set idv nb 0) rnv)))
+    (if (fx= (i64-vec-ref v1 nb) 0) v1 (xa-air-opt-idom-d-fix rpo pv nb v1 rnv))))
+;; Single-allocation CHK dominator driver: O(E log V) skew-binary LCA on DAGs & reducible loops, exact fixpoint on irreducible CFGs.
+(def xa-air-opt-idom-d-run (rpo (pv vec) (nb i64) (rnv i64-vec)) -> !i64-vec
+  (let* (((v0 !i64-vec) (xa-air-opt-idom-d-sweep1 rpo pv nb
+                          (i64-vec-set (i64-vec-set (i64-vec-make (fx+ nb 10) -1) 0 0) nb 0) rnv))
+         (k (i64-vec-ref v0 nb)))
+    (if (fx= k 0)
+      (xa-air-opt-idom-d-unpack 0 nb v0)
+      (let* (((v1 !i64-vec)
+               (if (fx<= k 8)
+                 (xa-air-opt-idom-d-chk-be-buf 0 k pv nb (i64-vec-set v0 nb 0) rnv)
+                 (xa-air-opt-idom-d-chk-be rpo pv nb (i64-vec-set v0 nb 0) rnv)))
+             (chg (i64-vec-ref v1 nb))
+             ((v2 !i64-vec) (xa-air-opt-idom-d-unpack 0 nb v1)))
+        (if (fx= chg 0) v2 (xa-air-opt-idom-d-fix rpo pv nb v2 rnv))))))
+
+;; Insert `b` under immediate dominator `p` into sparse skew-binary LCA map `idm` (`b -> #(p jmp dep)`).
+(def- xa-air-opt-idom-s-set ((b i64) (p i64) idm)
+  (let* ((ep (get idm p)) (dp (vec-ref ep 2)) (j1 (vec-ref ep 1))
+         (ej1 (get idm j1)) (dj1 (vec-ref ej1 2)) (j2 (vec-ref ej1 1))
+         (dj2 (vec-ref (get idm j2) 2))
+         (jb (if (fx= (fx- dp dj1) (fx- dj1 dj2)) j2 p)))
+    (put idm b (vec p jb (fx+ dp 1)))))
+;; Sparse O(log V) equal-depth skew-binary climb for LCA.
+(def- xa-air-opt-idom-s-climb ((u i64) (v i64) idm) -> i64
+  (if (fx= u v) u
+    (let* ((eu (get idm u)) (ev (get idm v)) (ju (vec-ref eu 1)) (jv (vec-ref ev 1)))
+      (if (fx= ju jv)
+        (xa-air-opt-idom-s-climb (vec-ref eu 0) (vec-ref ev 0) idm)
+        (xa-air-opt-idom-s-climb ju jv idm)))))
+;; Sparse O(log V) skew-binary lift of `u` to depth `td`, then climb against `v`.
+(def- xa-air-opt-idom-s-lift ((u i64) (td i64) (v i64) idm) -> i64
+  (let* ((eu (get idm u)) (du (vec-ref eu 2)))
+    (if (fx<= du td) (if (fx= u v) u (xa-air-opt-idom-s-climb u v idm))
+      (let* ((ju (vec-ref eu 1)) (dju (vec-ref (get idm ju) 2)))
+        (xa-air-opt-idom-s-lift (if (fx>= dju td) ju (vec-ref eu 0)) td v idm)))))
+;; Sparse O(log V) worst-case LCA of visited nodes `a`, `b` in skew-binary map `idm`.
+(def- xa-air-opt-idom-s-lca ((a i64) (b i64) idm) -> i64
+  (cond ((or (fx= a b) (fx= a 0)) a) ((fx= b 0) 0)
+        (t (let* ((ea (get idm a)) (eb (get idm b)) (ia (vec-ref ea 0)) (ib (vec-ref eb 0)))
+             (cond ((fx= ib a) a) ((fx= ia b) b) ((fx= ia ib) ia)
+                   (t (let ((da (vec-ref ea 2)) (db (vec-ref eb 2)))
+                        (cond ((fx> da db) (xa-air-opt-idom-s-lift a db b idm))
+                              ((fx> db da) (xa-air-opt-idom-s-lift b da a idm))
+                              (t (xa-air-opt-idom-s-climb a b idm))))))))))
+;; Intersect processed predecessors `ps` of block `b` in sparse sweep 1, recording whether any backedge hits `b`.
+(def- xa-air-opt-idom-s-ps (ps (b i64) (rb i64) (cur i64) idm rnm has-be)
+  (if (null ps) (cons cur has-be)
+    (let* ((p (car ps)) (ep (get idm p)))
+      (cond
+        ((null ep)
+         (let ((rp (get rnm p)))
+           (xa-air-opt-idom-s-ps (cdr ps) b rb cur idm rnm (or has-be (and (not (null rp)) (fx>= rp rb))))))
+        ((fx< cur 0) (xa-air-opt-idom-s-ps (cdr ps) b rb p idm rnm has-be))
+        (t (xa-air-opt-idom-s-ps (cdr ps) b rb (xa-air-opt-idom-s-lca cur p idm) idm rnm has-be))))))
+;; Sparse sweep 1 over `rpo` building skew-binary LCA map `idm` and backedge-header list `bes` in O(E log V).
+(def- xa-air-opt-idom-s-sweep1 (rpo preds idm rnm bes)
+  (if (null rpo) (cons idm bes)
+    (let ((b (car rpo)))
+      (if (fx= b 0) (xa-air-opt-idom-s-sweep1 (cdr rpo) preds idm rnm bes)
+        (let ((ps (if (vecp preds) (vec-ref preds b) (get preds b))))
+          (if (null ps) (xa-air-opt-idom-s-sweep1 (cdr rpo) preds idm rnm bes)
+            (let* ((rb (get rnm b)) (r (xa-air-opt-idom-s-ps ps b (if (null rb) 0 rb) -1 idm rnm nil))
+                   (cur (car r)) (idm1 (if (fx>= cur 0) (xa-air-opt-idom-s-set b cur idm) idm)))
+              (xa-air-opt-idom-s-sweep1 (cdr rpo) preds idm1 rnm (if (cdr r) (cons b bes) bes)))))))))
+;; Sparse backedge check for one header `b` using O(log V) `s-lca`; returns `t` if `idom[b]` changes (irreducible).
+(def- xa-air-opt-idom-s-be-chg-p (ps (b i64) (rb i64) (cur0 i64) (cur i64) idm rnm) -> bool
+  (if (null ps) (and (fx>= cur 0) (not (fx= cur cur0)))
+    (let* ((p (car ps)) (ep (get idm p)))
+      (if (null ep) (xa-air-opt-idom-s-be-chg-p (cdr ps) b rb cur0 cur idm rnm)
+        (let ((rp (get rnm p)))
+          (if (and (fx>= cur0 0) (or (null rp) (fx< rp rb)))
+            (xa-air-opt-idom-s-be-chg-p (cdr ps) b rb cur0 cur idm rnm)
+            (let ((nc (if (fx< cur 0) p (xa-air-opt-idom-s-lca cur p idm))))
+              (if (and (fx>= cur0 0) (not (fx= nc cur0))) t
+                (xa-air-opt-idom-s-be-chg-p (cdr ps) b rb cur0 nc idm rnm)))))))))
+;; Check buffered sparse backedge headers `bes` in O(E log V); returns `t` on first irreducible change.
+(def- xa-air-opt-idom-s-chk-be (bes preds idm rnm) -> bool
+  (if (null bes) nil
+    (let* ((b (car bes)) (eb (get idm b)) (cur0 (if (null eb) -1 (vec-ref eb 0))) (rb (get rnm b)))
+      (if (and (not (fx= cur0 0))
+               (xa-air-opt-idom-s-be-chg-p (if (vecp preds) (vec-ref preds b) (get preds b)) b (if (null rb) 0 rb) cur0 cur0 idm rnm))
+        t (xa-air-opt-idom-s-chk-be (cdr bes) preds idm rnm)))))
+;; Unpack sparse skew-binary `idm` (`b -> #(p jmp dep)`) into plain `idom` map (`b -> p`).
+(def- xa-air-opt-idom-s-unpack (rpo idm (out !map)) -> !map
+  (if (null rpo) out
+    (let* ((b (car rpo)) (e (get idm b)))
+      (xa-air-opt-idom-s-unpack (cdr rpo) idm (if (null e) out (put out b (vec-ref e 0)))))))
+;; Sparse O(E log V) dominator driver (zero dense allocations, unbounded `nb`, Stage-0 safe); exact CHK fixpoint on irreducible CFGs.
+(def xa-air-opt-idom-s-run (rpo preds rnv)
+  (cond
+    ((null rpo) (map))
+    ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
+    (t (let* ((rnm (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map))))
+              (sw (xa-air-opt-idom-s-sweep1 rpo preds (put (map) 0 (vec 0 0 0)) rnm nil))
+              (idm (car sw)) (bes (cdr sw))
+              (out (xa-air-opt-idom-s-unpack rpo idm (map))))
+         (if (or (null bes) (not (xa-air-opt-idom-s-chk-be bes preds idm rnm))) out
+           (let ((pm (if (vecp preds) (xa-air-opt-pv-to-map preds 0 (vec-len preds) (map)) preds)))
+             (xa-air-v-compute-idom-loop rpo pm out rnm)))))))
+
+;; Single-pass sparse `!map` fused pred-count + inst-target collector (avoids 2x block/inst walk above dense cap).
+(def xa-air-r2jt-pcit-m ((blocks vec) (b i64) (nb i64) (is vec) (i i64) (ni i64) blkidx (pm !map) it)
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref is i)) (op0 (vec-ref ins 2)))
+       (if (if (stringp op0)
+             (and (fx>= (string-length op0) 6) (fx= (char-code-at op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+             (or (eq op0 'h.case) (eq op0 'h.catch.enter)))
+         (let ((as (vec-ref ins 3)))
+           (xa-air-r2jt-pcit-m blocks b nb is (fx+ i 1) ni blkidx (xa-air-opt-l-dp-count-ops as blkidx pm) (xa-air-dbp-inst-tgts-ops as it)))
+         (xa-air-r2jt-pcit-m blocks b nb is (fx+ i 1) ni blkidx pm it))))
+    ((fx>= b nb) (cons pm it))
+    (t (let* ((blk (vec-ref blocks b)) (nis (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((pm0 !map) (if (or (fx= b 0) (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))
+                            (let ((c (get pm b))) (put pm b (if (null c) 2 (fx+ c 2)))) pm))
+              ((pm1 !map) (if (null tm) pm0 (xa-air-opt-l-dp-count-ops (vec-ref tm 2) blkidx pm0))))
+         (xa-air-r2jt-pcit-m blocks (fx+ b 1) nb nis 0 (vec-len nis) blkidx pm1 it)))))
+
+;; Index each SSA variable's using block ID across `blocks[0..nb)`: `v -> b` (single block) or `-1` (multiple blocks).
+(def- xa-air-r2jt-ub-ops (ops wl (b i64) (m !map)) -> !map
+  (if (null ops)
+    (if (null wl) m (xa-air-r2jt-ub-ops (car wl) (cdr wl) b m))
+    (let* ((a (car ops)) (rem (cdr ops)) (tg (if (pairp a) (car a) nil)))
+      (cond
+        ((eq tg 'var)
+         (let* ((v (cadr a)) (old (get m v)))
+           (xa-air-r2jt-ub-ops rem wl b
+             (cond ((null old) (put m v b)) ((or (fx= old b) (fx= old -1)) m) (t (put m v -1))))))
+        ((eq tg 'blk-ref)
+         (let ((ba (xa-air-v-op-arg2 a)))
+           (if (null ba) (xa-air-r2jt-ub-ops rem wl b m)
+             (xa-air-r2jt-ub-ops ba (if (null rem) wl (cons rem wl)) b m))))
+        ((eq tg 'sw-arm)
+         (let ((br (nth 2 a)))
+           (if (and (pairp br) (eq (car br) 'blk-ref))
+             (let ((ba (xa-air-v-op-arg2 br)))
+               (if (null ba) (xa-air-r2jt-ub-ops rem wl b m)
+                 (xa-air-r2jt-ub-ops ba (if (null rem) wl (cons rem wl)) b m)))
+             (xa-air-r2jt-ub-ops rem wl b m))))
+        (t (xa-air-r2jt-ub-ops rem wl b m))))))
+
+;; Single-pass O(V+E) SSA use-block indexer for R2 jump threading (`v -> single-bid | -1`).
+(def xa-air-r2jt-use-blks ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (cb i64) (m !map)) -> !map
+  (cond
+    ((fx< i ni)
+     (let ((as (vec-ref (vec-ref iv i) 3)))
+       (xa-air-r2jt-use-blks blocks b nb iv (fx+ i 1) ni cb (if (null as) m (xa-air-r2jt-ub-ops as nil cb m)))))
+    ((fx>= b nb) m)
+    (t (let* ((blk (vec-ref blocks b)) (niv (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((m1 !map) (if (or (null tm) (null (vec-ref tm 2))) m (xa-air-r2jt-ub-ops (vec-ref tm 2) nil b m))))
+         (xa-air-r2jt-use-blks blocks (fx+ b 1) nb niv 0 (vec-len niv) b m1)))))

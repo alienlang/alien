@@ -101,7 +101,7 @@
         (xa-be-a64-peep-al-del-slot-overlap off w (cdr al) (cons p acc))))))
 
 ;; Collect the set of all labels referenced by branches, address loads, or jump-table entries in an AArch64 IR list.
-(def xa-be-a64-peep-count-refs (xs ref-m)
+(def xa-be-a64-peep-count-refs (xs (ref-m !map)) -> !map
   (if (null xs)
     ref-m
     (let* ((ins (car xs)) (op (car ins)))
@@ -123,7 +123,7 @@
 
 ;; Map local labels whose first non-label instruction is `(b M)` to `M` in `jmp-m`, and local labels starting with
 ;; `cbz`/`cbnz`/`tbz`/`tbnz` to `(op r bit-or-nil tgt fall-lbl)` in `cond-m`, while tracking fallthrough `(b L)` in one pass.
-(def xa-be-a64-peep-build-jmp-map-ex (xs jmp-m cond-m has-ft)
+(def xa-be-a64-peep-build-jmp-map-ex (xs (jmp-m !map) (cond-m !map) has-ft)
   (if (null xs)
     (list jmp-m cond-m has-ft)
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
@@ -337,21 +337,22 @@
           'live)
          (t (xa-be-a64-peep-flags-dead-or-jmp (cdr rest) (fx- fuel 1))))))))
 
-;; Propagate `flag-m` across local unconditional jump stubs `(l . tgt)` until convergence (bounded at 3 passes).
-(def- xa-be-a64-peep-flag-jmp-pass (fjmps flag-m rem changed)
+;; In-place `!map` fixpoint propagating `flag-m` across local unconditional jump stubs `(l . tgt)` (bounded at `iters`).
+(def- xa-be-a64-peep-flag-jmp-pass (fjmps (flag-m !map) rem changed iters) -> !map
   (if (null fjmps)
-    (cons changed (cons flag-m rem))
+    (if (and changed (pairp rem) (fx> iters 1))
+      (xa-be-a64-peep-flag-jmp-pass rem flag-m nil nil (fx- iters 1))
+      flag-m)
     (let* ((pr (car fjmps)) (l (car pr)) (tgt (cdr pr)))
       (if (has flag-m tgt)
-        (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) (put flag-m l t) rem t)
-        (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) flag-m (cons pr rem) changed)))))
+        (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) (put flag-m l t) rem t iters)
+        (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) flag-m (cons pr rem) changed iters)))))
 
-;; Resolve collected `(lbl . tgt)` flag-forwarding stubs against `flag-m` with up to `iters` fixed-point sweeps.
-(def- xa-be-a64-peep-flag-jmp-resolve (fjmps flag-m iters)
+;; Resolve collected `(lbl . tgt)` flag-forwarding stubs against `!map` `flag-m` with up to `iters` fixed-point sweeps.
+(def- xa-be-a64-peep-flag-jmp-resolve (fjmps (flag-m !map) iters) -> !map
   (if (or (null fjmps) (fx<= iters 0))
     flag-m
-    (let ((r (xa-be-a64-peep-flag-jmp-pass fjmps flag-m nil nil)))
-      (if (car r) (xa-be-a64-peep-flag-jmp-resolve (cdr (cdr r)) (car (cdr r)) (fx- iters 1)) (car (cdr r))))))
+    (xa-be-a64-peep-flag-jmp-pass fjmps flag-m nil nil iters)))
 
 ;; Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 (def xa-be-a64-peep-flags-dead-both-p (rest tgt flag-m)
@@ -1499,33 +1500,48 @@
            (xa-be-a64-peep-fpinit-find (cdr xs) off (fx- fuel 1) wm1 (cons ins pref-rev))))
         (t nil)))))
 
+;; Zero-alloc scan of the entry basic block checking for any `stp-off` with `x16` off `x29` before the first barrier.
+(def- xa-be-a64-peep-has-fp-init-p (xs first-p)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (and (not first-p) (eq op 'lbl)) (eq op 'b) (eq op 'b-far) (eq op 'bcond) (eq op 'bcond-far)
+             (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far)
+             (eq op 'tbnz-far) (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'ret) (eq op 'brk) (eq op 'svc))
+         nil)
+        ((and (eq op 'stp-off) (fx= (nth 3 ins) 29) (or (fx= (nth 1 ins) 16) (fx= (nth 2 ins) 16))) t)
+        (t (xa-be-a64-peep-has-fp-init-p (cdr xs) nil))))))
+
 ;; Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 ;; `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 (def- xa-be-a64-peep-fold-dead-fp-init (xs acc)
-  (if (null xs)
-    (reverse acc)
-    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
-      (cond
-        ((or (and (not (null acc)) (eq op 'lbl)) (eq op 'b) (eq op 'b-far) (eq op 'bcond) (eq op 'bcond-far)
-             (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far)
-             (eq op 'tbnz-far) (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'ret) (eq op 'brk) (eq op 'svc))
-         (xa-rev-prepend acc xs))
-        ((and (eq op 'stp-off) (fx= (nth 3 ins) 29) (or (fx= (nth 1 ins) 16) (fx= (nth 2 ins) 16)))
-         (let* ((rt1 (nth 1 ins))
-                (rt2 (nth 2 ins))
-                (q (nth 4 ins))
-                (o1 (fx* q 8))
-                (o2 (fx+ o1 8))
-                (h1 (if (and (fx= rt1 16) (fx< o1 -8)) (xa-be-a64-peep-fpinit-find r1 o1 16 (map) nil) nil))
-                (rt1n (if (null h1) rt1 (car h1)))
-                (r1a (if (null h1) r1 (cdr h1)))
-                (h2 (if (and (fx= rt2 16) (fx< o2 -8)) (xa-be-a64-peep-fpinit-find r1a o2 16 (map) nil) nil))
-                (rt2n (if (null h2) rt2 (car h2)))
-                (r1b (if (null h2) r1a (cdr h2))))
-           (if (and (null h1) (null h2))
-             (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc))
-             (xa-be-a64-peep-fold-dead-fp-init r1b (xa-cl5 'stp-off rt1n rt2n 29 q acc)))))
-        (t (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc)))))))
+  (cond
+    ((and (null acc) (not (xa-be-a64-peep-has-fp-init-p xs t))) xs)
+    ((null xs) (reverse acc))
+    (t
+     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+       (cond
+         ((or (and (not (null acc)) (eq op 'lbl)) (eq op 'b) (eq op 'b-far) (eq op 'bcond) (eq op 'bcond-far)
+              (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far)
+              (eq op 'tbnz-far) (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'ret) (eq op 'brk) (eq op 'svc))
+          (xa-rev-prepend acc xs))
+         ((and (eq op 'stp-off) (fx= (nth 3 ins) 29) (or (fx= (nth 1 ins) 16) (fx= (nth 2 ins) 16)))
+          (let* ((rt1 (nth 1 ins))
+                 (rt2 (nth 2 ins))
+                 (q (nth 4 ins))
+                 (o1 (fx* q 8))
+                 (o2 (fx+ o1 8))
+                 (h1 (if (and (fx= rt1 16) (fx< o1 -8)) (xa-be-a64-peep-fpinit-find r1 o1 16 (map) nil) nil))
+                 (rt1n (if (null h1) rt1 (car h1)))
+                 (r1a (if (null h1) r1 (cdr h1)))
+                 (h2 (if (and (fx= rt2 16) (fx< o2 -8)) (xa-be-a64-peep-fpinit-find r1a o2 16 (map) nil) nil))
+                 (rt2n (if (null h2) rt2 (car h2)))
+                 (r1b (if (null h2) r1a (cdr h2))))
+            (if (and (null h1) (null h2))
+              (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc))
+              (xa-be-a64-peep-fold-dead-fp-init r1b (xa-cl5 'stp-off rt1n rt2n 29 q acc)))))
+         (t (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc))))))))
 
 ;; True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 (def- xa-be-a64-peep-epi-op-p (ins)
@@ -1636,7 +1652,7 @@
     (t nil)))
 
 ;; Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
-(def- xa-be-a64-peep-epi-scan (xs rev-pref lbls-m cnt-m order has-mv)
+(def- xa-be-a64-peep-epi-scan (xs rev-pref (lbls-m !map) (cnt-m !map) order has-mv)
   (if (null xs)
     (list lbls-m cnt-m (reverse order))
     (let* ((ins (car xs)) (op (car ins)))
@@ -1661,7 +1677,7 @@
     (if (has lbls-m cand) (xa-be-a64-peep-epi-fresh-lbl pfx lbls-m (fx+ idx 1)) (cons cand (fx+ idx 1)))))
 
 ;; Pre-assign tail-merge plans (`clr-only`, `core-only`, `one-clr`, or `dual`) for every core epilogue with `tot >= 2`.
-(def- xa-be-a64-peep-epi-plan (order cnt-m pfx lbls-m idx plan-m)
+(def- xa-be-a64-peep-epi-plan (order cnt-m pfx lbls-m idx (plan-m !map)) -> !map
   (if (null order)
     plan-m
     (let* ((key (car order)) (cc (get cnt-m key)) (tot (car cc)) (clr (cdr cc)))
@@ -1683,7 +1699,7 @@
                  (put plan-m key (list 'dual l0 l1)))))))))))
 
 ;; Rewrite duplicate framed/MV return & tail-call epilogues and `rt_val_t` return tails using pre-assigned `plan-m`.
-(def- xa-be-a64-peep-epi-rw (xs plan-m emitted-m acc chg has-mv)
+(def- xa-be-a64-peep-epi-rw (xs plan-m (emitted-m !map) acc chg has-mv)
   (if (null xs)
     (cons chg (reverse acc))
     (let ((ins (car xs)))
@@ -1785,7 +1801,7 @@
 (def- xa-be-a64-peep-dedup-ret-blks (xs bp-lbls)
   (if (or (fx< (xa-be-a64-ir-count-op-loop xs 'ret 0) 2) (xa-be-a64-peep-has-op-p xs 'br))
     xs
-    (let* ((nonbr0 (if (null bp-lbls) (map) bp-lbls))
+    (let* (((nonbr0 !map) (xa-air-rt-clone-umap bp-lbls))
            (nonbr-m (xa-be-a64-peep-trap-nonbr-refs xs nonbr0))
            (dup-m (xa-be-a64-peep-retblk-scan xs nil nonbr-m (map) (map))))
       (if (fx= (map-len dup-m) 0) xs (xa-be-a64-peep-retblk-rw xs dup-m nil)))))
@@ -1800,29 +1816,47 @@
         (xa-be-a64-peep-cold-rejoin-lbls r1 nil (put acc (nth 1 ins) t))
         (xa-be-a64-peep-cold-rejoin-lbls r1 (or (eq op 'bl) (eq op 'blr)) acc)))))
 
+;; Zero-alloc single pass packing `has-mv (bit 0) | has-2terms (bit 1) | has-2rets (bit 2)` for epilogue merging.
+(def- xa-be-a64-peep-epi-pre (xs (nt i64) (nr i64) (mv i64)) -> i64
+  (if (or (null xs) (and (fx>= nt 2) (fx>= nr 2) (fx= mv 1)))
+    (fxor mv (fxor (if (fx>= nt 2) 2 0) (if (fx>= nr 2) 4 0)))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq op 'ret) (xa-be-a64-peep-epi-pre (cdr xs) (fx+ nt 1) (fx+ nr 1) mv))
+        ((and (eq op 'b) (stringp (nth 1 ins)) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))))
+         (xa-be-a64-peep-epi-pre (cdr xs) (fx+ nt 1) nr mv))
+        ((and (fx= mv 0) (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) 28) (equal (nth 3 ins) 216))
+         (xa-be-a64-peep-epi-pre (cdr xs) nt nr 1))
+        (t (xa-be-a64-peep-epi-pre (cdr xs) nt nr mv))))))
+
 ;; Tail-merge identical framed/MV return & tail-call epilogues, `rt_val_t` return tails,
 ;; and identical unreachable-by-fallthrough `ret` blocks inside functions (preserving `bp-lbls`).
 (def- xa-be-a64-peep-merge-epilogues-bp (xs bp-lbls)
   (if (or (not (and (pairp xs) (eq (car (car xs)) 'lbl) (stringp (cadr (car xs)))))
           (xa-be-a64-str-pfx-p (cadr (car xs)) "__xat_"))
     xs
-    (let* ((has-mv (xa-be-a64-peep-has-mv-store-p xs))
-           (sc (xa-be-a64-peep-epi-scan xs nil (map) (map) nil has-mv))
-           (lbls-m (nth 0 sc))
-           (cnt-m (nth 1 sc))
-           (order (nth 2 sc))
-           (xs1 (if (fx= (map-len cnt-m) 0)
+    (let* ((pre (xa-be-a64-peep-epi-pre xs 0 0 0))
+           (has-mv (not (fx= (fxand pre 1) 0)))
+           (has-2t (not (fx= (fxand pre 2) 0)))
+           (has-2r (not (fx= (fxand pre 4) 0)))
+           (xs1 (if (not has-2t)
                   xs
-                  (let* ((pfx (cat ".Ltm_" (cat (cadr (car xs)) "_")))
-                         (plan-m (xa-be-a64-peep-epi-plan order cnt-m pfx lbls-m 0 (map))))
-                    (if (fx= (map-len plan-m) 0)
+                  (let* ((sc (xa-be-a64-peep-epi-scan xs nil (map) (map) nil has-mv))
+                         (lbls-m (nth 0 sc))
+                         (cnt-m (nth 1 sc))
+                         (order (nth 2 sc)))
+                    (if (fx= (map-len cnt-m) 0)
                       xs
-                      (let ((rw (xa-be-a64-peep-epi-rw xs plan-m (map) nil nil has-mv)))
-                        (if (car rw)
-                          (let ((keep-lbls (xa-be-a64-peep-cold-rejoin-lbls xs nil (if (null bp-lbls) (map) bp-lbls))))
-                            (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) keep-lbls)))
-                          xs)))))))
-      (xa-be-a64-peep-dedup-ret-blks xs1 bp-lbls))))
+                      (let* ((pfx (cat ".Ltm_" (cat (cadr (car xs)) "_")))
+                             (plan-m (xa-be-a64-peep-epi-plan order cnt-m pfx lbls-m 0 (map))))
+                        (if (fx= (map-len plan-m) 0)
+                          xs
+                          (let ((rw (xa-be-a64-peep-epi-rw xs plan-m (map) nil nil has-mv)))
+                            (if (car rw)
+                              (let ((keep-lbls (xa-be-a64-peep-cold-rejoin-lbls xs nil (if (null bp-lbls) (map) bp-lbls))))
+                                (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) keep-lbls)))
+                              xs)))))))))
+      (if (and (not has-2r) (eq xs1 xs)) xs1 (xa-be-a64-peep-dedup-ret-blks xs1 bp-lbls)))))
 
 ;; Linear post-peephole X/D/Q pairing across up to three pure-reg or disjoint `[x29]` ops (restricted to `x29` when `fp-only` is true).
 ;; Runs a second pass only when pass 1 makes progress (zero pre-scan), folds dead prologue nil-init stores, and merges duplicate epilogues.
@@ -2510,46 +2544,44 @@
     b1m
     (xa-be-a64-post-b1-mask (cdr fwd) (fx- n 1) (xa-be-a64-post-b1-step (car fwd) b1m))))
 
-;; Meet outgoing `b1` mask `out` into successor block `sid` of map `bm` (first visit sets `out`, else bitwise AND).
-(def- xa-be-a64-post-b1-meet (bm sid out chg)
+;; Meet outgoing `b1` mask `out` into successor block `sid` of `!map` `bm` (setting key `-1` to `t` on change).
+(def- xa-be-a64-post-b1-meet ((bm !map) sid out) -> !map
   (if (or (null sid) (fx< sid 0))
-    (cons chg bm)
+    bm
     (let ((prev (get bm sid)))
       (cond
-        ((null prev) (cons t (put bm sid out)))
-        ((fx= (fxand prev out) prev) (cons chg bm))
-        (t (cons t (put bm sid (fxand prev out))))))))
+        ((null prev) (put (put bm sid out) -1 t))
+        ((fx= (fxand prev out) prev) bm)
+        (t (put (put bm sid (fxand prev out)) -1 t))))))
 
 ;; Meet `out` into all local branch targets `tgts` via `lbl-m`.
-(def- xa-be-a64-post-b1-meet-tgts (tgts lbl-m out bm chg)
+(def- xa-be-a64-post-b1-meet-tgts (tgts lbl-m out (bm !map)) -> !map
   (if (null tgts)
-    (cons chg bm)
-    (let* ((sid (get lbl-m (car tgts))) (r (xa-be-a64-post-b1-meet bm sid out chg)))
-      (xa-be-a64-post-b1-meet-tgts (cdr tgts) lbl-m out (cdr r) (car r)))))
+    bm
+    (xa-be-a64-post-b1-meet-tgts (cdr tgts) lbl-m out (xa-be-a64-post-b1-meet bm (get lbl-m (car tgts)) out))))
 
-;; One forward sweep of cross-block `b1` dataflow across `bvec[i..n)`.
-(def- xa-be-a64-post-b1-sweep (bvec i n lbl-m bm chg)
+;; Bounded forward fixpoint solving per-block entry `b1` (`{0, 1}`) GPR bitmasks in place (`!map`);
+;; key `-1` tracks per-sweep change flag so `bm` stays uniquely owned with zero HAMT copies.
+(def- xa-be-a64-post-b1-sweep (bvec i n lbl-m (bm !map) rem)
   (if (fx>= i n)
-    (cons chg bm)
+    (cond
+      ((not (get bm -1)) bm)
+      ((fx<= rem 1) nil)
+      (t (xa-be-a64-post-b1-sweep bvec 0 n lbl-m (put bm -1 nil) (fx- rem 1))))
     (let ((cur (get bm i)))
       (if (null cur)
-        (xa-be-a64-post-b1-sweep bvec (fx+ i 1) n lbl-m bm chg)
+        (xa-be-a64-post-b1-sweep bvec (fx+ i 1) n lbl-m bm rem)
         (let* ((blk (vec-ref bvec i))
                (fwd (reverse (nth 1 blk)))
                (out (xa-be-a64-post-b1-mask fwd (xa-list-len fwd) cur))
-               (r1 (if (and (nth 6 blk) (fx< (fx+ i 1) n))
-                     (xa-be-a64-post-b1-meet bm (fx+ i 1) out chg)
-                     (cons chg bm)))
-               (r2 (xa-be-a64-post-b1-meet-tgts (nth 4 blk) lbl-m out (cdr r1) (car r1))))
-          (xa-be-a64-post-b1-sweep bvec (fx+ i 1) n lbl-m (cdr r2) (car r2)))))))
+               ((bm1 !map) (if (and (nth 6 blk) (fx< (fx+ i 1) n)) (xa-be-a64-post-b1-meet bm (fx+ i 1) out) bm))
+               ((bm2 !map) (xa-be-a64-post-b1-meet-tgts (nth 4 blk) lbl-m out bm1)))
+          (xa-be-a64-post-b1-sweep bvec (fx+ i 1) n lbl-m bm2 rem))))))
 
 ;; Bounded forward fixpoint solving per-block entry `b1` (`{0, 1}`) GPR bitmasks (`bm[0] = 0`);
 ;; fails closed to `nil` (empty masks) if the iteration bound expires before convergence.
-(def xa-be-a64-post-b1-solve (bvec lbl-m bm rem)
-  (if (fx<= rem 0)
-    nil
-    (let ((r (xa-be-a64-post-b1-sweep bvec 0 (vec-len bvec) lbl-m bm nil)))
-      (if (car r) (xa-be-a64-post-b1-solve bvec lbl-m (cdr r) (fx- rem 1)) (cdr r)))))
+(def xa-be-a64-post-b1-solve (bvec lbl-m (bm !map) rem)
+  (if (fx<= rem 0) nil (xa-be-a64-post-b1-sweep bvec 0 (vec-len bvec) lbl-m (put bm -1 nil) rem)))
 
 ;; Compute forward list of per-instruction `live-after` GPR bitmasks from reversed block instructions `rev-ins` and `lout`.
 (def- xa-be-a64-post-live-after (rev-ins live call-use-m acc)

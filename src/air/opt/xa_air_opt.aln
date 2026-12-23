@@ -854,7 +854,7 @@
          (s0 (get succs-m 0))
          (rpo (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (put (map) 0 t) nil succs-m))
          (rpo-num (xa-air-opt-build-rpo-num rpo 0 (map)))
-         (idom (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) rpo-num)))
+         (idom (xa-air-opt-idom-s-run rpo preds-m rpo-num)))
     (list cfg rpo rpo-num idom)))
 
 ;; Successor-list vector and predecessor map of blocks `b` down to 0 (`nb <= 1024` uses dense `!vec` -> 1 put/block).
