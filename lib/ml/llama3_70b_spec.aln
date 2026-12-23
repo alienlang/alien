@@ -27,37 +27,42 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Number of leading drafts d_1 .. d_K equal to the target's argmax g_0 .. g_{K-1} (greedy acceptance).
-  (def sp-accept-greedy ((drafts (list i64)) (outs (list i64))) -> i64
-    (sp-accept-go drafts outs 0))
+  (def sp-accept-greedy ((drafts (list i64)) (outs (list i64))) -> i64 (sp-accept-go drafts outs 0))
   ;; Tail-recursive counter of sp-accept-greedy.
   (def- sp-accept-go ((drafts (list i64)) (outs (list i64)) (n i64)) -> i64
-    (if (or (null drafts) (null outs) (not (fx= (car drafts) (car outs))))
-      n
-      (sp-accept-go (cdr drafts) (cdr outs) (fx+ n 1))))
-
+    (if (or (null drafts) (null outs) (not (fx= (car drafts) (car outs)))) n (sp-accept-go (cdr drafts) (cdr outs) (fx+ n 1))))
   ;; The tokens one verify appends after accepting n drafts: g_0 .. g_n (the accepted drafts, then the target's token).
-  (def sp-accepted-tokens ((outs (list i64)) (n i64)) -> (list i64)
-    (_cu/list-take-i64-loop outs (fx+ n 1) nil))
+  (def sp-accepted-tokens ((outs (list i64)) (n i64)) -> (list i64) (_cu/list-take-i64-loop outs (fx+ n 1) nil))
+
+  ;; Builds an O(1) lookup set map when ss has > 4 fixnums, else keeps ss for exact _cu/stop-p scan.
+  (def- sp-stop-index ((ss any)) -> any
+    (if (and (pairp ss) (pairp (cdr ss)) (pairp (cdr (cdr ss))) (pairp (cdr (cdr (cdr ss)))) (pairp (cdr (cdr (cdr (cdr ss))))))
+      (let ((m (sp-stop-set-go ss (map)))) (if (null m) ss m))
+      ss))
+  ;; Populates an i64 lookup set map from xs, returning nil if any element/tail is non-fixnum (exact _cu/stop-p parity).
+  (def- sp-stop-set-go ((xs any) (m any)) -> any
+    (cond ((null xs) m) ((and (pairp xs) (fixnump (car xs))) (sp-stop-set-go (cdr xs) (put m (car xs) t))) (t nil)))
 
   ;; Cuts toks after the first stop id or after room tokens: (kept . stopped?).
   (def sp-truncate ((toks (list i64)) (room i64) (stop-ids (list i64))) -> (pair (list i64) bool)
-    (sp-trunc-go toks room stop-ids nil))
-  ;; Accumulator of sp-truncate.
-  (def- sp-trunc-go ((toks (list i64)) (room i64) (stop-ids (list i64)) (acc (list i64))) -> (pair (list i64) bool)
+    (cond
+      ((fx<= room 0) (cons nil t))
+      ((null toks) (cons nil nil))
+      ((or (fx= room 1) (null (cdr toks))) (sp-trunc-go toks room stop-ids nil))
+      (t (sp-trunc-go toks room (sp-stop-index stop-ids) nil))))
+  ;; Accumulator of sp-truncate using pre-indexed stop set si.
+  (def- sp-trunc-go ((toks (list i64)) (room i64) (si any) (acc (list i64))) -> (pair (list i64) bool)
     (cond
       ((fx<= room 0) (cons (reverse acc) t))
       ((null toks) (cons (reverse acc) nil))
-      ((_cu/stop-p (car toks) stop-ids) (cons (reverse (cons (car toks) acc)) t))
-      (t (sp-trunc-go (cdr toks) (fx- room 1) stop-ids (cons (car toks) acc)))))
+      ((let ((tk (car toks))) (if (mapp si) (if (fixnump tk) (has si tk) (_cu/stop-p tk nil)) (_cu/stop-p tk si)))
+       (cons (reverse (cons (car toks) acc)) t))
+      (t (sp-trunc-go (cdr toks) (fx- room 1) si (cons (car toks) acc)))))
 
   ;; Park-Miller minimal-standard generator step (state in 1 .. 2^31 - 2; products stay below 2^47).
-  (def sp-rng-next ((x i64)) -> i64
-    (fxmod (fx* x 48271) 2147483647))
-
+  (def sp-rng-next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
   ;; Uniform draw in [0, 1) from a generator state.
-  (def sp-rng-u01 ((x i64)) -> f64
-    (f64/ (f64 (fx- x 1)) 2147483646.0))
-
+  (def sp-rng-u01 ((x i64)) -> f64 (f64/ (f64 (fx- x 1)) 2147483646.0))
   ;; True iff x is a finite f64 (false for NaN and +/-Inf; zero float allocation).
   (def- sp-finite-p ((x f64)) -> bool
     (and (not (f64> x 1.7976931348623157e308)) (not (f64< x -1.7976931348623157e308)) (f64= x x)))
@@ -78,27 +83,19 @@
            (sp-scale es (f64/ 1.0 z) nil)
            (error "sp-softmax: logits contain NaN/+Inf or no finite entries"))))))
   ;; Maximum of xs (NaN entries never win a comparison).
-  (def- sp-max ((xs (list f64)) (m f64)) -> f64
-    (if (null xs) m (sp-max (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+  (def- sp-max ((xs (list f64)) (m f64)) -> f64 (if (null xs) m (sp-max (cdr xs) (if (f64> (car xs) m) (car xs) m))))
   ;; exp((x - m) / t) of every element (reversed accumulation, restored order).
   (def- sp-exps ((xs (list f64)) (m f64) (temp f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (sp-exps (cdr xs) m temp (cons (mp/exp2 (f64* (f64/ (f64- (car xs) m) temp) 1.4426950408889634)) acc))))
   ;; Sum of xs.
-  (def- sp-sum ((xs (list f64)) (a f64)) -> f64
-    (if (null xs) a (sp-sum (cdr xs) (f64+ a (car xs)))))
+  (def- sp-sum ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (sp-sum (cdr xs) (f64+ a (car xs)))))
   ;; xs * k.
   (def- sp-scale ((xs (list f64)) (k f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (sp-scale (cdr xs) k (cons (f64* (car xs) k) acc))))
-
   ;; Clamps uniform draw u into [0.0, 1.0] (non-finite or negative maps to 0.0).
-  (def- sp-clamp-u ((u f64)) -> f64
-    (cond ((or (not (f64= u u)) (f64< u 0.0)) 0.0)
-          ((f64> u 1.0) 1.0)
-          (t u)))
-
+  (def- sp-clamp-u ((u f64)) -> f64 (cond ((or (not (f64= u u)) (f64< u 0.0)) 0.0) ((f64> u 1.0) 1.0) (t u)))
   ;; Clamps finite positive x to x and non-positive/NaN/+Inf to 0.0 (unboxed f64 convention).
-  (def- sp-pos ((x f64)) -> f64
-    (if (and (f64> x 0.0) (not (f64> x 1.7976931348623157e308))) x 0.0))
+  (def- sp-pos ((x f64)) -> f64 (if (and (f64> x 0.0) (not (f64> x 1.7976931348623157e308))) x 0.0))
 
   ;; Unboxed max(0.0, clamp_pos(pv) - clamp_pos(qv)) over finite non-negative weights (0 heap allocs).
   (def- sp-pos-diff ((pv f64) (qv f64)) -> f64
@@ -234,9 +231,14 @@
            (us (car reply)) (pb (nth 1 reply)) (rest (_cu/drop-n (cdr (cdr reply)) 0)))
       (list us pb (_cu/list-take-i64-loop rest r nil) (_cu/drop-n rest r))))
 
-  ;; Pads xs to length n by repeating its last element (the tail rows of a partial prefill chunk).
+  ;; Returns (length . last) of xs in one O(N) pass (0 . 0 when empty).
+  (def- len-and-last ((xs (list i64)) (n i64) (last i64)) -> (pair i64 i64)
+    (if (null xs) (cons n last) (len-and-last (cdr xs) (fx+ n 1) (car xs))))
+
+  ;; Pads xs to length n by repeating its last element (0 when empty) in O(N), safe for any fixnum n.
   (def- pad-to ((xs (list i64)) (n i64)) -> (list i64)
-    (if (fx>= (length xs) n) xs (pad-to (append xs (list (_cu/nth-i64 xs (fx- (length xs) 1)))) n)))
+    (let* ((ll (len-and-last xs 0 0)) (l (car ll)))
+      (if (fx>= l n) xs (append xs (_cu/rep-go (cdr ll) (fx- n l) nil)))))
 
   ;; Target prefill of prompt as R-wide verify chunks (positions 0 .. L-1): returns (first-token . total-us).
   ;; Rows past the prompt end are padding whose KV the first decode verify rewrites.
@@ -250,10 +252,10 @@
     -> (pair i64 i64) (!io !net !try)
     (if (fx>= p len)
       (cons first us)
-      (let* ((chunk (_cu/list-take-i64-loop rest r nil))
+      (let* ((sp (_cu/take-split rest r nil)) (chunk (car sp))
              (v (verify! sess rank r p (pad-to chunk r)))
              (last-row (fx- (length chunk) 1)))
-        (sp-prefill-go sess rank r (_cu/drop-n rest r) (fx+ p r) len (_cu/nth-i64 (nth 3 v) last-row) (fx+ us (nth 0 v))))))
+        (sp-prefill-go sess rank r (cdr sp) (fx+ p r) len (_cu/nth-i64 (nth 3 v) last-row) (fx+ us (nth 0 v))))))
 
   ;; Draft: feeds token tok at position pos and returns the draft's next token (one captured decode step).
   (def- draft-step! ((sess rt/RtSession) (d SpecDraft)) -> i64 (!io !fs-ro !net !try)
@@ -268,16 +270,16 @@
   (def- draft-loop! ((sess rt/RtSession) (d SpecDraft) (k i64) (acc (list i64))) -> (list i64) (!io !fs-ro !net !try)
     (if (fx<= k 0) (reverse acc) (draft-loop! sess d (fx- k 1) (cons (draft-step! sess d) acc))))
 
-  ;; Draft catch-up: feeds seq positions dv .. p - 1 it has not processed (after a fully accepted round).
-  (def- draft-catch-up! ((sess rt/RtSession) (d SpecDraft) (seq (list i64)) (dv i64) (p i64)) -> bool
+  ;; Draft catch-up: feeds the single unconsumed position dv = p - 1 (catch-tok) after a fully accepted round.
+  (def- draft-catch-up! ((sess rt/RtSession) (d SpecDraft) (catch-tok i64) (dv i64) (p i64)) -> bool
     (!io !fs !fs-ro !net !try)
     (if (fx>= dv p)
       t
       (progn
         (sv/l3-set-ctx! sess (specdraft-engine d) (list dv))
-        (sv/l3-set-tokens! sess (specdraft-engine d) (list (_cu/nth-i64 seq dv)))
+        (sv/l3-set-tokens! sess (specdraft-engine d) (list catch-tok))
         (draft-step! sess d)
-        (draft-catch-up! sess d seq (fx+ dv 1) p))))
+        t)))
 
   ;; Core speculative generation driver parameterized by prefill, draft-admit, decode-loop, and draft-release hooks.
   ;; sv/l3-admit! returns (first-token . new-state) and raises on failure; rank 0 with a draft always releases (cdr dp).
@@ -300,7 +302,8 @@
               (first (car pre))
               (t0 (sys-time-ns))
               (seq0 (append prompt (list first)))
-              (st (sp-truncate (list first) max-new stop-ids))
+              (st (if (fx<= max-new 0) (cons nil t)
+                    (let ((hit (_cu/stop-p first stop-ids))) (cons (list first) (or hit (fx= max-new 1))))))
               (run (xa-try (lambda ()
                              (if (cdr st)
                                (list (car st) 0 0 0)
@@ -325,29 +328,34 @@
                          (lambda ()
                            (sv/l3-admit! sess (specdraft-engine draft) (sv/l3-sched-init (specdraft-engine draft)) 0
                                          prompt (fx- (sv/l3engine-max-ctx (specdraft-engine draft)) len)))
-                         (lambda ((seq0 (list i64)) (p0 i64) (first i64) (kept (list i64)))
-                           (sp-loop! sess rank r draft seq0 p0 first p0 kept 0 0 0 max-new stop-ids))
+                         (lambda ((_seq0 (list i64)) (p0 i64) (first i64) (kept (list i64)))
+                           (sp-loop! sess rank r draft 0 p0 first p0 (reverse kept) (length kept) 0 0 0 max-new (sp-stop-index stop-ids)))
                          (lambda ((st (list any))) (sv/l3-release! sess (specdraft-engine draft) st 0)))))
 
-  ;; Decode rounds: p = position of anchor, dv = positions the draft has processed, out = generated so far.
-  ;; Returns (tokens rounds accepted-drafts verify-us).
-  (def- sp-loop! ((sess rt/RtSession) (rank i64) (r i64) (draft any) (seq (list i64)) (p i64) (anchor i64) (dv i64)
-                  (out (list i64)) (rounds i64) (acc i64) (vus i64) (max-new i64) (stop-ids (list i64)))
+  ;; Decode rounds: p = position of anchor, dv = positions processed by draft (p - 1 after full accept -> catch-tok),
+  ;; out-rev = reversed generated tokens, si = pre-indexed stop set. Returns (tokens rounds accepted verify-us).
+  (def- sp-loop! ((sess rt/RtSession) (rank i64) (r i64) (draft any) (catch-tok i64) (p i64) (anchor i64) (dv i64)
+                  (out-rev (list i64)) (out-len i64) (rounds i64) (acc i64) (vus i64) (max-new i64) (si any))
     -> (list any) (!io !fs !fs-ro !net !try)
     (let* ((k (fx- r 1))
+           (has-draft (and (fx= rank 0) (not (null draft))))
            (drafts (cond
                      ((not (fx= rank 0)) (_cu/zeros k nil))
                      ((null draft) (_cu/rep-go anchor k nil))
-                     (t (progn (draft-catch-up! sess draft seq dv p) (draft-run! sess draft p anchor k)))))
+                     (t (progn (draft-catch-up! sess draft catch-tok dv p) (draft-run! sess draft p anchor k)))))
            (v (verify! sess rank r p (cons anchor drafts)))
            (bc (nth 2 v)) (outs (nth 3 v))
            (n (sp-accept-greedy (cdr bc) outs))
-           (cut (sp-truncate (sp-accepted-tokens outs n) (fx- max-new (length out)) stop-ids))
-           (out2 (append out (car cut)))
+           (toks (sp-accepted-tokens outs n))
+           (cut (sp-trunc-go toks (fx- max-new out-len) si nil))
+           (kept (car cut))
+           (out-rev2 (_cu/rev-onto kept out-rev))
+           (out-len2 (fx+ out-len (length kept)))
            (np (fx+ p (fx+ n 1)))
-           (seq2 (append seq (sp-accepted-tokens outs n)))
-           (dv2 (if (fx< (fx+ p (fx+ n 1)) (fx+ p k)) (fx+ p (fx+ n 1)) (fx+ p k))))
-      (if (or (cdr cut) (fx>= (length out2) max-new))
-        (list out2 (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v)))
-        (sp-loop! sess rank r draft seq2 np (_cu/nth-i64 outs n) dv2 out2 (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v))
-                  max-new stop-ids)))))
+           (dv2 (if (fx< np (fx+ p k)) np (fx+ p k))))
+      (if (or (cdr cut) (fx>= out-len2 max-new))
+        (list (reverse out-rev2) (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v)))
+        (sp-loop! sess rank r draft
+                  (if (and has-draft (fx= n k)) (if (fx= k 0) anchor (_cu/nth-i64 outs (fx- k 1))) 0)
+                  np (_cu/nth-i64 outs n) dv2 out-rev2 out-len2
+                  (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v)) max-new si)))))

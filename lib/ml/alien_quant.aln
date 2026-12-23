@@ -117,105 +117,72 @@
   (def qs-sp24-apply-lora! ((sess rt/RtSession) (w-base i64) (w-meta i64) (lora-a i64) (lora-b i64)
                             (w-out i64) (n i64) (k i64) (r i64) (scale f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_SP24_APPLY_LORA" w-base w-meta lora-a lora-b w-out n k r scale))))
-
   ;; Zeros pruned entries of a dense gradient tensor [N, K] in-place using 2:4 metadata.
-  (def qs-sp24-mask-grad! ((sess rt/RtSession) (w-meta i64) (grad i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-sp24-mask-grad! ((sess rt/RtSession) (w-meta i64) (grad i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_SP24_MASK_GRAD" w-meta grad n k))))
-
   ;; Accumulates Hessian H[K, K] += X^T[K, M] @ X[M, K] via cuBLAS BF16->FP32 Tensor Cores.
   (def qs-hessian-accum! ((sess rt/RtSession) (x i64) (h i64) (m i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_HESSIAN_ACCUM" x h m k))))
-
   ;; Computes upper-triangular Cholesky factor U where U^T U = (H + damp * I)^-1 on GPU.
-  (def qs-hessian-cholesky-inv! ((sess rt/RtSession) (h i64) (u i64) (k i64) (damp-pct f64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-hessian-cholesky-inv! ((sess rt/RtSession) (h i64) (u i64) (k i64) (damp-pct f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_HESSIAN_CHOLESKY_INV" h u k damp-pct))))
-
   ;; Runs one 128-column GPTQ OBQ error-compensated block quantization step on GPU.
-  (def qs-gptq-col-update! ((sess rt/RtSession) (w-work i64) (u-mat i64) (codes i64) (scales i64)
-                            (err-blk i64) (n i64) (k i64) (col-off i64) (mse-grid i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-gptq-col-update! ((sess rt/RtSession) (w-work i64) (u-mat i64) (codes i64) (scales i64) (err-blk i64)
+                            (n i64) (k i64) (col-off i64) (mse-grid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_GPTQ_COL_UPDATE" w-work u-mat codes scales err-blk n k col-off mse-grid))))
-
   ;; Quantizes BF16 W[N, K] using full layerwise Hessian-GPTQ g128 into W4T_PACK codes + FP32 scales.
   (def qs-gptq-quant-w4! ((sess rt/RtSession) (w-bf16 i64) (u-mat i64) (codes i64) (scales i64)
                           (n i64) (k i64) (group i64) (mse-grid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_GPTQ_QUANT_W4" w-bf16 u-mat codes scales n k group mse-grid))))
-
   ;; Computes AWQ per-channel scales from act_norm, scales W into w_out, and writes inv_scale.
   (def qs-awq-scale-weight! ((sess rt/RtSession) (w-in i64) (act-norm i64) (w-out i64) (inv-scale i64)
                              (n i64) (k i64) (alpha f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_AWQ_SCALE_WEIGHT" w-in act-norm w-out inv-scale n k alpha))))
-
   ;; Folds AWQ inv_scale into an RMSNorm weight vector in BF16.
-  (def qs-awq-fold-norm! ((sess rt/RtSession) (norm-in i64) (inv-scale i64) (norm-out i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-awq-fold-norm! ((sess rt/RtSession) (norm-in i64) (inv-scale i64) (norm-out i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_AWQ_FOLD_NORM" norm-in inv-scale norm-out k))))
-
   ;; Quantizes BF16 W[N, K] directly into native OCP MXFP4 blocks [N, K/2] + UE8M0 scales [N, K/32].
-  (def qs-quant-mxfp4! ((sess rt/RtSession) (w-in i64) (blocks i64) (scales i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-quant-mxfp4! ((sess rt/RtSession) (w-in i64) (blocks i64) (scales i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_QUANT_MXFP4" w-in blocks scales n k))))
-
   ;; Quantizes BF16 W[N, K] directly into native NVFP4 w [N, K/2] + FP8 s1 [N, K/16] + FP32 s2 [1].
-  (def qs-quant-nvfp4! ((sess rt/RtSession) (w-in i64) (w-u8 i64) (s1-u8 i64) (s2-f32 i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-quant-nvfp4! ((sess rt/RtSession) (w-in i64) (w-u8 i64) (s1-u8 i64) (s2-f32 i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_QUANT_NVFP4" w-in w-u8 s1-u8 s2-f32 n k))))
-
   ;; Runs native dense MXFP4 GEMV (M=1..8) or MMA GEMM (M=9..64) into BF16 out.
   (def qs-mxfp4-gemv-bf16! ((sess rt/RtSession) (x i64) (blocks i64) (scales i64) (res i64) (out i64)
                             (m i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_MXFP4_GEMV_BF16" x blocks scales res out m n k))))
-
   ;; Evaluates exact per-token NLL, KL(ref||cand), Top-1 and Top-5 agreement on GPU.
   (def qs-eval-logits! ((sess rt/RtSession) (ref-log i64) (cand-log i64) (targets i64) (out-m i64)
                         (t-cnt i64) (v i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_EVAL_LOGITS" ref-log cand-log targets out-m t-cnt v))))
-
   ;; Computes fused KL-distillation + CE loss and exact logit gradient for Sparse-LoRA recovery.
-  (def qs-kl-distill-bwd! ((sess rt/RtSession) (stu-log i64) (tea-log i64) (targets i64) (d-log i64)
-                           (out-loss i64) (t-cnt i64) (v i64) (kl-w f64) (tvalid i64))
-    -> (pair sym any) (!io !net !try)
+  (def qs-kl-distill-bwd! ((sess rt/RtSession) (stu-log i64) (tea-log i64) (targets i64) (d-log i64) (out-loss i64)
+                           (t-cnt i64) (v i64) (kl-w f64) (tvalid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_KL_DISTILL_BWD" stu-log tea-log targets d-log out-loss t-cnt v kl-w tvalid))))
-
   ;; Loads native NVFP4 PTX module outside CUDA Graph capture.
-  (def nvfp4-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
-    (rpc! sess "NVFP4_PREPARE"))
-
+  (def nvfp4-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (rpc! sess "NVFP4_PREPARE"))
   ;; Dequantizes native NVFP4 weights into BF16[N, K].
-  (def nvfp4-dequant-bf16! ((sess rt/RtSession) (w i64) (s1 i64) (s2 i64) (out i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def nvfp4-dequant-bf16! ((sess rt/RtSession) (w i64) (s1 i64) (s2 i64) (out i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "NVFP4_DEQUANT_BF16" w s1 s2 out n k))))
-
   ;; Runs native NVFP4 BF16 GEMV (M=1..8).
   (def nvfp4-gemv-bf16! ((sess rt/RtSession) (x i64) (w i64) (s1 i64) (s2 i64) (res i64) (out i64)
                          (m i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "NVFP4_GEMV_BF16" x w s1 s2 res out m n k))))
-
   ;; Runs native NVFP4 BF16 MMA GEMM (M=1..64).
   (def nvfp4-gemm-bf16! ((sess rt/RtSession) (x i64) (w i64) (s1 i64) (s2 i64) (res i64) (out i64)
                          (m i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "NVFP4_GEMM_BF16" x w s1 s2 res out m n k))))
-
   ;; Loads native MXFP4 PTX module outside CUDA Graph capture.
-  (def mxfp4-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
-    (rpc! sess "MXFP4_PREPARE"))
-
+  (def mxfp4-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (rpc! sess "MXFP4_PREPARE"))
   ;; Dequantizes native MXFP4 weights into BF16[N, K].
-  (def mxfp4-dequant-bf16! ((sess rt/RtSession) (blocks i64) (scales i64) (out i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def mxfp4-dequant-bf16! ((sess rt/RtSession) (blocks i64) (scales i64) (out i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "MXFP4_DEQUANT_BF16" blocks scales out n k))))
-
   ;; Packs raw W4 nibble codes [N, K/8] into L3_W4_GEMM coalesced W4T layout.
   (def w4t-pack! ((sess rt/RtSession) (codes i64) (packed i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "W4T_PACK" codes packed n k))))
-
   ;; Dequantizes W4T packed weights + FP32 g128 scales into BF16[N, K].
-  (def l3-w4-dequant! ((sess rt/RtSession) (packed i64) (scales i64) (out i64) (n i64) (k i64))
-    -> (pair sym any) (!io !net !try)
+  (def l3-w4-dequant! ((sess rt/RtSession) (packed i64) (scales i64) (out i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "L3_W4_DEQUANT" packed scales out n k))))
-
   ;; Runs batched W4A16 g128 decode GEMM (M=1..64) into BF16 out.
   (def l3-w4-gemm! ((sess rt/RtSession) (x i64) (packed i64) (scales i64) (res i64) (out i64)
                     (ws i64) (sem i64) (m i64) (n i64) (k i64) (splits i64)) -> (pair sym any) (!io !net !try)
@@ -226,57 +193,28 @@
   ;; ---------------------------------------------------------------------------
 
   ;; One quantized or dense linear projection weight [N, K].
-  (struct AqProj
-    (fmt sym)
-    (n i64)
-    (k i64)
-    (h0 i64)
-    (h1 i64)
-    (h2 i64))
+  (struct AqProj (fmt sym) (n i64) (k i64) (h0 i64) (h1 i64) (h2 i64))
 
   ;; One Transformer layer holding RMSNorm weights and 7 linear projections.
   (struct AqLayer
-    (in-norm i64)
-    (post-norm i64)
-    (wq AqProj)
-    (wk AqProj)
-    (wv AqProj)
-    (wo AqProj)
-    (wgate AqProj)
-    (wup AqProj)
-    (wdown AqProj))
+    (in-norm i64) (post-norm i64) (wq AqProj) (wk AqProj) (wv AqProj)
+    (wo AqProj) (wgate AqProj) (wup AqProj) (wdown AqProj))
 
   ;; Full Llama-3 model in any supported compression format.
   (struct AqModel
-    (cfg l3/L3Config)
-    (rs any)
-    (fmt sym)
-    (embed i64)
-    (final-norm i64)
-    (lm-head i64)
-    (layers (list AqLayer))
-    (weight-bytes i64)
-    (quant-ns i64))
+    (cfg l3/L3Config) (rs any) (fmt sym)
+    (embed i64) (final-norm i64) (lm-head i64)
+    (layers (list AqLayer)) (weight-bytes i64) (quant-ns i64))
 
   ;; Per-layer calibrated activation L2 norms (attn_in, o_in, mlp_in, down_in).
-  (struct AqCalibStats
-    (attn (list i64))
-    (o (list i64))
-    (mlp (list i64))
-    (down (list i64)))
+  (struct AqCalibStats (attn (list i64)) (o (list i64)) (mlp (list i64)) (down (list i64)))
 
   ;; Aggregate held-out quality metrics vs reference BF16 logits.
-  (struct AqEvalMetrics
-    (ppl f64)
-    (kl f64)
-    (top1 f64)
-    (top5 f64))
+  (struct AqEvalMetrics (ppl f64) (kl f64) (top1 f64) (top5 f64))
 
   ;; Allocates a zero-filled device slot of dtype dt and numel elements.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (l3/l3-alloc! sess dt n)))
-      (must! "zero" (xf/xf-zero! sess h n))
-      h))
+    (let ((h (l3/l3-alloc! sess dt n))) (must! "zero" (xf/xf-zero! sess h n)) h))
 
   ;; Frees a non-zero device handle.
   (def- free-if! ((sess rt/RtSession) (h i64)) -> bool (!io !net !try)
@@ -284,39 +222,27 @@
 
   ;; Frees all handles owned by one AqProj.
   (def- free-proj! ((sess rt/RtSession) (p AqProj)) -> bool (!io !net !try)
-    (free-if! sess (aqproj-h0 p))
-    (free-if! sess (aqproj-h1 p))
-    (free-if! sess (aqproj-h2 p)))
+    (free-if! sess (aqproj-h0 p)) (free-if! sess (aqproj-h1 p)) (free-if! sess (aqproj-h2 p)))
 
   ;; Frees a list of AqLayer structs.
   (def- free-layers! ((sess rt/RtSession) (ls (list AqLayer))) -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((ly (car ls)))
-        (free-if! sess (aqlayer-in-norm ly))
-        (free-if! sess (aqlayer-post-norm ly))
-        (free-proj! sess (aqlayer-wq ly))
-        (free-proj! sess (aqlayer-wk ly))
-        (free-proj! sess (aqlayer-wv ly))
-        (free-proj! sess (aqlayer-wo ly))
-        (free-proj! sess (aqlayer-wgate ly))
-        (free-proj! sess (aqlayer-wup ly))
-        (free-proj! sess (aqlayer-wdown ly))
-        (free-layers! sess (cdr ls)))))
+        (free-if! sess (aqlayer-in-norm ly)) (free-if! sess (aqlayer-post-norm ly))
+        (free-proj! sess (aqlayer-wq ly)) (free-proj! sess (aqlayer-wk ly))
+        (free-proj! sess (aqlayer-wv ly)) (free-proj! sess (aqlayer-wo ly))
+        (free-proj! sess (aqlayer-wgate ly)) (free-proj! sess (aqlayer-wup ly))
+        (free-proj! sess (aqlayer-wdown ly)) (free-layers! sess (cdr ls)))))
 
   ;; Frees all GPU slots owned by an AqModel.
   (def aq-model-free! ((sess rt/RtSession) (m AqModel)) -> bool (!io !net !try)
-    (free-if! sess (aqmodel-embed m))
-    (free-if! sess (aqmodel-final-norm m))
-    (free-if! sess (aqmodel-lm-head m))
-    (free-layers! sess (aqmodel-layers m)))
+    (free-if! sess (aqmodel-embed m)) (free-if! sess (aqmodel-final-norm m))
+    (free-if! sess (aqmodel-lm-head m)) (free-layers! sess (aqmodel-layers m)))
 
   ;; Frees all GPU slots owned by AqCalibStats.
   (def aq-calib-free! ((sess rt/RtSession) (cs AqCalibStats)) -> bool (!io !net !try)
-    (l3/l3-free-all! sess (aqcalibstats-attn cs))
-    (l3/l3-free-all! sess (aqcalibstats-o cs))
-    (l3/l3-free-all! sess (aqcalibstats-mlp cs))
-    (l3/l3-free-all! sess (aqcalibstats-down cs)))
+    (l3/l3-free-all! sess (aqcalibstats-attn cs)) (l3/l3-free-all! sess (aqcalibstats-o cs))
+    (l3/l3-free-all! sess (aqcalibstats-mlp cs)) (l3/l3-free-all! sess (aqcalibstats-down cs)))
 
   ;; Uploads an i64 list as an i32 device slot.
   (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
@@ -324,9 +250,7 @@
 
   ;; Copies a BF16 device slot into a newly allocated clone.
   (def- clone-bf16! ((sess rt/RtSession) (src i64) (n i64)) -> i64 (!io !net !try)
-    (let ((dst (l3/l3-alloc! sess "bf16" n)))
-      (must! "clone" (xf/xf-cast! sess src dst n))
-      dst))
+    (let ((dst (l3/l3-alloc! sess "bf16" n))) (must! "clone" (xf/xf-cast! sess src dst n)) dst))
 
   ;; Returns exact weight bytes for one projection in format fmt.
   (def- proj-bytes ((fmt sym) (n i64) (k i64)) -> i64
@@ -524,39 +448,17 @@
     (!io !net !try)
     (let* ((d (l3/l3config-dim c)) (qd (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c)))
            (kv (fx* (l3/l3config-n-kv c) (l3/l3config-head-dim c))) (f (l3/l3config-ffn c))
-           (max-k (max4-i64 d qd kv f))
-           (wtmp-sz (max4-i64 (fx* f d) (fx* qd d) (fx* kv d) (fx* d d)))
-           (wtmp (l3/l3-alloc! sess "bf16" wtmp-sz))
-           (xq (l3/l3-alloc! sess "u8" (fx* m max-k)))
-           (xsc (l3/l3-alloc! sess "f32" m))
-           (w4ws (l3/l3-alloc! sess "f32" (fx* 16 (fx* 64 max-k))))
+           (max-k (max4-i64 d qd kv f)) (wtmp-sz (max4-i64 (fx* f d) (fx* qd d) (fx* kv d) (fx* d d)))
            (w4sem (zalloc! sess "i32" 1024))
-           (h (l3/l3-alloc! sess "bf16" (fx* m d)))
-           (h2 (l3/l3-alloc! sess "bf16" (fx* m d)))
-           (xn (l3/l3-alloc! sess "bf16" (fx* m d)))
-           (inv (l3/l3-alloc! sess "f32" m))
-           (q0 (l3/l3-alloc! sess "bf16" (fx* m qd)))
-           (k0 (l3/l3-alloc! sess "bf16" (fx* m kv)))
-           (v0 (l3/l3-alloc! sess "bf16" (fx* m kv)))
-           (q4 (l3/l3-alloc! sess "bf16" (fx* m qd)))
-           (k4 (l3/l3-alloc! sess "bf16" (fx* m kv)))
-           (v4 (l3/l3-alloc! sess "bf16" (fx* m kv)))
-           (o4 (l3/l3-alloc! sess "bf16" (fx* m qd)))
-           (lse (l3/l3-alloc! sess "f32" (fx* m (l3/l3config-n-heads c))))
-           (attn (l3/l3-alloc! sess "bf16" (fx* m qd)))
-           (proj (l3/l3-alloc! sess "bf16" (fx* m d)))
-           (gate (l3/l3-alloc! sess "bf16" (fx* m f)))
-           (up (l3/l3-alloc! sess "bf16" (fx* m f)))
-           (act (l3/l3-alloc! sess "bf16" (fx* m f)))
-           (hs (list wtmp xq xsc w4ws w4sem h h2 xn inv q0 k0 v0 q4 k4 v4 o4 lse attn proj gate up act))
-           (mp (map-from-pairs (list (cons "wtmp" wtmp) (cons "xq" xq) (cons "xsc" xsc)
-                                     (cons "w4ws" w4ws) (cons "w4sem" w4sem)
-                                     (cons "h" h) (cons "h2" h2) (cons "xn" xn) (cons "inv" inv)
-                                     (cons "q0" q0) (cons "k0" k0) (cons "v0" v0)
-                                     (cons "q4" q4) (cons "k4" k4) (cons "v4" v4)
-                                     (cons "o4" o4) (cons "lse" lse) (cons "attn" attn)
-                                     (cons "proj" proj) (cons "gate" gate) (cons "up" up) (cons "act" act)))))
-      (cons mp hs)))
+           (specs (list (list "wtmp" "bf16" wtmp-sz) (list "xq" "u8" (fx* m max-k)) (list "xsc" "f32" m)
+                        (list "w4ws" "f32" (fx* 16 (fx* 64 max-k))) (list "h" "bf16" (fx* m d))
+                        (list "h2" "bf16" (fx* m d)) (list "xn" "bf16" (fx* m d)) (list "inv" "f32" m)
+                        (list "q0" "bf16" (fx* m qd)) (list "k0" "bf16" (fx* m kv)) (list "v0" "bf16" (fx* m kv))
+                        (list "q4" "bf16" (fx* m qd)) (list "k4" "bf16" (fx* m kv)) (list "v4" "bf16" (fx* m kv))
+                        (list "o4" "bf16" (fx* m qd)) (list "lse" "f32" (fx* m (l3/l3config-n-heads c)))
+                        (list "attn" "bf16" (fx* m qd)) (list "proj" "bf16" (fx* m d))
+                        (list "gate" "bf16" (fx* m f)) (list "up" "bf16" (fx* m f)) (list "act" "bf16" (fx* m f)))))
+      (alloc-spec-map! sess specs (put (map-from-pairs nil) "w4sem" w4sem) (list w4sem))))
 
   ;; Emits one full Llama-3 Transformer layer forward on [B, S] using unified proj-forward!.
   (def- emit-aq-layer! ((sess rt/RtSession) (c l3/L3Config) (ly AqLayer) (sc (map str i64))
@@ -590,20 +492,44 @@
       (must! "res2" (xf/xf-bias-act! sess proj nil h2 h m d 0))
       t))
 
-  ;; Runs all layers in sequence, optionally collecting L2 calibration stats.
+  ;; Validates that md's layer list length equals cfg.n-layers, failing closed on mismatch.
+  (def- check-layer-count! ((who str) (md AqModel)) -> i64
+    (let ((nl (l3/l3config-n-layers (aqmodel-cfg md))))
+      (if (fx= (length (aqmodel-layers md)) nl) nl (error (cat who ": layer count mismatch")))))
+
+  ;; Validates that all 4 calibration norm lists have length n before issuing any GPU RPCs.
+  (def- check-cal4! ((n i64) (ca (list i64)) (co (list i64)) (cm (list i64)) (cd (list i64))) -> bool
+    (if (and (fx= (length ca) n) (fx= (length co) n) (fx= (length cm) n) (fx= (length cd) n))
+      t (error "aq cal mismatch")))
+
+  ;; Runs all layers in sequence, validating layer count and L2 calibration lengths upfront before issuing any RPC.
   (def- emit-aq-layers! ((sess rt/RtSession) (c l3/L3Config) (ls (list AqLayer)) (sc (map str i64))
-                         (cos-h i64) (sin-h i64) (b i64) (sl i64) (cs any) (idx i64)) -> bool (!io !net !try)
-    (if (null ls)
-      t
-      (let ((cal (if (null cs) nil
-                   (list (nth idx (aqcalibstats-attn cs)) (nth idx (aqcalibstats-o cs))
-                         (nth idx (aqcalibstats-mlp cs)) (nth idx (aqcalibstats-down cs))))))
-        (emit-aq-layer! sess c (car ls) sc cos-h sin-h b sl cal)
-        (emit-aq-layers! sess c (cdr ls) sc cos-h sin-h b sl cs (fx+ idx 1)))))
+                         (cos-h i64) (sin-h i64) (b i64) (sl i64) (use-cal bool)
+                         (ca (list i64)) (co (list i64)) (cm (list i64)) (cd (list i64))) -> bool (!io !net !try)
+    (let ((nl (length ls)))
+      (if (not (fx= nl (l3/l3config-n-layers c))) (error "emit-aq-layers!: layer count mismatch") nil)
+      (if use-cal (check-cal4! nl ca co cm cd) t)
+      (emit-aq-layers-go! sess c ls sc cos-h sin-h b sl use-cal ca co cm cd)))
+
+  ;; Tail-recursive O(L) layer walker after upfront length validation.
+  (def- emit-aq-layers-go! ((sess rt/RtSession) (c l3/L3Config) (ls (list AqLayer)) (sc (map str i64))
+                            (cos-h i64) (sin-h i64) (b i64) (sl i64) (use-cal bool)
+                            (ca (list i64)) (co (list i64)) (cm (list i64)) (cd (list i64))) -> bool (!io !net !try)
+    (cond
+      ((and (pairp ls) (or (not use-cal) (and (pairp ca) (pairp co) (pairp cm) (pairp cd))))
+       (progn
+         (emit-aq-layer! sess c (car ls) sc cos-h sin-h b sl (if use-cal (list (car ca) (car co) (car cm) (car cd)) nil))
+         (emit-aq-layers-go! sess c (cdr ls) sc cos-h sin-h b sl use-cal
+                             (if use-cal (cdr ca) nil) (if use-cal (cdr co) nil)
+                             (if use-cal (cdr cm) nil) (if use-cal (cdr cd) nil))))
+      ((and (null ls) (or (not use-cal) (and (null ca) (null co) (null cm) (null cd))))
+       t)
+      (t (error "aq cal mismatch"))))
 
   ;; Runs full forward pass on a [B, S] token batch and returns a newly allocated BF16 [B*S, V] logits handle.
   (def aq-forward-logits! ((sess rt/RtSession) (md AqModel) (seqs (list (list i64)))) -> i64 (!io !fs !net !try)
     (let* ((sl (validate-rect-seqs "aq-forward-logits!" seqs 1))
+           (_nl (check-layer-count! "aq-forward-logits!" md))
            (c (aqmodel-cfg md)) (b (length seqs)) (m (fx* b sl))
            (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
            (flat (flatten-seqs seqs nil))
@@ -612,16 +538,13 @@
            (scp (alloc-fwd-scratch! sess c m)) (sc (car scp)) (hs (cdr scp))
            (logits (l3/l3-alloc! sess "bf16" (fx* m v))))
       (must! "emb" (xf/xf-embed-fwd-v! sess (aqmodel-embed md) ids nil (get sc "h") m d sl sl nil v 0))
-      (emit-aq-layers! sess c (aqmodel-layers md) sc (car rope) (cdr rope) b sl nil 0)
+      (emit-aq-layers! sess c (aqmodel-layers md) sc (car rope) (cdr rope) b sl nil nil nil nil nil)
       (must! "fnorm" (xf/xf-rmsnorm-fwd! sess (get sc "h") (aqmodel-final-norm md) (get sc "xn") (get sc "inv")
                                          m d (l3/l3config-eps c)))
       (must! "lm" (lt/lt-gemm! sess (get sc "xn") (aqmodel-lm-head md) logits m v d nil t))
       (must! "sync" (rt/rt-sync sess))
-      (rt/rt-free sess ids)
-      (rt/rt-free sess (car rope))
-      (rt/rt-free sess (cdr rope))
-      (l3/l3-free-all! sess hs)
-      logits))
+      (rt/rt-free sess ids) (rt/rt-free sess (car rope)) (rt/rt-free sess (cdr rope))
+      (l3/l3-free-all! sess hs) logits))
 
   ;; Flattens a list of token-id lists into one flat list.
   (def- flatten-seqs ((seqs (list (list i64))) (acc (list i64))) -> (list i64)
@@ -645,7 +568,7 @@
   (def aq-calibrate-l2! ((sess rt/RtSession) (bf16-md AqModel) (calib-seqs (list (list i64))))
     -> AqCalibStats (!io !fs !net !try)
     (let* ((sl (validate-rect-seqs "aq-calibrate-l2!" calib-seqs 1))
-           (c (aqmodel-cfg bf16-md)) (nl (l3/l3config-n-layers c))
+           (nl (check-layer-count! "aq-calibrate-l2!" bf16-md)) (c (aqmodel-cfg bf16-md))
            (d (l3/l3config-dim c)) (qd (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c)))
            (f (l3/l3config-ffn c)) (v (l3/l3config-vocab c))
            (cs (make-aqcalibstats (alloc-norm-list! sess nl d nil) (alloc-norm-list! sess nl qd nil)
@@ -653,15 +576,10 @@
            (rope (make-rope-tables! sess c (aqmodel-rs bf16-md) sl))
            (scp (alloc-fwd-scratch! sess c sl)) (sc (car scp)) (hs (cdr scp)))
       (calib-seq-loop! sess bf16-md calib-seqs sc (car rope) (cdr rope) sl d v cs)
-      (sqrt-norm-list! sess (aqcalibstats-attn cs) d)
-      (sqrt-norm-list! sess (aqcalibstats-o cs) qd)
-      (sqrt-norm-list! sess (aqcalibstats-mlp cs) d)
-      (sqrt-norm-list! sess (aqcalibstats-down cs) f)
+      (sqrt-norm-list! sess (aqcalibstats-attn cs) d) (sqrt-norm-list! sess (aqcalibstats-o cs) qd)
+      (sqrt-norm-list! sess (aqcalibstats-mlp cs) d) (sqrt-norm-list! sess (aqcalibstats-down cs) f)
       (must! "sync cal" (rt/rt-sync sess))
-      (rt/rt-free sess (car rope))
-      (rt/rt-free sess (cdr rope))
-      (l3/l3-free-all! sess hs)
-      cs))
+      (rt/rt-free sess (car rope)) (rt/rt-free sess (cdr rope)) (l3/l3-free-all! sess hs) cs))
 
   ;; Feeds each calibration sequence through the BF16 model to accumulate squared column norms.
   (def- calib-seq-loop! ((sess rt/RtSession) (md AqModel) (seqs (list (list i64))) (sc (map str i64))
@@ -670,7 +588,8 @@
       t
       (let ((ids (upload-i32! sess (car seqs))))
         (must! "cal emb" (xf/xf-embed-fwd-v! sess (aqmodel-embed md) ids nil (get sc "h") sl d sl sl nil v 0))
-        (emit-aq-layers! sess (aqmodel-cfg md) (aqmodel-layers md) sc cos-h sin-h 1 sl cs 0)
+        (emit-aq-layers! sess (aqmodel-cfg md) (aqmodel-layers md) sc cos-h sin-h 1 sl t
+                         (aqcalibstats-attn cs) (aqcalibstats-o cs) (aqcalibstats-mlp cs) (aqcalibstats-down cs))
         (must! "sync" (rt/rt-sync sess))
         (rt/rt-free sess ids)
         (calib-seq-loop! sess md (cdr seqs) sc cos-h sin-h sl d v cs))))
@@ -696,32 +615,33 @@
         (must! "mag24" (sp/sp24-prune-compress-into! sess (aqproj-h0 p) hc hm n k)))
       (make-aqproj 'sp24 n k hc hm 0)))
 
-  ;; Compresses all layers to 2:4 sparse (magnitude when cs is nil, Wanda when cs is non-nil).
-  (def- compress-layers-sp24! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (cs any) (idx i64) (acc (list AqLayer)))
-    -> (list AqLayer) (!io !net !try)
-    (if (null ls)
-      (reverse acc)
-      (let* ((ly (car ls))
-             (an-a (if (null cs) 0 (nth idx (aqcalibstats-attn cs))))
-             (an-o (if (null cs) 0 (nth idx (aqcalibstats-o cs))))
-             (an-m (if (null cs) 0 (nth idx (aqcalibstats-mlp cs))))
-             (an-d (if (null cs) 0 (nth idx (aqcalibstats-down cs))))
-             (nl (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d)
-                               (clone-bf16! sess (aqlayer-post-norm ly) d)
-                               (compress-proj-sp24! sess (aqlayer-wq ly) an-a)
-                               (compress-proj-sp24! sess (aqlayer-wk ly) an-a)
-                               (compress-proj-sp24! sess (aqlayer-wv ly) an-a)
-                               (compress-proj-sp24! sess (aqlayer-wo ly) an-o)
-                               (compress-proj-sp24! sess (aqlayer-wgate ly) an-m)
-                               (compress-proj-sp24! sess (aqlayer-wup ly) an-m)
-                               (compress-proj-sp24! sess (aqlayer-wdown ly) an-d))))
-        (compress-layers-sp24! sess (cdr ls) d cs (fx+ idx 1) (cons nl acc)))))
+  ;; Compresses all layers to 2:4 sparse in O(L) (magnitude when use-cal is nil, Wanda when t), failing closed pre-RPC.
+  (def- compress-layers-sp24! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (use-cal bool)
+                               (ca (list i64)) (co (list i64)) (cm (list i64)) (cd (list i64))
+                               (acc (list AqLayer))) -> (list AqLayer) (!io !net !try)
+    (if (and use-cal (null acc)) (check-cal4! (length ls) ca co cm cd) t)
+    (cond
+      ((and (pairp ls) (or (not use-cal) (and (pairp ca) (pairp co) (pairp cm) (pairp cd))))
+       (let* ((ly (car ls))
+              (an-a (if use-cal (car ca) 0)) (an-o (if use-cal (car co) 0))
+              (an-m (if use-cal (car cm) 0)) (an-d (if use-cal (car cd) 0))
+              (nl (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d) (clone-bf16! sess (aqlayer-post-norm ly) d)
+                                (compress-proj-sp24! sess (aqlayer-wq ly) an-a) (compress-proj-sp24! sess (aqlayer-wk ly) an-a)
+                                (compress-proj-sp24! sess (aqlayer-wv ly) an-a) (compress-proj-sp24! sess (aqlayer-wo ly) an-o)
+                                (compress-proj-sp24! sess (aqlayer-wgate ly) an-m) (compress-proj-sp24! sess (aqlayer-wup ly) an-m)
+                                (compress-proj-sp24! sess (aqlayer-wdown ly) an-d))))
+         (compress-layers-sp24! sess (cdr ls) d use-cal (if use-cal (cdr ca) nil) (if use-cal (cdr co) nil)
+                                (if use-cal (cdr cm) nil) (if use-cal (cdr cd) nil) (cons nl acc))))
+      ((and (null ls) (or (not use-cal) (and (null ca) (null co) (null cm) (null cd))))
+       (reverse acc))
+      (t (error "aq cal mismatch"))))
 
   ;; Compresses a BF16 model to uncalibrated magnitude 2:4 sparse BF16.
   (def aq-compress-sp24-mag! ((sess rt/RtSession) (bf16-md AqModel)) -> AqModel (!io !net !try)
-    (let* ((c (aqmodel-cfg bf16-md)) (t0 (sys-time-ns))
+    (let* ((_nl (check-layer-count! "aq-compress-sp24-mag!" bf16-md))
+           (c (aqmodel-cfg bf16-md)) (t0 (sys-time-ns))
            (sh (clone-shell! sess bf16-md))
-           (ls (compress-layers-sp24! sess (aqmodel-layers bf16-md) (l3/l3config-dim c) nil 0 nil))
+           (ls (compress-layers-sp24! sess (aqmodel-layers bf16-md) (l3/l3config-dim c) nil nil nil nil nil nil))
            (_s (must! "sync" (rt/rt-sync sess))) (t1 (sys-time-ns)))
       (make-aqmodel c (aqmodel-rs bf16-md) 'sp24_mag (nth 0 sh) (nth 1 sh) (nth 2 sh)
                     ls (model-weight-bytes c 'sp24) (fx- t1 t0))))
@@ -729,10 +649,13 @@
   ;; Compresses a BF16 model to calibrated Wanda 2:4 sparse BF16 using calib-seqs.
   (def aq-compress-sp24-wanda! ((sess rt/RtSession) (bf16-md AqModel) (calib-seqs (list (list i64))))
     -> AqModel (!io !fs !net !try)
-    (let* ((c (aqmodel-cfg bf16-md)) (t0 (sys-time-ns))
+    (let* ((_nl (check-layer-count! "aq-compress-sp24-wanda!" bf16-md))
+           (c (aqmodel-cfg bf16-md)) (t0 (sys-time-ns))
            (cs (aq-calibrate-l2! sess bf16-md calib-seqs))
            (sh (clone-shell! sess bf16-md))
-           (ls (compress-layers-sp24! sess (aqmodel-layers bf16-md) (l3/l3config-dim c) cs 0 nil))
+           (ls (compress-layers-sp24! sess (aqmodel-layers bf16-md) (l3/l3config-dim c) t
+                                      (aqcalibstats-attn cs) (aqcalibstats-o cs)
+                                      (aqcalibstats-mlp cs) (aqcalibstats-down cs) nil))
            (_s (must! "sync" (rt/rt-sync sess))) (t1 (sys-time-ns)))
       (aq-calib-free! sess cs)
       (make-aqmodel c (aqmodel-rs bf16-md) 'sp24_wanda (nth 0 sh) (nth 1 sh) (nth 2 sh)
@@ -753,14 +676,10 @@
     (if (null ls) (reverse acc)
       (let ((ly (car ls)))
         (compress-layers-nvfp4! sess (cdr ls) d
-          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d)
-                              (clone-bf16! sess (aqlayer-post-norm ly) d)
-                              (compress-proj-nvfp4! sess (aqlayer-wq ly))
-                              (compress-proj-nvfp4! sess (aqlayer-wk ly))
-                              (compress-proj-nvfp4! sess (aqlayer-wv ly))
-                              (compress-proj-nvfp4! sess (aqlayer-wo ly))
-                              (compress-proj-nvfp4! sess (aqlayer-wgate ly))
-                              (compress-proj-nvfp4! sess (aqlayer-wup ly))
+          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d) (clone-bf16! sess (aqlayer-post-norm ly) d)
+                              (compress-proj-nvfp4! sess (aqlayer-wq ly)) (compress-proj-nvfp4! sess (aqlayer-wk ly))
+                              (compress-proj-nvfp4! sess (aqlayer-wv ly)) (compress-proj-nvfp4! sess (aqlayer-wo ly))
+                              (compress-proj-nvfp4! sess (aqlayer-wgate ly)) (compress-proj-nvfp4! sess (aqlayer-wup ly))
                               (compress-proj-nvfp4! sess (aqlayer-wdown ly))) acc)))))
 
   ;; Quantizes a BF16 model directly into native NVFP4 on GPU.
@@ -786,14 +705,10 @@
     (if (null ls) (reverse acc)
       (let ((ly (car ls)))
         (compress-layers-mxfp4! sess (cdr ls) d
-          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d)
-                              (clone-bf16! sess (aqlayer-post-norm ly) d)
-                              (compress-proj-mxfp4! sess (aqlayer-wq ly))
-                              (compress-proj-mxfp4! sess (aqlayer-wk ly))
-                              (compress-proj-mxfp4! sess (aqlayer-wv ly))
-                              (compress-proj-mxfp4! sess (aqlayer-wo ly))
-                              (compress-proj-mxfp4! sess (aqlayer-wgate ly))
-                              (compress-proj-mxfp4! sess (aqlayer-wup ly))
+          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d) (clone-bf16! sess (aqlayer-post-norm ly) d)
+                              (compress-proj-mxfp4! sess (aqlayer-wq ly)) (compress-proj-mxfp4! sess (aqlayer-wk ly))
+                              (compress-proj-mxfp4! sess (aqlayer-wv ly)) (compress-proj-mxfp4! sess (aqlayer-wo ly))
+                              (compress-proj-mxfp4! sess (aqlayer-wgate ly)) (compress-proj-mxfp4! sess (aqlayer-wup ly))
                               (compress-proj-mxfp4! sess (aqlayer-wdown ly))) acc)))))
 
   ;; Quantizes a BF16 model directly into native MXFP4 on GPU.
@@ -824,28 +739,24 @@
       (rt/rt-free sess h)
       u))
 
-  ;; Compresses all layers to W4A16 RTN g128 using identity U matrices (mse-grid = 0).
-  (def- compress-layers-w4-rtn! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (u-d i64) (u-f i64)
-                                 (acc (list AqLayer))) -> (list AqLayer) (!io !net !try)
+  ;; Compresses all layers to W4A16 RTN g128.
+  (def- compress-layers-w4-rtn! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (acc (list AqLayer)))
+    -> (list AqLayer) (!io !net !try)
     (if (null ls) (reverse acc)
       (let ((ly (car ls)))
-        (compress-layers-w4-rtn! sess (cdr ls) d u-d u-f
-          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d)
-                              (clone-bf16! sess (aqlayer-post-norm ly) d)
-                              (compress-proj-w4! sess (aqlayer-wq ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wk ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wv ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wo ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wgate ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wup ly) u-d 0)
-                              (compress-proj-w4! sess (aqlayer-wdown ly) u-f 0)) acc)))))
+        (compress-layers-w4-rtn! sess (cdr ls) d
+          (cons (make-aqlayer (clone-bf16! sess (aqlayer-in-norm ly) d) (clone-bf16! sess (aqlayer-post-norm ly) d)
+                              (compress-proj-w4! sess (aqlayer-wq ly) 0 0) (compress-proj-w4! sess (aqlayer-wk ly) 0 0)
+                              (compress-proj-w4! sess (aqlayer-wv ly) 0 0) (compress-proj-w4! sess (aqlayer-wo ly) 0 0)
+                              (compress-proj-w4! sess (aqlayer-wgate ly) 0 0) (compress-proj-w4! sess (aqlayer-wup ly) 0 0)
+                              (compress-proj-w4! sess (aqlayer-wdown ly) 0 0)) acc)))))
 
   ;; Quantizes a BF16 model to W4A16 RTN g128 on GPU via fast single-pass RTN kernel.
   (def aq-compress-w4-rtn! ((sess rt/RtSession) (bf16-md AqModel)) -> AqModel (!io !net !try)
     (let* ((c (aqmodel-cfg bf16-md)) (d (l3/l3config-dim c))
            (t0 (sys-time-ns))
            (sh (clone-shell! sess bf16-md))
-           (ls (compress-layers-w4-rtn! sess (aqmodel-layers bf16-md) d 0 0 nil))
+           (ls (compress-layers-w4-rtn! sess (aqmodel-layers bf16-md) d nil))
            (_s (must! "sync" (rt/rt-sync sess))) (t1 (sys-time-ns)))
       (make-aqmodel c (aqmodel-rs bf16-md) 'w4_rtn (nth 0 sh) (nth 1 sh) (nth 2 sh)
                     ls (model-weight-bytes c 'w4) (fx- t1 t0))))
@@ -941,7 +852,8 @@
   ;; Quantizes a BF16 model using AWQ per-channel scaling folded into RMSNorm + W4A16 g128.
   (def aq-compress-awq-w4! ((sess rt/RtSession) (bf16-md AqModel) (calib-seqs (list (list i64))) (alpha f64))
     -> AqModel (!io !fs !net !try)
-    (let* ((c (aqmodel-cfg bf16-md)) (d (l3/l3config-dim c))
+    (let* ((_nl (check-layer-count! "aq-compress-awq-w4!" bf16-md))
+           (c (aqmodel-cfg bf16-md)) (d (l3/l3config-dim c))
            (qd (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c))) (f (l3/l3config-ffn c))
            (t0 (sys-time-ns))
            (cs (aq-calibrate-l2! sess bf16-md calib-seqs))
@@ -949,7 +861,8 @@
            (u-f (if (fx= f d) u-d (make-eye-u! sess f)))
            (u-qd (cond ((fx= qd d) u-d) ((fx= qd f) u-f) (t (make-eye-u! sess qd))))
            (sh (clone-shell! sess bf16-md))
-           (ls (awq-layers-loop! sess (aqmodel-layers bf16-md) d f cs u-d u-qd u-f alpha 0 nil))
+           (ls (awq-layers-loop! sess (aqmodel-layers bf16-md) d f (aqcalibstats-attn cs) (aqcalibstats-mlp cs)
+                                 u-d u-qd u-f alpha nil))
            (_s (must! "sync" (rt/rt-sync sess))) (t1 (sys-time-ns)))
       (aq-calib-free! sess cs)
       (rt/rt-free sess u-d)
@@ -968,27 +881,29 @@
         (rt/rt-free sess wt)
         qp)))
 
-  ;; Compresses all layers with AWQ-Scale W4 (folding inv_scale into attn/ffn RMSNorms).
-  (def- awq-layers-loop! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (f i64) (cs AqCalibStats)
-                          (u-d i64) (u-qd i64) (u-f i64) (alpha f64) (idx i64) (acc (list AqLayer)))
-    -> (list AqLayer) (!io !net !try)
-    (if (null ls) (reverse acc)
-      (let* ((ly (car ls))
-             (an-a (nth idx (aqcalibstats-attn cs))) (an-m (nth idx (aqcalibstats-mlp cs)))
-             (invs-a (l3/l3-alloc! sess "f32" d)) (invs-m (l3/l3-alloc! sess "f32" d))
-             (n1 (l3/l3-alloc! sess "bf16" d)) (n2 (l3/l3-alloc! sess "bf16" d))
-             (wq (awq-proj! sess (aqlayer-wq ly) an-a invs-a u-d alpha))
-             (wk (awq-proj! sess (aqlayer-wk ly) an-a invs-a u-d alpha))
-             (wv (awq-proj! sess (aqlayer-wv ly) an-a invs-a u-d alpha))
-             (_f1 (must! "fold1" (qs-awq-fold-norm! sess (aqlayer-in-norm ly) invs-a n1 d)))
-             (wo (compress-proj-w4! sess (aqlayer-wo ly) u-qd 4))
-             (wg (awq-proj! sess (aqlayer-wgate ly) an-m invs-m u-d alpha))
-             (wu (awq-proj! sess (aqlayer-wup ly) an-m invs-m u-d alpha))
-             (_f2 (must! "fold2" (qs-awq-fold-norm! sess (aqlayer-post-norm ly) invs-m n2 d)))
-             (wd (compress-proj-w4! sess (aqlayer-wdown ly) u-f 4)))
-        (rt/rt-free sess invs-a) (rt/rt-free sess invs-m)
-        (awq-layers-loop! sess (cdr ls) d f cs u-d u-qd u-f alpha (fx+ idx 1)
-                          (cons (make-aqlayer n1 n2 wq wk wv wo wg wu wd) acc)))))
+  ;; Compresses all layers with AWQ-Scale W4 in O(L), validating calibration lengths before any RPC.
+  (def- awq-layers-loop! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (f i64) (ca (list i64)) (cm (list i64))
+                          (u-d i64) (u-qd i64) (u-f i64) (alpha f64) (acc (list AqLayer))) -> (list AqLayer) (!io !net !try)
+    (if (null acc) (check-cal4! (length ls) ca cm ca cm) t)
+    (cond
+      ((and (pairp ls) (pairp ca) (pairp cm))
+       (let* ((ly (car ls)) (an-a (car ca)) (an-m (car cm))
+              (invs-a (l3/l3-alloc! sess "f32" d)) (invs-m (l3/l3-alloc! sess "f32" d))
+              (n1 (l3/l3-alloc! sess "bf16" d)) (n2 (l3/l3-alloc! sess "bf16" d))
+              (wq (awq-proj! sess (aqlayer-wq ly) an-a invs-a u-d alpha))
+              (wk (awq-proj! sess (aqlayer-wk ly) an-a invs-a u-d alpha))
+              (wv (awq-proj! sess (aqlayer-wv ly) an-a invs-a u-d alpha))
+              (_f1 (must! "fold1" (qs-awq-fold-norm! sess (aqlayer-in-norm ly) invs-a n1 d)))
+              (wo (compress-proj-w4! sess (aqlayer-wo ly) u-qd 4))
+              (wg (awq-proj! sess (aqlayer-wgate ly) an-m invs-m u-d alpha))
+              (wu (awq-proj! sess (aqlayer-wup ly) an-m invs-m u-d alpha))
+              (_f2 (must! "fold2" (qs-awq-fold-norm! sess (aqlayer-post-norm ly) invs-m n2 d)))
+              (wd (compress-proj-w4! sess (aqlayer-wdown ly) u-f 4)))
+         (rt/rt-free sess invs-a) (rt/rt-free sess invs-m)
+         (awq-layers-loop! sess (cdr ls) d f (cdr ca) (cdr cm) u-d u-qd u-f alpha
+                           (cons (make-aqlayer n1 n2 wq wk wv wo wg wu wd) acc))))
+      ((and (null ls) (null ca) (null cm)) (reverse acc))
+      (t (error "aq cal mismatch"))))
 
   ;; Quantizes one BF16 projection to per-output-channel symmetric INT8 with optional SmoothQuant s.
   (def- compress-proj-w8! ((sess rt/RtSession) (p AqProj) (smooth-s i64) (inv-s i64)) -> AqProj (!io !net !try)
@@ -1001,41 +916,40 @@
   ;; Quantizes a BF16 model to W8A8 SmoothQuant (alpha=0.5 folded into RMSNorms + per-channel INT8).
   (def aq-compress-w8a8! ((sess rt/RtSession) (bf16-md AqModel) (calib-seqs (list (list i64))))
     -> AqModel (!io !fs !net !try)
-    (let* ((c (aqmodel-cfg bf16-md)) (d (l3/l3config-dim c)) (t0 (sys-time-ns))
+    (let* ((_nl (check-layer-count! "aq-compress-w8a8!" bf16-md))
+           (c (aqmodel-cfg bf16-md)) (d (l3/l3config-dim c)) (t0 (sys-time-ns))
            (_p (must! "w8 prep" (w8/w8-prepare! sess (fx* 2048 14336))))
            (cs (aq-calibrate-l2! sess bf16-md calib-seqs))
            (sh (clone-shell! sess bf16-md))
-           (ls (w8a8-layers-loop! sess (aqmodel-layers bf16-md) d cs 0 nil))
+           (ls (w8a8-layers-loop! sess (aqmodel-layers bf16-md) d (aqcalibstats-attn cs) (aqcalibstats-mlp cs) nil))
            (_s (must! "sync" (rt/rt-sync sess))) (t1 (sys-time-ns)))
       (aq-calib-free! sess cs)
       (make-aqmodel c (aqmodel-rs bf16-md) 'w8a8 (nth 0 sh) (nth 1 sh) (nth 2 sh)
                     ls (model-weight-bytes c 'w8a8) (fx- t1 t0))))
 
-  ;; Compresses all layers to W8A8 SmoothQuant using calibrated channel statistics.
-  (def- w8a8-layers-loop! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (cs AqCalibStats) (idx i64)
+  ;; Compresses all layers to W8A8 SmoothQuant in O(L), validating calibration lengths before any RPC.
+  (def- w8a8-layers-loop! ((sess rt/RtSession) (ls (list AqLayer)) (d i64) (ca (list i64)) (cm (list i64))
                            (acc (list AqLayer))) -> (list AqLayer) (!io !net !try)
-    (if (null ls) (reverse acc)
-      (let* ((ly (car ls))
-             (an-a (nth idx (aqcalibstats-attn cs))) (an-m (nth idx (aqcalibstats-mlp cs)))
-             (ss-a (l3/l3-alloc! sess "f32" d)) (invs-a (l3/l3-alloc! sess "f32" d))
-             (ss-m (l3/l3-alloc! sess "f32" d)) (invs-m (l3/l3-alloc! sess "f32" d))
-             (n1 (l3/l3-alloc! sess "bf16" d))
-             (n2 (l3/l3-alloc! sess "bf16" d))
-             (_s1 (must! "sm1" (w8/w8-smooth-fold-norm! sess (aqlayer-in-norm ly) an-a (aqproj-h0 (aqlayer-wq ly)) ss-a invs-a
-                                                        n1 (aqproj-n (aqlayer-wq ly)) d 0.5)))
-             (_s2 (must! "sm2" (w8/w8-smooth-fold-norm! sess (aqlayer-post-norm ly) an-m (aqproj-h0 (aqlayer-wgate ly)) ss-m invs-m
-                                                        n2 (aqproj-n (aqlayer-wgate ly)) d 0.5)))
-             (wq (compress-proj-w8! sess (aqlayer-wq ly) ss-a 0))
-             (wk (compress-proj-w8! sess (aqlayer-wk ly) ss-a 0))
-             (wv (compress-proj-w8! sess (aqlayer-wv ly) ss-a 0))
-             (wo (compress-proj-w8! sess (aqlayer-wo ly) 0 0))
-             (wg (compress-proj-w8! sess (aqlayer-wgate ly) ss-m 0))
-             (wu (compress-proj-w8! sess (aqlayer-wup ly) ss-m 0))
-             (wd (compress-proj-w8! sess (aqlayer-wdown ly) 0 0)))
-        (rt/rt-free sess ss-a) (rt/rt-free sess invs-a)
-        (rt/rt-free sess ss-m) (rt/rt-free sess invs-m)
-        (w8a8-layers-loop! sess (cdr ls) d cs (fx+ idx 1)
-                           (cons (make-aqlayer n1 n2 wq wk wv wo wg wu wd) acc)))))
+    (if (null acc) (check-cal4! (length ls) ca cm ca cm) t)
+    (cond
+      ((and (pairp ls) (pairp ca) (pairp cm))
+       (let* ((ly (car ls)) (an-a (car ca)) (an-m (car cm))
+              (ss-a (l3/l3-alloc! sess "f32" d)) (invs-a (l3/l3-alloc! sess "f32" d))
+              (ss-m (l3/l3-alloc! sess "f32" d)) (invs-m (l3/l3-alloc! sess "f32" d))
+              (n1 (l3/l3-alloc! sess "bf16" d)) (n2 (l3/l3-alloc! sess "bf16" d))
+              (_s1 (must! "sm1" (w8/w8-smooth-fold-norm! sess (aqlayer-in-norm ly) an-a (aqproj-h0 (aqlayer-wq ly)) ss-a invs-a
+                                                         n1 (aqproj-n (aqlayer-wq ly)) d 0.5)))
+              (_s2 (must! "sm2" (w8/w8-smooth-fold-norm! sess (aqlayer-post-norm ly) an-m (aqproj-h0 (aqlayer-wgate ly)) ss-m invs-m
+                                                         n2 (aqproj-n (aqlayer-wgate ly)) d 0.5)))
+              (wq (compress-proj-w8! sess (aqlayer-wq ly) ss-a 0)) (wk (compress-proj-w8! sess (aqlayer-wk ly) ss-a 0))
+              (wv (compress-proj-w8! sess (aqlayer-wv ly) ss-a 0)) (wo (compress-proj-w8! sess (aqlayer-wo ly) 0 0))
+              (wg (compress-proj-w8! sess (aqlayer-wgate ly) ss-m 0)) (wu (compress-proj-w8! sess (aqlayer-wup ly) ss-m 0))
+              (wd (compress-proj-w8! sess (aqlayer-wdown ly) 0 0)))
+         (rt/rt-free sess ss-a) (rt/rt-free sess invs-a) (rt/rt-free sess ss-m) (rt/rt-free sess invs-m)
+         (w8a8-layers-loop! sess (cdr ls) d (cdr ca) (cdr cm)
+                            (cons (make-aqlayer n1 n2 wq wk wv wo wg wu wd) acc))))
+      ((and (null ls) (null ca) (null cm)) (reverse acc))
+      (t (error "aq cal mismatch"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Support-Masked Sparse-LoRA Recovery (50 Steps, KL Distillation + CE, 0 Overhead!)
@@ -1258,21 +1172,33 @@
         (upload-train-batches! sess (cdr seqs)
                                (cons (cons (upload-i32! sess sq) (upload-i32! sess (shift-targets sq))) acc)))))
 
-  ;; Runs forward across layers 0..nl-1 saving boundaries.
+  ;; Runs forward across rem layers saving boundaries in O(L), validating full lengths before issuing any RPC.
   (def- splora-fwd-all! ((sess rt/RtSession) (c l3/L3Config) (ls (list SpLoraLayer)) (bounds (list i64))
-                         (i i64) (nl i64) (sl i64) (cos-h i64) (sin-h i64) (buf (map str i64))) -> bool (!io !net !try)
-    (if (fx>= i nl) t
-      (progn
-        (splora-block-fwd! sess c (nth i ls) (nth i bounds) (nth (fx+ i 1) bounds) sl cos-h sin-h buf)
-        (splora-fwd-all! sess c ls bounds (fx+ i 1) nl sl cos-h sin-h buf))))
+                         (rem i64) (sl i64) (cos-h i64) (sin-h i64) (buf (map str i64))) -> bool (!io !net !try)
+    (if (and (fx= rem (l3/l3config-n-layers c))
+             (or (fx< rem 0) (not (fx= (length ls) rem)) (not (fx= (length bounds) (fx+ rem 1)))))
+      (error "splora bounds mismatch")
+      nil)
+    (cond
+      ((and (fx> rem 0) (pairp ls) (pairp bounds) (pairp (cdr bounds)))
+       (progn (splora-block-fwd! sess c (car ls) (car bounds) (cadr bounds) sl cos-h sin-h buf)
+              (splora-fwd-all! sess c (cdr ls) (cdr bounds) (fx- rem 1) sl cos-h sin-h buf)))
+      ((and (fx= rem 0) (null ls) (pairp bounds) (null (cdr bounds))) t)
+      (t (error "splora bounds mismatch"))))
 
-  ;; Runs backward across layers nl-1..0 using saved boundaries.
-  (def- splora-bwd-all! ((sess rt/RtSession) (c l3/L3Config) (ls (list SpLoraLayer)) (bounds (list i64))
-                         (i i64) (sl i64) (cos-h i64) (sin-h i64) (buf (map str i64))) -> bool (!io !net !try)
-    (if (fx< i 0) t
-      (progn
-        (splora-block-bwd! sess c (nth i ls) (nth i bounds) sl cos-h sin-h buf)
-        (splora-bwd-all! sess c ls bounds (fx- i 1) sl cos-h sin-h buf))))
+  ;; Runs backward across rem reversed layers in O(L), validating full lengths before issuing any RPC.
+  (def- splora-bwd-all! ((sess rt/RtSession) (c l3/L3Config) (ls-rev (list SpLoraLayer)) (bounds-rev (list i64))
+                         (rem i64) (sl i64) (cos-h i64) (sin-h i64) (buf (map str i64))) -> bool (!io !net !try)
+    (if (and (fx= rem (l3/l3config-n-layers c))
+             (or (fx< rem 0) (not (fx= (length ls-rev) rem)) (not (fx= (length bounds-rev) rem))))
+      (error "splora bounds mismatch")
+      nil)
+    (cond
+      ((and (fx> rem 0) (pairp ls-rev) (pairp bounds-rev))
+       (progn (splora-block-bwd! sess c (car ls-rev) (car bounds-rev) sl cos-h sin-h buf)
+              (splora-bwd-all! sess c (cdr ls-rev) (cdr bounds-rev) (fx- rem 1) sl cos-h sin-h buf)))
+      ((and (fx= rem 0) (null ls-rev) (null bounds-rev)) t)
+      (t (error "splora bounds mismatch"))))
 
   ;; Runs n-steps of support-masked Sparse-LoRA KL-distillation recovery, mutating sp-md in-place with zero overhead.
   (def aq-recover-sp24-lora! ((sess rt/RtSession) (bf16-md AqModel) (sp-md AqModel)
@@ -1283,19 +1209,21 @@
        (error "aq-recover-sp24-lora!: requires n-steps >= 0 and rank >= 1"))
       (t
        (let* ((sl (validate-rect-seqs "aq-recover-sp24-lora!" train-seqs 2))
-              (c (aqmodel-cfg sp-md)) (nl (l3/l3config-n-layers c)) (d (l3/l3config-dim c))
-              (v (l3/l3config-vocab c)) (nb (length train-seqs))
+              (_rnl (check-layer-count! "aq-recover-sp24-lora! ref" bf16-md))
+              (nl (check-layer-count! "aq-recover-sp24-lora!" sp-md))
+              (c (aqmodel-cfg sp-md)) (d (l3/l3config-dim c))
               (t0 (sys-time-ns))
               (teachers (precompute-teachers! sess bf16-md train-seqs nil))
               (batches (upload-train-batches! sess train-seqs nil))
               (rope (make-rope-tables! sess c (aqmodel-rs sp-md) sl))
               (bounds (alloc-bounds! sess (fx+ nl 1) (fx* sl d) nil))
+              (b-rev (reverse bounds))
               (bp (alloc-splora-buf! sess c sl rank)) (buf (car bp)) (bhs (cdr bp))
               (sly (init-splora-layers! sess (aqmodel-layers sp-md) rank 0 nil))
               (optim (must! "opt pack" (opt/optim-pack-list! sess "ADAM" (splora-optim-tuples sly nil) nil 0)))
               (ostate (must! "opt st" (opt/optim-state-new! sess 1.0 2.0 0.5 2000)))
-              (fl (splora-train-loop! sess sp-md sly optim ostate bounds buf (car rope) (cdr rope)
-                                      batches teachers 0 n-steps nb sl lr 0.0 0.0)))
+              (fl (splora-train-loop! sess sp-md sly (reverse sly) optim ostate bounds (cdr b-rev) (car b-rev)
+                                      buf rope batches batches teachers teachers 0 n-steps sl lr 0.0 0.0)))
          (splora-sync-all! sess sly)
          (must! "sync rec" (rt/rt-sync sess))
          (let ((dt-s (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0)))
@@ -1322,29 +1250,30 @@
           (f64* base-lr (f64+ 0.1 (f64* 0.9 cos-v)))))))
 
   ;; Executes the n-step Sparse-LoRA KL-distillation recovery loop.
-  (def- splora-train-loop! ((sess rt/RtSession) (md AqModel) (sly (list SpLoraLayer)) (optim any) (ostate i64)
-                            (bounds (list i64)) (buf (map str i64)) (cos-h i64) (sin-h i64)
-                            (batches (list (pair i64 i64))) (teachers (list i64))
-                            (step i64) (n-steps i64) (nb i64) (sl i64) (base-lr f64)
+  (def- splora-train-loop! ((sess rt/RtSession) (md AqModel) (sly (list SpLoraLayer)) (sly-rev (list SpLoraLayer))
+                            (optim any) (ostate i64) (bounds (list i64)) (b-in-rev (list i64)) (b-last i64)
+                            (buf (map str i64)) (rope (pair i64 i64))
+                            (batches (list (pair i64 i64))) (b-cur (list (pair i64 i64)))
+                            (teachers (list i64)) (t-cur (list i64))
+                            (step i64) (n-steps i64) (sl i64) (base-lr f64)
                             (first-loss f64) (last-loss f64)) -> (pair f64 f64) (!io !fs-ro !net !try)
     (if (fx>= step n-steps)
       (cons first-loss last-loss)
-      (let* ((c (aqmodel-cfg md)) (nl (l3/l3config-n-layers c)) (d (l3/l3config-dim c))
-             (v (l3/l3config-vocab c)) (bidx (fxmod step nb))
-             (bt (nth bidx batches)) (tea (nth bidx teachers))
+      (let* ((c (aqmodel-cfg md)) (nl (l3/l3config-n-layers c)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
+             (bt (car b-cur)) (tea (car t-cur)) (cos-h (car rope)) (sin-h (cdr rope))
              (cur-lr (cosine-lr step n-steps base-lr)))
         (splora-sync-all! sess sly)
         (must! "emb" (xf/xf-embed-fwd-v! sess (aqmodel-embed md) (car bt) nil (car bounds) sl d sl sl nil v 0))
-        (splora-fwd-all! sess c sly bounds 0 nl sl cos-h sin-h buf)
-        (must! "fn" (xf/xf-rmsnorm-fwd! sess (nth nl bounds) (aqmodel-final-norm md) (get buf "z1") (get buf "invf")
+        (splora-fwd-all! sess c sly bounds nl sl cos-h sin-h buf)
+        (must! "fn" (xf/xf-rmsnorm-fwd! sess b-last (aqmodel-final-norm md) (get buf "z1") (get buf "invf")
                                         sl d (l3/l3config-eps c)))
         (must! "lm" (lt/lt-gemm! sess (get buf "z1") (aqmodel-lm-head md) (get buf "logits") sl v d nil t))
         (must! "klb" (qs-kl-distill-bwd! sess (get buf "logits") tea (cdr bt) (get buf "dlogits")
                                          (get buf "loss") sl v 0.85 (fx- sl 1)))
         (must! "lmb" (lt/lt-gemm! sess (get buf "dlogits") (aqmodel-lm-head md) (get buf "d1") sl d v nil nil))
-        (must! "fnb" (xf/xf-rmsnorm-bwd! sess (get buf "d1") (nth nl bounds) (aqmodel-final-norm md)
+        (must! "fnb" (xf/xf-rmsnorm-bwd! sess (get buf "d1") b-last (aqmodel-final-norm md)
                                          (get buf "invf") nil (get buf "dx") nil nil sl d nil))
-        (splora-bwd-all! sess c sly bounds (fx- nl 1) sl cos-h sin-h buf)
+        (splora-bwd-all! sess c sly-rev b-in-rev nl sl cos-h sin-h buf)
         (must! "slr" (opt/optim-state-set! sess ostate "lr" cur-lr))
         (must! "gn" (opt/optim-grad-norm! sess optim ostate 1.0 0))
         (must! "adm" (opt/optim-adamw! sess optim ostate cur-lr 0.9 0.999 1e-8 0.0
@@ -1353,8 +1282,10 @@
         (let* ((lv (must! "dl loss" (rt/rt-download-f32 sess (get buf "loss"))))
                (mean-l (f64/ (sum-f32-vec lv 0 (fx- sl 1) 0.0) (f64 (fx- sl 1))))
                (fl (if (fx= step 0) mean-l first-loss)))
-          (splora-train-loop! sess md sly optim ostate bounds buf cos-h sin-h batches teachers
-                              (fx+ step 1) n-steps nb sl base-lr fl mean-l)))))
+          (splora-train-loop! sess md sly sly-rev optim ostate bounds b-in-rev b-last buf rope
+                              batches (if (null (cdr b-cur)) batches (cdr b-cur))
+                              teachers (if (null (cdr t-cur)) teachers (cdr t-cur))
+                              (fx+ step 1) n-steps sl base-lr fl mean-l)))))
 
   ;; Sums elements [i..n) of an f32-vec.
   (def- sum-f32-vec ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
@@ -1448,7 +1379,8 @@
   (def aq-bench-model! ((sess rt/RtSession) (md AqModel) (pre-s i64)) -> (list f64) (!io !net !try)
     (if (fx< pre-s 1)
       (error "aq-bench-model!: pre-s must be >= 1")
-      (let* ((c (aqmodel-cfg md)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
+      (let* ((_nl (check-layer-count! "aq-bench-model!" md))
+             (c (aqmodel-cfg md)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
              (max-m (if (fx> pre-s 64) pre-s 64))
              (rope (make-rope-tables! sess c (aqmodel-rs md) pre-s))
              (scp (alloc-fwd-scratch! sess c max-m)) (sc0 (car scp)) (hs0 (cdr scp))
@@ -1456,7 +1388,7 @@
              (sc (put sc0 "logits" log-h))
              (_z (must! "zh" (xf/xf-zero! sess (get sc "h") (fx* max-m d))))
              (ms-pre (time-graph-ms! sess 3 8
-                       (lambda () (emit-aq-layers! sess c (aqmodel-layers md) sc (car rope) (cdr rope) 1 pre-s nil 0))))
+                       (lambda () (emit-aq-layers! sess c (aqmodel-layers md) sc (car rope) (cdr rope) 1 pre-s nil nil nil nil nil))))
              (ms-b1 (time-graph-ms! sess 8 30 (lambda () (emit-decode-body! sess md sc 1))))
              (ms-b64 (time-graph-ms! sess 5 15 (lambda () (emit-decode-body! sess md sc 64)))))
         (rt/rt-free sess log-h)
@@ -1498,17 +1430,13 @@
   ;; Saves layer idx's tensors into an open safetensors writer.
   (def- save-layers! ((sess rt/RtSession) (wid i64) (ls (list AqLayer)) (d i64) (idx i64) (max-l i64))
     -> bool (!io !net !try)
-    (if (or (null ls) (and (fx> max-l 0) (fx>= idx max-l)))
-      t
+    (if (or (null ls) (and (fx> max-l 0) (fx>= idx max-l))) t
       (let ((ly (car ls)) (pfx (cat "layers." (str idx) ".")))
         (must! "sn1" (st/st-save-add! sess wid (cat pfx "in_norm") (list d) (aqlayer-in-norm ly)))
         (must! "sn2" (st/st-save-add! sess wid (cat pfx "post_norm") (list d) (aqlayer-post-norm ly)))
-        (save-proj! sess wid (cat pfx "q") (aqlayer-wq ly))
-        (save-proj! sess wid (cat pfx "k") (aqlayer-wk ly))
-        (save-proj! sess wid (cat pfx "v") (aqlayer-wv ly))
-        (save-proj! sess wid (cat pfx "o") (aqlayer-wo ly))
-        (save-proj! sess wid (cat pfx "gate") (aqlayer-wgate ly))
-        (save-proj! sess wid (cat pfx "up") (aqlayer-wup ly))
+        (save-proj! sess wid (cat pfx "q") (aqlayer-wq ly)) (save-proj! sess wid (cat pfx "k") (aqlayer-wk ly))
+        (save-proj! sess wid (cat pfx "v") (aqlayer-wv ly)) (save-proj! sess wid (cat pfx "o") (aqlayer-wo ly))
+        (save-proj! sess wid (cat pfx "gate") (aqlayer-wgate ly)) (save-proj! sess wid (cat pfx "up") (aqlayer-wup ly))
         (save-proj! sess wid (cat pfx "down") (aqlayer-wdown ly))
         (save-layers! sess wid (cdr ls) d (fx+ idx 1) max-l))))
 
