@@ -179,9 +179,9 @@
                      "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint"
                      "close_db_impl(NULL, handle, NULL)"
                      "ADM_JNI_LOSS_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
-                     "adm_jni_s_bytes_plan" "adm_jni_s_open_plan" "adm_jni_s_seal_plan" "adm_jni_s_slot_op"
+                     "adm_jni_s_bytes_plan" "adm_jni_s_open_pre" "adm_jni_s_seal_plan" "adm_jni_s_slot_op"
                      "ADM_JNI_DB_CLOSE_END" "ADM_JNI_UNPIN" "AdmJniPin")
-               (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars")))
+               (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "#pragma weak")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
                      ": AutoCloseable" "override fun close()" "internal fun fromContainerDir("
@@ -352,6 +352,7 @@
     "  int cancel_calls;\n"
     "  int wait_ckpt_cancel;\n"
     "};\n"
+    "static int g_last_require_writable = -1;\n"
     "static int g_last_mmap_override = -1;\n"
     "static int g_last_open_verify = -1;\n"
     "static int g_last_seg_format = -1;\n"
@@ -376,9 +377,6 @@
     "static int g_del_calls = 0;\n"
     "static uint8_t *g_so_resp = NULL;\n"
     "static size_t g_so_cap = 0;\n"
-    "#ifdef ADM_JNI_NO_SYNC_OPEN\n"
-    "static uint8_t *g_exec_resp = NULL; /* the response buffer handed to the last mock exec */\n"
-    "#endif\n"
     "static int g_so_mode = 0;\n"
     "static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;\n"
     "static pthread_cond_t g_sync_cv = PTHREAD_COND_INITIALIZER;\n"
@@ -479,7 +477,7 @@
     "  memcpy(((MockInts *)a)->data + st, buf, (size_t)ln * sizeof(jint));\n"
     "}\n"))
 
-;; Mock JNI driver part 2: mock SetLongArrayRegion, adm_core shell lifecycle, and open-variant stubs.
+;; Mock JNI driver part 2: mock SetLongArrayRegion, adm_core shell lifecycle, and the unsealed open stub.
 (def- jni-driver-core-open () -> str
   (cat
     "static void m_slreg(JNIEnv *e, jlongArray a, jsize st, jsize ln, const jlong *buf) {\n"
@@ -506,29 +504,9 @@
     "  (void)dm; (void)hb; if (!s || !n || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
     "  memcpy(r, \"ADMR\", 4); *rl = 4; return ADM_OK;\n"
     "}\n"
-    "int32_t adm_db_open(AdmShell *s, const char *n, int32_t rw, AdmDbHandle **oh, int32_t *ow, int32_t *od) {\n"
-    "  (void)rw; if (!s || !n || !oh || !ow || !od) return ADM_ERR_BAD_ARG;\n"
-    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle)); (*oh)->alive = 1;\n"
-    "  if (strcmp(n, \"loss_on_close\") == 0) (*oh)->fail_close_loss = 1;\n"
-    "  g_last_opened_dbh = *oh;\n"
-    "  *ow = 1; *od = 0; return ADM_OK;\n"
-    "}\n"
-    "int32_t adm_db_open_with_opts(AdmShell *s, const char *n, const AdmOpenOpts *o, AdmDbHandle **oh, int32_t *ow, int32_t *od) {\n"
-    "  if (!s || !n || !o || !oh || !ow || !od) return ADM_ERR_BAD_ARG;\n"
-    "  g_last_mmap_override = o->mmap_override;\n"
-    "  g_last_defs_len = o->open_defs_mv_len;\n"
-    "  memset(g_last_defs_buf, 0, sizeof(g_last_defs_buf));\n"
-    "  if (o->open_defs_mv && o->open_defs_mv_len > 0 && o->open_defs_mv_len <= sizeof(g_last_defs_buf)) {\n"
-    "    memcpy(g_last_defs_buf, o->open_defs_mv, o->open_defs_mv_len);\n"
-    "  }\n"
-    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle)); (*oh)->alive = 1;\n"
-    "  if (strcmp(n, \"wait_ckpt\") == 0) (*oh)->wait_ckpt_cancel = 1;\n"
-    "  (*oh)->mapped = (o->mmap_override == 2) ? 0u : ((o->mmap_override == 1 || s->mmap_on) ? 3u : 0u);\n"
-    "  g_last_opened_dbh = *oh;\n"
-    "  *ow = 1; *od = 0; return ADM_OK;\n"
-    "}\n"
     "int32_t adm_db_open_with_opts2(AdmShell *s, const char *n, const AdmOpenOptsV2 *o, AdmDbHandle **oh, int32_t *ow, int32_t *od) {\n"
     "  if (!s || !n || !o || !oh || !ow || !od || o->struct_size != sizeof(AdmOpenOptsV2) || o->abi_version != ADM_OPEN_OPTS_V2_VERSION) return ADM_ERR_BAD_ARG;\n"
+    "  g_last_require_writable = o->require_writable;\n"
     "  g_last_mmap_override = o->mmap_override;\n"
     "  g_last_open_verify = o->open_verify;\n"
     "  g_last_seg_format = o->seg_format_override;\n"
@@ -537,7 +515,10 @@
     "  if (o->open_defs_mv && o->open_defs_mv_len > 0 && o->open_defs_mv_len <= sizeof(g_last_defs_buf)) {\n"
     "    memcpy(g_last_defs_buf, o->open_defs_mv, o->open_defs_mv_len);\n"
     "  }\n"
-    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle)); (*oh)->alive = 1;\n"
+    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle));\n"
+    "  (*oh)->alive = 1;\n"
+    "  (*oh)->fail_close_loss = strcmp(n, \"loss_on_close\") == 0;\n"
+    "  (*oh)->wait_ckpt_cancel = strcmp(n, \"wait_ckpt\") == 0;\n"
     "  (*oh)->mapped = (o->mmap_override == 2) ? 0u : ((o->mmap_override == 1 || s->mmap_on) ? 3u : 0u);\n"
     "  g_last_opened_dbh = *oh;\n"
     "  *ow = 1; *od = 0; return ADM_OK;\n"
@@ -563,9 +544,6 @@
     "int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
     "  if (!h || !q || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
     "  if (q[0] == 'L' && h->cb) { h->cb(h->cb_ctx, 10ULL, 12ULL); return ADM_ERR_DURABILITY_LOST; }\n"
-    "#ifdef ADM_JNI_NO_SYNC_OPEN\n"
-    "  g_exec_resp = r;\n"
-    "#endif\n"
     "  memcpy(r, q, ql); *rl = ql; return ADM_OK;\n"
     "}\n"
     "int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, int32_t ef, uint8_t *r, size_t rc, size_t *rl) {\n"
@@ -590,7 +568,8 @@
     "  memcpy(r, \"SYNC\", 4); *rl = 4; return ADM_OK;\n"
     "}\n"
     "/* Pluggable sync-open: fills the whole response buffer with 0x5A plaintext, then (mode 0) reports 8 bytes,\n"
-    "   (mode 1) fails, or (mode 2) reports a length past the buffer capacity; absent under ADM_JNI_NO_SYNC_OPEN. */\n"
+    "   (mode 1) fails, or (mode 2) reports a length past the buffer capacity; ADM_JNI_NO_SYNC_OPEN drops it for the\n"
+    "   missing-core link check. */\n"
     "#ifndef ADM_JNI_NO_SYNC_OPEN\n"
     "int32_t adm_db_sync_open(AdmDbHandle *h, int32_t d, const uint8_t *q, size_t ql, uint8_t *r, size_t rc,\n"
     "                         size_t *rl) {\n"
@@ -732,6 +711,9 @@
     "  m_del(&env, cr);\n"
     "  jlong dbh = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"loss_on_close\", JNI_TRUE, &fl);\n"
     "  if (dbh <= 0 || fl_arr[0] != ADM_OK || fl_arr[1] != 1 || fl_arr[2] != 0) return 6;\n"
+    "  /* A plain open is an all-default AdmOpenOptsV2 with the writable flag and no search defs. */\n"
+    "  if (g_last_require_writable != 1 || g_last_mmap_override != 0 || g_last_open_verify != 0) return 6;\n"
+    "  if (g_last_seg_format != 0 || g_last_defs_len != 0) return 6;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_ERR_LOCKED) return 7;\n"
     "  MockBytes *er = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &req, &st);\n"
     "  if (!er || st_arr[0] != ADM_OK || er->len != 4 || memcmp(er->data, \"ADMQ\", 4) != 0) return 8;\n"
@@ -807,6 +789,7 @@
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 9, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 41;\n"
     "  jlong db_opt = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, &defs, &fl);\n"
     "  if (db_opt <= 0 || fl_arr[0] != ADM_OK || g_last_mmap_override != 1 || g_last_defs_len != 90 || memcmp(g_last_defs_buf, golden_defs, 90) != 0) return 42;\n"
+    "  if (g_last_open_verify != 0 || g_last_seg_format != 0 || g_last_require_writable != 1) return 42;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount(&env, NULL, db_opt) != 3) return 43;\n"
     "  g_total_cancel_calls = 0;\n"
     "  ThreadArg cta = { &env, db_opt, 0 }; pthread_t cth;\n"
@@ -862,8 +845,10 @@
     "  /* V2 open options & runtime setSegFormat JNI forwarding checks (Opus M5, Sol #14). */\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, 9, 2, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 62;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, 2, 3, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 63;\n"
-    "  jlong db_v2 = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, 2, 2, &defs, &fl);\n"
-    "  if (db_v2 <= 0 || fl_arr[0] != ADM_OK || g_last_open_verify != 2 || g_last_seg_format != 2 || g_last_mmap_override != 1 || g_last_defs_len != 90) return 64;\n"
+    "  jlong db_v2 = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\",\n"
+    "                                                                          JNI_TRUE, 1, 1, 2, &defs, &fl);\n"
+    "  if (db_v2 <= 0 || fl_arr[0] != ADM_OK || g_last_open_verify != 1 || g_last_seg_format != 2) return 64;\n"
+    "  if (g_last_mmap_override != 1 || g_last_defs_len != 90) return 64;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 0) != ADM_ERR_BAD_ARG) return 65;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 1) != ADM_OK || g_last_set_seg_fmt != 1) return 66;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 2) != ADM_OK || g_last_set_seg_fmt != 2) return 67;\n"
@@ -943,31 +928,99 @@
     "  return 0;\n"
     "}\n"))
 
-;; Mock JNI driver part 9: sealed-create key routing with distinct key bytes and (plain or copy-then-throw)
-;; GetByteArrayRegion failure cleanup, plus the Wave 12N scalar entrypoints (pending exceptions, short/NULL outs,
-;; write-back failures).
-(def- jni-driver-scalar-sealed () -> str
+;; Mock JNI driver part 9a: mock sealed core (every AdmSealKeyConfig, sync-seal, sync-pass, and sync-step argument is
+;; recorded) plus the manifest-generation stub.
+(def- jni-driver-core-sealed () -> str
   (cat
     "#define JN(name) Java_com_alien_dbmobile_AlienDBNative_##name\n"
-    "static int g_seal_calls = 0;\n"
+    "static int g_seal_calls = 0, g_open_sealed_calls = 0;\n"
     "static uint8_t g_seal_keys[96];\n"
     "static size_t g_seal_sync_len = 99;\n"
-    "int32_t adm_db_create_sealed(AdmShell *s, const char *n, int32_t dm, uint64_t hb, const AdmSealKeyConfig *k,\n"
-    "                             const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
-    "  (void)dm;\n"
-    "  (void)hb;\n"
-    "  if (!s || !n || !k || !q || ql == 0 || !r || rc < 4 || !rl || k->db_id_len != 32) return ADM_ERR_BAD_ARG;\n"
-    "  if (k->dek_atrest_len != 32 || (k->dek_sync == NULL) != (k->dek_sync_len == 0)) return ADM_ERR_BAD_ARG;\n"
-    "  g_seal_calls++;\n"
+    "static uint64_t g_seal_group = 0, g_seal_min_gen = 0;\n"
+    "static int32_t g_sync_i32 = -1;\n"
+    "static int64_t g_sync_x = -1, g_sync_y = -1;\n"
+    "static char g_sync_peer[16];\n"
+    "/* Record the 32-byte keys and ids of a well-formed config; false for a bad one. */\n"
+    "static bool seal_capture(const AdmSealKeyConfig *k) {\n"
+    "  if (!k || k->db_id_len != 32 || k->dek_atrest_len != 32) return false;\n"
+    "  if ((k->dek_sync == NULL) != (k->dek_sync_len == 0)) return false;\n"
     "  memcpy(g_seal_keys, k->db_id, 32);\n"
     "  memcpy(g_seal_keys + 32, k->dek_atrest, 32);\n"
     "  memset(g_seal_keys + 64, 0, 32);\n"
     "  if (k->dek_sync != NULL) memcpy(g_seal_keys + 64, k->dek_sync, 32);\n"
     "  g_seal_sync_len = k->dek_sync_len;\n"
+    "  g_seal_group = k->group_id;\n"
+    "  g_seal_min_gen = k->min_generation;\n"
+    "  return true;\n"
+    "}\n"
+    "int32_t adm_db_create_sealed(AdmShell *s, const char *n, int32_t dm, uint64_t hb, const AdmSealKeyConfig *k,\n"
+    "                             const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  (void)dm;\n"
+    "  (void)hb;\n"
+    "  if (!s || !n || !q || ql == 0 || !r || rc < 4 || !rl || !seal_capture(k)) return ADM_ERR_BAD_ARG;\n"
+    "  g_seal_calls++;\n"
     "  memcpy(r, \"SEAL\", 4);\n"
     "  *rl = 4;\n"
     "  return ADM_OK;\n"
     "}\n"
+    "/* A DB named \"sealed\" has no sealing engine (UNSUPPORTED_PROFILE); any other name opens. */\n"
+    "int32_t adm_db_open_sealed(AdmShell *s, const char *n, int32_t rw, const AdmSealKeyConfig *k, AdmDbHandle **oh,\n"
+    "                           int32_t *ow, int32_t *od) {\n"
+    "  if (!s || !n || !oh || !ow || !od || !seal_capture(k)) return ADM_ERR_BAD_ARG;\n"
+    "  g_open_sealed_calls++;\n"
+    "  g_last_require_writable = rw;\n"
+    "  if (strcmp(n, \"sealed\") == 0) return ADM_ERR_UNSUPPORTED_PROFILE;\n"
+    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle));\n"
+    "  (*oh)->alive = 1;\n"
+    "  g_last_opened_dbh = *oh;\n"
+    "  *ow = rw;\n"
+    "  *od = 1;\n"
+    "  return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_manifest_generation(AdmDbHandle *h, uint64_t *g) {\n"
+    "  if (!h || !g) return ADM_ERR_BAD_ARG;\n"
+    "  *g = 41;\n"
+    "  return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t d, const uint8_t *q, size_t ql, uint8_t *r, size_t rc,\n"
+    "                         size_t *rl) {\n"
+    "  if (!h || !q || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  g_sync_i32 = d;\n"
+    "  memcpy(r, q, ql);\n"
+    "  *rl = ql;\n"
+    "  return ADM_OK;\n"
+    "}\n"
+    "static int32_t sync_capture(int32_t role, const char *peer, int64_t x, int64_t y, int32_t *kind,\n"
+    "                            int32_t *skew) {\n"
+    "  g_sync_i32 = role;\n"
+    "  snprintf(g_sync_peer, sizeof(g_sync_peer), \"%s\", peer);\n"
+    "  g_sync_x = x;\n"
+    "  g_sync_y = y;\n"
+    "  *kind = 2;\n"
+    "  *skew = 5;\n"
+    "  return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer, int64_t pass, int64_t rts, uint8_t *r,\n"
+    "                                size_t rc, size_t *rl, int32_t *kind, int32_t *skew) {\n"
+    "  if (!h || !peer || !r || rc < 4 || !rl || !kind || !skew) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, \"PASS\", 4);\n"
+    "  *rl = 4;\n"
+    "  return sync_capture(-7, peer, pass, rts, kind, skew);\n"
+    "}\n"
+    "int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int32_t role, const char *peer, const uint8_t *q, size_t ql,\n"
+    "                                int64_t pt, int64_t rows, uint8_t *r, size_t rc, size_t *rl, int32_t *kind,\n"
+    "                                int32_t *skew) {\n"
+    "  if (!h || !peer || !q || ql == 0 || !r || rc < ql || !rl || !kind || !skew) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, q, ql);\n"
+    "  *rl = ql;\n"
+    "  return sync_capture(role, peer, pt, rows, kind, skew);\n"
+    "}\n"))
+
+;; Mock JNI driver part 9: sealed-create key routing with distinct key bytes and (plain or copy-then-throw)
+;; GetByteArrayRegion failure cleanup, plus the Wave 12N scalar entrypoints (pending exceptions, short/NULL outs,
+;; write-back failures).
+(def- jni-driver-scalar-sealed () -> str
+  (cat
     "extern jbyteArray JN(nativeDbCreateSealed)(JNIEnv *, jclass, jlong, jstring, jint, jlong, jbyteArray,\n"
     "                                           jbyteArray, jlong, jbyteArray, jbyteArray, jintArray);\n"
     "extern jint JN(nativeDbManifestGeneration)(JNIEnv *, jclass, jlong, jlongArray);\n"
@@ -1079,7 +1132,46 @@
     "    if (oh != 0 || !wiped || g_inject_gbreg_exc != 0) return cp ? 101 : 98;\n"
     "    if (fl_arr[0] != (nth == 0 ? ADM_ERR_UNSUPPORTED_PROFILE : -99)) return 98;\n"
     "  }\n"
-    "  return 0;\n"
+    "  /* A successful read-only sealed open routes every key, id, and flag, then wipes the key buffers. */\n"
+    "  if (g_open_sealed_calls != 2) return 125;\n"
+    "  key_probe();\n"
+    "  nm = (jstring)\"sealed_ok\";\n"
+    "  jlong oh = JN(nativeDbOpenSealed)(&env, NULL, s2, nm, JNI_FALSE, &bd, &ba, 7, &bs, 9, &fl);\n"
+    "  if (oh <= 0 || !key_zeroed(3, 1) || !keys_are(0x11, 0x22, 0x33) || g_open_sealed_calls != 3) return 125;\n"
+    "  if (g_seal_group != 7 || g_seal_min_gen != 9 || g_seal_sync_len != 32) return 125;\n"
+    "  if (g_last_require_writable != 0) return 125;\n"
+    "  if (fl_arr[0] != ADM_OK || fl_arr[1] != 0 || fl_arr[2] != 1) return 125;\n"
+    "  return JN(nativeDbClose)(&env, NULL, oh) == ADM_OK ? 0 : 125;\n"
+    "}\n"))
+
+;; Mock JNI driver part 9b2: sealed sync ops hand every argument to the core and { status, kind, skew } back to Java.
+(def- jni-driver-sync-sealed () -> str
+  (cat
+    "extern jbyteArray JN(nativeDbSyncSeal)(JNIEnv *, jclass, jlong, jint, jbyteArray, jintArray);\n"
+    "extern jbyteArray JN(nativeDbSyncPassSealed)(JNIEnv *, jclass, jlong, jstring, jlong, jlong, jintArray);\n"
+    "extern jbyteArray JN(nativeDbSyncStepSealed)(JNIEnv *, jclass, jlong, jint, jstring, jbyteArray, jlong, jlong,\n"
+    "                                             jintArray);\n"
+    "/* 1 iff r holds the 4 bytes `want`, the core saw role/peer/x/y, and the meta array reads { OK, 2, 5 }. */\n"
+    "static int sync_meta_ok(jbyteArray r, const char *want, int role, const char *peer, int64_t x, int64_t y) {\n"
+    "  MockBytes *b = (MockBytes *)r;\n"
+    "  int ok = b && b->len == 4 && memcmp(b->data, want, 4) == 0;\n"
+    "  ok = ok && g_sync_i32 == role && g_sync_x == x && g_sync_y == y && strcmp(g_sync_peer, peer) == 0;\n"
+    "  ok = ok && fl_arr[0] == ADM_OK && fl_arr[1] == 2 && fl_arr[2] == 5;\n"
+    "  m_del(&env, r);\n"
+    "  return ok;\n"
+    "}\n"
+    "static int drv_sync_sealed(jlong s2) {\n"
+    "  jlong db = JN(nativeDbOpen)(&env, NULL, s2, (jstring)\"notes\", JNI_TRUE, &fl);\n"
+    "  if (db <= 0) return 126;\n"
+    "  MockBytes *sr = (MockBytes *)JN(nativeDbSyncSeal)(&env, NULL, db, 2, &req, &st);\n"
+    "  if (!sr || st_arr[0] != ADM_OK || sr->len != 4 || memcmp(sr->data, \"ADMQ\", 4) != 0) return 126;\n"
+    "  if (g_sync_i32 != 2) return 126;\n"
+    "  m_del(&env, sr);\n"
+    "  jbyteArray r = JN(nativeDbSyncPassSealed)(&env, NULL, db, (jstring)\"peer-a\", 11, 12, &fl);\n"
+    "  if (!sync_meta_ok(r, \"PASS\", -7, \"peer-a\", 11, 12)) return 126;\n"
+    "  r = JN(nativeDbSyncStepSealed)(&env, NULL, db, 1, (jstring)\"peer-b\", &req, 13, 14, &fl);\n"
+    "  if (!sync_meta_ok(r, \"ADMQ\", 1, \"peer-b\", 13, 14)) return 126;\n"
+    "  return JN(nativeDbClose)(&env, NULL, db) == ADM_OK ? 0 : 126;\n"
     "}\n"))
 
 ;; Mock JNI driver part 9c: Linux-only (-DADM_JNI_WRAP plus -Wl,--wrap) malloc fault hook and the wrapped
@@ -1088,18 +1180,15 @@
 (def- jni-driver-wrap () -> str
   (cat
     "#ifdef ADM_JNI_WRAP\n"
-    "extern jbyteArray JN(nativeDbSyncSeal)(JNIEnv *, jclass, jlong, jint, jbyteArray, jintArray);\n"
-    "extern jbyteArray JN(nativeDbSyncPassSealed)(JNIEnv *, jclass, jlong, jstring, jlong, jlong, jintArray);\n"
-    "extern jbyteArray JN(nativeDbSyncStepSealed)(JNIEnv *, jclass, jlong, jint, jstring, jbyteArray, jlong, jlong,\n"
-    "                                             jintArray);\n"
     "void *__real_malloc(size_t n);\n"
     "void *__wrap_malloc(size_t n);\n"
     "int64_t __real_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
     "int64_t __wrap_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
-    "/* While armed, every 4 MiB malloc (a response buffer) fails; g_ops counts slot ops by code (5 shell pin, 6 DB\n"
-    "   pin, 7 unpin), g_unpins counts unpins as no-op / live shell / live DB, and g_live_pins is the pin balance (a\n"
-    "   successful publish consumes its shell pin); all run under the adm_jni.c mutex. */\n"
-    "static int g_oom_armed = 0, g_oom_hits = 0, g_ops[32], g_unpins[3];\n"
+    "/* While armed, every 4 MiB malloc (a response buffer) fails, else g_resp_mallocs counts it; g_ops counts slot\n"
+    "   ops by code (5 shell pin, 6 DB pin, 7 unpin), g_unpins counts unpins as no-op / live shell / live DB, and\n"
+    "   g_live_pins is the pin balance (a successful publish consumes its shell pin); all run under the adm_jni.c\n"
+    "   mutex. */\n"
+    "static int g_oom_armed = 0, g_oom_hits = 0, g_resp_mallocs = 0, g_ops[32], g_unpins[3];\n"
     "static long g_live_pins = 0;\n"
     "/* Mirror of adm_jni.c's 32-byte AdmJniPin (handle, shell/dbh, resp, is_shell): an unpin's words are copied out\n"
     "   by memcpy, so the counters never read the pin through an incompatible lvalue type or index past a member. */\n"
@@ -1115,6 +1204,7 @@
     "    g_oom_hits++;\n"
     "    return NULL;\n"
     "  }\n"
+    "  if (n == 4194304u) g_resp_mallocs++;\n"
     "  return __real_malloc(n);\n"
     "}\n"
     "int64_t __wrap_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io) {\n"
@@ -1138,6 +1228,7 @@
     "  memset(g_ops, 0, sizeof(g_ops));\n"
     "  memset(g_unpins, 0, sizeof(g_unpins));\n"
     "  g_oom_hits = 0;\n"
+    "  g_resp_mallocs = 0;\n"
     "  g_gbreg_calls = 0;\n"
     "  st_arr[0] = 77;\n"
     "  fl_arr[0] = 77;\n"
@@ -1187,11 +1278,11 @@
     "    jbyteArray r = oom_db_call(k, db);\n"
     "    if (!oom_ok(r, k < 6 ? st_arr[0] : fl_arr[0], 1, 0)) return 104 + k;\n"
     "    MockBytes *er = (MockBytes *)JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-    "    int bad = !er || st_arr[0] != ADM_OK || g_ops[2] != 1;\n"
+    "    int bad = !er || st_arr[0] != ADM_OK || g_resp_mallocs != 1;\n"
     "    m_del(&env, er);\n"
-    "    /* The attached buffer is reused: a second exec attaches nothing. */\n"
+    "    /* The unpin handed the buffer to the slot: a second exec allocates nothing. */\n"
     "    er = (MockBytes *)JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-    "    bad = bad || !er || st_arr[0] != ADM_OK || g_ops[2] != 1;\n"
+    "    bad = bad || !er || st_arr[0] != ADM_OK || g_resp_mallocs != 1;\n"
     "    m_del(&env, er);\n"
     "    if (bad || JN(nativeDbClose)(&env, NULL, db) != ADM_OK) return 112 + k;\n"
     "  }\n"
@@ -1237,8 +1328,8 @@
     "  g_exc_pending = 0;\n"
     "  if (bad || one[0] != -5) return 91;\n"
     "  if (JN(nativeDbManifestGeneration)(&env, NULL, db, &l0) != ADM_ERR_BAD_ARG) return 92;\n"
-    "  if (JN(nativeDbManifestGeneration)(&env, NULL, db, &l1) != ADM_ERR_UNSUPPORTED_PROFILE) return 92;\n"
     "  if (one[0] != -5) return 92;\n"
+    "  if (JN(nativeDbManifestGeneration)(&env, NULL, db, &l1) != ADM_OK || one[0] != 41) return 92;\n"
     "  if (JN(nativeSetSegFormat)(&env, NULL, db, 3) != ADM_ERR_BAD_ARG) return 93;\n"
     "  if (JN(nativeDbFlush)(&env, NULL, db, &l1) != ADM_OK || one[0] != 7) return 93;\n"
     "  g_inject_slreg_exc = 1;\n"
@@ -1264,6 +1355,7 @@
     "  if (s2 <= 0) return 81;\n"
     "  int rc = drv_seal_routing(s2);\n"
     "  if (rc == 0) rc = drv_seal_probe(s2);\n"
+    "  if (rc == 0) rc = drv_sync_sealed(s2);\n"
     "  if (rc == 0) rc = drv_scalar_shell(s2);\n"
     "  if (rc == 0) rc = drv_scalar_db(s2);\n"
     "  if (rc == 0 && JN(nativeShellDestroy)(&env, NULL, s2) != ADM_OK) rc = 97;\n"
@@ -1322,32 +1414,6 @@
     "  return JN(nativeShellDestroy)(&env, NULL, s5) == ADM_OK ? 0 : 123;\n"
     "}\n"))
 
-;; Mock JNI driver part 10b (ADM_JNI_NO_SYNC_OPEN build only): with the weak adm_db_sync_open core absent, sync-open
-;; reports ADM_ERR_UNSUPPORTED_PROFILE and never scrubs the slot's 4 MiB response buffer.
-(def- jni-driver-no-sync-open () -> str
-  (cat
-    "#ifdef ADM_JNI_NO_SYNC_OPEN\n"
-    "static int drv_no_sync_open(void) {\n"
-    "  jlong s4 = JN(nativeShellCreate)(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\",\n"
-    "                                   (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-    "  if (s4 <= 0) return 123;\n"
-    "  jlong db = JN(nativeDbOpen)(&env, NULL, s4, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-    "  if (db <= 0) return 123;\n"
-    "  MockBytes *er = (MockBytes *)JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-    "  int bad = !er || st_arr[0] != ADM_OK || g_exec_resp == NULL;\n"
-    "  m_del(&env, er);\n"
-    "  if (bad) return 124;\n"
-    "  g_exec_resp[4194303] = 0xA5;\n"
-    "  st_arr[0] = 77;\n"
-    "  if (JN(nativeDbSyncOpen)(&env, NULL, db, 1, &req, &st) != NULL) return 125;\n"
-    "  if (st_arr[0] != ADM_ERR_UNSUPPORTED_PROFILE || g_exec_resp[4194303] != 0xA5) return 125;\n"
-    "  if (JN(nativeDbClose)(&env, NULL, db) != ADM_OK) return 126;\n"
-    "  if (JN(nativeShellDestroy)(&env, NULL, s4) != ADM_OK) return 126;\n"
-    "  printf(\"[PASS] adm_jni absent weak adm_db_sync_open: UNSUPPORTED_PROFILE, response buffer not wiped\\n\");\n"
-    "  return 0;\n"
-    "}\n"
-    "#endif\n"))
-
 ;; Mock JNI driver part 11: shell teardown, bridge store-id and live-hint validation, and the ordered step runner.
 (def- jni-driver-bridge-main () -> str
   (cat
@@ -1367,12 +1433,8 @@
     "}\n"
     "int main(void) {\n"
     "  int (*const steps[])(void) = {\n"
-    "#ifdef ADM_JNI_NO_SYNC_OPEN\n"
-    "    drv_no_sync_open\n"
-    "#else\n"
     "    drv_basic, drv_slots, drv_flags, drv_sync_open, drv_bridge, drv_scalar_sealed, drv_oom,\n"
     "    drv_loss_handle\n"
-    "#endif\n"
     "  };\n"
     "  for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {\n"
     "    int rc = steps[i]();\n"
@@ -1385,18 +1447,22 @@
     "  }\n"
     "  /* JNI exception hygiene: no rejected mock call ran while an exception was pending. */\n"
     "  if (g_pending_calls != 0) _exit(99);\n"
-    "#ifndef ADM_JNI_NO_SYNC_OPEN\n"
     "  printf(\"[PASS] adm_jni strict C11 compile and live mock-JNI harness\\n\");\n"
-    "#endif\n"
     "  return 0;\n"
     "}\n"))
 
 ;; Full mock-JNI C11 driver source, assembled from its bounded parts in file order.
 (def- jni-driver-src () -> str
   (cat (jni-driver-mock-env) (jni-driver-core-open) (jni-driver-core-ops) (jni-driver-externs) (jni-driver-basic)
-       (jni-driver-slots) (jni-driver-flags) (jni-driver-sync-open) (jni-driver-scalar-sealed)
-       (jni-driver-seal-probe) (jni-driver-wrap) (jni-driver-oom) (jni-driver-scalar-db) (jni-driver-loss-handle)
-       (jni-driver-no-sync-open) (jni-driver-bridge-main)))
+       (jni-driver-slots) (jni-driver-flags) (jni-driver-sync-open) (jni-driver-core-sealed)
+       (jni-driver-scalar-sealed) (jni-driver-seal-probe) (jni-driver-sync-sealed) (jni-driver-wrap)
+       (jni-driver-oom) (jni-driver-scalar-db) (jni-driver-loss-handle) (jni-driver-bridge-main)))
+
+;; C compiler for the adm_jni mock-JNI pass: $ALIEN_ML_SAN_CC when it names an executable (it carries the sanitizer
+;; runtime that a host's system compiler may lack), else the system clang or cc.
+(def- jni-cc () -> (? str) (!fs-ro !exec)
+  (let ((pin (sh/getenv "ALIEN_ML_SAN_CC")))
+    (if (sh/exec-p pin) pin (or (sh/sys-which "clang") (sh/sys-which "cc")))))
 
 ;; ASan + UBSan flags for adm_jni.o and the mock-JNI driver (an out-of-bounds response-buffer wipe aborts at once),
 ;; or nil plus a [SKIP] line when the host compiler cannot link or run a sanitized probe.
@@ -1422,33 +1488,28 @@
       (print "[SKIP] packaged_consumer_smoke adm_jni 4 MiB OOM fault injection: -Wl,--wrap needs a Linux linker")
       nil)))
 
-;; Relink the mock-JNI driver without the mock adm_db_sync_open (Linux resolves the weak reference to NULL) and run
-;; only its part 10b step; [SKIP] elsewhere.
-(def- check-jni-no-sync-open ((cc str) (cflags (list str)) (objs (list str)) (wd str) (os-name str)) -> i64
-  (!io !exec)
-  (if (not (equal os-name "Linux"))
-    (progn (print "[SKIP] packaged_consumer_smoke adm_jni absent weak sync-open: needs a Linux linker") 0)
-    (let* ((bin (sh/path-join wd "jni_driver_nso"))
-           (c (sh/exec-cmd (append (list cc "-DADM_JNI_NO_SYNC_OPEN") cflags (list "-Wno-unused") objs
-                                   (list "-pthread" "-o" bin))
-                           ""))
-           (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c)))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni absent weak"))
-        (progn (print (s/rstrip-nl (at r 1))) 0)
-        (progn (print-err (cat "[FAIL] adm_jni absent weak sync-open rc=" (str (at r 0)) " " (at r 2))) 1)))))
+;; adm_jni.c references the C core strongly: linking the mock-JNI driver without its mock adm_db_sync_open must fail on
+;; exactly that symbol instead of yielding a library whose sync-open reports an unsupported profile at run time.
+(def- check-jni-missing-core ((cc str) (cflags (list str)) (objs (list str)) (wd str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list cc "-DADM_JNI_NO_SYNC_OPEN") cflags (list "-Wno-unused") objs
+                                (list "-pthread" "-o" (sh/path-join wd "jni_driver_nso")))
+                        "")))
+    (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "adm_db_sync_open"))
+      (progn (print "[PASS] adm_jni without adm_db_sync_open: refused at link time") 0)
+      (progn (print-err (cat "[FAIL] adm_jni without adm_db_sync_open: link rc=" (str (at r 0)) " " (at r 2))) 1))))
 
-;; Wave 12X/13G/13M adm_jni.c host mutants (find replace expected-exit): dropped unpins on the scalar, byte-op, and
-;; failed-open paths, swapped pin kinds, a misattached or re-attached DB response buffer, a wrong close-loss flag, a
+;; Wave 12X/13G/13M/13O adm_jni.c host mutants (find replace expected-exit): dropped unpins on the scalar, byte-op, and
+;; failed-open paths, swapped pin kinds, an unchecked or re-allocated DB response buffer, a wrong close-loss flag, a
 ;; skipped close end, a lost or ignored owner id, callbacks registered with the wrong handle or a swapped range, a wrong
 ;; publish shell, a skipped rollback or unpublished-DB close, a swallowed poll write failure, crossed seal keys, a
-;; write-failure result map, a jstring checked in the wrong mode or accepted on a 0 (invalid) verdict, and an inverted
-;; scalar name-copy flag; each must exit the wrapped driver exactly.
+;; write-failure result map, a jstring checked in the wrong mode or accepted on a 0 (invalid) verdict, an inverted
+;; scalar name-copy flag, dropped or swapped open options and search defs, swapped sealed-sync arguments or outputs, an
+;; over-eager plaintext wipe, and scalar core calls that never run; each must exit the wrapped driver exactly.
 (def- jni-host-mutants () -> (list (vec str))
   (list (vec "        unpin(&pin);\n    }\n    int64_t width" "    }\n    int64_t width" "35")
         (vec "    if (pin.is_shell != 0) free(pin.resp);\n    unpin(&pin);\n"
              "    if (pin.is_shell != 0) free(pin.resp);\n" "33")
-        (vec "if (p->is_shell == 0) (void)locked_op(ADM_JNI_DB_SET_RESP"
-             "if (p->is_shell != 0) (void)locked_op(ADM_JNI_DB_SET_RESP" "112")
+        (vec "return p->resp != NULL ? ADM_OK : ADM_ERR_CAPACITY_EXCEEDED;" "return ADM_OK;" "104")
         (vec "if (err != ADM_OK || !want_resp || p->resp != NULL) return err;"
              "if (err != ADM_OK || !want_resp) return err;" "112")
         (vec "{ (jlong)lost, (jlong)loss[0]" "{ (jlong)(lost | 1), (jlong)loss[0]" "68")
@@ -1477,7 +1538,25 @@
         (vec "(int64_t)utf_len, mode) > 0 ? ADM_OK" "(int64_t)utf_len, mode | ADM_JNI_STR_NAME) > 0 ? ADM_OK" "31")
         (vec "(int64_t)utf_len, mode) > 0 ? ADM_OK" "(int64_t)utf_len, mode) >= 0 ? ADM_OK" "31")
         (vec "if (rc == ADM_OK && io[2] != 0) rc = copy_jstring_utf8"
-             "if (rc == ADM_OK && io[2] == 0) rc = copy_jstring_utf8" "2")))
+             "if (rc == ADM_OK && io[2] == 0) rc = copy_jstring_utf8" "2")
+        (vec "    opts.open_defs_mv = defs_buf;\n" "" "42")
+        (vec "    opts.open_defs_mv_len = defs_n;\n" "" "42")
+        (vec "sizeof(opts), mode, out_len, require_writable," "sizeof(opts), mode, out_len, require_writable | 1,"
+             "125")
+        (vec "sizeof(opts), mode, out_len, require_writable," "sizeof(opts), mode, out_len, require_writable & 0,"
+             "6")
+        (vec "ADM_JNI_OPEN_PLAIN, 0, 0, 0," "ADM_JNI_OPEN_OPTS, 0, 0, 0," "69")
+        (vec "ADM_JNI_OPEN_OPTS, mmap_override, open_verify,\n                          seg_format,"
+             "ADM_JNI_OPEN_OPTS, mmap_override, seg_format,\n                          open_verify," "64")
+        (vec "name_buf, opts.require_writable, &keys.cfg" "name_buf, opts.mmap_override + 1, &keys.cfg" "125")
+        (vec "(int64_t)x, (int64_t)y, pin.resp, cap, &resp_len, &aux,"
+             "(int64_t)y, (int64_t)x, pin.resp, cap, &resp_len, &aux," "126")
+        (vec "                                         cap, &resp_len, &aux, &skew);"
+             "                                         cap, &resp_len, &skew, &aux);" "126")
+        (vec "PLAN_WIPE_RESP) != 0 && st == ADM_OK) adm_seal" "PLAN_WIPE_RESP) != 0) adm_seal" "102")
+        (vec "            return adm_db_manifest_generation(p->dbh, v);" "            return ADM_OK;" "92")
+        (vec "            *v = adm_db_mapped_segment_count(p->dbh);\n" "" "43")
+        (vec "    if (dp != 0) adm_db_request" "    if (dp == 0) adm_db_request" "45")))
 
 ;; Relink the Linux wrapped mock-JNI driver against each adm_jni.c host mutant and require its exact exit code (never
 ;; a signal, which `timeout` reports as >= 128, or a 124 timeout); returns 0 when every mutant dies exactly, else 1.
@@ -1517,7 +1596,7 @@
 ;; Compile adm_jni.c under -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic (plus ASan/UBSan when available) and
 ;; execute the mock-JNI driver.
 (def- check-jni-c11 ((root str) (wd str) (has-core bool)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
+  (let ((cc (jni-cc)))
     (if (null cc)
       (progn (print "[SKIP] packaged_consumer_smoke adm_jni: cc/clang not found") 0)
       (let* ((inc (sh/path-join wd "inc"))
@@ -1575,11 +1654,11 @@
                           (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_jni"))
                             (progn
                               (print (s/rstrip-nl (at rr 1)))
-                              (fx+ (check-jni-no-sync-open
+                              (fx+ (check-jni-missing-core
                                      cc
                                      (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror") san
                                              (list (cat "-I" inc) (cat "-I" core-inc) drv-c))
-                                     (list jni-o jleaf-o shleaf-o) wd os-name)
+                                     (list jni-o jleaf-o shleaf-o) wd)
                                    (check-jni-host-mutants
                                      cc jni-c
                                      (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic") san
