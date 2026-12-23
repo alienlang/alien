@@ -11,6 +11,12 @@
 ;;;      isolation stress.
 ;;;   5. Wave 2 Typed Alien-S (`uk_guest.bin`) compatibility suites (poll/halt, 1v/4v, offload on/off, raw-frame
 ;;;      `uk_wire_probe` + pure-Alien `uk_http_probe -- uk-s`, W4 TSO/CSUM burst, round-robin 4-vCPU steering).
+;;;   6. Wave 4 gates: host-linked PAL zeroing (incl. a fragmented hole), zero-copy TX early-ACK lifetime and slot
+;;;      quarantine (`uk_os.o`), 64-bit BCFG queue-count validation (`uk_vmm_leaves.o`), gen_readme matrix / digest
+;;;      (incl. canonical uint64 hex) fail-closed checks, pure-Alien CPU list -> `--cpu-mask` hex conversion and
+;;;      `loadgen --cpu-mask` server pinning / malformed-mask rejection, and a live UDP-flood RX-starvation + vhost
+;;;      kick-policy suite (poll busyloop 0 / 50, dedicated and shared-core halt, shared-core halt with
+;;;      `--spin-us 500`).
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln [--require-kvm]
 
 (import sh :as sh)
@@ -398,7 +404,282 @@
                 (cat "rc=" (str (at l2 0)) " " (at l2 1) (at l2 2)))
          (check-linker-common-align work)
          (check-linker-negative-meta work)
-         (check-ring-unit-transitions work))))
+         (check-ring-unit-transitions work)
+         (check-pal-recycled-zero work)
+         (check-zc-uaf-unit work)
+         (check-bcfg-width-unit work))))
+
+;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
+;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
+;; high-water mark keeps its contents (zero elision: the VMM guarantees virgin guest RAM is zero) and the per-shard
+;; zeroed-page counter (PAL_META word 518) counts recycled pages only. Fragmented-hole case: with 1-page holes at
+;; pages 1 and 4 (hwm 5), a 2-page request skips the too-short hole at page 1 and straddles the high-water mark at
+;; page 4 (only page 4 is zeroed, virgin page 5 keeps its sentinel, hwm becomes 6), and a 1-page request then fills
+;; the hole at page 1 (zeroed) while the dirty live pages 0, 2 and 3 stay untouched.
+(def- check-pal-recycled-zero ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((u-src
+           (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+                "(extern-c pal-mmap \"alienos_pal_mmap\" ((ctx i64) (sz i64) (sp i64)) -> i64)\n"
+                "(extern-c pal-munmap \"alienos_pal_munmap\" ((ctx i64) (a i64) (sz i64) (sp i64)) -> i64)\n"
+                "(def uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 0)\n"
+                "(export-c \"uk_main\" uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+                "(def fill ((a i64) (i i64) (n i64) (b i64)) -> i64 !ffi\n"
+                "  (if (fx>= i n) 0 (progn (ffi-write-u8 a i b) (fill a (fx+ i 1) n b))))\n"
+                "(def zero-p ((a i64) (i i64) (n i64)) -> bool !ffi\n"
+                "  (if (fx>= i n) t (if (fx= (ffi-read-u8 a i) 0) (zero-p a (fx+ i 1) n) nil)))\n"
+                "(def zeroed ((ctx i64)) -> i64 !ffi (ffi-read-i64-fx ctx 4144))\n"
+                "(def main () -> i64 (!io !ffi)\n"
+                "  (let* ((raw (c-calloc 1 1163264)) (ctx (fxand (fx+ raw 4095) -4096)) (heap (fx+ ctx 73728)) (sp (fx+ ctx 71536))\n"
+                "         (_m (ffi-write-u64 ctx 0 83843404222273)) (_n (ffi-write-u64 ctx 8 1))\n"
+                "         (_s (ffi-write-u64 ctx 16 (fx+ ctx 65536))) (_h (ffi-write-u64 ctx 24 13))\n"
+                "         (_b (ffi-write-u64 ctx 72 heap)) (_z (ffi-write-u64 ctx 80 1048576))\n"
+                "         (a (pal-mmap ctx 8192 sp)) (_f1 (fill a 0 8192 171))\n"
+                "         (ok1 (and (fx= a heap) (fx= (ffi-read-i64-fx ctx 4104) 2) (fx= (zeroed ctx) 0) (fx= (pal-munmap ctx a 8192 sp) 0)))\n"
+                "         (b (pal-mmap ctx 16384 sp))\n"
+                "         (ok2 (and (fx= b heap) (zero-p b 0 16384) (fx= (zeroed ctx) 2) (fx= (ffi-read-i64-fx ctx 4104) 4)))\n"
+                "         (_v (ffi-write-u8 (fx+ heap 16384) 0 205))\n"
+                "         (c (pal-mmap ctx 4096 sp))\n"
+                "         (ok3 (and (fx= c (fx+ heap 16384)) (fx= (ffi-read-u8 c 0) 205) (fx= (zeroed ctx) 2)))\n"
+                "         (_f2 (fill b 0 16384 238))\n"
+                "         (ok4 (fx= (pal-munmap ctx (fx+ b 4096) 8192 sp) 0))\n"
+                "         (d (pal-mmap ctx 8192 sp))\n"
+                "         (ok5 (and (fx= d (fx+ b 4096)) (zero-p d 0 8192) (fx= (ffi-read-u8 b 4095) 238) (fx= (ffi-read-u8 b 12288) 238)\n"
+                "                   (fx= (zeroed ctx) 4)))\n"
+                "         (_f3 (fill b 0 16384 99)) (_f4 (fill c 0 4096 77))\n"
+                "         (ok6 (and (fx= (pal-munmap ctx b 16384 sp) 0) (fx= (pal-munmap ctx c 4096 sp) 0)))\n"
+                "         (e (pal-mmap ctx 20480 sp))\n"
+                "         (ok7 (and (fx= e heap) (zero-p e 0 20480) (fx= (zeroed ctx) 9)))\n"
+                "         (_f5 (fill e 0 20480 85))\n"
+                "         (ok8 (and (fx= (pal-munmap ctx (fx+ e 4096) 4096 sp) 0) (fx= (pal-munmap ctx (fx+ e 16384) 4096 sp) 0)))\n"
+                "         (_v2 (ffi-write-u8 (fx+ heap 20480) 0 205))\n"
+                "         (f (pal-mmap ctx 8192 sp))\n"
+                "         (ok9 (and (fx= f (fx+ heap 16384)) (zero-p f 0 4096) (fx= (ffi-read-u8 f 4096) 205)\n"
+                "                   (fx= (zeroed ctx) 10) (fx= (ffi-read-i64-fx ctx 4104) 6)))\n"
+                "         (g (pal-mmap ctx 4096 sp))\n"
+                "         (ok10 (and (fx= g (fx+ heap 4096)) (zero-p g 0 4096) (fx= (zeroed ctx) 11) (fx= (ffi-read-i64-fx ctx 4104) 6)\n"
+                "                    (fx= (ffi-read-u8 e 0) 85) (fx= (ffi-read-u8 e 4095) 85) (fx= (ffi-read-u8 e 8192) 85)\n"
+                "                    (fx= (ffi-read-u8 e 16383) 85))))\n"
+                "    (cond ((not ok1) 10) ((not ok2) 11) ((not ok3) 12) ((not ok4) 13) ((not ok5) 14) ((not ok6) 15) ((not ok7) 16)\n"
+                "          ((not ok8) 17) ((not ok9) 18) ((not ok10) 19) (t 0))))\n"))
+         (sf (cat work "/pal_zero_unit.aln"))
+         (of (cat work "/pal_zero_unit.o"))
+         (bf (cat work "/pal_zero_unit"))
+         (_w (write-file sf u-src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj" of "--file" sf) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (list (sh/which "gcc") "-no-pie" of (cat work "/uk_os.o") "-lpthread" "-lm" "-o" bf) nil)
+              c))
+         (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
+    (check "w4/pal-recycled-pages-zeroed" (and (= (at c 0) 0) (= (at l 0) 0) (= (at r 0) 0))
+      (cat "c=" (str (at c 0)) " l=" (str (at l 0)) " r=" (str (at r 0)) " " (at c 2) (at l 2) (at r 2)))))
+
+;; Compiles `src` (x86-64-linux object), links it with `objs` and runs it; returns the (compile, link, run) results.
+(def- host-unit ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+  (let* ((sf (cat work "/" name ".aln"))
+         (of (cat work "/" name ".o"))
+         (bf (cat work "/" name))
+         (_w (write-file sf src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj" of "--file" sf) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (append (list (sh/which "gcc") "-no-pie" of) (append objs (list "-lpthread" "-lm" "-o" bf))) nil)
+              c))
+         (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
+    (list c l r)))
+
+;; Checks a host-unit result triple under `name`.
+(def- check-unit ((name str) (res list)) -> bool !io
+  (let ((c (nth 0 res)) (l (nth 1 res)) (r (nth 2 res)))
+    (check name (and (= (at c 0) 0) (= (at l 0) 0) (= (at r 0) 0))
+      (cat "c=" (str (at c 0)) " l=" (str (at l 0)) " r=" (str (at r 0)) " " (at c 2) (at l 2) (at r 2)))))
+
+;; Host-linked zero-copy TX lifetime unit test (uk_os.o, Neon #2): connection 0 sends 3000 'A' bytes as one ZC TSO
+;; frame (head descriptor chained to a payload descriptor pointing into its TX ring), the peer ACKs them early (before
+;; the device completed the frame, so tx_consume empties the ring and resets TXOFF to 0), and every ring writer
+;; (aos_tcp_tx_claim / res_avail / reserve_ptr / write, tx_reserve) must then backpressure; a claim that is granted is
+;; filled with 'B' exactly like the application would, so the in-flight 'A' payload must still be intact. The device
+;; then completes the frame (TXU.idx advances), tx_reclaim restores both descriptors, wakes the writer and the next
+;; claim succeeds. Finally connection 1 is closed with a ZC frame in flight: its slot is quarantined (not on the free
+;; stack) until that frame completes and tx_reclaim releases it.
+(def- check-zc-uaf-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w4/zc-early-ack-no-uaf"
+    (host-unit work "zc_uaf_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-zc-init \"zc_init\" ((q i64) (ql i64)) -> i64)\n"
+           "(extern-c aos-tx-write \"aos_tcp_tx_write\" ((q i64) (ql i64) (cid i64) (src i64) (n i64)) -> i64)\n"
+           "(extern-c aos-tx-claim \"aos_tcp_tx_claim\" ((q i64) (ql i64) (cid i64) (want i64)) -> i64)\n"
+           "(extern-c aos-tx-avail \"aos_tcp_tx_res_avail\" ((q i64) (ql i64) (cid i64) (want i64)) -> i64)\n"
+           "(extern-c aos-tx-rptr \"aos_tcp_tx_reserve_ptr\" ((q i64) (ql i64) (cid i64) (n i64)) -> i64)\n"
+           "(extern-c aos-rdy-pop \"aos_rdy_pop\" ((q i64) (ql i64)) -> i64)\n"
+           "(extern-c k-tcp-emit \"tcp_emit\" ((q i64) (ql i64) (c i64) (sf i64) (doff i64) (plen i64)) -> i64)\n"
+           "(extern-c k-ring-flush \"ring_flush\" ((q i64) (ql i64) (m i64) (ml i64)) -> i64)\n"
+           "(extern-c k-ack-in \"tcp_ack_in\" ((q i64) (ql i64) (c i64) (ack i64) (seq i64)) -> i64)\n"
+           "(extern-c k-tx-reserve \"tx_reserve\" ((q i64) (ql i64) (c i64) (need i64)) -> i64)\n"
+           "(extern-c k-tx-reclaim \"tx_reclaim\" ((q i64) (ql i64)) -> i64)\n"
+           "(extern-c k-conn-free \"conn_free\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-tcp-output \"tcp_output\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-tcp-resume \"tcp_resume\" ((q i64) (ql i64)) -> i64)\n"
+           "(extern-c aos-close \"aos_tcp_close\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(def uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 0)\n"
+           "(export-c \"uk_main\" uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+           "(def fill ((a i64) (i i64) (n i64) (b i64)) -> i64 !ffi\n"
+           "  (if (fx>= i n) 0 (progn (ffi-write-u8 a i b) (fill a (fx+ i 1) n b))))\n"
+           "(def all-p ((a i64) (i i64) (n i64) (b i64)) -> bool !ffi\n"
+           "  (if (fx>= i n) t (if (fx= (ffi-read-u8 a i) b) (all-p a (fx+ i 1) n b) nil)))\n"
+           "(def free-stack ((q i64) (i i64)) -> i64 !ffi\n"
+           "  (if (fx>= i 256) 0 (progn (ffi-write-u16 q (fx+ 31232 (fx* i 2)) i) (free-stack q (fx+ i 1)))))\n"
+           "(def u16 ((q i64) (o i64)) -> i64 !ffi (fxand (ffi-read-i64-fx q o) 65535))\n"
+           "(def host ((q i64) (gpa i64)) -> i64 (fx+ q (fx- gpa 12582912)))\n"
+           ";; ESTAB record ci (MSS 1460, SND.UNA = SND.NXT = SND.MAX = 1000, windows 65535).\n"
+           "(def conn-up ((q i64) (ci i64)) -> i64 !ffi\n"
+           "  (let ((c (fx+ q (fx+ 1114112 (fx* ci 18432)))))\n"
+           "    (ffi-write-u64 c 0 2) (ffi-write-u64 c 72 1460) (ffi-write-u64 c 160 ci) (ffi-write-u64 c 40 1000)\n"
+           "    (ffi-write-u64 c 48 1000) (ffi-write-u64 c 168 1000) (ffi-write-u64 c 200 65535) (ffi-write-u64 c 64 65535)\n"
+           "    (ffi-write-u64 c 128 65535) 0))\n"
+           ";; Frames record ci's 3000 ring bytes as one ZC TSO frame, publishes it and advances SND.NXT / SND.MAX to 4000;\n"
+           ";; returns the head descriptor id (or -1).\n"
+           "(def send-zc ((q i64) (mm i64) (ci i64)) -> i64 !ffi\n"
+           "  (let* ((c (fx+ 1114112 (fx* ci 18432))) (av (fxand (ffi-read-i64-fx q 96) 255))\n"
+           "         (em (k-tcp-emit q 8388608 c (fxor (fxshl 16 32) 1000) 0 3000)))\n"
+           "    (k-ring-flush q 8388608 mm 4096)\n"
+           "    (ffi-write-u64 (fx+ q c) 48 4000) (ffi-write-u64 (fx+ q c) 168 4000)\n"
+           "    (if (fx= em 0) (u16 q (fx+ 20484 (fx* av 2))) -1)))\n"
+           ";; Device completion of head `id` as used-ring entry `slot` (TXU.idx becomes slot + 1).\n"
+           "(def complete ((q i64) (slot i64) (id i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q (fx+ 24580 (fx* slot 8)) id) (ffi-write-u16 q 24578 (fx+ slot 1)) 0)\n"
+           ";; App-style claim: a granted span is filled with 'B'; returns the raw claim result.\n"
+           "(def claim-fill ((q i64) (cid i64) (n i64)) -> i64 !ffi\n"
+           "  (let ((rv (aos-tx-claim q 8388608 cid n)))\n"
+           "    (if (fx> rv 0) (fill (host q (fxand rv 68719476735)) 0 (fxshr rv 36) 66) 0)\n"
+           "    rv))\n"
+           ";; Fresh zero-copy queue state with ESTAB records 0 and 1 (LIVE bitmap `live`).\n"
+           "(def boot ((live i64)) -> i64 !ffi\n"
+           "  (let ((q (c-calloc 1 8388608)))\n"
+           "    (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 112 256) (free-stack q 0)\n"
+           "    (ffi-write-u64 q 1280 2049) (ffi-write-u64 q 1288 128) (ffi-write-u64 q 216 65535)\n"
+           "    (ffi-write-u64 q 1296 live) (conn-up q 0) (conn-up q 1) (k-zc-init q 8388608) q))\n"
+           "(def drain ((q i64)) -> i64 !ffi (if (fx< (aos-rdy-pop q 8388608) 0) 0 (drain q)))\n"
+           "(def zcw ((q i64) (ci i64)) -> i64 !ffi\n"
+           "  (fxand (ffi-read-i64-fx q (fx+ 1114232 (fx* ci 18432))) 256))\n"
+           ";; Record ci as a ZC waiter: 3000 bytes in flight as one ZC frame, ACKed early, then a refused write\n"
+           ";; marks K-FL-ZCWAIT. Returns the frame's head id, or -1.\n"
+           "(def zc-waiter ((q i64) (mm i64) (src i64) (ci i64)) -> i64 !ffi\n"
+           "  (let* ((w (aos-tx-write q 8388608 ci src 3000)) (h (send-zc q mm ci))\n"
+           "         (ak (k-ack-in q 8388608 (fx+ 1114112 (fx* ci 18432)) 4000 0))\n"
+           "         (w2 (aos-tx-write q 8388608 ci src 100)))\n"
+           "    (if (and (fx= w 3000) (fx>= h 0) (fx= ak 0) (fx= w2 0) (fx= (zcw q ci) 256)) h -1)))\n"
+           ";; tcp_output FIN with a ZC frame completing inside tcp_emit: records 0 and 1 wait (K-H-ZCWAIT 2),\n"
+           ";; record 0 closes, the device completes its frame and the TX ring has no free descriptor, so the FIN's\n"
+           ";; tx_alloc reclaims and zc_done clears record 0's K-FL-ZCWAIT mid-call. The FIN flags must not resurrect\n"
+           ";; it (the stale write-back did: record 1's completion then left K-H-ZCWAIT at 0 beside a marked record,\n"
+           ";; whose next completion underflowed it to -1); record 1 still wakes cleanly.\n"
+           "(def fin-case ((mm i64) (src i64)) -> i64 !ffi\n"
+           "  (let* ((q (boot 2)) (c0 (fx+ q 1114112)) (h0 (zc-waiter q mm src 0)) (h1 (zc-waiter q mm src 1))\n"
+           "         (ok1 (and (fx>= h0 0) (fx>= h1 0) (fx= (ffi-read-i64-fx q 1544) 2)))\n"
+           "         (_r (drain q)) (_c (aos-close q 8388608 0)) (_d (complete q 0 h0)) (_f (ffi-write-u64 q 112 0))\n"
+           "         (s (k-tcp-output q 8388608 1114112))\n"
+           "         (ok2 (and (fx= s 1) (fx= (fxand (ffi-read-i64-fx c0 120) 267) 11)\n"
+           "                   (fx= (ffi-read-i64-fx c0 312) 0)\n"
+           "                   (fx= (ffi-read-i64-fx c0 0) 4) (fx= (ffi-read-i64-fx q 1544) 1) (fx= (zcw q 1) 256)\n"
+           "                   (fx= (aos-rdy-pop q 8388608) 0) (fx= (aos-rdy-pop q 8388608) -1)))\n"
+           "         (_d1 (complete q 1 h1)) (nf (k-tx-reclaim q 8388608))\n"
+           "         (ok3 (and (fx> nf 0) (fx= (ffi-read-i64-fx q 1544) 0) (fx= (zcw q 0) 0) (fx= (zcw q 1) 0)\n"
+           "                   (fx= (aos-rdy-pop q 8388608) 1) (fx= (aos-rdy-pop q 8388608) -1))))\n"
+           "    (cond ((not ok1) 20) ((not ok2) 21) ((not ok3) 22) (t 0))))\n"
+           ";; tcp_resume after TX ring exhaustion with ZC waiters: record 0 also owes an ACK and waits for TX room\n"
+           ";; (K-FL-NEEDACK | K-FL-TXWAIT); its frame completes during the resume and its pure ACK is framed by\n"
+           ";; tcp_ack_now. K-FL-ZCWAIT stays cleared, NEEDACK / TXWAIT clear, K-H-ZCWAIT counts only record 1, which\n"
+           ";; later wakes cleanly. (A completion landing inside tcp_ack_now needs a concurrent device: the resume's\n"
+           ";; own tx_reclaim first reaps every completion present, so this single-threaded unit cannot place one\n"
+           ";; there; the write-backs re-read the flags after the call either way.)\n"
+           "(def resume-case ((mm i64) (src i64)) -> i64 !ffi\n"
+           "  (let* ((q (boot 3)) (c0 (fx+ q 1114112)) (h0 (zc-waiter q mm src 0)) (h1 (zc-waiter q mm src 1))\n"
+           "         (ok1 (and (fx>= h0 0) (fx>= h1 0) (fx= (ffi-read-i64-fx q 1544) 2)))\n"
+           "         (_r (drain q)) (_a (ffi-write-u64 c0 120 (fxor (ffi-read-i64-fx c0 120) 192)))\n"
+           "         (_d (complete q 0 h0)) (_b (ffi-write-u64 q 560 1)) (s (k-tcp-resume q 8388608))\n"
+           "         (ok2 (and (fx= s 1) (fx= (fxand (ffi-read-i64-fx c0 120) 448) 0)\n"
+           "                   (fx= (ffi-read-i64-fx c0 312) 0)\n"
+           "                   (fx= (ffi-read-i64-fx q 560) 0) (fx= (ffi-read-i64-fx q 1544) 1) (fx= (zcw q 1) 256)\n"
+           "                   (fx= (aos-rdy-pop q 8388608) 0) (fx= (aos-rdy-pop q 8388608) -1)))\n"
+           "         (_d1 (complete q 1 h1)) (nf (k-tx-reclaim q 8388608))\n"
+           "         (ok3 (and (fx> nf 0) (fx= (ffi-read-i64-fx q 1544) 0) (fx= (zcw q 0) 0) (fx= (zcw q 1) 0)\n"
+           "                   (fx= (aos-rdy-pop q 8388608) 1) (fx= (aos-rdy-pop q 8388608) -1))))\n"
+           "    (cond ((not ok1) 30) ((not ok2) 31) ((not ok3) 32) (t 0))))\n"
+           "(def main () -> i64 (!io !ffi)\n"
+           "  (let* ((q (c-calloc 1 8388608)) (mm (c-calloc 1 4096)) (src (c-calloc 1 4096)) (c0 (fx+ q 1114112))\n"
+           "         (c1 (fx+ c0 18432)))\n"
+           "    (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 112 256) (free-stack q 0)\n"
+           "    (ffi-write-u64 q 1280 2049) (ffi-write-u64 q 1288 128) (ffi-write-u64 q 216 65535) (ffi-write-u64 q 1296 2)\n"
+           "    (conn-up q 0) (conn-up q 1)\n"
+           "    (fill src 0 3000 65)\n"
+           "    (let* ((z (k-zc-init q 8388608)) (w (aos-tx-write q 8388608 0 src 3000)) (h (send-zc q mm 0))\n"
+           "           (pd (fx- (u16 q (fx+ 8192512 (fx* h 2))) 1))\n"
+           "           (pay (host q (ffi-read-i64-fx q (fx+ 16384 (fx* pd 16)))))\n"
+           "           (ok1 (and (fx= z 0) (fx= w 3000) (fx>= h 0) (fx>= pd 0)\n"
+           "                     (fx= pay (fx+ c0 2048)) (all-p pay 0 3000 65)))\n"
+           "           ;; Early ACK of all 3000 bytes while the frame is still in flight: the ring empties (TXOFF 0).\n"
+           "           (ak (k-ack-in q 8388608 1114112 4000 0))\n"
+           "           (ok2 (and (fx= ak 0) (fx= (ffi-read-i64-fx c0 80) 0) (fx= (ffi-read-i64-fx c0 256) 0)))\n"
+           "           (cl (claim-fill q 0 100))\n"
+           "           (ok3 (and (fx= cl 0) (fx= (aos-tx-avail q 8388608 0 100) 0) (fx= (aos-tx-rptr q 8388608 0 100) 0)\n"
+           "                     (fx= (aos-tx-write q 8388608 0 src 100) 0) (fx= (k-tx-reserve q 8388608 1114112 100) -2)\n"
+           "                     (all-p pay 0 3000 65) (fx= (ffi-read-i64-fx c0 312) 1) (fx= (ffi-read-i64-fx q 1544) 1)\n"
+           "                     (fx= (fxand (ffi-read-i64-fx c0 120) 256) 256) (fx= (aos-rdy-pop q 8388608) -1)))\n"
+           "           (_d (complete q 0 h))\n"
+           "           (nf (k-tx-reclaim q 8388608))\n"
+           "           (ok4 (and (fx= nf 256) (fx= (ffi-read-i64-fx c0 312) 0) (fx= (ffi-read-i64-fx q 1544) 0)\n"
+           "                     (fx= (fxand (ffi-read-i64-fx c0 120) 256) 0) (fx= (aos-rdy-pop q 8388608) 0)\n"
+           "                     (fx= (ffi-read-i64-fx q (fx+ 16384 (fx* h 16))) (fx+ 13172736 (fx* h 2048)))\n"
+           "                     (fx= (u16 q (fx+ 16396 (fx* h 16))) 0)\n"
+           "                     (fx= (ffi-read-i64-fx q (fx+ 16384 (fx* pd 16))) (fx+ 13172736 (fx* pd 2048)))))\n"
+           "           (cl2 (claim-fill q 0 100))\n"
+           "           (ok5 (and (fx> cl2 0) (fx= (fxshr cl2 36) 100)))\n"
+           "           ;; Closed slot with a ZC frame in flight: quarantined until the completion releases it.\n"
+           "           (_n (ffi-write-u16 q 28672 2))\n"
+           "           (_s (fill src 0 3000 67))\n"
+           "           (w1 (aos-tx-write q 8388608 1 src 3000))\n"
+           "           (h1 (send-zc q mm 1))\n"
+           "           (fr (k-conn-free q 8388608 (fx+ 1114112 18432)))\n"
+           "           (ok6 (and (fx= w1 3000) (fx>= h1 0) (fx= fr 0) (fx= (ffi-read-i64-fx c1 0) 0) (fx= (ffi-read-i64-fx q 1520) 1)\n"
+           "                     (fx= (ffi-read-i64-fx q 144) 0) (fx= (ffi-read-i64-fx q 1536) 1)))\n"
+           "           (_d1 (complete q 1 h1))\n"
+           "           (nf1 (k-tx-reclaim q 8388608))\n"
+           "           (ok7 (and (fx= nf1 256) (fx= (ffi-read-i64-fx q 1520) 0) (fx= (ffi-read-i64-fx q 144) 1)\n"
+           "                     (fx= (u16 q 30720) 1) (fx= (ffi-read-i64-fx c1 312) 0))))\n"
+           "      (cond ((not ok1) 10) ((not ok2) 11) ((not ok3) 12) ((not ok4) 13) ((not ok5) 14) ((not ok6) 15)\n"
+           "            ((not ok7) 16) (t (let ((f (fin-case mm src))) (if (fx= f 0) (resume-case mm src) f)))))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Host-linked BCFG v1 commit unit test (uk_vmm_leaves.o, Sol #5): the queue size is a full 64-bit snapshot word, so
+;; 2^32 + 256 and 2^32 are rejected (never truncated to 256 or 0), as are a non-power-of-two size, driver features
+;; without VIRTIO_F_VERSION_1 and a misaligned descriptor table; a rejected commit leaves the device registers
+;; untouched (no reset: the sentinel QueueNum 77 survives). A valid commit configures both queues and returns 1.
+(def- check-bcfg-width-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w4/bcfg-64bit-queue-count"
+    (host-unit work "bcfg_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c vmm-batch \"vmm_mmio_batch\" ((vr i64) (vl i64) (bp i64) (bl i64) (v i64) (df i64) (ml i64)) -> i64)\n"
+           ";; Writes a BCFG v1 block (magic, features gf, queue size n, both rings at d0 / d0 + 0x4000) and commits it.\n"
+           "(def commit ((vr i64) (bp i64) (gf i64) (n i64) (d0 i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 bp 3584 1195787074) (ffi-write-u64 bp 3616 gf) (ffi-write-u64 bp 3624 n)\n"
+           "  (ffi-write-u64 bp 3632 d0) (ffi-write-u64 bp 3640 8192) (ffi-write-u64 bp 3648 12288)\n"
+           "  (ffi-write-u64 bp 3656 20480) (ffi-write-u64 bp 3664 24576) (ffi-write-u64 bp 3672 28672)\n"
+           "  (vmm-batch vr 96 bp 4096 1195787074 4294967328 7))\n"
+           "(def untouched ((vr i64)) -> bool !ffi\n"
+           "  (and (fx= (fxand (ffi-read-i64-fx vr 32) 4294967295) 77) (fx= (fxand (ffi-read-i64-fx vr 0) 4294967295) 0)))\n"
+           "(def main () -> i64 (!io !ffi)\n"
+           "  (let* ((vr (c-calloc 1 96)) (bp (c-calloc 1 4096)) (gf 4294967328))\n"
+           "    (ffi-write-u64 vr 32 77)\n"
+           "    (cond ((not (and (fx= (commit vr bp gf (fx+ 4294967296 256) 4096) 0) (untouched vr))) 10)\n"
+           "          ((not (and (fx= (commit vr bp gf 4294967296 4096) 0) (untouched vr))) 11)\n"
+           "          ((not (and (fx= (commit vr bp gf 100 4096) 0) (untouched vr))) 12)\n"
+           "          ((not (and (fx= (commit vr bp 32 256 4096) 0) (untouched vr))) 13)\n"
+           "          ((not (and (fx= (commit vr bp gf 256 4104) 0) (untouched vr))) 14)\n"
+           "          ((not (and (fx= (commit vr bp gf 256 4096) 1) (fx= (fxand (ffi-read-i64-fx vr 0) 4294967295) 11)\n"
+           "                     (fx= (fxand (ffi-read-i64-fx vr 32) 4294967295) 256) (fx= (ffi-read-i64-fx vr 40) 4096)\n"
+           "                     (fx= (fxand (ffi-read-i64-fx vr 64) 4294967295) 256) (fx= (ffi-read-i64-fx vr 72) 20480)\n"
+           "                     (fx= (ffi-read-i64-fx vr 24) gf))) 15)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; ---------------------------------------------------------------------------------------------------------
 ;; Wave 3 live KVM suites (AlienWeb differential/stress/multi-queue/SIMD/faults/malformed-ELF/TAP-lock).
@@ -650,7 +931,172 @@
                      (s/contains x-out "SEC_STRAY_DISABLED ok=1") (s/contains x-out "SEC_STRAY_RELEASE_BOOT ok=1"))
                 (string-join (filter-prefix x-ls "SEC_") " ")))))
 
-;; Build everything, run static & unit gates, then run all 8 isolated KVM suites in parallel.
+;; Shell script for the Wave 4 live RX-starvation and kick-policy suite on `uk_alienweb.elf` (1 vCPU, 1 queue). Each
+;; layout boots, serves a warm-up W1 request, then takes 3 rounds of 3 concurrent 1000 x 1400 B UDP floods (dropped
+;; by the guest, so they only drain and recycle the 256-entry RX ring) each followed by a W1 load that must complete
+;; within 10 s: a guest that reposts RX buffers without kicking the device after it ran dry starves forever.
+;; Layouts: poll with --busyloop-us 0 and 50 (vCPU and vhost on 2 dedicated pinned cores: kick mode 2), halt on 2
+;; dedicated cores (kick mode 0), halt sharing 1 core with vhost (kick mode 1, deferred kicks), and the same shared core
+;; with --spin-us 500 (kick mode 0: an adaptive spin before HLT would delay every deferred kick).
+(def- aw-burst-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "VMM=$1; ELF=$2; LG=$3; UDP=$4; PFX=$5; "
+       "CPUS=$(awk '/^Cpus_allowed_list/{print $2}' /proc/self/status | tr ',' '\\n' | "
+       "  while IFS=- read a b; do seq \"$a\" \"${b:-$a}\"; done | head -2 | tr '\\n' ' '); "
+       "C0=$(echo $CPUS | cut -d' ' -f1); C1=$(echo $CPUS | cut -d' ' -f2); "
+       "[ -n \"$C0\" ] && [ -n \"$C1\" ] && [ \"$C0\" != \"$C1\" ] || { echo NO_TWO_CPUS; exit 7; }; "
+       "run_burst() { TAG=$1; shift; "
+       "  \"$VMM\" --kernel \"$ELF\" --cpus 1 --tap tap0 --ip 10.0.0.22 --port 18080 --app-mode http \"$@\" "
+       "    > \"$PFX.$TAG\" 2>&1 & VP=$!; i=0; "
+       "  while ! grep -q UK_READY \"$PFX.$TAG\" 2>/dev/null; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
+       "  LOADGEN_HOST=10.0.0.22 timeout 10 \"$LG\" w1 18080 1 5 > /dev/null 2>&1 || { echo WARMUP_FAIL_$TAG; R=1; }; "
+       "  for b in 1 2 3; do "
+       "    \"$UDP\" 1000 1400 > /dev/null & U1=$!; \"$UDP\" 1000 1400 > /dev/null & U2=$!; "
+       "    \"$UDP\" 1000 1400 > /dev/null & U3=$!; wait $U1 $U2 $U3; "
+       "    if LOADGEN_HOST=10.0.0.22 timeout 10 \"$LG\" w1 18080 2 20 > \"$PFX.$TAG.lg$b\" 2>&1; "
+       "    then echo \"BURST_${TAG}_$b ok=1\"; else echo \"BURST_${TAG}_$b ok=0\"; R=1; fi; "
+       "  done; "
+       "  kill $VP; wait $VP || R=1; sed \"s/^/B_${TAG}_/\" \"$PFX.$TAG\"; }; "
+       "run_burst poll0 --mode poll --busyloop-us 0; "
+       "run_burst poll50 --mode poll --busyloop-us 50 --pin \"$C0\" --vhost-pin \"$C1\"; "
+       "run_burst haltded --mode halt --pin \"$C0\" --vhost-pin \"$C1\"; "
+       "run_burst haltshr --mode halt --pin \"$C0\" --vhost-pin \"$C0\"; "
+       "run_burst spin500 --mode halt --pin \"$C0\" --vhost-pin \"$C0\" --spin-us 500; "
+       "exit $R"))
+
+;; Pure-Alien UDP flood sender (`udp_burst N SIZE`: N non-blocking SIZE-byte datagrams to 10.0.0.22:9).
+(def- prep-udp-burst ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (cat "(extern-c c-socket \"socket\" ((dom i32) (ty i32) (proto i32)) -> i32)\n"
+                   "(extern-c c-sendto \"sendto\" ((fd i32) (buf c-ptr) (n u64) (fl i32) (sa c-ptr) (sl u32)) -> i64)\n"
+                   "(def send-loop ((fd i64) (buf any) (sz i64) (sa any) (i i64) (n i64) (ok i64)) -> i64 (!io !ffi)\n"
+                   "  (if (>= i n) ok\n"
+                   "    (send-loop fd buf sz sa (+ i 1) n (if (> (c-sendto fd buf sz 64 sa 16) 0) (+ ok 1) ok))))\n"
+                   "(def main () -> i64 (!io !ffi)\n"
+                   "  (let* ((args (cdr (sys-argv))) (n (int (car args))) (sz (int (cadr args)))\n"
+                   "         (fd (c-socket 2 2 0)) (sa (ffi-alloc-buf 16)) (buf (ffi-alloc-buf sz)))\n"
+                   "    (ffi-write-u16 sa 0 2)\n"
+                   "    (ffi-write-u16 sa 2 2304)\n"
+                   "    (ffi-write-u16 sa 4 10)\n"
+                   "    (ffi-write-u16 sa 6 5632)\n"
+                   "    (print (cat \"UDP-BURST sent=\" (str (send-loop fd buf sz sa 0 n 0)) \" of=\" (str n)))\n"
+                   "    0))\n"))
+         (_w (write-file (cat work "/udp_burst.aln") src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj"
+                                          (cat work "/udp_burst.o") "--file" (cat work "/udp_burst.aln")) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (list (sh/which "gcc") (cat work "/udp_burst.o") "-lpthread" "-lm" "-o"
+                                            (cat work "/udp_burst")) nil)
+              c)))
+    (and (= (at c 0) 0) (= (at l 0) 0))))
+
+;; Checks one layout of the RX-starvation suite: 3 W1 loads after UDP floods, the planned kick mode / busyloop, at
+;; least one full RX ring of flood frames received (drop_ip >= 256), deferred TX kicks (kick_skip > 0) in kick mode 1
+;; and an active adaptive idle spin (spin_hit + spin_miss > 0) with --spin-us 500.
+(def- burst-ok ((name str) (ls (list str)) (tag str) (kick i64) (bl i64)) -> bool !io
+  (let* ((st (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_STATS")) (cat "B_" tag "_") nil))
+         (s0 (if (null st) "" (car st)))
+         (skip (field-int s0 "kick_skip"))
+         (spins (+ (field-int s0 "spin_hit") (field-int s0 "spin_miss")))
+         (sig (cond ((= kick 1) (> skip 0))
+                    ((equal tag "spin500") (> spins 0))
+                    (t t))))
+    (check name
+           (and (= (length st) 1) (= (length (filter-prefix ls (cat "BURST_" tag "_"))) 3)
+                (= (length (filter-prefix ls (cat "BURST_" tag "_"))) (length (filter-s ls (cat "BURST_" tag "_") "ok=1")))
+                (= (field-int s0 "kick_mode") kick) (= (field-int s0 "busyloop_us") bl)
+                (>= (field-int s0 "drop_ip") 256) sig)
+           (cat (string-join (filter-prefix ls (cat "BURST_" tag "_")) " ") " | " s0))))
+
+;; Lines of ls starting with prefix and containing needle.
+(def- filter-s ((ls (list str)) (prefix str) (needle str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((and (s/starts-with (car ls) prefix) (s/contains (car ls) needle)) (cons (car ls) (filter-s (cdr ls) prefix needle)))
+    (t (filter-s (cdr ls) prefix needle))))
+
+;; Verify the Wave 4 live RX-starvation / kick-policy suite.
+(def- check-w4-burst ((r any)) -> bool !io
+  (let ((ls (s/split-lines (cat (at r 2) (at r 3)))))
+    (and (burst-ok "w4/udp-burst-rx-poll-busyloop0" ls "poll0" 0 0)
+         (burst-ok "w4/udp-burst-rx-poll-busyloop50-dedicated" ls "poll50" 2 5000)
+         (burst-ok "w4/udp-burst-rx-halt-dedicated" ls "haltded" 0 0)
+         (burst-ok "w4/udp-burst-rx-halt-shared-deferred-kicks" ls "haltshr" 1 0)
+         (burst-ok "w4/shared-core-halt-spin500-no-kick-deferral" ls "spin500" 0 0)
+         (check "w4/udp-burst-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
+
+;; Build everything, run static & unit gates, then run all 9 isolated KVM suites in parallel.
+;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
+(def- mask-of ((cl str)) -> any (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
+                                "--cpu-mask" cl) nil))
+
+;; True when the converter maps cl to exactly `want`.
+(def- mask-is ((cl str) (want str)) -> bool (!fs-ro !exec)
+  (let ((r (mask-of cl))) (and (= (at r 0) 0) (equal (s/trim (at r 1)) want))))
+
+;; True when the converter rejects cl with a non-zero exit.
+(def- mask-rejects ((cl str)) -> bool (!fs-ro !exec)
+  (not (= (at (mask-of cl) 0) 0)))
+
+;; `n` copies of string x, concatenated.
+(def- rep-str ((x str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat x (rep-str x (fx- n 1)))))
+
+;; Pure-Alien CPU list -> hex sched_setaffinity mask converter (CPU i = byte i>>3 bit i&7, 8-byte padded).
+(def- check-cpu-mask-converter () -> bool (!fs-ro !exec !io)
+  (check "w4/cpu-list-to-hex-mask"
+         (and (mask-is "0-3,64,71" "0f000000000000008100000000000000")
+              (mask-is "0" "0100000000000000") (mask-is "63" "0000000000000080")
+              (mask-is "5,5,0-1" "2300000000000000") (mask-is "1023" (cat (rep-str "00" 127) "80"))
+              (mask-rejects "") (mask-rejects "3-1") (mask-rejects "1024") (mask-rejects "a")
+              (mask-rejects "1-2-3") (mask-rejects "-1") (mask-rejects "0,,64") (mask-rejects ",0")
+              (mask-rejects "0,"))
+         (cat "0-3,64,71 -> " (s/trim (at (mask-of "0-3,64,71") 1)))))
+
+;; First and last CPU of a Cpus_allowed_list value ("0-171" or "2,5-9").
+(def- allowed-ends ((v str)) -> (list any)
+  (let* ((xs (s/split-char v ","))
+         (a (car xs)) (z (car (reverse xs)))
+         (da (string-find a "-" 0)) (dz (string-find z "-" 0)))
+    (list (s/parse-uint (if (fx< da 0) a (sub a 0 da))) (s/parse-uint (if (fx< dz 0) z (sub z (fx+ dz 1) (len z)))))))
+
+;; Shell body pinning bench_web_alien through `loadgen bench --cpu-mask` (one W4 request on loopback); the server
+;; records the Cpus_allowed_list it started with.
+(def- lg-pin-script () -> str
+  (cat "set -u; ip link set lo up || exit 9; "
+       "\"$1\" bench w4 18191 1 1 /table/1 --cpu-mask=\"$4\" /bin/sh -c "
+       "'grep Cpus_allowed_list: /proc/self/status > \"$0\"; exec \"$1\" -- http 18191' \"$3\" \"$2\""))
+
+;; loadgen --cpu-mask: pins the server to the converter's mask for the first and last allowed CPU (exercising a
+;; CPU >= 64 on large hosts) and rejects non-hex, empty, odd-length, all-zero and oversized masks before spawning.
+(def- check-loadgen-cpu-mask ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((stat (read-file "/proc/self/status"))
+         (p0 (string-find stat "Cpus_allowed_list:" 0))
+         (ends (allowed-ends (s/trim (sub stat (fx+ p0 18) (bytes-find-byte stat p0 10)))))
+         (lo (nth 0 ends)) (hi (nth 1 ends))
+         (cl (if (= lo hi) (str lo) (cat (str lo) "," (str hi))))
+         (want (cond ((= lo hi) (str lo)) ((= hi (+ lo 1)) (cat (str lo) "-" (str hi))) (t cl)))
+         (m (s/trim (at (mask-of cl) 1)))
+         (aff (cat work "/lg_pin.aff"))
+         (r (sh/exec-timeout 60 nil (list "unshare" "-n" "/bin/sh" "-c" (lg-pin-script) "sh" (cat work "/loadgen")
+                                          (cat work "/bench_web_alien") aff m) nil))
+         (rec (if (sh/file-p aff) (read-file aff) ""))
+         (got (if (s/starts-with rec "Cpus_allowed_list:") (s/trim (sub rec 18 (len rec))) "")))
+    (and (check "w4/loadgen-cpu-mask-pins-server"
+                (and (= (at r 0) 0) (equal got want))
+                (cat "rc=" (str (at r 0)) " mask=" m " want=" want " got=" got " " (at r 2)))
+         (check "w4/loadgen-cpu-mask-rejects-malformed"
+                (lg-rejects-all work (list "zz" "" "abc" "0g" "0000000000000000" (rep-str "ff" 129))) "accepted"))))
+
+;; True when loadgen refuses every mask in ms with `invalid --cpu-mask` before spawning a server.
+(def- lg-rejects-all ((work str) (ms (list str))) -> bool (!fs-ro !exec)
+  (or (null ms)
+      (let ((r (sh/exec-timeout 30 nil (list (cat work "/loadgen") "bench" "w1" "18192" "1" "1" "/"
+                                             (cat "--cpu-mask=" (car ms)) "/bin/true") nil)))
+        (and (not (= (at r 0) 0)) (s/contains (at r 2) "invalid --cpu-mask") (lg-rejects-all work (cdr ms))))))
+
 (def- run-all ((work str)) -> bool (!fs-ro !fs !exec !io !actors !try)
   (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work) nil))
          (_cp (write-file (cat work "/app/uk_http_probe.aln") (read-file "bench/alien_os/uk_web/uk_http_probe.aln")))
@@ -678,7 +1124,10 @@
          (check-elf-security work)
          (check-elf-linker work)
          (check-gen-readme work)
+         (check-cpu-mask-converter)
+         (check-loadgen-cpu-mask work)
          (check "w3/prep-security-fixtures" (prep-security-fixtures work) "fixture build failed")
+         (check "w4/prep-udp-burst" (prep-udp-burst work) "udp_burst build failed")
          (let* ((jobs (list (suite-job work "poll" 1 1) (suite-job work "halt" 1 1)
                             (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
                             (suite-job work "halt" 1 0)
@@ -693,10 +1142,15 @@
                                  nil nil 300)
                             (vec "w3-sec" (list "unshare" "-n" "/bin/sh" "-c" (w3-security-script) "sh"
                                                 (cat work "/uk_vmm") (cat work "/uk_alienweb.elf") work)
+                                 nil nil 300)
+                            (vec "w4-burst" (list "unshare" "-n" "/bin/sh" "-c" (aw-burst-script) "sh"
+                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/loadgen") (cat work "/udp_burst") (cat work "/w4-burst"))
                                  nil nil 300)))
-                (rs (sh/run-parallel 8 jobs)))
+                (rs (sh/run-parallel 9 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
-                (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs)))))))
+                (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs))
+                (check-w4-burst (nth 8 rs)))))))
 
 ;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.
 (def- patch-json-num ((raw str) (from i64) (key str) (val-s str)) -> str
@@ -709,10 +1163,10 @@
              (end (cond ((and (fx>= end0 0) (or (fx< end1 0) (fx< end0 end1))) end0) (t end1))))
         (if (or (fx< c0 0) (fx< end c0)) "{}" (cat (sub raw 0 c0) val-s (sub raw end (len raw))))))))
 
-;; Verify gen_readme.aln fail-closed validation on missing/inverted metrics, C-veth WIP detection, and optional Wave 2 `{}`.
+;; Verify gen_readme.aln fail-closed validation on missing/inverted metrics, C-veth WIP detection, and optional Wave 3 `{}`.
 (def- check-gen-readme ((work str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((raw (read-file "bench/alien_os/uk_web/results.json"))
-         (w2-empty (cat work "/w2_empty.json"))
+         (w2-empty (cat work "/w3_empty.json"))
          (out-ok (cat work "/readme_ok.md"))
          (out-bad1 (cat work "/readme_bad1.md")) (out-bad2 (cat work "/readme_bad2.md"))
          (out-bad3 (cat work "/readme_bad3.md")) (out-bad4 (cat work "/readme_bad4.md"))
@@ -766,6 +1220,43 @@
          (cv1 (patch-json-num cv0 (string-find cv0 "\"c-veth-1/w4\"" 0) "\"rps\"" "50000.0"))
          (cv2 (patch-json-num cv1 (string-find cv1 "\"c-veth-1/w4\"" 0) "\"rps_p75\"" "51000.0"))
          (_w7 (write-file f-cvip cv2))
+         ;; Matrix / digest fail-closed cases: no arm_cores map, an arm with the wrong core budget, and a non-Go W4
+         ;; body digest that disagrees; plus a `-nopf` ablation boosted far above every arm (must never be bolded).
+         (out-bad7 (cat work "/readme_bad7.md")) (out-bad8 (cat work "/readme_bad8.md"))
+         (out-bad9 (cat work "/readme_bad9.md")) (out-npf (cat work "/readme_npf.md"))
+         (f-bad7 (cat work "/bad_noarms.json")) (f-bad8 (cat work "/bad_armcores.json"))
+         (f-bad9 (cat work "/bad_digest.json")) (f-npf (cat work "/npf_fast.json"))
+         (p7 (string-find raw "\"arm_cores\"" 0))
+         (p9 (string-find raw "\"ordered_checksum\":\"" (string-find raw "\"alienweb-1/w4\"" 0)))
+         (_w8 (write-file f-bad7 (if (fx>= p7 0) (cat (sub raw 0 p7) "\"removed_arm_cores\"" (sub raw (fx+ p7 11) (len raw))) "{}")))
+         (_w9 (write-file f-bad8 (patch-json-num raw p7 "\"c-1\"" "2")))
+         (_w10 (write-file f-bad9 (if (fx>= p9 0) (cat (sub raw 0 (fx+ p9 20)) "0000000000000000" (sub raw (fx+ p9 36) (len raw))) "{}")))
+         (n0 (patch-json-num raw (string-find raw "\"aw-1v-halt-1c-nopf/w1\"" 0) "\"rps_p25\"" "9000000.0"))
+         (n1 (patch-json-num n0 (string-find n0 "\"aw-1v-halt-1c-nopf/w1\"" 0) "\"rps\"" "9500000.0"))
+         (n2 (patch-json-num n1 (string-find n1 "\"aw-1v-halt-1c-nopf/w1\"" 0) "\"rps_p75\"" "9900000.0"))
+         (_w11 (write-file f-npf n2))
+         ;; Non-canonical digests that still agree: both W1 digests of every arm set to "not-a-digest" must fail
+         ;; closed on the uint64 hex format check before any comparison.
+         (out-bad10 (cat work "/readme_bad10.md")) (f-bad10 (cat work "/bad_nondigest.json"))
+         (p-c1w1 (string-find raw "\"c-1/w1\"" 0))
+         (pck (if (fx>= p-c1w1 0) (string-find raw "\"checksum\":\"" p-c1w1) -1))
+         (pock (if (fx>= p-c1w1 0) (string-find raw "\"ordered_checksum\":\"" p-c1w1) -1))
+         (w1-ck (if (fx>= pck 0) (sub raw (fx+ pck 12) (fx+ pck 28)) "missing-w1-ck"))
+         (w1-ock (if (fx>= pock 0) (sub raw (fx+ pock 20) (fx+ pock 36)) "missing-w1-ock"))
+         (bad10 (s/replace-all (s/replace-all raw (cat "\"checksum\":\"" w1-ck "\"") "\"checksum\":\"not-a-digest\"")
+                               (cat "\"ordered_checksum\":\"" w1-ock "\"") "\"ordered_checksum\":\"not-a-digest\""))
+         (_w12 (write-file f-bad10 bad10))
+         (r-b10 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                              f-bad10 w2-empty out-bad10) nil))
+         (r-b7 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad7 w2-empty out-bad7) nil))
+         (r-b8 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad8 w2-empty out-bad8) nil))
+         (r-b9 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad9 w2-empty out-bad9) nil))
+         (r-np (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-npf w2-empty out-npf) nil))
+         (np-md (if (and (= (at r-np 0) 0) (sh/file-p out-npf)) (read-file out-npf) ""))
          (r-ok (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
                                              "bench/alien_os/uk_web/results.json" w2-empty out-ok) nil))
          (r-b1 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
@@ -798,8 +1289,8 @@
          (w4-sec-nl (if (fx>= w4-sec 0) (bytes-find-byte cv-md (fx+ w4-sec 44) 10) -1))
          (w4-hl-line (if (fx>= w4-hl-nl 0) (sub cv-md w4-hl w4-hl-nl) ""))
          (w4-sec-line (if (fx>= w4-sec-nl 0) (sub cv-md w4-sec w4-sec-nl) "")))
-    (and (check "w3/gen-readme-opt-w2-na"
-                (and (= (at r-ok 0) 0) (sh/file-p out-ok) (s/contains (read-file out-ok) "pinned Wave 2 n/a"))
+    (and (check "w4/gen-readme-opt-w3-na"
+                (and (= (at r-ok 0) 0) (sh/file-p out-ok) (s/contains (read-file out-ok) "pinned Wave 3 n/a"))
                 (cat (at r-ok 1) (at r-ok 2)))
          (check "w3/gen-readme-fail-closed"
                 (and (not (= (at r-b1 0) 0)) (not (sh/file-p out-bad1)) (s/contains (cat (at r-b1 1) (at r-b1 2)) "c-veth-8/w4")
@@ -810,6 +1301,25 @@
                      (not (= (at r-b6 0) 0)) (not (sh/file-p out-bad6)) (s/contains (cat (at r-b6 1) (at r-b6 2)) "inverted quartiles"))
                 (cat "b1=" (str (at r-b1 0)) " b2=" (str (at r-b2 0)) " b3=" (str (at r-b3 0))
                      " b4=" (str (at r-b4 0)) " b5=" (str (at r-b5 0)) " b6=" (str (at r-b6 0))))
+         (check "w4/gen-readme-matrix-digests-fail-closed"
+                (and (not (= (at r-b7 0) 0)) (not (sh/file-p out-bad7)) (s/contains (cat (at r-b7 1) (at r-b7 2)) "arm_cores map")
+                     (not (= (at r-b8 0) 0)) (not (sh/file-p out-bad8)) (s/contains (cat (at r-b8 1) (at r-b8 2)) "arm_cores.c-1")
+                     (not (= (at r-b9 0) 0)) (not (sh/file-p out-bad9))
+                     (s/contains (cat (at r-b9 1) (at r-b9 2)) "digest mismatch alienweb-1/w4.ordered_checksum"))
+                (cat "b7=" (str (at r-b7 0)) " b8=" (str (at r-b8 0)) " b9=" (str (at r-b9 0)) " " (at r-b9 2)))
+         (check "w4/gen-readme-noncanonical-digest-fail-closed"
+                (and (not (s/contains bad10 w1-ck)) (not (s/contains bad10 w1-ock))
+                     (s/contains bad10 "\"checksum\":\"not-a-digest\"")
+                     (s/contains bad10 "\"ordered_checksum\":\"not-a-digest\"")
+                     (not (= (at r-b10 0) 0)) (not (sh/file-p out-bad10))
+                     (s/contains (cat (at r-b10 1) (at r-b10 2)) "non-canonical uint64 digest")
+                     (s/contains (cat (at r-b10 1) (at r-b10 2)) "/w1."))
+                (cat "b10=" (str (at r-b10 0)) " " (at r-b10 2)))
+         (check "w4/gen-readme-nopf-never-ranked"
+                (and (= (at r-np 0) 0) (s/contains np-md "`aw-1v-halt-1c-nopf` 9,500,000")
+                     (not (s/contains np-md "`aw-1v-halt-1c-nopf` **"))
+                     (not (s/contains np-md "best AlienWeb-on-AlienOS `aw-1v-halt-1c-nopf`")))
+                (cat "rc=" (str (at r-np 0)) " " (at r-np 2)))
          (check "w3/gen-readme-cveth-wip"
                 (and (= (at r-cn 0) 0) (fx>= cn-hl 0) (fx>= cn-sec 0)
                      (not (s/contains cn-hl-line "[Active WIP (optimization in progress)]"))
@@ -825,7 +1335,8 @@
     (and (check "build/guest-elf-vmm-no-go" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
          (check-elf-security work)
          (check-elf-linker work)
-         (check-gen-readme work))))
+         (check-gen-readme work)
+         (check-cpu-mask-converter))))
 
 ;; Prints the verdict of a finished run.
 (def- verdict ((ok bool)) -> i64 !io

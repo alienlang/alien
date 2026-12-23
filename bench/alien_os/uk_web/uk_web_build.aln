@@ -178,6 +178,8 @@
 
 ;; Stage `uk_alienweb.aln` + shared `bench_web_handlers.aln` into `out/app`, compile to `uk_alienweb.o`,
 ;; and link `uk_os.o` + `uk_alienweb.o` into static W^X ELF64 `out/uk_alienweb.elf` via pure-Alien `uk_elf_link.aln`.
+;; Default 512 KiB GC nursery (Wave 4 sweep of 256 KiB..8 MiB): stays L2-resident in the guest, cutting W4 CPU/page
+;; and peak RSS versus 2 MiB, while recycled-page zeroing stays cheap (`pal_zero_pages` has zero per-store checks).
 (def- build-alienweb-elf ((out str) (alien str) (alien-run str) (irv str) (gc-size str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((os-src (cat out "/uk_os.aln"))
          (os-obj (cat out "/uk_os.o"))
@@ -190,7 +192,7 @@
          (_e (expand-s-sources (os-files) t os-src))
          (_c1 (write-file (cat app-dir "/bench_web_handlers.aln") (read-file "bench/web/bench_web_handlers.aln")))
          (_c2 (write-file app-src (read-file "bench/alien_os/uk_web/uk_alienweb.aln")))
-         (gcsz (if (> (len gc-size) 0) gc-size "2097152"))
+         (gcsz (if (> (len gc-size) 0) gc-size "524288"))
          (aw-cmd (list alien "--target" "x86-64-alienos" "--lib" "--strict-types" "-O2" "--verify-ir"
                        "--lib-dir" "lib" "--gc-size" gcsz "--file" app-src "--out-obj" app-obj)))
     (and (run-ok (list alien "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--file" os-src

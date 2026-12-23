@@ -20,6 +20,9 @@
     (K-BP-APPMODE 608) (K-BP-NDEV 616) (K-BP-MDEV 624)
     (K-RXSTAGE 768) (K-P-HEAD 528) (K-P-V10 536) (K-P-KA 544) (K-P-CL 552)
     (K-TXINFL 640) (K-RXPOST 672) (K-H-TXPUBAV 704)
+    ;; Kick policy written by the VMM (vmm_plan_vhost: 0 = always kick, 1 = shared-core halt coalescing, 2 =
+    ;; dedicated busy-polling vhost core) and the TX / RX kicks deferred to the next HLT exit (KICKMODE 1 only).
+    (K-H-KICKMODE 712) (K-H-TXDEFER 720) (K-H-RXDEFER 728)
     ;; Negotiated features, large-slot free count, live-connection bitmap (4 words), adaptive idle spin, and the
     ;; boot timeline (TSC at entry, KV store built, device live, ready). K-BP-SPIN is written by the VMM.
     (K-H-FEAT 1280) (K-H-BIGN 1288) (K-H-LIVE 1296) (K-BP-SPIN 1328) (K-H-SPIN 1336) (K-T-ENTRY 1344)
@@ -27,6 +30,17 @@
     ;; Second statistics block (8 u64 counters; order matches uk_vmm.c print_stats) and 256-bit OS ready bitmap.
     (K-S-TSO 1408) (K-S-TXOFF 1416) (K-S-RXOFF 1424) (K-S-GSODROP 1432) (K-S-SPINHIT 1440) (K-S-SPINMISS 1448)
     (K-S-BIGFULL 1456) (K-S-TSOB 1464) (K-H-RDY 1472) (K-S-TXWRAP 1504)
+    ;; Zero-copy TX (AlienOS `uk_os.o` only; zero in Wave 2): mode flag, quarantined-slot count, ZC frame and
+    ;; quarantine counters. A ZC frame (a TSO segment longer than the MSS) is a head descriptor (headers in its own
+    ;; slot) chained to a second free descriptor pointing straight into the connection's circular TX ring (no staging
+    ;; copy); segments of at most one MSS are still copied behind the headers (one descriptor per frame).
+    ;; Each connection counts its in-flight ZC frames (K-CF-ZCINFL); a closed slot with frames in flight is
+    ;; quarantined (K-H-ZCNPEND counts them) and a writer refused while its frames are in flight is marked
+    ;; K-FL-ZCWAIT (K-H-ZCWAIT counts them) until the last completion (zc_done).
+    (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544)
+    ;; Per-descriptor ZC head owner (connection index + 1, 0 = none) and chained payload descriptor (id + 1, 0 =
+    ;; none), K-Q u16 each, after the TSO slots.
+    (K-ZCOWN 8192000) (K-ZCTAIL 8192512)
     ;; Statistics block (32 u64 counters; order matches uk_vmm.c print_stats).
     (K-S-RX 256) (K-S-TX 264) (K-S-ARP 272) (K-S-HTTP 280) (K-S-OPEN 288) (K-S-CLOSE 296) (K-S-RSTTX 304)
     (K-S-RSTRX 312) (K-S-DCSUM 320) (K-S-DIP 328) (K-S-DTCP 336) (K-S-DETH 344) (K-S-HBAD 352) (K-S-RETX 360)
@@ -54,13 +68,13 @@
     (K-CF-NEXT 112) (K-CF-FLAGS 120) (K-CF-CWND 128) (K-CF-TW 136) (K-CF-RETRY 144) (K-CF-BKT 152) (K-CF-IDX 160)
     (K-CF-SMAX 168) (K-CF-FINSEQ 176) (K-CF-WL1 184) (K-CF-WL2 192) (K-CF-MAXWND 200) (K-CF-SSTH 208)
     (K-CF-SRTT 216) (K-CF-RTTVAR 224) (K-CF-RTTSEQ 232) (K-CF-RTTTS 240) (K-CF-LASTRX 248) (K-CF-TXOFF 256)
-    (K-CF-SCAN 264) (K-CF-CAACC 272) (K-CF-RECOVER 280) (K-CF-LOSSRTO 288) (K-CF-GEN 296) (K-CF-RXOFF 304) (K-CF-HDR 320)
+    (K-CF-SCAN 264) (K-CF-CAACC 272) (K-CF-RECOVER 280) (K-CF-LOSSRTO 288) (K-CF-GEN 296) (K-CF-RXOFF 304) (K-CF-ZCINFL 312) (K-CF-HDR 320)
     (K-CF-RXB 320) (K-CF-RXCAP 1728) (K-CF-TXB 2048) (K-CF-TXCAP 16384)
     ;; TCP states and connection flags.
     (K-ST-FREE 0) (K-ST-SYNRCVD 1) (K-ST-ESTAB 2) (K-ST-LASTACK 3) (K-ST-FINWAIT1 4) (K-ST-FINWAIT2 5)
     (K-ST-TIMEWAIT 6) (K-ST-CLOSING 7)
     (K-FL-CLOSEREQ 1) (K-FL-FINSENT 2) (K-FL-PEERFIN 4) (K-FL-FINEVER 8) (K-FL-PERSIST 16) (K-FL-INLOSS 32)
-    (K-FL-NEEDACK 64) (K-FL-TXWAIT 128)
+    (K-FL-NEEDACK 64) (K-FL-TXWAIT 128) (K-FL-ZCWAIT 256)
     ;; TCP flag bits and limits.
     (K-TF-FIN 1) (K-TF-SYN 2) (K-TF-RST 4) (K-TF-PSH 8) (K-TF-ACK 16) (K-MSS 1460) (K-RWND 65535)
     (K-MAXRETRY 8) (K-MINMSS 88) (K-RTO-MIN-MS 200) (K-RTO-MAX-MS 8000) (K-RTO-SYN-MS 1000) (K-IDLE-MS 60000) (K-TW-MS 1000)
@@ -69,7 +83,11 @@
     ;; virtio-mmio v2 register offsets.
     (K-M-MAGIC 0) (K-M-VER 4) (K-M-DEV 8) (K-M-DFEAT 16) (K-M-DFSEL 20) (K-M-GFEAT 32) (K-M-GFSEL 36)
     (K-M-QSEL 48) (K-M-QMAX 52) (K-M-QNUM 56) (K-M-QREADY 68) (K-M-NOTIFY 80) (K-M-STATUS 112)
-    (K-M-QDESC 128) (K-M-QDRV 144) (K-M-QDEV 160) (K-M-CFGGEN 252) (K-M-CFG 256)
+    (K-M-QDESC 128) (K-M-QDRV 144) (K-M-QDEV 160) (K-M-BATCH 240) (K-M-CFGGEN 252) (K-M-CFG 256)
+    ;; BCFG v1 batched bring-up block in the boot page (VMM: offer magic, device features, then MAC and status after
+    ;; the commit; driver: features, queue size, and both queues' desc / avail / used addresses).
+    (K-BC-OFFER 3584) (K-BC-DFEAT 3592) (K-BC-MAC 3600) (K-BC-STATUS 3608) (K-BC-GFEAT 3616) (K-BC-QNUM 3624)
+    (K-BC-Q0 3632) (K-BC-Q1 3656) (K-BC-MAGIC 1195787074)
     ;; Guest-to-VMM event and debug ports.
     (K-DBGPORT 233) (K-EVPORT 234) (K-EV-READY 256) (K-EV-FATAL 512)
     ;; PAL_META layout (64 KiB at 0x10000; exact byte offsets mirrored by uk_vmm.c, plus u64 word indices K-PMW-*).
