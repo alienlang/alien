@@ -1,12 +1,15 @@
-;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S table and C bridge fixtures imported by
+;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S/12Z table and C bridge fixtures imported by
 ;;; posix_leaf_s_test.aln: Alien models of the pre-W12L errno ladders and path walker, the generated errno_status and
 ;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves;
-;;; W12S boot_ok / intent_active tables whose expectations come from the real GC lib/db_mobile/store.aln predicates,
-;;; plus the whitebox C that checks the leaves against the retired GC host-codec FFI and the reworked open path.
+;;; W12S boot_ok / intent_active and W12Z intent_name tables whose expectations come from the real GC
+;;; lib/db_mobile/store.aln functions, the whitebox C that checks the leaves against the retired GC host-codec FFI
+;;; and the reworked adm_store_posix.c paths, and the W12Z leaf and C adapter mutant lists.
 (module posix_leaf_s_fixtures
   (import str :as s)
   (import db_mobile.store :as st)
-  (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb)
+  (import result :as res)
+  (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
+          z-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -585,11 +588,11 @@
          "  bool known = true;\n"
          "  st->faults.override_boot_mode = 1;\n"
          "  memset(st->faults.override_boot_id, 'a', sizeof(st->faults.override_boot_id)); /* no NUL: invalid */\n"
-         "  get_effective_boot(st, &known, b, sizeof(b));\n"
+         "  known = adm_store_boot_id(st, b, sizeof(b));\n"
          "  int rc = (!known && b[0] == 0) ? 0 : 184;\n"
          "  memset(st->faults.override_boot_id, 0, sizeof(st->faults.override_boot_id));\n"
          "  memset(st->faults.override_boot_id, 'a', ADM_MAX_BOOT_BYTES); /* 128 bytes + NUL: valid */\n"
-         "  get_effective_boot(st, &known, b, sizeof(b));\n"
+         "  known = adm_store_boot_id(st, b, sizeof(b));\n"
          "  if (rc == 0 && (!known || strlen(b) != ADM_MAX_BOOT_BYTES)) rc = 185;\n"
          "  if (rc == 0) rc = wb_w12s_scan(st, efd);\n"
          "  adm_store_reset_faults(st);\n"
@@ -628,8 +631,8 @@
          "  adm_store_handle_close(&h);\n"
          "  return rc;\n}\n"))
 
-  ;; W12S whitebox part 3: open_select_ed over garbage, created-only, and .destroying editions (selection fd and
-  ;; product ownership, garbage removal, CORRUPT on two live editions) with an fd-leak check via /proc/self/fd.
+  ;; W12S whitebox part 3: open_select_ed over garbage and created-only editions (selection fd and product
+  ;; ownership, garbage removal, CORRUPT on two live editions) with an fd-leak check via /proc/self/fd.
   (def- s-wb-select () -> str
     (cat "static int wb_nfds(void) {\n"
          "  DIR *d = opendir(\"/proc/self/fd\");\n"
@@ -768,4 +771,529 @@
          "  if (rc == 0) rc = wb_w12s_dirty(st, tree);\n"
          "  if (rc == 0) rc = wb_w12s_select(st, tree);\n"
          "  if (rc == 0) rc = wb_w12s_products(st, tree);\n"
-         "  return rc;\n}\n")))
+         "  return rc;\n}\n"))
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 12Z: the .intent-failed-* marker name table (every expectation from the real GC lib/db_mobile/store.aln
+  ;; intent-failed-filename at generation time), its bridge and guard-page check, the adm_store_posix.c whitebox
+  ;; (effective boot, marker records, manifest/log pins, vec ancestry, named flushes, cache eviction, log ledger, delete
+  ;; batches), the slim whitebox driver main the C adapter mutant gate rebuilds per mutant, and both mutant lists.
+  ;; ---------------------------------------------------------------------------
+
+  ;; GC marker name for boot b (nil = boot unknown; a negative bl reads as an invalid boot), or nil on Err.
+  (def- z-want ((b (? str)) (bl i64)) -> (? str)
+    (if (and (not (null b)) (fx< bl 0))
+      nil
+      (match (st/intent-failed-filename (not (null b)) (if (null b) "" b))
+        ((res/Ok n) n)
+        ((res/Err _) nil))))
+
+  ;; Output capacity k as (C literal, Alien proxy) for a name of nl bytes: 0 the exact name + NUL fit, 1 one byte
+  ;; short, then the real 160-byte C buffer, the 320-byte bridge buffer, the 16 / 15 floor edges, 0, -1, and extremes.
+  (def- z-cap ((k i64) (nl i64)) -> (vec any)
+    (cond
+      ((fx= k 0) (vec (str (fx+ nl 1)) (fx+ nl 1)))
+      ((fx= k 1) (vec (str nl) nl))
+      (t (at (vec (vec "160" 160) (vec "320" 320) (vec "16" 16) (vec "15" 15) (vec "0" 0) (vec "-1" -1)
+                  (vec "INT64_MIN" -1000000000) (vec "INT64_MAX" 1000000000))
+             (fx- k 2)))))
+
+  ;; Name length the capacity edges straddle: the GC name when valid, else the length an accepted name would have.
+  (def- z-nl ((b (? str)) (bl i64)) -> i64
+    (let ((w (z-want b bl)))
+      (cond
+        ((not (null w)) (len w))
+        ((null b) 22)
+        (t (fx+ 15 (if (fx< bl 0) 0 bl))))))
+
+  ;; One ZName row { b, bl, cap, onull, want, wname } for boot b (NULL = unknown) of length bl into an out of
+  ;; capacity c (a NULL out when onull); wname is the exact expected NUL-terminated name, or NULL on reject.
+  (def- z-line ((b (? str)) (bl i64) (c (vec any)) (onull bool)) -> str
+    (let* ((w (z-want b bl))
+           (ok (and (not onull) (not (null w)) (fx>= (at c 1) (fx+ (len w) 1)))))
+      (cat "  { " (s-cstr b) ", " (str bl) ", " (at c 0) ", " (if onull "1" "0") ", " (if ok (str (len w)) "-1") ", "
+           (if ok (s-cstr w) "NULL") " },\n")))
+
+  ;; Fixed rows: every W12S boot template and the unknown boot at all 10 capacities, then NULL-out, negative-length,
+  ;; and NULL-boot-with-length rows.
+  (def- z-fixed ((bv (vec any)) (i i64) (acc (list str))) -> (list str)
+    (let ((n (fx* 10 (fx+ (len bv) 1))))
+      (if (fx>= i n)
+        (append (list (z-line "bootA" 5 (z-cap 2 0) t) (z-line nil 0 (z-cap 2 0) t)
+                      (z-line "bootA" -1 (z-cap 2 0) nil) (z-line "bootA" -5 (z-cap 3 0) nil)
+                      (z-line nil 5 (z-cap 2 0) nil) (z-line nil -1 (z-cap 0 22) nil))
+                acc)
+        (let* ((j (fx/ i 10)) (b (if (fx< j (len bv)) (at bv j) nil)) (bl (if (null b) 0 (len b))))
+          (z-fixed bv (fx+ i 1) (cons (z-line b bl (z-cap (fxmod i 10) (z-nl b bl)) nil) acc))))))
+
+  ;; 4,000 LCG rows: a drawn (mutated) boot id, or 1 in 16 the unknown boot, at a drawn capacity.
+  (def- z-loop ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+    (if (fx>= i 4000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2))
+             (b (if (fx= (fxmod (fx/ x2 8) 16) 0) nil (s-boot-draw bv x1)))
+             (bl (if (null b) 0 (len b))))
+        (z-loop bv (fx+ i 1) x3 (cons (z-line b bl (z-cap (fxmod (fx/ x3 8) 10) (z-nl b bl)) nil) acc)))))
+
+  ;; One ZOv overlap row { b, bl, d, cap, want, wname }: boot b sits at out + d inside the same buffer as out (d = 0
+  ;; is out == b; d < 0 puts out after b) and out has capacity c; the expectation comes from the GC codec.
+  (def- z-ov-line ((b str) (d i64) (c i64)) -> str
+    (let* ((w (z-want b (len b))) (ok (and (not (null w)) (fx>= c (fx+ (len w) 1)))))
+      (cat "  { " (s-cstr b) ", " (str (len b)) ", " (str d) ", " (str c) ", " (if ok (str (len w)) "-1") ", "
+           (if ok (s-cstr w) "NULL") " },\n")))
+
+  ;; Overlap rows: 5 boots (1, 20, 36, and 128 valid bytes, then an invalid one) x 11 offsets of b from out (same
+  ;; buffer, b inside, at, and past the 15-byte prefix, out after b) x 3 capacities (160, exact name + NUL, one short).
+  (def- z-ov-rows ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 165)
+      acc
+      (let* ((b (at (vec "x" "0123456789abcdefghij" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" (s/repeat "q" 128)
+                         "bad/boot")
+                    (fx/ i 33)))
+             (d (at (vec 0 1 4 14 15 16 20 -1 -4 -15 -20) (fxmod (fx/ i 3) 11)))
+             (n (fx+ 15 (len b))))
+        (z-ov-rows (fx+ i 1) (cons (z-ov-line b d (at (vec 160 (fx+ n 1) n) (fxmod i 3))) acc)))))
+
+  ;; The Wave 12Z marker name table and the overlapping-buffer table as C source.
+  (def z-tables () -> str
+    (let ((bv (s-boots)))
+      (cat "typedef struct ZName { const char *b; int64_t bl, cap, onull, want; const char *wn; } ZName;\n"
+           (w-join (cons "static const ZName k_zname[] = {\n"
+                         (append (reverse (z-fixed bv 0 nil)) (append (reverse (z-loop bv 0 2027 nil)) (list "};\n"))))
+                   (strbuf-new 1048576))
+           "typedef struct ZOv { const char *b; int64_t bl, d, cap, want; const char *wn; } ZOv;\n"
+           (w-join (cons "static const ZOv k_zov[] = {\n" (reverse (cons "};\n" (z-ov-rows 0 nil))))
+                   (strbuf-new 65536)))))
+
+  ;; W12Z C bridge: the overlapping-buffer rows first (the whole 512-byte buffer must hold the placed boot plus exactly
+  ;; the name + NUL at out, or stay untouched), then every table row with byte-exact output.
+  (def z-bridge () -> str
+    (cat "static uint8_t g_zo[320], g_ze[320], g_zv[512], g_zw[512];\n"
+         "static int z_ovl(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_zov); i++) {\n"
+         "    const ZOv *c = &k_zov[i];\n"
+         "    uint8_t *out = g_zv + 192;\n"
+         "    uint8_t *b = out + c->d;\n"
+         "    w_fill(g_zv, 512);\n"
+         "    w_copy(b, (const uint8_t *)c->b, c->bl);\n"
+         "    w_copy(g_zw, g_zv, 512);\n"
+         "    int64_t got = adm_sp_s_intent_name(out, c->cap, b, c->bl);\n"
+         "    W_EQ(\"w12z overlap intent_name\", i, got, c->want);\n"
+         "    if (c->wn != NULL) w_copy(g_zw + 192, (const uint8_t *)c->wn, c->want + 1);\n"
+         "    W_EQ(\"w12z overlap intent_name bytes\", i, w_same(g_zv, g_zw, 512), 1);\n"
+         "  }\n"
+         "  return 0;\n}\n"
+         "static int z_run(void) {\n"
+         "  int rc = z_ovl();\n"
+         "  if (rc != 0) return rc;\n"
+         "  for (int64_t i = 0; i < W_N(k_zname); i++) {\n"
+         "    const ZName *c = &k_zname[i];\n"
+         "    w_fill(g_zo, 320);\n"
+         "    w_fill(g_ze, 320);\n"
+         "    int64_t got = adm_sp_s_intent_name(c->onull ? NULL : g_zo, c->cap, (const uint8_t *)c->b, c->bl);\n"
+         "    W_EQ(\"w12z intent_name\", i, got, c->want);\n"
+         "    if (c->wn != NULL) w_copy(g_ze, (const uint8_t *)c->wn, c->want + 1);\n"
+         "    W_EQ(\"w12z intent_name bytes\", i, w_same(g_zo, g_ze, 320), 1);\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W12Z hosted guard: each name lands flush against a PROT_NONE page end (exact name + NUL capacity) from a boot id
+  ;; that ends flush against another; one byte less capacity is rejected with the buffer untouched.
+  (def z-guard () -> str
+    (cat "static int z_guard(uint8_t *m, size_t pg, uint8_t *o) {\n"
+         "  static const char *const bt[4] = { \"bootA\", \"x\", \"6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b\", NULL };\n"
+         "  for (int k = 0; k < 4; k++) {\n"
+         "    int64_t bl = (bt[k] != NULL) ? l_len(bt[k]) : 0;\n"
+         "    uint8_t *b = (bt[k] != NULL) ? m + pg - (size_t)bl : NULL;\n"
+         "    if (b != NULL) w_copy(b, (const uint8_t *)bt[k], bl);\n"
+         "    int64_t n = 15 + ((b != NULL) ? bl : 7);\n"
+         "    uint8_t *out = o + pg - (size_t)(n + 1);\n"
+         "    int64_t got = adm_sp_s_intent_name(out, n + 1, b, bl);\n"
+         "    const uint8_t *tail = (b != NULL) ? b : (const uint8_t *)\"unknown\";\n"
+         "    int64_t bad = (got != n || out[n] != 0 || !w_same(out + 15, tail, n - 15));\n"
+         "    if (bad) return w_bad(\"w12z guard intent_name\", k, got, n);\n"
+         "    got = adm_sp_s_intent_name(out + 1, n, b, bl);\n"
+         "    if (got != -1 || out[1] != 'i' || out[n] != 0) {\n"
+         "      return w_bad(\"w12z guard intent_name short\", k, got, -1);\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W12Z whitebox part 1: helpers (a sized file, a fresh dir fd, the open fd count, a handle over a dup'd dir fd, an
+  ;; override boot) and the effective boot borrowed in place, adm_store_boot_id's legacy copy semantics, the marker
+  ;; names record_intent_quarantine writes for a known, unknown (mode 2), and invalid boot, and the boot that
+  ;; record_data_quarantine stores in .write-failed.
+  (def- z-wb-boot () -> str
+    (cat "static int z_put(int dfd, const char *n, size_t len) {\n"
+         "  static const uint8_t zb[64];\n"
+         "  int fd = openat(dfd, n, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);\n"
+         "  int rc = (fd >= 0 && write(fd, zb, len) == (ssize_t)len) ? 0 : -1;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  return rc;\n}\n"
+         "static int z_dir(const char *tree, const char *d) {\n"
+         "  char p[700];\n"
+         "  snprintf(p, sizeof(p), \"%s/%s\", tree, d);\n"
+         "  return (mk(p) == 0) ? open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n}\n"
+         "static int z_nfds(void) {\n"
+         "  DIR *d = opendir(\"/proc/self/fd\");\n"
+         "  if (d == NULL) return -1;\n"
+         "  int n = 0;\n"
+         "  while (readdir(d) != NULL) n++;\n"
+         "  closedir(d);\n"
+         "  return n;\n}\n"
+         "static void z_handle(AdmStoreHandle *h, AdmStore *st, int efd, uint8_t dm) {\n"
+         "  handle_init_fds(h);\n"
+         "  h->store = st;\n"
+         "  h->writable = true;\n"
+         "  h->dur_mode = dm;\n"
+         "  h->ed_fd = dup(efd);\n}\n"
+         "static void z_boot(AdmStore *st, int mode, const char *b) {\n"
+         "  st->faults.override_boot_mode = mode;\n"
+         "  snprintf(st->faults.override_boot_id, sizeof(st->faults.override_boot_id), \"%s\", b);\n}\n"
+         "static const char *const k_zid = \"0123456789abcdef\";\n"
+         "static int z_eff(AdmStore *st) {\n"
+         "  const uint8_t *b = NULL;\n"
+         "  char out[8];\n"
+         "  z_boot(st, 1, \"bootZ\");\n"
+         "  if (eff_boot(st, &b) != 5 || b == NULL || memcmp(b, \"bootZ\", 5) != 0) return 301;\n"
+         "  if (!adm_store_boot_id(st, out, 3u) || out[0] != 0) return 302; /* known, too long for 3 bytes */\n"
+         "  if (!adm_store_boot_id(st, out, 6u) || strcmp(out, \"bootZ\") != 0) return 303;\n"
+         "  z_boot(st, 1, \"bad/boot\");\n"
+         "  if (eff_boot(st, &b) != -1 || b != NULL) return 304;\n"
+         "  /* mode 2 over a seeded valid cached boot: a mode-2-reads-known bug fails on every host, with or\n"
+         "   * without a kernel boot id; the real cached boot is restored before any other check */\n"
+         "  bool known0 = st->boot_known;\n"
+         "  char id0[sizeof(st->boot_id)];\n"
+         "  memcpy(id0, st->boot_id, sizeof(id0));\n"
+         "  st->boot_known = true;\n"
+         "  snprintf(st->boot_id, sizeof(st->boot_id), \"%s\", \"bootK\");\n"
+         "  z_boot(st, 2, \"bootZ\");\n"
+         "  int rc = (eff_boot(st, &b) != -1 || b != NULL) ? 305 : 0;\n"
+         "  if (rc == 0 && (adm_store_boot_id(st, out, sizeof(out)) || out[0] != 0)) rc = 313;\n"
+         "  st->boot_known = known0;\n"
+         "  memcpy(st->boot_id, id0, sizeof(id0));\n"
+         "  return rc;\n}\n"
+         "static int z_markers(AdmStore *st, int efd) {\n"
+         "  z_boot(st, 1, \"bootZ\");\n"
+         "  record_intent_quarantine(st, efd, \"wbz\", k_zid);\n"
+         "  if (faccessat(efd, \".intent-failed-bootZ\", F_OK, 0) != 0) return 306;\n"
+         "  z_boot(st, 2, \"\");\n"
+         "  record_intent_quarantine(st, efd, \"wbz\", k_zid);\n"
+         "  if (faccessat(efd, \".intent-failed-unknown\", F_OK, 0) != 0) return 307;\n"
+         "  if (unlinkat(efd, \".intent-failed-unknown\", 0) != 0) return 308;\n"
+         "  z_boot(st, 1, \"bad/boot\"); /* an invalid override reads as unknown */\n"
+         "  record_intent_quarantine(st, efd, \"wbz\", k_zid);\n"
+         "  if (faccessat(efd, \".intent-failed-unknown\", F_OK, 0) != 0 || count_entries(efd) != 2) return 309;\n"
+         "  z_boot(st, 1, \"bootZ\");\n"
+         "  record_data_quarantine(st, efd, \"wbz\", k_zid);\n"
+         "  if (read_disk_wf_boot_cmp(st, efd, \"wbz\", k_zid) != 0) return 310; /* .write-failed holds bootZ */\n"
+         "  z_boot(st, 1, \"bootY\");\n"
+         "  if (read_disk_wf_boot_cmp(st, efd, \"wbz\", k_zid) != 1) return 311;\n"
+         "  z_boot(st, 2, \"\");\n"
+         "  return (read_disk_wf_boot_cmp(st, efd, \"wbz\", k_zid) == 2) ? 0 : 312; /* one side unknown */\n}\n"
+         "static int wb_w12z_boot(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w12zb\");\n"
+         "  if (efd < 0) return 300;\n"
+         "  int rc = z_eff(st);\n"
+         "  if (rc == 0) rc = z_markers(st, efd);\n"
+         "  adm_store_reset_faults(st);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12Z whitebox part 2: open_pin_writable_fds over manifest.0, manifest.1 (hard-linked first: CORRUPT), and a
+  ;; hard-linked 7-byte log-1.adml (pinned: only manifests must be single-linked) with its ledger at the log's size,
+  ;; under the probe-all, manifest.0-only, and log-only scan masks and a read-only handle, with no fd leak.
+  (def- z-wb-pin () -> str
+    (cat "typedef struct ZPin { AdmStatus s; bool m0, m1, lg, lact; uint64_t lseq, lend; } ZPin;\n"
+         "static ZPin z_pin(AdmStore *st, int efd, bool scan_ok, uint32_t mask, bool wr) {\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  h.writable = wr;\n"
+         "  AdmEdScanCache sc = { .scan_ok = scan_ok, .saw_mask = mask, .h = &h };\n"
+         "  ZPin r = { ADM_ERR_IO, false, false, false, false, 0u, 0u };\n"
+         "  if (h.ed_fd >= 0) r.s = open_pin_writable_fds(st, &h, &sc);\n"
+         "  r.m0 = h.m0_fd >= 0;\n"
+         "  r.m1 = h.m1_fd >= 0;\n"
+         "  r.lg = h.active_log_fd >= 0;\n"
+         "  r.lact = h.logs[0].active;\n"
+         "  r.lseq = h.active_log_seq;\n"
+         "  r.lend = h.logs[0].end_offset;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  return r;\n}\n"
+         "static int z_pins(AdmStore *st, int efd) {\n"
+         "  if (z_put(efd, \"manifest.0\", 4u) != 0 || z_put(efd, \"manifest.1\", 4u) != 0) return 321;\n"
+         "  if (z_put(efd, \"log-1.adml\", 7u) != 0) return 321;\n"
+         "  if (linkat(efd, \"log-1.adml\", efd, \"l1.lnk\", 0) != 0) return 321;\n"
+         "  if (linkat(efd, \"manifest.1\", efd, \"m1.lnk\", 0) != 0) return 321;\n"
+         "  ZPin p = z_pin(st, efd, false, 0u, true);\n"
+         "  if (p.s != ADM_ERR_CORRUPT) return 322; /* a hard-linked manifest is never pinned */\n"
+         "  if (unlinkat(efd, \"m1.lnk\", 0) != 0) return 321;\n"
+         "  p = z_pin(st, efd, false, 0u, true);\n"
+         "  if (p.s != ADM_OK || !p.m0 || !p.m1 || !p.lg || !p.lact || p.lseq != 1u || p.lend != 7u) return 323;\n"
+         "  p = z_pin(st, efd, true, 32u, true); /* the scan saw manifest.0 only */\n"
+         "  if (p.s != ADM_OK || !p.m0 || p.m1 || p.lg || p.lact) return 324;\n"
+         "  p = z_pin(st, efd, true, 128u, true); /* log-1.adml only: no manifest is CORRUPT before the log */\n"
+         "  if (p.s != ADM_ERR_CORRUPT || p.lg) return 325;\n"
+         "  p = z_pin(st, efd, false, 0u, false);\n"
+         "  return (p.s == ADM_OK && !p.m0 && !p.m1 && !p.lg) ? 0 : 326;\n}\n"
+         "static int wb_w12z_pin(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w12zp\");\n"
+         "  if (efd < 0) return 320;\n"
+         "  int fds0 = z_nfds();\n"
+         "  int rc = z_pins(st, efd);\n"
+         "  if (rc == 0 && (fds0 < 0 || z_nfds() != fds0)) rc = 327;\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12Z whitebox part 3: vec_check_parent_outside_managed rejects the edition dir, a dir under it, and its
+  ;; vec_staging (with a cached and with an fstat-probed edition identity), accepts an outside dir and "/", and fails
+  ;; closed with no edition identity at all, with no fd leak.
+  (def- z-wb-vec () -> str
+    (cat "static int z_vec_one(AdmStoreHandle *h, const char *p, AdmStatus want) {\n"
+         "  int pfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);\n"
+         "  AdmStatus s = (pfd >= 0) ? vec_check_parent_outside_managed(h, pfd) : ADM_ERR_IO;\n"
+         "  if (pfd >= 0) close(pfd);\n"
+         "  return s == want;\n}\n"
+         "static int z_vec_pass(AdmStoreHandle *h, const char *e, const char *o) {\n"
+         "  static const char *const sfx[3] = { \"\", \"/sub\", \"/vec_staging\" };\n"
+         "  char p[800];\n"
+         "  for (int i = 0; i < 3; i++) {\n"
+         "    snprintf(p, sizeof(p), \"%s%s\", e, sfx[i]);\n"
+         "    if (!z_vec_one(h, p, ADM_ERR_BAD_ARG)) return 331 + i;\n"
+         "  }\n"
+         "  return (z_vec_one(h, o, ADM_OK) && z_vec_one(h, \"/\", ADM_OK)) ? 0 : 334;\n}\n"
+         "static int wb_w12z_vec(AdmStore *st, const char *tree) {\n"
+         "  char e[700];\n"
+         "  char o[700];\n"
+         "  snprintf(e, sizeof(e), \"%s/w12zv\", tree);\n"
+         "  snprintf(o, sizeof(o), \"%s/w12zvo\", tree);\n"
+         "  int efd = z_dir(tree, \"w12zv\");\n"
+         "  if (efd < 0 || mk(o) != 0) return 330;\n"
+         "  int rc = (mkdirat(efd, \"vec_staging\", 0700) == 0 && mkdirat(efd, \"sub\", 0700) == 0) ? 0 : 330;\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init_fds(&h);\n"
+         "  h.store = st;\n"
+         "  h.ed_fd = efd;\n"
+         "  int fds0 = z_nfds();\n"
+         "  if (rc == 0) rc = z_vec_pass(&h, e, o); /* identity probed by fstat(ed_fd) */\n"
+         "  struct stat es;\n"
+         "  h.ed_stat_valid = (fstat(efd, &es) == 0);\n"
+         "  h.ed_dev = (uint64_t)es.st_dev;\n"
+         "  h.ed_ino = (uint64_t)es.st_ino;\n"
+         "  h.ed_fd = -1; /* the cached identity alone still rejects the edition dir and its subtree */\n"
+         "  if (rc == 0 && (!h.ed_stat_valid || !z_vec_one(&h, e, ADM_ERR_BAD_ARG))) rc = 335;\n"
+         "  h.ed_fd = efd;\n"
+         "  if (rc == 0) rc = z_vec_pass(&h, e, o);\n"
+         "  h.ed_fd = -1;\n"
+         "  h.ed_stat_valid = false;\n"
+         "  if (rc == 0 && !z_vec_one(&h, o, ADM_ERR_BAD_ARG)) rc = 336; /* no edition identity: fail closed */\n"
+         "  if (rc == 0 && (fds0 < 0 || z_nfds() != fds0)) rc = 337;\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12Z whitebox part 4: flush_named flushes a directory (is_dir) and a regular file once each and fails without a
+  ;; flush on a directory, FIFO, or missing name opened as a file; edition_dir_barrier fails on a non-regular marker;
+  ;; delete_edition_contents_except_depth removes vec_staging as a directory, files first, next to plain files.
+  (def- z-wb-flush () -> str
+    (cat "static int z_flush(AdmStore *st, int dfd) {\n"
+         "  if (z_put(dfd, \"f\", 1u) != 0 || mkdirat(dfd, \"d\", 0700) != 0) return 340;\n"
+         "  if (mkfifoat(dfd, \"q\", 0600) != 0) return 340;\n"
+         "  uint64_t ff = st->faults.flush_file_count;\n"
+         "  uint64_t fd0 = st->faults.flush_dir_count;\n"
+         "  if (flush_named(st, dfd, \"f\", false) != 0 || flush_named(st, dfd, \"d\", true) != 0) return 341;\n"
+         "  if (st->faults.flush_file_count != ff + 1u || st->faults.flush_dir_count != fd0 + 1u) return 342;\n"
+         "  if (flush_named(st, dfd, \"d\", false) != -1 || flush_named(st, dfd, \"q\", false) != -1) return 343;\n"
+         "  if (flush_named(st, dfd, \"nope\", false) != -1 || flush_named(st, dfd, \"f\", true) != -1) return 344;\n"
+         "  if (st->faults.flush_file_count != ff + 1u || st->faults.flush_dir_count != fd0 + 1u) return 345;\n"
+         "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
+         "  uint8_t c = ADM_DUR_CLASS_NONE; /* no ancestry flush: the marker files and the dirs only */\n"
+         "  if (edition_dir_barrier(st, dfd, dfd, dfd, m, c, \"f\", \"d\") != ADM_ERR_PERSIST_FAILED) return 346;\n"
+         "  AdmStatus s = edition_dir_barrier(st, dfd, dfd, dfd, m, c, \"f\", NULL);\n"
+         "  return (s == ADM_OK) ? 0 : 347;\n}\n"
+         "static int z_del(AdmStore *st, int efd) {\n"
+         "  int vfd = (mkdirat(efd, \"vec_staging\", 0700) == 0) ? open_dir_at(efd, \"vec_staging\") : -1;\n"
+         "  int rc = (vfd >= 0 && touch_at(vfd, \"v1\") == 0 && touch_at(efd, \"f1\") == 0) ? 0 : 381;\n"
+         "  if (vfd >= 0) close(vfd);\n"
+         "  if (rc == 0 && touch_at(efd, \".keep\") != 0) rc = 381;\n"
+         "  if (rc == 0 && delete_edition_contents_except_depth(st, efd, \".keep\", true) != ADM_OK) rc = 382;\n"
+         "  if (rc == 0 && (count_entries(efd) != 1 || faccessat(efd, \".keep\", F_OK, 0) != 0)) rc = 383;\n"
+         "  return rc;\n}\n"
+         "static int wb_w12z_flush(AdmStore *st, const char *tree) {\n"
+         "  int dfd = z_dir(tree, \"w12zf\");\n"
+         "  int efd = z_dir(tree, \"w12zd\");\n"
+         "  int rc = (dfd < 0 || efd < 0) ? 340 : z_flush(st, dfd);\n"
+         "  if (rc == 0) rc = z_del(st, efd);\n"
+         "  if (dfd >= 0) close(dfd);\n"
+         "  if (efd >= 0) close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12Z whitebox part 5: a full LRU (16 dirty slots) evicts its least recent slot on the 17th file: a clean flush
+  ;; retires it through the early-flush table (no second file flush), close_file frees one fd, and a failed flush
+  ;; closes the slot, poisons the handle, and fails PERSIST; in mode NONE flush_file still retires an early entry.
+  (def- z-wb-cache () -> str
+    (cat "static char g_zn[24];\n"
+         "static const char *z_seg(int i) {\n"
+         "  snprintf(g_zn, sizeof(g_zn), \"seg-%d-0.adms\", i);\n"
+         "  return g_zn;\n}\n"
+         "static AdmStatus z_wr(AdmStoreHandle *h, int i) {\n"
+         "  return adm_store_handle_write_file(h, z_seg(i), 0u, (const uint8_t *)\"z\", 1u, true);\n}\n"
+         "static int z_fill(AdmStoreHandle *h) {\n"
+         "  for (int i = 1; i <= 16; i++) {\n"
+         "    if (z_wr(h, i) != ADM_OK) return -1;\n"
+         "  }\n"
+         "  return 0;\n}\n"
+         "static int z_evict_ok(AdmStore *st, AdmStoreHandle *h) {\n"
+         "  if (z_fill(h) != 0) return 351;\n"
+         "  uint64_t ff = st->faults.flush_file_count;\n"
+         "  if (z_wr(h, 17) != ADM_OK) return 352;\n"
+         "  if (st->faults.flush_file_count != ff + 1u || h->early_flushed == NULL) return 353; /* seg-1 evicted */\n"
+         "  AdmStatus s = adm_store_handle_flush_file(h, z_seg(1)); /* retired early: no second file flush */\n"
+         "  if (s != ADM_OK || st->faults.flush_file_count != ff + 1u) return 354;\n"
+         "  int fds0 = z_nfds();\n"
+         "  if (adm_store_handle_close_file(h, z_seg(2)) != ADM_OK || z_nfds() != fds0 - 1) return 355;\n"
+         "  return 0;\n}\n"
+         "static int z_evict_bad(AdmStore *st, AdmStoreHandle *h) {\n"
+         "  if (z_fill(h) != 0) return 356;\n"
+         "  int fds0 = z_nfds();\n"
+         "  st->faults.fail_op = ADM_FAULT_FILE_FLUSH;\n"
+         "  st->faults.fail_errno = EIO;\n"
+         "  st->faults.fail_once = true;\n"
+         "  AdmStatus s = z_wr(h, 18);\n"
+         "  adm_store_reset_faults(st);\n"
+         "  if (s != ADM_ERR_PERSIST_FAILED || !h->poisoned) return 357;\n"
+         "  if (z_nfds() != fds0 - 1) return 358; /* only the victim's fd closed, the quarantine record leaks none */\n"
+         "  int used = 0;\n"
+         "  for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) used += h->cache[i].used ? 1 : 0;\n"
+         "  return (used == 15) ? 0 : 359;\n}\n"
+         "static int wb_w12z_cache(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w12zc\");\n"
+         "  if (efd < 0) return 350;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NORMAL);\n"
+         "  int rc = z_evict_ok(st, &h);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NORMAL);\n"
+         "  if (rc == 0) rc = z_evict_bad(st, &h);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  early_flush_record(&h, z_seg(5));\n"
+         "  AdmStatus s = adm_store_handle_flush_file(&h, z_seg(5));\n"
+         "  if (rc == 0 && (s != ADM_OK || early_flush_consume(&h, z_seg(5)))) rc = 360;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12Z whitebox part 6: flush_log in mode NONE starts a missing ledger at the fstat size of the active log and at
+  ;; the opened size of an inactive one (whose fd is closed again), and a missing log is NOT_FOUND.
+  (def- z-wb-log () -> str
+    (cat "static uint64_t z_lend(AdmStoreHandle *h, uint64_t seq) {\n"
+         "  AdmLogLedger *lg = find_log_ledger(h, seq);\n"
+         "  return (lg != NULL) ? lg->end_offset : UINT64_MAX;\n}\n"
+         "static int wb_w12z_log(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w12zl\");\n"
+         "  if (efd < 0) return 370;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  int rc = (z_put(efd, \"log-3.adml\", 11u) == 0 && z_put(efd, \"log-4.adml\", 5u) == 0) ? 0 : 371;\n"
+         "  h.active_log_fd = openat(efd, \"log-3.adml\", O_RDWR | O_CLOEXEC);\n"
+         "  h.active_log_seq = 3u;\n"
+         "  uint64_t lsn = 9u;\n"
+         "  if (rc == 0 && (adm_store_handle_flush_log(&h, 3u, &lsn) != ADM_OK || z_lend(&h, 3u) != 11u)) rc = 372;\n"
+         "  int fds0 = z_nfds();\n"
+         "  if (rc == 0 && (adm_store_handle_flush_log(&h, 4u, &lsn) != ADM_OK || z_lend(&h, 4u) != 5u)) rc = 373;\n"
+         "  if (rc == 0 && (fds0 < 0 || z_nfds() != fds0)) rc = 374;\n"
+         "  if (rc == 0 && adm_store_handle_flush_log(&h, 5u, &lsn) != ADM_ERR_NOT_FOUND) rc = 375;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; All W12Z whitebox C (needs the whitebox prelude helpers) and its wb_w12z runner.
+  (def z-wb () -> str
+    (cat (z-wb-boot) (z-wb-pin) (z-wb-vec) (z-wb-flush) (z-wb-cache) (z-wb-log)
+         "static int wb_w12z(AdmStore *st, const char *tree) {\n"
+         "  int rc = wb_w12z_boot(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12z_pin(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12z_vec(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12z_flush(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12z_cache(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
+         "  return rc;\n}\n"))
+
+  ;; Slim W12Z whitebox main (after the whitebox prelude and z-wb) that the C adapter mutant gate rebuilds against
+  ;; each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z; prints one [PASS] or [FAIL] line.
+  (def z-main () -> str
+    (cat "int main(int argc, char **argv) {\n"
+         "  if (argc < 2) return 2;\n"
+         "  char root[700];\n"
+         "  snprintf(root, sizeof(root), \"%s/zroot\", argv[1]);\n"
+         "  AdmStore st;\n"
+         "  if (mk(argv[1]) != 0 || mk(root) != 0 || adm_store_init(&st, root, argv[1]) != ADM_OK) return 4;\n"
+         "  int rc = wb_w12z(&st, argv[1]);\n"
+         "  adm_store_destroy(&st);\n"
+         "  if (rc != 0) {\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z check %d\\n\", rc);\n"
+         "    return 1;\n"
+         "  }\n"
+         "  printf(\"[PASS] posix_leaf_s w12z whitebox\\n\");\n"
+         "  return 0;\n}\n"))
+
+  ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def z-leaf-mutants () -> (list (vec any))
+    (list (vec "unknown sentinel misspelt" "(put-u64! st 0 31093567915781749)" "(put-u64! st 0 31093567915781748)"
+               "w12z intent_name bytes case 390 got 0 want 1")
+          (vec "invalid boot id named" "(if (= (call-leaf adm_sp_s_boot_ok b) 0) (return -1))"
+               "(if (< (call-leaf adm_sp_s_boot_ok b) 0) (return -1))"
+               "w12z overlap intent_name case 132 got 23 want -1")
+          (vec "unknown boot rejected" "(put-u64! st 0 31093567915781749)" "(return -1)"
+               "w12z intent_name case 390 got -1 want 22")
+          (vec "prefix tail word" "(put-u64! out 7 3270850745676686893)" "(put-u64! out 7 3270850745676686892)"
+               "w12z overlap intent_name bytes case 0 got 0 want 1")
+          (vec "name length off by one" "(return (+ 15 k))" "(return (+ 16 k))"
+               "w12z overlap intent_name case 0 got 17 want 16")
+          (vec "boot copied one byte late" "(put! out (+ 15 i) (at st i))" "(put! out (+ 16 i) (at st i))"
+               "w12z overlap intent_name bytes case 0 got 0 want 1")
+          (vec "boot read in place (no stack staging)" "(at st i)" "(at b i)"
+               "w12z overlap intent_name bytes case 33 got 0 want 1")
+          (vec "prefix stored before the boot is read" "(local-buf st 128)"
+               "(local-buf st 128)\n  (put-u64! out 0 3275364211029338414)"
+               "w12z overlap intent_name case 0 got -1 want 16")
+          (vec "bad errno table read as untabled" "(if (= k -2) (return -1))" "(if (= k -3) (return -1))"
+               "w12l errno_status case 8556 got -7 want -1")))
+
+  ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
+  ;; exact first "[FAIL] posix_leaf_s w12z check <n>" line the slim whitebox driver must print for it).
+  (def z-c-mutants () -> (list (vec any))
+    (list (vec "unknown boot keeps its pointer" "*out = ok ? (const uint8_t *)src : NULL;"
+               "*out = (const uint8_t *)src;" "304")
+          (vec "mode 2 boot reads as known" "((store->faults.override_boot_mode != 2) && store->boot_known)"
+               "store->boot_known" "305")
+          (vec "invalid override boot accepted" "adm_sp_s_boot_ok((const uint8_t *)src, sl) != 0" "sl > 0" "304")
+          (vec "known boot named as unknown" "(int64_t)sizeof(fname), b, bl) > 0)"
+               "(int64_t)sizeof(fname), NULL, bl) > 0)" "306")
+          (vec ".write-failed records an unknown boot"
+               "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"
+               "310")
+          (vec "hard-linked manifest.1 pinned" "(i < 2 && st.st_nlink != 1)" "(i < 1 && st.st_nlink != 1)" "322")
+          (vec "hard-linked log-1.adml rejected" "(i < 2 && st.st_nlink != 1)" "(st.st_nlink != 1)" "323")
+          (vec "log ledger starts at 0" ".end_offset = (uint64_t)st.st_size };" ".end_offset = 0u };" "323")
+          (vec "manifest.1 pinned without its scan bit" "(need & (32u << i))" "(need & (32u << (i & 2)))" "324")
+          (vec "manifest-free pin accepted" "if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0)"
+               "if (i == 3 && out->m0_fd < 0 && out->m1_fd < 0)" "325")
+          (vec "vec probe pair misplaced" "(void)vec_ident(mv + 6, &st);" "(void)vec_ident(mv + 5, &st);" "334")
+          (vec "vec edition identity misplaced" "mv[0] = vec_ident(mv + 1, &st);" "mv[0] = vec_ident(mv + 4, &st);"
+               "331")
+          (vec "flush_named skips the regular-file check" "(is_dir || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)))"
+               "(is_dir || fstat(fd, &st) == 0)" "343")
+          (vec "flush_named opens files as dirs" "int fd = is_dir ? open_dir_nf(dirfd, name) : open_ro_nf(dirfd, name);"
+               "int fd = open_dir_nf(dirfd, name);" "341")
+          (vec "vec_staging unlinked as a file" "batch[i], sfd >= 0, &was_present)" "batch[i], false, &was_present)"
+               "382")
+          (vec "failed eviction leaves the handle unpoisoned" "    if (!bad) return ADM_OK;\n    h->poisoned = true;"
+               "    if (!bad) return ADM_OK;\n    h->poisoned = false;" "357")
+          (vec "reset slot fd leaked" "if (s->used) close(s->fd);" "if (!s->used) close(s->fd);" "355")
+          (vec "clean eviction not early-flushed" "if (fl && !bad) early_flush_record(h, s->name);"
+               "if (fl && bad) early_flush_record(h, s->name);" "353")
+          (vec "mode NONE flush keeps the early entry" "bool early = early_flush_consume(h, fname);"
+               "bool early = h->dur_mode != ADM_DUR_MODE_NONE && early_flush_consume(h, fname);" "360")
+          (vec "active log ledger skips fstat" "if (lg == NULL && is_active && fstat(fd, &lst) == 0)"
+               "if (lg == NULL && !is_active && fstat(fd, &lst) == 0)" "372"))))
