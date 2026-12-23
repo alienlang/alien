@@ -42,42 +42,6 @@ static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   }
 }
 
-static NSString *sfSymbolForIcon(NSString *name) {
-  static NSDictionary<NSString *, NSString *> *map = nil;
-  if (!map) {
-    map = @{
-      @"heart": @"heart",
-      @"heart.fill": @"heart.fill",
-      @"comment": @"bubble.right",
-      @"share": @"square.and.arrow.up",
-      @"send": @"paperplane",
-      @"bookmark": @"bookmark",
-      @"bookmark.fill": @"bookmark.fill",
-      @"more": @"ellipsis",
-      @"home": @"house",
-      @"home.fill": @"house.fill",
-      @"feed": @"photo.stack.fill",
-      @"worlds": @"globe.americas",
-      @"worlds.fill": @"globe.americas.fill",
-      @"albums": @"square.grid.2x2",
-      @"albums.fill": @"square.grid.2x2.fill",
-      @"studio": @"slider.horizontal.3",
-      @"search": @"magnifyingglass",
-      @"add": @"plus.circle",
-      @"bell": @"bell",
-      @"camera": @"camera",
-      @"verified": @"checkmark.seal.fill",
-      @"sparkles": @"sparkles",
-      @"pin": @"mappin.and.ellipse",
-      @"refresh": @"arrow.clockwise",
-      @"sun": @"sun.max.fill",
-      @"moon": @"moon.stars.fill",
-      @"expand": @"arrow.up.left.and.arrow.down.right",
-    };
-  }
-  return map[name] ?: name;
-}
-
 static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
   static NSCache<NSString *, UIImage *> *cache = nil;
   static dispatch_once_t once;
@@ -87,6 +51,33 @@ static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
     cache.totalCostLimit = 64 * 1024 * 1024;
   });
   return cache;
+}
+
+/* Template SF Symbol of an AlienTouch `icon:` name via the Typed Alien-S am_uikit_s_sf_symbol AM_SF_TAB (20 / 68 pt
+ * burst, Semibold `.fill` else Medium; unknown names pass through, over-long or unencodable ones resolve to nil),
+ * cached under "sf:<symbol>:<pt>:<weight>" in a main-thread cache disjoint from photoAssetCache() bundle asset IDs. */
+static UIImage *sfTemplate(NSString *icon, BOOL burst) {
+  static NSCache<NSString *, UIImage *> *sfCache = nil;
+  if (!sfCache) {
+    sfCache = [[NSCache alloc] init];
+    sfCache.countLimit = 64;
+  }
+  NSData *d = [icon dataUsingEncoding:NSUTF8StringEncoding];
+  uint8_t kb[160];
+  int64_t r = d ? am_uikit_s_sf_symbol(d.bytes, (int64_t)d.length, burst ? 1 : 0, kb, (int64_t)sizeof kb) : -1;
+  NSString *key = r > 0 ? [[NSString alloc] initWithBytes:kb length:(NSUInteger)(r & 255) encoding:NSUTF8StringEncoding]
+                        : nil;
+  UIImage *tmpl = key ? [sfCache objectForKey:key] : nil;
+  if (tmpl || !key) return tmpl;
+  NSString *sf = [[NSString alloc] initWithBytes:kb + 3 length:(NSUInteger)((r >> 8) & 255)
+                                        encoding:NSUTF8StringEncoding];
+  UIImageSymbolConfiguration *cfg =
+      [UIImageSymbolConfiguration configurationWithPointSize:(CGFloat)(r >> 24)
+                                                      weight:(UIImageSymbolWeight)((r >> 16) & 255)];
+  tmpl = [[UIImage systemImageNamed:sf withConfiguration:cfg]
+      imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+  if (tmpl) [sfCache setObject:tmpl forKey:key];
+  return tmpl;
 }
 
 static NSOperationQueue *photoDecodeQueue(void) {
@@ -391,12 +382,8 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
   applyChromeStyle(vc, n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
   if (CHROME_ID(n) == AMC_ROOT && PS_HAS(n, AM_PROP_BG_RGBA))
     applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(PS_VAL(n, AM_PROP_BG_RGBA)) != 0);
-  if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) {
-    UIImageSymbolConfiguration *cfg =
-        [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];
-    UIImage *sym = [UIImage systemImageNamed:@"heart.fill" withConfiguration:cfg];
-    ((UIImageView *)n.view).image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-  }
+  if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE)
+    ((UIImageView *)n.view).image = sfTemplate(@"heart.fill", YES); /* 68 pt Semibold template */
 }
 
 /* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
