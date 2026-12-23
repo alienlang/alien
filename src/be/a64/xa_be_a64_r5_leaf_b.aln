@@ -1148,3 +1148,779 @@
      (let ((y i64 (udiv i w)))
        (store i64 (i64->ptr stp) 0 p) (store i64 (i64->ptr stp) 8 i) (store i64 (i64->ptr stp) 16 (- i (* y w)))
        (store i64 (i64->ptr stp) 24 y) (store i64 (i64->ptr stp) 72 st))))
+
+;;; ============================================================================
+;;; Leaf Splice Prefix Index, Tarjan SCC/Dist Cache, Flat Expansion & Verifier
+;;; ============================================================================
+
+;; Scan decimal digits of string `s` starting at index `i`.
+(def- xa-be-leaf-sp-scan-digits (s i n)
+  (if (and (fx< i n) (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))))
+    (xa-be-leaf-sp-scan-digits s (fx+ i 1) n) i))
+
+;; Record decimal index k into `bk` when `s` starts with `_l[ijb]<k>_`.
+(def- xa-be-leaf-sp-bk-add (s bk)
+  (if (and (stringp s) (fx>= (len s) 5) (fx= (byte s 0) 95) (fx= (byte s 1) 108)
+           (let ((c2 (byte s 2))) (or (fx= c2 105) (fx= c2 106) (fx= c2 98))))
+    (let ((end (xa-be-leaf-sp-scan-digits s 3 (len s))))
+      (if (and (fx> end 3) (fx< end (len s)) (fx= (byte s end) 95))
+        (put bk (sub s 3 end) t) bk))
+    bk))
+(def- xa-be-leaf-sp-bk-ps (ps bk)
+  (if (null ps) bk
+    (xa-be-leaf-sp-bk-ps (cdr ps) (xa-be-leaf-sp-bk-add (xa-air-v-param-name (car ps)) bk))))
+(def- xa-be-leaf-sp-bk-ds (ds bk)
+  (if (null ds) bk
+    (xa-be-leaf-sp-bk-ds (cdr ds) (xa-be-leaf-sp-bk-add (xa-air-v-dst-name (car ds)) bk))))
+(def- xa-be-leaf-sp-bk-is (is i n bk)
+  (if (fx>= i n) bk
+    (xa-be-leaf-sp-bk-is is (fx+ i 1) n
+      (xa-be-leaf-sp-bk-ds (xa-air-inst-dsts (xa-air-v-inst-at is i)) bk))))
+(def- xa-be-leaf-sp-bk-blks (blks b nb bk)
+  (if (fx>= b nb) bk
+    (let* ((blk (xa-air-v-blk-at blks b)) (is (xa-air-blk-insts blk))
+           (b1 (xa-be-leaf-sp-bk-ps (xa-air-blk-params blk)
+                 (xa-be-leaf-sp-bk-add (xa-air-blk-name blk) bk))))
+      (xa-be-leaf-sp-bk-blks blks (fx+ b 1) nb
+        (xa-be-leaf-sp-bk-is is 0 (xa-air-v-ninsts is) b1)))))
+(def- xa-be-leaf-sp-bk-fn (fn bk)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (xa-be-leaf-sp-bk-blks blks 0 (xa-air-v-nblks blks)
+      (xa-be-leaf-sp-bk-ps (xa-air-fn-params fn) bk))))
+
+;; Allocate next globally disjoint flat prefix tuple `(pfx join next-k bail)` in O(1).
+(def xa-be-leaf-sp-next-pfx (k bk)
+  (let ((ks (str k)))
+    (if (has bk ks) (xa-be-leaf-sp-next-pfx (fx+ k 1) bk)
+      (list (cat "_li" ks "_") (cat "_lj" ks "_join") (fx+ k 1) (cat "_lb" ks "_bail")))))
+
+;; Collect `bk` blocked prefix indices across surviving reachable `(nm . cur-loc)` states.
+(def xa-be-leaf-sp-collect-bk (wl seen fm info bk)
+  (if (null wl) bk
+    (let* ((it (car wl)) (nm (car it)) (cloc (cdr it)) (fn (get fm nm))
+           (rblks (xa-be-leaf-sp-info-rblks info nm cloc))
+           (bails (xa-be-leaf-sp-info-bails info nm cloc))
+           (bk1 (xa-be-leaf-sp-bk-fn fn bk)) (blks (xa-air-fn-blocks fn))
+           (nx (xa-be-leaf-sp-bk-callees blks 0 (xa-air-v-nblks blks)
+                 rblks bails cloc info (cdr wl) seen)))
+      (xa-be-leaf-sp-collect-bk (car nx) (cdr nx) fm info bk1))))
+(def- xa-be-leaf-sp-bk-enq (cn cloc info wl seen)
+  (if (null cn) (cons wl seen)
+    (let* ((nl (xa-be-leaf-sp-next-loc info cn cloc))
+           (sk (cons cn (if (null nl) "" (car nl)))))
+      (if (has seen sk) (cons wl seen)
+        (cons (cons (cons cn nl) wl) (put seen sk t))))))
+(def- xa-be-leaf-sp-bk-callees (blks b nb rblks bails cloc info wl seen)
+  (cond
+    ((fx>= b nb) (cons wl seen))
+    ((not (has rblks b))
+     (xa-be-leaf-sp-bk-callees blks (fx+ b 1) nb rblks bails cloc info wl seen))
+    (t (let* ((blk (xa-air-v-blk-at blks b)) (bn (xa-air-blk-name blk))
+              (is (xa-air-blk-insts blk)) (st (get rblks b))
+              (lim (if (eq st 'full) (xa-air-v-ninsts is) (fx+ (cdr st) 1)))
+              (r1 (xa-be-leaf-sp-bk-cis bn is 0 lim 0 bails cloc info wl seen))
+              (tm (xa-air-blk-term blk)))
+         (if (and (eq st 'full) (xa-be-leaf-sp-tcall-op-p (str (xa-air-term-op tm)))
+                  (not (and (mapp bails) (has bails (cons bn -1)))))
+           (let ((r2 (xa-be-leaf-sp-bk-enq
+                       (xa-be-leaf-sp-callee-name (xa-air-term-args tm))
+                       cloc info (car r1) (cdr r1))))
+             (xa-be-leaf-sp-bk-callees blks (fx+ b 1) nb rblks bails cloc info
+               (car r2) (cdr r2)))
+           (xa-be-leaf-sp-bk-callees blks (fx+ b 1) nb rblks bails cloc info
+             (car r1) (cdr r1)))))))
+(def- xa-be-leaf-sp-bk-cis (bn is i lim cord bails cloc info wl seen)
+  (if (fx>= i lim)
+    (cons wl seen)
+    (let* ((ins (xa-air-v-inst-at is i)) (op (str (xa-air-inst-op ins))))
+      (cond
+        ((not (xa-be-leaf-sp-call-op-p op))
+         (xa-be-leaf-sp-bk-cis bn is (fx+ i 1) lim cord bails cloc info wl seen))
+        ((and (mapp bails) (has bails (cons bn cord))) (cons wl seen))
+        (t
+         (let ((r1 (xa-be-leaf-sp-bk-enq
+                     (xa-be-leaf-sp-callee-name (xa-air-inst-args ins))
+                     cloc info wl seen)))
+           (xa-be-leaf-sp-bk-cis bn is (fx+ i 1) lim (fx+ cord 1) bails cloc info
+             (car r1) (cdr r1))))))))
+
+;; ----------------------------------------------------------------------------
+;; Demand-Driven O(V + E) Iterative Tarjan SCC & Min-Hops-to-Ret Lower Bound
+;; ----------------------------------------------------------------------------
+
+;; True when string `x` is a member of string list `xs`.
+(def- xa-be-leaf-sp-str-in-p (x xs)
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (xa-be-leaf-sp-str-in-p x (cdr xs)))))
+
+;; Enqueue unseen valid block indices from `term-refs` `rs` into `(wl . seen)`.
+(def- xa-be-leaf-sp-fe-enq (rs bidx wl seen)
+  (if (null rs) (cons wl seen)
+    (let ((nm (nth 1 (car rs))))
+      (if (and (has bidx nm) (not (has seen (get bidx nm))))
+        (let ((idx (get bidx nm)))
+          (xa-be-leaf-sp-fe-enq (cdr rs) bidx (cons idx wl) (put seen idx t)))
+        (xa-be-leaf-sp-fe-enq (cdr rs) bidx wl seen)))))
+
+;; True when `fn` reaches a `ret` terminator from block 0 without passing any direct call.
+(def- xa-be-leaf-sp-cf-has-call-p (is i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-leaf-sp-call-op-p (str (xa-air-inst-op (xa-air-v-inst-at is i)))) t)
+    (t (xa-be-leaf-sp-cf-has-call-p is (fx+ i 1) n))))
+(def- xa-be-leaf-sp-cf-ret-p (blks bidx wl seen)
+  (if (null wl) nil
+    (let* ((bi (car wl)) (blk (xa-air-v-blk-at blks bi)) (is (xa-air-blk-insts blk)))
+      (if (xa-be-leaf-sp-cf-has-call-p is 0 (xa-air-v-ninsts is))
+        (xa-be-leaf-sp-cf-ret-p blks bidx (cdr wl) seen)
+        (let* ((tm (xa-air-blk-term blk)) (op (str (xa-air-term-op tm))))
+          (if (equal op "ret") t
+            (let ((nx (xa-be-leaf-sp-fe-enq
+                        (xa-be-leaf-iv-term-refs tm) bidx (cdr wl) seen)))
+              (xa-be-leaf-sp-cf-ret-p blks bidx (car nx) (cdr nx)))))))))
+
+;; Scan instructions `is[i..n)` of one reachable block; stop at ineligible/oversize calls.
+(def- xa-be-leaf-sp-fe-is (is i n fm vt rc re ae ae-m)
+  (if (fx>= i n)
+    (list 'full ae ae-m)
+    (let* ((ins (xa-air-v-inst-at is i))
+           (op (str (xa-air-inst-op ins))))
+      (if (not (xa-be-leaf-sp-call-op-p op))
+        (xa-be-leaf-sp-fe-is is (fx+ i 1) n fm vt rc re ae ae-m)
+        (let ((cn (xa-be-leaf-sp-call-callee ins fm vt rc re)))
+          (cond
+            ((or (null cn) (not (xa-be-leaf-ub-pre-size-ok-p (get fm cn))))
+             (list 'cut ae ae-m))
+            ((has ae-m cn)
+             (xa-be-leaf-sp-fe-is is (fx+ i 1) n fm vt rc re ae ae-m))
+            (t
+             (xa-be-leaf-sp-fe-is is (fx+ i 1) n fm vt rc re
+               (cons cn ae) (put ae-m cn t)))))))))
+
+;; Static call-graph edges of `fn` under `(rc, re)`: `#(all-edges ret-deps direct-ret-p)`.
+(def- xa-be-leaf-sp-fe-wl (blks bidx fm vt rtys rc re wl seen ae ae-m te te-m hret)
+  (if (null wl)
+    (let ((dret (if hret (xa-be-leaf-sp-cf-ret-p blks bidx (list 0) (put (map) 0 t)) nil)))
+      (vec ae
+        (cond
+          (dret nil)
+          (hret ae)
+          (t te))
+        dret))
+    (let* ((bi (car wl)) (blk (xa-air-v-blk-at blks bi)) (is (xa-air-blk-insts blk))
+           (ir (xa-be-leaf-sp-fe-is is 0 (xa-air-v-ninsts is) fm vt rc re ae ae-m))
+           (ae1 (nth 1 ir)) (aem1 (nth 2 ir)))
+      (if (eq (nth 0 ir) 'cut)
+        (xa-be-leaf-sp-fe-wl blks bidx fm vt rtys rc re (cdr wl) seen ae1 aem1 te te-m hret)
+        (let* ((tm (xa-air-blk-term blk)) (op (str (xa-air-term-op tm))))
+          (cond
+            ((equal op "ret")
+             (xa-be-leaf-sp-fe-wl blks bidx fm vt rtys rc re (cdr wl) seen
+               ae1 aem1 te te-m t))
+            ((xa-be-leaf-sp-tcall-op-p op)
+             (let ((cn (xa-be-leaf-sp-tcall-callee tm fm vt rtys rc re)))
+               (if (and cn (xa-be-leaf-ub-pre-size-ok-p (get fm cn)))
+                 (let ((ae2 (if (has aem1 cn) ae1 (cons cn ae1)))
+                       (aem2 (if (has aem1 cn) aem1 (put aem1 cn t)))
+                       (te2 (if (has te-m cn) te (cons cn te)))
+                       (tem2 (if (has te-m cn) te-m (put te-m cn t))))
+                   (xa-be-leaf-sp-fe-wl blks bidx fm vt rtys rc re (cdr wl) seen
+                     ae2 aem2 te2 tem2 hret))
+                 (xa-be-leaf-sp-fe-wl blks bidx fm vt rtys rc re (cdr wl) seen
+                   ae1 aem1 te te-m hret))))
+            (t
+             (let ((nx (xa-be-leaf-sp-fe-enq
+                         (xa-be-leaf-iv-term-refs tm) bidx (cdr wl) seen)))
+               (xa-be-leaf-sp-fe-wl blks bidx fm vt rtys rc re (car nx) (cdr nx)
+                 ae1 aem1 te te-m hret)))))))))
+
+(def- xa-be-leaf-sp-fn-edges (fn fm rc re)
+  (let* ((frets (xa-air-fn-rets fn)) (blks (xa-air-fn-blocks fn))
+         (nb (xa-air-v-nblks blks))
+         (bidx (if (and (pairp frets) (fx> nb 0))
+                 (xa-be-leaf-iv-cfg-names blks 0 nb (map)) 'fail)))
+    (if (eq bidx 'fail) (vec nil nil nil)
+      (xa-be-leaf-sp-fe-wl blks bidx fm (xa-be-leaf-sp-val-tys fn)
+        (xa-be-leaf-sp-ty-list frets nil) rc re (list 0) (put (map) 0 t)
+        nil (map) nil (map) nil))))
+
+;; Minimum `1 + dist[v]` over external dependencies `v` outside SCC `sid`.
+(def- xa-be-leaf-sp-ext-min (deps sid-m sid dist-m best)
+  (if (null deps) best
+    (let ((v (car deps)))
+      (if (and (has sid-m v) (not (fx= (get sid-m v) sid)))
+        (let ((dv (get dist-m v)))
+          (xa-be-leaf-sp-ext-min (cdr deps) sid-m sid dist-m
+            (if (and (fx< dv 1000000) (fx< (fx+ dv 1) best)) (fx+ dv 1) best)))
+        (xa-be-leaf-sp-ext-min (cdr deps) sid-m sid dist-m best)))))
+
+;; Add intra-SCC reverse edges `v -> w` for every `v in deps` inside SCC `sid`.
+(def- xa-be-leaf-sp-rev-add (w deps sid-m sid rev-m)
+  (if (null deps) rev-m
+    (let ((v (car deps)))
+      (if (and (has sid-m v) (fx= (get sid-m v) sid) (not (equal v w)))
+        (xa-be-leaf-sp-rev-add w (cdr deps) sid-m sid
+          (put rev-m v (cons w (if (has rev-m v) (get rev-m v) nil))))
+        (xa-be-leaf-sp-rev-add w (cdr deps) sid-m sid rev-m)))))
+
+;; Collect seeds (`d0 < INF`), `min-d0`, and intra-SCC reverse adjacency for `comp`.
+(def- xa-be-leaf-sp-scc-seed (ws info-m sid-m sid dist-m seeds hops-m md0 rev-m)
+  (if (null ws) (list seeds hops-m md0 rev-m)
+    (let* ((w (car ws)) (fi (get info-m w)) (deps (vec-ref fi 1))
+           (d0 (if (vec-ref fi 2) 0
+                 (xa-be-leaf-sp-ext-min deps sid-m sid dist-m 1000000)))
+           (rm1 (xa-be-leaf-sp-rev-add w deps sid-m sid rev-m)))
+      (if (fx< d0 1000000)
+        (xa-be-leaf-sp-scc-seed (cdr ws) info-m sid-m sid dist-m (cons w seeds)
+          (put hops-m w 0) (if (fx< d0 md0) d0 md0) rm1)
+        (xa-be-leaf-sp-scc-seed (cdr ws) info-m sid-m sid dist-m seeds
+          hops-m md0 rm1)))))
+
+;; Unweighted 2-list BFS over intra-SCC reverse edges `rev-m` computing `hops-m`.
+(def- xa-be-leaf-sp-scc-bfs-nb (nbs dv back hops-m)
+  (if (null nbs) (cons back hops-m)
+    (let ((w (car nbs)))
+      (if (has hops-m w) (xa-be-leaf-sp-scc-bfs-nb (cdr nbs) dv back hops-m)
+        (xa-be-leaf-sp-scc-bfs-nb (cdr nbs) dv (cons w back) (put hops-m w dv))))))
+(def- xa-be-leaf-sp-scc-bfs (front back rev-m hops-m)
+  (cond
+    ((and (null front) (null back)) hops-m)
+    ((null front) (xa-be-leaf-sp-scc-bfs (reverse back) nil rev-m hops-m))
+    (t (let* ((v (car front)) (dv (fx+ (get hops-m v) 1))
+              (nbs (if (has rev-m v) (get rev-m v) nil))
+              (nx (xa-be-leaf-sp-scc-bfs-nb nbs dv back hops-m)))
+         (xa-be-leaf-sp-scc-bfs (cdr front) (car nx) rev-m (cdr nx))))))
+
+;; Store `dist` lower bound for every node of finished SCC `comp` into `dist-m`.
+(def- xa-be-leaf-sp-put-const (ws v m)
+  (if (null ws) m (xa-be-leaf-sp-put-const (cdr ws) v (put m (car ws) v))))
+(def- xa-be-leaf-sp-put-hops (ws hops-m md0 m)
+  (if (null ws) m
+    (let ((w (car ws)))
+      (xa-be-leaf-sp-put-hops (cdr ws) hops-m md0
+        (put m w (if (has hops-m w) (fx+ md0 (get hops-m w)) 1000000))))))
+(def- xa-be-leaf-sp-scc-dist (comp info-m sid-m sid dist-m)
+  (if (null (cdr comp))
+    (let* ((u (car comp)) (fi (get info-m u))
+           (d (if (vec-ref fi 2) 0
+                (xa-be-leaf-sp-ext-min (vec-ref fi 1) sid-m sid dist-m 1000000))))
+      (put dist-m u d))
+    (let ((sd (xa-be-leaf-sp-scc-seed comp info-m sid-m sid dist-m nil (map) 1000000 (map))))
+      (if (null (nth 0 sd))
+        (xa-be-leaf-sp-put-const comp 1000000 dist-m)
+        (let ((hm (xa-be-leaf-sp-scc-bfs (nth 0 sd) nil (nth 3 sd) (nth 1 sd))))
+          (xa-be-leaf-sp-put-hops comp hm (nth 2 sd) dist-m))))))
+
+;; Pop Tarjan stack `t-stk` through root `u`, returning `(list comp t-stk1 on-stk1)`.
+(def- xa-be-leaf-sp-tarjan-pop (u t-stk on-stk comp)
+  (let* ((w (car t-stk)) (t1 (cdr t-stk)) (o1 (del on-stk w)) (c1 (cons w comp)))
+    (if (equal w u) (list c1 t1 o1)
+      (xa-be-leaf-sp-tarjan-pop u t1 o1 c1))))
+
+;; Tail-recursive Tarjan SCC + `dist` driver updating `gi` = `#(next-scc sid-m cyc-m dist-m)`.
+(def- xa-be-leaf-sp-tarjan-wl
+  (dfs-stk fm rc re nidx idx-m low-m t-stk on-stk info-m nscc sid-m cyc-m dist-m)
+  (if (null dfs-stk) (vec nscc sid-m cyc-m dist-m)
+    (let* ((fr (car dfs-stk)) (u (vec-ref fr 0)) (es (vec-ref fr 1)))
+      (if (pairp es)
+        (let ((v (car es)) (stk1 (cons (vec u (cdr es)) (cdr dfs-stk))))
+          (cond
+            ((has sid-m v)
+             (xa-be-leaf-sp-tarjan-wl stk1 fm rc re nidx idx-m low-m t-stk on-stk
+               info-m nscc sid-m cyc-m dist-m))
+            ((not (has idx-m v))
+             (let ((fi (xa-be-leaf-sp-fn-edges (get fm v) fm rc re)))
+               (xa-be-leaf-sp-tarjan-wl (cons (vec v (vec-ref fi 0)) stk1) fm rc re
+                 (fx+ nidx 1) (put idx-m v nidx) (put low-m v nidx) (cons v t-stk)
+                 (put on-stk v t) (put info-m v fi) nscc sid-m cyc-m dist-m)))
+            (t
+             (let ((lu (get low-m u)) (iv (get idx-m v)))
+               (xa-be-leaf-sp-tarjan-wl stk1 fm rc re nidx idx-m
+                 (if (and (has on-stk v) (fx< iv lu)) (put low-m u iv) low-m)
+                 t-stk on-stk info-m nscc sid-m cyc-m dist-m)))))
+        (let* ((rest (cdr dfs-stk)) (lu (get low-m u))
+               (low1 (if (pairp rest)
+                       (let* ((p (vec-ref (car rest) 0)) (lp (get low-m p)))
+                         (if (fx< lu lp) (put low-m p lu) low-m))
+                       low-m)))
+          (if (fx= lu (get idx-m u))
+            (let* ((pr (xa-be-leaf-sp-tarjan-pop u t-stk on-stk nil))
+                   (comp (nth 0 pr)) (sid nscc)
+                   (cyc (or (pairp (cdr comp))
+                            (xa-be-leaf-sp-str-in-p u (vec-ref (get info-m u) 0))))
+                   (sid1 (xa-be-leaf-sp-put-const comp sid sid-m))
+                   (cyc1 (put cyc-m sid cyc))
+                   (dist1 (xa-be-leaf-sp-scc-dist comp info-m sid1 sid dist-m)))
+              (xa-be-leaf-sp-tarjan-wl rest fm rc re nidx idx-m low1 (nth 1 pr)
+                (nth 2 pr) info-m (fx+ sid 1) sid1 cyc1 dist1))
+            (xa-be-leaf-sp-tarjan-wl rest fm rc re nidx idx-m low1 t-stk on-stk
+              info-m nscc sid-m cyc-m dist-m)))))))
+
+;; Lazily compute and memoize Tarjan SCC + `dist` lower bound reachable from `rnm` in `gi`.
+(def xa-be-leaf-sp-scc-ensure (rnm fm rc re gi)
+  (let ((sid-m (vec-ref gi 1)))
+    (if (has sid-m rnm) gi
+      (let ((fi (xa-be-leaf-sp-fn-edges (get fm rnm) fm rc re)))
+        (xa-be-leaf-sp-tarjan-wl (list (vec rnm (vec-ref fi 0))) fm rc re
+          1 (put (map) rnm 0) (put (map) rnm 0) (list rnm) (put (map) rnm t)
+          (put (map) rnm fi) (vec-ref gi 0) sid-m (vec-ref gi 2) (vec-ref gi 3))))))
+
+;; Lazily cache `'xa-leaf-fn-map` once per module and cross-export `'xa-leaf-sp-cache`
+;; (reusable DAG + Tarjan-SCC outside-entry summaries) for signature-eligible exports.
+(def xa-be-leaf-idx-cache-splice (idx flbl d)
+  (if (null idx) idx
+    (let ((hit (get idx flbl)))
+      (if (not (and (pairp hit) (pairp (car hit)) (eq (car (car hit)) 'air-fn))) idx
+        (let* ((lfn (car hit)) (rnm (str (xa-air-fn-name lfn))))
+          (if (not (and (xa-be-leaf-ub-sig-p (xa-ffi-exp-params d) (str (xa-ffi-exp-ret d)))
+                        (equal (string-downcase rnm)
+                          (string-downcase (str (xa-ffi-exp-alien-fn d))))
+                        (xa-be-leaf-fn-has-calls-p lfn)))
+            idx
+            (let ((fm0 (if (has idx 'xa-leaf-fn-map) (get idx 'xa-leaf-fn-map)
+                         (xa-be-leaf-idx-fn-map idx))))
+              (if (not (and (has fm0 rnm) (eq (get fm0 rnm) lfn)))
+                (if (has idx 'xa-leaf-fn-map) idx (put idx 'xa-leaf-fn-map fm0))
+                (let* ((sc0 (if (has fm0 'xa-leaf-sp-cache)
+                              (get fm0 'xa-leaf-sp-cache) (map)))
+                       (rc (xa-be-leaf-sp-mask (xa-air-fn-caps lfn)))
+                       (re (xa-be-leaf-sp-mask (xa-air-fn-effects lfn)))
+                       (dk (cons rc re))
+                       (dr (xa-be-leaf-sp-dag-c lfn fm0
+                             (if (has sc0 dk) (get sc0 dk) (map))))
+                       (sc1 (put sc0 dk (cdr dr)))
+                       (sc3 (if (car dr) sc1
+                              (let* ((gk (list 'g rc re))
+                                     (gi0 (if (has sc1 gk) (get sc1 gk)
+                                            (vec 0 (map) (map) (map)))))
+                                (put sc1 gk (xa-be-leaf-sp-scc-ensure rnm fm0 rc re gi0))))))
+                  (put idx 'xa-leaf-fn-map (put fm0 'xa-leaf-sp-cache sc3)))))))))))
+
+;; ----------------------------------------------------------------------------
+;; Independent Single-Pass O(S) Owner-Tracked Flat Post-Splice Verifier
+;; ----------------------------------------------------------------------------
+
+;; Index and validate flat top-down splice/bail records `recs` against `bm` and `(rc, re)`.
+(def xa-be-leaf-sp-vf-recs (recs bm rc re rmap pfxs bseen)
+  (if (null recs) rmap
+    (let ((rec (car recs)))
+      (if (eq (nth 0 rec) 'bail)
+        (let* ((bbn (nth 1 rec)) (cblk (nth 2 rec)) (cn (nth 3 rec))
+               (bb (if (and (stringp bbn) (stringp cblk) (stringp cn)
+                            (not (has rmap cblk)) (has bm cblk)
+                            (has bm bbn) (not (has bseen bbn))) (get bm bbn) nil))
+               (ctm (if bb (xa-air-blk-term (get bm cblk)) nil))
+               (btm (if bb (xa-air-blk-term bb) nil)))
+          (if (and bb (null (xa-air-blk-params bb))
+                   (fx= (xa-air-v-ninsts (xa-air-blk-insts bb)) 0)
+                   (equal (xa-air-blk-attrs bb) (list "cold"))
+                   (equal (str (xa-air-term-op btm)) "trap")
+                   (equal (xa-air-term-args btm) (list (list 'imm-str "bounds")))
+                   (null (xa-air-term-attrs btm))
+                   (equal (str (xa-air-term-op ctm)) "jump")
+                   (equal (xa-air-term-args ctm) (list (list 'blk-ref bbn nil)))
+                   (null (xa-air-term-attrs ctm)))
+            (xa-be-leaf-sp-vf-recs (cdr recs) bm rc re
+              (put rmap cblk rec) pfxs (put bseen bbn t)) 'fail))
+        (let* ((pfx (nth 0 rec)) (callee (nth 1 rec)) (cblk (nth 2 rec))
+               (cargs (nth 3 rec)) (cont (nth 4 rec)))
+          (if (or (not (stringp pfx)) (fx= (len pfx) 0) (not (stringp cblk)) (has pfxs pfx)
+                  (has rmap cblk) (not (has bm cblk))
+                  (not (xa-be-leaf-sp-callee-ok-p callee rc re))
+                  (not (or (null cont) (eq cont 'no-ret)
+                           (and (stringp cont) (has bm cont)))))
+            'fail
+            (let* ((e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks callee) 0)))
+                   (ctm (xa-air-blk-term (get bm cblk))))
+              (if (and (equal (str (xa-air-term-op ctm)) "jump")
+                       (equal (xa-air-term-args ctm)
+                         (list (list 'blk-ref (cat pfx e0) cargs)))
+                       (null (xa-air-term-attrs ctm)))
+                (xa-be-leaf-sp-vf-recs (cdr recs) bm rc re
+                  (put rmap cblk rec) (put pfxs pfx t) bseen)
+                'fail))))))))
+
+;; Look up or cache `(vec obm val-tys rtys fn)` for `fn` in `fcache`.
+(def- xa-be-leaf-sp-vf-finfo (fn fcache)
+  (let ((nm (str (xa-air-fn-name fn))))
+    (if (and (has fcache nm) (eq (vec-ref (get fcache nm) 3) fn))
+      (cons (get fcache nm) fcache)
+      (let* ((cblks (xa-air-fn-blocks fn))
+             (fi (vec (xa-be-leaf-ub-blk-index cblks 0 (map)) (xa-be-leaf-sp-val-tys fn)
+                      (xa-be-leaf-sp-ty-list (xa-air-fn-rets fn) nil) fn)))
+        (cons fi (put fcache nm fi))))))
+
+;; Enqueue unseen intra-function CFG successors `ns` of `(cur-fn, pfx, cont)`;
+;; fail closed whenever a rendered block name `bn` is already owned by another prefix/role.
+(def- xa-be-leaf-sp-vf-enq (ns cur-fn pfx cont wl vis)
+  (if (null ns) (cons wl vis)
+    (let ((bn (cat pfx (car ns))))
+      (if (has vis bn)
+        (if (equal (get vis bn) pfx)
+          (xa-be-leaf-sp-vf-enq (cdr ns) cur-fn pfx cont wl vis)
+          'fail)
+        (xa-be-leaf-sp-vf-enq (cdr ns) cur-fn pfx cont
+          (cons (list cur-fn pfx cont (car ns)) wl) (put vis bn pfx))))))
+
+;; Verify block chain of one original block `(cn, cb, ois, otm)` under `(cur-fn, pfx, cont)`.
+;; `vis` maps each rendered block name to its owner (`""`, callee `pfx2`, `'join`, `'bail`).
+(def- xa-be-leaf-sp-vf-chain
+  (cn cb ois otm cur-fn pfx cont root-p sig bm rmap urecs bset wl vis)
+  (let ((sp (xa-be-leaf-sp-split-call ois nil)))
+    (if (not (null sp))
+      (let* ((pre (nth 0 sp)) (ci (nth 1 sp)) (post (nth 2 sp)) (as (xa-air-inst-args ci))
+             (ds (xa-air-inst-dsts ci))
+             (rec (if (and (has rmap cn) (not (has urecs cn))) (get rmap cn) nil))
+             (pre-ok (and rec (xa-be-leaf-sp-insts-eq-p (xa-air-blk-insts cb)
+                                (if root-p pre
+                                  (xa-be-leaf-sp-ren-inst-list pre pfx nil))))))
+        (cond
+          ((not pre-ok) 'fail)
+          ((eq (nth 0 rec) 'bail)
+           (let ((bbn (nth 1 rec)))
+             (if (and (equal (xa-be-leaf-sp-callee-name as) (nth 3 rec))
+                      (not (has vis bbn)))
+               (list (put urecs cn t) (put bset bbn t) wl (put vis bbn 'bail)) 'fail)))
+          (t
+           (let* ((pfx2 (nth 0 rec)) (callee2 (nth 1 rec)) (cargs2 (nth 3 rec))
+                  (cont2 (nth 4 rec))
+                  (ce0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks callee2) 0)))
+                  (cbn (cat pfx2 ce0))
+                  (ok (and (pairp ds) (not (null cont2)) (not (has vis cbn))
+                           (xa-air-w13b-dsts-match-p ds (xa-air-fn-rets callee2))
+                           (equal (xa-be-leaf-sp-callee-name as)
+                             (str (xa-air-fn-name callee2)))
+                           (equal (if root-p (cdr as)
+                                    (xa-be-leaf-sp-ren-ops (cdr as) pfx nil)) cargs2)
+                           (xa-be-leaf-sp-args-match-p (cdr as)
+                             (xa-air-fn-params callee2) (car sig)))))
+             (cond
+               ((not ok) 'fail)
+               ((eq cont2 'no-ret)
+                (list (put urecs cn t) bset
+                  (cons (list callee2 pfx2 'no-ret ce0) wl) (put vis cbn pfx2)))
+               (t
+                (let ((vis1 (put vis cbn pfx2)))
+                  (if (or (not (stringp cont2)) (has vis1 cont2)) 'fail
+                    (let* ((jb (get bm cont2)) (jps (xa-be-leaf-sp-dsts-params ds nil))
+                           (jok (equal (xa-air-blk-params jb)
+                                  (if root-p jps (xa-be-leaf-sp-ren-params jps pfx nil)))))
+                      (if (not jok) 'fail
+                        (xa-be-leaf-sp-vf-chain cont2 jb post otm cur-fn pfx cont root-p sig
+                          bm rmap (put urecs cn t) bset
+                          (cons (list callee2 pfx2 cont2 ce0) wl)
+                          (put vis1 cont2 'join))))))))))))
+      (let ((oop (str (xa-air-term-op otm))))
+        (cond
+          ((not (xa-be-leaf-sp-insts-eq-p (xa-air-blk-insts cb)
+                  (if root-p ois (xa-be-leaf-sp-ren-inst-list ois pfx nil)))) 'fail)
+          ((xa-be-leaf-sp-tcall-op-p oop)
+           (let ((rec (if (and (has rmap cn) (not (has urecs cn))) (get rmap cn) nil))
+                 (as (xa-air-term-args otm)))
+             (cond
+               ((null rec) 'fail)
+               ((eq (nth 0 rec) 'bail)
+                (let ((bbn (nth 1 rec)))
+                  (if (and (equal (xa-be-leaf-sp-callee-name as) (nth 3 rec))
+                           (not (has vis bbn)))
+                    (list (put urecs cn t) (put bset bbn t) wl (put vis bbn 'bail)) 'fail)))
+               (t
+                (let* ((pfx2 (nth 0 rec)) (callee2 (nth 1 rec)) (cargs2 (nth 3 rec))
+                       (ce0 (xa-air-blk-name
+                              (xa-air-v-blk-at (xa-air-fn-blocks callee2) 0)))
+                       (cbn (cat pfx2 ce0)))
+                  (if (and (equal (nth 4 rec) cont) (not (has vis cbn))
+                           (null (xa-air-v-get-attr (xa-air-term-attrs otm) "ret-guard"))
+                           (equal (xa-be-leaf-sp-callee-name as)
+                             (str (xa-air-fn-name callee2)))
+                           (equal (xa-be-leaf-sp-ty-list (xa-air-fn-rets callee2) nil)
+                             (cdr sig))
+                           (xa-be-leaf-sp-args-match-p (cdr as)
+                             (xa-air-fn-params callee2) (car sig))
+                           (equal (if root-p (cdr as)
+                                    (xa-be-leaf-sp-ren-ops (cdr as) pfx nil)) cargs2))
+                    (list (put urecs cn t) bset
+                      (cons (list callee2 pfx2 cont ce0) wl) (put vis cbn pfx2))
+                    'fail))))))
+          ((or (has rmap cn)
+               (not (xa-be-leaf-sp-term-eq-p otm (xa-air-blk-term cb) pfx cont))) 'fail)
+          (t (let ((enq (xa-be-leaf-sp-vf-enq
+                          (xa-be-leaf-rw-ref-names (xa-be-leaf-iv-term-refs otm) nil)
+                          cur-fn pfx cont wl vis)))
+               (if (eq enq 'fail) 'fail
+                 (list urecs bset (car enq) (cdr enq))))))))))
+
+;; Unified O(S) reachability walk establishing an exact owner-disjoint bijection on `f`.
+(def- xa-be-leaf-sp-vf-wl (wl vis bm rmap urecs bset fcache nf)
+  (if (null wl)
+    (if (fx= (map-len vis) nf) bset 'fail)
+    (let* ((it (car wl)) (cur-fn (nth 0 it)) (pfx (nth 1 it))
+           (cont (nth 2 it)) (obn (nth 3 it))
+           (fp (xa-be-leaf-sp-vf-finfo cur-fn fcache)) (fi (car fp)) (fc1 (cdr fp))
+           (obm (vec-ref fi 0)) (bn (cat pfx obn)) (root-p (equal pfx "")))
+      (if (or (not (has obm obn)) (not (has bm bn))) 'fail
+        (let* ((ob (get obm obn)) (sb (get bm bn)) (ois (xa-air-blk-insts ob)))
+          (if (not (equal (xa-air-blk-params sb)
+                          (if root-p (xa-air-blk-params ob)
+                            (xa-be-leaf-sp-ren-params (xa-air-blk-params ob) pfx nil))))
+            'fail
+            (let ((r (xa-be-leaf-sp-vf-chain bn sb
+                       (xa-be-leaf-rw-insts-list ois 0 (xa-air-v-ninsts ois) nil)
+                       (xa-air-blk-term ob) cur-fn pfx cont root-p
+                       (cons (vec-ref fi 1) (vec-ref fi 2))
+                       bm rmap urecs bset (cdr wl) vis)))
+              (if (eq r 'fail) 'fail
+                (xa-be-leaf-sp-vf-wl (nth 2 r) (nth 3 r) bm rmap
+                  (nth 0 r) (nth 1 r) fc1 nf)))))))))
+
+;; Single-pass O(S) independent post-splice verifier for flat top-down splicing.
+(def xa-be-leaf-sp-verify-flat (caller f recs)
+  (let* ((hdr-ok (and (equal (str (xa-air-fn-name f)) (str (xa-air-fn-name caller)))
+                      (equal (xa-air-fn-params f) (xa-air-fn-params caller))
+                      (equal (xa-air-fn-rets f) (xa-air-fn-rets caller))
+                      (equal (xa-air-fn-effects f) (xa-air-fn-effects caller))
+                      (equal (xa-air-fn-caps f) (xa-air-fn-caps caller))
+                      (equal (xa-air-fn-attrs f) (xa-air-fn-attrs caller))
+                      (xa-be-leaf-ub-pre-size-ok-p f)
+                      (not (xa-be-leaf-fn-has-calls-p f))))
+         (cfg (if hdr-ok (xa-be-leaf-iv-cfg f) 'fail)))
+    (if (eq cfg 'fail) nil
+      (let* ((fblks (xa-air-fn-blocks f)) (nf (xa-air-v-nblks fblks))
+             (cblks (xa-air-fn-blocks caller)) (rpo (xa-be-leaf-iv-rpo cfg))
+             (pos (xa-be-leaf-iv-rpo-pos rpo 0 (map)))
+             (idom (xa-be-leaf-iv-idom cfg rpo pos))
+             (bm (xa-be-leaf-ub-blk-index fblks 0 (map)))
+             (rmap (if (and (fx> nf 0) (fx> (xa-air-v-nblks cblks) 0)
+                            (fx= (xa-list-len rpo) nf)
+                            (equal (xa-air-blk-name (xa-air-v-blk-at fblks 0))
+                              (xa-air-blk-name (xa-air-v-blk-at cblks 0)))
+                            (xa-be-leaf-iv-reducible-p cfg rpo pos idom))
+                     (xa-be-leaf-sp-vf-recs recs bm
+                       (xa-be-leaf-sp-mask (xa-air-fn-caps caller))
+                       (xa-be-leaf-sp-mask (xa-air-fn-effects caller))
+                       (map) (map) (map))
+                     'fail)))
+        (if (eq rmap 'fail) nil
+          (let* ((e0 (xa-air-blk-name (xa-air-v-blk-at cblks 0)))
+                 (bset (xa-be-leaf-sp-vf-wl (list (list caller "" nil e0))
+                         (put (map) e0 "") bm rmap (map) (map) (map) nf)))
+            (cond
+              ((eq bset 'fail) nil)
+              ((fx= (map-len bset) 0) t)
+              (t (and (xa-be-leaf-sp-has-ret-p f)
+                      (xa-be-leaf-sp-bset-ro-ok-p f (get cfg "bidx") bset))))))))))
+
+;; ----------------------------------------------------------------------------
+;; Direct O(S) Flat Splice Expansion & O((E + S) log S) Metadata Indexing
+;; ----------------------------------------------------------------------------
+
+;; Build canonical cold splice-bailout block `(block bail-bn () (attrs cold) (trap "bounds"))`.
+(def- xa-be-leaf-sp-bail-blk (bail-bn)
+  (xa-be-leaf-rb-mk bail-bn nil nil
+    (xa-air-mk-term "trap" (list (list 'imm-str "bounds")) nil nil) (list "cold")))
+
+;; Select SCC-entry `loc` table `(enm bails-m rblks-m rm)` when entering callee `cn`.
+(def- xa-be-leaf-sp-root-loc (info rnm)
+  (if (eq (vec-ref info 0) 'dag) nil
+    (let ((e (get (vec-ref info 1) rnm)))
+      (if (eq (vec-ref e 0) 'ok-ext) (vec-ref e 8) nil))))
+(def- xa-be-leaf-sp-next-loc (info cn cloc)
+  (cond
+    ((eq (vec-ref info 0) 'dag) nil)
+    ((and (pairp cloc) (has (nth 2 cloc) cn)) cloc)
+    (t (let ((e (get (vec-ref info 1) cn)))
+         (if (eq (vec-ref e 0) 'ok-ext) (vec-ref e 8) nil)))))
+
+;; Look up reachability map, bail map, and may-ret for helper `nm` under `(info, cloc)`.
+(def xa-be-leaf-sp-info-rblks (info nm cloc)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)))
+    (cond ((eq m 'dag) (vec-ref (get tbl nm) 3))
+          ((and (pairp cloc) (has (nth 2 cloc) nm)) (get (nth 2 cloc) nm))
+          (t (vec-ref (get tbl nm) 7)))))
+(def xa-be-leaf-sp-info-bails (info nm cloc)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)))
+    (cond ((eq m 'dag) nil)
+          ((and (pairp cloc) (has (nth 1 cloc) nm)) (get (nth 1 cloc) nm))
+          (t (vec-ref (get tbl nm) 6)))))
+(def- xa-be-leaf-sp-info-mr (info nm cloc)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)))
+    (cond ((eq m 'dag) (vec-ref (get tbl nm) 2))
+          ((and (pairp cloc) (has (nth 3 cloc) nm)) (get (nth 3 cloc) nm))
+          (t (vec-ref (get tbl nm) 3)))))
+
+;; Build worklist items `(rb fn-nm obn cord pfx cont cloc)` for reachable blocks of `fn`.
+(def- xa-be-leaf-sp-clone-items (fn fn-nm rblks pfx cont cloc)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (xa-be-leaf-sp-clone-items-loop blks 0 (xa-air-v-nblks blks)
+      fn-nm rblks pfx cont cloc (equal pfx "") nil)))
+(def- xa-be-leaf-sp-clone-items-loop (blks b nb fn-nm rblks pfx cont cloc root-p acc)
+  (cond
+    ((fx>= b nb) (reverse acc))
+    ((not (has rblks b))
+     (xa-be-leaf-sp-clone-items-loop blks (fx+ b 1) nb fn-nm rblks pfx cont cloc root-p acc))
+    (t (let* ((blk (xa-air-v-blk-at blks b)) (obn (xa-air-blk-name blk))
+              (is (xa-air-blk-insts blk)) (st (get rblks b))
+              (lim (if (eq st 'full) (xa-air-v-ninsts is) (fx+ (cdr st) 1)))
+              (rb (if root-p
+                    (xa-be-leaf-rb-mk obn (xa-air-blk-params blk)
+                      (xa-be-leaf-rw-insts-list is 0 lim nil)
+                      (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                    (xa-be-leaf-rb-mk (cat pfx obn)
+                      (xa-be-leaf-sp-ren-params (xa-air-blk-params blk) pfx nil)
+                      (xa-be-leaf-sp-ren-insts is 0 lim pfx nil)
+                      (xa-be-leaf-sp-ren-term (xa-air-blk-term blk) pfx cont)
+                      (xa-air-blk-attrs blk)))))
+         (xa-be-leaf-sp-clone-items-loop blks (fx+ b 1) nb fn-nm rblks pfx cont cloc root-p
+           (cons (list rb fn-nm obn 0 pfx cont cloc) acc))))))
+
+;; Direct O(S) top-down flat worklist expansion emitting 1-level `_li<k>_` prefixes.
+(def- xa-be-leaf-sp-flat-wl (wl fm info bk k out recs)
+  (if (null wl) (list (reverse out) k (reverse recs))
+    (let* ((it (car wl)) (b (nth 0 it)) (fnm (nth 1 it)) (obn (nth 2 it))
+           (cord (nth 3 it)) (cpfx (nth 4 it)) (ccont (nth 5 it)) (cloc (nth 6 it))
+           (rest (cdr wl)) (bails (xa-be-leaf-sp-info-bails info fnm cloc))
+           (sp (xa-be-leaf-sp-split-call (xa-be-leaf-rb-insts b) nil)))
+      (cond
+        ((not (null sp))
+         (let* ((ci (nth 1 sp)) (as (xa-air-inst-args ci)) (ds (xa-air-inst-dsts ci))
+                (cn (xa-be-leaf-sp-callee-name as))
+                (pk (xa-be-leaf-sp-next-pfx k bk)) (k1 (nth 2 pk)))
+           (if (and (mapp bails) (has bails (cons obn cord)))
+             (let* ((bbn (nth 3 pk))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (nth 0 sp) (xa-air-mkt1 "jump" (list 'blk-ref bbn nil)
+                                        (xa-air-inst-src ci) nil)
+                           (xa-be-leaf-rb-attrs b))))
+               (xa-be-leaf-sp-flat-wl rest fm info bk k1
+                 (cons (xa-be-leaf-sp-bail-blk bbn) (cons top out))
+                 (cons (list 'bail bbn (xa-be-leaf-rb-name b) cn) recs)))
+             (let* ((cfn (get fm cn)) (pfx2 (nth 0 pk))
+                    (nl (xa-be-leaf-sp-next-loc info cn cloc))
+                    (e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks cfn) 0)))
+                    (hr (xa-be-leaf-sp-info-mr info cn nl))
+                    (cont2 (if hr (nth 1 pk) 'no-ret))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (nth 0 sp) (xa-air-mkt1 "jump"
+                                        (list 'blk-ref (cat pfx2 e0) (cdr as))
+                                        (xa-air-inst-src ci) nil)
+                           (xa-be-leaf-rb-attrs b)))
+                    (cits (xa-be-leaf-sp-clone-items cfn cn
+                            (xa-be-leaf-sp-info-rblks info cn nl) pfx2 cont2 nl))
+                    (jb (if hr (xa-be-leaf-rb-mk (nth 1 pk) (xa-be-leaf-sp-dsts-params ds nil)
+                                 (nth 2 sp) (xa-be-leaf-rb-term b)
+                                 (if (xa-be-leaf-rw-cold-p b) (list "cold") nil)) nil))
+                    (wl1 (xa-append-fast cits
+                           (if hr (cons (list jb fnm obn (fx+ cord 1) cpfx ccont cloc) rest)
+                             rest))))
+               (xa-be-leaf-sp-flat-wl wl1 fm info bk k1 (cons top out)
+                 (cons (list pfx2 cfn (xa-be-leaf-rb-name b) (cdr as) cont2) recs))))))
+        ((xa-be-leaf-sp-tcall-op-p (xa-be-leaf-rw-top b))
+         (let* ((tm (xa-be-leaf-rb-term b)) (as (xa-air-term-args tm))
+                (cn (xa-be-leaf-sp-callee-name as))
+                (pk (xa-be-leaf-sp-next-pfx k bk)) (k1 (nth 2 pk)))
+           (if (and (mapp bails) (has bails (cons obn -1)))
+             (let* ((bbn (nth 3 pk))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (xa-be-leaf-rb-insts b)
+                           (xa-air-mkt1 "jump" (list 'blk-ref bbn nil)
+                             (xa-air-term-src tm) nil)
+                           (xa-be-leaf-rb-attrs b))))
+               (xa-be-leaf-sp-flat-wl rest fm info bk k1
+                 (cons (xa-be-leaf-sp-bail-blk bbn) (cons top out))
+                 (cons (list 'bail bbn (xa-be-leaf-rb-name b) cn) recs)))
+             (let* ((cfn (get fm cn)) (pfx2 (nth 0 pk))
+                    (nl (xa-be-leaf-sp-next-loc info cn cloc))
+                    (e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks cfn) 0)))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (xa-be-leaf-rb-insts b)
+                           (xa-air-mkt1 "jump" (list 'blk-ref (cat pfx2 e0) (cdr as))
+                             (xa-air-term-src tm) nil)
+                           (xa-be-leaf-rb-attrs b)))
+                    (cits (xa-be-leaf-sp-clone-items cfn cn
+                            (xa-be-leaf-sp-info-rblks info cn nl) pfx2 ccont nl)))
+               (xa-be-leaf-sp-flat-wl (xa-append-fast cits rest) fm info bk k1
+                 (cons top out)
+                 (cons (list pfx2 cfn (xa-be-leaf-rb-name b) (cdr as) ccont) recs))))))
+        (t (xa-be-leaf-sp-flat-wl rest fm info bk k (cons b out) recs))))))
+
+;; Expand `root-fn` top-down under `info`, verify in one O(S) pass, return `fn-pre` or nil.
+(def xa-be-leaf-sp-expand-flat (root-fn fm info)
+  (let* ((rnm (str (xa-air-fn-name root-fn)))
+         (loc0 (xa-be-leaf-sp-root-loc info rnm))
+         (sk0 (cons rnm (if (null loc0) "" (car loc0))))
+         (bk (xa-be-leaf-sp-collect-bk (list (cons rnm loc0))
+               (put (map) sk0 t) fm info (map)))
+         (wl0 (xa-be-leaf-sp-clone-items root-fn rnm
+                (xa-be-leaf-sp-info-rblks info rnm loc0) "" nil loc0))
+         (res (xa-be-leaf-sp-flat-wl wl0 fm info bk 0 nil nil))
+         (f1 (xa-be-leaf-sp-build-fn root-fn (nth 0 res))))
+    (if (xa-be-leaf-sp-verify-flat root-fn f1 (nth 2 res)) f1 nil)))
+
+;; Build `name -> first text symbol offset` HAMT from ObjBundle symbols `defs` in O(S).
+(def xa-be-leaf-md-off-map (defs m)
+  (if (null defs) m
+    (let ((d (car defs)))
+      (xa-be-leaf-md-off-map (cdr defs)
+        (if (and (eq (xa-obj-sym-sec d) 'text) (not (has m (xa-obj-sym-name d))))
+          (put m (xa-obj-sym-name d) (xa-obj-sym-off d)) m)))))
+
+;; Look up text symbol offset in `m`, or -1 when absent (O(1)).
+(def xa-be-leaf-md-off-get (m nm) (if (has m nm) (get m nm) -1))
+
+;; Collect ascending vector of non-dot text symbol offsets across `locals` and `globals`.
+(def- xa-be-leaf-md-text-offs (defs acc)
+  (if (null defs) acc
+    (let ((d (car defs)))
+      (xa-be-leaf-md-text-offs (cdr defs)
+        (if (and (eq (xa-obj-sym-sec d) 'text) (stringp (xa-obj-sym-name d))
+                 (not (xa-obj-dot-lbl-p (xa-obj-sym-name d))))
+          (cons (xa-obj-sym-off d) acc) acc)))))
+(def xa-be-leaf-md-next-vec (locals globals)
+  (xa-air-list-to-vec
+    (xa-obj-elf-sort-ints
+      (xa-be-leaf-md-text-offs globals (xa-be-leaf-md-text-offs locals nil)))))
+
+;; Smallest value > `off` in ascending vector `v[lo..hi)` strictly < `lim`, else `lim`.
+(def xa-be-leaf-md-next-bs (v lo hi off lim)
+  (if (fx>= lo hi)
+    (if (and (fx< lo (vec-len v)) (fx< (vec-ref v lo) lim)) (vec-ref v lo) lim)
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (fx<= (vec-ref v mid) off)
+        (xa-be-leaf-md-next-bs v (fx+ mid 1) hi off lim)
+        (xa-be-leaf-md-next-bs v lo mid off lim)))))
+
+;; Build `c-sym -> first fast-insts` HAMT from leaf bodies list in O(E).
+(def xa-be-leaf-gm-bmap (bodies m)
+  (if (null bodies) m
+    (let ((c (car (car bodies))))
+      (xa-be-leaf-gm-bmap (cdr bodies) (if (has m c) m (put m c (cdr (car bodies))))))))
+
+;; True when gate record list `rs` is already nondecreasing in `c_off` (`vec-ref r 2`).
+(def- xa-be-leaf-gm-sorted-p (rs)
+  (cond
+    ((or (null rs) (null (cdr rs))) t)
+    ((fx<= (vec-ref (car rs) 2) (vec-ref (car (cdr rs)) 2))
+     (xa-be-leaf-gm-sorted-p (cdr rs)))
+    (t nil)))
+
+;; Stable O(E log E) bottom-up merge sort of leaf gate records by `c_off` (`vec-ref r 2`).
+(def- xa-be-leaf-gm-mmerge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (vec-ref (car a) 2) (vec-ref (car b) 2))
+     (xa-be-leaf-gm-mmerge (cdr a) b (cons (car a) acc)))
+    (t (xa-be-leaf-gm-mmerge a (cdr b) (cons (car b) acc)))))
+(def- xa-be-leaf-gm-mpass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-be-leaf-gm-mpass (cdr (cdr runs))
+         (cons (xa-be-leaf-gm-mmerge (car runs) (car (cdr runs)) nil) acc)))))
+(def- xa-be-leaf-gm-mruns (runs)
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs))
+        (t (xa-be-leaf-gm-mruns (xa-be-leaf-gm-mpass runs nil)))))
+(def- xa-be-leaf-gm-mseed (xs acc)
+  (if (null xs) (reverse acc) (xa-be-leaf-gm-mseed (cdr xs) (cons (list (car xs)) acc))))
+(def xa-be-leaf-gm-msort-runs (rs) (xa-be-leaf-gm-mruns (xa-be-leaf-gm-mseed rs nil)))
+(def xa-be-leaf-gm-msort (rs)
+  (if (xa-be-leaf-gm-sorted-p rs) rs (xa-be-leaf-gm-msort-runs rs)))
