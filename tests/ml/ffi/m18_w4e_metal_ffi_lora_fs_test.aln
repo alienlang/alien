@@ -476,9 +476,9 @@
              (all-objs (append rt-objs (cdr w2-sp) w4d-objs (list o1 o2 ors)))
              (so (sh/path-join so-dir (if darwin "libalien_ml_rt.dylib" "libalien_ml_rt.so")))
              (leaf-a (sh/path-join so-dir "libml_fs_leaves.a"))
-             (r-ar (if (and hid-ok (eq (car r-w7) 'ok) (not darwin))
+             (r-ar (if (and hid-ok (eq (car r-w4d) 'ok) (not darwin))
                      (sh/exec-cmd (append (list "ar" "rcs" leaf-a) all-objs) "")
-                     (list (if (and hid-ok (eq (car r-w7) 'ok)) 0 1) "" "pre-step failed")))
+                     (list (if (and hid-ok (eq (car r-w4d) 'ok)) 0 1) "" "pre-step failed")))
              (lk-cmd (if darwin
                        (append (list cc "-std=c11" "-O1" "-fPIC" "-dynamiclib" "-fvisibility=hidden" "-fobjc-arc"
                                      "-DALIEN_ML_NO_GEN_MSL=1" "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES")
