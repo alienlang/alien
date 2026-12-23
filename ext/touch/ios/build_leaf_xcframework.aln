@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
-;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir).
+;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir; only the
+;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
+;;; AlienTouchIosLeafS bundles am_ios_s_* (reconciler) and am_uikit_s_* (AMUIKitHost.m FP/chrome) leaves.
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
 
 (import sh :as sh)
@@ -15,40 +17,62 @@
 (def- has-tool? ((name str)) -> bool (!exec !fs-ro)
   (not (null (sh/which name))))
 
+;; `--allow-fp-simd` for the FP am_uikit_leaf_s.aln only; integer-only leaves keep the default GPR-only check.
+(def- fp-flags ((src str)) -> (list str)
+  (if (s/ends-with src "am_uikit_leaf_s.aln") (list "--allow-fp-simd") nil))
+
+;; Compile each Typed Alien-S leaf in `xs` to `<sdir>/<stem>_<idx>.o`; returns reversed objects or nil on failure.
+(def- compile-slice-objs ((alien-bin str) (xs (list str)) (sdir str) (stem str) (target str) (slice-name str)
+                          (idx i64) (objs (list str))) -> (? (list str)) (!exec !io)
+  (if (null xs)
+    objs
+    (let* ((src (car xs))
+           (s-obj (cat sdir "/" stem "_" (str idx) ".o"))
+           (r1 (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0")
+                                    (append (fp-flags src) (list "-O2" "--verify-ir" "--file" src "--out-obj" s-obj)))
+                            "")))
+      (if (= (at r1 0) 0)
+        (compile-slice-objs alien-bin (cdr xs) sdir stem target slice-name (fx+ idx 1) (cons s-obj objs))
+        (progn (print-err (cat "build_leaf_xcframework: alien-s compile failed for " src " " slice-name ":\n"
+                               (at r1 2)))
+               nil)))))
+
 ;; Build one or more arm64 Mach-O slices from `srcs` and archive them into a static library.
 (def- build-slice-multi ((alien-bin str) (srcs (list str)) (stem str) (lib-name str)
                          (target str) (out-dir str) (slice-name str)) -> i64 (!exec !fs !io)
   (let* ((sdir (cat out-dir "/" slice-name))
-         (lib-a (cat sdir "/" lib-name)))
-    (sh/mkdir-p sdir)
-    (let ((objs nil) (idx 0) (rc 0) (xs srcs))
-      (while (and (fx= rc 0) (not (null xs)))
-        (let* ((src (car xs))
-               (s-obj (cat sdir "/" stem "_" (str idx) ".o"))
-               (r1 (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0"
-                                      "-O2" "--verify-ir" "--file" src "--out-obj" s-obj) "")))
-          (if (not (= (at r1 0) 0))
-            (progn (print-err (cat "build_leaf_xcframework: alien-s compile failed for " src " " slice-name ":\n" (at r1 2)))
-                   (set! rc 1))
-            (progn (set! objs (cons s-obj objs)) (set! idx (fx+ idx 1)) (set! xs (cdr xs))))))
-      (if (not (fx= rc 0)) 1
-        (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (reverse objs)) "")))
-          (if (= (at r2 0) 0) 0
-            (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2))) 1)))))))
+         (lib-a (cat sdir "/" lib-name))
+         (_ (sh/mkdir-p sdir))
+         (objs (compile-slice-objs alien-bin srcs sdir stem target slice-name 0 nil)))
+    (if (null objs)
+      1
+      (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (reverse objs)) "")))
+        (if (= (at r2 0) 0)
+          0
+          (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))
+                 1))))))
+
+;; Concatenate `--emit-header` output for each module in `xs` onto `body`; returns nil on the first failure.
+(def- collect-emitted-hdrs ((alien-bin str) (xs (list str)) (tmp-dir str) (idx i64) (body str)) -> (? str)
+  (!exec !fs-ro !io)
+  (if (null xs)
+    body
+    (let* ((src (car xs))
+           (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
+           (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
+           (r (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios")
+                                   (append (list "--minos" "17.0" "-O2") (append (fp-flags src)
+                                           (list "--file" src "--out-obj" o "--emit-header" h))))
+                           "")))
+      (if (= (at r 0) 0)
+        (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir (fx+ idx 1) (cat body (read-file h) "\n"))
+        (progn (print-err (cat "build_leaf_xcframework: --emit-header failed for " src ":\n" (at r 2))) nil)))))
 
 ;; Emit a self-contained <stdint.h>-only header from one or more Typed Alien-S modules into `hdr-path`.
-(def- emit-self-contained-hdr ((alien-bin str) (srcs (list str)) (hdr-path str) (tmp-dir str)) -> i64 (!exec !fs !fs-ro !io)
-  (let ((body "") (idx 0) (rc 0) (xs srcs))
-    (while (and (fx= rc 0) (not (null xs)))
-      (let* ((src (car xs))
-             (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
-             (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
-             (r (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                                   "-O2" "--file" src "--out-obj" o "--emit-header" h) "")))
-        (if (not (= (at r 0) 0))
-          (progn (print-err (cat "build_leaf_xcframework: --emit-header failed for " src ":\n" (at r 2))) (set! rc 1))
-          (progn (set! body (cat body (read-file h) "\n")) (set! idx (fx+ idx 1)) (set! xs (cdr xs))))))
-    (if (fx= rc 0) (progn (write-file hdr-path body) 0) 1)))
+(def- emit-self-contained-hdr ((alien-bin str) (srcs (list str)) (hdr-path str) (tmp-dir str)) -> i64
+  (!exec !fs !fs-ro !io)
+  (let ((body (collect-emitted-hdrs alien-bin srcs tmp-dir 0 "")))
+    (if (null body) 1 (progn (write-file hdr-path body) 0))))
 
 ;; Build a 2-slice XCFramework (iphoneos + iphonesimulator) for one or more Typed Alien-S leaf modules.
 (def- build-xcf ((alien-bin str) (out-dir str) (srcs (list str)) (hdr str) (stem str) (fw-name str)) -> i64 (!exec !fs !fs-ro !io)
@@ -92,8 +116,8 @@
        1)
       (t
        (let* ((out-dir "ext/touch/ios/build")
-              (rc1 (build-xcf alien-bin out-dir (list "lib/touch/am_ios_leaf_s.aln") "ext/touch/ios/am_ios_leaf_s.h"
-                              "am_ios_leaf_s" "AlienTouchIosLeafS")))
+              (rc1 (build-xcf alien-bin out-dir (list "lib/touch/am_ios_leaf_s.aln" "ext/touch/ios/am_uikit_leaf_s.aln")
+                              "ext/touch/ios/am_ios_leaf_s.h" "am_ios_leaf_s" "AlienTouchIosLeafS")))
          (if (not (fx= rc1 0))
            rc1
            (build-xcf alien-bin out-dir

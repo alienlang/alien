@@ -36,6 +36,14 @@
     (if (fx= rc 0) 0
       (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
 
+;; Emit the AMUIKitHost.m FP/chrome Typed Alien-S leaf (`am_uikit_s_*`, --allow-fp-simd) for one Apple target.
+(def- emit-uikit-leaf ((alien-bin str) (root str) (leaf-dir str) (out str) (target str)) -> i64 (!io !exec !fs-ro)
+  (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+    (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+    (run-cmd (cat "emit am_uikit_leaf_s (" target ")")
+      (list alien-bin "--alien-s" "--hidden" "--allow-fp-simd" "--target" target "--minos" "17.0" "-O2"
+            "--verify-ir" "--file" (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln") "--out-obj" out))))
+
 (def- root-contents-json () -> str "{\"info\":{\"author\":\"xcode\",\"version\":1}}")
 
 (def- imageset-contents-json ((fname str)) -> str
@@ -115,6 +123,8 @@
                 (core-sim (sh/path-join leaf-dir "am_core_leaf_s_sim_arm64.o"))
                 (aot-ios (sh/path-join leaf-dir "am_core_aot_leaf_s_ios_arm64.o"))
                 (aot-sim (sh/path-join leaf-dir "am_core_aot_leaf_s_sim_arm64.o"))
+                (uikit-ios (sh/path-join leaf-dir "am_uikit_leaf_s_ios_arm64.o"))
+                (uikit-sim (sh/path-join leaf-dir "am_uikit_leaf_s_sim_arm64.o"))
                 (rc1b
                   (cond
                     ((not (fx= rc1 0)) rc1)
@@ -174,8 +184,12 @@
                      (run-cmd "emit am_core_aot_leaf_s (iphonesimulator)"
                        (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
-                             "--out-obj" aot-sim))))))
-           (if (not (fx= rc1g 0)) rc1g
+                             "--out-obj" aot-sim)))))
+                (rc1h (if (not (fx= rc1g 0)) rc1g
+                        (emit-uikit-leaf alien-bin root leaf-dir uikit-ios "aarch64-apple-ios")))
+                (rc1i (if (not (fx= rc1h 0)) rc1h
+                        (emit-uikit-leaf alien-bin root leaf-dir uikit-sim "aarch64-apple-ios-sim"))))
+           (if (not (fx= rc1i 0)) rc1i
              (let ((rc2 (if (opts-direct opts)
                           (progn
                             (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "

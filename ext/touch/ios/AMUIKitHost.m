@@ -7,11 +7,20 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #elif defined(__APPLE__)
 #include "AMUIKitHost.h"
 #include "am_uikit_node_map.h"
+#include "am_ios_leaf_s.h"
 #include "../core/am_native_service_val.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <math.h>
+/* am_uikit_s_nav_plan reads AmIosPresentation[] as a 32 B / 8 u32 stride with pres_kind at byte 8;
+ * am_uikit_s_anim_plan and am_uikit_s_nav_plan mirror the AM_ANIM_CURVE_* / AM_PRES_NAV wire values. */
+_Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, screen_id) == 0U &&
+               sizeof(((AmIosPresentation *)0)->screen_id) == 4U && offsetof(AmIosPresentation, pres_kind) == 8U &&
+               sizeof(((AmIosPresentation *)0)->pres_kind) == 1U, "am_uikit_s_nav_plan AmIosPresentation ABI");
+_Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
+               AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
+               "am_uikit_s_* mirrored wire enums");
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
@@ -27,19 +36,8 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 }
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
-static CGFloat clampFinite(CGFloat x, CGFloat lo, CGFloat hi, CGFloat fallback) {
-  if (!isfinite(x))
-    return fallback;
-  return x < lo ? lo : (x > hi ? hi : x);
-}
-static int32_t q4(CGFloat x) {
-  CGFloat units = x * 16.0;
-  if (isnan(units))
-    return 0;
-  if (!isfinite(units))
-    return units > 0 ? INT32_MAX : INT32_MIN;
-  return (int32_t)llround(clampFinite(units, (CGFloat)INT32_MIN, (CGFloat)INT32_MAX, 0.0));
-}
+/* CGFloat -> saturating Q4 llround lives in the Typed Alien-S leaf (CGFloat is double on LP64). */
+static int32_t q4(CGFloat x) { return (int32_t)am_uikit_s_q4(x); }
 static UIColor *color(int32_t rgba) {
   static int32_t cacheKeys[64];
   static BOOL cacheValid[64];
@@ -58,17 +56,9 @@ static UIColor *color(int32_t rgba) {
   return c;
 }
 static UIFontWeight weight(int32_t w) {
-  if (w >= 800)
-    return UIFontWeightHeavy;
-  if (w >= 700)
-    return UIFontWeightBold;
-  if (w >= 600)
-    return UIFontWeightSemibold;
-  if (w >= 500)
-    return UIFontWeightMedium;
-  if (w <= 300)
-    return UIFontWeightLight;
-  return UIFontWeightRegular;
+  const UIFontWeight ws[6] = {UIFontWeightLight, UIFontWeightRegular, UIFontWeightMedium,
+                              UIFontWeightSemibold, UIFontWeightBold, UIFontWeightHeavy};
+  return ws[am_uikit_s_weight_idx(w)];
 }
 
 @interface AMUIKitNativeFactory : NSObject
@@ -166,6 +156,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL committedChecked;
 @property(nonatomic) int64_t committedScrollY;
 @property(nonatomic, copy) NSString *chromeRole;
+@property(nonatomic) int64_t chromeBits; /* am_uikit_s_chrome_bits(chromeRole): id | AMC_* traits */
 @property(nonatomic, strong) UIVisualEffectView *blurView;
 @property(nonatomic) BOOL isIcon;
 @property(nonatomic) BOOL hasFgColor;
@@ -220,36 +211,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   completionHandler(allowed ? request : nil);
 }
 @end
-
-/* Static PNG (non-APNG) or JPEG magic check matching Wave 3 sec. A.5.1. */
-static BOOL amIsStaticPngOrJpeg(NSData *data) {
-  if (!data || data.length < 16) return NO;
-  const uint8_t *b = (const uint8_t *)data.bytes;
-  NSUInteger n = data.length;
-  if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return YES;
-  static const uint8_t pngSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
-  if (memcmp(b, pngSig, 8) != 0) return NO;
-  NSUInteger off = 8;
-  while (off + 12 <= n) {
-    uint32_t clen = ((uint32_t)b[off] << 24) | ((uint32_t)b[off + 1] << 16) |
-                    ((uint32_t)b[off + 2] << 8) | (uint32_t)b[off + 3];
-    if (memcmp(b + off + 4, "acTL", 4) == 0) return NO;
-    if (memcmp(b + off + 4, "IDAT", 4) == 0 || memcmp(b + off + 4, "IEND", 4) == 0) return YES;
-    if ((uint64_t)clen + 12ULL > (uint64_t)(n - off)) return NO;
-    off += (NSUInteger)clen + 12U;
-  }
-  return NO;
-}
-
-/* Clamp UTF-8 byte buffer length to <= maxBytes without splitting a multi-byte sequence. */
-static uint16_t amUtf8ClampedLen(const uint8_t *bytes, NSUInteger len, uint16_t maxBytes) {
-  if (!bytes || len == 0) return 0;
-  NSUInteger n = MIN(len, (NSUInteger)maxBytes);
-  if (n < len) {
-    while (n > 0 && (bytes[n] & 0xC0U) == 0x80U) n--;
-  }
-  return (uint16_t)n;
-}
 
 @interface AMUIKitDismissControl : UIButton
 @property(nonatomic) uint32_t screenId;
@@ -445,46 +406,26 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
 static void applyVisualPropsWithCompletion(AMUIKitViewController *vc, AMUIKitNode *n,
                                            void (^changes)(void), BOOL isColorOrAlpha,
                                            void (^completion)(void)) {
-  int32_t durMs = n.animDurationMs;
-  if (vc.suppressAnimations || vc.themeSwitching ||
-      am_ios_host_is_bulk_update(vc.alienHost) ||
-      am_ios_host_is_full_reset(vc.alienHost) ||
-      !n.hasAppliedInitialFrame || durMs <= 0) {
+  BOOL skip = vc.suppressAnimations || vc.themeSwitching || am_ios_host_is_bulk_update(vc.alienHost) ||
+              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame;
+  /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}. */
+  double ap[3] = {0.0, 0.0, 0.0};
+  int64_t mode = am_uikit_s_anim_plan(n.animDurationMs, n.animCurve, (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) |
+                                      (UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
+  if (mode <= 0) {
     changes();
     if (completion) completion();
     return;
   }
-  BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-  if (reduceMotion) {
-    if (!isColorOrAlpha) {
-      changes();
-      if (completion) completion();
-      return;
-    }
-    if (durMs > 150) durMs = 150;
-  }
-  NSTimeInterval dur = (NSTimeInterval)durMs / 1000.0;
-  int32_t curve = n.animCurve;
-  if (isColorOrAlpha && (curve == AM_ANIM_CURVE_SPRING_SNAPPY ||
-                         curve == AM_ANIM_CURVE_SPRING_BOUNCY)) {
-    curve = AM_ANIM_CURVE_EASE_IN_OUT;
-  }
   UIViewPropertyAnimator *anim;
-  if (curve == AM_ANIM_CURVE_SPRING_SNAPPY || curve == AM_ANIM_CURVE_SPRING_BOUNCY) {
-    CGFloat zeta = (curve == AM_ANIM_CURVE_SPRING_BOUNCY) ? 0.62 : 0.86;
-    CGFloat omega = (CGFloat)(2.0 * M_PI / MAX(0.016, dur));
+  if (mode == 1) {
     UISpringTimingParameters *tp = [[UISpringTimingParameters alloc]
-        initWithMass:1.0
-           stiffness:omega * omega
-             damping:2.0 * zeta * omega
-     initialVelocity:CGVectorMake(0, 0)];
-    anim = [[UIViewPropertyAnimator alloc] initWithDuration:dur timingParameters:tp];
+        initWithMass:1.0 stiffness:ap[1] damping:ap[2] initialVelocity:CGVectorMake(0, 0)];
+    anim = [[UIViewPropertyAnimator alloc] initWithDuration:ap[0] timingParameters:tp];
     [anim addAnimations:changes];
   } else {
-    UIViewAnimationCurve c = (curve == AM_ANIM_CURVE_LINEAR)
-                                 ? UIViewAnimationCurveLinear
-                                 : UIViewAnimationCurveEaseInOut;
-    anim = [[UIViewPropertyAnimator alloc] initWithDuration:dur curve:c animations:changes];
+    UIViewAnimationCurve c = (mode == 2) ? UIViewAnimationCurveLinear : UIViewAnimationCurveEaseInOut;
+    anim = [[UIViewPropertyAnimator alloc] initWithDuration:ap[0] curve:c animations:changes];
   }
   if (completion) {
     [anim addCompletion:^(UIViewAnimatingPosition pos) {
@@ -818,7 +759,7 @@ static int ui_remove(void *c, uint32_t p, uint32_t id) {
   [a.children removeObjectIdenticalTo:b];
   if (b.zIndex != 0)
     --a.nonzeroChildZCount;
-  BOOL wasInTintedChrome = !isTintedChromeRole(b.chromeRole) && activeTintedChromeColorForNode(a) != nil;
+  BOOL wasInTintedChrome = !(b.chromeBits & AMC_TINTED) && activeTintedChromeColorForNode(a) != nil;
   b.parent = nil;
   [b.view removeFromSuperview];
   if (wasInTintedChrome)
@@ -845,9 +786,7 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
     return AM_ERR_INVALID;
   CGRect next = CGRectMake(pt(x), pt(y), pt(w), pt(h));
   BOOL needsChromeSync = n.blurView != nil ||
-      (!n.chromeTinted &&
-       ([n.chromeRole isEqualToString:@"chrome:tab_active"] ||
-        [n.chromeRole isEqualToString:@"chrome:chip_active"]));
+      (!n.chromeTinted && (n.chromeBits & AMC_TINTED));
   if (n.hasAppliedInitialFrame && !n.presentationContent && !needsChromeSync &&
       CGRectEqualToRect(n.layoutFrame, next))
     return AM_OK;
@@ -875,11 +814,11 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       break;
     n.lastBgRgba = x;
     n.hasBgRgba = YES;
-    if ([n.chromeRole isEqualToString:@"chrome:root"]) {
-      applyChromeRootTheme(vc, n, rgbaIsDark(x));
+    if (CHROME_ID(n) == AMC_ROOT) {
+      applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(x) != 0);
       break;
     }
-    if (chromeOwnsBackground(n.chromeRole))
+    if (n.chromeBits & AMC_OWNS_BG)
       break;
     UIColor *bg = color(x);
     if (vc.suppressAnimations || vc.themeSwitching ||
@@ -928,7 +867,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       break;
     n.lastRadiusQ4 = x;
     n.hasRadiusQ4 = YES;
-    if (![n.chromeRole isEqualToString:@"chrome:tab_active"]) {
+    if (CHROME_ID(n) != AMC_TAB_ACTIVE) {
       v.layer.cornerRadius = pt(x);
       if (@available(iOS 13.0, *))
         v.layer.cornerCurve = kCACornerCurveContinuous;
@@ -941,7 +880,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       break;
     n.lastBorderWQ4 = x;
     n.hasBorderWQ4 = YES;
-    if (!chromeOwnsBorder(n.chromeRole))
+    if (!(n.chromeBits & AMC_OWNS_BORDER))
       v.layer.borderWidth = pt(x);
     break;
   case AM_PROP_BORDER_RGBA:
@@ -949,7 +888,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       break;
     n.lastBorderRgba = x;
     n.hasBorderRgba = YES;
-    if (!chromeOwnsBorder(n.chromeRole))
+    if (!(n.chromeBits & AMC_OWNS_BORDER))
       v.layer.borderColor = color(x).CGColor;
     break;
   case AM_PROP_OPACITY_Q8: {
@@ -1000,11 +939,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       v.userInteractionEnabled = n.enabled;
     break;
   case AM_PROP_CLIP:
-    v.clipsToBounds = ([n.chromeRole isEqualToString:@"chrome:root"] ||
-                       [n.chromeRole isEqualToString:@"chrome:nav"] ||
-                       [n.chromeRole isEqualToString:@"chrome:tabbar"])
-                          ? NO
-                          : (x != 0);
+    v.clipsToBounds = (n.chromeBits & AMC_NO_CLIP) ? NO : (x != 0);
     break;
   case AM_PROP_TEXT_REV:
     n.textRev = (uint32_t)x;
@@ -1263,7 +1198,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       n.imageRequestGen = ++vc.nextImageReqGen;
       n.isIcon = YES;
       NSString *sf = sfSymbolForIcon([x substringFromIndex:5]);
-      CGFloat symPt = [n.chromeRole isEqualToString:@"chrome:heart_burst"] ? 68.0 : 20.0;
+      CGFloat symPt = CHROME_ID(n) == AMC_HEART_BURST ? 68.0 : 20.0;
       UIImageSymbolWeight symW = ([sf hasSuffix:@".fill"] ? UIImageSymbolWeightSemibold
                                                           : UIImageSymbolWeightMedium);
       NSString *sfKey = [NSString stringWithFormat:@"sf:%@:%.0f:%ld", sf, symPt, (long)symW];
@@ -1345,7 +1280,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
           if (err || ![resp isKindOfClass:[NSHTTPURLResponse class]] ||
               ((NSHTTPURLResponse *)resp).statusCode != 200) return;
           if (!data || data.length == 0 || data.length > (4U * 1024U * 1024U)) return;
-          if (!amIsStaticPngOrJpeg(data)) return;
+          if (!am_uikit_s_img_magic_ok(data.bytes, (int64_t)data.length)) return;
           UIImage *decoded = [UIImage imageWithData:data];
           if (!decoded || !decoded.CGImage) return;
           size_t pw = CGImageGetWidth(decoded.CGImage);
@@ -1739,42 +1674,35 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   const uint8_t *b = (const uint8_t *)copy.bytes;
   uint32_t codeEpoch = am_rd_u32(b + 8);
   uint32_t count = am_rd_u32(b + 12);
-  size_t pos = AM_AMEF_HDR_SIZE;
+  int64_t ec[5] = {AM_AMEF_HDR_SIZE, 0, 0, 0, 0}; /* Alien-S cursor: pos, eid, payload, svc len, plen */
   __weak AMUIKitViewController *weakSelf = self;
-  for (uint32_t i = 0; i < count && pos + 8 <= copy.length; ++i) {
-    uint32_t eid = am_rd_u32(b + pos);
-    uint8_t kind = b[pos + 4];
-    uint16_t plen = am_rd_u16(b + pos + 6);
-    pos += 8;
-    if (pos + plen > copy.length) break;
-    if (kind == AM_EFF_NATIVE) {
-      const uint8_t *p = b + pos;
-      uint16_t lf = 0;
-      while (lf < plen && p[lf] != 0x0A) lf++;
-      if (lf < plen) {
-        NSString *svc = [[NSString alloc] initWithBytes:p length:lf encoding:NSUTF8StringEncoding];
-        NSString *body = [[NSString alloc] initWithBytes:p + lf + 1 length:plen - lf - 1 encoding:NSUTF8StringEncoding];
-        AMNativeEffectHandlerBlock h = svc ? _nativeEffectHandlers[svc] : nil;
-        __block BOOL completed = NO;
-        AMNativeEffectCompleteBlock done = ^(int32_t status, NSString *detail) {
-          dispatch_block_t reply = ^{
-            if (completed) return;
-            completed = YES;
-            AMUIKitViewController *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.alienHost) return;
-            NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-            uint16_t dlen = amUtf8ClampedLen(dd ? (const uint8_t *)dd.bytes : NULL, dd ? dd.length : 0, UINT16_MAX);
-            (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
-                                                 dd ? dd.bytes : NULL, dlen, 0);
-          };
-          if ([NSThread isMainThread]) reply();
-          else dispatch_async(dispatch_get_main_queue(), reply);
-        };
-        if (h) h(eid, svc, body ?: @"", done);
-        else done(AM_ERR_POLICY_DENIED, @"unregistered service");
-      }
-    }
-    pos += plen;
+  for (uint32_t i = 0; i < count; ++i) {
+    int64_t er = am_uikit_s_amef_next(b, (int64_t)copy.length, ec);
+    if (er < 0) break;
+    if (er == 0) continue;
+    uint32_t eid = (uint32_t)ec[1];
+    const uint8_t *p = b + ec[2];
+    NSUInteger lf = (NSUInteger)ec[3], plen = (NSUInteger)ec[4];
+    NSString *svc = [[NSString alloc] initWithBytes:p length:lf encoding:NSUTF8StringEncoding];
+    NSString *body = [[NSString alloc] initWithBytes:p + lf + 1 length:plen - lf - 1 encoding:NSUTF8StringEncoding];
+    AMNativeEffectHandlerBlock h = svc ? _nativeEffectHandlers[svc] : nil;
+    __block BOOL completed = NO;
+    AMNativeEffectCompleteBlock done = ^(int32_t status, NSString *detail) {
+      dispatch_block_t reply = ^{
+        if (completed) return;
+        completed = YES;
+        AMUIKitViewController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.alienHost) return;
+        NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+        uint16_t dlen = (uint16_t)am_uikit_s_utf8_clamp(dd.bytes, (int64_t)dd.length, UINT16_MAX);
+        (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
+                                             dd ? dd.bytes : NULL, dlen, 0);
+      };
+      if ([NSThread isMainThread]) reply();
+      else dispatch_async(dispatch_get_main_queue(), reply);
+    };
+    if (h) h(eid, svc, body ?: @"", done);
+    else done(AM_ERR_POLICY_DENIED, @"unregistered service");
   }
 }
 - (void)gestureDoubleTap:(UITapGestureRecognizer *)g {
@@ -1791,7 +1719,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   uint32_t phase = AM_GEST_PHASE_CHANGE;
   if (g.state == UIGestureRecognizerStateBegan) {
     phase = AM_GEST_PHASE_BEGIN;
-    n.pinchStartScale = clampFinite(g.scale, 0.01, 1000.0, 1.0);
+    n.pinchStartScale = am_uikit_s_clamp_finite(g.scale, 0.01, 1000.0, 1.0);
     n.pinchStartTransform = n.view.transform;
   } else if (g.state == UIGestureRecognizerStateEnded) {
     phase = AM_GEST_PHASE_END;
@@ -1799,11 +1727,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
              g.state == UIGestureRecognizerStateFailed) {
     phase = AM_GEST_PHASE_CANCEL;
   }
-  CGFloat startScale = clampFinite(n.pinchStartScale, 0.01, 1000.0, 1.0);
-  CGFloat relScale = (phase == AM_GEST_PHASE_BEGIN)
-                         ? 1.0
-                         : (clampFinite(g.scale, 0.01, 1000.0, startScale) / startScale);
-  int32_t scaleQ8 = (int32_t)llround(clampFinite(relScale * 256.0, 16.0, 4096.0, 256.0));
+  int32_t scaleQ8 = (int32_t)am_uikit_s_pinch_q8(g.scale, n.pinchStartScale, phase == AM_GEST_PHASE_BEGIN);
   CGPoint loc = [g locationInView:n.view];
   (void)am_ios_host_send_pinch(_alienHost, n.nodeId, n->_handlers[AM_EV_PINCH],
                                am_ios_host_view_epoch(_alienHost), scaleQ8, q4(loc.x), q4(loc.y), phase, 0);
@@ -1821,8 +1745,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   CGPoint tr = (phase == AM_GEST_PHASE_BEGIN) ? CGPointZero : [g translationInView:parentView];
   CGPoint vel = (phase == AM_GEST_PHASE_BEGIN || phase == AM_GEST_PHASE_CANCEL)
                     ? CGPointZero : [g velocityInView:parentView];
-  int16_t vx = (int16_t)llround(clampFinite(vel.x, -32767.0, 32767.0, 0.0));
-  int16_t vy = (int16_t)llround(clampFinite(vel.y, -32767.0, 32767.0, 0.0));
+  int16_t vx = (int16_t)am_uikit_s_clamp_round(vel.x, -32767.0, 32767.0, 0.0);
+  int16_t vy = (int16_t)am_uikit_s_clamp_round(vel.y, -32767.0, 32767.0, 0.0);
   (void)am_ios_host_send_pan(_alienHost, n.nodeId, n->_handlers[AM_EV_PAN],
                              am_ios_host_view_epoch(_alienHost), q4(tr.x), q4(tr.y), vx, vy, phase, 0);
   [self dispatchCommittedEffects];
@@ -1979,10 +1903,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (!v || !self.viewIfLoaded.window) return;
   CGRect endScreen = v.CGRectValue;
   CGRect endLocal = [self.view convertRect:endScreen fromView:nil];
-  CGFloat occ = MAX(0.0, self.view.bounds.size.height - endLocal.origin.y);
-  BOOL docked = (endLocal.size.width >= self.view.bounds.size.width - 2.0) &&
-                (CGRectGetMaxY(endLocal) >= self.view.bounds.size.height - 2.0);
-  _keyboardBottomPt = docked ? occ : 0.0;
+  _keyboardBottomPt = am_uikit_s_kb_inset(self.view.bounds.size.width, self.view.bounds.size.height,
+                                          endLocal.origin.y, endLocal.size.width, endLocal.size.height);
   (void)[self sendViewportRequestReset:NO];
 }
 - (void)keyboardWillHide:(NSNotification *)note {
@@ -2101,12 +2023,7 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
     AMUIKitNode *after = N(self, tappedId);
     BOOL shouldPop = (after == n && after.view == tappedView &&
                       !UIAccessibilityIsReduceMotionEnabled() && !nodeHasAppTransform(after) &&
-                      (after.kind == AM_VIEW_IMAGE ||
-                       [after.chromeRole isEqualToString:@"chrome:action_btn"] ||
-                       [after.chromeRole isEqualToString:@"chrome:fab"] ||
-                       [after.chromeRole isEqualToString:@"chrome:chip"] ||
-                       [after.chromeRole isEqualToString:@"chrome:chip_active"] ||
-                       [after.chromeRole isEqualToString:@"chrome:tab_active"]));
+                      (after.kind == AM_VIEW_IMAGE || (after.chromeBits & AMC_TAP_POP)));
     if (shouldPop) {
       tappedView.transform = CGAffineTransformMakeScale(0.94, 0.94);
       [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.65 initialSpringVelocity:0.5
