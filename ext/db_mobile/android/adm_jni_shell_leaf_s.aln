@@ -1,7 +1,7 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A, 10O, 12G).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-12N).
 ;;; Byte-op dispatch plans and JNI preambles, open-variant prechecks and selection with AdmOpenOpts/AdmOpenOptsV2
-;;; layout planning, sealed-key copy planning with AdmSealKeyConfig layout, and per-thread owner-id claiming for
-;;; `ext/db_mobile/android/adm_jni.c`.
+;;; layout planning, sealed-key copy planning with AdmSealKeyConfig layout, scalar entrypoint prechecks and result
+;;; maps, and per-thread owner-id claiming for `ext/db_mobile/android/adm_jni.c`.
 ;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
 
 ;; Byte-op flag table indexed by kind 0..7 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
@@ -100,26 +100,10 @@
       (return 2)))
   (return -12))
 
-;; Point AdmSealKeyConfig (words 12..19 of AdmJniSealKeys: did@0, ar@32, sy@64, cfg@96; 160B) at its own 32B key
-;; buffers, with dek_sync only when sy_ok != 0; returns 0, or -1 on a short struct or out-of-range u60 id/floor.
-(def adm_jni_s_seal_cfg ((k (ptr u64 mut)) (k_len i64) (group_id i64) (min_gen i64) (sy_ok i64)) -> i64
-  (if (or (ptr-null? k) (< k_len 160)) (return -1))
-  (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
-    (return -1))
-  (let ((base i64 (ptr-addr k)))
-    (ptr-put-u64! k 12 base)
-    (ptr-put-u64! k 13 32)
-    (ptr-put-u64! k 14 (+ base 32))
-    (ptr-put-u64! k 15 32)
-    (ptr-put-u64! k 16 group_id)
-    (ptr-put-u64! k 17 (if (!= sy_ok 0) (+ base 64) 0))
-    (ptr-put-u64! k 18 (if (!= sy_ok 0) 32 0))
-    (ptr-put-u64! k 19 min_gen)
-    (return 0)))
-
 ;; Plan sealed-key copies into AdmJniSealKeys `k` from Java lengths lens[0..2] (did, ar, sy; -1 = NULL array):
 ;; checks u60 group_id/min_gen, then did/ar (32B required) and sy (32B, or absent/empty to skip) in order, and
-;; points cfg at the key buffers; returns the copy mask (1=did, 2=ar, 4=sy) or rc < 0 (-1 bad arg, -19 wrong key).
+;; points AdmSealKeyConfig (words 12..19 of `k`: did@0, ar@32, sy@64, cfg@96; 160B) at the key buffers, with
+;; dek_sync only for a 32B sy; returns the copy mask (1=did, 2=ar, 4=sy) or rc < 0 (-1 bad arg, -19 wrong key).
 (def adm_jni_s_seal_plan ((k (ptr u64 mut)) (k_len i64) (lens (ptr i64 mut)) (group_id i64) (min_gen i64)) -> i64
   (if (or (ptr-null? k) (ptr-null? lens) (< k_len 160)) (return -1))
   (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
@@ -128,5 +112,66 @@
     (if (or (< did -1) (< ar -1) (< sy -1)) (return -1))
     (if (or (!= did 32) (!= ar 32)) (return -19))
     (if (and (> sy 0) (!= sy 32)) (return -19))
-    (if (!= (call-leaf adm_jni_s_seal_cfg k k_len group_id min_gen (if (= sy 32) 1 0)) 0) (return -1))
-    (return (if (= sy 32) 7 3))))
+    (let ((base i64 (ptr-addr k)) (sy_ok i64 (if (= sy 32) 1 0)))
+      (ptr-put-u64! k 12 base)
+      (ptr-put-u64! k 13 32)
+      (ptr-put-u64! k 14 (+ base 32))
+      (ptr-put-u64! k 15 32)
+      (ptr-put-u64! k 16 group_id)
+      (ptr-put-u64! k 17 (if (!= sy_ok 0) (+ base 64) 0))
+      (ptr-put-u64! k 18 (if (!= sy_ok 0) 32 0))
+      (ptr-put-u64! k 19 min_gen)
+      (return (if (!= sy_ok 0) 7 3)))))
+
+;; Scalar entrypoint flags indexed by kind 0..10 (destroy-db, profile, dur-class, free-space, set-mmap, mmap, flush,
+;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=DB pin (else shell), 2=NULL env fails, 4=pending exception
+;; fails, 8=int[1] out, 16=long[1] out (bits 3..4 = out width), 32=out required, 64=write failure maps to -16
+;; (IO), 128=write failure maps to -1.
+(const-table AdmJniCallFlags (array u8 11) (6 0 46 118 4 4 83 1 183 5 5))
+
+;; Scalar entrypoint precheck for kind 0..10 given `has_env`, `live` (no JNI exception pending once the out array
+;; length is read) and out length `out_len` (0 for NULL): io[0] = out write width (0 none, 1 int, 2 long) and
+;; io[1] = 1 for a DB pin (0 shell); returns 0, or -1 on a NULL io, bad kind, NULL env, pending exception,
+;; missing or short required out array, or a seg-fmt format outside 1..2.
+(def adm_jni_s_call_pre ((kind i64) (has_env i64) (live i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
+  (if (ptr-null? io) (return -1))
+  (ptr-put-i64! io 0 0)
+  (ptr-put-i64! io 1 0)
+  (if (or (< kind 0) (> kind 10)) (return -1))
+  (let ((fl i64 (table-ref AdmJniCallFlags kind))
+        (has_out i64 (if (and (!= live 0) (>= out_len 1)) 1 0)))
+    (ptr-put-i64! io 1 (bit-and fl 1))
+    (if (and (!= (bit-and fl 2) 0) (= has_env 0)) (return -1))
+    (if (and (!= (bit-and fl 4) 0) (!= has_env 0) (= live 0)) (return -1))
+    (if (and (!= (bit-and fl 32) 0) (= has_out 0)) (return -1))
+    (if (and (= kind 10) (or (< arg 1) (> arg 2))) (return -1))
+    (if (!= has_out 0) (ptr-put-i64! io 0 (bit-and (shr fl 3) 3)))
+    (return 0)))
+
+;; Scalar entrypoint result map for kind 0..10, core rc, raw scalar `v` (u64 bits), and io[0] = out width from
+;; adm_jni_s_call_pre: io[0] = value to write (free-space clamps u64 to i64 max), io[1] = Java result (mmap 1/0,
+;; mapped clamped u32 count or -1, else rc), io[2] = Java result when the write fails; returns the width to write
+;; (0 unless rc is 0 and the width is 0..2), or 0 with io[1] = io[2] = -1 on a bad kind.
+(def adm_jni_s_call_post ((kind i64) (rc i64) (v i64) (io (ptr i64 mut))) -> i64
+  (if (ptr-null? io) (return 0))
+  (if (or (< kind 0) (> kind 10))
+    (progn
+      (ptr-put-i64! io 1 -1)
+      (ptr-put-i64! io 2 -1)
+      (return 0)))
+  (let ((fl i64 (table-ref AdmJniCallFlags kind))
+        (w i64 (ptr-load-i64 io 0))
+        (res i64 rc)
+        (cnt i64 (bit-and v 4294967295)))
+    (if (= kind 5) (set! res (if (> rc 0) 1 0)))
+    (if (= kind 9)
+      (set! res
+        (cond
+          ((!= rc 0) -1)
+          ((> cnt 2147483647) 2147483647)
+          (t cnt))))
+    (ptr-put-i64! io 0 (if (and (= kind 3) (< v 0)) 9223372036854775807 v))
+    (ptr-put-i64! io 1 res)
+    (let ((wfail i64 (if (!= (bit-and fl 64) 0) -16 res)))
+      (ptr-put-i64! io 2 (if (!= (bit-and fl 128) 0) -1 wfail))
+      (return (if (or (!= rc 0) (u> w 2)) 0 w)))))
