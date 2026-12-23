@@ -27,8 +27,8 @@
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced code commit (including merges):
-;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol` or OpenAI frontier
-;;;      sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`) on 3-LLM paths +
+;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.3-astra`
+;;;      or approved same-family fallbacks) on 3-LLM paths +
 ;;;      allowlisted frontier IDs on standard code paths + exact `(0C/0H/0M[/<N>L])`
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
@@ -529,7 +529,8 @@
 (def- valid-pass-outcome-p ((inside str)) -> bool (let ((lo (ascii-lower (s/trim inside)))) (cond
       ((equal lo "0c/0h/0m") t) ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
        (digits-nonempty-loop (sub lo 9 (fx- (len lo) 1)) 0 (fx- (len lo) 10))) (t nil))))
-;; Classifies ONE exact allowlisted frontier reviewer model ID into `#(any-bit panel-bit)`: - `any-bit`: allowlisted frontier model for >=1-reviewer non-critical code commits (rejects obsolete models) - `panel-bit`: exact designated 3-LLM panel from AGENTS.md (`gemini-4-neon`/`neon` = 1, `claude-opus-5-5`/`opus` = 2, `gpt-6.2-sol`/`sol` or OpenAI frontier sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` = 4) required on 3-LLM paths, computed by the shared `pgt/designated-panel-bit`
+;; Returns #(any-bit panel-bit) for one exact reviewer ID. Shared panel IDs count for both gates;
+;; the other allowlisted models below count only for the single-reviewer gate.
 (def- reviewer-token-bits ((tok str)) -> (vec i64) (let* ((tk (ascii-lower (s/trim tok))) (pb (pgt/designated-panel-bit tk)))
     (cond ((fx> pb 0) (vec pb pb)) ((equal-any-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
           ((equal-any-p tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
@@ -552,13 +553,13 @@
         (eval-review-trailers-loop (cdr recs) seen amask pmask) (let ((pr (parse-one-review-trailer val))) (if (not (at pr 0))
             (vec nil seen amask pmask (if (fx= (len val) 0) "<empty Reviewed-By:>" val))
             (eval-review-trailers-loop (cdr recs) (fx+ seen 1) (fxor amask (at pr 1)) (fxor pmask (at pr 2)))))))))
-;; Validates git Reviewed-By: trailer records (RS-separated `%(trailers:key=Reviewed-By,separator=%x1e)`). On 3-LLM paths or explicit `--require-3-llm` (`need-3`), strictly requires ALL THREE designated panel families (`gemini-4-neon`, `claude-opus-5-5`, and `gpt-6.2-sol` or OpenAI sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`).
+;; Validates RS-separated git Reviewed-By: records. Critical paths and --require-3-llm require all three designated seats.
 (def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str (if (and (not any-code) (not need-3)) ""
     (let* ((res (eval-review-trailers-loop (split-byte-loop trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
            (ok (at res 0)) (seen (at res 1)) (amask (at res 2)) (pmask (at res 3)) (bad (at res 4))) (cond ((not ok)
          (cat "commit " sha ": invalid or failing Reviewed-By: trailer (expected allowlisted '<model>[, ...] (0C/0H/0M[/NL])'): " bad))
         ((fx= seen 0) (cat "commit " sha ": missing git Reviewed-By: trailer (zero unreviewed code pushes)")) ((and need-3 (not (fx= pmask 7)))
-         (cat "commit " sha ": 3-LLM scope requires exact designated panel in Reviewed-By: (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol [or OpenAI fallback gpt-6.3-astra/gpt-6-luna/gpt-6.1-sol])"))
+         (cat "commit " sha ": 3-LLM scope requires exact designated panel in Reviewed-By: (gemini-4-neon, claude-opus-5-6, gpt-6.3-astra or approved fallbacks per docs/agents/review.md)"))
         ((fx= amask 0) (cat "commit " sha ": Reviewed-By: must name at least one allowlisted frontier reviewer")) (t "")))))
 ;; ===========================================================================
 ;; NUL-delimited numstat, Git C-quoted path decoder, and O(1)/line hunk scanner
@@ -2626,15 +2627,18 @@
                           (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-1.0-pro, claude-2, gpt-3.5-turbo (0C/0H/0M)" t t)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash, claude-sonnet-5, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
-                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash (0C/0H/0M)" t nil) "")
-                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon skipped, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t)) 0)
-                          (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.2-sol (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-5 (0C/0H/0M)") t t)) 0)
-                          (equal (check-review-trailer "a" "Reviewed-By: claude-opus-5-5 (0C/0H/0M/2L)" t nil) "")
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon skipped, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.3-astra (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-6 (0C/0H/0M)") t t)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, gpt-6.3-astra, gpt-6.3-astra-aws (0C/0H/0M)" t t)) 0)
+                          (equal (check-review-trailer "a" "Reviewed-By: claude-opus-5-6 (0C/0H/0M/2L)" t nil) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra-aws (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, opus, gpt-6.3-astra (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t) "")
-                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.3-astra (0C/0H/0M)" t t) "")
-                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6-luna (0C/0H/0M)" t t) "")
-                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6-luna (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
          (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff f8b)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.

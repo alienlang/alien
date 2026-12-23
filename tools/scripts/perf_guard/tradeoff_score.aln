@@ -688,7 +688,7 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
             ((fx> (len ord) 0) (vec (cat "--budget-raise compiler-size-policy: requires a standalone re-baselining commit raising only "
                                          "size.src.loc, size.compiler.text, size.compiler.bytes, size.compiler.data, or size.tools.loc under that marker (found ordinary raise on " ord ")") ""))
             ((not has-3llm) (vec (cat "--budget-raise compiler-size-policy: requires the unanimous 3-LLM review panel (--reviewed-by naming "
-                                      "gemini-4-neon, claude-opus-5-5, and gpt-6.2-sol with clean (0C/0H/0M) verdicts)") ""))
+                                      "gemini-4-neon, claude-opus-5-6, and gpt-6.3-astra with clean (0C/0H/0M) verdicts)") ""))
             (t (let ((de (csp-budget-diff-err bud hbud brm)))
                  (if (fx> (len de) 0) (vec (cat "--budget-raise compiler-size-policy: standalone re-baselining commit loosens an unlisted ceiling: " de) "")
                    (vec "" (pgt/compiler-size-amendment-err pol bp before after))))))))
