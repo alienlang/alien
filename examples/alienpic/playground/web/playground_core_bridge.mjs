@@ -66,15 +66,22 @@ const hostStep = (op, steps, [fn, ...a]) => {
   return steps[fn](...a);
 };
 
-/** Drive a step-machine flow; only thenable host results are awaited, so synchronous checks + effects share a turn. */
-export async function pgRunScript(op, name, args, steps, live = () => ({}), call = pgCoreCall) {
+/** Drive a step-machine flow, then fin(result) in the SAME turn as the last host step (a gate check and its
+ *  effect never straddle a microtask). Only thenable host results are awaited; returns fin's value or a Promise. */
+export function pgRunScriptThen(op, name, args, steps, live = () => ({}), call = pgCoreCall, fin = (x) => x) {
   const g = scriptSteps(op, name, args, live, call);
-  for (let r = g.next(); ; ) {
-    if (r.done) return r.value;
-    const v = hostStep(op, steps, r.value);
-    r = g.next(v && typeof v.then === "function" ? await v : v);
-  }
+  const run = (r) => {
+    while (!r.done) {
+      const v = hostStep(op, steps, r.value);
+      if (v && typeof v.then === "function") return Promise.resolve(v).then((x) => run(g.next(x)));
+      r = g.next(v);
+    }
+    return fin(r.value);
+  };
+  return run(g.next());
 }
+/** Promise-returning pgRunScriptThen (synchronous host steps + effects still share one turn). */
+export async function pgRunScript(...a) { return pgRunScriptThen(...a); }
 
 /** Synchronous pgRunScript for flows whose host steps are all synchronous. */
 export function pgRunScriptSync(op, name, args, steps, live = () => ({}), call = pgCoreCall) {

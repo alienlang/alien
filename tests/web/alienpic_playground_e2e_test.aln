@@ -1949,6 +1949,7 @@
          (_ (verify-wave6b-r2-regressions js-bin dist))
          (_ (verify-alien-h-toggle js-bin dist))
          (_ (run-ah-js js-bin dist (pgb/w8e-regress-script) "W8E_STEP_MACHINES_OK"))
+         (_ (run-ah-js js-bin dist (pgb/w10m-regress-script) "W10M_HOST_FLOWS_OK"))
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (j/jget-vec ood-v "prompts" (vec)))

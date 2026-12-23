@@ -148,9 +148,8 @@ function createMlManager(ctx) {
     const g3 = ctx.osHost.checkMlRead("score_online_display", callerDomain); if (!g3.ok) return { denied: true, error: g3.error || "ERR_CAP_DENIED" };
     if (!ctx.mlReady || ctx.mlRpc !== scoreRpc || ctx.activeCheckpointRev !== scoreCkptRev || !res.ok || !res.data?.scores) return null;
     const ranked = pgCoreCall("app_rank_posts", { posts, scores: res.data.scores }, 262144);
-    const scoreMap = new Map(Object.entries(ranked.scoreMap || {}).map(([k, v]) => [Number(k), Number(v)]));
     return {
-      posts: ranked.posts, scoreMap,
+      posts: ranked.posts, scores: ranked.scoreMap || {},
       validateCommit: () => {
         const g = ctx.osHost.checkMlRead("score_online_commit", callerDomain);
         if (!g.ok) return { ok: false, denied: true, error: g.error || "ERR_CAP_DENIED" };
@@ -396,35 +395,36 @@ function createAiManager(ctx) {
 
 export function createEditorAndTabs(ctx) {
   const { doc, win, $, framed, ui } = ctx, autoChk = $("pg-auto-reload");
+  /** Pure-Alien "ui_apply" hot-reload ladder; the host keeps the AMBC bytes and runs each reload step. */
   async function applyUiSource(source, mapSnap = null) {
     ctx.diagSnap = mapSnap; // this compile request's immutable ALMAP1 snapshot (null: S-expr / unmapped)
-    ui.setStatus("busy", "Compiling alienpic.aln in Wasm...");
-    const prevAmbc = ctx.currentAmbc, prevSrc = ctx.lastAppliedUiSrc, prevHash = ctx.currentSchemaHash, res = ctx.engine.compileUi(source);
-    const setUiMsg = (ok, kind, rc = 0, ambcLen = 0, sh = "") => { const m = pgCoreCall("app_ui_reload_err", { kind, rc, failedTurn: ctx.host?.devReplayFailedTurn ?? -1, ms: res.ms, ambcLen, schemaHash: sh }); ui.setStatus(ok ? "ok" : "err", m.label, m.metrics); return ok; };
-    if (!res.ok) { ui.setStatus("err", `UI compile error: ${res.error}`, `${res.ms.toFixed(1)} ms`); return false; }
-    if (ctx.host && res.mode === 0 && prevAmbc) { ctx.lastAppliedUiSrc = source; return setUiMsg(true, "noop", 0, 0, res.schemaHash || ctx.currentSchemaHash || ""); }
-    let nextAmbc = res.ambc, deltaUsed = false;
-    if (ctx.host && res.mode === 1 && res.amdp?.length && prevAmbc) { const p = applyDeltaAmdp(ctx.host, prevAmbc, res.amdp); if (p?.length) { nextAmbc = p; deltaUsed = true; } }
-    if (!nextAmbc?.length) { ctx.engine.setUiBase?.(prevSrc, prevAmbc, prevHash); ui.setStatus("err", "UI compile produced empty AMBC payload", `${res.ms.toFixed(1)} ms`); return false; }
-    const liveFlags = RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE;
-    if (ctx.host) {
-      const tapeTurns = gestureTapeCount(ctx.host), rc = tapeTurns > 0 ? hotReloadReplayTape(ctx.host, nextAmbc, liveFlags) : hotReloadLive(ctx.host, nextAmbc, liveFlags);
-      if (rc >= 0) {
-        const schemaChanged = Boolean(res.schemaHash && ctx.currentSchemaHash && res.schemaHash !== ctx.currentSchemaHash);
-        ctx.currentAmbc = nextAmbc; ctx.lastAppliedUiSrc = source; if (res.schemaHash) ctx.currentSchemaHash = res.schemaHash;
-        ctx.engine.setUiBase?.(source, nextAmbc, ctx.currentSchemaHash);
-        const st = pgCoreCall("app_ui_status", { tapeTurns, schemaChanged, deltaUsed, amdpLen: res.amdp?.length || 0, recompFns: res.recompiledFns || 0, ambcLen: nextAmbc.length, ms: res.ms, schemaHash: res.schemaHash || "" });
-        ui.setStatus("ok", st.label, st.metrics); return true;
-      }
-      if (tapeTurns > 0) { ctx.engine.setUiBase?.(prevSrc, prevAmbc, prevHash); return setUiMsg(false, "tape", rc); }
-      if (rc !== -1 && rc !== -14) { ctx.engine.setUiBase?.(prevSrc, prevAmbc, prevHash); return setUiMsg(false, "rollback", rc); }
-      if (res.schemaHash && res.schemaHash === ctx.currentSchemaHash && hotReload(ctx.host, nextAmbc) >= 0) {
-        ctx.currentAmbc = nextAmbc; ctx.lastAppliedUiSrc = source; ctx.engine.setUiBase?.(source, nextAmbc, ctx.currentSchemaHash);
-        return setUiMsg(true, "fallback", 0, nextAmbc.length, res.schemaHash);
-      }
-    }
-    ctx.currentAmbc = nextAmbc; ctx.lastAppliedUiSrc = source; ctx.currentSchemaHash = res.schemaHash; ctx.engine.setUiBase?.(source, nextAmbc, ctx.currentSchemaHash);
-    await ctx.mountVm(nextAmbc); return setUiMsg(true, "remount", 0, nextAmbc.length, res.schemaHash || "");
+    const prev = { ambc: ctx.currentAmbc, src: ctx.lastAppliedUiSrc, hash: ctx.currentSchemaHash }, host = ctx.host;
+    const flags = RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE;
+    const reloads = { tape: hotReloadReplayTape, live: hotReloadLive };
+    let res = null, next = null;
+    const r = await pgRunScript("host_script", "ui_apply", {}, {
+      status: (k, m, x) => ui.setStatus(k, m, x ?? undefined),
+      compile: () => {
+        res = ctx.engine.compileUi(source); next = res.ok ? res.ambc : null;
+        return { ok: res.ok, error: res.error ?? "", ms: res.ms, mode: res.mode ?? 2, amdp: res.amdp?.length || 0,
+          fns: res.recompiledFns || 0, hash: res.schemaHash || "" };
+      },
+      delta: () => { // AMDP patch onto the previous AMBC; an empty patch keeps the full AMBC
+        const p = applyDeltaAmdp(host, prev.ambc, res.amdp); if (p?.length) next = p; return Boolean(p?.length);
+      },
+      reload: (kind) => ((v) => (Number.isSafeInteger(v) ? v : null))(
+        Object.hasOwn(reloads, kind) ? reloads[kind](host, next, flags) : hotReload(host, next)),
+      restore: () => ctx.engine.setUiBase?.(prev.src, prev.ambc, prev.hash),
+      commit: (hash, full) => { // full: adopt the new AMBC + schema hash as the engine's incremental base
+        ctx.lastAppliedUiSrc = source; if (!full) return;
+        ctx.currentAmbc = next; ctx.currentSchemaHash = hash; ctx.engine.setUiBase?.(source, next, hash);
+      },
+      mount: () => ctx.mountVm(next),
+    }, () => ({ host: Boolean(ctx.host), prev: Boolean(prev.ambc), cur: ctx.currentSchemaHash || "",
+      next: next?.length || 0, tape: ctx.host ? gestureTapeCount(ctx.host) : 0,
+      failedTurn: ctx.host?.devReplayFailedTurn ?? -1 })).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    if (r.ok !== true) ui.setStatus("err", `UI reload failed: ${r.error || "malformed flow"}`); // never stuck
+    return r.applied === true;
   }
   function applyActiveTab(source, explicitTab = null, mapSnap = null) {
     const tab = explicitTab || ctx.activeTab, scheduledRev = ctx.tabRev[tab];
@@ -701,7 +701,7 @@ export async function bootPlayground() {
     onNetwork: ctx.ui.recordNet, onCdc: () => ctx.host?.pushFeedToVm?.(),
     onWarehouseDelta: (t, row) => { if (ctx.whReady) ctx.whClient.appendDeltaEvent(t, row).then(async () => { ctx.whSummary = await ctx.whClient.summaryFast(); ctx.ui.renderWhSummary(ctx.whSummary); }).catch(() => {}); },
     osGate: {
-      getDomainGen: (d) => ctx.osHost.getDomainGen(d), probeDbWrite: () => ctx.osHost.probeDbWrite(),
+      getDomainGen: (d) => ctx.osHost.getDomainGen(d), probeDbWrite: (d) => ctx.osHost.probeDbWrite(d),
       getBootId: () => ctx.osHost.getBootId(), checkDbRead: (l, d = "workbench") => ctx.osHost.checkDbRead(l, d), checkDbWrite: (l, d = "workbench") => ctx.osHost.checkDbWrite(l, d),
       authorizeConfirmedLike: (rec) => ctx.osHost.authorizeConfirmedLike(rec), authorizeConfirmedDraft: (rec) => ctx.osHost.authorizeConfirmedDraft(rec),
     },
