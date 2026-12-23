@@ -1,0 +1,369 @@
+;;; lib/devtools/dev_studio_mcp.aln -- Pure Model Context Protocol (MCP) JSON-RPC 2.0 framing & tool schema.
+;;; Powers `alien-dev serve-mcp` so AI agents drive persistent in-process Touch, Game, and Browser
+;;; sessions over stdio with zero per-verb process startup and native inline PNG/GIF image blocks.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module devtools.dev_studio_mcp
+  (import sjson :as j)
+  (import touch.devtools :as dt)
+  (export McpAction McpNoReply McpReply McpToolCall
+          mcp-parse-request mcp-error-json mcp-ok-json
+          mcp-format-tool-result mcp-format-tool-result-multi mcp-tools-list-json)
+
+  ;; Pure dispatch outcome of decoding one MCP JSON-RPC 2.0 line.
+  ;; `McpToolCall` carries the already-decoded arguments map directly (zero re-encode/decode roundtrip).
+  (data (McpAction a)
+    (McpNoReply)
+    (McpReply (json str))
+    (McpToolCall (id-json str) (tool-name str) (args-map (map str a))))
+
+  ;; Quote string safely as a JSON string literal.
+  (def- jq ((s str)) -> str
+    (cat "\"" (dt/devtools-json-escape s) "\""))
+
+  ;; Format a JSON-RPC 2.0 error envelope with exact id-json, numeric code, and message.
+  (def mcp-error-json ((id-json str) (code i64) (msg str)) -> str
+    (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json
+         ",\"error\":{\"code\":" (str code) ",\"message\":" (jq msg) "}}"))
+
+  ;; Format a JSON-RPC 2.0 success envelope wrapping a pre-serialized result JSON fragment.
+  (def mcp-ok-json ((id-json str) (result-json str)) -> str
+    (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"result\":" result-json "}"))
+
+  ;; Append zero or more native MCP image content blocks onto !strbuf in O(M).
+  (def- append-img-blocks! ((media (list (pair str str))) (sb !strbuf)) -> str
+    (if (null media)
+      (strbuf-to-str sb)
+      (let* ((m (car media))
+             (mime (car m))
+             (b64 (cdr m))
+             ((s1 !strbuf)
+              (if (and (fx> (len mime) 0) (fx> (len b64) 0))
+                (strbuf-push-str! sb (cat ",{\"type\":\"image\",\"data\":" (jq b64) ",\"mimeType\":" (jq mime) "}"))
+                sb)))
+        (append-img-blocks! (cdr media) s1))))
+
+  ;; Format one MCP tools/call result carrying JSON text plus zero or more native multimodal image blocks.
+  ;; Extracted images from completed steps are emitted even if a subsequent step in a batch failed.
+  (def mcp-format-tool-result-multi ((id-json str) (json-text str)
+                                     (media (list (pair str str))) (is-err bool)) -> str
+    (let* ((txt-blk (cat "{\"type\":\"text\",\"text\":" (jq json-text) "}"))
+           (img-blks (append-img-blocks! media (strbuf-new 64)))
+           (err-fld (if is-err ",\"isError\":true" "")))
+      (mcp-ok-json id-json (cat "{\"content\":[" txt-blk img-blks "]" err-fld "}"))))
+
+  ;; Format one MCP tools/call result carrying JSON text plus optional single native multimodal image block.
+  (def mcp-format-tool-result ((id-json str) (json-text str) (img-b64 str) (img-mime str) (is-err bool)) -> str
+    (mcp-format-tool-result-multi id-json json-text
+      (if (and (fx> (len img-b64) 0) (fx> (len img-mime) 0)) (list (cons img-mime img-b64)) nil)
+      is-err))
+
+  ;; Static MCP tools/list catalog describing all alien-dev interactive studio tools.
+  (def mcp-tools-list-json () -> str
+    (cat "{\"tools\":["
+         "{\"name\":\"alien_dev_start\",\"description\":\"Start or replace a headless Touch, Game, or Browser hot-reload session.\","
+         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"app\",\"mode\"],\"properties\":{"
+         "\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"app\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"touch\",\"game\",\"browser\"]},"
+         "\"viewport\":{\"type\":\"string\",\"description\":\"WxH e.g. 390x844\"}}}},"
+         "{\"name\":\"alien_dev_reload\",\"description\":\"Hot-reload app source from disk preserving live state and returning DevStateDiff + lint_count.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"}}}},"
+         "{\"name\":\"alien_dev_input\",\"description\":\"Inject tap, drag, scroll, key, text, or resize input into a live session.\","
+         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{"
+         "\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"kind\":{\"type\":\"string\",\"enum\":[\"tap\",\"drag\",\"scroll\",\"key\",\"text\",\"resize\"]},"
+         "\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},"
+         "\"x0\":{\"type\":\"integer\"},\"y0\":{\"type\":\"integer\"},\"x1\":{\"type\":\"integer\"},\"y1\":{\"type\":\"integer\"},"
+         "\"dy\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"},\"node_id\":{\"type\":\"integer\"},"
+         "\"text\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}}}},"
+         "{\"name\":\"alien_dev_step\",\"description\":\"Advance virtual clock by N frames or N milliseconds deterministically.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"amount\":{\"type\":\"integer\",\"default\":1},\"is_ms\":{\"type\":\"boolean\",\"default\":false}}}},"
+         "{\"name\":\"alien_dev_inspect\",\"description\":\"Inspect layout boxes, hit targets, state, 120Hz budget, and a11y/layout lints; supports diff_only or diff_against snapshot.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"diff_only\":{\"type\":\"boolean\",\"default\":false},\"diff_against\":{\"type\":\"string\"}}}},"
+         "{\"name\":\"alien_dev_capture\",\"description\":\"Capture inline PNG, animated GIF, or visual pixel diff against a saved snapshot.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"gif\",\"diff\"],\"default\":\"png\"},"
+         "\"frames\":{\"type\":\"integer\",\"default\":8},\"step_ms\":{\"type\":\"integer\",\"default\":20},"
+         "\"diff_against\":{\"type\":\"string\"},\"threshold\":{\"type\":\"integer\",\"default\":0}}}},"
+         "{\"name\":\"alien_dev_snapshot\",\"description\":\"Save, restore, or list named time-travel state snapshots.\","
+         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{"
+         "\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"action\":{\"type\":\"string\",\"enum\":[\"save\",\"restore\",\"list\"]},\"label\":{\"type\":\"string\"}}}},"
+         "{\"name\":\"alien_dev_replay\",\"description\":\"Replay a JSON input tape, optionally capturing a multi-frame filmstrip PNG contact sheet.\","
+         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"tape_json\"],\"properties\":{"
+         "\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"tape_json\":{\"type\":\"string\"},\"filmstrip\":{\"type\":\"boolean\",\"default\":false},"
+         "\"frames\":{\"type\":\"integer\",\"default\":6},\"cols\":{\"type\":\"integer\",\"default\":3},"
+         "\"overlays\":{\"type\":\"boolean\",\"default\":false}}}},"
+         "{\"name\":\"alien_dev_batch\",\"description\":\"Execute multiple verbs (reload, snapshot, input, step, inspect, capture) in one zero-overhead round trip.\","
+         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"steps\"],\"properties\":{"
+         "\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}},"
+         "{\"name\":\"alien_dev_export_test\",\"description\":\"Freeze recorded interactive tape + geometry/state assertions into a standalone .aln test.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"out\":{\"type\":\"string\"}}}},"
+         "{\"name\":\"alien_dev_amdp_export\",\"description\":\"Export live AMBC + AMDP v1 delta metadata (and optional Web/Wasm directory bundle) for a Touch session.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"},"
+         "\"web_dir\":{\"type\":\"string\"}}}},"
+         "{\"name\":\"alien_dev_close\",\"description\":\"Close a named session inside serve-mcp and list remaining sessions.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"default\":\"default\"}}}}"
+         "]}"))
+
+  ;; True iff tool-name is one of the 12 registered alien-dev MCP tools.
+  (def- known-mcp-tool? ((nm str)) -> bool
+    (or (equal nm "alien_dev_start") (equal nm "alien_dev_reload")
+        (equal nm "alien_dev_input") (equal nm "alien_dev_step")
+        (equal nm "alien_dev_inspect") (equal nm "alien_dev_capture")
+        (equal nm "alien_dev_snapshot") (equal nm "alien_dev_replay")
+        (equal nm "alien_dev_batch") (equal nm "alien_dev_export_test")
+        (equal nm "alien_dev_amdp_export") (equal nm "alien_dev_close")))
+
+  ;; Check optional string field in map `m`: returns "" if valid/absent, else error message.
+  (def- (chk-opt-str a) ((m (map str a)) (k str)) -> str
+    (if (and (has m k) (not (stringp (get m k))))
+      (cat "argument '" k "' must be a string")
+      ""))
+
+  ;; Check required non-empty string field in map `m`.
+  (def- (chk-req-str a) ((m (map str a)) (k str)) -> str
+    (cond
+      ((not (has m k)) (cat "missing required string argument '" k "'"))
+      ((not (stringp (get m k))) (cat "argument '" k "' must be a string"))
+      ((fx= (len (str (get m k))) 0) (cat "argument '" k "' must be non-empty"))
+      (t "")))
+
+  ;; Check optional fixnum integer field in map `m` (rejects floats, BigInts, strings, bools).
+  (def- (chk-opt-int a) ((m (map str a)) (k str)) -> str
+    (if (and (has m k) (not (fixnump (get m k))))
+      (cat "argument '" k "' must be a bounded integer")
+      ""))
+
+  ;; Check required fixnum integer field in map `m`.
+  (def- (chk-req-int a) ((m (map str a)) (k str)) -> str
+    (cond
+      ((not (has m k)) (cat "missing required integer argument '" k "'"))
+      ((not (fixnump (get m k))) (cat "argument '" k "' must be a bounded integer"))
+      (t "")))
+
+  ;; Check optional JSON boolean field in map `m` (strictly sjson true/false, never string/number/null).
+  (def- (chk-opt-bool a) ((m (map str a)) (k str)) -> str
+    (if (and (has m k) (not (j/json-bool-p (get m k))))
+      (cat "argument '" k "' must be a boolean")
+      ""))
+
+  ;; Return first non-empty error string in list `es`, or "".
+  (def- first-err ((es (list str))) -> str
+    (cond
+      ((null es) "")
+      ((fx> (len (car es)) 0) (car es))
+      (t (first-err (cdr es)))))
+
+  ;; Validate `alien_dev_input` arguments against advertised JSON schema (checks EVERY declared field type, not only active kind!).
+  (def- (val-input-args a) ((m (map str a))) -> str
+    (let ((e-all (first-err (list (chk-req-str m "kind")
+                                  (chk-opt-int m "x") (chk-opt-int m "y")
+                                  (chk-opt-int m "x0") (chk-opt-int m "y0")
+                                  (chk-opt-int m "x1") (chk-opt-int m "y1")
+                                  (chk-opt-int m "dy") (chk-opt-int m "node_id")
+                                  (chk-opt-int m "w") (chk-opt-int m "h")
+                                  (chk-opt-str m "key") (chk-opt-str m "text")))))
+      (if (fx> (len e-all) 0)
+        e-all
+        (let ((kind (str (get m "kind"))))
+          (cond
+            ((equal kind "tap") (first-err (list (chk-req-int m "x") (chk-req-int m "y"))))
+            ((equal kind "drag")
+             (first-err (list (chk-req-int m "x0") (chk-req-int m "y0")
+                              (chk-req-int m "x1") (chk-req-int m "y1"))))
+            ((equal kind "scroll") (chk-req-int m "dy"))
+            ((equal kind "key") (chk-req-str m "key"))
+            ((equal kind "text")
+             (first-err (list (chk-req-int m "node_id")
+                              (if (not (has m "text")) "missing required string argument 'text'" ""))))
+            ((equal kind "resize") (first-err (list (chk-req-int m "w") (chk-req-int m "h"))))
+            (t (cat "invalid input kind '" kind "' (expected tap|drag|scroll|key|text|resize)")))))))
+
+  ;; Validate `alien_dev_capture` arguments map against advertised schema.
+  (def- (val-capture-args a) ((m (map str a))) -> str
+    (let ((e0 (first-err (list (chk-opt-str m "format") (chk-opt-int m "frames")
+                               (chk-opt-int m "step_ms") (chk-opt-str m "diff_against")
+                               (chk-opt-int m "threshold")))))
+      (cond
+        ((fx> (len e0) 0) e0)
+        ((has m "format")
+         (let ((fmt (str (get m "format"))))
+           (if (or (equal fmt "png") (equal fmt "gif") (equal fmt "diff"))
+             ""
+             (cat "invalid format '" fmt "' (expected png|gif|diff)"))))
+        (t ""))))
+
+  ;; Validate `alien_dev_snapshot` arguments map against advertised schema.
+  (def- (val-snapshot-args a) ((m (map str a))) -> str
+    (let ((e0 (first-err (list (chk-req-str m "action") (chk-opt-str m "label")))))
+      (if (fx> (len e0) 0)
+        e0
+        (let ((act (str (get m "action"))))
+          (cond
+            ((equal act "list") "")
+            ((or (equal act "save") (equal act "restore")) (chk-req-str m "label"))
+            (t (cat "invalid snapshot action '" act "' (expected save|restore|list)")))))))
+
+  ;; Validate one sub-command object inside `alien_dev_batch.steps` matching `run-batch-loop` dispatch 1-to-1.
+  ;; Accepts strictly `"cmd"` (exact RPC command name executed by daemon) with the same field type rules as direct tool calls.
+  (def- (val-batch-step a) ((m (map str a)) (idx i64)) -> str
+    (let ((ec (chk-req-str m "cmd")))
+      (if (fx> (len ec) 0)
+        (cat "steps[" (str idx) "]: " ec)
+        (let* ((cmd (str (get m "cmd")))
+               (e (cond
+                    ((equal cmd "reload") "")
+                    ((equal cmd "input") (val-input-args m))
+                    ((equal cmd "step") (first-err (list (chk-opt-int m "amount") (chk-opt-bool m "is_ms"))))
+                    ((equal cmd "inspect")
+                     (first-err (list (chk-opt-bool m "diff_only") (chk-opt-str m "diff_against")
+                                      (chk-opt-bool m "human") (chk-opt-bool m "mark"))))
+                    ((equal cmd "capture_png") "")
+                    ((equal cmd "capture_gif")
+                     (first-err (list (chk-opt-int m "frames") (chk-opt-int m "step_ms"))))
+                    ((equal cmd "capture_diff")
+                     (first-err (list (chk-req-str m "against") (chk-opt-int m "threshold"))))
+                    ((or (equal cmd "snapshot_save") (equal cmd "snapshot_restore")) (chk-req-str m "label"))
+                    ((equal cmd "snapshot_list") "")
+                    ((equal cmd "replay") (chk-req-str m "tape_json"))
+                    ((equal cmd "replay_filmstrip")
+                     (first-err (list (chk-req-str m "tape_json") (chk-opt-int m "frames")
+                                      (chk-opt-int m "cols") (chk-opt-bool m "overlays"))))
+                    ((equal cmd "amdp_meta") "")
+                    ((equal cmd "amdp_export") (chk-opt-str m "field"))
+                    ((equal cmd "export_test") "")
+                    (t (cat "invalid batch step cmd '" cmd "'")))))
+          (if (fx> (len e) 0) (cat "steps[" (str idx) "]: " e) "")))))
+
+  ;; Verify every element of batch steps vector `vs` is a valid typed batch step object.
+  (def- (chk-obj-vec a) ((vs (vec a)) (i i64) (n i64)) -> str
+    (cond
+      ((fx>= i n) "")
+      ((not (mapp (at vs i))) (cat "steps[" (str i) "] must be a JSON object"))
+      (t
+       (let* ((sm (j/jget-map (put (map) "s" (at vs i)) "s" (map)))
+              (es (val-batch-step sm i)))
+         (if (fx> (len es) 0) es (chk-obj-vec vs (fx+ i 1) n))))))
+
+  ;; Validate tool arguments map against advertised tool inputSchema BEFORE dispatch (returns "" if valid).
+  (def- (validate-tool-args a) ((tname str) (m (map str a))) -> str
+    (let ((esess (chk-opt-str m "session")))
+      (cond
+        ((fx> (len esess) 0) esess)
+        ((equal tname "alien_dev_start")
+         (let ((e0 (first-err (list (chk-req-str m "app") (chk-req-str m "mode") (chk-opt-str m "viewport")))))
+           (if (fx> (len e0) 0)
+             e0
+             (let ((md (str (get m "mode"))))
+               (if (or (equal md "touch") (equal md "game") (equal md "browser"))
+                 ""
+                 (cat "invalid mode '" md "' (expected touch|game|browser)"))))))
+        ((equal tname "alien_dev_reload") "")
+        ((equal tname "alien_dev_input") (val-input-args m))
+        ((equal tname "alien_dev_step")
+         (first-err (list (chk-opt-int m "amount") (chk-opt-bool m "is_ms"))))
+        ((equal tname "alien_dev_inspect")
+         (first-err (list (chk-opt-bool m "diff_only") (chk-opt-str m "diff_against"))))
+        ((equal tname "alien_dev_capture") (val-capture-args m))
+        ((equal tname "alien_dev_snapshot") (val-snapshot-args m))
+        ((equal tname "alien_dev_replay")
+         (first-err (list (chk-req-str m "tape_json") (chk-opt-bool m "filmstrip")
+                          (chk-opt-int m "frames") (chk-opt-int m "cols") (chk-opt-bool m "overlays"))))
+        ((equal tname "alien_dev_batch")
+         (cond
+           ((not (has m "steps")) "missing required array argument 'steps'")
+           ((not (vecp (get m "steps"))) "argument 'steps' must be a JSON array")
+           (t (let ((vs (j/jget-vec m "steps" (vec)))) (chk-obj-vec vs 0 (len vs))))))
+        ((equal tname "alien_dev_export_test") (chk-opt-str m "out"))
+        ((equal tname "alien_dev_amdp_export") (chk-opt-str m "web_dir"))
+        ((equal tname "alien_dev_close") "")
+        (t (cat "Unknown tool: " tname)))))
+
+  ;; Validate & encode JSON-RPC 2.0 id field: returns #(state id-json) where state is 0=absent, 1=valid, 2=invalid.
+  ;; Valid JSON-RPC 2.0 IDs are String, Number (fixnum/bigint/finite f64), or explicit JSON null.
+  (def- (encode-id-json a) ((req (map str a))) -> (tuple i64 str)
+    (if (not (has req "id"))
+      (vec 0 "null")
+      (let ((idv (get req "id")))
+        (cond
+          ((stringp idv) (vec 1 (jq (str idv))))
+          ((fixnump idv) (vec 1 (str (int idv))))
+          ((or (numberp idv) (f64p idv)) (vec 1 (j/encode idv)))
+          ((j/json-null-p idv) (vec 1 "null"))
+          (t (vec 2 "null"))))))
+
+  ;; Build initialize result JSON advertising the supported single-message MCP protocol version (2024-11-05).
+  (def- build-init-reply ((id-json str)) -> str
+    (mcp-ok-json id-json
+      (cat "{\"protocolVersion\":\"2024-11-05\""
+           ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
+           ",\"serverInfo\":{\"name\":\"alien-dev\",\"version\":\"2.0.0\"}}")))
+
+  ;; True iff `params` key is absent or holds a JSON object map (rejects scalar/array/null params per MCP spec).
+  (def- (params-obj-or-absent? a) ((req (map str a))) -> bool
+    (or (not (has req "params")) (mapp (get req "params"))))
+
+  ;; Decode one JSON-RPC 2.0 MCP line into an McpAction (NoReply, direct Reply, or validated ToolCall).
+  (def (mcp-parse-request a) ((line str)) -> (McpAction a)
+    (let ((dec (j/decode line)))
+      (if (not (eq (car dec) 'ok))
+        (McpReply (mcp-error-json "null" -32700 "Parse error: invalid JSON"))
+        (let ((req (cdr dec)))
+          (if (not (mapp req))
+            (McpReply (mcp-error-json "null" -32600 "Invalid Request: expected JSON object"))
+            (let* ((ver (j/jget-str req "jsonrpc" ""))
+                   (idv (encode-id-json req))
+                   (id-st (at idv 0))
+                   (id-json (at idv 1))
+                   (has-m (has req "method"))
+                   (mraw (if has-m (get req "method") nil))
+                   (meth (if (stringp mraw) (str mraw) "")))
+              (cond
+                ((not (equal ver "2.0"))
+                 (McpReply (mcp-error-json (if (fx= id-st 1) id-json "null") -32600
+                                           "Invalid Request: jsonrpc must be \"2.0\"")))
+                ((fx= id-st 2)
+                 (McpReply (mcp-error-json "null" -32600
+                                           "Invalid Request: id must be string, number, or null")))
+                ((fx= (len meth) 0)
+                 (McpReply (mcp-error-json id-json -32600 "Invalid Request: missing string method")))
+                ((fx= id-st 0) (McpNoReply))
+                ((equal meth "initialize")
+                 (if (not (params-obj-or-absent? req))
+                   (McpReply (mcp-error-json id-json -32602 "Invalid params: expected JSON object"))
+                   (McpReply (build-init-reply id-json))))
+                ((equal meth "ping")
+                 (if (not (params-obj-or-absent? req))
+                   (McpReply (mcp-error-json id-json -32602 "Invalid params: expected JSON object"))
+                   (McpReply (mcp-ok-json id-json "{}"))))
+                ((equal meth "tools/list")
+                 (if (not (params-obj-or-absent? req))
+                   (McpReply (mcp-error-json id-json -32602 "Invalid params: expected JSON object"))
+                   (McpReply (mcp-ok-json id-json (mcp-tools-list-json)))))
+                ((equal meth "tools/call")
+                 (let ((params (if (has req "params") (get req "params") nil)))
+                   (if (not (mapp params))
+                     (McpReply (mcp-error-json id-json -32602 "Invalid params: expected object"))
+                     (let ((tname (if (and (has params "name") (stringp (get params "name")))
+                                    (str (get params "name")) "")))
+                       (cond
+                         ((fx= (len tname) 0)
+                          (McpReply (mcp-error-json id-json -32602 "Invalid params: missing string tool name")))
+                         ((not (known-mcp-tool? tname))
+                          (McpReply (mcp-error-json id-json -32602 (cat "Unknown tool: " tname))))
+                         ((and (has params "arguments") (not (mapp (get params "arguments"))))
+                          (McpReply (mcp-error-json id-json -32602
+                                                    "Invalid params: arguments must be a JSON object")))
+                         (t
+                          (let* ((args-m (if (has params "arguments") (get params "arguments") (map)))
+                                 (verr (validate-tool-args tname args-m)))
+                            (if (fx> (len verr) 0)
+                              (McpReply (mcp-error-json id-json -32602 (cat "Invalid params: " verr)))
+                              (McpToolCall id-json tname args-m)))))))))
+                (t (McpReply (mcp-error-json id-json -32601 (cat "Method not found: " meth))))))))))))

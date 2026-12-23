@@ -8,7 +8,18 @@
     rgba-new rgba-fill! rgba-put-px! rgba-fill-rect! rgba-fill-rect-clipped!
     rgba-fill-circle! rgba-fill-circle-clipped! rgba-stroke-rect!
     rgba-draw-line! rgba-draw-text! rgba-draw-text-clipped! rgba-draw-boxes!
-    rgba-encode-png rgba-encode-gif)
+    rgba-encode-png rgba-encode-gif
+    PixelDiffBox make-pixeldiffbox pixeldiffbox-x pixeldiffbox-y
+    pixeldiffbox-w pixeldiffbox-h pixeldiffbox-changed
+    PixelDiffResult make-pixeldiffresult pixeldiffresult-width pixeldiffresult-height
+    pixeldiffresult-total-pixels pixeldiffresult-changed-pixels pixeldiffresult-max-delta
+    pixeldiffresult-bbox-x pixeldiffresult-bbox-y pixeldiffresult-bbox-w pixeldiffresult-bbox-h
+    pixeldiffresult-total-regions pixeldiffresult-regions pixeldiffresult-overlay-rgba
+    rgba-diff-frames
+    rgba-rle-encode rgba-rle-decode rgba-downscale-frame
+    FilmFrame make-filmframe filmframe-rgba filmframe-w filmframe-h
+    filmframe-label filmframe-boxes filmframe-lint-count
+    rgba-compose-filmstrip)
 
   (import result :as res)
   (import image :as img)
@@ -97,17 +108,35 @@
                           (nb (imin 255 (fx/ (fx+ (fx+ (fx* sb sw) (fx* db dw)) half) out-w))))
                      (u8-vec-set-u32 buf off (pack-le32 nr ng nb na))))))))))))
 
+  ;; Fast inner loop writing pre-packed opaque RGBA32 word across [off, off-end) in steps of 4 bytes.
+  (def- fill-row-opaque-loop! ((buf !u8-vec) (off i64) (off-end i64) (w32 i64)) -> !u8-vec
+    (if (fx>= off off-end)
+      buf
+      (fill-row-opaque-loop! (u8-vec-set-u32 buf off w32) (fx+ off 4) off-end w32)))
+
+  ;; Fill opaque rectangle rows [y, y1) across clamped [x0, x1) without per-pixel alpha or bounds checks.
+  (def- fill-rect-opaque-loop! ((buf !u8-vec) (bw i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (w32 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let* ((base (fx* (fx+ (fx* y bw) x0) 4))
+             (end (fx+ base (fx* (fx- x1 x0) 4))))
+        (fill-rect-opaque-loop! (fill-row-opaque-loop! buf base end w32) bw x0 x1 (fx+ y 1) y1 w32))))
+
   ;; Fill one horizontal scanline span [x0, x1) on row y.
   (def- fill-row-loop! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x i64) (x1 i64) (rgba i64)) -> !u8-vec
     (if (fx>= x x1)
       buf
       (fill-row-loop! (rgba-put-px! buf bw bh x y rgba) bw bh y (fx+ x 1) x1 rgba)))
 
-  ;; Fill rows [y0, y1) across horizontal span [x0, x1).
+  ;; Fill rows [y0, y1) across horizontal span [x0, x1), using fast opaque u32 store path when alpha == 255.
   (def- fill-rect-loop! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (rgba i64)) -> !u8-vec
-    (if (fx>= y y1)
-      buf
-      (fill-rect-loop! (fill-row-loop! buf bw bh y x0 x1 rgba) bw bh x0 x1 (fx+ y 1) y1 rgba)))
+    (let ((sa (ch-a rgba)))
+      (cond
+        ((fx<= sa 0) buf)
+        ((fx>= sa 255)
+         (fill-rect-opaque-loop! buf bw x0 x1 y y1 (pack-le32 (ch-r rgba) (ch-g rgba) (ch-b rgba) 255)))
+        ((fx>= y y1) buf)
+        (t (fill-rect-loop! (fill-row-loop! buf bw bh y x0 x1 rgba) bw bh x0 x1 (fx+ y 1) y1 rgba)))))
 
   ;; Fill a clamped rectangle [x, x+w) x [y, y+h) with rgba.
   (def rgba-fill-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rgba i64)) -> !u8-vec
@@ -452,4 +481,427 @@
         (t
          (match (frames-to-images w h frames dcs nil nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok pr) (gif/encode (car pr) (cdr pr) 0 nil (gc/codec-default-limits)))))))))
+           ((res/Ok pr) (gif/encode (car pr) (cdr pr) 0 nil (gc/codec-default-limits))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Visual Pixel Diffing (`capture --diff-against`) & Filmstrip Contact Sheets
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clustered changed-pixel bounding box in viewport coordinates.
+  (struct PixelDiffBox
+    (x i64)
+    (y i64)
+    (w i64)
+    (h i64)
+    (changed i64))
+
+  ;; Aggregate result of comparing two RGBA8 frames pixel-by-pixel with highlight overlay.
+  (struct PixelDiffResult
+    (width i64)
+    (height i64)
+    (total-pixels i64)
+    (changed-pixels i64)
+    (max-delta i64)
+    (bbox-x i64)
+    (bbox-y i64)
+    (bbox-w i64)
+    (bbox-h i64)
+    (total-regions i64)
+    (regions (list PixelDiffBox))
+    (overlay-rgba u8-vec))
+
+  ;; Single keyframe input for multi-frame filmstrip contact-sheet rendering.
+  (struct FilmFrame
+    (rgba u8-vec)
+    (w i64)
+    (h i64)
+    (label str)
+    (boxes (list lint/StudioBox))
+    (lint-count i64))
+
+  ;; Lossless 32-bit pixel RLE encoder: emits tag 1 + 6-byte runs [cnt_lo cnt_hi r g b a]; falls back to
+  ;; tag 0 + raw RGBA bytes whenever RLE would exceed raw size (guaranteeing encoded bytes <= raw + 1).
+  (def- rle-enc-loop ((src u8-vec) (i i64) (npix i64) (raw-lim i64) (cur i64) (run i64) (sb !strbuf)) -> str
+    (cond
+      ((fx> (strbuf-len sb) raw-lim)
+       (cat (bytes-byte 0) (bytes-from-tvec src 0 raw-lim)))
+      ((fx>= i npix)
+       (let ((out
+               (if (fx<= run 0)
+                 (strbuf-to-str sb)
+                 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte! sb (fxand run 255))
+                             (fxand (fxshr run 8) 255))
+                           (fxand cur 255))
+                         (fxand (fxshr cur 8) 255))
+                       (fxand (fxshr cur 16) 255))
+                     (fxand (fxshr cur 24) 255))))))
+         (if (fx> (len out) (fx+ raw-lim 1))
+           (cat (bytes-byte 0) (bytes-from-tvec src 0 raw-lim))
+           out)))
+      (t
+       (let ((px (u8-vec-u32-at src (fxshl i 2))))
+         (if (and (fx> run 0) (fx= px cur) (fx< run 65535))
+           (rle-enc-loop src (fx+ i 1) npix raw-lim cur (fx+ run 1) sb)
+           (let (((sb1 !strbuf)
+                  (if (fx<= run 0)
+                    sb
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte! sb (fxand run 255))
+                              (fxand (fxshr run 8) 255))
+                            (fxand cur 255))
+                          (fxand (fxshr cur 8) 255))
+                        (fxand (fxshr cur 16) 255))
+                      (fxand (fxshr cur 24) 255)))))
+             (rle-enc-loop src (fx+ i 1) npix raw-lim px 1 sb1)))))))
+
+  ;; Encode an RGBA8 framebuffer losslessly (RLE or raw fallback, strictly <= raw + 1 bytes).
+  (def rgba-rle-encode ((rgba u8-vec)) -> str
+    (let* ((raw-lim (u8-vec-len rgba))
+           (npix (fxshr raw-lim 2)))
+      (if (fx<= npix 0)
+        ""
+        (rle-enc-loop rgba 0 npix raw-lim 0 0
+          (strbuf-push-byte! (strbuf-new (imin 65536 (fx+ (fxshr npix 4) 64))) 1)))))
+
+  ;; Fill cnt consecutive RGBA pixels starting at pixel index dst-p with packed little-endian u32 word.
+  (def- rle-fill-run! ((dst !u8-vec) (dst-p i64) (rem i64) (word i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      dst
+      (rle-fill-run! (u8-vec-set-u32 dst (fxshl dst-p 2) word) (fx+ dst-p 1) (fx- rem 1) word)))
+
+  ;; Copy raw uncompressed RGBA pixels from raw[1..1+4*npix) into dst !u8-vec.
+  (def- raw-rgba-dec-loop! ((raw str) (p i64) (npix i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= p npix)
+      dst
+      (let* ((off (fx+ 1 (fxshl p 2)))
+             (word (pack-le32 (byte raw off) (byte raw (fx+ off 1))
+                              (byte raw (fx+ off 2)) (byte raw (fx+ off 3)))))
+        (raw-rgba-dec-loop! raw (fx+ p 1) npix (u8-vec-set-u32 dst (fxshl p 2) word)))))
+
+  ;; Decode 6-byte RLE runs back into dst !u8-vec with exact pixel count validation.
+  (def- rle-dec-loop! ((raw str) (pos i64) (rlen i64) (dst !u8-vec) (dp i64) (npix i64))
+      -> (res/Result u8-vec str)
+    (cond
+      ((fx= pos rlen)
+       (if (fx= dp npix) (res/Ok dst) (res/Err "corrupt RLE snapshot frame: pixel count mismatch")))
+      ((fx> (fx+ pos 6) rlen) (res/Err "corrupt RLE snapshot frame: truncated run"))
+      (t
+       (let* ((cnt (fxor (byte raw pos) (fxshl (byte raw (fx+ pos 1)) 8)))
+              (word (pack-le32 (byte raw (fx+ pos 2)) (byte raw (fx+ pos 3))
+                               (byte raw (fx+ pos 4)) (byte raw (fx+ pos 5)))))
+         (if (or (fx<= cnt 0) (fx> (fx+ dp cnt) npix))
+           (res/Err "corrupt RLE snapshot frame: run exceeds viewport pixel count")
+           (rle-dec-loop! raw (fx+ pos 6) rlen (rle-fill-run! dst dp cnt word) (fx+ dp cnt) npix))))))
+
+  ;; Decode lossless pixel-RLE or raw fallback bytes back into a (w x h) RGBA8 framebuffer.
+  (def rgba-rle-decode ((raw str) (w i64) (h i64)) -> (res/Result u8-vec str)
+    (let ((rlen (len raw))
+          (npix (fx* w h)))
+      (cond
+        ((not (lint/valid-viewport? w h)) (res/Err "invalid snapshot viewport dimensions"))
+        ((fx< rlen 1) (res/Err "corrupt RLE snapshot frame: empty payload"))
+        ((fx= (byte raw 0) 0)
+         (if (not (fx= (fx- rlen 1) (fxshl npix 2)))
+           (res/Err "corrupt raw snapshot frame: byte length mismatch")
+           (res/Ok (raw-rgba-dec-loop! raw 0 npix (rgba-new w h)))))
+        ((fx= (byte raw 0) 1)
+         (rle-dec-loop! raw 1 rlen (rgba-new w h) 0 npix))
+        (t (res/Err "corrupt RLE snapshot frame: unknown format tag")))))
+
+  ;; Streaming downscaler loop copying nearest pixels from (fw x fh) into (dw x dh) thumbnail !u8-vec.
+  (def- downscale-loop! ((src u8-vec) (fw i64) (fh i64) (dst !u8-vec) (dw i64) (dh i64) (x i64) (y i64)) -> !u8-vec
+    (cond
+      ((fx>= y dh) dst)
+      ((fx>= x dw) (downscale-loop! src fw fh dst dw dh 0 (fx+ y 1)))
+      (t
+       (let* ((sx (imin (fx- fw 1) (fx/ (fx* x fw) dw)))
+              (sy (imin (fx- fh 1) (fx/ (fx* y fh) dh)))
+              (soff (fxshl (fx+ (fx* sy fw) sx) 2))
+              (doff (fxshl (fx+ (fx* y dw) x) 2))
+              (word (u8-vec-u32-at src soff)))
+         (downscale-loop! src fw fh (u8-vec-set-u32 dst doff word) dw dh (fx+ x 1) y)))))
+
+  ;; Downscale an RGBA8 frame so both dimensions fit within max-dim while preserving exact aspect ratio (short edge >= 1px).
+  (def rgba-downscale-frame ((src u8-vec) (fw i64) (fh i64) (max-dim i64)) -> (tuple u8-vec i64 i64)
+    (if (or (fx<= fw 0) (fx<= fh 0) (and (fx<= fw max-dim) (fx<= fh max-dim)))
+      (vec src fw fh)
+      (let* ((md (imax 1 max-dim))
+             (dw (if (fx>= fw fh) md (imax 1 (fx/ (fx* fw md) fh))))
+             (dh (if (fx>= fh fw) md (imax 1 (fx/ (fx* fh md) fw)))))
+        (vec (downscale-loop! src fw fh (rgba-new dw dh) dw dh 0 0) dw dh))))
+
+  ;; BFS one 4-connected dirty-tile component in O(component-size); vis slots [0..4] store [mnx mny mxx mxy chg],
+  ;; and slots [5..5+ntiles) store 0/1 visited flags. Uses an amortized O(1) two-list queue.
+  (def- diff-bfs-go! ((tiles i64-vec) (vis !i64-vec) (tw i64) (th i64)
+                      (qf (list i64)) (qb (list i64))
+                      (mnx i64) (mny i64) (mxx i64) (mxy i64) (chg i64)) -> !i64-vec
+    (cond
+      ((and (null qf) (null qb))
+       (i64-vec-set
+         (i64-vec-set
+           (i64-vec-set
+             (i64-vec-set (i64-vec-set vis 0 mnx) 1 mny)
+             2 mxx)
+           3 mxy)
+         4 chg))
+      ((null qf) (diff-bfs-go! tiles vis tw th (reverse qb) nil mnx mny mxx mxy chg))
+      (t
+       (let* ((idx (car qf))
+              (rest-f (cdr qf))
+              (ty (fx/ idx tw))
+              (tx (fx- idx (fx* ty tw)))
+              (c0 (fx+ chg (i64-vec-ref tiles idx)))
+              (n-mnx (imin mnx tx)) (n-mny (imin mny ty))
+              (n-mxx (imax mxx tx)) (n-mxy (imax mxy ty))
+              (l-ok (and (fx> tx 0) (fx> (i64-vec-ref tiles (fx- idx 1)) 0)
+                         (fx= (i64-vec-ref vis (fx+ 5 (fx- idx 1))) 0)))
+              ((v1 !i64-vec) (if l-ok (i64-vec-set vis (fx+ 5 (fx- idx 1)) 1) vis))
+              (qb1 (if l-ok (cons (fx- idx 1) qb) qb))
+              (r-ok (and (fx< (fx+ tx 1) tw) (fx> (i64-vec-ref tiles (fx+ idx 1)) 0)
+                         (fx= (i64-vec-ref v1 (fx+ 5 (fx+ idx 1))) 0)))
+              ((v2 !i64-vec) (if r-ok (i64-vec-set v1 (fx+ 5 (fx+ idx 1)) 1) v1))
+              (qb2 (if r-ok (cons (fx+ idx 1) qb1) qb1))
+              (u-ok (and (fx> ty 0) (fx> (i64-vec-ref tiles (fx- idx tw)) 0)
+                         (fx= (i64-vec-ref v2 (fx+ 5 (fx- idx tw))) 0)))
+              ((v3 !i64-vec) (if u-ok (i64-vec-set v2 (fx+ 5 (fx- idx tw)) 1) v2))
+              (qb3 (if u-ok (cons (fx- idx tw) qb2) qb2))
+              (d-ok (and (fx< (fx+ ty 1) th) (fx> (i64-vec-ref tiles (fx+ idx tw)) 0)
+                         (fx= (i64-vec-ref v3 (fx+ 5 (fx+ idx tw))) 0)))
+              ((v4 !i64-vec) (if d-ok (i64-vec-set v3 (fx+ 5 (fx+ idx tw)) 1) v3))
+              (qb4 (if d-ok (cons (fx+ idx tw) qb3) qb3)))
+         (diff-bfs-go! tiles v4 tw th rest-f qb4 n-mnx n-mny n-mxx n-mxy c0)))))
+
+  ;; Count all dirty tile-grid connected components and collect the first 16 tight viewport-clamped PixelDiffBoxes.
+  (def- diff-collect-regions! ((tiles i64-vec) (vis !i64-vec) (w i64) (h i64)
+                               (tw i64) (th i64) (idx i64) (tot i64)
+                               (gmnx i64) (gmny i64) (gmxx i64) (gmxy i64)
+                               (acc (list PixelDiffBox)) (cnt i64)) -> (pair i64 (list PixelDiffBox))
+    (cond
+      ((fx>= idx tot) (cons cnt (reverse acc)))
+      ((or (fx<= (i64-vec-ref tiles idx) 0) (not (fx= (i64-vec-ref vis (fx+ 5 idx)) 0)))
+       (diff-collect-regions! tiles vis w h tw th (fx+ idx 1) tot gmnx gmny gmxx gmxy acc cnt))
+      (t
+       (let* ((ty (fx/ idx tw))
+              (tx (fx- idx (fx* ty tw)))
+              ((v1 !i64-vec) (i64-vec-set vis (fx+ 5 idx) 1))
+              ((v2 !i64-vec) (diff-bfs-go! tiles v1 tw th (list idx) nil tx ty tx ty 0))
+              (acc1 (if (fx< cnt 16)
+                      (let* ((rx0 (imax gmnx (fxshl (i64-vec-ref v2 0) 4)))
+                             (ry0 (imax gmny (fxshl (i64-vec-ref v2 1) 4)))
+                             (rx1 (imin (fx+ gmxx 1) (imin w (fxshl (fx+ (i64-vec-ref v2 2) 1) 4))))
+                             (ry1 (imin (fx+ gmxy 1) (imin h (fxshl (fx+ (i64-vec-ref v2 3) 1) 4)))))
+                        (cons (make-pixeldiffbox rx0 ry0 (imax 1 (fx- rx1 rx0)) (imax 1 (fx- ry1 ry0))
+                                                 (i64-vec-ref v2 4))
+                              acc))
+                      acc)))
+         (diff-collect-regions! tiles v2 w h tw th (fx+ idx 1) tot
+                                gmnx gmny gmxx gmxy acc1 (fx+ cnt 1))))))
+
+  ;; Stroke 2px lime-green bounding outlines around every clustered dirty region on the diff overlay.
+  (def- stroke-diff-regions! ((buf !u8-vec) (bw i64) (bh i64) (rs (list PixelDiffBox))) -> !u8-vec
+    (if (null rs)
+      buf
+      (let ((r (car rs)))
+        (stroke-diff-regions!
+          (rgba-stroke-rect! buf bw bh (pixeldiffbox-x r) (pixeldiffbox-y r)
+                             (pixeldiffbox-w r) (pixeldiffbox-h r) 2 973018367)
+          bw bh (cdr rs)))))
+
+  ;; Single-pass O(W*H) pixel diff scan + overlay render + BFS region clustering (reads both buffers once!).
+  (def- diff-scan-and-overlay! ((a u8-vec) (b u8-vec) (tiles !i64-vec) (ov !u8-vec)
+                                (w i64) (h i64) (tw i64) (th i64) (thr i64) (px i64) (py i64)
+                                (chg i64) (md i64) (mnx i64) (mny i64) (mxx i64) (mxy i64)) -> PixelDiffResult
+    (cond
+      ((fx>= py h)
+       (if (fx= chg 0)
+         (make-pixeldiffresult w h (fx* w h) 0 0 0 0 0 0 0 nil ov)
+         (let* ((ntiles (fx* tw th))
+                (cr (diff-collect-regions! tiles (i64-vec-make (fx+ ntiles 5) 0)
+                                           w h tw th 0 ntiles mnx mny mxx mxy nil 0))
+                (tot-reg (car cr))
+                (regs (cdr cr))
+                ((ov2 !u8-vec) (stroke-diff-regions! ov w h regs)))
+           (make-pixeldiffresult w h (fx* w h) chg md
+                                 mnx mny (fx+ (fx- mxx mnx) 1) (fx+ (fx- mxy mny) 1)
+                                 tot-reg regs ov2))))
+      ((fx>= px w)
+       (diff-scan-and-overlay! a b tiles ov w h tw th thr 0 (fx+ py 1) chg md mnx mny mxx mxy))
+      (t
+       (let* ((off (fxshl (fx+ (fx* py w) px) 2))
+              (br (u8-vec-ref b off)) (bg (u8-vec-ref b (fx+ off 1)))
+              (bb (u8-vec-ref b (fx+ off 2))) (ba (u8-vec-ref b (fx+ off 3)))
+              (dr (iabs (fx- br (u8-vec-ref a off))))
+              (dg (iabs (fx- bg (u8-vec-ref a (fx+ off 1)))))
+              (db (iabs (fx- bb (u8-vec-ref a (fx+ off 2)))))
+              (da (iabs (fx- ba (u8-vec-ref a (fx+ off 3)))))
+              (dmax (imax (imax dr dg) (imax db da))))
+         (if (fx> dmax thr)
+           (let* ((tidx (fx+ (fx* (fxshr py 4) tw) (fxshr px 4)))
+                  ((t1 !i64-vec) (i64-vec-set tiles tidx (fx+ (i64-vec-ref tiles tidx) 1)))
+                  (g-ch (imax 24 (fx- 96 (fxshr dmax 2))))
+                  ((ov1 !u8-vec) (u8-vec-set-u32 ov off (pack-le32 255 g-ch 155 255)))
+                  (n-md (if (fx> dmax md) dmax md))
+                  (n-mnx (if (fx< px mnx) px mnx)) (n-mny (if (fx< py mny) py mny))
+                  (n-mxx (if (fx> px mxx) px mxx)) (n-mxy (if (fx> py mxy) py mxy)))
+             (diff-scan-and-overlay! a b t1 ov1 w h tw th thr (fx+ px 1) py
+                                     (fx+ chg 1) n-md n-mnx n-mny n-mxx n-mxy))
+           (let* ((lum (fxshr (fx+ (fx+ (fx* br 77) (fx* bg 150)) (fx* bb 29)) 8))
+                  (dim (fxshr (fx* lum 102) 8))
+                  ((ov1 !u8-vec) (u8-vec-set-u32 ov off (pack-le32 dim dim dim 255))))
+             (diff-scan-and-overlay! a b tiles ov1 w h tw th thr (fx+ px 1) py
+                                     chg md mnx mny mxx mxy)))))))
+
+  ;; Compare two RGBA8 frames of equal dimensions (w x h) in a single O(W*H) pass.
+  (def rgba-diff-frames ((w i64) (h i64) (before u8-vec) (after u8-vec) (threshold i64))
+      -> (res/Result PixelDiffResult str)
+    (let* ((want-bytes (fx* (fx* w h) 4))
+           (thr (cond ((fx< threshold 0) 0) ((fx> threshold 255) 255) (t threshold))))
+      (cond
+        ((not (lint/valid-viewport? w h)) (res/Err "viewport dimensions out of allowed bounds [64..4096]"))
+        ((or (not (fx= (u8-vec-len before) want-bytes)) (not (fx= (u8-vec-len after) want-bytes)))
+         (res/Err "diff frames have mismatched dimensions or byte lengths"))
+        (t
+         (let* ((tw (fxshr (fx+ w 15) 4))
+                (th (fxshr (fx+ h 15) 4))
+                (ntiles (fx* tw th)))
+           (res/Ok (diff-scan-and-overlay! before after (i64-vec-make ntiles 0) (rgba-new w h)
+                                           w h tw th thr 0 0 0 0 w h -1 -1)))))))
+
+  ;; Blit one RGBA8 frame into sheet at (dst-x, dst-y) filling (dw x dh) inside its cell.
+  (def- blit-scaled-loop! ((dst !u8-vec) (sw i64) (src u8-vec) (fw i64) (fh i64)
+                           (dx i64) (dy i64) (dw i64) (dh i64) (x i64) (y i64)) -> !u8-vec
+    (cond
+      ((fx>= y dh) dst)
+      ((fx>= x dw) (blit-scaled-loop! dst sw src fw fh dx dy dw dh 0 (fx+ y 1)))
+      (t
+       (let* ((sx (imin (fx- fw 1) (fx/ (fx* x fw) dw)))
+              (sy (imin (fx- fh 1) (fx/ (fx* y fh) dh)))
+              (soff (fxshl (fx+ (fx* sy fw) sx) 2))
+              (doff (fxshl (fx+ (fx* (fx+ dy y) sw) (fx+ dx x)) 2))
+              (word (u8-vec-u32-at src soff)))
+         (blit-scaled-loop! (u8-vec-set-u32 dst doff word)
+                            sw src fw fh dx dy dw dh (fx+ x 1) y)))))
+
+  ;; Draw aspect-preserved cyan hit-target outlines (using resolved hit bounds when present!) inside one filmstrip tile.
+  (def- film-overlays-loop! ((buf !u8-vec) (sw i64) (sh i64) (bs (list lint/StudioBox))
+                             (ox i64) (oy i64) (fw i64) (fh i64) (dw i64) (dh i64)) -> !u8-vec
+    (if (null bs)
+      buf
+      (let ((b (car bs)))
+        (if (not (lint/studiobox-interactive b))
+          (film-overlays-loop! buf sw sh (cdr bs) ox oy fw fh dw dh)
+          (let* ((has-hit (and (fx>= (lint/studiobox-hit-w b) 0) (fx>= (lint/studiobox-hit-h b) 0)))
+                 (rx (if has-hit (lint/studiobox-hit-x b) (lint/studiobox-x b)))
+                 (ry (if has-hit (lint/studiobox-hit-y b) (lint/studiobox-y b)))
+                 (rw (if has-hit (lint/studiobox-hit-w b) (lint/studiobox-w b)))
+                 (rh (if has-hit (lint/studiobox-hit-h b) (lint/studiobox-h b))))
+            (if (or (fx<= rw 0) (fx<= rh 0))
+              (film-overlays-loop! buf sw sh (cdr bs) ox oy fw fh dw dh)
+              (let* ((bx (fx+ ox (fx/ (fx* rx dw) fw)))
+                     (by (fx+ oy (fx/ (fx* ry dh) fh)))
+                     (bw (imax 2 (fx/ (fx* rw dw) fw)))
+                     (bh (imax 2 (fx/ (fx* rh dh) fh))))
+                (film-overlays-loop!
+                  (rgba-stroke-rect-clipped! buf sw sh bx by bw bh 1 768917503 ox oy (fx+ ox dw) (fx+ oy dh))
+                  sw sh (cdr bs) ox oy fw fh dw dh))))))))
+
+  ;; Validate every FilmFrame has positive dimensions and matching RGBA8 byte length (prevents OOB traps).
+  (def- validate-film-frames ((fs (list FilmFrame))) -> (res/Result bool str)
+    (if (null fs)
+      (res/Ok t)
+      (let* ((f (car fs)) (w (filmframe-w f)) (h (filmframe-h f)))
+        (cond
+          ((or (fx< w 1) (fx< h 1) (fx> w (lint/MAX-VIEWPORT-DIM)) (fx> h (lint/MAX-VIEWPORT-DIM)))
+           (res/Err "filmstrip frame dimensions out of valid range"))
+          ((not (fx= (u8-vec-len (filmframe-rgba f)) (fx* (fx* w h) 4)))
+           (res/Err "filmstrip frame RGBA byte length does not match width * height * 4"))
+          (t (validate-film-frames (cdr fs)))))))
+
+  ;; Find maximum frame width and height across a non-empty FilmFrame list so resize tapes never clip.
+  (def- film-max-dims ((fs (list FilmFrame)) (mw i64) (mh i64)) -> (pair i64 i64)
+    (if (null fs)
+      (cons mw mh)
+      (let ((f (car fs)))
+        (film-max-dims (cdr fs) (imax mw (filmframe-w f)) (imax mh (filmframe-h f))))))
+
+  ;; Compute smallest integer downscale divisor [1..64] so filmstrip grid fits strictly within viewport caps.
+  (def- pick-film-div ((fw i64) (fh i64) (cols i64) (rows i64) (div i64)) -> i64
+    (let* ((cw (imax 16 (fx/ fw div)))
+           (ch (imax 16 (fx/ fh div)))
+           (sw (fx+ 12 (fx* cols (fx+ cw 12))))
+           (sh (fx+ 12 (fx* rows (fx+ ch 36)))))
+      (if (or (fx>= div 64)
+              (and (fx<= sw (lint/MAX-VIEWPORT-DIM))
+                   (fx<= sh (lint/MAX-VIEWPORT-DIM))
+                   (fx<= (fx* sw sh) (lint/MAX-VIEWPORT-PIXELS))))
+        div
+        (pick-film-div fw fh cols rows (fx+ div 1)))))
+
+  ;; Paint all filmstrip tiles onto the contact sheet in row-major order with aspect-preserving letterboxing.
+  (def- film-tiles-loop! ((buf !u8-vec) (sw i64) (sh i64) (fs (list FilmFrame))
+                          (idx i64) (cols i64) (cw i64) (ch i64) (overlays? bool)) -> !u8-vec
+    (if (null fs)
+      buf
+      (let* ((f (car fs))
+             (fw (imax 1 (filmframe-w f)))
+             (fh (imax 1 (filmframe-h f)))
+             (row (fx/ idx cols))
+             (col (fx- idx (fx* row cols)))
+             (tx (fx+ 12 (fx* col (fx+ cw 12))))
+             (ty (fx+ 12 (fx* row (fx+ ch 36))))
+             (hdr-bg (if (fx> (filmframe-lint-count f) 0) 1344804095 370877183))
+             (fy (fx+ ty 24))
+             ;; Preserve frame aspect ratio inside (cw x ch) cell with dark matte letterbox!
+             (fit-w (if (fx<= (fx* fw ch) (fx* cw fh)) (imax 1 (fx/ (fx* fw ch) fh)) cw))
+             (fit-h (if (fx<= (fx* fw ch) (fx* cw fh)) ch (imax 1 (fx/ (fx* fh cw) fw))))
+             (ox (fx+ tx (fxshr (fx- cw fit-w) 1)))
+             (oy (fx+ fy (fxshr (fx- ch fit-h) 1)))
+             ((b1 !u8-vec) (rgba-fill-rect! buf sw sh tx ty cw 24 hdr-bg))
+             ((b2 !u8-vec) (rgba-draw-text-clipped! b1 sw sh (filmframe-label f) (fx+ tx 6) (fx+ ty 8) 10
+                                                    -251658241 tx ty (fx+ tx cw) (fx+ ty 24)))
+             ((b2b !u8-vec) (rgba-fill-rect! b2 sw sh tx fy cw ch 168430335))
+             ((b3 !u8-vec) (blit-scaled-loop! b2b sw (filmframe-rgba f) fw fh ox oy fit-w fit-h 0 0))
+             ((b4 !u8-vec) (if overlays?
+                             (film-overlays-loop! b3 sw sh (filmframe-boxes f) ox oy fw fh fit-w fit-h)
+                             b3))
+             ((b5 !u8-vec) (rgba-stroke-rect! b4 sw sh tx ty cw (fx+ ch 24) 1 808464639)))
+        (film-tiles-loop! b5 sw sh (cdr fs) (fx+ idx 1) cols cw ch overlays?))))
+
+  ;; Compose K evenly sampled FilmFrames into one contact-sheet PNG (auto-scaled to fit strict pixel caps).
+  ;; Returns #(png-bytes sheet-w sheet-h scale-div).
+  (def rgba-compose-filmstrip ((frames (list FilmFrame)) (cols-in i64) (overlays? bool))
+      -> (res/Result (tuple str i64 i64 i64) str)
+    (let ((nf (len frames)))
+      (cond
+        ((or (fx< nf 1) (fx> nf 16)) (res/Err "filmstrip frame count must be in [1..16]"))
+        (t
+         (match (validate-film-frames frames)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let* ((md (film-max-dims frames 64 64))
+                   (fw (car md))
+                   (fh (cdr md))
+                   (cols (cond ((fx< cols-in 1) (imin nf 3)) ((fx> cols-in 8) 8) (t (imin nf cols-in))))
+                   (rows (fx/ (fx+ nf (fx- cols 1)) cols))
+                   (div (pick-film-div fw fh cols rows 1))
+                   (cw (imax 16 (fx/ fw div)))
+                   (ch (imax 16 (fx/ fh div)))
+                   (sw (fx+ 12 (fx* cols (fx+ cw 12))))
+                   (sh (fx+ 12 (fx* rows (fx+ ch 36)))))
+              (if (not (lint/valid-viewport? sw sh))
+                (res/Err "filmstrip contact sheet exceeds viewport limits")
+                (let* (((canvas !u8-vec) (rgba-fill! (rgba-new sw sh) sw sh 236000767))
+                       ((sheet !u8-vec) (film-tiles-loop! canvas sw sh frames 0 cols cw ch overlays?)))
+                  (match (rgba-encode-png sw sh sheet)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok png) (res/Ok (vec png sw sh div))))))))))))))
