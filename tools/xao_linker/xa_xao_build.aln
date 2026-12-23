@@ -1320,11 +1320,27 @@
 
 ;; POSIX shell snippet verifying every direct child of $directory is a regular, user-owned, non-group/world-writable, nlink==1 file
 ;; using one batched stat call (<=200 entries) with automatic /usr/bin/find fallback for large directories or concurrent races.
+;; Concurrent links rename and unlink `.tmp_*` entries mid-scan, and an entry gone
+;; before its lstat is not a bad entry: GNU find -ignore_readdir_race makes every stat
+;; test false on it, so `! -type f` would be true. `-perm -0` (true for any entry lstat
+;; reads) gates the tests. find runs from `/` (an unreadable cwd makes it fail); a find
+;; error or a reported path that still exists (a dangling symlink too) fails closed,
+;; and a reported path that vanished rescans, at most 4 scans. BSD runs `st` on every
+;; glob result (an unmatched pattern too) and skips one only when `st` failed with
+;; ENOENT and neither `[ -e ]` nor `[ -L ]` sees it while $directory is searchable
+;; (EACCES makes both probes false); any other `st` error fails closed. Owner read is not
+;; required: an unreadable entry is a cache miss that the next write replaces.
 (def xal-check-cache-entries-script ()
   (cat
     "_ce_find() { if xp_bsd; then for _ce in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do "
-    "[ -e \"$_ce\" ] || [ -L \"$_ce\" ] || continue; _cs=$(st '%u %a %h %F' \"$_ce\") || return 1; _ce_check || return 1; done; return 0; fi; "
-    "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 \\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; "
+    "if _cs=$(st '%u %a %h %F' \"$_ce\" 2>&1); then _ce_check || return 1; "
+    "else case $_cs in *': No such file or directory') ;; *) return 1;; esac; "
+    "[ ! -e \"$_ce\" ] && [ ! -L \"$_ce\" ] && [ -x \"$directory\" ] || return 1; fi; "
+    "done; return 0; fi; "
+    "for _cn in 1 2 3 4; do bad=$(cd / && /usr/bin/find \"$directory\" -ignore_readdir_race "
+    "-mindepth 1 -maxdepth 1 -perm -0 \\( ! -type f -o ! -uid \"$me\" -o -perm /022 "
+    "-o -links +1 \\) -print -quit) || return 1; [ -n \"$bad\" ] || return 0; "
+    "if [ -e \"$bad\" ] || [ -L \"$bad\" ]; then return 1; fi; done; return 1; }; "
     "_ce_check() ( _nl=$(printf '\\n_'); _nl=${_nl%_}; "
     ;; One pass over the lines (split on newlines, globbing off): a prefix/suffix-stripped line queue was quadratic.
     "set -f; IFS=$_nl; for _ln in $_cs; do "

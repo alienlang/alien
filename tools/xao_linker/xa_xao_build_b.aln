@@ -297,18 +297,44 @@
     (reverse acc)
     (let ((ln (get smap (car ps)))) (if (null ln) nil (xal-expand-stat-lines (cdr ps) smap (cons ln acc))))))
 
+;; ALIEN_XAO_TMP_AGE_MIN as the stale-temp reap script reads it: the value when it is all
+;; digits, else "60" (unset = nil, whose `len` is 0; empty or non-numeric).
+(def- xal-reap-age ((a any)) -> str
+  (if (and (fx> (len a) 0) (xal-all-digits-slice a 0 (len a))) a "60"))
+
+;; While `.tmp_*` entries exist, vet EVERY cache entry with one direct `fbin` find (no shell):
+;; the `_ce_find` checks (regular, owned by `me`, no group/world write, nlink 1; `-perm -0`
+;; skips an entry a concurrent link renamed or unlinked after readdir) plus no `.tmp_*` older
+;; than `age` minutes, so live temps keep the fast path and stale ones fall back to the
+;; reaping shell path. Any output or find error falls back.
+(def- xal-pf-entries-find-ok-p ((fbin str) (cdir str) (me str) (age str)) -> bool !exec
+  (let ((r (sys-exec (list fbin cdir "-ignore_readdir_race" "-mindepth" "1" "-maxdepth" "1"
+                           "-perm" "-0" "(" "!" "-type" "f" "-o" "!" "-uid" me
+                           "-o" "-perm" "/022" "-o" "-links" "+1"
+                           "-o" "-name" ".tmp_*" "-mmin" (cat "+" age) ")" "-print" "-quit")
+                     "")))
+    (and (fx= (car r) 0) (equal (cadr r) ""))))
+
 ;; Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+;; With `.tmp_*` entries present, one direct `fbin` find (not the stat batch) vets the entries.
 ;; Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
-(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)) (!fs-ro !exec !try)
+(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str)
+                                (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)
+                                (fbin str)) (!fs-ro !exec !try)
   (let* ((rd (xa-try (lambda () (sys-readdir cdir-r))))
          (bad-pfx (or (and (not (equal cdir-r cdir-clean)) (not (null (xal-path-symlink-hit cdir-r))))
                       (not (null (xal-path-symlink-hit raw-kd)))
                       (and (not (equal kdir-r raw-kd)) (not (null (xal-path-symlink-hit kdir-r)))))))
     (if (or bad-pfx (not (eq (at rd 0) 'ok))) (values 'fallback nil nil nil nil nil) (let ((ents (at rd 1)))
-        (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil) (if (or need-tmp need-old)
+        (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil)
+          (if (or need-old
+                  (and need-tmp
+                       (not (xal-pf-entries-find-ok-p fbin cdir-r me
+                              (xal-reap-age (xal-getenv "ALIEN_XAO_TMP_AGE_MIN"))))))
             (values 'fallback nil nil nil nil nil)
             (let* ((anc-c (xal-ancestors-list cdir-r nil)) (anc-k (xal-ancestors-list kdir-r nil))
-                   (anc-o (xal-ancestors-list od-r nil)) (epaths (xal-join-dir-entries cdir-r ents nil))
+                   (anc-o (xal-ancestors-list od-r nil))
+                   (epaths (if need-tmp nil (xal-join-dir-entries cdir-r ents nil)))
                    (has-c (and (stringp comp-r) (fx> (len comp-r) 0)))
                    (core (if has-c (list cdir-r kdir-r kf-r od-r comp-r) (list cdir-r kdir-r kf-r od-r)))
                    (all-p (append core (append anc-c (append anc-k (append anc-o epaths)))))
@@ -347,7 +373,8 @@
                     (null od-r) (null od-st) (not (nth 3 od-st)))
                 (values 'fallback nil nil nil nil nil))
                (t (let ((me (xal-read-proc-euid))) (if (stringp me) (bind (lst ldir lkp lsec lsinfo lcfp)
-                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r comp-r me (not (eq comp-r 'fd)))
+                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r
+                          comp-r me (not (eq comp-r 'fd)) "/usr/bin/find")
                       (if (not (eq lst 'fallback)) (values lst ldir lkp lsec lsinfo lcfp)
                         (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd)))))
                     (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd))))))))))))))
