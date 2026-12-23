@@ -1429,20 +1429,14 @@
     (if (or (< q -536870912) (> q 536870911)) (return -2147483649))
     (return q)))
 
-;; Activity viewport/insets state machine over vp[0..18]: [0..4]=pending safe top/bot/left/right/ime px,
-;; [5..11]=last committed w/h/top/bot/left/right/ime, [12..18]=candidate w/h/top/bot/left/right/ime.
-;; op 0=plan(w, h; flags b0=forceInvalidate, b1=rational mode): clamps insets into the candidate, returns 0 when
-;; unchanged and not forced, else writes out[0..7]=scaleQ4, vpW, vpH, safeTop, safeBot, safeLeft, safeRight, imeBot
-;; (q4) and returns 1 (-1 on q4 envelope / non-finite density failure in rational mode); op 1=commit candidate.
+;; Activity viewport plan for a w x h (> 0) root over vp[0..18] (layout as in am_sdk_s_viewport_op): clamps the
+;; pending insets into the candidate vp[12..18], returns 0 when it equals the committed vp[5..11] and flags b0
+;; (force) is clear, else writes out[0..7]=scaleQ4, vpW, vpH, safeTop, safeBot, safeLeft, safeRight, imeBot (q4)
+;; and returns 1 (-1 on q4 envelope / non-finite density failure in flags b1 rational mode).
 ;; Negative pending insets (even INT64_MIN) clamp to 0, so `h - top` / `w - left` can never wrap.
-(def am_sdk_s_viewport_op ((vp (ptr i64 mut)) (vp_len i64) (op i64) (w i64) (h i64) (flags i64) (db i64)
-                           (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? vp) (< vp_len 19) (ptr-null? out)) (return -1))
-  (if (= op 1)
-    (let ((i i64 0))
-      (while (< i 7) (ptr-put-i64! vp (+ i 5) (ptr-load-i64 vp (+ i 12))) (set! i (+ i 1)))
-      (return 0)))
-  (if (or (!= op 0) (<= w 0) (<= h 0)) (return -1))
+(def am_sdk_s_viewport_plan ((vp (ptr i64 mut)) (vp_len i64) (w i64) (h i64) (flags i64) (db i64)
+                             (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? vp) (< vp_len 19) (ptr-null? out) (<= w 0) (<= h 0)) (return -1))
   (let* ((p0 i64 (if (< (ptr-load-i64 vp 0) 0) 0 (ptr-load-i64 vp 0)))
          (p1 i64 (if (< (ptr-load-i64 vp 1) 0) 0 (ptr-load-i64 vp 1)))
          (p2 i64 (if (< (ptr-load-i64 vp 2) 0) 0 (ptr-load-i64 vp 2)))
@@ -1488,6 +1482,56 @@
             (ptr-put-i64! out (+ i 1) q))
           (set! i (+ i 1)))
         (return 1)))))
+
+;; Activity viewport host state machine over vp[0..21]: [0..4]=pending safe top/bot/left/right/ime px,
+;; [5..11]=last committed w/h/top/bot/left/right/ime (-1 = never sent), [12..18]=candidate, [19..20]=pending
+;; layout w/h (-1 = none), [21]=b0 update posted, b1 env invalidate latched.
+;; op 0=apply(containerW, containerH; flags b0=force, b1=rational, b2=host gone) clears b0, returns -2 when the
+;;      host is gone or the pending-else-container size is not positive (latch kept), else consumes the latch
+;;      and returns am_sdk_s_viewport_plan (1 becomes 3 when an env invalidate is due); op 1=commit candidate;
+;; op 2=layoutChanged(w, h) records a new positive size, then schedules like op 3 (no force, can post);
+;; op 3=schedule(force, canPost) returns 2 (force with nothing committed: invalidate directly, state untouched),
+;;      1 (caller posts the update, b0 set), or 0 (already posted or cannot post; a force stays latched).
+(def am_sdk_s_viewport_op ((vp (ptr i64 mut)) (vp_len i64) (op i64) (w i64) (h i64) (flags i64) (db i64)
+                           (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? vp) (< vp_len 22) (ptr-null? out)) (return -1))
+  (let ((st i64 (ptr-load-i64 vp 21)) (force i64 w) (can_post i64 h))
+    (if (= op 1)
+      (let ((i i64 0))
+        (while (< i 7) (ptr-put-i64! vp (+ i 5) (ptr-load-i64 vp (+ i 12))) (set! i (+ i 1)))
+        (return 0)))
+    (if (= op 2)
+      (progn
+        (if (or (<= w 0) (<= h 0) (and (= w (ptr-load-i64 vp 19)) (= h (ptr-load-i64 vp 20)))) (return 0))
+        (ptr-put-i64! vp 19 w)
+        (ptr-put-i64! vp 20 h)
+        (set! force 0)
+        (set! can_post 1)))
+    (if (or (= op 2) (= op 3))
+      (progn
+        (if (and (!= force 0) (or (<= (ptr-load-i64 vp 5) 0) (<= (ptr-load-i64 vp 6) 0))) (return 2))
+        (if (!= force 0) (set! st (bit-or st 2)))
+        (if (and (= (bit-and st 1) 0) (!= can_post 0))
+          (progn (ptr-put-i64! vp 21 (bit-or st 1)) (return 1)))
+        (ptr-put-i64! vp 21 st)
+        (return 0)))
+    (if (!= op 0) (return -1))
+    (ptr-put-i64! vp 21 (bit-and st (bit-not 1)))
+    (if (!= (bit-and flags 4) 0) (return -2))
+    (let ((cw i64 (if (> (ptr-load-i64 vp 19) 0) (ptr-load-i64 vp 19) w))
+          (ch i64 (if (> (ptr-load-i64 vp 20) 0) (ptr-load-i64 vp 20) h))
+          (inv i64 (bit-or (bit-and flags 1) (bit-and (shr st 1) 1))))
+      (if (or (<= cw 0) (<= ch 0)) (return -2))
+      (ptr-put-i64! vp 21 (bit-and st (bit-not 3)))
+      (let ((r i64 (call-leaf am_sdk_s_viewport_plan vp vp_len cw ch (bit-or (bit-and flags 2) inv) db out)))
+        (return (if (and (= r 1) (!= inv 0)) 3 r))))))
+
+;; measureText result in one crossing: low 32 bits = clampQ4Coord(pxToQ4(w_px), max_w_q4), high 32 bits =
+;; clampQ4Coord(pxToQ4(h_px)), each the exact Java float32 `round((px / d) * 16f)` (both lie in [0, 2^29)).
+(def am_sdk_s_measured_q4 ((w_px i64) (h_px i64) (max_w_q4 i64) (db i64)) -> i64
+  (let ((wq i64 (call-leaf am_sdk_s_color_math_op 5 (call-leaf am_sdk_s_scalar_plan 1 w_px 0 db) max_w_q4))
+        (hq i64 (call-leaf am_sdk_s_color_math_op 5 (call-leaf am_sdk_s_scalar_plan 1 h_px 0 db) 0)))
+    (return (bit-or wq (shl hq 32)))))
 
 ;; In-place ascending sort of benchmark samples s[0..n) (Floyd heapify + top-down sift-down: O(n log n), O(1) space)
 ;; plus nearest-rank stats out[0..5] = p50, p95, p99 (index n*pct/100), min, max, exact-128-bit clamped sum.
