@@ -667,11 +667,12 @@
       ((f64> (car xs) best-val) (argmax-f64-loop (cdr xs) (fx+ idx 1) idx (car xs)))
       (t (argmax-f64-loop (cdr xs) (fx+ idx 1) best-idx best-val))))
 
-  ;; Same pick over n elements of storage pv read in place at off, off + st, ..., from index i.
+  ;; Same pick over n elements of storage pv (f32-vec or pvec) read in place at off, off + st, ..., from index i.
   (def- argmax-pvec-loop ((pv any) (off i64) (st i64) (i i64) (n i64) (best-idx i64) (best-val f64)) -> i64
     (if (fx>= i n)
       best-idx
-      (let ((x (pvec-ref pv (fx+ off (fx* i st)))))
+      (let* ((idx (fx+ off (fx* i st)))
+             (x (if (f32-vecp pv) (f32-vec-ref pv idx) (pvec-ref pv idx))))
         (cond
           ((not (f64= x x)) i)
           ((f64> x best-val) (argmax-pvec-loop pv off st (fx+ i 1) n i x))
@@ -685,7 +686,7 @@
       (let* ((pv (car (cdr (ten/tensor-storage row))))
              (off (ten/tensor-offset row))
              (st (_cu/nth-i64 (ten/tensor-strides row) 2))
-             (x0 (pvec-ref pv off)))
+             (x0 (if (f32-vecp pv) (f32-vec-ref pv off) (pvec-ref pv off))))
         (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
       (let ((vals (ten/tensor-to-list row)))
         (if (f64= (car vals) (car vals)) (argmax-f64-loop (cdr vals) 1 0 (car vals)) 0))))
