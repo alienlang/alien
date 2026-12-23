@@ -45,11 +45,12 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`wave-t18-design.md`](compiler/wave-t18-design.md) (formerly `docs/WAVE-T18-DESIGN.md`)
 - [`wave-t21-design.md`](compiler/wave-t21-design.md) (formerly `docs/WAVE-T21-DESIGN.md`)
 
-## Cryptography & Audit Scopes (`docs/designs/crypto/`, 2 docs)
+## Cryptography & Audit Scopes (`docs/designs/crypto/`, 3 docs)
 
 Canonical live doc: [`../cryptography.md`](../cryptography.md)
 
 - [`alien-slhdsa-design.md`](crypto/alien-slhdsa-design.md) (formerly `docs/ALIEN-SLHDSA-DESIGN.md`)
+- [`alien-crypto-zero-copy-cabi-design.md`](crypto/alien-crypto-zero-copy-cabi-design.md): Zero-copy C-ABI crypto entry points (Phase 1 measurements and design).
 - [`crypto-audit-scope.md`](crypto/crypto-audit-scope.md) (formerly `docs/CRYPTO-AUDIT-SCOPE.md`)
 
 ## Databases & Data Warehousing (`docs/designs/db/`, 4 docs)
