@@ -34,7 +34,7 @@
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
     PG-ERR-LOCKED pager-bulk-load PG-BULK-UNSORTED PG-BULK-LENGTH PG-BULK-NOT-EMPTY PG-BULK-RANGE pager-put-batch pager-update-batch
-    pager-ix-user pager-ix-root pager-ix-dbfd pager-ix-mmap pager-ix-probe pager-resident pager-res-base
+    pager-ix-user pager-ix-root pager-ix-dbfd pager-ix-mmap pager-ix-probe pager-ix-wblen pager-resident pager-res-base
     pager-open-wb pager-wb-flush pager-wb-count pager-wb-active-p pager-wb-probe pager-nowal)
 
   (import db.pager_wb :as wb)
@@ -44,8 +44,8 @@
 
   ;; Header register index of a named state field (fd numbers, counters, result registers, region bases). The no-WAL
   ;; registers (flag, page count at the last checkpoint, pre-checkpoint pages dirtied since), the write-buffer registers
-  ;; (entries, borrowed frames, borrowed flag, bypass count) and the strictly-ascending-batch flag sit in the last pin
-  ;; words 312..319, which no pin list reaches (an operation pins at most 2 * 31 + 7 frames).
+  ;; (entries, borrowed frames, borrowed flag, bypass count), the strictly-ascending-batch flag (310..319) and
+  ;; db.pager_mmap leaf-header cache metadata (306..309) sit in the unused pin tail (max pins = 2 * 31 + 7 = 69 -> 261).
   (defmacro hx (name)
     (let ((e (assoc name '((magic 0) (cap 1) (dbfd 2) (walfd 3) (hand 4) (npages 5) (root 6) (height 7) (lsn 8)
                            (flsn 9) (ckpt 10) (woff 11) (sync 12) (err 13) (r0 14) (r1 15) (r2 16) (used 17)
@@ -175,6 +175,8 @@
   (def pager-ix-mmap ((i i64)) -> i64 (fx+ 56 i))
   ;; Result register of pager-resident.
   (def pager-ix-probe () -> i64 16)
+  ;; Register holding staged WAL word count (0 when WAL staging buffer is empty).
+  (def pager-ix-wblen () -> i64 21)
   ;; Capacity of the scan result buffer in (key, value) pairs.
   (def pager-scan-max () -> i64 1024)
   ;; Page size in bytes.
@@ -240,12 +242,13 @@
         (let ((b (fb st f)))
           (wr (if (or (fx= (rd st (fx+ b (px left))) 0) (not (fx= (fxshr (rd st b) 32) 2))) st (gp/gap-close st b)) (hx r2) b)))))
 
-  ;; Zero-write resident-page probe for db.pager_mmap: checks the descent path hint at depth before dir-find-ix and
-  ;; returns the frame base b (>= 0) directly when resident and gap-free, -1 when absent, or (-2 - b) for a gapped leaf.
+  ;; Zero-write resident-page probe for db.pager_mmap: checks the descent path hint on internal levels before dir-find-ix
+  ;; and returns the frame base b (>= 0) when resident and gap-free, -1 when absent, or (-2 - b) for a gapped leaf.
   (def pager-res-base ((st &i64-vec) (pid i64) (depth i64)) -> i64
-    (let* ((pe (fx+ (rx path) (fxshl depth 1)))
-           (hf (if (fx<= depth 30) (rd-fx st (fx+ pe 1)) -1))
-           (phit (and (fx<= depth 30) (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
+    (let* ((int-p (and (fx<= depth 30) (fx< depth (fx- (rd-fx st (hx height)) 1))))
+           (pe (fx+ (rx path) (fxshl depth 1)))
+           (hf (if int-p (rd-fx st (fx+ pe 1)) -1))
+           (phit (and int-p (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
                       (fx= (rd-fx st (fmx hf 0)) pid)))
            (f (if phit hf (gp/dir-find-ix st pid))))
       (if (fx< f 0)
@@ -255,32 +258,34 @@
             (fx- -2 b)
             b)))))
 
-  ;; Inline 4-word batch-validated loader macro (1 bitwise fixnum check per 4 words, zero calls, zero spills, preserves __pwf!).
-  (defmacro load-words4 (st bi s oi)
-    `(let* ((u0# (bytes-u64-at ,s ,oi)) (u1# (bytes-u64-at ,s (fx+ ,oi 8)))
-            (u2# (bytes-u64-at ,s (fx+ ,oi 16))) (u3# (bytes-u64-at ,s (fx+ ,oi 24)))
-            (a0# (u64-or (u64+ u0# 1152921504606846976) (u64+ u1# 1152921504606846976)))
-            (a1# (u64-or (u64+ u2# 1152921504606846976) (u64+ u3# 1152921504606846976))))
-       (if (u64= (u64-shr (u64-or a0# a1#) 61) 0)
-         (wr (wr (wr (wr ,st ,bi (u64->i64 u0#)) (fx+ ,bi 1) (u64->i64 u1#))
-                 (fx+ ,bi 2) (u64->i64 u2#)) (fx+ ,bi 3) (u64->i64 u3#))
-         (load-words ,st ,bi ,s ,oi 4))))
+  ;; Single-latch 4-word unrolled copier for pre-validated fixnum words s[so + 8*i ..) into st[b + i ..) (BCE/PWF hoisted).
+  (def- words-copy-4 ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (lim i64)) -> !i64-vec
+    (if (fx<= i lim)
+      (let ((bi (fx+ b i)) (oi (fx+ so (fxshl i 3))))
+        (words-copy-4
+          (wr (wr (wr (wr st bi (u64->i64 (bytes-u64-at s oi))) (fx+ bi 1) (u64->i64 (bytes-u64-at s (fx+ oi 8))))
+                  (fx+ bi 2) (u64->i64 (bytes-u64-at s (fx+ oi 16))))
+              (fx+ bi 3) (u64->i64 (bytes-u64-at s (fx+ oi 24))))
+          b s so (fx+ i 4) lim))
+      st))
 
-  ;; Copy words i .. e-1 of string s (word k at byte offset so + 8k) into state words b+i .. b+e-1, 2x4 words per
-  ;; straight-line inline batch-validated step (0 spills, 1 check/4 words); any out-of-range word sets wbad.
+  ;; 0..3-word tail copier for pre-validated fixnum words s[so + 8*i ..) into st[b + i ..).
+  (def- words-copy-1 ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (e i64)) -> !i64-vec
+    (if (fx< i e)
+      (words-copy-1 (wr st (fx+ b i) (u64->i64 (bytes-u64-at s (fx+ so (fxshl i 3))))) b s so (fx+ i 1) e)
+      st))
+
+  ;; Validate words [i, e) of string s as 61-bit fixnums via wb/words-fix-p, then copy into st[b+i..b+e) via a
+  ;; branchless single-latch 4-word counted loop (sets wbad on any non-fixnum word without branching inside the copy).
   (def- words-load-range ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (e i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 8) e)
-       (let* ((bi (fx+ b i)) (oi (fx+ so (fxshl i 3)))
-              ((s1 !i64-vec) (load-words4 st bi s oi)))
-         (words-load-range (load-words4 s1 (fx+ bi 4) s (fx+ oi 32)) b s so (fx+ i 8) e)))
-      ((fx<= (fx+ i 4) e)
-       (words-load-range (load-words4 st (fx+ b i) s (fx+ so (fxshl i 3))) b s so (fx+ i 4) e))
-      ((fx< i e)
-       (let* ((w (bytes-i64-at s (fx+ so (fxshl i 3))))
-              ((s1 !i64-vec) (if (fixnump w) (wr st (fx+ b i) w) (wr st (hx wbad) 1))))
-         (words-load-range s1 b s so (fx+ i 1) e)))
-      (t st)))
+    (let ((cnt (fx- e i)))
+      (cond
+        ((fx<= cnt 0) st)
+        ((not (wb/words-fix-p s (fx+ so (fxshl i 3)) cnt)) (wr st (hx wbad) 1))
+        (t
+         (let* ((rem (fxand cnt 3)) (mid (fx- e rem))
+                ((s1 !i64-vec) (words-copy-4 st b s so i (fx- mid 4))))
+           (if (fx= rem 0) s1 (words-copy-1 s1 b s so mid e)))))))
 
   ;; Load a page whose 8 header words sit at byte so of s into the frame at b: only the header (not its CRC word) and
   ;; the live slot words, which follow the header in a compact WAL image or sit at their slots in a full page. A
@@ -334,8 +339,7 @@
        (wal-fill-u8 (u8-vec-set-u64 uv (fx+ 32 (fxshl i 3)) (rd-fx st (fx+ b i))) st b (fx+ i 1) n))
       (t uv)))
 
-  ;; Seal and write WAL block u8-vec uv (blen bytes for n staged words) in place with CRC32C and one fd-pwrite-u8
-  ;; (eliminates strbuf-to-str and bytes-patch-u32 copies).
+  ;; Seal and write WAL block u8-vec uv (blen bytes for n staged words) in place with CRC32C and one fd-pwrite-u8.
   (def- wal-block-write ((st !i64-vec) (n i64) (uv !u8-vec) (blen i64)) -> !i64-vec (!fs)
     (let* ((wb (rx wb)) (crc (crc32c-u8-vec (crc32c-u8-vec 0 uv 0 24) uv 32 (fx- blen 32)))
            ((sealed !u8-vec) (u8-vec-set-u32 uv 24 crc))
@@ -354,16 +358,14 @@
               (hx flushes) fl)))))
 
   ;; Write the first n staged words (no-op when n is 0 or an error is pending) via one zero-copy u8-vec WAL block.
-  (def- wal-flush-n ((st !i64-vec) (n i64)) -> !i64-vec (!fs)
-    (let ((l (rd-fx st (hx lsn))))
+  (def- wal-flush-n ((st0 !i64-vec) (n i64)) -> !i64-vec (!fs)
+    (let* ((wl (rd-fx st0 (hx wblen))) ((st !i64-vec) (if (fx> wl 32768) (wr st0 309 1) st0)) (l (rd-fx st (hx lsn))))
       (cond
         ((or (fx<= n 0) (not (fx= (rd-fx st (hx err)) 0))) st)
         ((fx= (rd-fx st (hx nowal)) 1) (wr (wr (wr st (hx wblen) 0) (hx opstart) 0) (hx flsn) l))
-        (t (let* ((wb (rx wb)) (blen (fx+ 32 (fxshl n 3)))
-                  (w0 (fxor (WAL-MAGIC) (fxshl (rd-fx st (hx gen)) 32)))
+        (t (let* ((wb (rx wb)) (blen (fx+ 32 (fxshl n 3))) (w0 (fxor (WAL-MAGIC) (fxshl (rd-fx st (hx gen)) 32)))
                   ((u0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-make blen 0) 0 w0)
-                                                                8 (rd-fx st (fx+ wb 1)))
-                                                16 n))
+                                                                8 (rd-fx st (fx+ wb 1))) 16 n))
                   ((u1 !u8-vec) (wal-fill-u8 u0 st wb 0 n)))
              (wal-block-write st n u1 blen))))))
 
@@ -1349,16 +1351,17 @@
            (valid-pid (and (fx>= pid 2) (or (fx< pid np) (fx= (rd-fx st (hx recov)) 1)))))
       (if (or (not valid-pid) (fx> depth 30))
         (wr (set-err st (PG-ERR-CORRUPT)) (hx r2) -1)
-        (let* ((pe (fx+ (rx path) (fxshl depth 1)))
-               (hf (rd-fx st (fx+ pe 1)))
-               (phit (and (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
+        (let* ((int-p (fx< depth (fx- (rd-fx st (hx height)) 1)))
+               (pe (fx+ (rx path) (fxshl depth 1)))
+               (hf (if int-p (rd-fx st (fx+ pe 1)) -1))
+               (phit (and int-p (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
                           (fx= (rd-fx st (fmx hf 0)) pid)))
                (f (if phit hf (gp/dir-find-ix st pid))))
           (if (fx< f 0)
             (descend-get0-miss st pid key depth lo hi)
             (let* (((s0 !i64-vec) (if (fx= (rd-fx st (fmx f 3)) 1) st (wr st (fmx f 3) 1)))
                    (b (fx+ (rd-fx s0 (hx pdb)) (fxshl f 9)))
-                   ((s1 !i64-vec) (if phit s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
+                   ((s1 !i64-vec) (if (or phit (not int-p)) s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
                    (ty (fxshr (rd-fx s1 b) 32)))
               (cond
                 ((fx= ty 2)
@@ -1556,7 +1559,7 @@
       (if (not ok)
         (set-err s1 (PG-ERR-IO))
         (let* ((ck (rd s1 (hx ckpt)))
-               ((s2 !i64-vec) (old-images (wr (wr (wr (wr s1 (hx nowal) 0) (hx wblen) 0) (hx opstart) 0) (hx lsn) ck) 0))
+               ((s2 !i64-vec) (old-images (wr (wr (wr (wr (wr s1 309 1) (hx nowal) 0) (hx wblen) 0) (hx opstart) 0) (hx lsn) ck) 0))
                (rows (rd s2 (hx rows))))
           (wr (wal-flush-all (wal-rec (wal-meta s2) (wx rowset) 5 0 rows 0)) (hx nowal) 1)))))
 
