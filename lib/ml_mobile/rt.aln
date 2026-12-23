@@ -56,7 +56,7 @@
   ;; Open an AMPK package by path; returns generation-checked fixnum handle > 0, or `-err_code` < 0.
   (def rt-open ((path str) (weights-mode i64) (max-ctx i64) (threads i64) (ceiling i64) (disable-avail bool))
     -> i64 !ffi
-    (if (and (not (has-nul-p path 0 (len path))) (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads)
+    (if (and (fx< (bytes-find-byte path 0 0) 0) (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads)
              (fx>= ceiling 0))
       (c-open path weights-mode max-ctx threads ceiling (if disable-avail 1 0))
       (c-set-arg-err)))
@@ -70,29 +70,36 @@
   (def rt-append ((h i64) (tok i64)) -> i64 !ffi
     (if (and (pos-i31-ok h) (i31-ok tok)) (c-append h tok) (c-set-arg-err)))
 
-  ;; Encode unsigned 32-bit integer as 8 lowercase ASCII hex chars (NUL-free for c-str).
-  (def- hex-u32 ((u i64) (sh i64) (acc (list str))) -> str
+  ;; Push 8 lowercase ASCII hex digits for u32 u directly into sb (zero intermediate allocations).
+  (def- push-hex-u32! ((sb !strbuf) (u i64) (sh i64)) -> !strbuf
     (if (fx< sh 0)
-      (bytes-concat (reverse acc))
+      sb
       (let ((d (fxand (fxshr u sh) 15)))
-        (hex-u32 u (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+        (push-hex-u32! (strbuf-push-byte! sb (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) u (fx- sh 4)))))
 
-  ;; Encode token list into packed ASCII hex (8 chars/token), returning nil if any token is out of range.
-  (def- pack-toks-hex ((toks (list i64)) (cnt i64) (acc (list str))) -> (? (pair i64 str))
-    (if (null toks)
-      (cons cnt (bytes-concat (reverse acc)))
-      (let ((tk (car toks)))
-        (if (not (i31-ok tk))
-          nil
-          (pack-toks-hex (cdr toks) (fx+ cnt 1) (cons (hex-u32 tk 28 nil) acc))))))
+  ;; Bounded list length up to lim + 1 so oversized inputs fail closed before strbuf allocation.
+  (def- list-len-bounded ((xs (list i64)) (lim i64) (acc i64)) -> i64
+    (cond ((null xs) acc) ((fx> acc lim) acc) (t (list-len-bounded (cdr xs) lim (fx+ acc 1)))))
 
-  ;; Atomically prefill a non-empty list of tokens via C `ampk_prefill` (chunked by P, single terminal LOGITS).
-  ;; Rejects empty lists or out-of-range tokens with -1 without mutating model state.
+  ;; True when every element of xs is in [lo, hi] (zero-allocation tail-recursive full scan).
+  (def- all-range-p ((xs (list i64)) (lo i64) (hi i64)) -> bool
+    (cond ((null xs) t) ((or (fx< (car xs) lo) (fx> (car xs) hi)) nil) (t (all-range-p (cdr xs) lo hi))))
+
+  ;; Pack integer list (every element in [0, max-val]) into ASCII hex (8 chars/elem) in one pre-allocated strbuf.
+  (def- pack-hex-sb ((xs (list i64)) (max-val i64) (cnt i64) (sb !strbuf)) -> (? (pair i64 str))
+    (if (null xs)
+      (cons cnt (strbuf-to-str sb))
+      (let ((v (car xs)))
+        (if (or (fx< v 0) (fx> v max-val)) nil (pack-hex-sb (cdr xs) max-val (fx+ cnt 1) (push-hex-u32! sb v 28))))))
+
+  ;; Atomically prefill 1..131,072 tokens via C ampk_prefill (returns -1 on invalid/out-of-range without mutating).
   (def rt-prefill ((h i64) (toks (list i64))) -> i64 !ffi
-    (if (or (not (pos-i31-ok h)) (null toks))
-      (c-set-arg-err)
-      (let ((p (pack-toks-hex toks 0 nil)))
-        (if (null p) (c-set-arg-err) (c-prefill-hex h (cdr p) (car p))))))
+    (let ((n (if (or (not (pos-i31-ok h)) (null toks)) 0 (list-len-bounded toks 131072 0))))
+      (cond
+        ((fx<= n 0) (c-set-arg-err))
+        ((fx> n 131072) (if (all-range-p toks 0 2147483647) (c-prefill-hex h "" 0) (c-set-arg-err)))
+        (t (let ((p (pack-hex-sb toks 2147483647 0 (strbuf-new (fx* 8 n)))))
+             (if (null p) (c-set-arg-err) (c-prefill-hex h (cdr p) (car p))))))))
 
   ;; Sample next token id without advancing state; returns token id >= 0 or `-err_code`.
   (def rt-sample ((h i64) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (seed-lo i64) (seed-hi i64))
@@ -150,10 +157,6 @@
       (let ((b (c-tok-byte h tok i)))
         (if (fx< b 0) nil (collect-tok-bytes h tok (fx+ i 1) n (cons (bytes-byte b) acc))))))
 
-  ;; True when string s contains an interior NUL byte (0).
-  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
-
   ;; Collect n token ids from ampk_ffi_tok_out into (ok . list).
   (def- collect-tok-ids ((h i64) (i i64) (n i64) (acc (list i64))) -> (pair bool (list i64)) !ffi
     (if (fx>= i n)
@@ -161,40 +164,29 @@
       (let ((id (c-tok-out h i)))
         (if (fx< id 0) (cons nil nil) (collect-tok-ids h (fx+ i 1) n (cons id acc))))))
 
-  ;; Tokenize a NUL-free UTF-8 string into `(t . token-ids)` on success (including `(t . nil)` for
-  ;; empty input `""`) or `(nil . nil)` on error (inspect `rt-last-error`).
-  ;; Note: uses the model's 64 KiB Region-0 bounce buffer (max 16,384 output tokens; inputs yielding
-  ;; more tokens fail cleanly with AMPK_ERR_ARG; use C ampk_tokenize directly for up to 65,536 tokens).
-  ;; Per Section 7.2, callers must serialize all operations on a handle across the entire rt-tokenize call.
+  ;; Tokenize a NUL-free UTF-8 string into (t . ids) or (nil . nil) using Region-0 bounce buffer (<= 16,384 tokens).
   (def rt-tokenize ((h i64) (text str) (parse-special bool)) -> (pair bool (list i64)) !ffi
     (let ((nbytes (len text)))
-      (if (and (pos-i31-ok h) (fx<= nbytes 65536) (not (has-nul-p text 0 nbytes)))
+      (if (and (pos-i31-ok h) (fx<= nbytes 65536) (fx< (bytes-find-byte text 0 0) 0))
         (let ((nt (c-tokenize-utf8 h text nbytes (if parse-special 1 0))))
           (if (fx< nt 0) (cons nil nil) (collect-tok-ids h 0 nt nil)))
         (progn (c-set-arg-err) (cons nil nil)))))
 
-  ;; Encode unsigned 32-bit list (IEEE-754 f32 bit patterns) into packed ASCII hex, nil if any out of range.
-  (def- pack-u32s-hex ((xs (list i64)) (cnt i64) (acc (list str))) -> (? (pair i64 str))
-    (if (null xs)
-      (cons cnt (bytes-concat (reverse acc)))
-      (let ((u (car xs)))
-        (if (not (u32-ok u)) nil (pack-u32s-hex (cdr xs) (fx+ cnt 1) (cons (hex-u32 u 28 nil) acc))))))
-
-  ;; Encode Whisper 16 kHz PCM samples (list of unsigned 32-bit IEEE-754 f32 bit patterns).
-  ;; Returns 0 on success or `-err_code` < 0 on failure.
+  ;; Encode 1..480,000 Whisper 16 kHz PCM samples (u32 f32 bit patterns), returning 0 or -err_code.
   (def rt-audio-encode ((h i64) (samples-bits (list i64))) -> i64 !ffi
-    (if (or (not (pos-i31-ok h)) (null samples-bits))
-      (c-set-arg-err)
-      (let ((p (pack-u32s-hex samples-bits 0 nil)))
-        (if (null p) (c-set-arg-err) (c-audio-encode-hex h (cdr p) (car p))))))
+    (let ((n (if (or (not (pos-i31-ok h)) (null samples-bits)) 0 (list-len-bounded samples-bits 480000 0))))
+      (cond
+        ((fx<= n 0) (c-set-arg-err))
+        ((fx> n 480000) (if (all-range-p samples-bits 0 4294967295) (c-audio-encode-hex h "" 0) (c-set-arg-err)))
+        (t (let ((p (pack-hex-sb samples-bits 4294967295 0 (strbuf-new (fx* 8 n)))))
+             (if (null p) (c-set-arg-err) (c-audio-encode-hex h (cdr p) (car p))))))))
 
-  ;; Run one 512-sample Silero VAD v5 step from 512 unsigned 32-bit IEEE-754 f32 bit patterns.
-  ;; Returns raw unsigned 32-bit IEEE-754 f32 bit pattern of speech probability, or `-err_code` < 0.
+  ;; Run one 512-sample Silero VAD v5 step (u32 f32 bits), returning u32 f32 probability bits or -err_code.
   (def rt-vad-step ((h i64) (samples-bits (list i64))) -> i64 !ffi
-    (if (not (pos-i31-ok h))
+    (if (or (not (pos-i31-ok h)) (not (fx= (list-len-bounded samples-bits 512 0) 512)))
       (c-set-arg-err)
-      (let ((p (pack-u32s-hex samples-bits 0 nil)))
-        (if (or (null p) (not (fx= (car p) 512))) (c-set-arg-err) (c-vad-step-hex h (cdr p))))))
+      (let ((p (pack-hex-sb samples-bits 4294967295 0 (strbuf-new 4096))))
+        (if (null p) (c-set-arg-err) (c-vad-step-hex h (cdr p))))))
 
   ;; Reset Silero VAD v5 recurrent state; returns 0 on success or `-err_code` < 0.
   (def rt-vad-reset ((h i64)) -> i64 !ffi

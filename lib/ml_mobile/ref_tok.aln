@@ -363,21 +363,20 @@
       (reverse acc)
       (bpe-fast-collect toks nexts (i64-vec-ref nexts i) (cons (i64-vec-ref toks i) acc))))
 
-  ;; Pops lowest-rank leftmost live pairs and splices doubly-linked neighbors in O(L log L) time and O(1) stack.
+  ;; Pop lowest-rank leftmost live pairs and splice doubly-linked neighbors in O(L log L) with PWF-safe writes.
   (def- bpe-fast-loop ((toks !i64-vec) (prevs !i64-vec) (nexts !i64-vec)
                        (mm (map i64 (pair i64 i64))) (hp BpeHeap)) -> (list i64)
     (match hp
       ((BEmpty) (bpe-fast-collect toks nexts 0 nil))
       ((BNode rk i kids)
-       (let* ((hp1 (bheap-merge-kids kids nil))
-              (a (i64-vec-ref toks i))
+       (let* ((a (i64-vec-ref toks i))
               (j (i64-vec-ref nexts i)))
          (if (or (fx< a 0) (fx< j 0))
-           (bpe-fast-loop toks prevs nexts mm hp1)
+           (bpe-fast-loop toks prevs nexts mm (bheap-merge-kids kids nil))
            (let* ((b (i64-vec-ref toks j))
                   (hit (if (fx>= b 0) (get mm (merge-key a b)) nil)))
              (if (or (null hit) (not (fx= (car hit) rk)))
-               (bpe-fast-loop toks prevs nexts mm hp1)
+               (bpe-fast-loop toks prevs nexts mm (bheap-merge-kids kids nil))
                (let* ((nid (cdr hit))
                       (p (i64-vec-ref prevs i))
                       (k (i64-vec-ref nexts j))
@@ -386,12 +385,15 @@
                       ((n1 !i64-vec) (i64-vec-set nexts i k))
                       ((n2 !i64-vec) (i64-vec-set n1 j -1))
                       ((p1 !i64-vec) (if (fx>= k 0) (i64-vec-set prevs k i) prevs))
+                      (lp (if (fx>= p 0) (i64-vec-ref t2 p) -1))
+                      (rk2 (if (fx>= k 0) (i64-vec-ref t2 k) -1))
+                      (hp1 (bheap-merge-kids kids nil))
                       (hp2 (if (fx>= p 0)
-                             (let ((hl (get mm (merge-key (i64-vec-ref t2 p) nid))))
+                             (let ((hl (get mm (merge-key lp nid))))
                                (if (not (null hl)) (bheap-meld hp1 (BNode (car hl) p nil)) hp1))
                              hp1))
                       (hp3 (if (fx>= k 0)
-                             (let ((hr (get mm (merge-key nid (i64-vec-ref t2 k)))))
+                             (let ((hr (get mm (merge-key nid rk2))))
                                (if (not (null hr)) (bheap-meld hp2 (BNode (car hr) i nil)) hp2))
                              hp2)))
                  (bpe-fast-loop t2 p1 n2 mm hp3)))))))))
@@ -457,59 +459,19 @@
             (tok-special-loop rt active s (fx+ pos (cdr hit)) (fx+ pos (cdr hit)) end (cons (car hit) acc1)))
           (tok-special-loop rt active s lit (fx+ pos 1) end acc)))))
 
-  ;; Lexicographic unsigned byte comparison a < b.
-  (def- bytes-lt ((a str) (b str) (i i64)) -> bool
+  ;; True when sorted special list has adjacent duplicate byte strings.
+  (def- has-dup-sp? ((xs (list (pair str i64)))) -> bool
     (cond
-      ((and (fx>= i (len a)) (fx>= i (len b))) nil)
-      ((fx>= i (len a)) t)
-      ((fx>= i (len b)) nil)
-      ((not (fx= (byte a i) (byte b i))) (fx< (byte a i) (byte b i)))
-      (t (bytes-lt a b (fx+ i 1)))))
+      ((or (null xs) (null (cdr xs))) nil)
+      ((equal (car (car xs)) (car (cadr xs))) t)
+      (t (has-dup-sp? (cdr xs)))))
 
-  ;; Merge-sort special (bytes . id) pairs strictly by bytes.
+  ;; Merge-sort special (bytes . id) pairs ascending by bytes, preserving legacy duplicate-key tie order.
   (def- sort-specials ((xs (list (pair str i64)))) -> (list (pair str i64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((p (split-sp xs nil nil)))
-        (merge-sp (sort-specials (car p)) (sort-specials (cdr p)) nil))))
-
-  ;; Split helper for sort-specials.
-  (def- split-sp ((xs (list (pair str i64))) (a (list (pair str i64))) (b (list (pair str i64))))
-    -> (pair (list (pair str i64)) (list (pair str i64)))
-    (if (null xs) (cons a b) (split-sp (cdr xs) b (cons (car xs) a))))
-
-  ;; Merge helper for sort-specials.
-  (def- merge-sp ((a (list (pair str i64))) (b (list (pair str i64))) (acc (list (pair str i64))))
-    -> (list (pair str i64))
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((bytes-lt (car (car a)) (car (car b)) 0) (merge-sp (cdr a) b (cons (car a) acc)))
-      (t (merge-sp a (cdr b) (cons (car b) acc)))))
-
-  ;; Merge-sort merge records (left right result rank) by (left, right).
-  (def- sort-merges ((xs (list (list i64)))) -> (list (list i64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((p (split-mg xs nil nil)))
-        (merge-mg (sort-merges (car p)) (sort-merges (cdr p)) nil))))
-
-  ;; Split helper for sort-merges.
-  (def- split-mg ((xs (list (list i64))) (a (list (list i64))) (b (list (list i64))))
-    -> (pair (list (list i64)) (list (list i64)))
-    (if (null xs) (cons a b) (split-mg (cdr xs) b (cons (car xs) a))))
-
-  ;; Compare two merge records by (left, right).
-  (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
-    (or (fx< (at a 0) (at b 0)) (and (fx= (at a 0) (at b 0)) (fx< (at a 1) (at b 1)))))
-
-  ;; Merge helper for sort-merges.
-  (def- merge-mg ((a (list (list i64))) (b (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((mg-lt (car a) (car b)) (merge-mg (cdr a) b (cons (car a) acc)))
-      (t (merge-mg a (cdr b) (cons (car b) acc)))))
+    (let ((s (ad/msort xs (lambda ((a (pair str i64)) (b (pair str i64))) (not (ad/bytes-lt-p (car b) (car a)))))))
+      (if (has-dup-sp? s)
+        (ad/msort-dup xs (lambda ((a (pair str i64)) (b (pair str i64))) (ad/bytes-lt-p (car a) (car b))))
+        s)))
 
   ;; Encode token table + blob from (bytes . flag) vocab: returns ((tab-bytes . blob-bytes) . (sp-cnt . sp-bytes)).
   (def- encode-vocab-f ((vs (list (pair str i64))) (off i64) (tab (list str)) (blob (list str))
@@ -535,8 +497,7 @@
                                   (cat (ad/le32 (at m 2)) (ad/le32 (at m 3)))))
                              acc)))))
 
-  ;; Build an Appendix A.8 TOKENIZER section binary from (bytes . flag) vocab [0=ordinary, 1=control, 2=user-defined].
-  ;; Returns (section-bytes . (n-merges . sp-bytes)).
+  ;; Build an Appendix A.8 TOKENIZER section from (bytes . flag) vocab, returning (section . (n-merges . sp-bytes)).
   (def build-tok-section-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
                                 (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
     (let* ((ev (encode-vocab-f vocab 0 nil nil 0 0))
@@ -545,7 +506,7 @@
            (sp-cnt (car (cdr ev)))
            (sp-bytes (cdr (cdr ev)))
            (sps (sort-specials (collect-flagged vocab 0 1 nil)))
-           (mgs (sort-merges merges))
+           (mgs (ad/sort-merges merges))
            (nm (len mgs))
            (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 n-ranges)
                                     (ad/le32 (len blob-b)) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
