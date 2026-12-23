@@ -3,7 +3,7 @@
 (import query.graph :as g)
 (import uri :as u)
 (import cidr :as c)
-(import mime :as m)
+(import http.mime :as m)
 (import cron :as cr)
 
 ;; Fixed-seed variation independent of host and target word size.
@@ -30,6 +30,21 @@
      (let ((es (g/flow-edge-flows f)))
        (format-sexp (vec "ok" (at (g/flow-value f) 0) (g/flow-source-side f) (lanes es (fx- (len es) 1) nil)))))))
 
+;; Preserve the public CSR lanes of a built graph and exact Result errors, never a record tag.
+(def- graph-result ((x (r/Result g/Graph str))) -> str
+  (match x
+    ((r/Err e) (format-sexp (list "error" e)))
+    ((r/Ok gr)
+     (let ((o (g/graph-offsets gr)) (tv (g/graph-to gr)) (w (g/graph-weights gr)))
+       (format-sexp (vec "ok" (g/graph-n gr) (g/graph-undirected-p gr) (lanes o (fx- (len o) 1) nil)
+                      (lanes tv (fx- (len tv) 1) nil) (lanes w (fx- (len w) 1) nil)))))))
+
+;; Preserve the exact spanning forest (weight, component count and ordered edges) and Result errors.
+(def- mst-result ((x (r/Result g/Mst str))) -> str
+  (match x
+    ((r/Err e) (format-sexp (list "error" e)))
+    ((r/Ok m) (format-sexp (vec "ok" (g/mst-weight m) (g/mst-component-count m) (g/mst-edges m))))))
+
 ;; Exercise tie order, self/parallel arcs, disconnected vertices and negative edges.
 (def- edges ((seed i64) (n i64) (i i64) (signed? bool) (out (list (tuple i64 i64 i64))))
   -> (list (tuple i64 i64 i64))
@@ -43,11 +58,11 @@
   (let* ((n (fx+ 2 (fxmod i 27))) (src (fxmod i n)) (signed? (fx= (fxmod i 11) 0))
          (rows (edges i n (fxmod (mix i 1) 89) signed? nil)))
     (case (fxmod i 16)
-      (0 (format-sexp (g/graph-directed (fx- n 50) rows)))
-      (1 (format-sexp (g/graph-directed n (cons (vec 0 n 3) rows))))
-      (2 (format-sexp (g/graph-directed n (list (list 0 1 1099511627777)))))
-      (3 (format-sexp (g/graph-directed n (vec "not an edge"))))
-      (4 (format-sexp (g/graph-dinic-max-flow n rows src src)))
+      (0 (graph-result (g/graph-directed (fx- n 50) rows)))
+      (1 (graph-result (g/graph-directed n (cons (vec 0 n 3) rows))))
+      (2 (graph-result (g/graph-directed n (list (list 0 1 1099511627777)))))
+      (3 (graph-result (g/graph-directed n (vec "not an edge"))))
+      (4 (flow-result (g/graph-dinic-max-flow n rows src src)))
       (5 (let ((w (case (fxmod (fxshr i 4) 4) (0 9223372036854775807) (1 9223372036854775808) (2 4294967297) (else -1))))
            (flow-result (g/graph-dinic-max-flow 3 (list (vec 0 2 w) (vec 0 1 w) (vec 1 2 w)) 0 2))))
       (else
@@ -61,8 +76,8 @@
                              (path-result (g/graph-bellman-ford graph src)) (g/graph-topo-sort graph)
                              (g/scc-components sc) (lanes (g/scc-component-id sc) (fx- n 1) nil)
                              (flow-result (g/graph-dinic-max-flow n rows 0 (fx- n 1)))
-                             (match (g/graph-undirected n rows)
-                               ((r/Ok ug) (g/graph-kruskal-mst ug)) ((r/Err e) (r/Err e)))))))))))))
+                             (mst-result (match (g/graph-undirected n rows)
+                                           ((r/Ok ug) (g/graph-kruskal-mst ug)) ((r/Err e) (r/Err e))))))))))))))
 
 ;; Large stable-radix witnesses exercise all digits, the signed extremes, and repeated weights.
 (def- wide-edges ((seed i64) (i i64) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
@@ -120,7 +135,37 @@
                         (vec (c/cidr-format net) (c/ip-classify addr) (c/lpm-lookup tab addr)
                           (c/lpm-lookup (c/lpm-delete tab net) addr) (c/cidr-collapse (list net net))))))))))
 
-;; Sweep byte values across word boundaries and perturb delimiter suffixes and header budgets.
+;; An optional string as a tag-free vector.
+(def- opt-str ((o (r/Option str))) -> (vec str)
+  (match o ((r/None) (vec "none")) ((r/Some s) (vec "some" s))))
+
+;; One multipart part through its public accessors: headers, name, filename, content type and exact body bytes.
+(def- part-row ((p m/Part)) -> str
+  (format-sexp (vec (m/multipart-part-headers p) (opt-str (m/multipart-part-name p)) (opt-str (m/multipart-part-filename p))
+                 (opt-str (m/multipart-part-content-type p)) (m/multipart-part-body p))))
+
+;; Every parsed part in order, or the exact error text.
+(def- parts-result ((x (r/Result (list m/Part) str))) -> str
+  (match x
+    ((r/Err e) (format-sexp (list "error" e)))
+    ((r/Ok ps) (cat "(\"ok\"" (part-rows ps "") ")"))))
+
+;; Concatenate " " and part-row for each part, in order.
+(def- part-rows ((ps (list m/Part)) (acc str)) -> str
+  (if (null ps) acc (part-rows (cdr ps) (cat acc " " (part-row (car ps))))))
+
+;; A media type through its public accessors, or the exact error text.
+(def- media-result ((x (r/Result m/MediaType str))) -> str
+  (match x
+    ((r/Err e) (format-sexp (list "error" e)))
+    ((r/Ok mt) (format-sexp (vec "ok" (m/media-type-type mt) (m/media-type-subtype mt) (m/media-type-params mt))))))
+
+;; Decoded text or the exact error text.
+(def- text-result ((x (r/Result str str))) -> str
+  (match x ((r/Err e) (format-sexp (list "error" e))) ((r/Ok s) (format-sexp (list "ok" s)))))
+
+;; Sweep byte values across word boundaries and perturb delimiter suffixes and header budgets. Every result is
+;; rendered through public accessors, so the output carries no record tag and needs no rewriting across layouts.
 (def- mime-case ((i i64)) -> str
   (let* ((value (bytes-byte (fxand i 255))) (limit (if (fx= (fxmod i 9) 0) (fx+ 20 (fxmod i 25)) 1024))
          (padding (sub "0123456789012345678901234567890123456789" 0 (fxmod (fxshr i 1) 31)))
@@ -128,9 +173,9 @@
          (text (cat "preamble" nl "--xy" nl "Not-A-Delimiter: " padding value padding nl
                  "Content-Type: text/plain; charset=utf-8" nl nl "payload" (str i) nl "--xy-no" nl "--xy" suffix))
          (opts (m/mimeopts-with-max-header-bytes (m/mime-default-opts) limit)))
-    (format-sexp (vec (m/multipart-parse-opts "multipart/mixed; boundary=xy" text opts)
-                   (m/media-type-parse (cat "text/X; foo=\"" value (str i) "\""))
-                   (m/rfc2047-decode (cat "=?utf-8?Q?caf=C3=A9_" (str i) "?=" value))))))
+    (cat (parts-result (m/multipart-parse-opts "multipart/mixed; boundary=xy" text opts)) " "
+         (media-result (m/media-type-parse (cat "text/X; foo=\"" value (str i) "\""))) " "
+         (text-result (m/rfc2047-decode (cat "=?utf-8?Q?caf=C3=A9_" (str i) "?=" value))))))
 
 ;; Check both time directions, calendar end, light and sparse masks, and RRULE BYSETPOS fallback.
 (def- cron-case ((i i64)) -> str

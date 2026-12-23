@@ -11,7 +11,7 @@
 (import acr_net :as net)
 (import str :as strx)
 (import sjson :as j)
-(import sse :as sse)
+(import http.sse :as sse)
 (import ml.sampling :as samp)
 (import ml.infer_openai :as oai)
 

@@ -1,15 +1,15 @@
 ;;; tests/stdlib/net/h2_ws_fastpath_test.aln -- Unit, differential, and edge regression tests for http2_frame fast paths
 ;;; Covers:
-;;;   1. http2_frame/h2-prefetch-span: exact 64-byte-stride parity vs independent +64 oracle (including <=192,
+;;;   1. http.http2_frame/h2-prefetch-span: exact 64-byte-stride parity vs independent +64 oracle (including <=192,
 ;;;      193, 256, 257 tail=97, 448, and 512 buffers), negative/inverted/61-bit-extreme clamping without overflow,
 ;;;      and multi-window (>60 KiB) differential parity with h2-frame-parse including frames straddling exact
 ;;;      24 KiB window boundaries, oversized frames, and truncated trailing frames.
-;;;   2. http2_frame/with-h2-frame-span & with-h2-frame-leaf: HEADERS plain, PADDED-only, PRIORITY-only, PADDED+PRIORITY
+;;;   2. http.http2_frame/with-h2-frame-span & with-h2-frame-leaf: HEADERS plain, PADDED-only, PRIORITY-only, PADDED+PRIORITY
 ;;;      (exact priority dependency aux = dep), short/excess-padding error codes, and leaf vs span parity.
 
-(import http2_frame :as fr)
-(import hpack :as hp)
-(import hpack_huff :as hf)
+(import http.http2_frame :as fr)
+(import http.hpack :as hp)
+(import http.hpack_huff :as hf)
 (import result :as r)
 (import websocket :as ws)
 (import net_test_helpers :as th)

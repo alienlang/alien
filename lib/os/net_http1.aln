@@ -58,7 +58,7 @@
     os-net-http1-build-hop-request)
 
   (import os.net_abi :as abi)
-  (import http1 :as http)
+  (import http.http1 :as http)
   (import os.net_http1_codec :as h1c)
   (import os.net_core_state :as cs)
   (import os.net_core :as core)

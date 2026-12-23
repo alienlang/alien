@@ -1,6 +1,6 @@
 ;;; tests/core/wire_checked_test.aln -- Pure conformance, malformed-wire rejection, and
 ;;; differential parity suite for lib/wasm_checked.aln and lib/hpack_checked.aln
-;;; against lib/wasm_bin.aln, lib/hpack.aln, and lib/http2_frame.aln
+;;; against lib/wasm_bin.aln, lib/http/hpack.aln, and lib/http/http2_frame.aln
 ;;; (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -9,8 +9,8 @@
 (import wasm_checked :as wc)
 (import hpack_checked :as hc)
 (import wasm_bin :as wb)
-(import hpack :as hp)
-(import http2_frame :as h2f)
+(import http.hpack :as hp)
+(import http.http2_frame :as h2f)
 
 ;; Compare `u8-vec[0..n)` byte-for-byte against Alien byte string `s`.
 (def- u8-eq-str-loop ((v u8-vec) (s str) (i i64) (n i64)) -> bool
@@ -349,7 +349,7 @@
          (fx= (wc/wasm-section-wire-size 14 0 nil) -1)
          (test-wasm-custom-and-trunc))))
 
-;; Verify one HPACK `(prefix-bits, n, v)` round-trip and exact byte parity against `lib/hpack.aln`.
+;; Verify one HPACK `(prefix-bits, n, v)` round-trip and exact byte parity against `lib/http/hpack.aln`.
 (def- check-hpack-int-one ((pb i64) (n i64) (v i64)) -> bool
   (let* ((sz (hc/hpack-int-size n v))
          (buf (hc/hpack-write-int (u8-vec-make 10 90) 1 pb n v))
@@ -435,7 +435,7 @@
          (not (hc/hpackdynstep-ok s-seen)) (fx= (hc/hpackdynstep-cur-size s-seen) 4096)
          (not (hc/hpackdynstep-ok s-big)) (fx= (hc/hpackdynstep-cur-size s-big) 4096))))
 
-;; Verify one valid 9-byte HTTP/2 frame header round-trips, clears R-bit, and matches `http2_frame/h2-frame-header`.
+;; Verify one valid 9-byte HTTP/2 frame header round-trips, clears R-bit, and matches `http.http2_frame/h2-frame-header`.
 (def- check-h2-hdr-one ((plen i64) (ftype i64) (flags i64) (sid i64) (mfs i64)) -> bool
   (let* ((buf (hc/h2-write-frame-hdr (u8-vec-make 12 77) 2 plen ftype flags sid mfs))
          (hdr (hc/h2-read-frame-hdr buf 2 12 mfs))
@@ -618,7 +618,7 @@
       (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 -1 0 0 1)) 6)
       (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 0 0 2147483648)) 6))))
 
-;; Verify HTTP/2 frame header, R-bit masking, padding, and differential parity with `lib/http2_frame.aln`.
+;; Verify HTTP/2 frame header, R-bit masking, padding, and differential parity with `lib/http/http2_frame.aln`.
 (def- test-h2-frames () -> bool
   (let* ((pay-pad-ok (u8-from-list (list 3 65 66 67 0 0 0)))
          (pay-pad-zero (u8-from-list (list 6 0 0 0 0 0 0)))

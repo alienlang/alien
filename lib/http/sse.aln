@@ -1,4 +1,4 @@
-;;; lib/sse.aln -- Pure WHATWG SSE parser & OpenAI streaming accumulator
+;;; lib/http/sse.aln -- Pure WHATWG SSE parser & OpenAI streaming accumulator
 ;;;
 ;;; 100% pure, --caps none --strict-types compatible, zero lib/str dependency.
 ;;; Provides incremental single-line SSE classification (parse-chunk-line),
@@ -15,7 +15,7 @@
 ;;;        "name" <str> "arguments" <str>
 ;;;        "function" (map "name" <str> "arguments" <str>))
 
-(module sse
+(module http.sse
   (export parse-chunk-line
           sse-state-init
           sse-state-retry

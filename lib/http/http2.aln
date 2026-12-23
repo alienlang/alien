@@ -1,6 +1,6 @@
-;;; lib/http2.aln -- Pure sans-I/O RFC 9113 HTTP/2 connection and stream state machine with gRPC framing
+;;; lib/http/http2.aln -- Pure sans-I/O RFC 9113 HTTP/2 connection and stream state machine with gRPC framing
 ;;; Usage:
-;;;   (import http2 :as h2)
+;;;   (import http.http2 :as h2)
 ;;;   (bind ((srv h2/H2Conn) (hello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
 ;;;     (bind ((srv2 h2/H2Conn) (events (list h2/H2Event)) (reply str)) (h2/h2-conn-feed srv wire-bytes)
 ;;;       ...))                                     ; write hello and reply to the socket yourself
@@ -23,7 +23,7 @@
 ;;; The h2-send-* functions validate outgoing fields, split frames to the peer's SETTINGS_MAX_FRAME_SIZE and respect
 ;;; send windows. gRPC length-prefixed messages and the frame codec are re-exported from http2_frame.
 
-(module http2
+(module http.http2
   (export H2Settings make-h2settings h2settings-p h2settings-header-table-size h2settings-enable-push
           h2settings-max-concurrent-streams h2settings-initial-window-size h2settings-max-frame-size
           h2settings-max-header-list-size h2settings-enable-connect-protocol h2settings-with-header-table-size
@@ -60,9 +60,9 @@
 
   (import result :as res)
   (import common_util :as _cu)
-  (import hpack :as hp)
-  (import http2_frame :as fr)
-  (import http2_fields :as fv)
+  (import http.hpack :as hp)
+  (import http.http2_frame :as fr)
+  (import http.http2_fields :as fv)
 
   ;; ---------------------------------------------------------------------------
   ;; Settings, limits and events

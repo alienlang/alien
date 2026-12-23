@@ -19,9 +19,9 @@
 ;;; WINDOW_UPDATE on a reserved (remote) stream was a stream error instead of a connection PROTOCOL_ERROR.
 
 (import result :as res)
-(import hpack :as hp)
-(import http2 :as h2)
-(import http2_frame :as fr)
+(import http.hpack :as hp)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
 (import net_test_helpers :as th)
 
 ;; Tally, frames and events

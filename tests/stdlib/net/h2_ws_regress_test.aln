@@ -10,11 +10,11 @@
 ;;; original modules are used, so the same file shows each reproducer failing there and passing here.
 
 (import result :as res)
-(import hpack :as hp)
-(import hpack_huff :as hf)
-(import http2 :as h2)
-(import http2_frame :as fr)
-(import http2_fields :as fv)
+(import http.hpack :as hp)
+(import http.hpack_huff :as hf)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
+(import http.http2_fields :as fv)
 (import websocket :as ws)
 (import net_test_helpers :as th)
 
@@ -1653,7 +1653,7 @@
     (make-path-fields (fx+ i 1) n (cons (hp/hpack-field ":path" (cat "/v1/item/path/chain/" (str i))) acc))))
 
 ;; Asserts every field in fs encodes on warm encoder e as the EXACT 1-byte indexed representation `128 + exp-idx`
-;; (with table-count unchanged), killing BOTH removed-lookup (0) AND wrong-index mutations on lib/hpack.aln:1864!
+;; (with table-count unchanged), killing BOTH removed-lookup (0) AND wrong-index mutations on lib/http/hpack.aln:1864!
 (def- check-all-indexed ((e hp/HpackEncoder) (cnt0 i64) (exp-idx i64) (fs (list hp/HpackField))) -> bool
   (if (null fs) t
     (bind ((e2 hp/HpackEncoder) (wire str)) (hp/hpack-encode e (list (car fs)))
