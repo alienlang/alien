@@ -36,9 +36,9 @@
 
   ;; ---- Internal character & list utilities ----
 
-  ;; Tests whether an ASCII byte is space or belongs to the HTAB through CR range.
+  ;; Tests whether an ASCII byte is space or belongs to the HTAB through CR range (1-compare fast reject for >32).
   (def- ws-byte-p ((b i64)) -> bool
-    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+    (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
 
   ;; Tests whether an ASCII byte code is a decimal digit '0'..'9'.
   (def- digit-byte-p ((b i64)) -> bool
@@ -553,6 +553,23 @@
            (fout (if carry 0 q2)))
       (cat (str iout) "." (pad-left (str fout) places "0"))))
 
+  ;; Fast zero-BigInt formatter for finite av < 1e13 at places in {1, 2} strictly away from any 0.5 tie.
+  (def- fmt-f64-fast ((av f64) (neg bool) (places i64)) -> (? str)
+    (if (or (not (f64< av 1.0e+13)) (and (not (fx= places 1)) (not (fx= places 2))))
+      nil
+      (let* ((scale (if (fx= places 1) 10 100))
+             (scaled (f64* av (f64 scale)))
+             (fl (f64->int scaled))
+             (frac (f64- scaled (f64 fl))))
+        (if (and (f64> frac 0.499998) (f64< frac 0.500002))
+          nil
+          (let* ((n1 (fx+ fl (if (f64> frac 0.5) 1 0)))
+                 (iout (fx/ n1 scale))
+                 (fout (fx- n1 (fx* iout scale)))
+                 (sign (if (and neg (fx> n1 0)) "-" ""))
+                 (fpad (if (and (fx= places 2) (fx< fout 10)) "0" "")))
+            (cat sign (number-to-string iout) "." fpad (number-to-string fout)))))))
+
   ;; Formats x with places decimals, never in exponent form: exact integers (fixnum or BigInt) keep every digit,
   ;; finite f64 values are rounded once from their exact binary value (half away from zero at exact ties, so
   ;; 1.25 -> "1.3" while 2.675, stored as 2.67499..., -> "2.67"); NaN/inf print as "nan"/"inf"/"-inf" and a
@@ -567,14 +584,17 @@
       (t
        (let* ((neg (f64< x 0.0))
               (av (if neg (f64- 0.0 x) x))
-              (ipart (f64-int-part av 1))
-              (fr (if (f64< av 4611686018427387904.0)
-                    (frac-bits (f64- av (f64 ipart)) 0 1)
-                    (cons 0 1)))
-              (body (fixed-digits ipart (car fr) (cdr fr) places)))
-         (if (and neg (not (equal body (cat "0." (repeat "0" places)))))
-           (cat "-" body)
-           body)))))
+              (fast (fmt-f64-fast av neg places)))
+         (if (not (null fast))
+           fast
+           (let* ((ipart (f64-int-part av 1))
+                  (fr (if (f64< av 4611686018427387904.0)
+                        (frac-bits (f64- av (f64 ipart)) 0 1)
+                        (cons 0 1)))
+                  (body (fixed-digits ipart (car fr) (cdr fr) places)))
+             (if (and neg (not (equal body (cat "0." (repeat "0" places)))))
+               (cat "-" body)
+               body)))))))
 
   ;; Formats an exact integer or f64 with exactly 1 decimal place (see fmt-f64-fixed: exact, no exponent form).
   (def fmt-f64-1 (x) -> str
@@ -718,29 +738,39 @@
   ;; merge sort serves every ordered element type with no runtime dispatch.
   (trait (Ord a) (cmp ((x a) (y a)) -> i64))
 
-  ;; Compares two strings bytewise from offset i, ordering a prefix ahead of every string extending it.
-  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
-    (cond
-      ((fx>= i na) (if (fx>= i nb) 0 -1))
-      ((fx>= i nb) 1)
-      (t
-       (let ((ba (byte a i))
-             (bb (byte b i)))
-         (cond
-           ((fx< ba bb) -1)
-           ((fx> ba bb) 1)
-           (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
+  ;; Bytewise tail comparator for <7 remaining bytes after str-cmp-swar.
+  (def- str-cmp-tail ((a str) (b str) (i i64) (mn i64) (na i64) (nb i64)) -> i64
+    (if (fx>= i mn)
+      (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0))
+      (let ((ba (byte a i)) (bb (byte b i)))
+        (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-tail a b (fx+ i 1) mn na nb))))))
+
+  ;; Tight 7-byte SWAR string comparison loop (7x fewer iterations on shared prefixes).
+  (def- str-cmp-swar ((a str) (b str) (i i64) (lim i64) (mn i64) (na i64) (nb i64)) -> i64
+    (if (fx> i lim)
+      (str-cmp-tail a b i mn na nb)
+      (let ((wa (bytes-u56-at a i)) (wb (bytes-u56-at b i)))
+        (if (fx= wa wb)
+          (str-cmp-swar a b (fx+ i 7) lim mn na nb)
+          (let ((sh (fxand (i64-ctz (fxxor wa wb)) -8)))
+            (if (fx< (fxand (fxshr wa sh) 255) (fxand (fxshr wb sh) 255)) -1 1))))))
+
+  ;; Compares two strings bytewise, ordering a prefix ahead of every string extending it.
+  (def- str-cmp-fast ((a str) (b str)) -> i64
+    (if (eq a b) 0
+      (let* ((na (len a)) (nb (len b)) (mn (if (fx< na nb) na nb)))
+        (if (fx>= mn 7) (str-cmp-swar a b 0 (fx- mn 7) mn na nb) (str-cmp-tail a b 0 mn na nb)))))
 
   ;; Ascending UTF-8 bytewise order over strings.
   (impl (Ord str)
-    (def cmp ((x str) (y str)) -> i64 (str-cmp-loop x y 0 (len x) (len y))))
+    (def cmp ((x str) (y str)) -> i64 (str-cmp-fast x y)))
 
   ;; Ascending numeric order over fixnums, the monomorphization `sort-ord` picks for a `(list i64)`.
   (impl (Ord i64)
     (def cmp ((x i64) (y i64)) -> i64
       (cond
-        ((< x y) -1)
-        ((> x y) 1)
+        ((fx< x y) -1)
+        ((fx> x y) 1)
         (t 0))))
 
   ;; Ascending exact order over every integer, fixnum or BigInt, so one engine sorts unbounded magnitudes.
@@ -818,19 +848,117 @@
   (def (sort-ord (a Ord)) ((xs (list a))) -> (list a)
     (merge-rounds xs 1 (length xs)))
 
+  ;; Copies strings from xs into a flat mutable (!vec str) for zero-cons cache-local stable mergesort.
+  (def- fill-str-vec ((xs StrList) (v (!vec str)) (i i64)) -> (!vec str)
+    (if (null xs) v (fill-str-vec (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+  ;; Builds a StrList directly from v[0..n) in reverse index order (zero reverse pass!).
+  (def- str-vec-to-list ((v (&vec str)) (i i64) (acc StrList)) -> StrList
+    (if (fx< i 0) acc (str-vec-to-list v (fx- i 1) (cons (vec-ref v i) acc))))
+
+  ;; Copies remaining tail src[i..end) into dst[k..].
+  (def- copy-str-vec ((src (&vec str)) (dst (!vec str)) (i i64) (end i64) (k i64)) -> (!vec str)
+    (if (fx>= i end) dst (copy-str-vec src (vec-set dst k (vec-ref src i)) (fx+ i 1) end (fx+ k 1))))
+
+  ;; Stably merges adjacent sorted slices src[lo..mid) and src[mid..hi) into dst[lo..hi).
+  (def- merge-str-vec ((src (&vec str)) (dst (!vec str)) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> (!vec str)
+    (cond
+      ((fx>= i mid) (copy-str-vec src dst j hi k))
+      ((fx>= j hi) (copy-str-vec src dst i mid k))
+      ((fx<= (str-cmp-fast (vec-ref src i) (vec-ref src j)) 0)
+       (merge-str-vec src (vec-set dst k (vec-ref src i)) (fx+ i 1) mid j hi (fx+ k 1)))
+      (t (merge-str-vec src (vec-set dst k (vec-ref src j)) i mid (fx+ j 1) hi (fx+ k 1)))))
+
+  ;; Runs one bottom-up merge pass of width w from src into dst over [0..n).
+  (def- merge-str-pass ((src (&vec str)) (dst (!vec str)) (lo i64) (w i64) (n i64)) -> (!vec str)
+    (if (fx>= lo n)
+      dst
+      (let* ((mid (fx+ lo w))
+             (hi0 (fx+ mid w))
+             (hi (if (fx< hi0 n) hi0 n)))
+        (if (fx>= mid n)
+          (copy-str-vec src dst lo n lo)
+          (merge-str-pass src (merge-str-vec src dst lo mid mid hi lo) hi w n)))))
+
+  ;; Ping-pongs bottom-up merge passes between two flat (!vec str) buffers (zero cons cells during sorting!).
+  (def- merge-str-rounds ((src (!vec str)) (dst (!vec str)) (w i64) (n i64)) -> StrList
+    (if (fx>= w n)
+      (str-vec-to-list src (fx- n 1) nil)
+      (let (((next (!vec str)) (merge-str-pass src dst 0 w n)))
+        (merge-str-rounds next src (fxshl w 1) n))))
+
   ;; Stably sorts a list of strings in ascending bytewise order in O(n log n) time and O(1) stack.
   (def sort-strings ((xs StrList)) -> StrList
-    (sort-ord xs))
+    (let ((n (length xs)))
+      (if (fx<= n 1) xs
+        (let (((a (!vec str)) (fill-str-vec xs (vec-make n "") 0)))
+          (merge-str-rounds a (vec-make n "") 1 n)))))
+
+  ;; Orders v[lo], v[mid], v[hi1] in place so v[mid] holds their median (shared by introselect-i64 & introsort-i64-loop).
+  (def- med3-i64 ((v !i64-vec) (lo i64) (mid i64) (hi1 i64)) -> !i64-vec
+    (let* ((a (i64-vec-ref v lo)) (b (i64-vec-ref v mid)) (c (i64-vec-ref v hi1))
+           ((v1 !i64-vec) (if (fx> a b) (i64-vec-set (i64-vec-set v lo b) mid a) v))
+           (a1 (if (fx> a b) b a)) (b1 (if (fx> a b) a b))
+           ((v2 !i64-vec) (if (fx> b1 c) (i64-vec-set (i64-vec-set v1 mid c) hi1 b1) v1))
+           (b2 (if (fx> b1 c) c b1)))
+      (if (fx> a1 b2) (i64-vec-set (i64-vec-set v2 lo b2) mid a1) v2)))
+
+  ;; Pushes two Introsort sub-ranges (a0..a1) then (b0..b1) with depth limit nl onto stack st at sp.
+  (def- push-ranges-i64 ((st !i64-vec) (sp i64) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (nl i64)) -> !i64-vec
+    (let (((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set st sp a0) (fx+ sp 1) a1) (fx+ sp 2) nl)))
+      (i64-vec-set (i64-vec-set (i64-vec-set s1 (fx+ sp 3) b0) (fx+ sp 4) b1) (fx+ sp 5) nl)))
+
+  ;; Strictly self-tail-recursive explicit-stack Hoare Introsort over fixnum !i64-vec (l < 0 => pop next range from st).
+  (def- introsort-i64-loop ((v !i64-vec) (st !i64-vec) (sp i64) (lo i64) (hi i64) (lim i64) (l i64) (r i64) (piv i64)) -> !i64-vec
+    (if (fx< l 0)
+      (if (fx<= sp 0)
+        v
+        (let* ((sp0 (fx- sp 3)) (nlo (i64-vec-ref st sp0)) (nhi (i64-vec-ref st (fx+ sp0 1)))
+               (nlim (i64-vec-ref st (fx+ sp0 2))) (m (fx- nhi nlo)))
+          (cond
+            ((fx<= m 1) (introsort-i64-loop v st sp0 0 0 0 -1 0 0))
+            ((fx<= m 16) (introsort-i64-loop (ins-sort-i64 v nlo (fx+ nlo 1) nhi) st sp0 0 0 0 -1 0 0))
+            ((fx<= nlim 0) (introsort-i64-loop (heapsort-i64 v nlo m) st sp0 0 0 0 -1 0 0))
+            (t
+             (let* ((mid (fx+ nlo (fxshr m 1))) (hi1 (fx- nhi 1))
+                    ((v3 !i64-vec) (med3-i64 v nlo mid hi1))
+                    (npiv (i64-vec-ref v3 mid)))
+               (introsort-i64-loop v3 st sp0 nlo nhi nlim nlo hi1 npiv))))))
+      (let* ((l1 (hoare-scan-l-i64 v l piv)) (r1 (hoare-scan-r-i64 v r piv)))
+        (if (fx>= l1 r1)
+          (let* ((p (fx+ r1 1)) (nl (fx- lim 1))
+                 ((s2 !i64-vec) (if (fx>= (fx- p lo) (fx- hi p))
+                                  (push-ranges-i64 st sp lo p p hi nl)
+                                  (push-ranges-i64 st sp p hi lo p nl))))
+            (introsort-i64-loop v s2 (fx+ sp 6) 0 0 0 -1 0 0))
+          (let ((vl (i64-vec-ref v l1)) (vr (i64-vec-ref v r1)))
+            (if (fx= vl vr)
+              (introsort-i64-loop v st sp lo hi lim (fx+ l1 1) (fx- r1 1) piv)
+              (introsort-i64-loop (i64-vec-set (i64-vec-set v l1 vr) r1 vl)
+                                  st sp lo hi lim (fx+ l1 1) (fx- r1 1) piv)))))))
+
+  ;; Builds a (list i64) from sorted i64-vec v[0..n) in reverse order (zero reverse pass!).
+  (def- i64-vec-to-list ((v &i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (i64-vec-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; Sorts an n-element fixnum !i64-vec in place via O(n log n) Introsort and materializes a sorted (list i64).
+  (def- sort-i64-vec ((v !i64-vec) (n i64)) -> (list i64)
+    (let* (((st !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 192 0) 0 0) 1 n) 2 (fxshl (ilog2-i64 n 0) 1)))
+           (sv (introsort-i64-loop v st 3 0 0 0 -1 0 0)))
+      (i64-vec-to-list sv (fx- n 1) nil)))
 
   ;; Stably sorts a list of exact integers (fixnums or BigInts) in ascending order in O(n log n) time and O(1) stack.
   (def sort-ints ((xs IntList)) -> IntList
-    (sort-ord xs))
+    (let ((n (count-fixnums xs 0)))
+      (cond
+        ((fx< n 0) (sort-ord xs))
+        ((fx<= n 1) xs)
+        (t (sort-i64-vec (fill-i64-vec xs (i64-vec-make n 0) 0) n)))))
 
-  ;; Fixnum-preserving entry to the same engine, returning `(list i64)` where `sort-ints` would widen to
-  ;; `(list int)`. Separately compiled units must call this instead of `sort-ord`, which monomorphizes
-  ;; per type and so leaves no linkable symbol in a standalone `str` unit.
+  ;; Fixnum-preserving entry returning `(list i64)` via unboxed O(n log n) Introsort.
   (def sort-i64s ((xs (list i64))) -> (list i64)
-    (sort-ord xs))
+    (let ((n (length xs)))
+      (if (fx<= n 1) xs (sort-i64-vec (fill-i64-vec xs (i64-vec-make n 0) 0) n))))
 
   ;; Stably sorts a list of f64 values in ascending order (placing NaNs last) in O(n log n) time and O(1) stack.
   (def sort-f64s ((xs F64List)) -> F64List
@@ -977,18 +1105,9 @@
           ((fx<= m 7) (ins-sort-i64 v lo (fx+ lo 1) hi))
           ((fx<= limit 0) (heapsort-i64 v lo m))
           (t
-           (let* ((mid (fx+ lo (fxshr m 1)))
-                  (hi1 (fx- hi 1))
-                  (a (i64-vec-ref v lo))
-                  (b (i64-vec-ref v mid))
-                  (c (i64-vec-ref v hi1))
-                  ((v1 !i64-vec) (if (fx> a b) (i64-vec-set (i64-vec-set v lo b) mid a) v))
-                  (a1 (if (fx> a b) b a))
-                  (b1 (if (fx> a b) a b))
-                  ((v2 !i64-vec) (if (fx> b1 c) (i64-vec-set (i64-vec-set v1 mid c) hi1 b1) v1))
-                  (b2 (if (fx> b1 c) c b1))
-                  ((v3 !i64-vec) (if (fx> a1 b2) (i64-vec-set (i64-vec-set v2 lo b2) mid a1) v2))
-                  (piv (if (fx> a1 b2) a1 b2)))
+           (let* ((mid (fx+ lo (fxshr m 1))) (hi1 (fx- hi 1))
+                  ((v3 !i64-vec) (med3-i64 v lo mid hi1))
+                  (piv (i64-vec-ref v3 mid)))
              (introselect-i64 v3 lo hi k limit lo hi1 piv)))))
       (let* ((l1 (hoare-scan-l-i64 v l pivot))
              (r1 (hoare-scan-r-i64 v r pivot)))
@@ -1251,19 +1370,23 @@
 
   ;; ---- Hex encoding & decoding ----
 
-  ;; Byte code of the lowercase ASCII hex digit for a 4-bit nibble (0..15).
-  (def- hex-nibble-code ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+  ;; Lowercase hex alphabet table for branchless nibble lookup.
+  (def- hex-digits () -> str "0123456789abcdef")
 
-  ;; Writes the 2-character lowercase hex pair of every byte in s[i..n) into out, sized exactly by the caller
-  ;; (two one-byte strings and list cells per input byte held 776 MB live for 8 MB).
+  ;; Writes 2x-unrolled lowercase hex pairs for s[i..n) into pre-sized out via branchless LUT.
   (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str out)
-      (let ((b (byte s i)))
-        (bytes-to-hex-loop s (fx+ i 1) n
-                           (strbuf-push-byte! (strbuf-push-byte! out (hex-nibble-code (fxand (fxshr b 4) 15)))
-                                              (hex-nibble-code (fxand b 15)))))))
+    (let ((hd (hex-digits)))
+      (cond
+        ((fx<= (fx+ i 2) n)
+         (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1)))
+                ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! out (byte hd (fxshr b0 4))) (byte hd (fxand b0 15))))
+                ((o2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! o1 (byte hd (fxshr b1 4))) (byte hd (fxand b1 15)))))
+           (bytes-to-hex-loop s (fx+ i 2) n o2)))
+        ((fx>= i n) (strbuf-to-str out))
+        (t
+         (let ((b (byte s i)))
+           (bytes-to-hex-loop s (fx+ i 1) n
+                              (strbuf-push-byte! (strbuf-push-byte! out (byte hd (fxshr b 4))) (byte hd (fxand b 15)))))))))
 
   ;; Encodes an arbitrary byte string (such as a sha256 digest) as lowercase hexadecimal.
   (def bytes-to-hex ((s str)) -> str
