@@ -1687,11 +1687,45 @@
        (step-match-arm sc rem env locals in-tail (cons (make-mirmatcharm cnm tidx cid bvs m) acc) rest))))
 
   ;; Direct self-tail-recursive lowering driver (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Inlines leaf SSym/SInt evaluation and hot LfList argument advancement to skip LsRet/LsEval heap ADTs.
   (def- lower-loop ((step LowStep) (env FeEnv)) -> ExprRes
     (match step
       ((LsErr c m) (ExErr c m))
-      ((LsRet m stk) (if (null stk) (ExOk m) (lower-loop (lower-apply (car stk) m (cdr stk) env) env)))
-      ((LsEval e locals in-tail stk) (lower-loop (lower-eval e env locals in-tail stk) env))))
+      ((LsRet m stk)
+       (if (null stk) (ExOk m)
+         (let ((fr (car stk)) (rest (cdr stk)))
+           (match fr
+             ((LfList kind hd rem acc locals in-tail)
+              (let ((acc1 (cons m acc)))
+                (if (null rem) (lower-loop (finish-list kind hd (reverse acc1) env locals in-tail rest) env)
+                  (lower-loop (LsEval (car rem) locals nil (cons (LfList kind hd (cdr rem) acc1 locals in-tail) rest)) env))))
+             (_ (lower-loop (lower-apply fr m rest env) env))))))
+      ((LsEval e locals in-tail stk)
+       (match e
+         ((sx/SSym nm)
+          (cond
+            ((sx/effect-tag? nm) (ExErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " nm)))
+            ((sx/str-in-list? nm locals)
+             (if (null stk) (ExOk (MEVar nm))
+               (match (car stk)
+                 ((LfList kind hd rem acc l2 it2)
+                  (let ((acc1 (cons (MEVar nm) acc)))
+                    (if (null rem) (lower-loop (finish-list kind hd (reverse acc1) env l2 it2 (cdr stk)) env)
+                      (lower-loop (LsEval (car rem) l2 nil (cons (LfList kind hd (cdr rem) acc1 l2 it2) (cdr stk))) env))))
+                 (fr (lower-loop (lower-apply fr (MEVar nm) (cdr stk) env) env)))))
+            (t (ExErr (p/AM-ERR-INVALID) (cat "unbound variable: " nm)))))
+         ((sx/SInt v)
+          (if (not (p/am-i-mob-in-range v))
+            (ExErr (p/AM-ERR-OVERFLOW) "integer literal outside I_MOB")
+            (let ((me (MEInt v)))
+              (if (null stk) (ExOk me)
+                (match (car stk)
+                  ((LfList kind hd rem acc l2 it2)
+                   (let ((acc1 (cons me acc)))
+                     (if (null rem) (lower-loop (finish-list kind hd (reverse acc1) env l2 it2 (cdr stk)) env)
+                       (lower-loop (LsEval (car rem) l2 nil (cons (LfList kind hd (cdr rem) acc1 l2 it2) (cdr stk))) env))))
+                  (fr (lower-loop (lower-apply fr me (cdr stk) env) env)))))))
+         (_ (lower-loop (lower-eval e env locals in-tail stk) env))))))
 
   ;; Validate and lower a single SExpr into MirExpr under Touch Pure Profile (O(1) stack).
   (def- lower-expr ((e sx/SExpr) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
