@@ -96,52 +96,47 @@
 ;; 2. Records
 ;; ---------------------------------------------------------------------------------------------------------------
 
-;; Offset of the global text symbol named nm, or -1.
-(def- xa-be-leaf-gm-goff (globals nm) (xa-be-leaf-md-off globals nm))
+;; Tier of export c-sym from fast-body map `bmap`: 0 if absent, 2 if bailout, else 1.
+(def- xa-be-leaf-gm-tier-m (bmap c-sym isa)
+  (cond ((not (has bmap c-sym)) 0)
+        ((xa-be-leaf-md-has-lbl-p (get bmap c-sym) isa (xa-be-leaf-bail-lbl c-sym)) 2) (t 1)))
 
-;; Tier of export c-sym from the final code: 0 when no `xa_lf_fast_<c-sym>` body exists, 2 when its body binds the
-;; bailout label, else 1.
-(def- xa-be-leaf-gm-tier (bodies c-sym isa)
-  (let ((b (xa-air-opt-bw-head-group bodies c-sym)))
-    (cond ((null b) 0) ((xa-be-leaf-md-has-lbl-p (cdr b) isa (xa-be-leaf-bail-lbl c-sym)) 2) (t 1))))
-
-;; One record `#(name tier c-off c-len fast-off fast-len slow-off slow-len)` for export c-sym, or nil when an extent
-;; cannot be derived exactly (the gate then reports the missing record).
-(def- xa-be-leaf-gm-record (c-sym tier defs globals text isa)
-  (let* ((tsz (string-length text))
-         (c-off (xa-be-leaf-gm-goff globals c-sym))
-         (f-off (if (fx> tier 0) (xa-be-leaf-md-off defs (xa-be-leaf-fast-lbl c-sym)) 0))
-         (s-off (if (fx> tier 0) (xa-be-leaf-md-off defs (xa-be-leaf-slow-lbl c-sym)) 0)))
+;; Build `#(name tier c-off c-len f-off f-len s-off s-len)` via O(1) maps + O(log S) next.
+(def- xa-be-leaf-gm-record-idx (c-sym tier dmap gmap nvec text isa)
+  (let* ((tsz (string-length text)) (nvlen (vec-len nvec))
+         (c-off (xa-be-leaf-md-off-get gmap c-sym))
+         (f-off (if (fx> tier 0) (xa-be-leaf-md-off-get dmap (xa-be-leaf-fast-lbl c-sym)) 0))
+         (s-off (if (fx> tier 0) (xa-be-leaf-md-off-get dmap (xa-be-leaf-slow-lbl c-sym)) 0)))
     (cond
       ((fx< c-off 0) nil)
       ((fx= tier 0)
-       (let ((ce (xa-be-leaf-gm-end text isa c-off (xa-be-leaf-md-next defs c-off tsz))))
+       (let ((ce (xa-be-leaf-gm-end text isa c-off
+                   (xa-be-leaf-md-next-bs nvec 0 nvlen c-off tsz))))
          (if (fx<= ce c-off) nil (vec c-sym 0 c-off (fx- ce c-off) 0 0 0 0))))
       ((or (fx<= f-off c-off) (fx<= s-off f-off)) nil)
       (t
        (let ((ce (xa-be-leaf-gm-end text isa c-off f-off))
              (fe (xa-be-leaf-gm-end text isa f-off s-off))
-             (se (xa-be-leaf-gm-end text isa s-off (xa-be-leaf-md-next defs s-off tsz))))
-         (if (or (fx<= ce c-off) (fx<= fe f-off) (fx<= se s-off) (not (fx= (xa-be-leaf-md-next defs c-off tsz) f-off))
-                 (not (fx= (xa-be-leaf-md-next defs f-off tsz) s-off)))
+             (se (xa-be-leaf-gm-end text isa s-off
+                   (xa-be-leaf-md-next-bs nvec 0 nvlen s-off tsz))))
+         (if (or (fx<= ce c-off) (fx<= fe f-off) (fx<= se s-off)
+                 (not (fx= (xa-be-leaf-md-next-bs nvec 0 nvlen c-off tsz) f-off))
+                 (not (fx= (xa-be-leaf-md-next-bs nvec 0 nvlen f-off tsz) s-off)))
            nil
            (vec c-sym tier c-off (fx- ce c-off) f-off (fx- fe f-off) s-off (fx- se s-off))))))))
 
-;; Records of every export of exps (nil records dropped), sorted by c_off.
-(def- xa-be-leaf-gm-records (exps bodies defs globals text isa acc)
+;; Records of every export of exps (nil dropped), stably sorted by `c_off` (O(E) if ordered).
+(def- xa-be-leaf-gm-records (exps bmap dmap gmap nvec text isa prev ord-p acc)
   (if (null exps)
-    (xa-be-leaf-gm-sort acc)
-    (let* ((c (car exps)) (r (xa-be-leaf-gm-record c (xa-be-leaf-gm-tier bodies c isa) defs globals text isa)))
-      (xa-be-leaf-gm-records (cdr exps) bodies defs globals text isa (if (null r) acc (cons r acc))))))
-
-;; Insertion sort of records by c_off.
-(def- xa-be-leaf-gm-sort (rs) (xa-be-leaf-gm-sort-loop rs nil))
-(def- xa-be-leaf-gm-sort-loop (rs acc) (if (null rs) acc (xa-be-leaf-gm-sort-loop (cdr rs) (xa-be-leaf-gm-ins (car rs) acc nil))))
-(def- xa-be-leaf-gm-ins (r xs pre)
-  (cond
-    ((null xs) (xa-rev-prepend pre (list r)))
-    ((fx<= (vec-ref r 2) (vec-ref (car xs) 2)) (xa-rev-prepend pre (cons r xs)))
-    (t (xa-be-leaf-gm-ins r (cdr xs) (cons (car xs) pre)))))
+    (let ((rs (reverse acc))) (if ord-p rs (xa-be-leaf-gm-msort-runs rs)))
+    (let* ((c (car exps))
+           (r (xa-be-leaf-gm-record-idx c (xa-be-leaf-gm-tier-m bmap c isa)
+                dmap gmap nvec text isa)))
+      (if (null r)
+        (xa-be-leaf-gm-records (cdr exps) bmap dmap gmap nvec text isa prev ord-p acc)
+        (let ((co (vec-ref r 2)))
+          (xa-be-leaf-gm-records (cdr exps) bmap dmap gmap nvec text isa co
+            (and ord-p (fx>= co prev)) (cons r acc)))))))
 
 ;; Export C symbols of a lifecycle-carrying global list gdefs (the `--lib` lifecycle names of lib-pfx removed).
 (def xa-be-leaf-gm-exports (gdefs lib-p lib-pfx)
@@ -178,15 +173,11 @@
 ;; 4. Bundle attachment
 ;; ---------------------------------------------------------------------------------------------------------------
 
-;; Gate payload of a final bundle: one record per export of exps, or nil when exps is empty (non-`--lib` objects and
-;; libraries without `export-c` stay byte-identical).
-(def xa-be-leaf-gm-payload (bundle code isa exps)
-  (if (null exps)
-    nil
-    (let* ((locals (xa-obj-b-locals bundle)) (globals (xa-obj-b-globals bundle))
-           (text (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
-           (bodies (xa-be-leaf-md-bodies code isa nil)))
-      (xa-be-leaf-gm-encode (xa-be-leaf-gm-records exps bodies (xa-append-fast locals globals) globals text isa nil)))))
+;; Gate payload using pre-indexed maps `dmap`/`gmap`, sorted `nvec`, `bodies`, `text`.
+(def xa-be-leaf-gm-payload-idx (exps bodies dmap gmap nvec text isa)
+  (if (null exps) nil
+    (xa-be-leaf-gm-encode (xa-be-leaf-gm-records exps (xa-be-leaf-gm-bmap bodies (map))
+                            dmap gmap nvec text isa -1 t nil))))
 
 ;; The per-PC unwind descriptor bytes of a bundle (field 17, consumed only by the `-g` post-passes), or nil.
 (def xa-obj-b-leaf-unw (b)
@@ -1033,9 +1024,11 @@
         (cons (xa-be-leaf-crc32c-walk bm eblk (xa-be-leaf-zc-pidx (xa-air-blk-params eblk) 0 (map)) (map) (map) (map) 32)
           (if (mapp bm) bm nil))))))
 
-;; Eligibility-gated per-function trampoline cache stored under `'xa-leaf-tramp-cache` on `idx`.
-;; Skips Win64 and signature-ineligible exports with zero instruction scans, and populates only the eligible cache(s).
+;; Warm `'xa-leaf-sp-cache` for signature-eligible exports (including Win64; zero scans on
+;; ineligible signatures), then warm `'xa-leaf-tramp-cache` on non-Win64 eligible exports.
 (def xa-be-leaf-idx-cache-tramp (idx flbl d td)
+  (xa-be-leaf-idx-cache-tramp-inner (xa-be-leaf-idx-cache-splice idx flbl d) flbl d td))
+(def- xa-be-leaf-idx-cache-tramp-inner (idx flbl d td)
   (if (or (null idx) (and (not (null td)) (xa-tgt-win64-abi-p td)))
     idx
     (let ((hit (get idx flbl)))

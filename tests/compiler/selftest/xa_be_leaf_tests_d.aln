@@ -1623,6 +1623,9 @@
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
+                    (xa-append-fast (xa-be-leaf-stc-sp-bigo-cases)
+                    (xa-append-fast (xa-be-leaf-stc-md-bigo-cases)
+                    (xa-append-fast (xa-be-leaf-std-sp-seal-cases)
                     (xa-append-fast (xa-be-leaf-stc-xmm-cases)
                       (xa-append-fast (xa-be-leaf-stc-meta-cases)
                         (xa-append-fast (xa-be-leaf-stc-replay-cases)
@@ -1649,7 +1652,7 @@
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
                                                                       (xa-append-fast (xa-be-leaf-stc-pre-bail-vec-cases) (xa-append-fast (xa-be-leaf-stc-splice-hardening-cases) (xa-append-fast (xa-be-leaf-stc-splice-guard-cases) (xa-append-fast (xa-be-leaf-stc-vec-hardening-cases) (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-retry-cases) (xa-append-fast (xa-be-leaf-stc-w4g-tier-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-append-fast (xa-be-leaf-stc-w4j-rot-cases) (xa-append-fast (xa-be-leaf-stc-w4j-r16-cases) (xa-append-fast (xa-be-leaf-stc-w4j-fwd-cases) (xa-append-fast (xa-be-leaf-stc-vec4-cases) (xa-append-fast (xa-be-leaf-stc-vec4-extra-cases) (xa-append-fast (xa-be-leaf-stc-jchain-cases) (xa-append-fast (xa-be-leaf-stc-r11i-shr-cases) (xa-append-fast (xa-be-leaf-stc-r11i-bounds-cases) (xa-be-leaf-stc-r11i-extra-cases))))))))))))))))))))))))))))))))))))))))))))))
-                    0))))
+                    ))) 0))))
 
 ;; Wave G2-6 selftests: 1-hop structural Z + R10s/R16 shift-free pkt-parse, raw-i32-u/raw-u32-u/raw-i64-61 carriers &
 ;; R12 unsigned-imm compare descaling, v.shufb/v.unpcklq AIR verification, and 8-wide AVX2 i32 loop vectorizer positives
@@ -3093,3 +3096,612 @@
                   (xa-obj-add-fn-attr-fns (xa-air-mod-funcs (xa-air-nf-st-mod input)) "noguard" nil) '("privileged")))) nil)
         (xa-obj-write-file (cadr args) (xa-air-print-mod m)) 0)
       (error "expected a narrowed f32 argument and result"))))
+
+;; Build synthetic leaf index `idx` mapping each function name to `(cons air-fn nil)`.
+(def- xa-be-leaf-std-mk-idx (fs m)
+  (if (null fs) m
+    (xa-be-leaf-std-mk-idx (cdr fs)
+      (put m (str (xa-air-fn-name (car fs))) (cons (car fs) nil)))))
+
+;; Clone AIR function `fn` replacing its header fields while keeping blocks verbatim.
+(def xa-be-leaf-std-hdr-mod (fn name params rets effs caps attrs)
+  (xa-air-mk-fn name params rets effs caps (xa-air-fn-blocks fn)
+    (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) attrs))
+
+;; Compact AIR-L function parser helpers for seal selftests.
+(def xa-be-leaf-std-fm (s)
+  (let ((pr (xa-air-parse-str (cat "(air-module m " s ")"))))
+    (if (xa-air-err-p pr)
+      (error (cat "xa-be-leaf-std-fm: AIR parse failed: " (str (cdr pr))))
+      (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr pr)) (map)))))
+(def xa-be-leaf-std-w (body)
+  (xa-be-leaf-st-fn (cat "(air-module m (func w ((x val)) -> (val) " body "))") "w"))
+(def xa-be-leaf-std-wt (body)
+  (xa-be-leaf-st-fn
+    (cat "(air-module m (func w ((x val)) -> (val) (attrs (effects trap noreturn)) "
+         body "))") "w"))
+
+;; Build a call-free `n`-block AIR-L chain `b0 -> ... -> b<n-1>` returning `(val)`.
+(def- xa-be-leaf-std-nblks-loop (i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((bn (cat "b" (str i)))
+           (ps (if (fx= i 0) (list (list "x" "val" nil)) nil))
+           (tm (if (fx= i (fx- n 1))
+                 (xa-air-mk-term "ret" (list '(var "x")) nil nil)
+                 (xa-air-mkt1 "jump" (list 'blk-ref (cat "b" (str (fx+ i 1))) nil) nil nil))))
+      (xa-be-leaf-std-nblks-loop (fx+ i 1) n
+        (cons (xa-air-mk-blk i bn ps (vec) tm nil) acc)))))
+(def xa-be-leaf-std-nblks-fn (nm n)
+  (let* ((bv (xa-air-list-to-vec (xa-be-leaf-std-nblks-loop 0 n nil)))
+         (f0 (xa-air-mk-fn nm (list (list "x" "val" nil)) (list "val")
+               0 0 bv nil nil nil nil)))
+    (xa-air-opt-rebuild-fn f0 bv)))
+
+;; Build a 1-block call-free AIR-L function with exactly `n` (`>= 2`) instructions.
+(def- xa-be-leaf-std-ninsts-loop (i n acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx= i 0)
+     (xa-be-leaf-std-ninsts-loop 1 n
+       (cons (xa-air-mk-inst (list (list "v0" "i64")) "l.val.bits"
+               (list '(var "x")) nil nil nil) acc)))
+    ((fx= i (fx- n 1))
+     (xa-be-leaf-std-ninsts-loop n n
+       (cons (xa-air-mk-inst (list (list "r" "val")) "l.fix.word"
+               (list (list 'var (cat "v" (str (fx- i 1))))) nil nil nil) acc)))
+    (t
+     (xa-be-leaf-std-ninsts-loop (fx+ i 1) n
+       (cons (xa-air-mk-inst (list (list (cat "v" (str i)) "i64")) "l.add"
+               (list (list 'var (cat "v" (str (fx- i 1)))) (list 'imm-i 1)) nil nil nil)
+             acc)))))
+(def xa-be-leaf-std-ninsts-fn (nm n)
+  (let* ((iv (xa-air-list-to-vec (xa-be-leaf-std-ninsts-loop 0 n nil)))
+         (b0 (xa-air-mk-blk 0 "e" (list (list "x" "val" nil)) iv
+               (xa-air-mk-term "ret" (list '(var "r")) nil nil) nil))
+         (bv (vec b0))
+         (f0 (xa-air-mk-fn nm (list (list "x" "val" nil)) (list "val")
+               0 0 bv nil nil nil nil)))
+    (xa-air-opt-rebuild-fn f0 bv)))
+
+;; Build a shrinking helper with `tot-blks` (>= 4) raw blocks: direct ret on zero, else cold
+;; call to oversized `ovnm` followed by a `(tot-blks - 3)`-block dead suffix (shrinks to 4).
+(def- xa-be-leaf-std-sfx-blks (i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((bn (cat "s" (str i)))
+           (tm (if (fx= i (fx- n 1))
+                 (xa-air-mk-term "ret" (list '(var "y")) nil nil)
+                 (xa-air-mkt1 "jump" (list 'blk-ref (cat "s" (str (fx+ i 1))) nil) nil nil))))
+      (xa-be-leaf-std-sfx-blks (fx+ i 1) n
+        (cons (xa-air-mk-blk (fx+ i 3) bn nil (vec) tm nil) acc)))))
+(def- xa-be-leaf-std-shrink-blks-fn (nm ovnm tot-blks)
+  (let* ((e (xa-air-mk-blk 0 "e" (list (list "x" "val" nil))
+              (vec (xa-air-mk-inst (list (list "w" "i64")) "l.val.bits"
+                     (list '(var "x")) nil nil nil)
+                   (xa-air-mk-inst (list (list "c" "b1")) "l.eq"
+                     (list '(var "w") '(imm-i 0)) nil nil nil))
+              (xa-air-mk-term "br"
+                (list '(var "c") '(blk-ref "ok" nil) '(blk-ref "cld" nil)) nil nil) nil))
+         (ok (xa-air-mk-blk 1 "ok" nil (vec)
+               (xa-air-mk-term "ret" (list '(var "x")) nil nil) nil))
+         (cld (xa-air-mk-blk 2 "cld" nil
+                (vec (xa-air-mk-inst (list (list "y" "val")) "call"
+                       (list (list 'imm-sym ovnm) '(var "x")) nil nil nil))
+                (xa-air-mkt1 "jump" '(blk-ref "s0" nil) nil nil) (list "cold")))
+         (bv (xa-air-list-to-vec
+               (cons e (cons ok (cons cld
+                         (xa-be-leaf-std-sfx-blks 0 (fx- tot-blks 3) nil))))))
+         (f0 (xa-air-mk-fn nm (list (list "x" "val" nil)) (list "val")
+               288 0 bv nil nil nil nil)))
+    (xa-air-opt-rebuild-fn f0 bv)))
+
+;; Build a shrinking helper with `tot-insts` (>= 6) raw insts across 3 blocks: direct ret on
+;; zero, else cold call to `ovnm` followed by `(tot-insts - 3)` dependent adds (shrinks to 4b).
+(def- xa-be-leaf-std-shrink-insts-fn (nm ovnm tot-insts)
+  (let* ((e (xa-air-mk-blk 0 "e" (list (list "x" "val" nil))
+              (vec (xa-air-mk-inst (list (list "w" "i64")) "l.val.bits"
+                     (list '(var "x")) nil nil nil)
+                   (xa-air-mk-inst (list (list "c" "b1")) "l.eq"
+                     (list '(var "w") '(imm-i 0)) nil nil nil))
+              (xa-air-mk-term "br"
+                (list '(var "c") '(blk-ref "ok" nil) '(blk-ref "cld" nil)) nil nil) nil))
+         (ok (xa-air-mk-blk 1 "ok" nil (vec)
+               (xa-air-mk-term "ret" (list '(var "x")) nil nil) nil))
+         (ci (xa-air-mk-inst (list (list "y" "val")) "call"
+               (list (list 'imm-sym ovnm) '(var "x")) nil nil nil))
+         (tail-is (xa-be-leaf-std-ninsts-loop 0 (fx- tot-insts 3) nil))
+         (cld (xa-air-mk-blk 2 "cld" nil (xa-air-list-to-vec (cons ci tail-is))
+                (xa-air-mk-term "ret" (list '(var "r")) nil nil) (list "cold")))
+         (bv (vec e ok cld))
+         (f0 (xa-air-mk-fn nm (list (list "x" "val" nil)) (list "val")
+               288 0 bv nil nil nil nil)))
+    (xa-air-opt-rebuild-fn f0 bv)))
+
+;; Find block named `bn` in AIR function `fn`, or nil.
+(def- xa-be-leaf-std-blk-at (bs i nb bn)
+  (cond
+    ((fx>= i nb) nil)
+    ((equal (xa-air-blk-name (xa-air-v-blk-at bs i)) bn) (xa-air-v-blk-at bs i))
+    (t (xa-be-leaf-std-blk-at bs (fx+ i 1) nb bn))))
+(def- xa-be-leaf-std-blk (fn bn)
+  (let ((bs (xa-air-fn-blocks fn))) (xa-be-leaf-std-blk-at bs 0 (xa-air-v-nblks bs) bn)))
+
+;; Splice guard part A: non-tail mutual cycle SCC isolation, cached dag-c fail reuse,
+;; and root fact preservation.
+(def- xa-be-leaf-std-guard-sp-a ()
+  (let* ((s-nt (cat "(func g ((x val)) -> (val) (block e ((x val)) (ret x)))"
+                    " (func c1 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                    "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                    "   (= (c b1) (l.eq w (i 0))) (br c ok lp))"
+                    "  (block ok () (= (r1 val) (call (sym g) x)) (ret r1))"
+                    "  (block lp () (= (r2 val) (call (sym c0) x fl)) (ret r2)))"
+                    " (func c0 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                    "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                    "   (= (c b1) (l.eq w (i 0))) (br c ok lp))"
+                    "  (block ok () (= (r1 val) (call (sym g) x)) (ret r1))"
+                    "  (block lp () (= (r2 val) (call (sym c1) x fl)) (ret r2)))"
+                    " (func m ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                    "  (block e ((x val) (fl val))"
+                    "   (= (r3 val) (call (sym c1) x fl)) (ret r3)))"))
+         (pr-nt (xa-air-parse-str (cat "(air-module m " s-nt ")")))
+         (fs-nt (if (xa-air-err-p pr-nt)
+                  (error (cat "s-nt parse failed: " (str (cdr pr-nt))))
+                  (xa-air-mod-funcs (cdr pr-nt))))
+         (fm-nt (xa-be-leaf-stc-fm fs-nt (map)))
+         (dr-nt (xa-be-leaf-sp-dag-c (get fm-nt "c0") fm-nt (map)))
+         (ic0 (xa-be-leaf-std-mk-idx fs-nt (map)))
+         (d-c0 (list 'export-c "cc0" "c0" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (d-c1 (list 'export-c "cc1" "c1" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (d-m (list 'export-c "cm" "m" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (ic1 (xa-be-leaf-idx-cache-splice ic0 "c0" d-c0))
+         (fmc1 (xa-be-leaf-idx-fn-map ic1))
+         (re-nt (xa-be-leaf-sp-mask (xa-air-fn-effects (get fmc1 "c0"))))
+         (gi-nt (get (get fmc1 'xa-leaf-sp-cache) (list 'g 0 re-nt)))
+         (ic3 (xa-be-leaf-idx-cache-splice
+                (xa-be-leaf-idx-cache-splice ic1 "c1" d-c1) "m" d-m))
+         (fmc (xa-be-leaf-idx-fn-map ic3))
+         (sp-c0 (xa-be-leaf-splice-helpers (get fmc "c0") fmc))
+         (sp-c1 (xa-be-leaf-splice-helpers (get fmc "c1") fmc))
+         (sp-m (xa-be-leaf-splice-helpers (get fmc "m") fmc))
+         (fm-fc (xa-be-leaf-std-fm
+                  (cat "(func b0 ((x val)) -> (val) (block e ((x val)) (tailcall.clo x)))"
+                       " (func w1 ((x val)) -> (val) (block e ((x val))"
+                       "  (= (y val) (call (sym b0) x)) (ret y)))"
+                       " (func w2 ((x val)) -> (val)"
+                       "  (block e ((x val)) (tailcall (sym b0) x)))")))
+         (dr-b0 (xa-be-leaf-sp-dag-c (get fm-fc "b0") fm-fc (map)))
+         (dr-b0-2 (xa-be-leaf-sp-dag-c (get fm-fc "b0") fm-fc (cdr dr-b0)))
+         (dr-w1 (xa-be-leaf-sp-dag-c (get fm-fc "w1") fm-fc (cdr dr-b0)))
+         (dr-w2 (xa-be-leaf-sp-dag-c (get fm-fc "w2") fm-fc (cdr dr-b0)))
+         (rf-i0 (xa-air-mk-inst (list (list "w" "i64")) "l.val.bits" (list '(var "x"))
+                  '(nonnull) nil nil))
+         (rf-i1 (xa-air-mk-inst (list (list "y" "val")) "call"
+                  (list '(imm-sym "g") '(var "x")) nil nil nil))
+         (rf-b0 (xa-air-mk-blk 0 "e" (list (list "x" "val" '(nonnull))) (vec rf-i0 rf-i1)
+                  (xa-air-mk-term "ret" (list '(var "y")) nil nil) nil))
+         (w-rf (xa-air-opt-rebuild-fn
+                 (xa-air-mk-fn "wf" (list (list "x" "val" '(nonnull))) (list "val")
+                   0 0 (vec rf-b0) nil nil nil nil) (vec rf-b0)))
+         (sp-rf (xa-be-leaf-splice-helpers w-rf
+                  (put (put (map) "g" (get fm-nt "g")) "wf" w-rf)))
+         (rf-e (if sp-rf (xa-air-v-blk-at (xa-air-fn-blocks sp-rf) 0) nil)))
+    (list
+      (list "sp-guard-nontail-cycle-dag-fails-both"
+        (and (not (car dr-nt)) (eq (get (cdr dr-nt) "c0") 'fail)
+             (eq (get (cdr dr-nt) "c1") 'fail)) t)
+      (list "sp-guard-nontail-cycle-scc-dist-and-splicing"
+        (and (vecp gi-nt)
+             (fx= (get (vec-ref gi-nt 1) "c0") (get (vec-ref gi-nt 1) "c1"))
+             (fx= (get (vec-ref gi-nt 2) "g") 0)
+             (fx= (get (vec-ref gi-nt 2) "c0") 1)
+             (fx= (get (vec-ref gi-nt 2) "c1") 1)
+             (not (null sp-c0)) (not (null sp-c1)) (not (null sp-m))
+             (xa-be-leaf-ub-verify-air-p sp-c0 nil)
+             (xa-be-leaf-ub-verify-air-p sp-c1 nil)
+             (xa-be-leaf-ub-verify-air-p sp-m nil)) t)
+      (list "sp-guard-dag-cached-fail-stays-fail"
+        (and (not (car dr-b0)) (not (car dr-b0-2))
+             (not (car dr-w1)) (eq (get (cdr dr-w1) "w1") 'fail)
+             (not (car dr-w2)) (eq (get (cdr dr-w2) "w2") 'fail)) t)
+      (list "sp-guard-ci-root-preserves-facts"
+        (and (not (null rf-e))
+             (equal (nth 2 (car (xa-air-blk-params rf-e))) '(nonnull))
+             (equal (xa-air-inst-facts (xa-air-v-inst-at (xa-air-blk-insts rf-e) 0))
+               '(nonnull))) t))))
+
+;; Splice guard part B: join-block call ordinal & cold attr, bk edges, exact cap boundary,
+;; idx-cache-splice staleness/effects key, and bdag-c load-bc 'bad + interior scc isolation.
+(def- xa-be-leaf-std-guard-sp-b ()
+  (let* ((fm-jc (xa-be-leaf-std-fm
+                  (cat "(func g ((x val)) -> (val) (block e ((x val)) (ret x)))"
+                       " (func bad ((x val)) -> (val) (block e ((x val)) (tailcall.clo x)))"
+                       " (func w ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val) (fl val)) (= (z i64) (l.val.bits fl))"
+                       "   (= (c b1) (l.eq z (i 0))) (br c ok cb)) (block ok () (ret x))"
+                       "  (block cb () (attrs cold) (= (a val) (call (sym g) x))"
+                       "   (= (b val) (call (sym g) a))"
+                       "   (= (d val) (call (sym bad) b)) (ret d)))")))
+         (sp-jc (xa-be-leaf-splice-helpers (get fm-jc "w") fm-jc))
+         (jb0 (if sp-jc (xa-be-leaf-std-blk sp-jc "_lj0_join") nil))
+         (jb1 (if sp-jc (xa-be-leaf-std-blk sp-jc "_lj1_join") nil))
+         (fm-bk1 (xa-be-leaf-std-fm
+                   (cat "(func h ((_li0_p val)) -> (val) (block _lj1_b ((_li0_p val))"
+                        " (= (_lb2_v i64) (l.val.bits _li0_p)) (= (r val) (l.fix.word _lb2_v))"
+                        " (jump _li3x r)) (block _li3x ((z val)) (ret z)))"
+                        " (func w ((x val)) -> (val) (block e ((x val))"
+                        "  (= (y val) (call (sym h) x)) (ret y)))")))
+         (sp-bk1 (xa-be-leaf-splice-helpers (get fm-bk1 "w") fm-bk1))
+         (fm-bk2 (xa-be-leaf-std-fm
+                   (cat "(func h ((_li0_p val)) -> (val) (block e0 ((_li0_p val))"
+                        " (jump b1 _li0_p)) (block b1 ((_li1_bp val)) (ret _li1_bp)))"
+                        " (func w ((x val)) -> (val) (block e ((x val))"
+                        "  (= (y val) (call (sym h) x)) (ret y)))")))
+         (sp-bk2 (xa-be-leaf-splice-helpers (get fm-bk2 "w") fm-bk2))
+         (f768 (xa-be-leaf-std-nblks-fn "b768" 768))
+         (dr768 (xa-be-leaf-sp-dag-c f768 (put (map) "b768" f768) (map)))
+         (w769 (xa-be-leaf-std-w "(block e ((x val)) (tailcall (sym b768) x))"))
+         (dr769 (xa-be-leaf-sp-dag-c w769 (put (put (map) "b768" f768) "w" w769) (map)))
+         (fi4096 (xa-be-leaf-std-ninsts-fn "i4096" 4096))
+         (wi4096 (xa-be-leaf-std-w
+                   "(block e ((x val)) (= (y val) (call (sym i4096) x)) (ret y))"))
+         (dr4096 (xa-be-leaf-sp-dag-c wi4096
+                   (put (put (map) "i4096" fi4096) "w" wi4096) (map)))
+         (wi4097 (xa-be-leaf-std-w
+                   (cat "(block e ((x val)) (= (k i64) (l.val.bits x))"
+                        " (= (y val) (call (sym i4096) x)) (ret y))")))
+         (dr4097 (xa-be-leaf-sp-dag-c wi4097
+                   (put (put (map) "i4096" fi4096) "w" wi4097) (map)))
+         (s-ef (cat "(func gr ((x val)) -> (val) (attrs (effects read))"
+                    " (block e ((x val)) (ret x)))"
+                    " (func h ((x val)) -> (val) (block e ((x val))"
+                    "  (= (y val) (call (sym gr) x)) (ret y)))"
+                    " (func ep ((x val)) -> (val) (block e ((x val))"
+                    "  (= (y val) (call (sym h) x)) (ret y)))"
+                    " (func er ((x val)) -> (val) (attrs (effects read)) (block e ((x val))"
+                    "  (= (y val) (call (sym h) x)) (ret y)))"))
+         (fs-ef (xa-air-mod-funcs (cdr (xa-air-parse-str (cat "(air-module m " s-ef ")")))))
+         (ie0 (xa-be-leaf-std-mk-idx fs-ef (map)))
+         (dep (list 'export-c "cep" "ep" '(("x" . "i64")) "i64" nil nil))
+         (der (list 'export-c "cer" "er" '(("x" . "i64")) "i64" nil nil))
+         (ie2 (xa-be-leaf-idx-cache-splice
+                (xa-be-leaf-idx-cache-splice ie0 "ep" dep) "er" der))
+         (fme (xa-be-leaf-idx-fn-map ie2))
+         (re-er (xa-be-leaf-sp-mask (xa-air-fn-effects (get fme "er"))))
+         (dc-er (get (get fme 'xa-leaf-sp-cache) (cons 0 re-er)))
+         (f-alt (xa-be-leaf-st-fn
+                  "(air-module m (func ep ((x val)) -> (val) (block e ((x val)) (ret x))))"
+                  "ep"))
+         (is0 (put ie0 'xa-leaf-fn-map (put (xa-be-leaf-idx-fn-map ie0) "ep" f-alt)))
+         (is1 (xa-be-leaf-idx-cache-splice is0 "ep" dep))
+         ;; Returning cycle where c1 hits tailcall.clo inside c0's SCC run: c1 stays uncached.
+         (fm-mb (xa-be-leaf-std-fm
+                  (cat "(func b0 ((x val)) -> (val) (block e ((x val)) (tailcall.clo x)))"
+                       " (func wr ((p val)) -> (val)"
+                       "  (attrs (effects read write trap noreturn) (caps ffi))"
+                       "  (block e ((p val)) (= (pb i64) (l.val.bits p))"
+                       "   (= (pr i64) (l.shr pb (i 3)))"
+                       "   (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                       "   (l.store (type i32) pp (i 0) (i 1))"
+                       "   (= (y val) (call (sym b0) p)) (ret y)))"
+                       " (func c1 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                       "   (= (c b1) (l.eq w (i 0))) (br c bclo bcyc))"
+                       "  (block bclo () (tailcall.clo x))"
+                       "  (block bcyc () (tailcall (sym c0) x fl)))"
+                       " (func c0 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                       "   (= (c b1) (l.eq w (i 0))) (br c ok lp))"
+                       "  (block ok () (ret x))"
+                       "  (block lp () (tailcall (sym c1) x fl)))")))
+         (sp-b0 (xa-be-leaf-sp-bail-splice (get fm-mb "b0") fm-mb 768 4096))
+         (sp-wr (xa-be-leaf-sp-bail-splice (get fm-mb "wr") fm-mb 768 4096))
+         (sp-dg (xa-be-leaf-sp-bail-splice (get fm-mb "c0") fm-mb 768 4096)))
+    (list
+      (list "sp-guard-fw-join-cord-and-cold-attr"
+        (and (not (null sp-jc)) (xa-be-leaf-ub-verify-air-p sp-jc nil)
+             (not (null jb0)) (equal (xa-air-blk-attrs jb0) (list "cold"))
+             (not (null jb1)) (equal (xa-air-blk-attrs jb1) (list "cold"))) t)
+      (list "sp-guard-bk-no-underscore-and-blk-params"
+        (and (not (null sp-bk1))
+             (equal (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks sp-bk1) 1))
+               "_li3__lj1_b")
+             (not (null sp-bk2))
+             (equal (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks sp-bk2) 1))
+               "_li2_e0")) t)
+      (list "sp-guard-dag-exact-cap-768b-4096i"
+        (and (car dr768) (not (car dr769)) (car dr4096) (not (car dr4097))) t)
+      (list "sp-guard-cache-splice-stale-and-effects-key"
+        (and (not (has (get is1 'xa-leaf-fn-map) 'xa-leaf-sp-cache))
+             (mapp dc-er) (vecp (get dc-er "er"))
+             (null (xa-be-leaf-splice-helpers (get fme "ep") fme))
+             (not (null (xa-be-leaf-splice-helpers (get fme "er") fme)))) t)
+      (list "sp-guard-bail-splice-markbad-and-scc-interior-cut"
+        (and (null sp-b0) (null sp-wr)
+             (not (null sp-dg)) (xa-be-leaf-ub-verify-air-p sp-dg nil)) t))))
+
+;; Helper: check export-order determinism for `(helper, call-wrap, tail-wrap)` against cold.
+(def- xa-be-leaf-std-m2-check (ov h wc wt want-w)
+  (let* ((fs (list ov h wc wt))
+         (fm-cold (xa-be-leaf-stc-fm fs (map)))
+         (idx0 (xa-be-leaf-std-mk-idx fs (map)))
+         (dh (list 'export-c "ch" "h" '(("x" . "i64")) "i64" nil nil))
+         (dwc (list 'export-c "cwc" "wc" '(("x" . "i64")) "i64" nil nil))
+         (dwt (list 'export-c "cwt" "wt" '(("x" . "i64")) "i64" nil nil))
+         ;; Order 1: helper first, then call & tailcall wrappers.
+         (ih (xa-be-leaf-idx-cache-splice
+               (xa-be-leaf-idx-cache-splice
+                 (xa-be-leaf-idx-cache-splice idx0 "h" dh) "wc" dwc) "wt" dwt))
+         (fmh (xa-be-leaf-idx-fn-map ih))
+         ;; Order 2: call & tailcall wrappers first, then helper.
+         (iw (xa-be-leaf-idx-cache-splice
+               (xa-be-leaf-idx-cache-splice
+                 (xa-be-leaf-idx-cache-splice idx0 "wc" dwc) "wt" dwt) "h" dh))
+         (fmw (xa-be-leaf-idx-fn-map iw))
+         (sh-c (xa-be-leaf-splice-helpers h fm-cold))
+         (sc-c (xa-be-leaf-splice-helpers wc fm-cold))
+         (st-c (xa-be-leaf-splice-helpers wt fm-cold))
+         (sh-1 (xa-be-leaf-splice-helpers h fmh))
+         (sc-1 (xa-be-leaf-splice-helpers wc fmh))
+         (st-1 (xa-be-leaf-splice-helpers wt fmh))
+         (sh-2 (xa-be-leaf-splice-helpers h fmw))
+         (sc-2 (xa-be-leaf-splice-helpers wc fmw))
+         (st-2 (xa-be-leaf-splice-helpers wt fmw))
+         (sh-t1 (xa-be-leaf-splice-helpers-tight h fmh))
+         (sc-t1 (xa-be-leaf-splice-helpers-tight wc fmh))
+         (st-t1 (xa-be-leaf-splice-helpers-tight wt fmh))
+         (sh-t2 (xa-be-leaf-splice-helpers-tight h fmw))
+         (sc-t2 (xa-be-leaf-splice-helpers-tight wc fmw))
+         (st-t2 (xa-be-leaf-splice-helpers-tight wt fmw)))
+    (and (not (null sh-c)) (not (null sh-1)) (not (null sh-2))
+         (not (null sh-t1)) (not (null sh-t2))
+         (equal (not (null sc-c)) want-w) (equal (not (null st-c)) want-w)
+         (equal (not (null sc-1)) want-w) (equal (not (null st-1)) want-w)
+         (equal (not (null sc-2)) want-w) (equal (not (null st-2)) want-w)
+         (equal (not (null sc-t1)) want-w) (equal (not (null st-t1)) want-w)
+         (equal (not (null sc-t2)) want-w) (equal (not (null st-t2)) want-w))))
+
+;; Export-order determinism: root vs nested raw-size cap + cold-branch bad-call cut.
+(def- xa-be-leaf-std-guard-m2 ()
+  (let* ((ov (xa-be-leaf-std-nblks-fn "ov" 769))
+         (wc (xa-be-leaf-st-fn
+               (cat "(air-module m (func wc ((x val)) -> (val)"
+                    " (attrs (effects trap noreturn)) (block e ((x val))"
+                    " (= (r val) (call (sym h) x)) (ret r))))") "wc"))
+         (wt (xa-be-leaf-st-fn
+               (cat "(air-module m (func wt ((x val)) -> (val)"
+                    " (attrs (effects trap noreturn)) (block e ((x val))"
+                    " (tailcall (sym h) x))))") "wt"))
+         (h768 (xa-be-leaf-std-shrink-blks-fn "h" "ov" 768))
+         (h769 (xa-be-leaf-std-shrink-blks-fn "h" "ov" 769))
+         (hi4097 (xa-be-leaf-std-shrink-insts-fn "h" "ov" 4097))
+         (wt-br (xa-be-leaf-st-fn
+                  (cat "(air-module m (func wt2 ((x val)) -> (val)"
+                       " (attrs (effects trap noreturn)) (block e ((x val))"
+                       " (= (v i64) (l.val.bits x)) (= (c b1) (l.eq v (i 0)))"
+                       " (br c ok cld)) (block ok () (ret x))"
+                       " (block cld () (attrs cold) (tailcall (sym h) x))))") "wt2"))
+         (fm-m2 (xa-be-leaf-stc-fm (list ov h769 wc wt wt-br) (map)))
+         (gi-wc (xa-be-leaf-sp-scc-ensure "wc" fm-m2 0 288 (vec 0 (map) (map))))
+         (gi-wt (xa-be-leaf-sp-scc-ensure "wt" fm-m2 0 288 gi-wc))
+         (fm-m2c (put fm-m2 'xa-leaf-sp-cache (put (map) (list 'g 0 288) gi-wt)))
+         (sp-wt2 (xa-be-leaf-splice-helpers wt-br fm-m2c))
+         (fm-bc (xa-be-leaf-std-fm
+                  (cat "(func b0 ((x val)) -> (val) (block e ((x val)) (tailcall.clo x)))"
+                       " (func w ((x val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val)) (= (v i64) (l.val.bits x))"
+                       "   (= (c b1) (l.eq v (i 0))) (br c ok cld)) (block ok () (ret x))"
+                       "  (block cld () (attrs cold) (= (a val) (call (sym b0) x))"
+                       "   (tailcall.clo a)))")))
+         (sp-bcw (xa-be-leaf-sp-bail-splice (get fm-bc "w") fm-bc 768 4096)))
+    (list
+      (list "sp-guard-m2-root-vs-nested-raw-cap-order-independent"
+        (and (xa-be-leaf-std-m2-check ov h768 wc wt t)
+             (xa-be-leaf-std-m2-check ov h769 wc wt nil)
+             (xa-be-leaf-std-m2-check ov hi4097 wc wt nil)
+             (fx= (get (vec-ref gi-wt 2) "wc") 1000000)
+             (fx= (get (vec-ref gi-wt 2) "wt") 1000000)
+             (not (null sp-wt2))
+             (fx= (xa-air-v-nblks (xa-air-fn-blocks sp-wt2)) 4)
+             (not (null (xa-be-leaf-std-blk sp-wt2 "_lb0_bail")))
+             (not (null sp-bcw)) (xa-be-leaf-ub-verify-air-p sp-bcw nil)) t))))
+
+;; Tarjan SCC/dist regressions: asymmetric cycles, non-returning cycles, nested cycles.
+(def- xa-be-leaf-std-guard-scc ()
+  (let* ((fs-as (xa-air-mod-funcs
+                  (cdr (xa-air-parse-str
+                         (cat "(air-module m"
+                              " (func c0 ((x val) (fl val)) -> (val)"
+                              "  (attrs (effects trap noreturn))"
+                              "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                              "   (= (c b1) (l.eq w (i 0))) (br c ok lp))"
+                              "  (block ok () (ret x))"
+                              "  (block lp () (tailcall (sym c1) x fl)))"
+                              " (func c1 ((x val) (fl val)) -> (val)"
+                              "  (attrs (effects trap noreturn))"
+                              "  (block e ((x val) (fl val)) (tailcall (sym c0) x fl)))"
+                              " (func r ((x val) (fl val)) -> (val)"
+                              "  (attrs (effects trap noreturn))"
+                              "  (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                              "   (= (c b1) (l.eq w (i 0))) (br c a b))"
+                              "  (block a () (tailcall (sym c0) x fl))"
+                              "  (block b () (tailcall (sym c1) x fl))))")))))
+         (ia0 (xa-be-leaf-std-mk-idx fs-as (map)))
+         (da0 (list 'export-c "ca0" "c0" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (da1 (list 'export-c "ca1" "c1" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (dar (list 'export-c "car" "r" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (fma1 (xa-be-leaf-idx-fn-map
+                 (xa-be-leaf-idx-cache-splice
+                   (xa-be-leaf-idx-cache-splice
+                     (xa-be-leaf-idx-cache-splice ia0 "c0" da0) "c1" da1) "r" dar)))
+         (fma2 (xa-be-leaf-idx-fn-map
+                 (xa-be-leaf-idx-cache-splice
+                   (xa-be-leaf-idx-cache-splice
+                     (xa-be-leaf-idx-cache-splice ia0 "r" dar) "c1" da1) "c0" da0)))
+         (fm-nr (xa-be-leaf-std-fm
+                  (cat "(func c0 ((x val)) -> (val) (block e ((x val))"
+                       " (tailcall (sym c1) x)))"
+                       " (func c1 ((x val)) -> (val) (block e ((x val))"
+                       " (tailcall (sym c0) x)))"
+                       " (func w0 ((x val)) -> (val) (block e ((x val))"
+                       " (tailcall (sym c0) x)))"
+                       " (func nw ((x val)) -> (val) (block e ((x val))"
+                       " (= (y val) (call (sym w0) x)) (ret y)))")))
+         (gi-nr (xa-be-leaf-sp-scc-ensure "nw" fm-nr 0 0 (vec 0 (map) (map))))
+         (fm-nc (xa-be-leaf-std-fm
+                  (cat "(func b0 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       " (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                       "  (= (c b1) (l.eq w (i 0))) (br c ok lp))"
+                       " (block ok () (ret x)) (block lp () (tailcall (sym b1) x fl)))"
+                       " (func b1 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       " (block e ((x val) (fl val)) (tailcall (sym b0) x fl)))"
+                       " (func a1 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       " (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                       "  (= (c b1) (l.eq w (i 0))) (br c ex lp))"
+                       " (block ex () (tailcall (sym b0) x fl))"
+                       " (block lp () (tailcall (sym a0) x fl)))"
+                       " (func a0 ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       " (block e ((x val) (fl val)) (= (w i64) (l.val.bits fl))"
+                       "  (= (c b1) (l.eq w (i 0))) (br c ex lp))"
+                       " (block ex () (tailcall (sym b0) x fl))"
+                       " (block lp () (tailcall (sym a1) x fl)))")))
+         (ic-nc0 (xa-be-leaf-std-mk-idx
+                   (list (get fm-nc "b0") (get fm-nc "b1")
+                         (get fm-nc "a1") (get fm-nc "a0")) (map)))
+         (da0-nc (list 'export-c "ca0" "a0" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (db1-nc (list 'export-c "cb1" "b1" '(("x" . "i64") ("fl" . "i64")) "i64" nil nil))
+         (ic-nc1 (xa-be-leaf-idx-cache-splice ic-nc0 "a0" da0-nc))
+         (ic-nc2 (xa-be-leaf-idx-cache-splice ic-nc1 "b1" db1-nc))
+         (fm-nc2 (xa-be-leaf-idx-fn-map ic-nc2))
+         (sp-a0 (xa-be-leaf-splice-helpers (get fm-nc2 "a0") fm-nc2))
+         (sp-b1 (xa-be-leaf-splice-helpers (get fm-nc2 "b1") fm-nc2)))
+    (list
+      (list "sp-guard-scc-asymmetric-cycle-and-multi-entry-order-independent"
+        (let ((s1-c0 (xa-be-leaf-splice-helpers (get fma1 "c0") fma1))
+              (s1-c1 (xa-be-leaf-splice-helpers (get fma1 "c1") fma1))
+              (s1-r (xa-be-leaf-splice-helpers (get fma1 "r") fma1))
+              (s2-c0 (xa-be-leaf-splice-helpers (get fma2 "c0") fma2))
+              (s2-c1 (xa-be-leaf-splice-helpers (get fma2 "c1") fma2))
+              (s2-r (xa-be-leaf-splice-helpers (get fma2 "r") fma2)))
+          (and (not (null s1-c0)) (not (null s1-c1)) (not (null s1-r))
+               (not (null s2-c0)) (not (null s2-c1)) (not (null s2-r))
+               (xa-be-leaf-ub-verify-air-p s1-c0 nil)
+               (xa-be-leaf-ub-verify-air-p s1-c1 nil)
+               (xa-be-leaf-ub-verify-air-p s1-r nil)
+               (fx= (xa-air-v-nblks (xa-air-fn-blocks s1-c0))
+                 (xa-air-v-nblks (xa-air-fn-blocks s2-c0)))
+               (fx= (xa-air-v-nblks (xa-air-fn-blocks s1-c1))
+                 (xa-air-v-nblks (xa-air-fn-blocks s2-c1)))
+               (fx= (xa-air-v-nblks (xa-air-fn-blocks s1-r))
+                 (xa-air-v-nblks (xa-air-fn-blocks s2-r))))) t)
+      (list "sp-guard-scc-nonret-cycle-inf-and-nested-cycles"
+        (and (fx= (get (vec-ref gi-nr 2) "c0") 1000000)
+             (fx= (get (vec-ref gi-nr 2) "c1") 1000000)
+             (fx= (get (vec-ref gi-nr 2) "w0") 1000000)
+             (fx= (get (vec-ref gi-nr 2) "nw") 1000000)
+             (null (xa-be-leaf-splice-helpers (get fm-nr "nw") fm-nr))
+             (not (null sp-a0)) (xa-be-leaf-ub-verify-air-p sp-a0 nil)
+             (not (null sp-b1)) (xa-be-leaf-ub-verify-air-p sp-b1 nil)) t))))
+
+;; Metadata guard cases: attach with exports-only (no fast bodies), non-zero unwind
+;; c_off, tie order through attach/payload, local-vs-global collision, and f->s intruder.
+(def- xa-be-leaf-std-seal-md-cases ()
+  (let* ((rw 3596551104) (txt1 (xa-be-leaf-stc-a64-words (list rw)))
+         (bnd0 (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0 txt1 nil 0 nil nil
+                 nil (list (xa-obj-mk-sym "t0" 'text 0 0 'func)) nil))
+         (att0 (xa-obj-leaf-attach bnd0 nil "aarch64" '("t0")))
+         (gd0 (if (xa-obj-b-leaf-meta att0)
+                (xa-be-leaf-gm-decode (xa-obj-b-leaf-meta att0)) nil))
+         (xbnd (xa-obj-mk-bundle "x86-64" "linux" "elf64" t "" 0 0 (xa-dwc-bytes '(195))
+                 nil 0 nil nil nil (list (xa-obj-mk-sym "x0" 'text 0 0 'func)) nil))
+         (xatt (xa-obj-leaf-attach xbnd nil "x86-64" '("x0")))
+         (xgd (if (xa-obj-b-leaf-meta xatt)
+                (xa-be-leaf-gm-decode (xa-obj-b-leaf-meta xatt)) nil))
+         (tbnd (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0 txt1 nil 0 nil nil nil
+                 (list (xa-obj-mk-sym "e1" 'text 0 0 'func)
+                       (xa-obj-mk-sym "e2" 'text 0 0 'func)) nil))
+         (tm1 (xa-obj-b-leaf-meta (xa-obj-leaf-attach tbnd nil "aarch64" '("e1" "e2"))))
+         (tgd1 (xa-be-leaf-gm-dec-recs tm1 16 2 96 (string-length tm1) nil))
+         (tgm (xa-be-leaf-md-off-map (xa-obj-b-globals tbnd) (map)))
+         (tnv (xa-be-leaf-md-next-vec nil (xa-obj-b-globals tbnd)))
+         (tm2 (xa-be-leaf-gm-payload-idx '("e1" "e2") nil tgm tgm tnv txt1 "aarch64"))
+         (tgd2 (xa-be-leaf-gm-dec-recs tm2 16 2 96 (string-length tm2) nil))
+         (txt8 (xa-be-leaf-stc-a64-words (list rw rw rw rw rw rw rw rw)))
+         (clocs (list (xa-obj-mk-sym "t1" 'text 0 0 'func)
+                      (xa-obj-mk-sym "xa_lf_fast_t1" 'text 8 0 'func)
+                      (xa-obj-mk-sym "xa_lf_slow_t1" 'text 12 0 'func)
+                      (xa-obj-mk-sym "xa_lf_fast_bfs" 'text 20 0 'func)
+                      (xa-obj-mk-sym "intruder_fs" 'text 24 0 'func)
+                      (xa-obj-mk-sym "xa_lf_slow_bfs" 'text 28 0 'func)))
+         (cglbs (list (xa-obj-mk-sym "t1" 'text 4 0 'func)
+                      (xa-obj-mk-sym "xa_lf_fast_t1" 'text 99 0 'func)
+                      (xa-obj-mk-sym "bfs" 'text 16 0 'func)))
+         (cbnd (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0 txt8
+                 nil 0 nil nil clocs cglbs nil))
+         (ccode (list '(lbl "xa_lf_fast_t1") '(ret) '(lbl "xa_lf_slow_t1")
+                      '(lbl "xa_lf_fast_bfs") '(ret) '(ret) '(lbl "xa_lf_slow_bfs")))
+         (catt (xa-obj-leaf-attach cbnd ccode "aarch64" '("t1" "bfs")))
+         (cgd1 (xa-be-leaf-gm-decode (xa-obj-b-leaf-meta catt)))
+         (cgm (xa-be-leaf-md-off-map cglbs (map)))
+         (cdm (xa-be-leaf-md-off-map cglbs (xa-be-leaf-md-off-map clocs (map))))
+         (cnv (xa-be-leaf-md-next-vec clocs cglbs))
+         (cbod (xa-be-leaf-md-bodies ccode "aarch64" nil))
+         (cgd2 (xa-be-leaf-gm-decode
+                 (xa-be-leaf-gm-payload-idx '("t1" "bfs") cbod cdm cgm cnv txt8 "aarch64")))
+         (cnil (xa-be-leaf-gm-payload-idx nil cbod cdm cgm cnv txt8 "aarch64"))
+         (cud (xa-be-leaf-md-decode (xa-obj-b-leaf-unw catt)))
+         (nbnd (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0 txt8 nil 0 nil nil
+                 (list (xa-obj-mk-sym "xa_lf_fast_t1" 'text 8 0 'func)
+                       (xa-obj-mk-sym "xa_lf_slow_t1" 'text 12 0 'func)
+                       (xa-obj-mk-sym "xa_lf_fast_t2" 'text 20 0 'func)
+                       (xa-obj-mk-sym "xa_lf_slow_t2" 'text 28 0 'func))
+                 (list (xa-obj-mk-sym "t0" 'text 0 0 'func)
+                       (xa-obj-mk-sym "t1" 'text 4 0 'func)
+                       (xa-obj-mk-sym "t2" 'text 16 0 'func)) nil))
+         (ncode (list '(lbl "xa_lf_fast_t1") '(ret) '(lbl "xa_lf_slow_t1")
+                      '(lbl "xa_lf_fast_t2") '(ret) '(ret) '(lbl "xa_lf_slow_t2")))
+         (natt (xa-obj-leaf-attach nbnd ncode "aarch64" '("t0" "t1" "t2")))
+         (nud (xa-be-leaf-md-decode (xa-obj-b-leaf-unw natt)))
+         (x1locs (list (xa-obj-mk-sym "xa_lf_fast_x1" 'text 1 0 'func)
+                       (xa-obj-mk-sym "xa_lf_slow_x1" 'text 2 0 'func)))
+         (x1glbs (list (xa-obj-mk-sym "x1" 'text 0 0 'func)))
+         (x1txt (xa-dwc-bytes '(195 195 195)))
+         (x1code (list '(0 "xa_lf_fast_x1") '(21) '(0 "xa_lf_slow_x1")))
+         (wbnd (xa-obj-mk-bundle "x86-64" "windows" "coff64" t "" 0 0 x1txt
+                 nil 0 nil nil x1locs x1glbs nil))
+         (wud (xa-be-leaf-md-decode
+                (xa-obj-b-leaf-unw (xa-obj-leaf-attach wbnd x1code "x86-64" '("x1")))))
+         (sbnd (xa-obj-mk-bundle "x86-64" "linux" "elf64" t "" 0 0 x1txt
+                 nil 0 nil nil x1locs x1glbs nil))
+         (sud (xa-be-leaf-md-decode
+                (xa-obj-b-leaf-unw (xa-obj-leaf-attach sbnd x1code "x86-64" '("x1"))))))
+    (list
+      (list "md-guard-attach-exports-only-emits-tier0-gate"
+        (and (not (eq att0 bnd0)) (null (xa-obj-b-leaf-unw att0))
+             (fx= (xa-list-len gd0) 1) (equal (vec-ref (nth 0 gd0) 0) "t0")
+             (fx= (vec-ref (nth 0 gd0) 1) 0)
+             (not (eq xatt xbnd)) (null (xa-obj-b-leaf-unw xatt))
+             (fx= (xa-list-len xgd) 1) (equal (vec-ref (nth 0 xgd) 0) "x0")
+             (fx= (vec-ref (nth 0 xgd) 1) 0)
+             (fx= (xa-list-len wud) 1) (fx= (vec-ref (nth 0 wud) 6) 2)
+             (fx= (xa-list-len sud) 1) (fx= (vec-ref (nth 0 sud) 6) 1)) t)
+      (list "md-guard-unw-coff-nonzero-exact"
+        (and (fx= (xa-list-len nud) 2) (fx= (vec-ref (nth 0 nud) 1) 4)
+             (fx= (vec-ref (nth 1 nud) 1) 16)) t)
+      (list "md-guard-gm-msort-preserves-tie-order"
+        (and (fx= (xa-list-len tgd1) 2) (equal (vec-ref (nth 0 tgd1) 0) "e1")
+             (equal (vec-ref (nth 1 tgd1) 0) "e2") (fx= (xa-list-len tgd2) 2)
+             (equal (vec-ref (nth 0 tgd2) 0) "e1") (equal (vec-ref (nth 1 tgd2) 0) "e2")) t)
+      (list "md-guard-attach-local-global-and-fs-intruder"
+        (and (null cnil) (fx= (xa-list-len cgd1) 1) (equal (vec-ref (nth 0 cgd1) 0) "t1")
+             (fx= (vec-ref (nth 0 cgd1) 3) 4) (fx= (vec-ref (nth 0 cgd1) 5) 8)
+             (fx= (vec-ref (nth 0 cgd1) 7) 12) (fx= (xa-list-len cgd2) 1)
+             (fx= (vec-ref (nth 0 cgd2) 3) 4) (fx= (xa-list-len cud) 2)
+             (fx= (vec-ref (nth 0 cud) 1) 0)) t))))
+
+;; Combined splice-guard, metadata-guard, and flat-verifier negative selftest cases.
+(def xa-be-leaf-std-sp-seal-cases ()
+  (xa-append-fast (xa-be-leaf-std-guard-sp-a)
+    (xa-append-fast (xa-be-leaf-std-guard-sp-b)
+      (xa-append-fast (xa-be-leaf-std-guard-m2)
+        (xa-append-fast (xa-be-leaf-std-guard-scc)
+          (xa-append-fast (xa-be-leaf-std-seal-md-cases)
+            (xa-be-leaf-st-seal-vf-cases)))))))
