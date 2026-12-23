@@ -66,9 +66,7 @@
     passed
     (progn (print-err (cat "[FAIL] os_desktop: " msg)) nil)))
 
-;; ---------------------------------------------------------------------------
 ;; DISP: os.ui_font
-;; ---------------------------------------------------------------------------
 
 ;; The 16 row masks of byte b's glyph as a 16-byte string.
 (def- glyph-sig ((b i64)) -> str
@@ -148,9 +146,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; MOD: os.ui_caps
-;; ---------------------------------------------------------------------------
 
 ;; The demo row of dom d.
 (def- row-of ((d i64)) -> prof/UiDomRow
@@ -326,9 +322,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; DISP: os.display surfaces
-;; ---------------------------------------------------------------------------
 
 ;; The demo-profile display (1280 x 800, strip 40).
 (def- d0 () -> disp/UiDisplay
@@ -478,9 +472,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; DISP: the compositor's commit steps (Section 5.3)
-;; ---------------------------------------------------------------------------
 
 ;; Frame sequence, format and damage of surface sid's display copy (-1, -1 and an empty vec without one).
 (def- fseq ((d disp/UiDisplay) (sid i64)) -> i64
@@ -600,9 +592,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; DISP: presented scene and the exposure rule (Section 5.2)
-;; ---------------------------------------------------------------------------
 
 ;; Create n 6 x 6 subs of window w for dom 5 starting at (x, y), stepping 7 px right.
 (def- tiny-subs ((d disp/UiDisplay) (w i64) (n i64) (x i64) (y i64)) -> disp/UiDisplay
@@ -666,9 +656,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; DISP: the strip model and the presented-scene ring (Sections 5.2 and 5.4)
-;; ---------------------------------------------------------------------------
 
 ;; The three idle indicator slots.
 (def- idle-slots () -> (list disp/UiStripSlot)
@@ -716,9 +704,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; INPUT: presented-scene pointer routing, grabs and endpoint queues (Section 6.3)
-;; ---------------------------------------------------------------------------
 
 ;; A pointer event of kind at (x, y) and time t on pointer 1 with button b.
 (def- pev ((kind i64) (x i64) (y i64) (t-us i64) (b i64)) -> inp/UiEvent
@@ -833,9 +819,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; INPUT: keyboard routing, label_ok and key lifetimes (Sections 6.3 and 6.4)
-;; ---------------------------------------------------------------------------
 
 ;; A key event of kind for key code k at time t.
 (def- kev ((kind i64) (k i64) (t-us i64)) -> inp/UiEvent
@@ -902,9 +886,7 @@
   (inp/uikeys-unknown k))
 
 
-;; ---------------------------------------------------------------------------
 ;; INPUT: gesture tokens (Section 6.5, Root 10)
-;; ---------------------------------------------------------------------------
 
 ;; Mint n tokens for dom 3 (generation 1, surface 9, focus epoch 2, display epoch 1) at t-ms 1000.
 (def- mint-n ((g inp/UiGestures) (n i64)) -> inp/UiGestures
@@ -951,9 +933,7 @@
     ok))
 
 
-;; ---------------------------------------------------------------------------
 ;; INPUT: EV-R ingress holding and lifetime retirement (Sections 6.1 and 6.2)
-;; ---------------------------------------------------------------------------
 
 ;; Ingress sequence numbers of held items.
 (def- seqs ((hs (list inp/UiHeld))) -> (list i64)
@@ -998,9 +978,7 @@
                   "lifetimes: a loss retires every key (KEY-CANCEL) and the grab (PTR-CANCEL); a focus move cancels the old owner's keys" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; DISP: decorations, exact visible pixels, paint, dimming and strip self-check
-;; ---------------------------------------------------------------------------
 
 ;; Build a solid w x h RGBA8 string filled with byte (r, g, b, a) to test opaque composition with alpha=0.
 (def- solid-rgba-str ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
@@ -1519,9 +1497,7 @@
 (def- member-i ((x i64) (xs (list i64))) -> bool
   (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
 
-;; ---------------------------------------------------------------------------
 ;; INPUT: ties, wheel/strip/dead grabs, live-secure, unmatched KEY-UP, quiet/Root 11, IME, grants, SAK
-;; ---------------------------------------------------------------------------
 
 ;; Pointer tie rejection, wheel during grab, negative-y not strip, live-secure, dead-grab cancel, lock-bootstrap.
 (def- test-input-edge-cases () -> bool !io
@@ -1698,9 +1674,7 @@
                   "SAK: dedicated key, chord, clicked Alien button (not drag-in), 5 states, re-press chord swallowing" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; WM and SHELL: os.wm and os.shell (Sections 9.1-9.3, 11.2 SHELL)
-;; ---------------------------------------------------------------------------
 
 ;; Window manager: cascade, occluded title-bar rejection, drag pointer-binding & saved-geom retention,
 ;; non-bumping restack-below-focused, non-oracle resize-only app-geometry-req & Inspector refusal.
@@ -1902,9 +1876,7 @@
                   "shell: install enforces dom>=64, APP-only launchable, fixed/reserved/confusable names and trust class" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; LOCK & MOD: real source DAG acyclicity, recursive T0..T2 closure, exact exports
-;; ---------------------------------------------------------------------------
 
 ;; Extract direct `(import <mod> ...)` module names from Alien source text.
 (def- parse-imports ((lines (list str)) (acc (list str))) -> (list str)
@@ -2188,9 +2160,7 @@
          (ok (chk run-ok "djl: --caps none --strict-types build and full lib/json parity + hostile suite" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; WM 2.0 (V2 Section 2.2.1): snap-tiling, empty-interval app resize, work-area suspend/restore
-;; ---------------------------------------------------------------------------
 
 ;; Verify WM 2.0 snap-tiling (wide, boundary 652x128, narrow fallback to MAX, sub-minimum ERR_ARG),
 ;; empty-interval os-wm-app-geometry-req refusal, and work-area reclamp + sub-minimum suspend/restore.
@@ -2530,9 +2500,7 @@
                   "r429: WM clears drag on secure CANCEL/maximize/app-geom/stale MOVE; shell guards negative/huge dims" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Named skips for the cases whose modules land in later tracks (Section 11.3)
-;; ---------------------------------------------------------------------------
 
 ;; Push n sequential snapshots onto ring r to exercise O(1)-stack take-snaps trimming.
 (def- push-ring-snaps ((r disp/UiSceneRing) (sc disp/UiScene) (st disp/UiStrip)

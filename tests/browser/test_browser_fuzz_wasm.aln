@@ -6,9 +6,7 @@
 (import browser.limits :as lim)
 (import browser.net_cache :as nc)
 (import browser.wasm_plugin :as wp)
-
-(def- lcg-next ((st i64)) -> i64
-  (mod (+ (* st 1103515245) 12345) 2147483647))
+(import browser_test_helpers :only (pack-bytes lcg-next))
 
 (def- mutate-str ((base str) (rng i64)) -> str
   (let* ((n (len base))
@@ -29,9 +27,6 @@
       (t
        (let ((pos (mod (/ rng 31) n)))
          (cat (sub base 0 pos) (bytes-byte 255) (sub base (+ pos 1) n)))))))
-
-(def- pack-bytes ((bs (list i64)) (sb !strbuf)) -> str
-  (if (null bs) (strbuf-to-str sb) (pack-bytes (cdr bs) (strbuf-push-byte! sb (car bs)))))
 
 ;; 100,000 wasm_plugin v1 OOB offsets/caps & malformed Wasm byte fuzz trials.
 (def- fuzz-wasm-v1 ((i i64) (n i64) (rng i64) (seed-wasm str) (lims lim/BrowserLimits)) -> (pair i64 i64)
