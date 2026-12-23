@@ -25,7 +25,6 @@ open OsAccessSafety (inFix61)
 
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
-set_option maxHeartbeats 4000000
 
 private theorem wrap {n : Int} (h : inFix61 n) : aFxWrap n = n := OsAccessSafety.aFxWrap_of_inFix61 h
 private theorem fix_of {n : Int} (h1 : -1152921504606846976 <= n) (h2 : n <= 1152921504606846975) : inFix61 n :=
@@ -41,97 +40,65 @@ private theorem dite_t {P : Prop} [Decidable P] {t : Bool} :
   by_cases h : P <;> simp [h]
 
 -- Literal wrap table (proved by decide, zero axioms).
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w_0 : aFxWrap 0 = 0 := by decide
 private theorem w_1 : aFxWrap 1 = 1 := by decide
 private theorem w_2 : aFxWrap 2 = 2 := by decide
 private theorem w_3 : aFxWrap 3 = 3 := by decide
 private theorem w_4 : aFxWrap 4 = 4 := by decide
-private theorem w_5 : aFxWrap 5 = 5 := by decide
-private theorem w_6 : aFxWrap 6 = 6 := by decide
-private theorem w_7 : aFxWrap 7 = 7 := by decide
-private theorem w_8 : aFxWrap 8 = 8 := by decide
-private theorem w_9 : aFxWrap 9 = 9 := by decide
-private theorem w_15 : aFxWrap 15 = 15 := by decide
-private theorem w_16 : aFxWrap 16 = 16 := by decide
-private theorem w_17 : aFxWrap 17 = 17 := by decide
 private theorem w_18 : aFxWrap 18 = 18 := by decide
 private theorem w_19 : aFxWrap 19 = 19 := by decide
-private theorem w_32 : aFxWrap 32 = 32 := by decide
-private theorem w_33 : aFxWrap 33 = 33 := by decide
-private theorem w_48 : aFxWrap 48 = 48 := by decide
-private theorem w_58 : aFxWrap 58 = 58 := by decide
-private theorem w_60 : aFxWrap 60 = 60 := by decide
-private theorem w_63 : aFxWrap 63 = 63 := by decide
 private theorem w_64 : aFxWrap 64 = 64 := by decide
 private theorem w_99 : aFxWrap 99 = 99 := by decide
-private theorem w_128 : aFxWrap 128 = 128 := by decide
-private theorem w_135 : aFxWrap 135 = 135 := by decide
-private theorem w_136 : aFxWrap 136 = 136 := by decide
-private theorem w_192 : aFxWrap 192 = 192 := by decide
-private theorem w_255 : aFxWrap 255 = 255 := by decide
-private theorem w_256 : aFxWrap 256 = 256 := by decide
 private theorem w_512 : aFxWrap 512 = 512 := by decide
 private theorem w_1024 : aFxWrap 1024 = 1024 := by decide
-private theorem w_1220 : aFxWrap 1220 = 1220 := by decide
 private theorem w_1280 : aFxWrap 1280 = 1280 := by decide
 private theorem w_1500 : aFxWrap 1500 = 1500 := by decide
-private theorem w_2048 : aFxWrap 2048 = 2048 := by decide
-private theorem w_4096 : aFxWrap 4096 = 4096 := by decide
-private theorem w_8192 : aFxWrap 8192 = 8192 := by decide
-private theorem w_15000 : aFxWrap 15000 = 15000 := by decide
-private theorem w_16383 : aFxWrap 16383 = 16383 := by decide
-private theorem w_30000 : aFxWrap 30000 = 30000 := by decide
-private theorem w_65535 : aFxWrap 65535 = 65535 := by decide
 private theorem w_262152 : aFxWrap 262152 = 262152 := by decide
-private theorem w_300000 : aFxWrap 300000 = 300000 := by decide
-private theorem w_4096000 : aFxWrap 4096000 = 4096000 := by decide
-private theorem w_4194304 : aFxWrap 4194304 = 4194304 := by decide
-private theorem w_16777232 : aFxWrap 16777232 = 16777232 := by decide
-private theorem w_16777272 : aFxWrap 16777272 = 16777272 := by decide
 private theorem w_35651584 : aFxWrap 35651584 = 35651584 := by decide
 private theorem w_37748736 : aFxWrap 37748736 = 37748736 := by decide
-private theorem w_67108864 : aFxWrap 67108864 = 67108864 := by decide
-private theorem w_134217279 : aFxWrap 134217279 = 134217279 := by decide
-private theorem w_134217728 : aFxWrap 134217728 = 134217728 := by decide
 private theorem w_174063616 : aFxWrap 174063616 = 174063616 := by decide
 private theorem w_182452224 : aFxWrap 182452224 = 182452224 := by decide
-private theorem w_201256992 : aFxWrap 201256992 = 201256992 := by decide
 private theorem w_228388920 : aFxWrap 228388920 = 228388920 := by decide
 private theorem w_230686271 : aFxWrap 230686271 = 230686271 := by decide
-private theorem w_251592224 : aFxWrap 251592224 = 251592224 := by decide
-private theorem w_268435455 : aFxWrap 268435455 = 268435455 := by decide
-private theorem w_u32max : aFxWrap 4294967295 = 4294967295 := by decide
-private theorem w_max_id : aFxWrap 4503599627370495 = 4503599627370495 := by decide
 
 -- Shared scalar helper eliminators.
 private theorem ba_valid_id_elim {x : Int} (hx : inFix61 x)
     (h : os_boot_access_os_ba_valid_id_p_typed x = true) :
     1 <= x /\ x <= 4503599627370495 := by
   unfold os_boot_access_os_ba_valid_id_p_typed at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, wrap hx, w_1, w_max_id] at h
+  simp +decide only [Bool.and_eq_true, decide_eq_true_eq, wrap hx, wl] at h
   omega
 
 private theorem vlt2_valid_id_elim {x : Int} (hx : inFix61 x)
     (h : os_vault_v2_access_valid_id_p_typed x = true) :
     1 <= x /\ x <= 4503599627370495 := by
   unfold os_vault_v2_access_valid_id_p_typed at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, wrap hx, w_1, w_max_id] at h
+  simp +decide only [Bool.and_eq_true, decide_eq_true_eq, wrap hx, wl] at h
   omega
 
 private theorem held_v3_valid_elim {h : Int} (hh : inFix61 h)
     (hok : os_whole_access_os_wc_held_v3_valid_p_typed h = true) :
     0 <= h /\ h <= 268435455 := by
   unfold os_whole_access_os_wc_held_v3_valid_p_typed at hok
-  simp only [Bool.and_eq_true, decide_eq_true_eq, wrap hh, w_0, w_268435455] at hok
+  simp +decide only [Bool.and_eq_true, decide_eq_true_eq, wrap hh, wl] at hok
   omega
 
 private theorem nonpriv_dom_elim {d : Int} (hd : inFix61 d)
     (h : os_whole_access_os_wc_v3_nonpriv_app_dom_p_typed d = true) :
     1 <= d /\ d <= 4503599627370495 /\ d != 18 /\ d != 19 /\ (d < 33 \/ d > 48) /\ (d < 64 \/ d > 99) := by
   unfold os_whole_access_os_wc_v3_nonpriv_app_dom_p_typed at h
-  simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+  simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
              decide_eq_true_eq, decide_eq_false_iff_not, and_assoc,
-             wrap hd, w_18, w_19, w_33, w_48, w_64, w_99] at h
+             wrap hd, wl] at h
   rcases h with ⟨h1, h2, h3, h4, h5⟩
   have hid := ba_valid_id_elim hd h1
   have h18 : (d != 18) = true := by simp [bne, h2]
@@ -457,7 +424,7 @@ private theorem mss_clamp_range {ol mtu pmss : Int} (hmtu : inFix61 mtu) (hpmss 
     sub_in hpin h60in hsubin
   unfold os_net_ipv6_access_os_net_v6_mss_clamp_typed os_net_ipv6_access_os_net_v6_pmtu_mss_typed
   rw [hsub]
-  simp only [wrap hpmss, wrap hsubin, w_1220]
+  simp +decide only [wrap hpmss, wrap hsubin, wl]
   split
   · omega
   · split <;> omega
@@ -514,27 +481,25 @@ theorem W10a_v6_rejects_ext_hdr_mapped_nat64_ula
       · exact fix_of (by omega) (by omega)
       · split <;> exact fix_of (by omega) (by omega)
   unfold os_whole_access_os_wc_v6_wire_route_ok_typed at hok
-  simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+  simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
              decide_eq_true_eq, decide_eq_false_iff_not,
              wrap hie, wrap hcd, wrap hheld, wrap hver, wrap hnh, wrap hhl, wrap hucs, wrap hit,
-             wrap hcz, wrap hcc, wrap hq, wrap hf, wrap hns_in, wrap hnd_in, wrap hzf_in, wrap_and,
-             w_0, w_1, w_2, w_3, w_4, w_6, w_7, w_17, w_18, w_19, w_58, w_60, w_64, w_99,
-             w_135, w_136, w_255, w_1220, w_1280, w_16777272, w_182452224] at hok
+             wrap hcz, wrap hcc, wrap hq, wrap hf, wrap hns_in, wrap hnd_in, wrap hzf_in, wrap_and, wl] at hok
   obtain ⟨hie1, _, h18, h19, h64, _, _, hforb, hhdr, hicmp, _, _, hns, hnd, _, hzone, _, _, _, _, _, _, hndp⟩ := hok
   unfold os_net_ipv6_access_os_net_v6_hdr_ok_typed at hhdr
-  simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+  simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
              decide_eq_true_eq, decide_eq_false_iff_not, and_assoc,
-             wrap hver, wrap hnh, wrap hhl, wrap hucs, w_0, w_1, w_6, w_17, w_58, w_255, w_65535] at hhdr
+             wrap hver, wrap hnh, wrap hhl, wrap hucs, wl] at hhdr
   obtain ⟨hver6, hnh_ok, _, _, _, _, hucs_ok⟩ := hhdr
   unfold os_net_ipv6_access_os_net_v6_ndp_tx_ok_typed at hndp
-  simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hcc, wrap hq, wrap hf, w_0, w_256] at hndp
+  simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hcc, wrap hq, wrap hf, wl] at hndp
   obtain ⟨_, _, hq0, hf0⟩ := hndp
   have hicmp_res : nh = 58 -> (it = 128 \/ it = 135 \/ it = 136) /\ ((it = 135 \/ it = 136) -> hl = 255) := by
     intro h58
     rcases hicmp with hne | ⟨htok, hndphl⟩
     · exact absurd h58 hne
     · unfold os_net_ipv6_access_os_net_v6_icmp_type_ok_typed at htok
-      simp only [Bool.or_eq_true, decide_eq_true_eq, wrap hit, w_128, w_135, w_136] at htok
+      simp +decide only [Bool.or_eq_true, decide_eq_true_eq, wrap hit, wl] at htok
       refine ⟨?_, fun hit135 => ?_⟩
       · rcases htok with (h1 | h2) | h3
         · exact Or.inl h1
@@ -570,10 +535,9 @@ theorem W10b_tcp_srv_never_public_or_vault_or_clip_or_store
     (bz = 1 \/ bz = 2) /\
     ((op = 2 \/ op = 3 \/ op = 4 \/ op = 5) -> 1 <= pz /\ pz <= bz /\ bz <= 2) := by
   unfold os_whole_access_os_wc_tcp_srv_op_ok_typed at hok
-  simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+  simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
              decide_eq_true_eq, decide_eq_false_iff_not,
-             wrap hop, wrap hie, wrap hcd, wrap hheld, wrap hfm, wrap hrfb, wrap hbz, wrap hpz, wrap_and,
-             w_0, w_1, w_2, w_3, w_4, w_5, w_16777232, w_251592224] at hok
+             wrap hop, wrap hie, wrap hcd, wrap hheld, wrap hfm, wrap hrfb, wrap hbz, wrap hpz, wrap_and, wl] at hok
   obtain ⟨hdom, _, hreq, hforb, hie01, hfm1, hfm3, hrfb12, hfmok, hv6, hbz12, hphase⟩ := hok
   have hd := nonpriv_dom_elim hcd hdom
   refine ⟨hd.2.2.1, hd.2.2.2.1, hd.2.2.2.2.1, hd.2.2.2.2.2, hreq, hforb, hie01, hfm1, hfm3, hrfb12, hfmok, ?_, hbz12, ?_⟩
@@ -601,8 +565,8 @@ private theorem loopback_join_elim {pk shwm sfhwm ssk sdom ddom anc lse : Int}
     shwm <= 2 /\ (sdom != ddom -> shwm <= 1) /\ aFxAndInt ssk 8 = 8 /\ ssk != 1 /\
     aFxAndInt (aFxShrInt pk 4) 15 < 2 := by
   unfold os_net_tcp_srv_access_os_net_loopback_join_ok_typed at hok
-  simp only [dite_false_else, dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc,
-             wrap hshwm, wrap hssk, wrap hsdom, wrap hddom, wrap_and, w_0, w_1, w_2, w_8, w_63] at hok
+  simp +decide only [dite_false_else, dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc,
+             wrap hshwm, wrap hssk, wrap hsdom, wrap hddom, wrap_and, wl] at hok
   obtain ⟨_, _, _, _, _, _, hcap, _, _, _, _, hs8, _, _, _, hdf_lt, _⟩ := hok
   have hne1 : (ssk != 1) = true := by
     by_cases h1 : ssk = 1
@@ -610,11 +574,11 @@ private theorem loopback_join_elim {pk shwm sfhwm ssk sdom ddom anc lse : Int}
     · simp [bne, h1]
   refine ⟨?_, ?_, hs8, hne1, hdf_lt⟩
   · by_cases heq : sdom = ddom
-    · simp only [heq, ↓reduceDIte, w_2] at hcap; omega
-    · simp only [heq, ↓reduceDIte, w_1] at hcap; omega
+    . simp +decide only [heq, reduceDIte, wl] at hcap; omega
+    . simp +decide only [heq, reduceDIte, wl] at hcap; omega
   · intro hne
     have hne' : ¬ (sdom = ddom) := by simpa [bne] using hne
-    simp only [hne', ↓reduceDIte, w_1] at hcap; exact hcap
+    simp +decide only [hne', reduceDIte, wl] at hcap; exact hcap
 
 /-- W10c: Root 36 enforces client NET-ENDPOINT + ZONE-LOOPBACK, server NET-LISTEN|NET-TCP-SRV + zero TCP-SRV-FORBID,
     non-Vault/non-driver/non-Store endpoints, and in BOTH directions (dir=0 client->server, dir=1 server->client):
@@ -639,8 +603,8 @@ theorem W10c_loopback_never_leaks_secret_or_space4_sink
     (dir = 1 -> shwm <= 2 /\ (sd != cd -> shwm <= 1) /\ aFxAndInt ssk 8 = 8 /\ ssk != 1 /\
       aFxAndInt (aFxShrInt (os_access_os_acc_hwm_recv_typed chwm cfhwm csk shwm sfhwm ssk sd cd) 4) 15 < 2) := by
   unfold os_whole_access_os_wc_tcp_srv_loopback_ok_typed at hok
-  simp only [dite_f, dite_t, Bool.or_eq_true, decide_eq_true_eq, wrap hdir, wrap hcd, wrap hch, wrap hcz,
-             wrap hsd, wrap hsh, wrap_and, w_0, w_1, w_7, w_8, w_16777232, w_182452224, w_251592224] at hok
+  simp +decide only [dite_f, dite_t, Bool.or_eq_true, decide_eq_true_eq, wrap hdir, wrap hcd, wrap hch, wrap hcz,
+             wrap hsd, wrap hsh, wrap_and, wl] at hok
   obtain ⟨hd01, hcdom, hsdom, _, hcep, _, _, hcz1, hcforb, hshv, hsreq, hsforb, _, hjoin⟩ := hok
   have hdc := nonpriv_dom_elim hcd hcdom
   have hds := nonpriv_dom_elim hsd hsdom
@@ -674,23 +638,25 @@ theorem W10d_tcp_srv_quarantine_or_revoke_cuts_tx_rx
   · exfalso
     unfold os_whole_access_os_wc_tcp_srv_op_ok_typed at h
     rcases hop with rfl | rfl
-    · simp only [dite_f, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w_1, w_2, w_3, w_4] at h
+    . simp +decide only [dite_f, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
       have hphase := h.2.2.2.2.2.2.2.2.2.2.2
       simp only [dite_f, Bool.or_eq_true, decide_eq_true_eq,
                  show ¬ ((4 : Int) = 1) by omega, show ¬ ((4 : Int) = 2) by omega,
                  show ¬ ((4 : Int) = 3) by omega, ↓reduceDIte] at hphase
       have htx := hphase.2.2
       unfold os_net_tcp_srv_access_os_net_tcp_srv_tx_ok_typed at htx
-      simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hcl, wrap haa, wrap hlo, wrap hifc, wrap hq, w_0, w_1] at htx
+      simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hcl, wrap haa, wrap hlo, wrap hifc,
+        wrap hq, wl] at htx
       rcases hcut with rfl | rfl | rfl | rfl | rfl <;> omega
-    · simp only [dite_f, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w_1, w_2, w_3, w_4, w_5] at h
+    . simp +decide only [dite_f, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
       have hphase := h.2.2.2.2.2.2.2.2.2.2.2
       simp only [dite_f, Bool.or_eq_true, decide_eq_true_eq,
                  show ¬ ((5 : Int) = 1) by omega, show ¬ ((5 : Int) = 2) by omega,
                  show ¬ ((5 : Int) = 3) by omega, show ¬ ((5 : Int) = 4) by omega, ↓reduceDIte] at hphase
       have hrx := hphase.2.2
       unfold os_net_tcp_srv_access_os_net_tcp_srv_rx_pub_ok_typed at hrx
-      simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hcl, wrap haa, wrap hlo, wrap hifc, wrap hq, w_0, w_1] at hrx
+      simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hcl, wrap haa, wrap hlo, wrap hifc,
+        wrap hq, wl] at hrx
       rcases hcut with rfl | rfl | rfl | rfl | rfl <;> omega
   · cases hval : os_whole_access_os_wc_tcp_srv_op_ok_typed op ie cd held cok fm rfb bz pz st cl aa lo ifc q
     · rfl
@@ -718,21 +684,20 @@ theorem W11a_portability_no_plaintext_export_no_delegable
     (op = 2 -> p0 = 1) /\
     (op = 3 -> adz = 1 /\ (rmode = 1 \/ (rmode = 2 /\ vs = 0 /\ sabs = 1))) := by
   unfold os_whole_access_os_wc_vault_v2_portability_ok_typed at hok
-  simp only [dite_f, decide_eq_true_eq, wrap hop, wrap hv2e, wrap hcd, wrap hheld, wrap_and,
-             w_0, w_1, w_2, w_3, w_19, w_4194304, w_230686271] at hok
+  simp +decide only [dite_f, decide_eq_true_eq, wrap hop, wrap hv2e, wrap hcd, wrap hheld, wrap_and, wl] at hok
   obtain ⟨hv1, _, hcd19, _, hreq, hforb, hphase⟩ := hok
   refine ⟨hv1, hcd19, hreq, hforb, ?_, ?_, ?_⟩
   · intro h1; subst h1
     simp only [↓reduceDIte, dite_f] at hphase
     have hi := hphase.2
     unfold os_vault_v2_access_os_vlt_v2_import_ok_typed at hi
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hadz, w_1] at hi
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hadz, wl] at hi
     exact hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   · intro h2; subst h2
     simp only [show ¬ ((2 : Int) = 1) by omega, ↓reduceDIte, dite_f] at hphase
     have he := hphase.2
     unfold os_vault_v2_access_os_vlt_v2_export_ok_typed at he
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hp0, w_1] at he
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hp0, wl] at he
     exact he.2.2.2.1
   · intro h3; subst h3
     simp only [show ¬ ((3 : Int) = 1) by omega, show ¬ ((3 : Int) = 2) by omega,
@@ -740,7 +705,7 @@ theorem W11a_portability_no_plaintext_export_no_delegable
                wrap hrm, wrap hvs, wrap hsabs, w_0, w_1, w_2] at hphase
     have hr := hphase.2
     unfold os_vault_v2_access_os_vlt_v2_restore_ok_typed at hr
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hadz, w_1] at hr
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hadz, wl] at hr
     refine ⟨?_, ?_⟩
     · repeat (rcases hr with ⟨_, hr⟩)
       all_goals omega
@@ -768,24 +733,23 @@ theorem W11b_hw_uv1_user_only_anchor_bound_monotonic_sc
     (ph = 2 -> vs = 1 /\ u1 = 0 /\ u9 = lle /\ u11 <= u12 /\ u12 - u11 <= 300000) /\
     (ph = 3 -> vs = 1 /\ u0 = 1 /\ u1 = lle /\ u7 = u6 + 1) := by
   unfold os_whole_access_os_wc_vault_v2_hw_uv1_ok_typed at hok
-  simp only [dite_f, decide_eq_true_eq, wrap hph, wrap hv2e, wrap hcd, wrap hheld,
-             wrap ham, wrap hab, wrap hlb, wrap haep, wrap hlaep, wrap_and,
-             w_0, w_1, w_2, w_3, w_19, w_4194304, w_230686271] at hok
+  simp +decide only [dite_f, decide_eq_true_eq, wrap hph, wrap hv2e, wrap hcd, wrap hheld,
+             wrap ham, wrap hab, wrap hlb, wrap haep, wrap hlaep, wrap_and, wl] at hok
   obtain ⟨hv1, _, hcd19, _, _, hforb, _, habl, _, _, hlaep_ok, haepeq, hphase⟩ := hok
   have hle1 := ba_valid_id_elim hlaep hlaep_ok
   refine ⟨hv1, hcd19, hforb, habl, haepeq, hle1.1, ?_, ?_, ?_⟩
   · intro h1; subst h1
-    simp only [↓reduceDIte, dite_f, dite_t, Bool.or_eq_true, decide_eq_true_eq, wrap ham, w_1, w_2] at hphase
+    simp +decide only [reduceDIte, dite_f, dite_t, Bool.or_eq_true, decide_eq_true_eq, wrap ham, wl] at hphase
     exact hphase.1
   · intro h2; subst h2
     simp only [show ¬ ((2 : Int) = 1) by omega, ↓reduceDIte, dite_f] at hphase
     have hun := hphase.1
     unfold os_vault_access_os_vlt_state_unlocked_ok_typed at hun
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hvs, w_1] at hun
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hvs, wl] at hun
     have ha := hphase.2
     unfold os_vault_v2_access_os_vlt_v2_passkey_uv1_admit_ok_typed at ha
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hu1, wrap hu9, wrap hlle, wrap hu11, wrap hu12,
-               w_0, w_1, w_300000] at ha
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hu1, wrap hu9, wrap hlle,
+      wrap hu11, wrap hu12, wl] at ha
     have h11_id := vlt2_valid_id_elim hu11 ha.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
     have h12_id := vlt2_valid_id_elim hu12 ha.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
     have hdiff_in : inFix61 (u12 - u11) := fix_of (by omega) (by omega)
@@ -798,10 +762,11 @@ theorem W11b_hw_uv1_user_only_anchor_bound_monotonic_sc
                decide_eq_true_eq, wrap hu0, w_1] at hphase
     have hun := hphase.1
     unfold os_vault_access_os_vlt_state_unlocked_ok_typed at hun
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hvs, w_1] at hun
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hvs, wl] at hun
     have hs := hphase.2.2
     unfold os_vault_v2_access_os_vlt_v2_passkey_uv1_sign_ok_typed at hs
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hu1, wrap hlle, wrap hu6, wrap hu7, w_0, w_1, w_u32max] at hs
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hu1, wrap hlle, wrap hu6,
+      wrap hu7, wl] at hs
     have h6_lo := hs.2.2.2.2.2.2.2.2.2.1
     have h6_hi := hs.2.2.2.2.2.2.2.2.2.2.1
     have h6p1_in : inFix61 (u6 + 1) := fix_of (by omega) (by omega)
@@ -835,20 +800,18 @@ theorem W11c_sync_transit_blind_to_net_and_wireless
     (fk = 3 ->
       ad = 19 /\ aFxAndInt ah 230686271 = 0 /\ f1 = 1 /\ f2 = 1 /\ f4 = f3 + 1) := by
   unfold os_whole_access_os_wc_vault_v2_sync_transit_ok_typed at hok
-  simp only [dite_f, dite_t, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not,
-             wrap hfk, wrap hv2e, wrap hvse, wrap had, wrap hah, wrap htd, wrap hth, wrap hts4, wrap_and,
-             w_0, w_1, w_2, w_3, w_18, w_19, w_64, w_99, w_262152, w_35651584, w_37748736,
-             w_182452224, w_228388920, w_230686271] at hok
+  simp +decide only [dite_f, dite_t, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not,
+             wrap hfk, wrap hv2e, wrap hvse, wrap had, wrap hah, wrap htd, wrap hth, wrap hts4, wrap_and, wl] at hok
   obtain ⟨hv1, hs1, _, _, _, hphase⟩ := hok
   refine ⟨hv1, hs1, ?_, ?_, ?_⟩
   · intro h1; subst h1
-    simp only [↓reduceDIte, dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+    simp +decide only [reduceDIte, dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
                decide_eq_true_eq, decide_eq_false_iff_not,
-               wrap had, wrap hah, wrap htd, wrap hth, wrap hts4, wrap_and,
-               w_0, w_18, w_19, w_64, w_99, w_262152, w_35651584, w_182452224, w_228388920] at hphase
+               wrap had, wrap hah, wrap htd, wrap hth, wrap hts4, wrap_and, wl] at hphase
     obtain ⟨had18, _, hforb, ⟨_, ht18, ht19, ht64, _, _, htf, hts40⟩, hwire⟩ := hphase
     unfold os_vault_v2_access_os_vlt_v2_sync_wire_admit_ok_typed at hwire
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf0, wrap hf3, wrap hf18, w_0, w_1] at hwire
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf0, wrap hf3, wrap hf18,
+      wl] at hwire
     have h18b : (td != 18) = true := by simp [bne, ht18]
     have h19b : (td != 19) = true := by simp [bne, ht19]
     refine ⟨had18, hforb, h18b, h19b, ht64, htf, hts40, ?_, ?_, ?_⟩ <;> (
@@ -861,7 +824,8 @@ theorem W11c_sync_transit_blind_to_net_and_wireless
                w_0, w_18, w_19, w_64, w_99, w_262152, w_35651584, w_182452224, w_228388920] at hphase
     obtain ⟨had18, _, hforb, ⟨_, ht18, ht19, ht64, _, _, htf, hts40⟩, hctrl⟩ := hphase
     unfold os_vault_v2_access_os_vlt_v2_group_ctrl_recv_ok_typed at hctrl
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf0, wrap hf1, wrap hf2, w_0, w_1] at hctrl
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf0, wrap hf1, wrap hf2,
+      wl] at hctrl
     have h18b : (td != 18) = true := by simp [bne, ht18]
     have h19b : (td != 19) = true := by simp [bne, ht19]
     exact ⟨had18, hforb, h18b, h19b, ht64, htf, hts40, hctrl.2.1, hctrl.2.2.1, hctrl.2.2.2.1⟩
@@ -871,7 +835,8 @@ theorem W11c_sync_transit_blind_to_net_and_wireless
                w_0, w_19, w_37748736, w_230686271] at hphase
     obtain ⟨had19, _, hforb, hgop⟩ := hphase
     unfold os_vault_v2_access_os_vlt_v2_group_op_ok_typed at hgop
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf1, wrap hf2, wrap hf3, wrap hf4, w_0, w_1, w_max_id] at hgop
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hf1, wrap hf2, wrap hf3, wrap hf4,
+      wl] at hgop
     have hf3_lo := hgop.2.2.2.2.2.1
     have hf3_hi := hgop.2.2.2.2.2.2.1
     have hf3p1_in : inFix61 (f3 + 1) := fix_of (by omega) (by omega)
@@ -941,7 +906,7 @@ private theorem clip_elig_wrap_elim {h d : Int}
     (hok : os_ui_v2_sm_os_ui_v2_clip_eligible_dom_p_typed h d = true) :
     aFxWrap d = 3 \/ aFxWrap d = 4 \/ aFxWrap d = 5 \/ aFxWrap d = 6 := by
   unfold os_ui_v2_sm_os_ui_v2_clip_eligible_dom_p_typed at hok
-  simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w_3, w_4, w_5, w_6] at hok
+  simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   rcases hok.2 with ((h3 | h4) | h5) | h6
   · exact Or.inl h3
   · exact Or.inr (Or.inl h4)
@@ -976,15 +941,14 @@ theorem W12a_clipboard_builtin_only_tcb_mint_confined
     (op = 3 -> ad = c1 /\ (ad = 3 \/ ad = 4 \/ ad = 5 \/ ad = 6) /\
                (c5 = 1 -> c29 < 3 /\ c30 < 2)) := by
   unfold os_whole_access_os_wc_ui_v2_clipboard_ok_typed at hok
-  simp only [dite_f, decide_eq_true_eq, wrap hop, wrap had, wrap hah, wrap_and,
-             w_0, w_1, w_2, w_3, w_67108864, w_201256992] at hok
+  simp +decide only [dite_f, decide_eq_true_eq, wrap hop, wrap had, wrap hah, wrap_and, wl] at hok
   obtain ⟨_, hreq, hforb, hphase⟩ := hok
   refine ⟨hreq, hforb, ?_, ?_, ?_⟩
   · intro h1; subst h1
     simp only [↓reduceDIte, dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap had, wrap hc1] at hphase
     obtain ⟨heq, hw⟩ := hphase
     unfold os_ui_v2_sm_os_ui_v2_clip_write_ok_typed at hw
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hc8, wrap hc9, w_2, w_3] at hw
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hc8, wrap hc9, wl] at hw
     have hel := clip_elig_elim hc1 hw.2.2.2.2.1
     rw [heq]
     refine ⟨rfl, hel, ?_, ?_⟩ <;> (repeat (rcases hw with ⟨_, hw⟩); all_goals omega)
@@ -992,7 +956,8 @@ theorem W12a_clipboard_builtin_only_tcb_mint_confined
     simp only [show ¬ ((2 : Int) = 1) by omega, ↓reduceDIte, dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap had, wrap hc13] at hphase
     obtain ⟨heq, _, _, _, hm⟩ := hphase
     unfold os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed at hm
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hsm, wrap hc0, wrap hc9, wrap hc13, w_1] at hm
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hsm, wrap hc0, wrap hc9,
+      wrap hc13, wl] at hm
     obtain ⟨_, hsm1, _, _, hc0_1, _, _, _, _, _, _, _, _, hsel_p, hseq, _, _, _, hdel_p, hdeq, _⟩ := hm
     have hsel : c9 = 3 \/ c9 = 4 \/ c9 = 5 \/ c9 = 6 := by
       have hw := clip_elig_wrap_elim hsel_p
@@ -1007,7 +972,7 @@ theorem W12a_clipboard_builtin_only_tcb_mint_confined
                ↓reduceDIte, dite_f, Bool.and_eq_true, decide_eq_true_eq, wrap had, wrap hc1] at hphase
     obtain ⟨heq, hr⟩ := hphase
     unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed at hr
-    simp only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hc5, w_0, w_1] at hr
+    simp +decide only [dite_f, Bool.and_eq_true, decide_eq_true_eq, and_assoc, wrap hc5, wl] at hr
     have hel := clip_elig_elim hc1 hr.2.2.2.2.1
     refine ⟨heq, by rw [heq]; exact hel, ?_⟩
     intro hm1
@@ -1037,24 +1002,22 @@ theorem W12b_store_app_zero_non_ui_authority
                s19 = 0 /\ s20 = 0 /\ s21 = 0 /\ s22 = 0 /\ s23 = 0 /\ s10 >= s11) /\
     (ph = 2 -> s0 = 1 /\ 64 <= s5 /\ s5 <= 99 /\ s5 = s6 /\ s11 >= s10) := by
   unfold os_whole_access_os_wc_ui_v2_store_install_ok_typed at hok
-  simp only [dite_f, decide_eq_true_eq, wrap hph, wrap hih, wrap_and,
-             w_0, w_1, w_2, w_134217279, w_134217728] at hok
+  simp +decide only [dite_f, decide_eq_true_eq, wrap hph, wrap hih, wrap_and, wl] at hok
   obtain ⟨_, hreq, hforb, hphase⟩ := hok
   refine ⟨hreq, hforb, ?_, ?_⟩
   · intro h1; subst h1
     simp only [↓reduceDIte] at hphase
     unfold os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed os_ui_v2_sm_v2_in_p_typed at hphase
-    simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
-               wrap hs10, wrap hs11, wrap hs14, wrap hs19, wrap hs20, wrap hs21, wrap hs22, wrap hs23, wrap hs26, wrap hs27,
-               w_0, w_1, w_2, w_64, w_99] at hphase
+    simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
+               wrap hs10, wrap hs11, wrap hs14, wrap hs19, wrap hs20, wrap hs21, wrap hs22, wrap hs23, wrap hs26,
+                 wrap hs27, wl] at hphase
     repeat (rcases hphase with ⟨_, hphase⟩)
     all_goals omega
   · intro h2; subst h2
     simp only [show ¬ ((2 : Int) = 1) by omega, ↓reduceDIte] at hphase
     unfold os_ui_v2_sm_os_ui_v2_install_commit_ok_typed os_ui_v2_sm_v2_in_p_typed at hphase
-    simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
-               wrap hs0, wrap hs5, wrap hs6, wrap hs10, wrap hs11,
-               w_1, w_64, w_99] at hphase
+    simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
+               wrap hs0, wrap hs5, wrap hs6, wrap hs10, wrap hs11, wl] at hphase
     repeat (rcases hphase with ⟨_, hphase⟩)
     all_goals omega
 
@@ -1174,12 +1137,12 @@ theorem W12d_v3_epoch_advance_revokes_coherence
   · exfalso
     unfold os_whole_access_os_wc_v3_ext_coherent_p_typed at hcoh1 hcoh2
     unfold os_whole_access_os_wc_v3_ext_epoch_revokes_p_typed at hrev
-    simp only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
+    simp +decide only [dite_f, dite_t, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc,
                wrap hsubs, wrap hcd, wrap hg1, wrap hb1, wrap hlb, wrap hlg,
                wrap hrv6, wrap hrsg, wrap hrvs, wrap hrae, wrap hrus, wrap hrum,
                wrap hv61, wrap hsg1, wrap hvs1, wrap hae1, wrap hus1, wrap hum1,
                wrap hb2, wrap hg2, wrap hv62, wrap hsg2, wrap hvs2, wrap hae2, wrap hus2, wrap hum2,
-               wrap_and, w_0, w_1, w_2, w_4, w_8, w_15] at hcoh1 hcoh2 hrev
+               wrap_and, wl] at hcoh1 hcoh2 hrev
     obtain ⟨_, _, _, _, _, hlb1, hlg1, _, _, _, _, _, _, hv6c1, hsgc1, hvsc1, husc1⟩ := hcoh1
     obtain ⟨_, _, _, _, _, hlb2, hlg2, _, _, _, _, _, _, hv6c2, hsgc2, hvsc2, husc2⟩ := hcoh2
     obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hbr⟩ := hrev

@@ -32,6 +32,15 @@ def boolToW (b : Bool) : W := if b then (1 : W) else (0 : W)
 def argWord (args : Slice) (i : Nat) : W :=
   BitVec.ofNat 64 (rdLE args.mem (8 * i) 8)
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem aFxWrap_of_inFix61 {w : W} (h : inFix61 w) : aFxWrap w.toInt = w.toInt := by
   dsimp only [aFxWrap, aFxHalf, aFxModVal, inFix61] at h ⊢
   by_cases hneg : w.toInt < 0
@@ -156,16 +165,6 @@ private theorem load_u64_lit (args : Slice) (k : Nat) (hk : k + 8 ≤ args.len.t
   simp only [Nat.add_zero, Nat.zero_add]
   rw [ite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; omega)]
 
-private theorem some_bool_of_iff {o : Option W} {b : Bool}
-    (hbin : o = some (0 : W) ∨ o = some (1 : W))
-    (hiff : o = some (1 : W) ↔ b = true) :
-    o = some (boolToW b) := by
-  cases b
-  · rcases hbin with h0 | h1
-    · exact h0
-    · exfalso; exact Bool.false_ne_true (hiff.mp h1)
-  · exact hiff.mpr rfl
-
 /-- **F1 (`os_net_zone_v4` equivalence on `inFix61`)**:
 for all four `inFix61` words `a, b, c, d`, the freestanding Typed Alien-S leaf
 `os_net_zone_v4` returns `some (BitVec.ofInt 64 z)` where `z` is the exact output
@@ -179,93 +178,12 @@ theorem F1_os_net_zone_v4_equiv (a b c d : W)
   have wb := aFxWrap_of_inFix61 hb
   have wc := aFxWrap_of_inFix61 hc
   have wd := aFxWrap_of_inFix61 hd
-  have hwrap : ∀ n : Int, 0 ≤ n → n ≤ 255 → aFxWrap n = n :=
-    fun n h0 h1 => aFxWrap_nonneg_small h0 (by dsimp only [aFxHalf]; omega)
-  unfold os_net_zone_v4 os_net_access_os_net_zone_v4_typed
-  unfold os_net_access_os_net_octet_p_typed os_net_access_os_net_v4_deny_p_typed
-  unfold os_net_access_os_net_v4_lan_p_typed
-  simp only [wa, wb, wc, wd, slt_decide, sle_decide, w_eq_decide,
-             show (0 : W).toInt = 0 from rfl, show (2 : W).toInt = 2 from rfl,
-             show (10 : W).toInt = 10 from rfl, show (16 : W).toInt = 16 from rfl,
-             show (18 : W).toInt = 18 from rfl, show (19 : W).toInt = 19 from rfl,
-             show (31 : W).toInt = 31 from rfl, show (48 : W).toInt = 48 from rfl,
-             show (51 : W).toInt = 51 from rfl, show (52 : W).toInt = 52 from rfl,
-             show (63 : W).toInt = 63 from rfl, show (64 : W).toInt = 64 from rfl,
-             show (88 : W).toInt = 88 from rfl, show (99 : W).toInt = 99 from rfl,
-             show (100 : W).toInt = 100 from rfl, show (113 : W).toInt = 113 from rfl,
-             show (127 : W).toInt = 127 from rfl, show (129 : W).toInt = 129 from rfl,
-             show (168 : W).toInt = 168 from rfl, show (169 : W).toInt = 169 from rfl,
-             show (172 : W).toInt = 172 from rfl, show (175 : W).toInt = 175 from rfl,
-             show (192 : W).toInt = 192 from rfl, show (193 : W).toInt = 193 from rfl,
-             show (196 : W).toInt = 196 from rfl, show (198 : W).toInt = 198 from rfl,
-             show (200 : W).toInt = 200 from rfl, show (203 : W).toInt = 203 from rfl,
-             show (224 : W).toInt = 224 from rfl, show (254 : W).toInt = 254 from rfl,
-             show (255 : W).toInt = 255 from rfl,
-             hwrap 0 (by omega) (by omega), hwrap 2 (by omega) (by omega),
-             hwrap 10 (by omega) (by omega), hwrap 16 (by omega) (by omega),
-             hwrap 18 (by omega) (by omega), hwrap 19 (by omega) (by omega),
-             hwrap 31 (by omega) (by omega), hwrap 48 (by omega) (by omega),
-             hwrap 51 (by omega) (by omega), hwrap 52 (by omega) (by omega),
-             hwrap 63 (by omega) (by omega), hwrap 64 (by omega) (by omega),
-             hwrap 88 (by omega) (by omega), hwrap 99 (by omega) (by omega),
-             hwrap 100 (by omega) (by omega), hwrap 113 (by omega) (by omega),
-             hwrap 127 (by omega) (by omega), hwrap 129 (by omega) (by omega),
-             hwrap 168 (by omega) (by omega), hwrap 169 (by omega) (by omega),
-             hwrap 172 (by omega) (by omega), hwrap 175 (by omega) (by omega),
-             hwrap 192 (by omega) (by omega), hwrap 193 (by omega) (by omega),
-             hwrap 196 (by omega) (by omega), hwrap 198 (by omega) (by omega),
-             hwrap 200 (by omega) (by omega), hwrap 203 (by omega) (by omega),
-             hwrap 224 (by omega) (by omega), hwrap 254 (by omega) (by omega),
-             hwrap 255 (by omega) (by omega)]
-  split
-  · rename_i hbad
-    simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad
-    have hnot : (if h : (decide (a.toInt ≥ 0) && decide (a.toInt ≤ 255)) = true then
-                   if h : (decide (b.toInt ≥ 0) && decide (b.toInt ≤ 255)) = true then
-                     if h : (decide (c.toInt ≥ 0) && decide (c.toInt ≤ 255)) = true then
-                       decide (d.toInt ≥ 0) && decide (d.toInt ≤ 255)
-                     else false
-                   else false
-                 else false) = false := by
-      split <;> try rfl
-      · split <;> try rfl
-        · split <;> try rfl
-          · simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at *
-            omega
-    rw [hnot]; rfl
-  · rename_i hok
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hok
-    have hoct : (if h : (decide (a.toInt ≥ 0) && decide (a.toInt ≤ 255)) = true then
-                   if h : (decide (b.toInt ≥ 0) && decide (b.toInt ≤ 255)) = true then
-                     if h : (decide (c.toInt ≥ 0) && decide (c.toInt ≤ 255)) = true then
-                       decide (d.toInt ≥ 0) && decide (d.toInt ≤ 255)
-                     else false
-                   else false
-                 else false) = true := by
-      have ha' : (decide (a.toInt ≥ 0) && decide (a.toInt ≤ 255)) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      have hb' : (decide (b.toInt ≥ 0) && decide (b.toInt ≤ 255)) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      have hc' : (decide (c.toInt ≥ 0) && decide (c.toInt ≤ 255)) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      have hd' : (decide (d.toInt ≥ 0) && decide (d.toInt ≤ 255)) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      simp [ha', hb', hc', hd']
-    rw [hoct]
-    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
-    -- Both deny and lan boolean expressions are identical up to || / && associativity!
-    simp only [show decide (224 ≤ a.toInt) = decide (a.toInt ≥ 224) from rfl,
-               show decide (18 ≤ b.toInt) = decide (b.toInt ≥ 18) from rfl,
-               show decide (64 ≤ b.toInt) = decide (b.toInt ≥ 64) from rfl,
-               show decide (16 ≤ b.toInt) = decide (b.toInt ≥ 16) from rfl,
-               Bool.or_assoc, Bool.and_assoc]
-    split
-    · rfl
-    · split
-      · rename_i h127; rw [decide_eq_true_eq] at h127; rw [dite_eq_left h127]; rfl
-      · rename_i hn127; rw [decide_eq_true_eq] at hn127; rw [dite_eq_right hn127]
-        split <;> rfl
+  unfold os_net_zone_v4 os_net_access_os_net_zone_v4_typed os_net_access_os_net_octet_p_typed
+    os_net_access_os_net_v4_deny_p_typed os_net_access_os_net_v4_lan_p_typed
+  simp +decide only [wa, wb, wc, wd, slt_decide, sle_decide, w_eq_decide, wl, BitVec.reduceToInt, dite_eq_ite,
+    Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    apply_ite (BitVec.ofInt 64), BitVec.reduceOfInt]
+  grind
 
 /-- **F2 (`os_net_prov_ok` equivalence on `inFix61`)**:
 for all four `inFix61` words `dom_hwm, dom_fhwm, dom_sinks, req_sink`, the freestanding
@@ -282,82 +200,13 @@ theorem F2_os_net_prov_ok_equiv (dom_hwm dom_fhwm dom_sinks req_sink : W)
   have wf := aFxWrap_of_inFix61 hf
   have ws := aFxWrap_of_inFix61 hs
   have wr := aFxWrap_of_inFix61 hr
-  unfold os_net_prov_ok os_net_access_os_net_prov_ok_typed os_net_access_os_net_mask_p_typed
-  simp only [wh, wf, ws, wr, slt_decide, sle_decide, w_eq_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (2 : W).toInt = 2 from rfl,
-             show (3 : W).toInt = 3 from rfl, show (4 : W).toInt = 4 from rfl,
-             show (8 : W).toInt = 8 from rfl, show (16 : W).toInt = 16 from rfl,
-             show (63 : W).toInt = 63 from rfl]
-  have hwrap : ∀ n : Int, 0 ≤ n → n ≤ 63 → aFxWrap n = n :=
-    fun n h0 h1 => aFxWrap_nonneg_small h0 (by dsimp only [aFxHalf]; omega)
-  simp only [hwrap 0 (by omega) (by omega), hwrap 2 (by omega) (by omega),
-             hwrap 3 (by omega) (by omega), hwrap 4 (by omega) (by omega),
-             hwrap 8 (by omega) (by omega), hwrap 16 (by omega) (by omega),
-             hwrap 63 (by omega) (by omega)]
-  split
-  · rename_i hbad
-    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hbad
-    have hfalse : (if h : (decide (dom_hwm.toInt ≥ 0) && decide (dom_hwm.toInt ≤ 4)) = true then
-                     if h : (decide (dom_fhwm.toInt ≥ 0) && decide (dom_fhwm.toInt ≤ 4)) = true then
-                       if h : (decide (dom_sinks.toInt ≥ 0) && decide (dom_sinks.toInt ≤ 63)) = true then
-                         if h : (decide (req_sink.toInt = 8) || decide (req_sink.toInt = 16)) = true then
-                           if h : dom_hwm.toInt < 3 then
-                             if h : dom_fhwm.toInt < 2 then
-                               if h : (!(decide (dom_hwm.toInt = 2) && decide (req_sink.toInt = 16))) = true then
-                                 decide (aFxWrap (aFxAndInt dom_sinks.toInt req_sink.toInt) = req_sink.toInt)
-                               else false
-                             else false
-                           else false
-                         else false
-                       else false
-                     else false
-                   else false) = false := by
-      split <;> try rfl
-      split <;> try rfl
-      split <;> try rfl
-      split <;> try rfl
-      simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at *
-      omega
-    rw [hfalse]; rfl
-  · rename_i hok
-    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, not_or, not_and] at hok
-    have hband := w_and_toInt_small (by omega : 0 ≤ dom_sinks.toInt) (by omega : dom_sinks.toInt ≤ 63)
-                    (by omega : 0 ≤ req_sink.toInt) (by omega : req_sink.toInt ≤ 63)
-    have hband_rng := aFxAndInt_nonneg_le (by omega : 0 ≤ dom_sinks.toInt) (by omega : dom_sinks.toInt ≤ 63)
-                        (by omega : 0 ≤ req_sink.toInt) (by omega : req_sink.toInt ≤ 63)
-    have hband_w := hwrap (aFxAndInt dom_sinks.toInt req_sink.toInt) hband_rng.1 hband_rng.2
-    rw [hband, hband_w]
-    have h1 : (decide (dom_hwm.toInt ≥ 0) && decide (dom_hwm.toInt ≤ 4)) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    have h2 : (decide (dom_fhwm.toInt ≥ 0) && decide (dom_fhwm.toInt ≤ 4)) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    have h3 : (decide (dom_sinks.toInt ≥ 0) && decide (dom_sinks.toInt ≤ 63)) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    have h4 : (decide (req_sink.toInt = 8) || decide (req_sink.toInt = 16)) = true := by
-      simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
-    rw [dite_eq_left h1, dite_eq_left h2, dite_eq_left h3, dite_eq_left h4]
-    split
-    · rename_i hf2
-      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hf2
-      have hres : (if h : dom_hwm.toInt < 3 then
-                     if h : dom_fhwm.toInt < 2 then
-                       if h : (!(decide (dom_hwm.toInt = 2) && decide (req_sink.toInt = 16))) = true then
-                         decide (aFxAndInt dom_sinks.toInt req_sink.toInt = req_sink.toInt)
-                       else false
-                     else false
-                   else false) = false := by
-        split <;> try rfl
-        split <;> try rfl
-        split <;> try rfl
-        simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not] at *
-        omega
-      rw [hres]; rfl
-    · rename_i ht2
-      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, not_or, not_and] at ht2
-      rw [dite_eq_left (by omega), dite_eq_left (by omega)]
-      have hn216 : (!(decide (dom_hwm.toInt = 2) && decide (req_sink.toInt = 16))) = true := by
-        simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
-      rw [dite_eq_left hn216, decide_eq_true (by omega)]; rfl
+  unfold os_net_prov_ok os_net_access_os_net_prov_ok_typed os_net_access_os_net_mask_p_typed boolToW
+  simp +decide only [wh, wf, ws, wr, slt_decide, sle_decide, w_eq_decide, w_ne_decide, wl, BitVec.reduceToInt,
+    dite_eq_ite, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true']
+  have hb := fun (h1 : 0 <= dom_sinks.toInt) (h2 : dom_sinks.toInt <= 63) (h3 : 0 <= req_sink.toInt)
+    (h4 : req_sink.toInt <= 63) => And.intro (w_and_toInt_small h1 h2 h3 h4) (aFxAndInt_nonneg_le h1 h2 h3 h4)
+  have hw := fun (n : Int) (h0 : 0 <= n) (h1 : n <= 63) => aFxWrap_nonneg_small h0 (by dsimp only [aFxHalf]; omega)
+  grind
 
 /-- **F3 (`os_net_zone_ok` equivalence on `inFix61`)**:
 for all four `inFix61` words `zone, cap_zones, untrusted, lo_dev`, the freestanding
@@ -544,8 +393,7 @@ private theorem dial_tail_eq (c1 : Bool) (c_sink prov_ok : Bool) (cr : Int) :
   all_goals
     try rfl
   all_goals
-    simp only [boolToW, show (1 : W).toInt = 1 from rfl, Bool.not_true, Bool.not_false,
-               Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
+    simp +decide only [reduceIte, reduceDIte]
     try rfl
   by_cases hcr : 1 ≤ cr ∧ cr ≤ 4503599627370495
   · have h1 : (decide (cr < 1) || decide (4503599627370495 < cr)) = false := by
@@ -592,40 +440,17 @@ private theorem cap_live_guard_equiv
         cap_owner.toInt caller_dom.toInt cap_gen.toInt caller_gen.toInt
         cap_net_ep.toInt live_net_ep.toInt cap_slot_ep.toInt live_slot_ep.toInt
         now_ms.toInt lease_exp.toInt quarantined.toInt := by
-  have hwrap : ∀ n : Int, 0 ≤ n → n ≤ 4503599627370495 → aFxWrap n = n :=
-    fun n ha hb => aFxWrap_nonneg_small ha (by dsimp only [aFxHalf]; omega)
   unfold os_net_access_os_net_cap_live_p_typed os_net_access_os_net_cap_live_nq_p_typed
-  unfold os_net_access_os_net_valid_id_p_typed os_net_access_os_net_lease_ok_typed
-  unfold os_net_access_os_net_valid_ts_p_typed
-  simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
-             aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5,
-             aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
-             aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11,
-             aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 4503599627370495 (by omega) (by omega),
-             slt_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (4503599627370495 : W).toInt = 4503599627370495 from rfl]
+    os_net_access_os_net_valid_id_p_typed os_net_access_os_net_lease_ok_typed os_net_access_os_net_valid_ts_p_typed
   apply Bool.eq_iff_iff.mpr
-  simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_false_iff,
-             Bool.and_eq_true, Bool.or_eq_true, dite_true_iff,
-             decide_eq_false_iff_not, decide_eq_true_eq]
-  constructor
-  · intro hl
-    rcases hl with ⟨ha, han, hq, hb1, hb2, hbeq, ho1, ho2, hoeq, hg1, hg2, hgeq,
-                    hn1, hn2, hneq, hs1, hs2, hseq, hnm0, hnm1, hle0, hle1, hlease⟩
-    refine ⟨⟨by omega, by omega, ⟨by omega, by omega⟩, by omega, ⟨by omega, by omega⟩, by omega,
-             ⟨by omega, by omega⟩, by omega, ⟨by omega, by omega⟩, by omega, ⟨by omega, by omega⟩,
-             by omega, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩, by omega⟩, by omega⟩
-  · intro hr
-    rcases hr with ⟨⟨ha, han, ⟨hb1, hb2⟩, hbeq, ⟨ho1, ho2⟩, hoeq,
-                     ⟨hg1, hg2⟩, hgeq, ⟨hn1, hn2⟩, hneq, ⟨hs1, hs2⟩, hseq,
-                     ⟨hnm0, hnm1⟩, ⟨hle0, hle1⟩, hlease⟩, hq⟩
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, by omega⟩
+  simp +decide only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+    aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
+    aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10,
+    aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14, wl,
+    slt_decide, w_ne_decide, BitVec.reduceToInt, Bool.not_eq_true', Bool.or_eq_false_iff,
+    Bool.and_eq_false_iff, Bool.and_eq_true, Bool.or_eq_true, dite_true_iff, decide_eq_false_iff_not,
+    decide_eq_true_eq]
+  grind
 
 /-- Helper: exact equivalence of the second guard block in F4 (dom_untrusted, kind, ops, flags, sinks). -/
 private theorem dial_block2_equiv
@@ -655,17 +480,8 @@ private theorem dial_block2_equiv
     fun n ha hb => aFxWrap_nonneg_small ha (by dsimp only [aFxHalf]; omega)
   unfold os_net_access_os_net_flag_p_typed os_net_access_os_net_ops_shape_p_typed
   unfold os_net_access_os_net_mask_p_typed os_net_access_os_net_sinks_shape_p_typed
-  simp only [aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hk, aFxWrap_of_inFix61 ho,
-             aFxWrap_of_inFix61 hf, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hr,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 2 (by omega) (by omega), hwrap 3 (by omega) (by omega),
-             hwrap 4 (by omega) (by omega), hwrap 7 (by omega) (by omega),
-             hwrap 63 (by omega) (by omega),
-             slt_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (2 : W).toInt = 2 from rfl, show (3 : W).toInt = 3 from rfl,
-             show (4 : W).toInt = 4 from rfl, show (7 : W).toInt = 7 from rfl,
-             show (63 : W).toInt = 63 from rfl]
+  simp +decide only [aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hk, aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 hf,
+    aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hr, slt_decide, w_ne_decide, BitVec.reduceToInt, wl]
   apply Bool.eq_iff_iff.mpr
   simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_false_iff,
              Bool.and_eq_true, Bool.or_eq_true, decide_eq_false_iff_not, decide_eq_true_eq]
@@ -760,16 +576,9 @@ private theorem dial_block3_equiv
   unfold os_net_access_os_net_scheme_tls_ok_typed os_net_access_os_net_bit_p_typed
   unfold os_net_access_os_net_cap_scheme_tls_p_typed os_net_access_os_net_mask_p_typed
   unfold os_net_access_os_net_port_ok_typed os_net_access_os_net_flag_p_typed
-  simp only [aFxWrap_of_inFix61 hcs, aFxWrap_of_inFix61 hct, aFxWrap_of_inFix61 hp1,
-             aFxWrap_of_inFix61 hp2, aFxWrap_of_inFix61 hrs, aFxWrap_of_inFix61 hrp,
-             aFxWrap_of_inFix61 hhm, aFxWrap_of_inFix61 hhi,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 3 (by omega) (by omega), hwrap 32 (by omega) (by omega),
-             hwrap 63 (by omega) (by omega), hwrap 65535 (by omega) (by omega),
-             slt_decide, w_eq_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (3 : W).toInt = 3 from rfl, show (32 : W).toInt = 32 from rfl,
-             show (63 : W).toInt = 63 from rfl, show (65535 : W).toInt = 65535 from rfl]
+  simp +decide only [aFxWrap_of_inFix61 hcs, aFxWrap_of_inFix61 hct, aFxWrap_of_inFix61 hp1, aFxWrap_of_inFix61 hp2,
+    aFxWrap_of_inFix61 hrs, aFxWrap_of_inFix61 hrp, aFxWrap_of_inFix61 hhm, aFxWrap_of_inFix61 hhi, slt_decide,
+      w_eq_decide, w_ne_decide, BitVec.reduceToInt, wl]
   apply Bool.eq_iff_iff.mpr
   simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_false_iff,
              Bool.and_eq_true, Bool.or_eq_true, dite_true_iff,
@@ -802,9 +611,8 @@ private theorem dial_block3_equiv
                    (by omega : 0 ≤ req_scheme.toInt) (by omega : req_scheme.toInt ≤ 63)
     rw [ha_pow] at hrpow; rw [ha_7, h7w] at ht0; rw [ha_56, h56w] at htn0; rw [ha_s] at hband
     have hsw : aFxWrap (req_scheme.toInt - 1) = req_scheme.toInt - 1 := hwrap _ (by omega) (by omega)
-    simp only [aFxSubInt, aFxWrap_of_inFix61 hrs, hwrap 1 (by omega) (by omega), hsw,
-               hwrap _ hr_pow.1 (by omega), hwrap _ hr_7.1 (by omega),
-               hwrap _ hr_56.1 (by omega), hwrap _ hr_s.1 (by omega)]
+    simp +decide only [aFxSubInt, aFxWrap_of_inFix61 hrs, hsw, hwrap _ hr_pow.1 (by omega), hwrap _ hr_7.1 (by omega),
+      hwrap _ hr_56.1 (by omega), hwrap _ hr_s.1 (by omega), wl]
     refine ⟨⟨⟨⟨⟨⟨⟨by omega, by omega⟩, by omega⟩, ⟨by omega, by omega, ⟨by omega, by omega⟩, ?_⟩, by omega⟩,
                ⟨⟨⟨by omega, by omega⟩, by omega⟩, by omega⟩⟩, by omega⟩, by omega⟩, by omega⟩
     by_cases hz : cap_tls.toInt = 0
@@ -836,9 +644,8 @@ private theorem dial_block3_equiv
     have hr_s := aFxAndInt_nonneg_le (by omega : 0 ≤ cap_schemes.toInt) (by omega : cap_schemes.toInt ≤ 63)
                    (by omega : 0 ≤ req_scheme.toInt) (by omega : req_scheme.toInt ≤ 63)
     have hsw : aFxWrap (req_scheme.toInt - 1) = req_scheme.toInt - 1 := hwrap _ (by omega) (by omega)
-    simp only [aFxSubInt, aFxWrap_of_inFix61 hrs, hwrap 1 (by omega) (by omega), hsw,
-               hwrap _ hr_pow.1 (by omega), hwrap _ hr_7.1 (by omega),
-               hwrap _ hr_56.1 (by omega), hwrap _ hr_s.1 (by omega)] at hrpow hct_chk hband
+    simp +decide only [aFxSubInt, aFxWrap_of_inFix61 hrs, hsw, hwrap _ hr_pow.1 (by omega), hwrap _ hr_7.1 (by omega),
+      hwrap _ hr_56.1 (by omega), hwrap _ hr_s.1 (by omega), wl] at hrpow hct_chk hband
     rw [ha_pow, ha_7, ha_56, ha_s, h7w, h56w]
     by_cases hz : cap_tls.toInt = 0
     · rw [dite_eq_left hz, decide_eq_true_eq] at hct_chk
@@ -892,16 +699,8 @@ private theorem dial_tail_zones (w15 w16 w17 w18 w22 w25 w29 w31 w35 : W)
     (if (w31 == (1 : W)) = true then (8 : W) else (16 : W)) h16 h17 h18 hzsink_in
   rw [hpr, Option.bind_some]
   unfold os_net_access_os_net_zone_sink_typed os_net_access_os_net_valid_ts_p_typed
-  simp only [aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h25, aFxWrap_of_inFix61 h29,
-             aFxWrap_of_inFix61 h31, aFxWrap_of_inFix61 h35,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 2 (by omega) (by omega), hwrap 3 (by omega) (by omega),
-             hwrap 8 (by omega) (by omega), hwrap 4503599627370495 (by omega) (by omega),
-             slt_decide, sle_decide, w_eq_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (2 : W).toInt = 2 from rfl, show (3 : W).toInt = 3 from rfl,
-             show (8 : W).toInt = 8 from rfl,
-             show (4503599627370495 : W).toInt = 4503599627370495 from rfl]
+  simp +decide only [aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h25, aFxWrap_of_inFix61 h29, aFxWrap_of_inFix61 h31,
+    aFxWrap_of_inFix61 h35, slt_decide, sle_decide, w_eq_decide, w_ne_decide, BitVec.reduceToInt, wl]
   have hband8 := w_and_toInt_small (by omega : 0 ≤ w22.toInt) hsinks_rng.2
                    (by decide : 0 ≤ (8 : W).toInt) (by decide : (8 : W).toInt ≤ 63)
   have hband16 := w_and_toInt_small (by omega : 0 ≤ w22.toInt) hsinks_rng.2
@@ -1183,18 +982,12 @@ private theorem stream_live_guard_equiv
   unfold os_net_access_os_net_stream_live_p_typed os_net_access_os_net_flag_p_typed
   unfold os_net_access_os_net_valid_id_p_typed os_net_access_os_net_lease_ok_typed
   unfold os_net_access_os_net_valid_ts_p_typed
-  simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
-             aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5,
-             aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
-             aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11,
-             aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14,
-             aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h16, aFxWrap_of_inFix61 h17,
-             aFxWrap_of_inFix61 h18, aFxWrap_of_inFix61 h19,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 4503599627370495 (by omega) (by omega),
-             slt_decide, w_ne_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (4503599627370495 : W).toInt = 4503599627370495 from rfl]
+  simp +decide only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
+    aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
+      aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12,
+        aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14, aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h16,
+          aFxWrap_of_inFix61 h17, aFxWrap_of_inFix61 h18, aFxWrap_of_inFix61 h19, slt_decide, w_ne_decide,
+            BitVec.reduceToInt, wl]
   apply Bool.eq_iff_iff.mpr
   simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_false_iff,
              decide_eq_false_iff_not]
@@ -1240,13 +1033,8 @@ private theorem chunk_admit_guard_equiv (cur len_w limit : W)
   have hwrap : ∀ n : Int, 0 ≤ n → n ≤ 4503599627370495 → aFxWrap n = n :=
     fun n ha hb => aFxWrap_nonneg_small ha (by dsimp only [aFxHalf]; omega)
   unfold os_net_access_os_net_chunk_admit_typed os_net_access_os_net_valid_ts_p_typed
-  simp only [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hm,
-             hwrap 0 (by omega) (by omega), hwrap 1 (by omega) (by omega),
-             hwrap 65536 (by omega) (by omega), hwrap 4503599627370495 (by omega) (by omega),
-             slt_decide,
-             show (0 : W).toInt = 0 from rfl, show (1 : W).toInt = 1 from rfl,
-             show (65536 : W).toInt = 65536 from rfl,
-             show (4503599627370495 : W).toInt = 4503599627370495 from rfl]
+  simp +decide only [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hm, slt_decide,
+    BitVec.reduceToInt, wl]
   apply Bool.eq_iff_iff.mpr
   simp only [Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not]
   constructor
@@ -1402,9 +1190,8 @@ theorem F6_os_net_rx_chunk_ok_equiv (args : Slice)
         aFxWrap_nonneg_small (by omega : 0 ≤ (3 : Int)) (by dsimp only [aFxHalf]; omega),
         slt_decide, slt_decide]
     apply Bool.eq_iff_iff.mpr
-    simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_true,
-               decide_eq_false_iff_not, decide_eq_true_eq,
-               show (0 : W).toInt = 0 from rfl, show (3 : W).toInt = 3 from rfl]
+    simp +decide only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_true, decide_eq_false_iff_not,
+      decide_eq_true_eq, BitVec.reduceToInt]
     omega
   have hsnk : (!(BitVec.slt (argWord args 21) (0 : W) || BitVec.slt (63 : W) (argWord args 21))) =
               os_net_access_os_net_mask_p_typed (argWord args 21).toInt 63 := by
@@ -1414,9 +1201,8 @@ theorem F6_os_net_rx_chunk_ok_equiv (args : Slice)
         aFxWrap_nonneg_small (by omega : 0 ≤ (63 : Int)) (by dsimp only [aFxHalf]; omega),
         slt_decide, slt_decide]
     apply Bool.eq_iff_iff.mpr
-    simp only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_true,
-               decide_eq_false_iff_not, decide_eq_true_eq,
-               show (0 : W).toInt = 0 from rfl, show (63 : W).toInt = 63 from rfl]
+    simp +decide only [Bool.not_eq_true', Bool.or_eq_false_iff, Bool.and_eq_true, decide_eq_false_iff_not,
+      decide_eq_true_eq, BitVec.reduceToInt]
     omega
   unfold os_net_access_os_net_rx_chunk_ok_typed
   rw [hsl, hch]

@@ -28,6 +28,15 @@ def inFix61 (n : Int) : Prop :=
 -- 1. Fixnum wrap, literal reduction, and boolean flattening helpers
 -- ===========================================================================
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -62,10 +71,6 @@ private theorem dite_true_iff {p : Prop} [Decidable p] {e : Bool} :
     ((if _h : p then e else false) = true) <-> (p /\ e = true) := by
   by_cases hp : p <;> simp [hp]
 
-private theorem dite_false_iff {p : Prop} [Decidable p] {e : Bool} :
-    ((if _h : p then e else false) = false) <-> (p -> e = false) := by
-  by_cases hp : p <;> simp [hp]
-
 private theorem dite_true_left_iff {p : Prop} [Decidable p] {e : Bool} :
     ((if _h : p then true else e) = true) <-> (p \/ e = true) := by
   by_cases hp : p <;> simp [hp]
@@ -75,19 +80,7 @@ private theorem valid_id_imp {x : Int} (hx : inFix61 x)
     1 <= x /\ x <= 4503599627370495 := by
   unfold os_vault_access_os_vlt_valid_id_p_typed at h
   simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hx] at h
-  have h1 : aFxWrap 1 = 1 := rfl
-  have hmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [h1, hmax] at h
-  omega
-
-private theorem valid_ts_imp {x : Int} (hx : inFix61 x)
-    (h : os_vault_access_os_vlt_valid_ts_p_typed x = true) :
-    0 <= x /\ x <= 4503599627370495 := by
-  unfold os_vault_access_os_vlt_valid_ts_p_typed at h
-  simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hx] at h
-  have h0 : aFxWrap 0 = 0 := rfl
-  have hmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [h0, hmax] at h
+  simp +decide only [wl] at h
   omega
 
 private theorem lease_time_imp {now_ms exp_ms : Int} (hn : inFix61 now_ms) (he : inFix61 exp_ms)
@@ -104,11 +97,7 @@ private theorem app_dom_imp {d : Int} (hd : inFix61 d)
     (3 <= d /\ d <= 13) \/ (64 <= d /\ d <= 1048575) := by
   unfold os_vault_access_os_vlt_app_dom_p_typed at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, W hd] at h
-  have h3 : aFxWrap 3 = 3 := rfl
-  have h13 : aFxWrap 13 = 13 := rfl
-  have h64 : aFxWrap 64 = 64 := rfl
-  have hm : aFxWrap 1048575 = 1048575 := rfl
-  rw [h3, h13, h64, hm] at h
+  simp +decide only [wl] at h
   omega
 
 private theorem action_receipt_imp
@@ -123,10 +112,7 @@ private theorem action_receipt_imp
   unfold os_vault_access_os_vlt_action_receipt_ok_typed at h
   simp only [dite_true_iff, decide_eq_true_eq, W h1, W h2, W h3, W h4, W h5, W h6,
              W h7, W h8, W h9, W h10, W h11, W h12, W h13, W h14] at h
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w7 : aFxWrap 7 = 7 := rfl
-  have w18 : aFxWrap 18 = 18 := rfl
-  rw [w1, w7, w18] at h
+  simp +decide only [wl] at h
   have hn := valid_id_imp h13 h.2.2.2.2.2.2.2.2.2.2.2.1
   have he := valid_id_imp h14 h.2.2.2.2.2.2.2.2.2.2.2.2.1
   omega
@@ -150,11 +136,7 @@ private theorem lease_live_imp
   simp only [dite_true_iff, decide_eq_true_eq, W hb, W hlb, W hle, W hlle, W hde, W hlde,
              W hpe, W hlpe, W hla, W had, W hlad, W hag, W hlag, W heid, W hleid, W hpv,
              W hlpv, W hlm, W hrm, W huc, W hmu, W hnm, W hem, W hds, W hvs, W hqs, W hfro] at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  have w8 : aFxWrap 8 = 8 := rfl
-  rw [w0, w1, w5, w8] at h
+  simp +decide only [wl] at h
   rcases h with ⟨_, r1, _, r2, _, r3, _, r4, r5, _, r6, _, r7, _, r8, _, r9, r10, r11, r12,
                  r13, r14, r15, r16, r17, r18, r19, r20⟩
   have ht := lease_time_imp hnm hem r20
@@ -179,7 +161,7 @@ theorem V1_agent_zero_reveal_and_crud :
     unfold os_vault_access_os_vlt_reveal_ok_typed
     have w0 : aFxWrap 0 = 0 := rfl
     have w19 : aFxWrap 19 = 19 := rfl
-    simp only [W hcd, W hcu, w0, w19]
+    simp +decide only [W hcd, W hcu, wl]
     rcases hbad with h1 | h2
     · simp [h1]
     · by_cases hcd19 : cd = 19 <;> simp [hcd19, h2]
@@ -187,7 +169,7 @@ theorem V1_agent_zero_reveal_and_crud :
     unfold os_vault_access_os_vlt_entry_crud_ok_typed
     have w0 : aFxWrap 0 = 0 := rfl
     have w19 : aFxWrap 19 = 19 := rfl
-    simp only [W hcd, W hcu, w0, w19]
+    simp +decide only [W hcd, W hcu, wl]
     rcases hbad with h1 | h2
     · simp [h1]
     · by_cases hcd19 : cd = 19 <;> simp [hcd19, h2]
@@ -201,13 +183,7 @@ theorem V2_non_exportable_and_os_no_reveal
   cases hres : os_vault_access_os_vlt_reveal_ok_typed cd cu uk ck ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp
   · rfl
   · unfold os_vault_access_os_vlt_reveal_ok_typed at hres
-    have w5 : aFxWrap 5 = 5 := rfl
-    have w6 : aFxWrap 6 = 6 := rfl
-    have w7 : aFxWrap 7 = 7 := rfl
-    have w8 : aFxWrap 8 = 8 := rfl
-    have w10 : aFxWrap 10 = 10 := rfl
-    have w11 : aFxWrap 11 = 11 := rfl
-    simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq, W hck, w5, w6, w7, w8, w10, w11] at hres
+    simp +decide only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq, W hck, wl] at hres
     rcases hres with ⟨_, _, _, _, hk, _⟩
     omega
 
@@ -229,9 +205,8 @@ theorem V3_no_os_agent_delegation_and_sink_exclusion :
       have w0 : aFxWrap 0 = 0 := rfl
       have w2 : aFxWrap 2 = 2 := rfl
       have w3 : aFxWrap 3 = 3 := rfl
-      have w5 : aFxWrap 5 = 5 := rfl
-      simp only [dite_true_iff, dite_true_left_iff, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
-                 decide_eq_false_iff_not, decide_eq_true_eq, W had, W hais, W hcat, w0, w2, w3, w5] at hres
+      simp +decide only [dite_true_iff, dite_true_left_iff, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+                 decide_eq_false_iff_not, decide_eq_true_eq, W had, W hais, W hcat, wl] at hres
       rcases hres with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hne5⟩, hais0⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hbr⟩
       rcases hbr with ((((hb1 | hb2) | hb3) | hb4) | hb5) <;> omega
   · intro cd cu op uk oc cat ck od del tv mou rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp hcat hdel hc1 hd1
@@ -240,11 +215,10 @@ theorem V3_no_os_agent_delegation_and_sink_exclusion :
     · unfold os_vault_access_os_vlt_entry_crud_ok_typed os_vault_access_os_vlt_cat_kind_ok_p_typed at hres
       dsimp only at hres
       have w0 : aFxWrap 0 = 0 := rfl
-      have w1 : aFxWrap 1 = 1 := rfl
       have w2 : aFxWrap 2 = 2 := rfl
       have w3 : aFxWrap 3 = 3 := rfl
-      simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
-                 W hcat, W hdel, w0, w1, w2, w3] at hres
+      simp +decide only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
+                 W hcat, W hdel, wl] at hres
       rcases hres with ⟨_, _, _, _, _, _, _, ⟨_, hck⟩, _⟩
       omega
 
@@ -344,16 +318,10 @@ theorem V5_finite_narrowed_leases
              W hrst, W hnm, W hmexp, W hpmu, W hpmt, W ham, W hrqU, W hrqT, W hcU, W hcT] at hok
   rcases hok with ⟨_, hp1, hp2, hp3, hp4, _, _, _, _, _, _, _, _, _, hnmv, _, _, hcT1, hcTcap, hm, hcuP, hctP, htier⟩
   have hnmB := valid_id_imp hnm hnmv
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w8 : aFxWrap 8 = 8 := rfl
-  have w300k : aFxWrap 300000 = 300000 := rfl
-  have w900k : aFxWrap 900000 = 900000 := rfl
   have hmaxI : inFix61 4503599627370495 := by unfold inFix61; omega
   have hdiffI : inFix61 (4503599627370495 - nm) := by unfold inFix61; omega
   rw [W_sub hmaxI hnm hdiffI] at hcTcap
-  simp only [w1, w2, w3, w8, w300k, w900k, Bool.not_eq_true', decide_eq_false_iff_not] at hp1 hp2 hp3 hp4 hcT1 htier
+  simp +decide only [Bool.not_eq_true', decide_eq_false_iff_not, wl] at hp1 hp2 hp3 hp4 hcT1 htier
   have hsumI : inFix61 (nm + cT) := by unfold inFix61; omega
   rw [W_add hnm hcT hsumI] at hm
   omega
@@ -384,9 +352,7 @@ theorem V6_lock_quarantine_framed_ro_fence
     · unfold os_vault_access_os_vlt_lease_live_ok_typed at hres
       simp only [dite_true_iff, decide_eq_true_eq, W hle, W hlle, W hde, W hlde, W hpe, W hlpe,
                  W hla, W hds, W hvs, W hqs, W hfro, W huc, W hmu] at hres
-      have w0 : aFxWrap 0 = 0 := rfl
-      have w1 : aFxWrap 1 = 1 := rfl
-      rw [w0, w1] at hres
+      simp +decide only [wl] at hres
       rcases hres with ⟨_, _, _, rle, _, rde, _, rpe, rla, _, _, _, _, _, _, _, _, _, _, _, _, ruc, _, rds, rvs, rqs, rfro, rt⟩
       have ht := lease_time_imp hnm hem rt
       omega
@@ -441,17 +407,12 @@ theorem V8_browser_origin_path_and_ctl_pin
     ((am = 1 /\ ck = 1 /\ aom = 1 /\ apm = 1 /\ mip = 1 /\ cm = 1) \/
      (am = 3 /\ ck = 2 /\ aom = 1 /\ apm = 1 /\ mip = 1 /\ cm = 1 /\ tio = 1) \/
      (am = 2 /\ rim = 1 /\ cdcb = 1 /\ cdm = 1)) := by
-  unfold os_vault_access_os_vlt_blind_browser_ok_typed at hok
-  simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
-             W ham, W hddh, W hih, W htlf, W htv, W hom, W htsm, W hntm, W hdgm, W htd,
-             W hck, W haom, W hapm, W hmip, W hcm, W htio, W hrim, W hcdcb, W hcdm] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  rw [w0, w1, w2, w3] at hok
-  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, r1⟩, r2⟩, r3⟩, r4⟩, r5⟩, r6⟩, r7⟩, r8⟩, r9⟩, rbr⟩
-  rcases rbr with (rbr1 | rbr2) | rbr3 <;> omega
+  simp +decide only [os_vault_access_os_vlt_blind_browser_ok_typed, os_vault_access_os_vlt_lease_live_ok_typed,
+    os_vault_access_os_vlt_lease_time_ok_typed, os_vault_access_os_vlt_valid_id_p_typed, wl, W ham, W hddh, W hih,
+    W htlf, W htv, W hom, W htsm, W hntm, W hdgm, W htd, W hck, W haom, W hapm, W hmip, W hcm, W htio, W hrim,
+    W hcdcb, W hcdm, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- V9: Blind AlienNet HTTP header injection requires tls_mode in {1,2}, dial+session ok, no redirects, clean headers, allowed backend. -/
 theorem V9_net_tls_no_redirect_and_hdr_pin
@@ -465,15 +426,11 @@ theorem V9_net_tls_no_redirect_and_hdr_pin
              tm sni dial sess rhop mred om pcm ma caha bab = true) :
     am = 4 /\ (tm = 1 \/ tm = 2) /\ sni = 1 /\ dial = 1 /\ sess = 1 /\ rhop = 0 /\ mred = 0 /\
     om = 1 /\ pcm = 1 /\ ma = 1 /\ caha = 1 /\ bab = 1 := by
-  unfold os_vault_access_os_vlt_blind_net_ok_typed at hok
-  simp only [dite_true_iff, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
-             W ham, W htm, W hsni, W hdial, W hsess, W hrhop, W hmred, W hom, W hpcm, W hma, W hcaha, W hbab] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  rw [w0, w1, w2, w4] at hok
-  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, r1⟩, r2⟩, r3⟩, r4⟩, r5⟩, r6⟩, r7⟩, r8⟩, r9⟩, r10⟩, r11⟩, r12⟩
+  simp +decide only [os_vault_access_os_vlt_blind_net_ok_typed, os_vault_access_os_vlt_lease_live_ok_typed,
+    os_vault_access_os_vlt_lease_time_ok_typed, os_vault_access_os_vlt_valid_id_p_typed, wl, W ham, W htm, W hsni,
+    W hdial, W hsess, W hrhop, W hmred, W hom, W hpcm, W hma, W hcaha, W hbab, aFxAddInt, aFxSubInt, dite_eq_ite,
+    bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
   omega
 
 /-- V10: Blind native app handoff requires certified non-agent app domain, untrusted=0, sink_certified=1, fresh bound challenge. -/
@@ -492,10 +449,7 @@ theorem V10_app_handoff_isolation
   unfold os_vault_access_os_vlt_blind_app_ok_typed at hok
   simp only [dite_true_iff, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq,
              W had, W ham, W htd, W hltd, W htg, W hltg, W htu, W htsc, W haim, W hsreg, W hcfb] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  rw [w0, w1, w5] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨_, r1, rdom, r2, r3, _, r4, r5, r6, r7, r8, r9⟩
   have hrange := app_dom_imp htd rdom
   omega
@@ -511,19 +465,7 @@ theorem V11_vaultd_zero_network_and_profile_tiering
   unfold os_vault_access_os_vlt_profile_matrix_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
              W hpid, W hhvm, W hhngv, W htpm, W hwd] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  have w6 : aFxWrap 6 = 6 := rfl
-  have w7 : aFxWrap 7 = 7 := rfl
-  have w8 : aFxWrap 8 = 8 := rfl
-  have w9 : aFxWrap 9 = 9 := rfl
-  have w10 : aFxWrap 10 = 10 := rfl
-  have w11 : aFxWrap 11 = 11 := rfl
-  rw [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨_, _, _, _, rng, rbr⟩
   omega
 
@@ -539,12 +481,7 @@ theorem V12_unlock_backoff_and_clock_gate
   · unfold os_vault_access_os_vlt_unlock_admit_ok_typed at hres
     simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
                W hnm, W hbu, W hfs, W hpl, W hds, W hvs, W hqs, W hfro] at hres
-    have w0 : aFxWrap 0 = 0 := rfl
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w2 : aFxWrap 2 = 2 := rfl
-    have w128 : aFxWrap 128 = 128 := rfl
-    have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-    rw [w0, w1, w2, w128, wmax] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, r1, _, r2, _, _, r3, r4, r5, r6, r7, r8⟩
     omega
 
@@ -565,22 +502,13 @@ theorem V13_phase3_publish_fence
             (lm = 3 /\ tse ≠ 1)) :
     os_vault_access_os_vlt_publish_commit_ok_typed ps b lb le lle de lde ds vs qs fro lr nm em
       ad lad ag lag bg lbg eid leid pv lpv pe lpe td ltd tg ltg se lse lm rm tse = false := by
-  cases hres : os_vault_access_os_vlt_publish_commit_ok_typed ps b lb le lle de lde ds vs qs fro lr nm em
-      ad lad ag lag bg lbg eid leid pv lpv pe lpe td ltd tg ltg se lse lm rm tse
-  · rfl
-  · unfold os_vault_access_os_vlt_publish_commit_ok_typed at hres
-    simp only [dite_true_iff, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq,
-               W hps, W hb, W hlb, W hle, W hlle, W hde, W hlde, W hds, W hvs, W hqs, W hfro, W hlr,
-               W had, W hlad, W hag, W hlag, W hbg, W hlbg, W heid, W hleid, W hpv, W hlpv, W hpe, W hlpe,
-               W htd, W hltd, W htg, W hltg, W hse, W hlse, W hlm, W hrm, W htse] at hres
-    have w0 : aFxWrap 0 = 0 := rfl
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w3 : aFxWrap 3 = 3 := rfl
-    rw [w0, w1, w3] at hres
-    rcases hres with ⟨r1, r2, r3, r4, r5, r6, rt, r7, _, _, _, _, r8, _, r9, _, r10, _, r11, _, r12,
-                      _, r13, _, r14, _, r15, _, r16, _, r17, _, r18, _, r19, r20⟩
-    have ht := lease_time_imp hnm hem rt
-    omega
+  simp +decide only [os_vault_access_os_vlt_publish_commit_ok_typed, os_vault_access_os_vlt_flag_p_typed,
+    os_vault_access_os_vlt_lease_time_ok_typed, os_vault_access_os_vlt_valid_id_p_typed, wl, W hps, W hb, W hlb,
+    W hle, W hlle, W hde, W hlde, W hds, W hvs, W hqs, W hfro, W hlr, W hnm, W hem, W had, W hlad, W hag, W hlag,
+    W hbg, W hlbg, W heid, W hleid, W hpv, W hlpv, W hpe, W hlpe, W htd, W hltd, W htg, W hltg, W hse, W hlse, W hlm,
+    W hrm, W htse, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- V14: Unlock installation fence rejects unverified/consumed/mismatched attempts, stale epochs, or already-unlocked vaults. -/
 theorem V14_unlock_install_fence
@@ -599,10 +527,7 @@ theorem V14_unlock_install_fence
     simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
                W haid, W hlaid, W hast, W hau, W hb, W hlb, W hle, W hlle, W hde, W hlde,
                W hieg, W hlieg, W hbg, W hlbg, W hvg, W hlvg, W hide, W hds, W hvs, W hqs, W hfro] at hres
-    have w0 : aFxWrap 0 = 0 := rfl
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w2 : aFxWrap 2 = 2 := rfl
-    rw [w0, w1, w2] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨r1, r2, r3, r4, r5, r6, r7, _, r8, _, r9, _, r10, _, r11, _, r12, _, r13, _, r14⟩
     omega
 
@@ -617,9 +542,7 @@ theorem V15_state_unlocked_gate
   · rfl
   · unfold os_vault_access_os_vlt_state_unlocked_ok_typed at hres
     simp only [dite_true_iff, decide_eq_true_eq, W hb, W hlb, W hds, W hvs, W hle, W hlle, W hqs, W hfro] at hres
-    have w0 : aFxWrap 0 = 0 := rfl
-    have w1 : aFxWrap 1 = 1 := rfl
-    rw [w0, w1] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, r1, r2, r3, _, r4, r5, r6⟩
     omega
 
@@ -640,9 +563,7 @@ theorem V16_root7_meta_only_and_target_gate
   · unfold os_vault_access_os_vlt_entry_crud_ok_typed at hres
     simp only [dite_true_iff, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq,
                W hcd, W hcu, W hop, W hunl, W hoc, W hc, W hck, W hod, W hd, W htv, W hmou] at hres
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w2 : aFxWrap 2 = 2 := rfl
-    rw [w1, w2] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, _, _, _, _, _, _, _, rtv, _, rmou, _⟩
     omega
 
@@ -661,9 +582,7 @@ theorem V17_root8_totp_step_gate
     simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
                decide_eq_false_iff_not, decide_eq_true_eq,
                W hcd, W hcu, W hunl, W hti] at hres
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w10 : aFxWrap 10 = 10 := rfl
-    rw [w1, w10] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, _, _, _, _, rti, _⟩
     simp at rti
     omega
@@ -683,13 +602,7 @@ theorem V18_root15_os_kinds_gate
   · unfold os_vault_access_os_vlt_os_cred_use_ok_typed at hres
     simp only [dite_true_iff, dite_true_left_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
                W hcd, W hunl, W hck, W hom, W hoa] at hres
-    have w1 : aFxWrap 1 = 1 := rfl
-    have w2 : aFxWrap 2 = 2 := rfl
-    have w3 : aFxWrap 3 = 3 := rfl
-    have w4 : aFxWrap 4 = 4 := rfl
-    have w18 : aFxWrap 18 = 18 := rfl
-    have w43 : aFxWrap 43 = 43 := rfl
-    rw [w1, w2, w3, w4, w18, w43] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, _, _, rbr⟩
     rcases rbr with r1 | r2 | r3 | r4
     · omega
@@ -719,9 +632,8 @@ theorem V19_blind_net_boot_respawn_expiry_fence
   · rfl
   · unfold os_vault_access_os_vlt_blind_net_ok_typed at hres
     simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hlm, W hrm] at hres
-    have w4 : aFxWrap 4 = 4 := rfl
     have h4 : inFix61 4 := by unfold inFix61; omega
-    rw [w4] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hll, hrm4⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     have hlive := lease_live_imp hb hlb hle hlle hde hlde hpe hlpe hla had hlad hag hlag heid hleid hpv hlpv hlm h4 huc hmu hnm hem hds hvs hqs hfro hll
     omega
@@ -747,9 +659,8 @@ theorem V20_blind_app_boot_respawn_expiry_fence
   · rfl
   · unfold os_vault_access_os_vlt_blind_app_ok_typed at hres
     simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hlm, W hrm] at hres
-    have w5 : aFxWrap 5 = 5 := rfl
     have h5 : inFix61 5 := by unfold inFix61; omega
-    rw [w5] at hres
+    simp +decide only [wl] at hres
     have hlive := lease_live_imp hb hlb hle hlle hde hlde hpe hlpe hla had hlad hag hlag heid hleid hpv hlpv hlm h5 huc hmu hnm hem hds hvs hqs hfro hres.1
     omega
 

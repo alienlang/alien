@@ -77,35 +77,22 @@ private theorem dite_const_false_eq_false {p : Prop} [Decidable p] {e : Bool} :
     ((if _h : p then e else false) = false) <-> (p -> e = false) := by
   by_cases hp : p <;> simp [hp]
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w0 : aFxWrap 0 = 0 := rfl
 private theorem w1 : aFxWrap 1 = 1 := rfl
 private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w7 : aFxWrap 7 = 7 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w9 : aFxWrap 9 = 9 := rfl
-private theorem w15 : aFxWrap 15 = 15 := rfl
-private theorem w16 : aFxWrap 16 = 16 := rfl
-private theorem w17 : aFxWrap 17 = 17 := rfl
-private theorem w18 : aFxWrap 18 = 18 := rfl
-private theorem w23 : aFxWrap 23 = 23 := rfl
-private theorem w31 : aFxWrap 31 = 31 := rfl
-private theorem w40 : aFxWrap 40 = 40 := rfl
-private theorem w63 : aFxWrap 63 = 63 := rfl
 private theorem w64 : aFxWrap 64 = 64 := rfl
-private theorem w126 : aFxWrap 126 = 126 := rfl
 private theorem w192 : aFxWrap 192 = 192 := rfl
 private theorem w255 : aFxWrap 255 = 255 := rfl
-private theorem w517 : aFxWrap 517 = 517 := rfl
-private theorem w1280 : aFxWrap 1280 = 1280 := rfl
-private theorem w1500 : aFxWrap 1500 = 1500 := rfl
 private theorem w900000 : aFxWrap 900000 = 900000 := rfl
-private theorem w4194304 : aFxWrap 4194304 = 4194304 := rfl
-private theorem w4294967294 : aFxWrap 4294967294 = 4294967294 := rfl
-private theorem w4294967295 : aFxWrap 4294967295 = 4294967295 := rfl
 private theorem w4503599627370495 : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 -- ===========================================================================
@@ -164,30 +151,30 @@ theorem WL1_no_downgrade_floor :
       owe_transition qual_ext_auth entropy_ok rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 hok
     unfold os_net_wl_access_os_wl_wifi_auth_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-      W h8, W h9, W h10, W h11, W h12, W h13, W h14, w0, w1, w2, w4, w6, w8, w18, w126,
-      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+      W h8, W h9, W h10, W h11, W h12, W h13, W h14,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro sc_flag mitm_flag bonding_flag key_size hci_key_size pubkey_on_curve peer_x_diff
       dhkey_nonzero consent_ok peer_eb_ok rfkill quarantined entropy_ok
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hok
     unfold os_net_wl_access_os_wl_ble_pair_ok_typed at hok
-    simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13,
-      w0, w1, w16, Bool.and_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13,
+      Bool.and_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro sec_level req_sec_level tx_fc persistent_tx_ctr_ok key_prov_ok pan_match peer_known
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 h9 hok
     unfold os_net_wl_access_os_wl_wpan_tx_ok_typed at hok
-    simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9,
-      w0, w1, w6, w7, w4294967294, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq, wl] at hok
     omega
   · intro sec_level req_sec_level mic_ok has_rx_fc rx_fc last_rx_fc persistent_rx_floor_ok
       key_prov_ok pan_match peer_known src_ipv6_match rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hok
     unfold os_net_wl_access_os_wl_wpan_rx_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-      W h8, W h9, W h10, W h11, W h12, W h13, w0, w1, w6, w7, w4294967295,
-      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+      W h8, W h9, W h10, W h11, W h12, W h13,
+      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     omega
 
 /-- WL2: Wireless scan admission and result delivery require live epoch/owner binding, indicator proof, and privacy sink confinement. -/
@@ -239,11 +226,11 @@ theorem WL2_scan_indicator_and_privacy :
       led_class led_hw_qual led_rb ui_ind rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 hok
     unfold os_net_wl_access_os_wl_scan_admit_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_valid_id_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
+    simp +decide only [os_net_wl_access_os_wl_valid_id_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
       os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9,
       W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20, W h21, W h22,
-      W h23, W h24, w0, w1, w2, w4503599627370495, dite_const_false_eq_true, Bool.and_eq_true,
-      Bool.or_eq_true, decide_eq_true_eq] at hok
+      W h23, W h24, dite_const_false_eq_true, Bool.and_eq_true,
+      Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro t_boot live_boot t_radio live_radio t_att live_att t_rpep live_rpep t_pgen live_pgen
       t_sess live_sess t_sep live_sep t_dep live_dep t_owner live_owner t_ogen live_ogen
@@ -251,11 +238,11 @@ theorem WL2_scan_indicator_and_privacy :
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
       h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 hok
     unfold os_net_wl_access_os_wl_scan_deliver_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_valid_id_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
+    simp +decide only [os_net_wl_access_os_wl_valid_id_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
       os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9,
       W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20, W h21, W h22,
-      W h23, W h24, W h25, W h26, W h27, W h28, W h29, W h30, w0, w1, w2, w3, w4503599627370495,
-      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+      W h23, W h24, W h25, W h26, W h27, W h28, W h29, W h30,
+      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     have hs1 : 1 <= out_sinks := by omega
     have hs3 : out_sinks <= 3 := by omega
     have hs60 : aFxAndInt out_sinks 60 = 0 := and_60_eq_zero hs1 hs3
@@ -429,7 +416,7 @@ theorem WL3_rfkill_total_dominance :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro global_rfkill radio_state quarantined term_latch h1 h2 h3 h4 hkill
     unfold os_net_wl_access_os_wl_rfkill_clear_p_typed
-    simp only [W h1, W h2, W h3, W h4, w0, w3, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h1, W h2, W h3, W h4, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ hr hs hq ht
     rcases hkill with h | h | h | h
     · omega
@@ -442,9 +429,9 @@ theorem WL3_rfkill_total_dominance :
     unfold os_net_wl_access_os_wl_fw_stage_ok_typed
     simp only [dite_const_false_eq_false]
     intro _ _ _ _ _ _ _ _ _ _ _ _ hr ht hq
-    rw [W h13, w2] at hr
-    rw [W h14, w0] at ht
-    rw [W h15, w0] at hq
+    simp +decide only [W h13, wl] at hr
+    simp +decide only [W h14, wl] at ht
+    simp +decide only [W h15, wl] at hq
     rcases hkill with h | h | h
     · simp [hr] at h
     · omega
@@ -454,7 +441,7 @@ theorem WL3_rfkill_total_dominance :
       term_latch quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 hkill
     unfold os_net_wl_access_os_wl_tx_emit_ok_typed
-    simp only [W h1, W h3, W h4, W h5, W h15, W h16, w0, w1, w2, dite_const_false_eq_false]
+    simp +decide only [W h1, W h3, W h4, W h5, W h15, W h16, dite_const_false_eq_false, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ ht hq _ _ _
     rcases hkill with h | h | ⟨hp0, hbad0⟩ | ⟨hp12, hbad12⟩
     · omega
@@ -481,7 +468,7 @@ theorem WL3_rfkill_total_dominance :
       led_class led_hw_qual led_rb ui_ind rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 hkill
     unfold os_net_wl_access_os_wl_scan_admit_ok_typed
-    simp only [W h23, W h24, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h23, W h24, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
   · intro t_boot live_boot t_radio live_radio t_att live_att t_rpep live_rpep t_pgen live_pgen
@@ -490,14 +477,14 @@ theorem WL3_rfkill_total_dominance :
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
       h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 hkill
     unfold os_net_wl_access_os_wl_scan_deliver_ok_typed
-    simp only [W h29, W h30, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h29, W h30, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
   · intro auth_mode akm rsnxe_h2e sae_status mfpr mfpc pw_cipher grp_cipher bip_cipher
       owe_transition qual_ext_auth entropy_ok rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 hkill
     unfold os_net_wl_access_os_wl_wifi_auth_ok_typed
-    simp only [W h13, W h14, w0]
+    simp +decide only [W h13, W h14, wl]
     rcases hkill with h | h <;> simp [h]
   · intro msg_kind phase desc_type desc_ver req_bit err_bit key_info_extra_zero hdr_len_ok
       pairwise key_ack key_mic install_bit secure_bit enc_kd attempt_eq mic_ok rsne_match
@@ -508,27 +495,27 @@ theorem WL3_rfkill_total_dominance :
     unfold os_net_wl_access_os_wl_eapol_rx_ok_typed
     simp only [dite_const_false_eq_false]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
-    rw [W h26, w0] at hr
-    rw [W h27, w0] at hq
+    simp +decide only [W h26, wl] at hr
+    simp +decide only [W h27, wl] at hq
     omega
   · intro key_kind key_len key_nonzero already_installed key_rsc_valid eapol_accepted
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 hkill
     unfold os_net_wl_access_os_wl_key_install_ok_typed
-    simp only [W h7, W h8, w0]
+    simp +decide only [W h7, W h8, wl]
     rcases hkill with h | h <;> simp [h]
   · intro addr_hi addr_kind rand_valid allow_static last_rot_ms now_ms entropy_ok
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 h9 hkill
     unfold os_net_wl_access_os_wl_ble_rpa_ok_typed
     simp only [dite_const_false_eq_false]
     intro _ _ _ _ _ _ _ _ _ hr hq
-    rw [W h8, w0] at hr
-    rw [W h9, w0] at hq
+    simp +decide only [W h8, wl] at hr
+    simp +decide only [W h9, wl] at hq
     omega
   · intro sc_flag mitm_flag bonding_flag key_size hci_key_size pubkey_on_curve peer_x_diff
       dhkey_nonzero consent_ok peer_eb_ok rfkill quarantined entropy_ok
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hkill
     unfold os_net_wl_access_os_wl_ble_pair_ok_typed
-    simp only [W h11, W h12, w0]
+    simp +decide only [W h11, W h12, wl]
     rcases hkill with h | h <;> simp [h]
   · intro dir cap_active anc_alive boot_eq att_eq conn_eq sec_gen_eq db_eq owner_eq gen_eq
       slot_ep_eq req_match now_ms lease_exp enc_link enc_key_size link_sec cap_min_sec
@@ -537,26 +524,26 @@ theorem WL3_rfkill_total_dominance :
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
       h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 hkill
     unfold os_net_wl_access_os_wl_ble_att_ok_typed
-    simp only [W h30, W h31, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h30, W h31, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
   · intro sec_level req_sec_level tx_fc persistent_tx_ctr_ok key_prov_ok pan_match peer_known
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 h9 hkill
     unfold os_net_wl_access_os_wl_wpan_tx_ok_typed
-    simp only [W h8, W h9, w0]
+    simp +decide only [W h8, W h9, wl]
     rcases hkill with h | h <;> simp [h]
   · intro sec_level req_sec_level mic_ok has_rx_fc rx_fc last_rx_fc persistent_rx_floor_ok
       key_prov_ok pan_match peer_known src_ipv6_match rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hkill
     unfold os_net_wl_access_os_wl_wpan_rx_ok_typed
-    simp only [W h12, W h13, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h12, W h13, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
   · intro is_new_slot slot_count dgram_size frag_off frag_len is_frag1 overlap stateless_ok
       udp_csum_elided now_ms slot_exp_ms rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hkill
     unfold os_net_wl_access_os_wl_6lo_frag_ok_typed
-    simp only [W h12, W h13, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h12, W h13, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
   · intro apn_match basic_connect_cid reg_state roaming_allowed roaming_consent plmn_consent_match
@@ -564,7 +551,7 @@ theorem WL3_rfkill_total_dominance :
       rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 hkill
     unfold os_net_wl_access_os_wl_wwan_pdn_ok_typed
-    simp only [W h14, W h15, w0, dite_const_false_eq_false, decide_eq_false_iff_not]
+    simp +decide only [W h14, W h15, dite_const_false_eq_false, decide_eq_false_iff_not, wl]
     intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hq
     omega
 
@@ -591,9 +578,9 @@ theorem WL4_driver_role_and_key_confinement :
   · intro dom_id has_net_cap has_fs_cap has_ks_cap net_recv_ok single_iso_grp
       h1 h2 h3 h4 h5 h6 hok
     unfold os_net_wl_access_os_wl_driver_role_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_valid_id_p_typed, W h1, W h2, W h3, W h4, W h5, W h6,
-      w0, w1, w17, w4503599627370495, Bool.and_eq_true, Bool.not_eq_true',
-      decide_eq_true_eq, decide_eq_false_iff_not] at hok
+    simp +decide only [os_net_wl_access_os_wl_valid_id_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, Bool.and_eq_true,
+      Bool.not_eq_true',
+      decide_eq_true_eq, decide_eq_false_iff_not, wl] at hok
     rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨hd1, hd2⟩, hne1⟩, hne17⟩, hnet⟩, hfs⟩, hks⟩, hrecv⟩, hiso⟩
     refine ⟨hd1, hd2, ?_, ?_, hnet, hfs, hks, hrecv, hiso⟩
     · simp [bne, hne1]
@@ -601,8 +588,7 @@ theorem WL4_driver_role_and_key_confinement :
   · intro key_kind key_len key_nonzero already_installed key_rsc_valid eapol_accepted
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 hok
     unfold os_net_wl_access_os_wl_key_install_ok_typed at hok
-    simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8,
-      w0, w1, w3, w16, Bool.and_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, Bool.and_eq_true, decide_eq_true_eq, wl] at hok
     omega
 
 /-- WL5: Strict 64-bit EAPOL M3/GTK replay counter growth, strict WPAN RX counter growth, KRACK non-reinstall, and WPAN TX nonce cap. -/
@@ -659,30 +645,29 @@ theorem WL5_replay_krack_and_nonce_safety :
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
       h25 h26 h27 hok hmk hrc
     unfold os_net_wl_access_os_wl_eapol_rx_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
       W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20,
-      W h21, W h22, W h23, W h24, W h25, W h26, W h27, w0, w1, w2, w3, w4294967295,
-      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+      W h21, W h22, W h23, W h24, W h25, W h26, W h27,
+      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro sec_level req_sec_level mic_ok has_rx_fc rx_fc last_rx_fc persistent_rx_floor_ok
       key_prov_ok pan_match peer_known src_ipv6_match rfkill quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hok hfc
     unfold os_net_wl_access_os_wl_wpan_rx_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-      W h8, W h9, W h10, W h11, W h12, W h13, w0, w1, w6, w7, w4294967295,
-      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+      W h8, W h9, W h10, W h11, W h12, W h13,
+      dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro key_kind key_len key_nonzero already_installed key_rsc_valid eapol_accepted
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 hok
     unfold os_net_wl_access_os_wl_key_install_ok_typed at hok
-    simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8,
-      w0, w1, w3, w16, Bool.and_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, Bool.and_eq_true, decide_eq_true_eq, wl] at hok
     omega
   · intro sec_level req_sec_level tx_fc persistent_tx_ctr_ok key_prov_ok pan_match peer_known
       rfkill quarantined h1 h2 h3 h4 h5 h6 h7 h8 h9 hok
     unfold os_net_wl_access_os_wl_wpan_tx_ok_typed at hok
-    simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9,
-      w0, w1, w6, w7, w4294967294, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq, wl] at hok
     omega
 
 /-- WL5 companion: EAPOL M3 first-accept branch (`has_last_rc = 0`) preserves all header, MIC, RSNE, ANonce, and KDE invariants. -/
@@ -709,10 +694,10 @@ theorem WL5_eapol_m3_first_accept
     attempt_eq = 1 /\ enc_kd = 1 /\ mic_ok = 1 /\ rsne_match = 1 /\ anonce_match = 1 /\
     kde_valid = 1 := by
   unfold os_net_wl_access_os_wl_eapol_rx_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
     W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20,
-    W h21, W h22, W h23, W h24, W h25, W h26, W h27, w0, w1, w2, w3, w4294967295,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    W h21, W h22, W h23, W h24, W h25, W h26, W h27,
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   omega
 
 /-- WL5 companion: EAPOL GTK first-accept branch (`has_last_rc = 0`) preserves header, PTK, encrypted Key Data, MIC, and KDE invariants. -/
@@ -738,10 +723,10 @@ theorem WL5_eapol_gtk_first_accept
     key_info_extra_zero = 1 /\ hdr_len_ok = 1 /\ ptk_installed = 1 /\ enc_kd = 1 /\
     mic_ok = 1 /\ kde_valid = 1 := by
   unfold os_net_wl_access_os_wl_eapol_rx_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
     W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20,
-    W h21, W h22, W h23, W h24, W h25, W h26, W h27, w0, w1, w2, w3, w4294967295,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    W h21, W h22, W h23, W h24, W h25, W h26, W h27,
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   omega
 
 /-- WL5 companion: WPAN RX first-accept branch (`has_rx_fc = 0`) preserves security level, MIC, persistent floor, and source IPv6 binding. -/
@@ -760,9 +745,9 @@ theorem WL5_wpan_rx_first_accept
     (req_sec_level = 6 \/ req_sec_level = 7) /\ sec_level = req_sec_level /\ mic_ok = 1 /\
     persistent_rx_floor_ok = 1 /\ src_ipv6_match = 1 := by
   unfold os_net_wl_access_os_wl_wpan_rx_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-    W h8, W h9, W h10, W h11, W h12, W h13, w0, w1, w6, w7, w4294967295,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+    W h8, W h9, W h10, W h11, W h12, W h13,
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   omega
 
 /-- WL6: Anti-tracking MAC address hygiene and BLE RPA rotation / static-address gating. -/
@@ -852,10 +837,10 @@ theorem WL7_phase_tx_cut_and_bidirectional_route_isolation :
       term_latch quarantined
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 hok
     unfold os_net_wl_access_os_wl_tx_emit_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-      W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16,
-      w0, w1, w2, w3, w4, w5, w6, dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not] at hok
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+      W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, dite_const_false_eq_true, Bool.and_eq_true,
+        Bool.or_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, wl] at hok
     rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, ht, hq, hatt, hlen, hent, hph⟩
     refine ⟨ht, hq, hatt, hlen, ?_, ?_⟩
     · intro hue
@@ -874,9 +859,9 @@ theorem WL7_phase_tx_cut_and_bidirectional_route_isolation :
       · exact Or.inr (Or.inr ⟨hp2, hc5, hr0, hfw1, hrf, hlg, hlu⟩)
   · intro ifc_owe ifc_wwan dir_inbound_new req_zone req_tls_mode h1 h2 h3 h4 h5 hok
     unfold os_net_wl_access_os_wl_route_ifc_ok_typed at hok
-    simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5,
-      w0, w1, w3, dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true,
-      decide_eq_true_eq] at hok
+    simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, dite_const_false_eq_true,
+      Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq, wl] at hok
     rcases hok with ⟨_, _, _, hz0, hz3, ht0, ht3, hor⟩
     refine ⟨hz0, hz3, ht0, ht3, ?_⟩
     intro hifc
@@ -915,12 +900,11 @@ theorem WL8_ble_cap_and_universal_egress_provenance
     (dir = 1 -> dom_hwm <= 1 /\ dom_fhwm <= 1 /\ aFxAndInt dom_sinks 16 = 16) /\
     rfkill = 0 /\ quarantined = 0 := by
   unfold os_net_wl_access_os_wl_ble_att_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_lease_ok_typed,
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_lease_ok_typed,
     os_net_wl_access_os_wl_valid_ts_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9,
     W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20, W h21, W h22,
     W h23, W h24, W h25, W h26, W h27, W h28, W h29, W h30, W h31, W_and,
-    w0, w1, w2, w4, w8, w16, w23, w31, w63, w517, w4503599627370495,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   rcases hok with ⟨hdir, hca, haa, hbe, hae, hce, hsge, hdbe, hoe, hge, hse, _, hreq,
     ⟨_, _, hlease⟩, hel, heks, hcms, hls, _, _, _, hop, hsvc, hm23, hmm, hm517,
     ⟨hbu0, hbum⟩, ⟨hbq0, hbqm⟩, hbuq, hrl0, hrlsub, _, _, _, _, _, _, heg, hrf, hq⟩
@@ -957,10 +941,9 @@ theorem WL9_6lowpan_frag1_first_uncompressed
     overlap = 0 /\ stateless_ok = 1 /\ udp_csum_elided = 0 /\
     now_ms <= slot_exp_ms /\ rfkill = 0 /\ quarantined = 0 := by
   unfold os_net_wl_access_os_wl_6lo_frag_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
     W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13, W_and,
-    w0, w1, w4, w40, w1280, w4503599627370495,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   rcases hok with ⟨_, _, _, _, hdg40, hdg1280, hsc0, hsc4, hnew, hfo0, hfodg, halign,
     hfl1, hflsub, hov, hst, hudp, hts, hrf, hq⟩
   have hdiff_fix : inFix61 (dgram_size - frag_off) := by unfold inFix61; omega
@@ -993,10 +976,9 @@ theorem WL10_wwan_mbim_positive_roaming_and_quota
     1 <= pkt_len /\ bytes_used + pkt_len <= metered_quota /\
     1280 <= mtu /\ mtu <= 1500 /\ rfkill = 0 /\ quarantined = 0 := by
   unfold os_net_wl_access_os_wl_wwan_pdn_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, os_net_wl_access_os_wl_valid_ts_p_typed,
     W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15,
-    w0, w1, w3, w4, w5, w7, w1280, w1500, w4503599627370495,
-    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+    dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   rcases hok with ⟨_, _, _, hapn, hcid, hrge, hpge, hpf, _, _, hreg,
     ⟨hbu0, hbum⟩, ⟨hmq0, hmqm⟩, hbuq, hpl1, hplsub, hmtu1, hmtu2, hrf, hq⟩
   have hdiff_fix : inFix61 (metered_quota - bytes_used) := by unfold inFix61; omega
@@ -1029,10 +1011,9 @@ theorem WL11_firmware_reset_bound_modes
       bus_unreleased = 1 /\ upload_lock_done = 1) \/
      (fw_mode = 2 /\ qual_onboard_signed = 1 /\ attested_match = 1)) := by
   unfold os_net_wl_access_os_wl_fw_stage_ok_typed at hok
-  simp only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
-    W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15,
-    w0, w1, w2, w4194304, dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true,
-    decide_eq_true_eq] at hok
+  simp +decide only [os_net_wl_access_os_wl_flag_p_typed, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+    W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, dite_const_false_eq_true, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, wl] at hok
   omega
 
 /-- WL12: Wireless policy profile matrix enforces profile bounds and zero wireless flags for profiles 0..4. -/
@@ -1043,8 +1024,8 @@ theorem WL12_policy_profile_matrix
     0 <= profile_id /\ profile_id <= 9 /\ 0 <= wl_flags /\ wl_flags <= 15 /\
     (profile_id <= 4 -> wl_flags = 0) := by
   unfold os_net_wl_access_os_wl_profile_matrix_ok_typed at hok
-  simp only [W h1, W h2, w0, w4, w9, w15, Bool.and_eq_true, Bool.or_eq_true,
-    decide_eq_true_eq] at hok
+  simp +decide only [W h1, W h2, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, wl] at hok
   rcases hok with ⟨⟨⟨⟨hp0, hp9⟩, hf0⟩, hf15⟩, hor⟩
   refine ⟨hp0, hp9, hf0, hf15, ?_⟩
   intro hle4
