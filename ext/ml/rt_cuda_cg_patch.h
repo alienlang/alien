@@ -151,6 +151,7 @@ typedef struct RtCgPatch {
     int *first, *count;
     int n_opaque;
     uint64_t node_sets;
+    RtCublasStuckChunk *qchunk; /* pre-allocated quarantine node for p->graph (0-alloc teardown) */
 } RtCgPatch;
 
 /* ABI layout pins matching struct-layout definitions in rt_cuda_cg_patch_leaves.aln. */
@@ -240,9 +241,17 @@ static void rt_cgp_free(RtState *st, RtCgPatch *p) {
     if (p->graph && st) {
         if (st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuGraphDestroy)
             (void)st->cu.cuGraphDestroy(p->graph);
-        else if (st->cu.is_capturing || st->cu.capture_stuck)
-            (void)rt_cublas_defer_stuck_handle((void *)p->graph);
+        else if (st->cu.is_capturing || st->cu.capture_stuck) {
+            if (p->qchunk && p->qchunk->cap >= 1u) {
+                p->qchunk->items[0] = (void *)p->graph;
+                p->qchunk->len = 1u;
+                rt_cublas_stuck_chunk_commit(&p->qchunk);
+            } else {
+                (void)rt_cublas_defer_stuck_handle((void *)p->graph);
+            }
+        }
     }
+    free(p->qchunk);
     for (int i = 0; i < p->n_nodes; ++i) { free(p->nodes[i].blob); free(p->nodes[i].argv); }
     free(p->nodes); free(p->sites); rt_cgp_segtree_free(&p->tree);
     free(p->buf_leaf); free(p->cur); free(p->ok); free(p->first); free(p->count); free(p);
@@ -571,8 +580,9 @@ static RtCgPatch *rt_cgp_create_with_api(RtState *st, const RtCgPatchApi *api, C
         p->first = (int *)calloc(nb, sizeof(int));
         p->count = (int *)calloc(nb, sizeof(int));
         p->buf_leaf = (int *)malloc(nb * sizeof(int));
+        p->qchunk = rt_cublas_stuck_chunk_alloc(1u);
         iv = (RtCgpInterval *)malloc(nb * sizeof(*iv));
-        ok = p->cur && p->ok && p->first && p->count && p->buf_leaf && iv;
+        ok = p->cur && p->ok && p->first && p->count && p->buf_leaf && p->qchunk && iv;
         for (int b = 0; ok && b < nbuf; ++b) { p->cur[b] = bufs[b].base; p->buf_leaf[b] = -1; }
     }
     if (ok) {

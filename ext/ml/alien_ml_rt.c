@@ -1147,6 +1147,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_host_pool_drain(st);
     rt_batch_scratch_free(st);
     rt_session_scratch_free(st);
+    rt_cublas_pin_dso_if_stuck();
     if (st->dir_fd >= 0) {
         unlinkat(st->dir_fd, "rt.sock", 0);
         unlinkat(st->dir_fd, ".lock", 0);

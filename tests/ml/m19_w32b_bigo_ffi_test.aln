@@ -414,7 +414,7 @@
       "uint32_t w32b_lk_watch_seen_bits(void) { uint32_t b = 0u; memcpy(&b, &g_w32b_watch_v, 4u); return b; }"
       "int32_t w32b_slot_dev_range(void *vp, uint64_t h, uint64_t *out_ptr, uint64_t *out_nb) {"
       "  RtState *st = (RtState *)vp; int32_t ok = 0; ffi_lock();"
-      "  const RtSlot *ss = rt_lookup_handle(st, h);"
+      "  const RtSlot *ss = rt_lookup_any(st, h);"
       "  if (ss && ss->is_cuda && ss->dev_ptr != 0u) { *out_ptr = (uint64_t)ss->dev_ptr; *out_nb = (uint64_t)ss->nbytes; ok = 1; }"
       "  ffi_unlock(); return ok;"
       "}"
@@ -455,7 +455,8 @@
       "  return rt_plan_cgp_unique_indexed((const RtCgAllocIdx *)ib, (CUdeviceptr)base, span) ? 1 : 0;"
       "}"
       "void w32b_scalar_clash(void *pl, RtCgpBufDesc *d, int32_t nb, RtCgpInterval *iv, uint64_t *sm, uint8_t *sa) {"
-      "  rt_plan_cgp_scalar_clash((const RtCompiledPlan *)pl, d, (int)nb, iv, sm, sa);"
+      "  (void)iv; (void)sm; (void)sa;"
+      "  rt_plan_cgp_scalar_clash((const RtCompiledPlan *)pl, d, (int)nb);"
       "}"
       "void *w32b_cgp_segtree_new(int32_t nb, RtCgpBufDesc *d, bool *ok, RtCgpInterval *iv,"
       "                           uint64_t *sm, uint64_t *sam, uint8_t *sha) {"
@@ -695,10 +696,16 @@
                                         "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                                         "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
                                         "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
-                                  (append (list dlp-o dw-o hsoc-o) (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
+                                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
+                                  (append (list dlp-o dw-o hsoc-o) (w32b-keep-objs w2f nil))
                                   (list "-pthread" "-ldl" "-lm")))))
             (if (not ok-build) nil (run-test-bin! test-bin mock-so vg tmo))))))))
+
+;; Filters out -D preprocessor flags from leaf-builder output, keeping only .o paths.
+(def- w32b-keep-objs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (w32b-keep-objs (cdr xs) (if (s/starts-with (car xs) "-D") acc (cons (car xs) acc)))))
 
 ;; Entrypoint: runs the Pure-Alien W32B Big-O, parity, Hopper SoC, and mock-CUDA eager DLPack suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
