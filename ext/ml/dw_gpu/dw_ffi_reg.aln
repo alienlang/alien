@@ -1,0 +1,448 @@
+;;; ext/ml/dw_gpu/dw_ffi_reg.aln -- 64-Slot Safe Pure-Alien FFI Registry & Exclusive Lease Staging.
+;;;
+;;; Reuses h100_cu_driver.c g_reg_buf[8192] (+0 C LOC):
+;;;   Header (64 B): +0 next_gen (u64), +8 next_tok (u64), +16 init_flag (u32)
+;;;   Slots (64 * 80 B = 5,120 B; total 5,184 B <= 8,192 B):
+;;;     +0 eng (u64), +8 gen (u64), +16 refcount (u32), +20 copy_active (u32),
+;;;     +24 lease_closing (u32), +28 closing (u32), +32 active_tok (u64),
+;;;     +40 written_bytes (u64), +48 leased_col_id (i32)
+
+(module dw_ffi_reg
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (export dw-ffi-create-with dw-ffi-destroy-with dw-ffi-acquire-lease-impl dw-ffi-abort-lease-impl
+          dw-ffi-write-impl dw-ffi-read-impl dw-ffi-begin-col-impl
+          dw-ffi-commit-chunk-impl dw-ffi-finalize-col-impl
+          dw-ffi-acquire-lease-aln-impl dw-ffi-write-i32-aln-impl dw-ffi-read-i32-aln-impl)
+
+  ;; Lazily initialize shared 8 KiB FFI registry header on first use.
+  (def- reg-ensure-init () -> int !ffi
+    (let ((rb (cu/dw-reg-buf)))
+      (if (fx= (ffi-read-u32 rb 16) 0)
+        (progn (ffi-write-u64 rb 0 1) (ffi-write-u64 rb 8 1) (ffi-write-i32 rb 16 1) rb)
+        rb)))
+
+  ;; Return byte pointer to registry slot idx (0..63).
+  (def- slot-ptr ((rb int) (idx i64)) -> int (+ rb (fx+ 64 (fx* idx 80))))
+
+  ;; Look up handle h under reg_mu, verifying non-zero slot and matching generation.
+  (def- lookup-locked ((rb int) (h int)) -> int !ffi
+    (let ((idx (mod h 256)) (gen (/ h 256)))
+      (if (or (< idx 0) (>= idx 64) (= gen 0)) 0
+        (let ((s (slot-ptr rb idx)))
+          (if (or (= (ffi-read-u64 s 0) 0) (not (= (ffi-read-u64 s 8) gen))) 0 s)))))
+
+  ;; Find the first unoccupied, non-closing registry slot index or -1 if all 64 slots are full.
+  (def- find-free-slot ((rb int) (i i64)) -> i64 !ffi
+    (if (fx>= i 64) -1
+      (let ((s (slot-ptr rb i)))
+        (if (and (= (ffi-read-u64 s 0) 0) (fx= (ffi-read-u32 s 28) 0)) i
+          (find-free-slot rb (fx+ i 1))))))
+
+  ;; Wait on reg_cv until in-flight staging copy completes on slot s.
+  (def- wait-copy-done ((s int) (cv int) (mu int)) -> i64 !ffi
+    (if (fx= (ffi-read-u32 s 20) 0) 0
+      (progn (cu/c-cv-wait cv mu) (wait-copy-done s cv mu))))
+
+  ;; Wait on reg_cv until refcount, copy_active, and lease_closing all drain to zero on slot s.
+  (def- wait-destroy-done ((s int) (cv int) (mu int)) -> i64 !ffi
+    (if (and (fx= (ffi-read-u32 s 16) 0) (fx= (ffi-read-u32 s 20) 0) (fx= (ffi-read-u32 s 24) 0)) 0
+      (progn (cu/c-cv-wait cv mu) (wait-destroy-done s cv mu))))
+
+  ;; Atomically test whether the engine is null, poisoned, or quarantined (acquire semantics).
+  (def- eng-bad? ((e int)) -> bool !ffi (st/dw-eng-bad? e))
+
+  ;; Register an initialized DwEngine in the 64-slot handle table and emit its generational handle.
+  (def dw-ffi-create-with ((eng int) (out-h int)) -> i64 !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (idx (find-free-slot rb 0)))
+      (if (fx< idx 0)
+        (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_OUT_CAPACITY))
+        (let* ((gen (ffi-read-u64 rb 0))
+               (s (slot-ptr rb idx)))
+          (ffi-write-u64 rb 0 (+ gen 1))
+          (ffi-write-u64 s 0 eng) (ffi-write-u64 s 8 gen)
+          (ffi-write-i32 s 16 0) (ffi-write-i32 s 20 0)
+          (ffi-write-i32 s 24 0) (ffi-write-i32 s 28 0)
+          (ffi-write-u64 s 32 0) (ffi-write-u64 s 40 0) (ffi-write-i32 s 48 -1)
+          (ffi-write-u64 out-h 0 (+ (* gen 256) idx))
+          (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_OK)))))
+
+  ;; Drain active leases/copies on handle h, remove its slot, and return the owned DwEngine pointer.
+  (def dw-ffi-destroy-with ((h int)) -> int !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (if (or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)))
+        (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) 0)
+        (progn
+          (ffi-write-i32 s 28 1)
+          (wait-destroy-done s cv mu)
+          (let ((eng (ffi-read-u64 s 0)))
+            (ffi-write-u64 s 0 0)
+            (ffi-write-u64 s 8 (+ (ffi-read-u64 s 8) 1))
+            (ffi-write-u64 s 32 0) (ffi-write-u64 s 40 0)
+            (ffi-write-i32 s 48 -1) (ffi-write-i32 s 28 0)
+            (cu/c-cv-broadcast cv) (cu/c-mu-unlock mu) (cu/c-cancel-on old) eng)))))
+
+  ;; Shared zero-alloc exclusive lease acquirer: post-increments rb[8] and zeroes pinned_lease under copy_active=1.
+  ;; Returns positive token on success, or negative -DW_ERR_* on failure.
+  (def- acquire-lease-core ((h int)) -> int !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (cond
+        ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_INVALID_ARG)))
+        ((or (not (= (ffi-read-u64 s 32) 0)) (not (fx= (ffi-read-u32 s 24) 0)))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_BUSY)))
+        ((eng-bad? (ffi-read-u64 s 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_POISONED)))
+        (t
+         (let ((eng (ffi-read-u64 s 0)) (tok (ffi-read-u64 rb 8)))
+           (ffi-write-u64 rb 8 (+ tok 1))
+           (ffi-write-u64 s 32 tok) (ffi-write-i32 s 48 -1)
+           (ffi-write-u64 s 40 0) (ffi-write-i32 s 20 1)
+           (cu/c-mu-unlock mu)
+           (let ((pl (ffi-read-u64 eng 592)) (sb (ffi-read-u64 eng 600)))
+             (if (and (not (= pl 0)) (> sb 0)) (cu/c-memset pl 0 sb) 0))
+           (cu/c-mu-lock mu)
+           (ffi-write-i32 s 20 0) (cu/c-cv-broadcast cv)
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) tok)))))
+
+  ;; Acquire an exclusive staging lease via C-ABI out-token pointer.
+  (def dw-ffi-acquire-lease-impl ((h int) (out-tok int)) -> i64 !ffi
+    (if (= out-tok 0) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (ffi-write-u64 out-tok 0 0)
+        (let ((r (acquire-lease-core h)))
+          (cond
+            ((= r (fx- 0 (cu/DW_ERR_INVALID_ARG))) (cu/DW_ERR_INVALID_ARG))
+            ((= r (fx- 0 (cu/DW_ERR_BUSY))) (cu/DW_ERR_BUSY))
+            ((< r 0) (cu/DW_ERR_POISONED))
+            (t (ffi-write-u64 out-tok 0 r) (cu/DW_OK)))))))
+
+  ;; Abort an active staging lease and roll back any in-progress column transaction.
+  (def dw-ffi-abort-lease-impl ((h int) (tok int)) -> i64 !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (cond
+        ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+        ((not (fx= (ffi-read-u32 s 24) 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+        (t
+         (ffi-write-i32 s 24 1)
+         (ffi-write-i32 s 16 (fx+ (ffi-read-u32 s 16) 1))
+         (wait-copy-done s cv mu)
+         (let ((eng (ffi-read-u64 s 0)) (lcol (ffi-read-i32 s 48)))
+           (cu/c-mu-unlock mu)
+           (if (and (not (= eng 0)) (fx>= lcol 0) (fx< lcol (st/dw-eng-cfg-u32 eng 12)))
+             (progn
+               (cu/c-mu-lock eng)
+               (let ((cm (st/dw-col-ptr eng lcol)))
+                 (if (and (fx= (ffi-read-u32 cm 0) 1) (= (ffi-read-u64 cm 48) tok))
+                   (progn
+                     (ffi-write-i32 cm 0 0) (ffi-write-u64 cm 48 0) (ffi-write-u64 cm 8 0)
+                     (ffi-write-u64 cm 24 0) (ffi-write-i32 cm 32 0)
+                     (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1)) 0) 0))
+               (cu/c-mu-unlock eng) 0) 0)
+           (cu/c-mu-lock mu)
+           (ffi-write-u64 s 32 0) (ffi-write-i32 s 48 -1) (ffi-write-u64 s 40 0)
+           (ffi-write-i32 s 24 0) (ffi-write-i32 s 16 (fx- (ffi-read-u32 s 16) 1))
+           (cu/c-cv-broadcast cv) (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_OK))))))
+
+  ;; Copy n bytes from host src into the leased pinned staging buffer at offset off.
+  (def dw-ffi-write-impl ((h int) (tok int) (off int) (src int) (n int)) -> i64 !ffi
+    (if (and (= src 0) (> n 0)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+             (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+             (s (lookup-locked rb h)))
+        (cond
+          ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+          ((or (not (fx= (ffi-read-u32 s 24) 0)) (not (fx= (ffi-read-u32 s 20) 0)))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+          ((eng-bad? (ffi-read-u64 s 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_POISONED))
+          (t
+           (let ((eng (ffi-read-u64 s 0)) (wb (ffi-read-u64 s 40)))
+             (let ((sb (ffi-read-u64 eng 600)))
+               (if (or (> off wb) (> off sb) (> n (- sb off)))
+                 (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BOUNDS))
+                 (progn
+                   (ffi-write-i32 s 20 1)
+                   (cu/c-mu-unlock mu)
+                   (if (> n 0) (cu/c-memcpy (+ (ffi-read-u64 eng 592) off) src n) 0)
+                   (cu/c-mu-lock mu)
+                   (if (and (> n 0) (> (+ off n) (ffi-read-u64 s 40)))
+                     (ffi-write-u64 s 40 (+ off n)) 0)
+                   (ffi-write-i32 s 20 0) (cu/c-cv-broadcast cv)
+                   (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_OK))))))))))
+
+  ;; Copy n previously written bytes from the leased pinned staging buffer at offset off to dst.
+  (def dw-ffi-read-impl ((h int) (tok int) (off int) (dst int) (n int)) -> i64 !ffi
+    (if (and (= dst 0) (> n 0)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+             (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+             (s (lookup-locked rb h)))
+        (cond
+          ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+          ((or (not (fx= (ffi-read-u32 s 24) 0)) (not (fx= (ffi-read-u32 s 20) 0)))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+          ((eng-bad? (ffi-read-u64 s 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_POISONED))
+          (t
+           (let* ((eng (ffi-read-u64 s 0)) (wb (ffi-read-u64 s 40)) (sb (ffi-read-u64 eng 600)))
+             (if (or (> off wb) (> n (- wb off)) (> off sb) (> n (- sb off)))
+               (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BOUNDS))
+               (progn
+                 (ffi-write-i32 s 20 1)
+                 (cu/c-mu-unlock mu)
+                 (if (> n 0) (cu/c-memcpy dst (+ (ffi-read-u64 eng 592) off) n) 0)
+                 (cu/c-mu-lock mu)
+                 (ffi-write-i32 s 20 0) (cu/c-cv-broadcast cv)
+                 (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_OK)))))))))
+
+  ;; Begin a chunked transactional column upload on slot cid under active lease tok.
+  (def dw-ffi-begin-col-impl ((h int) (tok int) (cid i64) (trows int) (dt i64) (hv i64)) -> i64 !ffi
+    (if (not (st/dw-is-bool hv)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+             (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+             (s (lookup-locked rb h)))
+        (cond
+          ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+          ((or (not (fx= (ffi-read-u32 s 24) 0)) (not (fx= (ffi-read-i32 s 48) -1)))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+          (t
+           (ffi-write-i32 s 24 1) (wait-copy-done s cv mu)
+           (let ((eng (ffi-read-u64 s 0)))
+             (cu/c-mu-unlock mu)
+             (cu/c-mu-lock eng)
+             (let* ((eb (st/dw-dtype-bytes dt))
+                    (rc (cond
+                          ((eng-bad? eng) (cu/DW_ERR_POISONED))
+                          ((or (fx>= cid (st/dw-eng-cfg-u32 eng 12)) (fx= eb 0)
+                               (fx> eb (st/dw-eng-cfg-u32 eng 20)) (> trows (st/dw-eng-cfg-u32 eng 16)))
+                           (cu/DW_ERR_INVALID_ARG))
+                          ((fx= (ffi-read-u32 (st/dw-col-ptr eng cid) 0) 1) (cu/DW_ERR_BUSY))
+                          (t
+                           (let* ((cm (st/dw-col-ptr eng cid)) (ng (+ (ffi-read-u64 cm 40) 1)))
+                             (ffi-write-i32 cm 0 1) (ffi-write-u64 cm 40 ng)
+                             (ffi-write-u64 cm 48 tok) (ffi-write-u64 cm 56 ng)
+                             (ffi-write-u64 cm 64 trows) (ffi-write-i32 cm 36 dt)
+                             (ffi-write-i32 cm 72 hv) (ffi-write-u64 cm 80 0)
+                             (ffi-write-u64 cm 88 0) (cu/DW_OK))))))
+               (cu/c-mu-unlock eng)
+               (cu/c-mu-lock mu)
+               (if (fx= rc 0) (ffi-write-i32 s 48 cid) 0)
+               (ffi-write-i32 s 24 0) (cu/c-cv-broadcast cv)
+               (cu/c-mu-unlock mu) (cu/c-cancel-on old) rc)))))))
+
+  ;; Stream one staged data or validity chunk to R0 on eng->s_h2d with DMA quarantine on sync error.
+  (def- commit-chunk-eng ((eng int) (tok int) (cid i64) (roff int) (crows int) (isv i64) (awb int)) -> i64 !ffi
+    (cond
+      ((eng-bad? eng) (cu/DW_ERR_POISONED))
+      ((fx>= cid (st/dw-eng-cfg-u32 eng 12)) (cu/DW_ERR_INVALID_ARG))
+      (t
+       (let ((cm (st/dw-col-ptr eng cid)))
+         (if (or (not (fx= (ffi-read-u32 cm 0) 1)) (not (= (ffi-read-u64 cm 48) tok))
+                 (not (= (ffi-read-u64 cm 40) (ffi-read-u64 cm 56))))
+           (cu/DW_ERR_INVALID_ARG)
+           (let ((trows (ffi-read-u64 cm 64))
+                 (sb (ffi-read-u64 eng 600)))
+             (if (fx= isv 0)
+               (let* ((eb (st/dw-dtype-bytes (ffi-read-u32 cm 36)))
+                      (bytes (* crows eb)))
+                 (cond
+                   ((or (not (= roff (ffi-read-u64 cm 80))) (> crows (- trows roff))
+                        (> bytes sb) (> bytes awb))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((not (st/dw-eng-ctx-enter eng))
+                    (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA)))
+                   (t
+                    (let* ((sh (ffi-read-u64 eng 616))
+                           (w0 (st/dw-fence-wait-writer sh (+ cm 104)))
+                           (w1 (if (and (fx= w0 0) (> bytes 0))
+                                 (cu/cu-htod-async (+ (st/dw-col-data-ptr eng cid) (* roff eb))
+                                                   (ffi-read-u64 eng 592) bytes sh) w0))
+                           (enq (and (fx= w0 0) (> bytes 0) (fx= w1 0)))
+                           (w2 (if (fx= w1 0) (st/dw-fence-record-writer sh (+ cm 104)) w1))
+                           (se (if (or (fx= w2 0) enq) (cu/cu-stream-sync sh) 0)))
+                      (if (and (not (fx= se 0)) enq) (st/dw-eng-quarantine! eng) 0)
+                      (st/dw-eng-ctx-leave eng)
+                      (let ((ce (if (fx= w2 0) se w2)))
+                        (if (not (fx= ce 0)) (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA))
+                          (progn (ffi-write-u64 cm 80 (+ roff crows)) (cu/DW_OK))))))))
+               (let ((wb (* (/ (+ crows 31) 32) 4)))
+                 (cond
+                   ((or (fx= (ffi-read-u32 cm 72) 0) (not (= (mod roff 32) 0))
+                        (not (= roff (ffi-read-u64 cm 88))) (> crows (- trows roff))
+                        (and (< (+ roff crows) trows) (not (= (mod crows 32) 0)))
+                        (> wb sb) (> wb awb))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((not (st/dw-eng-ctx-enter eng))
+                    (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA)))
+                   (t
+                    (let* ((sh (ffi-read-u64 eng 616))
+                           (w0 (st/dw-fence-wait-writer sh (+ cm 104)))
+                           (w1 (if (and (fx= w0 0) (> wb 0))
+                                 (cu/cu-htod-async (+ (st/dw-col-valid-ptr eng cid) (* (/ roff 32) 4))
+                                                   (ffi-read-u64 eng 592) wb sh) w0))
+                           (enq (and (fx= w0 0) (> wb 0) (fx= w1 0)))
+                           (w2 (if (fx= w1 0) (st/dw-fence-record-writer sh (+ cm 104)) w1))
+                           (se (if (or (fx= w2 0) enq) (cu/cu-stream-sync sh) 0)))
+                      (if (and (not (fx= se 0)) enq) (st/dw-eng-quarantine! eng) 0)
+                      (st/dw-eng-ctx-leave eng)
+                      (let ((ce (if (fx= w2 0) se w2)))
+                        (if (not (fx= ce 0)) (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA))
+                          (progn (ffi-write-u64 cm 88 (+ roff crows)) (cu/DW_OK)))))))))))))))
+
+  ;; Commit one staged chunk for column cid under lease tok.
+  (def dw-ffi-commit-chunk-impl ((h int) (tok int) (cid i64) (roff int) (crows int) (isv i64)) -> i64 !ffi
+    (if (not (st/dw-is-bool isv)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+             (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+             (s (lookup-locked rb h)))
+        (cond
+          ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+          ((not (fx= (ffi-read-u32 s 24) 0))
+           (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+          (t
+           (ffi-write-i32 s 24 1) (wait-copy-done s cv mu)
+           (let ((eng (ffi-read-u64 s 0)) (awb (ffi-read-u64 s 40)))
+             (cu/c-mu-unlock mu)
+             (cu/c-mu-lock eng)
+             (let ((rc (commit-chunk-eng eng tok cid roff crows isv awb)))
+               (cu/c-mu-unlock eng)
+               (cu/c-mu-lock mu)
+               (ffi-write-i32 s 24 0) (cu/c-cv-broadcast cv)
+               (cu/c-mu-unlock mu) (cu/c-cancel-on old) rc)))))))
+
+  ;; Pad tail bytes, mask trailing validity bits, record writer fence, and publish column cid READY.
+  (def- finalize-col-eng ((eng int) (tok int) (cid i64)) -> i64 !ffi
+    (cond
+      ((eng-bad? eng) (cu/DW_ERR_POISONED))
+      ((fx>= cid (st/dw-eng-cfg-u32 eng 12)) (cu/DW_ERR_INVALID_ARG))
+      (t
+       (let ((cm (st/dw-col-ptr eng cid)))
+         (cond
+           ((or (not (fx= (ffi-read-u32 cm 0) 1)) (not (= (ffi-read-u64 cm 48) tok))
+                (not (= (ffi-read-u64 cm 40) (ffi-read-u64 cm 56)))
+                (not (= (ffi-read-u64 cm 80) (ffi-read-u64 cm 64)))
+                (and (not (fx= (ffi-read-u32 cm 72) 0)) (not (= (ffi-read-u64 cm 88) (ffi-read-u64 cm 64)))))
+            (cu/DW_ERR_INVALID_ARG))
+           ((not (st/dw-eng-ctx-enter eng))
+            (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA)))
+           (t
+            (let* ((sh (ffi-read-u64 eng 616)) (trows (ffi-read-u64 cm 64))
+                   (eb (st/dw-dtype-bytes (ffi-read-u32 cm 36))) (hv (ffi-read-u32 cm 72))
+                   (w0 (st/dw-fence-wait-writer sh (+ cm 104)))
+                   (w1 (if (fx= w0 0) (cu/cu-memset-async (+ (st/dw-col-data-ptr eng cid) (* trows eb)) 0 64 sh) w0))
+                   (pl (ffi-read-u64 eng 592))
+                   (need-mask (and (fx= w1 0) (not (fx= hv 0)) (> trows 0) (not (= (mod trows 32) 0))))
+                   (m-rc (if (not need-mask) w1
+                           (let* ((vp (+ (st/dw-col-valid-ptr eng cid) (* (/ trows 32) 4)))
+                                  (d0 (cu/cu-dtoh-async pl vp 4 sh))
+                                  (d1 (if (fx= d0 0) (cu/cu-stream-sync sh) d0)))
+                             (if (and (fx= d0 0) (not (fx= d1 0))) (st/dw-eng-quarantine! eng) 0)
+                             (if (not (fx= d1 0)) d1
+                               (let* ((rem (ffi-read-i64 cm 64))
+                                      (mask (fx- (fxshl 1 (fxand rem 31)) 1)))
+                                 (ffi-write-i32 pl 0 (fxand (ffi-read-u32 pl 0) mask))
+                                 (cu/cu-htod-async vp pl 4 sh))))))
+                   (v-end (* (/ (+ trows 31) 32) 4))
+                   (w2 (if (and (fx= m-rc 0) (not (fx= hv 0)) (> trows 0))
+                         (cu/cu-memset-async (+ (st/dw-col-valid-ptr eng cid) v-end) 0 64 sh) m-rc))
+                   (w3 (if (fx= w2 0) (st/dw-fence-record-writer sh (+ cm 104)) w2))
+                   (se (cu/cu-stream-sync sh)))
+              (if (and (not (fx= se 0)) need-mask) (st/dw-eng-quarantine! eng) 0)
+              (st/dw-eng-ctx-leave eng)
+              (let ((ce (if (fx= w3 0) se w3)))
+                (if (not (fx= ce 0)) (progn (st/dw-eng-poison! eng) (cu/DW_ERR_CUDA))
+                  (progn
+                    (ffi-write-i32 cm 4 (ffi-read-u32 cm 36)) (ffi-write-u64 cm 8 trows)
+                    (ffi-write-i32 cm 16 hv) (ffi-write-u64 cm 24 0) (ffi-write-i32 cm 32 0)
+                    (ffi-write-i32 cm 20 0) (ffi-write-u64 cm 48 0) (ffi-write-i32 cm 0 2)
+                    (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1)) (cu/DW_OK)))))))))))
+
+  ;; Finalize a chunked column transaction and release its exclusive staging lease.
+  (def dw-ffi-finalize-col-impl ((h int) (tok int) (cid i64)) -> i64 !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (cond
+        ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_INVALID_ARG))
+        ((not (fx= (ffi-read-u32 s 24) 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (cu/DW_ERR_BUSY))
+        (t
+         (ffi-write-i32 s 24 1) (wait-copy-done s cv mu)
+         (let ((eng (ffi-read-u64 s 0)))
+           (cu/c-mu-unlock mu)
+           (cu/c-mu-lock eng)
+           (let ((rc (finalize-col-eng eng tok cid)))
+             (cu/c-mu-unlock eng)
+             (cu/c-mu-lock mu)
+             (if (fx= rc 0)
+               (progn (ffi-write-u64 s 32 0) (ffi-write-i32 s 48 -1) (ffi-write-u64 s 40 0) 0) 0)
+             (ffi-write-i32 s 24 0) (cu/c-cv-broadcast cv)
+             (cu/c-mu-unlock mu) (cu/c-cancel-on old) rc))))))
+
+  ;; Acquire an exclusive staging lease directly via the zero-alloc _aln ABI (shared post-increment + zeroing).
+  (def dw-ffi-acquire-lease-aln-impl ((h int)) -> int !ffi
+    (acquire-lease-core h))
+
+  ;; Write a 32-bit integer into the leased pinned staging buffer via zero-alloc _aln ABI.
+  (def dw-ffi-write-i32-aln-impl ((h int) (tok int) (off int) (v i64)) -> i64 !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (cond
+        ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_INVALID_ARG)))
+        ((or (not (fx= (ffi-read-u32 s 24) 0)) (not (fx= (ffi-read-u32 s 20) 0)))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_BUSY)))
+        ((eng-bad? (ffi-read-u64 s 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_POISONED)))
+        (t
+         (let* ((eng (ffi-read-u64 s 0)) (wb (ffi-read-u64 s 40)) (sb (ffi-read-u64 eng 600)))
+           (if (or (> off wb) (> off sb) (> 4 (- sb off)))
+             (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- 0 (cu/DW_ERR_BOUNDS)))
+             (progn
+               (ffi-write-i32 s 20 1)
+               (cu/c-mu-unlock mu)
+               (ffi-write-i32 (+ (ffi-read-u64 eng 592) off) 0 v)
+               (cu/c-mu-lock mu)
+               (if (> (+ off 4) (ffi-read-u64 s 40)) (ffi-write-u64 s 40 (+ off 4)) 0)
+               (ffi-write-i32 s 20 0) (cu/c-cv-broadcast cv)
+               (cu/c-mu-unlock mu) (cu/c-cancel-on old) 0)))))))
+
+  ;; Read a previously written 32-bit integer from the leased pinned staging buffer via zero-alloc _aln ABI.
+  (def dw-ffi-read-i32-aln-impl ((h int) (tok int) (off int)) -> i64 !ffi
+    (let* ((old (cu/c-cancel-off)) (mu (cu/dw-reg-mu)) (cv (cu/dw-reg-cv))
+           (_ (cu/c-mu-lock mu)) (rb (reg-ensure-init))
+           (s (lookup-locked rb h)))
+      (cond
+        ((or (= s 0) (not (fx= (ffi-read-u32 s 28) 0)) (not (= (ffi-read-u64 s 32) tok)) (= tok 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- -2147483648 (cu/DW_ERR_INVALID_ARG)))
+        ((or (not (fx= (ffi-read-u32 s 24) 0)) (not (fx= (ffi-read-u32 s 20) 0)))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- -2147483648 (cu/DW_ERR_BUSY)))
+        ((eng-bad? (ffi-read-u64 s 0))
+         (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- -2147483648 (cu/DW_ERR_POISONED)))
+        (t
+         (let* ((eng (ffi-read-u64 s 0)) (wb (ffi-read-u64 s 40)) (sb (ffi-read-u64 eng 600)))
+           (if (or (> off wb) (> 4 (- wb off)) (> off sb) (> 4 (- sb off)))
+             (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old) (fx- -2147483648 (cu/DW_ERR_BOUNDS)))
+             (progn
+               (ffi-write-i32 s 20 1)
+               (cu/c-mu-unlock mu)
+               (let ((iv (ffi-read-i32 (+ (ffi-read-u64 eng 592) off) 0)))
+                 (cu/c-mu-lock mu)
+                 (ffi-write-i32 s 20 0) (cu/c-cv-broadcast cv)
+                 (cu/c-mu-unlock mu) (cu/c-cancel-on old) iv)))))))))

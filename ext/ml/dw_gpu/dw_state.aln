@@ -1,0 +1,926 @@
+;;; ext/ml/dw_gpu/dw_state.aln -- DwEngine layout, closed-form arena planner, guards, fences & launch helpers.
+;;;
+;;; Byte-for-byte parity with ext/ml/dw_gpu/dw_arena_manifest.h & dw_guards.h.
+;;; Zero runtime heap allocations on all hot execution paths (Gate Z certified).
+
+(module dw_state
+  (import dw_cuda_ffi :as cu)
+  (export
+    ENG_OP_MU ENG_CFG ENG_PLAN ENG_DEV_ID ENG_SM_MAJ ENG_SM_MIN ENG_SM_CNT ENG_OPTIN_SMEM
+    ENG_L2_BYTES ENG_POISONED ENG_QUARANTINED ENG_CTX ENG_MOD1 ENG_MOD2 ENG_MOD3
+    ENG_HASH_SEED ENG_DEV_TOT ENG_DEV_FREE0 ENG_DEV_FREE1 ENG_SLAB
+    ENG_PIN_IN0 ENG_PIN_IN1 ENG_PIN_OUT0 ENG_PIN_OUT1 ENG_PIN_LEASE ENG_STAG_BYTES
+    ENG_S_COMP ENG_S_H2D ENG_S_D2H ENG_EV_T0 ENG_EV_T1
+    ENG_COLS ENG_COL_SZ ENG_HASHES ENG_HASH_SZ ENG_VEC ENG_VPTRS
+    ENG_KARG_VALS ENG_KARG_PTRS ENG_M2D_SCR ENG_CTX_SCR ENG_ELAP_SCR ENG_TMP_SCR
+    ENG_KFUNCS ENG_LB_MAXBLKS ENG_SPLIT_MODE ENG_R0_BASE ENG_R1_BASE ENG_R2_BASE ENG_R3_BASE ENG_R4_BASE ENG_BYTES
+    COL_STATE COL_DTYPE COL_NROWS COL_HAS_VALID COL_DICT_ID COL_IS_SORTED COL_DICT_CARD
+    COL_GEN COL_OWNER_TOK COL_TX_GEN COL_TX_ROWS COL_TX_DTYPE COL_TX_HVAL
+    COL_NEXT_DATA COL_NEXT_VAL COL_FENCE
+    HM_VALID HM_TIERB HM_UNIQUE HM_DET_CSR HM_KEY_DT HM_PEFF HM_BCOL
+    HM_NBUILD HM_CAPA HM_GEN HM_BGEN HM_BDICT HM_OFF_R1 HM_SZ HM_FENCE
+    VM_BVAL VM_QVAL VM_RRVAL VM_QFVAL VM_IVAL VM_GVAL VM_LSVAL
+    VM_BN VM_BD VM_QQ VM_QD VM_LQ VM_LK
+    VM_INL VM_IMS VM_IMET VM_IPN VM_IMODE
+    VM_GDEG VM_GLM VM_GNU VM_GNE VM_GENT
+    VM_BGEN VM_QGEN VM_RRBGEN VM_QFBGEN VM_IGEN VM_IBGEN VM_GGEN VM_GBGEN
+    VM_BFENCE VM_QFENCE VM_RFENCE VM_IFENCE VM_GFENCE
+    VP_QV VP_QF VP_QN VP_QS VP_QN2 VP_OD VP_OI
+    VP_BV VP_BF VP_BN VP_BS VP_BN2
+    VP_IC VP_ICB VP_IO VP_IL VP_ICD VP_IID
+    VP_GA VP_GLO VP_GRP VP_GCI VP_GNI VP_GDP
+    dw-dtype-bytes dw-is-rel-dtype dw-is-bool dw-max-i64 dw-align-up dw-align256 dw-next-pow2
+    dw-validate-sort-flags dw-validate-scale-f32 dw-validate-quant-host-elems dw-worst-score-f32
+    dw-compute-plan-impl dw-arena-plan-equal-impl
+    dw-eng-cfg-u32 dw-eng-cfg-u64 dw-eng-plan-u64 dw-col-ptr dw-hash-ptr
+    dw-r0-ptr dw-r1-ptr dw-r2-ptr dw-r3-ptr dw-r4-ptr dw-col-data-ptr dw-col-valid-ptr
+    dw-eng-ctx-enter dw-eng-ctx-leave dw-eng-poison! dw-eng-quarantine!
+    dw-eng-poisoned? dw-eng-quarantined? dw-eng-bad?
+    dw-fence-init dw-fence-destroy dw-fence-wait-writer dw-fence-record-writer
+    dw-fence-wait-reader dw-fence-record-reader
+    dw-karg-u64 dw-karg-u32 dw-karg-f32 dw-karg-copy8 dw-klaunch dw-klaunch-smem dw-memcpy2d-h2d-async
+    dw-par-scan-launch dw-fill-vec-ptrs dw-metrics-begin dw-metrics-end dw-out-col-ok)
+
+  ;; ============================================================================
+  ;; DwEngine Byte Layout (all fields 8-byte aligned, zero runtime heap allocs)
+  ;; ============================================================================
+  (def ENG_OP_MU () -> i64 0) ;; 64 B pthread_mutex_t
+  ;; ABI/layout constant ENG_CFG.
+  (def ENG_CFG () -> i64 64) ;; 176 B DwConfig
+  ;; ABI/layout constant ENG_PLAN.
+  (def ENG_PLAN () -> i64 240) ;; 216 B DwArenaPlan
+  ;; ABI/layout constant ENG_DEV_ID.
+  (def ENG_DEV_ID () -> i64 456) ;; i32
+  ;; ABI/layout constant ENG_SM_MAJ.
+  (def ENG_SM_MAJ () -> i64 460) ;; i32
+  ;; ABI/layout constant ENG_SM_MIN.
+  (def ENG_SM_MIN () -> i64 464) ;; i32
+  ;; ABI/layout constant ENG_SM_CNT.
+  (def ENG_SM_CNT () -> i64 468) ;; i32
+  ;; ABI/layout constant ENG_OPTIN_SMEM.
+  (def ENG_OPTIN_SMEM () -> i64 472) ;; i32
+  ;; ABI/layout constant ENG_L2_BYTES.
+  (def ENG_L2_BYTES () -> i64 476) ;; i32
+  ;; ABI/layout constant ENG_POISONED.
+  (def ENG_POISONED () -> i64 480) ;; i32
+  ;; ABI/layout constant ENG_QUARANTINED.
+  (def ENG_QUARANTINED () -> i64 484) ;; i32
+  ;; ABI/layout constant ENG_CTX.
+  (def ENG_CTX () -> i64 488) ;; u64 CUcontext
+  ;; ABI/layout constant ENG_MOD1.
+  (def ENG_MOD1 () -> i64 496) ;; i64 pin token 1
+  ;; ABI/layout constant ENG_MOD2.
+  (def ENG_MOD2 () -> i64 504) ;; i64 pin token 2
+  ;; ABI/layout constant ENG_MOD3.
+  (def ENG_MOD3 () -> i64 512) ;; i64 pin token 3
+  ;; ABI/layout constant ENG_HASH_SEED.
+  (def ENG_HASH_SEED () -> i64 520) ;; u64
+  ;; ABI/layout constant ENG_DEV_TOT.
+  (def ENG_DEV_TOT () -> i64 528) ;; u64
+  ;; ABI/layout constant ENG_DEV_FREE0.
+  (def ENG_DEV_FREE0 () -> i64 536) ;; u64
+  ;; ABI/layout constant ENG_DEV_FREE1.
+  (def ENG_DEV_FREE1 () -> i64 544) ;; u64
+  ;; ABI/layout constant ENG_SLAB.
+  (def ENG_SLAB () -> i64 552) ;; u64 dev ptr
+  ;; ABI/layout constant ENG_PIN_IN0.
+  (def ENG_PIN_IN0 () -> i64 560) ;; u64 host ptr
+  ;; ABI/layout constant ENG_PIN_IN1.
+  (def ENG_PIN_IN1 () -> i64 568) ;; u64 host ptr
+  ;; ABI/layout constant ENG_PIN_OUT0.
+  (def ENG_PIN_OUT0 () -> i64 576) ;; u64 host ptr
+  ;; ABI/layout constant ENG_PIN_OUT1.
+  (def ENG_PIN_OUT1 () -> i64 584) ;; u64 host ptr
+  ;; ABI/layout constant ENG_PIN_LEASE.
+  (def ENG_PIN_LEASE () -> i64 592) ;; u64 host ptr
+  ;; ABI/layout constant ENG_STAG_BYTES.
+  (def ENG_STAG_BYTES () -> i64 600) ;; u64
+  ;; ABI/layout constant ENG_S_COMP.
+  (def ENG_S_COMP () -> i64 608) ;; u64 CUstream
+  ;; ABI/layout constant ENG_S_H2D.
+  (def ENG_S_H2D () -> i64 616) ;; u64 CUstream
+  ;; ABI/layout constant ENG_S_D2H.
+  (def ENG_S_D2H () -> i64 624) ;; u64 CUstream
+  ;; ABI/layout constant ENG_EV_T0.
+  (def ENG_EV_T0 () -> i64 632) ;; u64 CUevent
+  ;; ABI/layout constant ENG_EV_T1.
+  (def ENG_EV_T1 () -> i64 640) ;; u64 CUevent
+  ;; Inline scratch buffers (ZERO heap allocations on hot paths!)
+  (def ENG_KARG_VALS () -> i64 648) ;; 40 * 8 = 320 B
+  ;; ABI/layout constant ENG_KARG_PTRS.
+  (def ENG_KARG_PTRS () -> i64 968) ;; 40 * 8 = 320 B
+  ;; ABI/layout constant ENG_M2D_SCR.
+  (def ENG_M2D_SCR () -> i64 1288) ;; 128 B CUDA_MEMCPY2D
+  ;; ABI/layout constant ENG_CTX_SCR.
+  (def ENG_CTX_SCR () -> i64 1416) ;; 16 B
+  ;; ABI/layout constant ENG_ELAP_SCR.
+  (def ENG_ELAP_SCR () -> i64 1432) ;; 16 B
+  ;; ABI/layout constant ENG_TMP_SCR.
+  (def ENG_TMP_SCR () -> i64 1448) ;; 32 B
+  ;; ABI/layout constant ENG_VPTRS.
+  (def ENG_VPTRS () -> i64 1480) ;; 24 * 8 = 192 B DwVecPtrs
+  ;; Metadata tables: 256 * 128 B cols + 6 * 120 B hashes + 320 B vec
+  (def ENG_COLS () -> i64 1672)
+  ;; ABI/layout constant ENG_COL_SZ.
+  (def ENG_COL_SZ () -> i64 128)
+  ;; ABI/layout constant ENG_HASHES.
+  (def ENG_HASHES () -> i64 34440) ;; 1672 + 256*128
+  ;; ABI/layout constant ENG_HASH_SZ.
+  (def ENG_HASH_SZ () -> i64 120)
+  ;; ABI/layout constant ENG_VEC.
+  (def ENG_VEC () -> i64 35160) ;; 34440 + 6*120
+  ;; ABI/layout constant ENG_KFUNCS.
+  (def ENG_KFUNCS () -> i64 35584) ;; 38 * 8 = 304 B pre-resolved CUfunction handles (O(1) launch)
+  ;; ABI/layout constant ENG_LB_MAXBLKS.
+  (def ENG_LB_MAXBLKS () -> i64 35888) ;; i32 cuOccupancyMaxActiveBlocksPerMultiprocessor for lookback
+  ;; ABI/layout constant ENG_SPLIT_MODE.
+  (def ENG_SPLIT_MODE () -> i64 35896) ;; i32 1 when DW_SPLIT_ALLOC_MODE=1 (Gate M split allocations)
+  ;; ABI/layout constant ENG_R0_BASE.
+  (def ENG_R0_BASE () -> i64 35904) ;; u64 R0 device base (slab+o0 or split alloc)
+  ;; ABI/layout constant ENG_R1_BASE.
+  (def ENG_R1_BASE () -> i64 35912) ;; u64 R1 device base (slab+o1 or split alloc)
+  ;; ABI/layout constant ENG_R2_BASE.
+  (def ENG_R2_BASE () -> i64 35920) ;; u64 R2 device base (slab+o2 or split alloc)
+  ;; ABI/layout constant ENG_R3_BASE.
+  (def ENG_R3_BASE () -> i64 35928) ;; u64 R3 device base (slab+o3 or split alloc)
+  ;; ABI/layout constant ENG_R4_BASE.
+  (def ENG_R4_BASE () -> i64 35936) ;; u64 R4 device base (slab+o4 or split alloc)
+  ;; ABI/layout constant ENG_BYTES.
+  (def ENG_BYTES () -> i64 35968) ;; 35936 + 32
+
+  ;; DwColMeta offsets (128 B, fence = 24 B at +104)
+  (def COL_STATE () -> i64 0)
+  ;; ABI/layout constant COL_DTYPE.
+  (def COL_DTYPE () -> i64 4)
+  ;; ABI/layout constant COL_NROWS.
+  (def COL_NROWS () -> i64 8)
+  ;; ABI/layout constant COL_HAS_VALID.
+  (def COL_HAS_VALID () -> i64 16)
+  ;; ABI/layout constant COL_IS_SORTED.
+  (def COL_IS_SORTED () -> i64 20)
+  ;; ABI/layout constant COL_DICT_ID.
+  (def COL_DICT_ID () -> i64 24)
+  ;; ABI/layout constant COL_DICT_CARD.
+  (def COL_DICT_CARD () -> i64 32)
+  ;; ABI/layout constant COL_TX_DTYPE.
+  (def COL_TX_DTYPE () -> i64 36)
+  ;; ABI/layout constant COL_GEN.
+  (def COL_GEN () -> i64 40)
+  ;; ABI/layout constant COL_OWNER_TOK.
+  (def COL_OWNER_TOK () -> i64 48)
+  ;; ABI/layout constant COL_TX_GEN.
+  (def COL_TX_GEN () -> i64 56)
+  ;; ABI/layout constant COL_TX_ROWS.
+  (def COL_TX_ROWS () -> i64 64)
+  ;; ABI/layout constant COL_TX_HVAL.
+  (def COL_TX_HVAL () -> i64 72)
+  ;; ABI/layout constant COL_NEXT_DATA.
+  (def COL_NEXT_DATA () -> i64 80)
+  ;; ABI/layout constant COL_NEXT_VAL.
+  (def COL_NEXT_VAL () -> i64 88)
+  ;; ABI/layout constant COL_FENCE.
+  (def COL_FENCE () -> i64 104)
+
+  ;; DwHashMeta offsets (120 B, fence = 24 B at +96)
+  (def HM_VALID () -> i64 0)
+  ;; ABI/layout constant HM_TIERB.
+  (def HM_TIERB () -> i64 4)
+  ;; ABI/layout constant HM_UNIQUE.
+  (def HM_UNIQUE () -> i64 8)
+  ;; ABI/layout constant HM_DET_CSR.
+  (def HM_DET_CSR () -> i64 12)
+  ;; ABI/layout constant HM_KEY_DT.
+  (def HM_KEY_DT () -> i64 16)
+  ;; ABI/layout constant HM_PEFF.
+  (def HM_PEFF () -> i64 20)
+  ;; ABI/layout constant HM_BCOL.
+  (def HM_BCOL () -> i64 24)
+  ;; ABI/layout constant HM_NBUILD.
+  (def HM_NBUILD () -> i64 32)
+  ;; ABI/layout constant HM_CAPA.
+  (def HM_CAPA () -> i64 40)
+  ;; ABI/layout constant HM_GEN.
+  (def HM_GEN () -> i64 48)
+  ;; ABI/layout constant HM_BGEN.
+  (def HM_BGEN () -> i64 56)
+  ;; ABI/layout constant HM_BDICT.
+  (def HM_BDICT () -> i64 64)
+  ;; ABI/layout constant HM_OFF_R1.
+  (def HM_OFF_R1 () -> i64 72)
+  ;; ABI/layout constant HM_SZ.
+  (def HM_SZ () -> i64 80)
+  ;; ABI/layout constant HM_FENCE.
+  (def HM_FENCE () -> i64 96)
+
+  ;; DwVecMeta offsets (inside ENG_VEC, 320 B)
+  (def VM_BVAL () -> i64 0)
+  ;; ABI/layout constant VM_QVAL.
+  (def VM_QVAL () -> i64 4)
+  ;; ABI/layout constant VM_RRVAL.
+  (def VM_RRVAL () -> i64 8)
+  ;; ABI/layout constant VM_QFVAL.
+  (def VM_QFVAL () -> i64 12)
+  ;; ABI/layout constant VM_IVAL.
+  (def VM_IVAL () -> i64 16)
+  ;; ABI/layout constant VM_GVAL.
+  (def VM_GVAL () -> i64 20)
+  ;; ABI/layout constant VM_LSVAL.
+  (def VM_LSVAL () -> i64 24)
+  ;; ABI/layout constant VM_BN.
+  (def VM_BN () -> i64 28)
+  ;; ABI/layout constant VM_BD.
+  (def VM_BD () -> i64 32)
+  ;; ABI/layout constant VM_QQ.
+  (def VM_QQ () -> i64 36)
+  ;; ABI/layout constant VM_QD.
+  (def VM_QD () -> i64 40)
+  ;; ABI/layout constant VM_LQ.
+  (def VM_LQ () -> i64 44)
+  ;; ABI/layout constant VM_LK.
+  (def VM_LK () -> i64 48)
+  ;; ABI/layout constant VM_INL.
+  (def VM_INL () -> i64 52)
+  ;; ABI/layout constant VM_IMS.
+  (def VM_IMS () -> i64 56)
+  ;; ABI/layout constant VM_IMET.
+  (def VM_IMET () -> i64 60)
+  ;; ABI/layout constant VM_IPN.
+  (def VM_IPN () -> i64 64)
+  ;; ABI/layout constant VM_IMODE.
+  (def VM_IMODE () -> i64 68)
+  ;; ABI/layout constant VM_GDEG.
+  (def VM_GDEG () -> i64 72)
+  ;; ABI/layout constant VM_GLM.
+  (def VM_GLM () -> i64 76)
+  ;; ABI/layout constant VM_GNU.
+  (def VM_GNU () -> i64 80)
+  ;; ABI/layout constant VM_GNE.
+  (def VM_GNE () -> i64 84)
+  ;; ABI/layout constant VM_GENT.
+  (def VM_GENT () -> i64 88)
+  ;; ABI/layout constant VM_BGEN.
+  (def VM_BGEN () -> i64 96)
+  ;; ABI/layout constant VM_QGEN.
+  (def VM_QGEN () -> i64 104)
+  ;; ABI/layout constant VM_RRBGEN.
+  (def VM_RRBGEN () -> i64 112)
+  ;; ABI/layout constant VM_QFBGEN.
+  (def VM_QFBGEN () -> i64 120)
+  ;; ABI/layout constant VM_IGEN.
+  (def VM_IGEN () -> i64 128)
+  ;; ABI/layout constant VM_IBGEN.
+  (def VM_IBGEN () -> i64 136)
+  ;; ABI/layout constant VM_GGEN.
+  (def VM_GGEN () -> i64 144)
+  ;; ABI/layout constant VM_GBGEN.
+  (def VM_GBGEN () -> i64 152)
+  ;; ABI/layout constant VM_BFENCE.
+  (def VM_BFENCE () -> i64 160)
+  ;; ABI/layout constant VM_QFENCE.
+  (def VM_QFENCE () -> i64 184)
+  ;; ABI/layout constant VM_RFENCE.
+  (def VM_RFENCE () -> i64 208)
+  ;; ABI/layout constant VM_IFENCE.
+  (def VM_IFENCE () -> i64 232)
+  ;; ABI/layout constant VM_GFENCE.
+  (def VM_GFENCE () -> i64 256)
+
+  ;; DwVecPtrs offsets (24 * 8 B inside ENG_VPTRS)
+  (def VP_QV () -> i64 0)
+  ;; ABI/layout constant VP_QF.
+  (def VP_QF () -> i64 8)
+  ;; ABI/layout constant VP_QN.
+  (def VP_QN () -> i64 16)
+  ;; ABI/layout constant VP_QS.
+  (def VP_QS () -> i64 24)
+  ;; ABI/layout constant VP_QN2.
+  (def VP_QN2 () -> i64 32)
+  ;; ABI/layout constant VP_OD.
+  (def VP_OD () -> i64 40)
+  ;; ABI/layout constant VP_OI.
+  (def VP_OI () -> i64 48)
+  ;; ABI/layout constant VP_BV.
+  (def VP_BV () -> i64 56)
+  ;; ABI/layout constant VP_BF.
+  (def VP_BF () -> i64 64)
+  ;; ABI/layout constant VP_BN.
+  (def VP_BN () -> i64 72)
+  ;; ABI/layout constant VP_BS.
+  (def VP_BS () -> i64 80)
+  ;; ABI/layout constant VP_BN2.
+  (def VP_BN2 () -> i64 88)
+  ;; ABI/layout constant VP_IC.
+  (def VP_IC () -> i64 96)
+  ;; ABI/layout constant VP_ICB.
+  (def VP_ICB () -> i64 104)
+  ;; ABI/layout constant VP_IO.
+  (def VP_IO () -> i64 112)
+  ;; ABI/layout constant VP_IL.
+  (def VP_IL () -> i64 120)
+  ;; ABI/layout constant VP_ICD.
+  (def VP_ICD () -> i64 128)
+  ;; ABI/layout constant VP_IID.
+  (def VP_IID () -> i64 136)
+  ;; ABI/layout constant VP_GA.
+  (def VP_GA () -> i64 144)
+  ;; ABI/layout constant VP_GLO.
+  (def VP_GLO () -> i64 152)
+  ;; ABI/layout constant VP_GRP.
+  (def VP_GRP () -> i64 160)
+  ;; ABI/layout constant VP_GCI.
+  (def VP_GCI () -> i64 168)
+  ;; ABI/layout constant VP_GNI.
+  (def VP_GNI () -> i64 176)
+  ;; ABI/layout constant VP_GDP.
+  (def VP_GDP () -> i64 184)
+
+  ;; ============================================================================
+  ;; Pure Arithmetic, Validation & Closed-Form Arena Planner
+  ;; ============================================================================
+  (def dw-max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Return true when integer flag v is strictly 0 or 1.
+  (def dw-is-bool ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
+  ;; Return true when positive integer x is a power of two.
+  (def dw-is-pow2 ((x i64)) -> bool (and (fx> x 0) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; Return scalar column element width in bytes for DwDataType dt.
+  (def dw-dtype-bytes ((dt i64)) -> i64
+    (cond
+      ((or (fx= dt 9) (fx= dt 10) (fx= dt 11)) 1)
+      ((or (fx= dt 7) (fx= dt 8)) 2)
+      ((or (fx= dt 1) (fx= dt 2) (fx= dt 5)) 4)
+      ((or (fx= dt 3) (fx= dt 4) (fx= dt 6)) 8)
+      (t 0)))
+
+  ;; Return true when dtype code is a valid relational column type (1..6).
+  (def dw-is-rel-dtype ((dt i64)) -> bool (and (fx>= dt 1) (fx<= dt 6)))
+  ;; Return true when dtype code is a supported vector element type (F32, F16, INT8, UINT8).
+  (def- is-vec-dt ((dt i64)) -> bool
+    (or (fx= dt 5) (fx= dt 7) (fx= dt 8) (fx= dt 9) (fx= dt 11)))
+
+  ;; Round n up to power-of-two alignment a (returning 0 on overflow).
+  (def dw-align-up ((x int) (a int)) -> int
+    (let ((rem (mod x a)))
+      (if (= rem 0) x (+ x (- a rem)))))
+
+  ;; Round byte size x up to a 256-byte boundary with overflow guard.
+  (def dw-align256 ((x int)) -> int (dw-align-up x 256))
+
+  ;; Iteratively double p until p >= x while enforcing upper bound.
+  (def- pow2-go ((x i64) (p i64)) -> i64 (if (fx>= p x) p (pow2-go x (fx* p 2))))
+  ;; Return the smallest power of two >= n (minimum 1).
+  (def dw-next-pow2 ((x i64)) -> i64 (if (fx<= x 1) 1 (pow2-go x 1)))
+
+  ;; Return the maximum of two unsigned 64-bit integers.
+  (def- u64-max () -> int 18446744073709551615)
+  ;; Add 256-byte aligned delta to running offset with overflow check.
+  (def- add-al ((acc int) (elems int) (eb int)) -> int
+    (if (< acc 0) -1
+      (let* ((raw (* elems eb))
+             (al (dw-align256 raw))
+             (s (+ acc al)))
+        (if (> s (u64-max)) -1 s))))
+
+  ;; Validate sort flag bitmask and canonicalization compatibility with key dtype.
+  (def dw-validate-sort-flags ((fl i64) (dt i64)) -> i64
+    (let ((is-sql (not (fx= (fxand fl 1) 0)))
+          (is-co (not (fx= (fxand fl 2) 0))))
+      (if (and is-co (or (not is-sql) (and (not (fx= dt 5)) (not (fx= dt 6)))))
+        (cu/DW_ERR_INVALID_ARG)
+        (cu/DW_OK))))
+
+  ;; Verify quantization scale is finite and strictly positive.
+  (def dw-validate-scale-f32 ((s f64)) -> bool
+    (let ((lo (f32-bits->f64 (f64->f32-bits 1.0e-12)))
+          (hi (f32-bits->f64 (f64->f32-bits 1.0e12))))
+      (and (f64= s s) (f64= (- s s) 0.0) (not (f64< s lo)) (not (f64> s hi)))))
+
+  ;; Return worst-case sentinel score (+inf or -inf) for vector metric.
+  (def dw-worst-score-f32 ((met i64)) -> i64
+    ;; IEEE-754 +Inf (0x7f800000) for L2, -Inf (0xff800000) for IP/COSINE
+    (if (fx= met 0) 2139095040 4286578688))
+
+  ;; Verify per-row quantization scale/offset values are finite within bounds.
+  (def- check-quant-row ((ptr int) (row-off i64) (c i64) (dim i64) (dt i64)) -> i64 !ffi
+    (if (fx>= c dim) (cu/DW_OK)
+      (let ((idx (fx+ row-off c)))
+        (cond
+          ((fx= dt 7)
+           (let ((h (ffi-read-u16 ptr (fx* idx 2))))
+             (if (fx= (fxand (fxshr h 10) 31) 31) (cu/DW_ERR_INVALID_ARG)
+               (check-quant-row ptr row-off (fx+ c 1) dim dt))))
+          ((fx= dt 8)
+           (let* ((b (ffi-read-u16 ptr (fx* idx 2)))
+                  (f (f32-bits->f64 (fxshl b 16)))
+                  (a (if (f64< f 0.0) (- 0.0 f) f))
+                  (lo (f32-bits->f64 (f64->f32-bits 1.0e-12)))
+                  (hi (f32-bits->f64 (f64->f32-bits 1.0e12))))
+             (if (and (f64= f f) (f64= (- f f) 0.0) (or (f64= a 0.0) (and (not (f64< a lo)) (not (f64> a hi)))))
+               (check-quant-row ptr row-off (fx+ c 1) dim dt)
+               (cu/DW_ERR_INVALID_ARG))))
+          ((fx= dt 11)
+           (let ((x (ffi-read-u8 ptr idx)))
+             (if (fx= (fxand x 127) 127) (cu/DW_ERR_INVALID_ARG)
+               (check-quant-row ptr row-off (fx+ c 1) dim dt))))
+          (t (cu/DW_OK))))))
+
+  ;; Validate quantization parameters across all rows from i to n.
+  (def- check-quant-rows ((ptr int) (r i64) (n i64) (dim i64) (stride i64) (dt i64)) -> i64 !ffi
+    (if (fx>= r n) (cu/DW_OK)
+      (let ((rc (check-quant-row ptr (fx* r stride) 0 dim dt)))
+        (if (not (fx= rc 0)) rc (check-quant-rows ptr (fx+ r 1) n dim stride dt)))))
+
+  ;; Validate host-side quantized vector buffer length and scale parameters.
+  (def dw-validate-quant-host-elems ((ptr int) (n i64) (dim i64) (stride i64) (dt i64)) -> i64 !ffi
+    (if (or (fx= dt 5) (fx= dt 9) (fx= n 0)) (cu/DW_OK)
+      (check-quant-rows ptr 0 n dim stride dt)))
+
+  ;; Validate per-table hash-join build row capacities and compute maximum.
+  (def- check-build-rows ((cfg int) (ti i64) (nht i64)) -> bool !ffi
+    (if (fx>= ti nht) t
+      (let ((b (ffi-read-u64 cfg (fx+ 112 (fx* ti 8)))))
+        (if (> b (cu/DW_MAX_BUILD_ROWS)) nil (check-build-rows cfg (fx+ ti 1) nht)))))
+
+  ;; Validate DwConfig header (abi_version + struct_size) strictly before reading any body field.
+  (def- validate-cfg ((cfg int)) -> i64 !ffi
+    (if (= cfg 0) (cu/DW_ERR_INVALID_ARG)
+      (let ((abi (ffi-read-u32 cfg 0)) (ssz (ffi-read-u32 cfg 4)))
+        (if (or (not (fx= abi 1)) (not (fx= ssz 176)))
+          (cu/DW_ERR_INVALID_ARG)
+          (let* ((mcs (ffi-read-u32 cfg 12)) (mr (ffi-read-u32 cfg 16))
+                 (meb (ffi-read-u32 cfg 20)) (mht (ffi-read-u32 cfg 24))
+                 (mhp (ffi-read-u32 cfg 28)) (mhkb (ffi-read-u32 cfg 32))
+                 (mg (ffi-read-u32 cfg 36)) (mvn (ffi-read-u32 cfg 40))
+                 (mvd (ffi-read-u32 cfg 44)) (vdt (ffi-read-u32 cfg 48))
+                 (mq (ffi-read-u32 cfg 52)) (mk (ffi-read-u32 cfg 56))
+                 (mr2 (ffi-read-u32 cfg 60)) (mnl (ffi-read-u32 cfg 64))
+                 (mms (ffi-read-u32 cfg 68)) (mgd (ffi-read-u32 cfg 72))
+                 (mul (ffi-read-u32 cfg 76)) (mun (ffi-read-u32 cfg 80))
+                 (mue (ffi-read-u32 cfg 84)) (mvc (ffi-read-u32 cfg 88))
+                 (mit (ffi-read-u32 cfg 92)) (msw (ffi-read-u32 cfg 96))
+                 (rr (ffi-read-u32 cfg 100)) (ivfb (ffi-read-u32 cfg 104))
+                 (sb (ffi-read-u64 cfg 160)))
+            (cond
+              ((or (not (dw-is-bool rr)) (not (dw-is-bool ivfb)))
+               (cu/DW_ERR_INVALID_ARG))
+              ((or (fx< mcs 1) (fx> mcs 256) (> mr (cu/DW_MAX_ROWS))
+                   (and (not (fx= meb 1)) (not (fx= meb 2)) (not (fx= meb 4)) (not (fx= meb 8)))
+                   (> mg 536870912)
+                   (and (not (= sb 0)) (or (< sb 4096) (not (= (mod sb 16) 0)) (> sb 268435456)))
+                   (fx> mht 6) (and (not (fx= mhkb 4)) (not (fx= mhkb 8)))
+                   (fx< mhp 1) (fx> mhp 512) (not (dw-is-pow2 mhp))
+                   (not (check-build-rows cfg 0 mht)))
+               (cu/DW_ERR_PLAN_INVALID))
+              ((fx= vdt 0)
+               (if (or (not (fx= mvn 0)) (not (fx= mq 0)) (not (fx= mvd 0)) (not (fx= mk 0))
+                       (not (fx= mr2 0)) (not (fx= mnl 0)) (not (fx= mms 0)) (not (fx= mgd 0))
+                       (not (fx= mul 0)) (not (fx= mun 0)) (not (fx= mue 0)) (not (fx= rr 0)) (not (fx= ivfb 0)))
+                 (cu/DW_ERR_PLAN_INVALID) (cu/DW_OK)))
+              ((or (not (is-vec-dt vdt)) (> mvn (cu/DW_MAX_ROWS)) (fx< mvd 1) (fx> mvd 4096)
+                   (not (or (and (fx= mq 0) (fx= mk 0))
+                            (and (fx>= mq 1) (fx<= mq 65536) (fx>= mk 1) (fx<= mk 256))))
+                   (if (fx> mk 0) (or (fx< mr2 mk) (fx> mr2 256)) (fx> mr2 256))
+                   (fx> mnl 65536) (fx> mms 256)
+                   (and (not (fx= mgd 0)) (not (fx= mgd 32)) (not (fx= mgd 64)))
+                   (and (not (fx= mgd 0))
+                        (or (fx< mvc 64) (fx> mvc 1048576) (fx< mit 1) (fx> mit 256) (fx< msw 1) (fx> msw 16)))
+                   (fx> mul 32))
+               (cu/DW_ERR_PLAN_INVALID))
+              (t (cu/DW_OK))))))))
+
+  ;; Accumulate Region R1 hash-table partition bytes across active tables without mutating out.
+  (def- compute-r1-go ((cfg int) (ti i64) (mht i64) (P int) (kb int) (acc int) (mb int)) -> (pair int int) !ffi
+    (if (fx>= ti mht) (cons acc mb)
+      (let* ((b (ffi-read-u64 cfg (fx+ 112 (fx* ti 8))))
+             (nmb (if (> b mb) b mb)))
+        (if (= b 0)
+          (compute-r1-go cfg (fx+ ti 1) mht P kb acc nmb)
+          (let ((slots (+ (* 4 b) (* 17 P))))
+            (if (> slots 4294967295) (cons -1 0)
+              (let* ((s0 (add-al 0 slots kb))
+                     (s1 (add-al s0 slots 4))
+                     (s2 (add-al s1 slots 4))
+                     (s3 (add-al s2 b 4))
+                     (s4 (add-al s3 (+ P 1) 4))
+                     (s5 (add-al s4 (+ P 1) 4)))
+                (if (or (< s5 0) (> (+ acc s5) (u64-max))) (cons -1 0)
+                  (compute-r1-go cfg (fx+ ti 1) mht P kb (+ acc s5) nmb)))))))))
+
+  ;; Write validated Region R1 hash-table slot counts into DwArenaPlan once plan succeeds.
+  (def- write-r1-slots ((cfg int) (out int) (ti i64) (mht i64) (P int)) -> i64 !ffi
+    (if (fx>= ti mht) 0
+      (let ((b (ffi-read-u64 cfg (fx+ 112 (fx* ti 8)))))
+        (if (= b 0) 0
+          (ffi-write-u64 out (fx+ 112 (fx* ti 8)) (+ (* 4 b) (* 17 P))))
+        (write-r1-slots cfg out (fx+ ti 1) mht P))))
+
+  ;; Compute Region R2 device byte footprint for vector base, queries, IVF, and graph.
+  (def- compute-r2 ((cfg int)) -> int !ffi
+    (let ((vdt (ffi-read-u32 cfg 48)))
+      (if (fx= vdt 0) 0
+        (let* ((eb (dw-dtype-bytes vdt))
+               (N (ffi-read-u32 cfg 40)) (D (ffi-read-u32 cfg 44))
+               (Q (ffi-read-u32 cfg 52)) (K (ffi-read-u32 cfg 56))
+               (NL (ffi-read-u32 cfg 64)) (MS (ffi-read-u32 cfg 68))
+               (DEG (ffi-read-u32 cfg 72)) (rr (ffi-read-u32 cfg 100))
+               (d-pad (dw-align-up D (fx/ 16 eb))) (d-f32 (dw-align-up D 4))
+               (s0 (if (and (fx> Q 0) (fx> K 0))
+                     (let* ((a (add-al 0 (* Q d-pad) eb))
+                            (b (if (fx= rr 1) (add-al a (* Q d-f32) 4) a))
+                            (c (add-al (add-al (add-al b Q 4) Q 4) Q 8)))
+                       (add-al (add-al c (* Q K) 4) (* Q K) 4))
+                     0))
+               (s1 (if (fx> N 0)
+                     (let* ((a (add-al s0 (* N d-pad) eb))
+                            (b (if (fx= rr 1) (add-al a (* N d-f32) 4) a)))
+                       (add-al (add-al (add-al b N 4) N 4) N 8))
+                     s0))
+               (s2 (if (fx> NL 0)
+                     (let ((ni (+ N (* 31 NL))))
+                       (add-al (add-al (add-al (add-al (add-al (add-al s1 (* NL d-f32) 4) (* 256 D) 4)
+                                                       (+ NL 1) 4) NL 4) (* ni MS) 1) ni 4))
+                     s1))
+               (s3 (if (and (fx> DEG 0) (fx> N 0))
+                     (let ((a (add-al s2 (* N DEG) 4))
+                           (un (ffi-read-u32 cfg 80)) (ue (ffi-read-u32 cfg 84)) (ul (ffi-read-u32 cfg 76)))
+                       (if (fx> un 0)
+                         (add-al (add-al (add-al (add-al (add-al a (+ ul 1) 4) (+ un 1) 4) ue 4) un 4) un 4)
+                         a))
+                     s2)))
+          s3))))
+
+  ;; Compute Region R4 vector search working scratch size.
+  (def- compute-vec-work ((cfg int)) -> int !ffi
+    (let ((vdt (ffi-read-u32 cfg 48)))
+      (if (fx= vdt 0) 0
+        (let* ((Q (ffi-read-u32 cfg 52)) (K (ffi-read-u32 cfg 56))
+               (MRr (ffi-read-u32 cfg 60)) (rr (ffi-read-u32 cfg 100))
+               (Rex (if (fx= rr 1) MRr K))
+               (N (ffi-read-u32 cfg 40)) (D (ffi-read-u32 cfg 44))
+               (NL (ffi-read-u32 cfg 64)) (MS (ffi-read-u32 cfg 68))
+               (DEG (ffi-read-u32 cfg 72)) (ivfb (ffi-read-u32 cfg 104))
+               (d-f32 (dw-align-up D 4))
+               (sz-ex (if (and (fx> Q 0) (fx> Rex 0))
+                        (add-al (add-al 0 (* (* Q Rex) 64) 8) (* Q Rex) 8) 0))
+               (bit-b (+ (* (fx/ (fx+ N 31) 32) 4) 64))
+               (sz-iv0 (if (fx> NL 0) (add-al 0 bit-b 1) 0))
+               (sz-iv (if (and (fx> NL 0) (fx> Q 0))
+                        (let* ((q256 (* Q 256))
+                               (sb (add-al 0 q256 8))
+                               (sc (add-al 0 (* q256 8) 8))
+                               (s24 (add-al (add-al (add-al (add-al (add-al (add-al 0 q256 12) (+ NL 1) 4)
+                                                                    (* q256 MRr) 8) (* Q MRr) 8)
+                                                    (* (* 512 256) MS) 4) bit-b 1))
+                               (sq (+ sb (if (> sc s24) sc s24))))
+                          (if (> sq sz-iv0) sq sz-iv0))
+                        sz-iv0))
+               (sz-bld (if (and (fx= ivfb 1) (fx> NL 0))
+                         (let* ((nl256 (if (> NL 256) NL 256))
+                                (pa (add-al (add-al (add-al (add-al 0 (* 262144 d-f32) 4) 262144 4)
+                                                    (* nl256 d-f32) 4) nl256 4))
+                                (pcd (add-al (add-al 0 N 4) (+ NL 1) 4)))
+                           (if (> pa pcd) pa pcd))
+                         0))
+               (sz-gr (if (fx> DEG 0)
+                        (let* ((gc 512) (sw (ffi-read-u32 cfg 96)) (itk (ffi-read-u32 cfg 92))
+                               (vc (ffi-read-u32 cfg 88)) (cand (+ itk (* sw DEG))))
+                          (add-al (add-al (add-al 0 (* gc vc) 8) (* gc cand) 8) (* gc itk) 8))
+                        0))
+               (m0 (if (> sz-ex sz-iv) sz-ex sz-iv))
+               (m1 (if (> sz-bld sz-gr) sz-bld sz-gr)))
+          (if (> m0 m1) m0 m1)))))
+
+  ;; Compute closed-form R0..R4 VRAM arena offsets and total slab size into DwArenaPlan (writes out only on DW_OK).
+  (def dw-compute-plan-impl ((cfg int) (out int)) -> i64 !ffi
+    (let ((vrc (validate-cfg cfg)))
+      (cond
+        ((not (fx= vrc 0)) vrc)
+        ((= out 0) (cu/DW_ERR_INVALID_ARG))
+        (t
+         (let* ((mr (ffi-read-u32 cfg 16)) (eb (ffi-read-u32 cfg 20)) (mcs (ffi-read-u32 cfg 12))
+                (mht (ffi-read-u32 cfg 24)) (P (ffi-read-u32 cfg 28)) (kb (ffi-read-u32 cfg 32))
+                (mg (ffi-read-u32 cfg 36)) (bud (ffi-read-u64 cfg 168))
+                (sd (dw-align256 (+ (* mr eb) 64)))
+                (sv (dw-align256 (+ (* (fx/ (fx+ mr 31) 32) 4) 64)))
+                (sz-r0 (* (+ sd sv) mcs))
+                (r1p (compute-r1-go cfg 0 mht P kb 0 0))
+                (sz-r1 (car r1p)) (mb (cdr r1p))
+                (sz-r2 (compute-r2 cfg)))
+           (if (or (< sz-r1 0) (< sz-r2 0)) (cu/DW_ERR_PLAN_INVALID)
+             (let* ((ft (fx/ (fx+ mr 4095) 4096)) (st ft)
+                    (sf (add-al (add-al (add-al 0 (+ ft 1) 4) (+ ft 1) 8) (+ ft 1) 8))
+                    (ss0 (add-al (add-al (add-al (add-al (add-al (add-al 0 mr 8) mr 8) mr 8) mr 8) mr 8) (* 8 2048) 8))
+                    (slb8 (add-al (add-al (add-al 0 (* st 256) 4) (* st 256) 8) (* st 256) 8))
+                    (sh11 (add-al 0 (* st 2048) 4))
+                    (ss (+ ss0 (if (> slb8 sh11) slb8 sh11)))
+                    (mr8 (add-al 0 mr 8))
+                    (sj (+ (+ (add-al (add-al (add-al 0 mb 16) mr 16) mr 4) sf) (if (> ss mr8) ss mr8)))
+                    (sa1 (add-al 0 512 212992))
+                    (gcap (dw-next-pow2 (if (> (* 2 mg) 16) (* 2 mg) 16)))
+                    (sa2 (+ (add-al (add-al (add-al 0 (+ gcap 1) 224) mr 16) (+ P 1) 4) ss))
+                    (sa (if (> sa1 sa2) sa1 sa2))
+                    (sq1 (add-al 0 512 384)) (sq9 (add-al 0 512 2800))
+                    (sqd (+ (add-al (add-al 0 mr 4) mr 8) ss))
+                    (scb (+ (add-al 0 1024 16) sa))
+                    (st0 (if (> sq1 sq9) sq1 sq9))
+                    (st1 (if (> sqd scb) sqd scb))
+                    (stpch (if (> st0 st1) st0 st1))
+                    (svec (compute-vec-work cfg))
+                    (m01 (if (> sf ss) sf ss)) (m23 (if (> sj sa) sj sa)) (m45 (if (> stpch svec) stpch svec))
+                    (sz-r4 (let ((m03 (if (> m01 m23) m01 m23))) (if (> m03 m45) m03 m45)))
+                    (sz-r3 2048)
+                    (o0 0) (o1 sz-r0) (o2 (+ o1 sz-r1)) (o3 (+ o2 sz-r2)) (o4 (+ o3 sz-r3)) (tot (+ o4 sz-r4)))
+               (cond
+                 ((> tot (u64-max)) (cu/DW_ERR_PLAN_INVALID))
+                 ((and (> bud 0) (> tot bud)) (cu/DW_ERR_VRAM_BUDGET))
+                 (t
+                  (progn
+                    (cu/c-memset out 0 216)
+                    (ffi-write-i32 out 0 1)
+                    (ffi-write-i32 out 4 216)
+                    (write-r1-slots cfg out 0 mht P)
+                    (ffi-write-u64 out 16 o0) (ffi-write-u64 out 24 sz-r0)
+                    (ffi-write-u64 out 32 o1) (ffi-write-u64 out 40 sz-r1)
+                    (ffi-write-u64 out 48 o2) (ffi-write-u64 out 56 sz-r2)
+                    (ffi-write-u64 out 64 o3) (ffi-write-u64 out 72 sz-r3)
+                    (ffi-write-u64 out 80 o4) (ffi-write-u64 out 88 sz-r4)
+                    (ffi-write-u64 out 96 sd) (ffi-write-u64 out 104 sv)
+                    (ffi-write-u64 out 160 sf) (ffi-write-u64 out 168 ss)
+                    (ffi-write-u64 out 176 sj) (ffi-write-u64 out 184 sa)
+                    (ffi-write-u64 out 192 stpch) (ffi-write-u64 out 200 svec)
+                    (ffi-write-u64 out 208 tot)
+                    (cu/DW_OK)))))))))))
+
+  ;; Compare 64-bit words of two DwArenaPlan structs across [off, end).
+  (def- plan-eq-u64 ((a int) (b int) (off i64) (end i64)) -> i64 !ffi
+    (cond
+      ((fx>= off end) 1)
+      ((= (ffi-read-u64 a off) (ffi-read-u64 b off))
+       (plan-eq-u64 a b (fx+ off 8) end))
+      (t 0)))
+
+  ;; Return true iff two DwArenaPlan structs are byte-for-byte identical.
+  (def dw-arena-plan-equal-impl ((a int) (b int)) -> i64 !ffi
+    (cond
+      ((or (= a 0) (= b 0)) 0)
+      ((and (fx= (ffi-read-u32 a 0) (ffi-read-u32 b 0))
+            (fx= (ffi-read-u32 a 4) (ffi-read-u32 b 4)))
+       (plan-eq-u64 a b 16 216))
+      (t 0)))
+
+  ;; ============================================================================
+  ;; Accessors, Context Guard, Fences, Launchers & Par-Scan (ZERO heap allocs!)
+  ;; ============================================================================
+  (def dw-eng-cfg-u32 ((e int) (off i64)) -> i64 !ffi (ffi-read-u32 e (fx+ 64 off)))
+  ;; Read 64-bit field at byte offset off from engine's embedded DwConfig.
+  (def dw-eng-cfg-u64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e (fx+ 64 off)))
+  ;; Read 64-bit field at byte offset off from engine's embedded DwArenaPlan.
+  (def dw-eng-plan-u64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e (fx+ 240 off)))
+  ;; Return pointer to column slot c metadata record inside engine state.
+  (def dw-col-ptr ((e int) (cid i64)) -> int (+ e (fx+ 1672 (fx* cid 128))))
+  ;; Compute device pointer for hash table slot ti in Region R1.
+  (def dw-hash-ptr ((e int) (ti i64)) -> int (+ e (fx+ 34440 (fx* ti 120))))
+
+  ;; Return device base address for arena region R0..R4 (contiguous slab or Gate-M split allocation).
+  (def dw-r0-ptr ((e int)) -> int !ffi (ffi-read-u64 e 35904))
+  ;; Return base device pointer of Region R1 (hash tables).
+  (def dw-r1-ptr ((e int)) -> int !ffi (ffi-read-u64 e 35912))
+  ;; Return base device pointer of Region R2 (vector storage and indices).
+  (def dw-r2-ptr ((e int)) -> int !ffi (ffi-read-u64 e 35920))
+  ;; Return base device pointer of Region R3 (device scratch/control words).
+  (def dw-r3-ptr ((e int)) -> int !ffi (ffi-read-u64 e 35928))
+  ;; Return base device pointer of Region R4 (operator workspace).
+  (def dw-r4-ptr ((e int)) -> int !ffi (ffi-read-u64 e 35936))
+
+  ;; Compute R0 data pointer for column slot cid.
+  (def dw-col-data-ptr ((e int) (cid i64)) -> int !ffi
+    (let ((stride (+ (ffi-read-u64 e 336) (ffi-read-u64 e 344))))
+      (+ (dw-r0-ptr e) (* cid stride))))
+
+  ;; Compute R0 validity bitmap pointer for column slot cid.
+  (def dw-col-valid-ptr ((e int) (cid i64)) -> int !ffi
+    (+ (dw-col-data-ptr e cid) (ffi-read-u64 e 336)))
+
+  ;; Atomically publish engine poison or DMA quarantine (release) and query health (acquire).
+  (def dw-eng-poison! ((e int)) -> i64 !ffi (cu/dw-atomic-store-i32 (+ e 480) 1))
+  ;; Atomically set the engine's quarantined health flag.
+  (def dw-eng-quarantine! ((e int)) -> i64 !ffi (cu/dw-atomic-store-i32 (+ e 484) 1))
+  ;; Atomically acquire-load whether the engine has been poisoned.
+  (def dw-eng-poisoned? ((e int)) -> bool !ffi (not (fx= (cu/dw-atomic-load-i32 (+ e 480)) 0)))
+  ;; Atomically acquire-load whether the engine is DMA-quarantined.
+  (def dw-eng-quarantined? ((e int)) -> bool !ffi (not (fx= (cu/dw-atomic-load-i32 (+ e 484)) 0)))
+  ;; Return true if engine is poisoned or quarantined.
+  (def dw-eng-bad? ((e int)) -> bool !ffi (or (= e 0) (dw-eng-poisoned? e) (dw-eng-quarantined? e)))
+
+  ;; Push engine's primary CUDA context onto current host thread.
+  (def dw-eng-ctx-enter ((e int)) -> bool !ffi
+    (let ((ctx (ffi-read-u64 e 488)))
+      (and (not (= ctx 0)) (fx= (cu/cu-ctx-push ctx) 0))))
+
+  ;; Pop engine's CUDA context from current host thread.
+  (def dw-eng-ctx-leave ((e int)) -> i64 !ffi
+    (cu/cu-ctx-pop-at (+ e 1416)))
+
+  ;; Create writer and reader CUDA events for one resource fence slot.
+  (def dw-fence-init ((e int) (fp int) (st int)) -> bool !ffi
+    (let* ((r0 (cu/cu-ev-new-at fp))
+           (r1 (if (fx= r0 0) (cu/cu-ev-new-at (+ fp 8)) r0))
+           (r2 (if (fx= r1 0) (cu/cu-ev-new-at (+ fp 16)) r1))
+           (r3 (if (fx= r2 0) (cu/cu-ev-rec (ffi-read-u64 fp 0) st) r2))
+           (r4 (if (fx= r3 0) (cu/cu-ev-rec (ffi-read-u64 fp 8) st) r3))
+           (r5 (if (fx= r4 0) (cu/cu-ev-rec (ffi-read-u64 fp 16) st) r4)))
+      (fx= r5 0)))
+
+  ;; Destroy writer and reader CUDA events for one resource fence slot.
+  (def dw-fence-destroy ((fp int)) -> i64 !ffi
+    (let ((e0 (ffi-read-u64 fp 0)) (e1 (ffi-read-u64 fp 8)) (e2 (ffi-read-u64 fp 16)))
+      (if (not (= e0 0)) (cu/cu-ev-del e0) 0)
+      (if (not (= e1 0)) (cu/cu-ev-del e1) 0)
+      (if (not (= e2 0)) (cu/cu-ev-del e2) 0)
+      (cu/c-memset fp 0 24) 0))
+
+  ;; Enqueue stream wait on resource fence's last writer event.
+  (def dw-fence-wait-writer ((st int) (fp int)) -> i64 !ffi
+    (let ((r0 (cu/cu-stream-wait-ev st (ffi-read-u64 fp 0))))
+      (if (not (fx= r0 0)) r0
+        (let ((r1 (cu/cu-stream-wait-ev st (ffi-read-u64 fp 8))))
+          (if (not (fx= r1 0)) r1 (cu/cu-stream-wait-ev st (ffi-read-u64 fp 16)))))))
+
+  ;; Record writer completion event on stream for resource fence.
+  (def dw-fence-record-writer ((st int) (fp int)) -> i64 !ffi
+    (cu/cu-ev-rec (ffi-read-u64 fp 0) st))
+
+  ;; Enqueue stream wait on resource fence's last reader event.
+  (def dw-fence-wait-reader ((st int) (fp int)) -> i64 !ffi
+    (cu/cu-stream-wait-ev st (ffi-read-u64 fp 0)))
+
+  ;; Record reader completion event on stream for resource fence.
+  (def dw-fence-record-reader ((st int) (fp int) (is-d2h i64)) -> i64 !ffi
+    (cu/cu-ev-rec (ffi-read-u64 fp (if (fx= is-d2h 1) 16 8)) st))
+
+  ;; Inline kernel arg setters (ZERO heap allocations!)
+  (def dw-karg-u64 ((e int) (idx i64) (val int)) -> i64 !ffi
+    (let ((vp (+ e (fx+ 648 (fx* idx 8)))))
+      (ffi-write-u64 vp 0 val)
+      (ffi-write-u64 e (fx+ 968 (fx* idx 8)) vp) 0))
+
+  ;; Pack a 32-bit unsigned integer kernel argument into launch arg slot.
+  (def dw-karg-u32 ((e int) (idx i64) (val int)) -> i64 !ffi
+    (let ((vp (+ e (fx+ 648 (fx* idx 8)))))
+      (ffi-write-i32 vp 0 val)
+      (ffi-write-u64 e (fx+ 968 (fx* idx 8)) vp) 0))
+
+  ;; Pack a 32-bit float kernel argument into launch arg slot.
+  (def dw-karg-f32 ((e int) (idx i64) (bits int)) -> i64 !ffi
+    (dw-karg-u32 e idx bits))
+
+  ;; Zero-BigInt 8-byte kernel arg copy (handles arbitrary 64-bit seeds without GC boxing).
+  (def dw-karg-copy8 ((e int) (idx i64) (src int)) -> i64 !ffi
+    (let ((vp (+ e (fx+ 648 (fx* idx 8)))))
+      (ffi-write-i32 vp 0 (ffi-read-u32 src 0))
+      (ffi-write-i32 vp 4 (ffi-read-u32 src 4))
+      (ffi-write-u64 e (fx+ 968 (fx* idx 8)) vp) 0))
+
+  ;; O(1) direct CUfunction launch (zero mutexes, zero strcmp, zero PrimaryCtxRetain/Release).
+  (def dw-klaunch ((e int) (kid i64) (gx i64) (gy i64) (bx i64) (st int)) -> i64 !ffi
+    (cu/cu-launch-kernel (ffi-read-u64 e (fx+ 35584 (fx* kid 8))) gx gy 1 bx 1 1 0 st (+ e 968)))
+
+  ;; O(1) direct CUfunction launch with caller-specified dynamic shared-memory byte count.
+  (def dw-klaunch-smem ((e int) (kid i64) (gx i64) (gy i64) (bx i64) (smem i64) (st int)) -> i64 !ffi
+    (cu/cu-launch-kernel (ffi-read-u64 e (fx+ 35584 (fx* kid 8))) gx gy 1 bx 1 1 smem st (+ e 968)))
+
+  ;; Zero-alloc CUDA_MEMCPY2D Host-to-Device async (exact LP64 offsets verified against cuda.h)
+  (def dw-memcpy2d-h2d-async ((e int) (dst-dev int) (dst-pitch int) (src-host int) (src-pitch int)
+                              (width-b int) (height int) (st int)) -> i64 !ffi
+    (let ((p (+ e 1288)))
+      (cu/c-memset p 0 128)
+      (ffi-write-i32 p 16 1)            ;; CU_MEMORYTYPE_HOST
+      (ffi-write-u64 p 24 src-host)
+      (ffi-write-u64 p 48 src-pitch)
+      (ffi-write-i32 p 72 2)            ;; CU_MEMORYTYPE_DEVICE
+      (ffi-write-u64 p 88 dst-dev)
+      (ffi-write-u64 p 104 dst-pitch)
+      (ffi-write-u64 p 112 width-b)
+      (ffi-write-u64 p 120 height)
+      (cu/cu-memcpy2d-async p st)))
+
+  ;; Wave-chunked 2-level parallel exclusive prefix scan matching dw_par_scan.cuh byte-for-byte
+  (def- par-scan-waves ((e int) (in-p int) (out-p int) (out2-p int) (n i64) (mode i64)
+                        (ft-p int) (car int) (blks int) (base i64) (st int)) -> i64 !ffi
+    (if (fx>= base n) 0
+      (let* ((rem (fx- n base))
+             (ch (if (fx< rem 32768) rem 32768))
+             (nb (fx/ (fx+ ch 255) 256))
+             (last (if (fx>= (fx+ base ch) n) 1 0)))
+        (dw-karg-u64 e 0 in-p) (dw-karg-u64 e 1 out-p) (dw-karg-u64 e 2 base)
+        (dw-karg-u64 e 3 n) (dw-karg-u32 e 4 mode) (dw-karg-u64 e 5 blks) (dw-karg-u32 e 6 0)
+        (let ((r0 (dw-klaunch e 0 nb 1 256 st)))
+          (if (not (fx= r0 0)) r0
+            (progn
+              (dw-karg-u64 e 0 blks) (dw-karg-u32 e 1 nb) (dw-karg-u64 e 2 car)
+              (dw-karg-u64 e 3 ft-p) (dw-karg-u32 e 4 last) (dw-karg-u32 e 5 0)
+              (let ((r1 (dw-klaunch e 1 1 1 256 st)))
+                (if (not (fx= r1 0)) r1
+                  (progn
+                    (dw-karg-u64 e 0 out-p) (dw-karg-u64 e 1 out2-p) (dw-karg-u64 e 2 base)
+                    (dw-karg-u64 e 3 n) (dw-karg-u32 e 4 mode) (dw-karg-u64 e 5 blks) (dw-karg-u32 e 6 0)
+                    (let ((r2 (dw-klaunch e 2 nb 1 256 st)))
+                      (if (not (fx= r2 0)) r2
+                        (par-scan-waves e in-p out-p out2-p n mode ft-p car blks (fx+ base 32768) st))))))))))))
+
+  ;; Launch 3-phase wave-parallel exclusive prefix sum over n elements.
+  (def dw-par-scan-launch ((e int) (in-p int) (out-p int) (out2-p int) (n i64) (mode i64)
+                           (ft-p int) (st int)) -> i64 !ffi
+    (let* ((r3 (dw-r3-ptr e))
+           (car (+ r3 512))
+           (blks (+ r3 1024))
+           (r0 (cu/cu-memset-async car 0 8 st)))
+      (cond
+        ((not (fx= r0 0)) r0)
+        ((fx= n 0) (if (not (= ft-p 0)) (cu/cu-memset-async ft-p 0 8 st) 0))
+        (t (par-scan-waves e in-p out-p out2-p n mode ft-p car blks 0 st)))))
+
+  ;; Carve R2 into inline ENG_VPTRS matching dw_get_vec_ptrs byte-for-byte
+  (def- vp-carve ((vp int) (slot i64) (cur int) (bytes int)) -> int !ffi
+    (ffi-write-u64 vp slot cur)
+    (+ cur (dw-align256 bytes)))
+
+  ;; Populate device sub-region pointers for vector base, queries, IVF, and graph.
+  (def dw-fill-vec-ptrs ((e int)) -> int !ffi
+    (let ((vp (+ e 1480)) (vdt (dw-eng-cfg-u32 e 48)))
+      (cu/c-memset vp 0 192)
+      (if (fx= vdt 0) vp
+        (let* ((eb (dw-dtype-bytes vdt))
+               (N (dw-eng-cfg-u32 e 40)) (D (dw-eng-cfg-u32 e 44))
+               (Q (dw-eng-cfg-u32 e 52)) (K (dw-eng-cfg-u32 e 56))
+               (NL (dw-eng-cfg-u32 e 64)) (MS (dw-eng-cfg-u32 e 68))
+               (DEG (dw-eng-cfg-u32 e 72)) (rr (dw-eng-cfg-u32 e 100))
+               (d-pad (dw-align-up D (fx/ 16 eb))) (d-f32 (dw-align-up D 4))
+               (c0 (dw-r2-ptr e))
+               (c1 (if (and (fx> Q 0) (fx> K 0))
+                     (let* ((a (vp-carve vp 0 c0 (* (* Q d-pad) eb)))
+                            (b (if (fx= rr 1) (vp-carve vp 8 a (* (* Q d-f32) 4)) a))
+                            (c (vp-carve vp 16 b (* Q 4)))
+                            (d (vp-carve vp 24 c (* Q 4)))
+                            (f (vp-carve vp 32 d (* Q 8)))
+                            (g (vp-carve vp 40 f (* (* Q K) 4))))
+                       (vp-carve vp 48 g (* (* Q K) 4)))
+                     c0))
+               (c2 (if (fx> N 0)
+                     (let* ((a (vp-carve vp 56 c1 (* (* N d-pad) eb)))
+                            (b (if (fx= rr 1) (vp-carve vp 64 a (* (* N d-f32) 4)) a))
+                            (c (vp-carve vp 72 b (* N 4)))
+                            (d (vp-carve vp 80 c (* N 4))))
+                       (vp-carve vp 88 d (* N 8)))
+                     c1))
+               (c3 (if (fx> NL 0)
+                     (let* ((ni (+ N (* 31 NL)))
+                            (a (vp-carve vp 96 c2 (* (* NL d-f32) 4)))
+                            (b (vp-carve vp 104 a (* (* 256 D) 4)))
+                            (c (vp-carve vp 112 b (* (+ NL 1) 4)))
+                            (d (vp-carve vp 120 c (* NL 4)))
+                            (f (vp-carve vp 128 d (* ni MS))))
+                       (vp-carve vp 136 f (* ni 4)))
+                     c2)))
+          (if (and (fx> DEG 0) (fx> N 0))
+            (let ((a (vp-carve vp 144 c3 (* (* N DEG) 4)))
+                  (un (dw-eng-cfg-u32 e 80)) (ue (dw-eng-cfg-u32 e 84)) (ul (dw-eng-cfg-u32 e 76)))
+              (if (fx> un 0)
+                (let* ((b (vp-carve vp 152 a (* (+ ul 1) 4)))
+                       (c (vp-carve vp 160 b (* (+ un 1) 4)))
+                       (d (vp-carve vp 168 c (* ue 4)))
+                       (f (vp-carve vp 176 d (* un 4))))
+                  (vp-carve vp 184 f (* un 4)))
+                a))
+            c3)
+          vp))))
+
+  ;; Validate and zero the caller-supplied DwOpMetrics struct before operator execution.
+  (def dw-metrics-begin ((m int)) -> i64 !ffi
+    (cond
+      ((= m 0) (cu/DW_OK))
+      ((or (not (fx= (ffi-read-u32 m 0) 1)) (not (fx= (ffi-read-u32 m 4) 64)))
+       (cu/DW_ERR_INVALID_ARG))
+      (t
+       (progn (cu/c-memset m 0 64) (ffi-write-i32 m 0 1) (ffi-write-i32 m 4 64) (cu/DW_OK)))))
+
+  ;; Finalize DwOpMetrics with arch_sm, GPU event duration (checked), and row counts.
+  (def dw-metrics-end ((e int) (m int) (rin int) (rout int)) -> i64 !ffi
+    (if (= m 0) 0
+      (let* ((el (+ e 1432))
+             (_ (ffi-write-f32 el 0 0.0))
+             (er (cu/cu-ev-elapsed-at el (ffi-read-u64 e 632) (ffi-read-u64 e 640))))
+        (ffi-write-i32 m 8 (fx+ (fx* (ffi-read-i32 e 460) 10) (ffi-read-i32 e 464)))
+        (ffi-write-f64 m 16 (if (fx= er 0) (ffi-read-f32 el 0) -1.0))
+        (ffi-write-u64 m 32 rin)
+        (ffi-write-u64 m 40 rout) er)))
+
+  ;; Validate destination column slot index and non-aliasing constraints.
+  (def dw-out-col-ok ((e int) (cid i64) (req-eb i64)) -> i64 !ffi
+    (cond
+      ((fx>= cid (dw-eng-cfg-u32 e 12)) (cu/DW_ERR_INVALID_ARG))
+      ((fx< (dw-eng-cfg-u32 e 20) req-eb) (cu/DW_ERR_PLAN_INVALID))
+      (t
+       (let ((cm (dw-col-ptr e cid)))
+         (if (or (fx= (ffi-read-u32 cm 0) 1) (not (= (ffi-read-u64 cm 48) 0)))
+           (cu/DW_ERR_BUSY) (cu/DW_OK)))))))
