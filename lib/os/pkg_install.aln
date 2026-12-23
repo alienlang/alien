@@ -530,7 +530,7 @@
                                        (verify-resources-p (bc/appmanifest-resources am) (aosainstallpkg-resource-payloads pkg) csz)))
                         (need-new-dom (or (fx= has-row 0) (fx= row-st (REG-RETIRED)))))
                    (cond
-                     ((and (fx= has-row 0) (fx>= (length (map-keys (pkgregistry-rows reg))) 1024))
+                     ((and (fx= has-row 0) (fx>= (len (pkgregistry-rows reg)) 1024))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "PkgRegistry reached 1024-row capacity bound"))))
                      ((not (agg-ready-p hws agg (if need-new-dom 2 1))) (vec br hws agg reg (res/Err (agg-ready-err hws agg))))
                      ((and need-new-dom (not (fx= (fxand (ks/keystorecaprecord-flags adm-cap) (ks/KS-CAP-FLAG-ONESHOT)) 0)))
