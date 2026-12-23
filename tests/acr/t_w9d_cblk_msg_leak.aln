@@ -7,20 +7,11 @@
 ;;;   3) 60,000-idle-actor compactness after warm-up churn: post-churn idle actors reuse exact compact block classes
 ;;;      without +20% (+260 B/actor) RSS inflation.
 
+(import acr_test_helpers :as th)
+
 ;; Abort with a diagnostic when ok is false.
 (def- assert-ok ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t_w9d_cblk_msg_leak FAIL: " label))))
-
-;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57))
-         (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
 
 ;; Read VmRSS in KiB from /proc/self/status, or -1 if unavailable.
 (def- read-vmrss-kb () -> i64 (!io !fs-ro)
@@ -29,7 +20,7 @@
     (if (fx< i 0)
       -1
       (let ((j (string-find s "\n" i)))
-        (first-int s (fx+ i 6) (if (fx> j i) j (len s)) 0 nil)))))
+        (th/first-int s (fx+ i 6) (if (fx> j i) j (len s)) 0 nil)))))
 
 ;; Receive a required message within ms milliseconds or fail with ctx.
 (def- recv-req ((ms i64) (ctx str)) !actors

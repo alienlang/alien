@@ -13,6 +13,8 @@
 ;;;   4. ACR-joined native main preserves TC+123000 (rt_acr_no_thp_main) across GCs, asserting zero MADV_HUGEPAGE
 ;;;      (" hg") VmFlags in /proc/self/smaps after main's minor and major GCs grow its old generation past 2 MiB.
 
+(import acr_test_helpers :as th)
+
 (struct LeafBundle
   (tag i64)
   (name str)
@@ -38,16 +40,6 @@
 ;; /proc readers
 ;; ---------------------------------------------------------------------------
 
-;; First non-negative decimal integer in s[i..n), or -1 when absent.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
-
 ;; KiB value of a /proc/self/status field such as "VmHWM:", or -1 if unavailable.
 (def- status-kb ((key str)) -> i64 !fs-ro
   (let* ((s (read-file "/proc/self/status"))
@@ -55,7 +47,7 @@
     (if (fx< i 0)
       -1
       (let ((j (string-find s "\n" i)))
-        (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
+        (th/first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
 
 ;; Index of the start of the k-th space-separated token of s at or after i.
 (def- tok-at ((s str) (i i64) (k i64)) -> i64
@@ -73,7 +65,7 @@
 (def- minflt () -> i64 !fs-ro
   (let* ((st (read-file "/proc/self/stat"))
          (p (string-find st ") " 0)))
-    (if (fx< p 0) -1 (first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
+    (if (fx< p 0) -1 (th/first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
 
 ;; True when minor-fault and VmHWM bounds apply (x86-64 ELF, no always-on THP, no --gc-size, old-gen pool enabled).
 (def- bounds-meaningful-p () -> bool !fs-ro
