@@ -103,6 +103,8 @@ final class TextMeasureCache {
     static native int childFramePlan(int x, int y, int w, int h, int lpX, int lpY, int lpW, int lpH,
                                      int measW, int measH, int boundsW, int boundsH, int flags);
 
+    static native int benchStats(long[] samples, int n, long[] out);
+
     static long scalarPlan(int op, long a0, long a1, float density) {
         return scalarOp(6, op, a0, a1, Float.floatToRawIntBits(density), 0);
     }
