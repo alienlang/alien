@@ -1149,10 +1149,11 @@
         (def c ((s (slice u8 mut))) -> i64 (return (call-leaf two s s)))) "same slice twice")
     (xa-s1f-reject "ro-to-mut-widening"
       '((def w ((a (slice u8 mut))) -> i64 (return 0))
-        (def c ((s (slice u8))) -> i64 (return (call-leaf w s)))) "requires a (slice u8 mut)")
+        (def c ((s (slice u8))) -> i64 (return (call-leaf w s))))
+      "call-leaf requires a mutable slice")
     (xa-s1f-reject "i64-to-slice"
       '((def w ((a (slice u8))) -> i64 (return 0)) (def c ((x i64)) -> i64 (return (call-leaf w x))))
-      "expected a (slice u8) parameter")
+      "expected a (slice u8|f32|f64) parameter")
     (xa-s1f-reject "slice-to-i64"
       '((def w ((a i64)) -> i64 (return 0)) (def c ((s (slice u8))) -> i64 (return (call-leaf w s))))
       "a slice isn't a scalar")
