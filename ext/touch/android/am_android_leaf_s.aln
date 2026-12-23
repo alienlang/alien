@@ -163,6 +163,45 @@
   (if (> b ch) (return -3))
   (return (if (or (> l 0) (> r 0) (> top 0)) 0 b)))
 
+;; Image decode long side for a (w, h) Q4 frame at scale (clamped to [16, 128]), in [1, 1,024] px (0 for an empty
+;; frame); mode 1 also caps it at the source long side max(sw, sh) (0 when that is non-positive). A long side
+;; >= 16,384 Q4 saturates to 1,024 before any multiply, so no i64 frame can overflow.
+(def am_and_s_img_side ((w i64) (h i64) (scale i64) (sw i64) (sh i64) (mode i64)) -> i64
+  (if (or (<= w 0) (<= h 0)) (return 0))
+  (let* ((sc i64 (call-leaf am_and_s_clamp scale 16 128)) (m i64 (if (> w h) w h))
+         (d i64 (if (>= m 16384) 1024 (sdiv (+ (* m sc) 255) 256)))
+         (side i64 (call-leaf am_and_s_clamp d 1 1024))
+         (src i64 (if (> sw sh) sw sh)))
+    (if (= mode 0) (return side))
+    (if (<= src 0) (return 0))
+    (return (if (< src side) src side))))
+
+;; 1 iff a decoded source of w x h px fits the 4,096 px axis and 16 Mi pixel caps.
+(def am_and_s_img_src_ok ((w i64) (h i64)) -> i64
+  (return (if (and (> w 0) (> h 0) (<= w 4096) (<= h 4096) (<= (* w h) 16777216)) 1 0)))
+
+;; Live LazyList geometry check: rejects (-1) a window of rows * item_h Q4 wider than 2,097,152 px at scale, else
+;; returns the live logical surface base, or -2 when restore_y leaves the viewport outside the surface/window.
+(def am_and_s_lazy_check ((rows i64) (item_h i64) (scale i64) (origin i64) (content_h i64) (frame_h i64)
+                          (restore_y i64)) -> i64
+  (let ((span i64 (* rows item_h)))
+    (if (or (< rows 0) (< item_h 0) (> rows 16777216) (> item_h 65536) (< scale 0) (> scale 128)
+            (> (* span scale) 536870912)) (return -1))
+    (let* ((base i64 (call-leaf am_and_s_lazy_base origin span content_h scale))
+           (s_phys i64 (shl (call-leaf am_and_s_lazy_span scale) 1))
+           (ok i64 (call-leaf am_and_s_lazy_covered restore_y content_h frame_h base s_phys origin span)))
+      (return (if (= ok 1) base -2)))))
+
+;; Wave 3 accessibility semantics for a view kind, role ordinal (AlienAccessibility.Role, -1 unparsed) and trait mask:
+;; 0 when role / traits are invalid, else role | heading << 4 | selected << 5 | hidden << 6 | named << 7 (a hidden node
+;; or a role the kind cannot take (TEXT_FIELD, TOGGLE) resolves to role 0, NATURAL).
+(def am_and_s_a11y ((kind i64) (role i64) (traits i64)) -> i64
+  (if (or (< role 0) (> role 6) (!= (bit-and traits -8) 0)) (return 0))
+  (if (!= (bit-and traits 4) 0) (return 64))
+  (let ((r i64 (if (or (= kind 6) (= kind 10)) 0 role)))
+    (return (bit-or (bit-or r 128) (bit-or (if (or (!= (bit-and traits 1) 0) (= r 3)) 16 0)
+                                           (if (!= (bit-and traits 2) 0) 32 0))))))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -186,6 +225,10 @@
   (if (= op 12) (return (call-leaf am_and_s_admit a b c)))
   (if (= op 13) (return (call-leaf am_and_s_px_q4 a b c)))
   (if (= op 14) (return (call-leaf am_and_s_ime a b c d e f g)))
+  (if (= op 15) (return (call-leaf am_and_s_img_side a b c d e f)))
+  (if (= op 16) (return (call-leaf am_and_s_img_src_ok a b)))
+  (if (= op 17) (return (call-leaf am_and_s_lazy_check a b c d e f g)))
+  (if (= op 18) (return (call-leaf am_and_s_a11y a b c)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
@@ -848,6 +891,354 @@
               (= (call-leaf am_and_s_path_ok s slash (- n slash) (if (= mode 5) 1 0)) 0)) (return 0))
       (return slash))))
 
+;; Floor (up 0) or ceil (up 1) of a * b / c for a >= 0 and b, c in [1, INT32_MAX] without i64 overflow
+;; (a = q * c + r, so r * b < 2^62), saturating at INT64_MAX; 0 on out-of-domain operands.
+(def am_and_s_muldiv ((a i64) (b i64) (c i64) (up i64)) -> i64
+  (if (or (< a 0) (<= b 0) (<= c 0) (> b 2147483647) (> c 2147483647)) (return 0))
+  (let* ((q i64 (sdiv a c)) (lo i64 (sdiv (+ (* (mod a c) b) (if (= up 1) (- c 1) 0)) c)))
+    (if (> q (sdiv (- 9223372036854775807 lo) b)) (return 9223372036854775807))
+    (return (+ (* q b) lo))))
+
+;; Centered draw rect of an iw x ih image (each <= INT32_MAX, else empty) in a (w, h) Q4 frame (any positive i64)
+;; for fit 1 cover (ceil, saturating), 2 stretch, else contain (floor); the aspect test w * ih <= h * iw is an
+;; exact 128-bit compare. Writes out = [dx, dy, dw, dh] (all 0 when empty); returns 0, or -1 when out < 4 words.
+(def am_and_s_draw_rect ((out (slice u8 mut)) (w i64) (h i64) (iw i64) (ih i64) (fit i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok out) 0) (< (len out) 32)) (return -1))
+  (put-u64! out 0 0) (put-u64! out 8 0) (put-u64! out 16 0) (put-u64! out 24 0)
+  (if (or (<= w 0) (<= h 0) (<= iw 0) (<= ih 0) (> iw 2147483647) (> ih 2147483647)) (return 0))
+  (let* ((wh i64 (umulh w ih)) (hh i64 (umulh h iw)) (up i64 (if (= fit 1) 1 0)) (dw i64 w) (dh i64 h)
+         (tall i64 (if (or (< wh hh) (and (= wh hh) (u<= (* w ih) (* h iw)))) 1 0)))
+    (if (and (!= fit 2) (= tall up)) (set! dw (call-leaf am_and_s_muldiv h iw ih up)))
+    (if (and (!= fit 2) (!= tall up)) (set! dh (call-leaf am_and_s_muldiv w ih iw up)))
+    (if (or (<= dw 0) (<= dh 0)) (return 0))
+    (put-u64! out 0 (sar (- w dw) 1)) (put-u64! out 8 (sar (- h dh) 1))
+    (put-u64! out 16 dw) (put-u64! out 24 dh)
+    (return 0)))
+
+;; Wave 3 navigation transition plan over p = old_len committed then candidate presentation entries, 3 LE i64 words
+;; each [screen_id, root_node_id, pres_kind]: a PRES_NAV push (1) / pop (2) of exactly one entry above a matching
+;; PRES_NAV prefix with a FADE (1) / SLIDE (2) style (enter / depart) writes out = [style, outgoing_root,
+;; destination_root] (main_root stands in below the stack) and returns the kind; 0 snaps, -1 on bad operands.
+;; Every input word is read before out is written, so p and out may alias.
+(def am_and_s_nav ((p (slice u8)) (out (slice u8 mut)) (old_len i64) (main_root i64) (enter i64) (depart i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok p) 0) (= (call-leaf am_and_s_ok out) 0) (< (len out) 24)) (return -1))
+  (let* ((total i64 (sdiv (len p) 24)) (new_len i64 (- total old_len)) (push i64 (if (= new_len (+ old_len 1)) 1 0))
+         (pre i64 (if (= push 1) old_len new_len)) (i i64 0))
+    (if (or (< old_len 0) (> old_len total) (!= (* total 24) (len p))) (return -1))
+    (if (and (= push 0) (!= old_len (+ new_len 1))) (return 0))
+    (while (< i pre)
+      (let ((a i64 (* i 24)) (b i64 (* (+ old_len i) 24)))
+        (if (or (!= (load-u64 p (+ a 16)) 1) (!= (load-u64 p a) (load-u64 p b))
+                (!= (load-u64 p (+ a 8)) (load-u64 p (+ b 8))) (!= (load-u64 p (+ b 16)) 1)) (return 0)))
+      (set! i (+ i 1)))
+    (let* ((moved i64 (* (if (= push 1) total old_len) 24)) (style i64 (if (= push 1) enter depart))
+           (below i64 (if (= pre 0) main_root (load-u64 p (- (if (= push 1) (* old_len 24) (* total 24)) 16))))
+           (top i64 (load-u64 p (- moved 16))))
+      (if (or (!= (load-u64 p (- moved 8)) 1) (and (!= style 1) (!= style 2))) (return 0))
+      (put-u64! out 0 style)
+      (put-u64! out 8 (if (= push 1) below top))
+      (put-u64! out 16 (if (= push 1) top below))
+      (return (if (= push 1) 1 2)))))
+
+;; Image LRU ledger (AlienImageLruCache): 1,640 LE i64 words. Header words 0 decoded bytes, 1 encoded bytes,
+;; 2 access clock, 3 reservations, 4 releases, 5 active jobs, 6 torn down, 7 cached / 8 in-flight / 9 waiting
+;; counts, 10 report count, 11 LRU head / 12 LRU tail, 13..15 130-slot occupancy bitmap (bit s = slot s holds a
+;; role); words 16..79 the waiting queue (slot ids, generation order); 80..209 the report list; from word 210 130
+;; records of 11 words [roles (1 CACHED, 2 IN_FLIGHT, 4 CANCELLED, 8 WAITING), cached bytes, pins, access, policy
+;; gen, job bytes, job encoded bytes, job gen, wait gen, LRU prev, LRU next]. LRU links hold slot + 1 (0 = none)
+;; and chain exactly the CACHED slots oldest-access-first. 1 iff lg is such a ledger.
+(def am_and_s_img_ok ((lg (slice u8))) -> i64
+  (if (= (call-leaf am_and_s_ok lg) 0) (return 0))
+  (return (if (= (len lg) 13120) 1 0)))
+
+;; Lowest set bit index in non-zero 64-bit word x (6-step O(1) binary search).
+(def am_and_s_ctz64 ((x i64)) -> i64
+  (let ((n i64 0) (v i64 x))
+    (if (= (bit-and v 4294967295) 0) (progn (set! n (+ n 32)) (set! v (shr v 32))))
+    (if (= (bit-and v 65535) 0) (progn (set! n (+ n 16)) (set! v (shr v 16))))
+    (if (= (bit-and v 255) 0) (progn (set! n (+ n 8)) (set! v (shr v 8))))
+    (if (= (bit-and v 15) 0) (progn (set! n (+ n 4)) (set! v (shr v 4))))
+    (if (= (bit-and v 3) 0) (progn (set! n (+ n 2)) (set! v (shr v 2))))
+    (if (= (bit-and v 1) 0) (set! n (+ n 1)))
+    (return n)))
+
+;; Update slot s's occupancy bit in header words 13..15 (byte offsets 104, 112, 120) in O(1).
+(def am_and_s_img_occ ((lg (slice u8 mut)) (s i64) (occ i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return -1))
+  (let* ((wo i64 (+ 104 (shl (shr s 6) 3)))
+         (bit i64 (shl 1 (bit-and s 63)))
+         (cur i64 (load-u64 lg wo)))
+    (put-u64! lg wo (if (!= occ 0) (bit-or cur bit) (bit-and cur (bit-not bit))))
+    (return 0)))
+
+;; Slot linked from the LRU link word at byte offset off (head 88, tail 96, or a record prev / next word), or -1
+;; when the link is empty, out of range, or off / lg is bad.
+(def am_and_s_img_link ((lg (slice u8)) (off i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< off 0) (> off 13112)) (return -1))
+  (let ((v i64 (load-u64 lg off)))
+    (return (if (and (> v 0) (<= v 130)) (- v 1) -1))))
+
+;; Unlink slot s from the doubly linked LRU list in O(1); a slot not on the list is left unchanged. Returns 0, or
+;; -1 on a bad ledger or slot.
+(def am_and_s_img_unlink ((lg (slice u8 mut)) (s i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return -1))
+  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (p i64 (call-leaf am_and_s_img_link lg (+ o 72)))
+         (n i64 (call-leaf am_and_s_img_link lg (+ o 80))))
+    (if (and (< p 0) (!= (load-u64 lg 88) (+ s 1))) (return 0))
+    (if (< p 0) (put-u64! lg 88 (+ n 1)) (put-u64! lg (shl (+ 220 (* p 11)) 3) (+ n 1)))
+    (if (< n 0) (put-u64! lg 96 (+ p 1)) (put-u64! lg (shl (+ 219 (* n 11)) 3) (+ p 1)))
+    (put-u64! lg (+ o 72) 0)
+    (put-u64! lg (+ o 80) 0)
+    (return 0)))
+
+;; Move slot s to the most-recent (tail) end of the LRU list in O(1) and stamp it with the next access clock
+;; value. Returns 0, or -1 on a bad ledger or slot.
+(def am_and_s_img_mru ((lg (slice u8 mut)) (s i64)) -> i64
+  (if (< (call-leaf am_and_s_img_unlink lg s) 0) (return -1))
+  (let ((o i64 (shl (+ 210 (* s 11)) 3)) (tl i64 (call-leaf am_and_s_img_link lg 96)))
+    (put-u64! lg (+ o 72) (+ tl 1))
+    (if (< tl 0) (put-u64! lg 88 (+ s 1)) (put-u64! lg (shl (+ 220 (* tl 11)) 3) (+ s 1)))
+    (put-u64! lg 96 (+ s 1))
+    (put-u64! lg 16 (+ (load-u64 lg 16) 1))
+    (put-u64! lg (+ o 24) (load-u64 lg 16))
+    (return 0)))
+
+;; Append slot s to the ledger report list; Java then drops the entry of every reported slot without CACHED and
+;; the key identity of every reported slot holding no role. Returns 0, or -1 on a bad ledger / full list.
+(def am_and_s_img_report ((lg (slice u8 mut)) (s i64)) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return -1))
+  (let ((n i64 (load-u64 lg 80)))
+    (if (or (< n 0) (>= n 130)) (return -1))
+    (put-u64! lg (shl (+ 80 n) 3) s)
+    (put-u64! lg 80 (+ n 1))
+    (return 0)))
+
+;; Clear role bits mask of slot s, keeping the cached / in-flight / waiting counts and the LRU list in step, and
+;; report s (once) when it loses CACHED or its last role. Returns 0, or -1 on a bad ledger or slot.
+(def am_and_s_img_clear ((lg (slice u8 mut)) (s i64) (mask i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return -1))
+  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (gone i64 (bit-and r mask))
+         (left i64 (bit-and r (bit-not mask))))
+    (put-u64! lg o left)
+    (if (= left 0) (call-leaf am_and_s_img_occ lg s 0))
+    (if (!= (bit-and gone 1) 0) (progn (put-u64! lg 56 (- (load-u64 lg 56) 1)) (call-leaf am_and_s_img_unlink lg s)))
+    (if (!= (bit-and gone 2) 0) (put-u64! lg 64 (- (load-u64 lg 64) 1)))
+    (if (!= (bit-and gone 8) 0) (put-u64! lg 72 (- (load-u64 lg 72) 1)))
+    (if (or (!= (bit-and gone 1) 0) (= left 0)) (return (call-leaf am_and_s_img_report lg s)))
+    (return 0)))
+
+;; Release slot s's cached entry: frees its decoded bytes (floored at 0), counts one release and clears CACHED.
+(def am_and_s_img_uncache ((lg (slice u8 mut)) (s i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return -1))
+  (let ((d i64 (- (load-u64 lg 0) (load-u64 lg (shl (+ 211 (* s 11)) 3)))))
+    (put-u64! lg 0 (if (< d 0) 0 d))
+    (put-u64! lg 32 (+ (load-u64 lg 32) 1))
+    (return (call-leaf am_and_s_img_clear lg s 1))))
+
+;; 1 iff need_px more decoded bytes fit the 16 MiB budget and (need_slot = 1) a cached/in-flight slot is free.
+(def am_and_s_img_fits ((lg (slice u8)) (need_px i64) (need_slot i64)) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return 0))
+  (if (< (- 16777216 (load-u64 lg 0)) need_px) (return 0))
+  (return (if (and (= need_slot 1) (>= (+ (load-u64 lg 56) (load-u64 lg 64)) 64)) 0 1)))
+
+;; Evict unpinned cached entries oldest-access-first until need_px / need_slot fit: one O(n) walk from the LRU
+;; head (pinned entries are skipped, each victim unlinks in O(1), <= 130 steps); 1 iff they fit.
+(def am_and_s_img_evict ((lg (slice u8 mut)) (need_px i64) (need_slot i64)) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return 0))
+  (let ((s i64 (call-leaf am_and_s_img_link lg 88)) (k i64 0))
+    (while (and (>= s 0) (< k 130) (= (call-leaf am_and_s_img_fits lg need_px need_slot) 0))
+      (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (nx i64 (call-leaf am_and_s_img_link lg (+ o 80))))
+        (if (and (!= (bit-and (load-u64 lg o) 1) 0) (= (load-u64 lg (+ o 16)) 0))
+          (call-leaf am_and_s_img_uncache lg s))
+        (set! s nx)
+        (set! k (+ k 1))))
+    (return (call-leaf am_and_s_img_fits lg need_px need_slot))))
+
+;; Admit an in-flight decode job (px decoded / enc encoded bytes, request generation gen) for slot s under the
+;; 2-job, 16 MiB decoded, 8 MiB encoded and 4 MiB per-request caps, evicting LRU entries to fit; 1 iff admitted.
+(def am_and_s_img_reserve ((lg (slice u8 mut)) (s i64) (px i64) (enc i64) (gen i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return 0))
+  (let ((o i64 (shl (+ 210 (* s 11)) 3)))
+    (if (or (!= (load-u64 lg 48) 0) (<= px 0) (> px 16777216) (< enc 0) (> enc 4194304)
+            (!= (bit-and (load-u64 lg o) 2) 0) (>= (load-u64 lg 40) 2) (> (+ (load-u64 lg 8) enc) 8388608))
+      (return 0))
+    (if (= (call-leaf am_and_s_img_evict lg px 1) 0) (return 0))
+    (put-u64! lg o (bit-and (bit-or (load-u64 lg o) 2) (bit-not 4)))
+    (put-u64! lg (+ o 40) px) (put-u64! lg (+ o 48) enc) (put-u64! lg (+ o 56) gen)
+    (put-u64! lg 0 (+ (load-u64 lg 0) px)) (put-u64! lg 8 (+ (load-u64 lg 8) enc))
+    (put-u64! lg 40 (+ (load-u64 lg 40) 1)) (put-u64! lg 24 (+ (load-u64 lg 24) 1))
+    (put-u64! lg 64 (+ (load-u64 lg 64) 1))
+    (return 1)))
+
+;; Retire slot s's in-flight job. commit = 1 caches its decoded bytes (replacing an existing entry and keeping its
+;; pins) unless the job was cancelled or the ledger is torn down; returns 1 iff committed.
+(def am_and_s_img_release ((lg (slice u8 mut)) (s i64) (commit i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return 0))
+  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (jpx i64 (load-u64 lg (+ o 40)))
+         (e i64 (- (load-u64 lg 8) (load-u64 lg (+ o 48)))))
+    (if (= (bit-and r 2) 0) (return 0))
+    (call-leaf am_and_s_img_clear lg s 6)
+    (if (> (load-u64 lg 40) 0) (put-u64! lg 40 (- (load-u64 lg 40) 1)))
+    (put-u64! lg 8 (if (< e 0) 0 e))
+    (if (and (= commit 1) (= (bit-and r 4) 0) (= (load-u64 lg 48) 0))
+      (progn
+        (if (!= (bit-and r 1) 0)
+          (let ((d i64 (- (load-u64 lg 0) (load-u64 lg (+ o 8)))))
+            (put-u64! lg 0 (if (< d 0) 0 d))
+            (put-u64! lg 32 (+ (load-u64 lg 32) 1)))
+          (progn
+            (put-u64! lg (+ o 16) 0)
+            (put-u64! lg 56 (+ (load-u64 lg 56) 1))
+            (put-u64! lg o (bit-or (load-u64 lg o) 1))))
+        (put-u64! lg (+ o 8) jpx)
+        (call-leaf am_and_s_img_mru lg s)
+        (return 1)))
+    (let ((d i64 (- (load-u64 lg 0) jpx)))
+      (put-u64! lg 0 (if (< d 0) 0 d))
+      (put-u64! lg 32 (+ (load-u64 lg 32) 1))
+      (return 0))))
+
+;; Per-slot ops: 3 TOUCH (move to the LRU tail), 4 PIN (a = 1 pin + touch, 0 unpin), 5 CANCEL (a = 1 cancel,
+;; 0 uncancel raising the job generation to b), 6 DROP (release an unpinned cached entry); 1 on success.
+(def am_and_s_img_slot ((lg (slice u8 mut)) (op i64) (s i64) (a i64) (b i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return 0))
+  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (down i64 (load-u64 lg 48))
+         (pins i64 (load-u64 lg (+ o 16))))
+    (if (= op 6)
+      (progn
+        (if (or (= (bit-and r 1) 0) (> pins 0)) (return 0))
+        (call-leaf am_and_s_img_uncache lg s)
+        (return 1)))
+    (if (= op 5)
+      (progn
+        (if (or (= (bit-and r 2) 0) (and (!= a 1) (!= down 0))) (return 0))
+        (put-u64! lg o (if (= a 1) (bit-or r 4) (bit-and r (bit-not 4))))
+        (if (and (!= a 1) (> b (load-u64 lg (+ o 56)))) (put-u64! lg (+ o 56) b))
+        (return 1)))
+    (if (= (bit-and r 1) 0) (return 0))
+    (if (and (= op 4) (!= a 1))
+      (progn (if (<= pins 0) (return 0)) (put-u64! lg (+ o 16) (- pins 1)) (return 1)))
+    (if (!= down 0) (return 0))
+    (if (= op 4) (put-u64! lg (+ o 16) (+ pins 1)))
+    (call-leaf am_and_s_img_mru lg s)
+    (return 1)))
+
+;; 7 ENQUEUE slot s at request generation gen (stable: after every queued gen <= gen; an already-queued slot
+;; succeeds unchanged; <= 64 queued) or 8 UNWAIT it (order preserved; a WAITING bit with no queue entry fails
+;; without touching the queue); 1 on success.
+(def am_and_s_img_wait ((lg (slice u8 mut)) (op i64) (s i64) (gen i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< s 0) (>= s 130)) (return 0))
+  (let ((r i64 (load-u64 lg (shl (+ 210 (* s 11)) 3))) (n i64 (load-u64 lg 72)) (i i64 0))
+    (if (or (< n 0) (> n 64)) (return 0))
+    (if (= op 8)
+      (progn
+        (if (= (bit-and r 8) 0) (return 0))
+        (while (and (< i n) (!= (load-u64 lg (shl (+ 16 i) 3)) s)) (set! i (+ i 1)))
+        (if (>= i n) (return 0))
+        (while (< (+ i 1) n) (put-u64! lg (shl (+ 16 i) 3) (load-u64 lg (shl (+ 17 i) 3))) (set! i (+ i 1)))
+        (call-leaf am_and_s_img_clear lg s 8)
+        (return 1)))
+    (if (!= (load-u64 lg 48) 0) (return 0))
+    (if (!= (bit-and r 8) 0) (return 1))
+    (if (>= n 64) (return 0))
+    (set! i n)
+    (while (> i 0)
+      (let ((q i64 (load-u64 lg (shl (+ 15 i) 3))))
+        (if (or (< q 0) (>= q 130)) (return 0))
+        (if (<= (load-u64 lg (shl (+ 218 (* q 11)) 3)) gen) (break))
+        (put-u64! lg (shl (+ 16 i) 3) q)
+        (set! i (- i 1))))
+    (put-u64! lg (shl (+ 16 i) 3) s)
+    (put-u64! lg 72 (+ n 1))
+    (put-u64! lg (shl (+ 210 (* s 11)) 3) (bit-or r 8))
+    (put-u64! lg (shl (+ 218 (* s 11)) 3) gen)
+    (return 1)))
+
+;; 9 PURGE: dequeue every waiting slot, then release every unpinned cached entry, whose policy generation != keep
+;; (in that order, so a slot losing both roles is reported once); returns the number of released cache entries.
+(def am_and_s_img_purge ((lg (slice u8 mut)) (keep i64)) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return 0))
+  (let ((s i64 0) (removed i64 0) (n i64 (load-u64 lg 72)) (i i64 0) (w i64 0))
+    (while (and (>= n 0) (<= n 64) (< i n))
+      (let ((q i64 (load-u64 lg (shl (+ 16 i) 3))))
+        (if (and (>= q 0) (< q 130) (!= (load-u64 lg (shl (+ 214 (* q 11)) 3)) keep))
+          (call-leaf am_and_s_img_clear lg q 8)
+          (progn (put-u64! lg (shl (+ 16 w) 3) q) (set! w (+ w 1)))))
+      (set! i (+ i 1)))
+    (while (< s 130)
+      (let ((o i64 (shl (+ 210 (* s 11)) 3)))
+        (if (and (!= (bit-and (load-u64 lg o) 1) 0) (= (load-u64 lg (+ o 16)) 0) (!= (load-u64 lg (+ o 32)) keep))
+          (progn (call-leaf am_and_s_img_uncache lg s) (set! removed (+ removed 1)))))
+      (set! s (+ s 1)))
+    (return removed)))
+
+;; 10 TEARDOWN: count every cached and in-flight slot as released, clear every role, the queue and all budgets
+;; (reporting each live slot) and latch torn-down; returns the released count (0 when already torn down).
+(def am_and_s_img_teardown ((lg (slice u8 mut))) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (!= (load-u64 lg 48) 0)) (return 0))
+  (let ((released i64 (+ (load-u64 lg 56) (load-u64 lg 64))) (s i64 0))
+    (put-u64! lg 48 1)
+    (put-u64! lg 32 (+ (load-u64 lg 32) released))
+    (while (< s 130)
+      (if (!= (load-u64 lg (shl (+ 210 (* s 11)) 3)) 0) (call-leaf am_and_s_img_clear lg s 15))
+      (set! s (+ s 1)))
+    (put-u64! lg 0 0) (put-u64! lg 8 0) (put-u64! lg 40 0)
+    (put-u64! lg 104 0) (put-u64! lg 112 0) (put-u64! lg 120 0)
+    (put-u64! lg 56 0) (put-u64! lg 64 0) (put-u64! lg 72 0)
+    (put-u64! lg 88 0) (put-u64! lg 96 0)
+    (return released)))
+
+;; 11 LRU: list every cached slot oldest-access-first in the report list by one O(n) head-to-tail walk of the LRU
+;; list (<= 130 steps; the Java sweep ignores cached slots); returns the count.
+(def am_and_s_img_lru ((lg (slice u8 mut))) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return 0))
+  (let ((s i64 (call-leaf am_and_s_img_link lg 88)) (n i64 0))
+    (while (and (>= s 0) (< n 130))
+      (put-u64! lg (shl (+ 80 n) 3) s)
+      (set! n (+ n 1))
+      (set! s (call-leaf am_and_s_img_link lg (shl (+ 220 (* s 11)) 3))))
+    (put-u64! lg 80 n)
+    (return n)))
+
+;; 0 ALLOC: claim the lowest role-free slot in O(1) via the 3-word occupancy bitmap (record zeroed); returns
+;; slot + 1, or 0 when every slot holds a role.
+(def am_and_s_img_alloc ((lg (slice u8 mut)) (gen i64)) -> i64
+  (if (= (call-leaf am_and_s_img_ok lg) 0) (return 0))
+  (let* ((w0 i64 (bit-not (load-u64 lg 104)))
+         (w1 i64 (bit-not (load-u64 lg 112)))
+         (w2 i64 (bit-and (bit-not (load-u64 lg 120)) 3))
+         (s i64 (cond
+                  ((!= w0 0) (call-leaf am_and_s_ctz64 w0))
+                  ((!= w1 0) (+ 64 (call-leaf am_and_s_ctz64 w1)))
+                  ((!= w2 0) (+ 128 (call-leaf am_and_s_ctz64 w2)))
+                  (t -1))))
+    (if (< s 0) (return 0))
+    (let ((o i64 (shl (+ 210 (* s 11)) 3)) (k i64 1))
+      (while (< k 11) (put-u64! lg (+ o (shl k 3)) 0) (set! k (+ k 1)))
+      (put-u64! lg (+ o 32) gen)
+      (return (+ s 1)))))
+
+;; Image ledger dispatcher (op codes in AlienImageLruCache.IMG_*): resets the report list, runs op on slot s with
+;; operands a / b / c, keeps the occupancy bitmap in sync, and reports s when it held no role before or after (a
+;; slot that lost its last role was already reported by am_and_s_img_clear). Returns the op result, or -1 on error.
+(def am_and_s_img ((lg (slice u8 mut)) (op i64) (s i64) (a i64) (b i64) (c i64)) -> i64
+  (if (or (= (call-leaf am_and_s_img_ok lg) 0) (< op 0) (> op 11)) (return -1))
+  (if (and (>= op 1) (<= op 8) (or (< s 0) (>= s 130))) (return -1))
+  (put-u64! lg 80 0)
+  (if (= op 0) (return (call-leaf am_and_s_img_alloc lg a)))
+  (if (= op 9) (return (call-leaf am_and_s_img_purge lg a)))
+  (if (= op 10) (return (call-leaf am_and_s_img_teardown lg)))
+  (if (= op 11) (return (call-leaf am_and_s_img_lru lg)))
+  (let ((r i64 0) (r0 i64 (load-u64 lg (shl (+ 210 (* s 11)) 3))))
+    (if (= op 1) (set! r (call-leaf am_and_s_img_reserve lg s a b c)))
+    (if (= op 2) (set! r (call-leaf am_and_s_img_release lg s a)))
+    (if (and (>= op 3) (<= op 6)) (set! r (call-leaf am_and_s_img_slot lg op s a b)))
+    (if (>= op 7) (set! r (call-leaf am_and_s_img_wait lg op s a)))
+    (let ((r1 i64 (load-u64 lg (shl (+ 210 (* s 11)) 3))))
+      (call-leaf am_and_s_img_occ lg s (if (!= r1 0) 1 0))
+      (if (and (= r0 0) (= r1 0)) (call-leaf am_and_s_img_report lg s)))
+    (return r)))
+
 ;; Array-leaf dispatcher behind the single `nativeLeafCall` JNI entry point: a = read-only input region,
 ;; b / c = output arrays, s0..s5 = scalars (op codes and operand roles in AlienJniBridge.LEAF_*).
 (def am_and_s_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (c (slice u8 mut))
@@ -863,4 +1254,7 @@
   (if (= op 6) (return (call-leaf am_and_s_url_ok a)))
   (if (= op 7) (return (call-leaf am_and_s_uri a s0)))
   (if (= op 8) (return (call-leaf am_and_s_ambp_hdr a b s3 s0 s1 s2)))
+  (if (= op 9) (return (call-leaf am_and_s_img b s0 s1 s2 s3 s4)))
+  (if (= op 10) (return (call-leaf am_and_s_draw_rect b s0 s1 s2 s3 s4)))
+  (if (= op 11) (return (call-leaf am_and_s_nav a b s0 s1 s2 s3)))
   (return -1))
