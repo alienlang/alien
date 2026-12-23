@@ -1712,7 +1712,7 @@
          (eff-nogc (cond
                      ((not is-nhr) nogc-fns)
                      ((null nogc-fns) (if (xa-cmod-map-p nhr-tag) nhr-tag (put (map) fn0-name t)))
-                     ((xa-cmod-map-p nhr-tag) (xa-obj-x64-str-set (map-keys nhr-tag) nogc-fns))
+                     ((xa-cmod-map-p nhr-tag) (cons nogc-fns nhr-tag))
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
          (air-l-fn0a (if (or fast-ra-p

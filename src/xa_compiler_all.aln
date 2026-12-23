@@ -210991,6 +210991,9 @@ UJ A29 ^ !UJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #xG fDAAAE0uiIiIiYWSP4
 ;; Returns the x86-64 register clobber list for an `l.*` AIR-L instruction (delegates to `xa-be-x64-mir-l-clobbers-con`).
 (def xa-be-x64-mir-l-clobbers (opstr (c2 i64) raw-args all-caller-clobs)
   (xa-be-x64-mir-l-clobbers-con opstr c2 (xa-be-x64-mir-l-constraints opstr c2) raw-args all-caller-clobs))
+;; No-GC callee test on a map or on a lazy `(nogc . nhr)` union pair built in O(1).
+(def xa-be-x64-nogc-has-p (s nm) -> bool
+  (if (pairp s) (or (has (car s) nm) (has (cdr s) nm)) (has s nm)))
 ;; Lower an instruction using the opcode already decoded by the MIR block walk.
 (def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns bmi2-p)
   (let* ((isv (vecp ins))
@@ -211081,7 +211084,8 @@ UJ A29 ^ !UJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #xG fDAAAE0uiIiIiYWSP4
                                          (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)))))
                          (or (null attrs) (null (xa-air-v-has-attr-p attrs "safepoint"))))
                     (and nogc-fns call-p (xa-air-v-call-op-p opstr) (not (xa-air-v-has-attr-p attrs "safepoint"))
-                         (let ((callee (xa-air-v-callee-name raw-args))) (and callee (has nogc-fns callee))))))
+                         (let ((callee (xa-air-v-callee-name raw-args)))
+                           (and callee (xa-be-x64-nogc-has-p nogc-fns callee))))))
               (arena-enter-p (and (fx= c0 104) (equal opstr "h.arena.enter")))
               (arena-exit-p (and (fx= c0 104) (equal opstr "h.arena.exit")))
               (catch-enter-p (and (fx= c0 104) (equal opstr "h.catch.enter")))
@@ -246841,7 +246845,7 @@ UJ A29 ^ !UJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #xG fDAAAE0uiIiIiYWSP4
          (eff-nogc (cond
                      ((not is-nhr) nogc-fns)
                      ((null nogc-fns) (if (xa-cmod-map-p nhr-tag) nhr-tag (put (map) fn0-name t)))
-                     ((xa-cmod-map-p nhr-tag) (xa-obj-x64-str-set (map-keys nhr-tag) nogc-fns))
+                     ((xa-cmod-map-p nhr-tag) (cons nogc-fns nhr-tag))
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
          (air-l-fn0a (if (or fast-ra-p
