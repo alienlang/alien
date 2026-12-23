@@ -125,22 +125,6 @@
                             (t (nth 1 ent)))))
             (xa-air-opt-le2 ms "lvf_bc" vty "v.broadcast" (xa-air-top vty) src fx)))))))
 
-;; Emit `-0.0` scalar constant once per `ety` (moved to preheader by `xa-lvf-hoist-splats`) and local `v.broadcast`.
-(def- xa-lvf-get-nz (ety (w i64) ms fx)
-  (let* ((sk (cat "__nzs:" ety)) (vty (list 'vec ety w))
-         (sf (if (has (vec-ref ms 2) sk) (cons (get (vec-ref ms 2) sk) ms)
-               (let* ((z0 (xa-air-opt-le2 ms "lvf_n0" "f64" "l.bitcast" (xa-air-top "f64") (xa-air-iop -9223372036854775808) fx))
-                      (r1 (if (equal ety "f32") (xa-air-opt-le1 (cdr z0) "lvf_nf" "f32" "l.cvt.f32.f64" (car z0) fx) z0)))
-                 (cons (car r1) (vec (vec-ref (cdr r1) 0) (vec-ref (cdr r1) 1) (put (vec-ref (cdr r1) 2) sk (car r1))))))))
-    (xa-air-opt-le2 (cdr sf) "lvf_nz" vty "v.broadcast" (xa-air-top vty) (car sf) fx)))
-
-;; Emit an all-1s vector constant of type `(vec ety w)` via `v.cmpeq zero zero` (its zero `v.broadcast` may be hoisted post-emit when budget allows).
-(def- xa-lvf-get-all1 (ety (w i64) ms fx)
-  (let* ((vty (list 'vec ety w))
-         (z0 (xa-air-opt-le2 ms "lvf_z0" vty "v.broadcast" (xa-air-top vty)
-               (if (or (equal ety "f32") (equal ety "f64")) (list 'imm-f "0.0") (xa-air-iop 0)) fx)))
-    (xa-air-opt-le2 (cdr z0) "lvf_a1" vty "v.cmpeq" (car z0) (car z0) fx)))
-
 ;; Compute byte offset `11 + (inv_elem + iv_elem + elem_c) * eb` with CSE on `(inv_op, inv_tag, elem_c, eb)` in `ms[2]`.
 (def- xa-lvf-emit-boff (iv-elem inv-op inv-tag (elem-c i64) (eb i64) inv-m ms fx)
   (let* ((sh (if (fx= eb 4) 2 3))
@@ -158,23 +142,6 @@
       (cons (get (vec-ref (cdr rbase) 2) okey) (cdr rbase))
       (let ((bo (xa-air-opt-le2 (cdr rbase) "lvf_bo" "i64" "l.add" (car rbase) (xa-air-iop disp) fx)))
         (cons (car bo) (vec (vec-ref (cdr bo) 0) (vec-ref (cdr bo) 1) (put (vec-ref (cdr bo) 2) okey (car bo))))))))
-
-;; True when DAG node `nd` (unwrapping `'dag` wrappers) is a raw `'ld` leaf.
-(def- xa-lvf-is-raw-ld-p (nd)
-  (cond ((not (pairp nd)) nil)
-        ((eq (car nd) 'dag) (xa-lvf-is-raw-ld-p (nth 2 nd)))
-        (t (eq (car nd) 'ld))))
-
-;; Quiet raw `f32` load leaf if needed when fed directly into `v.min`/`v.max`/`v.select` or unconditional copy store,
-;; caching the quieted vector in `ms[2]` so shared raw loads emit at most one `v.add -0.0`.
-(def- xa-lvf-maybe-quiet (nd vop ety (w i64) ms fx)
-  (if (and (equal ety "f32") (xa-lvf-is-raw-ld-p nd))
-    (let ((qk (cat "__qn:" (str vop))))
-      (if (has (vec-ref ms 2) qk) (cons (get (vec-ref ms 2) qk) ms)
-        (let* ((nz (xa-lvf-get-nz "f32" w ms fx))
-               (qn (xa-air-opt-le2 (cdr nz) "lvf_qn" (list 'vec "f32" w) "v.add" vop (car nz) fx)))
-          (cons (car qn) (vec (vec-ref (cdr qn) 0) (vec-ref (cdr qn) 1) (put (vec-ref (cdr qn) 2) qk (car qn)))))))
-    (cons vop ms)))
 
 ;; Emit a value or mask DAG node `nd` at lane count `w`, memoizing `'dag` and `'ld` nodes in `ms[2]`. Returns `(vop . ms)`.
 (def- xa-lvf-emit-node (nd (w i64) (eb i64) iv-elem bmap scmap inv-m vmap ms fx)
@@ -259,9 +226,13 @@
               (ry (xa-lvf-emit-node (nth 3 nd) w eb iv-elem bmap scmap inv-m vmap (cdr rx) fx)))
          (xa-air-opt-le2 (cdr ry) "lvf_cm" mty (if (eq tg 'mgt) "v.cmpgt" "v.cmpeq") (car rx) (car ry) fx)))
       ((or (eq tg 'mand) (eq tg 'mor))
-       (let* ((rx (xa-lvf-emit-node (nth 1 nd) w eb iv-elem bmap scmap inv-m vmap ms fx))
-              (ry (xa-lvf-emit-node (nth 2 nd) w eb iv-elem bmap scmap inv-m vmap (cdr rx) fx)))
-         (xa-air-opt-le2 (cdr ry) "lvf_mb" (list 'vec fety w) (if (eq tg 'mand) "v.and" "v.or") (car rx) (car ry) fx)))
+       (let ((na (if (and (eq tg 'mand) (has (vec-ref ms 2) '__x64_w4k)) (xa-lvf-unwrap-mnot (nth 1 nd)) nil))
+             (nb (if (and (eq tg 'mand) (has (vec-ref ms 2) '__x64_w4k)) (xa-lvf-unwrap-mnot (nth 2 nd)) nil)))
+         (if (and (not (null na)) (not (null nb)))
+           (xa-lvf-emit-op (list 'mnot (list 'mor na nb)) w eb iv-elem bmap scmap inv-m vmap ms fx)
+           (let* ((rx (xa-lvf-emit-node (nth 1 nd) w eb iv-elem bmap scmap inv-m vmap ms fx))
+                  (ry (xa-lvf-emit-node (nth 2 nd) w eb iv-elem bmap scmap inv-m vmap (cdr rx) fx)))
+             (xa-air-opt-le2 (cdr ry) "lvf_mb" (list 'vec fety w) (if (eq tg 'mand) "v.and" "v.or") (car rx) (car ry) fx)))))
       ((eq tg 'mnot)
        (let* ((rx (xa-lvf-emit-node (nth 1 nd) w eb iv-elem bmap scmap inv-m vmap ms fx))
               (a1 (xa-lvf-get-all1 fety w (cdr rx) fx)))
@@ -853,7 +824,9 @@
          (bbases1 (car tb)) (invs7 (vec-ref plan 7))
          (ilr (xa-lvf-emit-inv-lds invs7 inv-m am scmap0 (cdr tb) fx 0
                 (if (xa-lvf-has-inv-ld-p invs7) (xa-lvf-nq-plan plan) (map)) q32-p))
-         (scmap (car ilr)) (pre0-rev (vec-ref (cdr ilr) 0)) (ms0 (xa-air-opt-loop-ms (vec-ref (cdr ilr) 1)))
+         (scmap (car ilr)) (pre0-rev (vec-ref (cdr ilr) 0))
+         (ms00 (xa-air-opt-loop-ms (vec-ref (cdr ilr) 1)))
+         (ms0 (if (and (not q32-p) (not (null vz-nm))) (vec (vec-ref ms00 0) (vec-ref ms00 1) (put (vec-ref ms00 2) '__x64_w4k t)) ms00))
          (sv-res (xa-lvf-emit-stores-vals sts w eb xv bmap scmap inv-m vmap ms0 fx nil))
          (svs (car sv-res)) (ms1 (cdr sv-res)) (fety (if (fx= eb 4) "f32" "f64")) (mvty (list 'vec fety w)))
     (cond
@@ -992,7 +965,9 @@
          (invs7 (vec-ref plan 7))
          (ilr (xa-lvf-emit-inv-lds invs7 inv-m am scmap0 (cdr tb) fx 0
                 (if (xa-lvf-has-inv-ld-p invs7) (xa-lvf-nq-plan plan) (map)) q32-p))
-         (scmap (car ilr)) (pre0-rev (vec-ref (cdr ilr) 0)) (ms0 (xa-air-opt-loop-ms (vec-ref (cdr ilr) 1)))
+         (scmap (car ilr)) (pre0-rev (vec-ref (cdr ilr) 0))
+         (ms00 (xa-air-opt-loop-ms (vec-ref (cdr ilr) 1)))
+         (ms0 (if (and (not q32-p) (not (null vz-nm))) (vec (vec-ref ms00 0) (vec-ref ms00 1) (put (vec-ref ms00 2) '__x64_w4k t)) ms00))
          (iv-el (xa-air-iop b0-el))
          (sv-res (xa-lvf-emit-stores-vals sts w eb iv-el bmap scmap inv-m vmap ms0 fx nil))
          (svs (car sv-res)) (ms1 (cdr sv-res)) (fety (if (fx= eb 4) "f32" "f64")) (mvty (list 'vec fety w))

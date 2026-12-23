@@ -64,6 +64,7 @@
        (if (and (fx= (nth 2 ins) 5) (xa-be-x64-sh-overlap-p (nth 3 ins) (if (or (fx= (car ins) 291) (fx= (car ins) 306) (fx= (car ins) 326) (fx= (car ins) 339)) 64 32) off)) 'use nil))
       (14 (if (fx= (nth 2 ins) 5) 'use nil))
       ((148 40 42 44 187 196 197 210 120 246 247) (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'use nil))
+      (419 (if (xa-op419-uses-gpr-p ins 5) 'use nil))
       ((41 43 45 188 190 211 248 389) (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
       ((72 73 74 146 147) (if (fx= (nth 1 ins) 5) 'use nil))
       (9 (let ((tgt (nth 1 ins))) (if (or groot (not (stringp tgt)) (fx>= (string-find tgt "arena" 0) 0)) 'use nil)))
@@ -479,9 +480,6 @@
                (old (get m l)))
           (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-off (put m l (cons f (if (null old) nil old)))))))))
 
-;; True when every element of `fs` equals `r`.
-(def xa-be-x64-jrf-all-p (fs r) (cond ((null fs) t) ((equal (car fs) r) (xa-be-x64-jrf-all-p (cdr fs) r)) (t nil)))
-
 ;; True when every jump-fact entry `(r adj idx)` in `fs` agrees on register `r`.
 (def- xa-be-x64-jrf-all-reg-p (fs r) (cond ((null fs) t) ((equal (car (car fs)) r) (xa-be-x64-jrf-all-reg-p (cdr fs) r)) (t nil)))
 
@@ -642,6 +640,7 @@
          (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 ent1 gc-floor ew tw am bad-r)))
         ((148 210 287 40 42 44 187 196 197 120 246 247)
          (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 ent1 gc-floor ew tw am bad-r)))
+        (419 (if (xa-op419-uses-gpr-p ins 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 ent1 gc-floor ew tw am bad-r)))
         ((41 43 45 188 190 248 389 211)
          (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 ent1 gc-floor ew tw am bad-r)))
         (else (xa-be-x64-isa-scan (cdr xs) ins in1 ent1 gc-floor ew tw am bad-r))))))
@@ -1879,15 +1878,15 @@
             (if (fx< ccost 0) (fxor bcm (fxshl 1 r)) bcm)
             (if (fx> ccost 0) (fx+ rc ccost) rc)))))))
 
+;; Scan function IR for HBM callee-saved register usage (`um`), rematerialization conflicts (`bcm`), and cost (`rc`).
 (def- xa-be-x64-pp-hbm-scan (xs sm cm lbl-to-bid live-in-m (ret-mask i64) (um i64) (bcm i64) (rc i64) km)
   (if (null xs) (list um km bcm rc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((or (fx= op 59) (fx= op 60) (fx= op 53) (fx= op 180)
              (and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil)
-        ;; Returning via `(1 0 src)` (with `src != 0`) immediately followed by canonical terminal epilogue overwrites
-        ;; `%rax` just before `(21)` without reading `%rax`; mark `src` in BOTH `um` and `bcm` so `src` is never
-        ;; treated as a free or rematerializable register!
+        ;; `(1 0 src)` (src != 0) before canonical terminal epilogue overwrites `%rax` without reading it;
+        ;; mark `src` in BOTH `um` and `bcm` so `src` is never treated as a free or rematerializable register.
         ((and (fx= op 1) (fx= (nth 1 ins) 0) (not (fx= (nth 2 ins) 0)) (xa-be-x64-pp-hbm-epi-p r1 sm 0))
          (let ((smask (fxshl 1 (nth 2 ins))))
            (xa-be-x64-pp-hbm-scan (xa-be-x64-pp-hbm-skip-epi r1) sm cm lbl-to-bid live-in-m ret-mask

@@ -441,6 +441,7 @@
          cur))
       ((148 287 40 42 44 187 196 197 210 120 246 247)
        (if (or (equal (nth 2 ins) 5) (equal (nth 3 ins) 5)) 'bail cur))
+      (419 (if (xa-op419-uses-gpr-p ins 5) 'bail cur))
       ((41 43 45 188 190 211 248 389) (if (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5)) 'bail cur))
       (else cur))))
 
@@ -537,6 +538,7 @@
         ((41 43 45 188 190 248 389 72 73 74 146 147)
          (if (fx= (nth 1 ins) 5) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
         (210 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
+        (419 (if (xa-op419-uses-gpr-p ins 5) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
         (211 (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
         (else (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call))))))
 
@@ -554,7 +556,7 @@
 ;; Local jumps `(7|8 lbl)` with `lbl` in `lbl-to-bid` clobber nothing; external tailcalls clobber caller-saved regs.
 (def xa-be-x64-rcs-def-mask (ins lbl-to-bid)
   (let ((op (car ins)))
-    (if (or (and (fx>= op 289) (fx<= op 382)) (and (fx>= op 387) (fx<= op 389)) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418))
+    (if (or (and (fx>= op 289) (fx<= op 382)) (and (fx>= op 387) (fx<= op 389)) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419)
             (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
             (and (fx>= op 150) (fx<= op 185) (not (fx= op 163)) (not (fx= op 177))
                  (not (fx= op 178)) (not (fx= op 182)) (not (fx= op 183))))
@@ -682,6 +684,8 @@
       (210
        (list op (nth 1 ins) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (xa-air-ra-chk-cls (nth 3 ins) remap-m) (nth 4 ins) (nth 5 ins)
          (nth 6 ins)))
+      (419 (list op (nth 1 ins) (nth 2 ins) (xa-air-ra-chk-cls (nth 3 ins) remap-m)
+             (if (fx< (nth 4 ins) 0) -1 (xa-air-ra-chk-cls (nth 4 ins) remap-m)) (nth 5 ins) (nth 6 ins) (nth 7 ins)))
       (211
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (nth 3 ins) (nth 4 ins) (nth 5 ins)
          (nth 6 ins)))
@@ -2255,6 +2259,7 @@
            ((39 72 73 74 96 98 115 136 144 146 147 151) (fx= (nth 1 ins) 5))
            ((81 95 97 114) (fx= (nth 2 ins) 5))
            ((40 42 44 120 148 187 196 197 210) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
+           (419 (xa-op419-uses-gpr-p ins 5))
            ((41 43 45 188 190 211) (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
            (else nil)) nil)
         (t (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi wr-m max-k cur-hdr))))))
