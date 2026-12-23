@@ -204,35 +204,64 @@
             (vec ctx1 (dw-col-get-i32-vec kc) k-bm (dw-col-get-f64-vec ac) a-bm (c/dwchunk-rows ch)
                  (and ir1 (null k-bm) (null a-bm))))))))
 
-  ;; Zone-map proven in-range DirectArray inner loop: 7 GPR params, 2x unrolled, untagged u64 cnts (0 mul.ovf!), O(1) stack.
-  (def- qdg-chunk-in ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
-                      (kv i32-vec) (av f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+  ;; Pure PTW-eligible single-pass interleaved DirectArray leaf: acc[2*g] = count (exact f64 <= 2^52), acc[2*g+1] = sum.
+  (def- qdg-leaf-inter ((kv i32-vec) (av f64-vec) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      acc
+      (let* ((p (fxshl (i32-vec-ref kv i) 1))
+             ((a1 !f64-vec) (f64-vec-set acc p (f64+ (f64-vec-ref acc p) 1.0)))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) (f64-vec-ref av i)))))
+        (qdg-leaf-inter kv av (fx+ i 1) n a2))))
+
+  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into i64-vec counts (O(cap), exact for counts <= 2^52).
+  (def- qdg-unpack-cnts ((acc f64-vec) (i i64) (cap i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i cap)
+      out
+      (qdg-unpack-cnts acc (fx+ i 1) cap (i64-vec-set out i (f64->int (f64-vec-ref acc (fxshl i 1)))))))
+
+  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into f64-vec sums (O(cap)).
+  (def- qdg-unpack-sums ((acc f64-vec) (i i64) (cap i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i cap)
+      out
+      (qdg-unpack-sums acc (fx+ i 1) cap (f64-vec-set out i (f64-vec-ref acc (fx+ (fxshl i 1) 1))))))
+
+  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into (cnts, sums) tuple (consumes acc once cleanly).
+  (def- qdg-unpack-pair ((acc f64-vec) (cap i64)) -> (tuple i64-vec f64-vec)
+    (vec (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
+         (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0))))
+
+  ;; Cold handoff from fast interleaved accumulator to checked qdg-chunk when a chunk is nullable or out-of-range.
+  (def- qdg-handoff-chk ((acc f64-vec) (ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
+                         (kv i32-vec) (k-bm (? i64-vec)) (av f64-vec) (a-bm (? i64-vec))
+                         (nr i64) (cap i64)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+    (qdg-chunk ctx kv k-bm av a-bm 0 nr cap
+               (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
+               (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0))))
+
+  ;; Self-tail driver over zone-map-proven fast chunks calling PTW leaf qdg-leaf-inter (O(1) Wasm32 stack);
+  ;; seamlessly unpacks and hands off to qdg-chunk if any chunk is nullable or out-of-range.
+  (def- qdg-fast-driver ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                         (chs (pvec c/DwChunk)) (ci i64) (nc i64) (in-rng bool)
+                         (cap i64) (key-col i64) (amt-col i64) (tnm str) (acc !f64-vec))
+                         -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((g0 (i32-vec-ref kv i))
-              (g1 (i32-vec-ref kv (fx+ i 1)))
-              ((c1 !i64-vec) (i64-vec-set cnts g0 (u64->i64 (u64+ (u64 (i64-vec-ref cnts g0)) 1))))
-              ((s1 !f64-vec) (f64-vec-set sums g0 (f64+ (f64-vec-ref sums g0) (f64-vec-ref av i))))
-              ((c2 !i64-vec) (i64-vec-set c1 g1 (u64->i64 (u64+ (u64 (i64-vec-ref c1 g1)) 1))))
-              ((s2 !f64-vec) (f64-vec-set s1 g1 (f64+ (f64-vec-ref s1 g1) (f64-vec-ref av (fx+ i 1))))))
-         (qdg-chunk-in ctx kv av (fx+ i 2) n c2 s2)))
-      ((fx< i n)
-       (let* ((g (i32-vec-ref kv i))
-              ((c1 !i64-vec) (i64-vec-set cnts g (u64->i64 (u64+ (u64 (i64-vec-ref cnts g)) 1))))
-              ((s1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref av i)))))
-         (qdg-chunk-in ctx kv av (fx+ i 1) n c1 s1)))
+      ((fx< ci nc)
+       (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch))
+              (kc (pvec-ref cols key-col)) (ac (pvec-ref cols amt-col))
+              (k-bm (c/dw-col-valid kc)) (a-bm (c/dw-col-valid ac))
+              (kv (dw-col-get-i32-vec kc)) (av (dw-col-get-f64-vec ac))
+              (nr (c/dwchunk-rows ch)))
+         (if (and in-rng (null k-bm) (null a-bm))
+           (qdg-fast-driver stripes si ns chs (fx+ ci 1) nc in-rng cap key-col amt-col tnm
+                            (qdg-leaf-inter kv av 0 nr acc))
+           (qdg-handoff-chk acc (vec stripes si ns chs ci nc cap key-col amt-col tnm)
+                            kv k-bm av a-bm nr cap))))
+      ((fx>= si ns) (res/Ok (qdg-unpack-pair acc cap)))
       (t
-       (let* ((cap (fx+ (vec-ref ctx 6) 0))
-              (nx (qdg-advance-chunk (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) (vec-ref ctx 3)
-                                     (fx+ (vec-ref ctx 4) 1) (vec-ref ctx 5) t cap
-                                     (vec-ref ctx 7) (vec-ref ctx 8) (vec-ref ctx 9))))
-         (cond
-           ((null nx) (res/Ok (vec cnts sums)))
-           ((vec-ref nx 6)
-            (qdg-chunk-in (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 3) 0 (vec-ref nx 5) cnts sums))
-           (t
-            (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
-                       0 (vec-ref nx 5) cap cnts sums)))))))
+       (let* ((st (pvec-ref stripes si))
+              (nchs (c/dwstripe-chunks st))
+              (nrng (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 (fx- cap 1))))
+         (qdg-fast-driver stripes (fx+ si 1) ns nchs 0 (pvec-len nchs) nrng cap key-col amt-col tnm acc)))))
 
   ;; Checked DirectArray inner loop honoring key/amount validity bitmaps and runtime key bounds (O(1) Wasm32 stack).
   (def- qdg-chunk ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
@@ -267,17 +296,17 @@
         ((res/Ok _)
           (let* ((stripes (c/dwtable-stripes tbl))
                  (ns (pvec-len stripes))
-                 (tnm (s/dwschema-name expected))
-                 ((cnts !i64-vec) (i64-vec-make max-cap 0))
-                 ((sums !f64-vec) (s/dw-make-f64-vec-mut max-cap 0.0))
-                 (nx (qdg-advance-chunk stripes 0 ns (pvec-empty) 0 0 nil max-cap key-col amt-col tnm)))
-            (cond
-              ((null nx) (res/Ok (vec cnts sums)))
-              ((vec-ref nx 6)
-               (qdg-chunk-in (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 3) 0 (vec-ref nx 5) cnts sums))
-              (t
-               (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
-                          0 (vec-ref nx 5) max-cap cnts sums))))))))
+                 (tnm (s/dwschema-name expected)))
+            (if (and (fx<= max-cap 1048576) (fx<= (c/dwtable-total-rows tbl) 4503599627370496))
+              (qdg-fast-driver stripes 0 ns (pvec-empty) 0 0 nil max-cap key-col amt-col tnm
+                               (s/dw-make-f64-vec-mut (fxshl max-cap 1) 0.0))
+              (let* (((cnts !i64-vec) (i64-vec-make max-cap 0))
+                     ((sums !f64-vec) (s/dw-make-f64-vec-mut max-cap 0.0))
+                     (nx (qdg-advance-chunk stripes 0 ns (pvec-empty) 0 0 nil max-cap key-col amt-col tnm)))
+                (if (null nx)
+                  (res/Ok (vec cnts sums))
+                  (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
+                             0 (vec-ref nx 5) max-cap cnts sums)))))))))
 
   ;; Execute a schema-checked staged low-card DirectArray GROUP BY COUNT/SUM query.
   (def dw-qdg-run ((expected s/DwSchema) (tbl c/DwTable) (key-col i64) (amt-col i64) (max-cap i64))
