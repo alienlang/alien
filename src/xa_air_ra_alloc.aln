@@ -647,12 +647,12 @@
     ((eq (car occ) ent) (xa-air-ra-occ-drop (cdr occ) ent acc))
     (t (xa-air-ra-occ-drop (cdr occ) ent (cons (car occ) acc)))))
 
-;; True when an ascending `(pos . vid)` list holds a position strictly inside a range of `rs` that belongs to another vreg.
+;; True when an ascending `(pos . vid)` list holds a position inside a closed range of `rs` that belongs to another vreg.
 (def xa-air-ra-soft-hit-p (ps vid rs)
   (cond
     ((or (null ps) (null rs)) nil)
-    ((fx<= (cdr (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p ps vid (cdr rs)))
-    ((fx>= (car (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
+    ((fx< (cdr (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p ps vid (cdr rs)))
+    ((fx> (car (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
     ((fx= (cdr (car ps)) vid) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
     (t t)))
 
@@ -1478,17 +1478,22 @@
          (pf (i64-vec-ref lv1 loc-n)))
     (if (fx>= pf 0)
       (xa-air-ra-lx-assign-u iv rs pf rest-ivs ord-ivs cx lv1 loc-n active spills wst used pm)
-      (let* ((tied (vec-ref iv 7))
+      (let* ((sv (vec-ref cx 11)) (vid (vec-ref iv 0))
+             (tied (vec-ref iv 7))
              (ti0 (if (and (numberp tied) (fx>= tied 0) (fx< tied loc-n)) (i64-vec-ref lv1 tied) -1))
              (ti (if (and (fx>= ti0 0) (not (fx= (fxand cmask (fxshl 1 ti0)) 0))) ti0 -1))
              (ti-ok (and (fx>= ti 0) (fx= (fxand cm (fxshl 1 ti)) 0)
                          (let ((tocc (vec-ref active ti)))
-                           (or (xa-air-ra-lx-fits-p tocc rs s) (xa-air-ra-lx-copy-fits-p tocc iv rs s)))))
+                           (or (xa-air-ra-lx-fits-p tocc rs s) (xa-air-ra-lx-copy-fits-p tocc iv rs s)))
+                         (or (null sv) (null (vec-ref sv ti)) (not (xa-air-ra-soft-hit-p (vec-ref sv ti) vid rs))
+                             (fx< (xa-air-ra-lx-free-pass cands active rs s cm sv vid) 0))))
              (t2 (xa-air-ra-iv-tied2 iv))
              (t20 (if (and (numberp t2) (fx>= t2 0) (fx< t2 loc-n)) (i64-vec-ref lv1 t2) -1))
              (t2i (if (and (fx>= t20 0) (not (fx= (fxand cmask (fxshl 1 t20)) 0))) t20 -1))
              (t2-ok (and (fx>= t2i 0) (not (fx= t2i ti)) (fx= (fxand cm (fxshl 1 t2i)) 0)
-                         (let ((t2occ (vec-ref active t2i))) (or (xa-air-ra-lx-fits-p t2occ rs s) (xa-air-ra-lx-copy-fits-p t2occ iv rs s))))))
+                         (let ((t2occ (vec-ref active t2i))) (or (xa-air-ra-lx-fits-p t2occ rs s) (xa-air-ra-lx-copy-fits-p t2occ iv rs s)))
+                         (or (null sv) (null (vec-ref sv t2i)) (not (xa-air-ra-soft-hit-p (vec-ref sv t2i) vid rs))
+                             (fx< (xa-air-ra-lx-free-pass cands active rs s cm sv vid) 0)))))
         (cond
           ((and ti-ok t2-ok)
            (let* ((has-link (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv)))
@@ -2830,7 +2835,7 @@
              (ns (map-len split)) (nv (vec-len vregs))
              (cap-ok (and (fx> ns 0)
                           (or (fx<= nv (fx* (xa-air-ra-remat-vregs-per-slot) ns))
-                              (and has-loop (fx<= nv 4096) (fx<= nv (fx* 1024 ns)))))))
+                              (and has-loop (fx<= nv 4096) (fx<= nv (fx* 2048 ns)))))))
         (if (not cap-ok) nil
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split defs (xa-air-fn-valtbl air-fn) (map) nil)))))))

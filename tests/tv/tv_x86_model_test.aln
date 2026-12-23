@@ -86,6 +86,7 @@
     "  , .movRM64 Reg64.rax { base := Reg64.rbp, disp := BitVec.ofInt 32 (-16) }\n"
     "  , .movSIBLoad64 Reg64.rax { base := Reg64.rdi, idx := Reg64.r12, sc := 3#2, disp := 0#32 }\n"
     "  , .movSIBStore64 { base := Reg64.r13, idx := Reg64.r12, sc := 2#2, disp := 16#32 } Reg64.r15\n"
+    "  , .movSIBStore16 { base := Reg64.rcx, idx := Reg64.rdi, sc := 0#2, disp := 0#32 } Reg64.r9\n"
     "  , .movRipLoad Reg64.r11 0x100#32\n"
     "  , .leaRip Reg64.rax 0x1234#32\n"
     "  , .testRI8 Reg64.rsp 0x7F#8\n"
@@ -152,12 +153,12 @@
              (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
              (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe bin-f) ""))
              (lout (at lres 1)))
-        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=45")))
+        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=46")))
           (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) 0)
           (let ((objdump (find-opt-tool "objdump")))
             (if (equal objdump "")
               (progn
-                (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB Lean edge cases")
+                (print "[PASS] leg2: alien-ir-verify --check-encoder + 46 REX/ModR/M/SIB Lean edge cases")
                 (print "[SKIP] leg2: optional disassembler (objdump) not installed on host")
                 2)
               (let* ((dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
@@ -168,7 +169,7 @@
                          (s/contains dout "tzcnt")
                          (s/contains dout "leave"))
                   (progn
-                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
+                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 46 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
                     (if enc-skip 2 1))
                   (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) 0))))))))))
 

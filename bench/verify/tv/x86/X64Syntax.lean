@@ -215,6 +215,7 @@ inductive X64Inst where
   | movSIBStore64  (addr : SibDisp) (src : Reg64)
   | movSIBLoad32   (dst : Reg64) (addr : SibDisp)
   | movSIBStore32  (addr : SibDisp) (src : Reg64)
+  | movSIBStore16  (addr : SibDisp) (src : Reg64)
   | movSIBStore8   (addr : SibDisp) (src : Reg64)
   | movZX8SIB64    (dst : Reg64) (addr : SibDisp)
   | movZX16SIB64   (dst : Reg64) (addr : SibDisp)
@@ -330,6 +331,7 @@ def wfInst : X64Inst → Bool
   | .movSIBStore64 addr _ => addr.wf
   | .movSIBLoad32 _ addr => addr.wf
   | .movSIBStore32 addr _ => addr.wf
+  | .movSIBStore16 addr _ => addr.wf
   | .movSIBStore8 addr _ => addr.wf
   | .movZX8SIB64 _ addr => addr.wf && addr.sc == 0#2
   | .movZX16SIB64 _ addr => addr.wf && addr.sc == 0#2
@@ -366,6 +368,7 @@ def writesMem : X64Inst → Bool
   | .movMI64 _ _       => true
   | .movSIBStore64 _ _ => true
   | .movSIBStore32 _ _ => true
+  | .movSIBStore16 _ _ => true
   | .movSIBStore8 _ _  => true
   | .movRipStore _ _   => true
   | .aluIdxMR64 _ _ _  => true
@@ -387,6 +390,7 @@ def isPlainStore : X64Inst → Bool
   | .movMI64 _ _       => true
   | .movSIBStore64 _ _ => true
   | .movSIBStore32 _ _ => true
+  | .movSIBStore16 _ _ => true
   | .movSIBStore8 _ _  => true
   | .gsStore64 _ _     => true
   | .gsStoreImm64 _ _  => true

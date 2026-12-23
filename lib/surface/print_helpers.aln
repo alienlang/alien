@@ -13,9 +13,12 @@
 
   (import surface.sexpr :as sx)
   (import surface.lex :as lx)
-  (import common_util :as _cu)
 
   ;; ---- Small list & string utilities ----
+
+  ;; Maps a 4-bit nibble 0..15 to its lowercase ASCII hex byte code (self-contained for standalone alien-render bundle).
+  (def- hex-digit ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
   ;; Clamps an indentation width into [0, 40] to bound output growth on deeply nested forms.
   (def clamp-indent ((n i64)) -> i64
@@ -186,8 +189,8 @@
           ((fx= cc 9) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
           ((or (fx< cc 32) (fx= cc 127))
            (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
-                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (_cu/hex-nib (fxshr cc 4))))
-                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (_cu/hex-nib (fxand cc 15)))))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-digit (fxshr cc 4))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-digit (fxand cc 15)))))
              (backtick-loop s (fx+ i 1) n sb3)))
           (t (backtick-loop s (fx+ i 1) n (strbuf-push-byte! sb cc)))))))
 
