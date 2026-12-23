@@ -87,7 +87,7 @@
                     "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
                     "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                     "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES"
+                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES"
                     "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
          (diag (cat (at r 1) "\n" (at r 2))))
     (chk! (cat "Gate 1: expected #error without -DALIEN_ML_HAVE_W7_RT_LEAVES, got rc=" (str (at r 0)) " diag=" diag)
@@ -452,7 +452,7 @@
                                       w2-defs (list "-fPIC" "-dynamiclib" "-fvisibility=hidden"
                                                     "ext/ml/alien_ml_rt_lib.c" mtl-o)
                                       so-objs (list "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_bf16ffi_as_*" "-Wl,-unexported_symbol,_w7rt_*"
-                                                    "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*" "-Wl,-unexported_symbol,_w8b_*"
+                                                    "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*" "-Wl,-unexported_symbol,_w8b_*" "-Wl,-unexported_symbol,_w8a_*" "-Wl,-unexported_symbol,_c7a_ffi_*"
                                                     "-o" lib-so "-framework" "Metal" "-framework" "Foundation")) ""))
              (_cs (chk! (cat "Gate 2 fresh dylib link failed: " (at rs 2)) (fx= (at rs 0) 0)))
              (rd (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"

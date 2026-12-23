@@ -527,9 +527,10 @@
              (w7dl-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
              (w10-r (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
              (c7b-r (rtbuild/emit-ptx-overlays-into "." tmp "c7b-interact"))
-             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/W9D/W8F/W8E/W7DL/W10/C7B leaves for UBSan host: " (str (cdr w2g-r)))
-                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7b-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok) (eq (car w7dl-r) 'ok) (eq (car w10-r) 'ok) (eq (car c7b-r) 'ok))))
-             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7b-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (append (cdr w9d-r) (append (cdr w8f-r) (append (cdr w8e-r) (append (cdr w7dl-r) (append (cdr w10-r) (cdr c7b-r))))))))))))))))))))))))))
+             (c7a-r (rtbuild/emit-ptx-overlays-into "." tmp "c7a"))
+             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/W9D/W8F/W8E/W7DL/W10/C7B/C7A leaves for UBSan host: " (str (cdr w2g-r)))
+                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7b-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok) (eq (car w7dl-r) 'ok) (eq (car w10-r) 'ok) (eq (car c7b-r) 'ok) (eq (car c7a-r) 'ok))))
+             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7b-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (append (cdr w9d-r) (append (cdr w8f-r) (append (cdr w8e-r) (append (cdr w7dl-r) (append (cdr w10-r) (append (cdr c7b-r) (cdr c7a-r)))))))))))))))))))))))))))
              (csrc (sh/path-join tmp "w2d_ubsan.c"))
              (exe (sh/path-join tmp "w2d_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
@@ -604,10 +605,10 @@
          (parts (partition-objs objs "/space dir/" nil nil))
          (wave-objs (car parts))
          (cpu-objs (cdr parts)))
-    (chk! "space-dir returned 101 leaf .o paths (100 wave leaves + 1 cached W1C CPU leaf)"
-          (fx= (len objs) 101))
-    (chk! "space-dir partitioned into exact 100 wave leaf .o paths inside space dir"
-          (and (fx= (len wave-objs) 100) (all-objs-exist-with wave-objs "/space dir/")))
+    (chk! "space-dir returned 102 leaf .o paths (101 wave leaves + 1 cached W1C CPU leaf)"
+          (fx= (len objs) 102))
+    (chk! "space-dir partitioned into exact 101 wave leaf .o paths inside space dir"
+          (and (fx= (len wave-objs) 101) (all-objs-exist-with wave-objs "/space dir/")))
     (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
           (and (fx= (len cpu-objs) 1)
                (s/contains (car cpu-objs) "/cpu_leaves/")
