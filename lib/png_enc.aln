@@ -25,39 +25,33 @@
             (__r1 (fx+ __c (fxand (fx- __lo __c) __mhi))))
        (fx+ __r1 (fxand (fx- __hi __r1) __mlo))))
 
-  ;; 3-lane 16-bit SWAR Paeth predictor (lanes at bits 0, 16, 32; M_SIGN3=140739635871744, ONE3=4295032833).
-  (defmacro swar-paeth3 (a b c)
-    `(let* ((__a ,a) (__b ,b) (__c ,c)
-            (__d1 (fxand (fx- (fxor __a 140739635871744) __b) 140739635871744))
-            (__mk1 (fx- __d1 (fxshr __d1 15)))
-            (__daxb (fxand (fxxor __a __b) __mk1))
-            (__lo (fxxor __a __daxb))
-            (__hi (fxxor __b __daxb))
-            (__ab (fx+ __a __b))
-            (__c3 (fx+ (fxshl __c 1) __c))
-            (__dlo (fxand (fx- (fx+ __c3 140735340838911) (fx+ __ab __lo)) 140739635871744))
-            (__mlo (fx- __dlo (fxshr __dlo 15)))
-            (__dhi (fxand (fx- (fxor (fx+ __ab __hi) 140739635871744) (fx+ __c3 4295032833)) 140739635871744))
-            (__mhi (fx- __dhi (fxshr __dhi 15)))
-            (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
-       (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
-  ;; 4-lane 14-bit SWAR Paeth predictor (lanes at bits 0, 14, 28, 42; M_SIGN4=36030996176445440, ONE4=4398314962945).
-  (defmacro swar-paeth4 (a b c)
+  ;; Unpacks 4 little-endian bytes (b0,b1,b2,b3) in u32 v into 4x16-bit u64 lanes (b0, b2, b1, b3) at bits 0,16,32,48.
+  (defmacro unpack-4x16 (v)
+    `(let ((v# ,v)) (u64-or (u64-and v# 16711935) (u64-shl (u64-and v# 4278255360) 24))))
+
+  ;; Unboxed 64-bit 4-lane 16-bit SWAR Paeth predictor (zero fixnum tag/untag, zero BigInt constants, exact RFC 2083).
+  (defmacro swar-paeth4-u64 (a b c)
     `(let* ((__a ,a) (__b ,b) (__c ,c)
-            (__d1 (fxand (fx- (fxor __a 36030996176445440) __b) 36030996176445440))
-            (__mk1 (fx- __d1 (fxshr __d1 13)))
-            (__daxb (fxand (fxxor __a __b) __mk1))
-            (__lo (fxxor __a __daxb))
-            (__hi (fxxor __b __daxb))
-            (__ab (fx+ __a __b))
-            (__c3 (fx+ (fxshl __c 1) __c))
-            (__dlo (fxand (fx- (fx+ __c3 36026597861482495) (fx+ __ab __lo)) 36030996176445440))
-            (__mlo (fx- __dlo (fxshr __dlo 13)))
-            (__dhi (fxand (fx- (fxor (fx+ __ab __hi) 36030996176445440) (fx+ __c3 4398314962945)) 36030996176445440))
-            (__mhi (fx- __dhi (fxshr __dhi 13)))
-            (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
-       (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
+            (__ms (u64-or (u64-shl (u64 2147516416) 32) 2147516416))
+            (__o1 (u64-or (u64-shl (u64 65537) 32) 65537))
+            (__m1 (u64- __ms __o1))
+            (__d1 (u64-and (u64- (u64-or __a __ms) __b) __ms))
+            (__mk1 (u64- __d1 (u64-shr __d1 15)))
+            (__daxb (u64-and (u64-xor __a __b) __mk1))
+            (__lo (u64-xor __a __daxb))
+            (__hi (u64-xor __b __daxb))
+            (__ab (u64+ __a __b))
+            (__c3 (u64+ (u64-shl __c 1) __c))
+            (__dlo (u64-and (u64- (u64+ __c3 __m1) (u64+ __ab __lo)) __ms))
+            (__mlo (u64- __dlo (u64-shr __dlo 15)))
+            (__dhi (u64-and (u64- (u64-or (u64+ __ab __hi) __ms) (u64+ __c3 __o1)) __ms))
+            (__mhi (u64- __dhi (u64-shr __dhi 15)))
+            (__r1 (u64-xor __lo (u64-and (u64-xor __c __lo) __mhi))))
+       (u64-xor __hi (u64-and (u64-xor __r1 __hi) __mlo))))
 
   ;; Computes exact libpng signed-magnitude byte cost min(b, (256-b)&255) for src[soff..soff+n) into sc[0..n) via SIMD.
   (defmacro fill-abs-cost (sc zero src soff n)
@@ -123,45 +117,32 @@
       (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
         (paeth-prefix cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) lim))))
 
-  ;; Writes filter 4 (Paeth) interior for bpp=3 (has-prev = t) using flat-span shortcut (x==a && b==c => 0) and 3-lane SWAR.
-  (def- paeth-bpp3 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
-                    (i i64) (n i64) (a i64) (c i64)) -> !u8-vec
-    (if (fx>= i n)
+  ;; Unified 7-param unboxed u64 4-byte-at-a-time SWAR Paeth filter for ALL bpp in 1..8 (cb param #0 -> zero PWF check,
+  ;; 4-byte u32 loads/stores, flat-span shortcut, zero fixnum tag/untag, smaller Wasm32). pb = (poff << 4) | bpp.
+  (def- paeth-swar4 ((cb !u8-vec) (cur u8-vec) (prev u8-vec) (i i64) (end4 i64) (coff i64) (pb i64)) -> !u8-vec
+    (if (fx> i end4)
       cb
-      (let* ((ci (fx+ coff i)) (pi (fx+ poff i))
-             (x (fxor (u8-vec-ref cur ci)
-                      (fxor (fxshl (u8-vec-ref cur (fx+ ci 1)) 16) (fxshl (u8-vec-ref cur (fx+ ci 2)) 32))))
-             (b (fxor (u8-vec-ref prev pi)
-                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 1)) 16) (fxshl (u8-vec-ref prev (fx+ pi 2)) 32)))))
-        (if (fx= (fxor (fxxor x a) (fxxor b c)) 0)
-          (paeth-bpp3 cur coff prev poff
-                      (u8-vec-set (u8-vec-set (u8-vec-set cb i 0) (fx+ i 1) 0) (fx+ i 2) 0) (fx+ i 3) n x b)
-          (let* ((d (fxand (fx- (fx+ x 1099528405248) (swar-paeth3 a b c)) 1095233372415))
-                 ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
-                 ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 16) 255))))
-            (paeth-bpp3 cur coff prev poff (u8-vec-set c2 (fx+ i 2) (fxshr d 32)) (fx+ i 3) n x b))))))
+      (let* ((poff (fxshr pb 4))
+             (bpp (fxand pb 15))
+             (ci (fx+ coff i))
+             (pi (fx+ poff i))
+             (x4 (u64 (u8-vec-u32-at cur ci)))
+             (a4 (u64 (u8-vec-u32-at cur (fx- ci bpp))))
+             (b4 (u64 (u8-vec-u32-at prev pi)))
+             (c4 (u64 (u8-vec-u32-at prev (fx- pi bpp)))))
+        (if (u64= (u64-or (u64-xor x4 a4) (u64-xor b4 c4)) 0)
+          (paeth-swar4 (u8-vec-set-u32 cb i 0) cur prev (fx+ i 4) end4 coff pb)
+          (let* ((x (unpack-4x16 x4))
+                 (a (unpack-4x16 a4))
+                 (b (unpack-4x16 b4))
+                 (c (unpack-4x16 c4))
+                 (b256 (u64-or (u64-shl (u64 16777472) 32) 16777472))
+                 (m8 (u64-or (u64-shl (u64 16711935) 32) 16711935))
+                 (d (u64-and (u64- (u64+ x b256) (swar-paeth4-u64 a b c)) m8))
+                 (pk (u64-fx (u64-or (u64-and d 16711935) (u64-shr d 24)) 4294967295)))
+            (paeth-swar4 (u8-vec-set-u32 cb i pk) cur prev (fx+ i 4) end4 coff pb))))))
 
-  ;; Writes filter 4 (Paeth) interior for bpp=4 (has-prev = t) using flat-span shortcut (x==a && b==c => 0) and 4-lane SWAR.
-  (def- paeth-bpp4 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
-                    (i i64) (n i64) (a i64) (c i64)) -> !u8-vec
-    (if (fx>= i n)
-      cb
-      (let* ((ci (fx+ coff i)) (pi (fx+ poff i))
-             (x (fxor (fxor (u8-vec-ref cur ci) (fxshl (u8-vec-ref cur (fx+ ci 1)) 14))
-                      (fxor (fxshl (u8-vec-ref cur (fx+ ci 2)) 28) (fxshl (u8-vec-ref cur (fx+ ci 3)) 42))))
-             (b (fxor (fxor (u8-vec-ref prev pi) (fxshl (u8-vec-ref prev (fx+ pi 1)) 14))
-                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 2)) 28) (fxshl (u8-vec-ref prev (fx+ pi 3)) 42)))))
-        (if (fx= (fxor (fxxor x a) (fxxor b c)) 0)
-          (paeth-bpp4 cur coff prev poff
-                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set cb i 0) (fx+ i 1) 0) (fx+ i 2) 0) (fx+ i 3) 0)
-                      (fx+ i 4) n x b)
-          (let* ((d (fxand (fx- (fx+ x 1125968630513920) (swar-paeth4 a b c)) 1121570315550975))
-                 ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
-                 ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 14) 255)))
-                 ((c3 !u8-vec) (u8-vec-set c2 (fx+ i 2) (fxand (fxshr d 28) 255))))
-            (paeth-bpp4 cur coff prev poff (u8-vec-set c3 (fx+ i 3) (fxshr d 42)) (fx+ i 4) n x b))))))
-
-  ;; Writes filter 4 (Paeth) interior [bpp, n) for generic bpp in {1, 2, 6, 8} (has-prev = t).
+  ;; Writes filter 4 (Paeth) scalar tail [i, n) for any bpp (has-prev = t).
   (def- paeth-gen ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
                    (i i64) (n i64) (bpp i64)) -> !u8-vec
     (if (fx>= i n)
@@ -173,26 +154,20 @@
              (d (fxand (fx- x (paeth-inl a b c)) 255)))
         (paeth-gen cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n bpp))))
 
-  ;; Dispatches filter 4 (Paeth) writing into cb[0..rb) (has-prev = t).
+  ;; Dispatches filter 4 (Paeth) writing into cb[0..rb) (has-prev = t) via 4-byte unboxed u64 SWAR + scalar tail.
   (def- fill-paeth ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
                     (rb i64) (bpp i64)) -> !u8-vec
     (let* ((lim (if (fx< bpp rb) bpp rb))
            ((c1 !u8-vec) (paeth-prefix cur coff prev poff cb 0 lim)))
-      (cond
-        ((fx>= lim rb) c1)
-        ((fx= bpp 3)
-         (paeth-bpp3 cur coff prev poff c1 3 rb
-                     (fxor (u8-vec-ref cur coff)
-                           (fxor (fxshl (u8-vec-ref cur (fx+ coff 1)) 16) (fxshl (u8-vec-ref cur (fx+ coff 2)) 32)))
-                     (fxor (u8-vec-ref prev poff)
-                           (fxor (fxshl (u8-vec-ref prev (fx+ poff 1)) 16) (fxshl (u8-vec-ref prev (fx+ poff 2)) 32)))))
-        ((fx= bpp 4)
-         (paeth-bpp4 cur coff prev poff c1 4 rb
-                     (fxor (fxor (u8-vec-ref cur coff) (fxshl (u8-vec-ref cur (fx+ coff 1)) 14))
-                           (fxor (fxshl (u8-vec-ref cur (fx+ coff 2)) 28) (fxshl (u8-vec-ref cur (fx+ coff 3)) 42)))
-                     (fxor (fxor (u8-vec-ref prev poff) (fxshl (u8-vec-ref prev (fx+ poff 1)) 14))
-                           (fxor (fxshl (u8-vec-ref prev (fx+ poff 2)) 28) (fxshl (u8-vec-ref prev (fx+ poff 3)) 42)))))
-        (t (paeth-gen cur coff prev poff c1 bpp rb bpp)))))
+      (if (fx>= lim rb)
+        c1
+        (let* ((rem (fx- rb lim))
+               (n4 (fxand rem -4))
+               (mid (fx+ lim n4))
+               ((c2 !u8-vec) (if (and (fx> n4 0) (fx<= bpp 15))
+                               (paeth-swar4 c1 cur prev lim (fx- mid 4) coff (fxor (fxshl poff 4) bpp))
+                               c1)))
+          (paeth-gen cur coff prev poff c2 (if (and (fx> n4 0) (fx<= bpp 15)) mid lim) rb bpp)))))
 
   ;; Copies n bytes from borrowed src[off..off+n) into affine strbuf sb via 4x7-byte u56 transfers with 7/4/1 tail.
   (def- push-u8-row ((sb !strbuf) (src &u8-vec) (off i64) (i i64) (n i64)) -> !strbuf
