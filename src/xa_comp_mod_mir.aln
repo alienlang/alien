@@ -77,10 +77,10 @@
 (def xa-dump-air-lean-o2-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-lean-core forms t)) (_ (write-file out-path src))) "OK"))
 
-;; Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
-(def- xa-air-compile-fns-tgt-facts-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target nogc-fns nhr-ctx)
+;; Sequentially compile AIR-L functions with hoisted GC/NHR facts: streams onto `sst` when non-nil, else collects `(opt . mode)` pairs.
+(def- xa-air-compile-fns-tgt-facts-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst acc target nogc-fns nhr-ctx)
   (if (null funcs)
-    (cons cmod sst)
+    (cons cmod (if (null sst) (reverse acc) sst))
     (let* ((afn (car funcs))
            (res (xa-be-x64-compile-fn-with-facts-nhr afn fn-lbl-map data-map cmod fast-ra-p
                   (not (null (xa-cmod-sandbox-p cmod))) target nil nogc-fns nhr-ctx)))
@@ -93,12 +93,14 @@
                (new-cmod (if (null on-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 on-ev)))
                (o0-ep (and (not fast-ra-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
                (opt (if o0-ep (xa-peephole-o2 ir-list) (xa-peephole-for-mod ir-list new-cmod)))
-               (nsst (xa-stream-add-fn-ir-user-mode opt 4194304 sst (xa-air-fn-user-stream-mode afn))))
-          (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
+               (mode (xa-air-fn-user-stream-mode afn)))
+          (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p
+            (if (null sst) nil (xa-stream-add-fn-ir-user-mode opt 4194304 sst mode))
+            (if (null sst) (cons (cons opt mode) acc) nil) target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
 (def- xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
-  (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst target
+  (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst nil target
     (if fast-ra-p nil (xa-be-x64-compute-nogc-fns-o2 funcs (xa-cmod-o2-strict-p cmod)))
     (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target (xa-cmod-o2-strict-p cmod)))))
 
@@ -192,29 +194,31 @@
              cmodp)))
     (xa-on-cmod-worker-clear w)))
 
+;; Align and merge parallel compiled x86-64 worker chunks `res-vec` onto stream state `sst0`.
+(def xa-air-par-merge-chunks (res-vec cmodp sst0 align64-p)
+  (let* ((pos0 (car sst0)) (pad0 (if align64-p (xa-align64-pad pos0) (xa-align32-pad pos0))))
+    (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 (fx+ pos0 pad0) (nth 1 sst0) (xa-push-nops pad0 (nth 2 sst0))
+      (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+      (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp) (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+      (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
+
 ;; Compile AIR-L functions via 8-way `pmap-vec` parallelism when `>= 48` non-sandbox functions exist, else sequentially.
+;; Streams/merges directly onto `sst0` when non-nil; returns `(list 'par res-vec cmod-rt)` or `(list 'seq mirs cmod)` when nil.
 (def xa-air-par-compile-fns (funcs mod-data labels data-map cmod fast-ra-p sst0)
   (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (n-air-fns (xa-list-len funcs)) (fn-lbl-map (xa-be-x64-fpx-label-map labels)))
     (if (and (>= n-air-fns 48) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (xa-cmod-prereg-quote-dm data-map (xa-air-preintern-data-loop mod-data cmod)))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
-             (nworkers 8)
-             (id0 (xa-cmod-xcmid cmodp))
-             (tgt0 (xa-air-ra-target-x64))
+             (id0 (xa-cmod-xcmid cmodp)) (tgt0 (xa-air-ra-target-x64))
              (facts (if fast-ra-p (cons nil nil)
                       (cons (xa-be-x64-compute-nogc-fns-o2 funcs (xa-cmod-o2-strict-p cmodp)) (xa-be-x64-mk-nhr-ctx-o2 funcs tgt0 (xa-cmod-o2-strict-p cmodp)))))
-             (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts (xa-cmod-pgo cmodp)))
-             (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
-             (pos0 (car sst0))
-             (pad0 (if (xa-cmod-o2-p cmodp) (xa-align64-pad pos0) (xa-align32-pad pos0)))
-             (pos0a (fx+ pos0 pad0))
-             (acc0a (xa-push-nops pad0 (nth 2 sst0))))
-        (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-          (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-          (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-          (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-          (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
-      (xa-air-compile-fns-loop funcs fn-lbl-map data-map cmod fast-ra-p sst0))))
+             (tasks (xa-pgo-split-chunks-or-rr funcs 8 id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts (xa-cmod-pgo cmodp)))
+             (res-vec (pmap-vec xa-air-par-compile-chunk tasks)))
+        (if (null sst0)
+          (list 'par res-vec (xa-cmod-upd cmodp :id (+ id0 90000000)))
+          (xa-air-par-merge-chunks res-vec cmodp sst0 (xa-cmod-o2-p cmodp))))
+      (let ((sr (xa-air-compile-fns-loop funcs fn-lbl-map data-map cmod fast-ra-p sst0)))
+        (if (null sst0) (list 'seq (cdr sr) (xa-cmod-upd (car sr) :code nil)) sr)))))
 
 ;; Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
 ;; data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
@@ -2240,10 +2244,11 @@
          (m15 (if (numberp (xa-lbl-get-val "rt_otel_unwind_to_depth" tbl)) (fxor m14 65536) m14))
          (m16 (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15))
          (m17 (if (and (not (numberp (xa-lbl-get-val "rt_sb_catch" tbl)))
-                       (numberp (xa-lbl-get-val "rt_b_unwind_protect" tbl))) (fxor m16 1048576) m16)))
-    (if (and (not (fx= (fxand m17 2048) 0)) (not (has rt-kept "rt_arena_enter")))
-      (fxor m17 524288)
-      m17)))
+                       (numberp (xa-lbl-get-val "rt_b_unwind_protect" tbl))) (fxor m16 1048576) m16))
+         (m18 (fxor m17 (xa-m4b-pin-pa-mask tbl))))
+    (if (and (not (fx= (fxand m18 2048) 0)) (not (has rt-kept "rt_arena_enter")))
+      (fxor m18 524288)
+      m18)))
 
 ;; Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 ;; and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.

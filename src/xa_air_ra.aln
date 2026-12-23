@@ -706,7 +706,8 @@
 
 ;; minst: (vec op uses defs clobbers flags)
 ;; flags bitmask: 1=safepoint, 2=call, 4=flag-def, 8=flag-use,
-;;                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit
+;;                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit,
+;;                256=cold-safepoint (csp save plan), 32768=csp-xmm012-only (preserve-all soft-FMA leaf)
 (def xa-air-ra-mk-minst (op uses defs clobbers flags) (vec op uses defs clobbers flags))
 
 ;; Accessor for the list of physical registers explicitly clobbered by a MIR instruction.

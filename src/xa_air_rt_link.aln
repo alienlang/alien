@@ -1351,7 +1351,7 @@
 ;; True iff `lbl` starts an independent non-root x86-64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-p (lbl)
   (and (stringp lbl)
-       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_catch_barrier rt_b_unwind_protect rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
+       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_fma_soft_f32_pa rt_fma_soft_f64_pa rt_fmsub_soft_f32_pa rt_fmsub_soft_f64_pa rt_catch_barrier rt_b_unwind_protect rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
 
 ;; True iff `lbl` starts an independent non-root AArch64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-a64-p (lbl)

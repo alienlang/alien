@@ -2061,8 +2061,9 @@
          (sg-ok (eq sg-st t))
          (ss-st (xa-be-x64-steady-selftest cmod0))
          (ss-ok (eq ss-st t))
+         (pa-ra-ok (eq (car (xa-be-x64-pa-ra-selftest)) t))
          (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok
-                      r3-ok r4e-ok r5-ok adv-ok peep2-ok r2-ok cg3-ok raw-ok jit-ok simd-ok sg-ok ss-ok)))
+                      r3-ok r4e-ok r5-ok adv-ok peep2-ok r2-ok cg3-ok raw-ok jit-ok simd-ok sg-ok ss-ok pa-ra-ok)))
     (if all-ok
         (xa-air-ok (list 'abi abi-ok 'full full-ok 'fast fast-ok 'm3 m3-checks 'peephole peep-ok 'val-bits vb-ok 'clo-self cs-ok 'par-lbl par-lbl-ok
                          'neg-caught neg-ok 'h2-big-shift h2-ok 'priv priv-ok 'm4b m4b-ok 'shift-clobber sh-ok 'limits lim-ok 'sib-loadx-storex sx-ok 'r3 r3-ok

@@ -490,7 +490,7 @@
          (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir-mask (if otel-p 261118 195582)) nil nil) (xa-air-m4b-jit-compat-ir)))
+         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir-mask (fxor (xa-cli-xao-pa-mask) (if otel-p 261118 195582))) nil nil) (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs opt-irs cmod2
                      (xa-air-xao-x64-flatten-irs rt-irs cmod2
                        (xa-rev-prepend asm-norm (xa-rev-prepend tramp-code nil)))))
