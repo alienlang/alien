@@ -1843,10 +1843,11 @@
 (def- xa-gas-vsib (ins)
   (let* ((st-p (fx= (car ins) 211)) (k (nth 6 ins)) (r (if st-p (nth 3 ins) (nth 1 ins)))
          (rn (cond ((and (fx>= k 4) (fx<= k 7)) (xa-zmm-name r)) ((or (fx= k 2) (fx= k 3)) (xa-ymm-name r)) (t (xa-xmm-name r))))
-         (m (cat (cond ((and (fx>= k 4) (fx<= k 7)) "zmmword ptr ") ((or (fx= k 2) (fx= k 3)) "ymmword ptr ") (t "xmmword ptr "))
+         (m (cat (cond ((fx= k 9) "qword ptr ") ((fx= k 10) "dword ptr ")
+                       ((and (fx>= k 4) (fx<= k 7)) "zmmword ptr ") ((or (fx= k 2) (fx= k 3)) "ymmword ptr ") (t "xmmword ptr "))
                  (xa-gas-idxmem-disp (if st-p (nth 1 ins) (nth 2 ins)) (if st-p (nth 2 ins) (nth 3 ins))
                    (fxshl 1 (nth 5 ins)) (nth 4 ins))))
-         (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (5 "  vmovups ") (6 "  vmovdqu32 ") (7 "  vmovdqu64 ") (else "  vmovdqu "))))
+         (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (5 "  vmovups ") (6 "  vmovdqu32 ") (7 "  vmovdqu64 ") (9 "  movsd ") (10 "  movss ") (else "  vmovdqu "))))
     (if st-p (xa-cat5 mn m ", " rn "\n") (xa-cat5 mn rn ", " m "\n"))))
 ;; Render an indexed SIB register-to-memory store with optional displacement in GAS.
 (def- xa-gas-xr-disp (pfx base idx sc disp rname)
