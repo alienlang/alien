@@ -117,6 +117,7 @@
       "tests/core/fs_safe_test.aln" "tests/stdlib/net/sse_jsonrpc_test.aln"
       "tests/stdlib/net/sse_regress_test.aln" "tests/stdlib/net/jsonrpc_regress_test.aln"
       "tests/core/lib_fastpaths_test.aln" "tests/stdlib/text/lsp_test.aln" "tests/stdlib/text/lsp_e2e_test.aln"
+      "tests/stdlib/text/mcp_e2e_test.aln"
       "tests/core/prop_test.aln" "tests/tooling/prop_cli_test.aln"
       "tests/stdlib/text/regex_test.aln" "tests/stdlib/text/regex_redos_test.aln" "tests/stdlib/text/regex_diff_test.aln"
       "tests/stdlib/text/regex_perf_time.aln"
@@ -233,6 +234,7 @@
       (pkg-job "lib-script-os-test" (list "os"))
       (pkg-job "lib-lib-fastpaths-test" (list "fastpaths"))
       (pkg-job "lib-lsp-e2e-test" (list "lsp"))
+      (pkg-job "lib-mcp-e2e-test" (list "mcp"))
       (pkg-job "lib-prop-test" (list "prop"))
       (pkg-job "lib-regex-test" (list "regex"))
       (pkg-job "lib-deflate-test" (list "deflate"))
