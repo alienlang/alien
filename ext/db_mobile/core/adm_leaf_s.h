@@ -139,7 +139,8 @@ int64_t adm_s_ckpt_meta_plan(const uint8_t *man, const uint8_t *seg, const uint8
 int64_t adm_s_core_lifecycle_plan(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_seal_lookup_seg_meta(const uint8_t *segs_base, int64_t segs_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t *io);
 /* ext/db_mobile/core/adm_core_s.aln */
-int64_t adm_s_adrs_walk(int64_t *ws, int64_t rc, int64_t *rq);
+int64_t adm_s_ckpt_rb_walk(int64_t *ws, int64_t rc, int64_t *rq, const uint8_t *ft_base, int64_t ft_len, const uint8_t *tl_base, int64_t tl_len);
+int64_t adm_s_susp_log_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_hc_adrs_io(int64_t dir, int64_t m, uint8_t *io_base, int64_t io_len, const int64_t *ab, int64_t *v);
 
 #ifdef __cplusplus
