@@ -568,22 +568,22 @@
                 (u0# (f64-vec-ref w# uk#)) (u1# (f64-vec-ref w# (fx+ uk# 1)))
                 (v0# (f64-vec-ref w# up#)) (v1# (f64-vec-ref w# (fx+ up# 1))))
            (put2 (put2 w# uk# v0# up# u0#) (fx+ uk# 1) v1# (fx+ up# 1) u1#)))))
-  ;; Unrolled 6-row real LAPACK pivot permutation at base (0 loops, 0 BCE preambles!).
-  (def- apply-piv-re6! ((piv &i32-vec) (ws !f64-vec) (base i64)) -> !f64-vec
+  ;; Unrolled 6-row real LAPACK pivot permutation at base (ws first -> zero-rt __pwf twin!).
+  (def- apply-piv-re6! ((ws !f64-vec) (piv &i32-vec) (base i64)) -> !f64-vec
     (apiv-re-step piv (apiv-re-step piv (apiv-re-step piv (apiv-re-step piv (apiv-re-step piv ws base 0) base 1) base 2) base 3) base 4))
-  ;; Unrolled 6-row complex LAPACK pivot permutation on ws[24..36) (0 loops, 0 BCE preambles!).
-  (def- apply-piv-co6! ((piv &i32-vec) (ws !f64-vec)) -> !f64-vec
+  ;; Unrolled 6-row complex LAPACK pivot permutation on ws[24..36) (ws first -> zero-rt __pwf twin!).
+  (def- apply-piv-co6! ((ws !f64-vec) (piv &i32-vec)) -> !f64-vec
     (apiv-co-step piv (apiv-co-step piv (apiv-co-step piv (apiv-co-step piv (apiv-co-step piv ws 0) 1) 2) 3) 4))
-  ;; Pure-register 6x6 real LU solve on ws[base..base+6) for any pivot order (skips pivot pass when ar[48] == 3.0!).
-  (def- rsolve6! ((a &f64-vec) (piv &i32-vec) (ws !f64-vec) (base i64)) -> !f64-vec
+  ;; Pure-register 6x6 real LU solve on ws[base..base+6) for any pivot order (ws first -> zero-rt __pwf twin!).
+  (def- rsolve6! ((ws !f64-vec) (a &f64-vec) (piv &i32-vec) (base i64)) -> !f64-vec
     (if (or (fx< (f64-vec-len a) 49) (fx< (f64-vec-len ws) 36) (fx< (i32-vec-len piv) 6) (f64< (f64-vec-ref a 48) 1.5))
       (rfwd-ws a piv ws -1 6 6 36 base 0.0)
-      (let (((w1 !f64-vec) (if (f64> (f64-vec-ref a 48) 2.5) ws (apply-piv-re6! piv ws base))))
+      (let (((w1 !f64-vec) (if (f64> (f64-vec-ref a 48) 2.5) ws (apply-piv-re6! ws piv base))))
         (cond ((fx= base 18) (rsolve6-id-at! a w1 18))
               ((fx= base 30) (rsolve6-id-at! a w1 30))
               (t (let ((v (f64-vec-ref w1 base))) (rfwd-ws a piv w1 0 1 6 36 base v)))))))
-  ;; Zero-spill 6x6 complex forward substitution on ws[24..36): reads r0,i0 from ws so peak live XMMs <= 13, 1 write check!
-  (def- csolve6-fwd! ((ac &f64-vec) (ws !f64-vec)) -> !f64-vec
+  ;; Zero-spill 6x6 complex forward substitution on ws[24..36) (ws first -> zero-rt __pwf twin!).
+  (def- csolve6-fwd! ((ws !f64-vec) (ac &f64-vec)) -> !f64-vec
     (if (or (fx< (f64-vec-len ac) 115) (fx< (f64-vec-len ws) 36)) ws
       (let ((r1 (f64-vec-ref ws 26)) (i1 (f64-vec-ref ws 27)))
         (cm-sub r1 i1 ac 12 (f64-vec-ref ws 24) (f64-vec-ref ws 25)
@@ -602,8 +602,8 @@
                                   (cm-sub r5 i5 ac 66 r3 i3 (cm-sub r5 i5 ac 68 r4 i4
                                     (put3 (put3 (put3 (f64-vec-set ws 26 r1) 27 i1 28 r2 29 i2)
                                             30 r3 31 i3 32 r4) 33 i4 34 r5 35 i5)))))))))))))))))))))))
-  ;; Zero-spill 6x6 complex back substitution on ws[24..36): reads r_k on demand so peak live XMMs <= 13, exact original order!
-  (def- csolve6-back! ((ac &f64-vec) (ws !f64-vec)) -> !f64-vec
+  ;; Zero-spill 6x6 complex back substitution on ws[24..36) (ws first -> zero-rt __pwf twin!).
+  (def- csolve6-back! ((ws !f64-vec) (ac &f64-vec)) -> !f64-vec
     (if (or (fx< (f64-vec-len ac) 115) (fx< (f64-vec-len ws) 36)) ws
       (let* ((r5 (f64-vec-ref ws 34)) (i5 (f64-vec-ref ws 35))
              (k5r (f64-vec-ref ac 106)) (k5i (f64-vec-ref ac 107))
@@ -631,15 +631,15 @@
                                    (y0r (f64+ (f64* b0r k0r) (f64* b0i k0i))) (y0i (f64- (f64* b0i k0r) (f64* b0r k0i))))
                               (put3 (put3 (put3 (put3 ws 24 y0r 25 y0i 26 y1r) 27 y1i 28 y2r 29 y2i)
                                       30 y3r 31 y3i 32 y4r) 33 y4i 34 y5r 35 y5i))))))))))))))))))))))))
-  ;; Zero-spill 6x6 real + 6x6 complex solve for any pivot order (unrolled pivots, skipped when status == 3.0!).
-  (def- solve6-both! ((ar &f64-vec) (ac &f64-vec) (piv &i32-vec) (ws !f64-vec)) -> !f64-vec
+  ;; Zero-spill 6x6 real + 6x6 complex solve for any pivot order (ws first -> zero-rt __pwf twin!).
+  (def- solve6-both! ((ws !f64-vec) (ar &f64-vec) (ac &f64-vec) (piv &i32-vec)) -> !f64-vec
     (if (or (fx< (f64-vec-len ar) 49) (fx< (f64-vec-len ac) 115) (fx< (f64-vec-len ws) 36) (fx< (i32-vec-len piv) 12)
             (f64< (f64-vec-ref ar 48) 1.5) (f64< (f64-vec-ref ac 114) 1.5))
       (fwd2-outer ar ac piv ws 0 6)
-      (let* (((w0 !f64-vec) (if (f64> (f64-vec-ref ar 48) 2.5) ws (apply-piv-re6! piv ws 18)))
+      (let* (((w0 !f64-vec) (if (f64> (f64-vec-ref ar 48) 2.5) ws (apply-piv-re6! ws piv 18)))
              ((w1 !f64-vec) (rsolve6-id-at! ar w0 18))
-             ((w2 !f64-vec) (if (f64> (f64-vec-ref ac 114) 2.5) w1 (apply-piv-co6! piv w1))))
-        (csolve6-back! ac (csolve6-fwd! ac w2)))))
+             ((w2 !f64-vec) (if (f64> (f64-vec-ref ac 114) 2.5) w1 (apply-piv-co6! w1 piv))))
+        (csolve6-back! (csolve6-fwd! w2 ac) ac))))
   ;; Zero-TLS-spill paired back substitution when all diagonal reciprocals are finite (count-down rem avoids BCE preamble).
   (def- back2-fast ((ar &f64-vec) (ac &f64-vec) (ws !f64-vec) (i i64) (j i64) (n i64)
                     (acc f64) (re f64) (im f64)) -> !f64-vec
@@ -845,12 +845,12 @@
   ;; Checks an algebraic row in state units, delegating to borrowed constraints-off?.
   (def- constraints? ((mass f64-vec) (f f64-vec) (y f64-vec) (j f64-vec) (o s/Controls) (_i i64) (n i64)) -> bool
     (constraints-off? mass f y j (raw (at o 0)) (raw (at o 1)) 0 n))
-  ;; Gustafsson's predictor reduces growth after a rejected step or falling error efficiency.
+  ;; Gustafsson's predictor reduces growth after a rejected step or falling error efficiency (reuses inv = e^-0.25 -> saves 1 divsd!).
   (def- predict ((h f64) (prev-h f64) (err f64) (prev-e f64) (iters i64) (rejected bool)) -> f64
     (let* ((safe (f64/ 8.5 (f64 (fx+ 8 iters)))) (e (maxf err 1.0e-16))
            (inv (f64/ 1.0 (f64sqrt (f64sqrt e))))
            (p (if (and (f64> prev-h 0.0) (f64> prev-e 0.0))
-                (minf 1.0 (f64* (f64/ h prev-h) (f64sqrt (f64sqrt (f64/ prev-e e))))) 1.0)))
+                (minf 1.0 (f64* (f64/ h prev-h) (f64* (f64sqrt (f64sqrt prev-e)) inv))) 1.0)))
       (maxf 0.2 (minf (if rejected 1.0 8.0) (f64* safe (f64* p inv))))))
   ;; Final publication uses the checked endpoint constructor and preserves the observer payload.
   (def- (finish a) ((time f64) (y f64-vec) (ct &i32-vec) (acc a)) -> (r/Result (pair s/StiffRun a) str)
@@ -1023,14 +1023,14 @@
     (cond
       ((fx= n 2) (solve2-both! ar ac piv ws))
       ((fx= n 3) (solve3-both! ar ac piv ws))
-      ((fx= n 6) (solve6-both! ar ac piv ws))
+      ((fx= n 6) (solve6-both! ws ar ac piv))
       (t (fwd2-outer ar ac piv ws 0 n))))
   ;; Dispatches real LU solve over ws[base..base+n) using loop-free kernels for n in {2, 3, 6}.
   (def- rsolve-n! ((ar &f64-vec) (piv &i32-vec) (ws !f64-vec) (n i64) (nn i64) (base i64)) -> !f64-vec
     (cond
       ((fx= n 2) (rsolve2! ar piv ws base))
       ((fx= n 3) (rsolve3! ar piv ws base))
-      ((fx= n 6) (rsolve6! ar piv ws base))
+      ((fx= n 6) (rsolve6! ws ar piv base))
       (t (rfwd-ws ar piv ws -1 n n nn base 0.0))))
   ;; Cold fallback resolver for -2.0 (rescaled RMS norm) / -3.0 (extreme scale sc >= 1e300) sentinels from upd-*-!.
   (def- upd-fix-sentinel! ((ws !f64-vec) (y &f64-vec) (n i64) (k1 bool) (rtol f64) (atol f64) (sqn f64)) -> !f64-vec
@@ -1164,16 +1164,16 @@
                    (,ec-name (elim-co-row! (put2 a p mr1 (fx+ p 1) mi1) (fx+ p 2) pv j0 mr1 mi1) (fx+ i 1) (fx+ p ,n2) pv j0 ir ii))))))
          (def- ,re-name ((a !f64-vec) (k i64) (fl i64)) -> !f64-vec
            (if (fx= k ,n)
-             (f64-vec-set a ,(+ nn n2) (if (finite-prefix? a ,nn) (if (fx= fl 3) 3.0 2.0) 0.0))
+             (f64-vec-set a ,(+ nn n2) (if (or (fin? (f64-vec-sum a)) (finite-prefix? a ,nn)) (if (fx= fl 3) 3.0 2.0) 0.0))
              (let* ((q (fx+ (fx* k ,n) k)) (p (pivot-re-z a k (fx- ,n k) q ,n)) (br (f64-vec-ref a (fx+ (fx* p ,n) k))) (abr (absf br)))
                (if (not (and (f64> abr 1.0e-300) (f64< abr 1.0e300))) (lu-re-cold! a k ,n ,nn)
                  (let* (((a1 !f64-vec) (if (fx= k p) a (s/lu-swap-rows a (fx* k ,n) (fx* p ,n) ,(- n 1))))
                         (invb (f64/ 1.0 br)) ((a2 !f64-vec) (put2 a1 (fx+ ,nn k) invb (fx+ ,(+ nn n) k) (f64 p)))
-                        (k1 (fx+ k 1)) (cnt (fx- ,n k1)) (fl1 (if (fx= k p) fl 1)))
-                   (if (fx= cnt 0) (,re-name a2 k1 fl1) (,re-name (,er-name a2 k1 (fx+ q ,n) (fx+ q 1) (fx- cnt 1) invb) k1 fl1)))))))
+                        (k1 (fx+ k 1)) (j0 (fx- ,(- n 1) k1)) (fl1 (if (fx= k p) fl 1)))
+                   (if (fx< j0 0) (,re-name a2 k1 fl1) (,re-name (,er-name a2 k1 (fx+ q ,n) (fx+ q 1) j0 invb) k1 fl1)))))))
          (def- ,co-name ((a !f64-vec) (k i64) (fl i64)) -> !f64-vec
            (if (fx= k ,n)
-             (f64-vec-set a ,(+ nn2 (* 7 n)) (if (finite-prefix? a ,nn2) (if (fx= fl 3) 3.0 2.0) 0.0))
+             (f64-vec-set a ,(+ nn2 (* 7 n)) (if (or (fin? (f64-vec-sum a)) (finite-prefix? a ,nn2)) (if (fx= fl 3) 3.0 2.0) 0.0))
              (let* ((q (fxshl (fx+ (fx* k ,n) k) 1)) (p (pivot-co-z a k (fx- ,n k) q ,n2))
                     (pq (fxshl (fx+ (fx* p ,n) k) 1)) (br (f64-vec-ref a pq)) (bi (f64-vec-ref a (fx+ pq 1)))
                     (s (maxf (absf br) (absf bi))))
@@ -1182,13 +1182,13 @@
                         ((a1 !f64-vec) (if (fx= k p) a (s/lu-swap-rows a (fx* k ,n2) (fx* p ,n2) ,(- n2 1))))
                         (ci (fx+ ,(+ nn2 (* 4 n)) (fxshl k 1)))
                         ((a2 !f64-vec) (put3 a1 ci ir (fx+ ci 1) ii (fx+ ,(+ nn2 (* 6 n)) k) (f64 p)))
-                        (k1 (fx+ k 1)) (cnt (fx- ,n k1)) (fl1 (if (fx= k p) fl 1)))
-                   (if (fx= cnt 0) (,co-name a2 k1 fl1) (,co-name (,ec-name a2 k1 (fx+ q ,n2) (fx+ q 2) (fxshl (fx- cnt 1) 1) ir ii) k1 fl1))))))))))
+                        (k1 (fx+ k 1)) (j0 (fx- ,(- n 1) k1)) (fl1 (if (fx= k p) fl 1)))
+                   (if (fx< j0 0) (,co-name a2 k1 fl1) (,co-name (,ec-name a2 k1 (fx+ q ,n2) (fx+ q 2) (fxshl j0 1) ir ii) k1 fl1))))))))))
   (def-lu-z-n elim-re-3! elim-co-3! lu-re-3! lu-co-3! 3)
   (def-lu-z-n elim-re-6! elim-co-6! lu-re-6! lu-co-6! 6)
-  ;; Hardcoded n=6 12-inst-BCE matrix builders for gamma M - h J and (alpha + i beta) M - h J (akzo50 fast path!).
+  ;; 8-wide AVX-512 count-up builder for off-diagonal -h * J[0..36) of 6x6 real Newton matrix (5 %zmm ops vs 36 scalar!).
   (def- mat6-re-neg! ((j &f64-vec) (h f64) (v !f64-vec) (k i64)) -> !f64-vec
-    (if (fx< k 0) v (mat6-re-neg! j h (f64-vec-set v k (f64- 0.0 (f64* h (f64-vec-ref j k)))) (fx- k 1))))
+    (if (fx>= k 36) v (mat6-re-neg! j h (f64-vec-set v k (f64- 0.0 (f64* h (f64-vec-ref j k)))) (fx+ k 1))))
   ;; Builds hardcoded 6x6 real Newton matrix with diagonal mass M - h*gamma*J.
   (def- mat6-re-dg! ((j &f64-vec) (m f64-vec) (h f64) (v !f64-vec) (i i64) (id bool)) -> !f64-vec
     (if (fx< i 0) v
@@ -1196,7 +1196,8 @@
         (mat6-re-dg! j m h (f64-vec-set v d (f64- (f64* (gamma) (if id 1.0 (f64-vec-ref m i))) (f64* h (f64-vec-ref j d)))) (fx- i 1) id))))
   ;; Negates hardcoded 6x6 complex Jacobian entries into workspace.
   (def- mat6-co-neg! ((j &f64-vec) (h f64) (v !f64-vec) (k i64)) -> !f64-vec
-    (if (fx< k 0) v (let ((q (fx+ k k))) (mat6-co-neg! j h (put2 v q (f64- 0.0 (f64* h (f64-vec-ref j k))) (fx+ q 1) -0.0) (fx- k 1)))))
+    (if (fx< k 0) v
+      (let ((q (fx+ k k))) (mat6-co-neg! j h (put2 v q (f64- 0.0 (f64* h (f64-vec-ref j k))) (fx+ q 1) -0.0) (fx- k 1)))))
   ;; Builds hardcoded 6x6 complex Newton matrix with diagonal mass.
   (def- mat6-co-dg! ((j &f64-vec) (m f64-vec) (h f64) (v !f64-vec) (i i64) (id bool)) -> !f64-vec
     (if (fx< i 0) v
@@ -1209,7 +1210,7 @@
       ((3) (lu-re-3! (matrix-re-into j mass z 3 9 ar) 0 3))
       ((6) (let ((sz (f64-vec-len mass)))
              (if (fx> sz 6) (lu-re-6! (mat-re-dense j mass z ar 35) 0 3)
-               (lu-re-6! (mat6-re-dg! j mass z (mat6-re-neg! j z ar 35) 5 (fx= sz 0)) 0 3))))
+               (lu-re-6! (mat6-re-dg! j mass z (mat6-re-neg! j z ar 0) 5 (fx= sz 0)) 0 3))))
       (t (lu-re (matrix-re-into j mass z n nn ar) 0 n nn t))))
   ;; Public complex LU factorization into reusable ac.
   (def radau-z-factor-co! ((j &f64-vec) (mass f64-vec) (z f64) (n i64) (nn i64) (ac !f64-vec)) -> !f64-vec
@@ -1226,19 +1227,28 @@
   ;; Factors complex Radau Newton matrix reading scalar step scale from ws[10n+3..10n+8].
   (def radau-z-fac-co-z! ((j &f64-vec) (mass f64-vec) (ws &f64-vec) (n i64) (nn i64) (ac !f64-vec)) -> !f64-vec
     (radau-z-factor-co! j mass (f64-vec-ref ws (fx+ (fx* 10 n) 8)) n nn ac))
-  ;; Loop-free pivot unpacker from ar/ac into piv[0..2n) (unrolled for n in {2, 3, 6}, zero BCE preamble!).
-  (def radau-z-unpack-piv! ((ar &f64-vec) (ac &f64-vec) (piv !i32-vec) (n i64) (nn i64)) -> !i32-vec
+  ;; PWF-twin pivot unpacker (piv first -> zero rt_w1d_vec_writable!), always writing both real & complex pivots (including identity).
+  (def- unpack-piv-pwf! ((piv !i32-vec) (ar &f64-vec) (ac &f64-vec) (n i64) (nn i64)) -> !i32-vec
     (cond
-      ((and (fx= n 2) (fx>= (f64-vec-len ar) 8) (fx>= (f64-vec-len ac) 22) (fx>= (i32-vec-len piv) 4))
-       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set piv 0 (f64->int (f64-vec-ref ar 6))) 1 (f64->int (f64-vec-ref ar 7)))
-                      2 (f64->int (f64-vec-ref ac 20))) 3 (f64->int (f64-vec-ref ac 21))))
-      ((and (fx= n 3) (fx>= (f64-vec-len ar) 15) (fx>= (f64-vec-len ac) 39) (fx>= (i32-vec-len piv) 6))
-       (let (((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set piv 0 (f64->int (f64-vec-ref ar 12))) 1 (f64->int (f64-vec-ref ar 13))) 2 (f64->int (f64-vec-ref ar 14)))))
-         (i32-vec-set (i32-vec-set (i32-vec-set p1 3 (f64->int (f64-vec-ref ac 36))) 4 (f64->int (f64-vec-ref ac 37))) 5 (f64->int (f64-vec-ref ac 38)))))
-      ((and (fx= n 6) (fx>= (f64-vec-len ar) 48) (fx>= (f64-vec-len ac) 114) (fx>= (i32-vec-len piv) 12))
-       (let (((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set piv 0 (f64->int (f64-vec-ref ar 42))) 1 (f64->int (f64-vec-ref ar 43))) 2 (f64->int (f64-vec-ref ar 44))) 3 (f64->int (f64-vec-ref ar 45))) 4 (f64->int (f64-vec-ref ar 46))) 5 (f64->int (f64-vec-ref ar 47)))))
-         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p1 6 (f64->int (f64-vec-ref ac 108))) 7 (f64->int (f64-vec-ref ac 109))) 8 (f64->int (f64-vec-ref ac 110))) 9 (f64->int (f64-vec-ref ac 111))) 10 (f64->int (f64-vec-ref ac 112))) 11 (f64->int (f64-vec-ref ac 113)))))
+      ((and (fx= n 2) (fx>= (f64-vec-len ar) 9) (fx>= (f64-vec-len ac) 23) (fx>= (i32-vec-len piv) 4))
+       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set piv
+         0 (f64->int (f64-vec-ref ar 6))) 1 (f64->int (f64-vec-ref ar 7)))
+         2 (f64->int (f64-vec-ref ac 20))) 3 (f64->int (f64-vec-ref ac 21))))
+      ((and (fx= n 3) (fx>= (f64-vec-len ar) 16) (fx>= (f64-vec-len ac) 40) (fx>= (i32-vec-len piv) 6))
+       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set piv
+         0 (f64->int (f64-vec-ref ar 12))) 1 (f64->int (f64-vec-ref ar 13))) 2 (f64->int (f64-vec-ref ar 14)))
+         3 (f64->int (f64-vec-ref ac 36))) 4 (f64->int (f64-vec-ref ac 37))) 5 (f64->int (f64-vec-ref ac 38))))
+      ((and (fx= n 6) (fx>= (f64-vec-len ar) 49) (fx>= (f64-vec-len ac) 115) (fx>= (i32-vec-len piv) 12))
+       (let (((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set piv
+                              0 (f64->int (f64-vec-ref ar 42))) 1 (f64->int (f64-vec-ref ar 43))) 2 (f64->int (f64-vec-ref ar 44)))
+                              3 (f64->int (f64-vec-ref ar 45))) 4 (f64->int (f64-vec-ref ar 46))) 5 (f64->int (f64-vec-ref ar 47)))))
+         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p1
+           6 (f64->int (f64-vec-ref ac 108))) 7 (f64->int (f64-vec-ref ac 109))) 8 (f64->int (f64-vec-ref ac 110)))
+           9 (f64->int (f64-vec-ref ac 111))) 10 (f64->int (f64-vec-ref ac 112))) 11 (f64->int (f64-vec-ref ac 113)))))
       (t (s/lu-unpack-piv ac (fx+ (fxshl nn 1) (fx* 6 n)) (s/lu-unpack-piv ar (fx+ nn n) piv 0 0 n) n 0 n))))
+  ;; Public pivot unpacker from ar/ac into piv[0..2n).
+  (def radau-z-unpack-piv! ((ar &f64-vec) (ac &f64-vec) (piv !i32-vec) (n i64) (nn i64)) -> !i32-vec
+    (unpack-piv-pwf! piv ar ac n nn))
   ;; Borrowed-f0 prep-error-ws.
   (def- prep-err-ref ((f0 &f64-vec) (mass f64-vec) (h f64) (ws !f64-vec) (i i64) (n i64)
                       (n3 i64) (n4 i64) (n5 i64) (mode i64)) -> !f64-vec
@@ -1451,17 +1461,15 @@
                  (f64+ (f64+ (f64+ ok (f64- x1 x1)) (f64- x2 x2)) (f64- x3 x3))))))
          (def- ,s-rk1 ((ws !f64-vec) (f0 &f64-vec) (i i64) (h f64)) -> !f64-vec
            (if (fx< i 0) ws
-             (let* ((x (f64-vec-ref f0 i)) (q (fx+ ,n4 (fx+ i i)))
-                    (r0 (f64* h (mix 4.178718591551904 x 0.32768282076106237 x 0.5233764454994495 x)))
-                    (re (f64* h (mix -4.178718591551904 x -0.32768282076106237 x 0.47662355450055044 x)))
-                    (im (f64* h (mix 0.5028726349457868 x -2.571926949855605 x 0.5960392048282249 x))))
-               (,s-rk1 (put3 ws (fx+ ,n3 i) r0 q re (fx+ q 1) im) f0 (fx- i 1) h))))
+             (let* ((hx (f64* h (f64-vec-ref f0 i))) (q (fx+ ,n4 (fx+ i i))))
+               (,s-rk1 (put3 ws (fx+ ,n3 i) (f64* 5.029777857812416 hx) q (f64* -4.029777857812416 hx) (fx+ q 1) (f64* -1.4730151100815938 hx)) f0 (fx- i 1) h))))
          (def- ,s-rid ((ws !f64-vec) (i i64) (h f64) (ok f64)) -> !f64-vec
            (if (fx< i 0) (f64-vec-set ws ,(+ n6 2) (if (f64= ok 0.0) 0.0 -1.0))
              (let* ((x (f64-vec-ref ws (fx+ ,f1o i))) (yv (f64-vec-ref ws (fx+ ,(+ f1o n) i))) (z (f64-vec-ref ws (fx+ ,(+ f1o n2) i)))
                     (j (fx+ ,n (fx+ i i))) (q (fx+ ,n4 (fx+ i i)))
-                    (u (mix 4.178718591551904 x 0.32768282076106237 yv 0.5233764454994495 z))
-                    (hr (f64* h (mix -4.178718591551904 x -0.32768282076106237 yv 0.47662355450055044 z)))
+                    (ab (f64+ (f64* 4.178718591551904 x) (f64* 0.32768282076106237 yv)))
+                    (u (f64+ ab (f64* 0.5233764454994495 z)))
+                    (hr (f64* h (f64- (f64* 0.47662355450055044 z) ab)))
                     (hi (f64* h (mix 0.5028726349457868 x -2.571926949855605 yv 0.5960392048282249 z)))
                     (m1 (f64-vec-ref ws i)) (a (f64-vec-ref ws j)) (b (f64-vec-ref ws (fx+ j 1))))
                (,s-rid (put3 ws (fx+ ,n3 i) (f64- (f64* h u) (f64* (gamma) m1))
@@ -1471,8 +1479,9 @@
            (if (fx< i 0) (f64-vec-set ws ,(+ n6 2) (if (f64= ok 0.0) 0.0 -1.0))
              (let* ((x (f64-vec-ref ws (fx+ ,f1o i))) (yv (f64-vec-ref ws (fx+ ,(+ f1o n) i))) (z (f64-vec-ref ws (fx+ ,(+ f1o n2) i)))
                     (j (fx+ ,n (fx+ i i))) (q (fx+ ,n4 (fx+ i i)))
-                    (u (mix 4.178718591551904 x 0.32768282076106237 yv 0.5233764454994495 z))
-                    (hr (f64* h (mix -4.178718591551904 x -0.32768282076106237 yv 0.47662355450055044 z)))
+                    (ab (f64+ (f64* 4.178718591551904 x) (f64* 0.32768282076106237 yv)))
+                    (u (f64+ ab (f64* 0.5233764454994495 z)))
+                    (hr (f64* h (f64- (f64* 0.47662355450055044 z) ab)))
                     (hi (f64* h (mix 0.5028726349457868 x -2.571926949855605 yv 0.5960392048282249 z)))
                     (mi (f64-vec-ref mass i)) (m1 (f64* mi (f64-vec-ref ws i))) (a (f64* mi (f64-vec-ref ws j))) (b (f64* mi (f64-vec-ref ws (fx+ j 1)))))
                (,s-rdg (put3 ws (fx+ ,n3 i) (f64- (f64* h u) (f64* (gamma) m1))
@@ -1509,16 +1518,12 @@
          (def- ,s-pid ((ws !f64-vec) (f0 &f64-vec) (i i64) (h f64)) -> !f64-vec
            (if (fx< i 0) ws
              (let* ((j (fx+ ,n (fx+ i i))) (p (f64-vec-ref ws i)) (q (f64-vec-ref ws j)) (r (f64-vec-ref ws (fx+ j 1)))
-                    (z1 (mix 0.09443876248897524 p -0.1412552950209542 q 0.03002919410514742 r))
-                    (z2 (mix 0.2502131229653333 p 0.20412935229379994 q -0.3829421127572619 r))
-                    (ez (mix -10.048809399827414 z1 1.382142733160748 z2 -0.3333333333333333 (f64+ p q))))
+                    (ez (mix -0.9365002078926241 p 1.3682501039463117 q -0.8310383063617207 r)))
                (,s-pid (put2 ws (fx+ ,n4 i) ez (fx+ ,n5 i) (f64+ (f64* h (f64-vec-ref f0 i)) ez)) f0 (fx- i 1) h))))
          (def- ,s-pdg ((ws !f64-vec) (f0 &f64-vec) (mass f64-vec) (i i64) (h f64)) -> !f64-vec
            (if (fx< i 0) ws
              (let* ((j (fx+ ,n (fx+ i i))) (p (f64-vec-ref ws i)) (q (f64-vec-ref ws j)) (r (f64-vec-ref ws (fx+ j 1)))
-                    (z1 (mix 0.09443876248897524 p -0.1412552950209542 q 0.03002919410514742 r))
-                    (z2 (mix 0.2502131229653333 p 0.20412935229379994 q -0.3829421127572619 r))
-                    (mz (f64* (f64-vec-ref mass i) (mix -10.048809399827414 z1 1.382142733160748 z2 -0.3333333333333333 (f64+ p q)))))
+                    (mz (f64* (f64-vec-ref mass i) (mix -0.9365002078926241 p 1.3682501039463117 q -0.8310383063617207 r))))
                (,s-pdg (put2 ws (fx+ ,n4 i) mz (fx+ ,n5 i) (f64+ (f64* h (f64-vec-ref f0 i)) mz)) f0 mass (fx- i 1) h))))
          (def- ,s-sq ((ws !f64-vec) (y &f64-vec) (yn &f64-vec) (cf &f64-vec) (i i64) (ss f64) (ok f64)) -> !f64-vec
            (if (fx< i 0)
@@ -1527,13 +1532,13 @@
              (let* ((ev (f64-vec-ref ws (fx+ ,n5 i)))
                     (q (f64/ ev (f64+ (f64-vec-ref cf 3) (f64* (maxf (absf (f64-vec-ref y i)) (absf (f64-vec-ref yn i))) (f64-vec-ref cf 2))))))
                (,s-sq ws y yn cf (fx- i 1) (f64+ ss (f64* q q)) (f64+ ok (f64- ev ev))))))
-         (def- ,s-fd ((ws &f64-vec) (f0 &f64-vec) (d0 f64) (cl i64) (i i64) (j !f64-vec)) -> !f64-vec
+         (def- ,s-fd ((ws &f64-vec) (f0 &f64-vec) (invd f64) (cl i64) (i i64) (j !f64-vec)) -> !f64-vec
            (if (fx< i 0) (f64-vec-set j ,nn (if (fx= (fxand cl 1) 0) 0.0 1.0))
              (let ((bv (f64-vec-ref ws (fx+ ,f1o i))) (av (f64-vec-ref f0 i)))
                (if (not (fin? bv)) (f64-vec-set j ,nn -1.0)
                  (let* ((df (f64- bv av)) (col (fxshr cl 1))
                         (l1 (and (not (fx= (fxand cl 1) 0)) (f64-le (absf df) (f64* 8.881784197001252e-16 (maxf (absf av) (absf bv)))))))
-                   (,s-fd ws f0 d0 (if l1 cl (fxshl col 1)) (fx- i 1) (f64-vec-set j (fx+ (fx* i ,n) col) (f64/ df d0)))))))))))
+                   (,s-fd ws f0 invd (if l1 cl (fxshl col 1)) (fx- i 1) (f64-vec-set j (fx+ (fx* i ,n) col) (f64* df invd)))))))))))
   (def-z-n-ops 2 yn-2! stage-2! rk1-2! rid-2! rdg-2! uk1-2! ukn-2! pid-2! pdg-2! sq-2! fd-2!)
   (def-z-n-ops 3 yn-3! stage-3! rk1-3! rid-3! rdg-3! uk1-3! ukn-3! pid-3! pdg-3! sq-3! fd-3!)
   (def-z-n-ops 6 yn-6! stage-6! rk1-6! rid-6! rdg-6! uk1-6! ukn-6! pid-6! pdg-6! sq-6! fd-6!)
@@ -1645,7 +1650,7 @@
                     y 2 t rt at sq))
                  (t (radau-z-k1-auto! y f0 ar ac piv w1 2 z rt at sq)))))
         ((and (fx= n 6) (f64> at 1.0e-300) (f64< at 1.0e300))
-         (let (((w1 !f64-vec) (uk1-6! (solve6-both! ar ac piv (rk1-6! ws f0 5 z)) y 5 rt at sq 0.0 0.0 0.0 0.0)))
+         (let (((w1 !f64-vec) (uk1-6! (solve6-both! (rk1-6! ws f0 5 z) ar ac piv) y 5 rt at sq 0.0 0.0 0.0 0.0)))
            (if (f64-ge (f64-vec-ref w1 36) -1.5) w1 (upd-fix-sentinel! w1 y 6 t rt at sq))))
         ((and (fx= n 3) (f64> at 1.0e-300) (f64< at 1.0e300))
          (let (((w1 !f64-vec) (uk1-3! (solve3-both! ar ac piv (rk1-3! ws f0 2 z)) y 2 rt at sq 0.0 0.0 0.0 0.0)))
@@ -1666,7 +1671,7 @@
         ((and (fx= n 6) (fx<= msz 6) (f64> at 1.0e-300) (f64< at 1.0e300) (not (f64< (f64-vec-ref ws 57) 0.0)))
          (let (((r !f64-vec) (if (fx= msz 0) (rid-6! ws 5 z 0.0) (rdg-6! ws m 5 z 0.0))))
            (if (f64< (f64-vec-ref r 38) 0.0) r
-             (let (((w1 !f64-vec) (ukn-6! (solve6-both! ar ac piv r) 5 sq 0.0 0.0 0.0 0.0)))
+             (let (((w1 !f64-vec) (ukn-6! (solve6-both! r ar ac piv) 5 sq 0.0 0.0 0.0 0.0)))
                (if (f64-ge (f64-vec-ref w1 36) -1.5) w1 (upd-fix-sentinel! w1 y 6 nil rt at sq))))))
         ((and (fx= n 3) (fx<= msz 3) (f64> at 1.0e-300) (f64< at 1.0e300) (not (f64< (f64-vec-ref ws 30) 0.0)))
          (let (((r !f64-vec) (if (fx= msz 0) (rid-3! ws 2 z 0.0) (rdg-3! ws m 2 z 0.0))))
@@ -1682,7 +1687,7 @@
                (case n
                  ((2) (sq-2! (rsolve2! ar piv (if (fx= msz 0) (pid-2! ws f0 1 z) (pdg-2! ws f0 m 1 z)) 10) y yn cf 1 0.0 0.0))
                  ((3) (sq-3! (rsolve3! ar piv (if (fx= msz 0) (pid-3! ws f0 2 z) (pdg-3! ws f0 m 2 z)) 15) y yn cf 2 0.0 0.0))
-                 (t (sq-6! (rsolve6! ar piv (if (fx= msz 0) (pid-6! ws f0 5 z) (pdg-6! ws f0 m 5 z)) 30) y yn cf 5 0.0 0.0)))))
+                 (t (sq-6! (rsolve6! (if (fx= msz 0) (pid-6! ws f0 5 z) (pdg-6! ws f0 m 5 z)) ar piv 30) y yn cf 5 0.0 0.0)))))
           (if (f64-ge (f64-vec-ref w1 (fx* 6 n)) -1.5) w1 (est1-cold-norm! w1 y yn n (f64-vec-ref cf 2) (f64-vec-ref cf 3))))
         (est-step1! m ar piv y f0 yn z (f64-vec-ref cf 2) (f64-vec-ref cf 3) n nn (f64-vec-ref cf 1) ws))))
   ;; Evaluates second Radau error estimate from flat workspace scalars.
@@ -1716,13 +1721,16 @@
           (let ((df (f64- b a)))
             (fd-col-step-cd! ws foff f0 d0 col (fx- i 1) n nn (f64-vec-set j (fx+ (fx* i n) col) (f64/ df d0))
               (and lost (f64-le (absf df) (f64* 8.881784197001252e-16 (maxf (absf a) (absf b)))))))))))
-  ;; Public fused FD column scatter + finiteness + loss check into j[0..nn] (hardcoded-n 12-inst BCE for n in {2, 3, 6}!).
+  ;; Public fused FD column scatter + finiteness + loss check into j[0..nn] (1 single 1/d0 reciprocal instead of n divsd!).
   (def radau-z-fd-col-step! ((ws &f64-vec) (foff i64) (f0 &f64-vec) (d0 f64) (col i64) (n i64) (nn i64) (j !f64-vec)) -> !f64-vec
-    (let ((cl (fx+ (fxshl col 1) 1)))
-      (cond ((and (fx= n 2) (fx= foff 15)) (fd-2! ws f0 d0 cl 1 j))
-            ((and (fx= n 3) (fx= foff 21)) (fd-3! ws f0 d0 cl 2 j))
-            ((and (fx= n 6) (fx= foff 39)) (fd-6! ws f0 d0 cl 5 j))
-            (t (fd-col-step-cd! ws foff f0 d0 col (fx- n 1) n nn j t)))))
+    (let ((cl (fx+ (fxshl col 1) 1)) (ad (absf d0)))
+      (if (and (f64> ad 1.0e-300) (f64< ad 1.0e300))
+        (let ((invd (f64/ 1.0 d0)))
+          (cond ((and (fx= n 2) (fx= foff 15)) (fd-2! ws f0 invd cl 1 j))
+                ((and (fx= n 3) (fx= foff 21)) (fd-3! ws f0 invd cl 2 j))
+                ((and (fx= n 6) (fx= foff 39)) (fd-6! ws f0 invd cl 5 j))
+                (t (fd-col-step-cd! ws foff f0 d0 col (fx- n 1) n nn j t))))
+        (fd-col-step-cd! ws foff f0 d0 col (fx- n 1) n nn j t))))
   ;; Computes next step size h1 on step accept (accept=t) or reject (accept=nil).
   (def radau-z-step-next ((o s/Controls) (ah f64) (prev-h f64) (err f64) (prev-e f64)
                           (iters i64) (rejected bool) (accept bool)) -> f64
