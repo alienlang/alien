@@ -10,7 +10,6 @@
   (import ml.tensor :as ten)
   (import ml.shape_fast :as shf)
   (import ml.ops_cpu_fuse :as ocf)
-  (import ml.tensor_pr1_kernels :as p1k)
   (export t-neg t-abs t-exp t-log t-sqrt t-rsqrt t-tanh t-sigmoid
           t-relu t-silu t-gelu t-sin t-cos t-cast
           t-add t-sub t-mul t-div t-pow t-max t-min
@@ -1649,8 +1648,10 @@
                      (spec (ocf/conv1d-fuse-spec x w b-opt bsz cin lin cout ks stride padding groups)))
                 (if (and (not (null spec)) (ocf/rt-cpu-args-p x w b-opt))
                   (apply-cpu-fuse-spec
-                    (ten/make-op-tensor 'conv1d-f32 'f32 (list bsz cout lout) (if (null b-opt) (list x w) (list x w b-opt))
-                                        (list bsz cin lin cout ks stride padding groups (cons nil expand-conv-with)))
+                    (ten/make-op-tensor
+                      'conv1d-f32 'f32 (list bsz cout lout)
+                      (if (null b-opt) (list x w) (list x w b-opt))
+                      (list bsz cin lin cout ks stride padding groups))
                     spec)
                   (apply-cpu-fuse-spec (conv1d-prim x w b-opt bsz cin cout ks lout stride padding groups dt) spec))))))))))
   ;; Accumulates dense stride-1 2D convolution taps (kh, kw) over channels-last xp [B, Hp, Wp, Cin].
@@ -1714,8 +1715,10 @@
                      (spec (ocf/conv2d-fuse-spec x w b-opt bsz cin hin win cout khs kws stride-h stride-w pad-h pad-w)))
                 (if (and (not (null spec)) (ocf/rt-cpu-args-p x w b-opt))
                   (apply-cpu-fuse-spec
-                    (ten/make-op-tensor 'conv2d-f32 'f32 (list bsz cout hout wout) (if (null b-opt) (list x w) (list x w b-opt))
-                                        (list bsz cin hin win cout khs kws stride-h stride-w pad-h pad-w (cons nil expand-conv-with)))
+                    (ten/make-op-tensor
+                      'conv2d-f32 'f32 (list bsz cout hout wout)
+                      (if (null b-opt) (list x w) (list x w b-opt))
+                      (list bsz cin hin win cout khs kws stride-h stride-w pad-h pad-w))
                     spec)
                   (apply-cpu-fuse-spec
                     (conv2d-prim x w b-opt bsz cin hin win cout khs kws hout wout stride-h stride-w pad-h pad-w dt)
@@ -1801,17 +1804,17 @@
              ((or (fx<= hout 0) (fx<= wout 0)) (error "t-conv-transpose2d: output spatial dimensions must be positive"))
              (t
               (apply-cpu-fuse-spec
-                (ten/make-op-tensor 'conv-transpose2d dt (list bsz cout hout wout)
-                                    (if (null b-opt) (list x w) (list x w b-opt))
-                                    (list bsz cin hin win cout khs kws pad-h pad-w
-                                          (cons p1k/eval-conv-transpose2d-node expand-conv-with)))
+                (ten/make-op-tensor
+                  'conv-transpose2d dt (list bsz cout hout wout)
+                  (if (null b-opt) (list x w) (list x w b-opt))
+                  (list bsz cin hin win cout khs kws pad-h pad-w))
                 (if (eq dt 'f32) (ocf/conv-transpose2d-fuse-spec x w b-opt bsz cin hin win cout khs kws pad-h pad-w) nil)))))))))
   ;; Inverse STFT over f64 spectrum tensors re, im [n_frames, n_fft/2+1] and window [win_size] (fused CPU_ISTFT_F64).
   (def t-istft ((re ten/Tensor) (im ten/Tensor) (win ten/Tensor)
                 (n-fft i64) (hop i64) (center bool) (out-len i64)) -> ten/Tensor
     (let* ((pr (ocf/istft-f64-prep re im win n-fft hop center out-len))
            (base (ten/make-op-tensor 'istft-f64 'f64 (list (car pr)) (list re im win)
-                                     (list n-fft hop center (car pr) (cons p1k/eval-istft-f64-node nil)))))
+                                     (list n-fft hop center (car pr)))))
       (apply-cpu-fuse-spec base (cdr pr))))
   ;; CR1-W2 end
   )

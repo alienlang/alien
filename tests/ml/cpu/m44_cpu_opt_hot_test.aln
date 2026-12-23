@@ -48,9 +48,9 @@
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
                    "ml.ensemble_recsys/blend-add-model")
              nil)
-        (vec "lib/ml/tensor_pr1_kernels.aln"
-             (list "ml.tensor_pr1_kernels/ct2d-kw-loop" "ml.tensor_pr1_kernels/istft-pad-raw-win"
-                   "ml.tensor_pr1_kernels/istft-unpack-frame")
+        (vec "lib/ml/tensor_kernels.aln"
+             (list "ml.tensor_kernels/ct2d-kw-loop" "ml.tensor_kernels/istft-pad-raw-win"
+                   "ml.tensor_kernels/istft-unpack-frame")
              nil)
         (vec "lib/ml/runtime.aln" (list "ml.runtime/unpack-bf16-to-f32-loop") nil)
         (vec "lib/ml/sampling.aln" (list "ml.sampling/scan-vocab" "ml.sampling/scatter-probs") nil)
