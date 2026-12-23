@@ -7,6 +7,7 @@
 ;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p7_wasm_loadx_memlim_test.aln
 
 ;; Trim trailing CR/LF characters from stdout.
+(import sh :as sh)
 (import testkit :as tk)
 (import runner_fixtures :only (trim-trailing-crlf llvm-bin-or-home))
 
@@ -532,6 +533,200 @@
        "\n      (= (i2 i64) (l.add i (i 1))) (= (a2 i64) (l.add acc z84)) (jump (hdr i2 a2)))\n"
        "    (block done () (ret acc)))\n"))
 
+;; Unboxed-IV SIMD fixtures: `v128` copies addressed by a byte-offset secondary IV `q` or by
+;; `(l.shl i (i 3))` of the counted IV (both Mode 2), plus negatives with a moving store base
+;; or a shift of a different IV (those accesses must stay checked).
+(def- p7w-air-pos-aux-v () -> str
+  (cat "  (func m2_aux_vcopy ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (q i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp q))\n"
+       "      (v.store (type (v i64 2)) dp q v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"
+       "  (func neg_aux_vbase ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0) (i 0) dp)))\n"
+       "    (block hdr ((i i64) (q i64) (bp ptr)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp q))\n"
+       "      (v.store (type (v i64 2)) bp q v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16)))\n"
+       "      (= (b1 ptr) (l.ptr.add bp (i 16))) (jump (hdr i1 q1 b1)))\n"
+       "    (block done () (ret q)))\n"
+       "  (func m2_x8_vcopy ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0))))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl i (i 3))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (jump (hdr i1)))\n"
+       "    (block done () (ret i)))\n"
+       "  (func neg_x8_other ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (j i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl j (i 3))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (j1 i64) (l.add j (i 4))) (jump (hdr i1 j1)))\n"
+       "    (block done () (ret j)))\n"))
+
+;; Signature, entry and header blocks of a `v128` copy whose secondary IV `q` starts at `q0`.
+(def- p7w-air-q0-head ((fn str)) -> str
+  (cat "  (func " fn " ((dst i64) (src i64) (q0 i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (q0 i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0) q0)))\n"
+       "    (block hdr ((i i64) (q i64)) (= (c b1) (l.lt i n)) (br c body done))\n"))
+
+;; Mode-2 `v128` guard-edge fixtures: copies at a constant +16 byte offset from
+;; `(l.shl i (i 3))` or from a secondary IV `q` seeded with `q0`, and a copy addressed by
+;; `(l.sar q (i 3))` of a secondary IV stepping by 128.
+(def- p7w-air-pos-aux-v2 () -> str
+  (cat "  (func m2_x8_voff ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0))))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl i (i 3))) (= (o2 i64) (l.add o (i 16)))\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp o2))\n"
+       "      (v.store (type (v i64 2)) dp o2 v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (jump (hdr i1)))\n"
+       "    (block done () (ret i)))\n"
+       (p7w-air-q0-head "m2_aux_voff")
+       "    (block body ()\n"
+       "      (= (o i64) (l.add q (i 16))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"
+       (p7w-air-q0-head "m2_aux_vsar")
+       "    (block body ()\n"
+       "      (= (o i64) (l.sar q (i 3))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 128)))\n"
+       "      (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"))
+
+;; Signature, entry and header blocks of a `v128` copy indexed through the counted IV `i`.
+(def- p7w-air-x8-head ((fn str)) -> str
+  (cat "  (func " fn " ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0))))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.lt i n)) (br c body done))\n"))
+
+;; Mode-2 `v128` copies at a `-8` byte offset from `(l.shl i (i 3))` and from a secondary IV
+;; `q` (pinning each arm's low span bound), an `x8` copy whose load and store use two distinct
+;; `(l.shl i (i 3))` names of the same IV (both must be tagged), a copy mixing an `aux` load
+;; with an `x8` store, and a negative whose step-3 primary IV must keep `aux` off.
+(def- p7w-air-pos-aux-v3 () -> str
+  (cat (p7w-air-x8-head "m2_x8_vneg")
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl i (i 3))) (= (o2 i64) (l.add o (i -8)))\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp o2))\n"
+       "      (v.store (type (v i64 2)) dp o2 v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (jump (hdr i1)))\n"
+       "    (block done () (ret i)))\n"
+       (p7w-air-q0-head "m2_aux_vneg")
+       "    (block body ()\n"
+       "      (= (o i64) (l.add q (i -8))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"
+       (p7w-air-x8-head "m2_x8_v2shl")
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl i (i 3))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (= (p i64) (l.shl i (i 3))) (v.store (type (v i64 2)) dp p v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (jump (hdr i1)))\n"
+       "    (block done () (ret i)))\n"
+       (p7w-air-q0-head "m2_mix_vcopy")
+       "    (block body ()\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp q))\n"
+       "      (= (o i64) (l.shl i (i 3))) (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"
+       (p7w-air-q0-head "neg_aux_vstep3")
+       "    (block body ()\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) sp q))\n"
+       "      (v.store (type (v i64 2)) dp q v)\n"
+       "      (= (i1 i64) (l.add i (i 3))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"))
+
+;; Collector fixtures: a loop mixing every candidate kind around `v128` accesses (`l.loadx`, an
+;; `aux` load, a primary store, a load pair and an `l.ptr.add` load, all hoisted together), an
+;; `x8` copy whose header compares an alias of the IV, and negatives with a store base defined
+;; in the loop body or a `nil` load base (only that access may stay checked in the fast twin).
+(def- p7w-air-pos-aux-v4 () -> str
+  (cat "  (func m2_vmix_all ((dst i64) (src i64) (tbl i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (tbl i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (= (tp ptr) (l.i64.to.ptr tbl)) (jump (hdr (i 0) (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (q i64) (acc i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (x i64) (l.loadx (type i64) sp i (i 1) (i 0)))\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) tp q))\n"
+       "      (v.store (type (v i64 2)) dp i v) (= (i16 i64) (l.add i (i 16)))\n"
+       "      (= (a (v i64 2)) (v.load (type (v i64 2)) sp i))\n"
+       "      (= (b (v i64 2)) (v.load (type (v i64 2)) sp i16))\n"
+       "      (= (bp ptr) (l.ptr.add tp i)) (= (y i64) (l.load (type i64) bp (i 24)))\n"
+       "      (= (w (v i64 2)) (v.add a b)) (v.store (type (v i64 2)) dp i16 w)\n"
+       "      (= (a1 i64) (l.add acc x)) (= (a2 i64) (l.add a1 y))\n"
+       "      (= (i1 i64) (l.add i (i 32))) (= (q1 i64) (l.add q (i 32)))\n"
+       "      (jump (hdr i1 q1 a2)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func m2_x8_valias ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0))))\n"
+       "    (block hdr ((i i64))\n"
+       "      (= (j i64) (l.add i (i 0))) (= (c b1) (l.lt j n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (o i64) (l.shl i (i 3))) (= (v (v i64 2)) (v.load (type (v i64 2)) sp o))\n"
+       "      (v.store (type (v i64 2)) dp o v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (jump (hdr i1)))\n"
+       "    (block done () (ret i)))\n"
+       "  (func neg_vbody_base ((dst i64) (src i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (src i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (= (sp ptr) (l.i64.to.ptr src))\n"
+       "      (jump (hdr (i 0) (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (q i64) (acc i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (x i64) (l.loadx (type i64) sp i (i 8) (i 0)))\n"
+       "      (= (v (v i64 2)) (v.broadcast x)) (= (bp ptr) (l.ptr.add dp q))\n"
+       "      (v.store (type (v i64 2)) bp q v) (= (a1 i64) (l.add acc x))\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16)))\n"
+       "      (jump (hdr i1 q1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_vnil_base ((dst i64) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) (caps))\n"
+       "    (block entry ((dst i64) (n i64))\n"
+       "      (= (dp ptr) (l.i64.to.ptr dst)) (jump (hdr (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (q i64)) (= (c b1) (l.lt i n)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v (v i64 2)) (v.load (type (v i64 2)) nil q))\n"
+       "      (v.store (type (v i64 2)) dp q v)\n"
+       "      (= (i1 i64) (l.add i (i 2))) (= (q1 i64) (l.add q (i 16))) (jump (hdr i1 q1)))\n"
+       "    (block done () (ret q)))\n"))
+
 ;; Assemble the complete AIR-L fixture module covering all positive and negative hoisting cases.
 (def- p7w-air-fixture-src () -> str
   (cat "(air-module P7WasmLh\n  (attrs privileged)\n"
@@ -540,6 +735,10 @@
        (p7w-air-pos-w3)
        (p7w-air-pos-w4)
        (p7w-air-pos-w4b)
+       (p7w-air-pos-aux-v)
+       (p7w-air-pos-aux-v2)
+       (p7w-air-pos-aux-v3)
+       (p7w-air-pos-aux-v4)
        (p7w-air-neg-a)
        (p7w-air-neg-b)
        ")\n"))
@@ -622,13 +821,18 @@
        "  assert.ok(ls.length >= 2 && ls[0].mchk === 0 && ls[0].calls === 0 && ls[1].mchk > 0,\n"
        "    target + ' (for ' + fn + ') must have Mode-2 fast mchk=0 and slow mchk>0, got ' + JSON.stringify(ls));\n"
        "}\n"
+       "const vecPair = (ls) => ls.length >= 2 && ls[0].vld > 0 && ls[0].vst > 0\n"
+       "  && ls[0].mchk === 0 && ls[0].calls === 0 && ls[1].vld > 0 && ls[1].mchk > 0;\n"
+       "const sclPair = (ls) => ls.length >= 4 && ls[2].vld === 0 && ls[2].vst === 0\n"
+       "  && ls[2].mchk === 0 && ls[2].calls === 0 && ls[3].vld === 0 && ls[3].vst === 0\n"
+       "  && ls[3].mchk > 0;\n"
+       "const vecMsg = ' must lead with Mode-2 SIMD fast mchk=0 + slow mchk>0 loops, then'\n"
+       "  + ' the scalar Mode-2 fast mchk=0 + slow mchk>0 pair, got ';\n"
        "{\n"
        "  const target = hasFn(pDef, 'rmw-cond-f64') ? 'rmw-cond-f64' : 'ex-f64-all';\n"
        "  const ls = loopsOf(pDef, target);\n"
-       "  const hasVecLead = ls.length >= 3 && ls[0].vld > 0 && ls[0].vst > 0;\n"
-       "  const pair = hasVecLead ? ls.slice(1) : ls;\n"
-       "  assert.ok(pair.length >= 2 && pair[0].vld === 0 && pair[0].vst === 0 && pair[0].mchk === 0 && pair[0].calls === 0 && pair[1].vld === 0 && pair[1].vst === 0 && pair[1].mchk > 0,\n"
-       "    target + ' (for rmw-cond-f64) must have Mode-2 scalar fast mchk=0 and slow mchk>0 pair, got ' + JSON.stringify(ls));\n"
+       "  assert.ok(vecPair(ls) && sclPair(ls),\n"
+       "    target + ' (rmw-cond-f64)' + vecMsg + JSON.stringify(ls));\n"
        "}\n"
        "if (hasFn(pDef, 'rp0-rec-swap__pwf')) {\n"
        "  const ls = loopsOf(pDef, 'rp0-rec-swap__pwf');\n"
@@ -642,13 +846,9 @@
        "  const ls = loopsOf(pBk, fn);\n"
        "  assert.ok(ls.length > 0 && ls[0].mchk === 0 && ls[0].calls === 0, 'bench_kernels ' + fn + ' loop#0 must have mchk=0 calls=0, got ' + JSON.stringify(ls));\n"
        "}\n"
-       "{\n"
-       "  const ls = loopsOf(pBk, 'g2-int');\n"
-       "  const hasVecLead = ls.length >= 3 && ls[0].vld > 0 && ls[0].vst > 0;\n"
-       "  const pair = hasVecLead ? ls.slice(1) : ls;\n"
-       "  assert.ok(pair.length >= 2 && pair[0].vld === 0 && pair[0].vst === 0 && pair[0].mchk === 0 && pair[0].calls === 0 && pair[1].vld === 0 && pair[1].vst === 0 && pair[1].mchk > 0,\n"
-       "    'bench_kernels g2-int must have Mode-2 scalar fast mchk=0 and slow mchk>0 pair, got ' + JSON.stringify(ls));\n"
-       "}\n"
+       "const g2Ls = loopsOf(pBk, 'g2-int');\n"
+       "assert.ok(vecPair(g2Ls) && sclPair(g2Ls),\n"
+       "  'bench_kernels g2-int' + vecMsg + JSON.stringify(g2Ls));\n"
        "async function runLibSuite(wasmPath, tag) {\n"
        "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});\n"
        "  const ex = instance.exports;\n"
@@ -859,6 +1059,23 @@
        "  assert.ok(ls.length === 2 && ls[0].mchk === 0 && ls[1].mchk > 0, fn + ' Mode 2 expected fast mchk=0 & slow mchk>0, got ' + JSON.stringify(ls));\n"
        "}\n"
        "{\n"
+       "  for (const fn of ['m2_aux_vcopy', 'm2_x8_vcopy']) {\n"
+       "    const ls = loopsOf(pAir, fn);\n"
+       "    const fast = ls.length === 2 && ls[0].mchk === 0 && ls[0].calls === 0;\n"
+       "    assert.ok(fast && ls[1].mchk > 0,\n"
+       "      fn + ' unboxed-IV v128 Mode 2, got ' + JSON.stringify(ls));\n"
+       "  }\n"
+       "  for (const fn of ['neg_aux_vbase', 'neg_x8_other']) {\n"
+       "    const lv = loopsOf(pAir, fn);\n"
+       "    assert.ok(lv.length > 0 && lv.every(l => l.mchk > 0),\n"
+       "      fn + ' unmatched v128 access stays checked, got ' + JSON.stringify(lv));\n"
+       "  }\n"
+       "  const lb = loopsOf(pAir, 'neg_aux_vbase');\n"
+       "  assert.ok(lb.length === 2 && lb[0].mchk === 1 && lb[1].mchk === 2,\n"
+       "    'neg_aux_vbase keeps its aux load hoisted (the fast twin checks only the'\n"
+       "      + ' moving-base store), got ' + JSON.stringify(lb));\n"
+       "}\n"
+       "{\n"
        "  const ls = loopsOf(pAir, 'm2_outer_sieve');\n"
        "  const outers = ls.filter(l => l.depth === 0);\n"
        "  assert.ok(outers.length === 2 && outers[0].ownMchk === 0 && outers[1].ownMchk > 0, 'm2_outer_sieve outer fast ownMchk=0, got ' + JSON.stringify(ls));\n"
@@ -914,6 +1131,34 @@
        "dv.setBigInt64(131072 - 8, 0n, true);\n"
        "expectTrap('m2_aux_copy slow partial OOB', 'OOB', () => ax.m2_aux_copy(BigInt(131072 - 8), 0n, BigInt(B4), 0n, 16n));\n"
        "assert.equal(dv.getBigInt64(131072 - 8, true), 100n, 'm2_aux_copy trap-exact iter 0 store before iter 1 OOB');\n"
+       "for (let i = 0; i < 8; i++) dv.setBigInt64(B4 + i * 8, BigInt(200 + i), true);\n"
+       "for (let i = 0; i < 8; i++) dv.setBigInt64(B4 + 64 + i * 8, 0n, true);\n"
+       "const VD = BigInt(B4 + 64), VS = BigInt(B4);\n"
+       "assert.equal(ax.m2_aux_vcopy(VD, VS, 4n), 32n, 'm2_aux_vcopy fast 2 v128');\n"
+       "assert.equal(dv.getBigInt64(B4 + 64 + 24, true), 203n, 'm2_aux_vcopy [3]=203');\n"
+       "assert.equal(ax.m2_aux_vcopy(0n, 0n, 0n), 0n, 'm2_aux_vcopy 0-trip OOB safe');\n"
+       "dv.setBigInt64(131072 - 24, 0n, true);\n"
+       "expectTrap('m2_aux_vcopy partial OOB', 'OOB',\n"
+       "  () => ax.m2_aux_vcopy(BigInt(131072 - 24), VS, 4n));\n"
+       "assert.equal(dv.getBigInt64(131072 - 24, true), 200n, 'm2_aux_vcopy trap-exact');\n"
+       "expectTrap('m2_aux_vcopy guard page', 'OOB', () => ax.m2_aux_vcopy(VD, 4088n, 2n));\n"
+       "assert.equal(ax.neg_aux_vbase(VD + 64n, VS, 4n), 32n, 'neg_aux_vbase');\n"
+       "assert.equal(dv.getBigInt64(B4 + 128 + 40, true), 203n, 'neg_aux_vbase [1] at +32');\n"
+       "expectTrap('neg_aux_vbase moving base OOB', 'OOB',\n"
+       "  () => ax.neg_aux_vbase(BigInt(131072 - 48), VS, 6n));\n"
+       "for (let i = 0; i < 8; i++) dv.setBigInt64(B4 + 64 + i * 8, 0n, true);\n"
+       "assert.equal(ax.m2_x8_vcopy(VD, VS, 4n), 4n, 'm2_x8_vcopy fast 2 v128');\n"
+       "assert.equal(dv.getBigInt64(B4 + 64 + 24, true), 203n, 'm2_x8_vcopy [3]=203');\n"
+       "assert.equal(ax.m2_x8_vcopy(0n, 0n, 0n), 0n, 'm2_x8_vcopy 0-trip OOB safe');\n"
+       "dv.setBigInt64(131072 - 24, 0n, true);\n"
+       "expectTrap('m2_x8_vcopy partial OOB', 'OOB',\n"
+       "  () => ax.m2_x8_vcopy(BigInt(131072 - 24), VS, 4n));\n"
+       "assert.equal(dv.getBigInt64(131072 - 24, true), 200n, 'm2_x8_vcopy trap-exact');\n"
+       "expectTrap('m2_x8_vcopy guard page', 'OOB', () => ax.m2_x8_vcopy(VD, 4088n, 2n));\n"
+       "assert.equal(ax.neg_x8_other(VD + 128n, VS, 4n), 8n, 'neg_x8_other');\n"
+       "assert.equal(dv.getBigInt64(B4 + 192 + 40, true), 205n, 'neg_x8_other [1] at +32');\n"
+       "expectTrap('neg_x8_other other-IV shift OOB', 'OOB',\n"
+       "  () => ax.neg_x8_other(BigInt(131072 - 40), VS, 4n));\n"
        "const SV = 20480; for (let i = 0; i < 40; i++) dv.setUint8(SV + 10 + i, 1);\n"
        "assert.equal(ax.m2_outer_sieve(BigInt(SV), 30n), 10n, 'm2_outer_sieve primes<=30 is 10');\n"
        "assert.equal(ax.m2_outer_sieve(0n, 1n), 0n, 'm2_outer_sieve 0-trip OOB safe');\n"
@@ -921,13 +1166,203 @@
        "expectTrap('m2_outer_sieve slow partial OOB', 'OOB', () => ax.m2_outer_sieve(BigInt(SV_OOB), 20n));\n"
        "assert.equal(dv.getUint8(SV_OOB + 10 + 4), 0, 'm2_outer_sieve trap-exact inner store at k=4 before OOB');\n"
        "for (let i = 0; i < 4; i++) dv.setBigInt64(B4 + 128 + i * 8, BigInt(i), true);\n"
-       "assert.equal(ax.neg_cold_partial(BigInt(BASE), BigInt(B4 + 128), 4n), 100n, 'neg_cold_partial runtime parity');\n"
-       "const rt = typeof Bun !== 'undefined' ? ('bun ' + Bun.version) : ('node ' + process.version);\n"
-       "console.log('[PASS] ' + rt + ': p7 loadx/storex/vpair + direct AIR-L Mode1/Mode2/slow-path/negatives + real mchk decoder');\n"))
+       "assert.equal(ax.neg_cold_partial(BigInt(BASE), BigInt(B4 + 128), 4n), 100n,\n"
+       "  'neg_cold_partial runtime parity');\n"))
+
+;; JS part 5: path oracle helpers. `cutLoops` re-encodes the AIR-L module with top-level
+;; loop #k of each listed function replaced by `unreachable`, so cutting the checked slow
+;; twin (#1) makes every call that selects it trap instead of running it.
+(def- p7w-js-air-cut-loops () -> str
+  (cat "// Byte offset just past the instruction at q (the opcode subset scanLoops decodes)\n"
+       "function nextInsn(b, q) {\n"
+       "  const op = b[q++], u = () => { [, q] = uleb(b, q); };\n"
+       "  if (op >= 2 && op <= 4) q++;\n"
+       "  else if (op === 12 || op === 13 || op === 16 || op === 18) u();\n"
+       "  else if (op >= 32 && op <= 36) u();\n"
+       "  else if (op === 14) {\n"
+       "    let n; [n, q] = uleb(b, q); for (let i = 0; i <= n; i++) u();\n"
+       "  }\n"
+       "  else if (op === 17 || op === 19 || (op >= 40 && op <= 62)) { u(); u(); }\n"
+       "  else if (op === 63 || op === 64) q++;\n"
+       "  else if (op === 65 || op === 66) [, q] = sleb(b, q);\n"
+       "  else if (op === 67 || op === 68) q += op === 67 ? 4 : 8;\n"
+       "  else if (op === 0xfc) {\n"
+       "    let s; [s, q] = uleb(b, q);\n"
+       "    if (s === 8) { u(); q++; }\n"
+       "    else if (s === 9 || s === 13 || (s >= 15 && s <= 17)) u();\n"
+       "    else if (s === 10 || s === 11) q += s === 10 ? 2 : 1;\n"
+       "    else if (s === 12 || s === 14) { u(); u(); }\n"
+       "  } else if (op === 0xfd) {\n"
+       "    let s; [s, q] = uleb(b, q);\n"
+       "    if (s <= 11 || (s >= 84 && s <= 91)) { u(); u(); if (s >= 84) q++; }\n"
+       "    else if (s === 12 || s === 13) q += 16; else if (s >= 21 && s <= 34) q++;\n"
+       "  }\n"
+       "  return q;\n"
+       "}\n"
+       "// [start, end) of top-level loop #k (a loop nested in no loop) of a function body\n"
+       "function loopSpan(body, k) {\n"
+       "  const st = []; let q = 0, n, seen = 0, at = -1, h = -1;\n"
+       "  [n, q] = uleb(body, q);\n"
+       "  for (let i = 0; i < n; i++) { [, q] = uleb(body, q); q++; }\n"
+       "  while (q < body.length) {\n"
+       "    const op = body[q], nq = nextInsn(body, q);\n"
+       "    if (op >= 2 && op <= 4) {\n"
+       "      if (op === 3 && !st.includes(3) && seen++ === k) { at = q; h = st.length; }\n"
+       "      st.push(op);\n"
+       "    } else if (op === 11 && st.pop() !== undefined && st.length === h) {\n"
+       "      return [at, nq];\n"
+       "    }\n"
+       "    q = nq;\n"
+       "  }\n"
+       "  throw new Error('no top-level loop #' + k);\n"
+       "}\n"
+       "function lebU(x) {\n"
+       "  const o = [];\n"
+       "  do { const c = x & 127; x >>>= 7; o.push(x ? c | 128 : c); } while (x);\n"
+       "  return Buffer.from(o);\n"
+       "}\n"
+       "// Copy of module `path` with top-level loop #k of every function in `fns` cut to\n"
+       "// `unreachable` (only the Code section is re-encoded)\n"
+       "function cutLoops(path, fns, k) {\n"
+       "  const b = fs.readFileSync(path), w = parseWasm(path);\n"
+       "  const parts = [lebU(w.bodies.length)];\n"
+       "  let cut = 0, p = 8, sz;\n"
+       "  w.bodies.forEach((bd, i) => {\n"
+       "    let x = bd;\n"
+       "    if (fns.includes(w.names.get(w.nImp + i))) {\n"
+       "      const [s, e] = loopSpan(bd, k); cut++;\n"
+       "      x = Buffer.concat([bd.subarray(0, s), Buffer.from([0]), bd.subarray(e)]);\n"
+       "    }\n"
+       "    parts.push(lebU(x.length), x);\n"
+       "  });\n"
+       "  assert.equal(cut, fns.length, 'cutLoops must cut every listed function');\n"
+       "  while (b[p] !== 10) { [sz, p] = uleb(b, p + 1); p += sz; }\n"
+       "  const [csz, c0] = uleb(b, p + 1), code = Buffer.concat(parts);\n"
+       "  const head = [b.subarray(0, p), Buffer.from([10]), lebU(code.length)];\n"
+       "  return Buffer.concat([...head, code, b.subarray(c0 + csz)]);\n"
+       "}\n"))
+
+;; JS part 6: exact 1-byte Mode-2 `v128` guard edges (16-byte span vs memory end, guard-page
+;; byte 4095 vs 4096) for -8, 0 and +16 offsets in both `x8` and `aux` arms, non-zero `aux`
+;; starts `q0` and a sar3 secondary IV. Every edge past a bound must take the checked loop
+;; (host OOB on the real module, `unreachable` once that loop is cut); every in-bounds edge
+;; must run the Mode-2 fast loop (same result with the checked loop cut).
+(def- p7w-js-air-v128-edges () -> str
+  (cat "// 8. v128 Mode-2 guard edges + path oracle\n"
+       "const V128 = ['m2_x8_vcopy', 'm2_aux_vcopy', 'm2_x8_voff', 'm2_aux_voff',\n"
+       "  'm2_aux_vsar', 'm2_x8_vneg', 'm2_aux_vneg', 'm2_x8_v2shl', 'm2_mix_vcopy',\n"
+       "  'm2_vmix_all', 'm2_x8_valias'];\n"
+       "for (const fn of V128) {\n"
+       "  const ls = loopsOf(pAir, fn);\n"
+       "  const fast = ls.length === 2 && ls[0].mchk === 0 && ls[0].calls === 0;\n"
+       "  assert.ok(fast && ls[1].mchk > 0, fn + ' v128 Mode 2, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "const fxW = cutLoops(airW, V128, 1);\n"
+       "const { instance: fxInst } = await WebAssembly.instantiate(fxW, airImp);\n"
+       "const fx = fxInst.exports, fv = new DataView(fx.memory.buffer);\n"
+       "for (let i = 0; i < 8; i++) {\n"
+       "  for (const d of [dv, fv]) d.setBigInt64(B4 + i * 8, BigInt(300 + i), true);\n"
+       "}\n"
+       "const ME = 131072n, T = 'OOB';\n"
+       "const edges = [\n"
+       "  ['m2_vmix_all', [ME - 63n, VS, VS, 64n], T],\n"
+       "  ['m2_vmix_all', [ME - 64n, VS, VS, 64n], 1214n, ME - 8n, 612n],\n"
+       "  ['m2_vmix_all', [VD, ME - 63n, VS, 64n], T],\n"
+       "  ['m2_vmix_all', [VD, VS, ME - 63n, 64n], T],\n"
+       "  ['m2_x8_valias', [ME - 31n, VS, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_x8_valias', [ME - 32n, VS, 4n], 4n, ME - 8n, 303n],\n"
+       "  ['m2_x8_vcopy', [ME - 31n, VS, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_x8_vcopy', [ME - 32n, VS, 4n], 4n, ME - 8n, 303n],\n"
+       "  ['m2_x8_vcopy', [VD, 4095n, 2n], T], ['m2_x8_vcopy', [VD, 4096n, 2n], 2n],\n"
+       "  ['m2_aux_vcopy', [ME - 31n, VS, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_aux_vcopy', [ME - 32n, VS, 4n], 32n, ME - 8n, 303n],\n"
+       "  ['m2_aux_vcopy', [VD, 4095n, 2n], T], ['m2_aux_vcopy', [VD, 4096n, 2n], 16n],\n"
+       "  ['m2_x8_voff', [ME - 47n, VS, 4n], T, ME - 31n, 302n],\n"
+       "  ['m2_x8_voff', [ME - 48n, VS, 4n], 4n, ME - 8n, 305n],\n"
+       "  ['m2_x8_voff', [VD, 4079n, 2n], T], ['m2_x8_voff', [VD, 4080n, 2n], 2n],\n"
+       "  ['m2_aux_voff', [ME - 47n, VS, 0n, 4n], T, ME - 31n, 302n],\n"
+       "  ['m2_aux_voff', [ME - 48n, VS, 0n, 4n], 32n, ME - 8n, 305n],\n"
+       "  ['m2_aux_voff', [VD, 4079n, 0n, 2n], T],\n"
+       "  ['m2_aux_voff', [VD, 4080n, 0n, 2n], 16n],\n"
+       "  ['m2_aux_voff', [VD, VS, 16n, 4n], 48n, VD + 40n, 305n],\n"
+       "  ['m2_aux_voff', [VD, 4063n, 16n, 2n], T],\n"
+       "  ['m2_aux_voff', [VD, 4064n, 16n, 2n], 32n],\n"
+       "  ['m2_aux_voff', [ME - 63n, VS, 16n, 4n], T, ME - 31n, 304n],\n"
+       "  ['m2_aux_voff', [ME - 64n, VS, 16n, 4n], 48n, ME - 8n, 307n],\n"
+       "  ['m2_aux_voff', [ME + 1n, VS + 32n, -32n, 2n], T],\n"
+       "  ['m2_aux_voff', [ME, VS + 32n, -32n, 2n], -16n, ME - 16n, 302n],\n"
+       "  ['m2_aux_vsar', [ME - 31n, VS, 0n, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_aux_vsar', [ME - 32n, VS, 0n, 4n], 256n, ME - 8n, 303n],\n"
+       "  ['m2_aux_vsar', [VD, 4079n, 128n, 2n], T],\n"
+       "  ['m2_aux_vsar', [VD, 4080n, 128n, 2n], 256n],\n"
+       "  ['m2_aux_vsar', [ME + 1n, VS + 16n, -128n, 2n], T],\n"
+       "  ['m2_aux_vsar', [ME, VS + 16n, -128n, 2n], 0n, ME - 16n, 300n],\n"
+       "  ['m2_x8_vneg', [ME - 23n, VS + 8n, 4n], T, ME - 23n, 301n],\n"
+       "  ['m2_x8_vneg', [ME - 24n, VS + 8n, 4n], 4n, ME - 8n, 303n],\n"
+       "  ['m2_x8_vneg', [VD, 4103n, 2n], T], ['m2_x8_vneg', [VD, 4104n, 2n], 2n],\n"
+       "  ['m2_aux_vneg', [ME - 23n, VS + 8n, 0n, 4n], T, ME - 23n, 301n],\n"
+       "  ['m2_aux_vneg', [ME - 24n, VS + 8n, 0n, 4n], 32n, ME - 8n, 303n],\n"
+       "  ['m2_aux_vneg', [VD, 4103n, 0n, 2n], T],\n"
+       "  ['m2_aux_vneg', [VD, 4104n, 0n, 2n], 16n],\n"
+       "  ['m2_x8_v2shl', [ME - 31n, VS, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_x8_v2shl', [ME - 32n, VS, 4n], 4n, ME - 8n, 303n],\n"
+       "  ['m2_x8_v2shl', [VD, 4095n, 2n], T], ['m2_x8_v2shl', [VD, 4096n, 2n], 2n],\n"
+       "  ['m2_mix_vcopy', [ME - 31n, VS, 0n, 4n], T, ME - 31n, 300n],\n"
+       "  ['m2_mix_vcopy', [ME - 32n, VS, 0n, 4n], 32n, ME - 8n, 303n],\n"
+       "  ['m2_mix_vcopy', [VD, ME - 31n, 0n, 4n], T],\n"
+       "  ['m2_mix_vcopy', [VD, ME - 32n, 0n, 4n], 32n],\n"
+       "  ['m2_mix_vcopy', [VD, 4079n, 16n, 2n], T],\n"
+       "  ['m2_mix_vcopy', [VD, 4080n, 16n, 2n], 32n],\n"
+       "];\n"
+       "for (const fn of V128) {\n"
+       "  const rs = edges.filter(e => e[0] === fn);\n"
+       "  const both = rs.some(e => e[2] === T) && rs.some(e => e[2] !== T);\n"
+       "  assert.ok(both, fn + ' needs in-bounds and out-of-bounds edge rows');\n"
+       "}\n"
+       "for (const [fn, args, want, at, v] of edges) {\n"
+       "  const nm = fn + '(' + args.join(', ') + ')';\n"
+       "  if (at !== undefined) {\n"
+       "    for (const d of [dv, fv]) d.setBigInt64(Number(at), 0n, true);\n"
+       "  }\n"
+       "  if (want === T) expectTrap(nm, T, () => ax[fn](...args));\n"
+       "  else assert.equal(ax[fn](...args), want, nm);\n"
+       "  let got = null; try { got = fx[fn](...args); } catch (e) { got = e; }\n"
+       "  if (want === T) {\n"
+       "    assert.ok(got instanceof Error && /unreachable/i.test(got.message),\n"
+       "      nm + ' must select the checked loop, got ' + got);\n"
+       "  } else assert.equal(got, want, nm + ' must run the Mode-2 fast loop');\n"
+       "  if (at === undefined) continue;\n"
+       "  assert.equal(dv.getBigInt64(Number(at), true), v, nm + ' stored @' + at);\n"
+       "  if (want === T) continue;\n"
+       "  assert.equal(fv.getBigInt64(Number(at), true), v, nm + ' fast @' + at);\n"
+       "}\n"
+       "for (const fn of ['neg_vbody_base', 'neg_vnil_base']) {\n"
+       "  const ls = loopsOf(pAir, fn);\n"
+       "  assert.ok(ls.length === 2 && ls[0].mchk === 1 && ls[1].mchk === 2,\n"
+       "    fn + ' keeps only its variant-base access checked, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "assert.equal(ax.neg_vbody_base(ME - 48n, VS, 4n), 602n, 'neg_vbody_base in bounds');\n"
+       "assert.equal(dv.getBigInt64(Number(ME - 8n), true), 302n, 'neg_vbody_base at +32');\n"
+       "expectTrap('neg_vbody_base OOB', T, () => ax.neg_vbody_base(ME - 47n, VS, 4n));\n"
+       "assert.equal(ax.neg_vnil_base(VD, 0n), 0n, 'neg_vnil_base 0-trip');\n"
+       "// A step-3 primary IV has no exact power-of-two trip count, so its secondary IV\n"
+       "// stays checked (no extended guard): the last copy past memory end traps exactly\n"
+       "const l3 = loopsOf(pAir, 'neg_aux_vstep3'), n3 = 'neg_aux_vstep3';\n"
+       "assert.ok(l3.length === 1 && l3[0].mchk > 0, n3 + ' ' + JSON.stringify(l3));\n"
+       "assert.equal(ax.neg_aux_vstep3(ME - 32n, VS, 0n, 4n), 32n, n3 + ' in bounds');\n"
+       "assert.equal(dv.getBigInt64(Number(ME - 8n), true), 303n, n3 + ' last copy');\n"
+       "dv.setBigInt64(Number(ME - 31n), 0n, true);\n"
+       "expectTrap(n3 + ' OOB', T, () => ax.neg_aux_vstep3(ME - 31n, VS, 0n, 4n));\n"
+       "assert.equal(dv.getBigInt64(Number(ME - 31n), true), 300n, n3 + ' trap-exact');\n"
+       "const rt = typeof Bun !== 'undefined' ? ('bun ' + Bun.version)\n"
+       "  : ('node ' + process.version);\n"
+       "console.log('[PASS] ' + rt + ': p7 loadx/storex/vpair + direct AIR-L Mode1/Mode2/'\n"
+       "  + 'slow-path/negatives + v128 guard edges + path oracle + real mchk decoder');\n"))
 
 ;; Combine the JS harness sections into one ES module script.
 (def- p7w-js-harness () -> str
-  (cat (p7w-js-decoder) (p7w-js-lib-checks) (p7w-js-air-checks) (p7w-js-air-w4-checks)))
+  (cat (p7w-js-decoder) (p7w-js-lib-checks) (p7w-js-air-checks) (p7w-js-air-w4-checks)
+       (p7w-js-air-cut-loops) (p7w-js-air-v128-edges)))
 
 ;; Compile a Wasm32 library with optional extra flags and optional ALIEN_PAR_WORKERS setting.
 (def- p7w-build-wasm ((label str) (src str) (out str) (extra (list str)) (workers str)) -> str !exec
@@ -938,13 +1373,12 @@
       (p7w-exec-ok label (cons "env" (cons (cat "ALIEN_PAR_WORKERS=" workers) argv)))
       (p7w-exec-ok label argv))))
 
-;; Run all Phase 7 Track 1 Wasm32 preheader g_memlim hoisting checks and clean up temporary artifacts.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+;; Run all Phase 7 Track 1 Wasm32 preheader g_memlim hoisting checks with artifacts in `tmp`.
+(def- p7w-run ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((node (p7w-find-bin "node"))
          (bun (p7w-find-bin "bun"))
          (ddump (p7w-find-bin "llvm-dwarfdump"))
          (_n (if (> (len node) 0) 0 (error "p7_wasm_loadx_memlim_test: node not found")))
-         (tmp (trim-trailing-crlf (p7w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p7w-XXXXXX"))))
          (src (cat tmp "/p7_lib.aln"))
          (air (cat tmp "/p7_air.air"))
          (js (cat tmp "/check.mjs"))
@@ -977,6 +1411,11 @@
         (p7w-exec-ok "llvm-dwarfdump --verify" (list ddump "--verify" lib-dbg))
         (print "[PASS] llvm-dwarfdump --verify passed on -g wasm with guarded loop hoisting"))
       (print "[SKIP] llvm-dwarfdump: llvm-dwarfdump not found"))
-    (p7w-exec-ok "cleanup" (list "rm" "-rf" tmp))
-    (print "p7_wasm_loadx_memlim_test: ALL PASS")
     0))
+
+;; Run every check in a private `$TMPDIR` dir that `sh/with-temp-dir` removes on success and
+;; on any failure (re-raising it), so failing runs never leak `alien-p7w` temp dirs.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((rc (sh/with-temp-dir "alien-p7w" (lambda ((tmp str)) (p7w-run tmp)))))
+    (print "p7_wasm_loadx_memlim_test: ALL PASS")
+    rc))

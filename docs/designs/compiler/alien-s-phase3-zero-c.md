@@ -170,7 +170,7 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
      never candidate module declarations. It separates typed **ABI infrastructure imports**
      (`env.__linear_memory` with validated memory limits and non-shared flag, mutable `i32`
      `env.__stack_pointer` when framed per
-     [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2662-L2665) (lines 2662-2665), and
+     [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2821-L2824) (lines 2821-2824), and
      `env.__indirect_function_table` `funcref` strictly under `--allow-extern-c`) from **foreign function
      imports** validated by name, kind, and full Wasm signature against `--allow-extern-c`. It runs a
      **direct-call-graph SCC check** on decoded function bodies (rejecting direct recursion unless
@@ -208,8 +208,8 @@ capabilities:
   down directly: `and rsp, -A` (with unaligned `rbp` frame anchor) on x86-64, **`mov x9, sp; and sp, x9,
   #-A`** (encoded as `add x9, sp, #0; and sp, x9, #-A`, or `sub x9, sp, #F; and sp, x9, #-A` when folding
   fixed frame `F`, with unaligned `x29` frame anchor) on AArch64, and on `wasm32-none`
-  ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L1885-L1901) (lines 1885-1901) and
-  [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2400-L2406) (lines 2400-2406)) saving
+  ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L1955-L1971) (lines 1955-1971) and
+  [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2551-L2557) (lines 2551-2557)) saving
   `old_sp` in a Wasm local, forming `aligned_sp = (old_sp - fsz) & -A`, and restoring
   `env.__stack_pointer = old_sp` directly in the epilogue. Across all three targets, for every incoming
   16-byte-aligned `sp`, rounding down adds `0 .. (A - 16)` bytes of padding (exactly matching the
@@ -642,7 +642,7 @@ section plumbing), `--allow-fp-simd`.
    x9, #-A`), failure/trap paths, and downstream SCCs; opaque `extern-c` / `extern-leaf` / `call-fn-ptr`
    edges are rejected inside a certified stack-budget graph unless supplied with a separately trusted
    stack bound. On `wasm32-none`
-   ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2367-L2401) (lines 2367-2401)),
+   ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2505-L2552) (lines 2505-2552)),
    `xa_irv_wasm_fs.aln` certifies **two separate bounds**: activation depth (`<= N + 1` calls across the
    SCC, noting native Wasm engine call-stack capacity is host-dependent) and linear-memory shadow-stack
    bytes (`<= --max-stack-bytes <B>` against the integrator's linear-stack reservation).

@@ -812,6 +812,40 @@
                  (a4 (if (null ds) (xa-obj-wasm-drop a3) (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a3))))
             (cons a4 (cdr rc))))))))
 
+;; Pair `shl3` (`name -> x` of each `(l.shl x (i 3))`) with its reverse index `x -> names`,
+;; built once per function in O(|shl3|), only at -O2 (for Mode-2 `v128` hoisting `'x8` tags).
+(def xa-be-wasm-lh-shl3-idx (shl3 o2-p)
+  (cons shl3 (if (not o2-p) (map)
+               (map-fold (lambda (m k iv) (put m iv (cons k (get m iv)))) (map) shl3))))
+
+;; Mark the loop-defined `(l.shl iv (i 3))` names `ks` of the loop IV `'x8` in its secondary-IV
+;; map `am` in O(|ks|), after the Mode-2 gates (existing entries win; nil `am` stays nil).
+(def xa-be-wasm-lh-x8 (defs ks am)
+  (if (or (null ks) (null am)) am
+    (xa-be-wasm-lh-x8 defs (cdr ks)
+      (if (and (get defs (car ks)) (null (get am (car ks)))) (put am (car ks) 'x8) am))))
+
+;; Match a 16-byte `v.load`/`v.store` `ins` (key `k`) with invariant base whose byte offset is
+;; `(iv << 3) + c` (`'x8` in `am`: scale-8 primary candidate into `c0`) or affine in a
+;; secondary IV of `am` (into `ax`); returns `(c0 . ax)`.
+(def xa-be-wasm-lh-aux-v (ins k am c0 ax defs hpm inv-map vt af s3 is-body)
+  (let* ((a (xa-air-inst-args ins)) (b (nth 1 a)) (o (nth 2 a)) (ds (xa-air-inst-dsts ins))
+         (bs (xa-air-v-op-arg1 b))
+         (ty (if (pairp ds) (xa-air-v-param-type (car ds)) (xa-air-v-op-type (nth 3 a) vt)))
+         (vv (and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag o) 'var)))
+         (ok (and vv (not (null am)) (xa-be-wasm-v128-ty-p ty)
+                  (xa-be-wasm-lh-inv-p (str bs) defs hpm inv-map)))
+         (on (if ok (str (xa-air-v-op-arg1 o)) nil))
+         (nm (if ok (xa-be-wasm-mchk-norm-idx on 1 0 af) nil))
+         (x8 (and ok (eq (get am (car nm)) 'x8)))
+         (ma (if (and ok (not x8)) (xa-be-wasm-lh-match-aux on 1 0 am vt af s3) nil)))
+    (cond (x8 (cons (xa-be-wasm-lh-put-cand c0 bs 8 0 (cdr nm) (+ (cdr nm) 16) k is-body
+                      nil nil)
+                    ax))
+          ((null ma) (cons c0 ax))
+          (t (cons c0 (xa-be-wasm-lh-put-ext ax bs (nth 0 ma) (nth 1 ma) 1 (nth 2 ma)
+                        (nth 3 ma) (+ (nth 3 ma) 16) k))))))
+
 ;;; ============================================================================
 ;;; Freestanding Typed Alien-S `wasm32-none` Relocatable `.o` Backend & Emitter
 ;;; ============================================================================
