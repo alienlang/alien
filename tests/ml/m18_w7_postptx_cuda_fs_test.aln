@@ -353,7 +353,7 @@
         "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
         "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
         "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
-        "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+        "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES"
         "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
         "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"))
 
@@ -457,7 +457,7 @@
                                       w2-defs
                                       (list "-fPIC" "-dynamiclib" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c" mtl-o)
                                       leaf-objs
-                                      (list "-Wl,-unexported_symbol,_w7_*" "-Wl,-unexported_symbol,_w7rt_*"
+                                      (list "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_w7_*" "-Wl,-unexported_symbol,_w7rt_*"
                                             "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*"
                                             "-o" lib-p "-framework" "Foundation"
                                             "-framework" "Metal" "-pthread" "-ldl" "-lm")) "")))
