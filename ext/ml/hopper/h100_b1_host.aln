@@ -354,11 +354,18 @@
           (let ((buf (ffi-alloc-buf 256)))
             (if (= buf 0)
               (hu/CUDA-ERR-UNKNOWN)
-              (let ((gx (fx/ (fx+ (fx/ h 8) 255) 256)) (gy (if (fx< m 65535) m 65535)))
+              (let* ((fast-swi (and (fx= act 0) (fx= hb 0)))
+                     (h8 (fx/ h 8))
+                     (gx (if fast-swi
+                           (if (fx>= m 256) 1 (fx/ (fx+ h8 127) 128))
+                           (fx/ (fx+ h8 255) 256)))
+                     (gy (if (fx< m 65535) m 65535)))
                 (hl/put-u64! buf 0 gu) (hl/put-u64! buf 1 bias) (hl/put-u64! buf 2 y)
                 (hl/put-i32! buf 3 m) (hl/put-i32! buf 4 h)
-                (hl/launch-buf 4 (cat "k_h100_swiglu_fwd_" (swiglu-tag act) "_b" (if (fx= hb 1) "1" "0"))
-                               gx gy 1 256 stream buf))))))))))
+                (if fast-swi
+                  (hl/launch-buf 6 "k_h100_swiglu_fwd_swi_b0_fast" gx gy 1 128 stream buf)
+                  (hl/launch-buf 4 (cat "k_h100_swiglu_fwd_" (swiglu-tag act) "_b" (if (fx= hb 1) "1" "0"))
+                                 gx gy 1 256 stream buf)))))))))))
 
 ;; Exported C-ABI entrypoint: alien_h100_swiglu_bwd.
 (def b1-swiglu-bwd ((gu int) (bias int) (dy int) (dgu int) (dbias int) (dbp int) (dbp-elems int)

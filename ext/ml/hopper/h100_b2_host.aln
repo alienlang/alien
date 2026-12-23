@@ -16,8 +16,13 @@
 (extern-c cu-launch "h100_cu_launch"
   ((tok i64) (name c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32)
    (stream c-ptr) (params c-ptr)) -> i32)
+(extern-c cu-set-attr "h100_cu_set_attr"
+  ((tok i64) (name c-str) (attr i32) (val i32) (stream c-ptr)) -> i32)
 (extern-c cu-alloc-async "h100_cu_alloc_async" ((bytes u64) (stream c-ptr)) -> u64)
 (extern-c cu-free-async "h100_cu_free_async" ((dptr u64) (stream c-ptr) (tok i64)) -> i32)
+
+;; Dynamic SMEM opt-in bytes for Hopper WGMMA varlen FA (81920 B payload + 1024 B alignment headroom).
+(def- FA-DYN-SMEM () -> i64 82944)
 
 ;; Pins PTX module mod-id in stream's CUDA context (emitting PTX only on cold miss); returns tok>0 or -10.
 (def- acquire-b2-mod ((mod-id i64) (stream int)) -> i64 !ffi
@@ -259,7 +264,7 @@
 ;; Pins module 2 and pre-allocates host buffers before cu-alloc-async; unpins & frees d_bad on all paths.
 (def- run-with-cu-prepass ((pre bool) (cu int) (bs i64) (toks i64) (msl i64) (stream int)
                            (p-main int) (main-fn str) (gx i64) (gy i64) (gz i64) (bx i64)
-                           (dbad-slot i64)) -> i64 !ffi
+                           (smem i64) (dbad-slot i64)) -> i64 !ffi
   (let ((tok (acquire-b2-mod 2 stream)))
     (if (fx<= tok 0)
       (progn (ffi-free-buf p-main 256) -10)
@@ -280,7 +285,8 @@
                   (progn (if pre (cu-free-async d-bad stream tok) 0) (cu-unpin-mod tok) (ffi-free-buf p-main 256) -10)
                   (progn
                     (put-u64! p-main dbad-slot d-bad)
-                    (let* ((kr (cu-launch tok main-fn gx gy gz bx 1 1 0 stream p-main))
+                    (let* ((ar (if (fx> smem 49152) (cu-set-attr tok main-fn 8 smem stream) 0))
+                           (kr (if (fx= ar 0) (cu-launch tok main-fn gx gy gz bx 1 1 smem stream p-main) ar))
                            (fr (if pre (cu-free-async d-bad stream tok) 0))
                            (_ (cu-unpin-mod tok))
                            (_ (ffi-free-buf p-main 256)))
@@ -311,7 +317,7 @@
               (fx<= bs 0) (fx> bs 65535) (fx<= hq 0) (fx> hq 65535)
               (fx<= hkv 0) (fx> hkv hq) (not (fx= (fxmod hq hkv) 0))
               (and (not (fx= d 64)) (not (fx= d 128)))
-              (fx<= toks 0) (fx<= msl 0) (> msl (- (hu/INT32-MAX) 63))
+              (fx<= toks 0) (fx<= msl 0) (> msl (- (hu/INT32-MAX) (if (fx= d 128) 63 127)))
               (not (hu/f32-finite-p scale))
               (< qst-in 0) (< kst-in 0) (< vst-in 0)
               (and (> qst-in 0) (< qst-in min-q))
@@ -326,7 +332,9 @@
           (let ((b (ffi-alloc-buf 256)))
             (if (= b 0)
               -10
-              (let* ((gx (/ (+ msl 63) 64))
+              (let* ((br (if (fx= d 128) 64 128))
+                     (bx (if (fx= d 128) 128 256))
+                     (gx (/ (+ msl (fx- br 1)) br))
                      (gctas (* (* gx hq) bs))
                      (pre (or (fx> bs 512) (> gctas (/ 134217728 bs))))
                      (fn-nm (cond
@@ -341,7 +349,7 @@
                 (put-i64! b 11 qst) (put-i64! b 12 kst) (put-i64! b 13 vst)
                 (put-f32! b 14 scale)
                 (run-with-cu-prepass pre cu bs toks msl stream b fn-nm
-                                     (fx/ (fx+ msl 63) 64) hq bs 128 4))))))))))
+                                     gx hq bs bx (FA-DYN-SMEM) 4))))))))))
 
 ;; Validates inputs/aliasing and launches FP64-accumulated sequence pool + L2 normalization.
 (def b2-embed-pool-l2norm ((h int) (cu int) (y int) (bs i64) (d i64) (toks i64)
@@ -367,7 +375,7 @@
                (put-i32! b 4 bs) (put-i32! b 5 d) (put-i32! b 6 toks)
                (put-i32! b 7 mode) (put-f32! b 8 eps)
                (run-with-cu-prepass (fx> bs 512) cu bs toks 0 stream b
-                                    "k_h100_embed_pool_l2norm_bf16" bs 1 1 256 2)))))))))
+                                    "k_h100_embed_pool_l2norm_bf16" bs 1 1 256 0 2)))))))))
 
 ;; ---- Suite B2-3 & B2-4: W4A16, W8A16, QKV+RoPE D=64, RMSNorm ----
 
@@ -532,7 +540,9 @@
              (progn
                (put-u64! b 0 x) (put-u64! b 1 0) (put-u64! b 2 w) (put-u64! b 3 y)
                (put-i32! b 4 m) (put-i32! b 5 d) (put-f32! b 6 eps)
-               (launch-with-buf 4 "k_h100_rmsnorm_bf16_add0" m 1 1 256 stream b)))))))))
+               (if (fx<= d 1280)
+                 (launch-with-buf 4 "k_h100_rmsnorm_bf16_w_add0" (fx/ (fx+ m 7) 8) 1 1 256 stream b)
+                 (launch-with-buf 4 "k_h100_rmsnorm_bf16_add0" m 1 1 256 stream b))))))))))
 
 ;; Validates inputs/aliasing (allowing exact in-place Y == X_inout) and launches fused Residual Add + RMSNorm.
 (def b2-add-rmsnorm ((x int) (r int) (w int) (y int) (m i64) (d i64) (eps f64) (stream int)) -> i64 !ffi
@@ -556,7 +566,9 @@
              (progn
                (put-u64! b 0 x) (put-u64! b 1 r) (put-u64! b 2 w) (put-u64! b 3 y)
                (put-i32! b 4 m) (put-i32! b 5 d) (put-f32! b 6 eps)
-               (launch-with-buf 4 "k_h100_rmsnorm_bf16_add1" m 1 1 256 stream b)))))))))
+               (if (fx<= d 1280)
+                 (launch-with-buf 4 "k_h100_rmsnorm_bf16_w_add1" (fx/ (fx+ m 7) 8) 1 1 256 stream b)
+                 (launch-with-buf 4 "k_h100_rmsnorm_bf16_add1" m 1 1 256 stream b))))))))))
 
 ;; ---- 13 C-ABI Exports (exact alien_h100_batch2.h contract) ----
 
