@@ -7,10 +7,10 @@
 ;;;   <bin> --call main -- 50000
 
 (import result :as r)
-(import datalog :as dl)
-(import datalog_ast :as dast)
-(import datalog_arena :as dar)
-(import unify :as u)
+(import query.datalog :as dl)
+(import query.datalog_ast :as dast)
+(import query.datalog_arena :as dar)
+(import query.unify :as u)
 (import data_test_helpers :as th)
 
 ;; PRNG, string builders, CLI parsing & RSS/timing helpers

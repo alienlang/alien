@@ -6,9 +6,9 @@
 
 (import result :as r)
 (import macros)
-(import datalog :as dl)
-(import datalog_ast :as ast)
-(import unify :as u)
+(import query.datalog :as dl)
+(import query.datalog_ast :as ast)
+(import query.unify :as u)
 (import data_test_helpers :as th)
 
 ;; Test harness & canonical digest accumulator

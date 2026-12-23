@@ -1,7 +1,7 @@
-;;; lib/jmespath.aln -- Pure JMESPath query language: compiled expressions over jsonpath values
+;;; lib/query/jmespath.aln -- Pure JMESPath query language: compiled expressions over jsonpath values
 ;;; Usage:
 ;;;   (import jsonpath :as jp)
-;;;   (import jmespath :as jm)
+;;;   (import query.jmespath :as jm)
 ;;;   (jm/jmes-search "orders[?total > `100`] | sort_by(@, &total)[-1].id" doc)  ; -> (res/Ok value) or (res/Err msg)
 ;;;   (match (jm/jmes-compile "people[*].name") ((res/Ok q) (jm/jmes-eval q doc)) ...)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -21,7 +21,7 @@
 ;;; multi-select list or hash, starts none at a slice that follows an index (x[0][1:]), accepts a[*][b, c] and
 ;;; (name)(args) and also orders strings with < <= > >=.
 
-(module jmespath
+(module query.jmespath
   (export JmOpts jmopts-p jmopts-max-bytes jmopts-max-depth jmopts-max-steps jmopts-max-nodes jmopts-compat
           jmopts-with-max-bytes jmopts-with-max-depth jmopts-with-max-steps jmopts-with-max-nodes jmopts-with-compat
           default-jm-opts
@@ -29,7 +29,7 @@
   (import result :as res)
   (import jsonpath :as jp)
   (import jsonpatch :as jpt)
-  (import jmespath_parse :as ps)
+  (import query.jmespath_parse :as ps)
 
   ;; ---------------------------------------------------------------------------
   ;; API

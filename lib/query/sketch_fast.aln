@@ -1,8 +1,8 @@
 ;;; Specialized zero-alloc packed-vector kernels for HLL++, Count-Min, and Bloom sketches.
-;;; Internal unchecked fast-path kernels for lib/sketch.aln (not a public API).
+;;; Internal unchecked fast-path kernels for lib/query/sketch.aln (not a public API).
 ;;; Callers MUST validate all headers, dimensions, and lane invariants before invoking these entrypoints.
 
-(module sketch_fast
+(module query.sketch_fast
   ;; Export bloom-from-i64 and bloom-add7-i64-fast alongside existing fast kernels.
   (export hll-range-dense hll-range-pigeon hll-batch-i64-dense hll-batch-i64-pigeon hll-dense-merge hll-dense-sums
           cms-add-range-fast cms-add-batch-i32-fast cms-sum-range-fast

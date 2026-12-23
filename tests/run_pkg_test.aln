@@ -2616,7 +2616,7 @@
          (file "tests/stdlib/data/graph_test.aln")
          (marker "ALL_TESTS_PASSED")
          (tally (run-marker-check repo-dir "graph compiles with --caps none --strict-types -O2"
-                  (append (cons alien flags) (list "-O2" "--lib-dir" "lib" "--file" "lib/graph.aln"
+                  (append (cons alien flags) (list "-O2" "--lib-dir" "lib" "--file" "lib/query/graph.aln"
                                              "--bin" (sh/path-join tmp-dir "graph_core"))) nil nil tally))
          (tally (run-modes repo-dir alien "graph --strict-types --caps none" file flags marker (all-modes) tally))
          (qemu (sh/find-qemu-aarch64)))
@@ -2979,7 +2979,7 @@
 ;; Section sketch: standalone strict compilation, functional laws on both targets, and native scale limits.
 (def run-sketch ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "sketch"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "query.sketch"))
     (run-modes repo-dir alien "sketch --strict-types --caps none" "tests/stdlib/data/sketch_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "sketch" "tests/stdlib/data/sketch_test.aln")
@@ -6637,7 +6637,8 @@
 (def run-jsonschema ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir
-      (list "jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "jmespath_parse" "jmespath"))
+      (list "jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "query.jmespath_parse"
+        "query.jmespath"))
     (run-marker-check repo-dir "jsonschema/jsonpatch/jmespath hot kernels -O2 --opt-notes --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
             "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj"
@@ -6645,11 +6646,11 @@
             "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-swar2-s"
             "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jsonpatch/sdiff-fold-step"
             "--opt-notes-fn" "jsonpatch/ident-step-1" "--opt-notes-fn" "jsonpatch/obj-ident-fold?"
-            "--opt-notes-fn" "jsonpatch/apply-root-obj" "--opt-notes-fn" "jmespath/plan-filter-1pass-i"
-            "--opt-notes-fn" "jmespath/plan-filter-wide-i" "--opt-notes-fn" "jmespath/plan-len-filter-2i"
-            "--opt-notes-fn" "jmespath/plan-sum-fx" "--opt-notes-fn" "jmespath/plan-ext-flt"
-            "--opt-notes-fn" "jmespath/plan-minby-flt" "--opt-notes-fn" "jmespath/eval-mhash-entry"
-            "--opt-notes-fn" "jmespath/eval-plan" "--opt-notes-fn" "jmespath/eval-plan-hi"
+            "--opt-notes-fn" "jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
+            "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i"
+            "--opt-notes-fn" "query.jmespath/plan-sum-fx" "--opt-notes-fn" "query.jmespath/plan-ext-flt"
+            "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
+            "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi"
             "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln")
       nil nil)
     (run-modes repo-dir alien "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
@@ -6781,7 +6782,8 @@
     (->> tally
       (run-catalog-count repo-dir)
       (run-pdf-compiles repo-dir alien tmp-dir
-        (list "datalog_ast" "datalog_parse" "datalog_arena" "datalog_agg" "datalog_eval" "datalog" "unify"))
+        (list "query.datalog_ast" "query.datalog_parse" "query.datalog_arena" "query.datalog_agg" "query.datalog_eval"
+          "query.datalog" "query.unify"))
       (run-modes repo-dir alien "datalog 62 oracles + unify + SLD --strict-types --caps none"
         "tests/stdlib/data/datalog_test.aln" (list "--strict-types" "--caps" "none") marker (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "datalog" "tests/stdlib/data/datalog_test.aln" (list "main") marker)

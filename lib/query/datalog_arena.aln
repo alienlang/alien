@@ -1,13 +1,13 @@
-;;; lib/datalog_arena.aln -- Flat affine `!i32-vec` relational arena with power-of-2
+;;; lib/query/datalog_arena.aln -- Flat affine `!i32-vec` relational arena with power-of-2
 ;;; free-list recycling, adaptive dense-domain 32-bit bitset/bitmatrix indexing, inline
 ;;; cache-line [a+1, b] open-addressing hash sets, direct in-place delta slices, and
 ;;; incrementally maintained linked-bucket join indexes.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_arena
+(module query.datalog_arena
   (import result :as r)
-  (import datalog_ast :as ast)
+  (import query.datalog_ast :as ast)
   (export h-top h-cap h-max h-tot h-mtup h-steps h-err h-rbase h-ibase h-np h-ni
           h-env h-head h-key h-aux h-ret h-iters h-ret2 h-ret3
           h-nbase h-natoms h-matoms
