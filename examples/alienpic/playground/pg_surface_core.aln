@@ -83,14 +83,11 @@
         (cat (err-prefix tab) (disp-loc tab loc) ": " body
              (if (or (equal use "") (equal decl "")) "" (cat " (fn declared at " (disp-loc tab decl) ")"))))))
 
-  ;; True when byte c is an ASCII digit.
-  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
-
   ;; Status line for a failed .al -> .aln transpile (the editor buffer is always kept).
   (def- syntax-msg ((tab str) (err0 str)) -> str
     (let ((err (s/trim err0)))
       (cat "Alien-H syntax error: " (ah-file tab ".al")
-           (if (and (fx> (len err) 0) (digit-p (byte err 0))) ":" ": ") err
+           (if (and (fx> (len err) 0) (sk/digit-p (byte err 0))) ":" ": ") err
            " (editor buffer kept; last valid S-expr unchanged)")))
 
   ;; Status line after switching editor syntax to syn ("al" or "aln") on tab.

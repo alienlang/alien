@@ -2,7 +2,7 @@
 ;;; boot manifest builder, snapshot normalizer, rights formatter, and shell parser/formatter.
 
 (module pg_os_core
-  (export build-os-manifest build-os-snapshot format-rights-mask
+  (export build-os-manifest build-os-snapshot os-slot-index format-rights-mask crashable-p
           shell-dispatch sanitize-label clamp-utf8
           os-plan-re-revokes os-plan-restore-defaults
           os-format-uam-report os-format-shell-result os-default-caps)
@@ -289,6 +289,39 @@
   (def- slice-tail-lp ((xs (vec any)) (start i64) (i i64) (n i64) (v (!vec any))) -> (vec any)
     (if (fx>= i n) v (slice-tail-lp xs start (fx+ i 1) n (put v i (at xs (fx+ start i))))))
 
+  ;; True iff dom is one of the 5 supervisor-crashable (non-core) Playground domains.
+  (def crashable-p ((dom str)) -> bool
+    (or (equal dom "aliendb") (equal dom "aliendw") (equal dom "alienml") (equal dom "alienai")
+        (equal dom "alienpic-ui")))
+
+  ;; Group raw kernel cap rows into unordered ["owner:obj", rows] pairs in O(n) expected time (zero key sort; row
+  ;; order kept per key, so the host's first valid match is stable).
+  (def os-slot-index ((caps (vec any))) -> (vec any)
+    (slot-index-lp caps (fx- (len caps) 1) (map) nil))
+
+  ;; Unambiguous "owner:obj" key of cap row c ("" for non-objects and missing, empty, or ":"-bearing owner/obj).
+  (def- slot-key ((c any)) -> str
+    (let ((o (if (mapp c) (j/jget-str c "owner" "") ""))
+          (b (if (mapp c) (j/jget-str c "obj" "") "")))
+      (if (or (fx= (len o) 0) (fx= (len b) 0) (s/contains o ":") (s/contains b ":")) "" (cat o ":" b))))
+
+  ;; Prepend caps[..i] (walking backwards) onto per-key row lists, recording each new key once in ks.
+  (def- slot-index-lp ((caps (vec any)) (i i64) (acc (map str any)) (ks (list str))) -> (vec any)
+    (if (fx< i 0)
+      (slot-index-out ks acc nil)
+      (let* ((c (at caps i))
+             (k (slot-key c))
+             (prev (get-or acc k nil)))
+        (if (fx= (len k) 0)
+          (slot-index-lp caps (fx- i 1) acc ks)
+          (slot-index-lp caps (fx- i 1) (put acc k (cons c prev)) (if (null prev) (cons k ks) ks))))))
+
+  ;; Emit one [key, rows] JSON pair per grouped key.
+  (def- slot-index-out ((ks (list str)) (groups (map str any)) (out (list any))) -> (vec any)
+    (if (null ks)
+      (sk/list-vec out)
+      (slot-index-out (cdr ks) groups (cons (vec (car ks) (sk/list-vec (get groups (car ks)))) out))))
+
   ;; Build complete normalized AlienOS snapshot map from raw paginated kernel tables.
   (def build-os-snapshot ((req (map str any))) -> (map str any)
     (let* ((doms (norm-doms (j/jget-vec req "domRows" (vec)) 0 (map)))
@@ -565,16 +598,12 @@
                                      "rights" rg) "prefix" pr) "key" (cap-id-key dc))))
             (plan-restore-lp dcaps (fx+ i 1) live-r (cons item acc)))))))
 
-  ;; Convert reversed/ordered generic list into JSON vector in O(N).
-  (def- list-any-to-vec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (list-any-to-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
-
   ;; Plan which missing default capabilities need re-derivation in restoreDefaults.
   (def os-plan-restore-defaults ((dcaps (vec any)) (live-caps (map str any))) -> (map str any)
     (let* ((live-r (index-live-rights (map-keys live-caps) live-caps (map)))
            (items (plan-restore-lp dcaps 0 live-r nil)))
       (sk/ok1
-           "toMint" (if (null items) (vec) (list-any-to-vec items 0 (vec-make (len items) nil))))))
+           "toMint" (if (null items) (vec) (sk/list-vec items)))))
 
   ;; Format 4-line Use-After-Move linear IPC proof report and verify ERR_MOVED trap invariant.
   (def os-format-uam-report ((old-h str) (seq i64) (trap-ok bool) (trap-err str)
@@ -586,21 +615,12 @@
            (passed (and (not trap-ok) dst-ok (s/starts-with trap-err "ERR_MOVED"))))
       (put (put (map) "ok" (j/json-bool passed)) "output" (cat l1 "\n" l2 "\n" l3 "\n" l4))))
 
-  ;; Join vector of strings with double-space separator for shell ls output.
-  (def- join-2sp-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i (len xs))
-      (strbuf-to-str sb)
-      (join-2sp-lp xs (fx+ i 1)
-        (if (fx= i 0)
-          (strbuf-push-str! sb (str (at xs i)))
-          (strbuf-push-str! (strbuf-push-str! sb "  ") (str (at xs i)))))))
-
   ;; Format kernel shell action execution result into canonical {ok, output} response.
   (def os-format-shell-result ((cmd str) (a1 str) (res-ok bool) (res-val any) (res-err str)) -> (map str any)
     (if (not res-ok)
       (put (sk/fail-map) "output" (if (fx> (len res-err) 0) res-err (cat "ERR_" cmd)))
       (let ((out (cond
-                   ((equal cmd "ls") (if (vecp res-val) (join-2sp-lp res-val 0 (strbuf-new 64)) ""))
+                   ((equal cmd "ls") (if (vecp res-val) (sk/join-vec res-val 0 "  ") ""))
                    ((equal cmd "cat") (if (stringp res-val) (str res-val) ""))
                    ((equal cmd "stat")
                     (if (mapp res-val)
