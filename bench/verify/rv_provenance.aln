@@ -624,12 +624,12 @@
                           "tests/audio_rt/run_audio_rt_tests.aln"
                           "tests/run_os_formal_test.aln"
                           "tests/run_os_extract_lean_test.aln"
-                          "tests/run_os_unified_extract_test.aln"
-                          "tests/run_os_capstone_verify_test.aln"
+                          "tests/os/run_os_unified_extract_test.aln"
+                          "tests/os/run_os_capstone_verify_test.aln"
                           "tests/run_os_net_access_test.aln"
-                          "tests/run_os_net_freestanding_test.aln"
+                          "tests/os/net/run_os_net_freestanding_test.aln"
                           "tests/run_os_vault_access_test.aln"
-                          "tests/run_interlock_verify_test.aln"))
+                          "tests/os/run_interlock_verify_test.aln"))
            (r-pairs (read-wired-runners root runners base-wset nil))
            (r-txts (pair-cdrs r-pairs nil))
            (wiring (string-join (cons base-w r-txts) "\n"))

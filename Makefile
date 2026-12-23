@@ -1832,12 +1832,12 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 PKG_TEST_JOBS ?= 16
 test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/os/run_alienhal_platform_test.aln
 
 # Fast library tier (-O2 + -O2 GC64K across PKG_TEST_JOBS workers; omits -O1 duplicates & QEMU aarch64).
 test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --fast --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/os/run_alienhal_platform_test.aln
 
 # Run AlienWeb regressions. Use WEB_TEST_ARGS='--full -j 4' to include the long fuzz and DST suites.
 test-web: build/alien-compiler build/alien build/alien-run build/alien-fmt
@@ -3423,7 +3423,7 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 verify-os-unified-extract: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_unified_extract_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/os/run_os_unified_extract_test.aln --require-lean
 
 # Verify the Typed Alien-S extracted Lean 4 proof suites in bench/verify/alien_s/ (0-drift live
 # alien-lean --alien-s --check on AlienSModel/ExtractedA64Hal/ExtractedRuntimeLeaves, isolated LEAN_PATH,
@@ -3448,7 +3448,7 @@ verify-hw-leaves: build/alien-compiler build/alien build/alien-run
 verify-os-capstone: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_capstone_verify_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/os/run_os_capstone_verify_test.aln --require-lean
 
 # Verify the AlienFS Proven Access Lean 4 proofs (bench/verify/os/{OsAccessExtracted,OsAccessSafety,
 # OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os_access.aln, byte-exact
@@ -3536,12 +3536,12 @@ VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/
 test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_v2_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_store_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_broker_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_integrations_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_v2_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 # Verify AlienKey Vault Lean 4 formal proofs (bench/verify/vault/*, 9 files, 139 public / 159 total, 0 sorry).
@@ -3552,12 +3552,12 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_v2_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_vault_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_store_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_broker_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_integrations_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_v2_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -3569,36 +3569,36 @@ verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/
 	[ -f bench/verify/whole_v4/OsWholeSystemSafetyV4.lean ] || { echo "ERROR: missing bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/whole_v4/OsWholeSystemV4Extracted.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/whole_v4/OsWholeSystemSafetyV4.lean; \
-	build/alien-run --lib-dir lib tests/run_os_whole_access_test.aln --require-lean $(ALIENFS_MODULARITY_BASE_ARGS); \
+	build/alien-run --lib-dir lib tests/os/run_os_whole_access_test.aln --require-lean $(ALIENFS_MODULARITY_BASE_ARGS); \
 	build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --check bench/verify/os/AlienOsWholeSystemCert.lean
 
 # Lean-free subset (--no-lean: Lean is never invoked): kernel discipline, auditor canonical passes, negative manifests,
 # scalar parity, modularity.
 test-os-whole-access: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_whole_access_test.aln --no-lean $(ALIENFS_MODULARITY_BASE_ARGS)
+	build/alien-run --lib-dir lib tests/os/run_os_whole_access_test.aln --no-lean $(ALIENFS_MODULARITY_BASE_ARGS)
 
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
 # re-extraction from lib/os_boot_access.aln, byte-exact cert emission from lib/os_boot_cert.aln, static gate,
 # lean -DwarningAsError=true, 100% #print axioms, byte-exact Appendix D witnesses, runtime mutation gate, B0
-# bounds and B4/B15/B16/B22 sequences, negative tests), then tests/run_os_bpk_codec_test.aln (the boot-pkg codecs,
+# bounds and B4/B15/B16/B22 sequences, negative tests), then tests/os/run_os_bpk_codec_test.aln (the boot-pkg codecs,
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
-# every Appendix C vector they own), then tests/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
+# every Appendix C vector they own), then tests/os/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
 # transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
-# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/run_os_keystore_tpm_s1_test.aln
+# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/os/run_os_keystore_tpm_s1_test.aln
 # (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
 # creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
 # emulator; external reference TPM simulator hostile-transport validation remains pending), then
-# tests/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
+# tests/os/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
 # ET_EXEC ELF64 admission across 13 negative classes, lib/os_boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
 # phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end), then
-# tests/run_os_keystore_tpm_test.aln and tests/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
+# tests/os/run_os_keystore_tpm_test.aln and tests/os/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
 # MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os_keystore.aln KeystoreCap broker,
 # opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis), then
-# tests/run_os_init_test.aln (lib/os_boot_policy.aln + lib/os_boot_policy_wire.aln companion decoders, lib/os_init.aln
+# tests/os/run_os_init_test.aln (lib/os_boot_policy.aln + lib/os_boot_policy_wire.aln companion decoders, lib/os_init.aln
 # supervisor core, lib/os_init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/
-# strict-runtime CLI), then tests/run_os_bpk_modularity_test.aln (Section 2.1/2.2/2.3 module LOC caps, One-Reader AST
+# strict-runtime CLI), then tests/os/run_os_bpk_modularity_test.aln (Section 2.1/2.2/2.3 module LOC caps, One-Reader AST
 # closure rules across all 9 profiles & 17 negative probes, recursive dotted shadow scan, 10 ELF64 -g .symtab extent
 # probes incl. real stage1.aln & T2-native-noTPM, Stage 1 binary tree-shaken trap/module audit, byte-exact Wasm32
 # Table/name/Element/trampoline/strip-parity audit, live Node.js run, and env -i isolated bpk-scoped CRYPTO_HITS=0
@@ -3615,31 +3615,31 @@ endif
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_boot_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_boot_m5_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_boot_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_boot_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_boot_m5_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/os/run_boot_protocol_model_check.aln --check; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_tcb_mir_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_init_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_codec_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_tcb_mir_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_vboot_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_keystore_tpm_s1_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_stage1_commit_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_keystore_tpm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_keystore_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_init_test.aln; \
 	td=$$(mktemp -d); trap 'rm -rf -- "$$td"' EXIT; \
 	build/alien --acr -O2 --lib-dir lib --file tests/run_os_keystore_tpm_sim_test.aln --out-elf "$$td/tpm_sim_test"; \
 	"$$td/tpm_sim_test"; \
-	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_m5_tpm_sim_test.aln --out-elf "$$td/m5_tpm_sim_test"; \
+	build/alien --acr -O2 --lib-dir lib --file tests/os/run_os_bpk_m5_tpm_sim_test.aln --out-elf "$$td/m5_tpm_sim_test"; \
 	"$$td/m5_tpm_sim_test"; \
 	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_ota_tls_test.aln --out-elf "$$td/ota_tls_test"; \
 	"$$td/ota_tls_test"; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_real_validation_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_m5_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS); \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_real_validation_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_kvm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_spine_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_m5_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS); \
 	build/alien-run --lib-dir lib examples/alien_os/bpk_lab/render_showcase_gif.aln --check
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
@@ -3654,18 +3654,18 @@ bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir
 verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_dev_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_platform_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln
+	build/alien-run --lib-dir lib tests/os/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_auth_rng_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_drivers_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_capstone_a64_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_freestanding_t0_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1), R1+R2 wrapper state machines, Section 3.3/4.2/7.7
 # protocol state machines, and Section 5/8 compositor & media state machines: runtime witnesses, AOSD1 golden vector,
@@ -3674,11 +3674,11 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_proto_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_media_comp_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_v2_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_end2end_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_hw_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_proto_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_media_comp_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_v2_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_end2end_test.aln --require-lean; \
 	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/desktop_audio_dsp.aln --out-dir "$$TD"; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$TD/alien_audio_dsp.cert.lean"
@@ -3687,21 +3687,21 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_ui_proto_sm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_ui_media_comp_sm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_ui_v2_sm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_hw_sm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_proto_sm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_media_comp_sm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_ui_v2_sm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_hw_a64_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_desktop_svc_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_kvm_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_a64_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
 	NODE_BIN=$$(command -v node 2>/dev/null || true); if [ -n "$$NODE_BIN" ]; then NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln && NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln && NODE_BIN="$$NODE_BIN" build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln; else echo "[SKIP] tests/web/desktop_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_vault_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.aln: node not found"; fi
-	build/alien-run --lib-dir lib tests/run_os_pkg_verify_wasm_test.aln
+	build/alien-run --lib-dir lib tests/os/run_os_pkg_verify_wasm_test.aln
 	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1
@@ -3733,85 +3733,85 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wpa3_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_tcp_srv_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_dualstack_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_v4_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_v4_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_failover_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_v3_policy_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_srv_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_dualstack_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_hal_link_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_browser_tab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_quic_v1_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_h2_doh_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wasm_tab_v2_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_e2e_interop_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_fuzz_security_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_quic_v1_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_h2_doh_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wasm_tab_v2_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_e2e_interop_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_fuzz_security_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_freestanding_test.aln --require-lean
 
 # Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, HW-HAL link/Roughtime, native TLS 1.3 / T1-TLS, and freestanding leaves.
 test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_crypto_wl_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wpa3_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_ble_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_e2e_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_parity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_tcp_srv_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_dualstack_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_v4_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_v4_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpan_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wwan_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_failover_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_e2e_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_parity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_lab_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_v3_policy_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_srv_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_dualstack_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_aliennet_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_hal_link_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_browser_tab_test.aln; \
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	build/alien --acr --lib-dir lib --file tests/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
+	build/alien --acr --lib-dir lib --file tests/os/net/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
 	"$$tmp/os_net_v2_transports_test"; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_quic_v1_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_h2_doh_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_wasm_tab_v2_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_e2e_interop_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_fuzz_security_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_quic_v1_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_h2_doh_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_wasm_tab_v2_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_e2e_interop_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_fuzz_security_test.aln; \
+	build/alien-run --lib-dir lib tests/os/net/run_os_net_freestanding_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check; \
 	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
@@ -3865,18 +3865,18 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
-	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_leaf_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_auth_rng_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_drivers_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_alienhal_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
+	build/alien-run --lib-dir lib tests/os/run_os_hal_freestanding_t0_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock
@@ -3889,7 +3889,7 @@ bench-alienhal: build/alien-compiler build/alien build/alien-run
 # Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
 test-os-unified: build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_unified_test.aln
+	build/alien-run --lib-dir lib tests/os/run_os_unified_test.aln
 
 # Run the AlienOS Capstone Wave-1 full adversarial & positive KVM suite (preflight, offline packer/leaf gates,
 # 4-vCPU KVM verified boot + FloorPort + AlienFS persistence + cold reboot, NEG-1/2/3/7D/8, strict VMM CLI).
@@ -3901,43 +3901,43 @@ test-os-capstone: build/alien build/alien-compiler build/alien-ir-verify build/a
 # execution under qemu-aarch64, Tier-2 freestanding clang EM_AARCH64 compile gate, and A64-T8 honest gating).
 test-os-unified-a64: build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_unified_a64_test.aln --require-a64-user
+	./build/alien-run --lib-dir lib tests/os/run_os_unified_a64_test.aln --require-a64-user
 # AlienOS Capstone V2.1 (W1/W2/W3) live KVM vTPM 2.0 CRB, KeystoreCap, AOSKBLK1 CoW & C-PQ1 test suite.
 test-os-capstone-v21: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_v21_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_v21_test.aln --require-kvm
 
 # AlienOS Capstone V2.1 real in-guest Post-Quantum Stage-1 (CAPSTONE_PQ_STAGE1=1) & live KVM NEG-13 matrix.
 test-os-capstone-pq: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	W=$$(mktemp -d "$${TMPDIR:-/dev/shm}/alien_os_capstone_pq.XXXXXX" 2>/dev/null || mktemp -d); \
 	trap 'rm -rf "$$W"' EXIT; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_v21_test.aln --pq --require-kvm "$$W"
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_v21_test.aln --pq --require-kvm "$$W"
 
 # AlienOS Capstone live KVM (V1 + V2.1) -> AOSW1/AOSWS1 Whole-OS Proven Access bridge suite.
 test-os-capstone-aosw1: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_aosw1_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_aosw1_test.aln --require-kvm
 
 # AlienOS Capstone live KVM V2.1 TPM-anchor -> AOSW3 Whole-OS Proven Access V3 audit + 12-case hostile mutation matrix.
 test-os-capstone-aosw3: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_aosw3_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_aosw3_test.aln --require-kvm
 
 # AlienOS Capstone live KVM V2.1 TPM-anchor -> AOSW4 Whole-OS Proven Access V4 host-bound audit + Lean cert + 17-case hostile matrix.
 test-os-capstone-aosw4: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_aosw4_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_aosw4_test.aln --require-kvm
 
 test-os-capstone-dyn-pkg: build/alien build/alien-compiler build/alien-ir-verify build/alien-run build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_capstone_dyn_pkg_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_capstone_dyn_pkg_test.aln --require-kvm
 
 # Pure Typed Alien-S web unikernel: --verify-ir build, then live /dev/kvm + vhost-net raw-frame wire conformance
 # (1 and 4 vCPUs, poll and halt) inside a private user + network namespace (needs /dev/kvm, /dev/vhost-net, go).
 test-os-uk-web: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/run_os_uk_web_test.aln --require-kvm
+	./build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln --require-kvm
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean),
 # zero-drift alien-lean extracted proofs for all 4 embedded reference modules (bench/verify/interlock/EmbeddedKitProofs.lean),
@@ -3948,7 +3948,7 @@ verify-interlock: build/alien-compiler build/alien build/alien-run build/alien-l
 	bench/verify/interlock/Crc8FrameExtracted.lean bench/verify/interlock/PowerBudgetExtracted.lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_interlock_verify_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/os/run_interlock_verify_test.aln --require-lean
 
 # Regenerate the checked-in extracted bridge modules (bench/verify/crypto/*Extracted.lean and shared extracted
 # modules such as bench/verify/db/AlienDbExtracted.lean) from shipped sources with alien --expand-macros +

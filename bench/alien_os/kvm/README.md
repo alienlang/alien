@@ -122,7 +122,7 @@ The equal-algorithm audit used `taskset -c 16-19` with CPU 16: three VMM process
 Run the standalone K1 security and parity regression suite from the repository root (`--require-kvm` fails closed if any KVM check skips; a host without CPUID UMIP reports the UMIP witness as an explicit host-feature `[SKIP]` instead of failing):
 
 ```sh
-taskset -c 24-27 ./build/alien-run --lib-dir lib tests/run_os_kvm_test.aln --require-kvm
+taskset -c 24-27 ./build/alien-run --lib-dir lib tests/os/run_os_kvm_test.aln --require-kvm
 ```
 
 It passes 22/22 checks with 0 skips on a UMIP-capable KVM host:
@@ -156,7 +156,7 @@ All 5 functional workloads stay below `1.000x` after the hardening. Every before
 - **[`kvm_os_kernels.aln`](kvm_os_kernels.aln):** Typed Alien-S handlers, x86-64 ELF emitter, both MIR dumps, routine map and export wrapper, and the verification and byte-binding gate
 - **[`kvm_os_inline.aln`](kvm_os_inline.aln):** AIR-L call-leaf inliner used by the kernel image build (re-verified before codegen)
 - **[`../run_kvm_bench.aln`](../run_kvm_bench.aln):** Driver: clears stale outputs, stages and publishes verified images, pools samples, checks checksums, and optionally writes JSON
-- **[`../../../tests/run_os_kvm_test.aln`](../../../tests/run_os_kvm_test.aln):** Standalone K1 hardening and functional regression suite (`--require-kvm`)
+- **[`../../../tests/os/run_os_kvm_test.aln`](../../../tests/os/run_os_kvm_test.aln):** Standalone K1 hardening and functional regression suite (`--require-kvm`)
 
 ## Method
 

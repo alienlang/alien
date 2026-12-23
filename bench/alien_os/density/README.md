@@ -143,7 +143,7 @@ The main runner still uses `ALIEN_ACR_TC_CACHE=0` for full-batch ACR and `1024` 
 Run the standalone K4 KVM security and parity regression suite from the repository root (`--require-kvm` fails closed if any KVM check skips):
 
 ```sh
-taskset -c 16-19 ./build/alien-run --lib-dir lib tests/run_os_density_test.aln --require-kvm
+taskset -c 16-19 ./build/alien-run --lib-dir lib tests/os/run_os_density_test.aln --require-kvm
 ```
 
 The standalone runner validates 18 end-to-end checks (0 skips on KVM hosts with CPUID UMIP):
