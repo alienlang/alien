@@ -12,7 +12,7 @@
           dns-frame-tcp-fast dns-unframe-tcp-at-fast dns-unframe-tcp-all-fast dns-unframe-tcp-fast dns-unframe-tcp-exact-fast enc-code-err
           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
           valid-wire-labels-fast? valid-wire-full? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
-          modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire
+          modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire dec-name-comp-wire
           CompTab comp-tab-new comp-plan-wire comp-record-wire emit-planned-name)
 
   ;; Appends a big-endian uint16 to sb inline (caller has checked room).
@@ -700,6 +700,33 @@
           ((and (fx= n 1) (fx= (byte s 0) 46)) (res/Ok (bytes-byte 0)))
           ((fx= (byte s 0) 46) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty leading label")))
           (t (parse-name-wire-loop s 0 n (strbuf-new (fx+ n 2))))))))
+  ;; Multi-hop compressed wire-name decoder returning (values wire-str next-pos used-nb err) for 2+ hop chains.
+  (def dec-name-comp-wire ((wire str) (cur i64) (np-hops i64) (sb !strbuf) (visited (map i64 bool))
+                           (used-nb i64) (cfg i64)) -> (values str i64 i64 str)
+    (let ((pkt-len (string-length wire)) (max-nb (fxand (fxshr cfg 12) 2097151)))
+      (if (fx>= cur pkt-len) (values "" 0 0 "dns: truncated domain name")
+        (let* ((b (byte wire cur)) (tag (fxand b 192)))
+          (cond
+            ((fx= b 0)
+             (let* ((wlen (fx+ (strbuf-len sb) 1)) (nu (fx+ used-nb wlen)))
+               (cond ((fx> wlen 255) (values "" 0 0 "dns: domain name exceeds 255 wire bytes"))
+                     ((fx> nu max-nb) (values "" 0 0 "dns: total decompressed name bytes exceeds max-name-bytes"))
+                     (t (values (strbuf-to-str (strbuf-push-byte! sb 0)) (fxshr np-hops 16) nu "")))))
+            ((fx= tag 0)
+             (let ((cnext (fx+ (fx+ cur 1) b)))
+               (cond ((fx> cnext pkt-len) (values "" 0 0 "dns: truncated domain label"))
+                     ((fx> (fx+ (strbuf-len sb) (fx+ 1 b)) 254) (values "" 0 0 "dns: domain name exceeds 255 wire bytes"))
+                     (t (dec-name-comp-wire wire cnext np-hops (strbuf-push-slice! sb wire cur cnext) visited used-nb cfg)))))
+            ((fx= tag 192)
+             (if (fx> (fx+ cur 2) pkt-len) (values "" 0 0 "dns: truncated compression pointer")
+               (let* ((ptr (fxand (bytes-u16be-at wire cur) 16383)) (nhops (fx+ (fxand np-hops 65535) 1)))
+                 (cond ((or (fx= ptr cur) (has visited cur) (has visited ptr)) (values "" 0 0 "dns: compression pointer cycle"))
+                       ((fx< ptr 12) (values "" 0 0 "dns: compression pointer targets header"))
+                       ((fx>= ptr pkt-len) (values "" 0 0 "dns: compression pointer out of bounds"))
+                       ((and (fx= (fxand cfg 8) 0) (fx>= ptr cur)) (values "" 0 0 "dns: forward compression pointer not allowed"))
+                       ((fx> nhops (fxand (fxshr cfg 4) 255)) (values "" 0 0 "dns: compression pointer hop limit exceeded"))
+                       (t (dec-name-comp-wire wire ptr (fxor (fxand np-hops -65536) nhops) sb (put visited cur t) used-nb cfg))))))
+            (t (values "" 0 0 "dns: reserved label type (0x40/0x80)")))))))
   ;; Extracts one TCP length-prefixed frame from buf (<= 64 MiB), returning (Ok (cons payload remainder)).
   (def (dns-unframe-tcp-fast a) ((buf a)) -> (res/Result (pair str str) str)
     (match (dns-unframe-tcp-at-fast buf 0) ((res/Err e) (res/Err e))
