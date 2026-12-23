@@ -11,6 +11,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -19,10 +20,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_dcn_wide_test: " who ": " (format-sexp r)))))
-
-;; True when thunk raises an error (fail-closed guard check).
-(def- raises-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 ;; Returns first index of needle in hay, or (len hay) when absent.
 (def- idx-or-end ((hay str) (needle str)) -> i64
@@ -41,30 +38,6 @@
 (def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
   (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
-;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
-(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
-  (let ((p (sh/which name)))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
-      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
-      (t ""))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
-
-;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp v) (equal v "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp v) (equal v "1"))))
-
 ;; True when ALIEN_CR19_SANITIZE=1 is set.
 (def- sanitize-required-p () -> bool (!fs-ro !exec !try)
   (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
@@ -74,19 +47,12 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, Auto-Dispatch, PTX Guards & 64x ptxas
 ;; ---------------------------------------------------------------------------
 
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
-
 ;; Verifies lib/ml/cuda_dcn_tc_wide.aln and lib/ml/cuda_dcn_tc_dw.aln pass --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "lib/ml/cuda_dcn_tc_wide.aln"))
          (src-dw (read-file "lib/ml/cuda_dcn_tc_dw.aln"))
-         (_nd (check "0 !dyn in cuda_dcn_tc_wide.aln" (fx= (count-code-lines (s/split-lines src) "!dyn" 0) 0)))
-         (_nd2 (check "0 !dyn in cuda_dcn_tc_dw.aln" (fx= (count-code-lines (s/split-lines src-dw) "!dyn" 0) 0)))
+         (_nd (check "0 !dyn in cuda_dcn_tc_wide.aln" (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
+         (_nd2 (check "0 !dyn in cuda_dcn_tc_dw.aln" (fx= (mh/count-code-lines (s/split-lines src-dw) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe
                (cat "(import ml.cuda_dcn_tc_wide :as w)\n"
@@ -122,9 +88,9 @@
   (check "not eligible M=32" (not (w/dcn-tc-wide-eligible-p 32 128)))
   (check "not eligible D=96" (not (w/dcn-tc-wide-eligible-p 128 96)))
   (check "not eligible D=136" (not (w/dcn-tc-wide-eligible-p 128 136)))
-  (check "bad dt raises" (raises-p (lambda () (w/dcn-tc-wide-fwd-name 'f32 t 'f32))))
-  (check "bad bdt raises" (raises-p (lambda () (w/dcn-tc-wide-fwd-ptx 'bf16 t 'f16))))
-  (check "bad arch raises" (raises-p (lambda () (w/dcn-tc-wide-fwd-ptx-for "sm_75" 'bf16 t 'f32))))
+  (check "bad dt raises" (mh/fails-p (lambda () (w/dcn-tc-wide-fwd-name 'f32 t 'f32))))
+  (check "bad bdt raises" (mh/fails-p (lambda () (w/dcn-tc-wide-fwd-ptx 'bf16 t 'f16))))
+  (check "bad arch raises" (mh/fails-p (lambda () (w/dcn-tc-wide-fwd-ptx-for "sm_75" 'bf16 t 'f32))))
   (check "grid-x 2048x1024 == 256" (fx= (w/dcn-tc-wide-grid-x 2048 1024) 256))
   (check "grid-x 128x128 == 2" (fx= (w/dcn-tc-wide-grid-x 128 128) 2))
   (check "block == 128, smem == 0" (and (fx= (w/dcn-tc-wide-block) 128) (fx= (w/dcn-tc-wide-smem-bytes) 0)))
@@ -263,7 +229,7 @@
 
 ;; Audits all 27 wide/aux variants and compiles 108x ptxas matrix (sm_80/86 + native sm_90 on sm_90/100).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ptxas (find-cuda-tool "ptxas")))
+  (let ((ptxas (mh/find-cuda-tool "ptxas")))
     (check-wide-dt-tb! ptxas dir 'bf16 t)
     (check-wide-dt-tb! ptxas dir 'bf16 nil)
     (check-wide-dt-tb! ptxas dir 'f16 t)
@@ -967,23 +933,12 @@
   (write-file (cat dir "/alien_dcn_tc_wide_bwd_dw_red4_f16.ptx") (w/dcn-tc-wide-bwd-dw-red4-ptx 'f16))
   t)
 
-;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
-(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
-  (if (null tools) t
-    (let* ((tl (car tools))
-           (cmd (if (equal tl "racecheck")
-                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
-                  (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
-           (rs (sh/exec-cmd cmd "")))
-      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
-      (run-sanitizers! cs bpath dir (cdr tools)))))
-
 ;; Writes the PTX files needed by the C11 driver and runs it + compute-sanitizer; returns t if GPU ran, nil if skipped.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (find-cc))
-         (cs (find-cuda-tool "compute-sanitizer")))
+  (let* ((cc (mh/find-cc))
+         (cs (mh/find-cuda-tool "compute-sanitizer")))
     (if (equal cc "")
-      (if (cuda-required-p) (error "m13_cr19_dcn_wide_test: no C compiler found")
+      (if (mh/cuda-required-p) (error "m13_cr19_dcn_wide_test: no C compiler found")
         (progn (print "[SKIP] gpu_cr19_dcn_wide: C compiler not found") nil))
       (let* ((_k1 (write-file (cat dir "/alien_dcn_tc_wide_fwd_bf16_nk_bf32.ptx") (w/dcn-tc-wide-fwd-ptx 'bf16 t 'f32)))
              (_k2 (write-file (cat dir "/alien_dcn_tc_wide_fwd_bf16_kn_bbf16.ptx") (w/dcn-tc-wide-fwd-ptx 'bf16 nil 'bf16)))
@@ -1000,7 +955,7 @@
           (print (at rr 1))
           (cond
             ((fx= code 77)
-             (if (cuda-required-p) (error "m13_cr19_dcn_wide_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+             (if (mh/cuda-required-p) (error "m13_cr19_dcn_wide_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
                nil))
             (t
              (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
@@ -1009,7 +964,7 @@
                  (error "m13_cr19_dcn_wide_test: ALIEN_CR19_SANITIZE=1 but compute-sanitizer not found")
                  (print "[SKIP] cr19_sanitizer: compute-sanitizer not found"))
                (progn
-                 (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                 (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
                  (print "[OK] cr19_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
              t)))))))
 
@@ -1019,10 +974,6 @@
     (let* ((k (car ks)) (nm (d/dcntcdynkspec-name k))
            (kid (ok nm (rt/rt-kernel-load-ptx sess nm (d/dcntcdynkspec-ptx k) (d/dcntcdynkspec-block k)))))
       (load-ks! sess (cdr ks) (put acc nm kid)))))
-
-;; Frees a list of device handles.
-(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
 
 ;; Fills an f32-vec with deterministic pseudo-random values in [-sc, sc].
 (def- fill-rnd! ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
@@ -1045,18 +996,6 @@
     ((eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h)))
     ((eq dt 'f16) (ok "dl-f16" (rt/rt-download-f16 sess h)))
     (t (ok "dl-f32" (rt/rt-download-f32 sess h)))))
-
-;; True when two f32-vecs are bit-for-bit identical across n elements.
-(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
-
-;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
 ;; Computes squared relative L2 error ||a - b||_2^2 / (||b||_2^2 + 1e-12) across n elements.
 (def- rel-l2-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (se f64) (sb f64)) -> f64
@@ -1093,16 +1032,16 @@
          (e-db1 (rel-l2-go (dl-f32! sess (at op 4) 'f32) (dl-f32! sess (at of 5) 'f32) 0 d 0.0 0.0))
          (e-dw2 (rel-l2-go (dl-f32! sess (at op 5) dt) (dl-f32! sess (at of 6) dt) 0 dd 0.0 0.0))
          (e-db2 (rel-l2-go (dl-f32! sess (at op 6) 'f32) (dl-f32! sess (at of 7) 'f32) 0 d 0.0 0.0)))
-    (check (cat tag " out bit-exact") (f32-eq-p (dl-f32! sess (at op 0) dt) (dl-f32! sess (at of 0) dt) 0 bd))
+    (check (cat tag " out bit-exact") (mh/f32-eq-p (dl-f32! sess (at op 0) dt) (dl-f32! sess (at of 0) dt) 0 bd))
     (check (cat tag " dw0 rel-l2") (f64< e-dw0 tol2))
     (check (cat tag " db0 rel-l2") (f64< e-db0 tol2))
     (check (cat tag " dw1 rel-l2") (f64< e-dw1 tol2))
     (check (cat tag " db1 rel-l2") (f64< e-db1 tol2))
     (check (cat tag " dw2 rel-l2") (f64< e-dw2 tol2))
     (check (cat tag " db2 rel-l2") (f64< e-db2 tol2))
-    (free-hs! sess of) (free-hs! sess op)
+    (mh/free-all! sess of) (mh/free-all! sess op)
     (rt/rt-plan-free sess pid-f) (rt/rt-plan-free sess pid-p)
-    (free-hs! sess ins)
+    (mh/free-all! sess ins)
     t))
 
 ;; Verifies params-only (wide fused bwd_dx_prep) matches full plan across bf16/f16 x nk/kn.
@@ -1140,10 +1079,10 @@
          (ot (ok "pp-rt" (rt/rt-plan-run sess pid-t (cons x0 (cons do0 wbs)) nil)))
          (vi (dl-f32! sess (car oi) 'bf16))
          (vt (dl-f32! sess (car ot) 'bf16)))
-    (check (cat "L=" (str l) " infer ping-pong bit-exact") (f32-eq-p vi vt 0 bd))
-    (free-hs! sess oi) (free-hs! sess ot)
+    (check (cat "L=" (str l) " infer ping-pong bit-exact") (mh/f32-eq-p vi vt 0 bd))
+    (mh/free-all! sess oi) (mh/free-all! sess ot)
     (rt/rt-plan-free sess pid-i) (rt/rt-plan-free sess pid-t)
-    (free-hs! sess (cons x0 (cons do0 wbs)))
+    (mh/free-all! sess (cons x0 (cons do0 wbs)))
     t))
 
 ;; Verifies inference ping-pong parity across L=1..5 layers.
@@ -1164,7 +1103,7 @@
                             (d i64) (dd i64) (i i64)) -> bool (!try)
   (if (null g1) t
     (let ((p1 (car g1)) (p2 (car g2)))
-      (check (cat "L=4 po A/B/A dw" (str i) " bit-exact") (f32-eq-p (car p1) (car p2) 0 dd))
+      (check (cat "L=4 po A/B/A dw" (str i) " bit-exact") (mh/f32-eq-p (car p1) (car p2) 0 dd))
       (check (cat "L=4 po A/B/A db" (str i) " < 1e-6 rel (zero_db4)") (f64< (rel-l2-go (cdr p1) (cdr p2) 0 d 0.0 0.0) 1e-12))
       (check-po-aba-layers! (cdr g1) (cdr g2) d dd (fx+ i 1)))))
 
@@ -1190,12 +1129,12 @@
          (vp2 (dl-f32! sess (at op2 0) 'bf16))
          (g2 (dl-po-grads! sess op2 0 l nil)))
     (check "L=4 po plan loads zero_db4" (has kp (w/dcn-tc-wide-zero-db-name)))
-    (check "L=4 po A != B" (not (f32-eq-p vp1 vpb 0 bd)))
-    (check "L=4 po A/B/A out bit-exact" (f32-eq-p vp1 vp2 0 bd))
+    (check "L=4 po A != B" (not (mh/f32-eq-p vp1 vpb 0 bd)))
+    (check "L=4 po A/B/A out bit-exact" (mh/f32-eq-p vp1 vp2 0 bd))
     (check-po-aba-layers! g1 g2 d dd 0)
-    (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
+    (mh/free-all! sess op1) (mh/free-all! sess opb) (mh/free-all! sess op2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (cons xa (cons xb (cons do1 (cons do2 wbs)))))
+    (mh/free-all! sess (cons xa (cons xb (cons do1 (cons do2 wbs)))))
     t))
 
 ;; Live eligible B=512 D=128 params-only CUDA-Graph A/B/A replay test in nk/kn layouts (exercises bwd_dw4+red4 for L=4 and shared ws bwd_dw+red for L=2).
@@ -1222,12 +1161,12 @@
          (tag (cat "B=512 L=" (str l) (if tb " nk" " kn"))))
     (check (cat tag " loads wide bwd_dw")
            (has kp (if (fx>= l 4) (w/dcn-tc-wide-bwd-dw4-name 'bf16) (w/dcn-tc-wide-bwd-dw-name 'bf16))))
-    (check (cat tag " A != B") (not (f32-eq-p vp1 vpb 0 bd)))
-    (check (cat tag " A/B/A out bit-exact") (f32-eq-p vp1 vp2 0 bd))
+    (check (cat tag " A != B") (not (mh/f32-eq-p vp1 vpb 0 bd)))
+    (check (cat tag " A/B/A out bit-exact") (mh/f32-eq-p vp1 vp2 0 bd))
     (check-po-aba-layers! g1 g2 d dd 0)
-    (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
+    (mh/free-all! sess op1) (mh/free-all! sess opb) (mh/free-all! sess op2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (cons xa (cons xb (cons do1 (cons do2 wbs)))))
+    (mh/free-all! sess (cons xa (cons xb (cons do1 (cons do2 wbs)))))
     t))
 
 ;; Checks rel-l2 parity for all L layers of (dw_i, db_i) between params-only and full plan outputs.
@@ -1264,16 +1203,16 @@
          (tol2 (if (eq dt 'f16) 0.000036 0.000225)))
     (check (cat tag " loads bwd_dw4") (has kp (w/dcn-tc-wide-bwd-dw4-name dt)))
     (if (fx> (fxmod l 4) 0) (check (cat tag " loads remainder bwd_dw") (has kp (w/dcn-tc-wide-bwd-dw-name dt))) t)
-    (check (cat tag " out bit-exact") (f32-eq-p (dl-f32! sess (at op 0) dt) (dl-f32! sess (at of 0) dt) 0 bd))
+    (check (cat tag " out bit-exact") (mh/f32-eq-p (dl-f32! sess (at op 0) dt) (dl-f32! sess (at of 0) dt) 0 bd))
     (check-po-dw-parity-layers! sess op of dt d dd 0 l tol2 tag)
-    (free-hs! sess of) (free-hs! sess op)
+    (mh/free-all! sess of) (mh/free-all! sess op)
     (rt/rt-plan-free sess pid-f) (rt/rt-plan-free sess pid-p)
-    (free-hs! sess ins)
+    (mh/free-all! sess ins)
     t))
 
 ;; Live CUDA-Graph A/B/A replay test for wide infer & params-only train plans (out, dw, db) + L=1..5 ping-pong.
 (def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bpath (resolve-daemon!))
+  (let* ((bpath (mh/resolve-daemon!))
          (sess (ok "start" (rt/rt-start bpath "cuda")))
          (res (xa-try
                 (lambda ()
@@ -1311,19 +1250,19 @@
                          (vp2 (dl-f32! sess (at op2 0) 'bf16))
                          (dw0b (dl-f32! sess (at op2 1) 'bf16)) (db0b (dl-f32! sess (at op2 2) 'f32))
                          (dw1b (dl-f32! sess (at op2 3) 'bf16)) (db1b (dl-f32! sess (at op2 4) 'f32)))
-                    (check "infer A/B/A bit-exact" (f32-eq-p va1 va2 0 bd))
-                    (check "infer A != B" (not (f32-eq-p va1 vb 0 bd)))
-                    (check "params-only fwd matches infer" (f32-eq-p va1 vp1 0 bd))
-                    (check "params-only A != B" (not (f32-eq-p vp1 vpb 0 bd)))
-                    (check "params-only A/B/A out bit-exact" (f32-eq-p vp1 vp2 0 bd))
-                    (check "params-only A/B/A dw0 bit-exact" (f32-eq-p dw0a dw0b 0 dd))
-                    (check "params-only A/B/A dw1 bit-exact" (f32-eq-p dw1a dw1b 0 dd))
+                    (check "infer A/B/A bit-exact" (mh/f32-eq-p va1 va2 0 bd))
+                    (check "infer A != B" (not (mh/f32-eq-p va1 vb 0 bd)))
+                    (check "params-only fwd matches infer" (mh/f32-eq-p va1 vp1 0 bd))
+                    (check "params-only A != B" (not (mh/f32-eq-p vp1 vpb 0 bd)))
+                    (check "params-only A/B/A out bit-exact" (mh/f32-eq-p vp1 vp2 0 bd))
+                    (check "params-only A/B/A dw0 bit-exact" (mh/f32-eq-p dw0a dw0b 0 dd))
+                    (check "params-only A/B/A dw1 bit-exact" (mh/f32-eq-p dw1a dw1b 0 dd))
                     (check "params-only A/B/A db0 < 1e-6 rel (no stale doubling)" (f64< (rel-l2-go db0a db0b 0 d 0.0 0.0) 1e-12))
                     (check "params-only A/B/A db1 < 1e-6 rel (no stale doubling)" (f64< (rel-l2-go db1a db1b 0 d 0.0 0.0) 1e-12))
-                    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
-                    (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
+                    (mh/free-all! sess oa1) (mh/free-all! sess ob) (mh/free-all! sess oa2)
+                    (mh/free-all! sess op1) (mh/free-all! sess opb) (mh/free-all! sess op2)
                     (rt/rt-plan-free sess pid-i) (rt/rt-plan-free sess pid-p)
-                    (free-hs! sess (list xa xb do1 do2 w0 b0 w1 b1))
+                    (mh/free-all! sess (list xa xb do1 do2 w0 b0 w1 b1))
                     (check-po-l4-aba! sess)
                     (check-po-dw-aba! sess 4 t)
                     (check-po-dw-aba! sess 4 nil)
@@ -1632,9 +1571,9 @@
       (gate-contracts!)
       (gate-guard-eval!)
       (gate-ptx-matrix! dir)
-      (if (cuda-enabled-p)
+      (if (mh/cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
-        (if (cuda-required-p)
+        (if (mh/cuda-required-p)
           (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
           (print "[SKIP] gpu_cr19_dcn_wide: CUDA_VISIBLE_DEVICES is empty")))
       (print "M13_CR19_DCN_WIDE_PASS")

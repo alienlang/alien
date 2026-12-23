@@ -30,6 +30,7 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -38,15 +39,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr14_optim_guard_fused_test " label ": " (format-sexp r)))))
-
-;; True when thunk raises an error.
-(def- raises-p ((f (fn () any))) -> bool !try
-  (eq (at (xa-try f) 0) 'err))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Source text without comment lines.
 (def- code-of ((src str)) -> str
@@ -95,8 +87,8 @@
 
 ;; Verifies the --caps none build and zero !dyn.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (check "0 !dyn in cuda_optim_guard_fused" (fx= 0 (count-sub (code-of (read-file "lib/ml/cuda_optim_guard_fused.aln")) "!dyn" 0 0)))
-  (check "0 !dyn in optim_guard" (fx= 0 (count-sub (code-of (read-file "lib/ml/optim_guard.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in cuda_optim_guard_fused" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_optim_guard_fused.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in optim_guard" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/optim_guard.aln")) "!dyn" 0 0)))
   (if (not (sh/exec-p "build/alien"))
     (progn (print "[SKIP] Gate 1a --caps none probe: build/alien not found") t)
     (let* ((src (sh/path-join dir "caps_probe.aln"))
@@ -113,58 +105,58 @@
 ;; Fail-closed checks of the kernel emitters and the spec validator.
 (def- gate1-fail-closed! () -> bool (!io !try)
   (let ((d (list 'f32 'f32 'f32 'cast)))
-    (check "fc check 0 tensors" (raises-p (lambda () (ogf/ogf-check-ptx nil t t))))
-    (check "fc check 5 tensors" (raises-p (lambda () (ogf/ogf-check-ptx (list 'f32 'f32 'f32 'f32 'f32) t t))))
-    (check "fc check bad kind" (raises-p (lambda () (ogf/ogf-check-ptx (list 'f64) t t))))
-    (check "fc check state without book" (raises-p (lambda () (ogf/ogf-check-ptx (list 'f32) nil t))))
-    (check "fc update no parts" (raises-p (lambda () (ogf/ogf-update-ptx 'none 'none 'none 'none nil nil nil t))))
-    (check "fc update f64 param" (raises-p (lambda () (ogf/ogf-update-ptx 'f64 'f32 'none 'none nil nil nil t))))
-    (check "fc update i32 grad" (raises-p (lambda () (ogf/ogf-update-ptx 'f32 'i32 'none 'none nil nil nil t))))
-    (check "fc update f16 table" (raises-p (lambda () (ogf/ogf-update-ptx 'none 'none 'f16 'f32 nil nil nil t))))
-    (check "fc cast without dense" (raises-p (lambda () (ogf/ogf-update-ptx 'none 'none 'f32 'cast nil nil nil t))))
-    (check "fc cast of bf16 grad" (raises-p (lambda () (ogf/ogf-update-ptx 'f32 'bf16 'f32 'cast nil nil nil t))))
-    (check "fc non-resident param" (raises-p (lambda () (pair-spec (fake-guard "") "p:0" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc register moment" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "r:1" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc non-resident table" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "p:1" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc non-resident flag" (raises-p (lambda () (pair-spec (list "r:1" "h:2" "h:3" "h:4" "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc ctr == tick" (raises-p (lambda () (pair-spec (list "h:1" "h:2" "h:3" "h:3" "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc rows 0" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 0 64 0.0 d))))
-    (check "fc dim 0" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 0 0.0 d))))
-    (check "fc numel 0" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 0 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc cast grad ref mismatch" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:1" "h:9" 64 64 0.0 d))))
-    (check "fc cast rows*dim > numel" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4095 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc dts length" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 (list 'f32)))))
-    (check "fc eps 0" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 0.9 0.999 0.0 0.0)
+    (check "fc check 0 tensors" (mh/fails-p (lambda () (ogf/ogf-check-ptx nil t t))))
+    (check "fc check 5 tensors" (mh/fails-p (lambda () (ogf/ogf-check-ptx (list 'f32 'f32 'f32 'f32 'f32) t t))))
+    (check "fc check bad kind" (mh/fails-p (lambda () (ogf/ogf-check-ptx (list 'f64) t t))))
+    (check "fc check state without book" (mh/fails-p (lambda () (ogf/ogf-check-ptx (list 'f32) nil t))))
+    (check "fc update no parts" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'none 'none 'none 'none nil nil nil t))))
+    (check "fc update f64 param" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'f64 'f32 'none 'none nil nil nil t))))
+    (check "fc update i32 grad" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'f32 'i32 'none 'none nil nil nil t))))
+    (check "fc update f16 table" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'none 'none 'f16 'f32 nil nil nil t))))
+    (check "fc cast without dense" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'none 'none 'f32 'cast nil nil nil t))))
+    (check "fc cast of bf16 grad" (mh/fails-p (lambda () (ogf/ogf-update-ptx 'f32 'bf16 'f32 'cast nil nil nil t))))
+    (check "fc non-resident param" (mh/fails-p (lambda () (pair-spec (fake-guard "") "p:0" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc register moment" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "r:1" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc non-resident table" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "p:1" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc non-resident flag" (mh/fails-p (lambda () (pair-spec (list "r:1" "h:2" "h:3" "h:4" "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc ctr == tick" (mh/fails-p (lambda () (pair-spec (list "h:1" "h:2" "h:3" "h:3" "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc rows 0" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 0 64 0.0 d))))
+    (check "fc dim 0" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 0 0.0 d))))
+    (check "fc numel 0" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 0 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc cast grad ref mismatch" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:1" "h:9" 64 64 0.0 d))))
+    (check "fc cast rows*dim > numel" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4095 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc dts length" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 (list 'f32)))))
+    (check "fc eps 0" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 0.9 0.999 0.0 0.0)
                                                                           (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) (list 8) (ada-cfg 0.0) nil d))))
-    (check "fc beta1 1.0" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 1.0 0.999 1.0e-8 0.0)
+    (check "fc beta1 1.0" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 1.0 0.999 1.0e-8 0.0)
                                                                               (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) (list 8) (ada-cfg 0.0) nil d))))
-    (check "fc NaN lr" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg (f64/ 0.0 0.0) 0.9 0.999 1.0e-8 0.0)
+    (check "fc NaN lr" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg (f64/ 0.0 0.0) 0.9 0.999 1.0e-8 0.0)
                                                                            (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) (list 8) (ada-cfg 0.0) nil d))))
-    (check "fc numel list mismatch" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (adam-cfg)
+    (check "fc numel list mismatch" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (adam-cfg)
                                                                                         (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) nil (ada-cfg 0.0) nil d))))
-    (check "fc missing kernel id" (raises-p (lambda () (ogf/ogf-plan-lines (good-spec) nil (map)))))
-    (check "fc param == moment" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:5" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc table == param" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:5" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc sum == flag" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:1" 64 64 0.0 d))))
-    (check "fc grad == param" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "h:5" "h:6" "h:7" 4096 "h:8" "h:5" "h:9" 64 64 0.0 d))))
-    (check "fc inv == ctr" (raises-p (lambda () (pair-spec (fake-guard "h:3") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc h:05 aliases h:5" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:05" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc h:0 handle" (raises-p (lambda () (pair-spec (fake-guard "") "h:0" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc h:5x handle" (raises-p (lambda () (pair-spec (fake-guard "") "h:5x" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
-    (check "fc r:00 ref" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:00" "h:6" "h:7" 4096 "h:8" "r:00" "h:9" 64 64 0.0 d))))
-    (check "fc p:01 ref" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "p:01" "h:6" "h:7" 4096 "h:8" "p:01" "h:9" 64 64 0.0 d))))
-    (check "fc x:1 ref" (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "x:1" "h:6" "h:7" 4096 "h:8" "x:1" "h:9" 64 64 0.0 d))))
-    (check "ok h:5 vs h:6 canonical" (not (raises-p (lambda () (pair-spec (fake-guard "") "h:5" "r:10" "h:6" "h:7" 4096 "h:8" "r:10" "h:9" 64 64 0.0 d)))))
-    (check "fc eps underflows f32" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 0.9 0.999 1.0e-50 0.0)
+    (check "fc missing kernel id" (mh/fails-p (lambda () (ogf/ogf-plan-lines (good-spec) nil (map)))))
+    (check "fc param == moment" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:5" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc table == param" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:5" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc sum == flag" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:1" 64 64 0.0 d))))
+    (check "fc grad == param" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "h:5" "h:6" "h:7" 4096 "h:8" "h:5" "h:9" 64 64 0.0 d))))
+    (check "fc inv == ctr" (mh/fails-p (lambda () (pair-spec (fake-guard "h:3") "h:5" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc h:05 aliases h:5" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:0" "h:05" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc h:0 handle" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:0" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc h:5x handle" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5x" "r:0" "h:6" "h:7" 4096 "h:8" "r:0" "h:9" 64 64 0.0 d))))
+    (check "fc r:00 ref" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:00" "h:6" "h:7" 4096 "h:8" "r:00" "h:9" 64 64 0.0 d))))
+    (check "fc p:01 ref" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "p:01" "h:6" "h:7" 4096 "h:8" "p:01" "h:9" 64 64 0.0 d))))
+    (check "fc x:1 ref" (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "x:1" "h:6" "h:7" 4096 "h:8" "x:1" "h:9" 64 64 0.0 d))))
+    (check "ok h:5 vs h:6 canonical" (not (mh/fails-p (lambda () (pair-spec (fake-guard "") "h:5" "r:10" "h:6" "h:7" 4096 "h:8" "r:10" "h:9" 64 64 0.0 d)))))
+    (check "fc eps underflows f32" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 0.001 0.9 0.999 1.0e-50 0.0)
                                                                                        (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) (list 8) (ada-cfg 0.0) nil d))))
-    (check "fc lr * wd >= 1" (raises-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 2.0 0.9 0.999 1.0e-8 0.5)
+    (check "fc lr * wd >= 1" (mh/fails-p (lambda () (og/optim-guard-fused-step-spec "h:1" "h:2" "h:3" "h:4" "" (og/make-adamcfg 2.0 0.9 0.999 1.0e-8 0.5)
                                                                                   (list (og/make-adamparam "h:5" "r:0" "h:6" "h:7")) (list 8) (ada-cfg 0.0) nil d))))
     (print "[PASS] Gate 1b: fail-closed dtype / shape / resident-handle / cast / hyperparameter / missing-kernel checks")
     t))
 
 ;; Number of PTX .param entries of a kernel module.
 (def- ptx-nparams ((ptx str)) -> i64
-  (count-sub ptx ".param " 0 0))
+  (mh/count-sub ptx ".param " 0 0))
 
 ;; Launch arg count -> PTX param count (slices take ptr + len).
 (def- launch-nparams ((toks (list str)) (acc i64)) -> i64
@@ -477,7 +469,7 @@
       (t (check (cat "ptxas " arch " rc=" (str rc) ": " out) (fx= rc 0))
          (check (cat "ptxas " arch " warnings: " out) (not (s/contains out "warning")))
          (check (cat "ptxas " arch " stack / spill: " out) (no-stack-or-spill (s/split-lines out)))
-         (check (cat "ptxas " arch " kernel count") (fx= n (count-sub out "Compiling entry function" 0 0)))
+         (check (cat "ptxas " arch " kernel count") (fx= n (mh/count-sub out "Compiling entry function" 0 0)))
          t))))
 
 ;; ptxas -v certification of every variant across sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120.
@@ -502,30 +494,26 @@
 ;; GPU helpers
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; Fills v[i..n) with exact quantized values q/den for q in [-16, 16]; index bad gets bad-val.
 (def- qfill! ((v !f32-vec) (i i64) (n i64) (seed i64) (den f64) (bad i64) (bad-val f64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed)) (q (f64 (fx- (fxmod (fxshr nx 8) 33) 16)))
+    (let* ((nx (mh/lcg seed)) (q (f64 (fx- (fxmod (fxshr nx 8) 33) 16)))
            ((v1 !f32-vec) (put v i (if (fx= i bad) bad-val (f64/ q den)))))
       (qfill! v1 (fx+ i 1) n nx den bad bad-val))))
 
 ;; n quantized values (den 16 for X, 1024 for dY); bad >= 0 injects bad-val.
 (def- qgen ((n i64) (seed i64) (den f64) (bad i64) (bad-val f64)) -> f32-vec
-  (qfill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 11)) den bad bad-val))
+  (qfill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 11)) den bad bad-val))
 
 ;; Fills v[i..n) with values in (-scale, scale).
 (def- ufill! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed)) (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0)) ((v1 !f32-vec) (put v i (f64* scale u))))
+    (let* ((nx (mh/lcg seed)) (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0)) ((v1 !f32-vec) (put v i (f64* scale u))))
       (ufill! v1 (fx+ i 1) n nx scale))))
 
 ;; n uniform values in (-scale, scale).
 (def- ugen ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (ufill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 5)) scale))
+  (ufill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 5)) scale))
 
 ;; i32-vec of xs.
 (def- i32-of ((xs (list i64))) -> i32-vec
@@ -554,10 +542,6 @@
 ;; INFO field as an integer (-1 when absent).
 (def- info-int ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
   (let ((v (s/parse-int-strict (get-or (ok "INFO" (rt/rt-info sess)) k "")))) (if (null v) -1 v)))
-
-;; Frees every handle.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
 
 ;; Relative L2 distance of got from a float64 reference.
 (def- rel-l2 ((got f32-vec) (ref f64-vec) (i i64) (e2 f64) (r2 f64)) -> f64
@@ -744,7 +728,7 @@
 (def- legacy-steps! ((sess rt/RtSession) (pid i64) (xs (list i64)) (i i64) (n i64)) -> bool (!io !net !try)
   (if (fx>= i n) t
     (let ((rr (ok "legacy PLAN_RUN" (rt/rt-plan-run sess pid (list (at xs (variant i))) nil))))
-      (free-all! sess rr)
+      (mh/free-all! sess rr)
       (legacy-steps! sess pid xs (fx+ i 1) n))))
 
 ;; Bitwise W / m / v and near E agreement with the CR11 kernels (legacy plan on a copy of the state).
@@ -759,7 +743,7 @@
           (dv (ndiff (down! sess 'f32 (res-v r)) (down! sess 'f32 (res-v l)) 0 0))
           (er (rel-l2 (down! sess 'f32 (res-e r)) (widen! (f64-vec-make (fx* (cfg-k c) (cfg-n c)) 0.0) (down! sess 'f32 (res-e l)) 0) 0 0.0 0.0)))
       (rt/rt-plan-free sess pid)
-      (free-all! sess (list (res-x l) (res-xn l) (res-xi l) (res-dy l) (res-w l) (res-m l) (res-v l) (res-e l) (res-sm l) (res-flag l)
+      (mh/free-all! sess (list (res-x l) (res-xn l) (res-xi l) (res-dy l) (res-w l) (res-m l) (res-v l) (res-e l) (res-sm l) (res-flag l)
                             (res-st l) (res-ctr l) (res-tick l)))
       (check (cat (cfg-name c) ": W / m / v bit-identical to the CR11 kernels (" (str dw) "/" (str dm) "/" (str dv) " diffs)")
              (and (fx= dw 0) (fx= dm 0) (fx= dv 0)))
@@ -810,7 +794,7 @@
     (check (cat (cfg-name c) ": e_rel " (str e-rel)) (f64< e-rel e-tol))
     (if (cfg-legacy c) (legacy-diff! sess c r w0 e0) t)
     (free-plans! sess pids)
-    (free-all! sess (res-handles r))
+    (mh/free-all! sess (res-handles r))
     (let ((h1 (info-int sess "active_handles")))
       (check (cat (cfg-name c) ": handle leak " (str h0) " -> " (str h1)) (fx= h0 h1)))
     (print (cat "[PASS] " (cfg-name c) ": " (str applied) " applied / " (str (fx- steps applied)) " skipped, w_rel=" (str w-rel)
@@ -873,7 +857,7 @@
     (check "malformed counters publish flag 2" (fx= (at fb 0) 2))
     (check "malformed counters leave W untouched" (fx= 0 (ndiff wb0 wb1 0 0)))
     (rt/rt-plan-free sess pid) (rt/rt-plan-free sess pbad)
-    (free-all! sess (list g w m v fl st ct tk bad))
+    (mh/free-all! sess (list g w m v fl st ct tk bad))
     (check "gate2b handle leak" (fx= h0 (info-int sess "active_handles")))
     (print "[PASS] Gate 2b: first-run warm-up safety, canary bounds, malformed counters fail closed (flag 2, no update)")
     t))
@@ -918,7 +902,7 @@
                                                                 (fx> (ndiff e3g e3v 0 0) 0)))
     (check (cat "multi: Adagrad e_rel " (str q3)) (f64< q3 1.0e-4))
     (free-plans! sess (car comp))
-    (free-all! sess (append hs (list w1 m1 v1 w2 m2 v2 e3 s3 fl st ct tk)))
+    (mh/free-all! sess (append hs (list w1 m1 v1 w2 m2 v2 e3 s3 fl st ct tk)))
     (check "multi handle leak" (fx= h0 (info-int sess "active_handles")))
     (print (cat "[PASS] Gate 2b: multi-tensor step (3-grad check + 2 update launches) w_rel " (str q1) " / " (str q2) " e_rel " (str q3)))
     t))
@@ -982,14 +966,9 @@
       (print "[SKIP] Gate 2c daemon perf assertion (ALIEN_CR14_PERF_ASSERT=0)")
       (check (cat "daemon Micro 3 fused < 78 us/step (one RPC per step): " (str tf)) (f64< tf 78.0)))
     (rt/rt-plan-free sess lpid) (free-plans! sess pids3)
-    (free-all! sess (append (res-handles r) (list (res-x l) (res-xn l) (res-xi l) (res-dy l) (res-w l) (res-m l) (res-v l) (res-e l) (res-sm l)
+    (mh/free-all! sess (append (res-handles r) (list (res-x l) (res-xn l) (res-xi l) (res-dy l) (res-w l) (res-m l) (res-v l) (res-e l) (res-sm l)
                                                   (res-flag l) (res-st l) (res-ctr l) (res-tick l))))
     t))
-
-;; Finds a C compiler (gcc, cc, clang) or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
 
 ;; Content hash of the ext/ml C sources and ext/ml/kernels/*.aln leaves (cache key of the in-process library build).
 (def- rt-src-hash () -> str (!fs-ro)
@@ -1012,7 +991,7 @@
   (let ((env (sh/getenv-or "ALIEN_ML_RT_LIB" "")))
     (if (and (not (equal env "")) (sh/file-p env)) (sh/dirname env)
       (let* ((dir "ext/ml/build/cr14_lib") (so (sh/path-join dir "libalien_ml_rt.so")) (side (sh/path-join dir ".src.sha256"))
-             (h (rt-src-hash)) (cc (find-cc)))
+             (h (rt-src-hash)) (cc (mh/find-cc)))
         (cond
           ((and (sh/file-p so) (sh/file-p side) (equal (s/trim (read-file side)) h)) dir)
           ((equal cc "") nil)
@@ -1106,10 +1085,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES"))) (and (stringp cvd) (equal cvd ""))))
-
 ;; True when ALIEN_ML_REQUIRE_CUDA=1.
 (def- cuda-required-p () -> bool (!fs-ro !exec !try)
   (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
@@ -1145,7 +1120,7 @@
   (let* ((dir (sh/mktemp-dir "alien-cr14-w2"))
          (_g1a (gate1-caps! dir)) (_g1b (gate1-fail-closed!)) (_g1c (gate1-structure!)) (_g1d (gate1-ptxas! dir))
          (_g1e (gate1-guards!)))
-    (if (cuda-masked-p)
+    (if (mh/cuda-masked-p)
       (if (cuda-required-p)
         (error "CR14-W2: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
         (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty (CPU-CI)"))
