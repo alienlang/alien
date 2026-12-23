@@ -267,10 +267,10 @@
     (if (fx>= i dn) (let (((done (f64-vec 4096)) out)) done)
       (pad-dict-f64-4k dv (fx+ i 1) dn (put out i (f64-vec-ref dv i)))))
 
-  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for integers: 2 unaligned bytes-u64-at loads,
-  ;; zero-BCE (i64-vec 4096) lookup, raw untagged u64 lane copy (zero BigInt checks, exact 64-bit extrema), and
+  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for integers: param-0 PTW, 2 unaligned bytes-u64-at
+  ;; loads, zero-BCE (i64-vec 4096) lookup, raw untagged u64 lane copy (zero BigInt checks, exact 64-bit extrema), and
   ;; branchless u64 mx validation.
-  (def- fused-w12-i64 ((s str) (q0 i64) (dv (i64-vec 4096)) (out !i64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !i64-vec
+  (def- fused-w12-i64 ((out !i64-vec) (s str) (q0 i64) (dv (i64-vec 4096)) (base i64) (g i64) (ng i64) (mx i64)) -> !i64-vec
     (if (fx>= g ng) out
       (let* ((q (fx+ q0 (fx* g 12)))
              (umx (u64 mx))
@@ -294,8 +294,8 @@
               (let* (((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump e) e 0))))))
                      ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump f) f 0))))))
                      ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump g1) g1 0)))))))
-                (fused-w12-i64 s q0 dv (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump h) h 0)))))
-                               base (fx+ g 1) ng mx))))))))
+                (fused-w12-i64 (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump h) h 0)))))
+                               s q0 dv base (fx+ g 1) ng mx))))))))
 
   ;; Dispatches a 12-bit integer dictionary run through zero-BCE 8-lane bytes-u64-at fused-w12-i64 using chunk-hoisted dv4k.
   (def- fused-w12-i64-run ((s str) (q i64) (mx i64) (dv i64-vec) (dv4k (? (i64-vec 4096))) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
@@ -305,7 +305,7 @@
                ((or (null dv4k) (fx<= totg 0)) 0)
                ((fx<= (fx+ q (fx+ (fx* totg 12) 2)) (len s)) totg)
                (t (fx- totg 1))))
-           ((v !i64-vec) (if (or (fx= ng 0) (null dv4k)) out (fused-w12-i64 s q dv4k out i 0 ng mx))))
+           ((v !i64-vec) (if (or (fx= ng 0) (null dv4k)) out (fused-w12-i64 out s q dv4k i 0 ng mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-i64 s (fx+ q (fx* ng 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng 3)) hi v))))
 
@@ -721,15 +721,21 @@
                (mx (p/plainplan-max-raw pl)) (nbg (p/plainplan-budget pl)) (empty (i64-vec-make 0 0)))
           (cond
             ((or (fx= ty 1) (fx= ty 2))
-             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
-                                    (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
-                    (iv (stream-plain-ints s codec ty spans 0 sc (i64-vec-make n 0))))
+             (let ((iv
+                     (if (and (fx= ty 2) (fx= codec 0) (pairp spans) (null (cdr spans)) (fx<= n 8388608))
+                       (bytes-to-i64-vec s (p/plainspan-q (car spans)) n)
+                       (let (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
+                                             (ensure-page-scratch-for (u8-vec-make 0 0) codec mx))))
+                         (stream-plain-ints s codec ty spans 0 sc (i64-vec-make n 0))))))
                (if (fx= (len iv) 0) nil
                  (make-step (make-column leaf g n empty empty (v/Ints iv) (m/chunk-stats c) rows tab) nbg))))
             ((fx= ty 5)
-             (let* (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
-                                    (ensure-page-scratch-for (u8-vec-make 0 0) codec mx)))
-                    (fv (stream-plain-doubles s codec spans 0 sc (f64-vec-make n 0.0))))
+             (let ((fv
+                     (if (and (fx= codec 0) (pairp spans) (null (cdr spans)) (fx<= n 8388608))
+                       (bytes-to-f64-vec s (p/plainspan-q (car spans)) n)
+                       (let (((sc !u8-vec) (if (fx= codec 0) (u8-vec-make 0 0)
+                                             (ensure-page-scratch-for (u8-vec-make 0 0) codec mx))))
+                         (stream-plain-doubles s codec spans 0 sc (f64-vec-make n 0.0))))))
                (if (fx= (len fv) 0) nil
                  (let ((sum (f64-vec-sum fv)))
                    (if (not (f64= sum sum)) nil
