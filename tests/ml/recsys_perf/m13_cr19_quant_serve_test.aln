@@ -11,6 +11,7 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -19,34 +20,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_quant_serve_test: " who ": " (format-sexp r)))))
-
-;; True when thunk raises an error (fail-closed guard check).
-(def- raises-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
-(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
-  (let ((p (sh/which name)))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
-      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
-      (t ""))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
-
-;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp v) (equal v "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp v) (equal v "1"))))
 
 ;; True when ALIEN_CR19_SANITIZE=1 is set.
 (def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
@@ -111,19 +84,12 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Config/Stats/NaN/Safetensors
 ;; ---------------------------------------------------------------------------
 
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
-
 ;; Verifies lib/ml/recsys_quant_serve.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "lib/ml/recsys_quant_serve.aln"))
          (ls (s/split-lines src))
-         (_nd (check "0 !dyn in recsys_quant_serve.aln" (fx= (count-code-lines ls "!dyn" 0) 0)))
-         (_nb (check "0 bra.uni in recsys_quant_serve.aln" (fx= (count-code-lines ls "bra.uni" 0) 0)))
+         (_nd (check "0 !dyn in recsys_quant_serve.aln" (fx= (mh/count-code-lines ls "!dyn" 0) 0)))
+         (_nb (check "0 bra.uni in recsys_quant_serve.aln" (fx= (mh/count-code-lines ls "bra.uni" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe
                (cat "(import ml.recsys_quant_serve :as qs)\n"
@@ -178,13 +144,13 @@
          (e-big (put (make-f32 (fx* 8 16) 1 0.2) 0 1000000.0))
          (bb-big (list (put (make-f32 16 3 0.1) 0 1000000.0)))
          (tb-big (list (make-f32 16 6 0.1) (put (make-f32 1 7 0.1) 0 -1000000.0))))
-    (check "pack rejects NaN emb" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-nan bw-ok bb-ok tw-ok tb-ok))))
-    (check "pack rejects +Inf bot weight" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-inf bb-ok tw-ok tb-ok))))
-    (check "pack rejects NaN top bias" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-ok bb-ok tw-ok tb-nan))))
-    (check "pack rejects 1e6 emb for 'f16 qparams" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
-    (check "pack rejects 1e6 emb for 'inline qparams" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-inl '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
-    (check "pack rejects 1e6 bot bias for act_dt='f16" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-big tw-ok tb-ok))))
-    (check "pack rejects -1e6 top bias for act_dt='f16" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-ok tw-ok tb-big))))
+    (check "pack rejects NaN emb" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-nan bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects +Inf bot weight" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-inf bb-ok tw-ok tb-ok))))
+    (check "pack rejects NaN top bias" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-ok bb-ok tw-ok tb-nan))))
+    (check "pack rejects 1e6 emb for 'f16 qparams" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects 1e6 emb for 'inline qparams" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-inl '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects 1e6 bot bias for act_dt='f16" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-big tw-ok tb-ok))))
+    (check "pack rejects -1e6 top bias for act_dt='f16" (mh/fails-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-ok tw-ok tb-big))))
     (print (cat "[OK] cr19_quant_serve_cfg_pack (14x fail-closed cfg, 3x NaN/Inf + 4x f16-overflow pack, INT4/W4A16="
                 (str (qs/quantmemorystats-compression-vs-fp16 st)) "x vs FP16, "
                 (str (qs/quantmemorystats-compression-vs-fp32 st)) "x vs FP32)"))
@@ -364,15 +330,15 @@
                                         (qs/quantdlrmmodel-bot-layers m) (qs/quantdlrmmodel-top-layers m)
                                         (qs/quantdlrmmodel-stats m))))
     (check "ref accepts valid batch" (fx= (len (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-ok toff-ok)) 2))
-    (check "ref rejects reversed offsets (st>en)" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-rev toff-ok))))
-    (check "ref rejects st==en>nnz" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-oob-empty toff-ok))))
-    (check "ref rejects short offsets" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-short toff-ok))))
-    (check "ref rejects negative index" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-neg off-ok toff-ok))))
-    (check "ref rejects cross-table OOB index" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-xtab off-ok toff-ok))))
-    (check "ref rejects OOB table-row-offsets" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-ok toff-oob))))
-    (check "ref rejects short x-f32" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-short idx-ok off-ok toff-ok))))
-    (check "ref rejects NaN x-f32" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-nan idx-ok off-ok toff-ok))))
-    (check "ref rejects malformed model" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m-bad x-ok idx-ok off-ok toff-ok))))
+    (check "ref rejects reversed offsets (st>en)" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-rev toff-ok))))
+    (check "ref rejects st==en>nnz" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-oob-empty toff-ok))))
+    (check "ref rejects short offsets" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-short toff-ok))))
+    (check "ref rejects negative index" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-neg off-ok toff-ok))))
+    (check "ref rejects cross-table OOB index" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-xtab off-ok toff-ok))))
+    (check "ref rejects OOB table-row-offsets" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-ok toff-oob))))
+    (check "ref rejects short x-f32" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-short idx-ok off-ok toff-ok))))
+    (check "ref rejects NaN x-f32" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-nan idx-ok off-ok toff-ok))))
+    (check "ref rejects malformed model" (mh/fails-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m-bad x-ok idx-ok off-ok toff-ok))))
     (print "[OK] cr19_quant_serve_ref_validation (9x fail-closed serving/model checks)")
     t))
 
@@ -390,22 +356,6 @@
     (let* ((k (car ks)) (nm (qs/quantdlrmkspec-name k))
            (kid (ok nm (rt/rt-kernel-load-ptx sess nm (qs/quantdlrmkspec-ptx k) (qs/quantdlrmkspec-threads k)))))
       (load-ks! sess (cdr ks) (put acc nm kid)))))
-
-;; Frees a list of device handles.
-(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
-
-;; True when two f32-vecs are bit-for-bit identical across n elements.
-(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
-
-;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
 ;; Uploads a f32-vec in dtype `dt` ('bf16 or 'f16).
 (def- upload-act! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
@@ -520,21 +470,21 @@
     (check (cat label " cgraph=1: " pinfo) (fx= cg 1))
     (check (cat label " captures >= 1: " pinfo) (fx>= caps 1))
     (check (cat label " replays >= 2: " pinfo) (fx>= reps 2))
-    (check (cat label " A/B/A bit-exact") (f32-eq-p va1 va2 0 nout))
-    (check (cat label " A != B") (not (f32-eq-p va1 vb 0 nout)))
-    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (check (cat label " A/B/A bit-exact") (mh/f32-eq-p va1 va2 0 nout))
+    (check (cat label " A != B") (not (mh/f32-eq-p va1 vb 0 nout)))
+    (mh/free-all! sess oa1) (mh/free-all! sess ob) (mh/free-all! sess oa2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (append (list hxa hxb hew hia hib ho ht) (if (fx>= heqp 0) (list heqp) nil) hbot htop))
+    (mh/free-all! sess (append (list hxa hxb hew hia hib ho ht) (if (fx>= heqp 0) (list heqp) nil) hbot htop))
     (print (cat "  [OK] " label " (max_err_A=" (str me-a) ", max_err_B=" (str me-b)
                 ", captures=" (str caps) ", replays=" (str reps) ", A/B/A exact)"))
     t))
 
 ;; Runs live GPU Gate 2 across all 12 bitwidth/qparam/dtype/batch combinations + CUDA-Graph + active_handles==0.
 (def- gate-gpu-e2e! () -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bpath (resolve-daemon!))
+  (let* ((bpath (mh/resolve-daemon!))
          (sr (rt/rt-start bpath "cuda")))
     (if (not (eq (car sr) 'ok))
-      (if (cuda-required-p)
+      (if (mh/cuda-required-p)
         (error (cat "m13_cr19_quant_serve_test: ALIEN_ML_REQUIRE_CUDA=1 but daemon failed: " (str (cdr sr))))
         (progn (print (cat "[SKIP] gpu_cr19_quant_serve: CUDA daemon unavailable (" (str (cdr sr)) ")")) nil))
       (let* ((sess (cdr sr))
@@ -659,8 +609,8 @@
 
 ;; Optional Gate 3: compute-sanitizer memcheck + initcheck + synccheck on end-to-end serving chain.
 (def- gate-sanitizer! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cs (find-cuda-tool "compute-sanitizer"))
-        (cc (find-cc)))
+  (let ((cs (mh/find-cuda-tool "compute-sanitizer"))
+        (cc (mh/find-cc)))
     (cond
       ((not (sanitize-enabled-p))
        (print "[SKIP] cr19_quant_serve_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer")
@@ -693,9 +643,9 @@
       (gate-cfg-and-pack!)
       (gate-safetensors!)
       (gate-ref-validation!)
-      (if (cuda-enabled-p)
+      (if (mh/cuda-enabled-p)
         (if (gate-gpu-e2e!) (gate-sanitizer! dir) nil)
-        (if (cuda-required-p)
+        (if (mh/cuda-required-p)
           (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
           (print "[SKIP] gpu_cr19_quant_serve: CUDA_VISIBLE_DEVICES is empty")))
       (print "M13_CR19_QUANT_SERVE_PASS")
