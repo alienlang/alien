@@ -1,0 +1,130 @@
+;;; Native PLAN geometry checks. The standalone validators and archive now share these two leaves.
+(module mlm_view
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (export run valgrind)
+
+  ;; Use fresh object paths even for mutants: a compiler or linker error is never a kill.
+  (def- checked ((argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "view: " (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+  ;; All target checks and mutation replays consume this production source.
+  (def- source () -> str "ext/ml_mobile/ampk_view_s.aln")
+
+  ;; Compile the two public leaves and pin their C11 signatures to the emitted declarations.
+  (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
+    (let ((h (cat obj ".h")))
+      (checked (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target
+                     "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
+      (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
+             (end "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
+             (hit "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
+        (if (and (s/contains header end) (s/contains header hit) (s/contains c end) (s/contains c hit)) obj
+          (error (cat "view ABI drift: " target))))))
+
+  ;; Exercise the canonicalized driver on symlink installs: invoking plain lld without -flavor would fail.
+  (def- elf-driver ((ld str)) -> (list str) !exec
+    (let ((real (sh/realpath ld)))
+      (if (and (stringp real) (equal (sh/basename real) "lld")) (list real "-flavor" "gnu") (list ld))))
+
+  ;; Check the real C caller in a shared image; runtime imports unrelated to the two leaves are allowed.
+  (def- shared ((cc str) (triple str) (obj str)) -> i64 (!io !fs-ro !exec)
+    (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (caller (cat obj ".caller.o")) (so (cat obj ".so")))
+      (if (or (null ld) (null re)) (tc/skip (cat "plan view " triple ": ld.lld or readelf not found"))
+        (progn
+          (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-O2"
+                         "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_plan_ops.c" "-o" caller))
+          (checked (append (elf-driver ld) (list "-shared" caller obj "-o" so)))
+          (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" caller))))
+            (if (and (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
+                     (s/contains dyn ".dynsym") (not (s/contains dyn "ampk_view_"))) 0
+              (error (cat "view binding or dynamic relocation: " triple))))))))
+
+  ;; Strip immediate prefixes before looking for reserved platform registers in decoded instructions.
+  (def- regs-ok ((od str) (obj str)) -> bool !exec
+    (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
+      (and (s/contains dis "ampk_view_hit") (s/contains dis "ampk_view_end") (s/contains dis "ret")
+           (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
+                    (s/contains dis "<unknown>"))))))
+
+  ;; Direct Alien-S Mach-O has three sections, unlike the single-section freestanding repacker.
+  (def- private-exports ((nm str) (obj str)) -> bool !exec
+    (let ((rows (s/split-lines (s/trim (checked (list nm "-gm" obj))))))
+      (and (fx= (len rows) 2) (s/contains (car rows) " private external ")
+           (s/contains (cadr rows) " private external "))))
+
+  ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display.
+  (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
+    (let* ((obj (compile-leaf (source) target (cat dir "/" target ".o")))
+           (apple (s/contains target "apple")) (x64 (s/starts-with target "x86"))
+           (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
+           (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (p (if apple "_" "")))
+      (if (or apple (tc/obj-symtab-hidden-ok-p (read-file obj) nil x64)) nil (error (cat "view symbols: " target)))
+      (fx+ (if apple 0 (shared cc triple obj))
+           (cond
+             ((or (null nm) (null od)) (tc/skip (cat "plan view " target ": llvm-nm or llvm-objdump not found")))
+             ((and (equal (s/trim (checked (list nm "-u" obj))) "")
+                   (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
+                          (list (cat p "ampk_view_end") (cat p "ampk_view_hit")))
+                   (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
+             (t (error (cat "view exports or reserved registers: " target)))))))
+
+  ;; Each Android triple uses the same architecture as the corresponding Linux harness.
+  (def- matrix ((cc str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((n (+ (audit cc dir "x86-64-linux" "x86_64-linux-gnu")
+                (audit cc dir "aarch64-linux" "aarch64-linux-gnu")
+                (audit cc dir "x86-64-linux-android" "x86_64-linux-android29")
+                (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
+                (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
+                (audit cc dir "aarch64-apple-ios-sim" ""))))
+      (if (= n 0) (print "[PASS] plan view: 7 targets, 2 hidden leaves, no UND, x18/x28 or ELF dynamic leaks") nil)
+      n))
+
+  ;; Off-by-one, high-bit, wrap, final-row, and phase changes, all applied to the actual shipped definitions.
+  (def- mutations () -> (list (pair str str))
+    (list (cons "(u>= span" "(>= span") (cons "(u>= span" "(u> span") (cons "(+ off span)" "(+ off w)")
+          (cons "(u< d w)" "(u<= d w)") (cons "(u>= d (+" "(>= d (+") (cons "(u>= d (+" "(u> d (+")
+          (cons "(u>= d (+ (* (- n 1) st) w))" "(= n 0)") (cons "(<= n 1)" "(>= n 1)")
+          (cons "(< r w)" "(<= r w)") (cons "(< (- st r) other)" "(<= (- st r) other)")
+          (cons "(< (- st r) other)" "(= other 0)") (cons "(urem d st)" "0")))
+
+  ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
+  (def- kill ((cc str) (dir str) (rt str) (ms (list (pair str str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (text (tc/mutate-source (read-file (source)) (car m) (cdr m)))
+             (bin (cat dir "/mut" (str idx))) (src (cat bin ".aln")))
+        (if (null text) (error (cat "view mutation drift: " (car m))) (write-file src text))
+        (let ((obj (compile-leaf src (tc/host-alien-target) (cat bin ".o"))))
+          (checked (append (list cc rt obj "-o" bin "-lm") (tc/host-link-libs)))
+          (let ((r (sh/exec-cmd (list bin) "")))
+            (if (and (fx= (at r 0) 1) (equal (s/trim (at r 1)) "view oracle mismatch"))
+              (kill cc dir rt (cdr ms) (fx+ idx 1)) (error (cat "view mutation not killed: " (car m) (at r 2)))))))))
+
+  ;; Reuse the shipped archive replay binary. The normal sanitizer harness also links the production leaf.
+  (def valgrind ((bin str) (fix str) (expected str)) -> i64 (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) (tc/skip "plan view: valgrind not found")
+        (let ((r (sh/exec-cmd (list vg "--error-exitcode=93" "--leak-check=full" "--errors-for-leak-kinds=all"
+                                    bin fix expected) "")))
+          (if (and (fx= (at r 0) 0) (s/contains (at r 1) "every verdict as expected")
+                   (s/contains (at r 2) "ERROR SUMMARY: 0 errors") (s/contains (at r 2) "in use at exit: 0 bytes"))
+            (progn (print "[PASS] plan view archive: Valgrind 0 errors, 0 bytes at exit") 0)
+            (error (cat (at r 1) (at r 2))))))))
+
+  ;; Fast runs retain the independent oracle; only full runs repeat compilation for targets and mutants.
+  (def run ((dir str) (entry str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (sh/which "clang")) (target (tc/host-alien-target)))
+      (if (or (null cc) (equal target "")) (tc/skip "plan view: clang not found or unsupported host")
+        (let* ((sk (if full (matrix cc dir) 0)) (path (cat dir "/" target ".o"))
+               (obj (if full path (compile-leaf (source) target path)))
+               (rt (cat dir "/oracle.o")) (bin (cat dir "/oracle")))
+          (checked (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                         "--target" target "--file" entry "--out-obj" rt))
+          (checked (append (list cc rt obj "-o" bin "-lm") (tc/host-link-libs)))
+          (if (not (equal (s/trim (checked (list bin))) "view oracle passed")) (error "view oracle failed") nil)
+          (if full (kill cc dir rt (mutations) 0) nil)
+          (print (cat "[PASS] plan view: 100000 row pairs, boundary cases"
+                      (if full (cat ", " (str (len (mutations))) " mutants killed") "")))
+          sk)))))
