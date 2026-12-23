@@ -2,7 +2,7 @@
  *   - `-DAMPK_A64_BRIDGE_RUNTIME`: rt_runtime_a64.aln (text Llama / Q8_0 KV / K-quant / GQA5)
  *   - `-DAMPK_A64_BRIDGE_SPEECH`:  rt_speech_a64.aln  (Whisper en+multi / Silero VAD v5)
  *   - (no domain define needed):   rt_vision_a64.aln  (SigLIP / CLIP; calls ampk_image_embed directly)
- * Linked with tests/ml_mobile/nolibc_start.c (-DAMPK_NOLIBC_ALIEN_MAIN) under qemu-aarch64. */
+ * Linked with tests/ml_mobile/nolibc_start.c under qemu-aarch64. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,32 +24,13 @@ _Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperatu
                offsetof(ampk_sampling, min_p) == 24u && offsetof(ampk_sampling, repetition_penalty) == 32u &&
                offsetof(ampk_sampling, seed) == 40u,
                "ampk_sampling ABI pin");
-_Static_assert(sizeof(ampk_tier) == 176u && offsetof(ampk_tier, name) == 0u &&
-               offsetof(ampk_tier, quant_a8_32) == 8u && offsetof(ampk_tier, quant_a8_256) == 16u &&
-               offsetof(ampk_tier, dot_q8_0) == 24u && offsetof(ampk_tier, dot_q8_0_4r) == 32u &&
-               offsetof(ampk_tier, dot_q4_0) == 40u && offsetof(ampk_tier, dot_q8_0_l1) == 48u &&
-               offsetof(ampk_tier, dot_q8_0_l1_mt) == 56u && offsetof(ampk_tier, dot_q4_0_l1) == 64u &&
-               offsetof(ampk_tier, dot_q4_0_l1_mt) == 72u && offsetof(ampk_tier, dot_q8_0_l2) == 80u &&
-               offsetof(ampk_tier, dot_q8_0_l2_rg) == 88u && offsetof(ampk_tier, dot_q4_0_l2) == 96u &&
-               offsetof(ampk_tier, dot_q4_k) == 104u && offsetof(ampk_tier, dot_q4_k_l3) == 112u &&
-               offsetof(ampk_tier, dot_q4_k_mt) == 120u && offsetof(ampk_tier, dot_q6_k) == 128u &&
-               offsetof(ampk_tier, dot_q6_k_l3) == 136u && offsetof(ampk_tier, dot_q6_k_mt) == 144u &&
-               offsetof(ampk_tier, dot_q4_k_4r) == 152u && offsetof(ampk_tier, dot_q6_k_4r) == 160u &&
-               offsetof(ampk_tier, dot_f32) == 168u,
-               "ampk_tier 22-slot LP64 vtable ABI pin");
+/* ampk_tier 22-slot LP64 vtable ABI and block-byte constants are _Static_assert-pinned in harness_io.h. */
 
 #ifndef MLM_A64_SLAB_BYTES
 #define MLM_A64_SLAB_BYTES (4u * 1024u * 1024u)
 #endif
 
 static uint8_t g_a64_slab[MLM_A64_SLAB_BYTES + 65536u];
-
-static void store_u64_le(void *out8, uint64_t v) {
-    uint8_t *p = (uint8_t *)out8;
-    for (unsigned i = 0u; i < 8u; i++) {
-        p[i] = (uint8_t)(v >> (i * 8u));
-    }
-}
 
 typedef struct {
     int32_t v;
@@ -63,21 +44,19 @@ static int a64_scale_cb(void *arg) {
     return AMPK_OK;
 }
 
-const void *a64_tier_canon(uint32_t idx);
+const void *a64_tier_canon(int32_t kind);
 uint32_t a64_fpcr_get(void);
 void a64_fpcr_set(uint32_t v);
 uint32_t a64_scale_f32(int32_t v, uint32_t scale_bits);
 void *a64_open_pkg(const char *path, const void *tier);
 uint32_t a64_meta32(const void *m, uint32_t key);
-void a64_xxh_final(const void *st, void *out8);
-void a64_kv_hash(const void *m, void *out8);
 
-const void *a64_tier_canon(uint32_t idx) {
-    if (idx == 0u) return &ampk_tier_scalar;
+const void *a64_tier_canon(int32_t kind) {
+    if (kind == 0) return (const void *)&ampk_tier_scalar;
 #if defined(__aarch64__)
-    if (idx == 1u) return &ampk_tier_neon;
-    if (idx == 2u) return &ampk_tier_dotprod;
-    if (idx == 3u) return &ampk_tier_i8mm;
+    if (kind == 1) return (const void *)&ampk_tier_neon;
+    if (kind == 2) return (const void *)&ampk_tier_dotprod;
+    if (kind == 3) return (const void *)&ampk_tier_i8mm;
 #endif
     return NULL;
 }
@@ -189,103 +168,15 @@ uint32_t a64_meta32(const void *m, uint32_t key) {
     return ampk_meta32(&mm->pi, key);
 }
 
-void a64_xxh_final(const void *st, void *out8) {
-    if (st && out8) store_u64_le(out8, ampk_xxh64_final((const ampk_xxh64_state *)st));
-}
-
-void a64_kv_hash(const void *m, void *out8) {
-    if (m && out8) store_u64_le(out8, ampk_test_model_kv_hash((const ampk_model *)m));
-}
-
 #if defined(AMPK_A64_BRIDGE_RUNTIME)
-enum a64_rt_op_id {
-    A64_OP_QUANT_A8_32 = 0,
-    A64_OP_Q4_0_L1_TIER = 1,
-    A64_OP_Q4_0_L1_SCALAR = 2,
-    A64_OP_Q8_0_L1_TIER = 3,
-    A64_OP_Q8_0_L1_SCALAR = 4,
-    A64_OP_Q4_0_L1_MT_TIER = 5,
-    A64_OP_Q4_0_L1_MT_SCALAR = 6,
-    A64_OP_Q8_0_L1_MT_TIER = 7,
-    A64_OP_Q8_0_L1_MT_SCALAR = 8,
-    A64_OP_DOT_F16_F32_4X3 = 9,
-    A64_OP_DOT_F16_F32 = 10,
-    A64_OP_EXPDIFF_F32 = 11,
-    A64_OP_EXPDIFF_ROW = 12
-};
-
-typedef struct {
-    int32_t op;
-    const ampk_tier *t;
-    const void *p0;
-    const void *p1;
-    const void *p2;
-    void *out;
-    uint64_t n0;
-    uint64_t n1;
-    uint32_t u0;
-    uint32_t u1;
-    uint32_t uret;
-    int32_t iret;
-    int has_uret;
-} rt_fenv_req;
-
-static int rt_fenv_cb(void *arg) {
-    rt_fenv_req *r = (rt_fenv_req *)arg;
-    if (r->op == A64_OP_QUANT_A8_32) {
-        if (!r->t || !r->t->quant_a8_32) return AMPK_ERR_BACKEND;
-        if (!r->p0 || !r->out) return AMPK_ERR_ARG;
-        r->iret = (int32_t)r->t->quant_a8_32((const float *)r->p0, (size_t)r->n0, (uint8_t *)r->out);
-    } else if (r->op >= A64_OP_Q4_0_L1_TIER && r->op <= A64_OP_Q8_0_L1_SCALAR) {
-        if (!r->p0 || !r->p1 || !r->p2 || !r->out) return AMPK_ERR_ARG;
-        ampk_dot_qa8_l1_fn fn = NULL;
-        if (r->op == A64_OP_Q4_0_L1_TIER) fn = r->t ? r->t->dot_q4_0_l1 : NULL;
-        else if (r->op == A64_OP_Q4_0_L1_SCALAR) fn = ampk_dot_q4_0_l1_a8_32_scalar;
-        else if (r->op == A64_OP_Q8_0_L1_TIER) fn = r->t ? r->t->dot_q8_0_l1 : NULL;
-        else fn = ampk_dot_q8_0_l1_a8_32_scalar;
-        if (!fn) return AMPK_ERR_BACKEND;
-        fn((const uint8_t *)r->p0, (const uint8_t *)r->p1, (const uint8_t *)r->p2, (size_t)r->n0, (float *)r->out);
-    } else if (r->op >= A64_OP_Q4_0_L1_MT_TIER && r->op <= A64_OP_Q8_0_L1_MT_SCALAR) {
-        if (!r->p0 || !r->p1 || !r->p2 || !r->out) return AMPK_ERR_ARG;
-        ampk_dot_qa8_l1_mt_fn fn = NULL;
-        if (r->op == A64_OP_Q4_0_L1_MT_TIER) fn = r->t ? r->t->dot_q4_0_l1_mt : NULL;
-        else if (r->op == A64_OP_Q4_0_L1_MT_SCALAR) fn = ampk_dot_q4_0_l1_mt_a8_32_scalar;
-        else if (r->op == A64_OP_Q8_0_L1_MT_TIER) fn = r->t ? r->t->dot_q8_0_l1_mt : NULL;
-        else fn = ampk_dot_q8_0_l1_mt_a8_32_scalar;
-        if (!fn) return AMPK_ERR_BACKEND;
-        fn((const uint8_t *)r->p0, (const uint8_t *)r->p1, (const uint8_t *const *)r->p2, (size_t)r->n0, (size_t)r->n1, (float *)r->out);
-    } else if (r->op == A64_OP_DOT_F16_F32_4X3) {
-        if (!r->p0 || !r->p1 || !r->out) return AMPK_ERR_ARG;
-        ampk_dot_f16_f32_4x3((const uint8_t *)r->p0, (size_t)r->n0, (const float *const *)r->p1, (size_t)r->n1, (float *)r->out);
-    } else if (r->op == A64_OP_DOT_F16_F32) {
-        if (!r->p0 || !r->p1 || !r->has_uret) return AMPK_ERR_ARG;
-        r->uret = ampk_f32_bits(ampk_dot_f16_f32((const uint8_t *)r->p0, (const float *)r->p1, (size_t)r->n0));
-    } else if (r->op == A64_OP_EXPDIFF_F32) {
-        if (!r->has_uret) return AMPK_ERR_ARG;
-        r->uret = ampk_f32_bits(ampk_expdiff_f32(ampk_bits_f32(r->u0), ampk_bits_f32(r->u1)));
-    } else if (r->op == A64_OP_EXPDIFF_ROW) {
-        if (!r->out || r->n0 > UINT32_MAX) return AMPK_ERR_ARG;
-        ampk_expdiff_row_f32((float *)r->out, ampk_bits_f32(r->u0), (uint32_t)r->n0);
-    } else {
-        return AMPK_ERR_ARG;
-    }
-    return AMPK_OK;
+_Static_assert(sizeof(ampk_fenv_saved) == 16u, "ampk_fenv_saved ABI pin");
+uint32_t a64_dot_f16_f32(const void *w, const void *x, uint64_t n);
+uint32_t a64_expdiff_f32(uint32_t a, uint32_t b);
+uint32_t a64_dot_f16_f32(const void *w, const void *x, uint64_t n) {
+    return ampk_f32_bits(ampk_dot_f16_f32((const uint8_t *)w, (const float *)x, (size_t)n));
 }
-
-uint32_t a64_f32_to_f16(uint32_t bits);
-int32_t a64_rt_op(int32_t op, const void *t, const void *p0, const void *p1, const void *p2,
-                  void *out, uint64_t n0, uint64_t n1, uint32_t u0, uint32_t u1, void *uret_out);
-
-uint32_t a64_f32_to_f16(uint32_t bits) { return (uint32_t)ampk_f32_to_f16(ampk_bits_f32(bits)); }
-
-int32_t a64_rt_op(int32_t op, const void *t, const void *p0, const void *p1, const void *p2,
-                  void *out, uint64_t n0, uint64_t n1, uint32_t u0, uint32_t u1, void *uret_out) {
-    rt_fenv_req req = {
-        op, (const ampk_tier *)t, p0, p1, p2, out, n0, n1, u0, u1, 0u, 0, uret_out != NULL
-    };
-    int rc = ampk_fenv_call(rt_fenv_cb, &req);
-    if (uret_out) *(uint32_t *)uret_out = req.uret;
-    return rc != AMPK_OK ? (int32_t)rc : req.iret;
+uint32_t a64_expdiff_f32(uint32_t a, uint32_t b) {
+    return ampk_f32_bits(ampk_expdiff_f32(ampk_bits_f32(a), ampk_bits_f32(b)));
 }
 #endif
 

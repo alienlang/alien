@@ -576,11 +576,10 @@
       (if (not (null aerr))
         aerr
         (let* ((has-aln (not (equal (car ao) "")))
-               (efl (if has-aln (cons "-DAMPK_HOSTED_NO_MAIN" flags) flags))
                (caller (cons (tc/view-obj (tc/host-alien-target) (sh/dirname bin))
                              (if has-aln (cons (car ao) (car sp)) (car sp))))
                (tail (if has-aln (append (tc/host-link-libs) (list "-lm" "-o" bin)) (list "-o" bin))))
-          (sh/exec-cmd (cons cc (append (tc/base-flags) (append efl (append caller (append srcs tail))))) "")))))
+          (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append caller (append srcs tail))))) "")))))
 
   ;; Native harness with one compiler at each level, compared with Alien's verdicts.
   (def run-native ((suite str) (name str) (opts (list str)) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -632,10 +631,10 @@
                   (has-aln (not (equal (car ao) "")))
                   (afl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                              "-fno-stack-protector" "-O2" "-nostdlib" "-static" (cat "--ld-path=" lld)))
-                  (afl2 (if has-aln (cons "-DAMPK_NOLIBC_ALIEN_MAIN" afl) afl))
                   (tail (cons (tc/view-obj "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
+                  (asrcs (append (validator-srcs) (append (car sp) tail)))
                   (c (if (null aerr)
-                       (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl2 (append (validator-srcs) (append (car sp) tail))))) "")
+                       (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl asrcs))) "")
                        aerr)))
              (tc/compare-verdicts suite "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
 
@@ -650,7 +649,153 @@
                                                     "-fdata-sections" "-O2" "-c" src "-o" o))) "")))
         (if (fx= (at c 0) 0) (fmt-wasm-objs cl (cdr srcs) dir pfx (cons o acc)) (cons nil c)))))
 
-  ;; Freestanding wasm32 build run under node and bun.
+  ;; Format indexed verdict lines ("idx verdict\n") for a replay slice's expected stdout.
+  (def- format-replay-want ((ws (list str)) (idx i64) (acc (list str))) -> str
+    (if (null ws)
+      (bytes-concat (reverse acc))
+      (format-replay-want (cdr ws) (fx+ idx 1) (cons (bytes-concat (list (str idx) " " (car ws) "\n")) acc))))
+
+  ;; Collect up to lim fixture records (plus first passing mode-1 when need-m1) and their expected verdicts.
+  (def- collect-replay-slice ((s str) (ws (list str)) (pos i64) (n0 i64) (lim i64) (need-m1 bool)
+                              (has-m0 bool) (has-m1-ok bool) (acc (list str)) (wacc (list str)))
+    -> (pair str (list str))
+    (cond
+      ((and (fx>= n0 lim) (or (not need-m1) (and has-m0 has-m1-ok)))
+       (cons (bytes-concat (reverse acc)) (reverse wacc)))
+      ((or (fx> (fx+ pos 32) (len s)) (null ws))
+       (cond
+         ((and need-m1 (or (not has-m0) (not has-m1-ok)))
+          (error "[FAIL] format replay slice: missing mode-0 or passing mode-1 fixture"))
+         ((null acc) (error "[FAIL] replay slice: no fixture records found"))
+         (t (cons (bytes-concat (reverse acc)) (reverse wacc)))))
+      (t
+       (let* ((mode (ad/u32 s pos))
+              (tot (fx+ (fx+ (ad/u32 s (fx+ pos 16)) (ad/u32 s (fx+ pos 20)))
+                        (fx+ (ad/u32 s (fx+ pos 24)) (ad/u32 s (fx+ pos 28)))))
+              (nxt (fx+ (fx+ pos 32) tot))
+              (is-m0 (fx= mode 0))
+              (is-m1-ok (and (fx= mode 1) (equal (car ws) "0 0 0"))))
+         (cond
+           ((fx> nxt (len s))
+            (error "[FAIL] replay slice: truncated fixture record"))
+           ((fx< n0 lim)
+            (collect-replay-slice s (cdr ws) nxt (fx+ n0 1) lim need-m1 (or has-m0 is-m0) (or has-m1-ok is-m1-ok)
+                                  (cons (sub s pos nxt) acc) (cons (car ws) wacc)))
+           ((and need-m1 (not has-m1-ok) is-m1-ok)
+            (if has-m0
+              (cons (bytes-concat (reverse (cons (sub s pos nxt) acc))) (reverse (cons (car ws) wacc)))
+              (collect-replay-slice s (cdr ws) nxt n0 lim need-m1 has-m0 t
+                                    (cons (sub s pos nxt) acc) (cons (car ws) wacc))))
+           ((and need-m1 (not has-m0) is-m0)
+            (if has-m1-ok
+              (cons (bytes-concat (reverse (cons (sub s pos nxt) acc))) (reverse (cons (car ws) wacc)))
+              (collect-replay-slice s (cdr ws) nxt n0 lim need-m1 t has-m1-ok
+                                    (cons (sub s pos nxt) acc) (cons (car ws) wacc))))
+           (t
+            (collect-replay-slice s (cdr ws) nxt n0 lim need-m1 has-m0 has-m1-ok acc wacc)))))))
+
+  ;; Write a compact replay slice and its expected indexed verdict file; returns (slice-path . exp-path).
+  (def- write-replay-slice ((fix str) (want (list str)) (out str) (exp-out str) (need-m1 bool))
+    -> (pair str str) (!fs !fs-ro)
+    (let* ((raw (read-file fix))
+           (sl (collect-replay-slice raw want 0 0 (if need-m1 7 8) need-m1 nil nil nil nil)))
+      (write-file out (car sl))
+      (write-file exp-out (format-replay-want (cdr sl) 0 nil))
+      (cons out exp-out)))
+
+  ;; Run 15 same-instance Wasm replays under a fixed 128 MiB cap and assert expected verdicts + 0 B growth.
+  (def- run-wasm-replay ((suite str) (label str) (eng str) (driver str) (wasm str) (aw str)
+                         (slice str) (exp-file str)) -> i64 (!io !exec)
+    (let* ((cmd (list eng driver "--replay" wasm aw slice "15" "2048" exp-file))
+           (r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (progn
+          (print
+            (bytes-concat (list "[PASS] " suite " wasm32 15-replay under " label
+                                ": 15 identical calls, expected verdicts, 0 B growth (fixed 128 MiB cap)")))
+          0)
+        (progn
+          (print-err
+            (bytes-concat (list "[FAIL] " suite " wasm32 15-replay under " label ": " (at r 1) (at r 2))))
+          1))))
+
+  ;; Run full verdicts + 15-replay check for one JS engine (node or bun).
+  (def- run-wasm-eng ((suite str) (label str) (eng (? str)) (c (vec any)) (drv str)
+                      (wasm str) (aw str) (fix str) (rslice (pair str str)) (want (list str))) -> i64 (!io !exec)
+    (if (null eng)
+      (tc/skip (bytes-concat (list suite " checkers wasm32 under " label ": " label " not found")))
+      (fx+ (tc/compare-verdicts suite (cat "wasm32 under " label) c (list eng drv "--dual" wasm aw fix) want)
+           (run-wasm-replay suite label eng drv wasm aw (car rslice) (cdr rslice)))))
+
+  ;; Compact Pure-Alien 25/40/55 MiB heap sentinel probe verifying C buffers and scratch stay 100% intact.
+  (def- sentinel-probe-src () -> str
+    (bytes-concat
+      (list "(module sent\n"
+            "  (extern-c c-puts \"hx_puts\" ((fd i32) (s c-str)) -> void)\n"
+            "  (extern-c c-buf \"hx_wasm_buffer\" () -> c-ptr)\n"
+            "  (extern-c c-cap \"hx_wasm_capacity\" () -> u32)\n"
+            "  (extern-c c-sbase \"hx_scratch_base\" () -> u32)\n"
+            "  (extern-c c-scap \"hx_scratch_cap\" () -> u32)\n"
+            "  (def- build-vecs ((n i64) (acc (list u8-vec))) -> (list u8-vec)\n"
+            "    (if (fx<= n 0) acc (build-vecs (fx- n 1) (cons (u8-vec-make 1048576 165) acc))))\n"
+            "  (def- fill-5a ((p int) (i i64) (n i64)) -> i64 !ffi\n"
+            "    (if (fx>= i n) 0 (progn (ffi-write-i32 p i 1515870810) (fill-5a p (fx+ i 4) n))))\n"
+            "  (def- chk-5a ((p int) (i i64) (n i64) (bad i64)) -> i64 !ffi\n"
+            "    (if (fx>= i n) bad\n"
+            "      (chk-5a p (fx+ i 4) n (if (fx= (ffi-read-u32 p i) 1515870810) bad (fx+ bad 1)))))\n"
+            "  (def wasm-alloc-live () -> i64 0)\n"
+            "  (def run-arg ((ap int) (flen i64)) -> i64 (!ffi !try)\n"
+            "    (let* ((s (or (ffi-read-cstr ap 32) \"25\"))\n"
+            "           (mb (cond ((equal s \"40\") 40) ((equal s \"55\") 55) (t 25)))\n"
+            "           (buf (c-buf)) (cap (c-cap)) (sb (c-sbase)) (sc (c-scap))\n"
+            "           (_ (fill-5a buf 0 cap)) (_ (fill-5a ap 16 240)) (_ (fill-5a sb 0 sc))\n"
+            "           (got (xa-try (lambda () (len (build-vecs mb nil)))))\n"
+            "           (ok (and (eq (at got 0) 'ok) (equal (at got 1) mb)))\n"
+            "           (bad (fx+ (chk-5a buf 0 cap 0) (fx+ (chk-5a ap 16 240 0) (chk-5a sb 0 sc 0))))\n"
+            "           (st (if ok (cat \"ok=\" (str mb)) (cat \"ERR:\" (str (at got 1)))))\n"
+            "           (m1 (cat \"sentinel \" (cat s (cat \"MiB \" st))))\n"
+            "           (msg (cat m1 (cat \" bad=\" (cat (str bad) \"\\n\"))))\n"
+            "           (ok-all (and ok (fx= bad 0) (fx= (mod sb 16) 0) (> sb (+ ap 256)) (fx= flen -1))))\n"
+            "      (c-puts 1 msg) (if ok-all 0 1)))\n"
+            "  (export-c \"wasm_alloc_live\" wasm-alloc-live () -> i64)\n"
+            "  (export-c \"aln_wasm_run_arg\" run-arg ((ap c-ptr) (flen i64)) -> i64))\n")))
+
+  ;; Run 25/40/55 MiB Alien-heap sentinel replay probes on one JS engine against fixed 256 MiB memory.
+  (def- run-wasm-sentinel-mbs ((label str) (eng str) (drv str) (wasm str) (sw str) (mbs (list str))) -> i64 (!io !exec)
+    (if (null mbs)
+      0
+      (let* ((mb (car mbs))
+             (r (sh/exec-cmd (list eng drv "--replay" wasm sw "-" "1" "4096" "-" mb) ""))
+             (want (cat "ok=" (cat mb " bad=0")))
+             (f (if (and (fx= (at r 0) 0) (s/contains (at r 1) want))
+                  0
+                  (progn
+                    (print-err
+                      (bytes-concat (list "[FAIL] wasm32 sentinel " mb "MiB under " label ": " (at r 1) (at r 2))))
+                    1))))
+        (fx+ f (run-wasm-sentinel-mbs label eng drv wasm sw (cdr mbs))))))
+
+  ;; Compile and run the 25/40/55 MiB Alien-heap sentinel regression test on available JS engines.
+  (def- run-wasm-sentinel ((dir str) (drv str) (wasm str) (nd (? str)) (bn (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (and (null nd) (null bn))
+      (tc/skip "wasm32 sentinel (no node/bun)")
+      (let* ((src (cat dir "/wasm-sentinel.aln"))
+             (sw (cat dir "/wasm-sentinel.wasm"))
+             (_ (write-file src (sentinel-probe-src)))
+             (ca (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
+                                    "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                    "--caps" "ffi,try" "--file" src "--out-obj" sw) "")))
+        (if (not (fx= (at ca 0) 0))
+          (progn (print-err (cat "[FAIL] wasm32 sentinel build: " (cat (at ca 1) (at ca 2)))) 1)
+          (let* ((fn (if (null nd) 0 (run-wasm-sentinel-mbs "node" nd drv wasm sw (list "25" "40" "55"))))
+                 (fb (if (null bn) 0 (run-wasm-sentinel-mbs "bun" bn drv wasm sw (list "25" "40" "55")))))
+            (if (fx= (fx+ fn fb) 0)
+              (progn (print (cat "[PASS] wasm32 25/40/55 MiB Alien-heap sentinel guard: "
+                                 "ok=25/40/55 bad=0, 0 C/scratch bytes clobbered, 0 B growth"))
+                     0)
+              (fx+ fn fb)))))))
+
+  ;; Freestanding wasm32 build run under node and bun (full verdicts + same-instance 15-replay check).
   (def run-wasm ((suite str) (wasm-srcs (list str)) (wasm-driver str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
       (cond
@@ -670,22 +815,33 @@
                                            "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi"
                                            "--file" (cdr sp) "--out-obj" aw) "")
                         err))
-                  (lexp (s/split-ws
-                          (cat "--no-entry --import-memory --global-base=67108864 -z stack-size=262144 --gc-sections "
-                               "--export=hx_puts --export=hx_put_dec --export=hx_wasm_buffer --export=hx_wasm_capacity "
-                               "--export=hx_wasm_arg_buffer --export=fh_alloc --export=fh_load --export=fh_file "
-                               "--export=fh_pi --export=fh_diag --export=fh_plan --export=fh_cap --export=fh_canary "
-                               "--export=ampk_validate_prefix --export=ampk_validate_tensors")))
+                  (lexp
+                    (s/split-ws
+                      (bytes-concat
+                        (list "--no-entry --import-memory --no-stack-first --global-base=67108864"
+                              " -z stack-size=262144 --gc-sections"
+                              " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
+                              " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
+                              " --export=hx_stack_low"
+                              " --export=fh_guarded --export=fh_guarded_free"
+                              " --export=fh_prefix_info_size --export=fh_diag_size"
+                              " --export=hx_buf_alloc --export=hx_buf_free"
+                              " --export=fh_alloc_untyped --export=fh_read_file --export=fh_plan_call"
+                              " --export=ampk_validate_prefix --export=ampk_validate_tensors"))))
                   (c (if (fx= (at ca 0) 0)
                        (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car objs))))) "")
                        ca)))
              (if (not (fx= (at c 0) 0))
                (progn (print-err (cat "[FAIL] " (cat suite (cat " wasm32 build: " (cat (at c 1) (at c 2)))))) 1)
-               (progn (print (cat "[PASS] " (cat suite " wasm32 build: the validator and the harness compile and link for wasm32")))
-                      (fx+ (if (null nd) (tc/skip (cat suite " checkers wasm32 under node: node not found"))
-                             (tc/compare-verdicts suite "wasm32 under node" c (list nd wasm-driver "--dual" wasm aw fix) want))
-                           (if (null bn) (tc/skip (cat suite " checkers wasm32 under bun: bun not found"))
-                             (tc/compare-verdicts suite "wasm32 under bun" c (list bn wasm-driver "--dual" wasm aw fix) want))))))))))
+               (let* ((rp (cat dir (cat "/" (cat suite "-replay.bin"))))
+                      (ep (cat dir (cat "/" (cat suite "-replay-expected.txt"))))
+                      (rslice (write-replay-slice fix want rp ep (equal suite "format"))))
+                 (print
+                   (bytes-concat
+                     (list "[PASS] " suite " wasm32 build: the validator and the harness compile and link for wasm32")))
+                 (fx+ (fx+ (run-wasm-eng suite "node" nd c wasm-driver wasm aw fix rslice want)
+                           (run-wasm-eng suite "bun" bn c wasm-driver wasm aw fix rslice want))
+                      (if (equal suite "format") (run-wasm-sentinel dir wasm-driver wasm nd bn) 0)))))))))
 
   ;; Replay fixtures through the shipped archive libampk.a built by make ml-mobile-runtime.
   (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -701,7 +857,6 @@
                (ao (ensure-aln-obj (cdr sp) (tc/host-alien-target) dir))
                (aerr (cdr ao))
                (has-aln (not (equal (car ao) "")))
-               (fl (if has-aln (list "-O2" "-DAMPK_HOSTED_NO_MAIN") (list "-O2")))
                (tail (if has-aln
                        (append (list (car ao) (cat lib-dir "/libampk.a"))
                                (append (tc/host-link-libs) (list "-lm" "-o" bin)))
@@ -709,7 +864,7 @@
                (c (cond
                     ((not (fx= (at b 0) 0)) b)
                     ((not (null aerr)) aerr)
-                    (t (sh/exec-cmd (cons cl (append (tc/base-flags) (append fl (append (car sp) tail)))) "")))))
+                    (t (sh/exec-cmd (cons cl (append (tc/base-flags) (cons "-O2" (append (car sp) tail)))) "")))))
           (tc/compare-verdicts suite "through libampk.a" c (list bin fix) want)))))
 
   ;; Precompile companion C files (and any .aln entry) into .o objects in dir; returns (objs . first failing result or nil).
@@ -721,7 +876,7 @@
          (if (null (cdr ao)) (compile-companions cc (cdr srcs) dir (cons (car ao) acc)) (cons nil (cdr ao)))))
       (t
        (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
-              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-DAMPK_HOSTED_NO_MAIN" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
+              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
   ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.

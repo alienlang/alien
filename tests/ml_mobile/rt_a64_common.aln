@@ -3,19 +3,25 @@
 
 (module rt_a64_common
   (export
-    c-guarded c-find-tier c-tier-valid c-tier-self-check c-fpcr-get c-fpcr-set
+    c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
+    c-tier-self-check c-fpcr-get c-fpcr-set
     c-scale-f32 c-open-pkg c-meta32
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
 
-  ;; Guarded allocator from tests/ml_mobile/nolibc_start.c.
+  ;; Guarded and scratch allocators from tests/ml_mobile/nolibc_start.c.
   (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
+  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
+  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
 
   ;; Direct AMPK C API declarations (ext/ml_mobile/ampk.h, ampk_kernels.h, ampk_rt_internal.h).
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (extern-c x-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
   (extern-c x-xxh-update "ampk_xxh64_update" ((st c-ptr) (p c-ptr) (n u64)) -> void)
+  (extern-c x-xxh-final "ampk_xxh64_final" ((st c-ptr)) -> u64)
+  (extern-c x-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
   (extern-c x-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
   (extern-c x-decode "ampk_decode" ((m c-ptr) (cfg c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
   (extern-c x-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
@@ -23,21 +29,31 @@
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
   ;; Minimal freestanding slab / ABI helpers in tests/ml_mobile/mlm_a64_bridge.c.
-  (extern-c x-tier-canon "a64_tier_canon" ((idx u32)) -> c-ptr)
+  (extern-c x-tier-canon "a64_tier_canon" ((kind i32)) -> c-ptr)
   (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
   (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
   (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
   (extern-c x-open-pkg "a64_open_pkg" ((path c-str) (tr c-ptr)) -> c-ptr)
   (extern-c x-meta32 "a64_meta32" ((m c-ptr) (key u32)) -> u32)
-  (extern-c x-xxh-final "a64_xxh_final" ((st c-ptr) (out8 c-ptr)) -> void)
-  (extern-c x-kv-hash "a64_kv_hash" ((m c-ptr) (out8 c-ptr)) -> void)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
   (def c-guarded ((n int)) -> int !ffi (x-guarded n))
+  ;; Release a trailing-guard mapping acquired via c-guarded (no-op for NULL).
+  (def c-guarded-free ((p int) (n int)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
+  ;; Release every (ptr . bytes) trailing-guard entry in ps (no-op for NULL pointers).
+  (def c-free-guarded ((ps (list (pair int i64)))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-guarded-free (car (car ps)) (cdr (car ps))) (c-free-guarded (cdr ps)))))
+  ;; Allocate n zeroed scratch bytes via hx_buf_alloc.
+  (def c-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+  ;; Release a scratch buffer acquired via c-buf-alloc (no-op for NULL).
+  (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+  ;; Release every (ptr . bytes) scratch entry in ps (no-op for NULL pointers).
+  (def c-free-bufs ((ps (list (pair int i64)))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-buf-free (car (car ps)) (cdr (car ps))) (c-free-bufs (cdr ps)))))
   ;; Resolve an AMPK CPU tier by name.
   (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
 
-  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in mlm_a64_bridge.c) are non-NULL.
+  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in harness_io.h) are non-NULL.
   (def- tier-slots-nonnull-p ((tr int) (offs (list i64))) -> bool !ffi
     (cond
       ((null offs) t)
@@ -120,40 +136,43 @@
               (not (c-tier-valid sc "scalar")) (not (c-tier-valid ne "neon"))
               (not (c-tier-valid dp "dotprod")) (not (c-tier-valid i8 "i8mm")))
         nil
-        (let ((tmp (x-guarded 176))
-              (nm65 (x-guarded 65))
-              (s64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
-          (and (not (= tmp 0)) (not (= nm65 0))
-               (not (c-tier-valid 0 "scalar"))
-               (not (c-tier-valid ne "neo"))
-               (progn
-                 (copy-tier-loop ne tmp 0)
-                 (ffi-write-ptr tmp 0 0)
-                 (not (c-tier-valid tmp "neon")))
-               (progn
-                 (ffi-write-u8 nm65 0 110)
-                 (ffi-write-u8 nm65 1 101)
-                 (ffi-write-u8 nm65 2 120)
-                 (ffi-write-u8 nm65 3 110)
-                 (ffi-write-u8 nm65 4 0)
-                 (copy-tier-loop ne tmp 0)
-                 (ffi-write-ptr tmp 0 nm65)
-                 (not (c-tier-valid tmp "neon")))
-               (progn
-                 (fill-u8-loop nm65 0 64 97)
-                 (ffi-write-u8 nm65 64 0)
-                 (copy-tier-loop ne tmp 0)
-                 (ffi-write-ptr tmp 0 nm65)
-                 (and (not (c-tier-valid tmp "neon")) (c-tier-valid tmp s64)))
-               (tier-reject-splice-1 tmp ne sc 56 "neon")
-               (progn
-                 (copy-tier-loop dp tmp 0)
-                 (ffi-write-ptr tmp 72 (ffi-read-ptr sc 72))
-                 (ffi-write-ptr tmp 56 (ffi-read-ptr sc 56))
-                 (not (c-tier-valid tmp "dotprod")))
-               (tier-reject-splice-1 tmp i8 ne 80 "i8mm")
-               (tier-reject-splice-1 tmp i8 dp 88 "i8mm")
-               (tier-reject-splice-1 tmp i8 dp 96 "i8mm"))))))
+        (let* ((tmp (x-buf-alloc 176))
+               (nm65 (x-buf-alloc 65))
+               (s64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+               (ok (and (not (= tmp 0)) (not (= nm65 0))
+                        (not (c-tier-valid 0 "scalar"))
+                        (not (c-tier-valid ne "neo"))
+                        (progn
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 0)
+                          (not (c-tier-valid tmp "neon")))
+                        (progn
+                          (ffi-write-u8 nm65 0 110)
+                          (ffi-write-u8 nm65 1 101)
+                          (ffi-write-u8 nm65 2 120)
+                          (ffi-write-u8 nm65 3 110)
+                          (ffi-write-u8 nm65 4 0)
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 nm65)
+                          (not (c-tier-valid tmp "neon")))
+                        (progn
+                          (fill-u8-loop nm65 0 64 97)
+                          (ffi-write-u8 nm65 64 0)
+                          (copy-tier-loop ne tmp 0)
+                          (ffi-write-ptr tmp 0 nm65)
+                          (and (not (c-tier-valid tmp "neon")) (c-tier-valid tmp s64)))
+                        (tier-reject-splice-1 tmp ne sc 56 "neon")
+                        (progn
+                          (copy-tier-loop dp tmp 0)
+                          (ffi-write-ptr tmp 72 (ffi-read-ptr sc 72))
+                          (ffi-write-ptr tmp 56 (ffi-read-ptr sc 56))
+                          (not (c-tier-valid tmp "dotprod")))
+                        (tier-reject-splice-1 tmp i8 ne 80 "i8mm")
+                        (tier-reject-splice-1 tmp i8 dp 88 "i8mm")
+                        (tier-reject-splice-1 tmp i8 dp 96 "i8mm"))))
+          (c-buf-free nm65 65)
+          (c-buf-free tmp 176)
+          ok))))
 
   ;; Read raw AArch64 FPCR bits (0 on non-AArch64).
   (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
@@ -169,8 +188,9 @@
   (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))
   ;; Feed n raw bytes at pointer p into ampk_xxh64_state st.
   (def c-xxh-update ((st int) (p int) (n i64)) -> void !ffi (x-xxh-update st p n))
-  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8 (zero Alien heap allocation).
-  (def c-xxh-final ((st int) (out8 int)) -> void !ffi (x-xxh-final st out8))
+  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8.
+  (def c-xxh-final ((st int) (out8 int)) -> void !ffi
+    (ffi-write-u64 out8 0 (x-xxh-final st)))
   ;; Run ampk_prefill over n int32 tokens at toks.
   (def c-prefill ((m int) (toks int) (n i64)) -> i64 !ffi (x-prefill m toks n 0))
   ;; Run ampk_decode with a 48-byte ampk_sampling struct buffer cfg and store next token at out-tok.
@@ -201,8 +221,9 @@
           (x-xxh-update st128 lg (fx* v 4))
           (c-xxh-final st128 out8)
           0))))
-  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8 (zero Alien heap allocation).
-  (def c-kv-hash ((m int) (out8 int)) -> void !ffi (x-kv-hash m out8))
+  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8.
+  (def c-kv-hash ((m int) (out8 int)) -> void !ffi
+    (ffi-write-u64 out8 0 (x-kv-hash m)))
 
   ;; Advance unsigned 32-bit LCG state (s * 1664525 + 1013904223) mod 2^32.
   (def lcg32 ((s i64)) -> i64

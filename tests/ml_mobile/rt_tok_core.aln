@@ -4,28 +4,22 @@
 ;;; and Wasm32 (Node/Bun) via tests/ml_mobile/tok_bridge.c.
 
 (module rt_tok_core
-  (export tok-harness-run tok-read-file)
+  (export tok-harness-run native-buf-alloc native-buf-free)
 
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-put-dec "hx_put_dec" ((fd i32) (v u64)) -> void)
-  (extern-c x-buf "tk_buf" ((id i32)) -> c-ptr)
-  (extern-c x-read-file "tk_read_file" ((path c-str)) -> i64)
+  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
+  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-setup "tk_setup_model" ((fam u32) (vocab u32) (merges u32) (sp-b u32)
                                       (sec c-ptr) (tlen u32) (exp-v i32)) -> i32)
   (extern-c x-err-msg "tk_err_msg" () -> c-ptr)
-  (extern-c x-tok "tk_tokenize" ((text c-ptr) (tlen u32) (flags u32) (out c-ptr) (cap i32)) -> i32)
-  (extern-c x-tbytes "tk_token_bytes" ((tid i32)) -> i32)
+  (extern-c x-tok "tk_tokenize" ((text c-ptr) (tlen u32) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr)) -> i32)
+  (extern-c x-tbytes "tk_token_bytes" ((tid i32) (out-len4 c-ptr) (out-rc4 c-ptr)) -> c-ptr)
+  (extern-c x-trie-ptr "tk_trie_ptr" () -> c-ptr)
   (extern-c x-info "tk_info" ((f i32)) -> i32)
-  (extern-c x-btok "tk_byte_tok" ((b i32)) -> i32)
-  (extern-c x-has-ip "tk_has_interpose" () -> i32)
-  (extern-c x-ip-arm "tk_ip_arm" ((on i32)) -> void)
-  (extern-c x-ip-tot "tk_ip_total" () -> u64)
-  (extern-c x-is32 "tk_is_32bit" () -> i32)
+  (extern-c x-ip-ctrl "tk_ip_ctrl" ((op i32)) -> i64)
 
-  ;; Read fixture file via hx_read_file; returns (len . buf-ptr).
-  (def tok-read-file ((path str)) -> (pair i64 int) !ffi
-    (let ((n (x-read-file path)))
-      (cons n (x-buf 7))))
+  ;; Pre-allocated scratch buffers (allocated before zero-alloc arming).
+  (struct TkBufs (gout int) (gbig int) (gexp int) (gov int) (gn int) (tlen4 int) (trc4 int) (is32 bool))
 
   ;; Binary search sorted children of trie node u for edge byte ch; returns child index or -1.
   (def- trie-find-child ((nodes int) (ch i64) (lo i64) (hi i64)) -> i64 !ffi
@@ -55,7 +49,7 @@
 
   ;; Longest active special-token match at s[pos..end).
   (def- match-active-special ((s int) (pos i64) (end i64) (parse-sp bool)) -> i64 !ffi
-    (let ((nodes (x-buf 8)) (tn (x-info 2)))
+    (let ((nodes (x-trie-ptr)) (tn (x-info 2)))
       (if (or (= nodes 0) (fx= tn 0))
         0
         (let* ((rem (fx- end pos)) (lim (if (fx< rem 256) rem 256)))
@@ -76,7 +70,7 @@
         (if (fx> sl 0)
           (build-fam3-exp text tlen exp parse-sp has-ud (fx+ pos sl) (copy-exp-bytes exp out-n text pos 0 sl))
           (let ((b (ffi-read-u8 text pos)))
-            (if (fx>= (x-btok b) 0)
+            (if (fx>= (x-info (fx+ 16 b)) 0)
               (progn (ffi-write-u8 exp out-n b)
                      (build-fam3-exp text tlen exp parse-sp has-ud (fx+ pos 1) (fx+ out-n 1)))
               (build-fam3-exp text tlen exp parse-sp has-ud (fx+ pos 1) out-n)))))))
@@ -89,25 +83,25 @@
       (t nil)))
 
   ;; Verify ampk_token_bytes roundtrip of toks[0..ntok) against exp[0..elen).
-  (def- chk-rt-loop ((toks int) (ntok i64) (exp int) (elen i64) (i i64) (pos i64)) -> bool !ffi
-    (cond
-      ((fx>= i ntok) (fx= pos elen))
-      ((not (fx= (x-tbytes (ffi-read-i32 toks (fx* i 4))) 0)) nil)
-      (t
-       (let ((bp (x-buf 5)) (bl (x-info 3)))
-         (if (or (fx> (fx+ pos bl) elen) (not (eq-tok-bytes bp exp pos 0 bl)))
-           nil
-           (chk-rt-loop toks ntok exp elen (fx+ i 1) (fx+ pos bl)))))))
+  (def- chk-rt-loop ((tb TkBufs) (toks int) (ntok i64) (exp int) (elen i64) (i i64) (pos i64)) -> bool !ffi
+    (if (fx>= i ntok)
+      (fx= pos elen)
+      (let* ((bp (x-tbytes (ffi-read-i32 toks (fx* i 4)) (TkBufs-tlen4 tb) (TkBufs-trc4 tb)))
+             (rc (ffi-read-i32 (TkBufs-trc4 tb) 0))
+             (bl (ffi-read-u32 (TkBufs-tlen4 tb) 0)))
+        (if (or (not (fx= rc 0)) (fx> (fx+ pos bl) elen) (not (eq-tok-bytes bp exp pos 0 bl)))
+          nil
+          (chk-rt-loop tb toks ntok exp elen (fx+ i 1) (fx+ pos bl))))))
 
   ;; Check roundtrip of tokenized output against text (handling Family 3 byte retention).
-  (def- check-roundtrip ((text int) (tlen i64) (flags i64) (toks int) (ntok i64)) -> bool !ffi
+  (def- check-roundtrip ((tb TkBufs) (text int) (tlen i64) (flags i64) (toks int) (ntok i64)) -> bool !ffi
     (if (and (fx= (x-info 0) 3) (fx<= tlen 65536))
-      (let* ((exp (x-buf 2))
+      (let* ((exp (TkBufs-gexp tb))
              (parse-sp (not (fx= (fxand flags 1) 0)))
              (has-ud (not (fx= (x-info 1) 0)))
              (elen (build-fam3-exp text tlen exp parse-sp has-ud 0 0)))
-        (chk-rt-loop toks ntok exp elen 0 0))
-      (chk-rt-loop toks ntok text tlen 0 0)))
+        (chk-rt-loop tb toks ntok exp elen 0 0))
+      (chk-rt-loop tb toks ntok text tlen 0 0)))
 
   ;; Fill n bytes at dst with constant byte b.
   (def- fill-const-b ((dst int) (b i64) (i i64) (n i64)) -> i64 !ffi
@@ -130,29 +124,29 @@
     (if (fx>= i n) 0 (progn (ffi-write-u8 dst i (byte s i)) (write-str-raw dst s (fx+ i 1) n))))
 
   ;; Worst-case 65,536-byte BPE stress, 65,537-byte/overlap/32-bit-cap/tight-cap rejection, & post-error trie immutability.
-  (def- run-stress-64k () -> bool !ffi
-    (let ((gout (x-buf 0)) (gbig (x-buf 1)) (gov (x-buf 3)) (gn (x-buf 4)))
+  (def- run-stress-64k ((tb TkBufs)) -> bool !ffi
+    (let ((gout (TkBufs-gout tb)) (gbig (TkBufs-gbig tb)) (gov (TkBufs-gov tb)) (gn (TkBufs-gn tb)))
       (fill-const-b gbig 97 0 65537)
       (ffi-write-i32 gn 0 -777) (ffi-write-i32 gout 0 305419896)
       (cond
-        ((or (not (fx= (x-tok gbig 65537 0 gout 65536) 1))
+        ((or (not (fx= (x-tok gbig 65537 0 gout 65536 gn) 1))
              (not (fx= (ffi-read-i32 gn 0) -777)) (not (fx= (ffi-read-i32 gout 0) 305419896)))
          (x-puts 2 "[FAIL] tok_harness 65537-byte rejection or output-unchanged invariant failed\n") nil)
-        ((or (not (fx= (x-tok gout 4 0 gout 4) 1))
+        ((or (not (fx= (x-tok gout 4 0 gout 4 gn) 1))
              (not (fx= (ffi-read-i32 gn 0) -777)) (not (fx= (ffi-read-i32 gout 0) 305419896)))
          (x-puts 2 "[FAIL] tok_harness overlap rejection failed\n") nil)
-        ((and (fx= (x-is32) 1)
-              (or (not (fx= (x-tok (ffi-ptr-add gout 8) 4 0 gout 1073741825) 1))
+        ((and (TkBufs-is32 tb)
+              (or (not (fx= (x-tok (ffi-ptr-add gout 8) 4 0 gout 1073741825 gn) 1))
                   (not (fx= (ffi-read-i32 gn 0) -777)) (not (fx= (ffi-read-i32 gout 0) 305419896))))
          (x-puts 2 "[FAIL] tok_harness 32-bit cap overflow bypass failed\n") nil)
-        ((or (not (fx= (x-tok gbig 65536 0 gout 65536) 0)) (not (fx= (ffi-read-i32 gn 0) 4096)))
+        ((or (not (fx= (x-tok gbig 65536 0 gout 65536 gn) 0)) (not (fx= (ffi-read-i32 gn 0) 4096)))
          (x-puts 2 "[FAIL] tok_harness 65536-byte a-repeat failed\n") nil)
         ((not (chk-out-all gout 259 0 4096))
          (x-puts 2 "[FAIL] tok_harness 65536-byte a-repeat id mismatch\n") nil)
         (t
          (fill-ab-64k gbig 0)
          (cond
-           ((or (not (fx= (x-tok gbig 65536 0 gout 65536) 0)) (not (fx= (ffi-read-i32 gn 0) 16384)))
+           ((or (not (fx= (x-tok gbig 65536 0 gout 65536 gn) 0)) (not (fx= (ffi-read-i32 gn 0) 16384)))
             (x-puts 2 "[FAIL] tok_harness 65536-byte ab-repeat failed\n") nil)
            ((not (chk-out-all gout 261 0 16384))
             (x-puts 2 "[FAIL] tok_harness 65536-byte ab-repeat id mismatch\n") nil)
@@ -162,7 +156,7 @@
   (def- run-stress-tail ((gout int) (gbig int) (gov int) (gn int)) -> bool !ffi
     (write-str-raw gbig "a!b" 0 3)
     (ffi-write-i32 gout 0 1437208866) (ffi-write-i32 gout 4 860116326) (ffi-write-i32 gn 0 -888)
-    (if (or (not (fx= (x-tok gbig 3 0 gout 2) 1)) (not (fx= (ffi-read-i32 gn 0) -888))
+    (if (or (not (fx= (x-tok gbig 3 0 gout 2 gn) 1)) (not (fx= (ffi-read-i32 gn 0) -888))
             (not (fx= (ffi-read-i32 gout 0) 1437208866)) (not (fx= (ffi-read-i32 gout 4) 860116326)))
       (progn (x-puts 2 "[FAIL] tok_harness tight-cap error mutated caller output\n") nil)
       (progn
@@ -170,12 +164,12 @@
         (ffi-write-u8 gov 0 49) (ffi-write-u8 gov 1 97) (ffi-write-u8 gov 2 97) (ffi-write-u8 gov 3 0)
         (let ((ov0 (ffi-read-i32 gov 0)))
           (ffi-write-i32 gn 0 -555)
-          (if (or (not (fx= (x-tok gov 3 0 gov 2) 1)) (not (fx= (ffi-read-i32 gn 0) -555))
+          (if (or (not (fx= (x-tok gov 3 0 gov 2 gn) 1)) (not (fx= (ffi-read-i32 gn 0) -555))
                   (not (fx= (ffi-read-i32 gov 0) ov0)) (not (fx= (ffi-read-i32 gov 4) 287454020)))
             (progn (x-puts 2 "[FAIL] tok_harness overlapping text/out not rejected cleanly\n") nil)
             (progn
               (write-str-raw gbig "<|begin_of_text|>hi" 0 19)
-              (if (or (not (fx= (x-tok gbig 19 1 gout 64) 0)) (not (fx= (ffi-read-i32 gn 0) 3))
+              (if (or (not (fx= (x-tok gbig 19 1 gout 64 gn) 0)) (not (fx= (ffi-read-i32 gn 0) 3))
                       (not (fx= (ffi-read-i32 gout 0) 273)) (not (fx= (ffi-read-i32 gout 4) 104))
                       (not (fx= (ffi-read-i32 gout 8) 105)))
                 (progn (x-puts 2 "[FAIL] tok_harness post-error trie immutability failed\n") nil)
@@ -189,7 +183,7 @@
       (t nil)))
 
   ;; Run n-cases cases for model mi starting at byte offset off; returns updated off or -1 (mismatch) or -2 (truncated).
-  (def- run-cases ((buf int) (nlen i64) (off i64) (mi i64) (ci i64) (n-cases i64) (gout int) (gn int)) -> i64 !ffi
+  (def- run-cases ((tb TkBufs) (buf int) (nlen i64) (off i64) (mi i64) (ci i64) (n-cases i64)) -> i64 !ffi
     (cond
       ((fx>= ci n-cases) off)
       ((fx< (fx- nlen off) 20)
@@ -198,33 +192,36 @@
        (let* ((flags (ffi-read-u32 buf off)) (tlen (ffi-read-u32 buf (fx+ off 4)))
               (cap (ffi-read-u32 buf (fx+ off 8))) (want-rc (ffi-read-u32 buf (fx+ off 12)))
               (want-n (ffi-read-u32 buf (fx+ off 16))) (p1 (fx+ off 20))
-              (pay (fx+ tlen (fx* 4 want-n))))
+              (pay (fx+ tlen (fx* 4 want-n)))
+              (gout (TkBufs-gout tb)) (gn (TkBufs-gn tb)))
          (if (or (fx> cap 65536) (fx< (fx- nlen p1) pay))
            (progn (x-puts 2 "[FAIL] tok_harness truncated case\n") -2)
            (let* ((text (ffi-ptr-add buf p1)) (want-p (ffi-ptr-add buf (fx+ p1 tlen))))
              (ffi-write-i32 gn 0 -999)
              (if (fx> cap 0) (ffi-write-i32 gout 0 1094861636) nil)
-             (let ((rc (x-tok (if (fx> tlen 0) text 0) tlen flags (if (fx> cap 0) gout 0) cap))
+             (let ((rc (x-tok (if (fx> tlen 0) text 0) tlen flags (if (fx> cap 0) gout 0) cap gn))
                    (got-n (ffi-read-i32 gn 0)))
                (cond
                  ((not (fx= (fxand rc 4294967295) want-rc))
-                  (x-puts 2 "[FAIL] tok_harness model ") (x-put-dec 2 mi)
-                  (x-puts 2 " case ") (x-put-dec 2 ci) (x-puts 2 " rc mismatch\n") -1)
+                  (x-puts 2
+                    (bytes-concat (list "[FAIL] tok_harness model " (str mi)
+                                        " case " (str ci) " rc mismatch\n")))
+                  -1)
                  ((not (fx= rc 0))
                   (if (or (not (fx= got-n -999)) (and (fx> cap 0) (not (fx= (ffi-read-i32 gout 0) 1094861636))))
                     (progn (x-puts 2 "[FAIL] tok_harness error case mutated output\n") -1)
-                    (run-cases buf nlen (fx+ p1 pay) mi (fx+ ci 1) n-cases gout gn)))
+                    (run-cases tb buf nlen (fx+ p1 pay) mi (fx+ ci 1) n-cases)))
                  ((not (fx= got-n want-n))
                   (x-puts 2 "[FAIL] tok_harness count mismatch\n") -1)
                  ((not (chk-tok-ids gout want-p 0 want-n))
                   (x-puts 2 "[FAIL] tok_harness tok mismatch\n") -1)
-                 ((not (check-roundtrip text tlen flags gout got-n))
+                 ((not (check-roundtrip tb text tlen flags gout got-n))
                   (x-puts 2 "[FAIL] tok_harness roundtrip failed\n") -1)
-                 (t (run-cases buf nlen (fx+ p1 pay) mi (fx+ ci 1) n-cases gout gn))))))))))
+                 (t (run-cases tb buf nlen (fx+ p1 pay) mi (fx+ ci 1) n-cases))))))))))
 
   ;; Run all n-models models starting at offset off; returns (rc . total-cases) where rc=0/1/2 and final off checked.
-  (def- run-models ((buf int) (nlen i64) (off i64) (mi i64) (n-models i64) (tot i64) (stress-done bool)
-                    (gout int) (gn int)) -> (pair i64 i64) !ffi
+  (def- run-models ((tb TkBufs) (buf int) (nlen i64) (off i64) (mi i64) (n-models i64) (tot i64) (stress-done bool))
+    -> (pair i64 i64) !ffi
     (cond
       ((fx>= mi n-models)
        (if (fx= off nlen) (cons 0 tot) (progn (x-puts 2 "[FAIL] tok_harness trailing bytes\n") (cons 2 tot))))
@@ -247,37 +244,72 @@
                 (let ((em (ffi-read-cstr (x-err-msg) 256))) (x-puts 2 (if (null em) "" em)))
                 (x-puts 2 "\n") (cons 1 tot))
                ((fx= sr 3) (x-puts 2 "[FAIL] tok_harness Family 1 vocab_idx not built (increase g_vocab_idx)\n") (cons 1 tot))
-               ((fx= exp-v 0) (run-models buf nlen p2 (fx+ mi 1) n-models tot stress-done gout gn))
-               (t (let ((p3 (run-cases buf nlen p2 mi 0 n-cases gout gn)))
+               ((fx= exp-v 0) (run-models tb buf nlen p2 (fx+ mi 1) n-models tot stress-done))
+               (t (let ((p3 (run-cases tb buf nlen p2 mi 0 n-cases)))
                     (cond
                       ((fx= p3 -2) (cons 2 tot))
                       ((fx< p3 0) (cons 1 tot))
                       ((and (fx= mi 0) (not stress-done))
-                       (if (run-stress-64k)
-                         (run-models buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) t gout gn)
+                       (if (run-stress-64k tb)
+                         (run-models tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) t)
                          (cons 1 tot)))
-                      (t (run-models buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) stress-done gout gn))))))))))))
+                      (t (run-models tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) stress-done))))))))))))
+
+  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
+  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+
+  ;; Release one buffer via native hx_buf_free (no-op for NULL).
+  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+
+  ;; Release all 7 individually allocated tokenizer scratch buffers in reverse acquisition order.
+  (def- release-tok-bufs ((free-fn (fn (int i64) i64 !ffi)) (gout int) (gbig int) (gexp int)
+                          (gov int) (gn int) (tlen4 int) (trc4 int)) -> i64 !ffi
+    (if (not (= trc4 0)) (funcall free-fn trc4 4) 0)
+    (if (not (= tlen4 0)) (funcall free-fn tlen4 4) 0)
+    (if (not (= gn 0)) (funcall free-fn gn 4) 0)
+    (if (not (= gov 0)) (funcall free-fn gov 8) 0)
+    (if (not (= gexp 0)) (funcall free-fn gexp 65536) 0)
+    (if (not (= gbig 0)) (funcall free-fn gbig 65538) 0)
+    (if (not (= gout 0)) (funcall free-fn gout 262144) 0))
 
   ;; Replay TOK1 binary fixture buffer buf[0..nlen); returns 0, 1, or 2.
-  (def tok-harness-run ((buf int) (nlen i64)) -> i64 !ffi
+  (def (tok-harness-run !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                             (buf int) (nlen i64) (is32 bool)) -> i64 (!ffi !e)
     (if (or (= buf 0) (fx< nlen 8) (not (fx= (ffi-read-u32 buf 0) 1414482737)) (fx= (ffi-read-u32 buf 4) 0))
       (progn (x-puts 2 "[FAIL] tok_harness bad fixture header\n") 2)
-      (let ((n-models (ffi-read-u32 buf 4)) (gout (x-buf 0)) (gn (x-buf 4)) (has-ip (fx= (x-has-ip) 1)))
-        (if has-ip (x-ip-arm 1) nil)
-        (let ((res (run-models buf nlen 8 0 n-models 0 nil gout gn)))
-          (if (not (fx= (car res) 0))
-            (progn (if has-ip (x-ip-arm 0) nil) (car res))
-            (progn
-              (if has-ip
-                (progn
-                  (x-ip-arm 0)
-                  (if (not (= (x-ip-tot) 0))
-                    (progn (x-puts 2 "[FAIL] tok_harness non-zero hot allocations\n") 1)
-                    (progn
-                      (x-puts 1 "[PASS] tok_harness zero-alloc: ") (x-put-dec 1 n-models)
-                      (x-puts 1 " models, ") (x-put-dec 1 (cdr res))
-                      (x-puts 1 " cases + 64 KiB BPE stress bit-exact with ref_tok.aln\n") 0)))
-                (progn
-                  (x-puts 1 "[PASS] tok_harness: ") (x-put-dec 1 n-models)
-                  (x-puts 1 " models, ") (x-put-dec 1 (cdr res))
-                  (x-puts 1 " cases + 64 KiB BPE stress bit-exact with ref_tok.aln\n") 0)))))))))
+      (let* ((n-models (ffi-read-u32 buf 4))
+             (gout (funcall alloc-fn 262144))
+             (gbig (funcall alloc-fn 65538))
+             (gexp (funcall alloc-fn 65536))
+             (gov (funcall alloc-fn 8))
+             (gn (funcall alloc-fn 4))
+             (tlen4 (funcall alloc-fn 4))
+             (trc4 (funcall alloc-fn 4)))
+        (if (or (= gout 0) (= gbig 0) (= gexp 0) (= gov 0) (= gn 0) (= tlen4 0) (= trc4 0))
+          (progn
+            (release-tok-bufs free-fn gout gbig gexp gov gn tlen4 trc4)
+            (x-puts 2 "[FAIL] tok_harness scratch allocation failed\n") 2)
+          (let* ((tb (make-TkBufs gout gbig gexp gov gn tlen4 trc4 is32))
+                 (has-ip (fx= (x-ip-ctrl 0) 1)))
+            (if has-ip (x-ip-ctrl 1) 0)
+            (let* ((res (run-models tb buf nlen 8 0 n-models 0 nil))
+                   (_ (if has-ip (x-ip-ctrl 2) 0))
+                   (_ (release-tok-bufs free-fn gout gbig gexp gov gn tlen4 trc4)))
+              (cond
+                ((not (fx= (car res) 0)) (car res))
+                (has-ip
+                 (if (not (fx= (x-ip-ctrl 3) 0))
+                   (progn (x-puts 2 "[FAIL] tok_harness non-zero hot allocations\n") 1)
+                   (progn
+                     (x-puts 1
+                       (bytes-concat
+                         (list "[PASS] tok_harness zero-alloc: " (str n-models) " models, "
+                               (str (cdr res)) " cases + 64 KiB BPE stress bit-exact with ref_tok.aln\n")))
+                     0)))
+                (t
+                 (progn
+                   (x-puts 1
+                     (bytes-concat
+                       (list "[PASS] tok_harness: " (str n-models) " models, "
+                             (str (cdr res)) " cases + 64 KiB BPE stress bit-exact with ref_tok.aln\n")))
+                   0))))))))))

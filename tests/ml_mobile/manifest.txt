@@ -23,7 +23,6 @@ tests/ml_mobile/dispatch_bridge.c builds,size
 tests/ml_mobile/rt_dispatch_core.aln builds,fmt,size
 tests/ml_mobile/rt_dispatch_test.aln builds,fmt,size
 tests/ml_mobile/rt_dispatch_wasm.aln builds,fmt,size
-tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/rt_guard_common.aln builds,fmt,size
 tests/ml_mobile/rt_guard_rg.aln builds,fmt,size
 tests/ml_mobile/rt_guard_test.aln builds,fmt,size
@@ -100,6 +99,7 @@ tests/ml_mobile/rt_format_core.aln format,plan,fmt,size
 tests/ml_mobile/rt_format_harness.aln format,plan,fmt,size
 tests/ml_mobile/rt_format_wasm.aln format,plan,fmt,size
 tests/ml_mobile/harness_wasm.c kernels,builds,format,plan,tokenizer,size
+tests/ml_mobile/rt_wasm_alloc.aln kernels,builds,format,plan,tokenizer,fmt,size
 tests/ml_mobile/wasm_harness.js kernels,builds,format,plan,tokenizer
 tests/ml_mobile/test_w7_kernels.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_lib_entry.aln w7_kernels,fmt,size
