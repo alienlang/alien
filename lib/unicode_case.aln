@@ -201,29 +201,47 @@
             (t 0))))))
 
   ;; True when op (0 lower, 1 upper, 3 fold) leaves the four-byte scalar at i unchanged.
+  ;; Self-recursive guard keeps cold u/dec + case-rec tables out of skip-fold/skip-lower/skip-up prologues.
   (def- same4? ((s str) (n i64) (op i64) (i i64)) -> bool
-    (let ((d (u/dec s i n)))
-      (and (fx> d 0)
-           (fx= (fxand d 7) 4)
-           (let ((r (cd/case-rec (fxshr d 3))))
-             (or (fx= r 0)
-                 (and (fx= (cd/case-special r) 0)
-                      (fx= 0 (case op
-                               (0 (cd/case-lower-delta r))
-                               (1 (cd/case-upper-delta r))
-                               (else (cd/case-fold-delta r))))))))))
+    (if (fx< op 0)
+      (same4? s n 0 i)
+      (let ((d (u/dec s i n)))
+        (and (fx> d 0)
+             (fx= (fxand d 7) 4)
+             (let ((r (cd/case-rec (fxshr d 3))))
+               (or (fx= r 0)
+                   (and (fx= (cd/case-special r) 0)
+                        (fx= 0 (case op
+                                 (0 (cd/case-lower-delta r))
+                                 (1 (cd/case-upper-delta r))
+                                 (else (cd/case-fold-delta r)))))))))))
+
+  ;; 8-byte u64 SWAR constants (computed at macro-expansion time to lower as single movabs immediates).
+  (defmacro u64-hi8 () (* 128 72340172838076673))
+  (defmacro u64-lo-a () (* 63 72340172838076673))
+  (defmacro u64-lo-z () (* 37 72340172838076673))
+  (defmacro u64-up-a () (* 31 72340172838076673))
+  (defmacro u64-up-z () (* 5 72340172838076673))
+
+  ;; 8-byte u64 SWAR bit-7 mask marking ASCII 'A'..'Z' lanes in pure-ASCII 64-bit word w.
+  (defmacro ascii-lo-mask8 (w)
+    `(u64-and (u64-xor (u64+ ,w (u64-lo-a)) (u64+ ,w (u64-lo-z))) (u64-hi8)))
+
+  ;; 8-byte u64 SWAR bit-7 mask marking ASCII 'a'..'z' lanes in pure-ASCII 64-bit word w.
+  (defmacro ascii-up-mask8 (w)
+    `(u64-and (u64-xor (u64+ ,w (u64-up-a)) (u64+ ,w (u64-up-z))) (u64-hi8)))
 
   ;; 7-byte SWAR bit-7 mask marking ASCII 'A'..'Z' lanes in pure-ASCII 56-bit word w.
   (def- ascii-lo-mask7 ((w i64)) -> i64
-    (fxand (fxand (fx+ w 17802464409370431) (fxxor (fx+ w 10455415605503269) -1)) 36170086419038336))
+    (fxand (fxxor (fx+ w 17802464409370431) (fx+ w 10455415605503269)) 36170086419038336))
 
   ;; 7-byte SWAR bit-7 mask marking ASCII 'a'..'z' lanes in pure-ASCII 56-bit word w.
   (def- ascii-up-mask7 ((w i64)) -> i64
-    (fxand (fxand (fx+ w 8759942804610847) (fxxor (fx+ w 1412894000743685) -1)) 36170086419038336))
+    (fxand (fxxor (fx+ w 8759942804610847) (fx+ w 1412894000743685)) 36170086419038336))
 
   ;; 4-byte SWAR bit-7 mask marking ASCII 'a'..'z' lanes in pure-ASCII 32-bit word w.
   (def- ascii-up-mask4 ((w i64)) -> i64
-    (fxand (fxand (fx+ w 522133279) (fxxor (fx+ w 84215045) -1)) 2155905152))
+    (fxand (fxxor (fx+ w 522133279) (fx+ w 84215045)) 2155905152))
 
   ;; Maps one ASCII byte b to uppercase.
   (def- ascii-up-byte ((b i64)) -> i64
@@ -252,7 +270,14 @@
            (let ((hi (fxand w 36170086419038336)))
              (if (fx= hi 0)
                (let ((chg (ascii-lo-mask7 w)))
-                 (if (fx= chg 0) (skip-fold s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz chg) 3))))
+                 (if (fx= chg 0)
+                   (if (fx<= (fx+ i 14) n)
+                     (let ((w2 (bytes-u56-at s (fx+ i 7))))
+                       (if (and (fx= (fxand w2 36170086419038336) 0) (fx= (ascii-lo-mask7 w2) 0))
+                         (skip-fold s n (fx+ i 14))
+                         (skip-fold s n (fx+ i 7))))
+                     (skip-fold s n (fx+ i 7)))
+                   (fx+ i (fxshr (i64-ctz chg) 3))))
                (let* ((hb (fxand hi (fx- 0 hi)))
                       (chg (ascii-lo-mask7 (fxand w (fx- (fxshr hb 7) 1)))))
                  (if (fx= chg 0) (skip-fold s n (fx+ i (fxshr (i64-ctz hi) 3))) (fx+ i (fxshr (i64-ctz chg) 3)))))))
@@ -346,7 +371,14 @@
            (let ((hi (fxand w 36170086419038336)))
              (if (fx= hi 0)
                (let ((chg (ascii-up-mask7 w)))
-                 (if (fx= chg 0) (skip-up s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz chg) 3))))
+                 (if (fx= chg 0)
+                   (if (fx<= (fx+ i 14) n)
+                     (let ((w2 (bytes-u56-at s (fx+ i 7))))
+                       (if (and (fx= (fxand w2 36170086419038336) 0) (fx= (ascii-up-mask7 w2) 0))
+                         (skip-up s n (fx+ i 14))
+                         (skip-up s n (fx+ i 7))))
+                     (skip-up s n (fx+ i 7)))
+                   (fx+ i (fxshr (i64-ctz chg) 3))))
                (let* ((hb (fxand hi (fx- 0 hi)))
                       (chg (ascii-up-mask7 (fxand w (fx- (fxshr hb 7) 1)))))
                  (if (fx= chg 0) (skip-up s n (fx+ i (fxshr (i64-ctz hi) 3))) (fx+ i (fxshr (i64-ctz chg) 3)))))))
@@ -422,30 +454,30 @@
        (fx- cp 8))
       (t -1)))
 
-  ;; Tight 7-byte SWAR ASCII downcasing loop directly into out (linear +7 step enables AIR BCE hoisting);
+  ;; Tight 8-byte u64 SWAR ASCII downcasing loop directly into out (1 8-byte store per 8 B instead of 3-store u56);
   ;; returns out (exact 1:1 byte growth; cleared to length 0 on 64 MiB limit).
   (def- ascii-map7-lo ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 7) n)
+    (if (fx> (fx+ j 8) n)
       out
-      (let ((w (bytes-u56-at s j)))
-        (if (fx= (fxand w 36170086419038336) 0)
-          (if (fx> (fx+ olen 7) (u/max-bytes))
+      (let ((w (bytes-u64-at s j)))
+        (if (u64= (u64-and w (u64-hi8)) 0)
+          (if (fx> (fx+ olen 8) (u/max-bytes))
             (strbuf-clear! out)
-            (let ((m (ascii-lo-mask7 w)))
-              (ascii-map7-lo s n (fx+ j 7) (fx+ olen 7) (strbuf-push-u56! out (fxxor w (fxshr m 2))))))
+            (let ((m (ascii-lo-mask8 w)))
+              (ascii-map7-lo s n (fx+ j 8) (fx+ olen 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2))))))
           out))))
 
-  ;; Tight 7-byte SWAR ASCII upcasing loop directly into out (linear +7 step enables AIR BCE hoisting);
+  ;; Tight 8-byte u64 SWAR ASCII upcasing loop directly into out (1 8-byte store per 8 B instead of 3-store u56);
   ;; returns out (exact 1:1 byte growth; cleared to length 0 on 64 MiB limit).
   (def- ascii-map7-up ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 7) n)
+    (if (fx> (fx+ j 8) n)
       out
-      (let ((w (bytes-u56-at s j)))
-        (if (fx= (fxand w 36170086419038336) 0)
-          (if (fx> (fx+ olen 7) (u/max-bytes))
+      (let ((w (bytes-u64-at s j)))
+        (if (u64= (u64-and w (u64-hi8)) 0)
+          (if (fx> (fx+ olen 8) (u/max-bytes))
             (strbuf-clear! out)
-            (let ((m (ascii-up-mask7 w)))
-              (ascii-map7-up s n (fx+ j 7) (fx+ olen 7) (strbuf-push-u56! out (fxxor w (fxshr m 2))))))
+            (let ((m (ascii-up-mask8 w)))
+              (ascii-map7-up s n (fx+ j 8) (fx+ olen 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2))))))
           out))))
 
   ;; Tight loop mapping consecutive 2-byte UTF-8 pairs for full case folding using constant (cd/fold2).
@@ -505,8 +537,8 @@
         ((fx>= j n) (finish s n copied out))
         ((fx< (byte s j) 128)
          (let* ((base (fx+ olen (fx- j copied)))
-                (is7 (and (fx<= (fx+ j 7) n) (fx= (fxand (bytes-u56-at s j) 36170086419038336) 0))))
-           (if (fx> (fx+ base (if is7 7 1)) (u/max-bytes))
+                (is8 (and (fx<= (fx+ j 8) n) (u64= (u64-and (bytes-u64-at s j) (u64-hi8)) 0))))
+           (if (fx> (fx+ base (if is8 8 1)) (u/max-bytes))
              (res/Err (u/limit-error))
              (let (((o0 !strbuf)
                     (if (fx= copied 0)
@@ -519,7 +551,7 @@
                           ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
                           ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
                           (t (strbuf-push-slice! out s copied j)))))))
-               (if is7
+               (if is8
                  (let* (((o2 !strbuf) (ascii-map7-lo s n j base o0)) (nlen2 (strbuf-len o2)))
                    (if (fx= nlen2 0)
                      (res/Err (u/limit-error))
@@ -701,8 +733,8 @@
         ((fx>= j n) (finish s n copied out))
         ((fx< (byte s j) 128)
          (let* ((base (fx+ olen (fx- j copied)))
-                (is7 (and (fx<= (fx+ j 7) n) (fx= (fxand (bytes-u56-at s j) 36170086419038336) 0))))
-           (if (fx> (fx+ base (if is7 7 1)) (u/max-bytes))
+                (is8 (and (fx<= (fx+ j 8) n) (u64= (u64-and (bytes-u64-at s j) (u64-hi8)) 0))))
+           (if (fx> (fx+ base (if is8 8 1)) (u/max-bytes))
              (res/Err (u/limit-error))
              (let (((o0 !strbuf)
                     (if (fx= copied 0)
@@ -715,7 +747,7 @@
                           ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
                           ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
                           (t (strbuf-push-slice! out s copied j)))))))
-               (if is7
+               (if is8
                  (let* (((o2 !strbuf) (ascii-map7-up s n j base o0)) (nlen2 (strbuf-len o2)))
                    (if (fx= nlen2 0)
                      (res/Err (u/limit-error))

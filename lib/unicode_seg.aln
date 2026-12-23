@@ -80,9 +80,29 @@
            (ri (if (and (fx= c 6) (fx= (fxand st 256) 0)) 256 0)))
       (fxor (fxor c (fxshl emo2 4)) (fxor (fxshl conj2 6) ri))))
 
-  ;; g-breaks? and g-next in one call: the next state, plus 512 when there is a boundary before the code point.
+  ;; g-breaks? and g-next fused in one call (fetches seg-gcb and seg-x once instead of twice): next-st | (brk<<9).
   (def- g-step ((st i64) (k i64)) -> i64
-    (fxor (g-next st k) (if (g-breaks? st k) 512 0)))
+    (let* ((p (fxand st 15))
+           (c (sd/seg-gcb k))
+           (x (sd/seg-x k))
+           (emo (fxand (fxshr st 4) 3))
+           (conj (fxand (fxshr st 6) 3))
+           (incb (fxshr x 1))
+           (brk (cond
+                  ((fx= p 15) t)
+                  ((and (fx= p 1) (fx= c 2)) nil)
+                  ((or (fx= p 1) (fx= p 2) (fx= p 3)) t)
+                  ((or (fx= c 1) (fx= c 2) (fx= c 3)) t)
+                  ((hangul-joins p c) nil)
+                  ((or (fx= c 4) (fx= c 5) (fx= c 8) (fx= p 7)) nil)
+                  ((and (fx= conj 2) (fx= incb 1)) nil)
+                  ((and (fx= emo 2) (fx= p 5) (fx= (fxand x 1) 1)) nil)
+                  ((and (fx= p 6) (fx= c 6)) (fx= (fxand st 256) 0))
+                  (t t)))
+           (emo2 (cond ((fx= (fxand x 1) 1) 1) ((and (fx= emo 1) (fx= c 4)) 1) ((and (fx= emo 1) (fx= c 5)) 2) (t 0)))
+           (conj2 (cond ((fx= incb 1) 1) ((and (fx> conj 0) (fx= incb 3)) 2) ((and (fx> conj 0) (fx= incb 2)) conj) (t 0)))
+           (ri (if (and (fx= c 6) (fx= (fxand st 256) 0)) 256 0)))
+      (fxor (fxor (fxor c (fxshl emo2 4)) (fxor (fxshl conj2 6) ri)) (if brk 512 0))))
 
   ;; The grapheme state at the start of a text, for grapheme-step.
   (def grapheme-start () -> i64
@@ -122,10 +142,12 @@
     `(let* ((w# ,w) (cp# (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
        (and (fx>= cp# 44032) (fx<= cp# 55203))))
 
-  ;; Tight 7-byte SWAR printable-ASCII run counter returning (values next-i next-acc).
+  ;; Tight 14/7-byte SWAR printable-ASCII run counter returning (values next-i next-acc).
   (def- g-ascii7 ((s str) (n i64) (i i64) (acc i64)) -> (values i64 i64)
     (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
-      (g-ascii7 s n (fx+ i 7) (fx+ acc 7))
+      (if (and (fx<= (fx+ i 14) n) (printable7? (bytes-u56-at s (fx+ i 7))))
+        (g-ascii7 s n (fx+ i 14) (fx+ acc 14))
+        (g-ascii7 s n (fx+ i 7) (fx+ acc 7)))
       (values i acc)))
 
   ;; Counts plain runs from byte i with a single 4-byte load per step, escalating long ASCII runs to 7-byte SWAR
@@ -176,6 +198,8 @@
                        (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
                      (g-count s n j2 st2 a2)))
                  (g-count s n j c acc)))
+              ((fx= cp 10)
+               (g-count s n j 2 (if (fx= (fxand st 15) 1) acc (fx+ acc 1))))
               (t (let ((r (g-step st (seg-at cp))))
                    (g-count s n j (fxand r 511) (fx+ acc (fxshr r 9)))))))))))
 
