@@ -2174,7 +2174,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 - **[`i64-ctz`](../src/xa_air_rt_core.aln#L665):**
   - **Signature:** `(i64-ctz x)`
   - **Cap:** `pure`
-  - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to `tzcnt` (when proven nonzero) or branch-free `bsf`+`cmov` (x86-64) and `rbit`+`clz` (AArch64).
+  - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) on x86-64 to `tzcnt` inside BMI2 clones, a bare `bsf` when proven nonzero, or branch-free `bsf`+`cmov`, and to `rbit`+`clz` on AArch64.
 - **[`i64-clz`](../src/xa_air_rt_core.aln#L666):**
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
