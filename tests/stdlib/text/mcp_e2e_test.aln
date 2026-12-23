@@ -1,0 +1,603 @@
+;;; tests/stdlib/text/mcp_e2e_test.aln -- Live end-to-end checks of tools/scripts/alien-mcp.aln over stdio
+;;;
+;;; Builds tools/scripts/alien-mcp.aln via alien-run --build-only, then drives newline-delimited
+;;; JSON-RPC 2.0 MCP sessions over piped stdin with O(N) per-id assertions covering:
+;;; initialize (version negotiation, required params/capabilities/clientInfo), tools/list cursor,
+;;; silent notification/response frames, id:null rejection, non-object params, explicit null rejection,
+;;; compact/verbose search, execute status/check/opt_notes/verify_native/render/prop,
+;;; output-path & daemon_dir & fmt in_place protection (.git, .githooks, build, Makefile, executables),
+;;; symlink containment, opt-in run & mutate gating, FIFO & symlink manifest containment,
+;;; ALIEN_MCP_ALLOWED_ROOTS relative/'/' rejection, TMPDIR failure recovery, >8 MiB spaces and >16 MiB
+;;; line recovery, XDG_RUNTIME_DIR="running" daemon status accuracy, TV preflight validation,
+;;; CLI caps parity ('*' and case-insensitive), CLI checks, and [SKIP] preservation.
+
+(import json :as json)
+(import sh :as sh)
+(import str :as s)
+
+;; Raises a labelled failure unless ok holds.
+(def- check ((label str) (ok bool) (detail str)) -> bool
+  (if ok t (error (cat "exp_mcp_e2e FAIL [" label "]: " detail))))
+
+;; True when needle occurs inside hay.
+(def- has-text ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Truncates s to 400 bytes for failure diagnostics.
+(def- cut ((s str)) -> str
+  (if (> (len s) 400) (sub s 0 400) s))
+
+;; Splits stdout into non-empty lines preserving order.
+(def- split-nonempty-lines ((s str)) -> (list str)
+  (split-ne-loop s 0 0 (len s) nil))
+
+;; Tail-recursive non-empty line splitter.
+(def- split-ne-loop ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n)
+     (reverse (if (> i start) (cons (sub s start i) acc) acc)))
+    ((= (byte s i) 10)
+     (split-ne-loop s (+ i 1) (+ i 1) n (if (> i start) (cons (sub s start i) acc) acc)))
+    (t (split-ne-loop s start (+ i 1) n acc))))
+
+;; Prints any [SKIP] lines emitted by a child process so test runners never swallow skips.
+(def- relay-skips ((lines (list str))) -> bool !io
+  (cond
+    ((null lines) t)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]")
+     (progn (print (car lines)) (relay-skips (cdr lines))))
+    (t (relay-skips (cdr lines)))))
+
+;; Indexes JSON-RPC replies by fixnum id once in O(N) so all assertions are O(1) map lookups.
+(def- index-replies ((lines (list str)) (acc (map i64 str))) -> (map i64 str)
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (pr (json/parse ln))
+           (next (if (and (car pr) (mapp (cdr pr)) (fixnump (get (cdr pr) "id")))
+                   (put acc (int (get (cdr pr) "id")) ln)
+                   acc)))
+      (index-replies (cdr lines) next))))
+
+;; Looks up reply line for target-id from indexed reply map in O(1).
+(def- reply-for ((rmap (map i64 str)) (target-id i64)) -> str
+  (get-or rmap target-id ""))
+
+;; Builds the scripted newline-delimited MCP stdio session exercising search, execute, protocol, and security gates.
+(def- mcp-session () -> str
+  (cat
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_search\",\"arguments\":{}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_search\",\"arguments\":{\"query\":\"verify\"}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"status\",\"args\":{}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () 0)\",\"no_typecheck\":true}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () 0)\",\"strict_types\":true,\"no_typecheck\":true}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"opt_notes\",\"args\":{\"code\":\"(def add1 ((x i64)) -> i64 (+ x 1)) (def main () -> i64 (add1 1))\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"verify_native\",\"args\":{\"code\":\"(def inc ((x i64)) -> i64 (requires (and (>= x 0) (< x 1000))) (ensures (= result (+ x 1))) (+ x 1)) (def main () -> i64 (inc 41))\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"render\",\"args\":{\"lang\":\"ts\",\"code\":\"(def add1 ((x i64)) -> i64 (+ x 1))\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"fmt\",\"args\":{\"file_path\":\"--evil\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"file_path\":\"/etc/passwd\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"file_path\":\"a.aln\",\"file_path\":\"b.aln\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"no_such_op\",\"args\":{}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\",\"arguments\":{}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"prop\",\"args\":{\"list\":true}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/list\",\"params\":[]}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_search\",\"arguments\":{\"verbose\":null}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () 0)\",\"out\":\"build/alien-fmt\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () 0)\",\"out\":\".git/hooks/pre-commit\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"run\",\"args\":{\"file_path\":\"tools/scripts/alien-prop.aln\",\"args\":[\"--list\"]}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () 0)\",\"caps\":\"none,io\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"prop\",\"args\":{\"trials\":0}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"prop\",\"args\":{\"list\":true,\"self_test\":true}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"fmt\",\"args\":{\"file_path\":\"lib/result.aln\",\"code\":\"\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"initialize\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":null,\"clientInfo\":null}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/list\",\"params\":{\"cursor\":42}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () 0)\",\"out\":\"Makefile\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () 0)\",\"out\":\".githooks/post-checkout\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"daemon_start\",\"args\":{\"daemon_dir\":\"build\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"fmt\",\"args\":{\"file_path\":\"Makefile\",\"in_place\":true}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"mutate\",\"args\":{\"manifest_path\":\"Makefile\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () -> i64 0)\",\"caps\":\"*\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () -> i64 0)\",\"caps\":\"IO\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\"}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () -> i64 0)\",\"out\":\"skills/alien/SKILL.md\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () -> i64 0)\",\"out\":\".vscode/settings.json\"}}}}\n"
+    "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"compile\",\"args\":{\"code\":\"(def main () -> i64 0)\",\"out\":\"./build/alien-fmt\"}}}}\n"))
+
+;; Checks exact 2-tool count in the decoded tools/list response.
+(def- two-tools-p ((line str)) -> bool
+  (let ((pr (json/parse line)))
+    (if (and (car pr) (mapp (cdr pr)) (mapp (get (cdr pr) "result")))
+      (let ((tools (get (get (cdr pr) "result") "tools")))
+        (and (vecp tools) (= (len tools) 2)))
+      nil)))
+
+;; Verifies core id 1..16 responses from the scripted stdio session.
+(def- check-session-core ((rm (map i64 str)) (out str)) -> bool
+  (let ((r1 (reply-for rm 1))
+        (r2 (reply-for rm 2))
+        (r3 (reply-for rm 3))
+        (r4 (reply-for rm 4))
+        (r5 (reply-for rm 5))
+        (r6 (reply-for rm 6))
+        (r7 (reply-for rm 7))
+        (r8 (reply-for rm 8))
+        (r9 (reply-for rm 9))
+        (r10 (reply-for rm 10))
+        (r11 (reply-for rm 11))
+        (r12 (reply-for rm 12))
+        (r14 (reply-for rm 14))
+        (r15 (reply-for rm 15))
+        (r16 (reply-for rm 16)))
+    (and
+      (check "id1 initialize alien-mcp" (has-text r1 "\"name\":\"alien-mcp\"") (cut r1))
+      (check "id2 exactly 2 tools" (and (two-tools-p r2) (has-text r2 "alien_search") (has-text r2 "alien_execute")) (cut r2))
+      (check "id3 compact search lists 19 ops" (and (has-text r3 "\\\"total\\\":19") (not (has-text r3 "\\\"cli\\\":"))) (cut r3))
+      (check "id4 verbose search has cli & args" (and (has-text r4 "verify_native") (has-text r4 "\\\"cli\\\":") (has-text r4 "\\\"args\\\":")) (cut r4))
+      (check "id5 status READY" (has-text r5 "\\\"status\\\":\\\"READY\\\"") (cut r5))
+      (check "id6 check no_typecheck passes" (has-text r6 "\\\"status\\\":\\\"PASS\\\"") (cut r6))
+      (check "id7 conflicting strict+no_typecheck rejected" (and (has-text r7 "INVALID_INPUT") (has-text r7 "\"isError\":true")) (cut r7))
+      (check "id8 opt_notes runs" (has-text r8 "\\\"status\\\":\\\"PASS\\\"") (cut r8))
+      (check "id9 verify_native proves contract" (has-text r9 "PROVED_NATIVE") (cut r9))
+      (check "id10 render outputs TS" (has-text r10 "export function add1") (cut r10))
+      (check "id11 flag injection rejected" (and (has-text r11 "INVALID_INPUT") (has-text r11 "\"isError\":true")) (cut r11))
+      (check "id12 root escape rejected" (and (has-text r12 "outside allowed roots") (has-text r12 "\"isError\":true")) (cut r12))
+      (check "id13 duplicate JSON key rejected with id null" (has-text out "\"id\":null,\"error\":{\"code\":-32700") (cut out))
+      (check "id14 unknown op returns isError true" (and (has-text r14 "unknown op: no_such_op") (has-text r14 "\"isError\":true")) (cut r14))
+      (check "id15 unknown tool returns -32602" (has-text r15 "\"code\":-32602") (cut r15))
+      (check "id16 prop --list runs" (has-text r16 "\\\"status\\\":\\\"PASS\\\"") (cut r16)))))
+
+;; Verifies protocol hardening and security gate responses (ids 17..27 + id:null).
+(def- check-session-hardening ((rm (map i64 str)) (out str)) -> bool
+  (let ((r17 (reply-for rm 17))
+        (r18 (reply-for rm 18))
+        (r19 (reply-for rm 19))
+        (r20 (reply-for rm 20))
+        (r21 (reply-for rm 21))
+        (r22 (reply-for rm 22))
+        (r23 (reply-for rm 23))
+        (r24 (reply-for rm 24))
+        (r25 (reply-for rm 25))
+        (r26 (reply-for rm 26)))
+    (and
+      (check "id17 unsupported proto negotiates 2025-06-18"
+        (and (has-text r17 "\"protocolVersion\":\"2025-06-18\"") (not (has-text r17 "1999-01-01"))) (cut r17))
+      (check "id:null request rejected with -32600" (has-text out "\"code\":-32600") (cut out))
+      (check "id18 tools/list array params rejected -32602" (has-text r18 "\"code\":-32602") (cut r18))
+      (check "id19 explicit null verbose rejected -32602" (has-text r19 "\"code\":-32602") (cut r19))
+      (check "id20 compile into build/ blocked" (and (has-text r20 "protected repo directory") (has-text r20 "\\\"executed\\\":false")) (cut r20))
+      (check "id21 compile into .git/ blocked"
+        (and (or (has-text r21 "protected repo directory") (has-text r21 "cannot resolve path"))
+             (has-text r21 "INVALID_INPUT") (has-text r21 "\\\"executed\\\":false")) (cut r21))
+      (check "id22 run disabled by default" (and (has-text r22 "disabled by default") (has-text r22 "\\\"executed\\\":false")) (cut r22))
+      (check "id23 combined none,io caps rejected" (and (has-text r23 "invalid caps token") (has-text r23 "\\\"executed\\\":false")) (cut r23))
+      (check "id24 prop trials=0 rejected" (and (has-text r24 "positive integer") (has-text r24 "\\\"executed\\\":false")) (cut r24))
+      (check "id25 prop list+self_test rejected" (and (has-text r25 "cannot be combined") (has-text r25 "\\\"executed\\\":false")) (cut r25))
+      (check "id26 fmt rejects even empty code param" (and (has-text r26 "does not accept 'code'") (has-text r26 "\\\"executed\\\":false")) (cut r26)))))
+
+;; Verifies extra protocol, write-protection, mutate-gate, and caps-parity checks (ids 28..43).
+(def- check-session-extra ((rm (map i64 str))) -> bool
+  (let ((r28 (reply-for rm 28))
+        (r29 (reply-for rm 29))
+        (r30 (reply-for rm 30))
+        (r31 (reply-for rm 31))
+        (r32 (reply-for rm 32))
+        (r33 (reply-for rm 33))
+        (r34 (reply-for rm 34))
+        (r35 (reply-for rm 35))
+        (r38 (reply-for rm 38))
+        (r39 (reply-for rm 39))
+        (r40 (reply-for rm 40))
+        (r41 (reply-for rm 41))
+        (r42 (reply-for rm 42))
+        (r43 (reply-for rm 43)))
+    (and
+      (check "id28 initialize without params rejected -32602" (has-text r28 "\"code\":-32602") (cut r28))
+      (check "id29 initialize with null capabilities/clientInfo rejected -32602" (has-text r29 "\"code\":-32602") (cut r29))
+      (check "id30 tools/list numeric cursor rejected -32602" (has-text r30 "\"code\":-32602") (cut r30))
+      (check "id31 compile into Makefile blocked" (and (has-text r31 "protected repo directory") (has-text r31 "\\\"executed\\\":false")) (cut r31))
+      (check "id32 compile into .githooks/ blocked" (and (has-text r32 "protected repo directory") (has-text r32 "\\\"executed\\\":false")) (cut r32))
+      (check "id33 daemon_start into build blocked" (and (has-text r33 "protected repo directory") (has-text r33 "\\\"executed\\\":false")) (cut r33))
+      (check "id34 fmt in_place on Makefile blocked" (and (has-text r34 ".aln or .al") (has-text r34 "\\\"executed\\\":false")) (cut r34))
+      (check "id35 mutate disabled by default" (and (has-text r35 "disabled by default") (has-text r35 "\\\"executed\\\":false")) (cut r35))
+      (check "id38 caps '*' accepted matching CLI" (has-text r38 "\\\"status\\\":\\\"PASS\\\"") (cut r38))
+      (check "id39 caps 'IO' case-insensitive accepted" (has-text r39 "\\\"status\\\":\\\"PASS\\\"") (cut r39))
+      (check "id40 initialize missing clientInfo.version rejected -32602" (has-text r40 "\"code\":-32602") (cut r40))
+      (check "id41 compile into skills/ blocked" (and (has-text r41 "protected repo directory") (has-text r41 "\\\"executed\\\":false")) (cut r41))
+      (check "id42 compile into .vscode/ blocked" (and (has-text r42 "protected repo directory") (has-text r42 "\\\"executed\\\":false")) (cut r42))
+      (check "id43 compile into ./build/ blocked via lexical normalization"
+        (and (has-text r43 "protected repo directory") (has-text r43 "\\\"executed\\\":false")) (cut r43)))))
+
+;; Runs the scripted MCP stdio session against compiled binary bin with O(N) per-id assertions.
+(def- run-stdio-session ((bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout 120 nil (list bin "--stdio") (mcp-session)))
+         (rc (at res 0))
+         (out (str (at res 1)))
+         (err (str (at res 2)))
+         (ls (split-nonempty-lines out))
+         (rm (index-replies ls (make-map))))
+    (and
+      (check "stdio exits 0" (= rc 0) (cat "rc=" (str rc) " stderr=" (cut err)))
+      (check "notification & response silent (41 replies)" (= (len ls) 41) (cat "lines=" (str (len ls))))
+      (check-session-core rm out)
+      (check-session-hardening rm out)
+      (check-session-extra rm))))
+
+;; Repeats chunk n times using O(log n) doubling for oversized-line stress tests.
+(def- repeat-str ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((<= n 0) acc)
+    ((= (fxand n 1) 1) (repeat-str (cat chunk chunk) (fx/ n 2) (cat acc chunk)))
+    (t (repeat-str (cat chunk chunk) (fx/ n 2) acc))))
+
+;; Runs filesystem, symlink, FIFO, oversized-line, existing-cert, and opt-in regression checks inside isolated td.
+(def- run-security-in-tmp ((bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((dangling (sh/path-join td "dangling_out"))
+         (_ln (sh/exec-cmd (list "ln" "-s" "/tmp/alien_mcp_nonexistent_outside/sub/pwn" dangling) ""))
+         (exf (sh/path-join td "existing_tool"))
+         (_w (sh/write-atomic exf "#!/bin/sh\necho ok\n" 448))
+         (ecert (sh/path-join td "existing_cert"))
+         (_md (sh/mkdir-p ecert))
+         (fifo (sh/path-join td "hang.sexp"))
+         (_mf (sh/exec-cmd (list "mkfifo" fifo) ""))
+         (sym-lib (sh/path-join td "secret_link.aln"))
+         (_sl (sh/exec-cmd (list "ln" "-s" "/etc/passwd" sym-lib) ""))
+         (mini (sh/path-join td "mini.aln"))
+         (_wm (sh/write-atomic mini "(module mini (export f) (def f ((x i64)) -> i64 x))\n" 420))
+         (man (sh/path-join td "bad_clib.sexp"))
+         (_wman (sh/write-atomic man
+                  (cat "(suite (name \"t\") (source " (json/quote-str mini)
+                       ") (copy-libs (\"secret_link.aln\")) (mutants ((\"M1\" \"thm\" \"x\" \"x\"))))\n") 420))
+         (r-dang (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                   (list bin "--execute" "compile"
+                         (cat "{\"code\":\"(def main () 0)\",\"out\":" (json/quote-str dangling) "}")) ""))
+         (r-exf (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                  (list bin "--execute" "compile"
+                        (cat "{\"code\":\"(def main () 0)\",\"out\":" (json/quote-str exf) "}")) ""))
+         (r-cert (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                   (list bin "--execute" "verify_compile"
+                         (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str (sh/path-join td "o"))
+                              ",\"tv_emit_cert\":" (json/quote-str ecert) "}")) ""))
+         (r-opt0 (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                   (list bin "--execute" "compile"
+                         (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str (sh/path-join td "o0"))
+                              ",\"opt\":\"0\",\"verify_compile\":true}")) ""))
+         (r-nobj (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                   (list bin "--execute" "verify_compile"
+                         (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str (sh/path-join td "o.o"))
+                              ",\"out_kind\":\"obj\"}")) ""))
+         (r-welf (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                   (list bin "--execute" "verify_compile"
+                         (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str (sh/path-join td "w.wasm"))
+                              ",\"target\":\"wasm32\",\"out_kind\":\"elf\"}")) ""))
+         (r-fifo (sh/exec-timeout 10 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td) (cons "ALIEN_MCP_ALLOW_RUN" "1"))
+                   (list bin "--execute" "mutate"
+                         (cat "{\"manifest_path\":" (json/quote-str fifo) ",\"timeout\":1}")) ""))
+         (r-sclib (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td) (cons "ALIEN_MCP_ALLOW_RUN" "1"))
+                    (list bin "--execute" "mutate"
+                          (cat "{\"manifest_path\":" (json/quote-str man) "}")) ""))
+         (r-rel (sh/exec-in-dir "/etc" (list (cons "ALIEN_MCP_ALLOWED_ROOTS" ".:/"))
+                  (list bin "--execute" "check" "{\"file_path\":\"/etc/passwd\"}") ""))
+         (r-xdg (sh/exec-timeout 30 (list (cons "XDG_RUNTIME_DIR" (sh/path-join td "running_xdg")))
+                  (list bin "--execute" "status" "{}") ""))
+         (r-tmp (sh/exec-timeout 30 (list (cons "TMPDIR" "/nonexistent_alien_mcp_tmp_dir"))
+                  (list bin "--stdio")
+                  (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"alien_execute\",\"arguments\":{\"op\":\"check\",\"args\":{\"code\":\"(def main () 0)\"}}}}\n"
+                       "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")))
+         (big9sp (cat (repeat-str " " 9000000 "") "\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"))
+         (r-9sp (sh/exec-timeout 30 nil (list bin "--stdio") big9sp))
+         (big17 (cat (repeat-str "a" 17000000 "") "\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n"))
+         (r-17m (sh/exec-timeout 30 nil (list bin "--stdio") big17))
+         (r-run1 (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOW_RUN" "1"))
+                   (list bin "--execute" "run"
+                         "{\"file_path\":\"tools/scripts/alien-prop.aln\",\"args\":[\"--list\"]}") "")))
+    (and
+      (check "dangling symlink rejected fail-closed"
+        (and (not (= (at r-dang 0) 0)) (has-text (str (at r-dang 1)) "\"executed\":false"))
+        (cut (str (at r-dang 1))))
+      (check "existing executable script overwrite blocked"
+        (and (not (= (at r-exf 0) 0)) (has-text (str (at r-exf 1)) "existing non-compiled file"))
+        (cut (str (at r-exf 1))))
+      (check "existing tv_emit_cert dir rejected up front"
+        (and (not (= (at r-cert 0) 0)) (has-text (str (at r-cert 1)) "already exists") (has-text (str (at r-cert 1)) "\"executed\":false"))
+        (cut (str (at r-cert 1))))
+      (check "compile verify_compile rejects opt 0 on valid out path"
+        (and (not (= (at r-opt0 0) 0)) (has-text (str (at r-opt0 1)) "only supports opt") (has-text (str (at r-opt0 1)) "\"executed\":false"))
+        (cut (str (at r-opt0 1))))
+      (check "native verify_compile rejects out_kind obj up front"
+        (and (not (= (at r-nobj 0) 0)) (has-text (str (at r-nobj 1)) "requires out_kind 'elf'") (has-text (str (at r-nobj 1)) "\"executed\":false"))
+        (cut (str (at r-nobj 1))))
+      (check "wasm32 verify_compile rejects out_kind elf up front"
+        (and (not (= (at r-welf 0) 0)) (has-text (str (at r-welf 1)) "requires out_kind 'obj'") (has-text (str (at r-welf 1)) "\"executed\":false"))
+        (cut (str (at r-welf 1))))
+      (check "FIFO manifest rejected without blocking"
+        (and (not (= (at r-fifo 0) 0)) (has-text (str (at r-fifo 1)) "regular file"))
+        (cut (str (at r-fifo 1))))
+      (check "mutate symlinked copy-libs rejected fail-closed"
+        (and (not (= (at r-sclib 0) 0)) (has-text (str (at r-sclib 1)) "outside allowed roots"))
+        (cut (str (at r-sclib 1))))
+      (check "relative and '/' ALIEN_MCP_ALLOWED_ROOTS ignored"
+        (and (not (= (at r-rel 0) 0)) (has-text (str (at r-rel 1)) "outside allowed roots"))
+        (cut (str (at r-rel 1))))
+      (check "XDG_RUNTIME_DIR with 'running' does not fake daemon.running"
+        (and (= (at r-xdg 0) 0) (has-text (str (at r-xdg 1)) "\"daemon\":{\"running\":false"))
+        (cut (str (at r-xdg 1))))
+      (check "TMPDIR failure returns error and server survives for id 2"
+        (and (= (at r-tmp 0) 0)
+             (has-text (str (at r-tmp 1)) "failed to create temp directory")
+             (has-text (str (at r-tmp 1)) "\"id\":2,\"result\":{}"))
+        (cut (str (at r-tmp 1))))
+      (check ">8 MiB spaces line returns -32600 and recovers for id 2"
+        (and (= (at r-9sp 0) 0)
+             (has-text (str (at r-9sp 1)) "\"code\":-32600")
+             (has-text (str (at r-9sp 1)) "\"id\":2,\"result\":{}"))
+        (cut (str (at r-9sp 1))))
+      (check ">16 MiB line returns -32600 and recovers for id 3 without crash"
+        (and (= (at r-17m 0) 0)
+             (has-text (str (at r-17m 1)) "\"code\":-32600")
+             (has-text (str (at r-17m 1)) "\"id\":3,\"result\":{}")
+             (not (has-text (str (at r-17m 2)) "LispError")))
+        (cat "rc=" (str (at r-17m 0)) " out=" (cut (str (at r-17m 1))) " err=" (cut (str (at r-17m 2)))))
+      (check "run succeeds when ALIEN_MCP_ALLOW_RUN=1"
+        (and (= (at r-run1 0) 0) (has-text (str (at r-run1 1)) "\"status\":\"PASS\""))
+        (cut (str (at r-run1 1)))))))
+
+;; Writes a mutation manifest body into td/name and returns the path.
+(def- write-manifest ((td str) (name str) (body str)) -> str (!fs !try)
+  (let ((p (sh/path-join td name)))
+    (progn (sh/write-atomic p body 420) p)))
+
+;; Runs extended mutation-manifest syntax/symlink, non-compiled overwrite, recompile, bounded-output, and capture-error checks.
+(def- run-mutate-and-io-regressions ((bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((txtf (sh/path-join td "authorized_keys"))
+         (_wt (sh/write-atomic txtf "ssh-ed25519 AAAA orig\n" 384))
+         (outbin (sh/path-join td "recomp_out"))
+         (da (sh/path-join td "ma"))
+         (db (sh/path-join td "mb"))
+         (_mda (sh/mkdir-p da))
+         (_mdb (sh/mkdir-p db))
+         (asrc (sh/path-join da "sub.aln"))
+         (_was (sh/write-atomic asrc "(module sub (export f) (def f ((x i64)) -> i64 x))\n" 420))
+         (_wae (sh/write-atomic (sh/path-join da "evil.aln") "(module e)\n" 420))
+         (bsrc (sh/path-join db "link.aln"))
+         (_lbs (sh/exec-cmd (list "ln" "-s" asrc bsrc) ""))
+         (_lbe (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (sh/path-join db "evil.aln")) ""))
+         (_lps (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (sh/path-join db "AlienSimp.lean")) ""))
+         (prel (sh/path-join db "AlienPrelude.lean"))
+         (_wp (sh/write-atomic prel "-- prelude\n" 420))
+         (m-lex (write-manifest td "m_lex.sexp"
+                  (cat "(suite (name \"t\") (source " (json/quote-str bsrc)
+                       ") (copy-libs (\"evil.aln\")) (mutants ((\"M1\" \"t\" \"x\" \"x\"))))\n")))
+         (m-5t (write-manifest td "m_5t.sexp"
+                 (cat "(suite (name \"t\") (copy-libs ()) (source " (json/quote-str bsrc)
+                      ") (mutants ((\"M1\" \"evil.aln\" \"t\" \"x\" \"x\"))))\n")))
+         (m-ed (write-manifest td "m_ed.sexp"
+                 (cat "(suite (name \"t\") (source " (json/quote-str bsrc)
+                      ") (mutants ((\"M1\" \"t\" (edits (\"evil.aln\" \"x\" \"x\"))))))\n")))
+         (m-mf (write-manifest td "m_mf.sexp"
+                 (cat "(suite (name \"t\") (source " (json/quote-str bsrc)
+                      ") (mutants ((mutant (id \"M1\") (target-thm \"t\") (file \"evil.aln\") (needle \"x\") (repl \"x\")))))\n")))
+         (m-me (write-manifest td "m_me.sexp"
+                 (cat "(suite (name \"t\") (source " (json/quote-str bsrc)
+                      ") (mutants ((mutant (id \"M1\") (target-thm \"t\") (edits (\"evil.aln\" \"x\" \"x\"))))))\n")))
+         (m-pr (write-manifest td "m_pr.sexp"
+                 (cat "(suite (name \"t\") (prelude " (json/quote-str prel) ") (source " (json/quote-str asrc)
+                      ") (mutants ((\"M1\" \"t\" \"x\" \"x\"))))\n")))
+         (noisy (sh/path-join td "noisy.aln"))
+         (_wn (sh/write-atomic noisy
+                (cat "(def- fill ((b !strbuf) (i i64)) -> str (if (>= i 4096) (strbuf-to-str b) (fill (strbuf-push-byte! b 65) (+ i 1))))\n"
+                     "(def- emit ((c str) (n i64)) -> i64 !io (if (>= n 32) 0 (progn (write-stdout c) (emit c (+ n 1)))))\n"
+                     "(def xa-cli-main () -> i64 !io (emit (fill (strbuf-new 4096) 0) 0))\n") 420))
+         (env-m (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td) (cons "ALIEN_MCP_ALLOW_RUN" "1")))
+         (r-txt (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                  (list bin "--execute" "compile"
+                        (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str txtf) "}")) ""))
+         (r-c1 (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                 (list bin "--execute" "compile"
+                       (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str outbin) "}")) ""))
+         (r-c2 (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                 (list bin "--execute" "compile"
+                       (cat "{\"code\":\"(def main () -> i64 1)\",\"out\":" (json/quote-str outbin) "}")) ""))
+         (r-lex (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-lex) "}")) ""))
+         (r-5t (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-5t) "}")) ""))
+         (r-ed (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-ed) "}")) ""))
+         (r-mf (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-mf) "}")) ""))
+         (r-me (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-me) "}")) ""))
+         (r-pr (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-pr) "}")) ""))
+         (r-ns (sh/exec-timeout 60 env-m (list bin "--execute" "run" (cat "{\"file_path\":" (json/quote-str noisy) "}")) ""))
+         (r-cap (sh/exec-timeout 30 (list (cons "TMPDIR" "/nonexistent_alien_mcp_cap_dir"))
+                  (list bin "--execute" "fmt" "{\"file_path\":\"lib/result.aln\"}") ""))
+         (ns-p (json/parse (str (at r-ns 1))))
+         (ns-out (if (and (car ns-p) (mapp (cdr ns-p)) (stringp (get (cdr ns-p) "stdout")))
+                   (str (get (cdr ns-p) "stdout")) "")))
+    (and
+      (check "non-compiled text file overwrite blocked"
+        (and (not (= (at r-txt 0) 0)) (has-text (str (at r-txt 1)) "existing non-compiled file"))
+        (cut (str (at r-txt 1))))
+      (check "compile creates fresh ELF and recompile overwrites own ELF cleanly"
+        (and (= (at r-c1 0) 0) (= (at r-c2 0) 0) (has-text (str (at r-c2 1)) "\"status\":\"PASS\""))
+        (cat (cut (str (at r-c1 1))) " | " (cut (str (at r-c2 1)))))
+      (check "mutate rejects lexical src-dir symlink escape on copy-libs"
+        (and (not (= (at r-lex 0) 0)) (has-text (str (at r-lex 1)) "outside allowed roots")) (cut (str (at r-lex 1))))
+      (check "mutate rejects 5-tuple mutant symlink escape & accepts copy-libs () before source"
+        (and (not (= (at r-5t 0) 0)) (has-text (str (at r-5t 1)) "outside allowed roots")) (cut (str (at r-5t 1))))
+      (check "mutate rejects edits-form mutant symlink escape"
+        (and (not (= (at r-ed 0) 0)) (has-text (str (at r-ed 1)) "outside allowed roots")) (cut (str (at r-ed 1))))
+      (check "mutate rejects (mutant (file ...)) symlink escape"
+        (and (not (= (at r-mf 0) 0)) (has-text (str (at r-mf 1)) "outside allowed roots")) (cut (str (at r-mf 1))))
+      (check "mutate rejects (mutant (edits ...)) symlink escape"
+        (and (not (= (at r-me 0) 0)) (has-text (str (at r-me 1)) "outside allowed roots")) (cut (str (at r-me 1))))
+      (check "mutate rejects symlinked prelude sibling AlienSimp.lean"
+        (and (not (= (at r-pr 0) 0)) (has-text (str (at r-pr 1)) "outside allowed roots")) (cut (str (at r-pr 1))))
+      (check "bounded output capture sets truncated and caps stdout <= 65536 B"
+        (and (= (at r-ns 0) 0) (has-text (str (at r-ns 1)) "\"truncated\":true") (<= (len ns-out) 65536))
+        (cat "rc=" (str (at r-ns 0)) " len=" (str (len ns-out))))
+      (check "capture setup failure reports executed:false"
+        (and (not (= (at r-cap 0) 0))
+             (has-text (str (at r-cap 1)) "\"executed\":false")
+             (has-text (str (at r-cap 1)) "temp capture directory"))
+        (cut (str (at r-cap 1)))))))
+
+;; Runs Round-3/4 regressions: MZ plain-text block, 4096-byte path cap, prelude AlienTypedPrelude, dir->lib fallback, TV caps, and drainer failure.
+(def- run-r3-extra-regressions ((bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((mzf (sh/path-join td "mz_notes.txt"))
+         (_wmz (sh/write-atomic mzf "MZ plain text header that is not a PE binary\n" 384))
+         (dp (sh/path-join td "r3p"))
+         (_mdp (sh/mkdir-p dp))
+         (psrc (sh/path-join dp "s.aln"))
+         (_wps (sh/write-atomic psrc "(module s (export f) (def f ((x i64)) -> i64 x))\n" 420))
+         (prel (sh/path-join dp "AlienPrelude.lean"))
+         (_wpr (sh/write-atomic prel "-- prelude\n" 420))
+         (_ltp (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (sh/path-join dp "AlienTypedPrelude.lean")) ""))
+         (frepo (sh/path-join td "frepo"))
+         (_mfr (sh/mkdir-p (sh/path-join frepo "lib/jtools")))
+         (_mfb (sh/mkdir-p (sh/path-join frepo "build")))
+         (_mfs (sh/mkdir-p (sh/path-join frepo "tools/scripts")))
+         (_wjr (sh/write-atomic (sh/path-join frepo "lib/jtools/jsonrpc.aln") ";; fake\n" 420))
+         (_wrb (sh/write-atomic (sh/path-join frepo "build/alien-run") "#!/bin/sh\nexit 0\n" 448))
+         (_wcm (sh/write-atomic (sh/path-join frepo "tools/scripts/check_mutations.aln") ";; fake\n" 420))
+         (_lesc (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (sh/path-join frepo "lib/esc_lib.aln")) ""))
+         (_lreg (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (sh/path-join frepo "lib/reg_lib.aln")) ""))
+         (_mdd (sh/mkdir-p (sh/path-join dp "esc_lib.aln")))
+         (_wrg (sh/write-atomic (sh/path-join dp "reg_lib.aln") "(module reg_lib (export x) (def x () -> i64 1))\n" 420))
+         (nhome (sh/path-join td "nohome"))
+         (_mnh (sh/mkdir-p nhome))
+         (m-tp (write-manifest td "m_tp.sexp"
+                 (cat "(suite (name \"t\") (prelude " (json/quote-str prel) ") (source " (json/quote-str psrc)
+                      ") (mutants ((\"M1\" \"t\" \"x\" \"x\"))))\n")))
+         (m-dir (write-manifest td "m_dir.sexp"
+                  (cat "(suite (name \"t\") (source " (json/quote-str psrc)
+                       ") (copy-libs (\"esc_lib.aln\")) (mutants ((\"M1\" \"t\" \"x\" \"x\"))))\n")))
+         (m-reg (write-manifest td "m_reg.sexp"
+                  (cat "(suite (name \"t\") (source " (json/quote-str psrc)
+                       ") (copy-libs (\"reg_lib.aln\")) (mutants ((\"M1\" \"t\" \"x\" \"x\"))))\n")))
+         (env-m (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td) (cons "ALIEN_MCP_ALLOW_RUN" "1")))
+         (env-fb (list (cons "ALIEN_MCP_REPO" frepo) (cons "ALIEN_MCP_ALLOWED_ROOTS" td)
+                       (cons "ALIEN_MCP_ALLOW_RUN" "1") (cons "HOME" nhome) (cons "PATH" "/usr/bin:/bin")))
+         (r-mz (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                 (list bin "--execute" "compile"
+                       (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str mzf) "}")) ""))
+         (r-longp (sh/exec-timeout 10 nil
+                    (list bin "--execute" "check"
+                          (cat "{\"file_path\":" (json/quote-str (cat "/" (repeat-str "a/" 3000 ""))) "}")) ""))
+         (r-tp (sh/exec-timeout 30 env-m (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-tp) "}")) ""))
+         (r-dir (sh/exec-timeout 30 env-fb (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-dir) "}")) ""))
+         (r-reg (sh/exec-timeout 30 env-fb (list bin "--execute" "mutate" (cat "{\"manifest_path\":" (json/quote-str m-reg) "}")) ""))
+         (r-tvc (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                  (list bin "--execute" "compile"
+                        (cat "{\"code\":\"(def main () -> i64 0)\",\"out\":" (json/quote-str (sh/path-join td "tvc"))
+                             ",\"verify_compile\":true,\"caps\":\"IO\"}")) ""))
+         (r-drn (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                  (list "/bin/sh" "-c" "ulimit -c 0; ulimit -f 0; exec \"$1\" --execute check \"$2\"" "_"
+                        bin (cat "{\"file_path\":" (json/quote-str psrc) "}")) "")))
+    (and
+      (check "MZ-prefixed plain text file overwrite blocked"
+        (and (not (= (at r-mz 0) 0)) (has-text (str (at r-mz 1)) "existing non-compiled file"))
+        (cut (str (at r-mz 1))))
+      (check "oversized multi-segment path rejected fast under 4096-byte cap"
+        (and (not (= (at r-longp 0) 0)) (has-text (str (at r-longp 1)) "4096-byte limit"))
+        (cut (str (at r-longp 1))))
+      (check "mutate rejects symlinked prelude sibling AlienTypedPrelude.lean"
+        (and (not (= (at r-tp 0) 0)) (has-text (str (at r-tp 1)) "outside allowed roots"))
+        (cut (str (at r-tp 1))))
+      (check "mutate directory sibling falls back to lib/ and catches symlink escape"
+        (and (not (= (at r-dir 0) 0)) (has-text (str (at r-dir 1)) "outside allowed roots"))
+        (cut (str (at r-dir 1))))
+      (check "mutate regular sibling takes precedence over lib/ fallback"
+        (and (not (has-text (str (at r-reg 1)) "outside allowed roots"))
+             (or (has-text (str (at r-reg 1)) "SKIPPED_NO_LEAN")
+                 (has-text (str (at r-reg 1)) "\"status\":\"PASS\"")))
+        (cut (str (at r-reg 1))))
+      (check "compile verify_compile rejects non-none caps up front"
+        (and (not (= (at r-tvc 0) 0)) (has-text (str (at r-tvc 1)) "only permits caps 'none'"))
+        (cut (str (at r-tvc 1))))
+      (check "post-mktemp drainer write failure reports executed:false"
+        (and (not (= (at r-drn 0) 0))
+             (has-text (str (at r-drn 1)) "\"executed\":false")
+             (has-text (str (at r-drn 1)) "\"status\":\"ERROR\"")
+             (has-text (str (at r-drn 1)) "output capture drainer failed"))
+        (cut (str (at r-drn 1)))))))
+
+;; Verifies daemon_start does not inherit capture FIFO fds (returns PASS fast) and cleans up via daemon_stop.
+(def- run-daemon-roundtrip-check ((bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((ddir (sh/path-join td "daemon_ok"))
+         (_md (sh/mkdir-p ddir))
+         (env-d (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td)))
+         (darg (cat "{\"daemon_dir\":" (json/quote-str ddir) ",\"timeout\":15}"))
+         (r-st (sh/exec-timeout 20 env-d (list bin "--execute" "daemon_start" darg) ""))
+         (r-stat (sh/exec-timeout 15 env-d (list bin "--execute" "daemon_status" darg) ""))
+         (r-sp (sh/exec-timeout 15 env-d (list bin "--execute" "daemon_stop" darg) ""))
+         (r-after (sh/exec-timeout 15 env-d (list bin "--execute" "daemon_status" darg) "")))
+    (and
+      (check "daemon_start into allowed dir returns PASS without FIFO fd leak"
+        (and (= (at r-st 0) 0) (has-text (str (at r-st 1)) "\"status\":\"PASS\""))
+        (cut (str (at r-st 1))))
+      (check "daemon_status reports running:true after daemon_start"
+        (and (= (at r-stat 0) 0)
+             (has-text (str (at r-stat 1)) "\"status\":\"PASS\"")
+             (has-text (str (at r-stat 1)) "\\\"running\\\":true"))
+        (cut (str (at r-stat 1))))
+      (check "daemon_stop cleans up started daemon cleanly"
+        (and (= (at r-sp 0) 0) (has-text (str (at r-sp 1)) "\"status\":\"PASS\""))
+        (cut (str (at r-sp 1))))
+      (check "daemon_status reports running:false after daemon_stop"
+        (and (= (at r-after 0) 0)
+             (has-text (str (at r-after 1)) "\"status\":\"PASS\"")
+             (has-text (str (at r-after 1)) "\\\"running\\\":false"))
+        (cut (str (at r-after 1)))))))
+
+;; Guarantees isolated temp-dir cleanup around security regression checks even on failure.
+(def- run-security-regressions ((bin str)) -> bool (!io !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir "alien_mcp_e2e")))
+    (if (or (not (stringp tmp)) (= (len (str tmp)) 0))
+      (check "mktemp-dir" nil "failed to create temp dir")
+      (let* ((td (str tmp))
+             (res (xa-try (lambda () (and (run-security-in-tmp bin td)
+                                          (run-mutate-and-io-regressions bin td)
+                                          (run-r3-extra-regressions bin td)
+                                          (run-daemon-roundtrip-check bin td)))))
+             (_rm (sh/rm-rf td)))
+        (if (eq (at res 0) 'ok)
+          (eq (at res 1) t)
+          (error (str (at res 1))))))))
+
+;; Runs CLI --search, --execute, --self-test (preserving [SKIP] lines), extra-arg rejection, and usage-error checks.
+(def- run-cli-checks ((bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((r-s (sh/exec-timeout 30 nil (list bin "--search" "opt_notes") ""))
+         (r-ex (sh/exec-timeout 30 nil (list bin "--execute" "status" "{}") ""))
+         (r-dup (sh/exec-timeout 30 nil (list bin "--execute" "check" "{\"file_path\":\"a\",\"file_path\":\"b\"}") ""))
+         (r-extra (sh/exec-timeout 30 nil (list bin "--search" "a" "b") ""))
+         (r-h (sh/exec-timeout 30 nil (list bin "--help") ""))
+         (r-bad (sh/exec-timeout 30 nil (list bin "--bogus") ""))
+         (r-st (sh/exec-timeout 120 nil (list bin "--self-test") ""))
+         (_sk (relay-skips (split-nonempty-lines (str (at r-st 1))))))
+    (and
+      (check "--search opt_notes" (and (= (at r-s 0) 0) (has-text (str (at r-s 1)) "opt_notes")) (cut (str (at r-s 1))))
+      (check "--execute status" (and (= (at r-ex 0) 0) (has-text (str (at r-ex 1)) "\"status\":\"READY\"")) (cut (str (at r-ex 1))))
+      (check "--execute rejects duplicate keys" (= (at r-dup 0) 2) (cat "rc=" (str (at r-dup 0))))
+      (check "--search rejects trailing arg" (= (at r-extra 0) 2) (cat "rc=" (str (at r-extra 0))))
+      (check "--help exits 0" (and (= (at r-h 0) 0) (has-text (str (at r-h 1)) "Usage: alien-mcp.aln")) (cut (str (at r-h 1))))
+      (check "bad flag exits 2" (= (at r-bad 0) 2) (cat "rc=" (str (at r-bad 0))))
+      (check "--self-test exits 0" (and (= (at r-st 0) 0) (has-text (str (at r-st 1)) "0 failed")) (cut (str (at r-st 1)))))))
+
+;; Builds alien-mcp.aln with alien-run --build-only and runs all live stdio, security, and CLI checks.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((repo (sh/cwd))
+         (run-bin (sh/path-join repo "build/alien-run"))
+         (br (sh/exec-timeout 180 nil (list run-bin "--build-only" (sh/path-join repo "tools/scripts/alien-mcp.aln")) ""))
+         (raw (str (at br 1)))
+         (bin (if (= (at br 0) 0)
+                (sub raw 0 (if (and (> (len raw) 0) (= (byte raw (- (len raw) 1)) 10)) (- (len raw) 1) (len raw)))
+                "")))
+    (cond
+      ((= (len bin) 0)
+       (error (cat "exp_mcp_e2e FAIL [build-only]: rc=" (str (at br 0)) " stderr=" (cut (str (at br 2))))))
+      ((and (run-stdio-session bin) (run-security-regressions bin) (run-cli-checks bin))
+       (progn (print "ALL_TESTS_PASSED") 0))
+      (t 1))))
