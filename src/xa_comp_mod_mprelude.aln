@@ -1359,8 +1359,8 @@
          (error "Malformed XAO macro prelude module header"))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
-;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
-(def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) !jit
+;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names privmap ifm)`.
+(def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) (!jit !try)
   (let* ((uforms (xa-norm-vec-lits unit-forms))
          (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
@@ -1449,7 +1449,7 @@
       (xa-xao-add-data-type-tags (cdr vars) (xa-avl-put (cat "@c:" vn) t (xa-avl-put (cat "@t:" vn) t acc))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
-(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
+(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) (!jit !try)
   (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
 
 ;; ============================================================================
