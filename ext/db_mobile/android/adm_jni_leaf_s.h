@@ -35,6 +35,9 @@ ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_open_plan(uint8_t *u_base, int64_t u_len, 
                                                 int64_t defs, int64_t defs_len);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_seal_plan(uint64_t *k, int64_t k_len, int64_t *lens, int64_t group_id,
                                                 int64_t min_gen);
+ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_call_pre(int64_t kind, int64_t has_env, int64_t live, int64_t out_len,
+                                               int64_t arg, int64_t *io);
+ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_call_post(int64_t kind, int64_t rc, int64_t v, int64_t *io);
 #ifdef __cplusplus
 }
 #endif
