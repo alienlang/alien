@@ -344,6 +344,16 @@
       (set! i (+ i 1)))
     (return (if (< sl 0) n sl))))
 
+;; Deep-link route of a raw `absoluteString` r for the allowlisted host h: am_uikit_s_deep_link must admit r and its
+;; authority must equal h byte for byte. Returns the path offset, 0 when r has no path (route "/"), or -1 to reject.
+(def am_uikit_s_deep_route ((r (slice u8)) (h (slice u8))) -> i64
+  (let* ((n i64 (len r)) (hn i64 (len h)) (off i64 (call-leaf am_uikit_s_deep_link r)) (i i64 0))
+    (if (or (< off 8) (!= (- off 8) hn) (and (> hn 0) (slice-null? h))) (return -1))
+    (while (< i hn)
+      (if (!= (at r (+ i 8)) (at h i)) (return -1))
+      (set! i (+ i 1)))
+    (return (if (< off n) off 0))))
+
 ;; ui_present card spec, phase 1 (kind 1 nav bar, 2 sheet, 3 alert; io[0..1] = overlay W, H). Writes io[0..3] frame
 ;; (sheet: CGRectInset(20, 48), CGRectNull when negative), io[4] backdrop alpha, io[5] corner radius, io[6] spring
 ;; damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width (all 0 for the nav bar). Returns
@@ -1304,15 +1314,36 @@ expand=arrow.up.left.and.arrow.down.right
     (ptr-put-u32! e (shl hole 2) 0)
     (return -1)))
 
+;; First bucket i0 or later (i0 0..cap) holding a key over cap 16 B entries, else -1.
+(def- am_uikit_node_next ((e (ptr u32)) (cap i64) (i0 i64)) -> i64
+  (let ((i i64 i0))
+    (while (< i cap)
+      (if (!= (ptr-load-u32 e (shl i 2)) 0) (return i))
+      (set! i (+ i 1)))
+    (return -1)))
+
 ;; AMUIKitNodeMap key index over cap 16 B {u32 key, pad, ARC value} entries (the value words are never touched): op 0
-;; probes for key a (1..2^32 - 1), op 1 runs one backward-shift erase step for hole a (0..cap - 1). NULL, a cap that
-;; is not a power of 2 in 1..2^31, an out-of-range a or a bad op -> -1.
+;; probes for key a (1..2^32 - 1), op 1 runs one backward-shift erase step for hole a (0..cap - 1), op 2 walks to the
+;; first occupied bucket at or after a (0..cap; -1 past the last one). NULL, a cap that is not a power of 2 in
+;; 1..2^31, an out-of-range a or a bad op -> -1.
 (def am_uikit_s_node_index ((e (ptr u32 mut)) (cap i64) (a i64) (op i64)) -> i64
   (if (or (ptr-null? e) (< cap 1) (> cap 2147483648) (!= (bit-and cap (- cap 1)) 0)) (return -1))
   (let ((r i64 -1))
     (if (and (= op 0) (>= a 1) (<= a 4294967295)) (set! r (call-leaf am_uikit_node_probe e cap a)))
     (if (and (= op 1) (>= a 0) (< a cap)) (set! r (call-leaf am_uikit_node_shift e cap a)))
+    (if (and (= op 2) (>= a 0) (<= a cap)) (set! r (call-leaf am_uikit_node_next e cap a)))
     (return r)))
+
+;; AMUIKitNodeMap growth before one insert into count keys over cap buckets: 0 while under half full (count < cap / 2),
+;; else the new capacity (16 for an empty table, or cap doubled) up to 2^31; growing past 2^31, count outside
+;; 0..2^32 - 1 or a cap that is neither 0 nor a power of 2 up to 2^31 -> -1.
+(def am_uikit_s_map_cap ((count i64) (cap i64)) -> i64
+  (if (or (< count 0) (> count 4294967295) (< cap 0) (> cap 2147483648) (!= (bit-and cap (- cap 1)) 0)) (return -1))
+  (cond
+    ((< count (shr cap 1)) (return 0))
+    ((= cap 0) (return 16))
+    ((= cap 2147483648) (return -1))
+    (t (return (shl cap 1)))))
 
 ;; Descendant color walk step for a subview of UIView class cls (0 other, 1 UIButton, 2 UIImageView, 3 UILabel) with
 ;; node flags nf (0 none, else 1 | 2 AMC_TINTED | 4 icon | 8 AM_VIEW_BUTTON kind): restore 0 tints (1 button title |
