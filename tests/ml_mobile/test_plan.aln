@@ -18,6 +18,7 @@
 (import mlm_test_common :as tc)
 (import mlm_fixture_lib :as fx)
 (import mlm_plan_cases :as pc3)
+(import mlm_view :as view)
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
@@ -28,6 +29,7 @@
                                     "tests/ml_mobile/rt_format_harness.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_wasm.c"
                                   "tests/ml_mobile/rt_format_wasm.aln"))
+        (cons "view-oracle" (list "tests/ml_mobile/rt_view.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -382,8 +384,9 @@
            (r1 (shard-run (cat bin-dir "/plan-gcc-O2") fix want k "gcc-O2" cap))
            (r2 (shard-run (cat bin-dir "/plan-ubsan") fix want k "trapping UBSan" cap))
            (r3 (shard-run (cat bin-dir "/plan-asan") fix want k "ASan+UBSan" cap))
-           (bad (fx+ (fx+ (car r0) (car r1)) (fx+ (car r2) (car r3))))
-           (done (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3)))))
+           (r4 (shard-run (cat dir "/plan-archive") fix want k "Alien-S archive" cap))
+           (bad (fx+ (car r4) (fx+ (fx+ (car r0) (car r1)) (fx+ (car r2) (car r3)))))
+           (done (fx+ (cdr r4) (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3))))))
       (shards-loop valid (fx+ k 1) n dir bin-dir cap (fx+ acc bad) (fx+ ran done)))))
 
 ;; One shard under one harness build; returns (fails-or-skip . 1 if executed else 0).
@@ -475,7 +478,7 @@
         (cons "if (!kv_w[l] || attn_s[l]) return" "if (0) return")
         (cons "if (!logits_s) return ampk_reject(d, AMPK_CHK_OP_ROLE, AMPK_ROLE_LOGITS_OUT);" "")
         (cons "if (bsz != 0u && aoff < boff + bsz && boff < aoff + asz) return" "if (0) return")
-        (cons "return check_canonical_prog(prog, v0, p_max, wc, d);" "return AMPK_OK;")
+        (cons "return check_canonical_prog(prog, wc, d);" "return AMPK_OK;")
         (cons "if (!wc->bufs[b].used_ever) return" "if (0) return")
         (cons "if (sz != align_up64(wc->bufs[b].global_max_end, al)) return" "if (0) return")
         (cons "if (region != max_end) return" "if (0) return")
@@ -484,11 +487,11 @@
         (cons "bs->wcount < AMPK_INIT_RECENT_WRITES ? bs->wcount : AMPK_INIT_RECENT_WRITES" "bs->wcount < 1u ? bs->wcount : 1u")
         (cons "wr1 >= sl->rows1 && wrN >= sl->rowsN;" "1;")
         (cons "rrb <= wrb && roff - woff <= wrb - rrb &&" "")
-        (cons "if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, m, v0, p_max, wc))" "if (0)")
+        (cons "if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, wc))" "if (0)")
         (cons "if (!whole && !(lay == AMPK_LAYOUT_GGUF && (dt == AMPK_DT_F32 || dt == AMPK_DT_F16))) return 0;" "")
-        (cons "if (ar0[i] < br1[j] && br0[j] < ar1[i] && ac0[i] < bc1[j] && bc0[j] < ac1[i]) return 1;" "if (ar0[i] < br1[j] && br0[j] < ar1[i]) return 1;")
-        (cons "if (!spans_cover_range(wc->spans, ns, prefix_hi, suffix_lo)) return 0;" "if (0) return 0;")
-        (cons "uint64_t cend = (uint64_t)c0 + (uint64_t)rb;" "uint64_t cend = (uint32_t)(c0 + rb);")
+        (cons "if (!view_bytes_overlap(&ia, &ib)) continue;" "")
+        (cons "return spans_cover_range(wc->spans, collect_views(wc, 2u, b, 0u), 0u, bsize);" "return 1;")
+        (cons "endN > bsize" "endN > bsize || endN > UINT32_MAX")
         (cons "if (prog != AMPK_PROG_STEP && (r1 != rN || (r1 != 1u && r1 != tsrc))) return 0;" "if (0) return 0;")
         (cons "if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;" "if (i0 < 1u || i0 > tsrc) return 0;")
         (cons "uint32_t need_samples = (i0 - 1u) * 160u + 400u;" "uint32_t need_samples = 400u;")
@@ -571,6 +574,9 @@
              (bin-dir (cat dir "/bins"))
              (_cln (sh/rm-rf bin-dir))
              (_mkb (sh/mkdir-p bin-dir))
+             (views (view/run bin-dir (input-of "view-oracle") full))
+             (archive (fx/run-archive "plan" hosted fix want dir))
+             (vg (if (and full (fx= archive 0)) (view/valgrind (cat dir "/plan-archive") fix expected) 0))
              (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
              (total (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (fx+ (check-role-sizes) (check-constants)))
                               (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
@@ -578,10 +584,10 @@
                               (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
                                    (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") fix want dir)
                                              (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
-                                        (fx+ (fx+ (run-mutations fix expected dir) (fx/run-archive "plan" hosted fix want dir))
+                                        (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
                                              (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
-             (fails (tc/fails-of total))
-             (skips (tc/skips-of total)))
+             (fails (tc/fails-of (fx+ total views)))
+             (skips (tc/skips-of (fx+ total views))))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] plan: " (cat (str skips) " skipped checks above are NOT verified"))) 0)

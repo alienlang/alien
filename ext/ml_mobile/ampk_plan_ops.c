@@ -290,30 +290,15 @@ do_tpipe:
     return tpipe_ok(out, &ov, r1, rN, rb0, td1, tr1, r2_1, r2_N, rb2, tfl | ((uint32_t)AMPK_REP_F32 << 4));
 }
 static int views_identical(const uint8_t *va, const uint8_t *vb) { for (uint32_t k = 0u; k < 32u; k++) if (va[k] != vb[k]) return 0; return 1; }
-static uint64_t view_end_at(uint64_t off, uint32_t stride, uint32_t rb, uint32_t rows) {
-    uint64_t span = ampk_mul48((uint64_t)(rows - 1u), stride);
-    if (span == UINT64_MAX || off >= AMPK_VALUE_LIMIT || off + span >= AMPK_VALUE_LIMIT || (uint64_t)rb > AMPK_VALUE_LIMIT - 1u - (off + span)) return UINT64_MAX;
-    return off + span + rb;
-}
-typedef struct { uint64_t rlo[2], rhi[2]; uint32_t clo[2], chi[2]; } rect2;
+/* Structural validation guarantees positive u32 rows, 0 < width <= stride and 48-bit offsets. */
+_Static_assert(AMPK_VALUE_LIMIT == (UINT64_C(1) << 48), "ampk_view_s limit");
+int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);
+int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);
 typedef struct { const uint8_t *v0; const uint16_t *vids; uint32_t *xs; int16_t *tr; uint32_t st, p_max, nc; } sweep_ctx;
-static uint32_t split_view_rects(uint64_t off, uint32_t st, uint32_t rb, uint32_t rows, rect2 *r) {
-    uint64_t r0 = off / st; uint32_t c0 = (uint32_t)(off % st);
-    uint64_t cend = (uint64_t)c0 + (uint64_t)rb;
-    r->rlo[0] = r0; r->rhi[0] = r0 + rows; r->clo[0] = c0;
-    if (cend <= (uint64_t)st) { r->chi[0] = (uint32_t)cend; return 1u; }
-    r->chi[0] = st; r->rlo[1] = r0 + 1u; r->rhi[1] = r0 + 1u + rows; r->clo[1] = 0u; r->chi[1] = (uint32_t)(cend - (uint64_t)st); return 2u;
-}
-static int view_bytes_overlap(const vinfo *va, uint32_t rows_a, const vinfo *vb, uint32_t rows_b) {
-    if (va->st == vb->st && va->st != 0u) {
-        rect2 a, b; uint32_t na = split_view_rects(va->off, va->st, va->rb, rows_a, &a), nb = split_view_rects(vb->off, vb->st, vb->rb, rows_b, &b);
-        const uint64_t *ar0 = a.rlo, *ar1 = a.rhi, *br0 = b.rlo, *br1 = b.rhi;
-        const uint32_t *ac0 = a.clo, *ac1 = a.chi, *bc0 = b.clo, *bc1 = b.chi;
-        for (uint32_t i = 0; i < na; i++) for (uint32_t j = 0; j < nb; j++)
-            if (ar0[i] < br1[j] && br0[j] < ar1[i] && ac0[i] < bc1[j] && bc0[j] < ac1[i]) return 1;
-        return 0;
-    }
-    return va->off < view_end_at(vb->off, vb->st, vb->rb, rows_b) && vb->off < view_end_at(va->off, va->st, va->rb, rows_a);
+/* Same buffer implies identical stride. Since rows1 <= rowsN, testing the maximal extent covers both. */
+static int view_bytes_overlap(const vinfo *a, const vinfo *b) {
+    if (a->off > b->off) return ampk_view_hit(a->off - b->off, b->st, b->rb, b->rN, a->rb);
+    return ampk_view_hit(b->off - a->off, a->st, a->rb, a->rN, b->rb);
 }
 PLAN_NOINLINE uint64_t ev_row(const sweep_ctx *sc, uint16_t e) {
     const uint8_t *v = sc->v0 + 32u * sc->vids[e >> 2];
@@ -359,7 +344,8 @@ static uint32_t collect_views(work_ctx *wc, uint8_t mask_bit, uint32_t filter_bu
         if (filter_buf != UINT32_MAX ? (b != filter_buf) : !(is_canon_buf(bs) && bs->has_subrow == (mode == 2u))) continue;
         if (mode == 2u) { wc->vnext[vid] = wc->vhead[b]; wc->vhead[b] = vid; continue; }
         vinfo vi; load_view(v, wc->p_max, &vi);
-        wc->spans[ns++] = (span_rec){vi.off, mode ? vi.off + vi.rb : view_end_at(vi.off, vi.st, vi.rb, vi.rN), b, 0u};
+        uint64_t end = mode ? vi.off + vi.rb : (uint64_t)ampk_view_end(vi.off, vi.st, vi.rb, vi.rN);
+        wc->spans[ns++] = (span_rec){vi.off, end, b, 0u};
     }
     return ns;
 }
@@ -416,8 +402,7 @@ PLAN_NOINLINE int check_strided_cover(work_ctx *wc, uint32_t st, uint64_t target
     }
     return 1;
 }
-static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max, work_ctx *wc, ampk_diag *d) {
-    (void)v0; (void)p_max;
+static int check_canonical_prog(uint32_t prog, work_ctx *wc, ampk_diag *d) {
     for (uint32_t b = 0; b < wc->nb; b++) { buf_state *bs = &wc->bufs[b]; if (is_canon_buf(bs) && (bs->row_end_ovf || bs->stride != bs->max_row_end)) return REJ(CANONICAL, b); }
     uint32_t ns = collect_views(wc, 1u, UINT32_MAX, prog == AMPK_PROG_STEP ? 1u : 0u), any_sub = 0u; sort_spans(wc->spans, ns, 1);
     for (uint32_t b = 0, idx = 0u; b < wc->nb; b++) {
@@ -439,15 +424,12 @@ static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max
     }
     return AMPK_OK;
 }
-static int check_role_written(uint8_t role, const uint8_t *m, const uint8_t *v0, uint32_t p_max, work_ctx *wc) {
-    (void)v0; (void)p_max;
+static int check_role_written(uint8_t role, work_ctx *wc) {
     for (uint32_t b = 0; b < wc->nb; b++) {
         if (wc->bufs[b].role != role) continue;
-        uint64_t bsize = ampk_le64(m + 16u + 32u * b + AMPK_B_SIZE);
+        uint64_t bsize = ampk_le64(wc->m + 16u + 32u * b + AMPK_B_SIZE);
         if (wc->bufs[b].has_subrow) { collect_views(wc, 2u, b, 2u); return check_strided_cover(wc, wc->bufs[b].stride, bsize, wc->vhead[b]); }
-        uint32_t ns = collect_views(wc, 2u, b, 0u); uint64_t prefix_hi = 0u, suffix_lo = bsize;
-        if (!spans_cover_range(wc->spans, ns, prefix_hi, suffix_lo)) return 0;
-        return 1;
+        return spans_cover_range(wc->spans, collect_views(wc, 2u, b, 0u), 0u, bsize);
     }
     return 0;
 }
@@ -459,7 +441,7 @@ static int check_init_read(uint32_t b, const uint8_t *v, const slot_spec *sl, co
     for (uint32_t k = 0; k < avail; k++) {
         vinfo wv; load_view(v0 + 32u * base[(bs->wcount - 1u - k) % AMPK_INIT_RECENT_WRITES], p_max, &wv);
         uint64_t woff = wv.off; uint32_t wstr = wv.st, wrb = wv.rb, wr1 = wv.r1, wrN = wv.rN;
-        if (!view_bytes_overlap(&wv, wrN, &rv, sl->rowsN) && !view_bytes_overlap(&wv, wr1, &rv, sl->rows1)) continue;
+        if (!view_bytes_overlap(&wv, &rv)) continue;
         return wstr == rstr && woff <= roff && (roff - woff) % unit == 0u && rrb <= wrb && roff - woff <= wrb - rrb && wr1 >= sl->rows1 && wrN >= sl->rowsN;
     }
     return 0;
@@ -471,7 +453,8 @@ static int check_op_operands(uint32_t i, uint32_t op, const op_desc *desc, work_
         if (sl->src != SRC_BUF) continue;
         const uint8_t *v = v0 + 32u * sl->vid; vinfo vi; load_view(v, p_max, &vi);
         uint32_t b = vi.tgt, mode = ampk_le32(v + AMPK_V_MODE), st = vi.st, rb = vi.rb, vr1 = vi.r1, vrN = vi.rN;
-        uint64_t off = vi.off, bsize = ampk_le64(m + 16u + 32u * b + AMPK_B_SIZE), endN = view_end_at(off, st, rb, vrN);
+        uint64_t off = vi.off, bsize = ampk_le64(m + 16u + 32u * b + AMPK_B_SIZE);
+        uint64_t endN = (uint64_t)ampk_view_end(off, st, rb, vrN);
         if (prog == AMPK_PROG_STEP && (mode != AMPK_ROWS_N || rb > st || off > st - rb)) return REJ(DATAFLOW, i);
         if (vr1 != sl->rows1 || vrN != sl->rowsN || (sl->acc == ACC_R ? rb < sl->row_bytes : rb != sl->row_bytes)) return REJ(OP_FOOTPRINT, i);
         if (endN == UINT64_MAX || endN > bsize) return REJ(OP_FOOTPRINT, i);
@@ -496,7 +479,9 @@ static int check_op_operands(uint32_t i, uint32_t op, const op_desc *desc, work_
         for (uint32_t b = 0; b < desc->n; b++) {
             const uint8_t *vb = v0 + 32u * desc->s[b].vid;
             if (b == a || desc->s[b].src != SRC_BUF || ampk_le32(vb + AMPK_V_TARGET) != ia.tgt) continue;
-            vinfo ib; load_view(vb, p_max, &ib); if (!view_bytes_overlap(&ia, desc->s[a].rowsN, &ib, desc->s[b].rowsN)) continue;
+            vinfo ib;
+            load_view(vb, p_max, &ib);
+            if (!view_bytes_overlap(&ia, &ib)) continue;
             if (desc->s[b].acc != ACC_R) return REJ(OP_ALIAS, i);
             int allowed = (desc->s[a].inplace == (int8_t)b) || ((op == AMPK_OP_ADD || op == AMPK_OP_MUL) && b <= 1u);
             if (!allowed || !views_identical(va, vb)) return REJ(OP_ALIAS, i);
@@ -585,7 +570,8 @@ PLAN_NOINLINE int check_liveness(work_ctx *wc, int32_t p_lo, int32_t p_hi) {
     return AMPK_OK;
 }
 static int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, uint32_t count) {
-    const ampk_prefix_info *pi = wc->pi; const uint8_t *v0 = wc->v0, *m = wc->m; ampk_diag *d = wc->d;
+    const ampk_prefix_info *pi = wc->pi;
+    ampk_diag *d = wc->d;
     uint32_t kind = M32(AMPK_M_MODEL_KIND), layers = M32(AMPK_M_LAYERS), p_max = prog == AMPK_PROG_STEP ? M32(AMPK_M_P) : 1u;
     wc->prog = prog; wc->p_max = p_max;
     for (uint32_t b = 0; b < wc->nb; b++)
@@ -600,13 +586,15 @@ static int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, uint32
     } else if (prog == AMPK_PROG_AUDIO_ENCODE) {
         for (uint32_t l = 0; l < layers; l++) if (!df.ckv_s[l]) return REJ(OP_ROLE, AMPK_ROLE_ENCODER_KV);
     } else if (prog == AMPK_PROG_IMAGE_ENCODE) {
-        if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, m, v0, p_max, wc)) return REJ(OP_ROLE, AMPK_ROLE_EMBEDDING_OUT);
+        if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, wc)) return REJ(OP_ROLE, AMPK_ROLE_EMBEDDING_OUT);
     } else if (prog == AMPK_PROG_VAD_STEP) {
         static const uint8_t k_vr[2] = {AMPK_ROLE_VAD_PROB_OUT, AMPK_ROLE_VAD_STAGE};
-        for (uint32_t r = 0; r < 2u; r++) if (!check_role_written(k_vr[r], m, v0, p_max, wc)) return REJ(OP_ROLE, k_vr[r]);
+        for (uint32_t r = 0; r < 2u; r++)
+            if (!check_role_written(k_vr[r], wc))
+                return REJ(OP_ROLE, k_vr[r]);
     }
     if ((rc = check_liveness(wc, (int32_t)first, (int32_t)(first + count - 1u))) != AMPK_OK) return rc;
-    return check_canonical_prog(prog, v0, p_max, wc, d);
+    return check_canonical_prog(prog, wc, d);
 }
 static int check_tight_memplan(const uint8_t *m, work_ctx *wc, ampk_diag *d) {
     uint64_t region = ampk_le64(m + AMPK_MP_REGION), max_end = 0u, reach = 0u; uint32_t ns = 0u;
