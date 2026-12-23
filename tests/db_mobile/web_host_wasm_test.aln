@@ -54,8 +54,8 @@
           (progn (print (cat "[PASS] web_codec.wasm (-Os): " (str (len b)) " B, 0 imports, 0 custom sections")) 0)
           (progn (print-err "[FAIL] web_host_wasm_test: invalid header, non-zero imports, or custom section present") 1))))))
 
-;; Emit native Alien parity driver exercising web_host_codec and web_host_state exports.
-(def- native-driver-src () -> str
+;; Emit native parity driver header (module imports, chk helper) and pure scalar export checks.
+(def- native-driver-scalars-src () -> str
   (cat
     "(import web_host_codec :as wc)\n"
     "(import web_host_state :as ws)\n"
@@ -95,7 +95,11 @@
     "  (chk (fx= (ws/web-clamp-free-space 100 500 0) 0) \"clamp 0\")\n"
     "  (chk (fx= (ws/web-open-opts-validate 1 0 2 0 0 1 1 1) -4) \"open opts sealed v2\")\n"
     "  (chk (fx= (ws/web-open-opts-validate 0 1 2 0 0 1 1 1) 1) \"open opts unsealed v2\")\n"
-    "  0)\n"
+    "  0)\n"))
+
+;; Emit native parity driver FFI checks for web_host_{codec,state,seg,rpc,opfs} buffer-based exports.
+(def- native-driver-codecs-src () -> str
+  (cat
     "(def- test-ffi-codecs () -> i64 !ffi\n"
     "  (let* ((buf (ffi-alloc-buf 512)) (out (ffi-alloc-buf 128)) (st (ffi-alloc-buf 4608)))\n"
     "    (ffi-write-bytes buf 9 \"123456789\")\n"
@@ -173,6 +177,13 @@
     "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -2) \"create exists beats dur\")\n"
     "    (ffi-write-u8 buf 12 1)\n"
     "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -1) \"create unr beats dur\")\n"
+    "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"))
+
+;; Emit native parity driver checks for the adm_web_ctl dispatcher (ABI probe, MvRec layout, op 24/44 validation).
+(def- native-driver-ctl-src () -> str
+  (cat
+    "(def- test-ffi-ctl () -> i64 !ffi\n"
+    "  (let* ((buf (ffi-alloc-buf 512)) (out (ffi-alloc-buf 128)) (st (ffi-alloc-buf 4608)))\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 2)\n"
     "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 0)\n"
     "    (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 901)\n"
@@ -196,13 +207,52 @@
     "    (ffi-write-u8 buf 34 3) (ffi-write-i64 buf 35 36)\n"
     "    (ffi-write-u8 buf 43 3)\n"
     "    (chk (fx> (wctl/web-ctl 10 buf 43 st out 128) 20) \"mv-at trunc op10 ok\")\n"
-    "    (chk (fx= (ffi-read-u8 out 0) 7) \"mv-at trunc op10 ignores poison\")\n"
+    "    (chk (fx= (ffi-read-u8 out 0) 8) \"mv-at trunc op10 ignores poison\")\n"
+    "    (chk (and (fx= (ffi-read-u32 out 1) 3) (fx= (ffi-read-u8 out 5) 5)) \"op10 rec header\")\n"
+    "    (chk (fx= (ffi-read-u32 out 6) 6) \"op10 rec key len\")\n"
+    "    (chk (and (fx= (ffi-read-u8 out 16) 9) (fx= (ffi-read-u32 out 17) 7)) \"op10 opcode MvU32\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 1) (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 3)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 14 st out 128) -1) \"stats truncated body fails closed\")\n"
+    "    (chk (fx= (wctl/web-ctl 46 buf 14 st out 128) -1) \"no op 46\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 6)\n"
+    "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 1) (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 2)\n"
+    "    (ffi-write-u8 buf 23 3) (ffi-write-i64 buf 24 0) (ffi-write-u8 buf 32 3) (ffi-write-i64 buf 33 0)\n"
+    "    (ffi-write-u8 buf 41 1) (ffi-write-u8 buf 42 2)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 43 out st 4608) 318) \"stats flat body shaped\")\n"
+    "    (chk (and (fx= (ffi-read-u8 st 0) 8) (fx= (ffi-read-u32 st 1) 14)) \"stats rec header\")\n"
+    "    (chk (and (fx= (ffi-read-u32 st 6) 5) (fx= (ffi-read-u8 st 15) 3)) \"stats phase key/value\")\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 43 st out 128) -1) \"stats out overflow fails closed\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 4)\n"
     "    (ffi-write-u8 buf 5 0) (ffi-write-u8 buf 6 0)\n"
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
-    "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"
-    "(def xa-cli-main () -> i64 (!io !ffi)\n"
-    "  (test-scalars) (test-ffi-codecs) (print \"PARITY_OK\") 0)\n"))
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
+    "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
+    "              (fx= (ffi-read-u32 out 1) 2)) \"ctl op0 ABI probe MvU32 2\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 6)\n"
+    "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 1) (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 2)\n"
+    "    (ffi-write-u8 buf 23 3) (ffi-write-i64 buf 24 0) (ffi-write-u8 buf 32 3) (ffi-write-i64 buf 33 0)\n"
+    "    (ffi-write-u8 buf 41 1) (ffi-write-u8 buf 42 2) (ffi-write-u8 buf 43 0)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 44 out st 4608) -1) \"stats flat excess field fails closed\")\n"
+    "    (wc/write-u32-le! buf 1 7)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 44 out st 4608) -1) \"stats flat arity 7 fails closed\")\n"
+    "    (wc/write-u32-le! buf 1 6) (ffi-write-u8 buf 41 3)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 43 out st 4608) -1) \"stats int readOnly fails closed\")\n"
+    "    (ffi-write-u8 buf 41 1) (ffi-write-u8 buf 5 1)\n"
+    "    (chk (fx= (wctl/web-ctl 44 buf 43 out st 4608) -1) \"stats bool phase fails closed\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 4)\n"
+    "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 0) (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 3)\n"
+    "    (ffi-write-u8 buf 23 3) (ffi-write-i64 buf 24 9) (ffi-write-u8 buf 32 6) (wc/write-u32-le! buf 33 1)\n"
+    "    (ffi-write-u8 buf 37 255)\n"
+    "    (chk (fx= (wctl/web-ctl 24 buf 38 st out 128) -1) \"op24 bytes logName fails closed\")\n"
+    "    (ffi-write-u8 buf 32 5) (ffi-write-u8 buf 37 108)\n"
+    "    (chk (and (fx> (wctl/web-ctl 24 buf 38 st out 128) 0) (fx= (ffi-read-u8 out 0) 8)) \"op24 str logName\")\n"
+    "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"))
+
+;; Emit native Alien parity driver exercising web_host_codec, web_host_state, and adm_web_ctl exports.
+(def- native-driver-src () -> str
+  (cat (native-driver-scalars-src) (native-driver-codecs-src) (native-driver-ctl-src)
+       "(def xa-cli-main () -> i64 (!io !ffi)\n"
+       "  (test-scalars) (test-ffi-codecs) (test-ffi-ctl) (print \"PARITY_OK\") 0)\n"))
 
 ;; Emit pure (--caps none -O2) scalar verification driver exercising pure web_host_{codec,state} logic.
 (def- pure-driver-src () -> str

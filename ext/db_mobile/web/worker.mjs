@@ -1,7 +1,8 @@
 /**
  * Dedicated Worker shell for AlienDB Mobile (Storage Design sections 8, 9; Design section 5.6).
  * Binary codecs, ADMN/ADML/ADMS/ADMB/ADRS verifiers, CRC32C, option/enum/RPC/schema/query/
- * checkpoint/seal-ring/open/durability planners, and admission checks run in Pure-Alien Wasm32 (`web_codec.wasm`).
+ * checkpoint/seal-ring/open/durability planners, admission checks, and MvRec result/stats shaping run in
+ * Pure-Alien Wasm32 (`web_codec.wasm`).
  */
 import * as C from './admp_codec.mjs';
 import { OpfsAdapter } from './opfs_adapter.mjs';
@@ -30,22 +31,20 @@ export const checkWorkerSyncHandleSupport = (env = globalThis) => Boolean(
   || typeof env?.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function',
 );
 const enumStr = (v) => (C.isWellFormedStr(v, 64) ? v : '');
+// Wasm op 30 validates every schema/column field type and derives maxBytes/range presence flags and defaults.
+const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
-  if (!t || typeof t.name !== 'string' || typeof t.pkColumn !== 'string' || !Array.isArray(t.columns))
-    throw dbErr('bad-argument', `invalid table schema: ${t?.name}`);
-  const out = C.wcCtl(30, [
-    i61(t.id, 't.id'), t.name, i61(t.version, 't.ver'), t.pkColumn, enumStr(t.syncGranularity ?? 'local'),
-    i61(t.extraLocalStructs ?? 0n, 'extra'),
-    t.columns.map((c) => {
-      if (!c || typeof c.name !== 'string') throw dbErr('bad-argument', `invalid col: ${c?.name}`);
-      const hm = c.maxBytes != null, hr = c.min !== undefined || c.max !== undefined;
-      return [
-        i61(c.id, 'col.id'), c.name, enumStr(c.type), Boolean(c.nullable), hm, hm ? i61(c.maxBytes, 'maxBytes') : 0n,
-        hr, hr ? i61(c.min ?? 0n, 'min') : 0n, hr ? i61(c.max ?? 0n, 'max') : 0n,
-      ];
-    }),
-  ]);
-  if (!Array.isArray(out)) throw dbErr('bad-argument', `invalid table schema: ${t.name}`);
+  let out = null;
+  try {
+    out = !Array.isArray(t?.columns) ? null : C.wcCtl(30, [
+      t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, enumStr(t.syncGranularity ?? 'local'),
+      t.extraLocalStructs ?? 0n, t.columns.map((c) => [
+        c?.id ?? null, c?.name ?? null, enumStr(c?.type), Boolean(c?.nullable), c?.maxBytes ?? null,
+        optCol(c?.min), optCol(c?.max),
+      ]),
+    ]);
+  } catch (e) { if (e?.code !== 'protocol-error' || !e.status) throw e; } // serializer input reject: bad-argument
+  if (!Array.isArray(out)) throw dbErr('bad-argument', `invalid table schema: ${t?.name}`);
   return out;
 };
 function encodeWriteOp(op) {
@@ -564,10 +563,9 @@ export class AlienDBWorkerHost {
     return del;
   }
   _emitDurLost(db, ln, fL, tL) {
-    const l = db.logLedger.get(ln), rng = C.wcCtl(24, [l?.lostReportedLsn ?? 0n, fL, tL]);
-    if (!Array.isArray(rng)) return;
-    if (l) l.lostReportedLsn = rng[1];
-    const ev = { type: 'durability-lost', logName: ln, fromLsn: rng[0], toLsn: rng[1] };
+    const l = db.logLedger.get(ln), ev = C.wcCtl(24, [l?.lostReportedLsn ?? 0n, fL, tL, ln]);
+    if (!ev) return;
+    if (l) l.lostReportedLsn = ev.toLsn;
     for (const sub of db.subscriptions.values()) { try { sub.emit(ev); } catch {} }
   }
   trackStorageOp(id, p) {
@@ -860,11 +858,11 @@ export class AlienDBWorkerHost {
       db.nextCkptId = ckId + 1n;
       const regOpt = typeof regN === 'string' && regN.length > 0 ? regN : null;
       const cp = C.wcCtl(16, [manB, segN, regOpt, Boolean(db.sealed)]);
-      if (!Array.isArray(cp) || (regOpt && !cp[3])) {
+      if (!cp || (regOpt && !cp.reg)) {
         await this._abandonCkpt(db, id, inc, segN, regOpt); throw dbErr('protocol-error', `missing ${segN}`);
       }
-      const items = [[segN, segB, { length: Number(cp[0]), crc32c: Number(cp[1]) }, 2, Number(cp[2])]];
-      if (regOpt) items.push([regN, regB, { length: Number(cp[4]), crc32c: Number(cp[5]) }, 3, 1]);
+      const items = [[segN, segB, cp.seg, 2, cp.fmt]];
+      if (regOpt) items.push([regN, regB, cp.reg, 3, 1]);
       let manW, wrB;
       try {
         manW = await this._writeCkptSegs(db, id, items, manB, doFl); await yieldTick();
@@ -933,16 +931,9 @@ export class AlienDBWorkerHost {
   }
   syncSeal(id, d, a) { return this._syncCry(id, d, a, false); }
   syncOpen(id, d, e) { return this._syncCry(id, d, e, true); }
+  // Wasm op 44 shapes the split [s1, s2] or flat engine stats body into the 14-field stats object.
   stats(id) {
-    return this._qExec(id, OP.STATS, null, (b) => {
-      const sp = b.length === 2 && Array.isArray(b[0]) && Array.isArray(b[1]);
-      const [s1, s2] = sp ? b : [b, [0n, 0n, 0n, 0n, 0n, 0n]];
-      return {
-        phase: s1[0], profile: s1[1], durMode: s1[2], durClass: s1[3], readOnly: s1[4], poisoned: s1[5],
-        publishedLsn: sp ? s1[6] : 0n, durableFrontier: sp ? s1[7] : 0n, cutLsn: s2[0], nextLsn: s2[1],
-        manifestGen: s2[2], activeLogSeq: s2[3], liveBytes: s2[4], dirtySubscriptions: s2[5],
-      };
-    });
+    return this._qExec(id, OP.STATS, null, (b) => C.wcCtl(44, b) ?? Promise.reject(dbErr('protocol-error', 'stats')));
   }
   poll(id) {
     return this._qExec(id, OP.POLL, null,
