@@ -117,15 +117,7 @@ final class AndroidWave3ImageLoader {
             this.allowedHosts = nextHosts;
             this.allowedPaths = nextPaths;
             this.policyGen++;
-            cache.purgeIncompatiblePolicy(policyGen);
-            Iterator<Map.Entry<AlienImageLruCache.Key, List<PendingRequest>>> it = waiters.entrySet().iterator();
-            while (it.hasNext()) {
-                AlienImageLruCache.Key k = it.next().getKey();
-                if (!cache.isInFlight(k) && !cache.isWaiting(k)) {
-                    it.remove();
-                }
-            }
-            admitted = collectAdmittedWaitingLocked();
+            admitted = purgeAndCollectLocked();
         }
         startWorkers(admitted);
     }
@@ -161,36 +153,25 @@ final class AndroidWave3ImageLoader {
         return null;
     }
 
-    void cancelAndUnpin(AlienImageLruCache.Key key) {
-        if (key == null) return;
-        List<AlienImageLruCache.Key> admitted;
-        synchronized (cache) {
-            cache.cancelInFlight(key);
-            cache.removeWaiting(key);
-            waiters.remove(key);
-            cache.unpin(key);
-            admitted = collectAdmittedWaitingLocked();
-        }
-        startWorkers(admitted);
-    }
-
     void unpinOnly(AlienImageLruCache.Key key) {
-        if (key == null) return;
-        List<AlienImageLruCache.Key> admitted;
-        synchronized (cache) {
-            cache.unpin(key);
-            admitted = collectAdmittedWaitingLocked();
-        }
-        startWorkers(admitted);
+        release(key, false, true);
     }
 
     void cancelInFlightOnly(AlienImageLruCache.Key key) {
-        if (key == null) return;
+        release(key, true, false);
+    }
+
+    /** Cancel the in-flight/waiting job and/or drop one pin for `key`, then admit waiting descriptors. */
+    void release(AlienImageLruCache.Key key, boolean cancel, boolean unpin) {
+        if (key == null || (!cancel && !unpin)) return;
         List<AlienImageLruCache.Key> admitted;
         synchronized (cache) {
-            cache.cancelInFlight(key);
-            cache.removeWaiting(key);
-            waiters.remove(key);
+            if (cancel) {
+                cache.cancelInFlight(key);
+                cache.removeWaiting(key);
+                waiters.remove(key);
+            }
+            if (unpin) cache.unpin(key);
             admitted = collectAdmittedWaitingLocked();
         }
         startWorkers(admitted);
@@ -200,17 +181,21 @@ final class AndroidWave3ImageLoader {
     void purgeIncompatiblePolicyAndDrain() {
         List<AlienImageLruCache.Key> admitted;
         synchronized (cache) {
-            cache.purgeIncompatiblePolicy(policyGen);
-            Iterator<Map.Entry<AlienImageLruCache.Key, List<PendingRequest>>> it = waiters.entrySet().iterator();
-            while (it.hasNext()) {
-                AlienImageLruCache.Key k = it.next().getKey();
-                if (!cache.isInFlight(k) && !cache.isWaiting(k)) {
-                    it.remove();
-                }
-            }
-            admitted = collectAdmittedWaitingLocked();
+            admitted = purgeAndCollectLocked();
         }
         startWorkers(admitted);
+    }
+
+    private List<AlienImageLruCache.Key> purgeAndCollectLocked() {
+        cache.purgeIncompatiblePolicy(policyGen);
+        Iterator<Map.Entry<AlienImageLruCache.Key, List<PendingRequest>>> it = waiters.entrySet().iterator();
+        while (it.hasNext()) {
+            AlienImageLruCache.Key k = it.next().getKey();
+            if (!cache.isInFlight(k) && !cache.isWaiting(k)) {
+                it.remove();
+            }
+        }
+        return collectAdmittedWaitingLocked();
     }
 
     boolean pinIfResident(AlienImageLruCache.Key key) {
