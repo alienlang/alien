@@ -223,7 +223,7 @@ private def isKnownTier2LeafSym (sym : String) : Bool :=
   | "rt_f64_box" | "rt_f64_box_slow" | "rt_f64_unbox" | "rt_f64_ldexp" | "rt_f64_pow10"
   | "rt_f64_parse_exact" | "rt_f64_parse_str_diet" | "rt_f64_parse_fast_raw" | "rt_f64_to_str_raw"
   | "rt_big_shl" | "rt_big_add_abs" | "rt_big_sub_abs"
-  | "rt_st_intern_buf_ptr" | "rt_st_string_to_symbol"
+  | "rt_st_intern_buf_ptr" | "rt_st_intern_long" | "rt_st_string_to_symbol"
   | "rt_w1x_find_byte_sse"
   | "rt_w1d_str_append2_slow" | "rt_w1d_str_append2_copy_long" | "rt_w1d_fmt_inner"
   | "rt_w1d_quote_bytes" | "rt_w1d_fmt_sym" | "rt_w1d_big_to_f64" | "rt_w1d_join_rev_chunks"
@@ -250,6 +250,7 @@ private def isKnownTier2LeafSym (sym : String) : Bool :=
   | "rt_w1s_str_join_rev" | "rt_w1s_spaces" | "rt_w1s_write_all_chk" | "rt_w1s_file_str_storage"
   | "rt_w1s_mmap_or_drain" | "rt_w1s_old_map_to"
   | "rt_w1s_old_pf_step" | "rt_w1s_gc_scan_minor_fast_loop"
+  | "rt_w1s_gc_scan_minor_loop_diet" | "rt_w1s_gc_scan_major_loop_diet"
   | "rt_w1s_gc_ring_trim" | "rt_w1s_ring_trim_one" | "rt_w1s_slab_pool_op_noar"
   | "rt_w2s_rem_push_obj" | "rt_w2s_thp_advise" | "rt_w2s_alloc_old_large"
   | "rt_w2s_nursery_soft_init" | "rt_w2p_sym_sweep_table" | "rt_w2p_sym_young_clear" => true
