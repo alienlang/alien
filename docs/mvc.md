@@ -277,6 +277,23 @@ System table IDs `1..9` are reserved (`1` `_mvc_migrations`, `2` `_mvc_seq`, `3`
     (html/html-sb-finish (form/form-close (form/form-submit b4 "Publish")))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Render a CSRF-bound form with inline Changeset validation errors (safe for 200 and 422 re-renders).
+fn `render-post-form`(cs: core::changeset<post>, `title-val`: str, `body-val`: str, csrf: str) -> html::safehtml {
+  let b0 = `form/form-open`(`html/html-builder-new`(), "/posts", "POST", csrf);
+  let b1 = `form/form-text-input`(`form/form-label`(b0, "title", "Title"), "title", `title-val`);
+  let b2 = `form/form-field-errors`(b1, cs, "title");
+  let b3 = `form/form-textarea`(`form/form-label`(b2, "body", "Body"), "body", `body-val`);
+  let b4 = `form/form-field-errors`(b3, cs, "body");
+  `html/html-sb-finish`(`form/form-close`(`form/form-submit`(b4, "Publish")))
+}
+```
+
+</details>
+
 ---
 
 ## 6. Routing, Controllers & Mandatory Security Pipeline

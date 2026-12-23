@@ -190,6 +190,24 @@ Save as `builder.aln`:
     (html/safehtml-bytes (html/html-sb-finish b3))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import web.html as html;
+
+/// Stream an escaped list straight into a sealed SafeHtml without building an HtmlNode tree.
+pub fn main() -> str {
+  let b0 = `html/html-sb-end-open`(`html/html-sb-attr-id`(`html/html-sb-open`(`html/html-builder-new`(), 'ul), "users"));
+  let b1 = `html/html-sb-close`(`html/html-sb-text`(`html/html-sb-end-open`(`html/html-sb-open`(b0, 'li)), "Ada <admin>"));
+  let b2 = `html/html-sb-end-open`(`html/html-sb-attr-url`(`html/html-sb-open`(b1, 'a), 'href, "javascript:alert(1)"));
+  let b3 = `html/html-sb-int`(`html/html-sb-text`(b2, "row "), 2);
+  `html/safehtml-bytes`(`html/html-sb-finish`(b3))
+}
+```
+
+</details>
+
 ```bash
 ./build/alien --strict-types --caps none --lib-dir lib --file builder.aln --run main
 # "<ul id=\"u-users\"><li>Ada &lt;admin&gt;</li><a href=\"#blocked-url\">row 2</a></ul>"
@@ -383,6 +401,48 @@ Start from `h3-default-cfg` (loopback host, ephemeral port, fresh Ed25519 identi
            0))))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import acr_h3 as h3;
+
+import web.types as web;
+
+import web.h3_server as h3s;
+
+/// Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned in-process client.
+pub fn `xa-cli-main`() -> i64 (!io !fs-ro !actors !try) {
+  match `h3s/h3-server-start`(`h3s/h3-default-cfg`(), |req: web::webreq, env: web::reqenv| -> web::webresp { `web/resp-json`(200, "{\"proto\":\"h3\"}") }) {
+    res::err(e) => {
+      print(e);
+      1
+    },
+    res::ok(srv) => let_par { cl = `h3s/h3-client-connect`("127.0.0.1", `h3s/h3-server-port`(srv), `h3s/h3-server-pub`(srv), 5000) } {
+      if null(cl) {
+        do {
+          print("connect failed");
+          1
+        }
+      } else {
+        let_par { r = `h3s/h3-client-get`(cl, "/", 5000) } {
+          print(if null(r) { "no response" } else {
+            cat(str(`h3/h3response-status`(r)), " ", `h3/h3response-body`(r))
+          });
+          `h3s/h3-client-close`(cl);
+          `h3s/h3-server-stop`(srv);
+          0
+        }
+      }
+    },
+  }
+}
+```
+
+</details>
+
 ```bash
 ./build/alien --acr --strict-types --lib-dir lib --file h3-demo.aln --out-elf h3-demo
 ./h3-demo
@@ -485,6 +545,61 @@ Save as `batteries.aln` to try the three modules together:
           (match (sb/static-parse-byte-range "bytes=20-" 10) ((sb/RangeUnsatisfiable) "416") (_ "other"))
           (let ((p (otel/otel-render-prometheus reg))) (sub p (string-find p "http_requests_total{" 0) (string-find p "\n# HELP http_request_duration" 0))))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import web.auth as auth;
+
+import web.upload as up;
+
+import web.static_bundle as sb;
+
+import web.otel as otel;
+
+/// Exercise PKCE, rate limiting, a split multipart upload, byte ranges and Prometheus output in pure code.
+pub fn main() -> list<str> {
+  let rl = match `auth/rate-limiter-new`(`auth/make-ratelimitcfg`(2, 1, 1024)) {
+    res::ok(r) => r,
+    res::err(e) => error(e),
+  };
+  let r1 = `auth/rate-limiter-check`(rl, "ip:1", 1000, 1);
+  let r2 = `auth/rate-limiter-check`(`auth/ratelimitres-limiter`(r1), "ip:1", 1000, 1);
+  let r3 = `auth/rate-limiter-check`(`auth/ratelimitres-limiter`(r2), "ip:1", 1000, 1);
+  let body = "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XB--\r\n";
+  let st0 = match `up/multipart-stream-new`(`up/multipart-default-cfg`(), "XB") {
+    res::ok(s) => s,
+    res::err(e) => error(`up/multiparterr-msg`(e)),
+  };
+  let st1 = match `up/multipart-stream-feed`(st0, sub(body, 0, 40)) {
+    res::ok(s) => s,
+    res::err(e) => error(`up/multiparterr-msg`(e)),
+  };
+  let st2 = match `up/multipart-stream-feed`(st1, sub(body, 40, len(body))) {
+    res::ok(s) => s,
+    res::err(e) => error(`up/multiparterr-msg`(e)),
+  };
+  let parts = match `up/multipart-stream-finish`(st2) {
+    res::ok(ps) => ps,
+    res::err(e) => error(`up/multiparterr-msg`(e)),
+  };
+  let reg = `otel/otel-record-req`(`otel/otel-registry-new`(), "/api", "GET", "2xx", 1200);
+  list(str(`auth/pkce-verify-s256`("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")), str(list(`auth/ratelimitres-allowed`(r1), `auth/ratelimitres-allowed`(r2), `auth/ratelimitres-allowed`(r3))), cat(`up/multipartpart-filename`(car(parts)), "=", `up/multipartpart-data`(car(parts))), match `sb/static-parse-byte-range`("bytes=2-4", 10) {
+    sb::rangevalid(s, e) => cat(str(s), "-", str(e)),
+    _ => "other",
+  }, match `sb/static-parse-byte-range`("bytes=20-", 10) {
+    sb::rangeunsatisfiable() => "416",
+    _ => "other",
+  }, let_par { p = `otel/otel-render-prometheus`(reg) } {
+    sub(p, `string-find`(p, "http_requests_total{", 0), `string-find`(p, "\n# HELP http_request_duration", 0))
+  })
+}
+```
+
+</details>
 
 ```bash
 ./build/alien --strict-types --caps none --lib-dir lib --file batteries.aln --run main
@@ -628,6 +743,28 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
         (match (sse/sse-event-bytes "bad\nname" "x" "") ((res/Ok s) s) ((res/Err e) (cat "rejected: " e)))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import web.sse as sse;
+
+/// Frame one multi-line SSE event and show that a CR/LF in the event name is refused.
+pub fn main() -> list<str> {
+  list(match `sse/sse-event-bytes`("tick", "line 1\nline 2", "7") {
+    res::ok(s) => s,
+    res::err(e) => e,
+  }, match `sse/sse-event-bytes`("bad\nname", "x", "") {
+    res::ok(s) => s,
+    res::err(e) => cat("rejected: ", e),
+  })
+}
+```
+
+</details>
+
 ```bash
 ./build/alien --strict-types --caps none --lib-dir lib --file sse.aln --run main
 # ("event: tick\nid: 7\ndata: line 1\ndata: line 2\n\n" "rejected: sse: event must be UTF-8 without CR, LF or NUL")
@@ -670,6 +807,25 @@ Use [`web.live`](../lib/web/live.aln) to validate events and serialize revisione
     ((res/Ok json) json)
     ((res/Err e) (error e))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import web.live as live;
+
+/// Encode the change from revision 0 to revision 1.
+pub fn main() -> str {
+  match `live/live-patch-encode-json`(`live/make-livepatch`(0, 1, list(live::patchsettext("u-count", "Count: 1")))) {
+    res::ok(json) => json,
+    res::err(e) => error(e),
+  }
+}
+```
+
+</details>
 
 ```bash
 ./build/alien --strict-types --caps none --lib-dir lib --file patch.aln --run main
@@ -737,6 +893,22 @@ Save as `snapshot.aln` to see an in-process read at a previous commit. This exam
           (data/mvcc-get-at (cdr latest) "theme" (car latest)))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import web.data as data;
+
+/// Read the same key at two committed versions without encoding either value.
+pub fn main() -> list<?str> {
+  let first = `data/mvcc-put`(`data/mvcc-new`(), "theme", "light");
+  let latest = `data/mvcc-put`(cdr(first), "theme", "dark");
+  list(`data/mvcc-get-at`(cdr(latest), "theme", car(first)), `data/mvcc-get-at`(cdr(latest), "theme", car(latest)))
+}
+```
+
+</details>
+
 ```bash
 ./build/alien --acr --strict-types --lib-dir lib --file snapshot.aln --run main
 # ("light" "dark")
@@ -788,6 +960,36 @@ Three strictly opt-in production batteries provide compression, bounded caching,
        0))
     ((res/Err e) (print e) 1)))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import web.types as wt;
+
+import web.server as srv;
+
+pub fn main() -> i64 !io {
+  match `wt/early-hints-validate`(list("</app.css>; rel=preload; as=style")) {
+    res::ok(hs) => let_par { r = `wt/resp-with-early-hints`(`wt/resp-text`(200, "ok"), hs), h = `wt/make-webresp`(200, nil, nil, wt::respheadlen(1234), nil) } {
+      print(`srv/web-serialize-h1-early-hints`(r));
+      match `srv/web-serialize-h1-response`(h, t, nil) {
+        res::ok(w) => print(w),
+        res::err(e) => print(e),
+      };
+      0
+    },
+    res::err(e) => {
+      print(e);
+      1
+    },
+  }
+}
+```
+
+</details>
 
 ## Full-Stack Demo
 

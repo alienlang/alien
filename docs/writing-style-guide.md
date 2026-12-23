@@ -166,3 +166,8 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 - **Historical specs, plans & addenda (`docs/designs/<domain>/`):** Place all point-in-time design specifications (`*-design.md`), versioned amendments (`*-v2*`, `*-v3*`, `*-v4*`), wave/phase plans, addenda (`*-addendum.md`), and point-in-time plans/audits under `docs/designs/<domain>/` (`audio/`, `compiler/`, `crypto/`, `db/`, `games/`, `media/`, `ml/`, `os/`, `touch/`, `web/`), never at `docs/` root.
 - **Consistent capitalization:** Use lowercase kebab-case for all filenames under `docs/` and `docs/designs/<domain>/`. The sole uppercase exceptions are `docs/README.md`, `docs/CHANGELOG.md`, and subfolder index `README.md` files (`docs/designs/README.md`, `docs/agents/README.md`, `docs/rendered/README.md`); generated examples under `docs/rendered/*/examples/` preserve source filenames. Use Title Case for `#` and `##` headings and never use Unicode em/en dashes or Markdown pipe tables.
 - **One data point per sub-bullet:** Split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (for example, list C `-O2`, Rust `-O`, and Go speedup ranges on separate sub-bullets rather than jamming them onto one comma-separated line).
+
+## Code Examples: Default Alien-H (`.al`) Fold-Out Toggles
+
+- Canonical `.aln` S-expression examples stay primary in `README.md` and canonical `docs/*.md` guides.
+- By default, place a collapsible `<details><summary>View in Alien-H (<code>.al</code>)</summary>` block directly beneath every real `.aln` code block, generated and round-trip verified via `build/alien-surface from-aln --verify` (skipping non-code S-expression data or macro-DSL fragments that fall back to `sexp("...")`).

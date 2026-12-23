@@ -81,6 +81,15 @@ Given
   (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `sum-list`(xs, acc) { if null(xs) { acc } else { `sum-list`(cdr(xs), acc + car(xs)) } }
+```
+
+</details>
+
 `build/alien --emit-air --file sum.aln` prints the verified AIR-H (excerpt; the module also carries the embedded stdlib):
 
 ```lisp
