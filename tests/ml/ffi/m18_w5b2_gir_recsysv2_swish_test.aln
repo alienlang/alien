@@ -14,14 +14,11 @@
 (import sh :as sh)
 (import str :as s)
 (import ptx_emit_cabi :as cg)
+(import ml_ffi_test_helpers :only (has? ptxas-has-arch? ptxas-info-body))
 
 ;; Fails closed with a diagnostic message when ok is false.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w5b2_gir_recsysv2_swish_test: " label))))
-
-;; Returns true iff needle appears inside hay.
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Counts newlines in s in O(N).
 (def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -321,25 +318,6 @@
       ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t nil))))
 
-;; True iff every byte in s[i..end) is ASCII space or tab.
-(def- ws-span-p ((s str) (i i64) (end i64)) -> bool
-  (if (fx>= i end)
-    t
-    (let ((c (byte s i)))
-      (and (or (fx= c 32) (fx= c 9)) (ws-span-p s (fx+ i 1) end)))))
-
-;; Extracts the trimmed message body from a "<prog> info   : <body>" ptxas line (supporting ptxas/ptxas129/ptxas13).
-(def- ptxas-info-body ((tl str)) -> (? str)
-  (let ((ii (string-find tl " info" 0)))
-    (if (fx<= ii 0)
-      nil
-      (let* ((prog (sub tl 0 ii))
-             (ci (string-find tl ":" (fx+ ii 5))))
-        (if (and (fx< (string-find prog " " 0) 0) (fx< (string-find prog "\t" 0) 0)
-                 (fx> ci 0) (ws-span-p tl (fx+ ii 5) ci))
-          (s/trim (sub tl (fx+ ci 1) (len tl)))
-          nil)))))
-
 ;; Single-pass O(N) per-entry ptxas -v state-machine scanner returning #(distinct-entries bound-zero-entries bad warn).
 ;; Binds each exact "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" record to its preceding entry.
 (def- scan-ptxas-log ((log str) (pos i64) (n i64) (cur str) (got-p bool) (got-z bool)
@@ -375,24 +353,6 @@
 (def- ptxas-log-clean? ((log str) (n-exp i64)) -> bool
   (let ((st (scan-ptxas-log log 0 (len log) "" nil nil (map) 0 0 0 0)))
     (and (fx= (at st 0) n-exp) (fx= (at st 1) n-exp) (fx= (at st 2) 0) (fx= (at st 3) 0))))
-
-;; Probes ptxas support for arch using a minimal independent probe PTX; fails loudly on signal/crash exits.
-(def- ptxas-has-arch? ((ptxas str) (dir str) (arch str)) -> bool (!io !fs !exec !try)
-  (let* ((probe-p (sh/path-join dir "probe_arch.ptx"))
-         (cub (sh/path-join dir (cat "probe_" arch ".cubin"))))
-    (write-file probe-p ".version 7.0\n.target sm_80\n.address_size 64\n")
-    (let* ((r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) probe-p "-o" cub) ""))
-           (rc (at r 0))
-           (msg (cat (at r 1) "\n" (at r 2))))
-      (cond
-        ((fx= rc 0) t)
-        ((or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192)))
-         (error (cat "ptxas probe crashed on " arch " (rc=" (str rc) "): " msg)))
-        ((or (has? msg "is not defined for option 'gpu-name'")
-             (has? msg "Unsupported .target")
-             (has? msg "not defined for option"))
-         nil)
-        (t (error (cat "ptxas probe failed unexpectedly on " arch " (rc=" (str rc) "): " msg)))))))
 
 ;; Assembles one PTX file on arch and checks strict per-entry bound 0-stack/0-spill records and 0 warnings.
 (def- verify-ptxas-one! ((ptxas str) (dir str) (label str) (ptx-p str) (arch str) (n-exp i64)) -> bool (!io !exec !try)

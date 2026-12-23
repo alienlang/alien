@@ -18,69 +18,8 @@
 (import ml.runtime :as rt)
 (import ml.llama3_serve :as l3)
 (import ml.qwen3_vl_serve :as vlm)
-
-;; Unwraps an (ok . v) result or raises with label.
-(def must (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Asserts ok is truthy and prints a PASS marker.
-(def check! (name ok) !io
-  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
-
-;; Joins tokens with spaces.
-(def jn (xs)
-  (string-join (jn-go xs nil) " "))
-
-;; Converts list elements to strings.
-(def jn-go (xs acc)
-  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
-
-;; True when string list xs contains x.
-(def has-str (xs x)
-  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
-
-;; Returns the argument following flag in xs, or nil.
-(def flag-val (xs flag)
-  (cond ((or (null xs) (null (cdr xs))) nil)
-        ((equal (car xs) flag) (car (cdr xs)))
-        (t (flag-val (cdr xs) flag))))
-
-;; Reads an integer INFO field from the daemon.
-(def info-int (sess key) (!io !net !try)
-  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
-    (if (null v) -1 (s/parse-int-strict v))))
-
-;; Absolute value of f64.
-(def f64abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Populates a mutable i32-vec from a list.
-(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
-;; Uploads an i32 list to GPU.
-(def upload-i32! (sess xs) (!io !fs !net !try)
-  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-    (must "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
-
-;; Populates a mutable f32-vec from a list.
-(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
-  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
-
-;; Uploads a list of f64s as bf16.
-(def upload-bf16! (sess xs) (!io !fs !net !try)
-  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
-    (must "upload bf16" (rt/rt-upload-bf16 sess (fill-f32 xs v 0)))))
-
-;; Maximum abs diff between two f32-vecs over [0, n).
-(def max-abs-diff (a b i n best)
-  (if (fx>= i n)
-    best
-    (let* ((d (f64abs (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
-           (nb (if (f64> d best) d best)))
-      (max-abs-diff a b (fx+ i 1) n nb))))
+(import ml_llm_test_helpers :only (check! f64abs flag-val has-str jn max-abs-diff must))
+(import ml_llm_runtime_helpers :only (info-int upload-bf16! upload-i32!))
 
 ;; Checks all n elements of an f32-vec are finite.
 (def all-finite (v i n)

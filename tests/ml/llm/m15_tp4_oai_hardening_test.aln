@@ -15,14 +15,11 @@
 (import ml.tp4_70b_grpo :as gr)
 (import ml.tp4_70b_grpo_model :as gm)
 (import ml.tp4_70b_grpo_rollout :as gro)
+(import ml_llm_test_helpers :only (abs-f64 iota))
 
 ;; Asserts ok is truthy or aborts with label.
 (def- check! ((lbl str) (ok bool)) -> bool
   (if ok t (error (cat "m15_tp4_oai_hardening_test FAILED: " lbl))))
-
-;; Builds deterministic integer list [start .. start + n - 1].
-(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
 
 ;; Returns t iff fn raises an error caught by xa-try.
 (def- assert-throws! ((lbl str) (r any)) -> bool
@@ -149,9 +146,6 @@
 ;; Fills an affine !f32-vec from an f64 list.
 (def- fill-f32v ((xs (list f64)) (v !f32-vec) (i i64)) -> f32-vec
   (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32v (cdr xs) v1 (fx+ i 1)))))
-
-;; Absolute value of f64.
-(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Verifies GRPO/DPO advantage overflow/NaN safety, negative-target masking, pack-batch, and LoRA/rollout guards.
 (def- test-grpo-hardening () -> bool (!io !fs-ro !net !try)

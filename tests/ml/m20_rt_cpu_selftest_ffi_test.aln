@@ -22,6 +22,7 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_root_test_helpers :only (resolve-eff-cf x86-64-host?))
 
 ;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
 (def- shim-head-src () -> str
@@ -731,11 +732,6 @@
 (def- valgrind-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_tls.supp"))
 (def- tsan-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_threads.tsan.supp"))
 
-;; Returns true on x86_64 Linux hosts (for Valgrind -mno-avx512f and native AVX-512 default flags).
-(def- x86-64-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
-
 ;; Returns true when the host path contains ASCII whitespace (RPC checkpoint paths must be whitespace-free).
 (def- has-ws? ((sv str)) -> bool
   (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
@@ -747,14 +743,6 @@
       (if want-vg 900 300)
       (let ((v (s/parse-int-strict raw)))
         (if (and (not (null v)) (fx> v 0)) v -1)))))
-
-;; Resolves effective C flags: Valgrind on x86_64 disables AVX-512; the default is -O3 (plus -march=native on x86_64).
-(def- resolve-eff-cf ((cf (list str)) (want-vg bool) (is-x64 bool)) -> (list str)
-  (cond
-    ((and want-vg is-x64) (append (if (null cf) (list "-O2") cf) (list "-mno-avx512f")))
-    ((not (null cf)) cf)
-    (is-x64 (list "-O3" "-march=native"))
-    (t (list "-O3"))))
 
 ;; Allocates a private whitespace-free fixture directory (checkpoint files land here); falls back to mktemp under /tmp.
 (def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)

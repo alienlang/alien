@@ -17,6 +17,7 @@
 (import ml.simt_sim :as sim)
 (import ml.cpu_emit :as ce)
 (import ml.air_ptx :as ap)
+(import ml_core_test_helpers :only (assert-eq assert-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -28,21 +29,9 @@
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
 
-;; Raises a descriptive error unless expected and actual are structurally equal.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
 ;; Asserts an f64 result has exactly the binary32 bit pattern of expected (sign of zero included).
 (def- assert-f32-bits ((name str) (expected f64) (actual f64)) -> bool
   (assert-eq name (bc/f32-to-bits expected) (bc/f32-to-bits actual)))
-
-;; Returns the payload of an (ok . v) result, raising a descriptive error otherwise.
-(def- assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Parses and statically verifies a quoted Alien-S-GPU kernel AST.
 (def- parse-and-verify ((name str) (ast any)) -> any

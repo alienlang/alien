@@ -20,16 +20,11 @@
 (import ml.graph :as gr)
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
+(import ml_core_test_helpers :only (assert-err assert-true f64-abs-diff to-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and numerical helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
@@ -42,22 +37,6 @@
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; Asserts that result pair res is (err . msg) or #(err ...).
-(def assert-err (name res)
-  (if (or (and (pairp res) (eq (car res) 'err))
-          (and (vecp res) (fx>= (len res) 1) (eq (at res 0) 'err)))
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
-;; Converts an Alien number to f64.
-(def to-f64 (v)
-  (if (f64p v) v (f64 v)))
-
-;; Returns |a - b| for f64 values.
-(def f64-abs-diff (a b)
-  (let ((d (f64- a b)))
-    (if (f64< d 0.0) (f64- 0.0 d) d)))
 
 ;; Checks elementwise allclose between two flat numeric lists within absolute tolerance tol.
 (def allclose-loop (name xs ys tol idx)

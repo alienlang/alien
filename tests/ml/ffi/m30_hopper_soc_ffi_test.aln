@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (keep-non-flags))
 
 ;; Thin fake-CUDA callback shim bridging rt_cuda_hopper_soc.c + rt_cuda_sm90a_wgmma.h to Alien.
 (def- hsoc-abi-shim-src () -> str
@@ -178,12 +179,6 @@
           (let* ((run (sh/exec-cmd (list test-bin) ""))
                  (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
             (and (fx= (at run 0) 0) io-ok)))))))
-
-;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
-(def- keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc)
-    (let ((x (car xs)))
-      (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
 
 ;; Entrypoint: runs the Hopper SoC white-box & dispatch test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

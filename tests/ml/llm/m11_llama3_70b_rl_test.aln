@@ -34,6 +34,7 @@
 (import ml.llama3_rl_posttrain :as rl)
 (import ml.llama3_70b_qlora :as ql70)
 (import ml.llama3_70b_rl :as rl70)
+(import ml_llm_test_helpers :only (all-zero gpu-count has-flag i64-csv spawn-ranks! vec-l2-go))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
@@ -50,19 +51,10 @@
     ((equal (car args) flag) (cadr args))
     (t (arg-or (cdr args) flag fallback))))
 
-;; True when flag appears anywhere in args.
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
-
 ;; Parses an integer CLI option with fallback.
 (def- arg-int ((args (list str)) (flag str) (fallback i64)) -> i64
   (let ((v (s/parse-int-strict (arg-or args flag (str fallback)))))
     (if (null v) fallback v)))
-
-;; Number of visible NVIDIA GPUs via nvidia-smi -L, or 0 when unavailable.
-(def- gpu-count () -> i64 (!io !fs !exec !try)
-  (let ((r (sys-exec (list "/usr/bin/nvidia-smi" "-L") "")))
-    (if (fx= (car r) 0) (length (s/split-lines (s/trim (cadr r)))) 0)))
 
 ;; Synthetic 2-layer Llama-3 config divisible by TP=4 and W4 group=128.
 (def- synth-cfg () -> l3/L3Config
@@ -127,10 +119,6 @@
 ;; Tail-recursive f64 line parser.
 (def- parse-f64-lines ((ls (list str)) (acc (list f64))) -> (list f64)
   (if (null ls) (reverse acc) (parse-f64-lines (cdr ls) (cons (f64 (s/trim (car ls))) acc))))
-
-;; Formats an i64 list as comma-separated text.
-(def- i64-csv ((xs (list i64)) (acc (list str))) -> str
-  (if (null xs) (string-join (reverse acc) ",") (i64-csv (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Formats a list of i64 lists as semicolon-separated CSV rows.
 (def- comps-str ((xss (list (list i64))) (acc (list str))) -> str
@@ -250,13 +238,6 @@
                (must "cp db" (cg/cg-copy-into! sess (ql70/qlora70proj-db p) (ql70/qlora70proj-b p))))
         nil)
       (copy-grads-70b-projs! sess (cdr ps)))))
-
-;; Accumulates squared error and reference squared norm over f32 vectors a and b.
-(def- vec-l2-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (de f64) (rn f64)) -> (pair f64 f64)
-  (if (fx>= i n)
-    (cons de rn)
-    (let* ((va (f64 (at a i))) (vb (f64 (at b i))) (d (f64- va vb)))
-      (vec-l2-go a b (fx+ i 1) n (f64+ de (f64* d d)) (f64+ rn (f64* va va))))))
 
 ;; Compares all tensors between two PEFT safetensors files; returns (global-rel-l2 . max-tensor-rel-l2).
 (def- compare-peft-files! ((sess rt/RtSession) (ref-path str) (cand-path str))
@@ -565,22 +546,9 @@
 ;; Coordinator Spawning & Verification
 ;; ---------------------------------------------------------------------------
 
-;; Spawns worker ranks [r, world) using extra-args.
-(def- spawn-ranks! ((self str) (r i64) (world i64) (extra (list str)) (acc (list any)))
-  -> (list any) (!io !exec !try)
-  (if (fx>= r world)
-    (reverse acc)
-    (spawn-ranks! self (fx+ r 1) world extra
-                  (cons (proc-spawn (append (list self "--call" "main" "--")
-                                            (append extra (list "--rank" (str r))))) acc))))
-
 ;; Waits for all spawned processes and returns their exit codes.
 (def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
   (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
-
-;; True when every exit code is 0.
-(def- all-zero ((xs (list i64))) -> bool
-  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
 
 ;; Verifies bit-exact DP replica consensus, TP replicated-param identity, TP rollout consensus, and 0 leaks.
 (def- check-rank-invariants! ((dir str) (tag str) (tp i64) (dp i64) (r i64) (world i64)

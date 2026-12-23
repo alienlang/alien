@@ -1,0 +1,30 @@
+;;; ML recsys tests: numeric reference helpers.
+
+(module ml_recsys_numeric_helpers
+  (export
+    assert-allclose bit-eq-lp)
+
+  (import ml.bin_codec :as bc)
+  (import ml.num :as num)
+  (import ml_recsys_test_helpers :only (f64-abs))
+
+  ;; Asserts two flat f64 lists are elementwise within tol.
+  (def assert-allclose (name xs ys tol)
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys))
+       (error (cat "ASSERTION FAILED (length mismatch): " name)))
+      (t
+       (let ((diff (f64-abs (f64- (car xs) (car ys)))))
+         (if (num/f64-le diff tol)
+           (assert-allclose name (cdr xs) (cdr ys) tol)
+           (error (cat "ASSERTION FAILED (allclose): " name " exp=" (str (car xs))
+                       " act=" (str (car ys)) " diff=" (str diff) " tol=" (str tol))))))))
+
+  ;; Check bit-exact f32-vec equality across all elements.
+  (def bit-eq-lp ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
+       (bit-eq-lp a b (fx+ i 1) n))
+      (t nil))))

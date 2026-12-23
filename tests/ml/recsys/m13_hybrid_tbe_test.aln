@@ -29,12 +29,7 @@
 (import ml.gpu_fe :as gpu)
 (import ml.hybrid_tbe :as ht)
 (import ml.hybrid_tbe_rt :as hrt)
-
-;; Asserts res is (ok . val) and returns val, raising an error otherwise.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED in " name ": " (format-sexp res)))))
+(import ml_recsys_test_helpers :only (assert-eq assert-ok cli-has-flag f64-abs parse-daemon-pid read-proc-rss-kb!))
 
 ;; Asserts res is (err . msg), returning the message.
 (def assert-err (name res)
@@ -53,30 +48,12 @@
 (def assert-true (name cond-val)
   (if cond-val t (error (cat "ASSERTION FAILED: " name))))
 
-;; Asserts two values are structurally equal.
-(def assert-eq (name expected actual)
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED: " name " expected=" (format-sexp expected)
-                " actual=" (format-sexp actual)))))
-
-;; Returns the absolute value of f64 x.
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Returns CLI flag value after flag name, or default.
 (def cli-flag-or (argv flag defval)
   (cond
     ((null argv) defval)
     ((and (equal (car argv) flag) (not (null (cdr argv)))) (car (cdr argv)))
     (t (cli-flag-or (cdr argv) flag defval))))
-
-;; Returns t iff argv contains flag.
-(def cli-has-flag (argv flag)
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (cli-has-flag (cdr argv) flag))))
 
 ;; Prints a work log line for gate progress.
 (def work-log (msg) (!io)
@@ -606,34 +583,6 @@
   (if (fx<= n 0)
     (reverse acc)
     (window-ids (fx+ base 1) (fx- n 1) (cons base acc))))
-
-;; Extracts the daemon PID from rtsession-dir (".../alien-ml-<uid>-<pid>-<nonce>").
-(def parse-daemon-pid (session-dir)
-  (let* ((base (sh/basename session-dir))
-         (parts (s/split-char base "-")))
-    (if (fx>= (length parts) 5)
-      (s/parse-int-strict (nth 3 parts))
-      nil)))
-
-;; Finds the VmRSS value in /proc/<pid>/status lines, in KiB, or -1.
-(def find-vmrss-kb-loop (lines)
-  (if (null lines)
-    -1
-    (let ((ln (car lines)))
-      (if (s/starts-with ln "VmRSS:")
-        (let ((toks (s/split-ws ln)))
-          (if (fx>= (length toks) 2)
-            (let ((v (s/parse-int-strict (nth 1 toks))))
-              (if (null v) -1 v))
-            -1))
-        (find-vmrss-kb-loop (cdr lines))))))
-
-;; Reads VmRSS in KiB for the given daemon PID, or -1 when unreadable.
-(def read-proc-rss-kb! (pid) (!fs-ro)
-  (let ((path (cat "/proc/" (str pid) "/status")))
-    (if (not (sh/file-p path))
-      -1
-      (find-vmrss-kb-loop (s/split-lines (read-file path))))))
 
 ;; Runs the sparse 1 GiB RO mmap, RSS, truncation SIGBUS, and stale tests.
 (def test-sparse-ro! (sess tmpdir backend) (!io !fs !fs-ro !net !exec !try)

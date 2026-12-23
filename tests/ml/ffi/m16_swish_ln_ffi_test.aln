@@ -10,15 +10,11 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.runtime_build :as rt-build)
+(import ml_ffi_test_helpers :only (count-occ))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m16_swish_ln_ffi_test: " label))))
-
-;; Counts non-overlapping occurrences of needle in hay at or after index i.
-(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Extracts the trimmed token between start and first occurrence of sep (or "" if missing).
 (def- tok-until ((s str) (start i64) (sep str)) -> str

@@ -12,11 +12,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Finds a repo-local tool binary under build/ or on PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
 
 ;; Runs argv and fails closed with diagnostics on non-zero exit.
 (def- run-ok! ((label str) (argv (list str))) -> str !exec

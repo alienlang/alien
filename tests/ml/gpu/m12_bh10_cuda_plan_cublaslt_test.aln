@@ -21,14 +21,11 @@
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
+(import ml_gpu_test_helpers :only (arg-after expect-ok fill-f32! fill-i64! info-field))
 
 ;; Raises a tagged error when ok is false so a failing gate names itself.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "BH10: " label))))
-
-;; Unwraps (ok . v); raises with the original (err . msg) on failure.
-(def- expect-ok ((label str) (r (pair sym any))) -> any !io
-  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
 
 ;; Resolves a C compiler from PATH, defaulting to plain cc.
 (def- cc-bin () -> str (!exec !fs-ro)
@@ -75,24 +72,10 @@
   (let (((iv !i64-vec) (i64-vec-make (length xs) 0)))
     (expect-ok "upload i64" (rt/rt-upload-i64 sess (fill-i64! iv 0 xs)))))
 
-;; Writes xs into the unique i64-vec in place starting at index i.
-(def- fill-i64! ((iv !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs)
-    iv
-    (let (((iv1 !i64-vec) (put iv i (car xs))))
-      (fill-i64! iv1 (fx+ i 1) (cdr xs)))))
-
 ;; Uploads xs as an f32 CUDA buffer and returns its handle.
 (def- upload-f32 ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
   (let (((fv !f32-vec) (f32-vec-make (length xs) 0.0)))
     (expect-ok "upload f32" (rt/rt-upload-f32 sess (fill-f32! fv 0 xs)))))
-
-;; Writes xs into the unique f32-vec in place starting at index i.
-(def- fill-f32! ((fv !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
-  (if (null xs)
-    fv
-    (let (((fv1 !f32-vec) (put fv i (car xs))))
-      (fill-f32! fv1 (fx+ i 1) (cdr xs)))))
 
 ;; Parses the output handle from an "OK <id> <handle>" raw response, failing on anything else.
 (def- ok-handle ((label str) (resp str)) -> i64 !io
@@ -101,18 +84,6 @@
                      (and (fx>= (length parts) 3) (equal (nth 0 parts) "OK"))))
          (h (s/parse-int-strict (nth 2 parts))))
     (if (null h) (error (cat "BH10: " label " bad handle in: " resp)) h)))
-
-;; Returns the integer value of key=N in an INFO payload, or -1 when absent.
-(def- info-field ((payload str) (key str)) -> i64
-  (let* ((kw (cat key "="))
-         (i (string-find payload kw 0)))
-    (if (fx< i 0)
-      -1
-      (let* ((start (fx+ i (len kw)))
-             (j (string-find payload " " start))
-             (end (if (fx< j 0) (len payload) j))
-             (v (s/parse-int-strict (sub payload start end))))
-        (if (null v) -1 v)))))
 
 ;; Runs UNIQUE_CONSECUTIVE on [10 20 20 30 30 30 7] and checks the exact unique values.
 (def- unique-exact! ((sess rt/RtSession) (label str)) -> bool (!io !fs !fs-ro !net !try)
@@ -294,13 +265,6 @@
          (_x2 (expect-ok "stop no-D2D" (rt/rt-stop s2)))
          (_lt (lt-bufs-unit! dir)))
     t))
-
-;; Returns the value following flag in argv, or "" when absent.
-(def- arg-after ((argv (list str)) (flag str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) "")
-    ((equal (car argv) flag) (car (cdr argv)))
-    (t (arg-after (cdr argv) flag))))
 
 ;; Uses `--rt <bin>` when given, then a prebuilt daemon in ALIEN_ML_RT_BIN (run_ml_tests passes its shared build),
 ;; else a daemon built from this tree's ext/ml sources.

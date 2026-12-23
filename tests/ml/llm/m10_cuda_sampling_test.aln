@@ -15,30 +15,11 @@
 (import ml.cuda_sampling :as cs)
 (import ml.math_pure :as mp)
 (import ml.num :as num)
-
-;; Unwraps an (ok . v) result or raises a labelled failure.
-(def must (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Raises unless the condition holds; prints a PASS line otherwise.
-(def check! (name ok) !io
-  (if ok
-    (print (cat "[PASS] " name))
-    (error (cat "FAILED [" name "]"))))
-
-;; Writes the f64 list xs into the mutable f32-vec v starting at index i.
-(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
-  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+(import ml_llm_test_helpers :only (check! fill-f32 fill-i32 must range))
 
 ;; Converts an f64 list to an f32-vec.
 (def f32v ((xs (list f64))) -> f32-vec
   (let (((v !f32-vec) (f32-vec-make (length xs) 0.0))) (fill-f32 xs v 0)))
-
-;; Writes the i64 list xs into the mutable i32-vec v starting at index i.
-(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
 
 ;; Converts an i64 list to an i32-vec.
 (def i32v ((xs (list i64))) -> i32-vec
@@ -60,14 +41,6 @@
   (cond ((fx<= n 0) nil)
         ((fx= (i32-vec-ref ids off) tok) t)
         (t (in-ids ids (fx+ off 1) (fx- n 1) tok))))
-
-;; Integers lo..hi-1 as a list.
-(def range (lo hi)
-  (range-acc lo (fx- hi 1) nil))
-
-;; Accumulates i..lo downward into acc (tail recursive helper of range).
-(def range-acc (lo i acc)
-  (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
 
 ;; Applies f to every element of xs (list map; `map` builds hash maps in Alien).
 (def lmap (f xs)

@@ -24,22 +24,12 @@
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_test_helpers :only (check legacy san-flags strict-flags tool))
+(import ml_recsys_runtime_helpers :only (rpc!))
 
 ;; Prints one line to stdout.
 (def- say ((msg str)) -> any !io
   (print (cat msg "\n")))
-
-;; Raises with the failing invariant message.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error (cat "ASSERT FAILED: " msg))))
-
-;; Unwraps (ok . v) or raises with the error payload.
-(def- legacy ((x (pair sym any))) -> any
-  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
-
-;; Sends one V1 RPC command and returns its payload string.
-(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
-  (str (legacy (rt/rt-rpc sess cmd))))
 
 ;; Parses a strict integer payload or raises.
 (def- parse-i64! ((v str)) -> i64
@@ -115,14 +105,6 @@
         (say "  [ok] gate 2: CPU_WPACK q4_g32 scale-slot ABA (stale baked-in scales)")
         t))))
 
-;; Strict flags shared by every driver build.
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))
-
-;; Flags of the sanitizer build, also used to probe for a capable compiler.
-(def- san-flags () -> (list str)
-  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
-
 ;; One driver build: its label, compiler (empty when skipped), flags and output binary.
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
@@ -173,10 +155,6 @@
 ;; Runs every build in order and returns the number that failed.
 (def- run-builds ((bs (list Build)) (bad i64)) -> i64 (!io !fs-ro !exec)
   (if (null bs) bad (run-builds (cdr bs) (fx+ bad (run-build (car bs))))))
-
-;; Returns the path of a program on PATH, or "" when it is absent.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (let ((p (sh/which name))) (if (stringp p) (str p) "")))
 
 ;; Gate 1: builds and runs the Pure-Alien in-process driver (FFI write invalidation, scale ABA, DLPack alignment).
 (def- test-gate1-driver () -> bool (!io !fs !fs-ro !exec !actors !try)

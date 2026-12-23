@@ -11,6 +11,7 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_root_test_helpers :only (x86-64-host?))
 
 ;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins struct ABIs, and exposes timing/OOM hooks.
 (def- shim-head-src () -> str
@@ -587,11 +588,6 @@
     (list (shim-head-src) (shim-crc-bf16-gemv-src) (shim-hsoc-src)
           (shim-dlp-src) (shim-cuda-spy-src) (shim-cgp-core-src) (shim-cgp-vtables-src))
     "\n"))
-
-;; Returns true on x86_64 Linux hosts (for Valgrind -mno-avx512f and native AVX-512 default flags).
-(def- x86-64-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
 
 ;; Resolves optional W32B_TIMEOUT_SEC (positive integer); defaults to 180s (normal) or 360s (Valgrind).
 (def- resolve-timeout-sec ((want-vg bool)) -> i64 !exec

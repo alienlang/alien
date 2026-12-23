@@ -36,6 +36,7 @@
 (import ml.ptx_interp :as pti)
 (import ml.simt_sim :as sim)
 (import ml.plan_swish_ln :as sln)
+(import ml_gpu_test_helpers :only (det-f32))
 
 ;; ---------------------------------------------------------------------------
 ;; Common helpers
@@ -73,17 +74,6 @@
 ;; Rounds f64 to RNE bfloat16 value (as f64).
 (def- rbf16 ((x f64)) -> f64
   (bc/bits-to-bf16 (bc/bf16-to-bits (r32 x))))
-
-;; Builds a deterministic f32-vec of length n in [-sc, +sc].
-(def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
-           (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0)))
-      (det-f32-lp (fx+ i 1) n nx sc (f32-vec-set v i (f64* u sc))))))
-
-;; Creates a deterministic f32-vec.
-(def- det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
-  (det-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
 
 ;; Converts an f32-vec to a list of f64.
 (def- f32-to-list-lp ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)

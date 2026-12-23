@@ -1,0 +1,255 @@
+;;; ML recsys tests: shared harness helpers.
+
+(module ml_recsys_test_helpers
+  (export
+    abs-f64 arg-after assert-eq assert-err-contains assert-ok assert-true check check-builds
+    cli-flag-or cli-get cli-has-flag count-sub cuda-masked-p det-f32-lp f64-abs fabs field
+    fill-det-loop find-ptxas gen-f32 job launcher! lcg legacy list-drop max-abs-diff ok param-refs
+    parse-daemon-pid read-proc-rss-kb! rel-l2-lp relay relay-lines s-int same san-flags
+    strict-flags tool unwrap zip-map)
+
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Absolute value of an f64.
+  (def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Value after flag in argv, or "".
+  (def arg-after ((argv (list str)) (flag str)) -> str
+    (cond
+      ((or (null argv) (null (cdr argv))) "")
+      ((equal (car argv) flag) (car (cdr argv)))
+      (t (arg-after (cdr argv) flag))))
+
+  ;; Asserts two values are equal, raising a descriptive error otherwise.
+  (def assert-eq (name expected actual)
+    (if (equal expected actual)
+      t
+      (error (cat "ASSERTION FAILED: " name " expected=" (format-sexp expected) " actual=" (format-sexp actual)))))
+
+  ;; Asserts that res is (err . msg) and optionally checks that msg contains needle.
+  (def assert-err-contains (name res needle)
+    (if (and (pairp res) (eq (car res) 'err) (s/contains (str (cdr res)) needle))
+      t
+      (error (cat "EXPECTED ERR (" needle ") in " name ", got: " (format-sexp res)))))
+
+  ;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
+  (def assert-ok (name res)
+    (if (and (pairp res) (eq (car res) 'ok))
+      (cdr res)
+      (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+  ;; Asserts ok is true, raising ASSERT_FAIL with msg otherwise.
+  (def assert-true ((msg str) (ok bool)) -> bool
+    (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+  ;; Raises with the failing invariant message.
+  (def check ((good bool) (msg str)) -> bool
+    (if good t (error (cat "ASSERT FAILED: " msg))))
+
+  ;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
+  (def check-builds ((results (list any)) (bad i64)) -> i64 !io
+    (if (null results)
+      bad
+      (let* ((r (car results))
+             (good (fx= (at r 1) 0)))
+        (print (cat (if good "[PASS] build " "[FAIL] build ") (at r 0)))
+        (if good nil (relay "  " (at r 3)))
+        (check-builds (cdr results) (if good bad (fx+ bad 1))))))
+
+  ;; Parses a named CLI flag (--key value) from argv, returning default-val if absent.
+  (def cli-flag-or (argv key default-val)
+    (cond
+      ((or (null argv) (null (cdr argv))) default-val)
+      ((equal (car argv) key) (car (cdr argv)))
+      (t (cli-flag-or (cdr argv) key default-val))))
+
+  ;; Extracts flag value from CLI args or returns dflt.
+  (def cli-get ((args (list str)) (flag str) (dflt str)) -> str
+    (cond ((or (null args) (null (cdr args))) dflt)
+          ((equal (car args) flag) (car (cdr args)))
+          (t (cli-get (cdr args) flag dflt))))
+
+  ;; Returns t iff argv contains flag.
+  (def cli-has-flag (argv flag)
+    (cond
+      ((null argv) nil)
+      ((equal (car argv) flag) t)
+      (t (cli-has-flag (cdr argv) flag))))
+
+  ;; Counts non-overlapping occurrences of needle in hay.
+  (def count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; True when CUDA_VISIBLE_DEVICES is explicitly set to empty string.
+  (def cuda-masked-p () -> bool (!fs-ro !exec !try)
+    (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+      (and (stringp cvd) (equal cvd ""))))
+
+  ;; Deterministic synthetic f32 tensor scaled to [-amp, +amp].
+  (def det-f32-lp ((i i64) (n i64) (st i64) (amp f64) (a !f32-vec)) -> f32-vec
+    (if (fx>= i n) a
+      (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (u (f64- (f64* (f64/ (f64 st1) 1073741823.5) amp) amp)))
+        (det-f32-lp (fx+ i 1) n st1 amp (f32-vec-set a i u)))))
+
+  ;; Returns the absolute value of f64 x.
+  (def f64-abs (x)
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Absolute value of an f64.
+  (def fabs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Reads integer key=value from a PLAN_INFO or INFO payload, or -1.
+  (def field ((payload str) (key str)) -> i64
+    (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
+      (if (fx< i 0) -1
+        (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
+               (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
+          (if (null v) -1 v)))))
+
+  ;; Deterministic test data & independent FP64 oracle
+  (def fill-det-loop ((out !f64-vec) (i i64) (n i64) (salt i64) (scale f64)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((h (fxmod (fx+ (fx* (fx+ i 1) 2654435761) (fx* salt 1013904223)) 1000003))
+             (v (f64* scale (f64- (f64/ (f64 h) 500001.5) 1.0))))
+        (fill-det-loop (f64-vec-set out i v) (fx+ i 1) n salt scale))))
+
+  ;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+  (def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+    (if (fx>= i n) v
+      (let* ((nx (lcg seed))
+             (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+             ((v1 !f32-vec) (put v i (f64* scale u))))
+        (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+  ;; Locates ptxas on PATH or standard CUDA install directories.
+  (def find-ptxas () -> str (!fs !exec !try)
+    (let ((p0 (sh/which "ptxas")))
+      (cond
+        ((and (not (null p0)) (fx> (len p0) 0)) p0)
+        ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+        ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+        (t ""))))
+
+  ;; Finds the VmRSS line in /proc/<pid>/status lines and returns KiB as i64, or -1.
+  (def- find-vmrss-kb-loop (lines)
+    (if (null lines)
+      -1
+      (let ((ln (car lines)))
+        (if (s/starts-with ln "VmRSS:")
+          (let ((toks (s/split-ws ln)))
+            (if (fx>= (length toks) 2)
+              (let ((v (s/parse-int-strict (nth 1 toks))))
+                (if (null v) -1 v))
+              -1))
+          (find-vmrss-kb-loop (cdr lines))))))
+
+  ;; Generates n deterministic f32 values in (-scale, scale).
+  (def gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+    (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
+
+  ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+  (def job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str) (w2f (list str))) -> any
+    (vec id (append (cons cc opt)
+                    (append (strict-flags)
+                            (append (list shim aln-o) (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))))
+         nil nil 1800))
+
+  ;; Writes a launcher script that exports env-prefix before exec'ing rt-bin.
+  (def launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((p (sh/path-join dir name))
+           (_w (write-file p (cat "#!/bin/sh\n" env-prefix " exec " rt-bin " \"$@\"\n")))
+           (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
+      p))
+
+  ;; LCG step for deterministic data.
+  (def lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Unwraps the legacy (ok . v) runtime convention or raises with its error.
+  (def legacy ((x (pair sym any))) -> any
+    (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+  ;; Drops the first n elements of xs.
+  (def list-drop (n xs)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (list-drop (fx- n 1) (cdr xs))))
+
+  ;; Returns the maximum absolute elementwise error between two flat f64 lists.
+  (def max-abs-diff (xs ys best)
+    (if (or (null xs) (null ys))
+      best
+      (let ((d (f64-abs (f64- (car xs) (car ys)))))
+        (max-abs-diff (cdr xs) (cdr ys) (if (f64> d best) d best)))))
+
+  ;; Unwraps an RPC result, turning a daemon failure into a test failure.
+  (def ok ((r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+  ;; Map key list to positional PLAN_CREATE input references "p:0", "p:1", ...
+  (def param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+  ;; Extracts the daemon PID from rtsession-dir (".../alien-ml-<uid>-<pid>-<nonce>").
+  (def parse-daemon-pid (session-dir)
+    (let* ((base (sh/basename session-dir))
+           (parts (s/split-char base "-")))
+      (if (fx>= (length parts) 5)
+        (s/parse-int-strict (nth 3 parts))
+        nil)))
+
+  ;; Reads VmRSS in KiB for the given daemon PID from /proc/<pid>/status.
+  (def read-proc-rss-kb! (pid) (!fs-ro)
+    (let ((path (cat "/proc/" (str pid) "/status")))
+      (if (not (sh/file-p path))
+        -1
+        (find-vmrss-kb-loop (s/split-lines (read-file path))))))
+
+  ;; Relative L2 error between GPU f32-vec and FP64 oracle (asserts equal len, fails closed on NaN/Inf).
+  (def rel-l2-lp ((gpu f32-vec) (ref f64-vec) (i i64) (n i64) (se f64) (sr f64)) -> f64
+    (if (fx>= i n) (f64/ (f64sqrt se) (f64+ (f64sqrt sr) 1e-12))
+      (let* ((g (f32-vec-ref gpu i)) (r (f64-vec-ref ref i))
+             (ok (and (f64= g g) (f64= (f64- g g) 0.0) (f64= r r))))
+        (if (not ok) 1e30
+          (let ((df (f64- g r))) (rel-l2-lp gpu ref (fx+ i 1) n (f64+ se (f64* df df)) (f64+ sr (f64* r r))))))))
+
+  ;; Prints every line of out with a prefix, so failures keep their context.
+  (def relay ((pfx str) (out str)) -> bool !io
+    (relay-lines pfx (s/split-lines out)))
+
+  ;; Prints each line of lines with the prefix.
+  (def relay-lines ((pfx str) (lines (list str))) -> bool !io
+    (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+  ;; Parses a decimal INFO field.
+  (def s-int ((x str)) -> i64
+    (let ((v (s/parse-int-strict x))) (if (null v) (error (cat "bad INFO integer: " x)) v)))
+
+  ;; Fails with both sides when a regression value differs from the fixed behavior.
+  (def same ((where str) (expected any) (actual any)) -> bool
+    (if (equal expected actual) t
+      (error (cat where ": expected " (str expected) ", got " (str actual)))))
+
+  ;; Flags of the sanitizer build, also used to probe for a capable compiler.
+  (def san-flags () -> (list str)
+    (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+
+  ;; Strict flags shared by every driver build.
+  (def strict-flags () -> (list str)
+    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))
+
+  ;; Returns the path of a program on PATH, or "" when it is absent.
+  (def tool ((name str)) -> str (!fs-ro !exec)
+    (let ((p (sh/which name))) (if (stringp p) (str p) "")))
+
+  ;; Unwraps an (ok . v) result or raises an error with lbl.
+  (def unwrap ((lbl str) (r any)) -> any
+    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+  ;; Builds a map from parallel key and value lists.
+  (def zip-map (ks vs acc)
+    (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs))))))

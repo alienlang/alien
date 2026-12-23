@@ -8,20 +8,12 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import ml_ffi_test_helpers :only (find-alien))
 
 ;; Returns true when running on macOS/Darwin.
 (def- darwin-p () -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list "uname" "-s") "")))
     (and (fx= (at r 0) 0) (s/contains (at r 1) "Darwin"))))
-
-;; Finds the Alien compiler binary (ALIEN_BIN, build/alien, or PATH), or "" if absent.
-(def- find-alien () -> str (!io !fs-ro !exec)
-  (let ((env-bin (sh/getenv-or "ALIEN_BIN" "")))
-    (cond
-      ((and (fx> (len env-bin) 0) (sh/exec-p env-bin)) env-bin)
-      ((sh/exec-p "build/alien") "build/alien")
-      ((sh/which "alien") (let ((w (sh/which "alien"))) (if (stringp w) w "")))
-      (t ""))))
 
 ;; Runs one command, relaying stdout/stderr on failure or when show-out is true.
 (def- run-step! ((label str) (cmd (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)

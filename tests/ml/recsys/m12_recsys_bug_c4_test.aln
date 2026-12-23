@@ -20,11 +20,7 @@
 (import ml.trainer_core :as tc)
 (import ml.trainer :as tr)
 (import ml.serve_pool :as sp)
-
-;; Fails with both values when expected and actual differ.
-(def- same ((where str) (expected any) (actual any)) -> bool
-  (if (equal expected actual) t
-    (error (cat where ": expected " (str expected) ", got " (str actual)))))
+(import ml_recsys_test_helpers :only (same))
 
 ;; Fails unless cond-p is truthy.
 (def- assert-true ((where str) (cond-p bool)) -> bool

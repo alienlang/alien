@@ -22,14 +22,11 @@
 (import testkit :as tk)
 (import ml.llama3_tokenizer :as l3t)
 (import ml.tp4_oai_server :as srv)
+(import ml_llm_test_helpers :only (iota))
 
 ;; Asserts ok or aborts with label.
 (def- check! ((lbl str) (ok bool)) -> bool
   (if ok t (error (cat "m15_tp4_serve_ux_preempt_test FAILED: " lbl))))
-
-;; Integers [start, start + n).
-(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. alien-ml-serve.aln --plan-only over mock model directories

@@ -20,10 +20,10 @@
 (import ml.bin_codec :as bc)
 (import str :as st)
 (import sh :as sh)
+(import ml_llm_test_helpers :only (f64-abs))
 
 (def- assert-true ((msg str) (ok bool)) -> bool (if ok t (error (cat "m41 FAIL: " msg))))
 (def- unwrap ((who str) (r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (cat "m41 " who ": " (str (cdr r))))))
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 (def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (f64-abs x) 1.0e30)))
 
 (def- count-sub-lp ((s str) (sub str) (pos i64) (acc i64)) -> i64

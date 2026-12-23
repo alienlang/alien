@@ -11,6 +11,7 @@
 (import str :as s)
 (import ml.ann :as ann)
 (import ml.runtime_build :as rb)
+(import ml_recsys_test_helpers :only (check-builds job relay san-flags tool))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -43,14 +44,6 @@
     (check "ann-ivf-topk top-1 q1" (fx= (i64-vec-ref ivf-l 2) 2))
     (apply-io (lambda (msg) (print msg)) "[PASS] ml.ann !dyn isolation")
     t))
-
-;; Strict flags shared by every driver build.
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))
-
-;; Flags of the sanitizer build, also used to probe for a capable compiler.
-(def- san-flags () -> (list str)
-  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
 
 ;; Razor-thin C boundary shim exposing rt_cpu_fused_exec, slots, and feenableexcept.
 (def- bp16-shim-src () -> str
@@ -88,21 +81,6 @@
        "double bp16_shim_silu_d(double x) { return rt_cfo_silu_d(x); }\n"
        "double bp16_shim_dsilu_d(double x) { return rt_cfo_dsilu_d(x); }\n"))
 
-;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str) (w2f (list str))) -> any
-  (vec id (append (cons cc opt)
-                  (append (strict-flags)
-                          (append (list shim aln-o) (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))))
-       nil nil 1800))
-
-;; Prints each line of lines with the prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Prints every line of out with a prefix, so failures keep their context.
-(def- relay ((pfx str) (out str)) -> bool !io
-  (relay-lines pfx (s/split-lines out)))
-
 ;; One driver build: its label, compiler (empty when skipped), flags and output binary.
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
@@ -114,16 +92,6 @@
     (t (let ((b (car bs)))
          (build-jobs (cdr bs) shim aln-o w2f
                      (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b) w2f) acc))))))
-
-;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
-(def- check-builds ((results (list any)) (bad i64)) -> i64 !io
-  (if (null results)
-    bad
-    (let* ((r (car results))
-           (good (fx= (at r 1) 0)))
-      (print (cat (if good "[PASS] build " "[FAIL] build ") (at r 0)))
-      (if good nil (relay "  " (at r 3)))
-      (check-builds (cdr results) (if good bad (fx+ bad 1))))))
 
 ;; Runs one driver build over every case; returns 1 if any case failed, 0 when it passed or was skipped.
 (def- run-build ((b Build)) -> i64 (!io !fs-ro !exec)
@@ -143,10 +111,6 @@
 ;; Runs every build in order and returns the number that failed.
 (def- run-builds ((bs (list Build)) (bad i64)) -> i64 (!io !fs-ro !exec)
   (if (null bs) bad (run-builds (cdr bs) (fx+ bad (run-build (car bs))))))
-
-;; Returns the path of a program on PATH, or "" when it is absent.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (let ((p (sh/which name))) (if (stringp p) (str p) "")))
 
 ;; Lists the native, scalar, clang and sanitizer (portable and native ISA) builds.
 (def- builds ((gcc str) (clang str) (san str) (tmp str)) -> (list Build)

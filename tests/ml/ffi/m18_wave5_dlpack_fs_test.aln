@@ -11,11 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
-
-;; Finds a repo-local tool binary under build/ or on PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
 
 ;; C-ABI extern declarations and shared memory/assertion helpers for the unit driver.
 (def- driver-preamble () -> str

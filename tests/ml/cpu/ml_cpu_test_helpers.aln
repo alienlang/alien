@@ -1,0 +1,22 @@
+;;; ML cpu tests: shared harness helpers.
+
+(module ml_cpu_test_helpers
+  (export
+    assert-eq assert-true fabs)
+
+  ;; Asserts structural equality between expected and actual values.
+  (def assert-eq ((name str) (expected any) (actual any)) -> bool
+    (if (equal expected actual)
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                  " got " (format-sexp actual)))))
+
+  ;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+  (def assert-true ((name str) (cond-val bool)) -> bool
+    (if cond-val
+      t
+      (error (cat "ASSERTION FAILED (expected true): " name))))
+
+  ;; Absolute value for f64.
+  (def fabs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x)))
