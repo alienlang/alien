@@ -2460,13 +2460,18 @@
          (r-w1 (xa-air-dm-phi-var-may-t0-p "p15" wblks 1 vt-w nil))
          (r-w2 (if (mapp r-w1) (xa-air-dm-phi-var-may-t0-p "p15" wblks 1 vt-w r-w1) 'err))
          (r-gh (if (mapp r-w1) (xa-air-dm-phi-var-may-t0-p "ghost" wblks 1 vt-w r-w1) 'err)))
-    (list
-      (xa-air-opt-st-check (and (fx>= i-add 0) (fx> i-eq i-add) (fx> i-sel i-eq)) "r4-idx-disp-lselect-bit2")
-      (xa-air-opt-st-check (and (fx>= (string-find t-stx "(l.storex (type i64) base i (i 8) (i 19) v)" 0) 0)
-                                (fx< (string-find t-stx "(l.add " 0) 0))
-        "r4-idx-disp-lstorex-bit1")
-      (xa-air-opt-st-check (fx= n-ovf 1) "r4-ovf-cse-prefilter-dedup")
-      (xa-air-opt-st-check (and (eq r-bad t) (mapp r-w1) (null r-w2) (eq r-gh t)) "r4-dm-may-t0-bid-guard-and-wide-pset"))))
+    (append
+      (list
+        (xa-air-opt-st-check (and (fx>= i-add 0) (fx> i-eq i-add) (fx> i-sel i-eq))
+          "r4-idx-disp-lselect-bit2")
+        (xa-air-opt-st-check
+          (and (fx>= (string-find t-stx "(l.storex (type i64) base i (i 8) (i 19) v)" 0) 0)
+               (fx< (string-find t-stx "(l.add " 0) 0))
+          "r4-idx-disp-lstorex-bit1")
+        (xa-air-opt-st-check (fx= n-ovf 1) "r4-ovf-cse-prefilter-dedup")
+        (xa-air-opt-st-check (and (eq r-bad t) (mapp r-w1) (null r-w2) (eq r-gh t))
+          "r4-dm-may-t0-bid-guard-and-wide-pset"))
+      (xa-air-opt-val-kind-checks))))
 
 ;; Extract routine names from Alien-S routine forms `rs` in order.
 (def- xa-air-st-rform-names (rs acc)
@@ -2608,3 +2613,500 @@
          (mode (if (pairp (cdr (cdr args))) (nth 2 args) "o2")))
     (xa-obj-write-file (nth 1 args) (xa-be-wasm-f32-fmsub-fixture-bytes src mode))
     0))
+
+;; Count non-overlapping occurrences of `pat` in `s` starting at `pos`.
+(def- xa-air-vk-count-sub ((s str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find s pat pos)))
+    (if (fx< hit 0) acc (xa-air-vk-count-sub s pat (fx+ hit 1) (fx+ acc 1)))))
+
+;; Build a synthetic valtbl from `(name type facts)` triples plus a non-pair sentinel entry.
+(def- xa-air-vk-mk-vt (rows (id i64) m)
+  (if (null rows) (put m "bad" t)
+    (let ((r (car rows)))
+      (xa-air-vk-mk-vt (cdr rows) (fx+ id 1)
+        (put m (nth 0 r) (list id (nth 1 r) (nth 2 r) 0 -1 "param"))))))
+
+;; Direct unit checks for `r8hl-pvec-eb`, `r8hl-eparams`, and `pcb-ep-idx`.
+(def- xa-air-vk-unit-a-p () -> bool
+  (let* ((k-u8 (list (list "kind" "u8-vec")))
+         (k-i32 (list (list "kind" "i32-vec")))
+         (k-f32 (list (list "kind" "f32-vec")))
+         (k-i64 (list (list "kind" "i64-vec")))
+         (k-f64 (list (list "kind" "f64-vec")))
+         (k-str (list (list "kind" "string")))
+         (k-t2 (list (list "tag" 2)))
+         (k-vec (list (list "kind" "vec")))
+         (vt (xa-air-vk-mk-vt
+               (list (list "vu8" "val" k-u8) (list "vi32" "val" k-i32)
+                     (list "vf32" "val" k-f32) (list "vi64" "val" k-i64)
+                     (list "vf64" "val" k-f64) (list "vsym" 'val k-i32)
+                     (list "vvec" "val" k-vec) (list "vstr" "val" k-str)
+                     (list "vnil" "val" nil) (list "pu8" "ptr" k-u8)
+                     (list "pi32" "ptr" k-i32) (list "pf64" "ptr" k-f64)
+                     (list "ii32" "i64" k-i32) (list "fi32" "f64" k-i32)
+                     (list "bi32" "b1" k-i32) (list "si32" '(vec i64 2) k-i32))
+               0 (map)))
+         (eb-ok (and (fx= (xa-air-r8hl-pvec-eb "vu8" vt) 1)
+                     (fx= (xa-air-r8hl-pvec-eb "vi32" vt) 4)
+                     (fx= (xa-air-r8hl-pvec-eb "vf32" vt) 4)
+                     (fx= (xa-air-r8hl-pvec-eb "vi64" vt) 8)
+                     (fx= (xa-air-r8hl-pvec-eb "vf64" vt) 8)
+                     (fx= (xa-air-r8hl-pvec-eb "vsym" vt) 4)
+                     (fx= (xa-air-r8hl-pvec-eb "vvec" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "vstr" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "vnil" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "pu8" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "pi32" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "pf64" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "ii32" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "fi32" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "bi32" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "si32" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "bad" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "miss" vt) 0)
+                     (fx= (xa-air-r8hl-pvec-eb "vi32" nil) 0)))
+         (ps (list (list "vs" "val" k-str) (list "vp" "val" k-f64)
+                   (list "vsy" 'val k-str) (list "vt2" "val" k-t2)
+                   (list "vv" "val" k-vec) (list "ps" "ptr" k-str)
+                   (list "pp" "ptr" k-i32) (list "pt2" "ptr" k-t2)
+                   (list "is" "i64" k-str) (list "fp" "f64" k-i32)
+                   (list "bp" "b1" k-i32) (list "sp" '(vec i64 2) k-str)))
+         (ep (xa-air-r8hl-eparams ps (map)))
+         (ep-ok (and (fx= (map-len ep) 3) (equal (get ep "vs") 6)
+                     (equal (get ep "vp") 3) (equal (get ep "vsy") 6)
+                     (not (has ep "vt2")) (not (has ep "vv")) (not (has ep "ps"))
+                     (not (has ep "pp")) (not (has ep "is")) (not (has ep "fp"))
+                     (not (has ep "bp")) (not (has ep "sp"))))
+         (pcb (xa-air-pcb-ep-idx ps 0 (map)))
+         (pcb-ok (and (fx= (map-len pcb) 4) (equal (get pcb "vs") (cons 0 6))
+                      (equal (get pcb "vp") (cons 1 3)) (equal (get pcb "vsy") (cons 2 6))
+                      (equal (get pcb "vt2") (cons 3 6)) (not (has pcb "vv"))
+                      (not (has pcb "ps")) (not (has pcb "pp")) (not (has pcb "pt2"))
+                      (not (has pcb "is")) (not (has pcb "fp")) (not (has pcb "bp"))
+                      (not (has pcb "sp"))))
+         (ho (xa-air-ho-ep-map ps (map)))
+         (ho-ok (and (fx= (map-len ho) 4) (equal (get ho "vs") 6)
+                     (equal (get ho "vp") 3) (equal (get ho "vsy") 6)
+                     (equal (get ho "vt2") 6) (not (has ho "vv"))
+                     (not (has ho "ps")) (not (has ho "pp")) (not (has ho "pt2"))
+                     (not (has ho "is")) (not (has ho "fp")) (not (has ho "bp"))
+                     (not (has ho "sp")))))
+    (and eb-ok ep-ok pcb-ok ho-ok)))
+
+;; Build a synthetic `l.store` or `l.storex` instruction for `ilc-inst-hdr-safe-p` checks.
+(def- xa-air-vk-mk-st ((op str) base)
+  (let ((ti '(imm-type "i32")))
+    (xa-air-mk-inst nil op
+      (if (equal op "l.storex")
+        (list ti base '(imm-i 0) '(imm-i 4) '(imm-i 11) '(imm-i 0))
+        (list ti base '(imm-i 11) '(imm-i 0)))
+      nil nil nil)))
+
+;; Invoke `xa-air-opt-licm-vec-len-args-p` on `(type base off)` args with `vt`.
+(def- xa-air-vk-vlp (ty base off vt)
+  (xa-air-opt-licm-vec-len-args-p (list ty base off) vt))
+
+;; Direct unit checks for `licm-vec-len-args-p`, `ilc-key`, and `ilc-inst-hdr-safe-p`.
+(def- xa-air-vk-unit-b-p () -> bool
+  (let* ((k-u8 (list (list "kind" "u8-vec")))
+         (k-i32 (list (list "kind" "i32-vec")))
+         (k-str (list (list "kind" "string")))
+         (k-t2 (list (list "tag" 2)))
+         (k-vec (list (list "kind" "vec")))
+         (vt (xa-air-vk-mk-vt
+               (list (list "vp" "val" k-i32) (list "vu" "val" k-u8)
+                     (list "vs" "val" k-str) (list "vt2" "val" k-t2)
+                     (list "vsy" 'val k-i32) (list "vss" 'val k-str)
+                     (list "vv" "val" k-vec) (list "pp" "ptr" k-i32)
+                     (list "ps" "ptr" k-str) (list "pt2" "ptr" k-t2)
+                     (list "ip" "i64" k-i32) (list "is" "i64" k-str)
+                     (list "fp" "f64" k-i32) (list "sp" '(vec i64 2) k-str))
+               0 (map)))
+         (t64 '(imm-type "i64"))
+         (t32 '(imm-type "i32"))
+         (vl-ok (and (xa-air-vk-vlp t64 '(var "vp") '(imm-i 3) vt)
+                     (xa-air-vk-vlp t64 '(var "vsy") '(imm-i 3) vt)
+                     (xa-air-vk-vlp t64 '(var "vs") '(imm-i 6) vt)
+                     (xa-air-vk-vlp t64 '(var "vt2") '(imm-i 6) vt)
+                     (not (xa-air-vk-vlp t64 '(var "vp") '(imm-i 6) vt))
+                     (not (xa-air-vk-vlp t64 '(var "vs") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "vv") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "pp") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "ps") '(imm-i 6) vt))
+                     (not (xa-air-vk-vlp t64 '(var "pt2") '(imm-i 6) vt))
+                     (not (xa-air-vk-vlp t64 '(var "ip") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "is") '(imm-i 6) vt))
+                     (not (xa-air-vk-vlp t64 '(var "fp") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "sp") '(imm-i 6) vt))
+                     (not (xa-air-vk-vlp t64 '(var "bad") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "vp") '(imm-i 3) nil))
+                     (not (xa-air-vk-vlp t32 '(var "vp") '(imm-i 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "vp") '(var 3) vt))
+                     (not (xa-air-vk-vlp t64 '(var "vp") '(imm-i 3.0) vt))
+                     (not (xa-air-opt-licm-vec-len-args-p (list t64 '(var "vp")) vt))))
+         (ld-vs (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "vs") '(imm-i 6))))
+         (ld-vss (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "vss") '(imm-i 6))))
+         (ld-ps (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "ps") '(imm-i 6))))
+         (ld-is (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "is") '(imm-i 6))))
+         (ld-vp (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "vp") '(imm-i 6))))
+         (ld-o3 (xa-air-mk-i1 "d" "i64" "l.load" (list t64 '(var "vs") '(imm-i 3))))
+         (st-vu (xa-air-vk-mk-st "l.store" '(var "vu")))
+         (st-vsy (xa-air-vk-mk-st "l.storex" '(var "vsy")))
+         (st-pp (xa-air-vk-mk-st "l.storex" '(var "pp")))
+         (st-ip (xa-air-vk-mk-st "l.store" '(var "ip")))
+         (st-vs (xa-air-vk-mk-st "l.store" '(var "vs")))
+         (st-im (xa-air-vk-mk-st "l.store" '(imm-i 0)))
+         (ilc-ok (and (equal (xa-air-ilc-key ld-vs vt) "s:vs")
+                      (equal (xa-air-ilc-key ld-vss vt) "s:vss")
+                      (equal (xa-air-ilc-key ld-ps vt) "")
+                      (equal (xa-air-ilc-key ld-is vt) "")
+                      (equal (xa-air-ilc-key ld-vp vt) "")
+                      (equal (xa-air-ilc-key ld-o3 vt) "")
+                      (xa-air-ilc-inst-hdr-safe-p st-vu vt nil)
+                      (xa-air-ilc-inst-hdr-safe-p st-vsy vt nil)
+                      (not (xa-air-ilc-inst-hdr-safe-p st-pp vt nil))
+                      (not (xa-air-ilc-inst-hdr-safe-p st-ip vt nil))
+                      (not (xa-air-ilc-inst-hdr-safe-p st-vs vt nil))
+                      (not (xa-air-ilc-inst-hdr-safe-p st-im vt nil)))))
+    (and vl-ok ilc-ok)))
+
+;; Build the `w2092_sxptr` AIR module with parameter `p` typed `pty` (`ptr` neg or `val` pos).
+(def- xa-air-vk-sxptr-src ((pty str)) -> str
+  (let ((ps (cat "((s val ((kind string))) (p " pty " ((kind i32-vec))) (idx i64) (w i32))")))
+    (cat "(air-module w2092_sxptr\n"
+         "  (func f " ps " -> (i64)\n"
+         "    (attrs (effects read write) loop-opt)\n"
+         "    (block e " ps "\n"
+         "      (= (a i64) (l.load (type i64) s (i 6)))\n"
+         "      (= (n i64) (l.load (type i64) p (i 3)))\n"
+         "      (= (c b1) (l.ult idx n)) (br c (st) (out)))\n"
+         "    (block st ()\n"
+         "      (l.storex (type i32) p idx (i 4) (i 11) w)\n"
+         "      (= (b i64) (l.load (type i64) s (i 6)))\n"
+         "      (= (r i64) (l.add a b)) (ret r))\n"
+         "    (block out () (ret a))))\n")))
+
+;; Pass-level checks for `r8hl-pvec-eb` and `r8-hdr-len-cse-fns` on `w2092_sxptr`.
+(def- xa-air-vk-sxptr-pass-p () -> bool
+  (let* ((m-neg (cdr (xa-air-parse-str (xa-air-vk-sxptr-src "ptr"))))
+         (v-ni (xa-air-verify-mod m-neg))
+         (f-neg (car (xa-air-mod-funcs m-neg)))
+         (bl-neg (xa-air-fn-blocks f-neg))
+         (vt-neg (xa-air-fn-valtbl f-neg))
+         (bok-neg (xa-air-r8hl-blks-ok bl-neg 0 (vec-len bl-neg) vt-neg nil nil nil))
+         (sx-neg (xa-air-r8hl-sx-ok-p f-neg bl-neg (vec-len bl-neg)))
+         (fn-neg1 (car (xa-air-opt-r8-hdr-len-cse-fns (list f-neg) (map))))
+         (v-no (xa-air-verify-mod (xa-air-mk-mod "w2092_sxptr" nil (list fn-neg1) nil)))
+         (t-neg (xa-air-print-fn fn-neg1))
+         (m-pos (cdr (xa-air-parse-str (xa-air-vk-sxptr-src "val"))))
+         (v-pi (xa-air-verify-mod m-pos))
+         (f-pos (car (xa-air-mod-funcs m-pos)))
+         (bl-pos (xa-air-fn-blocks f-pos))
+         (vt-pos (xa-air-fn-valtbl f-pos))
+         (bok-pos (xa-air-r8hl-blks-ok bl-pos 0 (vec-len bl-pos) vt-pos nil nil nil))
+         (sx-pos (xa-air-r8hl-sx-ok-p f-pos bl-pos (vec-len bl-pos)))
+         (fn-pos1 (car (xa-air-opt-r8-hdr-len-cse-fns (list f-pos) (map))))
+         (v-po (xa-air-verify-mod (xa-air-mk-mod "w2092_sxptr" nil (list fn-pos1) nil)))
+         (t-pos (xa-air-print-fn fn-pos1))
+         (m-st (cdr (xa-air-parse-str
+                      (cat "(air-module sx_ptr_st\n"
+                           "  (func f ((p ptr ((kind i32-vec))) (w i32)) -> (i64)\n"
+                           "    (attrs (effects read write) loop-opt)\n"
+                           "    (block e ((p ptr ((kind i32-vec))) (w i32))\n"
+                           "      (= (n i64) (l.load (type i64) p (i 3)))\n"
+                           "      (= (c b1) (l.ult (i 0) n)) (br c (st) (out)))\n"
+                           "    (block st () (l.store (type i32) p (i 11) w) (ret n))\n"
+                           "    (block out () (ret (i 0)))))\n"))))
+         (v-st (xa-air-verify-mod m-st))
+         (f-st (car (xa-air-mod-funcs m-st)))
+         (bl-st (xa-air-fn-blocks f-st))
+         (sx-st (xa-air-r8hl-sx-ok-p f-st bl-st (vec-len bl-st))))
+    (and (not (null (car v-ni))) (not (null (car v-no)))
+         (not (nth 0 bok-neg)) (not sx-neg)
+         (fx= (xa-air-vk-count-sub t-neg "(l.load (type i64) s (i 6))" 0 0) 2)
+         (fx>= (string-find t-neg "(l.add a b)" 0) 0)
+         (not (null (car v-pi))) (not (null (car v-po)))
+         (nth 0 bok-pos) sx-pos
+         (fx= (xa-air-vk-count-sub t-pos "(l.load (type i64) s (i 6))" 0 0) 1)
+         (not (null (car v-st))) (not sx-st))))
+
+;; Build W2084 `alias_probe` AIR module with `p` typed `pty`, kind `pk`, loading at `poff`.
+(def- xa-air-vk-alias-src ((pty str) (pk str) (poff str)) -> str
+  (cat "(air-module alias_probe\n"
+       "  (func f ((p " pty " ((kind " pk "))) (v val ((kind i32-vec))) (w i32)) -> (i64)\n"
+       "    (attrs (effects read write) loop-opt)\n"
+       "    (block e ((p " pty " ((kind " pk "))) (v val ((kind i32-vec))) (w i32))\n"
+       "      (= (a i64) (l.load (type i64) p (i " poff ")))\n"
+       "      (= (n i64) (l.load (type i64) v (i 3)))\n"
+       "      (= (c b1) (l.ult (i 0) n)) (br c (st) (out)))\n"
+       "    (block st ()\n"
+       "      (l.store (type i32) v (i 11) w)\n"
+       "      (= (b i64) (l.load (type i64) p (i " poff ")))\n"
+       "      (= (r i64) (l.add a b)) (ret r))\n"
+       "    (block out () (ret a))))\n"))
+
+;; Pass-level checks for `r8hl-eparams` and `r8-hdr-len-cse-fns` on `alias_probe`.
+(def- xa-air-vk-alias-pass-p () -> bool
+  (let* ((m1 (cdr (xa-air-parse-str (xa-air-vk-alias-src "ptr" "f64-vec" "3"))))
+         (v1i (xa-air-verify-mod m1))
+         (f1o (car (xa-air-opt-r8-hdr-len-cse-fns (xa-air-mod-funcs m1) (map))))
+         (v1o (xa-air-verify-mod (xa-air-mk-mod "alias_probe" nil (list f1o) nil)))
+         (t1 (xa-air-print-fn f1o))
+         (m2 (cdr (xa-air-parse-str (xa-air-vk-alias-src "ptr" "string" "6"))))
+         (v2i (xa-air-verify-mod m2))
+         (f2o (car (xa-air-opt-r8-hdr-len-cse-fns (xa-air-mod-funcs m2) (map))))
+         (v2o (xa-air-verify-mod (xa-air-mk-mod "alias_probe" nil (list f2o) nil)))
+         (t2 (xa-air-print-fn f2o))
+         (m3 (cdr (xa-air-parse-str (xa-air-vk-alias-src "val" "f64-vec" "3"))))
+         (v3i (xa-air-verify-mod m3))
+         (f3o (car (xa-air-opt-r8-hdr-len-cse-fns (xa-air-mod-funcs m3) (map))))
+         (v3o (xa-air-verify-mod (xa-air-mk-mod "alias_probe" nil (list f3o) nil)))
+         (t3 (xa-air-print-fn f3o)))
+    (and (not (null (car v1i))) (not (null (car v1o)))
+         (fx= (xa-air-vk-count-sub t1 "(l.load (type i64) p (i 3))" 0 0) 2)
+         (fx>= (string-find t1 "(l.add a b)" 0) 0)
+         (not (null (car v2i))) (not (null (car v2o)))
+         (fx= (xa-air-vk-count-sub t2 "(l.load (type i64) p (i 6))" 0 0) 2)
+         (not (null (car v3i))) (not (null (car v3o)))
+         (fx= (xa-air-vk-count-sub t3 "(l.load (type i64) p (i 3))" 0 0) 1))))
+
+;; Build LICM loop AIR module loading `p` at `off` after an optional store to `p + off`.
+(def- xa-air-vk-licm-src ((pty str) (pk str) (off str) (do-st bool)) -> str
+  (cat "(air-module licm_vk\n"
+       "  (func f ((p " pty " ((kind " pk "))) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write div) loop-opt)\n"
+       "    (block e ((p " pty " ((kind " pk "))) (n i64)) (jump (hdr (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
+       "      (= (c b1) (l.lt i n)) (br c (body) (exit)))\n"
+       "    (block body ()\n"
+       (if do-st (cat "      (l.store (type i64) p (i " off ") i)\n") "")
+       "      (= (x i64) (l.load (type i64) p (i " off ")))\n"
+       "      (= (acc1 i64) (l.add acc x)) (= (i1 i64) (l.add i (i 1)))\n"
+       "      (jump (hdr i1 acc1)))\n"
+       "    (block exit () (ret acc))))\n"))
+
+;; Pass-level checks for `xa-air-opt-licm-vec-len-args-p` via `xa-air-opt-licm-fn`.
+(def- xa-air-vk-licm-pass-p () -> bool
+  (let* ((m1 (cdr (xa-air-parse-str (xa-air-vk-licm-src "ptr" "i32-vec" "3" t))))
+         (v1i (xa-air-verify-mod m1))
+         (f1o (xa-air-opt-licm-fn (car (xa-air-mod-funcs m1))))
+         (v1o (xa-air-verify-mod (xa-air-mk-mod "licm_vk" nil (list f1o) nil)))
+         (m2 (cdr (xa-air-parse-str (xa-air-vk-licm-src "ptr" "string" "6" t))))
+         (v2i (xa-air-verify-mod m2))
+         (f2o (xa-air-opt-licm-fn (car (xa-air-mod-funcs m2))))
+         (v2o (xa-air-verify-mod (xa-air-mk-mod "licm_vk" nil (list f2o) nil)))
+         (m3 (cdr (xa-air-parse-str (xa-air-vk-licm-src "val" "i32-vec" "3" nil))))
+         (v3i (xa-air-verify-mod m3))
+         (f3o (xa-air-opt-licm-fn (car (xa-air-mod-funcs m3))))
+         (v3o (xa-air-verify-mod (xa-air-mk-mod "licm_vk" nil (list f3o) nil))))
+    (and (not (null (car v1i))) (not (null (car v1o)))
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f1o) 0))) 0)
+         (not (null (car v2i))) (not (null (car v2o)))
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f2o) 0))) 0)
+         (not (null (car v3i))) (not (null (car v3o)))
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f3o) 0))) 1))))
+
+;; Build PTW const-BCE wrapper/twin AIR module with `p` typed `pty` and optional store.
+(def- xa-air-vk-pcb-src ((pty str) (do-st bool)) -> str
+  (cat "(air-module pcb_vk\n"
+       "  (func f ((p " pty " ((kind i32-vec))) (c b1)) -> (i64)\n"
+       "    (attrs (effects read write) loop-opt ptw-wrap)\n"
+       "    (block ptw_sb ((p " pty " ((kind i32-vec))) (c b1)) (br c (go) (slow)))\n"
+       "    (block go () (tailcall (sym f__pwf) p c))\n"
+       "    (block slow () (ret (i 0))))\n"
+       "  (func f__pwf ((p " pty " ((kind i32-vec))) (c b1)) -> (i64)\n"
+       "    (attrs (effects read write) loop-opt)\n"
+       "    (block e ((p " pty " ((kind i32-vec))) (c b1))\n"
+       (if do-st "      (l.store (type i64) p (i 3) (i 99))\n" "")
+       "      (= (lv i64) (l.load (type i64) p (i 3)))\n"
+       "      (= (c0 b1) (l.ult (i 0) lv)) (br c0 (b1) (fail)))\n"
+       "    (block b1 () (= (c1 b1) (l.ult (i 1) lv)) (br c1 (b2) (fail)))\n"
+       "    (block b2 () (= (c2 b1) (l.ult (i 2) lv)) (br c2 (b3) (fail)))\n"
+       "    (block b3 () (= (c3 b1) (l.ult (i 3) lv)) (br c3 (ok) (fail)))\n"
+       "    (block ok () (ret lv)) (block fail () (ret (i -1)))))\n"))
+
+;; Pass-level checks for `pcb-ep-idx` via `ptw-const-bce-fns` and `ptw-len-eq-fns`.
+(def- xa-air-vk-pcb-pass-p () -> bool
+  (let* ((m1 (cdr (xa-air-parse-str (xa-air-vk-pcb-src "ptr" t))))
+         (v1i (xa-air-verify-mod m1))
+         (f1o (xa-air-opt-ptw-const-bce-fns (xa-air-mod-funcs m1) (map)))
+         (v1o (xa-air-verify-mod (xa-air-mk-mod "pcb_vk" nil f1o nil)))
+         (t1w (xa-air-print-fn (car f1o)))
+         (m2 (cdr (xa-air-parse-str (xa-air-vk-pcb-src "val" nil))))
+         (v2i (xa-air-verify-mod m2))
+         (f2o (xa-air-opt-ptw-const-bce-fns (xa-air-mod-funcs m2) (map)))
+         (v2o (xa-air-verify-mod (xa-air-mk-mod "pcb_vk" nil f2o nil)))
+         (t2w (xa-air-print-fn (car f2o)))
+         (ps3 "((p ptr ((kind string))) (n val (fix)) (c b1))")
+         (m3 (cdr (xa-air-parse-str
+                    (cat "(air-module ple_vk\n"
+                         "  (func f " ps3 " -> (i64)\n"
+                         "    (attrs (effects read write) loop-opt ptw-wrap)\n"
+                         "    (block ptw_sb " ps3 " (br c (go) (slow)))\n"
+                         "    (block go () (tailcall (sym f__pwf) p n c))\n"
+                         "    (block slow () (ret (i 0))))\n"
+                         "  (func f__pwf " ps3 " -> (i64)\n"
+                         "    (attrs (effects read write) loop-opt)\n"
+                         "    (block e " ps3 "\n"
+                         "      (l.store (type i64) p (i 6) (i 99))\n"
+                         "      (= (lv i64) (l.load (type i64) p (i 6)))\n"
+                         "      (= (nb i64) (l.val.bits n)) (= (ni i64) (l.sar nb (i 3)))\n"
+                         "      (= (c0 b1) (l.ult (i 0) lv)) (br c0 (b1) (fail)))\n"
+                         "    (block b1 () (= (c1 b1) (l.ult (i 1) lv)) (br c1 (ok) (fail)))\n"
+                         "    (block ok () (ret ni)) (block fail () (ret (i -1)))))\n"))))
+         (v3i (xa-air-verify-mod m3))
+         (f3o (xa-air-opt-ptw-len-eq-fns (xa-air-mod-funcs m3) (map)))
+         (v3o (xa-air-verify-mod (xa-air-mk-mod "ple_vk" nil f3o nil)))
+         (t3w (xa-air-print-fn (car f3o))))
+    (and (not (null (car v1i))) (not (null (car v1o)))
+         (fx< (string-find t1w "ptw_cl_" 0) 0)
+         (not (null (car v2i))) (not (null (car v2o)))
+         (fx>= (string-find t2w "ptw_cl_" 0) 0)
+         (not (null (car v3i))) (not (null (car v3o)))
+         (fx< (string-find t3w "ptw_lel_" 0) 0))))
+
+;; Pass-level checks for `imm-len-cse-fn` and `r8-hdr-len-cse-fns` chaining into it.
+(def- xa-air-vk-ilc-pass-p () -> bool
+  (let* ((ps (cat "((s val ((kind string))) (v val ((kind u8-vec))) "
+                  "(q ptr ((kind string))) (w i8))"))
+         (s1 (cat "(air-module r8_ilc_ptr\n"
+                  "  (func f " ps " -> (i64)\n"
+                  "    (attrs (effects read write) loop-opt)\n"
+                  "    (block e " ps "\n"
+                  "      (= (ls1 i64) (l.load (type i64) s (i 6)))\n"
+                  "      (= (lq1 i64) (l.load (type i64) q (i 6)))\n"
+                  "      (= (nv i64) (l.load (type i64) v (i 3)))\n"
+                  "      (= (c b1) (l.ult (i 0) nv)) (br c (st) (out)))\n"
+                  "    (block st ()\n"
+                  "      (l.store (type i8) v (i 11) w)\n"
+                  "      (= (ls2 i64) (l.load (type i64) s (i 6)))\n"
+                  "      (= (lq2 i64) (l.load (type i64) q (i 6)))\n"
+                  "      (= (r1 i64) (l.add ls1 ls2)) (= (r2 i64) (l.add lq1 lq2))\n"
+                  "      (= (r3 i64) (l.add r1 r2)) (ret r3))\n"
+                  "    (block out () (ret ls1))))\n"))
+         (m1 (cdr (xa-air-parse-str s1)))
+         (v1i (xa-air-verify-mod m1))
+         (f1-r8 (car (xa-air-opt-r8-hdr-len-cse-fns (xa-air-mod-funcs m1) (map))))
+         (v1-r8 (xa-air-verify-mod (xa-air-mk-mod "r8_ilc_ptr" nil (list f1-r8) nil)))
+         (t1-r8 (xa-air-print-fn f1-r8))
+         (f1-il (xa-air-opt-imm-len-cse-fn (car (xa-air-mod-funcs m1))))
+         (v1-il (xa-air-verify-mod (xa-air-mk-mod "r8_ilc_ptr" nil (list f1-il) nil)))
+         (t1-il (xa-air-print-fn f1-il))
+         (m2 (cdr (xa-air-parse-str (xa-air-vk-sxptr-src "ptr"))))
+         (f2-il (xa-air-opt-imm-len-cse-fn (car (xa-air-mod-funcs m2))))
+         (v2-il (xa-air-verify-mod (xa-air-mk-mod "w2092_sxptr" nil (list f2-il) nil)))
+         (t2-il (xa-air-print-fn f2-il)))
+    (and (not (null (car v1i))) (not (null (car v1-r8))) (not (null (car v1-il)))
+         (fx= (xa-air-vk-count-sub t1-r8 "(l.load (type i64) s (i 6))" 0 0) 1)
+         (fx= (xa-air-vk-count-sub t1-r8 "(l.load (type i64) q (i 6))" 0 0) 2)
+         (fx= (xa-air-vk-count-sub t1-il "(l.load (type i64) s (i 6))" 0 0) 1)
+         (fx= (xa-air-vk-count-sub t1-il "(l.load (type i64) q (i 6))" 0 0) 2)
+         (not (null (car v2-il)))
+         (fx= (xa-air-vk-count-sub t2-il "(l.load (type i64) s (i 6))" 0 0) 2))))
+
+;; Build diamond sibling-load AIR module for `hoist-objlen` / `r5-post-mod-data` tests.
+(def- xa-air-vk-sib-src ((pty str) (pfact str) (off str)) -> str
+  (let ((ps (cat "((p " pty " (" pfact ")) (c b1))")))
+    (cat "(air-module sib_vk\n"
+         "  (func f " ps " -> (i64)\n"
+         "    (attrs (effects read) loop-opt)\n"
+         "    (block e " ps " (br c (b1) (b2)))\n"
+         "    (block b1 () (= (a i64) (l.load (type i64) p (i " off "))) (ret a))\n"
+         "    (block b2 () (= (b i64) (l.load (type i64) p (i " off "))) (ret b))))\n")))
+
+;; Verify `src` through `r5-post-mod-data` and check `pat` count and `b0` inst count.
+(def- xa-air-vk-r5-ok-p ((src str) (pat str) (want-n i64) (want-b0 i64)) -> bool
+  (let* ((m0 (cdr (xa-air-parse-str src)))
+         (v0 (xa-air-verify-mod m0))
+         (fns1 (xa-air-opt-r5-post-mod-data (xa-air-mod-funcs m0) nil))
+         (v1 (xa-air-verify-mod (xa-air-mk-mod "r5_vk" nil fns1 nil)))
+         (f1 (car fns1))
+         (t1 (xa-air-print-fn f1))
+         (b0n (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f1) 0)))))
+    (and (not (null (car v0))) (not (null (car v1)))
+         (fx= (xa-air-vk-count-sub t1 pat 0 0) want-n)
+         (or (fx< want-b0 0) (fx= b0n want-b0)))))
+
+;; Run `xa-air-opt-hoist-objlen-fn` on the sole parsed function in AIR string `src`.
+(def- xa-air-vk-run-ho ((src str))
+  (xa-air-opt-hoist-objlen-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str src))))))
+
+;; Pass-level checks for `xa-air-ho-ep-map` via `xa-air-opt-hoist-objlen-fn` (`ptr` vs `val`).
+(def- xa-air-vk-ho-pass-p () -> bool
+  (let* ((f1 (xa-air-vk-run-ho (xa-air-vk-sib-src "ptr" "(kind f64-vec)" "3")))
+         (f2 (xa-air-vk-run-ho (xa-air-vk-sib-src "ptr" "(kind string)" "6")))
+         (f3 (xa-air-vk-run-ho (xa-air-vk-sib-src "ptr" "(tag 2)" "6")))
+         (f4 (xa-air-vk-run-ho (xa-air-vk-sib-src "val" "(kind f64-vec)" "3")))
+         (f5 (xa-air-vk-run-ho (xa-air-vk-sib-src "val" "(tag 2)" "6")))
+         (v4 (xa-air-verify-mod (xa-air-mk-mod "ho_v4" nil (list f4) nil)))
+         (v5 (xa-air-verify-mod (xa-air-mk-mod "ho_v5" nil (list f5) nil))))
+    (and (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f1) 0))) 0)
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f2) 0))) 0)
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f3) 0))) 0)
+         (not (null (car v4))) (not (null (car v5)))
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f4) 0))) 1)
+         (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f5) 0))) 1))))
+
+;; End-to-end `xa-air-opt-r5-post-mod-data` pipeline checks across all `ptr` and `val` cases.
+(def- xa-air-vk-r5-e2e-p () -> bool
+  (let* ((lp6 "(l.load (type i64) p (i 6))")
+         (lp3 "(l.load (type i64) p (i 3))")
+         (ls6 "(l.load (type i64) s (i 6))")
+         (ps-w1 "((p ptr ((kind string))) (v val ((kind i32-vec))) (w i32) (c b1))")
+         (s-w1 (cat "(air-module w1 (func f " ps-w1 " -> (i64)\n"
+                    "  (attrs (effects read write) loop-opt)\n"
+                    "  (block e " ps-w1 " (= (a i64) " lp6 ") (br c (st) (out)))\n"
+                    "  (block st () (l.store (type i32) v (i 11) w)\n"
+                    "    (= (b i64) " lp6 ") (= (r i64) (l.add a b)) (ret r))\n"
+                    "  (block out () (ret a))))\n"))
+         (ps-w4 "((p ptr ((kind string))) (q ptr ((kind i64-vec))) (w i64) (c b1))")
+         (s-w4 (cat "(air-module w4 (func f " ps-w4 " -> (i64)\n"
+                    "  (attrs (effects read write) loop-opt)\n"
+                    "  (block e " ps-w4 " (= (a i64) " lp6 ") (br c (st) (out)))\n"
+                    "  (block st () (l.store (type i64) q (i 11) w)\n"
+                    "    (= (b i64) " lp6 ") (= (r i64) (l.add a b)) (ret r))\n"
+                    "  (block out () (ret a))))\n"))
+         (ps-w4c "((s val ((kind string))) (q ptr ((kind i64-vec))) (w i64) (c b1))")
+         (s-w4c (cat "(air-module w4c (func f " ps-w4c " -> (i64)\n"
+                     "  (attrs (effects read write) loop-opt)\n"
+                     "  (block e " ps-w4c " (= (a i64) " ls6 ") (br c (st) (out)))\n"
+                     "  (block st () (l.store (type i64) q (i 11) w)\n"
+                     "    (= (b i64) " ls6 ") (= (r i64) (l.add a b)) (ret r))\n"
+                     "  (block out () (ret a))))\n"))
+         (ps-st6 "((p ptr ((kind string))) (w i32) (c b1))")
+         (s-st6 (cat "(air-module st6 (func f " ps-st6 " -> (i64)\n"
+                     "  (attrs (effects read write) loop-opt)\n"
+                     "  (block e " ps-st6 " (= (a i64) " lp6 ") (br c (st) (out)))\n"
+                     "  (block st () (l.store (type i32) p (i 6) w)\n"
+                     "    (= (b i64) " lp6 ") (= (r i64) (l.add a b)) (ret r))\n"
+                     "  (block out () (ret a))))\n")))
+    (and (xa-air-vk-r5-ok-p s-w1 lp6 2 -1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sib-src "ptr" "(kind f64-vec)" "3") lp3 2 0)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sib-src "ptr" "(kind string)" "6") lp6 2 0)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sib-src "ptr" "(tag 2)" "6") lp6 2 0)
+         (xa-air-vk-r5-ok-p s-w4 lp6 2 -1)
+         (xa-air-vk-r5-ok-p s-w4c ls6 2 -1)
+         (xa-air-vk-r5-ok-p s-st6 lp6 2 -1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-alias-src "ptr" "string" "6") lp6 2 -1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-alias-src "ptr" "f64-vec" "3") lp3 2 -1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sxptr-src "ptr") ls6 2 -1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sib-src "val" "(kind string)" "6") lp6 1 1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-sib-src "val" "(tag 2)" "6") lp6 1 1)
+         (xa-air-vk-r5-ok-p (xa-air-vk-alias-src "val" "f64-vec" "3") lp3 1 -1))))
+
+;; Return the list of check results verifying `val` type gating on header/length kind helpers.
+(def xa-air-opt-val-kind-checks ()
+  (list (xa-air-opt-st-check (xa-air-vk-unit-a-p) "vk-unit-pvec-eparams-pcb")
+        (xa-air-opt-st-check (xa-air-vk-unit-b-p) "vk-unit-licm-ilc")
+        (xa-air-opt-st-check (xa-air-vk-ho-pass-p) "vk-pass-hoist-objlen")
+        (xa-air-opt-st-check (xa-air-vk-sxptr-pass-p) "vk-pass-w2092-sxptr")
+        (xa-air-opt-st-check (xa-air-vk-alias-pass-p) "vk-pass-w2084-alias-probe")
+        (xa-air-opt-st-check (xa-air-vk-licm-pass-p) "vk-pass-licm-ptr-len")
+        (xa-air-opt-st-check (xa-air-vk-pcb-pass-p) "vk-pass-pcb-ple-ptr-len")
+        (xa-air-opt-st-check (xa-air-vk-ilc-pass-p) "vk-pass-ilc-ptr-len")
+        (xa-air-opt-st-check (xa-air-vk-r5-e2e-p) "vk-e2e-r5-post-mod-data")))
+
+;; Standalone selftest entrypoint for `val` type gating across header/length optimizer helpers.
+(def xa-air-opt-val-kind-selftest ()
+  (let ((fails (xa-air-opt-st-collect-fails (xa-air-opt-val-kind-checks) nil)))
+    (if (null fails) t (list nil fails))))

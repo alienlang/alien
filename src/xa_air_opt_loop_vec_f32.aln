@@ -2265,11 +2265,15 @@
         (let ((tm (xa-air-blk-term blk))) (xa-air-pcb-cnt-blks blks (fx+ b 1) nb 0 (if (null tm) rc-m (xa-air-pcb-cnt-ops (xa-air-term-args tm) rc-m))))))))
 (def xa-air-pcb-cnt-fns (fns rc-m) (if (null fns) rc-m (let ((blks (xa-air-fn-blocks (car fns)))) (xa-air-pcb-cnt-fns (cdr fns) (xa-air-pcb-cnt-blks blks 0 (vec-len blks) 0 rc-m)))))
 (def xa-air-pcb-fnm (fns m) (if (null fns) m (xa-air-pcb-fnm (cdr fns) (put m (str (xa-air-fn-name (car fns))) (car fns)))))
-;; Map block-0 immutable packed-vec (`+3`) / string (`+6`) params to `(idx . off)` and block-0 length loads to `(idx . off)`.
+;; Map block-0 `val` immutable packed-vec (`+3`) / string (`+6`) params to `(idx . off)`.
 (def xa-air-pcb-ep-idx (ps (j i64) m)
   (if (null ps) m
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p)) (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3) ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
-      (xa-air-pcb-ep-idx (cdr ps) (fx+ j 1) (if (fx> off 0) (put m (xa-air-v-param-name p) (cons j off)) m)))))
+    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
+           (off (cond ((not (equal (str (xa-air-v-param-type p)) "val")) 0)
+                      ((xa-air-opt-licm-pvec-kind-p fs) 3)
+                      ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
+      (xa-air-pcb-ep-idx (cdr ps) (fx+ j 1)
+        (if (fx> off 0) (put m (xa-air-v-param-name p) (cons j off)) m)))))
 (def xa-air-pcb-b0-lens ((iv vec) (i i64) (n i64) ep-m lm)
   (if (fx>= i n) lm
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))

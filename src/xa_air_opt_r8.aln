@@ -2619,11 +2619,13 @@
 (def- xa-air-r8hl-gfp (ok-m cs-m (rem i64))
   (cond ((fx= (map-len ok-m) 0) ok-m) ((fx<= rem 0) (map))
         (t (let ((r (xa-air-r8hl-prune (map-keys ok-m) ok-m cs-m (map) nil))) (if (cdr r) (xa-air-r8hl-gfp (car r) cs-m (fx- rem 1)) (car r))))))
-;; Collect entry params `p -> expected_len_off (6 for string, 3 for pvec)` and match `(l.load i64 p off)`.
+;; Collect entry `val` params `p -> expected_len_off (6 for string, 3 for pvec)`.
 (def- xa-air-r8hl-eparams (ps m)
   (if (null ps) m
     (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
-           (off (cond ((xa-air-opt-loop-kind-p fs "string") 6) ((xa-air-opt-licm-pvec-kind-p fs) 3) (t 0))))
+           (off (cond ((not (equal (str (xa-air-v-param-type p)) "val")) 0)
+                      ((xa-air-opt-loop-kind-p fs "string") 6)
+                      ((xa-air-opt-licm-pvec-kind-p fs) 3) (t 0))))
       (xa-air-r8hl-eparams (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
 (def- xa-air-r8hl-match-ld (ins pm)
   (let ((o (xa-air-inst-op ins)))

@@ -1652,8 +1652,9 @@
                     (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)))
         ""
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-               (fs (xa-air-opt-licm-facts-of v vt)))
-          (if (and (equal off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
+               (e (xa-air-v-val-entry v vt)))
+          (if (and (equal off 6) (equal (str (nth 1 e)) "val")
+                   (xa-air-opt-loop-kind-p (nth 2 e) "string")) (cat "s:" v) ""))))))
 
 ;; Return CSE key for saturating-sub `(l.select (l.uge L k) (l.sub L k) 0)` resolved through `sub-m`, or `""`.
 (def- xa-air-ilc-sat-key (ins def-m sub-m) -> str
@@ -1668,8 +1669,10 @@
       ((or (equal op "l.xchg") (equal op "l.cas") (equal op "l.xadd") (equal op "l.xbor") (equal op "l.xband") (equal op "v.store") (equal op "l.memcpy")
            (equal op "l.memset") (equal op "l.tc.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) nil)
       ((or (equal op "l.store") (equal op "l.store.wb") (equal op "l.storex"))
-       (let ((bv (if (and (pairp rem) (eq (xa-air-v-op-tag (car rem)) 'var)) (xa-air-v-op-arg1 (car rem)) nil)))
-         (and (stringp bv) (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of bv vt)))))
+       (let* ((bv (if (and (pairp rem) (eq (xa-air-v-op-tag (car rem)) 'var))
+                    (xa-air-v-op-arg1 (car rem)) nil))
+              (e (if (stringp bv) (xa-air-v-val-entry bv vt) nil)))
+         (and (equal (str (nth 1 e)) "val") (xa-air-opt-licm-pvec-kind-p (nth 2 e)))))
       (t t))))
 ;; Single-pass O(I) check: true iff no instruction in `blks` can clobber a `(kind string)` length header.
 (def- xa-air-ilc-hdr-safe-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (n i64) vt ffi-p) -> bool
