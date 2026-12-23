@@ -1,5 +1,6 @@
-/* Private internal prototypes for Typed Alien-S leaves (`lib/touch/am_ios_leaf_s.aln`).
- * Internal to `ext/touch/ios/am_ios_reconciler.c`; never export from shared/framework binaries. */
+/* Private internal prototypes for Typed Alien-S leaves: `lib/touch/am_ios_leaf_s.aln` (am_ios_s_*, used by
+ * am_ios_reconciler.c) and `ext/touch/ios/am_uikit_leaf_s.aln` (am_uikit_s_*, --allow-fp-simd, used by
+ * AMUIKitHost.m). Never export from shared/framework binaries. */
 #ifndef AM_IOS_LEAF_S_H
 #define AM_IOS_LEAF_S_H
 #include <stdint.h>
@@ -37,6 +38,26 @@ AM_IOS_LEAF_HIDDEN int64_t am_ios_s_valid_uri(const uint8_t *buf_base, int64_t b
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_dl_op(uint8_t *fifo_base, int64_t fifo_len, const uint8_t *route_base, int64_t route_len, int64_t *meta, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_amev_write(uint8_t *dst_base, int64_t dst_len, const uint8_t *str_base, int64_t str_len, const int64_t *hdr, const int64_t *rec);
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_base, int64_t str_len, int64_t *meta);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_q4(double x);
+AM_IOS_LEAF_HIDDEN double am_uikit_s_clamp_finite(double x, double lo, double hi, double fb);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_clamp_round(double x, double lo, double hi, double fb);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pinch_q8(double scale, double start, int64_t begin);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_weight_idx(int64_t w);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_dark(int64_t rgba);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_magic_ok(const uint8_t *d_base, int64_t d_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_utf8_clamp(const uint8_t *s_base, int64_t s_len, int64_t max_bytes);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_dt_us(double ts, double last);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_plan(int64_t dur_ms, int64_t curve, int64_t flags, double *out);
+AM_IOS_LEAF_HIDDEN double am_uikit_s_kb_inset(double view_w, double view_h, double kb_y, double kb_w, double kb_h);
+AM_IOS_LEAF_HIDDEN double am_uikit_s_scroll_offset(int64_t y, int64_t base, int64_t parked, double content_h,
+                                                   double bounds_h);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
+                                               int64_t old_n, int64_t id_n, int64_t sheets);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_bits(const uint8_t *r_base, int64_t r_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_amef_next(const uint8_t *b_base, int64_t b_len, int64_t *cur);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_measure_pack(double w, double h, double line_h, int64_t max_lines,
+                                                    int64_t max_w);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_key(const uint8_t *k_base, int64_t k_len);
 #ifdef __cplusplus
 }
 #endif

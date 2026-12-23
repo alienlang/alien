@@ -3,6 +3,8 @@
 ;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
 ;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C),
 ;;; plus AMUIKitMockRuntime leaf-parity (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
+;;; Wave 10I: `ext/touch/ios/am_uikit_leaf_s.aln` (--allow-fp-simd) 7-target ELF64 + Mach-O64 audit, header parity,
+;;; and hosted ASan/UBSan/Valgrind + qemu-aarch64 differential parity vs the exact replaced AMUIKitHost* ObjC/C math.
 
 (import sh :as sh)
 (import str :as s)
@@ -51,23 +53,32 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Map `nm` to its index 0..22 in `names`, or -1 if unexpected.
+;; Return the 17 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+(def- expected-uikit-names () -> (list str)
+  (list "am_uikit_s_q4" "am_uikit_s_clamp_finite" "am_uikit_s_clamp_round" "am_uikit_s_pinch_q8"
+        "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
+        "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
+        "am_uikit_s_nav_plan" "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
+        "am_uikit_s_photo_key"))
+
+;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 23-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
-(def- mark-leaf-sym ((nm str) (seen i64)) -> i64
-  (let ((b (leaf-bit nm (expected-leaf-names) 0)))
+;; Mark `nm` in the `seen` bit mask over `names`; returns -1 on unexpected or duplicate leaf symbol.
+(def- mark-leaf-sym ((nm str) (seen i64) (names (list str))) -> i64
+  (let ((b (leaf-bit nm names 0)))
     (if (fx< b 0)
       -1
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and exact 23 N_PEXT|N_EXT|N_SECT `_am_ios_s_*` leaves.
-(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and every `_<pfx>*` leaf is N_PEXT|N_EXT|N_SECT.
+(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)
+                       (pfx str) (names (list str))) -> i64
   (if (fx>= i nsyms)
     seen
     (let* ((e (fx+ symoff (fx* i 16)))
@@ -76,18 +87,18 @@
            (is-stab (not (fx= (fxand n-type 224) 0)))
            (kind (fxand n-type 14)))
       (cond
-        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen))
+        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen pfx names))
         ((fx= kind 0) -1)
         (t (let ((nm (cstr-at bs (fx+ stroff n-strx) strend)))
-             (if (s/starts-with nm "_am_ios_s_")
+             (if (s/starts-with nm (cat "_" pfx))
                (let ((nseen (if (and (fx= kind 14) (fx= (fxand n-type 17) 17))
-                              (mark-leaf-sym (sub nm 1 (len nm)) seen)
+                              (mark-leaf-sym (sub nm 1 (len nm)) seen names)
                               -1)))
-                 (if (fx< nseen 0) -1 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) nseen)))
-               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen))))))))
+                 (if (fx< nseen 0) -1 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) nseen pfx names)))
+               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen pfx names))))))))
 
 ;; Walk Mach-O64 load commands looking for LC_SYMTAB (cmd=2) and audit its symbol table.
-(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64)) -> i64
+(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64) (pfx str) (names (list str))) -> i64
   (cond
     ((fx<= left 0) -1)
     ((fx> (fx+ pos 8) cmd-end) -1)
@@ -109,13 +120,15 @@
                      (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
                      (fx> stroff blen) (fx> strsz (fx- blen stroff)))
                  -1)
-                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0) 8388607)
+                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0 pfx names)
+                      (fx- (fxshl 1 (len names)) 1))
                  0)
                 (t -1)))))
-         (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1))))))))
+         (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1) pfx names)))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 23 STB_GLOBAL+STV_HIDDEN `am_ios_s_*` leaves.
-(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and every `<pfx>*` leaf is STB_GLOBAL+STV_HIDDEN.
+(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)
+                     (pfx str) (names (list str))) -> i64
   (if (fx>= i nsyms)
     seen
     (let* ((e (fx+ symoff (fx* i entsz)))
@@ -126,21 +139,21 @@
       (if (fx= st-shndx 0)
         -1
         (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
-          (if (s/starts-with nm "am_ios_s_")
+          (if (s/starts-with nm pfx)
             (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
-                           (mark-leaf-sym nm seen)
+                           (mark-leaf-sym nm seen names)
                            -1)))
-              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
-            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
+              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen pfx names)))
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen pfx names)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 23 STB_GLOBAL+STV_HIDDEN leaves.
-(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exactly `names` STB_GLOBAL+STV_HIDDEN leaves.
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (pfx str) (names (list str))) -> i64
   (if (fx>= i shnum)
     -1
     (let* ((sh (fx+ shoff (fx* i shent)))
            (shtype (rd-u32 bs (fx+ sh 4))))
       (if (not (fx= shtype 2))
-        (audit-elf-symtab bs shoff shent shnum (fx+ i 1))
+        (audit-elf-symtab bs shoff shent shnum (fx+ i 1) pfx names)
         (let* ((symoff (rd-u64 bs (fx+ sh 24)))
                (symsz (rd-u64 bs (fx+ sh 32)))
                (stridx (rd-u32 bs (fx+ sh 40)))
@@ -154,12 +167,13 @@
                    (strsz (rd-u64 bs (fx+ str-sh 32))))
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
-                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 8388607)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0 pfx names)
+                      (fx- (fxshl 1 (len names)) 1))
                  0)
                 (t -1)))))))))
 
-;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exact 23 hidden (`STV_HIDDEN`/`N_PEXT`) leaves.
-(def- verify-obj ((obj str) (fmt i64) (want-mach i64)) -> i64 (!fs-ro)
+;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exactly `names` hidden (STV_HIDDEN/N_PEXT) leaves.
+(def- verify-obj ((obj str) (fmt i64) (want-mach i64) (pfx str) (names (list str))) -> i64 (!fs-ro)
   (let* ((bs (read-file obj)) (blen (len bs)))
     (cond
       ((fx< blen 64) -1)
@@ -168,14 +182,14 @@
          (if (or (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1)))
                  (fx< szcmds 0) (fx> szcmds (fx- blen 32)))
            -1
-           (audit-macho-cmds bs 32 (fx+ 32 szcmds) ncmds))))
+           (audit-macho-cmds bs 32 (fx+ 32 szcmds) ncmds pfx names))))
       ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
       ;; ELFCLASS64 (byte 4 == 2), ELFDATA2LSB (byte 5 == 1), ET_REL (u16@16 == 1), e_machine == want-mach.
       ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
       (t (let ((shoff (rd-u64 bs 40)) (shent (rd-u16 bs 58)) (shnum (rd-u16 bs 60)))
            (if (or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff)))
              -1
-             (audit-elf-symtab bs shoff shent shnum 0)))))))
+             (audit-elf-symtab bs shoff shent shnum 0 pfx names)))))))
 
 ;; Compile and verify each target spec `(tgt extra fmt arch)` with `--hidden`; returns -1 on fail, else 0.
 (def- run-target-specs ((alien str) (src str) (wd str) (hdr str)
@@ -189,7 +203,7 @@
            (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach) -1)))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach "am_ios_s_" (expected-leaf-names)) -1)))
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] test_ios_leaf_s target " tgt " (rc=" (str (at rc 0)) "):\n" (at rc 1) (at rc 2))) -1)
         (progn
@@ -224,17 +238,17 @@
           (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
         nil))))
 
-;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
-(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+;; Audit AArch64 disassembly of `obj` for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-disasm ((obj str) (label str)) -> i64 (!io !exec)
   (if-some (aod (find-a64-objdump))
-    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o")) ""))
+    (let* ((ra (sh/exec-cmd (list aod "-d" obj) ""))
            (oa (at ra 1))
            (ok (and (fx= (at ra 0) 0)
                     (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
                     (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
       (if ok
-        (progn (print "[OK] test_ios_leaf_s (AArch64 disasm: 0 x18/x28)") 0)
-        (progn (print-err "[FAIL] test_ios_leaf_s: AArch64 disassembly touches x18/x28") -1)))
+        (progn (print (cat "[OK] test_ios_leaf_s (" label " AArch64 disasm: 0 x18/x28)")) 0)
+        (progn (print-err (cat "[FAIL] test_ios_leaf_s: " label " AArch64 disassembly touches x18/x28")) -1)))
     (progn (print "[SKIP] test_ios_leaf_s (AArch64 disasm): no AArch64-capable objdump found") 1)))
 
 ;; Determine canonical Alien host target for native C11 link checks.
@@ -820,11 +834,833 @@
          (mut (cat (sub bs 0 47) " " (sub bs 48 (len bs)))))
     (write-file bad-o mut)
     (if (and (fx= (byte bs 47) 0) (fx= (byte mut 47) 32)
-             (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62) 0)))
+             (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62 "am_ios_s_" (expected-leaf-names)) 0)))
       (progn (print "[OK] test_ios_leaf_s (ELF64 bit-61 e_shoff corruption rejected fail-closed)") 0)
       (progn (print-err "[FAIL] test_ios_leaf_s: bit-61 corrupted ELF64 e_shoff was not rejected") -1))))
 
-;; Entry point: verify 5 ELF64+Mach-O64 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind, OOM wrap.
+;; Hosted (libc/libm) prelude for the am_uikit_s_* parity driver; includes real reconciler ABI headers.
+(def- uikit-drv-pre-host ((emit-h str) (rgb str) (fp str) (nbytes str)) -> str
+  (cat
+    "#include <math.h>\n"
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "#include \"am_ios_reconciler.h\"\n"
+    "#include \"" emit-h "\"\n"
+    "#include \"am_ios_leaf_s.h\"\n"
+    "#include \"" emit-h "\"\n"
+    "#define RLLROUND(x) llround(x)\n"
+    "#define RCEIL(x) ceil(x)\n"
+    "#define RINF INFINITY\n"
+    "#define HAVE_FMA_REF 1\n"
+    "#define AM_HOSTED_ABI 1\n"
+    "#define RGB_STEP " rgb "U\n"
+    "#define FP_ITERS " fp "\n"
+    "#define BYTE_ITERS " nbytes "\n"
+    "static void out_s(const char *s) { fputs(s, stdout); }\n"
+    "static void out_i(int64_t v) { printf(\"%lld\", (long long)v); }\n"))
+
+;; Freestanding AArch64 (no libc, raw syscalls) prelude for the am_uikit_s_* parity driver under qemu.
+(def- uikit-drv-pre-free ((emit-h str) (rgb str) (fp str) (nbytes str)) -> str
+  (cat
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include \"" emit-h "\"\n"
+    "#include \"am_ios_leaf_s.h\"\n"
+    "#define RLLROUND(x) __builtin_llround(x)\n"
+    "#define RCEIL(x) __builtin_ceil(x)\n"
+    "#define RINF __builtin_inf()\n"
+    "#define isfinite(x) __builtin_isfinite(x)\n"
+    "#define isnan(x) __builtin_isnan(x)\n"
+    "#define RGB_STEP " rgb "U\n"
+    "#define FP_ITERS " fp "\n"
+    "#define BYTE_ITERS " nbytes "\n"
+    "static long sys3(long n, long a, long b, long c) {\n"
+    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+    "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n"
+    "  return x0;\n"
+    "}\n"
+    "static void out_s(const char *s) { long n = 0; while (s[n] != 0) n++; (void)sys3(64, 1, (long)s, n); }\n"
+    "static void out_i(int64_t v) {\n"
+    "  char b[24]; int p = 23; uint64_t u = (v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; b[p] = 0;\n"
+    "  do { b[--p] = (char)('0' + (int)(u % 10u)); u /= 10u; } while (u != 0u);\n"
+    "  if (v < 0) b[--p] = '-';\n"
+    "  out_s(b + p);\n"
+    "}\n"
+    "void *memset(void *d, int c, size_t n) {\n"
+    "  volatile uint8_t *q = (volatile uint8_t *)d; for (size_t i = 0; i < n; i++) q[i] = (uint8_t)c; return d;\n"
+    "}\n"
+    "void *memcpy(void *d, const void *s, size_t n) {\n"
+    "  volatile uint8_t *q = (volatile uint8_t *)d; const uint8_t *p = (const uint8_t *)s;\n"
+    "  for (size_t i = 0; i < n; i++) q[i] = p[i];\n"
+    "  return d;\n"
+    "}\n"
+    "int memcmp(const void *a, const void *b, size_t n) {\n"
+    "  const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;\n"
+    "  for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;\n"
+    "  return 0;\n"
+    "}\n"
+    "int main(void);\n"
+    "__attribute__((noreturn, used)) void _start(void) { int rc = main(); (void)sys3(93, rc, 0, 0); for (;;) { } }\n"))
+
+;; am_uikit_s_* parity driver C source (exact C transliterations of the replaced AMUIKitHost* math, part 1).
+(def- uikit-drv-ref-1 () -> str
+  (cat
+    "/* Exact transliterations of the replaced AMUIKitHost*.{m,h} math (CGFloat == double on LP64 Apple). */\n"
+    "typedef double CGFloat;\n"
+    "#define RMAX(a, b) ((a) > (b) ? (a) : (b))\n"
+    "#define RMIN(a, b) ((a) < (b) ? (a) : (b))\n"
+    "#define RPI 3.14159265358979323846\n"
+    "#define CHK(c, k) do { if (!(c)) { out_s(\"UIKIT PARITY FAIL \"); out_i(k); out_s(\"\\n\"); return (k); } } whil"
+    "e (0)\n"
+    "typedef struct { uint32_t screen_id; uint32_t root_node_id; uint8_t pres_kind; const uint8_t *title_utf8;\n"
+    "                 uint16_t title_len; } MirrorPres;\n"
+    "_Static_assert(sizeof(MirrorPres) == 32U && offsetof(MirrorPres, root_node_id) == 4U &&\n"
+    "               offsetof(MirrorPres, pres_kind) == 8U && offsetof(MirrorPres, title_utf8) == 16U &&\n"
+    "               offsetof(MirrorPres, title_len) == 24U, \"AmIosPresentation mirror ABI\");\n"
+    "#ifdef AM_HOSTED_ABI\n"
+    "_Static_assert(sizeof(AmIosPresentation) == sizeof(MirrorPres) && offsetof(AmIosPresentation, screen_id) == 0U &"
+    "&\n"
+    "               offsetof(AmIosPresentation, pres_kind) == offsetof(MirrorPres, pres_kind) &&\n"
+    "               sizeof(((AmIosPresentation *)0)->screen_id) == 4U && sizeof(((AmIosPresentation *)0)->pres_kind) "
+    "== 1U &&\n"
+    "               AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U && AM_ANIM_CURVE_LINEAR == 0 &&"
+    "\n"
+    "               AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 && AM_ANIM_CURVE_SPRING_BOUNCY"
+    " == 3,\n"
+    "               \"real AmIosPresentation / wire enum ABI pinned by am_uikit_leaf_s\");\n"
+    "#endif\n"
+    "static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;\n"
+    "static uint64_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }\n"
+    "static double bits_d(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }\n"
+    "static uint64_t d_bits(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }\n"
+    "static int same_d(double a, double b) { return d_bits(a) == d_bits(b) || (a != a && b != b); }\n"
+    "static const double SPEC[] = {0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 0.03125, -0.03125, 0.0937, 1e-310, -1e-310,\n"
+    "                              134217727.96875, 134217727.97, -134217728.0, -134217728.03, 1e300, -1e300,\n"
+    "                              0.01, 1000.0, 999.9999, 0.009999, 16.0, 4096.0, 32767.0, -32767.0, 32767.5};\n"
+    "#define NSPEC ((int)(sizeof(SPEC) / sizeof(SPEC[0])))\n"
+    "/* Random double: specials, inf/NaN, half-ulp neighbours of x.5/16 boundaries, raw bit patterns, moderate values"
+    ". */\n"
+    "static double rnd_d(void) {\n"
+    "  uint64_t r = rnd(), k = r % 8U;\n"
+    "  if (k == 0U) return SPEC[(r >> 8) % (uint64_t)NSPEC];\n"
+    "  if (k == 1U) return ((r >> 8) & 3U) == 0U ? bits_d(0x7FF0000000000000ULL)\n"
+    "                     : ((r >> 8) & 3U) == 1U ? bits_d(0xFFF0000000000000ULL) : bits_d(0x7FF8000000000001ULL | r)"
+    ";\n"
+    "  if (k == 2U || k == 3U) {\n"
+    "    int64_t q = (int64_t)(rnd() % 200001U) - 100000;\n"
+    "    double base = ((double)q + 0.5) / 16.0;\n"
+    "    int64_t nudge = (int64_t)((r >> 8) % 5U) - 2;\n"
+    "    return bits_d(d_bits(base) + (uint64_t)nudge);\n"
+    "  }\n"
+    "  if (k == 4U) return bits_d(rnd());\n"
+    "  if (k == 5U) return ((double)(int64_t)(rnd() % 2000001U) - 1000000.0) / 7.0;\n"
+    "  return ((double)(int64_t)(rnd() % 20000001U) - 10000000.0) / 1024.0;\n"
+    "}\n"
+    "static CGFloat ref_clampFinite(CGFloat x, CGFloat lo, CGFloat hi, CGFloat fallback) {\n"
+    "  if (!isfinite(x)) return fallback;\n"
+    "  return x < lo ? lo : (x > hi ? hi : x);\n"
+    "}\n"
+    "static int32_t ref_q4(CGFloat x) {\n"
+    "  CGFloat units = x * 16.0;\n"
+    "  if (isnan(units)) return 0;\n"
+    "  if (!isfinite(units)) return units > 0 ? INT32_MAX : INT32_MIN;\n"
+    "  return (int32_t)RLLROUND(ref_clampFinite(units, (CGFloat)INT32_MIN, (CGFloat)INT32_MAX, 0.0));\n"
+    "}\n"
+    "static int32_t ref_pinch(CGFloat scale, CGFloat start, int begin) {\n"
+    "  CGFloat startScale = ref_clampFinite(start, 0.01, 1000.0, 1.0);\n"
+    "  CGFloat relScale = begin ? 1.0 : (ref_clampFinite(scale, 0.01, 1000.0, startScale) / startScale);\n"
+    "  return (int32_t)RLLROUND(ref_clampFinite(relScale * 256.0, 16.0, 4096.0, 256.0));\n"
+    "}\n"
+    "static uint64_t ref_measure(CGFloat w, CGFloat h, CGFloat lh, uint16_t ml, int32_t mw) {\n"
+    "  if (ml && h > lh * ml)\n"
+    "    h = lh * ml;\n"
+    "  int32_t rw = RMIN(mw, ref_q4(RCEIL(w)));\n"
+    "  int32_t rh = ref_q4(RCEIL(h));\n"
+    "  return ((uint64_t)(uint32_t)rw << 32) | (uint32_t)rh;\n"
+    "}\n"
+    "/* AMUIKitHostAnim.h AM_ANIM_PROP_OPACITY_Q8 / AM_ANIM_PROP_RADIUS_Q4 clamps. */\n"
+    "static CGFloat ref_alpha(int32_t v) {\n"
+    "  CGFloat a = (CGFloat)v / 256.0;\n"
+    "  if (a < 0.0) a = 0.0;\n"
+    "  if (a > 1.0) a = 1.0;\n"
+    "  return a;\n"
+    "}\n"
+    "static CGFloat ref_radius(int32_t v) {\n"
+    "  CGFloat r = (CGFloat)v / 16.0;\n"
+    "  return (r < 0.0) ? 0.0 : r;\n"
+    "}\n"
+    "/* dispatchCommittedEffects record walk: logs (eid, payload, lf, plen) of each native \"svc\\nbody\" record. */"
+    "\n"
+    "static int ref_amef(const uint8_t *b, size_t len, uint32_t count, int64_t *log, int cap) {\n"
+    "  size_t pos = 16;\n"
+    "  int k = 0;\n"
+    "  for (uint32_t i = 0; i < count && pos + 8 <= len; ++i) {\n"
+    "    uint32_t eid = (uint32_t)b[pos] | ((uint32_t)b[pos + 1] << 8) | ((uint32_t)b[pos + 2] << 16) |\n"
+    "                   ((uint32_t)b[pos + 3] << 24);\n"
+    "    uint8_t kind = b[pos + 4];\n"
+    "    uint16_t plen = (uint16_t)(b[pos + 6] | (b[pos + 7] << 8));\n"
+    "    pos += 8;\n"
+    "    if (pos + plen > len) break;\n"
+    "    if (kind == 6) {\n"
+    "      const uint8_t *p = b + pos;\n"
+    "      uint16_t lf = 0;\n"
+    "      while (lf < plen && p[lf] != 0x0A) lf++;\n"
+    "      if (lf < plen && k + 4 <= cap) {\n"
+    "        log[k] = eid; log[k + 1] = (int64_t)pos; log[k + 2] = lf; log[k + 3] = plen;\n"
+    "        k += 4;\n"
+    "      }\n"
+    "    }\n"
+    "    pos += plen;\n"
+    "  }\n"
+    "  return k;\n"
+    "}\n"
+    "static int ref_weight(int32_t w) {\n"
+    "  if (w >= 800) return 5;\n"
+    "  if (w >= 700) return 4;\n"
+    "  if (w >= 600) return 3;\n"
+    "  if (w >= 500) return 2;\n"
+    "  if (w <= 300) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int ref_dark(int32_t x) {\n"
+    "  uint32_t u = (uint32_t)x;\n"
+    "  double r = (double)((u >> 24) & 0xFF) / 255.0;\n"
+    "  double g = (double)((u >> 16) & 0xFF) / 255.0;\n"
+    "  double b = (double)((u >> 8) & 0xFF) / 255.0;\n"
+    "  return (0.299 * r + 0.587 * g + 0.114 * b) < 0.28;\n"
+    "}\n"))
+
+;; am_uikit_s_* parity driver C source (exact C transliterations of the replaced AMUIKitHost* math, part 2).
+(def- uikit-drv-ref-2 () -> str
+  (cat
+    "static int ref_img(const uint8_t *b, size_t n) {\n"
+    "  if (!b || n < 16) return 0;\n"
+    "  if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return 1;\n"
+    "  static const uint8_t pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};\n"
+    "  if (memcmp(b, pngSig, 8) != 0) return 0;\n"
+    "  size_t off = 8;\n"
+    "  while (off + 12 <= n) {\n"
+    "    uint32_t clen = ((uint32_t)b[off] << 24) | ((uint32_t)b[off + 1] << 16) |\n"
+    "                    ((uint32_t)b[off + 2] << 8) | (uint32_t)b[off + 3];\n"
+    "    if (memcmp(b + off + 4, \"acTL\", 4) == 0) return 0;\n"
+    "    if (memcmp(b + off + 4, \"IDAT\", 4) == 0 || memcmp(b + off + 4, \"IEND\", 4) == 0) return 1;\n"
+    "    if ((uint64_t)clen + 12ULL > (uint64_t)(n - off)) return 0;\n"
+    "    off += (size_t)clen + 12U;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "static uint16_t ref_utf8(const uint8_t *bytes, size_t len, uint16_t maxBytes) {\n"
+    "  if (!bytes || len == 0) return 0;\n"
+    "  size_t n = RMIN(len, (size_t)maxBytes);\n"
+    "  if (n < len) {\n"
+    "    while (n > 0 && (bytes[n] & 0xC0U) == 0x80U) n--;\n"
+    "  }\n"
+    "  return (uint16_t)n;\n"
+    "}\n"
+    "static uint32_t ref_dt(double ts, double last) {\n"
+    "  uint32_t dtUs = 8333U;\n"
+    "  if (isfinite(ts)) {\n"
+    "    if (last > 0.0 && ts > last) {\n"
+    "      double d = (ts - last) * 1e6;\n"
+    "      if (d < 1000.0) d = 1000.0;\n"
+    "      if (d > 33333.0) d = 33333.0;\n"
+    "      dtUs = (uint32_t)d;\n"
+    "    }\n"
+    "  }\n"
+    "  return dtUs;\n"
+    "}\n"
+    "static int ref_plan(int32_t durMs, int32_t curve, int skip, int isColorOrAlpha, int reduceMotion, double o[3]) {"
+    "\n"
+    "  if (skip || durMs <= 0) return 0;\n"
+    "  if (reduceMotion) {\n"
+    "    if (!isColorOrAlpha) return 0;\n"
+    "    if (durMs > 150) durMs = 150;\n"
+    "  }\n"
+    "  double dur = (double)durMs / 1000.0;\n"
+    "  if (isColorOrAlpha && (curve == 2 || curve == 3)) curve = 1;\n"
+    "  o[0] = dur;\n"
+    "  if (curve == 2 || curve == 3) {\n"
+    "    CGFloat zeta = (curve == 3) ? 0.62 : 0.86;\n"
+    "    CGFloat omega = (CGFloat)(2.0 * RPI / RMAX(0.016, dur));\n"
+    "    o[1] = omega * omega;\n"
+    "    o[2] = 2.0 * zeta * omega;\n"
+    "    return 1;\n"
+    "  }\n"
+    "  return curve == 0 ? 2 : 3;\n"
+    "}\n"
+    "static CGFloat ref_kb(CGFloat vw, CGFloat vh, CGFloat y, CGFloat w, CGFloat h) {\n"
+    "  CGFloat occ = RMAX(0.0, vh - y);\n"
+    "  int docked = (w >= vw - 2.0) && ((y + h) >= vh - 2.0);\n"
+    "  return docked ? occ : 0.0;\n"
+    "}\n"
+    "static CGFloat ref_scroll(int64_t y, int64_t base, int parked, CGFloat ch, CGFloat bh) {\n"
+    "  CGFloat maxY = RMAX(0, ch - bh);\n"
+    "  /* Saturating y - base (the old (CGFloat)(y - base) was signed-overflow UB at the extremes). */\n"
+    "  int64_t d = (base < 0 && y > INT64_MAX + base) ? INT64_MAX\n"
+    "            : (base > 0 && y < INT64_MIN + base) ? INT64_MIN : y - base;\n"
+    "  CGFloat offset = parked ? 0 : (CGFloat)d / 16.0;\n"
+    "  return RMIN(maxY, RMAX(0, offset));\n"
+    "}\n"
+    "/* ui_present: samePrefix && no sheets && allNav -> 1, isNavPop -> 2, else 0 (prevTop stays an ObjC check). */\n"
+    "static int ref_nav(const MirrorPres *es, uint32_t depth, const uint32_t *oldIds, uint32_t oldNavCount, uint32_t "
+    "sheets) {\n"
+    "  int samePrefix = (depth >= oldNavCount && oldNavCount > 0);\n"
+    "  if (samePrefix) {\n"
+    "    for (uint32_t i = 0; i < oldNavCount; i++) {\n"
+    "      if (oldIds[i] != es[i].screen_id || es[i].pres_kind != 1) { samePrefix = 0; break; }\n"
+    "    }\n"
+    "  }\n"
+    "  if (samePrefix && sheets == 0) {\n"
+    "    int allNav = 1;\n"
+    "    for (uint32_t i = 0; i < depth; i++) {\n"
+    "      if (es[i].pres_kind != 1) { allNav = 0; break; }\n"
+    "    }\n"
+    "    if (allNav) return 1;\n"
+    "  }\n"
+    "  int isNavPop = (oldNavCount > depth && sheets == 0);\n"
+    "  if (isNavPop) {\n"
+    "    for (uint32_t i = 0; i < depth; i++) {\n"
+    "      if (oldIds[i] != es[i].screen_id || es[i].pres_kind != 1) { isNavPop = 0; break; }\n"
+    "    }\n"
+    "  }\n"
+    "  return isNavPop ? 2 : 0;\n"
+    "}\n"
+    "static int str_eq(const uint8_t *s, size_t n, const char *lit) {\n"
+    "  size_t k = 0;\n"
+    "  while (lit[k] != 0) k++;\n"
+    "  return n == k && (n == 0 || memcmp(s, lit, n) == 0);\n"
+    "}\n"
+    "static const char *const ROLES[11] = {\"chrome:root\", \"chrome:nav\", \"chrome:tabbar\", \"chrome:glass_pill\","
+    "\n"
+    "                                      \"chrome:tab_active\", \"chrome:chip\", \"chrome:chip_active\",\n"
+    "                                      \"chrome:action_btn\", \"chrome:fab\", \"chrome:card\", \"chrome:heart_bur"
+    "st\"};\n"
+    "/* Removed chromeOwnsBackground / chromeOwnsBorder / isTintedChromeRole / clip / tap-pop string predicates. */\n"
+    "static int64_t ref_chrome(const uint8_t *s, size_t n) {\n"
+    "  int64_t id = 0;\n"
+    "  for (int i = 0; i < 11; i++) if (str_eq(s, n, ROLES[i])) id = i + 1;\n"
+    "  int bg = str_eq(s, n, \"chrome:nav\") || str_eq(s, n, \"chrome:tabbar\") || str_eq(s, n, \"chrome:glass_pill\""
+    ") ||\n"
+    "           str_eq(s, n, \"chrome:tab_active\") || str_eq(s, n, \"chrome:chip\") || str_eq(s, n, \"chrome:chip_ac"
+    "tive\") ||\n"
+    "           str_eq(s, n, \"chrome:action_btn\") || str_eq(s, n, \"chrome:fab\");\n"
+    "  int border = str_eq(s, n, \"chrome:glass_pill\") || str_eq(s, n, \"chrome:chip\") ||\n"
+    "               str_eq(s, n, \"chrome:chip_active\") || str_eq(s, n, \"chrome:card\");\n"
+    "  int tint = str_eq(s, n, \"chrome:tab_active\") || str_eq(s, n, \"chrome:chip_active\");\n"
+    "  int noclip = str_eq(s, n, \"chrome:root\") || str_eq(s, n, \"chrome:nav\") || str_eq(s, n, \"chrome:tabbar\");"
+    "\n"
+    "  int pop = str_eq(s, n, \"chrome:action_btn\") || str_eq(s, n, \"chrome:fab\") || str_eq(s, n, \"chrome:chip\")"
+    " ||\n"
+    "            str_eq(s, n, \"chrome:chip_active\") || str_eq(s, n, \"chrome:tab_active\");\n"
+    "  return id | (bg ? 0x100 : 0) | (border ? 0x200 : 0) | (tint ? 0x400 : 0) | (noclip ? 0x800 : 0) |\n"
+    "         (pop ? 0x1000 : 0);\n"
+    "}\n"))
+
+;; am_uikit_s_* parity driver C source (exact C transliterations of the replaced AMUIKitHost* math, part 3).
+(def- uikit-drv-ref-3 () -> str
+  (cat
+    "/* Removed parseStrictDecimalDigits + prefetchBundledPhotoSiblings prefix/zero-pad derivation (ASCII keys). */\n"
+    "static int64_t ref_photo(const uint8_t *s, size_t len) {\n"
+    "  if (len < 6 || memcmp(s, \"photo_\", 6) != 0) return -1;\n"
+    "  const uint8_t *num = s + 6;\n"
+    "  size_t n = len - 6;\n"
+    "  if (n == 0 || n > 9) return -1;\n"
+    "  int64_t val = 0;\n"
+    "  for (size_t i = 0; i < n; ++i) {\n"
+    "    if (num[i] < '0' || num[i] > '9') return -1;\n"
+    "    val = val * 10 + (int64_t)(num[i] - '0');\n"
+    "  }\n"
+    "  int zeroPadded = (n >= 2 && num[0] == '0');\n"
+    "  return val | ((int64_t)n << 32) | ((int64_t)zeroPadded << 40);\n"
+    "}\n"))
+
+;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 1).
+(def- uikit-drv-chk-1 () -> str
+  (cat
+    "static int t_fp(int64_t iters) {\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    double x = rnd_d(), y = rnd_d();\n"
+    "    CHK(am_uikit_s_q4(x) == (int64_t)ref_q4(x), 1);\n"
+    "    CHK(same_d(am_uikit_s_clamp_finite(x, 0.01, 1000.0, 1.0), ref_clampFinite(x, 0.01, 1000.0, 1.0)), 2);\n"
+    "    CHK(same_d(am_uikit_s_clamp_finite(x, -y, y, 7.0), ref_clampFinite(x, -y, y, 7.0)), 3);\n"
+    "    CHK((int16_t)am_uikit_s_clamp_round(x, -32767.0, 32767.0, 0.0) ==\n"
+    "        (int16_t)RLLROUND(ref_clampFinite(x, -32767.0, 32767.0, 0.0)), 4);\n"
+    "    CHK(am_uikit_s_pinch_q8(x, y, (int64_t)(i & 1)) == (int64_t)ref_pinch(x, y, (int)(i & 1)), 5);\n"
+    "    CHK(am_uikit_s_pinch_q8(x / 64.0, y / 64.0, 0) == (int64_t)ref_pinch(x / 64.0, y / 64.0, 0), 6);\n"
+    "    CHK(am_uikit_s_anim_dt_us(x, y) == (int64_t)ref_dt(x, y), 7);\n"
+    "    CHK(am_uikit_s_anim_dt_us(y + x / 1e6, y) == (int64_t)ref_dt(y + x / 1e6, y), 8);\n"
+    "    double vw = rnd_d(), vh = rnd_d(), h0 = rnd_d(), h = RMAX(0.0, h0);\n"
+    "    CHK(same_d(am_uikit_s_kb_inset(vw, vh, x, y, h), ref_kb(vw, vh, x, y, h)), 9);\n"
+    "    CHK(same_d(am_uikit_s_kb_inset(390.0, 844.0, 844.0 - x, 390.0 - (double)(i & 3), RMAX(0.0, x)),\n"
+    "               ref_kb(390.0, 844.0, 844.0 - x, 390.0 - (double)(i & 3), RMAX(0.0, x))), 10);\n"
+    "    int64_t sy = (int64_t)(rnd() >> 3) - (int64_t)(1LL << 60), sb = (int64_t)(rnd() >> 3) - (int64_t)(1LL << 60)"
+    ";\n"
+    "    if ((i & 3) == 0) { sy = (int64_t)(rnd() % 400001U); sb = (int64_t)(rnd() % 200001U); }\n"
+    "    if ((i & 15) == 5) { sy = (int64_t)rnd(); sb = (int64_t)rnd(); }\n"
+    "    CHK(same_d(am_uikit_s_scroll_offset(sy, sb, (int64_t)(i & 7) == 7, x, y),\n"
+    "               ref_scroll(sy, sb, (i & 7) == 7, x, y)), 11);\n"
+    "  }\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    double w = rnd_d(), h = rnd_d(), lh = (i & 1) ? rnd_d() : (double)(rnd() % 64U) / 3.0;\n"
+    "    uint16_t ml = (uint16_t)((i & 2) ? rnd() : rnd() % 6U);\n"
+    "    int32_t mw = (int32_t)((i & 4) ? rnd() : rnd() % 100000U);\n"
+    "    CHK((uint64_t)am_uikit_s_measure_pack(w, h, lh, ml, mw) == ref_measure(w, h, lh, ml, mw), 14);\n"
+    "    CHK((uint64_t)am_uikit_s_measure_pack(w / 4096.0, h / 4096.0, lh, ml, mw) ==\n"
+    "        ref_measure(w / 4096.0, h / 4096.0, lh, ml, mw), 15);\n"
+    "    int32_t v = (int32_t)rnd();\n"
+    "    if ((i & 1) == 0) v = (int32_t)(rnd() % 600U) - 200;\n"
+    "    CHK(same_d(am_uikit_s_clamp_finite((CGFloat)v / 256.0, 0.0, 1.0, 0.0), ref_alpha(v)), 16);\n"
+    "    CHK(same_d(am_uikit_s_clamp_finite((CGFloat)v / 16.0, 0.0, RINF, 0.0), ref_radius(v)), 17);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_q4(bits_d(0x7FF8000000000000ULL)) == 0 && am_uikit_s_q4(1e300) == INT32_MAX, 12);\n"
+    "  CHK(am_uikit_s_q4(-1e300) == INT32_MIN && am_uikit_s_q4(0.03125) == 1 && am_uikit_s_q4(-0.03125) == -1, 13);\n"
+    "  CHK(same_d(am_uikit_s_scroll_offset(INT64_MAX, INT64_MIN, 0, 1e300, 0.0), (double)INT64_MAX / 16.0), 18);\n"
+    "  CHK(am_uikit_s_scroll_offset(INT64_MIN, INT64_MAX, 0, 1e300, 0.0) == 0.0, 19);\n"
+    "  CHK(same_d(am_uikit_s_scroll_offset(INT64_MAX, INT64_MIN, 0, 1e300, 0.0),\n"
+    "             ref_scroll(INT64_MAX, INT64_MIN, 0, 1e300, 0.0)), 191);\n"
+    "  return 0;\n"
+    "}\n"
+    "#ifdef HAVE_FMA_REF\n"
+    "static int64_t g_fma_diff = 0;\n"
+    "#endif\n"
+    "static int t_int(void) {\n"
+    "  for (int32_t w = -3000; w <= 3000; w++) CHK(am_uikit_s_weight_idx(w) == ref_weight(w), 20);\n"
+    "  CHK(am_uikit_s_weight_idx(INT32_MIN) == 0 && am_uikit_s_weight_idx(INT32_MAX) == 5, 21);\n"
+    "  for (uint32_t c = 0; c < (1U << 24); c += RGB_STEP) {\n"
+    "    int32_t x = (int32_t)((c << 8) | (uint32_t)(rnd() & 255U));\n"
+    "    CHK(am_uikit_s_rgba_dark(x) == ref_dark(x), 22);\n"
+    "#ifdef HAVE_FMA_REF\n"
+    "    uint32_t u = (uint32_t)x;\n"
+    "    double r = (double)((u >> 24) & 0xFF) / 255.0, g = (double)((u >> 16) & 0xFF) / 255.0;\n"
+    "    double b = (double)((u >> 8) & 0xFF) / 255.0;\n"
+    "    g_fma_diff += (fma(0.114, b, fma(0.587, g, 0.299 * r)) < 0.28) != ref_dark(x);\n"
+    "#endif\n"
+    "  }\n"
+    "  for (int32_t d = -20; d <= 2100; d += (d < 200 ? 1 : 37)) {\n"
+    "    for (int32_t c = -1; c <= 5; c++) {\n"
+    "      for (int f = 0; f < 8; f++) {\n"
+    "        double lo[3] = {-1.0, -1.0, -1.0}, ro[3] = {-1.0, -1.0, -1.0};\n"
+    "        int64_t lm = am_uikit_s_anim_plan(d, c, f, lo);\n"
+    "        int rm = ref_plan(d, c, f & 1, (f & 2) != 0, (f & 4) != 0, ro);\n"
+    "        CHK(lm == rm, 24);\n"
+    "        CHK(rm == 0 || same_d(lo[0], ro[0]), 25);\n"
+    "        CHK(rm != 1 || (same_d(lo[1], ro[1]) && same_d(lo[2], ro[2])), 26);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(am_uikit_s_anim_plan(300, 2, 0, NULL) == -1 && am_uikit_s_anim_plan(INT32_MAX, 3, 0, (double[3]){0}) == 1,"
+    " 27);\n"
+    "  return 0;\n"
+    "}\n"
+    "static int t_bytes(int64_t iters) {\n"
+    "  uint8_t buf[96];\n"
+    "  static const uint8_t png[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};\n"
+    "  static const char *const tys[6] = {\"IHDR\", \"acTL\", \"IDAT\", \"IEND\", \"tEXt\", \"fcTL\"};\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    size_t n = (size_t)(rnd() % 97U);\n"
+    "    for (size_t k = 0; k < sizeof(buf); k++) buf[k] = (uint8_t)rnd();\n"
+    "    if ((i % 3) != 0) {\n"
+    "      memcpy(buf, png, 8);\n"
+    "      size_t off = 8;\n"
+    "      while (off + 8 <= sizeof(buf)) {\n"
+    "        uint32_t clen = (uint32_t)(rnd() % 24U);\n"
+    "        if ((rnd() & 15U) == 0U) clen = (uint32_t)rnd();\n"
+    "        buf[off] = (uint8_t)(clen >> 24); buf[off + 1] = (uint8_t)(clen >> 16);\n"
+    "        buf[off + 2] = (uint8_t)(clen >> 8); buf[off + 3] = (uint8_t)clen;\n"
+    "        memcpy(buf + off + 4, tys[rnd() % 6U], 4);\n"
+    "        off += (size_t)(clen % 24U) + 12U;\n"
+    "      }\n"
+    "    } else if ((i % 6) == 3) {\n"
+    "      buf[0] = 0xFF; buf[1] = 0xD8; buf[2] = (uint8_t)((rnd() & 1U) ? 0xFF : 0xFE);\n"
+    "    }\n"
+    "    CHK(am_uikit_s_img_magic_ok(buf, (int64_t)n) == ref_img(buf, n), 30);\n"
+    "    uint16_t mx = (uint16_t)(rnd() % 100U);\n"
+    "    CHK(am_uikit_s_utf8_clamp(buf, (int64_t)n, mx) == ref_utf8(buf, n, mx), 31);\n"
+    "    CHK(am_uikit_s_utf8_clamp(buf, (int64_t)n, 65535) == ref_utf8(buf, n, 65535), 32);\n"
+    "  }\n"
+    "  uint8_t ef[160];\n"
+    "  int64_t want[160], got[160];\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    size_t len = (size_t)(rnd() % 161U), pos = 16;\n"
+    "    for (size_t k = 0; k < sizeof(ef); k++) ef[k] = (uint8_t)((rnd() % 9U) == 0U ? 0x0A : rnd());\n"
+    "    while (pos + 8 <= sizeof(ef)) {\n"
+    "      uint16_t pl = (uint16_t)((rnd() & 15U) == 0U ? rnd() : rnd() % 20U);\n"
+    "      ef[pos + 4] = (uint8_t)((rnd() & 3U) == 0U ? rnd() % 8U : 6U);\n"
+    "      ef[pos + 6] = (uint8_t)pl; ef[pos + 7] = (uint8_t)(pl >> 8);\n"
+    "      pos += 8U + (pl % 20U);\n"
+    "    }\n"
+    "    uint32_t count = (uint32_t)(rnd() % 12U);\n"
+    "    int nw = ref_amef(ef, len, count, want, 160), ng = 0;\n"
+    "    int64_t ec[5] = {16, 0, 0, 0, 0};\n"
+    "    for (uint32_t r = 0; r < count; ++r) {\n"
+    "      int64_t er = am_uikit_s_amef_next(ef, (int64_t)len, ec);\n"
+    "      if (er < 0) break;\n"
+    "      if (er == 0) continue;\n"
+    "      CHK(ng + 4 <= 160, 37);\n"
+    "      got[ng] = ec[1]; got[ng + 1] = ec[2]; got[ng + 2] = ec[3]; got[ng + 3] = ec[4];\n"
+    "      ng += 4;\n"
+    "    }\n"))
+
+;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 2).
+(def- uikit-drv-chk-2 () -> str
+  (cat
+    "    CHK(ng == nw && (nw == 0 || memcmp(want, got, (size_t)nw * sizeof(int64_t)) == 0), 38);\n"
+    "  }\n"
+    "  int64_t bad[5] = {-1, 0, 0, 0, 0};\n"
+    "  CHK(am_uikit_s_amef_next(ef, 64, bad) == -1 && am_uikit_s_amef_next(ef, 64, NULL) == -1, 39);\n"
+    "  bad[0] = 16;\n"
+    "  CHK(am_uikit_s_amef_next(NULL, 64, bad) == -1 && am_uikit_s_amef_next(ef, 20, bad) == -1, 391);\n"
+    "  bad[0] = INT64_MAX;\n"
+    "  CHK(am_uikit_s_amef_next(ef, 64, bad) == -1, 392);\n"
+    "  CHK(am_uikit_s_img_magic_ok(NULL, 0) == 0 && am_uikit_s_img_magic_ok(NULL, 64) == 0, 33);\n"
+    "  CHK(am_uikit_s_img_magic_ok(buf, -1) == 0 && am_uikit_s_utf8_clamp(NULL, 0, 65535) == 0, 34);\n"
+    "  CHK(am_uikit_s_utf8_clamp(NULL, 9, 65535) == 0 && am_uikit_s_utf8_clamp(buf, -5, 65535) == 0, 35);\n"
+    "  CHK(am_uikit_s_utf8_clamp(buf, 9, -1) == 0 && am_uikit_s_utf8_clamp(buf, 9, 0) == 0, 36);\n"
+    "  return 0;\n"
+    "}\n"
+    "static int t_nav(int64_t iters) {\n"
+    "  MirrorPres es[9];\n"
+    "  uint32_t old[9];\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    uint32_t depth = (uint32_t)(rnd() % 9U), oldn = (uint32_t)(rnd() % 9U), sheets = (rnd() & 7U) == 0U;\n"
+    "    memset(es, 0, sizeof(es));\n"
+    "    for (uint32_t k = 0; k < 9; k++) {\n"
+    "      es[k].screen_id = (uint32_t)(rnd() % 3U) + 1U;\n"
+    "      es[k].root_node_id = (uint32_t)rnd();\n"
+    "      es[k].pres_kind = (uint8_t)((rnd() % 5U) == 0U ? rnd() % 4U : 1U);\n"
+    "      old[k] = ((rnd() & 3U) == 0U) ? (uint32_t)(rnd() % 3U) + 1U : es[k].screen_id;\n"
+    "    }\n"
+    "    int64_t want = ref_nav(es, depth, old, oldn, sheets);\n"
+    "    CHK(am_uikit_s_nav_plan((const uint32_t *)es, depth, old, oldn, oldn, sheets) == want, 40);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_nav_plan(NULL, 0, old, 2, 2, 0) == 2 && am_uikit_s_nav_plan(NULL, 1, old, 0, 0, 0) == 0, 41);\n"
+    "  CHK(am_uikit_s_nav_plan((const uint32_t *)es, 1, NULL, 1, 1, 0) == 0, 42);\n"
+    "  CHK(am_uikit_s_nav_plan((const uint32_t *)es, -1, old, 0, 0, 0) == 0, 43);\n"
+    "  CHK(am_uikit_s_nav_plan((const uint32_t *)es, 256, old, 0, 0, 0) == 0, 44);\n"
+    "  CHK(am_uikit_s_nav_plan((const uint32_t *)es, 2, old, 3, 2, 0) == 0, 45);\n"
+    "  return 0;\n"
+    "}\n"
+    "static int t_str(int64_t iters) {\n"
+    "  uint8_t s[32];\n"
+    "  static const char alpha[] = \"chrome:_aeiloprtvbdfnh0123456789CHROME\";\n"
+    "  for (int r = 0; r < 11; r++) {\n"
+    "    size_t n = 0;\n"
+    "    while (ROLES[r][n] != 0) n++;\n"
+    "    memcpy(s, ROLES[r], n);\n"
+    "    CHK(am_uikit_s_chrome_bits(s, (int64_t)n) == ref_chrome(s, n) && (ref_chrome(s, n) & 255) == r + 1, 50);\n"
+    "    for (size_t cut = 0; cut <= n; cut++) CHK(am_uikit_s_chrome_bits(s, (int64_t)cut) == ref_chrome(s, cut), 51)"
+    ";\n"
+    "    for (size_t p = 0; p < n; p++) {\n"
+    "      uint8_t keep = s[p];\n"
+    "      s[p] = (uint8_t)(keep ^ (uint8_t)(1U << (rnd() % 8U)));\n"
+    "      CHK(am_uikit_s_chrome_bits(s, (int64_t)n) == ref_chrome(s, n), 52);\n"
+    "      s[p] = keep;\n"
+    "    }\n"
+    "    s[n] = 'x';\n"
+    "    CHK(am_uikit_s_chrome_bits(s, (int64_t)n + 1) == 0 && ref_chrome(s, n + 1) == 0, 53);\n"
+    "  }\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    size_t n = (size_t)(rnd() % 26U);\n"
+    "    int mode = (int)(rnd() % 3U);\n"
+    "    for (size_t k = 0; k < n; k++) s[k] = (uint8_t)(mode == 2 ? rnd() : (uint64_t)alpha[rnd() % 38U]);\n"
+    "    if (mode == 0 && n >= 7) memcpy(s, \"chrome:\", 7);\n"
+    "    CHK(am_uikit_s_chrome_bits(s, (int64_t)n) == ref_chrome(s, n), 54);\n"
+    "    size_t m = (size_t)(rnd() % 19U);\n"
+    "    for (size_t k = 0; k < m; k++) s[k] = (uint8_t)(\"0123456789x\"[rnd() % ((rnd() & 7U) ? 10U : 11U)]);\n"
+    "    if (m >= 6 && (rnd() & 3U) != 0U) memcpy(s, \"photo_\", 6);\n"
+    "    if ((rnd() & 31U) == 0U && m > 0) s[rnd() % m] = (uint8_t)rnd();\n"
+    "    CHK(am_uikit_s_photo_key(s, (int64_t)m) == ref_photo(s, m), 55);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_chrome_bits(NULL, 0) == 0 && am_uikit_s_chrome_bits(NULL, 11) == 0, 56);\n"
+    "  CHK(am_uikit_s_photo_key(NULL, 0) == -1 && am_uikit_s_photo_key(NULL, 9) == -1, 57);\n"
+    "  CHK(am_uikit_s_photo_key((const uint8_t *)\"photo_007\", 9) == (7 | (3LL << 32) | (1LL << 40)), 58);\n"
+    "  CHK(am_uikit_s_photo_key((const uint8_t *)\"photo_123456789\", 15) == (123456789 | (9LL << 32)), 59);\n"
+    "  return 0;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  int r = t_fp(FP_ITERS);\n"
+    "  if (r == 0) r = t_int();\n"
+    "  if (r == 0) r = t_bytes(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_nav(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_str(BYTE_ITERS);\n"
+    "  if (r != 0) return r;\n"
+    "#ifdef HAVE_FMA_REF\n"
+    "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
+    "  out_i(g_fma_diff);\n"
+    "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
+    "#endif\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (17 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Every `am_uikit_s_*` prototype line (int64_t / double returns) in an emitted header, in order.
+(def- uikit-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((or (s/starts-with (car xs) "int64_t am_uikit_s_") (s/starts-with (car xs) "double am_uikit_s_"))
+     (uikit-proto-lines (cdr xs) (cons (car xs) acc)))
+    (t (uikit-proto-lines (cdr xs) acc))))
+
+;; Whitespace-collapsed C text with the AM_IOS_LEAF_HIDDEN visibility macro dropped (wrap-insensitive parity).
+(def- norm-c ((text str)) -> str
+  (s/join-nonempty (s/split-ws (s/replace-all text "AM_IOS_LEAF_HIDDEN " "")) " "))
+
+;; Count emitted prototypes whose normalized text is missing from the normalized checked-in header.
+(def- missing-norm-protos ((protos (list str)) (hdr-norm str) (miss i64)) -> i64
+  (if (null protos) miss
+    (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
+
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 17 hidden.
+(def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    0
+    (let* ((sp (car xs))
+           (tgt (at sp 0))
+           (obj (sh/path-join wd (cat "am_uikit_leaf_s_" tgt ".o")))
+           (hdr (sh/path-join wd (cat "am_uikit_leaf_s_" tgt ".h")))
+           (cmd (append (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir")
+                        (append (at sp 1) (list "--emit-header" hdr "--file" src "--out-obj" obj))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) "am_uikit_s_" (expected-uikit-names)) -1))
+           (ref-h (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
+           (same-h (and (fx= vr 0)
+                        (equal (s/join-nonempty (uikit-proto-lines (s/split-lines (read-file hdr)) nil) "\n")
+                               (s/join-nonempty (uikit-proto-lines (s/split-lines (read-file ref-h)) nil) "\n")))))
+      (cond
+        ((fx< vr 0) (progn (print-err (cat "[FAIL] test_ios_leaf_s uikit target " tgt ":\n" (at rc 1) (at rc 2))) -1))
+        ((not same-h) (progn (print-err (cat "[FAIL] test_ios_leaf_s uikit --emit-header differs on " tgt)) -1))
+        (t
+         (progn
+           (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 17 hidden, header parity)"))
+           (uikit-target-loop alien src wd (cdr xs))))))))
+
+;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
+(def- uikit-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ios-dir (sh/path-join root "ext/touch/ios"))
+         (hdr (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
+         (protos (uikit-proto-lines (s/split-lines (read-file hdr)) nil))
+         (miss (missing-norm-protos protos (norm-c (read-file (sh/path-join ios-dir "am_ios_leaf_s.h"))) 0))
+         (tu (sh/path-join wd "uikit_hdr_tu.c"))
+         (_w (write-file tu (cat "#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n#include \"" hdr "\"\n"
+                                 "double (*g_u0)(double, double, double, double) = am_uikit_s_clamp_finite;\n"
+                                 "int64_t (*g_u1)(const uint32_t *, int64_t, const uint32_t *, int64_t, int64_t,"
+                                 " int64_t) = am_uikit_s_nav_plan;\n")))
+         (base (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" ios-dir) "-fsyntax-only"))
+         (r99 (sh/exec-cmd (append (list cc "-std=c99" "-x" "c") (append base (list tu))) ""))
+         (r11 (sh/exec-cmd (append (list cc "-std=c11" "-x" "c") (append base (list tu))) ""))
+         (cxx (find-tool "clang++"))
+         (rxx (if (null cxx)
+                (list 0 "" "")
+                (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
+    (cond
+      ((not (fx= (len protos) 17))
+       (progn (print-err (cat "[FAIL] uikit header: expected 17 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= miss 0))
+       (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
+      ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
+       (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (17 prototypes, C99/C11"
+                            (if (null cxx) ")" "/C++20)")))
+                0)))))
+
+;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
+(def- uikit-drv-src ((prelude str)) -> str
+  (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-chk-1) (uikit-drv-chk-2)))
+
+;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
+(def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] " label " build:\n" (at rc 1) (at rc 2))) -1)
+      (let ((rr (sh/exec-cmd run "")))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] uikit_leaf_s parity"))
+          (progn (print (cat "[OK] test_ios_leaf_s " label ": " (s/trim (at rr 1)))) 0)
+          (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) -1))))))
+
+;; Hosted x86-64/AArch64 parity: exhaustive -O2 (-ffp-contract=off), ASan/UBSan, then sampled Valgrind Memcheck.
+(def- uikit-hosted-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((htgt (host-target))
+         (obj (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".o")))
+         (emit-h (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".h")))
+         (full (sh/path-join wd "uikit_drv_full.c"))
+         (lite (sh/path-join wd "uikit_drv_lite.c"))
+         (_a (write-file full (uikit-drv-src (uikit-drv-pre-host emit-h "1" "2000000" "400000"))))
+         (_b (write-file lite (uikit-drv-src (uikit-drv-pre-host emit-h "97" "40000" "20000"))))
+         (flags (list "-std=c11" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                      (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
+         (b-o2 (sh/path-join wd "uikit_drv_o2"))
+         (r1 (uikit-build-run "uikit parity -O2 (exhaustive 2^24 rgba + 2M FP)"
+                              (append (list cc "-O2") (append flags (list full obj "-lm" "-o" b-o2))) (list b-o2)))
+         (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+         (b-san (sh/path-join wd "uikit_drv_asan"))
+         (r2 (cond
+               ((fx< r1 0) -1)
+               ((not (probe-san cc wd san-fl)) (progn (print "[SKIP] test_ios_leaf_s uikit ASan/UBSan: no runtime") 1))
+               (t (uikit-build-run "uikit parity ASan+UBSan"
+                                   (append (list cc "-O1")
+                                           (append san-fl (append flags (list full obj "-lm" "-o" b-san))))
+                                   (list b-san)))))
+         (b-vg (sh/path-join wd "uikit_drv_vg"))
+         (vg (find-tool "valgrind"))
+         (r3 (cond
+               ((fx< r2 0) -1)
+               ((null vg) (progn (print "[SKIP] test_ios_leaf_s uikit Valgrind: valgrind not found") 1))
+               (t (uikit-build-run "uikit parity Valgrind Memcheck (sampled)"
+                                   (append (list cc "-O1" "-g") (append flags (list lite obj "-lm" "-o" b-vg)))
+                                   (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
+    (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
+
+;; Freestanding AArch64 parity driver (clang + ld.lld, no libc) against the aarch64-linux leaf under qemu-aarch64.
+(def- uikit-a64-parity ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((clang (find-tool "clang")) (lld (find-tool "ld.lld")) (qemu (sh/find-qemu-aarch64)))
+    (if (or (null clang) (null lld) (null qemu))
+      (progn (print "[SKIP] test_ios_leaf_s uikit AArch64 qemu parity: clang/ld.lld/qemu-aarch64 not found") 1)
+      (let* ((drv (sh/path-join wd "uikit_drv_a64.c"))
+             (exe (sh/path-join wd "uikit_drv_a64"))
+             (emit-h (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.h"))
+             (_w (write-file drv (uikit-drv-src (uikit-drv-pre-free emit-h "1" "500000" "200000")))))
+        (uikit-build-run "uikit parity AArch64 freestanding (qemu-aarch64)"
+                         (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffp-contract=off" "-fno-math-errno"
+                               "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffreestanding" "-fno-builtin"
+                               "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld" "-Wl,-e,_start"
+                               (cat "-I" (sh/path-join root "ext/touch/ios")) drv
+                               (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") "-o" exe)
+                         (list qemu exe))))))
+
+;; Live UIKit compile of AMUIKitHost.m needs an Apple SDK: syntax-check via xcrun on macOS, else honest [SKIP].
+(def- uikit-objc-check ((root str)) -> i64 (!io !exec)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))) (xcrun (find-tool "xcrun")))
+    (if (or (not (equal os "Darwin")) (null xcrun))
+      (progn (print (cat "[SKIP] test_ios_leaf_s AMUIKitHost.m live UIKit compile / xcodebuild: Apple iOS SDK required"
+                         " (host " os ")"))
+             1)
+      (let ((r (sh/exec-cmd (list xcrun "--sdk" "iphoneos" "clang" "-target" "arm64-apple-ios17.0" "-fobjc-arc"
+                                  "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                  (cat "-I" (sh/path-join root "ext/touch/core"))
+                                  (cat "-I" (sh/path-join root "ext/touch/ios"))
+                                  (sh/path-join root "ext/touch/ios/AMUIKitHost.m")) "")))
+        (if (fx= (at r 0) 0)
+          (progn (print "[OK] test_ios_leaf_s AMUIKitHost.m iphoneos -fobjc-arc -Werror syntax check") 0)
+          (progn (print-err (cat "[FAIL] AMUIKitHost.m iphoneos syntax check:\n" (at r 2))) -1))))))
+
+;; Parse an ASCII C integer literal digit run of `t0` from `i` in `base` (10 or 16); -1 on empty/malformed input.
+(def- c-int-lit ((t0 str) (i i64) (base i64) (acc i64)) -> i64
+  (if (fx>= i (len t0))
+    (if (fx> i (if (fx= base 16) 2 0)) acc -1)
+    (let* ((b (byte t0 i))
+           (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                    ((and (fx= base 16) (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                    ((and (fx= base 16) (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (c-int-lit t0 (fx+ i 1) base (fx+ (fx* acc base) d))))))
+
+;; Decimal or 0x-prefixed hex C literal -> value (-1 on malformed).
+(def- amc-lit ((t0 str)) -> i64
+  (if (s/starts-with t0 "0x") (c-int-lit t0 2 16 0) (c-int-lit t0 0 10 0)))
+
+;; Fold `NAME [= LIT]` enumerators (C auto-increment from `prev`) onto `acc` as (vec name value).
+(def- amc-enum-items ((items (list str)) (prev i64) (acc (list (vec any)))) -> (list (vec any))
+  (if (null items)
+    acc
+    (let* ((parts (s/split-char (car items) "="))
+           (nm (s/trim (car parts)))
+           (v (if (null (cdr parts)) (fx+ prev 1) (amc-lit (s/trim (car (cdr parts)))))))
+      (amc-enum-items (cdr items) v (if (equal nm "") acc (cons (vec nm v) acc))))))
+
+;; Collect the enumerators of every `enum { ... }` block in `text` that mentions AMC_.
+(def- amc-enum-blocks ((text str) (acc (list (vec any)))) -> (list (vec any))
+  (let ((a (s/index-of text "enum {")))
+    (if (fx< a 0)
+      acc
+      (let* ((rest (sub text (fx+ a 6) (len text)))
+             (b (s/index-of rest "}"))
+             (body (if (fx< b 0) "" (sub rest 0 b))))
+        (amc-enum-blocks (if (fx< b 0) "" (sub rest b (len rest)))
+                         (if (s/contains body "AMC_") (amc-enum-items (s/split-char body ",") -1 acc) acc))))))
+
+;; Value of enumerator `nm` in `kv`, or -1 when absent.
+(def- amc-get ((kv (list (vec any))) (nm str)) -> i64
+  (cond ((null kv) -1) ((equal (at (car kv) 0) nm) (at (car kv) 1)) (t (amc-get (cdr kv) nm))))
+
+;; Role enumerators in am_uikit_s_chrome_bits arm order with trait flags (owns bg, border, tinted, no clip, tap pop).
+(def- amc-role-spec () -> (list (vec any))
+  (list (vec "AMC_ROOT" 0 0 0 1 0) (vec "AMC_NAV" 1 0 0 1 0) (vec "AMC_TABBAR" 1 0 0 1 0)
+        (vec "AMC_GLASS_PILL" 1 1 0 0 0) (vec "AMC_TAB_ACTIVE" 1 0 1 0 1) (vec "AMC_CHIP" 1 1 0 0 1)
+        (vec "AMC_CHIP_ACTIVE" 1 1 1 0 1) (vec "AMC_ACTION_BTN" 1 0 0 0 1) (vec "AMC_FAB" 1 0 0 0 1)
+        (vec "AMC_CARD" 0 1 0 0 0) (vec "AMC_HEART_BURST" 0 0 0 0 0)))
+
+;; Header-derived chrome bits per role row: AMC_<ROLE> plus every flagged AMC_* trait mask.
+(def- amc-expect ((kv (list (vec any))) (rows (list (vec any))) (acc (list i64))) -> (list i64)
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (v (fx+ (fx+ (amc-get kv (at r 0)) (fx* (at r 1) (amc-get kv "AMC_OWNS_BG")))
+                   (fx+ (fx+ (fx* (at r 2) (amc-get kv "AMC_OWNS_BORDER")) (fx* (at r 3) (amc-get kv "AMC_TINTED")))
+                        (fx+ (fx* (at r 4) (amc-get kv "AMC_NO_CLIP")) (fx* (at r 5) (amc-get kv "AMC_TAP_POP")))))))
+      (amc-expect kv (cdr rows) (cons v acc)))))
+
+;; `(return N)` literals of the am_uikit_s_chrome_bits role-match arms (`(if (and (= sl ...`) in source order.
+(def- leaf-role-lits ((lines (list str)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/contains (car lines) "(if (and (= sl ")
+     (let* ((ln (car lines))
+            (a (fx+ (s/last-index-of ln "(return ") 8))
+            (b (s/index-of (sub ln a (len ln)) ")")))
+       (leaf-role-lits (cdr lines) (cons (if (fx< b 0) -1 (c-int-lit (sub ln a (fx+ a b)) 0 10 0)) acc))))
+    (t (leaf-role-lits (cdr lines) acc))))
+
+;; C-free header scan: all 17 AMC_* enumerators in AMUIKitHostChrome.h (ID mask, 5 trait bits, 11 role ids) must
+;; reproduce the 11 chrome-bit constants hard-coded in am_uikit_leaf_s.aln, in role order.
+(def- amc-header-scan ((root str)) -> i64 (!io !fs-ro)
+  (let* ((ios (sh/path-join root "ext/touch/ios"))
+         (kv (amc-enum-blocks (read-file (sh/path-join ios "AMUIKitHostChrome.h")) nil))
+         (want (amc-expect kv (amc-role-spec) nil))
+         (got (leaf-role-lits (s/split-lines (read-file (sh/path-join ios "am_uikit_leaf_s.aln"))) nil)))
+    (if (and (fx= (len kv) 17) (fx= (amc-get kv "AMC_ID_MASK") 255) (equal want got))
+      (progn (print "[OK] test_ios_leaf_s AMC header scan: 17 AMC_* enumerators == am_uikit_leaf_s.aln (11 roles)") 0)
+      (progn (print-err (cat "[FAIL] AMC header scan: " (str (len kv)) " AMC_* enumerators; header-derived "
+                             (str want) " != leaf " (str got)))
+             -1))))
+
+;; Wave 10I am_uikit_leaf_s checks: AMC header scan, 7 targets, AArch64 x18/x28, header + hosted + qemu parity, ObjC.
+(def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln"))
+         (s0 (amc-header-scan root))
+         (ios (list "--minos" "15.0"))
+         (specs (list (vec "x86-64-linux" nil 0 62)
+                      (vec "aarch64-linux" nil 0 183)
+                      (vec "aarch64-linux-android" (list "--android-api" "24") 0 183)
+                      (vec "aarch64-none" nil 0 183)
+                      (vec "aarch64-apple-darwin" nil 1 16777228)
+                      (vec "aarch64-apple-ios" ios 1 16777228)
+                      (vec "aarch64-apple-ios-sim" ios 1 16777228)))
+         (s1 (if (fx< s0 0) -1 (uikit-target-loop alien src wd specs)))
+         (d1 (if (fx< s1 0)
+               -1
+               (audit-a64-disasm (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") "am_uikit_leaf_s")))
+         (d2 (if (fx< d1 0)
+               -1
+               (audit-a64-disasm (sh/path-join wd "am_uikit_leaf_s_aarch64-linux-android.o") "uikit android")))
+         (cc (or (find-tool "clang") (find-tool "gcc")))
+         (s2 (cond ((fx< d2 0) -1)
+                   ((null cc) (progn (print "[SKIP] test_ios_leaf_s uikit C checks: no C compiler") 1))
+                   ((equal (host-target) "")
+                    (progn (print "[SKIP] test_ios_leaf_s uikit C checks: unsupported host") 1))
+                   (t (let ((h (uikit-header-parity root wd cc)))
+                        (if (fx< h 0) -1 (uikit-hosted-parity root wd cc))))))
+         (s3 (if (fx< s2 0) -1 (uikit-a64-parity root wd)))
+         (s4 (if (fx< s3 0) -1 (uikit-objc-check root))))
+    (if (or (fx< s1 0) (fx< d1 0) (fx< d2 0) (fx< s2 0) (fx< s3 0) (fx< s4 0))
+      -1
+      (fx+ d1 (fx+ d2 (fx+ s2 (fx+ s3 s4)))))))
+
+;; Entry point: 5-target am_ios_leaf_s audit + OOM/mock/ASan/Valgrind suite, then the Wave 10I 7-target
+;; am_uikit_leaf_s audit with header parity and hosted + qemu-aarch64 differential parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
@@ -840,12 +1676,18 @@
                (hdr (sh/path-join wd "am_ios_leaf_s_emit.h"))
                (s1 (run-target-specs alien src wd hdr specs t))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd) -1))
-               (s2 (if (fx>= s1b 0) (audit-a64-disasm wd) -1))
-               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+               (s2 (if (fx>= s1b 0)
+                     (audit-a64-disasm (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "am_ios_leaf_s")
+                     -1))
+               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1))
+               (s4 (if (fx>= s3 0) (run-uikit-checks root alien wd) -1)))
           (cond
-            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0)) 1)
-            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 s3))) 0)
-             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11)")
+            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s4 0)) 1)
+            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
+             (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
+                                " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
+                                " am_uikit_leaf_s 7 targets, 17 hidden, AMC header scan,"
+                                " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
-            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (5 targets verified; see [SKIP] lines above)")
+            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))
