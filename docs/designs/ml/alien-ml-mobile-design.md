@@ -73,7 +73,13 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ## 7. The Executor
 
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`.
-  - 6 hidden zero-libc/zero-reloc Typed Alien-S leaves (`open_native_{fits,proc}.o`, `metal_meta_native.o`, `metal_e3_native.o`, `host_e3_native.o`, Apple `metal_apple_e3_native.o`) from `lib/ml_mobile/{open,metal}_native.aln` and `lib/ml_mobile_{host,metal}_native.aln` built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`).
+  - 7 hidden zero-libc/zero-reloc Typed Alien-S objects, built via `ext/ml/kernels/build_fs_leaf_obj.aln`
+    (`--strict-unpriv --verify-ir`):
+    - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `lib/ml_mobile/{open,metal}_native.aln`.
+    - `metal_e3_native.o`, `host_e3_native.o` and Apple `metal_apple_e3_native.o` from
+      `lib/ml_mobile_{host,metal}_native.aln`.
+    - `ampk_view_s.o` from `ext/ml_mobile/ampk_view_s.aln`: the PLAN view geometry leaves
+      (`ampk_view_end`, `ampk_view_hit`).
 - **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
 - **Public API & state machines (`ampk.h`):** lifecycle `ampk_open_{path,fd,reader}`, `ampk_budget`, `ampk_verify_hash`, `ampk_close`; errors populate `ampk_err` (`AMPK_ERR_{FORMAT,ARG,UNSUPPORTED,MEMORY,NONFINITE,RANGE,BACKEND,MAP,MASKED}`).
   - Text machine (`EMPTY` / `READY` / `NO_LOGITS` / `POISONED`): `ampk_prefill`, `ampk_append`, `ampk_sample`, `ampk_logits`, `ampk_reset(keep_pos)`. Whisper gates the decoder behind `ENC_NONE` / `ENC_VALID` (`ampk_audio_encode`) and enforces Whisper prompt grammar.
