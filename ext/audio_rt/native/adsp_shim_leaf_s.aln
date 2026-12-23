@@ -1,5 +1,6 @@
 ;;; Freestanding Typed Alien-S shared leaves for AAudio, CoreAudio, Duplex, and Linux Periodic shims
 ;;; (`ext/audio_rt/native/adsp_shim_leaf_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*).
+;;; Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir` (unboxed f32/f64 leaves, zero libm).
 
 ;; Validate core AAudio/CoreAudio context dimensions and sample rate; returns 1 iff valid.
 (def adsp_s_sh_core_cfg_ok ((ci i64) (co i64) (spk i64) (has_val i64) (sr i64)) -> i64
@@ -423,3 +424,19 @@
   (let* ((sb i64 (- 1 (bit-and act 1)))
          (init i64 (load-u32 r (+ (* sb 192) 184))))
     (return (if (!= init 0) sb -1))))
+
+;; CoreAudio sample-time discontinuity step: when `valid != 0` and `st` is finite, returns 1 iff the baseline is set and
+;; `st != *last_st + (double)*last_fr` (exact binary64, C `!=`), then stores `st`/`frames` and sets `*base_ok = 1`;
+;; otherwise clears `*base_ok` and returns 0.
+(def adsp_s_sh_ca_ts_step ((last_st (ptr f64 mut)) (last_fr (ptr u32 mut)) (base_ok (ptr u32 mut)) (valid i64) (st f64) (frames i64)) -> i64
+  (if (or (ptr-null? last_st) (ptr-null? last_fr) (ptr-null? base_ok)) (return 0))
+  (if (or (= valid 0) (u>= (bit-and (f64->bits st) 9223372036854775807) 9218868437227405312))
+    (progn (ptr-put-u32! base_ok 0 0) (return 0)))
+  (let ((jump i64 (if (and (!= (ptr-load-u32 base_ok 0) 0)
+                           (!= (f64-ne st (f64+ (ptr-load-f64 last_st 0) (i64->f64 (ptr-load-u32 last_fr 0)))) 0))
+                    1
+                    0)))
+    (ptr-put-f64! last_st 0 st)
+    (ptr-put-u32! last_fr 0 (bit-and frames 4294967295))
+    (ptr-put-u32! base_ok 0 1)
+    (return jump)))

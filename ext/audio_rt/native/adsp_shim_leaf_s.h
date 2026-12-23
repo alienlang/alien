@@ -1,5 +1,5 @@
 /* Private internal prototypes for freestanding Typed Alien-S audio_rt shim leaves
- * (`ext/audio_rt/native/adsp_shim_leaf_s.aln`, compiled via `--alien-s --hidden -O2 --verify-ir`). */
+ * (`ext/audio_rt/native/adsp_shim_leaf_s.aln`, compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`). */
 #ifndef ALIEN_AUDIO_RT_ADSP_SHIM_LEAF_S_H
 #define ALIEN_AUDIO_RT_ADSP_SHIM_LEAF_S_H
 #include <stdint.h>
@@ -41,6 +41,7 @@ ADSP_SH_HIDDEN int64_t adsp_s_sh_periodic_stats(const uint8_t *samples, int64_t 
 ADSP_SH_HIDDEN int64_t adsp_s_sh_swap_slot_reusable(int64_t slab_addr, int64_t cap_b, int64_t cur_a, int64_t need_b, int64_t need_a);
 ADSP_SH_HIDDEN int64_t adsp_s_sh_swap_abort_finish(uint8_t *r_base, int64_t r_len);
 ADSP_SH_HIDDEN int64_t adsp_s_sh_swap_push_fanout(const uint8_t *r_base, int64_t r_len, int64_t st, int64_t act);
+ADSP_SH_HIDDEN int64_t adsp_s_sh_ca_ts_step(double *last_st, uint32_t *last_fr, uint32_t *base_ok, int64_t valid, double st, int64_t frames);
 #if defined(ADSP_INTERPOSE_USE_S) && (ADSP_INTERPOSE_USE_S)
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)
