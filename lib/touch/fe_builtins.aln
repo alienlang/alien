@@ -69,12 +69,25 @@
     (let ((n (len a)))
       (and (fx= n (len b)) (ascii-eq-ci-loop? a b 0 n))))
 
+  ;; Lowercase one ASCII byte (A-Z -> a-z).
+  (def- ci-lo ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Inner loop for find-ctor hoisting target length n and lowercase first byte b0 (O(1) reject per entry).
+  (def- find-ctor-loop ((cs (list CtorInfo)) (name str) (n i64) (b0 i64)) -> (res/Option CtorInfo)
+    (if (null cs)
+      (res/None)
+      (let* ((c (car cs))
+             (cn (ctorinfo-name c)))
+        (if (and (fx= (len cn) n)
+                 (or (fx= n 0) (and (fx= (ci-lo (byte cn 0)) b0) (ascii-eq-ci-loop? cn name 1 n))))
+          (res/Some c)
+          (find-ctor-loop (cdr cs) name n b0)))))
+
   ;; Look up a constructor descriptor by name (case-insensitive for unescaped symbols, zero allocation).
   (def find-ctor ((cs (list CtorInfo)) (name str)) -> (res/Option CtorInfo)
-    (cond
-      ((null cs) (res/None))
-      ((ascii-eq-ci? (ctorinfo-name (car cs)) name) (res/Some (car cs)))
-      (t (find-ctor (cdr cs) name))))
+    (let ((n (len name)))
+      (find-ctor-loop cs name n (if (fx> n 0) (ci-lo (byte name 0)) 0))))
 
   ;; Look up a struct field accessor descriptor by name.
   (def find-accessor ((as (list AccessorInfo)) (name str)) -> (res/Option AccessorInfo)

@@ -207,7 +207,7 @@
                (v-new (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2))))
           (finish-spring x-new v-new target pos-eps vel-eps)))))
 
-  ;; Advance an analytical damped harmonic oscillator by dt-us microseconds (single k/m and (0.5c)/m computation).
+  ;; Advance an analytical damped harmonic oscillator by dt-us microseconds (mass==1.0 avoids two f64 divisions).
   (def spring-step ((st SpringState) (cfg SpringConfig) (dt-us i64)) -> SpringState
     (let* ((target (springstate-target st))
            (pos (springstate-pos st))
@@ -217,9 +217,10 @@
            (m (springconfig-mass cfg))
            (pe (springconfig-pos-eps cfg))
            (ve (springconfig-vel-eps cfg))
-           (m-ok (and (f-finite? m) (f64> m 0.0)))
-           (km (if m-ok (f64/ k m) 0.0))
-           (gamma (if m-ok (f64/ (f64* 0.5 c) m) 0.0))
+           (m-one (f64= m 1.0))
+           (m-ok (or m-one (and (f-finite? m) (f64> m 0.0))))
+           (km (cond (m-one k) (m-ok (f64/ k m)) (t 0.0)))
+           (gamma (cond (m-one (f64* 0.5 c)) (m-ok (f64/ (f64* 0.5 c) m)) (t 0.0)))
            (cfg-ok (and m-ok (f-finite? k) (f-finite? c) (f-finite? pe) (f-finite? ve)
                         (f64> k 0.0) (f>= c 0.0) (f>= pe 0.0) (f>= ve 0.0)
                         (f-finite? km) (f64> km 0.0) (f-finite? gamma))))
@@ -228,7 +229,7 @@
          (make-springstate (if (f-finite? target) target 0.0) 0.0
                            (if (f-finite? target) target 0.0) t))
         ((springstate-settled st) st)
-        ((<= dt-us 0)
+        ((fx<= dt-us 0)
          (finish-spring (f64- pos target) vel target pe ve))
         (t
          (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6))
@@ -340,9 +341,11 @@
              (step-decay-bounce pos vel bound cfg dt-us)
              (make-decaystate bound 0.0 bound nil t bound))))
         (t
-         (let* ((raw-dt (if (<= dt-us 0) 0.0 (f64* (f64 dt-us) 1.0e-6)))
+         (let* ((raw-dt (if (fx<= dt-us 0) 0.0 (f64* (f64 dt-us) 1.0e-6)))
                 (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
-                (k (f64* -1000.0 (m/log d)))
+                (k (cond ((f64= d 0.998) 2.0020026706730794)
+                         ((f64= d 0.990) 10.050335853501451)
+                         (t (f64* -1000.0 (m/log d)))))
                 (u (f64* k dt-s))
                 (decay (if (and (f64> dt-s 0.0) (f64> k 0.0)) (m/exp (f64- 0.0 u)) 1.0))
                 (v1 (f64* vel decay))
@@ -371,38 +374,40 @@
     (if (or (not (f-finite? pos)) (not (f-finite? vel))
             (not (f-finite? decel-per-ms)) (f<= decel-per-ms 0.0) (f>= decel-per-ms 1.0))
       (if (f-finite? pos) pos 0.0)
-      (let* ((k (f64* -1000.0 (m/log decel-per-ms)))
+      (let* ((k (cond ((f64= decel-per-ms 0.998) 2.0020026706730794)
+                      ((f64= decel-per-ms 0.990) 10.050335853501451)
+                      (t (f64* -1000.0 (m/log decel-per-ms)))))
              (proj (if (and (f-finite? k) (f64> k 0.0)) (f64+ pos (f64/ vel k)) pos)))
         (if (f-finite? proj) proj pos))))
 
-  ;; Linear scan selecting the detent closest to the projected resting position.
-  (def- pick-detent-loop ((proj f64) (detents (vec f64)) (i i64) (n i64)
+  ;; Linear scan selecting the detent closest to the projected resting position (hoisted half-proj, unboxed fx/vec-ref).
+  (def- pick-detent-loop ((hproj f64) (detents (vec f64)) (i i64) (n i64)
                           (found bool) (best-idx i64) (best-hdist f64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       best-idx
-      (let ((d (at detents i)))
+      (let ((d (vec-ref detents i)))
         (if (not (f-finite? d))
-          (pick-detent-loop proj detents (fx+ i 1) n found best-idx best-hdist)
-          (let ((hdist (f-abs (f64- (f64* d 0.5) (f64* proj 0.5)))))
+          (pick-detent-loop hproj detents (fx+ i 1) n found best-idx best-hdist)
+          (let ((hdist (f-abs (f64- (f64* d 0.5) hproj))))
             (if (or (not found) (f64< hdist best-hdist))
-              (pick-detent-loop proj detents (fx+ i 1) n t i hdist)
-              (pick-detent-loop proj detents (fx+ i 1) n found best-idx best-hdist)))))))
+              (pick-detent-loop hproj detents (fx+ i 1) n t i hdist)
+              (pick-detent-loop hproj detents (fx+ i 1) n found best-idx best-hdist)))))))
 
   ;; Return the index of the detent nearest to the velocity-projected resting point.
   (def pick-detent ((pos f64) (vel f64) (decel-per-ms f64) (detents (vec f64))) -> i64
-    (let ((n (len detents)))
-      (if (<= n 0)
+    (let ((n (vec-len detents)))
+      (if (fx<= n 0)
         0
         (let ((proj (project-resting pos vel decel-per-ms)))
-          (pick-detent-loop proj detents 0 n nil 0 1.7976931348623157e+308)))))
+          (pick-detent-loop (f64* proj 0.5) detents 0 n nil 0 1.7976931348623157e+308)))))
 
   ;; Project onto detents and return the winning detent plus a velocity-matched spring state.
   (def snap-detent ((pos f64) (vel f64) (decel-per-ms f64) (detents (vec f64))) -> DetentSnap
     (let ((safe-pos (if (f-finite? pos) pos 0.0)))
-      (if (<= (len detents) 0)
+      (if (fx<= (vec-len detents) 0)
         (make-detentsnap 0 safe-pos (spring-start pos vel safe-pos))
         (let* ((idx (pick-detent pos vel decel-per-ms detents))
-               (raw-t (at detents idx))
+               (raw-t (vec-ref detents idx))
                (target (if (f-finite? raw-t) raw-t safe-pos)))
           (make-detentsnap idx target (spring-start pos vel target))))))
 
@@ -468,23 +473,23 @@
 
   ;; Validate that input/output keyframe vectors are finite and monotonically non-decreasing.
   (def- keyframes-valid? ((inputs (vec f64)) (outputs (vec f64)) (i i64) (n i64)) -> bool
-    (if (>= i n)
+    (if (fx>= i n)
       t
-      (let ((xi (at inputs i))
-            (yi (at outputs i)))
+      (let ((xi (vec-ref inputs i))
+            (yi (vec-ref outputs i)))
         (if (or (not (f-finite? xi)) (not (f-finite? yi))
-                (and (> i 0) (f64< xi (at inputs (fx- i 1)))))
+                (and (fx> i 0) (f64< xi (vec-ref inputs (fx- i 1)))))
           nil
           (keyframes-valid? inputs outputs (fx+ i 1) n)))))
 
   ;; Copy boxed (vec f64) into packed f64-vec once during table creation.
   (def- copy-vec-to-f64v ((src (vec f64)) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (copy-vec-to-f64v src (fx+ i 1) n (f64-vec-set dst i (at src i)))))
+    (if (fx>= i n) dst (copy-vec-to-f64v src (fx+ i 1) n (f64-vec-set dst i (vec-ref src i)))))
 
   ;; Construct a pre-validated KeyframeTable once in O(N) so per-frame interpolation runs in O(log N) unboxed.
   (def keyframe-table-new ((inputs (vec f64)) (outputs (vec f64))) -> KeyframeTable
-    (let* ((n (len inputs))
-           (ok (and (= n (len outputs)) (> n 0) (keyframes-valid? inputs outputs 0 n))))
+    (let* ((n (vec-len inputs))
+           (ok (and (fx= n (vec-len outputs)) (fx> n 0) (keyframes-valid? inputs outputs 0 n))))
       (if ok
         (make-keyframetable (copy-vec-to-f64v inputs 0 n (f64-vec-make n 0.0))
                             (copy-vec-to-f64v outputs 0 n (f64-vec-make n 0.0)) n t)
@@ -500,10 +505,10 @@
 
   ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1] (boxed vec).
   (def- find-segment ((x f64) (inputs (vec f64)) (lo i64) (hi i64)) -> i64
-    (if (<= (fx- hi lo) 1)
+    (if (fx<= (fx- hi lo) 1)
       lo
       (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
-        (if (f<= (at inputs mid) x)
+        (if (f<= (vec-ref inputs mid) x)
           (find-segment x inputs mid hi)
           (find-segment x inputs lo mid)))))
 
@@ -570,21 +575,21 @@
   (def- interp-piecewise-core ((x f64) (inputs (vec f64)) (outputs (vec f64)) (n i64)
                                (mode sym) (ease sym)) -> f64
     (cond
-      ((= n 1) (at outputs 0))
-      ((f<= x (at inputs 0))
+      ((fx= n 1) (vec-ref outputs 0))
+      ((f<= x (vec-ref inputs 0))
        (if (eq mode 'extend)
-         (extrap-edge x (at inputs 0) (at inputs 1) (at outputs 0) (at outputs 1) (at inputs 0) (at outputs 0))
-         (at outputs 0)))
-      ((f>= x (at inputs (fx- n 1)))
+         (extrap-edge x (vec-ref inputs 0) (vec-ref inputs 1) (vec-ref outputs 0) (vec-ref outputs 1) (vec-ref inputs 0) (vec-ref outputs 0))
+         (vec-ref outputs 0)))
+      ((f>= x (vec-ref inputs (fx- n 1)))
        (let ((last (fx- n 1)))
          (if (eq mode 'extend)
-           (extrap-edge x (at inputs (fx- last 1)) (at inputs last)
-                        (at outputs (fx- last 1)) (at outputs last) (at inputs last) (at outputs last))
-           (at outputs last))))
+           (extrap-edge x (vec-ref inputs (fx- last 1)) (vec-ref inputs last)
+                        (vec-ref outputs (fx- last 1)) (vec-ref outputs last) (vec-ref inputs last) (vec-ref outputs last))
+           (vec-ref outputs last))))
       (t
        (let ((lo (find-segment x inputs 0 (fx- n 1))))
-         (interp-seg x (at inputs lo) (at inputs (fx+ lo 1))
-                     (at outputs lo) (at outputs (fx+ lo 1)) ease)))))
+         (interp-seg x (vec-ref inputs lo) (vec-ref inputs (fx+ lo 1))
+                     (vec-ref outputs lo) (vec-ref outputs (fx+ lo 1)) ease)))))
 
   ;; Scroll-linked piecewise interpolation in O(log N) over a pre-validated KeyframeTable.
   (def interp-piecewise-table ((x f64) (kt KeyframeTable) (mode sym) (ease sym)) -> f64
