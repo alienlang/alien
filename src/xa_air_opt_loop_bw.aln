@@ -1010,10 +1010,10 @@
                   (xa-air-term-src tm) nil)
                 (xa-air-opt-bw-ren-term tm vren bren mname extra))))
     (xa-air-mk-blk -1 (get bren (xa-air-blk-name blk)) (xa-air-opt-bw-ren-defs (xa-air-blk-params blk) vren nil)
-      (xa-air-opt-bw-ren-insts (xa-air-blk-insts blk) 0 vren bren nil) ntm (if mem-p (xa-air-drop-attr-key (xa-air-blk-attrs blk) "lv-bce-disp" nil) (xa-air-ren-disp-attr (xa-air-blk-attrs blk) bren)))))
+      (xa-air-opt-bw-ren-insts (xa-air-blk-insts blk) 0 vren bren nil) ntm (xa-air-ren-disp-attr (xa-air-blk-attrs blk) (if mem-p nil bren)))))
 ;; Original region block `blk`, now the cold fallback: edges to merge block `mname` pass the live-out values `extra`.
 (def- xa-air-opt-bw-cold-blk (blk mname extra)
-  (let* ((ba (xa-air-blk-attrs blk)) (as (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))
+  (let* ((ba (xa-air-blk-attrs blk)) (as (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-ren-disp-attr ba nil) ba)))
     (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
       (xa-air-opt-bw-ren-term (xa-air-blk-term blk) (map) (map) mname extra)
       (if (xa-air-opt-licm-tag-p as "cold") as (cons "cold" as)))))
