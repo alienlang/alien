@@ -2,7 +2,7 @@
 ;;; The decoder validates every tag against the declared size and the caller's cap before writing, and never
 ;;; raises; the encoder is a greedy hash-table matcher whose output any Snappy decoder accepts (an incompressible
 ;;; input close to the 64 MiB string limit whose encoding would exceed it is refused with the string-limit error).
-(module snappy
+(module compress.snappy
   (import result :as r)
   (import data.columnar_wire :as w)
   (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress)

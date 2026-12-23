@@ -1,14 +1,14 @@
 ;;; Pure bounded LZMA-Alone and LZMA2 decoding with 8-arg register-carried range loops and word-wide ring copies.
-(module lzma
+(module compress.lzma
   (export lzma-decode lzma-decode-opts lzma2-decode lzma2-decode-opts decode-block
           lzma-encode lzma-encode-opts lzma2-encode lzma2-encode-opts)
-  (import lzma_encode :as enc)
+  (import compress.lzma_encode :as enc)
   (import result :as res)
-  (import codec_limits :as lim)
+  (import compress.codec_limits :as lim)
   (import compress_bytes :as b)
   (import compress_output :as out)
-  (import lzma_model :as m)
-  (import lzma_chunks :as c)
+  (import compress.lzma_model :as m)
+  (import compress.lzma_chunks :as c)
 
   ;; Allocates a freshly initialized LZMA probability model (all probabilities = 1024, state = 0, reps = 0).
   (def- reset-model ((props m/Props)) -> !i32-vec

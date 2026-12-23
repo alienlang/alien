@@ -1,5 +1,5 @@
 ;;; The legacy Bzip2 randomization mask and first-stage run-length coding.
-(module bzip2_rle
+(module compress.bzip2_rle
   (export decode encode encode-bounded)
   (import result :as res)
 

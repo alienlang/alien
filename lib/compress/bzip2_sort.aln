@@ -1,5 +1,5 @@
 ;;; In-place cyclic induced suffix sorting (length-n SA-IS with fused Pass-2 BWT byte packing) for Bzip2.
-(module bzip2_sort
+(module compress.bzip2_sort
   (export suffix-order suffix-order-into bwt-order-into)
 
   ;; Finds cyclic S/L type at index i (1 = S, 0 = L) for a non-constant byte string.

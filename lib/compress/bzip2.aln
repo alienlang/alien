@@ -1,12 +1,12 @@
 ;;; Pure Bzip2 framing and bounded decoding of concatenated streams with MLP=12 cutpoint BWT, zero-copy freeze, and HW CRC32.
-(module bzip2
+(module compress.bzip2
   (export bzip2-decode bzip2-decode-opts bzip2-encode bzip2-encode-opts)
-  (import bzip2_encode :as enc)
-  (import codec_limits :as lim)
-  (import bzip2_bits :as bits)
-  (import bzip2_bwt :as bwt)
-  (import bzip2_rle :as rle)
-  (import bzip2_decode :as dec)
+  (import compress.bzip2_encode :as enc)
+  (import compress.codec_limits :as lim)
+  (import compress.bzip2_bits :as bits)
+  (import compress.bzip2_bwt :as bwt)
+  (import compress.bzip2_rle :as rle)
+  (import compress.bzip2_decode :as dec)
   (import result :as res)
 
   ;; Freezes the decoded bytes at dst[0..olen) into a string in place via zero-copy rt_fbip_bytes_from_tvec.

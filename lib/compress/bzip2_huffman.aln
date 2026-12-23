@@ -1,5 +1,5 @@
 ;;; Length-limited Huffman trees (packed min-heap + O(n) top-down depths) and SWAR 6-way selector refinement.
-(module bzip2_huffman
+(module compress.bzip2_huffman
   (export Model model-lengths model-codes model-selectors model-groups fit)
 
   ;; Final per-group lengths/codes and the selected table for each window of 50 symbols.
