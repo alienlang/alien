@@ -4,9 +4,10 @@
 ;;; Retires the C11 unsealed checkpoint readback verifier (ADMS v1/v2 header, CRC32C chunk/footer/block
 ;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, the public
 ;;; `adm_hc_verify_adrs_step` io marshalling, the GC host-codec engine file-name / log-sequence checks plus
-;;; checkpoint response name extraction, and the obsolete-file name filter plus MvStr list walk from
-;;; ext/db_mobile/core/adm_core.c. Leaves never call C; the C shell performs each requested bounded pread,
-;;; CRC32C span, and structural validator call.
+;;; checkpoint response name extraction, the obsolete-file name filter plus MvStr list walk, and the open-phase
+;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal) from ext/db_mobile/core/adm_core.c.
+;;; Leaves never call C; the C shell performs each requested bounded pread, CRC32C span, structural validator,
+;;; store, seal, or engine call.
 
 ;; ---------------------------------------------------------------------------
 ;; Section 1: ADRS v2 Structural Walker State Machine
@@ -577,3 +578,181 @@
   (if (= mode 0) (return (call-leaf adm_s_on_deletable src act)))
   (if (or (!= mode 1) (slice-null? src) (slice-null? dst) (ptr-null? io) (< (len dst) 64)) (return -1))
   (return (call-leaf adm_s_on_mv_step src dst io)))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Open-Phase OP-LOAD Plan Walker
+;; ---------------------------------------------------------------------------
+;; Zero-GC port of the adm_core.c open_phase_load_one / open_try_mmap_seg / open_stream_chunks plan: host mmap attach,
+;; bounded 4 KiB small read, size check, <= 1 MiB OP-LOAD-CHUNK streaming, sealed segment open, full read, and sealed
+;; log unseal. Walker state ws[0..14) (int64 slots, caller-zeroed): ws[0] phase; inputs ws[1] flags (bit 0 log file,
+;;   bit 1 sealed, bit 2 host mmap allowed), ws[2] manifest expected length, ws[3] max raw bytes, ws[4] segment kind;
+;;   caller results ws[5] file size, ws[6] buffered bytes, ws[12] chunk bytes sent (rewritten after every request);
+;;   ws[7] size known, ws[8] buffer (0 none, 1 caller 4 KiB stack, 2 heap), ws[9] stream offset, ws[10] stream total,
+;;   ws[11] stream source (1 file, 2 buffer), ws[13] current chunk length.
+;; Request rq[0..5) = {op, a, b, c, d}: op 0 rc = file-size status; op 1 rc = host mmap attach of a bytes (status, or 1
+;;   once mapped); op 2 rc = 4 KiB small-read status; op 3 rc = status of one OP-LOAD-CHUNK of b bytes at offset a of
+;;   total d from the file (c = 1) or the buffer (c = 2); op 4 rc = sealed segment open + ADMQ load check status; op 5
+;;   rc = status of reading ws[5] bytes into the stack (a = 1) or heap (a = 2); op 6 rc = sealed log unseal status.
+;; AdmStatus values used: 0 OK, -1 BAD_ARG, -6 CORRUPT, -11 CAPACITY_EXCEEDED, -20 BUSY.
+
+;; Emit one load request rq[0..5), store the next phase in ws[0], and return 1.
+(def- adm_s_ld_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (op i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 a)
+  (ptr-put-i64! rq 2 b)
+  (ptr-put-i64! rq 3 c)
+  (ptr-put-i64! rq 4 d)
+  (ptr-put-i64! ws 0 ph)
+  (return 1))
+
+;; Walker result for a nonzero caller status rc: negative AdmStatus values pass through, while a positive value
+;; (never produced by a well-formed caller) fails closed as -1 (ADM_ERR_BAD_ARG).
+(def- adm_s_ld_st ((rc i64)) -> i64
+  (return (if (< rc 0) rc -1)))
+
+;; Emit the next <= 1 MiB chunk of the active stream ws[9..12), or finish non-inline (2) once every byte was sent.
+;; A negative or inconsistent offset/total (corrupted walker state) rejects with -1.
+(def- adm_s_ld_chunk ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((off i64 (ptr-load-i64 ws 9)) (tot i64 (ptr-load-i64 ws 10)))
+    (if (or (< off 0) (< tot 0) (> off tot)) (return -1))
+    (if (= off tot) (return 2))
+    (let ((n i64 (if (> (- tot off) 1048576) 1048576 (- tot off))))
+      (ptr-put-i64! ws 13 n)
+      (return (call-leaf adm_s_ld_emit ws rq 5 3 off n (ptr-load-i64 ws 11) tot)))))
+
+;; Start streaming tot bytes from the file (src 1) or the caller buffer (src 2) as OP-LOAD-CHUNK messages.
+(def- adm_s_ld_stream ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (src i64) (tot i64)) -> i64
+  (ptr-put-i64! ws 9 0)
+  (ptr-put-i64! ws 10 tot)
+  (ptr-put-i64! ws 11 src)
+  (return (call-leaf adm_s_ld_chunk ws rq)))
+
+;; Advance the stream past a sent chunk: a corrupted span (offset or total negative, length outside 1..1 MiB, or
+;; offset + length past the total) rejects with -1 before any advance; the caller byte count ws[12] must lie in
+;; 1..len (file short reads re-framed, buffer chunks exact), else -6.
+(def- adm_s_ld_chunk_done ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((n i64 (ptr-load-i64 ws 12)) (want i64 (ptr-load-i64 ws 13)) (off i64 (ptr-load-i64 ws 9))
+        (tot i64 (ptr-load-i64 ws 10)))
+    (if (or (< off 0) (< tot 0) (< want 1) (> want 1048576) (> off (- tot want))) (return -1))
+    (if (or (< n 1) (> n want)) (return -6))
+    (if (= (ptr-load-i64 ws 11) 2)
+      (if (!= n want) (return -6)))
+    (ptr-put-i64! ws 9 (+ (ptr-load-i64 ws 9) n))
+    (return (call-leaf adm_s_ld_chunk ws rq))))
+
+;; Buffered tail: stream more than 1 MiB of buffered bytes as chunks, else return 0 (frame ws[6] bytes inline). The
+;; buffer kind ws[8] must be 1 (4 KiB stack, so at most 4096 bytes) or 2 (heap), else -1.
+(def- adm_s_ld_tail ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((got i64 (ptr-load-i64 ws 6)) (bs i64 (ptr-load-i64 ws 8)))
+    (if (or (< bs 1) (> bs 2) (and (= bs 1) (u> got 4096))) (return -1))
+    (if (u> got 1048576) (return (call-leaf adm_s_ld_stream ws rq 2 got)))
+    (return 0)))
+
+;; Size-known dispatch: buffered input goes to the tail; plaintext streams above 1 MiB or reads into the 4 KiB stack
+;; (<= 4 KiB) or heap; sealed logs read into the heap; sealed segments open by kind (unknown kind 0 rejects with -6).
+(def- adm_s_ld_decide ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((fl i64 (ptr-load-i64 ws 1)) (fsz i64 (ptr-load-i64 ws 5)))
+    (if (!= (ptr-load-i64 ws 8) 0) (return (call-leaf adm_s_ld_tail ws rq)))
+    (if (= (bit-and fl 2) 0)
+      (progn
+        (if (u> fsz 1048576) (return (call-leaf adm_s_ld_stream ws rq 1 fsz)))
+        (let ((b i64 (if (u> fsz 4096) 2 1)))
+          (ptr-put-i64! ws 8 b)
+          (return (call-leaf adm_s_ld_emit ws rq 7 5 b 0 0 0)))))
+    (ptr-put-i64! ws 8 2)
+    (if (!= (bit-and fl 1) 0) (return (call-leaf adm_s_ld_emit ws rq 7 5 2 0 0 0)))
+    (if (= (ptr-load-i64 ws 4) 0) (return -6))
+    (return (call-leaf adm_s_ld_emit ws rq 6 4 0 0 0 0))))
+
+;; Size step: request the file size unless it is already known, then dispatch.
+(def- adm_s_ld_size ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (if (= (ptr-load-i64 ws 7) 0) (return (call-leaf adm_s_ld_emit ws rq 4 0 0 0 0 0)))
+  (return (call-leaf adm_s_ld_decide ws rq)))
+
+;; Small-read step: a plaintext file of unknown size first tries one bounded 4 KiB read, else go to the size step.
+(def- adm_s_ld_small ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (if (= (bit-and (ptr-load-i64 ws 1) 2) 0)
+    (if (= (ptr-load-i64 ws 7) 0) (return (call-leaf adm_s_ld_emit ws rq 3 2 0 0 0 0))))
+  (return (call-leaf adm_s_ld_size ws rq)))
+
+;; Host mmap step: attach ml bytes when 84 <= ml <= max raw bytes (unsigned), else fall back to the small-read step.
+(def- adm_s_ld_mmap ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ml i64)) -> i64
+  (if (or (u< ml 84) (u> ml (ptr-load-i64 ws 3))) (return (call-leaf adm_s_ld_small ws rq)))
+  (return (call-leaf adm_s_ld_emit ws rq 2 1 ml 0 0 0)))
+
+;; One load transition. Phase 0 enters (mmap-eligible files size-probe first when no manifest length is known); 2 takes
+;; the mmap result; 3 the small read (OK must buffer 0..4096 bytes, else -1; BUSY falls back to a size query;
+;; CAPACITY_EXCEEDED keeps the reported size, rejecting one above max raw bytes with -6); 1/4 check the size status
+;; and reject files above max raw bytes with -6; 5 advances a stream; 6..8 follow the sealed open, read, and unseal
+;; results.
+(def- adm_s_ld_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 0)) (fl i64 (ptr-load-i64 ws 1)))
+    (if (= ph 0)
+      (progn
+        (if (= (bit-and fl 4) 0) (return (call-leaf adm_s_ld_small ws rq)))
+        (if (= (ptr-load-i64 ws 2) 0) (return (call-leaf adm_s_ld_emit ws rq 1 0 0 0 0 0)))
+        (return (call-leaf adm_s_ld_mmap ws rq (ptr-load-i64 ws 2)))))
+    (if (= ph 2)
+      (progn
+        (if (= rc 1) (return 2))
+        (if (!= rc 0) (return (call-leaf adm_s_ld_st rc)))
+        (return (call-leaf adm_s_ld_small ws rq))))
+    (if (= ph 3)
+      (progn
+        (if (= rc 0)
+          (progn
+            (if (u> (ptr-load-i64 ws 6) 4096) (return -1))
+            (ptr-put-i64! ws 7 1)
+            (ptr-put-i64! ws 8 1)))
+        (if (= rc -11)
+          (progn
+            (if (u> (ptr-load-i64 ws 5) (ptr-load-i64 ws 3)) (return -6))
+            (ptr-put-i64! ws 7 1)))
+        (if (or (= rc 0) (= rc -11) (= rc -20)) (return (call-leaf adm_s_ld_size ws rq)))
+        (return (call-leaf adm_s_ld_st rc))))
+    (if (or (< ph 1) (> ph 8)) (return -1))
+    (if (!= rc 0) (return (call-leaf adm_s_ld_st rc)))
+    (if (or (= ph 1) (= ph 4))
+      (progn
+        (if (u> (ptr-load-i64 ws 5) (ptr-load-i64 ws 3)) (return -6))
+        (if (= ph 4) (return (call-leaf adm_s_ld_decide ws rq)))
+        (ptr-put-i64! ws 7 1)
+        (return (call-leaf adm_s_ld_mmap ws rq (ptr-load-i64 ws 5)))))
+    (if (= ph 5) (return (call-leaf adm_s_ld_chunk_done ws rq)))
+    (if (= ph 7)
+      (if (!= (bit-and fl 2) 0) (return (call-leaf adm_s_ld_emit ws rq 8 6 0 0 0 0))))
+    (return (call-leaf adm_s_ld_tail ws rq))))
+
+;; 1 iff emitted request rq[0..5) is in range under a nonnegative max raw size mr = ws[3]: op 1 maps 84..mr bytes;
+;; op 3 sends 1..1 MiB at 0 <= a <= d - b, streaming the file (c = 1) only when d <= mr and the caller buffer (c = 2)
+;; only from the heap (ws[8] = 2) with d equal to its ws[6] byte count; op 4 opens a known kind and op 5 reads only a
+;; file of ws[5] <= mr bytes, op 5 using the 4 KiB stack (a = 1) only for a <= 4 KiB file; op 6 unseals only a heap
+;; buffer.
+(def- adm_s_ld_req_ok ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((op i64 (ptr-load-i64 rq 0)) (a i64 (ptr-load-i64 rq 1)) (b i64 (ptr-load-i64 rq 2))
+        (c i64 (ptr-load-i64 rq 3)) (d i64 (ptr-load-i64 rq 4)) (bs i64 (ptr-load-i64 ws 8))
+        (mr i64 (ptr-load-i64 ws 3)) (fsz i64 (ptr-load-i64 ws 5)))
+    (if (or (< op 0) (> op 6) (< mr 0)) (return 0))
+    (if (= op 1) (return (if (or (u< a 84) (u> a mr)) 0 1)))
+    (if (or (= op 4) (= op 5))
+      (if (u> fsz mr) (return 0)))
+    (if (= op 4) (return (if (= (ptr-load-i64 ws 4) 0) 0 1)))
+    (if (= op 5) (return (if (or (< a 1) (> a 2) (!= a bs) (and (= a 1) (u> fsz 4096))) 0 1)))
+    (if (= op 6) (return (if (= bs 2) 1 0)))
+    (if (!= op 3) (return 1))
+    (if (or (< a 0) (< b 1) (> b 1048576) (< d 0) (> a (- d b)) (< c 1) (> c 2)) (return 0))
+    (if (= c 1) (return (if (u> d mr) 0 1)))
+    (return (if (or (!= bs 2) (!= d (ptr-load-i64 ws 6))) 0 1))))
+
+;; Advance the open-phase load plan for one engine file given the previous request result rc (ignored on entry).
+;; Returns 1 with rq[0..5) set (perform the request), 0 to frame the ws[6] buffered bytes as one inline OP-LOAD, 2 when
+;; the file was host-mapped or fully streamed, or a negative AdmStatus. Every emitted request is re-validated
+;; (adm_s_ld_req_ok). Fails closed (-1) on null ws/rq or negative max raw ws[3]; terminal results latch ws[0] = -1.
+(def adm_s_load_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (if (or (ptr-null? rq) (< (ptr-load-i64 ws 3) 0)) (progn (ptr-put-i64! ws 0 -1) (return -1)))
+  (let ((k i64 (call-leaf adm_s_ld_step ws rc rq)))
+    (if (= k 1)
+      (if (= (call-leaf adm_s_ld_req_ok ws rq) 0) (set! k -1)))
+    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (return k)))

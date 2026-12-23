@@ -1,0 +1,793 @@
+;;; tests/db_mobile/c_core_test_core_s_helpers.aln -- adm_core_s.aln ASan/UBSan diff runners for c_core_test.aln.
+;;; Builds and runs the Wave 6..11G ADRS/readback/scan differential, the Wave 11G engine-name differential, and the
+;;; Wave 11R load-walk check: the Pure-Alien driver tests/db_mobile/c_core_load_walk_suite.aln linked with a thin
+;;; generated C shim (adm_s_load_walk bridge plus the independent legacy C oracle), then its Section 7 mutant check.
+
+(module c_core_test_core_s_helpers
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (export run-core-s-diff-check run-core-s-name-check run-core-s-load-check)
+
+  ;; Build drv-c plus objs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
+  ;; it exits 0 printing tag, else print a diagnostic and return nil.
+  (def- run-asan-drv ((cc str) (core-dir str) (label str) (drv-c str) (objs (list str)) (exe str) (args (list str))
+                      (tag str)) -> (? str)
+        (!io !fs-ro !exec)
+    (let* ((asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+           (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+           (ok (eq (car p-asan) 'ok))
+           (_sk (if ok nil (print (cat "[SKIP] " label ": ASan/UBSan runtime unavailable"))))
+           (cmd (append (list (if ok (cdr p-asan) cc) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                              (cat "-I" core-dir))
+                        (append (if ok asan-fl nil) (cons drv-c (append objs (list "-o" exe))))))
+           (rc (sh/exec-cmd cmd "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "[FAIL] " label " build: " (at rc 2))) nil)
+        (let* ((env (if ok
+                      (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                            (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                      nil))
+               (rr (sh/exec-env env (cons exe args) nil)))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) tag))
+            (s/rstrip-nl (at rr 1))
+            (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2)))) nil))))))
+
+  ;; Thin C shim for the Wave 11R load-walk check: the ASan/UBSan-instrumented adm_s_load_walk C-ABI bridge and the
+  ;; independent reference transcription of the retired adm_core.c open_phase_load_one / open_try_mmap_seg /
+  ;; open_stream_chunks plan, replaying the driver's outcome table {st, mask, fsz, val} (mask bit 0 sets the file
+  ;; size, bit 1 the buffered count, bit 2 the framed chunk count).
+  (def- core-s-load-shim-src () -> str
+    (cat "#include <stdint.h>\n"
+         "#include <string.h>\n"
+         "#include \"adm_leaf_s.h\"\n"
+         "#define CHK 1048576u\n"
+         "typedef struct {\n"
+         "  const int64_t *p, *tab, *fill; int64_t *tr, n; unsigned cnt[7];\n"
+         "} Env;\n"
+         "static int64_t env(Env *e, const int64_t *q, uint64_t *fsz, size_t *got, size_t *sent) {\n"
+         "  if (e->n < 400) memcpy(e->tr + 5 * e->n, q, 5 * sizeof(int64_t));\n"
+         "  e->n++;\n"
+         "  if (q[0] < 0 || q[0] > 6) return -99;\n"
+         "  int64_t c = (int64_t)e->cnt[q[0]]++;\n"
+         "  if (c >= e->fill[q[0]]) return -98;\n"
+         "  const int64_t *o = e->tab + 4 * (q[0] == 3 ? c : 192 + 4 * (q[0] < 3 ? q[0] : q[0] - 1) + c);\n"
+         "  if (o[1] & 1) *fsz = (uint64_t)o[2];\n"
+         "  if (o[1] & 2) *got = (size_t)o[3];\n"
+         "  if (o[1] & 4) *sent = (size_t)o[3];\n"
+         "  return o[0];\n"
+         "}\n"
+         "static int64_t ref_st(int64_t st) { return st < 0 ? st : -1; }\n"
+         "static int64_t ref_stream(Env *e, int64_t src, uint64_t tot, uint64_t *fsz, size_t *got) {\n"
+         "  for (uint64_t off = 0u; off < tot; ) {\n"
+         "    size_t want = (size_t)((tot - off > CHK) ? CHK : (tot - off)), sent = 0u;\n"
+         "    int64_t q[5] = { 3, (int64_t)off, (int64_t)want, src, (int64_t)tot };\n"
+         "    int64_t st = env(e, q, fsz, got, &sent);\n"
+         "    if (st != 0) return ref_st(st);\n"
+         "    if (sent > want) sent = want;\n"
+         "    off += sent;\n"
+         "  }\n"
+         "  return 2;\n"
+         "}\n"
+         "static int64_t ref_load(Env *e, size_t *out_got) {\n"
+         "  int fk = (int)e->p[0], sl = (int)e->p[1], mm = (int)e->p[2];\n"
+         "  int64_t sk = e->p[3]; uint64_t xl = (uint64_t)e->p[4], mr = (uint64_t)e->p[5];\n"
+         "  uint64_t fsz = 0u; size_t got = 0u, sent = 0u; int have = 0, buf = 0; int64_t st = 0;\n"
+         "  *out_got = 0u;\n"
+         "  if (mm) {\n"
+         "    uint64_t ml = xl;\n"
+         "    if (ml == 0u) {\n"
+         "      int64_t q[5] = { 0 };\n"
+         "      if ((st = env(e, q, &fsz, &got, &sent)) != 0) return ref_st(st);\n"
+         "      if (fsz > mr) return -6;\n"
+         "      have = 1; ml = fsz;\n"
+         "    }\n"
+         "    if (!(ml < 84u || ml > mr)) {\n"
+         "      int64_t q[5] = { 1, (int64_t)ml, 0, 0, 0 };\n"
+         "      st = env(e, q, &fsz, &got, &sent);\n"
+         "      if (st == 1) return 2;\n"
+         "      if (st != 0) return ref_st(st);\n"
+         "    }\n"
+         "  }\n"
+         "  if (!sl && !have) {\n"
+         "    int64_t q[5] = { 2 };\n"
+         "    st = env(e, q, &fsz, &got, &sent);\n"
+         "    if (st == 0) { have = 1; buf = 1; }\n"
+         "    else if (st == -11) have = 1;\n"
+         "    else if (st != -20) return ref_st(st);\n"
+         "  }\n"
+         "  if (!have) {\n"
+         "    int64_t q[5] = { 0 };\n"
+         "    if ((st = env(e, q, &fsz, &got, &sent)) != 0) return ref_st(st);\n"
+         "    if (fsz > mr) return -6;\n"
+         "  }\n"
+         "  if (!sl && buf == 0 && fsz > CHK) return ref_stream(e, 1, fsz, &fsz, &got);\n"
+         "  if (buf == 0 && sl && !fk) {\n"
+         "    if (sk == 0) return -6;\n"
+         "    int64_t q[5] = { 4 };\n"
+         "    if ((st = env(e, q, &fsz, &got, &sent)) != 0) return ref_st(st);\n"
+         "  } else if (buf == 0) {\n"
+         "    int64_t q[5] = { 5, (!sl && fsz <= 4096u) ? 1 : 2, 0, 0, 0 };\n"
+         "    if ((st = env(e, q, &fsz, &got, &sent)) != 0) return ref_st(st);\n"
+         "    if (sl) {\n"
+         "      int64_t q6[5] = { 6 };\n"
+         "      if ((st = env(e, q6, &fsz, &got, &sent)) != 0) return ref_st(st);\n"
+         "    }\n"
+         "  }\n"
+         "  if (got > CHK) return ref_stream(e, 2, (uint64_t)got, &fsz, &got);\n"
+         "  *out_got = got;\n"
+         "  return 0;\n"
+         "}\n"
+         "/* Legacy oracle over plan p = {fk, sl, mm, sk, xl, mr, f} and the outcome table; out = {requests, got}. */\n"
+         "int64_t ldw_ref(const int64_t *p, const int64_t *tab, const int64_t *fill, int64_t *tr, int64_t *out);\n"
+         "int64_t ldw_ref(const int64_t *p, const int64_t *tab, const int64_t *fill, int64_t *tr, int64_t *out) {\n"
+         "  Env e; size_t got = 0u;\n"
+         "  memset(&e, 0, sizeof(e)); e.p = p; e.tab = tab; e.fill = fill; e.tr = tr;\n"
+         "  int64_t r = ref_load(&e, &got);\n"
+         "  out[0] = e.n; out[1] = (int64_t)got;\n"
+         "  return r;\n"
+         "}\n"
+         "/* C-ABI bridge: one adm_s_load_walk step from an ASan/UBSan-instrumented caller. */\n"
+         "int64_t ldw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
+         "int64_t ldw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_load_walk(ws, rc, rq); }\n"))
+
+  ;; Section 7 mutants of adm_core_s.aln with the driver diagnostic each must produce (exit status 1): chunk size,
+  ;; BUSY fallback, stack cap, CAPACITY_EXCEEDED max raw, stack-buffer tail cap, and chunk-span validation.
+  (def- core-s-load-mutants () -> (list (vec str))
+    (list (vec "(if (> (- tot off) 1048576) 1048576 (- tot off))" "(if (> (- tot off) 1048575) 1048575 (- tot off))"
+               "[FAIL] core_s load walk edge 6 ")
+          (vec "(if (or (= rc 0) (= rc -11) (= rc -20))" "(if (or (= rc 0) (= rc -11))"
+               "[FAIL] core_s load walk edge 5 ")
+          (vec "(if (u> fsz 4096) 2 1)" "(if (u> fsz 4095) 2 1)" "[FAIL] core_s load walk it=")
+          (vec "(if (u> (ptr-load-i64 ws 5) (ptr-load-i64 ws 3)) (return -6))\n            (ptr-put-i64! ws 7 1)"
+               "(ptr-put-i64! ws 7 1)" "[FAIL] core_s load walk edge 19 ")
+          (vec "(and (= bs 1) (u> got 4096))" "(and (= bs 1) (u> got 1048576))" "[FAIL] core_s load walk edge 25 ")
+          (vec "(if (or (< off 0) (< tot 0) (< want 1)" "(if (or (< tot 0) (< want 1)"
+               "[FAIL] core_s load walk edge 29 ")))
+
+  ;; Compile each mutated adm_core_s.aln, link it with the driver, and fail (1) unless every mutant run exits 1
+  ;; printing its expected [FAIL] diagnostic (a signal or any other exit status never counts as a kill).
+  (def- run-core-s-load-mutants ((alien str) (tgt str) (wd str) (cc str) (objs (list str)) (src str)
+                                 (ms (list (vec str))) (idx i64)) -> i64
+        (!io !fs !fs-ro !exec)
+    (if (null ms)
+      0
+      (let* ((m (car ms))
+             (tag (cat "core_s_load_mut" (str idx)))
+             (mut-aln (sh/path-join wd (cat tag ".aln")))
+             (mut-obj (sh/path-join wd (cat tag ".o")))
+             (mut-exe (sh/path-join wd tag)))
+        (if (not (s/contains src (at m 0)))
+          (progn (print-err (cat "[FAIL] core_s load mutant " (str idx) ": pattern missing: " (at m 0))) 1)
+          (let* ((_w (write-file mut-aln (s/replace-all src (at m 0) (at m 1))))
+                 (rc (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" mut-aln
+                                        "--out-obj" mut-obj) ""))
+                 (rc2 (if (fx= (at rc 0) 0)
+                        (sh/exec-cmd (append (cons cc objs) (list mut-obj "-pthread" "-lm" "-o" mut-exe)) "")
+                        rc))
+                 (rr (if (fx= (at rc2 0) 0) (sh/exec-cmd (list mut-exe) "") rc2)))
+            (cond
+              ((not (fx= (at rc2 0) 0))
+               (progn (print-err (cat "[FAIL] core_s load mutant " (str idx) " build: " (at rc2 2))) 1))
+              ((not (and (fx= (at rr 0) 1) (s/contains (at rr 1) (at m 2))))
+               (progn (print-err (cat "[FAIL] core_s load mutant " (str idx) " not killed as expected (rc="
+                                      (str (at rr 0)) ", want 1 + '" (at m 2) "'): " (at rr 1) (at rr 2)))
+                      1))
+              (t (run-core-s-load-mutants alien tgt wd cc objs src (cdr ms) (fx+ idx 1)))))))))
+
+  ;; Compile the Pure-Alien load-walk driver, link it with the C shim and adm_core_s.o, run it under ASan/UBSan, then
+  ;; run the Section 7 mutant check (tgt is the host Alien --target triple).
+  (def run-core-s-load-check ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (core-dir (sh/path-join root "ext/db_mobile/core"))
+           (shim-c (sh/path-join wd "core_s_load_shim.c"))
+           (drv-obj (sh/path-join wd "core_s_load_suite.o"))
+           (_w (write-file shim-c (core-s-load-shim-src)))
+           (rc (sh/exec-cmd (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                  "--file" (sh/path-join root "tests/db_mobile/c_core_load_walk_suite.aln")
+                                  "--out-obj" drv-obj) "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "[FAIL] c_core_load_walk_suite .aln compile: " (at rc 2))) 1)
+        (let ((out (run-asan-drv cc core-dir "core_s_load_drv" shim-c
+                                 (list drv-obj (sh/path-join wd "adm_core_s.o") "-pthread" "-lm")
+                                 (sh/path-join wd "core_s_load_drv") nil "[PASS] adm_core_s load-walk differential")))
+          (if (null out)
+            1
+            (let* ((ms (core-s-load-mutants))
+                   (rm (run-core-s-load-mutants alien tgt wd cc
+                                                (list "-std=c11" "-O1" (cat "-I" core-dir) shim-c drv-obj)
+                                                (read-file (sh/path-join core-dir "adm_core_s.aln")) ms 1)))
+              (if (fx= rm 0)
+                (progn (print (cat out " + " (str (len ms)) "/" (str (len ms)) " Section 7 mutants killed")) 0)
+                1)))))))
+
+  ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
+  (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv-c (sh/path-join wd "core_s_diff_drv.c"))
+           (_w (write-file drv-c (cat (core-s-diff-src-a cshdr) (core-s-diff-src-b) (core-s-diff-src-c)
+                                      (core-s-diff-src-d) (core-s-diff-src-e2)
+                                      (core-s-diff-src-e) (core-s-diff-src-g) (core-s-diff-src-f))))
+           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") "core_s_diff_drv" drv-c
+                              (list (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                    (sh/path-join wd "adm_core_s.o"))
+                              (sh/path-join wd "core_s_diff_drv") (list wd) "[PASS] adm_core_s differential")))
+      (if (null out) 1 (progn (print out) 0))))
+
+  ;; Compile and run the Wave 11G ASan/UBSan C11 engine-name differential for adm_core_s.aln (links the host codec).
+  (def run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv-c (sh/path-join wd "core_s_name_drv.c"))
+           (_w (write-file drv-c (cat (core-s-name-src-a) (core-s-obs-src) (core-s-name-src-b))))
+           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") "core_s_name_drv" drv-c
+                              (list hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_core_s.o")
+                                    "-lpthread" "-lm")
+                              (sh/path-join wd "core_s_name_drv") nil "[PASS] adm_core_s engine-name differential")))
+      (if (null out) 1 (progn (print out) 0))))
+
+  ;; Build part 1 of the C11 differential driver: shared pread/CRC32C helpers and the reference ADRS v2 batch loop.
+  (def- core-s-diff-src-a ((cshdr str)) -> str
+    (cat "#define _POSIX_C_SOURCE 200809L\n#include <errno.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
+         "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
+         "#include \"" cshdr "\"\n#include \"adm_leaf_s.h\"\n"
+         "static bool rd(int fd, uint8_t *b, size_t n, uint64_t off) {\n"
+         "  for (size_t d = 0u; d < n; ) { ssize_t r = pread(fd, b + d, n - d, (off_t)(off + d));\n"
+         "    if (r < 0 && errno == EINTR) continue;\n    if (r <= 0) return false;\n    d += (size_t)r; }\n"
+         "  return true;\n}\n"
+         "static uint32_t g_ct[256];\n"
+         "static void crc_init(void) {\n"
+         "  for (uint32_t i = 0; i < 256u; i++) { uint32_t c = i;\n"
+         "    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));\n"
+         "    g_ct[i] = c; }\n}\n"
+         "static uint32_t crc_up(uint32_t c, const uint8_t *p, size_t n) {\n"
+         "  c = ~c; while (n--) c = g_ct[(c ^ *p++) & 255u] ^ (c >> 8); return ~c;\n}\n"
+         "static uint32_t le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }\n"
+         "static bool ref_b(int fd, uint8_t *c, int64_t m, int64_t esz, int64_t mx, int64_t rem, int64_t cur,\n"
+         "                  int64_t *io, int ci, int fi, int64_t fa) {\n"
+         "  while (rem > 0) { int64_t b = rem > mx ? mx : rem; size_t bb = (size_t)(b * esz); io[ci] = b;\n"
+         "    if (!rd(fd, c, bb, 80u + (uint64_t)cur) || adm_s_adrs_verify_step(m, c, (int64_t)bb, NULL, 0, io) != 1)\n"
+         "      return false;\n"
+         "    io[fi] = fa; cur += b * esz; rem -= b; }\n"
+         "  return true;\n}\n"
+         "static bool ref_full(int fd, uint64_t pl, uint8_t *c) {\n"
+         "  uint8_t h[24], s[8]; int64_t hs[3] = { (int64_t)pl, 0, 0 };\n"
+         "  if (!rd(fd, h, 24u, 80u) || !rd(fd, s, 8u, 104u) || adm_s_adrs_verify_step(0, h, 24, s, 8, hs) != 1)\n"
+         "    return false;\n"
+         "  int64_t d[6] = { 0, hs[2], (int64_t)pl, 0, 0, 0 };\n"
+         "  for (int64_t i = 0; i < hs[0]; i++) { uint8_t de[24]; d[2] = (int64_t)pl;\n"
+         "    if (!rd(fd, de, 24u, 80u + (uint64_t)hs[1] + (uint64_t)i * 24u) ||\n"
+         "        adm_s_adrs_verify_step(1, de, 24, NULL, 0, d) != 1) return false;\n"
+         "    int64_t pk[3] = { 0, 0, 0 }, of[5] = { d[5], d[5], 0, d[1], 1 };\n"
+         "    if (!ref_b(fd, c, 2, 8, 8192, d[2], d[3], pk, 1, 2, 1) ||\n"
+         "        !ref_b(fd, c, 3, 4, 16384, d[2] + 1, d[4], of, 2, 4, 0) || of[0] != d[1]) return false; }\n"
+         "  return d[1] == (int64_t)pl;\n}\n"
+         "static uint64_t g_rs = 88172645463325252ull;\n"
+         "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
+         "static void w32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }\n"
+         "static void w64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }\n"))
+
+  ;; Build part 2: reference pre-Wave-10J C11 unsealed checkpoint readback and plaintext suspect-log scan bodies.
+  (def- core-s-diff-src-b () -> str
+    (cat "static bool ref_rb(int fd, int64_t kind, int64_t fmt, uint64_t el, uint32_t ec, uint8_t *c) {\n"
+         "  struct stat st; uint8_t h[80]; uint64_t pl = 0u; int64_t nb = -1;\n"
+         "  if (fstat(fd, &st) != 0) return false;\n"
+         "  int64_t pv[5] = { 0, 1, (int64_t)el, S_ISREG(st.st_mode), (int64_t)st.st_size };\n"
+         "  if (adm_s_core_lifecycle_plan(0, pv, NULL) == 0 || !rd(fd, h, 80u, 0u) ||\n"
+         "      (nb = adm_s_validate_adms_hdr(h, 80, kind, fmt, (int64_t)el, &pl)) < 0) return false;\n"
+         "  if (fmt == 1) { uint32_t r = crc_up(0u, h, 80u); uint8_t tr[4];\n"
+         "    for (uint64_t o = 0u; o < pl; ) { size_t w = (size_t)(pl - o > 65536u ? 65536u : pl - o);\n"
+         "      if (!rd(fd, c, w, 80u + o)) return false;\n"
+         "      r = crc_up(r, c, w); o += w; }\n"
+         "    if (!rd(fd, tr, 4u, 80u + pl)) return false;\n"
+         "    int64_t cv[4] = { 1, (int64_t)r, (int64_t)le32(tr), (int64_t)ec };\n"
+         "    if (adm_s_core_lifecycle_plan(0, cv, NULL) == 0) return false;\n"
+         "  } else { size_t fl = 20u + 4u * (size_t)nb; uint8_t ft[4116];\n"
+         "    if (!rd(fd, ft, fl, 80u + pl) || adm_s_validate_adms_v2_footer(ft, (int64_t)fl, nb) == 0) return false;\n"
+         "    int64_t cv[4] = { 1, (int64_t)crc_up(crc_up(0u, h, 80u), ft, fl - 4u), (int64_t)le32(ft + fl - 4u),\n"
+         "                      (int64_t)ec };\n"
+         "    if (adm_s_core_lifecycle_plan(0, cv, NULL) == 0) return false;\n"
+         "    for (int64_t b = 0; b < nb; b++) { int64_t bv[4] = { 2, b, (int64_t)pl, 0 }, bo[2] = { 0 };\n"
+         "      if (adm_s_core_lifecycle_plan(0, bv, bo) == 0 || !rd(fd, c, (size_t)bo[1], 80u + (uint64_t)bo[0]) ||\n"
+         "          crc_up(0u, c, (size_t)bo[1]) != le32(ft + 16 + 4 * b)) return false; } }\n"
+         "  if (kind == 2 && !ref_full(fd, pl, c)) return false;\n"
+         "  uint8_t x = 0u; ssize_t er = 0;\n"
+         "  do { er = pread(fd, &x, 1u, (off_t)el); } while (er < 0 && errno == EINTR);\n"
+         "  return er == 0;\n}\n"
+         "static bool ref_sl(const uint8_t *buf, size_t len, bool *ho) {\n"
+         "  *ho = false;\n  if (len < 36u) return true;\n"
+         "  *ho = adm_s_suspect_log_hdr_ok(buf, (int64_t)len, (int64_t)crc_up(0u, buf, 32u)) != 0;\n"
+         "  uint32_t salt = crc_up(0u, buf + 16u, 8u); int64_t bv[2] = { 1, (int64_t)len };\n"
+         "  uint64_t bud = (uint64_t)adm_s_core_op_plan(5, NULL, 0, bv, NULL); uint32_t left = 1024u;\n"
+         "  int64_t off = 36, cd[4] = { 0 };\n"
+         "  for (;;) { int64_t r = adm_s_suspect_log_next_cand(buf, (int64_t)len, off, cd);\n"
+         "    if (r < 0) return false;\n    if (r == 0) return true;\n"
+         "    uint32_t hc = crc_up(salt, buf + (size_t)cd[0], 16u);\n"
+         "    if (hc == (uint32_t)cd[2]) { if (left == 0u || (uint64_t)cd[1] > bud) return false;\n"
+         "      left--; bud -= (uint64_t)cd[1];\n"
+         "      if (crc_up(hc, buf + (size_t)cd[0] + 20u, (size_t)cd[1]) == (uint32_t)cd[3]) return false; }\n"
+         "    off = cd[0] + 1; }\n}\n"))
+
+  ;; Build part 3: Typed Alien-S walker paths mirroring the adm_core.c request executors (ckpt_rb_exec, scan loop).
+  (def- core-s-diff-src-c () -> str
+    (cat "static int g_adrs = 0;\n"
+         "static int64_t ex(int fd, const int64_t *rq, uint8_t *const *sl, int64_t *ws) {\n"
+         "  static const int64_t cap[4] = { 80, 65536, 4116, 4 };\n"
+         "  int64_t op = rq[0], s = rq[1], a = rq[2], n = rq[3];\n"
+         "  if (op == 5) { uint8_t x = 0u; ssize_t er = 0; if (a < 0) abort();\n"
+         "    do { er = pread(fd, &x, 1u, (off_t)a); } while (er < 0 && errno == EINTR);\n"
+         "    return (er == 0) ? 1 : 0; }\n"
+         "  if (s < 0 || s > 3 || sl[s] == NULL) abort();\n"
+         "  if (op == 4) { g_adrs = 1;\n"
+         "    if (s != 1 || n < 0 || rq[4] < 0 || rq[5] < 0 || rq[4] > cap[1] || rq[5] > cap[1] - rq[4] ||\n"
+         "        rq[6] < 0 || rq[6] > 26) abort();\n"
+         "    return (rd(fd, sl[1], (size_t)(rq[4] + rq[5]), (uint64_t)n) &&\n"
+         "            adm_s_adrs_verify_step(a, sl[1], rq[4], sl[1] + rq[4], rq[5], ws + rq[6]) == 1) ? 1 : 0; }\n"
+         "  if (a < 0 || n < 0 || n > cap[s] || (op == 1 && a > cap[s] - n)) abort();\n"
+         "  if (op == 0) return rd(fd, sl[s], (size_t)n, (uint64_t)a) ? 1 : 0;\n"
+         "  if (op == 1) return (int64_t)crc_up((uint32_t)rq[4], sl[s] + a, (size_t)n);\n"
+         "  if (op == 2 && s == 0) return adm_s_validate_adms_hdr(sl[0], 80, rq[4], rq[5], rq[6], (uint64_t *)&ws[39]);\n"
+         "  if (op == 3 && s == 2) return adm_s_validate_adms_v2_footer(sl[2], n, rq[4]);\n"
+         "  abort();\n}\n"
+         "static bool new_rb(int fd, int64_t kind, int64_t fmt, uint64_t el, uint32_t ec, uint8_t *c) {\n"
+         "  struct stat st; uint8_t h[80], ft[4116], tl[4], *sl[4] = { h, NULL, ft, tl };\n"
+         "  int64_t ws[48] = { [33] = kind, [34] = fmt, [35] = (int64_t)el, [36] = (int64_t)ec };\n"
+         "  int64_t rq[7] = { 0 }, rc = 1, k = -1;\n"
+         "  if (fstat(fd, &st) != 0) return false;\n"
+         "  ws[37] = S_ISREG(st.st_mode) ? 1 : 0; ws[38] = (int64_t)st.st_size;\n"
+         "  while ((k = adm_s_ckpt_rb_walk(ws, rc, rq, ft, 4116, tl, 4)) == 1) {\n"
+         "    if ((rq[0] == 4 || rq[1] == 1) && sl[1] == NULL) sl[1] = c;\n"
+         "    rc = ex(fd, rq, sl, ws); }\n"
+         "  if (ws[32] != -1 || adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1 || ws[32] != -1) abort();\n"
+         "  return k == 0;\n}\n"
+         "static bool new_sl(const uint8_t *buf, size_t len, bool *ho) {\n"
+         "  *ho = len >= 36u && adm_s_suspect_log_hdr_ok(buf, (int64_t)len, (int64_t)crc_up(0u, buf, 32u)) != 0;\n"
+         "  int64_t bv[2] = { 1, (int64_t)len }, ws[12] = { (int64_t)len, adm_s_core_op_plan(5, NULL, 0, bv, NULL) };\n"
+         "  int64_t rq[4] = { 0 }, rc = 0, k = 0;\n"
+         "  while ((k = adm_s_susp_log_walk(ws, rc, rq)) == 1) {\n"
+         "    if (rq[0] == 1 && (rq[2] < 0 || rq[3] < 0 || rq[2] > (int64_t)len - rq[3])) abort();\n"
+         "    rc = (rq[0] == 0) ? adm_s_suspect_log_next_cand(buf, (int64_t)len, rq[1], ws + 8)\n"
+         "                      : (int64_t)crc_up((uint32_t)rq[1], buf + rq[2], (size_t)rq[3]); }\n"
+         "  if (ws[2] != -1 || adm_s_susp_log_walk(ws, 0, rq) != -1) abort();\n"
+         "  return k == 0;\n}\n"))
+
+  ;; Build part 4: synthetic ADRS v2 payload builder, ADMS v1/v2 file wrapper, and ADML suspect-log frame planter.
+  (def- core-s-diff-src-d () -> str
+    (cat "static size_t build(uint8_t *f, size_t cap, int nt, const uint32_t *nrs) {\n"
+         "  size_t sl = 14u + (size_t)(rnd() % 20u), ed = 24u + sl, er = ed + (size_t)nt * 24u, pos = er;\n"
+         "  uint8_t *p = f + 80; memset(f, 0, cap);\n"
+         "  w32(p, 0, 1397900353u); w32(p, 4, 2u); w32(p, 8, (uint32_t)nt); w32(p, 12, (uint32_t)ed);\n"
+         "  w32(p, 16, (uint32_t)er); w32(p, 20, (uint32_t)sl); w32(p, 24, 1129530433u); w32(p, 28, 1u);\n"
+         "  for (int t = 0; t < nt; t++) { uint32_t nr = nrs[t];\n"
+         "    size_t po = pos, oo = po + 8u * nr, ds = oo + 4u * (nr + 1u), eo = ds + 2u * nr + (size_t)(rnd() % 7u);\n"
+         "    uint8_t *de = p + ed + (size_t)t * 24u; int64_t pk = -1000 - (int64_t)(rnd() % 100u);\n"
+         "    w64(de, 0, (uint64_t)(t + 1) * 3u); w32(de, 8, nr); w32(de, 12, (uint32_t)po);\n"
+         "    w32(de, 16, (uint32_t)oo); w32(de, 20, (uint32_t)eo);\n"
+         "    for (uint32_t i = 0; i < nr; i++) { pk += 1 + (int64_t)(rnd() % 5u); w64(p, po + 8u * i, (uint64_t)pk); }\n"
+         "    uint32_t o = (uint32_t)ds;\n"
+         "    for (uint32_t i = 0; i <= nr; i++) { if (i > 0) o += (uint32_t)(rnd() % 3u);\n"
+         "      if (o > eo) o = (uint32_t)eo;\n"
+         "      w32(p, oo + 4u * i, i == 0 ? (uint32_t)ds : (i == nr ? (uint32_t)eo : o)); }\n"
+         "    pos = eo; }\n"
+         "  return pos;\n}\n"
+         "static size_t wrap(uint8_t *f, size_t pl, int kind, int fmt, uint32_t *ec) {\n"
+         "  w32(f, 0, 1397572673u); w32(f, 4, (uint32_t)fmt); f[8] = (uint8_t)kind; w64(f, 64, pl);\n"
+         "  if (fmt == 1) { *ec = crc_up(0u, f, 80u + pl); w32(f, 80u + pl, *ec); return 84u + pl; }\n"
+         "  size_t nb = (pl + 65535u) >> 16, fl = 20u + 4u * nb; uint8_t *ft = f + 80u + pl;\n"
+         "  w32(ft, 0, 1112360001u); w32(ft, 4, 65536u); w32(ft, 8, (uint32_t)nb); w32(ft, 12, 0u);\n"
+         "  for (size_t b = 0; b < nb; b++) { size_t n = pl - (b << 16) > 65536u ? 65536u : pl - (b << 16);\n"
+         "    w32(ft, 16u + 4u * b, crc_up(0u, f + 80u + (b << 16), n)); }\n"
+         "  *ec = crc_up(crc_up(0u, f, 80u), ft, fl - 4u); w32(ft, fl - 4u, *ec);\n"
+         "  return 80u + pl + fl;\n}\n"
+         "static void plant(uint8_t *f, size_t n, size_t off, uint32_t pl, int bad) {\n"
+         "  if (off < 36u || off + 24u + pl > n) return;\n"
+         "  w32(f, off, pl); w32(f, off + 4u, 1u + (uint32_t)(rnd() % 5u)); w64(f, off + 8u, 1u + rnd() % 1000u);\n"
+         "  uint32_t hc = crc_up(crc_up(0u, f + 16u, 8u), f + off, 16u);\n"
+         "  w32(f, off + 16u, hc ^ (bad == 1 ? 1u : 0u));\n"
+         "  w32(f, off + 20u + pl, crc_up(hc, f + off + 20u, pl) ^ (bad == 2 ? 4u : 0u));\n}\n"))
+
+  ;; Build part 5: differential main over mutated ADMS files, planted suspect logs, and walker fail-closed edges.
+  (def- core-s-diff-src-e () -> str
+    (cat "static int edges(uint8_t *f) {\n"
+         "  int64_t ws[48] = { 0 }, rq[7] = { 0 }; uint8_t ft[4116] = { 0 }, tl[4] = { 0 };\n"
+         "  if (adm_s_ckpt_rb_walk(NULL, 1, rq, ft, 4116, tl, 4) != -1) return 20;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, NULL, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 21;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, NULL, 4116, tl, 4) != -1 || ws[32] != -1) return 22;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4115, tl, 4) != -1) return 23;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 3) != -1) return 24;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, NULL, 4) != -1) return 25;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, -1, tl, 4) != -1) return 26;\n"
+         "  int64_t bad_ph[6] = { 4, 11, 16, 99, -2, -1 };\n"
+         "  for (int i = 0; i < 6; i++) { ws[32] = bad_ph[i]; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1)\n"
+         "    return 27; }\n"
+         "  ws[32] = 3; if (adm_s_ckpt_rb_walk(ws, -5, rq, ft, 4116, tl, 4) != -1) return 28;\n"
+         "  ws[32] = 6; if (adm_s_ckpt_rb_walk(ws, INT64_C(4294967296), rq, ft, 4116, tl, 4) != -1) return 29;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[35] = 200; ws[37] = 1; ws[38] = 199;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1) return 30;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[32] = 14; ws[0] = 7; ws[4] = -2;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 31;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[32] = 2; ws[39] = 67108865;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 0, rq, ft, 4116, tl, 4) != -1) return 32;\n"
+         "  int64_t sw[12] = { 0 }, sq[4] = { 0 };\n"
+         "  if (adm_s_susp_log_walk(NULL, 0, sq) != -1) return 33;\n"
+         "  if (adm_s_susp_log_walk(sw, 0, NULL) != -1 || sw[2] != -1) return 34;\n"
+         "  sw[2] = 7; if (adm_s_susp_log_walk(sw, 0, sq) != -1) return 35;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 2; sw[8] = 90; sw[9] = 5;\n"
+         "  if (adm_s_susp_log_walk(sw, 1, sq) != -1) return 36;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 1;\n"
+         "  if (adm_s_susp_log_walk(sw, -1, sq) != -1) return 37;\n"
+         "  size_t n = 36u + 1100u * 24u; memset(f, 0, n);\n"
+         "  for (size_t i = 0; i < 1100u; i++) plant(f, n, 36u + i * 24u, 0u, 2);\n"
+         "  bool h1, h2; if (ref_sl(f, n, &h1) != false || new_sl(f, n, &h2) != false || h1 != h2) return 38;\n"
+         "  return edges2(ft);\n}\n"))
+
+  ;; Build part 5b: R2 fail-closed edges (negative lengths/cursors, u32 CRC candidates, CRC budget, block 1024).
+  (def- core-s-diff-src-e2 () -> str
+    (cat "static int64_t sl_at(int64_t *sw, int64_t n, int64_t ph, int64_t co, int64_t pl, int64_t hc, int64_t fc,\n"
+         "                     int64_t rc) {\n"
+         "  int64_t sq[4] = { 0 }; memset(sw, 0, 12 * sizeof(int64_t));\n"
+         "  sw[0] = n; sw[1] = 1000; sw[2] = ph; sw[4] = 5; sw[5] = 9; sw[8] = co; sw[9] = pl; sw[10] = hc; sw[11] = fc;\n"
+         "  return adm_s_susp_log_walk(sw, rc, sq);\n}\n"
+         "static int64_t rb_at(int64_t *ws, int64_t *rq, const uint8_t *ft, int64_t ph, int64_t rc) {\n"
+         "  uint8_t tl[4] = { 0 }; ws[32] = ph; return adm_s_ckpt_rb_walk(ws, rc, rq, ft, 4116, tl, 4);\n}\n"
+         "static int edges2(const uint8_t *ft) {\n"
+         "  int64_t sw[12], sq[4] = { 0 }, ws[48], rq[7] = { 0 };\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = -5;\n"
+         "  if (adm_s_susp_log_walk(sw, 0, sq) != -1 || sw[2] != -1) return 40;\n"
+         "  if (sl_at(sw, INT64_MIN + 10, 2, 36, 0, 1, 1, 1) != -1 || sw[2] != -1) return 41;\n"
+         "  if (sl_at(sw, 59, 2, 36, 0, 1, 1, 1) != -1 || sl_at(sw, 10, 1, 0, 0, 0, 0, 3) != -1) return 42;\n"
+         "  if (sl_at(sw, 200, 2, 36, 10, INT64_C(4294967296), 0, 1) != -1) return 43;\n"
+         "  if (sl_at(sw, 200, 2, 36, 10, 5, -1, 1) != -1 || sl_at(sw, 200, 2, 36, 10, -1, 5, 1) != -1) return 44;\n"
+         "  if (sl_at(sw, 200, 2, 36, 10, 5, 7, 1) != 1 || sw[2] != 3) return 45;\n"
+         "  if (sl_at(sw, 200, 2, 177, 0, 5, 7, 1) != -1 || sl_at(sw, 200, 2, 36, 141, 5, 7, 1) != -1) return 46;\n"
+         "  if (sl_at(sw, 200, 3, 36, 50, 77, 0, 77) != 1 || sw[1] != 950 || sw[4] != 4 || sw[2] != 4) return 47;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 200; sw[1] = 49; sw[2] = 3; sw[4] = 5; sw[8] = 36; sw[9] = 50;\n"
+         "  sw[10] = 77; if (adm_s_susp_log_walk(sw, 77, sq) != -1 || sw[2] != -1) return 48;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 200; sw[1] = 50; sw[2] = 3; sw[4] = 0; sw[8] = 36; sw[9] = 50;\n"
+         "  sw[10] = 77; if (adm_s_susp_log_walk(sw, 77, sq) != -1) return 49;\n"
+         "  sw[0] = 200; sw[1] = 50; sw[2] = 3; sw[4] = 1; sw[8] = 36; sw[9] = 50; sw[10] = 77;\n"
+         "  if (adm_s_susp_log_walk(sw, 77, sq) != 1 || sq[0] != 1 || sq[1] != 77 || sq[2] != 56 || sq[3] != 50 ||\n"
+         "      sw[1] != 0) return 50;\n"
+         "  if (sl_at(sw, 200, 4, INT64_MAX, 0, 1, 0, 1) != -1 || sl_at(sw, 200, 3, INT64_MAX, 0, 1, 0, 2) != -1) return 51;\n"
+         "  if (sl_at(sw, 200, 4, 36, 10, 1, 9, 9) != -1 || sl_at(sw, 200, 4, 36, 10, 1, 9, 8) != 1 || sw[3] != 37) return 52;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[34] = 1; ws[39] = 1000; ws[42] = -100;\n"
+         "  if (rb_at(ws, rq, ft, 6, 5) != -1 || ws[32] != -1) return 53;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[34] = 1; ws[39] = -1; if (rb_at(ws, rq, ft, 6, 5) != -1) return 54;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[34] = 1; ws[39] = 1000; ws[43] = -1; if (rb_at(ws, rq, ft, 5, 1) != -1) return 55;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[44] = 4116; ws[40] = 1025; ws[42] = 1024; ws[39] = 67108864;\n"
+         "  if (rb_at(ws, rq, ft, 13, 0) != -1 || ws[32] != -1) return 56;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[44] = 32; ws[40] = 3; ws[42] = 3; ws[39] = 196608;\n"
+         "  if (rb_at(ws, rq, ft, 13, 0) != -1) return 57;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[44] = 32; ws[40] = 3; ws[42] = 1; ws[39] = 196608;\n"
+         "  if (rb_at(ws, rq, ft, 13, 0) != 1 || ws[32] != 12 || rq[0] != 0 || rq[1] != 1 || rq[2] != 131152 ||\n"
+         "      rq[3] != 65536) return 58;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[44] = 4116; ws[40] = 1025; ws[42] = 1024; ws[39] = 67108864;\n"
+         "  if (rb_at(ws, rq, ft, 10, 0) != -1) return 59;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[0] = 1; ws[1] = 100; ws[8] = 1; ws[9] = -1000; ws[10] = 50;\n"
+         "  if (rb_at(ws, rq, ft, 14, 1) != -1 || ws[32] != -1) return 60;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[0] = 3; ws[1] = 100; ws[2] = 1; ws[14] = 2; ws[15] = -500;\n"
+         "  if (rb_at(ws, rq, ft, 14, 1) != -1 || ws[32] != -1) return 61;\n"
+         "  for (int ph = 5; ph <= 12; ph += 7) {\n"
+         "    memset(ws, 0, sizeof(ws)); ws[43] = 65537; ws[44] = 32;\n"
+         "    if (rb_at(ws, rq, ft, ph, 1) != -1 || ws[32] != -1) return 62;\n"
+         "    memset(ws, 0, sizeof(ws)); ws[43] = 65536; ws[44] = 32;\n"
+         "    if (rb_at(ws, rq, ft, ph, 1) != 1 || rq[0] != 1 || rq[1] != 1 || rq[3] != 65536) return 63; }\n"
+         "  memset(ws, 0, sizeof(ws)); ws[44] = 4116; ws[40] = 1024; if (rb_at(ws, rq, ft, 9, 1) != 1) return 64;\n"
+         "  return 0;\n}\n"))
+
+  ;; Build part 5c: 20,000-case adm_s_hc_adrs_io load/store differential and direct fail-closed io edges.
+  (def- core-s-diff-src-g () -> str
+    (cat "static long g_hc_ok = 0;\n"
+         "static int hc_io(uint8_t *f) {\n"
+         "  for (int it = 0; it < 20000; it++) { uint8_t io[48]; int64_t v[6] = { 0 }, ab[4];\n"
+         "    for (int i = 0; i < 48; i++) io[i] = (uint8_t)rnd();\n"
+         "    int64_t m = (int64_t)(rnd() % 4u), ln = m == 0 ? 24 : (m == 1 ? 48 : (m == 2 ? 8 : 4));\n"
+         "    ab[0] = (int64_t)(rnd() % 1000u); ab[1] = (int64_t)(rnd() % 3u);\n"
+         "    ab[2] = (int64_t)(rnd() % 3u); ab[3] = (int64_t)(rnd() % 2u);\n"
+         "    int64_t pt; uint64_t pe; memcpy(&pt, io, 8); memcpy(&pe, io + 8, 8);\n"
+         "    int64_t want = (m == 1 && (pt < -(INT64_C(1) << 60) || pt > (INT64_C(1) << 60) - 1 ||\n"
+         "                               pe > (uint64_t)((INT64_C(1) << 60) - 1))) ? 0 : 1;\n"
+         "    int64_t got = adm_s_hc_adrs_io(0, m, io, ln, ab, v);\n"
+         "    if (got != want || (got == 1 && (v[3] != ab[2] || v[4] != ab[3] || (m == 0 && v[0] != ab[0]) ||\n"
+         "        (m == 2 && v[0] != (ab[2] == 0 ? 0 : (int64_t)(io[0] | (uint64_t)io[1] << 8 | (uint64_t)io[2] << 16 |\n"
+         "         (uint64_t)io[3] << 24 | (uint64_t)io[4] << 32 | (uint64_t)io[5] << 40 | (uint64_t)io[6] << 48 |\n"
+         "         (uint64_t)io[7] << 56)))))) { printf(\"[FAIL] core_s hc io load m=%d\\n\", (int)m); return 6; }\n"
+         "    if (got == 1) { uint8_t o2[48]; memcpy(o2, io, 48); v[0] = (int64_t)rnd(); v[1] = (int64_t)rnd();\n"
+         "      if (adm_s_hc_adrs_io(1, m, o2, ln, ab, v) != 1) return 7;\n"
+         "      int64_t w0; memcpy(&w0, o2, 8); uint32_t w3; memcpy(&w3, o2, 4);\n"
+         "      if ((m <= 1 && w0 != v[0]) || (m == 2 && ab[1] > 0 && w0 != v[0]) ||\n"
+         "          (m == 2 && ab[1] == 0 && memcmp(o2, io, 8)) ||\n"
+         "          (m == 3 && w3 != (uint32_t)v[0]) || memcmp(o2 + ln, io + ln, (size_t)(48 - ln))) return 8;\n"
+         "      g_hc_ok++; } }\n"
+         "  uint8_t g[48]; int64_t ab[4] = { 5, 1, 1, 0 }, v[6] = { 1, 2, 3, 4, 5, 6 };\n"
+         "  memset(g, 165, sizeof(g));\n"
+         "  for (int64_t d = 0; d < 2; d++)\n"
+         "    if (adm_s_hc_adrs_io(d, 4, g, 48, ab, v) != 0 || adm_s_hc_adrs_io(d, -1, g, 48, ab, v) != 0) return 9;\n"
+         "  for (int64_t m = 0; m < 4; m++) { int64_t ln = m == 0 ? 24 : (m == 1 ? 48 : (m == 2 ? 8 : 4));\n"
+         "    for (int64_t d = 0; d < 2; d++)\n"
+         "      if (adm_s_hc_adrs_io(d, m, NULL, ln, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln - 1, ab, v) != 0 ||\n"
+         "          adm_s_hc_adrs_io(d, m, g, -1, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln, NULL, v) != 0 ||\n"
+         "          adm_s_hc_adrs_io(d, m, g, ln, ab, NULL) != 0) return 14;\n"
+         "    if (adm_s_hc_adrs_io(-1, m, g, ln, ab, v) != 0 || adm_s_hc_adrs_io(3, m, g, ln, ab, v) != 0) return 15;\n"
+         "    int64_t a5[5] = { 0, 1, 1, 0, 67108948 };\n"
+         "    if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != ln ||\n"
+         "        adm_s_hc_adrs_io(2, m, g, ln, a5, v) != ln) return 18;\n"
+         "    a5[0] = 67108948; a5[4] = 0; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != ln) return 18;\n"
+         "    a5[0] = 67108949; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+         "    a5[0] = -1; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+         "    a5[0] = 0; a5[4] = 67108949; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+         "    a5[4] = INT64_MIN; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19; }\n"
+         "  int64_t a6[5] = { 0, 0, 0, 0, 0 };\n"
+         "  if (adm_s_hc_adrs_io(2, 4, NULL, 0, a6, NULL) != 0 || adm_s_hc_adrs_io(2, -1, NULL, 0, a6, NULL) != 0 ||\n"
+         "      adm_s_hc_adrs_io(2, 0, NULL, 0, NULL, NULL) != 0) return 19;\n"
+         "  for (size_t i = 0; i < sizeof(g); i++) if (g[i] != 165) return 16;\n"
+         "  if (v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4 || v[4] != 5 || v[5] != 6) return 17;\n"
+         "  (void)f; return 0;\n}\n"))
+
+  ;; Build part 6: differential main loops (900 ADMS readback cases + 3000 suspect-log scans) and the PASS banner.
+  (def- core-s-diff-src-f () -> str
+    (cat "int main(int argc, char **argv) {\n"
+         "  if (argc < 2) return 2;\n  crc_init();\n"
+         "  size_t cap = (size_t)3u << 20; uint8_t *f = malloc(cap), *c = malloc(65536u);\n"
+         "  char path[4096]; snprintf(path, sizeof(path), \"%s/core_s_adms.bin\", argv[1]);\n"
+         "  FILE *fp = fopen(path, \"w+b\"); int fd = fp ? fileno(fp) : -1; long valid = 0, clean = 0, dirty = 0, adrs_ok = 0, adrs_rej = 0;\n"
+         "  if (f == NULL || c == NULL || fd < 0) return 3;\n"
+         "  for (int it = 0; it < 900; it++) { int nt = 1 + (int)(rnd() % 3u); uint32_t nrs[3], ec = 0u;\n"
+         "    for (int t = 0; t < 3; t++) { uint32_t s = (uint32_t)(rnd() % 6u);\n"
+         "      nrs[t] = s == 0 ? 0u : (s == 1 ? 8192u : (s == 2 ? 16383u + (uint32_t)(rnd() % 3u)\n"
+         "                                                     : (uint32_t)(rnd() % 40000u))); }\n"
+         "    int kind = (it % 5 == 4) ? 3 : 2, fmt = (kind == 2 && (it & 1)) ? 2 : 1;\n"
+         "    size_t pl = 0u; int muts = (it % 3 == 0) ? 0 : 1 + (int)(rnd() % 3u), pre = kind == 2 && (it / 3) % 4 != 0;\n"
+         "    if (kind == 2) { pl = build(f, cap, nt, nrs); if (it % 17 == 5) f[80u + pl++] = 0u;\n"
+         "      for (int m = 0; pre && m < muts; m++) {\n"
+         "        size_t o = 80u + (size_t)(rnd() % ((rnd() & 1u) && pl > 160u ? 160u : pl));\n"
+         "        f[o] ^= (uint8_t)(1u << (rnd() % 8u)); } }\n"
+         "    else { pl = (size_t)(rnd() % 200000u); memset(f, 0, 80u);\n"
+         "      for (size_t i = 0; i < pl; i++) f[80u + i] = (uint8_t)rnd(); }\n"
+         "    size_t el = wrap(f, pl, kind, fmt, &ec), wl = el;\n"
+         "    for (int m = 0; !pre && m < muts; m++) { size_t o = (size_t)(rnd() % el);\n"
+         "      f[o] ^= (uint8_t)(1u << (rnd() % 8u)); }\n"
+         "    uint64_t elv = (it % 17 == 5 && kind != 2) ? el + 1u : el; uint32_t ecv = (it % 19 == 7) ? ec ^ 1u : ec;\n"
+         "    int kv = (it % 29 == 11) ? 3 : kind, fv = (it % 31 == 13) ? 3 - fmt : fmt;\n"
+         "    if (it % 23 == 3) wl = el - 1u; else if (it % 37 == 9) { f[el] = 0; wl = el + 1u; }\n"
+         "    if (ftruncate(fd, 0) != 0 || pwrite(fd, f, wl, 0) != (ssize_t)wl) return 4;\n"
+         "    g_adrs = 0; bool a = ref_rb(fd, kv, fv, elv, ecv, c), b = new_rb(fd, kv, fv, elv, ecv, c);\n"
+         "    if (a != b) {\n"
+         "      printf(\"[FAIL] core_s ckpt readback diverged at it=%d (ref=%d new=%d)\\n\", it, a, b); return 5; }\n"
+         "    if (a) valid++;\n    else if (g_adrs) adrs_rej++;\n    if (a && kind == 2) adrs_ok++; }\n"
+         "  for (int it = 0; it < 3000; it++) {\n"
+         "    size_t n = (it % 50 == 0) ? (size_t)(rnd() % 40u) : 36u + (size_t)(rnd() % 6000u);\n"
+         "    for (size_t i = 0; i < n; i++) f[i] = (uint8_t)rnd();\n"
+         "    if (n >= 36u && it % 3 != 0) { w32(f, 0, 1280132161u); w32(f, 4, 1u); w32(f, 32, crc_up(0u, f, 32u)); }\n"
+         "    int fr = (int)(rnd() % 4u);\n"
+         "    for (int j = 0; j < fr && n > 60u; j++)\n"
+         "      plant(f, n, 36u + (size_t)(rnd() % (n - 60u)), (uint32_t)(rnd() % 64u), (int)(rnd() % 3u));\n"
+         "    bool h1 = false, h2 = false, a = ref_sl(f, n, &h1), b = new_sl(f, n, &h2);\n"
+         "    if (a != b || h1 != h2) {\n"
+         "      printf(\"[FAIL] core_s suspect-log scan diverged at it=%d (ref=%d new=%d)\\n\", it, a, b); return 6; }\n"
+         "    if (a) clean++; else dirty++; }\n"
+         "  int er = edges(f);\n  if (er == 0) er = hc_io(f);\n"
+         "  if (er != 0) { printf(\"[FAIL] core_s fail-closed edge check %d\\n\", er); return er; }\n"
+         "  fclose(fp); remove(path); free(f); free(c);\n"
+         "  printf(\"[PASS] adm_core_s differential (900 ckpt readback cases, %ld valid, %ld ADRS-valid, %ld \"\n"
+         "         \"CRC-valid ADRS rejects; 3000 suspect-log scans, %ld clean / %ld dirty; %ld hc io round-trips; \"\n"
+         "         \"walker fail-closed edges)\\n\", valid, adrs_ok, adrs_rej, clean, dirty, g_hc_ok);\n"
+         "  return (valid > 0 && adrs_ok > 0 && adrs_rej >= 50 && clean > 0 && dirty > 0 && g_hc_ok > 0) ? 0 : 12;\n}\n"))
+
+  ;; Build part 1 of the Wave 11G C11 engine-name differential: biased name generator plus C-string and span parity
+  ;; of adm_s_eng_name vs the GC host codec (adm_engine_file_name_valid, adm_hc_parse_seq_name) and adm_s_copy_cstr.
+  (def- core-s-name-src-a () -> str
+    (cat "#define _POSIX_C_SOURCE 200809L\n"
+         "#include <stdbool.h>\n"
+         "#include <stdint.h>\n"
+         "#include <stdio.h>\n"
+         "#include <stdlib.h>\n"
+         "#include <string.h>\n"
+         "#include \"adm_leaf_s.h\"\n"
+         "extern bool adm_engine_file_name_valid(const char *fname);\n"
+         "extern uint64_t adm_hc_parse_seq_name(int32_t mode, const char *fname);\n"
+         "static uint64_t g_rs = 0x9E3779B97F4A7C15ull;\n"
+         "static long g_ok[7];\n"
+         "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
+         "static size_t put_s(char *b, size_t p, const char *s) {\n"
+         "  size_t n = strlen(s); memcpy(b + p, s, n); return p + n;\n"
+         "}\n"
+         "static size_t put_dec(char *b, size_t p) {\n"
+         "  static const char *edge[] = { \"0\", \"00\", \"1\", \"007\", \"1152921504606846975\",\n"
+         "    \"1152921504606846976\", \"9999999999999999999\", \"11529215046068469750\",\n"
+         "    \"0000000000000000000005\" };\n"
+         "  if (rnd() % 4u == 0u) return put_s(b, p, edge[rnd() % 9u]);\n"
+         "  size_t n = (size_t)(rnd() % 22u);\n"
+         "  for (size_t i = 0; i < n; i++) b[p++] = (char)('0' + (rnd() % 10u));\n"
+         "  return p;\n"
+         "}\n"
+         "static size_t gen(char *b) {\n"
+         "  static const char *alpha = \"logsegmanifst.-0123456789adm\";\n"
+         "  static const char *sfx[] = { \".adml\", \".adms\", \".adm\", \"\", \".admlx\" };\n"
+         "  size_t p = 0, n = 0; memset(b, 0, 128);\n"
+         "  switch (rnd() % 6u) {\n"
+         "    case 0: p = put_s(b, 0, \"manifest.\"); b[p++] = \"0123x\"[rnd() % 5u]; break;\n"
+         "    case 1: p = put_s(b, 0, \"genesis.adms\"); break;\n"
+         "    case 2: p = put_s(b, 0, \"log-\"); p = put_dec(b, p); p = put_s(b, p, sfx[rnd() % 5u]); break;\n"
+         "    case 3: p = put_s(b, 0, \"seg-\"); p = put_dec(b, p); if (rnd() % 8u) b[p++] = '-';\n"
+         "      if (rnd() % 9u == 0u) b[p++] = '-';\n"
+         "      p = put_dec(b, p); p = put_s(b, p, sfx[rnd() % 5u]); break;\n"
+         "    default: n = (size_t)(rnd() % 71u);\n"
+         "      for (size_t i = 0; i < n; i++) b[p++] = alpha[rnd() % 28u]; }\n"
+         "  if (p > 80u) p = 80u;\n"
+         "  if (rnd() % 7u == 0u && p > 0u) b[rnd() % p] ^= (char)(1u << (rnd() % 7u));\n"
+         "  if (rnd() % 11u == 0u && p > 0u) b[rnd() % p] = 0;\n"
+         "  if (rnd() % 13u == 0u && p > 0u) p = (size_t)(rnd() % p);\n"
+         "  b[p] = 0; return p;\n"
+         "}\n"
+         "static int names(void) {\n"
+         "  char b[128], d[64], r[64];\n"
+         "  for (int it = 0; it < 400000; it++) {\n"
+         "    size_t p = gen(b), sl = strnlen(b, 65);\n"
+         "    int64_t v = adm_s_eng_name(0, (const uint8_t *)b, (int64_t)sl, NULL, 0);\n"
+         "    int64_t s = adm_s_eng_name(2, (const uint8_t *)b, (int64_t)sl, NULL, 0);\n"
+         "    if (v != (adm_engine_file_name_valid(b) ? 1 : 0) || (uint64_t)s != adm_hc_parse_seq_name(0, b)) {\n"
+         "      printf(\"[FAIL] core_s eng_name C string '%s' (%ld %ld)\\n\", b, (long)v, (long)s); return 1; }\n"
+         "    g_ok[0] += v; g_ok[1] += (s > 0); g_ok[6] += (v == 1 && b[0] == 's');\n"
+         "    int64_t n = (int64_t)(p > 63u ? 63u : p) - (int64_t)(rnd() % 3u);\n"
+         "    if (n < 0) n = 0;\n"
+         "    memset(d, 0x5a, sizeof(d)); memset(r, 0, sizeof(r));\n"
+         "    (void)adm_s_copy_cstr((uint8_t *)r, 64, 0, 63, (const uint8_t *)b, n);\n"
+         "    int64_t rv = adm_engine_file_name_valid(r) ? 1 : 0, rs = (int64_t)adm_hc_parse_seq_name(0, r);\n"
+         "    int64_t m = (int64_t)(rnd() % 2u), g = adm_s_eng_name(m, (const uint8_t *)b, n, (uint8_t *)d, 64);\n"
+         "    if (g != (m == 0 ? rv : ((rv && rs > 0) ? rs : 0)) || strcmp(d, r) != 0) {\n"
+         "      printf(\"[FAIL] core_s eng_name span mode %ld '%s' (%ld)\\n\", (long)m, r, (long)g); return 2; }\n"
+         "    g_ok[2] += (m == 1 && g > 0); }\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; Build part 2: adm_s_ckpt_names vs the pre-Wave-11G adm_s_copy_cstr + host-codec checkpoint name path, fail-closed
+  ;; edges for both leaves (bad modes, short or null buffers, out-of-body spans leave outputs untouched), and main.
+  (def- core-s-name-src-b () -> str
+    (cat "static int ckpt(void) {\n"
+         "  uint8_t body[640], hdr[36], rh[64]; char nm[3][64], rn[3][64], b[128];\n"
+         "  static const int ix[3] = { 0, 8, 12 };\n"
+         "  static const int64_t hl[5] = { 36, 36, 0, 35, 64 };\n"
+         "  for (int it = 0; it < 60000; it++) {\n"
+         "    int64_t cv[16] = { 0 };\n"
+         "    for (size_t i = 0; i < sizeof(body); i++) body[i] = (uint8_t)rnd();\n"
+         "    for (int k = 0; k < 3; k++) { size_t p = gen(b); int64_t n = (int64_t)(p > 63u ? 63u : p);\n"
+         "      if (k > 0 && rnd() % 3u == 0u) n = 0;\n"
+         "      int64_t o = (int64_t)(k * 140 + (int)(rnd() % 60u)); memcpy(body + o, b, (size_t)n);\n"
+         "      cv[ix[k]] = o; cv[ix[k] + 1] = n; }\n"
+         "    cv[14] = 500 + (int64_t)(rnd() % 70u); cv[15] = hl[rnd() % 5u];\n"
+         "    memset(rn, 0, sizeof(rn));\n"
+         "    (void)adm_s_copy_cstr((uint8_t *)rn[0], 64, 0, 63, body + cv[0], cv[1]);\n"
+         "    if (cv[9] > 0) (void)adm_s_copy_cstr((uint8_t *)rn[1], 64, 0, 63, body + cv[8], cv[9]);\n"
+         "    if (cv[13] > 0) { (void)adm_s_copy_cstr((uint8_t *)rn[2], 64, 0, 63, body + cv[12], cv[13]);\n"
+         "      if (cv[15] > 0) memcpy(rh, body + cv[14], (size_t)cv[15]); }\n"
+         "    int64_t want = (!adm_engine_file_name_valid(rn[0]) ||\n"
+         "                    (cv[9] > 0 && !adm_engine_file_name_valid(rn[1])) ||\n"
+         "                    (cv[13] > 0 && (!adm_engine_file_name_valid(rn[2]) || cv[15] != 36))) ? 0 : 1;\n"
+         "    int64_t got = adm_s_ckpt_names(body, (int64_t)sizeof(body), cv, (uint8_t *)nm, 192, hdr, 36);\n"
+         "    if (got != want || strcmp(nm[0], rn[0]) || strcmp(nm[1], rn[1]) || strcmp(nm[2], rn[2]) ||\n"
+         "        (got == 1 && cv[13] > 0 && memcmp(hdr, rh, 36))) {\n"
+         "      printf(\"[FAIL] core_s ckpt_names it=%d (%ld vs %ld)\\n\", it, (long)got, (long)want); return 3; }\n"
+         "    g_ok[3] += got; g_ok[4] += (got == 1 && cv[13] > 0); g_ok[5] += (got == 0); }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int64_t cn(const uint8_t *b, int64_t bl, const int64_t *cv, uint8_t *nm, int64_t nl,\n"
+         "                  uint8_t *h, int64_t hl) {\n"
+         "  return adm_s_ckpt_names(b, bl, cv, nm, nl, h, hl);\n"
+         "}\n"
+         "static int edges(void) {\n"
+         "  uint8_t g[200], hdr[40], nm[200]; int64_t cv[16] = { 0, 10 };\n"
+         "  int64_t bad[6][2] = { { -1, 10 }, { 0, -1 }, { 0, 64 }, { 195, 10 }, { INT64_MAX, 10 },\n"
+         "                        { 10, INT64_MAX } };\n"
+         "  memcpy(g, \"log-1.adml\", 10); memset(nm, 0xa5, sizeof(nm)); memset(hdr, 0xa5, sizeof(hdr));\n"
+         "  if (adm_s_eng_name(-1, g, 10, NULL, 0) != -1 || adm_s_eng_name(3, g, 10, NULL, 0) != -1) return 10;\n"
+         "  if (adm_s_eng_name(0, g, -1, NULL, 0) != -1 || adm_s_eng_name(1, g, 10, nm, 63) != -1 ||\n"
+         "      adm_s_eng_name(0, g, 10, nm, -5) != -1 || nm[0] != 0xa5) return 11;\n"
+         "  if (adm_s_eng_name(0, NULL, 10, NULL, 0) != 0 || adm_s_eng_name(2, NULL, 0, NULL, 0) != 0) return 12;\n"
+         "  if (adm_s_eng_name(1, g, 10, nm, 64) != 1 || nm[10] != 0) return 13;\n"
+         "  memset(nm, 0xa5, sizeof(nm));\n"
+         "  if (cn(NULL, 200, cv, nm, 192, hdr, 36) != -1 || cn(g, 200, NULL, nm, 192, hdr, 36) != -1 ||\n"
+         "      cn(g, 200, cv, NULL, 192, hdr, 36) != -1 || cn(g, 200, cv, nm, 191, hdr, 36) != -1 ||\n"
+         "      cn(g, 200, cv, nm, 192, NULL, 36) != -1 || cn(g, 200, cv, nm, 192, hdr, 35) != -1 ||\n"
+         "      cn(g, -1, cv, nm, 192, hdr, 36) != -1) return 14;\n"
+         "  const int slots[4] = { 0, 8, 12, 14 };\n"
+         "  for (int i = 0; i < 6; i++) for (int k = 0; k < 4; k++) {\n"
+         "    int64_t c2[16] = { 0 }; c2[slots[k]] = bad[i][0];\n"
+         "    c2[slots[k] + 1] = (k == 3 && i == 2) ? 65 : bad[i][1];\n"
+         "    if (cn(g, 200, c2, nm, 192, hdr, 36) != -1) return 15 + k; }\n"
+         "  for (size_t i = 0; i < sizeof(nm); i++) if (nm[i] != 0xa5) return 19;\n"
+         "  for (size_t i = 0; i < sizeof(hdr); i++) if (hdr[i] != 0xa5) return 20;\n"
+         "  { uint8_t eb[64]; memcpy(eb, \"seg-1-0.adms\\0xyz\", 16); uint8_t en[192] = {0};\n"
+         "    int64_t ec[16] = { 0, 12, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0 };\n"
+         "    if (cn(eb, 64, ec, en, 192, hdr, 36) != 1 || strlen((char *)(en + 64)) != 12u) return 21;\n"
+         "    for (size_t j = 12; j < 64; j++) if (en[64 + j] != 0) return 22; }\n"
+         "  return 0;\n"
+         "}\n"
+         "int main(void) {\n"
+         "  int r = names(); if (r == 0) r = ckpt(); if (r == 0) r = edges();\n"
+         "  if (r == 0) r = obs0(); if (r == 0) r = obs1(); if (r == 0) r = obs_edges();\n"
+         "  if (r != 0) { printf(\"[FAIL] core_s name check %d\\n\", r); return r; }\n"
+         "  printf(\"[PASS] adm_core_s engine-name differential (400000 names: %ld valid, %ld log-seq, \"\n"
+         "         \"%ld canonical logs, %ld segs; 60000 ckpt name sets: %ld valid, %ld with new log, \"\n"
+         "         \"%ld rejects; 200000 obsolete-name classes: %ld deletable, %ld active; 20000 obsolete \"\n"
+         "         \"MvStr lists: %ld names, %ld NUL-cut, %ld long, %ld malformed; fail-closed edges)\\n\",\n"
+         "         g_ok[0], g_ok[1], g_ok[2], g_ok[6], g_ok[3], g_ok[4], g_ok[5], g_ob[0], g_ob[1], g_ob[2], g_ob[3],\n"
+         "         g_ob[4], g_ob[5]);\n"
+         "  for (int i = 0; i < 7; i++) if (g_ok[i] < (i == 4 ? 100 : 1000)) return 20;\n"
+         "  for (int i = 0; i < 6; i++) if (g_ob[i] < 500) return 21;\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; Build part 3: Wave 11M adm_s_obs_name differential. Mode 0 must match the pre-11M obsolete filter
+  ;; (adm_engine_file_name_valid && strcmp(name, active) != 0) over C strings with embedded NULs; mode 1 must match
+  ;; the pre-11M adm_s_rd_span_into + memcpy MvStr walk (C-string prefix, 64+ byte stop, malformed stop), keeping dst
+  ;; zero-padded on success and untouched (with io untouched on -1) otherwise.
+  (def- core-s-obs-src () -> str
+    (cat "static long g_ob[6];\n"
+         "static int obs0(void) {\n"
+         "  char b[128], a[128];\n"
+         "  for (int it = 0; it < 200000; it++) {\n"
+         "    size_t p = gen(b); int k = (int)(rnd() % 4u); const char *act = a;\n"
+         "    memset(a, 0, sizeof(a));\n"
+         "    if (k == 0) memcpy(a, b, sizeof(a)); else if (k == 1) (void)gen(a); else if (k == 3) act = NULL;\n"
+         "    int64_t al = (act == NULL) ? 0 : (int64_t)(rnd() % 2u ? 64u : strlen(a));\n"
+         "    int64_t want = (adm_engine_file_name_valid(b) && (act == NULL || strcmp(b, act) != 0)) ? 1 : 0;\n"
+         "    int64_t got = adm_s_obs_name(0, (const uint8_t *)b, (int64_t)p, (const uint8_t *)act, al, NULL, 0, NULL);\n"
+         "    if (got != want) { printf(\"[FAIL] core_s obs_name mode 0 '%s' (%ld)\\n\", b, (long)got); return 30; }\n"
+         "    g_ob[0] += got; g_ob[1] += (act != NULL && adm_engine_file_name_valid(b) && strcmp(b, act) == 0); }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int obs_step(const uint8_t *body, size_t bl, int64_t *pos) {\n"
+         "  char nm[64], rn[64]; int64_t sp[2] = { 0 }, want, io = *pos;\n"
+         "  int64_t np = adm_s_rd_span_into(body, (int64_t)bl, *pos, 5, sp, 0);\n"
+         "  memset(rn, 0, sizeof(rn)); memset(nm, 0x5a, sizeof(nm));\n"
+         "  if (np < 0) want = -1; else if (sp[1] >= 64) want = -2;\n"
+         "  else { memcpy(rn, body + sp[0], (size_t)sp[1]); want = (int64_t)strlen(rn); }\n"
+         "  int64_t got = adm_s_obs_name(1, body, (int64_t)bl, NULL, 0, (uint8_t *)nm, 64, &io);\n"
+         "  if (got != want || io != (want == -1 ? *pos : np)) return 31;\n"
+         "  for (int j = 0; j < 64; j++)\n"
+         "    if ((want < 0 && (uint8_t)nm[j] != 0x5au) || (want >= 0 && j >= want && nm[j] != 0)) return 32;\n"
+         "  if (want >= 0 && strcmp(nm, rn) != 0) return 33;\n"
+         "  g_ob[2] += (want > 0); g_ob[3] += (want >= 0 && want < sp[1]); g_ob[4] += (want == -2);\n"
+         "  g_ob[5] += (want == -1 && *pos < (int64_t)bl); *pos = np;\n"
+         "  return (want == -1) ? 1 : 0;\n"
+         "}\n"
+         "static int obs1(void) {\n"
+         "  uint8_t body[2048]; char b[128];\n"
+         "  for (int it = 0; it < 20000; it++) {\n"
+         "    size_t bl = 0; int cnt = 1 + (int)(rnd() % 12u);\n"
+         "    for (int k = 0; k < cnt && bl + 90u < sizeof(body); k++) {\n"
+         "      uint32_t n = (uint32_t)gen(b);\n"
+         "      if (rnd() % 9u == 0u) n = 60u + (uint32_t)(rnd() % 12u); else if (rnd() % 11u == 0u) n = 0u;\n"
+         "      body[bl] = 5u; memcpy(body + bl + 1u, &n, 4u); memcpy(body + bl + 5u, b, n); bl += 5u + n; }\n"
+         "    if (rnd() % 5u == 0u && bl > 0u) body[rnd() % bl] ^= (uint8_t)(1u << (rnd() % 8u));\n"
+         "    if (rnd() % 7u == 0u && bl > 0u) bl = (size_t)(rnd() % bl);\n"
+         "    int64_t pos = 0; int r = 0;\n"
+         "    for (int k = 0; k < cnt + 2 && r == 0; k++) r = obs_step(body, bl, &pos);\n"
+         "    if (r > 1) { printf(\"[FAIL] core_s obs_name mode 1 it=%d (%d)\\n\", it, r); return r; } }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int obs_edges(void) {\n"
+         "  uint8_t body[16] = { 5, 3, 0, 0, 0, 'a', 'b', 'c' }, d[64]; int64_t io = 0;\n"
+         "  const uint8_t *ln = (const uint8_t *)\"log-7.adml\";\n"
+         "  char act[64] = \"log-7.adml\", act2[64] = \"log-70.adml\"; memset(d, 0xa5, sizeof(d));\n"
+         "  if (adm_s_obs_name(2, body, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(-1, body, 8, NULL, 0, d, 64, &io) != -1) return 40;\n"
+         "  if (adm_s_obs_name(1, NULL, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, NULL, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 63, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 64, NULL) != -1) return 41;\n"
+         "  io = -1; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != -1) return 42;\n"
+         "  io = 4; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != 4) return 43;\n"
+         "  io = 0; if (adm_s_obs_name(1, body, 7, NULL, 0, d, 64, &io) != -1 || io != 0) return 44;\n"
+         "  if (adm_s_obs_name(1, body, -8, NULL, 0, d, 64, &io) != -1 || io != 0) return 45;\n"
+         "  for (int j = 0; j < 64; j++) if (d[j] != 0xa5) return 46;\n"
+         "  if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != 3 || io != 8 ||\n"
+         "      strcmp((char *)d, \"abc\") != 0) return 47;\n"
+         "  if (adm_s_obs_name(0, NULL, 10, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, -1, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, NULL, 0, NULL, 0, NULL) != 1 ||\n"
+         "      adm_s_obs_name(0, ln, 10, ln, 10, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, ln, -1, NULL, 0, NULL) != 1) return 48;\n"
+         "  if (adm_s_obs_name(0, ln, 10, (const uint8_t *)act, 64, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, (const uint8_t *)act2, 64, NULL, 0, NULL) != 1) return 49;\n"
+         "  return 0;\n"
+         "}\n"))
+)
