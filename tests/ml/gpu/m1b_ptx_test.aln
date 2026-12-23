@@ -1340,7 +1340,10 @@
                           "    mov.u32 %r0, %tid.x;\n"
                           "    mov.b32 %rb0, %r0;\n"
                           "    setp.eq.u32 %p0, %r0, 0;\n"
-                          "    @%p0 bra L_done;\n"
+                          "    @%p0 bra L_div;\n"
+                          "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n"
+                          "    bra L_done;\n"
+                          "L_div:\n"
                           "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n"
                           "L_done:\n    ret;\n}\n"))
          (p-inf-loop (cat ".version 7.0\n.target sm_80\n.address_size 64\n"

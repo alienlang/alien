@@ -3255,6 +3255,31 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_HSTU_ATTN_BWD: return (st->is_cuda ? rt_cuda_op_hstu_bwd : rt_op_hstu_attn_bwd)(st, s[0], s[1], s[2], s[3], s[4], s[5], d[0], d[1], d[2], d[3], d[4], d[5], op->fparams[0], d[6], d[7], E_OUT);
         case POP_TBE_FWD: return (st->is_cuda ? rt_cuda_op_tbe_fwd : rt_op_tbe_fwd)(st, s[0], s[1], s[2], s[3], s[4], d[0], d[1], d[2], (int)d[3], E_OUT);
         case POP_TBE_BWD_ADAGRAD: {
+            bool use_sr = (d[5] == 1 && s[0] && s[0]->dtype != DT_F32);
+            uint64_t sr_step = (uint64_t)d[7] + (op->run_count_ptr ? *op->run_count_ptr : 0);
+            if (st->is_cuda && use_sr && st->cu.is_capturing)
+                return E_ERR("ERR_CAPTURE", "CUDA TBE_BWD_ADAGRAD_SR is not supported during CUDA Graph capture");
+            if ((!st->is_cuda || use_sr) && op->refs[7].kind != REF_NONE) {
+                RtSlot *sstep = P_SL(7);
+                if (!sstep) return E_ERR("ERR_STALE_HANDLE", "stale step handle");
+                int64_t raw_step = -1;
+                if (st->is_cuda && sstep->is_cuda) {
+                    if (sstep->dtype != DT_I64 || sstep->numel < 1)
+                        return E_ERR("ERR_INVALID_ARG", "plan TBE_BWD_ADAGRAD_SR step must be i64 scalar");
+                    if (rt_cuda_sync(st) != CUDA_SUCCESS ||
+                        st->cu.cuMemcpyDtoH_v2(&raw_step, sstep->dev_ptr, 8u) != CUDA_SUCCESS)
+                        return E_ERR(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
+                                     "plan TBE_BWD_ADAGRAD_SR step readback failed");
+                    if (raw_step < 0)
+                        return E_ERR("ERR_INVALID_ARG", "plan TBE_BWD_ADAGRAD_SR step must be non-negative");
+                } else {
+                    if (!sstep->is_cuda && sstep->dtype == DT_I64 && sstep->numel >= 1)
+                        raw_step = *(const int64_t *)sstep->host_ptr;
+                    if (w6v_tbe_sr_step_ok(sstep, (W6I)sizeof(*sstep), raw_step) != 1)
+                        return E_ERR("ERR_INVALID_ARG", "plan TBE_BWD_ADAGRAD_SR step must be host i64 scalar");
+                }
+                sr_step = (uint64_t)raw_step;
+            }
             if (st->is_cuda) {
                 /* Inside a caller's CGRAPH_BEGIN capture the caller's graph must not embed the
                  * plan-owned scratch (PLAN_FREE would free it under the graph): a temporary pooled
@@ -3262,23 +3287,15 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 RtCudaScratch *tps = (st->cu.is_capturing && !st->plan_own_capture) ? NULL : op->dscratch;
                 bool tbe_mut = false;
                 bool ok = rt_cuda_op_tbe_bwd_adagrad(st, s[0], s[1], s[2], s[3], s[4], s[5], s[6], d[0], d[1], d[2],
-                                                     op->fparams[0], op->fparams[1], op->fparams[2], (int)d[3], (int)d[5],
-                                                     tps, out_h, &tbe_mut, errcode, errbuf, errsz);
+                                                     op->fparams[0], op->fparams[1], op->fparams[2], (int)d[3],
+                                                     (int)d[5], (uint64_t)d[6], sr_step, tps, out_h, &tbe_mut,
+                                                     errcode, errbuf, errsz);
                 /* Only an executed (not recorded, not warm-up) update kernel launch mutates caller state. */
                 if (tbe_mut && (op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG) && mutated_ext &&
                     !st->cu.is_capturing && !st->plan_warmup_dry) *mutated_ext = true;
                 return ok;
             }
             int64_t active_rows = 0;
-            uint64_t sr_step = (uint64_t)d[7] + (op->run_count_ptr ? *op->run_count_ptr : 0);
-            if (op->refs[7].kind != REF_NONE) {
-                RtSlot *sstep = P_SL(7);
-                if (!sstep) return E_ERR("ERR_STALE_HANDLE", "stale step handle");
-                int64_t raw_step = (!sstep->is_cuda && sstep->dtype == DT_I64 && sstep->numel >= 1) ? *(const int64_t *)sstep->host_ptr : -1;
-                if (w6v_tbe_sr_step_ok(sstep, (W6I)sizeof(*sstep), raw_step) != 1)
-                    return E_ERR("ERR_INVALID_ARG", "plan TBE_BWD_ADAGRAD_SR step must be non-negative host i64 scalar");
-                sr_step = (uint64_t)raw_step;
-            }
             if (!rt_op_tbe_bwd_adagrad_ex(st, s[0], s[1], s[2], s[3], s[4], s[5], s[6], d[0], d[1], d[2],
                                           op->fparams[0], op->fparams[1], op->fparams[2], (int)d[3], true,
                                           (int)d[5], (uint64_t)d[6], sr_step, NULL, NULL, &active_rows, errcode, errbuf, errsz))
