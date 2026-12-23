@@ -109,7 +109,7 @@ Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `34eb42ef5d` (GCC 
 
 - **User-space instruction parity with C `-O3`:** Hardware `perf stat` confirms AlienWeb executes `3,576` user insns/req on W1 (down `-45.9%` from `6,605`, vs C `3,372`), `3,000` user insns/req on W8a (down `-43.2%` from `5,286`, vs C `2,905`), and `25.8%` fewer user instructions than C `-O3` on W4 (`8.73B` vs `11.77B` over 32,000 pages).
 - **W3 beats C `-O3`:** (`472,139` vs. `415,990` RPC/s, **1.13x** C) via direct ACR TCP hooks, packed `u56` + inline 8-byte `ALNR` v1 framing, unpacked 1-entry unary method fast path, and 1 ms `ReqEnv` caching.
-- **W4 clean-run & SWAR escaper:** Both default-nursery (`98,860`, **1.16x** C) and `N64` (`120,549`, **1.42x** C, lower `p50` `213.9` vs. `236.9 us` and lower `p99` `558.2` vs. `606.5 us`) beat C `-O3` (`84,906`), using 29-bit-mask clean-run `push-text-run!`, div-free `0..9999` integer formatting, 1-byte scheme reject, and loop-free SWAR `https://` URL validation.
+- **W4 clean-run & SWAR escaper:** Both default-nursery (`98,860`, **1.16x** C) and `N64` (`120,549`, **1.42x** C, lower `p50` `213.9` vs. `236.9 us` and lower `p99` `558.2` vs. `606.5 us`) beat C `-O3` (`84,906`), using 29-bit-mask clean-run text escaping (since superseded by the 56-bit SWAR short-span escaper), div-free `0..9999` integer formatting, 1-byte scheme reject, and loop-free SWAR `https://` URL validation.
 
 **Highlights & Steady-State Note**:
 - Beats **Go 1.27** on every core workload (**2.54x** W1, **1.33x** W3, **17.36x** / **21.16x** W4, **2.37x** W8a) and **Node.js v24** on every core workload (**3.62x** W1, **1.84x** W3, **6.65x** / **8.11x** W4, **3.63x** W8a).

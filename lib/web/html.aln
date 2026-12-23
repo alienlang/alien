@@ -28,6 +28,13 @@
     strbuf-push-html-text! strbuf-push-html-attr! strbuf-push-safe-url!
     html-escape-text html-escape-attr html-escape-json-script
     html-render-with html-render html-render-safe-with html-render-safe html-render-table-page-safe
+    html-render-id-table-safe
+    HtmlTitleBuf HtmlTableBuf HtmlCellBuf SafeUrlPrefix SafeDigits
+    html-safe-url-int-prefix html-digits
+    html-table-begin html-title-text! html-title-int! html-title-end!
+    html-table-row-begin! html-cell-text! html-cell-int! html-cell-digits!
+    html-cell-link! html-cell-link-pfx! html-cell-next! html-cell-next-row! html-cell-end-row!
+    html-table-finish!
     h-text h-el h-frag h-json-script h-bootstrap
     html-patch-attr-ok-p)
 
@@ -44,7 +51,8 @@
     (name-fn (fn (i64) str !e))
     (url-fn (fn (i64) str !e))
     (tail-mid str)
-    (tail-last str))
+    (tail-last str)
+    (room i64))
 
   ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module: either
   ;; finished bytes (page nil) or a deferred table page whose parts are streamed by the serializer, plus private
@@ -80,10 +88,6 @@
       ((not (null (safehtml-chunks doc))) (safehtml-chunks doc))
       (t (list (safehtml-raw doc)))))
 
-  ;; Prepend each chunk of xs (in order) onto reversed chunk accumulator cs.
-  (def- prepend-chunks-rev ((xs (list str)) (cs (list str))) -> (list str)
-    (if (null xs) cs (prepend-chunks-rev (cdr xs) (cons (car xs) cs))))
-
   ;; Opaque materialized stream patch: finished bytes only (zero closures, so ACR send-safe), minted exclusively by
   ;; safehtml-to-fragment from a doc-root-free, live-root-free, duplicate-free SafeHtml of depth <= 128, <= 256 KiB.
   (struct SafeHtmlFragment
@@ -92,9 +96,6 @@
     (contains-form bool)
     (contains-interactive bool)
     (script-ids (list str)))
-
-  ;; Local ASCII lowercase helper delegating to web.html_escape.
-  (def- html-ascii-lower ((s str)) -> str (esc/html-ascii-lower s))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Closed HtmlNode & HtmlAttr ADTs + Static Script Manifest
@@ -166,30 +167,12 @@
       ((disabled checked selected readonly required multiple autofocus open) t)
       (else nil)))
 
-  ;; Verify every byte in s[i..n) is lowercase [a-z0-9-] for data-*/aria-* suffixes.
-  (def- suffix-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122))
-                (and (fx>= b 48) (fx<= b 57))
-                (fx= b 45))
-          (suffix-loop s (fx+ i 1) n)
-          nil))))
-
   ;; True iff suffix is valid for data-<suffix> or aria-<suffix> (1..64 lowercase [a-z0-9-]).
-  (def html-safe-suffix-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (fx<= n 64) (suffix-loop s 0 n))))
-
+  (def html-safe-suffix-p ((s str)) -> bool (esc/html-safe-suffix-p s))
   ;; True iff normalized id/name collides with the reserved aw-* server prefix or DOM clobbering globals.
   (def html-reserved-dom-id-p ((s str)) -> bool (esc/html-reserved-dom-id-p s))
-
   ;; Unambiguously namespace user-controlled id/name values with "u-" after control stripping (universal DOM-clobber defense).
   (def html-sanitize-user-id ((s str)) -> str (esc/html-sanitize-user-id s))
-
-  ;; True iff id matches the reserved HJsonScript id pattern ^aw-[a-z0-9_-]{1,60}$ and is not aw-live-root.
-  (def- valid-json-script-id-p ((id str)) -> bool (esc/valid-json-script-id-p id))
   ;; True iff nonce is a safe CSP script nonce (16..128 base64/base64url chars).
   (def html-nonce-valid-p ((nonce str)) -> bool (esc/html-nonce-valid-p nonce))
 
@@ -263,46 +246,20 @@
   (def html-prog-attr-code ((nm sym)) -> i64 (table-case nm attrs code -1))
 
   ;; Printable program byte for code or hole index c (0..90): bytes 35..126 without backslash.
-  (def html-prog-char ((c i64)) -> str
-    (if (or (fx< c 0) (fx> c 90)) ""
-      (let ((s "#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"))
-        (sub s c (fx+ c 1)))))
-
-  ;; Code or hole index of program byte b (inverse of html-prog-char), or -1.
-  (def- prog-code ((b i64)) -> i64
-    (cond ((or (fx< b 35) (fx> b 126) (fx= b 92)) -1) ((fx< b 92) (fx- b 35)) (t (fx- b 36))))
-
+  (def html-prog-char ((c i64)) -> str (esc/html-prog-char c))
   ;; Decimal text of an integer for builder programs (exactly the text html-sb-int emits).
   (def html-int-text ((i i64)) -> str (str i))
 
   ;; ---------------------------------------------------------------------------
   ;; 3 & 4. Hardened URL Validation & SWAR !strbuf Escapers (delegated to web.html_escape)
   ;; ---------------------------------------------------------------------------
-
-  ;; True iff s[i..n) contains any C0 control, DEL, or backslash byte.
   (def html-url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool (esc/html-url-has-bad-byte-p s i n))
-  (def- url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool (esc/html-url-has-bad-byte-p s i n))
-
-  ;; True iff s is a local-only single-slash path ("/..." with second byte neither '/' nor '\').
   (def html-local-single-slash-p ((s str)) -> bool (esc/html-local-single-slash-p s))
-  (def- local-single-slash-p ((s str)) -> bool (esc/html-local-single-slash-p s))
-
-  ;; Validate URL against strict allowlist; checks https:// and / first (common case), rejects controls, \, and //.
   (def html-safe-url ((u str)) -> str (esc/html-safe-url u))
-
-  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf (esc/strbuf-push-html-text! sb s))
-
-  ;; Stream an escaped HTML attribute value into !strbuf.
   (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf (esc/strbuf-push-html-attr! sb s))
-
-  ;; Single-pass validated URL emitter into !strbuf.
   (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf (esc/strbuf-push-safe-url! sb u))
-
-  ;; Escape text for HTML text context; text with no special byte is returned as s itself (zero copy).
   (def html-escape-text ((s str)) -> str (esc/html-escape-text s))
-
-  ;; Escape text for double-quoted HTML attribute context.
   (def html-escape-attr ((s str)) -> str (esc/html-escape-attr s))
 
   ;; Non-acyclic tag-open lookup for tree walks so -O2 does not inline the 58-arm table into render/meta/ids loops.
@@ -327,11 +284,11 @@
     (cond
       ((eq tag 'meta)
        (or (eq attr 'charset)
-           (and (eq attr 'name) (equal (html-ascii-lower val) "viewport"))
+           (and (eq attr 'name) (equal (esc/html-ascii-lower val) "viewport"))
            (eq attr 'content)))
       ((eq tag 'link)
-       (or (and (eq attr 'rel) (equal (html-ascii-lower val) "stylesheet"))
-           (and (eq attr 'href) (local-single-slash-p val) (not (url-has-bad-byte-p val 0 (len val))))))
+       (or (and (eq attr 'rel) (equal (esc/html-ascii-lower val) "stylesheet"))
+           (and (eq attr 'href) (esc/html-local-single-slash-p val) (not (esc/html-url-has-bad-byte-p val 0 (len val))))))
       (t t)))
 
   ;; True iff a plain attribute value is namespaced with the "u-" user prefix (id, and name except on <meta>).
@@ -390,7 +347,7 @@
 
   ;; Cold non-acyclic HJsonScript emitter for render-loop.
   (def- push-json-script-node! ((id str) (js str) (sb !strbuf)) -> !strbuf
-    (cond ((fx< (len id) 0) (push-json-script-node! id js sb)) ((not (valid-json-script-id-p id)) sb)
+    (cond ((fx< (len id) 0) (push-json-script-node! id js sb)) ((not (esc/valid-json-script-id-p id)) sb)
           (t (match (html-escape-json-script js) ((res/Err _) sb)
                ((res/Ok safe-js)
                 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<script type=\"application/json\" id=\"") id) "\">") safe-js) "</script>"))))))
@@ -398,7 +355,7 @@
   (def- push-bootstrap-node! ((mf ScriptManifest) (aid sym) (nonce str) (sb !strbuf)) -> !strbuf
     (if (fx< (len nonce) 0) (push-bootstrap-node! mf aid nonce sb)
       (let ((src (get (scriptmanifest-entries mf) aid)))
-        (if (and (not (null src)) (local-single-slash-p src) (not (url-has-bad-byte-p src 0 (len src))) (html-nonce-valid-p nonce))
+        (if (and (not (null src)) (esc/html-local-single-slash-p src) (not (esc/html-url-has-bad-byte-p src 0 (len src))) (html-nonce-valid-p nonce))
           (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-html-attr! (strbuf-push-str! sb "<script src=\"") src) "\" nonce=\"") nonce) "\" defer></script>")
           sb))))
 
@@ -439,13 +396,6 @@
   (def html-render ((node HtmlNode)) -> str
     (html-render-with node (make-scriptmanifest (map)) ""))
 
-  ;; True iff s is an element of xs.
-  (def- str-member-p ((s str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal (car xs) s) t)
-      (t (str-member-p s (cdr xs)))))
-
   ;; Fold one emitted element (or script) at nesting level lvl into packed tree metadata acc (non-acyclic).
   (def- mbits-elem ((acc i64) (tag sym) (lvl i64) (s str)) -> i64
     (if (fx< (len s) 0)
@@ -461,12 +411,12 @@
   (def- bootstrap-ok-p ((mf ScriptManifest) (aid sym) (nonce str)) -> bool
     (if (fx< (len nonce) 0) (bootstrap-ok-p mf aid nonce)
       (let ((src (get (scriptmanifest-entries mf) aid)))
-        (and (not (null src)) (local-single-slash-p src) (not (url-has-bad-byte-p src 0 (len src)))
+        (and (not (null src)) (esc/html-local-single-slash-p src) (not (esc/html-url-has-bad-byte-p src 0 (len src)))
              (html-nonce-valid-p nonce)))))
 
   ;; True iff HJsonScript id/js would be emitted (valid reserved id and RFC 8259 payload).
   (def- json-script-ok-p ((id str) (js str)) -> bool
-    (if (fx< (len id) 0) (json-script-ok-p id js) (and (valid-json-script-id-p id) (car (json/json-parse js)))))
+    (if (fx< (len id) 0) (json-script-ok-p id js) (and (esc/valid-json-script-id-p id) (car (json/json-parse js)))))
 
   ;; Explicit-stack metadata walk mirroring render-node! (O(1) stack on Wasm32).
   (def- meta-loop ((ks (list HtmlNode)) (depth i64) (lvl i64) (stk (list (tuple (list HtmlNode) i64 i64)))
@@ -512,10 +462,6 @@
   ;; Emitted JSON script ids of one node (run only when meta-node saw a JSON script, O(1) stack).
   (def- ids-node ((node HtmlNode) (depth i64) (nonce str) (acc (list str))) -> (list str) (ids-loop (list node) depth nonce nil acc))
 
-  ;; True iff some id occurs twice in xs.
-  (def- ids-dup-p ((xs (list str))) -> bool
-    (cond ((null xs) nil) ((str-member-p (car xs) (cdr xs)) t) (t (ids-dup-p (cdr xs)))))
-
   ;; Render closed HtmlNode with manifest & CSP nonce into an unforgeable SafeHtml document whose metadata comes
   ;; from walks that mirror the renderer, so tree-rendered documents obey the same embed checks as builder ones.
   (def html-render-safe-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> SafeHtml
@@ -523,7 +469,7 @@
            (ids (if (fx= (fxand m 2048) 0) nil (reverse (ids-node node 128 nonce nil))))
            (raw (html-render-with node mf nonce)))
       (make-safehtml raw nil (len raw) nil 1 (fxand m 255) (not (fx= (fxand m 256) 0))
-        (not (fx= (fxand m 512) 0)) (not (fx= (fxand m 1024) 0)) ids (ids-dup-p ids) nil)))
+        (not (fx= (fxand m 512) 0)) (not (fx= (fxand m 1024) 0)) ids (esc/ids-dup-p ids) nil)))
 
   ;; Render closed HtmlNode with empty manifest into an unforgeable SafeHtml document.
   (def html-render-safe ((node HtmlNode)) -> SafeHtml
@@ -855,7 +801,7 @@
 
   ;; Code at program offset j, or -1 past the end or for a byte that is not a code.
   (def- code-at ((prog str) (j i64)) -> i64
-    (if (fx< j (len prog)) (prog-code (byte prog j)) -1))
+    (if (fx< j (len prog)) (esc/html-prog-code (byte prog j)) -1))
 
   ;; Operand named by the hole code at offset j, or nil when it is missing or out of range.
   (def- val-at ((prog str) (j i64) (vals (vec str))) -> (? str)
@@ -898,7 +844,7 @@
   ;; Inline code at program offset j (see code-at).
   (defmacro code-at-m (prog j)
     `(let ((p# ,prog) (j# ,j))
-       (if (fx< j# (len p#)) (prog-code (byte p# j#)) -1)))
+       (if (fx< j# (len p#)) (esc/html-prog-code (byte p# j#)) -1)))
 
   ;; Inline operand of the hole code at program offset j (see val-at).
   (defmacro val-at-m (prog j vals)
@@ -1211,7 +1157,7 @@
   ;; aw-live-root, not already emitted, RFC 8259 payload). Refusals are no-ops; a byte-cap miss overflows.
   (def html-sb-json-script ((b SafeHtmlBuilder) (id str) (json-str str)) -> SafeHtmlBuilder
     (let ((m (safehtmlbuilder-meta b)))
-      (if (or (not (shb-block-ok-p b)) (not (valid-json-script-id-p id)) (str-member-p id (shbmeta-script-ids m)))
+      (if (or (not (shb-block-ok-p b)) (not (esc/valid-json-script-id-p id)) (esc/str-member-p id (shbmeta-script-ids m)))
         b
         (match (html-escape-json-script json-str)
           ((res/Err _) b)
@@ -1228,25 +1174,14 @@
     (let ((src (get (scriptmanifest-entries mf) asset-id)))
       (if (and (shb-block-ok-p b)
                (not (null src))
-               (local-single-slash-p src)
-               (not (url-has-bad-byte-p src 0 (len src)))
+               (esc/html-local-single-slash-p src)
+               (not (esc/html-url-has-bad-byte-p src 0 (len src)))
                (html-nonce-valid-p nonce))
         (let ((s (cat "<script src=\"" (html-escape-attr src) "\" nonce=\"" nonce "\" defer></script>")))
           (if (shb-fits-p b (len s))
             (shb-emit-block b s (fx+ (shb-eff-depth b) 1) (safehtmlbuilder-meta b))
             (shb-overflow b)))
         b)))
-
-  ;; True iff some id in xs is also in ys.
-  (def- ids-collide-p ((xs (list str)) (ys (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((str-member-p (car xs) ys) t)
-      (t (ids-collide-p (cdr xs) ys))))
-
-  ;; Push every element of xs (in order) onto ys, so ys stays newest first.
-  (def- prepend-ids ((xs (list str)) (ys (list str))) -> (list str)
-    (if (null xs) ys (prepend-ids (cdr xs) (cons (car xs) ys))))
 
   ;; Structural reason embedding frag at b is refused ("" when allowed), evaluated on the post-seal state of b
   ;; without sealing it, so a refusal never consumes a pending void tag.
@@ -1268,7 +1203,7 @@
         ((and (safehtml-contains-form frag) (fx> (shbmeta-form-depth m) 0)) "html-embed: nested form")
         ((and (safehtml-contains-interactive frag) (fx> (shbmeta-interactive-depth m) 0))
          "html-embed: nested interactive element")
-        ((ids-collide-p (safehtml-script-ids frag) (shbmeta-script-ids m)) "html-embed: script id collision")
+        ((esc/ids-collide-p (safehtml-script-ids frag) (shbmeta-script-ids m)) "html-embed: script id collision")
         (t ""))))
 
   ;; Seal b and append the pre-sealed bytes of frag, merging its metadata.
@@ -1279,7 +1214,7 @@
           (shbmeta-form-depth m) (shbmeta-interactive-depth m)
           (or (shbmeta-contains-form m) (safehtml-contains-form frag))
           (or (shbmeta-contains-interactive m) (safehtml-contains-interactive frag))
-          (prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))
+          (esc/prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))
           (or (shbmeta-has-live-root m) (safehtml-has-live-root frag)) (shbmeta-plans m)))))
 
   ;; Embed a pre-sealed SafeHtml. A structural refusal (see embed-refusal) returns b unchanged; bytes beyond the cap
@@ -1305,16 +1240,12 @@
       (shb-close-all (html-sb-close b))
       b))
 
-  ;; Append chunks in order to sb.
-  (def- push-chunks! ((sb !strbuf) (cs (list str))) -> !strbuf
-    (if (null cs) sb (push-chunks! (strbuf-push-str! sb (car cs)) (cdr cs))))
-
   ;; Seal a fully closed builder: one exact-capacity buffer receives every chunk; metadata is carried over.
   (def- shb-seal-doc ((b SafeHtmlBuilder)) -> SafeHtml
     (let* ((m (safehtmlbuilder-meta b))
            (tot (safehtmlbuilder-total-bytes b))
            ((sb !strbuf) (strbuf-new tot)))
-      (make-safehtml (strbuf-to-str (push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil tot nil 1
+      (make-safehtml (strbuf-to-str (esc/push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil tot nil 1
         (shbmeta-max-depth m) (shbmeta-has-doc-root m) (shbmeta-contains-form m)
         (shbmeta-contains-interactive m) (reverse (shbmeta-script-ids m)) nil (shbmeta-has-live-root m))))
 
@@ -1767,7 +1698,7 @@
                 ((not (null dc#))
                  (let* ((n# (strbuf-len sb1#))
                         (cs1# (if (fx> n# 0) (cons (strbuf-to-str sb1#) cs) cs))
-                        (cs2# (prepend-chunks-rev dc# cs1#)))
+                        (cs2# (esc/prepend-chunks-rev dc# cs1#)))
                    (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md# fl# id#
                      cs2# (fx+ tot (fx+ n# dl#)) st1)))
                 ((fx< dl# 1024)
@@ -1904,19 +1835,20 @@
   ;; 7. Direct-Streaming Auto-Escaped Table Page
   ;; ---------------------------------------------------------------------------
 
-  ;; Append auto-escaped table rows i..end-1. Each row emits the uid digits, the escaped name cell, the validated link
-  ;; URL and the row tail (pre-escaped link text, row close and, except after the last row, the next row open).
+  ;; Append escaped table rows i..end-1: uid digits, name cell, validated link URL and row tail (escaped link text, row
+  ;; close, next row open). A row whose escaped name and URL pass room emits "" and #blocked-url (table-page-row-room).
   (def- (table-rows-safe-loop !e) ((i i64) (end i64) (rows i64) (base i64) (name-fn (fn (i64) str !e))
-                                   (url-fn (fn (i64) str !e)) (tail-mid str) (tail-last str) (sb !strbuf)) -> !strbuf !e
+                                   (url-fn (fn (i64) str !e)) (tail-mid str) (tail-last str) (room i64) (sb !strbuf)) -> !strbuf !e
     (if (fx>= i end) sb
-      (let* ((uid (fx+ base i))
+      (let* ((uid (fx+ base i)) (nm (funcall name-fn uid)) (u (funcall url-fn uid))
              ((sb1 !strbuf) (esc/strbuf-push-i64-fast! sb uid))
-             ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62))
-             ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 (funcall name-fn uid)))
-             ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765))
-             ((sb5 !strbuf) (esc/strbuf-push-safe-url! sb4 (funcall url-fn uid)))
-             ((sb6 !strbuf) (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))
-        (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last sb6))))
+             ((sb5 !strbuf) (if (or (fx<= (fx* 6 (fx+ (fx+ (string-length nm) (string-length u)) 2)) room) (esc/html-escaped-fit-p u nm room))
+               (let* (((sb3 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62) nm))
+                      ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765)))
+                 (esc/strbuf-push-safe-url! sb4 u))
+               (strbuf-push-str! sb1 "</td><td></td><td><a href=\"#blocked-url"))))
+        (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last room
+          (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))))
 
   ;; Append part k (1 <= k < parts) of a deferred table page: parts - 1 closes the document and every other part is
   ;; a group of 4 rows, small enough to stay well below a serializer's chunk slack and large enough to amortize the
@@ -1926,7 +1858,7 @@
       (strbuf-push-str! sb "</tbody></table></body></html>")
       (let* ((rows (tablepage-rows tp)) (i (fx* (fx- k 1) 4)) (e (fx+ i 4)))
         (table-rows-safe-loop i (if (fx< e rows) e rows) rows (tablepage-base tp)
-          (tablepage-name-fn tp) (tablepage-url-fn tp) (tablepage-tail-mid tp) (tablepage-tail-last tp) sb))))
+          (tablepage-name-fn tp) (tablepage-url-fn tp) (tablepage-tail-mid tp) (tablepage-tail-last tp) (tablepage-room tp) sb))))
 
   ;; Append the document head of a deferred table page: doctype, escaped title and, when it has rows, the first
   ;; row open.
@@ -1948,7 +1880,7 @@
       (cond
         ((or (fx< k 0) (fx>= k parts)) sb)
         ((null tp)
-         (if (null (safehtml-chunks doc)) (strbuf-push-str! sb (safehtml-raw doc)) (push-chunks! sb (safehtml-chunks doc))))
+         (if (null (safehtml-chunks doc)) (strbuf-push-str! sb (safehtml-raw doc)) (esc/push-chunks! sb (safehtml-chunks doc))))
         ((fx= k 0) (push-table-head! sb tp))
         (t (push-table-part! sb tp k parts)))))
 
@@ -1969,28 +1901,99 @@
       (if (null tp) (doc-raw-str doc)
         (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
 
-  ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
-  ;; HTML-escaped, every href goes through the URL gate). Rows are rendered when the document is serialized. Its
-  ;; fixed metadata: html/body/table/tbody/tr/td/a nesting of 7, a document root and <a> links, no form or scripts.
+  ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are HTML-escaped,
+  ;; every href goes through the URL gate). Rows render on serialization within one 16 MiB budget (the empty document
+  ;; when markup, title and row tails pass it; esc/table-page-row-room). Metadata: depth 7, root, <a>, no form/scripts.
   (def html-render-table-page-safe ((title str) (base i64) (count i64)
                                     (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
                                     (link-text str)) -> SafeHtml
-    (let* ((link-esc (html-escape-text link-text))
-           (tail-last (cat "\">" link-esc "</a></td></tr>"))
-           (tail-mid (cat tail-last "<tr><td>"))
-           (rows (if (fx> count 0) count 0)))
-      (make-safehtml "" nil 0 (make-tablepage title base rows name-fn url-fn tail-mid tail-last)
-        (if (fx= rows 0) 2 (fx+ (fx/ (fx- rows 1) 4) 3)) 7 t nil t nil nil nil)))
+    (let* ((rows (if (fx> count 0) count 0)) (room (esc/table-page-row-room title link-text rows (HTML-MAX-BUILDER-BYTES))))
+      (if (fx< room 0) (dx-empty)
+        (let ((tail-last (if (fx= rows 0) "" (cat "\">" (esc/html-escape-text link-text) "</a></td></tr>"))))
+          (make-safehtml "" nil 0 (make-tablepage title base rows name-fn url-fn (cat tail-last "<tr><td>") tail-last room)
+            (if (fx= rows 0) 2 (fx+ (fx/ (fx- rows 1) 4) 3)) 7 t nil t nil nil nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7b. Zero-Closure Direct-Streaming SafeHtml Table Renderer & Affine Builder
+  ;; ---------------------------------------------------------------------------
+  ;; Opaque affine !strbuf newtypes enforce HTML5 table grammar (HtmlTitleBuf -> HtmlTableBuf <-> HtmlCellBuf ->
+  ;; SafeHtml); SafeDigits / SafeUrlPrefix are tag-checked structs a dyn value cannot forge. No constructor is exported.
+  (newtype HtmlTitleBuf !strbuf)
+  (newtype HtmlTableBuf !strbuf)
+  (newtype HtmlCellBuf !strbuf)
+  (struct SafeDigits (val i64))
+  (struct SafeUrlPrefix (val str))
+
+  ;; Direct-streaming auto-escaped HTML5 ID-table SafeHtml (zero closures or per-row temporary strings, one pre-sized
+  ;; !strbuf). Every dynamic fragment is HTML-escaped and every link URL validated; unused inputs (link-text without
+  ;; rows, url-pfx without a primary row: row 0 is alternate at alt-stride > 0) are never classified or escaped. The
+  ;; 16 MiB cap holds while streaming: no escaped fragment or buffer passes it; an oversized page fails closed (empty).
+  (def html-render-id-table-safe ((title-pre str) (title-id (? i64)) (base i64) (count i64)
+                                  (name-pre str) (name-post str) (url-pfx str) (alt-stride i64) (alt-url str)
+                                  (link-text str)) -> SafeHtml
+    (let* ((mx (HTML-MAX-BUILDER-BYTES)) (rows (if (fx> count 0) count 0))
+           (upfx-ok (and (fx> rows 0) (not (fx= alt-stride 1)) (not (and (fx> alt-stride 0) (fx<= rows 1))) (esc/safe-url-int-prefix-p url-pfx)))
+           (upfx (if upfx-ok (esc/html-escape-text-bounded url-pfx mx) nil)) (lesc (if (fx> rows 0) (esc/html-escape-text-bounded link-text mx) "")))
+      (if (or (fx> rows 420000) (null lesc) (and upfx-ok (null upfx)) (not (esc/html-escaped-fit-p nil title-pre (fx- mx 128))))
+        (dx-empty)
+        (let* ((tail-last (cat "\">" lesc "</a></td></tr>"))
+               (tail-mid (cat tail-last "<tr><td>"))
+               (est (fx+ (fx+ 160 (fx* 2 (len title-pre))) (fx* rows (fx+ 130 (len tail-mid)))))
+               (cap (cond ((fx< est 256) 256) ((fx> est 1048576) 1048576) (t est)))
+               ((sb0 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-str! (strbuf-new cap) "<!doctype html><html><head><title>") title-pre))
+               ((sb1 !strbuf) (if (null title-id) sb0 (esc/strbuf-push-i64-fast! sb0 title-id)))
+               ((sb2 !strbuf) (strbuf-push-str! sb1 (if (fx> rows 0) "</title></head><body><table><tbody><tr><td>" "</title></head><body><table><tbody>")))
+               ((sb3 !strbuf) (if (fx= rows 0) sb2 (esc/strbuf-push-id-table-rows! sb2 rows base name-pre name-post upfx
+                                                     alt-stride alt-url tail-mid tail-last mx)))
+               ((sb4 !strbuf) (strbuf-push-str! sb3 "</tbody></table></body></html>"))
+               (n (strbuf-len sb4)))
+          ;; Rows that cannot fit empty the buffer (esc/strbuf-push-id-table-rows!), leaving only the 30-byte close.
+          (if (or (fx<= n 30) (fx> n mx)) (dx-empty)
+            (make-safehtml (strbuf-to-str sb4) nil n nil 1 7 t nil t nil nil nil))))))
+
+  ;; Validate and escape a URL prefix to which appending decimal digits always yields a safe URL (nil if not, or > cap).
+  (def html-safe-url-int-prefix ((pfx str)) -> (? SafeUrlPrefix)
+    (let ((e (if (esc/safe-url-int-prefix-p pfx) (esc/html-escape-text-bounded pfx (tb-max)) nil))) (if (null e) nil (make-safeurlprefix e))))
+  ;; Pack v into an opaque digit word once for repeated zero-allocation emission across cells and URLs.
+  (def html-digits ((v i64)) -> SafeDigits (make-safedigits (esc/i64-digit-word v)))
+  ;; Builder step: runs body (text bounded to tb-max) on buffer b as x unless b is poisoned (emptied on overflow; a live
+  ;; buffer holds its doctype head) or past tb-max (cap - 256 B), which empties it, so no step ever passes the cap.
+  (defmacro tb-step-m (x b body)
+    `(let* (((,x !strbuf) ,b) (n# (strbuf-len ,x))) (if (and (fx> n# 0) (fx<= n# (tb-max))) ,body (strbuf-clear! ,x))))
+  (def- tb-max () -> i64 (fx- (HTML-MAX-BUILDER-BYTES) 256))
+  ;; Begin a streaming SafeHtml table document with clamped buffer capacity hint (64 B..1 MiB).
+  (def html-table-begin ((cap-hint i64)) -> HtmlTitleBuf
+    (let ((cap (cond ((fx< cap-hint 64) 64) ((fx> cap-hint 1048576) 1048576) (t cap-hint))))
+      (make-htmltitlebuf (strbuf-push-str! (strbuf-new cap) "<!doctype html><html><head><title>"))))
+  ;; Append escaped text or a decimal integer to the streaming table title, then close into <tbody>.
+  (def html-title-text! ((b HtmlTitleBuf) (s str)) -> HtmlTitleBuf (make-htmltitlebuf (tb-step-m x (htmltitlebuf-val b) (esc/strbuf-push-html-escaped-bounded! x s (tb-max)))))
+  (def html-title-int! ((b HtmlTitleBuf) (v i64)) -> HtmlTitleBuf (make-htmltitlebuf (tb-step-m x (htmltitlebuf-val b) (esc/strbuf-push-i64-fast! x v))))
+  (def html-title-end! ((b HtmlTitleBuf)) -> HtmlTableBuf (make-htmltablebuf (tb-step-m x (htmltitlebuf-val b) (strbuf-push-str! x "</title></head><body><table><tbody>"))))
+  ;; Open the first row's first cell, stream escaped text/digits/links/cell transitions, and close rows.
+  (def html-table-row-begin! ((b HtmlTableBuf)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmltablebuf-val b) (strbuf-push-str! x "<tr><td>"))))
+  (def html-cell-text! ((c HtmlCellBuf) (s str)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (esc/strbuf-push-html-escaped-bounded! x s (tb-max)))))
+  (def html-cell-int! ((c HtmlCellBuf) (v i64)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (esc/strbuf-push-i64-fast! x v))))
+  (def html-cell-digits! ((c HtmlCellBuf) (d SafeDigits) (v i64)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (esc/push-id-word-m x (safedigits-val d) v))))
+  (def html-cell-link! ((c HtmlCellBuf) (url str) (label str)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (esc/strbuf-push-cell-link! x url label (tb-max)))))
+  (def html-cell-link-pfx! ((c HtmlCellBuf) (pfx SafeUrlPrefix) (d SafeDigits) (v i64) (label str)) -> HtmlCellBuf
+    (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (esc/strbuf-push-cell-link-pfx! x (safeurlprefix-val pfx) (safedigits-val d) v label (tb-max)))))
+  (def html-cell-next! ((c HtmlCellBuf)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (strbuf-push-str! x "</td><td>"))))
+  (def html-cell-next-row! ((c HtmlCellBuf)) -> HtmlCellBuf (make-htmlcellbuf (tb-step-m x (htmlcellbuf-val c) (strbuf-push-str! x "</td></tr><tr><td>"))))
+  (def html-cell-end-row! ((c HtmlCellBuf)) -> HtmlTableBuf (make-htmltablebuf (tb-step-m x (htmlcellbuf-val c) (strbuf-push-str! x "</td></tr>"))))
+  ;; Close </tbody></table></body></html> and seal an unforgeable SafeHtml (empty once the document overflowed).
+  (def html-table-finish! ((b HtmlTableBuf)) -> SafeHtml
+    (let* (((sb !strbuf) (tb-step-m x (htmltablebuf-val b) (strbuf-push-str! x "</tbody></table></body></html>"))) (n (strbuf-len sb)))
+      (if (fx= n 0) (dx-empty) (make-safehtml (strbuf-to-str sb) nil n nil 1 7 t nil t nil nil nil))))
 
   ;; Validate a dynamic DOM patch SetAttr operation using the exact same tag, URL, and "u-" ID prefix rules as SSR.
   (def html-patch-attr-ok-p ((tag sym) (attr str) (val str)) -> bool
-    (let ((lo (html-ascii-lower attr)))
+    (let ((lo (esc/html-ascii-lower attr)))
       (cond
         ((not (html-tag-allowed-p tag)) nil)
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (and (tag-attr-ok-p tag 'data "") (html-safe-suffix-p (sub lo 5 (len lo)))))
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (and (tag-attr-ok-p tag 'aria "") (html-safe-suffix-p (sub lo 5 (len lo)))))
         ((or (equal lo "id") (equal lo "name"))
-         (and (not (eq tag 'meta)) (not (eq tag 'link)) (fx>= (len val) 3) (string-eq-at val 0 "u-") (not (url-has-bad-byte-p val 0 (len val)))))
+         (and (not (eq tag 'meta)) (not (eq tag 'link)) (fx>= (len val) 3) (string-eq-at val 0 "u-") (not (esc/html-url-has-bad-byte-p val 0 (len val)))))
         ((or (equal lo "href") (equal lo "src") (equal lo "action") (equal lo "formaction")
              (equal lo "cite") (equal lo "poster"))
          (and (tag-attr-ok-p tag (sym lo) val) (not (equal (html-safe-url val) "#blocked-url"))))

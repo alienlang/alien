@@ -154,7 +154,19 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
 - **`html-sb-text` / `html-sb-int`:** Escaped text and decimal integers.
 - **`html-sb-close` / `html-sb-finish`:** Close the innermost element; close everything and seal to `SafeHtml`.
 
-`html-render-table-page-safe` renders a whole escaped table page straight into one presized `!strbuf` (the W4 benchmark path).
+`html-render-table-page-safe` mints an escaped table page whose rows come from name and URL callbacks when the document is serialized, whole or part by part, within one 16 MiB budget: a page whose markup, escaped title and per-row link tails alone pass it is the empty document, and a row whose escaped name and URL pass its equal share of the rest renders an empty name and `#blocked-url`. `html-render-id-table-safe` streams a whole escaped ID table page into one presized `!strbuf` with zero closures and zero per-row temporary strings (the W4 benchmark path).
+
+The streaming table builder writes a custom escaped table into one `!strbuf`, and its types enforce the table grammar (title, then rows of cells):
+
+- **`html-table-begin`:** Start a document with a buffer capacity hint.
+- **`html-title-text!` / `html-title-int!` / `html-title-end!`:** Escaped title text or a decimal integer, then open the table body.
+- **`html-table-row-begin!` / `html-cell-next!` / `html-cell-next-row!` / `html-cell-end-row!`:** Open a row, move to the next cell or row, close the row.
+- **`html-cell-text!` / `html-cell-int!` / `html-cell-link!`:** Escaped text, a decimal integer, or an allowlisted link with an escaped label.
+- **`html-digits` / `html-cell-digits!`:** Format an integer once as an opaque `SafeDigits` value and emit it in several cells.
+- **`html-safe-url-int-prefix` / `html-cell-link-pfx!`:** Validate and escape a URL prefix once (an opaque `SafeUrlPrefix`, or nil when some digit suffix could make the URL unsafe), then emit `prefix` + digits links.
+- **`html-table-finish!`:** Close the document and seal it as `SafeHtml`.
+
+Every step keeps the 16 MiB cap: a step that would pass it empties the document, and `html-table-finish!` then returns the empty document. `SafeDigits` and `SafeUrlPrefix` are runtime-checked structs, so a value from `json-parse` or another dynamic source cannot stand in for one.
 
 ### Compile-Time `SafeHtml` Views (`web.view`)
 
