@@ -1,4 +1,4 @@
-;;; lib/dev_studio_browser.aln -- Pure-Alien AlienBrowser interactive hot-reload runtime.
+;;; lib/devtools/dev_studio_browser.aln -- Pure-Alien AlienBrowser interactive hot-reload runtime.
 ;;; Integrates lib/browser/{web_engine,render_rich,aml_parse,aml_vm,layout,paint}
 ;;; supporting .aln (browser-app ...) animated z-layered Canvas2D apps (pre-sorted z-layers,
 ;;; O(N) spatial-grid occlusion linting, per-layer painter's order, resolved hit geometry),
@@ -6,7 +6,7 @@
 ;;; and .html pages (single authoritative WebPage with real relayout on resize & paint).
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_browser
+(module devtools.dev_studio_browser
   (import result :as res)
   (import touch.fe_sexpr :as sx)
   (import browser.limits :as lim)
@@ -20,9 +20,9 @@
   (import browser.web_engine :as we)
   (import browser.web_engine_core :as wec)
   (import touch.devtools :as dt)
-  (import dev_studio_lint :as lint)
-  (import dev_studio_render :as ru)
-  (import dev_studio_browser_hit :as bhit)
+  (import devtools.dev_studio_lint :as lint)
+  (import devtools.dev_studio_render :as ru)
+  (import devtools.dev_studio_browser_hit :as bhit)
   (export KeyframeTrack BrowserLayer BrowserAppSpec BrowserSnap BrowserRt
           browserrt-p browserrt-vw browserrt-vh browserrt-seq browserrt-clock-ms
           browserrt-step-us browserrt-diffs browserrt-submode
@@ -391,7 +391,7 @@
              (blur-cost (if (fx> blur 0) (fx* (fx* blur blur) (imax area 10)) 0)))
         (estimate-canvas-us (cdr els) (fx+ acc (fx+ 25 (fx+ area blur-cost)))))))
 
-  ;; --- Exact worst-case O((N+K) log H log N) Canvas occlusion via shared dev_studio_browser_hit X-sweep ---
+  ;; --- Exact worst-case O((N+K) log H log N) Canvas occlusion via shared devtools.dev_studio_browser_hit X-sweep ---
 
   ;; Build X-sweep events for all blockers and interactive hit probes + emit HIT_TARGET_MISALIGNED warnings.
   (def- build-occ-events ((els (list EvalLayer)) (vp-w i64) (vp-h i64) (rank i64)

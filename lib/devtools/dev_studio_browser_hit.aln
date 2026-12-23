@@ -1,5 +1,5 @@
-;;; lib/dev_studio_browser_hit.aln -- Pure-Alien O(B log H log B) HTML & Canvas occlusion sweep + exact BVH hit solver.
-;;; Split from lib/dev_studio_browser.aln to keep every pure module well below 2,000 LOC with full docblocks.
+;;; lib/devtools/dev_studio_browser_hit.aln -- Pure-Alien O(B log H log B) HTML & Canvas occlusion sweep + exact BVH hit solver.
+;;; Split from lib/devtools/dev_studio_browser.aln to keep every pure module well below 2,000 LOC with full docblocks.
 ;;; Implements:
 ;;;   - Persistent AVL rank-set + 4096-leaf segment tree + X-sweep (`RAvl`, `OccEv`, `sort-occevs`)
 ;;;   - 4-tier Appendix E painter ranking matching `browser.web_engine_core` bit-for-bit
@@ -9,7 +9,7 @@
 ;;;   - Explicit fail-closed `HTML_HIT_TRUNCATED` lint warning if frame budget is reached or non-solid interior sampling is incomplete
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_browser_hit
+(module devtools.dev_studio_browser_hit
   (import result :as res)
   (import raster_scan :as r)
   (import browser.web_paint_v11 :as wp)
@@ -19,7 +19,7 @@
   (import browser.web_v18_rrect :as p18)
   (import browser.web_engine :as we)
   (import browser.web_engine_core :as wec)
-  (import dev_studio_lint :as lint)
+  (import devtools.dev_studio_lint :as lint)
   (export RAvl REmpty RNode seg-upd seg-query
           OccEv make-occev occev-x occev-kind occev-y0 occev-y1 occev-rank occev-id occev-key occev-z
           sort-occevs extract-html-boxes-and-warns)

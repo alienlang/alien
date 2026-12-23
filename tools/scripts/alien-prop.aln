@@ -3,14 +3,14 @@
 ;;; Usage: tools/scripts/alien-prop.aln [--seed N] [--trials N] [--suite NAME]... [--prop NAME] [--trial N]
 ;;;          [--max-size N] [--shrink-budget N] [--json] [--list] [--self-test]
 ;;;
-;;; Thin imperative shell over prop: runs the built-in law suites for sjson, json, jsonl, str,
+;;; Thin imperative shell over devtools.prop: runs the built-in law suites for sjson, json, jsonl, str,
 ;;; path, the S-expression reader and printer, sorting, HAMT maps and pvecs. Every evaluation is trapped by
-;;; prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
+;;; devtools.prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
 ;;; suite holds deliberately false laws that show shrinking. Exit status: 0 all pass, 1 a failure, 2 usage error.
 
-(import prop :as p)
-(import prop_json :as pj)
-(import prop_try :as pt)
+(import devtools.prop :as p)
+(import devtools.prop_json :as pj)
+(import devtools.prop_try :as pt)
 (import sjson :as j)
 (import json :as json)
 (import jtools.jsonl :as jsonl)
@@ -22,7 +22,7 @@
 ;; Shared generators and reference models
 ;; ---------------------------------------------------------------------------
 
-;; Weighted choice among generators of different value types (prop/gen-frequency on a gradual list).
+;; Weighted choice among generators of different value types (devtools.prop/gen-frequency on a gradual list).
 (def- choose (cs)
   (p/gen-frequency cs))
 
@@ -733,7 +733,7 @@
       (print (cat (p/prop-count-text (length reps)) " (seed " (str (p/propconfig-seed cfg)) ", " (str (p/propconfig-trials cfg))
                   " trials): " (str (at c 0)) " passed, " (str (at c 1)) " failed, " (str (at c 2)) " gave up")))))
 
-;; One JSON object: tool, seed, trials, max-size and suites merged with the prop_json suite object.
+;; One JSON object: tool, seed, trials, max-size and suites merged with the devtools.prop_json suite object.
 (def- json-text (reps cfg names)
   (j/encode (map-merge (map "tool" "alien-prop" "seed" (p/propconfig-seed cfg) "trials" (p/propconfig-trials cfg)
                             "max-size" (p/propconfig-max-size cfg) "suites" (apply vec names))

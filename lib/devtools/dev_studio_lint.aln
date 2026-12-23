@@ -2,7 +2,7 @@
 ;;; Pure core (--caps none --strict-types): zero I/O, zero !dyn, exact WCAG 2.1 sRGB LUT,
 ;;; effective-clip 2D AVL interval sweep in O(N log N + K), and shared renderer text metrics.
 
-(module dev_studio_lint
+(module devtools.dev_studio_lint
   (export
     StudioBox make-studiobox make-studiobox-basic make-studiobox-hit-pt studiobox-id studiobox-kind studiobox-key studiobox-text
     studiobox-x studiobox-y studiobox-w studiobox-h studiobox-z-order studiobox-interactive

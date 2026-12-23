@@ -8,9 +8,9 @@
 (import sjson :as j)
 (import png :as png)
 (import image :as img)
-(import dev_studio_lint :as lint)
-(import dev_studio_render :as ru)
-(import dev_studio_session :as ds)
+(import devtools.dev_studio_lint :as lint)
+(import devtools.dev_studio_render :as ru)
+(import devtools.dev_studio_session :as ds)
 
 ;; Assert boolean condition with descriptive failure message.
 (def- assert-true ((cond-v bool) (msg str)) -> i64
@@ -1209,6 +1209,7 @@
          (fx>= bm (file-mtime-ns "./build/alien-compiler"))
          (fx>= bm (file-mtime-ns "tools/alien_dev.aln"))
          (fx>= bm (max-dir-mtime "lib"))
+         (fx>= bm (max-dir-mtime "lib/devtools"))
          (fx>= bm (max-dir-mtime "lib/touch"))
          (fx>= bm (max-dir-mtime "lib/game"))
          (fx>= bm (max-dir-mtime "lib/browser"))
