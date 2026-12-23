@@ -15,7 +15,7 @@
        (str (fx+ (xav-list-len (xav-air-negative-tests)) 2)) " neg), "
        (str (xav-list-len (xav-gcd-unit-cases))) " gcd + "
        (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist + " (str (xav-list-len (xcl-unit-cases)))
-       " ct-leaf units & encoder cross-check"))
+       " ct-leaf + " (str (xav-list-len (xwt-cases))) " wasm-fs units & encoder cross-check"))
 
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
@@ -32,12 +32,13 @@
     (print "                       aarch64-linux-android, aarch64-apple-darwin, arm64-apple-darwin, aarch64-apple-ios,")
     (print "                       arm64-apple-ios, aarch64-apple-ios-sim, arm64-apple-ios-sim) or freestanding (x86-64-none,")
     (print "                       x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf, aarch64-none,")
-    (print "                       arm64-none, aarch64-unknown-none, aarch64-none-elf, aarch64-apple-none)")
+    (print "                       arm64-none, aarch64-unknown-none, aarch64-none-elf, aarch64-apple-none, wasm32-none, wasm32-unknown-none)")
     (print "  --minos <ver>       Apple deployment minimum version (<major>[.<minor>[.<patch>]], e.g. 16.0 or 17.0;")
     (print "                      requires an Apple AArch64 --target; aarch64-apple-ios needs --minos >= 17.0 for static CRC32)")
     (print "  --sdk-version <ver> Apple SDK version (<major>[.<minor>[.<patch>]], e.g. 17.0 or 18; requires an Apple AArch64 --target)")
     (print "  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
     (print "  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
+    (xwf-print-help)
     (print "  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
     (print "  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix")
     (print "  --allow-fp-simd     With --strict-unpriv: permit baseline SSE2/NEON FP/SIMD and popcnt in freestanding/Alien-S MIR")
@@ -245,6 +246,8 @@
          (ms (if (get cfg "check-encoder") (cons "--check-encoder" ms) ms))
          (ms (if (get cfg "x64-edge-table") (cons "--x64-edge-table" ms) ms))
          (ms (if (get cfg "elf-mir") (cons "--verify-elf-mir" ms) ms))
+         (ms (if (get cfg "wasm-fs") (cons "--verify-wasm-fs" ms) ms))
+         (ms (if (get cfg "wasm-fs-self-test") (cons "--wasm-fs-self-test" ms) ms))
          (ms (if (not (null (get cfg "ct-leaf"))) (cons "--ct-leaf" ms) ms))
          (ms (if (not (null (get cfg "ct-leaf-hex"))) (cons "--ct-leaf-hex" ms) ms))
          (ms (if ct-p (cons "--ct-check" ms) ms))
@@ -265,6 +268,7 @@
 (def- xav-check-final-args ((cfg xai-cfg-map)) -> (pair bool any)
   (cond
     ((get cfg "help") (cons t cfg))
+    ((not (null (xwf-check-cfg cfg))) (cons nil (xwf-check-cfg cfg)))
     ((and (get cfg "allow-priv-isa") (not (get cfg "strict-unpriv")))
      (cons nil "--allow-priv-isa requires --strict-unpriv"))
     ((and (get cfg "allow-fp-simd") (not (get cfg "strict-unpriv")))
@@ -317,10 +321,16 @@
                ((and (not (null tv)) (get cfg "fs-target"))
                 (cons nil (cat "--arch cannot override freestanding --target " tv)))
                (t (xav-parse-args-loop (cdr rem) (put (put (put cfg "arch" av) "arch-explicit" t) "arch-val" av)))))))
+        ((and (equal a "--target") (pairp rem) (or (equal (car rem) "wasm32-none") (equal (car rem) "wasm32-unknown-none")))
+         (cond
+           ((not (null (get cfg "target-val"))) (cons nil "duplicate --target flag"))
+           ((not (null (get cfg "arch-val"))) (cons nil "--arch cannot be combined with --target wasm32-none"))
+           (t (xav-parse-args-loop (cdr rem) (put (put (put (put cfg "target-val" "wasm32-none") "fs-target" t) "wasm-target" t)
+                                                   "target-arch" "wasm32")))))
         ((equal a "--target")
          (let ((tp (if (pairp rem) (xav-parse-target-triple (car rem)) nil)))
            (if (null tp)
-             (cons nil "invalid --target value (expected x86_64-linux, x86-64-linux, x86-64-linux-android, aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86-64-none, aarch64-none, or aarch64-apple-none)")
+             (cons nil "invalid --target value (expected x86_64-linux, x86-64-linux, x86-64-linux-android, aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86-64-none, aarch64-none, aarch64-apple-none, or wasm32-none)")
              (let ((tv (car rem))
                    (av (get cfg "arch-val")))
                (cond
@@ -415,6 +425,9 @@
          (if (or (null rem) (get cfg "wit")) (cons nil "expected one --wit <wit.sexp>")
            (xav-parse-args-loop (cdr rem) (put cfg "wit" (car rem)))))
         ((equal a "--validator-tests") (xav-parse-args-loop rem (put cfg "validator-tests" t)))
+        ((xwf-flag-p a)
+         (let ((r (xwf-parse-flag a rem cfg)))
+           (if (car r) (xav-parse-args-loop (nth 1 r) (nth 2 r)) (cons nil (nth 2 r)))))
         (t
          (cons nil (cat "unknown argument: " a)))))))
 
@@ -956,6 +969,9 @@
         (cond
           ((get cfg "help")
            (xav-print-help))
+          ((get cfg "wasm-fs") (xwf-run-mode cfg t0))
+          ((get cfg "wasm-fs-self-test")
+           (let ((wr (xwf-self-test))) (xav-finish nil t0 (car wr) (cdr wr))))
           ((and (get cfg "x64-edge-table") (or (get cfg "air-file") (get cfg "elf-mir") (get cfg "file")))
            (xav-err "--x64-edge-table cannot verify a MIR dump or Alien source"))
           ((get cfg "x64-edge-table") (xav-run-x64-edge-table-mode cfg t0))
@@ -1006,7 +1022,10 @@
                        ((get cfg "self-test")
                         (if (not (xav-cli-hardening-ok-p comp td))
                           (xav-finish td t0 nil "xav-cli-hardening-ok-p regression check failed")
-                          (let ((vr (xav-run-validator-tests)))
+                          (let* ((vr0 (xav-run-validator-tests))
+                                 (wr (xwf-self-test))
+                                 (vr (if (and (car vr0) (car wr)) (cons t (cat (cdr vr0) "; " (cdr wr)))
+                                       (cons nil (if (car vr0) (cdr wr) (cdr vr0))))))
                             (if (null (car vr))
                               (xav-finish td t0 nil (cdr vr))
                               (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
