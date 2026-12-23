@@ -998,10 +998,14 @@ jobs:
           make test-mt
 
   lean-verify:
-    name: Linux x86-64 Lean 4.36.0 full verification (parallel make verify)
+    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/10)
     runs-on: ubuntu-24.04
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1062,10 +1066,124 @@ jobs:
             esac
           done
 
-      - name: Extraction-drift gate & full parallel Lean 4.36.0 verification
+      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification
+        shell: bash
         run: |
-          make check-lean-extraction VERIFY_JOBS=4
-          UPDATE_BENCH_DOCS=0 make verify VERIFY_JOBS=4
+          set -euo pipefail
+          SHARD="${{ matrix.shard }}"
+          NUM_SHARDS=10
+          # Query GNU Make's own resolved database under the exact CI variables so multiple rules,
+          # continuations, comments, spacing, order-only prerequisites, and expansions stay exact.
+          MAKE_ERR="$(mktemp)"
+          trap 'rm -f "$MAKE_ERR"' EXIT
+          if ! MAKE_DB="$(UPDATE_BENCH_DOCS=0 make -pn -s verify VERIFY_JOBS=4 2>"$MAKE_ERR")"; then
+            echo "FAIL: make -pn -s verify failed:" >&2
+            cat "$MAKE_ERR" >&2
+            exit 1
+          fi
+          if [ -s "$MAKE_ERR" ]; then
+            cat "$MAKE_ERR" >&2
+          fi
+          # Keep only the final `# Files` section (the top-level parent `make verify` database)
+          # in O(N) linear time so nested sub-make output under `-pn` cannot shadow parent rules.
+          PARENT_FILES="$(awk '
+            /^# Files$/ { n = 0; in_files = 1; next }
+            in_files { lines[++n] = $0 }
+            END { for (i = 1; i <= n; i++) print lines[i] }
+          ' <<< "$MAKE_DB")"
+          # Fail closed if `verify:` uses target-specific variables (`=`, `:=`, `::=`, `+=`, `?=`, `!=`),
+          # double-colon rules (`verify::`), or multiple rule stanzas in `# Files`.
+          UNSUP_LINES="$(awk '(/^verify:.*=/ || /^verify::/) { print }' <<< "$PARENT_FILES")"
+          if [ -n "$UNSUP_LINES" ]; then
+            echo "FAIL: unsupported target-specific variable or double-colon verify:: rule in Makefile:" >&2
+            printf '%s\n' "$UNSUP_LINES" >&2
+            exit 1
+          fi
+          RULE_COUNT="$(awk '/^verify:/ { c++ } END { print c + 0 }' <<< "$PARENT_FILES")"
+          if [ "$RULE_COUNT" -ne 1 ]; then
+            echo "FAIL: expected exactly 1 verify: rule record in GNU Make DB, found $RULE_COUNT" >&2
+            exit 1
+          fi
+          # Extract BOTH normal (`$^`) and order-only (`$|`) prerequisites of `verify` (preserving `all`).
+          RAW_NORM="$(awk '
+            /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+            in_verify && !done && /^# \^ := / { sub(/^# \^ := /, ""); print; done = 1; next }
+            in_verify && /^$/ { in_verify = 0 }
+          ' <<< "$PARENT_FILES")"
+          RAW_OO="$(awk '
+            /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+            in_verify && !done && /^# \| := / { sub(/^# \| := /, ""); print; done = 1; next }
+            in_verify && /^$/ { in_verify = 0 }
+          ' <<< "$PARENT_FILES")"
+          RAW_PREREQS="$RAW_NORM $RAW_OO"
+          read -r -a ALL_TARGETS <<< "$RAW_PREREQS"
+          total="${#ALL_TARGETS[@]}"
+          if [ "$total" -lt 50 ]; then
+            echo "FAIL: parsed unexpectedly few verify prerequisites from GNU Make DB ($total < 50)" >&2
+            exit 1
+          fi
+          targets_sha="$(printf '%s\n' "${ALL_TARGETS[@]}" | sha256sum | awk '{print $1}')"
+          echo "Discovered $total verify prerequisite(s) from GNU Make DB (sha256=$targets_sha, shard $SHARD/$NUM_SHARDS)"
+          SHARD_TARGETS=()
+          for i in "${!ALL_TARGETS[@]}"; do
+            if [ $(( i % NUM_SHARDS )) -eq "$SHARD" ]; then
+              SHARD_TARGETS+=("${ALL_TARGETS[$i]}")
+            fi
+          done
+          if [ "${#SHARD_TARGETS[@]}" -lt 1 ]; then
+            echo "FAIL: shard $SHARD/$NUM_SHARDS received 0 targets" >&2
+            exit 1
+          fi
+          echo "Shard $SHARD/$NUM_SHARDS assigned ${#SHARD_TARGETS[@]} target(s): ${SHARD_TARGETS[*]}"
+          FAILED=()
+          if [ "$SHARD" -eq 0 ]; then
+            echo "::group::[shard 0/$NUM_SHARDS] make check-lean-extraction"
+            if ! make check-lean-extraction VERIFY_JOBS=4; then
+              FAILED+=("check-lean-extraction")
+            fi
+            echo "::endgroup::"
+          fi
+          for tgt in "${SHARD_TARGETS[@]}"; do
+            t0=$SECONDS
+            echo "::group::[shard $SHARD/$NUM_SHARDS] make $tgt"
+            if UPDATE_BENCH_DOCS=0 make "$tgt" VERIFY_JOBS=4; then
+              echo "[DONE] $tgt ($(( SECONDS - t0 ))s)"
+            else
+              echo "[FAIL] $tgt ($(( SECONDS - t0 ))s)" >&2
+              FAILED+=("$tgt")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$SHARD" -eq $(( NUM_SHARDS - 1 )) ]; then
+            # Fail closed if Makefile's `verify:` recipe stops delegating solely to `run-verify-core`.
+            ACTUAL_RECIPE="$(awk '
+              /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+              in_verify && !done && /^#  recipe to execute/ { in_recipe = 1; next }
+              in_recipe && /^\t/ { print; next }
+              in_recipe { in_recipe = 0; in_verify = 0; done = 1 }
+              in_verify && /^$/ { in_verify = 0 }
+            ' <<< "$PARENT_FILES")"
+            EXPECTED_RECIPE="$(printf '\t@$(MAKE) --no-print-directory run-verify-core UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" VERIFY_JOBS="$(VERIFY_JOBS)"')"
+            if [ "$ACTUAL_RECIPE" != "$EXPECTED_RECIPE" ]; then
+              echo "FAIL: Makefile verify: recipe drifted from run-verify-core delegation" >&2
+              printf '%s\n' "$ACTUAL_RECIPE" >&2
+              FAILED+=("verify-recipe-sync")
+            else
+              t0=$SECONDS
+              echo "::group::[shard $SHARD/$NUM_SHARDS] make run-verify-core"
+              if UPDATE_BENCH_DOCS=0 make run-verify-core VERIFY_JOBS=4; then
+                echo "[DONE] run-verify-core ($(( SECONDS - t0 ))s)"
+              else
+                echo "[FAIL] run-verify-core ($(( SECONDS - t0 ))s)" >&2
+                FAILED+=("run-verify-core")
+              fi
+              echo "::endgroup::"
+            fi
+          fi
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "FAIL: shard $SHARD/$NUM_SHARDS had ${#FAILED[@]} failed step(s): ${FAILED[*]}" >&2
+            exit 1
+          fi
 
   ci-summary:
     name: Multi-Target CI Summary & Warm == Cold Provenance Gate
