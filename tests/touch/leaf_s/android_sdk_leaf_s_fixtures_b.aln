@@ -38,9 +38,63 @@
       "    }\n"
       "  }\n"))
 
+  ;; Check every combination of binding capabilities, live gesture handlers and signed handler edges.
+  (def- c11-bind-plan () -> str
+    (cat
+      "  {\n"
+      "    int64_t g[13] = {1};\n"
+      "    int64_t before[13];\n"
+      "    int64_t out[4] = {2,3,4,5};\n"
+      "    memcpy(before, g, sizeof g);\n"
+      "    assert(am_sdk_s_bind_op(NULL, 13, 3, 1, 1, 0, 1) == -1);\n"
+      "    assert(am_sdk_s_bind_op(g, 12, 3, 1, 1, 0, 1) == -1);\n"
+      "    assert(am_sdk_s_bind_op(g, 13, 3, 1, 1, 0, 2) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 0, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 2, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 8, 1, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, -1, 1, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 1, NULL) == -1);\n"
+      "    assert(!memcmp(before, g, sizeof g));\n"
+      "    const int64_t ids[] = {0, 1, INT64_MIN, INT64_MAX};\n"
+      "    for (int f = 0; f < 8; ++f) {\n"
+      "     for (int mask = 0; mask < 8; ++mask) {\n"
+      "      for (int k = -1; k <= 20; ++k) {\n"
+      "       for (int i = 0; i < 4; ++i) {\n"
+      "        int64_t h = ids[i];\n"
+      "        int64_t ep = ids[3-i];\n"
+      "        ref_gs ref;\n"
+      "        ref_gs_reset(&ref);\n"
+      "        for (int j = 0; j < 5; ++j) {\n"
+      "          ref.ts[j] = j+1;\n"
+      "          g[j] = ref.ts[j];\n"
+      "        }\n"
+      "        for (int j = 0; j < 4; ++j) {\n"
+      "          ref.h[j] = mask & (1 << j);\n"
+      "          g[5+j*2] = ref.h[j];\n"
+      "          ref.e[j] = 42;\n"
+      "          g[6+j*2] = ref.e[j];\n"
+      "        }\n"
+      "        int64_t touch = ref_gesture(&ref, 1, k, h, ep, 0, 0, out);\n"
+      "        int want = touch == 1 ? 2 : touch == 0 ? 1 : 0;\n"
+      "        if (k == 2) want = h ? 9 : (f & 4) ? 8 : 7;\n"
+      "        if (k == 4 && (f & 2)) want = 4;\n"
+      "        if (k == 5) want = h ? 6 : 5;\n"
+      "        if (k == 6 && (f & 1)) want = 3;\n"
+      "        assert(am_sdk_s_gesture_op(g, 13, 6, k, h, ep, f, 1, out) == (256 | want));\n"
+      "        assert(!memcmp(g, ref.ts, sizeof ref.ts));\n"
+      "        for (int j = 0; j < 4; ++j) {\n"
+      "          assert(g[5+j*2] == ref.h[j] && g[6+j*2] == ref.e[j] && out[j] == 2+j);\n"
+      "        }\n"
+      "       }\n"
+      "      }\n"
+      "     }\n"
+      "    }\n"
+      "  }\n"))
+
   ;; Compare tagged plans to the old raw writes with independent Java rounding, including invalid IDs and buffers.
   (def c11-style () -> str
     (cat
+      (c11-bind-plan)
       (c11-text-plan)
       "  {\n"
       "    int64_t a[36] = {0}, b[36], oa[2], ob[2];\n"
@@ -75,6 +129,7 @@
       "    try {\n"
       "      new TextMeasureCache();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (\"Incompatible SDK bind plan\".equals(e.getMessage())) return 67;\n"
       "      if (\"Incompatible SDK text plan\".equals(e.getMessage())) return 56;\n"
       "      if (!\"Incompatible SDK style plan\".equals(e.getMessage())) throw e;\n"
       "      return 41;\n"
@@ -135,11 +190,122 @@
       "    b.setPropInt(3, AmProtocol.PROP_INPUT_TYPE, 2);\n"
       "    if (et.getInputType() != 2 || !field.textField.suppressCallback) return 55;\n"
       "    int code = textProbe(b, et);\n"
+      "    if (code == 0) code = bindProbe(b);\n"
       "    b.destroy();\n"
       "    return code;\n"
       "  }\n"
       (jvm-text-plan)
+      (jvm-bind-plan)
+      (jvm-bind-probe)
       (jvm-style-parity)))
+
+  ;; Replay a mixed trace against the independent Java gesture state, checking every word after each bind.
+  (def- jvm-bind-plan () -> str
+    (cat
+      "  private static void bindParity() {\n"
+      "    java.util.Random rand = new java.util.Random(1402);\n"
+      "    RefGesture ref = new RefGesture();\n"
+      "    long[] g = ref.pack();\n"
+      "    for (int i = 0; i < 16384; ++i) {\n"
+      "      int k = i == 0 ? Integer.MIN_VALUE : i == 1 ? Integer.MAX_VALUE : rand.nextInt(22) - 1;\n"
+      "      int f = i & 7;\n"
+      "      long h = rand.nextBoolean() ? 0 : rand.nextLong();\n"
+      "      long ep = rand.nextLong();\n"
+      "      for (int j = 0; j < 5; ++j) {\n"
+      "        ref.ts[j] = rand.nextLong();\n"
+      "        g[j] = ref.ts[j];\n"
+      "      }\n"
+      "      int touch = ref.bind(k, h, ep);\n"
+      "      int want = touch == 0 || touch == 1 ? 1 + touch : 0;\n"
+      "      if (k == AmProtocol.EV_SCROLL && (f & 1) != 0) want = 3;\n"
+      "      if (k == AmProtocol.EV_TEXT_CHANGE && (f & 2) != 0) want = 4;\n"
+      "      if (k == AmProtocol.EV_TOGGLE) want = h == 0 ? 5 : 6;\n"
+      "      if (k == AmProtocol.EV_TAP) want = h != 0 ? 9 : (f & 4) == 0 ? 7 : 8;\n"
+      "      int got = TextMeasureCache.gestureOp(g, 6, k, h, ep, f, 1, null);\n"
+      "      chk(got == (256 | want) && java.util.Arrays.equals(g, ref.pack()), \"bind plan \" + i);\n"
+      "    }\n"
+      "    long[] before = g.clone();\n"
+      "    chk(TextMeasureCache.gestureOp(g, 6, 3, 1, 2, 0, 2, null) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 6, 3, 1, 2, 8, 1, null) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 6, 3, 1, 2, 0, 1, g) == -1\n"
+      "        && TextMeasureCache.gestureOp(new long[12], 6, 3, 1, 2, 0, 1, null) == -1\n"
+      "        && java.util.Arrays.equals(g, before), \"bad bind plans leave state untouched\");\n"
+      "    System.out.println(\"[OK] SDK bind plans: 16384 actions and full gesture state checks\");\n"
+      "  }\n"))
+
+  ;; Drive the real backend, including a tap callback that reuses both the record and the button under the same id.
+  (def- jvm-bind-probe () -> str
+    (cat
+      "  private static int bindProbe(AndroidViewBackend b) {\n"
+      "    AndroidViewTypes.NodeRecord r = recOf(b, 2);\n"
+      "    AndroidViewTypes.AlienScrollView sv = r.scrollView;\n"
+      "    long inc = sv.bindIncarnation;\n"
+      "    try {\n"
+      "      b.bindEvent(2, AmProtocol.EV_SCROLL, Long.MIN_VALUE, Long.MAX_VALUE);\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK bind plan\".equals(e.getMessage()) || sv.bindIncarnation != inc) throw e;\n"
+      "      return 68;\n"
+      "    }\n"
+      "    if (sv.scrollHandlerId != Long.MIN_VALUE || sv.scrollViewEpoch != Long.MAX_VALUE\n"
+      "        || sv.bindIncarnation != inc+1) return 69;\n"
+      "    b.bindEvent(2, AmProtocol.EV_SCROLL, 0, -3);\n"
+      "    if (sv.scrollHandlerId != 0 || sv.scrollViewEpoch != -3 || sv.bindIncarnation != inc+2) return 70;\n"
+      "    long[] tap = new long[3];\n"
+      "    b.setTapListener((id, h, ep) -> {\n"
+      "      tap[0] = id;\n"
+      "      tap[1] = h;\n"
+      "      tap[2] = ep;\n"
+      "    });\n"
+      "    b.bindEvent(2, AmProtocol.EV_TAP, -8, 13);\n"
+      "    if (!r.hasFlag(TextMeasureCache.NF_HAS_BOUND_TAP) || r.view.performClick() || !sv.performClick()\n"
+      "        || tap[0] != 2 || tap[1] != -8 || tap[2] != 13) return 71;\n"
+      "    b.bindEvent(2, AmProtocol.EV_TAP, 0, 14);\n"
+      "    if (sv.isClickable() || sv.performClick() || r.hasFlag(TextMeasureCache.NF_HAS_BOUND_TAP)\n"
+      "        || (r.dirtyFlags & AndroidViewTypes.DIRTY_TAP) != 0) return 72;\n"
+      "    b.createView(4, AmProtocol.VIEW_TOGGLE);\n"
+      "    AndroidViewTypes.NodeRecord t = recOf(b, 4);\n"
+      "    b.bindEvent(4, AmProtocol.EV_TOGGLE, 31, -7);\n"
+      "    if (t.toggle.handlerId != 31 || t.toggle.viewEpoch != -7\n"
+      "        || !t.hasFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE)) return 73;\n"
+      "    int[] notified = new int[1];\n"
+      "    b.setToggleListener((id, h, on, ep) -> notified[0]++);\n"
+      "    b.bindEvent(4, AmProtocol.EV_TOGGLE, 0, 44);\n"
+      "    ((android.widget.Switch) t.view).setChecked(true);\n"
+      "    if (t.toggle.handlerId != 0 || t.toggle.viewEpoch != 44 || notified[0] != 0\n"
+      "        || t.hasFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE)) return 74;\n"
+      "    long calls = SdkLeafJniProbe.calls();\n"
+      "    b.bindEvent(2, AmProtocol.EV_SWIPE, 21, -5);\n"
+      "    if (r.gestureListener == null || r.binds[7] != 21 || r.binds[8] != -5\n"
+      "        || SdkLeafJniProbe.calls() != calls+1) return 75;\n"
+      "    android.view.View.OnTouchListener listener = r.gestureListener;\n"
+      "    r.binds[0] = 15;\n"
+      "    b.bindEvent(2, AmProtocol.EV_DISMISS_MODAL, 0, 42);\n"
+      "    b.bindEvent(2, AmProtocol.EV_TEXT_CHANGE, 42, 53);\n"
+      "    b.bindEvent(2, Integer.MAX_VALUE, 1, 1);\n"
+      "    if (r.binds[12] != 1 || r.gestureListener != listener || r.binds[0] != 15) return 76;\n"
+      "    b.createView(5, AmProtocol.VIEW_BUTTON);\n"
+      "    AndroidViewTypes.NodeRecord button = recOf(b, 5);\n"
+      "    android.view.View v = button.view;\n"
+      "    b.bindEvent(5, AmProtocol.EV_TAP, 0, 0);\n"
+      "    if (v.isClickable() || (button.dirtyFlags & AndroidViewTypes.DIRTY_TAP) == 0) return 77;\n"
+      "    b.destroyView(5);\n"
+      "    b.createView(5, AmProtocol.VIEW_BUTTON);\n"
+      "    if (recOf(b, 5) != button || button.view != v || !v.isClickable() || v.performClick()) return 81;\n"
+      "    b.setTapListener((id, h, ep) -> {\n"
+      "      b.destroyView(id);\n"
+      "      b.createView(id, AmProtocol.VIEW_BUTTON);\n"
+      "    });\n"
+      "    b.bindEvent(5, AmProtocol.EV_TAP, 4, 1);\n"
+      "    if (!v.performClick() || recOf(b, 5) != button || button.view != v || !v.isClickable()\n"
+      "        || button.transformAnimator != null || v.getScaleX() != 1f) return 78;\n"
+      "    b.setTapListener(null);\n"
+      "    b.bindEvent(5, AmProtocol.EV_TAP, 5, 2);\n"
+      "    if (!v.performClick() || button.transformAnimator == null || v.getScaleX() != 0.94f) return 79;\n"
+      "    b.bindEvent(3, AmProtocol.EV_TEXT_CHANGE, 17, 19);\n"
+      "    long[] rev = recOf(b, 3).textField.rev;\n"
+      "    if (rev[3] != 17 || rev[4] != 19) return 80;\n"
+      "    return 0;\n"
+      "  }\n"))
 
   ;; Drive real host setters and compare JNI results with Android payloads, not the shared raw decoder.
   (def- jvm-text-plan () -> str
@@ -199,6 +365,7 @@
     (cat
       "  private static void styleParity() {\n"
       "    textParity();\n"
+      "    bindParity();\n"
       "    long[] a = new long[36], b = new long[36], x = new long[2], y = new long[2];\n"
       "    java.util.Random random = new java.util.Random(2113);\n"
       "    for (int p : new int[]{1,5,6,7,9,18,19,20,21,22,23,24,25,26,27,28,29}) {\n"
@@ -244,7 +411,23 @@
       (vec "host" "rec.hasFgColor = true;" "rec.hasFgColor = false;" "58")
       (vec "host" "propId, value, input, 0" "propId, value, 0, 0" "62")
       (vec "host" "setImeOptions(arg)" "setImeOptions(0)" "63")
-      (vec "host" "st.desiredFocused = on;" "st.desiredFocused = !on;" "65")))
+      (vec "host" "st.desiredFocused = on;" "st.desiredFocused = !on;" "65")
+      (vec "leaf" "(> op 6)) (return -1)" "(> op 5)) (return -1)" "67")
+      (vec "leaf" "(bit-or 256 action)" "(bit-or 0 action)" "68")
+      (vec "leaf" "(bit-or 256 action)" "(bit-or 256 10)" "68")
+      (vec "leaf" "(bit-or 256 action)" "(bit-or 256 4)" "68")
+      (vec "leaf" "(bit-and flags 1) 0)) 3)" "(bit-and flags 2) 0)) 3)" "69")
+      (vec "leaf" "(if (!= handler 0) 6 5)" "(if (!= handler 0) 5 6)" "73")
+      (vec "leaf" "(bit-and flags 4) 0) 8 7" "(bit-and flags 4) 0) 7 7" "77")
+      (vec "host" "sv.scrollViewEpoch = viewEpoch;" "sv.scrollViewEpoch = handlerId;" "69")
+      (vec "host" "target.setOnClickListener(act" "v.setOnClickListener(act" "71")
+      (vec "host" "DIRTY_TAP, act != 7" "DIRTY_TAP, act != 8" "72")
+      (vec "host" "rec.toggle.viewEpoch = viewEpoch;" "rec.toggle.viewEpoch = handlerId;" "73")
+      (vec "host" "act == 2, gestureHost" "act == 1, gestureHost" "75")
+      (vec "host" "ts.handlerId == 0L ||" "" "74")
+      (vec "host" "rec.incarnation != incarnation ||" "" "78")
+      (vec "host" "startFeedbackScale(rec, 0.94f" "startFeedbackScale(rec, 0.95f" "79")
+      (vec "host" "rec.textField.rev, 3, 0, handlerId" "rec.textField.rev, 3, 1, handlerId" "80")))
 
   ;; Build a private SDK object and relink the same instrumented JNI bridge as the real suite.
   (def- style-leaf ((wd str) (src str) (compile (list str)) (link (list str)) (so str)) -> i64 (!io !fs !exec)

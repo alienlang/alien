@@ -75,6 +75,10 @@ final class TextMeasureCache {
         if (scalarOp(6, 9, 30, 0, 131072, 0) != (272L << 32 | 131073L)) {
             throw new UnsatisfiedLinkError("Incompatible SDK text plan");
         }
+        // Bind v1 must return valid (256) plus install-touch (2) for a lone swipe.
+        if (gestureOp(new long[BIND_WORDS], 6, 11, 1, 1, 0, 1, null) != 258) {
+            throw new UnsatisfiedLinkError("Incompatible SDK bind plan");
+        }
     }
 
     @SuppressWarnings("restricted")
@@ -179,7 +183,7 @@ final class TextMeasureCache {
         return stateOp(6, buf, op, idx, a0, a1, 0, 0, null);
     }
 
-    /** am_sdk_s_gesture_op: 0 reset, 1 bind, 2 DOWN, 3 POINTER_DOWN/CANCEL, 4 MOVE/UP (out[0..3]), 5 LP timer. */
+    /** Ops: 0 reset, 1 raw bind, 2 DOWN, 3 POINTER_DOWN/CANCEL, 4 MOVE/UP (out[0..3]), 5 LP timer, 6 bind v1. */
     static int gestureOp(long[] g, int op, long a0, long a1, long a2, long a3, long a4, long[] out) {
         return stateOp(7, g, op, a0, a1, a2, a3, a4, out);
     }
