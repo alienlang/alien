@@ -569,29 +569,30 @@
        (fxand (fxand (fx- ax# 16843009) (fxxor ax# 4294967295)) 2155905152)))
 
   ;; Lookup the first matching raw query parameter value on req (zero map allocation).
-  ;; Inlines 2..4 B key match and 1..7 B clean value scan to avoid qkey-eq-clean-p and bytes-find-byte calls.
+  ;; Inlines 3..4 B key match (1-load u32 match + SWAR clean check for 3 B keys) and 1..7 B clean value scan.
   (def req-query-get ((req WebReq) (key str)) -> (? str)
     (let* ((q (webreq-raw-query req))
            (n (len q))
            (kn (len key)))
       (cond
         ((fx= n 0) nil)
-        ((and (fx> n kn) (fx= (byte q kn) 61)
+        ((and (fx> n kn)
               (cond
                 ((fx= kn 3)
-                 (let ((k01 (bytes-u16-at key 0)) (k2 (byte key 2)))
-                   (and (fx= (bytes-u16-at q 0) k01) (fx= (byte q 2) k2)
-                        (let ((b0 (fxand k01 255)) (b1 (fxshr k01 8)))
-                          (and (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
-                               (not (fx= k2 61)) (not (fx= k2 38)))))))
+                 (let ((kw3 (fxor (bytes-u16-at key 0) (fxshl (byte key 2) 16))))
+                   (and (fx= (bytes-u32-at q 0) (fxor kw3 1023410176))
+                        (let ((x1 (fxxor kw3 1027423549)) (x2 (fxxor kw3 640034342)))
+                          (fx= (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 4294967295))
+                                            (fxand (fx- x2 16843009) (fxxor x2 4294967295)))
+                                      2155905152) 0)))))
                 ((fx= kn 4)
                  (let ((kw (bytes-u32-at key 0)))
-                   (and (fx= (bytes-u32-at q 0) kw)
+                   (and (fx= (byte q 4) 61) (fx= (bytes-u32-at q 0) kw)
                         (let ((x1 (fxxor kw 1027423549)) (x2 (fxxor kw 640034342)))
                           (fx= (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 4294967295))
                                             (fxand (fx- x2 16843009) (fxxor x2 4294967295)))
                                       2155905152) 0)))))
-                (t (qkey-eq-clean-p q key kn))))
+                (t (and (fx= (byte q kn) 61) (qkey-eq-clean-p q key kn)))))
          (let* ((vs (fx+ kn 1))
                 (rem (fx- n vs)))
            (cond
