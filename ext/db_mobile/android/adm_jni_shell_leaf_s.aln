@@ -1,14 +1,17 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13O).
-;;; Byte-op and DB-create dispatch plans and JNI preambles, open prechecks with the AdmOpenOptsV2 layout, sealed-key
-;;; copy planning with the AdmSealKeyConfig layout, and scalar entrypoint prechecks and result maps for
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13V).
+;;; The byte-op, open, and scalar prechecks that pick each pinned entrypoint's call plan, the AdmOpenOptsV2 layout,
+;;; sealed-key copy planning with the AdmSealKeyConfig layout, and the scalar result maps for
 ;;; `ext/db_mobile/android/adm_jni.c`.
+;;; A call plan is the step word that adm_jni.c's call_begin and call_end run: 1=required request bytes, 2=name (peer id
+;;; or DB name), 16=wipe the request, 64=wipe the (decrypted plaintext) response buffer, 128=shell pin with a private
+;;; response buffer (else a DB pin with the slot's), 256=copy, then wipe, the seal keys, 512=4 MiB response buffer,
+;;; 1024=optional open search defs. Bits 4, 8, and 32 are byte-op prechecks and never steps.
 ;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
 
 ;; Byte-op flag table indexed by kind 0..9 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
-;; sync-step, create, sealed-create); bits: 1=request bytes, 2=name (peer id or DB name), 4=int[3] meta out, 8=int[1]
-;; status precheck, 16=wipe request, 32=step args, 64=wipe the (decrypted plaintext) response buffer, 128=shell pin
-;; with a private response buffer and a non-negative heap budget.
-(const-table AdmJniBytesFlags (array u8 10) (1 1 0 1 25 73 6 39 131 139))
+;; sync-step, create, sealed-create): the call plan (every byte op takes a response buffer) plus 4=int[3] meta out,
+;; 8=int[1] status precheck, and 32=step args; a shell pin also requires a non-negative heap budget.
+(const-table AdmJniBytesFlags (array u16 10) (513 513 512 513 537 585 518 551 643 907))
 
 ;; Byte-op dispatch plan for kind 0..9: io[0]=flags, io[1]=allocation-failure rc (-14 unknown outcome for
 ;; write/sync-durable, else -11), io[2]=oversize-response rc (-11 for sealed sync ops 4..7, else -2); -1 on bad kind.
@@ -43,10 +46,11 @@
   (size u32) (abi u32) (rw u32) (mmap u32) (defs u64) (defs_len u64) (verify u32) (fmt u32))
 
 ;; Open JNI precheck and option plan for mode 1=plain, 2=opts, 3=sealed and out_flags length `out_len` (0 for NULL):
-;; io[0] = status write width (3, or for a short non-plain array 1 when sealed and 0 otherwise). Returns 0 with `u`
-;; filled as an AdmOpenOptsV2 without search defs (the shell attaches them once copied) and any nonzero `req_w` as 1;
-;; or -1 with `u` untouched on a NULL io, NULL or short `u`, bad mode, short non-plain out_flags, or an mmap, verify,
-;; or fmt outside 0..2.
+;; io[0] = status write width (3, or for a short non-plain array 1 when sealed and 0 otherwise). Returns 0 with
+;; io[1] = call plan (name, search defs, shell pin, and the seal keys when sealed) and `u` filled as an AdmOpenOptsV2
+;; without search defs (the shell attaches them once copied) and any nonzero `req_w` as 1; or -1 with io[1] and `u`
+;; untouched on a NULL io, NULL or short `u`, bad mode, short non-plain out_flags, or an mmap, verify, or fmt outside
+;; 0..2.
 (def adm_jni_s_open_pre ((u (slice u8 mut)) (mode i64) (out_len i64) (req_w i64) (mmap i64) (verify i64) (fmt i64)
                          (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
@@ -58,6 +62,7 @@
       (return -1)))
   (ptr-put-i64! io 0 3)
   (if (or (u> mmap 2) (u> verify 2) (u> fmt 2)) (return -1))
+  (ptr-put-i64! io 1 (if (= mode 3) 1410 1154))
   (field-put! AdmJniOpenOpts size u 0 40)
   (field-put! AdmJniOpenOpts abi u 0 2)
   (field-put! AdmJniOpenOpts rw u 0 (if (!= req_w 0) 1 0))
@@ -92,30 +97,28 @@
       (return (if (!= sy_ok 0) 7 3)))))
 
 ;; Scalar entrypoint flags indexed by kind 0..10 (destroy-db, profile, dur-class, free-space, set-mmap, mmap, flush,
-;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=DB pin (else shell), 2=NULL env fails, 4=pending exception
-;; fails, 8=int[1] out, 16=long[1] out (bits 3..4 = out width), 32=out required, 64=write failure maps to -16
-;; (IO), 128=write failure maps to -1.
-(const-table AdmJniCallFlags (array u8 11) (6 0 46 118 4 4 83 1 183 5 5))
+;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=arg must be 1..2, 2=NULL env fails, 4=pending exception fails,
+;; 8=int[1] out, 16=long[1] out (bits 3..4 = out width), 32=out required, 64=write failure maps to -16 (IO), 128=write
+;; failure maps to -1, and bits 8..15 = call plan (128=shell pin, else a DB pin; 2=DB name).
+(const-table AdmJniCallFlags (array u16 11) (33286 32768 32814 32886 32772 32772 82 0 182 4 5))
 
 ;; Scalar entrypoint precheck for kind 0..10 given `has_env`, `live` (no JNI exception pending once the out array
 ;; length is read) and out length `out_len` (0 for NULL): io[0] = out write width (0 none, 1 int, 2 long),
-;; io[1] = 1 for a DB pin (0 shell), and io[2] = 1 when the kind copies a DB name (destroy-db); returns 0, or -1 on
-;; a NULL io, bad kind, NULL env, pending exception, missing or short required out array, or a seg-fmt format
-;; outside 1..2.
+;; io[1] = call plan (128 for a shell pin, 0 for a DB pin, plus 2 for destroy-db's DB name; 0 on a bad kind); returns
+;; 0, or -1 on a NULL io, bad kind, NULL env, pending exception, missing or short required out array, or a seg-fmt
+;; format outside 1..2.
 (def adm_jni_s_call_pre ((kind i64) (has_env i64) (live i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)
   (ptr-put-i64! io 1 0)
-  (ptr-put-i64! io 2 0)
   (if (or (< kind 0) (> kind 10)) (return -1))
   (let ((fl i64 (table-ref AdmJniCallFlags kind))
         (has_out i64 (if (and (!= live 0) (>= out_len 1)) 1 0)))
-    (ptr-put-i64! io 1 (bit-and fl 1))
-    (ptr-put-i64! io 2 (if (= kind 0) 1 0))
+    (ptr-put-i64! io 1 (shr fl 8))
     (if (and (!= (bit-and fl 2) 0) (= has_env 0)) (return -1))
     (if (and (!= (bit-and fl 4) 0) (!= has_env 0) (= live 0)) (return -1))
     (if (and (!= (bit-and fl 32) 0) (= has_out 0)) (return -1))
-    (if (and (= kind 10) (or (< arg 1) (> arg 2))) (return -1))
+    (if (and (!= (bit-and fl 1) 0) (or (< arg 1) (> arg 2))) (return -1))
     (if (!= has_out 0) (ptr-put-i64! io 0 (bit-and (shr fl 3) 3)))
     (return 0)))
 
