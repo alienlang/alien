@@ -11,7 +11,8 @@
  * session files (rt.sock, b_<n>.bin), and dot-files are refused; open/walk errors collapse
  * to one message to prevent existence/permission oracles.
  * Lexical normalization, policy classification, temp naming, and session-file tracking live
- * in freestanding Typed Alien-S (ext/ml/kernels/rt_path_wire_leaves.aln). */
+ * in freestanding Typed Alien-S (ext/ml/kernels/rt_path_wire_leaves.aln &
+ * ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln). */
 
 #include "rt_common.h"
 
@@ -69,9 +70,15 @@ _Static_assert(NAME_MAX == 255, "NAME_MAX must match 256-byte leaf slot");
 _Static_assert(sizeof(RtPgPrecheck) == 32 && offsetof(RtPgPrecheck, flags) == 24, "RtPgPrecheck layout");
 _Static_assert(sizeof(RtPgRootHdr) == 40 && offsetof(RtPgRootWork, best_root) == 40 &&
                offsetof(RtPgRootWork, scratch) == 4136 && sizeof(RtPgRootWork) == 8232, "RtPgRootWork layout");
-_Static_assert(sizeof(RtPgSessHdr) == 104 && offsetof(RtPgSessHdr, off_leaves) == 88 &&
-               sizeof(RtPgOwnerRec) == 24 && offsetof(RtPgOwnerRec, count) == 16 &&
-               sizeof(RtPgLeafNode) == 288 && offsetof(RtPgLeafNode, leaf) == 32, "RtPgSess slab layout");
+_Static_assert(sizeof(RtPgSessHdr) == 104 && offsetof(RtPgSessHdr, own_cap) == 0 &&
+                   offsetof(RtPgSessHdr, leaf_cap) == 8 && offsetof(RtPgSessHdr, n_owners) == 32 &&
+                   offsetof(RtPgSessHdr, nsess) == 40 && offsetof(RtPgSessHdr, free_leaf) == 48 &&
+                   offsetof(RtPgSessHdr, hi_leaf) == 56 && offsetof(RtPgSessHdr, off_owners) == 72 &&
+                   offsetof(RtPgSessHdr, off_leaves) == 88 && sizeof(RtPgOwnerRec) == 24 &&
+                   offsetof(RtPgOwnerRec, leaf_head) == 8 && offsetof(RtPgOwnerRec, count) == 16 &&
+                   sizeof(RtPgLeafNode) == 288 && offsetof(RtPgLeafNode, committed) == 12 &&
+                   offsetof(RtPgLeafNode, own_next) == 20 && offsetof(RtPgLeafNode, leaf) == 32,
+               "RtPgSess slab layout");
 
 #ifdef ALIEN_ML_HAVE_W2C_LEAVES
 extern int64_t pg_as_normalize(const uint8_t *in, int64_t in_len, uint8_t *out, int64_t out_len);
@@ -92,6 +99,17 @@ extern int64_t pg_as_sess_remove_owner(uint8_t *slab, int64_t slen, int64_t owne
 #error "ext/ml/rt_path_guard.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_path_wire_leaves.o"
 #endif
 
+#ifndef ALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES
+#error "ext/ml/rt_path_guard.h requires -DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES + rt_w10b_path_cluster_leaves_a.o"
+#endif
+extern int64_t w10b_pg_slab_plan(int64_t has_slab, int64_t op_mode, int64_t code, const uint8_t *hdr, int64_t hlen,
+                                 uint8_t *out, int64_t olen);
+extern int64_t w10b_pg_collect_committed(const uint8_t *slab, int64_t slen, int64_t owner_slot, uint8_t *out_offs,
+                                         int64_t olen);
+extern int64_t w10b_pg_unsafe_dir(const uint8_t *path, int64_t plen, int64_t slash_pos, uint8_t *out_dir, int64_t olen);
+extern int64_t w10b_pg_stat_step(const uint8_t *st_in, int64_t len);
+extern int64_t w10b_pg_commit_verdict(int64_t flags);
+
 static pthread_mutex_t g_rt_pg_sess_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_rt_pg_slab = NULL;
 static int64_t g_rt_pg_slab_bytes = 0;
@@ -111,46 +129,36 @@ static bool rt_pg_sess_resize_locked(int64_t new_ocap, int64_t new_lcap) {
     return true;
 }
 
-static void rt_pg_sync_slab_locked(void) {
-    if (!g_rt_pg_slab) { g_rt_pg_nsess = 0u; return; }
-    const RtPgSessHdr *h = (const RtPgSessHdr *)g_rt_pg_slab;
-    g_rt_pg_nsess = h->nsess > 0 ? (size_t)h->nsess : 0u;
-    if (h->n_owners <= 0) {
-        free(g_rt_pg_slab); g_rt_pg_slab = NULL; g_rt_pg_slab_bytes = 0; g_rt_pg_nsess = 0u;
-        return;
+static bool rt_pg_slab_step_locked(int64_t mode, int64_t code) {
+    int64_t pl[3] = {0, 0, 0};
+    uint8_t z = 0;
+    int64_t rc = w10b_pg_slab_plan(g_rt_pg_slab ? 1 : 0, mode, code, g_rt_pg_slab ? g_rt_pg_slab : &z,
+                                   g_rt_pg_slab ? g_rt_pg_slab_bytes : 0, (uint8_t *)pl, (int64_t)sizeof(pl));
+    if (mode == 0) {
+        g_rt_pg_nsess = rc > 0 ? (size_t)rc : 0u;
+        if (pl[0] == 1) { free(g_rt_pg_slab); g_rt_pg_slab = NULL; g_rt_pg_slab_bytes = 0; g_rt_pg_nsess = 0u; }
+        else if (pl[0] == 2) (void)rt_pg_sess_resize_locked(pl[1], pl[2]);
+        return true;
     }
-    int64_t target_ocap = h->own_cap, target_lcap = h->leaf_cap;
-    if (h->own_cap > 4 && h->n_owners * 4 <= h->own_cap) target_ocap = h->own_cap / 2;
-    if (h->leaf_cap > 16 && h->nsess * 4 <= h->leaf_cap) target_lcap = h->leaf_cap / 2;
-    if (target_ocap != h->own_cap || target_lcap != h->leaf_cap)
-        (void)rt_pg_sess_resize_locked(target_ocap, target_lcap);
-}
-
-static bool rt_pg_sess_grow_locked(int64_t code) {
-    if (!g_rt_pg_slab) return rt_pg_sess_resize_locked(4, 16);
-    const RtPgSessHdr *h = (const RtPgSessHdr *)g_rt_pg_slab;
-    int64_t noc = (code == -2 || (code == 0 && h->n_owners >= h->own_cap)) ? h->own_cap * 2 : h->own_cap;
-    int64_t nlc = (code == -3 || (code == 0 && h->free_leaf == 0 && h->hi_leaf >= h->leaf_cap)) ? h->leaf_cap * 2 : h->leaf_cap;
-    if (noc == h->own_cap && nlc == h->leaf_cap) return true;
-    return rt_pg_sess_resize_locked(noc, nlc);
+    return rc >= 0 && (pl[0] != 2 || rt_pg_sess_resize_locked(pl[1], pl[2]));
 }
 
 static int64_t rt_pg_sess_call_locked(const RtState *owner, const char *leaf, int64_t op) {
-    if (!g_rt_pg_slab) return (op == 3 || op == 6 || op == 0 || op == 7) ? 0 : -2;
-    size_t ll = leaf ? strlen(leaf) : 0u;
     uint8_t z = 0;
+    if (!g_rt_pg_slab) return w10b_pg_slab_plan(0, 2, op, &z, 0, &z, 0);
+    size_t ll = leaf ? strlen(leaf) : 0u;
     return pg_as_sess_op(g_rt_pg_slab, g_rt_pg_slab_bytes, ll ? (const uint8_t *)leaf : &z,
                          (int64_t)ll, (int64_t)(uintptr_t)owner, op);
 }
 
 static bool rt_pg_sess_mut_locked(const RtState *owner, const char *leaf, int64_t op) {
-    if (!g_rt_pg_slab && !rt_pg_sess_grow_locked(-2)) return false;
+    if (!g_rt_pg_slab && !rt_pg_slab_step_locked(1, -2)) return false;
     int64_t r = rt_pg_sess_call_locked(owner, leaf, op);
     for (int tries = 0; (r == -2 || r == -3) && tries < 2; ++tries) {
-        if (!rt_pg_sess_grow_locked(r)) return false;
+        if (!rt_pg_slab_step_locked(1, r)) return false;
         r = rt_pg_sess_call_locked(owner, leaf, op);
     }
-    rt_pg_sync_slab_locked();
+    (void)rt_pg_slab_step_locked(0, 0);
     return r == 0;
 }
 
@@ -168,7 +176,7 @@ RT_PG_UNUSED static bool rt_pg_register_session_locked(const RtState *owner, con
 }
 RT_PG_UNUSED static void rt_pg_release_session_reservation(const RtState *owner, const char *leaf) {
     pthread_mutex_lock(&g_rt_pg_sess_mu);
-    if (g_rt_pg_slab) { (void)rt_pg_sess_call_locked(owner, leaf, 3); rt_pg_sync_slab_locked(); }
+    if (g_rt_pg_slab) { (void)rt_pg_sess_call_locked(owner, leaf, 3); (void)rt_pg_slab_step_locked(0, 0); }
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
 }
 RT_PG_UNUSED static bool rt_pg_commit_session_reservation(const RtState *owner, const char *leaf, bool had_reservation) {
@@ -191,21 +199,17 @@ RT_PG_UNUSED static void rt_pg_cleanup_session(RtState *st) {
         int64_t oid = (int64_t)(uintptr_t)st;
         int64_t sl = pg_as_sess_find_owner(g_rt_pg_slab, g_rt_pg_slab_bytes, oid);
         if (sl >= 0) {
-            const RtPgSessHdr *h = (const RtPgSessHdr *)g_rt_pg_slab;
-            const RtPgOwnerRec *or_p = (const RtPgOwnerRec *)(g_rt_pg_slab + h->off_owners + sl * (int64_t)sizeof(RtPgOwnerRec));
-            const RtPgLeafNode *lfs = (const RtPgLeafNode *)(g_rt_pg_slab + h->off_leaves);
-            for (int64_t cur = or_p->leaf_head, steps = 0; cur > 0 && cur <= h->leaf_cap && steps < h->leaf_cap;
-                 cur = lfs[cur - 1].own_next, ++steps) {
-                const RtPgLeafNode *ln = &lfs[cur - 1];
+            int64_t offs[128];
+            int64_t n = w10b_pg_collect_committed(g_rt_pg_slab, g_rt_pg_slab_bytes, sl, (uint8_t *)offs,
+                                                  (int64_t)sizeof(offs));
+            for (int64_t i = 0; i < n; ++i) {
+                const char *leaf = (const char *)(g_rt_pg_slab + offs[i]);
                 struct stat sb;
-                if (ln->committed && st->dir_fd >= 0 &&
-                    fstatat(st->dir_fd, ln->leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
-                    S_ISREG(sb.st_mode)) {
-                    (void)unlinkat(st->dir_fd, ln->leaf, 0);
-                }
+                if (st->dir_fd >= 0 && fstatat(st->dir_fd, leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(sb.st_mode))
+                    (void)unlinkat(st->dir_fd, leaf, 0);
             }
             (void)pg_as_sess_remove_owner(g_rt_pg_slab, g_rt_pg_slab_bytes, oid);
-            rt_pg_sync_slab_locked();
+            (void)rt_pg_slab_step_locked(0, 0);
         }
     }
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
@@ -218,8 +222,16 @@ RT_PG_UNUSED static void rt_pg_fork_drop_all(void) {
 }
 
 static bool rt_pg_unsafe(void) { const char *v = getenv("ALIEN_ML_ALLOW_UNSAFE_PATHS"); return v && strcmp(v, "1") == 0; }
-static bool rt_pg_same_file(const struct stat *a, const struct stat *b) { return a->st_dev == b->st_dev && a->st_ino == b->st_ino; }
 RT_PG_UNUSED static void rt_pg_release(RtPathRef *ref) { if (ref->dirfd >= 0) close(ref->dirfd); ref->dirfd = -1; }
+
+static int64_t rt_pg_eval_stat(int fd, bool hs, const struct stat *ssb, bool hc, const struct stat *csb, bool wr) {
+    struct stat cur;
+    bool ok = fstat(fd, &cur) == 0;
+    int64_t si[7] = {ok ? (int64_t)cur.st_dev : 0, ok ? (int64_t)cur.st_ino : 0, hs ? (int64_t)ssb->st_dev : 0,
+                     hs ? (int64_t)ssb->st_ino : 0, hc ? (int64_t)csb->st_dev : 0, hc ? (int64_t)csb->st_ino : 0,
+                     (hs ? 1 : 0) | (hc ? 2 : 0) | (wr ? 4 : 0) | (ok ? 8 : 0)};
+    return w10b_pg_stat_step((const uint8_t *)si, (int64_t)sizeof(si));
+}
 
 RT_PG_UNUSED static bool rt_pg_resolve_n(const RtState *st, const char *path, size_t plen, bool for_write,
                                          RtPathRef *ref, const char **code, const char **msg) {
@@ -233,9 +245,8 @@ RT_PG_UNUSED static bool rt_pg_resolve_n(const RtState *st, const char *path, si
     size_t leaf_len = (size_t)pre.leaf_len;
     if (ref->unsafe) {
         char dir[PATH_MAX];
-        if (pre.slash_pos < 0) strcpy(dir, ".");
-        else if (pre.slash_pos == 0) strcpy(dir, "/");
-        else { memcpy(dir, path, (size_t)pre.slash_pos); dir[pre.slash_pos] = '\0'; }
+        if (w10b_pg_unsafe_dir((const uint8_t *)path, (int64_t)plen, pre.slash_pos, (uint8_t *)dir,
+                               (int64_t)sizeof(dir)) <= 0) return false;
         int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) { *code = "ERR_IO"; *msg = RT_PG_MSG_WALK; return false; }
         ref->dirfd = fd; memcpy(ref->leaf, leaf, leaf_len); ref->leaf[leaf_len] = '\0';
@@ -252,20 +263,13 @@ RT_PG_UNUSED static bool rt_pg_resolve_n(const RtState *st, const char *path, si
         int64_t nlen = pg_as_normalize((const uint8_t *)path, (int64_t)plen, (uint8_t *)norm, sizeof(norm));
         if (nlen <= 1) return false;
         RtPgRootWork rw; memset(&rw.hdr, 0, sizeof(rw.hdr));
-        int64_t ncand = 0;
-        if (st->session_dir[0]) {
-            rw.hdr.aux = 1;
-            (void)pg_as_try_root((const uint8_t *)norm, nlen, (const uint8_t *)st->session_dir,
-                                 (int64_t)strlen(st->session_dir), (uint8_t *)&rw, (int64_t)sizeof(rw));
-            ncand++;
-        }
-        rw.hdr.aux = 1;
-        (void)pg_as_try_root((const uint8_t *)norm, nlen, (const uint8_t *)"/tmp", 4, (uint8_t *)&rw, (int64_t)sizeof(rw));
-        ncand++;
         const char *td = getenv("TMPDIR");
-        if (td && td[0] == '/') {
+        const char *cands[3] = {st->session_dir[0] ? st->session_dir : NULL, "/tmp", (td && td[0] == '/') ? td : NULL};
+        int64_t ncand = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (!cands[i]) continue;
             rw.hdr.aux = 1;
-            (void)pg_as_try_root((const uint8_t *)norm, nlen, (const uint8_t *)td, (int64_t)strlen(td),
+            (void)pg_as_try_root((const uint8_t *)norm, nlen, (const uint8_t *)cands[i], (int64_t)strlen(cands[i]),
                                  (uint8_t *)&rw, (int64_t)sizeof(rw));
             ncand++;
         }
@@ -280,30 +284,27 @@ RT_PG_UNUSED static bool rt_pg_resolve_n(const RtState *st, const char *path, si
         if (fd < 0) { *code = "ERR_IO"; *msg = RT_PG_MSG_WALK; return false; }
         rest = norm + rw.hdr.best_score; rest_len = (size_t)(nlen - rw.hdr.best_score);
     }
-    struct stat sess_sb, cache_sb, cur_sb;
-    bool have_sess = st->dir_fd >= 0 && fstat(st->dir_fd, &sess_sb) == 0;
-    bool have_cache = st->cache_dir[0] && stat(st->cache_dir, &cache_sb) == 0 && S_ISDIR(cache_sb.st_mode);
-    bool denied = for_write && have_cache && fstat(fd, &cur_sb) == 0 && rt_pg_same_file(&cur_sb, &cache_sb);
+    struct stat sess_sb, cache_sb;
+    bool hs = st->dir_fd >= 0 && fstat(st->dir_fd, &sess_sb) == 0;
+    bool hc = st->cache_dir[0] && stat(st->cache_dir, &cache_sb) == 0 && S_ISDIR(cache_sb.st_mode);
+    bool denied = (rt_pg_eval_stat(fd, hs, &sess_sb, hc, &cache_sb, for_write) & 8) != 0;
     int64_t pos = 0, nx;
     char comp[NAME_MAX + 1];
     uint8_t z = 0;
-    while ((nx = pg_as_next_comp(rest_len ? (const uint8_t *)rest : &z, (int64_t)rest_len,
-                                 (uint8_t *)comp, (int64_t)sizeof(comp), pos, NAME_MAX)) > 0) {
+    while ((nx = pg_as_next_comp(rest_len ? (const uint8_t *)rest : &z, (int64_t)rest_len, (uint8_t *)comp,
+                                 (int64_t)sizeof(comp), pos, NAME_MAX)) > 0) {
         int nfd = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         close(fd);
         if (nfd < 0) { *code = "ERR_IO"; *msg = RT_PG_MSG_WALK; return false; }
         fd = nfd;
-        if (fstat(fd, &cur_sb) == 0) {
-            int64_t fl = ((have_sess && rt_pg_same_file(&cur_sb, &sess_sb)) ? 1 : 0) |
-                         ((have_cache && rt_pg_same_file(&cur_sb, &cache_sb)) ? 2 : 0) | (for_write ? 4 : 0);
-            int64_t ver = pg_as_check_comp((const uint8_t *)comp, (int64_t)strlen(comp), (int64_t)(unsigned)getuid(), fl);
-            if (ver == 1) { close(fd); *code = "ERR_INVALID_ARG"; *msg = RT_PG_MSG_DENY; return false; }
-            if (ver == 2) denied = true;
-        }
+        int64_t fl = rt_pg_eval_stat(fd, hs, &sess_sb, hc, &cache_sb, for_write);
+        int64_t ver = pg_as_check_comp((const uint8_t *)comp, (int64_t)strlen(comp), (int64_t)(unsigned)getuid(), fl & 7);
+        if (ver == 1) { close(fd); *code = "ERR_INVALID_ARG"; *msg = RT_PG_MSG_DENY; return false; }
+        if (ver == 2) denied = true;
         pos = nx;
     }
     if (nx < 0) { close(fd); return false; }
-    bool in_sess = have_sess && fstat(fd, &cur_sb) == 0 && rt_pg_same_file(&cur_sb, &sess_sb);
+    bool in_sess = (rt_pg_eval_stat(fd, hs, &sess_sb, hc, &cache_sb, for_write) & 1) != 0;
     ref->in_session = in_sess;
     if (for_write && (denied || pg_as_reserved_leaf((const uint8_t *)leaf, (int64_t)leaf_len, in_sess ? 1 : 0) != 0)) {
         close(fd); *code = "ERR_INVALID_ARG"; *msg = RT_PG_MSG_DENY; return false;
@@ -322,42 +323,48 @@ RT_PG_UNUSED static int rt_pg_open_read(const RtPathRef *ref) {
 }
 
 RT_PG_UNUSED static int rt_pg_create_tmp(const RtPathRef *ref, unsigned long long tag, char *tmp, size_t tmpsz) {
-    if (pg_as_fmt_tmp_name((const uint8_t *)ref->leaf, (int64_t)strlen(ref->leaf),
-                           (uint8_t *)tmp, (int64_t)tmpsz, (int64_t)(long)getpid(), (int64_t)tag) <= 0) return -1;
+    if (pg_as_fmt_tmp_name((const uint8_t *)ref->leaf, (int64_t)strlen(ref->leaf), (uint8_t *)tmp, (int64_t)tmpsz,
+                           (int64_t)(long)getpid(), (int64_t)tag) <= 0)
+        return -1;
     return openat(ref->dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 }
 
 RT_PG_UNUSED static bool rt_pg_commit_tmp(const RtPathRef *ref, const char *tmp, const char **msg) {
+    static const char *const errs[5] = {
+        NULL,
+        RT_PG_MSG_REPLACE,
+        RT_PG_MSG_WALK,
+        "too many files in the session directory (64); use a path under an allowed root",
+        "out of memory tracking session directory files",
+    };
     pthread_mutex_lock(&g_rt_pg_sess_mu);
+    int64_t fl = (ref->unsafe ? 1 : 0);
     if (ref->in_session) {
         if (rt_pg_owner_quota_full_locked(ref->owner, ref->leaf)) {
-            pthread_mutex_unlock(&g_rt_pg_sess_mu); unlinkat(ref->dirfd, tmp, 0);
-            *msg = "too many files in the session directory (64); use a path under an allowed root"; return false;
-        }
-        bool need_grow = !g_rt_pg_slab || rt_pg_sess_call_locked(ref->owner, ref->leaf, 1) != 0;
-        if (need_grow && !rt_pg_sess_grow_locked(0)) {
-            pthread_mutex_unlock(&g_rt_pg_sess_mu); unlinkat(ref->dirfd, tmp, 0);
-            *msg = "out of memory tracking session directory files"; return false;
+            fl |= 64;
+        } else if ((!g_rt_pg_slab || rt_pg_sess_call_locked(ref->owner, ref->leaf, 1) != 0) &&
+                   !rt_pg_slab_step_locked(1, 0)) {
+            fl |= 128;
         }
     }
-    if (!ref->unsafe) {
-        struct stat sb;
-        if (fstatat(ref->dirfd, ref->leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (!S_ISREG(sb.st_mode) || sb.st_uid != geteuid()) {
-                rt_pg_sync_slab_locked(); pthread_mutex_unlock(&g_rt_pg_sess_mu);
-                unlinkat(ref->dirfd, tmp, 0); *msg = RT_PG_MSG_REPLACE; return false;
-            }
-        } else if (errno != ENOENT) {
-            rt_pg_sync_slab_locked(); pthread_mutex_unlock(&g_rt_pg_sess_mu);
-            unlinkat(ref->dirfd, tmp, 0); *msg = RT_PG_MSG_WALK; return false;
+    struct stat sb;
+    if ((fl & 192) == 0) {
+        if (!ref->unsafe) {
+            int fsrc = fstatat(ref->dirfd, ref->leaf, &sb, AT_SYMLINK_NOFOLLOW);
+            if (fsrc == 0) fl |= 2 | (S_ISREG(sb.st_mode) ? 4 : 0) | (sb.st_uid == geteuid() ? 8 : 0);
+            else if (errno == ENOENT) fl |= 16;
         }
+        if (w10b_pg_commit_verdict(fl | 32) == 0 && renameat(ref->dirfd, tmp, ref->dirfd, ref->leaf) == 0) fl |= 32;
     }
-    if (renameat(ref->dirfd, tmp, ref->dirfd, ref->leaf) != 0) {
-        rt_pg_sync_slab_locked(); pthread_mutex_unlock(&g_rt_pg_sess_mu);
-        unlinkat(ref->dirfd, tmp, 0); *msg = RT_PG_MSG_REPLACE; return false;
-    }
-    if (ref->in_session) { (void)rt_pg_sess_call_locked(ref->owner, ref->leaf, 4); rt_pg_sync_slab_locked(); }
+    int64_t v = w10b_pg_commit_verdict(fl);
+    if (v == 0 && ref->in_session) (void)rt_pg_sess_call_locked(ref->owner, ref->leaf, 4);
+    if ((fl & 192) == 0) (void)rt_pg_slab_step_locked(0, 0);
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
+    if (v != 0) {
+        unlinkat(ref->dirfd, tmp, 0);
+        *msg = errs[v];
+        return false;
+    }
     return true;
 }
 
