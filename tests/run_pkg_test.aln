@@ -3254,6 +3254,7 @@
     (run-opt-fallback-dual repo-dir alien "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
     (run-opt-fallback-dual repo-dir alien "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
     (run-opt-fallback-dual repo-dir alien "dw.column (5 @opt-hot)" "lib/dw/column.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.aql_exec_agg (17 @opt-hot)" "lib/dw/aql_exec_agg.aln")
     (run-modes repo-dir alien "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
