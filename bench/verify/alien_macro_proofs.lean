@@ -467,6 +467,11 @@ def evalMacroExpr :
       | (.ok vv, w1) =>
         (.ok vv, { w1 with mutGlobals := fun k => if k == name then some vv else w1.mutGlobals k })
 
+/-- Two runs that agree on their output and leave their worlds untouched split as `(o, w1)` / `(o, w2)`. -/
+private theorem evalPair_split {A B : Type} {p q : Prod A B} {w1 w2 : B} (h : p.1 = q.1 /\ p.2 = w1 /\ q.2 = w2) :
+    exists o, p = (o, w1) /\ q = (o, w2) :=
+  .intro p.1 (And.intro (Prod.ext rfl h.2.1) (Prod.ext h.1.symm h.2.2))
+
 /-- Core Effect-Isolation & Determinism Theorem:
     For ANY pure macro expression `e` and pure helper bundle `helpers` (verified under
     `CapSet.none` and `pureMode = true`), evaluation in ANY two external world states `w1, w2`:
@@ -482,179 +487,55 @@ theorem evalMacroExpr_pure_isolated_and_deterministic
     (evalMacroExpr fuel helpers env mid w1 e).2 = w1 ∧
     (evalMacroExpr fuel helpers env mid w2 e).2 = w2 := by
   induction fuel generalizing env e with
-  | zero =>
-    simp [evalMacroExpr]
+  | zero => simp [evalMacroExpr]
   | succ fuel ih =>
     cases e with
-    | lit v => simp [evalMacroExpr]
-    | var name =>
-      simp only [evalMacroExpr]
-      cases env name <;> simp
-    | gensymE pfx => simp [evalMacroExpr]
-    | consE a b =>
+    | lit v | gensymE v => simp [evalMacroExpr]
+    | var name => simp only [evalMacroExpr]; cases env name <;> simp
+    | carE a | cdrE a | isPairE a | isSymE a =>
+      have hs := evalPair_split (ih env a hpure)
+      cases hs; rename_i o hs
+      simp only [evalMacroExpr, hs.1, hs.2]
+      cases o <;> (try rename_i v; cases v) <;> simp
+    | consE a b | eqE a b =>
       simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure.1
-      have ⟨hb_eq, hb_w1, hb_w2⟩ := ih env b hpure.2
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok va =>
-            dsimp only
-            cases hb1 : evalMacroExpr fuel helpers env mid w1 b with
-            | mk ob1 wb1 =>
-              cases hb2 : evalMacroExpr fuel helpers env mid w2 b with
-              | mk ob2 wb2 =>
-                rw [hb1] at hb_eq hb_w1; rw [hb2] at hb_eq hb_w2
-                dsimp only at hb_eq hb_w1 hb_w2
-                subst ob2; subst wb1; subst wb2
-                cases ob1 <;> simp
-    | carE a =>
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok v => cases v <;> simp
-    | cdrE a =>
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok v => cases v <;> simp
-    | isPairE a =>
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok v => cases v <;> simp
-    | isSymE a =>
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok v => cases v <;> simp
-    | eqE a b =>
-      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env a hpure.1
-      have ⟨hb_eq, hb_w1, hb_w2⟩ := ih env b hpure.2
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 a with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 a with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok va =>
-            dsimp only
-            cases hb1 : evalMacroExpr fuel helpers env mid w1 b with
-            | mk ob1 wb1 =>
-              cases hb2 : evalMacroExpr fuel helpers env mid w2 b with
-              | mk ob2 wb2 =>
-                rw [hb1] at hb_eq hb_w1; rw [hb2] at hb_eq hb_w2
-                dsimp only at hb_eq hb_w1 hb_w2
-                subst ob2; subst wb1; subst wb2
-                cases ob1 <;> simp
+      have hs := evalPair_split (ih env a hpure.1)
+      cases hs; rename_i o hs
+      have hs' := evalPair_split (ih env b hpure.2)
+      cases hs'; rename_i o' hs'
+      simp only [evalMacroExpr, hs.1, hs.2]
+      cases o with
+      | err m => simp
+      | ok va => simp only [hs'.1, hs'.2]; cases o' <;> simp
     | ifE c t f =>
       simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have ⟨hc_eq, hc_w1, hc_w2⟩ := ih env c hpure.1.1
-      have ⟨ht_eq, ht_w1, ht_w2⟩ := ih env t hpure.1.2
-      have ⟨hf_eq, hf_w1, hf_w2⟩ := ih env f hpure.2
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 c with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 c with
-        | mk o2 w2' =>
-          rw [h1] at hc_eq hc_w1; rw [h2] at hc_eq hc_w2
-          dsimp only at hc_eq hc_w1 hc_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok vc =>
-            cases vc with
-            | nil => exact ⟨hf_eq, hf_w1, hf_w2⟩
-            | bool b =>
-              cases b
-              · exact ⟨hf_eq, hf_w1, hf_w2⟩
-              · exact ⟨ht_eq, ht_w1, ht_w2⟩
-            | _ => exact ⟨ht_eq, ht_w1, ht_w2⟩
+      have hs := evalPair_split (ih env c hpure.1.1)
+      cases hs; rename_i o hs
+      simp only [evalMacroExpr, hs.1, hs.2]
+      rcases o with (_ | (_ | _) | _ | _ | _ | _ | _) | _
+      all_goals first | exact ih env f hpure.2 | exact ih env t hpure.1.2 | simp
     | letE x v body =>
       simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have ⟨hv_eq, hv_w1, hv_w2⟩ := ih env v hpure.1
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 v with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 v with
-        | mk o2 w2' =>
-          rw [h1] at hv_eq hv_w1; rw [h2] at hv_eq hv_w2
-          dsimp only at hv_eq hv_w1 hv_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok vv =>
-            exact ih (fun k => if k == x then some vv else env k) body hpure.2
+      have hs := evalPair_split (ih env v hpure.1)
+      cases hs; rename_i o hs
+      simp only [evalMacroExpr, hs.1, hs.2]
+      cases o with
+      | err m => simp
+      | ok vv => exact ih (fun k => if k == x then some vv else env k) body hpure.2
     | callHelper fname arg =>
-      have ⟨ha_eq, ha_w1, ha_w2⟩ := ih env arg hpure
-      simp only [evalMacroExpr]
-      cases h1 : evalMacroExpr fuel helpers env mid w1 arg with
-      | mk o1 w1' =>
-        cases h2 : evalMacroExpr fuel helpers env mid w2 arg with
-        | mk o2 w2' =>
-          rw [h1] at ha_eq ha_w1; rw [h2] at ha_eq ha_w2
-          dsimp only at ha_eq ha_w1 ha_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err m => simp
-          | ok va =>
-            dsimp only
-            cases hl : lookupHelper helpers fname with
-            | none => simp
-            | some h =>
-              have hh := hhelpers h (lookupHelper_mem hl)
-              exact ih (fun k => if k == h.param then some va else none) h.body hh
+      have hs := evalPair_split (ih env arg hpure)
+      cases hs; rename_i o hs
+      simp only [evalMacroExpr, hs.1, hs.2]
+      cases o with
+      | err m => simp
+      | ok va =>
+        cases hl : lookupHelper helpers fname with
+        | none => simp
+        | some h =>
+          exact ih (fun k => if k == h.param then some va else none) h.body (hhelpers h (lookupHelper_mem hl))
     | effectE op arg =>
-      simp only [isPureMacroExpr, capNone_forbids_all_effects, Bool.false_and] at hpure
-      cases hpure
-    | getGlobalE _ =>
-      simp [isPureMacroExpr] at hpure
-    | setGlobalE _ _ =>
-      simp [isPureMacroExpr] at hpure
+      simp only [isPureMacroExpr, capNone_forbids_all_effects, Bool.false_and] at hpure; cases hpure
+    | getGlobalE _ | setGlobalE _ _ => simp [isPureMacroExpr] at hpure
 
 /-- Read-only compiled macro bundle passed to `xa-jit-sandbox` (`src/xa_comp_mod.aln:4512`). -/
 structure MacroBundle where
@@ -3104,16 +2985,7 @@ private theorem unseenHelpers_cons_eq_of_not_mem {hmap seen : List Nat} {nm : Na
         | false => rfl
         | true => exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp hc)) hnotMem
       have hcont : (nm :: seen).contains a = seen.contains a := by
-        cases h1 : (nm :: seen).contains a <;> cases h2 : seen.contains a
-        · rfl
-        · exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))
-            (fun hm => by rw [List.contains_iff_mem.mpr hm] at h1; cases h1)
-        · have hm := List.contains_iff_mem.mp h1
-          rw [List.mem_cons] at hm
-          rcases hm with rfl | hs
-          · exact absurd rfl hane
-          · rw [List.contains_iff_mem.mpr hs] at h2; cases h2
-        · rfl
+        simp_all
       simp only [List.filter, hcont]
       rw [ih hnot_as]
   rw [hfeq]
@@ -3819,12 +3691,7 @@ private theorem nextActiveDep_some_of_not_ready (deps : Nat → List Nat) (M : L
   | none =>
     unfold nextActiveDep at hf
     have hall : (deps u).all (fun v => !M.contains v) = true := by
-      rw [List.all_eq_true]
-      intro v hv
-      have hfn := List.find?_eq_none.mp hf v hv
-      cases hc : M.contains v with
-      | false => rfl
-      | true => exact absurd hc hfn
+      simp_all
     rw [hall] at hnot
     cases hnot
 
@@ -5867,17 +5734,7 @@ private theorem unseenDeclKeys_cons_eq_of_lookup_none {m : DeclMap} {vis : List 
         rw [hp] at hnone
         have hne : p.1 ≠ nm := fun h => by rw [h, beq_self_eq_true] at hp; cases hp
         have hcont : (nm :: vis).contains p.1 = vis.contains p.1 := by
-          cases h1 : (nm :: vis).contains p.1 <;> cases h2 : vis.contains p.1
-          · rfl
-          · exfalso
-            rw [List.contains_iff_mem.mpr (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))] at h1
-            cases h1
-          · have hm := List.contains_iff_mem.mp h1
-            rw [List.mem_cons] at hm
-            rcases hm with rfl | htail
-            · exact absurd rfl hne
-            · rw [List.contains_iff_mem.mpr htail] at h2; cases h2
-          · rfl
+          simp_all
         simp only [List.filter, hcont]
         rw [ih hnone]
   rw [hfeq]
