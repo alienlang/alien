@@ -50,6 +50,10 @@ AM_IOS_LEAF_HIDDEN double am_uikit_s_scroll_offset(int64_t y, int64_t base, int6
                                                    double bounds_h);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
                                                int64_t old_n, int64_t id_n, int64_t sheets);
+/* am_uikit_s_pres_plan: route needs depth (<= 8) writable bytes (only route[keep..depth) is written); old_ids holds
+ * min(old_n, 8) readable words. */
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pres_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
+                                                int64_t old_n, int64_t flags, uint8_t *route);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_bits(const uint8_t *r_base, int64_t r_len);
 /* am_uikit_s_amef_next: cur must point to 7 writable int64_t words, zeroed before the first call. */
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_amef_next(const uint8_t *b_base, int64_t b_len, int64_t *cur);
