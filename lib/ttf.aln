@@ -6,7 +6,10 @@
 ;;; Re-exports core parser and rasterizer from `lib/ttf0.aln` and adds immutable `raster/Canvas` helper.
 
 (module ttf
-  (export TtfLimits make-ttflimits ttf-limits TtfFont ttf-units-per-em ttf-ascender ttf-descender GlyphMetrics glyphmetrics-advance-width glyphmetrics-lsb ttf-parse ttf-parse-opts ttf-with-fallback ttf-glyph-id ttf-glyph-metrics ttf-kern-advance ttf-glyph-path ttf-measure-text ttf-text-path ttf-text-path-bounded ttf-draw-text ttf-draw-text-buf)
+  (export TtfLimits make-ttflimits ttf-limits TtfFont ttf-units-per-em ttf-ascender ttf-descender GlyphMetrics
+    glyphmetrics-advance-width glyphmetrics-lsb ttf-parse ttf-parse-opts ttf-with-fallback ttf-glyph-id
+    ttf-glyph-metrics ttf-glyph-advance ttf-kern-advance ttf-glyph-path ttf-measure-text ttf-text-path
+    ttf-text-path-bounded ttf-draw-text ttf-draw-text-buf)
 
   (import result :as res)
   (import raster_path :as rp)
@@ -46,6 +49,8 @@
   (def ttf-glyph-id ((font TtfFont) (cp i64)) -> i64 (tc/ttf-glyph-id font cp))
   ;; Horizontal metrics for glyph ID `gid`.
   (def ttf-glyph-metrics ((font TtfFont) (gid i64)) -> GlyphMetrics (tc/ttf-glyph-metrics font gid))
+  ;; Allocation-free advance width in font units for glyph ID `gid` (fallback rescaled to unitsPerEm).
+  (def ttf-glyph-advance ((font TtfFont) (gid i64)) -> i64 (tc/ttf-glyph-advance font gid))
   ;; Kerning adjustment between glyph IDs `left` and `right`.
   (def ttf-kern-advance ((font TtfFont) (left i64) (right i64)) -> i64 (tc/ttf-kern-advance font left right))
   ;; Build `raster_path/Path` for glyph `gid`.
