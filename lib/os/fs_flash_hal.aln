@@ -194,7 +194,7 @@
            (ks (match (flashsemantic-sources s) ((res/Some k) (flashsources-mirrors k)) ((res/None) nil)))
            (nr (len rs)) (nk (len ks)) (d (flashdecision-bytes decision)))
       (if (not (and (fx= row (flashdecision-row decision))
-                    (cond ((fx= row 1) (and (fx= nr 0) (fx= nk 0) (null (map-keys slots))))
+                    (cond ((fx= row 1) (and (fx= nr 0) (fx= nk 0) (fx= (len slots) 0)))
                           ((fx= row 2) (fx= nr 2)) (t nil))
                     (or (fx> nk 0) (and (not (fx= (get-or slots (slot-key 2 0) 0) 2))
                                        (not (fx= (get-or slots (slot-key 3 0) 0) 2))))
@@ -403,7 +403,7 @@
     (if (and (equal (flashpressure-journal p) (ej/ejreplay-journal live))
              (fx= (ej/ejreplay-phase live) 0)
              (fx= (ej/ejepoch-attachment (flashpressure-epoch p)) (ej/ejepoch-attachment (ej/ejreplay-epoch live)))
-             (fx= (flashpressure-after p) (ej/ej-torn-count live)) (null (map-keys (ej/ejreplay-pending live))))
+             (fx= (flashpressure-after p) (ej/ej-torn-count live)) (fx= (len (ej/ejreplay-pending live)) 0))
       (res/Ok t) (res/Err "ERR_CORRUPT")))
 
   ;; Carry cause separately from DevOutcome, whose limit diagnostics are ambiguous.
@@ -825,9 +825,9 @@
            (ks (append (key-slot 2 p2) (key-slot 3 p3)))
            (km (if (and enc (res/ok-p sel)) (aosk-mask (flashsources-mirrors (res/ok-val sel))) 0))
            (mp (make-flashmetaplan a0 a1 km (if enc 1 0)))
-           (clean (and (null (map-keys r1)) (fx< pb 0) (fx<= tc 27) (fx= a0 0) (fx= a1 0) (fx= km 0) (or enc (null ks))))
+           (clean (and (fx= (len r1) 0) (fx< pb 0) (fx<= tc 27) (fx= a0 0) (fx= a1 0) (fx= km 0) (or enc (null ks))))
            (dec (if clean (res/Ok (flash-clean-empty-decision))
-                  (flash-ordinary-decision (fxor (if (null (map-keys r1)) 0 1) (if (fx> tc 27) 4 0)) va (reason-list r1 4 n) mp))))
+                  (flash-ordinary-decision (fxor (if (fx= (len r1) 0) 0 1) (if (fx> tc 27) 4 0)) va (reason-list r1 4 n) mp))))
       (cond
         ((or (and enc (res/err-p sel)) (res/err-p dec) (res/err-p mq) (res/err-p p2) (res/err-p p3)) (res/Err "ERR_CORRUPT"))
         ((or (and (fx> a0 0) (fx> a1 0))

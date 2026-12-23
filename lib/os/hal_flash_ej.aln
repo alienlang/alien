@@ -72,7 +72,7 @@
     (base i64-vec) (remap (map i64 i64)) (factory (map i64 bool)) (grown (map i64 bool))
     (retained (map i64 bool)) (retired (map i64 bool)) (history bool) (meta str)
     (packed str) (certs str) (override (map i64 i64)) (pending (map i64 bool))
-    (torn (list EjExtent)) (open (list EjExtent)))
+    (torn (list EjExtent)) (open (list EjExtent)) (phys-owner (map i64 i64)))
 
   ;; Unsigned wire fields used here fit the fixnum domain before arithmetic.
   (def ej-nat-p ((x i64) (max i64)) -> bool
@@ -250,18 +250,19 @@
           ((has fs p) (make-base fs vec0 logical phys i (fx+ p 1)))
           (t (make-base fs (put vec0 i p) logical phys (fx+ i 1) (fx+ p 1)))))
 
-  ;; Validate state/cert pairs, mappings and spare uniqueness in a single walk.
-  (def- snapshot-blocks ((r EjReplay) (i i64) (seen (map i64 bool)) (pending (map i64 bool))) -> (res/Result (map i64 bool) str)
+  ;; Validate state/cert pairs, mappings and spare uniqueness in a single walk, returning `(phys-owner . pending)`.
+  (def- snapshot-blocks ((r EjReplay) (i i64) (seen (map i64 i64)) (pending (map i64 bool)))
+    -> (res/Result (pair (map i64 i64) (map i64 bool)) str)
     (let* ((g (ejreplay-geometry r)) (n (ejgeometry-blocks g)) (u (ejgeometry-units g)))
       (if (fx= i n)
-        (if (and (fx= (ejreplay-phase r) 0) (fx> (len (map-keys pending)) 1)) (res/Err "ERR_CORRUPT") (res/Ok pending))
+        (if (and (fx= (ejreplay-phase r) 0) (fx> (len pending) 1)) (res/Err "ERR_CORRUPT") (res/Ok (cons seen pending)))
         (let* ((c (block-state r i)) (st (fxand c 3)) (at0 (fxshr c 2)) (p (mapped r i)))
           (if (or (not (ej-nat-p p (fx- (ejgeometry-physical g) 1))) (has seen p) (has (ejreplay-factory r) p)
                   (and (has (ejreplay-remap r) i) (fx<= p (at (ejreplay-base r) (fx- n 1))))
                   (and (has (ejreplay-grown r) p) (fx< st 2))
                   (not (and (fx<= at0 u) (cond ((fx= st 0) (fx= at0 0)) ((fx= st 1) (fx> at0 0)) (t (fx= at0 u))))))
             (res/Err "ERR_CORRUPT")
-            (snapshot-blocks r (fx+ i 1) (put seen p t) (if (fx= st 2) (put pending i t) pending)))))))
+            (snapshot-blocks r (fx+ i 1) (put seen p i) (if (fx= st 2) (put pending i t) pending)))))))
 
   ;; Replay update preserves snapshot ownership, active segment and the mount token.
   (def- replay-next ((r EjReplay) (seq i64) (mapping (map i64 i64)) (grown (map i64 bool))
@@ -272,7 +273,7 @@
       (make-ejreplay (ejreplay-geometry r) (ejreplay-token r) (ejreplay-segment r)
         (make-ejepoch (ejepoch-attachment e) (ejepoch-first e) seq)
         (ejreplay-journal r) (ejreplay-phase r) (ejreplay-base r) mapping (ejreplay-factory r) grown retained retired history meta
-        (ejreplay-packed r) (ejreplay-certs r) ov pending torn open)))
+        (ejreplay-packed r) (ejreplay-certs r) ov pending torn open (ejreplay-phys-owner r))))
 
   ;; Decode the exact snapshot suffix, including unused state bits and inventory geometry.
   (def- snapshot-body ((g EjGeometry) (token i64) (attach i64) (rec EjRecord) (ls (list EjList))) -> (res/Result EjReplay str)
@@ -291,7 +292,7 @@
            (off (ejlist-end last-row))
            (sl (fx/ (fx+ n 3) 4)))
       (if (or (fx> (fx+ off 2) (len p)) (fx> ph 2) (fx> fl 1)
-              (fx> (fx+ (len (map-keys f)) (len (map-keys gr))) sp)
+              (fx> (fx+ (len f) (len gr)) sp)
               (and (fx<> prev 65535) (or (fx>= prev nj) (fx= prev sg)))
               (and (fx<> failed 65535) (or (fx>= failed nj) (fx= failed sg) (fx= failed prev)))
               (if (fx= (ejrecord-kind rec) 1) (or (fx<> prev 65535) (fx<> ph 1)) (fx= prev 65535)))
@@ -316,18 +317,21 @@
                             (inventory (map-keys f) (map)) (inventory (map-keys gr) (map))
                             (inventory (map-keys (ejlist-items (at ls 3))) (map))
                             (inventory (map-keys (ejlist-items (at ls 4))) (map)) (fx= fl 1) meta
-                            (sub p states certs) cs (map) (map) (res/ok-val rt) nil))
+                            (sub p states certs) cs (map) (map) (res/ok-val rt) nil (map)))
                        (rp (snapshot-blocks r 0 (map) (map))))
                   (cond
                     ((res/err-p rp) (res/Err (res/err-err rp)))
                     ((and (fx= (ejrecord-kind rec) 1)
-                          (or (fx<> (len (map-keys (res/ok-val rp))) n) (fx<> nt 0)
-                              (not (equal meta (cat (bytes-u64 0) (bytes-u64 0)))) (fx<> (len (map-keys (ejreplay-remap r))) 0)
-                              (fx<> (len (map-keys (ejreplay-retained r))) 0)))
+                          (or (fx<> (len (cdr (res/ok-val rp))) n) (fx<> nt 0)
+                              (not (equal meta (cat (bytes-u64 0) (bytes-u64 0)))) (fx<> (len (ejreplay-remap r)) 0)
+                              (fx<> (len (ejreplay-retained r)) 0)))
                      (res/Err "ERR_CORRUPT"))
                     (t
-                     (res/Ok (replay-next r seq (ejreplay-remap r) (ejreplay-grown r) (ejreplay-retained r)
-                               (ejreplay-retired r) (ejreplay-history r) meta (map) (res/ok-val rp) (ejreplay-torn r) nil))))))))))))
+                     (res/Ok (ejreplay-with-phys-owner
+                               (replay-next r seq (ejreplay-remap r) (ejreplay-grown r) (ejreplay-retained r)
+                                 (ejreplay-retired r) (ejreplay-history r) meta (map) (cdr (res/ok-val rp))
+                                 (ejreplay-torn r) nil)
+                               (car (res/ok-val rp))))))))))))))
 
   ;; Factory and grown-bad inventories must not name the same physical block.
   (def- any-bad-overlap ((ks (list i64)) (other (map i64 i64))) -> bool
@@ -353,11 +357,9 @@
         (fx+ (len (clear-extents (ejreplay-torn r) (car p) nil))
              (len (clear-extents (ejreplay-open r) (car p) nil))))))
 
-  ;; Locate a currently assigned physical block, including prior spare assignments.
-  (def- logical-owner ((r EjReplay) (phys i64) (i i64)) -> i64
-    (cond ((fx= i (ejgeometry-blocks (ejreplay-geometry r))) -1)
-          ((fx= (mapped r i) phys) i)
-          (t (logical-owner r phys (fx+ i 1)))))
+  ;; Locate a currently assigned physical block in O(1) via inverse phys-owner map.
+  (def- logical-owner ((r EjReplay) (phys i64)) -> i64
+    (get-or (ejreplay-phys-owner r) phys -1))
 
   ;; Remove just the exact reservation closed by a terminal record.
   (def- close-extent ((open (list EjExtent)) (x EjExtent) (out (list EjExtent))) -> (res/Result (list EjExtent) str)
@@ -372,14 +374,16 @@
       (cond
         ((or (fx< next 0) (fx>= p (ejgeometry-physical g)) (has (ejreplay-factory r) p) (has (ejreplay-grown r) p)
              (and move (or (fx<= p (at (ejreplay-base r) (fx- (ejgeometry-blocks g) 1)))
-                           (fx>= (logical-owner r p 0) 0)))) (res/Err "ERR_CORRUPT"))
+                           (fx>= (logical-owner r p) 0)))) (res/Err "ERR_CORRUPT"))
         ((fx= gen 4294967295) (res/Err "ERR_LIMIT"))
         ((fx<> count (if (fx< b 4) (fx+ gen 1) 0)) (res/Err "ERR_CORRUPT"))
-        (t (res/Ok (replay-next r (ejrecord-seq rec) (if move (put (ejreplay-remap r) b p) (ejreplay-remap r))
+        (t
+         (let ((r2 (replay-next r (ejrecord-seq rec) (if move (put (ejreplay-remap r) b p) (ejreplay-remap r))
                      (ejreplay-grown r) (if move (put (ejreplay-retained r) b t) (ejreplay-retained r))
                      (ejreplay-retired r) (ejreplay-history r) (if (fx< b 4) (cat (sub meta 0 (fx* b 4)) (bytes-u32 count) (sub meta (fx* (fx+ b 1) 4) 16)) meta)
                      (put (ejreplay-override r) b next) (del (ejreplay-pending r) b)
-                     (clear-extents (ejreplay-torn r) b nil) (clear-extents (ejreplay-open r) b nil)))))))
+                     (clear-extents (ejreplay-torn r) b nil) (clear-extents (ejreplay-open r) b nil))))
+           (res/Ok (if move (ejreplay-with-phys-owner r2 (put (del (ejreplay-phys-owner r) old) p b)) r2)))))))
 
   ;; Fold each logical record once after physical-copy coalescing.
   (def- fold-block ((r EjReplay) (rec EjRecord)) -> (res/Result EjReplay str)
@@ -398,7 +402,7 @@
                     (ejreplay-retired r) (ejreplay-history r) (ejreplay-meta r) (ejreplay-override r) p
                     (if (fx= k 7) (cons x torn) torn) (res/ok-val rr))))))
             ((or (fx< next 0) (and (fx= k 5) (or (fx>= (ej-torn-count r) 64) (fx>= (len open) 5)))
-                 (and (fx= k 3) (fx= (ejreplay-phase r) 0) (not (has p b)) (not (null (map-keys p)))))
+                 (and (fx= k 3) (fx= (ejreplay-phase r) 0) (not (has p b)) (fx> (len p) 0)))
              (res/Err "ERR_CORRUPT"))
             (t (res/Ok (replay-next r seq (ejreplay-remap r) (ejreplay-grown r) (ejreplay-retained r)
                          (ejreplay-retired r) (ejreplay-history r) (ejreplay-meta r) (put (ejreplay-override r) b next)
@@ -412,9 +416,9 @@
         ((or (fx<> (ejrecord-a rec) 0) (fx<> (ejrecord-b rec) 0)) (res/Err "ERR_CORRUPT"))
         ((if (fx= k 9) (or (fx= b seg) (fx>= b (ejgeometry-segments g)) (has ret b))
            (or (fx>= b (ejgeometry-physical g)) (has fac b) (has gr b)
-               (fx>= (fx+ (len (map-keys fac)) (len (map-keys gr))) (fx- (ejgeometry-physical g) (ejgeometry-blocks g)))))
+               (fx>= (fx+ (len fac) (len gr)) (fx- (ejgeometry-physical g) (ejgeometry-blocks g)))))
          (res/Err "ERR_CORRUPT"))
-        (t (let* ((i (if (fx= k 6) (logical-owner r b 0) -1))
+        (t (let* ((i (if (fx= k 6) (logical-owner r b) -1))
                   (ov (ejreplay-override r))
                   (next (if (fx< i 0) ov
                           (let ((c (block-state r i)))
@@ -717,7 +721,7 @@
 
   ;; True iff every logical block is FRESH with zero torn, open or pending extents (genesis precondition).
   (def ej-all-fresh-p ((r EjReplay) (i i64)) -> bool
-    (if (fx= i (ejgeometry-blocks (ejreplay-geometry r))) (and (null (map-keys (ejreplay-pending r))) (fx= (ej-torn-count r) 0))
+    (if (fx= i (ejgeometry-blocks (ejreplay-geometry r))) (and (fx= (len (ejreplay-pending r)) 0) (fx= (ej-torn-count r) 0))
       (and (fx= (block-state r i) 0) (ej-all-fresh-p r (fx+ i 1)))))
 
   ;; Only the witnessed pending block pb may change its map entry, by exactly one erase generation.
@@ -760,13 +764,13 @@
 
   ;; Count non-retired journal segments remaining against the four-segment floor.
   (def ej-healthy-segments ((r EjReplay)) -> i64
-    (fx- (ejgeometry-segments (ejreplay-geometry r)) (len (map-keys (ejreplay-retired r)))))
+    (fx- (ejgeometry-segments (ejreplay-geometry r)) (len (ejreplay-retired r))))
 
   ;; Enumerate healthy unassigned physical spare blocks above the base map ceiling.
   (def- spares-loop ((r EjReplay) (p i64) (end i64) (out (list i64))) -> (list i64)
     (cond
       ((fx= p end) (reverse out))
-      ((or (has (ejreplay-factory r) p) (has (ejreplay-grown r) p) (fx>= (logical-owner r p 0) 0))
+      ((or (has (ejreplay-factory r) p) (has (ejreplay-grown r) p) (fx>= (logical-owner r p) 0))
        (spares-loop r (fx+ p 1) end out))
       (t (spares-loop r (fx+ p 1) end (cons p out)))))
 
@@ -1201,7 +1205,7 @@
            (p3 (active-above xs (match m ((res/Some c) (ejcandidate-snap c)) ((res/None) -1)) k p0)))
       (match m
         ((res/Some _) p3)
-        ((res/None) (if (fx> (len (map-keys p3)) 1) p3
+        ((res/None) (if (fx> (len p3) 1) p3
                       (match (newest xs 2 k (res/None)) ((res/Some c) (put p3 (ejcandidate-segment c) t)) ((res/None) p3)))))))
 
   ;; Next non-retired segment after cur in cyclic order, skipping P and the candidate-retired list.
@@ -1458,7 +1462,7 @@
   (def- erase-verify-failed ((e EjExec) (tgt-p i64)) -> (values bool EjExec (res/Result EjEraseInfo EjOpErr))
     (let* ((r1 (ejexec-replay e)) (g (ejexec-geometry e))
            (already-bad (or (has (ejreplay-grown r1) tgt-p) (has (ejreplay-factory r1) tgt-p)))
-           (bad-full (fx>= (fx+ (len (map-keys (ejreplay-factory r1))) (len (map-keys (ejreplay-grown r1))))
+           (bad-full (fx>= (fx+ (len (ejreplay-factory r1)) (len (ejreplay-grown r1)))
                            (fx- (ejgeometry-physical g) (ejgeometry-blocks g)))))
       (if (or (ejexec-nor-mode e) (and (not already-bad) bad-full))
         (let ((rf (exec-fail e 3 "ERR_FLASH_WEAR" (ht/DevErrIndeterminate "ERR_LIMIT" 0) t nil nil)))
@@ -1922,7 +1926,7 @@
                   (map-union-keys (map-keys step12-fail)
                     (map-union-keys (map-keys prior-dev-fail)
                       (map-union-keys (map-keys pre-ret) (map))))))
-           (usable (fx- nj (len (map-keys post-ret)))))
+           (usable (fx- nj (len post-ret))))
       (and (fx>= usable 4)
            (map-subset-p (map-keys post-ret) exp)
            (map-subset-p (map-keys exp) post-ret))))

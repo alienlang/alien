@@ -1512,6 +1512,45 @@
                   "quic-reasm: short xor-hp-mask, count-padding bounds, long-hdr VLQ, pad-initial cap, and forged ooo" ok)))
     ok))
 
+;; Verify multi-frame 1-RTT packet ([STREAM data, STREAM empty FIN], [STREAM FIN data, STOP_SENDING])
+;; and peer RESET_STREAM retain unread responses & reset reason until host inspection/reap.
+(def- test-reg-multiframe-fin-stop-reset ((ok bool)) -> bool (!io !fs-ro !try)
+  (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
+         (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (c0 (make-est-conn port))
+         ;; Case 1: STREAM data (no FIN) + separate empty STREAM FIN in one 1-RTT packet
+         (ob1 (res/ok-val (qv1/os-net-quic-open-bidi-stream c0)))
+         (c1a (car (res/ok-val (qv1/os-net-quic-send-stream (car ob1) port auth (cdr ob1) "GET" t))))
+         (pl1 (encode-frames-list (list (qv1/QFrmStream (cdr ob1) 0 nil "RESPONSE")
+                                        (qv1/QFrmStream (cdr ob1) 8 t "")) (strbuf-new 32)))
+         (c1b (res/ok-val (qv1/os-net-quic-on-datagram c1a port "93.184.216.34" 443
+                                                       (qa/QUIC-SPACE-1RTT) 0 10 16 "H" pl1 "RAW" 50)))
+         (sm1 (qv1/quicconn-streams c1b))
+         ;; Case 2: STREAM FIN data + STOP_SENDING in one 1-RTT packet
+         (ob2 (res/ok-val (qv1/os-net-quic-open-bidi-stream c0)))
+         (c2a (car (res/ok-val (qv1/os-net-quic-send-stream (car ob2) port auth (cdr ob2) "GET" t))))
+         (pl2 (encode-frames-list (list (qv1/QFrmStream (cdr ob2) 0 t "RESPONSE")
+                                        (qv1/QFrmStopSending (cdr ob2) 0)) (strbuf-new 32)))
+         (c2b (res/ok-val (qv1/os-net-quic-on-datagram c2a port "93.184.216.34" 443
+                                                       (qa/QUIC-SPACE-1RTT) 0 11 16 "H" pl2 "RAW" 51)))
+         (sm2 (qv1/quicconn-streams c2b))
+         ;; Case 3: peer RESET_STREAM after fin-sent keeps stream with reset=t for host ERR_RESET
+         (ob3 (res/ok-val (qv1/os-net-quic-open-bidi-stream c0)))
+         (c3a (car (res/ok-val (qv1/os-net-quic-send-stream (car ob3) port auth (cdr ob3) "GET" t))))
+         (pl3 (encode-frames-list (list (qv1/QFrmResetStream (cdr ob3) 0 0)) (strbuf-new 32)))
+         (c3b (res/ok-val (qv1/os-net-quic-on-datagram c3a port "93.184.216.34" 443
+                                                       (qa/QUIC-SPACE-1RTT) 0 12 16 "H" pl3 "RAW" 52)))
+         (sm3 (qv1/quicconn-streams c3b))
+         (ok (chk (and (has sm1 (cdr ob1))
+                       (equal (qv1/quicstreamstate-rx-buf (get sm1 (cdr ob1))) "RESPONSE")
+                       (qv1/quicstreamstate-bidi-closed (get sm1 (cdr ob1)))
+                       (has sm2 (cdr ob2))
+                       (equal (qv1/quicstreamstate-rx-buf (get sm2 (cdr ob2))) "RESPONSE")
+                       (has sm3 (cdr ob3))
+                       (qv1/quicstreamstate-reset (get sm3 (cdr ob3))))
+                  "multiframe [data+empty-FIN], [FIN-data+STOP_SENDING], and RESET_STREAM preserve rx-buf & reset state" ok)))
+    ok))
+
 ;; Main entry point executing all Wave anet-v3-3 QUIC v1 / HTTP/3 test suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -1532,7 +1571,8 @@
          (ok (test-reg-r419-ooo-fin-trunc ok))
          (ok (test-live-acr-quic-sansio-port ok))
          (ok (test-3llm-quic-h3-regressions ok))
-         (ok (test-quic-reasm-bounds-and-wrap ok)))
+         (ok (test-quic-reasm-bounds-and-wrap ok))
+         (ok (test-reg-multiframe-fin-stop-reset ok)))
     (if ok
       (progn (print "[PASS] run_os_net_quic_v1_test: all Wave anet-v3-3 QUIC v1 & HTTP/3 gates passed") 0)
       1)))
