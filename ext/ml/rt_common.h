@@ -1728,6 +1728,7 @@ static inline bool rt_scratch_oom_hit(uint32_t bit) {
  * fallback (owned by RtState.disp_scratch; freed in rt_session_scratch_free). */
 typedef struct {
     char *line_toks[RT_PLAN_MAX_IO * 2 + 16];
+    uint32_t split_offs[RT_PLAN_MAX_IO * 2 + 16];
     char *qd_ptoks[RT_PLAN_MAX_IO + 8];
     char *qd_rt[RT_PLAN_MAX_IO + 4];
     char *dist_toks[RT_DIST_MAX_WORLD * 2 + 16];
