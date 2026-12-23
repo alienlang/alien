@@ -3,131 +3,22 @@
   "title": "AlienDB Modular Pay-For-What-You-Use Opt-In Binary Size Measurements",
   "generator": "bench/db/bench_lite_sizes_w12.aln",
   "wave_13_2_size_tradeoff": "Historical W13-2 gzip sizes: Wasm 100,987 B before review, 101,462 B after; lite C grew from 198.8 to 205.8 KiB on ARM64 Darwin and 199.2 to 206.5 KiB on AArch64 Linux. The current Wasm sizes below are for native --wasm-strip release binaries.",
-  "compiler_flags": {
-    "wasm32": "--target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16",
-    "c_abi_x86_64": "--strict-types -O2 --lib --out-obj",
-    "c_abi_aarch64_linux": "--target aarch64-linux --strict-types -O2 --lib --out-obj",
-    "c_abi_aarch64_darwin": "--target aarch64-apple-darwin --strict-types -O2 --lib --out-obj",
-    "elf_x86_64": "--caps none --strict-types -O2 --out-elf",
-    "elf_aarch64_linux": "--target aarch64-linux --caps none --strict-types -O2 --out-elf",
-    "wasm_release": "native --wasm-strip omits the custom name section",
-    "compression": "gzip -9 -n"
-  },
+  "compiler_flags": {"wasm32":"--target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16","c_abi_x86_64":"--strict-types -O2 --lib --out-obj","c_abi_aarch64_linux":"--target aarch64-linux --strict-types -O2 --lib --out-obj","c_abi_aarch64_darwin":"--target aarch64-apple-darwin --strict-types -O2 --lib --out-obj","elf_x86_64":"--caps none --strict-types -O2 --out-elf","elf_aarch64_linux":"--target aarch64-linux --caps none --strict-types -O2 --out-elf","wasm_release":"native --wasm-strip omits the custom name section","compression":"gzip -9 -n"},
   "wasm32": {
-    "embed_lite_wasm": {
-      "source": "lib/db/embed_lite_wasm.aln",
-      "raw_bytes": 84732,
-      "gzip_bytes": 33387,
-      "raw_kib": 82.7,
-      "gzip_kib": 32.6,
-      "imports": ["result", "db.types", "db.store", "db.embed_wasm_accounts", "db.embed_lite_core"]
-    },
-    "embed_wasm_full": {
-      "source": "lib/db/embed_wasm.aln",
-      "raw_bytes": 219118,
-      "gzip_bytes": 84260,
-      "raw_kib": 214.0,
-      "gzip_kib": 82.3,
-      "imports": ["result", "db.types", "db.store", "db.embed_lite_wasm", "db.vector", "db.fts"]
-    },
+    "embed_lite_wasm": {"source":"lib/db/embed_lite_wasm.aln","raw_bytes":84732,"gzip_bytes":33387,"raw_kib":82.7,"gzip_kib":32.6,"imports":["result","db.types","db.store","db.embed_wasm_accounts","db.embed_lite_core"]},
+    "embed_wasm_full": {"source":"lib/db/embed_wasm.aln","raw_bytes":219118,"gzip_bytes":84260,"raw_kib":214.0,"gzip_kib":82.3,"imports":["result","db.types","db.store","db.embed_lite_wasm","db.vector","db.fts"]},
     "reduction_lite_vs_full_gzip_pct": 60.38,
-    "sql_js": {
-      "source": "sql.js/dist/sql-wasm.wasm",
-      "raw_bytes": 688280,
-      "gzip_bytes": 336396,
-      "raw_kib": 672.1,
-      "gzip_kib": 328.5
-    },
+    "sql_js": {"source":"sql.js/dist/sql-wasm.wasm","raw_bytes":688280,"gzip_bytes":336396,"raw_kib":672.1,"gzip_kib":328.5},
     "reduction_lite_vs_sqljs_gzip_pct": 90.08,
     "ratio_sqljs_over_lite_gzip": 10.08
   },
   "c_abi_object": {
-    "x86_64_linux": {
-      "embed_lite_c": {
-        "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 635456,
-        "gzip_bytes": 197712,
-        "raw_kib": 620.6,
-        "gzip_kib": 193.1
-      },
-      "embed_wasm_full": {
-        "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 645192,
-        "gzip_bytes": 211668,
-        "raw_kib": 630.1,
-        "gzip_kib": 206.7
-      },
-      "reduction_gzip_pct": 6.59
-    },
-    "aarch64_linux": {
-      "embed_lite_c": {
-        "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 541560,
-        "gzip_bytes": 185875,
-        "raw_kib": 528.9,
-        "gzip_kib": 181.5
-      },
-      "embed_wasm_full": {
-        "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 537456,
-        "gzip_bytes": 193997,
-        "raw_kib": 524.9,
-        "gzip_kib": 189.5
-      },
-      "reduction_gzip_pct": 4.19
-    },
-    "aarch64_apple_darwin": {
-      "embed_lite_c": {
-        "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 486960,
-        "gzip_bytes": 181807,
-        "raw_kib": 475.5,
-        "gzip_kib": 177.5
-      },
-      "embed_wasm_full": {
-        "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 484832,
-        "gzip_bytes": 191555,
-        "raw_kib": 473.5,
-        "gzip_kib": 187.1
-      },
-      "reduction_gzip_pct": 5.09
-    }
+    "x86_64_linux": {"embed_lite_c":{"source":"lib/db/embed_lite_c.aln","raw_bytes":635456,"gzip_bytes":197712,"raw_kib":620.6,"gzip_kib":193.1},"embed_wasm_full":{"source":"lib/db/embed_wasm.aln","raw_bytes":645192,"gzip_bytes":211668,"raw_kib":630.1,"gzip_kib":206.7},"reduction_gzip_pct":6.59},
+    "aarch64_linux": {"embed_lite_c":{"source":"lib/db/embed_lite_c.aln","raw_bytes":541560,"gzip_bytes":185875,"raw_kib":528.9,"gzip_kib":181.5},"embed_wasm_full":{"source":"lib/db/embed_wasm.aln","raw_bytes":537456,"gzip_bytes":193997,"raw_kib":524.9,"gzip_kib":189.5},"reduction_gzip_pct":4.19},
+    "aarch64_apple_darwin": {"embed_lite_c":{"source":"lib/db/embed_lite_c.aln","raw_bytes":486960,"gzip_bytes":181807,"raw_kib":475.5,"gzip_kib":177.5},"embed_wasm_full":{"source":"lib/db/embed_wasm.aln","raw_bytes":484832,"gzip_bytes":191555,"raw_kib":473.5,"gzip_kib":187.1},"reduction_gzip_pct":5.09}
   },
   "aql_standalone_elf": {
-    "x86_64_linux": {
-      "aql_core": {
-        "source": "lib/db/aql.aln",
-        "raw_bytes": 968928,
-        "gzip_bytes": 326883,
-        "raw_kib": 946.2,
-        "gzip_kib": 319.2
-      },
-      "aql_multi_full": {
-        "source": "lib/db/aql_multi.aln",
-        "raw_bytes": 1783888,
-        "gzip_bytes": 602473,
-        "raw_kib": 1742.1,
-        "gzip_kib": 588.4
-      },
-      "reduction_gzip_pct": 45.74
-    },
-    "aarch64_linux": {
-      "aql_core": {
-        "source": "lib/db/aql.aln",
-        "raw_bytes": 740848,
-        "gzip_bytes": 259205,
-        "raw_kib": 723.5,
-        "gzip_kib": 253.1
-      },
-      "aql_multi_full": {
-        "source": "lib/db/aql_multi.aln",
-        "raw_bytes": 1349880,
-        "gzip_bytes": 470403,
-        "raw_kib": 1318.2,
-        "gzip_kib": 459.4
-      },
-      "reduction_gzip_pct": 44.90
-    }
+    "x86_64_linux": {"aql_core":{"source":"lib/db/aql.aln","raw_bytes":968928,"gzip_bytes":326883,"raw_kib":946.2,"gzip_kib":319.2},"aql_multi_full":{"source":"lib/db/aql_multi.aln","raw_bytes":1783888,"gzip_bytes":602473,"raw_kib":1742.1,"gzip_kib":588.4},"reduction_gzip_pct":45.74},
+    "aarch64_linux": {"aql_core":{"source":"lib/db/aql.aln","raw_bytes":740848,"gzip_bytes":259205,"raw_kib":723.5,"gzip_kib":253.1},"aql_multi_full":{"source":"lib/db/aql_multi.aln","raw_bytes":1349880,"gzip_bytes":470403,"raw_kib":1318.2,"gzip_kib":459.4},"reduction_gzip_pct":44.9}
   }
 }
