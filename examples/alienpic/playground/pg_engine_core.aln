@@ -10,6 +10,7 @@
           engine-check-confirm-header engine-format-compile-err
           engine-build-feed-query mk-blocked-entry)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
 
   ;; True when w is one of the 7 allowlisted world filters (including All).
@@ -48,7 +49,7 @@
 
   ;; Construct an ok=true tool validation response.
   (def- tool-ok ((kind str) (action str) (args (map str any)) (summary str)) -> (map str any)
-    (put (put (put (put (put (map) "ok" (j/json-true)) "kind" kind) "action" action)
+    (put (put (put (sk/ok1 "kind" kind) "action" action)
               "normalizedArgs" args)
          "summary" summary))
 
@@ -282,18 +283,18 @@
                 (eng (mk-eng-row (fx+ next-eid 1) pid world "upload" hr 0 80 (len cap) 1 0 0 now-unix))
                 (ev1 (put (put (map) "table" "account_events") "row" acct))
                 (ev2 (put (put (map) "table" "engagement_events") "row" eng)))
-           (put (put (put (map) "ok" (j/json-true)) "events" (vec ev1 ev2)) "nextEventId" (fx+ next-eid 2))))
+           (put (sk/ok1 "events" (vec ev1 ev2)) "nextEventId" (fx+ next-eid 2))))
         ((and (equal method "POST") (fx< status 300))
          (let ((m (match-post-action path)))
            (if (fx< (car m) 0)
-             (put (put (put (map) "ok" (j/json-true)) "events" (vec)) "nextEventId" next-eid)
+             (put (sk/ok1 "events" (vec)) "nextEventId" next-eid)
              (let* ((ev-t (cdr m))
                     (sv (if (equal ev-t "bookmark") 1 0))
                     (eng (mk-eng-row next-eid (car m) "Europa" ev-t hr 1 78 56 40 3 sv now-unix))
                     (ev1 (put (put (map) "table" "engagement_events") "row" eng)))
-               (put (put (put (map) "ok" (j/json-true)) "events" (vec ev1)) "nextEventId" (fx+ next-eid 1))))))
+               (put (sk/ok1 "events" (vec ev1)) "nextEventId" (fx+ next-eid 1))))))
         (t
-         (put (put (put (map) "ok" (j/json-true)) "events" (vec)) "nextEventId" next-eid)))))
+         (put (sk/ok1 "events" (vec)) "nextEventId" next-eid)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Single-Use Confirmation Token Context Verification (Fail-Closed Strict Types)
@@ -325,7 +326,7 @@
 
   ;; Build confirmation verification error response.
   (def- confirm-err ((msg str)) -> (map str any)
-    (put (put (map) "ok" (j/json-false)) "error" msg))
+    (sk/err-map msg))
 
   ;; Verify confirmation record fields strictly against live context for consume, like, or draft modes.
   (def verify-confirm-token ((mode str) (rec (map str any)) (live (map str any))) -> (map str any)
@@ -379,7 +380,7 @@
   (def mk-blocked-entry ((method str) (path str) (query str) (route str) (err-msg str)
                           (last-tx i64) (wal-b i64) (ckpt-b i64) (ms f64)) -> (map str any)
     (let ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
-          (body (j/encode (put (put (map) "ok" (j/json-false)) "error" err-msg))))
+          (body (j/encode (sk/err-map err-msg))))
       (put (put (put (put (put (put (put (put (put (put (put (put (map)
         "method" method) "path" full-path) "status" 403) "route" route)
         "contentType" "application/json") "body" body) "txId" last-tx) "lsn" 0)
@@ -399,15 +400,15 @@
            (req-write (j/jget-bool cls "requiresWrite" nil)))
       (cond
         ((and framed-ro req-write)
-         (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+         (put (sk/ok1 "blocked" (j/json-true))
               "entry" (mk-blocked-entry method path query "framed_readonly_lockout"
                         "Framed read-only preview: open in a new tab to mutate state." last-tx wal-b ckpt-b ms)))
         ((and has-os-gate (not is-internal) (not (valid-caller-dom-p caller-dom)))
-         (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+         (put (sk/ok1 "blocked" (j/json-true))
               "entry" (mk-blocked-entry method path query "alienos_cap_denied"
                         (cat "ERR_UNKNOWN_DOMAIN: unsupported callerDomain '" caller-dom "'") last-tx wal-b ckpt-b ms)))
         (t
-         (put (put (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-false))
+         (put (put (put (sk/ok1 "blocked" (j/json-false))
                    "isMutVerb" (j/json-bool is-mut))
               "isReadAql" (j/json-bool is-ro-aql))
               "requiresWrite" (j/json-bool req-write))))))
@@ -420,7 +421,7 @@
                                   (emit-delta bool)) -> (map str any)
     (if (and has-wal (or framed-ro (and (not req-write) (not is-internal))))
       (let ((rt (if framed-ro "framed_readonly_mutation_blocked" "readonly_mutation_blocked")))
-        (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+        (put (sk/ok1 "blocked" (j/json-true))
              "entry" (mk-blocked-entry method path query rt
                        "Unexpected WAL mutation output rejected for read-only request." tx-id wal-b ckpt-b ms)))
       (let* ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
@@ -431,7 +432,7 @@
              (d-res (if (and has-wal emit-delta (not framed-ro))
                       (build-delta-events method path status body now-unix next-eid)
                       (put (put (map) "events" (vec)) "nextEventId" next-eid))))
-        (put (put (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-false))
+        (put (put (put (sk/ok1 "blocked" (j/json-false))
                   "entry" entry)
              "events" (j/jget-vec d-res "events" (vec)))
              "nextEventId" (j/jget-int d-res "nextEventId" next-eid)))))

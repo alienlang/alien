@@ -114,8 +114,10 @@
     (cond
       ((fx= pc 10)
        (if (r-ok res)
-         (k-step 12 (put (put (put (put (put v "epLoss" 0.0) "epRows" 0) "epBatches" 0) "epMs" 0.0) "off" 0) (vec "stat"))
+         (k-step 11 (put (put (put (put (put v "epLoss" 0.0) "epRows" 0) "epBatches" 0) "epMs" 0.0) "off" 0) (vec "slot"))
          (k-throw (cat "AlienOS revoked ML write at epoch " (str (fx+ (vi v "ep") 1)) ": " (r-err res "")))))
+      ((and (fx= pc 11) (fx= (len (r-str res)) 0)) (k-throw "AlienOS revoked ML write during training: ERR_REVOKED"))
+      ((fx= pc 11) (k-step 12 v (vec "stat" (r-str res))))
       ((fx= pc 12)
        (cond
          ((not (r-ok res)) (k-throw (cat "AlienOS revoked ML write during training: " (r-err res "ERR_REVOKED"))))
@@ -134,7 +136,7 @@
                               "epMs" (f64+ (vf v "epMs") ms))
                          "off" (vi v "end"))))
            (if (fx< (vi v2 "off") (vi v "trLen"))
-             (k-step 12 v2 (vec "stat"))
+             (k-step 11 v2 (vec "slot"))
              (k-step 15 v2 (vec "gate" "MlRead" (cat "train_ep" (str (fx+ (vi v "ep") 1)) "_eval")))))))
       ((fx= pc 18) (end-epoch v))
       ((fx= pc 19) (next-epoch v))
@@ -179,10 +181,17 @@
         (k-step 35 v2 (vec "eval" (j/jget-vec v "hist" (vec)) fin))
         (k-step 35 v2 (vec "metrics" (j/jget-str cs "metrics" "") (j/json-true) (j/json-true))))))
 
-  ;; Browser Alien-ML training flow (see module header).
+  ;; Browser Alien-ML training flow (see module header); workers not ready or a denied train_browser gate only report.
   (def- sc-ml-train ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
     (cond
-      ((fx= pc 0)
+      ((and (fx= pc 0) (not (j/jget-bool live "ready" nil)))
+       (k-step 99 v (vec "status" "busy" "ML/Warehouse Workers still initializing...")))
+      ((fx= pc 0) (k-step 6 v (vec "gate" "MlWrite" "train_browser")))
+      ((and (fx= pc 6) (not (r-ok res)))
+       (k-step 99 v (vec "status" "err" (cat "AlienOS denied ML training: " (js-str res "error")))))
+      ((fx= pc 6) (k-step 7 v (vec "begin")))
+      ((fx= pc 99) (done-ok0))
+      ((fx= pc 7)
        (k-step 1 (put (put (put v "boot0" (vi live "boot")) "gen0" (vi live "gen")) "ckpt0" (vi live "ckpt"))
                (vec "rpc" (put (put (map) "type" "CHECK_CONFIG") "modelSrc" (j/jget-str v "modelSrc" "")))))
       ((fx= pc 1)
@@ -376,6 +385,9 @@
                 (hist (vec (put (put (put (map) "step" 0) "loss" (if (finite-p ll) ll 0.55)) "auc" (if (finite-p au) au 0.72)))))
            (k-step 4 v (vec "eval" (if (j/jget-bool v "seed" nil) hist (j/json-null)) d))))
         ((fx= pc 4) (k-step 5 v (vec "done" (get-or v "ev" nil))))
+        ((and (fx= pc 5) (j/jget-bool v "showStatus" nil))
+         (let ((ev (get-or v "ev" nil)))
+           (k-step 6 v (vec "status" "ok" (wac/app-val-eval-line ev) (ms1 ev)))))
         (t (k-done (put (ok-map) "ev" (get-or v "ev" nil)))))))
 
   ;; Status step: kind, message, and optional metrics text.
