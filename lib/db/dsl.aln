@@ -161,25 +161,25 @@
              (db.sql_render/PredEq ,pk-col-str (db.types/DbInt pk))
              nil -1 (db.sql_render/AggNone) "")))))
 
-  ;; Build the native 4x-unrolled i64-vec filtered-SUM helper and entrypoint defs shared by defquery-sum-ge macros.
+  ;; Build the native 4x-unrolled i64-vec filtered-SUM helper (tree-reduced for 4-way ILP) shared by defquery-sum-ge macros.
   (def- sum-ge-native-defs (qname)
     (let ((loop-fn (mksym (string-downcase (str qname)) "-loop")))
       (list
         `(def- ,loop-fn ((v i64-vec) (i i64) (n i64) (thresh i64) (acc i64)) -> i64
            (cond
              ((fx<= (fx+ i 4) n)
-              (let* ((x0 (i64-vec-ref v i))
-                     (x1 (i64-vec-ref v (fx+ i 1)))
-                     (x2 (i64-vec-ref v (fx+ i 2)))
-                     (x3 (i64-vec-ref v (fx+ i 3)))
-                     (a0 (if (fx>= x0 thresh) (fx+ acc x0) acc))
-                     (a1 (if (fx>= x1 thresh) (fx+ a0 x1) a0))
-                     (a2 (if (fx>= x2 thresh) (fx+ a1 x2) a1))
-                     (a3 (if (fx>= x3 thresh) (fx+ a2 x3) a2)))
-                (,loop-fn v (fx+ i 4) n thresh a3)))
+              (let* ((x0 (fx+ (i64-vec-ref v i) 0))
+                     (x1 (fx+ (i64-vec-ref v (fx+ i 1)) 0))
+                     (x2 (fx+ (i64-vec-ref v (fx+ i 2)) 0))
+                     (x3 (fx+ (i64-vec-ref v (fx+ i 3)) 0))
+                     (s0 (if (fx>= x0 thresh) x0 0))
+                     (s1 (if (fx>= x1 thresh) x1 0))
+                     (s2 (if (fx>= x2 thresh) x2 0))
+                     (s3 (if (fx>= x3 thresh) x3 0)))
+                (,loop-fn v (fx+ i 4) n thresh (fx+ acc (fx+ (fx+ s0 s1) (fx+ s2 s3))))))
              ((fx>= i n) acc)
              (t
-              (let ((x (i64-vec-ref v i)))
+              (let ((x (fx+ (i64-vec-ref v i) 0)))
                 (,loop-fn v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc))))))
         `(def ,qname ((col-v i64-vec) (thresh i64)) -> i64
            (,loop-fn col-v 0 (i64-vec-len col-v) thresh 0)))))

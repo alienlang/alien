@@ -108,11 +108,13 @@
   (def- rev-vals ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (fx>= i n) acc (rev-vals v (fx+ i 1) n (cons (at v i) acc))))
 
-  ;; Concatenation of rows l and r (fast-paths 2+2 rows without cons/reverse or extra Wasm32 runtime imports).
+  ;; Concatenation of rows l and r (fast-paths 2+2 and 4+2 rows without cons/reverse or apply vec).
   (def- row-concat ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
-    (if (and (fx= (len l) 2) (fx= (len r) 2))
-      (vec (at l 0) (at l 1) (at r 0) (at r 1))
-      (apply vec (reverse (rev-vals r 0 (len r) (rev-vals l 0 (len l) nil))))))
+    (let ((nl (len l)) (nr (len r)))
+      (cond
+        ((and (fx= nl 2) (fx= nr 2)) (vec (at l 0) (at l 1) (at r 0) (at r 1)))
+        ((and (fx= nl 4) (fx= nr 2)) (vec (at l 0) (at l 1) (at l 2) (at l 3) (at r 0) (at r 1)))
+        (t (apply vec (reverse (rev-vals r 0 nr (rev-vals l 0 nl nil))))))))
 
   ;; Vector of n NULLs (LEFT join padding).
   (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
@@ -650,7 +652,8 @@
       (res/Ok (make-aqlagg rcnt cnt isum 0.0 0.0 0 0
                 (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mn))
                 (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mx))))
-      (let ((v (col-at (car rows) col)))
+      (let* ((r (car rows))
+             (v (if (and (fx>= col 0) (fx< col (len r))) (at r col) (dbt/DbNull))))
         (match v
           (dbt/DbNull (agg-loop-int (cdr rows) col (fx+ rcnt 1) cnt isum mn mx))
           ((dbt/DbInt n)
@@ -926,8 +929,8 @@
   ;; True for a LEFT join.
   (def- left-p ((k AqlJoinKind)) -> bool (match k ((AqlLeft) t) ((AqlInner) nil)))
 
-  ;; Build key -> right rows (reverse arrival order); NULL / NaN keys are never inserted.
-  (def- hj-build ((rows (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))))
+  ;; Build key -> right rows (caller passes reversed right so buckets stay in forward arrival order; affine !map FBIP).
+  (def- hj-build ((rows (list (vec dbt/DbVal))) (ks (list i64)) (ht (!map str (list (vec dbt/DbVal)))))
       -> (map str (list (vec dbt/DbVal)))
     (if (null rows)
       ht
@@ -936,25 +939,44 @@
           (hj-build (cdr rows) ks ht)
           (hj-build (cdr rows) ks (put ht k (cons (car rows) (get-or ht k nil))))))))
 
-  ;; Fast 1-column DbInt hash build into (map i64 ...); returns nil on any non-DbInt/non-DbNull key to fall back.
-  (def- hj-build-i64 ((rows (list (vec dbt/DbVal))) (col i64) (ht (map i64 (list (vec dbt/DbVal)))))
+  ;; Fast 1-column DbInt hash build into affine (!map i64 ...) in forward arrival order; nil on non-DbInt/DbNull key.
+  (def- hj-build-i64 ((rows (list (vec dbt/DbVal))) (col i64) (ht (!map i64 (list (vec dbt/DbVal)))))
       -> (? (map i64 (list (vec dbt/DbVal))))
     (if (null rows)
       ht
       (let ((r (car rows)))
-        (match (col-at r col)
+        (match (if (and (fx>= col 0) (fx< col (len r))) (at r col) (dbt/DbNull))
           ((dbt/DbInt x) (hj-build-i64 (cdr rows) col (put ht x (cons r (get-or ht x nil)))))
           (dbt/DbNull (hj-build-i64 (cdr rows) col ht))
+          (_ nil)))))
+
+  ;; Fast 2-column DbInt hash build into nested i64 maps in forward arrival order; nil on any non-DbInt/DbNull key.
+  (def- hj-build-i64-2 ((rows (list (vec dbt/DbVal))) (c0 i64) (c1 i64)
+                        (ht (!map i64 (map i64 (list (vec dbt/DbVal))))))
+      -> (? (map i64 (map i64 (list (vec dbt/DbVal)))))
+    (if (null rows)
+      ht
+      (let* ((r (car rows)) (v0 (col-at r c0)))
+        (match v0
+          (dbt/DbNull (hj-build-i64-2 (cdr rows) c0 c1 ht))
+          ((dbt/DbInt x0)
+           (match (col-at r c1)
+             (dbt/DbNull (hj-build-i64-2 (cdr rows) c0 c1 ht))
+             ((dbt/DbInt x1)
+              (let* ((sub0 (get ht x0))
+                     (sub1 (if (null sub0) (put (map) x1 (list r)) (put sub0 x1 (cons r (get-or sub0 x1 nil))))))
+                (hj-build-i64-2 (cdr rows) c0 c1 (put ht x0 sub1))))
+             (_ nil)))
           (_ nil)))))
 
   ;; Emit l ++ r for every r in rs onto acc.
   (def- emit-pairs ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rs) acc (emit-pairs l (cdr rs) (cons (row-concat l (car rs)) acc))))
 
-  ;; Shared hit/outer-pad emitter for hash probe loops.
+  ;; Shared hit/outer-pad emitter for hash probe loops (buckets are pre-ordered in arrival order, zero per-probe reverse).
   (def- emit-hit ((l (vec dbt/DbVal)) (hits (list (vec dbt/DbVal))) (outer bool) (pad (vec dbt/DbVal))
                   (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (cond ((not (null hits)) (emit-pairs l (reverse hits) acc))
+    (cond ((not (null hits)) (emit-pairs l hits acc))
           (outer (cons (row-concat l pad) acc))
           (t acc)))
 
@@ -964,10 +986,18 @@
     (if (null ls)
       (reverse acc)
       (let* ((l (car ls))
-             (hits (match (if (and (fx>= col 0) (fx< col (len l))) (at l col) (dbt/DbNull))
-                     ((dbt/DbInt x) (get-or ht x nil))
-                     (_ nil))))
+             (hits (match (col-at l col) ((dbt/DbInt x) (get-or ht x nil)) (_ nil))))
         (hj-probe-i64 (cdr ls) col ht outer pad (emit-hit l hits outer pad acc)))))
+
+  ;; Fast 2-column DbInt hash probe against nested i64 maps (misses col0 in one integer lookup, zero string allocs).
+  (def- hj-probe-i64-2 ((ls (list (vec dbt/DbVal))) (c0 i64) (c1 i64) (ht (map i64 (map i64 (list (vec dbt/DbVal)))))
+                        (outer bool) (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls)
+      (reverse acc)
+      (let* ((l (car ls))
+             (sub (match (col-at l c0) ((dbt/DbInt x0) (get ht x0)) (_ nil)))
+             (hits (if (null sub) nil (match (col-at l c1) ((dbt/DbInt x1) (get-or sub x1 nil)) (_ nil)))))
+        (hj-probe-i64-2 (cdr ls) c0 c1 ht outer pad (emit-hit l hits outer pad acc)))))
 
   ;; Probe each left row in order, emitting matches in right arrival order (and LEFT padding).
   (def- hj-probe ((ls (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))) (outer bool)
@@ -977,16 +1007,30 @@
       (let* ((l (car ls)) (k (join-key l ks nil)) (hits (if (null k) nil (get-or ht k nil))))
         (hj-probe (cdr ls) ks ht outer pad (emit-hit l hits outer pad acc)))))
 
+  ;; Generic string-keyed hash join fallback (shared across 1-col/2-col non-DbInt and >=3-col joins).
+  (def- hj-generic ((left (list (vec dbt/DbVal))) (rrev (list (vec dbt/DbVal))) (lkeys (list i64)) (rkeys (list i64))
+                    (outer bool) (pad (vec dbt/DbVal))) -> (list (vec dbt/DbVal))
+    (hj-probe left lkeys (hj-build rrev rkeys (make-map)) outer pad nil))
+
   ;; O(N+M) equi hash join on lkeys = rkeys; rwidth is the right row width used for LEFT padding.
   (def aql-hash-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
                       (lkeys (list i64)) (rkeys (list i64)) (rwidth i64)) -> (list (vec dbt/DbVal))
     (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
-      (if (not (fx= (len lkeys) (len rkeys)))
-        (if outer (reverse (pad-all left pad nil)) nil)
-        (let ((ht-i (if (and (not (null lkeys)) (null (cdr lkeys))) (hj-build-i64 right (car rkeys) (map)) nil)))
-          (if (not (null ht-i))
-            (hj-probe-i64 left (car lkeys) ht-i outer pad nil)
-            (hj-probe left lkeys (hj-build right rkeys (map)) outer pad nil))))))
+      (cond
+        ((not (fx= (len lkeys) (len rkeys))) (if outer (reverse (pad-all left pad nil)) nil))
+        ((and (null right) (not outer)) nil)
+        (t
+         (let ((rrev (reverse right)) (nk (len lkeys)))
+           (cond
+             ((fx= nk 1)
+              (let ((ht-i (hj-build-i64 rrev (car rkeys) (make-map))))
+                (if (not (null ht-i)) (hj-probe-i64 left (car lkeys) ht-i outer pad nil)
+                  (hj-generic left rrev lkeys rkeys outer pad))))
+             ((fx= nk 2)
+              (let ((ht-2 (hj-build-i64-2 rrev (car rkeys) (car (cdr rkeys)) (make-map))))
+                (if (not (null ht-2)) (hj-probe-i64-2 left (car lkeys) (car (cdr lkeys)) ht-2 outer pad nil)
+                  (hj-generic left rrev lkeys rkeys outer pad))))
+             (t (hj-generic left rrev lkeys rkeys outer pad))))))))
 
   ;; Compare the join keys of l (columns lk) and r (columns rk).
   (def- jk-cmp ((l (vec dbt/DbVal)) (lk (list i64)) (r (vec dbt/DbVal)) (rk (list i64))) -> i64
