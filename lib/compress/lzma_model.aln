@@ -2,7 +2,7 @@
 ;;; After scratch lanes 0..15: is-match 16, rep families 208..255, is-rep0-long 256,
 ;;; distance slot 448, modeled suffix 704, alignment 818, lengths 834 and 1348,
 ;;; and literal contexts from 1862 (768 lanes each).
-(module lzma_model
+(module compress.lzma_model
   (export Props make-props props-lc props-lp props-pb props-code properties new-model as-u32 as-s32
           pos-state literal-base len-state literal-state match-state rep-state short-state)
 

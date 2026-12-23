@@ -1,12 +1,12 @@
 ;;; Linear inverse BWT (forward-only and bidirectional MLP=2/3/4 walkers, zero-raw in-place RLE1) and cyclic forward BWT.
-(module bzip2_bwt
+(module compress.bzip2_bwt
   (export inverse inverse-rle inverse-rle-trusted forward Bwt bwt-data bwt-orig
           scatter-lf scatter-lf-u8-at scatter-bi scatter-bi-u8 ensure-dst ensure-dst0
           walk-lf-solo walk-lf-pair walk-lf-pair-inplace walk-lf-tri walk-lf-quad
           walk-rle1-into walk-rle1-into-u8 walk-rle1-into-u8-at0 walk-rle1-resume walk-rle1-resume-at0
           walk-bi-quad walk-bi-solo rle1-expand-into rle1-expand-at0 rle1-expand-inplace
           mark-cuts unmark-cuts walk-cut12 rle1-expand-paged-at0)
-  (import bzip2_sort :as sort)
+  (import compress.bzip2_sort :as sort)
   (import result :as res)
 
   ;; Forward transform payload and the index of the unrotated input.

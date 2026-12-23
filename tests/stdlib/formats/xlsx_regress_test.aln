@@ -8,7 +8,7 @@
 (import doc.xlsx_formula :as xf)
 (import doc.xlsx_formula_parse :as xfp)
 (import doc.xlsx_xml_stream :as xxs)
-(import archive :as arc)
+(import compress.archive :as arc)
 (import result :as r)
 (import formats_test_helpers :as th)
 
