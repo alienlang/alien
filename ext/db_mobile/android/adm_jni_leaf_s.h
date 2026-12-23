@@ -26,6 +26,10 @@ ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_db_op(uint8_t *dbs_base, int64_t dbs_len, 
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c, int64_t d);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_claim_owner(uint64_t *tl, uint64_t *last);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_bytes_plan(int64_t kind, int64_t *io);
+ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,
+                                                int64_t *io);
+ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_open_pre(int64_t mode, int64_t out_len, int64_t mmap, int64_t verify,
+                                               int64_t fmt, int64_t *io);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_open_plan(uint8_t *u_base, int64_t u_len, int64_t mode, int64_t have,
                                                 int64_t req_w, int64_t mmap, int64_t verify, int64_t fmt,
                                                 int64_t defs, int64_t defs_len);

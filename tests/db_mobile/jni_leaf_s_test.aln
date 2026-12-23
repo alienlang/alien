@@ -181,6 +181,11 @@
     "  public static native boolean nativeMmapEnabled(long sh);\n"
     "  public static native byte[] nativeDbCreateSealed(long sh, String name, int dur, long bud, byte[] did, byte[] ar, long gid, byte[] sy, byte[] req, int[] st);\n"
     "  public static native long nativeDbOpenSealed(long sh, String name, boolean wr, byte[] did, byte[] ar, long gid, byte[] sy, long minGen, int[] fl);\n"
+    "  public static native byte[] nativeDbExecRaw(long db, byte[] req, int[] st);\n"
+    "  public static native byte[] nativeDbSyncSeal(long db, int dir, byte[] raw, int[] st);\n"
+    "  public static native byte[] nativeDbSyncPassSealed(long db, String peer, long pass, long budget, int[] meta);\n"
+    "  public static native byte[] nativeDbSyncStepSealed(long db, int role, String peer, byte[] env, long pt,\n"
+    "                                                     long maxRows, int[] meta);\n"
     "}\n"))
 
 ;; Encode a minimal valid 1-table ADMQ v1 OP-CREATE request (DUR_MODE_NONE for portable tmpfs/ext4 runs).
@@ -254,6 +259,24 @@
     "    chk(db > 0 && fl[0] == 0 && fl[1] == 1, 31);\n"
     "    chk(AlienDBNative.nativeShellDestroy(sh) == -5, 32);\n"
     "    chk(AlienDBNative.nativeSetSegFormat(db, 0) == -1 && AlienDBNative.nativeSetSegFormat(db, 2) == 0, 33);\n"
+    "    /* Wave 10O byte-op preamble: short status/meta arrays, empty request, and sync-step role/budget checks */\n"
+    "    int[] s0 = new int[0]; int[] m1 = new int[]{77}; int[] m3 = new int[]{77, 78, 79};\n"
+    "    chk(AlienDBNative.nativeDbSyncSeal(db, 0, req1, s0) == null, 41);\n"
+    "    chk(AlienDBNative.nativeDbSyncSeal(db, 0, req1, null) == null, 41);\n"
+    "    chk(AlienDBNative.nativeDbSyncStepSealed(db, 0, \"p\", req1, 0L, 0L, m1) == null && m1[0] == -1, 42);\n"
+    "    m1[0] = 77; chk(AlienDBNative.nativeDbSyncPassSealed(db, \"p\", 1L, 1L, m1) == null && m1[0] == -1, 43);\n"
+    "    byte[] r44 = AlienDBNative.nativeDbSyncStepSealed(db, 2, \"p\", req1, 0L, 0L, m3);\n"
+    "    chk(r44 == null && m3[0] == -1 && m3[1] == 0, 44);\n"
+    "    m3[0] = 77; byte[] r45 = AlienDBNative.nativeDbSyncStepSealed(db, 1, \"p\", req1, -1L, 0L, m3);\n"
+    "    chk(r45 == null && m3[0] == -1, 45);\n"
+    "    m3[0] = 77; byte[] r46 = AlienDBNative.nativeDbSyncStepSealed(db, 0, \"p\", req1, 0L, -1L, m3);\n"
+    "    chk(r46 == null && m3[0] == -1, 46);\n"
+    "    chk(AlienDBNative.nativeDbExecRaw(db, new byte[0], st) == null && st[0] == -1, 47);\n"
+    "    /* Wave 10O open preamble: short opts2 flags untouched, short sealed flags get BAD_ARG in element 0 */\n"
+    "    m1[0] = 77; long o48 = AlienDBNative.nativeOpenWithOpts2(sh, \"live_db\", true, 0, 0, 0, null, m1);\n"
+    "    chk(o48 == 0 && m1[0] == 77, 48);\n"
+    "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"live_db\", true, 0, 0, 0, null, null) == 0, 49);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 0L, m1) == 0 && m1[0] == -1, 50);\n"
     "    chk(AlienDBNative.nativeMappedSegmentCount(db) >= 0 && AlienDBNative.nativePollDurabilityLoss(db, pr) == 0, 34);\n"
     "    final int[] thRc = new int[3];\n"
     "    Thread t = new Thread(() -> {\n"
@@ -267,6 +290,8 @@
     "    chk(AlienDBNative.nativeDbClose(db) == -1, 37);\n"
     "    long db2 = AlienDBNative.nativeOpenWithOpts2(sh, \"live_db\", true, 1, 1, 2, null, fl);\n"
     "    chk(db2 > 0 && db2 != db && fl[0] == 0 && AlienDBNative.nativeDbClose(db2) == 0, 38);\n"
+    "    long db3 = AlienDBNative.nativeDbOpen(sh, \"live_db\", true, null);\n"
+    "    chk(db3 > 0 && AlienDBNative.nativeDbClose(db3) == 0, 51);\n"
     "    chk(AlienDBNative.nativeDbDestroy(sh, \"live_db\") == 0, 39);\n"
     "    chk(AlienDBNative.nativeShellDestroy(sh) == 0 && AlienDBNative.nativeShellDestroy(sh) == -1, 40);\n"
     "    System.out.println(\"[OK] jni_leaf_s_test (live -Xcheck:jni JVM E2E against real libaliendb_mobile.so)\");\n"
@@ -493,6 +518,7 @@
     "  int r = test_handles_utf8_bridge(); if (r) return r;\n"
     "  r = test_dur_slots_and_args(); if (r) return r;\n"
     "  r = test_shell_plans(); if (r) return r;\n"
+    "  r = test_shell_pre(); if (r) return r;\n"
     "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
@@ -557,6 +583,94 @@
     "  CHK(adm_jni_s_seal_cfg(kw, 160, 0, -1, 0) == -1 && adm_jni_s_seal_cfg(kw, 160, -1, 0, 0) == -1, 111);\n"
     "  return 0;\n}\n\n"))
 
+;; Unit test C source part 4: reference models of the pre-Wave-10O adm_jni.c byte-op and open preambles
+;; (built on the independent lib leaves adm_jni_s_bytes_plan and adm_jni_s_check_args modes 3 and 6).
+(def- unit-c-part4-ref () -> str
+  (cat
+    "static int64_t ref_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,\n"
+    "                             int64_t *plan, int64_t *w) {\n"
+    "  *w = 0;\n"
+    "  if (adm_jni_s_bytes_plan(kind, plan) != 0) return -1;\n"
+    "  int64_t n = (plan[0] & 4) != 0 ? 3 : 1;\n"
+    "  if (n == 3 && out_len < 3) { *w = 1; return -1; }\n"
+    "  if ((plan[0] & 8) != 0 && out_len < 1) return -1;\n"
+    "  *w = n;\n"
+    "  return (plan[0] & 32) == 0 ? 0 : adm_jni_s_check_args(6, role, x, y, 0);\n"
+    "}\n"
+    "static int64_t ref_open_pre(int64_t mode, int64_t out_len, int64_t mm, int64_t ver, int64_t fmt, int64_t *w) {\n"
+    "  *w = 0;\n"
+    "  if (mode < 1 || mode > 4) return -1;\n"
+    "  if (mode != 1 && out_len < 3) { if (mode == 4) *w = 1; return -1; }\n"
+    "  *w = 3;\n"
+    "  return adm_jni_s_check_args(3, mm, ver, fmt, mode == 3 ? 1 : 0);\n"
+    "}\n"
+    "static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;\n"
+    "static int64_t rnd_val(void) {\n"
+    "  static const int64_t pick[16] = {INT64_MIN, -4294967296LL, INT32_MIN, -3, -2, -1, 0, 1,\n"
+    "                                   2, 3, 4, 7, 8, INT32_MAX, 4294967296LL, INT64_MAX};\n"
+    "  g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;\n"
+    "  uint64_t r = g_rng;\n"
+    "  if ((r & 3u) == 0u) return (int64_t)(r >> 2) - (int64_t)(1ULL << 61);\n"
+    "  return pick[(r >> 2) & 15u];\n"
+    "}\n"
+    "static int chk_bytes_pre(int64_t k, int64_t ol, int64_t ro, int64_t x, int64_t y) {\n"
+    "  int64_t io[4] = {-7, -7, -7, -7}, rp[3] = {-7, -7, -7}, rw = -7;\n"
+    "  int64_t got = adm_jni_s_bytes_pre(k, ol, ro, x, y, io), want = ref_bytes_pre(k, ol, ro, x, y, rp, &rw);\n"
+    "  if (got != want || io[3] != rw) return 1;\n"
+    "  return (k >= 0 && k <= 7 && (io[0] != rp[0] || io[1] != rp[1] || io[2] != rp[2])) ? 1 : 0;\n"
+    "}\n"
+    "static int chk_open_pre(int64_t m, int64_t ol, int64_t mm, int64_t ve, int64_t fm) {\n"
+    "  int64_t w = -7, rw = -7;\n"
+    "  int64_t got = adm_jni_s_open_pre(m, ol, mm, ve, fm, &w), want = ref_open_pre(m, ol, mm, ve, fm, &rw);\n"
+    "  return (got != want || w != rw) ? 1 : 0;\n"
+    "}\n\n"))
+
+;; Unit test C source part 4: exhaustive grid + 200k-case randomized differential and fail-closed edges for the
+;; Wave 10O adm_jni_s_bytes_pre / adm_jni_s_open_pre JNI preamble leaves.
+(def- unit-c-part4 () -> str
+  (cat
+    (unit-c-part4-ref)
+    "static int test_shell_pre(void) {\n"
+    "  static const int64_t sm[7] = {INT64_MIN, -1, 0, 1, 2, 3, INT64_MAX};\n"
+    "  for (int64_t k = -2; k <= 9; k++)\n"
+    "    for (int64_t ol = -1; ol <= 4; ol++)\n"
+    "      for (int a = 0; a < 7; a++)\n"
+    "        for (int b = 0; b < 7; b++)\n"
+    "          for (int c = 0; c < 7; c++) {\n"
+    "            CHK(chk_bytes_pre(k, ol, sm[a], sm[b], sm[c]) == 0, 120);\n"
+    "            CHK(chk_open_pre(k - 1, ol, sm[a], sm[b], sm[c]) == 0, 121);\n"
+    "          }\n"
+    "  for (int i = 0; i < 200000; i++) {\n"
+    "    int64_t k = rnd_val(), ol = rnd_val(), a = rnd_val(), b = rnd_val(), c = rnd_val();\n"
+    "    CHK(chk_bytes_pre(k, ol, a, b, c) == 0 && chk_bytes_pre(k & 7, ol, a, b, c) == 0, 122);\n"
+    "    CHK(chk_open_pre(k, ol, a, b, c) == 0 && chk_open_pre((k & 3) + 1, ol, a, b, c) == 0, 123);\n"
+    "  }\n"
+    "  /* Fail-closed edges: NULL io, bad kind/mode, short arrays, and exact width/plan values. */\n"
+    "  int64_t io[4] = {9, 9, 9, 9}, w = 9;\n"
+    "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1 && adm_jni_s_open_pre(1, 3, 0, 0, 0, NULL) == -1, 124);\n"
+    "  CHK(adm_jni_s_bytes_pre(8, 3, 0, 0, 0, io) == -1 && io[0] == 9 && io[3] == 0, 125);\n"
+    "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1 && io[3] == 0, 125);\n"
+    "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 1 && io[1] == -11, 126);\n"
+    "  CHK(io[2] == -2 && io[3] == 1, 126);\n"
+    "  CHK(adm_jni_s_bytes_pre(4, 0, 0, 0, 0, io) == -1 && io[3] == 0, 127);\n"
+    "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 9 && io[3] == 1, 127);\n"
+    "  CHK(adm_jni_s_bytes_pre(6, 2, 0, -1, -1, io) == -1 && io[3] == 1, 128);\n"
+    "  CHK(adm_jni_s_bytes_pre(6, 3, 0, -1, -1, io) == 0 && io[3] == 3, 128);\n"
+    "  CHK(adm_jni_s_bytes_pre(7, 3, 2, 0, 0, io) == -1 && io[3] == 3 && io[0] == 39, 129);\n"
+    "  CHK(adm_jni_s_bytes_pre(7, 3, -1, 0, 0, io) == -1 && adm_jni_s_bytes_pre(7, 3, 1, 0, -1, io) == -1, 129);\n"
+    "  CHK(adm_jni_s_bytes_pre(7, 3, 1, INT64_MAX, INT64_MAX, io) == 0 && io[3] == 3, 129);\n"
+    "  CHK(adm_jni_s_open_pre(0, 3, 0, 0, 0, &w) == -1 && w == 0, 130);\n"
+    "  CHK(adm_jni_s_open_pre(5, 3, 0, 0, 0, &w) == -1 && w == 0, 130);\n"
+    "  CHK(adm_jni_s_open_pre(1, 0, 0, 3, 3, &w) == 0 && w == 3, 131);\n"
+    "  CHK(adm_jni_s_open_pre(1, 0, 3, 0, 0, &w) == -1 && w == 3, 131);\n"
+    "  CHK(adm_jni_s_open_pre(2, 2, 0, 0, 0, &w) == -1 && w == 0, 132);\n"
+    "  CHK(adm_jni_s_open_pre(3, 2, 0, 0, 0, &w) == -1 && w == 0, 132);\n"
+    "  CHK(adm_jni_s_open_pre(4, 2, 0, 0, 0, &w) == -1 && w == 1, 133);\n"
+    "  CHK(adm_jni_s_open_pre(2, 3, 2, 9, 9, &w) == 0 && w == 3, 134);\n"
+    "  CHK(adm_jni_s_open_pre(3, 3, 2, 2, 3, &w) == -1 && adm_jni_s_open_pre(3, 3, 2, -1, 0, &w) == -1, 135);\n"
+    "  CHK(adm_jni_s_open_pre(3, 3, 2, 2, 2, &w) == 0 && adm_jni_s_open_pre(4, 3, -1, 0, 0, &w) == -1, 135);\n"
+    "  return 0;\n}\n\n"))
+
 ;; Run C99/C11 header parity, real .so + JVM -Xcheck:jni, and O2 + ASan/UBSan + Valgrind unit runs.
 (def- run-host-checks ((root str) (wd str) (hdr str) (hdr2 str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
@@ -575,7 +689,7 @@
                       c99-1))
                (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj obj2) -1))
                (src (sh/path-join wd "adm_jni_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part2))))
+               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4) (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
