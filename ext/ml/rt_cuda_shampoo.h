@@ -1,14 +1,18 @@
 #ifndef ALIEN_ML_RT_CUDA_SHAMPOO_H
 #define ALIEN_ML_RT_CUDA_SHAMPOO_H
 
-#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4A_LEAVES)
-#error "rt_cuda_shampoo.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_shampoo_leaves.o on PTX builds"
+#ifndef ALIEN_ML_HAVE_W4A_LEAVES
+#error "rt_cuda_shampoo.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_shampoo_leaves.o"
+#endif
+#ifndef ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES
+#error "ext/ml/rt_cuda_shampoo.h requires -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES and rt_w10d_cuda_shampoo_cg_leaves_{a,b}.o"
 #endif
 
-/* Opt-in optimizer C API (thin C11 CUDA + FP math shell).
+/* Opt-in optimizer C API (thin C11 CUDA + vectorized CPU FP math shell).
  * Bit-exact IEEE-754 F32/BF16/F16 codec, hyperparameter/options/sparse/root/step
- * validation, Shampoo block sharding & layout planning, and cuBLASLt GEMM cache
- * planning live in freestanding Typed Alien-S (ext/ml/kernels/rt_cuda_shampoo_leaves.aln). */
+ * validation, Shampoo block sharding & layout planning, cuBLASLt GEMM cache
+ * planning, graft-rate convergence, and host launch/root/block/dispatch planners
+ * live in freestanding Typed Alien-S (rt_cuda_shampoo_leaves.aln & rt_w10d_cuda_shampoo_cg_leaves_a.aln). */
 #include <dlfcn.h>
 #include <math.h>
 #include <stdbool.h>
@@ -83,15 +87,16 @@ typedef struct {
     uint32_t slot, hit, ct, first, second, ba, ca, bb, cb, next;
 } rt_shampoo_gemm_out;
 
-/* ABI layout & enum pins matching struct-layout definitions in rt_cuda_shampoo_leaves.aln. */
+/* ABI layout & enum pins matching struct-layout definitions in rt_cuda_shampoo_leaves.aln & rt_w10d_cuda_shampoo_cg_leaves_a.aln. */
 _Static_assert(sizeof(rt_shampoo_adam_args) == 48 && offsetof(rt_shampoo_adam_args, gamma2) == 44, "adam args ABI");
 _Static_assert(sizeof(rt_adam_clippy_options_t) == 40 && offsetof(rt_adam_clippy_options_t, step) == 32, "adam opts ABI");
 _Static_assert(sizeof(rt_adam_clippy_v3_options_t) == 48 && offsetof(rt_adam_clippy_v3_options_t, flags) == 40 &&
                offsetof(rt_adam_clippy_v3_options_t, reserved) == 44, "adam v3 opts ABI");
 _Static_assert(sizeof(rt_shampoo_options_t) == 28 && offsetof(rt_shampoo_options_t, graft) == 20 &&
                offsetof(rt_shampoo_options_t, root_iterations) == 24, "shampoo opts ABI");
-_Static_assert(sizeof(rt_shampoo_block) == 24 && offsetof(rt_shampoo_block, offset) == 8 &&
-               offsetof(rt_shampoo_block, nr) == 16 && offsetof(rt_shampoo_block, nc) == 20, "shampoo block ABI");
+_Static_assert(sizeof(rt_shampoo_block) == 24 && offsetof(rt_shampoo_block, index) == 0 &&
+               offsetof(rt_shampoo_block, offset) == 8 && offsetof(rt_shampoo_block, nr) == 16 &&
+               offsetof(rt_shampoo_block, nc) == 20, "shampoo block ABI");
 _Static_assert(sizeof(rt_shampoo_step_meta) == 24 && offsetof(rt_shampoo_step_meta, failed) == 20, "step meta ABI");
 _Static_assert(sizeof(rt_shampoo_sparse_req) == 32 && offsetof(rt_shampoo_sparse_req, wd) == 28, "sparse req ABI");
 _Static_assert(sizeof(rt_shampoo_plan) == 56 && offsetof(rt_shampoo_plan, pitch) == 24 &&
@@ -101,7 +106,7 @@ _Static_assert(sizeof(rt_shampoo_gemm_out) == 40 && offsetof(rt_shampoo_gemm_out
 _Static_assert(RT_SHAMPOO_F32 == 0 && RT_SHAMPOO_BF16 == 1 && RT_SHAMPOO_F16 == 2 &&
                RT_SHAMPOO_ADAM == 0 && RT_SHAMPOO_RMSPROP == 1 &&
                CUDA_R_64F == 1 && CUBLAS_COMPUTE_32F == 68 && CUBLAS_COMPUTE_64F == 70 &&
-               CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1, "Shampoo / cuBLASLt enum mismatch");
+               CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1 && RT_SHAMPOO_REDUCTION_BLOCKS == 1024u, "Shampoo ABI");
 
 #include "rt_cuda_shampoo_ptx.h"
 
@@ -189,7 +194,6 @@ typedef struct rt_cuda_shampoo_state {
     CUdeviceptr dev_state, dev_scratch;
 } rt_cuda_shampoo_state_t;
 
-#ifdef ALIEN_ML_HAVE_W4A_LEAVES
 extern int64_t w4a_sh_read_f32_bits(const uint8_t *buf, int64_t blen, int64_t idx, int64_t dtype);
 extern int64_t w4a_sh_narrow_u16(int64_t f32_bits, int64_t dtype);
 extern int64_t w4a_sh_adam_valid(int64_t dtype, const uint8_t *opts, int64_t olen, int64_t is_v3);
@@ -203,6 +207,14 @@ extern int64_t w4a_sh_block_layout(int64_t nr, int64_t nc, uint8_t *out, int64_t
 extern int64_t w4a_sh_plan_state(uint8_t *plan, int64_t plen);
 extern int64_t w4a_sh_fill_blocks(uint8_t *plan, int64_t plen, uint8_t *tiles, int64_t tlen);
 extern int64_t w4a_sh_gemm_cache_plan(const uint8_t *keys, int64_t klen, const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w10d_sh_graft_rate(const uint8_t *norms, int64_t nlen, int64_t lr_bits, int64_t eps_bits, uint8_t *out, int64_t olen);
+extern int64_t w10d_sh_plan_adam_v3_launch(int64_t red, int64_t cnt, int64_t fl, int64_t grid, int64_t mask);
+extern int64_t w10d_sh_plan_norm_launch(int64_t grid, int64_t dt);
+extern int64_t w10d_sh_plan_root_cfg(int64_t buf, int64_t red, int64_t pitch, int64_t n, int64_t p, int64_t lfp,
+                                     uint8_t *ou, int64_t oul, uint8_t *of, int64_t ofl);
+extern int64_t w10d_sh_plan_block_addrs(const uint8_t *blk, int64_t bl, const uint8_t *offs, int64_t ol,
+                                        int64_t sb, int64_t sc, int64_t rb, int64_t pitch, uint8_t *out, int64_t outl);
+extern int64_t w10d_sh_plan_step_dispatch(int64_t step, int64_t cnt, int64_t fl, int64_t gr, int64_t ver);
 
 static inline float rt_shampoo_bits_f32(uint32_t bits) { float f; memcpy(&f, &bits, sizeof(f)); return f; }
 static inline uint32_t rt_shampoo_f32_bits(float f) { uint32_t bits; memcpy(&bits, &f, sizeof(bits)); return bits; }
@@ -246,19 +258,6 @@ static inline double rt_shampoo_step_f64(float m, float vv, const rt_shampoo_ada
     return (double)p->lr * (((double)m / (double)p->bc1) / (sqrt((double)vv / (double)p->bc2) + (double)p->eps));
 }
 
-static inline double rt_shampoo_limit_f64(float w, const rt_shampoo_adam_args *p) {
-    return (double)p->gamma1 * fabs((double)w) + (double)p->gamma2;
-}
-
-static inline double rt_shampoo_clip_ratio_f64(double step, double limit) {
-    double a = fabs(step);
-    return limit == 0.0 ? ((a > 0.0) ? (double)INFINITY : a) : (a / limit);
-}
-
-static inline double rt_shampoo_clip_scale_f64(double max_ratio) {
-    return max_ratio > 1.0 ? (1.0 / max_ratio) : (isnan(max_ratio) ? max_ratio : 1.0);
-}
-
 static inline rt_shampoo_status_t rt_cpu_adam_clippy_step(float *weights, uint16_t *shadow,
         const void *grad, float *m, float *v, float *v_max, uint32_t count,
         rt_shampoo_dtype_t dtype, const rt_adam_clippy_options_t *o) {
@@ -292,9 +291,12 @@ static inline rt_shampoo_status_t rt_cpu_adam_clippy_v3_step(float *weights, uin
         float w = weights[i], g = p.scale * rt_shampoo_read(grad, i, dtype), mi = m[i], vi = v[i];
         float vv = rt_shampoo_moments(g, &mi, &vi, &p);
         if (v_max) vv = rt_shampoo_fmax_nan(v_max[i], vv);
-        max_ratio = rt_shampoo_fmax_nan_f64(max_ratio, rt_shampoo_clip_ratio_f64(rt_shampoo_step_f64(mi, vv, &p), rt_shampoo_limit_f64(w, &p)));
+        double a = fabs(rt_shampoo_step_f64(mi, vv, &p));
+        double lim = (double)p.gamma1 * fabs((double)w) + (double)p.gamma2;
+        double ratio = lim == 0.0 ? ((a > 0.0) ? (double)INFINITY : a) : (a / lim);
+        max_ratio = rt_shampoo_fmax_nan_f64(max_ratio, ratio);
     }
-    double clip_scale = rt_shampoo_clip_scale_f64(max_ratio);
+    double clip_scale = max_ratio > 1.0 ? (1.0 / max_ratio) : (isnan(max_ratio) ? max_ratio : 1.0);
     for (uint32_t i = 0; i < count; ++i) {
         float w = weights[i], g = p.scale * rt_shampoo_read(grad, i, dtype);
         float vv = rt_shampoo_moments(g, m + i, v + i, &p);
@@ -355,7 +357,10 @@ static inline bool rt_shampoo_check_iteration(unsigned iter, unsigned limit) {
     return w4a_sh_check_iter((int64_t)iter, (int64_t)limit) != 0;
 }
 
-static inline rt_shampoo_status_t rt_shampoo_cpu_root(float *out, const void *a, unsigned n,
+#ifndef __clang__ /* loop layout */
+__attribute__((optimize("align-loops=32")))
+#endif
+static __attribute__((noinline, aligned(64))) rt_shampoo_status_t rt_shampoo_cpu_root(float *out, const void *a, unsigned n,
         unsigned p, unsigned limit, float eps, bool fp64, double *buf) {
     size_t nn = (size_t)n * n;
     double *m = buf, *x = m + nn, *t = x + nn, *y = t + nn, *z = y + nn, *w = z + nn, *j = w + nn, norm = 0;
@@ -501,7 +506,7 @@ static inline rt_shampoo_status_t rt_shampoo_lt_open(rt_cuda_shampoo_t *cu) {
     static const char *const libs[] = { "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so.11", "libcublasLt.so" };
     int version = 0;
     if (cu->cuDriverGetVersion(&version) != CUDA_SUCCESS) return RT_SHAMPOO_BACKEND;
-    for (unsigned i = version >= 13000 ? 0 : 1; i < 4u; ++i) {
+    for (unsigned i = (unsigned)w10d_sh_plan_step_dispatch(0, 0, 32, 0, (int64_t)(uint32_t)version); i < 4u; ++i) {
         lt->lib = dlopen(libs[i], RTLD_LOCAL | RTLD_NOW);
         if (!lt->lib) continue;
 #define RT_SH_LT(member, name) rt_shampoo_load_symbol(lt->lib, #name, &lt->member, sizeof(lt->member))
@@ -585,43 +590,42 @@ static inline rt_shampoo_status_t rt_cuda_adam_clippy_step(rt_cuda_shampoo_t *cu
 static inline rt_shampoo_status_t rt_cuda_adam_clippy_v3_step(rt_cuda_shampoo_t *cu, CUdeviceptr weights,
         CUdeviceptr shadow, CUdeviceptr grad, CUdeviceptr m, CUdeviceptr v, CUdeviceptr v_max,
         uint32_t count, rt_shampoo_dtype_t dtype, const rt_adam_clippy_v3_options_t *o) {
-    if (!cu || !rt_shampoo_adam_v3_valid(dtype, o) || (count && (!weights || !grad || !m || !v))) return RT_SHAMPOO_INVALID;
-    if ((o->flags & RT_ADAM_CLIPPY_FLAG_TENSORWISE) == 0u)
-        return rt_cuda_adam_clippy_step(cu, weights, shadow, grad, m, v, v_max, count, dtype, &o->base);
-    if (!count) return RT_SHAMPOO_OK;
+    uint32_t agrid = rt_shampoo_grid(count);
+    int64_t mask = (cu ? 1 : 0) | (rt_shampoo_adam_v3_valid(dtype, o) ? 2 : 0) | ((weights && grad && m && v) ? 4 : 0);
+    int64_t pl = w10d_sh_plan_adam_v3_launch(cu ? (int64_t)cu->reduce : 0, (int64_t)count, o ? (int64_t)o->flags : 0, (int64_t)agrid, mask);
+    if (pl < 0) return RT_SHAMPOO_INVALID;
+    if (pl == 0) return RT_SHAMPOO_OK;
+    if (pl == 1) return rt_cuda_adam_clippy_step(cu, weights, shadow, grad, m, v, v_max, count, dtype, &o->base);
     const rt_adam_clippy_options_t *b = &o->base;
     rt_shampoo_adam_args p = rt_shampoo_adam_constants(b->lr, b->beta1, b->beta2, b->eps,
         b->weight_decay, b->grad_scale, b->gamma1, b->gamma2, b->step);
-    uint32_t dt = dtype, grid = rt_shampoo_grid(count);
-    if (grid > RT_SHAMPOO_REDUCTION_BLOCKS) grid = RT_SHAMPOO_REDUCTION_BLOCKS;
-    CUdeviceptr partial_out = cu->reduce;
+    uint32_t dt = dtype, grid = (uint32_t)((pl >> 4) & 0xffff);
+    CUdeviceptr partial_out = cu->reduce, max_ratio_ptr = cu->reduce + (CUdeviceptr)(pl >> 20);
     void *max_args[] = {&weights, &grad, &m, &v, &v_max, &partial_out, &count, &dt, &p};
     rt_shampoo_status_t rc = rt_shampoo_launch(cu, RT_SH_ADAM_TW_MAX, grid, max_args);
     if (rc != RT_SHAMPOO_OK) return rc;
-    CUdeviceptr max_ratio_ptr = partial_out;
-    if (grid > 1u) {
-        max_ratio_ptr = cu->reduce + (CUdeviceptr)(RT_SHAMPOO_REDUCTION_BLOCKS * sizeof(double));
+    if ((pl & 15) == 3) {
         void *red_args[] = {&partial_out, &max_ratio_ptr, &grid};
         if ((rc = rt_shampoo_launch(cu, RT_SH_ADAM_TW_REDUCE, 1u, red_args)) != RT_SHAMPOO_OK) return rc;
     }
     void *apply_args[] = {&weights, &shadow, &grad, &m, &v, &v_max, &max_ratio_ptr, &count, &dt, &p};
-    return rt_shampoo_launch(cu, RT_SH_ADAM_TW_APPLY, rt_shampoo_grid(count), apply_args);
+    return rt_shampoo_launch(cu, RT_SH_ADAM_TW_APPLY, agrid, apply_args);
 }
 
 static inline rt_shampoo_status_t rt_shampoo_gpu_norm(rt_cuda_shampoo_t *cu, CUdeviceptr out,
         CUdeviceptr data, uint32_t count, uint32_t dt, uint32_t diag) {
-    uint32_t grid = rt_shampoo_grid(count), sum = 0;
-    if (grid > RT_SHAMPOO_REDUCTION_BLOCKS) grid = RT_SHAMPOO_REDUCTION_BLOCKS;
-    if (grid <= 1) {
-        void *args[] = {&data, &out, &count, &dt, &diag, &sum};
-        return rt_shampoo_launch(cu, RT_SH_NORM, 1, args);
-    }
-    void *args[] = {&data, &cu->reduce, &count, &dt, &diag, &sum};
+    int64_t g = w10d_sh_plan_norm_launch((int64_t)rt_shampoo_grid(count), (int64_t)dt);
+    if (g < 0) return RT_SHAMPOO_INVALID;
+    uint32_t sum = 0u, grid = (uint32_t)g;
+    CUdeviceptr dst1 = grid > 1u ? cu->reduce : out;
+    void *args[] = {&data, &dst1, &count, &dt, &diag, &sum};
     rt_shampoo_status_t rc = rt_shampoo_launch(cu, RT_SH_NORM, grid, args);
-    if (rc != RT_SHAMPOO_OK) return rc;
-    dt = 3; diag = 0; sum = 1;
+    if (rc != RT_SHAMPOO_OK || grid <= 1u) return rc;
+    dt = 3u;
+    diag = 0u;
+    sum = 1u;
     void *final[] = {&cu->reduce, &out, &grid, &dt, &diag, &sum};
-    return rt_shampoo_launch(cu, RT_SH_NORM, 1, final);
+    return rt_shampoo_launch(cu, RT_SH_NORM, 1u, final);
 }
 
 static inline rt_shampoo_status_t rt_cuda_grad_norm_sq(rt_cuda_shampoo_t *cu, CUdeviceptr out,
@@ -657,33 +661,43 @@ static inline rt_shampoo_status_t rt_shampoo_read_sums(rt_cuda_shampoo_t *cu, CU
 
 static inline rt_shampoo_status_t rt_shampoo_gpu_root(rt_cuda_shampoo_t *cu, CUdeviceptr out,
         CUdeviceptr a, unsigned n, unsigned p, unsigned limit, float eps, bool fp64, CUdeviceptr buf, size_t pitch) {
-    size_t stride = pitch * sizeof(double);
-    CUdeviceptr m = buf, x = m + stride, t = x + stride, y = t + stride, z = y + stride;
-    CUdeviceptr w = z + stride, j = w + stride, sum = cu->reduce + RT_SHAMPOO_REDUCTION_BLOCKS * sizeof(double);
+    uint64_t rp[10] = {0};
+    double rc3[3] = {0};
+    if (!rt_shampoo_root_valid(n, p, limit) || pitch < rt_shampoo_pitch((size_t)n * n) ||
+        w10d_sh_plan_root_cfg((int64_t)buf, (int64_t)cu->reduce, (int64_t)pitch, (int64_t)n, (int64_t)p,
+                              (int64_t)limit | ((int64_t)(fp64 ? 1 : 0) << 32),
+                              (uint8_t *)rp, 80, (uint8_t *)rc3, 24) != 0)
+        return RT_SHAMPOO_INVALID;
+    CUdeviceptr m = rp[0], x = rp[1], y = rp[3], j = rp[6], old;
+    uint32_t eff_lim = (uint32_t)rp[8], nn = (uint32_t)rp[9];
     double norm;
-    RT_SH_TRY(rt_shampoo_matrix(cu, a, m, n, fp64 ? 4u : 0u, 0, eps));
-    RT_SH_TRY(rt_shampoo_gpu_norm(cu, sum, m, n * n, 3, 0));
-    RT_SH_TRY(rt_shampoo_read_sums(cu, sum, &norm, 1));
+    RT_SH_TRY(rt_shampoo_matrix(cu, a, m, n, (uint32_t)(rp[8] >> 32), 0, eps));
+    RT_SH_TRY(rt_shampoo_gpu_norm(cu, rp[7], m, nn, 3, 0));
+    RT_SH_TRY(rt_shampoo_read_sums(cu, rp[7], &norm, 1));
     norm = sqrt(norm);
     if (!(norm > 0) || !isfinite(norm)) return RT_SHAMPOO_NO_CONVERGENCE;
     RT_SH_TRY(rt_shampoo_matrix(cu, m, y, n, 1, 0.5 / norm, 0));
-    CUdeviceptr old = m; m = y; y = old;
+    old = m;
+    m = y;
+    y = old;
     RT_SH_TRY(rt_shampoo_matrix(cu, 0, x, n, 3, 0, 0));
-    if (!limit) limit = RT_SHAMPOO_MAX_ITERATIONS;
-    for (unsigned iter = 1; iter <= limit; ++iter) {
-        RT_SH_TRY(rt_shampoo_matrix(cu, m, t, n, 1, -0.5 / p, 1. + 1. / p));
-        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, x, t, y, 1, 0));
-        CUdeviceptr s = t;
-        if (p == 4) { RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, t, t, z, 1, 0)); s = z; }
-        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, s, m, w, 1, 0));
-        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, w, s, j, 1, 0));
+    for (unsigned iter = 1; iter <= eff_lim; ++iter) {
+        RT_SH_TRY(rt_shampoo_matrix(cu, m, rp[2], n, 1, rc3[0], rc3[1]));
+        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, x, rp[2], y, 1, 0));
+        CUdeviceptr s = rp[2];
+        if (p == 4) {
+            RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, rp[2], rp[2], rp[4], 1, 0));
+            s = rp[4];
+        }
+        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, s, m, rp[5], 1, 0));
+        RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, n, n, n, 0, 0, rp[5], s, j, 1, 0));
         old = x; x = y; y = old; old = m; m = j; j = old;
-        if (!rt_shampoo_check_iteration(iter, limit)) continue;
+        if (!rt_shampoo_check_iteration(iter, eff_lim)) continue;
         double residual;
-        RT_SH_TRY(rt_shampoo_gpu_norm(cu, sum, m, n * n, 3, n + 1));
-        RT_SH_TRY(rt_shampoo_read_sums(cu, sum, &residual, 1));
+        RT_SH_TRY(rt_shampoo_gpu_norm(cu, rp[7], m, nn, 3, (uint32_t)(rp[9] >> 32)));
+        RT_SH_TRY(rt_shampoo_read_sums(cu, rp[7], &residual, 1));
         if (!isfinite(residual)) break;
-        if (residual <= n * 1e-20) return rt_shampoo_matrix(cu, x, out, n, 2, 0.5 * pow(norm, -1. / p), 0);
+        if (residual <= rc3[2]) return rt_shampoo_matrix(cu, x, out, n, 2, 0.5 * pow(norm, -1. / p), 0);
     }
     return RT_SHAMPOO_NO_CONVERGENCE;
 }
@@ -755,13 +769,6 @@ static inline bool rt_shampoo_step_valid(const rt_cuda_shampoo_state_t *s, const
     return w4a_sh_step_valid((const uint8_t *)&m, (int64_t)sizeof(m), (const uint8_t *)o, (int64_t)sizeof(*o)) != 0;
 }
 
-static inline rt_shampoo_adam_args rt_shampoo_graft_args(const rt_cuda_shampoo_state_t *s, const rt_shampoo_options_t *o) {
-    rt_shampoo_adam_args p = rt_shampoo_adam_constants(o->lr, o->graft == RT_SHAMPOO_ADAM ? o->beta1 : 0,
-        o->beta2, o->eps, o->weight_decay, 1, 0, 0, s->step + 1);
-    if (o->graft == RT_SHAMPOO_RMSPROP) p.bc2 = 1;
-    return p;
-}
-
 static inline void rt_shampoo_advance(rt_cuda_shampoo_state_t *s, const rt_shampoo_options_t *o) {
     ++s->step; s->beta1 = o->beta1; s->beta2 = o->beta2; s->graft = o->graft;
 }
@@ -788,10 +795,9 @@ static inline void rt_shampoo_cpu_sgemm(float *out, const float *a, const float 
 }
 
 static inline rt_shampoo_status_t rt_shampoo_graft_rate(float *rate, double target, double pre, const rt_shampoo_adam_args *p) {
-    double r = -(double)p->lr * sqrt(target) / (sqrt(pre) + p->eps);
-    if (!isfinite(r) || fabs(r) > FLT_MAX) return RT_SHAMPOO_NO_CONVERGENCE;
-    *rate = (float)r;
-    return RT_SHAMPOO_OK;
+    double norms[2] = { target, pre };
+    return (rt_shampoo_status_t)w10d_sh_graft_rate((const uint8_t *)norms, 16,
+        (int64_t)rt_shampoo_f32_bits(p->lr), (int64_t)rt_shampoo_f32_bits(p->eps), (uint8_t *)rate, 4);
 }
 
 static inline rt_shampoo_status_t rt_shampoo_cpu_block(rt_cuda_shampoo_state_t *s, const rt_shampoo_block *b,
@@ -836,102 +842,61 @@ static inline rt_shampoo_status_t rt_shampoo_tile(rt_cuda_shampoo_t *cu, CUdevic
 static inline rt_shampoo_status_t rt_shampoo_gpu_block(rt_cuda_shampoo_state_t *s, const rt_shampoo_block *b,
         CUdeviceptr weight, CUdeviceptr grad, rt_shampoo_adam_args p, unsigned limit) {
     rt_cuda_shampoo_t *cu = s->cu;
-    uint32_t nr = b->nr, nc = b->nc, count = nr * nc;
-    size_t offsets[4], stride = s->pitch * sizeof(float), base = b->index * sizeof(float);
-    rt_shampoo_block_layout(nr, nc, offsets);
-    CUdeviceptr l = s->dev_state + b->offset, r = l + offsets[0], m = l + offsets[1], v = l + offsets[2];
-    CUdeviceptr g = s->dev_scratch, li = g + stride, ri = li + stride, tmp = ri + stride, pre = tmp + stride;
-    CUdeviceptr graft = pre + stride, gd = graft + stride, root = gd + s->pitch * sizeof(double);
-    RT_SH_TRY(rt_shampoo_tile(cu, grad + base, g, nr, nc, s->cols, 0, 0, 0));
-    RT_SH_TRY(rt_shampoo_tile(cu, g, gd, nr, nc, nc, 2, 0, 0));
-    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, nr, nr, nc, 0, 1, gd, gd, l, p.c2, p.b2));
-    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, nc, nc, nr, 1, 0, gd, gd, r, p.c2, p.b2));
-    RT_SH_TRY(rt_shampoo_gpu_root(cu, li, l, nr, 4, limit, p.eps, true, root, s->pitch));
-    RT_SH_TRY(rt_shampoo_gpu_root(cu, ri, r, nc, 4, limit, p.eps, true, root, s->pitch));
-    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_32F, nr, nc, nr, 0, 0, li, g, tmp, 1, 0));
-    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_32F, nr, nc, nc, 0, 0, tmp, ri, pre, 1, 0));
-    void *args[] = {&g, &m, &v, &graft, &count, &p};
+    size_t offs[4];
+    uint64_t ba[16] = {0};
+    rt_shampoo_block_layout(b->nr, b->nc, offs);
+    RT_SH_TRY((rt_shampoo_status_t)w10d_sh_plan_block_addrs((const uint8_t *)b, 24, (const uint8_t *)offs, 32,
+        (int64_t)s->dev_state, (int64_t)s->dev_scratch, (int64_t)cu->reduce, (int64_t)s->pitch, (uint8_t *)ba, 128));
+    uint32_t nr = b->nr, nc = b->nc, count = (uint32_t)ba[15];
+    RT_SH_TRY(rt_shampoo_tile(cu, grad + ba[13], ba[4], nr, nc, s->cols, 0, 0, 0));
+    RT_SH_TRY(rt_shampoo_tile(cu, ba[4], ba[10], nr, nc, nc, 2, 0, 0));
+    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, nr, nr, nc, 0, 1, ba[10], ba[10], ba[0], p.c2, p.b2));
+    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_64F, nc, nc, nr, 1, 0, ba[10], ba[10], ba[1], p.c2, p.b2));
+    RT_SH_TRY(rt_shampoo_gpu_root(cu, ba[5], ba[0], nr, 4, limit, p.eps, true, ba[11], s->pitch));
+    RT_SH_TRY(rt_shampoo_gpu_root(cu, ba[6], ba[1], nc, 4, limit, p.eps, true, ba[11], s->pitch));
+    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_32F, nr, nc, nr, 0, 0, ba[5], ba[4], ba[7], 1, 0));
+    RT_SH_TRY(rt_shampoo_gpu_gemm(cu, CUDA_R_32F, nr, nc, nc, 0, 0, ba[7], ba[6], ba[8], 1, 0));
+    void *args[] = {&ba[4], &ba[2], &ba[3], &ba[9], &count, &p};
     RT_SH_TRY(rt_shampoo_launch(cu, RT_SH_GRAFT, rt_shampoo_grid(count), args));
-    CUdeviceptr sums = cu->reduce + RT_SHAMPOO_REDUCTION_BLOCKS * sizeof(double);
-    RT_SH_TRY(rt_shampoo_gpu_norm(cu, sums, graft, count, RT_SHAMPOO_F32, 0));
-    RT_SH_TRY(rt_shampoo_gpu_norm(cu, sums + sizeof(double), pre, count, RT_SHAMPOO_F32, 0));
+    RT_SH_TRY(rt_shampoo_gpu_norm(cu, ba[12], ba[9], count, RT_SHAMPOO_F32, 0));
+    RT_SH_TRY(rt_shampoo_gpu_norm(cu, ba[12] + sizeof(double), ba[8], count, RT_SHAMPOO_F32, 0));
     double norms[2];
-    RT_SH_TRY(rt_shampoo_read_sums(cu, sums, norms, 2));
+    RT_SH_TRY(rt_shampoo_read_sums(cu, ba[12], norms, 2));
     float rate;
     RT_SH_TRY(rt_shampoo_graft_rate(&rate, norms[0], norms[1], &p));
-    return rt_shampoo_tile(cu, weight + base, pre, nr, nc, s->cols, 1, rate, -p.decay);
+    return rt_shampoo_tile(cu, weight + ba[13], ba[8], nr, nc, s->cols, 1, rate, -p.decay);
 }
 
-static inline rt_shampoo_status_t rt_cpu_shampoo_step(rt_cuda_shampoo_state_t *s,
-        float *weights, const float *grad, const rt_shampoo_options_t *o) {
-    if (!rt_shampoo_step_valid(s, o) || s->cu || (s->count && (!weights || !grad))) return RT_SHAMPOO_INVALID;
-    rt_shampoo_adam_args p = rt_shampoo_graft_args(s, o);
-    for (size_t i = 0; i < s->count; ++i) {
-        rt_shampoo_status_t rc = rt_shampoo_cpu_block(s, &s->tiles[i], weights, grad, &p, o->root_iterations);
-        if (rc != RT_SHAMPOO_OK) { s->failed = true; return rc; }
-    }
-    rt_shampoo_advance(s, o);
-    return RT_SHAMPOO_OK;
-}
-
-static inline rt_shampoo_status_t rt_cuda_shampoo_step(rt_cuda_shampoo_state_t *s,
-        CUdeviceptr weights, CUdeviceptr grad, const rt_shampoo_options_t *o) {
-    if (!rt_shampoo_step_valid(s, o) || !s->cu || (s->count && (!weights || !grad))) return RT_SHAMPOO_INVALID;
-    if (s->count) RT_SH_TRY(rt_shampoo_lt_open(s->cu));
-    rt_shampoo_adam_args p = rt_shampoo_graft_args(s, o);
+static inline rt_shampoo_status_t rt_shampoo_step_run(rt_cuda_shampoo_state_t *s, bool is_gpu,
+        float *fw, const float *fg, CUdeviceptr dw, CUdeviceptr dg, const rt_shampoo_options_t *o) {
+    int64_t fl = (is_gpu ? 1 : 0) | ((s && s->cu) ? 2 : 0) | (rt_shampoo_step_valid(s, o) ? 4 : 0) |
+                 ((is_gpu ? dw != 0 : fw != NULL) ? 8 : 0) | ((is_gpu ? dg != 0 : fg != NULL) ? 16 : 0);
+    int64_t dp = w10d_sh_plan_step_dispatch(s ? (int64_t)s->step : 0, s ? (int64_t)s->count : 0, fl,
+                                            o ? (int64_t)o->graft : -1, 0);
+    if (dp < 0) return RT_SHAMPOO_INVALID;
+    if ((dp & 1) != 0) RT_SH_TRY(rt_shampoo_lt_open(s->cu));
+    rt_shampoo_adam_args p = rt_shampoo_adam_constants(o->lr, (dp & 2) ? 0.f : o->beta1, o->beta2,
+                                                       o->eps, o->weight_decay, 1, 0, 0, s->step + 1);
+    if ((dp & 2) != 0) p.bc2 = 1.f;
     rt_shampoo_status_t rc = RT_SHAMPOO_OK;
     for (size_t i = 0; i < s->count && rc == RT_SHAMPOO_OK; ++i)
-        rc = rt_shampoo_gpu_block(s, &s->tiles[i], weights, grad, p, o->root_iterations);
-    if (s->count && rt_cuda_shampoo_sync(s->cu) != RT_SHAMPOO_OK) rc = RT_SHAMPOO_BACKEND;
+        rc = is_gpu ? rt_shampoo_gpu_block(s, &s->tiles[i], dw, dg, p, o->root_iterations)
+                    : rt_shampoo_cpu_block(s, &s->tiles[i], fw, fg, &p, o->root_iterations);
+    if (is_gpu && s->count && rt_cuda_shampoo_sync(s->cu) != RT_SHAMPOO_OK) rc = RT_SHAMPOO_BACKEND;
     if (rc == RT_SHAMPOO_OK) rt_shampoo_advance(s, o);
     else s->failed = true;
     return rc;
 }
-#else
-static inline bool rt_shampoo_adam_v3_valid(rt_shampoo_dtype_t dt, const rt_adam_clippy_v3_options_t *o) { (void)dt; (void)o; return false; }
-static inline rt_shampoo_status_t rt_cpu_adam_clippy_step(float *w, uint16_t *sh, const void *g, float *m, float *v,
-        float *v_max, uint32_t count, rt_shampoo_dtype_t dt, const rt_adam_clippy_options_t *o) {
-    (void)w; (void)sh; (void)g; (void)m; (void)v; (void)v_max; (void)count; (void)dt; (void)o; return RT_SHAMPOO_UNAVAILABLE;
+
+static inline rt_shampoo_status_t rt_cpu_shampoo_step(rt_cuda_shampoo_state_t *s,
+        float *weights, const float *grad, const rt_shampoo_options_t *o) {
+    return rt_shampoo_step_run(s, false, weights, grad, 0, 0, o);
 }
-static inline rt_shampoo_status_t rt_cpu_adam_clippy_v3_step(float *w, uint16_t *sh, const void *g, float *m, float *v,
-        float *v_max, uint32_t count, rt_shampoo_dtype_t dt, const rt_adam_clippy_v3_options_t *o) {
-    (void)w; (void)sh; (void)g; (void)m; (void)v; (void)v_max; (void)count; (void)dt; (void)o; return RT_SHAMPOO_UNAVAILABLE;
+
+static inline rt_shampoo_status_t rt_cuda_shampoo_step(rt_cuda_shampoo_state_t *s,
+        CUdeviceptr weights, CUdeviceptr grad, const rt_shampoo_options_t *o) {
+    return rt_shampoo_step_run(s, true, NULL, NULL, weights, grad, o);
 }
-static inline bool rt_shampoo_sparse_valid(uint32_t r, uint32_t c, uint32_t n, rt_shampoo_dtype_t wt, rt_shampoo_dtype_t gt,
-        float lr, float eps, float wd) { (void)r; (void)c; (void)n; (void)wt; (void)gt; (void)lr; (void)eps; (void)wd; return false; }
-static inline rt_shampoo_status_t rt_cpu_rowwise_adagrad(void *w, float *a, const uint32_t *idx, const void *g,
-        uint32_t r, uint32_t c, uint32_t n, rt_shampoo_dtype_t wt, rt_shampoo_dtype_t gt, float lr, float eps, float wd) {
-    (void)w; (void)a; (void)idx; (void)g; (void)r; (void)c; (void)n; (void)wt; (void)gt; (void)lr; (void)eps; (void)wd; return RT_SHAMPOO_UNAVAILABLE;
-}
-static inline void rt_cuda_shampoo_close(rt_cuda_shampoo_t *cu) { (void)cu; }
-static inline bool rt_shampoo_load_symbol(void *lib, const char *name, void *dst, size_t b) {
-    (void)lib; (void)name; (void)dst; (void)b; return false;
-}
-static inline rt_shampoo_status_t rt_shampoo_lt_open(rt_cuda_shampoo_t *cu) { (void)cu; return RT_SHAMPOO_UNAVAILABLE; }
-static inline uint32_t rt_shampoo_grid(uint32_t n) { (void)n; return 0u; }
-static inline rt_shampoo_status_t rt_cuda_adam_clippy_v3_step(rt_cuda_shampoo_t *cu, CUdeviceptr w, CUdeviceptr sh,
-        CUdeviceptr g, CUdeviceptr m, CUdeviceptr v, CUdeviceptr r, uint32_t n, rt_shampoo_dtype_t dt,
-        const rt_adam_clippy_v3_options_t *o) {
-    (void)cu; (void)w; (void)sh; (void)g; (void)m; (void)v; (void)r; (void)n; (void)dt; (void)o; return RT_SHAMPOO_UNAVAILABLE;
-}
-static inline rt_shampoo_status_t rt_cuda_rowwise_adagrad_sparse(rt_cuda_shampoo_t *cu, CUdeviceptr w, CUdeviceptr a,
-        CUdeviceptr idx, CUdeviceptr g, uint32_t r, uint32_t c, uint32_t n, rt_shampoo_dtype_t wt,
-        rt_shampoo_dtype_t gt, float lr, float eps, float wd) {
-    (void)cu; (void)w; (void)a; (void)idx; (void)g; (void)r; (void)c; (void)n; (void)wt; (void)gt; (void)lr; (void)eps; (void)wd; return RT_SHAMPOO_UNAVAILABLE;
-}
-static inline void rt_shampoo_state_destroy(rt_cuda_shampoo_state_t *s) { (void)s; }
-static inline rt_shampoo_status_t rt_shampoo_state_init(rt_cuda_shampoo_state_t **out, rt_cuda_shampoo_t *cu,
-        unsigned r, unsigned c, unsigned bs, unsigned rk, unsigned ws) {
-    (void)cu; (void)r; (void)c; (void)bs; (void)rk; (void)ws; if (out) *out = NULL; return RT_SHAMPOO_UNAVAILABLE;
-}
-static inline bool rt_shampoo_step_valid(const rt_cuda_shampoo_state_t *s, const rt_shampoo_options_t *o) { (void)s; (void)o; return false; }
-static inline rt_shampoo_status_t rt_cpu_shampoo_step(rt_cuda_shampoo_state_t *s, float *w, const float *g, const rt_shampoo_options_t *o) {
-    (void)s; (void)w; (void)g; (void)o; return RT_SHAMPOO_UNAVAILABLE;
-}
-static inline rt_shampoo_status_t rt_cuda_shampoo_step(rt_cuda_shampoo_state_t *s, CUdeviceptr w, CUdeviceptr g, const rt_shampoo_options_t *o) {
-    (void)s; (void)w; (void)g; (void)o; return RT_SHAMPOO_UNAVAILABLE;
-}
-#endif
 
 #undef RT_SH_TRY
 #endif
