@@ -448,7 +448,329 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_noattr" "h.clo.new") 1) "sroa-clo-no-attr-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_esc" "h.clo.new") 1) "sroa-clo-returned-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_st" "h.clo.new") 1) "sroa-clo-stored-kept"))
-          (append (xa-air-uiv2-split-selftest) (reverse (xa-air-sroa-bx-selftest))))))))
+          (append (xa-air-uiv2-split-selftest) (append (xa-air-rt61-selftest) (reverse (xa-air-sroa-bx-selftest)))))))))
+
+;; One `rt61` fixture loop `nm` (extra function attributes `fat`): a cursor `p` (header parameter facts `pfx`) entering
+;; `hdr` from an entry block that binds the length `ln` of `s`, runs `ent`, binds the limit `e` (expression `lim`) and
+;; reaches `hdr` through `npad` jump-only blocks; the header test chain `guard` (AIR text that must reach `bd` when the
+;; cursor is in bounds, extra blocks may follow) and block `bd`, which computes `q` by `body` and passes the round-trip
+;; cast `(l.sar (l.shl q 3) 3)` back, the shifted value typed `qty`. Also in scope: a `fix` value `fv` in [0, 100], a
+;; value `rv` with the same `range` fact but no `fix`, and a `u8-vec` value `u8`.
+(def- xa-air-rt61-st-fn ((nm str) (fat str) (pfx str) (lim str) (ent str) (guard str) (body str) (qty str) (npad i64))
+  (let ((ps (cat "(s val ((kind string))) (p0 i64) (x i64) (y i64) (fv val (fix (range 0 100))) "
+                 "(rv val ((range 0 100))) (u8 val ((kind u8-vec)))")))
+    (cat "  (func " nm " (" ps ") -> (i64)\n"
+         "    (attrs (effects read write alloc div trap move hp) loop-opt" fat ")\n"
+         "    (block entry (" ps ")\n"
+         "      (= (ln i64) (l.load (type i64) s (i 6)))\n" ent
+         "      (= (e i64) " lim ")\n"
+         "      (jump " (if (fx> npad 0) "pd0" "hdr p0") "))\n"
+         (xa-air-rt61-st-pads 0 npad nil)
+         "    (block hdr ((p i64" pfx "))\n"
+         "      (attrs loop-header)\n" guard
+         "    (block bd ()\n" body
+         "      (= (qs " qty ") (l.shl q (i 3)))\n"
+         "      (= (u i64) (l.sar qs (i 3)))\n"
+         "      (jump hdr u))\n"
+         "    (block ex ()\n"
+         "      (ret p)))\n")))
+
+;; AIR text of the jump-only chain `pd{i}` .. `pd{n-1}` whose last block enters `hdr` with `p0`: `acc` collects the
+;; block texts in reverse and they are joined once (linear in the text built).
+(def- xa-air-rt61-st-pads ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (xa-air-rt61-st-pads (fx+ i 1) n
+      (cons (cat "    (block pd" (str i) " ()\n      (jump " (if (fx= (fx+ i 1) n) "hdr p0" (cat "pd" (str (fx+ i 1)))) "))\n")
+            acc))))
+
+;; Header parameter facts of a cursor known to be a canonical 61-bit fixnum value.
+(def- xa-air-rt61-st-r61 () " ((range -1152921504606846976 1152921504606846975))")
+
+;; Fixture body: `q = p + (x >> step)`.
+(def- xa-air-rt61-st-step ((n i64)) (cat "      (= (k i64) (l.sar x (i " (str n) ")))\n      (= (q i64) (l.add p k))\n"))
+
+;; Fixture body: `q = (a >> 3) - 1` where `a` is defined by the AIR expression `a-expr`.
+(def- xa-air-rt61-st-sarm1 ((a-expr str))
+  (cat "      (= (a i64) " a-expr ")\n      (= (k i64) (l.sar a (i 3)))\n      (= (q i64) (l.sub k (i 1)))\n"))
+
+;; Fixture body: `q` is the single AIR expression `expr`.
+(def- xa-air-rt61-st-q ((expr str)) (cat "      (= (q i64) " expr ")\n"))
+
+;; Fixture body: `q = (v >> 1) - c` where `v` is defined by the AIR expression `v-expr` (a wrapped `v` halves to a
+;; value near -2^62, so `q` leaves the 61-bit range unless `v` is proven not to wrap).
+(def- xa-air-rt61-st-half ((v-expr str) (c str))
+  (cat "      (= (a i64) " v-expr ")\n      (= (k i64) (l.sar a (i 1)))\n      (= (q i64) (l.sub k (i " c ")))\n"))
+
+;; Fixture body: `q = (w >> 1) - (2^59 - 1)` for the literal word `w`: `-2^60 - 1` and `-2^60 - 2` both floor to
+;; `-2^59 - 1` (so `q = -2^60`, the exact lower endpoint), while `-2^60 - 3` floors to `-2^59 - 2` (`q = -2^60 - 1`).
+(def- xa-air-rt61-st-sar1 ((w str))
+  (cat "      (= (a i64) (l.sar (i " w ") (i 1)))\n      (= (q i64) (l.sub a (i 576460752303423487)))\n"))
+
+;; Fixture body: `n` chained `l.add` instructions `t1 = p + 1`, ..., `q = t{n-1} + 1` (each operand expansion of the
+;; query on `q` spends one unit of fuel, `p` included). `acc` collects the lines in reverse, joined once.
+(def- xa-air-rt61-st-chain ((i i64) (n i64) acc)
+  (if (fx> i n) (string-join (reverse acc) "")
+    (xa-air-rt61-st-chain (fx+ i 1) n
+      (cons (cat "      (= (" (if (fx= i n) "q" (cat "t" (str i))) " i64) (l.add " (if (fx= i 1) "p" (cat "t" (str (fx- i 1))))
+                 " (i 1)))\n")
+            acc))))
+
+;; Signed two-sided header guard chain `p < 0 -> ex`, `p > e -> ex` (or, `flip`, `p > e -> bd`), else `bd`.
+(def- xa-air-rt61-st-g2 (flip)
+  (cat "      (= (c0 b1) (l.lt p (i 0)))\n      (br c0 ex g1))\n"
+       "    (block g1 ()\n      (= (c1 b1) (l.gt p e))\n      (br c1 " (if flip "bd ex" "ex bd") "))\n"))
+
+;; Header guard chain `p < lo -> ex`, `p > hi -> ex`, else `bd`, with literal bounds `lo` and `hi`.
+(def- xa-air-rt61-st-lohi ((lo str) (hi str))
+  (cat "      (= (c0 b1) (l.lt p (i " lo ")))\n      (br c0 ex g1))\n"
+       "    (block g1 ()\n      (= (c1 b1) (l.gt p (i " hi ")))\n      (br c1 ex bd))\n"))
+
+;; Header guard chain `p <s 8 -> g1`, then compare `cmp` (AIR expression) `-> bd` when it holds (`then-bd`) or fails.
+(def- xa-air-rt61-st-lt8 ((cmp str) then-bd)
+  (cat "      (= (c0 b1) (l.lt p (i 8)))\n      (br c0 g1 ex))\n"
+       "    (block g1 ()\n      (= (c1 b1) " cmp ")\n      (br c1 " (if then-bd "bd ex" "ex bd") "))\n"))
+
+;; Header `a = p & m` (literal mask `m`) then `a <= 7 -> bd`: `a` is bounded above by the test and below only by the
+;; mask, so a mask read as non-negative (`2^63 - 1`) folds while `2^64 - 1` (-1) or the out-of-word `2^64` must keep.
+(def- xa-air-rt61-st-and-le ((m str))
+  (cat "      (= (a i64) (l.and p (i " m ")))\n      (= (c0 b1) (l.le a (i 7)))\n      (br c0 bd ex))\n"))
+
+;; Single-test header guard `(OP p b)` branching to `bd` when it holds (`then-bd`) or fails.
+(def- xa-air-rt61-st-g1 ((op str) (b str) then-bd)
+  (cat "      (= (c0 b1) (" op " p " b "))\n      (br c0 " (if then-bd "bd ex" "ex bd") "))\n"))
+
+;; True when some edge among terminator operands `ops` (`blk-ref`, or the target of a `sw-arm`) passes arguments and
+;; every such edge passes exactly `q` (`some`: one was seen already).
+(def- xa-air-rt61-st-q-args-p (ops some) -> bool
+  (if (not (pairp ops)) some
+    (let* ((o (car ops)) (r (if (eq (xa-air-v-op-tag o) 'sw-arm) (nth 2 o) o))
+           (as (if (eq (xa-air-v-op-tag r) 'blk-ref) (nth 2 r) nil)))
+      (cond ((null as) (xa-air-rt61-st-q-args-p (cdr ops) some))
+            ((equal as '((var "q"))) (xa-air-rt61-st-q-args-p (cdr ops) t))
+            (t nil)))))
+
+;; True when the terminator of block `bd` in `bs[i..n)` passes `q` on every edge that takes an argument.
+(def- xa-air-rt61-st-edge-q-p ((bs vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil)
+        ((equal (str (xa-air-blk-name (vec-ref bs i))) "bd")
+         (let ((tm (xa-air-blk-term (vec-ref bs i)))) (if (null tm) nil (xa-air-rt61-st-q-args-p (xa-air-term-args tm) nil))))
+        (t (xa-air-rt61-st-edge-q-p bs (fx+ i 1) n))))
+
+;; Checks per fixture `(name fold-p fn-args...)` of `fx` against inputs `ins` and outputs `outs`: a fold passes `q`
+;; straight back to the header, a kept cast returns the very same function object (the pass made no change).
+(def- xa-air-rt61-st-expect (fx ins outs acc)
+  (if (or (null fx) (null ins) (null outs)) (reverse acc)
+    (let* ((f (car fx)) (fold (nth 1 f)) (o (car outs))
+           (ok (if fold (xa-air-rt61-st-edge-q-p (xa-air-fn-blocks o) 0 (vec-len (xa-air-fn-blocks o))) (eq o (car ins)))))
+      (xa-air-rt61-st-expect (cdr fx) (cdr ins) (cdr outs)
+        (cons (xa-air-opt-licm-st-check ok (cat "rt61-" (if fold "fold-" "keep-") (nth 0 f))) acc)))))
+
+;; AIR text of the fixture functions `fx` (each `(name fold-p fat pfx lim ent guard body qty [npad])`): `acc` collects
+;; the function texts in reverse and they are joined once.
+(def- xa-air-rt61-st-src (fx acc)
+  (if (null fx) (string-join (reverse acc) "")
+    (let ((f (car fx)))
+      (xa-air-rt61-st-src (cdr fx)
+        (cons (xa-air-rt61-st-fn (nth 0 f) (nth 2 f) (nth 3 f) (nth 4 f) (nth 5 f) (nth 6 f) (nth 7 f) (nth 8 f)
+                (if (fx> (xa-list-len f) 9) (nth 9 f) 0))
+              acc)))))
+
+;; Signed bound and counterexample fixtures: two-sided and unsigned guards fold, an unguarded upper end, an unbounded
+;; limit, a wide step, a flipped branch arm and a bypassed merge block keep the cast; an unsigned test bounds the cursor
+;; only against a limit proven non-negative (a limit in [-5, 58] keeps, one in [0, 63] folds); unsigned-spelled 64-bit
+;; immediates read as canonical signed words (2^64 - 1 is -1), so `p <u 2^64-1` and `p & (2^64-1)` bound nothing below
+;; a cursor that may be very negative, nor does the out-of-word literal 2^64, while `p & (2^63-1)` is non-negative;
+;; `q = p` under the strict `p <u 2^60` ([0, 2^60 - 1]) folds while the inclusive `p <=u 2^60` ([0, 2^60]) keeps; exact
+;; 61-bit endpoints fold and one past them keep.
+(def- xa-air-rt61-st-fx-a ()
+  (let ((r (xa-air-rt61-st-r61)) (l8 "(l.sub ln (i 8))") (s6 (xa-air-rt61-st-step 6)) (g2 (xa-air-rt61-st-g2 nil))
+        (yl "      (= (ym i64) (l.and y (i 63)))\n      (= (yl i64) (l.sub ym (i 5)))\n")
+        (ak "      (= (k i64) (l.sar a (i 3)))\n      (= (q i64) (l.sub k (i 1)))\n"))
+    (list
+      (list "fold" t "" r l8 "" g2 s6 "i64")
+      (list "fold_ult" t "" r l8 "" (xa-air-rt61-st-g1 "l.ult" "ln" t) s6 "i64")
+      (list "no_upper" nil "" r l8 "" (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil) s6 "i64")
+      (list "no_len" nil "" r "(l.add y (i 0))" "" g2 s6 "i64")
+      (list "wide_step" nil "" r l8 "" g2 (xa-air-rt61-st-step 2) "i64")
+      (list "flip_arm" nil "" r l8 "" (xa-air-rt61-st-g2 t) s6 "i64")
+      (list "merge_bypass" nil "" r l8 ""
+            (cat "      (= (c0 b1) (l.lt p (i 0)))\n      (br c0 ex g1))\n"
+                 "    (block g1 ()\n      (= (c1 b1) (l.gt p e))\n      (br c1 byp bd))\n"
+                 "    (block byp ()\n      (jump bd))\n")
+            s6 "i64")
+      (list "ult_neg_limit" nil "" r l8 yl (xa-air-rt61-st-g1 "l.ult" "yl" t) s6 "i64")
+      (list "ult_pos_limit" t "" r l8 yl (xa-air-rt61-st-g1 "l.ult" "ym" t) s6 "i64")
+      (list "ult_u64max" nil "" "" l8 "" (xa-air-rt61-st-lt8 "(l.ult p (i 18446744073709551615))" t)
+            (xa-air-rt61-st-sarm1 "(l.add p (i 0))") "i64")
+      (list "ult_small" t "" "" l8 "" (xa-air-rt61-st-lt8 "(l.ult p (i 7))" t) (xa-air-rt61-st-sarm1 "(l.add p (i 0))") "i64")
+      (list "ult_2p60" t "" "" l8 "" (xa-air-rt61-st-g1 "l.ult" "(i 1152921504606846976)" t) (xa-air-rt61-st-q "(l.add p (i 0))")
+            "i64")
+      (list "ule_2p60" nil "" "" l8 "" (xa-air-rt61-st-g1 "l.ule" "(i 1152921504606846976)" t) (xa-air-rt61-st-q "(l.add p (i 0))")
+            "i64")
+      (list "and_u64max" nil "" "" l8 "" (xa-air-rt61-st-and-le "18446744073709551615") ak "i64")
+      (list "and_2p64" nil "" "" l8 "" (xa-air-rt61-st-and-le "18446744073709551616") ak "i64")
+      (list "and_small" t "" "" l8 "" (xa-air-rt61-st-and-le "9223372036854775807") ak "i64")
+      (list "ep_hi" t "" "" l8 "" (xa-air-rt61-st-lohi "0" "1152921504606846975") (xa-air-rt61-st-q "(l.add p (i 0))") "i64")
+      (list "ep_lo" t "" "" l8 "" (xa-air-rt61-st-lohi "-1152921504606846976" "0") (xa-air-rt61-st-q "(l.add p (i 0))") "i64")
+      (list "ep_hi_past" nil "" "" l8 "" (xa-air-rt61-st-lohi "0" "1152921504606846976") (xa-air-rt61-st-q "(l.add p (i 0))") "i64")
+      (list "ep_lo_past" nil "" "" l8 "" (xa-air-rt61-st-lohi "-1152921504606846977" "0") (xa-air-rt61-st-q "(l.add p (i 0))") "i64"))))
+
+;; Wrap, length-load, type and skip fixtures: `2^63 >> 3` is `-2^60` (folds) and one less keeps; a shift by 0 keeps the
+;; exact lower endpoint `-2^60` (folds); `>> 1` floors negative bignums exactly, so `(w >> 1) - (2^59 - 1)` is `-2^60`
+;; for `w = -2^60 - 1` (odd) and `w = -2^60 - 2` (both fold) but `-2^60 - 1` for `w = -2^60 - 3` (keep); `(ln +
+;; INT64_MAX) >> 1` and `(ln - INT64_MIN) >> 1` wrap to near -2^62 (keep) while a small add folds; the length word of a
+;; `u8-vec` `val` at offset 3 bounds a limit (folds) but the same load through a raw `ptr` carrying the kind fact does
+;; not (keep), nor does offset 3 of the string `s` after the guard read its offset-6 length, nor offset 6 of `u8` after
+;; its offset-3 length (keep: the cached facts of a base answer each offset separately); a `range` fact bounds an `i64`
+;; (folds) but not an `i32` (keep); an `i32` shift truncates (keep); and functions built for size (`opt-size`,
+;; `wasm-compact`, `wasm-compact-mod`), with a handler block or with `h.case` dispatch are returned unchanged even
+;; though their loop is the foldable `fold` fixture.
+(def- xa-air-rt61-st-fx-b ()
+  (let ((r (xa-air-rt61-st-r61)) (l8 "(l.sub ln (i 8))") (s6 (xa-air-rt61-st-step 6)) (g2 (xa-air-rt61-st-g2 nil))
+        (g1 (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil)) (hi11 (xa-air-rt61-st-lohi "0" "1152921504606846965")))
+    (list
+      (list "sar_2p63" t "" "" l8 "" g1 (xa-air-rt61-st-q "(l.sar (i 9223372036854775808) (i 3))") "i64")
+      (list "sar_2p63_m1" nil "" "" l8 "" g1
+            "      (= (a i64) (l.sar (i 9223372036854775808) (i 3)))\n      (= (q i64) (l.sub a (i 1)))\n" "i64")
+      (list "sar0_lo" t "" "" l8 "" (xa-air-rt61-st-lohi "-1152921504606846976" "0") (xa-air-rt61-st-q "(l.sar p (i 0))") "i64")
+      (list "sar1_neg_odd" t "" "" l8 "" g1 (xa-air-rt61-st-sar1 "-1152921504606846977") "i64")
+      (list "sar1_neg_even" t "" "" l8 "" g1 (xa-air-rt61-st-sar1 "-1152921504606846978") "i64")
+      (list "sar1_neg_past" nil "" "" l8 "" g1 (xa-air-rt61-st-sar1 "-1152921504606846979") "i64")
+      (list "add_i64max" nil "" "" l8 "" g1 (xa-air-rt61-st-half "(l.add ln (i 9223372036854775807))" "4611686018427387903") "i64")
+      (list "sub_i64min" nil "" "" l8 "" g1 (xa-air-rt61-st-half "(l.sub ln (i -9223372036854775808))" "4611686018427387904") "i64")
+      (list "half_small" t "" "" l8 "" g1 (xa-air-rt61-st-half "(l.add ln (i 8))" "0") "i64")
+      (list "add_small" t "" "" l8 "" g1 (xa-air-rt61-st-q "(l.add ln (i 8))") "i64")
+      (list "val_len_off3" t "" r "(l.sub vl (i 8))" "      (= (vl i64) (l.load (type i64) u8 (i 3)))\n" g2 s6 "i64")
+      (list "ptr_len_off3" nil "" r "(l.sub pl (i 8))"
+            "      (= (pa ptr) (l.addr u8) (facts (kind u8-vec)))\n      (= (pl i64) (l.load (type i64) pa (i 3)))\n" g2 s6 "i64")
+      (list "str_off3" nil "" r l8 "      (= (sl i64) (l.load (type i64) s (i 3)))\n" g2 (xa-air-rt61-st-q "(l.add p sl)") "i64")
+      (list "vec_off6" nil "" r "(l.sub vl (i 8))"
+            "      (= (vl i64) (l.load (type i64) u8 (i 3)))\n      (= (v6 i64) (l.load (type i64) u8 (i 6)))\n" g2
+            (xa-air-rt61-st-q "(l.add p v6)") "i64")
+      (list "range_i64" t "" "" l8 "      (= (z i64) (l.add x (i 0)) (facts (range 0 10)))\n" hi11 (xa-air-rt61-st-q "(l.add p z)") "i64")
+      (list "range_i32" nil "" "" l8 "      (= (z i32) (l.trunc (type i32) x) (facts (range 0 10)))\n" hi11
+            (xa-air-rt61-st-q "(l.add p z)") "i64")
+      (list "shl_i32" nil "" r l8 "" g2 s6 "i32")
+      (list "opt_size" nil " opt-size" r l8 "" g2 s6 "i64")
+      (list "wasm_compact" nil " wasm-compact" r l8 "" g2 s6 "i64")
+      (list "wasm_compact_mod" nil " wasm-compact-mod" r l8 "" g2 s6 "i64")
+      (list "handler" nil "" r l8 "      (h.catch.enter (blk hnd))\n      (h.catch.exit)\n"
+            (cat g2 "    (block hnd ((hv val)) (attrs handler)\n      (ret (i 0)))\n") s6 "i64")
+      (list "hcase" nil "" r l8 "      (h.case s (((i 1) (hx))) (default (hx)))\n"
+            (cat g2 "    (block hx ()\n      (ret (i 0)))\n") s6 "i64"))))
+
+;; Compare and transfer coverage: `l.ule`, `l.ugt` (limit on the left), `l.uge` (false arm), `l.eq` and the false arm of
+;; `l.ne` (normalized to `l.eq`) refine, while the false arm of `l.eq` and the true arm of `l.ne` do not; `l.shr` of a
+;; possibly negative cursor reaches 2^61 - 1 by 3 (keep) and 2^60 - 1 by 4 (fold); `l.select` joins its arms; `l.sext`
+;; of an `i8`, `l.zext` of an `i32` and `l.val.bits` of a `fix` in [0, 100] (scaled by 8) bound exactly up to the 61-bit
+;; endpoint (one past keeps), while the bits of a value with that `range` but no `fix` are unbounded (keep); an
+;; extension without the leading type operand reads its first operand, so `(l.zext z32 z8) + 2^60 - 256` with `z32 =
+;; 256` is 2^60 and `(l.sext z32 z8) - 2^60 + 128` with `z32 = -256` is below -2^60 (both keep, the unused `i8` would
+;; fold them) while the `i32` bound itself folds at its endpoint in the two-operand and one-operand forms; a cast that
+;; reaches the header only on `switch` arms folds, while one passed to a block that is no loop header is left alone
+;; though its operand is bounded (keep); a 48-operand chain fits the query fuel (folds) while 49 do not (keep); and a
+;; 1024-block function is analyzed while a 1025-block one is skipped.
+(def- xa-air-rt61-st-fx-c ()
+  (let ((l8 "(l.sub ln (i 8))") (s6 (xa-air-rt61-st-step 6)) (m1 (xa-air-rt61-st-sarm1 "(l.add p (i 0))"))
+        (g1 (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil)) (b100 (xa-air-rt61-st-lohi "0" "100"))
+        (z8 "      (= (z8 i8) (l.trunc (type i8) x))\n") (z32 "      (= (z32 i32) (l.trunc (type i32) x))\n")
+        (sx "      (= (sx i64) (l.sext (type i64) z8))\n") (zx "      (= (zx i64) (l.zext (type i64) z32))\n")
+        (vb "      (= (vb i64) (l.val.bits fv))\n") (z0 "      (= (z8 i8) (l.trunc (type i8) (i 0)))\n")
+        (zc "      (= (z32 i32) (l.trunc (type i32) (i 256)))\n") (zn "      (= (z32 i32) (l.trunc (type i32) (i -256)))\n")
+        (v2 "      (= (v i64) (l.zext z32 z8))\n"))
+    (list
+      (list "ule_small" t "" "" l8 "" (xa-air-rt61-st-lt8 "(l.ule p (i 6))" t) m1 "i64")
+      (list "ugt_small" t "" "" l8 "" (xa-air-rt61-st-lt8 "(l.ugt (i 7) p)" t) m1 "i64")
+      (list "uge_false" t "" "" l8 "" (xa-air-rt61-st-lt8 "(l.uge p (i 7))" nil) m1 "i64")
+      (list "eq_small" t "" "" l8 "" (xa-air-rt61-st-g1 "l.eq" "(i 5)" t) s6 "i64")
+      (list "eq_false" nil "" "" l8 "" (xa-air-rt61-st-g1 "l.eq" "(i 5)" nil) s6 "i64")
+      (list "ne_false" t "" "" l8 "" (xa-air-rt61-st-g1 "l.ne" "(i 5)" nil) s6 "i64")
+      (list "ne_true" nil "" "" l8 "" (xa-air-rt61-st-g1 "l.ne" "(i 5)" t) s6 "i64")
+      (list "shr3_neg" nil "" "" l8 "" (xa-air-rt61-st-lohi "-8" "7") (xa-air-rt61-st-q "(l.shr p (i 3))") "i64")
+      (list "shr4_neg" t "" "" l8 "" (xa-air-rt61-st-lohi "-8" "7") (xa-air-rt61-st-q "(l.shr p (i 4))") "i64")
+      (list "select" t "" "" l8 "" b100 (cat "      (= (w i64) (l.sub p (i 5)))\n" (xa-air-rt61-st-q "(l.select c1 p w)")) "i64")
+      (list "select_wide" nil "" "" l8 "" b100 (xa-air-rt61-st-q "(l.select c1 p x)") "i64")
+      (list "sext8_ep" t "" "" l8 z8 g1 (cat sx (xa-air-rt61-st-q "(l.sub sx (i 1152921504606846848))")) "i64")
+      (list "sext8_past" nil "" "" l8 z8 g1 (cat sx (xa-air-rt61-st-q "(l.sub sx (i 1152921504606846849))")) "i64")
+      (list "zext32_ep" t "" "" l8 z32 g1 (cat zx (xa-air-rt61-st-q "(l.add zx (i 1152921500311879680))")) "i64")
+      (list "zext32_past" nil "" "" l8 z32 g1 (cat zx (xa-air-rt61-st-q "(l.add zx (i 1152921500311879681))")) "i64")
+      (list "zext_2op" nil "" "" l8 (cat zc z0) g1 (cat v2 (xa-air-rt61-st-q "(l.add v (i 1152921504606846720))")) "i64")
+      (list "sext_2op" nil "" "" l8 (cat zn z0) g1
+            (cat "      (= (v i64) (l.sext z32 z8))\n" (xa-air-rt61-st-q "(l.sub v (i 1152921504606846848))")) "i64")
+      (list "zext_2op_ep" t "" "" l8 (cat zc z0) g1 (cat v2 (xa-air-rt61-st-q "(l.add v (i 1152921500311879680))")) "i64")
+      (list "zext_1op_ep" t "" "" l8 zc g1
+            (cat "      (= (v i64) (l.zext z32))\n" (xa-air-rt61-st-q "(l.add v (i 1152921500311879680))")) "i64")
+      (list "valbits_ep" t "" "" l8 "" g1 (cat vb (xa-air-rt61-st-q "(l.add vb (i 1152921504606846175))")) "i64")
+      (list "valbits_past" nil "" "" l8 "" g1 (cat vb (xa-air-rt61-st-q "(l.add vb (i 1152921504606846176))")) "i64")
+      (list "valbits_nofix" nil "" "" l8 "" g1
+            (cat "      (= (rb i64) (l.val.bits rv))\n" (xa-air-rt61-st-q "(l.add rb (i 1152921504606846175))")) "i64")
+      (list "switch_arms" t "" "" l8 "" b100
+            (cat (xa-air-rt61-st-q "(l.add p (i 1))") "      (= (qa i64) (l.shl q (i 3)))\n      (= (ua i64) (l.sar qa (i 3)))\n"
+                 "      (switch x ((i 0) (hdr ua)) ((i 1) (hdr ua)) (default nx)))\n    (block nx ()\n") "i64")
+      (list "non_header" nil "" "" l8 "" b100
+            (cat "      (= (w i64) (l.add p (i 1)))\n      (= (ws i64) (l.shl w (i 3)))\n      (= (wu i64) (l.sar ws (i 3)))\n"
+                 "      (jump nh wu))\n    (block nh ((v i64))\n" (xa-air-rt61-st-q "(l.add x v)")) "i64")
+      (list "fuel48" t "" "" l8 "" b100 (xa-air-rt61-st-chain 1 48 nil) "i64")
+      (list "fuel49" nil "" "" l8 "" b100 (xa-air-rt61-st-chain 1 49 nil) "i64")
+      (list "blocks1024" t "" (xa-air-rt61-st-r61) l8 "" (xa-air-rt61-st-g2 nil) s6 "i64" 1019)
+      (list "blocks1025" nil "" (xa-air-rt61-st-r61) l8 "" (xa-air-rt61-st-g2 nil) s6 "i64" 1020))))
+
+;; Multi-result and transfer endpoint fixtures. Trailing instruction facts describe destination 0 only, so in `(a, q) =
+;; call` with `(range 0 0)` the cast of `q` keeps while it folds when `q` is destination 0, and the bits of a `val` that
+;; is destination 1 of a call with `fix` and `(range 0 100)` are unbounded, as is the offset-3 word of one under
+;; `(kind u8-vec)` (both keep). `p << 3` reaches 2^60 for `p = 2^57`; `((p << 4) >> 4) - (2^59 + 1)` is `-2^60 - 1` for
+;; `p = 2^59`, whose `p << 4` wraps to -2^63; `(p - 2^60) - p` spans [-2^60 - 100, -2^60 + 100] as intervals; `l.select`
+;; with an unbounded first arm is unbounded; and `(w << 2) >> 3` passed to the header is no round trip of `w` though `w`
+;; is bounded (all keep).
+(def- xa-air-rt61-st-fx-d ()
+  (let ((l8 "(l.sub ln (i 8))") (g1 (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil)) (b100 (xa-air-rt61-st-lohi "0" "100"))
+        (c0 "(call (sym pairfn)) (facts (range 0 0)))\n"))
+    (list
+      (list "multi_dst1" nil "" "" l8 "" g1 (cat "      (= ((a i64) (q i64)) " c0) "i64")
+      (list "multi_dst0" t "" "" l8 "" g1 (cat "      (= ((q i64) (a i64)) " c0) "i64")
+      (list "multi_dst1_val" nil "" "" l8 "" g1
+            (cat "      (= ((va val) (vq val)) (call (sym pairfn)) (facts fix (range 0 100)))\n"
+                 "      (= (vb i64) (l.val.bits vq))\n" (xa-air-rt61-st-q "(l.add vb (i 0))")) "i64")
+      (list "multi_dst1_len" nil "" "" l8 "" g1
+            (cat "      (= ((va val) (vq val)) (call (sym pairfn)) (facts (kind u8-vec)))\n"
+                 (xa-air-rt61-st-q "(l.load (type i64) vq (i 3))")) "i64")
+      (list "shl_past" nil "" "" l8 "" (xa-air-rt61-st-lohi "0" "144115188075855872") (xa-air-rt61-st-q "(l.shl p (i 3))") "i64")
+      (list "shl_wrap" nil "" "" l8 "" (xa-air-rt61-st-lohi "0" "576460752303423488")
+            (cat "      (= (a i64) (l.shl p (i 4)))\n      (= (k i64) (l.sar a (i 4)))\n"
+                 (xa-air-rt61-st-q "(l.sub k (i 576460752303423489))")) "i64")
+      (list "sub_var" nil "" "" l8 "" b100
+            (cat "      (= (w i64) (l.sub p (i 1152921504606846976)))\n" (xa-air-rt61-st-q "(l.sub w p)")) "i64")
+      (list "select_wide_t" nil "" "" l8 "" b100 (xa-air-rt61-st-q "(l.select c1 x p)") "i64")
+      (list "mismatched_cast" nil "" "" l8 "" b100
+            (cat "      (= (w i64) (l.add p (i 1)))\n      (= (ws i64) (l.shl w (i 2)))\n      (= (wu i64) (l.sar ws (i 3)))\n"
+                 "      (switch x ((i 0) (hdr wu)) (default nx)))\n    (block nx ()\n" (xa-air-rt61-st-q "(l.add x (i 0))")) "i64"))))
+
+;; `nil` when AIR module `m` verifies, else check `tag` with the first verifier error.
+(def- xa-air-rt61-st-verify (m (tag str))
+  (let ((r (xa-air-verify-mod m))) (if (car r) nil (cat tag ": " (str (car (nth 1 r)))))))
+
+;; Range-proven fixnum round-trip folding (`xa-air-opt-rt61-fn`) on the fixtures of `xa-air-rt61-st-fx-a` to
+;; `xa-air-rt61-st-fx-d`, one module that must verify before the rewrite (checked first: an invalid input fails at once,
+;; before the pass runs on it) and after it, plus the dead cast of a fold being dropped.
+(def xa-air-rt61-selftest ()
+  (let* ((fx (append (xa-air-rt61-st-fx-a) (append (xa-air-rt61-st-fx-b) (append (xa-air-rt61-st-fx-c) (xa-air-rt61-st-fx-d)))))
+         (pm (xa-air-parse-str (cat "(air-module st_rt61\n" (xa-air-rt61-st-src fx nil) ")\n")))
+         (v0 (if (xa-air-err-p pm) nil (xa-air-rt61-st-verify (cdr pm) "rt61-in-verify"))))
+    (cond
+      ((xa-air-err-p pm) (list (cat "rt61-parse: " (str (cdr pm)))))
+      ((not (null v0)) (list v0))
+      (t
+       (let* ((m0 (cdr pm)) (fs (xa-air-mod-funcs m0)) (rs (xa-air-map-list-loop xa-air-opt-rt61-fn fs nil))
+              (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) rs (xa-air-mod-attrs m0)))
+              (b0 (xa-air-fn-blocks (car rs))))
+         (xa-air-opt-licm-st-fails
+           (append
+             (list
+               (xa-air-rt61-st-verify m1 "rt61-out-verify")
+               (xa-air-opt-licm-st-check (fx= (xa-air-uiv2-st-blk-ops b0 0 (vec-len b0) "bd" "l.sar") 1) "rt61-folded-cast-dropped")
+               (xa-air-opt-licm-st-check (fx= (xa-list-len rs) (xa-list-len fx)) "rt61-count"))
+             (xa-air-rt61-st-expect fx fs rs nil))
+           nil))))))
 
 ;; Count instructions with opcode `op` inside a single named AIR block `bname` of `fn`, or -1 if absent.
 (def- xa-air-uiv2-st-blk-ops ((blks vec) (i i64) (n i64) (bname str) (op str)) -> i64

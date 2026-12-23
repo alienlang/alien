@@ -1747,6 +1747,40 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   across a call: a callee-saved register or a spill and reload would cost more than a second `movabs`, and
   `alien-ir-verify` treats a raw slot left unscanned across a GC call as stale, so a fixnum that an `l.and`
   builds with a reloaded mask is no longer proven.
+- **Range-proven fixnum round-trip folding** ([`xa-air-opt-rt61-fn`](../src/air/opt/xa_air_opt_b_b.aln),
+  `-O2`, inside the cleanup of `loop-opt` functions' loop-header unboxing): unboxing a `val (fix)`
+  loop-header slot leaves `(l.sar (l.shl y 3) 3)` on each back edge whose next value is computed untagged,
+  the canonical 61-bit view of `y`, and a slot whose back edge keeps such a cast stays boxed (every use then
+  pays an untag shift). A dominator-order walk keeps conservative signed `i64` intervals refined by the
+  comparisons guarding single-predecessor branch edges. Each edge is first normalized to one relation: the
+  comparison itself on the true arm, its negation on the false arm (the false arm of `l.ne` is `l.eq`).
+  Signed `l.lt`, `l.le`, `l.gt`, `l.ge` and `l.eq` refine both operands; unsigned `l.ult`, `l.ule`, `l.ugt`
+  and `l.uge` bound the operand under the limit to [0, limit - 1] when strict and [0, limit] when not, only
+  for a limit proven non-negative. An edge whose normalized relation is `l.ne` (the true arm of `l.ne`, the
+  false arm of `l.eq`) or whose condition is no integer comparison refines nothing and runs no interval
+  query. The intervals are seeded by `range` facts, string and packed-vector length words loaded through a
+  `val` ([0, 2^57); a raw `ptr` base reads other bytes at those offsets) and the `l.val.bits` of a `fix`
+  value with a `range` fact (8 times that range); the trailing facts of a multi-result instruction describe
+  its first result only and bound no other. Transfer functions (`add`, `sub`, constant shifts, `and` with a
+  non-negative operand, `select`, narrow extensions of the operand the backends extend, with or without the
+  leading type operand) widen to the full word whenever a 64-bit wrap is possible, an arithmetic right shift
+  floors both endpoints exactly (negative bignum endpoints included), integer immediates are read as
+  canonical signed words (an unsigned spelling such as `18446744073709551615` is -1, and a literal outside
+  [-2^63, 2^64) bounds nothing), and a value that is not `i64` is never bounded. A cast whose shifted value
+  and result are both `i64` and that is passed to a loop header folds to its operand when that operand is
+  proven in [-2^60, 2^60), so a cursor advanced by a bounded step under `p >= 0` and `p <= end` guards (the
+  bit-buffer refill of a decoder, a parser position) stays unboxed. Other casts are left alone. Size-built
+  (`opt-size`, `wasm-compact`, `wasm-compact-mod`) functions never reach the pass (the unboxing cleanup does
+  not call it for them), and functions with handler blocks, with `h.case` dispatch or with more than 1024
+  blocks are returned unchanged. Work is bounded: each block's attributes are scanned once for the
+  loop-header mark, however many edges enter it, and an O(I) scan collects the candidate casts before any
+  CFG work (a function without one builds no dominator tree); the CFG, RPO, edge counts and dominators come
+  from persistent maps only (O((B + E) log B) in both the Stage-0 VM and native code on reducible CFGs;
+  irreducible CFGs fall back to iterative dominators bounded by the 1024-block cap), and the closing
+  dead-code pass reuses that RPO (its block edits merge through one map in the Stage-0 VM, whose `vec-set`
+  copies the whole vector); block environments live in a persistent map, the fact list of each queried SSA
+  value is classified in one pass (its `range`, `fix` and length kinds together) and cached once per SSA
+  name, and each interval query expands at most 48 operands on an explicit stack.
 - **Packed-put writable flags** ([`xa-air-opt-pwf-fn`](../src/air/opt/xa_air_opt_pwf.aln), followed only by
   the back-edge trampoline collapse below): an in-place `put` on a unique `!i64-vec`, `!f64-vec`,
   `!i32-vec`, `!f32-vec` or `!u8-vec` (and a `strbuf-push-*!`, whose value check comes first and whose
