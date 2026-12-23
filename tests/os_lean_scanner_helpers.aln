@@ -1,0 +1,303 @@
+;;; tests/os_lean_scanner_helpers.aln -- Pure Lean 4 source lexical scanner, forbidden-token scan and #print axioms
+;;; parser shared by tests/run_os_formal_test.aln and tests/run_os_extract_lean_test.aln (imported by name; both
+;;; runners live in tests/, so the compiler finds this module next to them).
+
+(module os_lean_scanner_helpers
+  (import str :as s)
+  (import sh :as sh)
+  (export forbidden-tokens theorem-index missing-required-theorem id-char-p skip-block skip-line skip-string hex-digit-p
+          utf8-width skip-hex-brace simple-escape-p skip-char-body try-skip-char count-hashes has-n-hashes-p
+          skip-raw-body try-skip-raw-str lean-whitespace-p strip-loop strip-lean has-guillemet-p count-word
+          scan-forbidden stripped-triggers-p rejects-interpolation-p std-axioms-p join-axiom-lines axiom-line-ok-p
+          scan-path-dirs index-results)
+
+  ;; Forbidden Lean 4 escape-hatch tokens rejected anywhere outside comments and string/char literals.
+  (def forbidden-tokens () -> (list str)
+    (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "bv_decide" "config" "DecideConfig"
+          "ofReduceBool" "ofReduceNat" "reduceBool" "reduceNat" "trustCompiler"
+          "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
+          "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
+          "run_cmd" "run_meta" "initialize" "builtin_initialize"
+          "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
+
+  ;; Index the public theorem names in `pubs` once into a hash set so each requirement lookup is O(1).
+  (def theorem-index ((pubs (list str))) -> (map str bool)
+    (index-names pubs (map)))
+
+  ;; Add every name in `names` to the hash set `acc` (tail-recursive, O(len names)).
+  (def- index-names ((names (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null names) acc (index-names (cdr names) (put acc (car names) t))))
+
+  ;; Return the first required theorem absent from the `theorem-index` set `idx`, or "" when all are present
+  ;; (O(T + R) together with the one-time index build, instead of a theorem-list scan per requirement).
+  (def missing-required-theorem ((req (list str)) (idx (map str bool))) -> str
+    (cond
+      ((null req) "")
+      ((has idx (car req)) (missing-required-theorem (cdr req) idx))
+      (t (car req))))
+
+  ;; True for identifier continuation bytes (ASCII alnum, `_`, `'`, `!`, `?`, or non-ASCII UTF-8).
+  (def id-char-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
+
+  ;; Skip a nested `/- ... -/` block comment starting after its opener (returns -1 on unterminated EOF).
+  (def skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+       (skip-block src (fx+ i 2) n (fx+ depth 1)))
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+       (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
+      (t (skip-block src (fx+ i 1) n depth))))
+
+  ;; Skip a `--` line comment up to its terminating newline.
+  (def skip-line ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte src i) 10) i)
+      (t (skip-line src (fx+ i 1) n))))
+
+  ;; Skip a double-quoted string literal starting after its opening quote (returns -1 on unterminated EOF).
+  (def skip-string ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte src i) 92)
+       (if (fx< (fx+ i 1) n) (skip-string src (fx+ i 2) n) -1))
+      ((fx= (byte src i) 34) (fx+ i 1))
+      (t (skip-string src (fx+ i 1) n))))
+
+  ;; True for ASCII hexadecimal digits (`0-9`, `A-F`, `a-f`).
+  (def hex-digit-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 70))
+        (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Byte length of a single UTF-8 codepoint from its leading byte (returns -1 if invalid).
+  (def utf8-width ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((and (fx>= b 192) (fx<= b 223)) 2)
+      ((and (fx>= b 224) (fx<= b 239)) 3)
+      ((and (fx>= b 240) (fx<= b 247)) 4)
+      (t -1)))
+
+  ;; Scan 1..6 hex digits terminated by `}` for a `\u{...}` char escape (returns index after `}` or -1).
+  (def skip-hex-brace ((src str) (i i64) (n i64) (cnt i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte src i) 125) (if (and (fx>= cnt 1) (fx<= cnt 6)) (fx+ i 1) -1))
+      ((and (fx< cnt 6) (hex-digit-p (byte src i)))
+       (skip-hex-brace src (fx+ i 1) n (fx+ cnt 1)))
+      (t -1)))
+
+  ;; True for single-character Lean escape letters (`n`, `t`, `r`, `\`, `'`, `"`, `0`).
+  (def simple-escape-p ((e i64)) -> bool
+    (or (fx= e 110) (fx= e 116) (fx= e 114) (fx= e 92) (fx= e 39) (fx= e 34) (fx= e 48)))
+
+  ;; Match strictly one Lean char literal body after opening `'` (1 UTF-8 codepoint or valid escape + `'`).
+  (def skip-char-body ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((or (fx= (byte src i) 10) (fx= (byte src i) 39)) -1)
+      ((fx= (byte src i) 92)
+       (if (fx>= (fx+ i 1) n)
+         -1
+         (let ((e (byte src (fx+ i 1))))
+           (cond
+             ((simple-escape-p e)
+              (if (and (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 39)) (fx+ i 3) -1))
+             ((fx= e 120)
+              (if (and (fx< (fx+ i 4) n)
+                       (hex-digit-p (byte src (fx+ i 2)))
+                       (hex-digit-p (byte src (fx+ i 3)))
+                       (fx= (byte src (fx+ i 4)) 39))
+                (fx+ i 5)
+                -1))
+             ((and (fx= e 117) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 123))
+              (let ((k (skip-hex-brace src (fx+ i 3) n 0)))
+                (if (and (fx>= k 0) (fx< k n) (fx= (byte src k) 39)) (fx+ k 1) -1)))
+             (t -1)))))
+      (t
+       (let ((w (utf8-width (byte src i))))
+         (if (and (fx> w 0) (fx< (fx+ i w) n) (fx= (byte src (fx+ i w)) 39))
+           (fx+ (fx+ i w) 1)
+           -1)))))
+
+  ;; Try to match a Lean char literal at index `i` (requires non-identifier predecessor so `s'` stays code).
+  (def try-skip-char ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx= (byte src i) 39)
+             (or (fx= i 0) (not (id-char-p (byte src (fx- i 1))))))
+      (skip-char-body src (fx+ i 1) n)
+      -1))
+
+  ;; Count consecutive `#` bytes starting at `i`.
+  (def count-hashes ((src str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx= (byte src i) 35))
+      (count-hashes src (fx+ i 1) n (fx+ acc 1))
+      acc))
+
+  ;; True iff `k` consecutive `#` bytes start at index `i`.
+  (def has-n-hashes-p ((src str) (i i64) (n i64) (k i64)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((fx>= i n) nil)
+      ((fx= (byte src i) 35) (has-n-hashes-p src (fx+ i 1) n (fx- k 1)))
+      (t nil)))
+
+  ;; Skip a Lean raw string literal body until `"` + `hashes` `#` bytes (returns -1 on unterminated EOF).
+  (def skip-raw-body ((src str) (i i64) (n i64) (hashes i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((and (fx= (byte src i) 34) (has-n-hashes-p src (fx+ i 1) n hashes))
+       (fx+ (fx+ i 1) hashes))
+      (t (skip-raw-body src (fx+ i 1) n hashes))))
+
+  ;; Try to match a Lean raw string (`r"..."`, `r#"..."#`): returns >=0 end idx, -2 if not opener, -1 if unterminated.
+  (def try-skip-raw-str ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx= (byte src i) 114)
+             (or (fx= i 0) (not (id-char-p (byte src (fx- i 1))))))
+      (let* ((h (count-hashes src (fx+ i 1) n 0))
+             (q (fx+ (fx+ i 1) h)))
+        (if (and (fx< q n) (fx= (byte src q) 34))
+          (skip-raw-body src (fx+ q 1) n h)
+          -2))
+      -2))
+
+  ;; Match Lean's whitespace bytes, including tab and CR so the static scan also rejects malformed interpolation.
+  (def lean-whitespace-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Strip comments and literals. Keep a preceding code `!` across whitespace and comments.
+  ;; Interpolation can contain Lean code, so reject it before treating its quote as a string opener.
+  (def strip-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str)) (bang bool)) -> (vec any)
+    (cond
+      ((fx>= i n) (vec t (string-join (reverse (cons (sub src seg n) acc)) "")))
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+       (let ((j (skip-block src (fx+ i 2) n 1)))
+         (if (fx< j 0)
+           (vec nil "unterminated block comment")
+           (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+       (let ((j (skip-line src (fx+ i 2) n)))
+         (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang)))
+      (t
+       (let ((jraw (try-skip-raw-str src i n)))
+         (cond
+           ((fx= jraw -1) (vec nil "unterminated raw string literal"))
+           ((fx>= jraw 0)
+            (strip-loop src jraw n jraw (cons " " (cons (sub src seg i) acc)) nil))
+           (t
+            (let ((jchr (try-skip-char src i n))
+                  (b (byte src i)))
+              (cond
+                ((fx>= jchr 0)
+                 (strip-loop src jchr n jchr (cons " " (cons (sub src seg i) acc)) nil))
+                ((and (fx= b 34) bang)
+                 (vec nil "interpolated string literal is forbidden in proof modules"))
+                ((fx= b 34)
+                 (let ((j (skip-string src (fx+ i 1) n)))
+                   (if (fx< j 0)
+                     (vec nil "unterminated string literal")
+                     (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) nil))))
+                (t
+                 (strip-loop src (fx+ i 1) n seg acc
+                             (or (fx= b 33) (and bang (lean-whitespace-p b)))))))))))))
+
+  ;; Return `#(ok stripped-or-err)` with comments and string/char literals replaced by spaces (fails closed on EOF).
+  (def strip-lean ((src str)) -> (vec any)
+    (strip-loop src 0 (len src) 0 nil nil))
+
+  ;; True when French-quote guillemet delimiters (U+00AB or U+00BB) appear in stripped Lean code.
+  (def has-guillemet-p ((code str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= (fx+ i 1) n) nil)
+      ((and (fx= (byte code i) 194)
+            (or (fx= (byte code (fx+ i 1)) 171) (fx= (byte code (fx+ i 1)) 187)))
+       t)
+      (t (has-guillemet-p code (fx+ i 1) n))))
+
+  ;; Count whole-word occurrences of word inside stripped Lean code.
+  (def count-word ((code str) (word str) (from i64) (acc i64)) -> i64
+    (let ((k (string-find code word from)))
+      (if (fx< k 0)
+        acc
+        (let* ((e (fx+ k (len word)))
+               (pre-ok (or (fx= k 0) (not (id-char-p (byte code (fx- k 1))))))
+               (post-ok (or (fx>= e (len code)) (not (id-char-p (byte code e))))))
+          (count-word code word (fx+ k 1) (if (and pre-ok post-ok) (fx+ acc 1) acc))))))
+
+  ;; Collect diagnostic summary of any forbidden escape-hatch tokens present in code.
+  (def scan-forbidden ((code str) (words (list str)) (acc str)) -> str
+    (if (null words)
+      acc
+      (let ((c (count-word code (car words) 0 0)))
+        (scan-forbidden code (cdr words) (if (fx> c 0) (cat acc (car words) "=" (str c) " ") acc)))))
+
+  ;; True when `src` strips cleanly and triggers at least one forbidden token.
+  (def stripped-triggers-p ((src str)) -> bool
+    (let ((r (strip-lean src)))
+      (and (at r 0) (not (equal (scan-forbidden (at r 1) (forbidden-tokens) "") "")))))
+
+  ;; Ensure a balanced interpolation is specifically refused, not merely flagged as unterminated.
+  (def rejects-interpolation-p ((src str)) -> bool
+    (let ((r (strip-lean src)))
+      (and (not (at r 0)) (s/starts-with (at r 1) "interpolated string literal"))))
+
+  ;; True iff every axiom name in a `#print axioms` bracket list is one of Lean's three standard axioms.
+  (def std-axioms-p ((items (list str))) -> bool
+    (or (null items)
+        (let ((a (s/trim (car items))))
+          (and (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound"))
+               (std-axioms-p (cdr items))))))
+
+  ;; Join multi-line wrapped `#print axioms` reports (`[...` continuing onto next line until `]`). `frags` holds the
+  ;; open report's trimmed fragments newest first (nil when none is open): each new fragment alone is scanned for
+  ;; `]` and the report is joined once when it closes or at EOF, so the whole pass is O(total bytes).
+  (def join-axiom-lines ((lines (list str)) (frags (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines)
+       (reverse (if (null frags) acc (cons (join-frags frags) acc))))
+      ((not (null frags))
+       (let ((frag (s/trim (car lines))))
+         (if (s/contains frag "]")
+           (join-axiom-lines (cdr lines) nil (cons (join-frags (cons frag frags)) acc))
+           (join-axiom-lines (cdr lines) (cons frag frags) acc))))
+      ((s/blank-p (car lines))
+       (join-axiom-lines (cdr lines) nil acc))
+      (t
+       (let ((ln (car lines)))
+         (if (and (s/contains ln "depends on axioms: [") (not (s/contains ln "]")))
+           (join-axiom-lines (cdr lines) (list ln) acc)
+           (join-axiom-lines (cdr lines) nil (cons ln acc)))))))
+
+  ;; Join newest-first report fragments oldest first with single spaces in one O(total bytes) pass.
+  (def- join-frags ((frags (list str))) -> str
+    (string-join (reverse frags) " "))
+
+  ;; True iff a `#print axioms` output line depends only on Lean's three standard axioms (or none).
+  (def axiom-line-ok-p ((ln str)) -> bool
+    (cond
+      ((s/contains ln "does not depend on any axioms") t)
+      ((s/contains ln "depends on axioms: [")
+       (let* ((i (fx+ (s/index-of ln "[") 1))
+              (j (s/index-of ln "]"))
+              (items (if (fx> j i) (s/split-str (sub ln i j) ",") nil)))
+         (and (fx> j i) (std-axioms-p items))))
+      (t nil)))
+
+  ;; Search colon-separated PATH directories for an executable named `bin`.
+  (def scan-path-dirs ((dirs (list str)) (bin str)) -> (? str) !fs-ro
+    (if (null dirs)
+      nil
+      (let* ((d (car dirs))
+             (cand (if (equal d "") nil (sh/path-join d bin))))
+        (if (and (not (null cand)) (sh/exec-p cand))
+          cand
+          (scan-path-dirs (cdr dirs) bin)))))
+
+  ;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id into acc.
+  (def index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+    (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs))))))
