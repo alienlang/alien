@@ -50,6 +50,10 @@
 #error                                                                                                                 \
     "rt_cuda_llama4.h: ALIEN_ML_HAVE_GENERATED_PTX requires -DALIEN_ML_HAVE_W4E_LEAVES and W4E freestanding leaf objects"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D2A_LEAVES
+#error                                                                                                                 \
+    "rt_cuda_llama4.h requires -DALIEN_ML_HAVE_C8D2A_LEAVES + rt_c8d2a_llama_rl_leaves.o"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_llama4_ptx.h"
@@ -69,7 +73,7 @@ typedef struct {
     } while (0)
 
 /* Loads the module once per session (never during a capture). */
-static bool rt_l4_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+RT_MAYBE_UNUSED static bool rt_l4_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     RtL4State *l4 = (RtL4State *)st->l4_state;
     if (l4 && l4->mod)
         return true;
@@ -106,6 +110,14 @@ static bool rt_l4_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
 #endif
 }
 
+typedef struct {
+    uint8_t vi, nargs, nslots, ndims, nfloats, fn_id;
+    uint16_t bx;
+    uint64_t rsv;
+} C8d2aL4Meta;
+_Static_assert(sizeof(C8d2aL4Meta) == 16u && offsetof(C8d2aL4Meta, bx) == 6u, "C8d2aL4Meta ABI pin");
+extern int64_t c8d2a_l4_verb_info(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+
 #ifdef ALIEN_ML_HAVE_W4E_LEAVES
 typedef struct {
     uint64_t dev_ptr;
@@ -119,15 +131,29 @@ typedef struct {
 typedef struct {
     uint64_t v[8];
 } RtL4W4ePlan;
+typedef struct {
+    uint64_t v[16];
+} C8d2aL4W4Geom;
 
 _Static_assert(sizeof(RtL4W4eSlot) == 40u && offsetof(RtL4W4eSlot, dtype) == 32u && offsetof(RtL4W4eSlot, flags) == 36u,
                "L4 W4eCSlot ABI pin");
 _Static_assert(sizeof(RtL4W4eReq) == 96u && offsetof(RtL4W4eReq, d) == 16u, "L4 CudaOpReq ABI pin");
 _Static_assert(sizeof(RtL4W4ePlan) == 64u, "L4 CudaOpPlan ABI pin");
+_Static_assert(sizeof(C8d2aL4W4Geom) == 128u, "C8d2aL4W4Geom ABI pin");
 
 extern int64_t w4e_as_l4_prefix_ok(const uint8_t *s, int64_t n);
 extern int64_t w4e_as_l4_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
                                  int64_t olen);
+extern int64_t c8d2a_l4_validate_floats(int64_t op, uint64_t f0_b, uint64_t f1_b, uint64_t f2_b, uint8_t *out,
+                                        int64_t olen);
+extern int64_t c8d2a_l4_rope_prep_exps(int64_t half, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_l4_rope_recip_f32(int64_t half, const uint8_t *pw, int64_t pw_len, uint8_t *inv, int64_t inv_len);
+extern int64_t c8d2a_l4_rope_angles_f32(int64_t p_max, int64_t half, const uint8_t *inv, int64_t inv_len, uint8_t *ang,
+                                        int64_t ang_len);
+extern int64_t c8d2a_l4_w4_geom(int64_t i_len, int64_t i0, int64_t i_full, int64_t d_dim, int64_t es_gu, int64_t es_dn,
+                                uint8_t *out, int64_t olen);
+extern int64_t c8d2a_l4_fmt_name(const uint8_t *pfx, int64_t plen, int64_t has_e, int64_t e_idx, int64_t suf_id,
+                                 uint8_t *out, int64_t cap);
 
 static bool rt_l4_plan(int64_t op, const int64_t *dims, int nd, RtSlot *const *sl, int nsl, RtL4W4ePlan *po,
                        const char *what, char *errcode, char *errbuf, size_t errsz) {
@@ -181,9 +207,11 @@ static int rt_l4_rope_table(RtState *st, char **a, char *errcode, char *errbuf, 
     RtSlot *s[2];
     int64_t d[2];
     double theta = 0;
+    float base3[3] = {0.0f, 0.0f, 0.0f}, expv[256], pw[256], inv[256];
     RtL4W4ePlan po;
     if (!rt_ds_slots(st, a, 2, s, NULL) || !rt_l4_parse_i64s(a + 2, 2, d) || !rt_ds_parse_f64(a[4], &theta) ||
-        !(theta > 1.0) || theta > 1e12 || s[0] == s[1]) {
+        c8d2a_l4_validate_floats(1, rt_l3_f64_bits(theta), 0, 0, (uint8_t *)base3, (int64_t)sizeof(base3)) < 0 ||
+        s[0] == s[1]) {
         RT_L4_ERR("ERR_INVALID_ARG", "L4_ROPE_TABLE expects cos sin P(1..2^22) half(1..256) theta>1");
         return -1;
     }
@@ -194,25 +222,24 @@ static int rt_l4_rope_table(RtState *st, char **a, char *errcode, char *errbuf, 
         return -1;
     }
     uint64_t n = po.v[0];
-    float *hc = (float *)malloc((size_t)n * sizeof(float)), *hs = (float *)malloc((size_t)n * sizeof(float)), inv[256];
+    float *hc = (float *)malloc((size_t)n * sizeof(float)), *hs = (float *)malloc((size_t)n * sizeof(float));
     if (!hc || !hs) {
         free(hc);
         free(hs);
         RT_L4_ERR("ERR_OOM", "L4_ROPE_TABLE host buffers");
         return -1;
     }
-    const float base = (float)theta, dim = (float)(2 * d[1]);
-    for (int64_t j = 0; j < d[1]; ++j) {
-        volatile float e = (float)(2 * j) / dim;
-        volatile float pw = (float)pow((double)base, (double)e);
-        inv[j] = 1.0f / pw;
+    (void)c8d2a_l4_rope_prep_exps(d[1], (uint8_t *)expv, (int64_t)sizeof(expv));
+    for (int64_t j = 0; j < d[1]; ++j)
+        pw[j] = (float)pow((double)base3[0], (double)expv[j]);
+    (void)c8d2a_l4_rope_recip_f32(d[1], (const uint8_t *)pw, (int64_t)sizeof(pw), (uint8_t *)inv, (int64_t)sizeof(inv));
+    (void)c8d2a_l4_rope_angles_f32(d[0], d[1], (const uint8_t *)inv, (int64_t)sizeof(inv), (uint8_t *)hc,
+                                   (int64_t)(n * sizeof(float)));
+    for (uint64_t idx = 0; idx < n; ++idx) {
+        double ang = (double)hc[idx];
+        hc[idx] = (float)cos(ang);
+        hs[idx] = (float)sin(ang);
     }
-    for (int64_t p = 0; p < d[0]; ++p)
-        for (int64_t j = 0; j < d[1]; ++j) {
-            volatile float ang = (float)p * inv[j];
-            hc[(size_t)p * (size_t)d[1] + (size_t)j] = (float)cos((double)ang);
-            hs[(size_t)p * (size_t)d[1] + (size_t)j] = (float)sin((double)ang);
-        }
     bool c1 = st->cu.cuMemcpyHtoDAsync_v2 &&
               st->cu.cuMemcpyHtoDAsync_v2(s[0]->dev_ptr, hc, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS;
     bool ok = c1 && st->cu.cuMemcpyHtoDAsync_v2(s[1]->dev_ptr, hs, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS;
@@ -227,155 +254,105 @@ static int rt_l4_rope_table(RtState *st, char **a, char *errcode, char *errbuf, 
     return 1;
 }
 
-/* L4_QKV_PREP qkv cos sin pos slots q_out kc vc T hq hkv P flags floor_scale attn_scale eps */
-static int rt_l4_qkv_prep(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[8];
-    int64_t d[5];
-    double fs = 0, as = 0, eps = 0;
+/* Unified dispatcher for L4_QKV_PREP (2), L4_CHUNK_TABLE (3), L4_ATTN (4), and L4_ROUTE (5). */
+static int rt_l4_dispatch_kern(RtState *st, const C8d2aL4Meta *m, const char *verb, char **a, char *errcode,
+                               char *errbuf, size_t errsz) {
+    RtSlot *s[8] = {0};
+    int64_t d[6] = {0};
+    double fd[3] = {0.0, 0.0, 0.0};
+    float fv[3] = {0.0f, 0.0f, 0.0f};
     RtL4W4ePlan po;
-    if (!rt_ds_slots(st, a, 8, s, NULL) || !rt_l4_parse_i64s(a + 8, 5, d) || !rt_ds_parse_f64(a[13], &fs) ||
-        !rt_ds_parse_f64(a[14], &as) || !rt_ds_parse_f64(a[15], &eps) || !(fs >= 1.0) || fs > 1e9 || fabs(as) > 1e3 ||
-        !(eps > 0.0) || !(eps < 1.0)) {
-        RT_L4_ERR("ERR_INVALID_ARG", "L4_QKV_PREP bad args");
+    bool ok = rt_ds_slots(st, a, m->nslots, s, NULL) && rt_l4_parse_i64s(a + m->nslots, m->ndims, d);
+    for (int i = 0; ok && i < m->nfloats; ++i)
+        ok = rt_ds_parse_f64(a[m->nslots + m->ndims + i], &fd[i]);
+    if (ok && m->nfloats > 0)
+        ok = c8d2a_l4_validate_floats(m->vi, rt_l3_f64_bits(fd[0]), rt_l3_f64_bits(fd[1]), rt_l3_f64_bits(fd[2]),
+                                      (uint8_t *)fv, 12) == 0;
+    if (!ok) {
+        RT_L4_ERR("ERR_INVALID_ARG", "%s bad args", verb);
         return -1;
     }
-    if (!rt_l4_plan(2, d, 5, s, 8, &po, "L4_QKV_PREP", errcode, errbuf, errsz) ||
-        !rt_l4_ready(st, a, 8, errcode, errbuf, errsz))
+    if (!rt_l4_plan(m->vi, d, m->ndims, s, m->nslots, &po, verb, errcode, errbuf, errsz) ||
+        !rt_l4_ready(st, a, m->nslots, errcode, errbuf, errsz))
         return -1;
-    CUdeviceptr p[8];
-    for (int i = 0; i < 8; ++i)
+    CUdeviceptr p[8] = {0};
+    for (int i = 0; i < m->nslots; ++i)
         p[i] = s[i]->dev_ptr;
-    uint32_t uhq = (uint32_t)d[1], uhkv = (uint32_t)d[2], up = (uint32_t)d[3], uns = (uint32_t)po.v[1],
-             ufl = (uint32_t)d[4];
-    float ffs = (float)fs, fas = (float)as, feps = (float)eps;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7],
-                      &uhq,  &uhkv, &up,   &uns,  &ufl,  &ffs,  &fas,  &feps};
-    return rt_l4_launch(st, RT_L4_FN_QKV_PREP, (unsigned)po.v[0], 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* L4_CHUNK_TABLE bt alen bt_out len_out B mbps chunk */
-static int rt_l4_chunk_table(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[4];
-    int64_t d[3];
-    RtL4W4ePlan po;
-    if (!rt_ds_slots(st, a, 4, s, NULL) || !rt_l4_parse_i64s(a + 4, 3, d)) {
-        RT_L4_ERR("ERR_INVALID_ARG", "L4_CHUNK_TABLE bad args");
-        return -1;
+    uint32_t u0 = (uint32_t)d[0], u1 = (uint32_t)d[1], u2 = (uint32_t)d[2], u3 = (uint32_t)d[3];
+    uint32_t u4 = (uint32_t)d[4], u5 = (uint32_t)d[5];
+    /* L4_QKV_PREP qkv cos sin pos slots q_out kc vc T hq hkv P flags floor_scale attn_scale eps */
+    if (m->vi == 2) {
+        uint32_t uns = (uint32_t)po.v[1];
+        void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7],
+                          &u1,   &u2,   &u3,   &uns,  &u4,   &fv[0], &fv[1], &fv[2]};
+        return rt_l4_launch(st, RT_L4_FN_QKV_PREP, (unsigned)po.v[0], 1u, m->bx, params, errcode, errbuf, errsz);
     }
-    if (!rt_l4_plan(3, d, 3, s, 4, &po, "L4_CHUNK_TABLE", errcode, errbuf, errsz) ||
-        !rt_l4_ready(st, a, 4, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr, p3 = s[3]->dev_ptr;
-    uint32_t um = (uint32_t)d[1], uc = (uint32_t)d[2];
-    void *params[] = {&p0, &p1, &p2, &p3, &um, &uc};
-    return rt_l4_launch(st, RT_L4_FN_CHUNK_TABLE, (unsigned)po.v[0], 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* L4_ATTN q kc vc bt rowseq pos out T hq hkv mbps nseq chunk scale */
-static int rt_l4_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7];
-    int64_t d[6];
-    double scale = 0;
-    RtL4W4ePlan po;
-    if (!rt_ds_slots(st, a, 7, s, NULL) || !rt_l4_parse_i64s(a + 7, 6, d) || !rt_ds_parse_f64(a[13], &scale) ||
-        !(scale > 0.0) || scale > 1e3) {
-        RT_L4_ERR("ERR_INVALID_ARG", "L4_ATTN bad args");
-        return -1;
+    /* L4_CHUNK_TABLE bt alen bt_out len_out B mbps chunk */
+    if (m->vi == 3) {
+        void *params[] = {&p[0], &p[1], &p[2], &p[3], &u1, &u2};
+        return rt_l4_launch(st, RT_L4_FN_CHUNK_TABLE, (unsigned)po.v[0], 1u, m->bx, params, errcode, errbuf, errsz);
     }
-    if (!rt_l4_plan(4, d, 6, s, 7, &po, "L4_ATTN", errcode, errbuf, errsz) ||
-        !rt_l4_ready(st, a, 7, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[7];
-    for (int i = 0; i < 7; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t uT = (uint32_t)d[0], uhq = (uint32_t)d[1], uhkv = (uint32_t)d[2], um = (uint32_t)d[3];
-    uint32_t uns = (uint32_t)d[4], unb = (uint32_t)po.v[3], uc = (uint32_t)d[5];
-    float c2 = (float)(scale * 1.4426950408889634);
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &uT, &uhq, &uhkv, &um, &uns, &unb, &uc, &c2};
-    return rt_l4_launch(st, RT_L4_FN_ATTN, (unsigned)po.v[0], (unsigned)po.v[1], (unsigned)po.v[2], params, errcode,
-                        errbuf, errsz);
-}
-
-/* L4_ROUTE logits x xs ids wts T E D K (K = 1: Llama-4 routes every token to one expert) */
-static int rt_l4_route(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5];
-    int64_t d[4];
-    RtL4W4ePlan po;
-    if (!rt_ds_slots(st, a, 5, s, NULL) || !rt_l4_parse_i64s(a + 5, 4, d)) {
-        RT_L4_ERR("ERR_INVALID_ARG", "L4_ROUTE bad args");
-        return -1;
+    /* L4_ATTN q kc vc bt rowseq pos out T hq hkv mbps nseq chunk scale */
+    if (m->vi == 4) {
+        uint32_t unb = (uint32_t)po.v[3];
+        void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6],
+                          &u0,   &u1,   &u2,   &u3,   &u4,   &unb,  &u5,   &fv[0]};
+        return rt_l4_launch(st, RT_L4_FN_ATTN, (unsigned)po.v[0], (unsigned)po.v[1], (unsigned)po.v[2], params, errcode,
+                            errbuf, errsz);
     }
-    if (!rt_l4_plan(5, d, 4, s, 5, &po, "L4_ROUTE", errcode, errbuf, errsz) ||
-        !rt_l4_ready(st, a, 5, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[5];
-    for (int i = 0; i < 5; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t uE = (uint32_t)d[1], uD = (uint32_t)d[2];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &uE, &uD};
-    return rt_l4_launch(st, RT_L4_FN_ROUTE, (unsigned)po.v[0], 1u, 256u, params, errcode, errbuf, errsz);
+    /* L4_ROUTE logits x xs ids wts T E D K (K = 1: Llama-4 routes every token to one expert) */
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &u1, &u2};
+    return rt_l4_launch(st, RT_L4_FN_ROUTE, (unsigned)po.v[0], 1u, m->bx, params, errcode, errbuf, errsz);
 }
 
-/* Gate and up rows [i0, i0 + I) of the pack-quantized MLP `base` (base.gate_proj / base.up_proj): int32 code rows
- * straight into cbuf (gate rows, then up rows), W4T pack into dpgu, scales widened to f32 in dsgu (same row order). */
-static bool rt_l4_load_gate_up(RtState *st, RtStState *s, const RtStFile *f, const char *base, const RtDsMoeGeom *g,
-                               CUdeviceptr dpgu, CUdeviceptr dsgu, char *errcode, char *errbuf, size_t errsz) {
-    static const char *const proj[2] = {"gate_proj", "up_proj"};
-    uint64_t wrow = (uint64_t)g->D / 8u * 4u, srow_n = g->D / 128u;
-    for (int k = 0; k < 2; ++k) {
-        char name[176];
+/* Loads gate/up and down projections for one Llama-4 pack-quantized MLP into W4T device slots. */
+static bool rt_l4_load_one_mlp(RtState *st, RtStState *s, const RtStFile *f, const char *pfx, int has_e, int e_idx,
+                               const RtDsMoeGeom *g, CUdeviceptr dpgu, CUdeviceptr dsgu, CUdeviceptr dpdn,
+                               CUdeviceptr dsdn, char *errcode, char *errbuf, size_t errsz) {
+    int64_t plen = strnlen(pfx, 121);
+    char name[176];
+    /* Resolve each tensor only after its predecessor uploaded successfully, preserving loader error order. */
+    for (int k = 0; k < 3; ++k) {
         int ip = -1, is = -1;
-        int nlen = snprintf(name, sizeof(name), "%s.%s", base, proj[k]);
-        if (nlen < 0 || (size_t)nlen >= sizeof(name)) {
-            RT_L4_ERR("ERR_INVALID_ARG", "llama4 gate/up prefix too long");
+        if (c8d2a_l4_fmt_name((const uint8_t *)pfx, plen, has_e, e_idx, k, (uint8_t *)name, (int64_t)sizeof(name)) < 0) {
+            RT_L4_ERR("ERR_INVALID_ARG", "%s", k < 2 ? "llama4 gate/up prefix too long" : "llama4 down prefix too long");
             return false;
         }
-        if (!rt_ds_ct_tensor(st, s, f, name, g->If, g->D, &ip, &is, errcode, errbuf, errsz))
+        uint32_t nr = k < 2 ? g->If : g->D, nc = k < 2 ? g->D : g->If;
+        if (!rt_ds_ct_tensor(st, s, f, name, nr, nc, &ip, &is, errcode, errbuf, errsz))
             return false;
         const RtStTensor *tp = &f->tensors[ip], *ts = &f->tensors[is];
         const RtStShard *shp = &f->shards[tp->shard], *shs = &f->shards[ts->shard];
-        uint64_t es = rt_st_dtypes[ts->dtype].size;
-        if (!rt_st_upload(st, s, shp, shp->data_off + tp->begin + (uint64_t)g->i0 * wrow, (uint64_t)g->I * wrow,
-                          g->cbuf + (uint64_t)k * g->I * wrow, NULL, errcode, errbuf, errsz) ||
-            !rt_st_upload(st, s, shs, shs->data_off + ts->begin + (uint64_t)g->i0 * srow_n * es,
-                          (uint64_t)g->I * srow_n * es, g->raw, NULL, errcode, errbuf, errsz) ||
-            !rt_ds_scales_f32(st, s, ts, g->raw, dsgu + (uint64_t)k * g->I * srow_n * 4u, (uint64_t)g->I * srow_n,
-                              errcode, errbuf, errsz))
+        int64_t es = rt_st_dtypes[ts->dtype].size;
+        C8d2aL4W4Geom gm = {{0}};
+        if (c8d2a_l4_w4_geom(g->I, g->i0, g->If, g->D, es, es, (uint8_t *)&gm, (int64_t)sizeof(gm)) < 0) {
+            RT_L4_ERR("ERR_INVALID_ARG", "llama4 W4 geometry invalid");
+            return false;
+        }
+        uint64_t wp = shp->data_off + tp->begin, sp = shs->data_off + ts->begin;
+        CUdeviceptr cb = g->cbuf;
+        if (k < 2) {
+            /* Gate and up rows [i0, i0 + I) of the pack-quantized MLP `base` (base.gate_proj / base.up_proj): int32 code rows
+             * straight into cbuf (gate rows, then up rows), W4T pack into dpgu, scales widened to f32 in dsgu (same row order). */
+            if (!rt_st_upload(st, s, shp, wp + gm.v[2], gm.v[3], cb + k * gm.v[3], NULL, errcode, errbuf, errsz) ||
+                !rt_st_upload(st, s, shs, sp + gm.v[4], gm.v[5], g->raw, NULL, errcode, errbuf, errsz) ||
+                !rt_ds_scales_f32(st, s, ts, g->raw, dsgu + k * gm.v[6] * 4u, gm.v[6], errcode, errbuf, errsz))
+                return false;
+            if (k == 0)
+                continue;
+        } else {
+            /* Down columns [i0, i0 + I) of base.down_proj (strided code words and scale groups of every row) into dpdn / dsdn. */
+            if (!rt_ds_upload_strided(st, s, shp, wp, g->D, gm.v[7], gm.v[8], gm.v[9], cb, errcode, errbuf, errsz) ||
+                !rt_ds_upload_strided(st, s, shs, sp, g->D, gm.v[10], gm.v[11], gm.v[12], g->raw, errcode, errbuf, errsz) ||
+                !rt_ds_scales_f32(st, s, ts, g->raw, dsdn, gm.v[13], errcode, errbuf, errsz))
+                return false;
+        }
+        uint32_t rows = k == 1 ? (uint32_t)gm.v[14] : g->D, cols = k == 1 ? g->D : g->I;
+        void *pp[] = {&cb, k == 1 ? &dpgu : &dpdn, &rows, &cols, &cols};
+        if (rt_st_launch(st, st->cu.fn_w4t_pack, rt_w4t_packed_words(rows, cols), pp, errcode, errbuf, errsz) <= 0)
             return false;
     }
-    uint32_t n2 = 2u * g->I, k = g->D;
-    CUdeviceptr cb = g->cbuf;
-    void *pp[] = {&cb, &dpgu, &n2, &k, &k};
-    return rt_st_launch(st, st->cu.fn_w4t_pack, rt_w4t_packed_words(n2, k), pp, errcode, errbuf, errsz) > 0;
-}
-
-/* Down columns [i0, i0 + I) of base.down_proj (strided code words and scale groups of every row) into dpdn / dsdn. */
-static bool rt_l4_load_down(RtState *st, RtStState *s, const RtStFile *f, const char *base, const RtDsMoeGeom *g,
-                            CUdeviceptr dpdn, CUdeviceptr dsdn, char *errcode, char *errbuf, size_t errsz) {
-    char name[176];
-    int ip = -1, is = -1;
-    int nlen = snprintf(name, sizeof(name), "%s.down_proj", base);
-    if (nlen < 0 || (size_t)nlen >= sizeof(name)) {
-        RT_L4_ERR("ERR_INVALID_ARG", "llama4 down prefix too long");
-        return false;
-    }
-    if (!rt_ds_ct_tensor(st, s, f, name, g->D, g->If, &ip, &is, errcode, errbuf, errsz))
-        return false;
-    const RtStTensor *tp = &f->tensors[ip], *ts = &f->tensors[is];
-    const RtStShard *shp = &f->shards[tp->shard], *shs = &f->shards[ts->shard];
-    uint64_t es = rt_st_dtypes[ts->dtype].size;
-    uint64_t wrow = (uint64_t)g->If / 8u * 4u, wcol = (uint64_t)g->i0 / 8u * 4u, wlen = (uint64_t)g->I / 8u * 4u;
-    uint64_t srow = (uint64_t)g->If / 128u * es, scol = (uint64_t)g->i0 / 128u * es, slen = (uint64_t)g->I / 128u * es;
-    if (!rt_ds_upload_strided(st, s, shp, shp->data_off + tp->begin, g->D, wrow, wcol, wlen, g->cbuf, errcode, errbuf,
-                              errsz) ||
-        !rt_ds_upload_strided(st, s, shs, shs->data_off + ts->begin, g->D, srow, scol, slen, g->raw, errcode, errbuf,
-                              errsz) ||
-        !rt_ds_scales_f32(st, s, ts, g->raw, dsdn, (uint64_t)g->D * (g->I / 128u), errcode, errbuf, errsz))
-        return false;
-    uint32_t n = g->D, k = g->I;
-    CUdeviceptr cb = g->cbuf;
-    void *pp[] = {&cb, &dpdn, &n, &k, &k};
-    return rt_st_launch(st, st->cu.fn_w4t_pack, rt_w4t_packed_words(n, k), pp, errcode, errbuf, errsz) > 0;
+    return true;
 }
 
 /* L4_LOAD_W4 fid prefix E e0 I i0 I_full D gu_p gu_s dn_p dn_s
@@ -392,7 +369,7 @@ static int rt_l4_load_w4(RtState *st, char **a, char *errcode, char *errbuf, siz
     RtSlot *sl[4];
     int64_t d[6];
     RtL4W4ePlan po;
-    if (!w4e_as_l4_prefix_ok((const uint8_t *)a[1], (int64_t)strlen(a[1])) || !rt_l4_parse_i64s(a + 2, 6, d) ||
+    if (!w4e_as_l4_prefix_ok((const uint8_t *)a[1], strnlen(a[1], 121)) || !rt_l4_parse_i64s(a + 2, 6, d) ||
         !rt_ds_slots(st, a + 8, 4, sl, NULL) || !rt_l4_plan(6, d, 6, sl, 4, &po, "L4_LOAD_W4", errcode, errbuf, errsz))
         return -1;
     RtDsMoeGeom g = {0, (uint32_t)d[2], (uint32_t)d[3], (uint32_t)d[4], (uint32_t)d[5], 0, 0};
@@ -402,17 +379,11 @@ static int rt_l4_load_w4(RtState *st, char **a, char *errcode, char *errbuf, siz
         rt_cuda_alloc_dev(st, (size_t)po.v[4], &g.cbuf, &ca) && rt_cuda_alloc_dev(st, (size_t)po.v[5], &g.raw, &ra);
     if (!ok)
         RT_L4_ERR("ERR_OOM", "L4_LOAD_W4: temporary device buffer allocation failed");
-    for (uint64_t e = 0; ok && e < n; ++e) {
-        char base[160];
-        if (d[0] == 0)
-            snprintf(base, sizeof(base), "%s", a[1]);
-        else
-            snprintf(base, sizeof(base), "%s.%d", a[1], (int)d[1] + (int)e);
-        ok = rt_l4_load_gate_up(st, s, f, base, &g, sl[0]->dev_ptr + e * po.v[0] * 4u,
-                                sl[1]->dev_ptr + e * po.v[2] * 4u, errcode, errbuf, errsz) &&
-             rt_l4_load_down(st, s, f, base, &g, sl[2]->dev_ptr + e * po.v[1] * 4u, sl[3]->dev_ptr + e * po.v[3] * 4u,
-                             errcode, errbuf, errsz);
-    }
+    for (uint64_t e = 0; ok && e < n; ++e)
+        ok = rt_l4_load_one_mlp(st, s, f, a[1], d[0] != 0, (int)d[1] + (int)e, &g,
+                                sl[0]->dev_ptr + e * po.v[0] * 4u, sl[1]->dev_ptr + e * po.v[2] * 4u,
+                                sl[2]->dev_ptr + e * po.v[1] * 4u, sl[3]->dev_ptr + e * po.v[3] * 4u,
+                                errcode, errbuf, errsz);
     if (ok) {
         CUresult sr = rt_cuda_sync(st);
         if (sr != CUDA_SUCCESS) {
@@ -439,23 +410,15 @@ static int rt_cuda_llama4_try_dispatch(RtState *st, const char *verb, char **tok
     if (strncmp(verb, "L4_", 3) != 0)
         return 0;
     payload[0] = '\0';
-    static const struct {
-        const char *name;
-        int nargs;
-    } verbs[] = {
-        {"L4_PREPARE", 0}, {"L4_ROPE_TABLE", 5}, {"L4_QKV_PREP", 16}, {"L4_CHUNK_TABLE", 7},
-        {"L4_ATTN", 14},   {"L4_ROUTE", 9},      {"L4_LOAD_W4", 12},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0)
-            vi = i;
-    if (vi < 0) {
+    C8d2aL4Meta meta = {0};
+    int64_t vi = c8d2a_l4_verb_info((const uint8_t *)verb, strnlen(verb, 15), (int64_t)ntoks, (uint8_t *)&meta,
+                                    (int64_t)sizeof(meta));
+    if (vi == -1) {
         RT_L4_ERR("ERR_PARSE", "unknown L4 verb");
         return -1;
     }
-    if (ntoks != 3 + verbs[vi].nargs) {
-        RT_L4_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
+    if (vi == -2) {
+        RT_L4_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)meta.nargs);
         return -1;
     }
     if (!rt_l3_supported(st)) {
@@ -470,20 +433,11 @@ static int rt_cuda_llama4_try_dispatch(RtState *st, const char *verb, char **tok
     return -1;
 #else
     char **a = toks + 3;
-    switch (vi) {
-    case 1:
+    if (vi == 1)
         return rt_l4_rope_table(st, a, errcode, errbuf, errsz);
-    case 2:
-        return rt_l4_qkv_prep(st, a, errcode, errbuf, errsz);
-    case 3:
-        return rt_l4_chunk_table(st, a, errcode, errbuf, errsz);
-    case 4:
-        return rt_l4_attn(st, a, errcode, errbuf, errsz);
-    case 5:
-        return rt_l4_route(st, a, errcode, errbuf, errsz);
-    default:
+    if (vi == 6)
         return rt_l4_load_w4(st, a, errcode, errbuf, errsz);
-    }
+    return rt_l4_dispatch_kern(st, &meta, verb, a, errcode, errbuf, errsz);
 #endif
 }
 

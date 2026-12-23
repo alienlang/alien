@@ -11,6 +11,9 @@
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4B_LEAVES)
 #error "ext/ml/rt_cuda_ann.h requires -DALIEN_ML_HAVE_W4B_LEAVES + rt_ann_leaves.o on PTX builds"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D2A_LEAVES
+#error "rt_cuda_ann.h requires -DALIEN_ML_HAVE_C8D2A_LEAVES + rt_c8d2a_ann_serve_leaves.o"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_ann_ptx.h"
@@ -40,6 +43,23 @@ enum {
     strcpy(errcode, (code)); \
     snprintf(errbuf, errsz, __VA_ARGS__); \
 } while (0)
+
+_Static_assert(RT_ANN_FN_QKNORM_ROPE_SPLIT == 0 && RT_ANN_FN_ATTN_MERGE_LSE == 1 && RT_ANN_FN_POOL_L2NORM == 2 &&
+               RT_ANN_FN_RERANK_SCORE == 3 && RT_ANN_FN_TOPK_STAGE1 == 4 && RT_ANN_FN_TOPK_MERGE == 5 &&
+               RT_ANN_FN_QUANT_QUERY_SQ8 == 6 && RT_ANN_FN_IVF_COUNT == 7 && RT_ANN_FN_IVF_PREFIX_SUM == 8 &&
+               RT_ANN_FN_IVF_SCATTER_SQ8 == 9 && RT_ANN_FN_IVF_SCAN_SINGLE == 10 && RT_ANN_FN_IVF_GROUP_SCATTER == 11 &&
+               RT_ANN_FN_IVF_SCAN_MULTI == 12 && RT_ANN_FN_KMEANS_ACCUM == 13 && RT_ANN_FN_KMEANS_NORM == 14 &&
+               RT_ANN_FN_GEN_CLUSTERED == 15 && RT_ANN_NFN == 16, "c8d2a_ann_verb_info function ids");
+
+typedef struct {
+    uint8_t vi, nargs, nslots, nints, has_f0;
+    int8_t off_sl;
+    uint16_t opt_mask;
+    uint8_t fn_id, kind, pad[6];
+} C8d2aAnnMeta;
+_Static_assert(sizeof(C8d2aAnnMeta) == 16 && offsetof(C8d2aAnnMeta, opt_mask) == 6 &&
+               offsetof(C8d2aAnnMeta, fn_id) == 8 && offsetof(C8d2aAnnMeta, kind) == 9, "C8d2aAnnMeta layout pin");
+extern int64_t c8d2a_ann_verb_info(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
 
 #ifdef ALIEN_ML_HAVE_W4B_LEAVES
 typedef struct {
@@ -76,32 +96,11 @@ _Static_assert(sizeof(W4bAnnPlan) == 64 && offsetof(W4bAnnPlan, slices) == 4 && 
                offsetof(W4bAnnPlan, pad) == 56, "W4bAnnPlan layout pin");
 
 extern int64_t w4b_ann_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
-
-static bool rt_ann_slot_off(RtState *st, const char *tok, bool opt, RtSlot **out, uint64_t *off_elems) {
-    *off_elems = 0u;
-    const char *plus = strchr(tok, '+');
-    if (!plus) {
-        uint64_t h = 0;
-        if (!rt_parse_u64(tok, &h)) return false;
-        if (h == 0) { *out = NULL; return opt; }
-        RtSlot *s = rt_lookup_handle(st, h);
-        if (!s || !s->is_cuda || !s->dev_ptr) return false;
-        *out = s;
-        return true;
-    }
-    size_t hlen = (size_t)(plus - tok);
-    if (hlen == 0 || hlen >= 32) return false;
-    char hbuf[32];
-    memcpy(hbuf, tok, hlen);
-    hbuf[hlen] = '\0';
-    uint64_t h = 0, off = 0;
-    if (!rt_parse_u64(hbuf, &h) || h == 0 || !rt_parse_u64(plus + 1, &off)) return false;
-    RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0 || off > (uint64_t)s->numel) return false;
-    *out = s;
-    *off_elems = off;
-    return true;
-}
+extern int64_t c8d2a_ann_parse_tok(const uint8_t *tok, int64_t tlen, int64_t opt, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_ann_pack_slot(int64_t is_cuda, uint64_t dev_ptr, int64_t numel, uint64_t nbytes,
+                                   uint64_t alloc_bytes, int64_t dtype, int64_t esz, uint64_t off, uint64_t slot_ptr,
+                                   int64_t allow_off, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_ann_ivf_grids(int64_t up, int64_t slc, int64_t tot_qp, int64_t ul, uint8_t *out, int64_t olen);
 
 static bool rt_ann_parse_f32(const char *s, float *out) {
     if (!s || !s[0]) return false;
@@ -112,36 +111,43 @@ static bool rt_ann_parse_f32(const char *s, float *out) {
     return true;
 }
 
-static bool rt_ann_prep_plan(RtState *st, int op, char **a, int nslots, uint32_t opt_mask, int off_slot,
-                             int nints, bool has_f0, RtSlot *sl[14], W4bAnnReq *req, W4bAnnPlan *pl,
-                             float *f0_out, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_ann_prep_plan(RtState *st, const C8d2aAnnMeta *m, char **a, RtSlot *sl[14], W4bAnnReq *req,
+                             W4bAnnPlan *pl, float *f0_out, const char *verb,
+                             char *errcode, char *errbuf, size_t errsz) {
     memset(req, 0, sizeof(*req));
     memset(pl, 0, sizeof(*pl));
-    req->op = (uint32_t)op;
-    for (int i = 0; i < nslots; ++i) {
-        uint64_t off = 0u;
-        bool opt = ((opt_mask >> i) & 1u) != 0u;
-        if (!rt_ann_slot_off(st, a[i], opt, &sl[i], &off) || (i != off_slot && off != 0u)) {
+    req->op = (uint32_t)m->vi;
+    for (int i = 0; i < (int)m->nslots; ++i) {
+        uint64_t pair[2] = {0, 0};
+        int64_t prc = c8d2a_ann_parse_tok((const uint8_t *)a[i], (int64_t)strlen(a[i]),
+                                          ((m->opt_mask >> i) & 1u) != 0u ? 1 : 0, (uint8_t *)pair, 16);
+        if (prc < 0) {
             RT_ANN_ERR("ERR_INVALID_ARG", "%s: invalid slot argument", verb);
             return false;
         }
-        if (sl[i]) {
-            uint64_t ov = (uint64_t)(sl[i]->nbytes > sl[i]->alloc_bytes ? sl[i]->nbytes : sl[i]->alloc_bytes);
-            req->slots[i] = (W4bAnnSlot){ 1u, (uint32_t)sl[i]->dtype, (uint32_t)rt_dtype_size(sl[i]->dtype), 0u,
-                                          sl[i]->numel, (uint64_t)sl[i]->dev_ptr, ov, off, (uint64_t)(uintptr_t)sl[i] };
+        if (prc == 0)
+            continue;
+        RtSlot *s = rt_lookup_handle(st, pair[0]);
+        if (!s || c8d2a_ann_pack_slot(s->is_cuda ? 1 : 0, (uint64_t)s->dev_ptr, s->numel, (uint64_t)s->nbytes,
+                                      (uint64_t)s->alloc_bytes, (int64_t)s->dtype, (int64_t)rt_dtype_size(s->dtype),
+                                      pair[1], (uint64_t)(uintptr_t)s, i == (int)m->off_sl ? 1 : 0,
+                                      (uint8_t *)&req->slots[i], (int64_t)sizeof(W4bAnnSlot)) < 0) {
+            RT_ANN_ERR("ERR_INVALID_ARG", "%s: invalid slot argument", verb);
+            return false;
         }
+        sl[i] = s;
     }
-    for (int i = 0; i < nints; ++i) {
+    for (int i = 0; i < (int)m->nints; ++i) {
         int v = 0;
-        if (!rt_parse_int(a[nslots + i], &v)) {
+        if (!rt_parse_int(a[m->nslots + i], &v)) {
             RT_ANN_ERR("ERR_INVALID_ARG", "%s: invalid integer argument", verb);
             return false;
         }
         req->p[i] = (int64_t)v;
     }
-    if (has_f0) {
+    if (m->has_f0) {
         float fv = 0.0f;
-        if (!rt_ann_parse_f32(a[nslots + nints], &fv)) {
+        if (!rt_ann_parse_f32(a[m->nslots + m->nints], &fv)) {
             RT_ANN_ERR("ERR_INVALID_ARG", "%s: invalid float argument", verb);
             return false;
         }
@@ -164,7 +170,7 @@ static bool rt_ann_prep_plan(RtState *st, int op, char **a, int nslots, uint32_t
 }
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 
-static bool rt_ann_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+RT_MAYBE_UNUSED static bool rt_ann_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.ann_mod) return true;
     if (st->cu.is_capturing) {
         RT_ANN_ERR("ERR_CAPTURE", "run ANN_PREPARE before CUDA Graph capture");
@@ -220,32 +226,37 @@ static int rt_ann_exec_ivf_search(RtState *st, RtSlot *sl[14], const W4bAnnReq *
     CUdeviceptr ppv = sl[7]->dev_ptr, ppi = sl[8]->dev_ptr, pov = sl[9]->dev_ptr, poi = sl[10]->dev_ptr;
     uint32_t uQ = (uint32_t)req->p[0], uD = (uint32_t)req->p[1], uL = (uint32_t)req->p[2];
     uint32_t uP = (uint32_t)req->p[3], uK = (uint32_t)req->p[4], uMaxN = pl->aux0, slc = pl->slices;
+    uint64_t g[3] = {0};
+    if (c8d2a_ann_ivf_grids(uP, slc, pl->aux2, uL, (uint8_t *)g, sizeof(g)) < 0) {
+        RT_ANN_ERR("ERR_INVALID_ARG", "ANN_IVF_SEARCH_SQ8: grid overflow");
+        return -1;
+    }
     if (pl->mode == 0u) {
         void *p1[] = {&pqc, &pqg, &ppids, &ploffs, &pdbc, &pdbs, &pdbi, &ppv, &ppi,
                       &uQ, &uD, &uL, &uP, &slc, &uK, &uMaxN};
-        if (rt_ann_launch(st, RT_ANN_FN_IVF_SCAN_SINGLE, uP * slc, uQ, 256u, pl->smem, p1, errcode, errbuf, errsz) < 0)
+        if (rt_ann_launch(st, RT_ANN_FN_IVF_SCAN_SINGLE, (unsigned)g[0], uQ, 256u, pl->smem, p1, errcode, errbuf, errsz) < 0)
             return -1;
     } else {
         CUdeviceptr plqcnt = sl[11]->dev_ptr, plqoff = sl[12]->dev_ptr, plqp = sl[13]->dev_ptr;
-        if (st->cu.cuMemsetD32Async(plqcnt, 0u, uL, st->cu.stream) != CUDA_SUCCESS ||
+        if (!st->cu.cuMemsetD32Async || st->cu.cuMemsetD32Async(plqcnt, 0u, uL, st->cu.stream) != CUDA_SUCCESS ||
             st->cu.cuMemsetD32Async(ppi, 0xffffffffu, (size_t)pl->part_elems, st->cu.stream) != CUDA_SUCCESS) {
             RT_ANN_ERR("ERR_CUDA", "ANN_IVF_SEARCH_SQ8: cuMemsetD32Async(scratch) failed");
             return -1;
         }
         uint32_t tot_qp = pl->aux2;
         void *pc[] = {&ppids, &plqcnt, &tot_qp, &uL};
-        if (rt_ann_launch(st, RT_ANN_FN_IVF_COUNT, (tot_qp + 255u) / 256u, 1u, 256u, 0u, pc, errcode, errbuf, errsz) < 0)
+        if (rt_ann_launch(st, RT_ANN_FN_IVF_COUNT, (unsigned)g[1], 1u, 256u, 0u, pc, errcode, errbuf, errsz) < 0)
             return -1;
         void *ps[] = {&plqcnt, &plqoff, &uL};
         if (rt_ann_launch(st, RT_ANN_FN_IVF_PREFIX_SUM, 1u, 1u, 256u, 0u, ps, errcode, errbuf, errsz) < 0)
             return -1;
         if (!st->cu.cuMemcpyDtoDAsync_v2 ||
-            st->cu.cuMemcpyDtoDAsync_v2(plqcnt, plqoff, (size_t)uL * 4u, st->cu.stream) != CUDA_SUCCESS) {
+            st->cu.cuMemcpyDtoDAsync_v2(plqcnt, plqoff, (size_t)g[2], st->cu.stream) != CUDA_SUCCESS) {
             RT_ANN_ERR("ERR_CUDA", "ANN_IVF_SEARCH_SQ8: cuMemcpyDtoDAsync(cursors) failed");
             return -1;
         }
         void *pg[] = {&ppids, &plqcnt, &plqp, &uQ, &uL, &uP, &tot_qp};
-        if (rt_ann_launch(st, RT_ANN_FN_IVF_GROUP_SCATTER, (tot_qp + 255u) / 256u, 1u, 256u, 0u, pg, errcode, errbuf, errsz) < 0)
+        if (rt_ann_launch(st, RT_ANN_FN_IVF_GROUP_SCATTER, (unsigned)g[1], 1u, 256u, 0u, pg, errcode, errbuf, errsz) < 0)
             return -1;
         void *pm[] = {&pqc, &pqg, &ploffs, &plqoff, &plqp, &pdbc, &pdbs, &pdbi, &ppv, &ppi,
                       &uQ, &uD, &uL, &uP, &uK, &uMaxN};
@@ -262,40 +273,24 @@ static int rt_cuda_ann_try_dispatch(RtState *st, const char *verb, char **toks, 
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "ANN_", 4) != 0) return 0;
     payload[0] = '\0';
-    static const struct { const char *name; uint8_t nargs, nslots, nints, has_f0; int8_t off_sl; uint16_t opt; } verbs[] = {
-        {"ANN_PREPARE", 0, 0, 0, 0, -1, 0},
-        {"ANN_QKNORM_ROPE_SPLIT_BF16", 14, 9, 4, 1, -1, 0},
-        {"ANN_ATTN_MERGE_LSE_BF16", 8, 5, 3, 0, -1, 0},
-        {"ANN_POOL_L2NORM_BF16", 8, 4, 3, 1, -1, 12},
-        {"ANN_RERANK_SCORE_BF16", 9, 6, 3, 0, -1, 32},
-        {"ANN_TOPK_PLAN", 3, 0, 3, 0, -1, 0},
-        {"ANN_TOPK_F32", 8, 5, 3, 0, -1, 24},
-        {"ANN_TOPK_MERGE_F32", 7, 4, 3, 0, -1, 0},
-        {"ANN_QUANT_QUERY_SQ8", 5, 3, 2, 0, -1, 0},
-        {"ANN_IVF_COUNT", 4, 2, 2, 0, -1, 0},
-        {"ANN_IVF_PREFIX_SUM", 3, 2, 1, 0, -1, 0},
-        {"ANN_IVF_SCATTER_SQ8", 10, 6, 4, 0, 0, 0},
-        {"ANN_IVF_PLAN", 4, 0, 4, 0, -1, 0},
-        {"ANN_IVF_SEARCH_SQ8", 19, 14, 5, 0, -1, 14336},
-        {"ANN_KMEANS_ACCUM", 7, 4, 3, 0, 0, 0},
-        {"ANN_KMEANS_NORM", 5, 3, 2, 0, -1, 0},
-        {"ANN_GEN_CLUSTERED_BF16", 9, 3, 4, 1, -1, 4},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) return 0;
-    if (ntoks != 3 + verbs[vi].nargs) {
-        RT_ANN_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)verbs[vi].nargs);
+    C8d2aAnnMeta meta = {0};
+    int64_t vi = c8d2a_ann_verb_info((const uint8_t *)verb, strnlen(verb, 27), (int64_t)ntoks,
+                                     (uint8_t *)&meta, (int64_t)sizeof(meta));
+    if (vi == -1)
+        return 0;
+    if (vi == -2) {
+        RT_ANN_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)meta.nargs);
         return -1;
     }
     if (!rt_l3_supported(st)) {
         RT_ANN_ERR("ERR_UNSUPPORTED", "ANN kernels require an sm_80+ NVIDIA CUDA device");
         return -1;
     }
-    if (vi == 0) return rt_ann_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vi == 0)
+        return rt_ann_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
 #ifndef ALIEN_ML_HAVE_W4B_LEAVES
-    (void)toks; (void)psz;
+    (void)toks;
+    (void)psz;
     RT_ANN_ERR("ERR_NO_CUDA", "ann requires -DALIEN_ML_HAVE_W4B_LEAVES");
     return -1;
 #else
@@ -309,83 +304,50 @@ static int rt_cuda_ann_try_dispatch(RtState *st, const char *verb, char **toks, 
         RT_ANN_ERR("ERR_INVALID_ARG", "ANN_GEN_CLUSTERED_BF16: invalid seed");
         return -1;
     }
-    if (!rt_ann_prep_plan(st, vi, a, verbs[vi].nslots, verbs[vi].opt, verbs[vi].off_sl,
-                          verbs[vi].nints, verbs[vi].has_f0 != 0, sl, &req, &pl, &f0,
-                          verb, errcode, errbuf, errsz))
+    if (!rt_ann_prep_plan(st, &meta, a, sl, &req, &pl, &f0, verb, errcode, errbuf, errsz))
         return -1;
     if (vi == 5) { snprintf(payload, psz, "%u %" PRIu64, pl.c, pl.part_elems); return 1; }
     if (vi == 12) { snprintf(payload, psz, "%u %u %" PRIu64, pl.mode, pl.slices, pl.part_elems); return 1; }
     if (!rt_ann_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t u0 = (uint32_t)req.p[0], u1 = (uint32_t)req.p[1], u2 = (uint32_t)req.p[2], u3 = (uint32_t)req.p[3];
+    if (vi == 13)
+        return rt_ann_exec_ivf_search(st, sl, &req, &pl, errcode, errbuf, errsz);
+    uint32_t u[4] = {(uint32_t)req.p[0], (uint32_t)req.p[1], (uint32_t)req.p[2], (uint32_t)req.p[3]};
     CUdeviceptr dp[9] = {0};
-    for (int i = 0; i < verbs[vi].nslots && i < 9; ++i) dp[i] = sl[i] ? sl[i]->dev_ptr : 0;
-    switch (vi) {
-        case 1: {
-            uint32_t uMP = pl.aux0;
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &dp[6], &dp[7], &dp[8], &u0, &u1, &u2, &u3, &uMP, &f0};
-            return rt_ann_launch(st, RT_ANN_FN_QKNORM_ROPE_SPLIT, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 2: {
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &u0, &u1, &u2};
-            return rt_ann_launch(st, RT_ANN_FN_ATTN_MERGE_LSE, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 3: {
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &u0, &u1, &u2, &f0};
-            return rt_ann_launch(st, RT_ANN_FN_POOL_L2NORM, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 4: {
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u0, &u1, &u2};
-            return rt_ann_launch(st, RT_ANN_FN_RERANK_SCORE, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 6: {
-            CUdeviceptr pov = (pl.c == 1u) ? dp[1] : dp[3], poi = (pl.c == 1u) ? dp[2] : dp[4];
-            uint32_t C = pl.c, M = pl.aux1;
-            void *p1[] = {&dp[0], &pov, &poi, &u0, &u1, &u2, &C};
-            if (rt_ann_launch(st, RT_ANN_FN_TOPK_STAGE1, pl.gx, pl.gy, pl.bx, 0u, p1, errcode, errbuf, errsz) < 0) return -1;
-            if (C == 1u) return 1;
-            void *p2[] = {&pov, &poi, &dp[1], &dp[2], &u0, &M, &u2};
-            return rt_ann_launch(st, RT_ANN_FN_TOPK_MERGE, u0, 1u, 256u, 0u, p2, errcode, errbuf, errsz);
-        }
-        case 7: {
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &u0, &u1, &u2};
-            return rt_ann_launch(st, RT_ANN_FN_TOPK_MERGE, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 8: {
-            uint32_t is_bf = pl.aux0;
-            void *p[] = {&dp[0], &dp[1], &dp[2], &u0, &u1, &is_bf};
-            return rt_ann_launch(st, RT_ANN_FN_QUANT_QUERY_SQ8, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 9: {
-            void *p[] = {&dp[0], &dp[1], &u0, &u1};
-            return rt_ann_launch(st, RT_ANN_FN_IVF_COUNT, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 10: {
-            void *p[] = {&dp[0], &dp[1], &u0};
-            return rt_ann_launch(st, RT_ANN_FN_IVF_PREFIX_SUM, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 11: {
-            CUdeviceptr pv = (CUdeviceptr)pl.vptr;
-            uint32_t uMaxN = pl.aux0, is_bf = pl.aux1;
-            void *p[] = {&pv, &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u0, &u1, &u2, &uMaxN, &u3, &is_bf};
-            return rt_ann_launch(st, RT_ANN_FN_IVF_SCATTER_SQ8, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 13:
-            return rt_ann_exec_ivf_search(st, sl, &req, &pl, errcode, errbuf, errsz);
-        case 14: {
-            CUdeviceptr pv = (CUdeviceptr)pl.vptr;
-            void *p[] = {&pv, &dp[1], &dp[2], &dp[3], &u0, &u1, &u2};
-            return rt_ann_launch(st, RT_ANN_FN_KMEANS_ACCUM, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        case 15: {
-            void *p[] = {&dp[0], &dp[1], &dp[2], &u0, &u1};
-            return rt_ann_launch(st, RT_ANN_FN_KMEANS_NORM, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
-        default: {
-            uint32_t uSeed = (uint32_t)seed;
-            void *p[] = {&dp[0], &dp[1], &dp[2], &u0, &u1, &u2, &u3, &f0, &uSeed};
-            return rt_ann_launch(st, RT_ANN_FN_GEN_CLUSTERED, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
-        }
+    for (int i = 0; i < (int)meta.nslots && i < 9; ++i)
+        dp[i] = sl[i] ? sl[i]->dev_ptr : 0;
+    if (vi == 6) {
+        CUdeviceptr pov = (pl.c == 1u) ? dp[1] : dp[3], poi = (pl.c == 1u) ? dp[2] : dp[4];
+        uint32_t C = pl.c, M = pl.aux1;
+        void *p1[] = {&dp[0], &pov, &poi, &u[0], &u[1], &u[2], &C};
+        if (rt_ann_launch(st, RT_ANN_FN_TOPK_STAGE1, pl.gx, pl.gy, pl.bx, 0u, p1, errcode, errbuf, errsz) < 0)
+            return -1;
+        if (C == 1u)
+            return 1;
+        void *p2[] = {&pov, &poi, &dp[1], &dp[2], &u[0], &M, &u[2]};
+        return rt_ann_launch(st, RT_ANN_FN_TOPK_MERGE, u[0], 1u, 256u, 0u, p2, errcode, errbuf, errsz);
     }
+    if (vi == 11) {
+        CUdeviceptr pv = (CUdeviceptr)pl.vptr;
+        uint32_t uMaxN = pl.aux0, is_bf = pl.aux1;
+        void *p[] = {&pv, &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u[0], &u[1], &u[2], &uMaxN, &u[3], &is_bf};
+        return rt_ann_launch(st, RT_ANN_FN_IVF_SCATTER_SQ8, pl.gx, pl.gy, pl.bx, 0u, p, errcode, errbuf, errsz);
+    }
+    uint32_t aux0 = pl.aux0, uSeed = (uint32_t)seed;
+    if (meta.kind == 4)
+        dp[0] = (CUdeviceptr)pl.vptr;
+    void *params[16];
+    int np = 0;
+    for (int i = 0; i < (int)meta.nslots; ++i)
+        params[np++] = &dp[i];
+    for (int i = 0; i < (int)meta.nints; ++i)
+        params[np++] = &u[i];
+    if (meta.kind == 1 || meta.kind == 3)
+        params[np++] = &aux0;
+    if (meta.kind == 1 || meta.kind == 2 || meta.kind == 15)
+        params[np++] = &f0;
+    if (meta.kind == 15)
+        params[np++] = &uSeed;
+    return rt_ann_launch(st, (int)meta.fn_id, pl.gx, pl.gy, pl.bx, 0u, params, errcode, errbuf, errsz);
 #endif
 }
 

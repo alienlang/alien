@@ -74,17 +74,18 @@
                      (if (fx= (at r 0) 0) t (progn (print-err (cat "[FAIL] emit rl PTX: " (at r 2))) nil)))))
          (w2r (if ok-ptx (rb/emit-ptx-overlays-into "." tmp "common") (cons 'err "ptx failed")))
          (w4r (if (eq (car w2r) 'ok) (rb/emit-ptx-overlays-into "." tmp "w4d") w2r))
+         (c8r (if (eq (car w4r) 'ok) (rb/emit-ptx-overlays-into "." tmp "c8d2a") w4r))
          (ptx-defs (if has-ptx nil (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" tmp))))
-         (leaf-objs (if (eq (car w4r) 'ok)
-                      (keep-non-flags (append (cdr w2r) (cdr w4r)) nil)
+         (leaf-objs (if (eq (car c8r) 'ok)
+                      (keep-non-flags (append (cdr w2r) (append (cdr w4r) (cdr c8r))) nil)
                       nil))
          (_w (write-file shim-c (rl-abi-shim-src)))
-         (ok-build (and ok-ptx (eq (car w4r) 'ok)
+         (ok-build (and ok-ptx (eq (car c8r) 'ok)
                         (ch/compile-and-link-cabi!
                           cc-cmd alien "lib" shim-c shim-o
                           "tests/ml/ffi/m17_cuda_rl_cabi_test.aln" test-o test-bin
                           cppf cf ldf ldlibs
-                          (append ptx-defs (list "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"))
+                          (append ptx-defs (list "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_C8D2A_LEAVES"))
                           leaf-objs
                           (list "-pthread" "-ldl" "-lm")))))
     (if (not ok-build)

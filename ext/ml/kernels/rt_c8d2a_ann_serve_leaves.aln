@@ -1,0 +1,498 @@
+;;; ext/ml/kernels/rt_c8d2a_ann_serve_leaves.aln -- Freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_ann.h and ext/ml/rt_cuda_serve_ext.h (Wave C8D-2A).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden --allow-fp-simd
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;;; Uses native scalar f32/f64 codegen (0d0cb2b06d) with zero libm calls and fail-closed NULL/bounds guards.
+
+;; Shared helpers for ANN and Serve-Ext leaves (def- only).
+(def xa-c8d2a-b-util-src ()
+  '(
+    ;; Returns 1 iff IEEE-754 f64 bits represent a finite number.
+    (def- c8b_f64_fin ((b i64)) -> i64
+      (return (if (!= (bit-and b 9218868437227405312) 9218868437227405312) 1 0)))
+
+    ;; Zeroes n bytes in dst[0..n).
+    (def- c8b_zero ((dst (slice u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (put! dst i 0)
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Parses strict unsigned base-10 u64 from buf[pos..end) into out_u64 at out_off; returns 1 ok, 0 fail.
+    (def- c8b_parse_u64 ((buf (slice u8)) (pos i64) (end i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (if (or (< pos 0) (>= pos end)) (return 0))
+      (let ((i i64 pos) (acc i64 0))
+        (while (< i end)
+          (let ((c i64 (at buf i)))
+            (if (or (< c 48) (> c 57)) (return 0))
+            (let ((d i64 (- c 48)))
+              ;; UINT64_MAX = 18446744073709551615; max_pre = 1844674407370955161, last_d = 5.
+              (if (or (u> acc 1844674407370955161)
+                      (and (= acc 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! acc (+ (* acc 10) d))))
+          (set! i (+ i 1)))
+        (put-u64! out out_off acc)
+        (return 1)))
+
+    ;; Finds first occurrence of byte ch in buf[0..n), or -1 if absent.
+    (def- c8b_find_byte ((buf (slice u8)) (n i64) (ch i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (if (= (at buf i) ch) (return i))
+          (set! i (+ i 1))))
+      (return -1))))
+
+;; ANN verb metadata, handle+offset parser, slot packer, and IVF grid planner (4 exports).
+(def xa-c8d2a-b-ann-src ()
+  '(
+    ;; Export 1: Matches all 17 ANN_* verbs, checks ntoks == 3 + nargs, fills 16 B C8d2aAnnMeta.
+    ;; Layout: [0]=vi, [1]=nargs, [2]=nslots, [3]=nints, [4]=has_f0, [5]=off_sl (i8), [6..7]=opt_mask, [8]=fn_id, [9]=kind.
+    (def c8d2a_ann_verb_info ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len verb)))
+        (if (< n 11) (return -1))
+        (if (!= (load-u32 verb 0) 1598967361) (return -1))
+        (let ((w4 i64 (load-u32 verb 4))
+              (vi i64 -1) (na i64 0) (ns i64 0) (ni i64 0) (hf i64 0) (os i64 255) (opt i64 0) (fn i64 0) (kd i64 0))
+          (cond
+            ((and (= n 11) (= w4 1346720336) (= (load-u16 verb 8) 21057) (= (at verb 10) 69))
+             (set! vi 0) (set! na 0))
+            ((and (= n 26) (= w4 1330531153) (= (load-u32 verb 8) 1381977426) (= (load-u32 verb 12) 1598378063)
+                  (= (load-u32 verb 16) 1229738067) (= (load-u32 verb 20) 1178754900) (= (load-u16 verb 24) 13873))
+             (set! vi 1) (set! na 14) (set! ns 9) (set! ni 4) (set! hf 1) (set! fn 0) (set! kd 1))
+            ((and (= n 23) (= w4 1314149441) (= (load-u32 verb 8) 1380273503) (= (load-u32 verb 12) 1281312071)
+                  (= (load-u32 verb 16) 1113539923) (= (load-u16 verb 20) 12614) (= (at verb 22) 54))
+             (set! vi 2) (set! na 8) (set! ns 5) (set! ni 3) (set! fn 1) (set! kd 0))
+            ((and (= n 20) (= w4 1280266064) (= (load-u32 verb 8) 1311919199) (= (load-u32 verb 12) 1598902863)
+                  (= (load-u32 verb 16) 909198914))
+             (set! vi 3) (set! na 8) (set! ns 4) (set! ni 3) (set! hf 1) (set! opt 12) (set! fn 2) (set! kd 2))
+            ((and (= n 21) (= w4 1095910738) (= (load-u32 verb 8) 1398754126) (= (load-u32 verb 12) 1163022147)
+                  (= (load-u32 verb 16) 826688095) (= (at verb 20) 54))
+             (set! vi 4) (set! na 9) (set! ns 6) (set! ni 3) (set! opt 32) (set! fn 3) (set! kd 0))
+            ((and (= n 13) (= w4 1263554388) (= (load-u32 verb 8) 1095520351) (= (at verb 12) 78))
+             (set! vi 5) (set! na 3) (set! ni 3) (set! kd 10))
+            ((and (= n 12) (= w4 1263554388) (= (load-u32 verb 8) 842221151))
+             (set! vi 6) (set! na 8) (set! ns 5) (set! ni 3) (set! opt 24) (set! fn 4) (set! kd 11))
+            ((and (= n 18) (= w4 1263554388) (= (load-u32 verb 8) 1380273503) (= (load-u32 verb 12) 1180648775)
+                  (= (load-u16 verb 16) 12851))
+             (set! vi 7) (set! na 7) (set! ns 4) (set! ni 3) (set! fn 5) (set! kd 0))
+            ((and (= n 19) (= w4 1312904529) (= (load-u32 verb 8) 1431396180) (= (load-u32 verb 12) 1599689285)
+                  (= (load-u16 verb 16) 20819) (= (at verb 18) 56))
+             (set! vi 8) (set! na 5) (set! ns 3) (set! ni 2) (set! fn 6) (set! kd 3))
+            ((and (= n 13) (= w4 1598445129) (= (load-u32 verb 8) 1314213699) (= (at verb 12) 84))
+             (set! vi 9) (set! na 4) (set! ns 2) (set! ni 2) (set! fn 7) (set! kd 0))
+            ((and (= n 18) (= w4 1598445129) (= (load-u32 verb 8) 1178948176) (= (load-u32 verb 12) 1398757449)
+                  (= (load-u16 verb 16) 19797))
+             (set! vi 10) (set! na 3) (set! ns 2) (set! ni 1) (set! fn 8) (set! kd 0))
+            ((and (= n 19) (= w4 1598445129) (= (load-u32 verb 8) 1413563219) (= (load-u32 verb 12) 1599227220)
+                  (= (load-u16 verb 16) 20819) (= (at verb 18) 56))
+             (set! vi 11) (set! na 10) (set! ns 6) (set! ni 4) (set! os 0) (set! fn 9) (set! kd 12))
+            ((and (= n 12) (= w4 1598445129) (= (load-u32 verb 8) 1312902224))
+             (set! vi 12) (set! na 4) (set! ni 4) (set! kd 13))
+            ((and (= n 18) (= w4 1598445129) (= (load-u32 verb 8) 1380009299) (= (load-u32 verb 12) 1398753347)
+                  (= (load-u16 verb 16) 14417))
+             (set! vi 13) (set! na 19) (set! ns 14) (set! ni 5) (set! opt 14336) (set! kd 14))
+            ((and (= n 16) (= w4 1095060811) (= (load-u32 verb 8) 1096766286) (= (load-u32 verb 12) 1297433411))
+             (set! vi 14) (set! na 7) (set! ns 4) (set! ni 3) (set! os 0) (set! fn 13) (set! kd 4))
+            ((and (= n 15) (= w4 1095060811) (= (load-u32 verb 8) 1314870094) (= (load-u16 verb 12) 21071) (= (at verb 14) 77))
+             (set! vi 15) (set! na 5) (set! ns 3) (set! ni 2) (set! fn 14) (set! kd 0))
+            ((and (= n 22) (= w4 1598965063) (= (load-u32 verb 8) 1398099011) (= (load-u32 verb 12) 1163019604)
+                  (= (load-u32 verb 16) 1178754884) (= (load-u16 verb 20) 13873))
+             (set! vi 16) (set! na 9) (set! ns 3) (set! ni 4) (set! hf 1) (set! opt 4) (set! fn 15) (set! kd 15)))
+          (if (< vi 0) (return -1))
+          (call-leaf c8b_zero out 16)
+          (put! out 0 vi)
+          (put! out 1 na)
+          (put! out 2 ns)
+          (put! out 3 ni)
+          (put! out 4 hf)
+          (put! out 5 os)
+          (put-u16! out 6 opt)
+          (put! out 8 fn)
+          (put! out 9 kd)
+          (if (!= ntoks (+ 3 na)) (return -2))
+          (return vi))))
+
+    ;; Export 2: Parses ANN handle or handle+offset token into u64[2] = {h, off}.
+    ;; Returns 0 optional absent (h == 0 && opt), 1 present, -1 invalid.
+    (def c8d2a_ann_parse_tok ((tok (slice u8)) (opt i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? tok) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len tok)))
+        (if (< n 1) (return -1))
+        (put-u64! out 0 0)
+        (put-u64! out 8 0)
+        (let ((plus i64 (call-leaf c8b_find_byte tok n 43)))
+          (if (< plus 0)
+            (progn
+              (if (= (call-leaf c8b_parse_u64 tok 0 n out 0) 0) (return -1))
+              (if (= (load-u64 out 0) 0) (return (if (!= opt 0) 0 -1)))
+              (return 1)))
+          (if (or (= plus 0) (>= plus 32) (>= (+ plus 1) n)) (return -1))
+          (if (= (call-leaf c8b_parse_u64 tok 0 plus out 0) 0) (return -1))
+          (if (= (load-u64 out 0) 0) (return -1))
+          (if (= (call-leaf c8b_parse_u64 tok (+ plus 1) n out 8) 0) (return -1))
+          (return 1))))
+
+    ;; Export 3: Validates ANN CUDA slot and packs 56 B W4bAnnSlot. Returns 0 ok, -1 invalid.
+    (def c8d2a_ann_pack_slot ((is_cuda i64) (dev_ptr i64) (numel i64) (nbytes i64) (alloc_bytes i64)
+                              (dtype i64) (esz i64) (off i64) (slot_ptr i64) (allow_off i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 56) (= is_cuda 0) (= dev_ptr 0) (< numel 0)
+              (and (= allow_off 0) (!= off 0)) (u> off numel) (< esz 1) (> esz 255)
+              (> off (/ 9223372036854775807 esz)) (u< (+ dev_ptr (* off esz)) dev_ptr))
+        (return -1))
+      (let ((ov i64 (if (u> nbytes alloc_bytes) nbytes alloc_bytes)))
+        (put-u32! out 0 1)
+        (put-u32! out 4 (bit-and dtype 4294967295))
+        (put-u32! out 8 (bit-and esz 4294967295))
+        (put-u32! out 12 0)
+        (put-u64! out 16 numel)
+        (put-u64! out 24 dev_ptr)
+        (put-u64! out 32 ov)
+        (put-u64! out 40 off)
+        (put-u64! out 48 slot_ptr)
+        (return 0)))
+
+    ;; Export 4: Computes ANN_IVF_SEARCH_SQ8 launch grids & cursor byte size (24 B = 3 u64).
+    (def c8d2a_ann_ivf_grids ((up i64) (slc i64) (tot_qp i64) (ul i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 24) (u> up 4294967295) (u> slc 4294967295)
+              (u> tot_qp 4294967295) (u> ul 4294967295) (u> (* up slc) 4294967295)) (return -1))
+      (put-u64! out 0 (* up slc))
+      (put-u64! out 8 (shr (+ tot_qp 255) 8))
+      (put-u64! out 16 (shl ul 2))
+      (return 0))))
+
+;; Serve-Ext verb metadata, slot parsing/binding, W4 planning, RoPE, and CSV codecs (13 exports).
+(def xa-c8d2a-b-sv-src ()
+  '(
+    ;; Export 5: Matches all 20 SV_* verbs, checks ntoks == 3 + nargs, fills 48 B C8d2aSvMeta.
+    ;; Layout: [0]=vi, [1]=nargs, [2]=w4c_op (i8), [3]=ns, [4]=nt, [5]=fidx (i8), [6]=si_idx (i8), [7]=dt_idx (i8),
+    ;;         [8..18]=sidx[11], [19..39]=tidx[21], [40..47]=pad[8].
+    (def c8d2a_sv_verb_info ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 48)) (return -1))
+      (let ((n i64 (len verb)))
+        (if (< n 7) (return -1))
+        (let ((w0 i64 (load-u32 verb 0))
+              (vi i64 -1) (na i64 0) (wop i64 255) (ns i64 0) (nt i64 0) (fi i64 255) (si i64 255) (di i64 255))
+          (cond
+            ((and (= n 10) (= w0 1348425299) (= (load-u32 verb 4) 1095779666) (= (load-u16 verb 8) 17746))
+             (set! vi 0) (set! na 0))
+            ((and (= n 7) (= w0 1348425299) (= (load-u16 verb 4) 17746) (= (at verb 6) 80))
+             (set! vi 1) (set! na 32) (set! wop 0) (set! ns 11) (set! nt 21))
+            ((and (= n 10) (= w0 1381979731) (= (load-u32 verb 4) 1330533197) (= (load-u16 verb 8) 19794))
+             (set! vi 2) (set! na 7) (set! wop 1) (set! ns 2) (set! nt 4) (set! fi 6))
+            ((and (= n 10) (= w0 1381979731) (= (load-u32 verb 4) 1598378063) (= (load-u16 verb 8) 22091))
+             (set! vi 3) (set! na 13) (set! wop 2) (set! ns 4) (set! nt 9))
+            ((and (= n 7) (= w0 1096767059) (= (load-u16 verb 4) 21588) (= (at verb 6) 78))
+             (set! vi 4) (set! na 20) (set! wop 3) (set! ns 7) (set! nt 11) (set! fi 13) (set! di 0))
+            ((and (= n 9) (= w0 1398756947) (= (load-u32 verb 4) 1280331073) (= (at verb 8) 69))
+             (set! vi 5) (set! na 15) (set! wop 4) (set! ns 7) (set! nt 8))
+            ((and (= n 14) (= w0 1398756947) (= (load-u32 verb 4) 1598244176) (= (load-u32 verb 8) 1162036033) (= (load-u16 verb 12) 21584))
+             (set! vi 6) (set! na 17) (set! wop 5) (set! ns 4) (set! nt 12) (set! si 13))
+            ((and (= n 10) (= w0 1465865811) (= (load-u32 verb 4) 1162305332) (= (load-u16 verb 8) 19789))
+             (set! vi 7) (set! na 11) (set! wop 6) (set! ns 4) (set! nt 7))
+            ((and (= n 10) (= w0 1465865811) (= (load-u32 verb 4) 1280335668) (= (load-u16 verb 8) 20033))
+             (set! vi 8) (set! na 2))
+            ((and (= n 13) (= w0 1381979731) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1279410516) (= (at verb 12) 69))
+             (set! vi 9) (set! na 9))
+            ((and (= n 10) (= w0 1398756947) (= (load-u32 verb 4) 1230984261) (= (load-u16 verb 8) 12851))
+             (set! vi 10) (set! na 2))
+            ((and (= n 10) (= w0 1398756947) (= (load-u32 verb 4) 1180652613) (= (load-u16 verb 8) 12851))
+             (set! vi 11) (set! na 2))
+            ((and (= n 10) (= w0 1197430355) (= (load-u32 verb 4) 1230984261) (= (load-u16 verb 8) 12851))
+             (set! vi 12) (set! na 2))
+            ((and (= n 7) (= w0 1130321491) (= (load-u16 verb 4) 20559) (= (at verb 6) 89))
+             (set! vi 13) (set! na 3) (set! wop 11) (set! ns 1) (set! nt 2))
+            ((and (= n 7) (= w0 1516197459) (= (load-u16 verb 4) 21061) (= (at verb 6) 79))
+             (set! vi 14) (set! na 2))
+            ((and (= n 10) (= w0 1465865811) (= (load-u32 verb 4) 1330470708) (= (load-u16 verb 8) 17732))
+             (set! vi 15) (set! na 1))
+            ((and (= n 9) (= w0 1096767059) (= (load-u32 verb 4) 1095583570) (= (at verb 8) 88))
+             (set! vi 16) (set! na 10) (set! wop 10) (set! ns 5) (set! nt 5))
+            ((and (= n 11) (= w0 1281316435) (= (load-u32 verb 4) 1598116431) (= (load-u16 verb 8) 18758) (= (at verb 10) 78))
+             (set! vi 17) (set! na 4) (set! wop 7) (set! ns 1) (set! nt 3))
+            ((and (= n 12) (= w0 1281316435) (= (load-u32 verb 4) 1598116431) (= (load-u32 verb 8) 1312902224))
+             (set! vi 18) (set! na 5) (set! wop 8) (set! ns 3) (set! nt 2))
+            ((and (= n 12) (= w0 1281316435) (= (load-u32 verb 4) 1598116431) (= (load-u32 verb 8) 1447905107))
+             (set! vi 19) (set! na 18) (set! wop 9) (set! ns 8) (set! nt 10)))
+          (if (< vi 0) (return -1))
+          (call-leaf c8b_zero out 48)
+          (put! out 0 vi) (put! out 1 na) (put! out 2 wop) (put! out 3 ns) (put! out 4 nt)
+          (put! out 5 fi) (put! out 6 si) (put! out 7 di)
+          ;; Populate sidx[0..ns) at out[8..19) and tidx[0..nt) at out[19..40) for each W4C-planned verb.
+          (cond
+            ((= vi 1)
+             (put! out 8 0) (put! out 9 1) (put! out 10 2) (put! out 11 3) (put! out 12 4) (put! out 13 5)
+             (put! out 14 17) (put! out 15 18) (put! out 16 21) (put! out 17 22) (put! out 18 30)
+             (let ((i i64 0)) (while (< i 11) (put! out (+ 19 i) (+ 6 i)) (set! i (+ i 1))))
+             (put! out 30 19) (put! out 31 20)
+             (let ((j i64 0)) (while (< j 7) (put! out (+ 32 j) (+ 23 j)) (set! j (+ j 1))))
+             (put! out 39 31))
+            ((= vi 2)
+             (put! out 8 4) (put! out 9 5)
+             (put! out 19 0) (put! out 20 1) (put! out 21 2) (put! out 22 3))
+            ((= vi 3)
+             (put! out 8 1) (put! out 9 2) (put! out 10 3) (put! out 11 4)
+             (put! out 19 0)
+             (let ((i i64 0)) (while (< i 8) (put! out (+ 20 i) (+ 5 i)) (set! i (+ i 1)))))
+            ((= vi 4)
+             (put! out 8 7) (put! out 9 10) (put! out 10 11) (put! out 11 12)
+             (put! out 12 14) (put! out 13 15) (put! out 14 16)
+             (let ((i i64 0)) (while (< i 6) (put! out (+ 19 i) (+ 1 i)) (set! i (+ i 1))))
+             (put! out 25 8) (put! out 26 9) (put! out 27 17) (put! out 28 18) (put! out 29 19))
+            ((= vi 5)
+             (put! out 8 1) (put! out 9 2) (put! out 10 8) (put! out 11 10)
+             (put! out 12 11) (put! out 13 13) (put! out 14 14)
+             (put! out 19 0) (put! out 20 3) (put! out 21 4) (put! out 22 5)
+             (put! out 23 6) (put! out 24 7) (put! out 25 9) (put! out 26 12))
+            ((= vi 6)
+             (put! out 8 0) (put! out 9 1) (put! out 10 2) (put! out 11 3)
+             (let ((i i64 0)) (while (< i 9) (put! out (+ 19 i) (+ 4 i)) (set! i (+ i 1))))
+             (put! out 28 14) (put! out 29 15) (put! out 30 16))
+            ((= vi 7)
+             (let ((i i64 0)) (while (< i 4) (put! out (+ 8 i) (+ 7 i)) (set! i (+ i 1))))
+             (let ((j i64 0)) (while (< j 7) (put! out (+ 19 j) j) (set! j (+ j 1)))))
+            ((= vi 13)
+             (put! out 8 2) (put! out 19 0) (put! out 20 1))
+            ((= vi 16)
+             (put! out 8 1) (put! out 9 2) (put! out 10 7) (put! out 11 8) (put! out 12 9)
+             (put! out 19 0) (put! out 20 3) (put! out 21 4) (put! out 22 5) (put! out 23 6))
+            ((= vi 17)
+             (put! out 8 3) (put! out 19 0) (put! out 20 1) (put! out 21 2))
+            ((= vi 18)
+             (put! out 8 1) (put! out 9 2) (put! out 10 4) (put! out 19 0) (put! out 20 3))
+            ((= vi 19)
+             (let ((i i64 0)) (while (< i 8) (put! out (+ 8 i) (+ 10 i)) (set! i (+ i 1))))
+             (let ((j i64 0)) (while (< j 10) (put! out (+ 19 j) j) (set! j (+ j 1))))))
+          (if (!= ntoks (+ 3 na)) (return -2))
+          (return vi))))
+
+    ;; Export 6: Parses Serve-Ext handle or handle+offset token (1 <= len < 64) into u64[2] = {h, off}.
+    ;; Returns 0 absent (h == 0 && off == 0), 1 present, -1 invalid.
+    (def c8d2a_sv_parse_tok ((tok (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? tok) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len tok)))
+        (if (or (< n 1) (>= n 64)) (return -1))
+        (put-u64! out 0 0)
+        (put-u64! out 8 0)
+        (let ((plus i64 (call-leaf c8b_find_byte tok n 43)))
+          (if (< plus 0)
+            (progn
+              (if (= (call-leaf c8b_parse_u64 tok 0 n out 0) 0) (return -1))
+              (return (if (= (load-u64 out 0) 0) 0 1))))
+          (if (or (= plus 0) (>= (+ plus 1) n)) (return -1))
+          (if (= (call-leaf c8b_parse_u64 tok 0 plus out 0) 0) (return -1))
+          (if (= (call-leaf c8b_parse_u64 tok (+ plus 1) n out 8) 0) (return -1))
+          (let ((h i64 (load-u64 out 0)) (off i64 (load-u64 out 8)))
+            (if (= h 0) (return (if (= off 0) 0 -1)))
+            (return 1)))))
+
+    ;; Export 7: Validates Serve-Ext CUDA slot & offset and writes 40 B W4cSvSlot. Returns 0 ok, -1 invalid.
+    (def c8d2a_sv_bind_slot ((is_cuda i64) (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64)
+                             (esz i64) (off i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 40) (= is_cuda 0) (= dev_ptr 0) (< numel 0) (u> off numel)
+              (< esz 1) (> esz 255) (> off (/ 9223372036854775807 esz))
+              (u> (* off esz) nbytes) (u< (+ dev_ptr (* off esz)) dev_ptr))
+        (return -1))
+      (let* ((p i64 (+ dev_ptr (* off esz)))
+             (avail i64 (- numel off))
+             (flags i64 (bit-or 3 (shl (bit-and esz 255) 8))))
+        (put-u64! out 0 p)
+        (put-u64! out 8 dev_ptr)
+        (put-u64! out 16 nbytes)
+        (put-u64! out 24 avail)
+        (put-u32! out 32 (bit-and dtype 4294967295))
+        (put-u32! out 36 (bit-and flags 4294967295))
+        (return 0)))
+
+    ;; Export 8: Exact rt_sv_arg dtype compatibility (DT_I32=2 <-> DT_U32=3) and avail >= need check.
+    (def c8d2a_sv_arg_ok ((present i64) (opt i64) (slot_dt i64) (want_dt i64) (avail i64) (need i64)) -> i64
+      (if (= present 0) (return (if (!= opt 0) 1 0)))
+      (if (and (>= want_dt 0) (!= slot_dt want_dt)
+               (not (and (= want_dt 2) (= slot_dt 3)))
+               (not (and (= want_dt 3) (= slot_dt 2))))
+        (return 0))
+      (return (if (u>= avail need) 1 0)))
+
+    ;; Export 9: Parses SV_ATTN dtype ("bf16"->0, "int8"->1, "fp8"->2) and computes native f32 scale * LOG2E.
+    ;; out (16 B): i64[0]=dt_id (-1 on invalid dt), u64[1]=f32 bits of (float)(scale * LOG2E).
+    (def c8d2a_sv_attn_prep ((dt (slice u8)) (scale_b i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? dt) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len dt)) (did i64 -1))
+        (cond
+          ((and (= n 4) (= (load-u32 dt 0) 909207138)) (set! did 0))
+          ((and (= n 4) (= (load-u32 dt 0) 947154537)) (set! did 1))
+          ((and (= n 3) (= (load-u16 dt 0) 28774) (= (at dt 2) 56)) (set! did 2)))
+        (put-u64! out 0 did)
+        (if (= (call-leaf c8b_f64_fin scale_b) 0) (return -1))
+        (let* ((sc f64 (bits->f64 scale_b))
+               (log2e f64 (bits->f64 4609176140021203710))
+               (sl2 f32 (f64->f32 (f64* sc log2e))))
+          (put-u64! out 8 (bit-and (f32->bits sl2) 4294967295))
+          (return (if (>= did 0) 0 -1)))))
+
+    ;; Export 10: Parses SV_W4_MODE token ("gemv"|"l3"|"tc"|"tcall"|"slice") and updates 3-bit mode flags.
+    ;; Bits: 0=sv_gemv_off, 1=sv_tc_off, 2=sv_tc_all. Returns 0 ok, -1 invalid.
+    (def c8d2a_sv_w4_mode ((mode (slice u8)) (cur i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? mode) (slice-null? out) (< (len out) 8)) (return -1))
+      (let ((n i64 (len mode)) (nf i64 -1))
+        (cond
+          ((and (= n 4) (= (load-u32 mode 0) 1986880871)) (set! nf (bit-and cur 6)))
+          ((and (= n 2) (= (load-u16 mode 0) 13164)) (set! nf (bit-or cur 1)))
+          ((and (= n 2) (= (load-u16 mode 0) 25460)) (set! nf (bit-and cur 1)))
+          ((and (= n 5) (= (load-u32 mode 0) 1818321780) (= (at mode 4) 108)) (set! nf (bit-or cur 4)))
+          ((and (= n 5) (= (load-u32 mode 0) 1667853427) (= (at mode 4) 101)) (set! nf (bit-or (bit-and cur 1) 2))))
+        (if (< nf 0) (return -1))
+        (put-u64! out 0 nf)
+        (return 0)))
+
+    ;; Export 11: Validates SV_W4_PLAN dimensions (N % 8 == 0, K % 128 == 0) and computes workspace elements.
+    (def c8d2a_sv_w4_plan ((n_dim i64) (k_dim i64) (sp i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8)
+              (< n_dim 8) (> n_dim 16777216) (!= (bit-and n_dim 7) 0)
+              (< k_dim 128) (> k_dim 1048576) (!= (bit-and k_dim 127) 0))
+        (return -1))
+      (if (u> sp 4294967295) (return -1))
+      (put-u64! out 0 (if (> sp 1) (* sp n_dim) 0))
+      (return 0))
+
+    ;; Export 12: Computes next 64-row slice of rt_sv_w4_gemm fallback loop (48 B = 6 u64).
+    ;; out: [0]=mm, [1]=px, [2]=pr, [3]=po, [4]=l3_fn_id (1=M16, 2=M32, 3=M64), [5]=next_m0.
+    (def c8d2a_sv_w4_gemm_step ((m0 i64) (m_dim i64) (n_dim i64) (k_dim i64) (of i64)
+                                (has_res i64) (px0 i64) (pr0 i64) (po0 i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 48) (< m0 0) (>= m0 m_dim) (> m_dim 2147483647)
+              (< n_dim 1) (> n_dim 16777216) (< k_dim 1) (> k_dim 1048576)) (return -1))
+      (let* ((rem i64 (- m_dim m0))
+             (mm i64 (if (< rem 64) rem 64))
+             (osz i64 (if (!= of 0) 4 2))
+             (px i64 (+ px0 (shl (* m0 k_dim) 1)))
+             (pr i64 (if (!= has_res 0) (+ pr0 (shl (* m0 n_dim) 1)) 0))
+             (po i64 (+ po0 (* (* m0 n_dim) osz)))
+             (fn i64 (if (<= mm 16) 1 (if (<= mm 32) 2 3))))
+        (if (or (u< px px0) (u< po po0) (and (!= has_res 0) (u< pr pr0))) (return -1))
+        (put-u64! out 0 mm)
+        (put-u64! out 8 px)
+        (put-u64! out 16 pr)
+        (put-u64! out 24 po)
+        (put-u64! out 32 fn)
+        (put-u64! out 40 (+ m0 64))
+        (return 0)))
+
+    ;; Export 13: Validates all SV_ROPE_TABLE scalar bounds & finiteness and writes n = P * half (8 B).
+    (def c8d2a_sv_rope_validate ((p_max i64) (half i64) (theta_b i64) (fac_b i64)
+                                 (low_b i64) (high_b i64) (orig_b i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8)
+              (< p_max 1) (> p_max 16777216) (< half 1) (> half 4096))
+        (return -1))
+      (if (or (= (call-leaf c8b_f64_fin theta_b) 0) (= (call-leaf c8b_f64_fin fac_b) 0)
+              (= (call-leaf c8b_f64_fin low_b) 0) (= (call-leaf c8b_f64_fin high_b) 0)
+              (= (call-leaf c8b_f64_fin orig_b) 0))
+        (return -1))
+      (let ((theta f64 (bits->f64 theta_b)) (fac f64 (bits->f64 fac_b))
+            (lo f64 (bits->f64 low_b)) (hi f64 (bits->f64 high_b)) (orig f64 (bits->f64 orig_b)))
+        (if (= (f64-gt theta 1.0) 0) (return -1))
+        (if (!= (f64-gt fac 1.0) 0)
+          (if (or (= (f64-gt hi lo) 0) (= (f64-gt lo 0.0) 0) (= (f64-gt orig 0.0) 0)) (return -1)))
+        (put-u64! out 0 (* p_max half))
+        (return 0)))
+
+    ;; Export 14: Counts comma-separated items in csv[0..clen); returns -1 if empty or NULL.
+    (def c8d2a_sv_count_csv ((csv (slice u8))) -> i64
+      (if (slice-null? csv) (return -1))
+      (let ((n i64 (len csv)))
+        (if (< n 1) (return -1))
+        (let ((cnt i64 1) (i i64 0))
+          (while (< i n)
+            (if (= (at csv i) 44) (set! cnt (+ cnt 1)))
+            (set! i (+ i 1)))
+          (return cnt))))
+
+    ;; Export 15: Parses n comma-separated signed/unsigned 32-bit decimal ints (INT32_MIN..UINT32_MAX)
+    ;; matching strtoll(p, &end, 10) into uint32_t out[0..n). Returns 0 ok, -(idx + 1) on bad item idx.
+    (def c8d2a_sv_parse_csv_i32 ((csv (slice u8)) (n i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? csv) (slice-null? out) (< n 1) (< (len csv) 1) (> n (/ (len out) 4))) (return -1))
+      (let ((clen i64 (len csv)) (pos i64 0) (idx i64 0))
+        (while (< idx n)
+          ;; Skip ASCII whitespace (space 32, tab 9, lf 10, vt 11, ff 12, cr 13).
+          (while (< pos clen)
+            (let ((c i64 (at csv pos)))
+              (if (or (= c 32) (and (>= c 9) (<= c 13)))
+                (set! pos (+ pos 1))
+                (break))))
+          (let ((neg i64 0))
+            (if (< pos clen)
+              (let ((sc i64 (at csv pos)))
+                (if (= sc 45)
+                  (progn (set! neg 1) (set! pos (+ pos 1)))
+                  (if (= sc 43) (set! pos (+ pos 1))))))
+            (let ((d0 i64 pos) (acc i64 0) (lim i64 (if (= neg 1) 2147483648 4294967295)))
+              (while (< pos clen)
+                (let ((c i64 (at csv pos)))
+                  (if (or (< c 48) (> c 57)) (break))
+                  (let ((d i64 (- c 48)))
+                    (if (> acc (/ (- lim d) 10)) (return (- 0 (+ idx 1))))
+                    (set! acc (+ (* acc 10) d))
+                    (set! pos (+ pos 1)))))
+              (if (= pos d0) (return (- 0 (+ idx 1))))
+              (if (< (+ idx 1) n)
+                (progn
+                  (if (or (>= pos clen) (!= (at csv pos) 44)) (return (- 0 (+ idx 1))))
+                  (set! pos (+ pos 1)))
+                (if (!= pos clen) (return (- 0 (+ idx 1)))))
+              (let ((v i64 (if (= neg 1) (- 0 acc) acc)))
+                (put-u32! out (shl idx 2) (bit-and v 4294967295)))))
+          (set! idx (+ idx 1)))
+        (return 0)))
+
+    ;; Export 16: Formats int32_t in_vals[0..n) as comma-separated ASCII decimal into NUL-terminated out.
+    ;; Returns byte count written (excluding NUL) or -1 if buffer too small / invalid args.
+    (def c8d2a_sv_fmt_csv_i32 ((in_vals (slice u8)) (n i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? in_vals) (slice-null? out) (< n 1) (> n (/ (len in_vals) 4)) (< (len out) 2))
+        (return -1))
+      (let ((lim i64 (- (len out) 1)) (pos i64 0) (i i64 0))
+        (while (< i n)
+          (if (> i 0)
+            (progn
+              (if (>= pos lim) (return -1))
+              (put! out pos 44)
+              (set! pos (+ pos 1))))
+          (let ((v i64 (sar (shl (load-u32 in_vals (shl i 2)) 32) 32)) (mag i64 0))
+            (if (< v 0)
+              (progn
+                (if (>= pos lim) (return -1))
+                (put! out pos 45)
+                (set! pos (+ pos 1))
+                (set! mag (- 0 v)))
+              (set! mag v))
+            (if (= mag 0)
+              (progn
+                (if (>= pos lim) (return -1))
+                (put! out pos 48)
+                (set! pos (+ pos 1)))
+              (let ((start i64 pos) (x i64 mag))
+                (while (> x 0)
+                  (if (>= pos lim) (return -1))
+                  (let ((q i64 (/ x 10)))
+                    (put! out pos (+ 48 (- x (* q 10))))
+                    (set! x q)
+                    (set! pos (+ pos 1))))
+                (let ((lo i64 start) (hi i64 (- pos 1)))
+                  (while (< lo hi)
+                    (let ((tmp i64 (at out lo)))
+                      (put! out lo (at out hi))
+                      (put! out hi tmp))
+                    (set! lo (+ lo 1))
+                    (set! hi (- hi 1)))))))
+          (set! i (+ i 1)))
+        (put! out pos 0)
+        (return pos)))
+
+    ;; Export 17: Validates SV_ZERO count/avail/esz and computes byte length n * esz (8 B).
+    (def c8d2a_sv_zero_plan ((n i64) (avail i64) (esz i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8) (< n 1) (> n 2147483647) (u< avail n) (< esz 1) (> esz (/ 9223372036854775807 n)))
+        (return -1))
+      (put-u64! out 0 (* n esz))
+      (return 0))))

@@ -1,0 +1,503 @@
+;;; ext/ml/kernels/rt_c8d2a_llama_rl_leaves.aln -- Freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_llama3.h, ext/ml/rt_cuda_llama4.h, and ext/ml/rt_cuda_rl.h (Wave C8D-2A).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden --allow-fp-simd
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;;; Uses native scalar f32/f64 codegen (0d0cb2b06d) with zero libm calls and fail-closed NULL/bounds guards.
+
+;; Shared helpers & SM/overlap/float utilities (def- + 2 shared exports).
+(def xa-c8d2a-a-core-src ()
+  '(
+    ;; Returns 1 iff IEEE-754 f64 bits represent a finite number (exponent != 0x7ff).
+    (def- c8_f64_fin ((b i64)) -> i64
+      (return (if (!= (bit-and b 9218868437227405312) 9218868437227405312) 1 0)))
+
+    ;; Zeroes n bytes in dst[0..n).
+    (def- c8_zero ((dst (slice u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (put! dst i 0)
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Parses strict unsigned base-10 integer in buf[pos..end) into max_val; returns value or -1.
+    (def- c8_parse_u_range ((buf (slice u8)) (pos i64) (end i64) (max_val i64)) -> i64
+      (if (or (< pos 0) (>= pos end)) (return -1))
+      (let ((i i64 pos) (acc i64 0))
+        (while (< i end)
+          (let ((c i64 (at buf i)))
+            (if (or (< c 48) (> c 57)) (return -1))
+            (let ((d i64 (- c 48)))
+              (if (> acc (/ (- max_val d) 10)) (return -1))
+              (set! acc (+ (* acc 10) d))))
+          (set! i (+ i 1)))
+        (return acc)))
+
+    ;; Export 1: Returns 1 iff CUDA device is real, loaded, non-mock, and sm_arch is "sm_<N>" with N >= 80.
+    (def c8d2a_sm_ge80 ((is_cuda i64) (loaded i64) (is_mock i64) (sm (slice u8))) -> i64
+      (if (or (= is_cuda 0) (= loaded 0) (!= is_mock 0) (slice-null? sm)) (return 0))
+      (let ((n i64 (len sm)))
+        (if (< n 4) (return 0))
+        (if (or (!= (at sm 0) 115) (!= (at sm 1) 109) (!= (at sm 2) 95)) (return 0))
+        (let ((v i64 (call-leaf c8_parse_u_range sm 3 n 2147483647)))
+          (return (if (>= v 80) 1 0)))))
+
+    ;; Export 2: Returns 1 iff byte intervals [a_ptr, a_ptr + a_nb) and [b_ptr, b_ptr + b_nb) overlap.
+    (def c8d2a_l3_overlap ((a_ptr i64) (a_nb i64) (b_ptr i64) (b_nb i64)) -> i64
+      ;; Reject wrapping device ranges conservatively, even if the wrapped ends look disjoint.
+      (let ((a1 i64 (+ a_ptr a_nb)) (b1 i64 (+ b_ptr b_nb)))
+        (return (if (or (u< a1 a_ptr) (u< b1 b_ptr) (and (u< a_ptr b1) (u< b_ptr a1))) 1 0))))))
+
+;; Llama-3 verb metadata, RoPE validation/scaling, and float validation (4 exports).
+(def xa-c8d2a-a-l3-src ()
+  '(
+    ;; Helper: writes C8d2aL3Meta (32 B) with sequential slot indices [0..ns) and int indices [ns..ns+ni).
+    (def- c8_l3_fill ((out (slice u8 mut)) (op i64) (nargs i64) (ns i64) (ni i64) (opt i64) (defst i64)) -> i64
+      (call-leaf c8_zero out 32)
+      (put! out 0 op)
+      (put! out 1 nargs)
+      (put! out 2 ns)
+      (put! out 3 ni)
+      (put! out 4 defst)
+      (put-u16! out 6 opt)
+      (let ((i i64 0))
+        (while (< i ns)
+          (put! out (+ 8 i) i)
+          (set! i (+ i 1))))
+      (let ((j i64 0))
+        (while (< j ni)
+          (put! out (+ 20 j) (+ ns j))
+          (set! j (+ j 1))))
+      (return op))
+
+    ;; Export 3: Matches L3_* verb, checks ntoks == 3 + nargs, fills 32 B C8d2aL3Meta.
+    ;; Returns vi (0..14), -1 unknown verb / invalid out, -2 bad ntoks (out[1]=nargs written).
+    (def c8d2a_l3_verb_info ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 32)) (return -1))
+      (let ((n i64 (len verb)) (vi i64 -1) (na i64 0) (ns i64 0) (ni i64 0) (opt i64 0) (df i64 0))
+        (if (< n 7) (return -1))
+        (let ((w0 i64 (load-u32 verb 0)))
+          (cond
+            ((and (= n 10) (= w0 1348416332) (= (load-u32 verb 4) 1095779666) (= (load-u16 verb 8) 17746))
+             (set! vi 0) (set! na 0))
+            ((and (= n 7) (= w0 1348416332) (= (load-u16 verb 4) 16716) (= (at verb 6) 78))
+             (set! vi 1) (set! na 3) (set! ns 0) (set! ni 3))
+            ((and (= n 10) (= w0 1465856844) (= (load-u32 verb 4) 1162305332) (= (load-u16 verb 8) 19789))
+             (set! vi 2) (set! na 11) (set! ns 7) (set! ni 4) (set! opt 104) (set! df 1))
+            ((and (= n 13) (= w0 1465856844) (= (load-u32 verb 4) 1162108724) (= (load-u32 verb 8) 1312904529) (= (at verb 12) 84))
+             (set! vi 3) (set! na 5) (set! ns 3) (set! ni 2))
+            ((and (= n 12) (= w0 1398747980) (= (load-u32 verb 4) 1599096148) (= (load-u32 verb 8) 1346720336))
+             (set! vi 4) (set! na 15) (set! ns 12) (set! ni 3) (set! opt 8) (set! df 1))
+            ((and (= n 13) (= w0 1381970764) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1279410516) (= (at verb 12) 69))
+             (set! vi 5) (set! na 5))
+            ((and (= n 8) (= w0 1381970764) (= (load-u32 verb 4) 1313099329))
+             (set! vi 6) (set! na 5))
+            ((and (= n 12) (= w0 1415525196) (= (load-u32 verb 4) 1598900562) (= (load-u32 verb 8) 1280266064))
+             (set! vi 7) (set! na 0))
+            ((and (= n 11) (= w0 1130312524) (= (load-u32 verb 4) 1599688783) (= (load-u16 verb 8) 13129) (= (at verb 10) 50))
+             (set! vi 8) (set! na 4))
+            ((and (= n 19) (= w0 1096758092) (= (load-u32 verb 4) 1381975108) (= (load-u32 verb 8) 1330533197)
+                  (= (load-u32 verb 12) 1113541970) (= (load-u16 verb 16) 12614) (= (at verb 18) 54))
+             (set! vi 9) (set! na 8) (set! ns 5) (set! ni 2) (set! opt 14))
+            ((and (= n 21) (= w0 1381970764) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1465865803)
+                  (= (load-u32 verb 12) 1163151698) (= (load-u32 verb 16) 826688095) (= (at verb 20) 54))
+             (set! vi 10) (set! na 12) (set! ns 7) (set! ni 5))
+            ((and (= n 21) (= w0 1381970764) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1465865803)
+                  (= (load-u32 verb 12) 1163151698) (= (load-u32 verb 16) 1414416735) (= (at verb 20) 56))
+             (set! vi 11) (set! na 14) (set! ns 9) (set! ni 5))
+            ((and (= n 20) (= w0 1381970764) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1465865803)
+                  (= (load-u32 verb 12) 1163151698) (= (load-u32 verb 16) 944784991))
+             (set! vi 12) (set! na 14) (set! ns 9) (set! ni 5))
+            ((and (= n 20) (= w0 1398747980) (= (load-u32 verb 4) 1279740247) (= (load-u32 verb 8) 1430675285)
+                  (= (load-u32 verb 12) 1598309715) (= (load-u32 verb 16) 909198914))
+             (set! vi 13) (set! na 4) (set! ns 2) (set! ni 2))
+            ((and (= n 20) (= w0 1381970764) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1279410516)
+                  (= (load-u32 verb 12) 1280073541) (= (load-u32 verb 16) 859917633))
+             (set! vi 14) (set! na 9))))
+        (if (< vi 0) (return -1))
+        (call-leaf c8_l3_fill out vi na ns ni opt df)
+        ;; pad0 (byte 5): generic launch param flags (bit0=+f0, bit1=+a0, bit2=+a1).
+        (if (= vi 9) (put! out 5 1))
+        (if (= vi 10) (put! out 5 2))
+        (if (or (= vi 11) (= vi 12)) (put! out 5 6))
+        ;; L3_STEP_PREP places slot 11 at arg 14 and ints at args 11, 12, 13.
+        (if (= vi 4)
+          (progn
+            (put! out 19 14)
+            (put! out 20 11)
+            (put! out 21 12)
+            (put! out 22 13)))
+        (if (!= ntoks (+ 3 na)) (return -2))
+        (return vi)))
+
+    ;; Export 4: Validates L3_ROPE_TABLE / L3_ROPE_TABLE_LLAMA3 scalar parameters.
+    ;; Returns 0 ok, -1 bad theta, -2 bad llama3 scaling params.
+    (def c8d2a_l3_rope_validate ((llama3_scale i64) (theta_b i64) (fac_b i64) (low_b i64) (high_b i64) (orig i64)) -> i64
+      (let ((theta f64 (bits->f64 theta_b)))
+        (if (or (= (call-leaf c8_f64_fin theta_b) 0) (= (f64-gt theta 1.0) 0)) (return -1))
+        (if (!= llama3_scale 0)
+          (let ((fac f64 (bits->f64 fac_b)) (lo f64 (bits->f64 low_b)) (hi f64 (bits->f64 high_b)))
+            (if (or (= (call-leaf c8_f64_fin fac_b) 0) (= (f64-ge fac 1.0) 0)
+                    (= (call-leaf c8_f64_fin low_b) 0) (= (f64-gt lo 0.0) 0)
+                    (= (call-leaf c8_f64_fin high_b) 0) (= (f64-gt hi lo) 0)
+                    (< orig 1))
+              (return -2))))
+        (return 0)))
+
+    ;; Export 5: Applies Llama-3 / Serve-Ext wavelength frequency scaling in-place on double inv[0..half).
+    ;; mode == 0: (1 - sm) * (f / fac) + sm * f (rt_cuda_llama3.h)
+    ;; mode == 1: ((1 - sm) * f) / fac + sm * f (rt_cuda_serve_ext.h)
+    (def c8d2a_rope_scale_inv_f64 ((half i64) (inv (slice u8 mut)) (fac_b i64) (low_b i64)
+                                   (high_b i64) (orig_b i64) (mode i64)) -> i64
+      (if (or (< half 0) (slice-null? inv) (> half (/ (len inv) 8)) (< (len inv) 0)) (return -1))
+      (let ((fac f64 (bits->f64 fac_b)) (lo f64 (bits->f64 low_b))
+            (hi f64 (bits->f64 high_b)) (orig f64 (bits->f64 orig_b)))
+        (if (= (f64-gt fac 1.0) 0) (return 0))
+        (let ((two_pi f64 (bits->f64 4618760256179416344))
+              (low_wl f64 (f64/ orig lo))
+              (high_wl f64 (f64/ orig hi))
+              (dfreq f64 (f64- hi lo))
+              (j i64 0))
+          (while (< j half)
+            (let* ((off i64 (shl j 3))
+                   (f f64 (bits->f64 (load-u64 inv off)))
+                   (wl f64 (f64/ two_pi f))
+                   (nf f64 f))
+              (if (!= (f64-gt wl low_wl) 0)
+                (set! nf (f64/ f fac))
+                (if (!= (f64-ge wl high_wl) 0)
+                  (let* ((sm f64 (f64/ (f64- (f64/ orig wl) lo) dfreq))
+                         (om f64 (f64- 1.0 sm)))
+                    (if (= mode 0)
+                      (set! nf (f64+ (f64* om (f64/ f fac)) (f64* sm f)))
+                      (set! nf (f64+ (f64/ (f64* om f) fac) (f64* sm f)))))))
+              (put-u64! inv off (f64->bits nf)))
+            (set! j (+ j 1))))
+        (return 0)))
+
+    ;; Export 6: Validates L3_RANDN (op=6) or L3_ADD_RMSNORM_BF16 (op=9) f64 args and stores native f32 bits.
+    (def c8d2a_l3_check_floats ((op i64) (f0_b i64) (f1_b i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8)) (return -1))
+      (let ((d0 f64 (bits->f64 f0_b)) (d1 f64 (bits->f64 f1_b)))
+        (if (= op 6)
+          (let ((fmax f64 (bits->f64 5183643170566569984)))
+            (if (or (= (call-leaf c8_f64_fin f0_b) 0) (= (call-leaf c8_f64_fin f1_b) 0)
+                    (!= (f64-gt (f64-abs d0) fmax) 0) (!= (f64-gt (f64-abs d1) fmax) 0))
+              (return -1))
+            (put-u32! out 0 (bit-and (f32->bits (f64->f32 d0)) 4294967295))
+            (put-u32! out 4 (bit-and (f32->bits (f64->f32 d1)) 4294967295))
+            (return 0)))
+        (if (= op 9)
+          (progn
+            (if (or (= (call-leaf c8_f64_fin f0_b) 0) (= (f64-ge d0 0.0) 0)) (return -1))
+            (put-u32! out 0 (bit-and (f32->bits (f64->f32 d0)) 4294967295))
+            (put-u32! out 4 0)
+            (return 0)))
+        (return -1)))))
+
+;; Llama-4 verb metadata, native f32 RoPE math, W4 geometry, and tensor name formatter (7 exports).
+(def xa-c8d2a-a-l4-src ()
+  '(
+    ;; Export 7: Matches L4_* verb, checks ntoks == 3 + nargs, fills 16 B C8d2aL4Meta.
+    ;; Layout: [0]=vi, [1]=nargs, [2]=nslots, [3]=ndims, [4]=nfloats, [5]=fn_id, [6..7]=bx.
+    (def c8d2a_l4_verb_info ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len verb)) (vi i64 -1) (na i64 0) (ns i64 0) (nd i64 0) (nf i64 0) (fn i64 0) (bx i64 0))
+        (if (< n 7) (return -1))
+        (let ((w0 i64 (load-u32 verb 0)))
+          (cond
+            ((and (= n 10) (= w0 1348416588) (= (load-u32 verb 4) 1095779666) (= (load-u16 verb 8) 17746))
+             (set! vi 0) (set! na 0))
+            ((and (= n 13) (= w0 1381971020) (= (load-u32 verb 4) 1598378063) (= (load-u32 verb 8) 1279410516) (= (at verb 12) 69))
+             (set! vi 1) (set! na 5) (set! ns 2) (set! nd 2) (set! nf 1))
+            ((and (= n 11) (= w0 1365193804) (= (load-u32 verb 4) 1348425291) (= (load-u16 verb 8) 17746) (= (at verb 10) 80))
+             (set! vi 2) (set! na 16) (set! ns 8) (set! nd 5) (set! nf 3) (set! fn 0) (set! bx 128))
+            ((and (= n 14) (= w0 1130312780) (= (load-u32 verb 4) 1263424840) (= (load-u32 verb 8) 1111577695) (= (load-u16 verb 12) 17740))
+             (set! vi 3) (set! na 7) (set! ns 4) (set! nd 3) (set! nf 0) (set! fn 1) (set! bx 128))
+            ((and (= n 7) (= w0 1096758348) (= (load-u16 verb 4) 21588) (= (at verb 6) 78))
+             (set! vi 4) (set! na 14) (set! ns 7) (set! nd 6) (set! nf 1) (set! fn 2) (set! bx 0))
+            ((and (= n 8) (= w0 1381971020) (= (load-u32 verb 4) 1163154767))
+             (set! vi 5) (set! na 9) (set! ns 5) (set! nd 4) (set! nf 0) (set! fn 3) (set! bx 256))
+            ((and (= n 10) (= w0 1281307724) (= (load-u32 verb 4) 1598308687) (= (load-u16 verb 8) 13399))
+             (set! vi 6) (set! na 12) (set! ns 4) (set! nd 6) (set! nf 0))))
+        (if (< vi 0) (return -1))
+        (call-leaf c8_zero out 16)
+        (put! out 0 vi)
+        (put! out 1 na)
+        (put! out 2 ns)
+        (put! out 3 nd)
+        (put! out 4 nf)
+        (put! out 5 fn)
+        (put-u16! out 6 bx)
+        (if (!= ntoks (+ 3 na)) (return -2))
+        (return vi)))
+
+    ;; Export 8: Validates L4_ROPE_TABLE (1), L4_QKV_PREP (2), L4_ATTN (4) float args and stores native f32 outputs.
+    (def c8d2a_l4_validate_floats ((op i64) (f0_b i64) (f1_b i64) (f2_b i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 12)) (return -1))
+      (let ((d0 f64 (bits->f64 f0_b)) (d1 f64 (bits->f64 f1_b)) (d2 f64 (bits->f64 f2_b)))
+        (if (= op 1)
+          (progn
+            (if (or (= (call-leaf c8_f64_fin f0_b) 0) (= (f64-gt d0 1.0) 0) (!= (f64-gt d0 1e12) 0)) (return -1))
+            (put-u32! out 0 (bit-and (f32->bits (f64->f32 d0)) 4294967295))
+            (return 0)))
+        (if (= op 2)
+          (progn
+            (if (or (= (call-leaf c8_f64_fin f0_b) 0) (= (call-leaf c8_f64_fin f1_b) 0) (= (call-leaf c8_f64_fin f2_b) 0)
+                    (= (f64-ge d0 1.0) 0) (!= (f64-gt d0 1e9) 0) (!= (f64-gt (f64-abs d1) 1e3) 0)
+                    (= (f64-gt d2 0.0) 0) (= (f64-lt d2 1.0) 0))
+              (return -1))
+            (put-u32! out 0 (bit-and (f32->bits (f64->f32 d0)) 4294967295))
+            (put-u32! out 4 (bit-and (f32->bits (f64->f32 d1)) 4294967295))
+            (put-u32! out 8 (bit-and (f32->bits (f64->f32 d2)) 4294967295))
+            (return 0)))
+        (if (= op 4)
+          (let ((log2e f64 (bits->f64 4609176140021203710)))
+            (if (or (= (call-leaf c8_f64_fin f0_b) 0) (= (f64-gt d0 0.0) 0) (!= (f64-gt d0 1e3) 0)) (return -1))
+            (put-u32! out 0 (bit-and (f32->bits (f64->f32 (f64* d0 log2e))) 4294967295))
+            (return 0)))
+        (return -1)))
+
+    ;; Export 9: Native scalar f32 loop computing Llama-4 RoPE exponents e[j] = f32(2*j) / f32(2*half).
+    (def c8d2a_l4_rope_prep_exps ((half i64) (out (slice u8 mut))) -> i64
+      (if (or (< half 1) (> half 256) (slice-null? out) (< (len out) (shl half 2))) (return -1))
+      (let ((dim f32 (i64->f32 (shl half 1))) (j i64 0))
+        (while (< j half)
+          (let ((e f32 (f32/ (i64->f32 (shl j 1)) dim)))
+            (put-u32! out (shl j 2) (bit-and (f32->bits e) 4294967295)))
+          (set! j (+ j 1))))
+      (return 0))
+
+    ;; Export 10: Native scalar f32 loop computing Llama-4 RoPE inverse frequencies inv[j] = 1.0f / pw[j].
+    (def c8d2a_l4_rope_recip_f32 ((half i64) (pw (slice u8)) (inv (slice u8 mut))) -> i64
+      (if (or (< half 1) (> half 256) (slice-null? pw) (slice-null? inv)
+              (< (len pw) (shl half 2)) (< (len inv) (shl half 2)))
+        (return -1))
+      (let ((one f32 (f32 1.0)) (j i64 0))
+        (while (< j half)
+          (let* ((off i64 (shl j 2))
+                 (v f32 (bits->f32 (load-u32 pw off)))
+                 (r f32 (f32/ one v)))
+            (put-u32! inv off (bit-and (f32->bits r) 4294967295)))
+          (set! j (+ j 1))))
+      (return 0))
+
+    ;; Export 11: Native scalar f32 nested loop computing Llama-4 RoPE angles ang[p*half+j] = f32(p) * inv[j].
+    (def c8d2a_l4_rope_angles_f32 ((p_max i64) (half i64) (inv (slice u8)) (ang (slice u8 mut))) -> i64
+      (if (or (< p_max 1) (> p_max 4194304) (< half 1) (> half 256) (slice-null? inv) (slice-null? ang)
+              (< (len inv) (shl half 2)) (< (len ang) (shl (* p_max half) 2)))
+        (return -1))
+      (let ((p i64 0))
+        (while (< p p_max)
+          (let ((fp f32 (i64->f32 p)) (row i64 (* p half)) (j i64 0))
+            (while (< j half)
+              (let* ((iv f32 (bits->f32 (load-u32 inv (shl j 2))))
+                     (a f32 (f32* fp iv)))
+                (put-u32! ang (shl (+ row j) 2) (bit-and (f32->bits a) 4294967295)))
+              (set! j (+ j 1))))
+          (set! p (+ p 1))))
+      (return 0))
+
+    ;; Export 12: Computes all byte strides/offsets/counts for rt_l4_load_gate_up and rt_l4_load_down (128 B = 16 u64).
+    (def c8d2a_l4_w4_geom ((i_len i64) (i0 i64) (i_full i64) (d_dim i64) (es_gu i64) (es_dn i64)
+                           (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 128) (< i_len 1) (< i0 0) (< i_full i_len) (> i_full 65536)
+              (> i0 (- i_full i_len)) (< d_dim 128) (> d_dim 16384)
+              (< es_gu 1) (> es_gu 8) (< es_dn 1) (> es_dn 8)
+              (!= (bit-and d_dim 127) 0) (!= (bit-and i_len 127) 0)
+              (!= (bit-and i0 127) 0) (!= (bit-and i_full 127) 0))
+        (return -1))
+      (let* ((gu_wrow i64 (shl (shr d_dim 3) 2))
+             (gu_srow_n i64 (shr d_dim 7))
+             (dn_wrow i64 (shl (shr i_full 3) 2))
+             (dn_wcol i64 (shl (shr i0 3) 2))
+             (dn_wlen i64 (shl (shr i_len 3) 2))
+             (dn_srow i64 (* (shr i_full 7) es_dn))
+             (dn_scol i64 (* (shr i0 7) es_dn))
+             (dn_slen i64 (* (shr i_len 7) es_dn)))
+        (put-u64! out 0 gu_wrow)
+        (put-u64! out 8 gu_srow_n)
+        (put-u64! out 16 (* i0 gu_wrow))
+        (put-u64! out 24 (* i_len gu_wrow))
+        (put-u64! out 32 (* (* i0 gu_srow_n) es_gu))
+        (put-u64! out 40 (* (* i_len gu_srow_n) es_gu))
+        (put-u64! out 48 (* i_len gu_srow_n))
+        (put-u64! out 56 dn_wrow)
+        (put-u64! out 64 dn_wcol)
+        (put-u64! out 72 dn_wlen)
+        (put-u64! out 80 dn_srow)
+        (put-u64! out 88 dn_scol)
+        (put-u64! out 96 dn_slen)
+        (put-u64! out 104 (* d_dim (shr i_len 7)))
+        (put-u64! out 112 (shl i_len 1))
+        (put-u64! out 120 0)
+        (return 0)))
+
+    ;; Helper: appends unsigned decimal integer v (>= 0) at out[pos..cap), returns new pos or -1.
+    (def- c8_fmt_u64 ((v i64) (out (slice u8 mut)) (pos i64) (cap i64)) -> i64
+      (if (= v 0)
+        (progn (if (>= pos cap) (return -1)) (put! out pos 48) (return (+ pos 1))))
+      (let ((start i64 pos) (x i64 v) (p i64 pos))
+        (while (> x 0)
+          (if (>= p cap) (return -1))
+          (let ((q i64 (/ x 10)))
+            (put! out p (+ 48 (- x (* q 10))))
+            (set! x q)
+            (set! p (+ p 1))))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at out lo)))
+              (put! out lo (at out hi))
+              (put! out hi tmp))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))
+        (return p)))
+
+    ;; Export 13: Formats "<pfx>[.<e_idx>].{gate_proj|up_proj|down_proj}" NUL-terminated into out.
+    ;; suf_id: 0 = .gate_proj (10 B), 1 = .up_proj (8 B), 2 = .down_proj (10 B). Returns length or -1.
+    (def c8d2a_l4_fmt_name ((pfx (slice u8)) (has_e i64) (e_idx i64) (suf_id i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? pfx) (slice-null? out) (< suf_id 0) (> suf_id 2)) (return -1))
+      (let ((pl i64 (len pfx)) (cap i64 (len out)))
+        (if (or (< pl 1) (< cap 2) (and (!= has_e 0) (< e_idx 0))) (return -1))
+        (let ((lim i64 (- cap 1)) (pos i64 0))
+          (if (> pl lim) (return -1))
+          (let ((i i64 0))
+            (while (< i pl)
+              (put! out i (at pfx i))
+              (set! i (+ i 1))))
+          (set! pos pl)
+          (if (!= has_e 0)
+            (progn
+              (if (>= pos lim) (return -1))
+              (put! out pos 46)
+              (set! pos (call-leaf c8_fmt_u64 e_idx out (+ pos 1) lim))
+              (if (< pos 0) (return -1))))
+          (let ((slen i64 (if (= suf_id 1) 8 10)))
+            (if (> slen (- lim pos)) (return -1))
+            (if (= suf_id 0)
+              (progn (put-u32! out pos 1952540462) (put-u32! out (+ pos 4) 1919967077) (put-u16! out (+ pos 8) 27247))
+              (if (= suf_id 1)
+                (progn (put-u32! out pos 1601205550) (put-u32! out (+ pos 4) 1785688688))
+                (progn (put-u32! out pos 2003788846) (put-u32! out (+ pos 4) 1919967086) (put-u16! out (+ pos 8) 27247))))
+            (set! pos (+ pos slen))
+            (put! out pos 0)
+            (return pos)))))))
+
+;; RL verb metadata, slot binding, and native f32 W4 decode chunking (3 exports).
+(def xa-c8d2a-a-rl-src ()
+  '(
+    ;; Export 14: Matches RL_WARMUP (returns 100) and all 14 RL_* ops (returns 0..13), checks ntoks == 3 + nargs.
+    ;; Fills 16 B C8d2aRlMeta: [0]=nargs, [1]=ns, [2]=ni, [3]=nf, [4]=fn, [5]=has_bf16, [6]=mode_first, [7]=ign (i8).
+    ;; Returns 100 (warmup), 0..13 (op), -1 unknown, -2 bad ntoks.
+    (def c8d2a_rl_verb_info ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 16)) (return -1))
+      (let ((n i64 (len verb)))
+        (if (< n 9) (return -1))
+        (let ((w0 i64 (load-u32 verb 0)) (w4 i64 (load-u32 verb 4))
+              (op i64 -1) (na i64 0) (ns i64 0) (ni i64 0) (nf i64 0) (fn i64 0) (hb i64 0) (mf i64 0) (ig i64 255))
+          (cond
+            ((and (= n 9) (= w0 1465863250) (= w4 1431130689) (= (at verb 8) 80))
+             (call-leaf c8_zero out 16)
+             (return (if (= ntoks 3) 100 -2)))
+            ((and (= n 14) (= w0 1281313874) (= w4 1380992847) (= (load-u32 verb 8) 1180648015) (= (load-u16 verb 12) 17495))
+             ;; 0: LOGPROB_FWD
+             (set! op 0) (set! na 6) (set! ns 3) (set! ni 3) (set! nf 0) (set! fn 0) (set! hb 1) (set! ig 2))
+            ((and (= n 20) (= w0 1465863250) (= w4 1212631365) (= (load-u32 verb 8) 1598309716)
+                  (= (load-u32 verb 12) 1414415704) (= (load-u32 verb 16) 1146569311))
+             ;; 1: WEIGHTED_XENT_BWD
+             (set! op 1) (set! na 7) (set! ns 4) (set! ni 3) (set! nf 0) (set! fn 1) (set! hb 1) (set! ig 2))
+            ((and (= n 15) (= w0 1197427794) (= w4 1599033426) (= (load-u32 verb 8) 1598314310)
+                  (= (load-u16 verb 12) 22338) (= (at verb 14) 68))
+             ;; 2: GRPO_FWD_BWD
+             (set! op 2) (set! na 14) (set! ns 8) (set! ni 3) (set! nf 3) (set! fn 2) (set! hb 1) (set! ig 2))
+            ((and (= n 17) (= w0 1465863250) (= w4 1162108724) (= (load-u32 verb 8) 1162104643)
+                  (= (load-u32 verb 12) 1296385887) (= (at verb 16) 77))
+             ;; 3: W4_DECODE_GEMM
+             (set! op 3) (set! na 12) (set! ns 6) (set! ni 5) (set! nf 1) (set! fn 3))
+            ((and (= n 15) (= w0 1264536658) (= w4 1380081494) (= (load-u32 verb 8) 1128546639)
+                  (= (load-u16 verb 12) 21313) (= (at verb 14) 84))
+             ;; 4: KV_BROADCAST
+             (set! op 4) (set! na 8) (set! ns 2) (set! ni 6) (set! nf 0) (set! fn 6))
+            ((and (= n 11) (= w0 1348422738) (= w4 1598767937) (= (load-u16 verb 8) 19281) (= (at verb 10) 86))
+             ;; 5: PACK_QKV
+             (set! op 5) (set! na 7) (set! ns 4) (set! ni 3) (set! nf 0) (set! fn 7))
+            ((and (= n 18) (= w0 1415531602) (= w4 1330405200) (= (load-u32 verb 8) 1330794567)
+                  (= (load-u32 verb 12) 1095786306) (= (load-u16 verb 16) 21586))
+             ;; 6: TP_LOGPROB_PART
+             (set! op 6) (set! na 8) (set! ns 4) (set! ni 4) (set! nf 0) (set! fn 8) (set! hb 1) (set! ig 3))
+            ((and (= n 20) (= w0 1415531602) (= w4 1330405200) (= (load-u32 verb 8) 1330794567)
+                  (= (load-u32 verb 12) 1229348674) (= (load-u32 verb 16) 1213417806))
+             ;; 7: TP_LOGPROB_FINISH
+             (set! op 7) (set! na 10) (set! ns 7) (set! ni 3) (set! nf 0) (set! fn 9) (set! mf 1) (set! ig 2))
+            ((and (= n 18) (= w0 1415531602) (= w4 1380409168) (= (load-u32 verb 8) 1465864016)
+                  (= (load-u32 verb 12) 1212631365) (= (load-u16 verb 16) 21332))
+             ;; 8: TP_GRPO_WEIGHTS
+             (set! op 8) (set! na 12) (set! ns 7) (set! ni 2) (set! nf 3) (set! fn 10) (set! ig 1))
+            ((and (= n 17) (= w0 1415531602) (= w4 1330863952) (= (load-u32 verb 8) 1095586886)
+                  (= (load-u32 verb 12) 1463967576) (= (at verb 16) 68))
+             ;; 9: TP_SOFTMAX_BWD
+             (set! op 9) (set! na 9) (set! ns 5) (set! ni 4) (set! nf 0) (set! fn 11) (set! hb 1) (set! ig 3))
+            ((and (= n 17) (= w0 1415531602) (= w4 1346658128) (= (load-u32 verb 8) 1163353935)
+                  (= (load-u32 verb 12) 1414022985) (= (at verb 16) 83))
+             ;; 10: TP_DPO_WEIGHTS
+             (set! op 10) (set! na 9) (set! ns 5) (set! ni 3) (set! nf 1) (set! fn 12) (set! ig 2))
+            ((and (= n 14) (= w0 1381977170) (= w4 1380926277) (= (load-u32 verb 8) 1330929476) (= (load-u16 verb 12) 21323))
+             ;; 11: RECORD_TOKS
+             (set! op 11) (set! na 8) (set! ns 4) (set! ni 4) (set! nf 0) (set! fn 13))
+            ((and (= n 14) (= w0 1281313874) (= w4 1598116431) (= (load-u32 verb 8) 1178754881) (= (load-u16 verb 12) 13873))
+             ;; 12: LORA_A_BF16
+             (set! op 12) (set! na 6) (set! ns 3) (set! ni 3) (set! nf 0) (set! fn 14))
+            ((and (= n 18) (= w0 1281313874) (= w4 1598116431) (= (load-u32 verb 8) 1145134914)
+                  (= (load-u32 verb 12) 1178754884) (= (load-u16 verb 16) 13873))
+             ;; 13: LORA_B_ADD_BF16
+             (set! op 13) (set! na 7) (set! ns 3) (set! ni 3) (set! nf 1) (set! fn 15)))
+          (if (< op 0) (return -1))
+          (call-leaf c8_zero out 16)
+          (put! out 0 na)
+          (put! out 1 ns)
+          (put! out 2 ni)
+          (put! out 3 nf)
+          (put! out 4 fn)
+          (put! out 5 hb)
+          (put! out 6 mf)
+          (put! out 7 ig)
+          (if (!= ntoks (+ 3 na)) (return -2))
+          (return op))))
+
+    ;; Export 15: Validates CUDA slot & offset bounds for rt_rl_parse_arg.
+    ;; Returns 0 ok (out u64[0]=rem, u64[1]=ptr), -1 stale handle, -2 offset OOB / bad out.
+    (def c8d2a_rl_bind_slot ((is_cuda i64) (dev_ptr i64) (numel i64) (esz i64) (off i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 16)) (return -2))
+      (if (or (= is_cuda 0) (= dev_ptr 0) (< numel 0)) (return -1))
+      (if (or (< off 0) (> off numel) (< esz 1) (> off (/ 9223372036854775807 esz))
+              (u< (+ dev_ptr (* off esz)) dev_ptr)) (return -2))
+      (put-u64! out 0 (- numel off))
+      (put-u64! out 8 (+ dev_ptr (* off esz)))
+      (return 0))
+
+    ;; Export 16: Computes next RL_W4_DECODE_GEMM chunk launch pointers using native f32 alpha != 0.0f check.
+    ;; out (56 B = 7 u64): [0]=chunk, [1]=fn_id, [2]=px, [3]=ph, [4]=use_b, [5]=py, [6]=next_m0.
+    (def c8d2a_rl_w4_step ((m0 i64) (m_dim i64) (n_dim i64) (k_dim i64) (r_dim i64) (alpha_bits i64)
+                           (has_h i64) (has_b i64) (px0 i64) (ph0 i64) (py0 i64) (out (slice u8 mut))) -> i64
+      ;; All dimensions come from nonnegative C ints. Products of two fit in 62 bits.
+      (if (or (slice-null? out) (< (len out) 56) (< m0 0) (>= m0 m_dim) (> m_dim 2147483647)
+              (< n_dim 1) (> n_dim 2147483647) (< k_dim 1) (> k_dim 2147483647)
+              (< r_dim 0) (> r_dim 2147483647)) (return -1))
+      (let* ((rem i64 (- m_dim m0))
+             (chunk i64 (if (<= rem 16) rem 16))
+             (fn_id i64 (if (= rem 1) 3 (if (<= rem 8) 4 5)))
+             (alpha f32 (bits->f32 (bit-and alpha_bits 4294967295)))
+             (use_lora i64 (if (and (!= (f32-ne alpha (f32 0.0)) 0) (> r_dim 0)) 1 0))
+             (px i64 (+ px0 (shl (* m0 k_dim) 1)))
+             (ph i64 (if (and (= use_lora 1) (!= has_h 0)) (+ ph0 (shl (* m0 r_dim) 2)) 0))
+             (ub i64 (if (and (= use_lora 1) (!= has_b 0)) 1 0))
+             (py i64 (+ py0 (shl (* m0 n_dim) 1))))
+        (if (or (u< px px0) (u< py py0) (and (= use_lora 1) (!= has_h 0) (u< ph ph0))) (return -1))
+        (put-u64! out 0 chunk)
+        (put-u64! out 8 fn_id)
+        (put-u64! out 16 px)
+        (put-u64! out 24 ph)
+        (put-u64! out 32 ub)
+        (put-u64! out 40 py)
+        (put-u64! out 48 (+ m0 chunk))
+        (return 0)))))

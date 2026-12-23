@@ -17,12 +17,25 @@
 #endif
 #include "rt_cuda_serve_ext_ptx.h"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D2A_LEAVES
+#error "rt_cuda_serve_ext.h requires -DALIEN_ML_HAVE_C8D2A_LEAVES + rt_c8d2a_ann_serve_leaves.o"
+#endif
 
 
 typedef struct { uint64_t ptr, base, nbytes, avail; uint32_t dtype, flags; } W4cSvSlot;
+typedef struct {
+    uint8_t vi, nargs;
+    int8_t w4c_op;
+    uint8_t ns, nt;
+    int8_t fidx, si_idx, dt_idx;
+    uint8_t sidx[11], tidx[21], pad[8];
+} C8d2aSvMeta;
 _Static_assert(sizeof(W4cSvSlot) == 40 && offsetof(W4cSvSlot, ptr) == 0 && offsetof(W4cSvSlot, base) == 8 &&
                offsetof(W4cSvSlot, nbytes) == 16 && offsetof(W4cSvSlot, avail) == 24 &&
                offsetof(W4cSvSlot, dtype) == 32 && offsetof(W4cSvSlot, flags) == 36, "W4cSvSlot");
+_Static_assert(sizeof(C8d2aSvMeta) == 48 && offsetof(C8d2aSvMeta, sidx) == 8 && offsetof(C8d2aSvMeta, tidx) == 19,
+               "C8d2aSvMeta");
+_Static_assert(RT_L3_FN_GEMM_M16 == 1 && RT_L3_FN_GEMM_M32 == 2 && RT_L3_FN_GEMM_M64 == 3, "SV L3 GEMM fn pin");
 
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
 extern int64_t w4c_sv_w4_splits(int64_t base_sp, int64_t n, int64_t k, int64_t sms);
@@ -30,6 +43,26 @@ extern int64_t w4c_sv_w4_use_tc(int64_t tc_all, int64_t tc_off, int64_t m, int64
 extern int64_t w4c_sv_lora_maxch(int64_t t, int64_t a);
 extern int64_t w4c_sv_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *out, int64_t out_len);
+extern int64_t c8d2a_sv_verb_info(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_parse_tok(const uint8_t *tok, int64_t tlen, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_bind_slot(int64_t is_cuda, uint64_t dev_ptr, int64_t numel, uint64_t nbytes, int64_t dtype,
+                                  int64_t esz, uint64_t off, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_arg_ok(int64_t present, int64_t opt, int64_t slot_dt, int64_t want_dt, uint64_t avail,
+                               uint64_t need);
+extern int64_t c8d2a_sv_attn_prep(const uint8_t *dt, int64_t dt_len, uint64_t scale_b, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_w4_mode(const uint8_t *mode, int64_t mlen, int64_t cur, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_w4_plan(int64_t n_dim, int64_t k_dim, int64_t sp, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_w4_gemm_step(int64_t m0, int64_t m_dim, int64_t n_dim, int64_t k_dim, int64_t of,
+                                     int64_t has_res, uint64_t px0, uint64_t pr0, uint64_t po0, uint8_t *out,
+                                     int64_t olen);
+extern int64_t c8d2a_sv_rope_validate(int64_t p_max, int64_t half, uint64_t theta_b, uint64_t fac_b, uint64_t low_b,
+                                      uint64_t high_b, uint64_t orig_b, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_rope_scale_inv_f64(int64_t half, uint8_t *inv, int64_t inv_len, uint64_t fac_b, uint64_t low_b,
+                                        uint64_t high_b, uint64_t orig_b, int64_t mode);
+extern int64_t c8d2a_sv_count_csv(const uint8_t *csv, int64_t clen);
+extern int64_t c8d2a_sv_parse_csv_i32(const uint8_t *csv, int64_t clen, int64_t n, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_fmt_csv_i32(const uint8_t *in_vals, int64_t bytes, int64_t n, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_sv_zero_plan(int64_t n, uint64_t avail, int64_t esz, uint8_t *out, int64_t olen);
 #endif
 
 #define RT_SV_ERR(code, ...) do { \
@@ -91,33 +124,31 @@ typedef struct { RtSlot *s; CUdeviceptr p; uint64_t avail; } RtSvArg;
 static bool rt_sv_parse_slot(RtState *st, const char *tok, RtSvArg *out, W4cSvSlot *ws) {
     *out = (RtSvArg){0, 0, 0};
     if (ws) *ws = (W4cSvSlot){0, 0, 0, 0, 0, 0};
-    char buf[64];
-    size_t n = strlen(tok);
-    if (n == 0 || n >= sizeof(buf)) return false;
-    memcpy(buf, tok, n + 1);
-    uint64_t off = 0, h = 0;
-    char *plus = strchr(buf, '+');
-    if (plus) { *plus = '\0'; if (!rt_parse_u64(plus + 1, &off)) return false; }
-    if (!rt_parse_u64(buf, &h)) return false;
-    if (h == 0) return off == 0;
-    RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0 || off > (uint64_t)s->numel) return false;
-    size_t es = rt_dtype_size(s->dtype);
+    uint64_t pair[2] = {0, 0};
+    int64_t prc = c8d2a_sv_parse_tok((const uint8_t *)tok, strnlen(tok, 64), (uint8_t *)pair, 16);
+    if (prc < 0)
+        return false;
+    if (prc == 0)
+        return true;
+    RtSlot *s = rt_lookup_handle(st, pair[0]);
+    W4cSvSlot tmp = {0};
+    if (!s || c8d2a_sv_bind_slot(s->is_cuda ? 1 : 0, (uint64_t)s->dev_ptr, s->numel, (uint64_t)s->nbytes,
+                                 (int64_t)s->dtype, (int64_t)rt_dtype_size(s->dtype), pair[1],
+                                 (uint8_t *)&tmp, (int64_t)sizeof(tmp)) < 0)
+        return false;
     out->s = s;
-    out->p = s->dev_ptr + (CUdeviceptr)(off * es);
-    out->avail = (uint64_t)s->numel - off;
-    if (ws) *ws = (W4cSvSlot){(uint64_t)out->p, (uint64_t)s->dev_ptr, (uint64_t)s->nbytes, out->avail,
-                              (uint32_t)s->dtype, 3u | ((uint32_t)(es & 255u) << 8)};
+    out->p = (CUdeviceptr)tmp.ptr;
+    out->avail = tmp.avail;
+    if (ws)
+        *ws = tmp;
     return true;
 }
 
 static bool rt_sv_arg(RtState *st, const char *tok, bool optional, int dt, uint64_t need, RtSvArg *out) {
     W4cSvSlot ws;
     if (!rt_sv_parse_slot(st, tok, out, &ws)) return false;
-    if (!out->s) return optional;
-    if (dt >= 0 && (int)out->s->dtype != dt && !(dt == DT_I32 && out->s->dtype == DT_U32) && !(dt == DT_U32 && out->s->dtype == DT_I32))
-        return false;
-    return out->avail >= need;
+    return c8d2a_sv_arg_ok(out->s ? 1 : 0, optional ? 1 : 0, out->s ? (int64_t)out->s->dtype : -1,
+                           dt, out->avail, need) != 0;
 }
 
 static int rt_sv_launch_smem(RtState *st, int fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned smem,
@@ -155,133 +186,20 @@ static bool rt_sv_f64(const char *s, double *out) {
     return true;
 }
 
-static int64_t rt_sv_plan(const W4cReq *req, const W4cSvSlot *ws, int ns, W4cPlan *pl,
-                          char *errcode, char *errbuf, size_t errsz, const char *msg) {
-    memset(pl, 0, sizeof(*pl));
-    int64_t rc = w4c_sv_plan_op((const uint8_t *)req, (int64_t)sizeof(*req),
-                                (const uint8_t *)ws, (int64_t)((size_t)ns * sizeof(W4cSvSlot)),
-                                (uint8_t *)pl, (int64_t)sizeof(*pl));
-    if (rc < 0) RT_SV_ERR("ERR_INVALID_ARG", "%s", msg);
-    return rc;
-}
-
-static bool rt_sv_pack_idx(RtState *st, char **a, const int *idx, int n, RtSvArg *ar, W4cSvSlot *ws) {
-    for (int i = 0; i < n; ++i)
-        if (!rt_sv_parse_slot(st, a[idx[i]], &ar[i], &ws[i])) return false;
-    return true;
-}
-
-static int rt_sv_prep(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int sidx[11] = {0, 1, 2, 3, 4, 5, 17, 18, 21, 22, 30};
-    static const int tidx[21] = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 23, 24, 25, 26, 27, 28, 29, 31};
-    W4cReq req = {.op = 0};
-    W4cSvSlot ws[21];
-    RtSvArg g[21];
-    W4cPlan pl;
-    for (int i = 0; i < 11; ++i) if (!rt_sv_u64_i64(a[sidx[i]], &req.p[i])) RT_SV_BAD("SV_PREP: bad scalar argument");
-    if (!rt_sv_pack_idx(st, a, tidx, 21, g, ws)) RT_SV_BAD("SV_PREP: invalid tensor argument");
-    if (rt_sv_plan(&req, ws, 21, &pl, errcode, errbuf, errsz, "SV_PREP: invalid scalar or tensor argument") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t mode = (uint32_t)req.p[0], T = (uint32_t)req.p[1], nseg = (uint32_t)req.p[2], R = (uint32_t)req.p[3];
-    uint32_t K = (uint32_t)req.p[4], step = (uint32_t)req.p[5], mbps = (uint32_t)req.p[6], nblocks = (uint32_t)req.p[7];
-    uint32_t half = (uint32_t)req.p[8], P = (uint32_t)req.p[9], maxtiles = (uint32_t)req.p[10];
-    uint32_t btrows = (uint32_t)pl.v[0], tcap = (uint32_t)pl.v[1];
-    void *params[] = {&mode, &T, &nseg, &R, &K, &step, &g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p,
-                      &g[7].p, &g[8].p, &g[9].p, &g[10].p, &btrows, &mbps, &nblocks, &g[11].p, &g[12].p, &half, &P,
-                      &g[13].p, &g[14].p, &g[15].p, &g[16].p, &g[17].p, &g[18].p, &g[19].p, &maxtiles, &g[20].p, &tcap};
-    return rt_sv_launch(st, RT_SV_FN_PREP, 1u, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[4] = {0, 1, 2, 3};
-    W4cReq req = {.op = 1};
-    W4cSvSlot ws[4];
-    RtSvArg g[4];
-    W4cPlan pl;
-    double eps = 0;
-    if (!rt_sv_u64_i64(a[4], &req.p[0]) || !rt_sv_u64_i64(a[5], &req.p[1]) || !rt_sv_f64(a[6], &eps) || !(eps >= 0.0) ||
-        !rt_sv_pack_idx(st, a, tidx, 4, g, ws))
-        RT_SV_BAD("SV_RMSNORM expects x rowidx w y R D eps");
-    if (rt_sv_plan(&req, ws, 4, &pl, errcode, errbuf, errsz, "SV_RMSNORM: invalid dims / slots / alignment") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t D = (uint32_t)req.p[1];
-    float fe = (float)eps;
-    void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &D, &fe};
-    return rt_sv_launch(st, RT_SV_FN_RMSNORM, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_rope_kv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[9] = {0, 5, 6, 7, 8, 9, 10, 11, 12};
-    W4cReq req = {.op = 2};
-    W4cSvSlot ws[9];
-    RtSvArg g[9];
-    W4cPlan pl;
-    for (int i = 0; i < 4; ++i) if (!rt_sv_u64_i64(a[1 + i], &req.p[i])) RT_SV_BAD("SV_ROPE_KV expects T Hq Hkv D");
-    if (!rt_sv_pack_idx(st, a, tidx, 9, g, ws)) RT_SV_BAD("SV_ROPE_KV: invalid tensor argument");
-    if (rt_sv_plan(&req, ws, 9, &pl, errcode, errbuf, errsz, "SV_ROPE_KV: invalid dims or tensor arguments") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t Hq = (uint32_t)req.p[1], Hkv = (uint32_t)req.p[2], D = (uint32_t)req.p[3], nblk = (uint32_t)pl.v[0];
-    void *params[] = {&g[0].p, &Hq, &Hkv, &D, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p, &g[7].p, &g[8].p, &nblk};
-    return rt_sv_launch(st, RT_SV_FN_ROPE_KV, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int sidx[7] = {7, 10, 11, 12, 14, 15, 16};
-    static const int tidx[11] = {1, 2, 3, 4, 5, 6, 8, 9, 17, 18, 19};
-    W4cReq req = {.op = 3};
-    W4cSvSlot ws[11];
-    RtSvArg g[11];
-    W4cPlan pl;
-    double scale = 0;
-    req.p[0] = strcmp(a[0], "bf16") == 0 ? 0 : (strcmp(a[0], "int8") == 0 ? 1 : (strcmp(a[0], "fp8") == 0 ? 2 : -1));
-    for (int i = 0; i < 7; ++i) if (!rt_sv_u64_i64(a[sidx[i]], &req.p[1 + i])) RT_SV_BAD("SV_ATTN: bad scalar argument");
-    if (!rt_sv_f64(a[13], &scale) || !rt_sv_pack_idx(st, a, tidx, 11, g, ws)) RT_SV_BAD("SV_ATTN: invalid argument");
-    if (rt_sv_plan(&req, ws, 11, &pl, errcode, errbuf, errsz, "SV_ATTN: invalid dims / slots / aliasing") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t mbps = (uint32_t)req.p[1], Hq = (uint32_t)req.p[2], Hkv = (uint32_t)req.p[3];
-    uint32_t cb = (uint32_t)req.p[5], nchunk = (uint32_t)req.p[6], nblk = (uint32_t)pl.v[0];
-    float sl2 = (float)(scale * 1.4426950408889634);
-    void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &mbps, &g[6].p, &g[7].p, &Hq, &Hkv, &sl2,
-                      &cb, &nchunk, &nblk, &g[8].p, &g[9].p, &g[10].p};
-    return rt_sv_launch(st, (int)pl.fn, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, (unsigned)pl.bx, params,
-                        errcode, errbuf, errsz);
-}
-
-static int rt_sv_sample(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int sidx[7] = {1, 2, 8, 10, 11, 13, 14};
-    static const int tidx[8] = {0, 3, 4, 5, 6, 7, 9, 12};
-    W4cReq req = {.op = 4};
-    W4cSvSlot ws[8];
-    RtSvArg g[8];
-    W4cPlan pl;
-    for (int i = 0; i < 7; ++i) if (!rt_sv_u64_i64(a[sidx[i]], &req.p[i])) RT_SV_BAD("SV_SAMPLE: bad scalar argument");
-    if (!rt_sv_pack_idx(st, a, tidx, 8, g, ws)) RT_SV_BAD("SV_SAMPLE: invalid tensor argument");
-    if (rt_sv_plan(&req, ws, 8, &pl, errcode, errbuf, errsz, "SV_SAMPLE: invalid dims or tensor arguments") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t V = (uint32_t)req.p[1], purpose = (uint32_t)req.p[2], nseq = (uint32_t)pl.v[0];
-    uint32_t ostride = (uint32_t)req.p[5], ooff = (uint32_t)req.p[6];
-    uint64_t pstride = (uint64_t)req.p[3], poff = (uint64_t)req.p[4];
-    void *params[] = {&g[0].p, &V, &g[1].p, &nseq, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &purpose, &g[6].p,
-                      &pstride, &poff, &g[7].p, &ostride, &ooff};
-    return rt_sv_launch(st, RT_SV_FN_SAMPLE, (unsigned)pl.gx, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_accept(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[12] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16};
-    W4cReq req = {.op = 5};
-    W4cSvSlot ws[12];
-    RtSvArg g[12];
-    W4cPlan pl;
-    int cap = 0;
-    for (int i = 0; i < 4; ++i) if (!rt_sv_u64_i64(a[i], &req.p[i])) RT_SV_BAD("SV_SPEC_ACCEPT: bad scalar argument");
-    if (!rt_parse_int(a[13], &cap) || !rt_sv_pack_idx(st, a, tidx, 12, g, ws)) RT_SV_BAD("SV_SPEC_ACCEPT: invalid argument");
-    if (rt_sv_plan(&req, ws, 12, &pl, errcode, errbuf, errsz, "SV_SPEC_ACCEPT: invalid dims or tensor arguments") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t mode = (uint32_t)req.p[0], K = (uint32_t)req.p[2], V = (uint32_t)req.p[3];
-    void *params[] = {&mode, &K, &V, &g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p, &g[7].p,
-                      &g[8].p, &cap, &g[9].p, &g[10].p, &g[11].p};
-    return rt_sv_launch(st, RT_SV_FN_ACCEPT, (unsigned)pl.gx, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
-}
+static const char *const rt_sv_plan_error[] = {
+    [1] = "SV_PREP: invalid scalar or tensor argument",
+    [2] = "SV_RMSNORM: invalid dims / slots / alignment",
+    [3] = "SV_ROPE_KV: invalid dims or tensor arguments",
+    [4] = "SV_ATTN: invalid dims / slots / aliasing",
+    [5] = "SV_SAMPLE: invalid dims or tensor arguments",
+    [6] = "SV_SPEC_ACCEPT: invalid dims or tensor arguments",
+    [7] = "SV_W4_GEMM: invalid dims / slots / alignment / aliasing",
+    [13] = "SV_COPY: invalid slots / element size / overlap",
+    [16] = "SV_ARGMAX: invalid dims / slots / aliasing",
+    [17] = "SV_LORA_FIN: invalid size / slots / alignment / aliasing",
+    [18] = "SV_LORA_PLAN: invalid dims / slots / aliasing",
+    [19] = "SV_LORA_SGMV: invalid dims / pools / alignment / aliasing",
+};
 
 static uint32_t rt_sv_w4_splits(RtState *st, uint32_t N, uint32_t K) {
     uint32_t sp = rt_l3_default_splits(st, 16u, N, K), sms = (uint32_t)rt_pa_query_sms(st);
@@ -300,164 +218,238 @@ static int rt_sv_w4_tc(RtState *st, CUdeviceptr px, CUdeviceptr pp, CUdeviceptr 
                              fold ? RT_SV_TC_SMEM_FOLD : RT_SV_TC_SMEM, params, errcode, errbuf, errsz);
 }
 
-static int rt_sv_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[7] = {0, 1, 2, 3, 4, 5, 6};
-    W4cReq req = {.op = 6};
-    W4cSvSlot ws[7];
-    RtSvArg g[7];
-    W4cPlan pl;
-    for (int i = 0; i < 4; ++i) if (!rt_sv_u64_i64(a[7 + i], &req.p[i])) RT_SV_BAD("SV_W4_GEMM: bad scalar argument");
+static int rt_sv_bad_arg(int vi, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    if (vi == 2)
+        RT_SV_BAD("SV_RMSNORM expects x rowidx w y R D eps");
+    if (vi == 17 || vi == 18)
+        RT_SV_BAD("%s: bad argument", verb);
+    if (vi == 4 || vi == 6 || vi == 13)
+        RT_SV_BAD("%s: invalid argument", verb);
+    RT_SV_BAD("%s: invalid tensor argument", verb);
+}
+
+/* Unified W4C-planned op dispatcher for all 12 planned SV_* verbs (prep, rmsnorm, rope_kv, attn, sample,
+ * spec_accept, w4_gemm, copy, argmax, lora_fin, lora_plan, lora_sgmv). */
+static int rt_sv_dispatch_planned(RtState *st, const C8d2aSvMeta *m, const char *verb, char **a,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    W4cReq req = {.op = (int64_t)m->w4c_op};
+    W4cSvSlot ws[21];
+    RtSvArg g[21];
+    W4cPlan pl = {0};
+    double fval = 0.0;
+    float sl2 = 0.0f;
+    int cap = 0;
+    int p0 = (m->dt_idx >= 0) ? 1 : 0;
+    for (int i = 0; i < (int)m->ns; ++i)
+        if (!rt_sv_u64_i64(a[m->sidx[i]], &req.p[p0 + i])) {
+            if (m->vi == 3)
+                RT_SV_BAD("SV_ROPE_KV expects T Hq Hkv D");
+            if (m->vi == 2 || m->vi == 13 || m->vi == 17 || m->vi == 18)
+                return rt_sv_bad_arg(m->vi, verb, errcode, errbuf, errsz);
+            RT_SV_BAD("%s: bad scalar argument", verb);
+        }
+    if (m->fidx >= 0 && (!rt_sv_f64(a[m->fidx], &fval) || (m->vi == 2 && fval < 0.0)))
+        return rt_sv_bad_arg(m->vi, verb, errcode, errbuf, errsz);
+    if (m->dt_idx >= 0) {
+        uint64_t ar[2] = {0, 0};
+        (void)c8d2a_sv_attn_prep((const uint8_t *)a[m->dt_idx], strnlen(a[m->dt_idx], 5),
+                                 rt_l3_f64_bits(fval), (uint8_t *)ar, 16);
+        req.p[0] = (int64_t)ar[0];
+        uint32_t fb = (uint32_t)ar[1];
+        memcpy(&sl2, &fb, 4u);
+    }
+    if (m->si_idx >= 0 && !rt_parse_int(a[m->si_idx], &cap))
+        return rt_sv_bad_arg(m->vi, verb, errcode, errbuf, errsz);
     bool sem_dirty0 = g_rt_l3_sem_dirty;
-    if (!rt_sv_pack_idx(st, a, tidx, 7, g, ws)) RT_SV_BAD("SV_W4_GEMM: invalid tensor argument");
-    if (g[6].s && g[6].s == g_rt_l3_sem_slot && g[0].s != g[6].s && g[1].s != g[6].s && g[2].s != g[6].s &&
-        g[3].s != g[6].s && g[4].s != g[6].s && g[5].s != g[6].s) g_rt_l3_sem_dirty = sem_dirty0;
-    req.p[4] = (req.p[1] >= 8 && req.p[1] <= (1 << 24) && req.p[2] >= 128 && req.p[2] <= (1 << 20))
-                   ? (int64_t)rt_l3_default_splits(st, 16u, (uint32_t)req.p[1], (uint32_t)req.p[2]) : 1;
-    req.p[5] = (int64_t)rt_pa_query_sms(st);
-    req.p[6] = (st->cu.sv_gemv_off ? 1 : 0) | (st->cu.sv_tc_off ? 2 : 0) | (st->cu.sv_tc_all ? 4 : 0);
-    if (rt_sv_plan(&req, ws, 7, &pl, errcode, errbuf, errsz, "SV_W4_GEMM: invalid dims / slots / alignment / aliasing") < 0) return -1;
-    uint32_t M = (uint32_t)req.p[0], N = (uint32_t)req.p[1], K = (uint32_t)req.p[2];
-    uint32_t splits = (uint32_t)pl.v[0], of = (uint32_t)pl.v[3];
-    uint64_t ctas = pl.v[1];
-    size_t osz = of ? 4u : 2u;
-    if (pl.flags & 1u) {
-        if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-        void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &M, &N, &K, &of, &splits};
-        return rt_sv_launch(st, RT_SV_FN_W4_GEMV, (unsigned)pl.gx, 1u, 1u, (unsigned)pl.bx, params, errcode, errbuf, errsz);
+    for (int i = 0; i < (int)m->nt; ++i)
+        if (!rt_sv_parse_slot(st, a[m->tidx[i]], &g[i], &ws[i]))
+            return rt_sv_bad_arg(m->vi, verb, errcode, errbuf, errsz);
+    if (m->vi == 7) {
+        if (g[6].s && g[6].s == g_rt_l3_sem_slot && g[0].s != g[6].s && g[1].s != g[6].s && g[2].s != g[6].s &&
+            g[3].s != g[6].s && g[4].s != g[6].s && g[5].s != g[6].s)
+            g_rt_l3_sem_dirty = sem_dirty0;
+        req.p[4] = (req.p[1] >= 8 && req.p[1] <= (1 << 24) && req.p[2] >= 128 && req.p[2] <= (1 << 20))
+                       ? (int64_t)rt_l3_default_splits(st, 16u, (uint32_t)req.p[1], (uint32_t)req.p[2]) : 1;
+        req.p[5] = (int64_t)rt_pa_query_sms(st);
+        req.p[6] = (st->cu.sv_gemv_off ? 1 : 0) | (st->cu.sv_tc_off ? 2 : 0) | (st->cu.sv_tc_all ? 4 : 0);
     }
-    uint32_t mt = 0;
-    if (pl.flags & 2u) {
-        if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-        mt = (uint32_t)pl.v[2];
-        if (st->cu.sv_tc_ok &&
-            rt_sv_w4_tc(st, g[0].p, g[1].p, g[2].p, g[3].p, g[4].p, mt, N, K, of, splits, errcode, errbuf, errsz) < 0) return -1;
-        if (!st->cu.sv_tc_ok) mt = 0;
-        if (mt == M) return 1;
+    if (w4c_sv_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ws,
+                       (int64_t)(m->nt * sizeof(*ws)), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0)
+        RT_SV_BAD("%s", rt_sv_plan_error[m->vi]);
+    if (m->vi == 13) {
+        if (!st->cu.cuMemcpyDtoDAsync_v2 || st->cu.cuMemcpyDtoDAsync_v2(g[0].p, g[1].p, (size_t)pl.v[0], st->cu.stream) != CUDA_SUCCESS) {
+            RT_SV_ERR("ERR_CUDA", "SV_COPY failed");
+            return -1;
+        }
+        return 1;
     }
-    if (!rt_l3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    for (uint32_t m0 = mt; m0 < M; m0 += 64u) {
-        uint32_t mm = (M - m0) < 64u ? (M - m0) : 64u;
-        CUdeviceptr px = g[0].p + (CUdeviceptr)((uint64_t)m0 * K * 2u);
-        CUdeviceptr pr = g[3].s ? g[3].p + (CUdeviceptr)((uint64_t)m0 * N * 2u) : 0;
-        CUdeviceptr po = g[4].p + (CUdeviceptr)((uint64_t)m0 * N * osz);
-        CUdeviceptr pw = splits > 1u ? g[5].p : 0, pm = splits > 1u ? g[6].p : 0;
-        int fn = (mm <= 16u) ? RT_L3_FN_GEMM_M16 : (mm <= 32u ? RT_L3_FN_GEMM_M32 : RT_L3_FN_GEMM_M64);
-        if (splits > 1u && !rt_l3_sem_zero(st, pm, (size_t)ctas)) { RT_SV_ERR("ERR_CUDA", "SV_W4_GEMM: zeroing split-K counters failed"); return -1; }
-        void *params[] = {&px, &g[1].p, &g[2].p, &pr, &po, &pw, &pm, &mm, &N, &K, &of, &splits};
-        if (rt_l3_launch(st, fn, (unsigned)ctas, splits, 256u, params, errcode, errbuf, errsz) < 0) return -1;
+    if (m->vi == 7) {
+        uint32_t M = (uint32_t)req.p[0], N = (uint32_t)req.p[1], K = (uint32_t)req.p[2];
+        uint32_t splits = (uint32_t)pl.v[0], of = (uint32_t)pl.v[3];
+        uint64_t ctas = pl.v[1];
+        if (pl.flags & 1u) {
+            if (!rt_sv_ensure_module(st, errcode, errbuf, errsz))
+                return -1;
+            void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &M, &N, &K, &of, &splits};
+            return rt_sv_launch(st, RT_SV_FN_W4_GEMV, (unsigned)pl.gx, 1u, 1u, (unsigned)pl.bx, params, errcode, errbuf, errsz);
+        }
+        uint32_t mt = 0;
+        if (pl.flags & 2u) {
+            if (!rt_sv_ensure_module(st, errcode, errbuf, errsz))
+                return -1;
+            mt = (uint32_t)pl.v[2];
+            if (st->cu.sv_tc_ok &&
+                rt_sv_w4_tc(st, g[0].p, g[1].p, g[2].p, g[3].p, g[4].p, mt, N, K, of, splits, errcode, errbuf, errsz) < 0)
+                return -1;
+            if (!st->cu.sv_tc_ok)
+                mt = 0;
+            if (mt == M)
+                return 1;
+        }
+        if (!rt_l3_ensure_module(st, errcode, errbuf, errsz))
+            return -1;
+        for (uint32_t m0 = mt; m0 < M;) {
+            uint64_t stp[6] = {0};
+            if (c8d2a_sv_w4_gemm_step(m0, M, N, K, of, g[3].s != NULL, g[0].p, g[3].p, g[4].p,
+                                      (uint8_t *)stp, sizeof(stp)) < 0)
+                RT_SV_BAD("SV_W4_GEMM: slice out of bounds");
+            uint32_t mm = (uint32_t)stp[0];
+            CUdeviceptr px = (CUdeviceptr)stp[1], pr = (CUdeviceptr)stp[2], po = (CUdeviceptr)stp[3];
+            CUdeviceptr pw = splits > 1u ? g[5].p : 0, pm = splits > 1u ? g[6].p : 0;
+            if (splits > 1u && !rt_l3_sem_zero(st, pm, (size_t)ctas)) {
+                RT_SV_ERR("ERR_CUDA", "SV_W4_GEMM: zeroing split-K counters failed");
+                return -1;
+            }
+            void *params[] = {&px, &g[1].p, &g[2].p, &pr, &po, &pw, &pm, &mm, &N, &K, &of, &splits};
+            if (rt_l3_launch(st, (int)stp[4], (unsigned)ctas, splits, 256u, params, errcode, errbuf, errsz) < 0)
+                return -1;
+            m0 = (uint32_t)stp[5];
+        }
+        return 1;
     }
-    return 1;
-}
-
-static int rt_sv_lora_fin(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[3] = {0, 1, 2};
-    W4cReq req = {.op = 7};
-    W4cSvSlot ws[3];
-    RtSvArg g[3];
-    W4cPlan pl;
-    if (!rt_sv_u64_i64(a[3], &req.p[0]) || !rt_sv_pack_idx(st, a, tidx, 3, g, ws)) RT_SV_BAD("SV_LORA_FIN: bad argument");
-    if (rt_sv_plan(&req, ws, 3, &pl, errcode, errbuf, errsz, "SV_LORA_FIN: invalid size / slots / alignment / aliasing") < 0) return -1;
     if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint64_t n = (uint64_t)req.p[0];
-    void *params[] = {&g[0].p, &g[1].p, &g[2].p, &n};
-    return rt_sv_launch(st, RT_SV_FN_LORA_FIN, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_lora_plan(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[2] = {0, 3};
-    W4cReq req = {.op = 8};
-    W4cSvSlot ws[2];
-    RtSvArg g[2];
-    W4cPlan pl;
-    if (!rt_sv_u64_i64(a[1], &req.p[0]) || !rt_sv_u64_i64(a[2], &req.p[1]) || !rt_sv_u64_i64(a[4], &req.p[2]) ||
-        !rt_sv_pack_idx(st, a, tidx, 2, g, ws)) RT_SV_BAD("SV_LORA_PLAN: bad argument");
-    if (rt_sv_plan(&req, ws, 2, &pl, errcode, errbuf, errsz, "SV_LORA_PLAN: invalid dims / slots / aliasing") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t T = (uint32_t)req.p[0], A = (uint32_t)req.p[1], maxch = (uint32_t)req.p[2];
-    void *params[] = {&g[0].p, &T, &A, &g[1].p, &maxch};
-    return rt_sv_launch_smem(st, RT_SV_FN_LORA_PLAN, 1u, 1u, 1u, 256u, (unsigned)pl.smem, params, errcode, errbuf, errsz);
-}
-
-static int rt_sv_lora_sgmv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    W4cReq req = {.op = 9};
-    W4cSvSlot ws[10];
-    RtSvArg g[10];
-    W4cPlan pl;
-    for (int i = 0; i < 8; ++i) if (!rt_sv_u64_i64(a[10 + i], &req.p[i])) RT_SV_BAD("SV_LORA_SGMV: bad scalar argument");
-    if (!rt_sv_pack_idx(st, a, tidx, 10, g, ws)) RT_SV_BAD("SV_LORA_SGMV: invalid tensor argument");
-    if (rt_sv_plan(&req, ws, 10, &pl, errcode, errbuf, errsz, "SV_LORA_SGMV: invalid dims / pools / alignment / aliasing") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t T = (uint32_t)req.p[0], N = (uint32_t)req.p[1], K = (uint32_t)req.p[2], R = (uint32_t)req.p[3];
-    uint32_t nseg = (uint32_t)req.p[4], n1 = (uint32_t)req.p[5], n2 = (uint32_t)req.p[6], maxch = (uint32_t)req.p[7];
-    uint32_t bf16b = (uint32_t)pl.flags, NS = (uint32_t)pl.v[0], KC = (uint32_t)pl.v[1], NT = (uint32_t)pl.v[2], A = (uint32_t)pl.v[3];
-    void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p, &g[7].p, &g[8].p, &g[9].p,
-                      &T, &N, &K, &R, &nseg, &n1, &n2, &maxch, &bf16b, &NS, &NT, &A, &KC};
-    if (rt_sv_launch(st, RT_SV_FN_LORA_SHRINK, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz) < 0) return -1;
-    return rt_sv_launch(st, RT_SV_FN_LORA_EXPAND, (unsigned)pl.gy, 1u, 1u, 256u, params, errcode, errbuf, errsz);
+    uint32_t u[11];
+    for (int i = 0; i < 11; ++i)
+        u[i] = (uint32_t)req.p[i];
+    uint32_t v0 = (uint32_t)pl.v[0], v1 = (uint32_t)pl.v[1], v2 = (uint32_t)pl.v[2], v3 = (uint32_t)pl.v[3];
+    switch (m->vi) {
+        case 1: {
+            void *params[] = {&u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p,
+                              &g[5].p, &g[6].p, &g[7].p, &g[8].p, &g[9].p, &g[10].p, &v0, &u[6], &u[7], &g[11].p,
+                              &g[12].p, &u[8], &u[9], &g[13].p, &g[14].p, &g[15].p, &g[16].p, &g[17].p, &g[18].p,
+                              &g[19].p, &u[10], &g[20].p, &v1};
+            return rt_sv_launch(st, RT_SV_FN_PREP, 1u, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
+        }
+        case 2: {
+            float fe = (float)fval;
+            void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &u[1], &fe};
+            return rt_sv_launch(st, RT_SV_FN_RMSNORM, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
+        }
+        case 3: {
+            void *params[] = {&g[0].p, &u[1], &u[2], &u[3], &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p, &g[7].p, &g[8].p, &v0};
+            return rt_sv_launch(st, RT_SV_FN_ROPE_KV, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
+        }
+        case 4: {
+            void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &u[1], &g[6].p, &g[7].p, &u[2],
+                              &u[3], &sl2, &u[5], &u[6], &v0, &g[8].p, &g[9].p, &g[10].p};
+            return rt_sv_launch(st, (int)pl.fn, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, (unsigned)pl.bx, params, errcode, errbuf, errsz);
+        }
+        case 5: {
+            uint64_t pstride = (uint64_t)req.p[3], poff = (uint64_t)req.p[4];
+            void *params[] = {&g[0].p, &u[1], &g[1].p, &v0, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &u[2], &g[6].p,
+                              &pstride, &poff, &g[7].p, &u[5], &u[6]};
+            return rt_sv_launch(st, RT_SV_FN_SAMPLE, (unsigned)pl.gx, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
+        }
+        case 6: {
+            void *params[] = {&u[0], &u[2], &u[3], &g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p,
+                              &g[7].p, &g[8].p, &cap, &g[9].p, &g[10].p, &g[11].p};
+            return rt_sv_launch(st, RT_SV_FN_ACCEPT, (unsigned)pl.gx, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
+        }
+        case 16: {
+            void *params[] = {&g[0].p, &u[1], &g[1].p, &g[2].p, &g[3].p, &g[4].p, &u[2], &u[3]};
+            return rt_sv_launch(st, RT_SV_FN_ARGMAX, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
+        }
+        case 17: {
+            uint64_t n = (uint64_t)req.p[0];
+            void *params[] = {&g[0].p, &g[1].p, &g[2].p, &n};
+            return rt_sv_launch(st, RT_SV_FN_LORA_FIN, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
+        }
+        case 18: {
+            void *params[] = {&g[0].p, &u[0], &u[1], &g[1].p, &u[2]};
+            return rt_sv_launch_smem(st, RT_SV_FN_LORA_PLAN, 1u, 1u, 1u, 256u, (unsigned)pl.smem, params, errcode, errbuf, errsz);
+        }
+        default: {
+            uint32_t bf16b = (uint32_t)pl.flags;
+            void *params[] = {&g[0].p, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &g[5].p, &g[6].p, &g[7].p, &g[8].p, &g[9].p,
+                              &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &u[7], &bf16b, &v0, &v2, &v3, &v1};
+            if (rt_sv_launch(st, RT_SV_FN_LORA_SHRINK, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz) < 0)
+                return -1;
+            return rt_sv_launch(st, RT_SV_FN_LORA_EXPAND, (unsigned)pl.gy, 1u, 1u, 256u, params, errcode, errbuf, errsz);
+        }
+    }
 }
 
 static int rt_sv_rope_table(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    uint32_t P, half;
-    double theta, factor, lowf, highf, orig;
-    if (!rt_sv_u32(a[2], 1, 1u << 24, &P) || !rt_sv_u32(a[3], 1, 4096, &half) || !rt_sv_f64(a[4], &theta) ||
-        !(theta > 1.0) || !rt_sv_f64(a[5], &factor) || !rt_sv_f64(a[6], &lowf) || !rt_sv_f64(a[7], &highf) ||
-        !rt_sv_f64(a[8], &orig) || (factor > 1.0 && !(highf > lowf && lowf > 0.0 && orig > 0.0)))
+    uint64_t P = 0, half = 0, n = 0;
+    double theta = 0, factor = 0, lowf = 0, highf = 0, orig = 0;
+    if (!rt_parse_u64(a[2], &P) || !rt_parse_u64(a[3], &half) || !rt_sv_f64(a[4], &theta) ||
+        !rt_sv_f64(a[5], &factor) || !rt_sv_f64(a[6], &lowf) || !rt_sv_f64(a[7], &highf) || !rt_sv_f64(a[8], &orig) ||
+        c8d2a_sv_rope_validate((int64_t)P, (int64_t)half, rt_l3_f64_bits(theta), rt_l3_f64_bits(factor),
+                               rt_l3_f64_bits(lowf), rt_l3_f64_bits(highf), rt_l3_f64_bits(orig), (uint8_t *)&n, 8) < 0)
         RT_SV_BAD("SV_ROPE_TABLE expects cos sin P half theta>1 factor low_ff high_ff orig_ctx");
     RtSvArg c, s;
-    uint64_t n = (uint64_t)P * half;
     if (!rt_sv_arg(st, a[0], false, DT_F32, n, &c) || !rt_sv_arg(st, a[1], false, DT_F32, n, &s) || c.s == s.s)
         RT_SV_BAD("SV_ROPE_TABLE: distinct cos sin f32[P*half]");
     if (st->cu.is_capturing) { RT_SV_ERR("ERR_CAPTURE", "SV_ROPE_TABLE uploads synchronously; build tables before capture"); return -1; }
-    float *hc = (float *)malloc(n * sizeof(float)), *hs = (float *)malloc(n * sizeof(float));
-    double *inv = (double *)malloc((size_t)half * sizeof(double));
-    if (!hc || !hs || !inv) { free(hc); free(hs); free(inv); RT_SV_ERR("ERR_OOM", "SV_ROPE_TABLE host buffers"); return -1; }
-    const double pi2 = 6.283185307179586476925286766559;
-    for (uint32_t j = 0; j < half; ++j) {
-        double f = pow(theta, -(double)(2u * j) / (double)(2u * half));
-        if (factor > 1.0) {
-            double wl = pi2 / f, low_wl = orig / lowf, high_wl = orig / highf;
-            if (wl > low_wl) f /= factor;
-            else if (wl >= high_wl) { double sm = (orig / wl - lowf) / (highf - lowf); f = (1.0 - sm) * f / factor + sm * f; }
-        }
-        inv[j] = f;
+    float *hc = NULL, *hs = NULL;
+    if (!rt_l3_build_rope_host((size_t)P, (size_t)half, theta, true, factor, lowf, highf, orig, 1, &hc, &hs)) {
+        RT_SV_ERR("ERR_OOM", "SV_ROPE_TABLE host buffers");
+        return -1;
     }
-    for (uint32_t p = 0; p < P; ++p)
-        for (uint32_t j = 0; j < half; ++j) {
-            double ang = (double)p * inv[j];
-            hc[(size_t)p * half + j] = (float)cos(ang);
-            hs[(size_t)p * half + j] = (float)sin(ang);
-        }
-    bool cp1 = st->cu.cuMemcpyHtoDAsync_v2 && st->cu.cuMemcpyHtoDAsync_v2(c.p, hc, n * 4u, st->cu.stream) == CUDA_SUCCESS;
-    bool cp2 = cp1 && st->cu.cuMemcpyHtoDAsync_v2(s.p, hs, n * 4u, st->cu.stream) == CUDA_SUCCESS;
+    bool cp1 = st->cu.cuMemcpyHtoDAsync_v2 && st->cu.cuMemcpyHtoDAsync_v2(c.p, hc, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS;
+    bool cp2 = cp1 && st->cu.cuMemcpyHtoDAsync_v2(s.p, hs, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS;
     CUresult sr = cp1 ? rt_cuda_sync(st) : CUDA_SUCCESS;
-    free(hc); free(hs); free(inv);
+    free(hc);
+    free(hs);
     if (!cp2 || sr != CUDA_SUCCESS) { st->poisoned = true; RT_SV_ERR("ERR_SESSION_POISONED", "SV_ROPE_TABLE upload failed"); return -1; }
     return 1;
 }
 
 static int rt_sv_set(RtState *st, char **a, bool is_f32, char *errcode, char *errbuf, size_t errsz) {
     const char *csv = a[1];
-    uint64_t n = 1;
-    for (const char *p = csv; *p; ++p) n += (*p == ',');
-    if (!*csv) RT_SV_BAD("SV_SET: empty value list");
+    if (!*csv)
+        RT_SV_BAD("SV_SET: empty value list");
+    size_t clen = strlen(csv);
+    int64_t cnt = c8d2a_sv_count_csv((const uint8_t *)csv, (int64_t)clen);
+    if (cnt < 1 || (uint64_t)cnt > SIZE_MAX / 4 || cnt > INT64_MAX / 4)
+        RT_SV_BAD("SV_SET: invalid value count");
+    uint64_t n = (uint64_t)cnt;
     RtSvArg d;
-    if (!rt_sv_arg(st, a[0], false, -1, n, &d) || rt_dtype_size(d.s->dtype) != 4u ||
-        (is_f32 ? d.s->dtype != DT_F32 : (d.s->dtype != DT_I32 && d.s->dtype != DT_U32)))
+    if (!rt_sv_arg(st, a[0], false, is_f32 ? DT_F32 : DT_I32, n, &d) || rt_dtype_size(d.s->dtype) != 4u)
         RT_SV_BAD("SV_SET: destination must be a %s slot with room for %" PRIu64 " values", is_f32 ? "f32" : "i32|u32", n);
     if (st->cu.is_capturing) { RT_SV_ERR("ERR_CAPTURE", "SV_SET uploads synchronously; not allowed during capture"); return -1; }
-    uint32_t *buf = (uint32_t *)malloc(n * 4u);
+    uint32_t *buf = (uint32_t *)malloc((size_t)n * 4u);
     if (!buf) { RT_SV_ERR("ERR_OOM", "SV_SET host buffer"); return -1; }
-    const char *p = csv;
-    for (uint64_t i = 0; i < n; ++i) {
-        char *end = NULL;
-        errno = 0;
-        if (is_f32) { float f = strtof(p, &end); memcpy(&buf[i], &f, 4); }
-        else { long long v = strtoll(p, &end, 10); if (errno || v < INT32_MIN || v > (long long)UINT32_MAX) end = NULL; buf[i] = (uint32_t)v; }
-        if (!end || end == p || (*end != ',' && *end != '\0') || (*end == '\0' && i + 1 != n)) { free(buf); RT_SV_BAD("SV_SET: malformed value %" PRIu64, i); }
-        p = end + (*end == ',' ? 1 : 0);
+    if (!is_f32) {
+        int64_t prc = c8d2a_sv_parse_csv_i32((const uint8_t *)csv, (int64_t)clen, cnt, (uint8_t *)buf, (int64_t)(n * 4u));
+        if (prc < 0) {
+            free(buf);
+            RT_SV_BAD("SV_SET: malformed value %" PRIu64, (uint64_t)(-prc - 1));
+        }
+    } else {
+        const char *p = csv;
+        for (uint64_t i = 0; i < n; ++i) {
+            char *end = NULL;
+            float f = strtof(p, &end);
+            memcpy(&buf[i], &f, 4);
+            if (!end || end == p || (*end != ',' && *end != '\0') || (*end == '\0' && i + 1 != n)) {
+                free(buf);
+                RT_SV_BAD("SV_SET: malformed value %" PRIu64, i);
+            }
+            p = end + (*end == ',' ? 1 : 0);
+        }
     }
-    bool ok = st->cu.cuMemcpyHtoDAsync_v2 && st->cu.cuMemcpyHtoDAsync_v2(d.p, buf, n * 4u, st->cu.stream) == CUDA_SUCCESS &&
+    bool ok = st->cu.cuMemcpyHtoDAsync_v2 && st->cu.cuMemcpyHtoDAsync_v2(d.p, buf, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS &&
               rt_cuda_sync(st) == CUDA_SUCCESS;
     free(buf);
     if (!ok) { st->poisoned = true; RT_SV_ERR("ERR_SESSION_POISONED", "SV_SET upload failed"); return -1; }
@@ -474,57 +466,22 @@ static int rt_sv_get(RtState *st, char **a, char *payload, size_t psz, char *err
     bool ok = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(buf, s.p, (size_t)n * 4u, st->cu.stream) == CUDA_SUCCESS &&
               rt_cuda_sync(st) == CUDA_SUCCESS;
     if (!ok) { st->poisoned = true; RT_SV_ERR("ERR_SESSION_POISONED", "SV_GET_I32 download failed"); return -1; }
-    size_t used = 0;
-    payload[0] = '\0';
-    for (uint32_t i = 0; i < n; ++i) {
-        int w = snprintf(payload + used, psz - used, i ? ",%d" : "%d", buf[i]);
-        if (w < 0 || (size_t)w >= psz - used) RT_SV_BAD("SV_GET_I32: reply too large");
-        used += (size_t)w;
-    }
-    return 1;
-}
-
-static int rt_sv_copy(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int tidx[2] = {0, 1};
-    W4cReq req = {.op = 11};
-    W4cSvSlot ws[2];
-    RtSvArg g[2];
-    W4cPlan pl;
-    if (!rt_sv_u64_i64(a[2], &req.p[0]) || !rt_sv_pack_idx(st, a, tidx, 2, g, ws)) RT_SV_BAD("SV_COPY: invalid argument");
-    if (rt_sv_plan(&req, ws, 2, &pl, errcode, errbuf, errsz, "SV_COPY: invalid slots / element size / overlap") < 0) return -1;
-    if (!st->cu.cuMemcpyDtoDAsync_v2 || st->cu.cuMemcpyDtoDAsync_v2(g[0].p, g[1].p, (size_t)pl.v[0], st->cu.stream) != CUDA_SUCCESS) {
-        RT_SV_ERR("ERR_CUDA", "SV_COPY failed");
-        return -1;
-    }
+    if (c8d2a_sv_fmt_csv_i32((const uint8_t *)buf, n * 4, n, (uint8_t *)payload, (int64_t)psz) < 0)
+        RT_SV_BAD("SV_GET_I32: reply too large");
     return 1;
 }
 
 static int rt_sv_zero(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    uint32_t n;
+    uint64_t n = 0, nb = 0;
     RtSvArg d;
-    if (!rt_sv_u32(a[1], 1, 0x7fffffffu, &n) || !rt_sv_arg(st, a[0], false, -1, n, &d) || rt_dtype_size(d.s->dtype) == 0)
+    if (!rt_parse_u64(a[1], &n) || !rt_sv_arg(st, a[0], false, -1, 0, &d) ||
+        c8d2a_sv_zero_plan((int64_t)n, d.avail, (int64_t)rt_dtype_size(d.s->dtype), (uint8_t *)&nb, 8) < 0)
         RT_SV_BAD("SV_ZERO: slot with n >= 1 elements after offset required");
-    if (!st->cu.cuMemsetD8Async || st->cu.cuMemsetD8Async(d.p, 0, (size_t)n * rt_dtype_size(d.s->dtype), st->cu.stream) != CUDA_SUCCESS) {
+    if (!st->cu.cuMemsetD8Async || st->cu.cuMemsetD8Async(d.p, 0, (size_t)nb, st->cu.stream) != CUDA_SUCCESS) {
         RT_SV_ERR("ERR_CUDA", "SV_ZERO failed");
         return -1;
     }
     return 1;
-}
-
-static int rt_sv_argmax(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int sidx[5] = {1, 2, 7, 8, 9};
-    static const int tidx[5] = {0, 3, 4, 5, 6};
-    W4cReq req = {.op = 10};
-    W4cSvSlot ws[5];
-    RtSvArg g[5];
-    W4cPlan pl;
-    for (int i = 0; i < 5; ++i) if (!rt_sv_u64_i64(a[sidx[i]], &req.p[i])) RT_SV_BAD("SV_ARGMAX: bad scalar argument");
-    if (!rt_sv_pack_idx(st, a, tidx, 5, g, ws)) RT_SV_BAD("SV_ARGMAX: invalid tensor argument");
-    if (rt_sv_plan(&req, ws, 5, &pl, errcode, errbuf, errsz, "SV_ARGMAX: invalid dims / slots / aliasing") < 0) return -1;
-    if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t V = (uint32_t)req.p[1], ostride = (uint32_t)req.p[2], ooff = (uint32_t)req.p[3];
-    void *params[] = {&g[0].p, &V, &g[1].p, &g[2].p, &g[3].p, &g[4].p, &ostride, &ooff};
-    return rt_sv_launch(st, RT_SV_FN_ARGMAX, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 #endif
@@ -538,54 +495,48 @@ static int rt_cuda_serve_try_dispatch(RtState *st, const char *verb, char **toks
     RT_SV_ERR("ERR_NO_CUDA", "serve_ext requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mla_serve_leaves.o");
     return -1;
 #else
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"SV_PREPARE", 0}, {"SV_PREP", 32}, {"SV_RMSNORM", 7}, {"SV_ROPE_KV", 13}, {"SV_ATTN", 20},
-        {"SV_SAMPLE", 15}, {"SV_SPEC_ACCEPT", 17}, {"SV_W4_GEMM", 11}, {"SV_W4_PLAN", 2}, {"SV_ROPE_TABLE", 9},
-        {"SV_SET_I32", 2}, {"SV_SET_F32", 2}, {"SV_GET_I32", 2}, {"SV_COPY", 3}, {"SV_ZERO", 2}, {"SV_W4_MODE", 1},
-        {"SV_ARGMAX", 10}, {"SV_LORA_FIN", 4}, {"SV_LORA_PLAN", 5}, {"SV_LORA_SGMV", 18},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) { RT_SV_ERR("ERR_PARSE", "unknown SV verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_SV_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs); return -1; }
+    C8d2aSvMeta meta = {0};
+    int64_t vi = c8d2a_sv_verb_info((const uint8_t *)verb, strnlen(verb, 15), (int64_t)ntoks,
+                                    (uint8_t *)&meta, (int64_t)sizeof(meta));
+    if (vi == -1) {
+        RT_SV_ERR("ERR_PARSE", "unknown SV verb");
+        return -1;
+    }
+    if (vi == -2) {
+        RT_SV_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)meta.nargs);
+        return -1;
+    }
     if (!rt_l3_supported(st)) { RT_SV_ERR("ERR_UNSUPPORTED", "SV kernels require a real NVIDIA CUDA device with sm_80 or newer"); return -1; }
     char **a = toks + 3;
+    if (meta.w4c_op >= 0)
+        return rt_sv_dispatch_planned(st, &meta, verb, a, errcode, errbuf, errsz);
     switch (vi) {
         case 0: return rt_sv_ensure_module(st, errcode, errbuf, errsz) && rt_l3_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        case 1: return rt_sv_prep(st, a, errcode, errbuf, errsz);
-        case 2: return rt_sv_rmsnorm(st, a, errcode, errbuf, errsz);
-        case 3: return rt_sv_rope_kv(st, a, errcode, errbuf, errsz);
-        case 4: return rt_sv_attn(st, a, errcode, errbuf, errsz);
-        case 5: return rt_sv_sample(st, a, errcode, errbuf, errsz);
-        case 6: return rt_sv_accept(st, a, errcode, errbuf, errsz);
-        case 7: return rt_sv_w4_gemm(st, a, errcode, errbuf, errsz);
         case 8: {
-            uint32_t N, K;
-            if (!rt_sv_u32(a[0], 8, 1u << 24, &N) || N % 8u || !rt_sv_u32(a[1], 128, 1u << 20, &K) || K % 128u)
+            uint64_t N = 0, K = 0, ws = 0;
+            if (!rt_parse_u64(a[0], &N) || !rt_parse_u64(a[1], &K) ||
+                c8d2a_sv_w4_plan((int64_t)N, (int64_t)K, 0, (uint8_t *)&ws, 8) < 0)
                 RT_SV_BAD("SV_W4_PLAN expects N K (N %% 8 == 0, K %% 128 == 0)");
-            uint32_t sp = rt_sv_w4_splits(st, N, K);
-            snprintf(payload, psz, "%u %" PRIu64, sp, sp > 1u ? (uint64_t)sp * (uint64_t)N : 0u);
+            uint32_t sp = rt_sv_w4_splits(st, (uint32_t)N, (uint32_t)K);
+            (void)c8d2a_sv_w4_plan((int64_t)N, (int64_t)K, (int64_t)sp, (uint8_t *)&ws, 8);
+            snprintf(payload, psz, "%u %" PRIu64, sp, ws);
             return 1;
         }
         case 9: return rt_sv_rope_table(st, a, errcode, errbuf, errsz);
         case 10: return rt_sv_set(st, a, false, errcode, errbuf, errsz);
         case 11: return rt_sv_set(st, a, true, errcode, errbuf, errsz);
         case 12: return rt_sv_get(st, a, payload, psz, errcode, errbuf, errsz);
-        case 13: return rt_sv_copy(st, a, errcode, errbuf, errsz);
         case 14: return rt_sv_zero(st, a, errcode, errbuf, errsz);
-        case 16: return rt_sv_argmax(st, a, errcode, errbuf, errsz);
-        case 17: return rt_sv_lora_fin(st, a, errcode, errbuf, errsz);
-        case 18: return rt_sv_lora_plan(st, a, errcode, errbuf, errsz);
-        case 19: return rt_sv_lora_sgmv(st, a, errcode, errbuf, errsz);
-        default:
-            if (strcmp(a[0], "gemv") == 0) st->cu.sv_gemv_off = false;
-            else if (strcmp(a[0], "l3") == 0) st->cu.sv_gemv_off = true;
-            else if (strcmp(a[0], "tc") == 0) st->cu.sv_tc_off = false, st->cu.sv_tc_all = false;
-            else if (strcmp(a[0], "tcall") == 0) st->cu.sv_tc_all = true;
-            else if (strcmp(a[0], "slice") == 0) st->cu.sv_tc_off = true, st->cu.sv_tc_all = false;
-            else RT_SV_BAD("SV_W4_MODE expects gemv|l3|tc|tcall|slice");
+        default: {
+            int64_t cur = (st->cu.sv_gemv_off ? 1 : 0) | (st->cu.sv_tc_off ? 2 : 0) | (st->cu.sv_tc_all ? 4 : 0);
+            uint64_t nf = 0;
+            if (c8d2a_sv_w4_mode((const uint8_t *)a[0], strnlen(a[0], 6), cur, (uint8_t *)&nf, 8) < 0)
+                RT_SV_BAD("SV_W4_MODE expects gemv|l3|tc|tcall|slice");
+            st->cu.sv_gemv_off = (nf & 1u) != 0;
+            st->cu.sv_tc_off = (nf & 2u) != 0;
+            st->cu.sv_tc_all = (nf & 4u) != 0;
             return 1;
+        }
     }
 #endif
 }

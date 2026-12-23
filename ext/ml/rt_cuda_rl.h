@@ -35,6 +35,9 @@
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4D_LEAVES)
 #error "rt_cuda_rl.h requires -DALIEN_ML_HAVE_W4D_LEAVES + W4D leaf .o on PTX builds"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D2A_LEAVES
+#error "rt_cuda_rl.h requires -DALIEN_ML_HAVE_C8D2A_LEAVES + rt_c8d2a_llama_rl_leaves.o"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_rl_ptx.h"
@@ -99,10 +102,25 @@ _Static_assert(sizeof(W4dRlPlan) == 40 && offsetof(W4dRlPlan, gx) == 0 && offset
 _Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_U32 == 3 && DT_BF16 == 8, "RL RtDtype pin");
 
 #ifdef ALIEN_ML_HAVE_W4D_LEAVES
+typedef struct {
+    /* Per-op schema (ops 0..13): nargs, ns, nints, nfloats, fn_id, has_bf16_arg, mode_first, ign_idx (-1 if none). */
+    uint8_t nargs, ns, ni, nf, fn, has_bf16, mode_first;
+    int8_t ign;
+    uint64_t rsv;
+} C8d2aRlMeta;
+
+_Static_assert(sizeof(C8d2aRlMeta) == 16 && offsetof(C8d2aRlMeta, ign) == 7, "C8d2aRlMeta layout");
+
 extern int64_t w4d_rl_parse_tok(const uint8_t *tok, int64_t tlen, uint8_t *out, int64_t olen);
 extern int64_t w4d_rl_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
                               int64_t olen);
-extern int64_t w4d_rl_w4_chunk(int64_t rem);
+extern int64_t c8d2a_sm_ge80(int64_t is_cuda, int64_t loaded, int64_t is_mock, const uint8_t *sm, int64_t slen);
+extern int64_t c8d2a_rl_verb_info(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d2a_rl_bind_slot(int64_t is_cuda, uint64_t dev_ptr, int64_t numel, int64_t esz, int64_t off,
+                                  uint8_t *out, int64_t olen);
+extern int64_t c8d2a_rl_w4_step(int64_t m0, int64_t m_dim, int64_t n_dim, int64_t k_dim, int64_t r_dim,
+                                uint64_t alpha_bits, int64_t has_h, int64_t has_b, uint64_t px0, uint64_t ph0,
+                                uint64_t py0, uint8_t *out, int64_t olen);
 #endif
 
 static const char *const RT_RL_FN_NAMES[RL_FN_COUNT] = {
@@ -185,8 +203,8 @@ static RtRlCtx *rt_rl_ensure(RtState *st, char *code, char *err, size_t sz) {
 
 static inline bool rt_rl_parse_arg(RtState *st, const char *tok, RtRlArg *out, char *code, char *err, size_t sz) {
     memset(out, 0, sizeof(*out));
-    uint64_t pair[2] = {0, 0};
-    int64_t prc = w4d_rl_parse_tok((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)pair, 16);
+    uint64_t pair[2] = {0, 0}, bnd[2] = {0, 0};
+    int64_t prc = w4d_rl_parse_tok((const uint8_t *)tok, strnlen(tok, 129), (uint8_t *)pair, 16);
     if (prc < 0) {
         rt_rl_err(code, err, sz, "ERR_PARSE", "RL bad handle+offset token");
         return false;
@@ -194,20 +212,22 @@ static inline bool rt_rl_parse_arg(RtState *st, const char *tok, RtRlArg *out, c
     if (prc == 0)
         return true;
     RtSlot *s = rt_lookup_handle(st, pair[0]);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0) {
+    int64_t brc = s ? c8d2a_rl_bind_slot(s->is_cuda ? 1 : 0, (uint64_t)s->dev_ptr, s->numel,
+                                         (int64_t)rt_dtype_size(s->dtype), (int64_t)pair[1], (uint8_t *)bnd, 16)
+                    : -1;
+    if (brc == -1) {
         rt_rl_err(code, err, sz, "ERR_STALE_HANDLE", "RL invalid handle");
         return false;
     }
-    int64_t off = (int64_t)pair[1];
-    if (off > s->numel) {
+    if (brc < 0) {
         rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL offset out of bounds");
         return false;
     }
     out->slot = s;
-    out->off = off;
-    out->rem = s->numel - off;
+    out->off = (int64_t)pair[1];
+    out->rem = (int64_t)bnd[0];
     out->dt = s->dtype;
-    out->ptr = s->dev_ptr + (CUdeviceptr)((uint64_t)off * (uint64_t)rt_dtype_size(s->dtype));
+    out->ptr = (CUdeviceptr)bnd[1];
     out->present = true;
     return true;
 }
@@ -235,30 +255,9 @@ static inline bool rt_rl_f32(const char *s, float *out, uint64_t *bits) {
     return true;
 }
 
-static int rt_rl_dispatch_op(RtState *st, RtRlCtx *cx, int op, char **a, int na, char *code, char *err, size_t sz) {
-    /* Per-op schema (ops 0..13): nargs, ns, nints, nfloats, ign_idx (-1 if none), fn_id, has_bf16_arg, mode_first */
-    static const struct {
-        uint8_t nargs, ns, ni, nf, fn, has_bf16, mode_first;
-        int8_t ign;
-    } cfg[] = {
-        {6, 3, 3, 0, RL_FN_LOGPROB, 1, 0, 2},    /* 0: LOGPROB_FWD */
-        {7, 4, 3, 0, RL_FN_WXENT, 1, 0, 2},      /* 1: WEIGHTED_XENT_BWD */
-        {14, 8, 3, 3, RL_FN_GRPO, 1, 0, 2},      /* 2: GRPO_FWD_BWD */
-        {12, 6, 5, 1, RL_FN_W4_M1, 0, 0, -1},    /* 3: W4_DECODE_GEMM */
-        {8, 2, 6, 0, RL_FN_KV_BCAST, 0, 0, -1},  /* 4: KV_BROADCAST */
-        {7, 4, 3, 0, RL_FN_PACK_QKV, 0, 0, -1},  /* 5: PACK_QKV */
-        {8, 4, 4, 0, RL_FN_TP_LP_PART, 1, 0, 3}, /* 6: TP_LOGPROB_PART */
-        {10, 7, 3, 0, RL_FN_TP_LP_FIN, 0, 1, 2}, /* 7: TP_LOGPROB_FINISH */
-        {12, 7, 2, 3, RL_FN_TP_GRPO_W, 0, 0, 1}, /* 8: TP_GRPO_WEIGHTS */
-        {9, 5, 4, 0, RL_FN_TP_SM_BWD, 1, 0, 3},  /* 9: TP_SOFTMAX_BWD */
-        {9, 5, 3, 1, RL_FN_TP_DPO_W, 0, 0, 2},   /* 10: TP_DPO_WEIGHTS */
-        {8, 4, 4, 0, RL_FN_REC_TOKS, 0, 0, -1},  /* 11: RECORD_TOKS */
-        {6, 3, 3, 0, RL_FN_LORA_A, 0, 0, -1},    /* 12: LORA_A_BF16 */
-        {7, 3, 3, 1, RL_FN_LORA_B, 0, 0, -1},    /* 13: LORA_B_ADD_BF16 */
-    };
-    if (na != cfg[op].nargs)
-        return rt_rl_err(code, err, sz, "ERR_PARSE", "RL wrong argument count");
-    const int ns = cfg[op].ns, ni = cfg[op].ni, nf = cfg[op].nf, mf = cfg[op].mode_first;
+static int rt_rl_dispatch_op(RtState *st, RtRlCtx *cx, int op, const C8d2aRlMeta *m, char **a, char *code, char *err,
+                             size_t sz) {
+    const int ns = m->ns, ni = m->ni, nf = m->nf, mf = m->mode_first;
     RtRlArg args[8];
     W4dRlSlot sm[8];
     W4dRlReq req;
@@ -289,7 +288,7 @@ static int rt_rl_dispatch_op(RtState *st, RtRlCtx *cx, int op, char **a, int na,
     }
     for (int i = mf; i < ni; ++i) {
         int aidx = ns + i;
-        if (i == cfg[op].ign) {
+        if (i == m->ign) {
             int64_t ig = 0;
             if (!rt_parse_i64(a[aidx], &ig))
                 return rt_rl_err(code, err, sz, "ERR_PARSE", "RL bad ignore_index");
@@ -314,20 +313,18 @@ static int rt_rl_dispatch_op(RtState *st, RtRlCtx *cx, int op, char **a, int na,
         int M = iv[0], N = iv[1], K = iv[2], gshift = (int)pl.aux0, R = iv[4];
         float alpha = fv[0];
         for (int m0 = 0; m0 < M;) {
-            int64_t cw = w4d_rl_w4_chunk((int64_t)(M - m0));
-            int chunk = (int)(cw & 0xff), fn_id = (int)(cw >> 8);
-            CUdeviceptr px = args[0].ptr + (CUdeviceptr)((uint64_t)m0 * (uint64_t)K * 2ULL);
-            CUdeviceptr ppk = args[1].ptr, psc = args[2].ptr;
-            CUdeviceptr ph = (alpha != 0.0f && R > 0 && args[3].present)
-                                 ? (args[3].ptr + (CUdeviceptr)((uint64_t)m0 * (uint64_t)R * 4ULL))
-                                 : 0;
-            CUdeviceptr pb = (alpha != 0.0f && R > 0 && args[4].present) ? args[4].ptr : 0;
-            CUdeviceptr py = args[5].ptr + (CUdeviceptr)((uint64_t)m0 * (uint64_t)N * 2ULL);
+            uint64_t stp[7] = {0};
+            if (c8d2a_rl_w4_step(m0, M, N, K, R, req.f[0], args[3].present, args[4].present,
+                                 args[0].ptr, args[3].ptr, args[5].ptr, (uint8_t *)stp, sizeof(stp)) < 0)
+                return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL W4 slice out of bounds");
+            int chunk = (int)stp[0], fn_id = (int)stp[1];
+            CUdeviceptr px = (CUdeviceptr)stp[2], ppk = args[1].ptr, psc = args[2].ptr;
+            CUdeviceptr ph = (CUdeviceptr)stp[3], pb = stp[4] ? args[4].ptr : 0, py = (CUdeviceptr)stp[5];
             void *params[] = {&px, &ppk, &psc, &ph, &pb, &py, &chunk, &N, &K, &gshift, &R, &alpha};
             int rc = rt_rl_launch2(st, cx, (RtRlFn)fn_id, (unsigned)pl.gx, 1u, (unsigned)pl.bx, params, code, err, sz);
             if (rc < 0)
                 return rc;
-            m0 += chunk;
+            m0 = (int)stp[6];
         }
         return 1;
     }
@@ -345,10 +342,10 @@ static int rt_rl_dispatch_op(RtState *st, RtRlCtx *cx, int op, char **a, int na,
         params[np++] = &iv[i];
     for (int i = 0; i < nf; ++i)
         params[np++] = &fv[i];
-    if (cfg[op].has_bf16)
+    if (m->has_bf16)
         params[np++] = &is_bf16;
-    return rt_rl_launch2(st, cx, (RtRlFn)cfg[op].fn, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.bx, params, code,
-                         err, sz);
+    return rt_rl_launch2(st, cx, (RtRlFn)m->fn, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.bx, params, code, err,
+                         sz);
 }
 #endif
 
@@ -363,23 +360,22 @@ static int rt_cuda_rl_try_dispatch(RtState *st, const char *verb, char **toks, i
     (void)rt_cuda_rl_teardown;
     return rt_rl_err(code, err, sz, "ERR_NO_CUDA", "RL kernels require -DALIEN_ML_HAVE_W4D_LEAVES");
 #else
-    int arch = 0;
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock || strncmp(st->sm_arch, "sm_", 3) != 0 ||
-        !rt_parse_int(st->sm_arch + 3, &arch) || arch < 80)
+    if (!c8d2a_sm_ge80(st->is_cuda ? 1 : 0, st->cu.loaded ? 1 : 0, st->cu.is_mock ? 1 : 0,
+                       (const uint8_t *)st->sm_arch, strnlen(st->sm_arch, sizeof(st->sm_arch))))
         return rt_rl_err(code, err, sz, "ERR_UNSUPPORTED", "RL kernels require CUDA sm_80 or newer");
     RtRlCtx *cx = rt_rl_ensure(st, code, err, sz);
     if (!cx)
         return -1;
-    if (strcmp(verb, "RL_WARMUP") == 0)
-        return ntoks == 3 ? 1 : rt_rl_err(code, err, sz, "ERR_PARSE", "RL_WARMUP takes 0 args");
-    static const char *const verbs[14] = {
-        "RL_LOGPROB_FWD",    "RL_WEIGHTED_XENT_BWD", "RL_GRPO_FWD_BWD",      "RL_W4_DECODE_GEMM",  "RL_KV_BROADCAST",
-        "RL_PACK_QKV",       "RL_TP_LOGPROB_PART",   "RL_TP_LOGPROB_FINISH", "RL_TP_GRPO_WEIGHTS", "RL_TP_SOFTMAX_BWD",
-        "RL_TP_DPO_WEIGHTS", "RL_RECORD_TOKS",       "RL_LORA_A_BF16",       "RL_LORA_B_ADD_BF16"};
-    for (int i = 0; i < 14; ++i)
-        if (strcmp(verb, verbs[i]) == 0)
-            return rt_rl_dispatch_op(st, cx, i, toks + 3, ntoks - 3, code, err, sz);
-    return rt_rl_err(code, err, sz, "ERR_PARSE", "unknown RL verb");
+    C8d2aRlMeta meta = {0};
+    int64_t op = c8d2a_rl_verb_info((const uint8_t *)verb, strnlen(verb, 21), (int64_t)ntoks, (uint8_t *)&meta,
+                                    (int64_t)sizeof(meta));
+    if (op == 100)
+        return 1;
+    if (op == -1)
+        return rt_rl_err(code, err, sz, "ERR_PARSE", "unknown RL verb");
+    if (op == -2)
+        return rt_rl_err(code, err, sz, "ERR_PARSE", meta.nargs ? "RL wrong argument count" : "RL_WARMUP takes 0 args");
+    return rt_rl_dispatch_op(st, cx, (int)op, &meta, toks + 3, code, err, sz);
 #endif
 }
 
