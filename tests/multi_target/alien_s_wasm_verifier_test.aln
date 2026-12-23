@@ -337,7 +337,12 @@
       (let ((lw (cat dir "/linked.wasm")) (la (cat dir "/linked_all.wasm")))
         (wv-ok "4: wasm-ld links the verified object" "" (list ld "--no-entry" "--gc-sections" "--export=k_framed" "--export=k_sum" "-o" lw o))
         (wv-ok "4: linked .wasm passes --verify-wasm-fs" "wasm32-none linked verified" (wv-vargs irv lw nil))
-        (wv-ok "4: wasm-ld --export-all" "" (list ld "--no-entry" "--export-all" "-o" la o))
+        ;; Pass `--no-check-features --export=__stack_pointer` alongside `--export-all`: when input `.o`
+        ;; lacks a `mutable-globals` target-feature entry, LLD 18 skips exporting linker-synthesized mutable
+        ;; globals under `--export-all` and rejects an explicit mutable-global export unless feature checks
+        ;; are suppressed (`lld/wasm/Writer.cpp`).
+        (wv-ok "4: wasm-ld --no-check-features --export-all --export=__stack_pointer" ""
+          (list ld "--no-entry" "--no-check-features" "--export-all" "--export=__stack_pointer" "-o" la o))
         (wv-fail "4: linked module exporting __stack_pointer is rejected" "exported stack-pointer global __stack_pointer"
           (wv-vargs irv la nil))
         (wv-fail "4: exported __stack_pointer stays rejected with --allow-static-mut" "exported stack-pointer global __stack_pointer"
