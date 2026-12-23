@@ -4,8 +4,8 @@
 (import num.autodiff_vec :as vrev)
 (import num.autodiff_rules :as rules)
 (import ml.math_pure :as math)
-(import nlsq :as lm)
-(import nlsq_linear :as lin)
+(import num.nlsq :as lm)
+(import num.nlsq_linear :as lin)
 (import result :as res)
 
 ;; Encodes each subcase independently so the baseline run can report every failure.

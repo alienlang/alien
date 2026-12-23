@@ -1,16 +1,16 @@
 ;;; tests/audio_rt/spectral_test.aln -- Wave 4 Slice 1 verification:
 ;;;   1. Mixed-radix SIMD128 FFT/IFFT parity vs `lib/num/fft.aln` (f64) & round-trip across ALL 7 sizes 64..4096.
 ;;;   2. STFT 50% overlap-add COLA reconstruction (`N = 128` & `N = 512`) + 3-backend audits.
-;;;   3. W4 stereo uniformly partitioned convolution exact parity vs `lib/dsp_spectral.aln` (`dsp-convolve-direct`)
+;;;   3. W4 stereo uniformly partitioned convolution exact parity vs `lib/num/dsp_spectral.aln` (`dsp-convolve-direct`)
 ;;;      with `latency = 128`, plus full 1.0 s (375-partition) W4 3-backend compilation & audits.
-;;;   4. Log-mel filterbank exact parity vs `lib/dsp_spectral.aln` (`dsp-mel-filterbank`) + 3-backend audits.
+;;;   4. Log-mel filterbank exact parity vs `lib/num/dsp_spectral.aln` (`dsp-mel-filterbank`) + 3-backend audits.
 ;;;   5. W5 Freeverb (decay, freeze, stereo spread, adversarial NaN/Inf/subnormal safety) & W10a music chain
 ;;;      (limiter ceiling <= 0.95, 3-backend compilation & audits).
 ;;; Pure (`--strict-types --caps none -O2`). Returns 0 when all groups pass, else 1-based failing group index.
 (import result :as res)
 (import ml.math_pure :as mp)
 (import num.fft :as fft)
-(import dsp_spectral :as dsx)
+(import num.dsp_spectral :as dsx)
 (import audio_rt.ir :as ir)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -233,7 +233,7 @@
   (if (fx>= k nb) acc
     (ref-row-dot fb pwr off (fx+ k 1) nb (f64+ acc (f64* (f64-vec-ref fb (fx+ off k)) (f64-vec-ref pwr k))))))
 
-;; 4. Log-mel filterbank exact parity vs `lib/dsp_spectral.aln` + 3-backend audits.
+;; 4. Log-mel filterbank exact parity vs `lib/num/dsp_spectral.aln` + 3-backend audits.
 (def- t-logmel () -> bool
   (let* ((pf (kw4/w4-logmel t))
          (pu (kw4/w4-logmel nil))
