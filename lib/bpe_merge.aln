@@ -142,13 +142,13 @@
     (let* ((s35 (m/bpemodel-hot35 model)) (stab (m/bpemodel-short model))
            (fc (make-flatctx model s35 (fx- (i64-vec-len s35) 1) stab (fx- (fxshr (i64-vec-len stab) 1) 1)
                  (m/bpemodel-maximum model)))
-           (scr (flat-solve-core! fc s slen off end (i32-vec-make 192 0) 2)))
+           (scr (flat-solve-core! fc s slen off end (i32-vec-make 196 0) 2)))
       (flat-emit! scr out)))
 
   ;; Fast inline rank-or-inf inside flat-merge using pre-unpacked pair2/s35/stab tables (avoids cross-module rank-at-fast overhead).
   (struct FlatCtx (model m/BpeModel) (s35 i64-vec) (m35 i64) (stab i64-vec) (smask i64) (max-len i64))
 
-  ;; Looks up rank of s[lo..hi) or 2147483647 on miss using pre-unpacked tables.
+  ;; Looks up rank of s[lo..hi) or 2147483647 on miss using pre-unpacked tables (cold path for len >= 6 or probe overflow).
   (def- flat-rank-inf ((fc FlatCtx) (s str) (slen i64) (lo i64) (hi i64)) -> i64
     (let ((n (fx- hi lo)))
       (if (fx> n (flatctx-max-len fc)) 2147483647
@@ -162,116 +162,195 @@
                    (t (m/rank-at-fast (flatctx-model fc) s slen lo hi)))))
           (if (fx< r 0) 2147483647 r)))))
 
-  ;; Call-free param-0 PTW flat seeder when pair2 LUT is present; tracks any-merge? in scr[190] to skip flat-merge when 0 pairs merge.
-  (def- flat-seed-p2 ((scr !i32-vec) (s str) (off i64) (n i64) (i i64) (initial i32-vec) (p2 i32-vec) (hit i64)) -> !i32-vec
-    (if (fx>= i n)
-      (i32-vec-set (i32-vec-set scr n (fx+ off n)) 190 hit)
-      (let* ((pos (fx+ off i)) (b0 (byte s pos))
-             ((s1 !i32-vec) (i32-vec-set scr i pos))
-             ((s2 !i32-vec) (i32-vec-set s1 (fx+ 128 i) (i32-vec-ref initial b0))))
-        (if (fx< (fx+ i 1) n)
-          (let* ((r (i32-vec-ref p2 (fxor b0 (fxshl (byte s (fx+ pos 1)) 8))))
-                 (rv (if (fx< r 0) 2147483647 r))
-                 (nh (if (fx< r 0) hit 1)))
-            (flat-seed-p2 (i32-vec-set s2 (fx+ 64 i) rv) s off n (fx+ i 1) initial p2 nh))
-          (flat-seed-p2 s2 s off n (fx+ i 1) initial p2 hit)))))
+  ;; Zero-call inline 1-word short35 lookup for 3 <= hi - lo <= 5 (peels slots 0 & 1; falls back to flat-rank-inf only on len >= 6 or collision).
+  (defmacro flat-rank-fast-m (s35 fc s slen lo hi)
+    `(let* ((lo# ,lo) (hi# ,hi) (n# (fx- hi# lo#)) (s35# ,s35) (m35# (fx- (i64-vec-len s35#) 1)))
+       (if (and (fx>= n# 3) (fx<= n# 5) (fx>= m35# 0) (fx<= (fx+ lo# 7) ,slen))
+         (let* ((k42# (fxor (fxshl (fx- n# 3) 40) (fxand (bytes-u56-at ,s lo#) (fx- (fxshl 1 (fxshl n# 3)) 1))))
+                (hx# (fx* (fxxor k42# (fxshr k42# 27)) 2654435761))
+                (s0# (fxand (fxxor hx# (fxshr hx# 23)) m35#))
+                (e0# (i64-vec-ref s35# s0#)))
+           (cond
+             ((fx= e0# 0) 2147483647)
+             ((fx= (fxand e0# 4398046511103) k42#)
+              (let ((hi0# (fxshr e0# 42))) (if (fx= hi0# 262143) (flat-rank-inf ,fc ,s ,slen lo# hi#) (fx- hi0# 1))))
+             (t (let* ((s1# (fxand (fx+ s0# 1) m35#)) (e1# (i64-vec-ref s35# s1#)))
+                  (cond
+                    ((fx= e1# 0) 2147483647)
+                    ((fx= (fxand e1# 4398046511103) k42#)
+                     (let ((hi1# (fxshr e1# 42))) (if (fx= hi1# 262143) (flat-rank-inf ,fc ,s ,slen lo# hi#) (fx- hi1# 1))))
+                    (t (flat-rank-inf ,fc ,s ,slen lo# hi#)))))))
+         (flat-rank-inf ,fc ,s ,slen lo# hi#))))
 
-  ;; Fallback flat seeder without pair2 LUT (small synthetic vocabularies).
+  ;; 6-param zero-spill param-0 PTW linked-list seeder for flat-merge (n <= 48, zero ends array, zero shift loop).
+  ;; scr (196 lanes): [0..47] prev, [48..95] next, [96..143] id, [144..191] pair-rank, [192]=best, [193]=best-i.
+  (def- flat-seed-p2 ((scr !i32-vec) (s str) (oni i64) (initial i32-vec) (p2 i32-vec) (best-pk i64)) -> !i32-vec
+    (let ((i (fxand oni 63)) (n (fxand (fxshr oni 6) 63)) (off (fxshr oni 12)))
+      (if (fx>= i n)
+        (i32-vec-set (i32-vec-set scr 192 (fxshr best-pk 8)) 193 (fxand best-pk 255))
+        (let* ((pos (fx+ off i)) (b0 (byte s pos))
+               ((s1 !i32-vec) (i32-vec-set scr i (fx- i 1)))
+               ((s2 !i32-vec) (i32-vec-set s1 (fx+ 48 i) (fx+ i 1)))
+               ((s3 !i32-vec) (i32-vec-set s2 (fx+ 96 i) (i32-vec-ref initial b0))))
+          (if (fx< (fx+ i 1) n)
+            (let* ((r (i32-vec-ref p2 (fxor b0 (fxshl (byte s (fx+ pos 1)) 8))))
+                   (rv (if (fx< r 0) 2147483647 r))
+                   (cand (fxor (fxshl rv 8) i))
+                   (nb (if (fx< cand best-pk) cand best-pk)))
+              (flat-seed-p2 (i32-vec-set s3 (fx+ 144 i) rv) s (fx+ oni 1) initial p2 nb))
+            (flat-seed-p2 (i32-vec-set s3 (fx+ 144 i) 2147483647) s (fx+ oni 1) initial p2 best-pk))))))
+
+  ;; Fallback linked-list seeder without pair2 LUT (small synthetic vocabularies); writes initial best pair to scr[192..193].
   (def- flat-seed-gen ((scr !i32-vec) (model m/BpeModel) (s str) (slen i64) (off i64) (n i64) (i i64) (initial i32-vec)) -> !i32-vec
     (if (fx>= i n)
-      (i32-vec-set (i32-vec-set scr n (fx+ off n)) 190 1)
+      (let ((pk (flat-best scr 0 (fx- n 1) 549755813632)))
+        (i32-vec-set (i32-vec-set scr 192 (if (fx< pk 0) 2147483647 (fxshr pk 8))) 193 (if (fx< pk 0) 0 (fxand pk 255))))
       (let* ((pos (fx+ off i)) (b0 (byte s pos))
-             ((s1 !i32-vec) (i32-vec-set scr i pos))
-             ((s2 !i32-vec) (i32-vec-set s1 (fx+ 128 i) (i32-vec-ref initial b0)))
-             ((s3 !i32-vec)
+             ((s1 !i32-vec) (i32-vec-set scr i (fx- i 1)))
+             ((s2 !i32-vec) (i32-vec-set s1 (fx+ 48 i) (fx+ i 1)))
+             ((s3 !i32-vec) (i32-vec-set s2 (fx+ 96 i) (i32-vec-ref initial b0)))
+             ((s4 !i32-vec)
               (if (fx< (fx+ i 1) n)
                 (let ((r (m/rank-at-fast model s slen pos (fx+ pos 2))))
-                  (i32-vec-set s2 (fx+ 64 i) (if (fx< r 0) 2147483647 r)))
-                s2)))
-        (flat-seed-gen s3 model s slen off n (fx+ i 1) initial))))
+                  (i32-vec-set s3 (fx+ 144 i) (if (fx< r 0) 2147483647 r)))
+                (i32-vec-set s3 (fx+ 144 i) 2147483647))))
+        (flat-seed-gen s4 model s slen off n (fx+ i 1) initial))))
 
-  ;; 4x-unrolled 0-BCE minimum pair-rank scan across scr[64..64+lim-1], returning packed (best << 8 | best-i) or -1.
-  (def- flat-best ((scr &i32-vec) (i i64) (lim i64) (best i64) (best-i i64)) -> i64
+  ;; 4-param 4x-unrolled 0-BCE minimum pair-rank scan across scr[144..144+lim-1], packing (best << 8) | best-i into one i64.
+  (def- flat-best ((scr &i32-vec) (i i64) (lim i64) (best-pk i64)) -> i64
     (cond
       ((fx<= (fx+ i 4) lim)
-       (let* ((r3 (i32-vec-ref scr (fx+ 67 i))) (r0 (i32-vec-ref scr (fx+ 64 i)))
-              (r1 (i32-vec-ref scr (fx+ 65 i))) (r2 (i32-vec-ref scr (fx+ 66 i)))
-              (b0 (if (fx< r0 best) r0 best)) (i0 (if (fx< r0 best) i best-i))
-              (b1 (if (fx< r1 b0) r1 b0)) (i1 (if (fx< r1 b0) (fx+ i 1) i0))
-              (b2 (if (fx< r2 b1) r2 b1)) (i2 (if (fx< r2 b1) (fx+ i 2) i1))
-              (b3 (if (fx< r3 b2) r3 b2)) (i3 (if (fx< r3 b2) (fx+ i 3) i2)))
-         (flat-best scr (fx+ i 4) lim b3 i3)))
+       (let* ((c3 (fxor (fxshl (i32-vec-ref scr (fx+ 147 i)) 8) (fx+ i 3)))
+              (c0 (fxor (fxshl (i32-vec-ref scr (fx+ 144 i)) 8) i))
+              (c1 (fxor (fxshl (i32-vec-ref scr (fx+ 145 i)) 8) (fx+ i 1)))
+              (c2 (fxor (fxshl (i32-vec-ref scr (fx+ 146 i)) 8) (fx+ i 2)))
+              (b0 (if (fx< c0 best-pk) c0 best-pk))
+              (b1 (if (fx< c1 b0) c1 b0))
+              (b2 (if (fx< c2 b1) c2 b1))
+              (b3 (if (fx< c3 b2) c3 b2)))
+         (flat-best scr (fx+ i 4) lim b3)))
       ((fx< i lim)
-       (let ((r (i32-vec-ref scr (fx+ 64 i))))
-         (if (fx< r best) (flat-best scr (fx+ i 1) lim r i) (flat-best scr (fx+ i 1) lim best best-i))))
-      ((fx< best-i 0) -1)
-      (t (fxor (fxshl best 8) best-i))))
+       (let ((c (fxor (fxshl (i32-vec-ref scr (fx+ 144 i)) 8) i)))
+         (flat-best scr (fx+ i 1) lim (if (fx< c best-pk) c best-pk))))
+      ((fx>= (fxshr best-pk 8) 2147483647) -1)
+      (t best-pk)))
 
-  ;; Branchless param-0 PTW in-place shift of ends[i..lim-1], ids[i..lim-1], and rules[i-1..lim-2] down by 1 lane.
-  (def- flat-shift-loop ((scr !i32-vec) (i i64) (lim i64)) -> !i32-vec
-    (if (fx>= i lim) scr
-      (let* (((s1 !i32-vec) (i32-vec-set scr i (i32-vec-ref scr (fx+ i 1))))
-             ((s2 !i32-vec) (i32-vec-set s1 (fx+ 128 i) (i32-vec-ref s1 (fx+ 129 i))))
-             ((s3 !i32-vec) (i32-vec-set s2 (fx+ 63 i) (i32-vec-ref s2 (fx+ 64 i)))))
-        (flat-shift-loop s3 (fx+ i 1) lim))))
+  ;; Compacts surviving linked-list IDs (k=0 -> next[k]) into scr[0..cnt-1] and stores cnt in scr[191].
+  (def- flat-pack-out ((scr !i32-vec) (k i64) (n i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k n)
+      (i32-vec-set scr 191 cnt)
+      (let ((id (i32-vec-ref scr (fx+ 96 k))) (nk (i32-vec-ref scr (fx+ 48 k))))
+        (flat-pack-out (i32-vec-set scr cnt id) nk n (fx+ cnt 1)))))
 
-  ;; Runs flat O(n^2) rank-BPE merges strictly for small pieces (3 <= n <= 48; larger pieces use the O(n log n) heap).
-  ;; stop-at is 2 when caller already confirmed a whole-piece miss (so the final 2-token whole-span lookup is skipped!), else 1.
-  (def- flat-merge ((scr !i32-vec) (fc FlatCtx) (s str) (slen i64) (used i64) (stop-at i64)) -> !i32-vec
-    (if (fx<= used stop-at) (i32-vec-set scr 191 used)
-      (let ((pk (flat-best scr 0 (fx- used 1) 2147483647 -1)))
-        (if (fx< pk 0) (i32-vec-set scr 191 used)
-          (let* ((left (fxand pk 255)) (best (fxshr pk 8)) (nu (fx- used 1))
-                 ((s1 !i32-vec) (i32-vec-set scr (fx+ 128 left) best))
-                 ((s2a !i32-vec) (flat-shift-loop s1 (fx+ left 1) nu)))
-            (if (fx<= nu stop-at)
-              (i32-vec-set s2a 191 nu)
-              (let* (((s2 !i32-vec) (i32-vec-set s2a nu (i32-vec-ref s2a used)))
-                     (has-r (fx< (fx+ left 1) nu))
-                     (has-l (fx> left 0))
-                     (rr (if has-r (flat-rank-inf fc s slen (i32-vec-ref s2 left) (i32-vec-ref s2 (fx+ left 2))) 0))
-                     (rl (if has-l (flat-rank-inf fc s slen (i32-vec-ref s2 (fx- left 1)) (i32-vec-ref s2 (fx+ left 1))) 0))
-                     ((s3 !i32-vec) (if has-r (i32-vec-set s2 (fx+ 64 left) rr) s2))
-                     ((s4 !i32-vec) (if has-l (i32-vec-set s3 (fx+ 63 left) rl) s3)))
-                (flat-merge s4 fc s slen nu stop-at))))))))
+  ;; 6-param O(1)-splice zero-shift linked-list rank-BPE merge loop (3 <= n <= 48) with inline short35 probes!
+  ;; meta packs (off << 14) | (n << 8) | (used << 2) | stop-at; pk holds (best << 8) | left or -1 when done.
+  (def- flat-merge ((scr !i32-vec) (s35 i64-vec) (s str) (fc FlatCtx) (meta i64) (pk i64)) -> !i32-vec
+    (let ((stop-at (fxand meta 3)) (used (fxand (fxshr meta 2) 63)) (n (fxand (fxshr meta 8) 63)))
+      (if (or (fx<= used stop-at) (fx< pk 0))
+        (flat-pack-out scr 0 n 0)
+        (let* ((off (fxshr meta 14))
+               (left (fxand pk 255)) (best (fxshr pk 8)) (nu (fx- used 1))
+               (right (i32-vec-ref scr (fx+ 48 left)))
+               (after (i32-vec-ref scr (fx+ 48 right)))
+               (prev (i32-vec-ref scr left))
+               ((s1 !i32-vec) (i32-vec-set (i32-vec-set scr (fx+ 96 left) best) (fx+ 48 left) after))
+               ((s2 !i32-vec) (if (fx< after n) (i32-vec-set s1 after left) s1))
+               ((s3 !i32-vec) (i32-vec-set s2 (fx+ 144 right) 2147483647)))
+          (if (fx<= nu stop-at)
+            (flat-pack-out s3 0 n 0)
+            (let* ((slen (len s))
+                   (rr (if (fx< after n)
+                         (flat-rank-fast-m s35 fc s slen (fx+ off left) (fx+ off (i32-vec-ref s3 (fx+ 48 after))))
+                         2147483647))
+                   (rl (if (fx>= prev 0)
+                         (flat-rank-fast-m s35 fc s slen (fx+ off prev) (fx+ off after))
+                         2147483647))
+                   ((s4 !i32-vec) (i32-vec-set s3 (fx+ 144 left) rr))
+                   ((s5 !i32-vec) (if (fx>= prev 0) (i32-vec-set s4 (fx+ 144 prev) rl) s4))
+                   (npk (cond
+                          ((and (fx>= prev 0) (fx< rl best) (fx<= rl rr)) (fxor (fxshl rl 8) prev))
+                          ((and (fx< rr best) (or (fx< prev 0) (fx< rr rl))) (fxor (fxshl rr 8) left))
+                          (t (flat-best s5 0 (fx- n 1) 549755813632)))))
+              (flat-merge s5 s35 s fc (fx- meta 4) npk)))))))
 
-  ;; Appends used merged token IDs from scr[128..128+used-1] directly into out without any trailing rank lookups.
+  ;; Appends used merged token IDs from scr[0..used-1] directly into out without any trailing rank lookups.
   (def- flat-emit-loop ((out !strbuf) (scr &i32-vec) (i i64) (used i64)) -> !strbuf
     (if (fx>= i used) out
-      (flat-emit-loop (strbuf-push-u32! out (i32-vec-ref scr (fx+ 128 i))) scr (fx+ i 1) used)))
+      (flat-emit-loop (strbuf-push-u32! out (i32-vec-ref scr i)) scr (fx+ i 1) used)))
+
+  ;; Writes 2 or 3 merged token IDs into scr[0..] after a 3-symbol finish-three step in flat-solve4!.
+  (def- flat-emit3! ((scr !i32-vec) (a i64) (b i64) (c i64) (ab i64) (bc i64)) -> !i32-vec
+    (cond ((and (fx< ab 2147483647) (fx<= ab bc))
+           (i32-vec-set (i32-vec-set (i32-vec-set scr 0 ab) 1 c) 191 2))
+          ((fx< bc 2147483647)
+           (i32-vec-set (i32-vec-set (i32-vec-set scr 0 a) 1 bc) 191 2))
+          (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set scr 0 a) 1 b) 2 c) 191 3))))
+
+  ;; Specialized zero-loop 4-byte mode-0 solver when whole 4B piece already missed (at most 2 merges, direct pair2 + inline short35).
+  (def- flat-solve4! ((scr !i32-vec) (s35 i64-vec) (fc FlatCtx) (s str) (slen i64) (off i64)
+                      (initial i32-vec) (p2 i32-vec)) -> !i32-vec
+    (let* ((b0 (byte s off)) (b1 (byte s (fx+ off 1))) (b2 (byte s (fx+ off 2))) (b3 (byte s (fx+ off 3)))
+           (r0 (i32-vec-ref p2 (fxor b0 (fxshl b1 8)))) (ab (if (fx< r0 0) 2147483647 r0))
+           (r1 (i32-vec-ref p2 (fxor b1 (fxshl b2 8)))) (bc (if (fx< r1 0) 2147483647 r1))
+           (r2 (i32-vec-ref p2 (fxor b2 (fxshl b3 8)))) (cd (if (fx< r2 0) 2147483647 r2)))
+      (cond
+        ((and (fx< ab 2147483647) (fx<= ab bc) (fx<= ab cd))
+         (flat-emit3! scr ab (i32-vec-ref initial b2) (i32-vec-ref initial b3)
+           (flat-rank-fast-m s35 fc s slen off (fx+ off 3)) cd))
+        ((and (fx< bc 2147483647) (fx<= bc cd))
+         (flat-emit3! scr (i32-vec-ref initial b0) bc (i32-vec-ref initial b3)
+           (flat-rank-fast-m s35 fc s slen off (fx+ off 3))
+           (flat-rank-fast-m s35 fc s slen (fx+ off 1) (fx+ off 4))))
+        ((fx< cd 2147483647)
+         (flat-emit3! scr (i32-vec-ref initial b0) (i32-vec-ref initial b1) cd
+           ab (flat-rank-fast-m s35 fc s slen (fx+ off 1) (fx+ off 4))))
+        (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set scr 0 (i32-vec-ref initial b0))
+                                                               1 (i32-vec-ref initial b1))
+                                                  2 (i32-vec-ref initial b2))
+                                     3 (i32-vec-ref initial b3)) 191 4)))))
 
   ;; Shared core for flat-solve-ctx! (stop-at=2 after confirmed whole-piece miss) and flat-solve! (stop-at=1).
   (def- flat-solve-core! ((fc FlatCtx) (s str) (slen i64) (off i64) (end i64) (scr !i32-vec) (stop-at i64)) -> !i32-vec
     (let* ((model (flatctx-model fc)) (n (fx- end off)) (p2 (m/bpemodel-pair2 model)) (initial (m/bpemodel-initial model))
-           (has-p2 (fx> (i32-vec-len p2) 0)))
-      (if (and (fx= n 3) (fx= stop-at 2) has-p2)
-        (let* ((b0 (byte s off)) (b1 (byte s (fx+ off 1))) (b2 (byte s (fx+ off 2)))
-               (ab (i32-vec-ref p2 (fxor b0 (fxshl b1 8))))
-               (bc (i32-vec-ref p2 (fxor b1 (fxshl b2 8)))))
-          (cond
-            ((wins? ab bc)
-             (i32-vec-set (i32-vec-set (i32-vec-set scr 128 ab) 129 (i32-vec-ref initial b2)) 191 2))
-            ((fx>= bc 0)
-             (i32-vec-set (i32-vec-set (i32-vec-set scr 128 (i32-vec-ref initial b0)) 129 bc) 191 2))
-            (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set scr 128 (i32-vec-ref initial b0))
-                                           129 (i32-vec-ref initial b1)) 130 (i32-vec-ref initial b2)) 191 3))))
-        (let (((s0 !i32-vec) (if has-p2
-                               (flat-seed-p2 scr s off n 0 initial p2 0)
-                               (flat-seed-gen scr model s slen off n 0 initial))))
-          (if (fx= (i32-vec-ref s0 190) 0)
-            (i32-vec-set s0 191 n)
-            (flat-merge s0 fc s slen n stop-at))))))
+           (has-p2 (fx> (i32-vec-len p2) 0)) (s35 (flatctx-s35 fc)))
+      (cond
+        ((and (fx= n 3) (fx= stop-at 2) has-p2)
+         (let* ((b0 (byte s off)) (b1 (byte s (fx+ off 1))) (b2 (byte s (fx+ off 2)))
+                (ab (i32-vec-ref p2 (fxor b0 (fxshl b1 8))))
+                (bc (i32-vec-ref p2 (fxor b1 (fxshl b2 8)))))
+           (cond
+             ((wins? ab bc)
+              (i32-vec-set (i32-vec-set (i32-vec-set scr 0 ab) 1 (i32-vec-ref initial b2)) 191 2))
+             ((fx>= bc 0)
+              (i32-vec-set (i32-vec-set (i32-vec-set scr 0 (i32-vec-ref initial b0)) 1 bc) 191 2))
+             (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set scr 0 (i32-vec-ref initial b0))
+                                            1 (i32-vec-ref initial b1)) 2 (i32-vec-ref initial b2)) 191 3)))))
+        ((and (fx= n 4) (fx= stop-at 2) has-p2)
+         (flat-solve4! scr s35 fc s slen off initial p2))
+        (t
+         (let* (((s0 !i32-vec) (if has-p2
+                                 (flat-seed-p2 scr s (fxor (fxshl off 12) (fxshl n 6)) initial p2 549755813632)
+                                 (flat-seed-gen scr model s slen off n 0 initial)))
+                (b0 (i32-vec-ref s0 192))
+                (bi0 (i32-vec-ref s0 193)))
+           (if (fx>= b0 2147483647)
+             (flat-pack-out s0 0 n 0)
+             (flat-merge s0 s35 s fc
+               (fxor (fxshl off 14) (fxor (fxshl n 8) (fxor (fxshl n 2) stop-at)))
+               (fxor (fxshl b0 8) bi0))))))))
 
   ;; Solves a 3..48-byte mode-0 piece whose whole span already missed the rank dictionary (zero per-piece struct alloc).
+  ;; Expects a caller-owned scratch vector scr with >= 196 lanes (grows to 196 if undersized); count stored at lane 191.
   (def flat-solve-ctx! ((fc FlatCtx) (s str) (slen i64) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
-    (flat-solve-core! fc s slen off end scr 2))
+    (flat-solve-core! fc s slen off end (if (fx>= (i32-vec-len scr) 196) scr (i32-vec-make 196 0)) 2))
 
-  ;; Solves a 3..48-byte mode-0 piece in place inside caller-owned scratch vector scr (count stored at lane 191).
+  ;; Solves a 3..48-byte mode-0 piece in place inside caller-owned scratch vector scr (>= 196 lanes; count at lane 191).
+  ;; Automatically allocates a 196-lane scratch vector if a caller passes a smaller legacy buffer.
   (def flat-solve! ((model m/BpeModel) (s str) (slen i64) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
     (let* ((s35 (m/bpemodel-hot35 model)) (stab (m/bpemodel-short model))
            (fc (make-flatctx model s35 (fx- (i64-vec-len s35) 1) stab (fx- (fxshr (i64-vec-len stab) 1) 1)
                  (m/bpemodel-maximum model))))
-      (flat-solve-core! fc s slen off end scr 1)))
+      (flat-solve-core! fc s slen off end (if (fx>= (i32-vec-len scr) 196) scr (i32-vec-make 196 0)) 1)))
 
   ;; Emits solved flat-solve! IDs from borrowed scr directly into affine out.
   (def flat-emit! ((scr &i32-vec) (out !strbuf)) -> !strbuf
