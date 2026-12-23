@@ -1,8 +1,8 @@
 ;;; Reads QR data segments without interpreting ECI-annotated byte encodings.
-(module qr_segments
+(module qr.qr_segments
   (export qr-segments)
   (import result :as res)
-  (import qr_layout :as q)
+  (import qr.qr_layout :as q)
 
   ;; Reads a checked bit span, MSB first, using at most three byte loads for ordinary fields.
   (def- bits ((s str) (p i64) (n i64) (v i64)) -> i64

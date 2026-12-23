@@ -2,9 +2,9 @@
 (import result :as res)
 (import gf256 :as g)
 (import reed_solomon :as rs)
-(import qr :as qr)
-(import qr_layout :as q)
-(import qr_decode :as d)
+(import qr.qr :as qr)
+(import qr.qr_layout :as q)
+(import qr.qr_decode :as d)
 (import image :as img)
 (import png :as png)
 

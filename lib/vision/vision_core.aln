@@ -1,8 +1,8 @@
-;;; lib/vision_core.aln -- Shared image structs, strict VisionLimits, image interop, border mapping, and pure IEEE-754 math
-;;; Internal foundation for vision_conv, vision_geom, vision_feat, and vision.
+;;; lib/vision/vision_core.aln -- Shared image structs, strict VisionLimits, image interop, border mapping, and pure IEEE-754 math
+;;; Internal foundation for vision.vision_conv, vision.vision_geom, vision.vision_feat, and vision.vision.
 ;;; Compiles cleanly with --caps none --strict-types and enforces Alien vector/string caps before any allocation.
 
-(module vision_core
+(module vision.vision_core
   (export vision-max-vec-elems vision-max-str-bytes vision-max-rgba-pixels
           VisionLimits visionlimits-p make-visionlimits
           visionlimits-max-width visionlimits-max-height visionlimits-max-pixels visionlimits-max-kernel-radius
@@ -727,7 +727,7 @@
       (u8-vec-copy dst doff src soff cnt)))
 
   ;; Packs four adjacent in-bounds u8 columns [sx, sx+4) over rows [i, iend) via one 32-bit load per row (shared across
-  ;; vision_conv and vision_geom to avoid duplicating the 4-col pack loop in Wasm32).
+  ;; vision.vision_conv and vision.vision_geom to avoid duplicating the 4-col pack loop in Wasm32).
   (def pack-u8-4cols-span ((src u8-vec) (w i64) (o i64) (i i64) (iend i64)
                            (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
     (if (fx>= i iend)
@@ -765,7 +765,7 @@
              (word (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
         (quant-row-u8-4 row (u8-vec-set-u32 dst (fx+ roff x) word) roff (fx+ x 4) w4 w c0 c255 c05))))
 
-  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff (shared by vision_conv and vision_geom).
+  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff (shared by vision.vision_conv and vision.vision_geom).
   (def quant-row-u8-c ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
                        (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
     (quant-row-u8-4 row dst roff x (fx+ x (fxand (fx- w x) -4)) w c0 c255 c05))
