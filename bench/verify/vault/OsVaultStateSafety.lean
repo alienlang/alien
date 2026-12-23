@@ -39,6 +39,15 @@ def inFix61 (n : Int) : Prop :=
 def VLT_MAX_ID : Int := 4503599627370495
 def VLT_MAX_SIGN_COUNT : Int := 4294967295
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -67,9 +76,7 @@ theorem S1_receipt_consume_exact (u unl bok rok eok : Int)
     (u = 0 /\ unl = 1 /\ bok = 1 /\ rok = 1 /\ eok = 1) := by
   unfold os_vault_sm_os_vlt_sm_receipt_consume_allow_typed
   rw [W hu, W hunl, W hb, W hr, W he]
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  rw [w0, w1]
+  simp +decide only [wl]
   by_cases h : u = 0 /\ unl = 1 /\ bok = 1 /\ rok = 1 /\ eok = 1
   · rcases h with ⟨h1, h2, h3, h4, h5⟩; simp [h1, h2, h3, h4, h5]
   · simp [h]
@@ -79,18 +86,14 @@ theorem S1_receipt_replay_denied (unl bok rok eok : Int)
     (hunl : inFix61 unl) (hb : inFix61 bok) (hr : inFix61 rok) (he : inFix61 eok) :
     os_vault_sm_os_vlt_sm_receipt_consume_allow_typed 1 unl bok rok eok = 0 := by
   unfold os_vault_sm_os_vlt_sm_receipt_consume_allow_typed
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  rw [w1, w0]; simp
+  simp +decide only [wl]; simp
 
 /-- S3 (VLT5-M1): Consuming an existing unused token ALWAYS latches used=1 (even on mismatch), and used=1 is absorbing. -/
 theorem S3_vlt5m1_receipt_latch_and_absorbing (tex : Int) (ht : inFix61 tex) :
     os_vault_sm_os_vlt_sm_receipt_consume_next_used_typed 0 1 = 1 /\
     os_vault_sm_os_vlt_sm_receipt_consume_next_used_typed 1 tex = 1 := by
   unfold os_vault_sm_os_vlt_sm_receipt_consume_next_used_typed
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  rw [W ht, w0, w1]; simp
+  simp +decide only [W ht, wl]; simp
 
 /-- S1.3 (Multi-step): Once used=1, any finite sequence of consumption attempts preserves used=1. -/
 def runReceiptTrace (u : Int) : List Int -> Int
@@ -119,8 +122,7 @@ theorem S2_pub_commit_requires_prepared_custody_root17 (st cust r17 : Int)
     (st = 1 /\ cust = 1 /\ r17 = 1) := by
   unfold os_vault_sm_os_vlt_sm_pub_allow_typed
   rw [W hst, W hc, W hr]
-  have w1 : aFxWrap 1 = 1 := rfl
-  rw [w1]
+  simp +decide only [wl]
   by_cases h : st = 1 /\ cust = 1 /\ r17 = 1
   · rcases h with ⟨h1, h2, h3⟩; simp [h1, h2, h3]
   · simp [h]
@@ -132,10 +134,7 @@ theorem S2_pub_bad_custody_cancels (cust r17 : Int)
     os_vault_sm_os_vlt_sm_pub_next_state_typed 1 cust r17 = 3 := by
   unfold os_vault_sm_os_vlt_sm_pub_allow_typed os_vault_sm_os_vlt_sm_pub_next_state_typed
   rw [W hc, W hr]
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  rw [w1, w2, w3]; simp [hbad]
+  simp +decide only [wl]; simp [hbad]
 
 /-- S2.3: Both PUBLISHED(2) and CANCELLED(3) are strictly terminal/absorbing states and reject replays! -/
 theorem S2_pub_terminal_absorbing (cust r17 : Int) (hc : inFix61 cust) (hr : inFix61 r17) :
@@ -144,10 +143,7 @@ theorem S2_pub_terminal_absorbing (cust r17 : Int) (hc : inFix61 cust) (hr : inF
     os_vault_sm_os_vlt_sm_pub_allow_typed 2 cust r17 = 0 /\
     os_vault_sm_os_vlt_sm_pub_allow_typed 3 cust r17 = 0 := by
   unfold os_vault_sm_os_vlt_sm_pub_next_state_typed os_vault_sm_os_vlt_sm_pub_allow_typed
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  rw [w1, w2, w3]; simp
+  simp +decide only [wl]; simp
 
 /-- S2.4 (Multi-step at-most-once publication): Any trace starting at PREPARED(1) commits at most ONCE! -/
 def countPubCommits (st : Int) : List (Int × Int) -> Nat
@@ -184,10 +180,7 @@ theorem S2_pub_at_most_once_trace (xs : List (Int × Int))
     have hnext : os_vault_sm_os_vlt_sm_pub_next_state_typed 1 c r = 2 \/
                  os_vault_sm_os_vlt_sm_pub_next_state_typed 1 c r = 3 := by
       unfold os_vault_sm_os_vlt_sm_pub_next_state_typed
-      have w1 : aFxWrap 1 = 1 := rfl
-      have w2 : aFxWrap 2 = 2 := rfl
-      have w3 : aFxWrap 3 = 3 := rfl
-      rw [W hp.1, W hp.2, w1, w2, w3]
+      simp +decide only [W hp.1, W hp.2, wl]
       by_cases hc : c = 1 /\ r = 1
       · rcases hc with ⟨rfl, rfl⟩; simp
       · simp [hc]
@@ -206,9 +199,7 @@ theorem S4_unlock_install_requires_verified (st beq leq deq : Int)
     (st = 2 /\ beq = 1 /\ leq = 1 /\ deq = 1) := by
   unfold os_vault_sm_os_vlt_sm_unlock_install_allow_typed
   rw [W hst, W hb, W hl, W hd]
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  rw [w1, w2]
+  simp +decide only [wl]
   by_cases h : st = 2 /\ beq = 1 /\ leq = 1 /\ deq = 1
   · rcases h with ⟨h1, h2, h3, h4⟩; simp [h1, h2, h3, h4]
   · simp [h]
@@ -223,12 +214,7 @@ theorem S4_unlock_single_flight_and_void (st : Int) (hst : inFix61 st) :
     os_vault_sm_os_vlt_sm_unlock_next_state_typed st 4 = 0 := by
   unfold os_vault_sm_os_vlt_sm_unlock_next_state_typed
   rw [W hst]
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  rw [w0, w1, w2, w3, w4]; simp
+  simp +decide only [wl]; simp
 
 /-- S4.3: Lock fence strictly advances lock_ep when < VLT_MAX_ID and latches TERMINAL(4) at VLT_MAX_ID; TERMINAL(4) is sticky! -/
 theorem S4_lock_fence_advances_or_terminal (st lep : Int)
@@ -238,13 +224,10 @@ theorem S4_lock_fence_advances_or_terminal (st lep : Int)
                          os_vault_sm_os_vlt_sm_lock_next_ep_typed lep = VLT_MAX_ID) /\
     (st = 4 -> os_vault_sm_os_vlt_sm_lock_next_state_typed st lep = 4) := by
   have hlep61 : inFix61 lep := by unfold inFix61 VLT_MAX_ID at *; omega
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
   refine ⟨?_, ?_, ?_⟩
   · intro hlt
     unfold os_vault_sm_os_vlt_sm_lock_next_ep_typed VLT_MAX_ID at *
-    rw [W hlep61, w1, wmax]
+    simp +decide only [W hlep61, wl]
     have hcond : (decide (lep >= 1) && decide (lep < 4503599627370495)) = true := by
       simp [show 1 <= lep from hlep.1, show lep < 4503599627370495 from hlt]
     simp [hcond]
@@ -252,11 +235,11 @@ theorem S4_lock_fence_advances_or_terminal (st lep : Int)
   · intro heq
     subst heq
     unfold os_vault_sm_os_vlt_sm_lock_next_state_typed os_vault_sm_os_vlt_sm_lock_next_ep_typed VLT_MAX_ID
-    rw [W hst, w4, wmax, w1]; simp
+    simp +decide only [W hst, wl]; simp
   · intro h4
     subst h4
     unfold os_vault_sm_os_vlt_sm_lock_next_state_typed
-    rw [W hlep61, w4, wmax]; simp
+    simp +decide only [W hlep61, wl]; simp
 
 -- ===========================================================================
 -- S5: STORE-UNCERTAIN Fail-Closed Blocking & Digest-Only Recovery (No VMK)
@@ -266,8 +249,7 @@ theorem S4_lock_fence_advances_or_terminal (st lep : Int)
 theorem S5_store_mut_requires_ready (st : Int) (hst : inFix61 st) :
     os_vault_sm_os_vlt_sm_store_mut_allow_typed st = 1 <-> st = 1 := by
   unfold os_vault_sm_os_vlt_sm_store_mut_allow_typed
-  have w1 : aFxWrap 1 = 1 := rfl
-  rw [W hst, w1]; by_cases h : st = 1 <;> simp [h]
+  simp +decide only [W hst, wl]; by_cases h : st = 1 <;> simp [h]
 
 /-- S5.2: Indeterminate CAS(3) latches UNCERTAIN(2), which blocks mutations until digest-only reconcile(4) restores READY(1); CORRUPT(3) is absorbing! -/
 theorem S5_store_uncertain_recovery_and_corrupt_absorbing (ev : Int) (hev : inFix61 ev) :
@@ -278,13 +260,7 @@ theorem S5_store_uncertain_recovery_and_corrupt_absorbing (ev : Int) (hev : inFi
     os_vault_sm_os_vlt_sm_store_next_status_typed 3 ev = 3 := by
   unfold os_vault_sm_os_vlt_sm_store_next_status_typed os_vault_sm_os_vlt_sm_store_mut_allow_typed
   rw [W hev]
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  rw [w0, w1, w2, w3, w4, w5]; by_cases h5 : ev = 5 <;> simp [h5]
+  simp +decide only [wl]; by_cases h5 : ev = 5 <;> simp [h5]
 
 -- ===========================================================================
 -- S6: Burn-Before-Decrypt Lease Quota Bound & Monotonic Passkey sign_count
@@ -302,11 +278,8 @@ theorem S6_lease_debit_quota_invariant (act rev used maxu : Int)
   dsimp only
   have hu61 : inFix61 used := by unfold inFix61; omega
   have hm61 : inFix61 maxu := by unfold inFix61; omega
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w8 : aFxWrap 8 = 8 := rfl
   unfold os_vault_sm_os_vlt_sm_lease_debit_used_typed os_vault_sm_os_vlt_sm_lease_debit_active_typed
-  rw [W hact, W hrev, W hu61, W hm61, w0, w1, w8]
+  simp +decide only [W hact, W hrev, W hu61, W hm61, wl]
   by_cases hcond : act = 1 /\ rev = 0 /\ used < maxu
   · rcases hcond with ⟨ha1, hr0, hlt⟩
     have hadd : aFxAddInt used 1 = used + 1 := W_add hu61 (by unfold inFix61; omega) (by unfold inFix61; omega)
@@ -364,9 +337,7 @@ theorem S6_passkey_sign_count_monotonic_and_bounded (sc : Int) (hsc : inFix61 sc
     (sc = VLT_MAX_SIGN_COUNT -> os_vault_sm_os_vlt_sm_passkey_next_sc_typed sc = -1) /\
     (sc < 0 -> os_vault_sm_os_vlt_sm_passkey_next_sc_typed sc = -1) := by
   unfold os_vault_sm_os_vlt_sm_passkey_next_sc_typed VLT_MAX_SIGN_COUNT at *
-  have w0 : aFxWrap 0 = 0 := rfl
-  have wmax : aFxWrap 4294967295 = 4294967295 := rfl
-  rw [W hsc, w0, wmax]
+  simp +decide only [W hsc, wl]
   refine ⟨?_, ?_, ?_⟩
   · intro h
     have hc : (decide (sc >= 0) && decide (sc < 4294967295)) = true := by

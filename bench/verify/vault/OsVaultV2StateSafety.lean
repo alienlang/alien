@@ -32,6 +32,15 @@ set_option linter.unusedVariables false
 def inFix61 (n : Int) : Prop :=
   -1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -133,11 +142,7 @@ private theorem step_ep_mono (s : V2State) (a : V2Action) (hi : V2Inv s) (ha : V
   rcases ha with ⟨hop, _, _, _, _⟩
   rcases hi with ⟨hep, _, _, _, _, _, _, _, _, _, _, _⟩
   unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ep_typed
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w6 : aFxWrap 6 = 6 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  simp only [W hop, W hf.1, W hf.2.1, w0, w1, w6, wm]
+  simp +decide only [W hop, W hf.1, W hf.2.1, wl]
   split
   · rename_i h
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
@@ -166,14 +171,9 @@ private theorem step_ack_valid (s : V2State) (a : V2Action) (hi : V2Inv s) (ha :
   have hf := inv_fix hi
   rcases hi with ⟨hep, hfin, has, had, _, _, hen, _, _, _, _, _⟩
   rcases ha with ⟨hop, hcd, _, _, _⟩
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  have w6 : aFxWrap 6 = 6 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
   refine ⟨?_, ?_, ?_⟩
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_sent_typed
-    simp only [W hop, W hf.1, W hf.2.1, w0, w1, w5, w6, wm]
+    simp +decide only [W hop, W hf.1, W hf.2.1, wl]
     split
     · left; rfl
     · split
@@ -182,7 +182,7 @@ private theorem step_ack_valid (s : V2State) (a : V2Action) (hi : V2Inv s) (ha :
         · exact has
       · exact has
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_dig_typed os_vault_v2_sm_os_vlt_v2_sm_can_sign_ack_typed
-    simp only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, w0, w1, w5, w6, wm]
+    simp +decide only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, wl]
     split
     · omega
     · split
@@ -194,7 +194,7 @@ private theorem step_ack_valid (s : V2State) (a : V2Action) (hi : V2Inv s) (ha :
     have hnot6 : ¬(a.op = 6 ∧ s.fin = 1 ∧ 0 ≤ s.ep ∧ s.ep < 4503599627370495) := by
       intro h6
       unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ep_typed at hepeq
-      simp only [W hop, W hf.1, W hf.2.1, w0, w1, w6, wm] at hepeq
+      simp +decide only [W hop, W hf.1, W hf.2.1, wl] at hepeq
       split at hepeq
       · have h1k : inFix61 1 := by unfold inFix61; omega
         have hadd := W_add hf.1 h1k (by unfold inFix61; omega)
@@ -203,7 +203,7 @@ private theorem step_ack_valid (s : V2State) (a : V2Action) (hi : V2Inv s) (ha :
         apply hneg; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
     constructor
     · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_sent_typed os_vault_v2_sm_os_vlt_v2_sm_can_sign_ack_typed
-      simp only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, w0, w1, w5, w6, wm]
+      simp +decide only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, wl]
       split
       · rename_i h1; simp only [Bool.and_eq_true, decide_eq_true_eq] at h1; omega
       · split
@@ -212,7 +212,7 @@ private theorem step_ack_valid (s : V2State) (a : V2Action) (hi : V2Inv s) (ha :
           · exact hs1
         · exact hs1
     · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_dig_typed os_vault_v2_sm_os_vlt_v2_sm_can_sign_ack_typed
-      simp only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, w0, w1, w5, w6, wm]
+      simp +decide only [W hop, W hf.1, W hf.2.1, W hf.2.2.2.2.2.2.1, W hf.2.2.1, W hcd, wl]
       split
       · rename_i h1; simp only [Bool.and_eq_true, decide_eq_true_eq] at h1; omega
       · split
@@ -227,11 +227,7 @@ private theorem step_floor_mono (s : V2State) (a : V2Action) (hi : V2Inv s) (ha 
   rcases hi with ⟨_, _, _, _, hfl, _, _, _, _, _, _, _⟩
   rcases ha with ⟨hop, _, hnf, _, _⟩
   unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_floor_typed os_vault_v2_sm_os_vlt_v2_sm_can_compact_typed
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  simp only [W hop, W hf.2.1, W hf.2.2.2.2.1, W hnf, W hf.2.2.2.2.2.2.2.2.2.2.2.1, w0, w1, w3, wm]
+  simp +decide only [W hop, W hf.2.1, W hf.2.2.2.2.1, W hnf, W hf.2.2.2.2.2.2.2.2.2.2.2.1, wl]
   by_cases h3 : a.op = 3
   · simp only [h3, ↓reduceDIte, Bool.and_eq_true, decide_eq_true_eq]
     split <;> omega
@@ -246,17 +242,11 @@ private theorem step_hw_mono (s : V2State) (a : V2Action) (hi : V2Inv s) (ha : V
   have hf := inv_fix hi
   rcases hi with ⟨_, _, _, _, _, _, _, hha, hhv, hhsc, _, _⟩
   rcases ha with ⟨hop, _, _, _, hscn⟩
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w8 : aFxWrap 8 = 8 := rfl
-  have w9 : aFxWrap 9 = 9 := rfl
-  have w48 : aFxWrap 48 = 48 := rfl
-  have wu32 : aFxWrap 4294967295 = 4294967295 := rfl
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_hw_act_typed; simp only [W hop]; split <;> omega
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_hw_vmk_typed; simp only [W hop]; split <;> omega
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_hw_sc_typed os_vault_v2_sm_os_vlt_v2_sm_hw_unlock_ok_typed
-    simp only [W hop, W hf.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.1, W hscn, w0, w1, w8, w48, wu32]
+    simp +decide only [W hop, W hf.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.1, W hscn, wl]
     by_cases h8 : a.op = 8
     · simp only [h8, ↓reduceDIte, Bool.and_eq_true, decide_eq_true_eq]
       split <;> omega
@@ -271,16 +261,6 @@ private theorem step_pool_ob_bounded (s : V2State) (a : V2Action) (hi : V2Inv s)
   have hf := inv_fix hi
   rcases hi with ⟨_, hfin, _, _, hfl, hrp, hen, _, _, _, ⟨hl0, ht0, hsum, ht256⟩, ⟨hob0, hob32⟩⟩
   rcases ha with ⟨hop, _, hnf, _, _⟩
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have w10 : aFxWrap 10 = 10 := rfl
-  have w32 : aFxWrap 32 = 32 := rfl
-  have w192 : aFxWrap 192 = 192 := rfl
-  have w256 : aFxWrap 256 = 256 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
   have h1k : inFix61 1 := by unfold inFix61; omega
   have hadd_lt := W_add hf.2.2.2.2.2.2.2.2.2.2.1 hf.2.2.2.2.2.2.2.2.2.2.2.1 (by unfold inFix61; omega)
   have hadd_l1 := W_add hf.2.2.2.2.2.2.2.2.2.2.1 h1k (by unfold inFix61; omega)
@@ -295,9 +275,9 @@ private theorem step_pool_ob_bounded (s : V2State) (a : V2Action) (hi : V2Inv s)
   constructor
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_live_typed os_vault_v2_sm_os_vlt_v2_sm_next_tomb_typed
            os_vault_v2_sm_os_vlt_v2_sm_can_emit_typed os_vault_v2_sm_os_vlt_v2_sm_can_compact_typed
-    simp only [W hop, W hf.2.2.2.2.2.2.1, W hf.2.2.2.2.2.1, W hf.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.2,
-               W hf.2.2.2.2.1, W hnf, W hf.2.2.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.1,
-               w0, w1, w2, w3, w32, w192, w256, wm, hadd_lt, hlt_w, hadd_l1, hsub_l1, hadd_t1, hsub_t1]
+    simp +decide only [W hop, W hf.2.2.2.2.2.2.1, W hf.2.2.2.2.2.1, W hf.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.2,
+               W hf.2.2.2.2.1, W hnf, W hf.2.2.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.1, hadd_lt, hlt_w,
+                 hadd_l1, hsub_l1, hadd_t1, hsub_t1, wl]
     by_cases h1 : a.op = 1
     · simp [h1, dite_t, Bool.and_eq_true, decide_eq_true_eq]
       split <;> omega
@@ -309,9 +289,8 @@ private theorem step_pool_ob_bounded (s : V2State) (a : V2Action) (hi : V2Inv s)
           split <;> omega
         · simp [h1, h2, h3, dite_t]; omega
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ob_typed os_vault_v2_sm_os_vlt_v2_sm_can_emit_typed
-    simp only [W hop, W hf.2.2.2.2.2.2.1, W hf.2.2.2.2.2.1, W hf.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.2,
-               W hf.2.2.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.1,
-               w0, w1, w2, w4, w10, w32, w192, w256, hadd_lt, hlt_w, hadd_o1, hsub_o1]
+    simp +decide only [W hop, W hf.2.2.2.2.2.2.1, W hf.2.2.2.2.2.1, W hf.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.2,
+               W hf.2.2.2.2.2.2.2.2.2.2.1, W hf.2.2.2.2.2.2.2.2.2.2.2.1, hadd_lt, hlt_w, hadd_o1, hsub_o1, wl]
     by_cases h1 : a.op = 1
     · simp [h1, dite_t, Bool.and_eq_true, decide_eq_true_eq]
       split <;> omega
@@ -453,31 +432,22 @@ theorem VS7_idempotent_cert_preserves_outbox (s : V2State) (hi : V2Inv s)
     s1.fin = 1 ∧ s1.ep = s.ep ∧ s1.ob = s.ob ∧ s1.live = s.live ∧
     s1.tomb = s.tomb ∧ s1.ackSent = s.ackSent ∧ s1.ackDig = s.ackDig ∧ s1.recPend = s.recPend := by
   have hf := inv_fix hi
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w3 : aFxWrap 3 = 3 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  have w6 : aFxWrap 6 = 6 := rfl
-  have w7 : aFxWrap 7 = 7 := rfl
-  have w10 : aFxWrap 10 = 10 := rfl
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_fin_typed
-    simp only [W hf.1, hop7, hf0, hc1, w0, w1, w6, w7]; rfl
+    simp +decide only [W hf.1, hop7, hf0, hc1, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ep_typed
-    simp only [W hf.1, W hf.2.1, hop7, w6]; rfl
+    simp +decide only [W hf.1, W hf.2.1, hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ob_typed
-    simp only [hop7, w1, w2, w4, w10]; rfl
+    simp +decide only [hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_live_typed
-    simp only [hop7, w1, w2]; rfl
+    simp +decide only [hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_tomb_typed
-    simp only [hop7, w2, w3]; rfl
+    simp +decide only [hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_sent_typed
-    simp only [W hf.1, W hf.2.1, hop7, w5, w6]; rfl
+    simp +decide only [W hf.1, W hf.2.1, hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_ack_dig_typed
-    simp only [W hf.1, W hf.2.1, hop7, w5, w6]; rfl
+    simp +decide only [W hf.1, W hf.2.1, hop7, wl]; rfl
   · unfold v2Step os_vault_v2_sm_os_vlt_v2_sm_next_rec_pend_typed
-    simp only [hop7, w4]; rfl
+    simp +decide only [hop7, wl]; rfl
 
 end OsVaultV2StateSafety

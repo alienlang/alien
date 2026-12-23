@@ -36,6 +36,15 @@ set_option linter.unusedVariables false
 def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -66,21 +75,11 @@ theorem EXT1_ssh_sign_full_invariants
     rv = 1 /\ rsl = 1 /\ rdom = 18 /\ rk = 7 /\ rop = 32 /\
     rem = 1 /\ rdm = 1 /\ rbe = 1 /\ rle = 1 /\ rde = 1 /\ rdec = 1 /\
     1 <= nm /\ nm <= rexp /\ expk = 0 := by
-  unfold os_vault_ext_access_os_vlt_ext_ssh_sign_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w4 : aFxWrap 4 = 4 := rfl
-  have w7 : aFxWrap 7 = 7 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have w18 : aFxWrap 18 = 18 := rfl
-  have w32 : aFxWrap 32 = 32 := rfl
-  have w4096 : aFxWrap 4096 = 4096 := rfl
-  simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10,
-             W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19,
-             W h20, W h21, W h22, w0, w1, w2, w4, w7, w16, w18, w32, w4096,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-  omega
+  simp +decide only [os_vault_ext_access_os_vlt_ext_ssh_sign_ok_typed, wl, W h1, W h2, W h3, W h4, W h5, W h6, W h7,
+    W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19, W h20, W h21, W h22, aFxAddInt,
+    aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem EXT2_ssh_agent_dom13_never_signs
     {ber sl ck alg hm pok cl rv rsl rdom rk rop rem rdm rbe rle rde rdec nm rexp expk : Int} :
@@ -131,20 +130,9 @@ theorem EXT6_webauthn_create_common_invariants
      (uvr = 1 /\ cdom = 19 /\ uvrm = 1 /\ uvsl = 1 /\ uvlk = 1 /\ rv = 1 /\
       1 <= nm /\ nm <= pnm /\ pnm <= rexp /\ uts <= pnm /\ fl = 69)) := by
   unfold os_vault_ext_access_os_vlt_ext_webauthn_create_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w5 : aFxWrap 5 = 5 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  have w64 : aFxWrap 64 = 64 := rfl
-  have w65 : aFxWrap 65 = 65 := rfl
-  have w69 : aFxWrap 69 = 69 := rfl
-  have w128 : aFxWrap 128 = 128 := rfl
-  have w300k : aFxWrap 300000 = 300000 := rfl
-  simp only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10,
+  simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10,
              W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19,
-             w0, w1, w5, w16, w19, w64, w65, w69, w128, w300k,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
   rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcdj, hunt⟩, hag⟩, hcid⟩, hrpm⟩, hcl1⟩, hcl2⟩, hul1⟩, hul2⟩, hbranch⟩
   refine ⟨hcdj, hunt, hag, hcid, hrpm, hcl1, hcl2, hul1, hul2, ?_⟩
   rcases hbranch with hA | hB
@@ -203,17 +191,10 @@ theorem EXT12_tls13_relay_full_invariants
     (h : os_vault_ext_access_os_vlt_ext_tls13_relay_ok_typed sl txg ph pl cl hs = true) :
     sl = 1 /\ txg = 1 /\ ph = 1 /\ 16 <= pl /\ pl <= 132000 /\
     1 <= cl /\ cl <= 16384 /\ 100 <= hs /\ hs <= 599 := by
-  unfold os_vault_ext_access_os_vlt_ext_tls13_relay_ok_typed at h
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have w100 : aFxWrap 100 = 100 := rfl
-  have w599 : aFxWrap 599 = 599 := rfl
-  have w16384 : aFxWrap 16384 = 16384 := rfl
-  have w132000 : aFxWrap 132000 = 132000 := rfl
-  simp only [W h1, W h2, W h3, W h4, W h5, W h6,
-             w1, w16, w100, w599, w16384, w132000,
-             Bool.and_eq_true, decide_eq_true_eq] at h
-  omega
+  simp +decide only [os_vault_ext_access_os_vlt_ext_tls13_relay_ok_typed, wl, W h1, W h2, W h3, W h4, W h5, W h6,
+    aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem EXT13_tls13_stale_tx_guard_blocks_nonce_reuse
     {sl ph pl cl hs : Int} :

@@ -38,32 +38,26 @@ private theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := 
     rw [hmod]
     split <;> omega
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem wneg1 : aFxWrap (-1) = -1 := rfl
 private theorem w0 : aFxWrap 0 = 0 := rfl
 private theorem w1 : aFxWrap 1 = 1 := rfl
-private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
 private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w16 : aFxWrap 16 = 16 := rfl
-private theorem w21 : aFxWrap 21 = 21 := rfl
-private theorem w24 : aFxWrap 24 = 24 := rfl
-private theorem w32 : aFxWrap 32 = 32 := rfl
 private theorem w60 : aFxWrap 60 = 60 := rfl
 private theorem w64 : aFxWrap 64 = 64 := rfl
 private theorem w1024 : aFxWrap 1024 = 1024 := rfl
 private theorem w1200 : aFxWrap 1200 = 1200 := rfl
 private theorem w8192 : aFxWrap 8192 = 8192 := rfl
 private theorem w16384 : aFxWrap 16384 = 16384 := rfl
-private theorem w60000 : aFxWrap 60000 = 60000 := rfl
 private theorem w65535 : aFxWrap 65535 = 65535 := rfl
-private theorem w262144 : aFxWrap 262144 = 262144 := rfl
-private theorem w2097152 : aFxWrap 2097152 = 2097152 := rfl
-private theorem wlo32 : aFxWrap 4294967295 = 4294967295 := rfl
-private theorem wchacha : aFxWrap 281474976710655 = 281474976710655 := rfl
-private theorem wmaxpn : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 private theorem dite_false_true {P : Prop} [Decidable P] {b : Bool} :
     ((if _ : P then b else false) = true) <-> (P /\ b = true) := by
@@ -75,14 +69,14 @@ private theorem dite_true_eq_true {P : Prop} [Decidable P] {b : Bool} :
 
 private theorem flag_iff {x : Int} (hx : inFix61 x) :
     os_net_quic_access_os_net_quic_flag_p_typed x = true <-> (x = 0 \/ x = 1) := by
-  simp only [os_net_quic_access_os_net_quic_flag_p_typed, aFxWrap_of_inFix61 hx, w0, w1,
-             Bool.or_eq_true, decide_eq_true_eq]
+  simp +decide only [os_net_quic_access_os_net_quic_flag_p_typed, aFxWrap_of_inFix61 hx,
+             Bool.or_eq_true, decide_eq_true_eq, wl]
 
 private theorem pn_valid_iff {pn : Int} (hpn : inFix61 pn) :
     os_net_quic_access_os_net_quic_pn_valid_p_typed pn = true <->
       (0 <= pn /\ pn < 4503599627370495) := by
-  simp only [os_net_quic_access_os_net_quic_pn_valid_p_typed, os_net_quic_access_quic_max_pn_typed,
-             aFxWrap_of_inFix61 hpn, w0, wmaxpn, dite_false_true, decide_eq_true_eq]
+  simp +decide only [os_net_quic_access_os_net_quic_pn_valid_p_typed, os_net_quic_access_quic_max_pn_typed,
+             aFxWrap_of_inFix61 hpn, dite_false_true, decide_eq_true_eq, wl]
 
 private theorem add_inFix61 {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (hab : inFix61 (a + b)) :
     aFxAddInt a b = a + b := by
@@ -114,7 +108,7 @@ theorem Q1a_pn_reconstruct_bounds_and_exhaustion
       os_net_quic_access_pn_window_size_typed pn_bits = 16777216 \/
       os_net_quic_access_pn_window_size_typed pn_bits = 4294967296 := by
     unfold os_net_quic_access_pn_window_size_typed
-    rw [aFxWrap_of_inFix61 hb, w8, w16, w24, w32]
+    simp +decide only [aFxWrap_of_inFix61 hb, wl]
     by_cases h8 : pn_bits = 8
     . simp only [h8, ↓reduceDIte]; exact Or.inr (Or.inl trivial)
     . simp only [h8, ↓reduceDIte]
@@ -136,10 +130,8 @@ theorem Q1a_pn_reconstruct_bounds_and_exhaustion
     have hge : 0 <= Int.emod x 2305843009213693952 :=
       Int.emod_nonneg x (by omega)
     dsimp only; split <;> omega
-  have hbounds :
-      let r := os_net_quic_access_os_net_quic_pn_reconstruct_typed largest_pn trunc_pn pn_bits
-      r = -1 \/ (0 <= r /\ r < 4503599627370495) := by
-    dsimp only
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . dsimp only
     unfold os_net_quic_access_os_net_quic_pn_reconstruct_typed
     dsimp only
     by_cases hw_neg : aFxWrap (os_net_quic_access_pn_window_size_typed pn_bits) < aFxWrap 0
@@ -153,8 +145,8 @@ theorem Q1a_pn_reconstruct_bounds_and_exhaustion
                            decide (aFxWrap trunc_pn >= aFxWrap (os_net_quic_access_pn_window_size_typed pn_bits))) = true
         . simp only [ht_bad, ↓reduceDIte]; exact Or.inl trivial
         . have ht_rng : 0 <= trunc_pn /\ trunc_pn < os_net_quic_access_pn_window_size_typed pn_bits := by
-            simp only [aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 hwin_in, w0,
-                       Bool.or_eq_true, decide_eq_true_eq] at ht_bad
+            simp +decide only [aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 hwin_in,
+                       Bool.or_eq_true, decide_eq_true_eq, wl] at ht_bad
             omega
           simp only [ht_bad, Bool.false_eq_true, ↓reduceDIte]
           by_cases hl_m1 : aFxWrap largest_pn = aFxWrap (-1)
@@ -173,31 +165,24 @@ theorem Q1a_pn_reconstruct_bounds_and_exhaustion
             by_cases hv : os_net_quic_access_os_net_quic_pn_valid_p_typed cand1 = true
             . simp only [hv, ↓reduceDIte]; exact Or.inr ((pn_valid_iff hc_in).mp hv)
             . simp only [hv, ↓reduceDIte]; exact Or.inl rfl
-  have hbad_bits :
-      (pn_bits ≠ 8 /\ pn_bits ≠ 16 /\ pn_bits ≠ 24 /\ pn_bits ≠ 32) ->
-      os_net_quic_access_os_net_quic_pn_reconstruct_typed largest_pn trunc_pn pn_bits = -1 := by
-    rintro ⟨h8, h16, h24, h32⟩
+  . intro (.intro h8 (.intro h16 (.intro h24 h32)))
     have hw : os_net_quic_access_pn_window_size_typed pn_bits = -1 := by
       unfold os_net_quic_access_pn_window_size_typed
-      simp only [aFxWrap_of_inFix61 hb, w8, w16, w24, w32, h8, h16, h24, h32, ↓reduceDIte]
+      simp +decide only [aFxWrap_of_inFix61 hb, h8, h16, h24, h32, reduceDIte, wl]
     unfold os_net_quic_access_os_net_quic_pn_reconstruct_typed
     rw [hw]
-    simp only [wneg1, w0, show (-1 : Int) < 0 by omega, ↓reduceDIte]
-  have hbad_lpn :
-      (largest_pn < -1 \/ largest_pn >= 4503599627370495) ->
-      os_net_quic_access_os_net_quic_pn_reconstruct_typed largest_pn trunc_pn pn_bits = -1 := by
-    intro hbad
+    simp +decide only [wneg1, show (-1 : Int) < 0 by omega, reduceDIte, wl]
+  . intro hbad
     unfold os_net_quic_access_os_net_quic_pn_reconstruct_typed
     dsimp only
     split
     . rfl
     . have hlbad : (if _h : aFxWrap largest_pn < aFxWrap (-1) then true
                     else decide (aFxWrap largest_pn >= aFxWrap os_net_quic_access_quic_max_pn_typed)) = true := by
-        simp only [os_net_quic_access_quic_max_pn_typed, aFxWrap_of_inFix61 hl, wneg1, wmaxpn,
-                   dite_true_eq_true, decide_eq_true_eq]
+        simp +decide only [os_net_quic_access_quic_max_pn_typed, aFxWrap_of_inFix61 hl, wneg1,
+                   dite_true_eq_true, decide_eq_true_eq, wl]
         exact hbad
       simp only [hlbad, ↓reduceDIte]
-  exact ⟨hbounds, hbad_bits, hbad_lpn⟩
 
 theorem Q1b_replay_window_rejects_exhausted_duplicate_and_stale
     (largest_pn window_mask win_lo win_hi pn : Int)
@@ -212,11 +197,8 @@ theorem Q1b_replay_window_rejects_exhausted_duplicate_and_stale
     ((0 <= pn /\ pn <= largest_pn /\ largest_pn < 4503599627370495 /\ largest_pn - pn >= 64) ->
       os_net_quic_access_os_net_quic_replay_ok_typed largest_pn window_mask pn = false /\
       os_net_quic_access_os_net_quic_pn_replay_ok_typed largest_pn win_lo win_hi pn = false) := by
-  have hexh :
-      (pn < 0 \/ pn >= 4503599627370495) ->
-      os_net_quic_access_os_net_quic_replay_ok_typed largest_pn window_mask pn = false /\
-      os_net_quic_access_os_net_quic_pn_replay_ok_typed largest_pn win_lo win_hi pn = false := by
-    intro hbad
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro hbad
     have hinv : os_net_quic_access_os_net_quic_pn_valid_p_typed pn = false := by
       apply Bool.eq_false_iff.mpr; intro ht; have := (pn_valid_iff hpn).mp ht; omega
     constructor
@@ -224,11 +206,7 @@ theorem Q1b_replay_window_rejects_exhausted_duplicate_and_stale
       simp only [hinv, Bool.not_false, ↓reduceDIte]
     . unfold os_net_quic_access_os_net_quic_pn_replay_ok_typed
       simp only [hinv, Bool.not_false, ↓reduceDIte]
-  have hdup :
-      (largest_pn >= 0 /\ pn = largest_pn) ->
-      os_net_quic_access_os_net_quic_replay_ok_typed largest_pn window_mask pn = false /\
-      os_net_quic_access_os_net_quic_pn_replay_ok_typed largest_pn win_lo win_hi pn = false := by
-    rintro ⟨hge, heq⟩
+  . intro (.intro hge heq)
     subst heq
     have hsub0 : aFxSubInt pn pn = 0 := by
       rw [sub_inFix61 hpn hpn (by unfold inFix61; omega)]; omega
@@ -252,11 +230,7 @@ theorem Q1b_replay_window_rejects_exhausted_duplicate_and_stale
         . split
           . rfl
           . split <;> simp
-  have hstale :
-      (0 <= pn /\ pn <= largest_pn /\ largest_pn < 4503599627370495 /\ largest_pn - pn >= 64) ->
-      os_net_quic_access_os_net_quic_replay_ok_typed largest_pn window_mask pn = false /\
-      os_net_quic_access_os_net_quic_pn_replay_ok_typed largest_pn win_lo win_hi pn = false := by
-    rintro ⟨hpn0, hle, hlmax, hdiff⟩
+  . intro (.intro hpn0 (.intro hle (.intro hlmax hdiff)))
     have hsub : aFxSubInt largest_pn pn = largest_pn - pn :=
       sub_inFix61 hl hpn (by unfold inFix61; omega)
     have hsub_in : inFix61 (largest_pn - pn) := by unfold inFix61; omega
@@ -285,7 +259,6 @@ theorem Q1b_replay_window_rejects_exhausted_duplicate_and_stale
         . split
           . rfl
           . split <;> simp
-  exact ⟨hexh, hdup, hstale⟩
 
 -- ---------------------------------------------------------------------------
 -- Q2: Client Initial Padding, Pre-Verified TX Budget, PTO Probes & Spin Bit = 0
@@ -408,45 +381,27 @@ theorem Q3_flow_control_max_streams_and_final_size
         has_final prev_final next_final max_recvd = true ->
       (0 <= max_recvd /\ max_recvd <= next_final /\ next_final <= 262144 /\
        (has_final = 1 -> next_final = prev_final))) := by
-  have hflow :
-      os_net_quic_access_os_net_quic_flow_ok_typed sent peer_max recvd local_max = true <->
-      (0 <= sent /\ sent <= peer_max /\ peer_max <= 4503599627370495 /\
-       0 <= recvd /\ recvd <= local_max /\ local_max <= 2097152) := by
-    simp only [os_net_quic_access_os_net_quic_flow_ok_typed,
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . simp +decide only [os_net_quic_access_os_net_quic_flow_ok_typed,
                os_net_quic_access_quic_max_pn_typed, os_net_quic_access_quic_local_max_data_typed,
                aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
-               aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
-               w0, wmaxpn, w2097152, dite_false_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, dite_false_true, decide_eq_true_eq, wl]
     constructor <;> intro h <;> omega
-  have hms :
-      os_net_quic_access_os_net_quic_max_streams_ok_typed
-        prev_max next_max cum_opened active_cnt active_cap = true <->
-      (0 <= prev_max /\ prev_max <= next_max /\ next_max <= 4503599627370495 /\
-       0 <= cum_opened /\ cum_opened <= next_max /\
-       0 <= active_cnt /\ active_cnt <= active_cap) := by
-    simp only [os_net_quic_access_os_net_quic_max_streams_ok_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_max_streams_ok_typed,
                os_net_quic_access_quic_max_pn_typed,
                aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
-               aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9,
-               w0, wmaxpn, dite_false_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, dite_false_true, decide_eq_true_eq, wl]
     constructor <;> intro h <;> omega
-  have hfin :
-      os_net_quic_access_os_net_quic_final_size_ok_typed
-        has_final prev_final next_final max_recvd = true ->
-      (0 <= max_recvd /\ max_recvd <= next_final /\ next_final <= 262144 /\
-       (has_final = 1 -> next_final = prev_final)) := by
-    intro h
-    simp only [os_net_quic_access_os_net_quic_final_size_ok_typed,
+  . intro h
+    simp +decide only [os_net_quic_access_os_net_quic_final_size_ok_typed,
                os_net_quic_access_quic_local_stream_max_data_typed,
                aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11,
-               aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13,
-               w0, w1, w262144, dite_false_true] at h
+               aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13, dite_false_true, wl] at h
     rcases h with ⟨_, _, hle_cap, hmr0, hmr_le, hif⟩
     refine ⟨hmr0, hmr_le, hle_cap, ?_⟩
     intro hf1
     simp only [hf1, ↓reduceDIte, decide_eq_true_eq] at hif
     exact hif
-  exact ⟨hflow, hms, hfin⟩
 
 -- ---------------------------------------------------------------------------
 -- Q4 & Q5: RFC 9002 PTO Ceiling & K4 Exact-Peer Path Lock
@@ -456,18 +411,18 @@ theorem Q4_rfc9002_pto_ceiling_and_probe_cap
     (pto_ms probes : Int) (hp : inFix61 pto_ms) (hpr : inFix61 probes) :
     os_net_quic_access_os_net_quic_pto_ok_typed pto_ms probes = true <->
       (1 <= pto_ms /\ pto_ms <= 60000 /\ 0 <= probes /\ probes <= 6) := by
-  simp only [os_net_quic_access_os_net_quic_pto_ok_typed,
+  simp +decide only [os_net_quic_access_os_net_quic_pto_ok_typed,
              os_net_quic_access_quic_pto_max_ms_typed, os_net_quic_access_quic_max_pto_probes_typed,
-             aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hpr, w0, w1, w6, w60000,
-             dite_false_true, decide_eq_true_eq]
+             aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hpr,
+             dite_false_true, decide_eq_true_eq, wl]
 
 theorem Q5_k4_exact_peer_path_lock
     (src_ip_match src_port_match : Int) (hi : inFix61 src_ip_match) (hp : inFix61 src_port_match) :
     os_net_quic_access_os_net_quic_path_ok_typed src_ip_match src_port_match = true <->
       (src_ip_match = 1 /\ src_port_match = 1) := by
-  simp only [os_net_quic_access_os_net_quic_path_ok_typed,
-             aFxWrap_of_inFix61 hi, aFxWrap_of_inFix61 hp, w1,
-             Bool.and_eq_true, decide_eq_true_eq]
+  simp +decide only [os_net_quic_access_os_net_quic_path_ok_typed,
+             aFxWrap_of_inFix61 hi, aFxWrap_of_inFix61 hp,
+             Bool.and_eq_true, decide_eq_true_eq, wl]
 
 -- ---------------------------------------------------------------------------
 -- Q6: Zero Post-Revocation / Post-Close Emission & OrderlyCloseAuth
@@ -492,22 +447,22 @@ theorem Q6_zero_post_revocation_emission_and_orderly_close_auth
       (slot_live = 1 /\ lease_ok = 1 /\ net_ep_match = 1 /\ quarantined = 0 /\
        tls_mode_is_pin = 1 /\ (orderly_close_auth = 0 \/ orderly_close_auth = 1))) := by
   refine ⟨?_, ?_, ?_⟩
-  . simp only [os_net_quic_access_os_net_quic_tx_auth_ok_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_tx_auth_ok_typed,
                os_net_quic_access_quic_state_initial_sent_typed,
                os_net_quic_access_quic_state_established_typed,
                aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hsl, aFxWrap_of_inFix61 hl,
-               aFxWrap_of_inFix61 hne, aFxWrap_of_inFix61 hq, w0, w1, w3,
-               dite_false_true, decide_eq_true_eq]
-  . simp only [os_net_quic_access_os_net_quic_close_emit_ok_typed,
+               aFxWrap_of_inFix61 hne, aFxWrap_of_inFix61 hq,
+               dite_false_true, decide_eq_true_eq, wl]
+  . simp +decide only [os_net_quic_access_os_net_quic_close_emit_ok_typed,
                os_net_quic_access_quic_state_initial_sent_typed,
                os_net_quic_access_quic_state_closing_typed,
                aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hsl, aFxWrap_of_inFix61 hl,
                aFxWrap_of_inFix61 hne, aFxWrap_of_inFix61 hq,
-               aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 hc, w0, w1, w4,
-               dite_false_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 hc,
+               dite_false_true, decide_eq_true_eq, wl]
   . unfold os_net_quic_access_os_net_quic_post_ok_typed
-    rw [aFxWrap_of_inFix61 hsl, aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hne,
-        aFxWrap_of_inFix61 hq, aFxWrap_of_inFix61 htls, w0, w1]
+    simp +decide only [aFxWrap_of_inFix61 hsl, aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hne,
+        aFxWrap_of_inFix61 hq, aFxWrap_of_inFix61 htls, wl]
     simp only [dite_false_true, flag_iff ho]
 
 -- ---------------------------------------------------------------------------
@@ -529,21 +484,20 @@ theorem Q7a_bounded_stream_concurrency_and_uni_caps
       ((is_critical = 1 -> 0 <= crit_cnt /\ crit_cnt < 3) /\
        (is_critical = 0 -> 0 <= unknown_cnt /\ unknown_cnt < 4))) := by
   constructor
-  . simp only [os_net_quic_access_os_net_quic_stream_admit_ok_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_stream_admit_ok_typed,
                os_net_quic_access_quic_max_bidi_streams_typed, os_net_quic_access_quic_max_pn_typed,
                aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-               aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w0, w1, w8, wmaxpn,
-               dite_false_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5,
+               dite_false_true, decide_eq_true_eq, wl]
     constructor <;> intro h <;> omega
   . intro h
     unfold os_net_quic_access_os_net_quic_uni_admit_ok_typed at h
     by_cases hfl : os_net_quic_access_os_net_quic_flag_p_typed is_critical = true
     . have hic := (flag_iff h6).mp hfl
-      simp only [hfl, Bool.not_true, Bool.false_eq_true, ↓reduceDIte,
+      simp +decide only [hfl, Bool.not_true, Bool.false_eq_true, reduceDIte,
                  os_net_quic_access_quic_max_crit_uni_streams_typed,
                  os_net_quic_access_quic_max_unknown_uni_streams_typed,
-                 aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
-                 w0, w1, w3, w4] at h
+                 aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, wl] at h
       constructor
       . intro h1'; subst h1'
         simp only [↓reduceDIte, dite_false_true, decide_eq_true_eq] at h; omega
@@ -582,34 +536,17 @@ theorem Q7b_retry_vn_and_stateless_reset_guards
         peer_path is_short fixed_bit dgram_len pkt_proc tok_match = true <->
       (peer_path = 1 /\ is_short = 1 /\ fixed_bit = 1 /\
        21 <= dgram_len /\ pkt_proc = 0 /\ tok_match = 1)) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  . simp only [os_net_quic_access_os_net_quic_retry_ok_typed,
-               os_net_quic_access_quic_state_initial_sent_typed,
-               aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-               aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
-               aFxWrap_of_inFix61 h7, w0, w1, w1024, Bool.and_eq_true, decide_eq_true_eq]
-    constructor <;> intro h <;> omega
-  . intro h
-    simp only [os_net_quic_access_os_net_quic_retry_tp_ok_typed,
-               aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9,
-               aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11,
-               w1, Bool.and_eq_true, decide_eq_true_eq] at h
-    rcases h with ⟨⟨⟨_, hi⟩, ho⟩, hif⟩
-    refine ⟨hi, ho, ?_⟩
-    intro hr1
-    simp only [hr1, ↓reduceDIte, decide_eq_true_eq] at hif
-    exact hif
-  . simp only [os_net_quic_access_os_net_quic_vn_ok_typed,
-               os_net_quic_access_quic_state_initial_sent_typed,
-               aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
-               aFxWrap_of_inFix61 h12, aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14,
-               w0, w1, Bool.and_eq_true, decide_eq_true_eq]
-    constructor <;> intro h <;> omega
-  . simp only [os_net_quic_access_os_net_quic_stateless_reset_ok_typed,
-               os_net_quic_access_quic_stateless_reset_min_len_typed,
-               aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h16, aFxWrap_of_inFix61 h17,
-               aFxWrap_of_inFix61 h18, aFxWrap_of_inFix61 h19, aFxWrap_of_inFix61 h20,
-               w0, w1, w21, dite_false_true, decide_eq_true_eq]
+  simp +decide only [os_net_quic_access_os_net_quic_retry_ok_typed, os_net_quic_access_os_net_quic_retry_tp_ok_typed,
+    os_net_quic_access_os_net_quic_vn_ok_typed, os_net_quic_access_os_net_quic_stateless_reset_ok_typed,
+    os_net_quic_access_quic_state_initial_sent_typed, os_net_quic_access_quic_stateless_reset_min_len_typed, wl,
+    wneg1, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
+    aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
+    aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12,
+    aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14, aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h16,
+    aFxWrap_of_inFix61 h17, aFxWrap_of_inFix61 h18, aFxWrap_of_inFix61 h19, aFxWrap_of_inFix61 h20, aFxAddInt,
+    aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- Q8: ALL THREE Ordering Guards, Moving [cur_min, cur_max] Dispatch,
@@ -634,20 +571,16 @@ theorem Q8a_three_ordering_guards_and_prev_cur_separation
        cand_epoch = rx_epoch + 1 /\
        0 <= cand_pn /\ cand_pn < 4503599627370495 /\
        prev_max < cur_min /\ cur_min <= cur_max /\ cur_max < cand_pn)) := by
-  have hcur :
-      os_net_quic_access_os_net_quic_cur_commit_ok_typed pn prev_max cur_min cur_max = true ->
-      (0 <= pn /\ pn < 4503599627370495 /\ prev_max < pn /\
-       ((cur_min = -1 /\ cur_max = -1 /\ prev_max = -1) \/
-        (prev_max < cur_min /\ cur_min <= cur_max))) := by
-    intro h
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro h
     unfold os_net_quic_access_os_net_quic_cur_commit_ok_typed at h
     by_cases hpv : os_net_quic_access_os_net_quic_pn_valid_p_typed pn = true
     . have hpn_b := (pn_valid_iff hpn).mp hpv
-      simp only [hpv, Bool.not_true, Bool.false_eq_true, ↓reduceDIte,
+      simp +decide only [hpv, Bool.not_true, Bool.false_eq_true, reduceDIte,
                  os_net_quic_access_quic_max_pn_typed,
                  aFxWrap_of_inFix61 hpn, aFxWrap_of_inFix61 hpm,
                  aFxWrap_of_inFix61 hcmn, aFxWrap_of_inFix61 hcmx,
-                 wneg1, wmaxpn] at h
+                 wneg1, wl] at h
       by_cases hpm_bad : (if _h : prev_max < -1 then true else decide (prev_max >= 4503599627370495)) = true
       . simp only [hpm_bad, ↓reduceDIte, Bool.false_eq_true] at h
       . simp only [hpm_bad, ↓reduceDIte] at h
@@ -661,36 +594,24 @@ theorem Q8a_three_ordering_guards_and_prev_cur_separation
     . have hpv_f : os_net_quic_access_os_net_quic_pn_valid_p_typed pn = false :=
         Bool.eq_false_iff.mpr hpv
       simp only [hpv_f, Bool.not_false, ↓reduceDIte, Bool.false_eq_true] at h
-  have hprev :
-      os_net_quic_access_os_net_quic_prev_commit_ok_typed pn prev_max cur_min prev_key_live = true <->
-      (prev_key_live = 1 /\ 0 <= pn /\ pn < 4503599627370495 /\
-       0 <= prev_max /\ prev_max < cur_min /\ cur_min < 4503599627370495 /\ pn < cur_min) := by
-    simp only [os_net_quic_access_os_net_quic_prev_commit_ok_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_prev_commit_ok_typed,
                dite_false_true, pn_valid_iff hpn, pn_valid_iff hpm, pn_valid_iff hcmn,
                aFxWrap_of_inFix61 hpn, aFxWrap_of_inFix61 hpm,
-               aFxWrap_of_inFix61 hcmn, aFxWrap_of_inFix61 hpkl, w1, decide_eq_true_eq]
+               aFxWrap_of_inFix61 hcmn, aFxWrap_of_inFix61 hpkl, decide_eq_true_eq, wl]
     constructor <;> intro h <;> omega
-  have hku :
-      os_net_quic_access_os_net_quic_ku_commit_ok_typed
-        token_valid rx_epoch cand_epoch cand_pn prev_max cur_min cur_max = true ->
-      (token_valid = 1 /\ 0 <= rx_epoch /\ rx_epoch < 4503599627370495 /\
-       cand_epoch = rx_epoch + 1 /\
-       0 <= cand_pn /\ cand_pn < 4503599627370495 /\
-       prev_max < cur_min /\ cur_min <= cur_max /\ cur_max < cand_pn) := by
-    intro h
-    simp only [os_net_quic_access_os_net_quic_ku_commit_ok_typed,
+  . intro h
+    simp +decide only [os_net_quic_access_os_net_quic_ku_commit_ok_typed,
                os_net_quic_access_quic_max_pn_typed,
                dite_false_true, pn_valid_iff hcpn, pn_valid_iff hcmn, pn_valid_iff hcmx,
                aFxWrap_of_inFix61 htv, aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hce,
                aFxWrap_of_inFix61 hcpn, aFxWrap_of_inFix61 hpm,
                aFxWrap_of_inFix61 hcmn, aFxWrap_of_inFix61 hcmx,
-               wneg1, w0, w1, wmaxpn, decide_eq_true_eq] at h
+               wneg1, decide_eq_true_eq, wl] at h
     rcases h with ⟨ht1, hre0, hre_lt, hce_eq, hcpn_b, _, _, _, _, hpm_lt, hcm_le, hcand_gt⟩
     have hadd : aFxAddInt rx_epoch 1 = rx_epoch + 1 :=
       add_inFix61 hre (by unfold inFix61; omega) (by unfold inFix61; omega)
     rw [hadd, aFxWrap_of_inFix61 (by unfold inFix61; omega)] at hce_eq
     exact ⟨ht1, hre0, hre_lt, hce_eq, hcpn_b.1, hcpn_b.2, hpm_lt, hcm_le, hcand_gt⟩
-  exact ⟨hcur, hprev, hku⟩
 
 theorem Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject
     (pkt_phase cur_rx_phase pn prev_max cur_min cur_max prev_key_live : Int)
@@ -706,11 +627,8 @@ theorem Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject
     (os_net_quic_access_os_net_quic_rx_ku_dispatch_typed
         pkt_phase cur_rx_phase pn prev_max cur_min cur_max prev_key_live = 3 ->
       (pkt_phase ≠ cur_rx_phase /\ pn > cur_max /\ prev_max < cur_min /\ cur_min <= cur_max)) := by
-  have hinterior :
-      (pkt_phase ≠ cur_rx_phase /\ cur_min <= pn /\ pn <= cur_max) ->
-      os_net_quic_access_os_net_quic_rx_ku_dispatch_typed
-        pkt_phase cur_rx_phase pn prev_max cur_min cur_max prev_key_live = 0 := by
-    rintro ⟨hneq, hge, hle⟩
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro (.intro hneq (.intro hge hle))
     unfold os_net_quic_access_os_net_quic_rx_ku_dispatch_typed
     simp only [os_net_quic_access_quic_rx_disp_reject_typed,
                aFxWrap_of_inFix61 hpp, aFxWrap_of_inFix61 hcp, aFxWrap_of_inFix61 hpn,
@@ -724,11 +642,7 @@ theorem Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject
       . simp only [c2, Bool.false_eq_true, ↓reduceDIte]
         by_cases c3 : (decide (cur_min < aFxWrap 0) || decide (cur_max < aFxWrap 0)) = true <;>
           simp only [c3, Bool.false_eq_true, ↓reduceDIte]
-  have hdisp2 :
-      os_net_quic_access_os_net_quic_rx_ku_dispatch_typed
-        pkt_phase cur_rx_phase pn prev_max cur_min cur_max prev_key_live = 2 ->
-      (pkt_phase ≠ cur_rx_phase /\ pn < cur_min /\ prev_key_live = 1) := by
-    intro h
+  . intro h
     unfold os_net_quic_access_os_net_quic_rx_ku_dispatch_typed at h
     simp only [os_net_quic_access_quic_rx_disp_reject_typed,
                os_net_quic_access_quic_rx_disp_cur_typed,
@@ -767,11 +681,7 @@ theorem Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject
                 by_cases c6a : (if _h : aFxWrap prev_max >= aFxWrap (-1) then if _h : os_net_quic_access_os_net_quic_pn_valid_p_typed cur_min = true then if _h : os_net_quic_access_os_net_quic_pn_valid_p_typed cur_max = true then if _h : aFxWrap prev_max < cur_min then decide (cur_min <= cur_max) else false else false else false else false) = true <;>
                   simp only [c6a, Bool.false_eq_true, ↓reduceDIte] at h <;> omega
               . simp only [c6, ↓reduceDIte] at h; omega
-  have hdisp3 :
-      os_net_quic_access_os_net_quic_rx_ku_dispatch_typed
-        pkt_phase cur_rx_phase pn prev_max cur_min cur_max prev_key_live = 3 ->
-      (pkt_phase ≠ cur_rx_phase /\ pn > cur_max /\ prev_max < cur_min /\ cur_min <= cur_max) := by
-    intro h
+  . intro h
     unfold os_net_quic_access_os_net_quic_rx_ku_dispatch_typed at h
     simp only [os_net_quic_access_quic_rx_disp_reject_typed,
                os_net_quic_access_quic_rx_disp_cur_typed,
@@ -806,7 +716,6 @@ theorem Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject
                   exact ⟨c3, c6, hpm_lt, hcm_le⟩
                 . simp only [c6a, Bool.false_eq_true, ↓reduceDIte] at h; omega
               . simp only [c6, ↓reduceDIte] at h; omega
-  exact ⟨hinterior, hdisp2, hdisp3⟩
 
 theorem Q8c_peer_tx_ku_local_tx_ku_prev_retain_and_aead_lifetime_ledger
     (rx_ku_next tx_ku hs_conf tx_acked rx_ku elapsed_ms pto_ms prev_pkts
@@ -834,20 +743,20 @@ theorem Q8c_peer_tx_ku_local_tx_ku_prev_retain_and_aead_lifetime_ledger
        (fail_cnt < fail_limit -> next_cnt = fail_cnt + 1) /\
        (fail_cnt >= fail_limit -> next_cnt = fail_limit))) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  . simp only [os_net_quic_access_os_net_quic_peer_tx_ku_required_p_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_peer_tx_ku_required_p_typed,
                os_net_quic_access_quic_max_pn_typed,
-               aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, w0, w1, wmaxpn,
-               dite_false_true, decide_eq_true_eq]
-  . simp only [os_net_quic_access_os_net_quic_local_tx_ku_ok_typed,
+               aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+               dite_false_true, decide_eq_true_eq, wl]
+  . simp +decide only [os_net_quic_access_os_net_quic_local_tx_ku_ok_typed,
                os_net_quic_access_quic_max_pn_typed,
                aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
-               aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h5, w0, w1, wmaxpn,
-               dite_false_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h5,
+               dite_false_true, decide_eq_true_eq, wl]
   . intro h
-    simp only [os_net_quic_access_os_net_quic_prev_key_retain_ok_typed,
+    simp +decide only [os_net_quic_access_os_net_quic_prev_key_retain_ok_typed,
                os_net_quic_access_quic_pto_max_ms_typed, os_net_quic_access_quic_prev_key_max_pkts_typed,
-               aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8,
-               w0, w1, w64, w60000, dite_false_true, decide_eq_true_eq] at h
+               aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, dite_false_true,
+                 decide_eq_true_eq, wl] at h
     rcases h with ⟨he0, hp1, hp60, hle3, hpp0, hpp64⟩
     have h2p : aFxAddInt pto_ms pto_ms = pto_ms + pto_ms :=
       add_inFix61 h7 h7 (by unfold inFix61; omega)
@@ -855,15 +764,15 @@ theorem Q8c_peer_tx_ku_local_tx_ku_prev_retain_and_aead_lifetime_ledger
       add_inFix61 h7 (by unfold inFix61; omega) (by unfold inFix61; omega)
     rw [h2p, h3p, aFxWrap_of_inFix61 (by unfold inFix61; omega)] at hle3
     omega
-  . simp only [os_net_quic_access_os_net_quic_aead_limit_ok_typed,
+  . simp +decide only [os_net_quic_access_os_net_quic_aead_limit_ok_typed,
                os_net_quic_access_quic_aead_limit_chacha_typed,
-               aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, w0, w1, wchacha,
-               dite_false_true, decide_eq_true_eq]
-  . simp only [os_net_quic_access_os_net_quic_aead_fail_ok_typed,
+               aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10,
+               dite_false_true, decide_eq_true_eq, wl]
+  . simp +decide only [os_net_quic_access_os_net_quic_aead_fail_ok_typed,
                os_net_quic_access_quic_aead_fail_limit_typed,
-               aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12, w0, w1, w1024,
-               dite_false_true, decide_eq_true_eq]
-  . rintro ⟨hfc0, hfc_le, hfl1, hfl1024⟩
+               aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12,
+               dite_false_true, decide_eq_true_eq, wl]
+  . intro (.intro hfc0 (.intro hfc_le (.intro hfl1 hfl1024)))
     dsimp only
     have hval :
         os_net_quic_access_os_net_quic_aead_fail_inc_typed fail_cnt fail_limit =
