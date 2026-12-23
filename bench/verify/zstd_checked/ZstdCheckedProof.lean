@@ -82,8 +82,9 @@ private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     rfl
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (zstd_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (zstd_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold zstd_checked_meta_fail_typed
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
     zstd_checked_zstd_meta_rc_typed (zstd_checked_meta_fail_typed mt e) = e := by
@@ -93,7 +94,8 @@ private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64Ve
   simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
              show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-  exact meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
+  unfold zstd_checked_meta_fail_typed
+  exact meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)
 
 private theorem meta_write_rc_typed (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
