@@ -19,8 +19,8 @@
   (a5 u64))
 
 ;; Counts zero bytes in buf[0..n) for pool/DMA free-frame accounting.
-(def kt_w1_count_zero_u8 ((buf (slice u8)) (n i64)) -> i64
-  (if (or (slice-null? buf) (< n 0) (< (len buf) n))
+(def- w1_count_zero_u8 ((buf (slice u8)) (n i64)) -> i64
+  (if (or (< n 0) (< (len buf) n))
     (return 0))
   (let ((i i64 0)
         (cnt i64 0))
@@ -31,8 +31,8 @@
     (return cnt)))
 
 ;; Counts free shared reply tickets (state == 0) across slots 0..55 of g_tickets.
-(def kt_w1_count_free_tickets ((tickets (slice u8))) -> i64
-  (if (or (slice-null? tickets) (< (len tickets) 11648))
+(def- w1_count_free_tickets ((tickets (slice u8))) -> i64
+  (if (< (len tickets) 11648)
     (return 0))
   (let ((i i64 0)
         (cnt i64 0))
@@ -43,8 +43,8 @@
     (return cnt)))
 
 ;; Shortens expires_ns on live shared tickets matching reply_tok (by_req=0) or req_dom_id (by_req=1).
-(def kt_w1_shorten_tickets ((tickets (slice u8 mut)) (by_req i64) (key i64) (new_exp i64)) -> i64
-  (if (or (slice-null? tickets) (< (len tickets) 11648))
+(def- w1_shorten_tickets ((tickets (slice u8 mut)) (by_req i64) (key i64) (new_exp i64)) -> i64
+  (if (< (len tickets) 11648)
     (return 0))
   (let ((i i64 0)
         (n i64 0))
@@ -60,8 +60,8 @@
     (return n)))
 
 ;; Marks the first free shared reply ticket with dirty provenance fields and returns its index, or -1.
-(def kt_w1_dirty_free_ticket ((tickets (slice u8 mut))) -> i64
-  (if (or (slice-null? tickets) (< (len tickets) 11648))
+(def- w1_dirty_free_ticket ((tickets (slice u8 mut))) -> i64
+  (if (< (len tickets) 11648)
     (return -1))
   (let ((i i64 0))
     (while (< i 56)
@@ -74,18 +74,9 @@
       (set! i (+ i 1)))
     (return -1)))
 
-;; Returns 1 if reply ticket idx still has non-zero req_prov_pending or pending_obj_cls, else 0.
-(def kt_w1_check_ticket_dirty ((tickets (slice u8)) (idx i64)) -> i64
-  (if (or (slice-null? tickets) (< idx 0) (>= idx 56) (< (len tickets) 11648))
-    (return 1))
-  (let ((o i64 (* idx 208)))
-    (if (or (!= (at tickets (+ o 72)) 0) (!= (at tickets (+ o 73)) 0))
-      (return 1))
-    (return 0)))
-
 ;; Saturates the first 8 shared reply tickets for DOM_FILES -> DOM_BLK_DRV and returns updated tok counter.
-(def kt_w1_saturate_tickets ((tickets (slice u8 mut)) (files_gen i64) (exp_ns i64) (tok_base i64)) -> i64
-  (if (or (slice-null? tickets) (< (len tickets) 1664))
+(def- w1_saturate_tickets ((tickets (slice u8 mut)) (files_gen i64) (exp_ns i64) (tok_base i64)) -> i64
+  (if (< (len tickets) 1664)
     (return tok_base))
   (let ((i i64 0)
         (tok i64 tok_base))
@@ -102,41 +93,92 @@
       (set! i (+ i 1)))
     (return tok)))
 
-;; Packs one 32-byte live IpcDesc32 descriptor into out[0..32).
-(def kt_w1_pack_desc32 ((out (slice u8 mut)) (msg i64) (src_dom i64) (src_gen i64) (rtok i64)) -> i64
-  (if (or (slice-null? out) (< (len out) 32))
-    (return 0))
-  (put-u64! out 0 msg)
-  (put-u32! out 8 src_dom)
-  (put-u32! out 12 1)
-  (put-u64! out 16 src_gen)
-  (put-u64! out 24 rtok)
-  (return 1))
-
-;; Fills all bytes of buf with (val & 0xff).
-(def kt_w1_fill_u8 ((buf (slice u8 mut)) (val i64)) -> i64
-  (if (slice-null? buf)
-    (return 0))
+;; Fills all bytes of buf with (val & 0xff) (check=0) or returns first mismatching index / -1 (check=1).
+(def- w1_byte_scan ((buf (slice u8 mut)) (val i64) (is_check i64)) -> i64
   (let ((b i64 (bit-and val 0xff))
         (n i64 (len buf))
         (i i64 0))
     (while (< i n)
-      (put! buf i b)
+      (if (= is_check 0)
+        (put! buf i b)
+        (if (!= (at buf i) b)
+          (return i)))
       (set! i (+ i 1)))
-    (return n)))
+    (return (if (= is_check 0) n -1))))
 
-;; Returns the first index in buf whose byte != (val & 0xff), or -1 if all match.
-(def kt_w1_check_u8 ((buf (slice u8)) (val i64)) -> i64
+;; Appends unsigned decimal val followed by newline to dst[off..cap) and NUL-terminates.
+(def- w1_append_u64_nl ((dst (slice u8 mut)) (off i64) (cap i64) (val i64)) -> i64
+  (let ((n i64 0)
+        (v i64 val)
+        (start i64 off))
+    (if (= v 0)
+      (progn
+        (if (< off (- cap 2))
+          (progn (put! dst off 48) (set! off (+ off 1)))))
+      (progn
+        (while (and (!= v 0) (< off (- cap 2)))
+          (put! dst off (+ 48 (urem v 10)))
+          (set! off (+ off 1))
+          (set! v (udiv v 10)))
+        (let ((lo i64 start)
+              (hi i64 (- off 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at dst lo)))
+              (put! dst lo (at dst hi))
+              (put! dst hi tmp))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))))
+    (if (< off (- cap 1))
+      (progn (put! dst off 10) (set! off (+ off 1))))
+    (put! dst off 0)
+    (return off)))
+
+;; Unified Wave-1 buffer helper (op 0=count_zero, 1=count_free_tkt, 6=fill_u8, 7=check_u8, 8=append_u64_nl).
+(def kt_w1_mem_op ((op i64) (buf (slice u8 mut)) (a0 i64)) -> i64
   (if (slice-null? buf)
     (return 0))
-  (let ((b i64 (bit-and val 0xff))
-        (n i64 (len buf))
-        (i i64 0))
-    (while (< i n)
-      (if (!= (at buf i) b)
-        (return i))
-      (set! i (+ i 1)))
-    (return -1)))
+  (cond
+    ((= op 0) (return (call-leaf w1_count_zero_u8 buf a0)))
+    ((= op 1) (return (call-leaf w1_count_free_tickets buf)))
+    ((= op 6) (return (call-leaf w1_byte_scan buf a0 0)))
+    ((= op 8)
+     (let ((n i64 (len buf))
+           (i i64 0))
+       (while (and (< i n) (!= (at buf i) 0))
+         (set! i (+ i 1)))
+       (return (call-leaf w1_append_u64_nl buf i n a0))))
+    (else (return (call-leaf w1_byte_scan buf a0 1)))))
+
+;; Executes Wave-1 act==11 ticket/free-count ops under frame_lock and returns updated g_next_reply_tok.
+(def kt_w1_ticket_op ((ctx (slice u8 mut)) (tickets (slice u8 mut))
+                      (fown (slice u8)) (down (slice u8))
+                      (now_ns i64) (next_tok i64)) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) 1168) (slice-null? tickets) (< (len tickets) 11648))
+    (return next_tok))
+  (let ((a0 i64 (field-get W1Ctx a0 ctx 0))
+        (a1 i64 (field-get W1Ctx a1 ctx 0))
+        (a2 i64 (field-get W1Ctx a2 ctx 0)))
+    (cond
+      ((= a0 0)
+       (field-put! W1Ctx rc ctx 0 (call-leaf w1_count_zero_u8 fown 4096))
+       (field-put! W1Ctx out1 ctx 0 (call-leaf w1_count_zero_u8 down 768))
+       (field-put! W1Ctx out2 ctx 0 (call-leaf w1_count_free_tickets tickets))
+       (return next_tok))
+      ((or (= a0 1) (= a0 2))
+       (field-put! W1Ctx rc ctx 0
+         (call-leaf w1_shorten_tickets tickets (if (= a0 2) 1 0) a1 (+ now_ns a2)))
+       (return next_tok))
+      ((= a0 3)
+       (field-put! W1Ctx rc ctx 0 (call-leaf w1_dirty_free_ticket tickets))
+       (return next_tok))
+      ((= a0 4)
+       (let ((o i64 (* a1 208)))
+         (field-put! W1Ctx rc ctx 0
+           (if (or (< a1 0) (>= a1 56) (!= (at tickets (+ o 72)) 0) (!= (at tickets (+ o 73)) 0)) 1 0)))
+       (return next_tok))
+      ((= a0 5)
+       (return (call-leaf w1_saturate_tickets tickets a1 (+ now_ns 5000000000) next_tok)))
+      (else (return next_tok)))))
 
 ;; Zeroes n bytes at dst[off..off+n).
 (def- w1_zero ((dst (slice u8 mut)) (off i64) (n i64)) -> i64
@@ -214,11 +256,11 @@
   (field-put! W1Ctx a0 ctx 0 detail)
   (return 1))
 
-;; Emits W1_ACT_PASS(0) with message string id and optional trailing number (has_num != 0).
+;; Emits W1_ACT_PASS(0) with message string id and optional trailing decimal number + newline.
 (def- w1_pass ((ctx (slice u8 mut)) (id i64) (has_num i64) (val i64)) -> i64
-  (call-leaf w1_load_str ctx id)
-  (field-put! W1Ctx a0 ctx 0 has_num)
-  (field-put! W1Ctx a1 ctx 0 val)
+  (let ((n i64 (call-leaf w1_load_str ctx id)))
+    (if (!= has_num 0)
+      (call-leaf w1_append_u64_nl ctx (+ 288 n) 448 val)))
   (return 0))
 
 ;; Packs a 1-dependency struct svc_ready_obs (104 B) at ctx.buf (offset 1040).
@@ -1153,35 +1195,244 @@
          (if (!= da db) (return (call-leaf w1_fail ctx 165 (- db da))))
          (return (call-leaf w1_pass ctx 166 0 0)))))))
 
-;; Advances the Wave-1 adversarial test FSM by one step and returns the next W1_ACT_* code.
-(def kt_w1_step ((ctx (slice u8 mut))) -> i64
-  (if (or (slice-null? ctx) (< (len ctx) 1168))
-    (return 1))
-  (let ((mode i64 (field-get W1Ctx mode ctx 0))
-        (pc i64 (field-get W1Ctx pc ctx 0))
-        (rc i64 (field-get W1Ctx rc ctx 0))
-        (o1 i64 (field-get W1Ctx out1 ctx 0))
-        (o2 i64 (field-get W1Ctx out2 ctx 0))
-        (o3 i64 (field-get W1Ctx out3 ctx 0)))
+;; Sign-extends a 32-bit unsigned value loaded from struct dom to i64.
+(def- w1_sext32 ((v i64)) -> i64
+  (if (!= (bit-and v 0x80000000) 0)
+    (return (bit-or v -4294967296)))
+  (return v))
+
+;; Completes an active Wave-1 sub-FSM, restoring ret_pc and return outputs.
+(def- w1_sub_done ((ctx (slice u8 mut)) (rc i64) (o1 i64) (o2 i64) (o3 i64)) -> i64
+  (call-leaf w1_rs ctx 16 0)
+  (field-put! W1Ctx pc ctx 0 (call-leaf w1_rg ctx 17))
+  (field-put! W1Ctx rc ctx 0 rc)
+  (field-put! W1Ctx out1 ctx 0 o1)
+  (field-put! W1Ctx out2 ctx 0 o2)
+  (field-put! W1Ctx out3 ctx 0 o3)
+  (return -1))
+
+;; Advances Wave-1 IPC sub-FSMs: sub 1=drain_ring, 2=poll_recv_timeout, 6=enter_wait.
+(def- w1_sub_ipc ((ctx (slice u8 mut)) (sub i64) (ph i64)
+                  (rc i64) (o1 i64) (o2 i64) (o3 i64)) -> i64
+  (let ((d i64 (call-leaf w1_rg ctx 19))
+        (npc i64 (call-leaf w1_rg ctx 17)))
     (cond
-      ((= mode 132) (return (call-leaf w1_m132 ctx pc rc o1 o2)))
-      ((= mode 133)
-       (if (< pc 18)
-         (return (call-leaf w1_m133_a ctx pc rc o1 o2)))
-       (return (call-leaf w1_m133_b ctx pc rc o1 o2)))
-      ((= mode 175)
+      ((= sub 1)
+       (let ((i i64 (call-leaf w1_rg ctx 20)))
+         (if (= ph 0)
+           (progn
+             (if (= rc -11) (return (call-leaf w1_sub_done ctx 0 0 0 0)))
+             (if (!= o2 0)
+               (progn
+                 (call-leaf w1_rs ctx 18 1)
+                 (return (call-leaf w1_act ctx npc 8 0 d 1 o2 1 0))))))
+         (set! i (+ i 1))
+         (if (>= i 32) (return (call-leaf w1_sub_done ctx 0 0 0 0)))
+         (call-leaf w1_rs ctx 20 i)
+         (call-leaf w1_rs ctx 18 0)
+         (return (call-leaf w1_act ctx npc 9 1 d 0 0 0 0))))
+      ((= sub 2)
        (cond
-         ((< pc 20) (return (call-leaf w1_m175_ring ctx pc rc)))
-         ((< pc 45) (return (call-leaf w1_m175_a ctx pc rc o1 o2 o3)))
-         ((< pc 70) (return (call-leaf w1_m175_b ctx pc rc o1 o2 o3)))
-         ((< pc 95) (return (call-leaf w1_m175_c ctx pc rc o1 o3)))
-         ((< pc 120) (return (call-leaf w1_m175_d ctx pc rc o1 o2)))
-         (else (return (call-leaf w1_m175_e ctx pc rc o2)))))
-      ((= mode 176) (return (call-leaf w1_m176 ctx pc rc o1)))
-      ((= mode 181)
-       (if (< pc 24)
-         (return (call-leaf w1_m181_a ctx pc rc o1 o3)))
-       (return (call-leaf w1_m181_b ctx pc rc o1 o3)))
-      ((= mode 182) (return (call-leaf w1_m182 ctx pc rc)))
-      ((= mode 183) (return (call-leaf w1_m183 ctx pc rc o1 o2)))
-      (else (return (call-leaf w1_fail ctx 0 mode))))))
+         ((= ph 0)
+          (call-leaf w1_rs ctx 23 rc)
+          (call-leaf w1_rs ctx 11 (* (call-leaf w1_rg ctx 20) o1))
+          (call-leaf w1_rs ctx 18 1)
+          (return (call-leaf w1_act ctx npc 9 1 d 0 0 0 0)))
+         ((= ph 1)
+          (call-leaf w1_rs ctx 12 rc)
+          (call-leaf w1_rs ctx 13 o1)
+          (call-leaf w1_rs ctx 14 o2)
+          (call-leaf w1_rs ctx 15 o3)
+          (if (!= rc -11)
+            (if (!= o2 0)
+              (progn
+                (call-leaf w1_rs ctx 18 3)
+                (return (call-leaf w1_act ctx npc 8 0 d 1 o2 1 0)))
+              (return (call-leaf w1_sub_done ctx rc o1 o2 o3))))
+          (call-leaf w1_rs ctx 18 2)
+          (return (call-leaf w1_act ctx npc 3 0 2 0 0 0 0)))
+         ((= ph 2)
+          (if (u< (- rc (call-leaf w1_rg ctx 23)) (call-leaf w1_rg ctx 11))
+            (progn
+              (call-leaf w1_rs ctx 18 1)
+              (return (call-leaf w1_act ctx npc 9 1 d 0 0 0 0))))
+          (return (call-leaf w1_sub_done ctx -11 0 0 0)))
+         (else
+          (return (call-leaf w1_sub_done ctx (call-leaf w1_rg ctx 12) (call-leaf w1_rg ctx 13)
+                    (call-leaf w1_rg ctx 14) (call-leaf w1_rg ctx 15))))))
+      (else
+       (if (= ph 0)
+         (progn
+           (if (!= rc -11) (return (call-leaf w1_sub_done ctx -1 0 0 0)))
+           (call-leaf w1_rs ctx 18 1)
+           (return (call-leaf w1_act ctx npc 7 3 d 0 0 0 0))))
+       (return (call-leaf w1_sub_done ctx rc 0 0 0))))))
+
+;; Advances Wave-1 wait/poll/push16 sub-FSMs: sub 3=wait_exit, 4=poll_blk_status, 5=push16_shorten.
+(def- w1_sub_misc ((ctx (slice u8 mut)) (doms (slice u8)) (sub i64) (ph i64)
+                   (rc i64) (o1 i64)) -> i64
+  (let ((d i64 (call-leaf w1_rg ctx 19))
+        (npc i64 (call-leaf w1_rg ctx 17)))
+    (cond
+      ((= sub 3)
+       (cond
+         ((= ph 0)
+          (call-leaf w1_rs ctx 23 rc)
+          (call-leaf w1_rs ctx 11 (* (call-leaf w1_rg ctx 20) o1))
+          (call-leaf w1_rs ctx 18 1)
+          (return (call-leaf w1_act ctx npc 4 3 0 0 0 0 0)))
+         ((= ph 1)
+          (let ((doff i64 (* d 1256)))
+            (if (= (load-u32 doms (+ doff 72)) 0)
+              (let ((ec i64 (call-leaf w1_sext32 (load-u32 doms (+ doff 84)))))
+                (return (call-leaf w1_sub_done ctx
+                          (if (and (= (load-u32 doms (+ doff 80)) 1) (= ec 0)) 1 0) ec 0 0)))))
+          (call-leaf w1_rs ctx 18 2)
+          (return (call-leaf w1_act ctx npc 3 0 2 0 0 0 0)))
+         (else
+          (if (u< (- rc (call-leaf w1_rg ctx 23)) (call-leaf w1_rg ctx 11))
+            (progn
+              (call-leaf w1_rs ctx 18 1)
+              (return (call-leaf w1_act ctx npc 4 3 0 0 0 0 0))))
+          (let ((ec i64 (call-leaf w1_sext32 (load-u32 doms (+ (* d 1256) 84)))))
+            (return (call-leaf w1_sub_done ctx 0 ec 0 0))))))
+      ((= sub 4)
+       (cond
+         ((= ph 0)
+          (call-leaf w1_rs ctx 23 rc)
+          (call-leaf w1_rs ctx 11 (* (call-leaf w1_rg ctx 20) o1))
+          (call-leaf w1_rs ctx 18 1)
+          (return (call-leaf w1_act ctx npc 14 0 d 2 2 0 0)))
+         ((= ph 1)
+          (if (!= rc -11) (return (call-leaf w1_sub_done ctx rc 0 0 0)))
+          (call-leaf w1_rs ctx 18 2)
+          (return (call-leaf w1_act ctx npc 3 0 3 0 0 0 0)))
+         (else
+          (if (u<= (- rc (call-leaf w1_rg ctx 23)) (call-leaf w1_rg ctx 11))
+            (progn
+              (call-leaf w1_rs ctx 18 1)
+              (return (call-leaf w1_act ctx npc 14 0 d 2 2 0 0))))
+          (return (call-leaf w1_sub_done ctx -11 0 0 0)))))
+      (else
+       (if (= ph 0)
+         (progn
+           (call-leaf w1_rs ctx 23 rc)
+           (call-leaf w1_rs ctx 11 (* d o1))
+           (call-leaf w1_rs ctx 18 1)
+           (return (call-leaf w1_act ctx npc 3 0 3 0 0 0 0))))
+       (if (u< (- rc (call-leaf w1_rg ctx 23)) (call-leaf w1_rg ctx 11))
+         (return (call-leaf w1_act ctx npc 3 0 3 0 0 0 0)))
+       (return (call-leaf w1_sub_done ctx 0 0 0 0))))))
+
+;; Intercepts pure reads and multi-step Wave-1 actions; returns -1 to keep stepping or >=0 for C.
+(def- w1_intercept ((ctx (slice u8 mut)) (doms (slice u8 mut)) (st (slice u8))
+                    (kcs (slice u8)) (act i64)) -> i64
+  (let ((a0 i64 (field-get W1Ctx a0 ctx 0))
+        (a1 i64 (field-get W1Ctx a1 ctx 0))
+        (a2 i64 (field-get W1Ctx a2 ctx 0))
+        (a3 i64 (field-get W1Ctx a3 ctx 0))
+        (a4 i64 (field-get W1Ctx a4 ctx 0))
+        (npc i64 (field-get W1Ctx pc ctx 0)))
+    (cond
+      ((and (= act 3) (= a1 0))
+       (call-leaf w1_rs ctx 16 7) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a0)
+       (return (call-leaf w1_act ctx npc 3 0 1 0 0 0 0)))
+      ((and (= act 7) (= a0 2))
+       (field-put! W1Ctx rc ctx 0 (load-u32 st (* a1 256)))
+       (return -1))
+      ((and (= act 7) (= a0 3))
+       (call-leaf w1_rs ctx 16 6) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a1)
+       (return (call-leaf w1_act ctx npc 9 1 a1 0 0 0 0)))
+      ((and (= act 9) (= a0 2))
+       (call-leaf w1_rs ctx 16 1) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a1) (call-leaf w1_rs ctx 20 0)
+       (return (call-leaf w1_act ctx npc 9 1 a1 0 0 0 0)))
+      ((and (= act 9) (= a0 3))
+       (call-leaf w1_rs ctx 16 2) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a1) (call-leaf w1_rs ctx 20 a2)
+       (return (call-leaf w1_act ctx npc 3 0 1 0 0 0 0)))
+      ((and (= act 10) (= a0 3))
+       (let ((sgen i64 (load-u64 doms (+ (* a2 1256) 400))))
+         (call-leaf w1_pack_ent ctx 0x2000 40 sgen 0)
+         (return (call-leaf w1_act ctx npc 11 6 a1 a3 a4 0 0))))
+      ((and (= act 10) (= a0 4))
+       (let ((ro i64 (+ (* a1 1256) 456)))
+         (field-put! W1Ctx rc ctx 0 (if (!= (load-u32 doms (+ ro 4)) (load-u32 doms ro)) 1 0)))
+       (return -1))
+      ((and (= act 11) (= a0 5))
+       (field-put! W1Ctx a1 ctx 0 (load-u64 doms (+ (* a1 1256) 400)))
+       (return 11))
+      ((and (= act 12) (= a0 0))
+       (let ((doff i64 (* a1 1256)))
+         (field-put! W1Ctx rc ctx 0 (load-u64 doms (+ doff 400)))
+         (field-put! W1Ctx out1 ctx 0 (load-u64 doms (+ doff 408)))
+         (field-put! W1Ctx out3 ctx 0 (load-u32 doms (+ doff 396))))
+       (return 12))
+      ((and (= act 12) (= a0 2))
+       (field-put! W1Ctx out1 ctx 0 (load-u64 kcs 48))
+       (field-put! W1Ctx out2 ctx 0 (load-u64 kcs 32))
+       (return 12))
+      ((and (= act 12) (= a0 3))
+       (let ((doff i64 (+ (* a1 1256) 432)))
+         (field-put! W1Ctx rc ctx 0 (load-u32 doms doff))
+         (if (!= a2 0) (put-u32! doms doff a3)))
+       (return -1))
+      ((and (= act 12) (= a0 5))
+       (call-leaf w1_rs ctx 16 3) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a1) (call-leaf w1_rs ctx 20 a2)
+       (return (call-leaf w1_act ctx npc 3 0 1 0 0 0 0)))
+      ((and (= act 14) (= a0 1))
+       (call-leaf w1_rs ctx 16 4) (call-leaf w1_rs ctx 17 npc)
+       (call-leaf w1_rs ctx 18 0) (call-leaf w1_rs ctx 19 a1) (call-leaf w1_rs ctx 20 a2)
+       (return (call-leaf w1_act ctx npc 3 0 1 0 0 0 0)))
+      (else (return act)))))
+
+;; Dispatches one Wave-1 mode step by mode and pc.
+(def- w1_dispatch_mode ((ctx (slice u8 mut)) (mode i64) (pc i64)
+                        (rc i64) (o1 i64) (o2 i64) (o3 i64)) -> i64
+  (cond
+    ((= mode 132) (return (call-leaf w1_m132 ctx pc rc o1 o2)))
+    ((= mode 133)
+     (if (< pc 18) (return (call-leaf w1_m133_a ctx pc rc o1 o2)))
+     (return (call-leaf w1_m133_b ctx pc rc o1 o2)))
+    ((= mode 175)
+     (cond
+       ((< pc 20) (return (call-leaf w1_m175_ring ctx pc rc)))
+       ((< pc 45) (return (call-leaf w1_m175_a ctx pc rc o1 o2 o3)))
+       ((< pc 70) (return (call-leaf w1_m175_b ctx pc rc o1 o2 o3)))
+       ((< pc 95) (return (call-leaf w1_m175_c ctx pc rc o1 o3)))
+       ((< pc 120) (return (call-leaf w1_m175_d ctx pc rc o1 o2)))
+       (else (return (call-leaf w1_m175_e ctx pc rc o2)))))
+    ((= mode 176) (return (call-leaf w1_m176 ctx pc rc o1)))
+    ((= mode 181)
+     (if (< pc 24) (return (call-leaf w1_m181_a ctx pc rc o1 o3)))
+     (return (call-leaf w1_m181_b ctx pc rc o1 o3)))
+    ((= mode 182) (return (call-leaf w1_m182 ctx pc rc)))
+    ((= mode 183) (return (call-leaf w1_m183 ctx pc rc o1 o2)))
+    (else (return (call-leaf w1_fail ctx 0 mode)))))
+
+;; Advances the Wave-1 adversarial test FSM by one step and returns the next primitive C action code.
+(def kt_w1_step ((ctx (slice u8 mut)) (doms (slice u8 mut))
+                 (st (slice u8)) (kcs (slice u8))) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) 1168) (slice-null? doms) (< (len doms) 20096)
+          (slice-null? st) (< (len st) 8192) (slice-null? kcs) (< (len kcs) 336))
+    (return 1))
+  (while (= 1 1)
+    (let ((sub i64 (call-leaf w1_rg ctx 16))
+          (rc i64 (field-get W1Ctx rc ctx 0))
+          (o1 i64 (field-get W1Ctx out1 ctx 0))
+          (o2 i64 (field-get W1Ctx out2 ctx 0))
+          (o3 i64 (field-get W1Ctx out3 ctx 0)))
+      (if (!= sub 0)
+        (let* ((ph i64 (call-leaf w1_rg ctx 18))
+               (sa i64 (if (or (= sub 1) (= sub 2) (= sub 6))
+                         (call-leaf w1_sub_ipc ctx sub ph rc o1 o2 o3)
+                         (call-leaf w1_sub_misc ctx doms sub ph rc o1))))
+          (if (>= sa 0) (return sa)))
+        (let ((act i64 (call-leaf w1_dispatch_mode ctx (field-get W1Ctx mode ctx 0)
+                         (field-get W1Ctx pc ctx 0) rc o1 o2 o3)))
+          (let ((res i64 (call-leaf w1_intercept ctx doms st kcs act)))
+            (if (>= res 0) (return res)))))))
+  (return 1))
