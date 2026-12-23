@@ -38,6 +38,7 @@
           optim-ffi-upload-bytes optim-ffi-download-bytes optim-ffi-free optim-ffi-stats
           optim-adam-clippy-step! optim-adam-clippy-v3-step! optim-shampoo-create!
           optim-shampoo-step! optim-shampoo-destroy! optim-rowwise-adagrad-step!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_shampoo.h)
@@ -284,29 +285,6 @@
          (cons 'err "optim-rowwise-adagrad-step!: invalid lr/eps/weight-decay"))
         (t (cons 'ok t)))))
 
-  ;; Maps a V1 dtype name to its RT_FFI dtype code, or -1 when unknown.
-  (def- dtype-code ((dt str)) -> i64
-    (cond
-      ((equal dt "f32") 0)
-      ((equal dt "f64") 1)
-      ((equal dt "i32") 2)
-      ((equal dt "u32") 3)
-      ((equal dt "i64") 4)
-      ((equal dt "u64") 5)
-      ((equal dt "bool") 6)
-      ((equal dt "f16") 7)
-      ((equal dt "bf16") 8)
-      ((equal dt "u8") 9)
-      (t -1)))
-
-  ;; Element byte width of a validated RT_FFI dtype code.
-  (def- dtype-bytes ((code i64)) -> i64
-    (cond
-      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
-      ((or (fx= code 6) (fx= code 9)) 1)
-      ((or (fx= code 7) (fx= code 8)) 2)
-      (t 4)))
-
   ;; True when s contains NUL, LF, or CR bytes that cannot travel in a C string.
   (def- has-ctl-p ((txt str)) -> bool
     (or (fx>= (string-find txt "\n" 0) 0)
@@ -375,15 +353,15 @@
 
   ;; Allocates and uploads a tensor from raw little-endian bytes (str or u8-vec), returning (ok . handle).
   (def optim-ffi-upload-bytes ((ctx OptimFfiCtx) (dtype str) (numel i64) (raw any)) -> (pair sym any) !ffi
-    (let ((code (dtype-code dtype)))
+    (let ((code (_iu/ml-dtype-code dtype)))
       (cond
         ((not (optim-ffi-live-p ctx)) (dead-err "optim-ffi-upload-bytes"))
         ((fx< code 0) (cons 'err (cat "optim-ffi-upload-bytes: unknown dtype " dtype)))
         ((not (or (stringp raw) (u8-vecp raw)))
          (cons 'err "optim-ffi-upload-bytes: expected str or u8-vec"))
         ((or (fx< numel 0)
-             (not (fx= (fxmod (len raw) (dtype-bytes code)) 0))
-             (not (fx= (fx/ (len raw) (dtype-bytes code)) numel)))
+             (not (fx= (fxmod (len raw) (_iu/ml-dtype-bytes code)) 0))
+             (not (fx= (fx/ (len raw) (_iu/ml-dtype-bytes code)) numel)))
          (cons 'err "optim-ffi-upload-bytes: byte length mismatch"))
         (t
          (let* ((n (len raw))

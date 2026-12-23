@@ -17,15 +17,7 @@
           validate-batches-parallel validate-batches-parallel-full
           DictSeen dict-total dict-chunks-sum dict-cache-check dict-cache-update
           same-array-schema? dict-chunks-schema-ok? schema-totals bitmap-bytes bit-set? index-at offset-at buf-ok?)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; ---------------------------------------------------------------------------
   ;; Message framing
@@ -36,7 +28,7 @@
 
   ;; Decodes the Message of the metadata block [lo, hi) and checks that its body fits before end.
   (def- frame-body ((s str) (lo i64) (hi i64) (end i64) (lim m/Limits)) -> (r/Result Frame str)
-    (ok-let ((msg (m/parse-message s lo hi lim)))
+    (let-result ((msg (m/parse-message s lo hi lim)))
       (if (fx> (m/message-body msg) (fx- end hi)) (r/Err "arrow: truncated message body")
         (r/Ok (Framed msg hi (fx+ hi (m/message-body msg)))))))
 
@@ -66,7 +58,7 @@
             (t (let* ((w (bytes-u32-at s o)) (cont (fx= w 4294967295)) (pre (if cont 8 4))
                       (n (if cont (bytes-u32-at s (fx+ o 4)) w)))
                  (if (or (fx= n 0) (fx> n (fx- ml pre))) (r/Err "arrow: invalid block metadata length")
-                   (ok-let ((msg (m/parse-message s (fx+ o pre) (fx+ (fx+ o pre) n) lim)))
+                   (let-result ((msg (m/parse-message s (fx+ o pre) (fx+ (fx+ o pre) n) lim)))
                      (if (not (fx= (m/message-body msg) bl)) (r/Err "arrow: block body length mismatch")
                        (r/Ok (Framed msg (fx+ o ml) (fx+ (fx+ o ml) bl)))))))))))
 
@@ -421,7 +413,7 @@
     (let ((cost (job-cost j)))
       (cond ((fx< cost 0) (r/Err "arrow: invalid compressed buffer length prefix"))
             ((fx> cost (fx- (m/limits-bytes (body-lim b)) (cur-used c))) (r/Err "arrow: read exceeds the materialized byte limit"))
-            (t (ok-let ((x (run-job j)))
+            (t (let-result ((x (run-job j)))
                  (r/Ok (cons x (make-cur (cur-node c) (cur-buf c) (fx+ (cur-used c) cost) (cur-pre c) (cur-mode c) (cur-jobs c)))))))))
 
   ;; Resolves the next Buffer of the body: in bounds and 8-byte aligned; a pre-loaded or pre-decompressed buffer in pre
@@ -884,7 +876,7 @@
 
   ;; Full array validation: offsets/dictionary indices plus strict UTF-8 and bitmap null-count verification.
   (def- validate-array-full-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
-    (ok-let ((_b (validate-array-core a check-dict?))
+    (let-result ((_b (validate-array-core a check-dict?))
              (_n (check-null-count a)))
       (if (not (null (m/array-dict a)))
         (r/Ok t)
@@ -947,7 +939,7 @@
   ;; Validates scan-requiring arrays sequentially.
   (def- validate-scans-seq ((xs (list m/Array)) (check-dict? bool) (full? bool)) -> (r/Result bool str)
     (if (null xs) (r/Ok t)
-      (ok-let ((_v (if full? (validate-array-full-core (car xs) check-dict?) (validate-array-core (car xs) check-dict?))))
+      (let-result ((_v (if full? (validate-array-full-core (car xs) check-dict?) (validate-array-core (car xs) check-dict?))))
         (validate-scans-seq (cdr xs) check-dict? full?))))
 
   ;; Shared parallel/sequential batch scanner (full? nil: offsets + dict indices; t: plus UTF-8 + bitmap null counts).
@@ -1070,7 +1062,7 @@
       ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
       (t
        (let ((a (at xs i)) (i1 (fx+ i 1)))
-         (ok-let ((_a (if full? (validate-array-full a) (validate-array a))))
+         (let-result ((_a (if full? (validate-array-full a) (validate-array a))))
            (let* ((d (m/array-dict a)) (cs (m/array-children a)) (nd (fx+ depth 1))
                   (s1 (if (fx< i1 (len xs)) (cons (vec xs i1 depth) stk) stk)))
              (cond
@@ -1111,8 +1103,8 @@
   (def- finish-array ((a m/Array) (c Cur)) -> (r/Result (pair m/Array Cur) str)
     (case (cur-mode c)
       ((1) (r/Ok (cons a c)))
-      ((2) (ok-let ((_v (validate-array-struct-core a nil))) (r/Ok (cons a c))))
-      (else (ok-let ((_v (validate-array-core a nil))) (r/Ok (cons a c))))))
+      ((2) (let-result ((_v (validate-array-struct-core a nil))) (r/Ok (cons a c))))
+      (else (let-result ((_v (validate-array-core a nil))) (r/Ok (cons a c))))))
 
   ;; Buffer layout class of a type: 0 one data buffer, 1 offsets and data, 2 offsets and a child, 3 children only.
   (def- layout-kind ((ty m/DType)) -> i64
@@ -1124,7 +1116,7 @@
   (def- load-indices ((b Body) (f m/Field) (de m/DictEnc) (ds Dicts) (c Cur) (n i64) (nulls i64)) -> (r/Result (pair m/Array Cur) str)
     (let ((d (get-or (dicts-table ds) (m/dictenc-id de) nil)))
       (if (and (null d) (not (fx= (cur-mode c) 1))) (r/Err "arrow: record batch refers to a dictionary not yet read")
-        (ok-let ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v))))
+        (let-result ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v))))
           (finish-array (m/make-array (m/field-type f) n nulls (car v) (car ix) (m/empty-buf) (vec) d) (cdr ix))))))
 
   ;; Loads a leaf (non-container) non-dictionary field after its FieldNode.
@@ -1132,10 +1124,10 @@
     (let ((e (m/empty-buf)))
       (match ty
         ((m/TNull) (finish-array (m/make-array ty n nulls e e e (vec) nil) c))
-        (_ (ok-let ((v (take-validity b c nulls)))
+        (_ (let-result ((v (take-validity b c nulls)))
              (if (fx= (layout-kind ty) 0)
-               (ok-let ((d (take-buffer b (cdr v)))) (finish-array (m/make-array ty n nulls (car v) (car d) e (vec) nil) (cdr d)))
-               (ok-let ((o (take-buffer b (cdr v))) (d (take-buffer b (cdr o))))
+               (let-result ((d (take-buffer b (cdr v)))) (finish-array (m/make-array ty n nulls (car v) (car d) e (vec) nil) (cdr d)))
+               (let-result ((o (take-buffer b (cdr v))) (d (take-buffer b (cdr o))))
                  (finish-array (m/make-array ty n nulls (car v) (car o) (car d) (vec) nil) (cdr d)))))))))
 
   ;; Strictly self-tail-recursive field/array loader (O(1) Wasm32 stack under --wasm-no-tail-call).
@@ -1147,7 +1139,7 @@
           (let* ((fr (car stk))
                  (a (m/make-array (loadfrm-ty fr) (loadfrm-n fr) (loadfrm-nulls fr)
                                   (loadfrm-v fr) (loadfrm-o fr) (m/empty-buf) done nil)))
-            (ok-let ((x (finish-array a c)))
+            (let-result ((x (finish-array a c)))
               (load-loop b (loadfrm-pfs fr) (loadfrm-pi fr) ds (cdr x) (cons (car x) (loadfrm-pacc fr)) (cdr stk))))))
       (let ((h (body-hdr b)) (ni (cur-node c)))
         (if (fx>= ni (m/rbheader-node-count h)) (r/Err "arrow: missing field node")
@@ -1156,18 +1148,18 @@
             (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid field node"))
                   ((fx> n (m/limits-rows (body-lim b))) (r/Err "arrow: array exceeds the row limit"))
                   ((not (null de))
-                   (ok-let ((x (load-indices b f de ds c1 n nulls)))
+                   (let-result ((x (load-indices b f de ds c1 n nulls)))
                      (load-loop b fs i1 ds (cdr x) (cons (car x) acc) stk)))
                   (t (let* ((ty (m/field-type f)) (lk (layout-kind ty)))
                        (if (or (fx= lk 2) (fx= lk 3))
-                         (ok-let ((v (take-validity b c1 nulls)))
+                         (let-result ((v (take-validity b c1 nulls)))
                            (if (fx= lk 2)
-                             (ok-let ((o (take-buffer b (cdr v))))
+                             (let-result ((o (take-buffer b (cdr v))))
                                (load-loop b (m/field-children f) 0 ds (cdr o) nil
                                           (cons (make-loadfrm ty n nulls (car v) (car o) fs i1 acc) stk)))
                              (load-loop b (m/field-children f) 0 ds (cdr v) nil
                                         (cons (make-loadfrm ty n nulls (car v) (m/empty-buf) fs i1 acc) stk))))
-                         (ok-let ((x (load-leaf b ty c1 n nulls)))
+                         (let-result ((x (load-leaf b ty c1 n nulls)))
                            (load-loop b fs i1 ds (cdr x) (cons (car x) acc) stk)))))))))))
 
   ;; Loads the array of field f at the cursor: direct fast path for leaf and dictionary fields avoids wrapper vec/list allocs.
@@ -1183,7 +1175,7 @@
             (t (let ((ty (m/field-type f)))
                  (if (fx< (layout-kind ty) 2)
                    (load-leaf b ty (skip c 1 0) n nulls)
-                   (ok-let ((res (load-loop b (vec f) 0 ds c nil nil)))
+                   (let-result ((res (load-loop b (vec f) 0 ds c nil nil)))
                      (r/Ok (cons (at (car res) 0) (cdr res))))))))))))
 
   ;; Sums nodes and buffers over a schema's fields.
@@ -1209,7 +1201,7 @@
     (cond ((fx= i (len fs)) (r/Ok (cons out c)))
           ((and (not all?) (fx= (i32-vec-ref want i) 0))
            (load-top b fs want nil ds (skip c (m/count-nodes (at fs i)) (m/count-buffers (at fs i))) (fx+ i 1) out))
-          (t (ok-let ((x (load-field b (at fs i) ds c)))
+          (t (let-result ((x (load-field b (at fs i) ds c)))
                (if (not (fx= (m/array-length (car x)) (m/rbheader-length (body-hdr b)))) (r/Err "arrow: column length differs from the batch length")
                  (load-top b fs want all? ds (cdr x) (fx+ i 1) (vec-set out i (car x))))))))
 
@@ -1237,7 +1229,7 @@
         ((and (fx= (len sel) nf) (identity-sel? sel 0 nf))
          (load-top (make-body s start size h lim) fs (i32-vec-make 0 0) t ds c 0 (vec-make nf (dummy-array))))
         (t
-         (ok-let ((want (selection sel 0 (i32-vec-make nf 0)))
+         (let-result ((want (selection sel 0 (i32-vec-make nf 0)))
                   (got (load-top (make-body s start size h lim) fs want nil ds c 0 (vec-make nf (dummy-array)))))
            (r/Ok (cons (columns-in sel (car got) 0 (vec-make (len sel) (dummy-array))) (cdr got))))))))
 
@@ -1245,21 +1237,21 @@
   ;; and already charged) or decompressing them inline. Returns the batch and the updated materialized bytes.
   (def load-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (used i64)
                    (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
-    (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 0))))
+    (let-result ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 0))))
       (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
 
   ;; Like load-batch, validating all header, node, buffer alignment/bounds, and O(1) layout sizes while deferring
   ;; the O(N) monotonic-offset and dictionary-index scan (callers may run validate-batches-parallel afterward).
   (def load-batch-structural ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits)
                               (used i64) (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
-    (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 2))))
+    (let-result ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 2))))
       (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
 
   ;; The decompression jobs (by buffer index, in order) that loading the selected columns would run.
   (def plan-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (lim m/Limits))
     -> (r/Result (list (pair i64 Job)) str)
     (if (fx< (m/rbheader-codec h) 0) (r/Ok nil)
-      (ok-let ((got (walk-batch s start size h sc sel (empty-dicts) lim (start-cur 0 (map) 1)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
+      (let-result ((got (walk-batch s start size h sc sel (empty-dicts) lim (start-cur 0 (map) 1)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
 
   ;; Collects dictionary-encoded fields iteratively in O(1) Wasm32 stack.
   (def- dict-fields-loop ((fs (vec m/Field)) (i i64) (stk (list (pair (vec m/Field) i64)))
@@ -1292,7 +1284,7 @@
             ((null f) (r/Err "arrow: dictionary id not in the schema"))
             ((not (and (fx= (m/count-nodes (value-field f)) (m/rbheader-node-count h)) (fx= (m/count-buffers (value-field f)) (m/rbheader-buffer-count h))))
              (r/Err "arrow: dictionary batch node or buffer count does not match its field"))
-            (t (ok-let ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) 1))))
+            (t (let-result ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) 1))))
                  (r/Ok (reverse (cur-jobs (cdr x)))))))))
 
   ;; Applies one DictionaryBatch: decodes its single column with the value field (compressed buffers from pre or
@@ -1308,7 +1300,7 @@
                 ((null de) (r/Err "arrow: dictionary field without an encoding"))
                 ((and (m/dbheader-delta d) (null old)) (r/Err "arrow: delta dictionary without a base dictionary"))
                 ((and (not (m/dbheader-delta d)) (not (null old)) file?) (r/Err "arrow: dictionary replacement is not supported in IPC files"))
-                (t (ok-let ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre 0))))
+                (t (let-result ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre 0))))
                      (let ((a (car x)))
                        (cond ((not (fx= (m/array-length a) (m/rbheader-length h))) (r/Err "arrow: dictionary length differs from its batch length"))
                              ((null old) (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a)))) (cur-used (cdr x)))))

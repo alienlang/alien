@@ -40,6 +40,7 @@
           OmniVitPlan omnivitplan-vis-out omnivitplan-ds-outs omnivitplan-rgb-in omnivitplan-grid-h
           omnivitplan-grid-w omnivitplan-n-vis omnivitplan-gid
           omni-vit-plan-new! omni-vit-run-rgb! omni-vit-plan-free!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -191,11 +192,7 @@
 
   ;; Joins command tokens with spaces.
   (def omni-j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts each element to a string.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+    (_iu/join-any xs))
 
   ;; Unwraps an (ok . v) result or raises with context.
   (def omni-ok! ((what str) (r (pair sym any))) -> any

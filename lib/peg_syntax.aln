@@ -224,10 +224,6 @@
     (let ((lc (offset-line-col s pos)))
       (cat "peg syntax error at line " (str (car lc)) ", col " (str (cdr lc)) ": " msg)))
 
-  ;; Hex digit character for nibble 0..15.
-  (def- hex-digit ((n i64)) -> str
-    (sub "0123456789abcdef" (fxand n 15) (fx+ (fxand n 15) 1)))
-
   ;; Formats a single byte for human-readable error labels and character class descriptions.
   (def format-byte-label ((b i64)) -> str
     (cond
@@ -238,7 +234,7 @@
       ((fx= b 92) "\\\\")
       ((fx= b 39) "\\'")
       ((and (fx>= b 32) (fx<= b 126)) (bytes-byte b))
-      (t (cat "\\x" (hex-digit (fxshr b 4)) (hex-digit b)))))
+      (t (cat "\\x" (_cu/hex-nibble (fxshr b 4)) (_cu/hex-nibble b)))))
 
   ;; Escapes bytes s[i..n) inside double quotes for human-readable error labels ("..." marks a clipped literal).
   (def- fmt-lit-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str

@@ -32,6 +32,7 @@
           rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
           rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step rtf-quant-matmul
           rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h) and libc scratch allocation
@@ -135,29 +136,6 @@
       ((symbolp x) (symbol-to-string x))
       (t (str x))))
 
-  ;; Maps a V1 dtype name to its RT_FFI dtype code, or -1 when unknown.
-  (def- dtype-code ((dt-s str)) -> i64
-    (cond
-      ((equal dt-s "f32") 0)
-      ((equal dt-s "f64") 1)
-      ((equal dt-s "i32") 2)
-      ((equal dt-s "u32") 3)
-      ((equal dt-s "i64") 4)
-      ((equal dt-s "u64") 5)
-      ((equal dt-s "bool") 6)
-      ((equal dt-s "f16") 7)
-      ((equal dt-s "bf16") 8)
-      ((equal dt-s "u8") 9)
-      (t -1)))
-
-  ;; Element byte width of an RT_FFI dtype code (codes are validated by dtype-code first).
-  (def- dtype-bytes ((code i64)) -> i64
-    (cond
-      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
-      ((or (fx= code 6) (fx= code 9)) 1)
-      ((or (fx= code 7) (fx= code 8)) 2)
-      (t 4)))
-
   ;; Maps a dtype code back to its V1 name (the inverse of dtype-code).
   (def- dtype-name ((code i64)) -> str
     (cond
@@ -236,12 +214,6 @@
   (def- bool-flag ((b bool)) -> str
     (if b "1" "0"))
 
-  ;; Formats an unsigned 32-bit value as 8 lowercase hex digits.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (s/bytes-to-hex (cat (bytes-byte (fxand (fxshr u 24) 255)) (bytes-byte (fxand (fxshr u 16) 255))
-                           (bytes-byte (fxand (fxshr u 8) 255)) (bytes-byte (fxand u 255))))))
-
   ;; Formats a float scalar as the V1 0x-prefixed IEEE bit pattern for its dtype, or a decimal integer.
   (def- format-scalar-val ((dt str) (val any)) -> (pair sym any)
     (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
@@ -249,20 +221,20 @@
         ((equal dt "f32")
          (if (null fv)
            (cons 'err (cat "invalid f32 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits fv))))))
+           (cons 'ok (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits fv))))))
         ((equal dt "f64")
          (if (null fv)
            (cons 'err (cat "invalid f64 scalar value: " (str val)))
            (let ((bits (bc/f64-to-bits fv)))
-             (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))))
+             (cons 'ok (cat "0x" (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits)))))))
         ((equal dt "f16")
          (if (null fv)
            (cons 'err (cat "invalid f16 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (sub (u32-to-hex8 (bc/f16-to-bits fv)) 4 8)))))
+           (cons 'ok (cat "0x" (sub (_iu/u32-to-hex8 (bc/f16-to-bits fv)) 4 8)))))
         ((equal dt "bf16")
          (if (null fv)
            (cons 'err (cat "invalid bf16 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (sub (u32-to-hex8 (bc/bf16-to-bits fv)) 4 8)))))
+           (cons 'ok (cat "0x" (sub (_iu/u32-to-hex8 (bc/bf16-to-bits fv)) 4 8)))))
         ((equal dt "bool") (cons 'ok (if (or (null val) (and (fixnump val) (fx= val 0))) "0" "1")))
         ((numberp val) (cons 'ok (str val)))
         (t (cons 'err (cat "invalid scalar value for " dt ": " (str val)))))))
@@ -607,14 +579,14 @@
   ;; Uploads raw little-endian bytes (str or u8-vec) as a numel-element tensor of dtype.
   (def rtf-upload-bytes ((sess RtFfiSession) (dtype any) (numel i64) (raw any)) -> (pair sym any) !ffi
     (let* ((dt-s (sym-or-str dtype))
-           (code (dtype-code dt-s)))
+           (code (_iu/ml-dtype-code dt-s)))
       (cond
         ((dead-p sess) (dead-err "rtf-upload-bytes"))
         ((fx< code 0) (cons 'err (cat "rtf-upload-bytes: unknown dtype " dt-s)))
         ((not (or (stringp raw) (u8-vecp raw))) (cons 'err "rtf-upload-bytes: expected str or u8-vec"))
         ((or (fx< numel 0)
-             (not (fx= (fxmod (len raw) (dtype-bytes code)) 0))
-             (not (fx= (fx/ (len raw) (dtype-bytes code)) numel)))
+             (not (fx= (fxmod (len raw) (_iu/ml-dtype-bytes code)) 0))
+             (not (fx= (fx/ (len raw) (_iu/ml-dtype-bytes code)) numel)))
          (cons 'err "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch"))
         (t
          (let ((n (len raw)))
@@ -1143,7 +1115,7 @@
                          (a-scale-h i64) (bias-h i64) (m i64) (n i64) (k i64)
                          (out-dtype sym)) -> (pair sym any) !ffi
     (let* ((mc (quant-matmul-mode-code (symbol-to-string mode)))
-           (dc (dtype-code (symbol-to-string out-dtype))))
+           (dc (_iu/ml-dtype-code (symbol-to-string out-dtype))))
       (cond
         ((dead-p sess) (dead-err "rtf-quant-matmul"))
         ((fx< mc 0) (cons 'err (cat "rtf-quant-matmul: ERR_INVALID_ARG unknown mode " (symbol-to-string mode))))

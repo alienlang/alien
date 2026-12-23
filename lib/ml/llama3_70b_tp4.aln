@@ -10,6 +10,7 @@
   (import ml.runtime :as rt)
   (export l3-open! l3-open-mode! l3-open-opts! l3-reset! l3-input! l3-run! l3-spec! l3-prefill-tokens! l3-logits! l3-info!
           l3-profile! l3-close! l3-aux-swap! l3-resume! l3-spec-prefill! l3-pp-prefill!)
+  (import internal_util :as _iu)
 
   ;; Checks the V1 acknowledgement and preserves daemon or transport errors.
   (def- l3-request! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
@@ -176,10 +177,6 @@
       (let ((rs (l3-reset! sess 0 (pad-zero nil r))))
         (if (eq (car rs) 'err) rs (spec-chunks! sess lead r 0 tokens 0)))))
 
-  ;; Fills a unique i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; W7 R2: prefills a prompt on the current pipeline-parallel twin (INIT options "spec=R,pp", graph mode 0, opened
   ;; while the TP decode engine is parked) and hands its KV to the parked engine; call on every rank (only rank 0's
   ;; tokens are read). (ok . (wall-us first-token pipeline-us handoff-us)); then swap back and l3-resume! at the
@@ -188,7 +185,7 @@
     (if (null tokens)
       (cons 'err "Llama-3 pp prefill requires at least one token")
       (let* (((v !i32-vec) (i32-vec-make (length tokens) 0))
-             (up (rt/rt-upload-i32 sess (fill-i32 tokens v 0))))
+             (up (rt/rt-upload-i32 sess (_iu/fill-i32 tokens v 0))))
         (if (eq (car up) 'err)
           up
           (let ((r (l3-result (l3-request! sess (list "LLAMA3_PP_FILL" (str (cdr up)) (str (length tokens)))) 4)))

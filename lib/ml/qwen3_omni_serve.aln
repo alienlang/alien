@@ -36,6 +36,7 @@
           omniengine-kv-bytes
           omni-engine-new! omni-engine-free! omni-prefill! omni-decode-step! omni-decode-eager!
           omni-generate! omni-generate-tap! omni-teacher-force! omni-bench-decode!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Helpers
@@ -54,14 +55,10 @@
   (def- rep-nil ((n i64) (acc (list any))) -> (list any)
     (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
 
-  ;; Fills a mutable i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; Uploads an i32 list into a fresh device slot.
   (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
     (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+      (ok! "upload i32" (rt/rt-upload-i32 sess (_iu/fill-i32 xs v 0)))))
 
   ;; Overwrites an existing i32 slot in place (stable device address for CUDA Graphs).
   (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)

@@ -23,6 +23,8 @@
           detect-format parse-format profile-total frame-count classify frame-color xml-escape xml-check
           top-table gc-summary summary-json diff-mismatch diff-table diff-json render-svg render-diff-svg
           parse-cli usage-text ends-with-aln elf-symtab elf-symtab-strict merge-gc folded-text profile-line-p)
+  (import macros :only (let-result))
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Types
@@ -56,17 +58,6 @@
 
   ;; Frame of the current call path during the layout sweep: name, x offset where it opened and its self weight.
   (struct Open (name str) (start i64) (self i64))
-
-  ;; Sequential Result binder: each (var expr) binds the r/Ok payload of expr to var in order, and the first r/Err is
-  ;; returned as is; expands to the nested match forms it replaces.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte and string helpers
@@ -167,7 +158,7 @@
              (if (fx< cp 0)
                (JPErr err)
                (jp-str-buf s nx n nx
-                 (push-utf8 (strbuf-push-slice! (strbuf-new (fx+ (fx- i seg) 64)) s seg i) cp)))))
+                 (_iu/push-utf8! (strbuf-push-slice! (strbuf-new (fx+ (fx- i seg) 64)) s seg i) cp)))))
           ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
           (t (jp-str-loop s (fx+ i 1) n seg))))))
 
@@ -183,7 +174,7 @@
            (bind (cp err nx) (jp-escape s (fx+ i 1) n)
              (if (fx< cp 0)
                (JPErr err)
-               (jp-str-buf s nx n nx (push-utf8 (strbuf-push-slice! out s seg i) cp)))))
+               (jp-str-buf s nx n nx (_iu/push-utf8! (strbuf-push-slice! out s seg i) cp)))))
           ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
           (t (jp-str-buf s (fx+ i 1) n seg out))))))
 
@@ -204,21 +195,6 @@
       ((fx= e 114) 13)
       ((fx= e 116) 9)
       (t -1)))
-
-  ;; Writes the UTF-8 encoding of the Unicode scalar value cp (bytes as utf8-enc produces them) into out.
-  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                                             (fxor 128 (fxand (fxshr cp 6) 63)))
-                          (fxor 128 (fxand cp 63))))
-      (t
-       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                                                                (fxor 128 (fxand (fxshr cp 12) 63)))
-                                             (fxor 128 (fxand (fxshr cp 6) 63)))
-                          (fxor 128 (fxand cp 63))))))
 
   ;; Decodes the escape letter at s[i], returning (values codepoint err next-index) with cp=-1 on error.
   (def- jp-escape ((s str) (i i64) (n i64)) -> (values i64 str i64)
@@ -484,7 +460,7 @@
   (def- pj-entries ((xs (list JVal)) (idx i64) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
     (if (null xs)
       (r/Ok (cons unit acc))
-      (ok-let ((p (pj-entry (car xs) idx)))
+      (let-result ((p (pj-entry (car xs) idx)))
         (if (and (fx> (len unit) 0) (not (equal unit (car p))))
           (r/Err (cat "profile entry " (str idx) " mixes cycles and ns weights"))
           (pj-entries (cdr xs) (fx+ idx 1) (car p) (cons (cdr p) acc))))))
@@ -553,7 +529,7 @@
       (r/Err fallback)
       (match (json-decode whole)
         ((r/Err e) (r/Err (cat "malformed profile JSON: " e)))
-        ((r/Ok v) (ok-let ((p (pj-doc v "" nil))) (pj-finish (car p) (cdr p) text 0))))))
+        ((r/Ok v) (let-result ((p (pj-doc v "" nil))) (pj-finish (car p) (cdr p) text 0))))))
 
   ;; Parses Alien --profile-json output: every valid {"profile":[...]} line (or the whole text, without --gc-stats
   ;; lines, when it is one pretty-printed document) is decoded and merged by function name; GC lines become counters.
@@ -597,7 +573,7 @@
 
   ;; Parses Alien --profile text output (PROFILE_TOP: section) into a flat profile.
   (def parse-profile-text ((text str)) -> (r/Result Profile str)
-    (ok-let ((rows (pt-lines (split-lines text) 1 nil nil nil)))
+    (let-result ((rows (pt-lines (split-lines text) 1 nil nil nil)))
       (if (null rows)
         (r/Err "profile is empty: was the program built with --profile?")
         (r/Ok (flat-profile "alien-profile" "cycles" rows (parse-gc-stats text) (list (flat-note)))))))
@@ -626,12 +602,12 @@
        (let ((line (car lines)))
          (match (json-decode (sub line 6 (len line)))
            ((r/Err e) (r/Err (cat "line " (str no) ": malformed TRACE event: " e)))
-           ((r/Ok v) (ok-let ((m2 (tr-event v no m))) (tr-lines (cdr lines) (fx+ no 1) m2 (fx+ seen 1)))))))))
+           ((r/Ok v) (let-result ((m2 (tr-event v no m))) (tr-lines (cdr lines) (fx+ no 1) m2 (fx+ seen 1)))))))))
 
   ;; Aggregates Alien --trace output (TRACE {"fn":..,"ns":..} per return) into exact call counts and inclusive ns.
   (def parse-trace ((text str)) -> (r/Result Profile str)
     (let (((m0 (map str Row)) (map)))
-      (ok-let ((p (tr-lines (split-lines text) 1 m0 0)))
+      (let-result ((p (tr-lines (split-lines text) 1 m0 0)))
         (if (fx= (cdr p) 0)
           (r/Err "no TRACE events found (expected Alien --trace output)")
           (r/Ok (flat-profile "alien-trace" "ns" (str-map-rows (map-keys (car p)) (car p) nil) (parse-gc-stats text)
@@ -767,7 +743,7 @@
   ;; frames deeper than 256 levels fold into one "[+N frames]" frame, and --gc-stats lines are kept as GC counters.
   (def parse-folded ((text str)) -> (r/Result Profile str)
     (let (((m0 (map str i64)) (map)))
-      (ok-let ((m (fold-lines (split-lines text) 1 m0 0)))
+      (let-result ((m (fold-lines (split-lines text) 1 m0 0)))
         (r/Ok (profile-with-gc (hier-profile "folded" "samples" m nil) (parse-gc-stats text))))))
 
   ;; Folded lines ("a;b;c 42") of call paths, writing ';' inside a frame name as ':'.
@@ -1715,16 +1691,16 @@
           ((equal a "--")
            (if (equal (opts-mode o) "run") (cli-finish (opts-with-prog o rest)) (r/Err "'--' is only valid after --run")))
           ((and (fx> eqp 0) (value-opt-p k))
-           (ok-let ((o2 (apply-value o k (sub a (fx+ eqp 1) (len a))))) (cli-loop rest o2)))
+           (let-result ((o2 (apply-value o k (sub a (fx+ eqp 1) (len a))))) (cli-loop rest o2)))
           ((value-opt-p a)
            (if (null rest)
              (r/Err (cat "missing value for " a))
-             (ok-let ((o2 (apply-value o a (car rest)))) (cli-loop (cdr rest) o2))))
+             (let-result ((o2 (apply-value o a (car rest)))) (cli-loop (cdr rest) o2))))
           ((equal a "--diff")
            (if (or (null rest) (null (cdr rest)))
              (r/Err "--diff needs BEFORE and AFTER files")
-             (ok-let ((o2 (set-mode o "diff" (list (car rest) (car (cdr rest)))))) (cli-loop (cdr (cdr rest)) o2))))
-          ((equal a "--run") (ok-let ((o2 (set-mode o "run" nil))) (cli-loop rest o2)))
+             (let-result ((o2 (set-mode o "diff" (list (car rest) (car (cdr rest)))))) (cli-loop (cdr (cdr rest)) o2))))
+          ((equal a "--run") (let-result ((o2 (set-mode o "run" nil))) (cli-loop rest o2)))
           ((equal a "--json") (cli-loop rest (opts-with-json o t)))
           ((equal a "--normalize") (cli-loop rest (opts-with-normalize o t)))
           ((equal a "--no-js") (cli-loop rest (opts-with-js o nil)))

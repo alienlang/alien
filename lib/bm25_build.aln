@@ -9,6 +9,7 @@
   (import search_limits :as lim)
   (import bm25_tok :as tok)
   (import bm25_core :as core)
+  (import internal_util :only (u64->fx))
 
   ;; Builder limit bundle passed through document-level driver loops.
   (struct BuildCtx
@@ -30,10 +31,6 @@
   ;; ht stride 2 per bucket (slot << 1): [key64 (0=empty, 1=long/unicode, >1=zero-padded 1..8B ASCII), tid]
   ;; tspan stride 4 per term tid (tid << 2): [start, end, cfx, 0]; df lives in packed tstat64
   ;; ---------------------------------------------------------------------------
-
-  ;; Narrows an int provably within signed 61-bit fixnum range to i64 (-O2 elides the check on bounded u64 ops).
-  (defmacro u64->fx (x)
-    `(let ((u# ,x)) (if (fixnump u#) u# 0)))
 
   ;; Full-avalanche 64-bit hash for zero-padded 1..8-byte ASCII key64 values (mixes high bytes 4..7 into low bits before mul).
   (defmacro hash-key64 (key mask)

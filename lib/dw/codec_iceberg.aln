@@ -267,13 +267,6 @@
       (let ((b (byte s pos)))
         (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ pos 1) end) pos))))
 
-  ;; Decode one hex nibble (0..15) or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-          ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
-          ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
-          (t -1)))
-
   ;; Scan forward in s[i..end) to the first quote '"', backslash '\', or raw control byte < 32 (zero allocations).
   (def- scan-jstr-plain ((s str) (i i64) (end i64)) -> i64
     (if (fx>= i end)
@@ -296,8 +289,8 @@
           ((fx= e 114) (res/Ok (cons 13 (fx+ i 2))))
           ((fx= e 116) (res/Ok (cons 9 (fx+ i 2))))
           ((and (fx= e 117) (fx<= (fx+ i 6) end))
-           (let ((h0 (hex-val (byte s (fx+ i 2)))) (h1 (hex-val (byte s (fx+ i 3))))
-                 (h2 (hex-val (byte s (fx+ i 4)))) (h3 (hex-val (byte s (fx+ i 5)))))
+           (let ((h0 (_cu/hex-val (byte s (fx+ i 2)))) (h1 (_cu/hex-val (byte s (fx+ i 3))))
+                 (h2 (_cu/hex-val (byte s (fx+ i 4)))) (h3 (_cu/hex-val (byte s (fx+ i 5)))))
              (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
                (res/Err (s/DwErrCorrupt "invalid \\uXXXX JSON escape"))
                (let ((cp (fx+ (fxshl h0 12) (fx+ (fxshl h1 8) (fx+ (fxshl h2 4) h3)))))

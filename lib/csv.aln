@@ -15,16 +15,7 @@
           csv-format csv-format-opts csv-format-table csv-format-table-opts csv-format-table-finish csv-escape-formula
           csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema)
   (import result :as res)
-  ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and returns the first
-  ;; res/Err unchanged; expands to the nested match forms it replaces.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
-                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   (type Row (vec str))
   (type Rows (vec Row))
@@ -885,9 +876,9 @@
                     (read-row-more src i n sb qb msep mq max-field max-cols max-cells 0 nil)
                     (if (fx< hw 0) (res/Err hmsg)
                       (let ((lim (pack-parse-lim (fx- max-rows 1) max-cols max-field t)))
-                        (ok-let ((rows (read-rows-dispatch src next n sb qb msep mq lim (fx- max-cells hw) hw))
-                                 (idx (index-names names 0 hw (map))))
-                          (res/Ok (make-csvtable names rows idx)))))))))))))
+                        (let-result ((rs (read-rows-dispatch src next n sb qb msep mq lim (fx- max-cells hw) hw))
+                                     (idx (index-names names 0 hw (map))))
+                          (res/Ok (make-csvtable names rs idx)))))))))))))
 
   ;; Consume the first record as names. Tables are rectangular regardless of the dialect default.
   (def (csv-parse-records-opts a) ((src a) (opts CsvOpts)) -> (res/Result CsvTable str)
@@ -1237,7 +1228,7 @@
       (cond
         ((fx= n 0) (res/Err "csv: select at least one column"))
         ((fx> n (len (csvtable-columns table))) (res/Err "csv: too many selected columns"))
-        (t (ok-let ((idx (index-names names 0 n (map))) (cols (selection (csvtable-index table) names 0 n (i64-vec-make n 0))))
+        (t (let-result ((idx (index-names names 0 n (map))) (cols (selection (csvtable-index table) names 0 n (i64-vec-make n 0))))
              (let ((nrows (len rows)) (empty-row (vec)))
                (res/Ok (make-csvtable names
                          (if (fx= nrows 0) (vec)
@@ -1485,7 +1476,7 @@
       (if (fx< col 0) (res/Err "csv: unknown column") (int-stats-fast rows col 0 n 0 0 0 0))))
   ;; Return the numeric sum without requiring the caller to unpack the statistics record.
   (def csv-sum-col ((table CsvTable) (name str)) -> (res/Result CsvNumber str)
-    (ok-let ((stats (csv-stats-col table name))) (res/Ok (csvstats-sum stats))))
+    (let-result ((stats (csv-stats-col table name))) (res/Ok (csvstats-sum stats))))
 
   ;; Raw unmasked 8B dirty-byte bit-7 detector: when masked with 0x80..80, zero iff all bytes are in [30..127] excl. ',' and '"';
   ;; when non-zero, the lowest flagged lane is the exact first special byte (borrows can set higher lanes).
@@ -1667,7 +1658,7 @@
                       (fxshr high 32) (fxand high 4294967295)))))))))))
   ;; Compute numeric column statistics directly over a CsvFlat table with zero per-cell string allocation.
   (def csv-flat-stats-col ((flat CsvFlat) (name str)) -> (res/Result CsvStats str)
-    (ok-let ((col (csv-flat-col-index flat name)))
+    (let-result ((col (csv-flat-col-index flat name)))
       (let ((data (csvflat-data flat)) (offs (csvflat-row-offs flat)))
         (if (and (fx< (i32-vec-len offs) 4194300) (fx< col 65535))
           (flat-int-stats-fast data offs (fxor (fxshl col 44) 1) 0 900000000000000000 -900000000000000000)
@@ -1735,7 +1726,7 @@
 
   ;; Compute a string histogram directly over a CsvFlat column with zero per-row allocations on <= 64 distinct values.
   (def csv-flat-group-count ((flat CsvFlat) (name str)) -> (res/Result (map str i64) str)
-    (ok-let ((col (csv-flat-col-index flat name)))
+    (let-result ((col (csv-flat-col-index flat name)))
       (let ((offs (csvflat-row-offs flat)) (nr (csvflat-nrows flat)))
         (flat-group-fast (i64-vec-make 64 0) (i32-vec-make 128 -1) (csvflat-data flat) offs (vec-make 64 "")
           (if (fx> nr 1) (i32-vec-ref offs 1) 0) (fxor col 1048576)))))

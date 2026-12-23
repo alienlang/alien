@@ -8,6 +8,7 @@
     comment-end block-scan skip-ignored st-pos peek adv nodes+ alias+ tok-desc expected expect open kw? expect-kw
     scan-string scan-block scan-number p-name op-kind p-delimited opt-byte p-locations ext-check type-system-kw?
     make-px parser-source parser-length parser-directive-limit)
+  (import internal_util :as _iu)
 
   ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
   (def- clip ((s str)) -> str
@@ -227,44 +228,19 @@
   (def- expect-kw ((c Px) (st i64) (kw str)) -> i64
     (if (kw? c st kw) (adv c st (fx+ (st-pos st) (len kw))) (expected c st (cat "\"" kw "\""))))
 
-  ;; Value of a hex digit byte, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((digit? b) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
-
   ;; Value of four hex digits at i, or -1 when any is missing or not hex.
   (def- hex4 ((s str) (i i64) (n i64)) -> i64
-    (let ((a (hex-val (peek-at s i n))) (b (hex-val (peek-at s (fx+ i 1) n)))
-          (c (hex-val (peek-at s (fx+ i 2) n))) (d (hex-val (peek-at s (fx+ i 3) n))))
+    (let ((a (_cu/hex-val (peek-at s i n))) (b (_cu/hex-val (peek-at s (fx+ i 1) n)))
+          (c (_cu/hex-val (peek-at s (fx+ i 2) n))) (d (_cu/hex-val (peek-at s (fx+ i 3) n))))
       (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d))))))
 
   ;; Unicode scalar value: 0..D7FF or E000..10FFFF.
   (def- scalar? ((v i64)) -> bool
     (and (fx>= v 0) (or (fx<= v 55295) (and (fx>= v 57344) (fx<= v 1114111)))))
 
-  ;; Appends scalar cp as UTF-8.
-  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048)
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 192 (fxshr cp 6)))))
-         (strbuf-push-byte! o (fxor 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 224 (fxshr cp 12))))
-              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! p (fxor 128 (fxand cp 63)))))
-      (t
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 240 (fxshr cp 18))))
-              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 12) 63))))
-              ((q !strbuf) (strbuf-push-byte! p (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! q (fxor 128 (fxand cp 63)))))))
-
   ;; Decodes the braced escape \u{...} whose digits start at k: any number of hex digits naming a scalar value.
   (def- escape-braced ((c Px) (s str) (n i64) (j i64) (k i64) (v i64) (digits i64)) -> (values i64 i64)
-    (let* ((b (peek-at s k n)) (h (hex-val b)))
+    (let* ((b (peek-at s k n)) (h (_cu/hex-val b)))
       (cond
         ((fx>= h 0) (escape-braced c s n j (fx+ k 1) (if (fx> v 1114111) v (fxor (fxshl v 4) h)) (fx+ digits 1)))
         ((and (fx= b 125) (fx> digits 0) (scalar? v)) (values v (fx- (fx+ k 1) j)))
@@ -313,7 +289,7 @@
       (if (fx= (byte s j) 34)
         (values (strbuf-to-str o1) (fx+ j 1))
         (bind (cp k) (escape-at c s n j)
-          (let* (((o2 !strbuf) (push-utf8 o1 cp)) (next (fx+ j k)))
+          (let* (((o2 !strbuf) (_iu/push-utf8! o1 cp)) (next (fx+ j k)))
             (str-escaped c s n next (plain-str-end c s next n) o2))))))
 
   ;; Scans a single-line string body from i: (values decoded-value offset-after-closing-quote).

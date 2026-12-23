@@ -24,6 +24,7 @@
           optim-list-free! optim-grad-norm! optim-adamw! optim-sgd! optim-zero!
           optim-adamw-step! optim-adamw-multi-line optim-adamw-multi-step!
           optim-adamw-amp-multi-line optim-adamw-amp-multi-step! optim-grad-norm-multi-line)
+  (import internal_util :as _iu)
   ;; A packed list: runtime list id, kind ("G" "ADAM" "AMP" "SGD"), private device
   ;; descriptor size in bytes, CTA count, total elements and per-CTA chunk.
   (struct OptimList
@@ -86,19 +87,6 @@
   (def optim-state-new! ((sess rt/RtSession) (init-scale f64) (growth f64) (backoff f64) (interval i64))
     -> (pair sym any) (!io !net !try)
     (rpc-i64! sess (string-join (list "OPTIM_STATE_NEW" (str init-scale) (str growth) (str backoff) (str interval)) " ")))
-  ;; Scans decimal mantissa digits with at most one dot and optional exponent.
-  (def- float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
-    (if (fx>= i n)
-      digits
-      (let ((c (byte raw i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
-          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
-          ((and digits (or (fx= c 101) (fx= c 69)))
-           (let* ((j (fx+ i 1))
-                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
-             (_cu/float-exp-loop raw k n nil)))
-          (t nil)))))
   ;; True iff tok is a strict decimal float or signed/unsigned nan/inf emitted by OPTIM_STATE_READ.
   (def- valid-f64-tok-p ((tok str)) -> bool
     (let ((n (len tok)))
@@ -109,7 +97,7 @@
                (body (sub tok start n)))
           (or (equal body "nan")
               (equal body "inf")
-              (float-mant-loop tok start n nil nil))))))
+              (_iu/float-mant-loop tok start n nil nil))))))
   ;; Parses whitespace-separated numbers into f64s (nil on any bad token).
   (def- parse-f64s-go ((toks (list str)) (acc (list f64))) -> (? (list f64))
     (if (null toks)

@@ -54,18 +54,11 @@
     hstu-score-candidates-cached! hstu-score-candidates-uncached!
     ;; End-to-End 3-Stage Pipeline & CUDA Graph Benchmark Helper
     mm-bench-graph-ms! mm-e2e-step!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal RPC and memory helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Joins a list of tokens with single spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts arbitrary tokens to strings.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
 
   ;; Unwraps an (ok . v) result or raises with contextual error.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -146,77 +139,77 @@
   ;; Fused exact-FP32 LayerNorm (f32 or bf16 I/O).
   (def hstup-layernorm! ((sess rt/RtSession) (x i64) (g i64) (b i64) (out i64)
                          (m i64) (d i64) (eps f64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_LAYERNORM" x g b out m d eps dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_LAYERNORM" x g b out m d eps dt))))
 
   ;; Fused UVQK Bias + SiLU + head-major split: raw[M,4D] -> U[M,D], V/Q/K[H,M,dh].
   (def hstup-uvqk-split! ((sess rt/RtSession) (raw i64) (bias i64) (u i64) (v i64) (q i64) (k i64)
                           (m i64) (h i64) (dh i64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_BIAS_SILU_SPLIT_UVQK" raw bias u v q k m h dh dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_BIAS_SILU_SPLIT_UVQK" raw bias u v q k m h dh dt))))
 
   ;; Causal Flash-HSTU prefix prefill attention with relative pos & log-time bias.
   (def hstup-prefix-attn! ((sess rt/RtSession) (q i64) (k i64) (v i64) (th i64)
                            (bp i64) (bt i64) (out i64) (s-len i64) (h i64) (dh i64)
                            (p-max i64) (t-bkt i64) (inv-norm f64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_PREFIX_ATTN" q k v th bp bt out s-len h dh p-max t-bkt inv-norm dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_PREFIX_ATTN" q k v th bp bt out s-len h dh p-max t-bkt inv-norm dt))))
 
   ;; Shared-prefix candidate-parallel HSTU SiLU-attention (Split-K + candidate self-term).
   (def hstup-cand-attn! ((sess rt/RtSession) (qc i64) (kc i64) (vc i64) (kh i64) (vh i64)
                          (th i64) (bp i64) (bt i64) (opart i64) (oout i64)
                          (c-cnt i64) (s-len i64) (h i64) (dh i64) (p-max i64) (t-bkt i64)
                          (t-req i64) (inv-norm f64) (split-k i64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_CAND_ATTN" qc kc vc kh vh th bp bt opart oout
+    (rpc! sess (_iu/join-any (list "HSTUP_CAND_ATTN" qc kc vc kh vh th bp bt opart oout
                         c-cnt s-len h dh p-max t-bkt t-req inv-norm split-k dt))))
 
   ;; Fused post-attention transpose [H,M,dh] -> LayerNorm -> * U[M,D].
   (def hstup-post-ln-gate! ((sess rt/RtSession) (ohmd i64) (u i64) (g i64) (b i64) (out i64)
                             (m i64) (h i64) (dh i64) (eps f64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_POST_LN_GATE" ohmd u g b out m h dh eps dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_POST_LN_GATE" ohmd u g b out m h dh eps dt))))
 
   ;; Fused residual + bias add: out = x + proj + bias.
   (def hstup-res-bias! ((sess rt/RtSession) (x i64) (proj i64) (b i64) (out i64)
                         (m i64) (d i64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_RES_BIAS" x proj b out m d dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_RES_BIAS" x proj b out m d dt))))
 
   ;; Final candidate scoring head: out[c] = dot(x[c], w) + b[0] + alpha * pre[c].
   (def hstup-score-head! ((sess rt/RtSession) (x i64) (w i64) (b i64) (pre i64) (out i64)
                           (c-cnt i64) (d i64) (alpha f64) (dt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_SCORE_HEAD" x w b (if (fx> pre 0) pre "none") out c-cnt d alpha dt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_SCORE_HEAD" x w b (if (fx> pre 0) pre "none") out c-cnt d alpha dt))))
 
   ;; Wide Top-K merge supporting K up to 512.
   (def hstup-topk-merge-512! ((sess rt/RtSession) (pv i64) (pi i64) (ov i64) (oi i64)
                               (q i64) (m i64) (k i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_TOPK_MERGE_512" pv pi ov oi q m k))))
+    (rpc! sess (_iu/join-any (list "HSTUP_TOPK_MERGE_512" pv pi ov oi q m k))))
 
   ;; 1D Top-K selector supporting K up to 512.
   (def hstup-topk-1d! ((sess rt/RtSession) (sc i64) (ov i64) (oi i64) (n i64) (k i64))
     -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_TOPK_1D_F32" sc ov oi n k))))
+    (rpc! sess (_iu/join-any (list "HSTUP_TOPK_1D_F32" sc ov oi n k))))
 
   ;; On-GPU candidate-to-CR5-TBE CSR bag gather (table-major order).
   (def hstup-gather-tbe-csr! ((sess rt/RtSession) (cids i64) (isp i64) (oidx i64) (ooff i64)
                               (k i64) (tt i64) (lb i64) (ni i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_GATHER_TBE_CSR" cids isp oidx ooff k tt lb ni))))
+    (rpc! sess (_iu/join-any (list "HSTUP_GATHER_TBE_CSR" cids isp oidx ooff k tt lb ni))))
 
   ;; On-GPU Pre-Ranker feature concatenation [ret_score, item_dense, tbe_out].
   (def hstup-prerank-concat! ((sess rt/RtSession) (cids i64) (rsc i64) (idns i64) (tbe i64)
                               (out i64) (k i64) (dd i64) (td i64) (ni i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_PRERANK_CONCAT" cids rsc idns tbe out k dd td ni))))
+    (rpc! sess (_iu/join-any (list "HSTUP_PRERANK_CONCAT" cids rsc idns tbe out k dd td ni))))
 
   ;; Fused Bias + SiLU for f32 MLP activations.
   (def hstup-bias-silu! ((sess rt/RtSession) (x i64) (b i64) (out i64) (m i64) (d i64))
     -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_BIAS_SILU_F32" x b out m d))))
+    (rpc! sess (_iu/join-any (list "HSTUP_BIAS_SILU_F32" x b out m d))))
 
   ;; Gathers Stage-2 selected candidate IDs and embeddings for Stage 3 HSTU.
   (def hstup-gather-cand-emb! ((sess rt/RtSession) (cids i64) (spos i64) (iemb i64)
                                (oids i64) (oemb i64) (c-cnt i64) (d i64) (ni i64)
                                (idt str) (odt str)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_GATHER_CAND_EMB" cids spos iemb oids oemb c-cnt d ni idt odt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_GATHER_CAND_EMB" cids spos iemb oids oemb c-cnt d ni idt odt))))
 
   ;; Stream-ordered same-dtype DtoD range copy: dst[doff..doff+cnt) = src[soff..soff+cnt).
   (def hstup-copy-range! ((sess rt/RtSession) (src i64) (soff i64) (dst i64) (doff i64) (cnt i64))
     -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "HSTUP_COPY_RANGE" src soff dst doff cnt))))
+    (rpc! sess (_iu/join-any (list "HSTUP_COPY_RANGE" src soff dst doff cnt))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stage 1A: Multimodal CLIP-ViT-H-14 Text Query Encoder (W5-26 VITF + cuBLASLt)
@@ -308,28 +301,28 @@
              (is-last (null (cdr ls)))
              (_q (ok! "clip qkv" (lt/lt-gemm-bias! sess (mmcliptxtmodel-h m) (mmcliplayer-qkv-w l)
                                                    (mmcliptxtmodel-qkv m) s-len (fx* 3 d) d nil t (mmcliplayer-qkv-b l))))
-             (_a (ok! "clip fa2" (rpc! sess (j (list "VITF_FA2_QKV" (mmcliptxtmodel-qkv m) (mmcliptxtmodel-attn m)
+             (_a (ok! "clip fa2" (rpc! sess (_iu/join-any (list "VITF_FA2_QKV" (mmcliptxtmodel-qkv m) (mmcliptxtmodel-attn m)
                                                      1 s-len nh hd 1 sc)))))
              (_o (ok! "clip out" (lt/lt-gemm! sess (mmcliptxtmodel-attn m) (mmcliplayer-out-w l)
                                               (mmcliptxtmodel-proj-tmp m) s-len d d nil t)))
-             (_r1 (ok! "clip res1" (rpc! sess (j (list "VITF_RES_BIAS_LS_LN" (mmcliptxtmodel-x m)
+             (_r1 (ok! "clip res1" (rpc! sess (_iu/join-any (list "VITF_RES_BIAS_LS_LN" (mmcliptxtmodel-x m)
                                                        (mmcliptxtmodel-proj-tmp m) (mmcliplayer-out-b l) 0
                                                        (mmcliplayer-ln2-w l) (mmcliplayer-ln2-b l)
                                                        (mmcliptxtmodel-h m) s-len d eps)))))
              (_f1 (ok! "clip fc1" (lt/lt-gemm! sess (mmcliptxtmodel-h m) (mmcliplayer-fc1-w l)
                                                (mmcliptxtmodel-mlp m) s-len mlp d nil t)))
-             (_ac (ok! "clip act" (rpc! sess (j (list "VITF_BIAS_ACT" (mmcliptxtmodel-mlp m)
+             (_ac (ok! "clip act" (rpc! sess (_iu/join-any (list "VITF_BIAS_ACT" (mmcliptxtmodel-mlp m)
                                                       (mmcliplayer-fc1-b l) (mmcliptxtmodel-mlp m) s-len mlp 2)))))
              (_f2 (ok! "clip fc2" (lt/lt-gemm! sess (mmcliptxtmodel-mlp m) (mmcliplayer-fc2-w l)
                                                (mmcliptxtmodel-proj-tmp m) s-len d mlp nil t))))
         (if is-last
-          (let ((_pl (ok! "clip pool" (rpc! sess (j (list "VITF_CLIP_POOL_LN" (mmcliptxtmodel-x m)
+          (let ((_pl (ok! "clip pool" (rpc! sess (_iu/join-any (list "VITF_CLIP_POOL_LN" (mmcliptxtmodel-x m)
                                                           (mmcliptxtmodel-proj-tmp m) (mmcliplayer-fc2-b l)
                                                           (mmcliptxtmodel-eos m) (mmcliptxtmodel-final-ln-w m)
                                                           (mmcliptxtmodel-final-ln-b m) (mmcliptxtmodel-pooled m)
                                                           1 s-len d eps))))))
             t)
-          (let ((_r2 (ok! "clip res2" (rpc! sess (j (list "VITF_RES_BIAS_LS_LN" (mmcliptxtmodel-x m)
+          (let ((_r2 (ok! "clip res2" (rpc! sess (_iu/join-any (list "VITF_RES_BIAS_LS_LN" (mmcliptxtmodel-x m)
                                                           (mmcliptxtmodel-proj-tmp m) (mmcliplayer-fc2-b l) 0
                                                           (mmcliplayer-next-ln1-w l) (mmcliplayer-next-ln1-b l)
                                                           (mmcliptxtmodel-h m) s-len d eps))))))
@@ -343,7 +336,7 @@
            (mlp (mmcliptxtcfg-mlp cfg)) (proj (mmcliptxtcfg-proj cfg))
            (v-sz (mmcliptxtcfg-vocab cfg)) (eps (mmcliptxtcfg-eps cfg))
            (sc (f64/ 1.0 (f64sqrt (f64 hd))))
-           (_e (ok! "clip emb" (rpc! sess (j (list "VITF_EMBED_TXT" tok-ids (mmcliptxtmodel-tok-emb m)
+           (_e (ok! "clip emb" (rpc! sess (_iu/join-any (list "VITF_EMBED_TXT" tok-ids (mmcliptxtmodel-tok-emb m)
                                                    (mmcliptxtmodel-pos-emb m) (mmcliptxtmodel-ln1-w m)
                                                    (mmcliptxtmodel-ln1-b m) (mmcliptxtmodel-x m)
                                                    (mmcliptxtmodel-h m) (mmcliptxtmodel-eos m)
@@ -351,7 +344,7 @@
            (_l (clip-layers-run! sess m (mmcliptxtmodel-layers m) s-len d nh hd mlp eps sc))
            (_p (ok! "clip proj" (lt/lt-gemm! sess (mmcliptxtmodel-pooled m) (mmcliptxtmodel-proj-w m)
                                              (mmcliptxtmodel-proj-out m) 1 proj d nil t)))
-           (_n (ok! "clip l2" (rpc! sess (j (list "VITF_L2NORM" (mmcliptxtmodel-proj-out m)
+           (_n (ok! "clip l2" (rpc! sess (_iu/join-any (list "VITF_L2NORM" (mmcliptxtmodel-proj-out m)
                                                   (mmcliptxtmodel-out-f32 m) (mmcliptxtmodel-out-bf16 m)
                                                   1 proj 1.0e-12))))))
       (cons (mmcliptxtmodel-out-f32 m) (mmcliptxtmodel-out-bf16 m))))
@@ -382,9 +375,9 @@
                          (d i64) (nl i64) (sigma f64) (seed i64)) -> bool (!io !net !try)
     (if (fx>= base n) t
       (let* ((m (if (fx< (fx- n base) chunk) (fx- n base) chunk))
-             (_g (ok! "gen" (rpc! sess (j (list "ANN_GEN_CLUSTERED_BF16" ctr tmp-v tmp-a
+             (_g (ok! "gen" (rpc! sess (_iu/join-any (list "ANN_GEN_CLUSTERED_BF16" ctr tmp-v tmp-a
                                                 base m nl d sigma seed)))))
-             (_s (ok! "scatter" (rpc! sess (j (list "ANN_IVF_SCATTER_SQ8" tmp-v tmp-a cur
+             (_s (ok! "scatter" (rpc! sess (_iu/join-any (list "ANN_IVF_SCATTER_SQ8" tmp-v tmp-a cur
                                                     cod sc vid m d nl base))))))
         (ivf-gen-chunks! sess ctr tmp-v tmp-a cur cod sc vid (fx+ base m) n chunk d nl sigma seed))))
 
@@ -402,7 +395,7 @@
            (tmp-v (dalloc! sess "bf16" (fx* chunk d)))
            (tmp-a (dalloc! sess "i32" chunk))
            (_c (ivf-count-chunks! sess ctr-bf16 tmp-v tmp-a cnt 0 n chunk d nlist sigma seed))
-           (_ps (ok! "prefix_sum" (rpc! sess (j (list "ANN_IVF_PREFIX_SUM" cnt loffs nlist)))))
+           (_ps (ok! "prefix_sum" (rpc! sess (_iu/join-any (list "ANN_IVF_PREFIX_SUM" cnt loffs nlist)))))
            (_cp (ok! "copy cur" (hstup-copy-range! sess loffs 0 cur 0 nlist)))
            (_sc (ivf-gen-chunks! sess ctr-bf16 tmp-v tmp-a cur cod sc vid 0 n chunk d nlist sigma seed))
            (_f (free-list! sess (list cnt cur tmp-v tmp-a)))
@@ -416,9 +409,9 @@
     -> bool (!io !net !try)
     (if (fx>= base n) t
       (let* ((m (if (fx< (fx- n base) chunk) (fx- n base) chunk))
-             (_g (ok! "gen_cnt" (rpc! sess (j (list "ANN_GEN_CLUSTERED_BF16" ctr tmp-v tmp-a
+             (_g (ok! "gen_cnt" (rpc! sess (_iu/join-any (list "ANN_GEN_CLUSTERED_BF16" ctr tmp-v tmp-a
                                                     base m nl d sigma seed)))))
-             (_c (ok! "ivf_cnt" (rpc! sess (j (list "ANN_IVF_COUNT" tmp-a cnt m nl))))))
+             (_c (ok! "ivf_cnt" (rpc! sess (_iu/join-any (list "ANN_IVF_COUNT" tmp-a cnt m nl))))))
         (ivf-count-chunks! sess ctr tmp-v tmp-a cnt (fx+ base m) n chunk d nl sigma seed))))
 
   ;; Builds a GPU IVF-SQ8 index from an existing GPU BF16 vector matrix [N, D] and centroids [nlist, D].
@@ -435,16 +428,16 @@
            (vid (dalloc! sess "i32" n))
            (c-sc-b (dalloc! sess "bf16" (fx* chunk nlist)))
            (c-sc (dalloc! sess "f32" (fx* chunk nlist)))
-           (plan (ok! "topk_plan" (rpc! sess (j (list "ANN_TOPK_PLAN" chunk nlist 1)))))
+           (plan (ok! "topk_plan" (rpc! sess (_iu/join-any (list "ANN_TOPK_PLAN" chunk nlist 1)))))
            (pe (parse-tok-i64 plan 1))
            (pv (dalloc! sess "f32" pe)) (pi (dalloc! sess "i32" pe))
            (ov (dalloc! sess "f32" chunk))
            (_vp (ok! "vitf_p" (vitf-prepare! sess)))
            (_a (ivf-assign-all! sess vecs-bf16 ctr-bf16 c-sc-b c-sc pv pi ov asg 0 n chunk d nlist))
-           (_cnt (ok! "cnt" (rpc! sess (j (list "ANN_IVF_COUNT" asg cnt n nlist)))))
-           (_ps (ok! "ps" (rpc! sess (j (list "ANN_IVF_PREFIX_SUM" cnt loffs nlist)))))
+           (_cnt (ok! "cnt" (rpc! sess (_iu/join-any (list "ANN_IVF_COUNT" asg cnt n nlist)))))
+           (_ps (ok! "ps" (rpc! sess (_iu/join-any (list "ANN_IVF_PREFIX_SUM" cnt loffs nlist)))))
            (_cp (ok! "cur" (hstup-copy-range! sess loffs 0 cur 0 nlist)))
-           (_sc (ok! "scat" (rpc! sess (j (list "ANN_IVF_SCATTER_SQ8" vecs-bf16 asg cur cod sc vid n d nlist 0)))))
+           (_sc (ok! "scat" (rpc! sess (_iu/join-any (list "ANN_IVF_SCATTER_SQ8" vecs-bf16 asg cur cod sc vid n d nlist 0)))))
            (_f (free-list! sess (list asg cnt cur c-sc-b c-sc pv pi ov)))
            (vram (fx+ (fx* n d) (fx+ (fx* n 8) (fx+ (fx* (fx* nlist d) 2) (fx* (fx+ nlist 1) 4))))))
       (make-mmivfindex n d nlist ctr-bf16 loffs cod sc vid vram
@@ -460,8 +453,8 @@
              (sub-a (dalloc! sess "i32" m))
              (_cp1 (ok! "slice v" (hstup-copy-range! sess vecs (fx* base d) sub-v 0 (fx* m d))))
              (_gm (ok! "ctr gemm" (lt/lt-gemm! sess sub-v ctr c-sc-b m nl d nil t)))
-             (_ct (ok! "ctr cast" (rpc! sess (j (list "VITF_CAST" c-sc-b c-sc (fx* m nl))))))
-             (_tk (ok! "topk1" (rpc! sess (j (list "ANN_TOPK_F32" c-sc ov sub-a pv pi m nl 1)))))
+             (_ct (ok! "ctr cast" (rpc! sess (_iu/join-any (list "VITF_CAST" c-sc-b c-sc (fx* m nl))))))
+             (_tk (ok! "topk1" (rpc! sess (_iu/join-any (list "ANN_TOPK_F32" c-sc ov sub-a pv pi m nl 1)))))
              (_cp2 (ok! "put asg" (hstup-copy-range! sess sub-a 0 asg base m)))
              (_fr (free-list! sess (list sub-v sub-a))))
         (ivf-assign-all! sess vecs ctr c-sc-b c-sc pv pi ov asg (fx+ base m) n chunk d nl))))
@@ -472,9 +465,9 @@
     (let* ((_p (ok! "hstup_prepare" (hstup-prepare! sess)))
            (d (mmivfindex-d ix)) (nl (mmivfindex-nlist ix))
            (k-part (if (fx<= k 128) k 128))
-           (cplan (ok! "cplan" (rpc! sess (j (list "ANN_TOPK_PLAN" q nl nprobe)))))
+           (cplan (ok! "cplan" (rpc! sess (_iu/join-any (list "ANN_TOPK_PLAN" q nl nprobe)))))
            (cpe (parse-tok-i64 cplan 1))
-           (iplan (ok! "iplan" (rpc! sess (j (list "ANN_IVF_PLAN" q nl nprobe k-part)))))
+           (iplan (ok! "iplan" (rpc! sess (_iu/join-any (list "ANN_IVF_PLAN" q nl nprobe k-part)))))
            (slices (parse-tok-i64 iplan 1))
            (ipe (parse-tok-i64 iplan 2))
            (ng (fx/ d 128))
@@ -502,17 +495,17 @@
                        (q-bf16 i64) (q-f32 i64)) -> (pair i64 i64) (!io !net !try)
     (let* ((q (mmivfscratch-q sc)) (d (mmivfindex-d ix)) (nl (mmivfindex-nlist ix))
            (np (mmivfscratch-nprobe sc)) (k (mmivfscratch-k sc)) (kp (mmivfscratch-k-part sc))
-           (_qq (ok! "qsq8" (rpc! sess (j (list "ANN_QUANT_QUERY_SQ8" q-f32 (mmivfscratch-q-codes sc)
+           (_qq (ok! "qsq8" (rpc! sess (_iu/join-any (list "ANN_QUANT_QUERY_SQ8" q-f32 (mmivfscratch-q-codes sc)
                                                 (mmivfscratch-q-gscales sc) q d)))))
            (_cg (ok! "cgemm" (lt/lt-gemm! sess q-bf16 (mmivfindex-centroids ix)
                                           (mmivfscratch-c-scores-bf sc) q nl d nil t)))
-           (_cc (ok! "ccast" (rpc! sess (j (list "VITF_CAST" (mmivfscratch-c-scores-bf sc)
+           (_cc (ok! "ccast" (rpc! sess (_iu/join-any (list "VITF_CAST" (mmivfscratch-c-scores-bf sc)
                                                  (mmivfscratch-c-scores sc) (fx* q nl))))))
-           (_cp (ok! "ctopk" (rpc! sess (j (list "ANN_TOPK_F32" (mmivfscratch-c-scores sc)
+           (_cp (ok! "ctopk" (rpc! sess (_iu/join-any (list "ANN_TOPK_F32" (mmivfscratch-c-scores sc)
                                                  (mmivfscratch-probe-val sc) (mmivfscratch-probe-ids sc)
                                                  (mmivfscratch-c-pv sc) (mmivfscratch-c-pi sc)
                                                  q nl np)))))
-           (_iv (ok! "ivf" (rpc! sess (j (list "ANN_IVF_SEARCH_SQ8"
+           (_iv (ok! "ivf" (rpc! sess (_iu/join-any (list "ANN_IVF_SEARCH_SQ8"
                                                (mmivfscratch-q-codes sc) (mmivfscratch-q-gscales sc)
                                                (mmivfscratch-probe-ids sc) (mmivfindex-list-offs ix)
                                                (mmivfindex-codes ix) (mmivfindex-scales ix) (mmivfindex-ids ix)
@@ -569,7 +562,7 @@
            (tot-rows (fx* t-tables rows-per-t))
            (tbe-w (dfill! sess 'f32 (fx* tot-rows d-emb) 0.015))
            (qpair (if use-fp8
-                    (let* ((resp (ok! "tbe_fp8_pack" (rpc! sess (j (list "TBE_QUANT_PACK" tbe-w tot-rows d-emb "fp8")))))
+                    (let* ((resp (ok! "tbe_fp8_pack" (rpc! sess (_iu/join-any (list "TBE_QUANT_PACK" tbe-w tot-rows d-emb "fp8")))))
                            (qd (parse-tok-i64 resp 0))
                            (qp (parse-tok-i64 resp 1)))
                       (cons qd qp))
@@ -623,7 +616,7 @@
                                                         k tt lb ni)))
            (tbe-out (if (mmprerankmodel-use-fp8 pm)
                       (parse-tok-i64
-                        (ok! "tbe_fp8" (rpc! sess (j (list "TBE_QUANT_FWD" (mmprerankmodel-tbe-qdata pm)
+                        (ok! "tbe_fp8" (rpc! sess (_iu/join-any (list "TBE_QUANT_FWD" (mmprerankmodel-tbe-qdata pm)
                                                            (mmprerankmodel-tbe-qparams pm) (mmprerankmodel-row-offs pm)
                                                            (mmprerankscratch-tbe-idx sc) (mmprerankscratch-tbe-offs sc)
                                                            "none" k tt de "fp8" 0))))
