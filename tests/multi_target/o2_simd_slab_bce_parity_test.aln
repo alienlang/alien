@@ -14,6 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-bin wasi-buffered-runner-js))
 
 ;; Return env var value when non-empty, else fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -40,15 +41,6 @@
     ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
     ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
     (t (sh/which ov))))
-
-;; Probe `$HOME/bin/<name>` and `$HOME/.local/bin/<name>` via `sh/safe-exe-p`.
-(def- safe-home-bin ((bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((home (sh/getenv "HOME")))
-    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
-      nil
-      (let ((p1 (cat home (cat "/bin/" bin-name)))
-            (p2 (cat home (cat "/.local/bin/" bin-name))))
-        (cond ((sh/safe-exe-p p1) p1) ((sh/safe-exe-p p2) p2) (t nil))))))
 
 ;; Locate an external tool via env override, sh/which, or safe $HOME/{bin,.local/bin}.
 (def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
@@ -250,37 +242,8 @@
       "    0))")
     "\n"))
 
-;; Minimal WASI runner JS printing stdout from a compiled Wasm32 WASI module.
-(def- wasi-runner-js () -> str
-  (string-join
-    (list
-      "import fs from 'node:fs';"
-      "const wasm = fs.readFileSync(process.argv[2]);"
-      "let mem = null; const chunks = [];"
-      "const wasi = {"
-      "  fd_write(fd, iovs, n, nwritten) {"
-      "    const dv = new DataView(mem.buffer); let tot = 0;"
-      "    for (let i = 0; i < n; i++) {"
-      "      const ptr = dv.getUint32(iovs + i * 8, true);"
-      "      const len = dv.getUint32(iovs + i * 8 + 4, true);"
-      "      if (fd === 1 || fd === 2) chunks.push(Buffer.from(mem.buffer, ptr, len));"
-      "      tot += len;"
-      "    }"
-      "    dv.setUint32(nwritten, tot, true); return 0;"
-      "  },"
-      "  fd_read() { return 0; }, fd_close() { return 0; }, fd_seek() { return 0; },"
-      "  proc_exit(code) { process.stdout.write(Buffer.concat(chunks)); process.exit(code); },"
-      "  args_sizes_get(c, s) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); return 0; },"
-      "  args_get() { return 0; },"
-      "  environ_sizes_get(c, s) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); return 0; },"
-      "  environ_get() { return 0; },"
-      "  clock_time_get(_id, _p, out) { new DataView(mem.buffer).setBigUint64(out, 0n, true); return 0; },"
-      "  random_get(buf, len) { new Uint8Array(mem.buffer, buf, len).fill(1); return 0; }"
-      "};"
-      "const { instance } = await WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi });"
-      "mem = instance.exports.memory; instance.exports._start();"
-      "process.stdout.write(Buffer.concat(chunks));")
-    "\n"))
+;; Preserve the combined-output WASI fixture for this parity suite.
+(def- wasi-runner-js () -> str (wasi-buffered-runner-js))
 
 ;; Compile and run native binary on host or under runner, returning `(ok . stdout)`.
 (def- build-and-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec

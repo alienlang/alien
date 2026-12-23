@@ -16,6 +16,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
+(import air_fixture_text :only (func-text))
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -81,14 +82,6 @@
   (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
          (out (s/rstrip-nl (at r 1))))
     (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
-
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
 
 ;; Extracts the text of block `name` inside function text `ft`, or "".
 (def- blk-text ((ft str) (name str)) -> str
