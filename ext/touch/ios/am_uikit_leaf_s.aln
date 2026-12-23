@@ -134,6 +134,27 @@
       (set! i (+ i 1)))
     (return 1)))
 
+;; ui_present plan for es[depth] (AmIosPresentation, as am_uikit_s_nav_plan) over the old_n current entries with screen
+;; ids old_ids[0..min(old_n, 8)). flags: 1 host animations on, 2 native sheets eligible (UI v1 profile with a window),
+;; 4 native sheets presented. Returns keep (entries kept in place) | 0x100 append-only AM_PRES_NAV push (keep = old_n,
+;; retag the kept overlays) | 0x200 strict AM_PRES_NAV prefix pop (keep = depth) | 0x400 full rebuild (keep 0), with
+;; route[keep..depth) = 1 nav overlay, 2 native sheet (else an overlay card), 3 overlay card, 0 invalid kind | 4
+;; animate (every push of an append-only push; only the last entry of a deeper rebuild). depth outside 0..8, old_n < 0,
+;; a NULL route or a NULL es with depth > 0 -> -1.
+(def am_uikit_s_pres_plan ((es (ptr u32)) (depth i64) (old_ids (ptr u32)) (old_n i64) (flags i64)
+                           (route (ptr u8 mut))) -> i64
+  (if (or (ptr-null? route) (< depth 0) (> depth 8) (< old_n 0) (and (> depth 0) (ptr-null? es))) (return -1))
+  (let* ((np i64 (call-leaf am_uikit_s_nav_plan es depth old_ids old_n (if (< old_n 8) old_n 8) (bit-and flags 4)))
+         (keep i64 (cond ((= np 1) old_n) ((= np 2) depth) (t 0)))
+         (i i64 keep))
+    (while (< i depth)
+      (let* ((k i64 (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255))
+             (r i64 (cond ((= k 1) 1) ((= k 2) (if (= (bit-and flags 2) 0) 3 2)) ((= k 3) 3) (t 0)))
+             (a i64 (if (and (!= (bit-and flags 1) 0) (or (= np 1) (and (= i (- depth 1)) (> depth old_n)))) 4 0)))
+        (ptr-put-u8! route i (bit-or r a)))
+      (set! i (+ i 1)))
+    (return (bit-or keep (cond ((= np 1) 256) ((= np 2) 512) (t 1024))))))
+
 ;; `chrome:*` role -> id (bits 0..7: 1 root .. 11 heart_burst, 0 unknown) | traits: 0x100 owns background,
 ;; 0x200 owns border, 0x400 tinted (tab/chip active), 0x800 never clips, 0x1000 tap pop.
 (def am_uikit_s_chrome_bits ((r (slice u8))) -> i64
