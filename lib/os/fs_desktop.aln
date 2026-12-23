@@ -251,7 +251,7 @@
 
   ;; Verify that space map contains the exact 3-element key set {1, 2, 3}.
   (def- exact-desktop-spaces-p ((sps (map i64 SpaceState))) -> bool
-    (and (fx= (len (map-keys sps)) 3) (has sps 1) (has sps 2) (has sps 3)))
+    (and (fx= (len sps) 3) (has sps 1) (has sps 2) (has sps 3)))
 
   ;; Verify every cap in ct targets a desktop Space in {1, 2, 3} with sink_mask == 7.
   (def- desktop-caps-least-priv-p ((ks (list i64)) (ct (map i64 acc/CapRecord))) -> bool
@@ -741,7 +741,7 @@
             ((not (os-fs-desktop-valid-label-p label)) (err-clean dfs "ERR_PATH" "invalid label"))
             ((fx> (len payload) (DESKTOP-FS-MAX-PUT-BYTES)) (err-clean dfs "ERR_SIZE" "payload > 64 KiB"))
             ((not (valid-tags-loop tags 0)) (err-clean dfs "ERR_ARG" "invalid tags"))
-            ((or (fx> (len (map-keys attrs)) 16) (not (valid-attrs-loop (map-keys attrs) attrs))) (err-clean dfs "ERR_ARG" "invalid attrs"))
+            ((or (fx> (len attrs) 16) (not (valid-attrs-loop (map-keys attrs) attrs))) (err-clean dfs "ERR_ARG" "invalid attrs"))
             (t
              (let ((sp (os-fs-get-space st space-id)))
                (cond
@@ -885,7 +885,7 @@
                                                 "op_revoked" (spacestate-op-revoked sp)) "sync_ceiling" (spacestate-sync-ceiling sp))
                                         "sync_enabled" (spacestate-sync-enabled sp)) "used_bytes" (spacestate-used-bytes sp))
                                 "max_bytes" (spacestate-max-bytes sp)) "snap_bytes" (spacestate-snap-bytes sp))
-                        "obj_count" (len (map-keys (spacestate-entries sp)))) "snap_count" (len (map-keys (spacestate-snapshots sp))))))
+                        "obj_count" (len (spacestate-entries sp))) "snap_count" (len (spacestate-snapshots sp)))))
         (inspect-spaces-loop (cdr sids) sps (cons (DvMap m) acc)))))
 
   ;; Collect snapshot metadata maps for one Space sorted ascending by snap_id.
