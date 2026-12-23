@@ -3,6 +3,7 @@
 
 (module rt_metal_host_abi
   (import rt_ffi_common :as fc)
+  (import ml_mobile.metal_qual :as mq)
 
   (export
     ;; Public + Metal C-ABI wrappers
@@ -11,14 +12,14 @@
     metal-qual-table metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
     set-footprint-hook set-avail-hook set-cgroup-hook ledger-totals
     wb-model-size wb-has-msl wb-is-darwin wb-sec-info wb-model-set wb-model-get
-    leaf-str-op leaf-str-copy leaf-ftz-valid leaf-entry-valid leaf-lookup-op
-    leaf-prefix-budget leaf-plan-meta leaf-plan-scan leaf-plan-env leaf-init-check-bufs
+    leaf-str-op leaf-str-copy leaf-entry-valid leaf-lookup-op
+    leaf-prefix-budget leaf-plan-gate leaf-init-check-bufs
     e3-fp-over e3-fill-stats e3-argmax-f32 e3-ftz-probe e3-c2-mul e3-prep-am
     e3-prims-probe e3-buf-view e3-ten-view e3-op-p1 e3-op-p2 e3-logits-args e3-fill-probe
     e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     e5-encode-argmax e5-post-step e5-prep-op-meta
     e6-prep-logits e6-span-slice e6-plan-slice e6-fill-probe-common
-    e7-radix-step e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf
+    e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -53,7 +54,7 @@
   (extern-c c-mtl-init "ampk_metal_init" ((m c-ptr) (qe c-ptr) (obj-c c-ptr) (e c-ptr)) -> i32)
   (extern-c c-mtl-close "ampk_metal_close" ((m c-ptr)) -> void)
   (extern-c c-mtl-qual-table "ampk_metal_qual_table" ((out-cnt c-ptr)) -> c-ptr)
-  (extern-c c-mtl-qual-table-valid "ampk_metal_qual_table_valid" ((tab c-ptr) (cnt u64)) -> i32)
+  (extern-c c-mtl-qual-entry-valid "ampk_metal_qual_entry_valid" ((e c-ptr)) -> i32)
   (extern-c c-mtl-set-env "ampk_metal_test_set_env_hook" ((env c-ptr)) -> void)
   (extern-c c-mtl-set-max-buf "ampk_metal_test_set_max_buf_hook" ((sz u64)) -> void)
   (extern-c c-mtl-set-cmd-err "ampk_metal_test_set_cmd_err_hook" ((mask u32) (one-shot i32)) -> void)
@@ -69,14 +70,13 @@
   (extern-c c-wb-model-get "mh_wb_model_get" ((m c-ptr) (fld u32)) -> u64)
   (extern-c c-leaf-str-op "ampk_mtl_str_op" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (mode i64)) -> i64)
   (extern-c c-leaf-str-copy "ampk_mtl_str_copy" ((d c-ptr) (cap i64) (s c-ptr) (sl i64)) -> i64)
-  (extern-c c-leaf-ftz-valid "ampk_mtl_ftz_valid" ((p c-ptr) (pl i64)) -> i64)
   (extern-c c-leaf-entry-valid "ampk_mtl_entry_valid" ((d c-ptr) (dl i64) (e c-ptr) (el i64) (m i64)) -> i64)
   (extern-c c-leaf-lookup-op "ampk_mtl_lookup_op" ((st c-ptr) (sl i64) (idx i64) (prof i64) (fl i64)) -> i64)
   (extern-c c-leaf-prefix-budget "ampk_mtl_prefix_budget"
             ((c c-ptr) (cl i64) (o c-ptr) (ol i64) (p c-ptr) (pl i64)) -> i64)
-  (extern-c c-leaf-plan-meta "ampk_mtl_plan_meta" ((m c-ptr) (ml i64) (io c-ptr) (il i64)) -> i64)
-  (extern-c c-leaf-plan-scan "ampk_mtl_plan_scan" ((p c-ptr) (pl i64) (t c-ptr) (tl i64) (io c-ptr) (il i64)) -> i64)
-  (extern-c c-leaf-plan-env "ampk_mtl_plan_env" ((e c-ptr) (el i64) (io c-ptr) (il i64) (d c-ptr) (dl i64)) -> i64)
+  (extern-c c-leaf-plan-gate "ampk_mtl_plan_gate"
+            ((m c-ptr) (ml i64) (p c-ptr) (pl i64) (t c-ptr) (tl i64) (e c-ptr) (el i64) (d c-ptr) (dl i64)
+             (eff i64) (s0 i64) (sc i64) (r4 u64) (r5 u64) (w u64)) -> i64)
   (extern-c c-leaf-init-check-bufs "ampk_mtl_init_check_bufs"
             ((t c-ptr) (tl i64) (l c-ptr) (ll i64) (r5 i64) (mb i64)) -> i64)
   (extern-c c-e3-fp-over "ampk_mtl_e3_fp_over_limit" ((al i64) (mw i64) (fb i64) (fa i64)) -> i64)
@@ -116,8 +116,6 @@
             ((p c-ptr) (pl i64) (f i64) (c i64) (o c-ptr) (ol i64)) -> i64)
   (extern-c c-e6-fill-probe-common "ampk_mtl_e6_fill_probe_common"
             ((wb c-ptr) (wl i64) (sb c-ptr) (sl i64)) -> i64)
-  (extern-c c-e7-radix-step "ampk_mtl_e7_radix_step"
-            ((o c-ptr) (ol i64) (k c-ptr) (kl i64) (r c-ptr) (rl i64)) -> i64)
   (extern-c c-e7-verify-c1-kv "ampk_mtl_e7_verify_class1_kv" ((sb c-ptr) (sl i64)) -> i64)
   (extern-c c-e7-prep-c2 "ampk_mtl_e7_prep_class2"
             ((sb c-ptr) (sl i64) (wb c-ptr) (wl i64) (st i64)) -> i64)
@@ -260,17 +258,15 @@
   ;; Direct freestanding Typed Alien-S metal_native.aln leaf wrappers (Suite 12 boundary checks).
   (def leaf-str-op ((a int) (al i64) (b int) (bl i64) (mode i64)) -> i64 (!ffi) (c-leaf-str-op a al b bl mode))
   (def leaf-str-copy ((d int) (cap i64) (s int) (sl i64)) -> i64 (!ffi) (c-leaf-str-copy d cap s sl))
-  (def leaf-ftz-valid ((p int) (pl i64)) -> i64 (!ffi) (c-leaf-ftz-valid p pl))
   (def leaf-entry-valid ((d int) (dl i64) (e int) (el i64) (m i64)) -> i64 (!ffi) (c-leaf-entry-valid d dl e el m))
   (def leaf-lookup-op ((st int) (sl i64) (idx i64) (prof i64) (fl i64)) -> i64 (!ffi)
     (c-leaf-lookup-op st sl idx prof fl))
   (def leaf-prefix-budget ((c int) (cl i64) (o int) (ol i64) (p int) (pl i64)) -> i64 (!ffi)
     (c-leaf-prefix-budget c cl o ol p pl))
-  (def leaf-plan-meta ((m int) (ml i64) (io int) (il i64)) -> i64 (!ffi) (c-leaf-plan-meta m ml io il))
-  (def leaf-plan-scan ((p int) (pl i64) (t int) (tl i64) (io int) (il i64)) -> i64 (!ffi)
-    (c-leaf-plan-scan p pl t tl io il))
-  (def leaf-plan-env ((e int) (el i64) (io int) (il i64) (d int) (dl i64)) -> i64 (!ffi)
-    (c-leaf-plan-env e el io il d dl))
+  ;; Step 9 plan gate over META, PLAN, TENSORS, envelope, and an optional 48-byte demand.
+  (def leaf-plan-gate ((m int) (ml i64) (p int) (pl i64) (t0 int) (tl i64) (e int) (el i64) (d int) (dl i64)
+                       (eff i64) (s0 i64) (sc i64) (r4 int) (r5 int) (w int)) -> i64 (!ffi)
+    (c-leaf-plan-gate m ml p pl t0 tl e el d dl eff s0 sc r4 r5 w))
   (def leaf-init-check-bufs ((t int) (tl i64) (l int) (ll i64) (r5 int) (mb int)) -> i64 (!ffi)
     (c-leaf-init-check-bufs t tl l ll r5 mb))
   (def e3-fp-over ((al int) (mw int) (fb int) (fa int)) -> i64 (!ffi) (c-e3-fp-over al mw fb fa))
@@ -311,9 +307,6 @@
   ;; Wave E6 Apple host leaf: initialize common open-probe w_q8, cos_t, sin_t, and sb[128..132).
   (def e6-fill-probe-common ((wb int) (wl i64) (sb int) (sl i64)) -> i64 (!ffi)
     (c-e6-fill-probe-common wb wl sb sl))
-  ;; Wave E7 portable leaf: MSD radix partition and deferred stack frame step.
-  (def e7-radix-step ((o int) (ol i64) (k int) (kl i64) (r int) (rl i64)) -> i64 (!ffi)
-    (c-e7-radix-step o ol k kl r rl))
   ;; Wave E7 Apple host leaf: verify Class-1 subnormal KV_WRITE output half-words.
   (def e7-verify-c1-kv ((sb int) (sl i64)) -> i64 (!ffi) (c-e7-verify-c1-kv sb sl))
   ;; Wave E7 Apple host leaf: prepare Class-2 witness inputs directly into sb & wb.
@@ -325,8 +318,25 @@
   (def e7-fill-mm-xf ((xf int) (xl i64) (r i64)) -> i64 (!ffi) (c-e7-fill-mm-xf xf xl r))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
-  ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
-  (def metal-qual-table-valid ((tab int) (cnt i64)) -> i64 (!ffi) (c-mtl-qual-table-valid tab cnt))
+  ;; Read the C string whose pointer is at row e + off, in full like the C matcher. The scan stops at the first
+  ;; NUL; the limit is the C ABI's int bound, which the runtime caps at 16 MiB.
+  (def- row-str ((e int) (off i64)) -> str (!ffi)
+    (let ((v (ffi-read-cstr (ffi-read-ptr e off) 2147483647))) (if (null v) "" v)))
+  ;; Read rows i..cnt of qualification table tab, or nil once the shipped C check rejects a row.
+  (def- qual-rows ((tab int) (i i64) (cnt i64) (acc (list mq/QualRow))) -> (? (list mq/QualRow)) (!ffi)
+    (if (fx>= i cnt)
+      (reverse acc)
+      (let ((e (ffi-ptr-add tab (fx* i 120))))
+        (if (fx= (c-mtl-qual-entry-valid e) 0)
+          nil
+          (qual-rows tab (fx+ i 1) cnt
+                     (cons (mq/make-qualrow (str (ffi-read-u64 e 24)) (row-str e 16) (row-str e 32) (row-str e 0)
+                                            (row-str e 56) (ffi-read-u32 e 52) (ffi-read-u32 e 48))
+                           acc))))))
+  ;; Whether every row of tab passes the C entry check and no device matches two rows; 1 or 0.
+  (def metal-qual-table-valid ((tab int) (cnt i64)) -> i64 (!ffi)
+    (let ((rows (qual-rows tab 0 cnt nil)))
+      (if (and (or (fx= cnt 0) (not (null rows))) (mq/qual-table-disjoint rows)) 1 0)))
   ;; Install or clear the Metal test environment hook.
   (def set-env-hook ((env int)) -> i64 (!ffi) (c-mtl-set-env env) 0)
   ;; Install or clear the Metal maxBufferLength test override.

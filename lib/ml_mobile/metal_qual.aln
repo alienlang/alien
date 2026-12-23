@@ -1,0 +1,75 @@
+;;; lib/ml_mobile/metal_qual.aln -- Section 8.4 qualification table checker (pure, host side).
+;;;
+;;; No two rows with one MSL hash, OS build, and compile tag may match the same device, except a STRICT and
+;;; FTZ pair that names the same device pattern, GPU family, and GPU. The metal_host suite runs this over the
+;;; table that ships in ext/ml_mobile/ampk_metal_meta.c. The runtime never needs it: Step 4 checks each row it
+;;; matches and rejects an ambiguous match by itself.
+
+(module ml_mobile.metal_qual
+  (export QualRow make-qualrow qualrow-msl qualrow-os qualrow-tag qualrow-device qualrow-gpu
+          qualrow-family qualrow-profile qual-table-disjoint)
+
+  ;; The fields of one ampk_metal_qual_entry that decide which devices it matches. msl is the hash as text.
+  (struct QualRow (msl str) (os str) (tag str) (device str) (gpu str) (family i64) (profile i64))
+
+  ;; A byte trie: edges maps (node * 256 + byte) to a node, ends maps a node to the first row ending there,
+  ;; and pairs marks the nodes where a second row ended.
+  (struct Trie (edges (map i64 i64)) (ends (map i64 QualRow)) (pairs (map i64 bool)) (next i64))
+
+  ;; The trie key of a row. C strings hold no NUL, so NUL separates the fields.
+  (def- row-key ((r QualRow)) -> str
+    (let ((nul (bytes-byte 0)))
+      (bytes-concat (list (qualrow-msl r) nul (qualrow-os r) nul (qualrow-tag r) nul (qualrow-device r)))))
+
+  ;; Whether device pattern d is a comma-terminated prefix ("Mac16,") and so matches longer names only.
+  (def- prefix-p ((d str)) -> bool
+    (let ((n (len d))) (and (fx> n 1) (fx= (byte d (fx- n 1)) 44))))
+
+  ;; Whether two rows on one device pattern are the allowed STRICT and FTZ pair.
+  (def- pair-p ((a QualRow) (b QualRow)) -> bool
+    (and (fx= (qualrow-family a) (qualrow-family b)) (not (fx= (qualrow-profile a) (qualrow-profile b)))
+         (equal (qualrow-gpu a) (qualrow-gpu b))))
+
+  ;; Record row r at node; nil when the node already holds a pair or an incompatible row.
+  (def- add-end ((t0 Trie) (node i64) (r QualRow)) -> (? Trie)
+    (let ((old (get-or (trie-ends t0) node nil)))
+      (cond
+        ((null old) (make-trie (trie-edges t0) (put (trie-ends t0) node r) (trie-pairs t0) (trie-next t0)))
+        ((or (has (trie-pairs t0) node) (not (pair-p old r))) nil)
+        (t (make-trie (trie-edges t0) (trie-ends t0) (put (trie-pairs t0) node t) (trie-next t0))))))
+
+  ;; Walk key k from byte i, adding the missing edges, then record the row.
+  (def- insert ((t0 Trie) (k str) (i i64) (node i64) (r QualRow)) -> (? Trie)
+    (if (fx= i (len k))
+      (add-end t0 node r)
+      (let* ((e (fx+ (fx* node 256) (byte k i))) (to (get-or (trie-edges t0) e -1)))
+        (if (fx>= to 0)
+          (insert t0 k (fx+ i 1) to r)
+          (let ((n (trie-next t0)))
+            (insert (make-trie (put (trie-edges t0) e n) (trie-ends t0) (trie-pairs t0) (fx+ n 1))
+                    k (fx+ i 1) n r))))))
+
+  ;; Insert every row; nil on a repeated device pattern that is not a pair.
+  (def- insert-all ((t0 Trie) (rows (list QualRow))) -> (? Trie)
+    (if (null rows) t0
+      (let ((t1 (insert t0 (row-key (car rows)) 0 0 (car rows))))
+        (if (null t1) nil (insert-all t1 (cdr rows))))))
+
+  ;; Whether no proper prefix of key k from byte i ends a row whose pattern is a comma-terminated prefix.
+  (def- unshadowed ((t0 Trie) (k str) (i i64) (node i64)) -> bool
+    (if (fx= i (len k)) t
+      (let ((r (get-or (trie-ends t0) node nil)))
+        (if (and (not (null r)) (prefix-p (qualrow-device r))) nil
+          (unshadowed t0 k (fx+ i 1) (get-or (trie-edges t0) (fx+ (fx* node 256) (byte k i)) 0))))))
+
+  ;; Whether every row passes unshadowed.
+  (def- all-unshadowed ((t0 Trie) (rows (list QualRow))) -> bool
+    (cond
+      ((null rows) t)
+      ((unshadowed t0 (row-key (car rows)) 0 0) (all-unshadowed t0 (cdr rows)))
+      (t nil)))
+
+  ;; Whether no device matches two rows of one group, except the allowed pair. Linear in the total key bytes.
+  (def qual-table-disjoint ((rows (list QualRow))) -> bool
+    (let ((t0 (insert-all (make-trie (map) (map) (map) 1) rows)))
+      (and (not (null t0)) (all-unshadowed t0 rows)))))

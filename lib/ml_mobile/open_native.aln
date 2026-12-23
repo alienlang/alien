@@ -1,54 +1,68 @@
-;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S parsers and Step 4 admission-fit
-;;; validator retired from ext/ml_mobile/ampk_open.c (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3-7.4).
+;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S parsers and Step 4 admission
+;;; ledger retired from ext/ml_mobile/ampk_open.c (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3-7.4).
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
 ;;; --visibility hidden into two code-only (.text) objects with 0 UND, 0 relocations, 0 GC, 0 libc,
 ;;; 0 data/rodata/bss, 0 OOB traps, and 0 FP/SIMD instructions across all 7 native targets:
-;;;   - open_native_fits.o (xa-mlm-open-fits-src): portable Step 4 admission fit predicate
-;;;     (`ampk_open_ledger_fits`, ~220 B AArch64 / ~208 B x86-64). Apple -dead_strip shipping builds
+;;;   - open_native_fits.o (xa-mlm-open-fits-src): portable Step 4 admission ledger
+;;;     (`ampk_open_admit`, `ampk_open_ledger_set`). Apple -dead_strip shipping builds
 ;;;     retain only this archive member (`ampk_test_find_cgroup2_mount_fd` is hidden internal).
 ;;;   - open_native_proc.o (xa-mlm-open-proc-src): Linux /proc parsers and mountinfo test hook
 ;;;     (`ampk_open_parse_u64`, `ampk_open_parse_meminfo`, `ampk_open_find_cg0`,
 ;;;     `ampk_open_build_cg_dir`, `ampk_open_parse_cg2_mount`).
 
-;; Returns the freestanding Typed Alien-S module for portable Step 4 admission arithmetic.
+;; Returns the freestanding Typed Alien-S module for the portable Step 4 admission ledger.
 (def xa-mlm-open-fits-src ()
   '(
-    ;; Matches ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
+    ;; Prefix of ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
     (struct-layout BudgetInfo
-      (total_bytes u64) (r1 u64) (r2 u64) (cgroup_bytes u64) (margin_bytes u64)
-      (r5 u64) (r6 u64) (r7 u64) (r8 u64) (r9 u64) (r10 u64))
+      (total_bytes u64) (r1 u64) (r2 u64) (cgroup_bytes u64) (margin_bytes u64))
 
-    ;; Matches ext/ml_mobile/ampk_open.c open_fit_state (48 bytes).
-    (struct-layout FitState
-      (ceil_b u64) (opt_margin u64) (reserved u64) (reserved_cg u64) (avail u64) (cg_head u64))
+    ;; The caller owns tab[1552] and its lock: reserved@0, reserved_cg@8, then 64 slots of
+    ;; { used@0, b@8, b_cg@16 } from byte 16. Only these two leaves read or write the slots.
 
-    ;; Evaluates Section 7.3 Step 4 admission fit for candidate bi against ledger state st.
-    ;; flags bit 0 = check host available memory, bit 1 = check cgroup v2 headroom.
-    ;; Returns 0=fits, 1=exceeds memory ceiling, 2=insufficient host avail, 3=insufficient cgroup headroom.
-    (def ampk_open_ledger_fits ((bi (slice u8)) (st (slice u8)) (flags i64)) -> i64
-      (if (or (< (len bi) 40) (< (len st) 48)) (return 2))
-      (let* ((tot i64 (field-get BudgetInfo total_bytes bi 0))
-             (ceil i64 (field-get FitState ceil_b st 0)))
-        (if (and (!= ceil 0) (u> tot ceil)) (return 1))
-        (if (= (bit-and flags 1) 0) (return 0))
-        (let* ((res i64 (field-get FitState reserved st 0))
-               (mrg i64 (field-get BudgetInfo margin_bytes bi 0))
-               (avail i64 (field-get FitState avail st 0))
-               (s1 i64 (+ res tot)))
-          (if (or (u< s1 res) (u< avail mrg) (u> s1 (- avail mrg))) (return 2))
-          (if (= (bit-and flags 2) 0) (return 0))
-          (let* ((cgb i64 (field-get BudgetInfo cgroup_bytes bi 0))
-                 (rcg i64 (field-get FitState reserved_cg st 0))
-                 (cgh i64 (field-get FitState cg_head st 0))
-                 (optm i64 (field-get FitState opt_margin st 0))
-                 ;; Exact floor(cgb / 20) over all uint64_t via umulh(cgb, ceil(2^68 / 20)) >> 4.
-                 (q20 i64 (shr (umulh cgb -3689348814741910323) 4))
-                 (m0 i64 (if (u< q20 33554432) 33554432 q20))
-                 (m1 i64 (if (u> optm m0) optm m0))
-                 (sc1 i64 (+ rcg cgb)))
-            (if (or (u< sc1 rcg) (u< cgh m1) (u> sc1 (- cgh m1))) (return 3))
-            (return 0)))))))
+    ;; Section 7.3 Step 4: check candidate bi against the ledger totals and claim the first free slot.
+    ;; opts is ampk_open_opts (memory_ceiling@16, margin_bytes@24) or empty for no ceiling and no extra margin.
+    ;; flags bit 0 = check host available memory, bit 1 = also check cgroup v2 headroom, negative = probe failed.
+    ;; Returns the slot 0..63, or with no write -1=short slice, -2=memory ceiling, -3=host available memory,
+    ;; -4=cgroup headroom, -5=ledger full, -6=probe failed.
+    (def ampk_open_admit ((tab (slice u8 mut)) (bi (slice u8)) (opts (slice u8)) (avail i64) (cgh i64)
+                          (flags i64)) -> i64
+      (if (or (< (len tab) 1552) (< (len bi) 40)) (return -1))
+      (if (< flags 0) (return -6))
+      (let* ((tot i64 (field-get BudgetInfo total_bytes bi 0)) (cgb i64 (field-get BudgetInfo cgroup_bytes bi 0))
+             (s1 i64 (+ (load-u64 tab 0) tot)) (sc1 i64 (+ (load-u64 tab 8) cgb)) (off i64 16)
+             (ceil i64 0) (optm i64 0))
+        (if (>= (len opts) 32) (progn (set! ceil (load-u64 opts 16)) (set! optm (load-u64 opts 24))))
+        (if (and (!= ceil 0) (u> tot ceil)) (return -2))
+        (if (!= (bit-and flags 1) 0)
+          (let ((mrg i64 (field-get BudgetInfo margin_bytes bi 0)))
+            (if (or (u< s1 tot) (u< avail mrg) (u> s1 (- avail mrg))) (return -3))
+            (if (!= (bit-and flags 2) 0)
+              (let* (;; Exact floor(cgb / 20) over all uint64_t via umulh(cgb, ceil(2^68 / 20)) >> 4.
+                     (q20 i64 (shr (umulh cgb -3689348814741910323) 4))
+                     (m0 i64 (if (u< q20 33554432) 33554432 q20)) (m1 i64 (if (u> optm m0) optm m0)))
+                (if (or (u< sc1 cgb) (u< cgh m1) (u> sc1 (- cgh m1))) (return -4))))))
+        (while (<= off 1528)
+          (if (= (load-u64 tab off) 0)
+            (progn
+              (put-u64! tab off 1) (put-u64! tab (+ off 8) tot) (put-u64! tab (+ off 16) cgb)
+              (put-u64! tab 0 s1) (put-u64! tab 8 sc1)
+              (return (udiv (- off 16) 24))))
+          (set! off (+ off 24)))
+        (return -5)))
+
+    ;; Replace the (b, b_cg) of a claimed slot and adjust both totals; used=0 with zero bytes releases it.
+    ;; Returns 1, or 0 with no write for a short tab, an out-of-range slot, or a slot that is not claimed.
+    (def ampk_open_ledger_set ((tab (slice u8 mut)) (slot i64) (b i64) (bcg i64) (used i64)) -> i64
+      (if (or (< (len tab) 1552) (< slot 0) (> slot 63)) (return 0))
+      (let ((off i64 (+ 16 (* slot 24))))
+        (if (or (< off 16) (> off 1528)) (return 0))
+        (if (= (load-u64 tab off) 0) (return 0))
+        (put-u64! tab 0 (+ (- (load-u64 tab 0) (load-u64 tab (+ off 8))) b))
+        (put-u64! tab 8 (+ (- (load-u64 tab 8) (load-u64 tab (+ off 16))) bcg))
+        (put-u64! tab off used) (put-u64! tab (+ off 8) b) (put-u64! tab (+ off 16) bcg)
+        (return 1)))))
 
 ;; Returns the freestanding Typed Alien-S leaves for unsigned decimal, /proc/meminfo, and /proc/self/cgroup.
 (def- xa-mlm-open-proc-mem-src ()
