@@ -1664,29 +1664,20 @@
                          (fxor (fxshl (fx- s2 (fx- nn i1)) 10) (fxshl found1 2))))
                      (fd-obj-loop cx names kids m (fx+ st 257) s2)))))))))))
 
-  ;; Finishes post-loop extra-property and required step accounting for an acyclic tag-7 object plan (akind in {-1,0,1}).
-  (def- fd-obj-finish ((cx FCx) (res i64) (mlen i64) (akind i64) (req-len i64) (d1 i64)) -> i64
-    (let ((code (fxand res 3))
-          (st1 (fxshr res 10)))
-      (if (fx> code 0)
-        (pk st1 code)
-        (let ((extra (fx- mlen (fxand (fxshr res 2) 255))))
-          (cond
-            ((or (fx< akind 0) (fx<= extra 0)) (pk (fx- st1 req-len) 0))
-            ((fx= akind 0) (if (or (fx<= st1 0) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- st1 1) 1)))
-            (t (if (or (fx< st1 extra) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- (fx- st1 extra) req-len) 0))))))))
-
-  ;; Runs an acyclic tag-7 object plan on JObj m with found0 properties already matched (0 normal, 1 stripped disc).
-  (def- fd-plan-obj-found ((cx FCx) (p sc/FPlan) (m (map str jp/JVal)) (d1 i64) (s1 i64) (found0 i64)) -> i64
-    (let* ((pd (sc/fplan-d p))
-           (rcnt (fxand pd 255))
-           (nn (fxshr pd 8))
-           (mlen (map-len m)))
+  ;; Runs an acyclic tag-7 object plan on JObj m with precomputed mlen and found0 properties already matched.
+  (def- fd-plan-obj-found ((cx FCx) (p sc/FPlan) (m (map str jp/JVal)) (mlen i64) (d1 i64) (s1 i64) (found0 i64)) -> i64
+    (let* ((pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
       (if (fx< mlen (fx+ rcnt found0))
         (pk s1 1)
         (let* ((st0 (fxor (fxshl found0 8) (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d1 32) (fxshl mlen 39))))))
-               (res (fd-obj-loop cx (sc/fplan-names p) (sc/fplan-kids p) m st0 s1)))
-          (fd-obj-finish cx res mlen (sc/fplan-b p) (sc/fplan-a p) d1)))))
+               (res (fd-obj-loop cx (sc/fplan-names p) (sc/fplan-kids p) m st0 s1))
+               (code (fxand res 3)) (st1 (fxshr res 10)))
+          (if (fx> code 0) (pk st1 code)
+            (let ((extra (fx- mlen (fxand (fxshr res 2) 255))) (akind (sc/fplan-b p)) (req-len (sc/fplan-a p)))
+              (cond
+                ((or (fx< akind 0) (fx<= extra 0)) (pk (fx- st1 req-len) 0))
+                ((fx= akind 0) (if (or (fx<= st1 0) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- st1 1) 1)))
+                (t (if (or (fx< st1 extra) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- (fx- st1 extra) req-len) 0))))))))))
 
   ;; Executes specialized object plan (tag 7: optional type + required-first properties + additionalProperties).
   (def- fd-plan-obj ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64)) -> i64
@@ -1695,15 +1686,13 @@
       (let ((mask (sc/fplan-mask p)))
         (match inst
           ((jp/JObj m)
-           (let* ((mlen (str-map-len m))
-                  (nn (fxshr (sc/fplan-d p) 8))
-                  (d1 (fx+ depth 1)))
+           (let* ((mlen (str-map-len m)) (nn (fxshr (sc/fplan-d p) 8)) (d1 (fx+ depth 1)))
              (cond
                ((and (not (fx= mask 0)) (fx= (fxand mask 64) 0)) (pk s1 1))
                ((or (fx= (sc/fplan-c p) 0) (fx< s1 4096) (fx>= s1 1000000000000000) (fx< (fcx-max-depth cx) 40)
                     (fx> d1 (fcx-max-depth cx)) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8)))
                 (fd-node cx (sc/fplan-id p) inst depth nil steps))
-               (t (fd-plan-obj-found cx p m d1 s1 0)))))
+               (t (fd-plan-obj-found cx p m mlen d1 s1 0)))))
           (_ (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1)))))))
 
   ;; Validates homogeneous array elements xs[i..n) against item plan ip (n precomputed, 6 register args).
@@ -1831,7 +1820,7 @@
                             (if (or (fx>= mlen 262143) (fx>= nn (fx+ (fx* 2 mlen) 8)))
                               (fd-node cx (sc/fplan-id p) inst depth nil steps)
                               (let ((skip (if (fx= (sc/fplan-a p) 1) idx (fx- nb 1))))
-                                (fd-plan-obj-found cx bp m (fx+ depth 2) (fx- s1 (fx+ (fx* skip 2) 3)) 1)))))))
+                                (fd-plan-obj-found cx bp m mlen (fx+ depth 2) (fx- s1 (fx+ (fx* skip 2) 3)) 1)))))))
                      (_ (pk (fx- s1 (fx* nb 2)) 1))))))
               (_ (pk s1 1))))))))
 
@@ -1928,8 +1917,10 @@
 
   ;; Fast flag-mode verdict code of inst: 0 valid, 1 invalid, 2 stopped by a limit.
   (def- fast-code ((s JsSchema) (inst jp/JVal)) -> i64
-    (let ((fx (jsschema-fx s)))
-      (pk-code (fd-plan fx (fcx-plan fx) inst 0 (fcx-max-steps fx)))))
+    (let* ((fx (jsschema-fx s)) (p (fcx-plan fx)) (ms (fcx-max-steps fx)))
+      (if (and (fx= (sc/fplan-tag p) 7) (fx> ms 0))
+        (pk-code (fd-plan-obj fx p inst 0 ms (fx- ms 1)))
+        (pk-code (fd-plan fx p inst 0 ms)))))
 
   ;; True when inst is valid (a limit that stops validation counts as invalid).
   (def js-valid? ((s JsSchema) (inst jp/JVal)) -> bool
