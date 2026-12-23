@@ -1444,7 +1444,7 @@
       ((not (os-net-wasm-v2-method-ok-p method)) (res/Err "ERR_ARG"))
       ((not (v2-hdrs-unrestricted-p headers)) (res/Err "ERR_RIGHTS"))
       ((or (fx>= (wasmv2table-inflight tbl) (WASM-V2-MAX-INFLIGHT))
-           (fx>= (length (map-keys (wasmv2table-tickets tbl))) (WASM-V2-MAX-RECEIPTS)))
+           (fx>= (len (wasmv2table-tickets tbl)) (WASM-V2-MAX-RECEIPTS)))
        (res/Err "ERR_LIMIT"))
       (t
        (match (wp/os-net-wasm-parse-u52-str did-str)
@@ -1511,7 +1511,7 @@
               (let ((st (wasmv2ticket-state (get tm rk))))
                 (or (fx= st (WASM-V2-RCPT-TIMED-OUT)) (fx= st (WASM-V2-RCPT-RETIRED)))))
          (res/Err "ERR_STATE"))
-        ((and (not (has tm rk)) (fx>= (length (map-keys tm)) (WASM-V2-MAX-RECEIPTS))) (res/Err "ERR_LIMIT"))
+        ((and (not (has tm rk)) (fx>= (len tm) (WASM-V2-MAX-RECEIPTS))) (res/Err "ERR_LIMIT"))
         (t
          (let* ((was-act (and (has tm rk) (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-ACTIVE))))
                 (tkt (make-wasmv2ticket 0 auth-slot auth-gen tab-slot tab-gen did 0 0 "" "" "" (WASM-V2-RCPT-RETIRED) exit-kind))

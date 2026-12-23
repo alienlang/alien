@@ -857,6 +857,150 @@
     (format-stereo-hex (cdr ls) (cdr rs)
                        (cons (cat (u32-hex (fe/f32-bits (car ls))) ":" (u32-hex (fe/f32-bits (car rs)))) acc))))
 
+;; Reference O(V^2 + V*E) Kahn oracle over `(id . inputs)` specs matching original declaration-order tie-breaking.
+(def- ref-kahn-count-deg ((ins (list i64)) (seen (list i64)) (acc i64)) -> i64
+  (cond
+    ((null ins) acc)
+    ((or (fx= (car ins) -1) (not (null (member (car ins) seen))))
+     (ref-kahn-count-deg (cdr ins) seen acc))
+    (t (ref-kahn-count-deg (cdr ins) (cons (car ins) seen) (fx+ acc 1)))))
+
+;; Build reference in-degree map from `(id . inputs)` specs.
+(def- ref-kahn-init-deg ((specs (list (pair i64 (list i64)))) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null specs) acc
+    (let ((sp (car specs)))
+      (ref-kahn-init-deg (cdr specs) (put acc (car sp) (ref-kahn-count-deg (cdr sp) nil 0))))))
+
+;; Collect zero-indegree IDs in declaration order for the reference Kahn oracle.
+(def- ref-kahn-zeros ((specs (list (pair i64 (list i64)))) (indeg (map i64 i64)) (acc (list i64))) -> (list i64)
+  (if (null specs) (reverse acc)
+    (let ((nid (car (car specs))))
+      (ref-kahn-zeros (cdr specs) indeg (if (fx= (get indeg nid) 0) (cons nid acc) acc)))))
+
+;; Reference O(V) relaxation step scanning `specs` in declaration order.
+(def- ref-kahn-relax ((specs (list (pair i64 (list i64)))) (src-id i64)
+                      (indeg (map i64 i64)) (q (list i64))) -> (pair (map i64 i64) (list i64))
+  (if (null specs) (cons indeg q)
+    (let* ((sp (car specs))
+           (nid (car sp))
+           (has-edge (not (null (member src-id (cdr sp))))))
+      (if (not has-edge)
+        (ref-kahn-relax (cdr specs) src-id indeg q)
+        (let* ((d1 (fx- (get indeg nid) 1))
+               (indeg1 (put indeg nid d1))
+               (q1 (if (fx= d1 0) (append q (list nid)) q)))
+          (ref-kahn-relax (cdr specs) src-id indeg1 q1))))))
+
+;; Reference Kahn loop producing the exact canonical declaration-order topological sort.
+(def- ref-kahn-loop ((specs (list (pair i64 (list i64)))) (q (list i64))
+                     (indeg (map i64 i64)) (out (list i64))) -> (list i64)
+  (if (null q) (reverse out)
+    (let* ((u (car q))
+           (rp (ref-kahn-relax specs u indeg (cdr q))))
+      (ref-kahn-loop specs (cdr rp) (car rp) (cons u out)))))
+
+;; Convert `(id . inputs)` specs into `WebAudioNode` list preserving declaration order.
+(def- specs-to-wa-nodes ((specs (list (pair i64 (list i64)))) (acc (list wad/WebAudioNode)))
+    -> (list wad/WebAudioNode)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (nid (car sp)))
+      (specs-to-wa-nodes (cdr specs)
+        (cons (wad/make-webaudionode nid (cat "n_" (str nid)) (wad/WAGain 1.0) (cdr sp)) acc)))))
+
+;; Build a layered cross-linked N-node DAG with scrambled declaration order and duplicate inputs.
+(def- build-layered-dag-specs ((i i64) (n i64) (acc (list (pair i64 (list i64)))))
+    -> (list (pair i64 (list i64)))
+  (if (fx>= i n) acc
+    (let* ((layer (fx/ i 8))
+           (slot (fx- i (fx* layer 8)))
+           (prev-base (fx* (fx- layer 1) 8))
+           (ins (cond
+                  ((fx= layer 0) (list -1))
+                  ((fx= layer 1) (list (fx+ prev-base slot) (fx+ prev-base (fxand (fx+ slot 3) 7)) (fx+ prev-base slot)))
+                  (t (list (fx+ prev-base slot) (fx+ prev-base (fxand (fx+ slot 5) 7)) (fx- prev-base (fx+ 1 (fxand slot 3))))))))
+      ;; Prepend so higher layers/slots appear earlier in declaration order (exercises tie-breaking & queue flips).
+      (build-layered-dag-specs (fx+ i 1) n (cons (cons i ins) acc)))))
+
+;; Index topological positions `id -> rank` in O(V).
+(def- topo-pos-map ((ord (list i64)) (idx i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null ord) acc
+    (topo-pos-map (cdr ord) (fx+ idx 1) (put acc (car ord) idx))))
+
+;; Check that every upstream input `src != -1` precedes `nid` in `pos`.
+(def- inputs-precede-p ((ins (list i64)) (nid-pos i64) (pos (map i64 i64))) -> bool
+  (cond
+    ((null ins) t)
+    ((fx= (car ins) -1) (inputs-precede-p (cdr ins) nid-pos pos))
+    ((fx< (get pos (car ins)) nid-pos) (inputs-precede-p (cdr ins) nid-pos pos))
+    (t nil)))
+
+;; Verify every edge in `specs` satisfies `pos[src] < pos[dst]`.
+(def- topo-order-valid-p ((specs (list (pair i64 (list i64)))) (pos (map i64 i64))) -> bool
+  (cond
+    ((null specs) t)
+    ((inputs-precede-p (cdr (car specs)) (get pos (car (car specs))) pos)
+     (topo-order-valid-p (cdr specs) pos))
+    (t nil)))
+
+;; Verify O(V+E) Kahn topological sort exact tie-breaking parity against reference oracle and 256/1024-node DAG scaling.
+(def- verify-web-audio-kahn-bigo () -> i64 !io
+  (let* (;; 1. Tricky small DAG: out-of-order IDs, multiple roots, diamond joins, duplicate edges
+         (small-specs (list (cons 7 (list -1))
+                            (cons 3 (list 7 7 -1))
+                            (cons 9 (list -1))
+                            (cons 1 (list 9 7))
+                            (cons 5 (list 3 1 3))
+                            (cons 2 (list 9))
+                            (cons 8 (list 2 1))
+                            (cons 4 (list 5 8))
+                            (cons 6 (list 7 2))
+                            (cons 0 (list 6 4))))
+         (small-indeg (ref-kahn-init-deg small-specs (map)))
+         (small-want (ref-kahn-loop small-specs (ref-kahn-zeros small-specs small-indeg nil) small-indeg nil))
+         (small-got (match (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes small-specs nil))
+                      ((res/Ok v) v) ((res/Err e) (error (cat "small kahn failed: " e)))))
+         (_1 (need (equal small-got small-want) "small DAG kahn order mismatch vs reference oracle"))
+         ;; 2. 256-node layered DAG: exact ID-by-ID tie-breaking parity vs reference O(V^2 + V*E) oracle
+         (specs256 (build-layered-dag-specs 0 256 nil))
+         (indeg256 (ref-kahn-init-deg specs256 (map)))
+         (want256 (ref-kahn-loop specs256 (ref-kahn-zeros specs256 indeg256 nil) indeg256 nil))
+         (got256 (match (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes specs256 nil))
+                   ((res/Ok v) v) ((res/Err e) (error (cat "256-node kahn failed: " e)))))
+         (_2 (need (fx= (len got256) 256) "256-node kahn order length mismatch"))
+         (_3 (need (equal got256 want256) "256-node DAG kahn order mismatch vs reference oracle"))
+         ;; 3. 256-node cycle rejection (inject back-edge 255 -> 0) with exact ERR_WEB_AUDIO_CYCLE check
+         (cyc256-specs (cons (cons 0 (list -1 255)) (cdr (reverse specs256))))
+         (cyc256-res (wad/web-audio-kahn-topo-sort (specs-to-wa-nodes cyc256-specs nil)))
+         (_4 (need (and (res/err-p cyc256-res) (s/contains (res/err-err cyc256-res) "ERR_WEB_AUDIO_CYCLE"))
+                   "256-node cycle must reject with ERR_WEB_AUDIO_CYCLE"))
+         ;; 4. Duplicate node name rejection via O(1) map lookup in index-nodes
+         (dup-res (wad/web-audio-kahn-topo-sort
+                    (list (wad/make-webaudionode 1 "dup" (wad/WAGain 1.0) (list -1))
+                          (wad/make-webaudionode 2 "dup" (wad/WAGain 1.0) (list 1)))))
+         (_5 (need (and (res/err-p dup-res) (s/contains (res/err-err dup-res) "ERR_WEB_AUDIO_NODE: duplicate node name dup"))
+                   "duplicate node name must reject"))
+         ;; 5. Fan-in lowering with duplicate & distinct stereo inputs via O(F) collect-fan-in + SubAcc reverse
+         (fan-g (wad/make-webaudiograph "fan8" 48000 128 nil
+                  (list (wad/make-webaudionode 0 "a" (wad/WAGain 0.5) (list -1))
+                        (wad/make-webaudionode 1 "b" (wad/WAGain 0.25) (list -1))
+                        (wad/make-webaudionode 2 "sum" (wad/WAGain 1.0) (list 0 1 0 1 0 1 0 1))) 2))
+         (_6 (need (res/ok-p (wad/web-audio-lower-graph fan-g)) "8-way fan-in graph must lower cleanly"))
+         ;; 6. Linear O(V+E) scaling on 2048-node cross-linked DAG (E ~ 6100) with wall-clock bound
+         (specs2048 (build-layered-dag-specs 0 2048 nil))
+         (nodes2048 (specs-to-wa-nodes specs2048 nil))
+         (t0 (sys-time-ns))
+         (got2048 (match (wad/web-audio-kahn-topo-sort nodes2048)
+                    ((res/Ok v) v) ((res/Err e) (error (cat "2048-node kahn failed: " e)))))
+         (ms2048 (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (pos2048 (topo-pos-map got2048 0 (map)))
+         (_7 (need (and (fx= (len got2048) 2048) (fx= (len pos2048) 2048)
+                        (topo-order-valid-p specs2048 pos2048) (fx< ms2048 2000))
+                   (cat "2048-node DAG topological order invalid or slow (ms=" (cat (str ms2048) ")")))))
+    (progn
+      (print (cat "  [OK] AlienBrowser Kahn O(V+E) topo-sort: oracle parity (10 & 256), cycle/dup-name/fan-in, 2048-node DAG in "
+                  (cat (str ms2048) " ms")))
+      0)))
+
 ;; Run Test 4: AlienBrowser Web Audio DSP bridge rejections, DAG lowering, Wasm32 audit & Node parity.
 (def- test-web-audio-dsp ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* (;; 1. Cycle rejection (2-node & 3-node)
@@ -951,6 +1095,7 @@
          (ws (match (wad/web-audio-compile-wasm sch nil)
                ((res/Ok v) v) ((res/Err e) (error (cat "wa_full wasm compile failed: " e)))))
          (_14 (need (fx= (len ws) 3) "expected 3 audited Wasm32 stages"))
+         (_14b (verify-web-audio-kahn-bigo))
          ;; 5. Live Node.js 0-ULP execution parity on Stage 0 (Gain -> Biquad -> SOS IIR -> Compressor)
          (st0 (nth 0 ws))
          (p0 (wad/webaudiowasmstage-program st0))

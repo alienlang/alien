@@ -242,8 +242,8 @@
                (if (res/err-p rf) (res/Err (res/err-err rf))
                  (let* ((fv (res/ok-val rf)) (sa2 (at fv 0))
                         (sp-a (os-fs-get-space sa2 asid))
-                        (tot-live (if (null sp-a) 0 (len (map-keys (spacestate-entries sp-a)))))
-                        (exp-n (len (map-keys (syncexportsession-obj-cids sess))))
+                        (tot-live (if (null sp-a) 0 (len (spacestate-entries sp-a))))
+                        (exp-n (len (syncexportsession-obj-cids sess)))
                         (filt (if (fx>= tot-live exp-n) (fx- tot-live exp-n) 0))
                         (bnd (make-syncbundle sess mf wire dig-hex (at fv 1) (at fv 2)
                                               (at fv 3) (at fv 4) reused filt
@@ -258,9 +258,9 @@
         (let* ((pk (os-fs-sync-peer-key peer-id remote-sid))
                (lseq (if (has (spacestate-sync-peers sp) pk)
                        (syncpeerstate-last-remote-seq (get (spacestate-sync-peers sp) pk)) 0)))
-          (cat (str (spacestate-space-gen sp)) "|" (str (len (map-keys (spacestate-entries sp)))) "|"
+          (cat (str (spacestate-space-gen sp)) "|" (str (len (spacestate-entries sp))) "|"
                (os-fs-sync-demo-bytes-to-hex (os-fs-entries-root (spacestate-entries sp))) "|"
-               (str lseq) "|" (str (len (map-keys (fsstore-cap-table st)))))))))
+               (str lseq) "|" (str (len (fsstore-cap-table st))))))))
 
   ;; Deep-copy a (map str str) blob table so tampering never mutates any live pending bundle.
   (def- copy-blob-map ((ks (list str)) (src (map str str)) (dst (map str str))) -> (map str str)
@@ -320,7 +320,7 @@
            "obj_count" (len oids)
            "used_bytes" (if (null sp) 0 (spacestate-used-bytes sp))
            "max_bytes" (if (null sp) 0 (spacestate-max-bytes sp))
-           "cap_count" (len (map-keys (fsstore-cap-table st)))
+           "cap_count" (len (fsstore-cap-table st))
            "last_remote_seq" lseq "truncated" (jb (cdr op)) "objects" (car op))))
 
   ;; Serialize pending bundle summary map (or 'json-null when nil).
@@ -344,7 +344,7 @@
         (map "ok" (jb t) "ready" (jb nil) "phase" "uninitialized")
         (let* ((na (serialize-node (syncdemolive-st-a lv) (syncdemolive-a-space lv) (SYNC-DEMO-PEER-ID) (syncdemolive-b-space lv)))
                (nb (serialize-node (syncdemolive-st-b lv) (syncdemolive-b-space lv) (SYNC-DEMO-PEER-ID) (syncdemolive-a-space lv)))
-               (acked (len (map-keys (syncoutboundledger-exported-objs (syncdemolive-a-ledger lv))))))
+               (acked (len (syncoutboundledger-exported-objs (syncdemolive-a-ledger lv)))))
           (map "ok" (jb t) "ready" (jb t) "phase" (syncdemolive-phase lv)
                "node_a" na "node_b" nb "outbound_acked" acked
                "last_remote_seq" (get nb "last_remote_seq")
@@ -407,7 +407,7 @@
                 ;; Pin PolicyFloor via an O(1) CoW snapshot if oid is in the ACKed outbound ledger so os-fs-erase emits a real SyncDeleteTombstone.
                 (acked-p (has (syncoutboundledger-exported-objs (syncdemolive-a-ledger lv)) oid))
                 (sp-cur (os-fs-get-space sa0 sid))
-                (sa-trim (if (and acked-p (not (null sp-cur)) (fx>= (len (map-keys (spacestate-snapshots sp-cur))) 4))
+                (sa-trim (if (and acked-p (not (null sp-cur)) (fx>= (len (spacestate-snapshots sp-cur)) 4))
                            (let* ((sids (os-fs-sort-i64 (map-keys (spacestate-snapshots sp-cur))))
                                   (del-snap (os-fs-snapshot-delete sa0 wsl 1 now sid (car sids))))
                              (if (os-fs-outcome-ok-p del-snap) (fsoutcome-store del-snap) sa0))

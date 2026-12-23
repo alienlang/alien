@@ -410,7 +410,7 @@
     (if (null vs) (reverse acc)
       (let* ((e (car vs)) (ld (simnvmevolatile-lba-data e))
              (ld2 (if (has ld lba) (del ld lba) ld)))
-        (if (null (map-keys ld2))
+        (if (fx= (len ld2) 0)
           (drop-volatile-lba-loop (cdr vs) lba acc)
           (drop-volatile-lba-loop (cdr vs) lba
             (cons (make-simnvmevolatile (simnvmevolatile-slba e) (simnvmevolatile-count e) ld2) acc))))))
