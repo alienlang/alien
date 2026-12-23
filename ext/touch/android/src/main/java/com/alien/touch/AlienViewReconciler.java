@@ -91,7 +91,10 @@ public final class AlienViewReconciler {
     }
 
     private static final int ROLE_NONE = 0, ROLE_MAIN_ROOT = 1, ROLE_CHILD = 2, ROLE_PRES_ROOT = 3;
-    private static final String[] W3_OPS = {"OP_SET_PROP_I32", "OP_SET_PROP_STR", "OP_UNSET_PROP"};
+    private static final String[] PROP_OPS = {"OP_SET_PROP_I32", "OP_SET_PROP_STR", "OP_UNSET_PROP"};
+    private static final String[] PROP_ERRORS = {"", "Wave 3 IMAGE prop on non-IMAGE node ",
+        "Wave 3 PROP_REFRESHING on non-scroll node ", "unsupported/forbidden prop_id ",
+        "invalid PROP_NATIVE_KIND on node ", "invalid PROP_NATIVE_CONFIG on node "};
     static final ShadowNode DELETED_SENTINEL = new ShadowNode(0L, -1, 0);
 
     public static final class ValidatedPatch {
@@ -252,6 +255,15 @@ public final class AlienViewReconciler {
         return (v & 1L) != 0L;
     }
 
+    /** Require the high-word validity bit even for no-op properties and standalone reconciler calls. */
+    static long stagePlan(int mode, int profile, int kind, int prop, int val, int prior, int nativeState) {
+        long plan = AlienJniBridge.leaf(AlienJniBridge.LEAF_STAGE, mode, profile, kind, prop, val, prior, nativeState);
+        if ((plan & (1024L << 32)) == 0) {
+            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_STAGE (op 30)");
+        }
+        return plan;
+    }
+
     /** Per-patch Pass-1 validation context eliminating repeated lazy-allocation boilerplate. */
     private final class PatchCtx {
         final byte[] bytes;
@@ -307,39 +319,22 @@ public final class AlienViewReconciler {
             wave3CheckIds.add(id);
         }
 
-        /** Stage a Wave 3 SET_PROP_I32 (mode 0, value val) / SET_PROP_STR (1, s) / UNSET_PROP (2) of propId; the prop
-         *  set, per-kind gate and unset defaults come from am_and_s_w3_prop. */
-        void stageWave3(ShadowNode node, long nodeId, int propId, int val, String s, int mode) {
-            long r = AlienJniBridge.leaf(AlienJniBridge.LEAF_W3_PROP, mode, propId, node.kind, val, 0L, 0L, 0L);
-            if (r == 0L) return;
-            if ((r >> 40) != 0L) {
-                throw new PatchValidationException(W3_OPS[mode] + ": Wave 3 " + ((r & 3L) == 1L
-                    ? "IMAGE prop on non-IMAGE" : "PROP_REFRESHING on non-scroll") + " node " + nodeId);
+        /** Reserve a field id even on a repeat assignment, without copying an unchanged shadow node. */
+        private void stageField(ShadowNode n, long id, long fid) {
+            long owner = overlayIdOwner(isFullReset, stagedFieldIds, committedFieldIdToNode, fid);
+            if (fid == 0L || (n.fieldId != 0L && n.fieldId != fid) || (owner > 0L && owner != id)) {
+                throw new PatchValidationException("OP_SET_PROP_I32: invalid TEXT_FIELD field_id " + fid);
             }
-            ShadowNode mut = nodeMut(nodeId, W3_OPS[mode]);
-            int v = (int) r;
-            String sv = (s != null) ? s : "";
-            switch (propId) {
-                case AmProtocol.PROP_IMAGE_FIT:         mut.imageFit = v; break;
-                case AmProtocol.PROP_IMAGE_ASPECT_Q4:   mut.imageAspectQ4 = v; break;
-                case AmProtocol.PROP_REFRESHING:        mut.refreshing = (v != 0); break;
-                case AmProtocol.PROP_NAV_TRANSITION:    mut.navTransition = v; break;
-                case AmProtocol.PROP_A11Y_TRAITS:       mut.a11yTraits = v; break;
-                case AmProtocol.PROP_ENABLED:           mut.enabled = (v != 0); break;
-                case AmProtocol.PROP_ASSET_ID:          mut.assetId = sv; break;
-                case AmProtocol.PROP_IMAGE_URI:         mut.imageUri = sv; break;
-                case AmProtocol.PROP_IMAGE_PLACEHOLDER: mut.imagePlaceholder = sv; break;
-                case AmProtocol.PROP_A11Y_LABEL:        mut.a11yLabel = sv; break;
-                case AmProtocol.PROP_A11Y_ROLE:         mut.a11yRole = sv; break;
-                default: break;
-            }
-            markWave3(nodeId);
+            if (n.fieldId != fid) nodeMut(id, PROP_OPS[0]).fieldId = fid;
+            if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
+            stagedFieldIds.put(fid, id);
         }
 
         long next()   { return tape[tp++]; }
         long node()   { return w0 >>> 32; }
         int small()   { return (int) ((w0 >>> 8) & 0xFFFFFFL); }
 
+        /** Dispatch a validated tape record, sharing the three property modes. */
         void parseOp(AlienReconcilerSupport.ParsedOp op) {
             w0 = next();
             int opcode = (int) (w0 & 0xFFL);
@@ -351,9 +346,11 @@ public final class AlienViewReconciler {
                 case AmProtocol.OP_DESTROY:
                 case AmProtocol.OP_MOVE_CHILD:
                 case AmProtocol.OP_INSERT_CHILD:   parseTreeOp(opcode, op); break;
-                case AmProtocol.OP_SET_PROP_I32:   parsePropI32(op); break;
-                case AmProtocol.OP_SET_PROP_STR:   parsePropStr(op); break;
-                case AmProtocol.OP_UNSET_PROP:     parseUnsetProp(op); break;
+                case AmProtocol.OP_SET_PROP_I32:
+                case AmProtocol.OP_SET_PROP_STR:
+                case AmProtocol.OP_UNSET_PROP:
+                    parseProp(opcode, op);
+                    break;
                 case AmProtocol.OP_BIND_EVENT:     parseBindEvent(op); break;
                 case AmProtocol.OP_SET_FRAME:      parseSetFrame(op); break;
                 case AmProtocol.OP_LIST_WINDOW:    parseListWindow(op); break;
@@ -504,75 +501,62 @@ public final class AlienViewReconciler {
             op.reset(AmProtocol.OP_DESTROY); op.a = nodeId;
         }
 
-        private void parsePropI32(AlienReconcilerSupport.ParsedOp op) {
-            long nodeId = node();
-            int propId = small(), val = (int) next();
-            ShadowNode node = nodeRo(nodeId, "OP_SET_PROP_I32");
-            if (node.kind == AmProtocol.VIEW_TEXT_FIELD) {
-                if (propId == AmProtocol.PROP_FIELD_ID) {
-                    long fid = val & 0xFFFFFFFFL;
-                    long owner = overlayIdOwner(isFullReset, stagedFieldIds, committedFieldIdToNode, fid);
-                    if (fid == 0L || (node.fieldId != 0L && node.fieldId != fid) || (owner > 0L && owner != nodeId)) {
-                        throw new PatchValidationException("OP_SET_PROP_I32: invalid TEXT_FIELD field_id " + fid);
-                    }
-                    if (node.fieldId != fid) nodeMut(nodeId, "OP_SET_PROP_I32").fieldId = fid;
-                    if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
-                    stagedFieldIds.put(fid, nodeId);
-                } else if (propId == AmProtocol.PROP_TEXT_REV) {
-                    nodeMut(nodeId, "OP_SET_PROP_I32").textRev = val & 0xFFFFFFFFL;
-                }
-            } else if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && propId == AmProtocol.PROP_SCROLL_CONTENT_H) {
-                if (node.scrollContentHQ4 != val) nodeMut(nodeId, "OP_SET_PROP_I32").scrollContentHQ4 = val;
-            } else if (node.kind == AmProtocol.VIEW_TOGGLE && propId == AmProtocol.PROP_CHECKED) {
-                if (node.checked != (val != 0)) nodeMut(nodeId, "OP_SET_PROP_I32").checked = (val != 0);
+        /** Keep the original op for Pass 2. Only copy a shadow node when am_and_s_stage requests a write. */
+        private void parseProp(int opcode, AlienReconcilerSupport.ParsedOp op) {
+            int mode = opcode - AmProtocol.OP_SET_PROP_I32;
+            long id = node();
+            int prop = small();
+            ShadowNode n = nodeRo(id, PROP_OPS[mode]);
+            op.reset(opcode);
+            op.a = id;
+            op.i0 = prop;
+            String s = "";
+            if (opcode == AmProtocol.OP_SET_PROP_I32) op.i1 = (int) next();
+            if (opcode == AmProtocol.OP_SET_PROP_STR) {
+                long span = next();
+                s = new String(bytes, (int) span, (int) (span >>> 32), StandardCharsets.UTF_8);
+                op.aux = s;
             }
-            if (propId == AmProtocol.PROP_NAV_TRANSITION && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
-                nodeMut(nodeId, "OP_SET_PROP_I32").navTransition = val;
+            int prior = n.kind == AmProtocol.VIEW_TOGGLE ? (n.checked ? 1 : 0) : n.scrollContentHQ4;
+            int nativeState = 0;
+            if (prop == AmProtocol.PROP_NATIVE_KIND && n.kind == AmProtocol.VIEW_NATIVE && !n.nativeKind.isEmpty()) {
+                nativeState = n.nativeKind.equals(s) ? 1 : 2;
             }
-            if (isWave3) stageWave3(node, nodeId, propId, val, null, 0);
-            op.reset(AmProtocol.OP_SET_PROP_I32); op.a = nodeId; op.i0 = propId; op.i1 = val;
-            if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT_REV) {
-                if (textRevOps == null) textRevOps = new AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp>(4);
-                AlienReconcilerSupport.skipTextOp(textRevOps.put(nodeId, op));
+            long plan = stagePlan(mode, profile, n.kind, prop, op.i1, prior, nativeState);
+            int flags = (int) (plan >>> 32);
+            int v = (int) plan;
+            if ((flags & 256) != 0) {
+                throw new PatchValidationException(PROP_OPS[mode] + ": " + PROP_ERRORS[v] + (v == 3 ? prop : id));
             }
-        }
-
-        private void parsePropStr(AlienReconcilerSupport.ParsedOp op) {
-            long nodeId = node(), w1 = next();
-            int propId = small();
-            ShadowNode node = nodeRo(nodeId, "OP_SET_PROP_STR");
-            String decoded = new String(bytes, (int) (w1 & 0xFFFFFFFFL), (int) (w1 >>> 32), StandardCharsets.UTF_8);
-            op.reset(AmProtocol.OP_SET_PROP_STR); op.a = nodeId; op.i0 = propId; op.aux = decoded;
-            if (propId == AmProtocol.PROP_NATIVE_KIND || propId == AmProtocol.PROP_NATIVE_CONFIG) {
-                stagedNodes = AlienReconcilerSupport.validateAndStageNativeStrProp(baseNodes, stagedNodes, opCount,
-                    node, nodeId, propId, decoded);
+            if ((flags & 1) == 0) return;
+            if (prop == AmProtocol.PROP_FIELD_ID) {
+                stageField(n, id, v & 0xFFFFFFFFL);
+                return;
             }
-            if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT) {
-                if (textOps == null) textOps = new AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp>(4);
-                AlienReconcilerSupport.skipTextOp(textOps.put(nodeId, op));
-                nodeMut(nodeId, "OP_SET_PROP_STR").text = decoded;
-            }
-            if (isWave3) stageWave3(node, nodeId, propId, 0, decoded, 1);
-        }
-
-        private void parseUnsetProp(AlienReconcilerSupport.ParsedOp op) {
-            long nodeId = node();
-            int propId = small();
-            ShadowNode node = nodeRo(nodeId, "OP_UNSET_PROP");
-            if (node.kind == AmProtocol.VIEW_TEXT_FIELD && (propId == AmProtocol.PROP_TEXT
-                    || propId == AmProtocol.PROP_TEXT_REV || propId == AmProtocol.PROP_FIELD_ID)) {
-                throw new PatchValidationException("OP_UNSET_PROP: unsupported/forbidden prop_id " + propId);
-            }
-            if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && propId == AmProtocol.PROP_SCROLL_CONTENT_H && node.scrollContentHQ4 != 0) {
-                nodeMut(nodeId, "OP_UNSET_PROP").scrollContentHQ4 = 0;
-            } else if (node.kind == AmProtocol.VIEW_TOGGLE && propId == AmProtocol.PROP_CHECKED && node.checked) {
-                nodeMut(nodeId, "OP_UNSET_PROP").checked = false;
-            }
-            if (propId == AmProtocol.PROP_NAV_TRANSITION && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
-                nodeMut(nodeId, "OP_UNSET_PROP").navTransition = 0;
-            }
-            if (isWave3) stageWave3(node, nodeId, propId, 0, null, 2);
-            op.reset(AmProtocol.OP_UNSET_PROP); op.a = nodeId; op.i0 = propId;
+            ShadowNode mut = nodeMut(id, PROP_OPS[mode]);
+            if (prop == AmProtocol.PROP_TEXT_REV) {
+                mut.textRev = v & 0xFFFFFFFFL;
+                if (textRevOps == null) textRevOps = new AmProtocol.LongObjMap<>(4);
+                AlienReconcilerSupport.skipTextOp(textRevOps.put(id, op));
+            } else if (prop == AmProtocol.PROP_TEXT) {
+                mut.text = s;
+                if (textOps == null) textOps = new AmProtocol.LongObjMap<>(4);
+                AlienReconcilerSupport.skipTextOp(textOps.put(id, op));
+            } else if (prop == AmProtocol.PROP_SCROLL_CONTENT_H) mut.scrollContentHQ4 = v;
+            else if (prop == AmProtocol.PROP_CHECKED) mut.checked = v != 0;
+            else if (prop == AmProtocol.PROP_NATIVE_KIND) mut.nativeKind = s;
+            else if (prop == AmProtocol.PROP_NAV_TRANSITION) mut.navTransition = v;
+            else if (prop == AmProtocol.PROP_IMAGE_FIT) mut.imageFit = v;
+            else if (prop == AmProtocol.PROP_IMAGE_ASPECT_Q4) mut.imageAspectQ4 = v;
+            else if (prop == AmProtocol.PROP_REFRESHING) mut.refreshing = v != 0;
+            else if (prop == AmProtocol.PROP_A11Y_TRAITS) mut.a11yTraits = v;
+            else if (prop == AmProtocol.PROP_ENABLED) mut.enabled = v != 0;
+            else if (prop == AmProtocol.PROP_ASSET_ID) mut.assetId = s;
+            else if (prop == AmProtocol.PROP_IMAGE_URI) mut.imageUri = s;
+            else if (prop == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = s;
+            else if (prop == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = s;
+            else if (prop == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = s;
+            if ((flags & 2) != 0) markWave3(id);
         }
 
         private void parseBindEvent(AlienReconcilerSupport.ParsedOp op) {
@@ -654,7 +638,6 @@ public final class AlienViewReconciler {
         /** Walk each index in slot order, ignoring tombstones and ids recreated as another kind. */
         private void validateSet(int kind, AmProtocol.LongSet ids) {
             if (ids == null) return;
-            if (kind == AmProtocol.VIEW_LAZY_LIST && stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<>(4);
             for (int i = 0, cap = ids.capacity(); i < cap; i++) {
                 if (!ids.isSlotOccupied(i)) continue;
                 long id = ids.keyAt(i);
@@ -704,11 +687,9 @@ public final class AlienViewReconciler {
             }
             if (base < 0L) throw windowError(id, "restore_scroll_y_q4 not covered by window");
             long[] st = scrollToTargets == null ? null : scrollToTargets.get(id);
-            if (st != null) {
-                boolean match = scrollOk(n.kind, n.contentHQ4, n.hQ4, st[0], st[1], n.jumpSeq, n.restoreScrollYQ4);
-                if (listWindowUpdated == null || !listWindowUpdated.contains(id) || !match) {
-                    throw windowError(id, "OP_SCROLL_TO validation mismatch");
-                }
+            if (st != null && (listWindowUpdated == null || !listWindowUpdated.contains(id)
+                    || !scrollOk(n.kind, n.contentHQ4, n.hQ4, st[0], st[1], n.jumpSeq, n.restoreScrollYQ4))) {
+                throw windowError(id, "OP_SCROLL_TO validation mismatch");
             }
         }
 

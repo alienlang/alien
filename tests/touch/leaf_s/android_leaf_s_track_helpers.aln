@@ -50,13 +50,84 @@
                "581" ", 581);")
           (vec "lazy narrow offset" "(= y restore)" "(= (call-leaf am_and_s_w32 y) restore)" "582" ", 582);")))
 
+  ;; Compare all wire property modes, profiles and view kinds against the old Java rules and Wave 3 oracle.
+  (def- unit-c-stage () -> str
+    (cat
+      "#define STAGE(m,p,k,i,v,b,n) am_and_s_scalar(30,m,p,k,i,v,b,n)\n"
+      "#define PLAN(f,v) (((1024LL + (f)) << 32) | (uint32_t)(v))\n"
+      "static int64_t ref_stage(int m, int p, int k, int i, int v, int before, int native) {\n"
+      "  if (k == 6 && (i == 100 || i == 16 || i == 13)) return m == 2 ? PLAN(256,3) : PLAN(1,v);\n"
+      "  if (k == 10 && i == 10 && before != (v != 0)) return PLAN(1,v);\n"
+      "  if (k == 8 && i == 17 && before != v) return PLAN(1,v);\n"
+      "  if (p == 1) {\n"
+      "    int64_t w = ref_w3p(m,i,k,v);\n"
+      "    if (w >> 40) return PLAN(256,w);\n"
+      "    if (w) return PLAN(3,w);\n"
+      "  }\n"
+      "  if (p == 2 && i == 21) return PLAN(1,v);\n"
+      "  if (m == 1 && i == 108) {\n"
+      "    if (k != 12 || native == 2) return PLAN(256,4);\n"
+      "    if (!native) return PLAN(1,0);\n"
+      "  }\n"
+      "  if (m == 1 && i == 109 && k != 12) return PLAN(256,5);\n"
+      "  return PLAN(0,0);\n"
+      "}\n"
+      "static int test_stage(void) {\n"
+      "  CHK(STAGE(0,0,0,0,0,0,0) == PLAN(0,0), 584);\n"
+      "  CHK(STAGE(2,0,6,100,0,0,0) == PLAN(256,3), 585);\n"
+      "  CHK(STAGE(0,1,6,13,-1,0,0) == PLAN(1,-1), 586);\n"
+      "  CHK(STAGE(0,0,8,17,99,99,0) == PLAN(0,0), 587);\n"
+      "  CHK(STAGE(2,1,10,10,0,1,0) == PLAN(1,0), 588);\n"
+      "  CHK(STAGE(2,1,0,11,0,0,0) == PLAN(3,1), 589);\n"
+      "  CHK(STAGE(1,1,0,102,0,0,0) == PLAN(256,1), 590);\n"
+      "  CHK(STAGE(0,2,0,21,2,0,0) == PLAN(1,2), 591);\n"
+      "  CHK(STAGE(1,2,12,108,0,0,2) == PLAN(256,4), 592);\n"
+      "  CHK(STAGE(1,2,12,108,0,0,1) == PLAN(0,0), 593);\n"
+      "  CHK(STAGE(1,2,0,109,0,0,0) == PLAN(256,5), 594);\n"
+      "  for (int p = 0; p <= 2; ++p) {\n"
+      "    for (int k = 0; k < (p == 2 ? 13 : 12); ++k) {\n"
+      "      for (int i = 1; i <= 109; ++i) {\n"
+      "        for (int m = 0; m <= 2; ++m) {\n"
+      "          if (m != 2 && m != (i >= 100)) continue;\n"
+      "          if (i == 108 && m == 2) continue;\n"
+      "          if (i < 100 && i > (p == 0 ? 17 : p == 1 ? 22 : 32)) continue;\n"
+      "          if (i > (p == 0 ? 105 : p == 1 ? 107 : 109)) continue;\n"
+      "          for (int j = 0; j < 96; ++j) {\n"
+      "            int v = m ? 0 : i == 10 ? j % 2 : (int32_t)nx();\n"
+      "            int b = j % 4 < 2 ? v : k == 10 ? 1 - (j % 2) : (int32_t)nx();\n"
+      "            int n = j % 3;\n"
+      "            int64_t want = ref_stage(m,p,k,i,v,b,n);\n"
+      "            CHK(STAGE(m,p,k,i,v,b,n) == want && am_and_s_stage(m,p,k,i,v,b,n) == want, 595);\n"
+      "          }\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n}\n"))
+
+  ;; Exact verdicts distinguish missing dispatch, shadow writes, no-ops, defaults and rejection reasons.
+  (def- stage-leaf-mutants () -> (list (vec str))
+    (list (vec "stage dispatch missing" "(= op 30)" "(= op 31)" "584" ", 584);")
+          (vec "stage text unset" "am_and_s_tv 1280 3" "am_and_s_tv 1024 0" "585" ", 585);")
+          (vec "stage text revision omitted" "(= prop 13) (= prop 16) (= prop 100)" "(= prop 16) (= prop 100)" "586"
+               ", 586);")
+          (vec "stage redundant copy" "(= prior v) skip" "(= prior -1) skip" "587" ", 587);")
+          (vec "stage toggle skipped" "(= kind 10) (= prop 10)" "(= kind 9) (= prop 10)" "588" ", 588);")
+          (vec "stage candidate lost" "1027 1280) w" "1025 1280) w" "589" ", 589);")
+          (vec "stage ignores Wave 3 error" "1027 1280) w" "1027 1027) w" "590" ", 590);")
+          (vec "stage UI transition lost" "(= prop 21) (return (call-leaf am_and_s_tv 1025 v))"
+               "(= prop 21) (return skip)" "591" ", 591);")
+          (vec "stage native rename" "(bit-and native -2)" "(bit-and native -4)" "592" ", 592);")
+          (vec "stage repeat native kind" "(= native 0)" "(<= native 1)" "593" ", 593);")
+          (vec "stage config on box" "(= prop 109) (!= kind 12)" "(= prop 109) (= kind 12)" "594" ", 594);")))
+
   ;; Direct leaf and scalar JNI dispatch must agree with the old publishCommit and consumeCoreReceipts predicates.
   (def unit-c-track () -> str
     (cat
-      (unit-c-scroll)
+      (unit-c-scroll) (unit-c-stage)
       "#define TRACK(k,f,x,y) am_and_s_scalar(28,k,f,x,y,0,0,0)\n"
       "static int test_track(void) {\n"
-      "  CHK(TRACK(0,0,0,0) == 1024 && am_and_s_scalar(30,9,1,2,3,0,0,0) == 0, 560);\n"
+      "  CHK(TRACK(0,0,0,0) == 1024 && am_and_s_scalar(32,9,1,2,3,0,0,0) == 0, 560);\n"
       "  CHK(TRACK(9,0,7,7) == 1024, 561);\n"
       "  CHK(TRACK(9,0,7,8) == 1025, 562);\n"
       "  CHK(TRACK(9,1,7,7) == 1026, 563);\n"
@@ -95,9 +166,9 @@
           (vec "track wide receipt" "(> live prior)" "(> (call-leaf am_and_s_w32 live) prior)" "569" ", 569);")
           (vec "track mixed receipt flags" "(= kind 6) (= flags 4)" "(= kind 6) (>= flags 4)" "570" ", 570);")))
 
-  ;; Keep the leaf gate's earlier verdicts ahead of the new scroll checks.
+  ;; Run the mutant groups in the same order as their unit checks.
   (def track-leaf-mutants () -> (list (vec str))
-    (append (tracking-mutants) (scroll-leaf-mutants)))
+    (append (tracking-mutants) (append (scroll-leaf-mutants) (stage-leaf-mutants))))
 
   ;; Run every differential in order, or only the verdict suites for the exact-exit mutation gate.
   (def unit-c-main () -> str
@@ -110,7 +181,8 @@
       "    if (!e) e = test_commit();\n"
       "    if (!e) e = test_settle();\n"
       "    if (!e) e = test_track();\n"
-      "    return e ? e : test_scroll_ok();\n"
+      "    if (!e) e = test_scroll_ok();\n"
+      "    return e ? e : test_stage();\n"
       "  }\n"
       "  int r = test_scalar();\n"
       "  if (r) return r;\n"
@@ -168,13 +240,16 @@
       "  if (r) return r;\n"
       "  r = test_scroll_ok();\n"
       "  if (r) return r;\n"
+      "  r = test_stage();\n"
+      "  if (r) return r;\n"
       "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
       "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
       "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
       "20,000-table LongTable rehash layout diff + 1,000,000-event host admission diff + staging plan vectors + "
       "100,000-case plan-vs-leaf extent / reject diff + direct C-ABI AMBP / AMMQ overlap + 20,000-packet AMMQ r <= q "
       "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff + "
-      "1,000,000-case event settle diff + 1,000,000-case commit tracking diff + 1,000,000-case scroll diff)\\n\");\n"
+      "1,000,000-case event settle diff + 1,000,000-case commit tracking diff + 1,000,000-case scroll diff + "
+      "property matrix)\\n\");\n"
       "  return 0;\n}\n"))
 
   ;; Real patches, controlled bind callbacks and a differential of the op 28 JNI path.
@@ -270,7 +345,7 @@
       "            if (k == 6 && (flags == 0 && x >= y || flags == 4 && x > y)) want |= 4;\n"
       "            check(AlienJniBridge.leaf(28, k, flags, x, y, 0, 0, 0) == want, \"JNI parity\");\n"
       "        }\n"
-      "        check(AlienJniBridge.leaf(30, 9, 1) == 0, \"unknown op\");\n"
+      "        check(AlienJniBridge.leaf(32, 9, 1) == 0, \"unknown op\");\n"
       "        for (int i = 0; i < 200000; ++i) {\n"
       "            int k = i % 7 == 0 ? rnd.nextInt() : 8 + (i & 1);\n"
       "            long c = k == 8 ? rnd.nextInt() : rnd.nextLong();\n"
@@ -331,6 +406,16 @@
       "        check(p.getFinalNode(1) != old && p.getFinalNode(1).logicalBaseYQ4 == prior + (1L << 24)\n"
       "            && p.rebasedLists != null && p.rebasedLists.contains(1), \"rebase skipped\");\n"
       "        r.applyValidated(p, backend);\n"
+      "        check(r.validatePatch(packet(4, 0).array(), 20, 32).stagedNodes == null, \"idle list copy\");\n"
+      "        AlienJniBridge.nativeTapeStart(11L << 56 | 1);\n"
+      "        try {\n"
+      "            ByteBuffer jump = packet(4, 1).put((byte) 14).putInt(1).putLong(0).putInt(3);\n"
+      "            reject(r, jump, 32, \"LAZY_LIST 1 OP_SCROLL_TO validation mismatch\", \"window first\");\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            check(false, \"window first\");\n"
+      "        } finally {\n"
+      "            AlienJniBridge.nativeTapeStart(11L << 56);\n"
+      "        }\n"
       "    }\n\n"
       "    /** Both dispatch failures and invalid patches must leave the committed tree intact. */\n"
       "    void scrollChecks() {\n"
@@ -376,9 +461,111 @@
       "        host.close();\n"
       "    }\n\n"))
 
+  ;; Real wire properties through both passes. Keep separate reconcilers so each profile starts with a clean tree.
+  (def- stage-probe () -> str
+    (cat
+      "    /** Append one wire property, including the opcode-dependent payload. */\n"
+      "    static ByteBuffer prop(ByteBuffer b, int id, int key, Object value) {\n"
+      "        int op = value == null ? 10 : value instanceof String ? 9 : 8;\n"
+      "        b.put((byte) op).putInt(id).putShort((short) key);\n"
+      "        if (op == 8) b.putInt((int) value);\n"
+      "        if (op == 9) {\n"
+      "            byte[] s = ((String) value).getBytes(java.nio.charset.StandardCharsets.UTF_8);\n"
+      "            b.putShort((short) s.length).put(s);\n"
+      "        }\n"
+      "        return b;\n"
+      "    }\n\n"
+      "    /** Validate the exact tape length, not the entire scratch buffer. */\n"
+      "    static ValidatedPatch patch(AlienViewReconciler rec, ByteBuffer b) {\n"
+      "        return rec.validatePatch(b.array(), b.position(), 16);\n"
+      "    }\n\n"
+      "    /** Text pair coalescing, unsigned ids and no-copy equality on scroll and toggle props. */\n"
+      "    void stageChecks() {\n"
+      "        ByteBuffer b = packet(1, 10);\n"
+      "        b.put((byte) 1).putInt(1).put((byte) 6);\n"
+      "        b.put((byte) 1).putInt(2).put((byte) 10);\n"
+      "        b.put((byte) 1).putInt(3).put((byte) 8);\n"
+      "        prop(b, 1, 16, -1);\n"
+      "        prop(b, 1, 100, \"old\");\n"
+      "        prop(b, 1, 13, 1);\n"
+      "        prop(b, 1, 13, -2);\n"
+      "        prop(b, 1, 100, \"final\");\n"
+      "        prop(b, 2, 10, 1);\n"
+      "        prop(b, 3, 17, 99);\n"
+      "        ValidatedPatch p = patch(r, b);\n"
+      "        check(p.getFinalNode(1).textRev == 0xfffffffeL, \"u32 revision\");\n"
+      "        check(p.ops[4].skip && p.ops[5].skip && !p.ops[6].skip && !p.ops[7].skip, \"last pair\");\n"
+      "        r.applyValidated(p, backend);\n"
+      "        ShadowNode t = r.getCommittedNode(1);\n"
+      "        check(t.fieldId == 0xffffffffL && t.textRev == 0xfffffffeL && t.text.equals(\"final\"), \"u32\");\n"
+      "        check(r.getCommittedNode(2).checked && r.getCommittedNode(3).scrollContentHQ4 == 99, \"set\");\n"
+      "        for (int i : new int[]{13, 16, 100}) {\n"
+      "            reject(r, prop(packet(2, 1), 1, i, null), 16,\n"
+      "                \"OP_UNSET_PROP: unsupported/forbidden prop_id \" + i, \"forbidden unset\");\n"
+      "        }\n"
+      "        b = prop(packet(2, 3), 2, 10, 1);\n"
+      "        prop(b, 3, 17, 99);\n"
+      "        prop(b, 1, 16, -1);\n"
+      "        check(patch(r, b).stagedNodes == null, \"unchanged props\");\n"
+      "        b = prop(packet(2, 2), 2, 10, null);\n"
+      "        p = patch(r, prop(b, 3, 17, null));\n"
+      "        check(!p.getFinalNode(2).checked && p.getFinalNode(3).scrollContentHQ4 == 0\n"
+      "            && r.getCommittedNode(2).checked && r.getCommittedNode(3).scrollContentHQ4 == 99, \"unset\");\n"
+      "        for (int reply : new int[]{1, 2, 257}) {\n"
+      "            AlienJniBridge.nativeTapeStart(12L << 56 | reply);\n"
+      "            try {\n"
+      "                patch(r, prop(packet(2, 1), 1, 1, 0));\n"
+      "                check(false, \"stale stage\");\n"
+      "            } catch (IllegalStateException e) {\n"
+      "                check(\"Stale am_android_leaf_s: no LEAF_STAGE (op 30)\".equals(e.getMessage()),\n"
+      "                    \"stale stage\");\n"
+      "            } finally {\n"
+      "                AlienJniBridge.nativeTapeStart(12L << 56);\n"
+      "            }\n"
+      "        }\n"
+      "        host.close();\n"
+      "    }\n\n"
+      "    /** UI native identity, Wave 3 candidate marking and per-profile defaults. */\n"
+      "    void profiles() {\n"
+      "        AlienViewReconciler ui = new AlienViewReconciler(2);\n"
+      "        ByteBuffer b = packet(1, 5).put((byte) 1).putInt(1).put((byte) 12);\n"
+      "        b.put((byte) 1).putInt(2).put((byte) 0);\n"
+      "        prop(b, 1, 108, \"map\");\n"
+      "        prop(b, 1, 109, \"{}\");\n"
+      "        prop(b, 2, 21, 2);\n"
+      "        ui.applyValidated(patch(ui, b), backend);\n"
+      "        check(ui.getCommittedNode(1).nativeKind.equals(\"map\")\n"
+      "            && ui.getCommittedNode(2).navTransition == 2, \"UI stage\");\n"
+      "        b = prop(packet(2, 2), 1, 108, \"map\");\n"
+      "        prop(b, 2, 109, null);\n"
+      "        check(patch(ui, b).stagedNodes == null, \"native repeat\");\n"
+      "        reject(ui, prop(packet(2, 1), 1, 108, \"new\"), 16,\n"
+      "            \"OP_SET_PROP_STR: invalid PROP_NATIVE_KIND on node 1\", \"native rename\");\n"
+      "        reject(ui, prop(packet(2, 1), 2, 109, \"x\"), 16,\n"
+      "            \"OP_SET_PROP_STR: invalid PROP_NATIVE_CONFIG on node 2\", \"native config\");\n"
+      "        AlienViewReconciler wave = new AlienViewReconciler(1);\n"
+      "        b = packet(1, 4).put((byte) 1).putInt(7).put((byte) 0);\n"
+      "        prop(b, 7, 11, 0);\n"
+      "        prop(b, 7, 103, \"label\");\n"
+      "        prop(b, 7, 22, 3);\n"
+      "        wave.applyValidated(patch(wave, b), backend);\n"
+      "        ShadowNode old = wave.getCommittedNode(7);\n"
+      "        check(!old.enabled && old.a11yLabel.equals(\"label\") && old.a11yTraits == 3, \"wave props\");\n"
+      "        b = prop(packet(2, 2), 7, 11, null);\n"
+      "        ShadowNode next = patch(wave, prop(b, 7, 103, null)).getFinalNode(7);\n"
+      "        check(next.enabled && next.a11yLabel.isEmpty() && !old.enabled, \"wave defaults\");\n"
+      "        reject(wave, prop(packet(2, 1), 7, 102, \"x\"), 16,\n"
+      "            \"OP_SET_PROP_STR: Wave 3 IMAGE prop on non-IMAGE node 7\", \"wave image\");\n"
+      "        reject(wave, prop(packet(2, 1), 7, 20, 1), 16,\n"
+      "            \"OP_SET_PROP_I32: Wave 3 PROP_REFRESHING on non-scroll node 7\", \"wave refresh\");\n"
+      "        reject(wave, prop(packet(2, 1), 7, 21, 2), 16,\n"
+      "            \"Wave 3 PROP_NAV_TRANSITION valid only on a PRES_NAV presentation root on node 7\",\n"
+      "            \"wave candidate\");\n"
+      "    }\n\n"))
+
   ;; Apply the patches and assert every transition, including stale dispatch and throwing callbacks.
   (def track-probe-java () -> str
-    (cat (track-probe-prefix) (scroll-probe)
+    (cat (track-probe-prefix) (scroll-probe) (stage-probe)
       "    void run() throws Throwable {\n"
       "        ByteBuffer b = packet(1, 8);\n"
       "        int[] kinds = {9, 8, 6, 10, 0};\n"
@@ -496,6 +683,9 @@
       "        parity();\n"
       "        new TrackProbe().run();\n"
       "        new TrackProbe().scrollChecks();\n"
+      "        TrackProbe props = new TrackProbe();\n"
+      "        props.profiles();\n"
+      "        props.stageChecks();\n"
       "        System.out.println(\"[OK] TrackProbe\");\n"
       "    }\n"
       "}\n"))
@@ -547,14 +737,29 @@
             (vec "lazy skips row position" "row.yQ4 != k * n.itemHQ4" "false" "row first" f)
             (vec "lazy wrong sequence" "st[1], n.jumpSeq" "st[1], st[1]" "jump sequence" f)
             (vec "lazy wrong target" "n.hQ4, st[0]" "n.hQ4, n.restoreScrollYQ4" "jump offset" f)
-            (vec "lazy window not required" "listWindowUpdated == null || !listWindowUpdated.contains(id) || !match"
-                 "!match" "jump without window" f)
+            (vec "lazy window not required"
+                 "st != null && (listWindowUpdated == null || !listWindowUpdated.contains(id)"
+                 "st != null && (false" "jump without window" f)
             (vec "lazy no height gate" "listFrameHChanged != null && listFrameHChanged.contains(id)" "false"
                  "height" f)
             (vec "lazy mutates committed node" "n = nodeMut(id, \"LAZY_LIST rebase\");" "" "rebase leaked" f)
             (vec "lazy skips rebase" "base >= 0L && base != n.logicalBaseYQ4" "false" "rebase skipped" f)
             (vec "recreated kind not filtered" "n == null || n.kind != kind" "n == null" "recreated id rejected" f)
             (vec "native index skipped" "validateSet(AmProtocol.VIEW_NATIVE, createdNativeIds);" "" "native kind" f))))
+
+  ;; Mutate the real shadow writes, facts and error gates, not the reference policy.
+  (def- stage-host-mutants () -> (list (vec str))
+    (let ((f "AlienViewReconciler.java"))
+      (list (vec "stage validity lost" "(plan & (1024L << 32)) == 0" "plan == 0" "stale stage" f)
+            (vec "stage rename accepted" "n.nativeKind.equals(s) ? 1 : 2" "1" "native rename" f)
+            (vec "stage candidate skipped" "(flags & 2) != 0" "false" "wave candidate" f)
+            (vec "stage unset defaults lost" "mut.enabled = v != 0" "mut.enabled = op.i1 != 0" "wave defaults" f)
+            (vec "stage label dropped" "mut.a11yLabel = s" "mut.a11yLabel = \"\"" "wave props" f)
+            (vec "stage revision narrowed" "mut.textRev = v & 0xFFFFFFFFL;" "mut.textRev = v;" "u32 revision" f)
+            (vec "stage previous text kept" "skipTextOp(textOps.put(id, op))"
+                 "skipTextOp(textOps.put(id, op) == null ? null : op)" "last pair" f)
+            (vec "stage prior lost" "op.i1, prior, nativeState" "op.i1, 0, nativeState" "unchanged props" f)
+            (vec "stage wrong error id" "v == 3 ? prop : id" "id" "forbidden unset" f))))
 
   ;; Run a fresh JVM against the same generated JNI and fake runtime as CommitProbe, then verify all host kills.
   (def check-track ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (cls str)) -> i64
@@ -564,9 +769,10 @@
                                  "com.alien.touch.TrackProbe") ""))
            (out (cat (at r 1) (at r 2))))
       (if (and (= (at r 0) 0) (s/contains out "[OK] TrackProbe") (alh/jni-clean (s/split-lines out)))
-        (let ((pc (vec "TrackProbe" "jvm-commit")))
-          (print "[OK] TrackProbe (400,000 JNI comparisons, scrolls, receipts, bind failures and stale ops 28/29)")
-          (if (= (alh/host-mutant-runs javac java srcs probe wd pc (append (host-mutants) (scroll-host-mutants)) 0) 0)
+        (let ((pc (vec "TrackProbe" "jvm-commit"))
+              (ms (append (host-mutants) (append (scroll-host-mutants) (stage-host-mutants)))))
+          (print "[OK] TrackProbe (400,000 JNI comparisons, scrolls, receipts, property staging and stale ops 28-30)")
+          (if (= (alh/host-mutant-runs javac java srcs probe wd pc ms 0) 0)
             0
             -1))
         (progn (print-err (cat "[FAIL] TrackProbe: " out)) -1))))
