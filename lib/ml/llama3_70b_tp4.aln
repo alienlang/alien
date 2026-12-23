@@ -148,9 +148,9 @@
   (def l3-resume! ((sess rt/RtSession) (context i64) (tokens (list i64))) -> (pair sym any) (!io !net !try)
     (l3-request! sess (cons "LLAMA3_RESUME" (cons (str context) (_cu/strs tokens)))))
 
-  ;; xs padded with zeros to n entries.
+  ;; xs padded with zeros to n entries in O(N), safe for any fixnum n.
   (def- pad-zero ((xs (list i64)) (n i64)) -> (list i64)
-    (if (fx>= (length xs) n) xs (pad-zero (append xs (list 0)) n)))
+    (let ((l (length xs))) (if (fx>= l n) xs (append xs (_cu/zeros (fx- n l) nil)))))
 
   ;; Spec chunks over rest from position pos (LLAMA3_SPEC_FILL: R positions per verify replay, compact reply):
   ;; (ok . greedy token after the last valid position).
@@ -184,10 +184,10 @@
   (def l3-pp-prefill! ((sess rt/RtSession) (tokens (list i64))) -> (pair sym any) (!io !fs !net !try)
     (if (null tokens)
       (cons 'err "Llama-3 pp prefill requires at least one token")
-      (let* (((v !i32-vec) (i32-vec-make (length tokens) 0))
+      (let* ((n (length tokens)) ((v !i32-vec) (i32-vec-make n 0))
              (up (rt/rt-upload-i32 sess (_iu/fill-i32 tokens v 0))))
         (if (eq (car up) 'err)
           up
-          (let ((r (l3-result (l3-request! sess (list "LLAMA3_PP_FILL" (str (cdr up)) (str (length tokens)))) 4)))
+          (let ((r (l3-result (l3-request! sess (list "LLAMA3_PP_FILL" (str (cdr up)) (str n))) 4)))
             (rt/rt-free sess (cdr up))
             r))))))
