@@ -25,18 +25,29 @@
   ;; Fixed record width of the W8a KV table (matching the C baseline's 32-byte value slots): one length byte + value.
   (def- kv-rec () -> i64 32)
 
-  ;; Append k zero padding bytes.
+  ;; Append k zero padding bytes (u64, then u32, then single-byte stores).
   (def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
-    (if (fx<= k 0) sb (push-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
+    (cond
+      ((fx>= k 8) (push-zeros (fx- k 8) (strbuf-push-u64! sb (u64 0))))
+      ((fx>= k 4) (push-zeros (fx- k 4) (strbuf-push-u32! sb 0)))
+      ((fx> k 0) (push-zeros (fx- k 1) (strbuf-push-byte! sb 0)))
+      (t sb)))
 
-  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed fixed-width slots, each zero-padded with one
-  ;; bulk copy from z (kv-rec - 1 zero bytes).
+  ;; Number of decimal digits of i >= 0 (d counts the digits already seen).
+  (def- dec-digits ((i i64) (d i64)) -> i64
+    (if (fx< i 10) d (dec-digits (fx/ i 10) (fx+ d 1))))
+
+  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed fixed-width slots, writing the value bytes
+  ;; straight into the table (zero per-record string allocations: "val-" and "-tie" are LE u32 words) and zero-padding
+  ;; each slot with one bulk copy from z (kv-rec - 1 zero bytes).
   (def- build-kv-loop ((i i64) (n i64) (z str) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
-             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
-        (build-kv-loop (fx+ i 1) n z (strbuf-push-slice! sb1 z 0 (fx- (fx- (kv-rec) 1) (len v)))))))
+      (let* ((vl (fx+ 10 (dec-digits i 1)))
+             ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-u32! (strbuf-push-byte! sb vl) 762077558) i))
+             ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! sb1 1701409837) 114)
+                                               (fx+ 48 (fxand i 7)))))
+        (build-kv-loop (fx+ i 1) n z (strbuf-push-slice! sb2 z 0 (fx- (fx- (kv-rec) 1) vl))))))
 
   ;; Build the n-entry 32-byte-stride flat immutable KV table purely with zero actor or I/O dependencies.
   (def build-kv-table-pure ((n i64)) -> str
@@ -57,21 +68,54 @@
   (def html-hdrs () -> (list (pair str str))
     (list (cons "content-type" "text/html; charset=utf-8")))
 
+  ;; Out-of-line slice extractor for validated 32-byte-stride KV records (keeps kv-get a zero-frame tail caller).
+  (def- kv-slice ((kv str) (off i64)) -> str
+    (if (fx< off 0)
+      (kv-slice kv off)
+      (let ((st (fx+ off 1)))
+        (sub kv st (fx+ st (byte kv off))))))
+
   ;; Look up id in the flat 32-byte-stride KV table, returning "missing" outside [0, n).
   (def kv-get ((kv str) (id i64)) -> str
-    (if (and (fx>= id 0) (fx< id (fxshr (len kv) 5)))
-      (let ((off (fxshl id 5)))
-        (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
-      "missing"))
+    (if (or (fx< id 0) (fx>= id (fxshr (len kv) 5)))
+      "missing"
+      (kv-slice kv (fxshl id 5))))
 
-  ;; Fast scan returning t if s requires no JSON string escaping (zero-alloc benchmark hot path).
-  (def- json-clean-loop ((s str) (i i64) (n i64)) -> bool
+  ;; True iff all 7 bytes in w are clean JSON ASCII (32..126, neither '"' 34 nor '\' 92).
+  (def- json-word-clean-p ((w i64)) -> bool
+    (let ((high 36170086419038336) (one 282578800148737))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
+           (fx= (fxand (fx+ w one) high) 0)
+           (fx= (fxand (fx- (fxxor w 9607679205057058) one) high) 0)
+           (fx= (fxand (fx- (fxxor w 25997249613683804) one) high) 0))))
+
+  ;; Branchless 4-byte u32 SWAR check: 0 iff all 4 bytes are clean JSON ASCII [32..126] excluding '"' (34) and '\' (92).
+  (def- json-u32-bad ((w i64)) -> i64
+    (fxand (fxor (fxor (fx- w 538976288) (fx+ w 16843009))
+                 (fxor (fx- (fxxor w 572662306) 16843009)
+                       (fx- (fxxor w 1549556828) 16843009)))
+           2155905152))
+
+  ;; Scalar tail scan returning t if s[i..n) requires no JSON string escaping.
+  (def- json-clean-scalar ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((c (byte s i)))
         (if (or (fx< c 32) (fx= c 34) (fx= c 92) (fx>= c 127))
           nil
-          (json-clean-loop s (fx+ i 1) n)))))
+          (json-clean-scalar s (fx+ i 1) n)))))
+
+  ;; Fast 7-byte SWAR scan returning t if s requires no JSON string escaping (zero-alloc benchmark hot path).
+  (def- json-clean-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (if (json-word-clean-p (bytes-u56-at s i)) (json-clean-loop s (fx+ i 7) n) nil))
+      ((fx>= i n) t)
+      ((and (fx>= n 7) (json-word-clean-p (bytes-u56-at s (fx- n 7)))) t)
+      ((and (fx= i 0) (fx>= n 4))
+       (fx= (fxor (json-u32-bad (bytes-u32-at s 0)) (json-u32-bad (bytes-u32-at s (fx- n 4)))) 0))
+      (t (json-clean-scalar s i n))))
 
   ;; Hex digit byte for 0..15.
   (def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
@@ -101,12 +145,61 @@
     (let ((n (len s)))
       (if (json-clean-loop s 0 n) s (strbuf-to-str (json-esc-loop s 0 n (strbuf-new (fx+ n 8)))))))
 
-  ;; W1: dynamic JSON from the two typed path captures and the fmt query parameter (canonical integer id + RFC 8259 strings).
+  ;; Unboxed strict non-negative decimal integer parser returning -1 on invalid input (zero (? i64) boxing).
+  (def- parse-nonneg-u64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc 57646075230342348))
+          -1
+          (parse-nonneg-u64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+  ;; Parse a strict non-negative ASCII decimal integer into unboxed i64, or -1 if invalid.
+  (def- parse-nonneg-i64-unboxed ((s str)) -> i64
+    (let ((n (len s)))
+      (case n
+        (1
+         (let ((d0 (fx- (byte s 0) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9)) d0 -1)))
+        (2
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+             (fx+ (fx* d0 10) d1)
+             -1)))
+        (3
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)) (d2 (fx- (byte s 2) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))
+             (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2)
+             -1)))
+        (4
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48))
+               (d2 (fx- (byte s 2) 48)) (d3 (fx- (byte s 3) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9)
+                    (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9))
+             (fx+ (fx* (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2) 10) d3)
+             -1)))
+        (else
+         (if (or (fx= n 0) (fx> n 18)) -1 (parse-nonneg-u64-loop s 0 n 0))))))
+
+  ;; Canonical decimal form of digit capture s parsed as unboxed id0 (-1 when unparsed): s itself unless leading zero.
+  (def- canon-id-unboxed ((s str) (id0 i64)) -> str
+    (cond ((fx< id0 0) "0") ((or (fx= (len s) 1) (not (fx= (byte s 0) 48))) s) (t (str id0))))
+
+  ;; Extract & JSON-escape the `fmt` query parameter with zero-alloc fast paths for empty, "fmt=short", and "fmt=full".
+  (def- w1-fmt-escaped ((req wt/WebReq)) -> str
+    (let* ((q (wt/webreq-raw-query req)) (qn (len q)))
+      (cond
+        ((fx= qn 0) "full")
+        ((and (fx= qn 9) (equal q "fmt=short")) "short")
+        ((and (fx= qn 8) (equal q "fmt=full")) "full")
+        (t (let ((fmt0 (wt/req-query-get req "fmt"))) (json-escape-str (if (null fmt0) "full" fmt0)))))))
+
+  ;; W1: dynamic JSON from the two typed path captures and the fmt query parameter (canonical integer id + RFC 8259 strings),
+  ;; with unboxed decimal validation (zero (? i64) boxing) and single-allocation multi-arg cat.
   (def w1-json-resp ((w1h (list (pair str str))) (req wt/WebReq) (ps (vec (pair str str)))) -> wt/WebResp
-    (let* ((id0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
-           (id-canon (if (null id0) "0" (str id0)))
-           (fmt0 (wt/req-query-get req "fmt"))
-           (fmt (json-escape-str (if (null fmt0) "full" fmt0)))
+    (let* ((id-s (cdr (at ps 0)))
+           (id-canon (canon-id-unboxed id-s (parse-nonneg-i64-unboxed id-s)))
+           (fmt (w1-fmt-escaped req))
            (slug (json-escape-str (cdr (at ps 1)))))
       (wt/make-webresp 200 w1h nil
         (wt/RespBytes (cat "{\"id\":" id-canon ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}"))
@@ -114,18 +207,44 @@
 
   ;; W4: auto-escaped 100-row SafeHtml table page for the :page capture (zero closures, zero raw-HTML bypass).
   (def w4-page-resp ((hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
-    (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
-           (pg (if (null pg0) 0 pg0))
+    (let* ((pg0 (parse-nonneg-i64-unboxed (cdr (at ps 0))))
+           (pg (if (fx< pg0 0) 0 pg0))
            (doc (wh/html-render-id-table-safe "Page " pg (fx* pg 100) 100
                   "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")))
       (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
 
-  ;; W8a: JSON lookup of the :id capture in the flat KV table (canonical decimal integer key).
+  ;; Append KV value bytes kv[off..off+vlen) when hit, else "missing" (zero intermediate strings).
+  (def- push-kv-val ((sb !strbuf) (kv str) (hit bool) (off i64) (vlen i64)) -> !strbuf
+    (if hit (strbuf-push-slice! sb kv off (fx+ off vlen)) (strbuf-push-str! sb "missing")))
+
+  ;; W8a: JSON lookup of the :id capture in the flat KV table (canonical decimal integer key), rendered into one
+  ;; exact-capacity builder straight from the table slot (zero intermediate key, value, or boxed (? i64) allocations).
   (def w8-kv-resp ((kv str) (jh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
     (let* ((id-s (cdr (at ps 0)))
-           (id0 (wt/parse-nonneg-i64-strict id-s))
-           (id (if (null id0) 0 id0)))
-      (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"k\":" (str id) ",\"v\":\"" (kv-get kv id) "\"}")) nil)))
+           (id0 (parse-nonneg-i64-unboxed id-s))
+           (id (if (fx< id0 0) 0 id0))
+           (k (canon-id-unboxed id-s id0))
+           (hit (fx< id (fxshr (len kv) 5)))
+           (off (fx+ (fxshl id 5) 1))
+           (vlen (if hit (byte kv (fx- off 1)) 7))
+           ((sb0 !strbuf) (strbuf-new (fx+ 13 (fx+ (len k) vlen)))))
+      (wt/make-webresp 200 jh nil
+        (wt/RespBytes
+          (strbuf-to-str
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (push-kv-val
+                  (strbuf-push-byte!
+                    (strbuf-push-byte!
+                      (strbuf-push-u32!
+                        (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u32! sb0 577446523) 58) k)
+                        578167340)
+                      58)
+                    34)
+                  kv hit off vlen)
+                34)
+              125)))
+        nil)))
 
   ;; Unified routed handler serving W1 (JSON API), W4 (auto-escaped 100-row SSR HTML), and W8a (in-mem KV).
   (def bench-http-handler ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))

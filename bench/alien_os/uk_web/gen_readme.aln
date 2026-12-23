@@ -405,6 +405,7 @@
              (f0 (req-pos! sz "alienweb" "sizes_bytes")) " B; Linux `bench_web_c` "
              (f0 (req-pos! sz "c" "sizes_bytes")) " B; Linux `bench_web_go` "
              (f0 (req-pos! sz "go" "sizes_bytes")) " B.")
+        "- **Wave 5B+6 baseline note:** Artifact sizes, peak RSS, and cold-start figures above come from the Wave 4 `results.json` baseline; quiet-host Wave 5B+6 re-measurement is pending (current build: `uk_alienweb.elf` 700,512 B, `uk_vmm` 90,808 B)."
         (cat "- **Peak RSS (`VmHWM`) and per-vCPU PAL heap:** "
              "`aw-1v-halt-1c` W1 **" (f2 (/ (req-pos! aw1w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB** (PAL heap HWM "
              (f0 (req-pos! aw1w1 "uk_heap_hwm_kib" "aw-1v-halt-1c/w1")) " KiB, "

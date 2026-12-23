@@ -57,11 +57,13 @@
     (wild-name str)
     (wild-id (? i64)))
 
-  ;; Compiled fast-path descriptor for a root GET static prefix with a unique ASCII first byte:
+  ;; Compiled fast-path descriptor for a root GET prefix with a unique ASCII first byte:
+  ;;   shape 0: exact canonical static /<lit0> (pre-built immutable static-hit for zero per-request allocation)
   ;;   shape 1: /<lit0>/:<p0>
   ;;   shape 2: /<lit0>/:<p0>/<lit1>/:<p1>
-  ;; flags packs (exact-free:1 | shape2:1 | p0-i64:1 | p1-i64:1 | lit0-len:12 | lit1-len:12) into 1 i64 field.
-  ;; lit0-w / lit1-w pack "/<lit>/" into a 3..7 B little-endian fixnum with lit0-mask / lit1-mask for 1-load matching.
+  ;; flags packs (exact-free:1 | shape:2 | p0-i64:1 | p1-i64:1 | lit0-len:12 | lit1-len:12) into 1 i64 field.
+  ;; Shape 1/2: lit0-w / lit1-w pack "/<lit>/" into a 3..7 B little-endian fixnum with lit0-mask / lit1-mask.
+  ;; Shape 0: lit0-w / lit0-mask pack start/end u16 (2..3 B), u32 (4..7 B), or u56 (8..14 B) words for 0-call matching.
   (struct FastRootRoute
     (flags i64)
     (rid i64)
@@ -72,17 +74,20 @@
     (lit1 str)
     (lit1-w i64)
     (lit1-mask i64)
-    (p1-name str))
+    (p1-name str)
+    (static-hit RouteOutcome))
 
   ;; Compiled immutable router: O(1) exact static table + per-method radix trie + registered method list,
-  ;; plus pre-resolved GET exact table, GET trie, O(1) first-byte GET fast-route table, and shared empty params vec.
+  ;; plus pre-resolved GET exact table, GET trie, O(1) 128-byte GET fast-kind dispatch string + fast-route table,
+  ;; and shared empty params vec.
   (struct Router
     (exact (map str (map str i64)))
     (tries (map str TrieNode))
     (methods (list str))
     (get-exact (? (map str i64)))
     (get-trie (? TrieNode))
-    (get-fast (? (vec (? FastRootRoute))))
+    (get-fast-kind str)
+    (get-fast (vec FastRootRoute))
     (empty-params (vec (pair str str))))
 
   ;; Shared non-acyclic, ret-sroa-opaque route conflict error builder (1 copy, 0 __ipa_ret clones at -O2/-Os).
@@ -344,12 +349,12 @@
                 (let ((mp (get-or ex0 m (map))))
                   (if (has mp pat)
                     (route-err (cat "duplicate static route: " m " " pat))
-                    (res/Ok (make-router (put ex0 m (put mp pat rid)) tr0 ms1 nil nil nil (router-empty-params r)))))
+                    (res/Ok (make-router (put ex0 m (put mp pat rid)) tr0 ms1 nil nil "" #() (router-empty-params r)))))
                 (let ((root0 (get-or tr0 m (empty-node))))
                   (match (trie-insert root0 segs rid)
                     ((res/Err e) (res/Err e))
                     ((res/Ok root1)
-                     (res/Ok (make-router ex0 (put tr0 m root1) ms1 nil nil nil (router-empty-params r))))))))))))))
+                     (res/Ok (make-router ex0 (put tr0 m root1) ms1 nil nil "" #() (router-empty-params r))))))))))))))
 
   ;; True iff pk is ParamI64.
   (def- param-i64-p ((pk ParamKind)) -> bool
@@ -389,13 +394,30 @@
       (5 72057594037927935)
       (else 0)))
 
-  ;; Pack FastRootRoute metadata booleans and literal lengths into 1 fixnum (saves 5 struct loads & tag guards per hit).
-  (def- pack-fast-flags ((exact-free bool) (shape2 bool) (p0-i64 bool) (p1-i64 bool) (l0n i64) (l1n i64)) -> i64
+  ;; Pack FastRootRoute metadata (exact-free:1 | shape:2 | p0-i64:1 | p1-i64:1 | l0n:12 | l1n:12) into 1 fixnum.
+  ;; shape encoding: 0 = static exact, 2 = shape-1 (/<lit0>/:p0), 4 = shape-2 (/<lit0>/:p0/<lit1>/:p1).
+  (def- pack-fast-flags ((exact-free bool) (shape-bits i64) (p0-i64 bool) (p1-i64 bool) (l0n i64) (l1n i64)) -> i64
     (fxor (if exact-free 1 0)
-      (fxor (if shape2 2 0)
-        (fxor (if p0-i64 4 0)
-          (fxor (if p1-i64 8 0)
-            (fxor (fxshl l0n 4) (fxshl l1n 16)))))))
+      (fxor shape-bits
+        (fxor (if p0-i64 8 0)
+          (fxor (if p1-i64 16 0)
+            (fxor (fxshl l0n 5) (fxshl l1n 17)))))))
+
+  ;; Compile a canonical exact static GET route into a shape-0 FastRootRoute with pre-built immutable RouteOutcome.
+  (def- compile-fast-static ((pat str) (rid i64) (ep (vec (pair str str)))) -> FastRootRoute
+    (let* ((n (len pat))
+           (w0 (cond
+                 ((and (fx>= n 4) (fx<= n 7)) (bytes-u32-at pat 0))
+                 ((and (fx>= n 8) (fx<= n 14)) (bytes-u56-at pat 0))
+                 ((and (fx>= n 2) (fx<= n 3)) (bytes-u16-at pat 0))
+                 (t 0)))
+           (w1 (cond
+                 ((and (fx>= n 4) (fx<= n 7)) (bytes-u32-at pat (fx- n 4)))
+                 ((and (fx>= n 8) (fx<= n 14)) (bytes-u56-at pat (fx- n 7)))
+                 ((and (fx>= n 2) (fx<= n 3)) (byte pat (fx- n 1)))
+                 (t 0))))
+      (make-fastrootroute (pack-fast-flags t 0 nil nil n 0) rid pat w0 w1 "" "" 0 0 ""
+        (RouteHit (make-routematch rid ep)))))
 
   ;; Classify a root static child (lit0 . node) as FastRootRoute shape 1 (/<lit0>/:p0) or shape 2 (/<lit0>/:p0/<lit1>/:p1).
   ;; Dot literals ("." / "..") are excluded so fast dispatch never bypasses canonical-path rejection.
@@ -408,8 +430,8 @@
            nil
            (let ((lhid (leaf-handler-id pc)) (l0n (len lit0)))
              (if (not (null lhid))
-               (make-fastrootroute (pack-fast-flags exact-free nil (param-i64-p p0-pk) nil l0n 0) lhid
-                 lit0 (pack-slash-lit lit0) (pack-slash-mask l0n) p0-nm "" 0 0 "")
+               (make-fastrootroute (pack-fast-flags exact-free 2 (param-i64-p p0-pk) nil l0n 0) lhid
+                 lit0 (pack-slash-lit lit0) (pack-slash-mask l0n) p0-nm "" 0 0 "" (RouteNotFound))
                (match pc
                  ((TrieNode phid _ psl _ _ _ _ ppc _ pwid)
                   (if (and (null phid) (null ppc) (null pwid) (pairp psl) (null (cdr psl)))
@@ -425,31 +447,93 @@
                                (if (null lhid2)
                                  nil
                                  (make-fastrootroute
-                                   (pack-fast-flags exact-free t (param-i64-p p0-pk) (param-i64-p p1-pk) l0n l1n)
+                                   (pack-fast-flags exact-free 4 (param-i64-p p0-pk) (param-i64-p p1-pk) l0n l1n)
                                    lhid2 lit0 (pack-slash-lit lit0) (pack-slash-mask l0n) p0-nm
-                                   lit1 (pack-slash-lit lit1) (pack-slash-mask l1n) p1-nm)))
+                                   lit1 (pack-slash-lit lit1) (pack-slash-mask l1n) p1-nm (RouteNotFound))))
                              nil)))))
                     nil))))))))))
 
-  ;; Mark the first post-'/' ASCII byte of every static exact GET RouteSpec path into a 128-entry vector (zero map-keys pull-in).
-  (def- collect-exact-get-b1 ((specs (list RouteSpec)) (ex (!vec bool))) -> (vec bool)
+  ;; Compute 1-byte dispatch kind for a FastRootRoute (stored in get-fast-kind[b1] for 0-call dispatch in match-get):
+  ;;   0 = none
+  ;;   1 = exact-free shape-1 i64     2 = exact-free shape-2 i64+str   3 = exact-free shape-0 static
+  ;;   4 = exact-free shape-1 str     5 = exact-free shape-2 other
+  ;;   6 = exact-colliding shape-1 i64  7 = exact-colliding shape-2 i64+str
+  ;;   8 = exact-colliding shape-1 str  9 = exact-colliding shape-2 other
+  (def- fast-route-kind ((fc FastRootRoute)) -> i64
+    (let* ((fl (fastrootroute-flags fc))
+           (ef (not (fx= (fxand fl 1) 0)))
+           (sh (fxand fl 6))
+           (p0i (not (fx= (fxand fl 8) 0)))
+           (p1i (not (fx= (fxand fl 16) 0))))
+      (cond
+        ((fx= sh 0) 3)
+        ((fx= sh 2)
+         (cond
+           (ef (if p0i 1 4))
+           (p0i 6)
+           (t 8)))
+        (t
+         (cond
+           (ef (if (and p0i (not p1i)) 2 5))
+           ((and p0i (not p1i)) 7)
+           (t 9))))))
+
+  ;; Build a 128-byte fast-kind dispatch string and non-nullable 128-entry FastRootRoute vector from nullable tbl.
+  (def- freeze-fast-table-loop ((tbl (vec (? FastRootRoute))) (i i64) (sb !strbuf)
+                                (out (!vec FastRootRoute))) -> (pair str (vec FastRootRoute))
+    (if (fx>= i 128)
+      (cons (strbuf-to-str sb) out)
+      (let ((fc (vec-ref tbl i)))
+        (if (null fc)
+          (freeze-fast-table-loop tbl (fx+ i 1) (strbuf-push-byte! sb 0) out)
+          (let (((out1 (!vec FastRootRoute)) (vec-set out i fc)))
+            (freeze-fast-table-loop tbl (fx+ i 1) (strbuf-push-byte! sb (fast-route-kind fc)) out1))))))
+
+  ;; Shared sentinel FastRootRoute for unused slots of the non-nullable get-fast vector (never dispatched when kind == 0).
+  (def- empty-fast-route () -> FastRootRoute
+    (make-fastrootroute 0 0 "" 0 0 "" "" 0 0 "" (RouteNotFound)))
+
+  ;; Count canonical static exact GET RouteSpecs per first post-'/' ASCII byte and remember the spec (for shape-0).
+  (def- collect-exact-get ((specs (list RouteSpec)) (cnt (!vec i64)) (spv (!vec (? RouteSpec))))
+    -> (pair (vec i64) (vec (? RouteSpec)))
     (if (null specs)
-      ex
+      (cons cnt spv)
       (let* ((sp (car specs))
              (m (routespec-method sp))
              (pat (routespec-pattern sp))
              (pn (len pat))
              (is-ex (and (equal m "GET") (fx> pn 1) (fx= (byte pat 0) 47) (fx< (byte pat 1) 128)
+                         (canonical-req-path-p pat)
                          (match (parse-pattern pat) ((res/Ok segs) (all-literal-p segs)) (_ nil)))))
-        (collect-exact-get-b1 (cdr specs) (if is-ex (vec-set ex (byte pat 1) t) ex)))))
+        (if is-ex
+          (let* ((b1 (byte pat 1))
+                 (c1 (fx+ (at cnt b1) 1))
+                 ((cnt1 (!vec i64)) (vec-set cnt b1 c1))
+                 ((spv1 (!vec (? RouteSpec))) (vec-set spv b1 sp)))
+            (collect-exact-get (cdr specs) cnt1 spv1))
+          (collect-exact-get (cdr specs) cnt spv)))))
 
-  ;; Populate the 128-entry GET first-byte fast table in place across all root static children, checking unique ASCII
-  ;; first bytes independently of whether a child compiles to a FastRootRoute (order-independent collision handling).
-  (def- fill-fast-root ((sl (list (pair str TrieNode))) (ex-seen (vec bool)) (seen (!vec bool))
+  ;; Fill shape-0 entries for every unique canonical exact GET route whose b1 does not collide with any trie root child.
+  (def- fill-fast-static ((b i64) (ex-cnt (vec i64)) (ex-sp (vec (? RouteSpec))) (seen (vec bool))
+                          (ep (vec (pair str str))) (tbl (!vec (? FastRootRoute))) (cnt i64)) -> (? (vec (? FastRootRoute)))
+    (cond
+      ((fx>= b 128) (if (fx> cnt 0) tbl nil))
+      ((and (fx= (vec-ref ex-cnt b) 1) (not (vec-ref seen b)))
+       (let ((sp (vec-ref ex-sp b)))
+         (if (or (null sp) (fx>= (len (routespec-pattern sp)) 4096))
+           (fill-fast-static (fx+ b 1) ex-cnt ex-sp seen ep tbl cnt)
+           (let (((tbl1 (!vec (? FastRootRoute)))
+                  (vec-set tbl b (compile-fast-static (routespec-pattern sp) (routespec-id sp) ep))))
+             (fill-fast-static (fx+ b 1) ex-cnt ex-sp seen ep tbl1 (fx+ cnt 1))))))
+      (t (fill-fast-static (fx+ b 1) ex-cnt ex-sp seen ep tbl cnt))))
+
+  ;; Populate the 128-entry GET first-byte fast table across root static trie children, then add unique shape-0 statics.
+  (def- fill-fast-root ((sl (list (pair str TrieNode))) (ex-cnt (vec i64)) (ex-sp (vec (? RouteSpec)))
+                        (seen (!vec bool)) (ep (vec (pair str str)))
                         (tbl (!vec (? FastRootRoute))) (cnt i64))
     -> (? (vec (? FastRootRoute)))
     (if (null sl)
-      (if (fx> cnt 0) tbl nil)
+      (fill-fast-static 0 ex-cnt ex-sp seen ep tbl cnt)
       (let* ((kv (car sl))
              (lit (car kv)))
         (if (or (fx= (len lit) 0) (fx>= (byte lit 0) 128))
@@ -457,37 +541,59 @@
           (let ((b0 (byte lit 0)))
             (if (at seen b0)
               nil
-              (let* ((fc (compile-fast-child lit (cdr kv) (not (vec-ref ex-seen b0))))
+              (let* ((fc (compile-fast-child lit (cdr kv) (fx= (vec-ref ex-cnt b0) 0)))
                      ((seen1 (!vec bool)) (vec-set seen b0 t)))
                 (if (null fc)
-                  (fill-fast-root (cdr sl) ex-seen seen1 tbl cnt)
+                  (fill-fast-root (cdr sl) ex-cnt ex-sp seen1 ep tbl cnt)
                   (let (((tbl1 (!vec (? FastRootRoute))) (vec-set tbl b0 fc)))
-                    (fill-fast-root (cdr sl) ex-seen seen1 tbl1 (fx+ cnt 1)))))))))))
+                    (fill-fast-root (cdr sl) ex-cnt ex-sp seen1 ep tbl1 (fx+ cnt 1)))))))))))
 
-  ;; Build get-fast dispatch table for a compiled GET root TrieNode (only when no root param/wildcard shadows statics).
-  (def- build-get-fast ((gt (? TrieNode)) (specs (list RouteSpec))) -> (? (vec (? FastRootRoute)))
-    (if (null gt)
-      nil
-      (match gt
-        ((TrieNode _ _ sl _ _ _ _ pc _ wid)
-         (if (or (null sl) (not (null pc)) (not (null wid)))
-           nil
-           (fill-fast-root sl (collect-exact-get-b1 specs (vec-make 128 nil)) (vec-make 128 nil) (vec-make 128 nil) 0))))))
+  ;; Build get-fast dispatch table for GET routes (only when no root param/wildcard shadows statics).
+  (def- build-get-fast ((gt (? TrieNode)) (specs (list RouteSpec)) (ep (vec (pair str str))))
+    -> (? (vec (? FastRootRoute)))
+    (let* ((ex-info (collect-exact-get specs (vec-make 128 0) (vec-make 128 nil)))
+           (ex-cnt (car ex-info))
+           (ex-sp (cdr ex-info)))
+      (if (null gt)
+        (fill-fast-static 0 ex-cnt ex-sp (vec-make 128 nil) ep (vec-make 128 nil) 0)
+        (match gt
+          ((TrieNode _ _ sl _ _ _ _ pc _ wid)
+           (if (or (not (null pc)) (not (null wid)))
+             nil
+             (fill-fast-root sl ex-cnt ex-sp (vec-make 128 nil) ep (vec-make 128 nil) 0)))))))
 
-  ;; Fold all RouteSpecs into a compiled immutable Router, freezing all tries in a single O(R) pass at the end.
+  ;; Rebuild frozen exact-route tables containing only canonical paths so exact hits need zero runtime canonical scans.
+  (def- freeze-canonical-exact ((specs (list RouteSpec)) (acc (map str (map str i64)))) -> (map str (map str i64))
+    (if (null specs)
+      acc
+      (let* ((sp (car specs))
+             (m (routespec-method sp))
+             (pat (routespec-pattern sp))
+             (rid (routespec-id sp))
+             (keep (and (canonical-req-path-p pat)
+                        (match (parse-pattern pat) ((res/Ok segs) (all-literal-p segs)) (_ nil)))))
+        (freeze-canonical-exact (cdr specs)
+          (if keep (put acc m (put (get-or acc m (map)) pat rid)) acc)))))
+
+  ;; Fold all RouteSpecs into a compiled immutable Router, freezing all tries and exact maps in one pass at the end.
   (def- router-build-loop ((specs (list RouteSpec)) (all-specs (list RouteSpec)) (r Router)) -> (res/Result Router wt/WebErr)
     (if (null specs)
-      (let* ((tries (freeze-method-tries (router-methods r) (router-tries r)))
-             (ge (get (router-exact r) "GET"))
-             (gt (get tries "GET")))
-        (res/Ok (make-router (router-exact r) tries (router-methods r)
-                  ge gt (build-get-fast gt all-specs) (router-empty-params r))))
+      (let* ((clean-ex (freeze-canonical-exact all-specs (map)))
+             (tries (freeze-method-tries (router-methods r) (router-tries r)))
+             (ge (get clean-ex "GET"))
+             (gt (get tries "GET"))
+             (ep (router-empty-params r))
+             (gf0 (build-get-fast gt all-specs ep)))
+        (if (null gf0)
+          (res/Ok (make-router clean-ex tries (router-methods r) ge gt "" #() ep))
+          (let ((kf (freeze-fast-table-loop gf0 0 (strbuf-new 128) (vec-make 128 (empty-fast-route)))))
+            (res/Ok (make-router clean-ex tries (router-methods r) ge gt (car kf) (cdr kf) ep)))))
       (let ((res1 (router-add-one r (car specs))))
         (if (res/err-p res1) res1 (router-build-loop (cdr specs) all-specs (res/ok-val res1))))))
 
   ;; Compile a list of RouteSpecs into an immutable two-tier Router, failing closed on conflicts.
   (def router-build ((specs (list RouteSpec))) -> (res/Result Router wt/WebErr)
-    (router-build-loop specs specs (make-router (map) (map) nil nil nil nil #())))
+    (router-build-loop specs specs (make-router (map) (map) nil nil nil "" #() #())))
 
   ;; Zero-allocation check that path[i..end) is a valid non-negative decimal i64 (1..18 ASCII digits).
   (def- slice-digits-ok ((path str) (i i64) (end i64)) -> bool
@@ -646,26 +752,33 @@
       (and (fx> n 0) (fx= (byte p 0) 47)
            (or (fx= n 1) (canonical-segs-p p 1 n)))))
 
-  ;; Match path against the exact table (hit only for a canonical path) before trying the canonical-checking trie.
+  ;; Match path against the canonical-only exact table before trying the canonical-checking trie.
   (def- match-method ((r Router) (m str) (path str)) -> (? RouteMatch)
     (match r
-      ((Router exact tries _ get-ex get-tr _ ep)
+      ((Router exact tries _ get-ex get-tr _ _ ep)
        (let* ((is-get (or (eq m "GET") (and (fx= (len m) 3) (string-eq-at m 0 "GET"))))
               (ex-m (if is-get get-ex (get exact m)))
               (ex-id (if (null ex-m) nil (get ex-m path))))
-         (if (and (not (null ex-id)) (canonical-req-path-p path))
+         (if (not (null ex-id))
            (make-routematch ex-id ep)
            (let ((tr (if is-get get-tr (get tries m))))
              (if (null tr) nil (trie-match tr path 1 (len path) nil))))))))
 
-  ;; Collect all registered HTTP methods that match path (for 405 Allow header).
-  (def- collect-allowed ((r Router) (ms (list str)) (path str) (acc (list str))) -> (list str)
+  ;; True iff GET matches path (zero-methods view avoids building a discarded Allow answer on an inner GET miss).
+  (def- match-get-hit-p ((r Router) (path str)) -> bool
+    (match r
+      ((Router exact tries _ get-ex get-tr gfk gf ep)
+       (match (match-get (make-router exact tries nil get-ex get-tr gfk gf ep) path) ((RouteHit _) t) (_ nil)))))
+
+  ;; Collect all registered HTTP methods (excluding skip-m) that match path (for 405 Allow header).
+  (def- collect-allowed-skip ((r Router) (ms (list str)) (path str) (skip-m str) (acc (list str))) -> (list str)
     (if (null ms)
       (reverse acc)
       (let ((m (car ms)))
-        (if (not (null (match-method r m path)))
-          (collect-allowed r (cdr ms) path (cons m acc))
-          (collect-allowed r (cdr ms) path acc)))))
+        (if (equal m skip-m)
+          (collect-allowed-skip r (cdr ms) path skip-m acc)
+          (let ((ok (if (equal m "GET") (match-get-hit-p r path) (not (null (match-method r m path))))))
+            (collect-allowed-skip r (cdr ms) path skip-m (if ok (cons m acc) acc)))))))
 
   ;; Join method names with ", " for an RFC 9110 Allow header.
   (def- join-methods ((ms (list str)) (first bool) (sb !strbuf)) -> str
@@ -674,16 +787,30 @@
       (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
         (join-methods (cdr ms) nil (strbuf-push-str! sb1 (car ms))))))
 
-  ;; Compute Allow only after canonical path matching has failed for the requested method.
-  (def- route-miss ((r Router) (path str)) -> RouteOutcome
-    (let ((allowed (collect-allowed r (router-methods r) path nil)))
+  ;; Compute Allow only after canonical path matching has failed for skip-m.
+  (def- route-miss-skip ((r Router) (path str) (skip-m str)) -> RouteOutcome
+    (let ((allowed (collect-allowed-skip r (router-methods r) path skip-m nil)))
       (if (null allowed)
         (RouteNotFound)
         (RouteMethodNotAllowed (join-methods allowed t (strbuf-new 32))))))
 
-  ;; Match (method, path) with TRACE -> 405. A hit is canonical by construction (see match-method and trie-match);
-  ;; the full canonical scan runs only on a miss, where non-canonical paths stay 404 rather than 405.
-  (def router-match ((r Router) (method str) (path str)) -> RouteOutcome
+  ;; Inline 0-call check that m equals "GET" (pointer-eq fast path + 3-byte u16/u8 compare without rt_b_string_eq_at).
+  (defmacro method-is-get-p (m)
+    `(let ((mg--m ,m))
+       (or (eq mg--m "GET")
+           (and (fx= (len mg--m) 3) (fx= (bytes-u16-at mg--m 0) 17735) (fx= (byte mg--m 2) 84)))))
+
+  ;; Cold miss handler after GET is known not to match: returns 404 in O(1) framelessly when GET is the only method.
+  (def- match-get-miss ((r Router) (path str)) -> RouteOutcome
+    (let ((ms (router-methods r)))
+      (cond
+        ((null ms) (RouteNotFound))
+        ((and (null (cdr ms)) (method-is-get-p (car ms))) (RouteNotFound))
+        ((canonical-req-path-p path) (route-miss-skip r path "GET"))
+        (t (RouteNotFound)))))
+
+  ;; Cold non-GET matcher for router-match.
+  (def- router-match-non-get ((r Router) (method str) (path str)) -> RouteOutcome
     (cond
       ((and (fx= (len method) 5) (equal method "TRACE")) (RouteMethodNotAllowed "GET, HEAD, OPTIONS"))
       ((or (fx= (len path) 0) (not (fx= (byte path 0) 47))) (RouteNotFound))
@@ -691,8 +818,14 @@
        (let ((hit (match-method r method path)))
          (cond
            ((not (null hit)) (RouteHit hit))
-           ((canonical-req-path-p path) (route-miss r path))
+           ((canonical-req-path-p path) (route-miss-skip r path method))
            (t (RouteNotFound)))))))
+
+  ;; Match (method, path) with TRACE -> 405. 100% frameless fast dispatch to match-get on GET.
+  (def router-match ((r Router) (method str) (path str)) -> RouteOutcome
+    (if (method-is-get-p method)
+      (match-get r path)
+      (router-match-non-get r method path)))
 
   ;; Validate one canonical non-empty segment path[lo..hi) against i64-p without ADT dispatch.
   (def- fast-seg-ok-p ((path str) (lo i64) (hi i64) (i64-p bool)) -> bool
@@ -714,178 +847,361 @@
           ((and (fx= b 47) (fx> i lo)) i)
           (t -1)))))
 
-  ;; Single-pass digit-segment scanner up to '/' using one 32-bit word load for 1..4 digit IDs (1 bounds check total).
-  (def- scan-i64-to-slash ((path str) (lo i64) (n i64)) -> i64
-    (if (fx<= (fx+ lo 4) n)
-      (let* ((w (bytes-u32-at path lo))
-             (d0 (fx- (fxand w 255) 48)))
-        (if (or (fx< d0 0) (fx> d0 9))
-          -1
-          (let ((b1 (fxand (fxshr w 8) 255)))
-            (cond
-              ((fx= b1 47) (fx+ lo 1))
-              ((or (fx< b1 48) (fx> b1 57)) -1)
-              (t
-               (let ((b2 (fxand (fxshr w 16) 255)))
-                 (cond
-                   ((fx= b2 47) (fx+ lo 2))
-                   ((or (fx< b2 48) (fx> b2 57)) -1)
-                   (t
-                    (let ((b3 (fxshr w 24)))
-                      (cond
-                        ((fx= b3 47) (fx+ lo 3))
-                        ((or (fx< b3 48) (fx> b3 57) (fx>= (fx+ lo 4) n)) -1)
-                        (t
-                         (let ((b4 (byte path (fx+ lo 4))))
-                           (cond
-                             ((fx= b4 47) (fx+ lo 4))
-                             ((or (fx< b4 48) (fx> b4 57)) -1)
-                             (t
-                              (let ((lim (fx+ lo 19)))
-                                (scan-i64-to-slash-loop path (fx+ lo 5) (if (fx< lim n) lim n) lo))))))))))))))))
-      (let ((lim (fx+ lo 19)))
-        (scan-i64-to-slash-loop path lo (if (fx< lim n) lim n) lo))))
+  ;; Inline 2-byte SWAR ASCII digit check for 16-bit word w (0..65535).
+  (defmacro swar-digits-u16-p (w)
+    `(let ((dw# ,w))
+       (fx= (fxand (fxor dw# (fxor (fx+ dw# 17990) (fxxor (fx- (fxor dw# 32896) 12336) 32896))) 32896) 0)))
 
-  ;; Inline slash-framed literal compare for "/<lit>/" at path[off..] (caller guarantees off + slen + 2 < n).
-  ;; Uses 1 masked u32 load (slen <= 2) or 1 masked u56 load (slen <= 5 && off + 7 <= n), deferring lit load to cold path.
-  (defmacro slash-lit-eq-at (path off n lit-expr slen w m)
-    `(let ((sl--p ,path) (sl--o ,off) (sl--n ,n) (sl--len ,slen) (sl--w ,w) (sl--m ,m))
-       (cond
-         ((fx<= sl--len 2) (fx= (fxand (bytes-u32-at sl--p sl--o) sl--m) sl--w))
-         ((and (fx<= sl--len 5) (fx<= (fx+ sl--o 7) sl--n)) (fx= (fxand (bytes-u56-at sl--p sl--o) sl--m) sl--w))
-         (t (and (fx= (byte sl--p (fx+ sl--o (fx+ sl--len 1))) 47) (string-eq-at sl--p (fx+ sl--o 1) ,lit-expr))))))
+  ;; Inline 4-byte SWAR ASCII digit check for 32-bit word w.
+  (defmacro swar-digits-u32-p (w)
+    `(let ((dw# ,w))
+       (fx= (fxand (fxor dw# (fxor (fx+ dw# 1179010630) (fxxor (fx- (fxor dw# 2155905152) 808464432) 2155905152)))
+                   2155905152) 0)))
 
-  ;; Fast digit check over path[lo..hi) using 4-byte SWAR for 4 digits and zero jump table on 1..4 digit IDs.
-  (def- slice-digits-ok-fast ((path str) (lo i64) (hi i64)) -> bool
-    (let ((slen (fx- hi lo)))
-      (cond
-        ((fx= slen 4)
-         (let ((w (bytes-u32-at path lo)))
-           (fx= (fxand (fxor w (fxor (fx+ w 1179010630) (fxxor (fx- (fxor w 2155905152) 808464432) 2155905152))) 2155905152) 0)))
-        ((fx= slen 3)
-         (let ((d0 (fx- (byte path lo) 48)) (d1 (fx- (byte path (fx+ lo 1)) 48)) (d2 (fx- (byte path (fx+ lo 2)) 48)))
-           (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))))
-        ((fx= slen 2)
-         (let ((d0 (fx- (byte path lo) 48)) (d1 (fx- (byte path (fx+ lo 1)) 48)))
-           (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))))
-        ((fx= slen 1) (let ((d0 (fx- (byte path lo) 48))) (and (fx>= d0 0) (fx<= d0 9))))
-        (t (and (fx> slen 0) (fx<= slen 18) (slice-digits-ok path lo hi))))))
-
-  ;; True iff 7-byte word w contains no '/' (47) byte.
-  (def- no-slash-u56-p ((w i64)) -> bool
-    (let ((x (fxxor w 13281203606990639)))
-      (fx= (fxand (fxand (fx- x 282578800148737) (fxxor x 72057594037927935)) 36170086419038336) 0)))
-
-  ;; 4-byte SWAR slash detector mask (nonzero iff any byte of 32-bit word w is '/' = 47).
+  ;; Inline 4-byte SWAR slash detector mask (nonzero iff any byte of 32-bit word w is '/' = 47).
   (defmacro slash-u32-mask (w)
     `(let ((sx# (fxxor ,w 791621423)))
        (fxand (fxand (fx- sx# 16843009) (fxxor sx# 4294967295)) 2155905152)))
 
-  ;; Cold fallback for non-empty terminal segment path[lo..n) no-'/' check when slen <= 3 or slen >= 8.
-  (def- seg-no-slash-slow ((path str) (lo i64) (n i64) (slen i64)) -> bool
-    (cond
-      ((fx<= slen 3)
-       (case slen
-         (1 (not (fx= (byte path lo) 47)))
-         (2 (and (not (fx= (byte path lo) 47)) (not (fx= (byte path (fx+ lo 1)) 47))))
-         (else (and (not (fx= (byte path lo) 47)) (not (fx= (byte path (fx+ lo 1)) 47)) (not (fx= (byte path (fx+ lo 2)) 47))))))
-      ((fx<= slen 14) (and (no-slash-u56-p (bytes-u56-at path lo)) (no-slash-u56-p (bytes-u56-at path (fx- n 7)))))
-      (t (fx< (bytes-find-byte path lo 47) 0))))
+  ;; Inline 7-byte SWAR no-slash predicate for 56-bit word w (zero non-tail calls).
+  (defmacro no-slash-u56-inline-p (w)
+    `(let ((sx# (fxxor ,w 13281203606990639)))
+       (fx= (fxand (fxand (fx- sx# 282578800148737) (fxxor sx# 72057594037927935)) 36170086419038336) 0)))
 
-  ;; Inline terminal-segment no-'/' check: zero-call 2-load u32 SWAR for 4..7 B segments, cold helper otherwise.
-  (defmacro seg-no-slash-inline (path lo n)
-    `(let* ((p# ,path) (lo# ,lo) (n# ,n) (l# (fx- n# lo#)))
-       (if (and (fx>= l# 4) (fx<= l# 7))
-         (fx= (fxor (slash-u32-mask (bytes-u32-at p# lo#)) (slash-u32-mask (bytes-u32-at p# (fx- n# 4)))) 0)
-         (seg-no-slash-slow p# lo# n# l#))))
+  ;; Inline 1..4 digit check over path[lo..hi) with slen = hi - lo in 1..4 (zero non-tail calls, binary split).
+  (defmacro digits-1-to-4-p (path lo slen)
+    `(let ((dp--p ,path) (dp--lo ,lo) (dp--sl ,slen))
+       (if (fx<= dp--sl 2)
+         (if (fx= dp--sl 1)
+           (let ((d0 (fx- (byte dp--p dp--lo) 48))) (and (fx>= d0 0) (fx<= d0 9)))
+           (swar-digits-u16-p (bytes-u16-at dp--p dp--lo)))
+         (if (fx= dp--sl 4)
+           (swar-digits-u32-p (bytes-u32-at dp--p dp--lo))
+           (and (swar-digits-u16-p (bytes-u16-at dp--p dp--lo))
+                (let ((d2 (fx- (byte dp--p (fx+ dp--lo 2)) 48))) (and (fx>= d2 0) (fx<= d2 9))))))))
 
-  ;; Inline shape-1 (/<lit0>/:p0) matcher: zero extra call frame or FastRootRoute tag re-check inside router-match-with-head.
-  (defmacro match-fast-1-inline (r fc fl path n)
-    `(let* ((fr-l0# (fxand (fxshr ,fl 4) 4095))
-            (p0-lo# (fx+ 2 fr-l0#)))
-       (if (and (fx> ,n p0-lo#)
-                (slash-lit-eq-at ,path 0 ,n (fastrootroute-lit0 ,fc) fr-l0# (fastrootroute-lit0-w ,fc) (fastrootroute-lit0-mask ,fc))
-                (if (not (fx= (fxand ,fl 4) 0))
-                  (slice-digits-ok-fast ,path p0-lo# ,n)
-                  (and (seg-no-slash-inline ,path p0-lo# ,n) (or (fx> (fx- ,n p0-lo#) 2) (fast-seg-ok-p ,path p0-lo# ,n nil)))))
-         (RouteHit (make-routematch (fastrootroute-rid ,fc) (vec (cons (fastrootroute-p0-name ,fc) (sub ,path p0-lo# ,n)))))
-         (match-get-slow ,r ,path ,n))))
+  ;; Inline canonical string-segment validation over path[lo..hi) for slen = hi - lo in 1..14 (zero non-tail calls).
+  ;; Shares SWAR constants across overlapping u32/u56 loads and folds both halves into one final mask test.
+  (defmacro seg-str-1-to-14-p (path lo hi slen)
+    `(let ((sp--p ,path) (sp--lo ,lo) (sp--hi ,hi) (sp--sl ,slen))
+       (cond
+         ((and (fx>= sp--sl 4) (fx<= sp--sl 7))
+          (let* ((c-sl 791621423)
+                 (c-ff 4294967295)
+                 (x0 (fxxor (bytes-u32-at sp--p sp--lo) c-sl))
+                 (x1 (fxxor (bytes-u32-at sp--p (fx- sp--hi 4)) c-sl)))
+            (fx= (fxand (fxor (fxand (fx- x0 16843009) (fxxor x0 c-ff))
+                              (fxand (fx- x1 16843009) (fxxor x1 c-ff)))
+                        2155905152) 0)))
+         ((fx>= sp--sl 8)
+          (let* ((c-sl 13281203606990639)
+                 (c-lo 282578800148737)
+                 (c-ff 72057594037927935)
+                 (x0 (fxxor (bytes-u56-at sp--p sp--lo) c-sl))
+                 (x1 (fxxor (bytes-u56-at sp--p (fx- sp--hi 7)) c-sl)))
+            (fx= (fxand (fxor (fxand (fx- x0 c-lo) (fxxor x0 c-ff))
+                              (fxand (fx- x1 c-lo) (fxxor x1 c-ff)))
+                        36170086419038336) 0)))
+         (t
+          (let ((b0 (byte sp--p sp--lo)))
+            (cond
+              ((fx= sp--sl 1) (and (not (fx= b0 47)) (not (fx= b0 46))))
+              ((fx= sp--sl 2)
+               (let ((b1 (byte sp--p (fx+ sp--lo 1))))
+                 (and (not (fx= b0 47)) (not (fx= b1 47)) (not (and (fx= b0 46) (fx= b1 46))))))
+              (t
+               (and (not (fx= b0 47))
+                    (not (fx= (byte sp--p (fx+ sp--lo 1)) 47))
+                    (not (fx= (byte sp--p (fx+ sp--lo 2)) 47))))))))))
 
-  ;; Compact shape-2 (/<lit0>/:p0/<lit1>/:p1) matcher tail-called from router-match-with-head (zero RouteMatch re-wrapping!).
-  (def- match-fast-2 ((r Router) (fc FastRootRoute) (fl i64) (path str) (n i64)) -> RouteOutcome
-    (let* ((fr-l0 (fxand (fxshr fl 4) 4095))
+  ;; Inline mask-free (len 5 / 2) or masked (len 1 / 3 / 4) slash-framed literal compare at path[off..].
+  (defmacro slash-lit-1-to-5-eq (path off slen w-expr m-expr)
+    `(let ((sl--p ,path) (sl--o ,off) (sl--l ,slen) (sl--w ,w-expr))
+       (cond
+         ((fx= sl--l 5) (fx= (bytes-u56-at sl--p sl--o) sl--w))
+         ((fx= sl--l 2) (fx= (bytes-u32-at sl--p sl--o) sl--w))
+         ((fx= sl--l 1) (fx= (fxand (bytes-u32-at sl--p sl--o) 16777215) sl--w))
+         (t (fx= (fxand (bytes-u56-at sl--p sl--o) ,m-expr) sl--w)))))
+
+  ;; Cold shape-0 matcher for canonical exact static GET routes >= 15 bytes.
+  (def- match-fast-root-0-long ((r Router) (fc FastRootRoute) (path str)) -> RouteOutcome
+    (if (string-eq-at path 0 (fastrootroute-lit0 fc))
+      (fastrootroute-static-hit fc)
+      (match-get-miss r path)))
+
+  ;; Direct O(1) zero-hash, zero-alloc matcher for unique canonical exact static GET routes (shape 0).
+  (def- match-fast-root-0 ((r Router) (path str) (b1 i64)) -> RouteOutcome
+    (let* ((fc (vec-ref (router-get-fast r) b1))
+           (n (len path))
+           (l0n (fxand (fxshr (fastrootroute-flags fc) 5) 4095)))
+      (if (fx= n l0n)
+        (cond
+          ((and (fx>= n 4) (fx<= n 7))
+           (if (and (fx= (bytes-u32-at path 0) (fastrootroute-lit0-w fc))
+                    (fx= (bytes-u32-at path (fx- n 4)) (fastrootroute-lit0-mask fc)))
+             (fastrootroute-static-hit fc)
+             (match-get-miss r path)))
+          ((and (fx>= n 8) (fx<= n 14))
+           (if (and (fx= (bytes-u56-at path 0) (fastrootroute-lit0-w fc))
+                    (fx= (bytes-u56-at path (fx- n 7)) (fastrootroute-lit0-mask fc)))
+             (fastrootroute-static-hit fc)
+             (match-get-miss r path)))
+          ((fx<= n 3)
+           (if (and (fx= (bytes-u16-at path 0) (fastrootroute-lit0-w fc))
+                    (fx= (byte path (fx- n 1)) (fastrootroute-lit0-mask fc)))
+             (fastrootroute-static-hit fc)
+             (match-get-miss r path)))
+          (t (match-fast-root-0-long r fc path)))
+        (match-get-miss r path))))
+
+  ;; Inline coalesced single-bump-alloc hit builder for shape-1 routes (hoists rid/pn0 before cons so all 4 allocs merge).
+  (defmacro emit-fast-hit-1 (fc path p0-lo n-expr)
+    `(let* ((eh--fc ,fc)
+            (v0 (sub ,path ,p0-lo ,n-expr))
+            (rid (fastrootroute-rid eh--fc))
+            (pn0 (fastrootroute-p0-name eh--fc)))
+       (RouteHit (make-routematch rid (vec (cons pn0 v0))))))
+
+  ;; Inline coalesced single-bump-alloc hit builder for shape-2 routes (hoists rid/pn0/pn1 before cons0 so all 5 allocs merge).
+  (defmacro emit-fast-hit-2 (fc path p0-lo sep1 p1-lo n-expr)
+    `(let* ((eh--fc ,fc)
+            (eh--p ,path)
+            (v0 (sub eh--p ,p0-lo ,sep1))
+            (v1 (sub eh--p ,p1-lo ,n-expr))
+            (rid (fastrootroute-rid eh--fc))
+            (pn0 (fastrootroute-p0-name eh--fc))
+            (pn1 (fastrootroute-p1-name eh--fc)))
+       (RouteHit (make-routematch rid (vec (cons pn0 v0) (cons pn1 v1))))))
+
+  ;; Cold shape-1 helper for 5..18 digit i64 captures.
+  (def- match-fast-root-1-i64-long ((r Router) (fc FastRootRoute) (path str) (p0-lo i64)) -> RouteOutcome
+    (let* ((n (len path))
+           (slen (fx- n p0-lo)))
+      (if (and (fx<= slen 18) (slice-digits-ok path p0-lo n))
+        (emit-fast-hit-1 fc path p0-lo n)
+        (match-get-miss r path))))
+
+  ;; Cold shape-1 helper for > 14 byte string captures.
+  (def- match-fast-root-1-str-long ((r Router) (fc FastRootRoute) (path str) (p0-lo i64)) -> RouteOutcome
+    (let ((n (len path)))
+      (if (fx< (bytes-find-byte path p0-lo 47) 0)
+        (emit-fast-hit-1 fc path p0-lo n)
+        (match-get-miss r path))))
+
+  ;; Cold shape-1 helper for lit0 longer than 5 bytes (or len == 3 with n == 6).
+  (def- match-fast-root-1-cold ((r Router) (fc FastRootRoute) (path str) (p0-lo i64) (p0-i64 bool)) -> RouteOutcome
+    (let ((n (len path)))
+      (if (and (fx= (byte path (fx- p0-lo 1)) 47) (string-eq-at path 1 (fastrootroute-lit0 fc)))
+        (if p0-i64
+          (let ((slen (fx- n p0-lo)))
+            (if (fx<= slen 4)
+              (if (digits-1-to-4-p path p0-lo slen)
+                (emit-fast-hit-1 fc path p0-lo n)
+                (match-get-miss r path))
+              (match-fast-root-1-i64-long r fc path p0-lo)))
+          (let ((slen (fx- n p0-lo)))
+            (if (fx<= slen 14)
+              (if (seg-str-1-to-14-p path p0-lo n slen)
+                (emit-fast-hit-1 fc path p0-lo n)
+                (match-get-miss r path))
+              (match-fast-root-1-str-long r fc path p0-lo))))
+        (match-get-miss r path))))
+
+  ;; Direct O(1) dedicated shape-1 i64 matcher (/<lit0>/:p0<i64>, W8a & W4): single frame across entire GET dispatch,
+  ;; zero non-tail calls during validation, 1 coalesced bump-alloc for cons + vec + RouteMatch + RouteHit.
+  (def- match-fast-root-1-i64 ((r Router) (path str) (b1 i64)) -> RouteOutcome
+    (let* ((fc (vec-ref (router-get-fast r) b1))
+           (n (len path))
+           (fr-l0 (fxand (fxshr (fastrootroute-flags fc) 5) 4095))
            (p0-lo (fx+ 2 fr-l0)))
-      (if (and (fx> n p0-lo)
-               (slash-lit-eq-at path 0 n (fastrootroute-lit0 fc) fr-l0 (fastrootroute-lit0-w fc) (fastrootroute-lit0-mask fc)))
-        (let ((sep1 (if (not (fx= (fxand fl 4) 0))
-                      (scan-i64-to-slash path p0-lo n)
+      (cond
+        ((fx<= n p0-lo) (match-get-miss r path))
+        ((or (fx> fr-l0 5) (and (fx= fr-l0 3) (fx< n 7)))
+         (match-fast-root-1-cold r fc path p0-lo t))
+        ((slash-lit-1-to-5-eq path 0 fr-l0 (fastrootroute-lit0-w fc) (fastrootroute-lit0-mask fc))
+         (let ((slen (fx- n p0-lo)))
+           (if (fx<= slen 4)
+             (if (digits-1-to-4-p path p0-lo slen)
+               (emit-fast-hit-1 fc path p0-lo n)
+               (match-get-miss r path))
+             (match-fast-root-1-i64-long r fc path p0-lo))))
+        (t (match-get-miss r path)))))
+
+  ;; Direct O(1) dedicated shape-1 string matcher (/<lit0>/:p0<str>).
+  (def- match-fast-root-1-str ((r Router) (path str) (b1 i64)) -> RouteOutcome
+    (let* ((fc (vec-ref (router-get-fast r) b1))
+           (n (len path))
+           (fr-l0 (fxand (fxshr (fastrootroute-flags fc) 5) 4095))
+           (p0-lo (fx+ 2 fr-l0)))
+      (cond
+        ((fx<= n p0-lo) (match-get-miss r path))
+        ((or (fx> fr-l0 5) (and (fx= fr-l0 3) (fx< n 7)))
+         (match-fast-root-1-cold r fc path p0-lo nil))
+        ((slash-lit-1-to-5-eq path 0 fr-l0 (fastrootroute-lit0-w fc) (fastrootroute-lit0-mask fc))
+         (let ((slen (fx- n p0-lo)))
+           (if (fx<= slen 14)
+             (if (seg-str-1-to-14-p path p0-lo n slen)
+               (emit-fast-hit-1 fc path p0-lo n)
+               (match-get-miss r path))
+             (match-fast-root-1-str-long r fc path p0-lo))))
+        (t (match-get-miss r path)))))
+
+  ;; Cold shape-2 matcher handling long literals (> 5 B), string p0, i64 p1, 5..18 digit IDs, and > 14 B string p1.
+  (def- match-fast-root-2-cold ((r Router) (fc FastRootRoute) (path str)) -> RouteOutcome
+    (let* ((n (len path))
+           (fl (fastrootroute-flags fc))
+           (fr-l0 (fxand (fxshr fl 5) 4095))
+           (p0-lo (fx+ 2 fr-l0))
+           (lit0-ok (and (fx> n p0-lo)
+                         (fx= (byte path (fx+ fr-l0 1)) 47)
+                         (string-eq-at path 1 (fastrootroute-lit0 fc)))))
+      (if (not lit0-ok)
+        (match-get-miss r path)
+        (let ((sep1 (if (not (fx= (fxand fl 8) 0))
+                      (let ((lim (fx+ p0-lo 19)))
+                        (scan-i64-to-slash-loop path p0-lo (if (fx< lim n) lim n) p0-lo))
                       (let ((s (bytes-find-byte path p0-lo 47)))
                         (if (and (fx> s p0-lo) (fast-seg-ok-p path p0-lo s nil)) s -1)))))
-          (if (fx> sep1 p0-lo)
-            (let* ((fr-l1 (fxshr fl 16))
-                   (p1-lo (fx+ (fx+ sep1 2) fr-l1)))
-              (if (and (fx> n p1-lo)
-                       (slash-lit-eq-at path sep1 n (fastrootroute-lit1 fc) fr-l1 (fastrootroute-lit1-w fc) (fastrootroute-lit1-mask fc))
-                       (if (not (fx= (fxand fl 8) 0))
-                         (slice-digits-ok-fast path p1-lo n)
-                         (and (seg-no-slash-inline path p1-lo n) (or (fx> (fx- n p1-lo) 2) (fast-seg-ok-p path p1-lo n nil)))))
-                (RouteHit (make-routematch (fastrootroute-rid fc)
-                            (vec (cons (fastrootroute-p0-name fc) (sub path p0-lo sep1))
-                                 (cons (fastrootroute-p1-name fc) (sub path p1-lo n)))))
-                (match-get-slow r path n)))
-            (match-get-slow r path n)))
-        (match-get-slow r path n))))
+          (if (fx<= sep1 p0-lo)
+            (match-get-miss r path)
+            (let* ((fr-l1 (fxshr fl 17))
+                   (p1-lo (fx+ (fx+ sep1 2) fr-l1))
+                   (lit1-ok (and (fx> n p1-lo)
+                                 (fx= (byte path (fx+ sep1 (fx+ fr-l1 1))) 47)
+                                 (string-eq-at path (fx+ sep1 1) (fastrootroute-lit1 fc)))))
+              (if (and lit1-ok
+                       (if (not (fx= (fxand fl 16) 0))
+                         (let ((s1 (fx- n p1-lo))) (and (fx<= s1 18) (slice-digits-ok path p1-lo n)))
+                         (and (fx< (bytes-find-byte path p1-lo 47) 0) (fast-seg-ok-p path p1-lo n nil))))
+                (emit-fast-hit-2 fc path p0-lo sep1 p1-lo n)
+                (match-get-miss r path))))))))
+
+  ;; Inline 1..4 digit p0 scanner up to '/' (caller guarantees n >= p0-lo + 5); returns sep1, -1 on fail, -2 on >= 5 digits.
+  (defmacro scan-p0-i64-fast (path p0-lo)
+    `(let* ((si--p ,path) (si--lo ,p0-lo)
+            (w (bytes-u32-at si--p si--lo))
+            (d0 (fx- (fxand w 255) 48)))
+       (if (or (fx< d0 0) (fx> d0 9))
+         -1
+         (let ((b1 (fxand (fxshr w 8) 255)))
+           (cond
+             ((fx= b1 47) (fx+ si--lo 1))
+             ((or (fx< b1 48) (fx> b1 57)) -1)
+             (t
+              (let ((b2 (fxand (fxshr w 16) 255)))
+                (cond
+                  ((fx= b2 47) (fx+ si--lo 2))
+                  ((or (fx< b2 48) (fx> b2 57)) -1)
+                  (t
+                   (let ((b3 (fxshr w 24)))
+                     (cond
+                       ((fx= b3 47) (fx+ si--lo 3))
+                       ((or (fx< b3 48) (fx> b3 57)) -1)
+                       (t
+                        (let ((b4 (byte si--p (fx+ si--lo 4))))
+                          (cond
+                            ((fx= b4 47) (fx+ si--lo 4))
+                            ((and (fx>= b4 48) (fx<= b4 57)) -2)
+                            (t -1)))))))))))))))
+
+  ;; Direct O(1) dedicated shape-2 matcher for /<lit0>/:p0<i64>/<lit1>/:p1<str> (W1): single frame across entire GET dispatch,
+  ;; zero non-tail calls during validation, zero p1-i64/u16 bloat, one coalesced bump-alloc for all 5 hit objects.
+  (def- match-fast-root-2-i64-str ((r Router) (path str) (b1 i64)) -> RouteOutcome
+    (let* ((fc (vec-ref (router-get-fast r) b1))
+           (n (len path))
+           (fl (fastrootroute-flags fc))
+           (fr-l0 (fxand (fxshr fl 5) 4095))
+           (fr-l1 (fxshr fl 17))
+           (p0-lo (fx+ 2 fr-l0)))
+      (cond
+        ((fx< n (fx+ (fx+ p0-lo fr-l1) 4)) (match-get-miss r path))
+        ((or (fx> fr-l0 5) (fx> fr-l1 5)) (match-fast-root-2-cold r fc path))
+        ((not (slash-lit-1-to-5-eq path 0 fr-l0 (fastrootroute-lit0-w fc) (fastrootroute-lit0-mask fc)))
+         (match-get-miss r path))
+        (t
+         (let ((sep1 (scan-p0-i64-fast path p0-lo)))
+           (cond
+             ((fx= sep1 -2) (match-fast-root-2-cold r fc path))
+             ((fx<= sep1 p0-lo) (match-get-miss r path))
+             (t
+              (let ((p1-lo (fx+ (fx+ sep1 2) fr-l1)))
+                (cond
+                  ((fx<= n p1-lo) (match-get-miss r path))
+                  ((and (fx= fr-l1 3) (fx> (fx+ sep1 7) n)) (match-fast-root-2-cold r fc path))
+                  ((not (slash-lit-1-to-5-eq path sep1 fr-l1 (fastrootroute-lit1-w fc) (fastrootroute-lit1-mask fc)))
+                   (match-get-miss r path))
+                  (t
+                   (let ((s1 (fx- n p1-lo)))
+                     (if (fx<= s1 14)
+                       (if (seg-str-1-to-14-p path p1-lo n s1)
+                         (emit-fast-hit-2 fc path p0-lo sep1 p1-lo n)
+                         (match-get-miss r path))
+                       (match-fast-root-2-cold r fc path)))))))))))))
 
   ;; Cold fallback for match-get when exact and fast-root tables miss.
   (def- match-get-slow ((r Router) (path str) (n i64)) -> RouteOutcome
     (let* ((gt (router-get-trie r))
            (thit (if (null gt) nil (trie-match gt path 1 n nil))))
+      (if (not (null thit))
+        (RouteHit thit)
+        (match-get-miss r path))))
+
+  ;; Cold exact-map + fast-root dispatch when a static exact GET route shares b1 with fc (kind in 6..9).
+  (def- match-get-exact ((r Router) (path str) (b1 i64) (k i64)) -> RouteOutcome
+    (let* ((ge (router-get-exact r))
+           (ex-id (if (null ge) nil (get ge path))))
       (cond
-        ((not (null thit)) (RouteHit thit))
-        ((canonical-req-path-p path) (route-miss r path))
-        (t (RouteNotFound)))))
+        ((not (null ex-id))
+         (RouteHit (make-routematch ex-id (router-empty-params r))))
+        ((fx= k 6) (match-fast-root-1-i64 r path b1))
+        ((fx= k 7) (match-fast-root-2-i64-str r path b1))
+        ((fx= k 8) (match-fast-root-1-str r path b1))
+        (t (match-fast-root-2-cold r (vec-ref (router-get-fast r) b1) path)))))
 
-  ;; Cold non-inlined shape-1 helper for match-get-exact (avoids duplicating match-fast-1-inline in Wasm32/L1i).
-  (def- match-fast-1-cold ((r Router) (fc FastRootRoute) (fl i64) (path str) (n i64)) -> RouteOutcome
-    (if (fx< n 0) (match-fast-1-cold r fc fl path 0) (match-fast-1-inline r fc fl path n)))
+  ;; Cold dispatch for non-primary fast-root kinds (k in 4..9).
+  (def- match-get-other ((r Router) (path str) (b1 i64) (k i64)) -> RouteOutcome
+    (cond
+      ((fx= k 4) (match-fast-root-1-str r path b1))
+      ((fx= k 5) (match-fast-root-2-cold r (vec-ref (router-get-fast r) b1) path))
+      (t (match-get-exact r path b1 k))))
 
-  ;; Cold exact-map + fast-root dispatch for routers that define static exact GET routes (keeps match-fast-2 out-of-line!).
-  (def- match-get-exact ((r Router) (ge (map str i64)) (fc (? FastRootRoute)) (path str) (n i64)) -> RouteOutcome
-    (if (and (not (null fc)) (not (fx= (fxand (fastrootroute-flags fc) 1) 0)))
-      (let ((fl (fastrootroute-flags fc)))
-        (if (fx= (fxand fl 2) 0) (match-fast-1-cold r fc fl path n) (match-fast-2 r fc fl path n)))
-      (let ((ex-id (get ge path)))
-        (cond
-          ((and (not (null ex-id)) (canonical-req-path-p path))
-           (RouteHit (make-routematch ex-id (router-empty-params r))))
-          ((null fc) (match-get-slow r path n))
-          (t
-           (let ((fl (fastrootroute-flags fc)))
-             (if (fx= (fxand fl 2) 0) (match-fast-1-cold r fc fl path n) (match-fast-2 r fc fl path n))))))))
+  ;; Cold GET dispatch when no get-fast entry applies (root "/", colliding statics, non-ASCII, or general trie).
+  (def- match-get-no-fast ((r Router) (path str)) -> RouteOutcome
+    (let* ((ge (router-get-exact r))
+           (ex-id (if (null ge) nil (get ge path))))
+      (if (not (null ex-id))
+        (RouteHit (make-routematch ex-id (router-empty-params r)))
+        (match-get-slow r path (len path)))))
 
-  ;; Match (method, path) with automatic HEAD -> GET fallback; shape-1 inlined (0 sub-calls), shape-2 tail-called (compact L1i!).
+  ;; Match a GET request: 100% frameless 0-call 1-byte kind lookup + direct tail-call dispatch (k=1/2/3).
+  (def- match-get ((r Router) (path str)) -> RouteOutcome
+    (let ((n (len path)))
+      (if (or (fx= n 0) (not (fx= (byte path 0) 47)))
+        (RouteNotFound)
+        (let* ((gfk (router-get-fast-kind r))
+               (b1 (if (fx> n 1) (byte path 1) 128)))
+          (if (fx< b1 (len gfk))
+            (let ((k (byte gfk b1)))
+              (cond
+                ((fx= k 1) (match-fast-root-1-i64 r path b1))
+                ((fx= k 2) (match-fast-root-2-i64-str r path b1))
+                ((fx= k 3) (match-fast-root-0 r path b1))
+                ((fx= k 0) (match-get-no-fast r path))
+                (t (match-get-other r path b1 k))))
+            (match-get-no-fast r path))))))
+
+  ;; Outlined cold HEAD -> GET fallback handler so router-match-with-head stays frameless on GET.
+  (def- match-head ((r Router) (path str)) -> RouteOutcome
+    (if (not (canonical-req-path-p path))
+      (RouteNotFound)
+      (let ((h (match-method r "HEAD" path)))
+        (if (not (null h))
+          (RouteHit h)
+          (match-get r path)))))
+
+  ;; Match (method, path) with automatic HEAD -> GET fallback when no explicit HEAD route exists.
   (def router-match-with-head ((r Router) (method str) (path str)) -> RouteOutcome
     (cond
-      ((eq method "GET")
-       (let ((n (len path)))
-         (if (or (fx= n 0) (not (fx= (byte path 0) 47)))
-           (RouteNotFound)
-           (let* ((ge (router-get-exact r))
-                  (gf (router-get-fast r))
-                  (fc (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128)) (vec-ref gf (byte path 1)) nil)))
-             (cond
-               ((not (null ge)) (match-get-exact r ge fc path n))
-               ((null fc) (match-get-slow r path n))
-               (t (let ((fl (fastrootroute-flags fc)))
-                    (if (fx= (fxand fl 2) 0)
-                      (match-fast-1-inline r fc fl path n)
-                      (match-fast-2 r fc fl path n)))))))))
-      ((and (fx= (len method) 4) (equal method "HEAD"))
-       (if (not (canonical-req-path-p path))
-         (RouteNotFound)
-         (let ((h (match-method r "HEAD" path)))
-           (if (not (null h))
-             (RouteHit h)
-             (let ((g (match-method r "GET" path)))
-               (if (null g) (route-miss r path) (RouteHit g)))))))
+      ((eq method "GET") (match-get r path))
+      ((and (fx= (len method) 4) (equal method "HEAD")) (match-head r path))
       (t (router-match r method path)))))
