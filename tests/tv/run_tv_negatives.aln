@@ -314,7 +314,7 @@
          (_cr7tvc (if (not (fx= (at rr7tvc 0) 0)) (print "[KILL R7-C1-rv] run_verify.aln --audit-lean-file rejected TvCert.lean Char-literal bypass") (error "R7-C1 run_verify escaped")))
          ;; Panel C R7-M1 & Panel A R7-L2: multiline `(import\n  ...)` and same-line 2nd `(import ...)` rejected by `--check-tcb-closure --strict`!
          (tcb-chk-r (sh/exec-cmd (list alien-tv "--check-tcb-closure" "--strict") ""))
-         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 29-file closure") (error "stock TCB closure failed")))
+         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 31-file closure") (error "stock TCB closure failed")))
          ;; M30a-sorry: forged sorry rejected by run_verify.aln!
          (m30a-sr (sh/path-join td "TvCert.lean"))
          (_wsr (write-file m30a-sr "import TvSemantics\ntheorem tv_cert_main : True := by sorry\n#print axioms tv_cert_main\n"))
@@ -473,6 +473,7 @@
          (_cps (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_snap_conv.aln") (sh/path-join cv-d "tv_snap_conv.aln")) ""))
          (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join cv-d "tv_elf_obj_bind.aln")) ""))
          (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join cv-d "tv_elf_obj_arch.aln")) ""))
+         (_cps2c (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join cv-d "tv_elf_obj_abi.aln")) ""))
          (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join cv-d "tv_native_bind.aln")) ""))
          (cv-test (sh/path-join cv-d "run_r7_conv.aln"))
          (_wct (write-file cv-test
@@ -759,6 +760,7 @@
          (_cps (write-file (sh/path-join r9d "tv_snap_conv.aln") (read-file (sh/path-join root "tools/tv/tv_snap_conv.aln"))))
          (_cps2 (write-file (sh/path-join r9d "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
          (_cps2b (write-file (sh/path-join r9d "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
+         (_cps2c (write-file (sh/path-join r9d "tv_elf_obj_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_abi.aln"))))
          (_cps3 (write-file (sh/path-join r9d "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (pop-p (sh/path-join r9d "r9_pop_underflow.aln"))
          (_wpop (write-file pop-p
@@ -1069,6 +1071,7 @@
          (_cps (write-file (sh/path-join cd "tv_snap_conv.aln") (read-file (sh/path-join root "tools/tv/tv_snap_conv.aln"))))
          (_cps2 (write-file (sh/path-join cd "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
          (_cps2b (write-file (sh/path-join cd "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
+         (_cps2c (write-file (sh/path-join cd "tv_elf_obj_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_abi.aln"))))
          (_cps3 (write-file (sh/path-join cd "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (cv-p (sh/path-join cd "check_conv_snd.aln"))
          (_wcv (write-file cv-p
@@ -1489,6 +1492,7 @@
          (_cps (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_snap_conv.aln") (sh/path-join gd "tv_snap_conv.aln")) ""))
          (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join gd "tv_elf_obj_bind.aln")) ""))
          (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join gd "tv_elf_obj_arch.aln")) ""))
+         (_cps2c (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join gd "tv_elf_obj_abi.aln")) ""))
          (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join gd "tv_native_bind.aln")) ""))
          (cv-p (sh/path-join gd "gap_conv_neg.aln"))
          (_wcv (write-file cv-p

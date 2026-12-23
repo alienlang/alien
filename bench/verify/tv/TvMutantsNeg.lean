@@ -1309,6 +1309,291 @@ theorem r7_m2_zext_wrapped_outer_select_128_scaling : let (hSame, lSamePos) := m
 
 end
 
+-- ELF64 object-policy checks use actual ET_REL bytes, not manufactured decoded records.
+private def elfTestLE (width word : Nat) : List UInt8 :=
+  (List.range width).map (fun i => UInt8.ofNat (word >>> (i * 8)))
+
+private def elfTestShdr (name ty flags off size link info align entsize : Nat) : List UInt8 :=
+  [(4, name), (4, ty), (8, flags), (8, 0), (8, off), (8, size),
+    (4, link), (4, info), (8, align), (8, entsize)].flatMap (fun (w, v) => elfTestLE w v)
+
+private def elfTestSym (name info other shndx size : Nat) : List UInt8 :=
+  [(4, name), (1, info), (1, other), (2, shndx), (8, 0), (8, size)].flatMap
+    (fun (w, v) => elfTestLE w v)
+
+private def elfTestStrtab (names : List String) : List UInt8 :=
+  0 :: names.flatMap (fun name => name.toByteArray.data.toList ++ [0])
+
+/-- The global `leaf` function is entry 1. Optional entry 2 is a global SHN_UNDEF.
+    The optional `.data` section is empty, so rejection does not depend on its size. -/
+private def elfTestBytes (visibility : Nat) (withUndef withData : Bool) (stackFlags : Nat := 0)
+    (withTextRela : Bool := false) (localLeaf : Bool := false) (localUndef : Bool := false) : List UInt8 :=
+  let shnum := 6 + (if withData then 1 else 0) + (if withTextRela then 1 else 0)
+  let ehdr := [(4, 0x464c457f), (4, 0x010102), (8, 0), (2, 1), (2, 62), (4, 1),
+    (8, 0), (8, 0), (8, 320), (4, 0), (2, 64), (2, 0), (2, 0), (2, 64),
+    (2, shnum), (2, 4)].flatMap (fun (w, v) => elfTestLE w v)
+  let syms := elfTestSym 0 0 0 0 0 ++
+    (if localUndef then elfTestSym 6 0 0 0 0 else []) ++
+    elfTestSym 1 (if localLeaf then 2 else 0x12) visibility 1 1 ++
+    (if withUndef then elfTestSym 6 0x10 0 0 0 else [])
+  let shInfo := 1 + (if localLeaf then 1 else 0) + (if localUndef then 1 else 0)
+  let strtab := elfTestStrtab ["leaf", "ext"]
+  let shstrtab := elfTestStrtab [".text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack", ".data", ".rela.text"]
+  let payload := ehdr ++ [0xc3] ++ List.replicate 7 0 ++ syms ++
+    List.replicate (88 - syms.length) 0 ++ strtab ++ List.replicate (32 - strtab.length) 0 ++ shstrtab
+  let rela := elfTestLE 8 0 ++ elfTestLE 8 0x100000002 ++ elfTestLE 8 0 -- R_X86_64_PC32 to `leaf`.
+  payload ++ List.replicate (264 - payload.length) 0 ++ rela ++ List.replicate 32 0 ++ List.replicate 64 0 ++
+    elfTestShdr 1 1 6 64 (if withTextRela then 8 else 1) 0 0 16 0 ++
+    elfTestShdr 7 2 0 72 syms.length 3 shInfo 8 24 ++
+    elfTestShdr 15 3 0 160 strtab.length 0 0 1 0 ++
+    elfTestShdr 23 3 0 192 shstrtab.length 0 0 1 0 ++
+    elfTestShdr 33 1 stackFlags 0 0 0 0 1 0 ++
+    (if withData then elfTestShdr 49 1 3 0 0 0 0 1 0 else []) ++
+    (if withTextRela then elfTestShdr 55 4 0x40 264 24 2 1 8 24 else [])
+
+private def elfTestExport : Elf64ExportExpect :=
+  { cSym := "leaf", airFn := "add3", mirLbl := "leaf", hasLeafFast := false }
+
+private def elfTestSpec (visibility : Nat := 0) (withUndef withData : Bool := false) : Elf64ObjSpec :=
+  let leafSym : Elf64SymExpect :=
+    { name := "leaf", secName := ".text", symBind := 1, symType := 2, value := 0, size := 1, stOther := visibility }
+  let undefSym : Elf64SymExpect :=
+    { name := "ext", secName := "", symBind := 1, symType := 0, value := 0, size := 0 }
+  { eMachine := 62, textAlign := 16, dataAlign := if withData then 1 else 0, rodataAlign := 0, bssAlign := 0,
+    expectedBssSize := 0, expectedTextBT := .leaf 0xc3 1, expectedTextLen := 1,
+    expectedDataBT := .leaf 0 0, expectedDataLen := 0, expectedRodataBT := .leaf 0 0, expectedRodataLen := 0,
+    globalSyms := if withUndef then [leafSym, undefSym] else [leafSym], verifiedFnSyms := [leafSym],
+    textRelocs := [], dataRelocs := [], certifiedExports := [elfTestExport] }
+
+private def checkElfTest (bytes : List UInt8) (spec : Elf64ObjSpec) : Bool :=
+  checkElf64ObjBind posAdd3Src posAdd3Mir x64Abi (ByteTree.ofByteList bytes) bytes.length spec
+
+/-- STV_HIDDEN needs both a leaf profile and an explicit opt-in; the expected byte is also pinned. -/
+theorem elf_hidden_visibility_profile_gate :
+    let bytes := elfTestBytes 2 false false
+    checkElfTest bytes (elfTestSpec 2) = false ∧
+    checkElfTest bytes { elfTestSpec 2 with allowHiddenVisibility := true } = false ∧
+    checkElfTest bytes { elfTestSpec 2 with profile := .freestandingLeaf } = false ∧
+    checkElfTest bytes { elfTestSpec 2 with profile := .freestandingLeaf, allowHiddenVisibility := true } = true ∧
+    checkElfTest bytes { elfTestSpec 0 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false := by
+  decide
+
+/-- The leaf opt-in covers defined globals, not uncommitted local symbols. -/
+theorem elf_hidden_local_symbol_rejected :
+    let defaultBytes := elfTestBytes 0 false false 0 false true
+    let hiddenBytes := elfTestBytes 2 false false 0 false true
+    (decodeElf64RelObj (ByteTree.ofByteList defaultBytes) defaultBytes.length true).isSome = true ∧
+    (decodeElf64RelObj (ByteTree.ofByteList hiddenBytes) hiddenBytes.length true).isSome = false := by
+  decide
+
+/-- STV_INTERNAL, STV_PROTECTED and reserved bits fail even with the visibility opt-in. -/
+theorem elf_internal_and_protected_visibility_rejected :
+    checkElfTest (elfTestBytes 1 false false)
+      { elfTestSpec 1 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false ∧
+    checkElfTest (elfTestBytes 3 false false)
+      { elfTestSpec 3 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false ∧
+    checkElfTest (elfTestBytes 6 false false)
+      { elfTestSpec 6 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false := by
+  decide
+
+/-- The same exact symbol commitment is accepted by libRt and rejected for a freestanding leaf. -/
+theorem elf_freestanding_undefined_external_rejected :
+    let bytes := elfTestBytes 0 true false
+    let spec := elfTestSpec 0 true false
+    checkElfTest bytes spec = true ∧
+    checkElfTest bytes { spec with profile := .freestandingLeaf } = false := by
+  decide
+
+/-- A freestanding leaf rejects even a zero-byte .data section. -/
+theorem elf_freestanding_data_section_rejected :
+    let bytes := elfTestBytes 0 false true
+    let spec := elfTestSpec 0 false true
+    checkElfTest bytes spec = true ∧
+    checkElfTest bytes { spec with profile := .freestandingLeaf } = false := by
+  decide
+
+/-- The stack note flag is checked against actual bytes. -/
+theorem elf_freestanding_executable_stack_rejected :
+    let spec := { elfTestSpec with profile := .freestandingLeaf }
+    checkElfTest (elfTestBytes 0 false false) spec = true ∧
+    checkElfTest (elfTestBytes 0 false false 4) spec = false := by
+  decide
+
+/-- A nonempty .rela.text is permitted only when the leaf profile explicitly opts in. -/
+theorem elf_freestanding_text_relocations_profile_gate :
+    let bytes := elfTestBytes 0 false false 0 true
+    let rela : Elf64RelaExpect :=
+      { rOffset := 0, symName := "leaf", symSecName := ".text", symValue := 0,
+        symType := 2, symBind := 1, rType := 2, rAddend := 0 }
+    let base := { elfTestSpec with profile := .freestandingLeaf, expectedTextBT := .leaf 0xc3 8 }
+    let spec := { base with expectedTextLen := 8, textRelocs := [rela] }
+    checkElfTest bytes spec = false ∧ checkElfTest bytes { spec with allowTextRelocs := true } = true := by
+  decide
+
+private def elfTestSig : ExportAbiSig :=
+  { cSym := "leaf", params := List.replicate 9 .i64, retTy := .i64,
+    stackWords := 3, onErr := .signed (-1), isFreestanding := false }
+
+/-- Nine integer args need three SysV slots, not the one slot used by AAPCS64. -/
+theorem elf_export_abi_wrong_stack_words_rejected :
+    checkExportSigs { elfTestSpec with exportSigs := [elfTestSig] } = true ∧
+    checkExportSigs { elfTestSpec with exportSigs := [{ elfTestSig with stackWords := 1 }] } = false ∧
+    checkExportSigs { elfTestSpec with eMachine := 183, exportSigs := [{ elfTestSig with stackWords := 1 }] } = true := by
+  decide
+
+/-- Independent argument banks can both spill at the 16-word limit. -/
+theorem elf_export_abi_mixed_banks_and_arity :
+    let sig := { elfTestSig with params := List.replicate 7 .i64 ++ List.replicate 9 .f32, stackWords := 2 }
+    checkExportSigs { elfTestSpec with exportSigs := [sig] } = true ∧
+    checkExportSigs { elfTestSpec with eMachine := 183, exportSigs := [{ sig with stackWords := 1 }] } = true ∧
+    checkExportSigs { elfTestSpec with exportSigs := [{ sig with params := .i64 :: sig.params, stackWords := 3 }] } = false ∧
+    checkExportSigs { elfTestSpec with exportSigs := [{ sig with params := [.void], stackWords := 0 }] } = false := by
+  decide
+
+/-- Each certified public name may be used only once, even after a different key is consumed. -/
+theorem elf_export_abi_duplicate_or_unverified_name_rejected :
+    let a := "abcdefghijklmnopqrstuvwxyz012345a"
+    let b := "abcdefghijklmnopqrstuvwxyz012345b"
+    let sigA := { elfTestSig with cSym := a }
+    let sigB := { elfTestSig with cSym := b }
+    let spec := { elfTestSpec with certifiedExports := [{ elfTestExport with cSym := a }, { elfTestExport with cSym := b }] }
+    checkExportSigs { spec with exportSigs := [sigA, sigB] } = true ∧
+    checkExportSigs { spec with exportSigs := [sigA, sigB, { sigA with onErr := .signed 0 }] } = false ∧
+    checkExportSigs { spec with exportSigs := [{ sigA with cSym := "unverified" }] } = false := by
+  decide
+
+/-- The sentinel must match the return class, fit its width and obey the leaf zero-default policy. -/
+theorem elf_export_abi_bad_sentinel_or_profile_rejected :
+    let leafSpec := { elfTestSpec with profile := .freestandingLeaf }
+    let leafSig := { elfTestSig with isFreestanding := true }
+    checkExportSigs { elfTestSpec with exportSigs := [{ elfTestSig with onErr := .pointer 0 }] } = false ∧
+    checkExportSigs { elfTestSpec with exportSigs := [{ elfTestSig with retTy := .i32, onErr := .signed 2147483648 }] } = false ∧
+    checkExportSigs { elfTestSpec with exportSigs := [{ elfTestSig with retTy := .cstr, onErr := .pointer 0 }] } = false ∧
+    checkExportSigs { leafSpec with exportSigs := [elfTestSig] } = false ∧
+    checkExportSigs { leafSpec with exportSigs := [leafSig] } = false ∧
+    checkExportSigs { leafSpec with exportSigs := [{ leafSig with onErr := .signed 0 }] } = true := by
+  decide
+
+/-- Non-null STB_LOCAL SHN_UNDEF symbols are rejected unconditionally (closing local-undef smuggling). -/
+theorem elf_local_undef_symbol_rejected :
+    let localU := elfTestBytes 0 false false 0 false false true
+    (decodeElf64RelObj (ByteTree.ofByteList localU) localU.length false).isSome = false ∧
+    checkElfTest localU elfTestSpec = false ∧
+    checkElfTest localU { elfTestSpec with profile := .freestandingLeaf } = false := by
+  decide
+
+/-- Cross-module `checkElf64ObjBind` enforces exact `ExportAbiSig` parameter arity against AIR-H and MIR. -/
+theorem elf_export_abi_arity_mismatch_rejected :
+    let bytes := elfTestBytes 0 false false
+    let sigOk : ExportAbiSig :=
+      { cSym := "leaf", params := [.i64, .i64], retTy := .i64,
+        stackWords := 0, onErr := .signed 0, isFreestanding := false }
+    checkElfTest bytes { elfTestSpec with exportSigs := [sigOk] } = true ∧
+    checkElfTest bytes { elfTestSpec with exportSigs := [elfTestSig] } = false := by
+  decide
+
+/-- Guarded `sync_memlim` prefixes must bind the guard global to the exact pages-cache global updated by `syncF`. -/
+theorem wasm_sync_memlim_unrelated_guard_rejected :
+    let g : GlobalRoleMap :=
+      { gHp := 0, gMemlim := 1, gShSp := 2, gInited := 3, gOutLen := 4,
+        gGcStress := 5, gGcStressCount := 6, gFp := 7, gInEntry := 8,
+        gMemlim1 := 9, gMemlim8 := 10, gLeafErr := none, gPromoted := [] }
+    let typesArr : Array WasmFuncType := #[{ params := [], rets := [] }]
+    let funcTypesArr : Array Nat := #[0, 0]
+    let core : List WasmInst :=
+      [.memSize, .arithOp 0xad, .i64Const 16, .arithOp 0x86, .i64Const 4096, .arithOp 0x7d,
+       .localTee 0, .globalGet 1, .arithOp 0x52, .ifOp (-64),
+       .localGet 0, .globalSet 1,
+       .globalGet 1, .i64Const 1, .arithOp 0x7d, .globalSet 9,
+       .globalGet 1, .i64Const 2, .arithOp 0x7d, .globalSet 20,
+       .globalGet 1, .i64Const 4, .arithOp 0x7d, .globalSet 21,
+       .globalGet 1, .i64Const 8, .arithOp 0x7d, .globalSet 10,
+       .globalGet 1, .i64Const 16, .arithOp 0x7d, .globalSet 22]
+    let bodiesArr : Array (Option WasmFuncBody) := #[
+      some { localTypes := [0x7e], insts := core ++ [.memSize, .globalSet 25, .endOp, .endOp] },
+      some { localTypes := [0x7e], insts := core ++ [.endOp, .endOp] }
+    ]
+    let pfxOk : List WasmInst := [.memSize, .globalGet 25, .arithOp 0x47, .ifOp (-64), .call 0, .endOp]
+    let pfxBad : List WasmInst := [.memSize, .globalGet 26, .arithOp 0x47, .ifOp (-64), .call 0, .endOp]
+    stripSyncMemlimPrefix? pfxOk = some (some 25, 0, []) ∧
+    stripSyncMemlimPrefix? pfxBad = some (some 26, 0, []) ∧
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 0 (some 25) = true ∧
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 0 (some 26) = false ∧
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 1 (some 25) = false ∧
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 1 none = true := by
+  decide
+
+/-- Panel B M2 negative: aliased width-limit globals (`gl2 = gl4 = gl16 = 20`) and `gpg` aliasing `gl2` are rejected! -/
+theorem wasm_sync_memlim_aliased_limits_rejected :
+    let g : GlobalRoleMap :=
+      { gHp := 0, gMemlim := 4, gShSp := 3, gInited := 5, gLeafErr := some 16,
+        gOutLen := 15, gGcStress := 6, gGcStressCount := 7, gPromoted := [] }
+    let typesArr : Array WasmFuncType := #[{ params := [], rets := [] }]
+    let funcTypesArr : Array Nat := #[0, 0]
+    let mkBody (gl2 gl4 gl16 gpg : Nat) : Option WasmFuncBody :=
+      some { localTypes := [0x7e], insts :=
+        [.memSize, .arithOp 0xad, .i64Const 16, .arithOp 0x86, .i64Const 4096, .arithOp 0x7d,
+         .localTee 0, .globalGet 4, .arithOp 0x52, .ifOp (-64),
+         .localGet 0, .globalSet 4,
+         .globalGet 4, .i64Const 1, .arithOp 0x7d, .globalSet 10,
+         .globalGet 4, .i64Const 2, .arithOp 0x7d, .globalSet gl2,
+         .globalGet 4, .i64Const 4, .arithOp 0x7d, .globalSet gl4,
+         .globalGet 4, .i64Const 8, .arithOp 0x7d, .globalSet 13,
+         .globalGet 4, .i64Const 16, .arithOp 0x7d, .globalSet gl16,
+         .memSize, .globalSet gpg, .endOp, .endOp] }
+    let bodiesArr : Array (Option WasmFuncBody) := #[mkBody 20 20 20 25, mkBody 20 21 22 20]
+    let rolesRst : GlobalRoleMap := { posWasmRoles with gMemlim2 := some 11, gMemlim4 := some 12, gMemlim16 := some 14 }
+    let mkReset (i : Nat) : Option WasmFuncBody :=
+      some { localTypes := [], insts := [.i64Const 1183744, .globalSet 3, .i64Const 0, .globalSet 2,
+        .i32Const 0, .globalSet 15, .i64Const 0, .globalSet i, .i32Const 0, .globalSet 8, .endOp] }
+    let mkRestore (i : Nat) : Option WasmFuncBody :=
+      some { localTypes := [0x7f], insts :=
+        [.localGet 0, .globalSet 3, .localGet 1, .globalSet 2,
+         .globalGet 2, .arithOp 0xa7, .localTee 6, .ifOp (-64),
+         .localGet 6, .i32Const 8, .arithOp 0x6b, .localTee 6,
+         .localGet 6, .memLoad 0x28 2 0, .i32Const 3, .arithOp 0x74, .arithOp 0x6b,
+         .globalSet 15, .elseOp, .i32Const 0, .globalSet 15, .endOp,
+         .i64Const 0, .globalSet i, .endOp] }
+    let rTy : Array WasmFuncType := #[{ params := [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e], rets := [] }]
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 0 (some 25) = false ∧
+    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g 1 (some 20) = false ∧
+    checkResetStateFn #[⟨[], []⟩] #[0] #[mkReset 11] posAdd2Manifest rolesRst 0 = false ∧
+    checkResetStateFn #[⟨[], []⟩] #[0] #[mkReset 12] posAdd2Manifest rolesRst 0 = false ∧
+    checkResetStateFn #[⟨[], []⟩] #[0] #[mkReset 14] posAdd2Manifest rolesRst 0 = false ∧
+    checkRestoreStateFn rTy #[0] #[mkRestore 11] posAdd2Manifest rolesRst 0 = false ∧
+    checkRestoreStateFn rTy #[0] #[mkRestore 12] posAdd2Manifest rolesRst 0 = false ∧
+    checkRestoreStateFn rTy #[0] #[mkRestore 14] posAdd2Manifest rolesRst 0 = false := by
+  decide
+
+/-- Panel B M1 & H3: Boolean `:on-error t` (`.trueVal`) is accepted on runtime exports (rejected freestanding),
+    and `requireFullExportSigs := true` rejects stripped or incomplete `exportSigs`. -/
+theorem elf_bool_on_error_true_and_full_sigs_gate :
+    let boolSig : ExportAbiSig :=
+      { cSym := elfTestSig.cSym, params := [.i64], retTy := .bool, stackWords := 0, onErr := .trueVal, isFreestanding := false }
+    let leafSpec : Elf64ObjSpec := { elfTestSpec with profile := .freestandingLeaf }
+    checkExportSigs { elfTestSpec with exportSigs := [boolSig], requireFullExportSigs := true } = true ∧
+    checkExportSigs { leafSpec with exportSigs := [{ boolSig with isFreestanding := true }] } = false ∧
+    checkExportSigs { elfTestSpec with exportSigs := [], requireFullExportSigs := true } = false := by
+  decide
+
+#print axioms wasm_sync_memlim_aliased_limits_rejected
+#print axioms elf_bool_on_error_true_and_full_sigs_gate
+
+#print axioms elf_hidden_visibility_profile_gate
+#print axioms elf_hidden_local_symbol_rejected
+#print axioms elf_internal_and_protected_visibility_rejected
+#print axioms elf_freestanding_undefined_external_rejected
+#print axioms elf_freestanding_data_section_rejected
+#print axioms elf_freestanding_executable_stack_rejected
+#print axioms elf_freestanding_text_relocations_profile_gate
+#print axioms elf_export_abi_wrong_stack_words_rejected
+#print axioms elf_export_abi_mixed_banks_and_arity
+#print axioms elf_export_abi_duplicate_or_unverified_name_rejected
+#print axioms elf_export_abi_bad_sentinel_or_profile_rejected
+#print axioms elf_local_undef_symbol_rejected
+#print axioms elf_export_abi_arity_mismatch_rejected
+#print axioms wasm_sync_memlim_unrelated_guard_rejected
+
 #print axioms closed_native_pipeline_refines
 #print axioms closed_wasm_pipeline_refines
 #print axioms m1_const_fold_bug_universal

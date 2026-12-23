@@ -280,7 +280,8 @@
 ;; zero unrecorded dependencies, zero silent unresolved imports, zero compiler `src/` imports! Panel A M-1 & Panel C M-2!).
 (def- pinned-tcb-files () -> (list str)
   (list "tools/tv/alien_tv_driver.aln" "tools/tv/tv_snap_conv.aln" "tools/tv/tv_native_bind.aln"
-        "tools/tv/tv_elf_obj_bind.aln" "tools/tv/tv_elf_obj_arch.aln" "tools/tv/tv_wasm_validate.aln"
+        "tools/tv/tv_elf_obj_bind.aln" "tools/tv/tv_elf_obj_arch.aln" "tools/tv/tv_elf_obj_abi.aln"
+        "tools/tv/tv_wasm_validate.aln"
         "tools/tv/tv_witness_s1.aln" "tools/tv/tv_witness_s2.aln" "tools/tv/tv_witness_s3.aln"
         "bench/verify/run_verify.aln" "bench/verify/opt_law_obligations.aln" "bench/verify/rv_pins.aln"
         "bench/verify/rv_w7_vectors.aln" "bench/verify/rv_w8_vectors.aln"
@@ -288,7 +289,7 @@
         "lib/sh.aln" "lib/str.aln" "lib/crypto.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto_field25519.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_hash.aln"
         "lib/result.aln" "lib/testkit.aln" "lib/cli.aln" "lib/sjson.aln"
-        "lib/json_scan.aln" "lib/macros.aln"))
+        "lib/json_scan.aln" "lib/macros.aln" "lib/internal_util.aln"))
 
 (def- rel-list ((root str) (xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (rel-list root (cdr xs) (cons (rel-from-root root (car xs)) acc))))
