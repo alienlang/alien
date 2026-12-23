@@ -1291,27 +1291,23 @@
       (scatter-e-chunk (vec-set ch slot (car xs)) (cdr xs) (fx- slot 1))))
 
   ;; Single-vector 2-arg compact pflat + meta384 chunk linker: mutates ONLY pf and meta (ZERO lchunks/nflat, ZERO 4-vec spills!).
-  ;; pflat[pk] packs eid(0..19) | ((ph>>8)&1023)<<20 | has_chain<<30; jb packs j(0..4) | base(5..11) | non-st(12).
+  ;; pflat[pk] packs eid(0..19) | ((ph>>8)&1023)<<20 | has_chain<<30; jb packs j(0..4) | base(5..11) | non-st(12) | min-live(13..33).
   (def- link-e-meta-pf ((pf !i32-vec) (meta !u8-vec) (ch (vec EncEntry)) (jb i64)) -> (values i32-vec u8-vec)
     (let ((j (fxand jb 31)))
       (if (fx>= j 16) (values pf meta)
-        (let* ((e (vec-ref ch j))
-               (ie (encentry-id-esz e))
-               (eid (fxand (fxshr ie 22) 536870911))
-               (slot (fxor (fxand (fxshr jb 5) 127) j))
-               (z (fxand ie 4194303)) (zb (if (fx< z 255) z 255))
+        (let* ((e (vec-ref ch j)) (ie (encentry-id-esz e)) (eid (fxand (fxshr ie 22) 536870911))
+               (slot (fxor (fxand (fxshr jb 5) 127) j)) (z (fxand ie 4194303)) (zb (if (fx< z 255) z 255))
                (np (encentry-nh-ph e)) (ph (fxand (fxshr np 29) 536870911))
                (pk (fxand ph 255)) (pnext (fxand (i32-vec-ref pf pk) 1048575))
-               (chb (if (and (fx> pnext 0) (fx<= (fx- eid pnext) 128)) 1073741824 0))
+               (chb (if (fx> pnext (fxshr jb 13)) 1073741824 0))
                ((pf1 !i32-vec) (i32-vec-set pf pk (fxor eid (fxor (fxshl (fxand (fxshr ph 8) 1023) 20) chb))))
-               (nb (if (and (fx>= jb 4096) (fx= (fxshr np 58) 0)) (fxor (fxand np 127) 128) 0))
+               (nb (if (and (not (fx= (fxand jb 4096) 0)) (fx= (fxshr np 58) 0)) (fxor (fxand np 127) 128) 0))
                ((m1 !u8-vec) (u8-vec-set (u8-vec-set meta slot zb) (fx+ 128 slot) pk)))
           (link-e-meta-pf pf1 (u8-vec-set m1 (fx+ 256 slot) nb) ch (fx+ jb 1))))))
 
   ;; Zero-vec-set 16-entry scatter for full encoder batches (rl == 16, 99.99% of flushes!).
   (def- scatter-e-16 ((xs (list EncEntry)) (g i64)) -> (vec EncEntry)
-    (if (fx< g 0)
-      (scatter-e-16 xs 0)
+    (if (fx< g 0) (scatter-e-16 xs 0)
       (let* ((e15 (car xs)) (t14 (cdr xs)) (e14 (car t14)) (t13 (cdr t14)) (e13 (car t13)) (t12 (cdr t13)) (e12 (car t12))
              (t11 (cdr t12)) (e11 (car t11)) (t10 (cdr t11)) (e10 (car t10)) (t9 (cdr t10)) (e9 (car t9)) (t8 (cdr t9)) (e8 (car t8))
              (t7 (cdr t8)) (e7 (car t7)) (t6 (cdr t7)) (e6 (car t6)) (t5 (cdr t6)) (e5 (car t5)) (t4 (cdr t5)) (e4 (car t4))
@@ -1319,16 +1315,14 @@
         (vec e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14 e15))))
 
   ;; Flushes an aligned 1..16 entry batch ending at (id & 15) == 15 into 8x16 ring + 384B meta + 256-bucket pflat!
-  ;; Impossible self-call guard keeps cold flush code out of hot enc-cold-plan & et-insert-slow!
-  (def- flush-e-batch ((cd ETableCold) (cfg HpackEncCfg) (id i64) (xs (list EncEntry)) (rl i64) (non-st bool))
+  ;; rl-ml packs rl(0..4) | min-live(5..25). Impossible self-call guard keeps cold flush code out of hot enc-cold-plan.
+  (def- flush-e-batch ((cd ETableCold) (cfg HpackEncCfg) (id i64) (xs (list EncEntry)) (rl-ml i64) (non-st bool))
     -> ETableCold
-    (if (fx< id -1)
-      (flush-e-batch cd cfg 0 xs rl non-st)
-      (let* ((ring (etablecold-ring cd))
-             (rc (fxshr (fxand id 127) 4))
-             (jb0 (fxor (fx- 16 rl) (fxor (fxshl (fxshl rc 4) 5) (if non-st 4096 0))))
-             (ch (if (fx= rl 16)
-                   (scatter-e-16 xs 0)
+    (if (fx< id -1) (flush-e-batch cd cfg 0 xs rl-ml non-st)
+      (let* ((rl (fxand rl-ml 31)) (ml (fxshr rl-ml 5))
+             (ring (etablecold-ring cd)) (rc (fxshr (fxand id 127) 4))
+             (jb0 (fxor (fx- 16 rl) (fxor (fxshl (fxshl rc 4) 5) (fxor (if non-st 4096 0) (fxshl ml 13)))))
+             (ch (if (fx= rl 16) (scatter-e-16 xs 0)
                    (scatter-e-chunk (clone-e-chunk (vec-make 16 (enc-empty)) (vec-ref ring rc) 0) xs 15)))
              ((pf !i32-vec) (i32-vec-add (etablecold-pflat cd) (hpackenccfg-z256 cfg)))
              ((m0 !u8-vec) (u8-vec-copy (u8-vec-make 384 0) 0 (etablecold-meta cd) 0 384)))
@@ -1442,7 +1436,8 @@
                 (let ((rb1 (fxor rb0a (fxor (ph-bloom1 ph) (if st-p 0 288230376151711744))))
                       (rb2 (fxor rb0b (ph-bloom2 ph))))
                   (if (fx= (fxand id 15) 15)
-                    (make-etable (flush-e-batch cd1 cfg id rec2 rl2 (not (fx= (fxand rb1 288230376151711744) 0)))
+                    (make-etable (flush-e-batch cd1 cfg id rec2 (fxor rl2 (fxshl (fx- id (fx+ cnt1 1)) 5))
+                                                (not (fx= (fxand rb1 288230376151711744) 0)))
                                  (etable-sids tb0) (etable-svals tb0) mid
                                  nil 0 0 (et-mk-icnt id (fx+ cnt1 1) 0) (et-mk-szcap (fx+ sz1 esz) cap))
                     (make-etable cd1 (etable-sids tb0) (etable-svals tb0) mid rec2 rb1 rb2
@@ -1888,7 +1883,8 @@
                            (sids1 (if (and st-p (fx<= esz 256) (eq (vec-ref sv0 si0) v))
                                     (i32-vec-set (etable-sids tb) si0 id) (etable-sids tb))))
                       (if (fx= (fxand id 15) 15)
-                        (values (make-etable (flush-e-batch cd cfg id rec2 rl2 (not (fx= (fxand rb1 288230376151711744) 0)))
+                        (values (make-etable (flush-e-batch cd cfg id rec2 (fxor rl2 (fxshl (fx- id cnt) 5))
+                                                            (not (fx= (fxand rb1 288230376151711744) 0)))
                                              sids1 sv0 mid nil 0 0 (et-mk-icnt id cnt 0) (et-mk-szcap nsz cap))
                                 (fxor (fxshl nix 2) 3))
                         (values (make-etable cd sids1 sv0 mid rec2 rb1 rb2 (et-mk-icnt id cnt rl2) (et-mk-szcap nsz cap))
