@@ -156,19 +156,20 @@
             (print-err (cat "[FAIL] " label " has undefined symbols:\n" (at r 1) (at r 2)))
             nil))))))
 
-;; Builds and audits rt_recsys_e2e_leaves.o, rt_ckpt_e2e_leaves.o (--strict-unpriv), and rt_recsys_math_leaves.o.
-(def- build-and-audit-leaves! ((alien str) (leaf-o str) (math-o str) (ce-o str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Builds and audits rt_recsys_e2e_leaves.o, rt_ckpt_e2e_leaves.o, rt_c7b_recsys_e2e_leaves.o (--strict-unpriv), and rt_recsys_math_leaves.o.
+(def- build-and-audit-leaves! ((alien str) (leaf-o str) (math-o str) (ce-o str) (c7b-o str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ar (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run"))
+         (comp (ch/find-tool "ALIEN_COMPILER_BIN" "build/alien-compiler" "alien-compiler"))
          (ver (ch/find-tool "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify" "alien-ir-verify"))
          (target (ch/host-target)))
-    (if (or (null ar) (null ver))
-      (progn (print-err "[FAIL] m18_recsys_e2e_ffi_test: alien-run or alien-ir-verify not found") nil)
+    (if (or (null ar) (null comp) (null ver))
+      (progn (print-err "[FAIL] m18_recsys_e2e_ffi_test: alien-run, alien-compiler, or alien-ir-verify not found") nil)
       (let ((ok1 (ch/run-step! "build rt_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                      "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
                                      "--quoted-def" "xa-rs-e2e-leaves-src"
                                      "--visibility" "hidden"
-                                     "--out" leaf-o "--alien" alien "--verifier" ver)))
+                                     "--out" leaf-o "--alien" alien "--compiler" (str comp) "--verifier" ver)))
             (ok2 (ch/run-step! "build rt_recsys_math_leaves.o (--freestanding --hidden)"
                                (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
                                      "--verify-ir" "--lib-dir" "lib" "--out-obj" math-o
@@ -177,15 +178,21 @@
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                      "--src" "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"
                                      "--quoted-def" "auto" "--visibility" "hidden"
-                                     "--out" ce-o "--alien" alien "--verifier" ver))))
-        (and ok1 ok2 ok3
+                                     "--out" ce-o "--alien" alien "--compiler" (str comp) "--verifier" ver)))
+            (ok4 (ch/run-step! "build rt_c7b_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
+                               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln"
+                                     "--quoted-def" "auto" "--visibility" "hidden"
+                                     "--out" c7b-o "--alien" alien "--compiler" (str comp) "--verifier" ver))))
+        (and ok1 ok2 ok3 ok4
              (audit-zero-und! "rt_recsys_e2e_leaves.o" leaf-o)
              (audit-zero-und! "rt_recsys_math_leaves.o" math-o)
-             (audit-zero-und! "rt_ckpt_e2e_leaves.o" ce-o))))))
+             (audit-zero-und! "rt_ckpt_e2e_leaves.o" ce-o)
+             (audit-zero-und! "rt_c7b_recsys_e2e_leaves.o" c7b-o))))))
 
 ;; Builds standalone alien-recsys-e2e (-Wall -Wextra -Werror) and runs bounded CLI / --run smoke checks.
 (def- run-standalone-cli-smoke! ((cc-cmd (list str)) (cppf (list str)) (cf (list str))
-                                  (ldf (list str)) (ldlibs (list str)) (leaf-o str) (math-o str) (ce-o str)
+                                  (ldf (list str)) (ldlibs (list str)) (leaf-o str) (math-o str) (ce-o str) (c7b-o str)
                                   (tsec i64) (tmp str))
     -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin (sh/path-join tmp "alien-recsys-e2e"))
@@ -195,8 +202,8 @@
                               (append eff-cf
                                       (append ldf
                                               (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2C_LEAVES" "-Iext/ml"
-                                                            "ext/ml/alien_recsys_e2e.c" leaf-o math-o ce-o
+                                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-Iext/ml"
+                                                            "ext/ml/alien_recsys_e2e.c" leaf-o math-o ce-o c7b-o
                                                             "-o" bin "-pthread" "-ldl" "-lm")
                                                       ldlibs))))))
          (existing (sh/path-join tmp "existing.json")))
@@ -245,14 +252,15 @@
               (leaf-o (sh/path-join tmp "rt_recsys_e2e_leaves.o"))
               (math-o (sh/path-join tmp "rt_recsys_math_leaves.o"))
               (ce-o (sh/path-join tmp "rt_ckpt_e2e_leaves.o"))
+              (c7b-o (sh/path-join tmp "rt_c7b_recsys_e2e_leaves.o"))
               (shim-c (sh/path-join tmp "recsys_abi.c"))
               (shim-o (sh/path-join tmp "recsys_abi.o"))
               (test-o (sh/path-join tmp "m18_recsys_e2e_cabi_test.o"))
               (test-bin (sh/path-join tmp "m18_recsys_e2e_cabi_test"))
               (scratch (sh/path-join tmp "scratch")))
          (cond
-           ((not (build-and-audit-leaves! alien leaf-o math-o ce-o)) nil)
-           ((not (run-standalone-cli-smoke! cc-cmd cppf cf ldf ldlibs leaf-o math-o ce-o tsec tmp))
+           ((not (build-and-audit-leaves! alien leaf-o math-o ce-o c7b-o)) nil)
+           ((not (run-standalone-cli-smoke! cc-cmd cppf cf ldf ldlibs leaf-o math-o ce-o c7b-o tsec tmp))
             nil)
            (t
             (progn
@@ -261,7 +269,7 @@
               (let ((ok-build (ch/compile-and-link-cabi!
                                 cc-cmd alien "lib" shim-c shim-o
                                 "tests/ml/ffi/m18_recsys_e2e_cabi_test.aln" test-o test-bin
-                                cppf cf ldf ldlibs (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-Iext/ml") (list leaf-o math-o ce-o) (list "-pthread" "-ldl" "-lm"))))
+                                cppf cf ldf ldlibs (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-Iext/ml") (list leaf-o math-o ce-o c7b-o) (list "-pthread" "-ldl" "-lm"))))
                 (if (not ok-build)
                   nil
                   (let* ((argv (if (null vg)

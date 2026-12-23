@@ -485,7 +485,8 @@
       (progn (print "[SKIP] Gate 3: C compiler not found") t)
       (let* ((src (sh/path-join tmpdir "r16_fp_trap.c"))
              (mmf (sh/path-join tmpdir "r16_trunc.bin"))
-             (w7-flags (append (ok! "w7 leaves" (rb/emit-ptx-overlays-into "." tmpdir "w7-dlpack-feat"))
+             (w7-flags (append (ok! "C7B interact" (rb/emit-ptx-overlays-into "." tmpdir "c7b-interact"))
+                                (ok! "w7 leaves" (rb/emit-ptx-overlays-into "." tmpdir "w7-dlpack-feat"))
                                (ok! "common leaves" (rb/emit-ptx-overlays-into "." tmpdir "common"))))
              (_w (write-file src (fp-trap-c-src))))
         (cond
