@@ -70,18 +70,34 @@
         (values idx (m/f64-max 0.0 (f64- d off)) on)
         (init-dash-state dv dn (f64- off d) (fx+ idx 1) (not on)))))
 
+  ;; Local exact 0-ULP unboxed hypot matching raster_math/f64-hypot without cross-module f64 boxing.
+  (def- loc-hypot ((dx f64) (dy f64)) -> f64
+    (if (f64= (f64+ (f64- dx dx) (f64- dy dy)) 0.0)
+      (let ((ax (cond ((f64< dx 0.0) (f64- 0.0 dx)) ((f64> dx 0.0) dx) (t 0.0)))
+            (ay (cond ((f64< dy 0.0) (f64- 0.0 dy)) ((f64> dy 0.0) dy) (t 0.0))))
+        (cond
+          ((f64= ax 0.0) ay)
+          ((f64= ay 0.0) ax)
+          ((not (f64< ax ay))
+           (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
+          (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r))))))))
+      (m/f64-hypot dx dy)))
+
   ;; Removes consecutive duplicate points directly into flat affine !f64-vec buffers (zero boxed-f64 consing).
   (def- dedup-flat! ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (px f64) (py f64)
                      (ox !f64-vec) (oy !f64-vec) (cnt i64) (cl bool)) -> rp/Subpath
     (if (fx>= i n)
       (let* ((x0 (f64-vec-ref ox 0)) (y0 (f64-vec-ref oy 0))
              (drop-last (and cl (fx> cnt 1)
-                             (f64< (m/f64-hypot (f64- (f64-vec-ref ox (fx- cnt 1)) x0)
-                                                (f64- (f64-vec-ref oy (fx- cnt 1)) y0)) 1.0e-7)))
+                             (f64< (loc-hypot (f64- (f64-vec-ref ox (fx- cnt 1)) x0)
+                                              (f64- (f64-vec-ref oy (fx- cnt 1)) y0)) 1.0e-7)))
              (cnt1 (if drop-last (fx- cnt 1) cnt)))
         (rp/make-subpath ox oy cnt1 cl))
-      (let ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)))
-        (if (f64< (m/f64-hypot (f64- x px) (f64- y py)) 1.0e-7)
+      (let* ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i))
+             (dx (f64- x px)) (dy (f64- y py))
+             (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (dup (and (not (f64> d2 1.0e-12)) (f64< (loc-hypot dx dy) 1.0e-7))))
+        (if dup
           (dedup-flat! xs ys (fx+ i 1) n px py ox oy cnt cl)
           (dedup-flat! xs ys (fx+ i 1) n x y (f64-vec-set ox cnt x) (f64-vec-set oy cnt y) (fx+ cnt 1) cl)))))
 
@@ -498,7 +514,35 @@
         (se-tri-step! ebuf ecap 3 ax ay bx by cx cy)
         (se-tri-step! ebuf ecap 3 ax ay cx cy bx by))))
 
-  ;; Emits a quad (p0->p1->p2->p3->p0) via 4-step self-tail loop (prevents 4x se-edge! inlining bloat).
+  ;; Writes one non-horizontal edge at slot k of ebuf without touching ebuf[0..1].
+  (def- se-put-raw! ((ebuf !f64-vec) (k i64) (ax f64) (ay f64) (bx f64) (by f64)) -> !f64-vec
+    (if (f64= ay by)
+      ebuf
+      (let* ((base (fx+ 5 (fxshl k 2)))
+             ((ebuf !f64-vec) (f64-vec-set ebuf base ax))
+             ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) ay))
+             ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) bx)))
+        (f64-vec-set ebuf (fx+ base 3) by))))
+
+  ;; Emits a 4-edge closed polygon (a->b->c->d->a) directly into ebuf with one ebuf[0..1] header update.
+  (def- se-poly4! ((ebuf !f64-vec) (ecap i64) (ax f64) (ay f64) (bx f64) (by f64)
+                   (cx f64) (cy f64) (dx f64) (dy f64)) -> !f64-vec
+    (let ((pc (f64->int (f64-vec-ref ebuf 1)))
+          (k (f64->int (f64-vec-ref ebuf 0))))
+      (if (or (fx< k 0) (fx> (fx+ pc 4) ecap))
+        (se-quad-step! ebuf ecap 4 ax ay bx by cx cy dx dy)
+        (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 (f64 (fx+ pc 4))))
+               ((ebuf !f64-vec) (se-put-raw! ebuf k ax ay bx by))
+               (k1 (if (f64= ay by) k (fx+ k 1)))
+               ((ebuf !f64-vec) (se-put-raw! ebuf k1 bx by cx cy))
+               (k2 (if (f64= by cy) k1 (fx+ k1 1)))
+               ((ebuf !f64-vec) (se-put-raw! ebuf k2 cx cy dx dy))
+               (k3 (if (f64= cy dy) k2 (fx+ k2 1)))
+               ((ebuf !f64-vec) (se-put-raw! ebuf k3 dx dy ax ay))
+               (k4 (if (f64= dy ay) k3 (fx+ k3 1))))
+          (f64-vec-set ebuf 0 (f64 k4))))))
+
+  ;; Emits a quad (p0->p1->p2->p3->p0) via 4-step self-tail loop (cold fallback when near ecap).
   (def- se-quad-step! ((ebuf !f64-vec) (ecap i64) (rem i64)
                        (ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)) -> !f64-vec
     (if (fx<= rem 0) ebuf
@@ -507,7 +551,7 @@
   ;; Emits a quad (p0->p1->p2->p3->p0) directly into ebuf (0 Subpath/cons allocations).
   (def- se-quad! ((ebuf !f64-vec) (ecap i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                   (nx f64) (ny f64)) -> !f64-vec
-    (se-quad-step! ebuf ecap 4 (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny)
+    (se-poly4! ebuf ecap (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny)
       (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny)))
 
   ;; Emits arc chord edges from step i..k directly into ebuf via 2-mul rotation step (dx', dy') = (dx*cd - dy*sd, dx*sd + dy*cd).
@@ -552,11 +596,8 @@
                (let ((sin-h (f64sqrt (f64* 0.5 (f64- 1.0 (m/f64-min dot 1.0))))))
                  (not (f64> (f64* (f64* 2.2 sin-h) (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2.0))))
         (let* ((inv (f64/ hw (f64sqrt b2)))
-               (mx (f64+ vx (f64* bx inv))) (my (f64+ vy (f64* by inv)))
-               ((ebuf !f64-vec) (se-edge! ebuf ecap vx vy x0 y0))
-               ((ebuf !f64-vec) (se-edge! ebuf ecap x0 y0 mx my))
-               ((ebuf !f64-vec) (se-edge! ebuf ecap mx my x1 y1)))
-          (se-edge! ebuf ecap x1 y1 vx vy))
+               (mx (f64+ vx (f64* bx inv))) (my (f64+ vy (f64* by inv))))
+          (se-poly4! ebuf ecap vx vy x0 y0 mx my x1 y1))
         (let* ((crs (f64- (f64* s0x s1y) (f64* s0y s1x)))
                (ada (m/f64-atan2 (m/f64-abs crs) dot))
                (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2 24))
@@ -621,7 +662,7 @@
              (x0 (f64-vec-ref xs i)) (y0 (f64-vec-ref ys i))
              (x1 (f64-vec-ref xs j)) (y1 (f64-vec-ref ys j))
              (dx (f64- x1 x0)) (dy (f64- y1 y0))
-             (sl (m/f64-hypot dx dy))
+             (sl (loc-hypot dx dy))
              (ok (f64> sl 1.0e-9))
              (tx (if ok (f64/ dx sl) 1.0))
              (ty (if ok (f64/ dy sl) 0.0))
@@ -704,27 +745,29 @@
                                                    (fx- nsegs 1) tx0 ty0 ok0)))
              (emit-stroke-subs! (cdr subs) ebuf ecap hw cap join mlim)))))))
 
-  ;; Single-pass #505-BCE bounding-box and finiteness scan finalizing a direct stroke edge buffer into rp/Edges,
-  ;; populating header bbox slots data[1..4] and rejecting non-finite coordinates via NaN-sticky nf.
-  (def- stroke-bbox-loop ((ebuf !f64-vec) (cnt i64) (i i64) (end i64)
-                          (mnx f64) (mny f64) (mxx f64) (mxy f64) (nf f64)) -> (res/Result rp/Edges str)
+  ;; Single-pass unboxed #505-BCE bounding-box and finiteness scan over ebuf[i .. end), writing header bbox
+  ;; slots ebuf[1..4] with zero boxed-f64 heap allocations and marking ebuf[0] = -2.0 on any non-finite coord.
+  (def- stroke-bbox-scan! ((ebuf !f64-vec) (i i64) (end i64)
+                           (mnx f64) (mny f64) (mxx f64) (mxy f64) (nf f64)) -> !f64-vec
     (if (fx>= i end)
-      (if (f64= nf 0.0)
-        (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
-               ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
-               ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
-               ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
-          (res/Ok (rp/make-edges ebuf cnt mnx mny mxx mxy)))
-        (res/Err "raster: stroke coordinate overflow"))
+      (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
+        (if (f64= nf 0.0) ebuf (f64-vec-set ebuf 0 -2.0)))
       (let* ((x0 (f64-vec-ref ebuf i)) (y0 (f64-vec-ref ebuf (fx+ i 1)))
              (x1 (f64-vec-ref ebuf (fx+ i 2))) (y1 (f64-vec-ref ebuf (fx+ i 3)))
-             (lox (if (f64< x0 x1) x0 x1)) (hix (if (f64> x0 x1) x0 x1))
-             (loy (if (f64< y0 y1) y0 y1)) (hiy (if (f64> y0 y1) y0 y1))
+             (lox (f64* (if (f64< x0 x1) x0 x1) 1.0))
+             (hix (f64* (if (f64> x0 x1) x0 x1) 1.0))
+             (loy (f64* (if (f64< y0 y1) y0 y1) 1.0))
+             (hiy (f64* (if (f64> y0 y1) y0 y1) 1.0))
              (nf1 (f64+ nf (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1))))))
-        (stroke-bbox-loop ebuf cnt (fx+ i 4) end
-                          (if (f64< mnx lox) mnx lox) (if (f64< mny loy) mny loy)
-                          (if (f64> mxx hix) mxx hix) (if (f64> mxy hiy) mxy hiy)
-                          nf1))))
+        (stroke-bbox-scan! ebuf (fx+ i 4) end
+                           (f64* (if (f64< mnx lox) mnx lox) 1.0)
+                           (f64* (if (f64< mny loy) mny loy) 1.0)
+                           (f64* (if (f64> mxx hix) mxx hix) 1.0)
+                           (f64* (if (f64> mxy hiy) mxy hiy) 1.0)
+                           nf1))))
 
   ;; Finalizes a direct stroke edge buffer, reporting Err if edge limits or coordinate finiteness were exceeded.
   (def- finish-stroke-edges ((ebuf !f64-vec)) -> (res/Result rp/Edges str)
@@ -734,11 +777,18 @@
         ((fx= cnt 0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
         (t (let* ((x0 (f64-vec-ref ebuf 5)) (y0 (f64-vec-ref ebuf 6))
                   (x1 (f64-vec-ref ebuf 7)) (y1 (f64-vec-ref ebuf 8))
-                  (nf0 (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1)))))
-             (stroke-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
-                               (if (f64< x0 x1) x0 x1) (if (f64< y0 y1) y0 y1)
-                               (if (f64> x0 x1) x0 x1) (if (f64> y0 y1) y0 y1)
-                               nf0))))))
+                  (nf0 (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1))))
+                  (eb
+                   (stroke-bbox-scan! ebuf 9 (fx+ 5 (fxshl cnt 2))
+                                      (f64* (if (f64< x0 x1) x0 x1) 1.0)
+                                      (f64* (if (f64< y0 y1) y0 y1) 1.0)
+                                      (f64* (if (f64> x0 x1) x0 x1) 1.0)
+                                      (f64* (if (f64> y0 y1) y0 y1) 1.0)
+                                      nf0)))
+             (if (f64< (f64-vec-ref eb 0) 0.0)
+               (res/Err "raster: stroke coordinate overflow")
+               (res/Ok (rp/make-edges eb cnt (f64-vec-ref eb 1) (f64-vec-ref eb 2)
+                                      (f64-vec-ref eb 3) (f64-vec-ref eb 4)))))))))
 
   ;; Expands path p into a fillable Path representing its stroked outline (caps, joins, dashes).
   (def stroke-path ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Path str)
