@@ -173,6 +173,18 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
 ; => (3 20 t)
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `demo-vec`() {
+  let_par { v = #[10, 20, 30] } { list(len(v), v[1], v == '#[10, 20, 30]) }
+}
+// => (3 20 t)
+```
+
+</details>
+
 ### IEEE-754 `f64` Literals
 
 An atom token is parsed as an IEEE-754 binary64 (`f64`) literal **if and only if** the entire token matches:
@@ -327,6 +339,22 @@ Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer cu
          (reverse))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+fn stats(m: map, key: str) {
+  let_par { v: vec = get(m, key) } { `values`(len(m), v[0], v[1]) }
+}
+
+pub fn summary(m: map) {
+  let (cnt, id, sq) = stats(m, "agent-42");
+  `->>`(list(cnt, id, sq), reverse())
+}
+```
+
+</details>
+
 ### Conditionals, Branching & Non-Local Return (`catch-return`)
 
 - **`(if test then [else])`**: Evaluates `then` if `test` is non-`nil`, otherwise `else` (or `nil` if omitted). Drives flow-sensitive type narrowing (e.g., `symbolp`/`stringp` checks) and bounds-check elimination (BCE).
@@ -415,6 +443,19 @@ Alien has three integer-or-number annotations. They share one runtime representa
 
 (def total ((xs (list int))) -> int (apply + xs))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn fact(n: int) -> int { if n <= 1 { 1 } else { n * fact(n - 1) } }
+
+pub fn `double-num`(x: num) -> num { if f64p(x) { x * 2.0 } else { x * 2 } }
+
+pub fn total(xs: list<int>) -> int { apply(`+`, xs) }
+```
+
+</details>
 
 - **Guards are enforced, not inferred away**: all three checks run unconditionally at run time on both native targets and in `alien-eval`. `i64` tests the 61-bit fixnum range, `int` tests exact integerhood (the [`numberp`](api-reference.md#predicates--equality) builtin, which is `nil` for an `f64`), and `num` tests `numberp` or [`f64p`](api-reference.md#predicates--equality). Only closed-world `def-` guard elision may drop one, and only when every call site provably satisfies it.
 - **`int` is exact, not machine-sized**:
@@ -590,6 +631,49 @@ The following single `.aln` module exercises `(? T)`, `(tuple ...)`, `(future T)
             (+ (force fut) (label-len (find-label 1))))))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum option<a> { none(), some(val: a) }
+
+/// Effect-polymorphic map over Option (pure or effectful without !dyn).
+pub fn `option-map`<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
+  match o {
+    none => none(),
+    some(v) => some(f(v)),
+  }
+}
+
+/// Statically checked multiple return values.
+pub fn divmod(a: i64, b: i64) -> values(i64, i64) { `values`(a / b, a % b) }
+
+/// Nullable return (? T) with flow-sensitive narrowing.
+pub fn `find-label`(id: i64) -> ?str { if id > 0 { "ok" } else { nil } }
+
+pub fn `label-len`(s: ?str) -> i64 { if !null(s) { `string-length`(s) } else { 0 } }
+
+/// Fixed-arity heterogeneous tuple + parameterized (future T).
+pub fn `build-summary`(n: i64) -> (i64, str, future<i64>) { [n, "sum", future(n + 10)] }
+
+pub fn main() -> i64 {
+  let (q: i64, r: i64) = divmod(23, 5);
+  {
+    let dbl = |x: i64| -> i64 { x * 2 };
+    let mapped = `option-map`(some(q), dbl);
+    let v = match mapped {
+      none => 0,
+      some(n) => n,
+    };
+    let rec = `build-summary`(v + r);
+    let fut = rec[-1];
+    rec[0] + (`string-length`(rec[1]) + (force(fut) + `label-len`(`find-label`(1))))
+  }
+}
+```
+
+</details>
+
 ```bash
 build/alien --file t7_showcase.aln --strict-types --run main
 # => 37
@@ -692,6 +776,19 @@ Built-in containers support static type parameters:
     (vec-set v 0 (+ x 1))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `sum-vec`(v: vec<i64>) -> i64 { `vec-ref`(v, 0) + v[1] }
+
+pub fn `bump-first`(v: !vec<i64>) -> !vec<i64> {
+  let_par { x = `vec-get-or`(v, 0, 0) } { `vec-set`(v, 0, x + 1) }
+}
+```
+
+</details>
+
 TypeScript rendering (`--render ts`, with Rust move-ownership equivalent for `!vec`):
 
 ```ts
@@ -733,6 +830,22 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 ; => (42 2 1 99)
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `make-record`() -> (i64, str, bool) { [40, "ok", t] }
+
+pub fn `demo-tuple`() -> list<i64> {
+  let r = `make-record`();
+  let r2 = `vec-set`(r, 0, 42);
+  list(`vec-ref`(r2, 0), `string-length`(r2[1]), if r2[-1] { 1 } else { 0 }, `vec-get-or`(r2, 9, 99))
+}
+// => (42 2 1 99)
+```
+
+</details>
+
 ### Nullable Types (`(? T)`) & Flow-Sensitive Narrowing
 
 `(? T)` represents a nullable value (`T | nil`). Nested nullables `(? (? T))` automatically collapse to `(? T)` (including through `(type ...)` aliases). Bare `?` and nested `!` unique annotations inside `(? ...)` are rejected statically.
@@ -763,6 +876,30 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
         (string-length (or-default nil))))
 ; => (5 0 8)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `find-name`(id: i64) -> ?str { if `=`(id, 1) { "alice" } else { nil } }
+
+pub fn `or-default`(s: ?str) -> str { s || "fallback" }
+
+pub fn `name-len`(s: ?str) -> i64 {
+  cond {
+    null(s) => 0,
+    s && `string-length`(s) > 3 => `string-length`(s),
+    t => `string-length`(s),
+  }
+}
+
+pub fn `demo-nullable`() -> list<i64> {
+  list(`name-len`(`find-name`(1)), `name-len`(`find-name`(2)), `string-length`(`or-default`(nil)))
+}
+// => (5 0 8)
+```
+
+</details>
 
 ### Closed Unions (`or`)
 
@@ -798,6 +935,28 @@ A quoted symbol in type position is a **singleton type**: `'ok` is inhabited by 
 
 (def ack () -> 'ok 'ok)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+type method = 'get | 'post | 'put | 'delete;
+
+pub fn idempotent(m: method) -> bool {
+  case m {
+    (get) => t,
+    (put) => t,
+    (post) => nil,
+    (delete) => t,
+  }
+}
+
+struct request { method: method, path: str }
+
+pub fn ack() -> 'ok { 'ok }
+```
+
+</details>
 
 - **Every type position**: a singleton (or a union of them) is legal wherever a type is, including `def`/`def-`/`defun`/`defun-local` parameters and `-> R`, typed `lambda` and `bind` binders, `struct` fields, `data` variant fields, a `type` alias target, and nested inside `(? 'ok)`, `(list (or 'a 'b))`, `(vec T)`, `(pvec T)`, `(map K V)`, `(tuple ...)`, `(future T)`, `(fn (A ...) R)` and `(values ...)`.
 - **Verification coverage**:
@@ -842,6 +1001,26 @@ Functions returning multiple values can declare `-> (values T1 T2 ...)`, and cal
 ; => 13
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn divmod(a: i64, b: i64) -> values(i64, i64) { `values`(a / b, a % b) }
+
+pub fn `swap-vals`<a, b>(x: a, y: b) -> values(b, a) { `values`(y, x) }
+
+pub fn `demo-values`() -> i64 {
+  let (q: i64, r: i64) = divmod(23, 5);
+  {
+    let (s: str, n: i64) = `swap-vals`(q, "ok");
+    q + r + (n + `string-length`(s))
+  }
+}
+// => 13
+```
+
+</details>
+
 ### Optional Typed `lambda` Parameters & Return Types
 
 Closures accept optional per-parameter type annotations and an optional `-> RetType` annotation:
@@ -869,6 +1048,23 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 ; => 17
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `apply-i64`(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+
+pub fn `demo-lambda`() -> i64 {
+  let_par { add1 = |x: i64| -> i64 { x + 1 }, `mk-mv` = |x: i64, s: str| -> values(i64, str) { `values`(x + 10, s) } } {
+    let (n: i64, lbl: str) = `mk-mv`(`apply-i64`(add1, 4), "ok");
+    n + `string-length`(lbl)
+  }
+}
+// => 17
+```
+
+</details>
+
 ### Explicit Function-Level Type Parameters
 
 `def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters (and effect parameters `!e`) by writing the header name as `(name tp1 tp2 ... [!e])` (just like `name<Tp1, Tp2, ...>` in TypeScript or Rust, followed by the value parameter list):
@@ -881,6 +1077,19 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 
 (def- (const-fn a b) ((x a) (y b)) -> a x)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn id<a>(x: a) -> a { x }
+
+pub fn swap<a, b>(p: pair<a, b>) -> pair<b, a> { cons(cdr(p), car(p)) }
+
+fn `const-fn`<a, b>(x: a, y: b) -> a { x }
+```
+
+</details>
 
 TypeScript rendering (`--render ts`):
 
@@ -942,6 +1151,33 @@ Function values can be annotated with parameter types, return type, and an optio
     ((Some v) v)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum option<a> { none(), some(val: a) }
+
+pub fn `option-map`<a, b, !e>(o: option<a>, f: fn(a) !e -> b) -> option<b> !e {
+  match o {
+    none => none(),
+    some(v) => some(f(v)),
+  }
+}
+
+pub fn `run-pure`(f: fn(i64) !pure -> i64, x: i64) -> i64 { f(x) }
+
+pub fn `pure-inc`(x: i64) -> i64 { x + 1 }
+
+pub fn `pure-demo`() -> i64 {
+  match `option-map`(some(`run-pure`(`pure-inc`, 4)), `pure-inc`) {
+    none => 0,
+    some(v) => v,
+  }
+}
+```
+
+</details>
+
 Save this as `effects.aln` and run the pure instantiation first:
 
 ```bash
@@ -963,6 +1199,29 @@ Then append the following definitions to the same file. Declaring `!io` anywhere
     (None 0)
     ((Some v) v)))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `run-io`(f: fn(i64) !io -> i64, x: i64) -> i64 !io { f(x) }
+
+pub fn `log-inc`(x: i64) -> i64 !io {
+  do {
+    print(x);
+    x + 10
+  }
+}
+
+pub fn `io-demo`() -> i64 !io {
+  match `option-map`(some(`run-io`(`log-inc`, 4)), `log-inc`) {
+    none => 0,
+    some(v) => v,
+  }
+}
+```
+
+</details>
 
 ```bash
 build/alien --file effects.aln --strict-types --caps io --run io-demo
@@ -990,6 +1249,22 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
         (await-opt nil)))
 ; => (42 15 -1)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `make-fut`(n: i64) -> future<i64> { future(n + 10) }
+
+pub fn `await-opt`(f: ?future<i64>) -> i64 { if futurep(f) { force(f) } else { -1 } }
+
+pub fn `demo-future`() -> list<i64> {
+  list(force(`make-fut`(32)), `await-opt`(`make-fut`(5)), `await-opt`(nil))
+}
+// => (42 15 -1)
+```
+
+</details>
 
 ### Typed Actors (`(pid M)`)
 
@@ -1031,6 +1306,27 @@ A declaration header may end with one or more `!`-prefixed **effect parameters**
 (def route-key ((r (Route str i64 !io))) -> str (Route-k r))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+struct router<!e> { handle: fn(str) !e -> i64 }
+
+struct route<v, w, !e> { k: v, val: w }
+
+enum res<a, !e> { ok(v: a), err(m: str) }
+
+type routeof<a, !e> = route<a, i64, !e>;
+
+pub fn `pure-router`(r: router<!pure>) -> i64 { funcall(`router-handle`(r), "ping") }
+
+pub fn `io-router`(r: router<!io>) -> i64 !io { funcall(`router-handle`(r), "ping") }
+
+pub fn `route-key`(r: route<str, i64, !io>) -> str { `route-k`(r) }
+```
+
+</details>
+
 - **Application**: An effect parameter is filled positionally by a capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set), a declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias), or a non-empty capability/effect-variable list (`(Router (!io !fs))`, `(ChildSpec (!io !actors))`). The empty spec `(Router ())` is rejected (use `!pure`).
 - **Effects travel with stored callbacks**: Reading a field is pure, so `(Route-k r)` on a `(Route str i64 !io)` needs no capability. A callback read out of an effect-parameterized value keeps that instantiation in its type, so calling `(Router-handle r)` on a `(Router !io)`, directly or through a polymorphic getter, needs `!io` on its caller. Instantiate with `!pure` for callbacks that pure code may call.
 - **Erasure**: Effect arguments carry no value representation. `(Router !io)` and `(Router !pure)` share one runtime layout, one set of runtime guards, and one rendered target type (`Router`), so adding `!e` to a declaration never changes its data.
@@ -1057,6 +1353,23 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 (def cell-count ((cs (f64-vec 4))) -> i64 (len cs))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+type cells = `f64-vec`<4>;
+
+type tags = vec<str; 3>;
+
+type grid = vec<vec<i64; 2>; 3>;
+
+struct board { cells: `f64-vec`<4>, tags: vec<str; 3> }
+
+pub fn `cell-count`(cs: `f64-vec`<4>) -> i64 { len(cs) }
+```
+
+</details>
+
 - **Representation**: A length index is an annotation, not a new value kind. `(f64-vec 4)` is the same packed `f64-vec` at runtime as a bare `f64-vec`, so no conversion, copy, or extra header is involved.
 - **Redundant-check elimination**:
   - Declared lengths are checked once in the entry block, after which AIR bounds-check elimination drops redundant checks (`-O1` for local facts; `-O2` for imported `def-` facts): constant indices below literal lengths skip bounds checks, `len`/`f64-vec-len` fold to the literal, and `(fx< i (len a))` loops with non-negative `i` elide checks across parameters sharing `a`'s length.
@@ -1078,6 +1391,20 @@ A length does not have to be known when the function is written. Declare a name 
 ;; Type variables, a length variable and an effect variable compose in one header.
 (def (appn a b N !e) ((xs (vec a N)) (f (fn (a) b !e))) -> b !e (funcall f (vec-ref xs 0)))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn dot<n>(a: `f64-vec`<n>, b: `f64-vec`<n>) -> f64 { `f64-vec-dot`(a, b) }
+
+pub fn scale<n>(v: `f64-vec`<n>, k: f64) -> `f64-vec`<n> { `f64-vec-scale`(v, k) }
+
+/// Type variables, a length variable and an effect variable compose in one header.
+pub fn appn<a, b, n, !e>(xs: vec<a; n>, f: fn(a) !e -> b) -> b !e { funcall(f, `vec-ref`(xs, 0)) }
+```
+
+</details>
 
 - **Where a length parameter may appear**: in the length slot of all six vector families (`(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, and their `!T` unique forms), in return types, and inside container types such as `(pair (f64-vec N) (f64-vec N))`, `(list (f64-vec N))` and `(fn ((f64-vec N)) f64)`.
 - **Verification coverage**:
@@ -1212,6 +1539,23 @@ Traits generalize to `N >= 1` distinct type parameters (`(trait (Convert a b) (c
   (cons x (convert x)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+trait convert<a, b> {
+  fn convert(x: a) -> b;
+}
+
+impl convert<i64, str> {
+  fn convert(x: i64) -> str { `number-to-string`(x) }
+}
+
+pub fn `to-pair`<a, b>(x: a) -> pair<a, b> where convert<a, b> { cons(x, convert(x)) }
+```
+
+</details>
+
 - **Coherence & anchoring**: No two impls of the same trait may have target tuples that unify position-wise (checked locally and manifest-wide in `alien-link`). Parameterized impl variables must be linear (each appears once) and at least one position must be concrete or a constructor pattern (fully unanchored blanket impls are rejected).
 - **Return-only parameters**:
   - A trait parameter appearing only in the return type (`b` in `convert`) is resolved from the expected type threaded through declared returns, typed `let`/`let*`/`bind` binders, typed callee parameters, annotated `lambda` returns, and constructors (`cons`, `list`, `vec`, `values`, `map`, `?`, struct/ADT constructors), or from the unique matching in-scope constraint inside a template or default method.
@@ -1236,6 +1580,27 @@ A trait may declare associated types with `(:type Elem)` or `(:type Elem Show ..
 (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
   (let ((h (seq-head xs))) (if (null h) d h)))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+trait seq<c> {
+  type elem;
+  fn `seq-head`(xs: c) -> ?elem;
+  fn `seq-len`(xs: c) -> i64;
+}
+
+impl<a> seq<list<a>> {
+  type elem = a;
+  fn `seq-head`(xs: list<a>) -> ?a { if null(xs) { nil } else { car(xs) } }
+  fn `seq-len`(xs: list<a>) -> i64 { len(xs) }
+}
+
+pub fn `first-or`<c>(xs: c, d: elem<c>) -> elem<c> where seq<c> { let_par { h = `seq-head`(xs) } { if null(h) { d } else { h } } }
+```
+
+</details>
 
 - **Member namespace**: Associated type names share the program-wide trait member namespace with method names, so collisions with methods, builtin types, `record`, structs, ADTs, aliases, or macros are rejected. In modules, `(:type Elem)` exports and qualifies as `m/Elem`.
 - **Binding rules**: An associated type binding must be a closed type over the impl's own variables with no uniqueness `!` annotation (concrete function effects such as `!io` and `!pure` remain valid), no undeclared effect/length/row variable, and no refined type alias.
@@ -1617,6 +1982,23 @@ When `--strict-types` is passed, the compiler enforces complete static annotatio
 (struct Player (s Score))   ; still unboxed RAW_I64_STRUCT!
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+type score = i64;
+
+type env = map<str, i64>;
+
+type table<v> = map<str, v>;
+
+type predicate<a> = fn(a) -> bool;
+
+struct player { s: score } // still unboxed RAW_I64_STRUCT!
+```
+
+</details>
+
 TypeScript rendering (`--render ts`):
 
 ```ts
@@ -1792,6 +2174,19 @@ predicate into contracts on the generated helpers:
 (data Bounds (Range (lo NonNeg) (hi NonNeg)) (Empty))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+struct endpoint { host: nonemptystr, port: port }
+
+struct interval { lo: i64, hi: (i64 as h where h >= 0) }
+
+enum bounds { range(lo: nonneg, hi: nonneg), empty() }
+```
+
+</details>
+
 - The constructor (`make-endpoint`, `make-interval`, `Range`) gets a `requires` for every refined field.
 - The functional updater (`endpoint-with-port`, `interval-with-hi`) gets a `requires` for the updated field.
 - The accessor (`endpoint-port`, `interval-hi`) gets an `ensures` on its result, so a forged value is caught at
@@ -1810,6 +2205,33 @@ predicate into contracts on the generated helpers:
   (def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((Range lo hi) lo)))    ; proved
   ```
 
+  <details>
+  <summary>View in Alien-H (<code>.al</code>)</summary>
+
+  ```rust
+  type port = (i64 as p where p >= 1 && p <= 65535);
+
+  struct endpoint { host: str, port: port }
+
+  enum span { range(lo: port, hi: port) }
+
+  pub fn pget(e: endpoint) -> i64 {
+    ensures(result >= 1);
+    `endpoint-port`(e)
+  } // proved
+
+  pub fn mk(a: port, b: port) -> span { range(a, b) } // proved
+
+  pub fn plo(s: span) -> i64 {
+    ensures(result >= 1);
+    match s {
+      range(lo, hi) => lo,
+    }
+  } // proved
+  ```
+
+  </details>
+
   In `alien --verify`, a refined `data` field lowers to a Lean subtype so `match` binders automatically carry its predicate and every typed constructor call must prove its argument. Both verifiers still fail closed on unextracted or untyped paths that could forge an invariant-carrying record (top-level expressions, effectful or untyped functions invoking proof-carrying constructors, or raw `vec-set`/`put`; see [Verification & Security](verification-and-security.md#1-contracts--inline-refinements)).
 
 Under `--check-contracts`, `(make-endpoint "" 80)`, `(make-endpoint "ok" 0)` and
@@ -1825,6 +2247,18 @@ and on AArch64.
 (def bump ((p Pt)) -> Pt (vec-set p 1 42))
 ;; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+struct pt { x: i64, y: str }
+
+pub fn bump(p: pt) -> pt { `vec-set`(p, 1, 42) }
+//; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
+```
+
+</details>
 
 Use the constructor or the generated `<T>-with-<field>` updater instead (the updater rebuilds the value with the
 type's constructor, so it needs no exemption). This closes the statically visible forgery route, where a raw
@@ -1880,6 +2314,27 @@ Defining `(struct Point (x f64) (y f64))` generates:
     ((Some (Ok _)) 0)
     ((Some (Err _msg)) 0)))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum option<a> { none(), some(val: a) }
+
+enum result<ok, err> { ok(val: ok), err(msg: err) }
+
+pub fn `score-result`(opt: option<result<i64, str>>) -> (i64 where result >= 0) {
+  match opt {
+    none => 0,
+    some(ok(n)) if n > 10 && n <= 1000 => n * 2,
+    some(ok(n)) if n > 0 => n,
+    some(ok(_)) => 0,
+    some(err(_msg)) => 0,
+  }
+}
+```
+
+</details>
 
 TypeScript rendering (`--render ts`, using tagged unions) and Rust mental model (native `enum` + guarded `match`, plus Lean 4 for the `>= 0` refinement):
 
@@ -1988,6 +2443,21 @@ Concrete (non-generic) `struct` and `data` declarations may hold instantiated ge
 (data MyData (Nums (xs (list i64))) EmptyData)
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+struct maybeid { val: option<i64> }
+
+struct scores { xs: vec<i64> }
+
+struct namedfn { f: fn(i64) -> i64 }
+
+enum mydata { nums(xs: list<i64>), emptydata }
+```
+
+</details>
+
 TypeScript rendering (`--render ts`):
 
 ```ts
@@ -2055,6 +2525,21 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
        (y b))
       (Some (+ x y))))
   ```
+
+  <details>
+  <summary>View in Alien-H (<code>.al</code>)</summary>
+
+  ```rust
+  import macros;
+
+  import result;
+
+  pub fn `add-opts`(a: option<i64>, b: option<i64>) -> option<i64> {
+    `do-with`(`option-and-then`, x(a)(_(some('ignored)), y(b)), some(x + y))
+  }
+  ```
+
+  </details>
   `do-with` binds `_` discards to hygienic fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including when the binding list is empty).
 
 ---
@@ -2083,6 +2568,22 @@ When the compiler proves a value is unique, functional updates such as `(put v i
   (at (bump-i32 (i32-vec-make 3 2) 0 3) 1))
 ; => 3
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Increments each slot in the supplied range while retaining the unique handle.
+fn `bump-i32`(iv: !`i32-vec`, i: i64, n: i64) -> !`i32-vec` {
+  if i >= n { iv } else { `bump-i32`(put(iv, i, iv[i] + 1), i + 1, n) }
+}
+
+/// Uses a fresh packed vector as a unique input and reads back one updated slot.
+pub fn `bump-demo`() -> i64 { `bump-i32`(`i32-vec-make`(3, 2), 0, 3)[1] }
+// => 3
+```
+
+</details>
 
 Save the snippet as `unique_i32.aln` and run `build/alien --file unique_i32.aln --strict-types --run bump-demo`.
 
@@ -2174,6 +2675,34 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 (import macros :only (when ->))    ; selective unqualified import
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+module adt.core {
+  export { option, none, some, `option-p`, `none-p`, `some-p`, `some-val`, box, `make-box`, `box-p`, `box-val`, `box-with-val`, `unwrap-or` };
+
+  enum option<a> { none(), some(val: a) }
+
+  struct box<a> { val: a }
+
+  pub fn `unwrap-or`(opt: option<i64>, fallback: i64) -> i64 {
+    match opt {
+      none => fallback,
+      some(v) => v,
+    }
+  }
+}
+
+import adt.core as adt; // qualified access: (adt/Some 42)
+
+import macros; // unqualified access to all exported names
+
+import macros { when, `->` }; // selective unqualified import
+```
+
+</details>
+
 Module compilation and linking guarantees:
 - **Search & caching**: `--lib-dir <dir>` locates imported modules on disk (repeatable: the entry directory is searched first, then each root from left to right); `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG8`/`XAO7`/`XPL2`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
 - **Path & export safety**: Strict symlink, path-traversal, and export-visibility checks prevent importing unexported or out-of-tree definitions.
@@ -2235,6 +2764,19 @@ Higher-order functions that thread a callback's effects cleanly can declare an e
   (print (fib 30 0 1)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Pure core: zero capability tags
+fn fib(n: i64, a: i64, b: i64) -> i64 { if n <= 0 { a } else { fib(n - 1, b, a + b) } }
+
+/// Effectful shell: explicitly annotated
+pub fn main() !io { print(fib(30, 0, 1)) }
+```
+
+</details>
+
 Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in the thread context (`TC+496`), integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
 
 ### C-ABI Foreign Interop (`export-c`, `extern-c`, `!ffi`)
@@ -2249,6 +2791,19 @@ When compiling to relocatable object files (`--out-obj`) or libraries (`--lib`),
 
 (export-c "alien_compute" compute ((a i64) (b f64)) -> f64)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+extern "C" "hypot" fn `c-hypot`(x: f64, y: f64) -> f64;
+
+pub fn compute(a: i64, b: f64) -> f64 !ffi { `int->f64`(a) + `c-hypot`(b, 3.0) }
+
+export "C" "alien_compute" compute(a: i64, b: f64) -> f64;
+```
+
+</details>
 
 - Calling an `extern-c` binding or any `ffi-*` foreign-memory builtin (other than pure `ffi-null-ptr` / `ffi-ptr-null?`) requires the `!ffi` capability (bit 9 = `512`).
 - An `extern-c` binding cannot take the name of a function the unit defines, before or after it: a `def`, a struct, ADT or newtype helper, or a public standard library function such as `get-or` (`FFI error: extern-c binding get-or collides with a defined function`, raised by `--out-obj` builds and by `alien-eval`).
@@ -2330,6 +2885,35 @@ For typed, composable error handling, import the standard modules with `--lib-di
              (b (map-get-opt m k2)))
     (Some (+ a b))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result;
+
+import macros;
+
+/// Parse exactly one small integer and keep syntax and value errors in Result.
+fn `parse-small-int`(text: str) -> result<i64, str> {
+  `let-result`(forms(`parse-lisp-result`(text))(), match forms {
+    list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) => ok(n),
+    _ => err("expected one integer between -1000000 and 1000000"),
+  })
+}
+
+/// Add two validated fields, defaulting missing keys to zero.
+pub fn `parse-and-add`(m: map<str, str>, k1: str, k2: str) -> result<i64, str> {
+  `let-result`(a(`parse-small-int`(`map-get-or`(m, k1, "0")))(b(`parse-small-int`(`map-get-or`(m, k2, "0")))), ok(a + b))
+}
+
+/// Add two present scores, or return None if either key is missing.
+pub fn `lookup-pair`(m: map<str, i64>, k1: str, k2: str) -> option<i64> {
+  `let-some`(a(`map-get-opt`(m, k1))(b(`map-get-opt`(m, k2))), some(a + b))
+}
+```
+
+</details>
 
 See [API Reference: Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln) for every function signature.
 
@@ -2595,6 +3179,17 @@ Keep contract-bearing pure core logic in its own zero-capability file (`billing_
   (if (<= amt bal) (- bal amt) 0))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// billing_core.aln -- pure, contract-verified domain rule (`--caps none`)
+/// Clamp a positive debit against a non-negative balance.
+pub fn `clamp-debit`(bal: i64 where bal >= 0, amt: i64 where amt > 0) -> (i64 where result >= 0) { if amt <= bal { bal - amt } else { 0 } }
+```
+
+</details>
+
 ```bash
 build/alien --file billing_core.aln --verify-native --caps none --json
 # => {"ok":true,"stage":"verify-native",...,"contracts":1,"specs":1,"vcs":6,"kernel_certs":4,...}
@@ -2635,6 +3230,46 @@ Then wire parsing (`lib/result.aln` + `lib/macros.aln`) and `!io` printing in a 
       ((Err msg) (print-err msg)))
     nil))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result;
+
+import macros;
+
+/// Reject fields that are not exactly one bounded integer before adding them.
+fn `parse-budget-field`(text: str) -> result<i64, str> {
+  `let-result`(forms(`parse-lisp-result`(text))(), match forms {
+    list(n) if and(numberp(n), !f64p(n), -1000000 <= n, n <= 1000000) => ok(n),
+    _ => err("expected one integer between -1000000 and 1000000"),
+  })
+}
+
+/// Parse two budget fields and enforce a non-negative total.
+fn `total-budget`(cfg: map<str, str>, k1: str, k2: str) -> result<i64, str> {
+  `let-result`(a(`parse-budget-field`(`map-get-or`(cfg, k1, "0")))(b(`parse-budget-field`(`map-get-or`(cfg, k2, "0")))), let_par { sum = a + b } {
+    if sum < 0 { err("budget must be non-negative") } else { ok(sum) }
+  })
+}
+
+/// Clamp a positive debit against a non-negative balance.
+fn `clamp-debit`(bal: i64 where bal >= 0, amt: i64 where amt > 0) -> (i64 where result >= 0) { if amt <= bal { bal - amt } else { 0 } }
+
+/// Thin imperative shell: isolate I/O and error reporting at the entrypoint.
+pub fn main() !io {
+  let_par { cfg = map("ops", "40", "ml", "25") } {
+    match `total-budget`(cfg, "ops", "ml") {
+      ok(total) => print(`clamp-debit`(total, 15)),
+      err(msg) => `print-err`(msg),
+    };
+    nil
+  }
+}
+```
+
+</details>
 
 ```bash
 build/alien --lib-dir lib --file billing_cli.aln --run main

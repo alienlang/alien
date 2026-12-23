@@ -151,6 +151,38 @@ Most real-world AEAD and signature compromises are API misuse rather than broken
               ((res/Err e) e)))))))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import crypto_safe as cs;
+
+import result as res;
+
+/// Seal one message client -> server and open it on the server side.
+pub fn main() -> str {
+  match `cs/aead256-key`("0123456789abcdef0123456789abcdef") {
+    res::err(e) => e,
+    res::ok(key) => {
+      let tx: cs::aeadstream = `cs/aead-stream-new`(key, '`chacha20-poly1305`, 'client, "transcript");
+      let tx: cs::aeadstream = `cs/aead-stream-seal!`(tx, "hdr", "hello");
+      let rx: cs::aeadopenstream = `cs/aead-open-stream-new`(key, '`chacha20-poly1305`, 'server, "transcript");
+      match `cs/aead-stream-out`(tx) {
+        res::err(e) => e,
+        res::ok(ct) => let_par { rx: cs::aeadopenstream = `cs/aead-stream-open!`(rx, "hdr", ct) } {
+          match `cs/aead-open-stream-out`(rx) {
+            res::ok(pt) => pt,
+            res::err(e) => e,
+          }
+        },
+      }
+    },
+  }
+}
+```
+
+</details>
+
 ```lisp
 (import crypto_safe :as cs)
 (import result :as res)
@@ -167,6 +199,31 @@ Most real-world AEAD and signature compromises are API misuse rather than broken
           ((res/Ok pt) pt)
           ((res/Err e) e)))))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import crypto_safe as cs;
+
+import result as res;
+
+/// Stateless at-rest encryption: a repeated nonce cannot leak the key stream.
+pub fn main() -> str {
+  match `cs/gcm-siv256-key`("0123456789abcdef0123456789abcdef") {
+    res::err(e) => e,
+    res::ok(key) => match `cs/aes256-gcm-siv-seal`(key, "fixed-nonce!", "file.txt", "attack at dawn") {
+      res::err(e) => e,
+      res::ok(ct) => match `cs/aes256-gcm-siv-open`(key, "fixed-nonce!", "file.txt", ct) {
+        res::ok(pt) => pt,
+        res::err(e) => e,
+      },
+    },
+  }
+}
+```
+
+</details>
 
 Run either with `build/alien --strict-types --caps none --lib-dir lib --file <file> --run main`. Verified by [`tests/crypto/crypto_safe_test.aln`](../tests/crypto/crypto_safe_test.aln), [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) (12 compile-time misuse rejections + CT audit), and [`tests/crypto/diff_gcm_siv_openssl.aln`](../tests/crypto/diff_gcm_siv_openssl.aln) (840 OpenSSL 3.5.9 checks).
 

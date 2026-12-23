@@ -91,6 +91,16 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
   (if (> spend balance) 0 (- balance spend)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
+pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } }
+```
+
+</details>
+
 `alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2545). Neither route requires handwritten proofs for this example.
 
 Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
@@ -101,6 +111,16 @@ Now suppose an agent simplifies or refactors the body and accidentally drops the
     -> (i64 (and (>= result 0) (<= result balance)))
   (- balance spend))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Same contract on the signature, buggy body:
+pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { balance - spend }
+```
+
+</details>
 
 Ordinary unit tests with normal inputs like `(debit-safe 100 30) => 70` and `(debit-safe 50 50) => 0` still **pass**. Because the contract on the signature did not change, the generated theorem still demands `0 <= result <= balance` for **all** `balance >= 0` and `spend >= 0`, so both verifiers immediately catch the bug:
 
