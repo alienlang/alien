@@ -87,6 +87,7 @@ Canonical live doc: [`../media.md`](../media.md)
 Canonical live doc: [`../ml.md`](../ml.md)
 
 - [`alien-audio-gpu-design.md`](ml/alien-audio-gpu-design.md) (formerly `docs/ALIEN-AUDIO-GPU-DESIGN.md`)
+- [`alien-audio-pure-aln-sm90a-upgrade.md`](ml/alien-audio-pure-aln-sm90a-upgrade.md) (Deep Hopper `sm_90a` Pure-Alien upgrade & dual-arch re-certification)
 - [`alien-diffusion-design.md`](ml/alien-diffusion-design.md) (formerly `docs/ALIEN-DIFFUSION-DESIGN.md`)
 - [`alien-dw-gpu-design.md`](ml/alien-dw-gpu-design.md) (formerly `docs/ALIEN-DW-GPU-DESIGN.md`)
 - [`alien-dw-pure-aln-gpu-design.md`](ml/alien-dw-pure-aln-gpu-design.md) (formerly `docs/ALIEN-DW-PURE-ALN-GPU-DESIGN.md`)
