@@ -1,9 +1,9 @@
 ;;; Linear inverse BWT (forward-only and bidirectional MLP=2/3/4 walkers, zero-raw in-place RLE1) and cyclic forward BWT.
 (module compress.bzip2_bwt
   (export inverse inverse-rle inverse-rle-trusted forward Bwt bwt-data bwt-orig
-          scatter-lf scatter-lf-u8-at scatter-bi scatter-bi-u8 ensure-dst ensure-dst0
+          scatter-lf scatter-lf-u8-at scatter-lf-u8-tail scatter-bi scatter-bi-u8 ensure-dst ensure-dst0
           walk-lf-solo walk-lf-pair walk-lf-pair-inplace walk-lf-tri walk-lf-quad
-          walk-rle1-into walk-rle1-into-u8 walk-rle1-into-u8-at0 walk-rle1-resume walk-rle1-resume-at0
+          walk-rle1-into walk-rle1-into-u8 walk-rle1-into-u8-at0 walk-rle1-into-u8-tail walk-rle1-resume walk-rle1-resume-at0
           walk-bi-quad walk-bi-solo rle1-expand-into rle1-expand-at0 rle1-expand-inplace
           mark-cuts unmark-cuts walk-cut12 rle1-expand-paged-at0)
   (import compress.bzip2_sort :as sort)
@@ -119,53 +119,65 @@
   (def scatter-bi ((s str) (n i64) (counts i32-vec) (off-lf i64) (tabs !i32-vec)) -> !i32-vec
     (scatter-bi-loop s 0 n off-lf (fx+ off-lf n) n (prefix-from counts 0 off-lf (i32-vec-make 256 0)) tabs))
 
-  ;; 4x-unrolled forward-only LF scatter with 8-byte/4-byte run fast path and zero i32 range checks (4 bytes/symbol).
-  (def- scatter-lf-u8-loop ((tr &u8-vec) (i i64) (end i64) (off i64) (heads !i32-vec) (tabs !i32-vec)) -> !i32-vec
+  ;; 4x-unrolled forward-only LF scatter with 8B/4B run collapse, i8 = (i + off) << 8, and zero heads BCE (4 bytes/symbol).
+  (def- scatter-lf-u8-loop ((tr &u8-vec) (i i64) (i8 i64) (end i64) (heads !i32-vec) (tabs !i32-vec)) -> !i32-vec
     (cond
+      ((or (fx< (i32-vec-len heads) 256) (fx< i 0) (fx> end (u8-vec-len tr))) tabs)
       ((fx<= (fx+ i 4) end)
-       (let* ((w (u8-vec-u32-at tr i)) (oi (fx+ off i)) (b0 (fxand w 255)) (rep (fx* b0 16843009)))
+       (let* ((w (u8-vec-u32-at tr i)) (b0 (fxand w 255)) (rep (fx* b0 16843009)))
          (if (fx= w rep)
            (if (and (fx<= (fx+ i 8) end) (fx= (u8-vec-u32-at tr (fx+ i 4)) rep))
              (let* ((p0 (i32-vec-ref heads b0))
                     ((h1 !i32-vec) (i32-vec-set heads b0 (fxand (fx+ p0 8) 16777215)))
-                    ((t1 !i32-vec) (i32-vec-set tabs p0 (fxand (fxor (fxshl oi 8) b0) 2147483647)))
-                    ((t2 !i32-vec) (i32-vec-set t1 (fx+ p0 1) (fxand (fxor (fxshl (fx+ oi 1) 8) b0) 2147483647)))
-                    ((t3 !i32-vec) (i32-vec-set t2 (fx+ p0 2) (fxand (fxor (fxshl (fx+ oi 2) 8) b0) 2147483647)))
-                    ((t4 !i32-vec) (i32-vec-set t3 (fx+ p0 3) (fxand (fxor (fxshl (fx+ oi 3) 8) b0) 2147483647)))
-                    ((t5 !i32-vec) (i32-vec-set t4 (fx+ p0 4) (fxand (fxor (fxshl (fx+ oi 4) 8) b0) 2147483647)))
-                    ((t6 !i32-vec) (i32-vec-set t5 (fx+ p0 5) (fxand (fxor (fxshl (fx+ oi 5) 8) b0) 2147483647)))
-                    ((t7 !i32-vec) (i32-vec-set t6 (fx+ p0 6) (fxand (fxor (fxshl (fx+ oi 6) 8) b0) 2147483647))))
-               (scatter-lf-u8-loop tr (fx+ i 8) end off h1
-                                   (i32-vec-set t7 (fx+ p0 7) (fxand (fxor (fxshl (fx+ oi 7) 8) b0) 2147483647))))
+                    (v0 (fxand (fxor i8 b0) 2147483647))
+                    ((t1 !i32-vec) (i32-vec-set tabs p0 v0))
+                    ((t2 !i32-vec) (i32-vec-set t1 (fx+ p0 1) (fxand (fx+ v0 256) 2147483647)))
+                    ((t3 !i32-vec) (i32-vec-set t2 (fx+ p0 2) (fxand (fx+ v0 512) 2147483647)))
+                    ((t4 !i32-vec) (i32-vec-set t3 (fx+ p0 3) (fxand (fx+ v0 768) 2147483647)))
+                    ((t5 !i32-vec) (i32-vec-set t4 (fx+ p0 4) (fxand (fx+ v0 1024) 2147483647)))
+                    ((t6 !i32-vec) (i32-vec-set t5 (fx+ p0 5) (fxand (fx+ v0 1280) 2147483647)))
+                    ((t7 !i32-vec) (i32-vec-set t6 (fx+ p0 6) (fxand (fx+ v0 1536) 2147483647))))
+               (scatter-lf-u8-loop tr (fx+ i 8) (fx+ i8 2048) end h1
+                                   (i32-vec-set t7 (fx+ p0 7) (fxand (fx+ v0 1792) 2147483647))))
              (let* ((p0 (i32-vec-ref heads b0))
                     ((h1 !i32-vec) (i32-vec-set heads b0 (fxand (fx+ p0 4) 16777215)))
-                    ((t1 !i32-vec) (i32-vec-set tabs p0 (fxand (fxor (fxshl oi 8) b0) 2147483647)))
-                    ((t2 !i32-vec) (i32-vec-set t1 (fx+ p0 1) (fxand (fxor (fxshl (fx+ oi 1) 8) b0) 2147483647)))
-                    ((t3 !i32-vec) (i32-vec-set t2 (fx+ p0 2) (fxand (fxor (fxshl (fx+ oi 2) 8) b0) 2147483647))))
-               (scatter-lf-u8-loop tr (fx+ i 4) end off h1
-                                   (i32-vec-set t3 (fx+ p0 3) (fxand (fxor (fxshl (fx+ oi 3) 8) b0) 2147483647)))))
+                    (v0 (fxand (fxor i8 b0) 2147483647))
+                    ((t1 !i32-vec) (i32-vec-set tabs p0 v0))
+                    ((t2 !i32-vec) (i32-vec-set t1 (fx+ p0 1) (fxand (fx+ v0 256) 2147483647)))
+                    ((t3 !i32-vec) (i32-vec-set t2 (fx+ p0 2) (fxand (fx+ v0 512) 2147483647))))
+               (scatter-lf-u8-loop tr (fx+ i 4) (fx+ i8 1024) end h1
+                                   (i32-vec-set t3 (fx+ p0 3) (fxand (fx+ v0 768) 2147483647)))))
            (let* ((p0 (i32-vec-ref heads b0))
                   ((h1 !i32-vec) (i32-vec-set heads b0 (fxand (fx+ p0 1) 16777215)))
-                  ((t1 !i32-vec) (i32-vec-set tabs p0 (fxand (fxor (fxshl oi 8) b0) 2147483647)))
+                  ((t1 !i32-vec) (i32-vec-set tabs p0 (fxand (fxor i8 b0) 2147483647)))
                   (b1 (fxand (fxshr w 8) 255)) (p1 (i32-vec-ref h1 b1))
                   ((h2 !i32-vec) (i32-vec-set h1 b1 (fxand (fx+ p1 1) 16777215)))
-                  ((t2 !i32-vec) (i32-vec-set t1 p1 (fxand (fxor (fxshl (fx+ oi 1) 8) b1) 2147483647)))
+                  ((t2 !i32-vec) (i32-vec-set t1 p1 (fxand (fxor (fx+ i8 256) b1) 2147483647)))
                   (b2 (fxand (fxshr w 16) 255)) (p2 (i32-vec-ref h2 b2))
                   ((h3 !i32-vec) (i32-vec-set h2 b2 (fxand (fx+ p2 1) 16777215)))
-                  ((t3 !i32-vec) (i32-vec-set t2 p2 (fxand (fxor (fxshl (fx+ oi 2) 8) b2) 2147483647)))
+                  ((t3 !i32-vec) (i32-vec-set t2 p2 (fxand (fxor (fx+ i8 512) b2) 2147483647)))
                   (b3 (fxshr w 24)) (p3 (i32-vec-ref h3 b3))
                   ((h4 !i32-vec) (i32-vec-set h3 b3 (fxand (fx+ p3 1) 16777215))))
-             (scatter-lf-u8-loop tr (fx+ i 4) end off h4
-                                 (i32-vec-set t3 p3 (fxand (fxor (fxshl (fx+ oi 3) 8) b3) 2147483647)))))))
+             (scatter-lf-u8-loop tr (fx+ i 4) (fx+ i8 1024) end h4
+                                 (i32-vec-set t3 p3 (fxand (fxor (fx+ i8 768) b3) 2147483647)))))))
       ((fx= i end) tabs)
       (t
        (let* ((b (u8-vec-ref tr i)) (p0 (i32-vec-ref heads b)))
-         (scatter-lf-u8-loop tr (fx+ i 1) end off (i32-vec-set heads b (fxand (fx+ p0 1) 16777215))
-                             (i32-vec-set tabs p0 (fxand (fxor (fxshl (fx+ off i) 8) b) 2147483647)))))))
+         (scatter-lf-u8-loop tr (fx+ i 1) (fx+ i8 256) end (i32-vec-set heads b (fxand (fx+ p0 1) 16777215))
+                             (i32-vec-set tabs p0 (fxand (fxor i8 b) 2147483647)))))))
+
+  ;; Computes cumulative byte bucket offsets directly from 256 u32 counts embedded at tr[pos..pos+1024) stepping +4.
+  (def- prefix-from-u8 ((tr &u8-vec) (pos i64) (i i64) (sum i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i 256) out
+      (prefix-from-u8 tr (fx+ pos 4) (fx+ i 1) (fx+ sum (u8-vec-u32-at tr pos)) (i32-vec-set out i sum))))
+
+  ;; Populates forward-only LF table at tabs[off..off+n) reading 256 u32 counts from tr's embedded tail (0 extract alloc).
+  (def scatter-lf-u8-tail ((tr &u8-vec) (n i64) (off i64) (tabs !i32-vec)) -> !i32-vec
+    (scatter-lf-u8-loop tr 0 (fxshl off 8) n (prefix-from-u8 tr (fx- (u8-vec-len tr) 1088) 0 off (i32-vec-make 256 0)) tabs))
 
   ;; Populates forward-only LF table at tabs[off..off+n) for one block (4 bytes/symbol).
   (def scatter-lf-u8-at ((tr &u8-vec) (n i64) (counts i32-vec) (off i64) (tabs !i32-vec)) -> !i32-vec
-    (scatter-lf-u8-loop tr 0 n off (prefix-from counts 0 off (i32-vec-make 256 0)) tabs))
+    (scatter-lf-u8-loop tr 0 (fxshl off 8) n (prefix-from counts 0 off (i32-vec-make 256 0)) tabs))
 
   ;; 4x-unrolled bidirectional LF+FL scatter with run-of-4 fast path (single heads update on BWT runs).
   ;; 6-param register-resident bidirectional [LF | FL] scatter into tabs[off..off+2n) with 4-byte run fast path and zero i32 range checks.
@@ -618,6 +630,22 @@
           (let ((lf (scatter-wide-u8 s 0 n (prefix-from counts 0 0 (i32-vec-make 256 0)) (i32-vec-make n 0))))
             (walk-rle1-wide-u8 s lf orig n 256 olen0 (min-usable d0 cap) cap nil d0))))))
 
+  ;; Zero-copy variant of walk-rle1-into-u8-at0 reading 256 u32 counts directly from s's embedded meta tail (0 extract alloc!).
+  (def walk-rle1-into-u8-tail ((s &u8-vec) (n i64) (orig i64) (olen0 i64) (cap i64)
+                               (stream-cap i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx= n 0)
+      (let* (((d0 !u8-vec) (ensure-dst0 dst olen0 0 cap stream-cap))
+             (meta (fx- (u8-vec-len d0) 48)))
+        (u8-vec-set-u56 d0 meta (fx+ olen0 2)))
+      (let* (((d0 !u8-vec) (ensure-dst0 dst olen0 (fx+ n (fx+ (fxshr n 3) (fxshr n 4))) cap stream-cap))
+             (meta (fx- (u8-vec-len d0) 48))
+             ((d1 !u8-vec) (u8-vec-set-u56 d0 (fx+ meta 32) stream-cap)))
+        (if (fx<= n 8388608)
+          (let ((lf (scatter-lf-u8-tail s n 0 (i32-vec-make n 0))))
+            (walk-rle1-loop lf orig n 256 olen0 (min-usable-at d1 cap t) cap t d1))
+          (let ((lf (scatter-wide-u8 s 0 n (prefix-from-u8 s (fx- (u8-vec-len s) 1088) 0 0 (i32-vec-make 256 0)) (i32-vec-make n 0))))
+            (walk-rle1-wide-u8 s lf orig n 256 olen0 (min-usable-at d1 cap t) cap t d1))))))
+
   ;; Zero-copy variant of walk-rle1-into-u8 writing decoded bytes at dst[olen0..) and status at dst[len-48..].
   (def walk-rle1-into-u8-at0 ((s &u8-vec) (n i64) (orig i64) (counts i32-vec) (olen0 i64) (cap i64)
                               (stream-cap i64) (dst !u8-vec)) -> !u8-vec
@@ -638,9 +666,7 @@
   (defmacro u64->fx (x)
     `(let ((uf--v (u64->i64 ,x))) (if (fixnump uf--v) uf--v 0)))
 
-  ;; SWAR 8-byte (u64) fast linear RLE1 loop over raw[p..end) with inline fills <= 16 bytes (zero-spill, compact).
-  ;; When no 3 consecutive bytes in raw[p..p+8) match (has3 == 0) and incoming state cannot complete a 4-run at b0,
-  ;; emits all 8 bytes with one u8-vec-set-u64 and 1 branch for trailing state ns = (b7==b6 ? 512|b7 : b7)!
+  ;; SWAR 8-byte (u64) fast linear RLE1 loop over raw[p..end) with EXACT 4-byte run detection (passes 3-byte runs like "   " and ")))"!).
   (def- rle1-fast-span ((raw &u8-vec) (p i64) (end i64) (st i64) (olen i64) (blen i64)
                         (dst !u8-vec) (tail-hdr bool)) -> !u8-vec
     (cond
@@ -649,16 +675,25 @@
          (u8-vec-set-u32 (u8-vec-set-u56 (u8-vec-set-u56 dst meta p) (fx+ meta 16) olen) (fx+ meta 24) st)))
       ((fx< st 1536)
        (if (fx<= (fx+ p 8) end)
-         (let* ((w (u8-vec-u64-at raw p)) (b0 (u64->fx (u64-and w (u64 255))))
+         (let* ((w (u8-vec-u64-at raw p))
+                (b0 (u64->fx (u64-and w (u64 255))))
                 (d1 (u64-xor w (u64-shr w (u64 8))))
                 (d2 (u64-or d1 (u64-shr d1 (u64 8))))
-                (m (u64-or d2 (u64-shl (u64 65535) (u64 48))))
+                (d3 (u64-or d2 (u64-shr d1 (u64 16))))
+                (m (u64-or d3 (u64-shl (u64 16777215) (u64 40))))
                 (ones (u64-or (u64 16843009) (u64-shl (u64 16843009) (u64 32))))
-                (has3 (u64-and (u64-and (u64- m ones) (u64-not m)) (u64-shl ones (u64 7)))))
-           (if (and (u64= has3 (u64 0)) (or (not (fx= b0 (fxand st 511))) (fx< st 512)))
+                (has4 (u64-and (u64-and (u64- m ones) (u64-not m)) (u64-shl ones (u64 7)))))
+           (if (and (u64= has4 (u64 0))
+                    (or (not (fx= b0 (fxand st 511)))
+                        (and (fx< st 512) (not (u64= (u64-and d2 (u64 255)) (u64 0))))))
              (let* ((b7 (u64->fx (u64-shr w (u64 56))))
                     (b6 (u64->fx (u64-and (u64-shr w (u64 48)) (u64 255))))
-                    (ns (if (fx= b7 b6) (fxor 512 b7) b7)))
+                    (ns
+                      (cond
+                        ((not (fx= b7 b6)) b7)
+                        ((fx= b6 (u64->fx (u64-and (u64-shr w (u64 40)) (u64 255))))
+                         (fxor 1024 b7))
+                        (t (fxor 512 b7)))))
                (rle1-fast-span raw (fx+ p 8) end ns (fx+ olen 8) blen (u8-vec-set-u64 dst olen w) tail-hdr))
              (let* ((last (fxand st 511)) (n (fx+ (fxshr st 9) 1))
                     (ns (if (fx= b0 last) (fxor (fxshl n 9) b0) b0)))
