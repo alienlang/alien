@@ -584,7 +584,12 @@
               (qr1 (if (fx> (len qtgt) 0) (sh/exec-cmd (list objdump-bin "-d" (cat "--disassemble=" qtgt) obj) "") (vec 1 "" "")))
               (qb-asm (if (fx= (at qr1 0) 0) (at qr1 1) ""))
               (qb-add16 (count-sub qb-asm "add\tx16," 0 0))
-              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) (fx>= (string-find qb-asm "[x19," 0) 0)))
+              (qb-cs-base (or (fx>= (string-find qb-asm "[x19," 0) 0) (fx>= (string-find qb-asm "[x20," 0) 0)
+                              (fx>= (string-find qb-asm "[x21," 0) 0) (fx>= (string-find qb-asm "[x22," 0) 0)
+                              (fx>= (string-find qb-asm "[x23," 0) 0) (fx>= (string-find qb-asm "[x24," 0) 0)
+                              (fx>= (string-find qb-asm "[x25," 0) 0) (fx>= (string-find qb-asm "[x26," 0) 0)
+                              (fx>= (string-find qb-asm "[x27," 0) 0)))
+              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) qb-cs-base))
               (f2 (fx+ f1 (report qb-hoist-ok "AArch64 quad4-batch__pwf callee-saved base hoisting"
                                   (if qb-hoist-ok (cat "add_x16=" (str qb-add16))
                                     (cat "add_x16=" (str qb-add16) " rc0=" (str (at qr0 0)) " rc1=" (str (at qr1 0)) " err=" (st/trim (at qr0 2)) " " (st/trim (at qr1 2)))))))

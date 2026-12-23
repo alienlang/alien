@@ -251,6 +251,7 @@
           (cons t hit)
           (cons nil fallback))))))
 
+;; Scans ldd output lines for the resolved libzstd shared object path.
 (def- find-ldd-zstd ((lines (list str))) -> str
   (cond
     ((null lines) "")
@@ -308,6 +309,16 @@
          "aarch64_o2_bytes" (len (sh/read-file-or a64-o2 ""))
          "wasm32_wasi_o2_strip_bytes" (len (sh/read-file-or w32-o2 "")))))
 
+;; Returns true when every workload beats or ties both C libzstd arms (`>= 1.00x`).
+(def- all-workloads-ok? ((rows (list (map str any)))) -> bool
+  (if (null rows)
+    t
+    (let* ((r (car rows))
+           (rd (get-or r "alien_vs_dctx_ratio" 0.0))
+           (ra (get-or r "alien_vs_alloc_ratio" 0.0)))
+      (and (f64p rd) (f64p ra) (not (f64< rd 1.0)) (not (f64< ra 1.0))
+           (all-workloads-ok? (cdr rows))))))
+
 ;; Compiles workers, runs interleaved pinned rounds, and optionally writes JSON results.
 (def- run-bench ((repo str) (cpu str) (rounds i64) (iters i64) (warmup i64) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((alien (cat repo "/build/alien"))
@@ -346,7 +357,8 @@
                (print (cat "# load_after=" la))
                (if (fx> (len out-json) 0)
                  (let* ((sizes (measure-binary-sizes alien (cat repo "/lib") dir))
-                        (doc (map "schema" 1 "suite" "zstd" "status" "active-wip"
+                        (st (if (all-workloads-ok? rows) "ok" "active-wip"))
+                        (doc (map "schema" 1 "suite" "zstd" "status" st
                                   "timing_method" "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)"
                                   "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
                                   "cpu_pin" cpu "rounds" rounds "iters" iters "warmup" warmup

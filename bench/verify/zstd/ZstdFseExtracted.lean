@@ -269,13 +269,13 @@ def zstd_huff_quad4_x1_nb (__xal_var_md : AVal) (__xal_var_ma : AVal) (__xal_var
 
 /-- Alien type: (mo : Int) -> Int -/
 def zstd_huff_quad4_x2_no0_fn (__xal_var_mo : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_mo) (aRet61 (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if aTruth (aFxLt __xal_var__95__95_mg_95_157_95_mo (AVal.int 19)) then (AVal.int 0) else (aFxShr (aFxSub __xal_var__95__95_mg_95_157_95_mo (AVal.int 3)) (AVal.int 4))))))
+  (aGuard (aIn61 __xal_var_mo) (aRet61 (let __xal_var__95__95_mg_95_162_95_mo := __xal_var_mo; (if aTruth (aFxLt __xal_var__95__95_mg_95_162_95_mo (AVal.int 19)) then (AVal.int 0) else (aFxShr (aFxSub __xal_var__95__95_mg_95_162_95_mo (AVal.int 3)) (AVal.int 4))))))
 
 def zstd_huff_quad4_x2_no0_fn_int (__xal_var_mo : Int) : Int :=
-  (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if (aFxWrap __xal_var__95__95_mg_95_157_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_157_95_mo 3) 4)))
+  (let __xal_var__95__95_mg_95_162_95_mo := __xal_var_mo; (if (aFxWrap __xal_var__95__95_mg_95_162_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_162_95_mo 3) 4)))
 
 @[simp] def zstd_huff_quad4_x2_no0_fn_typed (__xal_var_mo : Int) : Int :=
-  (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if _h : (aFxWrap __xal_var__95__95_mg_95_157_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_157_95_mo 3) 4)))
+  (let __xal_var__95__95_mg_95_162_95_mo := __xal_var_mo; (if _h : (aFxWrap __xal_var__95__95_mg_95_162_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_162_95_mo 3) 4)))
 
 mutual
 /-- Alien type: (s : List UInt8) -> (p : Int) -> (n : Int) -> (sh : Int) -> (acc : Int) -> Int -/
