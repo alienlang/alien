@@ -40,11 +40,13 @@
 
   ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
   (defmacro toml-bad-raw (w)
-    `(let ((tb--w ,w))
-       (u64-or tb--w
-         (u64-or (u64+ tb--w (swar8-u64 1))
-           (u64-and (u64-not (u64+ tb--w (swar8-u64 96)))
-                    (u64+ (u64-xor tb--w (swar8-u64 10)) (swar8-u64 127)))))))
+    (let ((c01 72340172838076673) (c0a (* 10 72340172838076673))
+          (c60 (* 96 72340172838076673)) (c7f (* 127 72340172838076673)))
+      `(let ((tb--w ,w))
+         (u64-or tb--w
+           (u64-or (u64+ tb--w ,c01)
+             (u64-and (u64-not (u64+ tb--w ,c60))
+                      (u64+ (u64-xor tb--w ,c0a) ,c7f)))))))
 
   ;; Borrow-free 7-op 8-byte u64 check: high bit set in lane k iff byte k is NOT in [32..126] U {10}.
   (defmacro toml-bad-u64 (w)
@@ -185,14 +187,20 @@
         ((fx< cr-err n) (values "toml: bare carriage return is not allowed" nil))
         (t (values "" (fx< (bytes-find-byte-in s 0 n 127) 0))))))
 
-  ;; Compact 16-byte (2x u64) SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (0 spills, compact Wasm).
+  ;; 32-byte (4x u64) SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (0 spills, compact Wasm32).
   (def- scan-clean-lf-swar ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 32) n)
+       (let ((a0 (u64-or (toml-bad-raw (bytes-u64-at s i)) (toml-bad-raw (bytes-u64-at s (fx+ i 8)))))
+             (a1 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 16))) (toml-bad-raw (bytes-u64-at s (fx+ i 24))))))
+         (if (u64= (u64-and (u64-or a0 a1) 9259542123273814144) 0)
+           (scan-clean-lf-swar s (fx+ i 32) n)
+           (scan-clean-lf-tail s i (fx+ i 32) n))))
       ((fx>= i n) t)
       ((fx<= (fx+ i 16) n)
        (let ((acc (u64-or (toml-bad-raw (bytes-u64-at s i))
                           (toml-bad-raw (bytes-u64-at s (fx+ i 8))))))
-         (if (u64= (u64-and acc (swar8-u64 128)) (u64 0))
+         (if (u64= (u64-and acc 9259542123273814144) 0)
            (scan-clean-lf-swar s (fx+ i 16) n)
            (scan-clean-lf-tail s i (fx+ i 16) n))))
       (t (scan-clean-lf-tail s i n n))))
