@@ -53,11 +53,12 @@ typedef struct {
     uint8_t weights[MLM_MINI_W_BYTES];
 } mini_env;
 
-_Static_assert(offsetof(mini_env, hdr) == 0u && sizeof(((mini_env *)0)->hdr) == 88u &&
-               sizeof(((mini_env *)0)->meta) == 512u && sizeof(((mini_env *)0)->tensors) == 528u &&
-               sizeof(((mini_env *)0)->plan) == 608u && sizeof(((mini_env *)0)->memplan) == 272u &&
-               sizeof(((mini_env *)0)->r2) == 1048576u && sizeof(((mini_env *)0)->weights) == 1048576u &&
-               sizeof(uintptr_t) == 8u && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+_Static_assert(offsetof(mini_env, hdr) == 0u && offsetof(mini_env, m) == 88u &&
+               sizeof(((mini_env *)0)->hdr) == 88u && sizeof(((mini_env *)0)->meta) == 512u &&
+               sizeof(((mini_env *)0)->tensors) == 528u && sizeof(((mini_env *)0)->plan) == 608u &&
+               sizeof(((mini_env *)0)->memplan) == 272u && sizeof(((mini_env *)0)->r2) == 1048576u &&
+               sizeof(((mini_env *)0)->weights) == 1048576u && sizeof(uintptr_t) == 8u &&
+               __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
                "mini_env hdr, slab extent, and little-endian LP64 layout pin");
 
 #ifdef AMPK_HAVE_INTERPOSE
@@ -65,21 +66,15 @@ extern void ampk_interpose_arm(int on);
 extern uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread);
 #endif
 
-void *ampk_wb_mini_new(void);
-void ampk_wb_mini_free(void *vp);
+uint64_t ampk_wb_mini_size(void);
 void ampk_wb_mini_init(void *vp);
-void *ampk_wb_mini_model(void *vp);
 int32_t ampk_wb_mini_set_role(void *vp, uint32_t role, uint8_t *ptr, uint64_t sz);
 uint32_t ampk_wb_model_meta32(const ampk_model *m, uint32_t key);
 uint8_t *ampk_wb_model_role(const ampk_model *m, uint32_t role);
 uint64_t ampk_wb_model_role_size(const ampk_model *m, uint32_t role);
-int ampk_wb_interpose_enabled(void);
-void ampk_wb_interpose_arm(int on);
-uint64_t ampk_wb_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread);
+uint64_t ampk_wb_interpose_ctrl(int32_t op, uint64_t *oa, uint64_t *om, uint64_t *ot);
 
-void *ampk_wb_mini_new(void) { return calloc(1u, sizeof(mini_env)); }
-void ampk_wb_mini_free(void *vp) { free(vp); }
-void *ampk_wb_mini_model(void *vp) { return vp ? (void *)&((mini_env *)vp)->m : NULL; }
+uint64_t ampk_wb_mini_size(void) { return (uint64_t)sizeof(mini_env); }
 
 void ampk_wb_mini_init(void *vp) {
     mini_env *e = (mini_env *)vp;
@@ -125,29 +120,16 @@ uint64_t ampk_wb_model_role_size(const ampk_model *m, uint32_t role) {
     return (m && role <= AMPK_ROLE_MAX) ? m->role_size[role] : 0u;
 }
 
-int ampk_wb_interpose_enabled(void) {
+uint64_t ampk_wb_interpose_ctrl(int32_t op, uint64_t *oa, uint64_t *om, uint64_t *ot) {
 #ifdef AMPK_HAVE_INTERPOSE
-    return 1;
+    if (op == 0) return 1u;
+    if (op == 1 || op == 2) { ampk_interpose_arm(op == 1 ? 1 : 0); return 0u; }
+    return ampk_interpose_total(oa, om, ot);
 #else
-    return 0;
-#endif
-}
-
-void ampk_wb_interpose_arm(int on) {
-#ifdef AMPK_HAVE_INTERPOSE
-    ampk_interpose_arm(on);
-#else
-    (void)on;
-#endif
-}
-
-uint64_t ampk_wb_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread) {
-#ifdef AMPK_HAVE_INTERPOSE
-    return ampk_interpose_total(out_alloc, out_map, out_thread);
-#else
-    if (out_alloc) *out_alloc = 0u;
-    if (out_map) *out_map = 0u;
-    if (out_thread) *out_thread = 0u;
+    (void)op;
+    if (oa) *oa = 0u;
+    if (om) *om = 0u;
+    if (ot) *ot = 0u;
     return 0u;
 #endif
 }

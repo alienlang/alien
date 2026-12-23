@@ -93,12 +93,6 @@ static_assert(sizeof(FtzF32) == 4u && alignof(FtzF32) == 4u && std::is_standard_
 static inline FtzF32 operator+(FtzF32 a, FtzF32 b) { return FtzF32::from_bits(fl_binop(a.bits, b.bits, 0)); }
 static inline FtzF32 operator-(FtzF32 a, FtzF32 b) { return FtzF32::from_bits(fl_binop(a.bits, b.bits, 1)); }
 static inline FtzF32 operator*(FtzF32 a, FtzF32 b) { return FtzF32::from_bits(fl_binop(a.bits, b.bits, 2)); }
-static inline FtzF32 operator+(FtzF32 a, float b) { return a + FtzF32(b); }
-static inline FtzF32 operator+(float a, FtzF32 b) { return FtzF32(a) + b; }
-static inline FtzF32 operator-(FtzF32 a, float b) { return a - FtzF32(b); }
-static inline FtzF32 operator-(float a, FtzF32 b) { return FtzF32(a) - b; }
-static inline FtzF32 operator*(FtzF32 a, float b) { return a * FtzF32(b); }
-static inline FtzF32 operator*(float a, FtzF32 b) { return FtzF32(a) * b; }
 static inline void note_cmp(uint32_t ua, uint32_t ub) {
     if (tl_cfg.check_trace_normal && (is_subnorm_u(ua) || is_subnorm_u(ub))) tl_subnormal_events++;
 }
@@ -108,12 +102,6 @@ static inline bool operator<=(FtzF32 a, FtzF32 b) { note_cmp(a.bits, b.bits); re
 static inline bool operator>=(FtzF32 a, FtzF32 b) { note_cmp(a.bits, b.bits); return u2f(apply_cmp_daz(a.bits, tl_cfg)) >= u2f(apply_cmp_daz(b.bits, tl_cfg)); }
 static inline bool operator==(FtzF32 a, FtzF32 b) { note_cmp(a.bits, b.bits); return u2f(apply_cmp_daz(a.bits, tl_cfg)) == u2f(apply_cmp_daz(b.bits, tl_cfg)); }
 static inline bool operator!=(FtzF32 a, FtzF32 b) { note_cmp(a.bits, b.bits); return u2f(apply_cmp_daz(a.bits, tl_cfg)) != u2f(apply_cmp_daz(b.bits, tl_cfg)); }
-static inline bool operator<(FtzF32 a, float b) { return a < FtzF32(b); }
-static inline bool operator>(FtzF32 a, float b) { return a > FtzF32(b); }
-static inline bool operator<=(FtzF32 a, float b) { return a <= FtzF32(b); }
-static inline bool operator>=(FtzF32 a, float b) { return a >= FtzF32(b); }
-static inline bool operator==(FtzF32 a, float b) { return a == FtzF32(b); }
-static inline bool operator!=(FtzF32 a, float b) { return a != FtzF32(b); }
 static FtzCfg decode_cfg(uint32_t packed) {
     return {(packed & 1u) != 0u, (packed & 2u) != 0u, (packed & 4u) != 0u, (packed & 8u) != 0u,
             (uint8_t)((packed >> 4) & 3u), (packed & 64u) != 0u, (uint8_t)((packed >> 7) & 3u), (uint8_t)((packed >> 9) & 3u)};

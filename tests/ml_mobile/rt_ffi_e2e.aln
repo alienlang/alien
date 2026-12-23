@@ -15,6 +15,8 @@
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.rt :as rt)
 
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-img-hex "ampk_ffi_image_embed_hex" ((h i32) (hex c-ptr) (w i32) (ht i32)) -> i32)
 (extern-c c-img-raw "ampk_ffi_image_embed_raw" ((h i32) (rgb c-ptr) (n i64) (w i32) (ht i32)) -> i32)
 (extern-c c-emb-bits "ampk_ffi_embed_bits" ((h i32) (idx i32)) -> i64)
@@ -459,13 +461,13 @@
   (if (null hex)
     (c-img-hex h (ffi-null-ptr) w ht)
     (let* ((n (len hex))
-           (buf (ffi-alloc-buf (fx+ n 1))))
+           (buf (c-calloc 1 (fx+ n 1))))
       (if (ffi-ptr-null? buf)
         -3
         (let* ((_wb (ffi-write-bytes buf n hex))
                (_wn (ffi-write-u8 buf n 0))
                (rc (c-img-hex h buf w ht))
-               (_f (ffi-free-buf buf (fx+ n 1))))
+               (_f (c-free buf)))
           rc)))))
 
 ;; Write a list of unsigned byte values into foreign buffer `buf` starting at offset `i`.
@@ -516,8 +518,7 @@
         (check-bad-raw-cases h buf want (cdr cases) (fx+ idx 1))
         (progn (print-err (cat "[FAIL] vision-ffi raw ARG case " (str idx) ": rc=" (str rc) " or previous embedding changed")) nil)))))
 
-;; --vision-ffi mode: verify raw/hex 0x00 parity across all embedding words, rejected hex + raw ARG cases
-;; preserving the previous embedding intact, and non-vision UNSUPPORTED-first rejection before argument checks.
+;; --vision-ffi mode: verify raw/hex 0x00 parity, rejected ARG cases preserving state, and UNSUPPORTED-first order.
 (def- run-vision-ffi ((pkg str) (other str)) -> i64 (!io !ffi)
   (let* ((hv (rt/rt-open pkg 0 0 1 536870912 t))
          (ho (rt/rt-open other 0 0 1 536870912 t)))
@@ -527,7 +528,7 @@
         (if (fx> ho 0) (rt/rt-close ho) 0)
         (print-err (cat "[FAIL] vision-ffi: open rc=" (str hv) "/" (str ho)))
         1)
-      (let ((buf (ffi-alloc-buf 12)))
+      (let ((buf (c-calloc 1 12)))
         (if (ffi-ptr-null? buf)
           (progn (rt/rt-close hv) (rt/rt-close ho) (print-err "[FAIL] vision-ffi: alloc failed") 1)
           (let* ((_wb (write-u8-list buf (list 0 17 34 0 0 85 170 0 204 0 238 0) 0))
@@ -555,7 +556,7 @@
                  (ur2 (c-img-raw ho (ffi-null-ptr) 0 0 0))
                  (ub (c-emb-bits ho 0))
                  (kind-ok (and (fx= u1 -4) (fx= u2 -4) (fx= u3 -4) (fx= ur1 -4) (fx= ur2 -4) (fx= ub -1)))
-                 (_fb (ffi-free-buf buf 12))
+                 (_fb (c-free buf))
                  (cv (rt/rt-close hv))
                  (co (rt/rt-close ho)))
             (cond
