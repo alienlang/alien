@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """PyTorch 2.8 A100 GPU Leaf-Wise GBDT baseline & JSON merger for ml.cuda_gbdt_hist_leafwise."""
-import argparse, datetime, json, time
+import argparse
+import json
+import sys
+from pathlib import Path
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import gpu_hw_info, software_info, time_eager_and_cudagraph, utc_now_iso, write_compact_json
 
 def bench_train_pt(nr, nf, nb, ml):
     # GPU Leaf-Wise GBDT tree training using standard PyTorch tensor ops (index_add_ histograms + subtraction)
@@ -77,27 +83,7 @@ def bench_train_pt(nr, nf, nb, ml):
         return preds + lvals[lid]
 
     warm, iters = (2, 5) if nr <= 1000000 else (1, 3)
-    for _ in range(warm):
-        step()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        step()
-    torch.cuda.synchronize()
-    e_ms = (time.perf_counter() - t0) * 1e3 / iters
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        _out = step()
-    for _ in range(warm):
-        g.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        g.replay()
-    torch.cuda.synchronize()
-    cg_ms = (time.perf_counter() - t0) * 1e3 / iters
-    return e_ms, cg_ms
+    return time_eager_and_cudagraph(step, warmup=warm, iters=iters, unit_us=False)
 
 def bench_infer_pt(nr, nf, ntrees, ml):
     nn = ml - 1
@@ -123,27 +109,7 @@ def bench_infer_pt(nr, nf, ntrees, ml):
         return acc
 
     warm, iters = (3, 15) if nr <= 100000 else (2, 6)
-    for _ in range(warm):
-        step()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        step()
-    torch.cuda.synchronize()
-    e_us = (time.perf_counter() - t0) * 1e6 / iters
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        _out = step()
-    for _ in range(warm):
-        g.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        g.replay()
-    torch.cuda.synchronize()
-    cg_us = (time.perf_counter() - t0) * 1e6 / iters
-    return e_us, cg_us
+    return time_eager_and_cudagraph(step, warmup=warm, iters=iters)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -170,20 +136,19 @@ def main():
             print(f"PT_LW {r['cell']} alien={r['alien_us']:.1f}us eager={e_us:.1f}us ({row['speedup_vs_pt_eager']}x) cg={cg_us:.1f}us ({row['speedup_vs_pt_cudagraph']}x)")
         rows.append(row)
 
-    props = torch.cuda.get_device_properties(0)
     out = {
         "schema_version": 1,
         "suite": "a100_gbdt_hist_leafwise_vs_pytorch",
         "provenance": {
-            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "date_utc": utc_now_iso(),
             "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_gbdt_hist_leafwise.aln --out-elf /tmp/bench_lw && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_lw --call main -- --out /tmp/aln_lw_gbdt.json",
             "reproduce_merge": "python3 bench/ml/recsys/bench_a100_gbdt_hist_leafwise_pt.py --alien /tmp/aln_lw_gbdt.json --out bench/ml/results/results_a100_gbdt_hist_leafwise.json"
         },
-        "hardware": {"gpu": props.name, "vram_gib": int(props.total_memory // (1024 ** 3))},
-        "software": {"pytorch_version": torch.__version__, "cuda_version": torch.version.cuda},
+        "hardware": gpu_hw_info(),
+        "software": software_info(),
         "rows": rows
     }
-    json.dump(out, open(args.out, "w"), indent=2)
+    write_compact_json(args.out, out)
 
 if __name__ == "__main__":
     main()

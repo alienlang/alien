@@ -6,19 +6,6 @@
   (import boot_x64_asm :as a)
   (export emit-ud-core-obj)
 
-  ;; Build .rodata string table and return #(bytes offset-map).
-  (def- build-rodata-loop ((strs (list str)) (off i64) (acc (list str))
-                          (m (map str i64))) -> (vec any)
-    (if (null strs) (vec (bytes-concat (reverse acc)) m)
-      (let ((s (car strs)))
-        (build-rodata-loop (cdr strs) (fx+ off (fx+ (len s) 1))
-          (cons (cat s (bytes-byte 0)) acc) (put m s off)))))
-
-  ;; Build name -> symtab-index map starting at idx.
-  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
-    (if (null names) m
-      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
-
   ;; Emit lea rodata+off(%rip), reg (sym 1 = .rodata).
   (def- lea-ro ((rex i64) (modrm i64) (rm (map str i64)) (s str)) -> any
     (a/x-lea-rip-sym-off rex modrm 1 (get rm s)))
@@ -527,31 +514,6 @@
           (a/bs (list 133 192 15 149 192 15 182 192 65 92 93 91 195))
           (a/lbl "uc_0") (a/bs (list 49 192 65 92 93 91 195))))
 
-  ;; Append undefined external symbol tuples onto acc.
-  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
-
-  ;; Find the smallest exported offset strictly greater than off, capped at tx-len.
-  (def- next-sym-off ((off i64) (all-names (list str)) (lm (map str i64)) (best i64)) -> i64
-    (if (null all-names) best
-      (let ((o (get lm (car all-names))))
-        (next-sym-off off (cdr all-names) lm (if (and (> o off) (< o best)) o best)))))
-
-  ;; Append exported global function symbol tuples with non-overlapping st_size.
-  (def- push-exp-loop ((names (list str)) (all-names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (let* ((nm (car names)) (off (get lm nm))
-             (nxt (next-sym-off off all-names lm tx-len)))
-        (push-exp-loop (cdr names) all-names lm tx-len
-          (cons (vec nm 1 2 1 off (fx- nxt off)) acc)))))
-
-  ;; Append exported global function symbol tuples onto acc.
-  (def- push-exp-syms ((names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (push-exp-loop names names lm tx-len acc))
-
   ;; Verify ud_ctx (1280 B) and ud_core.o hot/cold BSS geometry before emitting ud_core.o.
   (def- ud-layout-ok-p () -> bool
     (let* ((act 160) (args 224) (req 512) (rep 832) (phase 1152) (op 1160) (v 1168)
@@ -569,8 +531,8 @@
     (if (not (ud-layout-ok-p))
       nil
       (let* ((ext (ud-ext-names))
-             (sm (build-sym-map ext 4 (map)))
-             (ro-pr (build-rodata-loop
+             (sm (a/build-sym-map ext 4 (map)))
+             (ro-pr (a/build-rodata
                       (list "kv-svc" "mover-worker" "rogue-fault"
                             "debug boundary outside user dispatch"
                             "syscall entry flags"
@@ -578,8 +540,7 @@
                             "elf fault: invalid syscall return state\n"
                             "move ownership" "ud buf index"
                             "CPU lacks extended features" "CPU lacks NX or SYSCALL"
-                            "protect_kernel")
-                      0 nil (map)))
+                            "protect_kernel")))
              (ro (str (at ro-pr 0)))
              (rm (at ro-pr 1))
              (insns (append (ud-hw-insns rm sm)
@@ -597,5 +558,5 @@
                          "ud_run" "os_kv_start" "os_kv_call" "os_user_command"))
              (s0 (list (vec "" 0 3 4 0 0) (vec "" 0 3 3 0 0)
                        (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
-             (syms (reverse (push-exp-syms exps (at lnk 2) (len tx) (push-ext-syms ext s0)))))
+             (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
         (a/write-elf-obj out-path tx ro 16472 4096 ".bss.cold" 314624 4096 rt syms 4)))))

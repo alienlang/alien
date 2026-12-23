@@ -7,6 +7,7 @@
           lbl rel32 sym-rel x-jmp x-je x-jne x-jl x-jge x-jle x-jg x-jae x-jb x-ja
           x-call-sym x-jmp-sym x-lea-rip-sym x-lea-rip-sym-off
           x-mov-imm32 x-mov-imm64 x-cmp-r64-i8 x-cmp-r64-i32
+          build-rodata build-sym-map push-ext-syms push-exp-syms
           asm-link write-elf-obj)
 
   ;; Encode a 16-bit little-endian integer as 2 bytes.
@@ -79,6 +80,102 @@
   ;; Build NUL-prefixed ELF string table from names.
   (def- build-strtab ((names (list str))) -> (pair str (map str i64))
     (build-strtab-loop names 1 (list (bytes-byte 0)) (map)))
+
+  ;; Build .rodata NUL-terminated string pool and return #(bytes offset-map).
+  (def- build-rodata-loop ((strs (list str)) (off i64) (acc (list str))
+                           (m (map str i64))) -> (vec any)
+    (if (null strs) (vec (bytes-concat (reverse acc)) m)
+      (let ((s (car strs)))
+        (build-rodata-loop (cdr strs) (fx+ off (fx+ (len s) 1))
+          (cons (cat s (bytes-byte 0)) acc) (put m s off)))))
+
+  ;; Build .rodata pool from a list of strings.
+  (def build-rodata ((strs (list str))) -> (vec any)
+    (build-rodata-loop strs 0 nil (map)))
+
+  ;; Build a name -> symtab-index map starting at idx.
+  (def build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
+    (if (null names) m
+      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
+
+  ;; Append undefined external symbol tuples onto acc.
+  (def push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
+
+  ;; Merge two sorted i64 lists in ascending order.
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Split an i64 list into two halves for O(N log N) merge sort.
+  (def- split-i64 ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs) (cons a b)
+      (split-i64 (cdr xs) b (cons (car xs) a))))
+
+  ;; Sort an i64 list in ascending order in O(N log N).
+  (def- sort-i64 ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((p (split-i64 xs nil nil)))
+        (merge-i64 (sort-i64 (car p)) (sort-i64 (cdr p)) nil))))
+
+  ;; Collect reversed offsets for names and check whether offsets are non-decreasing in one O(N) pass.
+  (def- collect-offs-rev ((names (list str)) (lm (map str i64)) (prev i64) (has-prev bool)
+                          (sorted bool) (rev-offs (list i64))) -> (pair bool (list i64))
+    (if (null names) (cons sorted rev-offs)
+      (let ((o (get lm (car names))))
+        (collect-offs-rev (cdr names) lm o t (and sorted (or (not has-prev) (fx>= o prev)))
+                          (cons o rev-offs)))))
+
+  ;; Compute forward next-distinct-offset list from descending offsets in O(N).
+  (def- next-offs-from-desc ((desc (list i64)) (tx-len i64) (prev-o i64) (cur-best i64)
+                             (acc (list i64))) -> (list i64)
+    (if (null desc) acc
+      (let ((o (car desc)))
+        (if (fx>= o tx-len)
+          (next-offs-from-desc (cdr desc) tx-len prev-o cur-best (cons tx-len acc))
+          (let ((nxt (if (and (fx< o prev-o) (fx< prev-o tx-len)) prev-o cur-best)))
+            (next-offs-from-desc (cdr desc) tx-len o nxt (cons nxt acc)))))))
+
+  ;; Build an offset -> next-distinct-offset map from descending sorted offsets in O(N).
+  (def- next-off-map-from-desc ((desc (list i64)) (tx-len i64) (prev-o i64) (cur-best i64)
+                                (m (map i64 i64))) -> (map i64 i64)
+    (if (null desc) m
+      (let ((o (car desc)))
+        (if (fx>= o tx-len)
+          (next-off-map-from-desc (cdr desc) tx-len prev-o cur-best (put m o tx-len))
+          (let ((nxt (if (and (fx< o prev-o) (fx< prev-o tx-len)) prev-o cur-best)))
+            (next-off-map-from-desc (cdr desc) tx-len o nxt (put m o nxt)))))))
+
+  ;; Append exported global function symbols using a precomputed forward next-offset list in O(N).
+  (def- push-exp-paired ((names (list str)) (nxts (list i64)) (lm (map str i64))
+                         (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (let* ((nm (car names)) (off (get lm nm)))
+        (push-exp-paired (cdr names) (cdr nxts) lm
+          (cons (vec nm 1 2 1 off (fx- (car nxts) off)) acc)))))
+
+  ;; Append exported global function symbols using a precomputed offset -> next-offset map in O(N).
+  (def- push-exp-mapped ((names (list str)) (lm (map str i64)) (nm-map (map i64 i64))
+                         (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (let* ((nm (car names)) (off (get lm nm)))
+        (push-exp-mapped (cdr names) lm nm-map
+          (cons (vec nm 1 2 1 off (fx- (get nm-map off) off)) acc)))))
+
+  ;; Append exported global function symbol tuples onto acc in O(N) for sorted offsets (O(N log N) fallback).
+  (def push-exp-syms ((names (list str)) (lm (map str i64)) (tx-len i64)
+                      (acc (list (vec any)))) -> (list (vec any))
+    (let* ((info (collect-offs-rev names lm 0 nil t nil))
+           (sorted (car info))
+           (rev-offs (cdr info)))
+      (if sorted
+        (push-exp-paired names (next-offs-from-desc rev-offs tx-len tx-len tx-len nil) lm acc)
+        (let ((nm-map (next-off-map-from-desc (reverse (sort-i64 rev-offs)) tx-len tx-len tx-len (map))))
+          (push-exp-mapped names lm nm-map acc)))))
 
   ;; Collect non-empty symbol names in order.
   (def- sym-names-loop ((syms (list (vec any))) (acc (list str))) -> (list str)

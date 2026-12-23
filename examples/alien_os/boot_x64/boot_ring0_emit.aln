@@ -6,19 +6,6 @@
   (import boot_x64_asm :as a)
   (export emit-guest-core-obj)
 
-  ;; Build .rodata string table and return #(bytes offset-map) for guest_core.o.
-  (def- build-rodata-loop ((strs (list str)) (off i64) (acc (list str))
-                          (m (map str i64))) -> (vec any)
-    (if (null strs) (vec (bytes-concat (reverse acc)) m)
-      (let ((s (car strs)))
-        (build-rodata-loop (cdr strs) (fx+ off (fx+ (len s) 1))
-          (cons (cat s (bytes-byte 0)) acc) (put m s off)))))
-
-  ;; Build a name -> symtab-index map starting at idx.
-  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
-    (if (null names) m
-      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
-
   ;; Emit lea rodata+off(%rip), %rdi (sym 1 = .rodata).
   (def- lea-ro-rdi ((rm (map str i64)) (s str)) -> any
     (a/x-lea-rip-sym-off 72 61 1 (get rm s)))
@@ -496,31 +483,6 @@
           (a/rel32 (list 232) "os_print")
           (a/x-jmp "km_repl")))
 
-  ;; Append undefined external symbol tuples onto acc.
-  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
-
-  ;; Find the smallest exported offset strictly greater than off, capped at tx-len.
-  (def- next-sym-off ((off i64) (all-names (list str)) (lm (map str i64)) (best i64)) -> i64
-    (if (null all-names) best
-      (let ((o (get lm (car all-names))))
-        (next-sym-off off (cdr all-names) lm (if (and (> o off) (< o best)) o best)))))
-
-  ;; Append exported global function symbol tuples with non-overlapping st_size.
-  (def- push-exp-loop ((names (list str)) (all-names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (let* ((nm (car names)) (off (get lm nm))
-             (nxt (next-sym-off off all-names lm tx-len)))
-        (push-exp-loop (cdr names) all-names lm tx-len
-          (cons (vec nm 1 2 1 off (fx- nxt off)) acc)))))
-
-  ;; Append exported global function symbol tuples onto acc.
-  (def- push-exp-syms ((names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (push-exp-loop names names lm tx-len acc))
-
   ;; Build external + exported symbol table for guest_core.o.
   (def- guest-core-syms ((ext (list str)) (lm (map str i64)) (tx-len i64)) -> (list (vec any))
     (let* ((exps (list "memset" "memcpy" "os_strlen" "os_write" "os_print" "os_panic"
@@ -528,19 +490,18 @@
                        "os_fs_ensure" "os_debug_gate_ok" "kernel_fault" "kernel_main"))
            (s0 (list (vec "" 0 3 4 0 0) (vec "" 0 3 3 0 0)
                      (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
-           (s1 (push-ext-syms ext s0))
-           (s2 (push-exp-syms exps lm tx-len s1)))
+           (s1 (a/push-ext-syms ext s0))
+           (s2 (a/push-exp-syms exps lm tx-len s1)))
       (reverse s2)))
 
   ;; Emit guest_core.o: full Ring-0 guest kernel runtime + hot/cold BSS buffers.
   (def emit-guest-core-obj ((out-path str)) -> bool !fs
     (let* ((ext (guest-ext-names))
-           (sm (build-sym-map ext 4 (map)))
-           (ro-pr (build-rodata-loop
+           (sm (a/build-sym-map ext 4 (map)))
+           (ro-pr (a/build-rodata
                     (list "kernel panic: " "\n" "invalid TSS stack" "trap entry flags"
                           "IPC ring" "guest frame index" "probe length" "map probe"
-                          "bootstrap entry flags" "init traps" "boot IPC" "os> ")
-                    0 nil (map)))
+                          "bootstrap entry flags" "init traps" "boot IPC" "os> ")))
            (ro (str (at ro-pr 0)))
            (rm (at ro-pr 1))
            (insns (append (guest-prim-insns rm sm)

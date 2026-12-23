@@ -841,7 +841,8 @@
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
         (equal-any-p p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                              "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln" "tools/os_lean_extract.aln"
-                             "tools/os_unified_extract.aln" "tools/os_whole_audit.aln" "tests/browser/check_browser_extraction.aln"
+                             "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln" "tools/os_whole_audit.aln"
+                             "tests/browser/check_browser_extraction.aln"
                              "tests/alien_s_os_selftest.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln")))))
 ;; True when any path in paths edits the Lean extractor source (exact parity with extractor-source-path-p).
 (def- any-lean-extractor-src-p ((paths (list str))) -> bool (cond ((null paths) nil)
@@ -2136,6 +2137,7 @@
                  (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
                  (any-lean-extract-trigger-p (list "lib/wasm_checked.aln")) (any-lean-extract-trigger-p (list "lib/result.aln"))
                  (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln")) (any-lean-extract-trigger-p (list "tools/lean/xa_lean_prelude.aln"))
+                 (any-lean-extract-trigger-p (list "tools/scripts/os_lean_extract_core.aln"))
                  (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
