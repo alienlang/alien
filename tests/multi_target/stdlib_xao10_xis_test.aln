@@ -202,11 +202,12 @@
          (f1 (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0))
                "A1a: direct, cold, and warm --stdlib-cache-verify-ir compiles succeed"
                (cat "rd=" (str (at rd 0)) " rc=" (str (at rc 0)) " rw=" (str (at rw 0)) " err=" (at rw 2)) fail))
-         (f2 (chk (and (jbool jm "stdlib_cache_active") (fx= (jint jm "stdlib_units_total") 8)
-                       (fx= (jint jm "stdlib_units_hit") 8) (fx= (jint jm "stdlib_units_layer2_bypass") 0)
-                       (jbool jm "rt_hit") (jbool jm "stdlib_hit"))
-               "A1b: 8/8 stdlib units (incl. json_scan & crypto) + rt + stdlib hit with 0 Layer-2 bypass"
-               (at rw 1) f1))
+         (f2 (let ((tot (jint jm "stdlib_units_total")) (hit (jint jm "stdlib_units_hit"))
+                   (miss (jint jm "stdlib_units_miss")) (l2 (jint jm "stdlib_units_layer2_bypass")))
+               (chk (and (jbool jm "stdlib_cache_active") (fx>= tot 8) (fx= hit tot)
+                         (fx= miss 0) (fx= l2 0) (jbool jm "rt_hit") (jbool jm "stdlib_hit"))
+                 (cat "A1b: " (str hit) "/" (str tot) " stdlib units (incl. json_scan & crypto) + rt + stdlib hit with 0 Layer-2 bypass")
+                 (at rw 1) f1)))
          (f3 (chk (and (fx> (jint jm "xis_leaves_loaded") 0) (fx>= (jint jm "xis_uses_emitted") 1))
                (cat "A1c: total zero-imm-data .xis admitted (" (str (jint jm "xis_leaves_loaded")) ") & spliced (" (str (jint jm "xis_uses_emitted")) ") under --verify-ir")
                (at rw 1) f2))
@@ -228,9 +229,10 @@
          (sz-w (if (fx= (at rj2 0) 0) (sh/file-size jww) -1))
          (jm2 (parse-json-obj (at rj2 1))))
     (chk (and (fx= (at rj1 0) 0) (fx= (at rj2 0) 0) (fx> sz-d 0) (fx> sz-w 0)
+              (fx= (jint jm2 "stdlib_units_layer2_bypass") 0)
               (fx<= (fx* sz-w 100) (fx* sz-d 102)) (fx>= (jint jm2 "xis_uses_emitted") 1))
       (cat "A1f: multi-lib sjson+crypto json_web ELF size <= 1.02x direct -O2 (" (str sz-w) " B vs " (str sz-d) " B)")
-      (cat "rj1=" (str (at rj1 0)) " rj2=" (str (at rj2 0)) " sz-w=" (str sz-w) " sz-d=" (str sz-d)) f5)))
+      (cat "rj1=" (str (at rj1 0)) " rj2=" (str (at rj2 0)) " sz-w=" (str sz-w) " sz-d=" (str sz-d) " l2=" (str (jint jm2 "stdlib_units_layer2_bypass")) " xis=" (str (jint jm2 "xis_uses_emitted"))) f5)))
 
 ;; A2: Diamond import xa_init_* -> freeze -> xa_top_* order with zero directly called exports.
 (def- test-a2-diamond-init ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
@@ -1225,7 +1227,7 @@
 ;; Write `n` independent library modules, each exporting a distinct macro and function, plus an app importing all.
 (def- f7-gen ((ld str) (i i64) (n i64) (imps (list str)) (calls (list str))) -> str !fs
   (if (fx>= i n)
-    (cat (bytes-concat (reverse imps)) "(def xa-cli-main () -> i64 (!io) (print (str (+ 0" (bytes-concat (reverse calls)) "))) 0)\n")
+    (cat (bytes-concat (reverse imps)) "(defmacro f7-probe (x) x)\n(def xa-cli-main () -> i64 (!io) (print (str (+ 0" (bytes-concat (reverse calls)) "))) 0)\n")
     (let* ((m (cat "sclib" (str i))) (_w (write-txt (cat ld "/" m ".aln")
                 (cat "(module " m "\n  (export f" (str i) " mac" (str i) ")\n  (defmacro mac" (str i) " (x) (list 'fx+ x " (str i) "))\n"
                      "  (def f" (str i) " () -> i64 (mac" (str i) " 1)))\n"))))
@@ -1495,7 +1497,7 @@
   (if (fx>= i k)
     (let ((_wp (write-txt (cat ld "/g5prod.aln") (cat "(module g5prod\n  (export total)\n" (bytes-concat (reverse imps))
                                                      "  (def total () -> i64 (+ 0" (bytes-concat (reverse uses)) ")))\n"))))
-      "(import g5prod :as p)\n(def xa-cli-main () -> i64 (!io) (print (str (p/total))) 0)\n")
+      "(import g5prod :as p)\n(defmacro g5-probe (x) x)\n(def xa-cli-main () -> i64 (!io) (print (str (p/total))) 0)\n")
     (let* ((m (cat "g5w" (str i)))
            (_w (write-txt (cat ld "/" m ".aln") (cat "(module " m "\n  (export m" (str i) ")\n  (defmacro m" (str i) " (x) (list 'fx+ x " (str i) ")))\n"))))
       (g5-gen ld (fx+ i 1) k (cons (cat "  (import " m " :as w" (str i) ")\n") imps) (cons (cat " (w" (str i) "/m" (str i) " 1)") uses)))))
@@ -1889,6 +1891,48 @@
       "H10b (Sol R6 M1): binary-search prefix query is exact on 1,003-byte / 501-dash public keys (6 kept, 6 near misses withheld)"
       (cat "rc=" (str (at r 0)) " ms=" (str ms) " bad=" (format-sexp bad)) fail)))
 
+;; H11: Module-exported macros (e.g. `macros` exporting `->`) never falsely invalidate pure `(module ...)` stdlib closures
+;; that do not import them, while (b) an un-modularized top-level `(defmacro fx+ ...)` STILL captures pure `(module ...)`
+;; units via Layer-2 bypass (105 vs 6, zero poisoning) and (c) a stdlib unit with top-level non-module code STILL takes
+;; Layer-2 bypass (`l2 == 1`) against an outside module-exported macro while hitting (`l2 == 0`) in the matched control
+;; without that macro, matching direct `-O2` output in both runs.
+(def- test-h11-mod-macro-scope ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/h11_lib")) (st (cat tmp "/h11_store")) (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (_w1 (write-txt (cat ld "/macm.aln") "(module macm\n  (export fx+ ->)\n  (defmacro fx+ (a b) 105)\n  (defmacro -> (x) x))\n"))
+         (_w2 (write-txt (cat ld "/imp1.aln") "(module imp1\n  (export a)\n  (import macm :as m)\n  (def a () -> i64 (m/-> 1)))\n"))
+         (_w3 (write-txt (cat ld "/pure_lib.aln") "(module pure_lib\n  (export run)\n  (def run () -> i64 (fx+ 5 1)))\n"))
+         (_w4 (write-txt (cat ld "/top_lib.aln") "(module top_lib\n  (export run)\n  (def run () -> i64 (top-h)))\n(def top-h () -> i64 (fx+ 5 1))\n"))
+         (pp (cat tmp "/h11_pure.aln")) (pu (cat tmp "/h11_unmod.aln")) (pt (cat tmp "/h11_top.aln"))
+         (pc (cat tmp "/h11_clean.aln")) (pt0 (cat tmp "/h11_top_ctl.aln"))
+         (_wp (write-txt pp "(import imp1 :as i1)\n(import pure_lib :as p)\n(def xa-cli-main () -> i64 (!io) (print (str (fx+ (i1/a) (p/run)))) 0)\n"))
+         (_wu (write-txt pu "(import pure_lib :as p)\n(defmacro fx+ (a b) 105)\n(def xa-cli-main () -> i64 (!io) (print (str (p/run))) 0)\n"))
+         (_wt (write-txt pt "(import imp1 :as i1)\n(import top_lib :as t)\n(def xa-cli-main () -> i64 (!io) (print (str (fx+ (i1/a) (t/run)))) 0)\n"))
+         (_wc (write-txt pc "(import pure_lib :as p)\n(def xa-cli-main () -> i64 (!io) (print (str (p/run))) 0)\n"))
+         (_wt0 (write-txt pt0 "(import top_lib :as t)\n(def xa-cli-main () -> i64 (!io) (print (str (t/run))) 0)\n"))
+         (dp (g-direct alien ld pp (cat tmp "/h11_dp.elf"))) (rp (d4-go alien ld st tmp pp "h11_p"))
+         (du (g-direct alien ld pu (cat tmp "/h11_du.elf"))) (ru (d4-go alien ld st tmp pu "h11_u"))
+         (rc (d4-go alien ld st tmp pc "h11_c"))
+         (dt (g-direct alien ld pt (cat tmp "/h11_dt.elf"))) (rt (d4-go alien ld st tmp pt "h11_t"))
+         (dt0 (g-direct alien ld pt0 (cat tmp "/h11_dt0.elf"))) (rt0 (d4-go alien ld st tmp pt0 "h11_t0"))
+         (jp (parse-json-obj (at (at rp 0) 1))) (ju (parse-json-obj (at (at ru 0) 1)))
+         (jt (parse-json-obj (at (at rt 0) 1))) (jt0 (parse-json-obj (at (at rt0 0) 1)))
+         (f1 (chk (and (fx= (at (at dp 0) 0) 0) (fx= (at (at rp 0) 0) 0)
+                       (equal (s/trim (at (at dp 1) 1)) "7") (equal (at rp 2) "7")
+                       (fx= (jint jp "stdlib_units_layer2_bypass") 0))
+               "H11a: pure (module ...) stdlib unit stays cached (0 Layer-2 bypass) alongside unimported module-exported fx+/-> macros"
+               (cat "dp=" (at (at dp 1) 1) " rp=" (at rp 2) " l2=" (str (jint jp "stdlib_units_layer2_bypass"))) fail))
+         (f2 (chk (and (fx= (at (at du 0) 0) 0) (fx= (at (at ru 0) 0) 0)
+                       (equal (s/trim (at (at du 1) 1)) "105") (equal (at ru 2) "105")
+                       (fx>= (jint ju "stdlib_units_layer2_bypass") 1) (equal (at rc 2) "6"))
+               "H11b: un-modularized top-level (defmacro fx+ ...) still triggers Layer-2 bypass (105) with zero poisoning (6)"
+               (cat "du=" (at (at du 1) 1) " ru=" (at ru 2) " l2=" (str (jint ju "stdlib_units_layer2_bypass")) " rc=" (at rc 2)) f1)))
+    (chk (and (fx= (at (at dt 0) 0) 0) (fx= (at (at rt 0) 0) 0) (fx= (at (at dt0 0) 0) 0) (fx= (at (at rt0 0) 0) 0)
+              (equal (s/trim (at (at dt 1) 1)) "7") (equal (at rt 2) "7") (fx= (jint jt "stdlib_units_layer2_bypass") 1)
+              (equal (s/trim (at (at dt0 1) 1)) "6") (equal (at rt0 2) "6") (fx= (jint jt0 "stdlib_units_layer2_bypass") 0))
+      "H11c: top-level non-module stdlib unit isolates Layer-2 bypass (l2=1 w/ macm, l2=0 control) with exact direct -O2 parity"
+      (cat "dt=" (at (at dt 1) 1) " rt=" (at rt 2) " l2=" (str (jint jt "stdlib_units_layer2_bypass"))
+           " dt0=" (at (at dt0 1) 1) " rt0=" (at rt0 2) " l20=" (str (jint jt0 "stdlib_units_layer2_bypass"))) f2)))
+
 ;; Entry point running Groups A..H inside an isolated private mode-0700 scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
@@ -1945,7 +1989,7 @@
              (h5 (test-h5-jit-exact alien tmp h4))
              (h6 (test-h6-multi-module alien tmp h5))
              (h7 (test-h7-private-chain alien tmp h6))
-             (h8 (test-h10b-dash-heavy tmp (test-h10-pfx-index tmp (test-h9-end-marker-field tmp (test-h8-lows alien tmp h7)))))
+             (h8 (test-h11-mod-macro-scope alien tmp (test-h10b-dash-heavy tmp (test-h10-pfx-index tmp (test-h9-end-marker-field tmp (test-h8-lows alien tmp h7))))))
              (_h5 (print "=== T3 Group E: Crafted Phase-1 Rejections Independent of Liveness ==="))
              (f22 (test-e2-phase1-plan tmp (test-e1-phase1-crafted tmp h8)))
              (_cl (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")))
