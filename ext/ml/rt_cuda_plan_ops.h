@@ -80,8 +80,8 @@ static bool rt_cuda_ensure_plan_ops_mod(RtState *st, char *errcode, char *errbuf
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     RT_CUDA_PLAN_RECSYS_CORE_PTX
-    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_HSTU_FAST_PTX_SRC
-    RT_CUDA_TOPK_FAST_PTX_SRC; /* CR7-W2 */
+    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_TBE_SR_PTX_SRC
+    RT_CUDA_HSTU_FAST_PTX_SRC RT_CUDA_TOPK_FAST_PTX_SRC; /* CR7-W2 */
 #endif
 
 __attribute__((unused))
@@ -779,7 +779,8 @@ static bool rt_cuda_op_tbe_quant_pack(RtState *st, const RtSlot *w, int64_t rows
 static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, const RtSlot *dout,
                                        const RtSlot *ro, const RtSlot *idx, const RtSlot *bo, const RtSlot *psw,
                                        int64_t B, int64_t T, int64_t D, double lr, double eps, double wd,
-                                       int mode, int sr_mode, RtCudaScratch *ps, uint64_t *cnt_h, bool *mutated,
+                                       int mode, int sr_mode, uint64_t sr_seed, uint64_t sr_step,
+                                       RtCudaScratch *ps, uint64_t *cnt_h, bool *mutated,
                                        char *errcode, char *errbuf, size_t errsz) {
     float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd, inv_d = D > 0 ? (1.0f / (float)D) : 0.0f;
     RtPoSlotMeta ms[7] = { rt_po_meta(w), rt_po_meta(acc), rt_po_meta(dout),
@@ -792,7 +793,7 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
                                     (const uint8_t *)args, (int64_t)sizeof(args),
                                     (uint8_t *)po, (int64_t)sizeof(po));
     if (rc < 0 && !(rc <= -10 && rc >= -12)) {
-        if (rc == -2) return CP_ERR("ERR_UNSUPPORTED", "CUDA TBE_BWD_ADAGRAD supports round-to-nearest (sr_mode 0) only");
+        if (rc == -2) return CP_ERR("ERR_INVALID_ARG", "CUDA TBE_BWD_ADAGRAD sr_mode must be 0 or 1");
         if (rc == -3) return CP_ERR("ERR_INVALID_ARG", "invalid narrowed TBE_BWD_ADAGRAD args");
         if (rc == -4) return CP_ERR("ERR_INVALID_ARG", "TBE_BWD_ADAGRAD in_place handles must not alias");
         if (rc >= -8 && rc <= -5) return rt_pr_tbe_csr_err("TBE_BWD_ADAGRAD", rc + 4, CP_E);
@@ -800,14 +801,28 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         if (rc == -13) return CP_ERR("ERR_INVALID_ARG", "TBE_BWD_ADAGRAD psw must not alias updated state");
         return CP_ERR("ERR_INVALID_ARG", "invalid CUDA TBE_BWD_ADAGRAD args");
     }
+    bool use_sr = (sr_mode == 1 && w->dtype != DT_F32);
+    if (use_sr && st->cu.is_capturing)
+        return CP_ERR("ERR_CAPTURE", "CUDA TBE_BWD_ADAGRAD_SR is not supported during CUDA Graph capture");
+    uint32_t sr_k0 = 0, sr_k1 = 0;
+    if (use_sr) rt_tbe_sr_step_key(sr_seed, sr_step, &sr_k0, &sr_k1);
     int64_t R = (int64_t)po[4];
-    RtTbeFastBwdArgs fa = { w, acc, dout, ro, idx, bo, psw, B, T, D, R, lrf, epsf, wdf, inv_d, mode };
+    RtTbeFastBwdArgs fa = { w, acc, dout, ro, idx, bo, psw, B, T, D, R, lrf, epsf, wdf, inv_d,
+                            mode, sr_mode, sr_k0, sr_k1 };
     int fr = rt_tbe_fast_bwd(st, &fa, ps, cnt_h, mutated, CP_E);
     if (fr != 0) return fr > 0;
     if (rc == -10) return CP_ERR("ERR_INVALID_ARG", "CUDA TBE_BWD_ADAGRAD grid too large");
     if (rc == -11) return CP_ERR("ERR_RANGE", "TBE hash capacity overflow");
     if (rc == -12) return CP_ERR("ERR_RANGE", "TBE scratch size overflow");
     if (!rt_cuda_ensure_plan_recsys_mod(st, CP_E)) return false;
+    CUfunction ufn = st->cu.fn_pr_tbe_adagrad;
+    if (use_sr) {
+        RtTbeFastFns fns;
+        ufn = (rt_tbe_fast_lookup(st, &fns) && fns.pr_sr) ? fns.pr_sr : NULL;
+        if (!ufn && st->cu.cuModuleGetFunction)
+            (void)st->cu.cuModuleGetFunction(&ufn, st->cu.plan_recsys_mod, "alien_pr_tbe_adagrad_sr");
+        if (!ufn) return CP_ERR("ERR_CUDA", "TBE_BWD SR kernel unavailable");
+    }
     int64_t rows_cap = (int64_t)po[5], cap = (int64_t)po[6], tb = (int64_t)po[13];
     size_t a_vals = (size_t)po[7], a_rows = (size_t)po[8], a_grads = (size_t)po[9];
     size_t a_cnt = (size_t)po[10], total = (size_t)po[11], gbytes = (size_t)po[12];
@@ -862,7 +877,8 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         void *p_asg[7] = { &p_keys, &p_vals, &p_rows, &p_cnt, &cap, &rows_cap, &p_claim };
         void *p_acc[18] = { &pro, &pidx, &pbo, &ppsw, &pdout, &p_keys, &p_vals, &p_grads,
                             &B, &T, &D, &L, &R, &mask, &mi, &i64, &ro64, &bo64 };
-        void *p_upd[13] = { &pw, &pacc, &p_rows, &p_grads, &p_cnt, &D, &rows_cap, &R, &lrf, &epsf, &wdf, &inv_d, &wdt };
+        void *p_upd[15] = { &pw, &pacc, &p_rows, &p_grads, &p_cnt, &D, &rows_cap, &R, &lrf, &epsf, &wdf, &inv_d,
+                            &wdt, &sr_k0, &sr_k1 };
         ok = rt_pr_memset32(st, p_keys, 0xFFFFFFFFu, (size_t)cap * 2u, CP_E) &&
              rt_pr_launch(st, st->cu.fn_pr_tbe_insert, rt_cuda_grid_1d((uint64_t)tb, 128u), 1u, 1u, 128u, 1u, 0u,
                           p_ins, "TBE_BWD insert", CP_E) &&
@@ -870,7 +886,7 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
                           p_asg, "TBE_BWD assign", CP_E) &&
              rt_pr_launch(st, st->cu.fn_pr_tbe_accum, (unsigned int)po[2], (unsigned int)po[3], 1u,
                           (unsigned int)po[0], (unsigned int)po[1], 0u, p_acc, "TBE_BWD accum", CP_E) &&
-             rt_pr_launch(st, st->cu.fn_pr_tbe_adagrad, (unsigned int)((rows_cap + 3) / 4), 1u, 1u, 128u, 1u, 0u,
+             rt_pr_launch(st, ufn, (unsigned int)((rows_cap + 3) / 4), 1u, 1u, 128u, 1u, 0u,
                           p_upd, "TBE_BWD adagrad", CP_E);
         if (ok && mutated) *mutated = true;
         if (!ok && ps) ps->dirty = true;
@@ -890,15 +906,17 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
 static bool rt_cuda_tbe_bwd_direct(RtState *st, RtSlot *w, RtSlot *acc, const RtSlot *dout,
                                    const RtSlot *ro, const RtSlot *idx, const RtSlot *bo, const RtSlot *psw,
                                    int64_t B, int64_t T, int64_t D, double lr, double eps, double wd,
-                                   int mode, bool in_place, int sr_mode,
+                                   int mode, bool in_place, int sr_mode, uint64_t sr_seed, uint64_t sr_step,
                                    uint64_t *out_w_h, uint64_t *out_acc_h,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!w || !acc || !dout || !w->is_cuda || !acc->is_cuda || acc->dtype != DT_F32 ||
         (w->dtype != DT_F32 && w->dtype != DT_BF16 && w->dtype != DT_F16))
         return CP_ERR("ERR_INVALID_ARG", "invalid CUDA TBE_BWD_ADAGRAD args");
+    if (sr_mode == 1 && w->dtype != DT_F32 && st->cu.is_capturing)
+        return CP_ERR("ERR_CAPTURE", "CUDA TBE_BWD_ADAGRAD_SR is not supported during CUDA Graph capture");
     if (in_place)
         return rt_cuda_op_tbe_bwd_adagrad(st, w, acc, dout, ro, idx, bo, psw, B, T, D, lr, eps, wd,
-                                          mode, sr_mode, NULL, NULL, NULL, CP_E);
+                                          mode, sr_mode, sr_seed, sr_step, NULL, NULL, NULL, CP_E);
     uint64_t wh = 0, ah = 0;
     int ws = rt_alloc_slot_ex(st, w->dtype, w->numel, false, &wh, errbuf, errsz);
     int as = ws >= 0 ? rt_alloc_slot_ex(st, DT_F32, acc->numel, false, &ah, errbuf, errsz) : -1;
@@ -909,13 +927,10 @@ static bool rt_cuda_tbe_bwd_direct(RtState *st, RtSlot *w, RtSlot *acc, const Rt
     RtSlot *cw = &st->slots[ws], *ca = &st->slots[as];
     bool ok = rt_cuda_plan_copy_d2d(st, cw->dev_ptr, w->dev_ptr, w->nbytes) == CUDA_SUCCESS &&
               rt_cuda_plan_copy_d2d(st, ca->dev_ptr, acc->dev_ptr, acc->nbytes) == CUDA_SUCCESS;
+    if (!ok) CP_ERR("ERR_CUDA", "TBE_BWD_ADAGRAD state copy failed");
+    else ok = rt_cuda_op_tbe_bwd_adagrad(st, cw, ca, dout, ro, idx, bo, psw, B, T, D, lr, eps, wd,
+                                         mode, sr_mode, sr_seed, sr_step, NULL, NULL, NULL, CP_E);
     if (!ok) {
-        if (!st->cu.is_capturing) (void)rt_cuda_sync(st);
-        rt_free_slot_idx(st, ws); rt_free_slot_idx(st, as);
-        return CP_ERR("ERR_CUDA", "TBE_BWD_ADAGRAD state copy failed");
-    }
-    if (!rt_cuda_op_tbe_bwd_adagrad(st, cw, ca, dout, ro, idx, bo, psw, B, T, D, lr, eps, wd,
-                                    mode, sr_mode, NULL, NULL, NULL, CP_E)) {
         if (!st->cu.is_capturing) (void)rt_cuda_sync(st);
         rt_free_slot_idx(st, ws); rt_free_slot_idx(st, as);
         return false;

@@ -18,6 +18,7 @@
           flat-stmts unroll-stmts
           tbe-load-idx tbe-2d-grid-stmts tbe-bounds-stmts
           tbe-wload-stmts tbe-wstore-stmts tbe-splitmix64-stmts
+          k-pr-tbe-adagrad-core
           interact-vec-ptr-stmts triangular-pair-bsearch)
 
 
@@ -572,7 +573,7 @@
                                           (cg/c-set "probes" 'i64 (i64-add probes (i64-lit 1))))))))))))
                         nil)))))))))))
 
-  ;; Emits the 16-lane + sequential-tail sum of (g + wd*w)^2 into ss for alien_pr_tbe_adagrad.
+  ;; Emits the 16-lane + sequential-tail sum of (g + wd*w)^2 into ss for alien_pr_tbe_adagrad[_sr].
   (def- adagrad-sum-sq-stmts () -> (list any)
     (let ((pD (v-i64 "D")) (lane (v-u32 "lane")) (lane64 (v-i64 "lane64"))
           (n16 (v-i64 "n16")) (has16 (v-bool "has16")) (has-wd (v-bool "has_wd"))
@@ -625,8 +626,8 @@
                   nil)
                 (cg/c-set "ss" 'f32 (f32-add (v-f32 "ss") (f32-mul gv gv))))))))))
 
-  ;; Emits accumulator update, zero-grad scan, and parameter update for alien_pr_tbe_adagrad.
-  (def- adagrad-update-stmts () -> (list any)
+  ;; Emits accumulator update, zero-grad scan, and parameter update for alien_pr_tbe_adagrad[_sr].
+  (def- adagrad-update-stmts ((sr-decls (list any)) (wstore-stmts (list any))) -> (list any)
     (let ((pD (v-i64 "D")) (lane64 (v-i64 "lane64")) (grow (v-u64 "grad_row"))
           (wrow (v-i64 "w_row")) (ss (v-f32 "ss")) (new-acc (v-f32 "new_acc"))
           (denom (v-f32 "denom")) (step (v-f32 "step")) (lr (v-f32 "lr"))
@@ -655,43 +656,49 @@
             (cg/c-set "do_upd" 'bool (cg/c-vote 'bool 'any (v-bool "any_nz") full)))
           nil)
         (cg/c-if (v-bool "do_upd")
-          (list
-            (cg/c-let "denom" 'f32 (f32-add (cg/c-math 'sqrt-rn new-acc) (v-f32 "eps")))
-            (cg/c-let "step" 'f32 (f32-div lr denom))
-            (cg/c-let "slow" 'bool
-                      (p-or (p-not (cg/c-cmp 'lt 'f32 (f32-abs step) (f32-bits 2139095040)))
-                              (p-and (cg/c-cmp 'eq 'f32 step z0) (cg/c-cmp 'ne 'f32 lr z0))))
-            (cg/c-for "col" 'i64 lane64 pD (i64-lit 32)
-              (flat-stmts
-                (list
+          (append
+            (list
+              (cg/c-let "denom" 'f32 (f32-add (cg/c-math 'sqrt-rn new-acc) (v-f32 "eps")))
+              (cg/c-let "step" 'f32 (f32-div lr denom))
+              (cg/c-let "slow" 'bool
+                        (p-or (p-not (cg/c-cmp 'lt 'f32 (f32-abs step) (f32-bits 2139095040)))
+                                (p-and (cg/c-cmp 'eq 'f32 step z0) (cg/c-cmp 'ne 'f32 lr z0)))))
+            sr-decls
+            (list
+              (cg/c-for "col" 'i64 lane64 pD (i64-lit 32)
+                (flat-stmts
                   (list
-                    (cg/c-set "gv" 'f32 (cg/c-ld 'f32 'global (ptr-off-i64 grow (v-i64 "col") 2)))
-                    (cg/c-let "woff" 'i64 (i64-add wrow (v-i64 "col"))))
-                  (tbe-wload-stmts "wv" (v-i32 "wdt") (v-u64 "w") (v-i64 "woff"))
-                  (list
-                    (cg/c-let "eff" 'f32 gv)
-                    (cg/c-if (v-bool "has_wd")
-                      (list (cg/c-set "eff" 'f32 (f32-add gv (f32-mul (v-f32 "wd") wv))))
-                      nil)
-                    (cg/c-let "delta" 'f32 (f32-lit 0.0))
-                    (cg/c-if (v-bool "slow")
-                      (list (cg/c-set "delta" 'f32 (f32-mul lr (f32-div eff denom))))
-                      (list (cg/c-set "delta" 'f32 (f32-mul eff step))))
-                    (cg/c-set "wv" 'f32 (f32-sub wv (v-f32 "delta"))))
-                  (tbe-wstore-stmts (v-i32 "wdt") (v-u64 "w") (v-i64 "woff") wv)))))
+                    (list
+                      (cg/c-set "gv" 'f32 (cg/c-ld 'f32 'global (ptr-off-i64 grow (v-i64 "col") 2)))
+                      (cg/c-let "woff" 'i64 (i64-add wrow (v-i64 "col"))))
+                    (tbe-wload-stmts "wv" (v-i32 "wdt") (v-u64 "w") (v-i64 "woff"))
+                    (list
+                      (cg/c-let "eff" 'f32 gv)
+                      (cg/c-if (v-bool "has_wd")
+                        (list (cg/c-set "eff" 'f32 (f32-add gv (f32-mul (v-f32 "wd") wv))))
+                        nil)
+                      (cg/c-let "delta" 'f32 (f32-lit 0.0))
+                      (cg/c-if (v-bool "slow")
+                        (list (cg/c-set "delta" 'f32 (f32-mul lr (f32-div eff denom))))
+                        (list (cg/c-set "delta" 'f32 (f32-mul eff step))))
+                      (cg/c-set "wv" 'f32 (f32-sub wv (v-f32 "delta"))))
+                    wstore-stmts)))))
           nil))))
 
-  ;; Builds kernel 5: alien_pr_tbe_adagrad (warp-per-row RowWiseAdagrad update + grad zeroing).
-  (def k-pr-tbe-adagrad () -> cg/CabiKernel
+  ;; Shared builder for alien_pr_tbe_adagrad (RNE) and alien_pr_tbe_adagrad_sr (Philox-4x32-10 SR).
+  (def k-pr-tbe-adagrad-core ((name str) (extra-params (list any))
+                              (sr-decls (list any)) (wstore-stmts (list any))) -> cg/CabiKernel
     (let ((slot (v-i64 "slot")) (row (v-i64 "row")) (pD (v-i64 "D"))
           (lane (v-u32 "lane")) (lane64 (v-i64 "lane64")))
       (cg/make-cabikernel
-        "alien_pr_tbe_adagrad"
-        (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "rows")
-              (cg/cparam-ptr "grads") (cg/cparam-ptr "cnt")
-              (cg/cparam-scalar "D" 'i64) (cg/cparam-scalar "rows_cap" 'i64) (cg/cparam-scalar "R" 'i64)
-              (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32)
-              (cg/cparam-scalar "inv_d" 'f32) (cg/cparam-scalar "wdt" 'i32))
+        name
+        (append
+          (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "rows")
+                (cg/cparam-ptr "grads") (cg/cparam-ptr "cnt")
+                (cg/cparam-scalar "D" 'i64) (cg/cparam-scalar "rows_cap" 'i64) (cg/cparam-scalar "R" 'i64)
+                (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32)
+                (cg/cparam-scalar "inv_d" 'f32) (cg/cparam-scalar "wdt" 'i32))
+          extra-params)
         nil nil nil
         (list
           (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
@@ -712,10 +719,16 @@
               (list
                 (list (cg/c-let "w_row" 'i64 (i64-mul row pD)))
                 (adagrad-sum-sq-stmts)
-                (adagrad-update-stmts)))
+                (adagrad-update-stmts sr-decls wstore-stmts)))
             nil)
           (cg/c-for "col" 'i64 lane64 pD (i64-lit 32)
             (list (cg/c-st 'global 'f32 (ptr-off-i64 (v-u64 "grad_row") (v-i64 "col") 2) (f32-lit 0.0))))))))
+
+  ;; Builds kernel 5: alien_pr_tbe_adagrad (warp-per-row RowWiseAdagrad update + grad zeroing).
+  (def k-pr-tbe-adagrad () -> cg/CabiKernel
+    (k-pr-tbe-adagrad-core
+      "alien_pr_tbe_adagrad" nil nil
+      (tbe-wstore-stmts (v-i32 "wdt") (v-u64 "w") (v-i64 "woff") (v-f32 "wv"))))
 
   ;; Emits INT8/INT4 affine or FP8 E4M3 dequantization of u32 code into existing f32 var val.
   (def- quant-dequant-stmts () -> (list any)

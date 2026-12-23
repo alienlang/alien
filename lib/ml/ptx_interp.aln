@@ -428,11 +428,11 @@
     (or (eq ty 'u8) (eq ty 'b8) (eq ty 'u16) (eq ty 'f32) (eq ty 'f64) (eq ty 's32) (eq ty 'u32)
         (eq ty 'b32) (eq ty 's64) (eq ty 'u64) (eq ty 'b64)))
 
-  ;; Reads w contiguous elements of 4-byte type ty from global memory with strict (4*w)-byte alignment.
+  ;; Reads w contiguous elements of type ty from global memory with strict (w*eb)-byte alignment.
   (def- gmem-load-vec ((gmem any) (addr any) (ty sym) (w i64)) -> (pair sym any)
     (let ((eb (ty-byte-width ty)))
       (cond
-        ((not (and (mem-ty-p ty) (fx= eb 4))) (cons 'err (cat "PTX global vec load: unsupported type " (str ty))))
+        ((not (mem-ty-p ty)) (cons 'err (cat "PTX global vec load: unsupported type " (str ty))))
         ((not (pairp addr)) (cons 'err "PTX global vec load: address must be 64-bit"))
         (t
          (let* ((bid (num/u64-hi addr)) (off (num/u64-lo addr)) (tot (fx* eb w)))
@@ -448,11 +448,11 @@
     (if (fx>= k w) (reverse acc)
       (gmem-read-vec-loop bytes off eb ty w (fx+ k 1) (cons (mem-read-ty bytes (fx+ off (fx* k eb)) ty) acc))))
 
-  ;; Stores w contiguous elements of 4-byte type ty into global memory with strict (4*w)-byte alignment.
+  ;; Stores w contiguous elements of type ty into global memory with strict (w*eb)-byte alignment.
   (def- gmem-store-vec ((gmem any) (addr any) (ty sym) (w i64) (vals (list any))) -> (pair sym any)
     (let ((eb (ty-byte-width ty)))
       (cond
-        ((not (and (mem-ty-p ty) (fx= eb 4))) (cons 'err (cat "PTX global vec store: unsupported type " (str ty))))
+        ((not (mem-ty-p ty)) (cons 'err (cat "PTX global vec store: unsupported type " (str ty))))
         ((not (pairp addr)) (cons 'err "PTX global vec store: address must be 64-bit"))
         (t
          (let* ((bid (num/u64-hi addr)) (off (num/u64-lo addr)) (tot (fx* eb w)))
@@ -823,6 +823,11 @@
                                 (cons 'ok (if (fx>= sh 32) (if (fx< v 0) -1 0) (num/i32-sar v sh)))))
         (t (exec-u32-op op ctx tid regs args)))))
 
+  ;; Computes 32-bit unsigned population count (number of 1 bits in lower 32 bits of v).
+  (def- popc-u32 ((v i64) (acc i64)) -> i64
+    (let ((x (fxand v 4294967295)))
+      (if (fx= x 0) acc (popc-u32 (fxand x (fx- x 1)) (fx+ acc 1)))))
+
   ;; Executes unsigned 32-bit integer and b32/pred bitwise instructions (zero closure allocation on fallback path).
   (def- exec-u32-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
     (let ((a (cadr args)) (b (if (pairp (cddr args)) (nth 2 args) nil)))
@@ -854,6 +859,7 @@
         ((equal op "or.b32") (cons 'ok (num/u32-or (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
         ((equal op "xor.b32") (cons 'ok (num/u32-xor (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
         ((equal op "not.b32") (cons 'ok (num/u32-not (op-to-b32 ctx tid regs a))))
+        ((equal op "popc.b32") (cons 'ok (popc-u32 (op-to-b32 ctx tid regs a) 0)))
         ((equal op "and.pred") (cons 'ok (and (eval-op ctx tid regs a 'pred) (eval-op ctx tid regs b 'pred))))
         ((equal op "or.pred") (cons 'ok (or (eval-op ctx tid regs a 'pred) (eval-op ctx tid regs b 'pred))))
         ((equal op "xor.pred") (let ((pa (eval-op ctx tid regs a 'pred)) (pb (eval-op ctx tid regs b 'pred)))
@@ -960,6 +966,38 @@
     `(let* ((dst (car ,args)) (res ,eval-result))
        (if (eq (car res) 'err) res (advance-reg () ,pc ,regs dst (cdr res) ,smem ,gmem))))
 
+  ;; Parses optional vector width (.v2. / .v4.) and scalar element type from ld/st op starting at ty-at.
+  (def- parse-vec-mem-ty ((op str) (ty-at i64)) -> (pair i64 sym)
+    (let ((rest (sub op ty-at (len op))))
+      (cond
+        ((str-starts-with rest "v2.") (cons 2 (parse-ty-suffix (sub rest 3 (len rest)))))
+        ((str-starts-with rest "v4.") (cons 4 (parse-ty-suffix (sub rest 3 (len rest)))))
+        (t (cons 1 (parse-ty-suffix rest))))))
+
+  ;; Checks full vector-width alignment for a shared memory byte offset (vw = vn * elem_bytes).
+  (def- vec-soff-ok-p ((off i64) (vw i64)) -> bool
+    (and (fx>= off 0) (fx= (fxand off (fx- vw 1)) 0)))
+
+  ;; Executes a vector shared load into reg-vec dsts starting at byte offset off.
+  (def- exec-vec-sload ((smem any) (off i64) (ty sym) (stride i64) (dsts (list any))
+                        (i i64) (regs any)) -> (pair sym any)
+    (if (null dsts)
+      (cons 'ok regs)
+      (let ((r (smem-load smem (fx+ off (fx* i stride)) ty)))
+        (if (eq (car r) 'err) r
+          (exec-vec-sload smem off ty stride (cdr dsts) (fx+ i 1)
+                          (pvec-set regs (cadr (car dsts)) (cdr r)))))))
+
+  ;; Executes a vector shared store from reg-vec srcs starting at byte offset off.
+  (def- exec-vec-sstore ((ctx any) (tid i64) (regs any) (smem any) (off i64) (ty sym)
+                         (stride i64) (srcs (list any)) (i i64)) -> (pair sym any)
+    (if (null srcs)
+      (cons 'ok smem)
+      (let* ((v (eval-op ctx tid regs (car srcs) ty))
+             (r (smem-store smem (fx+ off (fx* i stride)) ty v)))
+        (if (eq (car r) 'err) r
+          (exec-vec-sstore ctx tid regs (cdr r) off ty stride (cdr srcs) (fx+ i 1))))))
+
   ;; Executes a single active non-sync instruction for one lane.
   (def- exec-inst ((ctx any) (tid i64) (lane any) (inst any) (smem any) (gmem any)) -> (pair sym any)
     (let* ((op (pp/ptxinst-op inst))
@@ -982,8 +1020,23 @@
          (advance-reg ((dst (car args)) (val (fxand (eval-op ctx tid regs (cadr args) 'b16) 65535)))
            pc regs dst val smem gmem))
         ((equal op "mov.b32")
-         (advance-reg ((dst (car args)) (bits (op-to-b32 ctx tid regs (cadr args))))
-           pc regs dst (b32-to-reg bits (nth 2 dst)) smem gmem))
+         (let ((dst (car args)) (src (cadr args)))
+           (cond
+             ((tag-op-p dst 'reg-vec)
+              (let* ((bits (op-to-b32 ctx tid regs src))
+                     (lo-op (car (cadr dst))) (hi-op (cadr (cadr dst)))
+                     (r1 (pvec-set regs (cadr lo-op) (fxand bits 65535)))
+                     (r2 (pvec-set r1 (cadr hi-op) (fxand (fxshr bits 16) 65535))))
+                (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil r2) smem gmem))))
+             ((tag-op-p src 'reg-vec)
+              (let* ((lo-op (car (cadr src))) (hi-op (cadr (cadr src)))
+                     (lo16 (fxand (eval-op ctx tid regs lo-op 'b16) 65535))
+                     (hi16 (fxand (eval-op ctx tid regs hi-op 'b16) 65535))
+                     (bits (fxor lo16 (fxshl hi16 16))))
+                (advance-reg () pc regs dst (b32-to-reg bits (nth 2 dst)) smem gmem)))
+             (t
+              (advance-reg ((bits (op-to-b32 ctx tid regs src)))
+                pc regs dst (b32-to-reg bits (nth 2 dst)) smem gmem)))))
         ((equal op "mov.b64")
          (let ((dst (car args)) (src (cadr args)))
            (cond
@@ -1005,38 +1058,47 @@
            (if (eq ty 'invalid) (cons 'err (cat "PTX unsupported mov type: " op))
              (advance-reg ((dst (car args)) (val (eval-op ctx tid regs (cadr args) ty)))
                pc regs dst val smem gmem))))
-        ((or (str-starts-with op "ld.global.v2.") (str-starts-with op "ld.global.v4."))
-         (let* ((w (if (str-starts-with op "ld.global.v4.") 4 2)) (dst (car args))
-                (ty (parse-ty-suffix (sub op 13 (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
-                (res (gmem-load-vec gmem addr ty w)))
-           (if (eq (car res) 'err) res
-             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil (set-reg-vec-vals regs (cadr dst) (cdr res))) smem gmem)))))
         ((str-starts-with op "ld.global.")
          (let* ((dst (car args)) (ty-at (if (str-starts-with op "ld.global.nc.") 13 10))
-                (ty (parse-ty-suffix (sub op ty-at (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
-                (res (gmem-load gmem addr ty)))
-           (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
-        ((or (str-starts-with op "st.global.v2.") (str-starts-with op "st.global.v4."))
-         (let* ((w (if (str-starts-with op "st.global.v4.") 4 2))
-                (ty (parse-ty-suffix (sub op 13 (len op)))) (addr (gmem-addr-from-op regs (car args)))
-                (vals (eval-reg-vec-vals ctx tid regs (cadr (cadr args)) ty nil))
-                (res (gmem-store-vec gmem addr ty w vals)))
-           (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
+                (vt (parse-vec-mem-ty op ty-at)) (vn (car vt)) (ty (cdr vt))
+                (addr (gmem-addr-from-op regs (cadr args))))
+           (if (fx> vn 1)
+             (let ((res (gmem-load-vec gmem addr ty vn)))
+               (if (eq (car res) 'err) res
+                 (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil (set-reg-vec-vals regs (cadr dst) (cdr res))) smem gmem))))
+             (let ((res (gmem-load gmem addr ty)))
+               (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))))
         ((str-starts-with op "st.global.")
-         (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
-                (addr (gmem-addr-from-op regs (car args))) (val (eval-op ctx tid regs (cadr args) ty))
-                (res (gmem-store gmem addr ty val)))
-           (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
+         (let* ((vt (parse-vec-mem-ty op 10)) (vn (car vt)) (ty (cdr vt))
+                (addr (gmem-addr-from-op regs (car args))))
+           (if (fx> vn 1)
+             (let* ((vals (eval-reg-vec-vals ctx tid regs (cadr (cadr args)) ty nil))
+                    (res (gmem-store-vec gmem addr ty vn vals)))
+               (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res)))))
+             (let ((res (gmem-store gmem addr ty (eval-op ctx tid regs (cadr args) ty))))
+               (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))))
         ((str-starts-with op "ld.shared.")
-         (let* ((dst (car args))
-                (ty (parse-ty-suffix (sub op 10 (len op)))) (off (smem-addr-from-op regs (cadr args)))
-                (res (smem-load smem off ty)))
-           (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
+         (let* ((dst (car args)) (vt (parse-vec-mem-ty op 10)) (vn (car vt)) (ty (cdr vt))
+                (off (smem-addr-from-op regs (cadr args))))
+           (if (fx> vn 1)
+             (let ((w (ty-byte-width ty)))
+               (if (not (vec-soff-ok-p off (fx* vn w)))
+                 (cons 'err "PTX shared vector load: misaligned or invalid offset")
+                 (let ((res (exec-vec-sload smem off ty w (cadr dst) 0 regs)))
+                   (if (eq (car res) 'err) res (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil (cdr res)) smem gmem))))))
+             (let ((res (smem-load smem off ty)))
+               (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))))
         ((str-starts-with op "st.shared.")
-         (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
-                (off (smem-addr-from-op regs (car args))) (val (eval-op ctx tid regs (cadr args) ty))
-                (res (smem-store smem off ty val)))
-           (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem)))))
+         (let* ((vt (parse-vec-mem-ty op 10)) (vn (car vt)) (ty (cdr vt))
+                (off (smem-addr-from-op regs (car args))))
+           (if (fx> vn 1)
+             (let ((w (ty-byte-width ty)))
+               (if (not (vec-soff-ok-p off (fx* vn w)))
+                 (cons 'err "PTX shared vector store: misaligned or invalid offset")
+                 (let ((res (exec-vec-sstore ctx tid regs smem off ty w (cadr (cadr args)) 0)))
+                   (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem))))))
+             (let ((res (smem-store smem off ty (eval-op ctx tid regs (cadr args) ty))))
+               (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem)))))))
         ((equal op "cp.async.ca.shared.global")
          (if (not (fx= (length args) 3)) (cons 'err "PTX malformed cp.async.ca.shared.global operands")
            (let* ((dst-mem (car args))
@@ -1108,13 +1170,39 @@
              (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil (lane-regs l))))
         (release-bar-lanes (pvec-set lanes i l1) (fx+ i 1) bdim))))
 
-  ;; Returns t if all lanes in [wstart..wend-1] are waiting at shfl with same pc.
-  (def- warp-ready-shfl-p ((lanes any) (i i64) (wend i64) (target-pc i64)) -> bool
-    (if (fx>= i wend) t
-      (let* ((l (pvec-ref lanes i)))
-        (if (and (lane-wait-shfl-p l) (fx= (lane-pc l) target-pc))
-          (warp-ready-shfl-p lanes (fx+ i 1) wend target-pc)
-          nil))))
+  ;; Evaluates the raw 32-bit warp membermask operand for a warp-sync instruction.
+  (def- warp-sync-mask ((ctx any) (lanes any) (inst any) (tid i64)) -> i64
+    (let* ((op (pp/ptxinst-op inst))
+           (args (pp/ptxinst-args inst))
+           (regs (lane-regs (pvec-ref lanes tid)))
+           (raw (cond
+                  ((equal op "bar.warp.sync") (eval-op ctx tid regs (car args) 'u32))
+                  ((str-starts-with op "vote.sync.") (eval-op ctx tid regs (nth 2 args) 'u32))
+                  ((and (str-starts-with op "shfl.sync.") (fx= (length args) 5))
+                   (eval-op ctx tid regs (nth 4 args) 'u32))
+                  (t 4294967295))))
+      (fxand raw 4294967295)))
+
+  ;; Returns bitmask of non-exited (done-p = nil) lanes in warp [wstart..wstart+wlen-1].
+  (def- warp-live-mask ((lanes any) (wstart i64) (wlen i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j wlen) acc
+      (let ((alive (not (lane-done-p (pvec-ref lanes (fx+ wstart j))))))
+        (warp-live-mask lanes wstart wlen (fx+ j 1) (if alive (fxor acc (fxshl 1 j)) acc)))))
+
+  ;; Returns t iff every non-exited lane in active-mask is waiting at target-pc with matching raw-mask
+  ;; (per PTX ISA, shfl.sync/vote.sync/bar.warp.sync wait only for non-exited lanes in membermask).
+  (def- warp-mask-ready-p ((ctx any) (lanes any) (inst any) (wstart i64) (wlen i64)
+                           (j i64) (target-pc i64) (active-mask i64) (raw-mask i64)) -> bool
+    (cond
+      ((fx>= j wlen) t)
+      ((fx= (fxand active-mask (fxshl 1 j)) 0)
+       (warp-mask-ready-p ctx lanes inst wstart wlen (fx+ j 1) target-pc active-mask raw-mask))
+      (t
+       (let* ((tid (fx+ wstart j)) (l (pvec-ref lanes tid)))
+         (if (and (lane-wait-shfl-p l) (fx= (lane-pc l) target-pc)
+                  (fx= (warp-sync-mask ctx lanes inst tid) raw-mask))
+           (warp-mask-ready-p ctx lanes inst wstart wlen (fx+ j 1) target-pc active-mask raw-mask)
+           nil)))))
 
   ;; Snapshots source b32 bits for all lanes in a warp [wstart..wend-1].
   (def- snapshot-warp-bits ((ctx any) (lanes any) (src-op any) (i i64) (wend i64) (pv any)) -> any
@@ -1123,19 +1211,95 @@
              (bits (op-to-b32 ctx i (lane-regs l) src-op)))
         (snapshot-warp-bits ctx lanes src-op (fx+ i 1) wend (pvec-push pv bits)))))
 
-  ;; Applies a warp shuffle (down or bfly) to all lanes in [wstart..wend-1].
-  (def- apply-warp-shfl ((ctx any) (lanes any) (inst any) (snap any) (wstart i64) (i i64) (wend i64)) -> any
-    (if (fx>= i wend) lanes
-      (let* ((op (pp/ptxinst-op inst))
-             (args (pp/ptxinst-args inst)) (dst (car args)) (delta-op (nth 2 args)) (l (pvec-ref lanes i))
-             (regs (lane-regs l)) (lid (fx- i wstart)) (wlen (fx- wend wstart))
-             (d (fxand (eval-op ctx i regs delta-op 'u32) 31))
-             (src-lid (if (equal op "shfl.sync.down.b32")
-                        (let* ((t-lid (fx+ lid d))) (if (or (fx>= t-lid 32) (fx>= t-lid wlen)) lid t-lid))
-                        (let* ((t-lid (fxxor lid d))) (if (fx>= t-lid wlen) lid t-lid))))
-             (bits (pvec-ref snap src-lid)) (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst))))
-             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
-        (apply-warp-shfl ctx (pvec-set lanes i l1) inst snap wstart (fx+ i 1) wend))))
+  ;; Computes ballot u32 bitmask of lanes in active-mask whose pred-op evaluates to true.
+  (def- warp-vote-ballot ((ctx any) (lanes any) (pred-op any) (wstart i64) (wlen i64)
+                          (active-mask i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j wlen) acc
+      (let ((hit (and (not (fx= (fxand active-mask (fxshl 1 j)) 0))
+                      (eval-op ctx (fx+ wstart j) (lane-regs (pvec-ref lanes (fx+ wstart j))) pred-op 'pred))))
+        (warp-vote-ballot ctx lanes pred-op wstart wlen active-mask (fx+ j 1)
+                          (if hit (fxor acc (fxshl 1 j)) acc)))))
+
+  ;; Applies a mask-aware warp sync op (shfl.sync.*, vote.sync.*, bar.warp.sync) to live participating lanes;
+  ;; keeps PTX clamp separate from participation and rejects reads from nonparticipating/exited/missing lanes.
+  (def- apply-warp-sync-mask ((ctx any) (lanes any) (inst any) (snap any) (ballot i64)
+                              (wstart i64) (wlen i64) (active-mask i64) (j i64)) -> (pair sym any)
+    (cond
+      ((fx>= j wlen) (cons 'ok lanes))
+      ((fx= (fxand active-mask (fxshl 1 j)) 0)
+       (apply-warp-sync-mask ctx lanes inst snap ballot wstart wlen active-mask (fx+ j 1)))
+      (t
+       (let* ((tid (fx+ wstart j))
+              (op (pp/ptxinst-op inst)) (args (pp/ptxinst-args inst))
+              (l (pvec-ref lanes tid)) (regs (lane-regs l)))
+         (if (str-starts-with op "shfl.sync.")
+           (let* ((dst (car args))
+                  (b (fxand (eval-op ctx tid regs (nth 2 args) 'u32) 31))
+                  (c (if (fx>= (length args) 4) (eval-op ctx tid regs (nth 3 args) 'u32) 31))
+                  (clamp (fxand c 31))
+                  (segmask (fxand (fxshr c 8) 31))
+                  (notseg (fxxor segmask 31))
+                  (min-l (fxand j segmask))
+                  (max-l (fxor min-l (fxand clamp notseg)))
+                  (src-lid
+                    (cond
+                      ((equal op "shfl.sync.idx.b32")
+                       (let ((cand (fxor min-l (fxand b notseg))))
+                         (if (fx<= cand max-l) cand j)))
+                      ((equal op "shfl.sync.down.b32")
+                       (let ((cand (fx+ j b)))
+                         (if (fx<= cand max-l) cand j)))
+                      ((equal op "shfl.sync.up.b32")
+                       (let ((cand (fx- j b)))
+                         (if (fx>= cand max-l) cand j)))
+                      (t
+                       (let ((cand (fxxor j b)))
+                         (if (fx<= cand max-l) cand j))))))
+             (if (or (fx< src-lid 0) (fx>= src-lid wlen) (fx= (fxand active-mask (fxshl 1 src-lid)) 0))
+               (cons 'err (cat "PTX shfl.sync read from nonparticipating or exited lane " (str src-lid)))
+               (let* ((bits (pvec-ref snap src-lid))
+                      (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst))))
+                      (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
+                 (apply-warp-sync-mask ctx (pvec-set lanes tid l1) inst snap ballot wstart wlen active-mask (fx+ j 1)))))
+           (let* ((regs1
+                    (cond
+                      ((equal op "bar.warp.sync") regs)
+                      ((equal op "vote.sync.any.pred") (pvec-set regs (cadr (car args)) (not (fx= ballot 0))))
+                      (t (pvec-set regs (cadr (car args)) ballot))))
+                  (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
+             (apply-warp-sync-mask ctx (pvec-set lanes tid l1) inst snap ballot wstart wlen active-mask (fx+ j 1))))))))
+
+  ;; Resolves all ready warp-sync groups within one warp [wstart..wend-1].
+  (def- resolve-one-warp ((ctx any) (insts any) (lanes any) (wstart i64) (wlen i64) (j i64)) -> (pair sym any)
+    (if (fx>= j wlen) (cons 'ok lanes)
+      (let* ((tid (fx+ wstart j)) (l (pvec-ref lanes tid)))
+        (if (not (lane-wait-shfl-p l))
+          (resolve-one-warp ctx insts lanes wstart wlen (fx+ j 1))
+          (let* ((pc (lane-pc l)) (inst (vec-ref insts pc)) (op (pp/ptxinst-op inst)))
+            (if (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+              (if (and (fx= j 0) (fx= wlen 32)
+                       (fx= (warp-live-mask lanes wstart wlen 0 0) 4294967295)
+                       (warp-mask-ready-p ctx lanes inst wstart wlen 0 pc 4294967295 4294967295))
+                (cons 'ok (apply-warp-mma ctx lanes inst wstart))
+                (resolve-one-warp ctx insts lanes wstart wlen (fx+ j 1)))
+              (let* ((raw-mask (warp-sync-mask ctx lanes inst tid))
+                     (live-mask (warp-live-mask lanes wstart wlen 0 0))
+                     (active-mask (fxand raw-mask live-mask)))
+                (cond
+                  ((fx= (fxand raw-mask (fxshl 1 j)) 0)
+                   (cons 'err (cat "PTX warp sync: executing lane " (str j) " not in membermask")))
+                  ((and (not (fx= active-mask 0))
+                        (warp-mask-ready-p ctx lanes inst wstart wlen 0 pc active-mask raw-mask))
+                   (let* ((snap (if (str-starts-with op "shfl.sync.")
+                                  (snapshot-warp-bits ctx lanes (cadr (pp/ptxinst-args inst)) wstart (fx+ wstart wlen) (pvec-empty))
+                                  nil))
+                          (ballot (if (str-starts-with op "vote.sync.")
+                                    (warp-vote-ballot ctx lanes (cadr (pp/ptxinst-args inst)) wstart wlen active-mask 0 0)
+                                    0))
+                          (r (apply-warp-sync-mask ctx lanes inst snap ballot wstart wlen active-mask 0)))
+                     (if (eq (car r) 'err) r
+                       (resolve-one-warp ctx insts (cdr r) wstart wlen (fx+ j 1)))))
+                  (t (resolve-one-warp ctx insts lanes wstart wlen (fx+ j 1)))))))))))
 
   ;; Decodes low 16 bits of u32 word w as bf16 rounded to f32.
   (def- mma-bf16-lo ((w i64)) -> f64 (num/f32-round (bc/bits-to-bf16 (fxand w 65535))))
@@ -1203,22 +1367,13 @@
            (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (pvec-fill 128 0.0 (pvec-empty)))))
       (ptx-mma-scatter ctx lanes mat-a mat-b c-regs d-regs wstart 0)))
 
-  ;; Checks and resolves any ready warp shuffles or warp MMA ops across all warps in the block.
-  (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> any
-    (if (fx>= wstart bdim) lanes
+  ;; Checks and resolves any ready warp shuffles, warp votes, warp barriers, or warp MMA ops across all warps.
+  (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> (pair sym any)
+    (if (fx>= wstart bdim) (cons 'ok lanes)
       (let* ((wend (let* ((e (fx+ wstart 32))) (if (fx< e bdim) e bdim)))
-             (l0 (pvec-ref lanes wstart))
-             (lanes1 (if (and (lane-wait-shfl-p l0)
-                              (warp-ready-shfl-p lanes wstart wend (lane-pc l0)))
-                       (let* ((inst (vec-ref insts (lane-pc l0)))
-                              (op (pp/ptxinst-op inst)))
-                         (if (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
-                           (if (fx= (fx- wend wstart) 32) (apply-warp-mma ctx lanes inst wstart) lanes)
-                           (let* ((src-op (cadr (pp/ptxinst-args inst)))
-                                  (snap (snapshot-warp-bits ctx lanes src-op wstart wend (pvec-empty))))
-                             (apply-warp-shfl ctx lanes inst snap wstart wstart wend))))
-                       lanes)))
-        (resolve-warp-shfls ctx insts lanes1 (fx+ wstart 32) bdim))))
+             (r (resolve-one-warp ctx insts lanes wstart (fx- wend wstart) 0)))
+        (if (eq (car r) 'err) r
+          (resolve-warp-shfls ctx insts (cdr r) (fx+ wstart 32) bdim)))))
 
   ;; Steps all runnable lanes in tid = 0..bdim-1 order by one instruction.
   (def- step-lanes-loop ((ctx any) (insts any) (ninsts i64) (lanes any)
@@ -1239,13 +1394,18 @@
                                    (fx+ i 1) bdim smem gmem)
                   (let* ((op (pp/ptxinst-op inst)))
                     (cond
-                      ((equal op "bar.sync")
-                       (let ((bid (lane-bar-id ctx lanes (car (pp/ptxinst-args inst)) i)))
+                      ((or (equal op "bar.sync") (equal op "bar.red.popc.u32"))
+                       (let* ((bop (if (equal op "bar.sync") (car (pp/ptxinst-args inst)) (cadr (pp/ptxinst-args inst))))
+                              (bid (lane-bar-id ctx lanes bop i)))
                          (if (fx> bid 15) (cons 'err (cat "PTX bar.sync barrier id outside 0..15: " (str bid)))
                            (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-bar-p l t))
                                             (fx+ i 1) bdim smem gmem))))
                       ((or (equal op "shfl.sync.down.b32")
                            (equal op "shfl.sync.bfly.b32")
+                           (equal op "shfl.sync.idx.b32")
+                           (equal op "vote.sync.any.pred")
+                           (equal op "vote.sync.ballot.b32")
+                           (equal op "bar.warp.sync")
                            (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
                        (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-shfl-p l t))
                                         (fx+ i 1) bdim smem gmem))
@@ -1271,6 +1431,20 @@
       ((fx>= i bdim) t) ((fx= (lane-bar-id ctx lanes op i) id) (lanes-bar-id-p ctx lanes op (fx+ i 1) bdim id))
       (t nil)))
 
+  ;; Counts how many lanes in [i..bdim-1] have pred-op true for bar.red.popc.u32.
+  (def- count-bar-popc ((ctx any) (lanes any) (pred-op any) (i i64) (bdim i64) (acc i64)) -> i64
+    (if (fx>= i bdim) acc
+      (let ((p (eval-op ctx i (lane-regs (pvec-ref lanes i)) pred-op 'pred)))
+        (count-bar-popc ctx lanes pred-op (fx+ i 1) bdim (if p (fx+ acc 1) acc)))))
+
+  ;; Releases all lanes waiting at bar.red.popc.u32, writing val into dst-slot.
+  (def- release-bar-popc-lanes ((lanes any) (dst-slot i64) (val i64) (i i64) (bdim i64)) -> any
+    (if (fx>= i bdim) lanes
+      (let* ((l (pvec-ref lanes i))
+             (r1 (pvec-set (lane-regs l) dst-slot val))
+             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil r1)))
+        (release-bar-popc-lanes (pvec-set lanes i l1) dst-slot val (fx+ i 1) bdim))))
+
   ;; Executes one block in lockstep until all lanes finish or an error occurs.
   (def- run-block-loop ((ctx any) (insts any) (ninsts i64) (lanes any) (bdim i64)
                         (smem any) (gmem any) (budget i64)) -> (pair sym any)
@@ -1281,22 +1455,32 @@
          (if (eq (car step-res) 'err) step-res
            (let* ((lanes1 (car (cdr step-res)))
                   (smem1 (cadr (cdr step-res))) (gmem1 (nth 2 (cdr step-res)))
-                  (lanes2 (resolve-warp-shfls ctx insts lanes1 0 bdim)))
-             (cond
-               ((all-lanes-bar-p lanes2 0 bdim)
-                (let* ((pc0 (lane-pc (pvec-ref lanes2 0)))
-                       (bar-op (car (pp/ptxinst-args (vec-ref insts pc0)))))
-                  (cond
-                    ((not (all-lanes-same-pc-p lanes2 1 bdim pc0)) (cons 'err "PTX barrier divergence"))
-                    ((not (lanes-bar-id-p ctx lanes2 bar-op 1 bdim (lane-bar-id ctx lanes2 bar-op 0)))
-                     (cons 'err "PTX bar.sync barrier id differs across threads"))
-                    (t
-                     (run-block-loop ctx insts ninsts (release-bar-lanes lanes2 0 bdim)
-                                     bdim smem1 gmem1 (fx- budget 1))))))
-               ((and (not (all-lanes-done-p lanes2 0 bdim)) (not (any-lane-runnable-p lanes2 0 bdim)))
-                (if (any-lane-bar-p lanes2 0 bdim) (cons 'err "PTX barrier divergence")
-                  (cons 'err "PTX warp shuffle divergence")))
-               (t (run-block-loop ctx insts ninsts lanes2 bdim smem1 gmem1 (fx- budget 1))))))))))
+                  (shfl-res (resolve-warp-shfls ctx insts lanes1 0 bdim)))
+             (if (eq (car shfl-res) 'err) shfl-res
+               (let ((lanes2 (cdr shfl-res)))
+                 (cond
+                   ((all-lanes-bar-p lanes2 0 bdim)
+                    (let* ((pc0 (lane-pc (pvec-ref lanes2 0)))
+                           (binst (vec-ref insts pc0))
+                           (bop-nm (pp/ptxinst-op binst))
+                           (bargs (pp/ptxinst-args binst))
+                           (bar-op (if (equal bop-nm "bar.sync") (car bargs) (cadr bargs))))
+                      (cond
+                        ((not (all-lanes-same-pc-p lanes2 1 bdim pc0)) (cons 'err "PTX barrier divergence"))
+                        ((not (lanes-bar-id-p ctx lanes2 bar-op 1 bdim (lane-bar-id ctx lanes2 bar-op 0)))
+                         (cons 'err "PTX bar.sync barrier id differs across threads"))
+                        ((equal bop-nm "bar.red.popc.u32")
+                         (let ((cnt (count-bar-popc ctx lanes2 (nth 2 bargs) 0 bdim 0)))
+                           (run-block-loop ctx insts ninsts
+                                           (release-bar-popc-lanes lanes2 (cadr (car bargs)) cnt 0 bdim)
+                                           bdim smem1 gmem1 (fx- budget 1))))
+                        (t
+                         (run-block-loop ctx insts ninsts (release-bar-lanes lanes2 0 bdim)
+                                         bdim smem1 gmem1 (fx- budget 1))))))
+                   ((and (not (all-lanes-done-p lanes2 0 bdim)) (not (any-lane-runnable-p lanes2 0 bdim)))
+                    (if (any-lane-bar-p lanes2 0 bdim) (cons 'err "PTX barrier divergence")
+                      (cons 'err "PTX warp shuffle divergence")))
+                   (t (run-block-loop ctx insts ninsts lanes2 bdim smem1 gmem1 (fx- budget 1))))))))))))
 
   ;; Executes all blocks in grid order (gz, gy, gx).
   (def- run-grid-loop ((prog any) (pmap any) (nx i64) (ny i64) (nz i64)
@@ -1410,6 +1594,12 @@
          (let ((es (cadr rv)))
            (and (fx= (ty-bits (nth 2 (car es))) 32) (fx= (ty-bits (nth 2 (cadr es))) 32)))))
 
+  ;; Returns t iff rv is a 2-register 'reg-vec of 16-bit registers (for mov.b32 brace pack/unpack).
+  (def- reg16-vec2-p ((rv any)) -> bool
+    (and (reg-vec-n-p rv 2)
+         (let ((es (cadr rv)))
+           (and (fx= (ty-bits (nth 2 (car es))) 16) (fx= (ty-bits (nth 2 (cadr es))) 16)))))
+
   ;; Returns t iff op starts with any prefix in pfxs.
   (def- op-prefix-any-p ((op str) (pfxs (list str))) -> bool
     (cond ((null pfxs) nil) ((str-starts-with op (car pfxs)) t) (t (op-prefix-any-p op (cdr pfxs)))))
@@ -1423,7 +1613,9 @@
     (let ((n (length args)))
       (cond
         ((equal op "ret") (fx= n 0)) ((equal op "bra") (and (fx= n 1) (tag-op-p (car args) 'label)))
-        ((or (equal op "bar.sync") (equal op "cp.async.wait_group")) (and (fx= n 1) (src-op-p (car args))))
+        ((or (equal op "bar.sync") (equal op "bar.warp.sync") (equal op "cp.async.wait_group"))
+         (and (fx= n 1) (src-op-p (car args))))
+        ((equal op "bar.red.popc.u32") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((equal op "cp.async.commit_group") (fx= n 0))
         ((str-starts-with op "atom.")
          (and (fx= n 3) (tag-op-p (car args) 'reg) (mem-op-p (cadr args)) (src-op-p (nth 2 args))))
@@ -1434,21 +1626,28 @@
          (and (fx= n 4) (reg-vec-n-p (nth 0 args) 4) (reg-vec-n-p (nth 1 args) 4)
               (reg-vec-n-p (nth 2 args) 2) (reg-vec-n-p (nth 3 args) 4)))
         ((str-starts-with op "shfl.sync.") (and (fx<= n 5) (dst-srcs-ok-p args 2)))
+        ((str-starts-with op "vote.sync.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((str-starts-with op "ld.param.") (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'param)))
-        ((or (str-starts-with op "ld.global.v2.") (str-starts-with op "ld.global.v4."))
-         (and (fx= n 2) (reg-vec-n-p (car args) (if (str-starts-with op "ld.global.v4.") 4 2)) (mem-op-p (cadr args))))
         ((or (str-starts-with op "ld.global.") (str-starts-with op "ld.shared."))
-         (and (fx= n 2) (tag-op-p (car args) 'reg) (mem-op-p (cadr args))))
-        ((or (str-starts-with op "st.global.v2.") (str-starts-with op "st.global.v4."))
-         (and (fx= n 2) (mem-op-p (car args)) (reg-vec-n-p (cadr args) (if (str-starts-with op "st.global.v4.") 4 2))))
+         (let* ((ty-at (if (str-starts-with op "ld.global.nc.") 13 10))
+                (vn (car (parse-vec-mem-ty op ty-at))))
+           (and (fx= n 2) (mem-op-p (cadr args))
+                (if (fx> vn 1) (reg-vec-n-p (car args) vn) (tag-op-p (car args) 'reg)))))
         ((or (str-starts-with op "st.global.") (str-starts-with op "st.shared."))
-         (and (fx= n 2) (mem-op-p (car args)) (src-op-p (cadr args))))
+         (let ((vn (car (parse-vec-mem-ty op 10))))
+           (and (fx= n 2) (mem-op-p (car args))
+                (if (fx> vn 1) (reg-vec-n-p (cadr args) vn) (src-op-p (cadr args))))))
+        ((equal op "mov.b32")
+         (and (fx= n 2)
+              (or (dst-srcs-ok-p args 1)
+                  (and (reg16-vec2-p (car args)) (src-op-p (cadr args)))
+                  (and (tag-op-p (car args) 'reg) (reg16-vec2-p (cadr args))))))
         ((equal op "mov.b64")
          (and (fx= n 2)
               (or (dst-srcs-ok-p args 1)
                   (and (reg32-vec2-p (car args)) (src-op-p (cadr args)))
                   (and (tag-op-p (car args) 'reg) (reg32-vec2-p (cadr args))))))
-        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "rcp." "ex2." "lg2." "rsqrt." "testp."))
+        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "popc." "sqrt." "rcp." "ex2." "lg2." "rsqrt." "testp."))
          (and (fx= n 2) (dst-srcs-ok-p args 1)))
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((or (str-starts-with op "selp.") (str-starts-with op "fma.") (str-starts-with op "mad."))
@@ -1525,9 +1724,12 @@
         ((equal base "ld") (list k nil)) ((equal base "st") (list nil k))
         ((equal base "setp") (list (list 'p) kb kb))
         ((equal base "shfl") (cons (list 'n 'f4) (cons (list 'n 'f4) (rep-list (fx- n 2) nk))))
+        ((equal op "vote.sync.any.pred") (list (list 'p) (list 'p) nk))
+        ((equal op "vote.sync.ballot.b32") (list nk (list 'p) nk))
+        ((equal op "bar.red.popc.u32") (list nk nk (list 'p)))
         ((equal base "atom") (list k nil k)) ((equal base "red") (list nil k))
         ((equal op "cp.async.ca.shared.global") (list nil nil nk))
-        ((or (equal op "bar.sync") (equal op "cp.async.wait_group")) (list nk))
+        ((or (equal op "bar.sync") (equal op "bar.warp.sync") (equal op "cp.async.wait_group")) (list nk))
         ((or (equal op "ret") (equal op "bra") (equal op "cp.async.commit_group")) nil) (t (rep-list n k)))))
 
   ;; Returns t iff operand o can be used where register kinds ks are allowed (nil: anything).
