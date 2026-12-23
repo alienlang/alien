@@ -556,45 +556,64 @@
             (let ((ce (fxand c 4286578688))) (and (fx>= ce 1065353216) (fx<= ce 1166016512)))))
       (_ nil)))
 
+  ;; `(cons head kids)` view of index `i` as an `XIdx` node: index children become dummies in
+  ;; `head` and are returned as `XIdx` kids, so index nodes share the expression node budget.
+  (def- iexpr-split ((i ir/IExpr)) -> (pair ir/Expr (list ir/Expr))
+    (let ((d (ir/IConst 0)))
+      (match i
+        ((ir/IConst _) (cons (ir/XIdx i) nil))
+        ((ir/IVar _) (cons (ir/XIdx i) nil))
+        ((ir/IAdd x y) (cons (ir/XIdx (ir/IAdd d d)) (list (ir/XIdx x) (ir/XIdx y))))
+        ((ir/IMulc k x) (cons (ir/XIdx (ir/IMulc k d)) (list (ir/XIdx x))))
+        ((ir/IMask k x) (cons (ir/XIdx (ir/IMask k d)) (list (ir/XIdx x))))
+        ((ir/IClamp lo hi x) (cons (ir/XIdx (ir/IClamp lo hi d)) (list (ir/XIdx x)))))))
+
+  ;; `(cons head kids)` view of `e`: `head` keeps the constructor and bit-exact scalar fields
+  ;; (as `opt/expr-bit-eq-p`) with children as dummies, so `equal` heads mean equal nodes.
+  (def- expr-split ((e ir/Expr)) -> (pair ir/Expr (list ir/Expr))
+    (let ((d (ir/XIn 0)) (z (ir/IConst 0)))
+      (match e
+        ((ir/XF32 u) (cons (ir/XF32 (fxand u 4294967295)) nil))
+        ((ir/XF64 v) (cons (ir/XF64 0.0) (list (ir/XInt (ir/TI64) (f64->bits v)))))
+        ((ir/XInt _ _) (cons e nil))
+        ((ir/XVar _) (cons e nil))
+        ((ir/XLoad ty rn i) (cons (ir/XLoad ty rn z) (list (ir/XIdx i))))
+        ((ir/XIdx i) (iexpr-split i))
+        ((ir/XFBin op ty x y) (cons (ir/XFBin op ty d d) (list x y)))
+        ((ir/XFUn op ty x) (cons (ir/XFUn op ty d) (list x)))
+        ((ir/XFma ty x y w) (cons (ir/XFma ty d d d) (list x y w)))
+        ((ir/XFCmp op ty x y) (cons (ir/XFCmp op ty d d) (list x y)))
+        ((ir/XIBin op ty x y) (cons (ir/XIBin op ty d d) (list x y)))
+        ((ir/XIUn op ty x) (cons (ir/XIUn op ty d) (list x)))
+        ((ir/XICmp op ty x y) (cons (ir/XICmp op ty d d) (list x y)))
+        ((ir/XSelect ty m x y) (cons (ir/XSelect ty d d d) (list m x y)))
+        ((ir/XGuard ty x r) (cons (ir/XGuard ty d d) (list x r)))
+        ((ir/XCvt op fr to x) (cons (ir/XCvt op fr to d) (list x)))
+        ((ir/XSplat ty x) (cons (ir/XSplat ty d) (list x)))
+        ((ir/XExtract ty l x) (cons (ir/XExtract ty l d) (list x)))
+        ((ir/XInsert ty l x v) (cons (ir/XInsert ty l d d) (list x v)))
+        ((ir/XHadd ty x) (cons (ir/XHadd ty d) (list x)))
+        ((ir/XIn _) (cons e nil))
+        ((ir/XDelayRead ln x) (cons (ir/XDelayRead ln d) (list x)))
+        ((ir/XBlockIn p j) (cons (ir/XBlockIn p z) (list (ir/XIdx j)))))))
+
   ;; Strictly node-budgeted structural bit-equality on expressions (`rem` caps total node comparisons; `(eq a b)` is O(1)).
   (def- expr-eq-b ((a ir/Expr) (b ir/Expr) (rem i64)) -> (values bool i64)
     (cond
       ((eq a b) (values t rem))
       ((fx<= rem 0) (values nil 0))
       (t
-       (let ((r1 (fx- rem 1)))
-         (match a
-           ((ir/XVar n1) (values (match b ((ir/XVar n2) (equal n1 n2)) (_ nil)) r1))
-           ((ir/XF32 u1) (values (match b ((ir/XF32 u2) (fx= (fxand u1 4294967295) (fxand u2 4294967295))) (_ nil)) r1))
-           ((ir/XInt t1 v1) (values (match b ((ir/XInt t2 v2) (and (equal t1 t2) (equal v1 v2))) (_ nil)) r1))
-           ((ir/XIn p1) (values (match b ((ir/XIn p2) (fx= p1 p2)) (_ nil)) r1))
-           ((ir/XSplat t1 x1)
-            (match b
-              ((ir/XSplat t2 x2) (if (equal t1 t2) (expr-eq-b x1 x2 r1) (values nil r1)))
-              (_ (values nil r1))))
-           ((ir/XExtract t1 l1 x1)
-            (match b
-              ((ir/XExtract t2 l2 x2) (if (and (equal t1 t2) (fx= l1 l2)) (expr-eq-b x1 x2 r1) (values nil r1)))
-              (_ (values nil r1))))
-           ((ir/XFUn o1 t1 x1)
-            (match b
-              ((ir/XFUn o2 t2 x2) (if (and (equal o1 o2) (equal t1 t2)) (expr-eq-b x1 x2 r1) (values nil r1)))
-              (_ (values nil r1))))
-           ((ir/XFBin o1 t1 x1 y1)
-            (match b
-              ((ir/XFBin o2 t2 x2 y2)
-               (if (and (equal o1 o2) (equal t1 t2))
-                 (bind (ok1 r2) (expr-eq-b x1 x2 r1) (if ok1 (expr-eq-b y1 y2 r2) (values nil r2)))
-                 (values nil r1)))
-              (_ (values nil r1))))
-           ((ir/XGuard t1 x1 y1)
-            (match b
-              ((ir/XGuard t2 x2 y2)
-               (if (equal t1 t2)
-                 (bind (ok1 r2) (expr-eq-b x1 x2 r1) (if ok1 (expr-eq-b y1 y2 r2) (values nil r2)))
-                 (values nil r1)))
-              (_ (values nil r1))))
-           (_ (values nil r1)))))))
+       (let ((sa (expr-split a)) (sb (expr-split b)))
+         (if (equal (car sa) (car sb))
+           (exprs-eq-b (cdr sa) (cdr sb) (fx- rem 1))
+           (values nil (fx- rem 1)))))))
+
+  ;; Budgeted pairwise equality of equal-length child lists `xs` and `ys`, threading `rem`.
+  (def- exprs-eq-b ((xs (list ir/Expr)) (ys (list ir/Expr)) (rem i64)) -> (values bool i64)
+    (if (null xs)
+      (values t rem)
+      (bind (ok r2) (expr-eq-b (car xs) (car ys) rem)
+        (if ok (exprs-eq-b (cdr xs) (cdr ys) r2) (values nil r2)))))
 
   ;; Budgeted bitmask for direct `CvtFI32` truncation of an `e125`/`npe125` float (`1` = `[-125,125]`, `2` = `[-125,0]`).
   (def- i32-e125-trunc-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
