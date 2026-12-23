@@ -206,7 +206,6 @@
       (let ((f (at-f fs k)))
         (fixed-owner-range-go fs (fx+ k 1) nf q0 q1 (if (and (fx<= (paintfixed-b0 f) q0) (fx>= (paintfixed-b1 f) q1) (fixed-better? fs f best)) k best)))))
 
-
   ;; Index of innermost `PaintFixed` in `fs[k, nf)` enclosing box index `i`, or `-1`.
   (def box-fixed-idx ((fs (vec PaintFixed)) (k i64) (nf i64) (i i64) (best i64)) -> i64
     (fixed-owner-range-go fs k nf i (fx+ i 1) best))
@@ -258,14 +257,6 @@
   (def- copy-rows! ((buf !u8-vec) (dst i64) (src i64) (stride i64) (rbytes i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0) buf (copy-rows! (u8-vec-copy buf dst buf src rbytes) (fx+ dst stride) src stride rbytes (fx- rem 1))))
 
-  ;; Fill opaque rectangle [x0, x1) x [y0, y1) in place with zero heap allocations (1 span + row u8-vec-copy).
-  (def- fill-opaque-rows! ((buf !u8-vec) (w i64) (x0 i64) (y0 i64) (rw i64) (rh i64) (rgba i64)) -> !u8-vec
-    (let* ((stride (fxshl w 2)) (rbytes (fxshl rw 2)) (off0 (fxshl (fx+ (fx* y0 w) x0) 2)))
-      (if (fx= rw w)
-        (fill-span! buf off0 (fx* rbytes rh) rgba)
-        (let (((b1 !u8-vec) (fill-span! buf off0 rbytes rgba)))
-          (copy-rows! b1 (fx+ off0 stride) off0 stride rbytes (fx- rh 1))))))
-
   ;; Exact integer `round(x / 255)` for `0 <= x <= 65025` (zero division, matches sRGB alpha compositing).
   (def- div255 ((x i64)) -> i64 (let ((t0 (fx+ x 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))
   ;; Alpha-blend n pixels from byte offset off with pre-multiplied `ra, ga, ba` and `inv = 255 - aa`.
@@ -292,7 +283,10 @@
       (let ((a (ws/clampi x0 0 w)) (b (ws/clampi y0 0 h)) (c (ws/clampi x1 0 w)) (d (ws/clampi y1 0 h)) (aa (fxand rgba 255)))
         (cond
           ((or (fx>= a c) (fx>= b d) (fx= aa 0)) buf)
-          ((fx= aa 255) (fill-opaque-rows! buf w a b (fx- c a) (fx- d b) rgba))
+          ((fx= aa 255)
+           (let* ((rw (fx- c a)) (rh (fx- d b)) (stride (fxshl w 2)) (rbytes (fxshl rw 2)) (off0 (fxshl (fx+ (fx* b w) a) 2)))
+             (if (fx= rw w) (fill-span! buf off0 (fx* rbytes rh) rgba)
+               (let (((b1 !u8-vec) (fill-span! buf off0 rbytes rgba))) (copy-rows! b1 (fx+ off0 stride) off0 stride rbytes (fx- rh 1))))))
           (t (blend-rows! buf w b d a (fx- c a)
                (fx* (fxand (fxshr rgba 24) 255) aa) (fx* (fxand (fxshr rgba 16) 255) aa) (fx* (fxand (fxshr rgba 8) 255) aa) (fx- 255 aa)))))))
 
@@ -359,8 +353,7 @@
                               w h x0 y0 x1 hh rad rgba (fx+ k 1) kend clip))))
 
   ;; Normalize uniform corner radius `r` for box `(w x h)` per CSS Backgrounds 3 §5.5.
-  (def- norm-rad ((w i64) (h i64) (r i64)) -> i64
-    (p18/paintrrectv18-tl (p18/v18-norm-radii-p 0 0 w h r r r r)))
+  (def- norm-rad ((w i64) (h i64) (r i64)) -> i64 (p18/v18-norm-urad w h r))
 
   ;; True when framebuffer or rectangle coordinates are degenerate or exceed `lim`.
   (def- rect-oob? ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (lim i64)) -> bool
@@ -462,13 +455,14 @@
   (def- baseline-y ((top i64) (lh i64) (px i64)) -> i64
     (fx+ top (fx+ (lim/lim-fxd (fx- lh px) 2) (lim/lim-fxd (fx* px 4) 5))))
 
-  ;; Internal draw-text worker avoiding exported entry guards on intra-module calls.
+  ;; Internal draw-text worker avoiding exported entry guards on intra-module calls (`pre-vis?=t` skips duplicate bidi reordering).
   (def- draw-text-go! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px0 i64) (txt0 str) (x i64) (top i64) (lh i64)
-                      (rgba i64) (clip r/ClipRect)) -> !u8-vec
+                      (rgba i64) (clip r/ClipRect) (pre-vis? bool)) -> !u8-vec
     (if (fx= (fxand rgba 255) 0)
       buf
       (let* ((es (eff-slot f slot)) (fp (font-at f es)) (ap (atlas-at f es))
-             (txt (bd18/v18-bidi-visual-text (if (null fp) txt0 (shape-ar fp txt0)) nil)))
+             (t0 (if (null fp) txt0 (shape-ar fp txt0)))
+             (txt (if pre-vis? t0 (bd18/v18-bidi-visual-text t0 nil))))
         (if (or (null fp) (null ap))
           (let ((sc (ws/imax 1 (lim/lim-fxd px0 7))))
             (ga/draw-text-fast-buf! buf w h clip (ga/make-glyph3x5-lut) txt x (fx+ top (lim/lim-fxd (fx- lh (fx* 5 sc)) 2)) sc rgba))
@@ -478,7 +472,7 @@
   ;; Draw text at physical (x, top) inside a line box of physical height lh (with live bounded UAX #9 BiDi reordering).
   (def draw-text! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px0 i64) (txt0 str) (x i64) (top i64) (lh i64)
                    (rgba i64) (clip r/ClipRect)) -> !u8-vec
-    (draw-text-go! buf w h f slot px0 txt0 x top lh rgba clip))
+    (draw-text-go! buf w h f slot px0 txt0 x top lh rgba clip nil))
 
   ;; Physical width of txt as drawn (atlas advances when cached, TrueType metrics otherwise).
   (def- phys-w ((f PaintFonts) (slot i64) (px i64) (txt str)) -> i64
@@ -517,7 +511,7 @@
   (def surface! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)) -> !u8-vec
     (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx (r/make-cliprect 0 0 w h)))
 
-  ;; Internal clipped text-decoration painter avoiding exported entry guards on intra-module calls.
+  ;; Internal clipped text-decoration painter (`deco`: 1 = underline, 2 = line-through).
   (def- paint-text-deco-go! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (tw i64) (lh i64) (px i64)
                              (deco i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
     (if (or (fx<= tw 0) (not (or (fx= deco 1) (fx= deco 2))))
@@ -526,21 +520,11 @@
             (ry (if (fx= deco 1) (fx+ (baseline-y y0 lh px) (ws/imax 1 (lim/lim-fxd px 12))) (fx+ y0 (lim/lim-fxd lh 2)))))
         (frc! buf w h x0 ry (fx+ x0 tw) (fx+ ry th) rgba clip))))
 
-  ;; Draw a clipped 1px (or DPR-scaled) text decoration line: deco 1 = underline, 2 = line-through.
-  (def- paint-text-decoration-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (tw i64) (lh i64) (px i64)
-                                    (deco i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
-    (paint-text-deco-go! buf w h x0 y0 tw lh px deco rgba clip))
-
-  ;; Internal focus-ring painter avoiding exported entry guards on intra-module calls.
+  ;; Internal 2px (DPR-scaled) keyboard focus-ring painter strictly clipped to `clip`.
   (def- paint-focus-ring-go! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                               (s i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
     (let ((bw (ws/imax 2 (fxshl s 1))))
       (shadow-ring-clip! buf w h (fx- x0 bw) (fx- y0 bw) (fx+ x1 bw) (fx+ y1 bw) x0 y0 x1 y1 rgba clip)))
-
-  ;; Draw an accessible 2px (DPR-scaled) keyboard focus outline around [x0, x1) x [y0, y1), strictly clipped to `clip`.
-  (def- paint-focus-ring-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-                               (s i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
-    (paint-focus-ring-go! buf w h x0 y0 x1 y1 s rgba clip))
 
   ;; Paint wrapped `<textarea>` lines inside `ic` and draw an optional caret at the end of the final painted line.
   (def- paint-wrapped-lines! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px i64) (lines (list str))
@@ -552,13 +536,13 @@
           (frc! buf w h cx last-y (fx+ cx caret-w) (fx+ last-y lh) fg ic))
         buf)
       (let* ((ln (car lines))
-             ((b1 !u8-vec) (if (fx= (len ln) 0) buf (draw-text-go! buf w h f slot px ln x y lh fg ic))))
+             ((b1 !u8-vec) (if (fx= (len ln) 0) buf (draw-text-go! buf w h f slot px ln x y lh fg ic nil))))
         (paint-wrapped-lines! b1 w h f slot px (cdr lines) x (fx+ y lh) lh y1 fg caret caret-w y ln ic))))
 
-  ;; Internal multi-line `<textarea>` painter avoiding exported entry guards.
+  ;; Internal multi-line `<textarea>` painter with border, background, soft-wrapped lines, focus ring, and caret when focused.
   (def- paint-textarea-go! ((buf !u8-vec) (w i64) (h i64) (s i64) (f PaintFonts) (slot i64) (px i64)
                             (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)
-                            (fg i64) (txt str) (focused bool) (show-caret bool) (op i64) (clip r/ClipRect)) -> !u8-vec
+                            (fg i64) (txt str) (focused bool) (op i64) (clip r/ClipRect)) -> !u8-vec
     (let* ((accent (with-op 627297279 op)) (s3 (fx* 3 s)) (s4 (fxshl s 2))
            ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg (if focused accent bdr) (ws/imax 1 bpx) clip))
            ((b2 !u8-vec) (if focused (paint-focus-ring-go! b1 w h x0 y0 x1 y1 s accent clip) b1))
@@ -568,16 +552,9 @@
            (cols (ws/imax 1 (lim/lim-fxd (ws/imax 1 (fx- (fx- x1 x0) (fxshl s 4))) (ws/imax 4 (lim/lim-fxd (fx* px 55) 100)))))
            (max-rows (ws/clampi (lim/lim-fxd (ws/imax lh (fx- (fx- y1 y0) (fxshl s3 1))) lh) 1 64)))
       (paint-wrapped-lines! b2 w h f slot px (w13/v13-textarea-wrap-lines txt cols max-rows) (fx+ x0 (fxshl s 3)) ty lh (fx- y1 s3) fg
-                            (and focused show-caret) (ws/imax 1 s) ty "" ic)))
+                            focused (ws/imax 1 s) ty "" ic)))
 
-  ;; Paint a multi-line `<textarea>` with border, background, soft-wrapped lines, focus ring, and optional caret,
-  ;; strictly clipped to `clip`.
-  (def- paint-textarea-box! ((buf !u8-vec) (w i64) (h i64) (s i64) (f PaintFonts) (slot i64) (px i64)
-                            (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)
-                            (fg i64) (txt str) (focused bool) (show-caret bool) (op i64) (clip r/ClipRect)) -> !u8-vec
-    (paint-textarea-go! buf w h s f slot px x0 y0 x1 y1 rad bg bdr bpx fg txt focused show-caret op clip))
-
-  ;; Paint an interactive kind=4 control: checkbox, radio button, or single-line text input/select (multi-line `<textarea>` uses `paint-textarea-box!`).
+  ;; Paint an interactive kind=4 control: checkbox, radio button, or single-line text input/select.
   (def- paint-input-box! ((buf !u8-vec) (w i64) (h i64) (s i64) (f PaintFonts) (slot i64) (px i64)
                            (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)
                            (fg i64) (txt str) (op i64) (clip r/ClipRect)) -> !u8-vec
@@ -585,7 +562,7 @@
       (if (or (fx> bw (fx* 26 s)) (fx> bh (fx* 26 s)))
         (let (((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)))
           (draw-text-go! b1 w h f slot px txt (fx+ x0 (fx* 10 s)) y0 bh fg
-                         (clip-inter clip (fx+ x0 (fxshl s 2)) y0 (fx- x1 (fxshl s 2)) y1)))
+                         (clip-inter clip (fx+ x0 (fxshl s 2)) y0 (fx- x1 (fxshl s 2)) y1) nil))
         (let* ((mn (ws/imin bw bh)) (half (fxshr mn 1)) (radio? (fx>= rad half)) (chk? (lim/tbl-has? ";x;o;[x];(o);" txt))
                (ac (with-op 627297279 op))
                ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 (if radio? half rad) (if (and chk? (not radio?)) ac bg)
@@ -598,90 +575,117 @@
 
   ;; Scale CSS coordinate `v` by Q4 DPR `q` (`(v * q) / 16`).
   (def- scq ((v i64) (q i64)) -> i64 (lim/lim-fxd (fx* v q) 16))
-  ;; Unified packed-metadata box painter for `web_engine_core/paint-box!` (`whq`: w:14|h:14|q:8; `bm`: k:4|slot:3|op:8|ul:1|sh:1|fx-drop:1|bpx:10|rad:10|fpx+1:11|allow-ta:1).
+  ;; Extract 12-bit inset field at shift `sh` from `pk` and scale by Q4 DPR `q`.
+  (def- pk-scq ((pk i64) (sh i64) (q i64)) -> i64 (scq (fxand (fxshr pk sh) 4095) q))
+  ;; Parse unsigned decimal integer in `s[i..e)` into `acc`.
+  (def- u-go ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (u-go s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48)))))
+
+  ;; Unified packed-metadata box painter for `web_engine_core/paint-box!` (`whq`: w:14|h:14|q:8; `bm`: k:4|slot:3|op:8|ul:1|sh:1|fx-drop:1|bpx:10|rad:10|fpx+1:11).
   (def paint-box-pk! ((buf !u8-vec) (whq i64) (scroll i64) (f PaintFonts)
                       (bx i64) (by i64) (bw i64) (bh i64) (bg0 i64) (fg0 i64) (bdr0 i64) (bm i64) (txt str) (clip r/ClipRect)) -> !u8-vec
-    (let* ((w (fxand whq 16383)) (h (fxand (fxshr whq 14) 16383)) (q (fxand (fxshr whq 28) 255))
-           (k (fxand bm 15)) (slot (fxand (fxshr bm 4) 7)) (op (fxand (fxshr bm 7) 255))
-           (bpx0 (fxand (fxshr bm 18) 1023)) (rad0 (fxand (fxshr bm 28) 1023)) (fpx (fx- (fxand (fxshr bm 38) 2047) 1))
-           (ta-ok? (fx> (fxand bm 562949953421312) 0))
-           (x0 (scq bx q)) (y0 (scq (fx- by scroll) q)) (x1 (ws/imax (fx+ x0 1) (scq (fx+ bx bw) q))) (y1 (ws/imax (fx+ y0 1) (scq (fx- (fx+ by bh) scroll) q)))
-           (s (ws/imax 1 (fxshr q 4))) (raw-px (fxshr (fx+ (fx* fpx q) 8) 4)) (px (ws/clampi raw-px 10 72)))
+    (let* ((w (fxand whq 16383))
+           (h (fxand (fxshr whq 14) 16383))
+           (q (fxand (fxshr whq 28) 255))
+           (k (fxand bm 15))
+           (slot (fxand (fxshr bm 4) 7))
+           (op (fxand (fxshr bm 7) 255))
+           (bpx0 (fxand (fxshr bm 18) 1023))
+           (rad0 (fxand (fxshr bm 28) 1023))
+           (fpx (fx- (fxand (fxshr bm 38) 2047) 1))
+           (x0 (scq bx q))
+           (y0 (scq (fx- by scroll) q))
+           (x1 (ws/imax (fx+ x0 1) (scq (fx+ bx bw) q)))
+           (y1 (ws/imax (fx+ y0 1) (scq (fx- (fx+ by bh) scroll) q)))
+           (s (ws/imax 1 (fxshr q 4)))
+           (raw-px (fxshr (fx+ (fx* fpx q) 8) 4))
+           (px (ws/clampi raw-px 10 72)))
       (cond
-        ((and ta-ok? (fx= k 4) (fx>= (fx- y1 y0) (fx* px 3)))
-         (paint-textarea-go! buf w h s f slot px x0 y0 x1 y1 (scq rad0 q) bg0 bdr0 bpx0 fg0 txt (fx= bdr0 627297279) t op clip))
+        ((and (fx= k 4) (fx>= (fx- y1 y0) (fx* px 3)))
+         (paint-textarea-go! buf w h s f slot px x0 y0 x1 y1 (scq rad0 q) bg0 bdr0 bpx0 fg0 txt (fx= bdr0 627297279) op clip))
         ((and (fx> (fxand (fxshl 1 k) 1537) 0) (or (fx<= bw 0) (fx<= bh 0))) buf)
         (t
-         (let* ((ul0 (fx> (fxand bm 32768) 0)) (sh0 (fx> (fxand bm 65536) 0)) (txt? (and ta-ok? (or (fx= k 1) (fx= k 2))))
-                (cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip)) (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
+         (let* ((ul0 (fx> (fxand bm 32768) 0))
+                (sh0 (fx> (fxand bm 65536) 0))
+                (txt? (or (fx= k 1) (fx= k 2)))
+                (cx0 (r/cliprect-x0 clip))
+                (cy0 (r/cliprect-y0 clip))
+                (cx1 (r/cliprect-x1 clip))
+                (cy1 (r/cliprect-y1 clip))
                 ((b1 !u8-vec)
-                 (if (or (fx>= cx0 cx1) (fx>= cy0 cy1) (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1)) buf
-                   (let* ((rad (scq rad0 q)) (bw1 (fx- x1 x0)) (bh1 (fx- y1 y0))
-                          (bpx (if (fx> bpx0 0) (ws/imax 1 (scq bpx0 q)) 0))
-                          (bg (with-op bg0 op)) (bdr (with-op bdr0 op)) (fg (with-op fg0 op))
-                          (fxd (if ta-ok? (fx> (fxand bm 131072) 0) sh0)))
-                     (case k
-                       ((0)
-                        (surface-clip! (if (and sh0 (fx= (fxand bg 255) 255)) (shadow-clip-go! buf w h x0 y0 x1 y1 rad s op clip) buf)
-                                       w h x0 y0 x1 y1 rad bg bdr bpx clip))
-                       ((5) (frc! buf w h x0 y0 x1 y1 (if (fx= (fxand bdr 255) 0) fg bdr) clip))
-                       ((1 2)
-                        (let* ((s2 (fxshl s 1)) (p2 (if (fx= slot 2) s2 0))
-                               ((ba !u8-vec) (if (fx= (fxand bg 255) 0) buf (fill-rrect-clip! buf w h (fx- x0 p2) y0 (fx+ x1 p2) y1 (if (fx= slot 2) rad 0) bg clip)))
-                               (es (eff-slot f slot)) (slk (ws/imax s2 (lim/lim-fxd px 3)))
-                               (tclip (if (or (null (font-at f es)) (null (atlas-at f es)) (fx< raw-px 10)) clip (clip-inter clip (fx- x0 slk) cy0 (fx+ x1 slk) cy1)))
-                               ((bb !u8-vec) (draw-text-go! ba w h f slot px txt x0 y0 bh1 fg tclip)))
-                          (if (and ul0 (not txt?)) (paint-text-deco-go! bb w h x0 y0 (ws/imin bw1 (phys-w f slot px txt)) bh1 px 1 fg clip) bb)))
-                       ((4) (paint-input-box! buf w h s f slot px x0 y0 x1 y1 rad bg bdr bpx fg txt op clip))
-                       ((8)
-                        (let* ((tr (ws/imin rad (fxshr bh1 1)))
-                               ((ba !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 tr bg bdr (ws/imax 1 bpx) clip))
-                               (ix0 (fx+ x0 s)) (iy0 (fx+ y0 s)) (iy1 (fx- y1 s)) (iw (fx- (fx- x1 s) ix0)))
-                          (if (or (fx<= iw 0) (fx= fpx 0)) ba
-                            (let* ((bwf (if (fx< fpx 0) (ws/imin iw (ws/imax (fxshl s 4) (lim/lim-fxd iw 3)))
-                                          (ws/clampi (lim/lim-fxd (fx* iw (ws/imin fpx 100)) 100) (ws/imin iw (fx* 3 s)) iw)))
-                                   (bx0 (if (fx< fpx 0) (fx+ ix0 (fxshr (fx- iw bwf) 1)) ix0)))
-                              (fill-rrect-clip! ba w h bx0 iy0 (fx+ bx0 bwf) iy1 (ws/imin tr (fxshr (fx- iy1 iy0) 1)) fg clip)))))
-                       ((9)
-                        (let* ((g (w15/v15-parse-gradient txt))
-                               ((ba !u8-vec) (if (null g) buf (w15/v15-paint-gradient-rrect-bg! buf w h x0 y0 bw1 bh1 rad g bg0 op (not fxd) cx0 cy0 cx1 cy1))))
-                          (if (or (null g) (fx> bpx 0)) (surface-clip! ba w h x0 y0 x1 y1 rad (if (null g) bg 0) bdr bpx clip) ba)))
-                       ((10)
-                        (let ((svs (if fxd nil (w15/v15-parse-box-shadows txt))))
-                          (cond
-                            ((null svs) buf)
-                            (ul0 (let ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx)))
-                                   (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
-                                     (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) (ws/pos0 (fx- rad bpx)) svs op cx0 cy0 cx1 cy1))))
-                            (t (let ((oc (and (fx= op 255) (fx= (fxand bg0 255) 255))))
-                                 (w15/v15-paint-shadows-mode! buf w h x0 y0 bw1 bh1 svs nil op cx0 cy0 cx1 cy1
-                                   (if oc (fx+ x0 rad) 0) (if oc (fx+ y0 rad) 0) (if oc (fx- x1 rad) 0) (if oc (fx- y1 rad) 0)))))))
-                       (else
-                        (let* ((r1 (if (fx= k 3) (ws/imin rad (fxshr bh1 1)) rad))
-                               ((ba !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 r1 bg bdr bpx clip)))
-                          (draw-text-go! ba w h f slot px txt (fx+ x0 (ws/imax (if (fx= k 3) 0 (fx* 6 s)) (fxshr (fx- bw1 (phys-w f slot px txt)) 1)))
-                                         y0 bh1 fg (clip-inter clip x0 y0 x1 y1))))))))
+                  (if (or (fx>= cx0 cx1) (fx>= cy0 cy1) (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1))
+                    buf
+                    (let* ((rad (scq rad0 q))
+                           (bw1 (fx- x1 x0))
+                           (bh1 (fx- y1 y0))
+                           (bpx (if (fx> bpx0 0) (ws/imax 1 (scq bpx0 q)) 0))
+                           (bg (with-op bg0 op))
+                           (bdr (with-op bdr0 op))
+                           (fg (with-op fg0 op))
+                           (fxd (fx> (fxand bm 131072) 0)))
+                      (case k
+                        ((0)
+                         (surface-clip! (if (and sh0 (fx= (fxand bg 255) 255)) (shadow-clip-go! buf w h x0 y0 x1 y1 rad s op clip) buf)
+                                        w h x0 y0 x1 y1 rad bg bdr bpx clip))
+                        ((5) (frc! buf w h x0 y0 x1 y1 (if (fx= (fxand bdr 255) 0) fg bdr) clip))
+                        ((1 2)
+                         (let* ((s2 (fxshl s 1)) (p2 (if (fx= slot 2) s2 0))
+                                ((ba !u8-vec) (if (fx= (fxand bg 255) 0) buf (fill-rrect-clip! buf w h (fx- x0 p2) y0 (fx+ x1 p2) y1 (if (fx= slot 2) rad 0) bg clip)))
+                                (es (eff-slot f slot)) (slk (ws/imax s2 (lim/lim-fxd px 3)))
+                                (tclip (if (or (null (font-at f es)) (null (atlas-at f es)) (fx< raw-px 10)) clip (clip-inter clip (fx- x0 slk) cy0 (fx+ x1 slk) cy1))))
+                           (draw-text-go! ba w h f slot px txt x0 y0 bh1 fg tclip (fx> bpx0 0))))
+                        ((4) (paint-input-box! buf w h s f slot px x0 y0 x1 y1 rad bg bdr bpx fg txt op clip))
+                        ((8)
+                         (let* ((tr (ws/imin rad (fxshr bh1 1)))
+                                ((ba !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 tr bg bdr (ws/imax 1 bpx) clip))
+                                (ix0 (fx+ x0 s)) (iy0 (fx+ y0 s)) (iy1 (fx- y1 s)) (iw (fx- (fx- x1 s) ix0)))
+                           (if (or (fx<= iw 0) (fx= fpx 0)) ba
+                             (let* ((bwf (if (fx< fpx 0) (ws/imin iw (ws/imax (fxshl s 4) (lim/lim-fxd iw 3)))
+                                           (ws/clampi (lim/lim-fxd (fx* iw (ws/imin fpx 100)) 100) (ws/imin iw (fx* 3 s)) iw)))
+                                    (bx0 (if (fx< fpx 0) (fx+ ix0 (fxshr (fx- iw bwf) 1)) ix0)))
+                               (fill-rrect-clip! ba w h bx0 iy0 (fx+ bx0 bwf) iy1 (ws/imin tr (fxshr (fx- iy1 iy0) 1)) fg clip)))))
+                        ((9)
+                          (let* ((bc? (and (fx> (len txt) 2) (fx= (lim/lim-b-at txt 0) 2)))
+                                 (sep (if bc? (bytes-find-byte txt 1 3) -1))
+                                 (pk (if bc? (u-go txt 1 (if (fx< sep 0) (len txt) sep) 0) 0))
+                                 (bgc (fxand pk 7))
+                                 (it (pk-scq pk 3 q))
+                                 (ir (pk-scq pk 15 q))
+                                 (ib (pk-scq pk 27 q))
+                                 (il (pk-scq pk 39 q))
+                                 (im (ws/imax (ws/imax it ib) (ws/imax il ir)))
+                                 (irad (if bc? (ws/pos0 (fx- rad im)) rad))
+                                 (bx0 (fx+ x0 il))
+                                 (by0 (fx+ y0 it))
+                                 (bx1 (fx- x1 ir))
+                                 (by1 (fx- y1 ib))
+                                 (gs (if bc? (if (and (fx>= sep 0) (fx< (fx+ sep 1) (len txt))) (sub txt (fx+ sep 1) (len txt)) "") txt))
+                                 (g (if (fx= (len gs) 0) nil (w15/v15-parse-gradient gs)))
+                                 ((ba !u8-vec)
+                                  (cond ((fx= bgc 4) (surface-clip! buf w h x0 y0 x1 y1 rad 0 bg im clip))
+                                        ((or (fx<= bx1 bx0) (fx<= by1 by0)) buf)
+                                        ((not (null g)) (w15/v15-paint-gradient-rrect-bg! buf w h bx0 by0 (fx- bx1 bx0) (fx- by1 by0) irad g bg0 op (not fxd) cx0 cy0 cx1 cy1))
+                                        (bc? (fill-rrect-clip! buf w h bx0 by0 bx1 by1 irad bg clip)) (t buf)))
+                                 (no-g (and (not bc?) (null g))))
+                            (if (or no-g (fx> bpx 0)) (surface-clip! ba w h x0 y0 x1 y1 rad (if no-g bg 0) bdr bpx clip) ba)))
+                        ((10)
+                         (let ((svs (if fxd nil (w15/v15-parse-box-shadows txt))))
+                           (cond
+                             ((null svs) buf)
+                             (ul0 (let ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx)))
+                                    (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
+                                      (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) (ws/pos0 (fx- rad bpx)) svs op cx0 cy0 cx1 cy1))))
+                             (t (let ((oc (or (fx> (fxand bg0 255) 0) (fx> bpx 0))))
+                                  (w15/v15-paint-shadows-mode! buf w h x0 y0 bw1 bh1 svs nil op cx0 cy0 cx1 cy1
+                                    (if oc (fx+ x0 rad) 0) (if oc (fx+ y0 rad) 0) (if oc (fx- x1 rad) 0) (if oc (fx- y1 rad) 0)))))))
+                        (else
+                         (let* ((r1 (if (fx= k 3) (ws/imin rad (fxshr bh1 1)) rad))
+                                ((ba !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 r1 bg bdr bpx clip)))
+                           (draw-text-go! ba w h f slot px txt (fx+ x0 (ws/imax (if (fx= k 3) 0 (fx* 6 s)) (fxshr (fx- bw1 (phys-w f slot px txt)) 1)))
+                                          y0 bh1 fg (clip-inter clip x0 y0 x1 y1) nil)))))))
                 (deco (if txt? (cond (sh0 2) (ul0 1) (t 0)) 0)))
            (cond ((fx> deco 0) (paint-text-deco-go! b1 w h x0 y0 (fx- x1 x0) (fx- y1 y0) px deco fg0 clip))
-                 ((and ta-ok? (fx= bdr0 627297279) (or (fx= k 3) (fx= k 4))) (paint-focus-ring-go! b1 w h x0 y0 x1 y1 s 627297279 clip)) (t b1)))))))
-
-  ;; Paint one visible display box from its unpacked fields in physical pixels (q = dpr-q4), strictly clipped to `clip`.
-  (def- paint-box-fields! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f PaintFonts)
-                          (k i64) (bx i64) (by i64) (bw i64) (bh i64)
-                          (bg0 i64) (fg0 i64) (bdr0 i64) (bpx0 i64) (rad0 i64)
-                          (slot i64) (fpx i64) (txt str) (ul bool) (sh bool) (op i64) (clip r/ClipRect)) -> !u8-vec
-    (let ((whq (fxor (ws/clampi w 0 16383) (fxor (fxshl (ws/clampi h 0 16383) 14) (fxshl (ws/clampi q 0 255) 28))))
-          (bm (fxor (fxand k 15) (fxor (fxshl (fxand slot 7) 4) (fxor (fxshl (ws/clampi op 0 255) 7)
-                (fxor (if ul 32768 0) (fxor (if sh 65536 0) (fxor (fxshl (ws/clampi bpx0 0 1023) 18)
-                  (fxor (fxshl (ws/clampi rad0 0 1023) 28) (fxshl (ws/clampi (fx+ fpx 1) 0 2047) 38))))))))))
-      (paint-box-pk! buf whq scroll f bx by bw bh bg0 fg0 bdr0 bm txt clip)))
-
-  ;; Paint a decoded bitmap asset at CSS px rect (ix, iy, iw, ih) scaled by q = dpr-q4 with opacity and corner radius.
-  (def- paint-img-styled! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64)
-                          (ix i64) (iy i64) (iw i64) (ih i64) (bm pt/BitmapAsset)
-                          (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
-    (let ((x0 (scq ix q)) (y0 (scq (fx- iy scroll) q)) (x1 (scq (fx+ ix iw) q)) (y1 (scq (fx- (fx+ iy ih) scroll) q)))
-      (wm/web-blit-image-styled! buf w h x0 y0 (ws/imax 1 (fx- x1 x0)) (ws/imax 1 (fx- y1 y0)) bm op (scq rad0 q) clip)))
+                 ((and (fx= bdr0 627297279) (or (fx= k 3) (fx= k 4))) (paint-focus-ring-go! b1 w h x0 y0 x1 y1 s 627297279 clip)) (t b1)))))))
 
   ;; --- Bounded inline image/SVG predecoding, URL fast-path resolution, whitespace & control JSON helpers ---
 
@@ -697,21 +701,16 @@
   (def mask-pwd ((n i64) (sb !strbuf)) -> str
     (if (fx<= n 0) (strbuf-to-str sb) (mask-pwd (fx- n 1) (strbuf-push-byte! sb 42))))
 
-  ;; Push `nd`'s children onto predecode worklist `work` at `depth + 1` (non-recursive so `predecode-work` stays O(1)-stack self-tail-recursive).
-  (def- predecode-push ((work (list (pair lh/LegacyNode i64))) (nd lh/LegacyNode) (depth i64)) -> (list (pair lh/LegacyNode i64))
-    (let ((cs (lh/legacynode-children nd)))
-      (if (null cs) work (push-predecode-kids (reverse cs) (fx+ depth 1) work))))
-
-  ;; Synthesize bounded fallback inline `<svg>` bitmap asset, returning `(m1 . st1)` (`st = cnt:5 | att:6 | si:6 | di:6 | px:23`).
-  (def- predecode-synth ((nd lh/LegacyNode) (m (map str pt/BitmapAsset)) (st i64) (attrs (map str str)) (key str)) -> (pair (map str pt/BitmapAsset) i64)
+  ;; Synthesize bounded fallback inline `<svg>` bitmap asset, returning `(values m1 st1)` (`st = cnt:5 | att:6 | si:6 | di:6 | px:23`).
+  (def- predecode-synth ((nd lh/LegacyNode) (m (map str pt/BitmapAsset)) (st i64) (attrs (map str str)) (key str)) -> (values (map str pt/BitmapAsset) i64)
     (let* ((rw (ws/clampi (lim/lim-fxd (css/css-milli (ws/gs-or attrs "width" "32")) 1000) 1 4096))
            (rh (ws/clampi (lim/lim-fxd (css/css-milli (ws/gs-or attrs "height" "32")) 1000) 1 4096))
            (bpx (fx* rw rh)))
       (if (and (fx< (fxand st 31) 24) (fx<= (fx+ (fxshr st 23) bpx) 4194304))
         (let* ((bw (ws/clampi rw 1 64)) (bh (ws/clampi rh 1 64))
                (bm (pt/make-bitmapasset (lh/legacynode-dom-id nd) "svg" 1 bw bh (u8-vec-make (fxshl (fx* bw bh) 2) 128))))
-          (cons (bm-ps m key bm) (fx+ st (fx+ 1 (fxshl bpx 23)))))
-        (cons m st))))
+          (values (bm-ps m key bm) (fx+ st (fx+ 1 (fxshl bpx 23)))))
+        (values m st))))
 
   ;; Seed aggregate count and pixel budget from preloaded `imgs0` into packed `st` (`cnt:5 | px<<23`).
   (def- seed-imgs-budget ((ks (list str)) (m (map str pt/BitmapAsset)) (cnt i64) (px i64)) -> i64
@@ -723,7 +722,7 @@
   ;; True when an inline <svg> subtree contains external refs (`http://`, `https://`, `//`, `data:`, or `<script>`/`<foreignObject>`).
   (def- svg-unsafe-val? ((v str)) -> bool
     (let ((lo (bytes-ascii-downcase (ws/trim v))))
-      (or (ws/has-sub? lo "http://") (ws/has-sub? lo "https://") (ws/has-sub? lo "javascript:") (ws/has-sub? lo "data:")
+      (or (ws/has-any-sub-s? lo "http://|https://|javascript:|data:" 0 34)
           (and (fx>= (len lo) 2) (fx= (lim/lim-b-at lo 0) 47) (fx= (lim/lim-b-at lo 1) 47)))))
 
   (def- svg-node-unsafe? ((nd lh/LegacyNode) (depth i64)) -> bool
@@ -751,27 +750,29 @@
   (def- predecode-work ((work (list (pair lh/LegacyNode i64))) (m (map str pt/BitmapAsset)) (st i64)) -> (map str pt/BitmapAsset)
     (if (or (null work) (fx>= (fxand (fxshr st 5) 63) 32) (fx>= (fxand st 31) 24) (fx>= (fxshr st 23) 4194304)) m
       (let* ((item (car work)) (nd (car item)) (depth (cdr item)) (rest (cdr work))
-             (tg (lh/legacynode-tag nd)) (svg? (and (fx<= depth 96) (lim/lim-se? tg "svg")))
-             (pr (cond
-                   (svg?
-                    (let* ((id-s (lim/lim-i64->str (lh/legacynode-dom-id nd))) (inl-k (cat "inline-svg:" id-s))
-                           (seq-k (cat "iseq:" (lim/lim-i64->str (fxand (fxshr st 11) 63)))) (s1 (fx+ st 2080)))
-                      (cond ((svg-node-unsafe? nd 0) (cons m s1))
-                            ((bm-hs m seq-k) (cons (bm-ps m inl-k (bm-gs m seq-k)) s1))
-                            ((or (bm-hs m inl-k) (bm-hs m (cat "svg:" id-s))) (cons m s1))
-                            (t (predecode-synth nd m s1 (lh/legacynode-attrs nd) inl-k)))))
-                   ((and (fx<= depth 96) (lim/lim-se? tg "img"))
-                    (let* ((attrs (lh/legacynode-attrs nd)) (src (ws/trim (ws/gs attrs "src"))) (sl (len src))
-                           (lo (if (and (fx>= sl 11) (fx<= sl (wm/WEB-INLINE-DATA-URI-CAP))) (bytes-ascii-downcase (sub src 0 (ws/imin sl 18))) "")))
-                      (if (not (and (fx>= (len lo) 11) (string-eq-at lo 0 "data:image/"))) (cons m st)
-                        (let ((dk (cat "idata:" (lim/lim-i64->str (fxand (fxshr st 17) 63)))) (s1 (fx+ st 131104)))
-                          (cond ((bm-hs m src) (cons m s1))
-                                ((bm-hs m dk) (cons (bm-ps m src (bm-gs m dk)) s1))
-                                ((and (lim/lim-se? lo "data:image/svg+xml") (not (svg-unsafe-val? (sub src 18 sl))))
-                                 (predecode-synth nd m s1 attrs src))
-                                (t (cons m s1)))))))
-                   (t (cons m st)))))
-        (predecode-work (if (or (fx> depth 96) svg?) rest (predecode-push rest nd depth)) (car pr) (cdr pr)))))
+             (tg (lh/legacynode-tag nd)) (svg? (and (fx<= depth 96) (lim/lim-se? tg "svg"))))
+        (bind (m1 s1)
+          (cond
+            (svg?
+             (let* ((id-s (lim/lim-i64->str (lh/legacynode-dom-id nd))) (inl-k (cat "inline-svg:" id-s))
+                    (seq-k (cat "iseq:" (lim/lim-i64->str (fxand (fxshr st 11) 63)))) (st1 (fx+ st 2080)))
+               (cond ((svg-node-unsafe? nd 0) (values m st1))
+                     ((bm-hs m seq-k) (values (bm-ps m inl-k (bm-gs m seq-k)) st1))
+                     ((or (bm-hs m inl-k) (bm-hs m (cat "svg:" id-s))) (values m st1))
+                     (t (predecode-synth nd m st1 (lh/legacynode-attrs nd) inl-k)))))
+            ((and (fx<= depth 96) (lim/lim-se? tg "img"))
+             (let* ((attrs (lh/legacynode-attrs nd)) (src (ws/trim (ws/gs attrs "src"))) (sl (len src))
+                    (lo (if (and (fx>= sl 11) (fx<= sl (wm/WEB-INLINE-DATA-URI-CAP))) (bytes-ascii-downcase (sub src 0 (ws/imin sl 18))) "")))
+               (if (not (and (fx>= (len lo) 11) (string-eq-at lo 0 "data:image/"))) (values m st)
+                 (let ((dk (cat "idata:" (lim/lim-i64->str (fxand (fxshr st 17) 63)))) (st1 (fx+ st 131104)))
+                   (cond ((bm-hs m src) (values m st1))
+                         ((bm-hs m dk) (values (bm-ps m src (bm-gs m dk)) st1))
+                         ((and (lim/lim-se? lo "data:image/svg+xml") (not (svg-unsafe-val? (sub src 18 sl))))
+                          (predecode-synth nd m st1 attrs src))
+                         (t (values m st1)))))))
+            (t (values m st)))
+          (let ((w1 (if (or (fx> depth 96) svg?) rest (let ((cs (lh/legacynode-children nd))) (if (null cs) rest (push-predecode-kids (reverse cs) (fx+ depth 1) rest))))))
+            (predecode-work w1 m1 s1))))))
 
   ;; Bounded pre-resolve preloaded inline `data:image/*` and `<svg>` bitmaps from `imgs0`.
   (def predecode-inline-imgs ((root lh/LegacyNode) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits)
@@ -810,7 +811,7 @@
             (cat pfx raw)
             (let ((unsafe (if (or (fx>= (bytes-find-byte "/#?" 0 b0) 0) (and (fx>= n 8) (string-eq-at raw 0 "https://")) (and (fx>= n 7) (string-eq-at raw 0 "http://"))) nil
                             (let ((lo (bytes-ascii-downcase raw)))
-                              (or (ws/has-sub? lo "javascript:") (ws/has-sub? lo "vbscript:")
+                              (or (ws/has-any-sub-s? lo "javascript:|vbscript:" 0 21)
                                   (and (fx>= (len lo) 5) (or (string-eq-at lo 0 "data:") (string-eq-at lo 0 "file:"))))))))
               (if unsafe ""
                 (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
@@ -870,22 +871,26 @@
            (a2 (cons sp a1)))
       (if (fx< b n) (cons (mk-tn (sub txt b n)) a2) a2)))
 
-  ;; Walk child list `cs` applying `:first-letter` style `decls` to the first formatted letter (recursing up to depth 12), returning `(next-st . new-kids)`.
-  (def- fl-walk-kids ((br (list (pair str str))) (hdoc h5/HtmlDoc) (cs (list lh/LegacyNode)) (decls str) (st i64) (dep i64) (acc (list lh/LegacyNode))) -> (pair i64 (list lh/LegacyNode))
+  ;; Walk child list `cs` applying `:first-letter` style `decls` to the first formatted letter (recursing up to depth 12), returning `(values next-st new-kids)`.
+  (def- fl-walk-kids ((br (list (pair str str))) (hdoc h5/HtmlDoc) (cs (list lh/LegacyNode)) (decls str) (st i64) (dep i64) (acc (list lh/LegacyNode))) -> (values i64 (list lh/LegacyNode))
     (if (or (null cs) (fx>= st 2))
-      (cons st (lim/lim-rev-cat acc cs))
-      (let* ((c (car cs)) (tg (lh/legacynode-tag c)) (rest (cdr cs)))
+      (values st (lim/lim-rev-cat acc cs))
+      (let* ((c (car cs))
+             (tg (lh/legacynode-tag c))
+             (rest (cdr cs)))
         (if (lim/lim-se? tg "#text")
           (let* ((tx (lh/legacynode-text c)) (sr (w13/v13-fl-split-range tx st)) (nst (car sr)) (rg (cdr sr)))
             (fl-walk-kids br hdoc rest decls nst dep
               (if (or (fx= nst 1) (fx= nst 2)) (fl-wrap-text tx (car rg) (cdr rg) decls acc) (cons c acc))))
           (let ((cm (if (or (ws/skip-tag? tg) (fx>= dep 12)) 1
                       (fxand (fxshr (w13/v13-fl-elem-kind br hdoc (lh/legacynode-dom-id c) tg (ws/gs (lh/legacynode-attrs c) "style")) 1) 3))))
-            (if (fx= cm 2) (cons 3 (lim/lim-rev-cat acc cs))
-              (let ((kr (if (fx= cm 1) (cons st c)
-                          (let ((r0 (fl-walk-kids br hdoc (lh/legacynode-children c) decls st (fx+ dep 1) nil)))
-                            (cons (car r0) (lh/make-legacynode tg (lh/legacynode-attrs c) (lh/legacynode-text c) (cdr r0) (lh/legacynode-dom-id c)))))))
-                (fl-walk-kids br hdoc rest decls (car kr) dep (cons (cdr kr) acc)))))))))
+            (cond
+              ((fx= cm 2) (values 3 (lim/lim-rev-cat acc cs)))
+              ((fx= cm 1)
+               (fl-walk-kids br hdoc rest decls st dep (cons c acc)))
+              (t
+               (bind (nst1 kids1) (fl-walk-kids br hdoc (lh/legacynode-children c) decls st (fx+ dep 1) nil)
+                 (fl-walk-kids br hdoc rest decls nst1 dep (cons (lh/make-legacynode tg (lh/legacynode-attrs c) (lh/legacynode-text c) kids1 (lh/legacynode-dom-id c)) acc))))))))))
 
   ;; Build synthetic `#text` or styled `<span style=sty>` node for evaluated pseudo-element `(has? . (txt . sty))`.
   (def- mk-pseudo-node ((pr (pair bool (pair str str)))) -> (? lh/LegacyNode)
@@ -907,7 +912,7 @@
                   (fx= (fxand (w13/v13-fl-elem-kind br hdoc nid (lh/legacynode-tag nd) (ws/gs (lh/legacynode-attrs nd) "style")) 1) 0)) k2
             (let ((fld (w13/v13-fl-match-decls br hdoc nid)))
               (if (fx= (len fld) 0) k2
-                (let ((fr (fl-walk-kids br hdoc k2 fld 0 0 nil))) (if (fx= (car fr) 2) (cdr fr) k2)))))))))
+                (bind (fst fk) (fl-walk-kids br hdoc k2 fld 0 0 nil) (if (fx= fst 2) fk k2)))))))))
 
   ;; --- Pure layout, control, find, and paint-budget helpers (extracted from browser.web_engine_core) ---
   ;; Map compact control kind code `0..7` to canonical `WebControl.kind` string.
@@ -922,29 +927,31 @@
                        (pgen i64) (fvs (map str str)) (ov (map str str))) -> (tuple str str str str)
     (let* ((gstr (cat3 (lim/lim-i64->str pgen) ":" (lim/lim-i64->str (lh/legacynode-dom-id nd))))
            (ctl-id (cat "n:" gstr)) (av (ws/gs attrs "value")) (sep (bytes-byte 1)))
-      (cond
-        ((fx= k 2)
-         (let* ((sr (w12/select-resolve-full nd ctl-id "" fvs ov)) (snxt (cdr (cdr sr))))
-           (vec ctl-id (car sr) (cat (car (cdr sr)) " v")
-                (if (fx> (len snxt) 0) (cat3 (w12/select-state-key ctl-id) sep snxt) (ws/sty-click st)))))
-        ((or (fx= k 3) (fx= k 4))
-         (let* ((rad? (fx= k 3)) (nm (ws/gs attrs "name"))
-                (ok (cat (if rad? "rad:" "chk:") (if (and rad? (fx> (len nm) 0)) nm ctl-id)))
-                (rv (if (fx> (len av) 0) av ctl-id))
-                (lv (cond ((ws/hs ov ok) (if rad? (if (lim/lim-se? (ws/gs ov ok) rv) "1" "0") (ws/gs ov ok)))
-                          ((ws/hs fvs ctl-id) (ws/gs fvs ctl-id))
-                          ((ws/hs attrs "checked") "1") (t "0")))
-                (on? (on-val? lv)))
-           (vec ctl-id lv (if on? (if rad? "o" "x") "") (cat3 ok sep (if rad? rv (if on? "0" "1"))))))
-        (t
-         (let* ((vk (if (fx= k 5) (cat "p:" gstr) ctl-id))
-                (lv (cond ((ws/hs fvs vk) (ws/gs fvs vk))
-                          ((fx= tk 6) (ws/text-of nd))
-                          ((fx= k 1) (let ((tx (ws/text-of nd))) (if (and (fx> (len tx) 0) (not (ws/has-sub? (bytes-ascii-downcase tx) "<script"))) tx av)))
-                          ((fx>= k 6) (ws/gs-or attrs "value" ty)) (t av)))
-                (disp (cond ((and (fx= k 5) (fx> (len lv) 0)) (mask-pwd (ws/imin (len lv) 24) (strbuf-new 24)))
-                            ((fx> (len lv) 0) lv) (t (ws/gs attrs "placeholder")))))
-           (vec ctl-id lv disp (ws/sty-click st)))))))
+      (bind (lv disp clk)
+        (cond
+          ((fx= k 2)
+           (let* ((sr (w12/select-resolve-full nd ctl-id "" fvs ov)) (snxt (cdr (cdr sr))))
+             (values (car sr) (cat (car (cdr sr)) " v")
+               (if (fx> (len snxt) 0) (cat3 (w12/select-state-key ctl-id) sep snxt) (ws/sty-click st)))))
+          ((or (fx= k 3) (fx= k 4))
+           (let* ((rad? (fx= k 3)) (nm (ws/gs attrs "name"))
+                  (ok (cat (if rad? "rad:" "chk:") (if (and rad? (fx> (len nm) 0)) nm ctl-id)))
+                  (rv (if (fx> (len av) 0) av ctl-id))
+                  (lv0 (cond ((ws/hs ov ok) (let ((ovv (ws/gs ov ok))) (if rad? (if (lim/lim-se? ovv rv) "1" "0") ovv)))
+                             ((ws/hs fvs ctl-id) (ws/gs fvs ctl-id))
+                             ((ws/hs attrs "checked") "1") (t "0")))
+                  (on? (on-val? lv0)))
+             (values lv0 (if on? (if rad? "o" "x") "") (cat3 ok sep (if rad? rv (if on? "0" "1"))))))
+          (t
+           (let* ((vk (if (fx= k 5) (cat "p:" gstr) ctl-id))
+                  (lv0 (cond ((ws/hs fvs vk) (ws/gs fvs vk))
+                             ((fx= tk 6) (ws/text-of nd))
+                             ((fx= k 1) (let ((tx (ws/text-of nd))) (if (and (fx> (len tx) 0) (not (ws/has-sub? (bytes-ascii-downcase tx) "<script"))) tx av)))
+                             ((fx>= k 6) (ws/gs-or attrs "value" ty)) (t av)))
+                  (dp0 (cond ((and (fx= k 5) (fx> (len lv0) 0)) (mask-pwd (ws/imin (len lv0) 24) (strbuf-new 24)))
+                             ((fx> (len lv0) 0) lv0) (t (ws/gs attrs "placeholder")))))
+             (values lv0 dp0 (ws/sty-click st)))))
+        (vec ctl-id lv disp clk))))
   ;; True when an inline run has visible content (not only collapsible whitespace; zero allocation).
   (def run-visible? ((run (list (pair lh/LegacyNode ws/Sty)))) -> bool
     (cond ((null run) nil) ((not (lim/lim-se? (lh/legacynode-tag (car (car run))) "#text")) t)
@@ -963,9 +970,9 @@
     (if (or (null xs) (fx<= (w13/abslayer-box-end (car xs)) n0)) (if (fx>= n0 0) (lim/lim-rev-cat acc xs) acc)
       (let ((a (car xs))) (push-abs (cdr xs) n0 dk (cons (w13/v13-abs-with-yb a (w13/abslayer-y a) (fx+ (w13/abslayer-box-start a) dk) (fx+ (w13/abslayer-box-end a) dk)) acc)))))
   ;; True when style `st` declares a non-identity CSS 2D `transform`.
-  (def has-tr? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx> (ws/sg0 st "tr_set") 0)))
+  (def has-tr? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx> (ws/sg0 st 132) 0)))
   ;; True when element style `st` introduces opacity strictly less than its parent.
-  (def own-op? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx< (ws/sty-op st) (ws/sg st "pop" (ws/sty-op st)))))
+  (def own-op? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx< (ws/sty-op st) (ws/sg st 145 (ws/sty-op st)))))
   ;; Select vertical shift (`sdy`, `bdy`, or `0`) from pin classification `pk`.
   (def pin-dy ((pk i64) (sdy i64) (bdy i64)) -> i64 (cond ((fx= pk 0) sdy) ((fx= pk 2) bdy) (t 0)))
   ;; Pack grid row-span metadata `(r1, rsp, ih)` into one integer.
@@ -976,18 +983,19 @@
       (cond ((or (fx< ac 2) (fx< cbh 0) (and sf? (fx< fr 0))) 0) ((fx= ac 2) (lim/lim-fxd fr 2)) ((fx= ac 3) fr) ((or (fx= ac 5) (fx= ac 6)) (ws/pos0 (lim/lim-fxd fr 2))) (t 0))))
   ;; True when `st`'s 2D transform depends on border-box height (`scaleY != 100%`, `%` `translateY`, or multi-op).
   (def tr-hdep? ((st ws/Sty)) -> bool
-    (let ((ts (if (ws/sty-has-box st) (ws/sg0 st "tr_set") 0))) (and (fx> ts 0) (or (fx= ts 2) (not (fx= (ws/sg0 st "tr_yp") 0)) (not (fx= (ws/sg st "tr_sy" 100) 100))))))
+    (let ((ts (if (ws/sty-has-box st) (ws/sg0 st 132) 0))) (and (fx> ts 0) (or (fx= ts 2) (not (fx= (ws/sg0 st 136) 0)) (not (fx= (ws/sg st 138 100) 100))))))
   ;; True when block element `tg` defers height-dependent 2D `transform` until row fixup.
   (def tr-defer? ((tg str) (st ws/Sty)) -> bool (and (not (lim/lim-se? tg "hr")) (tr-hdep? st)))
   ;; Stamp lossless CSS `order` DOM tie-breaking sequence ` _dord` onto `its`.
   (def tag-dord-seq ((its (list (pair lh/LegacyNode ws/Sty))) (j i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (reverse acc) (let ((it (car its))) (tag-dord-seq (cdr its) (fx+ j 1) (cons (cons (car it) (ws/sp (cdr it) " _dord" j)) acc)))))
+    (if (null its) (reverse acc) (let ((it (car its))) (tag-dord-seq (cdr its) (fx+ j 1) (cons (cons (car it) (ws/sp (cdr it) 159 j)) acc)))))
   ;; One unpremultiplied Porter-Duff src-over channel of `c` (`wa`) over `b` (`wb`) at bit shift `sh`.
   (def- pd-ch ((c i64) (b i64) (sh i64) (wa i64) (wb i64) (den i64)) -> i64
     (fxshl (lim/lim-fxd (fx+ (fx+ (fx* (fxand (fxshr c sh) 255) wa) (fx* (fxand (fxshr b sh) 255) wb)) (fxshr den 1)) den) sh))
   ;; Effective RGBA for `st`: exact Porter-Duff src-over compositing of gradient stop-0 over `bg` when ` __v15_grad` is present.
   (def bg-or-grad ((st ws/Sty)) -> i64
-    (let* ((b (ws/sg0 st "bg")) (gs (ws/svar st " __v15_grad")))
+    (let* ((b (ws/sg0 st 103)) (gs0 (ws/smeta st 1))
+           (gs (if (and (fx> (len gs0) 2) (fx= (lim/lim-b-at gs0 0) 2)) (sub gs0 (fx+ (bytes-find-byte gs0 1 3) 1) (len gs0)) gs0)))
       (if (fx= (len gs) 0) b
         (let ((g (w15/v15-parse-gradient gs)))
           (if (null g) b

@@ -129,11 +129,12 @@
             ((fx= (h5/htmldoc-quirks doc) 1)
              (let ((lcv (bytes-ascii-downcase cv)) (lcl (bytes-ascii-downcase cls))) (has-word-tok? lcv lcl 0 (len lcv) (len lcl))))
             (t (has-word-tok? cv cls 0 (len cv) (len cls))))))
-  ;; Step to nearest forward/backward element sibling of `c` within `rem` steps -> packed `((e + 1) << 30) | rem`.
-  (def- h5-step-elem ((m i64-vec) (c i64) (fwd? bool) (rem i64)) -> i64
+  ;; Step along sibling links of `c` within `rem` steps (`mode`: 0=prev-el, 1=next-el, 2=last-sib) -> packed `((e + 1) << 30) | rem`.
+  (def- h5-step-elem ((m i64-vec) (c i64) (mode i64) (rem i64)) -> i64
     (cond ((or (fx< c 0) (fx<= rem 0)) (_cu/imax 0 rem))
+          ((fx= mode 2) (let ((nx (nd m c 3))) (if (fx< nx 0) (fxor (fxshl (fx+ c 1) 30) rem) (h5-step-elem m nx 2 (fx- rem 1)))))
           ((nd-el? m c) (fxor (fxshl (fx+ c 1) 30) (fx- rem 1)))
-          (t (h5-step-elem m (nd m c (if fwd? 3 4)) fwd? (fx- rem 1)))))
+          (t (h5-step-elem m (nd m c (if (fx= mode 1) 3 4)) mode (fx- rem 1)))))
   ;; Count siblings of `c` with matching `(tag, ns)` along `fwd?`, stopping at 1 if `stop1?` -> packed `((acc + 1) << 30) | rem`.
   (def- h5-count-same ((m i64-vec) (c i64) (t0 i64) (ns i64) (fwd? bool) (stop1? bool) (acc i64) (rem i64)) -> i64
     (cond ((fx< c 0) (fxor (fxshl (fx+ acc 1) 30) rem)) ((fx<= rem 0) 0)
@@ -406,10 +407,6 @@
              (e1 (sres-e sr1)) (sc1 (sres-sc sr1)))
         (if (fx< e1 0) sr1
           (h5-sib-up cx pk rst (make-sres e1 (sres-rem sr1) (if (or (fx> e1 0) (fx> e0 0) (null rst)) (sc-put sc1 pk (fxshr tg0 3) e1) sc1)) depth)))))
-  ;; Walk `next` links from `c` to the last child -> packed `((last + 1) << 30) | rem` (`0` on exhaustion).
-  (def- h5-last-sib ((m i64-vec) (c i64) (rem i64)) -> i64
-    (cond ((fx< c 0) rem) ((fx<= rem 0) 0)
-          (t (let ((nx (nd m c 3))) (if (fx< nx 0) (fxor (fxshl (fx+ c 1) 30) rem) (h5-last-sib m nx (fx- rem 1)))))))
   ;; Look up or iteratively compute the earliest/latest sibling match for `parts` under parent `par` in `sc`.
   (def- h5-sib-get ((cx SelCtx) (par i64) (parts (list (pair i64 str)))
                     (fwd? bool) (depth i64) (rem i64) (sc SibCache) (stk (list (list (pair i64 str))))) -> SRes
@@ -422,7 +419,7 @@
             (let ((sr (if (fx>= hit 0) (make-sres hit rem1 sc)
                         (let* ((m (selctx-m cx)) (lc (if fwd? (nd m par 7) (m2-get (sibcache-edges sc) par -1)))
                                (need-l (and (not fwd?) (fx< lc 0)))
-                               (lp (if need-l (h5-last-sib m (nd m par 7) rem1) 0))
+                               (lp (if need-l (h5-step-elem m (nd m par 7) 2 rem1) 0))
                                (st (if need-l (fx- (fxshr lp 30) 1) lc)) (rem0 (if need-l (fxand lp 1073741823) rem1)))
                           (if (fx<= rem0 0) (make-sres -1 0 sc)
                             (let* ((r0 (h5-sib-edge cx st parts fwd? nil depth rem0 -1 sc)) (e0 (sres-e r0)))
@@ -463,7 +460,7 @@
                       ((and (fx= rel 4) (not multi?) (fx>= par 0) (fx> (nd m par 9) 16))
                        (h5-sib-cached cx anc par parts nil d1 rem sc))
                       (t (let* ((adj? (and (fx= rel 3) (not multi?)))
-                                (pk (if adj? (h5-step-elem m (nd m anc 3) t rem) (fxor (fxshl (fx+ (nd m anc (if (fx<= rel 2) 7 3)) 1) 30) rem)))
+                                (pk (if adj? (h5-step-elem m (nd m anc 3) 1 rem) (fxor (fxshl (fx+ (nd m anc (if (fx<= rel 2) 7 3)) 1) 30) rem)))
                                 (st0 (fx- (fxshr pk 30) 1)))
                            (match-has-stk? cx anc (if (fx>= st0 0) (list (cons st0 (not adj?))) nil)
                              (or (fx= rel 1) multi?) parts d1 (fxand pk 1073741823) sc))))))
@@ -548,10 +545,10 @@
     (cond
       ((fx< (len nm) 2) 0)
       (fn?
-       (let ((k (lim/tbl-u8 ";nth-child=10;nth-last-child=10;nth-of-type=11;nth-last-of-type=11;nth-col=20;nth-last-col=20;not=12;is=13;where=13;matches=13;-webkit-any=13;has=14;lang=15;dir=16;host=18;host-context=18;current=18;state=19;heading=19;active-view-transition-type=19;" nm)))
+       (let ((k (lim/tbl-c ";nth-child=-;nth-last-child=-;nth-of-type=.;nth-last-of-type=.;nth-col=7;nth-last-col=7;not=/;is=0;where=0;matches=0;-webkit-any=0;has=1;lang=2;dir=3;host=5;host-context=5;current=5;state=6;heading=6;active-view-transition-type=6;" nm)))
          (if (fx< k 0) 0 k)))
       (t
-       (let ((k (lim/tbl-u8 ";root=01;scope=01;empty=02;first-child=03;last-child=03;only-child=03;first-of-type=04;last-of-type=04;only-of-type=04;defined=05;checked=06;disabled=07;enabled=08;link=09;any-link=09;open=21;required=23;optional=24;" nm)))
+       (let ((k (lim/tbl-c ";root=$;scope=$;empty=%;first-child=&;last-child=&;only-child=&;first-of-type=';last-of-type=';only-of-type=';defined=(;checked=);disabled=*;enabled=+;link=,;any-link=,;open=8;required=:;optional=;;" nm)))
          (cond ((fx>= k 0) k)
                ((lim/tbl-has? ";before;after;first-letter;first-line;" nm) 22)
                ((lim/tbl-has? ";active;active-view-transition;autofill;blank;buffering;closed;current;default;focus;focus-visible;focus-within;fullscreen;future;has-slotted;heading;host;hover;in-range;indeterminate;invalid;local-link;modal;muted;out-of-range;past;paused;picture-in-picture;placeholder-shown;playing;popover-open;read-only;read-write;seeking;stalled;target;target-current;target-within;user-invalid;user-valid;valid;visited;volume-locked;xr-overlay;-webkit-autofill;" nm) 17)
@@ -609,7 +606,8 @@
            (let ((ni
                    (cond
                      ((fx= b 31) (if (fx= (sel-sep-kind s (fx+ i 1) n) 1) (fx+ i 1) -1))
-                     ((fx= b 42) (fx+ i 1))
+                     ((fx= b 42) (if (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 124))
+                                   (if (fx= (lim/lim-b-at s (fx+ i 2)) 42) (fx+ i 3) (fx+ i 2)) (fx+ i 1)))
                      ((or (fx= b 46) (fx= b 35))
                       (let* ((e (simple-tok-end s (fx+ i 1) n)) (want (css/css-unesc-ident (sub s (fx+ i 1) e)))
                              (ok (if (fx= b 46) (h5-has-class? doc nid want)
@@ -672,7 +670,7 @@
                              (if (fx= comb 3) (fx= (nd m nid 8) (fx+ (nd m anc 8) 1)) (fx> (nd m nid 8) (nd m anc 8)))))
                        (t nil)) rem1 sc1))
               ((or (fx= comb 2) (fx= comb 3))
-               (let* ((pk (if (fx= comb 3) (h5-step-elem m (nd m nid 4) nil rem1) (fxor (fxshl (if (and (fx>= par 0) (nd-el? m par)) (fx+ par 1) 0) 30) rem1)))
+               (let* ((pk (if (fx= comb 3) (h5-step-elem m (nd m nid 4) 0 rem1) (fxor (fxshl (if (and (fx>= par 0) (nd-el? m par)) (fx+ par 1) 0) 30) rem1)))
                       (nx (fx- (fxshr pk 30) 1)) (r2 (fxand pk 1073741823)))
                  (if (and (fx>= nx 0) (not (fx= nx anc))) (match-parts? cx nx rest depth r2 anc sc1) (mrf r2 sc1))))
               ((fx= comb 1) (match-anc-any? cx par rest depth rem1 anc sc1))
@@ -728,7 +726,12 @@
            (let ((e (sel-ident-end s (fx+ i 1) n))) (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep))))
           ((fx> (comb-id b) 1) (and (not (fx= st 2)) (sel-arm-valid-go s (fx+ i 1) n 2 dep)))
           ((_cu/ws?-2 b) (sel-arm-valid-go s (fx+ i 1) n (if (fx= st 2) 2 1) dep))
-          ((fx= b 42) (and (not (fx= st 0)) (sel-arm-valid-go s (fx+ i 1) n 0 dep)))
+          ((fx= b 42) (and (not (fx= st 0))
+                        (if (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 124))
+                          (let ((c2 (lim/lim-b-at s (fx+ i 2))))
+                            (if (fx= c2 42) (sel-arm-valid-go s (fx+ i 3) n 0 dep)
+                              (let ((e (sel-ident-end s (fx+ i 2) n))) (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep)))))
+                          (sel-arm-valid-go s (fx+ i 1) n 0 dep))))
           ((not (fx= st 0)) (let ((e (sel-ident-end s i n))) (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep))))
           (t nil)))))
   ;; Validate comma-separated CSS selector list `s[i, n)` (allowing leading `>+~` when `rel?` is true).

@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_wpt_reftests.aln -- Gate 25: Spec Conformance & Monotonic Layout Ratchet (297 checks)
+;;; tests/browser/test_browser_wpt_reftests.aln -- Gate 25: Spec Conformance & Monotonic Layout Ratchet (387 checks)
 ;;; Four-pillar deterministic offline browser regression & conformance suite:
 ;;;   1. 69 official WPT CSS reftests across all 14 core CSS suites (github.com/web-platform-tests/wpt @ 3d7a5a5c)
 ;;;      checking exact 0-pixel diff at 800x600 RGBA AND >= 100 non-white pixels (guarding against blank-page passes).
@@ -3198,9 +3198,9 @@
                       (fx= (ws/sty-fs (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "2em " r99-fpad "sans-serif") nil)) 800)) 32)
                       (fx= (ws/sty-fs (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "200% " r99-fpad "sans-serif") nil)) 800)) 32)))
          (r99-t64 (rep-str "37px " 64 (strbuf-new 340)))
-         (r99-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "37px") nil)) 800) "gtr" -1) -2)
-                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "@@bogus") nil)) 800) "gtr" -1) -1)
-                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "repeat(") nil)) 800) "gtr" -1) -1)))
+         (r99-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "37px") nil)) 800) 114 -1) -2)
+                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "@@bogus") nil)) 800) 114 -1) -1)
+                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "repeat(") nil)) 800) 114 -1) -1)))
          (r99-bsu (car (render-rgba (cat "<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#d2d2d2;--rd:6px;--bw:1px}.row{display:flex;flex-wrap:wrap}.row>*{max-width:100%}.col-auto{flex:0 0 auto}.card{--c1:var(--bg);--c2:var(--bd);--c3:calc(var(--rd) - var(--bw));background:var(--c1);border:1px solid var(--c2);height:4px}</style><ul>" (mk-li-uniq 0 300 (strbuf-new 10000)) "</ul><div class='row'>" (mk-bs-uniq 0 1000 (strbuf-new 90000)) "</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>") 40 40 lims)))
          (p (check (and r99-pr r99-sh-eq r99-fn r99-gtr
                         (fx= (funcall px-w r99-bgi-ok 60 15 15) 16777215)
@@ -3216,10 +3216,10 @@
          (r100-f1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "20px " r99-fpad "sans-serif") nil) (css/make-cssdecl "font-size" "bogus" nil)) 800))
          (r100-f2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font-weight" "bold" nil) (css/make-cssdecl "font" "20px sans-serif" nil)) 800))
          (r100-t70 (rep-str "37px " 70 (strbuf-new 360)))
-         (r100-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "nonsense") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(bogus)") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(auto-fill, 10px) repeat(auto-fill, 10px)") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "[a\\@b] 37px") nil)) 800) "gtr" -1) -2)))
+         (r100-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "nonsense") nil)) 800) 114 -1) -1)
+                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(bogus)") nil)) 800) 114 -1) -1)
+                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(auto-fill, 10px) repeat(auto-fill, 10px)") nil)) 800) 114 -1) -1)
+                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "[a\\@b] 37px") nil)) 800) 114 -1) -2)))
          (r100-pr (and (fx= (w14/v14-progress-pct "1e-9999999" "1") 0) (fx= (w14/v14-progress-pct "0e-9999999" "1") 0)
                        (fx= (w14/v14-progress-pct "1e-999999999999" "1") 0) (fx= (w14/v14-progress-pct "1e-320" "3e-320") 33)
                        (fx= (w14/v14-progress-pct "1.0182246271681087e+307" "3.511119404027961e+307") 29)
@@ -3251,7 +3251,7 @@
          (r101-sh-cc (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 0 3px currentcolor}</style><div></div>" 80 80 lims)))
          (r101-sh-calc (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:calc(2px + 2px) 4px 8px rgba(0,0,0,.4)}</style><div></div>" 80 80 lims)))
          (r101-sh-pct (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 50% #ff0000}</style><div></div>" 80 80 lims)))
-         (r101-par24 (ws/sp (ws/root-style nil) "fs" 24))
+         (r101-par24 (ws/sp (ws/root-style nil) 9 24))
          (r101-f-neg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" "20px sans-serif" nil) (css/make-cssdecl "font-size" "-5px" nil)) 800))
          (r101-f-var (ws/apply-decls r101-par24 (list (css/make-cssdecl "font-size" "20px" nil) (css/make-cssdecl "font-size" "var(--undef)" nil)) 800))
          (r101-f-nfam (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font-weight" "bold" nil) (css/make-cssdecl "font" "20px" nil)) 800))
@@ -3806,6 +3806,180 @@
               lims p)))
     p))
 
+;; Wave 7 WebKit parity regression reftests: subgrid, stretch, contain-intrinsic-size, floats/clearance,
+;; self-collapsing margins, run-in, relpos tables, overflow:clip, bidi, 3D transforms, background-clip, Values 4 (22 checks).
+(def- run-wave7-webkit-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 1. CSS Subgrid columns inherit parent explicit column track sizes (`40px 60px`).
+         (p (check-wpt "w7-subgrid-columns-inherit-tracks" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-columns:40px 60px;width:100px\"><div style=\"grid-column:1 / span 2;display:grid;grid-template-columns:subgrid\"><div style=\"height:20px;background:#008000\"></div><div style=\"height:20px;background:#0000ff\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:60px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 2. CSS Sizing 4 `width: stretch` fills containing block minus margins.
+         (p (check-wpt "w7-sizing4-width-stretch" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"width:stretch;margin:0 10px;height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin-left:10px;width:100px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 3. CSS Sizing 4 `height: stretch` fills definite containing block height.
+         (p (check-wpt "w7-sizing4-height-stretch" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:80px\"><div style=\"width:40px;height:stretch;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:80px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 4. `contain: size; contain-intrinsic-size: 50px 30px` sizes empty block without being skipped as self-collapsing.
+         (p (check-wpt "w7-contain-intrinsic-size-empty-block" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"contain:size;contain-intrinsic-size:50px 30px;width:50px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:50px;height:30px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 5. Self-collapsing zero-height block passes through CSS2.1 §8.3.1 margin collapse (`max(20, 30) = 30`).
+         (p (check-wpt "w7-css2-self-collapsing-margin-passthrough" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;margin-bottom:20px;background:#008000\"></div><div style=\"margin:15px 0\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 6. Empty `aspect-ratio: 1` div is NOT skipped by self-collapsing pass-through.
+         (p (check-wpt "w7-empty-aspect-ratio-not-self-collapsing" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;aspect-ratio:1;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 7. CSS2 `clear: left` clears a preceding left float (`y = 40`).
+         (p (check-wpt "w7-css2-float-clear-left" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"float:left;width:40px;height:40px;background:#008000\"></div><div style=\"clear:left;width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 8. CSS2 `display: run-in` merges inline into following block box.
+         (p (check-wpt "w7-css2-display-run-in" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:run-in;color:#008000\">Hi </div><div style=\"color:#008000\">there</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">Hi there</div></body></html>"
+              lims p))
+         ;; 9. Table `tr` `position: relative; left: 20px; top: 10px` shifts row cells.
+         (p (check-wpt "w7-relpos-table-row" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><tr style=\"position:relative;left:20px;top:10px\"><td style=\"width:40px;height:20px;padding:0;background:#008000\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 20px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 10. `overflow: clip` clips overflowing child cleanly without scrollbars.
+         (p (check-wpt "w7-overflow-clip-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px;overflow:clip\"><div style=\"width:80px;height:60px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 11. `unicode-bidi: bidi-override; direction: rtl` reverses ASCII character order (`abc` -> `cba`).
+         (p (check-wpt "w7-unicode-bidi-override-rtl" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;unicode-bidi:bidi-override;color:#008000\">abc</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;color:#008000\">cba</div></body></html>"
+              lims p))
+         ;; 12. U+00AD soft hyphen is stripped in non-breaking text (`foo\u00ADbar` == `foobar`).
+         (p (check-wpt "w7-soft-hyphen-strip" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">foo&#x00AD;bar</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">foobar</div></body></html>"
+              lims p))
+         ;; 13. CSS Transforms 2: `rotateY(180deg)` with `backface-visibility: hidden` culls the box completely.
+         (p (check-wpt "w7-transforms2-backface-hidden-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;transform:rotateY(180deg);backface-visibility:hidden\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 14. CSS Transforms 2: `scale(0)` culls a zero-area transformed element.
+         (p (check-wpt "w7-transforms2-scale-zero-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;transform:scale(0)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 15. Individual `translate: 20px 10px` property offsets box identically to `transform: translate(20px, 10px)`.
+         (p (check-wpt "w7-transforms2-individual-translate" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000;translate:20px 10px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 20px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 16. `background-clip: content-box` clips background to content area inside padding & border.
+         (p (check-wpt "w7-background-clip-content-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;padding:10px;background:#008000;background-clip:content-box\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 10px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 17. `background-clip: padding-box` clips background inside border (excludes border area).
+         (p (check-wpt "w7-background-clip-padding-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;border:10px solid transparent;background:#008000;background-clip:padding-box\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 10px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 18. CSS Values 4 `Q` unit (`40Q` ~= `38px`, `96/2.54/40 = 0.94488px` -> `40Q = 38px`).
+         (p (check-wpt "w7-values4-quarter-mm-q-unit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40Q;height:20px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:38px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 19. CSS Values 4 `lh` unit (`line-height: 25px; height: 2lh` -> `50px`).
+         (p (check-wpt "w7-values4-lh-unit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;line-height:25px;height:2lh;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:50px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 20. CSS Values 4 `calc(50% + 10px)` resolves against parent width (`100px` -> `60px`).
+         (p (check-wpt "w7-values4-parent-calc-percent" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:100px\"><div style=\"width:calc(50% + 10px);height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 21. Universal namespace selector `*|div` matches HTML elements cleanly.
+         (p (check-wpt "w7-selectors-universal-namespace" nil
+              "<!doctype html><html><head><style>*|div{width:40px;height:20px;background:#008000}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 22. `all: unset` resets non-inherited props while preserving `direction` & `unicode-bidi` per CSS Cascade 5 §3.1.
+         (p (check-wpt "w7-cascade-all-preserves-unicode-bidi" nil
+              "<!doctype html><html><head><style>div{direction:rtl;unicode-bidi:bidi-override;background:#ff0000;all:unset;display:block;color:#008000}</style></head><body style=\"margin:0;background:#fff\"><div>abc</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;color:#008000\">cba</div></body></html>"
+              lims p)))
+    p))
+
+;; Wave 7 Adversarial Audit Regression Checks (11 checks: self-collapse edge cases, mixed-sign margins, bidi plaintext/all-inherit, subgrid override, contain gating, overflow:clip BFC, standalone scale, *|div specificity).
+(def- run-wave7-audit-regressions ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         ;; 1. `contain-intrinsic-size` without size containment does NOT inflate auto height.
+         (p (check-wpt "w7a-contain-intrinsic-no-contain" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"contain-intrinsic-size:50px 30px;width:50px;background:#ff0000\"></div><div style=\"width:50px;height:20px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:50px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 2. `<hr>` and blockified `<img alt>` are never dropped as self-collapsing empty blocks.
+         (r-hr (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><hr><img alt=\"Hi\" style=\"display:block\"></body></html>" 400 200 lims))
+         (p (check (fx>= (len (we/webpage-boxes (cdr r-hr))) 2) "w7a-hr-and-block-img-rendered" p))
+         ;; 3. Empty block with `min-height: 50%` and non-zero margin is not dropped by self-collapse fast path.
+         (p (check-wpt "w7a-min-height-pct-not-self-collapsed" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"height:100px\"><div style=\"width:40px;min-height:50%;margin:10px 0;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:50px;margin:10px 0;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 4. Empty block with `min-height: stretch` and non-zero margin is not dropped by self-collapse fast path.
+         (p (check-wpt "w7a-min-height-stretch-not-self-collapsed" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"height:80px\"><div style=\"width:40px;min-height:stretch;margin:10px 0;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:80px;margin:10px 0;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 5. CSS 2.1 §8.3.1 mixed-sign margin collapse: +20, -10 (self-collapsing), +30 -> max(20,30) + (-10) = 20px.
+         (p (check-wpt "w7a-mixed-sign-margin-collapse" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;margin-bottom:20px;background:#008000\"></div><div style=\"margin-top:-10px;margin-bottom:0\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;margin-top:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 6. Inline `unicode-bidi: bidi-override` inside `unicode-bidi: plaintext` block reverses text cleanly.
+         (p (check-wpt "w7a-plaintext-inline-bidi-override" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"unicode-bidi:plaintext;color:#008000\"><span style=\"direction:rtl;unicode-bidi:bidi-override\">abc</span></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">cba</div></body></html>"
+              lims p))
+         ;; 7. `all: inherit` does NOT inherit parent's `unicode-bidi` per CSS Cascade 5 §3.1.
+         (p (check-wpt "w7a-all-inherit-skips-unicode-bidi" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;unicode-bidi:bidi-override;color:#008000\"><div style=\"all:inherit;direction:ltr\">abc</div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">abc</div></body></html>"
+              lims p))
+         ;; 8. Later explicit `grid-template-rows` overrides earlier `grid-template-rows: subgrid`.
+         (p (check-wpt "w7a-subgrid-row-overridden-by-explicit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-rows:60px;width:40px\"><div style=\"display:grid;grid-template-rows:subgrid;grid-template-rows:20px\"><div style=\"background:#008000\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 9. `overflow: clip` does NOT establish a BFC (box starts at x=0 behind preceding left float).
+         (p (check-wpt "w7a-overflow-clip-not-bfc" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"float:left;width:40px;height:20px;background:#0000ff\"></div><div style=\"overflow:clip;width:80px;height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:20px;background:#008000\"><div style=\"width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 10. Standalone `scale: 0` culls a zero-area transformed element.
+         (p (check-wpt "w7a-standalone-scale-zero-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;scale:0\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 11. Universal namespace selector `*|div` has type specificity (0,0,1), tying and winning after `div`.
+         (p (check-wpt "w7a-universal-ns-type-specificity" nil
+              "<!doctype html><html><head><style>div{width:40px;height:20px;background:#ff0000}*|div{background:#008000}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p)))
+    p))
+
 (def main () -> i64 (!io !try)
   (let* ((lims (lim/browser-default-limits))
          (p 0)
@@ -3840,7 +4014,9 @@
          (p (run-wave5-webkit-parity lims p))
          (p (run-wave6-webkit-parity lims p))
          (p (run-wave6-r2-parity lims p))
-         (p (run-wave6-r3-parity lims p)))
+         (p (run-wave6-r3-parity lims p))
+         (p (run-wave7-webkit-parity lims p))
+         (p (run-wave7-audit-regressions lims p)))
     (if (fx< p 0)
       (error "FAIL: test_browser_wpt_reftests failed")
       (progn

@@ -7,6 +7,7 @@
 
 (module browser.paint_band
   (export BandSpan make-bandspan BandTemplate make-bandtemplate bandtemplate-spans bandtemplate-caps bandtemplate-body1 bandtemplate-body4 bandtemplate-caps-top bandtemplate-caps-bot band-rrect-inset make-solid-span make-row4 copy-contig-rows! copy-strided-rows! blit-bg-rows! band-template-matches? build-band-template build-band-template-bg blit-band-template!)
+  (import browser.paint_fx :as fx)
 
   ;; One sorted non-overlapping horizontal interval [x0..x1) inside a horizontal band.
   (struct BandSpan
@@ -30,54 +31,13 @@
     (caps-top u8-vec)
     (caps-bot u8-vec))
 
-  ;; Binary-search integer square root floor(sqrt(n)) for rounded-rect corner insets (overflow-free midpoint).
-  (def- isqrt-go ((n i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
-        (if (fx<= (fx* mid mid) n)
-          (isqrt-go n mid hi)
-          (isqrt-go n lo (fx- mid 1))))))
+  ;; Exact rounded-rect corner inset delegating to `fx/rrect-inset` (overflow-safe across full 61-bit range).
+  (def band-rrect-inset ((rad i64) (row i64)) -> i64 (fx/rrect-inset rad row))
 
-  ;; Minimal right shift keeping `(fxshr rad sh) <= 1073741823` so `rad1 * rad1` fits in signed 61-bit fixnum.
-  (def- band-rrect-shift ((rad i64) (sh i64)) -> i64
-    (if (fx<= (fxshr rad sh) 1073741823) sh (band-rrect-shift rad (fx+ sh 1))))
-
-  ;; Exact rounded-rect corner inset matching paint.aln/rrect-inset (overflow-safe across full 61-bit range).
-  (def band-rrect-inset ((rad i64) (row i64)) -> i64
-    (cond
-      ((or (fx<= rad 0) (fx< row 0) (fx>= row rad)) 0)
-      ((fx= rad 6)
-       (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx= row 3) 1) ((fx= row 4) 1) (t 0)))
-      ((fx= rad 4)
-       (cond ((fx= row 0) 4) ((fx= row 1) 2) ((fx= row 2) 1) (t 0)))
-      ((fx= rad 8)
-       (cond ((fx= row 0) 8) ((fx= row 1) 5) ((fx= row 2) 3) ((fx= row 3) 2)
-             ((fx= row 4) 2) ((fx= row 5) 1) ((fx= row 6) 1) (t 0)))
-      ((fx> rad 1073741823)
-       (let* ((sh (band-rrect-shift rad 1))
-              (rad1 (fxshr rad sh))
-              (dy1 (fx- rad1 (fxshr row sh)))
-              (sq1 (fx- (fx* rad1 rad1) (fx* dy1 dy1)))
-              (dx (if (fx<= sq1 0) 0 (fxshl (isqrt-go sq1 0 rad1) sh))))
-         (if (fx> rad dx) (fx- rad dx) 0)))
-      (t
-       (let* ((dy (fx- rad row))
-              (sq (fx- (fx* rad rad) (fx* dy dy)))
-              (dx (if (fx<= sq 0) 0 (isqrt-go sq 0 rad))))
-         (if (fx> rad dx) (fx- rad dx) 0)))))
-
-  ;; Build a solid RGBA pixel span of length `npx` pixels in ONE exact-size allocation: 4 seed bytes, then a
-  ;; distance-4 overlapping back-reference copy repeats the pixel (no doubling intermediates; bounded <= 65536 px).
+  ;; Build a solid RGBA pixel span of length `npx` pixels via `fx/make-rgba-span`.
   (def make-solid-span ((npx i64) (rgba i64)) -> str
-    (if (or (fx<= npx 0) (fx> npx 65536))
-      ""
-      (let* (((s0 !strbuf) (strbuf-new (fxshl npx 2)))
-             ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr rgba 24) 255)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr rgba 16) 255)))
-             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr rgba 8) 255)))
-             ((s4 !strbuf) (strbuf-push-byte! s3 (fxand rgba 255))))
-        (strbuf-to-str (strbuf-push-backref! s4 4 (fx- (fxshl npx 2) 4))))))
+    (fx/make-rgba-span npx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+      (fxand (fxshr rgba 8) 255) (fxand rgba 255)))
 
   ;; Four back-to-back copies of scanline `row` in one exact-size allocation (contiguous 4-row burst source; <= 256 KiB).
   (def make-row4 ((row str)) -> str
@@ -176,11 +136,11 @@
       (cond
         ((fx>= ax0 ax1) sb)
         ((and has-bdr is-edge?) (push-run! sb bdr-sp (fx- ax1 ax0)))
-        (has-bdr
-         (let* ((l0 (if (and (fx>= x0 cx0) (fx< x0 cx1)) 1 0))
-                (r0 (if (and (fx> (fx- x1 1) x0) (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1)) 1 0))
-                (ix0 (fx+ x0 1))
-                (ix1 (fx- x1 1))
+        (t
+         (let* ((l0 (if (and has-bdr (fx>= x0 cx0) (fx< x0 cx1)) 1 0))
+                (r0 (if (and has-bdr (fx> (fx- x1 1) x0) (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1)) 1 0))
+                (ix0 (if has-bdr (fx+ x0 1) x0))
+                (ix1 (if has-bdr (fx- x1 1) x1))
                 (fx0-raw (let ((v (fx+ x0 ins))) (if (fx> v ix0) v ix0)))
                 (fx0 (if (fx< fx0-raw ix1) fx0-raw ix1))
                 (fx1-raw (let ((v (fx- x1 ins))) (if (fx< v ix1) v ix1)))
@@ -195,21 +155,7 @@
                 ((s2 !strbuf) (push-run! s1 bg-sp (fx- lbg1 lbg0)))
                 ((s3 !strbuf) (push-run! s2 fill-sp (fx- fl1 fl0)))
                 ((s4 !strbuf) (push-run! s3 bg-sp (fx- rbg1 rbg0))))
-           (push-run! s4 bdr-sp r0)))
-        (t
-         (let* ((fx0-raw (fx+ x0 ins))
-                (fx0 (if (fx< fx0-raw x1) fx0-raw x1))
-                (fx1-raw (fx- x1 ins))
-                (fx1 (if (fx< fx1-raw fx0) fx0 fx1-raw))
-                (lbg0 (if (fx> x0 cx0) x0 cx0))
-                (lbg1 (if (fx< fx0 cx1) fx0 cx1))
-                (fl0 (if (fx> fx0 cx0) fx0 cx0))
-                (fl1 (if (fx< fx1 cx1) fx1 cx1))
-                (rbg0 (if (fx> fx1 cx0) fx1 cx0))
-                (rbg1 (if (fx< x1 cx1) x1 cx1))
-                ((s1 !strbuf) (push-run! sb bg-sp (fx- lbg1 lbg0)))
-                ((s2 !strbuf) (push-run! s1 fill-sp (fx- fl1 fl0))))
-           (push-run! s2 bg-sp (fx- rbg1 rbg0)))))))
+           (push-run! s4 bdr-sp r0))))))
 
   ;; Build one complete clipped scanline string of exact length `(cx1 - cx0) * 4` bytes.
   ;; Clamps every span strictly against `cur` so overlapping or inverted spans cannot lengthen the row.

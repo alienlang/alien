@@ -7,14 +7,28 @@
           scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1
           PaintRRectV18 make-paintrrectv18 paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h
           paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl
-          v18-scroll-shift-plan v18-norm-radii-p v18-point-in-rrect-p-q16? v18-shift-rows-down!)
+          v18-scroll-shift-plan v18-norm-radii-p v18-point-in-rrect-p-q16? v18-norm-urad v18-pt-in-urrect-q16? v18-shift-rows-down!)
 
   (import browser.limits :as lim)
   (import common_util :as _cu)
 
-  ;; Overlap-safe integral-row scroll-shift plan for backing frame copy + dirty strip repaint.
-  (struct ScrollPlanV18
-    (reuse bool) (src-y0 i64) (dst-y0 i64) (copy-h i64) (dirty-y0 i64) (dirty-y1 i64))
+  ;; Packed 60-bit overlap-safe integral-row scroll-shift plan: `reuse:1 | src:11 | dst:11 | copy-h:11 | d0:11 | d1:15`.
+  (type ScrollPlanV18 i64)
+  ;; Construct a packed `ScrollPlanV18` (zero heap allocation, 100% API-compatible).
+  (def make-scrollplanv18 ((reuse bool) (s0 i64) (d0 i64) (ch i64) (y0 i64) (y1 i64)) -> ScrollPlanV18
+    (fxor (if reuse 1 0) (fxor (fxshl (fxand s0 2047) 1) (fxor (fxshl (fxand d0 2047) 12) (fxor (fxshl (fxand ch 2047) 23) (fxor (fxshl (fxand y0 2047) 34) (fxshl (fxand y1 32767) 45)))))))
+  ;; True when scroll plan reuses shifted backing rows.
+  (def scrollplanv18-reuse ((p ScrollPlanV18)) -> bool (fx> (fxand p 1) 0))
+  ;; Source starting row of reused backing strip.
+  (def scrollplanv18-src-y0 ((p ScrollPlanV18)) -> i64 (fxand (fxshr p 1) 2047))
+  ;; Destination starting row of reused backing strip.
+  (def scrollplanv18-dst-y0 ((p ScrollPlanV18)) -> i64 (fxand (fxshr p 12) 2047))
+  ;; Row height of reused backing strip.
+  (def scrollplanv18-copy-h ((p ScrollPlanV18)) -> i64 (fxand (fxshr p 23) 2047))
+  ;; Inclusive dirty repaint start row.
+  (def scrollplanv18-dirty-y0 ((p ScrollPlanV18)) -> i64 (fxand (fxshr p 34) 2047))
+  ;; Exclusive dirty repaint end row.
+  (def scrollplanv18-dirty-y1 ((p ScrollPlanV18)) -> i64 (fxand (fxshr p 45) 32767))
 
   ;; Circular per-corner rounded rect in CSS or backing integer units (tl, tr, br, bl normalized).
   (struct PaintRRectV18 (x i64) (y i64) (w i64) (h i64) (tl i64) (tr i64) (br i64) (bl i64))
@@ -25,24 +39,16 @@
   ;; `(delta-css * dpr-q4) mod 16 == 0` with `0 < |dy-px| < bh`. Otherwise forces full-frame repaint.
   (def v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
-    (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
-            (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0) (fx> bh 1600)
-            (fx> (_cu/iabs old-sy) 1073741824) (fx> (_cu/iabs new-sy) 1073741824))
-      (make-scrollplanv18 nil 0 0 0 0 (_cu/imax 0 bh))
-      (let* ((dcss (fx- new-sy old-sy))
-             (adcss (_cu/iabs dcss)))
-        (if (or (fx<= adcss 0) (fx>= adcss bh))
-          (make-scrollplanv18 nil 0 0 0 0 bh)
-          (let* ((num (fx* dcss dpr-q4))
-                 (rem (fxand num 15))
-                 (dy (lim/lim-fxd num 16))
-                 (ady (_cu/iabs dy)))
-            (if (or (not (fx= rem 0)) (fx<= ady 0) (fx>= ady bh))
-              (make-scrollplanv18 nil 0 0 0 0 bh)
-              (let ((ch (fx- bh ady)))
-                (if (fx> dy 0)
-                  (make-scrollplanv18 t dy 0 ch ch bh)
-                  (make-scrollplanv18 t 0 ady ch 0 ady)))))))))
+    (let* ((dcss (fx- new-sy old-sy)) (adcss (_cu/iabs dcss))
+           (num (fx* dcss dpr-q4)) (dy (lim/lim-fxd num 16)) (ady (_cu/iabs dy))
+           (ok (and same-env (not has-overlay) (not has-bg-fixed) (fx= reach 0)
+                    (fx>= dpr-q4 16) (fx<= dpr-q4 64) (fx> bh 0) (fx<= bh 1600)
+                    (fx<= (_cu/iabs old-sy) 1073741824) (fx<= (_cu/iabs new-sy) 1073741824)
+                    (fx> adcss 0) (fx< adcss bh) (fx= (fxand num 15) 0) (fx> ady 0) (fx< ady bh))))
+      (cond
+        ((not ok) (make-scrollplanv18 nil 0 0 0 0 (_cu/imax 0 bh)))
+        ((fx> dy 0) (make-scrollplanv18 t dy 0 (fx- bh ady) (fx- bh ady) bh))
+        (t (make-scrollplanv18 t 0 ady (fx- bh ady) 0 ady)))))
 
   ;; Floor-scale corner radius `r` by Q16 factor `f-q16` (`65536` == 1.0).
   (def- scale-floor-q16 ((r i64) (f-q16 i64)) -> i64
@@ -74,28 +80,42 @@
         nil
         (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))))
 
+  ;; Clamp `v` into `[0, 1000000000]` and convert to Q16 fixed-point.
+  (def- cl-q16 ((v i64)) -> i64 (fxshl (cl1g v) 16))
+
   ;; Exact zero-shift Q16 point-in-rounded-rect predicate for `PaintRRectV18`.
   (def v18-point-in-rrect-p-q16? ((rr PaintRRectV18) (px-q16 i64) (py-q16 i64)) -> bool
     (let ((rx (paintrrectv18-x rr)) (ry (paintrrectv18-y rr)) (rw0 (paintrrectv18-w rr)) (rh0 (paintrrectv18-h rr)))
       (if (or (fx<= rw0 0) (fx<= rh0 0) (fx> (_cu/iabs rx) 1000000000) (fx> (_cu/iabs ry) 1000000000)
               (fx> rw0 1000000000) (fx> rh0 1000000000))
         nil
-        (let* ((x0 (fxshl rx 16)) (y0 (fxshl ry 16))
-               (x1 (fxshl (fx+ rx rw0) 16)) (y1 (fxshl (fx+ ry rh0) 16)))
-          (if (or (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
+        (let* ((lx (fx- px-q16 (fxshl rx 16))) (ly (fx- py-q16 (fxshl ry 16)))
+               (rw (fxshl rw0 16)) (rh (fxshl rh0 16)))
+          (if (or (fx< lx 0) (fx>= lx rw) (fx< ly 0) (fx>= ly rh))
             nil
-            (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
-                   (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
-                   (tl (fxshl (cl1g (paintrrectv18-tl rr)) 16))
-                   (tr (fxshl (cl1g (paintrrectv18-tr rr)) 16))
-                   (br (fxshl (cl1g (paintrrectv18-br rr)) 16))
-                   (bl (fxshl (cl1g (paintrrectv18-bl rr)) 16)))
+            (let ((tl (cl-q16 (paintrrectv18-tl rr))) (tr (cl-q16 (paintrrectv18-tr rr)))
+                  (br (cl-q16 (paintrrectv18-br rr))) (bl (cl-q16 (paintrrectv18-bl rr))))
               (cond
-                ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
-                ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
-                ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
-                ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
+                ((and (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
+                ((and (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
+                ((and (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
+                ((and (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
                 (t t))))))))
+
+  ;; Normalize uniform circular radius `r0` against `(bw, bh)` per CSS Backgrounds 3 §5.5 (bit-exact with `v18-norm-radii-p` for 4 equal radii).
+  (def v18-norm-urad ((bw i64) (bh i64) (r0 i64)) -> i64
+    (let ((w (cl1g bw)) (h (cl1g bh)) (r (cl1g r0)))
+      (scale-floor-q16 r (pair-factor-q16 (_cu/imin w h) r r))))
+
+  ;; Exact zero-shift Q16 point-in-uniform-rounded-rect predicate for box `[0, bw) x [0, bh)` with radius `r0`.
+  (def v18-pt-in-urrect-q16? ((bw i64) (bh i64) (r0 i64) (lx i64) (ly i64)) -> bool
+    (let ((w (cl1g bw)) (h (cl1g bh)))
+      (if (or (fx<= w 0) (fx<= h 0)) nil
+        (let ((rw (fxshl w 16)) (rh (fxshl h 16)))
+          (if (or (fx< lx 0) (fx>= lx rw) (fx< ly 0) (fx>= ly rh)) nil
+            (let* ((r (fxshl (v18-norm-urad w h r0) 16))
+                   (dx (_cu/imin lx (fx- rw lx))) (dy (_cu/imin ly (fx- rh ly))))
+              (or (fx>= dx r) (fx>= dy r) (in-corner-q16? (fx- r dx) (fx- r dy) r))))))))
 
   ;; Unchecked inner loop for `v18-shift-rows-down!` after entry bounds validation.
   (def- shift-rows-down-go! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec

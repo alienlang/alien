@@ -55,13 +55,15 @@
   (def- filter-attrs-loop ((pairs (list (pair str str))) (tname str) (acc (map str str)) (ls (vec (list str))))
       -> (pair (map str str) (vec (list str)))
     (if (null pairs) (cons acc ls)
-      (let* ((kv (car pairs)) (k (fast-downcase (car kv))) (v (cdr kv)))
-        (cond
-          ((and (fx>= (len k) 2) (fx= (lim/lim-b-at k 0) 111) (fx= (lim/lim-b-at k 1) 110))
-           (filter-attrs-loop (cdr pairs) tname acc (ls-add ls 2 (cat "blocked:attr:" k))))
-          ((and (lim/lim-se? tname "a") (lim/lim-se? k "ping"))
-           (filter-attrs-loop (cdr pairs) tname acc (ls-add ls 2 "blocked:<a ping>")))
-          (t (filter-attrs-loop (cdr pairs) tname (lp-ps acc k v) (if (url-attr? k) (ls-add ls 3 v) ls)))))))
+      (let* ((kv (car pairs)) (k (fast-downcase (car kv))) (v (cdr kv))
+             (blk (cond ((string-eq-at k 0 "on") (cat "blocked:attr:" k))
+                        ((and (lim/lim-se? tname "a") (lim/lim-se? k "ping")) "blocked:<a ping>")
+                        (t ""))))
+        (filter-attrs-loop (cdr pairs) tname
+          (if (fx> (len blk) 0) acc (lp-ps acc k v))
+          (cond ((fx> (len blk) 0) (ls-add ls 2 blk))
+                ((url-attr? k) (ls-add ls 3 v))
+                (t ls))))))
   ;; True when a <script type="..."> attribute denotes executable JavaScript (empty/absent or standard JS MIME).
   (def- script-is-js-type? ((ty0 str)) -> bool
     (let ((ty (bytes-ascii-downcase (trim-ascii ty0))))
@@ -106,8 +108,8 @@
   (def- walk-h5-iter ((doc h5/HtmlDoc) (kids (list i64)) (depth i64) (lims lim/BrowserLimits) (forg bool)
                       (empty-m (map str str)) (acc WalkAcc) (frames (list WalkFrame)))
       -> (res/Result WalkAcc str)
-    (let* ((md (lim/browserlimits-max-depth lims)) (mn (lim/browserlimits-max-nodes lims))
-           (cnt (walkacc-cnt acc)) (over-d (fx> depth md)) (over-n (fx> cnt mn)))
+    (let* ((over-d (fx> depth (lim/browserlimits-max-depth lims)))
+           (over-n (fx> (walkacc-cnt acc) (lim/browserlimits-max-nodes lims))))
       (cond
         ((and (not forg) over-d) (res/Err "ERR_LIMIT: HTML depth exceeds max_depth"))
         ((and (not forg) over-n) (res/Err "ERR_LIMIT: HTML node count exceeds max_nodes"))
@@ -117,30 +119,27 @@
              (walk-h5-iter doc (walkframe-rest-kids fr) (fx- depth 1) lims forg empty-m (walk-pop-frame fr acc) (cdr frames)))))
         (t
          (let* ((nid (car kids)) (kind (h5/html-node-kind doc nid)) (rst (cdr kids)))
-           (cond
-             ((eq kind 'text)
-              (let ((txt (h5/html-text doc nid)))
-                (walk-h5-iter doc rst depth lims forg empty-m
-                  (if (fx= (len txt) 0) acc (wa-add-nd acc (make-legacynode "#text" empty-m txt nil nid) 1 (walkacc-ls acc) (walkacc-title acc)))
-                  frames)))
-             ((eq kind 'element)
-              (let* ((tname (fast-downcase (h5/html-tag-name doc nid)))
-                     (tk (lim/tbl-u8 ";style=01;script=02;title=03;meta=04;" tname))
-                     (raw-attrs (h5/html-attrs doc nid)) (has-a (not (null raw-attrs))) (ls0 (walkacc-ls acc))
-                     (fa (if has-a (filter-attrs-loop raw-attrs tname empty-m ls0) (cons empty-m ls0)))
-                     (attrs (car fa))
-                     (is-mr (and has-a (fx= tk 4) (lim/lim-se? (bytes-ascii-downcase (trim-ascii (lp-gs attrs "http-equiv"))) "refresh")))
-                     (ls2 (if is-mr (ls-add (cdr fa) 2 "blocked:<meta http-equiv=refresh>") (cdr fa)))
-                     (sub-kids (if (or is-mr (and (fx>= tk 1) (fx<= tk 3))
-                                       (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
-                                 nil (h5/html-children doc nid))))
-                (if (not (null sub-kids))
-                  (walk-h5-iter doc sub-kids (fx+ depth 1) lims forg empty-m
-                    (make-walkacc nil (fx+ cnt 1) ls2 (walkacc-title acc))
-                    (cons (make-walkframe tname attrs nid (walkacc-nodes acc) rst) frames))
-                  (walk-h5-iter doc rst depth lims forg empty-m
-                    (walk-leaf doc nid tk tname attrs has-a forg acc ls2 is-mr) frames))))
-             (t (walk-h5-iter doc rst depth lims forg empty-m acc frames))))))))
+           (if (eq kind 'element)
+             (let* ((tname (fast-downcase (h5/html-tag-name doc nid)))
+                    (tk (lim/tbl-c ";style=$;script=%;title=&;meta=';" tname))
+                    (raw-attrs (h5/html-attrs doc nid)) (has-a (not (null raw-attrs))) (ls0 (walkacc-ls acc))
+                    (fa (if has-a (filter-attrs-loop raw-attrs tname empty-m ls0) (cons empty-m ls0)))
+                    (attrs (car fa))
+                    (is-mr (and has-a (fx= tk 4) (lim/lim-se? (bytes-ascii-downcase (trim-ascii (lp-gs attrs "http-equiv"))) "refresh")))
+                    (ls2 (if is-mr (ls-add (cdr fa) 2 "blocked:<meta http-equiv=refresh>") (cdr fa)))
+                    (sub-kids (if (or is-mr (and (fx>= tk 1) (fx<= tk 3))
+                                      (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
+                                nil (h5/html-children doc nid))))
+               (if (not (null sub-kids))
+                 (walk-h5-iter doc sub-kids (fx+ depth 1) lims forg empty-m
+                   (make-walkacc nil (fx+ (walkacc-cnt acc) 1) ls2 (walkacc-title acc))
+                   (cons (make-walkframe tname attrs nid (walkacc-nodes acc) rst) frames))
+                 (walk-h5-iter doc rst depth lims forg empty-m
+                   (walk-leaf doc nid tk tname attrs has-a forg acc ls2 is-mr) frames)))
+             (let* ((txt (if (eq kind 'text) (h5/html-text doc nid) ""))
+                    (acc1 (if (fx= (len txt) 0) acc
+                            (wa-add-nd acc (make-legacynode "#text" empty-m txt nil nid) 1 (walkacc-ls acc) (walkacc-title acc)))))
+               (walk-h5-iter doc rst depth lims forg empty-m acc1 frames))))))))
   ;; Construct `LegacyDoc` from finished `WalkAcc` and raw `HtmlDoc`.
   (def- finish-walk ((hdoc h5/HtmlDoc) (doc-id i64) (empty-m (map str str)) (acc WalkAcc)) -> LegacyDoc
     (let ((ls (walkacc-ls acc)))
@@ -400,7 +399,7 @@
             (let ((hlim (h5/html-limits-i64 (lim/browserlimits-max-doc-bytes lims)
                           (lim/browserlimits-max-depth lims) (lim/browserlimits-max-nodes lims)
                           256 (lim/browserlimits-max-doc-bytes lims))))
-              (match (h5/html-parse-opts-std raw hlim)
+              (match (h5/html-parse-opts-web raw hlim)
                 ((res/Err e) (res/Err (cat "ERR_HTML5: " e)))
                 ((res/Ok hdoc)
                  (let ((doc-id (h5/html-document hdoc))
@@ -410,7 +409,7 @@
                      ((res/Ok acc) (res/Ok (finish-walk hdoc doc-id empty-m acc)))))))))))))
   ;; Named HTML character references decoded by `legacy-decode-entities` via `lim/tbl-u8` (or -1).
   (def- named-entity-cp ((nm str)) -> i64
-    (let ((idx (lim/tbl-u8 ";amp=00;apos=01;bull=02;copy=03;deg=04;gt=05;hellip=06;lt=07;lsquo=08;ldquo=09;larr=10;laquo=11;mdash=12;middot=13;nbsp=14;ndash=15;quot=16;rsquo=17;rdquo=18;reg=19;rarr=20;raquo=21;trade=22;times=23;" nm)))
+    (let ((idx (lim/tbl-c ";amp=#;apos=$;bull=%;copy=&;deg=';gt=(;hellip=);lt=*;lsquo=+;ldquo=,;larr=-;laquo=.;mdash=/;middot=0;nbsp=1;ndash=2;quot=3;rsquo=4;rdquo=5;reg=6;rarr=7;raquo=8;trade=9;times=:;" nm)))
       (if (fx< idx 0) -1 (at (vec 38 39 8226 169 176 62 8230 60 8216 8220 8592 171 8212 183 160 8211 34 8217 8221 174 8594 187 8482 215) idx))))
   ;; Appends code point cp to sb as UTF-8 (invalid and surrogate code points become U+FFFD).
   (def- push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf
@@ -487,7 +486,7 @@
   (def- forgiving-h5 ((raw str) (lims lim/BrowserLimits) (tries i64)) -> (? h5/HtmlDoc)
     (let ((hlim (h5/html-limits-i64 (fx+ (len raw) 16) (_cu/imin 256 (fx* (lim/browserlimits-max-depth lims) 2))
                                 (_cu/imin 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256 (fx+ (len raw) 16))))
-      (match (h5/html-parse-opts-std raw hlim)
+      (match (h5/html-parse-opts-web raw hlim)
         ((res/Ok d) d)
         ((res/Err _)
          (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5 (sub raw 0 (lim/lim-fxd (len raw) 2)) lims (fx- tries 1)))))))

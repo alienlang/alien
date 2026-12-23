@@ -405,6 +405,8 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Non-acyclic single-byte read wrapper keeping cold table/entity lookups compact.
   (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
+  ;; Non-acyclic u16 little-endian read wrapper keeping `lookup-semi` / `legacy-scan` compact on Wasm32.
+  (def- u16-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (u16-at s i) (bytes-u16-at s i)))
 
   ;; Read one 7-bit LEB128 varint at `tb[p..)`, returning packed `(next-p << 24) | val`.
   (def- read-var ((tb str) (p i64) (sh i64) (acc i64)) -> i64
@@ -460,7 +462,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Returns packed `cp1 | (bln << 42)` (`0` when unmatched).
   (def- legacy-scan ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (maxln i64) (bidx i64) (bln i64)) -> i64
     (if (fx>= off hi)
-      (if (fx< bidx 0) 0 (fxor (sum-var tb (bytes-u16-at tb 4) bidx 0) (fxshl bln 42)))
+      (if (fx< bidx 0) 0 (fxor (sum-var tb (u16-at tb 4) bidx 0) (fxshl bln 42)))
       (let* ((e (bytes-find-byte-in tb off hi 32)) (rl (fx- e off)))
         (if (and (fx> rl bln) (fx<= rl maxln) (ent-eq? tb off s i rl 0))
           (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln idx rl)
@@ -494,25 +496,24 @@ zscr:1D4CF zwj:200D zwnj:200C")
                     (t 0))))
       (if (fx= b 0) 0 (fx+ (if (fx< c0 97) b (fx- b 6)) c0))))
 
+  ;; Search `tb[pos..hi)` for `(fc0, s[i+1..i+r))` and decode delta-varint at `dpos` (`0` when unmatched).
+  (def- ent-try ((tb str) (pos i64) (hi i64) (dpos i64) (s str) (i i64) (r i64) (fc0 i64) (fixed? bool)) -> i64
+    (let ((k (find-ent-idx tb pos hi 0 s i r fc0 fixed?)))
+      (if (fx< k 0) 0 (sum-var tb dpos k 0))))
+
   ;; Lookup exact semicolon-terminated named reference `s[i..i+r)` in fixed-stride length-bucketed `tb` (zero heap allocations).
-  ;; Uses 52-bit first-letter masks for legacy (`1266525677513045`) and pairs (`167819874934784`) plus `r=3..9` UL guard (`uc0 != 'Q'`).
   (def- lookup-semi ((tb str) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (let* ((bk (if (fx> r 8) 7 (fx- r 2)))
-           (bo (fx+ 20 (fxshl bk 2)))
-           (k1 (find-ent-idx tb (bytes-u16-at tb bo) (bytes-u16-at tb (fx+ bo 4)) 0 s i r c0 (fx< bk 7))))
-      (if (fx>= k1 0) (sum-var tb (bytes-u16-at tb (fx+ bo 2)) k1 0)
-        (let ((am (if (or (fx= r 3) (fx= r 4)) (astral-math-ref s i r c0) 0)))
-          (if (fx> am 0) am
-            (let* ((le (bytes-u16-at tb 0)) (ue (bytes-u16-at tb 2))
-                   (kl (if (and (fx<= r 6) (leg-c0? c0)) (find-ent-idx tb 56 le 0 s i r c0 nil) -1)))
-              (if (fx>= kl 0) (sum-var tb (bytes-u16-at tb 4) kl 0)
-                (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
-                       (ku (if (and (fx<= r 7) (not (fx= uc0 81))) (find-ent-idx tb le ue 0 s i r uc0 nil) -1)))
-                  (if (fx>= ku 0)
-                    (let ((c (sum-var tb (bytes-u16-at tb 6) ku 0)))
-                      (if (fx>= c0 97) (fx+ c (if (fx< c 512) 1 32)) c))
-                    (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (bytes-u16-at tb 52) (bytes-u16-at tb 4) 0 s i r c0 nil) -1)))
-                      (if (fx>= kp 0) (pair-cps tb (bytes-u16-at tb 10) kp 0 0) 0)))))))))))
+    (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2)))
+           (v1 (ent-try tb (u16-at tb bo) (u16-at tb (fx+ bo 4)) (u16-at tb (fx+ bo 2)) s i r c0 (fx< bk 7)))
+           (v2 (if (or (fx> v1 0) (not (or (fx= r 3) (fx= r 4)))) v1 (astral-math-ref s i r c0)))
+           (le (u16-at tb 0)) (ue (u16-at tb 2))
+           (v3 (if (or (fx> v2 0) (fx> r 6) (not (leg-c0? c0))) v2 (ent-try tb 56 le (u16-at tb 4) s i r c0 nil))))
+      (if (fx> v3 0) v3
+        (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
+               (v4 (if (or (fx> r 7) (fx= uc0 81)) 0 (ent-try tb le ue (u16-at tb 6) s i r uc0 nil))))
+          (if (fx> v4 0) (if (fx>= c0 97) (fx+ v4 (if (fx< v4 512) 1 32)) v4)
+            (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (u16-at tb 52) (u16-at tb 4) 0 s i r c0 nil) -1)))
+              (if (fx>= kp 0) (pair-cps tb (u16-at tb 10) kp 0 0) 0)))))))
 
   ;; html-entity-match on an in-range s[i..n), packed as `cp1 | (cp2 << 21) | (consumed << 42)`.
   (def- entity-match ((s str) (i i64) (n i64)) -> i64
@@ -524,14 +525,12 @@ zscr:1D4CF zwj:200D zwnj:200C")
         ((fx< r 2) 0)
         (t
          (let ((c0 (b-at s i)))
-           (if (or (fx< c0 65) (fx> c0 122) (and (fx> c0 90) (fx< c0 97)))
-             0
+           (if (or (fx< c0 65) (fx> c0 122) (and (fx> c0 90) (fx< c0 97))) 0
              (let* ((tb (ent-table))
                     (cp (if semi (lookup-semi tb s i r c0) 0)))
                (cond
                  ((fx> cp 0) (fxor cp (fxshl (fx+ r 1) 42)))
-                 ((leg-c0? c0)
-                  (legacy-scan tb 56 (bytes-u16-at tb 0) 0 s i (if (fx< r 6) r 6) -1 0))
+                 ((leg-c0? c0) (legacy-scan tb 56 (u16-at tb 0) 0 s i (if (fx< r 6) r 6) -1 0))
                  (t 0)))))))))
 
   ;; Expands to a compact integer switch for the 8 hottest HTML5 named entities (zero string-eq-at calls);

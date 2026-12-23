@@ -14,7 +14,7 @@
 
   ;; Per-query matching context: the frozen arena, strings, quirks flag, the :scope element and of-type positions
   ;; (two words per document-order index for children of large parents, empty when unused).
-  (struct Ctx (m i64-vec) (s str) (strs (pvec str)) (quirks bool) (scope i64) (tix i64-vec))
+  (struct Ctx (m i64-vec) (s str) (strs (map i64 str)) (quirks bool) (scope i64) (tix i64-vec))
 
   ;; A simple selector bound to one document: type selectors carry the tag id (-1 when absent) and SVG/MathML case
   ;; flags, classes/ids carry pre-lowercased names (for quirks mode), bloom bits, and inline 1..7B words, attribute
@@ -152,7 +152,7 @@
           (t -2)))))
 
   ;; Scans cnt packed 3-word attribute records for 1..7B name word nw (slow fallback when an untagged record appears).
-  (def- attr-scan-w ((m i64-vec) (s str) (strs (pvec str)) (r i64) (cnt i64) (lw i64) (nw i64)) -> i64
+  (def- attr-scan-w ((m i64-vec) (s str) (strs (map i64 str)) (r i64) (cnt i64) (lw i64) (nw i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)) (nsw (fx- -2 nw)))
         (cond
@@ -163,8 +163,7 @@
                  (if (fx< sw 0)
                    (if (str-eq-word-m? s a1 lw nw) r (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))
                    (let* ((ns (fx- (fxand sw 268435455) 1))
-                          (hs0 (if (fx< ns 0) s (pvec-ref strs ns)))
-                          (hs (if (stringp hs0) hs0 s))
+                          (hs (if (fx< ns 0) s (get-or strs ns s)))
                           (ok (str-eq-word-m? hs a1 lw nw)))
                      (if ok r (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))))
                  (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))))))))
@@ -181,7 +180,7 @@
                 (let* ((s (ctx-s cx))
                        (hs (if (fx< sw 0) s
                              (let ((ns (fx- (fxand sw 268435455) 1)))
-                               (if (fx< ns 0) s (let ((hs0 (pvec-ref (ctx-strs cx) ns))) (if (stringp hs0) hs0 s)))))))
+                               (if (fx< ns 0) s (get-or (ctx-strs cx) ns s))))))
                   (if (if (fx>= lw 8) (prefix-eq-long? hs a1 w lw) (string-eq-at hs a1 w))
                     r
                     (attr-scan m cx (fx+ r 3) (fx- cnt 1) w lw))))
@@ -190,7 +189,7 @@
   ;; Returns the string and range holding the value of 3-word attribute record r as (values str a b).
   (def- val-ref ((cx Ctx) (r i64)) -> (values str i64 i64)
     (let* ((m (ctx-m cx)) (src (d/attr-vsrc m r)) (vw (at m (fx+ r 2))))
-      (values (if (fx< src 0) (ctx-s cx) (pvec-ref (ctx-strs cx) src)) (fxand vw 268435455) (fxshr vw 28))))
+      (values (if (fx< src 0) (ctx-s cx) (get-or (ctx-strs cx) src (ctx-s cx))) (fxand vw 268435455) (fxshr vw 28))))
 
   ;; Zero-alloc ASCII case-insensitive byte-range match of x[a..a+n) against pre-lowercased w[0..n).
   (def- ascii-eq-at? ((x str) (a i64) (w str) (j i64) (n i64)) -> bool
@@ -334,7 +333,7 @@
 
   ;; Returns the string holding the value of 3-word attribute record r (inlined macro avoids 1.3M calls).
   (defmacro val-src (cx m r)
-    `(let ((vs--w (at ,m ,r))) (if (fx< vs--w 0) (ctx-s ,cx) (let ((vs--s (fx- (fxshr vs--w 28) 1))) (if (fx< vs--s 0) (ctx-s ,cx) (pvec-ref (ctx-strs ,cx) vs--s))))))
+    `(let ((vs--w (at ,m ,r))) (if (fx< vs--w 0) (ctx-s ,cx) (let ((vs--s (fx- (fxshr vs--w 28) 1))) (if (fx< vs--s 0) (ctx-s ,cx) (get-or (ctx-strs ,cx) vs--s (ctx-s ,cx)))))))
 
   ;; Cold fallback attribute selector matcher for slow attr lookup, case-insensitive, token (~=), and substring (*=) ops.
   ;; Non-acyclic so it stays out of attr-match-bs?'s register frame (eliminating 13-slot GC root zeroing on the hot path!).
@@ -351,7 +350,7 @@
                    (let* ((sw (i64-vec-ref m r))
                           (x (if (fx< sw 0) s
                                (let ((vs (fx- (fxshr sw 28) 1)))
-                                 (if (fx< vs 0) s (let ((x0 (pvec-ref (ctx-strs cx) vs))) (if (stringp x0) x0 s))))))
+                                 (if (fx< vs 0) s (get-or (ctx-strs cx) vs s)))))
                           (vwd (i64-vec-ref m (fx+ r 2))) (a (fxand vwd 268435455)) (b (fxshr vwd 28))
                           (ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (m-ns m e) 0))))
                           (lw (len v)))
@@ -398,7 +397,7 @@
       (_ nil)))
 
   ;; Specialized 3-word attribute scanner for `"class"` (slow fallback when an untagged record appears).
-  (def- attr-scan-class ((m i64-vec) (s str) (strs (pvec str)) (r i64) (cnt i64)) -> i64
+  (def- attr-scan-class ((m i64-vec) (s str) (strs (map i64 str)) (r i64) (cnt i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)))
         (cond
@@ -410,8 +409,7 @@
                    (if (and (fx= (bytes-u32-at s a1) 1935764579) (fx= (byte s (fx+ a1 4)) 115)) r
                      (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))
                    (let* ((ns (fx- (fxand sw 268435455) 1))
-                          (hs0 (if (fx< ns 0) s (pvec-ref strs ns)))
-                          (hs (if (stringp hs0) hs0 s))
+                          (hs (if (fx< ns 0) s (get-or strs ns s)))
                           (ok (and (fx= (bytes-u32-at hs a1) 1935764579) (fx= (byte hs (fx+ a1 4)) 115))))
                      (if ok r (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))
                  (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))))))
@@ -434,7 +432,7 @@
                               (let ((sw (i64-vec-ref m r)))
                                 (if (fx< sw 0) s
                                   (let ((vs (fx- (fxshr sw 28) 1)))
-                                    (if (fx< vs 0) s (let ((x0 (pvec-ref (ctx-strs cx) vs))) (if (stringp x0) x0 s)))))))))
+                                    (if (fx< vs 0) s (get-or (ctx-strs cx) vs s))))))))
                     (cond
                       ((fx< n lw) nil)
                       (ci?
@@ -1252,7 +1250,7 @@
                         (or (fx> (d/nd-get m r nelem) 64) (tix-any-big? m order olen 0)))))
            (tix (if need (tix-root m r (tix-all m order olen 0 (i64-vec-make (fx* 2 (fx+ (h/html-node-count doc) 1)) 0)))
                   (i64-vec-make 0 0))))
-      (make-ctx m (h/html-doc-src doc) (h/html-doc-strs doc) (fx= (h/htmldoc-quirks doc) 1) scope tix)))
+      (make-ctx m (h/html-doc-src doc) (h/htmldoc-strs doc) (fx= (h/htmldoc-quirks doc) 1) scope tix)))
 
   ;; Compact structural prefilter tag from first simple of xs: 0=none, 1=:first-child, 2=:last-child, 3=:only-child, 4=:empty.
   (def- xs-sf ((xs (list BS))) -> i64
@@ -1534,7 +1532,7 @@
            (univ-child? (and all? fl? (fx= from 0) (fx= end n) (fx= ft -3) (fx= fb 0) (null (bp-xs bp))
                              (not (null rest)) (fx= (car cbs) 1)
                              (or (fx> (bp-ftag (car rest)) 0) (not (fx= (bp-fbits (car rest)) 0)))))
-           (subj-big? (or (fx<= ft 0) (fx>= ft 160) (fx>= (tidx-cnt-cap tidx (i32-vec-ref tidx ft) 1025 0) 1025)))
+           (subj-big? (or (not has-tidx) (fx<= ft 0) (fx>= ft 160) (fx>= (tidx-cnt-cap tidx (i32-vec-ref tidx ft) 1025 0) 1025)))
            (a-idx (if (and all? fl? has-tidx (not univ-child?) (fx= from 0) (fx= end n) (not (null rest)))
                     (pick-anchor-loop rest cbs tidx 1 0 99999999 subj-big?)
                     0))

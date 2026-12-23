@@ -31,7 +31,7 @@
       (d/append-child m2 doc n)))
 
   ;; Empty ParseSrc for implied element creation.
-  (def- empty-ps () -> d/ParseSrc (d/make-parsesrc "" (pvec-empty)))
+  (def- empty-ps () -> d/ParseSrc (d/make-parsesrc "" (make-map)))
 
   ;; Shared whitespace-prefix handler for the 6 tree-construction modes (replaces 6x macro expansion).
   (def- ws-prefix-fn ((m !i64-vec) (ps d/ParseSrc) (src i64) (a i64) (b i64) (ins? bool) (ek i64)) -> !i64-vec
@@ -72,6 +72,10 @@
   (def- before-html-else ((m !i64-vec)) -> !i64-vec
     (make-root m (empty-ps) nil))
 
+  ;; True for end tags `body`, `html`, or `br` (reprocessed in head/before/after-head modes).
+  (def- end-hbbr? ((t0 i64)) -> bool
+    (or (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html)) (fx= t0 (tg/tag br))))
+
   ;; The before html insertion mode (13.2.6.4.2).
   (def- before-html-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64)
                          (b i64)) -> !i64-vec
@@ -80,9 +84,7 @@
       ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
       ((fx= k (d/tt doctype)) m)
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (make-root m ps t))
-      ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html))
-                                        (fx= t0 (tg/tag br)))))
-       m)
+      ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (end-hbbr? t0)))) m)
       (t (d/set-redo (before-html-else m)))))
 
   ;; Inserts the head element (from a token or implied when use-attrs? is nil) and switches to in head.
@@ -104,9 +106,7 @@
       ((fx= k (d/tt doctype)) m)
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag head))) (make-head m ps t))
-      ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html))
-                                        (fx= t0 (tg/tag br)))))
-       m)
+      ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (end-hbbr? t0)))) m)
       (t (d/set-redo (before-head-else m)))))
 
   ;; In head "anything else": pops the head and switches to after head.
@@ -141,7 +141,7 @@
       ((fx= k (d/tt start)) (in-head-start m ps t0))
       ((fx= k (d/tt end))
        (cond ((fx= t0 (tg/tag head)) (in-head-else m))
-             ((or (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html)) (fx= t0 (tg/tag br))) (d/set-redo (in-head-else m)))
+             ((end-hbbr? t0) (d/set-redo (in-head-else m)))
              ((fx= t0 (tg/tag template)) (end-template m))
              (t m)))
       (t (d/set-redo (in-head-else m)))))
@@ -197,7 +197,7 @@
          (else (d/set-redo (after-head-else m)))))
       ((fx= k (d/tt end))
        (cond ((fx= t0 (tg/tag template)) (end-template m))
-             ((or (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html)) (fx= t0 (tg/tag br))) (d/set-redo (after-head-else m)))
+             ((end-hbbr? t0) (d/set-redo (after-head-else m)))
              (t m)))
       (t (d/set-redo (after-head-else m)))))
 
@@ -309,7 +309,7 @@
   ;; Pops foreign elements until the current node ends the breakout, then reprocesses with the insertion mode rules.
   (def- breakout ((m !i64-vec)) -> !i64-vec
     (let ((cur (d/stack-top m)))
-      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (at m cur) (d/nd-tag m cur)))
+      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (d/mr m cur) (d/nd-tag m cur)))
         (let ((mode (d/reg m mode))) (d/set-use m mode))
         (breakout (d/pop-open m)))))
 

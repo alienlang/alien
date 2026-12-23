@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero `lib/json` import.
 
 (module browser.web_wasm_bridge
-  (export CanvasDesc JsStateEnv jsstateenv-ok jsstateenv-st jsstateenv-logs jsstateenv-ckeys jsstateenv-dp jsstateenv-ran jsstateenv-has-v16 jsstateenv-nav-seq jsstateenv-inc jsstateenv-st-turn jsstateenv-canvases wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-merge-safe-form-vals wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key wb-purge-nul-str wb-reconcile-canv-sb wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-submit-json wb-blocked-json wb-hash-str wb-mask-stars wb-hover-empty wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-page-select-text-json wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-click-fvs-prepare-info wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan wb-logs-json wb-count-hit-boxes wb-click-kind-info wb-meta-page-json wb-ok-sb wb-jki-k wb-jkq-k wb-jkb-k wb-jks-k wb-jkq wb-jdone wb-canv-meta-val wb-in-rng?)
+  (export CanvasDesc JsStateEnv wb-env-i jsstateenv-st jsstateenv-logs jsstateenv-ckeys jsstateenv-canvases wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-merge-safe-form-vals wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key wb-purge-nul-str wb-reconcile-canv-sb wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-submit-json wb-blocked-json wb-hash-str wb-mask-stars wb-hover-empty wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-page-select-text-json wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-click-fvs-prepare-info wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan wb-logs-json wb-count-hit-boxes wb-click-kind-info wb-meta-page-json wb-ok-sb wb-jki-k wb-jkq-k wb-jkb-k wb-jks-k wb-jkq wb-jdone wb-canv-meta-val wb-in-rng?)
 
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
@@ -135,14 +135,8 @@
              (if (fx< sn 0) (cons nil -1) (jparse-canv-list-go s sn n (if (fx< (len acc) 8) (cons (car cp) acc) acc))))))))
   ;; Parsed JS-state envelope carried between `alien_browser_js.wasm` and `browser_wasm_web.aln` (`sc` holds `[dp ran has-v16 nav inc turn ok]`).
   (struct JsStateEnv (st (map str str)) (logs (list str)) (ckeys (list str)) (canvases (list CanvasDesc)) (sc i64-vec))
-  ;; Accessors for `JsStateEnv` scalar slots stored in `sc`.
-  (def jsstateenv-ok ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 6) 1))
-  (def jsstateenv-dp ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 0) 1))
-  (def jsstateenv-ran ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 1))
-  (def jsstateenv-has-v16 ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 2) 1))
-  (def jsstateenv-nav-seq ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 3))
-  (def jsstateenv-inc ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 4))
-  (def jsstateenv-st-turn ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 5))
+  ;; Read scalar slot `k` (`0=dp, 1=ran, 2=has-v16, 3=nav-seq, 4=inc, 5=st-turn, 6=ok`) from `JsStateEnv` `e`.
+  (def wb-env-i ((e JsStateEnv) (k i64)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) k))
   ;; Empty failed `JsStateEnv` sentinel.
   (def- env-err () -> JsStateEnv (make-jsstateenv (map) nil nil nil (i64-vec-make 7 0)))
   ;; Validate delimiter after a top-level JS state envelope field and continue parsing.
@@ -187,11 +181,11 @@
   (def wb-v16-canvas-bmp-key ((uid i64)) -> str (nul-canv-key "cbmp:" uid))
   ;; Internal NUL-prefixed key for persisted V16 realm watermark header.
   (def wb-v16-reg-hdr-key () -> str (cat (bytes-byte 0) "v16hdr"))
-  ;; Shared polymorphic NUL-key purger over string-keyed maps.
-  (def- (purge-nul-go v) ((ks (list str)) (m (map str v)) (out (map str v))) -> (map str v) (if (null ks) out
-      (let ((k (car ks))) (purge-nul-go (cdr ks) m (if (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 0)) out (put out k (get m k)))))))
-  ;; Purge NUL-prefixed internal keys from string map `m`.
-  (def wb-purge-nul-str ((ks (list str)) (m (map str str)) (out (map str str))) -> (map str str) (purge-nul-go ks m out))
+  ;; Purge NUL-prefixed internal keys from string-keyed map `m` (single monomorphic copy for both `str` and `BitmapAsset` maps).
+  (def wb-purge-nul-str ((ks (list str)) (m (map str any)) (out (map str any))) -> (map str any)
+    (if (null ks) out
+      (let ((k (car ks)))
+        (wb-purge-nul-str (cdr ks) m (if (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 0)) out (put out k (get m k)))))))
   ;; Private canvas reconciler streaming missing canvas JSON directly into `!strbuf` `msb` (`[...]`).
   (def- reconcile-canv-sb-go ((cs (list CanvasDesc)) (inc i64) (old-fv (map str str)) (old-im (map str pt/BitmapAsset))
                               (new-fv (map str str)) (new-im (map str pt/BitmapAsset)) (msb !strbuf))
@@ -299,10 +293,11 @@
            (hover-info-fmt (if (lim/tbl-has? ";input;textarea;password;" kd) "text" "pointer") "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd)))
         ((fx< bi 0) (wb-hover-empty)) (t
          (let* ((b (we/at-box (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b))
-                (hl? (fx> (len href) 0)) (js? (and (not hl?) (is-js-box? pg did))) (ptr? (or hl? js? (fx= k 3))))
-           (hover-info-fmt (cond (ptr? "pointer") ((or (fx= k 4) (fx= k 1) (fx= k 2)) "text") (t "default"))
-                           href (if ptr? (we/webbox-text b) "") (if (or js? (fx= k 3) (fx= k 4)) did "")
-                           (cond (hl? "link") (js? "js") ((fx= k 3) "button") ((fx= k 4) "input") ((or (fx= k 1) (fx= k 2)) "text") ((fx= k 7) "image") (t "box"))))))))
+                (hk (cond ((fx> (len href) 0) 0) ((is-js-box? pg did) 1) ((fx= k 3) 2) ((fx= k 4) 3) ((or (fx= k 1) (fx= k 2)) 4) ((fx= k 7) 5) (t 6)))
+                (ko (fx* hk 6)))
+           (hover-info-fmt (cond ((fx<= hk 2) "pointer") ((or (fx= hk 3) (fx= hk 4)) "text") (t "default"))
+                           href (if (fx<= hk 2) (we/webbox-text b) "") (if (and (fx>= hk 1) (fx<= hk 3)) did "")
+                           (ws/trim (sub "link  js    buttoninput text  image box   " ko (fx+ ko 6)))))))))
   ;; Hover metadata JSON at CSS viewport `(x-px, y-vp)` and scroll `scroll-y` using unified O(N + L) `wb-page-hover-info-pf`.
   (def wb-page-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
     (wb-page-hover-info-pf pg (wl17/empty-presented-frame) x-px y-vp scroll-y))
@@ -329,10 +324,10 @@
                  ((tsb1 !strbuf) (strbuf-push-str! (strbuf-push-str! tsb sep) txt))
                  ((rsb1 !strbuf) (strbuf-push-byte! (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (if (fx= cnt 0) rsb (strbuf-push-byte! rsb 44)) 268299 bx) 82079 by) 43604 bw) 4616 bh) 125)))
             (select-scan bs cs nc (fx+ i 1) n rx0 ry0 rx1 ry1 (fx+ cnt 1) (fx+ tbytes (fx+ (len sep) (len txt))) by bh tsb1 rsb1))))))
-  ;; Extract visible selected text and bounding rects inside `(x0, y0)..(x1, y1)` as JSON.
-  (def wb-page-select-text-json ((pg we/WebPage) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> str
+  ;; Extract visible selected text and bounding rects inside `(x0, y0)..(x1, y1)` as JSON (`pg` may be `nil`).
+  (def wb-page-select-text-json ((pg (? we/WebPage)) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> str
     (let ((rx0 (ws/imin x0 x1)) (rx1 (ws/imax x0 x1)) (ry0 (ws/imin y0 y1)) (ry1 (ws/imax y0 y1)))
-      (if (or (fx= rx0 rx1) (fx= ry0 ry1)) "{\"text\":\"\",\"rects\":[]}" (let ((bs (we/webpage-boxes pg)) (cs (we/webpage-controls pg)))
+      (if (or (null pg) (fx= rx0 rx1) (fx= ry0 ry1)) "{\"text\":\"\",\"rects\":[]}" (let ((bs (we/webpage-boxes pg)) (cs (we/webpage-controls pg)))
           (select-scan bs cs (len cs) 0 (len bs) rx0 ry0 rx1 ry1 0 0 0 0
             (strbuf-new 256) (strbuf-push-str! (strbuf-new 128) ",\"rects\":["))))))
   ;; True when `WebBox` `b` is interactive (has link href, DOM id, or button/input kind).
@@ -378,19 +373,19 @@
     (let* ((bs (we/webpage-boxes pg)) (sr (if (fx< srows0 1) (ws/imax ph 1) srows0)))
       (if (or (fx<= pw 0) (fx<= ph 0) (not (has-grad-box? bs 0 (len bs)))) (mk-fxplan (vec) dq sr)
         (mk-fxplan (plan-fx-strips-go pg pw ph dq sy 0 sr nil) dq sr))))
-  ;; True when composited source-over alpha of solid `bg-a0` + gradient stop 0 exceeds `204`.
-  (def- grad-stop0-opaque? ((txt str) (op i64) (bg-a0 i64) (fallback bool)) -> bool (let ((g (w15/v15-parse-gradient txt)))
-      (if (null g) fallback (let* ((st (w15/cssgradient-stops g))
-               (ga0 (if (fx<= (len st) 0) 0 (fxand (w15/cssgradstop-rgba (w15/at-gs st 0)) 255)))
-               (ca (fx- (fx+ bg-a0 ga0) (w15/v15-div255-exact (fx* bg-a0 ga0)))))
-          (fx> (w15/v15-div255-exact (fx* ca (ws/clampi op 0 255))) 204)))))
   ;; True when every strip in `[s..s1]` agrees with budget drop flag `d0` for box `bi`.
   (def- strips-same-drop? ((sts (vec u8-vec)) (s i64) (s1 i64) (bi i64) (d0 bool)) -> bool
     (cond ((fx> s s1) t) ((not (eq (at-drp sts s bi) d0)) nil) (t (strips-same-drop? sts (fx+ s 1) s1 bi d0))))
   ;; Build one strip-clipped `PresentedBoxV17` for gradient template `t0` with drop flag `drp`.
   (def- grad-strip-pb ((t0 wl17/PresentedBoxV17) (ny0 i64) (ny1 i64) (opq0 bool) (bg-a i64) (drp bool)) -> wl17/PresentedBoxV17
-    (let ((txt (wl17/presentedboxv17-grad t0)))
-      (wl17/pbox-for-strip t0 ny0 ny1 (if drp (or opq0 (grad-stop0-opaque? txt (wl17/presentedboxv17-eff-op t0) bg-a opq0)) opq0) (if drp "" txt))))
+    (let* ((txt (wl17/presentedboxv17-grad t0))
+           (opq1 (if (or (not drp) opq0) opq0
+                   (let ((g (w15/v15-parse-gradient txt)))
+                     (if (null g) opq0
+                       (let* ((st (w15/cssgradient-stops g)) (ga0 (if (fx<= (len st) 0) 0 (fxand (w15/cssgradstop-rgba (w15/at-gs st 0)) 255)))
+                              (ca (fx- (fx+ bg-a ga0) (w15/v15-div255-exact (fx* bg-a ga0)))))
+                         (fx> (w15/v15-div255-exact (fx* ca (ws/clampi (wl17/presentedboxv17-eff-op t0) 0 255))) 204)))))))
+      (wl17/pbox-for-strip t0 ny0 ny1 opq1 (if drp "" txt))))
   ;; Append `pb` onto `(boxes . count)` accumulator `ac` in O(1).
   (def- pb-add ((ac (pair (list wl17/PresentedBoxV17) i64)) (pb wl17/PresentedBoxV17)) -> (pair (list wl17/PresentedBoxV17) i64)
     (cons (cons pb (car ac)) (fx+ (cdr ac) 1)))

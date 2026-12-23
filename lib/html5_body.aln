@@ -38,16 +38,9 @@
 
   ;; Closes a p element when one is in button scope (O(1) no-op when no p is open).
   (def- close-p-if ((m !i64-vec)) -> !i64-vec
-    (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m
+    (if (fx< (d/mr m (fx+ 1088 (tg/tag p))) 0) m
       (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
         (if (fx= (d/reg m1 res) 1) (d/close-p m1) m1))))
-
-  ;; Pops known top-of-stack element cur (sp > 0) directly without pop-open overhead.
-  (def- pop-top ((m !i64-vec) (cur i64) (sp i64)) -> !i64-vec
-    (let* ((oc (d/nd-get m cur z)) (tg (d/nd-tag m cur))
-           (s (fx+ 1088 (fx+ (fxand tg 511) (fxand (fxshr (fx- 255 tg) 60) 256))))
-           (v (at m s)))
-      (d/set-reg (put (d/nd-set m cur z (if (fx> oc 0) (fx- oc 1) 0)) s (fx- v (fx+ (fxshr v 60) 1))) sp (fx- sp 1))))
 
   ;; Character tokens: reconstruct the active formatting elements, insert, and clear frameset-ok on non-whitespace
   ;; (the scan is skipped once frameset-ok is already cleared).
@@ -66,7 +59,7 @@
 
   ;; Copies k words from offset a to offset b.
   (def- copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
-    (if (fx<= k 0) m (let ((v (at m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
+    (if (fx<= k 0) m (let ((v (d/mr m a))) (copy-words (d/mw m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
 
   ;; Appends the 3-word attribute record at scratch offset p to element e by reallocating its block (bounded by max-attrs).
   (def- append-attr ((m !i64-vec) (e i64) (p i64)) -> !i64-vec
@@ -116,7 +109,7 @@
   ;; Closes an open li (or dd/dt when dd? holds) per the list-item start tag steps, walking down from stack index i.
   (def- li-close ((m !i64-vec) (i i64) (dd? bool)) -> !i64-vec
     (if (fx< i 0) m
-      (let* ((node (at m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
+      (let* ((node (d/mr m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
         (cond
           ((and html (if dd? (or (fx= nt (tg/tag dd)) (fx= nt (tg/tag dt))) (fx= nt (tg/tag li))))
            (d/pop-until-tag (d/gen-implied m nt) nt))
@@ -247,7 +240,7 @@
       ((frameset) (start-frameset m ps))
       ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
         hgroup main menu nav ol p search section summary ul)
-       (ins (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) ps t0))
+       (ins (close-p-if m) ps t0))
       ((h1 h2 h3 h4 h5 h6) (start-heading m ps t0))
       ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) ps t0) skiplf 1) fsok 0))
       ((form) (start-form m ps))
@@ -288,55 +281,44 @@
       ((caption col colgroup frame head tbody td tfoot th thead tr) m)
       (else (ins (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)) ps t0))))
 
-  ;; End tags of block containers: O(1) top-of-stack fast path, else full scope walk.
-  (def- end-block ((m !i64-vec) (t0 i64)) -> !i64-vec
+  ;; True when top of open-element stack is HTML element `t0` (O(1) fast path for closing tags).
+  (def- top-tag? ((m &i64-vec) (t0 i64)) -> bool
     (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0))))))))
+      (and (fx> sp 0) (let ((cur (d/mr m (fx+ (d/reg m stack) (fx- sp 1))))) (and (fx= (d/nd-tag m cur) t0) (d/html-elem? m cur))))))
+
+  ;; End tags of block containers (O(1) top-of-stack fast path).
+  (def- end-block ((m !i64-vec) (t0 i64)) -> !i64-vec
+    (if (top-tag? m t0) (d/pop-open m)
+      (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
+        (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0)))))
 
   ;; End tag form: inside template contents the nearest form in scope closes, elsewhere the form element pointer.
   (def- end-form ((m !i64-vec)) -> !i64-vec
     (let* (((m1 !i64-vec) (parsing-template m)))
       (if (fx= (d/reg m1 res) 1)
-        (let* (((m2 !i64-vec) (d/in-scope m1 (tg/tag form) 0)))
-          (if (fx= (d/reg m2 res) 0) m2 (d/pop-until-tag (d/gen-implied m2 0) (tg/tag form))))
+        (end-block m1 (tg/tag form))
         (let* ((node (d/reg m1 form))
                ((m2 !i64-vec) (d/set-reg m1 form -1)))
           (if (fx< node 0) m2
             (let* (((m3 !i64-vec) (d/node-in-scope m2 node 0)))
               (if (fx= (d/reg m3 res) 0) m3 (d/remove-from-stack (d/gen-implied m3 0) node))))))))
 
-  ;; End tag p: O(1) top-of-stack fast path when current element is p, else full button-scope check.
+  ;; End tag p: closes a p in button scope, or inserts an empty p and closes it (O(1) top-of-stack fast path).
   (def- end-p ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
-    (let* ((sp (d/reg m sp)) (cur (if (fx> sp 0) (at m (fx+ (d/reg m stack) (fx- sp 1))) 48)))
-      (if (and (fx> sp 0) (d/is-tag? m cur (tg/tag p)))
-        (pop-top m cur sp)
-        (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
-          (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 ps (tg/tag p))))))))
+    (if (top-tag? m (tg/tag p)) (d/pop-open m)
+      (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
+        (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 ps (tg/tag p)))))))
 
-  ;; End tags li, dd and dt (O(1) top-of-stack fast path; gen-implied excludes t0 so it is a no-op when top == t0).
+  ;; End tags li, dd and dt (O(1) top-of-stack fast path).
   (def- end-li ((m !i64-vec) (t0 i64)) -> !i64-vec
-    (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/in-scope m t0 (if (fx= t0 (tg/tag li)) 1 0))))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0))))))))
+    (if (top-tag? m t0) (d/pop-open m)
+      (let* (((m1 !i64-vec) (d/in-scope m t0 (if (fx= t0 (tg/tag li)) 1 0))))
+        (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0)))))
 
-  ;; End tags h1-h6 close the innermost open heading (O(1) top-of-stack fast path when top == t0).
+  ;; End tags h1-h6 close the innermost open heading.
   (def- end-heading ((m !i64-vec) (t0 i64)) -> !i64-vec
-    (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/heading-in-scope m)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0)))))))))
+    (let* (((m1 !i64-vec) (d/heading-in-scope m)))
+      (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0)))))
 
   ;; End tags applet, marquee and object also clear the formatting list to the last marker.
   (def- end-applet ((m !i64-vec) (t0 i64)) -> !i64-vec
@@ -370,14 +352,10 @@
       ((br) (start-void m ps (tg/tag br) nil t t))
       (else (body-any-end m t0))))
 
-  ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack and non-open-tag fast paths, else walks down until matching tag or special element.
+  ;; Any other end tag (13.2.6.4.7): walks down until matching tag or special element.
   (def- body-any-end ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (or (fx<= sp 0) (not (d/tag-open? m t0))) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (any-end-from m t0 (fx- sp 1)))))))
+      (if (or (fx<= sp 0) (not (d/tag-open? m t0))) m (any-end-from m t0 (fx- sp 1)))))
 
   ;; Walks the stack down from index i for body-any-end.
   (def- any-end-from ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
@@ -474,20 +452,6 @@
                       (d/set-reg (d/afl-remove (d/pop-until-node m4 fe) fe) res 1)
                       (aaa-core m4 subject outer fe si fbi)))))))))))
 
-  ;; Runs the adoption agency algorithm (13.2.6.4.7) for an end tag with tag subject; O(1) fast path when the
-  ;; formatting element is simultaneously at stack-top and afl-top (the well-formed <a>...</a>, <em>...</em> case).
+  ;; Runs the adoption agency algorithm (13.2.6.4.7) for an end tag with tag subject.
   (def- adoption-agency ((m !i64-vec) (subject i64)) -> !i64-vec
-    (let* ((sp (d/reg m sp))
-           (cur (if (fx> sp 0) (at m (fx+ (d/reg m stack) (fx- sp 1))) 48))
-           (afn (d/reg m afn)))
-      (if (and (fx> sp 0) (d/is-tag? m cur subject))
-        (cond
-          ((fx= afn 0) (d/set-reg (pop-top m cur sp) res 1))
-          ((fx= (d/afl-at m (fx- afn 1)) cur)
-           (d/set-reg (d/set-reg (pop-top m cur sp) afn (fx- afn 1)) res 1))
-          (t
-           (let* (((m1 !i64-vec) (d/afl-index m cur)))
-             (if (fx< (d/reg m1 res) 0)
-               (d/set-reg (pop-top m1 cur sp) res 1)
-               (aaa-outer m1 subject 0)))))
-        (aaa-outer m subject 0)))))
+    (aaa-outer m subject 0)))
