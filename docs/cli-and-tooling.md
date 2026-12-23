@@ -160,7 +160,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `metal_meta_native.o` ([`lib/ml_mobile/metal_native.aln`](../lib/ml_mobile/metal_native.aln)), `metal_e3_native.o`
   ([`lib/ml_mobile_metal_native.aln`](../lib/ml_mobile_metal_native.aln)), `host_e3_native.o`
   ([`lib/ml_mobile_host_native.aln`](../lib/ml_mobile_host_native.aln)), and `ampk_view_s.o`
-  ([`ext/ml_mobile/ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage and PLAN view geometry) via
+  ([`ext/ml_mobile/ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN) via
   [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`, backed by
   `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
   baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
