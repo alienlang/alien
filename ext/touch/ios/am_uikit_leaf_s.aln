@@ -1,6 +1,7 @@
 ;;; AlienTouch UIKit host Typed Alien-S zero-GC leaves (`ext/touch/ios/am_uikit_leaf_s.aln`).
 ;;; Pure FP/geometry/chrome/animation/presentation/enum/table/prop-state kernels lifted out of `AMUIKitHost*.{m,h}`,
-;;; plus the gesture bind/fire tables, LazyList scroll state, z-order placement and text-revision state machines.
+;;; plus the gesture bind/fire tables, LazyList scroll state, z-order placement and text-revision state machines,
+;;; the AM_SF_TAB `icon:` -> SF Symbol table with its template cache keys, and the nav push / pop transition plan.
 ;;; Build: `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --out-obj` (ELF64 + Mach-O64).
 ;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
 
@@ -305,18 +306,22 @@
 
 ;; ui_present card spec, phase 1 (kind 1 nav bar, 2 sheet, 3 alert; io[0..1] = overlay W, H). Writes io[0..3] frame
 ;; (sheet: CGRectInset(20, 48), CGRectNull when negative), io[4] backdrop alpha, io[5] corner radius, io[6] spring
-;; damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width. Returns UIViewAutoresizing masks
-;; card | label << 8 | dismiss << 16 | center-aligned label << 24 (-1 on bad kind / NULL). MAX/MIN follow
-;; Foundation's NSObjCRuntime.h (`a < b ? b : a`, `a < b ? a : b`).
+;; damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width (all 0 for the nav bar). Returns
+;; UIViewAutoresizing masks card | label << 8 | dismiss << 16 | center-aligned label << 24 (-1 on bad kind / NULL).
+;; MAX/MIN follow Foundation's NSObjCRuntime.h (`a < b ? b : a`, `a < b ? a : b`).
 (def- am_uikit_pres_card ((kind i64) (io (ptr f64 mut))) -> i64
-  (let ((w f64 (ptr-load-f64 io 0)) (h f64 (ptr-load-f64 io 1)))
+  (let ((w f64 (ptr-load-f64 io 0)) (h f64 (ptr-load-f64 io 1)) (k i64 4))
     (cond
       ((= kind 1)
+       (while (< k 11)
+         (ptr-put-f64! io k 0.0)
+         (set! k (+ k 1)))
        (ptr-put-f64! io 0 0.0)
        (ptr-put-f64! io 1 0.0)
        (ptr-put-f64! io 2 w)
        (ptr-put-f64! io 3 56.0)
-       (return 2))
+       ;; Bar and title label FlexibleWidth, centered title (the removed addDefaultNavBar setup).
+       (return (bit-or 2 (bit-or (shl 2 8) (shl 1 24)))))
       ((= kind 2)
        (let ((cw f64 (f64- w 40.0)) (ch f64 (f64- h 96.0)))
          (if (or (= (f64-lt cw 0.0) 1) (= (f64-lt ch 0.0) 1))
@@ -612,9 +617,9 @@
 ;; op 0 set: a repeated p 1..8 value (has bit and equal) -> 0, or 2 for bg (1) / opacity (8), which still re-apply
 ;; while a layer animation runs; a repeated z index (9, vs its default 0) -> 0; else store + set the has bit -> 1 (z:
 ;; | 4 when it was 0, | 8 when it becomes 0); p outside 1..32 -> 1, untouched. op 1 init: zero mask, values =
-;; am_prop_i32_default (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) -> 0. op 2 drops p's has
-;; bit -> 0. op 3 -> 1 when the transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0.
-;; NULL st, bad op or op 2 p -> -1.
+;; am_prop_i32_default (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) except nav transition
+;; 21 = 2, the host default push slide (ui_unset re-sets it) -> 0. op 2 drops p's has bit -> 0. op 3 -> 1 when the
+;; transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0. NULL st, bad op or op 2 p -> -1.
 (def am_uikit_s_prop_state ((st (ptr u32 mut)) (op i64) (p i64) (x i64)) -> i64
   (if (or (ptr-null? st) (< op 0) (> op 3)) (return -1))
   (cond
@@ -627,6 +632,7 @@
              ((= i 3) 224)
              ((= i 4) 400)
              ((= i 11) 1)
+             ((= i 21) 2)
              ((= i 23) 256)
              (t 0)))
          (set! i (+ i 1))))
@@ -757,9 +763,9 @@
 ;; Touch fire plan for slot (0 tap, 1 double tap, 2 pinch, 3 pan, 4 long press, 5..8 swipe left / right / up / down,
 ;; 9 button TouchUpInside, 10 UIRefreshControl pull) at UIGestureRecognizerState `state`. gv[8] = {location x, y,
 ;; translation x, y, velocity x, y, pinch scale, pinch start scale}; q[10] (i32) = {location x, y Q4 (always populated),
-;; pan translation x, y Q4 (0 at begin), pan velocity x, y pt/s (0 at begin / cancel), pinch scale Q8, swipe dx / refresh
-;; pull, swipe dy Q4, swipe direction}, unused q[2..9] entries 0. Returns AM_EV_* | AM_GEST_PHASE_* << 8 | 0x10000
-;; tap-pop feedback (slot 0), 0 to drop (long press outside Began), -1 on a NULL buffer / bad slot.
+;; pan translation x, y Q4 (0 at begin), pan velocity x, y pt/s (0 at begin / cancel), pinch scale Q8, swipe dx /
+;; refresh pull, swipe dy Q4, swipe direction}, unused q[2..9] entries 0. Returns AM_EV_* | AM_GEST_PHASE_* << 8 |
+;; 0x10000 tap-pop feedback (slot 0), 0 to drop (long press outside Began), -1 on a NULL buffer / bad slot.
 (def am_uikit_s_gesture_fire ((slot i64) (state i64) (gv (ptr f64 mut)) (q (ptr u32 mut))) -> i64
   (if (or (ptr-null? gv) (ptr-null? q) (< slot 0) (> slot 10)) (return -1))
   (call-leaf am_uikit_s_q4_vec gv q 4)
@@ -933,3 +939,105 @@
         (set! x (/ x 10))
         (set! i (- i 1)))
       (return n))))
+
+;; AlienTouch `icon:` name -> SF Symbol rows `icon=symbol` (LF-separated); test_constants_assets.aln pins 27 IconIds.
+(const-bytes AM_SF_TAB
+  "heart=heart
+heart.fill=heart.fill
+comment=bubble.right
+share=square.and.arrow.up
+send=paperplane
+bookmark=bookmark
+bookmark.fill=bookmark.fill
+more=ellipsis
+home=house
+home.fill=house.fill
+feed=photo.stack.fill
+worlds=globe.americas
+worlds.fill=globe.americas.fill
+albums=square.grid.2x2
+albums.fill=square.grid.2x2.fill
+studio=slider.horizontal.3
+search=magnifyingglass
+add=plus.circle
+bell=bell
+camera=camera
+verified=checkmark.seal.fill
+sparkles=sparkles
+pin=mappin.and.ellipse
+refresh=arrow.clockwise
+sun=sun.max.fill
+moon=moon.stars.fill
+expand=arrow.up.left.and.arrow.down.right
+")
+
+;; Icon template key: the AM_SF_TAB symbol for `name` (unknown names, including NULL / empty, pass through unchanged)
+;; written into out as the sfTemplate cache key "sf:<symbol>:<pt>:<weight>" with pt 20 (68 when burst = 1) and
+;; UIImageSymbolWeight 6 Semibold for a ".fill" symbol, else 5 Medium. Returns key length | symbol length << 8 (the
+;; symbol starts at out + 3) | weight << 16 | pt << 24; -1 on a NULL / short out (key > 255 B), a NULL name with a
+;; nonzero length or burst outside 0..1.
+(def am_uikit_s_sf_symbol ((name (slice u8)) (burst i64) (out (slice u8 mut))) -> i64
+  (let ((n i64 (len name)) (tn i64 (len AM_SF_TAB)) (i i64 0) (vs i64 -1) (sl i64 (len name)) (j i64 0))
+    (if (or (slice-null? out) (< n 0) (and (> n 0) (slice-null? name)) (< burst 0) (> burst 1)) (return -1))
+    (while (and (< i tn) (< vs 0))
+      (let ((e i64 i) (k i64 0))
+        (while (and (< e tn) (!= (at AM_SF_TAB e) 10)) (set! e (+ e 1)))
+        (while (and (< k n) (< (+ i k) e) (= (at AM_SF_TAB (+ i k)) (at name k))) (set! k (+ k 1)))
+        ;; A row matches only when all n name bytes equal its key and the next table byte is the '=' separator.
+        (if (and (= k n) (< (+ i n) e) (= (at AM_SF_TAB (+ i n)) 61))
+          (progn (set! vs (+ (+ i n) 1)) (set! sl (- e vs))))
+        (set! i (+ e 1))))
+    (if (or (> sl 247) (> (+ sl 8) (len out))) (return -1))
+    (put! out 0 115)
+    (put! out 1 102)
+    (put! out 2 58)
+    (while (< j sl)
+      (put! out (+ 3 j) (if (< vs 0) (at name j) (at AM_SF_TAB (+ vs j))))
+      (set! j (+ j 1)))
+    (let* ((p i64 (+ 3 sl))
+           (fill i64 (if (and (>= sl 5) (= (at out (- p 5)) 46) (= (at out (- p 4)) 102) (= (at out (- p 3)) 105)
+                              (= (at out (- p 2)) 108) (= (at out (- p 1)) 108))
+                       1
+                       0))
+           (pt i64 (if (= burst 1) 68 20))
+           (wt i64 (+ 5 fill)))
+      (put! out p 58)
+      (put! out (+ p 1) (+ 48 (/ pt 10)))
+      (put! out (+ p 2) (+ 48 (mod pt 10)))
+      (put! out (+ p 3) 58)
+      (put! out (+ p 4) (+ 48 wt))
+      (return (bit-or (bit-or (+ p 5) (shl sl 8)) (bit-or (shl wt 16) (shl pt 24)))))))
+
+;; AM_PRES_NAV transition plan (animateNav). flags: 1 pop, 2 skip (host animations off), 4 reduce motion; tx 0 none,
+;; 1 fade, 2..255 slide. Fills o[11] = {alpha from, alpha to, x from, x to, underlay x from, underlay x to, duration,
+;; spring damping, shadow opacity, shadow radius, shadow dx} (x = translation, underlay parallax -0.24 W) and returns
+;; 0 = no animation (a pop resets the underlay) or 1 | 2 set alpha | 4 set x | 8 push shadow | 16 pre-shift underlay |
+;; 32 animate alpha | 64 animate x | 128 animate underlay | 256 UIView ease-out curve (else a damped spring);
+;; -1 on a NULL o, flags outside 0..7 or tx outside 0..255.
+(def am_uikit_s_nav_anim ((flags i64) (tx i64) (width f64) (o (ptr f64 mut))) -> i64
+  (if (or (ptr-null? o) (< flags 0) (> flags 7) (< tx 0) (> tx 255)) (return -1))
+  (let ((k i64 0) (pop i64 (bit-and flags 1)) (par f64 (f64* (f64-neg width) 0.24)))
+    (while (< k 11)
+      (ptr-put-f64! o k (if (< k 2) 1.0 0.0))
+      (set! k (+ k 1)))
+    (if (or (!= (bit-and flags 6) 0) (= tx 0)) (return 0))
+    (ptr-put-f64! o 6 (cond ((= pop 1) 0.30) ((= tx 1) 0.22) (t 0.34)))
+    (ptr-put-f64! o 7 (cond ((= pop 1) 0.94) ((= tx 1) 0.0) (t 0.92)))
+    (cond
+      ((and (= pop 0) (= tx 1))
+       (ptr-put-f64! o 0 0.0)
+       (return (bit-or (bit-or 1 2) (bit-or 32 256))))
+      ((= pop 0)
+       (ptr-put-f64! o 2 width)
+       (ptr-put-f64! o 5 par)
+       (ptr-put-f64! o 8 0.32)
+       (ptr-put-f64! o 9 16.0)
+       (ptr-put-f64! o 10 -6.0)
+       (return (bit-or (bit-or 1 4) (bit-or 8 (bit-or 64 128)))))
+      ((= tx 1)
+       (ptr-put-f64! o 1 0.0)
+       (return (bit-or 1 (bit-or 32 128))))
+      (t
+       (ptr-put-f64! o 3 width)
+       (ptr-put-f64! o 4 par)
+       (return (bit-or (bit-or 1 64) (bit-or 128 (if (= tx 2) 16 0))))))))
