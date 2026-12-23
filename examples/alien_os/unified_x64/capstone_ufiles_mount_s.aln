@@ -470,7 +470,7 @@
     (return acc)))
 
 ;; Validate AOSB superblock geometry fields at p[0..100); returns 1 if valid else 0.
-(def ufs_mt_sb_geometry_ok ((p (slice u8))) -> i64
+(def- ufs_mt_sb_geometry_ok ((p (slice u8))) -> i64
   (if (< (len p) 100) (return 0))
   (let* ((fl i64 (load-u16 p 6))
          (seq i64 (load-u64 p 8))
@@ -496,7 +496,7 @@
         (return 1)))))
 
 ;; Classify one 512-byte AOSB slot: 0=BLANK, 1=INVALID, 2=VALID, 3=TORN.
-(def ufs_mt_classify_slot ((p (slice u8))) -> i64
+(def- ufs_mt_classify_slot ((p (slice u8))) -> i64
   (if (< (len p) 512) (return 1))
   (let ((i i64 0) (blank i64 1))
     (while (< i 512)
@@ -515,7 +515,7 @@
   (return (if (= (call-leaf ufs_mt_sb_geometry_ok p) 1) 2 1)))
 
 ;; Scan all 8 x 512 B superblock slots of a 4 KiB mirror block into struct sb_scan r[144].
-(def ufs_mt_scan_block ((blk (slice u8)) (r (slice u8 mut))) -> i64
+(def- ufs_mt_scan_block ((blk (slice u8)) (r (slice u8 mut))) -> i64
   (if (or (< (len blk) 4096) (< (len r) 144)) (return -1))
   (call-leaf mt_zero r 0 144)
   (let ((v_idx i64 -1) (hi_nb i64 -1) (max_seq i64 0)
@@ -556,52 +556,51 @@
       (field-put! SbScanHdr max_seq r 0 max_seq)
       (return 0))))
 
-;; Decide dual-mirror superblock mount outcome from b0[144], b1[144]: returns 2 (clean), 3 (repair), or 0 (refuse).
-;; Writes i64 repair_blk at out_meta[0] and i64 same_gen at out_meta[8], and copies selected sb[100].
-(def ufs_mt_scan_sb_decide ((b0 (slice u8)) (b1 (slice u8)) (sb (slice u8 mut))
-                            (out_meta (slice u8 mut))) -> i64
-  (if (or (< (len b0) 144) (< (len b1) 144) (< (len sb) 100) (< (len out_meta) 16)) (return 0))
-  (put-u64! out_meta 0 -1)
-  (put-u64! out_meta 8 0)
-  (let* ((m0 i64 (field-get SbScanHdr max_seq b0 0))
-         (m1 i64 (field-get SbScanHdr max_seq b1 0))
+;; Decide dual-mirror superblock mount outcome from ctx.b0 (+160), ctx.b1 (+304): returns 2 (clean), 3 (repair), or 0 (refuse).
+;; Writes i64 repair_blk at ctx.tmp[0] (+704) and i64 same_gen at ctx.tmp[1] (+712), and copies selected sb[100].
+(def- ufs_mt_scan_sb_decide ((ctx (slice u8 mut)) (sb (slice u8 mut))) -> i64
+  (if (< (len sb) 100) (return 0))
+  (put-u64! ctx 704 -1)
+  (put-u64! ctx 712 0)
+  (let* ((m0 i64 (field-get SbScanHdr max_seq ctx 160))
+         (m1 i64 (field-get SbScanHdr max_seq ctx 304))
          (n i64 (if (u>= m0 m1) m0 m1))
-         (c0 i64 (field-get SbScanHdr conflict b0 0))
-         (c1 i64 (field-get SbScanHdr conflict b1 0))
-         (t0 i64 (if (!= (field-get SbScanHdr torn_after b0 0) 0) 1 0))
-         (t1 i64 (if (!= (field-get SbScanHdr torn_after b1 0) 0) 1 0)))
-    (if (or (!= (field-get SbScanHdr has_inv b0 0) 0)
-            (!= (field-get SbScanHdr has_inv b1 0) 0)
+         (c0 i64 (field-get SbScanHdr conflict ctx 160))
+         (c1 i64 (field-get SbScanHdr conflict ctx 304))
+         (t0 i64 (if (!= (field-get SbScanHdr torn_after ctx 160) 0) 1 0))
+         (t1 i64 (if (!= (field-get SbScanHdr torn_after ctx 304) 0) 1 0)))
+    (if (or (!= (field-get SbScanHdr has_inv ctx 160) 0)
+            (!= (field-get SbScanHdr has_inv ctx 304) 0)
             (= n 0))
       (return 0))
     (let ((all_id i64 0))
       (cond
         ((and (= m0 n) (= m1 n))
-         (if (and (= c0 0) (= c1 0) (= (call-leaf mt_memeq b0 40 b1 40 100) 1)) (set! all_id 1)))
+         (if (and (= c0 0) (= c1 0) (= (call-leaf mt_memeq ctx 200 ctx 344 100) 1)) (set! all_id 1)))
         ((= m0 n) (if (= c0 0) (set! all_id 1)))
         (else (if (= c1 0) (set! all_id 1))))
       (if (and (= m0 n) (= m1 n) (= all_id 1) (not (and (= t0 1) (= t1 1))))
         (progn
-          (call-leaf mt_copy sb 0 b0 40 100)
+          (call-leaf mt_copy sb 0 ctx 200 100)
           (if (!= t0 t1)
             (progn
-              (put-u64! out_meta 0 (if (= t0 1) 0 1))
-              (put-u64! out_meta 8 1)))
+              (put-u64! ctx 704 (if (= t0 1) 0 1))
+              (put-u64! ctx 712 1)))
           (return 2)))
       (if (and (= m0 n) (u< m1 n) (= all_id 1) (= t0 0))
         (progn
-          (call-leaf mt_copy sb 0 b0 40 100)
-          (put-u64! out_meta 0 1)
+          (call-leaf mt_copy sb 0 ctx 200 100)
+          (put-u64! ctx 704 1)
           (return 3)))
       (if (and (= m1 n) (u< m0 n) (= all_id 1) (= t1 0))
         (progn
-          (call-leaf mt_copy sb 0 b1 40 100)
-          (put-u64! out_meta 0 0)
+          (call-leaf mt_copy sb 0 ctx 344 100)
+          (put-u64! ctx 704 0)
           (return 3)))
       (return 0))))
 
 ;; Apply a 5:SPACE_CREATE record payload into S->sp[sid] (caller computes sp->root on return 1).
-(def ufs_mt_apply_space_create ((core (slice u8 mut)) (sid i64) (pl (slice u8))) -> i64
+(def- ufs_mt_apply_space_create ((core (slice u8 mut)) (sid i64) (pl (slice u8))) -> i64
   (let ((plen i64 (len pl)))
     (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< plen 53)) (return 0))
     (let ((spoff i64 (* sid 216)))
@@ -643,7 +642,7 @@
 
 ;; Probe one PUT op at pl[pos..): validates ObjectMeta and framing, writes (il, ml, next_q, hi) to out[32].
 ;; Returns inline_off (> 0) if hi == 1, 0 if hi == 0, or -1 on error.
-(def ufs_mt_put_probe ((pl (slice u8)) (sid i64) (pos i64) (out (slice u8 mut))) -> i64
+(def- ufs_mt_put_probe ((pl (slice u8)) (sid i64) (pos i64) (out (slice u8 mut))) -> i64
   (let ((plen i64 (len pl)))
     (if (or (< (len out) 32) (< pos 0) (>= pos plen)) (return -1))
     (let ((ml i64 (call-leaf mt_meta_check pl pos plen)))
@@ -675,7 +674,7 @@
 
 ;; Apply a probed PUT op into afs_core (13 ABI words); cid holds inline hash (hi=1) or empty-leaf CID (hi=0).
 ;; Returns next_q on success or -1 on policy/content/table error.
-(def ufs_mt_put_apply ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64) (ml i64)
+(def- ufs_mt_put_apply ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64) (ml i64)
                        (next_q i64) (rec_off i64) (prev_noid i64) (hi i64)
                        (cid (slice u8))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< pos 0) (< ml 100) (> ml 360)
@@ -714,7 +713,7 @@
         (return next_q)))))
 
 ;; Verify all non-empty labels in Space sid are unique per owner scope; returns 1 if unique else 0.
-(def ufs_mt_labels_unique ((core (slice u8)) (sid i64)) -> i64
+(def- ufs_mt_labels_unique ((core (slice u8)) (sid i64)) -> i64
   (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return 0))
   (let ((i i64 0) (oa i64 864))
     (while (< i 200)
@@ -739,7 +738,7 @@
     (return 1)))
 
 ;; Verify whole-object content of meta is reachable (empty_cid for size 0, else indexed blob of exact size).
-(def ufs_mt_content_reachable ((core (slice u8)) (meta (slice u8)) (empty_cid (slice u8))) -> i64
+(def- ufs_mt_content_reachable ((core (slice u8)) (meta (slice u8)) (empty_cid (slice u8))) -> i64
   (if (or (< (len core) 156936) (< (len meta) 70) (< (len empty_cid) 32)) (return 0))
   (let ((size i64 (load-u64 meta 62)))
     (if (u> size 4096) (return 0))
@@ -750,7 +749,7 @@
         (return 0)))))
 
 ;; Validate 2:COMMIT header against S->sp[sid]; returns op count (>= 0) or -1 on mismatch.
-(def ufs_mt_commit_hdr_ok ((core (slice u8)) (sid i64) (pl (slice u8))) -> i64
+(def- ufs_mt_commit_hdr_ok ((core (slice u8)) (sid i64) (pl (slice u8))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< (len pl) 102)) (return -1))
   (let ((spoff i64 (* sid 216)))
     (if (= (field-get MtSpaceHdr present core spoff) 0) (return -1))
@@ -775,7 +774,7 @@
       (return ops))))
 
 ;; Apply one tag=2 DELETE op of a 2:COMMIT at pl[pos..pos+8); returns pos + 8 or -1.
-(def ufs_mt_commit_del ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64)
+(def- ufs_mt_commit_del ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64)
                         (noid i64)) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< pos 0) (> (+ pos 8) (len pl))) (return -1))
   (let ((doid i64 (load-u64 pl pos)))
@@ -791,7 +790,7 @@
     (return (+ pos 8))))
 
 ;; Verify 2:COMMIT trailer, root CID, and label uniqueness, then advance S->sp[sid]; returns 1 or 0.
-(def ufs_mt_commit_finish ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64)
+(def- ufs_mt_commit_finish ((core (slice u8 mut)) (sid i64) (pl (slice u8)) (pos i64)
                            (root (slice u8))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< (len pl) 102) (< (len root) 32)) (return 0))
   (if (or (!= (+ pos 8) (len pl)) (!= (load-u32 pl pos) 0) (!= (load-u32 pl (+ pos 4)) 0))
@@ -836,7 +835,7 @@
     (return 1)))
 
 ;; Apply one 6:SNAP_OP record (create=1 or delete=2) to Space 3; returns 1 on success or 0.
-(def ufs_mt_apply_snap_op ((core (slice u8 mut)) (sid i64) (pl (slice u8))) -> i64
+(def- ufs_mt_apply_snap_op ((core (slice u8 mut)) (sid i64) (pl (slice u8))) -> i64
   (let ((plen i64 (len pl)))
     (if (or (< (len core) 156936) (!= sid 3) (< plen 59)) (return 0))
     (let ((spoff i64 648))
@@ -888,7 +887,7 @@
         (return 1)))))
 
 ;; Check historical-root consistency of snapshot sidx against S->sp[sid]; returns 1 or 0.
-(def ufs_mt_snap_root_consistent ((core (slice u8)) (sid i64) (sidx i64)
+(def- ufs_mt_snap_root_consistent ((core (slice u8)) (sid i64) (sidx i64)
                                   (gen0_root (slice u8))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< sidx 0) (>= sidx 4) (< (len gen0_root) 32))
     (return 0))
@@ -931,7 +930,7 @@
       (if (= (+ sgen 1) spgen) (return eq_p) (return (if (= eq_p 0) 1 0))))))
 
 ;; Check pairwise snapshot root/entries-root consistency using precomputed er[4*32]; returns 1 or 0.
-(def ufs_mt_snaps_pairwise_consistent ((core (slice u8)) (er (slice u8))) -> i64
+(def- ufs_mt_snaps_pairwise_consistent ((core (slice u8)) (er (slice u8))) -> i64
   (if (or (< (len core) 156936) (< (len er) 128)) (return 0))
   (let ((a i64 0))
     (while (< a 4)
@@ -999,7 +998,7 @@
     (return (call-leaf ufs_mt_snaps_pairwise_consistent core er))))
 
 ;; Semantic validation of one decoded Checkpoint Space (9 ABI words); returns 1 if valid else 0.
-(def ufs_mt_ckpt_space_valid ((core (slice u8)) (sid i64) (empty_cid (slice u8))
+(def- ufs_mt_ckpt_space_valid ((core (slice u8)) (sid i64) (empty_cid (slice u8))
                               (gen0_root (slice u8)) (er (slice u8))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< (len empty_cid) 32)
           (< (len gen0_root) 32) (< (len er) 128))
@@ -1162,7 +1161,7 @@
     (return p)))
 
 ;; Decode one Checkpoint Space body b[off..end) into S and verify used/snap byte totals; returns 1 or 0.
-(def ufs_mt_ckpt_space_decode ((core (slice u8 mut)) (sid i64) (b (slice u8)) (off i64)
+(def- ufs_mt_ckpt_space_decode ((core (slice u8 mut)) (sid i64) (b (slice u8)) (off i64)
                                (end i64) (out_q (slice u8 mut))) -> i64
   (if (or (< (len core) 156936) (< sid 1) (> sid 3) (< off 0) (< end off) (> end (len b))
           (< (len out_q) 16))
@@ -1182,14 +1181,14 @@
     (return 1)))
 
 ;; Validate outer 16-byte Checkpoint header; returns 1 if valid else 0.
-(def ufs_mt_ckpt_hdr_check ((b (slice u8))) -> i64
+(def- ufs_mt_ckpt_hdr_check ((b (slice u8))) -> i64
   (if (< (len b) 16) (return 0))
   (if (and (= (load-u64 b 0) 4) (= (load-u32 b 8) 0) (= (load-u32 b 12) 3))
     (return 1)
     (return 0)))
 
 ;; Validate per-Space Checkpoint framing hdr || u32(bl) || body at b[p..); writes (b0, b0+bl) to out[16].
-(def ufs_mt_ckpt_space_span ((b (slice u8)) (p i64) (out (slice u8 mut))) -> i64
+(def- ufs_mt_ckpt_space_span ((b (slice u8)) (p i64) (out (slice u8 mut))) -> i64
   (let ((n i64 (len b)))
     (if (or (< (len out) 16) (< p 0) (> (+ p 10) n)) (return 0))
     (let* ((nl i64 (load-u16 b (+ p 8)))
@@ -1201,3 +1200,210 @@
         (put-u64! out 0 b0)
         (put-u64! out 8 (+ b0 bl))
         (return 1)))))
+
+;; Return 1 iff blk[0..8) equals "AOSKBLK1", else 0.
+(def- mt_is_aoskblk1 ((blk (slice u8))) -> i64
+  (return (call-leaf mt_memeq blk 0 (bytes "AOSKBLK1") 0 8)))
+
+;; Store DONE return value (a0) and sync flags (a2) into ctx.m[16..18]; returns 0.
+(def- mt_done ((ctx (slice u8 mut)) (ret i64) (flags i64)) -> i64
+  (put-u64! ctx 128 ret)
+  (put-u64! ctx 144 flags)
+  (return 0))
+
+;; Store effect args (a0, a1, a2) and next phase into ctx; returns act (> 0).
+(def- mt_yield ((ctx (slice u8 mut)) (act i64) (next_ph i64)
+                (a0 i64) (a1 i64) (a2 i64)) -> i64
+  (put-u64! ctx 0 next_ph)
+  (put-u64! ctx 128 a0)
+  (put-u64! ctx 136 a1)
+  (put-u64! ctx 144 a2)
+  (return act))
+
+;; Execute mode 4 (apply_commit) phases 30..33.
+(def- mt_step_commit ((core (slice u8 mut)) (ctx (slice u8 mut)) (in (slice u8))) -> i64
+  (let ((ph i64 (load-u64 ctx 0))
+        (sid i64 (load-u64 ctx 16))
+        (plen i64 (len in))
+        (ops i64 (load-u64 ctx 40))
+        (i i64 (load-u64 ctx 48))
+        (p i64 (load-u64 ctx 56))
+        (noid i64 (load-u64 ctx 72)))
+    (cond
+      ((= ph 30)
+       (while (< i ops)
+         (if (>= p plen) (return (call-leaf mt_done ctx 0 0)))
+         (let ((tag i64 (at in p)))
+           (set! p (+ p 1))
+           (cond
+             ((= tag 1)
+              (if (or (> (+ p 8) plen) (u>= (load-u64 in p) noid))
+                (return (call-leaf mt_done ctx 0 0)))
+              (slice-sub pr ctx 704 32)
+              (let ((ioff i64 (call-leaf ufs_mt_put_probe in sid p pr)))
+                (if (< ioff 0) (return (call-leaf mt_done ctx 0 0)))
+                (put-u64! ctx 48 i)
+                (put-u64! ctx 56 p)
+                (if (= (load-u64 ctx 728) 1)
+                  (return (call-leaf mt_yield ctx 2 31 ioff (load-u64 ctx 704) 0)))
+                (if (= (load-u64 in (+ p 62)) 0)
+                  (return (call-leaf mt_yield ctx 2 31 0 0 0)))
+                (call-leaf mt_zero ctx 448 32)
+                (put-u64! ctx 0 31)
+                (return -1)))
+             ((= tag 2)
+              (let ((np i64 (call-leaf ufs_mt_commit_del core sid in p noid)))
+                (if (< np 0) (return (call-leaf mt_done ctx 0 0)))
+                (set! p np)
+                (set! i (+ i 1))))
+             (else (return (call-leaf mt_done ctx 0 0))))))
+       (put-u64! ctx 56 p)
+       (return (call-leaf mt_yield ctx 3 32 0 sid 0)))
+      ((= ph 31)
+       (slice-sub cid ctx 448 32)
+       (let ((nq i64 (call-leaf ufs_mt_put_apply core sid in p
+                                (load-u64 ctx 712) (load-u64 ctx 720)
+                                (load-u64 ctx 24) (load-u64 ctx 80)
+                                (load-u64 ctx 728) cid)))
+         (if (< nq 0) (return (call-leaf mt_done ctx 0 0)))
+         (put-u64! ctx 56 nq)
+         (put-u64! ctx 48 (+ i 1))
+         (put-u64! ctx 0 30)
+         (return -1)))
+      ((= ph 32)
+       (put-u64! ctx 152 0)
+       (return (call-leaf mt_yield ctx 4 33 1 sid (load-u64 ctx 64))))
+      (else
+       (slice-sub root ctx 480 32)
+       (return (call-leaf mt_done ctx (call-leaf ufs_mt_commit_finish core sid in p root) 0))))))
+
+;; Execute mode 6 (apply_checkpoint) phases 40..46.
+(def- mt_step_ckpt ((core (slice u8 mut)) (ctx (slice u8 mut)) (in (slice u8))) -> i64
+  (let ((ph i64 (load-u64 ctx 0))
+        (sid i64 (load-u64 ctx 40))
+        (p i64 (load-u64 ctx 48)))
+    (cond
+      ((= ph 40)
+       (if (> sid 3)
+         (return (call-leaf mt_done ctx (if (= p (len in)) 1 0) 0)))
+       (slice-sub spn ctx 704 16)
+       (if (= (call-leaf ufs_mt_ckpt_space_span in p spn) 0)
+         (return (call-leaf mt_done ctx 0 0)))
+       (let ((off i64 (load-u64 ctx 704))
+             (end i64 (load-u64 ctx 712)))
+         (put-u64! ctx 48 end)
+         (slice-sub qb ctx 704 16)
+         (if (= (call-leaf ufs_mt_ckpt_space_decode core sid in off end qb) 0)
+           (return (call-leaf mt_done ctx 0 0)))
+         (return (call-leaf mt_yield ctx 3 41 0 sid 0))))
+      ((= ph 41)
+       (put-u64! ctx 152 1)
+       (return (call-leaf mt_yield ctx 4 42 1 sid (load-u64 core (+ (* sid 216) 40)))))
+      ((= ph 42)
+       (if (= (call-leaf mt_memeq ctx 480 core (+ (* sid 216) 184) 32) 0)
+         (return (call-leaf mt_done ctx 0 0)))
+       (return (call-leaf mt_yield ctx 2 43 0 0 0)))
+      ((= ph 43)
+       (call-leaf mt_zero ctx 480 32)
+       (if (= sid 3) (return (call-leaf mt_yield ctx 4 44 0 3 1)))
+       (put-u64! ctx 0 46)
+       (return -1))
+      ((= ph 44)
+       (put-u64! ctx 56 0)
+       (put-u64! ctx 0 45)
+       (return -1))
+      ((= ph 45)
+       (let ((s i64 (load-u64 ctx 56)))
+         (while (< s 4)
+           (if (!= (at core (+ 76064 (* s 11000))) 0)
+             (progn
+               (put-u64! ctx 56 (+ s 1))
+               (return (call-leaf mt_yield ctx 3 45 1 s 0))))
+           (set! s (+ s 1)))
+         (put-u64! ctx 0 46)
+         (return -1)))
+      (else
+       (slice-sub ec ctx 448 32)
+       (slice-sub g0 ctx 480 32)
+       (slice-sub er ctx 576 128)
+       (if (= (call-leaf ufs_mt_ckpt_space_valid core sid ec g0 er) 0)
+         (return (call-leaf mt_done ctx 0 0)))
+       (put-u64! ctx 40 (+ sid 1))
+       (put-u64! ctx 0 40)
+       (return -1)))))
+
+;; Entry dispatch (phase 0) and superblock scan (phases 10..11, 20) for ufs_mt_step.
+(def- mt_step_init_sb ((core (slice u8 mut)) (ctx (slice u8 mut)) (blk (slice u8))
+                       (in (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((ph i64 (load-u64 ctx 0))
+        (res i64 (load-u64 ctx 152)))
+    (cond
+      ((= ph 0)
+       (let ((mode i64 (load-u64 ctx 8))
+             (sid i64 (load-u64 ctx 16)))
+         (cond
+           ((= mode 1)
+            (call-leaf ufs_mt_scan_block in out)
+            (return (call-leaf mt_done ctx 0 0)))
+           ((= mode 2)
+            (put-u64! ctx 704 -1)
+            (put-u64! ctx 712 0)
+            (return (call-leaf mt_yield ctx 1 10 0 0 0)))
+           ((= mode 3)
+            (if (= (call-leaf ufs_mt_apply_space_create core sid in) 0)
+              (return (call-leaf mt_done ctx 0 0)))
+            (return (call-leaf mt_yield ctx 4 20 0 sid 0)))
+           ((= mode 4)
+            (let ((ops i64 (call-leaf ufs_mt_commit_hdr_ok core sid in)))
+              (if (< ops 0) (return (call-leaf mt_done ctx 0 0)))
+              (put-u64! ctx 40 ops)
+              (put-u64! ctx 48 0)
+              (put-u64! ctx 56 102)
+              (put-u64! ctx 64 (load-u64 in 0))
+              (put-u64! ctx 72 (load-u64 in 72))
+              (put-u64! ctx 80 (load-u64 core (+ (* sid 216) 56)))
+              (put-u64! ctx 0 30)
+              (return -1)))
+           ((= mode 5)
+            (return (call-leaf mt_done ctx (call-leaf ufs_mt_apply_snap_op core sid in) 0)))
+           ((= mode 6)
+            (if (= (call-leaf ufs_mt_ckpt_hdr_check in) 0)
+              (return (call-leaf mt_done ctx 0 0)))
+            (call-leaf mt_zero core 0 132352)
+            (put-u64! ctx 40 1)
+            (put-u64! ctx 48 16)
+            (put-u64! ctx 0 40)
+            (return -1))
+           (else (return (call-leaf mt_done ctx 0 0))))))
+      ((= ph 10)
+       (if (= res 0) (return (call-leaf mt_done ctx 0 0)))
+       (if (= (call-leaf mt_is_aoskblk1 blk) 1) (return (call-leaf mt_done ctx 0 1)))
+       (slice-sub b0 ctx 160 144)
+       (call-leaf ufs_mt_scan_block blk b0)
+       (return (call-leaf mt_yield ctx 1 11 1 0 0)))
+      ((= ph 11)
+       (if (= res 0) (return (call-leaf mt_done ctx 0 0)))
+       (if (= (call-leaf mt_is_aoskblk1 blk) 1) (return (call-leaf mt_done ctx 0 1)))
+       (slice-sub b1 ctx 304 144)
+       (call-leaf ufs_mt_scan_block blk b1)
+       (put-u64! ctx 96 (+ (load-u64 ctx (+ 160 24)) 1))
+       (put-u64! ctx 104 (+ (load-u64 ctx (+ 304 24)) 1))
+       (return (call-leaf mt_done ctx (call-leaf ufs_mt_scan_sb_decide ctx out) 2)))
+      (else (return (call-leaf mt_done ctx 1 0))))))
+
+;; Unified mount/replay FSM (scan_block, scan_superblocks, apply_space_create, apply_commit, apply_snap_op, apply_checkpoint).
+;; Actions: 0=DONE, 1=BLK_READ, 2=LEAF_CID, 3=ENTRIES_ROOT, 4=SPACE_ROOT.
+(def ufs_mt_step ((core (slice u8 mut)) (ctx (slice u8 mut)) (blk (slice u8))
+                  (in (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (slice-null? core) (< (len core) 156936) (slice-null? ctx) (< (len ctx) 768)
+          (slice-null? blk) (< (len blk) 4096))
+    (return 0))
+  (while (= 1 1)
+    (let* ((ph i64 (load-u64 ctx 0))
+           (act i64
+                (cond
+                  ((< ph 30) (call-leaf mt_step_init_sb core ctx blk in out))
+                  ((< ph 40) (call-leaf mt_step_commit core ctx in))
+                  (else (call-leaf mt_step_ckpt core ctx in)))))
+      (if (>= act 0) (return act))))
+  (return 0))

@@ -1,18 +1,13 @@
 /* AlienOS Capstone Wave-1 live 4-vCPU KVM adversarial test runner (included by kcapstone.c).
- * Test logic, ring/ticket scans, and per-mode FSMs live in freestanding MIR-verified Typed Alien-S
- * (capstone_kt_w1_s.aln); C retains only cross-file helpers, locks/atomics, and syscall dispatch.
- */
+ * Test logic, loops, non-atomic struct scans, and per-mode FSMs live in freestanding MIR-verified
+ * Typed Alien-S (capstone_kt_w1_s.aln); C retains only cross-file helpers, locks/atomics, and
+ * single-shot syscall dispatch. */
 
-extern i64 kt_w1_count_zero_u8(const u8 *buf, i64 blen, i64 n);
-extern i64 kt_w1_count_free_tickets(const u8 *tickets, i64 tlen);
-extern i64 kt_w1_shorten_tickets(u8 *tickets, i64 tlen, i64 by_req, i64 key, i64 new_exp);
-extern i64 kt_w1_dirty_free_ticket(u8 *tickets, i64 tlen);
-extern i64 kt_w1_check_ticket_dirty(const u8 *tickets, i64 tlen, i64 idx);
-extern i64 kt_w1_saturate_tickets(u8 *tickets, i64 tlen, i64 files_gen, i64 exp_ns, i64 tok_base);
-extern i64 kt_w1_pack_desc32(u8 *out, i64 olen, i64 msg, i64 src_dom, i64 src_gen, i64 rtok);
-extern i64 kt_w1_fill_u8(u8 *buf, i64 blen, i64 val);
-extern i64 kt_w1_check_u8(const u8 *buf, i64 blen, i64 val);
-extern i64 kt_w1_step(u8 *ctx, i64 clen);
+extern i64 kt_w1_mem_op(i64 op, u8 *buf, i64 blen, i64 a0);
+extern i64 kt_w1_ticket_op(u8 *ctx, i64 clen, u8 *tkt, i64 tlen, const u8 *fown, i64 flen,
+                           const u8 *down, i64 dlen, i64 now_ns, i64 next_tok);
+extern i64 kt_w1_step(u8 *ctx, i64 clen, u8 *doms, i64 dlen, const u8 *st, i64 stlen, const u8 *kcs,
+                      i64 kcslen);
 
 struct kt_w1_ctx {
   u64 pc, mode;
@@ -36,48 +31,39 @@ _Static_assert(
         sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8 &&
         sizeof(struct reply_ticket) == 208 &&
         offsetof(struct reply_ticket, req_prov_pending) == 72 &&
-        offsetof(struct reply_ticket, pending_obj_cls) == 73 && REPLY_TICKET_SHARED == 56u &&
-        REPLY_TICKET_QUOTA == 8u && G_POOL_FRAMES == 4096u && G_DMA_USER_FRAMES == 768u &&
-        U_MOVE == 0x40180000ull && U_DMA == 0x40190000ull,
-    "kt_w1_ctx/reply_ticket/svc_ready_obs ABI mismatch with capstone_kt_w1_s.aln");
+        offsetof(struct reply_ticket, pending_obj_cls) == 73 && sizeof(struct dom) == 1256 &&
+        offsetof(struct dom, used) == 72 && offsetof(struct dom, end) == 80 &&
+        offsetof(struct dom, exit_code) == 84 && offsetof(struct dom, quarantined) == 396 &&
+        offsetof(struct dom, dom_gen) == 400 && offsetof(struct dom, ready_ver) == 408 &&
+        offsetof(struct dom, dom_sinks_ceil) == 432 && offsetof(struct dom, ring32) == 456 &&
+        offsetof(struct kcap_state, aosu1_svn) == 32 &&
+        offsetof(struct kcap_state, multi_caller) == 48 && ST_LEN == 8192 && ST_DOM(1) == 256 &&
+        D_STATE == 0 && CAP_BLK == 2 && BLK_OP_STATUS == 2 && AOS_EAGAIN == -11 &&
+        SYS_MEM_UNMAP == 1 && REPLY_TICKET_SHARED == 56u && REPLY_TICKET_QUOTA == 8u &&
+        G_POOL_FRAMES == 4096u && G_DMA_USER_FRAMES == 768u && U_MOVE == 0x40180000ull &&
+        U_DMA == 0x40190000ull,
+    "kt_w1_ctx/dom/kcap_state/reply_ticket ABI mismatch with capstone_kt_w1_s.aln");
 
-static u64 test_count_free_pool(void) {
+static u64 test_count_free_locked(i64 kind) {
   u64 rf = spin_lock_irqsave(&frame_lock);
-  u64 n = (u64)kt_w1_count_zero_u8(frame_owner, sizeof frame_owner, G_POOL_FRAMES);
+  u64 n = (u64)(kind == 0 ? kt_w1_mem_op(0, frame_owner, sizeof frame_owner, G_POOL_FRAMES)
+                          : kt_w1_mem_op(1, (u8 *)g_tickets, (i64)sizeof g_tickets, 0));
   spin_unlock_irqrestore(&frame_lock, rf);
   return n;
 }
 
-static u64 test_count_free_dma(void) {
-  u64 rf = spin_lock_irqsave(&frame_lock);
-  u64 n = (u64)kt_w1_count_zero_u8(dma_owner, sizeof dma_owner, G_DMA_USER_FRAMES);
-  spin_unlock_irqrestore(&frame_lock, rf);
-  return n;
-}
-
-static u64 test_count_free_shared_tickets(void) {
-  u64 rf = spin_lock_irqsave(&frame_lock);
-  u64 n = (u64)kt_w1_count_free_tickets((const u8 *)g_tickets, (i64)sizeof g_tickets);
-  spin_unlock_irqrestore(&frame_lock, rf);
-  return n;
-}
-
-static void test_spin_ms(u64 ms) {
-  u64 t0 = rdtsc(), lim = ms * tsc_khz;
-  while (rdtsc() - t0 < lim)
-    __asm__ volatile("sti; pause; cli" ::: "memory");
-}
-
-static void test_start_smp_timer(void) {
+static void w1_start_timer(int start_aps) {
   u32 all = (1u << ncpu) - 1;
-  u64 count = lapic_khz * 1000 / 1000; /* 1 ms quantum */
+  u64 count = lapic_khz; /* 1 ms quantum */
   p64(st, ST_STOP, 0);
-  if (ncpu > 1)
+  if (start_aps && ncpu > 1)
     sched_start_aps(all & ~1u, count);
   lapic_timer(LAPIC, LAPIC_LEN, 0x20000u | VEC_TIMER, (i64)count);
   __atomic_store_n(&percpu[0].stopped, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&percpu[0].timer_on, 1, __ATOMIC_RELEASE);
 }
+
+static void test_start_smp_timer(void) { w1_start_timer(1); }
 
 static void test_stop_smp_timer(void) {
   u32 all = (1u << ncpu) - 1;
@@ -119,17 +105,23 @@ static unsigned w1_spawn_parked(u32 dom_id, int parent_slot) {
   return (unsigned)((u64)h >> 52);
 }
 
-static i64 w1_call_send(unsigned d, u64 cap, u64 msg, u64 va, u64 rtok, u64 *out_tok) {
+static i64 w1_fr_call(int kind, unsigned d, u64 a, u64 b, u64 x, u64 y, u64 *out_rdx) {
   u64 fr[22];
   memset(fr, 0, sizeof fr);
-  fr[F_RDI] = cap;
-  fr[F_RSI] = msg;
-  fr[F_RDX] = va;
-  fr[F_R10] = rtok;
-  sys_ipc_send_cap(d, fr);
-  if (out_tok)
-    *out_tok = fr[F_RDX];
-  return (i64)fr[F_RAX];
+  fr[F_RDI] = a;
+  fr[F_RSI] = b;
+  fr[F_RDX] = x;
+  fr[F_R10] = y;
+  i64 r = kind == 0   ? (sys_ipc_send_cap(d, fr), (i64)fr[F_RAX])
+          : kind == 1 ? (sys_floor_op(d, fr), (i64)fr[F_RAX])
+                      : sys_blk_io_cap(d, fr);
+  if (out_rdx)
+    *out_rdx = fr[F_RDX];
+  return r;
+}
+
+static i64 w1_call_send(unsigned d, u64 cap, u64 msg, u64 va, u64 rtok, u64 *out_tok) {
+  return w1_fr_call(0, d, cap, msg, va, rtok, out_tok);
 }
 
 /* Always non-blocking (wait=0) so we never call resched_locked on a synthetic BSP kernel stack
@@ -149,275 +141,133 @@ static i64 w1_call_recv(unsigned d, u64 *out_rdx, u64 *out_r8, u64 *out_r10) {
   return (i64)fr[F_RAX];
 }
 
-static int w1_enter_wait(unsigned d) {
-  if (w1_call_recv(d, 0, 0, 0) != AOS_EAGAIN)
-    return -1;
-  u64 rf = spin_lock_irqsave(&frame_lock);
-  u64 srf = spin_lock_irqsave(&sched_lock);
-  int entered = ipc_wait_transition_sched_locked(d);
-  spin_unlock_irqrestore(&sched_lock, srf);
-  spin_unlock_irqrestore(&frame_lock, rf);
-  return entered;
-}
-
-static i64 w1_call_blk_io(unsigned d, u64 cap, u64 op, u64 sector, u64 va) {
-  u64 fr[22];
-  memset(fr, 0, sizeof fr);
-  fr[F_RDI] = cap;
-  fr[F_RSI] = op;
-  fr[F_RDX] = sector;
-  fr[F_R10] = va;
-  return sys_blk_io_cap(d, fr);
-}
-
-static void w1_drain_ring(unsigned d) {
-  for (unsigned i = 0; i < 32; ++i) {
-    u64 r8 = 0;
-    i64 r = w1_call_recv(d, 0, &r8, 0);
-    if (r == AOS_EAGAIN)
-      break;
-    if (r8)
-      (void)sys_mem_cap(d, SYS_MEM_UNMAP, r8, 1);
-  }
-}
-
-static void w1_exec_ticket_op(struct kt_w1_ctx *c) {
-  if (c->a0 == 0) {
-    c->rc = (i64)test_count_free_pool();
-    c->out1 = test_count_free_dma();
-    c->out2 = test_count_free_shared_tickets();
-    return;
-  }
-  u64 rf = spin_lock_irqsave(&frame_lock);
-  if (c->a0 == 1 || c->a0 == 2)
-    c->rc = kt_w1_shorten_tickets((u8 *)g_tickets, (i64)sizeof g_tickets, (i64)(c->a0 == 2),
-                                  (i64)c->a1, (i64)(clock_ns() + c->a2));
-  else if (c->a0 == 3)
-    c->rc = kt_w1_dirty_free_ticket((u8 *)g_tickets, (i64)sizeof g_tickets);
-  else if (c->a0 == 4)
-    c->rc = kt_w1_check_ticket_dirty((const u8 *)g_tickets, (i64)sizeof g_tickets, (i64)c->a1);
-  else if (c->a0 == 5)
-    g_next_reply_tok = (u64)kt_w1_saturate_tickets(
-        (u8 *)g_tickets, (i64)sizeof g_tickets, (i64)doms[c->a1].dom_gen,
-        (i64)(clock_ns() + 5000000000ull), (i64)g_next_reply_tok);
-  spin_unlock_irqrestore(&frame_lock, rf);
-}
-
-static void w1_exec_dom_svc(struct kt_w1_ctx *c, i64 act) {
-  if (act == 12) {
-    if (c->a0 == 0) {
-      c->rc = (i64)doms[c->a1].dom_gen;
-      c->out1 = doms[c->a1].ready_ver;
-      c->out2 = __atomic_load_n(&doms[c->a1].svc_ready, __ATOMIC_SEQ_CST);
-      c->out3 = doms[c->a1].quarantined;
-    } else if (c->a0 == 1) {
-      __atomic_store_n(&doms[c->a1].svc_ready, (u32)c->a2, __ATOMIC_SEQ_CST);
-      __atomic_store_n(&doms[c->a1].ready_ver, c->a3, __ATOMIC_SEQ_CST);
-    } else if (c->a0 == 2) {
-      c->rc = (i64)__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
-      c->out1 = g_multi_caller;
-      c->out2 = g_aosu1_svn;
-    } else if (c->a0 == 3) {
-      c->rc = (i64)doms[c->a1].dom_sinks_ceil;
-      if (c->a2)
-        doms[c->a1].dom_sinks_ceil = (u32)c->a3;
-    } else if (c->a0 == 4) {
-      __atomic_add_fetch(&doms[c->a1].active_syscalls, 1, __ATOMIC_SEQ_CST);
-    } else if (c->a0 == 5) {
-      u64 t0 = rdtsc(), lim = c->a2 * tsc_khz;
-      c->rc = 0;
-      while (rdtsc() - t0 < lim) {
-        while (capstone_reaper_step()) {
-        }
-        if (!doms[c->a1].used) {
-          c->rc = (doms[c->a1].end == END_EXIT && doms[c->a1].exit_code == 0) ? 1 : 0;
-          break;
-        }
-        __asm__ volatile("sti; hlt; cli" ::: "memory");
-      }
-      c->out1 = (u64)(i64)doms[c->a1].exit_code;
-    }
-    return;
-  }
-  if (c->a0 == 0) {
-    if (c->a4 == 1)
-      g_test_svc_ready_kill_slot = (int)c->a5;
-    else if (c->a4 == 2)
-      g_test_svc_ready_post_store_kill_slot = (int)c->a5;
-    c->rc = sys_svc_ready((unsigned)c->a1, c->a2, c->a3);
-    g_test_svc_ready_kill_slot = -1;
-    g_test_svc_ready_post_store_kill_slot = -1;
-  } else if (c->a0 == 1) {
-    floor_wr32(FLOOR_REG_ADVANCE, (u32)c->a1);
-    c->rc = (i64)floor_rd32(FLOOR_REG_STATUS);
-    c->out1 = floor_rd32(FLOOR_REG_CUR_SVN);
-  } else if (c->a0 == 2) {
-    c->rc = (i64)floor_rd32(FLOOR_REG_CUR_SVN);
-  } else if (c->a0 == 3) {
-    u64 fr[22];
-    memset(fr, 0, sizeof fr);
-    fr[F_RDI] = CAP_FLOOR;
-    fr[F_RSI] = FLOOR_OP_ADVANCE;
-    sys_floor_op((unsigned)c->a1, fr);
-    c->rc = (i64)fr[F_RAX];
-    c->out1 = fr[F_RDX];
-  } else if (c->a0 == 4) {
-    u64 prf = spin_lock_irqsave(&permit_lock);
-    if (c->a1 == 0)
-      rebind_files_blk_cap_locked((unsigned)c->a2);
-    else
-      (void)cap_mint(caps_of((unsigned)c->a2), CAPS_DOM, objs, OBJS_LEN,
-                     (i64)(c->a3 | ((u64)OBJ_DOM(c->a4) << 32)), (i64)c->a5);
-    spin_unlock_irqrestore(&permit_lock, prf);
-  } else if (c->a0 == 5) {
-    g_test_revoke_before_step3 = (int)OBJ_DOM(c->a1);
-    c->rc = w1_call_send((unsigned)c->a2, c->a3, c->a4, c->a5, 0, 0);
-    g_test_revoke_before_step3 = -1;
-  } else if (c->a0 == 6) {
-    c->rc = sys_cap32_op((unsigned)c->a1, c->a2, c->a3, c->a4);
-  }
-}
-
-static void w1_exec_blk_op(struct kt_w1_ctx *c) {
-  if (c->a0 == 0)
-    c->rc = w1_call_blk_io((unsigned)c->a1, c->a2, c->a3, c->a4, c->a5);
-  else if (c->a0 == 1) {
-    u64 t0 = rdtsc(), lim = c->a2 * tsc_khz;
-    for (;;) {
-      i64 st_io = w1_call_blk_io((unsigned)c->a1, CAP_BLK, BLK_OP_STATUS, 0, 0);
-      if (st_io != AOS_EAGAIN || rdtsc() - t0 > lim) {
-        c->rc = st_io;
-        break;
-      }
-      __asm__ volatile("sti; pause; cli" ::: "memory");
-    }
-  } else if (c->a0 == 2)
-    c->rc = capstone_blk_io((unsigned)c->a1, c->a2, c->a3, c->a4, c->a5, 0);
-  else if (c->a0 == 3)
-    c->rc = capstone_blk_init(c->a1);
-  else if (c->a0 == 4)
-    c->rc = capstone_blk_irq_gate(0, (unsigned)c->a1, c->a2, (int)c->a3);
-  else if (c->a0 == 5)
-    c->rc = capstone_blk_reset_sync(c->a1);
-  else if (c->a0 == 6) {
-    c->rc = capstone_dma_quarantined();
-    c->out1 = (u64)capstone_blk_saw_needs_reset();
-    c->out2 = (u64)capstone_blk_saw_cfg_irq();
-  } else if (c->a0 == 7)
-    (void)kt_w1_fill_u8(pa_ptr(c->a1), (i64)PG, (i64)c->a2);
-  else if (c->a0 == 8)
-    c->rc = kt_w1_check_u8(pa_ptr(c->a1), (i64)PG, (i64)c->a2);
-}
-
 _Noreturn void capstone_run_w1_test(u64 mode) {
   static struct kt_w1_ctx c;
   memset(&c, 0, sizeof c);
   c.mode = mode;
   for (;;) {
-    i64 act = kt_w1_step((u8 *)&c, (i64)sizeof c);
-    if (act == 0) {
+    i64 act = kt_w1_step((u8 *)&c, (i64)sizeof c, (u8 *)doms, (i64)sizeof doms, st, ST_LEN,
+                         (const u8 *)&kcs, (i64)sizeof kcs);
+    if (act <= 2) {
+      if (act == 1)
+        test_fail((const char *)c.str_buf, (i64)c.a0);
       print((const char *)c.str_buf);
-      if (c.a0) {
-        num(c.a1);
-        print("\n");
-      }
-      poweroff(0);
-    } else if (act == 1) {
-      test_fail((const char *)c.str_buf, (i64)c.a0);
-    } else if (act == 2) {
-      print((const char *)c.str_buf);
+      if (act == 0)
+        poweroff(0);
     } else if (act == 3) {
-      test_spin_ms(c.a0);
+      if (c.a1 == 2)
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+      else if (c.a1 == 3)
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+      c.rc = (i64)rdtsc();
+      c.out1 = tsc_khz;
     } else if (act == 4) {
-      if (c.a0 == 0)
-        test_start_smp_timer();
+      if (c.a0 == 0 || c.a0 == 2)
+        w1_start_timer(c.a0 == 0);
       else if (c.a0 == 1)
         test_stop_smp_timer();
-      else if (c.a0 == 2) {
-        p64(st, ST_STOP, 0);
-        lapic_timer(LAPIC, LAPIC_LEN, 0x20000u | VEC_TIMER, (i64)lapic_khz);
-        __atomic_store_n(&percpu[0].stopped, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&percpu[0].timer_on, 1, __ATOMIC_RELEASE);
-      } else {
+      else {
         while (capstone_reaper_step()) {
         }
       }
     } else if (act == 5) {
-      if (c.a2)
-        g_test_spawn_parked = 1;
+      g_test_spawn_parked = (int)c.a2;
       c.rc = spawn_from_snapshot((u32)c.a0, (int)c.a1);
       g_test_spawn_parked = 0;
     } else if (act == 6) {
       c.rc = test_wait_svc_ready((u32)c.a0, c.a1);
     } else if (act == 7) {
-      if (c.a0 <= 1) {
-        u64 srf = spin_lock_irqsave(&sched_lock);
-        if (c.a0 == 0)
-          sched_set(st, ST_LEN, (i64)c.a1, (i64)c.a2);
-        else
-          cut1_end_locked((unsigned)c.a1, (int)c.a2, -1);
-        spin_unlock_irqrestore(&sched_lock, srf);
-      } else if (c.a0 == 2)
-        c.rc = (i64)g32(st, ST_DOM(c.a1) + D_STATE);
+      u64 rf = c.a0 == 3 ? spin_lock_irqsave(&frame_lock) : 0;
+      u64 srf = spin_lock_irqsave(&sched_lock);
+      if (c.a0 == 0)
+        sched_set(st, ST_LEN, (i64)c.a1, (i64)c.a2);
+      else if (c.a0 == 1)
+        cut1_end_locked((unsigned)c.a1, (int)c.a2, -1);
       else
-        c.rc = w1_enter_wait((unsigned)c.a1);
-    } else if (act == 8) {
-      if (c.a0 == 0)
-        c.rc = sys_mem_cap((unsigned)c.a1, c.a2, c.a3, c.a4);
-      else if (c.a0 == 1)
-        c.rc = dom_copy_to_user((unsigned)c.a1, c.a2, c.buf, c.a3);
-      else if (c.a0 == 2)
-        c.rc = dom_copy_from_user((unsigned)c.a1, c.buf, c.a2, c.a3);
-      else if (c.a0 == 3)
-        c.rc = upt_lookup(dom_pt((unsigned)c.a1), PG, (i64)c.a2, (int)c.a3);
-      else
-        c.rc = sys_dma_cap((unsigned)c.a1, c.a2, c.a3);
-    } else if (act == 9) {
-      if (c.a0 == 0)
-        c.rc = w1_call_send((unsigned)c.a1, c.a2, c.a3, c.a4, c.a5, &c.out1);
-      else if (c.a0 == 1)
-        c.rc = w1_call_recv((unsigned)c.a1, &c.out1, &c.out2, &c.out3);
-      else if (c.a0 == 2)
-        w1_drain_ring((unsigned)c.a1);
-      else {
-        u64 t0 = rdtsc(), lim = c.a2 * tsc_khz;
-        c.rc = AOS_EAGAIN;
-        c.out1 = c.out2 = c.out3 = 0;
-        while (rdtsc() - t0 < lim) {
-          c.rc = w1_call_recv((unsigned)c.a1, &c.out1, &c.out2, &c.out3);
-          if (c.rc != AOS_EAGAIN)
-            break;
-          __asm__ volatile("sti; hlt; cli" ::: "memory");
-        }
-        if (c.out2)
-          (void)sys_mem_cap((unsigned)c.a1, SYS_MEM_UNMAP, c.out2, 1);
-      }
-    } else if (act == 10) {
-      if (c.a0 == 0)
-        c.rc = ipc_ring_push32(c.ring, 528, c.ent, 32);
-      else if (c.a0 == 1)
-        c.rc = ipc_retire32(c.ring, 528, (i64)c.a1, (i64)c.a2);
-      else if (c.a0 == 2)
-        c.rc = ipc_take32(c.ring, 528, c.out_ent, 32);
-      else if (c.a0 == 3) {
-        u64 rf = spin_lock_irqsave(&frame_lock);
-        u8 d32[32];
-        for (unsigned i = 0; i < 16; ++i) {
-          (void)kt_w1_pack_desc32(d32, 32, (i64)(0x2000ull + i), DOM_BLK_DRV,
-                                  (i64)doms[c.a2].dom_gen, 0);
-          (void)ipc_ring_push32(doms[c.a1].ring32, 528, d32, 32);
-        }
-        (void)kt_w1_shorten_tickets((u8 *)g_tickets, (i64)sizeof g_tickets, 0, (i64)c.a3,
-                                    (i64)(clock_ns() + c.a4));
+        c.rc = ipc_wait_transition_sched_locked((unsigned)c.a1);
+      spin_unlock_irqrestore(&sched_lock, srf);
+      if (c.a0 == 3)
         spin_unlock_irqrestore(&frame_lock, rf);
-      } else
-        c.rc = (g32(doms[c.a1].ring32, 4) != g32(doms[c.a1].ring32, 0)) ? 1 : 0;
+    } else if (act == 8) {
+      c.rc = c.a0 == 0   ? sys_mem_cap((unsigned)c.a1, c.a2, c.a3, c.a4)
+             : c.a0 == 1 ? dom_copy_to_user((unsigned)c.a1, c.a2, c.buf, c.a3)
+             : c.a0 == 2 ? dom_copy_from_user((unsigned)c.a1, c.buf, c.a2, c.a3)
+             : c.a0 == 3 ? upt_lookup(dom_pt((unsigned)c.a1), PG, (i64)c.a2, (int)c.a3)
+                         : sys_dma_cap((unsigned)c.a1, c.a2, c.a3);
+    } else if (act == 9) {
+      c.rc = c.a0 == 0 ? w1_call_send((unsigned)c.a1, c.a2, c.a3, c.a4, c.a5, &c.out1)
+                       : w1_call_recv((unsigned)c.a1, &c.out1, &c.out2, &c.out3);
+    } else if (act == 10) {
+      c.rc = c.a0 == 0   ? ipc_ring_push32(c.ring, 528, c.ent, 32)
+             : c.a0 == 1 ? ipc_retire32(c.ring, 528, (i64)c.a1, (i64)c.a2)
+                         : ipc_take32(c.ring, 528, c.out_ent, 32);
     } else if (act == 11) {
-      w1_exec_ticket_op(&c);
-    } else if (act == 12 || act == 13) {
-      w1_exec_dom_svc(&c, act);
+      u64 rf = spin_lock_irqsave(&frame_lock);
+      if (c.a0 == 6) {
+        for (u64 i = 0; i < 16; ++i) {
+          p64(c.ent, 0, 0x2000ull + i);
+          (void)ipc_ring_push32(doms[c.a1].ring32, 528, c.ent, 32);
+        }
+        c.a0 = 1;
+        c.a1 = c.a2;
+        c.a2 = c.a3;
+      }
+      g_next_reply_tok =
+          (u64)kt_w1_ticket_op((u8 *)&c, (i64)sizeof c, (u8 *)g_tickets, (i64)sizeof g_tickets,
+                               frame_owner, (i64)sizeof frame_owner, dma_owner,
+                               (i64)sizeof dma_owner, (i64)clock_ns(), (i64)g_next_reply_tok);
+      spin_unlock_irqrestore(&frame_lock, rf);
+    } else if (act == 12) {
+      if (c.a0 == 0)
+        c.out2 = __atomic_load_n(&doms[c.a1].svc_ready, __ATOMIC_SEQ_CST);
+      else if (c.a0 == 1) {
+        __atomic_store_n(&doms[c.a1].svc_ready, (u32)c.a2, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&doms[c.a1].ready_ver, c.a3, __ATOMIC_SEQ_CST);
+      } else if (c.a0 == 2)
+        c.rc = (i64)__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
+      else if (c.a0 == 4)
+        __atomic_add_fetch(&doms[c.a1].active_syscalls, 1, __ATOMIC_SEQ_CST);
+    } else if (act == 13) {
+      if (c.a0 == 0) {
+        if (c.a4)
+          *(c.a4 == 1 ? &g_test_svc_ready_kill_slot : &g_test_svc_ready_post_store_kill_slot) =
+              (int)c.a5;
+        c.rc = sys_svc_ready((unsigned)c.a1, c.a2, c.a3);
+        g_test_svc_ready_kill_slot = g_test_svc_ready_post_store_kill_slot = -1;
+      } else if (c.a0 <= 2) {
+        if (c.a0 == 1)
+          floor_wr32(FLOOR_REG_ADVANCE, (u32)c.a1);
+        c.out1 = floor_rd32(FLOOR_REG_CUR_SVN);
+        c.rc = (i64)(c.a0 == 1 ? floor_rd32(FLOOR_REG_STATUS) : c.out1);
+      } else if (c.a0 == 4) {
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        if (c.a1 == 0)
+          rebind_files_blk_cap_locked((unsigned)c.a2);
+        else
+          (void)cap_mint(caps_of((unsigned)c.a2), CAPS_DOM, objs, OBJS_LEN,
+                         (i64)(c.a3 | ((u64)OBJ_DOM(c.a4) << 32)), (i64)c.a5);
+        spin_unlock_irqrestore(&permit_lock, prf);
+      } else if (c.a0 == 5) {
+        g_test_revoke_before_step3 = (int)OBJ_DOM(c.a1);
+        c.rc = w1_call_send((unsigned)c.a2, c.a3, c.a4, c.a5, 0, 0);
+        g_test_revoke_before_step3 = -1;
+      } else {
+        c.rc = c.a0 == 3 ? w1_fr_call(1, (unsigned)c.a1, CAP_FLOOR, FLOOR_OP_ADVANCE, 0, 0, &c.out1)
+                         : sys_cap32_op((unsigned)c.a1, c.a2, c.a3, c.a4);
+      }
     } else if (act == 14) {
-      w1_exec_blk_op(&c);
+      if (c.a0 == 6) {
+        c.rc = capstone_dma_quarantined();
+        c.out1 = (u64)capstone_blk_saw_needs_reset();
+        c.out2 = (u64)capstone_blk_saw_cfg_irq();
+      } else {
+        c.rc = c.a0 == 0   ? w1_fr_call(2, (unsigned)c.a1, c.a2, c.a3, c.a4, c.a5, 0)
+               : c.a0 == 2 ? capstone_blk_io((unsigned)c.a1, c.a2, c.a3, c.a4, c.a5, 0)
+               : c.a0 == 3 ? capstone_blk_init(c.a1)
+               : c.a0 == 4 ? capstone_blk_irq_gate(0, (unsigned)c.a1, c.a2, (int)c.a3)
+               : c.a0 == 5 ? capstone_blk_reset_sync(c.a1)
+                           : kt_w1_mem_op((i64)(c.a0 - 1), pa_ptr(c.a1), (i64)PG, (i64)c.a2);
+      }
     }
   }
 }

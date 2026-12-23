@@ -1,173 +1,9 @@
 /* AlienOS Capstone ring-3 AlienFS service: canonical placement, D1 block writer, dual-mirror AOSB
- * publication and compaction. Included only by user_cap_files.c. Every plan is sized by a dry run
- * of the same emitter before issue. */
+ * publication and compaction. Included only by user_cap_files.c. Driven by Typed Alien-S FSM
+ * ufs_pub_step in capstone_ufiles_rpc_s.aln over one compact C effect loop. */
 
-extern i64 ufs_rpc_ring_used(i64, i64, i64, i64);
-extern i64 ufs_rpc_encode_aosb(u8 *, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
-                               const u8 *, i64);
-extern i64 ufs_rpc_write_mirror_prep(u8 *, i64, const u8 *, i64, i64);
-extern i64 ufs_rpc_pack_blob_hdr(u8 *, i64, const u8 *, i64, const u8 *, i64, i64);
-extern i64 ufs_rpc_pack_ckpt_part(u8 *, i64, i64, i64, i64, const u8 *, i64, i64, i64);
-extern i64 ufs_rpc_cmp_collect(const u8 *, i64, i64, u8 *, i64, u8 *, i64);
-extern i64 ufs_rpc_compact_plan(i64, i64, i64, i64, i64, u8 *, i64);
-extern i64 ufs_rpc_need_compact(i64, i64, i64, i64, i64, i64);
-extern i64 ufs_rpc_rebuild_blobs(u8 *, i64, i64, const u8 *, i64, const u8 *, i64, const u8 *, i64,
-                                 i64);
+extern i64 ufs_pub_step(u8 *, i64, i64, u8 *, i64, u8 *, i64);
 
-struct wr {
-  int dry;
-  int err; /* 1 = issued failure, 2 = refused before the first submission (clean) */
-  u64 pos;
-  u64 seq;
-  u32 nblk;
-  u32 nloc;
-  u8 blk[4096];
-};
-
-static u64 g_new_loc[AFS_MAX_BLOBS];
-
-static u64 ring_end(void) { return g_log_start + g_ring_cap; }
-
-/* Bytes of the authoritative circular interval; head == tail is empty only for a store with no
- * committed record. */
-static u64 ring_used(void) {
-  return (u64)ufs_rpc_ring_used((i64)g_ring_head, (i64)g_ring_tail, (i64)g_ring_cap,
-                                (i64)g_durable_seq);
-}
-
-static int wr_put(struct wr *w, const u8 *d, size_t n) {
-  while (n > 0 && !w->err) {
-    u32 off = (u32)(w->pos & 4095ull);
-    size_t take = 4096u - off;
-    if (take > n)
-      take = n;
-    if (!w->dry)
-      u_memcpy(w->blk + off, d, take);
-    w->pos += take;
-    d += take;
-    n -= take;
-    if ((w->pos & 4095ull) == 0) {
-      if (!w->dry) {
-        int r = blk_twophase_write_verify((u32)((w->pos - 4096ull) / 4096ull), w->blk);
-        if (r != BLK_OK)
-          w->err = (r == BLK_REFUSED && w->nblk == 0) ? 2 : 1;
-      }
-      w->nblk++;
-      if (w->pos == ring_end())
-        w->pos = g_log_start;
-    }
-  }
-  return !w->err;
-}
-
-/* Emits canonical zero-payload 0:PAD frames whose sizes come from the verified planner leaf. */
-static int wr_pad_sizes(struct wr *w, const u8 *sizes, i64 k) {
-  for (i64 i = 0; i < k && !w->err; ++i) {
-    u32 sz = u_g32(sizes, (size_t)i * 4u);
-    if (sz < 32u || sz > AFS_FRAME_MAX)
-      return 0;
-    if (!w->dry) {
-      u_memset(G_PAD + 28, 0, sz - 32u);
-      if (afs_frame_seal(G_PAD, sz, 0, 0, 0, 0) != (i64)sz)
-        return 0;
-    }
-    if (!wr_put(w, G_PAD, sz))
-      return 0;
-  }
-  return 1;
-}
-
-/* Places one sealed frame with the wrap look-ahead: a frame crossing log_end or leaving 1..31 B
- * first pads the whole remaining gap and restarts at log_start; a frame ending exactly at log_end
- * wraps without a pad. */
-static int wr_frame(struct wr *w, size_t rlen) {
-  static u8 sizes[64 * 4];
-  i64 g = afs_wrap_need((i64)w->pos, (i64)rlen, (i64)ring_end());
-  if (g < 0)
-    return 0;
-  if (g > 0) {
-    i64 k = afs_pad_split(g, g_max_rec_payload, sizes, sizeof sizes);
-    if (k < 0 || !wr_pad_sizes(w, sizes, k))
-      return 0;
-    if (w->pos != g_log_start)
-      return 0;
-  }
-  return wr_put(w, G_FRAME, rlen);
-}
-
-/* Phase end: exact gap to the next 4 KiB boundary (no pad at 0, one extra block for a 1..31 B gap).
- */
-static int wr_phase_end(struct wr *w) {
-  static u8 sizes[64 * 4];
-  if (w->pos == g_log_start && (w->pos & 4095ull) == 0)
-    return 1;
-  i64 k = afs_pad_plan((i64)w->pos, (i64)ring_end(), 4096, g_max_rec_payload, sizes, sizeof sizes);
-  if (k < 0 || !wr_pad_sizes(w, sizes, k))
-    return 0;
-  return (w->pos & 4095ull) == 0;
-}
-
-/* Seals G_FRAME[0..32+plen) with the next sequence number (payload already at G_FRAME + 28). */
-static size_t seal_frame(struct wr *w, u8 rtype, u8 flags, u64 sid, u32 plen) {
-  u64 seq = w->seq + 1;
-  if (!w->dry &&
-      afs_frame_seal(G_FRAME, 32 + plen, rtype, flags, (i64)seq, (i64)sid) != (i64)(32 + plen))
-    return 0;
-  w->seq = seq;
-  return 32u + plen;
-}
-
-/* ---- Superblock publication: both mirrors, D1 each, clean mirror untouched until the target
- * verifies ---- */
-static void encode_aosb(u64 sb_seq, u64 dseq, u64 cseq, u64 head, u64 tail, u8 out[100]) {
-  u64 ek = (u64)g_erase_blk | ((u64)g_key_epoch << 32);
-  u64 mp = (u64)g_max_rec_payload | ((u64)g_prog_unit << 32);
-  (void)ufs_rpc_encode_aosb(out, 100, (i64)g_sb_flags, (i64)sb_seq, (i64)dseq, (i64)cseq,
-                            (i64)g_log_start, (i64)g_ring_cap, (i64)head, (i64)tail, (i64)ek,
-                            (i64)mp, g_store_uuid, 16);
-}
-
-/* Writes raw into mirror m: append at the next slot while two or more slots remain, else roll over
- * to a blank block. */
-int write_mirror(u32 m, const u8 raw[100], u32 next, u32 *out_next) {
-  if (next < 7u && !blk_read_4k(m, g_blk_buf))
-    return 0;
-  i64 nxt = ufs_rpc_write_mirror_prep(g_blk_buf, 4096, raw, 100, (i64)next);
-  if (nxt <= 0 || blk_twophase_write_verify(m, g_blk_buf) != BLK_OK)
-    return 0;
-  *out_next = (u32)nxt;
-  return 1;
-}
-
-static int publish_sb(u64 dseq, u64 cseq, u64 head, u64 tail) {
-  u8 raw[100];
-  u32 nx[2];
-  encode_aosb(g_sb_seq + 1, dseq, cseq, head, tail, raw);
-  if (!write_mirror(0, raw, g_sb_next[0], &nx[0]))
-    return 0;
-  if (!write_mirror(1, raw, g_sb_next[1], &nx[1]))
-    return 0;
-  g_sb_seq++;
-  g_durable_seq = dseq;
-  g_ckpt_seq = cseq;
-  g_ring_head = head;
-  g_ring_tail = tail;
-  g_sb_next[0] = nx[0];
-  g_sb_next[1] = nx[1];
-  return 1;
-}
-
-/* Latches the kernel-owned store fence (all three Spaces odd / needs-reconcile, Files readiness
- * revoked) and the redundant guest guard. If the kernel refuses the fence notification, this
- * generation exits: its death latches the same fence, so a failed notification can never leave the
- * store open. */
-void store_halt(void) {
-  g_store_halted = 1;
-  if (sys3(SYS_CAP32_OP, CAP32_OP_STORE_FENCE, 0, 0) != 0)
-    (void)sys1(SYS_EXIT, 9);
-}
-
-/* ---- Ordinary publication: blob phase (optional) then metadata phase ---- */
 struct pubop {
   u8 kind; /* 0 = none, 1 = BLOB + COMMIT, 2 = COMMIT, 3 = SNAP_OP */
   u8 rtype;
@@ -179,169 +15,139 @@ struct pubop {
   u32 meta_len;
 };
 
-static int emit_op(struct wr *w, const struct pubop *op, u64 *blob_off) {
-  if (op->kind == 1) {
-    if (!w->dry && !ufs_rpc_pack_blob_hdr(G_FRAME, AFS_FRAME_MAX, op->blob_cid, 32, op->blob,
-                                          (i64)op->blob_len, (i64)op->blob_len))
-      return 0;
-    size_t fl = seal_frame(w, 1, 0, op->sid, 37u + op->blob_len);
-    if (!fl)
-      return 0;
-    i64 g = afs_wrap_need((i64)w->pos, (i64)fl, (i64)ring_end());
-    if (g < 0)
-      return 0;
-    *blob_off = (g > 0 ? g_log_start : w->pos) + 65u;
-    if (!wr_frame(w, fl) || !wr_phase_end(w))
-      return 0;
-  }
-  if (!w->dry)
-    u_memcpy(G_FRAME + 28, op->meta_pl, op->meta_len);
-  size_t fl = seal_frame(w, op->rtype, 0, op->sid, op->meta_len);
-  if (!fl || !wr_frame(w, fl))
-    return 0;
-  return wr_phase_end(w);
+struct pub_ctx {
+  u64 m[42];
+  u8 blk[4096];
+  u8 sizes[256];
+  u8 sb_raw[100];
+  u8 uuid[16];
+  u32 pad0;
+  const u8 *cids[AFS_MAX_BLOBS];
+  u32 lens[AFS_MAX_BLOBS];
+  u64 locs[AFS_MAX_BLOBS];
+};
+
+_Static_assert(sizeof(struct pub_ctx) == 15048 && offsetof(struct pub_ctx, blk) == 336 &&
+                   offsetof(struct pub_ctx, sizes) == 4432 &&
+                   offsetof(struct pub_ctx, sb_raw) == 4688 &&
+                   offsetof(struct pub_ctx, uuid) == 4788 &&
+                   offsetof(struct pub_ctx, cids) == 4808 &&
+                   offsetof(struct pub_ctx, lens) == 8904 &&
+                   offsetof(struct pub_ctx, locs) == 10952,
+               "pub_ctx layout mismatch with capstone_ufiles_rpc_s.aln");
+
+static struct pub_ctx g_pub;
+#define g_cmp_cids g_pub.cids
+#define g_cmp_lens g_pub.lens
+
+/* Latches the kernel-owned store fence and redundant guest guard; exits if fence is refused. */
+void store_halt(void) {
+  g_store_halted = 1;
+  if (sys3(SYS_CAP32_OP, CAP32_OP_STORE_FENCE, 0, 0) != 0)
+    (void)sys1(SYS_EXIT, 9);
 }
 
-/* Returns CAP_ERR_OK, CAP_ERR_QUOTA (clean, nothing issued), CAP_ERR_STATE (the kernel refused the
- * first submission: clean) or CAP_ERR_DEV_FAULT (issued; store halted). */
+static i64 pub_run(u64 mode, const struct pubop *op, u64 a0, u64 a1) {
+  u64 *m = g_pub.m;
+  u_memset(m, 0, sizeof g_pub.m);
+  m[1] = mode;
+  m[2] = g_sb_seq;
+  m[3] = g_durable_seq;
+  m[4] = g_ckpt_seq;
+  m[5] = g_log_start;
+  m[6] = g_ring_cap;
+  m[7] = g_ring_head;
+  m[8] = g_ring_tail;
+  m[9] = g_sb_flags;
+  m[10] = g_erase_blk;
+  m[11] = g_key_epoch;
+  m[12] = g_max_rec_payload;
+  m[13] = g_prog_unit;
+  m[14] = g_sb_next[0];
+  m[15] = g_sb_next[1];
+  m[16] = op ? (u64)op->kind | ((u64)op->rtype << 8) : a0;
+  m[17] = op ? op->sid : a1;
+  if (op) {
+    m[18] = op->blob_len;
+    m[19] = op->meta_len;
+  }
+  u_memcpy(g_pub.uuid, g_store_uuid, 16);
+  for (;;) {
+    i64 act = ufs_pub_step((u8 *)S, (i64)sizeof(struct afs_heap), (i64)(uintptr_t)S, (u8 *)&g_pub,
+                           (i64)sizeof g_pub, g_blk_buf, 4096);
+    if (act == 0) {
+      if (m[39] & 1u) {
+        g_sb_seq = m[2];
+        g_durable_seq = m[3];
+        g_ckpt_seq = m[4];
+        g_ring_head = m[7];
+        g_ring_tail = m[8];
+        g_sb_next[0] = (u32)m[14];
+        g_sb_next[1] = (u32)m[15];
+      }
+      if (m[39] & 2u)
+        store_halt();
+      return (i64)m[37];
+    }
+    if (act == 1)
+      m[40] = (u64)(i64)blk_read_4k((u32)m[37], g_blk_buf);
+    else if (act == 2)
+      m[40] = (u64)(i64)blk_twophase_write_verify((u32)m[37], m[38] ? g_blk_buf : g_pub.blk);
+    else if (act == 3)
+      m[40] = (u64)afs_wrap_need((i64)m[37], (i64)m[38], (i64)m[39]);
+    else if (act == 4)
+      m[40] = (u64)afs_pad_split((i64)m[37], (i64)m[38], g_pub.sizes, sizeof g_pub.sizes);
+    else if (act == 5)
+      m[40] = (u64)afs_pad_plan((i64)m[37], (i64)m[38], 4096, (i64)m[39], g_pub.sizes,
+                                sizeof g_pub.sizes);
+    else if (act == 6)
+      m[40] = (u64)afs_frame_seal(m[37] ? G_PAD : G_FRAME, (i64)m[38], (u8)(m[39] & 0xffu),
+                                  (u8)((m[39] >> 8) & 0xffu), m[37] ? 0 : (i64)m[21],
+                                  (i64)(m[39] >> 16));
+    else if (act == 7)
+      m[40] = (u64)(i64)blob_read(g_pub.cids[m[37]], m[38], G_FRAME + 65, 4096);
+    else if (act == 8)
+      m[40] = (u64)enc_checkpoint(G_CKPT, AFS_CKPT_MAX);
+    else if (act == 9)
+      m[40] = (u64)sys3(SYS_CAP32_OP, m[37], CAP32_SPACES_ALL, m[38]);
+    else if (act == 10 && op) {
+      if (m[37] == 0) {
+        if (!op->blob_cid || (op->blob_len && !op->blob)) {
+          m[40] = 0;
+          continue;
+        }
+        u_memcpy(G_FRAME + 28, op->blob_cid, 32);
+        if (op->blob_len)
+          u_memcpy(G_FRAME + 65, op->blob, op->blob_len);
+      } else {
+        u_memcpy(G_FRAME + 28, op->meta_pl, op->meta_len);
+      }
+      m[40] = 1;
+    }
+  }
+}
+
+int write_mirror(u32 m, const u8 raw[100], u32 next, u32 *out_next) {
+  u_memcpy(g_pub.sb_raw, raw, 100);
+  int ok = (int)pub_run(1, 0, m, next);
+  if (ok)
+    *out_next = (u32)g_pub.m[38];
+  return ok;
+}
+
 u16 publish_op(const struct pubop *op, u64 *blob_off) {
-  static struct wr w;
-  u_memset(&w, 0, sizeof w);
-  w.dry = 1;
-  w.pos = g_ring_tail;
-  w.seq = g_durable_seq;
-  if (!emit_op(&w, op, blob_off))
-    return CAP_ERR_QUOTA;
-  if (ring_used() + (u64)w.nblk * 4096ull + 4096ull > g_ring_cap)
-    return CAP_ERR_QUOTA;
-  u_memset(&w, 0, sizeof w);
-  w.pos = g_ring_tail;
-  w.seq = g_durable_seq;
-  int ok = emit_op(&w, op, blob_off);
-  if (!ok && w.err == 2)
-    return CAP_ERR_STATE;
-  if (!ok || !publish_sb(w.seq, g_ckpt_seq, g_ring_head, w.pos)) {
-    store_halt();
-    return CAP_ERR_DEV_FAULT;
-  }
-  return CAP_ERR_OK;
+  u16 r = (u16)pub_run(2, op, 0, 0);
+  if (op->kind == 1 && blob_off)
+    *blob_off = g_pub.m[25];
+  return r;
 }
-
-/* ---- Compaction: reachable blobs, then the canonical Checkpoint, into a run disjoint from the
- * live interval ---- */
-static const u8 *g_cmp_cids[AFS_MAX_BLOBS];
-static u32 g_cmp_lens[AFS_MAX_BLOBS];
 
 static int cmp_collect(u32 *n) {
-  i64 got = ufs_rpc_cmp_collect((const u8 *)S, sizeof *S, (i64)(uintptr_t)S, (u8 *)g_cmp_cids,
-                                sizeof g_cmp_cids, (u8 *)g_cmp_lens, sizeof g_cmp_lens);
+  i64 got = pub_run(4, 0, 0, 0);
   if (got < 0)
     return 0;
   *n = (u32)got;
   return 1;
 }
 
-static int emit_compaction(struct wr *w, u32 nb, size_t ckpt_len, u64 *ckpt_seq) {
-  for (u32 i = 0; i < nb; ++i) {
-    u32 bl = g_cmp_lens[i];
-    if (!w->dry) {
-      if (!ufs_rpc_pack_blob_hdr(G_FRAME, AFS_FRAME_MAX, g_cmp_cids[i], 32, 0, 0, 0))
-        return 0;
-      u_p32(G_FRAME, 28 + 33, bl);
-      if (!blob_read(g_cmp_cids[i], bl, G_FRAME + 28 + 37, 4096))
-        return 0;
-    }
-    size_t fl =
-        seal_frame(w, 1, 0, 0, 37u + bl); /* compacted blobs are Space-neutral (canonical sid 0) */
-    if (!fl)
-      return 0;
-    i64 g = afs_wrap_need((i64)w->pos, (i64)fl, (i64)ring_end());
-    if (g < 0)
-      return 0;
-    g_new_loc[i] = (g > 0 ? g_log_start : w->pos) + 65u;
-    if (!wr_frame(w, fl))
-      return 0;
-  }
-  if (nb > 0 && !wr_phase_end(w))
-    return 0;
-  u32 max_sl = g_max_rec_payload - 16u;
-  u32 pt = (u32)((ckpt_len + max_sl - 1) / max_sl);
-  if (pt < 1)
-    pt = 1;
-  u64 ckpt_id = g_sb_seq + 1;
-  for (u32 pi = 0; pi < pt; ++pi) {
-    size_t o = (size_t)pi * max_sl;
-    size_t n = ckpt_len - o < max_sl ? ckpt_len - o : max_sl;
-    if (!w->dry && !ufs_rpc_pack_ckpt_part(G_FRAME, AFS_FRAME_MAX, (i64)ckpt_id, (i64)pi, (i64)pt,
-                                           G_CKPT, AFS_CKPT_MAX, (i64)o, (i64)n))
-      return 0;
-    size_t fl = seal_frame(w, 4, (u8)(pi + 1 == pt ? 2 : 0), 0, (u32)(16 + n));
-    if (!fl || !wr_frame(w, fl))
-      return 0;
-  }
-  *ckpt_seq = w->seq;
-  return wr_phase_end(w);
-}
-
-/* Returns CAP_ERR_OK, CAP_ERR_QUOTA (no run fits; nothing issued) or CAP_ERR_DEV_FAULT (issued;
- * halted). */
-static u16 compact_store(void) {
-  static struct wr w;
-  u32 nb = 0;
-  u64 cseq = 0;
-  u64 plan[3];
-  if (!cmp_collect(&nb))
-    return CAP_ERR_QUOTA;
-  size_t ckpt_len = enc_checkpoint(G_CKPT, AFS_CKPT_MAX);
-  if (!ckpt_len)
-    return CAP_ERR_QUOTA;
-  (void)ufs_rpc_compact_plan((i64)g_ring_tail, (i64)g_ring_head, (i64)g_log_start, (i64)g_ring_cap,
-                             (i64)g_durable_seq, (u8 *)plan, sizeof plan);
-  u64 start = plan[0], skip = plan[1], used = plan[2];
-  u_memset(&w, 0, sizeof w);
-  w.dry = 1;
-  w.pos = start;
-  w.seq = g_durable_seq;
-  if (!emit_compaction(&w, nb, ckpt_len, &cseq))
-    return CAP_ERR_QUOTA;
-  if (used + skip + (u64)w.nblk * 4096ull + 4096ull > g_ring_cap)
-    return CAP_ERR_QUOTA;
-  u_memset(&w, 0, sizeof w);
-  w.pos = start;
-  w.seq = g_durable_seq;
-  int ok = emit_compaction(&w, nb, ckpt_len, &cseq);
-  if (!ok && w.err == 2)
-    return CAP_ERR_STATE;
-  if (!ok || !publish_sb(w.seq, cseq, start, w.pos)) {
-    store_halt();
-    return CAP_ERR_DEV_FAULT;
-  }
-  if (!ufs_rpc_rebuild_blobs((u8 *)S, sizeof *S, (i64)(uintptr_t)S, (const u8 *)g_cmp_cids,
-                             sizeof g_cmp_cids, (const u8 *)g_cmp_lens, sizeof g_cmp_lens,
-                             (const u8 *)g_new_loc, sizeof g_new_loc, (i64)nb)) {
-    store_halt();
-    return CAP_ERR_DEV_FAULT;
-  }
-  return CAP_ERR_OK;
-}
-
-/* Compacts first when the append would not fit the ring with reserve, the blob index nears its T1
- * bound or the live tail is not block aligned. Compaction reserves all three Spaces in one atomic
- * kernel BEGIN and publishes committed state only; the caller rebuilds and revalidates its parent
- * afterwards. */
-u16 maybe_compact(u32 add_blobs) {
-  if (!ufs_rpc_need_compact((i64)g_ring_tail, (i64)g_ring_head, (i64)g_ring_cap, (i64)g_durable_seq,
-                            (i64)S->blob_n, (i64)add_blobs))
-    return CAP_ERR_OK;
-  if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_BEGIN, CAP32_SPACES_ALL, 0ull) != 0)
-    return CAP_ERR_STATE;
-  u16 e = compact_store();
-  if (e == CAP_ERR_DEV_FAULT)
-    return e; /* store halted: the fence revoked the reservation */
-  if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, CAP32_SPACES_ALL,
-           e == CAP_ERR_OK ? g_sb_seq : 0ull) != 0) {
-    store_halt();
-    return CAP_ERR_DEV_FAULT;
-  }
-  return e;
-}
+u16 maybe_compact(u32 add_blobs) { return (u16)pub_run(3, 0, add_blobs, 0); }
