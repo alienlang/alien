@@ -1,0 +1,21 @@
+;;; tests/tv/oss_f64_select_lib.aln -- `f64` select/pass-through C-ABI pure-leaf library (`--caps none`)
+;;; Mixes SysV XMM (`xmm0..xmm3`) and GPR parameters, including an `f64` before an `i64` so the SysV
+;;; register class assignment differs from the positional Alien internal ABI.
+
+;; Pick `a` for negative `n`, else `b`.
+(def oss-f64-pick ((n i64) (a f64) (b f64)) -> f64 (if (fx< n 0) a b))
+
+;; Identity pass-through of one `f64`.
+(def oss-f64-id ((x f64)) -> f64 x)
+
+;; Three-way select keyed by the sign of `k`.
+(def oss-f64-pick3 ((k i64) (a f64) (b f64) (c f64)) -> f64
+  (cond ((fx< k 0) a) ((fx= k 0) b) (t c)))
+
+;; Select between two `f64` values with the integer selector in the middle position.
+(def oss-f64-swap ((a f64) (n i64) (b f64)) -> f64 (if (fx> n 7) b a))
+
+(export-c "oss_f64_pick" oss-f64-pick ((n i64) (a f64) (b f64)) -> f64)
+(export-c "oss_f64_id" oss-f64-id ((x f64)) -> f64)
+(export-c "oss_f64_pick3" oss-f64-pick3 ((k i64) (a f64) (b f64) (c f64)) -> f64)
+(export-c "oss_f64_swap" oss-f64-swap ((a f64) (n i64) (b f64)) -> f64)
