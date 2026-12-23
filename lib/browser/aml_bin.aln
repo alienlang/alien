@@ -151,9 +151,11 @@
   (def- kind-audit-free? ((k i64)) -> bool (or (and (fx>= k (ast/NK-PAGE)) (fx<= k (ast/NK-BR))) (fx= k (ast/NK-TEXT))
         (and (fx>= k (ast/NK-FLOW)) (fx<= k (ast/NK-SELECT))) (and (fx>= k (ast/NK-BIND-TEXT)) (fx<= k (ast/NK-FOR-EACH)))))
   (def- kind-needs-audit? ((k i64)) -> bool (not (kind-audit-free? k)))
-  ;; Explicit parent frame for O(1)-stack iterative NODE v2 decoding: `(tuple [k fl sid aid aa ab rem depth] txt props acc)`.
+  ;; Flat 1-level parent frame for O(1)-stack iterative NODE v2 decoding (eliminates nested vec-set copy on every child!).
+  (struct V2Frame (k i64) (fl i64) (sid i64) (aid i64) (aa i64) (ab i64) (rem i64) (depth i64)
+    (txt str) (ps (list ast/AmlProp)) (acc (list ast/AmlNode)))
   (data V2Step (V2Leaf (nd ast/AmlNode) (pos i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool))
-    (V2Push (fr (tuple (vec i64) str (list ast/AmlProp) (list ast/AmlNode))) (pos i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool)))
+    (V2Push (fr V2Frame) (pos i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool)))
   ;; Shared static per-kind invariant validator for AMLB v1 (`check-raw-node`) and v2 (`decode-v2-general-step`).
   (def- node-kind-ok? ((k i64) (fl i64) (sid i64) (aid i64) (str-id i64) (aa i64) (ab i64)
                        (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (n-strs i64)) -> bool
@@ -180,7 +182,7 @@
           (if (fx< cpk 0) (res/Err "ERR_BINARY:")
             (let ((cc (fxand cpk 4294967295)))
               (if (or (fx= cc 0) (fx> cc (fx- (v2ctx-nc-max cx) cnt1))) (res/Err "ERR_BINARY:")
-                (res/Ok (V2Push (vec (vec k fl sid aid aa ab cc (fx+ depth 1)) txt ps nil) (fxshr cpk 32) cnt1 um1 mp1 hs1)))))))))
+                (res/Ok (V2Push (make-v2frame k fl sid aid aa ab cc (fx+ depth 1) txt ps nil) (fxshr cpk 32) cnt1 um1 mp1 hs1)))))))))
   ;; Decode one general NODE v2 header without recursing into children (zero-alloc uvarint + zero-vec fast path when !has-ext).
   (def- decode-v2-general-step ((cx V2Ctx) (pos i64) (depth i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2Step str)
     (let* ((buf (v2ctx-buf cx)) (end (v2ctx-end cx)) (scnt (v2ctx-styl-cnt cx)) (strs (v2ctx-strs cx))
@@ -211,27 +213,28 @@
   (def- decode-v2-head ((cx V2Ctx) (pos i64) (depth i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2Step str)
     (cond
       ((or (fx> depth (v2ctx-max-d cx)) (fx>= cnt (v2ctx-nc-max cx))) (res/Err "ERR_LIMIT:"))
-      ((or (fx>= pos (v2ctx-end cx)) (fx>= (fxand (lim/lim-b-at (v2ctx-buf cx) pos) 63) (ast/NK-COUNT))) (res/Err "ERR_BINARY:"))
+      ((or (fx>= pos (v2ctx-end cx)) (fx>= (fxand (byte (v2ctx-buf cx) pos) 63) (ast/NK-COUNT))) (res/Err "ERR_BINARY:"))
       (t (decode-v2-general-step cx pos depth cnt umask umap hs))))
-  ;; Single-function self-tail-recursive NODE v2 decoder (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- decode-v2-loop ((cx V2Ctx) (cur (? ast/AmlNode)) (stk (list (tuple (vec i64) str (list ast/AmlProp) (list ast/AmlNode))))
+  ;; Single-function self-tail-recursive NODE v2 decoder (flat V2Frame; zero nested vec-set copies).
+  (def- decode-v2-loop ((cx V2Ctx) (cur (? ast/AmlNode)) (stk (list V2Frame))
                         (pos i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool))
       -> (res/Result (tuple ast/AmlNode i64 i64 i64 (map i64 bool) bool) str)
     (if (not (null cur))
       (if (null stk) (res/Ok (vec cur pos cnt umask umap hs))
-        (let* ((fr (car stk)) (fv (at fr 0)) (acc1 (cons cur (at fr 3))) (rem1 (fx- (at fv 6) 1)))
+        (let* ((fr (car stk)) (acc1 (cons cur (v2frame-acc fr))) (rem1 (fx- (v2frame-rem fr) 1)))
           (if (fx<= rem1 0)
-            (let ((done (ast/make-amlnode (at fv 0) (at fv 1) (at fv 2) (at fv 3) (at fr 1) (at fv 4) (at fv 5) (at fr 2) (reverse acc1))))
+            (let ((done (ast/make-amlnode (v2frame-k fr) (v2frame-fl fr) (v2frame-sid fr) (v2frame-aid fr)
+                          (v2frame-txt fr) (v2frame-aa fr) (v2frame-ab fr) (v2frame-ps fr) (reverse acc1))))
               (decode-v2-loop cx done (cdr stk) pos cnt umask umap hs))
-            (let ((fr1 (vec (vec-set fv 6 rem1) (at fr 1) (at fr 2) acc1)))
+            (let ((fr1 (make-v2frame (v2frame-k fr) (v2frame-fl fr) (v2frame-sid fr) (v2frame-aid fr)
+                         (v2frame-aa fr) (v2frame-ab fr) rem1 (v2frame-depth fr) (v2frame-txt fr) (v2frame-ps fr) acc1)))
               (decode-v2-loop cx nil (cons fr1 (cdr stk)) pos cnt umask umap hs)))))
-      (let ((fr (car stk)))
-        (match (decode-v2-head cx pos (at (at fr 0) 7) cnt umask umap hs)
-          ((res/Err e) (res/Err e))
-          ((res/Ok stp)
-           (match stp
-             ((V2Leaf nd p1 c1 u1 m1 h1) (decode-v2-loop cx nd stk p1 c1 u1 m1 h1))
-             ((V2Push nfr p1 c1 u1 m1 h1) (decode-v2-loop cx nil (cons nfr stk) p1 c1 u1 m1 h1))))))))
+      (match (decode-v2-head cx pos (v2frame-depth (car stk)) cnt umask umap hs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok stp)
+         (match stp
+           ((V2Leaf nd p1 c1 u1 m1 h1) (decode-v2-loop cx nd stk p1 c1 u1 m1 h1))
+           ((V2Push nfr p1 c1 u1 m1 h1) (decode-v2-loop cx nil (cons nfr stk) p1 c1 u1 m1 h1)))))))
   ;; Single-pass iterative DFS NODE v2 decoder enforcing max_depth, max_nodes, canonical styles, and all per-kind rules!
   (def- decode-node-v2 ((cx V2Ctx) (pos i64) (depth i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool))
       -> (res/Result (tuple ast/AmlNode i64 i64 i64 (map i64 bool) bool) str)

@@ -273,20 +273,26 @@
     (let ((ncap (c/min-i64 (c/vision-max-vec-elems) (fx+ (fxshl cap 1) 1024))))
       (cc-copy-i32 (i32-vec-make ncap 0) v 0 used)))
 
-  ;; Advances x past contiguous background (0) bytes on row roff using 7-byte u56 fast skips.
+  ;; Advances x past contiguous background (0) bytes on row roff using 16-byte SIMD u8-vec-eq16-mask + O(1) ctz.
   (def- cc-skip-bg ((src u8-vec) (roff i64) (x i64) (w i64)) -> i64
     (cond
-      ((and (fx<= (fx+ x 7) w) (fx= (u8-vec-u56-at src (fx+ roff x)) 0))
-       (cc-skip-bg src roff (fx+ x 7) w))
+      ((fx<= (fx+ x 16) w)
+       (let ((m (u8-vec-eq16-mask src (fx+ roff x) 0)))
+         (if (fx= m 65535)
+           (cc-skip-bg src roff (fx+ x 16) w)
+           (fx+ x (i64-ctz (fxxor m 65535))))))
       ((and (fx< x w) (fx= (u8-vec-ref src (fx+ roff x)) 0))
        (cc-skip-bg src roff (fx+ x 1) w))
       (t x)))
 
-  ;; Advances x past contiguous foreground (!= 0) bytes on row roff using 7-byte 0xFFFFFFFFFFFFFF fast skips.
+  ;; Advances x past contiguous foreground (!= 0) bytes on row roff using 16-byte SIMD u8-vec-eq16-mask + O(1) ctz.
   (def- cc-skip-fg ((src u8-vec) (roff i64) (x i64) (w i64)) -> i64
     (cond
-      ((and (fx<= (fx+ x 7) w) (fx= (u8-vec-u56-at src (fx+ roff x)) 72057594037927935))
-       (cc-skip-fg src roff (fx+ x 7) w))
+      ((fx<= (fx+ x 16) w)
+       (let ((m (u8-vec-eq16-mask src (fx+ roff x) 0)))
+         (if (fx= m 0)
+           (cc-skip-fg src roff (fx+ x 16) w)
+           (fx+ x (i64-ctz m)))))
       ((and (fx< x w) (not (fx= (u8-vec-ref src (fx+ roff x)) 0)))
        (cc-skip-fg src roff (fx+ x 1) w))
       (t x)))
@@ -605,6 +611,12 @@
       (let ((idx (fx+ o x)))
         (harris-mul-row a b (f64-vec-set dst idx (f64* (f64-vec-ref a idx) (f64-vec-ref b idx))) o (fx+ x 1) w))))
 
+  ;; 8-wide ZMM single-load elementwise square dst[o+x] = a[o+x]^2 over [0, w) (half the loads of harris-mul-row a a).
+  (def- harris-sq-row ((a &f64-vec) (dst !f64-vec) (o i64) (x i64) (w i64)) -> !f64-vec
+    (if (fx>= x w) dst
+      (let* ((idx (fx+ o x)) (v (f64-vec-ref a idx)))
+        (harris-sq-row a (f64-vec-set dst idx (f64* v v)) o (fx+ x 1) w))))
+
   ;; 8-wide ZMM Harris response R = (a*b - d*d) - k*(a+b)^2 reading smoothed rows sxx, syy, sxy into dst[doff..doff+w).
   (def- harris-resp-row ((sxx &f64-vec) (syy &f64-vec) (sxy &f64-vec) (dst !f64-vec)
                          (doff i64) (x i64) (w i64) (k f64)) -> !f64-vec
@@ -663,9 +675,9 @@
                   ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy lpad 0 sw 4.901960784313726e-4))
                   ((pxy !f64-vec) (harris-clamp-pad-span (harris-mul-row ix iy txy lpad 0 sw) lpad sw rpad))
                   ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho cw kh r))
-                  ((pxx !f64-vec) (harris-clamp-pad-span (harris-mul-row ix ix pxy lpad 0 sw) lpad sw rpad))
+                  ((pxx !f64-vec) (harris-clamp-pad-span (harris-sq-row ix pxy lpad 0 sw) lpad sw rpad))
                   ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho cw kh r))
-                  ((pyy !f64-vec) (harris-clamp-pad-span (harris-mul-row iy iy ix lpad 0 sw) lpad sw rpad))
+                  ((pyy !f64-vec) (harris-clamp-pad-span (harris-sq-row iy ix lpad 0 sw) lpad sw rpad))
                   ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho cw kh r)))
              (harris-resp-col-stream src w h x0 cw sx0 sw lpad rpad ry0 y ry1 sn (fx+ hn 1) all-fit slots kh r k
                                      sbuf pyy iy pxx hx1 hy1 hxy1 dst)))))
@@ -843,9 +855,9 @@
                       ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy lpad 0 sw 4.901960784313726e-4))
                       ((pxy !f64-vec) (harris-clamp-pad-span (harris-mul-row ix iy txy lpad 0 sw) lpad sw rpad))
                       ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho rw kh r))
-                      ((pxx !f64-vec) (harris-clamp-pad-span (harris-mul-row ix ix pxy lpad 0 sw) lpad sw rpad))
+                      ((pxx !f64-vec) (harris-clamp-pad-span (harris-sq-row ix pxy lpad 0 sw) lpad sw rpad))
                       ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho rw kh r))
-                      ((pyy !f64-vec) (harris-clamp-pad-span (harris-mul-row iy iy ix lpad 0 sw) lpad sw rpad))
+                      ((pyy !f64-vec) (harris-clamp-pad-span (harris-sq-row iy ix lpad 0 sw) lpad sw rpad))
                       ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho rw kh r)))
                  (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad y cy1 sn (fx+ hn 1) rn 0 0 all-fit slots nslots kh r k thresh nr cap
                                             sbuf pyy iy pxx hx1 hy1 hxy1 rmap cand hp sz))))

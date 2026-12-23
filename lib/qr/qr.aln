@@ -108,11 +108,18 @@
                  (t (raw-bytes s 0 p o)))
            (fxshr (fx+ end 11) 3) 236 n)))
 
-  ;; Scatters a systematic word through the shared data and parity column maps (out param 0 for PWF).
-  (def- scatter ((out !u8-vec) (layout q/QrLayout) (w str) (b i64) (d i64) (j i64)) -> !u8-vec
-    (if (fx= j (len w)) out
-      (let ((slot (if (fx< j d) (q/qr-data-slot layout b j) (q/qr-ecc-slot layout b (fx- j d)))))
-        (scatter (u8-vec-set out slot (byte w j)) layout w b d (fx+ j 1)))))
+  ;; Strided zero-multiply byte scatter from w[j .. end) into out[slot + k*step] (out param 0 for PWF, 6 GPRs).
+  (def- scatter-stride ((out !u8-vec) (w str) (slot i64) (step i64) (j i64) (end i64)) -> !u8-vec
+    (if (fx>= j end) out
+      (scatter-stride (u8-vec-set out slot (byte w j)) w (fx+ slot step) step (fx+ j 1) end)))
+
+  ;; Scatters a systematic word through zero-multiply strided loops (out param 0 for PWF).
+  (def- scatter ((out !u8-vec) (layout q/QrLayout) (w str) (b i64) (d i64)) -> !u8-vec
+    (let* ((nb (q/qrlayout-blocks layout)) (sh (q/qrlayout-short layout))
+           ((o1 !u8-vec) (scatter-stride out w b nb 0 sh))
+           ((o2 !u8-vec) (if (fx> d sh)
+                           (u8-vec-set o1 (fx+ (fx* sh nb) (fx- b (q/qrlayout-small layout))) (byte w sh)) o1)))
+      (scatter-stride o2 w (fx+ (q/qrlayout-data layout) b) nb d (len w))))
 
   ;; Encodes short blocks followed by long blocks, reusing the generator and filling one interleave buffer.
   (def- interleave ((layout q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (p i64) (out !u8-vec)) -> (res/Result str str)
@@ -120,12 +127,15 @@
       (let* ((d (q/qr-block-data layout b)) (next (fx+ p d)))
         (match (rs/rs-encode-with codec (sub s p next))
           ((res/Err e) (res/Err e))
-          ((res/Ok w) (interleave layout codec s (fx+ b 1) next (scatter out layout w b d 0)))))))
+          ((res/Ok w) (interleave layout codec s (fx+ b 1) next (scatter out layout w b d)))))))
 
-  ;; Strips the reservation tag, leaving every writable module initially white (out param 0 for PWF, BCE).
+  ;; Strips the reservation tag in 4-byte SWAR chunks, leaving writable modules white (out param 0 for PWF).
   (def- shade ((out !u8-vec) (template u8-vec) (i i64) (end i64)) -> !u8-vec
-    (if (fx>= i end) out
-      (shade (u8-vec-set out i (fxand (u8-vec-ref template i) 1)) template (fx+ i 1) end)))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (shade (u8-vec-set-u32 out i (fxand (u8-vec-u32-at template i) 16843009)) template (fx+ i 4) end))
+      ((fx>= i end) out)
+      (t (shade (u8-vec-set out i (fxand (u8-vec-ref template i) 1)) template (fx+ i 1) end))))
 
   ;; Places codewords MSB first (out param 0 for PWF; skips zero bits since shade already zeroed writable modules).
   (def- place ((out !u8-vec) (w str) (route i32-vec) (i i64) (end i64) (n i64)) -> str
