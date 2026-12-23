@@ -4,6 +4,7 @@
 (module pg_packs_core
   (export pack-plan-load pack-verify-bytes pack-validate-import)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
 
   ;; Maximum allowed download size for any Playground binary pack (8 MiB).
@@ -17,7 +18,7 @@
 
   ;; Construct an ok=false pack validation response.
   (def- pack-err ((msg str)) -> (map str any)
-    (put (put (map) "ok" (j/json-false)) "error" msg))
+    (sk/err-map msg))
 
   ;; Check whether hex string s is exactly 64 lowercase hexadecimal ASCII characters.
   (def- hex64-lp ((s str) (i i64)) -> bool
@@ -117,4 +118,4 @@
              (k-up (cond (is-dw "ALNDW") ((equal kind "alnm") "ALNM") (t kind))))
         (if (or (fx<= size 0) (fx> size cap))
           (pack-err (cat "File " name " (" (str size) " B) exceeds " k-up " cap (" (str cap) " B)."))
-          (put (put (map) "ok" (j/json-true)) "cap" cap))))))
+          (sk/ok1 "cap" cap))))))

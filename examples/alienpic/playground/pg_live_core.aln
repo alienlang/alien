@@ -9,6 +9,7 @@
           live-sync-status-model live-icon-svg-path live-icon-tree live-upload-worlds live-view-tree
           live-comment-trees svg-spec-tree)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
@@ -255,7 +256,7 @@
            (qp (string-find rest "?" 0))
            (path (if (fx>= qp 0) (sub rest 0 qp) rest))
            (query (if (fx>= qp 0) (sub rest (fx+ qp 1) (len rest)) "")))
-      (put (put (put (put (map) "ok" (j/json-true)) "method" method) "path" path) "query" query)))
+      (put (put (sk/ok1 "method" method) "path" path) "query" query)))
 
   ;; Build ordered VM event tuples [a0, a1, a2, str] for pushFeedToVm.
   (def- feed-ev-loop ((posts (vec any)) (i i64) (n i64) (scores (map str any)) (has-sc bool)
@@ -282,7 +283,7 @@
            (ftr (vec 3000000 (len posts) (to-i32 tx-id) lbl))
            (all (cons ftr (car mid)))
            (cnt (fx+ (cdr mid) 1)))
-      (put (put (map) "ok" (j/json-true)) "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil)))))
+      (sk/ok1 "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil)))))
 
   ;; Build 45 deterministic nebula star descriptors [x, y, r] for Canvas 2D rendering.
   (def- nebula-stars-lp ((i i64) (wlen i64) (out (!vec any))) -> (vec any)
@@ -320,7 +321,7 @@
            (pa (put (put (put (put (map) "d" d) "fill" "none") "stroke" "currentColor") "stroke-width" 2))
            (path (put (put (vt/tnode "path" "" nil (vec)) "ns" ns) "attrs" pa))
            (svg (put (put (vt/tnode "svg" "" nil (vec path)) "ns" ns) "attrs" (put (map) "viewBox" "0 0 24 24")))
-           (base (put (put (map) "ok" (j/json-true)) "d" d)))
+           (base (sk/ok1 "d" d)))
       (if (equal d "") base (put base "tree" svg))))
 
   ;; Build declarative Canvas 2D draw spec for procedural alien nebula upload preview.
@@ -334,7 +335,7 @@
                     (t (vec "#0F172A" "#0D9488" "#5EEAD4"))))
            (stars (nebula-stars-lp 0 (len world) (vec-make 45 nil)))
            (label (cat world " Live Capture")))
-      (put (put (put (put (put (map) "ok" (j/json-true)) "stops" stops) "stars" stars) "label" label)
+      (put (put (put (sk/ok1 "stops" stops) "stars" stars) "label" label)
            "ops" (nebula-ops stops stars label))))
 
   ;; Build formatted view-model strings for the alienpic.world_card native view.
@@ -439,7 +440,7 @@
                                                  "Use the AlienAI inspector drawer below to load or ask questions.")
                                             (vec))
                                   (vt/tbtn "pg-btn pg-btn-primary pg-btn-sm" "Open AlienAI Drawer" "open_ai" "" (j/json-false))))))))
-      (put (put (map) "ok" (j/json-true)) "tree" tree)))
+      (sk/ok1 "tree" tree)))
 
   ;; Fill out[i..] with one `div.ap-wc-cmt` "author: body" node per comment row.
   (def- cmt-lp ((xs (vec any)) (i i64) (out (!vec any))) -> (vec any)

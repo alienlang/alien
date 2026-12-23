@@ -6,8 +6,8 @@
   (export SHARE-MAX-HASH-CHARS SHARE-MAX-DECODED-BYTES
           b64u-encode b64u-decode
           share-parse-hash share-validate-snapshot share-format-hash)
-  (import base64 :as b64)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
 
   ;; Maximum allowed URL hash character length (24 KiB).
@@ -16,9 +16,28 @@
   ;; Maximum allowed decoded UTF-8 JSON payload size (32 KiB).
   (def SHARE-MAX-DECODED-BYTES () -> i64 32768)
 
-  ;; Encode raw byte string into unpadded RFC 4648 base64url ASCII via shared lib/base64.aln.
+  ;; Encode raw byte string into unpadded RFC 4648 base64url ASCII (scalar O(N); share payloads are <= 32 KiB, so
+  ;; lib/base64's 8 KiB pair LUT encoder is not pulled into Wasm32).
   (def b64u-encode ((raw str)) -> str
-    (b64/base64url-nopad-encode raw))
+    (b64u-enc-loop raw 0 (len raw) (strbuf-new (fx+ (fx/ (fx* (len raw) 4) 3) 4))))
+
+  ;; base64url alphabet byte for the 6-bit value x.
+  (def- b64u-chr ((x i64)) -> i64
+    (cond ((fx< x 26) (fx+ x 65)) ((fx< x 52) (fx+ x 71)) ((fx< x 62) (fx- x 4)) ((fx= x 62) 45) (t 95)))
+
+  ;; Append the unpadded base64url digits of raw[i..n) to sb in 3-byte groups.
+  (def- b64u-enc-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (let ((rem (fx- n i)))
+      (if (fx<= rem 0)
+        (strbuf-to-str sb)
+        (let* ((b0 (byte raw i))
+               (b1 (if (fx> rem 1) (byte raw (fx+ i 1)) 0))
+               (b2 (if (fx> rem 2) (byte raw (fx+ i 2)) 0))
+               ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (b64u-chr (fxshr b0 2)))
+                                                (b64u-chr (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+               ((s2 !strbuf) (if (fx> rem 1) (strbuf-push-byte! s1 (b64u-chr (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) s1))
+               ((s3 !strbuf) (if (fx> rem 2) (strbuf-push-byte! s2 (b64u-chr (fxand b2 63))) s2)))
+          (b64u-enc-loop raw (fx+ i 3) n s3)))))
 
   ;; Compact bounded base64url decoder kept isolated for pre-allocation max-bytes capping and
   ;; legacy #pg1= link compatibility without pulling lib/base64's 32 KiB decode LUT into Wasm32.
@@ -151,7 +170,7 @@
 
   ;; Build an error response map.
   (def- err-obj ((msg str)) -> (map str any)
-    (put (put (map) "ok" (j/json-false)) "error" msg))
+    (sk/err-map msg))
 
   ;; Strictly validate a decoded share snapshot map and check total encoded JSON byte cap.
   (def share-validate-snapshot ((raw any)) -> (map str any)
@@ -174,20 +193,20 @@
                           (encoded (j/encode clean)))
                      (if (fx> (len encoded) (SHARE-MAX-DECODED-BYTES))
                        (err-obj (cat "Workspace snapshot exceeds " (str (SHARE-MAX-DECODED-BYTES)) " B share cap"))
-                       (put (put (put (map) "ok" (j/json-true)) "clean" clean) "json" encoded))))))))))))
+                       (put (sk/ok1 "clean" clean) "json" encoded))))))))))))
 
   ;; Parse and cap-check a URL hash string (#pg1= or #pg1z=).
   (def share-parse-hash ((hash-str str)) -> (map str any)
     (let ((trimmed (s/trim hash-str)))
       (cond
         ((not (or (s/starts-with trimmed "#pg1=") (s/starts-with trimmed "#pg1z=")))
-         (put (put (map) "ok" (j/json-true)) "present" (j/json-false)))
+         (sk/ok1 "present" (j/json-false)))
         ((fx> (len trimmed) (SHARE-MAX-HASH-CHARS))
          (err-obj (cat "Share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap")))
         (t
          (let* ((comp (s/starts-with trimmed "#pg1z="))
                 (payload (sub trimmed (if comp 6 5) (len trimmed))))
-           (put (put (put (put (map) "ok" (j/json-true)) "present" (j/json-true))
+           (put (put (sk/ok1 "present" (j/json-true))
                      "compressed" (j/json-bool comp))
                 "payload" payload))))))
 
@@ -196,4 +215,4 @@
     (let ((hash (cat (if compressed "#pg1z=" "#pg1=") b64u)))
       (if (fx> (len hash) (SHARE-MAX-HASH-CHARS))
         (err-obj (cat "Encoded share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap"))
-        (put (put (map) "ok" (j/json-true)) "hash" hash)))))
+        (sk/ok1 "hash" hash)))))

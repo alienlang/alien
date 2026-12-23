@@ -7,6 +7,7 @@
           os-plan-re-revokes os-plan-restore-defaults
           os-format-uam-report os-format-shell-result os-default-caps)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
 
   ;; Construct canonical VFS pack directory path without embedding a static '/data/' literal in Wasm bytes.
@@ -613,4 +614,4 @@
                    ((equal cmd "crash")
                     (if (and (stringp res-val) (fx> (len (str res-val)) 0)) (str res-val) (cat "Respawned " a1)))
                    (t (if (stringp res-val) (str res-val) "")))))
-        (put (put (map) "ok" (j/json-true)) "output" out)))))
+        (sk/ok1 "output" out)))))

@@ -1,8 +1,11 @@
 ;;; examples/alienpic/playground/pg_host_script.aln -- Pure-Alien host flow step machines.
 ;;; AlienDB engine request front half (callerDomain check, classification precheck, persisted reload, AlienOS DB
-;;; gate), SHA-256 verified pack loading (memory / Cache API / network), and the alienpic.aln hot-reload decision
-;;; ladder (no-op, AMDP delta, gesture-tape replay, live reload, rollback, fallback, remount). The JS host runs
-;;; each requested step and resumes the continuation k = {pc, v} with its result plus a fresh `live` snapshot.
+;;; gate), SHA-256 verified pack loading (memory / Cache API / network), the alienpic.aln hot-reload decision
+;;; ladder (no-op, AMDP delta, gesture-tape replay, live reload, rollback, fallback, remount), Alien-ML online feed
+;;; ranking (3 AlienOS gates, candidate filter, worker / checkpoint fences), Alien-ML worker publication (boot,
+;;; reboot, crash respawn), ALNM1 checkpoint import, the ML eval / export buttons, and the AlienAI ask flow (answer
+;;; line, tool-call guard, dispatch). The JS host runs each requested step and resumes the continuation
+;;; k = {pc, v} with its result plus a fresh `live` snapshot.
 ;;; Resume contract (shared with pg_os_script / pg_app_script via playground_core_bridge.mjs): {k: {pc, v}, res, live}
 ;;; with an integer pc in [1, 99], an object v, and an explicit `res` key (JSON null for an undefined host result);
 ;;; anything else fails closed. AlienOS DB gate acks admit only on a strict {ok: true}.
@@ -210,6 +213,197 @@
       ((fx= pc 99) (k-done (put (ok-map) "applied" (j/json-bool (j/jget-bool v "ok" nil)))))
       (t (done-err "ERR_UI_APPLY: malformed continuation"))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Alien-ML online feed ranking: 3 AlienOS ML read gates, candidate filter, worker / checkpoint fences
+  ;; ---------------------------------------------------------------------------
+
+  ;; No ranking (the host keeps the unranked feed).
+  (def- rank-none () -> (map str any) (k-done (ok-map)))
+
+  ;; Ranking refused by an AlienOS gate: {denied: true, error}.
+  (def- rank-denied ((res any)) -> (map str any)
+    (k-done (put (put (fail-map) "denied" (j/json-true)) "error" (r-err res "ERR_CAP_DENIED"))))
+
+  ;; Set of JSON-encoded ids of posts[i..] (JS Set membership over number / string ids).
+  (def- id-set ((posts (vec any)) (i i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i (len posts)) m (id-set posts (fx+ i 1) (put m (j/encode (r-get (at posts i) "id")) t))))
+
+  ;; Candidates cands[i..] whose id is in ids, in candidate order (JS Array.filter, O(N)).
+  (def- keep-ids ((cands (vec any)) (ids (map str bool)) (i i64) (acc (list any))) -> (vec any)
+    (if (fx>= i (len cands))
+      (list-vec (reverse acc))
+      (keep-ids cands ids (fx+ i 1) (if (has ids (j/encode (r-get (at cands i) "id"))) (cons (at cands i) acc) acc))))
+
+  ;; Score the filtered candidates once the exec gate admits and the worker is still ready.
+  (def- rank-score ((v (map str any)) (res any) (ready bool)) -> (map str any)
+    (let ((sp (j/jget-vec v "sp" (vec))))
+      (cond
+        ((not (r-ok res)) (rank-denied res))
+        ((or (not ready) (fx= (len sp) 0)) (rank-none))
+        (t (k-step 4 (del v "sp")
+                   (vec "score" (put (put (put (put (put (map) "type" "SCORE_ONLINE") "mode" (vs v "mode"))
+                                                "explorerWorld" "Europa") "nowUnix" (r-get v "now")) "posts" sp)))))))
+
+  ;; Rank the feed posts by the scores only while the same worker + checkpoint is still live.
+  (def- rank-final ((v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((sc (get-or v "sc" nil)))
+      (cond
+        ((not (r-ok res)) (rank-denied res))
+        ((not (and (j/jget-bool live "ready" nil) (j/jget-bool live "same" nil) (j/jget-bool v "sok" nil) (vecp sc)))
+         (rank-none))
+        (t (let ((rk (wac/app-rank-posts (j/jget-vec v "posts" (vec)) sc)))
+             (k-done (put (ok1 "posts" (r-get rk "posts")) "scores" (j/jget-map rk "scoreMap" (map)))))))))
+
+  ;; Online feed ranking flow: score_online gate, candidates, exec gate, worker scoring, display gate, rank.
+  (def- sc-rank-feed ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((ready (j/jget-bool live "ready" nil)))
+      (cond
+        ((and (fx= pc 0) (or (equal (vs v "mode") "off") (not ready) (fx= (len (j/jget-vec v "posts" (vec))) 0)))
+         (rank-none))
+        ((fx= pc 0) (k-step 1 v (vec "gate" "score_online")))
+        ((and (fx= pc 1) (r-ok res)) (k-step 2 v (vec "cands")))
+        ((fx= pc 1) (rank-denied res))
+        ((and (fx= pc 2) (r-ok res) (fx> (len (j/jget-vec res "posts" (vec))) 0))
+         (k-step 3 (put (put v "now" (r-get res "now_unix")) "sp"
+                        (keep-ids (j/jget-vec res "posts" (vec)) (id-set (j/jget-vec v "posts" (vec)) 0 (map)) 0 nil))
+                 (vec "gate" "score_online_exec")))
+        ((fx= pc 2) (rank-none))
+        ((fx= pc 3) (rank-score v res ready))
+        ((fx= pc 4)
+         (k-step 5 (put (put v "sok" (j/json-bool (r-ok res))) "sc" (r-get (r-get res "data") "scores"))
+                 (vec "gate" "score_online_display")))
+        ((fx= pc 5) (rank-final v res live))
+        (t (done-err "ERR_RANK_FEED: malformed continuation")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Alien-ML worker publication (boot, reboot, crash respawn) and ALNM1 checkpoint import
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live OS boot and alienml generation still equal the integers the worker was spawned for.
+  (def- ml-fenced ((v (map str any)) (live (map str any))) -> bool
+    (let ((b (get-or live "boot" nil)) (g (get-or live "gen" nil)))
+      (and (fixnump b) (fixnump g) (equal b (get-or v "boot" nil)) (equal g (get-or v "gen" nil)))))
+
+  ;; Publish a spawned worker iff boot + generation still match (crash respawn `gate`: respawn_eval pre-gate, eval not
+  ;; awaited, post-publication fence; boot `fresh`: extract the split first), evaluate it, re-rank, refresh the OS UI.
+  (def- sc-ml-publish ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((gate (j/jget-bool v "gate" nil)) (same (j/jget-bool live "same" nil)))
+      (cond
+        ((and (fx= pc 0) gate) (k-step 1 v (vec "pre")))
+        ((and (fx<= pc 1) (not (ml-fenced v live)))
+         (done-err "ERR_REBOOTED: OS boot or domain gen changed before publishing ML worker"))
+        ((fx<= pc 1) (k-step 2 (put (put v "hide" (j/json-bool (and gate (not (r-ok res))))) "gerr" (js-str res "error"))
+                             (vec "publish")))
+        ((and (fx= pc 2) (j/jget-bool v "hide" nil))
+         (k-step 4 v (vec "metrics" (cat "Alien-ML respawned (eval hidden: " (vs v "gerr") ")") (j/json-false)
+                          (j/json-false))))
+        ((and (fx= pc 2) (j/jget-bool v "fresh" nil))
+         (k-step 3 (put v "ckpt" (if (and (vecp res) (fx> (len res) 0)) (at res 0) (j/json-null))) (vec "split")))
+        ((fx= pc 2) (k-step 4 v (vec "eval" res (j/json-bool gate))))
+        ((fx= pc 3) (k-step 4 v (vec "eval" (vec (get-or v "ckpt" nil) res) (j/json-false))))
+        ((and (fx= pc 4) gate (not (and same (ml-fenced v live))))
+         (done-err "ERR_REBOOTED: OS boot or ML domain changed during respawn publication"))
+        ((and (fx= pc 4) same) (k-step 5 v (vec "push")))
+        ((fx<= pc 5) (k-step 6 v (vec "refresh")))
+        ((fx= pc 6) (done-ok0))
+        (t (done-err "ERR_ML_PUBLISH: malformed continuation")))))
+
+  ;; Eval button failure status for a failed ml_eval result r (or a thrown {thrown} split / eval failure).
+  (def- eval-btn-status ((r any)) -> (vec any)
+    (cond
+      ((and (mapp r) (has r "thrown")) (vec "status" "err" (cat "ML eval cancelled: " (js-str r "thrown"))))
+      ((eq (r-get r "denied") (j/json-true)) (vec "status" "err" (cat "AlienOS denied ML eval: " (js-str r "error"))))
+      ((eq (r-get r "stale") (j/json-true))
+       (vec "status" "err" "ML eval cancelled: checkpoint, worker, OS boot, or Warehouse catalog changed."))
+      (t (vec "status" "err" (cat "ML eval failed: " (r-err r "empty split"))))))
+
+  ;; ML eval button: silent unless workers are ready, eval_split read gate, then score the validation split
+  ;; (success status is rendered synchronously inside ml_eval's gated display turn).
+  (def- sc-ml-eval-btn ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "ready" nil))) (done-ok0))
+      ((fx= pc 0) (k-step 1 v (vec "gate" "MlRead" "eval_split")))
+      ((and (fx= pc 1) (r-ok res)) (k-step 2 v (vec "run")))
+      ((fx= pc 1) (k-step 3 v (vec "status" "err" (cat "AlienOS denied ML eval: " (js-str res "error")))))
+      ((and (fx= pc 2) (r-ok res)) (done-ok0))
+      ((fx= pc 2) (k-step 3 v (eval-btn-status res)))
+      ((fx= pc 3) (done-ok0))
+      (t (done-err "ERR_ML_EVAL_BTN: malformed continuation"))))
+
+  ;; ML export button: silent unless a checkpoint is live, export_alnm read gate, then save the ALNM1 pack.
+  (def- sc-ml-export ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "ready" nil))) (done-ok0))
+      ((fx= pc 0) (k-step 1 v (vec "gate" "MlRead" "export_alnm")))
+      ((and (fx= pc 1) (r-ok res)) (k-step 2 v (vec "save")))
+      ((fx= pc 1) (k-step 3 v (vec "status" "err" (cat "AlienOS denied ML export: " (js-str res "error")))))
+      ((fx= pc 2) (k-step 3 v (vec "status" "ok" (cat "Exported " (str (as-i64 res 0)) " B ALNM1 model pack"))))
+      ((fx= pc 3) (done-ok0))
+      (t (done-err "ERR_ML_EXPORT: malformed continuation"))))
+
+  ;; Report an ALNM1 import rejection, then finish with {ok: false}.
+  (def- imp-fail ((v (map str any)) (err str)) -> (map str any)
+    (k-step 99 (put v "fail" (j/json-true)) (vec "status" "err" (cat "ALNM1 import rejected: " err))))
+
+  ;; Locked ALNM1 import: stage + commit write gates, linear IPC transfer, worker / boot fence, commit, eval, re-rank.
+  (def- sc-ml-import ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "ready" nil))) (imp-fail v "Alien-ML worker not ready"))
+      ((fx= pc 0) (k-step 1 v (vec "gate" "MlWrite" "import_stage")))
+      ((and (fx= pc 1) (r-ok res)) (k-step 2 v (vec "xfer")))
+      ((and (fx= pc 2) (r-ok res)) (k-step 3 v (vec "gate" "MlWrite" "import_commit")))
+      ((fx= pc 2) (imp-fail v (r-err res "Invalid ALNM1 pack")))
+      ((and (fx= pc 3) (r-ok res) (not (j/jget-bool live "same" nil)))
+       (imp-fail v "Import aborted: alienml worker or OS boot changed during transfer"))
+      ((and (fx= pc 3) (r-ok res)) (k-step 4 v (vec "commit")))
+      ((or (fx= pc 1) (fx= pc 3)) (imp-fail v (r-err res "ERR_CAP_DENIED")))
+      ((fx= pc 4)
+       (k-step 5 (put v "rev" res) (vec "metrics" "Imported ALNM1 checkpoint; evaluating..." (j/json-true) (j/json-true))))
+      ((fx= pc 5) (k-step 6 v (vec "log" "")))
+      ((fx= pc 6) (k-step 7 v (vec "eval" (get-or v "rev" nil))))
+      ((fx= pc 7) (k-step 8 v (vec "push")))
+      ((fx= pc 8)
+       (k-step 99 v (vec "status" "ok" (cat "Imported ALNM1 weights " (vs v "name") " via AlienOS Linear IPC ("
+                                            (str (vi v "n")) " B, CRC32C verified)"))))
+      ((and (fx= pc 99) (j/jget-bool v "fail" nil)) (done-err "ALNM1 import rejected"))
+      ((fx= pc 99) (done-ok0))
+      (t (done-err "ERR_ML_IMPORT: malformed continuation"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AlienAI Mini-GPT question: GENERATE, answer line, tool-call guard, then the read-only tool or confirm card
+  ;; ---------------------------------------------------------------------------
+
+  ;; Answer line + validated tool call for worker reply res (status passed to the guard only when a string).
+  (def- ai-reply ((v (map str any)) (res any)) -> (map str any)
+    (let* ((st (r-get res "status"))
+           (line (wac/app-ai-qa-line (vs v "q") (if (stringp st) st "") (j/jget-f64 res "ms" 0.0)
+                                     (j/jget-f64 res "tok_per_sec" 0.0) (j/jget-str res "text" ""))))
+      (k-step 2 (put v "tv" (enc/validate-agent-tool-call (r-get res "parsedTool") (if (stringp st) st (j/json-null))
+                                                          (j/jget-bool v "framed" nil)))
+              (vec "msg" line))))
+
+  ;; Dispatch the guarded tool call: guard error / unknown summary message, read-only tool, or mutating confirm card.
+  (def- ai-dispatch ((v (map str any))) -> (map str any)
+    (let* ((tv (j/jget-map v "tv" (map)))
+           (kind (j/jget-str tv "kind" "")))
+      (cond
+        ((not (r-ok tv)) (k-step 3 v (vec "msg" (cat "Guard: " (js-str tv "error")))))
+        ((equal kind "unknown") (k-step 3 v (vec "msg" (js-str tv "summary"))))
+        ((equal kind "readonly") (k-step 3 v (vec "ro" tv)))
+        ((equal kind "mutating") (k-step 3 v (vec "confirm" tv)))
+        (t (done-ok0)))))
+
+  ;; AlienAI ask flow; a superseded generation (live.cur false) finishes silently.
+  (def- sc-ai-ask ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 0)
+       (k-step 1 v (vec "gen" (put (put (put (put (map) "type" "GENERATE") "prompt" (vs v "q")) "maxNewTokens" 32)
+                                   "temperature" 0))))
+      ((or (fx= pc 3) (not (j/jget-bool live "cur" nil))) (done-ok0))
+      ((fx= pc 1) (ai-reply v res))
+      ((fx= pc 2) (ai-dispatch v))
+      (t (done-err "ERR_AI_ASK: malformed continuation"))))
+
   ;; Start ({name, args, live}) or resume ({k, res, live}) a host flow; malformed continuations fail closed.
   (def host-script-step ((req (map str any))) -> (map str any)
     (let* ((resume (has req "k"))
@@ -226,4 +420,10 @@
         ((equal name "engine_req") (sc-engine-req (if resume pc 0) v res live))
         ((equal name "pack_load") (sc-pack-load (if resume pc 0) v res))
         ((equal name "ui_apply") (sc-ui-apply (if resume pc 0) v res live))
+        ((equal name "rank_feed") (sc-rank-feed (if resume pc 0) v res live))
+        ((equal name "ml_publish") (sc-ml-publish (if resume pc 0) v res live))
+        ((equal name "ml_import") (sc-ml-import (if resume pc 0) v res live))
+        ((equal name "ai_ask") (sc-ai-ask (if resume pc 0) v res live))
+        ((equal name "ml_eval_btn") (sc-ml-eval-btn (if resume pc 0) v res live))
+        ((equal name "ml_export") (sc-ml-export (if resume pc 0) v res live))
         (t (err-map (cat "ERR_HOST_SCRIPT: unknown flow " name)))))))
