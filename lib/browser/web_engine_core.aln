@@ -25,6 +25,7 @@
   (import browser.web_v14 :as w14)
   (import browser.web_v15f :as w15)
   (import browser.web_v18_rrect :as p18)
+  (import browser.web_v18_bidi :as bd18)
   ;; One flat display box in CSS px page coordinates. kind: 0 rect/card, 1 text line run, 2 link text, 3 button,
   ;; 4 input, 5 horizontal rule, 6 image placeholder; font-slot: 0 sans, 1 bold, 2 mono; opacity 0..255.
   (struct WebBox (id i64) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg-rgba i64) (fg-rgba i64) (bdr-rgba i64) (bdr-px i64) (rad-px i64) (font-slot i64) (font-px i64) (text str) (href str) (dom-id str) (underline bool)
@@ -1009,7 +1010,8 @@
                       (trk-g? (and (fx= ph 3) (not mo?) (or (not (null ris)) (and (not (and (fx= r-hd lr) (fx> (fxand phk 32) 0))) (not (null (cdr its))) (fx= (fxand (car (cdr pls)) 1048575) r-hd) (wgt/grid-row-auto? rhs dflt r-hd) (wgt/grid-row-str? its pls r-hd m0 0 nil)))))
                       (ry (cond ((fx= ph 2) (fx+ iy (w12/v12-grid-span rys r-hd -1))) ((fx>= r-hd lr) (fx+ iy nly)) (t (fx+ iy (wgt/grid-y-step rhs dflt rh rgap 0 r-hd 0)))))
                       (cx (fx+ (u2a ixy) (w12/v12-grid-span cxs c1 -1))) (srh (wgt/grid-span-srh rhs dflt rys r-hd rsp rgap m0 (fx= ph 2)))
-                      (st1 (wgt/grid-item-stretch st0 srh (fx> (fxand mpk 8) 0))) (st (if (and trk-g? (wp/tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1) st1)))
+                      (st0b (wgt/grid-item-subgrid st0 cxs rhs c1 (ws/imax 1 sp) r-hd (ws/imax 1 rsp) (u2a (gridctx-gaps gc)) rgap))
+                      (st1 (wgt/grid-item-stretch st0b srh (fx> (fxand mpk 8) 0))) (st (if (and trk-g? (wp/tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1) st1)))
                  (LBlock (gridctx-env gc) (car it) st (pk2 cx spw) (fx+ ry (pos-m st "mt")) acc (cons (KGrid gc gs (pk2 nlr (fxor ph (if trk-g? 8 (if (fx= ph 3) 32 0)))) (pk2 nly ry) acc) stk)))))))
   ;; Out-of-line monomorphic lookup/update on 3-bucket table section vector (avoids inline pvec expansion).
   (def- at-sec ((s (vec (list (list (pair lh/LegacyNode ws/Sty))))) (k i64)) -> (list (list (pair lh/LegacyNode ws/Sty))) (at s k))

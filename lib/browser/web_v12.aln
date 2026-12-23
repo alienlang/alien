@@ -17,6 +17,7 @@
   (import browser.web_media_cold :as wm)
   (import browser.web_v14 :as w14)
   (import browser.web_v16_sc :as w16)
+  (import browser.web_v18_bidi :as bd18)
 
   (def- s0-pos ((s ws/Sty)) -> i64 (ws/sg0 s "pos"))
   (def- s0-bg ((s ws/Sty)) -> i64 (ws/sg0 s "bg"))
