@@ -7,7 +7,7 @@
 ;;; each finish in under 2.5 s, and a SELECT of 16,000 distinct aggregate calls must be rejected with SQLite's
 ;;; "more than 2000 aggregate terms" in under 1 s (best of 3 runs each). Run with `--strict-types --caps io`.
 
-(import sql :as sql)
+(import store.sql :as sql)
 (import result :as r)
 (import data_test_helpers :as th)
 
