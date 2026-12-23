@@ -23,10 +23,12 @@
 
   ;; --- Configuration, report structs, and GIR v1+v2 AST helpers ---
 
+  ;; Optimizer configuration controlling expansion cap, recycling watermark, and CSE/LICM flags.
   (struct OptConfig (max-expanded-insns i64) (recycle-watermark i64) (enable-cse bool) (enable-licm bool))
   ;; Returns default optimizer config (8192 hard max insns, 256 recycle watermark, CSE+LICM enabled).
   (def default-opt-config () -> OptConfig (make-optconfig 8192 256 t t))
 
+  ;; Sparse liveness and register-recycling analysis report produced by Pass 3/4.
   (struct LivenessReport
     (insn-count i64) (var-count i64) (max-live i64) (work-steps i64)
     (pinned-vars any) (def-pos any) (last-use any) (recycled-map any) (watermark-triggered bool))
@@ -50,16 +52,17 @@
   ;; Clamps x into inclusive range [lo, hi].
   (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64 (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
   ;; Prepends elements of xs in order onto reversed accumulator acc.
+  ;; @opt-hot
   (def- push-rev ((xs (list any)) (acc (list any))) -> (list any)
     (if (null xs) acc (push-rev (cdr xs) (cons (car xs) acc))))
 
-  ;; Returns t iff tag is any recognized v1 or v2 GIR expression tag symbol.
+  ;; Returns t iff tag is any recognized v1 or v2 GIR expression tag symbol (hot tags first).
   (def- expr-tag-p ((tag sym)) -> bool
-    (or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned) (eq tag 'e-unop)
-        (eq tag 'e-binop) (eq tag 'e-fma) (eq tag 'e-cast) (eq tag 'e-select) (eq tag 'e-load-global)
-        (eq tag 'e-load-shared) (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor) (eq tag 'e-atomic-add)
-        (eq tag 'e-shfl-sync) (eq tag 'e-vote-sync) (eq tag 'e-redux-sync) (eq tag 'e-reg-array-get)
-        (eq tag 'e-ld-mem) (eq tag 'e-atom-mem) (eq tag 'e-cvt-fp8x2)
+    (or (eq tag 'e-var) (eq tag 'e-lit) (eq tag 'e-binop) (eq tag 'e-unop) (eq tag 'e-fma)
+        (eq tag 'e-cast) (eq tag 'e-select) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)
+        (eq tag 'e-reg-array-get) (eq tag 'e-load-global) (eq tag 'e-load-shared) (eq tag 'e-shfl-down)
+        (eq tag 'e-shfl-xor) (eq tag 'e-atomic-add) (eq tag 'e-shfl-sync) (eq tag 'e-vote-sync)
+        (eq tag 'e-redux-sync) (eq tag 'e-ld-mem) (eq tag 'e-atom-mem) (eq tag 'e-cvt-fp8x2)
         (eq tag 'e-e2m1-decode4) (eq tag 'e-e2m1-decode4-lane)))
   ;; Returns t iff x is a GIR expression node starting with a known e-* tag.
   (def- expr-node-p ((x any)) -> bool (and (pairp x) (symbolp (car x)) (expr-tag-p (car x))))
@@ -88,14 +91,15 @@
         (t nil))))
 
   ;; Scans backwards over trailing ASCII digits in s starting at index i.
+  ;; @opt-hot
   (def- skip-digits-rev ((s str) (i i64)) -> i64
     (if (fx< i 0) i (let ((c (byte s i))) (if (and (fx>= c 48) (fx<= c 57)) (skip-digits-rev s (fx- i 1)) i))))
-  ;; Returns t iff name matches a scalarized reg-array slot (base__k or collision-free __ra_N_...).
+  ;; Returns t iff name matches a scalarized reg-array slot (base__k or collision-free __ra_N_...) without allocating.
   (def- reg-array-scalar-name-p ((name str)) -> bool
     (let ((n (len name)))
       (cond
-        ((and (fx>= n 7) (equal (sub name 0 7) "__licm_")) nil)
-        ((and (fx>= n 6) (equal (sub name 0 5) "__ra_")) t)
+        ((and (fx>= n 7) (string-eq-at name 0 "__licm_")) nil)
+        ((and (fx>= n 6) (string-eq-at name 0 "__ra_")) t)
         ((fx< n 4) nil)
         (t (let ((i (skip-digits-rev name (fx- n 1))))
              (and (fx< i (fx- n 1)) (fx>= i 2) (fx= (byte name i) 95) (fx= (byte name (fx- i 1)) 95)))))))
@@ -142,49 +146,46 @@
   (def- unroll-lit ((ty sym) (v int)) -> any
     (ir/e-lit ty (if (fixnump v) v (cons (mod v 4294967296) (mod (/ v 4294967296) 4294967296)))))
 
-  ;; Counts total GIR statement nodes recursively in O(I).
-  (def- count-stmts ((ss (list any)) (acc i64)) -> i64
-    (if (null ss) acc
-      (let* ((s (car ss)) (tag (ir/stmt-tag s)))
-        (cond
-          ((eq tag 's-if) (count-stmts (cdr ss) (count-stmts (nth 3 s) (count-stmts (nth 2 s) (fx+ acc 1)))))
-          ((eq tag 's-while) (count-stmts (cdr ss) (count-stmts (nth 2 s) (fx+ acc 1))))
-          (t (count-stmts (cdr ss) (fx+ acc 1)))))))
-  ;; Inserts every string in ns into set-map m in O(|ns|).
-  (def- put-str-set ((ns (list str)) (m any)) -> any
+  ;; Inserts every string in ns into affine set-map m in O(|ns|).
+  (def- put-str-set ((ns (list str)) (m (!map str bool))) -> (!map str bool)
     (if (null ns) m (put-str-set (cdr ns) (put m (car ns) t))))
-  ;; Collects variable names from expression or metadata fields in O(size(xs)).
-  (def- used-fields ((xs (list any)) (m any)) -> any
+  ;; Collects variable names from a single expression node into affine set-map m without list allocation.
+  (def- used-expr ((x any) (m (!map str bool))) -> (!map str bool)
+    (if (not (expr-node-p x)) m
+      (let ((tag (ir/expr-tag x)))
+        (cond
+          ((eq tag 'e-var) (put m (nth 2 x) t))
+          ((eq tag 'e-reg-array-get) (used-expr (nth 3 x) (put m (nth 2 x) t)))
+          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) m)
+          (t (used-fields (cdr (cdr x)) m))))))
+  ;; Collects variable names from expression or metadata fields into affine set-map m in O(size(xs)).
+  (def- used-fields ((xs (list any)) (m (!map str bool))) -> (!map str bool)
     (if (null xs) m
       (let ((x (car xs)))
         (cond
-          ((expr-node-p x)
-           (let ((tag (ir/expr-tag x)))
-             (cond
-               ((eq tag 'e-var) (used-fields (cdr xs) (put m (nth 2 x) t)))
-               ((eq tag 'e-reg-array-get) (used-fields (cdr xs) (used-fields (list (nth 3 x)) (put m (nth 2 x) t))))
-               ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (used-fields (cdr xs) m))
-               (t (used-fields (cdr xs) (used-fields (cdr (cdr x)) m))))))
+          ((expr-node-p x) (used-fields (cdr xs) (used-expr x m)))
           ((expr-list-p x) (used-fields (cdr xs) (used-fields x m)))
           (t (used-fields (cdr xs) m))))))
-  ;; Collects all variable names occurring in statement list ss in O(I).
-  (def- used-stmts ((ss (list any)) (m any)) -> any
+  ;; Collects all variable names occurring in statement list ss into affine set-map m in O(I).
+  (def- used-stmts ((ss (list any)) (m (!map str bool))) -> (!map str bool)
     (if (null ss) m
-      (let* ((s (car ss)) (tag (ir/stmt-tag s)) (m1 (put-str-set (stmt-dest-vars s) m)))
+      (let* ((s (car ss)) (tag (ir/stmt-tag s)) ((m1 (!map str bool)) (put-str-set (stmt-dest-vars s) m)))
         (cond
-          ((eq tag 's-if) (used-stmts (cdr ss) (used-stmts (nth 3 s) (used-stmts (nth 2 s) (used-fields (list (nth 1 s)) m1)))))
-          ((eq tag 's-while) (used-stmts (cdr ss) (used-stmts (nth 2 s) (used-fields (list (nth 1 s)) m1))))
+          ((or (eq tag 's-let) (eq tag 's-set)) (used-stmts (cdr ss) (used-expr (nth 3 s) m1)))
+          ((eq tag 's-if) (used-stmts (cdr ss) (used-stmts (nth 3 s) (used-stmts (nth 2 s) (used-expr (nth 1 s) m1)))))
+          ((eq tag 's-while) (used-stmts (cdr ss) (used-stmts (nth 2 s) (used-expr (nth 1 s) m1))))
           (t (used-stmts (cdr ss) (used-fields (cdr s) m1)))))))
-  ;; Adds parameter names from ps into set-map acc in O(|ps|).
-  (def- add-param-names ((ps (list any)) (only-scalar bool) (acc any)) -> any
+  ;; Adds parameter names from ps into affine set-map acc in O(|ps|).
+  (def- add-param-names ((ps (list any)) (only-scalar bool) (acc (!map str bool))) -> (!map str bool)
     (if (null ps) acc
       (let ((p (car ps)))
         (add-param-names (cdr ps) only-scalar
                          (if (or (not only-scalar) (eq (ir/girparam-kind p) 'scalar))
                            (put acc (ir/girparam-name p) t) acc)))))
   ;; Collects all parameter and body variable names of kernel k into a map-set in O(I).
-  (def- collect-used-names ((k ir/GirKernel)) -> any
-    (used-stmts (ir/girkernel-body k) (add-param-names (ir/girkernel-params k) nil (map))))
+  (def- collect-used-names ((k ir/GirKernel)) -> (map str bool)
+    (let (((m0 (!map str bool)) (map)))
+      (used-stmts (ir/girkernel-body k) (add-param-names (ir/girkernel-params k) nil m0))))
   ;; Generates a guaranteed collision-free fresh name -> (list fresh-name used1 seq1).
   (def- alloc-fresh ((pref str) (base str) (suf str) (used any) (seq i64)) -> (list any)
     (let ((cand (cat pref (str seq) "_" base suf)))
@@ -193,6 +194,7 @@
   ;; --- Pass 1: Bounded constant-trip loop unrolling & collision-free reg-array scalarization ---
 
   ;; Splits non-empty list xs into (cons init last-elem) in O(|xs|).
+  ;; @opt-hot
   (def- split-last ((xs (list any)) (acc (list any))) -> (pair (list any) any)
     (if (null (cdr xs)) (cons (reverse acc) (car xs)) (split-last (cdr xs) (cons (car xs) acc))))
 
@@ -376,27 +378,28 @@
 
   ;; Resolves constant-indexed reg-array access into its allocated collision-free scalar slot name.
   (def- resolve-reg-slot ((name str) (idx-e any) (arrs any)) -> (pair sym any)
-    (if (not (has arrs name)) (err (cat "undeclared reg-array: " name))
-      (let ((ci (const-int-index idx-e)))
-        (if (not (car ci)) (err (cat "non-constant reg-array index on " name))
-          (let* ((idx (cdr ci)) (slots (cdr (get arrs name))))
-            (if (or (fx< idx 0) (fx>= idx (len slots)))
-              (err (cat "reg-array index out of bounds on " name ": " (str idx))) (ok (at slots idx))))))))
+    (let ((ent (get-or arrs name nil)))
+      (if (null ent) (err (cat "undeclared reg-array: " name))
+        (let ((ci (const-int-index idx-e)))
+          (if (not (car ci)) (err (cat "non-constant reg-array index on " name))
+            (let* ((idx (cdr ci)) (slots (cdr ent)))
+              (if (or (fx< idx 0) (fx>= idx (len slots)))
+                (err (cat "reg-array index out of bounds on " name ": " (str idx))) (ok (at slots idx)))))))))
+  ;; Rewrites e-reg-array-get inside a single expression node without wrapper list allocation.
+  (def- scal-expr ((x any) (arrs any)) -> (pair sym any)
+    (if (not (expr-node-p x)) (ok x)
+      (let ((tag (ir/expr-tag x)))
+        (cond
+          ((eq tag 'e-reg-array-get)
+           (let-ok sl (resolve-reg-slot (nth 2 x) (nth 3 x) arrs) (ok (ir/e-var (ir/expr-ty x) sl))))
+          ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (ok x))
+          (t (let-ok fs (scal-fields (cdr (cdr x)) arrs nil) (ok (cons tag (cons (ir/expr-ty x) fs)))))))))
   ;; Rewrites e-reg-array-get nodes inside expression/metadata fields (complete GIR v1+v2).
   (def- scal-fields ((xs (list any)) (arrs any) (acc (list any))) -> (pair sym any)
     (if (null xs) (ok (reverse acc))
       (let ((x (car xs)))
         (cond
-          ((expr-node-p x)
-           (let ((tag (ir/expr-tag x)))
-             (cond
-               ((eq tag 'e-reg-array-get)
-                (let-ok sl (resolve-reg-slot (nth 2 x) (nth 3 x) arrs)
-                  (scal-fields (cdr xs) arrs (cons (ir/e-var (ir/expr-ty x) sl) acc))))
-               ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned))
-                (scal-fields (cdr xs) arrs (cons x acc)))
-               (t (let-ok fs (scal-fields (cdr (cdr x)) arrs nil)
-                    (scal-fields (cdr xs) arrs (cons (cons tag (cons (ir/expr-ty x) fs)) acc)))))))
+          ((expr-node-p x) (let-ok x1 (scal-expr x arrs) (scal-fields (cdr xs) arrs (cons x1 acc))))
           ((expr-list-p x) (let-ok x1 (scal-fields x arrs nil) (scal-fields (cdr xs) arrs (cons x1 acc))))
           (t (scal-fields (cdr xs) arrs (cons x acc)))))))
   ;; Allocates count collision-free scalar slot names for reg-array name -> (list slots acc1 used1 seq1 pins1).
@@ -430,21 +433,25 @@
                     (scal-stmts (cdr ss) (put arrs name (cons ety (nth 0 er))) (fx+ cnt count) limit
                                 (nth 2 er) (nth 3 er) (nth 4 er) (nth 1 er)))))))
           ((fx> (fx+ cnt 1) limit) (err "expanded instruction count exceeds max-expanded-insns"))
+          ((or (eq tag 's-let) (eq tag 's-set))
+           (let-ok e1 (scal-expr (nth 3 s) arrs)
+             (scal-stmts (cdr ss) arrs (fx+ cnt 1) limit used seq pins
+                         (cons (if (eq tag 's-let) (ir/s-let (nth 1 s) (nth 2 s) e1) (ir/s-set (nth 1 s) (nth 2 s) e1)) acc))))
           ((eq tag 's-reg-array-set)
            (let-ok slot (resolve-reg-slot (nth 1 s) (nth 3 s) arrs)
-             (let-ok v1 (scal-fields (list (nth 4 s)) arrs nil)
-               (scal-stmts (cdr ss) arrs (fx+ cnt 1) limit used seq pins (cons (ir/s-set slot (nth 2 s) (car v1)) acc)))))
+             (let-ok v1 (scal-expr (nth 4 s) arrs)
+               (scal-stmts (cdr ss) arrs (fx+ cnt 1) limit used seq pins (cons (ir/s-set slot (nth 2 s) v1) acc)))))
           ((eq tag 's-if)
-           (let-ok c1 (scal-fields (list (nth 1 s)) arrs nil)
+           (let-ok c1 (scal-expr (nth 1 s) arrs)
              (let-ok rt (scal-stmts (nth 2 s) arrs (fx+ cnt 1) limit used seq pins nil)
                (let-ok re (scal-stmts (nth 3 s) arrs (nth 2 rt) limit (nth 3 rt) (nth 4 rt) (nth 5 rt) nil)
                  (scal-stmts (cdr ss) arrs (nth 2 re) limit (nth 3 re) (nth 4 re) (nth 5 re)
-                             (cons (ir/s-if (car c1) (nth 0 rt) (nth 0 re) (nth 4 s)) acc))))))
+                             (cons (ir/s-if c1 (nth 0 rt) (nth 0 re) (nth 4 s)) acc))))))
           ((eq tag 's-while)
-           (let-ok c1 (scal-fields (list (nth 1 s)) arrs nil)
+           (let-ok c1 (scal-expr (nth 1 s) arrs)
              (let-ok rb (scal-stmts (nth 2 s) arrs (fx+ cnt 1) limit used seq pins nil)
                (scal-stmts (cdr ss) arrs (nth 2 rb) limit (nth 3 rb) (nth 4 rb) (nth 5 rb)
-                           (cons (ir/s-while (car c1) (nth 0 rb) (nth 3 s)) acc)))))
+                           (cons (ir/s-while c1 (nth 0 rb) (nth 3 s)) acc)))))
           (t (let-ok fs (scal-fields (cdr s) arrs nil)
                (scal-stmts (cdr ss) arrs (fx+ cnt 1) limit used seq pins (cons (cons tag fs) acc))))))))
   ;; Internal Pass 1 returning (ok (list opt-kernel pinned-slots used-names)).
@@ -467,7 +474,7 @@
   (def- add-writes-pc ((ns (list str)) (pc i64) (lw any) (wc any)) -> (pair any any)
     (if (null ns) (cons lw wc)
       (let ((nm (car ns)))
-        (add-writes-pc (cdr ns) pc (put lw nm pc) (put wc nm (fx+ (if (has wc nm) (get wc nm) 0) 1))))))
+        (add-writes-pc (cdr ns) pc (put lw nm pc) (put wc nm (fx+ (get-or wc nm 0) 1))))))
   ;; Single O(I) preorder walk snapshotting O(1) persistent HAMT (entry, lw_exit, wc_entry, wc_exit) per loop.
   (def- prewalk-writes ((ss (list any)) (pc i64) (lw any) (wc any) (linfo any) (lid i64)) -> (list any)
     (if (null ss) (list pc lw wc linfo lid)
@@ -483,23 +490,26 @@
              (prewalk-writes (cdr ss) (nth 0 rb) (nth 1 rb) (nth 2 rb) li1 (nth 4 rb))))
           (t (prewalk-writes (cdr ss) p1 (car rw) (cdr rw) linfo lid))))))
 
+  ;; Mutable-state threading context for Pass 2 SSA-versioned CSE and preorder-PC LICM.
   (struct OptCtx
     (enable-cse bool) (enable-licm bool) (vn-map any) (next-vn i64) (ver-seq i64)
-    (next-tmp i64) (used any) (loop-info any) (loop-id i64) (insn-cnt i64) (cap i64) (work i64)
+    (next-tmp i64) (used any) (loop-info any) (loop-id i64) (insn-cnt i64) (cap i64)
     (total-wc any) (all-params any))
 
   ;; Allocates or retrieves the integer value number for canonical key string k in O(1).
   (def- intern-vn ((ctx OptCtx) (k str)) -> (pair i64 OptCtx)
-    (let ((vm (optctx-vn-map ctx)) (c1 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
-      (if (has vm k) (cons (get vm k) c1)
-        (let ((id (optctx-next-vn c1)))
-          (cons id (optctx-with-next-vn (optctx-with-vn-map c1 (put vm k id)) (fx+ id 1)))))))
+    (let* ((vm (optctx-vn-map ctx)) (hit (get-or vm k -1)))
+      (if (fx>= hit 0) (cons hit ctx)
+        (let ((id (optctx-next-vn ctx)))
+          (cons id (make-optctx (optctx-enable-cse ctx) (optctx-enable-licm ctx) (put vm k id) (fx+ id 1)
+                                (optctx-ver-seq ctx) (optctx-next-tmp ctx) (optctx-used ctx) (optctx-loop-info ctx)
+                                (optctx-loop-id ctx) (optctx-insn-cnt ctx) (optctx-cap ctx)
+                                (optctx-total-wc ctx) (optctx-all-params ctx)))))))
   ;; Bumps SSA versions in vv for each variable in ns in O(|ns|).
   (def- bump-vers-list ((ctx OptCtx) (ns (list str)) (vv any)) -> (pair any OptCtx)
     (if (null ns) (cons vv ctx)
       (let ((nv (optctx-ver-seq ctx)))
-        (bump-vers-list (optctx-with-work (optctx-with-ver-seq ctx (fx+ nv 1)) (fx+ (optctx-work ctx) 1))
-                        (cdr ns) (put vv (car ns) nv)))))
+        (bump-vers-list (optctx-with-ver-seq ctx (fx+ nv 1)) (cdr ns) (put vv (car ns) nv)))))
   ;; Optimizes expression and expression-list fields with CSE (complete v1+v2, skips mode/op tokens).
   (def- cse-fields ((ctx OptCtx) (xs (list any)) (vv any) (avail any) (acc (list any))) -> (pair OptCtx (list any))
     (if (null xs) (cons ctx (reverse acc))
@@ -510,9 +520,8 @@
           (t (cse-fields ctx (cdr xs) vv avail (cons x acc)))))))
   ;; Substitutes compound pure expression e with its cached dominating variable if available.
   (def- cse-hit ((ctx OptCtx) (e any) (vn i64) (vv any) (avail any)) -> (list any)
-    (let ((hit (if (and (optctx-enable-cse ctx) (fx>= vn 0) (has avail vn))
-                 (let* ((ent (get avail vn)) (v (if (has vv (car ent)) (get vv (car ent)) 0)))
-                   (if (fx= v (cdr ent)) (car ent) nil)) nil)))
+    (let* ((ent (if (and (optctx-enable-cse ctx) (fx>= vn 0)) (get-or avail vn nil) nil))
+           (hit (if (and (not (null ent)) (fx= (get-or vv (car ent) 0) (cdr ent))) (car ent) nil)))
       (list ctx (if (null hit) e (ir/e-var (ir/expr-ty e) hit)) vn t)))
 
   ;; Normalizes an arbitrary integer into its unsigned 32-bit residue [0, 2^32 - 1].
@@ -535,26 +544,16 @@
   ;; Single-pass O(size(e)) SSA-versioned value numbering and CSE -> (list ctx1 e1 vn pure-p).
   (def- cse-expr ((ctx OptCtx) (e any) (vv any) (avail any)) -> (list any)
     (if (not (expr-node-p e)) (list ctx e -1 nil)
-      (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)) (c0 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
+      (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)))
         (cond
-          ((eq tag 'e-lit)
-           (let ((p (intern-vn c0 (lit-vn-key ty (nth 2 e)))))
-             (list (cdr p) e (car p) t)))
           ((eq tag 'e-var)
-           (let* ((nm (nth 2 e)) (p (intern-vn c0 (cat "V:" (str ty) ":" nm "@" (str (if (has vv nm) (get vv nm) 0))))))
+           (let* ((nm (nth 2 e)) (p (intern-vn ctx (cat "V:" (str ty) ":" nm "@" (str (get-or vv nm 0))))))
              (list (cdr p) e (car p) t)))
-          ((or (eq tag 'e-coord) (eq tag 'e-slice-len))
-           (let ((p (intern-vn c0 (cat (if (eq tag 'e-coord) "C:" "S:") (str (nth 2 e)))))) (list (cdr p) e (car p) t)))
-          ((eq tag 'e-slice-aligned)
-           (let ((p (intern-vn c0 (cat "A:" (nth 2 e) ":" (str (nth 3 e)))))) (list (cdr p) e (car p) t)))
-          ((or (eq tag 'e-unop) (eq tag 'e-cast))
-           (let* ((op (nth 2 e)) (ra (cse-expr c0 (nth 3 e) vv avail)) (e1 (list tag ty op (nth 1 ra)))
-                  (trap (and (eq tag 'e-cast) (ir/float-ty-p op) (ir/int-ty-p ty))))
-             (if (or trap (not (nth 3 ra))) (list (nth 0 ra) e1 -1 nil)
-               (let ((p (intern-vn (nth 0 ra) (cat (if (eq tag 'e-unop) "U:" "K:") (str ty) ":" (str op) ":" (str (nth 2 ra))))))
-                 (cse-hit (cdr p) e1 (car p) vv avail)))))
+          ((eq tag 'e-lit)
+           (let ((p (intern-vn ctx (lit-vn-key ty (nth 2 e)))))
+             (list (cdr p) e (car p) t)))
           ((eq tag 'e-binop)
-           (let* ((op (nth 2 e)) (ra (cse-expr c0 (nth 3 e) vv avail))
+           (let* ((op (nth 2 e)) (ra (cse-expr ctx (nth 3 e) vv avail))
                   (rb (cse-expr (nth 0 ra) (nth 4 e) vv avail)) (e1 (ir/e-binop ty op (nth 1 ra) (nth 1 rb))))
              (if (or (eq op 'div) (eq op 'rem) (eq op 'div-ceil) (not (nth 3 ra)) (not (nth 3 rb)))
                (list (nth 0 rb) e1 -1 nil)
@@ -565,21 +564,31 @@
                       (sw (and cm (fx> va vb)))
                       (p (intern-vn (nth 0 rb) (cat "B:" (str ty) ":" (str op) ":" (str (if sw vb va)) ":" (str (if sw va vb))))))
                  (cse-hit (cdr p) e1 (car p) vv avail)))))
+          ((or (eq tag 'e-coord) (eq tag 'e-slice-len))
+           (let ((p (intern-vn ctx (cat (if (eq tag 'e-coord) "C:" "S:") (str (nth 2 e)))))) (list (cdr p) e (car p) t)))
+          ((eq tag 'e-slice-aligned)
+           (let ((p (intern-vn ctx (cat "A:" (nth 2 e) ":" (str (nth 3 e)))))) (list (cdr p) e (car p) t)))
+          ((or (eq tag 'e-unop) (eq tag 'e-cast))
+           (let* ((op (nth 2 e)) (ra (cse-expr ctx (nth 3 e) vv avail)) (e1 (list tag ty op (nth 1 ra)))
+                  (trap (and (eq tag 'e-cast) (ir/float-ty-p op) (ir/int-ty-p ty))))
+             (if (or trap (not (nth 3 ra))) (list (nth 0 ra) e1 -1 nil)
+               (let ((p (intern-vn (nth 0 ra) (cat (if (eq tag 'e-unop) "U:" "K:") (str ty) ":" (str op) ":" (str (nth 2 ra))))))
+                 (cse-hit (cdr p) e1 (car p) vv avail)))))
           ((or (eq tag 'e-fma) (eq tag 'e-select))
-           (let* ((ra (cse-expr c0 (nth 2 e) vv avail)) (rb (cse-expr (nth 0 ra) (nth 3 e) vv avail))
+           (let* ((ra (cse-expr ctx (nth 2 e) vv avail)) (rb (cse-expr (nth 0 ra) (nth 3 e) vv avail))
                   (rc (cse-expr (nth 0 rb) (nth 4 e) vv avail)) (e1 (list tag ty (nth 1 ra) (nth 1 rb) (nth 1 rc))))
              (if (and (nth 3 ra) (nth 3 rb) (nth 3 rc))
                (let ((p (intern-vn (nth 0 rc) (cat (if (eq tag 'e-fma) "F:" "Q:") (str ty) ":"
                                                    (str (nth 2 ra)) ":" (str (nth 2 rb)) ":" (str (nth 2 rc))))))
                  (cse-hit (cdr p) e1 (car p) vv avail))
                (list (nth 0 rc) e1 -1 nil))))
-          (t (let ((rf (cse-fields c0 (cdr (cdr e)) vv avail nil)))
+          (t (let ((rf (cse-fields ctx (cdr (cdr e)) vv avail nil)))
                (list (car rf) (cons tag (cons ty (cdr rf))) -1 nil)))))))
 
   ;; Returns t iff e is a compound pure expression node (not a bare leaf).
   (def- compound-expr-p ((e any)) -> bool
     (let ((tag (ir/expr-tag e)))
-      (or (eq tag 'e-unop) (eq tag 'e-binop) (eq tag 'e-fma) (eq tag 'e-cast) (eq tag 'e-select))))
+      (or (eq tag 'e-binop) (eq tag 'e-unop) (eq tag 'e-fma) (eq tag 'e-cast) (eq tag 'e-select))))
   ;; Hoists child expression e into a collision-free __licm_N temp iff pure, invariant, and within hard cap;
   ;; skips optional hoisting when adding the temp would exceed max-expanded-insns.
   (def- maybe-hoist ((ctx OptCtx) (e any) (pure-p bool) (inv-p bool) (hrev (list any))) -> (pair sym any)
@@ -588,9 +597,10 @@
         (if (fx> nc (optctx-cap ctx)) (ok (list ctx e hrev))
           (let* ((af (alloc-fresh "__licm_" "" "" (optctx-used ctx) (optctx-next-tmp ctx)))
                  (tn (nth 0 af)) (ty (ir/expr-ty e))
-                 (c1 (optctx-with-insn-cnt
-                       (optctx-with-used (optctx-with-next-tmp (optctx-with-work ctx (fx+ (optctx-work ctx) 1)) (nth 2 af))
-                                         (nth 1 af)) nc)))
+                 (c1 (make-optctx (optctx-enable-cse ctx) (optctx-enable-licm ctx) (optctx-vn-map ctx)
+                                  (optctx-next-vn ctx) (optctx-ver-seq ctx) (nth 2 af) (nth 1 af)
+                                  (optctx-loop-info ctx) (optctx-loop-id ctx) nc (optctx-cap ctx)
+                                  (optctx-total-wc ctx) (optctx-all-params ctx))))
             (ok (list c1 (ir/e-var ty tn) (cons (ir/s-let tn ty e) hrev))))))
       (ok (list ctx e hrev))))
   ;; Hoists maximal loop-invariant pure subexpressions inside statement/op fields (including expr-lists).
@@ -625,60 +635,60 @@
   ;; Single-pass O(|e|) bottom-up LICM over e using O(1) last-write loop-invariance check.
   (def- licm-expr ((ctx OptCtx) (e any) (lrec (list any)) (hv any) (dv any) (hrev (list any))) -> (pair sym any)
     (if (not (expr-node-p e)) (ok (list ctx e hrev nil nil))
-      (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)) (c0 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
+      (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)))
         (cond
-          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (ok (list c0 e hrev t t)))
+          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (ok (list ctx e hrev t t)))
           ((eq tag 'e-var)
-           (let* ((v (nth 2 e)) (lw (nth 1 lrec)) (mut (and (has lw v) (fx>= (get lw v) (nth 0 lrec)))))
-             (ok (list c0 e hrev t (and (or (not mut) (has hv v)) (or (has dv v) (has hv v)))))))
+           (let* ((v (nth 2 e)) (mut (fx>= (get-or (nth 1 lrec) v -1) (nth 0 lrec))))
+             (ok (list ctx e hrev t (and (or (not mut) (has hv v)) (or (has dv v) (has hv v)))))))
           ((compound-expr-p e)
            (let* ((has-op (or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-binop)))
                   (op (if has-op (nth 2 e) nil)) (kids (if has-op (cdr (cdr (cdr e))) (cdr (cdr e))))
                   (trap (or (and (eq tag 'e-binop) (or (eq op 'div) (eq op 'rem) (eq op 'div-ceil)))
                             (and (eq tag 'e-cast) (ir/float-ty-p op) (ir/int-ty-p ty)))))
-             (let-ok sr (licm-subexprs c0 kids lrec hv dv hrev t t nil)
+             (let-ok sr (licm-subexprs ctx kids lrec hv dv hrev t t nil)
                (let ((keep-inv (and (not trap) (nth 3 sr) (nth 4 sr))))
                  (let-ok fr (finish-recs (nth 0 sr) (nth 1 sr) (not keep-inv) (nth 2 sr) nil)
                    (let ((es (nth 1 fr)))
                      (ok (list (nth 0 fr) (cons tag (cons ty (if has-op (cons op es) es)))
                                (nth 2 fr) keep-inv keep-inv))))))))
-          (t (let-ok rf (licm-fields c0 (cdr (cdr e)) lrec hv dv hrev nil)
+          (t (let-ok rf (licm-fields ctx (cdr (cdr e)) lrec hv dv hrev nil)
                (ok (list (nth 0 rf) (cons tag (cons ty (nth 1 rf))) (nth 2 rf) nil nil))))))))
 
   ;; Hoists loop-invariant pure s-lets and maximal invariant subexpressions out of a while body.
   (def- licm-while ((ctx OptCtx) (ss (list any)) (lrec (list any)) (hv any) (dv any)
                     (hrev (list any)) (krev (list any))) -> (pair sym any)
     (if (null ss) (ok (list ctx (reverse hrev) (reverse krev)))
-      (let* ((s (car ss)) (tag (ir/stmt-tag s)) (c0 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
+      (let* ((s (car ss)) (tag (ir/stmt-tag s)))
         (cond
           ((eq tag 's-let)
-           (let* ((nm (nth 1 s)) (ty (nth 2 s)) (wce (nth 2 lrec)) (wcx (nth 3 lrec))
-                  (wcnt (fx- (if (has wcx nm) (get wcx nm) 0) (if (has wce nm) (get wce nm) 0))))
-             (let-ok re (licm-expr c0 (nth 3 s) lrec hv dv hrev)
+           (let* ((nm (nth 1 s)) (ty (nth 2 s))
+                  (wcnt (fx- (get-or (nth 3 lrec) nm 0) (get-or (nth 2 lrec) nm 0))))
+             (let-ok re (licm-expr ctx (nth 3 s) lrec hv dv hrev)
                (if (and (not (has dv nm)) (fx= wcnt 1)
-                        (fx= (get-or (optctx-total-wc c0) nm 0) 1)
-                        (not (has (optctx-all-params c0) nm))
+                        (fx= (get-or (optctx-total-wc ctx) nm 0) 1)
+                        (not (has (optctx-all-params ctx) nm))
                         (nth 3 re) (nth 4 re) (ir/expr-pure-non-trapping-p (nth 1 re)))
                  (licm-while (nth 0 re) (cdr ss) lrec (put hv nm t) dv (cons (ir/s-let nm ty (nth 1 re)) (nth 2 re)) krev)
                  (let-ok m (maybe-hoist (nth 0 re) (nth 1 re) (nth 3 re) (nth 4 re) (nth 2 re))
                    (licm-while (nth 0 m) (cdr ss) lrec hv dv (nth 2 m) (cons (ir/s-let nm ty (nth 1 m)) krev)))))))
           ((eq tag 's-set)
-           (let-ok re (licm-expr c0 (nth 3 s) lrec hv dv hrev)
+           (let-ok re (licm-expr ctx (nth 3 s) lrec hv dv hrev)
              (let-ok m (maybe-hoist (nth 0 re) (nth 1 re) (nth 3 re) (nth 4 re) (nth 2 re))
                (licm-while (nth 0 m) (cdr ss) lrec hv dv (nth 2 m) (cons (ir/s-set (nth 1 s) (nth 2 s) (nth 1 m)) krev)))))
           ((or (eq tag 's-if) (eq tag 's-while) (eq tag 's-cp-async) (eq tag 's-cp-async-v2) (eq tag 's-ldmatrix))
-           (licm-while c0 (cdr ss) lrec hv dv hrev (cons s krev)))
-          (t (let-ok rf (licm-fields c0 (cdr s) lrec hv dv hrev nil)
+           (licm-while ctx (cdr ss) lrec hv dv hrev (cons s krev)))
+          (t (let-ok rf (licm-fields ctx (cdr s) lrec hv dv hrev nil)
                (licm-while (nth 0 rf) (cdr ss) lrec hv dv (nth 2 rf) (cons (cons tag (nth 1 rf)) krev))))))))
 
   ;; Rewrites a statement list in true O(I + V) with O(1) avail resets at s-if/s-while (ZERO map-keys).
   (def- opt-stmts ((ctx OptCtx) (ss (list any)) (vv any) (avail any) (dv any)
                    (acc (list any))) -> (pair sym any)
     (if (null ss) (ok (list ctx (reverse acc) vv avail dv))
-      (let* ((s (car ss)) (tag (ir/stmt-tag s)) (c0 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
+      (let* ((s (car ss)) (tag (ir/stmt-tag s)))
         (cond
           ((or (eq tag 's-let) (eq tag 's-set))
-           (let* ((nm (nth 1 s)) (ty (nth 2 s)) (re (cse-expr c0 (nth 3 s) vv avail))
+           (let* ((nm (nth 1 s)) (ty (nth 2 s)) (re (cse-expr ctx (nth 3 s) vv avail))
                   (c1 (nth 0 re)) (e1 (nth 1 re)) (nv (optctx-ver-seq c1)) (c2 (optctx-with-ver-seq c1 (fx+ nv 1)))
                   (av1 (if (and (eq tag 's-let) (optctx-enable-cse c2) (nth 3 re)
                                 (compound-expr-p e1) (fx>= (nth 2 re) 0))
@@ -686,13 +696,13 @@
              (opt-stmts c2 (cdr ss) (put vv nm nv) av1 (put dv nm t)
                         (cons (if (eq tag 's-let) (ir/s-let nm ty e1) (ir/s-set nm ty e1)) acc))))
           ((eq tag 's-if)
-           (let ((rc (cse-expr c0 (nth 1 s) vv avail)))
+           (let ((rc (cse-expr ctx (nth 1 s) vv avail)))
              (let-ok rt (opt-stmts (nth 0 rc) (nth 2 s) vv (map) dv nil)
                (let-ok re (opt-stmts (nth 0 rt) (nth 3 s) vv (map) dv nil)
                  (opt-stmts (nth 0 re) (cdr ss) vv (map) dv
                             (cons (ir/s-if (nth 1 rc) (nth 1 rt) (nth 1 re) (nth 4 s)) acc))))))
           ((eq tag 's-while)
-           (let* ((id (optctx-loop-id c0)) (lrec (get (optctx-loop-info c0) id)) (c1 (optctx-with-loop-id c0 (fx+ id 1))))
+           (let* ((id (optctx-loop-id ctx)) (lrec (get (optctx-loop-info ctx) id)) (c1 (optctx-with-loop-id ctx (fx+ id 1))))
              (let-ok lr (if (optctx-enable-licm c1) (licm-while c1 (nth 2 s) lrec (map) dv nil nil) (ok (list c1 nil (nth 2 s))))
                (let-ok rh (opt-stmts (nth 0 lr) (nth 1 lr) vv avail dv nil)
                  (let ((rc (cse-expr (nth 0 rh) (nth 1 s) (nth 2 rh) (map))))
@@ -700,9 +710,9 @@
                      (opt-stmts (nth 0 rb) (cdr ss) (nth 2 rh) (map) (nth 4 rh)
                                 (cons (ir/s-while (nth 1 rc) (nth 1 rb) (nth 3 s)) (push-rev (nth 1 rh) acc)))))))))
           ((or (eq tag 's-cp-async) (eq tag 's-cp-async-v2) (eq tag 's-ldmatrix))
-           (let ((bv (bump-vers-list c0 (stmt-dest-vars s) vv)))
+           (let ((bv (bump-vers-list ctx (stmt-dest-vars s) vv)))
              (opt-stmts (cdr bv) (cdr ss) (car bv) avail dv (cons s acc))))
-          (t (let* ((rf (cse-fields c0 (cdr s) vv avail nil)) (bv (bump-vers-list (car rf) (stmt-dest-vars s) vv)))
+          (t (let* ((rf (cse-fields ctx (cdr s) vv avail nil)) (bv (bump-vers-list (car rf) (stmt-dest-vars s) vv)))
                (opt-stmts (cdr bv) (cdr ss) (car bv) avail dv (cons (cons tag (cdr rf)) acc))))))))
 
   ;; Pass 2: True O(I + V) CSE/LICM with O(1) last-write invariance, O(1) avail resets, and hard 8192 cap.
@@ -711,18 +721,19 @@
       (cond
         ((fx<= cap 0) (err "max-expanded-insns must be positive"))
         ((and (not (optconfig-enable-cse cfg)) (not (optconfig-enable-licm cfg))) (ok k))
-        (t (let* ((body (ir/girkernel-body k)) (i0 (count-stmts body 0)))
+        (t (let* ((body (ir/girkernel-body k)) (pw (prewalk-writes body 1 (map) (map) (map) 0)) (i0 (fx- (nth 0 pw) 1)))
              (if (fx> i0 cap) (err "expanded instruction count exceeds max-expanded-insns")
-               (let* ((pw (prewalk-writes body 1 (map) (map) (map) 0))
-                      (all-ps (add-param-names (ir/girkernel-params k) nil (map)))
+               (let* (((ap0 (!map str bool)) (map)) (all-ps (add-param-names (ir/girkernel-params k) nil ap0))
+                      ((sp0 (!map str bool)) (map)) (sc-ps (add-param-names (ir/girkernel-params k) t sp0))
                       (ctx (make-optctx (optconfig-enable-cse cfg) (optconfig-enable-licm cfg)
-                                        (map) 0 1 0 (collect-used-names k) (nth 3 pw) 0 i0 cap 0
-                                        (nth 2 pw) all-ps)))
-                 (let-ok ores (opt-stmts ctx body (map) (map) (add-param-names (ir/girkernel-params k) t (map)) nil)
+                                        (map) 0 1 0 (collect-used-names k)
+                                        (nth 3 pw) 0 i0 cap (nth 2 pw) all-ps)))
+                 (let-ok ores (opt-stmts ctx body (map) (map) sc-ps nil)
                    (ok (ir/gir-with-body k (nth 1 ores)))))))))))
 
   ;; --- Pass 3: True O(I + V) Descending-PC Laminar-Loop DSU Sparse Liveness + Pass 4 Recycling ---
 
+  ;; Preorder walk state accumulating PCs, def/use maps, pinned vars, and loop entry->exit bounds.
   (struct LiveWalk
     (pc i64) (work i64) (params any) (def-pos any) (raw-last any) (var-types any)
     (var-list (list str)) (pinned any) (loop-at-entry any))
@@ -734,28 +745,33 @@
            (new-v (not (has dp name)))
            (dp1 (if new-v (put dp name (if (or (not is-def) (has ps name)) 0 pos)) dp))
            (vl1 (if new-v (cons name vl) vl)) (vt1 (if (or new-v (not (has vt name))) (put vt name ty) vt))
-           (rl1 (if (fx>= pos (if (has rl name) (get rl name) -1)) (put rl name pos) rl))
+           (rl1 (if (fx>= pos (get-or rl name -1)) (put rl name pos) rl))
            (pn1 (if (or pin-p (reg-array-scalar-name-p name)) (put pn name t) pn)))
       (make-livewalk (livewalk-pc st) (fx+ (livewalk-work st) 1) ps dp1 rl1 vt1 vl1 pn1 (livewalk-loop-at-entry st))))
   ;; Records a list of destination variable names as defs at pos.
   (def- live-def-list ((st LiveWalk) (ns (list str)) (pos i64) (pin-p bool)) -> LiveWalk
     (if (null ns) st (live-def-list (live-record-var st (car ns) 'f32 pos pin-p t) (cdr ns) pos pin-p)))
+  ;; Walks a single expression node recording variable uses without wrapper list allocation.
+  (def- live-walk-expr ((st LiveWalk) (x any) (pos i64) (pin-u bool)) -> LiveWalk
+    (if (not (expr-node-p x)) st
+      (let ((tag (ir/expr-tag x)))
+        (cond
+          ((eq tag 'e-var)
+           (live-record-var (livewalk-with-work st (fx+ (livewalk-work st) 1)) (nth 2 x) (ir/expr-ty x) pos pin-u nil))
+          ((eq tag 'e-reg-array-get)
+           (live-walk-expr
+             (live-record-var (livewalk-with-work st (fx+ (livewalk-work st) 1)) (nth 2 x) (ir/expr-ty x) pos t nil)
+             (nth 3 x) pos pin-u))
+          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned))
+           (livewalk-with-work st (fx+ (livewalk-work st) 1)))
+          (t (live-walk-fields (livewalk-with-work st (fx+ (livewalk-work st) 1)) (cdr (cdr x)) pos pin-u nil nil nil))))))
   ;; Walks expression/metadata fields recording variable uses and optional destination defs (complete v1+v2).
   (def- live-walk-fields ((st LiveWalk) (xs (list any)) (pos i64) (pin-u bool) (pin-d bool)
                           (def-s bool) (def-str bool)) -> LiveWalk
     (if (null xs) st
       (let ((x (car xs)))
         (cond
-          ((expr-node-p x)
-           (let ((st1 (livewalk-with-work st (fx+ (livewalk-work st) 1))) (tag (ir/expr-tag x)))
-             (live-walk-fields
-               (cond
-                 ((eq tag 'e-var) (live-record-var st1 (nth 2 x) (ir/expr-ty x) pos pin-u nil))
-                 ((eq tag 'e-reg-array-get)
-                  (live-walk-fields (live-record-var st1 (nth 2 x) (ir/expr-ty x) pos t nil) (list (nth 3 x)) pos pin-u nil nil nil))
-                 ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) st1)
-                 (t (live-walk-fields st1 (cdr (cdr x)) pos pin-u nil nil nil)))
-               (cdr xs) pos pin-u pin-d def-s def-str)))
+          ((expr-node-p x) (live-walk-fields (live-walk-expr st x pos pin-u) (cdr xs) pos pin-u pin-d def-s def-str))
           ((expr-list-p x)
            (live-walk-fields (live-walk-fields st x pos pin-u pin-d nil nil) (cdr xs) pos pin-u pin-d def-s def-str))
           ((and def-s (str-list-p x)) (live-walk-fields (live-def-list st x pos pin-d) (cdr xs) pos pin-u pin-d def-s def-str))
@@ -767,47 +783,52 @@
   (def- live-walk-stmts ((st LiveWalk) (ss (list any))) -> LiveWalk
     (if (null ss) st
       (let* ((s (car ss)) (tag (ir/stmt-tag s)) (pos (fx+ (livewalk-pc st) 1))
-             (st1 (livewalk-with-work (livewalk-with-pc st pos) (fx+ (livewalk-work st) 1))))
+             (st1 (make-livewalk pos (fx+ (livewalk-work st) 1) (livewalk-params st) (livewalk-def-pos st)
+                                 (livewalk-raw-last st) (livewalk-var-types st) (livewalk-var-list st)
+                                 (livewalk-pinned st) (livewalk-loop-at-entry st))))
         (cond
           ((or (eq tag 's-let) (eq tag 's-set))
-           (live-walk-stmts (live-record-var (live-walk-fields st1 (list (nth 3 s)) pos nil nil nil nil)
+           (live-walk-stmts (live-record-var (live-walk-expr st1 (nth 3 s) pos nil)
                                              (nth 1 s) (nth 2 s) pos nil t) (cdr ss)))
           ((eq tag 's-reg-array) (live-walk-stmts (live-record-var st1 (nth 1 s) (nth 2 s) pos t t) (cdr ss)))
           ((eq tag 's-reg-array-set)
-           (live-walk-stmts (live-record-var (live-walk-fields st1 (list (nth 3 s) (nth 4 s)) pos nil nil nil nil)
+           (live-walk-stmts (live-record-var (live-walk-expr (live-walk-expr st1 (nth 3 s) pos nil) (nth 4 s) pos nil)
                                              (nth 1 s) (nth 2 s) pos t t) (cdr ss)))
           ((mma-stmt-tag-p tag) (live-walk-stmts (live-walk-fields st1 (cdr s) pos t t t nil) (cdr ss)))
           ((eq tag 's-ldmatrix) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil t t nil) (cdr ss)))
           ((eq tag 's-load-global-vec) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil nil t nil) (cdr ss)))
           ((eq tag 's-e2m1-decode4) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil nil t t) (cdr ss)))
           ((eq tag 's-if)
-           (live-walk-stmts (live-walk-stmts (live-walk-stmts (live-walk-fields st1 (list (nth 1 s)) pos nil nil nil nil)
+           (live-walk-stmts (live-walk-stmts (live-walk-stmts (live-walk-expr st1 (nth 1 s) pos nil)
                                                               (nth 2 s)) (nth 3 s)) (cdr ss)))
           ((eq tag 's-while)
-           (let* ((st2 (live-walk-stmts (live-walk-fields st1 (list (nth 1 s)) pos nil nil nil nil) (nth 2 s)))
+           (let* ((st2 (live-walk-stmts (live-walk-expr st1 (nth 1 s) pos nil) (nth 2 s)))
                   (st3 (livewalk-with-loop-at-entry st2 (put (livewalk-loop-at-entry st2) pos (livewalk-pc st2)))))
              (live-walk-stmts st3 (cdr ss))))
           (t (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil nil nil nil) (cdr ss)))))))
 
   ;; Initializes DSU parent vector dsu[0..n]=i and work counter dsu[n+2]=w0 in O(I).
+  ;; @opt-hot
   (def- init-dsu ((dsu !i64-vec) (i i64) (n i64) (w0 i64)) -> !i64-vec
-    (if (fx> i n) (put dsu (fx+ n 2) w0) (let (((d1 !i64-vec) (put dsu i i))) (init-dsu d1 (fx+ i 1) n w0))))
+    (if (fx> i n) (i64-vec-set dsu (fx+ n 2) w0) (init-dsu (i64-vec-set dsu i i) (fx+ i 1) n w0)))
   ;; Buckets all V variables by def-pos[v] into def-buckets[0..n] in O(V).
   (def- fill-def-buckets ((vs (list str)) (dp any) (n i64) (bk (!vec (list str))) (w i64)) -> (pair (vec (list str)) i64)
     (if (null vs) (cons bk w)
       (let* ((v (car vs)) (p (clamp-i64 (get dp v) 0 n)) ((b1 (!vec (list str))) (put bk p (cons v (at bk p)))))
         (fill-def-buckets (cdr vs) dp n b1 (fx+ w 1)))))
   ;; Pass 1 of 2-pass DSU find: walks parent pointers to root and stores root in dsu[n+1].
+  ;; @opt-hot
   (def- dsu-find-root ((dsu !i64-vec) (x i64) (n i64)) -> !i64-vec
     (let* ((wi (fx+ n 2)) (p (i64-vec-ref dsu x))
-           ((d0 !i64-vec) (put dsu wi (fx+ (i64-vec-ref dsu wi) 1))))
-      (if (fx= p x) (put d0 (fx+ n 1) x) (dsu-find-root d0 p n))))
+           ((d0 !i64-vec) (i64-vec-set dsu wi (fx+ (i64-vec-ref dsu wi) 1))))
+      (if (fx= p x) (i64-vec-set d0 (fx+ n 1) x) (dsu-find-root d0 p n))))
   ;; Pass 2 of 2-pass DSU find: redirects every non-root node on x's path directly to root.
+  ;; @opt-hot
   (def- dsu-compress-path ((dsu !i64-vec) (x i64) (root i64) (n i64)) -> !i64-vec
     (let ((p (i64-vec-ref dsu x)))
       (if (fx= p root) dsu
-        (let* ((wi (fx+ n 2)) ((d0 !i64-vec) (put dsu x root))
-               ((d1 !i64-vec) (put d0 wi (fx+ (i64-vec-ref d0 wi) 1))))
+        (let* ((wi (fx+ n 2)) ((d0 !i64-vec) (i64-vec-set dsu x root))
+               ((d1 !i64-vec) (i64-vec-set d0 wi (fx+ (i64-vec-ref d0 wi) 1))))
           (dsu-compress-path d1 p root n)))))
   ;; Zero-alloc 2-pass root-targeting DSU find; stores root in dsu[n+1] and updates work dsu[n+2].
   (def- dsu-find ((dsu !i64-vec) (x i64) (n i64)) -> !i64-vec
@@ -815,34 +836,39 @@
            (root (i64-vec-ref d1 (fx+ n 1))))
       (if (fx= x root) d1 (dsu-compress-path d1 x root n))))
   ;; Merges all laminar-loop PCs q in [entry, exit) into root exit (each PC merged <= 1 time total).
+  ;; @opt-hot
   (def- dsu-merge-loop ((dsu !i64-vec) (q i64) (exit i64) (n i64)) -> !i64-vec
     (if (fx>= q exit) dsu
       (let* (((d1 !i64-vec) (dsu-find dsu q n)) (root (i64-vec-ref d1 (fx+ n 1))))
         (if (fx>= root exit) (dsu-merge-loop d1 (fx+ root 1) exit n)
-          (let* ((wi (fx+ n 2)) ((d2 !i64-vec) (put d1 root exit))
-                 ((d3 !i64-vec) (put d2 wi (fx+ (i64-vec-ref d2 wi) 1))))
+          (let* ((wi (fx+ n 2)) ((d2 !i64-vec) (i64-vec-set d1 root exit))
+                 ((d3 !i64-vec) (i64-vec-set d2 wi (fx+ (i64-vec-ref d2 wi) 1))))
             (dsu-merge-loop d3 (fx+ root 1) exit n))))))
-  ;; Single-loop descending-PC laminar-loop DSU sweep for p = n down to 0 in exact O(I + V) worst-case.
+  ;; Single-loop descending-PC laminar-loop DSU sweep for p = n down to 0, collecting (def . death) events in O(I + V).
   (def- dsu-sweep ((p i64) (vs (list str)) (dsu !i64-vec) (lae any) (dbk (vec (list str)))
-                   (rl any) (ext any) (n i64)) -> (pair any i64)
+                   (rl any) (ext (!map str i64)) (evs (list (pair i64 i64))) (n i64)) -> (list any)
     (cond
       ((pairp vs)
-       (let* ((v (car vs)) ((d1 !i64-vec) (dsu-find dsu (get rl v) n)) (rt (i64-vec-ref d1 (fx+ n 1))))
-         (dsu-sweep p (cdr vs) d1 lae dbk rl (put ext v rt) n)))
-      ((fx<= p 0) (cons ext (i64-vec-ref dsu (fx+ n 2))))
+       (let* ((v (car vs)) ((d1 !i64-vec) (dsu-find dsu (get rl v) n)) (rt (i64-vec-ref d1 (fx+ n 1)))
+              (u1 (fx+ (clamp-i64 rt p n) 1)))
+         (dsu-sweep p (cdr vs) d1 lae dbk rl (put ext v rt) (cons (cons p u1) evs) n)))
+      ((fx<= p 0) (list ext (i64-vec-ref dsu (fx+ n 2)) evs))
       (t
-       (let* ((p1 (fx- p 1)) (wi (fx+ n 2)) ((d0 !i64-vec) (put dsu wi (fx+ (i64-vec-ref dsu wi) 1)))
-              ((d1 !i64-vec) (if (has lae p) (dsu-merge-loop d0 p (get lae p) n) d0)))
-         (dsu-sweep p1 (at dbk p1) d1 lae dbk rl ext n)))))
+       (let* ((p1 (fx- p 1)) (wi (fx+ n 2)) ((d0 !i64-vec) (i64-vec-set dsu wi (fx+ (i64-vec-ref dsu wi) 1)))
+              (ex (get-or lae p -1))
+              ((d1 !i64-vec) (if (fx>= ex 0) (dsu-merge-loop d0 p ex n) d0)))
+         (dsu-sweep p1 (at dbk p1) d1 lae dbk rl ext evs n)))))
 
-  ;; Fills linear event delta array (+1 at def-pos, -1 at last-use + 1) in O(V).
-  (def- fill-deltas ((vs (list str)) (dp any) (lu any) (n i64) (deltas !i64-vec) (w i64)) -> (pair i64-vec i64)
-    (if (null vs) (cons deltas w)
-      (let* ((v (car vs)) (d (clamp-i64 (get dp v) 0 n)) (u1 (fx+ (clamp-i64 (get lu v) d n) 1))
-             ((d1 !i64-vec) (put deltas d (fx+ (i64-vec-ref deltas d) 1)))
-             ((d2 !i64-vec) (put d1 u1 (fx- (i64-vec-ref d1 u1) 1))))
-        (fill-deltas (cdr vs) dp lu n d2 (fx+ w 1)))))
+  ;; Fills linear event delta array (+1 at def-pos, -1 at last-use + 1) from precomputed events (zero map lookups, PWF-clean).
+  ;; @opt-hot
+  (def- fill-deltas ((evs (list (pair i64 i64))) (deltas !i64-vec) (w i64)) -> (pair i64-vec i64)
+    (if (null evs) (cons deltas w)
+      (let* ((ev (car evs)) (d (car ev)) (u1 (cdr ev))
+             ((d1 !i64-vec) (i64-vec-set deltas d (fx+ (i64-vec-ref deltas d) 1)))
+             ((d2 !i64-vec) (i64-vec-set d1 u1 (fx- (i64-vec-ref d1 u1) 1))))
+        (fill-deltas (cdr evs) d2 (fx+ w 1)))))
   ;; Sweeps delta buckets 0..n in O(I) to compute exact peak live virtual count.
+  ;; @opt-hot
   (def- sweep-max-live ((dl i64-vec) (i i64) (n i64) (cur i64) (best i64) (w i64)) -> (pair i64 i64)
     (if (fx> i n) (cons best w)
       (let ((c1 (fx+ cur (i64-vec-ref dl i)))) (sweep-max-live dl (fx+ i 1) n c1 (if (fx> c1 best) c1 best) (fx+ w 1)))))
@@ -859,12 +885,12 @@
   ;; Releases dead unpinned vars onto per-type free stacks in O(|xs|).
   (def- release-dead ((xs (list str)) (asg any) (vt any) (sk any) (w i64)) -> (pair any i64)
     (if (null xs) (cons sk w)
-      (let* ((v (car xs)) (sl (if (has asg v) (get asg v) v)) (ty (if (has vt v) (get vt v) 'f32)))
-        (release-dead (cdr xs) asg vt (put sk ty (cons sl (if (has sk ty) (get sk ty) nil))) (fx+ w 1)))))
+      (let* ((v (car xs)) (sl (get-or asg v v)) (ty (get-or vt v 'f32)))
+        (release-dead (cdr xs) asg vt (put sk ty (cons sl (get-or sk ty nil))) (fx+ w 1)))))
   ;; Allocates newly born unpinned vars from per-type free stacks in O(|xs|).
   (def- alloc-born ((xs (list str)) (vt any) (sk any) (ag any) (rm any) (w i64)) -> (list any)
     (if (null xs) (list sk ag rm w)
-      (let* ((v (car xs)) (ty (if (has vt v) (get vt v) 'f32)) (st (if (has sk ty) (get sk ty) nil)))
+      (let* ((v (car xs)) (ty (get-or vt v 'f32)) (st (get-or sk ty nil)))
         (if (null st) (alloc-born (cdr xs) vt sk (put ag v v) rm (fx+ w 1))
           (alloc-born (cdr xs) vt (put sk ty (cdr st)) (put ag v (car st)) (put rm v (car st)) (fx+ w 1))))))
   ;; Sweeps birth/death buckets 0..n in O(I + V) to populate recycled-map from dead unpinned slots.
@@ -876,15 +902,17 @@
 
   ;; Runs Pass 3 DSU liveness + Pass 4 watermark recycling with pre-seeded pinned-vars map.
   (def- sparse-liveness-impl ((k ir/GirKernel) (cfg OptConfig) (pins0 any)) -> (pair sym any)
-    (let* ((ps (add-param-names (ir/girkernel-params k) t (map)))
+    (let* (((ps0 (!map str bool)) (map))
+           (ps (add-param-names (ir/girkernel-params k) t ps0))
            (st1 (live-walk-stmts (make-livewalk 0 0 ps (map) (map) (map) nil pins0 (map)) (ir/girkernel-body k)))
            (n (livewalk-pc st1)) (vs (livewalk-var-list st1)) (vc (len (livewalk-def-pos st1)))
            ((db0 (!vec (list str))) (vec-make (fx+ n 1) nil))
            (dbf (fill-def-buckets vs (livewalk-def-pos st1) n db0 (livewalk-work st1)))
            ((dsu0 !i64-vec) (init-dsu (i64-vec-make (fx+ n 3) 0) 0 n (cdr dbf)))
-           (ext (dsu-sweep n (at (car dbf) n) dsu0 (livewalk-loop-at-entry st1) (car dbf) (livewalk-raw-last st1) (map) n))
-           (lu2 (car ext)) ((d0 !i64-vec) (i64-vec-make (fx+ n 2) 0))
-           (df (fill-deltas vs (livewalk-def-pos st1) lu2 n d0 (cdr ext)))
+           ((ext0 (!map str i64)) (map))
+           (ext (dsu-sweep n (at (car dbf) n) dsu0 (livewalk-loop-at-entry st1) (car dbf) (livewalk-raw-last st1) ext0 nil n))
+           (lu2 (nth 0 ext)) ((d0 !i64-vec) (i64-vec-make (fx+ n 2) 0))
+           (df (fill-deltas (nth 2 ext) d0 (nth 1 ext)))
            (sw (sweep-max-live (car df) 0 n 0 0 (cdr df))) (ml (car sw)) (w3 (cdr sw)))
       (if (fx< ml (optconfig-recycle-watermark cfg))
         (ok (make-livenessreport n vc ml w3 (livewalk-pinned st1) (livewalk-def-pos st1) lu2 (map) nil))
