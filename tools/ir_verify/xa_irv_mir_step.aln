@@ -154,7 +154,7 @@
                             (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64)) -> bool
   (cond
     ((fx= mkind 6)
-     (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
+     (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea (xav-amir-sib-idx ins) rsp framed fpm)))))
     ((not (or (fx= mkind 1) (fx= mkind 2))) nil)
     (t
      (let ((be (xav-fp-base-ea base rsp framed fpm)))
@@ -173,7 +173,7 @@
 (def- xav-amir-link-taint-fpm ((f xai-fp-map) (ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64)
                                (rsp i64) (framed bool) (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64) (sib-ok bool)) -> xai-fp-map
   (if (and (or (and (fx= mkind 1) (not (fx= op 388)) (not (fx= op 390)))
-               (and (fx= mkind 6) (not (or (fx= op 196) (fx= op 197) (fx= op 210))) (not sib-ok)))
+               (and (fx= mkind 6) (not (or (fx= op 196) (fx= op 197) (fx= op 210) (fx= op 419))) (not sib-ok)))
            (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))
            (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm t2-in-b))
     (put f (xav-i1 ins) 'raw)
@@ -250,6 +250,8 @@
                           (xav-tc-handler-load-p (xav-fpm-tc-prov fpm base) disp width)))
                  (values nil st (cat fn-name "@" (str idx) ": local code label escapes into an XMM register")))
                 ((and (or (fx= op 196) (fx= op 197) (fx= op 210)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
+                 (values nil st (cat fn-name "@" (str idx) ": frame, thread-context or code-label word escapes into an XMM register")))
+                ((and (fx= op 419) (fx>= (nth 4 ins) 0) (xav-amir-xidx-taint-p fpm rsp framed (xav-i3 ins) (nth 4 ins)))
                  (values nil st (cat fn-name "@" (str idx) ": frame, thread-context or code-label word escapes into an XMM register")))
                 ((and is-sib-wr (not (null be))
                       (not (xav-amir-alloca-sib-ok-p ins mkind base st rt-tbls fn-name)))
@@ -328,7 +330,7 @@
                        (and is-sib-wr (or (xav-amir-elbl-reg-p fpm base) (xav-amir-elbl-reg-p fpm (xav-i2 ins))))))
        "store through a rip-relative label address")
       ((and fpm-ne (or (and (or (fx= mkind 1) (fx= mkind 2)) (xav-amir-elbl-reg-p fpm base))
-                       (and (fx= mkind 6) (or (xav-amir-elbl-reg-p fpm base) (xav-amir-elbl-reg-p fpm (xav-i3 ins))))))
+                       (and (fx= mkind 6) (or (xav-amir-elbl-reg-p fpm base) (xav-amir-elbl-reg-p fpm (xav-amir-sib-idx ins))))))
        "load through a rip-relative label address")
       ((and fpm-ne (not (equal (xav-amir-ro-escape-err ins fpm) ""))) (xav-amir-ro-escape-err ins fpm))
       ((and fpm-ne (not (equal (xav-amir-llbl-escape-err ins prev-ins fpm l2b) "")))
@@ -394,7 +396,7 @@
   (let ((sib (fx= mkind 6)))
     (cond
       ((or (if sib
-             (and (null (xav-fp-base-ea base rsp framed fpm)) (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))
+             (and (null (xav-fp-base-ea base rsp framed fpm)) (null (xav-fp-base-ea (xav-amir-sib-idx ins) rsp framed fpm)))
              (null be))
            (not (xav-rt-in-nhr-p rt-tbls fn-name)))
        "")
@@ -468,7 +470,7 @@
            (u (if (null a) nil (xav-fpm-us fpm))))
       (cond
         ((and (fx= mkind 6) (or (not (null (xav-fp-base-ea base rsp framed fpm)))
-                                (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm))))
+                                (not (null (xav-fp-base-ea (xav-amir-sib-idx ins) rsp framed fpm))))
               (not (xav-amir-alloca-sib-ok-p ins mkind base st rt-tbls fn-name)))
          "R4 violation: SIB load through a frame register")
         ((eq be 'raw) "R4 violation: load through a frame address of unknown offset")
@@ -1816,6 +1818,9 @@
     ((and (or (fx= op 187) (fx= op 196) (fx= op 197) (fx= op 210)) (not (null lrip))
           (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
      (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
+    ((and (fx= op 419) (fx>= (nth 4 ins) 0) (not (null lrip))
+          (or (xav-amir-jtbl-lrip-p lrip (xav-i3 ins)) (xav-amir-jtbl-lrip-p lrip (nth 4 ins))))
+     (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
           (not (fx= (xav-cd-dead (at st 13)) 0))
           (not (equal (xav-amir-tg-clob-err st imap rt-tbls fn-name idx) "")))
@@ -2460,7 +2465,7 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Fused shape (`0..418` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
+;; Fused shape (`0..419` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
 ;; Returns `(values shape-err code-lbls owners dup-err ll)` without crashing on malformed instruction streams.
 (def- xav-amir-pre-insts (insts (idx i64) (fname str) (code-lbls xai-str-set) (owners xai-str-str-map) dup-err
                           (ll xai-str-set))
@@ -2471,8 +2476,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 418)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..418): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 419)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..419): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
