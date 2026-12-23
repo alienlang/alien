@@ -52,7 +52,7 @@ Adds 4 Wave 3 kinds (`AM_EV_KIND_MAX_WAVE3=14`), permanently leaving **hole `10`
 ### A.6 Frozen frontend ADT ctors for new events
 
 Preserves the host-only Event invariant (`R15 M-2`): [`fe_builtins.aln`](../../../lib/touch/fe_builtins.aln) / [`fe.aln`](../../../lib/touch/fe.aln) seed pattern-only ctors `EvSwipe(11)`, `EvRefresh(12)`, `EvInsets(13)`, `EvDeepLink(14)` (type-idx `32000`, arity `8`, reusing `ev-target-node-id..ev-text` ) under `wave3-v1` only; [`bc_emit.aln`](../../../lib/touch/bc_emit.aln) , [`aot_c11.aln`](../../../lib/touch/aot_c11.aln) , and
-`aot_arm64.aln` reject `MEMkStruct(32000, *)` and hole `10`. Five distinct per-profile acceptance layers (A: AMBP `OP_BIND_EVENT`, B: VNode `am_rt_mk_vnode`, C: node-routed `process_event`, D: global events, E: AMEV decode) are swept exhaustively across `0..255` across all 4 engines ([`test_wave2a_fe_bc.aln`](../../../tests/touch/test_wave2a_fe_bc.aln)).
+`aot_arm64.aln` reject `MEMkStruct(32000, *)` and hole `10`. Five distinct per-profile acceptance layers (A: AMBP `OP_BIND_EVENT`, B: VNode `am_rt_mk_vnode`, C: node-routed `process_event`, D: global events, E: AMEV decode) are swept exhaustively across `0..255` across all 4 engines ([`test_wave2a_fe_bc.aln`](../../../tests/touch/unit/test_wave2a_fe_bc.aln)).
 
 ---
 
@@ -97,7 +97,7 @@ Matches C11 AOT oracle (`AM_MAX_FUEL_INSTR=500000`, `AM_MAX_WORK_UNITS=1000000`,
 
 Tiered evidence tags: `[LINUX]` (headless/cross-compile/`qemu-aarch64`), `[MAC-CI]` (Xcode/Simulator/iPhone), `[AND-CI]` (Android NDK/emulator/Pixel); missing optional tools print `[SKIP]` and never pass silently.
 
-- **C.1 Registry & profile freeze:** Mirror C/Alien/Java registries ([`AndroidPulseFeedSmoke.java`](../../../tests/touch/AndroidPulseFeedSmoke.java)), verify profile swaps & all 5 four-engine Layer A-E sweeps (`0..255`).
+- **C.1 Registry & profile freeze:** Mirror C/Alien/Java registries ([`AndroidPulseFeedSmoke.java`](../../../tests/touch/android/AndroidPulseFeedSmoke.java)), verify profile swaps & all 5 four-engine Layer A-E sweeps (`0..255`).
 - **C.2 Pure+C transaction/layout path:** Extend [`tests/touch/run_touch_tests.aln`](../../../tests/touch/run_touch_tests.aln) + Lean `Wave3Env` proofs (`0 sorry`) + `AM_CAP_NET` & `EvInsets` transactional staging.
 - **C.3 Host faults, platform & accessibility:** Headless `[LINUX]` + live `[MAC-CI]` / `[AND-CI]` certification for async image transport (no-redirect, no-cookie, allowlist-before-cache, budget/teardown, no Pass-2 jobs), gestures/refresh boundaries, safe-area/IME (`API 29` & `34+` ), nav/deep links (Universal Links / App Links), and real VoiceOver/TalkBack ([`am_ios_reconciler.c`](../../../ext/touch/ios/am_ios_reconciler.c),
   [`AlienViewReconciler.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java) , [`AndroidViewBackend.java`](../../../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) ).

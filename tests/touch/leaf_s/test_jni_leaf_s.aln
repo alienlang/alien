@@ -1,0 +1,520 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/leaf_s/test_jni_leaf_s.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
+;;; check, C99/C11 --emit-header parity, 4-mode shared-library 0 JUMP_SLOT + hidden-visibility
+;;; check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_jni_leaf_s.aln` (Wave 3E).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for `lib/touch/am_jni_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/touch/am_jni_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer from `bs` at `off`; fail closed (-1) if bits 60..63 are set.
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (let ((hi (rd-u32 bs (fx+ off 4))))
+    (if (fx> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+;; Advance index `p` in `bs` until NUL byte or `lim`.
+(def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+  (if (or (fx>= p lim) (fx= (byte bs p) 0)) p (cstr-end bs (fx+ p 1) lim)))
+
+;; Extract NUL-terminated ASCII string from `bs` starting at `off` bounded by `lim`.
+(def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
+
+;; Return the canonical list of all 12 expected `am_jni_s_*` Typed Alien-S leaf symbol names.
+(def- expected-jni-leaf-names () -> (list str)
+  (list "am_jni_s_slot_op" "am_jni_s_cstr_eq" "am_jni_s_aot_op" "am_jni_s_tape_op"
+        "am_jni_s_check_len" "am_jni_s_check_args" "am_jni_s_pack_staged_meta"
+        "am_jni_s_receipts_op" "am_jni_s_anim_op" "am_jni_s_pack_v2"
+        "am_jni_s_sticky_op" "am_jni_s_aot_match"))
+
+;; Map `nm` to its index 0..11 in `names`, or -1 if unexpected.
+(def- jni-leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
+  (cond
+    ((null names) -1)
+    ((equal nm (car names)) idx)
+    (t (jni-leaf-bit nm (cdr names) (fx+ idx 1)))))
+
+;; Mark `nm` in 12-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+(def- mark-jni-leaf-sym ((nm str) (seen i64)) -> i64
+  (let ((b (jni-leaf-bit nm (expected-jni-leaf-names) 0)))
+    (if (fx< b 0)
+      -1
+      (let ((bit (fxshl 1 b)))
+        (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
+
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 12 STB_GLOBAL+STV_HIDDEN `am_jni_s_*` leaves.
+(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((e (fx+ symoff (fx* i entsz)))
+           (st-name (rd-u32 bs e))
+           (st-bind (fxshr (byte bs (fx+ e 4)) 4))
+           (st-other (byte bs (fx+ e 5)))
+           (st-shndx (rd-u16 bs (fx+ e 6))))
+      (if (fx= st-shndx 0)
+        -1
+        (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
+          (if (s/starts-with nm "am_jni_s_")
+            (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
+                           (mark-jni-leaf-sym nm seen)
+                           -1)))
+              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
+
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 12 STB_GLOBAL+STV_HIDDEN leaves.
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (shtype (rd-u32 bs (fx+ sh 4))))
+      (if (not (fx= shtype 2))
+        (audit-elf-symtab bs shoff shent shnum (fx+ i 1))
+        (let* ((symoff (rd-u64 bs (fx+ sh 24)))
+               (symsz (rd-u64 bs (fx+ sh 32)))
+               (stridx (rd-u32 bs (fx+ sh 40)))
+               (entsz (rd-u64 bs (fx+ sh 56)))
+               (blen (len bs)))
+          (if (or (fx< symoff 0) (fx< symsz 0) (fx< entsz 24) (fx>= stridx shnum)
+                  (fx> symoff blen) (fx> symsz (fx- blen symoff)))
+            -1
+            (let* ((str-sh (fx+ shoff (fx* stridx shent)))
+                   (stroff (rd-u64 bs (fx+ str-sh 24)))
+                   (strsz (rd-u64 bs (fx+ str-sh 32))))
+              (cond
+                ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 4095) 0)
+                (t -1)))))))))
+
+;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 12 STB_GLOBAL+STV_HIDDEN leaves (0=ok, 1=skip, -1=fail).
+(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+  (let* ((bs (read-file obj))
+         (blen (len bs)))
+    (cond
+      ((fx< blen 64) -1)
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      (t
+       (let ((shoff (rd-u64 bs 40))
+             (shent (rd-u16 bs 58))
+             (shnum (rd-u16 bs 60)))
+         (cond
+           ((or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff))
+                (not (fx= (audit-elf-symtab bs shoff shent shnum 0) 0)))
+            -1)
+           ((null nm) 1)
+           (t
+            (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+              (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))))
+
+;; Compile and verify each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skip count.
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str))
+                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    skips
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (mach (at sp 2))
+           (obj (sh/path-join wd (cat "am_jni_leaf_s_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0) (verify-elf-obj obj mach nm) -1)))
+      (if (fx< vr 0)
+        (progn (print-err (cat "[FAIL] test_jni_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+        (progn
+          (print (cat "[OK] test_jni_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 12 hidden)"))
+          (run-target-specs alien src wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
+
+;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+(def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+  (let ((i (string-find text reg pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+             (next-i (fx+ i (len reg)))
+             (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+             (is-alnum (lambda ((c i64)) -> bool
+                         (or (and (fx>= c 48) (fx<= c 57))
+                             (and (fx>= c 65) (fx<= c 90))
+                             (and (fx>= c 97) (fx<= c 122))
+                             (fx= c 95)))))
+        (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+          t
+          (has-reg-token-p text reg (fx+ i 1)))))))
+
+;; Probe an AArch64-capable disassembler on PATH.
+(def- find-a64-objdump () -> (? str) !exec
+  (if-some (lo (find-tool "llvm-objdump"))
+    lo
+    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+      ao
+      (if-some (od (find-tool "objdump"))
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+        nil))))
+
+;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (if-some (aod (find-a64-objdump))
+    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_jni_leaf_s_aarch64-linux.o")) ""))
+           (oa (at ra 1))
+           (ok (and (fx= (at ra 0) 0)
+                    (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                    (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+      (if ok
+        (progn (print "[OK] test_jni_leaf_s (AArch64 disasm: 0 x18/x28)") 0)
+        (progn (print-err "[FAIL] test_jni_leaf_s: AArch64 disassembly touches x18/x28") -1)))
+    (progn (print "[SKIP] test_jni_leaf_s (AArch64 disasm): no AArch64-capable objdump found") 1)))
+
+;; Determine canonical Alien host ELF64 target for native C11 link checks.
+(def- host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          (t ""))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Prefix each relative path in `ps` with `root`.
+(def- join-paths ((root str) (ps (list str))) -> (list str)
+  (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
+
+;; Compile core leaves once into `wd` for host target (dev reload leaf for non-release links, Android host leaf
+;; and its generated JNI wrapper C, which the link line compiles in place) plus the am_anim.c slot-pool leaf.
+(def- ensure-core-leaves ((root str) (wd str)) -> (list str) (!io !exec !fs-ro)
+  (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
+        (no (sh/path-join wd "am_anim_leaf_s_host.o"))
+        (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
+        (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
+        (ho (sh/path-join wd "am_android_leaf_s_host.o"))
+        (jc (sh/path-join wd "am_android_leaf_jni.c"))
+        (alien (sh/path-join root "build/alien"))
+        (tgt (host-target)))
+    (if (sh/file-p co) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln") "--out-obj" co) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p ao) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln") "--out-obj" ao) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core AOT leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p no) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p ro) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p ho) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")
+                                  "--out-obj" ho) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p jc) nil
+      (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf JNI wrapper emit:\n" (at r 2))) nil)))
+    (list co ao no ro ho jc)))
+
+;; Build -shared -fPIC .so in one JNI build mode and verify 0 JUMP_SLOT & 0 exported am_jni_s_*.
+(def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
+                    (label str) (extra (list str))) -> i64 (!io !exec !fs-ro)
+  (let* ((so (sh/path-join wd (cat "libam_jni_" label ".so")))
+         (core-os (ensure-core-leaves root wd))
+         (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                     "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                     "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                     "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                     "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+         (cpaths (join-paths root core))
+         (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
+                            "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" (sh/path-join root "ext/touch/core")))
+                      (append extra (cons (sh/path-join root "ext/touch/android/am_jni_bridge.c")
+                                          (append cpaths (cons obj (append core-os (list "-o" so))))))))
+         (cr (sh/exec-cmd cmd ""))
+         (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
+      ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+      ((s/contains (at rr 1) "am_jni_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " has relocation for am_jni_s_*:\n" (at rr 1))) -1))
+      ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+      ((s/contains (at sr 1) "am_jni_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " exports am_jni_s_* in dynsym:\n" (at sr 1))) -1))
+      (t 0))))
+
+;; Verify 0 JUMP_SLOT & 0 exported am_jni_s_* across DEV, RELEASE, WAVE3_SHELL, and AOT_ONLY shared links.
+(def- check-shared-visibility ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !exec !fs-ro)
+  (if-some (re (find-tool "readelf"))
+    (let* ((r0 (check-one-so cc re root wd obj "dev" nil))
+           (r1 (if (fx= r0 0) (check-one-so cc re root wd obj "rel" (list "-DALIEN_TOUCH_RELEASE")) -1))
+           (r2 (if (fx= r1 0) (check-one-so cc re root wd obj "w3"
+                                (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE")) -1))
+           (r3 (if (fx= r2 0) (check-one-so cc re root wd obj "aot"
+                                (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
+      (if (fx= r3 0)
+        (progn (print "[OK] test_jni_leaf_s (shared -fPIC .so dev+rel+w3+aot: 0 JUMP_SLOT & 0 exported am_jni_s_*)") 0)
+        -1))
+    (progn (print "[SKIP] test_jni_leaf_s (shared .so visibility): readelf not found") 1)))
+
+;; Unit test C source part 1: headers, handle encode/decode, slot table lifecycle & thread ownership.
+(def- unit-c-part1 ((emit-hdr str)) -> str
+  (cat
+    "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"am_aot_rt.h\"\n#include \"am_runtime.h\"\n#include \"am_anim.h\"\n"
+    "#include \"am_primitives.h\"\n#include \"am_layout_v2.h\"\n"
+    "#include \"am_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "static int test_handles_and_slots(void) {\n"
+    "  uint8_t slots[64 * 112]; memset(slots, 0, sizeof(slots));\n"
+    "  int64_t idx = -1;\n"
+    "  /* Handle decode boundaries via slot_op */\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), 0, 42, &idx) == AM_ERR_INVALID, 1);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), 64, 42, &idx) == AM_ERR_INVALID, 2);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), (int64_t)(UINT64_C(1) << 63), 42, &idx) == AM_ERR_INVALID, 3);\n"
+    "  /* Slot install, generation increment, owner-thread, busy, apply_in_progress, deferred_destroy */\n"
+    "  int64_t h1 = am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (7 << 16), 0x1000, 42, NULL);\n"
+    "  CHK(h1 == ((int64_t)1 << 32), 6);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (7 << 16), 0x1000, 0, NULL) == 0, 7);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 104 | (7 << 16), 0x1000, 42, NULL) == 0, 8);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), h1, 99, &idx) == AM_ERR_WRONG_THREAD, 9);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), h1, 42, &idx) == AM_OK && idx == 0, 10);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), h1, 42, &idx) == AM_ERR_BUSY, 11);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (1 << 16), h1, 42, &idx) == 0, 12);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (5 << 16), 0, 0, &idx) == 1, 13);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (6 << 16), 0, 0, NULL) == 0, 14);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (0 << 16), h1, 42, &idx) == AM_ERR_INVALID, 15);\n"
+    "  int64_t h2 = am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (7 << 16), 0x2000, 42, NULL);\n"
+    "  CHK(h2 == ((int64_t)2 << 32), 16);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (3 << 16), h2, 42, &idx) == 0, 17);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (1 << 16), h2, 42, &idx) == 0, 18);\n"
+    "  CHK(am_jni_s_slot_op(slots, (int64_t)sizeof(slots), 112 | (4 << 16), h2, 42, &idx) == 1, 19);\n"
+    "  uint8_t rslots[64 * 96]; memset(rslots, 0, sizeof(rslots));\n"
+    "  uint32_t maxg = 0x7FFFFFFFU; memcpy(rslots + 4, &maxg, 4);\n"
+    "  int64_t hr = am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (7 << 16), 0x3000, 7, NULL);\n"
+    "  CHK(hr == (((int64_t)1 << 32) | 1), 20);\n"
+    "  CHK(am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (1 << 16), hr, 7, &idx) == 1 && idx == 1, 21);\n"
+    "  /* CLEAR_APPLY (op 2) with deferred_destroy -> 1 */\n"
+    "  CHK(am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (6 << 16), 1, 0, NULL) == 0, 22);\n"
+    "  int64_t hr2 = am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (7 << 16), 0x4000, 7, NULL);\n"
+    "  CHK(am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (3 << 16), hr2, 7, &idx) == 0, 23);\n"
+    "  CHK(am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (1 << 16), hr2, 7, &idx) == 0, 24);\n"
+    "  CHK(am_jni_s_slot_op(rslots, (int64_t)sizeof(rslots), 96 | (2 << 16), hr2, 7, &idx) == 1, 25);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 2: AOT registry, dev-tape staging/commit, slice/bytecode/profile validators.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_aot_tape_and_validators(void) {\n"
+    "  uint8_t tab[16 * 144]; memset(tab, 0, sizeof(tab));\n"
+    "  CHK(am_jni_s_cstr_eq((const uint8_t *)\"default\", (const uint8_t *)\"default\", 128) == 1, 30);\n"
+    "  CHK(am_jni_s_cstr_eq((const uint8_t *)\"default\", (const uint8_t *)\"defaul\", 128) == 0, 31);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), NULL, 0x100, 1) == AM_ERR_INVALID, 32);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"\", 0x100, 1) == AM_ERR_INVALID, 33);\n"
+    "  char long_name[132]; memset(long_name, 'a', 131); long_name[131] = '\\0';\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)long_name, 0x100, 1) == AM_ERR_INVALID, 34);\n"
+    "  for (int i = 0; i < 16; ++i) {\n"
+    "    char nm[16]; snprintf(nm, sizeof(nm), \"mod_%d\", i);\n"
+    "    CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)nm, 0x1000 + i, 1) == AM_OK, 35);\n"
+    "  }\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_16\", 0x2000, 1) == AM_ERR_OOM, 36);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)long_name, 0x2000, 1) == AM_ERR_OOM, 37);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0x9999, 1) == AM_OK, 38);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0, 0) == 0x9999, 39);\n"
+    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"missing\", 0, 0) == 0, 40);\n"
+    "  /* Dev tape stage (incl. negative AM_ERR_* keeping recording active) + commit */\n"
+    "  uint8_t *staged = (uint8_t *)calloc(1, 65552); CHK(staged != NULL, 41);\n"
+    "  uint8_t ev[19]; for (int i = 0; i < 19; ++i) ev[i] = (uint8_t)(i + 1);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 777) == 1, 42);\n"
+    "  CHK(memcmp(staged + 12, ev, 19) == 0, 43);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, AM_ERR_INVALID, 0) == 1, 431);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 777) == 0, 432);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, -2, 0) == 1 && am_jni_s_tape_op(staged, 65552, ev, 19, -16, 0) == 1 && am_jni_s_tape_op(staged, 65552, ev, 19, 0, 0) == 1, 433);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 777) == 1, 434);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 776) == 0, 44);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 888) == 1, 45);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 2, 888) == 0, 451);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 888) == 1, 452);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 888) == 19, 46);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 888) == 0, 47);\n"
+    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 0, 1, 1) == 0, 48);\n"
+    "  free(staged);\n"
+    "  /* Validators + INT64_MAX wraparound guards */\n"
+    "  CHK(am_jni_s_check_len(0, 100, 50, 60) == 50 && am_jni_s_check_len(1, 100, 50, 60) == AM_ERR_PAYLOAD_TOO_LARGE, 49);\n"
+    "  CHK(am_jni_s_check_len(0, 100, 101, 200) == AM_ERR_INVALID, 50);\n"
+    "  CHK(am_jni_s_check_len(2, 4194305, 4194304, 0) == AM_ERR_PAYLOAD_TOO_LARGE, 51);\n"
+    "  CHK(am_jni_s_check_len(2, 1025, 1024, 0) == AM_ERR_VERIFY && am_jni_s_check_len(2, 512, 1024, 0) == 512, 52);\n"
+    "  CHK(am_jni_s_check_len(3, 1000, 200, 4194304) == 5496 && am_jni_s_check_len(3, 4000000, 500000, 4194304) == 4194304, 53);\n"
+    "  CHK(am_jni_s_check_len(3, INT64_MAX, INT64_MAX, INT64_MAX) == INT64_MAX && am_jni_s_check_len(3, 1, INT64_MAX - 1, INT64_MAX) == INT64_MAX, 531);\n"
+    "  CHK(am_jni_s_check_len(3, 0, 10, 4194304) == 0, 54);\n"
+    "  CHK(am_jni_s_check_args(0, 2, 1, 0x1F, 0x1F) == 1 && am_jni_s_check_args(0, 2, 1, 0x20, 0x1F) == 0, 55);\n"
+    "  CHK(am_jni_s_check_args(0, 4, 0, 0, 0x1F) == 0 && am_jni_s_check_args(1, 3, 0, 0, 0) == 3 && am_jni_s_check_args(1, 99, 0, 0, 0) == 0, 56);\n"
+    "  CHK(am_jni_s_check_len(4, 16, 64, 0x1000) == 1 && am_jni_s_check_len(4, 16, 64, 0) == 0 && am_jni_s_check_len(4, 0, 64, 0) == 1, 57);\n"
+    "  CHK(am_jni_s_check_args(2, 0, 0xFFFFFFFFLL, 0, 0) == 1 && am_jni_s_check_args(2, -1, 0, 0, 0) == 0 && am_jni_s_check_args(2, 0, 0x100000000LL, 0, 0) == 0, 58);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 3: staged meta, receipts, anim, varlist, sticky header, main.
+(def- unit-c-part3 () -> str
+  (cat
+    "static int test_packing_and_v2(void) {\n"
+    "  uint8_t dummy = 7;\n"
+    "  AmAsyncReceipt ar[1] = {{ 8, {0xAA, 0xBB, 0xCC}, 42 }};\n"
+    "  AmTextRevReceipt tr[1] = {{ 10, 3 }};\n"
+    "  AmScrollAckReceipt sa[1] = {{ 20, 4, 9 }};\n"
+    "  AmPatchEnvelope pe = { 555, 7, 11, &dummy, 1, 1, ar, 1, tr, 1, sa };\n"
+    "  int64_t meta[10];\n"
+    "  CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&pe, sizeof(pe), 2, ((int64_t)9 << 32) | 13) == 1, 60);\n"
+    "  CHK(meta[0]==2 && meta[1]==555 && meta[2]==7 && meta[3]==11 && meta[5]==13 && meta[6]==1 && meta[7]==1 && meta[8]==1 && meta[9]==1, 61);\n"
+    "  pe.patch_bytes = NULL; CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&pe, sizeof(pe), 2, 0) == 2, 62);\n"
+    "  CHK(am_jni_s_receipts_op(NULL, 0, 0, (const uint8_t *)&pe, sizeof(pe), 3) == 7, 63);\n"
+    "  int32_t rbuf[7]; int64_t off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), 0, (const uint8_t *)ar, sizeof(ar), 0);\n"
+    "  off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), off, (const uint8_t *)tr, sizeof(tr), 1);\n"
+    "  off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), off, (const uint8_t *)sa, sizeof(sa), 2);\n"
+    "  CHK(off == (int64_t)sizeof(rbuf) && rbuf[0]==8 && rbuf[1]==42 && rbuf[2]==10 && rbuf[3]==3 && rbuf[4]==20 && rbuf[5]==4 && rbuf[6]==9, 64);\n"
+    "  CHK(am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), INT64_MAX, (const uint8_t *)ar, sizeof(ar), 0) == -1, 641);\n"
+    "  AmMeasureEnvelope me = { 999, 5, 2, 0, &dummy, 1 };\n"
+    "  CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&me, sizeof(me), 1, ((int64_t)4 << 32) | 6) == 1, 65);\n"
+    "  CHK(meta[1]==999 && meta[2]==4 && meta[3]==5 && meta[4]==2 && meta[5]==6 && meta[9]==1, 66);\n"
+    "  CHK(am_jni_s_anim_op(0, 5, 12, 0) == ((12LL << 16) | 5) && am_jni_s_anim_op(0, 64, 1, 0) == -1, 67);\n"
+    "  CHK(am_jni_s_anim_op(1, (12LL << 16) | 5, 0, 0) == ((12LL << 16) | 5) && am_jni_s_anim_op(1, -1, 0, 0) == 0xFFFF, 68);\n"
+    "  CHK(am_jni_s_anim_op(2, 0, 255, 1) == 1 && am_jni_s_anim_op(2, -1, 0, 0) == 0 && am_jni_s_anim_op(3, 8333, 500, 0) == 64, 69);\n"
+    "  AmAnimOut ao[1] = {{ 99, 24, 1, 1, 0, -160 }}; int32_t ap[4];\n"
+    "  CHK(am_jni_s_pack_v2((uint8_t *)ap, sizeof(ap), (const uint8_t *)ao, sizeof(ao), 1) == 4, 70);\n"
+    "  CHK(ap[0]==99 && ap[1]==24 && ap[2]==0x101 && ap[3]==-160, 71);\n"
+    "  AmVarListWindow vw = { 3, 12, -32, 4096, 3000, 128 }; int64_t vout[6];\n"
+    "  CHK(am_jni_s_pack_v2((uint8_t *)vout, sizeof(vout), (const uint8_t *)&vw, sizeof(vw), 0) == 1, 72);\n"
+    "  CHK(vout[0]==3 && vout[1]==12 && vout[2]==-32 && vout[3]==4096 && vout[4]==3000 && vout[5]==128, 73);\n"
+    "  CHK(am_jni_s_check_args(3, 1, 0, 0, 0) == 1 && am_jni_s_check_args(3, 0, 0, 0, 0) == 0, 74);\n"
+    "  int64_t hm1[5]={2,2,2,2,0}, hm2[5]={4097,4097,4097,2,0};\n"
+    "  CHK(am_jni_s_sticky_op(NULL, 0, NULL, NULL, NULL, hm1) == 1 && am_jni_s_sticky_op(NULL, 0, NULL, NULL, NULL, hm2) == 0, 75);\n"
+    "  int64_t ids[2]={1,2}, tops[2]={100,200}, hs[2]={32,48}, sm[3]={0,2,-AM_VARLIST_COORD_MAX};\n"
+    "  AmPrimSection secs[2];\n"
+    "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm) == 1, 76);\n"
+    "  CHK(secs[0].id==1 && secs[0].top==100 && secs[1].height==48 && sm[2]==200, 77);\n"
+    "  tops[1] = 50; sm[2] = -AM_VARLIST_COORD_MAX;\n"
+    "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm) == 0, 78);\n"
+    "  int64_t sm_ov[3] = { INT64_MAX, 1, -AM_VARLIST_COORD_MAX };\n"
+    "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm_ov) == 0, 79);\n"
+    "  /* Wave 6D: sticky solve, aot_match, receipts null-ptr guard, check_args modes 4/5 */\n"
+    "  tops[1] = 200; sm[2] = -AM_VARLIST_COORD_MAX;\n"
+    "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm) == 1, 80);\n"
+    "  int64_t ps1[2] = {2, 180}; CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), NULL, NULL, NULL, ps1) == 1 && ps1[0] == 1 && ps1[1] == -12, 81);\n"
+    "  int64_t ps2[2] = {2, 50}; CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), NULL, NULL, NULL, ps2) == 0, 82);\n"
+    "  CHK(am_jni_s_aot_match(NULL, NULL) == 1 && am_jni_s_aot_match((const uint8_t *)\"\", NULL) == 1 && am_jni_s_aot_match((const uint8_t *)\"default\", NULL) == 1, 83);\n"
+    "  CHK(am_jni_s_aot_match((const uint8_t *)\"pulse_feed\", (const uint8_t *)\"pulse_feed\") == 1 && am_jni_s_aot_match((const uint8_t *)\"other\", (const uint8_t *)\"pulse_feed\") == 0, 84);\n"
+    "  CHK(am_jni_s_check_args(4, 10, 12, 0, 0) == 1 && am_jni_s_check_args(4, 128, 12, 0, 0) == 0, 85);\n"
+    "  CHK(am_jni_s_check_args(5, 2, 1, 0, 1) == 1 && am_jni_s_check_args(5, 2, 1, 1, 0) == 2 && am_jni_s_check_args(5, 2, 2, 1, 1) == 3 && am_jni_s_check_args(5, 2, 1, 1, 1) == 0, 86);\n"
+    "  pe.consumed_async = NULL; CHK(am_jni_s_receipts_op(NULL, 0, 0, (const uint8_t *)&pe, sizeof(pe), 3) == -1, 87);\n"
+    "  return 0;\n}\n\n"
+    "int main(void) {\n"
+    "  int r = test_handles_and_slots(); if (r) return r;\n"
+    "  r = test_aot_tape_and_validators(); if (r) return r;\n"
+    "  r = test_packing_and_v2(); if (r) return r;\n"
+    "  printf(\"[OK] test_jni_leaf_s (unit + boundary + overflow + generation + thread-owner + header parity)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Run C99/C11 header checks, 4-mode shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind unit runs.
+(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] test_jni_leaf_s (host C11 checks): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc-core (sh/path-join root "ext/touch/core"))
+               (inc-and (sh/path-join root "ext/touch/android"))
+               (obj (sh/path-join wd (cat "am_jni_leaf_s_" htgt ".o")))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
+               (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
+               (src (sh/path-join wd "am_jni_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-part3))))
+               (b-o2 (sh/path-join wd "am_jni_leaf_unit_o2"))
+               (c-o2 (if (fx>= r-so 0)
+                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                          (cat "-I" inc-core) (cat "-I" inc-and) src obj "-o" b-o2) "")
+                       (list 1 "" "")))
+               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (fx= (at e-o2 0) 0)
+                        (if (probe-san cc wd san-fl)
+                          (let* ((b-s (sh/path-join wd "am_jni_leaf_unit_asan"))
+                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                                                (cat "-I" inc-core) (cat "-I" inc-and))
+                                                          (append san-fl (list src obj "-o" b-s))) "")))
+                            (if (fx= (at cs 0) 0)
+                              (let ((es (sh/exec-cmd (list b-s) "")))
+                                (if (fx= (at es 0) 0)
+                                  (progn (print "[OK] test_jni_leaf_s (ASan + UBSan)") 0)
+                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                          (progn (print "[SKIP] test_jni_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        -1))
+               (r-vg (if (fx>= r-san 0)
+                       (if-some (vg (find-tool "valgrind"))
+                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                           (if (fx= (at ev 0) 0)
+                             (progn (print "[OK] test_jni_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                         (progn (print "[SKIP] test_jni_leaf_s (Valgrind): valgrind not found") 1))
+                       -1)))
+          (cond
+            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((fx< r-so 0) -1)
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-vg 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san r-vg))))))
+        (progn (print "[SKIP] test_jni_leaf_s (host C11 checks): no C compiler found") 1)))))
+
+;; Entry point: verify 4 ELF64 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (sh/cwd)))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/touch/am_jni_leaf_s.aln"))
+         (nm (find-tool "nm"))
+         (specs (list (vec "x86-64-linux" nil 62)
+                      (vec "aarch64-linux" nil 183)
+                      (vec "aarch64-linux-android" (list "--android-api" "28") 183)
+                      (vec "x86-64-linux-android" (list "--android-api" "28") 62))))
+    (if (null nm) (print "[SKIP] test_jni_leaf_s (ELF 0 UND): nm not found"))
+    (sh/with-temp-dir "am-jni-leaf-s"
+      (lambda ((tmp str)) -> i64
+        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+               (hdr (sh/path-join wd "am_jni_leaf_s_emit.h"))
+               (s1 (run-target-specs alien src wd hdr nm specs t 0))
+               (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
+               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+          (cond
+            ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
+            ((fx= (fx+ s1 (fx+ s2 s3)) 0)
+             (progn (print "[PASS] test_jni_leaf_s (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
+                    (print "TOUCH_JNI_LEAF_S_OK") 0))
+            (t (progn (print "[PASS-WITH-SKIPS] test_jni_leaf_s (4 ELF64 targets verified; see [SKIP] lines above)")
+                      (print "TOUCH_JNI_LEAF_S_OK") 0))))))))
