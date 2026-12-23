@@ -1,9 +1,9 @@
-;;; lib/git_obj.aln -- Pure Git object model, limits, OID codecs, loose object and commit/tree/tag parsers
+;;; lib/git/git_obj.aln -- Pure Git object model, limits, OID codecs, loose object and commit/tree/tag parsers
 ;;;
 ;;; 100% pure (--caps none --strict-types). Every fallible parser validates bounds and limits
 ;;; before allocation and returns (res/Ok value) or (res/Err "git: ...") without raising.
 
-(module git_obj
+(module git.git_obj
   (import result :as res)
   (import common_util :as _cu)
   (import deflate :as zlib)

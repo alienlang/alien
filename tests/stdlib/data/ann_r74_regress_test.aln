@@ -2,8 +2,8 @@
 ;;; f64 ties), PQ codes-only centroid range, binary64-sound PQ/IVF-PQ nearest-centroid certificates (far points),
 ;;; faithful AHN1 slab restoration, and stamp-based duplicate-edge checks.
 (import result :as res)
-(import ann :as ann)
-(import ann_hnsw :as h)
+(import ann.ann :as ann)
+(import ann.ann_hnsw :as h)
 (import data_test_helpers :as th)
 
 ;; Uniform double in [-1, 1) from 52 PRNG bits.

@@ -1,4 +1,4 @@
-;;; lib/hnsw_build.aln -- Pure HNSW graph construction with deterministic SplitMix64 levels and Algorithm 4 heuristic pruning.
+;;; lib/ann/hnsw_build.aln -- Pure HNSW graph construction with deterministic SplitMix64 levels and Algorithm 4 heuristic pruning.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Uses flat affine !i32-vec adjacency buffers (l0, up),
 ;;; symmetric edge-distance caches (l0-dist, up-dist) eliminating reverse-link recomputation,
@@ -6,11 +6,11 @@
 ;;; native f32-vec-rng-select Algorithm 4 diversity pruning + O(cnt) keep-pruned-connections backfill,
 ;;; and exact f32-vec-dot fallback for extreme-scale or high-degree (>512) configs.
 
-(module hnsw_build
+(module ann.hnsw_build
   (export hnsw-build hnsw-build-cfg hnsw-build-empty hnsw-insert)
   (import result :as res)
   (import text.search_limits :as lim)
-  (import hnsw_core :as core)
+  (import ann.hnsw_core :as core)
   (import ml.math_pure :as mp)
 
   ;; Immutable construction metadata bundle passed across build loops.

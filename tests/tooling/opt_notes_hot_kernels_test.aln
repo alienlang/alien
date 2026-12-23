@@ -79,7 +79,7 @@
     (list "alienfs-bw" "bench/alien_os/alienfs_bench.aln"
           (list "--opt-notes-fn" "acc-core-vec" "--opt-notes-pass" "bw"))
     (list "hnsw-pwf-ro" "bench/search/hnsw_alien.aln"
-          (list "--opt-notes-fn" "hnsw_core/sample-l2-vecs!,pack-f32v!,read-f32v,ml.bin_codec/bits-to-f32"
+          (list "--opt-notes-fn" "ann.hnsw_core/sample-l2-vecs!,pack-f32v!,read-f32v,ml.bin_codec/bits-to-f32"
                 "--opt-notes-pass" "pwf"))
     (list "parquet-lib-bw" "bench/parquet/driver.aln"
           (list "--opt-notes-fn" "data.parquet/read-selected,data.parquet/fused-unpack-i64,data.parquet/fused-unpack-f64,data.parquet_bits/unpack-w12,data.parquet_bits/unpack-groups"

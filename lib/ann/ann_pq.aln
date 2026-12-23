@@ -1,4 +1,4 @@
-;;; lib/ann_pq.aln -- Pure SIMD Product Quantization (PQ-ADC) & Inverted-File PQ (IVF-PQ).
+;;; lib/ann/ann_pq.aln -- Pure SIMD Product Quantization (PQ-ADC) & Inverted-File PQ (IVF-PQ).
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Trains M orthogonal subspace codebooks (K <= 256 centroids per
 ;;; subspace) via deterministic k-means++ and Lloyd's iterations with centered, power-of-two-scaled f32
@@ -8,7 +8,7 @@
 ;;; and provides residual IVF-PQ over CSR lists.
 ;;; PqIndex and IvfPqIndex are opaque (validated builders only).
 
-(module ann_pq
+(module ann.ann_pq
   (export PqConfig make-pqconfig pqconfig-p
           pqconfig-m pqconfig-ksub pqconfig-iters pqconfig-seed pqconfig-limits
           default-pq-config pq-config pq-config-limits pq-validate-config
@@ -30,7 +30,7 @@
           ivfpqindex-limits
           ivfpq-build ivfpq-code-bytes ivfpq-reconstruct ivfpq-search ivfpq-search-batch)
   (import result :as res)
-  (import ann_hnsw :as h)
+  (import ann.ann_hnsw :as h)
 
   ;; Configuration for Product Quantization training and encoding.
   (struct PqConfig
