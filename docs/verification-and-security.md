@@ -199,7 +199,7 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
     - [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (**63** theorems)
     - [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (**45** theorems)
     - [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (**25** theorems)
-  - **Auto-Proved / Checked Scope:** **518** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3221), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
+  - **Auto-Proved / Checked Scope:** **518** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3069), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
 
 ### Empirical Proof: Real Bugs Caught by Verification
 
@@ -500,12 +500,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
   - Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through AIR x86-64 at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), emits `RawEncCheck` obligations, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (unknown opcodes become `.invalidOp` and fail closed).
   - AIR-H/AIR-L/MIR CFG, SSA, P1, and R1-R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, with differential testing across lowering and instruction selection.
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L272) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L272) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3069)** instruction for instruction.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..412` (excluding reserved and COFF-only pseudo-opcodes).
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **380** Lean 4 proof files prove **14,365 public / 20,281 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **380** Lean 4 proof files prove **14,365 public / 20,284 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 125 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -542,7 +542,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
   - **Files:** 6
   - **Public Theorems:** 518
-  - **Total Theorems:** 851
+  - **Total Theorems:** 856
   - **Make Target / Notes:** `make verify` (core suites; includes 6 Init-only proofs for disjoint-bit `l.or -> l.add` BCE, Wasm32 shadow-slot interference coloring / `ssync`, and guarded `g_memlim` loop splits in `alien_compiler_proofs.lean`)
 - **Core Extracted Targets, Checked `XAOA` Codec & C Model:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`, `xaoa_checked_proof.lean`)
@@ -755,7 +755,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`)
   - **Files:** 4
   - **Public Theorems:** 214
-  - **Total Theorems:** 249
+  - **Total Theorems:** 247
   - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section 3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage & `tracestate` parser bounds/injection rejection, exact 50-bit split-limb `TraceIdRatioBased` threshold bounds & monotonicity, 64-bit `rt_otel_sampler_word` round-trip and all-5-kind dispatch, subtraction-guarded `TailBuffer` new/existing-trace admission and keyed eviction invariants, 80-byte `OTEL_RAW_V1` header/flag/zero-`parent_span_id` rules, TLV count parity & combined 128-attr cap, bare event/link attr caps, recursive `val_tag` depth/node/size bounds, 10-byte 64-bit varint rejection, OTLP Protobuf framing, plus `OtelRingModel` operational proofs for 64-bit wraparound slot + two-segment byte rings, concurrent slot-first 4-step admission & `UNMAP_RETRY` quota conservation, wait-free Dekker ready-byte wakeup with `p <= 1` stale-slot guard & 128-record / 2 MiB caps, non-transferable non-wrapping `rt_otel_drain_state` & scoped `(otel-with-sync-op)` recovery, crash-to-restart 3-step `rt_otel_purge_all_shards()` & immutable `rt_otel_proc_outcomes[64]`, `(cap.gen, provider_epoch)`-bound flush fences (`S14-3`), per-field consumer seqlock & acquire-`RETIRED`-then-reload-`tail`, and 3-path `active_spans` discharge with hole-free `real_depth = min(old, target)` LIFO unwind across `0..8..64..1024`; `0 sorry`, 214/214 `#print axioms` audited; see [OpenTelemetry Design](designs/web/alien-otel-design.md))
 - **AlienTouch Kit Extracted Safety Proofs (`touch_kit.kernel`):**
   - **Directory / Files:** [`bench/verify/touch_kit/`](../bench/verify/touch_kit/) (`TouchKitExtracted`, `TouchKitExtractedProof`)
@@ -1121,7 +1121,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **380**
   - **Public Theorems:** **14,365**
-  - **Total Theorems:** **20,281**
+  - **Total Theorems:** **20,284**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -1382,7 +1382,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 For high-risk untrusted code, Tier 2 wraps Tier 1 execution inside an OS-isolated child process:
 
 - **Linux `fork` + `RLIMIT_*`**: Isolates address space and kernel resource limits from the host process.
-- **Strict 35-instruction `seccomp-bpf` filter**: Installed before running guest code and verified by the **Live `seccomp-bpf` Bytecode Parity Gate** against **[Lean 4 Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** (`make verify`).
+- **Strict 35-instruction `seccomp-bpf` filter**: Installed before running guest code and verified by the **Live `seccomp-bpf` Bytecode Parity Gate** against **[Lean 4 Invariant 9](../bench/verify/alien_security_invariants.lean#L3069)** (`make verify`).
 - **Wall-clock deadline (`timeout-ms`)**: Hard wall-clock timeout (CLI `--timeout-ms`, default `5000` ms) with `--caps none`.
 - **`--no-typecheck` compatibility**: `--jit-aln --safe-jit --no-typecheck` propagates `--no-typecheck` to the Tier 2 `fork` + `RLIMIT_*` + `seccomp-bpf` worker to skip offline static typechecking without weakening any isolation boundary or runtime guard.
 
