@@ -1,11 +1,13 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A, 10O).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A, 10O, 12G).
 ;;; Byte-op dispatch plans and JNI preambles, open-variant prechecks and selection with AdmOpenOpts/AdmOpenOptsV2
-;;; layout planning, AdmSealKeyConfig planning, and per-thread owner-id claiming for `ext/db_mobile/android/adm_jni.c`.
+;;; layout planning, sealed-key copy planning with AdmSealKeyConfig layout, and per-thread owner-id claiming for
+;;; `ext/db_mobile/android/adm_jni.c`.
 ;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
 
 ;; Byte-op flag table indexed by kind 0..7 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
-;; sync-step); bits: 1=request bytes, 2=peer id, 4=int[3] meta out, 8=int[1] status precheck, 16=wipe, 32=step args.
-(const-table AdmJniBytesFlags (array u8 8) (1 1 0 1 25 9 6 39))
+;; sync-step); bits: 1=request bytes, 2=peer id, 4=int[3] meta out, 8=int[1] status precheck, 16=wipe request,
+;; 32=step args, 64=wipe the (decrypted plaintext) response buffer.
+(const-table AdmJniBytesFlags (array u8 8) (1 1 0 1 25 73 6 39))
 
 ;; Claim a per-thread owner id under the JNI mutex: a zero thread slot takes ++last until last saturates at u64 max.
 (def adm_jni_s_claim_owner ((tl (ptr u64 mut)) (last (ptr u64 mut))) -> i64
@@ -114,3 +116,17 @@
     (ptr-put-u64! k 18 (if (!= sy_ok 0) 32 0))
     (ptr-put-u64! k 19 min_gen)
     (return 0)))
+
+;; Plan sealed-key copies into AdmJniSealKeys `k` from Java lengths lens[0..2] (did, ar, sy; -1 = NULL array):
+;; checks u60 group_id/min_gen, then did/ar (32B required) and sy (32B, or absent/empty to skip) in order, and
+;; points cfg at the key buffers; returns the copy mask (1=did, 2=ar, 4=sy) or rc < 0 (-1 bad arg, -19 wrong key).
+(def adm_jni_s_seal_plan ((k (ptr u64 mut)) (k_len i64) (lens (ptr i64 mut)) (group_id i64) (min_gen i64)) -> i64
+  (if (or (ptr-null? k) (ptr-null? lens) (< k_len 160)) (return -1))
+  (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
+    (return -1))
+  (let ((did i64 (ptr-load-i64 lens 0)) (ar i64 (ptr-load-i64 lens 1)) (sy i64 (ptr-load-i64 lens 2)))
+    (if (or (< did -1) (< ar -1) (< sy -1)) (return -1))
+    (if (or (!= did 32) (!= ar 32)) (return -19))
+    (if (and (> sy 0) (!= sy 32)) (return -19))
+    (if (!= (call-leaf adm_jni_s_seal_cfg k k_len group_id min_gen (if (= sy 32) 1 0)) 0) (return -1))
+    (return (if (= sy 32) 7 3))))
