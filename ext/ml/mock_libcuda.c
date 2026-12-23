@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -602,6 +603,10 @@ CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N, CU
 
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream stream) {
     mock_log_call("cuMemsetD32Async");
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_TRACE")) {
+        char b[128]; snprintf(b, sizeof(b), "memset.d32 %llu %u %zu", (unsigned long long)dstDevice, ui, N);
+        mock_log_call(b);
+    }
     return mock_memset_async(dstDevice, ui, 4u, N, stream);
 }
 
@@ -909,6 +914,7 @@ CUresult cuLaunchKernel(CUfunction f,
                         void **kernelParams, void **extra) {
     (void)extra;
     mock_log_call("cuLaunchKernel");
+    if (f && mock_fault("ALIEN_ML_MOCK_CUDA_TRACE")) mock_log_call(f->name);
     if (!f || !mock_stream_valid(hStream)) {
         return CUDA_ERROR_INVALID_VALUE;
     }

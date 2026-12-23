@@ -1054,13 +1054,70 @@
     ;; 4. rt_cuda_plan_ops.h & rt_plan.h multi-table grid, Philox PRNG, and op-mask leaves
     ;; -----------------------------------------------------------------------
 
-    ;; Counts or populates multi-table EmbeddingBag fwd/bwd block table (blk len==0 counts only).
-    ;; Returns total block count >= 0 (<= INT32_MAX), or -1 on invalid args/dims/overflow/short slice.
-    (def w5a_cp_emb_blk ((desc (slice u8)) (k i64) (is_bwd i64) (blk (slice u8 mut))) -> i64
-      (if (or (< k 0) (or (> k 65535) (< (len blk) 0))) (return -1))
+    ;; Checks a nonempty descriptor span before the GPU does signed i64 indexing and byte addressing.
+    (def- w5a_cp_emb_span ((p u64) (rows i64) (cols i64) (esize i64)) -> i64
+      (if (or (= rows 0) (= cols 0)) (return 1))
+      (let ((n i64 (* rows cols)))
+        (if (or (!= (umulh rows cols) 0) (u> n (shr 9223372036854775807 (if (= esize 8) 3 (if (= esize 4) 2 1))))) (return 0))
+        (let ((end u64 (+ p (* n esize))))
+          (return (if (and (!= p 0) (= (bit-and p (- esize 1)) 0) (u> end p)) 1 0)))))
+
+    ;; Returns -1 for unsupported descriptor geometry, otherwise the number of 2-warp CTAs.
+    (def- w5a_cp_emb_atom_groups ((desc (slice u8)) (o i64) (v i64) (d i64) (l i64) (b i64)) -> i64
+      (let* ((fl i64 (field-get W5aEmbDesc flags desc o))
+             (pdt i64 (bit-and (shr fl 4) 3)) (wdt i64 (bit-and (shr fl 8) 3))
+             (idx64 i64 (bit-and fl 4)) (off64 i64 (bit-and fl 8)))
+        (if (or (u> fl 1023) (!= (bit-and fl 192) 0) (= pdt 3) (= wdt 3)) (return -1))
+        (if (= (call-leaf w5a_cp_emb_span (field-get W5aEmbDesc p_out desc o) v d 4) 0) (return -1))
+        (if (or (= v 0) (= d 0) (= l 0) (= b 0)) (return 0))
+        (if (or (u> b 4294967296) (and (= idx64 0) (u> v 2147483648))
+                (and (= off64 0) (u> l 2147483647))) (return -1))
+        (if (or (= (call-leaf w5a_cp_emb_span (field-get W5aEmbDesc p0 desc o) b d (if (= pdt 0) 4 2)) 0)
+                (= (call-leaf w5a_cp_emb_span (field-get W5aEmbDesc p_vals desc o) l 1 (if (= idx64 0) 4 8)) 0)
+                (= (call-leaf w5a_cp_emb_span (field-get W5aEmbDesc p_offs desc o) (+ b 1) 1 (if (= off64 0) 4 8)) 0)
+                (and (!= (bit-and fl 2) 0)
+                     (= (call-leaf w5a_cp_emb_span (field-get W5aEmbDesc p_w desc o) l 1 (if (= wdt 0) 4 2)) 0)))
+          (return -1))
+        (return (shr (+ b 1) 1))))
+
+    ;; Selects scatter only for non-deterministic backward with supported spans and enough parallelism.
+    ;; Requires every active table to meet or exceed the strict column-parallel warp count.
+    (def w5a_cp_emb_atom_mode ((desc (slice u8)) (k i64) (det i64)) -> i64
+      (if (or (!= det 0) (<= k 0) (> k 65535) (slice-null? desc) (< (len desc) (shl k 7))) (return 0))
+      (let ((ti i64 0) (blocks i64 0) (bags i64 0) (large_v i64 0) (large_l i64 0))
+        (while (< ti k)
+          (let* ((o i64 (shl ti 7)) (v i64 (field-get W5aEmbDesc v desc o))
+                 (d i64 (field-get W5aEmbDesc d desc o)) (l i64 (field-get W5aEmbDesc l desc o))
+                 (b i64 (field-get W5aEmbDesc b desc o)))
+            (if (or (< v 0) (< d 0) (< l 0) (< b 0)) (return 0))
+            (let ((cnt i64 (call-leaf w5a_cp_emb_atom_groups desc o v d l b)))
+              (if (or (< cnt 0) (> cnt (- 2147483647 blocks))) (return 0))
+              (if (> cnt 0)
+                (let ((sw i64 (+ (shr (- d 1) 5) 1)))
+                  (if (< b sw) (return 0))
+                  (set! bags (+ bags b))
+                  (if (> v 8192) (set! large_v 1))
+                  (if (> l 8192) (set! large_l 1))))
+              (set! blocks (+ blocks cnt))))
+          (set! ti (+ ti 1)))
+        (return (if (and (> blocks 0) (>= bags 2)
+                         (or (!= large_v 0) (!= large_l 0) (>= bags 32)))
+                  1 0))))
+
+    ;; Counts or packs the block/prefix table: 0 forward, 1 strict backward, 2 atomic backward O(K) prefix sum.
+    ;; Mode 2 writes K+1 u64 entries pfx[0..K] when blk len > 0; a zero-length blk counts only (<= INT32_MAX).
+    (def w5a_cp_emb_blk ((desc (slice u8)) (k i64) (mode i64) (blk (slice u8 mut))) -> i64
+      (if (or (u> k 65535) (u> mode 2) (< (len desc) 0) (< (len blk) 0)
+              (and (> (len desc) 0) (slice-null? desc))
+              (and (> (len blk) 0) (slice-null? blk)))
+        (return -1))
       (if (= k 0) (return 0))
-      (if (< (len desc) (shl k 7)) (return -1))
+      (if (or (slice-null? desc) (< (len desc) (shl k 7))) (return -1))
       (let ((tot i64 0) (ti i64 0) (blen i64 (len blk)))
+        (if (and (= mode 2) (> blen 0))
+          (if (< blen (shl (+ k 1) 3))
+            (return -1)
+            (field-put! W5aU64 v blk 0 0)))
         (while (< ti k)
           (let* ((o i64 (shl ti 7))
                  (v i64 (field-get W5aEmbDesc v desc o))
@@ -1068,15 +1125,20 @@
                  (l i64 (field-get W5aEmbDesc l desc o))
                  (b i64 (field-get W5aEmbDesc b desc o)))
             (if (or (< v 0) (or (< d 0) (or (< l 0) (< b 0)))) (return -1))
-            (if (and (!= d 0) (!= (if (!= is_bwd 0) v b) 0))
-              (let ((ct i64 (shr (+ d 63) 6)))
-                (if (and (= is_bwd 0) (or (u> ct 65535) (u> b 4294967295))) (return -1))
-                (let ((cnt i64 (if (!= is_bwd 0) ct (* b ct))))
+            (if (= mode 2)
+              (let ((cnt i64 (call-leaf w5a_cp_emb_atom_groups desc o v d l b)))
+                (if (or (< cnt 0) (> cnt (- 2147483647 tot))) (return -1))
+                (set! tot (+ tot cnt))
+                (if (> blen 0) (field-put! W5aU64 v blk (shl (+ ti 1) 3) tot)))
+              (if (and (!= d 0) (!= (if (= mode 1) v b) 0))
+                (let ((ct i64 (+ (shr (- d 1) 6) 1)))
+                  (if (and (= mode 0) (or (u> ct 65535) (u> b 4294967295))) (return -1))
+                  (let ((cnt i64 (if (= mode 1) ct (* b ct))))
                   (if (or (u> cnt 2147483647) (u> tot (- 2147483647 cnt))) (return -1))
                   (if (> blen 0)
                     (let ((ntot i64 (+ tot cnt)))
                       (if (< blen (shl ntot 3)) (return -1))
-                      (if (!= is_bwd 0)
+                      (if (= mode 1)
                         (let ((i i64 0))
                           (while (< i ct)
                             (field-put! W5aU64 v blk (shl (+ tot i) 3) (bit-or (shl ti 32) i))
@@ -1090,7 +1152,7 @@
                                 (set! p (+ p 1))
                                 (set! ci (+ ci 1))))
                             (set! bi (+ bi 1)))))))
-                  (set! tot (+ tot cnt))))))
+                  (set! tot (+ tot cnt)))))))
           (set! ti (+ ti 1)))
         (return tot)))
 

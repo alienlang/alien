@@ -12,7 +12,7 @@
   (import ml.simt_sim :as sim)
   (import ml.ptx_parse :as pp)
   (import ml.ptx_emit :as pe)
-  (export ptx-parse ptx-launch ptx-launch-for-kernel)
+  (export ptx-parse ptx-launch ptx-launch-for-kernel ptx-arg-ptr)
 
   ;; --- Public parse delegation ---
 
@@ -212,7 +212,16 @@
     (if (null seen) -1
       (let ((entry (car seen))) (if (eq (car entry) data) (cdr entry) (find-auto-bid (cdr seen) data)))))
 
-  ;; Binds PTX kernel params against positional sim-arg-slice / sim-arg-scalar args.
+  ;; Binds a SimBuf to one C-ABI pointer parameter rather than a GIR pointer/length pair.
+  (def ptx-arg-ptr ((buf sim/SimBuf)) -> (list any)
+    (list 'ptx-ptr (sim/simbuf-elem-ty buf) buf))
+
+  ;; Binds a buffer pointer and, for slices only, the element count.
+  (def- bind-buffer-param ((pmap any) (name str) (p-len any) (bid i64) (n i64)) -> any
+    (let ((m (put pmap name (num/u64-make 0 bid))))
+      (if p-len (put m (pp/ptxparam-name p-len) (num/u64-from-fixnum n)) m)))
+
+  ;; Binds PTX kernel params against positional slice, pointer, or scalar args.
   ;; Uses sparse buffer IDs (stride 0x100000) to prevent cross-buffer pointer carry/borrow,
   ;; and aliases slice arguments sharing the same non-negative SimBuf id or auto-id backing data.
   (def- bind-params ((params (list any)) (args (list any)) (next-id i64)
@@ -221,7 +230,8 @@
     (if (null params)
       (if (null args) (cons 'ok (list pmap gmem slice-names err-id)) (cons 'err "PTX launch: too many arguments"))
       (let* ((p (car params))
-             (pname (pp/ptxparam-name p)) (pty (pp/ptxparam-ty p)))
+             (pname (pp/ptxparam-name p))
+             (pty (pp/ptxparam-ty p)))
         (cond
           ((and (equal pname "p__err_flag") (not (wide-param-p p)))
            (cons 'err "PTX launch: p__err_flag must be a 64-bit integer param"))
@@ -240,34 +250,41 @@
                      (not (and (sim/simbuf-p (nth 2 arg)) (wide-param-p p) (wide-param-p (cadr params)))))
                 (cons 'err (cat "PTX launch: slice argument for " pname
                                 " needs a SimBuf and 64-bit integer ptr/len params")))
-               ((eq tag 'sim-slice)
-                (if (null (cdr params)) (cons 'err "PTX launch: missing slice length param")
-                  (let* ((p-len (cadr params))
-                         (buf (nth 2 arg)) (orig-id (sim/simbuf-id buf)) (bdata (sim/simbuf-data buf))
-                         (ety (sim/simbuf-elem-ty buf)) (n (pvec-len bdata))
-                         (base-name (strip-ptr-param-name pname))
-                         (existing-bid
-                           (if (fx>= orig-id 0) (if (has alias-map orig-id) (get alias-map orig-id) -1)
-                             (find-auto-bid seen bdata))))
-                    (if (not (fx= existing-bid -1))
-                      (let ((gb (get gmem existing-bid)))
-                        (if (or (not (eq (gmembuf-elem-ty gb) ety)) (not (fx= (gmembuf-n-elems gb) n)))
-                          (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch")
-                          (let ((pmap1 (put (put pmap pname (num/u64-make 0 existing-bid))
-                                            (pp/ptxparam-name p-len) (num/u64-from-fixnum n))))
-                            (bind-params (cddr params) (cdr args) next-id pmap1 gmem alias-map seen
-                                         (cons (cons base-name existing-bid) slice-names)
-                                         err-id))))
-                      (let* ((bid (fx* next-id 1048576))
-                             (gbuf (make-gmembuf bid orig-id ety n (simbuf-to-bytes buf)))
-                             (pmap1 (put (put pmap pname (num/u64-make 0 bid))
-                                         (pp/ptxparam-name p-len) (num/u64-from-fixnum n)))
-                             (gmem1 (put gmem bid gbuf))
-                             (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map))
-                             (seen1 (if (fx< orig-id 0) (cons (cons bdata bid) seen) seen)))
-                        (bind-params (cddr params) (cdr args) (fx+ next-id 1) pmap1 gmem1 alias1 seen1
-                                     (cons (cons base-name bid) slice-names)
-                                     err-id))))))
+               ((and (eq tag 'sim-slice) (null (cdr params)))
+                (cons 'err "PTX launch: missing slice length param"))
+               ((and (eq tag 'ptx-ptr) (not (and (sim/simbuf-p (nth 2 arg)) (wide-param-p p))))
+                (cons 'err (cat "PTX launch: pointer argument for " pname
+                                " needs a SimBuf and 64-bit integer ptr param")))
+               ((or (eq tag 'sim-slice) (eq tag 'ptx-ptr))
+                (let* ((slice-p (eq tag 'sim-slice))
+                       (p-len (if slice-p (cadr params) nil))
+                       (rest (if slice-p (cddr params) (cdr params)))
+                       (buf (nth 2 arg))
+                       (orig-id (sim/simbuf-id buf))
+                       (bdata (sim/simbuf-data buf))
+                       (ety (sim/simbuf-elem-ty buf))
+                       (n (pvec-len bdata))
+                       (base-name (strip-ptr-param-name pname))
+                       (existing-bid
+                         (if (fx>= orig-id 0) (if (has alias-map orig-id) (get alias-map orig-id) -1)
+                           (find-auto-bid seen bdata))))
+                  (if (not (fx= existing-bid -1))
+                    (let ((gb (get gmem existing-bid)))
+                      (if (or (not (eq (gmembuf-elem-ty gb) ety)) (not (fx= (gmembuf-n-elems gb) n)))
+                        (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch")
+                        (let ((pmap1 (bind-buffer-param pmap pname p-len existing-bid n)))
+                          (bind-params rest (cdr args) next-id pmap1 gmem alias-map seen
+                                       (cons (cons base-name existing-bid) slice-names)
+                                       err-id))))
+                    (let* ((bid (fx* next-id 1048576))
+                           (gbuf (make-gmembuf bid orig-id ety n (simbuf-to-bytes buf)))
+                           (pmap1 (bind-buffer-param pmap pname p-len bid n))
+                           (gmem1 (put gmem bid gbuf))
+                           (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map))
+                           (seen1 (if (fx< orig-id 0) (cons (cons bdata bid) seen) seen)))
+                      (bind-params rest (cdr args) (fx+ next-id 1) pmap1 gmem1 alias1 seen1
+                                   (cons (cons base-name bid) slice-names)
+                                   err-id)))))
                ((eq tag 'sim-scalar)
                 (let ((val (norm-scalar-param pty (cadr arg) (nth 2 arg))))
                   (if (eq val 'bad)
@@ -678,12 +695,15 @@
                      (self self (cdr xs) (cons `((equal ,op ,(cat name "." (str ty))) (cons 'ok ,val)) acc)))))))
       (go go rows nil)))
 
+  ;; Computes a reciprocal before the instruction's destination rounding.
+  (def- reciprocal ((x f64)) -> f64 (f64/ 1.0 x))
+
   ;; Executes floating-point and math instructions.
   (def- exec-float-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
     (let* ((a (cadr args)))
       (float-ops op ctx tid regs args a f32 (exec-f64-op op ctx tid regs args)
         (("add.rn" f64+ 2) ("sub.rn" f64- 2) ("mul.rn" f64* 2) ("div.rn" f64/ 2)
-         ("sqrt.rn" f64sqrt 1) ("fma.rn" bc/f32-fma 3)
+         ("sqrt.rn" f64sqrt 1) ("rcp.rn" reciprocal 1) ("fma.rn" bc/f32-fma 3)
          ("ex2.approx" mp/exp2 1) ("lg2.approx" mp/log2 1) ("rsqrt.approx" mp/rsqrt 1)
          ("max.NaN" num/f64-max-nan 2) ("min.NaN" num/f64-min-nan 2) ("abs" num/f64-abs 1) ("neg" num/f64-neg 1)))))
 
@@ -722,6 +742,7 @@
         ((equal op "add.u32") (cons 'ok (num/u32-add (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))))
         ((equal op "sub.u32") (cons 'ok (num/u32-sub (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))))
         ((equal op "mul.lo.u32") (cons 'ok (num/u32-mul (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))))
+        ((equal op "mul.wide.u32") (cons 'ok (num/u32-mul-wide (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))))
         ((equal op "mad.lo.u32")
          (cons 'ok (num/u32-add (num/u32-mul (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))
                                 (eval-op ctx tid regs (nth 3 args) 'u32))))
@@ -729,7 +750,10 @@
         ((equal op "rem.u32") (cons 'ok (num/u32-mod (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs b 'u32))))
         ((equal op "min.u32") (let ((x (eval-op ctx tid regs a 'u32)) (y (eval-op ctx tid regs b 'u32))) (cons 'ok (if (num/u32-lt x y) x y))))
         ((equal op "max.u32") (let ((x (eval-op ctx tid regs a 'u32)) (y (eval-op ctx tid regs b 'u32))) (cons 'ok (if (num/u32-lt y x) x y))))
-        ((equal op "shr.u32") (let ((v (eval-op ctx tid regs a 'u32)) (sh (eval-op ctx tid regs b 'u32))) (cons 'ok (if (fx>= sh 32) 0 (num/u32-shr v sh)))))
+        ((or (equal op "shr.u32") (equal op "shr.b32"))
+         (let ((v (if (equal op "shr.b32") (op-to-b32 ctx tid regs a) (eval-op ctx tid regs a 'u32)))
+               (sh (eval-op ctx tid regs b 'u32)))
+           (cons 'ok (if (fx>= sh 32) 0 (num/u32-shr v sh)))))
         ((equal op "shl.b32") (let ((v (op-to-b32 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32))) (cons 'ok (if (fx>= sh 32) 0 (num/u32-shl v sh)))))
         ((equal op "and.b32") (cons 'ok (num/u32-and (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
         ((equal op "or.b32") (cons 'ok (num/u32-or (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
@@ -763,8 +787,10 @@
         ((equal op "abs.s64") (let ((x (eval-op ctx tid regs a 's64))) (cons 'ok (if (fx>= (num/u64-hi x) 2147483648) (num/u64-neg x) x))))
         ((equal op "shl.b64") (let ((v (op-to-b64 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32)))
                                 (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shl v sh)))))
-        ((equal op "shr.u64") (let ((v (eval-op ctx tid regs a 'u64)) (sh (eval-op ctx tid regs b 'u32)))
-                                (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shr v sh)))))
+        ((or (equal op "shr.u64") (equal op "shr.b64"))
+         (let ((v (if (equal op "shr.b64") (op-to-b64 ctx tid regs a) (eval-op ctx tid regs a 'u64)))
+               (sh (eval-op ctx tid regs b 'u32)))
+           (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shr v sh)))))
         ((equal op "shr.s64") (let ((v (eval-op ctx tid regs a 's64)) (sh (eval-op ctx tid regs b 'u32)))
                                 (cons 'ok (if (fx>= sh 64)
                                             (if (fx>= (num/u64-hi v) 2147483648) (num/u64-make 4294967295 4294967295) (num/u64-make 0 0))
@@ -803,19 +829,27 @@
                       (let* ((regs1 (pvec-set regs (cadr dst) old-val)))
                         (cons 'ok (list regs1 (cdr st-res))))))))))))))
 
-  ;; Executes a destination-free global reduction instruction (red.global.or.b32).
+  ;; Global f32 reductions flush subnormal inputs and results to sign-preserving zero.
+  (def- f32-flush-subnormal ((v f64)) -> f64
+    (let ((bits (bc/f32-to-bits v)))
+      (if (fx< (fxand bits 2147483647) 8388608)
+        (bits-to-f32-raw (fxand bits 2147483648)) v)))
+
+  ;; Executes a destination-free global reduction instruction.
   (def- exec-red-global ((op str) (ctx any) (tid i64) (regs any) (args (list any)) (gmem any)) -> (pair sym any)
-    (cond
-      ((not (equal op "red.global.or.b32")) (cons 'err (cat "PTX unsupported reduction op: " op)))
-      ((or (not (fx= (length args) 2)) (not (mem-op-p (car args))))
-       (cons 'err (cat "PTX malformed red.global.or.b32 operands")))
-      (t
-       (let* ((addr (gmem-addr-from-op regs (car args)))
-              (ld-res (gmem-load gmem addr 'u32)))
-         (if (eq (car ld-res) 'err) ld-res
-           (let* ((rhs (eval-op ctx tid regs (cadr args) 'u32))
-                  (nv (num/u32-or (cdr ld-res) rhs)))
-             (gmem-store gmem addr 'u32 nv)))))))
+    (let ((ty (cond ((equal op "red.global.add.f32") 'f32) ((equal op "red.global.or.b32") 'u32) (t nil))))
+      (cond
+        ((null ty) (cons 'err (cat "PTX unsupported reduction op: " op)))
+        ((or (not (fx= (length args) 2)) (not (mem-op-p (car args))))
+         (cons 'err (cat "PTX malformed reduction operands: " op)))
+        (t
+         (let* ((addr (gmem-addr-from-op regs (car args))) (ld-res (gmem-load gmem addr ty)))
+           (if (eq (car ld-res) 'err) ld-res
+             (let* ((lhs (cdr ld-res)) (rhs (eval-op ctx tid regs (cadr args) ty))
+                    (nv (if (eq ty 'f32)
+                          (f32-flush-subnormal (num/f32-round (f64+ (f32-flush-subnormal lhs) (f32-flush-subnormal rhs))))
+                          (num/u32-or lhs rhs))))
+               (gmem-store gmem addr ty nv))))))))
 
   ;; Advance a lane with one updated destination register and unchanged memory.
   (defmacro advance-reg (bindings pc regs dst val smem gmem)
@@ -873,8 +907,8 @@
              (advance-reg ((dst (car args)) (val (eval-op ctx tid regs (cadr args) ty)))
                pc regs dst val smem gmem))))
         ((str-starts-with op "ld.global.")
-         (let* ((dst (car args))
-                (ty (parse-ty-suffix (sub op 10 (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
+         (let* ((dst (car args)) (ty-at (if (str-starts-with op "ld.global.nc.") 13 10))
+                (ty (parse-ty-suffix (sub op ty-at (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
                 (res (gmem-load gmem addr ty)))
            (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
         ((str-starts-with op "st.global.")
@@ -1296,7 +1330,7 @@
               (or (dst-srcs-ok-p args 1)
                   (and (reg32-vec2-p (car args)) (src-op-p (cadr args)))
                   (and (tag-op-p (car args) 'reg) (reg32-vec2-p (cadr args))))))
-        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "ex2." "lg2." "rsqrt."))
+        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "rcp." "ex2." "lg2." "rsqrt."))
          (and (fx= n 2) (dst-srcs-ok-p args 1)))
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((or (str-starts-with op "selp.") (str-starts-with op "fma.") (str-starts-with op "mad."))
@@ -1360,7 +1394,9 @@
            (t (rep-list n kb))))
         ((or (equal base "and") (equal base "or") (equal base "xor") (equal base "not"))
          (if (equal ty "pred") (rep-list n k) (cons k (rep-list (fx- n 1) kb))))
-        ((equal base "shl") (list k kb nk)) ((equal base "shr") (list k k nk))
+        ((equal base "shl") (list k kb nk))
+        ((equal base "shr") (list k (if (or (equal ty "b32") (equal ty "b64")) kb k) nk))
+        ((equal op "mul.wide.u32") (list (list 'w) nk nk))
         ((or (equal base "mov") (equal base "selp"))
          (if (equal base "mov") (rep-list n kb) (list kb kb kb (list 'p))))
         ((equal base "cvta") (list (list 'w) (list 'w)))

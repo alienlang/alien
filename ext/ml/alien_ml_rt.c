@@ -3484,7 +3484,8 @@ static bool rt_plan_multi_stage_desc(RtState *st, const RtPlanOp *op, struct RtP
         *base_out = op->dscratch->ptr; *blk_out = bo; *part_out = po; *ch_out = ch; *nb_out = nb; return true;
     }
     bool same = am->eager_uploaded && am->eager_dscratch.ptr && am->eager_host_desc &&
-                am->eager_host_desc_bytes == db && memcmp(am->eager_host_desc, desc, db) == 0;
+                am->eager_host_desc_bytes == db && am->eager_chunk == ch && am->eager_n_blocks == nb &&
+                memcmp(am->eager_host_desc, desc, db) == 0;
     if (!same) {
         bool fresh = false;
         am->eager_uploaded = false; am->eager_host_desc_bytes = 0;
@@ -3649,7 +3650,7 @@ static bool rt_plan_exec_emb_multi(RtState *st, const RtPlanOp *op, const uint64
     RtPlanEmbMultiDesc *hd = (RtPlanEmbMultiDesc *)calloc((size_t)am->k, sizeof(*hd));
     RtAdamwSpan *spans = (RtAdamwSpan *)malloc((size_t)am->k * 5u * sizeof(RtAdamwSpan));
     if (!hd || !spans) { free(hd); free(spans); return rt_op_errf(ec, eb, esz, "ERR_OOM", "EMB_BAG_MULTI OOM"); }
-    size_t ns = 0; bool bwd_large = false, bwd_all_f32 = true;
+    size_t ns = 0;
     for (int t = 0; t < am->k; ++t) {
         RtSlot *s0 = rt_plan_resolve_slot(st, &am->refs[t * 5 + 0], reg_h, in_slots), *sv = rt_plan_resolve_slot(st, &am->refs[t * 5 + 1], reg_h, in_slots);
         RtSlot *so = rt_plan_resolve_slot(st, &am->refs[t * 5 + 2], reg_h, in_slots), *su = rt_plan_resolve_slot(st, &am->refs[t * 5 + 4], reg_h, in_slots);
@@ -3666,7 +3667,6 @@ static bool rt_plan_exec_emb_multi(RtState *st, const RtPlanOp *op, const uint64
             (sw && !rt_plan_multi_push_span(st, sw, false, spans, &ns))) {
             free(hd); free(spans); return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "invalid EMB_BAG_MULTI table %d", t);
         }
-        bwd_all_f32 = bwd_all_f32 && (c0 | cu | cw) == 0; bwd_large = bwd_large || (is_bwd && (V > 8192 || L > 8192));
         hd[t].p0 = st->is_cuda ? (uint64_t)s0->dev_ptr : (uint64_t)(uintptr_t)s0->host_ptr;
         hd[t].p_vals = st->is_cuda ? (uint64_t)sv->dev_ptr : (uint64_t)(uintptr_t)sv->host_ptr;
         hd[t].p_offs = st->is_cuda ? (uint64_t)so->dev_ptr : (uint64_t)(uintptr_t)so->host_ptr;
@@ -3681,43 +3681,38 @@ static bool rt_plan_exec_emb_multi(RtState *st, const RtPlanOp *op, const uint64
     int oslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, eb, esz);
     if (oslot < 0) { free(hd); strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
     if (!st->is_cuda) { *(uint32_t *)st->slots[oslot].host_ptr = 0u; (is_bwd ? rt_cpu_emb_bag_bwd_multi_f32 : rt_cpu_emb_bag_multi_f32)(hd, am->k); free(hd); if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true; return true; }
-    if (bwd_large && bwd_all_f32 && !st->deterministic) {
-        for (int t = 0; t < am->k; ++t) if (hd[t].V > 0 && hd[t].D > 0 && hd[t].B > 0 && hd[t].L > 0 && (hd[t].B > INT32_MAX || hd[t].D > RT_CUDA_PLAN_EMB_MAX_D)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "large bwd dim overflow"); }
-        if (!rt_cuda_ensure_plan_ops_mod(st, ec, eb, esz)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
-        if (st->cu.cuMemsetD32Async(st->slots[oslot].dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return rt_op_errf(ec, eb, esz, "ERR_CUDA", "status zero failed"); }
-        if (st->plan_warmup_dry) { free(hd); return true; }
-        for (int t = 0; t < am->k; ++t) {
-            int64_t V = hd[t].V, D = hd[t].D, L = hd[t].L, B = hd[t].B;
-            if (V <= 0 || D <= 0) continue;
-            if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true;
-            if (!rt_cuda_plan_fill_f32(st, (CUdeviceptr)hd[t].p_out, V * D, 0.0f, ec, eb, esz)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
-            if (B <= 0 || L <= 0) continue;
-            int32_t Bi = (int32_t)B, mi = (hd[t].flags & RT_PLAN_EMB_F_MEAN) ? 1 : 0, hw = (hd[t].flags & RT_PLAN_EMB_F_HAS_W) ? 1 : 0, ii64 = (hd[t].flags & RT_PLAN_EMB_F_IDX_I64) ? 1 : 0, oi64 = (hd[t].flags & RT_PLAN_EMB_F_OFF_I64) ? 1 : 0;
-            CUdeviceptr p_go = (CUdeviceptr)hd[t].p0, p_val = (CUdeviceptr)hd[t].p_vals, p_off = (CUdeviceptr)hd[t].p_offs, p_w = (CUdeviceptr)hd[t].p_w, p_dt = (CUdeviceptr)hd[t].p_out;
-            void *params[13] = { &p_go, &p_val, &p_off, &p_w, &p_dt, &V, &D, &L, &Bi, &mi, &hw, &ii64, &oi64 };
-            unsigned int bx = rt_cuda_plan_emb_bx(D), gy = (unsigned int)((D + bx - 1) / bx);
-            if (st->cu.cuLaunchKernel(st->cu.fn_plan_emb_bag_bwd, (unsigned int)B, gy, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL) != CUDA_SUCCESS) {
-                free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; if (st->cu.is_capturing) rt_cgraph_mark_failed(st); return rt_op_errf(ec, eb, esz, "ERR_CUDA", "bwd fallback launch failed");
-            }
-            st->cuda_launches++;
-        }
-        free(hd); if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true; return true;
+    if (!rt_cuda_plan_ops_ready(st, ec, eb, esz)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
+    size_t db = (size_t)am->k * sizeof(*hd); const uint8_t *desc = (const uint8_t *)hd;
+    bool atom = is_bwd && w5a_cp_emb_atom_mode(desc, db, am->k, st->deterministic), dry = false;
+    CUdeviceptr base = 0; uint64_t u_blk = 0, u_part = 0, u_chunk = 0; uint32_t u_nb = 0;
+    for (;;) {
+        int64_t nb = w5a_cp_emb_blk(desc, db, am->k, atom ? 2 : is_bwd, NULL, 0);
+        size_t bsz = nb >= 0 ? (atom ? (size_t)am->k + 1u : (size_t)nb) * 8u : 0u, tot = db + bsz;
+        uint64_t *buf = nb >= 0 ? (uint64_t *)malloc(tot) : NULL;
+        bool packed = buf != NULL && (memcpy(buf, hd, db), w5a_cp_emb_blk(desc, db, am->k, atom ? 2 : is_bwd, (uint8_t *)buf + db, (int64_t)bsz) == nb);
+        if (packed && rt_plan_multi_stage_desc(st, op, am, &buf, tot, tot, db, 0, (uint64_t)(atom ? 2 : is_bwd), (uint32_t)nb, &base, &u_blk, &u_part, &u_chunk, &u_nb, &dry, ec, eb, esz)) break;
+        free(buf);
+        if (atom && !st->cu.is_capturing && (nb < 0 || !buf || packed)) { atom = false; if (ec) ec[0] = '\0'; if (eb && esz) eb[0] = '\0'; continue; }
+        free(hd); rt_free_slot_idx(st, oslot); *out_h = 0;
+        if (packed && ec && ec[0]) return false;
+        return rt_op_errf(ec, eb, esz, nb < 0 ? "ERR_INVALID_ARG" : !buf ? "ERR_OOM" : "ERR_INTERNAL", nb < 0 ? "grid overflow" : !buf ? "desc OOM" : "embedding block packing failed");
     }
-    if (!rt_cuda_plan_multi_get_fns(st, is_bwd ? NULL : &st->cu.fn_plan_emb_bag_multi, is_bwd ? &st->cu.fn_plan_emb_bag_bwd_multi : NULL, NULL, ec, eb, esz)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
-    uint32_t nblk = 0, gy = 1u;
-    if (!rt_plan_emb_multi_build_blk(hd, am->k, is_bwd, NULL, &nblk, &gy)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "grid overflow"); }
-    size_t db = (size_t)am->k * sizeof(RtPlanEmbMultiDesc), bb = (size_t)nblk * sizeof(uint64_t), tot = (db + bb) ? (db + bb) : 16u;
-    uint64_t *buf = (uint64_t *)calloc(1, tot);
-    if (!buf) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return rt_op_errf(ec, eb, esz, "ERR_OOM", "desc OOM"); }
-    memcpy(buf, hd, db); if (nblk > 0) (void)rt_plan_emb_multi_build_blk(hd, am->k, is_bwd, (uint64_t *)((uint8_t *)buf + db), &nblk, &gy);
+    if (st->cu.cuMemsetD32Async(st->slots[oslot].dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
+        free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return rt_op_errf(ec, eb, esz, "ERR_CUDA", "multi-op status zero failed");
+    }
+    if (dry) { free(hd); return true; }
+    bool ok = true;
+    if (atom) {
+        if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true;
+        for (int t = 0; ok && t < am->k; ++t)
+            ok = rt_cuda_plan_fill_f32(st, hd[t].p_out, hd[t].V * hd[t].D, 0.0f, ec, eb, esz);
+    }
     free(hd);
-    CUdeviceptr base = 0; uint64_t u_blk = 0, u_part = 0, u_gy = 0; uint32_t u_nb = 0; bool dry = false;
-    if (!rt_plan_multi_prep_cuda(st, op, am, oslot, out_h, &buf, tot, tot, (uint64_t)db, 0, (uint64_t)gy, nblk, &base, &u_blk, &u_part, &u_gy, &u_nb, &dry, ec, eb, esz)) return false;
-    if (dry) return true;
-    if (!rt_cuda_launch_emb_bag_multi_dev(st, is_bwd ? st->cu.fn_plan_emb_bag_bwd_multi : st->cu.fn_plan_emb_bag_multi, base, base + (CUdeviceptr)u_blk, u_nb, (uint32_t)u_gy, is_bwd, ec, eb, esz)) {
+    CUfunction fn = atom ? st->cu.fn_plan_emb_bag_bwd_atom : is_bwd ? st->cu.fn_plan_emb_bag_bwd_multi : st->cu.fn_plan_emb_bag_multi;
+    if (!ok || !rt_cuda_launch_emb_bag_multi_dev(st, fn, base, base + u_blk, u_nb, atom ? (uint32_t)am->k : u_nb, ec, eb, esz)) {
         rt_free_slot_idx(st, oslot); *out_h = 0; if (st->cu.is_capturing) rt_cgraph_mark_failed(st); return false;
     }
-    if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) { *mutated_ext = true; }
+    if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true;
     return true;
 }
 
@@ -3811,7 +3806,7 @@ static bool rt_plan_exec_rwad_multi(RtState *st, const RtPlanOp *op, const uint6
         free(hd); if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
         return true;
     }
-    if (!rt_cuda_plan_multi_get_fns(st, NULL, NULL, &st->cu.fn_plan_rwad_multi, ec, eb, esz)) {
+    if (!rt_cuda_plan_ops_ready(st, ec, eb, esz)) {
         free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false;
     }
     uint32_t nblk = 0;
