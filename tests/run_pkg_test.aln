@@ -3427,13 +3427,13 @@
     (sec "lsp" '((ra run-modes "lsp_e2e" "tests/stdlib/text/lsp_e2e_test.aln" nil "ALL_TESTS_PASSED" (o1 o2))))
     ;; Section mcp: live end-to-end sessions of tools/scripts/alien-mcp.aln over piped stdio, from -O1 and -O2 drivers.
     (sec "mcp" '((ra run-modes "mcp_e2e" "tests/stdlib/text/mcp_e2e_test.aln" nil "ALL_TESTS_PASSED" (o1 o2))))
-    ;; Section prop: prop strict pure suite in every mode and on AArch64, compile checks of prop (zero caps,
-    ;; strict types) and its JSON and xa-try adapters, and the live tools/scripts/alien-prop.aln smoke test.
-    (sec "prop" '((rat run-pdf-compiles ("prop"))
-      (r run-marker-check "prop_json compiles with --caps none"
-        (alien "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/prop_json.aln" "--bin" (tmp "prop_json")) nil nil)
-      (r run-marker-check "prop_try compiles with --caps try --strict-types"
-        (alien "--caps" "try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/prop_try.aln" "--bin" (tmp "prop_try")) nil nil)
+    ;; Section prop: devtools.prop strict pure suite in every mode and on AArch64, compile checks of devtools.prop
+    ;; (zero caps, strict types) and its JSON and xa-try adapters, and the live tools/scripts/alien-prop.aln smoke test.
+    (sec "prop" '((rat run-pdf-compiles ("devtools.prop"))
+      (r run-marker-check "devtools.prop_json compiles with --caps none"
+        (alien "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/devtools/prop_json.aln" "--bin" (tmp "prop_json")) nil nil)
+      (r run-marker-check "devtools.prop_try compiles with --caps try --strict-types"
+        (alien "--caps" "try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/devtools/prop_try.aln" "--bin" (tmp "prop_try")) nil nil)
       (ra run-modes "prop --strict-types --caps none" "tests/core/prop_test.aln" strict "\"PROP_TESTS_PASSED " all)
       (rat run-a64-file nil "[SKIP] prop --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "prop_a64" "prop build aarch64-linux -O2"
         ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/core/prop_test.aln"

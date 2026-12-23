@@ -1,11 +1,11 @@
-;;; lib/dev_studio_touch.aln -- Pure-Alien Touch UI interactive hot-reload runtime.
+;;; lib/devtools/dev_studio_touch.aln -- Pure-Alien Touch UI interactive hot-reload runtime.
 ;;; Combines touch.inc_compile (incremental AMBC + AMDP + single-def MIR lowering),
 ;;; touch.fe MIR-Mob evaluation (pvec-backed, tail-call safe, canonical Event ABI),
 ;;; touch.layout integer flexbox/scroll/virtual-list layout, touch.anim 120Hz springs,
 ;;; recursive schema-provenant DevStateDiff migration, clipped hit-testing, and RGBA capture.
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_touch
+(module devtools.dev_studio_touch
   (import result :as res)
   (import touch.proto_ids :as p)
   (import touch.ui :as ui)
@@ -14,9 +14,9 @@
   (import touch.fe :as fe)
   (import touch.inc_compile :as ic)
   (import touch.devtools :as dt)
-  (import dev_studio_lint :as lint)
-  (import dev_studio_render :as ru)
-  (import dev_studio_touch_mig :as tmig)
+  (import devtools.dev_studio_lint :as lint)
+  (import devtools.dev_studio_render :as ru)
+  (import devtools.dev_studio_touch_mig :as tmig)
   (export TVal TVNil TVBool TVInt TVStr TVPair TVVec TVStruct TVVNode TVEffect
           TouchRt touchrt-p touchrt-vw touchrt-vh touchrt-clock-ms touchrt-seq
           touchrt-reload-mode touchrt-recompiled-fns touchrt-ambc-bytes touchrt-amdp-bytes

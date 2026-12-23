@@ -1,15 +1,15 @@
-;;; lib/prop_try.aln -- xa-try adapter for prop: raised errors become shrinkable failures
+;;; lib/devtools/prop_try.aln -- xa-try adapter for devtools.prop: raised errors become shrinkable failures
 ;;; Usage:
-;;;   (import prop_try :as pt)
+;;;   (import devtools.prop_try :as pt)
 ;;;   (pt/prop-check-try case (p/prop-config 42 200))
 ;;;   Compile with: build/alien --lib-dir lib --caps try --file app.aln ...
 ;;;
-;;; Thin `!try` shell over the pure prop driver: every evaluation runs inside xa-try, so a property that raises
+;;; Thin `!try` shell over the pure devtools.prop driver: every evaluation runs inside xa-try, so a property that raises
 ;;; is reported with its message, shrunk and replayed like one that returns nil. The hook reaches the driver as a
 ;;; lambda literal, so its effect is tracked statically and needs no !dyn.
 
-(module prop_try
-  (import prop :as p)
+(module devtools.prop_try
+  (import devtools.prop :as p)
   (export prop-eval-try prop-check-try prop-check-suite-try prop-error-text)
 
   ;; Offset just past the last byte of m that is not a trailing CR or LF.
