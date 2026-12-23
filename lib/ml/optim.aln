@@ -20,6 +20,7 @@
           adamwcfg-eps adamwcfg-weight-decay adamw-default-cfg adamw-step-cfg
           cosine-warmup-lr
           global-grad-norm clip-grad-norm-with-total clip-grad-norm)
+  (import internal_util :as _iu)
 
   ;; Optimizer state for SGD with momentum buffers.
   (struct SgdState
@@ -53,13 +54,6 @@
   ;; Internal helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff xs is a proper nil-terminated list.
-  (def- proper-list-p ((xs any)) -> bool
-    (cond
-      ((null xs) t)
-      ((pairp xs) (proper-list-p (cdr xs)))
-      (t nil)))
-
   ;; Pushes ('v . val) frames for reversed map keys rks onto stk.
   (def- push-map-v-rev ((m any) (rks (list any)) (stk (list any))) -> (list any)
     (if (null rks) stk (push-map-v-rev m (cdr rks) (cons (cons 'v (get m (car rks))) stk))))
@@ -92,7 +86,7 @@
                (let ((n (len x)))
                  (opt-zeros-work (push-vec-v-rev x (fx- n 1) (cons (cons 'fv n) rest)) vals accum-p)))
               ((fx= k 5)
-               (if (proper-list-p x)
+               (if (_iu/proper-list-p x)
                  (let ((n (length x)))
                    (opt-zeros-work (push-list-v-rev (reverse x) (cons (cons 'fl n) rest)) vals accum-p))
                  (opt-zeros-work (cons (cons 'v (car x)) (cons (cons 'v (cdr x)) (cons (cons 'fp nil) rest))) vals accum-p)))
@@ -214,7 +208,7 @@
           ((mapp x) (collect-wide-work (push-map-vals x (clip-map-keys x) rest) has-f64 acc))
           ((vecp x) (collect-wide-work (push-vec-elems x (fx- (len x) 1) rest) has-f64 acc))
           ((pairp x)
-           (if (proper-list-p x)
+           (if (_iu/proper-list-p x)
              (collect-wide-work (rev-onto-any (reverse x) rest) has-f64 acc)
              (collect-wide-work (cons (car x) (cons (cdr x) rest)) has-f64 acc)))
           (t (collect-wide-work rest has-f64 acc))))))
@@ -456,7 +450,7 @@
                    (error "tree-map2: vector length mismatch")
                    (sgd-work (sgd-push-vec p g b (fx- np 1) read-mom (cons (cons 'fv np) rest)) pvals bvals cfg cache))))
               ((and (pairp p) (pairp g) (or (not read-mom) (pairp b)))
-               (let* ((pp (proper-list-p p)) (gp (proper-list-p g)) (bp (if read-mom (proper-list-p b) pp)))
+               (let* ((pp (_iu/proper-list-p p)) (gp (_iu/proper-list-p g)) (bp (if read-mom (_iu/proper-list-p b) pp)))
                  (cond
                    ((and pp gp bp)
                     (let ((np (length p)))
@@ -695,7 +689,7 @@
            (error "tree-map2: vector length mismatch")
            (adamw-push-vec p g m v (fx- n 1) (cons (cons 'fv n) rest)))))
       (t
-       (let ((pp (proper-list-p p)) (gp (proper-list-p g)) (mp (proper-list-p m)) (vp (proper-list-p v)))
+       (let ((pp (_iu/proper-list-p p)) (gp (_iu/proper-list-p g)) (mp (_iu/proper-list-p m)) (vp (_iu/proper-list-p v)))
          (cond
            ((and pp gp mp vp)
             (let ((n (length p)))
@@ -857,7 +851,7 @@
                               (cons (list 'vec 1 n cur nil) frames)
                               coef use-wgs wgs cache))))
          ((pairp cur)
-          (if (proper-list-p cur)
+          (if (_iu/proper-list-p cur)
             (clip-walk-step 'down (car cur) (cons (list 'list (cdr cur) nil) frames) coef use-wgs wgs cache)
             (clip-walk-step 'down (car cur) (cons (list 'pair-l (cdr cur)) frames) coef use-wgs wgs cache)))
          (t (clip-walk-step 'up cur frames coef use-wgs wgs cache))))

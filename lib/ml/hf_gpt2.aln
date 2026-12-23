@@ -23,6 +23,7 @@
           gpt2-forward gpt2-loss
           gpt2-prefill gpt2-decode-step gpt2-generate
           gpt2-kvcache-eval-pure gpt2-logits-argmax)
+  (import common_util :as _cu)
 
   ;; Configuration for a HuggingFace GPT-2 causal language model.
   (struct Gpt2Config
@@ -43,12 +44,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Internal validation and tensor helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Returns the element at index idx in a list of i64.
-  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
-    (if (fx= idx 0)
-      (car xs)
-      (nth-i64 (cdr xs) (fx- idx 1))))
 
   ;; Validates all Gpt2Config hyperparameters and raises an error on invalid values.
   (def- validate-gpt2-cfg ((cfg Gpt2Config)) -> bool
@@ -165,11 +160,11 @@
          (cond
            ((fx= r 2)
             (let ((sh (ten/tensor-shape next-token-id)))
-              (if (and (fx= (nth-i64 sh 0) batch-size) (fx= (nth-i64 sh 1) 1))
+              (if (and (fx= (_cu/nth-i64 sh 0) batch-size) (fx= (_cu/nth-i64 sh 1) 1))
                 next-token-id
                 (error "hf_gpt2: next-token-id tensor must have shape (B, 1)"))))
            ((fx= r 1)
-            (if (fx= (nth-i64 (ten/tensor-shape next-token-id) 0) batch-size)
+            (if (fx= (_cu/nth-i64 (ten/tensor-shape next-token-id) 0) batch-size)
               (ten/t-unsqueeze next-token-id 1)
               (error "hf_gpt2: 1D next-token-id tensor length must match batch-size")))
            (t (error "hf_gpt2: next-token-id tensor must have rank 1 or 2")))))
@@ -183,7 +178,7 @@
        (let ((r (ten/tensor-rank prompt-ids)))
          (cond
            ((fx= r 1) (ten/tensor-to-list prompt-ids))
-           ((and (fx= r 2) (fx= (nth-i64 (ten/tensor-shape prompt-ids) 0) 1))
+           ((and (fx= r 2) (fx= (_cu/nth-i64 (ten/tensor-shape prompt-ids) 0) 1))
             (ten/tensor-to-list prompt-ids))
            (t (error "gpt2-generate: prompt tensor must have shape (T,) or (1, T)")))))
       (t (error "gpt2-generate: prompt-ids must be a non-empty list of i64 or Tensor"))))
@@ -468,8 +463,8 @@
     (let* ((_ (validate-gpt2-cfg cfg))
            (ids (normalize-token-ids prompt-ids))
            (ish (ten/tensor-shape ids))
-           (b (nth-i64 ish 0))
-           (tlen (nth-i64 ish 1)))
+           (b (_cu/nth-i64 ish 0))
+           (tlen (_cu/nth-i64 ish 1)))
       (cond
         ((fx<= b 0) (error "gpt2-prefill: batch size must be positive"))
         ((fx<= tlen 0) (error "gpt2-prefill: sequence length must be positive"))
@@ -511,9 +506,9 @@
       (t
        (let* ((logits (gpt2-forward cfg params input-ids))
               (lsh (ten/tensor-shape logits))
-              (b (nth-i64 lsh 0))
-              (tlen (nth-i64 lsh 1))
-              (v (nth-i64 lsh 2))
+              (b (_cu/nth-i64 lsh 0))
+              (tlen (_cu/nth-i64 lsh 1))
+              (v (_cu/nth-i64 lsh 2))
               (bt (fx* b tlen))
               (flat-logits (ten/t-reshape logits (list bt v)))
               (flat-targets (ten/t-reshape target-ids (list bt))))
@@ -689,7 +684,7 @@
                  (eq (ten/tensor-dtype row) 'bf16) (eq (ten/tensor-dtype row) 'f16)))
       (let* ((pv (car (cdr (ten/tensor-storage row))))
              (off (ten/tensor-offset row))
-             (st (nth-i64 (ten/tensor-strides row) 2))
+             (st (_cu/nth-i64 (ten/tensor-strides row) 2))
              (x0 (pvec-ref pv off)))
         (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
       (let ((vals (ten/tensor-to-list row)))
@@ -699,10 +694,10 @@
   (def gpt2-logits-argmax ((logits ten/Tensor)) -> i64
     (let* ((sh (ten/tensor-shape logits))
            (r (ten/tensor-rank logits)))
-      (if (or (not (fx= r 3)) (not (fx= (nth-i64 sh 0) 1)))
+      (if (or (not (fx= r 3)) (not (fx= (_cu/nth-i64 sh 0) 1)))
         (error "gpt2-logits-argmax: logits must have shape (1, T, V)")
-        (let* ((tlen (nth-i64 sh 1))
-               (vlen (nth-i64 sh 2)))
+        (let* ((tlen (_cu/nth-i64 sh 1))
+               (vlen (_cu/nth-i64 sh 2)))
           (if (or (fx<= tlen 0) (fx<= vlen 0))
             (error "gpt2-logits-argmax: sequence length and vocabulary size must be positive")
             (let* ((last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))

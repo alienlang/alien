@@ -12,39 +12,11 @@
           l3tok-encode l3tok-encode-chat l3tok-decode l3tok-decode-id
           l3tok-eos-ids l3tok-special-id l3tok-is-special-p
           l3tok-utf8-new l3tok-utf8-push l3tok-utf8-flush)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Small helpers & UTF-8 / GPT-2 byte-level unicode tables
   ;; ---------------------------------------------------------------------------
-
-  ;; Encodes any Unicode scalar value cp (0..0x10FFFF) as a valid 1-to-4-byte UTF-8 string.
-  (def- utf8-cp ((cp i64)) -> str
-    (cond
-      ((fx< cp 128) (bytes-byte cp))
-      ((fx< cp 2048)
-       (cat (bytes-byte (fxor 192 (fxshr cp 6)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      (t
-       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))))
-
-  ;; Parses 4 hex digits at txt[i..i+4), returning 0..65535 or -1 if out of bounds or invalid.
-  (def- parse-hex4 ((txt str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n)
-      -1
-      (let ((h0 (_cu/hex-val (byte txt i)))
-            (h1 (_cu/hex-val (byte txt (fx+ i 1))))
-            (h2 (_cu/hex-val (byte txt (fx+ i 2))))
-            (h3 (_cu/hex-val (byte txt (fx+ i 3)))))
-        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
-          -1
-          (fx+ (fx* h0 4096) (fx+ (fx* h1 256) (fx+ (fx* h2 16) h3)))))))
 
   ;; Builds integers [a, b).
   (def- range ((a i64) (b i64)) -> (list i64) (range-go a (fx- b 1) nil))
@@ -65,14 +37,14 @@
 
   ;; Populates identity-mapped printable bytes in u2b.
   (def- u2b-fill-kept ((bs (list i64)) (m any)) -> any
-    (if (null bs) m (u2b-fill-kept (cdr bs) (put m (utf8-cp (car bs)) (car bs)))))
+    (if (null bs) m (u2b-fill-kept (cdr bs) (put m (_iu/utf8-cp (car bs)) (car bs)))))
 
   ;; Populates shifted bytes (code points 256..) in u2b.
   (def- u2b-fill-extra ((m any) (kset any) (b i64) (cp i64)) -> any
     (cond
       ((fx>= b 256) m)
       ((not (null (get kset b))) (u2b-fill-extra m kset (fx+ b 1) cp))
-      (t (u2b-fill-extra (put m (utf8-cp cp) b) kset (fx+ b 1) (fx+ cp 1)))))
+      (t (u2b-fill-extra (put m (_iu/utf8-cp cp) b) kset (fx+ b 1) (fx+ cp 1)))))
 
   ;; Decodes a GPT-2 BPE UTF-8 token string into raw bytes using u2b.
   (def- bpe->raw ((tok str) (u2b any)) -> str (bpe->raw-go tok 0 (len tok) u2b nil))
@@ -130,19 +102,19 @@
              (let ((nx (byte txt (fx+ i 1))))
                (cond
                  ((fx= nx 117)
-                  (let ((cp (parse-hex4 txt (fx+ i 2) n)))
+                  (let ((cp (_iu/parse-hex4 txt (fx+ i 2) n)))
                     (cond
                       ((fx< cp 0) (scan-jstr txt (fx+ i 2) n (cons "u" acc)))
                       ((and (fx>= cp 55296) (fx<= cp 56319) (fx<= (fx+ i 12) n)
                             (fx= (byte txt (fx+ i 6)) 92) (fx= (byte txt (fx+ i 7)) 117))
-                       (let ((lo (parse-hex4 txt (fx+ i 8) n)))
+                       (let ((lo (_iu/parse-hex4 txt (fx+ i 8) n)))
                          (if (and (fx>= lo 56320) (fx<= lo 57343))
                            (let ((full (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
-                             (scan-jstr txt (fx+ i 12) n (cons (utf8-cp full) acc)))
-                           (scan-jstr txt (fx+ i 6) n (cons (utf8-cp 65533) acc)))))
+                             (scan-jstr txt (fx+ i 12) n (cons (_iu/utf8-cp full) acc)))
+                           (scan-jstr txt (fx+ i 6) n (cons (_iu/utf8-cp 65533) acc)))))
                       ((and (fx>= cp 55296) (fx<= cp 57343))
-                       (scan-jstr txt (fx+ i 6) n (cons (utf8-cp 65533) acc)))
-                      (t (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc))))))
+                       (scan-jstr txt (fx+ i 6) n (cons (_iu/utf8-cp 65533) acc)))
+                      (t (scan-jstr txt (fx+ i 6) n (cons (_iu/utf8-cp cp) acc))))))
                  ((fx= nx 98) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 8) acc)))
                  ((fx= nx 102) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 12) acc)))
                  ((fx= nx 110) (scan-jstr txt (fx+ i 2) n (cons "\n" acc)))
@@ -399,23 +371,6 @@
                                 b2i)))
         (build-byte-to-id (fx+ i 1) v rmap b2i1))))
 
-  ;; Advances past the end of a JSON array starting at opening '[' (depth 1), respecting strings and escapes.
-  (def- find-json-arr-end ((txt str) (i i64) (n i64) (depth i64) (in-str bool) (esc bool)) -> i64
-    (cond
-      ((or (fx>= i n) (fx<= depth 0)) i)
-      (esc (find-json-arr-end txt (fx+ i 1) n depth in-str nil))
-      (in-str
-       (let ((c (byte txt i)))
-         (cond ((fx= c 92) (find-json-arr-end txt (fx+ i 1) n depth t t))
-               ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth nil nil))
-               (t (find-json-arr-end txt (fx+ i 1) n depth t nil)))))
-      (t
-       (let ((c (byte txt i)))
-         (cond ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth t nil))
-               ((fx= c 91) (find-json-arr-end txt (fx+ i 1) n (fx+ depth 1) nil nil))
-               ((fx= c 93) (find-json-arr-end txt (fx+ i 1) n (fx- depth 1) nil nil))
-               (t (find-json-arr-end txt (fx+ i 1) n depth nil nil)))))))
-
   ;; Extracts the raw JSON slice of the "added_tokens": [ ... ] array, or "" if absent or non-array.
   (def- extract-added-slice ((txt str) (n i64)) -> str
     (let ((ap (string-find txt "\"added_tokens\":" 0)))
@@ -424,7 +379,7 @@
         (let ((lb (jskip txt (fx+ ap 15) n)))
           (if (or (fx>= lb n) (not (fx= (byte txt lb) 91)))
             ""
-            (sub txt lb (find-json-arr-end txt (fx+ lb 1) n 1 nil nil)))))))
+            (sub txt lb (_iu/find-json-arr-end txt (fx+ lb 1) n 1 nil nil)))))))
 
   ;; Locates the "merges": [ ... ] opening '[' index (after vocab end, or before vocab start when merges precedes vocab).
   (def- find-merges-arr ((txt str) (vp i64) (vend i64) (n i64)) -> i64

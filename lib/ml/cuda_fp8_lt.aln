@@ -30,6 +30,7 @@
           fp8-lt-open fp8-lt-wrap fp8-lt-live-p fp8-lt-close
           fp8-lt-upload-bytes fp8-lt-download-bytes fp8-lt-free fp8-lt-stats
           fp8-lt-prepare! fp8-lt-gemm-ex!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_fp8_lt.h)
@@ -198,13 +199,6 @@
   (def- pos-i32-p ((x i64)) -> bool
     (and (fx>= x 1) (fx<= x 2147483647)))
 
-  ;; Returns t if string s contains an embedded NUL byte.
-  (def- has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-byte-loop s (fx+ i 1) n))))
-
   ;; Maps a runtime tensor dtype symbol to its RT_FFI_* integer code (-1 if unknown).
   (def- rt-dtype-code ((dt sym)) -> i64
     (let ((s (symbol-to-string dt)))
@@ -338,7 +332,7 @@
   ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
   (def fp8-lt-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
     (cond
-      ((has-nul-byte-loop backend 0 (len backend)) (cons 'err "fp8-lt-open: backend contains NUL byte"))
+      ((_iu/has-nul-byte-loop backend 0 (len backend)) (cons 'err "fp8-lt-open: backend contains NUL byte"))
       ((not (i32-range-p device-id)) (cons 'err "fp8-lt-open: device-id out of i32 range"))
       ((not (i32-range-p threads)) (cons 'err "fp8-lt-open: threads out of i32 range"))
       (t

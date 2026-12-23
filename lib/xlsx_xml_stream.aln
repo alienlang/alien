@@ -9,6 +9,7 @@
   (import common_util :as _cu)
   (import json_scan :as utf8)
   (import xlsx_types :as t)
+  (import internal_util :as _iu)
 
   ;; Return the byte at i or -1 at EOF without risking out-of-bounds access.
   (def- peek ((s str) (i i64) (n i64)) -> i64 (if (fx< i n) (byte s i) -1))
@@ -34,18 +35,6 @@
     (if (fx< b 128) (values b 1)
       (let ((sz (utf8/utf8-len s i n)))
         (if (fx= sz 0) (values -1 0) (values (scalar-tail s (fx+ i 1) (fx+ i sz) (fxand b (fxshr 127 sz))) sz)))))
-
-  ;; Push a validated XML scalar onto out as UTF-8 bytes.
-  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                            (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))
-      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                                                 (fxor 128 (fxand (fxshr cp 12) 63)))
-                              (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))))
 
   ;; Encoded UTF-8 byte width (1..4) of a validated Unicode scalar value.
   (def- utf8-cp-len ((cp i64)) -> i64 (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
@@ -175,7 +164,7 @@
                   ((not ok) (r/Err "xlsx: invalid or unknown XML entity"))
                   ((fx> (fx+ (strbuf-len out) (fx+ pre-len (utf8-cp-len cp))) cap) (r/Err "xlsx: decoded text exceeds limit"))
                   (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop)))
-                       (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap (push-utf8 out1 cp)))))))
+                       (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap (_iu/push-utf8! out1 cp)))))))
              ((fx> (fx+ (strbuf-len out) (fx+ pre-len 1)) cap) (r/Err "xlsx: decoded text exceeds limit"))
              ((fx= b 13)
               (let (((out1 !strbuf) (strbuf-push-slice! out s i stop))

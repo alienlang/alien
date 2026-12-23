@@ -10,6 +10,7 @@
   (import ml.gpu_verify :as gv)
   (import ml.ptx_emit :as ptx)
   (export air-routine->gir air-routine->ptx)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Result, predicate, and fresh-name helpers
@@ -50,13 +51,6 @@
   (def- mismatch-err ((op any) (at any) (bt any)) -> (pair sym any)
     (err (cat "air_ptx: " (str op) " operand type mismatch: " (str at) " vs " (str bt))))
 
-  ;; Returns t iff xs is a proper nil-terminated list.
-  (def- proper-list-p ((xs any)) -> bool
-    (cond
-      ((null xs) t)
-      ((pairp xs) (proper-list-p (cdr xs)))
-      (t nil)))
-
   ;; Returns t iff s is a valid non-reserved identifier symbol.
   (def- ident-sym-p ((s any)) -> bool
     (and (symbolp s)
@@ -90,7 +84,7 @@
 
   ;; Lowers one routine parameter declaration into (ok (list gpu-param-form name-str env-entry)).
   (def- lower-one-param ((spec any)) -> (pair sym any)
-    (if (or (not (proper-list-p spec)) (not (fx= (length spec) 2)))
+    (if (or (not (_iu/proper-list-p spec)) (not (fx= (length spec) 2)))
       (err (cat "air_ptx: invalid parameter declaration: " (format-sexp spec)))
       (let ((pname (nth 0 spec))
             (ptype (nth 1 spec)))
@@ -99,7 +93,7 @@
            (err (cat "air_ptx: invalid parameter name: " (format-sexp pname))))
           ((ir/scalar-ty-p ptype)
            (ok (list (list pname ptype) (str pname) (cons 'param ptype))))
-          ((and (proper-list-p ptype) (pairp ptype) (eq (car ptype) 'slice))
+          ((and (_iu/proper-list-p ptype) (pairp ptype) (eq (car ptype) 'slice))
            (let* ((plen (length ptype))
                   (ety (if (fx>= plen 2) (nth 1 ptype) nil)))
              (cond
@@ -272,7 +266,7 @@
 
   ;; Lowers parallel let bindings (supporting both (v T init) and (v init)), returning (ok (list gpu-bnds env1)).
   (def- lower-let-binds ((tenv any) (bnds any) (is-seq bool) (seen any) (acc (list any))) -> (pair sym any)
-    (if (not (proper-list-p bnds))
+    (if (not (_iu/proper-list-p bnds))
       (err "air_ptx: let bindings must be a proper list")
       (lower-let-binds-loop tenv tenv bnds is-seq seen acc)))
 
@@ -281,7 +275,7 @@
     (if (null bnds)
       (ok (cons (reverse acc) next-env))
       (let ((b (car bnds)))
-        (if (not (proper-list-p b))
+        (if (not (_iu/proper-list-p b))
           (err (cat "air_ptx: malformed let binding: " (format-sexp b)))
           (let ((blen (length b)))
             (cond
@@ -367,7 +361,7 @@
              (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
                (err (cat "air_ptx: cannot use slice as scalar value: " name))
                (ok (cons form ty)))))))
-      ((or (not (proper-list-p form)) (null form) (not (symbolp (car form))))
+      ((or (not (_iu/proper-list-p form)) (null form) (not (symbolp (car form))))
        (err (cat "air_ptx: malformed expression: " (format-sexp form))))
       (t
        (let ((hd (car form))
@@ -487,7 +481,7 @@
       (t
        (let ((hdr (car args))
              (pf-body (cdr args)))
-         (if (or (not (proper-list-p hdr)) (not (fx= (length hdr) 3)))
+         (if (or (not (_iu/proper-list-p hdr)) (not (fx= (length hdr) 3)))
            (err (cat "air_ptx: par-for header must be (var start end), got " (format-sexp hdr)))
            (let ((iv (nth 0 hdr))
                  (start-f (nth 1 hdr))
@@ -558,7 +552,7 @@
 
   ;; Lowers one Typed Alien-S / AIR-L statement into (ok (list gpu-stmts saw-par-for next-id)).
   (def- lower-stmt ((tenv any) (form any) (in-pf bool) (nid i64)) -> (pair sym any)
-    (if (or (not (proper-list-p form)) (null form) (not (symbolp (car form))))
+    (if (or (not (_iu/proper-list-p form)) (null form) (not (symbolp (car form))))
       (err (cat "air_ptx: invalid statement: " (format-sexp form)))
       (let ((hd (car form))
             (args (cdr form)))
@@ -673,9 +667,9 @@
       (reverse acc)
       (let ((b (car bnds)))
         (cond
-          ((and (pairp b) (proper-list-p b) (fx= (length b) 3))
+          ((and (pairp b) (_iu/proper-list-p b) (fx= (length b) 3))
            (pf-let-inits (cdr bnds) (cons (nth 2 b) acc)))
-          ((and (pairp b) (proper-list-p b) (fx= (length b) 2))
+          ((and (pairp b) (_iu/proper-list-p b) (fx= (length b) 2))
            (pf-let-inits (cdr bnds) (cons (nth 1 b) acc)))
           (t (pf-let-inits (cdr bnds) acc))))))
 
@@ -687,12 +681,12 @@
         (pf-count-forms (cdr forms)
                         in-while
                         (cond
-                          ((not (and (pairp f) (proper-list-p f))) acc)
+                          ((not (and (pairp f) (_iu/proper-list-p f))) acc)
                           ((eq (car f) 'par-for) (cons (fx+ (car acc) 1) (or (cdr acc) in-while)))
                           ((eq (car f) 'while) (pf-count-forms (cdr f) t acc))
                           ((or (eq (car f) 'let) (eq (car f) 'let*))
                            (if (pairp (cdr f))
-                             (let ((acc1 (if (proper-list-p (cadr f))
+                             (let ((acc1 (if (_iu/proper-list-p (cadr f))
                                            (pf-count-forms (pf-let-inits (cadr f) nil) in-while acc)
                                            acc)))
                                (pf-count-forms (cddr f) in-while acc1))
@@ -705,11 +699,11 @@
       nil
       (let* ((f (car forms))
              (hit (cond
-                    ((not (and (pairp f) (proper-list-p f))) nil)
+                    ((not (and (pairp f) (_iu/proper-list-p f))) nil)
                     ((eq (car f) 'par-for) f)
                     ((or (eq (car f) 'let) (eq (car f) 'let*))
                      (if (pairp (cdr f))
-                       (let ((h1 (if (proper-list-p (cadr f))
+                       (let ((h1 (if (_iu/proper-list-p (cadr f))
                                    (pf-find (pf-let-inits (cadr f) nil))
                                    nil)))
                          (if (null h1) (pf-find (cddr f)) h1))
@@ -724,7 +718,7 @@
       (let ((f (car forms)))
         (pf-body-scan (cdr forms)
                       (cond
-                        ((not (and (pairp f) (proper-list-p f))) acc)
+                        ((not (and (pairp f) (_iu/proper-list-p f))) acc)
                         ((and (eq (car f) 'return) (null (cdr f))) (cons (car acc) t))
                         ((and (or (eq (car f) 'put!) (eq (car f) 'atomic-add))
                               (pairp (cdr f))
@@ -732,7 +726,7 @@
                          (pf-body-scan (cddr f) (cons (put (car acc) (str (cadr f)) t) (cdr acc))))
                         ((or (eq (car f) 'let) (eq (car f) 'let*))
                          (if (pairp (cdr f))
-                           (let ((acc1 (if (proper-list-p (cadr f))
+                           (let ((acc1 (if (_iu/proper-list-p (cadr f))
                                          (pf-body-scan (pf-let-inits (cadr f) nil) acc)
                                          acc)))
                              (pf-body-scan (cddr f) acc1))
@@ -746,14 +740,14 @@
       (ok t)
       (let* ((f (car forms))
              (r (cond
-                  ((not (and (pairp f) (proper-list-p f))) (ok t))
+                  ((not (and (pairp f) (_iu/proper-list-p f))) (ok t))
                   ((eq (car f) 'par-for)
-                   (if (and (pairp (cdr f)) (pairp (cadr f)) (proper-list-p (cadr f)))
+                   (if (and (pairp (cdr f)) (pairp (cadr f)) (_iu/proper-list-p (cadr f)))
                      (pf-outside-check (cdr (cadr f)) written)
                      (ok t)))
                   ((or (eq (car f) 'let) (eq (car f) 'let*))
                    (if (pairp (cdr f))
-                     (let ((r1 (if (proper-list-p (cadr f))
+                     (let ((r1 (if (_iu/proper-list-p (cadr f))
                                  (pf-outside-check (pf-let-inits (cadr f) nil) written)
                                  (ok t))))
                        (if (not (ok-p r1)) r1 (pf-outside-check (cddr f) written)))
@@ -795,13 +789,13 @@
     (cond
       ((or (not (fixnump block-size)) (fx<= block-size 0) (fx> block-size 1024))
        (err (cat "air_ptx: block-size must be in [1, 1024], got " (str block-size))))
-      ((or (not (proper-list-p form)) (fx< (length form) 4))
+      ((or (not (_iu/proper-list-p form)) (fx< (length form) 4))
        (err "air_ptx: expected (routine name (params...) body...)"))
       ((not (eq (nth 0 form) 'routine))
        (err (cat "air_ptx: expected routine form, got " (format-sexp (nth 0 form)))))
       ((not (ident-sym-p (nth 1 form)))
        (err (cat "air_ptx: invalid routine name: " (format-sexp (nth 1 form)))))
-      ((not (proper-list-p (nth 2 form)))
+      ((not (_iu/proper-list-p (nth 2 form)))
        (err "air_ptx: routine parameter list must be a proper list"))
       (t
        (with-ok (pr (lower-params-loop (nth 2 form) (map) nil))

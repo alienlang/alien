@@ -37,6 +37,7 @@
           wv-engine-new! wv-engine-free! wv-set-cond! wv-run-prep! wv-run-step! wv-run-steps! wv-run-vae!
           wv-run-eager! wv-capture! wv-capture-part! wv-replay! wv-replay-gid! wv-compare! wv-compare-buf!
           wv-save-gif! wv-save-frame-png! wv-filmstrip! wv-sched wv-vae-bytes)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -100,17 +101,9 @@
   ;; Small helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts each element to a string.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
   ;; Issues one runtime verb and raises on error.
   (def- call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
-    (l3/l3-call! sess (j xs)))
+    (l3/l3-call! sess (_iu/join-any xs)))
 
   ;; Pointer token "h+off" (or "h").
   (def- po ((h i64) (off i64)) -> str

@@ -22,14 +22,6 @@
   (def digit-p ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Value 0..15 of an ASCII hex digit byte, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((digit-p b) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
   ;; Smaller of two integers.
   (def min-i ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
@@ -168,10 +160,10 @@
     (let ((lim (if (fx< n (len s)) n (len s))))
       (if (or (fx< i 0) (fx< lim 4) (fx> i (fx- lim 4)))
         -1
-        (let ((a (hex-val (byte s i)))
-              (b (hex-val (byte s (fx+ i 1))))
-              (c (hex-val (byte s (fx+ i 2))))
-              (d (hex-val (byte s (fx+ i 3)))))
+        (let ((a (_cu/hex-val (byte s i)))
+              (b (_cu/hex-val (byte s (fx+ i 1))))
+              (c (_cu/hex-val (byte s (fx+ i 2))))
+              (d (_cu/hex-val (byte s (fx+ i 3)))))
           (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0))
             -1
             (fx+ (fxshl a 12) (fx+ (fxshl b 8) (fx+ (fxshl c 4) d))))))))
@@ -455,8 +447,8 @@
         (cond
           ((or (fx< b 32) (fx= b 127)) (r/Err "control character in URI"))
           ((fx= b 37)
-           (let ((hi (if (fx< (fx+ i 2) n) (hex-val (byte s (fx+ i 1))) -1))
-                 (lo (if (fx< (fx+ i 2) n) (hex-val (byte s (fx+ i 2))) -1)))
+           (let ((hi (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 1))) -1))
+                 (lo (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 2))) -1)))
              (if (or (fx< hi 0) (fx< lo 0))
                (r/Err "malformed percent-escape in URI")
                (let ((v (fx+ (fxshl hi 4) lo)))

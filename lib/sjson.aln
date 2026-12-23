@@ -16,6 +16,7 @@
           json-escape encode encode-pretty decode
           jget-str jget-int jget-f64 jget-bool jget-map jget-vec)
   (import json_scan :as scan)
+  (import internal_util :as _iu)
 
   ;; Persistent map representing a strict JSON object with string keys.
   (type (JsonObj v) (map str v))
@@ -914,25 +915,6 @@
           -1
           (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
 
-  ;; Encodes a valid Unicode scalar value directly into out in 1..4 UTF-8 bytes.
-  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048)
-       (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte!
-         (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                            (fxor 128 (fxand (fxshr cp 6) 63)))
-         (fxor 128 (fxand cp 63))))
-      (t
-       (strbuf-push-byte!
-         (strbuf-push-byte!
-           (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                              (fxor 128 (fxand (fxshr cp 12) 63)))
-           (fxor 128 (fxand (fxshr cp 6) 63)))
-         (fxor 128 (fxand cp 63))))))
-
   ;; Decodes a \uXXXX escape (and required paired \uYYYY for high surrogates), returning (values ok cp err next-pos).
   (def- decode-str-unicode ((s str) (j i64) (n i64)) -> (values bool i64 str i64)
     (let ((u1 (parse-hex4 s (fx+ j 2) n)))
@@ -982,7 +964,7 @@
                 (bind ((ok bool) (cp i64) (err str) (nx i64)) (decode-str-unicode s j n)
                   (if (not ok)
                     (values nil err nx)
-                    (let (((o2 !strbuf) (push-utf8 o1 cp)))
+                    (let (((o2 !strbuf) (_iu/push-utf8! o1 cp)))
                       (parse-str-sb s nx (scan-str-stop s nx n) n o2)))))
                (t (values nil (cat "sjson: invalid escape sequence at offset " (str j)) j)))))))))
 

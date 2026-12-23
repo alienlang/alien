@@ -11,20 +11,10 @@
           DepPackage make-deppackage deppackage-name deppackage-versions
           DepOpts make-depopts depopts-max-steps depopts-max-packages depopts-max-versions depopts-cargo
           dep-default-opts dep-resolve dep-resolve-opts dep-verify-solution dep-verify-solution-opts)
+  (import macros :only (let-result))
 
   ;; Non-negative SemVer numeric component bounded by Alien's 61-bit fixnum ceiling.
   (type SemVerComp (i64 n (and (>= n 0) (<= n 1152921504606846975))))
-
-  ;; Sequential Result binder: binds each (var expr) to the r/Ok payload of expr in order and returns the first
-  ;; r/Err unchanged; expands to the nested match forms it replaces.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
 
   ;; A compact 4-field version: packed >= 0 holds (major<<39)|(minor<<20)|(patch<<1)|no-pre for <524288;
   ;; packed == -1 is parsed big (>=524288) with full raw text in tail; packed == -2 is synthetic big with "ma.mi.pa" in tail.
@@ -968,7 +958,7 @@
 
   ;; Exactly the versions matching both requirements, normalized; fails when the result is too large to print.
   (def semver-req-intersect ((a SemVerReq) (b SemVerReq)) -> (r/Result SemVerReq str)
-    (ok-let ((xs (and-capped (semverreq-sets a) (semverreq-sets b) nil 0)))
+    (let-result ((xs (and-capped (semverreq-sets a) (semverreq-sets b) nil 0)))
       (finish-req xs)))
 
   ;; Accumulated pairwise intersections that trigger an intermediate normalization.
@@ -1193,7 +1183,7 @@
         (match (semver-parse (depversion-version dv))
           ((r/Err e) (r/Err (cat e " (package \"" name "\")")))
           ((r/Ok v)
-           (ok-let ((ds (compile-deps (depversion-deps dv) (label name (depversion-version dv)) cargo (map) nil)))
+           (let-result ((ds (compile-deps (depversion-deps dv) (label name (depversion-version dv)) cargo (map) nil)))
              (compile-vers name (cdr vs) cargo (cons (make-cver v (depversion-version dv) ds) acc))))))))
 
   ;; Validates the registry against the package and release budgets and builds the index.
@@ -1530,10 +1520,10 @@
 
   ;; Resolves roots against the registry within explicit budgets; never raises.
   (def dep-resolve-opts ((registry (list DepPackage)) (roots (list (pair str str))) (raw DepOpts)) -> (r/Result (map str str) str)
-    (ok-let ((opts (clamp-opts raw)))
+    (let-result ((opts (clamp-opts raw)))
       (let ((reg (compile-reg registry opts 0 0 0 (map))))
           (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
-            (ok-let ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+            (let-result ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
               (let* ((limit (depopts-max-steps opts))
                      (nw0 (narrow (map) (map) rs (reg-index reg) (map) 0 limit))
                      (steps (narrowed-cost nw0))
@@ -1641,10 +1631,10 @@
 
   ;; Checks every root and transitive requirement, exact registry versions, reachability and acyclicity.
   (def dep-verify-solution-opts ((registry (list DepPackage)) (roots (list (pair str str))) (lock (map str str)) (raw DepOpts)) -> (r/Result bool str)
-    (ok-let ((opts (clamp-opts raw)))
+    (let-result ((opts (clamp-opts raw)))
       (let ((reg (compile-reg registry opts 0 0 0 (map))))
         (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
-          (ok-let ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+          (let-result ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
             (let* ((names (map-keys lock)) (rl (resolve-lock names (reg-index reg) lock (map))) (m (resolved-m rl))
                    (e1 (if (fx> (len (resolved-err rl)) 0) (resolved-err rl) (check-reqs rs m)))
                    (e2 (if (fx> (len e1) 0) e1 (check-locked names m))))
