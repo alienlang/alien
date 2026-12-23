@@ -7,6 +7,7 @@
 ;;; and hosted ASan/UBSan/Valgrind + qemu-aarch64 differential parity vs the exact replaced AMUIKitHost* ObjC/C math.
 ;;; Wave 11C: 12 more leaves (UIKit enum plans, text revision, a11y role/traits, deep-link split, presentation +
 ;;; chrome + hero geometry, image cost, batch Q4, scroll sample, color) with exact-transliteration parity oracles.
+;;; Wave 11N: per-node AM_PROP_* prop state, AmAnimHandle slot table and press feedback vs the removed ObjC state.
 
 (import sh :as sh)
 (import str :as s)
@@ -55,7 +56,7 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 33 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 36 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4" "am_uikit_s_clamp_finite" "am_uikit_s_clamp_round" "am_uikit_s_pinch_q8"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -65,7 +66,8 @@
         "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame"
         "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
         "am_uikit_s_scroll_sample" "am_uikit_s_rgba_unit" "am_uikit_s_chrome_style" "am_uikit_s_anim_out"
-        "am_uikit_s_kind_bits" "am_uikit_s_img_gate"))
+        "am_uikit_s_kind_bits" "am_uikit_s_img_gate" "am_uikit_s_prop_state" "am_uikit_s_anim_slot"
+        "am_uikit_s_press_plan"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -1660,13 +1662,14 @@
     "  if (r == 0) r = t_w11_fp(FP_ITERS / 4);\n"
     "  if (r == 0) r = t_w11_misc(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w11h(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w11n(BYTE_ITERS);\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (33 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (36 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1803,7 +1806,8 @@
     "  if ((f & S_BW) && !same_d(o[1], s->bw)) return 0;\n"
     "  return !(f & S_RAD) || same_d(o[6], s->rad);\n"
     "}\n"
-    "/* Removed onAnimDisplayLink slot retire + per-prop math, returning the leaf's action code for comparison. */\n"
+    "/* Removed onAnimDisplayLink slot retire + per-prop math, returning the leaf's action code for comparison (Wave\n"
+    " * 11N: xf = {scale, tx, ty, rot}, the AM_PROP_SCALE_Q8 .. AM_PROP_ROTATE_Q4 prop-state slots). */\n"
     "static int64_t ref_anim(const MirrorOut *o, MirrorHandle hs[64], uint64_t *mask, MirrorHandle *cap, int32_t xf[4],"
     "\n"
     "                        double *dv) {\n"
@@ -1815,10 +1819,10 @@
     "  switch (o->kind) {\n"
     "  case 8: *dv = ref_clampFinite((CGFloat)o->value / 256.0, 0.0, 1.0, 0.0); return 1;\n"
     "  case 5: *dv = ref_clampFinite((CGFloat)o->value / 16.0, 0.0, RINF, 0.0); return 2;\n"
-    "  case 23: xf[3] = o->value < 1 ? 1 : o->value; return 3;\n"
-    "  case 24: xf[0] = o->value; return 3;\n"
-    "  case 25: xf[1] = o->value; return 3;\n"
-    "  case 26: xf[2] = o->value; return 3;\n"
+    "  case 23: xf[0] = o->value < 1 ? 1 : o->value; return 3;\n"
+    "  case 24: xf[1] = o->value; return 3;\n"
+    "  case 25: xf[2] = o->value; return 3;\n"
+    "  case 26: xf[3] = o->value; return 3;\n"
     "  case 32: if (!isHero) return 0; *dv = (double)o->value / 256.0; return 4;\n"
     "  default: return 0;\n"
     "  }\n"
@@ -1928,6 +1932,210 @@
     "  return 0;\n"
     "}\n"))
 
+;; am_uikit_s_* parity driver C source (Wave 11N prop state / anim slot / press feedback refs, part 6).
+(def- uikit-drv-ref-6 () -> str
+  (cat
+    "/* Wave 11N: the removed AMUIKitNode prop fields + ui_i32 repeat skip / z-count bookkeeping, the AmAnimHandle\n"
+    " * slot-table writes and the buttonTouchDown / buttonTouchUp / gestureTap press feedback, transliterated. */\n"
+    "static int t_w11n(int64_t iters);\n"
+    "#ifdef AM_HOSTED_ABI\n"
+    "_Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 &&\n"
+    "               AM_PROP_FONT_WEIGHT == 4 && AM_PROP_RADIUS_Q4 == 5 && AM_PROP_BORDER_W_Q4 == 6 &&\n"
+    "               AM_PROP_BORDER_RGBA == 7 && AM_PROP_OPACITY_Q8 == 8 && AM_PROP_Z_INDEX == 9 &&\n"
+    "               AM_PROP_CHECKED == 10 && AM_PROP_ENABLED == 11 && AM_PROP_TEXT_REV == 13 &&\n"
+    "               AM_PROP_IMAGE_FIT == 18 && AM_PROP_REFRESHING == 20 && AM_PROP_NAV_TRANSITION == 21 &&\n"
+    "               AM_PROP_A11Y_TRAITS == 22 && AM_PROP_SCALE_Q8 == 23 && AM_PROP_TRANSLATE_X_Q4 == 24 &&\n"
+    "               AM_PROP_TRANSLATE_Y_Q4 == 25 && AM_PROP_ROTATE_Q4 == 26 && AM_PROP_ANIM_DURATION_MS == 27 &&\n"
+    "               AM_PROP_ANIM_CURVE == 28 && AM_PROP_SHEET_DETENT == 29 && AM_PROP_FOCUSED == 32,\n"
+    "               \"Wave 11N am_uikit_s_prop_state AM_PROP_* slots\");\n"
+    "#endif\n"
+    "#define PS_HAS(st, p) (((st)[0] >> ((p) - 1)) & 1U)\n"
+    "#define PS_VAL(st, p) ((int32_t)(st)[p])\n"
+    "/* Removed properties: last* / has* of AM_PROP_* 1..8 (fontSize / fontWeight keep 224 / 400), zIndex,\n"
+    " * committedChecked, enabled, textRev, imageFit / hasImageFit, desiredRefreshing, navTransition /\n"
+    " * hasNavTransition, a11yTraitsMask, scaleQ8 / translate / rotate, animDurationMs, animCurve, sheetDetent,\n"
+    " * hasFgColor. */\n"
+    "typedef struct {\n"
+    "  int32_t last[9], z, fit, xf[4], dur, curve, detent;\n"
+    "  int has[9], chk, en, hasFit, refr, hasNav, hasFg;\n"
+    "  uint32_t textRev, a11y;\n"
+    "  uint8_t nav;\n"
+    "} RefNode;\n"
+    "static void ref_node_init(RefNode *r) {\n"
+    "  memset(r, 0, sizeof(*r));\n"
+    "  r->last[3] = 224;\n"
+    "  r->last[4] = 400;\n"
+    "  r->en = 1;\n"
+    "  r->xf[0] = 256;\n"
+    "}\n"
+    "/* Removed ui_i32 prologues: 0 = early break, else applied; *zd = parent nonzeroChildZCount delta. */\n"
+    "static int ref_node_set(RefNode *r, int64_t p, int32_t x, int anim, int *zd) {\n"
+    "  *zd = 0;\n"
+    "  if (p >= 1 && p <= 8) {\n"
+    "    if (r->has[p] && r->last[p] == x && !((p == 1 || p == 8) && anim)) return 0;\n"
+    "    r->last[p] = x;\n"
+    "    r->has[p] = 1;\n"
+    "    if (p == 2) r->hasFg = 1;\n"
+    "    return 1;\n"
+    "  }\n"
+    "  switch (p) {\n"
+    "  case 9:\n"
+    "    if (r->z == x) return 0;\n"
+    "    *zd = x == 0 ? -1 : r->z == 0 ? 1 : 0;\n"
+    "    r->z = x;\n"
+    "    break;\n"
+    "  case 10: r->chk = x != 0; break;\n"
+    "  case 11: r->en = x != 0; break;\n"
+    "  case 13: r->textRev = (uint32_t)x; break;\n"
+    "  case 18: r->fit = x; r->hasFit = 1; break;\n"
+    "  case 20: r->refr = x != 0; break;\n"
+    "  case 21: r->nav = (uint8_t)x; r->hasNav = 1; break;\n"
+    "  case 22: r->a11y = (uint32_t)x; break;\n"
+    "  case 23: case 24: case 25: case 26: r->xf[p - 23] = x; break;\n"
+    "  case 27: r->dur = x; break;\n"
+    "  case 28: r->curve = x; break;\n"
+    "  case 29: r->detent = x; break;\n"
+    "  default: break;\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "/* Every read the ObjC host now makes through n->_ps agrees with the removed property it replaced. */\n"
+    "static int same_node(const uint32_t st[33], const RefNode *r) {\n"
+    "  for (int p = 1; p <= 8; p++)\n"
+    "    if ((int)PS_HAS(st, p) != r->has[p] || (r->has[p] && PS_VAL(st, p) != r->last[p])) return 0;\n"
+    "  if (PS_VAL(st, 3) != r->last[3] || PS_VAL(st, 4) != r->last[4] || PS_VAL(st, 9) != r->z) return 0;\n"
+    "  if ((st[10] != 0) != r->chk || (st[11] != 0) != r->en || st[13] != r->textRev || st[22] != r->a11y) return 0;\n"
+    "  if ((int)PS_HAS(st, 18) != r->hasFit || (r->hasFit && PS_VAL(st, 18) != r->fit)) return 0;\n"
+    "  if ((st[20] != 0) != r->refr || (int)PS_HAS(st, 2) != r->hasFg) return 0;\n"
+    "  if ((PS_HAS(st, 21) ? (uint8_t)PS_VAL(st, 21) : 2U) != (r->hasNav ? r->nav : 2U)) return 0;\n"
+    "  for (int k = 0; k < 4; k++)\n"
+    "    if (PS_VAL(st, 23 + k) != r->xf[k]) return 0;\n"
+    "  return PS_VAL(st, 27) == r->dur && PS_VAL(st, 28) == r->curve && PS_VAL(st, 29) == r->detent;\n"
+    "}\n"
+    "/* Removed ui_reset loop, startSpring / startHero writes and cancelPhysicsAnimation retire. */\n"
+    "static int64_t ref_slot(MirrorHandle hs[64], uint64_t *mask, MirrorHandle h, int op) {\n"
+    "  MirrorHandle inv = {0xFFFFU, 0U};\n"
+    "  if (op == 0) {\n"
+    "    *mask = 0ULL;\n"
+    "    for (uint32_t s = 0U; s < 64U; ++s) hs[s] = inv;\n"
+    "    return 0;\n"
+    "  }\n"
+    "  if (h.slot >= 64U) return 0;\n"
+    "  hs[h.slot] = op == 3 ? inv : h;\n"
+    "  if (op == 2) *mask |= 1ULL << h.slot;\n"
+    "  else *mask &= ~(1ULL << h.slot);\n"
+    "  return 1;\n"
+    "}\n"
+    "/* Removed press feedback as recorded effects: alpha, immediate scale, animation (damp 0 = ease-out curve). */\n"
+    "typedef struct { int setA, setNow, anim; double a, now, to, dur, damp, vel; } Press;\n"
+    "static void ref_press(int64_t ph, int rm, int app, int op, int alphaOff, int popOk, Press *e) {\n"
+    "  memset(e, 0, sizeof(*e));\n"
+    "  if (ph == 0) {\n"
+    "    if (rm) { if (!op) { e->setA = 1; e->a = 0.65; } return; }\n"
+    "    if (app) return;\n"
+    "    e->anim = 1; e->to = 0.96; e->dur = 0.09;\n"
+    "  } else if (ph == 1) {\n"
+    "    if (!op && alphaOff) { e->setA = 1; e->a = 1.0; }\n"
+    "    if (rm) { if (!app) { e->setNow = 1; e->now = 1.0; } return; }\n"
+    "    if (app) return;\n"
+    "    e->anim = 1; e->to = 1.0; e->dur = 0.24; e->damp = 0.72; e->vel = 0.4;\n"
+    "  } else if (!rm && !app && popOk) {\n"
+    "    e->setNow = 1; e->now = 0.94; e->anim = 1; e->to = 1.0; e->dur = 0.24; e->damp = 0.65; e->vel = 0.5;\n"
+    "  }\n"
+    "}\n"
+    "static int same_press(int64_t a, const double o[6], const Press *e) {\n"
+    "  if (a < 0 || a > 7 || !!(a & 1) != e->setA || !!(a & 2) != e->setNow || !!(a & 4) != e->anim) return 0;\n"
+    "  if ((a & 1) && !same_d(o[0], e->a)) return 0;\n"
+    "  if ((a & 2) && !same_d(o[1], e->now)) return 0;\n"
+    "  if (!(a & 4)) return 1;\n"
+    "  if (!same_d(o[2], e->to) || !same_d(o[3], e->dur) || !same_d(o[4], e->damp)) return 0;\n"
+    "  return e->damp == 0.0 || same_d(o[5], e->vel);\n"
+    "}\n"))
+
+;; am_uikit_s_* parity driver C source (Wave 11N differential checks + fail-closed guards, part 6).
+(def- uikit-drv-chk-6 () -> str
+  (cat
+    "static int t_w11n(int64_t iters) {\n"
+    "  static const int32_t XS[10] = {0, 1, -1, 224, 256, 400, 255, INT32_MIN, INT32_MAX, 7};\n"
+    "  uint32_t st[33], before[33];\n"
+    "  RefNode r;\n"
+    "  CHK(am_uikit_s_prop_state(st, 1, 0, 0) == 0, 140);\n"
+    "  ref_node_init(&r);\n"
+    "#ifdef AM_HOSTED_ABI\n"
+    "  for (int p = 1; p <= 32; p++) CHK(PS_VAL(st, p) == am_prop_i32_default((uint16_t)p), 141);\n"
+    "#endif\n"
+    "  CHK(st[0] == 0U && same_node(st, &r) && am_uikit_s_prop_state(st, 3, 0, 0) == 0, 142);\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    uint64_t k = rnd() % 100U;\n"
+    "    if (k < 3U) {\n"
+    "      CHK(am_uikit_s_prop_state(st, 1, (int64_t)rnd(), (int64_t)rnd()) == 0, 143);\n"
+    "      ref_node_init(&r);\n"
+    "    } else if (k < 9U) {\n"
+    "      int64_t p = k < 5U ? 8 : k < 7U ? 5 : 21;\n"
+    "      CHK(am_uikit_s_prop_state(st, 2, p, (int64_t)rnd()) == 0, 144);\n"
+    "      if (p == 21) { r.hasNav = 0; r.nav = 0; } else r.has[p] = 0;\n"
+    "    } else {\n"
+    "      int64_t p = (rnd() & 15U) ? (int64_t)(rnd() % 33U) : (int64_t)(rnd() % 300U) - 100;\n"
+    "      if ((rnd() & 7U) == 0U) p = (rnd() & 1U) ? INT64_MIN : INT64_MAX;\n"
+    "      int32_t x = (rnd() & 3U) ? XS[rnd() % 10U] : (int32_t)rnd();\n"
+    "      int anim = (int)(rnd() & 1U), zd = 0, zl = 0;\n"
+    "      memcpy(before, st, sizeof(st));\n"
+    "      int64_t ps = am_uikit_s_prop_state(st, 0, p, x);\n"
+    "      int want = ref_node_set(&r, p, x, anim, &zd);\n"
+    "      CHK(ps >= 0 && ps <= 13 && (ps == 0 || (ps == 2 && !anim)) == (want == 0), 145);\n"
+    "      if (p == 9 && ps != 0) zl = (ps & 4) ? 1 : (ps & 8) ? -1 : 0;\n"
+    "      CHK(zl == zd && (p != 9 || ps == 0 || (ps & 12) != 12), 146);\n"
+    "      if (p < 1 || p > 32) CHK(ps == 1 && memcmp(before, st, sizeof(st)) == 0, 147);\n"
+    "    }\n"
+    "    CHK(same_node(st, &r), 148);\n"
+    "    int xa = r.xf[0] != 256 || r.xf[1] != 0 || r.xf[2] != 0 || r.xf[3] != 0;\n"
+    "    CHK(am_uikit_s_prop_state(st, 3, 0, 0) == xa, 149);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_prop_state(st, 0, 32, 77) == 1 && (st[0] & (1U << 31)) != 0U && PS_VAL(st, 32) == 77, 150);\n"
+    "  CHK(am_uikit_s_prop_state(st, 2, 32, 0) == 0 && (st[0] & (1U << 31)) == 0U && PS_VAL(st, 32) == 77, 150);\n"
+    "  CHK(am_uikit_s_prop_state(NULL, 0, 1, 0) == -1 && am_uikit_s_prop_state(NULL, 1, 0, 0) == -1, 150);\n"
+    "  CHK(am_uikit_s_prop_state(st, -1, 1, 0) == -1 && am_uikit_s_prop_state(st, 4, 1, 0) == -1, 150);\n"
+    "  CHK(am_uikit_s_prop_state(st, 2, 0, 0) == -1 && am_uikit_s_prop_state(st, 2, 33, 0) == -1, 150);\n"
+    "  CHK(am_uikit_s_prop_state(st, INT64_MIN, 1, 0) == -1 && am_uikit_s_prop_state(st, 3, 0, 0) >= 0, 150);\n"
+    "  MirrorHandle hl[64], hr[64];\n"
+    "  uint64_t mr = 0ULL;\n"
+    "  int64_t ms[2] = {0, 0};\n"
+    "  for (int k = 0; k < 64; k++) { hr[k].slot = (uint16_t)rnd(); hr[k].gen = (uint16_t)rnd(); }\n"
+    "  memcpy(hl, hr, sizeof(hl));\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    int op = (rnd() % 23U) == 0U ? 0 : 1 + (int)(rnd() % 3U);\n"
+    "    MirrorHandle h = {(uint16_t)(rnd() % 80U), (uint16_t)rnd()};\n"
+    "    if ((i & 15) == 3) h.slot = (uint16_t)rnd();\n"
+    "    int64_t a = am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, (const uint16_t *)(const void *)&h, op);\n"
+    "    int64_t b = ref_slot(hr, &mr, h, op);\n"
+    "    CHK(a == b && (uint64_t)ms[0] == mr && memcmp(hl, hr, sizeof(hl)) == 0, 151);\n"
+    "  }\n"
+    "#ifdef AM_HOSTED_ABI\n"
+    "  AmAnimHandle ah = {3U, 9U};\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, (const uint16_t *)&ah, 2) == 1 && hl[3].slot == 3U &&\n"
+    "      hl[3].gen == 9U && (ms[0] & 8) != 0, 152);\n"
+    "#endif\n"
+    "  MirrorHandle h0 = {1U, 1U};\n"
+    "  CHK(am_uikit_s_anim_slot(NULL, ms, (const uint16_t *)(const void *)&h0, 1) == -1, 153);\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, NULL, (const uint16_t *)(const void *)&h0, 1) == -1, 153);\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, NULL, 3) == -1, 153);\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, (const uint16_t *)(const void *)&h0, 4) == -1, 153);\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, (const uint16_t *)(const void *)&h0, -1) == -1, 153);\n"
+    "  CHK(am_uikit_s_anim_slot((uint16_t *)(void *)hl, ms, NULL, 0) == 0 && ms[0] == 0, 154);\n"
+    "  double o[6];\n"
+    "  Press e;\n"
+    "  for (int64_t ph = -3; ph <= 5; ph++)\n"
+    "    for (int64_t f = 0; f < 64; f++) {\n"
+    "      int64_t ff = (f & 1) ? f | (int64_t)(rnd() & ~(uint64_t)31) : f;\n"
+    "      int64_t a = am_uikit_s_press_plan(ph, ff, o);\n"
+    "      if (ph < 0 || ph > 2) { CHK(a == -1, 155); continue; }\n"
+    "      ref_press(ph, (int)(f & 1), (f & 2) != 0, (f & 4) != 0, (f & 8) != 0, (f & 16) != 0, &e);\n"
+    "      CHK(same_press(a, o, &e), 156);\n"
+    "    }\n"
+    "  CHK(am_uikit_s_press_plan(0, 0, NULL) == -1 && am_uikit_s_press_plan(INT64_MIN, 0, o) == -1, 157);\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Every `am_uikit_s_*` prototype line (int64_t / double returns) in an emitted header, in order.
 (def- uikit-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
   (cond
@@ -1945,7 +2153,7 @@
   (if (null protos) miss
     (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 33 hidden.
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 36 hidden.
 (def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
@@ -1967,7 +2175,7 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 33 hidden, header parity)"))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 36 hidden, header parity)"))
            (uikit-target-loop alien src wd (cdr xs))))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
@@ -1989,20 +2197,21 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 33))
-       (progn (print-err (cat "[FAIL] uikit header: expected 33 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 36))
+       (progn (print-err (cat "[FAIL] uikit header: expected 36 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (33 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (36 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
 (def- uikit-drv-src ((prelude str)) -> str
   (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (uikit-drv-ref-5)
-       (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (uikit-drv-chk-5)))
+       (uikit-drv-ref-6) (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (uikit-drv-chk-5)
+       (uikit-drv-chk-6)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
 (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -2234,7 +2443,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 33 hidden, AMC header scan,"
+                                " am_uikit_leaf_s 7 targets, 36 hidden, AMC header scan,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
