@@ -52,6 +52,7 @@
 #define RT_CUDA_TBE_F32_PTX_SRC ""
 #define RT_CUDA_TBE_HALF_PTX_SRC ""
 #define RT_CUDA_CR8_EW_PTX_SRC ""
+#define RT_CUDA_TBE_SR_PTX_SRC ""
 #endif
 
 /* The body appended to RT_CUDA_PLAN_RECSYS_PTX. Inside the runtime (rt_common.h included first) it carries both
@@ -83,7 +84,8 @@ typedef struct RtTbeFastFns {
     CUfunction fwd4, fwd8, owner, keys, hist, scan, scatter, heads, upd4, upd8, long4, long8;
     /* CR8-W3 16-bit tables, [0] bf16 / [1] f16; half is set when all ten resolved. */
     CUfunction fwdh[2], upd4h[2], upd8h[2], long4h[2], long8h[2];
-    bool half;
+    CUfunction upd4hsr[2], upd8hsr[2], long4hsr[2], long8hsr[2], pr_sr;
+    bool half, half_sr;
     CUfunction silu; /* CR8-W3 in-place SiLU of the cuBLASLt silu_bias epilogue (optional) */
 } RtTbeFastFns;
 
@@ -113,34 +115,47 @@ __attribute__((unused)) static int rt_tbe_fast_mode(void) {
     return m < 0 ? 0 : (int)m;
 }
 
+/* Binds n named PTX entries from mod into dst[0..n-1]; returns false if any lookup fails. */
+static bool rt_tbe_bind_syms(RtState *st, CUmodule mod, CUfunction **dst, const char *const *names, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (st->cu.cuModuleGetFunction(dst[i], mod, names[i]) != CUDA_SUCCESS || !*dst[i]) return false;
+    return true;
+}
+
+/* Binds the 8 half-precision (bf16/f16 x v4/v8 x update/long) backward kernels with suffix sfx ("" or "_sr"). */
+static bool rt_tbe_bind_half(RtState *st, CUmodule mod, CUfunction u4[2], CUfunction u8[2],
+                             CUfunction l4[2], CUfunction l8[2], const char *sfx) {
+    const char *dt[2] = { "bf16", "f16" }, *pfx[4] = { "update_v4", "update_v8", "long_v4", "long_v8" };
+    CUfunction *dst[4] = { u4, u8, l4, l8 };
+    char nm[64];
+    for (int k = 0; k < 4; ++k)
+        for (int d = 0; d < 2; ++d) {
+            snprintf(nm, sizeof(nm), "alien_tbe_bwd_%s_%s%s", pfx[k], dt[d], sfx);
+            if (st->cu.cuModuleGetFunction(&dst[k][d], mod, nm) != CUDA_SUCCESS || !dst[k][d]) return false;
+        }
+    return true;
+}
+
 /* Resolves the fast entries of a freshly loaded plan_recsys module for st (called by
  * rt_cuda_ensure_plan_recsys_mod, and by rt_tbe_fast_select on a miss). A module without them leaves st with
  * no entry. Returns whether all 12 resolved; out (optional) receives them even if a later bind evicts the entry. */
 __attribute__((unused)) static bool rt_tbe_fast_bind(RtState *st, CUmodule mod, RtTbeFastFns *out) {
     RtTbeFastFns fn;
     memset(&fn, 0, sizeof(fn));
-    struct { CUfunction *f; const char *name; } tab[] = {
-        { &fn.fwd4, "alien_tbe_fwd_v4" }, { &fn.fwd8, "alien_tbe_fwd_v8" }, { &fn.owner, "alien_tbe_bwd_owner" },
-        { &fn.keys, "alien_tbe_bwd_keys" },
-        { &fn.hist, "alien_tbe_rs_hist" }, { &fn.scan, "alien_tbe_rs_scan" },
-        { &fn.scatter, "alien_tbe_rs_scatter" }, { &fn.heads, "alien_tbe_bwd_heads" },
-        { &fn.upd4, "alien_tbe_bwd_update_v4" }, { &fn.upd8, "alien_tbe_bwd_update_v8" },
-        { &fn.long4, "alien_tbe_bwd_long_v4" }, { &fn.long8, "alien_tbe_bwd_long_v8" },
-    };
-    struct { CUfunction *f; const char *name; } half[] = {
-        { &fn.fwdh[0], "alien_tbe_fwd_bf16" }, { &fn.fwdh[1], "alien_tbe_fwd_f16" },
-        { &fn.upd4h[0], "alien_tbe_bwd_update_v4_bf16" }, { &fn.upd8h[0], "alien_tbe_bwd_update_v8_bf16" },
-        { &fn.upd4h[1], "alien_tbe_bwd_update_v4_f16" }, { &fn.upd8h[1], "alien_tbe_bwd_update_v8_f16" },
-        { &fn.long4h[0], "alien_tbe_bwd_long_v4_bf16" }, { &fn.long8h[0], "alien_tbe_bwd_long_v8_bf16" },
-        { &fn.long4h[1], "alien_tbe_bwd_long_v4_f16" }, { &fn.long8h[1], "alien_tbe_bwd_long_v8_f16" },
-    };
-    bool ok = mod != NULL && st->cu.cuModuleGetFunction != NULL;
-    for (size_t i = 0; ok && i < sizeof(tab) / sizeof(tab[0]); ++i)
-        ok = st->cu.cuModuleGetFunction(tab[i].f, mod, tab[i].name) == CUDA_SUCCESS && *tab[i].f;
+    CUfunction *f32_p[12] = { &fn.fwd4, &fn.fwd8, &fn.owner, &fn.keys, &fn.hist, &fn.scan,
+                              &fn.scatter, &fn.heads, &fn.upd4, &fn.upd8, &fn.long4, &fn.long8 };
+    const char *f32_n[12] = { "alien_tbe_fwd_v4", "alien_tbe_fwd_v8", "alien_tbe_bwd_owner", "alien_tbe_bwd_keys",
+                              "alien_tbe_rs_hist", "alien_tbe_rs_scan", "alien_tbe_rs_scatter", "alien_tbe_bwd_heads",
+                              "alien_tbe_bwd_update_v4", "alien_tbe_bwd_update_v8",
+                              "alien_tbe_bwd_long_v4", "alien_tbe_bwd_long_v8" };
+    CUfunction *fh_p[2] = { &fn.fwdh[0], &fn.fwdh[1] };
+    const char *fh_n[2] = { "alien_tbe_fwd_bf16", "alien_tbe_fwd_f16" };
+    bool ok = mod != NULL && st->cu.cuModuleGetFunction != NULL && rt_tbe_bind_syms(st, mod, f32_p, f32_n, 12);
     /* The 16-bit entries are optional: a module without them keeps the f32 kernels (half stays false). */
-    fn.half = ok;
-    for (size_t i = 0; fn.half && i < sizeof(half) / sizeof(half[0]); ++i)
-        fn.half = st->cu.cuModuleGetFunction(half[i].f, mod, half[i].name) == CUDA_SUCCESS && *half[i].f;
+    fn.half = ok && rt_tbe_bind_syms(st, mod, fh_p, fh_n, 2) &&
+              rt_tbe_bind_half(st, mod, fn.upd4h, fn.upd8h, fn.long4h, fn.long8h, "");
+    fn.half_sr = fn.half && rt_tbe_bind_half(st, mod, fn.upd4hsr, fn.upd8hsr, fn.long4hsr, fn.long8hsr, "_sr");
+    if (ok && st->cu.cuModuleGetFunction(&fn.pr_sr, mod, "alien_pr_tbe_adagrad_sr") != CUDA_SUCCESS) fn.pr_sr = NULL;
     if (ok && st->cu.cuModuleGetFunction(&fn.silu, mod, "alien_cr8_silu_ip") != CUDA_SUCCESS) fn.silu = NULL;
     pthread_mutex_lock(&g_rt_tbe_fast_mu);
     int hit = -1;
@@ -231,12 +246,13 @@ _Static_assert(sizeof(RcfSiluPlan) == 16 && RCF_O(RcfSiluPlan, dti, 0) && RCF_O(
 
 /* Resolves the fast functions for an eligible call. Returns 1 (use them), 0 (scalar path) or -1
  * (strict mode: eligible but unavailable, error set). */
-static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, RtTbeFastFns *fn,
+static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, bool sr, RtTbeFastFns *fn,
                               char *errcode, char *errbuf, size_t errsz) {
     int mode = rt_tbe_fast_mode();
     if (mode == 0 || !eligible) return 0;
-    if (rt_tbe_fast_lookup(st, fn) && (!half || fn->half)) return 1;
-    if (st->cu.plan_recsys_mod && rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, fn) && (!half || fn->half)) return 1;
+    if (rt_tbe_fast_lookup(st, fn) && (!half || fn->half) && (!sr || fn->half_sr)) return 1;
+    if (st->cu.plan_recsys_mod && rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, fn) &&
+        (!half || fn->half) && (!sr || fn->half_sr)) return 1;
     if (mode == 2) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "ALIEN_ML_TBE_FAST=2: fast TBE kernels unavailable");
         return -1;
@@ -263,7 +279,7 @@ static int rt_tbe_fast_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const
         return -1;
     }
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, frc > 0, frc > 0 && fp.hi >= 0, &fn, errcode, errbuf, errsz);
+    int sel = rt_tbe_fast_select(st, frc > 0, frc > 0 && fp.hi >= 0, false, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
     int64_t L = idx->numel, R = fp.nr;
     int32_t mi = mode, i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64, bo64 = bo->dtype == DT_I64,
@@ -292,7 +308,8 @@ typedef struct RtTbeFastBwdArgs {
     const RtSlot *dout, *ro, *idx, *bo, *psw;
     int64_t B, T, D, R;
     float lr, eps, wd, inv_d;
-    int mode;
+    int mode, sr_mode;
+    uint32_t sr_k0, sr_k1;
 } RtTbeFastBwdArgs;
 
 /* Stream-ordered launch chain: owner, keys, passes x (hist, scan, scatter), heads, update, long runs. */
@@ -332,15 +349,22 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
     if (!rt_pr_launch(st, fn->heads, (unsigned int)lo->gh, 1u, 1u, 256u, 1u, 0u, pd, "TBE_BWD fast heads", errcode, errbuf, errsz))
         return false;
     CUdeviceptr lng = base + lo->lng, nlong = base + lo->cnt + 8u;
-    void *pu[16] = { &pw, &pacc, &kin, &vin, &heads, &p_cnt, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi, &lng, &nlong };
+    bool use_sr = (a->sr_mode == 1 && a->w->dtype != DT_F32);
+    uint32_t k0 = a->sr_k0, k1 = a->sr_k1;
+    void *pu[18] = { &pw, &pacc, &kin, &vin, &heads, &p_cnt, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi,
+                     &lng, &nlong, &k0, &k1 };
     CUfunction utab[6] = { fn->upd4, fn->upd8, fn->upd4h[0], fn->upd8h[0], fn->upd4h[1], fn->upd8h[1] };
     CUfunction ltab[6] = { fn->long4, fn->long8, fn->long4h[0], fn->long8h[0], fn->long4h[1], fn->long8h[1] };
-    if (!rt_pr_launch(st, utab[lo->kern_sel], (unsigned int)lo->ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update",
+    int hi = (int)(lo->kern_sel - 2) >> 1, v8 = (int)(lo->kern_sel - 2) & 1;
+    CUfunction uf = use_sr ? (v8 ? fn->upd8hsr[hi] : fn->upd4hsr[hi]) : utab[lo->kern_sel];
+    CUfunction lf = use_sr ? (v8 ? fn->long8hsr[hi] : fn->long4hsr[hi]) : ltab[lo->kern_sel];
+    if (!rt_pr_launch(st, uf, (unsigned int)lo->ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update",
                       errcode, errbuf, errsz))
         return false;
     if (mutated) *mutated = true;
-    void *pl[15] = { &pw, &pacc, &kin, &vin, &lng, &nlong, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi, &S };
-    return lo->lctas == 0 || rt_pr_launch(st, ltab[lo->kern_sel], (unsigned int)lo->lctas, 1u, 1u, 256u, 1u, 0u, pl,
+    void *pl[17] = { &pw, &pacc, &kin, &vin, &lng, &nlong, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi,
+                     &S, &k0, &k1 };
+    return lo->lctas == 0 || rt_pr_launch(st, lf, (unsigned int)lo->lctas, 1u, 1u, 256u, 1u, 0u, pl,
                                           "TBE_BWD fast long runs", errcode, errbuf, errsz);
 }
 
@@ -355,7 +379,8 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
     if (brc == 0 || rt_tbe_fast_mode() == 0) return 0;
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return -1;
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, true, lo.hi >= 0, &fn, errcode, errbuf, errsz);
+    bool use_sr = (a->sr_mode == 1 && a->w->dtype != DT_F32);
+    int sel = rt_tbe_fast_select(st, true, lo.hi >= 0, use_sr, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
     int cnt_slot = -1, tmp_slot = -1;
     uint64_t tmp_h = 0;

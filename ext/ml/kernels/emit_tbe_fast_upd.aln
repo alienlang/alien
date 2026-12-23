@@ -7,7 +7,8 @@
   (import ptx_emit_cabi :as cg)
   (import emit_p1b_util :as pu)
   (import emit_tbe_fast_fwd :as fwd)
-  (export k-tbe-bwd-update k-tbe-bwd-long)
+  (import emit_tbe_sr :as sr)
+  (export k-tbe-bwd-update k-tbe-bwd-long k-tbe-bwd-update-sr k-tbe-bwd-long-sr)
 
   ;; Emits shared lane setup for update/long kernels (group geom, p1/p2, c0/c1, row_b, n16, umask, wdp).
   (def- emit-upd-setup ((wkind sym)) -> (list any)
@@ -106,6 +107,44 @@
                                  (list (funcall pk2 "w4" "w5") (funcall pk2 "w6" "w7"))))
             nil)))))
 
+  ;; Emits 4-wide Philox-4x32-10 SR pack + store for (v0..v3) at block index blk-e and offset off-e.
+  (def- emit-sr-chunk4 ((wkind sym) (guard-e any) (blk-e any) (off-e any)
+                        (v0 str) (v1 str) (v2 str) (v3 str)) -> (list any)
+    (let* ((tag (cg/c-lit 'u32 (if (eq wkind 'bf16) 1397899846 1397900849)))
+           (cvt (lambda ((dst str) (v str) (rn str)) -> (list any)
+                  (if (eq wkind 'bf16)
+                    (sr/stmt-f32-to-bf16-sr dst (cg/c-var 'f32 v) (cg/c-var 'u32 rn))
+                    (sr/stmt-f32-to-f16-sr dst (cg/c-var 'f32 v) (cg/c-var 'u32 rn))))))
+      (list
+        (cg/c-if guard-e
+          (append
+            (sr/stmt-philox-4x32-10-4w blk-e (cg/c-var 'u32 "row") (cg/c-lit 'u32 0) tag
+                                       (cg/c-var 'u32 "sr_k0") (cg/c-var 'u32 "sr_k1"))
+            (funcall cvt "sh0" v0 "pr0")
+            (funcall cvt "sh1" v1 "pr1")
+            (funcall cvt "sh2" v2 "pr2")
+            (funcall cvt "sh3" v3 "pr3")
+            (list
+              (cg/c-stv 'global 'u32 2 (cg/c-ptr-add (cg/c-var 'u64 "wbase") off-e)
+                        (list (cg/c-pack-b32-u16 (cg/c-var 'u16 "sh0") (cg/c-var 'u16 "sh1"))
+                              (cg/c-pack-b32-u16 (cg/c-var 'u16 "sh2") (cg/c-var 'u16 "sh3"))))))
+          nil))))
+
+  ;; Stores updated weights w0..w3 (and w4..w7 when v8-p) via Philox-4x32-10 SR (bf16/f16).
+  (def- emit-weight-store-sr ((wkind sym) (v8-p bool)) -> (list any)
+    (append
+      (list
+        (cg/c-let "pr0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "pr1" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-let "pr2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "pr3" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-let "sh0" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "sh1" 'u16 (cg/c-lit 'u16 0))
+        (cg/c-let "sh2" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "sh3" 'u16 (cg/c-lit 'u16 0)))
+      (emit-sr-chunk4 wkind (cg/c-var 'bool "p1") (cg/c-var 'u32 "glane") (cg/c-var 'u64 "wc0")
+                      "w0" "w1" "w2" "w3")
+      (if v8-p
+        (emit-sr-chunk4 wkind (cg/c-var 'bool "p2") (cg/c-var 'u32 "gl1") (cg/c-var 'u64 "wc1")
+                        "w4" "w5" "w6" "w7")
+        nil)))
+
   ;; Computes effective gradients ge0..7 and exact 16-lane CPU-order sum-of-squares into sum.
   (def- emit-adagrad-sqsum ((v8-p bool)) -> (list any)
     (let* ((gmask (cg/c-var 'u32 "gmask"))
@@ -194,7 +233,7 @@
               (cg/c-set "sum" 'f32 (cg/c-binop 'f32 'add sum (cg/c-shfl 'f32 'idx (cg/c-var 'f32 "pk3") (cg/c-var 'u32 "toff") shfl-c gmask)))))))))
 
   ;; Updates accumulator and applies RowWiseAdagrad weight step with non-finite fallback.
-  (def- emit-adagrad-apply ((wkind sym) (v8-p bool)) -> (list any)
+  (def- emit-adagrad-apply ((wkind sym) (v8-p bool) (sr-p bool)) -> (list any)
     (let* ((gmask (cg/c-var 'u32 "gmask"))
            (lr (cg/c-var 'f32 "lr"))
            (eps (cg/c-var 'f32 "eps"))
@@ -274,11 +313,11 @@
                       (list (funcall w-upd "w4" "ge4" nil) (funcall w-upd "w5" "ge5" nil)
                             (funcall w-upd "w6" "ge6" nil) (funcall w-upd "w7" "ge7" nil))
                       nil))))
-              (emit-weight-store wkind v8-p))
+              (if sr-p (emit-weight-store-sr wkind v8-p) (emit-weight-store wkind v8-p)))
             nil)))))
 
-  ;; Builds alien_tbe_bwd_update_{v4,v8}[_{bf16,f16}]: group per row run, defers runs >= 128 to long list.
-  (def k-tbe-bwd-update ((name str) (v8-p bool) (wkind sym)) -> any
+  ;; Builds alien_tbe_bwd_update_{v4,v8}[_{bf16,f16}[_sr]]: group per row run, defers runs >= 128.
+  (def- k-tbe-bwd-update-core ((name str) (v8-p bool) (wkind sym) (sr-p bool)) -> any
     (let ((run-i (cg/c-var 'u64 "run_i"))
           (run-n (cg/c-var 'u64 "run_n"))
           (rstride (cg/c-var 'u64 "rstride"))
@@ -301,12 +340,14 @@
           (sc (cg/c-var 'f32 "sc")))
       (cg/make-cabikernel
         name
-        (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "key") (cg/cparam-ptr "val")
-              (cg/cparam-ptr "heads") (cg/cparam-ptr "cnt") (cg/cparam-ptr "dout")
-              (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "D" 'u32)
-              (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32)
-              (cg/cparam-scalar "wd" 'f32) (cg/cparam-scalar "inv_d" 'f32) (cg/cparam-scalar "lg" 'i32)
-              (cg/cparam-ptr "long") (cg/cparam-ptr "nlong"))
+        (append
+          (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "key") (cg/cparam-ptr "val")
+                (cg/cparam-ptr "heads") (cg/cparam-ptr "cnt") (cg/cparam-ptr "dout")
+                (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "D" 'u32)
+                (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32)
+                (cg/cparam-scalar "wd" 'f32) (cg/cparam-scalar "inv_d" 'f32) (cg/cparam-scalar "lg" 'i32)
+                (cg/cparam-ptr "long") (cg/cparam-ptr "nlong"))
+          (if sr-p (list (cg/cparam-scalar "sr_k0" 'u32) (cg/cparam-scalar "sr_k1" 'u32)) nil))
         nil nil nil
         (append
           (emit-upd-setup wkind)
@@ -402,11 +443,19 @@
                                 nil)))
                           (cg/c-set "more" 'bool (cg/c-cmp 'eq 'u32 m g))
                           (cg/c-set "cur" 'u32 (cg/c-binop 'u32 'add cur g)))))
-                    (emit-adagrad-apply wkind v8-p)))
+                    (emit-adagrad-apply wkind v8-p sr-p)))
                 (cg/c-set "run_i" 'u64 (cg/c-binop 'u64 'add run-i rstride)))))))))
 
-  ;; Builds alien_tbe_bwd_long_{v4,v8}[_{bf16,f16}]: CTA-per-hot-run staging in lr_buf + exact Adagrad.
-  (def k-tbe-bwd-long ((name str) (v8-p bool) (wkind sym)) -> any
+  ;; Builds RNE alien_tbe_bwd_update_{v4,v8}[_{bf16,f16}].
+  (def k-tbe-bwd-update ((name str) (v8-p bool) (wkind sym)) -> any
+    (k-tbe-bwd-update-core name v8-p wkind nil))
+
+  ;; Builds Philox-4x32-10 SR alien_tbe_bwd_update_{v4,v8}_{bf16,f16}_sr.
+  (def k-tbe-bwd-update-sr ((name str) (v8-p bool) (wkind sym)) -> any
+    (k-tbe-bwd-update-core name v8-p wkind t))
+
+  ;; Builds alien_tbe_bwd_long_{v4,v8}[_{bf16,f16}[_sr]]: CTA-per-hot-run staging + exact Adagrad.
+  (def- k-tbe-bwd-long-core ((name str) (v8-p bool) (wkind sym) (sr-p bool)) -> any
     (let ((tid (cg/c-var 'u32 "tid"))
           (nt (cg/c-var 'u32 "nt"))
           (ri (cg/c-var 'u32 "ri"))
@@ -426,12 +475,14 @@
           (g (cg/c-var 'u32 "G")))
       (cg/make-cabikernel
         name
-        (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "key") (cg/cparam-ptr "val")
-              (cg/cparam-ptr "long") (cg/cparam-ptr "nlong") (cg/cparam-ptr "dout")
-              (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "D" 'u32)
-              (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32)
-              (cg/cparam-scalar "wd" 'f32) (cg/cparam-scalar "inv_d" 'f32)
-              (cg/cparam-scalar "lg" 'i32) (cg/cparam-scalar "S" 'u32))
+        (append
+          (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "key") (cg/cparam-ptr "val")
+                (cg/cparam-ptr "long") (cg/cparam-ptr "nlong") (cg/cparam-ptr "dout")
+                (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "D" 'u32)
+                (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32)
+                (cg/cparam-scalar "wd" 'f32) (cg/cparam-scalar "inv_d" 'f32)
+                (cg/cparam-scalar "lg" 'i32) (cg/cparam-scalar "S" 'u32))
+          (if sr-p (list (cg/cparam-scalar "sr_k0" 'u32) (cg/cparam-scalar "sr_k1" 'u32)) nil))
         nil nil
         (list (cg/csmem-static "lr_buf" 16 16384) (cg/csmem-static "lr_v" 16 512))
         (append
@@ -542,4 +593,12 @@
                         (cg/c-sync 0)
                         (cg/c-set "more" 'bool (cg/c-cmp 'eq 'u32 m (cg/c-var 'u32 "S")))
                         (cg/c-set "cur" 'u32 (cg/c-binop 'u32 'add cur (cg/c-var 'u32 "S"))))))
-                  (cg/c-if is-g0 (emit-adagrad-apply wkind v8-p) nil))))))))))
+                  (cg/c-if is-g0 (emit-adagrad-apply wkind v8-p sr-p) nil)))))))))
+
+  ;; Builds RNE alien_tbe_bwd_long_{v4,v8}[_{bf16,f16}].
+  (def k-tbe-bwd-long ((name str) (v8-p bool) (wkind sym)) -> any
+    (k-tbe-bwd-long-core name v8-p wkind nil))
+
+  ;; Builds Philox-4x32-10 SR alien_tbe_bwd_long_{v4,v8}_{bf16,f16}_sr.
+  (def k-tbe-bwd-long-sr ((name str) (v8-p bool) (wkind sym)) -> any
+    (k-tbe-bwd-long-core name v8-p wkind t)))

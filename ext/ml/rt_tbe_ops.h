@@ -297,17 +297,10 @@ static void rt_tbe_scratch_free(RtState *st) {
     if (!st || !st->tbe_scratch) return;
     RtTbeScratch *sc = (RtTbeScratch *)st->tbe_scratch;
     for (int r = 0; r < RT_POOL_MAX_THREADS; ++r) {
-        free(sc->thr[r].ht_keys);
-        free(sc->thr[r].ht_vals);
-        free(sc->thr[r].active_rows);
-        free(sc->thr[r].active_grads);
-        free(sc->thr[r].wf32);
+        RtTbeThreadArena *a = &sc->thr[r];
+        free(a->ht_keys); free(a->ht_vals); free(a->active_rows); free(a->active_grads); free(a->wf32);
     }
-    free(sc->nnz_by_t);
-    free(sc->cap_by_t);
-    free(sc->order);
-    free(sc->owner_by_ord);
-    free(sc->thr_tables);
+    free(sc->nnz_by_t); free(sc->cap_by_t); free(sc->order); free(sc->owner_by_ord); free(sc->thr_tables);
     free(sc);
     st->tbe_scratch = NULL;
 }
@@ -324,33 +317,21 @@ static RtTbeScratch *rt_tbe_scratch_get(RtState *st) {
     return (RtTbeScratch *)st->tbe_scratch;
 }
 
+#define RT_TBE_GROW(T, fld, capf, nc, nb) do { \
+    if (nc) { T *p_ = (T *)malloc((size_t)(nb)); if (!p_) return false; \
+              free(fld); (fld) = p_; (capf) = (size_t)(nc); } \
+} while (0)
+
 static bool rt_tbe_scratch_ensure_tables(RtTbeScratch *sc, size_t need_t) {
     W7TbeGrowPlan pl = {0};
     int64_t rc = w7_tbe_plan_tables_grow((int64_t)sc->t_cap, (int64_t)need_t, (uint8_t *)&pl, (int64_t)sizeof(pl));
     if (rc <= 0) return rc == 0;
-    int64_t *a = (int64_t *)malloc((size_t)pl.b0);
-    int64_t *b = (int64_t *)malloc((size_t)pl.b0);
-    int64_t *c = (int64_t *)malloc((size_t)pl.b0);
+    int64_t *a = (int64_t *)malloc((size_t)pl.b0), *b = (int64_t *)malloc((size_t)pl.b0);
+    int64_t *c = (int64_t *)malloc((size_t)pl.b0), *e = (int64_t *)malloc((size_t)pl.b0);
     int *d = (int *)malloc((size_t)pl.b1);
-    int64_t *e = (int64_t *)malloc((size_t)pl.b0);
-    if (!a || !b || !c || !d || !e) {
-        free(a);
-        free(b);
-        free(c);
-        free(d);
-        free(e);
-        return false;
-    }
-    free(sc->nnz_by_t);
-    free(sc->cap_by_t);
-    free(sc->order);
-    free(sc->owner_by_ord);
-    free(sc->thr_tables);
-    sc->nnz_by_t = a;
-    sc->cap_by_t = b;
-    sc->order = c;
-    sc->owner_by_ord = d;
-    sc->thr_tables = e;
+    if (!a || !b || !c || !d || !e) { free(a); free(b); free(c); free(d); free(e); return false; }
+    free(sc->nnz_by_t); free(sc->cap_by_t); free(sc->order); free(sc->owner_by_ord); free(sc->thr_tables);
+    sc->nnz_by_t = a; sc->cap_by_t = b; sc->order = c; sc->owner_by_ord = d; sc->thr_tables = e;
     sc->t_cap = (size_t)pl.c0;
     return true;
 }
@@ -361,46 +342,20 @@ static bool rt_tbe_thread_arena_ensure(RtTbeThreadArena *ta, size_t ht_cap,
     if (w7_tbe_plan_arena_grow((int64_t)ta->ht_cap, (int64_t)ta->active_rows_cap,
                                (int64_t)ta->active_grads_cap, (int64_t)ta->wf32_cap,
                                (int64_t)ht_cap, (int64_t)need_rows, (int64_t)need_grads,
-                               (int64_t)need_wf32, (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+                               (int64_t)need_wf32, (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0)
         return false;
-    }
     if (pl.c0) {
-        int64_t *nk = (int64_t *)malloc((size_t)pl.b0);
-        int64_t *nv = (int64_t *)malloc((size_t)pl.b0);
-        if (!nk || !nv) {
-            free(nk);
-            free(nv);
-            return false;
-        }
-        free(ta->ht_keys);
-        free(ta->ht_vals);
-        ta->ht_keys = nk;
-        ta->ht_vals = nv;
-        ta->ht_cap = (size_t)pl.c0;
+        int64_t *nk = (int64_t *)malloc((size_t)pl.b0), *nv = (int64_t *)malloc((size_t)pl.b0);
+        if (!nk || !nv) { free(nk); free(nv); return false; }
+        free(ta->ht_keys); free(ta->ht_vals);
+        ta->ht_keys = nk; ta->ht_vals = nv; ta->ht_cap = (size_t)pl.c0;
     }
-    if (pl.c1) {
-        int64_t *nr = (int64_t *)malloc((size_t)pl.b1);
-        if (!nr) return false;
-        free(ta->active_rows);
-        ta->active_rows = nr;
-        ta->active_rows_cap = (size_t)pl.c1;
-    }
-    if (pl.c2) {
-        float *ng = (float *)malloc((size_t)pl.b2);
-        if (!ng) return false;
-        free(ta->active_grads);
-        ta->active_grads = ng;
-        ta->active_grads_cap = (size_t)pl.c2;
-    }
-    if (pl.c3) {
-        float *nw = (float *)malloc((size_t)pl.b3);
-        if (!nw) return false;
-        free(ta->wf32);
-        ta->wf32 = nw;
-        ta->wf32_cap = (size_t)pl.c3;
-    }
+    RT_TBE_GROW(int64_t, ta->active_rows, ta->active_rows_cap, pl.c1, pl.b1);
+    RT_TBE_GROW(float, ta->active_grads, ta->active_grads_cap, pl.c2, pl.b2);
+    RT_TBE_GROW(float, ta->wf32, ta->wf32_cap, pl.c3, pl.b3);
     return true;
 }
+#undef RT_TBE_GROW
 
 /* -------------------------------------------------------------------------
  * Counter-Based Philox-4x32-10 PRNG & Stochastic Rounding (BF16 / FP16)
@@ -574,7 +529,7 @@ static inline __m256i rt_avx512_f32_to_bf16_sr(__m512 vf, __m512i vrnd) {
     __m512i res32 = _mm512_srli_epi32(vsum, 16);
     __m512i raw_hi = _mm512_srli_epi32(vu, 16);
     res32 = _mm512_mask_mov_epi32(res32, inf_m, raw_hi);
-    res32 = _mm512_mask_mov_epi32(res32, nan_m, _mm512_or_si512(raw_hi, _mm512_set1_epi32(0x0040)));
+    res32 = _mm512_mask_mov_epi32(res32, nan_m, _mm512_set1_epi32(0x7FC0));
     return _mm512_cvtepi32_epi16(res32);
 }
 
@@ -1242,45 +1197,24 @@ static inline void rt_tbe_accum_grad(float *gdst, const float *gsrc, int64_t D, 
 #if defined(__AVX512F__)
 static inline void rt_tbe_load64_avx512(const void *w_base, RtDtype w_dtype, int64_t row,
                                         __m512 *w0, __m512 *w1, __m512 *w2, __m512 *w3) {
-    if (w_dtype == DT_F32) {
-        const float *wr = (const float *)w_base + row * 64;
-        *w0 = _mm512_loadu_ps(wr);
-        *w1 = _mm512_loadu_ps(wr + 16);
-        *w2 = _mm512_loadu_ps(wr + 32);
-        *w3 = _mm512_loadu_ps(wr + 48);
-    } else if (w_dtype == DT_BF16) {
-        const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-        *w0 = rt_avx512_load_bf16_as_f32(w16);
-        *w1 = rt_avx512_load_bf16_as_f32(w16 + 16);
-        *w2 = rt_avx512_load_bf16_as_f32(w16 + 32);
-        *w3 = rt_avx512_load_bf16_as_f32(w16 + 48);
-    } else {
-        const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-        *w0 = rt_avx512_load_f16_as_f32(w16);
-        *w1 = rt_avx512_load_f16_as_f32(w16 + 16);
-        *w2 = rt_avx512_load_f16_as_f32(w16 + 32);
-        *w3 = rt_avx512_load_f16_as_f32(w16 + 48);
+    __m512 *dst[4] = { w0, w1, w2, w3 };
+    for (int k = 0; k < 4; ++k) {
+        if (w_dtype == DT_F32) *dst[k] = _mm512_loadu_ps((const float *)w_base + row * 64 + k * 16);
+        else if (w_dtype == DT_BF16) *dst[k] = rt_avx512_load_bf16_as_f32((const uint16_t *)w_base + row * 64 + k * 16);
+        else *dst[k] = rt_avx512_load_f16_as_f32((const uint16_t *)w_base + row * 64 + k * 16);
     }
 }
 #endif
 
 static inline void rt_tbe_load_w16_f32(float *wr, const uint16_t *w16_row, RtDtype w_dtype, int64_t D) {
     int64_t dl = 0;
-    if (w_dtype == DT_BF16) {
+    bool bf = (w_dtype == DT_BF16);
 #if defined(__AVX512F__)
-        for (; dl + 16 <= D; dl += 16) {
-            _mm512_storeu_ps(wr + dl, rt_avx512_load_bf16_as_f32(w16_row + dl));
-        }
+    for (; dl + 16 <= D; dl += 16)
+        _mm512_storeu_ps(wr + dl, bf ? rt_avx512_load_bf16_as_f32(w16_row + dl)
+                                     : rt_avx512_load_f16_as_f32(w16_row + dl));
 #endif
-        for (; dl < D; ++dl) wr[dl] = rt_bf16_to_f32(w16_row[dl]);
-    } else {
-#if defined(__AVX512F__)
-        for (; dl + 16 <= D; dl += 16) {
-            _mm512_storeu_ps(wr + dl, rt_avx512_load_f16_as_f32(w16_row + dl));
-        }
-#endif
-        for (; dl < D; ++dl) wr[dl] = rt_f16_to_f32(w16_row[dl]);
-    }
+    for (; dl < D; ++dl) wr[dl] = bf ? rt_bf16_to_f32(w16_row[dl]) : rt_f16_to_f32(w16_row[dl]);
 }
 
 /* Applies one RowWiseAdagrad row update for f32, bf16, or f16 weights with
@@ -1361,39 +1295,23 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
                 _mm512_storeu_ps(wr + 16, w1);
                 _mm512_storeu_ps(wr + 32, w2);
                 _mm512_storeu_ps(wr + 48, w3);
-            } else if (w_dtype == DT_BF16) {
-                uint16_t *w16 = (uint16_t *)w_base + row * 64;
-                if (sr_mode == 0) {
-                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_bf16_rne(w0));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_bf16_rne(w1));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_bf16_rne(w2));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_bf16_rne(w3));
-                } else {
-                    __m512i rnd[4];
-                    rt_tbe_philox4x32_10_x16_avx512(0u, (uint32_t)((uint64_t)row & 0xFFFFFFFFu),
-                                                    (uint32_t)((uint64_t)row >> 32), UINT32_C(0x53524246),
-                                                    sr_k0, sr_k1, rnd);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_bf16_sr(w0, rnd[0]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_bf16_sr(w1, rnd[1]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_bf16_sr(w2, rnd[2]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_bf16_sr(w3, rnd[3]));
-                }
             } else {
                 uint16_t *w16 = (uint16_t *)w_base + row * 64;
-                if (sr_mode == 0) {
-                    _mm256_storeu_si256((__m256i *)(void *)(w16), _mm512_cvtps_ph(w0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), _mm512_cvtps_ph(w1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), _mm512_cvtps_ph(w2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), _mm512_cvtps_ph(w3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                } else {
-                    __m512i rnd[4];
+                bool is_f16 = (w_dtype == DT_F16);
+                __m512 wv[4] = { w0, w1, w2, w3 };
+                __m512i rnd[4];
+                if (sr_mode != 0)
                     rt_tbe_philox4x32_10_x16_avx512(0u, (uint32_t)((uint64_t)row & 0xFFFFFFFFu),
-                                                    (uint32_t)((uint64_t)row >> 32), UINT32_C(0x53524631),
+                                                    (uint32_t)((uint64_t)row >> 32),
+                                                    is_f16 ? UINT32_C(0x53524631) : UINT32_C(0x53524246),
                                                     sr_k0, sr_k1, rnd);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_f16_sr(w0, rnd[0]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_f16_sr(w1, rnd[1]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_f16_sr(w2, rnd[2]));
-                    _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_f16_sr(w3, rnd[3]));
+                for (int k = 0; k < 4; ++k) {
+                    __m256i h16 = sr_mode == 0
+                                      ? (is_f16 ? _mm512_cvtps_ph(wv[k], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+                                                : rt_avx512_f32_to_bf16_rne(wv[k]))
+                                      : (is_f16 ? rt_avx512_f32_to_f16_sr(wv[k], rnd[k])
+                                                : rt_avx512_f32_to_bf16_sr(wv[k], rnd[k]));
+                    _mm256_storeu_si256((__m256i *)(void *)(w16 + k * 16), h16);
                 }
             }
             return;
@@ -1418,56 +1336,30 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
 
     float sum_sq = 0.0f;
     int64_t d = 0;
-    if (wdf == 0.0f) {
-        if (D >= 16) {
-            float lanes[16];
+    if (D >= 16) {
+        float lanes[16];
 #if defined(__AVX512F__)
-            __m512 vacc = _mm512_setzero_ps();
-            for (; d + 16 <= D; d += 16) {
-                __m512 vg = _mm512_loadu_ps(gr + d);
-                vacc = _mm512_add_ps(vacc, _mm512_mul_ps(vg, vg));
-            }
-            _mm512_storeu_ps(lanes, vacc);
+        __m512 vacc = _mm512_setzero_ps(), vwd = _mm512_set1_ps(wdf);
+        for (; d + 16 <= D; d += 16) {
+            __m512 vge = _mm512_loadu_ps(gr + d);
+            if (wdf != 0.0f) vge = _mm512_add_ps(vge, _mm512_mul_ps(vwd, _mm512_loadu_ps(wr + d)));
+            vacc = _mm512_add_ps(vacc, _mm512_mul_ps(vge, vge));
+        }
+        _mm512_storeu_ps(lanes, vacc);
 #else
-            for (int k = 0; k < 16; ++k) lanes[k] = 0.0f;
-            for (; d + 16 <= D; d += 16) {
-                for (int k = 0; k < 16; ++k) {
-                    float g = gr[d + k];
-                    lanes[k] += g * g;
-                }
+        for (int k = 0; k < 16; ++k) lanes[k] = 0.0f;
+        for (; d + 16 <= D; d += 16) {
+            for (int k = 0; k < 16; ++k) {
+                float ge = (wdf == 0.0f) ? gr[d + k] : (gr[d + k] + wdf * wr[d + k]);
+                lanes[k] += ge * ge;
             }
+        }
 #endif
-            for (int k = 0; k < 16; ++k) sum_sq += lanes[k];
-        }
-        for (; d < D; ++d) sum_sq += gr[d] * gr[d];
-    } else {
-        if (D >= 16) {
-            float lanes[16];
-#if defined(__AVX512F__)
-            __m512 vacc = _mm512_setzero_ps();
-            __m512 vwd = _mm512_set1_ps(wdf);
-            for (; d + 16 <= D; d += 16) {
-                __m512 vg = _mm512_loadu_ps(gr + d);
-                __m512 vw = _mm512_loadu_ps(wr + d);
-                __m512 vge = _mm512_add_ps(vg, _mm512_mul_ps(vwd, vw));
-                vacc = _mm512_add_ps(vacc, _mm512_mul_ps(vge, vge));
-            }
-            _mm512_storeu_ps(lanes, vacc);
-#else
-            for (int k = 0; k < 16; ++k) lanes[k] = 0.0f;
-            for (; d + 16 <= D; d += 16) {
-                for (int k = 0; k < 16; ++k) {
-                    float ge = gr[d + k] + wdf * wr[d + k];
-                    lanes[k] += ge * ge;
-                }
-            }
-#endif
-            for (int k = 0; k < 16; ++k) sum_sq += lanes[k];
-        }
-        for (; d < D; ++d) {
-            float ge = gr[d] + wdf * wr[d];
-            sum_sq += ge * ge;
-        }
+        for (int k = 0; k < 16; ++k) sum_sq += lanes[k];
+    }
+    for (; d < D; ++d) {
+        float ge = (wdf == 0.0f) ? gr[d] : (gr[d] + wdf * wr[d]);
+        sum_sq += ge * ge;
     }
 
     float new_acc = (sum_sq == 0.0f) ? *acc_slot : (*acc_slot + sum_sq * inv_d);
@@ -1479,12 +1371,8 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
      * sum_sq == 0 path. */
     bool do_update = (sum_sq != 0.0f || wdf != 0.0f);
     if (!do_update) {
-        for (int64_t k = 0; k < D; ++k) {
-            if (gr[k] != 0.0f) {
-                do_update = true;
-                break;
-            }
-        }
+        for (int64_t k = 0; k < D && !do_update; ++k)
+            if (gr[k] != 0.0f) do_update = true;
     }
 
     if (do_update) {
@@ -1749,27 +1637,12 @@ static void rt_tbe_bwd_row_count_worker(void *vctx, int tid, int nthreads) {
         int64_t row_base = rt_read_idx_elem(c->row_offs, t);
         int64_t ss = rt_read_idx_elem(c->bag_offs, t * B);
         int64_t se = rt_read_idx_elem(c->bag_offs, (t + 1) * B);
-        if (idx_i64) {
-            if (pow2) {
-                for (int64_t k = ss; k < se; ++k) {
-                    count += ((((uint64_t)(row_base + idx64[k]) >> (unsigned)shift) & nt_mask) == utid);
-                }
-            } else {
-                for (int64_t k = ss; k < se; ++k) {
-                    count += ((((uint64_t)(row_base + idx64[k]) >> (unsigned)shift) % (uint64_t)nt) == utid);
-                }
-            }
-        } else {
-            if (pow2) {
-                for (int64_t k = ss; k < se; ++k) {
-                    count += ((((uint64_t)(row_base + (int64_t)idx32[k]) >> (unsigned)shift) & nt_mask) == utid);
-                }
-            } else {
-                for (int64_t k = ss; k < se; ++k) {
-                    count += ((((uint64_t)(row_base + (int64_t)idx32[k]) >> (unsigned)shift) % (uint64_t)nt) == utid);
-                }
-            }
-        }
+#define RT_TBE_CNT(IDX, MOD) \
+    for (int64_t k = ss; k < se; ++k) \
+        count += ((((uint64_t)(row_base + (IDX)) >> (unsigned)shift) MOD) == utid)
+        if (idx_i64) { if (pow2) RT_TBE_CNT(idx64[k], & nt_mask); else RT_TBE_CNT(idx64[k], % (uint64_t)nt); }
+        else { if (pow2) RT_TBE_CNT((int64_t)idx32[k], & nt_mask); else RT_TBE_CNT((int64_t)idx32[k], % (uint64_t)nt); }
+#undef RT_TBE_CNT
     }
     c->thr_nnz[tid] = count;
 }
@@ -1968,34 +1841,22 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         "invalid narrowed TBE_BWD_ADAGRAD args",
         "TBE_BWD_ADAGRAD in_place handles must not alias"
     };
-    W7TbeBwdMeta bm;
-    memset(&bm, 0, sizeof(bm));
-    bm.flags = (st->is_cuda ? 1 : 0) | (weights ? 2 : 0) | ((weights && weights->is_cuda) ? 4 : 0) |
-               ((weights && rt_slot_is_readonly(weights)) ? 8 : 0) | (row_acc ? 16 : 0) |
-               ((row_acc && row_acc->is_cuda) ? 32 : 0) | ((row_acc && rt_slot_is_readonly(row_acc)) ? 64 : 0) |
-               (dout ? 128 : 0) | ((dout && dout->is_cuda) ? 256 : 0) | (in_place ? 512 : 0) | (psw ? 1024 : 0);
-    bm.w_dt = weights ? (int64_t)weights->dtype : -1;
-    bm.acc_dt = row_acc ? (int64_t)row_acc->dtype : -1;
-    bm.dout_dt = dout ? (int64_t)dout->dtype : -1;
-    bm.w_numel = weights ? weights->numel : 0;
-    bm.acc_numel = row_acc ? row_acc->numel : 0;
-    bm.dout_numel = dout ? dout->numel : 0;
-    bm.nb = B;
-    bm.ntbl = T;
-    bm.dim = D;
-    bm.mode = mode;
-    bm.sr_mode = sr_mode;
+    W7TbeBwdMeta bm = {
+        .flags = (st->is_cuda ? 1 : 0) | (weights ? 2 : 0) | ((weights && weights->is_cuda) ? 4 : 0) |
+                 ((weights && rt_slot_is_readonly(weights)) ? 8 : 0) | (row_acc ? 16 : 0) |
+                 ((row_acc && row_acc->is_cuda) ? 32 : 0) | ((row_acc && rt_slot_is_readonly(row_acc)) ? 64 : 0) |
+                 (dout ? 128 : 0) | ((dout && dout->is_cuda) ? 256 : 0) | (in_place ? 512 : 0) | (psw ? 1024 : 0),
+        .w_dt = weights ? (int64_t)weights->dtype : -1, .acc_dt = row_acc ? (int64_t)row_acc->dtype : -1,
+        .dout_dt = dout ? (int64_t)dout->dtype : -1, .w_numel = weights ? weights->numel : 0,
+        .acc_numel = row_acc ? row_acc->numel : 0, .dout_numel = dout ? dout->numel : 0,
+        .nb = B, .ntbl = T, .dim = D, .mode = mode, .sr_mode = sr_mode
+    };
     memcpy(&bm.lr_f64, &lr, 8);
     memcpy(&bm.eps_f64, &eps, 8);
     memcpy(&bm.wd_f64, &wd, 8);
+    const RtSlot *ss[7] = { weights, row_acc, dout, row_offs, indices, bag_offs, psw };
     W7TbeSpan spans[7];
-    rt_tbe_fill_span(&spans[0], weights);
-    rt_tbe_fill_span(&spans[1], row_acc);
-    rt_tbe_fill_span(&spans[2], dout);
-    rt_tbe_fill_span(&spans[3], row_offs);
-    rt_tbe_fill_span(&spans[4], indices);
-    rt_tbe_fill_span(&spans[5], bag_offs);
-    rt_tbe_fill_span(&spans[6], psw);
+    for (int i = 0; i < 7; ++i) rt_tbe_fill_span(&spans[i], ss[i]);
     int64_t pre = w7_tbe_bwd_validate_pre((const uint8_t *)&bm, (int64_t)sizeof(bm),
                                           (const uint8_t *)spans, (int64_t)sizeof(spans));
     if (pre != 0) return TBE_ERR("ERR_INVALID_ARG", (pre >= 1 && pre <= 5) ? k_pre_msgs[pre] : k_pre_msgs[2]);
