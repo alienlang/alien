@@ -856,18 +856,18 @@ Instruction selection runs **before** register allocation and produces target MI
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
 - Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1064) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
-  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L1007)): 1 in a
+  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L998)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
   ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1553); a loop with several latches counts once, and
   an exit path laid out inside a loop counts not at all). When no candidate register is free, the scan first
   moves a lone blocking occupant to another register of its own pool that stays free for the occupant's
-  whole life ([`xa-air-ra-lx-reloc-find`](../src/air/xa_air_ra_alloc.aln#L1132), for example a `val` into a
+  whole life ([`xa-air-ra-lx-reloc-find`](../src/air/xa_air_ra_alloc.aln#L1123), for example a `val` into a
   free root register). Failing that, it evicts the occupant with the lowest spill cost per register time it
   frees from the current position, provided that density is no higher than the interval's and its cost is at
-  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2496)); a fixed-register
+  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2503)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
-  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1376)), leaving the caller-saved
+  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1367)), leaving the caller-saved
   registers to the raws. Elsewhere a `val` whose copy class has a raw member (an `l.val.bits` copy) takes
   only caller-saved register hints and is never relocated into a root register, so the raw copy keeps
   sharing its register.

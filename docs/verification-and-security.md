@@ -231,7 +231,7 @@ Verification in Alien is not theoretical: the repo's verification passes have ca
   - **Resolution & Locked Regression:** Added odd SMEM row-stride padding (`head-dim + 1` when even) in [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln), verified down to **1-way conflict-free, 0 OOB** in [`tests/ml/core/m8_formal_proofs_test.aln`](../tests/ml/core/m8_formal_proofs_test.aln).
 - **x86-64 IR & GC-Root Verification ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), post-RA checkers):**
   - **Real Issue Caught:** During x86-64 hot-cold codegen optimization, GC-root verification surfaced an **uninitialized GC-root slot** on hot paths entering `.Lhc_` bridges, where a major GC could scan garbage as a tagged pointer.
-  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/be/x64/xa_be_x64_opts_b.aln#L2142)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r1-r10/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r1-r10/r4_x64_ccw_undef_root_gc.aln).
+  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/be/x64/xa_be_x64_opts_b.aln#L2128)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r1-r10/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r1-r10/r4_x64_ccw_undef_root_gc.aln).
 - **AIR-L Optimization & Dynamic GC Liveness ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)):**
   - **Real Issue Caught:** Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes, unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness, and dead kind-contradicted guards rejected by ACR post-RA checks.
   - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/air/opt/xa_air_opt_airl_b_b.aln#L806) (`xa-air-opt-st-w8-fd-gates-p`) and exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln).
@@ -587,7 +587,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,761 public / 20,993 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,763 public / 20,996 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 132
@@ -1221,8 +1221,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
-  - **Public Theorems:** 698
-  - **Total Theorems:** 1,300
+  - **Public Theorems:** 700
+  - **Total Theorems:** 1,303
   - **Make Target / Notes:** `make verify-tv-x86` and `make verify-tv-validators` (both run by `make verify`
     and `make check`; plus `make test-tv-x86` for the
     [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
@@ -1230,7 +1230,7 @@ promotion into `.github/workflows/multi-target.yml`).
     compiler-MIR-dump lowering + real `rt_has_*` RW split + complete RX coverage across all 67..296 grounded
     stubs + live instruction-boundary `@LBL` relocations + `checkX64ElfStage3`, runtime-premise, and
     40-vector x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate; Init-only Lean 4.36.0
-    clean-room x86-64 Tier-1 107-opcode codec with bidirectional canonical round-trip proofs, concrete
+    clean-room x86-64 Tier-1 108-opcode codec with bidirectional canonical round-trip proofs, concrete
     `hw`-parameterized `LA48` operational semantics with `tzcnt_profile_invariant`,
     `formatRouteB_respects_rel`, all 9 fusion/narrowing/compaction/NOP equivalence proofs, closed packed
     ELF64 `parseElf64Packed_rx_rw_disjoint` + `parseElf64Packed_wf` + direct range-traversal
@@ -1276,14 +1276,14 @@ promotion into `.github/workflows/multi-target.yml`).
     `m4b_detect_sse42` literal tail + `rt_call_clo` boundary bitmap + true instruction-boundary
     `decodeTier2Stream` + closed exact Tier-2 allowlist + Tier-1 `checkWrSlowInst` proved for every
     `checkX64ElfStage3 = true` binary alongside the closed-CFG execution bisimulation, zero
-    `CertifiedTraceCont`/`hTraceClosed`) + exact `65/65` `xm*_pos`/`xm*_neg` atomic mutants + R5..R11 audit
+    `CertifiedTraceCont`/`hTraceClosed`) + exact `66/66` `xm*_pos`/`xm*_neg` atomic mutants + R5..R11 audit
     regressions & multi-size CFG join sweeps, H2-A standalone Rideau-Leroy register allocation validator
     `checkAllocMod_sound` with frame-lifetime slot resets + pinned final heap & `gcIdx` + framed GC roots +
     `36/36` atomic `AM` mutants + `M_slots = 135` kernel benchmark, and H2-B collision-free Red-Black
     `SymKeyTree` + `NatTrie`-indexed `O(W log N)` standalone CFG reshaping validator `checkReshapeMod_sound`
     & `checkReshapeMod_sound_air64` with exact 64-bit `BitVec` semantics, full two-way termination + mutual
     tailcall chains + fuel bounds + trace-prefix/divergence equivalence + `24/24` atomic `RM` mutants +
-    `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0 native_decide`, 698/698
+    `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0 native_decide`, 700/700
     `#print axioms` audited; clean-room design inspired by `anthropics/rattle` and Rideau & Leroy CC 2010;
     see [Alien TV x86-64 & Validators Design](designs/compiler/alien-tv-x86-validators-design.md))
 - **AlienVLM Static Arena, NaViT/M-RoPE Geometry & 3-Way Planner Parity (`bench/verify/vlm/`):**
@@ -3533,8 +3533,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **394**
-  - **Public Theorems:** **14,761**
-  - **Total Theorems:** **20,993**
+  - **Public Theorems:** **14,763**
+  - **Total Theorems:** **20,996**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

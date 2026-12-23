@@ -162,6 +162,94 @@
       "x86-64 -O2: live C parity across all arms/bounds plus fast/slow stack-canary probe"
       (cat (at r 1) (at r 2)))))
 
+;; Multi-stream high-spill kernel exercising sro-pass, remat-slot-shifts, fsl (144/389), and t0-peep/csh-post-pass.
+(def- slot-t0-src () -> str
+  (cat
+    "(def slot-t0-step ((out !u8-vec) (tbl u8-vec) (i i64) (n i64)\n"
+    "                   (oa i64) (ob i64) (oc i64) (od i64)\n"
+    "                   (ba i64) (bb i64) (bc i64) (bd i64)\n"
+    "                   (ka i64) (kb i64) (kc i64) (kd i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= i n) (fx< oa 0) (fx< ob 0) (fx< oc 0) (fx< od 0)\n"
+    "          (fx< (u8-vec-len tbl) 512) (fx< (u8-vec-len out) 1024)\n"
+    "          (fx> oa 1020) (fx> ob 1020) (fx> oc 1020) (fx> od 1020))\n"
+    "    (fx+ (fx+ oa ob)\n"
+    "      (fx+ (fx+ oc od)\n"
+    "        (fx+ acc\n"
+    "          (if (fx>= (u8-vec-len out) 1024)\n"
+    "            (fx+ (fx+ (u8-vec-u16-at out 0) (u8-vec-u16-at out 126))\n"
+    "                 (fx+ (u8-vec-u16-at out 256)\n"
+    "                      (fx+ (u8-vec-ref out 512) (u8-vec-ref out 831))))\n"
+    "            0))))\n"
+    "    (let* ((sa (fxand ba 255)) (sb (fxand bb 255)) (sc (fxand bc 255)) (sd (fxand bd 255))\n"
+    "           (va (fx+ (u8-vec-u16-at tbl (fxshl sa 1)) (fxshl ka 2)))\n"
+    "           (vb (fx+ (u8-vec-u16-at tbl (fxshl sb 1)) (fxshl kb 2)))\n"
+    "           (vc (fx+ (u8-vec-u16-at tbl (fxshl sc 1)) (fxshl kc 2)))\n"
+    "           (vd (fx+ (u8-vec-u16-at tbl (fxshl sd 1)) (fxshl kd 2)))\n"
+    "           (sh-a (fxshr ba 3)) (sh-b (fxshr bb 5))\n"
+    "           (mix (if (fx= (fxand i 1) 0)\n"
+    "                  (fx+ sh-a (fxxor sh-b (if (fx= (fxand va 3) 0) 0 ka)))\n"
+    "                  (fx- sh-b (fxor sh-a (if (fx= (fxand vb 3) 0) 0 kb)))))\n"
+    "           ((o1 !u8-vec) (u8-vec-set-u16 out oa (fxand va 65535)))\n"
+    "           ((o2 !u8-vec) (u8-vec-set-u16 o1 ob (fxand (fxshr va 4) 65535)))\n"
+    "           ((o3 !u8-vec) (u8-vec-set o2 oc (fxand (fxshr ba 8) 255)))\n"
+    "           ((o4 !u8-vec) (u8-vec-set o3 od (fxand (fxshr ba 16) 255)))\n"
+    "           (nba (fxor (fxshr ba 24) (fxshl (fx+ va i) 16)))\n"
+    "           (nbb (fxor (fxshr bb 8) (fxshl (fx+ vb i) 20)))\n"
+    "           (nbc (fxor (fxshr bc 8) (fxshl (fx+ vc i) 18)))\n"
+    "           (nbd (fxor (fxshr bd 8) (fxshl (fx+ vd i) 22))))\n"
+    "      (slot-t0-step o4 tbl (fx+ i 1) n\n"
+    "        (fx+ oa 2) (fx+ ob 2) (fx+ oc 1) (fx+ od 1)\n"
+    "        nba nbb nbc nbd\n"
+    "        (fxand (fx+ ka va) 63) (fxand (fx+ kb vb) 63)\n"
+    "        (fxand (fx+ kc vc) 63) (fxand (fx+ kd vd) 63)\n"
+    "        (fxxor acc (fx+ mix (fx+ vc vd)))))))\n"
+    "(def- fill-tbl ((v !u8-vec) (i i64)) -> u8-vec\n"
+    "  (if (fx>= i 512) v (fill-tbl (u8-vec-set v i (fxand (fx+ (fx* i 73) 19) 255)) (fx+ i 1))))\n"
+    "(def slot-t0-run ((n i64)) -> i64\n"
+    "  (slot-t0-step (u8-vec-make 1024 0) (fill-tbl (u8-vec-make 512 0) 0) 0 n\n"
+    "    0 256 512 768 305419896 2271560481 19088743 987654321 5 11 17 29 0))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (progn (print (cat \"SLOT_T0=\" (str (slot-t0-run 64)))) 0))\n"))
+
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+(def- slot-t0-case ((wd str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((src (sh/path-join wd "slot_t0.aln"))
+         (lsrc (sh/path-join wd "slot_t0_lib.aln"))
+         (base (slot-t0-src))
+         (_ws (write-file src base))
+         (_wl (write-file lsrc (cat base "(export-c \"slot_t0_run\" slot-t0-run ((n i64)) -> i64)\n")))
+         (e1 (sh/path-join wd "st_o1")) (e2 (sh/path-join wd "st_o2")) (e2g (sh/path-join wd "st_o2g"))
+         (o1 (sh/path-join wd "st_o1.o")) (o2 (sh/path-join wd "st_o2.o")) (o2g (sh/path-join wd "st_o2g.o"))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" src "--out-elf" e1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" src "--out-elf" e2) ""))
+         (c2g (sh/exec-cmd (list "build/alien" "-O2" "-g" "--verify-ir" "--file" src "--out-elf" e2g) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list e1) "") c1))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2) "") c2))
+         (r2g (if (fx= (at c2g 0) 0) (sh/exec-cmd (list e2g) "") c2g))
+         (st1 (check st
+                (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r2g 0) 0)
+                     (s/contains (at r1 1) "SLOT_T0=2352329353")
+                     (equal (at r1 1) (at r2 1)) (equal (at r2 1) (at r2g 1)))
+                "x86-64 slot-reload/tmp0 peephole: -O1 vs -O2 vs -O2 -g exact parity (--verify-ir)"
+                (cat (at r1 1) (at r2 1) (at r2g 1) (at r1 2) (at r2 2) (at r2g 2))))
+         (od (sh/which "objdump")))
+    (if (null od)
+      (progn (print "[SKIP] slot-t0 objdump check: objdump not found") st1)
+      (let* ((b1 (sh/exec-cmd (list "build/alien" "-O1" "--lib" "--strict-types" "--file" lsrc "--out-obj" o1) ""))
+             (b2 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--strict-types" "--file" lsrc "--out-obj" o2) ""))
+             (b2g (sh/exec-cmd (list "build/alien" "-O2" "-g" "--lib" "--strict-types" "--file" lsrc "--out-obj" o2g) ""))
+             (d1 (if (fx= (at b1 0) 0) (at (sh/exec-cmd (list od "-d" o1) "") 1) ""))
+             (d2 (if (fx= (at b2 0) 0) (at (sh/exec-cmd (list od "-d" o2) "") 1) ""))
+             (d2g (if (fx= (at b2g 0) 0) (at (sh/exec-cmd (list od "-d" o2g) "") 1) ""))
+             (s1 (count-occ d1 "0xb(%" 0 0)) (s2 (count-occ d2 "0xb(%" 0 0)) (s2g (count-occ d2g "0xb(%" 0 0))
+             (p2 (count-occ d2 "(%rbp)" 0 0)) (p2g (count-occ d2g "(%rbp)" 0 0)))
+        (check st1 (and (fx> s2 s1) (fx= s2 s2g) (fx= p2 p2g) (fx> p2 0))
+          "x86-64 slot-reload/tmp0 peephole: -O2 folds SIB stores over -O1 and matches -O2 -g (xdbg_* skip)"
+          (cat "sib=" (str s1) "/" (str s2) "/" (str s2g) " rbp=" (str p2) "/" (str p2g)))))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let ((wd (sh/mktemp-dir "leaf_large_cap")))
     (if (null wd)
@@ -180,6 +268,9 @@
              (st7 (if (or (null gcc) (not (equal arch "x86_64")))
                     (progn (print "[SKIP] x86-64 runtime parity: needs gcc on a Linux x86-64 host") st6)
                     (run-case wd st6 gcc)))
+             (st8 (if (not (equal arch "x86_64"))
+                    (progn (print "[SKIP] x86-64 slot-reload/tmp0 peephole parity: needs Linux x86-64 host") st7)
+                    (slot-t0-case wd st7)))
              (_rm (sh/rm-rf wd)))
-        (print (cat "=== leaf_large_cap_test: PASS=" (str (car st7)) " FAIL=" (str (cdr st7)) " ==="))
-        (if (fx= (cdr st7) 0) 0 (error "leaf_large_cap_test failed"))))))
+        (print (cat "=== leaf_large_cap_test: PASS=" (str (car st8)) " FAIL=" (str (cdr st8)) " ==="))
+        (if (fx= (cdr st8) 0) 0 (error "leaf_large_cap_test failed"))))))
