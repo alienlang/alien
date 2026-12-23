@@ -40,7 +40,7 @@ _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextA
                AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE ==
                1048512U, "am_uikit_s_* mirrored UIKit enums");
 /* am_uikit_s_hero_geom reads AmHeroRect as float[6] {x, y, w, h, radius, opacity}; am_uikit_s_anim_out reads
- * AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24, i32 value} and AmAnimHandle as u32. */
+ * AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24, i32 value} and AmAnimHandle as u16. */
 #define AMH_F(T, f, o, ty) (offsetof(T, f) == (o) && _Generic(((T *)0)->f, ty: 1, default: 0))
 _Static_assert(sizeof(AmHeroRect) == 24U && AMH_F(AmHeroRect, x, 0U, float) && AMH_F(AmHeroRect, y, 4U, float) &&
                AMH_F(AmHeroRect, w, 8U, float) && AMH_F(AmHeroRect, h, 12U, float) &&
@@ -63,6 +63,16 @@ _Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 &&
                AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 && AM_VIEW_SPACER == 11 &&
                AM_VIEW_NATIVE == 12 && AM_SHEET_DETENT_LARGE == 0 && AM_SHEET_DETENT_MEDIUM == 1 &&
                AM_SHEET_DETENT_MEDIUM_AND_LARGE == 2, "am_uikit_s_kind_bits / ui_enum(6) mirrored enums");
+/* am_uikit_s_prop_state slots are the AM_PROP_* ids 1..32 (repeat skip 1..8, z 9, transform 23..26 = anim_out xf). */
+_Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 &&
+               AM_PROP_FONT_WEIGHT == 4 && AM_PROP_RADIUS_Q4 == 5 && AM_PROP_BORDER_W_Q4 == 6 &&
+               AM_PROP_BORDER_RGBA == 7 && AM_PROP_OPACITY_Q8 == 8 && AM_PROP_Z_INDEX == 9 &&
+               AM_PROP_CHECKED == 10 && AM_PROP_ENABLED == 11 && AM_PROP_TEXT_REV == 13 &&
+               AM_PROP_IMAGE_FIT == 18 && AM_PROP_REFRESHING == 20 && AM_PROP_NAV_TRANSITION == 21 &&
+               AM_PROP_A11Y_TRAITS == 22 && AM_PROP_SCALE_Q8 == 23 && AM_PROP_TRANSLATE_X_Q4 == 24 &&
+               AM_PROP_TRANSLATE_Y_Q4 == 25 && AM_PROP_ROTATE_Q4 == 26 && AM_PROP_ANIM_DURATION_MS == 27 &&
+               AM_PROP_ANIM_CURVE == 28 && AM_PROP_SHEET_DETENT == 29 && AM_PROP_FOCUSED == 32,
+               "am_uikit_s_prop_state AM_PROP_* slots");
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
@@ -82,16 +92,14 @@ static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
 static int32_t q4(CGFloat x) { return (int32_t)am_uikit_s_q4(x); }
 static UIColor *color(int32_t rgba) {
   static int32_t cacheKeys[64];
-  static BOOL cacheValid[64];
   static UIColor *cacheVals[64];
   int64_t slot = am_uikit_s_rgba_unit(rgba, NULL);
-  if (cacheValid[slot] && cacheKeys[slot] == rgba)
+  if (cacheVals[slot] && cacheKeys[slot] == rgba)
     return cacheVals[slot];
   double ch[4]; /* Typed Alien-S: unit RGBA channels on cache miss */
   am_uikit_s_rgba_unit(rgba, ch);
   UIColor *c = [UIColor colorWithRed:ch[0] green:ch[1] blue:ch[2] alpha:ch[3]];
   cacheKeys[slot] = rgba;
-  cacheValid[slot] = YES;
   cacheVals[slot] = c;
   return c;
 }
@@ -132,6 +140,7 @@ static UIFontWeight weight(int32_t w) {
 @public
   uint32_t _handlers[AM_EV_KIND_MAX_UI + 1];
   uint32_t _epochs[AM_EV_KIND_MAX_UI + 1];
+  uint32_t _ps[AM_PROP_FOCUSED + 1]; /* am_uikit_s_prop_state: has-mask + last AM_PROP_* 1..32 values */
 }
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
@@ -139,14 +148,9 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) NSMutableArray<AMUIKitNode *> *children;
 @property(nonatomic, weak) AMUIKitNode *parent;
 @property(nonatomic) NSUInteger nonzeroChildZCount;
-@property(nonatomic) int32_t zIndex;
 @property(nonatomic, weak) UIScrollView *presentationContent;
 @property(nonatomic) CGRect layoutFrame;
 @property(nonatomic) BOOL hasAppliedInitialFrame;
-@property(nonatomic) BOOL enabled;
-@property(nonatomic) int32_t fontSize;
-@property(nonatomic) int32_t fontWeight;
-@property(nonatomic) uint32_t textRev;
 @property(nonatomic) uint32_t localEditRev;
 @property(nonatomic) uint32_t lastAppliedTextRev;
 @property(nonatomic) uint32_t pendingTextRev;
@@ -158,26 +162,15 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UILongPressGestureRecognizer *longPressGesture;
 @property(nonatomic, strong) NSArray<UISwipeGestureRecognizer *> *swipeGestures;
 @property(nonatomic, strong) UIRefreshControl *refreshControl;
-@property(nonatomic) BOOL desiredRefreshing;
 @property(nonatomic) BOOL desiredFocused;
-@property(nonatomic) uint32_t a11yTraitsMask;
 @property(nonatomic, copy) NSString *imageUri;
 @property(nonatomic, copy) NSString *imagePlaceholder;
 @property(atomic) uint64_t imageRequestGen;
 @property(nonatomic, strong) NSURLSessionDataTask *imageTask;
 @property(nonatomic) CGFloat pinchStartScale;
 @property(nonatomic) CGAffineTransform pinchStartTransform;
-@property(nonatomic) int32_t scaleQ8;
-@property(nonatomic) int32_t translateXQ4;
-@property(nonatomic) int32_t translateYQ4;
-@property(nonatomic) int32_t rotateQ4;
 @property(nonatomic) BOOL appTransformAnimating;
 @property(nonatomic) uint64_t appTransformGen;
-@property(nonatomic) int32_t animDurationMs;
-@property(nonatomic) int32_t animCurve;
-@property(nonatomic) int32_t sheetDetent;
-@property(nonatomic) uint8_t navTransition;
-@property(nonatomic) BOOL hasNavTransition;
 @property(nonatomic) uint64_t mountGen;
 @property(nonatomic) uint64_t bindGen;
 @property(nonatomic, copy) NSString *nativeKind;
@@ -193,34 +186,19 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) int64_t logicalBase;
 @property(nonatomic) int64_t contentHeight;
 @property(nonatomic, copy) NSString *committedText;
-@property(nonatomic) BOOL committedChecked;
 @property(nonatomic) int64_t committedScrollY;
 @property(nonatomic, copy) NSString *chromeRole;
 @property(nonatomic) int64_t chromeBits; /* am_uikit_s_chrome_bits(chromeRole): id | AMC_* traits */
 @property(nonatomic, strong) UIVisualEffectView *blurView;
 @property(nonatomic) BOOL isIcon;
-@property(nonatomic) BOOL hasFgColor;
 @property(nonatomic, strong) UIColor *fgColor;
-@property(nonatomic) int32_t lastFgRgba;
-@property(nonatomic) BOOL hasFgRgba;
-@property(nonatomic) int32_t lastBgRgba;
-@property(nonatomic) BOOL hasBgRgba;
-@property(nonatomic) int32_t lastBorderRgba;
-@property(nonatomic) BOOL hasBorderRgba;
-@property(nonatomic) int32_t lastBorderWQ4;
-@property(nonatomic) BOOL hasBorderWQ4;
-@property(nonatomic) int32_t lastRadiusQ4;
-@property(nonatomic) BOOL hasRadiusQ4;
-@property(nonatomic) int32_t lastOpacityQ8;
-@property(nonatomic) BOOL hasOpacityQ8;
-@property(nonatomic) BOOL hasFontSize;
-@property(nonatomic) BOOL hasFontWeight;
-@property(nonatomic) int32_t imageFit;
-@property(nonatomic) BOOL hasImageFit;
 @property(nonatomic) BOOL chromeTinted;
 @end
 @implementation AMUIKitNode
 @end
+/* n->_ps reads: PS_HAS(n, p) = AM_PROP_* p committed at least once, PS_VAL(n, p) = its last i32 value. */
+#define PS_HAS(n, p) (((n)->_ps[0] >> ((p) - 1)) & 1U)
+#define PS_VAL(n, p) ((int32_t)(n)->_ps[p])
 
 /* Enforces host allowlist on every HTTP redirect for remote image fetches. */
 @interface AMUIKitViewController (AMImageAllowlist)
@@ -283,7 +261,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   AMUIKitNodeMap _nodes;
   AmAnimEngine _animEngine;
   AmAnimHandle _animSlotHandles[AM_ANIM_MAX_SLOTS];
-  uint64_t _animHeroMask;
+  int64_t _animSt[2]; /* Typed Alien-S am_uikit_s_anim_slot / anim_out: {hero slot mask, pre-settle handle} */
   AmHeroRect _animHeroFrom[AM_ANIM_MAX_SLOTS];
   AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
   CFTimeInterval _animLastTs;
@@ -444,12 +422,13 @@ static void applyVisualPropsWithCompletion(AMUIKitViewController *vc, AMUIKitNod
                                            void (^changes)(void), BOOL isColorOrAlpha,
                                            void (^completion)(void)) {
   BOOL skip = vc.suppressAnimations || vc.themeSwitching || am_ios_host_is_bulk_update(vc.alienHost) ||
-              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame || n.animDurationMs <= 0;
+              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame ||
+              PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0;
   /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}.
    * Immediate updates never query the reduce-motion accessibility setting. */
   double ap[3] = {0.0, 0.0, 0.0};
-  int64_t mode = am_uikit_s_anim_plan(n.animDurationMs, n.animCurve, (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) |
-                                      (!skip && UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
+  int64_t mode = am_uikit_s_anim_plan(PS_VAL(n, AM_PROP_ANIM_DURATION_MS), PS_VAL(n, AM_PROP_ANIM_CURVE),
+      (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) | (!skip && UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
   if (mode <= 0) {
     changes();
     if (completion) completion();
@@ -480,9 +459,9 @@ static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
 }
 
 static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
-  CGAffineTransform target = am_uikit_build_transform(
-      n.translateXQ4, n.translateYQ4, n.rotateQ4, n.scaleQ8);
-  if (n.animDurationMs <= 0 && n.view.layer.animationKeys.count != 0) {
+  CGAffineTransform target = am_uikit_build_transform(PS_VAL(n, AM_PROP_TRANSLATE_X_Q4),
+      PS_VAL(n, AM_PROP_TRANSLATE_Y_Q4), PS_VAL(n, AM_PROP_ROTATE_Q4), PS_VAL(n, AM_PROP_SCALE_Q8));
+  if (PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0 && n.view.layer.animationKeys.count != 0) {
     [n.view.layer removeAnimationForKey:@"transform"];
   }
   if (n.view.layer.animationKeys.count == 0 &&
@@ -507,10 +486,7 @@ static int ui_reset(void *c) {
   v.suppressAnimations = YES;
   [v stopAnimDisplayLink];
   am_anim_init(&v->_animEngine);
-  v->_animHeroMask = 0ULL;
-  for (uint32_t s = 0U; s < AM_ANIM_MAX_SLOTS; ++s) {
-    v->_animSlotHandles[s] = AM_ANIM_INVALID_HANDLE;
-  }
+  (void)am_uikit_s_anim_slot((uint16_t *)(void *)v->_animSlotHandles, v->_animSt, NULL, 0); /* all invalid */
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
     if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
@@ -662,10 +638,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.kind = k;
   n.scrollParked = k == AM_VIEW_LAZY_LIST;
   n.view = v;
-  n.enabled = YES;
-  n.fontSize = 224;
-  n.fontWeight = 400;
-  n.scaleQ8 = am_prop_i32_default(AM_PROP_SCALE_Q8);
+  (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0); /* am_prop_i32_default values (enabled, font, scale), no has bits */
   n.mountGen = ++vc.nextMountGen;
   n.committedText = @"";
   node_map_add(&vc->_nodes, id, n);
@@ -738,11 +711,11 @@ static void ui_place(AMUIKitNode *p, AMUIKitNode *child, NSUInteger at) {
     AMUIKitNode *sibling = p.children[i];
     if (i == at)
       continue;
-    int32_t z = sibling.zIndex;
-    if (z < child.zIndex || (z == child.zIndex && i < at)) {
-      if (!before || z >= before.zIndex)
+    int32_t z = PS_VAL(sibling, AM_PROP_Z_INDEX), cz = PS_VAL(child, AM_PROP_Z_INDEX);
+    if (z < cz || (z == cz && i < at)) {
+      if (!before || z >= PS_VAL(before, AM_PROP_Z_INDEX))
         before = sibling;
-    } else if (!after || z < after.zIndex) {
+    } else if (!after || z < PS_VAL(after, AM_PROP_Z_INDEX)) {
       after = sibling;
     }
   }
@@ -762,7 +735,7 @@ static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
     a.children = [NSMutableArray new];
   [a.children insertObject:b atIndex:at];
   b.parent = a;
-  if (b.zIndex != 0)
+  if (PS_VAL(b, AM_PROP_Z_INDEX) != 0)
     ++a.nonzeroChildZCount;
   ui_place(a, b, at);
   UIColor *chromeTint = activeTintedChromeColorForNode(b);
@@ -778,7 +751,7 @@ static int ui_remove(void *c, uint32_t p, uint32_t id) {
   if (!a || !b || b.view.superview != a.view)
     return AM_ERR_INVALID;
   [a.children removeObjectIdenticalTo:b];
-  if (b.zIndex != 0)
+  if (PS_VAL(b, AM_PROP_Z_INDEX) != 0)
     --a.nonzeroChildZCount;
   BOOL wasInTintedChrome = !(b.chromeBits & AMC_TINTED) && activeTintedChromeColorForNode(a) != nil;
   b.parent = nil;
@@ -829,12 +802,13 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   if (!n)
     return AM_ERR_INVALID;
   UIView *v = n.view;
+  /* Typed Alien-S prop state stores every AM_PROP_* 1..32 in n->_ps: 0 = repeated 1..8 value (skip), 2 = repeated
+   * bg / opacity, which re-applies only while a layer animation is in flight. */
+  int64_t ps = am_uikit_s_prop_state(n->_ps, 0, p, x);
+  if (ps == 0 || (ps == 2 && v.layer.animationKeys.count == 0))
+    return AM_OK;
   switch (p) {
   case AM_PROP_BG_RGBA: {
-    if (n.hasBgRgba && n.lastBgRgba == x && v.layer.animationKeys.count == 0)
-      break;
-    n.lastBgRgba = x;
-    n.hasBgRgba = YES;
     if (CHROME_ID(n) == AMC_ROOT) {
       applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(x) != 0);
       break;
@@ -846,12 +820,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   }
   case AM_PROP_FG_RGBA: {
-    if (n.hasFgRgba && n.lastFgRgba == x)
-      break;
-    n.lastFgRgba = x;
-    n.hasFgRgba = YES;
     n.fgColor = color(x);
-    n.hasFgColor = YES;
     UIColor *effFg = activeTintedChromeColorForNode(n) ?: n.fgColor;
     if (n.kind == AM_VIEW_TEXT)
       ((UILabel *)v).textColor = effFg;
@@ -864,24 +833,10 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   }
   case AM_PROP_FONT_SIZE_Q4:
-    if (n.hasFontSize && n.fontSize == x)
-      break;
-    n.fontSize = x;
-    n.hasFontSize = YES;
-    applyFont(vc, n);
-    break;
   case AM_PROP_FONT_WEIGHT:
-    if (n.hasFontWeight && n.fontWeight == x)
-      break;
-    n.fontWeight = x;
-    n.hasFontWeight = YES;
     applyFont(vc, n);
     break;
   case AM_PROP_RADIUS_Q4:
-    if (n.hasRadiusQ4 && n.lastRadiusQ4 == x)
-      break;
-    n.lastRadiusQ4 = x;
-    n.hasRadiusQ4 = YES;
     if (CHROME_ID(n) != AMC_TAB_ACTIVE) {
       v.layer.cornerRadius = pt(x);
       if (@available(iOS 13.0, *))
@@ -891,68 +846,47 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       syncChromeLayout(vc, n);
     break;
   case AM_PROP_BORDER_W_Q4:
-    if (n.hasBorderWQ4 && n.lastBorderWQ4 == x)
-      break;
-    n.lastBorderWQ4 = x;
-    n.hasBorderWQ4 = YES;
     if (!(n.chromeBits & AMC_OWNS_BORDER))
       v.layer.borderWidth = pt(x);
     break;
   case AM_PROP_BORDER_RGBA:
-    if (n.hasBorderRgba && n.lastBorderRgba == x)
-      break;
-    n.lastBorderRgba = x;
-    n.hasBorderRgba = YES;
     if (!(n.chromeBits & AMC_OWNS_BORDER))
       v.layer.borderColor = color(x).CGColor;
     break;
   case AM_PROP_OPACITY_Q8: {
-    if (n.hasOpacityQ8 && n.lastOpacityQ8 == x && v.layer.animationKeys.count == 0)
-      break;
-    n.lastOpacityQ8 = x;
-    n.hasOpacityQ8 = YES;
     CGFloat alpha = (CGFloat)x / 255.0;
     if (v.layer.animationKeys.count != 0 || v.alpha != alpha)
       applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
     break;
   }
-  case AM_PROP_Z_INDEX:
-    if (n.zIndex != x) {
-      AMUIKitNode *parent = n.parent;
-      if (parent) {
-        if (x == 0)
-          --parent.nonzeroChildZCount;
-        else if (n.zIndex == 0)
-          ++parent.nonzeroChildZCount;
-      }
-      n.zIndex = x;
-      if (parent)
-        ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
-    }
+  case AM_PROP_Z_INDEX: { /* changed: ps | 4 = was 0, | 8 = now 0 */
+    AMUIKitNode *parent = n.parent;
+    if (parent && (ps & 4))
+      ++parent.nonzeroChildZCount;
+    if (parent && (ps & 8))
+      --parent.nonzeroChildZCount;
+    if (parent)
+      ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
     break;
+  }
   case AM_PROP_CHECKED:
     if (n.kind == AM_VIEW_TOGGLE) {
-      n.committedChecked = x != 0;
-      AMUIKitViewController *vc = VC(c);
       BOOL wasSuppressed = vc.suppressCallbacks;
       vc.suppressCallbacks = YES;
-      [(UISwitch *)v setOn:n.committedChecked animated:NO];
+      [(UISwitch *)v setOn:x != 0 animated:NO];
       vc.suppressCallbacks = wasSuppressed;
     }
     break;
   case AM_PROP_ENABLED:
-    n.enabled = x != 0;
     if ([v isKindOfClass:UIControl.class])
-      ((UIControl *)v).enabled = n.enabled &&
-          (n.kind != AM_VIEW_TEXT_FIELD || n->_handlers[AM_EV_TEXT_CHANGE] != 0);
+      ((UIControl *)v).enabled = x != 0 && (n.kind != AM_VIEW_TEXT_FIELD || n->_handlers[AM_EV_TEXT_CHANGE] != 0);
     else
-      v.userInteractionEnabled = n.enabled;
+      v.userInteractionEnabled = x != 0;
     break;
   case AM_PROP_CLIP:
     v.clipsToBounds = (n.chromeBits & AMC_NO_CLIP) ? NO : (x != 0);
     break;
   case AM_PROP_TEXT_REV:
-    n.textRev = (uint32_t)x;
     n.pendingTextRev = (uint32_t)x;
     applyPendingText(VC(c), n);
     break;
@@ -978,35 +912,14 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     }
     break;
   case AM_PROP_IMAGE_FIT:
-    n.imageFit = x;
-    n.hasImageFit = YES;
     if (n.kind == AM_VIEW_IMAGE && !n.isIcon)
       ((UIImageView *)v).contentMode = (UIViewContentMode)am_uikit_s_ui_enum(1, x);
     break;
   case AM_PROP_SCALE_Q8:
-    n.scaleQ8 = x;
-    applyTransform(vc, n);
-    break;
   case AM_PROP_TRANSLATE_X_Q4:
-    n.translateXQ4 = x;
-    applyTransform(vc, n);
-    break;
   case AM_PROP_TRANSLATE_Y_Q4:
-    n.translateYQ4 = x;
-    applyTransform(vc, n);
-    break;
   case AM_PROP_ROTATE_Q4:
-    n.rotateQ4 = x;
     applyTransform(vc, n);
-    break;
-  case AM_PROP_ANIM_DURATION_MS:
-    n.animDurationMs = x;
-    break;
-  case AM_PROP_ANIM_CURVE:
-    n.animCurve = x;
-    break;
-  case AM_PROP_SHEET_DETENT:
-    n.sheetDetent = x;
     break;
   case AM_PROP_INPUT_TYPE:
   case AM_PROP_RETURN_KEY:
@@ -1014,20 +927,16 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     applyTextFieldFormProp(n, p, x);
     break;
   case AM_PROP_NAV_TRANSITION:
-    n.navTransition = (uint8_t)x;
-    n.hasNavTransition = YES;
     if (v.superview && [vc.modalViews containsObject:v.superview])
-      v.superview.tag = n.navTransition;
+      v.superview.tag = (uint8_t)x;
     break;
   case AM_PROP_REFRESHING:
-    n.desiredRefreshing = (x != 0);
     if (n.refreshControl) {
       if (x != 0) [n.refreshControl beginRefreshing];
       else [n.refreshControl endRefreshing];
     }
     break;
   case AM_PROP_A11Y_TRAITS:
-    n.a11yTraitsMask = (uint32_t)x;
     v.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)v.accessibilityTraits, x,
         (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 1);
     v.accessibilityElementsHidden = (x & 4) != 0;
@@ -1179,11 +1088,11 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       iv.contentMode = UIViewContentModeScaleAspectFit;
       iv.clipsToBounds = NO;
       UIColor *chromeTint = activeTintedChromeColorForNode(n);
-      iv.tintColor = chromeTint ?: (n.hasFgColor ? n.fgColor : UIColor.labelColor);
+      iv.tintColor = chromeTint ?: (PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor);
     } else {
       n.isIcon = NO;
-      UIViewContentMode cm = n.hasImageFit ? (UIViewContentMode)am_uikit_s_ui_enum(1, n.imageFit)
-                                           : UIViewContentModeScaleAspectFill;
+      UIViewContentMode cm = PS_HAS(n, AM_PROP_IMAGE_FIT) ? (UIViewContentMode)am_uikit_s_ui_enum(1,
+          PS_VAL(n, AM_PROP_IMAGE_FIT)) : UIViewContentModeScaleAspectFill;
       if (iv.contentMode != cm) iv.contentMode = cm;
       if (!iv.clipsToBounds) iv.clipsToBounds = YES;
       iv.tintColor = nil;
@@ -1276,7 +1185,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       NSData *rd = x.length >= 4 && x.length <= 11 ? [x dataUsingEncoding:NSUTF8StringEncoding] : nil;
       int64_t row = am_uikit_s_a11y_role(rd.bytes, (int64_t)rd.length);
       n.view.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)rt[row],
-          n.a11yTraitsMask, (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 0);
+          n->_ps[AM_PROP_A11Y_TRAITS], (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 0);
     }
   }
   else if (p == AM_PROP_TEST_ID)
@@ -1305,8 +1214,7 @@ static int ui_unset(void *c, uint32_t id, uint16_t p) {
     AMUIKitViewController *vc = VC(c);
     AMUIKitNode *n = N(vc, id);
     if (!n) return AM_ERR_INVALID;
-    n.hasNavTransition = NO;
-    n.navTransition = 0;
+    (void)am_uikit_s_prop_state(n->_ps, 2, AM_PROP_NAV_TRANSITION, 0); /* drop: effectiveNavTx -> 2 */
     if (n.view.superview && [vc.modalViews containsObject:n.view.superview])
       n.view.superview.tag = 2U;
     return AM_OK;
@@ -1320,7 +1228,7 @@ static int ui_unset(void *c, uint32_t id, uint16_t p) {
 static __kindof UIGestureRecognizer *rebindGesture(AMUIKitNode *n, UIGestureRecognizer *old, UIGestureRecognizer *g) {
   if (old) [n.view removeGestureRecognizer:old];
   if (g) {
-    n.view.userInteractionEnabled = n.enabled;
+    n.view.userInteractionEnabled = n->_ps[AM_PROP_ENABLED] != 0;
     [n.view addGestureRecognizer:g];
   }
   return g;
@@ -1392,7 +1300,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         [arr addObject:sg];
       }
       n.swipeGestures = arr;
-      n.view.userInteractionEnabled = n.enabled;
+      n.view.userInteractionEnabled = n->_ps[AM_PROP_ENABLED] != 0;
     }
   } else if (ev == AM_EV_REFRESH && (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)) {
     UIScrollView *sv = (UIScrollView *)n.view;
@@ -1402,7 +1310,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         [rc addTarget:vc action:@selector(refreshTriggered:) forControlEvents:UIControlEventValueChanged];
         n.refreshControl = rc;
         sv.refreshControl = rc;
-        if (n.desiredRefreshing) [rc beginRefreshing];
+        if (n->_ps[AM_PROP_REFRESHING]) [rc beginRefreshing];
       }
     } else if (n.refreshControl) {
       [n.refreshControl endRefreshing];
@@ -1411,7 +1319,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
     }
   }
   if (ev == AM_EV_TEXT_CHANGE && n.kind == AM_VIEW_TEXT_FIELD)
-    ((UITextField *)n.view).enabled = n.enabled && hd != 0;
+    ((UITextField *)n.view).enabled = n->_ps[AM_PROP_ENABLED] != 0 && hd != 0;
   return AM_OK;
 }
 static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
@@ -1876,36 +1784,33 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (r != AM_OK)
     NSLog(@"Alien Dynamic Type reset: %d", r);
 }
-static BOOL nodeHasAppTransform(AMUIKitNode *n) {
-  return n.appTransformAnimating || n.scaleQ8 != 256 ||
-         n.translateXQ4 != 0 || n.translateYQ4 != 0 || n.rotateQ4 != 0;
+/* Typed Alien-S press feedback (phase 0 touch down, 1 touch up, 2 tap pop): alpha, immediate and animated scale. */
+static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) {
+  double o[6];
+  int64_t f = (UIAccessibilityIsReduceMotionEnabled() ? 1 : 0) | (PS_HAS(n, AM_PROP_OPACITY_Q8) ? 4 : 0) |
+              (n.appTransformAnimating || am_uikit_s_prop_state(n->_ps, 3, 0, 0) ? 2 : 0) |
+              (v.alpha != 1.0 ? 8 : 0) | (popOk ? 16 : 0);
+  int64_t a = am_uikit_s_press_plan(phase, f, o);
+  if (a < 0) return;
+  if (a & 1) v.alpha = o[0];
+  if (a & 2) v.transform = CGAffineTransformMakeScale(o[1], o[1]);
+  if (!(a & 4)) return;
+  CGAffineTransform t = CGAffineTransformMakeScale(o[2], o[2]);
+  UIViewAnimationOptions opt = UIViewAnimationOptionAllowUserInteraction;
+  if (o[4] > 0.0)
+    [UIView animateWithDuration:o[3] delay:0 usingSpringWithDamping:o[4] initialSpringVelocity:o[5] options:opt
+                     animations:^{ v.transform = t; } completion:nil];
+  else
+    [UIView animateWithDuration:o[3] delay:0 options:opt | UIViewAnimationOptionCurveEaseOut
+                     animations:^{ v.transform = t; } completion:nil];
 }
 - (void)buttonTouchDown:(UIButton *)b {
   AMUIKitNode *n = nodeForView(self, b);
-  if (!n) return;
-  if (UIAccessibilityIsReduceMotionEnabled()) {
-    if (!n.hasOpacityQ8) b.alpha = 0.65;
-    return;
-  }
-  if (nodeHasAppTransform(n)) return;
-  [UIView animateWithDuration:0.09 delay:0
-                      options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
-                   animations:^{ b.transform = CGAffineTransformMakeScale(0.96, 0.96); }
-                   completion:nil];
+  if (n) pressFeedback(b, n, 0, NO);
 }
 - (void)buttonTouchUp:(UIButton *)b {
   AMUIKitNode *n = nodeForView(self, b);
-  if (!n) return;
-  if (!n.hasOpacityQ8 && b.alpha != 1.0) b.alpha = 1.0;
-  if (UIAccessibilityIsReduceMotionEnabled()) {
-    if (!nodeHasAppTransform(n)) b.transform = CGAffineTransformIdentity;
-    return;
-  }
-  if (nodeHasAppTransform(n)) return;
-  [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.4
-                      options:UIViewAnimationOptionAllowUserInteraction
-                   animations:^{ b.transform = CGAffineTransformIdentity; }
-                   completion:nil];
+  if (n) pressFeedback(b, n, 1, NO);
 }
 - (void)buttonTap:(UIButton *)b {
   NSCAssert([NSThread isMainThread], @"Alien tap off main thread");
@@ -1926,16 +1831,8 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
                                am_ios_host_view_epoch(_alienHost), 0);
     [self dispatchCommittedEffects];
     AMUIKitNode *after = N(self, tappedId);
-    BOOL shouldPop = (after == n && after.view == tappedView &&
-                      !UIAccessibilityIsReduceMotionEnabled() && !nodeHasAppTransform(after) &&
-                      (after.kind == AM_VIEW_IMAGE || (after.chromeBits & AMC_TAP_POP)));
-    if (shouldPop) {
-      tappedView.transform = CGAffineTransformMakeScale(0.94, 0.94);
-      [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.65 initialSpringVelocity:0.5
-                          options:UIViewAnimationOptionAllowUserInteraction
-                       animations:^{ tappedView.transform = CGAffineTransformIdentity; }
-                       completion:nil];
-    }
+    if (after == n && after.view == tappedView)
+      pressFeedback(tappedView, after, 2, after.kind == AM_VIEW_IMAGE || (after.chromeBits & AMC_TAP_POP));
   }
 }
 - (void)toggleChanged:(UISwitch *)s {
@@ -1951,9 +1848,10 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
     [self dispatchCommittedEffects];
   }
   /* The model may decline the toggle without emitting a property patch. */
-  if (N(self, n.nodeId) == n && s.on != n.committedChecked) {
+  BOOL committed = n->_ps[AM_PROP_CHECKED] != 0;
+  if (N(self, n.nodeId) == n && s.on != committed) {
     _suppressCallbacks = YES;
-    [s setOn:n.committedChecked animated:NO];
+    [s setOn:committed animated:NO];
     _suppressCallbacks = NO;
   }
 }
@@ -1967,7 +1865,7 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
   NSData *d = [(f.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
   uint32_t oldRev = n.localEditRev;
   /* Typed Alien-S: -1 revision rollover reset, 0 oversized edit, else the next even local revision. */
-  int64_t rev = am_uikit_s_text_rev(n.textRev, oldRev, d ? (int64_t)d.length : -1);
+  int64_t rev = am_uikit_s_text_rev(n->_ps[AM_PROP_TEXT_REV], oldRev, d ? (int64_t)d.length : -1);
   if (rev < 0) {
     _suppressCallbacks = YES;
     f.text = n.committedText ?: @"";
