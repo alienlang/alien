@@ -343,10 +343,66 @@
     (want (near? (okv (qt/bond-ytm 100.0 100.0 0.011 1 1) "expm1 pos outside +0.011") 0.011 1.0e-15) "expm1 pos outside +0.011")
     "bond-extreme-tiny-ytm"))
 
+;; Reference branch clamp matching IEEE-754 NaN, signed-zero, and lo > hi tie-breaking.
+(def- ref-clamp ((x f64) (lo f64) (hi f64)) -> f64
+  (if (or (not (f64> x lo)) (f64> x hi))
+    (if (f64> x lo) hi lo)
+    x))
+
+;; Exhaustively verifies clamp-f (512 triples + 56 constant-folded bounds) and max-f/min-f (64 pairs) bit-for-bit
+;; across -Inf, -1.0, -0.0, +0.0, +1.0, +Inf, qNaN, and sNaN.
+(def- check-clamp-triples ((vs (vec f64)) (n i64) (i i64) (j i64) (k i64)) -> bool
+  (cond
+    ((fx= i n) t)
+    ((fx= j n) (check-clamp-triples vs n (fx+ i 1) 0 0))
+    ((fx= k n) (check-clamp-triples vs n i (fx+ j 1) 0))
+    (t
+     (let ((x (at vs i)) (lo (at vs j)) (hi (at vs k)))
+       (and (want (u64= (f64->bits (ref-clamp x lo hi)) (f64->bits (qm/clamp-f x lo hi)))
+                  (cat "clamp-f bits i=" (str i) " j=" (str j) " k=" (str k)))
+            (check-clamp-triples vs n i j (fx+ k 1)))))))
+
+;; Verifies constant-folded (lo, hi) clamp-f call sites where (f64< hi lo) folds at compile time.
+(def- check-clamp-const ((vs (vec f64)) (n i64) (i i64)) -> bool
+  (if (fx= i n) t
+    (let ((x (at vs i)) (nz (bits->f64 9223372036854775808)))
+      (and (want (u64= (f64->bits (ref-clamp x 0.0 32767.999999999996))
+                       (f64->bits (qm/clamp-f x 0.0 32767.999999999996))) "clamp-f const [0,32768)")
+           (want (u64= (f64->bits (ref-clamp x nz 1.0)) (f64->bits (qm/clamp-f x nz 1.0))) "clamp-f const [-0,1]")
+           (want (u64= (f64->bits (ref-clamp x -1.0 nz)) (f64->bits (qm/clamp-f x -1.0 nz))) "clamp-f const [-1,-0]")
+           (want (u64= (f64->bits (ref-clamp x 0.0 nz)) (f64->bits (qm/clamp-f x 0.0 nz))) "clamp-f const [+0,-0]")
+           (want (u64= (f64->bits (ref-clamp x nz 0.0)) (f64->bits (qm/clamp-f x nz 0.0))) "clamp-f const [-0,+0]")
+           (want (u64= (f64->bits (ref-clamp x 1.0 -1.0)) (f64->bits (qm/clamp-f x 1.0 -1.0))) "clamp-f const [1,-1]")
+           (want (u64= (f64->bits (ref-clamp x 0.0 0.0)) (f64->bits (qm/clamp-f x 0.0 0.0))) "clamp-f const [0,0]")
+           (check-clamp-const vs n (fx+ i 1))))))
+
+;; Exhaustively verifies max-f and min-f bit-for-bit across all 64 pairs of IEEE-754 special values.
+(def- check-minmax-pairs ((vs (vec f64)) (n i64) (i i64) (j i64)) -> bool
+  (cond
+    ((fx= i n) t)
+    ((fx= j n) (check-minmax-pairs vs n (fx+ i 1) 0))
+    (t
+     (let ((x (at vs i)) (y (at vs j)))
+       (and (want (u64= (f64->bits (if (f64> x y) x y)) (f64->bits (qm/max-f x y)))
+                  (cat "max-f bits i=" (str i) " j=" (str j)))
+            (want (u64= (f64->bits (if (f64< x y) x y)) (f64->bits (qm/min-f x y)))
+                  (cat "min-f bits i=" (str i) " j=" (str j)))
+            (check-minmax-pairs vs n i (fx+ j 1)))))))
+
+;; Driver for exhaustive IEEE-754 bit-exact clamp-f, max-f, and min-f regression checks.
+(def check-clamp-max-ieee754 () -> str
+  (let ((vs (vec (bits->f64 18442240474082181120) -1.0 (bits->f64 9223372036854775808) 0.0 1.0
+                 (bits->f64 9218868437227405312) (bits->f64 9221120237041090560) (bits->f64 9219994337134247936))))
+    (want (check-clamp-triples vs (len vs) 0 0 0) "clamp-f 512 IEEE-754 triples")
+    (want (check-clamp-const vs (len vs) 0) "clamp-f 56 constant-folded bounds")
+    (want (check-minmax-pairs vs (len vs) 0 0) "max-f/min-f 64 IEEE-754 pairs")
+    "clamp-max-ieee754"))
+
 ;; Runs every check (the review's 2 critical, 8 high, 4 medium and 3 low findings).
 (def main () -> str
   (let ((_l (check-log1p-sterbenz))
         (_b (check-bond-extreme-and-tiny-ytm))
+        (_c (check-clamp-max-ieee754))
         (ids (list (check-c1-gray) (check-c1-scale2) (check-c2-skip) (check-c2-advance) (check-c2-state) (check-h1-negative-par)
                    (check-h2-breached-expiry) (check-h2-breached-expiry-pde) (check-h3-low-vol) (check-h3-tiny-vol) (check-h4-non-psd)
                    (check-h5-negative-rate) (check-h6-drift) (check-h7-tail-count) (check-h8-tiny-iv) (check-h8-bounds)
