@@ -10,8 +10,8 @@
 ;;; and JMESPath (identifiers through functions and error kinds). A SHA-256 digest of every result is pinned, so
 ;;; every mode and AArch64 must agree exactly.
 
-(import jsonpath :as jp)
-(import jsonpatch :as jpt)
+(import jtools.jsonpath :as jp)
+(import jtools.jsonpatch :as jpt)
 (import jsonschema :as js)
 (import query.jmespath :as jm)
 (import result :as res)

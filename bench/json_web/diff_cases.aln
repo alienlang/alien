@@ -7,8 +7,8 @@
 
 (import json :as json)
 (import sjson :as sjson)
-(import jsonl :as jsonl)
-(import jsonrpc :as rpc)
+(import jtools.jsonl :as jsonl)
+(import jtools.jsonrpc :as rpc)
 (import sse :as sse)
 (import webauth :as wa)
 (import devtools.semver :as sv)

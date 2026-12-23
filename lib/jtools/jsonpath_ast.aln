@@ -1,6 +1,6 @@
 ;;; Internal to jsonpath. RFC 9535 syntax and static filter checks, parameterized over literal values.
 
-(module jsonpath_ast
+(module jtools.jsonpath_ast
   (export JpSel JpSeg JpQuery JpFn JpArg
           JpCmp JpExpr Prim ArgP parse-shorthand
           seg-singular? const-expr? prim-test prim-cmp check-call
@@ -13,7 +13,7 @@
           APrim AExpr parse-slice-rest
           rel-field-name FastPred make-fastpred fastpred-op fastpred-key fastpred-kcost fastpred-lit
           FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps compile-fast-filter)
-  (import jsonpath_lex :as lex)
+  (import jtools.jsonpath_lex :as lex)
 
   ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false
   ;; filter (SelNone; constant-true filters compile to SelWild).
