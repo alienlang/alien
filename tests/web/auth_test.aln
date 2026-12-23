@@ -8,21 +8,7 @@
 (import web.types :as wt)
 (import web.mw :as mw)
 (import web.auth :as auth)
-
-;; Fail loudly with label if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Lookup response header case-insensitively.
-(def- resp-hdr ((resp wt/WebResp) (key str)) -> (? str)
-  (resp-hdr-loop (wt/webresp-headers resp) (wt/ascii-lower key)))
-
-;; Scan response header list for lowercase key lk.
-(def- resp-hdr-loop ((hs (list (pair str str))) (lk str)) -> (? str)
-  (cond
-    ((null hs) nil)
-    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
-    (t (resp-hdr-loop (cdr hs) lk))))
+(import web_unit_helpers :only (chk resp-hdr))
 
 ;; Construct a synthetic WebReq for pure middleware tests.
 (def- mk-req ((meth str) (path str) (hdrs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq

@@ -639,101 +639,79 @@
       (cons (cdr pkg) (ref-logits-hash lg67))
       (error (cat "failed to pack/ref gqa5 pkg: " (if (car pkg) "ref error" (cdr pkg)))))))
 
-;; ---- Package C: NaN injection package (row 0 of EMBED holds qNaN; row 1 is finite) ----
-(def- build-nan-pkg () -> str
-  (let* ((nan-row (cat (ad/le32 2143289344) (const-f32-bytes 31 0.1 nil)))
-         (good-rows (const-f32-bytes (fx* 255 32) 0.1 nil))
-         (emb (cat nan-row good-rows))
+;; Minimal text buffers; Qwen2's tokenizer fixture adds one persistent scratch slot.
+(def- small-text-buffers ((tok bool)) -> (list af/AmpkBuffer)
+  (append (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+                (af/make-ampkbuffer t 1408 3104 6))
+          (if tok
+            (list (af/make-ampkbuffer t 4544 1572864 6) (af/make-ampkbuffer nil 1577408 1024 6))
+            (list (af/make-ampkbuffer nil 4544 1024 6)))))
+
+;; The four base text roles plus the scratch role when a tokenizer is present.
+(def- small-text-roles ((tok bool)) -> (list af/AmpkRole)
+  (append (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3))
+          (if tok (list (af/make-ampkrole 12 4)) nil)))
+
+;; Embed one exceptional F32 value at row 0, element 0; all other elements stay finite.
+(def- small-text-embed ((first i64)) -> str
+  (cat (cat (ad/le32 first) (const-f32-bytes 31 0.1 nil)) (const-f32-bytes (fx* 255 32) 0.1 nil)))
+
+;; Assemble the tiny text fixture, with optional RMSNORM/GELU ops or malformed META/tokenizer.
+(def- build-small-text-pkg ((name str) (failure str) (emb str) (op sym) (bad-meta (? (pair i64 i64))) (tok bool)) -> str
+  (let* ((norm (eq op 'norm))
+         (gelu (eq op 'gelu))
+         (hidden (if norm 4 3))
+         (log-id (if norm 2 1))
+         (nw (if norm (const-f32-bytes 32 1.0 nil) ""))
          (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
-         (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
-                       (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))
-         (bufs
-          (list
-            (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
-            (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer nil 4544 1024 6)))
-         (reg-sz 5568)
-         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
-         (views (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview 4 128)))
+         (tspecs (cons (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
+                       (if norm
+                         (list (af/make-ampktensor 0 0 (list 32) 0 nw "") (af/make-ampktensor 0 0 (list 32 256) 0 wlog ""))
+                         (list (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))))
+         (bufs (small-text-buffers tok))
+         (roles (small-text-roles tok))
+         (reg-sz (if tok 1578432 5568))
+         (views (if norm (list (tview 0 128 128 256) (tview 1 128 128 1) (tview 2 128 128 256) (bview 0 4) (bview 4 128))
+                          (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview (if tok 5 4) 128))))
+         ;; The activation fixtures evaluate epsilon before building their plans; the other fixtures use it only in META.
+         (early-eps (if (or norm gelu) (rn/f32-bits 1.0e-5) 0))
          (sc-bits (rn/f32-bits 0.17677669529663687))
-         (ops
-          (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
-                (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
-                (af/make-ampkop 20 0 (list 3 3) (list 0 0) sc-bits 0)
-                (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+         (embed-op (af/make-ampkop 1 0 (list 0 (if norm 3 2) hidden) nil 0 0))
+         (act (cond (norm (list (af/make-ampkop 2 0 (list 4 1 4) (list 32) early-eps 0)))
+                    (gelu (list (af/make-ampkop 11 0 (list 3 3) (list 32 1) 0 0)))
+                    (t nil)))
+         (ops (cons embed-op (append act (list (af/make-ampkop 19 0 (list hidden hidden) (list 0) 0 0)
+                                               (af/make-ampkop 20 0 (list hidden hidden) (list 0 0) sc-bits 0)
+                                               (af/make-ampkop 21 0 (list hidden log-id) nil 0 0)))))
          (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
          (mp (af/memplan-section reg-sz bufs roles))
-         (eps-bits (rn/f32-bits 1.0e-5))
+         (eps-bits (if (or norm gelu) early-eps (rn/f32-bits 1.0e-5)))
+         ;; count=1, entry (key, off=16, len=4), payload u32(val).
+         (tail (if (null bad-meta) ""
+                 (bytes-concat (list (ad/le32 1) (ad/le32 (car bad-meta)) (ad/le32 16) (ad/le32 4) (ad/le32 (cdr bad-meta))))))
+         (arch (if tok 2 1))
          (meta (af/meta-section
-                 (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                 (list (cons 0 1) (cons 4 arch) (cons 16 (len bufs)) (cons 20 (len roles))
                        (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
                        (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
-                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 arch)
                        (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
-                 reg-sz ""))
-         (pkg (af/pack-ampk-full (af/make-ampkspec "test-nan-w1" meta tspecs plan mp "" nil))))
-    (if (car pkg) (cdr pkg) (error (cat "failed to pack nan pkg: " (cdr pkg))))))
+                 reg-sz tail))
+         (pkg (af/pack-ampk-full (af/make-ampkspec name meta tspecs plan mp (if tok (build-byte-tokenizer 1) "") nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack " failure " pkg: " (cdr pkg))))))
 
-;; ---- Negative fixtures: arch/tokenizer-family mismatch, invalid META tail, RMSNORM +inf, GELU tanh overflow ----
+;; Row 0 of EMBED holds qNaN; row 1 is finite.
+(def- build-nan-pkg () -> str
+  (build-small-text-pkg "test-nan-w1" "nan" (small-text-embed 2143289344) 'none nil nil))
 
 ;; Package with Qwen2 arch=2 paired with Llama tokenizer family=1 (rejected at open by ampk_validate_tokenizer).
 (def- build-bad-tok-pkg () -> str
-  (let* ((emb (const-f32-bytes (fx* 256 32) 0.1 nil))
-         (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
-         (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
-                       (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))
-         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
-                     (af/make-ampkbuffer t 1088 320 6) (af/make-ampkbuffer t 1408 3104 6)
-                     (af/make-ampkbuffer t 4544 1572864 6) (af/make-ampkbuffer nil 1577408 1024 6)))
-         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
-                      (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
-         (views (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview 5 128)))
-         (sc-bits (rn/f32-bits 0.17677669529663687))
-         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
-                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
-                    (af/make-ampkop 20 0 (list 3 3) (list 0 0) sc-bits 0)
-                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
-         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
-         (mp (af/memplan-section 1578432 bufs roles))
-         (eps-bits (rn/f32-bits 1.0e-5))
-         (meta (af/meta-section
-                 (list (cons 0 1) (cons 4 2) (cons 16 6) (cons 20 5) (cons 24 1) (cons 28 4) (cons 32 4)
-                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
-                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 2)
-                       (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
-                 1578432 ""))
-         (pkg (af/pack-ampk-full (af/make-ampkspec "test-badtok" meta tspecs plan mp (build-byte-tokenizer 1) nil))))
-    (if (car pkg) (cdr pkg) (error (cat "failed to pack bad-tok pkg: " (cdr pkg))))))
+  (build-small-text-pkg "test-badtok" "bad-tok" (const-f32-bytes (fx* 256 32) 0.1 nil) 'none nil t))
 
 ;; Text package whose META variable tail has one u32 record (key . val): key 3 (EOS ids) holding the
 ;; out-of-range id 256 == vocab, or Whisper key 5 (EOT) holding a valid id, which no text package may carry.
 (def- build-bad-tail-pkg ((key i64) (val i64)) -> str
-  (let* ((emb (const-f32-bytes (fx* 256 32) 0.1 nil))
-         (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
-         (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
-                       (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))
-         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
-                     (af/make-ampkbuffer t 1088 320 6) (af/make-ampkbuffer t 1408 3104 6)
-                     (af/make-ampkbuffer nil 4544 1024 6)))
-         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
-         (views (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview 4 128)))
-         (sc-bits (rn/f32-bits 0.17677669529663687))
-         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
-                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
-                    (af/make-ampkop 20 0 (list 3 3) (list 0 0) sc-bits 0)
-                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
-         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
-         (mp (af/memplan-section 5568 bufs roles))
-         (eps-bits (rn/f32-bits 1.0e-5))
-         ;; count=1, entry (key, off=16, len=4), payload u32(val).
-         (bad-tail (bytes-concat (list (ad/le32 1) (ad/le32 key) (ad/le32 16) (ad/le32 4) (ad/le32 val))))
-         (meta (af/meta-section
-                 (list (cons 0 1) (cons 4 1) (cons 16 5) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 4)
-                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
-                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
-                       (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
-                 5568 bad-tail))
-         (pkg (af/pack-ampk-full (af/make-ampkspec "test-badtail" meta tspecs plan mp "" nil))))
-    (if (car pkg) (cdr pkg) (error (cat "failed to pack bad-tail pkg: " (cdr pkg))))))
+  (build-small-text-pkg "test-badtail" "bad-tail" (const-f32-bytes (fx* 256 32) 0.1 nil) 'none (cons key val) nil))
 
 ;; The META section bytes of the package at path (section table slot of kind 1).
 (def- meta-bytes-of ((path str)) -> str !fs-ro
@@ -757,65 +735,11 @@
 
 ;; Package triggering RMSNORM var+eps overflow to +inf (row 0 holds finite 2^64 = 0x5F800000).
 (def- build-norm-ovf-pkg () -> str
-  (let* ((ovf-row (cat (ad/le32 1602224128) (const-f32-bytes 31 0.1 nil)))
-         (emb (cat ovf-row (const-f32-bytes (fx* 255 32) 0.1 nil)))
-         (nw (const-f32-bytes 32 1.0 nil))
-         (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
-         (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
-                       (af/make-ampktensor 0 0 (list 32) 0 nw "")
-                       (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))
-         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
-                     (af/make-ampkbuffer t 1088 320 6) (af/make-ampkbuffer t 1408 3104 6)
-                     (af/make-ampkbuffer nil 4544 1024 6)))
-         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
-         (views (list (tview 0 128 128 256) (tview 1 128 128 1) (tview 2 128 128 256) (bview 0 4) (bview 4 128)))
-         (eps-bits (rn/f32-bits 1.0e-5))
-         (sc-bits (rn/f32-bits 0.17677669529663687))
-         (ops (list (af/make-ampkop 1 0 (list 0 3 4) nil 0 0)
-                    (af/make-ampkop 2 0 (list 4 1 4) (list 32) eps-bits 0)
-                    (af/make-ampkop 19 0 (list 4 4) (list 0) 0 0)
-                    (af/make-ampkop 20 0 (list 4 4) (list 0 0) sc-bits 0)
-                    (af/make-ampkop 21 0 (list 4 2) nil 0 0)))
-         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
-         (mp (af/memplan-section 5568 bufs roles))
-         (meta (af/meta-section
-                 (list (cons 0 1) (cons 4 1) (cons 16 5) (cons 20 4) (cons 24 1) (cons 28 5) (cons 32 5)
-                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
-                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
-                       (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
-                 5568 ""))
-         (pkg (af/pack-ampk-full (af/make-ampkspec "test-normovf" meta tspecs plan mp "" nil))))
-    (if (car pkg) (cdr pkg) (error (cat "failed to pack norm-ovf pkg: " (cdr pkg))))))
+  (build-small-text-pkg "test-normovf" "norm-ovf" (small-text-embed 1602224128) 'norm nil nil))
 
 ;; Package triggering GELU tanh inner cube overflow to +inf (row 0 holds finite 2^44 = 0x55800000).
 (def- build-gelu-ovf-pkg () -> str
-  (let* ((ovf-row (cat (ad/le32 1434451968) (const-f32-bytes 31 0.1 nil)))
-         (emb (cat ovf-row (const-f32-bytes (fx* 255 32) 0.1 nil)))
-         (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
-         (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
-                       (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))
-         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
-                     (af/make-ampkbuffer t 1088 320 6) (af/make-ampkbuffer t 1408 3104 6)
-                     (af/make-ampkbuffer nil 4544 1024 6)))
-         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
-         (views (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview 4 128)))
-         (eps-bits (rn/f32-bits 1.0e-5))
-         (sc-bits (rn/f32-bits 0.17677669529663687))
-         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
-                    (af/make-ampkop 11 0 (list 3 3) (list 32 1) 0 0)
-                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
-                    (af/make-ampkop 20 0 (list 3 3) (list 0 0) sc-bits 0)
-                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
-         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
-         (mp (af/memplan-section 5568 bufs roles))
-         (meta (af/meta-section
-                 (list (cons 0 1) (cons 4 1) (cons 16 5) (cons 20 4) (cons 24 1) (cons 28 5) (cons 32 4)
-                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
-                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
-                       (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
-                 5568 ""))
-         (pkg (af/pack-ampk-full (af/make-ampkspec "test-geluovf" meta tspecs plan mp "" nil))))
-    (if (car pkg) (cdr pkg) (error (cat "failed to pack gelu-ovf pkg: " (cdr pkg))))))
+  (build-small-text-pkg "test-geluovf" "gelu-ovf" (small-text-embed 1434451968) 'gelu nil nil))
 
 ;; ---- Sampler oracle vector generator using lib/ml_mobile/ref_sample.aln ----
 

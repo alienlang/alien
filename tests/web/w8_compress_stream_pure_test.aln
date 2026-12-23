@@ -9,9 +9,7 @@
 (import web.http_cond :as hc)
 (import web.compress_core :as cmpc)
 (import web.compress_stream :as cs)
-
-;; Fail immediately with a descriptive label on any assertion failure.
-(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+(import web_unit_helpers :only (chk repeat-into require-ok))
 
 ;; Fast 4-byte-at-a-time deterministic pseudorandom incompressible byte generator (handles up to 4 MiB cleanly).
 (def- prng-bytes-loop ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
@@ -45,12 +43,8 @@
 ;; Generate n match-free bytes so each extra byte increases DEFLATE symbol count by exactly 1.
 (def- unique-3gram-bytes ((n i64)) -> str (unique-3gram-loop n 0 (strbuf-new n)))
 
-;; Repeat string s k times.
-(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
-
 ;; Repeat string s k times into one flat string.
-(def- rep-str ((s str) (k i64)) -> str (rep-loop s k (strbuf-new (fx* (len s) k))))
+(def- rep-str ((s str) (k i64)) -> str (repeat-into s k (strbuf-new (fx* (len s) k))))
 
 ;; Encode 32-bit integer big-endian (4 bytes) for independent E4 reference check.
 (def- u32be ((v i64)) -> str
@@ -222,14 +216,11 @@
                          (prng-bytes 10000 7)
                          (rep-str "Overlap repeat across 32 KiB boundary! " 400)))
          (gz-dyn (df/gzip-compress-level plain-win 6))
-         (gz-stream (match (stream-chunks (cs/StreamGzip) 6 (split-65535 plain-win 0 nil))
-                      ((res/Ok b) b) ((res/Err m) (error m))))
+         (gz-stream (require-ok (stream-chunks (cs/StreamGzip) 6 (split-65535 plain-win 0 nil))))
          ;; Limit checks on inflate_stream
          (raw-small (sub gz-fixed 10 (fx- (len gz-fixed) 8)))
-         ((inf-lim is/InflateStream) (is/inflate-stream-new 10 100000 8))
-         (res-outlim (inflate-split-loop inf-lim raw-small 0 16 16 (strbuf-new 16)))
-         ((inf-work is/InflateStream) (is/inflate-stream-new 1000 5 8))
-         (res-worklim (inflate-split-loop inf-work raw-small 0 16 16 (strbuf-new 16))))
+         (res-outlim (inflate-limit-case raw-small 10 100000 16 16 16))
+         (res-worklim (inflate-limit-case raw-small 1000 5 16 16 16)))
     (and (check-inflate-splits gz-stored plain-small (list 1 3 7 64) 7)
          (check-inflate-splits gz-fixed plain-small (list 1 2 5 13 64) 1)
          (check-inflate-splits gz-fixed plain-small (list 1 7 64) 65536)
@@ -290,8 +281,7 @@
 
 ;; Verify compress-stream-decide enforces CompressPublic-only policy and Wave 7 BREACH Tier-1 floor.
 (def- test-stream-decide () -> bool
-  (let* ((plan (match (cmpc/compress-cfg-validate (cmpc/compress-cfg-default))
-                 ((res/Ok p) p) ((res/Err m) (error m))))
+  (let* ((plan (require-ok (cmpc/compress-cfg-validate (cmpc/compress-cfg-default))))
          (req-gz (wt/make-webreq (wt/ProtoH1) "GET" "/public/data" "" "localhost"
                    (list (cons "accept-encoding" "gzip")) #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
          (env-pub (wt/make-reqenv 1000 1000 "" nil "" ""))
@@ -440,10 +430,6 @@
          (chk "4 MiB random inflate_stream max-empty=1 exact match"
               (match r4m-ir ((res/Ok p) (and (equal (car p) r4m) (fx= (cdr p) (len raw-4m)))) (_ nil))))))
 
-;; Builds n copies of unit into one string via !strbuf in O(n) time.
-(def- rep-buf-is ((unit str) (n i64) (out !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str out) (rep-buf-is unit (fx- n 1) (strbuf-push-str! out unit))))
-
 ;; Builds a deterministic 4-byte-match-dense payload (4,500+ LZ77 matches) for O(1)-stack Wasm32 --wasm-no-tail-call checks.
 (def- dense-match-is ((i i64) (n i64) (x i64) (out !strbuf)) -> str
   (if (fx= i n) (strbuf-to-str out)
@@ -457,8 +443,8 @@
 (def- test-inflate-wasm-o1-stack () -> bool
   (let* ((blk (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 254) (bytes-byte 255) "a"))
          (fin (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
-         (raw-blks (cat (rep-buf-is blk 3000 (strbuf-new 18000)) fin))
-         (want-blks (rep-buf-is "a" 3000 (strbuf-new 3000)))
+         (raw-blks (cat (repeat-into blk 3000 (strbuf-new 18000)) fin))
+         (want-blks (repeat-into "a" 3000 (strbuf-new 3000)))
          ((st-b is/InflateStream) (is/inflate-stream-new 4096 65536 4))
          ((st-b1 is/InflateStream) (is/inflate-stream-step! st-b raw-blks 0 4096))
          (dense (dense-match-is 0 4500 98765 (strbuf-new 25000)))
@@ -466,7 +452,7 @@
          ((st-d is/InflateStream) (is/inflate-stream-new 32768 500000 4))
          ((st-d1 is/InflateStream) (is/inflate-stream-step! st-d dense-z 0 32768))
          ;; Regression: max-out near 2^60 - 1 must not wrap in do-match-copy / sym-loop.
-         (rep-src (rep-buf-is "ABCD" 512 (strbuf-new 2048)))
+         (rep-src (repeat-into "ABCD" 512 (strbuf-new 2048)))
          (rep-z (df/deflate-compress rep-src))
          ((st-m is/InflateStream) (is/inflate-stream-new 1152921504606846975 500000 4))
          ((st-m1 is/InflateStream) (is/inflate-stream-step! st-m rep-z 0 128))
@@ -494,42 +480,48 @@
                    (fx= (cs/sidecar-max-size 1152921504606846975) 1152921504606846975))))))
 
 
+;; Run the same split-input decoder path with independent work, output and chunk limits.
+(def- inflate-limit-case ((raw str) (max-out i64) (work i64) (split i64) (chunk i64) (buf i64))
+  -> (res/Result (pair str i64) df/DeflateErr)
+  (inflate-split-loop (is/inflate-stream-new max-out work 8) raw 0 split chunk (strbuf-new buf)))
+
+;; Exercise the separate resume path by splitting immediately after the first four decoded bytes.
+(def- limit-resumed-match ((raw str) (max-out i64) (chunk i64)) -> is/InflateStream
+  (let (((st is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new max-out 12 8) raw 0 4)))
+    (is/inflate-stream-step! st "" 0 chunk)))
+
 ;; Verifies split- and max-chunk-invariant error precedence (DeflateWorkBudget vs DeflateOutputLimit)
 ;; across stored blocks (do-stored-loop), inline matches (sym-loop), and resumed matches (do-match-copy).
 (def- test-inflate-limit-precedence () -> bool
   (let* ((stored (df/deflate-compress-level "AAAAAAAAAAAAAAAAAAAA" 0))
          (huff (df/deflate-compress-level "AAAAAAAAAAAAAAAAAAAAA" 6))
          ;; Site A (do-stored-loop): work < room-o => WorkBudget across all (split, mc); room-o == work => OutputLimit.
-         (sa-w1 (inflate-split-loop (is/inflate-stream-new 10 7 8) stored 0 1 1 (strbuf-new 16)))
-         (sa-w2 (inflate-split-loop (is/inflate-stream-new 10 7 8) stored 0 1 64 (strbuf-new 16)))
-         (sa-w3 (inflate-split-loop (is/inflate-stream-new 10 7 8) stored 0 64 1 (strbuf-new 16)))
-         (sa-w4 (inflate-split-loop (is/inflate-stream-new 10 7 8) stored 0 64 64 (strbuf-new 16)))
-         (sa-o1 (inflate-split-loop (is/inflate-stream-new 5 7 8) stored 0 1 1 (strbuf-new 16)))
-         (sa-o2 (inflate-split-loop (is/inflate-stream-new 5 7 8) stored 0 64 64 (strbuf-new 16)))
+         (sa-w1 (inflate-limit-case stored 10 7 1 1 16))
+         (sa-w2 (inflate-limit-case stored 10 7 1 64 16))
+         (sa-w3 (inflate-limit-case stored 10 7 64 1 16))
+         (sa-w4 (inflate-limit-case stored 10 7 64 64 16))
+         (sa-o1 (inflate-limit-case stored 5 7 1 1 16))
+         (sa-o2 (inflate-limit-case stored 5 7 64 64 16))
          ;; Site B (sym-loop): w2=5 < room-o=9 => WorkBudget at mc=7 & mc=64; tie room-o=5 == w2=5 => OutputLimit.
-         (sb-w1 (inflate-split-loop (is/inflate-stream-new 10 10 8) huff 0 64 7 (strbuf-new 16)))
-         (sb-w2 (inflate-split-loop (is/inflate-stream-new 10 10 8) huff 0 64 64 (strbuf-new 16)))
-         (sb-o1 (inflate-split-loop (is/inflate-stream-new 6 10 8) huff 0 64 7 (strbuf-new 16)))
-         (sb-o2 (inflate-split-loop (is/inflate-stream-new 6 10 8) huff 0 64 64 (strbuf-new 16)))
+         (sb-w1 (inflate-limit-case huff 10 10 64 7 16))
+         (sb-w2 (inflate-limit-case huff 10 10 64 64 16))
+         (sb-o1 (inflate-limit-case huff 6 10 64 7 16))
+         (sb-o2 (inflate-limit-case huff 6 10 64 64 16))
          ;; Site C (do-match-copy): after 4B step 1 (tot=4, mrem=17), work=4 < room-o=8 => WorkBudget at mc=5 & mc=16;
          ;; tie room-o=4 == work=4 => OutputLimit at mc=5 & mc=16.
-         ((sc-w1a is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 12 12 8) huff 0 4))
-         ((sc-w1b is/InflateStream) (is/inflate-stream-step! sc-w1a "" 0 5))
-         ((sc-w2a is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 12 12 8) huff 0 4))
-         ((sc-w2b is/InflateStream) (is/inflate-stream-step! sc-w2a "" 0 16))
-         ((sc-o1a is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 8 12 8) huff 0 4))
-         ((sc-o1b is/InflateStream) (is/inflate-stream-step! sc-o1a "" 0 5))
-         ((sc-o2a is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 8 12 8) huff 0 4))
-         ((sc-o2b is/InflateStream) (is/inflate-stream-step! sc-o2a "" 0 16))
+         ((sc-w1b is/InflateStream) (limit-resumed-match huff 12 5))
+         ((sc-w2b is/InflateStream) (limit-resumed-match huff 12 16))
+         ((sc-o1b is/InflateStream) (limit-resumed-match huff 8 5))
+         ((sc-o2b is/InflateStream) (limit-resumed-match huff 8 16))
          ;; Exact boundary pins: work == 22 on 20B final stored block (1 blk + 1 hdr + 20 copy) must succeed in all modes,
          ;; and exact max-out == 21 on 21B match must succeed at max-chunk 4, 5, and 64.
-         (sa-ok1 (inflate-split-loop (is/inflate-stream-new 32 22 8) stored 0 1 1 (strbuf-new 32)))
-         (sa-ok2 (inflate-split-loop (is/inflate-stream-new 32 22 8) stored 0 1 64 (strbuf-new 32)))
-         (sa-ok3 (inflate-split-loop (is/inflate-stream-new 32 22 8) stored 0 64 1 (strbuf-new 32)))
-         (sa-ok4 (inflate-split-loop (is/inflate-stream-new 32 22 8) stored 0 64 64 (strbuf-new 32)))
-         (sc-ok4 (inflate-split-loop (is/inflate-stream-new 21 256 8) huff 0 64 4 (strbuf-new 32)))
-         (sc-ok5 (inflate-split-loop (is/inflate-stream-new 21 256 8) huff 0 64 5 (strbuf-new 32)))
-         (sc-ok64 (inflate-split-loop (is/inflate-stream-new 21 256 8) huff 0 64 64 (strbuf-new 32))))
+         (sa-ok1 (inflate-limit-case stored 32 22 1 1 32))
+         (sa-ok2 (inflate-limit-case stored 32 22 1 64 32))
+         (sa-ok3 (inflate-limit-case stored 32 22 64 1 32))
+         (sa-ok4 (inflate-limit-case stored 32 22 64 64 32))
+         (sc-ok4 (inflate-limit-case huff 21 256 64 4 32))
+         (sc-ok5 (inflate-limit-case huff 21 256 64 5 32))
+         (sc-ok64 (inflate-limit-case huff 21 256 64 64 32)))
     (and (chk "stored work < room-o split=1 mc=1" (equal sa-w1 (res/Err (df/DeflateWorkBudget))))
          (chk "stored work < room-o split=1 mc=64" (equal sa-w2 (res/Err (df/DeflateWorkBudget))))
          (chk "stored work < room-o split=64 mc=1" (equal sa-w3 (res/Err (df/DeflateWorkBudget))))

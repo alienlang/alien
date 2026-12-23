@@ -14,37 +14,12 @@
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
 (import db.pager :as pg)
+(import pager_helpers :as ph)
+(import pager_helpers :only (say chk count-present file-truncate))
 
-;; Write one line to stdout.
-(def- say ((s str)) -> bool !io
-  (let ((_ (write-stdout (cat s "\n")))) t))
-
-;; Print a PASS or FAIL line and return ok.
-(def- chk ((name str) (ok bool)) -> bool !io
-  (if ok
-    (let ((_ (say (cat "  [PASS] " name)))) t)
-    (let ((_ (say (cat "  [FAIL] " name)))) nil)))
-
-;; Create a unique mktemp -d scratch directory, or "" on failure.
-(def- storage-scratch-dir ((label str)) -> str !exec
-  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_pager_" label ".XXXXXXXX")) ""))
-         (raw (nth 1 mk))
-         (n (len raw))
-         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
-    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
-
-;; Run body inside a fresh scratch directory that is always removed via rm -rf inside xa-try.
+;; Keep this suite's scratch directory prefix in failure diagnostics.
 (def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
-  (let ((work (storage-scratch-dir label)))
-    (if (fx= (len work) 0)
-      (chk (cat label "-mktemp") nil)
-      (let* ((tr (xa-try (lambda () (funcall body work))))
-             (_rm (sys-exec (list "rm" "-rf" "--" work) ""))
-             (gone (null (sys-lstat work))))
-        (cond
-          ((not (eq (at tr 0) 'ok)) (chk (cat label "-raised: " (str (at tr 1))) nil))
-          ((not gone) (chk (cat label "-cleanup-leaked: " work) nil))
-          (t (at tr 1)))))))
+  (ph/in-storage-scratch "/tmp/aliendb_pager_" label body))
 
 ;; Model: the i-th inserted key (a permutation of 0..n-1, since 7919 is coprime with n).
 (def- key-at ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
@@ -156,14 +131,6 @@
            (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx* k 11)))))
       (count-missing s1 (fx+ k 1) hi (if ok bad (fx+ bad 1))))))
 
-;; Count keys in [k, hi) that are present; the count goes to scan-n.
-(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro !try)
-  (if (fx>= k hi)
-    (i64-vec-set st (pg/pager-ix-scan-n) cnt)
-    (let* (((s1 !i64-vec) (pg/pager-get st k))
-           (c2 (fx+ cnt (i64-vec-ref s1 (pg/pager-ix-found)))))
-      (count-present s1 (fx+ k 1) hi c2))))
-
 ;; Suite 3: crash before checkpoint with a 64-page pool, then WAL replay on open.
 (def- crash-suite ((work str)) -> bool (!io !fs !fs-ro !try)
   (let* ((dir (cat work "/crash"))
@@ -203,13 +170,6 @@
 (def- file-append ((path str) (data str)) -> i64 (!fs)
   (let* ((fd (fd-open path 33 420))
          (rc (if (fx>= fd 0) (fd-write-append fd data) -1))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    rc))
-
-;; Truncate path to n bytes, returning 0 on success.
-(def- file-truncate ((path str) (n i64)) -> i64 (!fs)
-  (let* ((fd (fd-open path 2 0))
-         (rc (if (fx>= fd 0) (fd-ftruncate fd n) -1))
          (_c (if (fx>= fd 0) (fd-close fd) 0)))
     rc))
 

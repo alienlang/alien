@@ -1,0 +1,82 @@
+;;; Shared deterministic benchmark artifact checks.
+
+(module os_bench_artifacts
+  (export svg-well-formed-p ascii-p)
+  (import str :as s)
+
+  ;; Return true iff `s` at index `i` starts a valid XML named entity (&amp;, &lt;, &gt;, &quot;, &apos;).
+  (def- xml-entity-ok-p ((s str) (i i64)) -> bool
+    (or (and (fx<= (fx+ i 5) (len s)) (equal (sub s i (fx+ i 5)) "&amp;"))
+        (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&lt;"))
+        (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&gt;"))
+        (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&quot;"))
+        (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&apos;"))))
+
+  ;; Scan XML element name bytes starting at `i` and return end index.
+  (def- xml-scan-name ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx= b 58))
+          (xml-scan-name s (fx+ i 1))
+          i))))
+
+  ;; Scan XML tag attributes from `i` to closing '>' verifying balanced quotes and entities; return '>' index or -1.
+  (def- xml-scan-tag-end ((s str) (i i64) (in-q bool)) -> i64
+    (if (fx>= i (len s))
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (xml-scan-tag-end s (fx+ i 1) (not in-q)))
+          ((and (not in-q) (fx= b 62)) i)
+          ((fx= b 60) -1)
+          ((and (fx= b 38) (not (xml-entity-ok-p s i))) -1)
+          (t (xml-scan-tag-end s (fx+ i 1) in-q))))))
+
+  ;; Pure-Alien XML single-root tag-balance and entity well-formedness loop over `s`.
+  (def- xml-wf-loop ((s str) (i i64) (stk (list str)) (roots i64)) -> bool
+    (if (fx>= i (len s))
+      (and (fx= roots 1) (null stk))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 38) (if (and (not (null stk)) (xml-entity-ok-p s i)) (xml-wf-loop s (fx+ i 1) stk roots) nil))
+          ((fx= b 62) nil)
+          ((not (fx= b 60))
+           (if (and (null stk) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+             nil
+             (xml-wf-loop s (fx+ i 1) stk roots)))
+          ((fx>= (fx+ i 1) (len s)) nil)
+          ((fx= (byte s (fx+ i 1)) 47)
+           (let* ((ne (xml-scan-name s (fx+ i 2)))
+                  (ename (sub s (fx+ i 2) ne)))
+             (if (or (fx= ne (fx+ i 2)) (fx>= ne (len s)) (not (fx= (byte s ne) 62))
+                     (null stk) (not (equal (car stk) ename)))
+               nil
+               (xml-wf-loop s (fx+ ne 1) (cdr stk) roots))))
+          (t
+           (let* ((ne (xml-scan-name s (fx+ i 1)))
+                  (ename (sub s (fx+ i 1) ne))
+                  (gt (xml-scan-tag-end s ne nil))
+                  (nroots (if (null stk) (fx+ roots 1) roots)))
+             (if (or (fx= ne (fx+ i 1)) (fx< gt 0) (fx> nroots 1))
+               nil
+               (let ((self-close (fx= (byte s (fx- gt 1)) 47)))
+                 (if self-close
+                   (xml-wf-loop s (fx+ gt 1) stk nroots)
+                   (xml-wf-loop s (fx+ gt 1) (cons ename stk) nroots))))))))))
+
+  ;; Check single-root, balanced AlienOS SVG output, not general-purpose XML.
+  (def svg-well-formed-p ((raw str)) -> bool
+    (and (s/starts-with raw "<svg ") (s/ends-with raw "</svg>") (xml-wf-loop raw 0 nil 0)))
+
+  ;; Check printable ASCII plus LF and TAB, optionally allowing CR for the HAL gate.
+  (def ascii-p ((raw str) (allow-cr bool)) -> bool
+    (ascii-loop raw 0 (len raw) allow-cr))
+
+  ;; Scan bytes without allocating substrings.
+  (def- ascii-loop ((raw str) (i i64) (n i64) (allow-cr bool)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte raw i)))
+          (and (or (and (fx>= b 32) (fx<= b 126)) (fx= b 9) (fx= b 10) (and allow-cr (fx= b 13)))
+               (ascii-loop raw (fx+ i 1) n allow-cr))))))

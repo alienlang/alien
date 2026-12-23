@@ -24,37 +24,12 @@
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
 (import db.pager :as pg)
+(import pager_helpers :as ph)
+(import pager_helpers :only (say chk file-size file-peek file-poke file-truncate count-present audit-pages))
 
-;; Write one line to stdout.
-(def- say ((s str)) -> bool !io
-  (let ((_ (write-stdout (cat s "\n")))) t))
-
-;; Print a PASS or FAIL line and return ok.
-(def- chk ((name str) (ok bool)) -> bool !io
-  (if ok
-    (let ((_ (say (cat "  [PASS] " name)))) t)
-    (let ((_ (say (cat "  [FAIL] " name)))) nil)))
-
-;; Create a unique mktemp -d scratch directory, or "" on failure.
-(def- storage-scratch-dir ((label str)) -> str !exec
-  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_pgchaos_" label ".XXXXXXXX")) ""))
-         (raw (nth 1 mk))
-         (n (len raw))
-         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
-    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
-
-;; Run body inside a fresh scratch directory that is always removed via rm -rf inside xa-try.
+;; Keep this suite's scratch directory prefix in failure diagnostics.
 (def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
-  (let ((work (storage-scratch-dir label)))
-    (if (fx= (len work) 0)
-      (chk (cat label "-mktemp") nil)
-      (let* ((tr (xa-try (lambda () (funcall body work))))
-             (_rm (sys-exec (list "rm" "-rf" "--" work) ""))
-             (gone (null (sys-lstat work))))
-        (cond
-          ((not (eq (at tr 0) 'ok)) (chk (cat label "-raised: " (str (at tr 1))) nil))
-          ((not gone) (chk (cat label "-cleanup-leaked: " work) nil))
-          (t (at tr 1)))))))
+  (ph/in-storage-scratch "/tmp/aliendb_pgchaos_" label body))
 
 ;; Error register of a state (a borrow, so the state stays usable).
 (defmacro err-of (st) `(i64-vec-ref ,st (pg/pager-ix-err)))
@@ -63,38 +38,10 @@
 ;; File helpers
 ;; ---------------------------------------------------------------------------
 
-;; Size of file path in bytes (-1 when absent).
-(def- file-size ((path str)) -> i64 (!fs)
-  (let* ((fd (fd-open path 0 0))
-         (sz (if (fx>= fd 0) (fd-size fd) -1))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    sz))
-
-;; Read n bytes of path at off ("" when absent).
-(def- file-peek ((path str) (off i64) (n i64)) -> str (!fs !fs-ro)
-  (let* ((fd (fd-open path 0 0))
-         (s (if (fx>= fd 0) (fd-pread fd n off) ""))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    s))
-
-;; Overwrite path at off with data, returning bytes written.
-(def- file-poke ((path str) (off i64) (data str)) -> i64 (!fs)
-  (let* ((fd (fd-open path 2 0))
-         (rc (if (fx>= fd 0) (fd-pwrite fd data off) -1))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    rc))
-
 ;; XOR the byte of path at off with mask, returning bytes written.
 (def- file-flip ((path str) (off i64) (mask i64)) -> i64 (!fs !fs-ro)
   (let ((b (file-peek path off 1)))
     (if (fx= (len b) 1) (file-poke path off (bytes-byte (fxxor (byte b 0) mask))) -1)))
-
-;; Truncate path to n bytes, returning 0 on success.
-(def- file-truncate ((path str) (n i64)) -> i64 (!fs)
-  (let* ((fd (fd-open path 2 0))
-         (rc (if (fx>= fd 0) (fd-ftruncate fd n) -1))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    rc))
 
 ;; n copies of byte b as a string.
 (def- fill-bytes ((b i64) (n i64)) -> str
@@ -122,32 +69,6 @@
     ((fx= (page-type db pid) ty) pid)
     (t (find-page db (fx+ pid 1) np ty))))
 
-;; True when keys at byte offsets o, o+16, .. below e of page image s ascend strictly from prev.
-(def- keys-ascending-p ((s str) (o i64) (e i64) (prev i64)) -> bool
-  (cond
-    ((fx>= o e) t)
-    ((fx<= (bytes-i64-at s o) prev) nil)
-    (t (keys-ascending-p s (fx+ o 16) e (bytes-i64-at s o)))))
-
-;; True when page image s of page pid is a well-formed APG1 page: magic, page id, CRC32C over [0, 56) and [64, 4096),
-;; a slot range inside the page, strictly ascending keys and all-zero free slots on both sides.
-(def- apg1-ok-p ((s str) (pid i64)) -> bool
-  (let* ((n (bytes-i64-at s 24))
-         (w4 (bytes-i64-at s 32))
-         (start (fxand (fxshr w4 32) 65535))
-         (lo (fx+ 64 (fx* start 16)))
-         (hi (fx+ lo (fx* n 16))))
-    (and (fx= (len s) 4096) (fx= (bytes-u32-at s 0) 826757185) (fx= (bytes-i64-at s 8) pid)
-         (fx= (bytes-u32-at s 56) (crc32c-str (crc32c-str 0 s 0 56) s 64 4032)) (fx>= n 0) (fx<= hi 4096)
-         (fx= (fxand w4 65535) hi) (keys-ascending-p s lo hi -1152921504606846976)
-         (equal (sub s 64 lo) (fill-bytes 0 (fx- lo 64))) (equal (sub s hi 4096) (fill-bytes 0 (fx- 4096 hi))))))
-
-;; Count data pages pid .. np-1 of db that are not well-formed APG1 pages.
-(def- audit-pages ((db str) (pid i64) (np i64) (bad i64)) -> i64 (!fs !fs-ro)
-  (if (fx>= pid np)
-    bad
-    (audit-pages db (fx+ pid 1) np (if (apg1-ok-p (file-peek db (fx* pid 4096) 4096) pid) bad (fx+ bad 1)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Pager drivers
 ;; ---------------------------------------------------------------------------
@@ -171,14 +92,6 @@
            (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1)
                     (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx+ (fx* k mul) add)))))
       (count-bad s1 (fx+ k 1) hi mul add (if ok bad (fx+ bad 1))))))
-
-;; Count keys in [k, hi) that are present; the count goes to scan-n.
-(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro !try)
-  (if (fx>= k hi)
-    (i64-vec-set st (pg/pager-ix-scan-n) cnt)
-    (let* (((s1 !i64-vec) (pg/pager-get st k))
-           (c2 (fx+ cnt (i64-vec-ref s1 (pg/pager-ix-found)))))
-      (count-present s1 (fx+ k 1) hi c2))))
 
 ;; Count lookups of keys in [k, hi) that returned a value other than k * mul + add while no error was set (garbage
 ;; served); the count goes to scan-n.
@@ -475,7 +388,7 @@
          (ev (i64-vec-ref s2 (pg/pager-ix-evicts)))
          (_c (pg/pager-crash-close s2))
          (o (open-check dir n 11 0))
-         (bad (audit-pages db 2 (fx/ (file-size db) 4096) 0)))
+         (bad (audit-pages db 2 (fx/ (file-size db) 4096) 0 nil)))
     (and (fx= ev 0) (fx= (car o) 0) (fx= (cdr o) 0) (fx= bad 0))))
 
 ;; WAL damage at the last block, a middle block (later intact blocks are dropped too) and a cut block header.
@@ -630,7 +543,7 @@
          (np2 (i64-vec-ref s5 (pg/pager-ix-npages)))
          (rc (pg/pager-close s5))
          (db (cat dir "/pager.db"))
-         (bad (audit-pages db 2 (fx/ (file-size db) 4096) 0))
+         (bad (audit-pages db 2 (fx/ (file-size db) 4096) 0 nil))
          (o (open-check dir n 17 3)))
     (and (chk "delete-all-empties-table" (and (fx= rows0 0) (fx= scan0 0) (fx= pres0 0)))
          (chk (cat "apg1-format-audit (zeroed free slots, sorted keys, CRC32C; " (str (fx/ (file-size db) 4096))

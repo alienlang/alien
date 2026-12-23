@@ -1,0 +1,119 @@
+;;; Shared scratch, logging, and disk oracles for pager regression suites.
+
+(module pager_helpers
+  (import db.pager :as pg)
+  (export say chk chk-failure rnd in-storage-scratch scratch
+          file-size file-peek file-poke file-truncate count-present audit-pages)
+
+  ;; Write the pager suite's line without changing the caller's success value.
+  (def say ((s str)) -> bool !io
+    (let ((_ (write-stdout (cat s "\n")))) t))
+
+  ;; Record a named check in suites that print each outcome.
+  (def chk ((name str) (ok bool)) -> bool !io
+    (if ok
+      (let ((_ (say (cat "  [PASS] " name)))) t)
+      (let ((_ (say (cat "  [FAIL] " name)))) nil)))
+
+  ;; Record a named check in suites that print only failures.
+  (def chk-failure ((name str) (ok bool)) -> bool !io
+    (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
+
+  ;; Generate the i-th deterministic pseudo-random key without sharing mutable state.
+  (def rnd ((i i64) (n i64)) -> i64
+    (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+           (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+      (fxmod (fxxor h2 (fxshr h2 13)) n)))
+
+  ;; Return a scratch path for suites that expect mktemp's terminating newline.
+  (def scratch ((pattern str)) -> str !exec
+    (let* ((mk (sys-exec (list "mktemp" "-d" pattern) ""))
+           (raw (nth 1 mk))
+           (n (len raw)))
+      (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+
+  ;; Use the suite's path prefix and trim mktemp output only if it ends in a newline.
+  (def- storage-scratch-dir ((prefix str) (label str)) -> str !exec
+    (let* ((mk (sys-exec (list "mktemp" "-d" (cat prefix label ".XXXXXXXX")) ""))
+           (raw (nth 1 mk))
+           (n (len raw))
+           (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+      (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
+
+  ;; Clean up after the test body even if it raises, retaining failure precedence.
+  (def (in-storage-scratch !e) ((prefix str) (label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+    (let ((work (storage-scratch-dir prefix label)))
+      (if (fx= (len work) 0)
+        (chk (cat label "-mktemp") nil)
+        (let* ((tr (xa-try (lambda () (funcall body work))))
+               (_rm (sys-exec (list "rm" "-rf" "--" work) ""))
+               (gone (null (sys-lstat work))))
+          (cond
+            ((not (eq (at tr 0) 'ok)) (chk (cat label "-raised: " (str (at tr 1))) nil))
+            ((not gone) (chk (cat label "-cleanup-leaked: " work) nil))
+            (t (at tr 1)))))))
+
+  ;; Report the file size or -1 when it cannot be opened.
+  (def file-size ((path str)) -> i64 !fs
+    (let* ((fd (fd-open path 0 0))
+           (sz (if (fx>= fd 0) (fd-size fd) -1))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      sz))
+
+  ;; Read a byte span without leaving a descriptor open.
+  (def file-peek ((path str) (off i64) (n i64)) -> str (!fs !fs-ro)
+    (let* ((fd (fd-open path 0 0))
+           (s (if (fx>= fd 0) (fd-pread fd n off) ""))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      s))
+
+  ;; Overwrite an existing file span and return the write count or -1.
+  (def file-poke ((path str) (off i64) (data str)) -> i64 !fs
+    (let* ((fd (fd-open path 2 0))
+           (rc (if (fx>= fd 0) (fd-pwrite fd data off) -1))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      rc))
+
+  ;; Truncate an existing file and return the syscall status or -1.
+  (def file-truncate ((path str) (n i64)) -> i64 !fs
+    (let* ((fd (fd-open path 2 0))
+           (rc (if (fx>= fd 0) (fd-ftruncate fd n) -1))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      rc))
+
+  ;; Count present keys in [k, hi), keeping the count in the scan-n register.
+  (def count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (fx>= k hi)
+      (i64-vec-set st (pg/pager-ix-scan-n) cnt)
+      (let* (((s1 !i64-vec) (pg/pager-get st k))
+             (c2 (fx+ cnt (i64-vec-ref s1 (pg/pager-ix-found)))))
+        (count-present s1 (fx+ k 1) hi c2))))
+
+  ;; Confirm strictly ascending keys in the occupied slot span.
+  (def- keys-ascending-p ((s str) (o i64) (e i64) (prev i64)) -> bool
+    (cond
+      ((fx>= o e) t)
+      ((fx<= (bytes-i64-at s o) prev) nil)
+      (t (keys-ascending-p s (fx+ o 16) e (bytes-i64-at s o)))))
+
+  ;; Verify magic, page ID, CRC, and slot layout. The bulk-load oracle also requires a data-page tag.
+  (def- apg1-ok-p ((s str) (pid i64) (require-data-tag bool)) -> bool
+    (let* ((n (bytes-i64-at s 24))
+           (w4 (bytes-i64-at s 32))
+           (start (fxand (fxshr w4 32) 65535))
+           (lo (fx+ 64 (fx* start 16)))
+           (hi (fx+ lo (fx* n 16)))
+           (ty (if (and require-data-tag (fx= (len s) 4096)) (bytes-u32-at s 4) -1)))
+      (and (fx= (len s) 4096) (fx= (bytes-u32-at s 0) 826757185) (fx= (bytes-i64-at s 8) pid)
+           (or (not require-data-tag) (fx= ty 1) (fx= ty 2))
+           (fx= (bytes-u32-at s 56) (crc32c-str (crc32c-str 0 s 0 56) s 64 4032)) (fx>= n 0) (fx<= hi 4096)
+           (fx= (fxand w4 65535) hi) (keys-ascending-p s lo hi -1152921504606846976)
+           (equal (sub s 64 lo) (bytes-from-tvec (u8-vec-make (fx- lo 64) 0) 0 (fx- lo 64)))
+           (equal (sub s hi 4096) (bytes-from-tvec (u8-vec-make (fx- 4096 hi) 0) 0 (fx- 4096 hi))))))
+
+  ;; Count malformed APG1 pages, preserving the caller's tag requirement.
+  (def audit-pages ((db str) (pid i64) (np i64) (bad i64) (require-data-tag bool)) -> i64 (!fs !fs-ro)
+    (if (fx>= pid np)
+      bad
+      (let ((ok (apg1-ok-p (file-peek db (fx* pid 4096) 4096) pid require-data-tag)))
+        (audit-pages db (fx+ pid 1) np (if ok bad (fx+ bad 1)) require-data-tag)))))

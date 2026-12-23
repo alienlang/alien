@@ -5,60 +5,36 @@
 
 (import result :as res)
 (import web.upload :as up)
+(import web_unit_helpers :only (chk repeat-into))
 
-;; Fail loudly with label if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
+;; Require a MultipartErr with exactly the expected HTTP status.
+(def- (multipart-status-p a) ((r (res/Result a up/MultipartErr)) (status i64)) -> bool
+  (match r ((res/Err e) (fx= (up/multiparterr-status e) status)) (_ nil)))
+
+;; Require an extracted boundary with exactly the expected value.
+(def- boundary-p ((ct str) (want str)) -> bool
+  (match (up/multipart-extract-boundary ct) ((res/Ok b) (equal b want)) (_ nil)))
+
+;; True iff Content-Type ct is rejected with a 400.
+(def- ct-400 ((ct str)) -> bool
+  (multipart-status-p (up/multipart-extract-boundary ct) 400))
 
 ;; 1. Boundary extraction strict RFC 7578/2046 validation tests.
 (def- test-extract-boundary () -> bool
   (let* ((b70 "0123456789012345678901234567890123456789012345678901234567890123456789")
          (b71 (cat b70 "x")))
     (and
-      (chk "bnd-simple"
-        (match (up/multipart-extract-boundary "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")
-          ((res/Ok b) (equal b "----WebKitFormBoundary7MA4YWxk"))
-          (_ nil)))
-      (chk "bnd-quoted"
-        (match (up/multipart-extract-boundary "Multipart/Form-Data; charset=utf-8; BOUNDARY=\"abc def 123\"")
-          ((res/Ok b) (equal b "abc def 123"))
-          (_ nil)))
-      (chk "bnd-exact-70"
-        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=" b70))
-          ((res/Ok b) (equal b b70))
-          (_ nil)))
-      (chk "bnd-reject-71"
-        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=" b71))
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-missing"
-        (match (up/multipart-extract-boundary "multipart/form-data")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-empty"
-        (match (up/multipart-extract-boundary "multipart/form-data; boundary=")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-crlf"
-        (match (up/multipart-extract-boundary "multipart/form-data; boundary=\"abc\r\ndef\"")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-nul"
-        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=\"ab" (bytes-byte 0) "c\""))
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-wrong-type"
-        (match (up/multipart-extract-boundary "application/json; boundary=abc")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-dup"
-        (match (up/multipart-extract-boundary "multipart/form-data; boundary=a; boundary=b")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil)))
-      (chk "bnd-reject-non-bchar"
-        (match (up/multipart-extract-boundary "multipart/form-data; boundary=\"abc$def\"")
-          ((res/Err e) (fx= (up/multiparterr-status e) 400))
-          (_ nil))))))
+      (chk "bnd-simple" (boundary-p "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk" "----WebKitFormBoundary7MA4YWxk"))
+      (chk "bnd-quoted" (boundary-p "Multipart/Form-Data; charset=utf-8; BOUNDARY=\"abc def 123\"" "abc def 123"))
+      (chk "bnd-exact-70" (boundary-p (cat "multipart/form-data; boundary=" b70) b70))
+      (chk "bnd-reject-71" (ct-400 (cat "multipart/form-data; boundary=" b71)))
+      (chk "bnd-reject-missing" (ct-400 "multipart/form-data"))
+      (chk "bnd-reject-empty" (ct-400 "multipart/form-data; boundary="))
+      (chk "bnd-reject-crlf" (ct-400 "multipart/form-data; boundary=\"abc\r\ndef\""))
+      (chk "bnd-reject-nul" (ct-400 (cat "multipart/form-data; boundary=\"ab" (bytes-byte 0) "c\"")))
+      (chk "bnd-reject-wrong-type" (ct-400 "application/json; boundary=abc"))
+      (chk "bnd-reject-dup" (ct-400 "multipart/form-data; boundary=a; boundary=b"))
+      (chk "bnd-reject-non-bchar" (ct-400 "multipart/form-data; boundary=\"abc$def\"")))))
 
 ;; 2. Filename sanitization tests.
 (def- test-sanitize-filename () -> bool
@@ -90,15 +66,22 @@
         ((res/Err e) (res/Err e))
         ((res/Ok st1) (feed-chunks-loop st1 body end n step))))))
 
+;; Open a stream and feed fixed-size chunks without finalizing it.
+(def- feed-fixed-chunks ((cfg up/MultipartCfg) (bnd str) (body str) (step i64))
+  -> (res/Result up/MultipartStream up/MultipartErr)
+  (match (up/multipart-stream-new cfg bnd)
+    ((res/Err e) (res/Err e))
+    ((res/Ok st0) (feed-chunks-loop st0 body 0 (len body) step))))
+
+;; Finalize only after all feeds succeed, forwarding the first feed error unchanged.
+(def- finish-fed-stream ((fed (res/Result up/MultipartStream up/MultipartErr)))
+  -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (match fed ((res/Err e) (res/Err e)) ((res/Ok st) (up/multipart-stream-finish st))))
+
 ;; Parse body via streaming in step-byte chunks.
 (def- stream-parse-step ((cfg up/MultipartCfg) (bnd str) (body str) (step i64))
   -> (res/Result (list up/MultipartPart) up/MultipartErr)
-  (match (up/multipart-stream-new cfg bnd)
-    ((res/Err e) (res/Err e))
-    ((res/Ok st0)
-     (match (feed-chunks-loop st0 body 0 (len body) step)
-       ((res/Err e) (res/Err e))
-       ((res/Ok st1) (up/multipart-stream-finish st1))))))
+  (finish-fed-stream (feed-fixed-chunks cfg bnd body step)))
 
 ;; Check two MultipartPart values for exact field equality.
 (def- part-eq-p ((a up/MultipartPart) (b up/MultipartPart)) -> bool
@@ -106,6 +89,13 @@
        (equal (up/multipartpart-filename a) (up/multipartpart-filename b))
        (equal (up/multipartpart-content-type a) (up/multipartpart-content-type b))
        (equal (up/multipartpart-data a) (up/multipartpart-data b))))
+
+;; Require exactly the same two parts from a split parse.
+(def- two-parts-p ((r (res/Result (list up/MultipartPart) up/MultipartErr))
+                   (p0 up/MultipartPart) (p1 up/MultipartPart)) -> bool
+  (match r
+    ((res/Ok ps) (and (fx= (len ps) 2) (part-eq-p p0 (car ps)) (part-eq-p p1 (car (cdr ps)))))
+    (_ nil)))
 
 ;; 3. One-shot and split-chunk (1B, 3B, 7B) streaming parity tests.
 (def- test-streaming-parity () -> bool
@@ -139,12 +129,9 @@
            (chk "p1-sanitized-fn" (equal (up/multipartpart-filename p1) "my_pic.png"))
            (chk "p1-ct" (equal (up/multipartpart-content-type p1) "image/png"))
            (chk "p1-binary-data" (equal (up/multipartpart-data p1) (cat (bytes-byte 137) "PNG" (bytes-byte 0) "\r\nDATA")))
-           (chk "stream-1b-exact-parity"
-             (match r-1b ((res/Ok ps1) (and (fx= (len ps1) 2) (part-eq-p p0 (car ps1)) (part-eq-p p1 (car (cdr ps1))))) (_ nil)))
-           (chk "stream-3b-exact-parity"
-             (match r-3b ((res/Ok ps3) (and (fx= (len ps3) 2) (part-eq-p p0 (car ps3)) (part-eq-p p1 (car (cdr ps3))))) (_ nil)))
-           (chk "stream-7b-exact-parity"
-             (match r-7b ((res/Ok ps7) (and (fx= (len ps7) 2) (part-eq-p p0 (car ps7)) (part-eq-p p1 (car (cdr ps7))))) (_ nil)))
+           (chk "stream-1b-exact-parity" (two-parts-p r-1b p0 p1))
+           (chk "stream-3b-exact-parity" (two-parts-p r-3b p0 p1))
+           (chk "stream-7b-exact-parity" (two-parts-p r-7b p0 p1))
            (chk "empty-multipart-ok"
              (match r-empty ((res/Ok pe) (null pe)) (_ nil)))))))))
 
@@ -166,42 +153,22 @@
          (bad-hdr "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nBad Header: x\r\n\r\nhi\r\n--B--")
          (dot-fn "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"..\"\r\n\r\ndata\r\n--B--"))
     (and
-      (chk "reject-max-parts-413"
-        (match (up/multipart-parse cfg-max-parts bnd two-parts)
-          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
-      (chk "reject-max-part-bytes-413"
-        (match (up/multipart-parse cfg-max-part bnd two-parts)
-          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
-      (chk "reject-max-total-bytes-413"
-        (match (up/multipart-parse cfg-max-total bnd two-parts)
-          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
-      (chk "reject-max-header-bytes-413"
-        (match (up/multipart-parse cfg-max-hdr bnd two-parts)
-          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "reject-max-parts-413" (multipart-status-p (up/multipart-parse cfg-max-parts bnd two-parts) 413))
+      (chk "reject-max-part-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-part bnd two-parts) 413))
+      (chk "reject-max-total-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-total bnd two-parts) 413))
+      (chk "reject-max-header-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-hdr bnd two-parts) 413))
       (chk "reject-disallowed-ct-400-no-echo"
         (match (up/multipart-parse cfg-allow-png bnd two-parts)
           ((res/Err e)
            (and (fx= (up/multiparterr-status e) 400)
                 (fx< (string-find (up/multiparterr-msg e) "text/html" 0) 0)))
           (_ nil)))
-      (chk "reject-truncated-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd truncated)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
-      (chk "reject-dup-disposition-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-disp)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
-      (chk "reject-dup-ct-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-ct)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
-      (chk "reject-dup-name-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-name)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
-      (chk "reject-dup-filename-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-fn)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
-      (chk "reject-invalid-part-hdr-name-400"
-        (match (up/multipart-parse (up/multipart-default-cfg) bnd bad-hdr)
-          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-truncated-400" (parse-400 bnd truncated))
+      (chk "reject-dup-disposition-400" (parse-400 bnd dup-disp))
+      (chk "reject-dup-ct-400" (parse-400 bnd dup-ct))
+      (chk "reject-dup-name-400" (parse-400 bnd dup-name))
+      (chk "reject-dup-filename-400" (parse-400 bnd dup-fn))
+      (chk "reject-invalid-part-hdr-name-400" (parse-400 bnd bad-hdr))
       (chk "empty-sanitized-filename-stays-file"
         (match (up/multipart-parse (up/multipart-default-cfg) bnd dot-fn)
           ((res/Ok ps)
@@ -236,17 +203,9 @@
         (and (not (null p-esc)) (equal (up/multipartpart-filename p-esc) "qr.txt")))
       (chk "quoted-semicolon-no-param-smuggling"
         (and (not (null p-smug)) (equal (up/multipartpart-filename p-smug) "xfilename=evil.exe")))
-      (chk "unclosed-quote-still-400"
-        (match r-open ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "unclosed-quote-still-400" (parts-400 r-open))
       (chk "boundary-after-quoted-semicolon"
-        (match (up/multipart-extract-boundary "multipart/form-data; note=\"a;b\"; boundary=XyZ")
-          ((res/Ok b) (equal b "XyZ")) (_ nil))))))
-
-;; True iff Content-Type ct is rejected with a 400.
-(def- ct-400 ((ct str)) -> bool
-  (match (up/multipart-extract-boundary ct)
-    ((res/Err e) (fx= (up/multiparterr-status e) 400))
-    (_ nil)))
+        (boundary-p "multipart/form-data; note=\"a;b\"; boundary=XyZ" "XyZ")))))
 
 ;; A one-part body whose Content-Disposition header value is disp.
 (def- disp-body ((disp str)) -> str
@@ -254,7 +213,11 @@
 
 ;; True iff r is a 400 MultipartErr.
 (def- parts-400 ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> bool
-  (match r ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+  (multipart-status-p r 400))
+
+;; Parse under default limits and require a 400 response.
+(def- parse-400 ((bnd str) (body str)) -> bool
+  (parts-400 (up/multipart-parse (up/multipart-default-cfg) bnd body)))
 
 ;; True iff a body with Content-Disposition disp is rejected with a 400, both in one shot and in 1-byte feeds.
 (def- disp-400 ((disp str)) -> bool
@@ -453,10 +416,6 @@
                      ((res/Err _) nil)
                      ((res/Ok ps) (and (fx= (len ps) 1) (equal (up/multipartpart-data (car ps)) "val")))))))))))))))
 
-;; Build s repeated n times in O(N) via !strbuf for large multipart linear-scan regressions.
-(def- rep-str-sb ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-sb s (fx- n 1) (strbuf-push-str! sb s))))
-
 ;; Return the last MultipartPart in a non-empty list.
 (def- last-part ((ps (list up/MultipartPart))) -> up/MultipartPart
   (if (null (cdr ps)) (car ps) (last-part (cdr ps))))
@@ -466,8 +425,8 @@
   (let* ((cfg (up/make-multipartcfg 1100 2097152 2097152 8192 nil))
          (tiny "--b0\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nx\r\n")
          (big-hdr "--b0\r\nContent-Disposition: form-data; name=\"tail\"\r\n\r\n")
-         (big-data (rep-str-sb "Z" 1048576 (strbuf-new 1048576)))
-         (body (cat (rep-str-sb tiny 1000 (strbuf-new 60000)) big-hdr big-data "\r\n--b0--\r\n"))
+         (big-data (repeat-into "Z" 1048576 (strbuf-new 1048576)))
+         (body (cat (repeat-into tiny 1000 (strbuf-new 60000)) big-hdr big-data "\r\n--b0--\r\n"))
          (r-one (up/multipart-parse cfg "b0" body))
          (r-split (stream-parse-step cfg "b0" body 65536)))
     (and
@@ -496,93 +455,58 @@
       ((res/Err e) (res/Err e))
       ((res/Ok s2) (feed-n-chunks s2 chunk (fx- k 1))))))
 
-;; Feeds two chunks into a fresh MultipartStream with boundary "bnd" and returns the second feed result.
-(def- feed-two-chunks ((cfg up/MultipartCfg) (c1 str) (c2 str)) -> (res/Result up/MultipartStream up/MultipartErr)
-  (match (up/multipart-stream-new cfg "bnd")
-    ((res/Err e) (res/Err e))
-    ((res/Ok s0)
-     (match (up/multipart-stream-feed s0 c1)
-       ((res/Err e) (res/Err e))
-       ((res/Ok s1) (up/multipart-stream-feed s1 c2))))))
+;; Feed each supplied chunk as-is, including empty chunks at the edges of a split.
+(def- feed-chunk-list ((chunks (list str)) (st up/MultipartStream)) -> (res/Result up/MultipartStream up/MultipartErr)
+  (if (null chunks)
+    (res/Ok st)
+    (match (up/multipart-stream-feed st (car chunks))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (feed-chunk-list (cdr chunks) st1)))))
 
-;; Feeds three chunks into a fresh MultipartStream with boundary "bnd" and returns the third feed result.
-(def- feed-three-chunks ((cfg up/MultipartCfg) (c1 str) (c2 str) (c3 str)) -> (res/Result up/MultipartStream up/MultipartErr)
-  (match (feed-two-chunks cfg c1 c2)
+;; Open a fresh stream for a caller-supplied multipart split.
+(def- feed-split ((cfg up/MultipartCfg) (bnd str) (chunks (list str))) -> (res/Result up/MultipartStream up/MultipartErr)
+  (match (up/multipart-stream-new cfg bnd)
     ((res/Err e) (res/Err e))
-    ((res/Ok s2) (up/multipart-stream-feed s2 c3))))
+    ((res/Ok st0) (feed-chunk-list chunks st0))))
 
 ;; 11. Forged MultipartCfg > 64 MiB cap regression: exact 64 MiB accepted, >64 MiB returns 413 cleanly with no raise.
 (def- test-forged-64m-part-cap () -> bool
   (let* ((cfg (up/make-multipartcfg 4 100000000 100000000 8192 nil))
          (cfg64 (up/make-multipartcfg 4 65536 65536 64 nil))
-         (big1m (rep-str-sb "aaaaaaaaaaaaaaaa" 65536 (strbuf-new 1048576)))
-         (big64m (rep-str-sb big1m 64 (strbuf-new 67108864)))
+         (big1m (repeat-into "aaaaaaaaaaaaaaaa" 65536 (strbuf-new 1048576)))
+         (big64m (repeat-into big1m 64 (strbuf-new 67108864)))
          (hdr43 "--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r")
          (ok-part
            (chk "forged-100mib-max-part-clamped-to-64mib-returns-413"
-             (match (match (up/multipart-stream-new cfg "bnd")
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok s0)
-                       (match (up/multipart-stream-feed s0 "--bnd\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n")
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok s1)
-                          (match (feed-n-chunks s1 big1m 65)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok s66) (up/multipart-stream-feed s66 "\r\n--bnd--\r\n")))))))
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil))))
-         (ok-hdr64
-           (chk "split-header-plus-64mib-chunk-returns-413-no-raise"
-             (match (feed-two-chunks cfg hdr43 big64m)
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil))))
-         (ok-exact
-           (chk "split-header-exact-64mib-buffer-ok"
-             (match (feed-two-chunks cfg hdr43 (cat "\n" (sub big64m 0 67108820)))
-               ((res/Ok _) t)
-               (_ nil))))
-         (ok-over1
-           (chk "split-header-64mib-plus-1-returns-413-no-raise"
-             (match (feed-two-chunks cfg hdr43 (cat "\n" (sub big64m 0 67108821)))
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil))))
-         (ok-1b
-           (chk "split-header-1b-stash-plus-64mib-returns-413-no-raise"
-             (match (feed-two-chunks cfg "--bnd\r\nC" big64m)
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil))))
-         (ok-3feed
-           (chk "split-header-3feed-64mib-plus-1-returns-413-no-raise"
-             (match (feed-three-chunks cfg "--bnd\r\nC" "ontent-Disposition: form-data; name=\"a\"\r\n\r"
-                      (cat "\n" (sub big64m 0 67108821)))
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil))))
-         (ok-hcap-ok
-           (chk "split-header-cap64-plus3-67b-ok"
-             (match (feed-two-chunks cfg64 (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 37 ""))
-               ((res/Ok _) t)
-               (_ nil))))
-         (ok-hcap-over
-           (chk "split-header-cap64-plus4-68b-413"
-             (match (feed-two-chunks cfg64 (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 38 ""))
-               ((res/Err e) (fx= (up/multiparterr-status e) 413))
-               (_ nil)))))
-    (and ok-part ok-hdr64 ok-exact ok-over1 ok-1b ok-3feed ok-hcap-ok ok-hcap-over)))
-
-;; Feeds body in fixed-size 1-byte chunks and returns 0 on Ok or the HTTP error status on Err.
-(def- feed-byte-by-byte-status ((cfg up/MultipartCfg) (bnd str) (body str) (i i64) (st up/MultipartStream)) -> i64
-  (if (fx>= i (len body))
-    (match (up/multipart-stream-finish st) ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e)))
-    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
-      ((res/Err e) (up/multiparterr-status e))
-      ((res/Ok st1) (feed-byte-by-byte-status cfg bnd body (fx+ i 1) st1)))))
+             (multipart-status-p
+               (match (feed-split cfg "bnd" (list "--bnd\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n"))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok s1) (match (feed-n-chunks s1 big1m 65)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok s66) (up/multipart-stream-feed s66 "\r\n--bnd--\r\n"))))) 413))))
+    (and ok-part
+         (chk "split-header-plus-64mib-chunk-returns-413-no-raise"
+           (multipart-status-p (feed-split cfg "bnd" (list hdr43 big64m)) 413))
+         (chk "split-header-exact-64mib-buffer-ok"
+           (res/ok-p (feed-split cfg "bnd" (list hdr43 (cat "\n" (sub big64m 0 67108820))))))
+         (chk "split-header-64mib-plus-1-returns-413-no-raise"
+           (multipart-status-p (feed-split cfg "bnd" (list hdr43 (cat "\n" (sub big64m 0 67108821)))) 413))
+         (chk "split-header-1b-stash-plus-64mib-returns-413-no-raise"
+           (multipart-status-p (feed-split cfg "bnd" (list "--bnd\r\nC" big64m)) 413))
+         (chk "split-header-3feed-64mib-plus-1-returns-413-no-raise"
+           (multipart-status-p (feed-split cfg "bnd"
+             (list "--bnd\r\nC" "ontent-Disposition: form-data; name=\"a\"\r\n\r"
+                   (cat "\n" (sub big64m 0 67108821)))) 413))
+         (chk "split-header-cap64-plus3-67b-ok"
+           (res/ok-p (feed-split cfg64 "bnd" (list (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 37 "")))))
+         (chk "split-header-cap64-plus4-68b-413"
+           (multipart-status-p (feed-split cfg64 "bnd"
+             (list (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 38 ""))) 413)))))
 
 ;; Streams body 1 byte at a time under default limits with boundary "B", returning 0 on Ok or the error status.
 (def- stream-1b-status ((body str)) -> i64
-  (let ((cfg (up/multipart-default-cfg)))
-    (match (up/multipart-stream-new cfg "B")
-      ((res/Err e) (up/multiparterr-status e))
-      ((res/Ok st0) (feed-byte-by-byte-status cfg "B" body 0 st0)))))
+  (match (stream-parse-step (up/multipart-default-cfg) "B" body 1)
+    ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e))))
 
 ;; 12. Strict RFC 2046 close-delimiter tail validation (single-shot and 1-byte split streaming).
 (def- test-close-delimiter-tail () -> bool
@@ -606,20 +530,9 @@
       (chk "close-1b-pad-eof-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  ")) 0))
       (chk "close-1b-epilogue-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  \r\nepilogue")) 0)))))
 
-;; Streams body 1 byte at a time under cfg and boundary bnd, returning the parsed parts or MultipartErr.
+;; Stream and finalize one byte at a time under the supplied limits.
 (def- stream-1b-parts ((cfg up/MultipartCfg) (bnd str) (body str)) -> (res/Result (list up/MultipartPart) up/MultipartErr)
-  (match (up/multipart-stream-new cfg bnd)
-    ((res/Err e) (res/Err e))
-    ((res/Ok st0) (stream-1b-parts-loop body 0 (len body) st0))))
-
-;; Tail loop feeding 1-byte chunks into st until end of body, then finalizing.
-(def- stream-1b-parts-loop ((body str) (i i64) (n i64) (st up/MultipartStream))
-  -> (res/Result (list up/MultipartPart) up/MultipartErr)
-  (if (fx>= i n)
-    (up/multipart-stream-finish st)
-    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
-      ((res/Err e) (res/Err e))
-      ((res/Ok st1) (stream-1b-parts-loop body (fx+ i 1) n st1)))))
+  (stream-parse-step cfg bnd body 1))
 
 ;; Compare two parsed part lists field-by-field for exact parity.
 (def- parts-equal-p ((a (list up/MultipartPart)) (b (list up/MultipartPart))) -> bool
@@ -627,12 +540,8 @@
     ((and (null a) (null b)) t)
     ((or (null a) (null b)) nil)
     (t
-     (let ((p1 (car a)) (p2 (car b)))
-       (and (equal (up/multipartpart-name p1) (up/multipartpart-name p2))
-            (equal (up/multipartpart-filename p1) (up/multipartpart-filename p2))
-            (equal (up/multipartpart-content-type p1) (up/multipartpart-content-type p2))
-            (equal (up/multipartpart-data p1) (up/multipartpart-data p2))
-            (parts-equal-p (cdr a) (cdr b)))))))
+     (and (part-eq-p (car a) (car b))
+          (parts-equal-p (cdr a) (cdr b))))))
 
 ;; Compare two multipart parse Results for exact parity (identical parts or identical status and message).
 (def- multipart-res-equal-p ((r1 (res/Result (list up/MultipartPart) up/MultipartErr))
@@ -649,32 +558,13 @@
 ;; Feed a list of arbitrary chunks into a fresh MultipartStream and finalize.
 (def- stream-chunks-parts ((cfg up/MultipartCfg) (bnd str) (chunks (list str)))
   -> (res/Result (list up/MultipartPart) up/MultipartErr)
-  (match (up/multipart-stream-new cfg bnd)
-    ((res/Err e) (res/Err e))
-    ((res/Ok st0) (stream-chunks-loop chunks st0))))
-
-;; Tail loop feeding each chunk in chunks into st, then finalizing.
-(def- stream-chunks-loop ((chunks (list str)) (st up/MultipartStream))
-  -> (res/Result (list up/MultipartPart) up/MultipartErr)
-  (if (null chunks)
-    (up/multipart-stream-finish st)
-    (match (up/multipart-stream-feed st (car chunks))
-      ((res/Err e) (res/Err e))
-      ((res/Ok st1) (stream-chunks-loop (cdr chunks) st1)))))
+  (finish-fed-stream (feed-split cfg bnd chunks)))
 
 ;; Feed body 1 byte at a time without finalizing, returning the failing feed status or 0 if all feeds succeeded.
 (def- stream-1b-feed-only-err ((cfg up/MultipartCfg) (bnd str) (body str)) -> i64
-  (match (up/multipart-stream-new cfg bnd)
+  (match (feed-fixed-chunks cfg bnd body 1)
     ((res/Err e) (up/multiparterr-status e))
-    ((res/Ok st0) (stream-1b-feed-only-loop body 0 (len body) st0))))
-
-;; Tail loop feeding 1-byte chunks until a feed fails or body ends.
-(def- stream-1b-feed-only-loop ((body str) (i i64) (n i64) (st up/MultipartStream)) -> i64
-  (if (fx>= i n)
-    0
-    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
-      ((res/Err e) (up/multiparterr-status e))
-      ((res/Ok st1) (stream-1b-feed-only-loop body (fx+ i 1) n st1)))))
+    ((res/Ok _) 0)))
 
 ;; Verify that every 2-chunk split at cut k in [0..n] matches expected whole-buffer result.
 (def- all-2splits-match-p ((cfg up/MultipartCfg) (bnd str) (body str) (k i64) (n i64)
@@ -685,11 +575,20 @@
       (and (multipart-res-equal-p got want)
            (all-2splits-match-p cfg bnd body (fx+ k 1) n want)))))
 
+;; Require exactly one named part with the expected body bytes.
+(def- single-part-data-p ((r (res/Result (list up/MultipartPart) up/MultipartErr))
+                         (name str) (body str)) -> bool
+  (match r
+    ((res/Ok ps) (and (fx= (len ps) 1)
+                      (equal (up/multipartpart-name (car ps)) name)
+                      (equal (up/multipartpart-data (car ps)) body)))
+    (_ nil)))
+
 ;; 13. Linear O(N) 1-byte trickled preamble & part-header streaming parity and exact cap boundaries.
 (def- test-linear-trickle-preamble-and-headers () -> bool
   (let* ((cfg (up/make-multipartcfg 8 65536 131072 8192 nil))
-         (pre4k (rep-str-sb "p" 4000 (strbuf-new 4000)))
-         (hdr4k (rep-str-sb "h" 4000 (strbuf-new 4000)))
+         (pre4k (repeat-into "p" 4000 (strbuf-new 4000)))
+         (hdr4k (repeat-into "h" 4000 (strbuf-new 4000)))
          (wire-pre-hdr (cat pre4k "\r\n--bnd123  \r\nContent-Disposition: form-data; name=\"p1\"\r\nX-Pad: " hdr4k
                             "\r\n\r\nbody1\r\n--bnd123\r\nContent-Disposition: form-data; name=\"p2\"\r\nX-Pad2: " hdr4k
                             "\r\n\r\nbody2\r\n--bnd123--\r\n"))
@@ -744,30 +643,13 @@
                      (equal (up/multiparterr-msg e) "multipart: preamble exceeds max-header-bytes")))
                (_ nil))))
       (chk "trickle-header-exact-60-ok" (match r-hdr-ok ((res/Ok ps) (fx= (len ps) 1)) (_ nil)))
-      (chk "trickle-header-over-61-413" (match r-hdr-over ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
-      (chk "split-inside-crlfcrlf-at-max-h-ok"
-        (match r-split-maxh
-          ((res/Ok ps)
-           (and (fx= (len ps) 1)
-                (equal (up/multipartpart-name (car ps)) "a")
-                (equal (up/multipartpart-data (car ps)) "hi")))
-          (_ nil)))
-      (chk "split-inside-crlfcrlf-short-hdr-ok"
-        (match r-split-short
-          ((res/Ok ps)
-           (and (fx= (len ps) 1)
-                (equal (up/multipartpart-name (car ps)) "a")
-                (equal (up/multipartpart-data (car ps)) "hi")))
-          (_ nil)))
+      (chk "trickle-header-over-61-413" (multipart-status-p r-hdr-over 413))
+      (chk "split-inside-crlfcrlf-at-max-h-ok" (single-part-data-p r-split-maxh "a" "hi"))
+      (chk "split-inside-crlfcrlf-short-hdr-ok" (single-part-data-p r-split-short "a" "hi"))
       (chk "trickle-70b-unterminated-preamble-fails-on-feed" (fx= pre70-feed-err 400))
       (chk "trickle-preamble-non-initial-dash-no-evil-part"
         (and (multipart-res-equal-p r-evil-whole r-evil-1b)
-             (match r-evil-1b
-               ((res/Ok ps)
-                (and (fx= (len ps) 1)
-                     (equal (up/multipartpart-name (car ps)) "a")
-                     (equal (up/multipartpart-data (car ps)) "hi")))
-               (_ nil))))
+             (single-part-data-p r-evil-1b "a" "hi")))
       (chk "preamble-partial-delims-all-2splits-parity"
         (and (match r-partial-whole ((res/Ok ps) (fx= (len ps) 1)) (_ nil))
              (all-2splits-match-p cfg "bnd" wire-partial 0 (len wire-partial) r-partial-whole)))

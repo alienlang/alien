@@ -3,11 +3,12 @@
 (module web_sdk_codec_plan
   (export run-wave1b-codec run-codec-and-states)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 1.
   (def- run-wave1b-codec-part-1 () -> (list any)
-    '(
-      (bind "wrongMod" (call (ref "trySync") (callback () ((return (call (field (ref "C") "initWebCodec") (ref "coreWasmMod")))))))
+    `(
+      (bind "wrongMod" ,(wp/try-sync '(call (field (ref "C") "initWebCodec") (ref "coreWasmMod"))))
       (bind "f9" (call (field (new (ref "TextEncoder")) "encode") "123456789"))
       (bind "c9" (call (field (ref "C") "crc32cUpdate") (call (field (ref "C") "crc32cUpdate") 0 (ref "f9") 0 4) (ref "f9") 4 5))
       (bind "big" (ref "crcInput"))
@@ -83,22 +84,18 @@
         (await
           (call (field (ref "h2") "initCodec")
             (object (entry "codecWasmBytes" (choose (ref "disableCodec") (ref "undefined") (ref "webCodecMod")))))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "AsyncArgDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" "core") (entry "host" (ref "h2")))))
-      (bind "dba"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "AsyncArgDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "h2"))))))
+      ,(wp/await-db "AlienDBMobile" "create" "AsyncArgDb" (wp/tables-option "NOTES_SCHEMA") '(entry "profile" "core")
+        (wp/host-option "h2"))
+      (bind "dba" ,(wp/open-writable "AsyncArgDb" "core" "h2"))
       (bind "pbg" (call (field (ref "dba") "get") "not-bigint" (big "1")))
       (bind "isP" (same (kind (field (ref "pbg") "then")) "function"))
-      (bind "bgR" (await (call (ref "tryAsync") (callback () ((return (ref "pbg")))))))
+      (bind "bgR" ,(wp/try-await '(ref "pbg")))
       (await (call (field (ref "dba") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "AsyncArgDb" (object (entry "host" (ref "h2")))))))
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 2.
   (def- run-wave1b-codec-part-2 () -> (list any)
-    '(
+    `(
       (return
         (object (entry "hasCodec" (call (field (ref "C") "hasWebCodec"))) (entry "wrongMod" (ref "wrongMod")) (entry "c9" (ref "c9"))
           (entry "bigEq" (ref "bigEq"))
@@ -133,13 +130,10 @@
                   (call (field "x" "repeat") 33))
                 (null))))
           (entry "badAdmk"
-            (call (ref "trySync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "C") "admkEncode")
-                      (object (entry "mode" 257) (entry "cls" 1) (entry "heapBudget" (big "1")) (entry "edId" "0123456789abcdef")
-                        (entry "encName" "a"))))))))
+            ,(wp/try-sync
+              '(call (field (ref "C") "admkEncode")
+                (object (entry "mode" 257) (entry "cls" 1) (entry "heapBudget" (big "1")) (entry "edId" "0123456789abcdef")
+                  (entry "encName" "a")))))
           (entry "charges"
             (array (call (field (ref "C") "mvHeapCharge") (array (big "1") "abc" (new (ref "Uint8Array") 8)))
               (call (field (ref "C") "mvHeapCharge") (null) (neg 1))
@@ -155,7 +149,7 @@
               (call (field (ref "C") "verifySealedInnerV1") (field (ref "bsc") "pt") 164 (field (ref "bsc") "crc") 2)
               (call (field (ref "C") "verifySealedInnerV1") (field (ref "bof") "pt") 164 (field (ref "bof") "crc") 2)
               (call (field (ref "C") "verifyAdrsFullStructSh") (ref "fsh") 80 (new (ref "Uint8Array") 65536))))
-          (entry "protoRej" (call (ref "trySync") (callback () ((return (call (ref "profileLevelFromName") "toString"))))))
+          (entry "protoRej" ,(wp/try-sync '(call (ref "profileLevelFromName") "toString")))
           (entry "initBool" (same (kind (field (ref "initR") "active")) "boolean"))
           (entry "isP" (ref "isP"))
           (entry "bgR" (ref "bgR"))))))
@@ -168,7 +162,7 @@
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 1.
   (def- run-codec-and-states-part-1 () -> (list any)
-    '(
+    `(
       (bind "sample"
         (array (null) (false) (true) (big "0") (field (ref "C") "I61_MIN") (field (ref "C") "I61_MAX") 3.141592653589793 (neg 0.5)
           (text 104 101 108 108 111 32 85 84 70 45 56 32 128640)
@@ -228,34 +222,25 @@
               (call (ref "exact") (field (ref "dec") "body") (ref "sample"))))
           (entry "errs"
             (array
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertI61") (add (shl (big "1") (big "64")) (big "7")))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertI61") (neg (shl (big "1") (big "62"))))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertI61") (add (field (ref "C") "I61_MAX") (big "1")))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertI61") (sub (field (ref "C") "I61_MIN") (big "1")))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertI61") 7)))))
-              (call (ref "trySync")
-                (callback ()
-                  (
-                    (return
-                      (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
-                        (array (big "1") (add (shl (big "1") (big "64")) (big "7"))))))))
-              (call (ref "trySync")
-                (callback ()
-                  (
-                    (return
-                      (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
-                        (array (big "1") (neg (shl (big "1") (big "62")))))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertU60") (neg (big "1")))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "assertU60") (add (field (ref "C") "U60_MAX") (big "1")))))))
-              (call (ref "trySync")
-                (callback () ((return (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "NaN"))))))
-              (call (ref "trySync")
-                (callback () ((return (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "Infinity"))))))
-              (call (ref "trySync")
-                (callback () ((return (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "deep"))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "admqDecode") (ref "badCrc"))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "admqDecode") (ref "extra"))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "admqDecode") (ref "badUtf8"))))))))
+              ,(wp/try-sync '(call (field (ref "C") "assertI61") (add (shl (big "1") (big "64")) (big "7"))))
+              ,(wp/try-sync '(call (field (ref "C") "assertI61") (neg (shl (big "1") (big "62")))))
+              ,(wp/try-sync '(call (field (ref "C") "assertI61") (add (field (ref "C") "I61_MAX") (big "1"))))
+              ,(wp/try-sync '(call (field (ref "C") "assertI61") (sub (field (ref "C") "I61_MIN") (big "1"))))
+              ,(wp/try-sync '(call (field (ref "C") "assertI61") 7))
+              ,(wp/try-sync
+                '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
+                  (array (big "1") (add (shl (big "1") (big "64")) (big "7")))))
+              ,(wp/try-sync
+                '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
+                  (array (big "1") (neg (shl (big "1") (big "62"))))))
+              ,(wp/try-sync '(call (field (ref "C") "assertU60") (neg (big "1"))))
+              ,(wp/try-sync '(call (field (ref "C") "assertU60") (add (field (ref "C") "U60_MAX") (big "1"))))
+              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "NaN")))
+              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "Infinity")))
+              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "deep")))
+              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "badCrc")))
+              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "extra")))
+              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "badUtf8")))))
           (entry "budgets"
             (array (call (field (ref "C") "admqWasmBudget") 100 (field (ref "C") "ADMP_WASM_TOTAL_CAP"))
               (call (field (ref "C") "admqWasmBudget") (field (ref "C") "ADMP_WASM_TOTAL_CAP") (field (ref "C") "ADMP_WASM_TOTAL_CAP"))
@@ -272,7 +257,7 @@
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 2.
   (def- run-codec-and-states-part-2 () -> (list any)
-    '(
+    `(
       (bind "tb" (call (field (ref "C") "admtEncode") (ref "cre")))
       (bind "db"
         (call (field (ref "C") "admdEncode")
@@ -329,8 +314,8 @@
               (call (field (ref "C") "isPostCreateEngineFile") "log-2.adml")
               (call (field (ref "C") "isPostCreateEngineFile") "seg-1-0.adms")))
           (entry "badNames"
-            (array (call (ref "trySync") (callback () ((return (call (field (ref "C") "encodeDbName") (call (field "a" "repeat") 121))))))
-              (call (ref "trySync") (callback () ((return (call (field (ref "C") "encodeDbName") "bad/name")))))))
+            (array ,(wp/try-sync '(call (field (ref "C") "encodeDbName") (call (field "a" "repeat") 121)))
+              ,(wp/try-sync '(call (field (ref "C") "encodeDbName") "bad/name"))))
           (entry "lens"
             (array (field (ref "kb") "length") (add 42 (field (ref "en") "length")) (field (ref "db") "length")
               (add 34 (field (ref "en") "length"))
@@ -496,7 +481,7 @@
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 4.
   (def- run-codec-and-states-part-4 () -> (list any)
-    '(
+    `(
       (bind "s14"
         (call (field (field (ref "c") "statusCodes") "map")
           (callback ("st") ((return (call (field (ref "C") "errorCodeFromStatus") (ref "st")))))))
@@ -515,16 +500,12 @@
           (entry "adm_read_response" (callback () ((return (big "22")))))))
       (bind "s15"
         (object
-          (entry "rZ"
-            (call (ref "trySync") (callback () ((return (call (field (ref "bZ") "exec") (field (field (ref "C") "OP") "STATS") (null)))))))
+          (entry "rZ" ,(wp/try-sync '(call (field (ref "bZ") "exec") (field (field (ref "C") "OP") "STATS") (null))))
           (entry "zFlags" (array (field (ref "bZ") "trapped") (field (ref "bZ") "disposed")))
-          (entry "rS"
-            (call (ref "trySync") (callback () ((return (call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null)))))))
+          (entry "rS" ,(wp/try-sync '(call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null))))
           (entry "sFlags" (array (field (ref "bS") "poisoned") (field (ref "bS") "disposed")))
-          (entry "rS2"
-            (call (ref "trySync") (callback () ((return (call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null)))))))
-          (entry "rM"
-            (call (ref "trySync") (callback () ((return (call (field (ref "bM") "exec") (field (field (ref "C") "OP") "STATS") (null)))))))
+          (entry "rS2" ,(wp/try-sync '(call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null))))
+          (entry "rM" ,(wp/try-sync '(call (field (ref "bM") "exec") (field (field (ref "C") "OP") "STATS") (null))))
           (entry "mFlags" (array (field (ref "bM") "poisoned") (field (ref "bM") "disposed")))))
       (return
         (object (entry "s1" (ref "s1")) (entry "s2" (ref "s2")) (entry "s3" (ref "s3")) (entry "s14" (ref "s14")) (entry "s15" (ref "s15"))
