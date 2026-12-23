@@ -113,8 +113,8 @@
          (nm (sh/which "nm"))
          (_nm (check! (not (null nm)) "nm tool required for shared-library symbol leak audit"))
          (leaf-syms (collect-leaf-globals (str nm) darwin objs nil))
-         (_nchk (check! (fx= (length leaf-syms) 59)
-                        (cat "expected 59 defined W3B leaf globals, got " (str (length leaf-syms)))))
+         (_nchk (check! (fx= (length leaf-syms) 61)
+                        (cat "expected 61 defined W3B leaf globals, got " (str (length leaf-syms)))))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -507,12 +507,24 @@
       "  assert(lt_as_tbkt_pick_gid((uint8_t *)&lt->tbkt, (int64_t)sizeof(lt->tbkt), (const uint8_t *)st->cgraphs, (int64_t)sizeof(st->cgraphs), 4096, cg_meta) == 0);"
       "  lt->tbkt.tbkt_queued[5] = 1; lt->tbkt.tbkt_next[5] = 300; lt->tbkt.tbkt_prev[5] = 300;"
       "  assert(lt_as_tbkt_remove((uint8_t *)&lt->tbkt, (int64_t)sizeof(lt->tbkt), 5) == 1);"
+      "  /* Wave 3A: lt_as_transpose_bytes + lt_as_tmp_bytes_checked exact/overflow/cap checks. */"
+      "  { RtLtKey kt = {.m=16,.n=8,.k=24,.ta=0,.tb=0,.dtype=DT_BF16,.ep=RT_LT_BGRADA};"
+      "    assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == 16LL * 24LL * 2LL);"
+      "    kt.ta = 1; assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == 0);"
+      "    kt.ep = RT_LT_BGRADB; kt.tb = 1; kt.dtype = DT_F32;"
+      "    assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == 24LL * 8LL * 4LL);"
+      "    kt.ep = RT_LT_BGRADA; kt.ta = 0; kt.m = INT32_MAX; kt.k = INT32_MAX;"
+      "    assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == -1);"
+      "    kt.m = 1 << 20; kt.k = 1 << 15; /* 32 Gi elements * 4 B = 128 GiB > 64 GiB cap */"
+      "    assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == -1);"
+      "    assert(lt_as_tmp_bytes_checked(DT_F32, 64) == 256 && lt_as_tmp_bytes_checked(DT_F32, -1) == -1);"
+      "    assert(lt_as_tmp_bytes_checked(DT_F32, (1LL << 35)) == -1); }"
       "  w3b_seeded_fuzz();"
       "  free(lt); free(st);"
       "  puts(\"W3B_CLANG_UBSAN_OK\"); return 0; }" )
     "\n"))
 
-;; Seeded hostile C-ABI fuzz helper covering ALL 59 W3B leaves with SIGILL handler and alarm watchdog.
+;; Seeded hostile C-ABI fuzz helper covering ALL 61 W3B leaves with SIGILL handler and alarm watchdog.
 (def- ubsan-fuzz-src () -> str
   (string-join
     (list
@@ -540,6 +552,7 @@
       "    (void)lt_as_sm_ge_100(b, l1); (void)lt_as_confirm_reserve_ns(a); (void)lt_as_parse_handle_off(b, l1, o, l2);"
       "    (void)lt_as_resolve_view_off(b, l1, a, o, l2); (void)lt_as_dev_overlap(a, c, d, w3b_pick(&seed));"
       "    (void)lt_as_exec_validate(b, l1, o, l2, w, l3); (void)lt_as_desc_geom(b, l1, o, l2);"
+      "    (void)lt_as_transpose_bytes(b, l1); (void)lt_as_tmp_bytes_checked(a, c);"
       "    (void)lt_as_cgraph_scratch_layout(b, l1, a, o, l2); (void)lt_as_silu_plan(b, l1, a, o, l2);"
       "    (void)lt_as_select_plan(b, l1, a, o, l2); (void)lt_as_plain_tune_cfg(a, c, d, w3b_pick(&seed), o, l2);"
       "    (void)lt_as_plain_budget_ns(a); (void)lt_as_fp32_reduce_splits(a, c, d); (void)lt_as_median_u32(b, l1, a);"

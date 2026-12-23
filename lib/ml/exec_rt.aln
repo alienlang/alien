@@ -1162,7 +1162,28 @@
              ((not (null m)) (lower-ln-warp! sess m st key))
              ((eq op 'add)
               (let ((mb (prw/bar-match tn fz memo)))
-                (if (null mb) nil (lower-bar-pk! sess mb st key))))
+                (if (not (null mb))
+                  (lower-bar-pk! sess mb st key)
+                  ;; Pre-lower any child matching fused SwishLayerNorm before fz absorbs add(res, mul(x, sig)).
+                  (let* ((ains (at (ten/tensor-node tn) 2))
+                         (c0 (if (pairp ains) (car ains) nil))
+                         (c1 (if (and (pairp ains) (pairp (cdr ains))) (cadr ains) nil))
+                         (ms0 (if (and (not (null c0)) (not (erl/memo-has-p st c0)))
+                                (sln/swish-ln-fwd-match c0 fz memo) nil))
+                         (r0 (if (null ms0) nil (lower-swish-ln-fwd! sess ms0 st (ten/tensor-id c0)))))
+                    ;; Only 'err aborts: a 'skip on c0 (kernel unavailable) keeps its state and still tries c1.
+                    (if (and (not (null r0)) (eq (car r0) 'err))
+                      r0
+                      (let* ((st1 (cond ((null r0) st) ((eq (car r0) 'ok) (cdr (cdr r0))) (t (cdr r0))))
+                             (memo1 (erl/lowerstate-memo st1))
+                             (ms1 (if (and (not (null c1)) (not (erl/memo-has-p st1 c1)))
+                                    (sln/swish-ln-fwd-match c1 fz memo1) nil))
+                             (r1 (if (null ms1) nil (lower-swish-ln-fwd! sess ms1 st1 (ten/tensor-id c1)))))
+                        (cond
+                          ((and (not (null r1)) (eq (car r1) 'err)) r1)
+                          ((not (null r1)) (cons 'skip (if (eq (car r1) 'ok) (cdr (cdr r1)) (cdr r1))))
+                          ((not (null r0)) (cons 'skip st1))
+                          (t nil))))))))
              (t nil))))
         ((eq op 'mul)
          (let ((ms (sln/swish-ln-fwd-match tn fz memo)))
@@ -1669,26 +1690,36 @@
       (reverse acc)
       (let ((ok (if (eq (pdf/accmatch-dt (car ms)) 'f32) (erl/lowerstate-has-cublas st) (erl/lowerstate-has-cublas-gemm-ex st))))
         (acc-route-filter (cdr ms) st (if ok (cons (car ms) acc) acc)))))
-  ;; CR13-W1: lowers each plan_dcn_fuse matmul + sum(B, 0) pair as ALLOC dbias + ONE LT_GEMM bgradb (cuBLASLt
-  ;; BGRADB epilogue) and memoizes the matmul to its result and the sum to the in-place bias gradient register.
+  ;; CR13-W1: lowers each plan_dcn_fuse matmul + sibling bias-grad sum pair as ALLOC dbias UNINIT + ONE LT_GEMM
+  ;; (bgrada when reducing op(A), bgradb when reducing B) and memoizes both the matmul and the bias gradient. When
+  ;; lowering the operands already lowered the sum (the other operand depends on it; an O(1) memo check), the pair
+  ;; is skipped and the matmul falls back to standard lowering.
   (def- lower-bg-matches! ((sess rt/RtSession) (ms (list pdf/BgMatch)) (st erl/LowerState)) -> (pair sym any)
     (!io !fs !net !try)
     (if (null ms)
       (cons 'ok (cons nil st))
       (let* ((mt (car ms)) (memo (erl/lowerstate-memo st))
-             (mm-id (ten/tensor-id (pdf/bgmatch-mm mt))) (sum-id (ten/tensor-id (pdf/bgmatch-sum mt))))
-        (if (or (has memo mm-id) (has memo sum-id) (not (erl/lowerstate-has-cublas-gemm-ex st)))
+             (mm-id (ten/tensor-id (pdf/bgmatch-mm mt))) (sum-id (ten/tensor-id (pdf/bgmatch-sum mt)))
+             (is-a (pdf/bgmatch-is-a mt))
+             (ua (unwrap-last2-transpose (pdf/bgmatch-a mt) memo)))
+        (if (or (has memo mm-id) (has memo sum-id) (not (erl/lowerstate-has-cublas-gemm-ex st))
+                (and is-a (not (cdr ua))))
           (lower-bg-matches! sess (cdr ms) st)
-          (let* ((ua (unwrap-last2-transpose (pdf/bgmatch-a mt) memo))
-                 (ri (lower-tensor-list! sess (list (car ua) (pdf/bgmatch-b mt)) st nil)))
-            (if (eq (car ri) 'err)
-              ri
-              (let* ((refs (car (cdr ri)))
-                     (eb (erl/emit-op (cdr (cdr ri)) (cat "ALLOC " (str (pdf/bgmatch-dt mt)) " " (str (pdf/bgmatch-n mt)))))
-                     (line (cat "LT_GEMM bgradb " (car refs) " " (cadr refs) " " (car eb) " " (str (pdf/bgmatch-m mt)) " "
-                                (str (pdf/bgmatch-n mt)) " " (str (pdf/bgmatch-k mt)) (if (cdr ua) " 1" " 0") " 0"))
-                     (eg (erl/emit-op-memo (cdr eb) line mm-id)))
-                (lower-bg-matches! sess (cdr ms) (erl/memo-put (cdr eg) sum-id (car eb))))))))))
+          (let* ((ub (if is-a (unwrap-last2-transpose (pdf/bgmatch-b mt) memo) (cons (pdf/bgmatch-b mt) nil)))
+                 (ri (lower-tensor-list! sess (list (car ua) (car ub)) st nil)))
+            (cond
+              ((eq (car ri) 'err) ri)
+              ((has (erl/lowerstate-memo (cdr (cdr ri))) sum-id) (lower-bg-matches! sess (cdr ms) (cdr (cdr ri))))
+              (t
+               (let* ((refs (car (cdr ri)))
+                      (blen (if is-a (pdf/bgmatch-m mt) (pdf/bgmatch-n mt)))
+                      (eb (erl/emit-op (cdr (cdr ri)) (cat "ALLOC " (str (pdf/bgmatch-dt mt)) " " (str blen) " UNINIT")))
+                      (ep (if is-a "bgrada" "bgradb"))
+                      (line (cat "LT_GEMM " ep " " (car refs) " " (cadr refs) " " (car eb) " " (str (pdf/bgmatch-m mt)) " "
+                                 (str (pdf/bgmatch-n mt)) " " (str (pdf/bgmatch-k mt))
+                                 (if (cdr ua) " 1" " 0") (if (cdr ub) " 1" " 0")))
+                      (eg (erl/emit-op-memo (cdr eb) line mm-id)))
+                 (lower-bg-matches! sess (cdr ms) (erl/memo-put (cdr eg) sum-id (car eb)))))))))))
   ;; CR13-W1: DCN-V2 cross layers of outputs whose GEMM dtype has a cuBLAS route in this session, when on
   ;; (ALIEN_ML_FUSE and ALIEN_ML_PLAN_LT_FUSE on, ALIEN_ML_PLAN_DCN_FUSE not 0).
   (def- dcn-matches ((outputs (list ten/Tensor)) (ctx any) (st erl/LowerState) (on bool)) -> (list pdf/DcnMatch)
