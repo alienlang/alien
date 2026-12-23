@@ -8,6 +8,7 @@
 (import ml.num :as num)
 (import ml.shape :as shx)
 (import ml.tensor :as ten)
+(import ml.tensor_kernels :as kern)
 (import ml.ops :as ops)
 (import ml.graph :as gr)
 (import ml.runtime :as rt)
@@ -729,6 +730,59 @@
     (print "  [PASS] t-rope-interleaved, t-sdpa, t-pad-1d/2d, t-conv1d, t-conv2d, t-conv-transpose2d (+ negative guards)")
     t))
 
+;; Returns x dynamically typed as any so malformed-shape direct eval-fused-op-node regressions can pass untyped lists.
+(def- dyn-any (x) x)
+
+;; Asserts that evaluating an op node with malformed attrs raises an Expected pair error.
+(def- assert-expected-pair! ((label str) (node ten/Tensor)) (!io !try)
+  (let ((r (xa-try (lambda () (ten/ml-eval-pure node)))))
+    (assert-true (cat label " errs") (eq (at r 0) 'err))
+    (assert-true (cat label " Expected pair") (equal (str (at r 1)) "Expected pair\n"))))
+
+;; Verifies malformed op attrs, dotted tails, and eval order parity across eval-op-buffer and eval-fused-op-node.
+(def- test-malformed-op-attrs! () (!io !try)
+  (let* ((x1 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (x2 (ten/tensor-from-f32-list '(1 2) '(1.0 2.0)))
+         (w1 (ten/tensor-from-f32-list '(2) '(1.0 1.0)))
+         (b1 (ten/tensor-from-f32-list '(2) '(0.0 0.0)))
+         (s1 (ten/tensor-from-f32-list '(1) '(1.0)))
+         (ro (ten/tensor-from-i64-list '(2) '(0 1)))
+         (ix (ten/tensor-from-i64-list '(1) '(0)))
+         (bo (ten/tensor-from-i64-list '(2) '(0 1)))
+         (p2 (cadr (ten/tensor-storage x2)))
+         (ps (cadr (ten/tensor-storage s1))))
+    (assert-expected-pair! "fill bogus attrs" (ten/make-op-tensor-raw 'fill 'f32 '(1) '() 'bogus))
+    (assert-expected-pair! "sum dotted attrs" (ten/make-op-tensor-raw 'sum 'f32 '(1) (list x1) (cons 0 'bogus)))
+    (assert-expected-pair! "layer-norm bogus attrs" (ten/make-op-tensor-raw 'layer-norm 'f32 '(1 2) (list x2 w1 b1) 'bogus))
+    (assert-expected-pair! "layer-norm scalar attrs" (ten/make-op-tensor-raw 'layer-norm 'f32 '(1 2) (list x2 w1 b1) 0.5))
+    (assert-expected-pair! "bucketize bogus attrs" (ten/make-op-tensor-raw 'bucketize 'i64 '(2) (list x1 w1) 'bogus))
+    (assert-expected-pair! "argsort dotted attrs" (ten/make-op-tensor-raw 'argsort 'i64 '(2) (list x1) (cons 0 'bogus)))
+    (assert-expected-pair! "rowwise-adagrad-state bogus"
+                           (ten/make-op-tensor-raw 'rowwise-adagrad-state 'f32 '(1) (list x2 x2 s1) 'bogus))
+    (assert-expected-pair! "rowwise-adagrad-param dotted"
+                           (ten/make-op-tensor-raw 'rowwise-adagrad-param 'f32 '(1 2) (list x2 x2 s1) (cons 0.1 'bogus)))
+    (let* ((rwa-ref (ten/tensor-to-list (ten/ml-eval-pure
+                                          (ten/make-op-tensor-raw 'rowwise-adagrad-param 'f32 '(1 2)
+                                                                  (list x2 x2 s1) '(0.1 0.01 0.0)))))
+           (rwa-dot (ten/tensor-to-list (ten/ml-eval-pure
+                                          (ten/make-op-tensor-raw 'rowwise-adagrad-param 'f32 '(1 2)
+                                                                  (list x2 x2 s1) (cons 0.1 (cons 0.01 'bogus))))))
+           (tbe-dot (xa-try (lambda () (ten/ml-eval-pure
+                                         (ten/make-op-tensor-raw 'tbe-fwd 'f32 '(1 1 2) (list x2 ro ix bo)
+                                                                 (cons 1 (cons 1 (cons 2 'bogus))))))))
+           (rwas-sh0 (xa-try (lambda () (kern/eval-fused-op-node 'rowwise-adagrad-state (list p2 p2 ps)
+                                                                 (dyn-any '(0)) '(f32 f32 f32) '(bogus) 'f32 ""))))
+           (rwap-sh0 (xa-try (lambda () (kern/eval-fused-op-node 'rowwise-adagrad-param (list p2 p2 ps)
+                                                                 (dyn-any '(0)) '(f32 f32 f32) '(bogus) 'f32 "")))))
+      (assert-eq "rowwise-adagrad-param dotted tail matches base" rwa-ref rwa-dot)
+      (assert-true "tbe-fwd dotted tail errs" (eq (at tbe-dot 0) 'err))
+      (assert-true "tbe-fwd dotted tail msg" (equal (str (at tbe-dot 1)) "Type error: expected i64, got nil\n"))
+      (assert-true "rwa-state bad shape before attrs errs" (eq (at rwas-sh0 0) 'err))
+      (assert-true "rwa-state bad shape before attrs msg" (equal (str (at rwas-sh0 1)) "Expected pair\n"))
+      (assert-true "rwa-param bad shape before attrs errs" (eq (at rwap-sh0 0) 'err))
+      (assert-true "rwa-param bad shape before attrs msg" (equal (str (at rwap-sh0 1)) "Expected pair\n")))
+    (print "  [PASS] malformed op attrs, dotted tails & eval-order parity (eval-op-buffer + eval-fused-op-node)")))
+
 ;; Resolves the alien-ml-rt daemon from ALIEN_ML_RT / ALIEN_ML_RT_BIN before falling back to rt-build-daemon.
 (def- resolve-m2b-rt-bin! () -> str (!io !fs !fs-ro !exec)
   (let ((e1 (sh/getenv "ALIEN_ML_RT"))
@@ -769,5 +823,6 @@
            (big-c (ten/ml-eval-pure (ops/t-concat (repeat-tensor-list 4000 u1 nil) 0))))
       (assert-eq "4000-input concat numel" 4000 (ten/tensor-numel big-c)))
     (test-shape-verification!)
+    (test-malformed-op-attrs!)
     (print "M2B_ALL_TESTS_PASSED")
     0))

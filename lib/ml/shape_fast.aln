@@ -21,11 +21,6 @@
   ;; Strides, numel and contiguity
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff variable d holds a fixnum extent in [0, 2^30), the range the fixnum fast paths below multiply
-  ;; safely; a BigInt or larger extent makes them defer to ml.shape. A macro, so hot paths pay no call.
-  (defmacro small-dim-p (d)
-    `(and (fixnump ,d) (fx>= ,d 0) (fx< ,d 1073741824)))
-
   ;; Non-acyclic identity barrier on (pair sym any) results so ret-sroa never clones shape fast paths.
   (def- shape-res-id ((r (pair sym any)) (tag str)) -> (pair sym any)
     (if (fx< (len tag) 0)
@@ -47,12 +42,16 @@
               (let ((d2 (car r2))
                     (r3 (cdr r2)))
                 (if (null r3)
-                  (if (and (small-dim-p d1) (small-dim-p d2))
+                  (if (and (fixnump d1) (fx>= d1 0) (fx< d1 1073741824)
+                           (fixnump d2) (fx>= d2 0) (fx< d2 1073741824))
                     (list (fx* d1 d2) d2 1)
                     (sh/shape-contiguous-strides shape))
                   (let ((d3 (car r3))
                         (r4 (cdr r3)))
-                    (if (and (null r4) (small-dim-p d1) (small-dim-p d2) (small-dim-p d3))
+                    (if (and (null r4)
+                             (fixnump d1) (fx>= d1 0) (fx< d1 1073741824)
+                             (fixnump d2) (fx>= d2 0) (fx< d2 1073741824)
+                             (fixnump d3) (fx>= d3 0) (fx< d3 1073741824))
                       (let ((s1 (fx* d2 d3)))
                         (if (fx< s1 1073741824)
                           (list (fx* d1 s1) s1 d3 1)
@@ -70,19 +69,26 @@
           (let ((d1 (car r1))
                 (r2 (cdr r1)))
             (if (null r2)
-              (if (and (small-dim-p d0) (small-dim-p d1))
+              (if (and (fixnump d0) (fx>= d0 0) (fx< d0 1073741824)
+                       (fixnump d1) (fx>= d1 0) (fx< d1 1073741824))
                 (fx* d0 d1)
                 (sh/shape-numel shape))
               (let ((d2 (car r2))
                     (r3 (cdr r2)))
                 (if (null r3)
-                  (if (and (small-dim-p d0) (small-dim-p d1) (small-dim-p d2))
+                  (if (and (fixnump d0) (fx>= d0 0) (fx< d0 1073741824)
+                           (fixnump d1) (fx>= d1 0) (fx< d1 1073741824)
+                           (fixnump d2) (fx>= d2 0) (fx< d2 1073741824))
                     (let ((p (fx* d0 d1)))
                       (if (fx< p 1073741824) (fx* p d2) (sh/shape-numel shape)))
                     (sh/shape-numel shape))
                   (let ((d3 (car r3))
                         (r4 (cdr r3)))
-                    (if (and (null r4) (small-dim-p d0) (small-dim-p d1) (small-dim-p d2) (small-dim-p d3))
+                    (if (and (null r4)
+                             (fixnump d0) (fx>= d0 0) (fx< d0 1073741824)
+                             (fixnump d1) (fx>= d1 0) (fx< d1 1073741824)
+                             (fixnump d2) (fx>= d2 0) (fx< d2 1073741824)
+                             (fixnump d3) (fx>= d3 0) (fx< d3 1073741824))
                       (let ((p0 (fx* d0 d1))
                             (p1 (fx* d2 d3)))
                         (if (and (fx< p0 1073741824) (fx< p1 1073741824))
@@ -192,48 +198,41 @@
       (let ((rest (bcast-lead (cdr long) (fx- k 1) short)))
         (if (eq rest 'fail) 'fail (cons (car long) rest)))))
 
-  ;; Non-acyclic implementation of fast-shape-broadcast with ret-sroa-opaque result.
-  (def- fast-shape-broadcast-impl ((a (list i64)) (b (list i64)) (tag str)) -> (pair sym any)
-    (cond
-      ((fx< (len tag) 0) (fast-shape-broadcast-impl a b tag))
-      ((and (fast-shape-valid-p a) (fast-shape-valid-p b))
-       (let* ((ra (length a))
-              (rb (length b))
-              (out (if (fx>= ra rb) (bcast-lead a (fx- ra rb) b) (bcast-lead b (fx- rb ra) a))))
-         (if (and (not (eq out 'fail)) (fast-shape-valid-p out))
-           (shape-res-id (cons 'ok out) "")
-           (sh/shape-broadcast a b))))
-      (t (sh/shape-broadcast a b))))
-
-  ;; Same result as sh/shape-broadcast: (ok . out-shape) or its exact (err . msg).
+  ;; Same result as sh/shape-broadcast: (ok . out-shape) or its exact (err . msg) (non-acyclic).
   (def fast-shape-broadcast ((a (list i64)) (b (list i64))) -> (pair sym any)
-    (fast-shape-broadcast-impl a b ""))
+    (if (and (fast-shape-valid-p a) (fast-shape-valid-p b))
+      (let* ((ra (length a))
+             (rb (length b)))
+        (if (fx< ra 0)
+          (fast-shape-broadcast a b)
+          (let ((out (if (fx>= ra rb) (bcast-lead a (fx- ra rb) b) (bcast-lead b (fx- rb ra) a))))
+            (if (and (not (eq out 'fail)) (fast-shape-valid-p out))
+              (shape-res-id (cons 'ok out) "")
+              (sh/shape-broadcast a b)))))
+      (sh/shape-broadcast a b)))
 
-  ;; Non-acyclic implementation of fast-shape-matmul with ret-sroa-opaque result.
-  (def- fast-shape-matmul-impl ((a (list i64)) (b (list i64)) (tag str)) -> (pair sym any)
-    (if (fx< (len tag) 0)
-      (fast-shape-matmul-impl a b tag)
-      (let ((ra (length a))
-            (rb (length b)))
-        (if (or (fx< ra 2) (fx< rb 2) (not (fast-shape-valid-p a)) (not (fast-shape-valid-p b)))
-          (sh/shape-matmul a b)
-          (let ((m (nth-i64 a (fx- ra 2)))
-                (ka (nth-i64 a (fx- ra 1)))
-                (kb (nth-i64 b (fx- rb 2)))
-                (n (nth-i64 b (fx- rb 1))))
-            (if (not (fx= ka kb))
-              (sh/shape-matmul a b)
-              (let ((br (fast-shape-broadcast (take-i64 a (fx- ra 2)) (take-i64 b (fx- rb 2)))))
-                (if (not (eq (car br) 'ok))
-                  (sh/shape-matmul a b)
-                  (let ((out (append (cdr br) (list m n))))
-                    (if (fast-shape-valid-p out)
-                      (shape-res-id (cons 'ok (list out (cdr br) m ka n)) "")
-                      (sh/shape-matmul a b)))))))))))
-
-  ;; Same result as sh/shape-matmul: (ok out-shape batch m k n) or its exact error.
+  ;; Same result as sh/shape-matmul: (ok out-shape batch m k n) or its exact error (non-acyclic).
   (def fast-shape-matmul ((a (list i64)) (b (list i64))) -> (pair sym any)
-    (fast-shape-matmul-impl a b ""))
+    (let ((ra (length a))
+          (rb (length b)))
+      (cond
+        ((fx< ra 0) (fast-shape-matmul a b))
+        ((or (fx< ra 2) (fx< rb 2) (not (fast-shape-valid-p a)) (not (fast-shape-valid-p b)))
+         (sh/shape-matmul a b))
+        (t
+         (let ((m (nth-i64 a (fx- ra 2)))
+               (ka (nth-i64 a (fx- ra 1)))
+               (kb (nth-i64 b (fx- rb 2)))
+               (n (nth-i64 b (fx- rb 1))))
+           (if (not (fx= ka kb))
+             (sh/shape-matmul a b)
+             (let ((br (fast-shape-broadcast (take-i64 a (fx- ra 2)) (take-i64 b (fx- rb 2)))))
+               (if (not (eq (car br) 'ok))
+                 (sh/shape-matmul a b)
+                 (let ((out (append (cdr br) (list m n))))
+                   (if (fast-shape-valid-p out)
+                     (shape-res-id (cons 'ok (list out (cdr br) m ka n)) "")
+                     (sh/shape-matmul a b)))))))))))
 
   ;; Expands right-aligned source strides onto equal-length target dims, or returns 'fail.
   (def- expand-zip ((ss (list i64)) (st (list i64)) (ts (list i64))) -> any
@@ -258,23 +257,19 @@
       (let ((rest (expand-lead (fx- k 1) ss st (cdr ts))))
         (if (eq rest 'fail) 'fail (cons 0 rest)))))
 
-  ;; Non-acyclic implementation of fast-shape-expand with ret-sroa-opaque result.
-  (def- fast-shape-expand-impl ((src-shape (list i64)) (src-strides (list i64)) (target (list i64)) (tag str)) -> (pair sym any)
-    (if (fx< (len tag) 0)
-      (fast-shape-expand-impl src-shape src-strides target tag)
-      (let ((rs (length src-shape))
-            (rt (length target)))
-        (if (and (fx= rs (length src-strides)) (fx<= rs rt)
-                 (fast-shape-valid-p target) (fast-shape-valid-p src-shape))
-          (let ((st (expand-lead (fx- rt rs) src-shape src-strides target)))
-            (if (eq st 'fail)
-              (sh/shape-expand src-shape src-strides target)
-              (shape-res-id (cons 'ok (list target st)) "")))
-          (sh/shape-expand src-shape src-strides target)))))
-
-  ;; Same result as sh/shape-expand: (ok target-shape strides) or its exact error.
+  ;; Same result as sh/shape-expand: (ok target-shape strides) or its exact error (non-acyclic).
   (def fast-shape-expand ((src-shape (list i64)) (src-strides (list i64)) (target (list i64))) -> (pair sym any)
-    (fast-shape-expand-impl src-shape src-strides target ""))
+    (let ((rs (length src-shape))
+          (rt (length target)))
+      (cond
+        ((fx< rs 0) (fast-shape-expand src-shape src-strides target))
+        ((and (fx= rs (length src-strides)) (fx<= rs rt)
+              (fast-shape-valid-p target) (fast-shape-valid-p src-shape))
+         (let ((st (expand-lead (fx- rt rs) src-shape src-strides target)))
+           (if (eq st 'fail)
+             (sh/shape-expand src-shape src-strides target)
+             (shape-res-id (cons 'ok (list target st)) ""))))
+        (t (sh/shape-expand src-shape src-strides target)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Reshape and transpose fast paths

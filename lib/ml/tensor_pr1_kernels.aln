@@ -384,6 +384,10 @@
            (istft-norm-pvec obuf ew center raw-len trim (fx+ i 1) eff-len (pvec-push dst 0.0)))
           (t (error "ml-eval-pure: istft-f64 NOLA violated"))))))
 
+  ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
+  (def- p1k-empty-pv ((tag str)) -> any
+    (if (fx< (len tag) 0) (p1k-empty-pv tag) (pvec-empty)))
+
   ;; Pure reference evaluator for ops/t-istft (istft-f64) matching CPU_ISTFT_F64 semantics in O(nf * N log N).
   (def eval-istft-f64-pv ((rpv any) (ipv any) (wpv any) (n-fft i64) (hop i64)
                           (center bool) (eff-len i64)) -> any
@@ -404,7 +408,7 @@
                      (obuf (istft-frames-pure rpv ipv (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)
                                               wpad ew ucos usin ftw nf nb hop raw-len m
                                               (f64/ 1.0 (f64 m)) 0 (f64-vec-make (fx* raw-len 65) 0.0))))
-                (istft-norm-pvec obuf ew center raw-len trim 0 eff-len (pvec-empty)))))))))
+                (istft-norm-pvec obuf ew center raw-len trim 0 eff-len (p1k-empty-pv "")))))))))
 
   ;; Scatters one input pixel xv into active clipped kernel row [j, j-hi) in linear !f64-vec ybuf.
   ;; @opt-hot
@@ -541,7 +545,7 @@
        (let* ((hout (fx- (fx+ hin (fx- khs 1)) (fx* 2 ph))) (wout (fx- (fx+ win (fx- kws 1)) (fx* 2 pw))))
          (cond
            ((or (fx< hout 0) (fx< wout 0)) (error "eval-conv-transpose2d-pv: negative dimension"))
-           ((or (fx= bsz 0) (fx= cout 0) (fx= hout 0) (fx= wout 0)) (pvec-empty))
+           ((or (fx= bsz 0) (fx= cout 0) (fx= hout 0) (fx= wout 0)) (p1k-empty-pv ""))
            ((or (fx> hout (fx/ 33554432 wout))
                 (let ((sout (fx* hout wout)))
                   (or (fx> cout (fx/ 33554432 sout)) (fx> bsz (fx/ 33554432 (fx* cout sout))))))
@@ -578,7 +582,7 @@
                           (f64-vec-make 0 0.0)))
                    (yv (ct2d-bco-loop xpv wpv xv1 wv1 bpv has-b 0 0 bsz cin cout mode cfg dt (if lowp 'f64 dt) lowp
                                       (f64-vec-make yel 0.0))))
-              (f64v-to-pvec-dt yv 0 yel dt (pvec-empty)))))))))
+              (f64v-to-pvec-dt yv 0 yel dt (p1k-empty-pv "")))))))))
 
   ;; Pure overlap-aware stride-1 ConvTranspose2d evaluator (O(active_taps) rect packing + >33M pvec fallback).
   (def eval-conv-transpose2d-pv ((xpv any) (wpv any) (bpv any) (has-b bool)
@@ -595,7 +599,7 @@
   ;; Node-level pure evaluator attached to ops/t-conv-transpose2d op nodes.
   (def eval-conv-transpose2d-node ((vecs any) (attrs any) (dt sym)) -> any
     (let* ((has-b (not (null (cdr (cdr vecs)))))
-           (bpv (if has-b (car (cdr (cdr vecs))) (pvec-empty))))
+           (bpv (if has-b (car (cdr (cdr vecs))) (p1k-empty-pv ""))))
       (eval-conv-transpose2d-pv (car vecs) (car (cdr vecs)) bpv has-b
                                 (nth 0 attrs) (nth 1 attrs) (nth 2 attrs) (nth 3 attrs)
                                 (nth 4 attrs) (nth 5 attrs) (nth 6 attrs) (nth 7 attrs)

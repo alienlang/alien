@@ -154,34 +154,22 @@
   ;; Bit-exact f32 arithmetic and distances
   ;; ---------------------------------------------------------------------------
 
-  ;; Rounds to binary32 (exact emulation of one f32 operation computed in f64).
-  (def- f32r ((x f64)) -> f64
-    (num/f32-round x))
-
-  ;; Allocates a fresh unique f64-vec of n zeros.
-  (def- f64-zeros ((n i64)) -> !f64-vec
-    (f64-vec-make n 0.0))
-
   ;; Advances the MINSTD (Park-Miller, a = 48271) generator without 61-bit multiplication overflow.
   (def ann-minstd-next ((s i64)) -> i64
     (fxmod (fx* (fxmod s 2147483647) 48271) 2147483647))
 
-  ;; Specialize the SEQ reduction to one term expression, keeping the metric branch out of the loop.
-  (defmacro ann-seq-step (call-prefix j d acc bindings term)
-    `(if (fx>= ,j ,d)
-       ,acc
-       (let* ,bindings (,@call-prefix (fx+ ,j 1) ,d (f32r (f64+ ,acc ,term))))))
-
   ;; SEQ-order squared L2 accumulation over j in [j, d).
   (def- seq-l2-loop ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (d i64) (acc f64)) -> f64
-    (ann-seq-step (seq-l2-loop a ao b bo) j d acc
-      ((tv (f32r (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
-       (sq (f32r (f64* tv tv)))) sq))
+    (if (fx>= j d) acc
+      (let* ((tv (num/f32-round (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
+             (sq (num/f32-round (f64* tv tv))))
+        (seq-l2-loop a ao b bo (fx+ j 1) d (num/f32-round (f64+ acc sq))))))
 
   ;; SEQ-order dot product accumulation over j in [j, d).
   (def- seq-ip-loop ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (d i64) (acc f64)) -> f64
-    (ann-seq-step (seq-ip-loop a ao b bo) j d acc
-      ((pr (f32r (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))) pr))
+    (if (fx>= j d) acc
+      (let ((pr (num/f32-round (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j))))))
+        (seq-ip-loop a ao b bo (fx+ j 1) d (num/f32-round (f64+ acc pr))))))
 
   ;; Private unboxed SEQ-order distance between a[ao..ao+d) and b[bo..bo+d) (zero f64 box alloc).
   (def- ann-seq-raw-u ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (d i64) (metric sym)) -> f64
@@ -203,16 +191,16 @@
   ;; Zero-offset SEQ-order squared L2 loop called only by ann-dist-n so -O2 elides both bounds checks.
   (def- seq-l2-n-loop ((a f32-vec) (b f32-vec) (j i64) (acc f64)) -> f64
     (if (fx< j (len a))
-      (let* ((tv (f32r (f64- (f32-vec-ref a j) (f32-vec-ref b j))))
-             (sq (f32r (f64* tv tv))))
-        (seq-l2-n-loop a b (fx+ j 1) (f32r (f64+ acc sq))))
+      (let* ((tv (num/f32-round (f64- (f32-vec-ref a j) (f32-vec-ref b j))))
+             (sq (num/f32-round (f64* tv tv))))
+        (seq-l2-n-loop a b (fx+ j 1) (num/f32-round (f64+ acc sq))))
       acc))
 
   ;; Zero-offset SEQ-order dot product loop called only by ann-dist-n so -O2 elides both bounds checks.
   (def- seq-ip-n-loop ((a f32-vec) (b f32-vec) (j i64) (acc f64)) -> f64
     (if (fx< j (len a))
-      (let ((pr (f32r (f64* (f32-vec-ref a j) (f32-vec-ref b j)))))
-        (seq-ip-n-loop a b (fx+ j 1) (f32r (f64+ acc pr))))
+      (let ((pr (num/f32-round (f64* (f32-vec-ref a j) (f32-vec-ref b j)))))
+        (seq-ip-n-loop a b (fx+ j 1) (num/f32-round (f64+ acc pr))))
       acc))
 
   ;; Bit-exact SEQ-order raw distance between two equal-length vectors (squared L2 or dot).
@@ -251,56 +239,47 @@
             (hp-plan-dn hs hi hr ch sz s id row (fx+ dep 1) (if use-r (fxor rm (fxshl 1 dep)) rm))
             (fxor (fxshl dep 30) rm))))))
 
-  ;; Shared planned sift-up / sift-down replay bodies over affine !f64-vec / !i64-vec heap arrays.
-  (defmacro hp-up-body (fn v pos dst val get-op set-op)
-    `(if (fx<= ,pos ,dst) (,set-op ,v ,dst ,val)
-       (let ((__p (fxshr (fx- ,pos 1) 1))) (,fn (,set-op ,v ,pos (,get-op ,v __p)) __p ,dst ,val))))
-  ;; Shared planned sift-down replay body over affine !f64-vec / !i64-vec heap arrays.
-  (defmacro hp-dn-body (fn v pos dep rm val get-op set-op)
-    `(if (fx<= ,dep 0) (,set-op ,v ,pos ,val)
-       (let ((__c (fx+ (fx+ (fxshl ,pos 1) 1) (fxand ,rm 1))))
-         (,fn (,set-op ,v ,pos (,get-op ,v __c)) __c (fx- ,dep 1) (fxshr ,rm 1) ,val))))
   ;; Replays planned sift-up from pos to dst on affine !f64-vec v.
-  (def- hp-up-f64 ((v !f64-vec) (pos i64) (dst i64) (val f64)) -> !f64-vec (hp-up-body hp-up-f64 v pos dst val f64-vec-ref f64-vec-set))
+  (def- hp-up-f64 ((v !f64-vec) (pos i64) (dst i64) (val f64)) -> !f64-vec
+    (if (fx<= pos dst) (f64-vec-set v dst val)
+      (let ((p (fxshr (fx- pos 1) 1))) (hp-up-f64 (f64-vec-set v pos (f64-vec-ref v p)) p dst val))))
   ;; Replays planned sift-up from pos to dst on affine !i64-vec v.
-  (def- hp-up-i64 ((v !i64-vec) (pos i64) (dst i64) (val i64)) -> !i64-vec (hp-up-body hp-up-i64 v pos dst val i64-vec-ref i64-vec-set))
+  (def- hp-up-i64 ((v !i64-vec) (pos i64) (dst i64) (val i64)) -> !i64-vec
+    (if (fx<= pos dst) (i64-vec-set v dst val)
+      (let ((p (fxshr (fx- pos 1) 1))) (hp-up-i64 (i64-vec-set v pos (i64-vec-ref v p)) p dst val))))
   ;; Replays planned sift-down (dep steps along right-mask rm) on affine !f64-vec v.
-  (def- hp-dn-f64 ((v !f64-vec) (pos i64) (dep i64) (rm i64) (val f64)) -> !f64-vec (hp-dn-body hp-dn-f64 v pos dep rm val f64-vec-ref f64-vec-set))
+  (def- hp-dn-f64 ((v !f64-vec) (pos i64) (dep i64) (rm i64) (val f64)) -> !f64-vec
+    (if (fx<= dep 0) (f64-vec-set v pos val)
+      (let ((c (fx+ (fx+ (fxshl pos 1) 1) (fxand rm 1))))
+        (hp-dn-f64 (f64-vec-set v pos (f64-vec-ref v c)) c (fx- dep 1) (fxshr rm 1) val))))
   ;; Replays planned sift-down (dep steps along right-mask rm) on affine !i64-vec v.
-  (def- hp-dn-i64 ((v !i64-vec) (pos i64) (dep i64) (rm i64) (val i64)) -> !i64-vec (hp-dn-body hp-dn-i64 v pos dep rm val i64-vec-ref i64-vec-set))
-
-  ;; Shared sift-down pop body for draining bounded max-heap (hs, hi, hr) into an ascending list.
-  (defmacro hp-drain-body (fn hs hi hr sz acc item-expr)
-    `(if (fx<= ,sz 0) ,acc
-       (let* ((__it ,item-expr) (__sz1 (fx- ,sz 1)))
-         (if (fx= __sz1 0) (cons __it ,acc)
-           (let* ((__ls (f64-vec-ref ,hs __sz1)) (__li (i64-vec-ref ,hi __sz1)) (__lr (i64-vec-ref ,hr __sz1))
-                  (__pl (hp-plan-dn ,hs ,hi ,hr 0 __sz1 __ls __li __lr 0 0))
-                  (__dp (fxshr __pl 30)) (__rm (fxand __pl 1073741823)))
-             (,fn (hp-dn-f64 ,hs 0 __dp __rm __ls) (hp-dn-i64 ,hi 0 __dp __rm __li)
-                  (hp-dn-i64 ,hr 0 __dp __rm __lr) __sz1 (cons __it ,acc)))))))
+  (def- hp-dn-i64 ((v !i64-vec) (pos i64) (dep i64) (rm i64) (val i64)) -> !i64-vec
+    (if (fx<= dep 0) (i64-vec-set v pos val)
+      (let ((c (fx+ (fx+ (fxshl pos 1) 1) (fxand rm 1))))
+        (hp-dn-i64 (i64-vec-set v pos (i64-vec-ref v c)) c (fx- dep 1) (fxshr rm 1) val))))
 
   ;; Drains bounded max-heap (hs, hi, hr) of size sz into ascending ScoreId list in O(k log k).
   (def- hp-drain-scores ((hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (sz i64) (acc (list ScoreId))) -> (list ScoreId)
-    (hp-drain-body hp-drain-scores hs hi hr sz acc (cons (f64-vec-ref hs 0) (i64-vec-ref hi 0))))
+    (if (fx<= sz 0) acc
+      (let* ((it (cons (f64-vec-ref hs 0) (i64-vec-ref hi 0))) (sz1 (fx- sz 1)))
+        (if (fx= sz1 0) (cons it acc)
+          (let* ((ls (f64-vec-ref hs sz1)) (li (i64-vec-ref hi sz1)) (lr (i64-vec-ref hr sz1))
+                 (pl (hp-plan-dn hs hi hr 0 sz1 ls li lr 0 0))
+                 (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+            (hp-drain-scores (hp-dn-f64 hs 0 dp rm ls) (hp-dn-i64 hi 0 dp rm li)
+                             (hp-dn-i64 hr 0 dp rm lr) sz1 (cons it acc)))))))
 
   ;; Drains bounded max-heap (hs, hi, hr) of size sz into ascending CandRow list (unpacked 26-bit row) in O(k log k).
   (def- hp-drain-cands ((hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (sz i64) (acc (list CandRow))) -> (list CandRow)
-    (hp-drain-body hp-drain-cands hs hi hr sz acc
-      (cons (f64-vec-ref hs 0) (cons (i64-vec-ref hi 0) (fxand (i64-vec-ref hr 0) 67108863)))))
-
-  ;; Inserts (s, id, row) into bounded max-heap (hs, hi, hr, sz, cap) and tail-calls (call-prefix hs' hi' hr' sz').
-  (defmacro hp-push-step (hs hi hr sz cap s id row call-prefix)
-    `(cond
-       ((fx<= ,cap 0) (,@call-prefix ,hs ,hi ,hr ,sz))
-       ((fx< ,sz ,cap)
-        (let ((__d (hp-plan-up ,hs ,hi ,hr ,sz ,s ,id ,row)))
-          (,@call-prefix (hp-up-f64 ,hs ,sz __d ,s) (hp-up-i64 ,hi ,sz __d ,id) (hp-up-i64 ,hr ,sz __d ,row) (fx+ ,sz 1))))
-       ((worse-p (f64-vec-ref ,hs 0) (i64-vec-ref ,hi 0) (i64-vec-ref ,hr 0) ,s ,id ,row)
-        (let* ((__p (hp-plan-dn ,hs ,hi ,hr 0 ,cap ,s ,id ,row 0 0))
-               (__dp (fxshr __p 30)) (__rm (fxand __p 1073741823)))
-          (,@call-prefix (hp-dn-f64 ,hs 0 __dp __rm ,s) (hp-dn-i64 ,hi 0 __dp __rm ,id) (hp-dn-i64 ,hr 0 __dp __rm ,row) ,sz)))
-       (t (,@call-prefix ,hs ,hi ,hr ,sz))))
+    (if (fx<= sz 0) acc
+      (let* ((it (cons (f64-vec-ref hs 0) (cons (i64-vec-ref hi 0) (fxand (i64-vec-ref hr 0) 67108863))))
+             (sz1 (fx- sz 1)))
+        (if (fx= sz1 0) (cons it acc)
+          (let* ((ls (f64-vec-ref hs sz1)) (li (i64-vec-ref hi sz1)) (lr (i64-vec-ref hr sz1))
+                 (pl (hp-plan-dn hs hi hr 0 sz1 ls li lr 0 0))
+                 (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+            (hp-drain-cands (hp-dn-f64 hs 0 dp rm ls) (hp-dn-i64 hi 0 dp rm li)
+                            (hp-dn-i64 hr 0 dp rm lr) sz1 (cons it acc)))))))
 
   ;; Writes one sorted top-k row's distances, padding with +inf (L2) or -inf (IP).
   (def- emit-dist-loop ((row (list ScoreId)) (base i64) (j i64) (k i64) (metric sym) (dv !f64-vec)) -> !f64-vec
@@ -326,7 +305,7 @@
 
   ;; Converts per-query sorted rows into (distances f64-vec . labels i64-vec) of nq*k.
   (def- pack-rows ((rows (list (list ScoreId))) (nq i64) (k i64) (metric sym)) -> (pair f64-vec i64-vec)
-    (cons (rows-dist-loop rows 0 k metric (f64-zeros (fx* nq k)))
+    (cons (rows-dist-loop rows 0 k metric (f64-vec-make (fx* nq k) 0.0))
           (rows-label-loop rows 0 k (i64-vec-make (fx* nq k) 0))))
 
   ;; True when id passes the optional u8 bitmap filter (nil allows everything).
@@ -339,21 +318,21 @@
   ;; Returns the id of row i (ids vector or the row index itself).
   (def- row-id ((ids (? i64-vec)) (i i64)) -> i64 (if (null ids) i (i64-vec-ref ids i)))
 
-  ;; Shared centroid scan body parameterized by raw metric score expression (zero per-centroid mul or branch).
-  (defmacro best-cent-body (fn x xo cent co c k d best bs raw-expr)
-    `(if (fx>= ,c ,k) ,best
-       (let* ((__r ,raw-expr) (__s (if (f64= __r __r) __r (num/f64-inf))))
-         (if (or (fx< ,best 0) (f64< __s ,bs))
-           (,fn ,x ,xo ,cent (fx+ ,co ,d) (fx+ ,c 1) ,k ,d ,c __s)
-           (,fn ,x ,xo ,cent (fx+ ,co ,d) (fx+ ,c 1) ,k ,d ,best ,bs)))))
-
   ;; Scans centroids [c, k) under L2 with running offset co (no per-centroid mul or metric branch).
   (def- best-centroid-l2 ((x f32-vec) (xo i64) (cent f32-vec) (co i64) (c i64) (k i64) (d i64) (best i64) (bs f64)) -> i64
-    (best-cent-body best-centroid-l2 x xo cent co c k d best bs (seq-l2-loop x xo cent co 0 d 0.0)))
+    (if (fx>= c k) best
+      (let* ((r (seq-l2-loop x xo cent co 0 d 0.0)) (s (if (f64= r r) r (num/f64-inf))))
+        (if (or (fx< best 0) (f64< s bs))
+          (best-centroid-l2 x xo cent (fx+ co d) (fx+ c 1) k d c s)
+          (best-centroid-l2 x xo cent (fx+ co d) (fx+ c 1) k d best bs)))))
 
   ;; Scans centroids [c, k) under inner product with running offset co.
   (def- best-centroid-ip ((x f32-vec) (xo i64) (cent f32-vec) (co i64) (c i64) (k i64) (d i64) (best i64) (bs f64)) -> i64
-    (best-cent-body best-centroid-ip x xo cent co c k d best bs (f64* -1.0 (seq-ip-loop x xo cent co 0 d 0.0))))
+    (if (fx>= c k) best
+      (let* ((r (f64* -1.0 (seq-ip-loop x xo cent co 0 d 0.0))) (s (if (f64= r r) r (num/f64-inf))))
+        (if (or (fx< best 0) (f64< s bs))
+          (best-centroid-ip x xo cent (fx+ co d) (fx+ c 1) k d c s)
+          (best-centroid-ip x xo cent (fx+ co d) (fx+ c 1) k d best bs)))))
 
   ;; Best centroid index of row xo against cent[co..co+k*d) (ties resolve to the smaller index).
   (def- best-centroid ((x f32-vec) (xo i64) (cent f32-vec) (co i64) (k i64) (d i64) (metric sym)) -> i64
@@ -498,8 +477,8 @@
     (if (fx>= j d)
       cent
       (let* ((v (f32-vec-ref cent (fx+ cb j)))
-             (up (clamp-f32-finite (f32r (f64* v 1.0009765625))))
-             (dn (clamp-f32-finite (f32r (f64* v 0.9990234375))))
+             (up (clamp-f32-finite (num/f32-round (f64* v 1.0009765625))))
+             (dn (clamp-f32-finite (num/f32-round (f64* v 0.9990234375))))
              (even (fx= (fxand j 1) 0))
              ((c1 !f32-vec) (f32-vec-set cent (fx+ cc j) (if even up dn)))
              ((c2 !f32-vec) (f32-vec-set c1 (fx+ cb j) (if even dn up))))
@@ -545,7 +524,7 @@
     (if (fx>= it iters) cent
       (let* ((asg (ann-assign x n d cent k metric))
              ((cnt !i64-vec) (count-loop asg 0 n (i64-vec-make k 0)))
-             (sums (sum-loop x asg 0 n d (f64-zeros (fx* k d))))
+             (sums (sum-loop x asg 0 n d (f64-vec-make (fx* k d) 0.0)))
              ((c1 !f32-vec) (mean-loop sums cnt (f32-vec-scale cent 1.0) 0 k d))
              ((c2 !f32-vec) (if (has-empty-p cnt 0 k) (chp-build-and-split c1 cnt (i64-vec-make k 0) 0 0 k d) c1)))
         (kmeans-iter-loop x n d k metric (fx+ it 1) iters c2))))
@@ -597,7 +576,17 @@
         (if (not (allowed-p bm id))
           (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm hs hi hr sz)
           (let ((s (ann-raw-score (ann-seq-raw-u q qo x (fx* i d) d metric) metric)))
-            (hp-push-step hs hi hr sz k s id i (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm)))))))
+            (cond
+              ((fx<= k 0) (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm hs hi hr sz))
+              ((fx< sz k)
+               (let ((dst (hp-plan-up hs hi hr sz s id i)))
+                 (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm
+                                  (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst id) (hp-up-i64 hr sz dst i) (fx+ sz 1))))
+              ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s id i)
+               (let* ((pl (hp-plan-dn hs hi hr 0 k s id i 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+                 (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm
+                                  (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm i) sz)))
+              (t (scan-exact-loop x ids q qo (fx+ i 1) n d k metric bm hs hi hr sz))))))))
 
   ;; Maps occupied cells in asg[i..n) to dense ids [0..next), collecting reverse bucket & unique cell lists.
   (def- ann-sparse-cells ((asg i64-vec) (i i64) (n i64) (m (map i64 i64)) (next i64)
@@ -639,15 +628,24 @@
         (if (not (allowed-p bm id))
           (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm hs hi hr sz)
           (let ((s (ann-raw-score (ann-seq-raw-u q qo x (fx* i d) d metric) metric)))
-            (hp-push-step hs hi hr sz k s id i
-              (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm)))))))
+            (cond
+              ((fx<= k 0) (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm hs hi hr sz))
+              ((fx< sz k)
+               (let ((dst (hp-plan-up hs hi hr sz s id i)))
+                 (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm
+                                (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst id) (hp-up-i64 hr sz dst i) (fx+ sz 1))))
+              ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s id i)
+               (let* ((pl (hp-plan-dn hs hi hr 0 k s id i 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+                 (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm
+                                (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm i) sz)))
+              (t (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm hs hi hr sz))))))))
 
   ;; Exact query loop over qi in [0, nq).
   (def- exact-query-loop ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (q f32-vec) (nq i64) (k i64)
                           (metric sym) (bm (? u8-vec)) (qi i64) (acc (list (list ScoreId)))) -> (list (list ScoreId))
     (if (fx>= qi nq) (reverse acc)
       (let ((row (scan-exact-loop x ids q (fx* qi d) 0 n d k metric bm
-                                  (f64-zeros k) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
+                                  (f64-vec-make k 0.0) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
         (exact-query-loop x n d ids q nq k metric bm (fx+ qi 1) (cons row acc)))))
 
   ;; Exact SEQ-order top-k of nq queries over n rows; returns (distances f64-vec . labels i64-vec) of nq*k.
@@ -657,7 +655,7 @@
     (check-f32-rows "ann-exact-topk" "x" x n d)
     (check-f32-rows "ann-exact-topk" "q" q nq d)
     (check-ids-len "ann-exact-topk" ids n)
-    (if (or (fx= nq 0) (fx= k 0)) (cons (f64-zeros 0) (i64-vec-make 0 0))
+    (if (or (fx= nq 0) (fx= k 0)) (cons (f64-vec-make 0 0.0) (i64-vec-make 0 0))
       (pack-rows (exact-query-loop x n d ids q nq k metric bm 0 nil) nq k metric)))
 
   ;; Top-nprobe coarse cells of query qo using a bounded O(nlist log nprobe) max-heap.
@@ -665,7 +663,17 @@
                           (hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (sz i64)) -> (list ScoreId)
     (if (fx>= c nlist) (hp-drain-scores hs hi hr sz nil)
       (let ((s (ann-raw-score (ann-seq-raw-u q qo cent (fx* c d) d metric) metric)))
-        (hp-push-step hs hi hr sz cap s c c (coarse-heap-loop q qo cent (fx+ c 1) nlist d cap metric)))))
+        (cond
+          ((fx<= cap 0) (coarse-heap-loop q qo cent (fx+ c 1) nlist d cap metric hs hi hr sz))
+          ((fx< sz cap)
+           (let ((dst (hp-plan-up hs hi hr sz s c c)))
+             (coarse-heap-loop q qo cent (fx+ c 1) nlist d cap metric
+                               (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst c) (hp-up-i64 hr sz dst c) (fx+ sz 1))))
+          ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s c c)
+           (let* ((pl (hp-plan-dn hs hi hr 0 cap s c c 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+             (coarse-heap-loop q qo cent (fx+ c 1) nlist d cap metric
+                               (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm c) (hp-dn-i64 hr 0 dp rm c) sz)))
+          (t (coarse-heap-loop q qo cent (fx+ c 1) nlist d cap metric hs hi hr sz))))))
 
   ;; Scores occupied cells ucells[i..nu) into bounded max-heap (<= nu <= 33,554,432) for sparse >33M coarse probing.
   (def- coarse-used-loop ((q f32-vec) (qo i64) (cent f32-vec) (ucells i64-vec) (i i64) (nu i64) (d i64) (metric sym)
@@ -673,7 +681,17 @@
     (if (fx>= i nu) (hp-drain-scores hs hi hr sz nil)
       (let* ((c (i64-vec-ref ucells i))
              (s (ann-raw-score (ann-seq-raw-u q qo cent (fx* c d) d metric) metric)))
-        (hp-push-step hs hi hr sz nu s c c (coarse-used-loop q qo cent ucells (fx+ i 1) nu d metric)))))
+        (cond
+          ((fx<= nu 0) (coarse-used-loop q qo cent ucells (fx+ i 1) nu d metric hs hi hr sz))
+          ((fx< sz nu)
+           (let ((dst (hp-plan-up hs hi hr sz s c c)))
+             (coarse-used-loop q qo cent ucells (fx+ i 1) nu d metric
+                               (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst c) (hp-up-i64 hr sz dst c) (fx+ sz 1))))
+          ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s c c)
+           (let* ((pl (hp-plan-dn hs hi hr 0 nu s c c 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+             (coarse-used-loop q qo cent ucells (fx+ i 1) nu d metric
+                               (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm c) (hp-dn-i64 hr 0 dp rm c) sz)))
+          (t (coarse-used-loop q qo cent ucells (fx+ i 1) nu d metric hs hi hr sz))))))
 
   ;; Counts centroids c in [0..nlist) strictly better than each sorted occupied cell into cnt[0..nu) (zero PWF fallbacks).
   (def- rank-count-loop ((q f32-vec) (qo i64) (cent f32-vec) (us f64-vec) (ul i64-vec) (c i64) (nlist i64) (nu i64)
@@ -710,14 +728,14 @@
       (cond
         ((fx<= nprobe 0) nil)
         ((and (fx< nprobe nlist) (fx<= cap 33554432))
-         (coarse-heap-loop q qo cent 0 nlist d cap metric (f64-zeros cap) (i64-vec-make cap 0) (i64-vec-make cap 0) 0))
+         (coarse-heap-loop q qo cent 0 nlist d cap metric (f64-vec-make cap 0.0) (i64-vec-make cap 0) (i64-vec-make cap 0) 0))
         (t
          (let ((nu (i64-vec-len ucells)))
            (if (fx<= nu 0) nil
              (let ((uprobes (coarse-used-loop q qo cent ucells 0 nu d metric
-                                              (f64-zeros nu) (i64-vec-make nu 0) (i64-vec-make nu 0) 0)))
+                                              (f64-vec-make nu 0.0) (i64-vec-make nu 0) (i64-vec-make nu 0) 0)))
                (if (fx>= nprobe nlist) uprobes
-                 (let* ((p (unpack-scores uprobes 0 (f64-zeros nu) (i64-vec-make nu 0)))
+                 (let* ((p (unpack-scores uprobes 0 (f64-vec-make nu 0.0) (i64-vec-make nu 0)))
                         (cnt (rank-count-loop q qo cent (car p) (cdr p) 0 nlist nu d metric 0.0 -1 nu (i64-vec-make nu 0))))
                    (rank-filter uprobes cnt 0 0 nprobe nil))))))))))
 
@@ -729,7 +747,7 @@
       (let* ((qo (fx* qi d))
              (probes (coarse-topk q qo cent nlist d nprobe metric ucells))
              (row (scan-ivf-cell x ids rows 0 0 probes ends cidx q qo d k metric bm
-                                 (f64-zeros k) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
+                                 (f64-vec-make k 0.0) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
         (ivf-query-loop x d ids ends rows cidx ucells cent nlist nprobe q nq k metric bm (fx+ qi 1) (cons row acc)))))
 
   ;; IVF-Flat reference: rows pre-bucketed into CSR cells once (O(n)), nprobe best cells scanned via O(log k) heap.
@@ -744,7 +762,7 @@
         (check-f32-rows "ann-ivf-topk" "q" q nq d)
         (check-ids-len "ann-ivf-topk" ids n)
         (cond
-          ((or (fx= nq 0) (fx= k 0)) (cons (f64-zeros 0) (i64-vec-make 0 0)))
+          ((or (fx= nq 0) (fx= k 0)) (cons (f64-vec-make 0 0.0) (i64-vec-make 0 0)))
           ((or (fx= nprobe 0) (fx= n 0))
            (cons (f64-vec-make (fx* nq k) (if (eq metric 'l2) (num/f64-inf) (num/f64-ninf)))
                  (i64-vec-make (fx* nq k) -1)))
@@ -767,7 +785,7 @@
   ;; Writes one residual row.
   (def- residual-row ((x f32-vec) (xo i64) (cent f32-vec) (co i64) (out !f32-vec) (oo i64) (j i64) (d i64)) -> !f32-vec
     (if (fx>= j d) out
-      (residual-row x xo cent co (f32-vec-set out (fx+ oo j) (f32r (f64- (f32-vec-ref x (fx+ xo j)) (f32-vec-ref cent (fx+ co j))))) oo (fx+ j 1) d)))
+      (residual-row x xo cent co (f32-vec-set out (fx+ oo j) (num/f32-round (f64- (f32-vec-ref x (fx+ xo j)) (f32-vec-ref cent (fx+ co j))))) oo (fx+ j 1) d)))
 
   ;; Extracts sub-vector m (width ds) of every residual row into a dense n x ds matrix.
   (def- subvec-loop ((r f32-vec) (i i64) (n i64) (d i64) (m i64) (ds i64) (out !f32-vec)) -> !f32-vec
@@ -832,14 +850,6 @@
                    (f64-vec-set out (fx+ (fx* m 256) c)
                                 (ann-seq-raw-u v (fx* m ds) cb (fx+ (fx* m (fx* 256 ds)) (fx* c ds)) ds metric))))))
 
-  ;; Builds the pm x 256 lookup table for vector v (sub-vector m at offset m*ds).
-  (def- make-lut ((v f32-vec) (cb f32-vec) (pm i64) (ds i64) (metric sym)) -> f64-vec
-    (lut-loop v cb 0 0 pm ds metric (f64-zeros (fx* pm 256))))
-
-  ;; Copies row [qo, qo+d) of q into a fresh f32-vec.
-  (def- slice-row ((q f32-vec) (qo i64) (d i64)) -> f32-vec
-    (copy-f32-loop q qo (f32-vec-make d 0.0) 0 0 d))
-
   ;; ADC accumulation for row i: init + sum_m lut[m][code] in f32, m ascending; guards code in [0, 256).
   (def- adc-loop ((codes i64-vec) (i i64) (pm i64) (lut f64-vec) (m i64) (acc f64)) -> f64
     (if (fx>= m pm)
@@ -848,17 +858,13 @@
         (if (or (fx< code 0) (fx>= code 256))
           (error "ann-ivfpq-topk: PQ code out of range [0, 256)")
           (adc-loop codes i pm lut (fx+ m 1)
-                    (f32r (f64+ acc (f64-vec-ref lut (fx+ (fx* m 256) code)))))))))
+                    (num/f32-round (f64+ acc (f64-vec-ref lut (fx+ (fx* m 256) code)))))))))
 
   ;; Strips row indices from ADC candidates when no exact re-ranking pass is requested.
   (def- cands-to-scores ((xs (list CandRow)) (acc (list ScoreId))) -> (list ScoreId)
     (if (null xs)
       (reverse acc)
       (cands-to-scores (cdr xs) (cons (cons (car (car xs)) (car (cdr (car xs)))) acc))))
-
-  ;; Builds f32 residual q - cent[l] as a fresh vector.
-  (def- query-residual ((q f32-vec) (qo i64) (cent f32-vec) (l i64) (d i64)) -> f32-vec
-    (residual-row q qo cent (fx* l d) (f32-vec-make d 0.0) 0 0 d))
 
   ;; Scans CSR cell rows[p..hi-p), skipping empty cells in O(1) before LUT build and breaking ties by probe ordinal.
   (def- probe-adc-loop ((probes (list ScoreId)) (ends i64-vec) (rows i64-vec) (cidx (? (map i64 i64))) (p i64) (hi-p i64)
@@ -874,7 +880,10 @@
             (probe-adc-loop (cdr probes) ends rows cidx 0 0 q qo cent cb codes ids d pm kr metric bm
                             lut init lut-ip ord hs hi hr sz)
             (let* ((ds (fx/ d pm))
-                   (nlut (if (eq metric 'l2) (make-lut (query-residual q qo cent l d) cb pm ds 'l2) lut-ip))
+                   (nlut (if (eq metric 'l2)
+                           (lut-loop (residual-row q qo cent (fx* l d) (f32-vec-make d 0.0) 0 0 d)
+                                     cb 0 0 pm ds 'l2 (f64-vec-make (fx* pm 256) 0.0))
+                           lut-ip))
                    (ninit (if (eq metric 'l2) 0.0 (num/f64-neg (car (car probes))))))
               (probe-adc-loop (cdr probes) ends rows cidx lo hi-c q qo cent cb codes ids d pm kr metric bm
                               nlut ninit lut-ip ord hs hi hr sz)))))
@@ -882,10 +891,24 @@
         (if (not (allowed-p bm id))
           (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
                           lut init lut-ip ord hs hi hr sz)
-          (let ((s (ann-raw-score (adc-loop codes i pm lut 0 init) metric)))
-            (hp-push-step hs hi hr sz kr s id (fxor (fxshl ord 26) i)
-              (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
-                              lut init lut-ip (fx+ ord 1))))))))
+          (let ((s (ann-raw-score (adc-loop codes i pm lut 0 init) metric))
+                (rkey (fxor (fxshl ord 26) i)))
+            (cond
+              ((fx<= kr 0)
+               (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
+                               lut init lut-ip (fx+ ord 1) hs hi hr sz))
+              ((fx< sz kr)
+               (let ((dst (hp-plan-up hs hi hr sz s id rkey)))
+                 (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
+                                 lut init lut-ip (fx+ ord 1)
+                                 (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst id) (hp-up-i64 hr sz dst rkey) (fx+ sz 1))))
+              ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s id rkey)
+               (let* ((pl (hp-plan-dn hs hi hr 0 kr s id rkey 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+                 (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
+                                 lut init lut-ip (fx+ ord 1)
+                                 (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm rkey) sz)))
+              (t (probe-adc-loop probes ends rows cidx (fx+ p 1) hi-p q qo cent cb codes ids d pm kr metric bm
+                                 lut init lut-ip (fx+ ord 1) hs hi hr sz))))))))
 
   ;; Re-ranks candidates directly from stored row indices via bounded O(kr log k) max-heap.
   (def- rerank-loop ((cands (list CandRow)) (x f32-vec) (q f32-vec) (qo i64) (d i64) (k i64) (metric sym)
@@ -893,7 +916,17 @@
     (if (null cands) (hp-drain-scores hs hi hr sz nil)
       (let* ((pair (cdr (car cands))) (id (car pair)) (row (cdr pair))
              (s (ann-raw-score (ann-seq-raw-u q qo x (fx* row d) d metric) metric)))
-        (hp-push-step hs hi hr sz k s id seq (rerank-loop (cdr cands) x q qo d k metric (fx+ seq 1))))))
+        (cond
+          ((fx<= k 0) (rerank-loop (cdr cands) x q qo d k metric (fx+ seq 1) hs hi hr sz))
+          ((fx< sz k)
+           (let ((dst (hp-plan-up hs hi hr sz s id seq)))
+             (rerank-loop (cdr cands) x q qo d k metric (fx+ seq 1)
+                          (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst id) (hp-up-i64 hr sz dst seq) (fx+ sz 1))))
+          ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s id seq)
+           (let* ((pl (hp-plan-dn hs hi hr 0 k s id seq 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+             (rerank-loop (cdr cands) x q qo d k metric (fx+ seq 1)
+                          (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm seq) sz)))
+          (t (rerank-loop (cdr cands) x q qo d k metric (fx+ seq 1) hs hi hr sz))))))
 
   ;; Query loop for the CSR-bucketed IVF-PQ reference; returns rows in query order.
   (def- ivfpq-query-loop ((x f32-vec) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64) (cb f32-vec)
@@ -904,13 +937,14 @@
       (let* ((qo (fx* qi d))
              (probes (coarse-topk q qo cent nlist d nprobe metric ucells))
              (lut-ip (if (and (eq metric 'ip) (not (null probes)))
-                       (make-lut (slice-row q qo d) cb pm (fx/ d pm) 'ip)
+                       (lut-loop (copy-f32-loop q qo (f32-vec-make d 0.0) 0 0 d)
+                                 cb 0 0 pm (fx/ d pm) 'ip (f64-vec-make (fx* pm 256) 0.0))
                        (f64-vec-from-list (list 0.0))))
              (kcap (if (fx> rerank 0) (if (fx> rerank k) rerank k) k))
              (cands (probe-adc-loop probes ends rows cidx 0 0 q qo cent cb codes ids d pm kcap metric bm
-                                    lut-ip 0.0 lut-ip 0 (f64-zeros kcap) (i64-vec-make kcap 0) (i64-vec-make kcap 0) 0))
+                                    lut-ip 0.0 lut-ip 0 (f64-vec-make kcap 0.0) (i64-vec-make kcap 0) (i64-vec-make kcap 0) 0))
              (row (if (fx> rerank 0)
-                    (rerank-loop cands x q qo d k metric 0 (f64-zeros k) (i64-vec-make k 0) (i64-vec-make k 0) 0)
+                    (rerank-loop cands x q qo d k metric 0 (f64-vec-make k 0.0) (i64-vec-make k 0) (i64-vec-make k 0) 0)
                     (cands-to-scores cands nil))))
         (ivfpq-query-loop x d ids cent nlist cb pm ends rows cidx ucells codes q nq k nprobe rerank metric bm
                           (fx+ qi 1) (cons row acc)))))
@@ -932,7 +966,7 @@
          (check-f32-rows "ann-ivfpq-topk" "q" q nq d)
          (check-ids-len "ann-ivfpq-topk" ids n)
          (cond
-           ((or (fx= nq 0) (fx= k 0)) (cons (f64-zeros 0) (i64-vec-make 0 0)))
+           ((or (fx= nq 0) (fx= k 0)) (cons (f64-vec-make 0 0.0) (i64-vec-make 0 0)))
            ((or (fx= nprobe 0) (fx= n 0))
             (cons (f64-vec-make (fx* nq k) (if (eq metric 'l2) (num/f64-inf) (num/f64-ninf)))
                   (i64-vec-make (fx* nq k) -1)))
@@ -965,25 +999,6 @@
        (bitmap-loop ids nbits
                     (u8-vec-make (fx+ (fxshr nbits 3) (if (fx= (fxand nbits 7) 0) 0 1)) 0)))))
 
-  ;; True when v appears in row [ro, ro+k) of labels.
-  (def- row-contains ((labels i64-vec) (ro i64) (j i64) (k i64) (v i64)) -> bool
-    (cond
-      ((fx>= j k) nil)
-      ((fx= (i64-vec-ref labels (fx+ ro j)) v) t)
-      (t (row-contains labels ro (fx+ j 1) k v))))
-
-  ;; Share the nonempty ground-truth and result extent check across ranking metrics.
-  (defmacro with-ann-metric-rows (who labels lk gt gk nq invalid body)
-    `(if (or (fx<= ,nq 0) (fx<= ,lk 0) (fx<= ,gk 0) ,invalid)
-       0.0
-       (progn (check-rows ,who "labels" ,labels ,lk ,nq)
-              (check-rows ,who "gt" ,gt ,gk ,nq)
-              ,body)))
-
-  ;; Smaller of two extents, used to clamp a per-row scan to its row stride.
-  (def- min-extent ((a i64) (b i64)) -> i64
-    (if (fx< a b) a b))
-
   ;; Raises a clear error unless v holds nq rows of stride w (nq, w > 0); the division form cannot
   ;; overflow, so a truncated backing vector is never indexed past its end.
   (def- check-rows ((who str) (what str) (v i64-vec) (w i64) (nq i64)) -> bool
@@ -991,6 +1006,14 @@
       t
       (error (cat who ": " what " holds " (str (i64-vec-len v)) " ids, fewer than nq * stride = "
                   (str nq) " * " (str w)))))
+
+  ;; Returns t when ranking metric inputs are nonempty and both backing vectors hold nq rows; nil when empty/invalid.
+  (def- metric-rows-ok-p ((who str) (labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (invalid bool)) -> bool
+    (if (or (fx<= nq 0) (fx<= lk 0) (fx<= gk 0) invalid)
+      nil
+      (progn (check-rows who "labels" labels lk nq)
+             (check-rows who "gt" gt gk nq)
+             t)))
 
   ;; Inserts non-negative ids of labels[lo..lo+kl) into a hash set in expected O(kl).
   (def- label-set-loop ((labels i64-vec) (lo i64) (j i64) (kl i64) (m (map i64 bool))) -> (map i64 bool)
@@ -1009,17 +1032,18 @@
   ;; Sums per-query overlap counts in expected O(nq * k), scanning min(k, lk) results and min(k, gk) truths per row.
   (def- recall-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (k i64) (qi i64) (nq i64) (acc i64)) -> i64
     (if (fx>= qi nq) acc
-      (let ((lset (label-set-loop labels (fx* qi lk) 0 (min-extent k lk) (map))))
+      (let ((lset (label-set-loop labels (fx* qi lk) 0 (if (fx< k lk) k lk) (map))))
         (recall-loop labels lk gt gk k (fx+ qi 1) nq
-                     (overlap-set-loop lset gt (fx* qi gk) 0 (min-extent k gk) acc)))))
+                     (overlap-set-loop lset gt (fx* qi gk) 0 (if (fx< k gk) k gk) acc)))))
 
   ;; k-recall@k (FAISS "intersection" measure): mean size of (top-k result intersect top-k truth) / k.
   ;; lk and gk are the row strides of labels and gt; a row shorter than k is scanned only within its
   ;; own stride (never into the next query), and nq, k, lk or gk <= 0 gives 0.0. The nq * k
   ;; denominator is formed in f64 so an extreme k cannot wrap the fixnum product.
   (def ann-recall-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (with-ann-metric-rows "ann-recall-at-k" labels lk gt gk nq (fx<= k 0)
-      (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k)))))
+    (if (metric-rows-ok-p "ann-recall-at-k" labels lk gt gk nq (fx<= k 0))
+      (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k)))
+      0.0))
 
   ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative
   ;; (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.
@@ -1028,13 +1052,14 @@
       acc
       (let ((g (i64-vec-ref gt (fx* qi gk))))
         (hit-loop labels lk gt gk kl (fx+ qi 1) nq
-                  (if (and (fx>= g 0) (row-contains labels (fx* qi lk) 0 kl g)) (fx+ acc 1) acc)))))
+                  (if (and (fx>= g 0) (fx>= (rank-of labels (fx* qi lk) 0 kl g) 0)) (fx+ acc 1) acc)))))
 
   ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results (a
   ;; negative / -1 padding truth counts as a miss); nq, k, lk or gk <= 0 gives 0.0.
   (def ann-hit-rate-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (with-ann-metric-rows "ann-hit-rate-at-k" labels lk gt gk nq (fx<= k 0)
-      (f64/ (f64 (hit-loop labels lk gt gk (min-extent k lk) 0 nq 0)) (f64 nq))))
+    (if (metric-rows-ok-p "ann-hit-rate-at-k" labels lk gt gk nq (fx<= k 0))
+      (f64/ (f64 (hit-loop labels lk gt gk (if (fx< k lk) k lk) 0 nq 0)) (f64 nq))
+      0.0))
 
   ;; Position of v in row [ro, ro+k), or -1.
   (def- rank-of ((labels i64-vec) (ro i64) (j i64) (k i64) (v i64)) -> i64
@@ -1054,5 +1079,6 @@
   ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row;
   ;; nq, lk or gk <= 0 gives 0.0.
   (def ann-mrr ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64)) -> f64
-    (with-ann-metric-rows "ann-mrr" labels lk gt gk nq nil
-      (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq)))))
+    (if (metric-rows-ok-p "ann-mrr" labels lk gt gk nq nil)
+      (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq))
+      0.0)))
