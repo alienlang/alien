@@ -1696,9 +1696,93 @@
          ok-wrap-dc ok-skip-dec ok-skip-sb ok-4k-sb
          (w20-wksp-check cases))))
 
+;; Appends 65 sequential bytes `(off + i) & 255` plus sentinel byte `1` into `sb` for a depth=8 Huffman lane.
+(def- all256-mk-lane ((off i64) (i i64) (sb strbuf)) -> str
+  (if (fx>= i 65)
+    (strbuf-to-str (strbuf-push-byte! sb 1))
+    (all256-mk-lane off (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ off i) 255)))))
+
+;; Appends 65 bytes `(off + i) & 255` in reverse (`i = 64..0`) into `sb` (expected decoded lane output).
+(def- all256-rev-lane ((off i64) (i i64) (sb strbuf)) -> strbuf
+  (if (fx< i 0) sb (all256-rev-lane off (fx- i 1) (strbuf-push-byte! sb (fxand (fx+ off i) 255)))))
+
+;; Builds a 4-stream depth=8 260-byte Huffman frame (covering all 256 byte values 0..255) using weight section `w-sec`.
+(def- all256-huff-frame ((w-sec str)) -> str
+  (let* ((st0 (all256-mk-lane 0 0 (strbuf-new 66)))
+         (st1 (all256-mk-lane 65 0 (strbuf-new 66)))
+         (st2 (all256-mk-lane 130 0 (strbuf-new 66)))
+         (st3 (all256-mk-lane 195 0 (strbuf-new 66)))
+         (jt (hex "420042004200"))
+         (hpay (cat (bytes-byte (len w-sec)) (cat w-sec (cat jt (cat st0 (cat st1 (cat st2 st3)))))))
+         (lh (fxor 10 (fxor (fxshl 260 4) (fxshl (len hpay) 18))))
+         (blk (cat (w15-le-u32 lh) (cat hpay (bytes-byte 0))))
+         (bh (le24 (fxor 5 (fxshl (len blk) 3)))))
+    (cat (hex "28b52ffd600400") (cat bh blk))))
+
+;; Builds expected 260-byte output for `all256-huff-frame` (each 65-byte lane decoded MSB-first in reverse).
+(def- all256-huff-expected () -> str
+  (strbuf-to-str
+    (all256-rev-lane 195 64 (all256-rev-lane 130 64 (all256-rev-lane 65 64 (all256-rev-lane 0 64 (strbuf-new 260)))))))
+
+;; Fast-path boundary suite: 8-symbol weight-loop refills, cnt=255/nz=255 compaction, lg=6 rare (-1) visits & transitions,
+;; singleton weight FSE rejection, 5-zero FSE count runs (r=3, r2=1), and lg=9/lg=8 8x top1 & n=2 spread guards.
+(def- fse-huff-fastpath-regressions () -> bool
+  (let* ((ed (z/empty-dictionary))
+         ;; A: lg=5, 35B FSE weights (264 bits -> 25+ 8-sym refills), all 256 symbols w=1 (cnt=255, nz=255).
+         (ws-a (hex "103fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3fa5"))
+         (fr-a (all256-huff-frame ws-a))
+         (exp-a (all256-huff-expected))
+         ;; B: corrupt 257-weight stream (> 255 weights rejected by weight-loop-wksp).
+         (ws-b (hex "103fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff9402"))
+         (fr-b (all256-huff-frame ws-b))
+         ;; C: lg=6 (size=64) with 2 rare -1s, 37B FSE weights -> 255 weights [1,0..0], sparse nz=1+last=2 (sym 0 & 255).
+         (fr-c (hex "28b52ffd20106d010002410a25117e0000000000000000000000000000000000000000000000000000000000000000006802aa550100"))
+         (exp-c (hex "00ff00ff00ff00ffff00ff00ff00ff00"))
+         ;; D: lg=6 (size=64) visiting & transitioning out of BOTH rare (-1) slots 63 (sym 2) & 62 (sym 3).
+         (fr-d (hex "28b52ffd20108d00000241030751f5004402ff0f0b162c581000"))
+         (exp-d (hex "03060001030600010306000103060001"))
+         ;; E: corrupt singleton weight FSE lg=5 counts=[0, 32] (clen=2, sum=32, live=1 < 2 rejected at both table & frame layers).
+         (fr-e (hex "28b52ffd20086d00008240020510f8010004aa550100"))
+         ((fs-sing (!i32-vec 320)) (zf/read-weight-fse-wksp (hex "10f801") 0 3 (zw/make-zctx-fscr)))
+         (ok-sing (fx= (i32-vec-ref fs-sing 62) -1))
+         ;; F: 2-block frame with LL lg=9 hitting 8x p7==511==top1 & rare slot 511, and OF lg=8 hitting 5-zero run
+         ;;    (r=3, r2=1), exact n=2 followed by sym7 at p2=138, 8x p7==255==top1, and rare slot 255.
+         (b0-raw (w15-mk-lit 300 37 13))
+         (fr-f (cat (hex "28b52ffd0000") (cat (le24 (fxshl 300 3)) (cat b0-raw (hex "b50000205758595a02a4f4c83fd31e371e0009c50011ffff03")))))
+         (exp-f (cat b0-raw (hex "5758add2f759e90e335a")))
+         (ok-a (expect "all-256 nz=255 decompress" (z/decompress fr-a) exp-a))
+         (ok-b (match (z/decompress fr-b) ((res/Err _) t) (_ nil)))
+         (ok-c (expect "lg=6 sparse nz=2 decompress" (z/decompress fr-c) exp-c))
+         (ok-d (expect "lg=6 rare-visit decompress" (z/decompress fr-d) exp-d))
+         (ok-e (match (z/decompress fr-e) ((res/Err _) t) (_ nil)))
+         (ok-f (expect "lg9/lg8 8x-top1 n2 r2-zero-run decompress" (z/decompress fr-f) exp-f))
+         ((dc1 !u8-vec) (z/decompress-into-u8! (z/make-dctx 1024) fr-a))
+         (ok-da (and (fx= (z/dctx-decoded-len dc1) 260)
+                     (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make 260 0) 0 dc1 0 260) 0 260) exp-a)))
+         ((dc2 !u8-vec) (z/decompress-into-u8! dc1 fr-c))
+         (ok-dc (and (fx= (z/dctx-decoded-len dc2) 16)
+                     (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make 16 0) 0 dc2 0 16) 0 16) exp-c)))
+         ((dc3 !u8-vec) (z/decompress-into-u8! dc2 fr-d))
+         (ok-dd (and (fx= (z/dctx-decoded-len dc3) 16)
+                     (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make 16 0) 0 dc3 0 16) 0 16) exp-d)))
+         ((dc4 !u8-vec) (z/decompress-into-u8! dc3 fr-f))
+         (ok-df (and (fx= (z/dctx-decoded-len dc4) 310)
+                     (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make 310 0) 0 dc4 0 310) 0 310) exp-f)))
+         ((dc5 !u8-vec) (z/decompress-into-u8! dc4 fr-b))
+         (ok-db (fx= (z/dctx-decoded-len dc5) -1))
+         ((dc6 !u8-vec) (z/decompress-into-u8! dc5 fr-e))
+         (ok-de (fx= (z/dctx-decoded-len dc6) -1))
+         (cases (list (vec fr-a 0 (len fr-a) ed 65536 8388608 t exp-a)
+                      (vec fr-c 0 (len fr-c) ed 65536 8388608 t exp-c)
+                      (vec fr-d 0 (len fr-d) ed 65536 8388608 t exp-d)
+                      (vec fr-f 0 (len fr-f) ed 65536 8388608 t exp-f)
+                      (vec fr-b 0 (len fr-b) ed 65536 8388608 nil "zstd: invalid Huffman tree")
+                      (vec fr-e 0 (len fr-e) ed 65536 8388608 nil "zstd: invalid Huffman tree"))))
+    (and ok-a ok-b ok-c ok-d ok-e ok-sing ok-f ok-da ok-dc ok-dd ok-df ok-db ok-de (w20-wksp-check cases))))
+
 ;; Wave-20 reusable ZCtx + zero-alloc workspace + sequence ZMM long-match boundary suite.
 (def- wave20-regressions () -> bool
-  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions)))
+  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions) (fse-huff-fastpath-regressions)))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
