@@ -42,7 +42,7 @@ static BOOL nodeHasChromeNav(AMUIKitNode *n) {
 }
 
 static uint8_t effectiveNavTx(AMUIKitNode *n) {
-  return n.hasNavTransition ? n.navTransition : 2U;
+  return PS_HAS(n, AM_PROP_NAV_TRANSITION) ? (uint8_t)PS_VAL(n, AM_PROP_NAV_TRANSITION) : 2U;
 }
 
 static void animateNavPush(UIView *entering, UIView *underlay, uint8_t tx, CGFloat width) {
@@ -311,7 +311,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                                     }];
           UISheetPresentationControllerDetent *medDetent =
               [UISheetPresentationControllerDetent mediumDetent];
-          int64_t dm = am_uikit_s_ui_enum(6, n.sheetDetent); /* Typed Alien-S: 1 medium | 2 large | 4 select medium */
+          /* Typed Alien-S: 1 medium | 2 large | 4 select medium */
+          int64_t dm = am_uikit_s_ui_enum(6, PS_VAL(n, AM_PROP_SHEET_DETENT));
           sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
           if (dm & 4) sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
           sp.prefersGrabberVisible = YES;
