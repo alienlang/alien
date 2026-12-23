@@ -151,6 +151,7 @@ int64_t adm_s_obs_name(int64_t mode, const uint8_t *src_base, int64_t src_len, c
 int64_t adm_s_load_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_ckpt_persist_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_rotate_walk(int64_t *ws, int64_t rc, int64_t *rq);
+int64_t adm_s_open_scan_walk(int64_t *ws, int64_t rc, int64_t *rq);
 
 #ifdef __cplusplus
 }
