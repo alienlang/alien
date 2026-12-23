@@ -1463,21 +1463,6 @@
 (def- xa-air-ipa-ub-pow2m (c (m i64) p) -> i64
   (cond ((fx> m 32) -1) ((= c p) m) ((> p c) -1) (t (xa-air-ipa-ub-pow2m c (fx+ m 1) (* p 2)))))
 
-;; Extended lattice meet for `(j K sh [ge0])`: supports `sh = 100 + M` low-`M`-bit field bounds meeting non-negative `sh = 0`.
-(def xa-air-ipa-ub-meet-ex (a b)
-  (cond
-    ((null a) b) ((null b) a)
-    ((or (eq a 'bot) (eq b 'bot)) 'bot)
-    ((not (and (pairp a) (pairp b) (fx= (nth 0 a) (nth 0 b)))) 'bot)
-    (t (let* ((j (nth 0 a)) (k (if (fx< (nth 1 a) (nth 1 b)) (nth 1 a) (nth 1 b)))
-              (sa (nth 2 a)) (sb (nth 2 b))
-              (ga (and (pairp (cdr (cddr a))) (nth 3 a))) (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
-         (cond
-           ((fx= sa sb) (list j k sa (and (fx< sa 100) ga gb)))
-           ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb nil))
-           ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa nil))
-           (t 'bot))))))
-
 ;; Record `(cons 'nn d0)`, `(cons 'nm d0)` (`<= 2^33 - 1`), `'cm30`, and `(cons 'sh d0)` (`M in [8, 32]`) in `sub-m`.
 (def xa-air-ipa-ub-scan-sub-ex (one d0 op as (al i64) vt vm1 sm0)
   (cond
@@ -1626,7 +1611,7 @@
       (t nil))))
 
 ;; Helper inserting `(cons tag k) -> v` for every name `k` in `ks` (structured non-string key, collision-free).
-(def- xa-air-dsb-put-tag-all (ks tag v m)
+(def xa-air-dsb-put-tag-all (ks tag v m)
   (if (null ks) m (xa-air-dsb-put-tag-all (cdr ks) tag v (put m (cons tag (car ks)) v))))
 
 ;; Seed `(cons 'ubm x)` (unboxed) and `(cons 'ubmt x)` (tagged) low-`M`-bit field bounds from `ipa-ub` `sh = 100 + M` into `span-m`.

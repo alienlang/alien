@@ -356,11 +356,14 @@ def decodeGS : List UInt8 → Option (X64Inst × Nat)
 /-- Decode `0x66` operand-size-prefixed body after optional REX. -/
 def decode66Body (hasRex : Bool) (rx : Rex) (pfxLen : Nat) : List UInt8 → Option (X64Inst × Nat)
   | 0x89 :: tail =>
-    if rx.w || rx.x || (hasRex && !rx.r && !rx.b) then none
-    else match decodeMemTail false rx.b tail with
+    if rx.w || (hasRex && !rx.r && !rx.x && !rx.b) then none
+    else match decodeMemTail rx.x rx.b tail with
     | some (regLo, .baseDisp a, mLen, _) =>
-      some (.movMR16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen)
-    | _ => none
+      if rx.x then none
+      else some (.movMR16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen)
+    | some (regLo, .sibDisp a, mLen, _) =>
+      some (.movSIBStore16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen)
+    | none => none
   | 0x83 :: tail =>
     if rx.w || rx.x || rx.r || (hasRex && !rx.b) then none
     else match decodeMemTail false rx.b tail with

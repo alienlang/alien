@@ -123,6 +123,12 @@
       (8 "r8d") (9 "r9d") (10 "r10d") (11 "r11d") (12 "r12d") (13 "r13d") (14 "r14d") (15 "r15d")
       (else "")))
 
+  (def- x64-r16 ((r i64)) -> str
+    (case r
+      (0 "ax") (1 "cx") (2 "dx") (3 "bx") (4 "sp") (5 "bp") (6 "si") (7 "di")
+      (8 "r8w") (9 "r9w") (10 "r10w") (11 "r11w") (12 "r12w") (13 "r13w") (14 "r14w") (15 "r15w")
+      (else "")))
+
   (def- x64-r8 ((r i64)) -> str
     (case r
       (0 "al") (1 "cl") (2 "dl") (3 "bl") (4 "spl") (5 "bpl") (6 "sil") (7 "dil")
@@ -228,6 +234,8 @@
           (140 (cons t (cat "  set" (sym-name (nth 1 it)) " " (x64-r8 (nth 2 it)) "\n")))
           (141 (cons t (cat "  movzx " (x64-r32 (nth 1 it)) ", " (x64-r8 (nth 1 it)) "\n")))
           (142 (cons t (cat "  mov qword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (str (nth 3 it)) "\n")))
+          (143 (cons t (cat "  movsx " (x64-r64 (nth 1 it)) ", word ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (144 (cons t (cat "  mov word ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r16 (nth 3 it)) "\n")))
           (148 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
           (150 (cons t (cat "  mov qword ptr gs:[" (str (nth 1 it)) "], " (str (nth 2 it)) "\n")))
           (163 (cons t (cat "  xor " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
@@ -236,6 +244,10 @@
           (189 (cons t (cat "  tzcnt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
           (191 (cons t "  .p2align 5\n"))
           ((210 211) (cons t (fmt-x64-vsib it)))
+          (245 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", word ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (246 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", word ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
+          (247 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", dword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
+          (248 (cons t (cat "  mov dword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r32 (nth 3 it)) "\n")))
           (261 (cons t (cat "  movsxd " (x64-r64 (nth 1 it)) ", dword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
           (263 (cons t (cat "  bt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
           (267 (cons t "  .p2align 6\n"))
@@ -246,7 +258,11 @@
           ((285 286) (cons t (cat (if (fx= op 285) "  shl " "  shr ") (x64-r32 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
           (287 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
           (288 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          ((384 385 386 392)
+           (cons t (cat (case op (384 "  shlx ") (385 "  shrx ") (386 "  sarx ") (else "  bzhi "))
+                        (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) ", " (x64-r64 (nth 3 it)) "\n")))
           (388 (cons t (cat "  cmp " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (389 (cons t (cat "  mov word ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r16 (nth 3 it)) "\n")))
           (else (cons nil (cat "unsupported x64 MIR opcode in TCB MIR->GAS printer: " (str op))))))))
 
   (def- emit-x64-mir-insts ((xs any) (acc (list str))) -> any
@@ -347,13 +363,13 @@
   ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
   (def- tmpl-shard-sha-pin ((nm str)) -> str
     (cond
-      ((equal nm "core") "1e4aabcfdf270a2307161703d4152ecdbd3ed05138819dfbebb300170edc921c")
-      ((equal nm "num")  "1fa8327d8a91a895a0cf67dc006d1ff4d07656da0eabd6bb59659a126d379e2a")
-      ((equal nm "data") "04bf345648b553e7d124c94ebaf97872da06e8bf89e84e6a72ae8ef429858e17")
-      ((equal nm "sys")  "afac291d088380acfdd099fddfd9fc8b1e8b8e5709719f036ab26231a4867336")
-      ((equal nm "sb")   "e8fe3d070efff2103c17f8905a4654ef30fff9eda79d04339ee21228ce8efb07")
-      ((equal nm "par")  "f04406db5088cc2959def6a65bfd0ecf3af785d208042688efa008d286a8ade1")
-      ((equal nm "pal")  "a22611d5b6d6c6525b3c0739e63fa093db86367e149a95b434ad8ac4cbba00bd")
+      ((equal nm "core") "3e94b04057e189f730ec130900106451b586e8fde8c4cba03de27a4cd33ced65")
+      ((equal nm "num")  "42fa4a4e7b81dc36fbb4d206f197253548067345efbbe0e4bbd099d47e6ef49f")
+      ((equal nm "data") "ddb7417500e5a5ed3dc8717d9ba9ac07da032d72ae33b604274ec4ab96d5a2f3")
+      ((equal nm "sys")  "923ecba3dd56a698a8db92bb6d2bbc85dbf91ede3c22e756aab2ecd8b522e91c")
+      ((equal nm "sb")   "5bfde3f571587bdd2bbc24cc665c5536f5d526a9b65273d7e59f316211717bb1")
+      ((equal nm "par")  "a1825a3d97262da98783bff4cec0e6b3905ea27e6a661321660cc75201efd139")
+      ((equal nm "pal")  "707ed0653d04b5d9ad5d8f840c2efeed6b1bb95f50ea28a6d02829205a63ba70")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str
