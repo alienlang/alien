@@ -77,7 +77,7 @@
 
   ;; A fresh, unbooted service.
   (def os-service-new () -> (map str any)
-    (map "booted" nil "latched" nil "last_req_id" -1 "last_req_text" "" "responses" (map) "order" (vec) "boot_key" "" "boot_resp" ""))
+    (map "booted" nil "latched" nil "last_req_id" -1 "last_req_text" "" "last_ep" "" "last_json" "" "responses" (map) "order" (vec) "boot_key" "" "boot_resp" ""))
 
   ;; True once a boot succeeded.
   (def os-service-booted-p ((svc (map str any))) -> bool
@@ -127,16 +127,17 @@
 
   ;; Decode `{req_id, principal, op, args}` strictly: `#(ok req_id principal op args)` or `#(nil)`.
   (def- decode ((text str)) -> (vec any)
-    (let* ((pr (json/parse-unique text)) (m (cdr pr)))
-      (if (not (and (car pr) (mapp m) (fx= (map-len m) 4) (has m "req_id") (has m "principal") (has m "op") (has m "args")))
-        (vec nil)
-        (let ((id (get m "req_id")) (pm (get m "principal")) (op (get m "op")) (args (get m "args")))
-          (if (and (y/os-ctr-p id) (mapp pm) (fx= (map-len pm) 3) (y/os-ctr-p (get-or pm "boot_id" nil))
-                   (stringp (get-or pm "dom" nil)) (fx<= (len (get pm "dom")) 64)
-                   (y/os-ctr-p (get-or pm "gen" nil)) (stringp op) (fx<= (len op) 64) (vecp args))
-            ;; Handlers validate arity and types. Preserve JSON null as distinct from false.
-            (vec t id (y/make-principal (get pm "boot_id") (get pm "dom") (get pm "gen")) op args)
-            (vec nil))))))
+    (let ((fast (decode-fast text)))
+      (if (not (null fast)) fast
+        (let* ((pr (json/parse-unique text)) (m (cdr pr)))
+          (if (not (and (car pr) (mapp m) (fx= (map-len m) 4) (has m "req_id") (has m "principal") (has m "op") (has m "args")))
+            (vec nil)
+            (let ((id (get m "req_id")) (pm (get m "principal")) (op (get m "op")) (args (get m "args")))
+              (if (and (y/os-ctr-p id) (mapp pm) (fx= (map-len pm) 3) (y/os-ctr-p (get-or pm "boot_id" nil))
+                       (stringp (get-or pm "dom" nil)) (fx<= (len (get pm "dom")) 64)
+                       (y/os-ctr-p (get-or pm "gen" nil)) (stringp op) (fx<= (len op) 64) (vecp args))
+                (vec t id (y/make-principal (get pm "boot_id") (get pm "dom") (get pm "gen")) op args)
+                (vec nil))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Service-boundary ops: reboot and snapshot
@@ -239,25 +240,24 @@
 
   ;; Store a response with its endpoint and trusted result in the bounded ring (64 entries).
   (def- store ((svc (map str any)) (id i64) (endpoint str) (ok bool) (resp str)) -> (map str any)
-    (let* ((order (y/os-vec-push (get svc "order") id))
-           (evict (fx> (len order) 64))
-           (resps (put (if evict (del (get svc "responses") (str (at order 0))) (get svc "responses")) (str id)
+    (let* ((ord0 (get svc "order")) (n0 (len ord0)) (evict (fx>= n0 64))
+           (order (cond ((fx= n0 64) (shift-push-64-loop ord0 0 (vec-make 64 id))) (evict (r/ref-vec-drop-first (y/os-vec-push ord0 id))) (t (y/os-vec-push ord0 id))))
+           (resps (put (if evict (del (get svc "responses") (str (at ord0 0))) (get svc "responses")) (str id)
                        (map "endpoint" endpoint "ok" ok "json" resp))))
-      (put (put svc "responses" resps) "order" (if evict (r/ref-vec-drop-first order) order))))
+      (put (put (put (put svc "responses" resps) "order" order) "last_ep" endpoint) "last_json" resp)))
 
   ;; Serialize before publishing kernel state; a reported codec error commits only the ID and error.
   (def- exec-decoded ((svc (map str any)) (endpoint str) (text str) (d (vec any))) -> (vec any)
     (let* ((id (at d 1)) (base (put (put svc "last_req_id" id) "last_req_text" text))
-           (r (run-op base (at d 2) (at d 3) (at d 4)))
-           (ok (at r 1)) (resp (json/try-stringify-at-depth
-                                 (map "req_id" id "ok" (if ok (json/json-true) (json/json-false))
-                                      (if ok "output" "error") (payload-json (at d 3) ok (at r 2))
-                                      "effects" (os-service-to-json (at r 3))) 0)))
-      (vec (if (car resp)
-             (store (at r 0) id endpoint ok (cdr resp))
-             (store base id endpoint nil (cat "{\"req_id\":" (str id)
-                                            ",\"ok\":false,\"error\":\"ERR_STATE: response encoding failed\",\"effects\":[]}")))
-           id)))
+           (r (run-op base (at d 2) (at d 3) (at d 4))) (ok (at r 1)) (efx (at r 3))
+           (fstr (if (and ok (fx= (len efx) 0)) (fast-ok-resp id (at r 2)) "")))
+      (if (fx> (len fstr) 0) (vec (store (at r 0) id endpoint t fstr) id)
+        (let ((resp (json/try-stringify-at-depth
+                      (map "req_id" id "ok" (if ok (json/json-true) (json/json-false))
+                           (if ok "output" "error") (payload-json (at d 3) ok (at r 2))
+                           "effects" (os-service-to-json efx)) 0)))
+          (vec (if (car resp) (store (at r 0) id endpoint ok (cdr resp))
+                 (store base id endpoint nil (cat "{\"req_id\":" (str id) ",\"ok\":false,\"error\":\"ERR_STATE: response encoding failed\",\"effects\":[]}"))) id)))))
 
   ;; Exec one request: `#(svc status)`. Only the latest ID can replay, from its submitting endpoint.
   ;; Same latest ID with different bytes or endpoint returns -4; older IDs return -2 even after eviction.
@@ -267,7 +267,7 @@
       (cond ((not (os-service-booted-p svc)) (vec svc -5))
             ((fx> (len text) 524288) (vec svc -3))
             ((and (fx>= last 0) (equal text (get svc "last_req_text")))
-             (vec svc (if (endpoint-response svc last endpoint) last -4)))
+             (vec svc (if (replay-ep-ok-p svc last endpoint) last -4)))
             (t (let ((d (decode text)))
                  (cond ((not (at d 0)) (vec svc -1))
                        ((fx= (at d 1) last) (vec svc -4))
@@ -281,8 +281,10 @@
 
   ;; Read a stored response for the endpoint that submitted it: `#(status json)` (`-2` unknown, evicted or foreign).
   (def os-service-read ((svc (map str any)) (id i64) (endpoint str)) -> (vec any)
-    (let ((e (endpoint-response svc id endpoint)))
-      (if (null e) (vec -2 "") (vec 0 (get e "json")))))
+    (if (and (fx= id (get svc "last_req_id")) (fx> (len endpoint) 0) (equal endpoint (get-or svc "last_ep" "")))
+      (vec 0 (get svc "last_json"))
+      (let ((e (endpoint-response svc id endpoint)))
+        (if (null e) (vec -2 "") (vec 0 (get e "json"))))))
 
   ;; Pure reference compartment: exec `#(endpoint request-json)` pairs in order, returning `#(svc statuses)`.
   (def os-service-run ((svc (map str any)) (reqs (list any))) -> (vec any)
@@ -399,4 +401,126 @@
               (if (null ks)
                 (svc-to-json-iter 1 acc1 rest)
                 (let ((k2 (car ks)))
-                  (svc-to-json-iter 0 (map-entry-val src k2) (cons (SjfMap src (cdr ks) k2 acc1) rest))))))))))))
+                  (svc-to-json-iter 0 (map-entry-val src k2) (cons (SjfMap src (cdr ks) k2 acc1) rest)))))))))))
+
+  ;; Fast replay endpoint check using cached last_ep before falling back to endpoint-response.
+  (def- replay-ep-ok-p ((svc (map str any)) (last i64) (endpoint str)) -> bool
+    (let ((lep (get-or svc "last_ep" "")))
+      (if (fx> (len lep) 0) (equal lep endpoint) (not (null (endpoint-response svc last endpoint))))))
+
+  ;; Scan strict JSON non-negative integer (< 10^15, no leading zero unless "0") returning (values val next-pos) or (-1 -1).
+  (def- scan-u60-loop ((s str) (pos i64) (n i64) (acc i64) (digs i64)) -> (values i64 i64)
+    (if (fx>= pos n)
+      (values acc pos)
+      (let ((d (fx- (byte s pos) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) (values acc pos))
+          ((fx>= digs 15) (values -1 -1))
+          (t (scan-u60-loop s (fx+ pos 1) n (fx+ (fx* acc 10) d) (fx+ digs 1)))))))
+
+  ;; Entry point for strict JSON non-negative counter scan starting at pos.
+  (def- scan-u60 ((s str) (pos i64) (n i64)) -> (values i64 i64)
+    (if (fx>= pos n)
+      (values -1 -1)
+      (let ((d (fx- (byte s pos) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) (values -1 -1))
+          ((fx= d 0)
+           (if (and (fx< (fx+ pos 1) n) (let ((d2 (fx- (byte s (fx+ pos 1)) 48))) (and (fx>= d2 0) (fx<= d2 9))))
+             (values -1 -1)
+             (values 0 (fx+ pos 1))))
+          (t (scan-u60-loop s (fx+ pos 1) n d 1))))))
+
+  ;; Scan plain ASCII JSON string interior (0x20..0x7E excluding '"' and '\'): returns quote pos, -1 at end (all plain), -2 on bad byte.
+  (def- scan-plain-str-loop ((s str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end)
+      -1
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34) pos)
+          ((or (fx< b 32) (fx> b 126) (fx= b 92)) -2)
+          (t (scan-plain-str-loop s (fx+ pos 1) end))))))
+
+  ;; Scan plain ASCII JSON string after opening '"' with max length limit; returns (values str next-pos-after-quote) or ("" -1).
+  (def- scan-plain-str ((s str) (pos i64) (n i64) (max-len i64)) -> (values str i64)
+    (let* ((lim (let ((m (fx+ pos (fx+ max-len 1)))) (if (fx< m n) m n)))
+           (q (scan-plain-str-loop s pos lim)))
+      (if (fx< q 0) (values "" -1) (values (sub s pos q) (fx+ q 1)))))
+
+  ;; Scan one plain string or u60 arg at pos returning (values val next-pos) or (nil -1).
+  (def- scan-one-arg ((s str) (pos i64) (n i64)) -> (values any i64)
+    (if (fx= (byte s pos) 34)
+      (bind (av np) (scan-plain-str s (fx+ pos 1) n 256) (values av np))
+      (bind (iv np) (scan-u60 s pos n) (values iv np))))
+
+  ;; Scan comma-separated plain string/u60 args inside `[...]` followed by `}` at exact end of text; returns (? (vec any)).
+  (def- scan-plain-args ((s str) (pos i64) (n i64) (acc (list any)) (cnt i64)) -> (? (vec any))
+    (cond
+      ((fx>= pos n) nil)
+      ((and (fx= cnt 0) (fx= (byte s pos) 93))
+       (if (and (fx= (fx+ pos 2) n) (fx= (byte s (fx+ pos 1)) 125)) (vec) nil))
+      ((fx>= cnt 8) nil)
+      (t
+       (bind (av np) (scan-one-arg s pos n)
+         (if (or (fx< np 0) (fx>= np n))
+           nil
+           (let ((sep (byte s np)) (acc1 (cons av acc)))
+             (cond
+               ((fx= sep 44) (scan-plain-args s (fx+ np 1) n acc1 (fx+ cnt 1)))
+               ((and (fx= sep 93) (fx= (fx+ np 2) n) (fx= (byte s (fx+ np 1)) 125))
+                (rev-list-to-vec acc1))
+               (t nil))))))))
+
+  ;; Zero-HAMT strict fast path for canonical `{"req_id":N,"principal":{"boot_id":B,"dom":"D","gen":G},"op":"O","args":[...]}`.
+  ;; Returns `#(t id principal op args)` on exact match or `nil` to fall back to `json/parse-unique`.
+  (def- decode-fast ((s str)) -> (? (vec any))
+    (let ((n (len s)))
+      (if (or (fx< n 64) (not (string-eq-at s 0 "{\"req_id\":")))
+        nil
+        (bind (id p1) (scan-u60 s 10 n)
+          (if (or (fx< p1 0) (not (string-eq-at s p1 ",\"principal\":{\"boot_id\":")))
+            nil
+            (bind (bid p2) (scan-u60 s (fx+ p1 24) n)
+              (if (or (fx< p2 0) (not (string-eq-at s p2 ",\"dom\":\"")))
+                nil
+                (bind (dom p3) (scan-plain-str s (fx+ p2 8) n 64)
+                  (if (or (fx< p3 0) (not (string-eq-at s p3 ",\"gen\":")))
+                    nil
+                    (bind (gen p4) (scan-u60 s (fx+ p3 7) n)
+                      (if (or (fx< p4 0) (not (string-eq-at s p4 "},\"op\":\"")))
+                        nil
+                        (bind (op p5) (scan-plain-str s (fx+ p4 8) n 64)
+                          (if (or (fx< p5 0) (not (string-eq-at s p5 ",\"args\":[")))
+                            nil
+                            (let ((args (scan-plain-args s (fx+ p5 9) n nil 0)))
+                              (if (null args) nil (vec t id (y/make-principal bid dom gen) op args))))))))))))))))
+
+  ;; Shift elements [1..63] left by 1 and place id at slot 63 in one single-pass allocation.
+  (def- shift-push-64-loop ((src (vec i64)) (i i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i 63)
+      out
+      (shift-push-64-loop src (fx+ i 1) (vec-set out i (at src (fx+ i 1))))))
+
+  ;; Serialize sorted entries of a flat map with plain-ASCII string / integer values into !strbuf; returns "" on fallback.
+  (def- push-flat-map-json ((ks (list str)) (m (map str any)) (first bool) (id i64) (sb !strbuf)) -> str
+    (if (null ks)
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "},\"req_id\":") (str id)) 125))
+      (let* ((k (car ks)) (v (get m k)))
+        (if (not (fx= (scan-plain-str-loop k 0 (len k)) -1))
+          ""
+          (let* (((s0 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                 ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! s0 34) k) "\":")))
+            (cond
+              ((fixnump v) (push-flat-map-json (cdr ks) m nil id (strbuf-push-str! s1 (str v))))
+              ((and (stringp v) (fx= (scan-plain-str-loop v 0 (len v)) -1))
+               (push-flat-map-json (cdr ks) m nil id (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s1 34) v) 34)))
+              (t "")))))))
+
+  ;; Zero-HAMT fast response serializer for ok=true with empty effects and scalar/flat-map output; returns "" on fallback.
+  (def- fast-ok-resp ((id i64) (out any)) -> str
+    (cond
+      ((fixnump out) (cat "{\"effects\":[],\"ok\":true,\"output\":" (str out) ",\"req_id\":" (str id) "}"))
+      ((mapp out)
+       (push-flat-map-json (map-keys out) out t id
+                           (strbuf-push-str! (strbuf-new 128) "{\"effects\":[],\"ok\":true,\"output\":{")))
+      (t ""))))
