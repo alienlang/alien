@@ -620,7 +620,7 @@
   (let ((rd (sh/resolve-scratch-dir base "run")))
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
-;; Entry: --emit DIR writes the container fixtures for tests/run_sanitizers_test.aln; otherwise run the full suite.
+;; Entry: --emit DIR writes the container fixtures for tests/tooling/run_sanitizers_test.aln; otherwise run the full suite.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (emit (and (pairp args) (equal (car args) "--emit")))

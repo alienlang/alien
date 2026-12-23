@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m18_recsys_e2e_ffi_test.aln
-;;; Pure-Alien FFI runner for tests/ml/m18_recsys_e2e_cabi_test.aln (ext/ml/alien_recsys_e2e.c
+;;; Pure-Alien FFI runner for tests/ml/ffi/m18_recsys_e2e_cabi_test.aln (ext/ml/alien_recsys_e2e.c
 ;;; + freestanding Typed Alien-S ext/ml/rt_recsys_e2e_leaves.aln).
 ;;; Verifies zero-UND freestanding leaves, -Wall -Wextra -Werror standalone build, CLI/--run
 ;;; smoke checks, and the full Pure-Alien C-ABI verification suite (metrics, plan, ring, state,
@@ -260,7 +260,7 @@
               (write-file shim-c (recsys-abi-shim-src))
               (let ((ok-build (ch/compile-and-link-cabi!
                                 cc-cmd alien "lib" shim-c shim-o
-                                "tests/ml/m18_recsys_e2e_cabi_test.aln" test-o test-bin
+                                "tests/ml/ffi/m18_recsys_e2e_cabi_test.aln" test-o test-bin
                                 cppf cf ldf ldlibs (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-Iext/ml") (list leaf-o math-o ce-o) (list "-pthread" "-ldl" "-lm"))))
                 (if (not ok-build)
                   nil

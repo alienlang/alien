@@ -1949,7 +1949,7 @@
                         (fx+ (fx+ (fx+ fd (fx+ sk-g sk-a)) (run-vision-profile cl rt-obj dir (car ss) (car cs)))
                              (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs)) (fx+ (run-wasm dir ss cs) (run-ffi cl dir (at-s cs 1)))))))))))))))))
 
-;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
+;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))

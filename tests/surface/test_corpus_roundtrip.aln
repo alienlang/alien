@@ -49,11 +49,11 @@
       (list-aln-files dir (cdr entries)
         (if (s/ends-with e ".aln") (cons (sh/path-join dir e) acc) acc)))))
 
-;; Sweep `tests/reader_corpus.aln`, `examples/*.aln`, `lib/surface/*.aln` (self-host), plus representative `lib/`, `tools/`, `src/`, `tests/` files.
+;; Sweep `tests/tooling/reader_corpus.aln`, `examples/*.aln`, `lib/surface/*.aln` (self-host), plus representative `lib/`, `tools/`, `src/`, `tests/` files.
 (def- test-corpus-sweep ((fails i64)) -> i64 (!io !fs-ro !try)
   (let* ((ex-fs (if (sh/dir-p "examples") (list-aln-files "examples" (sys-readdir "examples") nil) nil))
          (surf-fs (if (sh/dir-p "lib/surface") (list-aln-files "lib/surface" (sys-readdir "lib/surface") nil) nil))
-         (extra-fs (list "tests/reader_corpus.aln"
+         (extra-fs (list "tests/tooling/reader_corpus.aln"
                          "lib/str.aln" "lib/result.aln" "lib/path.aln" "lib/fs_safe.aln" "lib/cli.aln"
                          "tools/xa_surface.aln" "tools/xa_run.aln"
                          "src/xa_comp_caps.aln" "src/xa_comp_newtype.aln"

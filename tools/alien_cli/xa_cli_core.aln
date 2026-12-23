@@ -1148,7 +1148,7 @@
     (print "  --daemon-status           Report persistent compile daemon status")
     (print "  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)")
     (print "  --eval-fast <code-str>    Evaluate Lisp snippet in warm daemon sandbox (with --run <fn>)")
-    (print "  --reader-self-test        Check the source readers against the compiler reader (tests/reader_corpus.aln)")
+    (print "  --reader-self-test        Check the source readers against the compiler reader (tests/tooling/reader_corpus.aln)")
     (print "  --verify                  Verify pure compilation + Lean 4 extraction + Lean 4 kernel")
     (print "  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)")
     (print "  --native                  Use native verifier backend with --verify (alias for --verify-native)")

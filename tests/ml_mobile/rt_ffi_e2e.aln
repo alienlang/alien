@@ -10,7 +10,7 @@
 ;;; with --runtime-negatives it verifies runtime rejection of arch/tok mismatch, bad META tail, Whisper key in text
 ;;; packages, and RMSNORM/GELU overflow. Compiled natively by tests/ml_mobile/test_runtime.aln (w2-oracles &
 ;;; runtime negatives), tests/ml_mobile/test_packer_rt.aln (text), tests/ml_mobile/test_speech.aln (speech),
-;;; tests/ml_mobile/test_vision.aln (vision), and tests/run_sanitizers_test.aln (UBSan-trap runtime negatives).
+;;; tests/ml_mobile/test_vision.aln (vision), and tests/tooling/run_sanitizers_test.aln (UBSan-trap runtime negatives).
 
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.rt :as rt)

@@ -1,0 +1,214 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m17_ffi_jagged_ffi_test.aln
+;;; Alien FFI runner for tests/ml/ffi/m17_ffi_jagged_cabi_test.aln (ext/ml/rt_ffi_jagged.h).
+;;; Replaces ext/ml/test_rt_ffi_jagged.c; invoked standalone and by M10 Gate 4 via ml.cabi_harness.
+
+(import sh :as sh)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+
+;; Minimal typed-capture mock-CUDA ABI bridge for ext/ml/rt_ffi_jagged.h (all assertions live in Alien).
+(def- jrpc-abi-shim-src () -> str
+  (string-join
+    (list
+      "#define RT_STANDALONE_TEST_NO_CUBLAS_DEFER 1"
+      "#include \"rt_common.h\""
+      "#include \"rt_ffi_jagged.h\""
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define M_CU_EINVAL ((CUresult)1)"
+      "enum { P_FWD = 1, P_DELTA, P_DQ, P_DKV, P_BMM };"
+      "typedef struct {"
+      "  int ph, fmt; unsigned gx, gy, gz, bx, by, bz, sm; int mode;"
+      "  int64_t i64v[6]; float f32v[4];"
+      "  int oq_copy, ok_copy; int32_t oq[3], ok[3];"
+      "  int p0_eq_s6, p2_eq_s9, p4_null, p5_null;"
+      "} JrpcRec;"
+      "static RtState g_st; static int g_ctx, g_other, g_stream, g_m80, g_m89;"
+      "static CUcontext g_cur; static CUdeviceptr g_last_alloc;"
+      "static int g_err, g_loads, g_unloads, g_allocs, g_frees, g_drains, g_launches, g_pending, g_fail_l, g_sm_minor;"
+      "static int g_pay_empty, g_eb_nonempty, g_nlog;"
+      "static bool g_fail_s, g_fail_a, g_chg;"
+      "static JrpcRec g_log[16];"
+      "static int32_t g_oq[3] = {0, 1, 3}, g_ok_arr[3] = {0, 2, 2};"
+      "static _Alignas(16) uint8_t g_data[16][384];"
+      "static bool rt_streams_drain_all(RtState *s, bool td) { if (td || s != &g_st || g_pending) { g_err = 1; return false; } ++g_drains; return true; }"
+      "static CUresult m_getctx(CUcontext *o) { if (!o) { g_err = 2; return M_CU_EINVAL; } *o = g_cur; return CUDA_SUCCESS; }"
+      "static CUresult m_attr(int *o, int a, CUdevice d) { (void)d; if (!o || (a != 75 && a != 76)) { g_err = 3; return M_CU_EINVAL; } *o = (a == 75) ? 8 : g_sm_minor; return CUDA_SUCCESS; }"
+      "static CUresult m_load(CUmodule *o, const void *p, unsigned n, CUjit_option *op, void **v) {"
+      "  if (!o || n || op || v || g_cur != g_st.cu.ctx || (p != RT_CUDA_JAG_BMM_ATTN_SM80_PTX && p != RT_CUDA_JAG_BMM_ATTN_SM89_PTX)) { g_err = 4; return M_CU_EINVAL; }"
+      "  *o = (CUmodule)(void *)(p == RT_CUDA_JAG_BMM_ATTN_SM80_PTX ? &g_m80 : &g_m89); ++g_loads; return CUDA_SUCCESS; }"
+      "static CUresult m_unload(CUmodule m) { if (!m || g_cur != g_st.cu.ctx || g_pending) { g_err = 5; return M_CU_EINVAL; } ++g_unloads; return CUDA_SUCCESS; }"
+      "static CUresult m_fn(CUfunction *o, CUmodule m, const char *nm) {"
+      "  if (!o || !m || !nm) { g_err = 6; return M_CU_EINVAL; }"
+      "  const char *p = (m == (CUmodule)(void *)&g_m80) ? RT_CUDA_JAG_BMM_ATTN_SM80_PTX : RT_CUDA_JAG_BMM_ATTN_SM89_PTX;"
+      "  char e[160]; if (snprintf(e, sizeof(e), \".entry %s(\", nm) >= (int)sizeof(e) || !strstr(p, e)) { g_err = 7; return (CUresult)500; }"
+      "  int ph = strstr(nm,\"_attn_fwd_\") ? P_FWD : strstr(nm,\"_bwd_delta_\") ? P_DELTA : strstr(nm,\"_bwd_dq_\") ? P_DQ : strstr(nm,\"_bwd_dkv_\") ? P_DKV : strstr(nm,\"_dense_bmm_\") ? P_BMM : 0;"
+      "  int fm = (strstr(nm,\"_e4m3_\") || strstr(nm,\"_e5m2_\")) ? 1 : 0;"
+      "  *o = (CUfunction)(uintptr_t)(1 + ph * 2 + fm); return CUDA_SUCCESS; }"
+      "static CUresult m_alloc(CUdeviceptr *o, size_t n) {"
+      "  if (!o || !n || g_pending || g_cur != g_st.cu.ctx) { g_err = 8; return M_CU_EINVAL; }"
+      "  if (g_fail_a) { *o = 0; return (CUresult)2; }"
+      "  void *mem = malloc(n); if (!mem) { g_err = 9; *o = 0; return (CUresult)2; }"
+      "  *o = (CUdeviceptr)(uintptr_t)mem; g_last_alloc = *o; ++g_allocs; return CUDA_SUCCESS; }"
+      "static CUresult m_free(CUdeviceptr p) {"
+      "  if (!p || g_pending || g_cur != g_st.cu.ctx) { g_err = 10; return M_CU_EINVAL; }"
+      "  if (p == g_last_alloc) { g_last_alloc = 0; } free((void *)(uintptr_t)p); ++g_frees; return CUDA_SUCCESS; }"
+      "static CUresult m_dtod(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {"
+      "  if (st != (CUstream)(void *)&g_stream || !d || !s) { g_err = 11; return M_CU_EINVAL; }"
+      "  memcpy((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n);"
+      "  if (g_chg && s == (CUdeviceptr)(uintptr_t)g_oq) { g_oq[1] = -100; } ++g_pending; return CUDA_SUCCESS; }"
+      "static CUresult m_dtoh(void *d, CUdeviceptr s, size_t n) {"
+      "  if (g_pending || !d || !s) { g_err = 12; return M_CU_EINVAL; }"
+      "  memcpy(d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS; }"
+      "static CUresult m_sync(CUstream st) {"
+      "  if (st != (CUstream)(void *)&g_stream) { g_err = 13; return M_CU_EINVAL; }"
+      "  g_pending = 0; return g_fail_s ? (CUresult)719 : CUDA_SUCCESS; }"
+      "static void snap_off(CUdeviceptr c, const int32_t *orig, int *is_copy, int32_t dst[3]) {"
+      "  *is_copy = (c != 0 && c != (CUdeviceptr)(uintptr_t)orig) ? 1 : 0;"
+      "  if (c) { const int32_t *v = (const int32_t *)(uintptr_t)c; dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; } }"
+      "static CUresult m_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream st, void **a, void **ex) {"
+      "  uintptr_t raw = (uintptr_t)f;"
+      "  if (g_cur != g_st.cu.ctx || st != (CUstream)(void *)&g_stream || ex || !a || raw < 3 || raw > 12 || g_nlog >= 16) {"
+      "    g_err = 14; return M_CU_EINVAL; }"
+      "  int k = (int)raw - 1, ph = k / 2, fm = k % 2;"
+      "  if (ph < P_FWD || ph > P_BMM) { g_err = 15; return M_CU_EINVAL; }"
+      "  JrpcRec *r = &g_log[g_nlog++]; memset(r, 0, sizeof(*r));"
+      "  r->ph = ph; r->fmt = fm; r->gx = gx; r->gy = gy; r->gz = gz; r->bx = bx; r->by = by; r->bz = bz; r->sm = sm;"
+      "  if (ph == P_FWD) {"
+      "    r->mode = *(int32_t *)a[14]; for (int i = 0; i < 5; ++i) r->i64v[i] = *(int64_t *)a[7 + i];"
+      "    r->f32v[0] = *(float *)a[12]; r->f32v[1] = *(float *)a[13];"
+      "    snap_off(*(CUdeviceptr *)a[3], g_oq, &r->oq_copy, r->oq); snap_off(*(CUdeviceptr *)a[4], g_ok_arr, &r->ok_copy, r->ok);"
+      "  } else if (ph == P_DELTA) {"
+      "    r->p0_eq_s6 = (*(CUdeviceptr *)a[0] == g_st.slots[6].dev_ptr) ? 1 : 0;"
+      "    r->p2_eq_s9 = (*(CUdeviceptr *)a[2] == g_st.slots[9].dev_ptr) ? 1 : 0;"
+      "    r->f32v[0] = *(float *)a[5];"
+      "  } else if (ph == P_DQ || ph == P_DKV) {"
+      "    int sh = (ph == P_DKV); r->mode = *(int32_t *)a[17 + 2 * sh];"
+      "    r->f32v[0] = *(float *)a[14 + sh]; r->f32v[1] = *(float *)a[15 + sh]; r->f32v[2] = *(float *)a[16 + sh];"
+      "    if (sh) { r->f32v[3] = *(float *)a[18]; }"
+      "    r->p4_null = (*(CUdeviceptr *)a[4] == 0) ? 1 : 0; r->p5_null = (*(CUdeviceptr *)a[5] == 0) ? 1 : 0;"
+      "    snap_off(*(CUdeviceptr *)a[6], g_oq, &r->oq_copy, r->oq); snap_off(*(CUdeviceptr *)a[7], g_ok_arr, &r->ok_copy, r->ok);"
+      "  } else if (ph == P_BMM) {"
+      "    r->i64v[0] = *(int64_t *)a[4]; r->i64v[1] = *(int64_t *)a[5]; r->i64v[2] = *(int64_t *)a[6]; r->i64v[3] = *(int64_t *)a[7];"
+      "    snap_off(*(CUdeviceptr *)a[2], g_oq, &r->oq_copy, r->oq); }"
+      "  if (++g_launches == g_fail_l) { return (CUresult)1; } ++g_pending; return CUDA_SUCCESS; }"
+      "void jrpc_setup_driver(void) { g_cur = (CUcontext)(void *)&g_ctx; g_st.is_cuda = true; g_st.cu = (CudaApi){.loaded=true,.ctx=g_cur,.stream=(CUstream)(void *)&g_stream,.cuCtxGetCurrent=m_getctx,.cuDeviceGetAttribute=m_attr,.cuModuleLoadDataEx=m_load,.cuModuleGetFunction=m_fn,.cuModuleUnload=m_unload,.cuMemAlloc_v2=m_alloc,.cuMemFree_v2=m_free,.cuMemcpyDtoDAsync_v2=m_dtod,.cuMemcpyDtoH_v2=m_dtoh,.cuStreamSynchronize=m_sync,.cuLaunchKernel=m_launch}; }"
+      "void jrpc_set_ctx(int32_t o) { g_cur = o ? (CUcontext)(void *)&g_other : g_st.cu.ctx; }"
+      "void jrpc_set_capturing(int32_t b) { g_st.cu.is_capturing = b != 0; }"
+      "void jrpc_set_dlpack_stream(int32_t b) { g_st.dlpack_stream_active = b != 0; }"
+      "void jrpc_set_sm_minor(int32_t m) { g_sm_minor = m; }"
+      "void jrpc_set_change_source(int32_t b) { g_chg = b != 0; }"
+      "void jrpc_set_fail_launch(int32_t n) { g_fail_l = n; }"
+      "void jrpc_set_fail_sync(int32_t b) { g_fail_s = b != 0; }"
+      "void jrpc_set_fail_alloc(int32_t b) { g_fail_a = b != 0; }"
+      "void jrpc_set_off_q(int32_t a, int32_t b, int32_t c) { g_oq[0] = a; g_oq[1] = b; g_oq[2] = c; }"
+      "void jrpc_set_off_k(int32_t a, int32_t b, int32_t c) { g_ok_arr[0] = a; g_ok_arr[1] = b; g_ok_arr[2] = c; }"
+      "int32_t jrpc_get_off_q(int32_t i) { return (i >= 0 && i < 3) ? g_oq[i] : -999; }"
+      "int32_t jrpc_set_slot(int32_t idx, int32_t dt, int64_t n, int32_t sk, int32_t di, int32_t bo) {"
+      "  if (idx <= 0 || idx >= RT_MAX_SLOTS || dt < 0 || n < 0 || di < 0 || di >= 16 || bo < 0 || bo >= 384) { return -1; }"
+      "  size_t esz = rt_dtype_size((RtDtype)dt); if (esz == 0 || (uint64_t)n > SIZE_MAX / esz) { return -1; }"
+      "  size_t nb = (size_t)n * esz;"
+      "  if (sk == 1 || sk == 2) { if (bo != 0 || nb > sizeof(g_oq)) { return -1; } }"
+      "  else if (sk == 0) { if (nb > sizeof(g_data[0]) - (size_t)bo) { return -1; } }"
+      "  else { return -1; }"
+      "  void *p = (sk == 1) ? (void *)g_oq : (sk == 2) ? (void *)g_ok_arr : (void *)(g_data[di] + bo);"
+      "  g_st.slots[idx] = (RtSlot){.dtype=(RtDtype)dt,.numel=n,.nbytes=nb,.alloc_bytes=nb,.in_use=true,.gen=1,.is_cuda=true,.dev_ptr=(CUdeviceptr)(uintptr_t)p}; return 0; }"
+      "void jrpc_slot_gen_add(int32_t i, int32_t d) { if (i <= 0 || i >= RT_MAX_SLOTS) { abort(); } g_st.slots[i].gen = (uint64_t)((int64_t)g_st.slots[i].gen + d); }"
+      "void jrpc_slot_set_external(int32_t i, int32_t b) { if (i <= 0 || i >= RT_MAX_SLOTS) { abort(); } g_st.slots[i].is_external = b != 0; }"
+      "void jrpc_slot_alloc_add(int32_t i, int32_t d) { if (i <= 0 || i >= RT_MAX_SLOTS) { abort(); } g_st.slots[i].alloc_bytes = (size_t)((int64_t)g_st.slots[i].alloc_bytes + d); }"
+      "int32_t jrpc_call(const char *verb, const char *args, char *code_out, size_t csz) {"
+      "  char cmd[512]; if (!verb || !args || strlen(args) >= sizeof(cmd)) { return -2; }"
+      "  memcpy(cmd, args, strlen(args) + 1); char *toks[64]; int n = 3;"
+      "  for (char *t = strtok(cmd, \" \"); t; t = strtok(NULL, \" \")) { if (n >= 64) { return -2; } toks[n++] = t; }"
+      "  char pay[16] = \"sentinel\", ec[64] = {0}, eb[256] = {0};"
+      "  int rc = rt_jba_try_dispatch(&g_st, verb, toks, n, pay, sizeof(pay), ec, eb, sizeof(eb));"
+      "  g_pay_empty = (pay[0] == '\\0') ? 1 : 0; g_eb_nonempty = (eb[0] != '\\0') ? 1 : 0;"
+      "  if (code_out && csz) { snprintf(code_out, csz, \"%s\", ec); } return rc; }"
+      "void jrpc_shutdown(void) { rt_jba_shutdown(&g_st); }"
+      "void jrpc_cleanup_poisoned(void) { if (g_last_alloc) { free((void *)(uintptr_t)g_last_alloc); g_last_alloc = 0; } }"
+      "void jrpc_clear_err(void) { g_err = 0; }"
+      "void jrpc_log_clear(void) { g_nlog = 0; }"
+      "int32_t jrpc_log_count(void) { return g_nlog; }"
+      "int32_t jrpc_test_bad_kernel(void) { void *dummy = NULL; return (int32_t)m_launch((CUfunction)(uintptr_t)0x999ULL, 1,1,1, 1,1,1, 0, (CUstream)(void *)&g_stream, &dummy, NULL); }"
+      "int32_t jrpc_test_null_params(void) { return (int32_t)m_launch((CUfunction)(uintptr_t)(1 + P_FWD * 2), 1,1,1, 1,1,1, 0, (CUstream)(void *)&g_stream, NULL, NULL); }"
+      "int32_t jrpc_test_slot_wrap(void) { return jrpc_set_slot(1, (int32_t)DT_BF16, INT64_MAX, 0, 1, 2); }"
+      "int64_t jrpc_log_field(int32_t idx, int32_t f) {"
+      "  if (idx < 0 || idx >= g_nlog) { return -999; } const JrpcRec *r = &g_log[idx];"
+      "  switch (f) { case 0: return r->ph; case 1: return r->fmt; case 2: return r->gx; case 3: return r->gy; case 4: return r->gz;"
+      "    case 5: return r->bx; case 6: return r->by; case 7: return r->bz; case 8: return r->sm; case 9: return r->mode;"
+      "    case 10: return r->i64v[0]; case 11: return r->i64v[1]; case 12: return r->i64v[2]; case 13: return r->i64v[3]; case 14: return r->i64v[4];"
+      "    case 16: return r->oq_copy; case 17: return r->oq[0]; case 18: return r->oq[1]; case 19: return r->oq[2];"
+      "    case 20: return r->ok_copy; case 21: return r->ok[0]; case 22: return r->ok[1]; case 23: return r->ok[2];"
+      "    case 24: return r->p0_eq_s6; case 25: return r->p2_eq_s9; case 26: return r->p4_null; case 27: return r->p5_null; default: return -999; } }"
+      "double jrpc_log_f32(int32_t idx, int32_t s) { return (idx >= 0 && idx < g_nlog && s >= 0 && s < 4) ? (double)g_log[idx].f32v[s] : 0.0; }"
+      "int32_t jrpc_stat(int32_t w) {"
+      "  switch (w) { case 0: return g_err; case 1: return g_loads; case 2: return g_unloads; case 3: return g_allocs; case 4: return g_frees;"
+      "    case 5: return g_drains; case 6: return g_launches; case 7: return g_pending; case 8: return g_st.poisoned ? 1 : 0;"
+      "    case 9: return g_st.jba_state ? 1 : 0; case 10: return g_pay_empty; case 11: return g_eb_nonempty; default: return -1; } }")
+    "\n"))
+
+;; Compiles and executes m17_ffi_jagged_cabi_test inside raw-tmp (canonicalized for PTX emission).
+(def- run-suite! ((cc-cmd (list str)) (alien str) (arun str)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tmp (ch/canonical-temp-dir raw-tmp)))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] m17_ffi_jagged_ffi_test: cannot canonicalize temp dir: " raw-tmp)) nil)
+      (let* ((env-ptx (or (sh/getenv "JRPC_PTX_DIR") ""))
+             (has-ptx (fx> (len env-ptx) 0))
+             (ptx-dir (if has-ptx env-ptx (sh/path-join tmp "ptx")))
+             (ok-ptx (if has-ptx
+                       t
+                       (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
+                                             (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                                   "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
+                         (if (fx= (at r 0) 0)
+                           t
+                           (progn (print-err (cat "[FAIL] emit jagged-bmm-attn PTX: " (at r 2))) nil)))))
+             (shim-c (sh/path-join tmp "jrpc_abi.c"))
+             (shim-o (sh/path-join tmp "jrpc_abi.o"))
+             (test-o (sh/path-join tmp "m17_ffi_jagged_cabi_test.o"))
+             (test-bin (sh/path-join tmp "m17_ffi_jagged_cabi_test"))
+             (_w (write-file shim-c (jrpc-abi-shim-src)))
+             (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
+             (w4r (if (eq (car w2r) 'ok) (rb/emit-ptx-overlays-into "." tmp "w4e") w2r))
+             (ok-build (and ok-ptx (eq (car w4r) 'ok)
+                            (ch/compile-and-link-cabi!
+                              cc-cmd alien "lib" shim-c shim-o
+                              "tests/ml/ffi/m17_ffi_jagged_cabi_test.aln" test-o test-bin
+                              cppf cf ldf ldlibs
+                              (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                    "-DALIEN_ML_HAVE_W4E_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
+                              (keep-non-flags (append (cdr w2r) (cdr w4r)) nil)
+                              (list "-pthread" "-ldl" "-lm")))))
+        (if (not ok-build)
+          nil
+          (let* ((run (sh/exec-cmd (list test-bin) ""))
+                 (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+            (and (fx= (at run 0) 0) io-ok)))))))
+
+;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
+(def- keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
+
+;; Entrypoint: runs the handle-based Tensor Core jagged RPC suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "JRPC")
+    ((ch/CcErr msg) (print-err (cat "[FAIL] m17_ffi_jagged_ffi_test: " msg)) 1)
+    ((ch/CcMissing reason) (print (cat "[SKIP] m17_ffi_jagged_ffi_test: " reason)) 0)
+    ((ch/CcOk cc-cmd)
+     (match (ch/resolve-flag-quad "JRPC")
+       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m17_ffi_jagged_ffi_test: " msg)) 1)
+       ((ch/FlagsOk cppf cf ldf ldlibs)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (arun (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+          (if (or (null alien) (null arun))
+            (progn (print "[SKIP] m17_ffi_jagged_ffi_test: alien/alien-run not found") 0)
+            (let ((ok (sh/with-temp-dir "alien_m17_jrpc_"
+                                        (lambda (tmp) (run-suite! cc-cmd alien arun cppf cf ldf ldlibs tmp)))))
+              (if ok 0 1)))))))))

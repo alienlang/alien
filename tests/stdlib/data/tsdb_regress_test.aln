@@ -1,0 +1,1258 @@
+;;; tsdb review regressions: one check per adversarial-review finding against branch commit edcdd336d, each
+;;; run under xa-try so a raise fails only its own check. C1 evaluation-step cap and direct eval-steps
+;;; arguments, C2 chunks and snapshots past the 64 MiB ceiling of cat and f64-vec-bits at vec-cap, C3 rollup
+;;; buckets at INT64_MIN, C4 step counts whose span exceeds the fixnum range, H1 dot-all regex matchers,
+;;; H2 nanosecond rate precision and coinciding timestamps, H3 quantiles at exact ranks, of infinities and for
+;;; out-of-range q, M1 standard deviation and z-scores near the f64 range limits, M2 the chunk limit on every
+;;; write path, M3 out-of-range engine options, and L1 constant-time appends to a long head.
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/stdlib/data/tsdb_regress_test.aln
+;;;        --run main [check-name]   (no name: every check)
+(import tsdb :as db)
+(import tsdb_bits :as tb)
+(import tsdb_gorilla :as g)
+(import tsdb_index :as ix)
+(import tsdb_query :as q)
+(import crypto :as sha)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; NaN, +Inf and -Inf.
+(def- nan () -> f64 (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
+(def- inf () -> f64 (f64/ 1.0 0.0))
+
+;; True when x is finite.
+(def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; True when a and b are the same f64 (bit for bit for numbers, NaN-ness for NaN).
+(def- same ((a f64) (b f64)) -> bool
+  (if (f64= a a)
+    (bind ((h1 i64) (l1 i64) (k1 i64)) (g/f64-split (g/pow-table) a 1074)
+      (bind ((h2 i64) (l2 i64) (k2 i64)) (g/f64-split (g/pow-table) b 1074) (and (fx= h1 h2) (fx= l1 l2))))
+    (not (f64= b b))))
+
+;; A store with one series named name holding samples (ts, vs), under options o, or nil.
+(def- store ((o db/TsdbOptions) (name str) (ts (list int)) (vs (list f64))) -> (? db/Tsdb)
+  (match (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" name)) (i64-vec-from-list ts) (f64-vec-from-list vs))
+    ((r/Ok d) d)
+    (_ nil)))
+
+;; True when a query result is an Err whose message contains text.
+(def- err-has ((x (r/Result (list db/SeriesData) str)) (text str)) -> bool
+  (match x ((r/Err e) (fx>= (string-find e text 0) 0)) (_ nil)))
+
+;; The samples of the only series of a query result, or nil.
+(def- only ((x (r/Result (list db/SeriesData) str))) -> (? g/Samples)
+  (match x ((r/Ok ds) (if (and (pairp ds) (null (cdr ds))) (db/seriesdata-samples (car ds)) nil)) (_ nil)))
+
+;; One evaluation of q/eval-steps as (ok-flag . samples): the single place that depends on its signature.
+(def- run-steps ((sm g/Samples) (start int) (end int) (step int) (win int) (kind i64)) -> (pair bool g/Samples)
+  (match (q/eval-steps sm start end step win kind)
+    ((r/Ok x) (cons t x))
+    ((r/Err e) (cons nil (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0))))))
+
+;; Samples from parallel lists.
+(def- sm-of ((ts (list int)) (vs (list f64))) -> g/Samples
+  (g/make-samples (i64-vec-from-list ts) (f64-vec-from-list vs)))
+
+;; k copies of s concatenated through a builder.
+(def- rep-str ((sb !strbuf) (s str) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Appends k zero words to sb.
+(def- zero-words ((sb !strbuf) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
+
+;; True when x is within a relative 1e-12 of y.
+(def- near ((x f64) (y f64)) -> bool
+  (let ((d (f64- x y)) (m (if (f64< y 0.0) (f64- 0.0 y) y)))
+    (and (f64< d (f64* m 1.0e-12)) (f64> d (f64* m -1.0e-12)))))
+
+;; ---------------------------------------------------------------------------
+;; C1: evaluation-step amplification
+;; ---------------------------------------------------------------------------
+
+;; rate, increase and irate refuse 10^12 steps at once; max-steps - 1 steps are evaluated; 1M + 1 are refused.
+(def- c1-step-cap () -> bool
+  (let ((d (store (db/default-options) "b" (list 10 20) (list 1.0 2.0))))
+    (and (not (null d))
+         (err-has (db/tsdb-rate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-increase d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-irate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-rate d nil 0 1048576 1 1000) "too many evaluation steps")
+         (match (db/tsdb-rate d nil 0 1048575 1 1000) ((r/Ok ds) (fx= (length ds) 1)) (_ nil)))))
+
+;; Direct eval-steps calls: a zero or negative step is refused (it divided by zero or never terminated), an
+;; inverted range or a series of fewer than two samples is empty without allocating the steps.
+(def- c1-eval-direct () -> bool
+  (let ((sm (sm-of (list 10 20 30) (list 1.0 2.0 3.0))) (one (sm-of (list 10) (list 1.0))))
+    (and (not (car (run-steps sm 0 100 0 10 0))) (not (car (run-steps sm 0 100 -5 10 1)))
+         (let ((x (run-steps sm 100 0 10 10 0))) (and (car x) (fx= (q/samples-len (cdr x)) 0)))
+         (let ((x (run-steps one 0 1048575 1 10 2))) (and (car x) (fx= (q/samples-len (cdr x)) 0)))
+         (let ((x (run-steps sm 0 40 10 25 0))) (and (car x) (fx= (q/samples-len (cdr x)) 3))))))
+
+;; ---------------------------------------------------------------------------
+;; C2: inputs past the 64 MiB ceiling of cat
+;; ---------------------------------------------------------------------------
+
+;; A 65 MiB chunk (within the 256 MiB byte limit) decodes to a clean Err on both APIs instead of raising.
+(def- c2-big-chunk () -> bool
+  (let ((c (zero-words (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 68157464) "TSG1") 1000) 0) 0) 8519680)))
+    (and (fx> (len c) 67108864)
+         (match (g/gorilla-decode c (g/default-limits)) ((r/Err e) (fx>= (string-find e "trailing" 0) 0)) (_ nil))
+         (match (g/gorilla-decode-bits c (g/default-limits)) ((r/Err e) (fx>= (string-find e "trailing" 0) 0)) (_ nil)))))
+
+;; 60 labels of 4,000 bytes for series i.
+(def- wide-labels ((i i64) (k i64) (v str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= k 60) (cons (cons "__name__" (cat "s" (str i))) acc)
+    (wide-labels i (fx+ k 1) v (cons (cons (cat "l" (str k)) v) acc))))
+
+;; Appends one sample to each of series i..n-1.
+(def- wide-store ((d db/Tsdb) (i i64) (n i64) (v str)) -> (? db/Tsdb)
+  (if (fx>= i n) d
+    (match (db/tsdb-append d (wide-labels i 0 v nil) 1 1.0) ((r/Ok d2) (wide-store d2 (fx+ i 1) n v)) (_ nil))))
+
+;; A valid 72 MB snapshot (300 series of 240 KB of labels) encodes and decodes back; a smaller byte limit is
+;; reported as an Err before anything is written.
+(def- c2-big-snapshot () -> bool
+  (let ((d (wide-store (db/tsdb-new) 0 300 (rep-str (strbuf-new 4000) "v" 4000))))
+    (and (not (null d))
+         (match (db/tsdb-encode d)
+           ((r/Ok snap) (and (fx> (len snap) 67108864)
+                             (match (db/tsdb-decode snap (db/default-options)) ((r/Ok d2) (fx= (db/tsdb-series-count d2) 300)) (_ nil))))
+           (_ nil))
+         (let ((small (db/make-tsdboptions 512 7200000 (g/make-tsdblimits 16777216 67108864 1048576 1048576 64 4096 1000000) 0)))
+           (match (db/tsdb-append (db/tsdb-new-with small) (wide-labels 0 0 "x" nil) 1 1.0)
+             ((r/Ok d1) (let ((d2 (wide-store d1 1 300 (rep-str (strbuf-new 4000) "v" 4000))))
+                          (and (not (null d2)) (match (db/tsdb-encode d2) ((r/Err e) (fx>= (string-find e "byte limit" 0) 0)) (_ nil)))))
+             (_ nil))))))
+
+;; f64-vec-bits at exactly vec-cap lanes (the result is 256 MiB, the builder ceiling).
+(def- c2-vec-bits () -> bool
+  (let ((b (g/f64-vec-bits (f64-vec-make (g/vec-cap) 0.0))))
+    (fx= (len b) (fx* 8 (g/vec-cap)))))
+
+;; ---------------------------------------------------------------------------
+;; C3: rollup buckets at INT64_MIN
+;; ---------------------------------------------------------------------------
+
+;; Buckets that begin before INT64_MIN report INT64_MIN as their start and keep the exact alignment of the
+;; following buckets (the first 60,000-unit bucket of INT64_MIN ends at INT64_MIN + 55,808).
+(def- c3-int64-min () -> bool
+  (let* ((m -9223372036854775808) (b2 (+ (- m (mod m 60000)) 60000))
+         (d (store (db/default-options) "min_ts" (list m (+ m 1) (+ m 56000)) (list 42.0 44.0 7.0)))
+         (sm (if (null d) nil (only (db/tsdb-downsample d nil m 0 60000 'avg)))))
+    (and (not (null sm)) (= b2 (+ m 55808))
+         (fx= (q/samples-len sm) 2) (= (i64-vec-ref (g/samples-ts sm) 0) m) (= (i64-vec-ref (g/samples-ts sm) 1) b2)
+         (same (f64-vec-ref (g/samples-vals sm) 0) 43.0) (same (f64-vec-ref (g/samples-vals sm) 1) 7.0)
+         (let ((bs (q/bucket-bounds (sm-of (list m) (list 1.0)) 60000))) (and (fx= (length bs) 1) (= (car (car bs)) m))))))
+
+;; ---------------------------------------------------------------------------
+;; C4: step spans beyond the fixnum range
+;; ---------------------------------------------------------------------------
+
+;; Seven steps from -6e17 to 6e17 (a span of 1.2e18 > 2^60) evaluate; the step at 0 sees both samples.
+(def- c4-wide-span () -> bool
+  (let* ((d (store (db/default-options) "m" (list -500 -100) (list 1.0 2.0)))
+         (sm (if (null d) nil (only (db/tsdb-rate d nil -600000000000000000 600000000000000000 200000000000000000 1000)))))
+    (and (not (null sm)) (fx= (q/samples-len sm) 1) (= (i64-vec-ref (g/samples-ts sm) 0) 0)
+         (let ((x (run-steps (sm-of (list -500 -100) (list 1.0 2.0)) -600000000000000000 600000000000000000 200000000000000000 1000 1)))
+           (and (car x) (fx= (q/samples-len (cdr x)) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; H1: dot-all regex matchers
+;; ---------------------------------------------------------------------------
+
+;; Matchers parsed from s.
+(def- sel ((s str)) -> (list ix/Matcher)
+  (match (ix/parse-selector s) ((r/Ok ms) ms) (_ nil)))
+
+;; =~ and !~ are complements on a label value holding a newline, and agree with the prefix rewrite.
+(def- h1-dotall () -> bool
+  (let ((xs (match (ix/labels-canonical (list (cons "__name__" "up") (cons "host" "web-\n1")) 64 4096) ((r/Ok l) l) (_ nil))))
+    (and (pairp xs)
+         (ix/matchers-match-p (sel "up{host=~\"web-.*\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"web-.*\"}") xs))
+         (ix/matchers-match-p (sel "up{host=~\"(web-).*\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"(web-).*\"}") xs))
+         (ix/matchers-match-p (sel "up{host=~\"web-.1\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"web-.1\"}") xs))
+         (match (ix/parse-selector "up{host=~\"a)(b\"}") ((r/Err _) t) (_ nil)))))
+
+;; ---------------------------------------------------------------------------
+;; H2: rate precision
+;; ---------------------------------------------------------------------------
+
+;; Nanosecond timestamps 50 ns apart give the exact Prometheus rate (2.0 per second here), and coinciding
+;; window timestamps give no rate or increase value.
+(def- h2-precision () -> bool
+  (let* ((ps (list (cons "__name__" "req")))
+         (d1 (match (db/tsdb-append (db/tsdb-new) ps 1700000000000000000 10.0) ((r/Ok x) x) (_ (db/tsdb-new))))
+         (d2 (match (db/tsdb-append d1 ps 1700000000000000050 20.0) ((r/Ok x) x) (_ d1)))
+         (dup (sm-of (list 100 100) (list 10.0 20.0)))
+         (sm (only (db/tsdb-rate d2 nil 1700000000000000050 1700000000000000050 1000 10000))))
+    (and (not (null sm)) (fx= (q/samples-len sm) 1) (same (f64-vec-ref (g/samples-vals sm) 0) (expected-rate))
+         (bind ((ok bool) (v f64)) (q/rate-at dup 100 1000) (not ok))
+         (bind ((ok bool) (v f64)) (q/increase-at dup 100 1000) (not ok))
+         (bind ((ok bool) (v f64)) (q/irate-at dup 100 1000) (not ok)))))
+
+;; The Prometheus extrapolatedRate of h2-precision from exact integer differences: result 10, sampled 0.05 s,
+;; start gap 9.95 s cut to the 0.05 s zero point, end gap 0, window 10 s.
+(def- expected-rate () -> f64
+  (let* ((sampled (f64/ 50.0 1000.0)) (dstart (f64* sampled (f64/ 10.0 10.0))) (thr (f64* sampled 1.1))
+         (ext (f64+ (f64+ sampled (if (f64< dstart thr) dstart (f64/ sampled 2.0))) 0.0)))
+    (f64/ (f64* 10.0 (f64/ ext sampled)) (f64/ 10000.0 1000.0))))
+
+;; ---------------------------------------------------------------------------
+;; H3: quantiles
+;; ---------------------------------------------------------------------------
+
+;; Exact-rank quantiles return the ranked value (infinities included), interpolation is unchanged, and q
+;; outside [0, 1] follows PromQL (NaN, -Inf, +Inf) without raising.
+(def- h3-quantile () -> bool
+  (let ((v3 (f64-vec-from-list (list 1.0 2.0 (inf)))) (v1 (f64-vec-from-list (list (inf)))) (v2 (f64-vec-from-list (list 1.0 3.0))))
+    (and (same (q/quantile-of v3 0 3 0.5) 2.0) (same (q/quantile-of v1 0 1 0.5) (inf)) (same (q/quantile-of v1 0 1 0.99) (inf))
+         (same (q/quantile-of (f64-vec-from-list (list (f64- 0.0 (inf)))) 0 1 0.95) (f64- 0.0 (inf)))
+         (same (q/quantile-of v2 0 2 0.5) 2.0) (same (q/quantile-of v2 0 2 (nan)) (nan))
+         (same (q/quantile-of v2 0 2 -0.5) (f64- 0.0 (inf))) (same (q/quantile-of v2 0 2 2.0) (inf))
+         (same (q/quantile-of (f64-vec-from-list (list -0.0 5.0 9.0)) 0 3 0.0) -0.0)
+         (let* ((d (store (db/default-options) "q" (list 1 2 3 100000 160000) (list 1.0 2.0 (inf) (inf) 4.0)))
+                (sm (if (null d) nil (only (db/tsdb-downsample d nil 0 200000 60000 'p50)))))
+           (and (not (null sm)) (fx= (q/samples-len sm) 3) (same (f64-vec-ref (g/samples-vals sm) 0) 2.0)
+                (same (f64-vec-ref (g/samples-vals sm) 1) (inf)) (same (f64-vec-ref (g/samples-vals sm) 2) 4.0))))))
+
+;; ---------------------------------------------------------------------------
+;; M1: standard deviation range
+;; ---------------------------------------------------------------------------
+
+;; The rolling standard deviation of 1e200-scale values is finite and exact, a 17-sigma jump is flagged, the
+;; deviation of 1e-200-scale values does not underflow to 0, means near the f64 maximum do not overflow, and
+;; opposite-sign extreme finite deviations (|v - mean| > DBL_MAX) half-scale cleanly in both stddev and z-score.
+(def- m1-variance () -> bool
+  (let ((big (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e200 2.0e200 1.0e201))))
+        (tiny (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e-200 3.0e-200))))
+        (huge (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e308 1.0e308 1.0e308))))
+        (opp1 (db/make-seriesdata nil (sm-of (list 1 2 3 4) (list -1.5e308 1.5e308 1.5e308 -1.5e308))))
+        (opp2 (db/make-seriesdata nil (sm-of (list 1 2 3) (list -1.5e308 -1.5e308 1.5e308)))))
+    (and (match (db/tsdb-roll-stddev big 2)
+           ((r/Ok e) (let ((vs (g/samples-vals (db/seriesdata-samples e)))) (and (near (f64-vec-ref vs 0) 5.0e199) (near (f64-vec-ref vs 1) 4.0e200))))
+           (_ nil))
+         (match (db/tsdb-zscore-anomalies big 2 3.0) ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 3))) (_ nil))
+         (match (db/tsdb-roll-stddev tiny 2) ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.0e-200)) (_ nil))
+         (match (db/tsdb-roll-stddev huge 2) ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 0.0)) (_ nil))
+         (match (db/tsdb-roll-stddev (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e308 -1.0e308))) 2)
+           ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.0e308))
+           (_ nil))
+         (match (db/tsdb-roll-stddev opp1 3)
+           ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.4142135623730951e308))
+           (_ nil))
+         (match (db/tsdb-roll-stddev opp2 3)
+           ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.4142135623730951e308))
+           (_ nil))
+         (match (db/tsdb-zscore-anomalies opp1 3 3.0) ((r/Ok an) (null an)) (_ nil))
+         (match (db/tsdb-zscore-anomalies opp1 3 1.0)
+           ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 4) (near (q/anomaly-z (car an)) -1.4142135623730951)))
+           (_ nil)))))
+
+;; ---------------------------------------------------------------------------
+;; M2: the chunk limit on every write path
+;; ---------------------------------------------------------------------------
+
+;; Options with chunk-samples cs and a two-chunk limit.
+(def- two-chunks ((cs i64)) -> db/TsdbOptions
+  (db/make-tsdboptions cs 1000 (g/make-tsdblimits 100 100 2 10 64 4096 1048576) 0))
+
+;; Appends samples t0, t0 + 1, ... t0 + k - 1 to series name; the last result.
+(def- appends ((d db/Tsdb) (name str) (tv i64) (k i64)) -> (r/Result db/Tsdb str)
+  (if (fx= k 0) (r/Ok d)
+    (match (db/tsdb-append d (list (cons "__name__" name)) tv 1.0) ((r/Ok d2) (appends d2 name (fx+ tv 1) (fx- k 1))) ((r/Err e) (r/Err e)))))
+
+;; True when x is an Err about the chunk limit.
+(def- chunk-err ((x (r/Result db/Tsdb str))) -> bool
+  (match x ((r/Err e) (fx>= (string-find e "chunk limit" 0) 0)) (_ nil)))
+
+;; Appends one sample at each timestamp of ts to series name; the last result.
+(def- appends-at ((d db/Tsdb) (name str) (ts (list int))) -> (r/Result db/Tsdb str)
+  (if (null ts) (r/Ok d)
+    (match (db/tsdb-append d (list (cons "__name__" name)) (car ts) 1.0) ((r/Ok d2) (appends-at d2 name (cdr ts))) ((r/Err e) (r/Err e)))))
+
+;; Bulk ingest, single appends (full-head cuts and partition cuts) and flush all refuse a third chunk, and
+;; every store that is accepted round-trips through a snapshot under the same options.
+(def- m2-max-chunks () -> bool
+  (let ((o (two-chunks 1)) (o10 (two-chunks 10)))
+    (and (chunk-err (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" "c")) (i64-vec-from-list (list 1 2 3 4 5))
+                                           (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0))))
+         (chunk-err (appends (db/tsdb-new-with o) "c" 1 3))
+         (match (appends (db/tsdb-new-with o) "c" 1 2) ((r/Ok d) (round-trips d o)) (_ nil))
+         (chunk-err (appends (db/tsdb-new-with o10) "c" 0 30))
+         (match (appends (db/tsdb-new-with o10) "c" 0 20) ((r/Ok d) (round-trips d o10)) (_ nil))
+         (match (appends (db/tsdb-new-with o10) "c" 0 29) ((r/Ok d) (and (chunk-err (db/tsdb-flush d)) (not (round-trips d o10)))) (_ nil))
+         (chunk-err (appends-at (db/tsdb-new-with o10) "c" (list 0 1000 2000 3000)))
+         (match (appends-at (db/tsdb-new-with o10) "c" (list 0 1000)) ((r/Ok d) (round-trips d o10)) (_ nil))
+         (match (appends (db/tsdb-new-with o10) "a" 1 3)
+           ((r/Ok d1) (match (appends d1 "b" 1 2)
+                        ((r/Ok d2) (match (appends d2 "c" 1 1) ((r/Ok d3) (and (chunk-err (db/tsdb-flush d3)) (not (round-trips d3 o10)))) (_ nil)))
+                        (_ nil)))
+           (_ nil)))))
+
+;; True when d encodes and decodes back under options o with the same sample count.
+(def- round-trips ((d db/Tsdb) (o db/TsdbOptions)) -> bool
+  (match (db/tsdb-encode d)
+    ((r/Ok s) (match (db/tsdb-decode s o) ((r/Ok d2) (fx= (db/tsdb-sample-count d2) (db/tsdb-sample-count d))) (_ nil)))
+    (_ nil)))
+
+;; ---------------------------------------------------------------------------
+;; M3: engine options out of range
+;; ---------------------------------------------------------------------------
+
+;; A zero or negative chunk span, zero or negative chunk sizes, a chunk size of 2^60 - 1 and a negative par-min
+;; are brought into range: appends and ingests succeed and every sample reads back.
+(def- m3-options () -> bool
+  (let ((lim (g/default-limits)))
+    (and (fx= (opt-count (db/make-tsdboptions 10 0 lim 0)) 6) (fx= (opt-count (db/make-tsdboptions 10 -7 lim -3)) 6)
+         (fx= (opt-count (db/make-tsdboptions 0 100 lim 0)) 6) (fx= (opt-count (db/make-tsdboptions -4 100 lim 0)) 6)
+         (fx= (opt-count (db/make-tsdboptions 1152921504606846975 100 lim 0)) 6)
+         (= (db/tsdboptions-chunk-span (db/tsdb-options (db/tsdb-new-with (db/make-tsdboptions 10 0 lim 0)))) 1))))
+
+;; Samples readable after two appends and a 4-sample ingest crossing a partition under options o (-1 on any Err).
+(def- opt-count ((o db/TsdbOptions)) -> i64
+  (let ((ps (list (cons "__name__" "z"))))
+    (match (appends (db/tsdb-new-with o) "z" 1 2)
+      ((r/Ok d) (match (db/tsdb-ingest-series d ps (i64-vec-from-list (list 50 99 100 150)) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+                  ((r/Ok d2) (match (db/tsdb-range d2 nil 0 1000) ((r/Ok ds) (q/samples-len (db/seriesdata-samples (car ds)))) (_ -1)))
+                  (_ -1)))
+      (_ -1))))
+
+;; ---------------------------------------------------------------------------
+;; L1: constant-time appends
+;; ---------------------------------------------------------------------------
+
+;; 200,000 appends into one open head (each one checks the partition of the oldest head sample); the driver
+;; bounds this check to 10 seconds, which walking the head on every append (quadratic time) far exceeded.
+(def- l1-head-appends () -> bool
+  (let ((o (db/make-tsdboptions 1000000 1000000000000 (g/default-limits) 0)))
+    (match (appends (db/tsdb-new-with o) "h" 1 200000) ((r/Ok x) (fx= (db/tsdb-sample-count x) 200000)) (_ nil))))
+
+;; Builds n reverse-ordered label pairs for O(1)-stack O(N log N) labels-canonical stress testing.
+(def- mk-rev-labels ((i i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= i 0) acc (mk-rev-labels (fx- i 1) (cons (cons (cat "k" (str i)) "v") acc))))
+
+;; True when sorted label names are strictly ascending.
+(def- labels-sorted? ((xs (list ix/Label))) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) t)
+    ((fx< (ix/str-cmp (ix/label-name (car xs)) (ix/label-name (cadr xs))) 0) (labels-sorted? (cdr xs)))
+    (t nil)))
+
+;; W4: labels-canonical sorts 5,000 reverse-ordered labels in O(N log N) time and O(1) Wasm32 stack.
+(def- w4-labels-o1-stack () -> bool
+  (match (ix/labels-canonical (mk-rev-labels 5000 nil) 10000 64)
+    ((r/Ok xs) (and (fx= (length xs) 5000) (labels-sorted? xs)))
+    ((r/Err _) nil)))
+
+;; Reinterprets a raw struct vector as a typed TSDB record for forged-struct rejection regressions.
+(def- (forge-tsdb a b) ((raw a)) -> b (let ((i 1)) (at (vec 0 raw) i)))
+
+;; Fills ascending millisecond timestamps 0, 1000, ... into an i64-vec.
+(def- mk-ts-vec ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (mk-ts-vec (i64-vec-set v i (fx* i 1000)) (fx+ i 1) n)))
+
+;; Fills alternating values a, b of length n for large-k rolling variance accuracy checks.
+(def- mk-alt-vec ((v !f64-vec) (i i64) (n i64) (a f64) (b f64)) -> f64-vec
+  (if (fx>= i n) v (mk-alt-vec (f64-vec-set v i (if (fx= (fxand i 1) 0) a b)) (fx+ i 1) n a b)))
+
+;; W5: O(N) large-window roll-stddev/zscore-anomalies (including extremes and NaN), forged Samples/TsdbLimits, and varint guards.
+(def- w5-roll-on-and-forged () -> bool
+  (let* ((n 20000) (ts (mk-ts-vec (i64-vec-make n 0) 0 n))
+         (vs0 (mk-alt-vec (f64-vec-make n 0.0) 0 n 1.0 3.0))
+         (vs (f64-vec-set vs0 15000 100.0))
+         (sm (g/make-samples ts vs))
+         (rs (q/roll-stddev sm 10000))
+         (za (q/zscore-anomalies sm 10000 10.0))
+         (ts80 (mk-ts-vec (i64-vec-make 80 0) 0 80))
+         (big-sm (g/make-samples ts80 (mk-alt-vec (f64-vec-make 80 0.0) 0 80 1.5e308 -1.5e308)))
+         (tiny-sm (g/make-samples ts80 (mk-alt-vec (f64-vec-make 80 0.0) 0 80 1.0e-200 3.0e-200)))
+         (nan-v (f64-vec-set (mk-alt-vec (f64-vec-make 80 0.0) 0 80 1.0 3.0) 40 (f64/ 0.0 0.0)))
+         (nan-sm (g/make-samples ts80 nan-v))
+         (big-sd (f64-vec-ref (g/samples-vals (q/roll-stddev big-sm 40)) 0))
+         (tiny-sd (f64-vec-ref (g/samples-vals (q/roll-stddev tiny-sm 40)) 0))
+         (nan-out (g/samples-vals (q/roll-stddev nan-sm 40)))
+         (bad-sm (g/make-samples (i64-vec-make 1 100) (f64-vec-make 10 1.0)))
+         (bad-lim (forge-tsdb (vec '__struct_tsdb_gorilla/tsdblimits "bad" 1 1 1 1 1 1)))
+         (v0 (f64-vec-ref (g/samples-vals rs) 0)))
+    (and (fx= (i64-vec-len (g/samples-ts rs)) 10001)
+         (near v0 1.0)
+         (fx= (length za) 1)
+         (= (q/anomaly-ts (car za)) 15000000)
+         (near big-sd 1.5e308)
+         (near tiny-sd 1.0e-200)
+         (near (f64-vec-ref nan-out 0) 1.0)
+         (not (f64= (f64-vec-ref nan-out 1) (f64-vec-ref nan-out 1)))
+         (fx= (q/samples-len bad-sm) 0)
+         (fx= (i64-vec-len (g/samples-ts (q/slice-range bad-sm 0 1000))) 0)
+         (fx= (i64-vec-len (g/samples-ts (q/roll-stddev bad-sm 2))) 0)
+         (null (q/zscore-anomalies bad-sm 2 3.0))
+         (fx= (i64-vec-len (g/samples-ts (q/bucket-agg bad-sm 100 0))) 0)
+         (null (q/bucket-bounds bad-sm 100))
+         (fx= (i64-vec-len (g/samples-ts (q/ewma bad-sm 0.5))) 0)
+         (= (q/floor-to 10 0) 0)
+         (fx= (i64-vec-len (q/iv-slice ts -1 5)) 0)
+         (fx= (f64-vec-len (q/fv-slice vs 10 5)) 0)
+         (let ((qbad (q/quantile-of vs -1 5 0.5))) (not (f64= qbad qbad)))
+         (bind ((_u int) (p i64)) (g/varint-read "abc" -1) (fx= p -1))
+         (fx= (len (strbuf-to-str (g/varint-push (strbuf-new 8) -5))) 0)
+         (r/err-p (g/gorilla-decode "TSG1" bad-lim))
+         (r/err-p (g/gorilla-encode ts vs bad-lim))
+         (r/err-p (g/int-encode ts bad-lim))
+         (r/err-p (g/int-decode "TSI1\0\0" bad-lim)))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs check f named name under xa-try: t when it returns t within its time bound (10 s for l1-head-appends);
+;; a raise, nil or overrun prints a FAIL line.
+(def- run-check ((name str) (f (fn () bool))) -> bool (!io !try)
+  (let* ((t0 (sys-time-ns)) (res (xa-try (lambda () (funcall f)))) (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (bound (if (or (equal name "l1-head-appends") (equal name "w5-roll-on-and-forged")) 10000 600000)))
+    (cond
+      ((equal (at res 0) 'err) (progn (print (cat "FAIL " name ": raised " (format-sexp (at res 1)))) nil))
+      ((not (at res 1)) (progn (print (cat "FAIL " name " (" (str ms) " ms)")) nil))
+      ((fx> ms bound) (progn (print (cat "FAIL " name ": " (str ms) " ms exceeds " (str bound) " ms")) nil))
+      (t (progn (print (cat "PASS " name " (" (str ms) " ms)")) t)))))
+
+;; W6: Gorilla dd==0 wide-payload (>54b reuse, >43b new-window), BigInt timestamps, eval-steps reset/clamp/step>=2^29,
+;; bucket-avg-max 0..33 samples + NaN/-0.0, and multi-chunk concat-parts parity.
+(def- w6-gorilla-query-parity () -> bool
+  (let* ((lim (g/default-limits))
+         ;; Values exercising x==0, small window, >54-bit reuse window, >43-bit new window, NaN, -0.0, and exact bits.
+         (ts-g (i64-vec-from-list (list 1000 2000 3000 4000 5000 6000 7000 8000 9000)))
+         (vs-g (f64-vec-from-list (list 1.0 1.0 (g/bits->f64 4607182418800017409) (g/bits->f64 13830554455654793217)
+                                        (g/bits->f64 4607182418800017411) -0.0 (nan) 42.5 42.5)))
+         (ok-g (match (g/gorilla-encode ts-g vs-g lim)
+                 ((r/Ok ch)
+                  (match (g/gorilla-decode ch lim)
+                    ((r/Ok sm)
+                     (and (fx= (i64-vec-len (g/samples-ts sm)) 9)
+                          (same (f64-vec-ref (g/samples-vals sm) 0) 1.0)
+                          (same (f64-vec-ref (g/samples-vals sm) 2) (g/bits->f64 4607182418800017409))
+                          (same (f64-vec-ref (g/samples-vals sm) 3) (g/bits->f64 13830554455654793217))
+                          (same (f64-vec-ref (g/samples-vals sm) 5) -0.0)
+                          (not (f64= (f64-vec-ref (g/samples-vals sm) 6) (f64-vec-ref (g/samples-vals sm) 6)))
+                          (same (f64-vec-ref (g/samples-vals sm) 8) 42.5)))
+                    (_ nil)))
+                 (_ nil)))
+         ;; BigInt timestamps exercising dec-vec-big and dec-raw-big (zero PWF fallback paths).
+         (tbig0 4611686018427387904)
+         (ts-b (i64-vec-from-list (list tbig0 (+ tbig0 1000) (+ tbig0 2000) (+ tbig0 3000))))
+         (vs-b (f64-vec-from-list (list 10.0 20.5 30.25 40.75)))
+         (ok-big (match (g/gorilla-encode ts-b vs-b lim)
+                   ((r/Ok ch)
+                    (and (match (g/gorilla-decode ch lim)
+                           ((r/Ok sm) (and (= (i64-vec-ref (g/samples-ts sm) 3) (+ tbig0 3000))
+                                           (same (f64-vec-ref (g/samples-vals sm) 3) 40.75)))
+                           (_ nil))
+                         (match (g/gorilla-decode-bits ch lim)
+                           ((r/Ok bs) (and (= (i64-vec-ref (g/bitsamples-ts bs) 2) (+ tbig0 2000))
+                                           (fx= (len (g/bitsamples-bits bs)) 32)))
+                           (_ nil))))
+                   (_ nil)))
+         ;; eval-steps with va < result clamping, counter reset, and step >= 2^29 fallback.
+         (ts-r (i64-vec-from-list (list 10000 20000 30000 40000 50000 60000 70000 80000)))
+         (vs-r (f64-vec-from-list (list 1.0 100.0 200.0 5.0 50.0 100.0 150.0 200.0)))
+         (sm-r (g/make-samples ts-r vs-r))
+         (ok-rate (match (q/eval-steps sm-r 40000 80000 20000 40000 0)
+                    ((r/Ok rs)
+                     (and (fx= (q/samples-len rs) 3)
+                          (bind ((o0 bool) (v0 f64)) (q/rate-at sm-r 40000 40000)
+                            (bind ((o1 bool) (v1 f64)) (q/rate-at sm-r 60000 40000)
+                              (bind ((o2 bool) (v2 f64)) (q/rate-at sm-r 80000 40000)
+                                (and o0 o1 o2
+                                     (same (f64-vec-ref (g/samples-vals rs) 0) v0)
+                                     (same (f64-vec-ref (g/samples-vals rs) 1) v1)
+                                     (same (f64-vec-ref (g/samples-vals rs) 2) v2)))))))
+                    (_ nil)))
+         (ok-wstep (match (q/eval-steps sm-r 10000 600000000 550000000 40000 0)
+                     ((r/Ok _) t) (_ nil)))
+         ;; bucket-avg-max with NaN-only bucket, -0.0 bucket, and parity against bucket-bounds/bucket-values.
+         (ts-k (i64-vec-from-list (list 1000 2000 61000 62000 121000)))
+         (vs-k (f64-vec-from-list (list (nan) (nan) -0.0 -0.0 9.5)))
+         (sm-k (g/make-samples ts-k vs-k))
+         (ok-bkt (bind ((nb i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec)) (q/bucket-avg-max sm-k 60000)
+                   (and (fx= nb 3) (fx= (i64-vec-ref bs 0) 0) (fx= (i64-vec-ref bc 0) 2)
+                        (not (f64= (f64-vec-ref bm 0) (f64-vec-ref bm 0)))
+                        (same (f64-vec-ref ba 1) 0.0) (same (f64-vec-ref bm 1) -0.0)
+                        (same (f64-vec-ref ba 2) 9.5) (same (f64-vec-ref bm 2) 9.5))))
+         ;; Multi-chunk concat-parts roundtrip (chunk-samples=4 so 10 samples span 3 chunks).
+         (o2 (db/make-tsdboptions 4 3600000 lim 0))
+         (db0 (db/tsdb-new-with o2))
+         (ts-m (i64-vec-from-list (list 100 200 300 400 500 600 700 800 900 1000)))
+         (vs-m (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
+         (ok-mc (match (db/tsdb-ingest-series db0 (list (cons "__name__" "m")) ts-m vs-m)
+                  ((r/Ok d1)
+                   (match (ix/parse-selector "m")
+                     ((r/Ok ms)
+                      (match (db/tsdb-range d1 ms 200 900)
+                        ((r/Ok sd)
+                         (and (fx= (length sd) 1)
+                              (let ((sm (db/seriesdata-samples (car sd))))
+                                (and (fx= (q/samples-len sm) 8)
+                                     (= (i64-vec-ref (g/samples-ts sm) 0) 200)
+                                     (= (i64-vec-ref (g/samples-ts sm) 7) 900)
+                                     (same (f64-vec-ref (g/samples-vals sm) 7) 9.0)))))
+                        (_ nil)))
+                     (_ nil)))
+                  (_ nil))))
+    (and ok-g ok-big ok-rate ok-wstep ok-bkt ok-mc)))
+
+;; Checks exact bit-for-bit parity of one eval-steps output against rate-at/increase-at/irate-at at every step.
+(def- steps-parity-loop ((sm g/Samples) (ts i64-vec) (vs f64-vec) (te i64) (end i64) (step i64)
+                         (win i64) (kind i64) (k i64) (m i64)) -> bool
+  (if (fx> te end) (fx= k m)
+    (bind ((ok bool) (ref f64))
+        (cond ((fx= kind 0) (q/rate-at sm te win))
+              ((fx= kind 1) (q/increase-at sm te win))
+              (t (q/irate-at sm te win)))
+      (if ok
+        (and (fx< k m) (= (i64-vec-ref ts k) te) (same (f64-vec-ref vs k) ref)
+             (steps-parity-loop sm ts vs (fx+ te step) end step win kind (fx+ k 1) m))
+        (steps-parity-loop sm ts vs (fx+ te step) end step win kind k m)))))
+
+;; Checks eval-steps against single-point oracle across all steps for one series.
+(def- check-steps-parity ((sm g/Samples) (start i64) (end i64) (step i64) (win i64) (kind i64)) -> bool
+  (match (q/eval-steps sm start end step win kind)
+    ((r/Ok rs)
+     (steps-parity-loop sm (g/samples-ts rs) (g/samples-vals rs) start end step win kind 0 (q/samples-len rs)))
+    ((r/Err _) nil)))
+
+;; Builds a randomized test series of len n with optional gaps, resets, and small/large starting values.
+(def- mk-rand-series ((i i64) (n i64) (tcur i64) (vcur f64) (seed i64) (ts !i64-vec) (vs !f64-vec)) -> g/Samples
+  (if (fx>= i n) (g/make-samples ts vs)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (dt (fx* (fx+ 1 (fxand (fxshr s1 8) 7)) 1000))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (dv (f64/ (f64 (fxand (fxshr s2 6) 255)) 4.0))
+           (nv (if (fx= (fxand s2 15) 0) (f64/ (f64 (fxand (fxshr s2 14) 63)) 4.0) (f64+ vcur dv))))
+      (mk-rand-series (fx+ i 1) n (fx+ tcur dt) nv s2 (i64-vec-set ts i tcur) (f64-vec-set vs i vcur)))))
+
+;; Differential check over 550 randomized series covering dd0 > dts, va >= result, resets, rate and increase.
+(def- diff-clamp-loop ((idx i64) (limit i64) (seed i64)) -> bool
+  (if (fx>= idx limit) t
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (n (fx+ 2 (fxand (fxshr s1 4) 15)))
+           (v0 (f64/ (f64 (fx- (fxand (fxshr s1 8) 127) 8)) 2.0))
+           (sm (mk-rand-series 0 n (fx* (fxand (fxshr s1 15) 31) 1000) v0 s1 (i64-vec-make n 0) (f64-vec-make n 0.0)))
+           (win (fx* (fx+ 3 (fxand (fxshr s1 3) 63)) 2000))
+           (step (fx* (fx+ 1 (fxand (fxshr s1 9) 15)) 1000))
+           (start (fx* (fxand (fxshr s1 13) 15) 2000))
+           (end (fx+ start (fx* step (fx+ 1 (fxand (fxshr s1 17) 7)))))
+           (kind (fxand idx 1)))
+      (and (check-steps-parity sm start end step win kind)
+           (diff-clamp-loop (fx+ idx 1) limit s1)))))
+
+;; Builds a descending series of length n for irate reset-skip regression.
+(def- mk-desc-series ((i i64) (n i64) (ts !i64-vec) (vs !f64-vec)) -> g/Samples
+  (if (fx>= i n) (g/make-samples ts vs)
+    (mk-desc-series (fx+ i 1) n (i64-vec-set ts i (fx* i 1000)) (f64-vec-set vs i (f64 (fx- n i))))))
+
+;; Extracts the single f64 result from a 1-step eval-steps call (NaN on error or length != 1).
+(def- eval1 ((sm g/Samples) (te int) (step int) (win int) (kind i64)) -> f64
+  (match (q/eval-steps sm te te step win kind)
+    ((r/Ok rs) (if (fx= (q/samples-len rs) 1) (f64-vec-ref (g/samples-vals rs) 0) (nan)))
+    ((r/Err _) (nan))))
+
+;; W7: dd0 > dts clamping parity (rate/increase/step>=2^29/end-to-end tsdb-increase + 550-series differential),
+;; irate reset-skip parity on descending series, and raw-hi-lo-f64 32-bit low-word masking.
+(def- w7-clamp-irate-bits () -> bool
+  (let* ((sm1 (g/make-samples (i64-vec-from-list (list 90000 95000)) (f64-vec-from-list (list 10.0 20.0))))
+         (sm2 (g/make-samples (i64-vec-from-list (list 90000 95000)) (f64-vec-from-list (list 10.5 20.5))))
+         (sm3 (g/make-samples (i64-vec-from-list (list 10000 11000)) (f64-vec-from-list (list 10.0 20.0))))
+         (sm4 (g/make-samples (i64-vec-from-list (list 0 1000)) (f64-vec-from-list (list 10.5 20.5))))
+         (ok1 (and (same (eval1 sm1 100000 10000 60000 0) 0.5)
+                   (same (eval1 sm1 100000 10000 60000 1) 30.0)
+                   (same (eval1 sm1 100000 600000000 60000 0) 0.5)
+                   (near (eval1 sm2 100000 10000 60000 0) 0.5083333333333333)
+                   (check-steps-parity sm2 100000 100000 10000 60000 0)
+                   (same (eval1 sm3 11000 1 10000 1) 20.0)
+                   (same (eval1 sm3 11000 536870912 10000 1) 20.0)
+                   (same (eval1 sm4 10000 15000 300000 1) 25.5)))
+         (ok-e2e (match (db/tsdb-ingest-series (db/tsdb-new) (list (cons "__name__" "c"))
+                          (i64-vec-from-list (list 0 1000)) (f64-vec-from-list (list 10.5 20.5)))
+                   ((r/Ok d1)
+                    (match (ix/parse-selector "c")
+                      ((r/Ok ms)
+                       (match (db/tsdb-increase d1 ms 10000 10000 15000 300000)
+                         ((r/Ok sds)
+                          (and (fx= (length sds) 1)
+                               (let ((rs (db/seriesdata-samples (car sds))))
+                                 (and (fx= (q/samples-len rs) 1)
+                                      (same (f64-vec-ref (g/samples-vals rs) 0) 25.5)))))
+                         (_ nil)))
+                      (_ nil)))
+                   (_ nil)))
+         (ok-diff (diff-clamp-loop 0 550 20261220))
+         (sm-desc (mk-desc-series 0 20000 (i64-vec-make 20000 0) (f64-vec-make 20000 0.0)))
+         (ok-irate (and (check-steps-parity sm-desc 1000 20000 1000 2000 2)
+                        (check-steps-parity sm-desc 19999005 19999005 1 2000 2)))
+         (sm-40k (mk-desc-series 0 40000 (i64-vec-make 40000 0) (f64-vec-make 40000 0.0)))
+         (ok-40k (and (check-steps-parity sm-40k 39980000 40001000 3000 10000 0)
+                      (check-steps-parity sm-40k 39980000 40001000 3000 10000 1)
+                      (check-steps-parity sm-40k 39980000 40001000 3000 10000 2)
+                      (check-steps-parity sm-40k 1000 39999000 10000000000 2000 0)
+                      (check-steps-parity sm-40k 1000 39999000 10000000000 2000 1)
+                      (check-steps-parity sm-40k 1000 39999000 15000000 2000 1)
+                      (check-steps-parity sm-40k 1000 9500 3000 2000 0)
+                      (check-steps-parity sm-40k 1000 9500 3000 2000 1)))
+         (tb0 1700000000000000000)
+         (sm-big (sm-of (list tb0 (+ tb0 1000) (+ tb0 2000) (+ tb0 10000)) (list 40.0 30.0 20.0 10.0)))
+         (ok-big-na
+          (and (match (q/eval-steps sm-big (+ tb0 1000) (+ tb0 10000) 1000000000000000000 2000 1)
+                 ((r/Ok rs)
+                  (bind ((ok bool) (ref f64)) (q/increase-at sm-big (+ tb0 1000) 2000)
+                    (and ok (fx= (q/samples-len rs) 1)
+                         (= (i64-vec-ref (g/samples-ts rs) 0) (+ tb0 1000))
+                         (same (f64-vec-ref (g/samples-vals rs) 0) ref))))
+                 (_ nil))
+               (match (q/eval-steps sm-big (+ tb0 1000) (+ tb0 10000) 4000 2000 1)
+                 ((r/Ok rs)
+                  (bind ((ok bool) (ref f64)) (q/increase-at sm-big (+ tb0 1000) 2000)
+                    (and ok (fx= (q/samples-len rs) 1)
+                         (same (f64-vec-ref (g/samples-vals rs) 0) ref))))
+                 (_ nil))
+               (bind ((nb i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec)) (q/bucket-avg-max sm-big 5000)
+                 (let ((ref-b (q/bucket-bounds sm-big 5000)))
+                   (and (fx= nb (length ref-b)) (fx= nb 2)
+                        (same (f64-vec-ref ba 0) (f64-vec-ref (q/bucket-values sm-big ref-b 0) 0))
+                        (same (f64-vec-ref bm 0) (f64-vec-ref (q/bucket-values sm-big ref-b 2) 0))
+                        (same (f64-vec-ref ba 1) (f64-vec-ref (q/bucket-values sm-big ref-b 0) 1))
+                        (same (f64-vec-ref bm 1) (f64-vec-ref (q/bucket-values sm-big ref-b 2) 1)))))))
+         (ok-bits (and (same (tb/raw-hi-lo-f64 1072693248 0) 1.0)
+                       (same (tb/raw-hi-lo-f64 1072693248 4294967296) 1.0)
+                       (same (tb/raw-hi-lo-f64 1072693248 8589934592) 1.0)
+                       (same (tb/raw-hi-lo-f64 1072693248 -1) (tb/raw-hi-lo-f64 1072693248 4294967295))
+                       (same (tb/raw-hi-lo-f64 1072693248 4294967297) (tb/raw-hi-lo-f64 1072693248 1))
+                       (same (tb/raw-hi-lo-f64 0 -4294967296) 0.0))))
+    (and ok1 ok-e2e ok-diff ok-irate ok-40k ok-big-na ok-bits)))
+
+;; Builds a 24-byte TSG1 chunk header strbuf for comparing legacy gorilla-enc-{raw,vec}-fx against gorilla-encode*.
+(def- mk-ref-hdr ((n i64) (t0 int) (v0u int)) -> !strbuf
+  (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ 32 (fx* n 4))) "TSG1") n) t0) v0u))
+
+;; Checks byte-exact parity between gorilla-encode-bits (u8-vec fast path), gorilla-enc-raw-fx (strbuf ref), and decode.
+(def- check-raw-u8-parity ((ts i64-vec) (raw str)) -> bool
+  (let ((n (i64-vec-len ts)) (lim (g/default-limits)))
+    (match (g/gorilla-encode-bits ts raw lim)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let* ((t0 (i64-vec-ref ts 0))
+              (ref-ok (if (and (fx> n 0) (fixnump t0))
+                        (let ((ref (tb/gorilla-enc-raw-fx (mk-ref-hdr n t0 (bytes-u64-at raw 0)) ts raw 1 n 0 0 (fx+ t0 0) 0 -1)))
+                          (equal c ref))
+                        t)))
+         (and ref-ok
+              (match (g/gorilla-decode-bits c lim)
+                ((r/Err _) nil)
+                ((r/Ok bs)
+                 (and (equal (g/bitsamples-bits bs) raw)
+                      (iv-eq-loop ts (g/bitsamples-ts bs) 0 n))))))))))
+
+;; True when i64-vec a[i..n) equals b[i..n).
+(def- iv-eq-loop ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (i64-vec-ref a i) (i64-vec-ref b i)) (iv-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Checks byte-exact parity between gorilla-encode (u8-vec fast path), gorilla-enc-vec-fx (strbuf ref), and decode.
+(def- check-vec-u8-parity ((ts i64-vec) (vs f64-vec)) -> bool
+  (let ((n (i64-vec-len ts)) (lim (g/default-limits)))
+    (match (g/gorilla-encode ts vs lim)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let* ((t0 (i64-vec-ref ts 0))
+              (ref-ok (if (and (fx> n 0) (fixnump t0))
+                        (let ((ref (tb/gorilla-enc-vec-fx (mk-ref-hdr n t0 (g/f64->bits (f64-vec-ref vs 0))) ts vs 1 n 0 0 (fx+ t0 0) 0 -1)))
+                          (equal c ref))
+                        t)))
+         (and ref-ok
+              (match (g/gorilla-decode c lim)
+                ((r/Err _) nil)
+                ((r/Ok sm)
+                 (and (iv-eq-loop ts (g/samples-ts sm) 0 n)
+                      (fv-bits-eq vs (g/samples-vals sm) 0 n))))))))))
+
+;; True when f64-vec a[i..n) and b[i..n) have bit-identical canonicalized f64 bits.
+(def- fv-bits-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (g/f64->bits (f64-vec-ref a i)) (g/f64->bits (f64-vec-ref b i))) (fv-bits-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; Packs a list of 64-bit unsigned value words into little-endian raw bytes.
+(def- u64-list-bytes ((xs (list int)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (u64-list-bytes (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+;; Builds an incompressible n-sample stress series (huge random timestamps + full 64-bit value bits) exceeding 3*n+80 B.
+(def- mk-incomp ((i i64) (n i64) (s i64) (ts !i64-vec) (sb !strbuf)) -> (pair i64-vec str)
+  (if (fx>= i n) (cons ts (strbuf-to-str sb))
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+           (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+           (vw (u64-or (u64-shl (u64 s1) 17) (u64 s2))))
+      (mk-incomp (fx+ i 1) n s2 (i64-vec-set ts i tv) (strbuf-push-u64! sb vw)))))
+
+;; Builds deterministic mixed telemetry covering all dd buckets, m<=28 & m=57 pairs, sig=61..64, and bc=0..63 tails.
+(def- mk-mixed-u8 ((i i64) (n i64) (tv i64) (pd i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (u (fxshr s1 16))
+           (dd (cond
+                 ((fx= (fxand u 31) 0) (fx- (fxand (fxshr u 5) 127) 63))
+                 ((fx= (fxand u 63) 1) (fx- (fxand (fxshr u 6) 511) 255))
+                 ((fx= (fxand u 127) 2) (fx- (fxand (fxshr u 7) 4095) 2047))
+                 ((fx= (fxand u 255) 3) (fx- (fxand (fxshr u 8) 65535) 32767))
+                 (t 0)))
+           (d2 (fx+ pd dd))
+           (t2 (fx+ tv d2))
+           (seg (fxand (fxshr i 4) 3))
+           (v (cond
+                ((fx= seg 0) (f64 (fxand u 7)))
+                ((fx= seg 1) (if (fx= (fxand u 1) 0) 12.34 (f64/ (f64 (fx+ 1000 (fxand u 511))) 100.0)))
+                ((fx= seg 2) (if (fx= (fxand u 3) 0) (f64/ (f64 (fx+ 200 (fxand u 255))) 10.0) 20.1))
+                (t (f64 (if (fx= (fxand u 2) 0) 42 (fx- 0 (fx+ 1 (fxand u 63)))))))))
+      (mk-mixed-u8 (fx+ i 1) n t2 d2 s1 (i64-vec-set ts i t2) (f64-vec-set vs i v)))))
+
+;; Runs length-sweep differential checks over n in {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64, 65, 129, 260}.
+(def- sweep-u8-lens ((ns (list i64)) (seed i64)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns))
+           (pr (mk-mixed-u8 0 n 1700000000000 10000 seed (i64-vec-make n 0) (f64-vec-make n 0.0)))
+           (ts (car pr)) (vs (cdr pr)) (raw (g/f64-vec-bits vs)))
+      (and (check-raw-u8-parity ts raw)
+           (check-vec-u8-parity ts vs)
+           (sweep-u8-lens (cdr ns) (fx+ seed 97))))))
+
+;; W8: branchless 2x-paired !u8-vec encoder regression & mutant-killing suite (guards, m<=28 & m=57 pairs,
+;; sig=61..64 fm=~0ULL cold path, all 6 dd bucket boundaries incl. 100-bit escape & INT64 wrap, 9b+m=57 split,
+;; capacity-overflow fallback, NaN payload preservation, and exact bc=0..63 tail lengths).
+(def- w8-u8-paired-encoder () -> bool
+  (let* ((zts (i64-vec-make 2 1000))
+         (zvs (f64-vec-make 2 1.0))
+         (zraw (u64-list-bytes (list 4607182418800017408 4607182418800017408) (strbuf-new 16)))
+         (ok-guards
+          (and (equal (tb/gorilla-enc-raw-u8 zts zraw 0) "")
+               (equal (tb/gorilla-enc-raw-u8 zts zraw -1) "")
+               (equal (tb/gorilla-enc-raw-u8 zts zraw 3) "")
+               (equal (tb/gorilla-enc-raw-u8 zts (sub zraw 0 8) 2) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs 0) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs -5) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs 3) "")
+               (equal (tb/gorilla-enc-vec-u8 zts (f64-vec-make 1 1.0) 2) "")
+               (fx= (len (tb/gorilla-enc-raw-u8 (i64-vec-make 1 12345) (sub zraw 0 8) 1)) 24)
+               (fx= (len (tb/gorilla-enc-vec-u8 (i64-vec-make 1 12345) (f64-vec-make 1 1.5) 1)) 24)))
+         ;; sig=61, 62, 63, 64 (fm == ~0ULL sentinel -> rfm recomputation in cold on dd==0 AND dd!=0 AND x==0!)
+         (ts-sig (i64-vec-from-list (list 1000 2000 3000 4000 5000 6000 7000 8000 9001 10002 11003 12003 13003)))
+         (raw-sig (u64-list-bytes
+                    (list 0 9223372036854775809 0 18446744073709551615 18446744073709551615
+                          9223372036854775808 1 3 3 9223372036854775809 9223372036854775809
+                          4607182418800017408 13830554455654793217)
+                    (strbuf-new 104)))
+         (ok-sig (check-raw-u8-parity ts-sig raw-sig))
+         ;; All 6 dd boundaries: 0, -63, 64 (9b), -64, 65, -255, 256 (12b), -256, 257, -2047, 2048 (16b),
+         ;; -2048, 2049, -2147483647, 2147483648 (36b), -2147483648, 2147483649 (100b escape), plus 9b + m=57 (>63b split)!
+         (ts-dd (i64-vec-from-list
+                  (list 10000 20000 30000 39937 49938 59875 69877 79624 89627 99374 109378
+                        117335 127340 135297 145303 -2147338344 10000 -2147473648 10001 20001 30001)))
+         (vs-dd (f64-vec-from-list
+                  (list 10.01 10.02 10.02 10.03 10.04 10.04 10.05 10.06 10.07 10.07 10.08
+                        10.09 10.10 10.11 10.12 10.13 10.14 10.15 10.16 10.16 10.17)))
+         (ok-dd (and (check-vec-u8-parity ts-dd vs-dd)
+                     (check-raw-u8-parity ts-dd (g/f64-vec-bits vs-dd))))
+         ;; INT64_MIN / INT64_MAX 64-bit wraparound timestamps
+         (ts-wrap (i64-vec-from-list (list -9223372036854775808 9223372036854775807 -9223372036854775807 0 9223372036854775807)))
+         (vs-wrap (f64-vec-from-list (list 1.25 2.5 2.5 -3.75 0.0)))
+         (ok-wrap (and (check-vec-u8-parity ts-wrap vs-wrap)
+                       (check-raw-u8-parity ts-wrap (g/f64-vec-bits vs-wrap))))
+         ;; Non-canonical NaN payloads preserved bit-for-bit in gorilla-encode-bits
+         (ts-nan (i64-vec-from-list (list 100 200 300 400 500 600)))
+         (raw-nan (u64-list-bytes
+                    (list 9221120237041090561 9221120237041090561 9221120237041090562
+                          18444492273895866371 4607182418800017408 9221120237041090567)
+                    (strbuf-new 48)))
+         (ok-nan (check-raw-u8-parity ts-nan raw-nan))
+         ;; Multi-growth in-place !u8-vec expansion: n=300 (~6.3 KB), n=1200 incompressible (~25 KB),
+         ;; AND 1200-sample two-stage fixture (875 moderate gauge -> 325 incompressible, >10 KB -> 2nd grow past cap=3680!)
+         (inc300 (mk-incomp 0 300 13579 (i64-vec-make 300 0) (strbuf-new 2400)))
+         (inc1200 (mk-incomp 0 1200 24681 (i64-vec-make 1200 0) (strbuf-new 9600)))
+         (stg (mk-two-grow 0 1200 77777 (i64-vec-make 1200 0) (f64-vec-make 1200 0.0)))
+         (stg-raw (g/f64-vec-bits (cdr stg)))
+         (stg-v-enc (tb/gorilla-enc-vec-u8 (car stg) (cdr stg) 1200))
+         (stg-r-enc (tb/gorilla-enc-raw-u8 (car stg) stg-raw 1200))
+         (ok-grow (and (fx> (len (tb/gorilla-enc-raw-u8 (car inc300) (cdr inc300) 300)) 4000)
+                       (check-raw-u8-parity (car inc300) (cdr inc300))
+                       (fx> (len (tb/gorilla-enc-raw-u8 (car inc1200) (cdr inc1200) 1200)) 16000)
+                       (check-raw-u8-parity (car inc1200) (cdr inc1200))
+                       (fx> (len stg-v-enc) 9000)
+                       (equal stg-v-enc stg-r-enc)
+                       (check-vec-u8-parity (car stg) (cdr stg))
+                       (check-raw-u8-parity (car stg) stg-raw)))
+         ;; Repeated values under 64-bit window (m3 > 63 with 0/0, 0/nz, nz/0, nz/nz pairs and single tail)
+         (rep64 (mk-rep64-512 0 512 55555 0.0 (i64-vec-make 512 0) (f64-vec-make 512 0.0)))
+         (ok-rep64 (and (check-vec-u8-parity (car rep64) (cdr rep64))
+                        (check-raw-u8-parity (car rep64) (g/f64-vec-bits (cdr rep64)))))
+         ;; 512-sample >4 B/sample noisy-gauge chunks with verbatim golden SHA-256 hashes from base 7f79736200 / 4e51505c
+         (ok-noisy (check-noisy-golden))
+         ;; Sweep across odd/even lengths and all bc tail alignments
+         (ok-sweep (sweep-u8-lens (list 1 2 3 4 5 6 7 8 9 16 17 32 33 64 65 129 260) 20261221)))
+    (and ok-guards ok-sig ok-dd ok-wrap ok-nan ok-grow ok-rep64 ok-noisy ok-sweep)))
+
+;; Builds a 1,200-sample two-stage series: samples 0..874 are moderate noisy gauge (~4.1 B/s -> ~3,600 B), then
+;; 875..1199 switch to incompressible 100-bit timestamps + full-64-bit floats (>10 KB total, forcing a 2nd grow past cap=3680).
+(def- mk-two-grow ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655)))
+      (if (fx< i 875)
+        (let ((v (f64+ 50.0 (f64/ (f64 (fxand (fxshr s1 16) 1073741823)) 1073741824.0))))
+          (mk-two-grow (fx+ i 1) n s1 (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))
+        (let* ((tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+               (vw (u64-or (u64-shl (u64 (fxand s1 1048575)) 32) (u64 (fxand s2 4294967295))))
+               (fv (tb/raw-bits-f64 (u64-or (u64 4607182418800017408) (u64-and vw 4503599627370495)))))
+          (mk-two-grow (fx+ i 1) n s2 (i64-vec-set ts i tv) (f64-vec-set vs i fv)))))))
+
+;; Builds a 512-sample series with a 64-bit XOR window (sig = 64 via sign+LSB flip) and dense repeated values (x == 0).
+(def- mk-rep64-512 ((i i64) (n i64) (s i64) (prev f64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (v (cond
+                ((fx= i 0) 0.0)
+                ((fx= i 1) (tb/raw-bits-f64 13830554455654793217))
+                ((fx= (fxand i 7) 0) (f64* (if (fx= (fxand (fxshr s1 16) 1) 0) 1.0 -1.0)
+                                           (f64+ 1.0 (f64/ (f64 (fxand (fxshr s1 17) 1023)) 1000001.0))))
+                ((fx= (fxand i 7) 3) (f64* (f64 (fx+ 1 (fxand (fxshr s1 16) 511))) 1.000001))
+                (t prev))))
+      (mk-rep64-512 (fx+ i 1) n s1 v (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))))
+
+;; Fills a 512-sample noisy gauge chunk of kind (1: 50+r/2^30, 2: (5000+r&255)/100, 3: (r&1023)*1.000001).
+(def- mk-noisy-512 ((kind i64) (i i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i 512) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (u (fxshr s1 16))
+           (v (cond
+                ((fx= kind 1) (f64+ 50.0 (f64/ (f64 (fxand u 1073741823)) 1073741824.0)))
+                ((fx= kind 2) (f64/ (f64 (fx+ 5000 (fxand u 255))) 100.0))
+                (t (f64* (f64 (fxand u 1023)) 1.000001)))))
+      (mk-noisy-512 kind (fx+ i 1) s1 (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))))
+
+;; Checks one 512-sample >4 B/sample noisy chunk against golden SHA-256 (captured from 7f79736200) and fx parity.
+(def- check-one-noisy ((kind i64) (seed i64) (want-len i64) (want-sha str)) -> bool
+  (let* ((pr (mk-noisy-512 kind 0 seed (i64-vec-make 512 0) (f64-vec-make 512 0.0)))
+         (ts (car pr)) (vs (cdr pr)))
+    (match (g/gorilla-encode ts vs (g/default-limits))
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (and (fx= (len c) want-len)
+            (equal (sha/sha256-hex c) want-sha)
+            (check-vec-u8-parity ts vs)
+            (check-raw-u8-parity ts (g/f64-vec-bits vs)))))))
+
+;; Verifies all 3 >4 B/sample noisy-gauge 512-sample chunks (4.18, 6.61, 8.29 B/s) against base golden SHA-256s.
+(def- check-noisy-golden () -> bool
+  (and (check-one-noisy 1 12345 2140 "cb11150e094c1f6875b0a7fc79637ce18ee9eefe9c5e64ebe126eaabd16af72c")
+       (check-one-noisy 2 23456 3386 "121d1cf234aeadf6a48a4a3f4bff53fea7cbd03dbcb422c1cef7b271f897923e")
+       (check-one-noisy 3 34567 4244 "58e9f9e14fea72d08d6c366c5068c46a3abac03d740c0e0d07d3dc99604412b3")))
+
+;; Fills ts[i] = i for i in [0..n) for wide-index reset testing.
+(def- fill-seq-ts ((i i64) (n i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts (fill-seq-ts (fx+ i 1) n (i64-vec-set ts i i))))
+
+;; W9: rs-at index mask regression on 1,048,578 samples (resets at indices 1 and 1,048,577 > 2^20 - 1).
+;; Reset at index 1 forces steps-vec into adv-reset at rk=1 where rs[1]=1,048,577 would truncate under a 2^20-1 mask;
+;; verifies eval-steps == increase-at == 2.0 and kills any 1048575 truncation bug.
+(def- w9-rs-at-wide-index () -> bool
+  (let* ((n 1048578)
+         (ts (fill-seq-ts 0 n (i64-vec-make n 0)))
+         (vs0 (f64-vec-make n 0.0))
+         (vs1 (f64-vec-set vs0 0 1.0))
+         (vs2 (f64-vec-set vs1 1048576 2.0))
+         (sm (g/make-samples ts vs2)))
+    (bind ((ok-ref bool) (ref f64)) (q/increase-at sm 1048577 1048575)
+      (and ok-ref (same ref 2.0)
+           (match (q/eval-steps sm 1 1048577 1048576 1048575 1)
+             ((r/Err _) nil)
+             ((r/Ok rs)
+              (and (fx= (q/samples-len rs) 2)
+                   (= (i64-vec-ref (g/samples-ts rs) 1) 1048577)
+                   (same (f64-vec-ref (g/samples-vals rs) 1) ref))))))))
+
+;; Fills an incompressible series of n samples (~19.1 B/sample) to exercise > 64 MiB chunk encoding.
+(def- mk-gt64m ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+           (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+           (vw (u64-or (u64-shl (u64 (fxand s1 1048575)) 32) (u64 (fxand s2 4294967295))))
+           (fv (tb/raw-bits-f64 (u64-or (u64 4607182418800017408) (u64-and vw 4503599627370495)))))
+      (mk-gt64m (fx+ i 1) n s2 (i64-vec-set ts i tv) (f64-vec-set vs i fv)))))
+
+;; W10: > 64 MiB Gorilla chunk encoding regression (3,600,000 incompressible samples -> 68,850,008 B > 67,108,864 B).
+;; Exercises u8w-finish -> u8w-finish-large sliced freeze and pins golden SHA-256 captured from base 3fef2929.
+(def- w10-gt64m-encode () -> bool
+  (let* ((pr (mk-gt64m 0 3600000 12345 (i64-vec-make 3600000 0) (f64-vec-make 3600000 0.0)))
+         (ts (car pr)) (vs (cdr pr)))
+    (match (g/gorilla-encode ts vs (g/default-limits))
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (and (fx= (len c) 68850008)
+            (equal (sha/sha256-hex c) "84e45f956654cbf820282edeb573b93e31b8447ebd3bfbdec32a2331030ad8b2"))))))
+
+;; Builds a 4096-series index for skewed, multi-matcher, gallop-miss, and O(M log M) intersection testing.
+(def- mk-skewed-ix ((i i64) (n i64) (idx ix/Index)) -> ix/Index
+  (if (fx>= i n) idx
+    (let* ((l0 (list (ix/make-label "__name__" "req")
+                     (ix/make-label "env" "prod")
+                     (ix/make-label "host" (cat "h" (str i)))))
+           (l1 (if (fx= (fxand i 1) 1) (cons (ix/make-label "zone" "z1") l0) (cons (ix/make-label "even" "y") l0)))
+           (l2 (if (fx= (fxand i 63) 63) (cons (ix/make-label "tier" "hot") l1) l1))
+           (l3 (if (fx= (fxmod i 3) 0) (cons (ix/make-label "m3" "y") l2) l2))
+           (l4 (if (fx= (fxmod i 5) 0) (cons (ix/make-label "m5" "y") l3) l3))
+           (r128 (fxand i 127))
+           (l5 (if (or (fx= r128 1) (fx= r128 2)) (cons (ix/make-label "gm" "y") l4) l4))
+           (l6 (if (or (fx= r128 1) (fx= r128 2) (fx= r128 3)) (cons (ix/make-label "gm3" "y") l5) l5)))
+      (mk-skewed-ix (fx+ i 1) n (ix/index-add idx l6)))))
+
+;; Builds a list of k identical copies of matcher m (for Sol M1 deduplication testing).
+(def- mk-dup-matchers ((m ix/Matcher) (k i64) (acc (list ix/Matcher))) -> (list ix/Matcher)
+  (if (fx<= k 0) acc (mk-dup-matchers m (fx- k 1) (cons m acc))))
+
+;; Builds a list of k distinct-mix MEq matchers (testing O(M log M) merge sort in split-eq-postings).
+(def- mk-many-matchers ((k i64) (acc (list ix/Matcher))) -> (list ix/Matcher)
+  (if (fx<= k 0) acc
+    (let ((m (case (fxand k 3)
+               ((0) (ix/MEq "env" "prod"))
+               ((1) (ix/MEq "m3" "y"))
+               ((2) (ix/MEq "zone" "z1"))
+               (else (ix/MEq "m5" "y")))))
+      (mk-many-matchers (fx- k 1) (cons m acc)))))
+
+;; Checks that xs equals the expected arithmetic progression cur, cur+step, ... of length rem.
+(def- list-ap-ok ((xs (list i64)) (cur i64) (step i64) (rem i64)) -> bool
+  (cond
+    ((fx= rem 0) (null xs))
+    ((null xs) nil)
+    (t (and (fx= (car xs) cur) (list-ap-ok (cdr xs) (fx+ cur step) step (fx- rem 1))))))
+
+;; Adds a 512-label series set where label k0..k511 has distinct posting length (512 - d) for O(M log M) testing.
+(def- mk-distinct-ix ((i i64) (n i64) (idx ix/Index)) -> ix/Index
+  (if (fx>= i n) idx
+    (mk-distinct-ix (fx+ i 1) n (ix/index-add idx (mk-distinct-labels 0 (fx+ i 1) nil)))))
+
+;; Builds labels (k0="y" .. k<lim-1>="y") for series i so every distinct label name has a unique posting length.
+(def- mk-distinct-labels ((d i64) (lim i64) (acc (list ix/Label))) -> (list ix/Label)
+  (if (fx>= d lim) acc
+    (mk-distinct-labels (fx+ d 1) lim (cons (ix/make-label (cat "k" (str d)) "y") acc))))
+
+;; Builds 512 distinct-name MEq matchers (k0="y" .. k511="y") in reverse-length order to stress sort-pvs-by-len.
+(def- mk-distinct-matchers ((d i64) (n i64) (acc (list ix/Matcher))) -> (list ix/Matcher)
+  (if (fx>= d n) acc
+    (mk-distinct-matchers (fx+ d 1) n (cons (ix/MEq (cat "k" (str d)) "y") acc))))
+
+;; W11: adaptive 4x galloping intersection on skewed 2-matcher, non-redundant 3-matcher, gallop-miss, disjoint equal,
+;; 3-posting intersect-list-gallop miss/hit, and 512-distinct-name + 2000-matcher O(M log M) selectors.
+(def- w11-skewed-eq-intersection () -> bool
+  (let* ((idx (mk-skewed-ix 0 4096 (ix/index-empty)))
+         (idx2 (ix/index-add idx (list (ix/make-label "__name__" "req")
+                                       (ix/make-label "env" "dev")
+                                       (ix/make-label "host" "h4096"))))
+         (dix (mk-distinct-ix 0 512 (ix/index-empty)))
+         (m-env (ix/MEq "env" "prod")) (m-dev (ix/MEq "env" "dev")) (m-env0 (ix/MEq "env" ""))
+         (m-nm (ix/MEq "__name__" "req"))
+         (m-tier (ix/MEq "tier" "hot")) (m-z1 (ix/MEq "zone" "z1")) (m-z0 (ix/MEq "zone" ""))
+         (m-even (ix/MEq "even" "y")) (m-m3 (ix/MEq "m3" "y"))
+         (m-m5 (ix/MEq "m5" "y")) (m-gm (ix/MEq "gm" "y")) (m-gm3 (ix/MEq "gm3" "y"))
+         (m-h4095 (ix/MEq "host" "h4095")) (m-h4094 (ix/MEq "host" "h4094"))
+         (m-h0 (ix/MEq "host" "h0")) (m-h2048 (ix/MEq "host" "h2048"))
+         (m-miss (ix/MEq "host" "h9999")) (m-neq (ix/MNeq "zone" "z0"))
+         (m-stg (ix/MEq "env" "staging"))
+         (ms2k (cons m-h4095 (mk-many-matchers 1999 nil)))
+         (ms512 (mk-distinct-matchers 0 512 nil))
+         (ms-dup (mk-dup-matchers m-env 256 nil))
+         (ms-z0dup (mk-dup-matchers m-z0 256 nil)))
+    (and (equal (ix/index-candidates idx (list m-env m-h4095)) (list 4095))
+         (equal (ix/index-candidates idx (list m-h4095 m-env)) (list 4095))
+         (equal (ix/index-candidates idx (list m-env m-h0)) (list 0))
+         (equal (ix/index-candidates idx (list m-env m-h2048)) (list 2048))
+         (null (ix/index-candidates idx (list m-env m-miss)))
+         (null (ix/index-candidates idx (list m-env m-stg)))
+         (null (ix/index-candidates idx (list m-z1 m-h4094)))
+         (null (ix/index-candidates idx (list m-even m-z1)))
+         (null (ix/index-candidates idx (list m-gm m-even m-z1)))
+         (list-ap-ok (ix/index-candidates idx (list m-gm m-gm3 m-even)) 2 128 32)
+         (list-ap-ok (ix/index-candidates idx (list m-gm m-even m-m3)) 258 384 10)
+         (equal (ix/index-candidates idx (list m-nm m-env m-tier m-h4095)) (list 4095))
+         (null (ix/index-candidates idx (list m-nm m-env m-tier m-h4094)))
+         (list-ap-ok (ix/index-candidates idx (list m-nm m-env m-tier)) 63 64 64)
+         (list-ap-ok (ix/index-candidates idx (list m-m3 m-z1 m-m5)) 15 30 137)
+         (list-ap-ok (ix/index-candidates idx (list m-gm m-even)) 2 128 32)
+         (list-ap-ok (ix/index-candidates idx (list m-even m-gm)) 2 128 32)
+         (fx= (length (ix/index-candidates idx ms-dup)) 4096)
+         (equal (ix/index-candidates idx (cons m-h4095 ms-dup)) (list 4095))
+         (equal (ix/index-candidates idx ms2k) (list 4095))
+         (equal (ix/index-candidates dix ms512) (list 511))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx (list m-env m-h4095 m-neq))
+           (and (equal ids (list 4095)) (fx= (length rem) 1)))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx2 (list m-env m-dev m-neq))
+           (and (null ids) (null rem)))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx2 (list m-env m-env0 m-neq))
+           (and (null ids) (null rem)))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx2 (list m-env0 m-env m-neq))
+           (and (null ids) (null rem)))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx (cons m-env ms-z0dup))
+           (and (fx= (length ids) 4096) (fx= (length rem) 1)))
+         (bind ((ids (list i64)) (rem (list ix/Matcher)))
+           (ix/index-candidates-rem idx ms-z0dup)
+           (and (fx= (length ids) 4096) (fx= (length rem) 1))))))
+
+;; True when decoded (ts2, vs2) matches (ts, vs) bit for bit on all n lanes.
+(def- vecs-bit-eq ((ts i64-vec) (vs f64-vec) (ts2 i64-vec) (vs2 f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (= (i64-vec-ref ts i) (i64-vec-ref ts2 i))
+         (= (f64->bits (f64-vec-ref vs i)) (f64->bits (f64-vec-ref vs2 i)))
+         (vecs-bit-eq ts vs ts2 vs2 (fx+ i 1) n))))
+
+;; Fills timestamps with a wide dod at index pos followed by regular +1000+dod deltas through n.
+(def- fill-tail-ts ((i i64) (n i64) (pos i64) (dod i64) (cur i64) (d i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts
+    (let* ((d2 (if (fx= i pos) (fx+ d dod) d))
+           (t2 (if (fx= i 0) 0 (fx+ cur d2))))
+      (fill-tail-ts (fx+ i 1) n pos dod t2 d2 (i64-vec-set ts i t2)))))
+
+;; Fills values so indices 0..pos-1 vary (building > 104-bit prefix), pos flips all 64 bits, and pos+1..n-1 repeat.
+(def- fill-tail-vs ((i i64) (n i64) (pos i64) (v-flip f64) (vs !f64-vec)) -> f64-vec
+  (if (fx>= i n) vs
+    (let ((v (cond
+               ((fx< i pos) (f64+ 1.0 (f64* (f64 i) 0.125)))
+               ((fx= i pos) v-flip)
+               (t v-flip))))
+      (fill-tail-vs (fx+ i 1) n pos v-flip (f64-vec-set vs i v)))))
+
+;; Checks a >104-bit Gorilla chunk with wide dod (16-bit or 36-bit) + 13-bit hdr + 64-bit payload + trailing repeats.
+(def- check-tail-wide-one ((pre i64) (trail i64) (dod i64)) -> bool
+  (let* ((n (fx+ (fx+ pre 1) trail))
+         (v-prev (f64+ 1.0 (f64* (f64 (fx- pre 1)) 0.125)))
+         (v-flip (tb/raw-bits-f64 (u64-xor (f64->bits v-prev) (u64-or (u64-shl (u64 1) 63) (u64 1)))))
+         (ts (fill-tail-ts 0 n pre dod 0 1000 (i64-vec-make n 0)))
+         (vs (fill-tail-vs 0 n pre v-flip (f64-vec-make n 1.0))))
+    (match (g/gorilla-encode ts vs (g/default-limits))
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (and (or (fx< pre 12) (fx> (fxshl (fx- (len c) 24) 3) 184))
+            (match (g/gorilla-decode c (g/default-limits))
+              ((r/Ok sm) (and (fx= (i64-vec-len (g/samples-ts sm)) n)
+                              (vecs-bit-eq ts vs (g/samples-ts sm) (g/samples-vals sm) 0 n)))
+              (_ nil))
+            (bind ((st i64) (ts2 i64-vec) (vs2 f64-vec)) (tb/gorilla-dec-many (list c) n)
+              (and (fx= st 1) (vecs-bit-eq ts vs ts2 vs2 0 n))))))))
+
+;; Sweeps trailing repeat count trail in [0..hi] so the wide sample crosses every offset in the 104..184-bit tail guard.
+(def- w12-sweep ((trail i64) (hi i64)) -> bool
+  (if (fx> trail hi) t
+    (and (check-tail-wide-one 2 trail 1000)
+         (check-tail-wide-one 16 trail 1000)
+         (check-tail-wide-one 16 trail 100000)
+         (w12-sweep (fx+ trail 1) hi))))
+
+;; W12: Gorilla 16-bit/36-bit dod + 13-bit hdr + 64-bit payload followed by 0..20 repeats hitting the fast-loop tail guard.
+(def- w12-gorilla-tail-16dod-13hdr-64pay () -> bool
+  (w12-sweep 0 20))
+
+;; True when two Samples agree on every timestamp and value (bit-exact / NaN-matched).
+(def- samples-same ((a g/Samples) (b g/Samples)) -> bool
+  (let ((na (q/samples-len a)) (nb (q/samples-len b)))
+    (and (fx= na nb)
+         (samples-same-loop (g/samples-ts a) (g/samples-vals a) (g/samples-ts b) (g/samples-vals b) 0 na))))
+
+;; Element-wise comparison helper for samples-same.
+(def- samples-same-loop ((ta i64-vec) (va f64-vec) (tb i64-vec) (vb f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (= (i64-vec-ref ta i) (i64-vec-ref tb i))
+         (same (f64-vec-ref va i) (f64-vec-ref vb i))
+         (samples-same-loop ta va tb vb (fx+ i 1) n))))
+
+;; Checks bucket-avg-max bit-exact parity against bucket-agg 'avg and 'max on sm with bucket size sz.
+(def- check-bkt-avg-max ((sm g/Samples) (sz i64)) -> bool
+  (bind ((k i64) (bs i64-vec) (_bc i64-vec) (ba f64-vec) (bm f64-vec)) (q/bucket-avg-max sm sz)
+    (let ((av (g/make-samples (q/iv-slice bs 0 k) (q/fv-slice ba 0 k)))
+          (mx (g/make-samples (q/iv-slice bs 0 k) (q/fv-slice bm 0 k)))
+          (ref-avg (q/bucket-agg sm sz (q/agg-code 'avg)))
+          (ref-max (q/bucket-agg sm sz (q/agg-code 'max))))
+      (and (samples-same av ref-avg) (samples-same mx ref-max)))))
+
+;; Fills a 100,000-sample rollup series with timestamps i*10 and values (i mod 100) for last-bucket leading-NaN test.
+(def- mk-big-bkt-ts ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (mk-big-bkt-ts (fx+ i 1) n (i64-vec-set v i (fx* i 10)))))
+
+;; Fills finite values (i mod 100) with a single leading NaN at the start of the last bucket (index 99,900).
+(def- mk-big-bkt-vs ((i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (mk-big-bkt-vs (fx+ i 1) n (f64-vec-set v i (if (fx= i 99900) (nan) (f64 (fxmod i 100)))))))
+
+;; W13: bucket-avg-max matches bucket-agg 'avg and 'max when first sample in bucket 0, a mid bucket, or the last of 1000 buckets is NaN.
+(def- w13-bucket-avg-max-first-nan () -> bool
+  (let* ((pnan (tb/raw-bits-f64 9221120237041095220))
+         (sm0 (sm-of (list 10 20 30 110) (list (nan) 5.0 2.0 1.0)))
+         (sm1 (sm-of (list 10 20 30 110 120 130 210 220 310 320 330 410 420 510 520 530)
+                     (list (nan) 5.0 2.0 (nan) -10.0 -3.0 pnan pnan 1.0 4.0 2.0 -0.0 0.0 10.0 (nan) 20.0)))
+         (sm2 (sm-of (list 10 20 110 120 130 210 220 230 310 320 410 420 430)
+                     (list 1.0 3.0 (nan) 5.0 2.0 (nan) -10.0 -3.0 pnan pnan 10.0 (nan) 20.0)))
+         (sm-big (g/make-samples (mk-big-bkt-ts 0 100000 (i64-vec-make 100000 0))
+                                 (mk-big-bkt-vs 0 100000 (f64-vec-make 100000 0.0)))))
+    (and (check-bkt-avg-max sm0 100)
+         (check-bkt-avg-max sm1 100)
+         (check-bkt-avg-max sm2 100)
+         (bind ((kb i64) (_bsb i64-vec) (_bcb i64-vec) (bab f64-vec) (bmb f64-vec)) (q/bucket-avg-max sm-big 1000)
+           (and (fx= kb 1000)
+                (same (f64-vec-ref bab 0) 49.5) (same (f64-vec-ref bmb 0) 99.0)
+                (same (f64-vec-ref bab 998) 49.5) (same (f64-vec-ref bmb 998) 99.0)
+                (same (f64-vec-ref bab 999) (nan)) (same (f64-vec-ref bmb 999) 99.0)))
+         (bind ((k0 i64) (_bs0 i64-vec) (_bc0 i64-vec) (ba0 f64-vec) (bm0 f64-vec)) (q/bucket-avg-max sm0 100)
+           (and (fx= k0 2)
+                (same (f64-vec-ref ba0 0) (nan)) (same (f64-vec-ref bm0 0) 5.0)
+                (same (f64-vec-ref ba0 1) 1.0) (same (f64-vec-ref bm0 1) 1.0)))
+         (bind ((k i64) (_bs i64-vec) (_bc i64-vec) (ba f64-vec) (bm f64-vec)) (q/bucket-avg-max sm2 100)
+           (and (fx= k 5)
+                (same (f64-vec-ref ba 0) 2.0) (same (f64-vec-ref bm 0) 3.0)
+                (same (f64-vec-ref ba 1) (nan)) (same (f64-vec-ref bm 1) 5.0)
+                (same (f64-vec-ref ba 2) (nan)) (same (f64-vec-ref bm 2) -3.0)
+                (same (f64-vec-ref ba 3) (nan))
+                (= (f64->bits (f64-vec-ref bm 3)) 9221120237041090560)
+                (same (f64-vec-ref ba 4) (nan)) (same (f64-vec-ref bm 4) 20.0))))))
+
+;; Fills n varied samples starting at base timestamp so the encoded chunk exceeds 104 bits (max-safe > 0).
+(def- mk-2pow56-ts ((i i64) (n i64) (cur i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts
+    (let ((nx (if (fx= i 0) cur (fx+ cur (fx+ 1000 (fx* (fxand i 7) 37))))))
+      (mk-2pow56-ts (fx+ i 1) n nx (i64-vec-set ts i nx)))))
+
+;; Fills n varied non-constant f64 values so the Gorilla bitstream exceeds 500 bits.
+(def- mk-2pow56-vs ((i i64) (n i64) (vs !f64-vec)) -> f64-vec
+  (if (fx>= i n) vs
+    (mk-2pow56-vs (fx+ i 1) n (f64-vec-set vs i (f64+ (f64 i) (f64/ (f64 (fx+ i 1)) 13.0))))))
+
+;; W14: gorilla-dec-many returns status 1 (not 0) on >104-bit chunks with timestamps in [2^56, 2^57) and [-2^57, -2^56).
+(def- w14-gorilla-dec-many-2pow56 () -> bool
+  (let* ((n 32)
+         (ts1 (mk-2pow56-ts 0 n 72057594037927936 (i64-vec-make n 0)))
+         (vs1 (mk-2pow56-vs 0 n (f64-vec-make n 0.0)))
+         (ts2 (mk-2pow56-ts 0 n -72057594037927937 (i64-vec-make n 0)))
+         (vs2 (mk-2pow56-vs 0 n (f64-vec-make n 0.0)))
+         (ts3 (mk-2pow56-ts 0 n 72057594037920000 (i64-vec-make n 0)))
+         (vs3 (mk-2pow56-vs 0 n (f64-vec-make n 0.0)))
+         (lim (g/default-limits)))
+    (match (g/gorilla-encode ts1 vs1 lim)
+      ((r/Err _) nil)
+      ((r/Ok c1)
+       (match (g/gorilla-encode ts2 vs2 lim)
+         ((r/Err _) nil)
+         ((r/Ok c2)
+          (match (g/gorilla-encode ts3 vs3 lim)
+            ((r/Err _) nil)
+            ((r/Ok c3)
+             (and (fx> (fxshl (fx- (len c1) 24) 3) 184)
+                  (fx> (fxshl (fx- (len c2) 24) 3) 184)
+                  (fx> (fxshl (fx- (len c3) 24) 3) 184)
+                  (bind ((st1 i64) (ot1 i64-vec) (ov1 f64-vec)) (tb/gorilla-dec-many (list c1) n)
+                    (and (fx= st1 1) (vecs-bit-eq ts1 vs1 ot1 ov1 0 n)))
+                  (bind ((st2 i64) (ot2 i64-vec) (ov2 f64-vec)) (tb/gorilla-dec-many (list c2) n)
+                    (and (fx= st2 1) (vecs-bit-eq ts2 vs2 ot2 ov2 0 n)))
+                  (bind ((st3 i64) (ot3 i64-vec) (ov3 f64-vec)) (tb/gorilla-dec-many (list c3 c1) (fx+ n n))
+                    (and (fx= st3 1)
+                         (= (i64-vec-ref ot3 0) 72057594037920000)
+                         (= (i64-vec-ref ot3 n) 72057594037927936)
+                         (= (i64-vec-ref ot3 (fx- (fx+ n n) 1)) (i64-vec-ref ts1 (fx- n 1))))))))))))))
+
+;; Fills n counter samples (with periodic counter resets every 25 samples) starting at base timestamp (step 10000 ms).
+(def- mk-neg-ts ((i i64) (n i64) (base i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts (mk-neg-ts (fx+ i 1) n base (i64-vec-set ts i (fx+ base (fx* i 10000))))))
+
+;; Fills counter values with resets every 25 samples for pre-epoch rate/increase parity checks.
+(def- mk-neg-vs ((i i64) (n i64) (vs !f64-vec)) -> f64-vec
+  (if (fx>= i n) vs (mk-neg-vs (fx+ i 1) n (f64-vec-set vs i (f64+ 5.0 (f64* (f64 (fxmod i 25)) 12.5))))))
+
+;; Checks every evaluated step in rs against rate-at (kind=0) or increase-at (kind=1) bit for bit.
+(def- neg-steps-match? ((sm g/Samples) (rs g/Samples) (win i64) (kind i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((te (i64-vec-ref (g/samples-ts rs) i)) (got (f64-vec-ref (g/samples-vals rs) i)))
+      (bind ((ok bool) (want f64)) (if (fx= kind 0) (q/rate-at sm te win) (q/increase-at sm te win))
+        (and ok (same got want) (neg-steps-match? sm rs win kind (fx+ i 1) n))))))
+
+;; Checks one pre-epoch or epoch-crossing series on rate (kind=0), increase (kind=1), and bucket-avg-max parity.
+(def- check-neg-series ((base i64) (n i64)) -> bool
+  (let* ((sm (g/make-samples (mk-neg-ts 0 n base (i64-vec-make n 0)) (mk-neg-vs 0 n (f64-vec-make n 0.0))))
+         (st (fx+ base 60000)) (en (fx+ base (fx* (fx- n 1) 10000))))
+    (and (match (q/eval-steps sm st en 60000 300000 0)
+           ((r/Ok rs) (and (fx> (q/samples-len rs) 0) (neg-steps-match? sm rs 300000 0 0 (q/samples-len rs))))
+           (_ nil))
+         (match (q/eval-steps sm st en 60000 300000 1)
+           ((r/Ok rs) (and (fx> (q/samples-len rs) 0) (neg-steps-match? sm rs 300000 1 0 (q/samples-len rs))))
+           (_ nil))
+         (check-bkt-avg-max sm 10000)
+         (check-bkt-avg-max sm 30000)
+         (check-bkt-avg-max sm 70000))))
+
+;; W15: pre-epoch, epoch-crossing, and deep negative (-2^55) fixnum rate/increase eval-steps + bucket-avg-max parity.
+(def- w15-pre-epoch-negative-rate () -> bool
+  (let* ((pnan (tb/raw-bits-f64 9221120237041095220))
+         (sm-nan (sm-of (list -305 -301 -290 -201 -100 -99 -1 0 5 100)
+                        (list (nan) 4.0 pnan pnan (nan) (nan) -3.0 (nan) 7.0 2.0))))
+    (and (check-neg-series -10000000 200)
+         (check-neg-series -10000003 200)
+         (check-neg-series -500000 200)
+         (check-neg-series -36028797018963968 200)
+         (check-bkt-avg-max sm-nan 100)
+         (bind ((k i64) (_bs i64-vec) (_bc i64-vec) (_ba f64-vec) (bm f64-vec)) (q/bucket-avg-max sm-nan 100)
+           (and (fx= k 5)
+                (same (f64-vec-ref bm 0) 4.0)
+                (= (f64->bits (f64-vec-ref bm 1)) 9221120237041090560)
+                (same (f64-vec-ref bm 2) -3.0)
+                (same (f64-vec-ref bm 3) 7.0)
+                (same (f64-vec-ref bm 4) 2.0))))))
+
+;; The checks by name.
+(def- checks () -> (list (pair str (fn () bool)))
+  (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
+        (cons "c2-big-snapshot" c2-big-snapshot) (cons "c2-vec-bits" c2-vec-bits) (cons "c3-int64-min" c3-int64-min)
+        (cons "c4-wide-span" c4-wide-span) (cons "h1-dotall" h1-dotall) (cons "h2-precision" h2-precision)
+        (cons "h3-quantile" h3-quantile) (cons "m1-variance" m1-variance) (cons "m2-max-chunks" m2-max-chunks)
+        (cons "m3-options" m3-options) (cons "l1-head-appends" l1-head-appends)
+        (cons "w4-labels-o1-stack" w4-labels-o1-stack)
+        (cons "w5-roll-on-and-forged" w5-roll-on-and-forged)
+        (cons "w6-gorilla-query-parity" w6-gorilla-query-parity)
+        (cons "w7-clamp-irate-bits" w7-clamp-irate-bits)
+        (cons "w8-u8-paired-encoder" w8-u8-paired-encoder)
+        (cons "w9-rs-at-wide-index" w9-rs-at-wide-index)
+        (cons "w10-gt64m-encode" w10-gt64m-encode)
+        (cons "w11-skewed-eq-intersection" w11-skewed-eq-intersection)
+        (cons "w12-gorilla-tail-16dod-13hdr-64pay" w12-gorilla-tail-16dod-13hdr-64pay)
+        (cons "w13-bucket-avg-max-first-nan" w13-bucket-avg-max-first-nan)
+        (cons "w14-gorilla-dec-many-2pow56" w14-gorilla-dec-many-2pow56)
+        (cons "w15-pre-epoch-negative-rate" w15-pre-epoch-negative-rate)))
+
+;; Runs every check (or only the one named only) and counts failures.
+(def- run-all ((cs (list (pair str (fn () bool)))) (only str) (fails i64) (ran i64)) -> (pair i64 i64) (!io !try)
+  (cond
+    ((null cs) (cons fails ran))
+    ((and (fx> (len only) 0) (not (equal only (car (car cs))))) (run-all (cdr cs) only fails ran))
+    (t (run-all (cdr cs) only (if (run-check (car (car cs)) (cdr (car cs))) fails (fx+ fails 1)) (fx+ ran 1)))))
+
+;; Entry point: "ALL_TESTS_PASSED" when every selected check passes.
+(def main () -> str (!io !try)
+  (let* ((args (cli-args)) (only (if (pairp args) (car args) "")) (res (run-all (checks) only 0 0)))
+    (cond
+      ((fx= (cdr res) 0) (cat "FAIL: no check named " only))
+      ((fx> (car res) 0) (cat "FAIL: " (str (car res)) " of " (str (cdr res)) " checks"))
+      (t "ALL_TESTS_PASSED"))))

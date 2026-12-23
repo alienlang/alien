@@ -7,7 +7,7 @@
 ;;; idempotent destroy, and post-destroy fallback).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs across x86-64-linux, aarch64-linux,
 ;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o + runtime_harness.c by
-;;; test_runtime.aln and tests/run_sanitizers_test.aln.
+;;; test_runtime.aln and tests/tooling/run_sanitizers_test.aln.
 
 (import rt_ffi_common :as fc)
 

@@ -356,7 +356,7 @@ GUIDE_04_OK
 
 Measured fusion results (`cpu-rt`):
 
-- **`bias + gelu + residual` (`tests/ml/m3b_fuse_test.aln`)**:
+- **`bias + gelu + residual` (`tests/ml/core/m3b_fuse_test.aln`)**:
   - `13` unfused ops -> `1` fused launch (**13.0x** launch reduction).
   - Wall-time speedup: **3.66x - 4.73x** (up to **4.73x** peak; `3.66x` under load).
 - **`RMSNorm(x, w) + bias -> GELU -> + residual` (`guide_04_fusion.aln`)**:
@@ -515,13 +515,13 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
   - Kernels never read offsets or indices on the host, so malformed bags, sequences, or out-of-range indices contribute nothing instead of raising CPU `ERR_RANGE`.
   - `TBE_BWD_ADAGRAD` sizes row scratch for at most `min(numel(indices), rows)` distinct rows (overlapping bags cap updates and active-row output at that bound). Plans updating plan inputs (`p:`) or using stochastic rounding stay eager; persistent scratch re-zeroes if `numel(indices)` shifts gradient rows.
   - CUDA `ml-run!` and `ml-plan-compile!` lower RecSys tensor ops (`t-embedding-bag`/backward, `t-rowwise-adagrad-state`/`-param`, `t-jagged-to-padded`, `t-padded-to-jagged`, `t-argsort`, `t-bucketize`, `t-tbe-fwd`, `t-dot-interact`/backward, `t-hstu-attn-bwd`) to device verbs.
-  - `t-hstu-attn` uses cuBLAS for uniform known offsets and `HSTU_ATTN_FWD` for jagged or plan-input offsets. Unsupported dtypes (e.g., `f64` table, non-innermost argsort) fail at lowering with the requirement (`tests/ml/m12_recsys_bug_c5_test.aln`).
-  - Coverage: `tests/ml/m12_gpu_plan_recsys_test.aln`, `tests/ml/m12_gpu_plan_tbe_scratch_test.aln`, and `bench/ml/recsys/bench_gpu_recsys_plan.aln`.
+  - `t-hstu-attn` uses cuBLAS for uniform known offsets and `HSTU_ATTN_FWD` for jagged or plan-input offsets. Unsupported dtypes (e.g., `f64` table, non-innermost argsort) fail at lowering with the requirement (`tests/ml/recsys/m12_recsys_bug_c5_test.aln`).
+  - Coverage: `tests/ml/recsys/m12_gpu_plan_recsys_test.aln`, `tests/ml/recsys/m12_gpu_plan_tbe_scratch_test.aln`, and `bench/ml/recsys/bench_gpu_recsys_plan.aln`.
 - **Plan auto-capture (`ALIEN_ML_PLAN_CGRAPH=1`)**:
   - `PLAN_RUN` captures a static plan into its own graph on first use and replays it afterwards; inside a `cg-begin!` capture it runs eagerly and records into the caller's graph.
   - A failed capture reruns eagerly and keeps the plan eager; a failure after capture succeeds (launch or output copy) is reported directly so the plan never runs twice.
 
-The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
+The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/gpu/m9_cgraph_ptx_audit_test.aln` exercises them.
 
 ### Compiled sparse updates (`ml-compile-fast-tbe!`)
 
@@ -564,8 +564,8 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
   - Darwin uses POSIX equivalents (mutex/condvar pool, polling SHM ring, `getppid()` watchdog, `fcntl(FD_CLOEXEC)` + `SO_NOSIGPIPE`).
   - `ml.runtime` compiles `rt_metal_ops.m` with sanitizer flags on Darwin and fails loudly on errors.
 - **Test suites**:
-  - [`tests/ml/m13_metal_ml_rt_test.aln`](../tests/ml/m13_metal_ml_rt_test.aln) checks a 2-layer model (16-tok prefill + 8 decode steps) against pure Alien (plus Metal vs CPU on macOS and simulated Darwin compiles on Linux).
-  - [`tests/ml/m13_metal_msl_emu_test.aln`](../tests/ml/m13_metal_msl_emu_test.aln) runs all 18 MSL kernels (including `simdgroup_matrix` GEMMs, denormals and FTZ) on a CPU emulator against FP64 or bit-exact references.
+  - [`tests/ml/cpu/m13_metal_ml_rt_test.aln`](../tests/ml/cpu/m13_metal_ml_rt_test.aln) checks a 2-layer model (16-tok prefill + 8 decode steps) against pure Alien (plus Metal vs CPU on macOS and simulated Darwin compiles on Linux).
+  - [`tests/ml/llm/m13_metal_msl_emu_test.aln`](../tests/ml/llm/m13_metal_msl_emu_test.aln) runs all 18 MSL kernels (including `simdgroup_matrix` GEMMs, denormals and FTZ) on a CPU emulator against FP64 or bit-exact references.
 
 ---
 
@@ -753,7 +753,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 - **3-Way Translation Validation (`verify-tile-opt-equiv`)**:
   - Checks every optimized `TileSpec` against its unoptimized baseline across **`simt_sim == ptx_interp == cpu_emit`**.
-  - Verified in [`tests/ml/m8_triton_dsl_test.aln`](../tests/ml/m8_triton_dsl_test.aln) on `tile-fused-matmul-epilogue` (aligned, non-aligned `13x11x20`, and BF16 Tensor Core MMA configs), `tile-fused-rmsnorm-silu`, `tile-softmax-online`, and causal/non-causal `tile-flash-attn-fwd`.
+  - Verified in [`tests/ml/core/m8_triton_dsl_test.aln`](../tests/ml/core/m8_triton_dsl_test.aln) on `tile-fused-matmul-epilogue` (aligned, non-aligned `13x11x20`, and BF16 Tensor Core MMA configs), `tile-fused-rmsnorm-silu`, `tile-softmax-online`, and causal/non-causal `tile-flash-attn-fwd`.
 - **Real CUDA 13.3 `ptxas -v` / `nvdisasm` Occupancy Auto-Tuner (`lib/ml/triton_autotune.aln`)**:
   - Compiles candidate `TileOptConfig` grids to real `sm_80` (A100) and `sm_90` (H100) cubins, parses `ptxas --verbose` register/smem/spill counts and `nvdisasm` SASS histograms, filters out register spills and bank conflicts, and ranks by analytical SM occupancy and arithmetic intensity.
   - On `sm_80` and `sm_90`, the winning Tensor Core matmul candidate achieves **100% occupancy, 0 register spills, `HMMA=1`, and `LDGSTS=4`**.
@@ -798,7 +798,7 @@ It also verifies `cp.async` drain and uniform barrier invariants backed by [`lib
 - **Control flow & loops**: `if` guards like `(< i n)` only narrow `i`; branch assignments join after `if`; loop induction variables keep entry lower bounds only for a single positive non-wrapping end-of-body step.
 - **Warp-lane & `cp.async` tracking**: `div`/`rem` truncate toward zero like PTX, negative indices keep their own banks, and min/max lane indices must be in bounds.
   - Loop-assigned locals reset to unknown inside and after loops (except qualifying induction variables); `cp.async` counts join by max across branches and cover 0/1/+ loop trips.
-- **Counterexamples**: [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln) runs wrapping, 64-bit literal, bit-mask, branch-join, `cp.async`, and loop-lane counterexamples through both the analyzer and `simt_sim`.
+- **Counterexamples**: [`tests/ml/core/m8_formal_proofs_test.aln`](../tests/ml/core/m8_formal_proofs_test.aln) runs wrapping, 64-bit literal, bit-mask, branch-join, `cp.async`, and loop-lane counterexamples through both the analyzer and `simt_sim`.
 
 Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib/ml/verify_gpu.aln`](../lib/ml/verify_gpu.aln) rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/ml/verify_gpu.aln`:
 
@@ -872,15 +872,15 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 
 ### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
 
-- **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln), [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln), [`tests/ml/m10_formal_gpu_proofs_test.aln`](../tests/ml/m10_formal_gpu_proofs_test.aln)):
+- **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/core/m8_formal_proofs_test.aln`](../tests/ml/core/m8_formal_proofs_test.aln), [`tests/ml/core/m9_formal_infer_test.aln`](../tests/ml/core/m9_formal_infer_test.aln), [`tests/ml/gpu/m10_formal_gpu_proofs_test.aln`](../tests/ml/gpu/m10_formal_gpu_proofs_test.aln)):
   - All 10 extracted Lean 4 modules (`209` theorems) + 6 hand-modeled Lean 4 suites (`503` theorems in `bench/verify/ml/*.lean`) = **`712` theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU/Pure-Alien GPU proofs.
   - Exhaustive **`65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h`.
-- **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
-- **Certified Fusion Translation Validation** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.
-- **Exhaustive Autograd Gradcheck** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **33-op** central finite-difference gradcheck spanning `ops`, `nn`, `flash_attn` backward, `lora`, and `mixed_precision`.
-- **Runtime & Distributed Hardening** ([`tests/ml/m8_rt_hardening_test.aln`](../tests/ml/m8_rt_hardening_test.aln)): **TSan** + **ASan/UBSan**, **65 hostile wire-protocol** rejection tests, **36 malformed `.safetensors`** rejection tests, and distributed deterministic simulation testing (**DST**).
+- **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/core/m8_diff_verify_test.aln`](../tests/ml/core/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
+- **Certified Fusion Translation Validation** ([`tests/ml/core/m8_diff_verify_test.aln`](../tests/ml/core/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.
+- **Exhaustive Autograd Gradcheck** ([`tests/ml/core/m8_diff_verify_test.aln`](../tests/ml/core/m8_diff_verify_test.aln)): **33-op** central finite-difference gradcheck spanning `ops`, `nn`, `flash_attn` backward, `lora`, and `mixed_precision`.
+- **Runtime & Distributed Hardening** ([`tests/ml/core/m8_rt_hardening_test.aln`](../tests/ml/core/m8_rt_hardening_test.aln)): **TSan** + **ASan/UBSan**, **65 hostile wire-protocol** rejection tests, **36 malformed `.safetensors`** rejection tests, and distributed deterministic simulation testing (**DST**).
 - **Inference & Closed-Loop RLVR E2E**:
-  - Suites: [`tests/ml/m9_quant_paged_test.aln`](../tests/ml/m9_quant_paged_test.aln), [`tests/ml/m9_sampling_spec_test.aln`](../tests/ml/m9_sampling_spec_test.aln), [`tests/ml/m9_serve_e2e_test.aln`](../tests/ml/m9_serve_e2e_test.aln), [`tests/ml/m9_rlvr_e2e_test.aln`](../tests/ml/m9_rlvr_e2e_test.aln).
+  - Suites: [`tests/ml/cpu/m9_quant_paged_test.aln`](../tests/ml/cpu/m9_quant_paged_test.aln), [`tests/ml/llm/m9_sampling_spec_test.aln`](../tests/ml/llm/m9_sampling_spec_test.aln), [`tests/ml/llm/m9_serve_e2e_test.aln`](../tests/ml/llm/m9_serve_e2e_test.aln), [`tests/ml/llm/m9_rlvr_e2e_test.aln`](../tests/ml/llm/m9_rlvr_e2e_test.aln).
   - Quantized Q8/Q4 GEMM + PagedAttention, Philox Top-K/Top-P + speculative decode parity, ACR HTTP/SSE OpenAI serving, continuous batching, and closed-loop online GRPO/RLVR with strict `active_handles == 0`.
 
 Generate a signed, machine-readable JSON verification certificate in one command:
@@ -897,7 +897,7 @@ Generate a signed, machine-readable JSON verification certificate in one command
 
 The NVIDIA GPU stack integrates **161 self-contained built-in and generated CUDA PTX modules/variants** (`1,380` kernel entries).
 
-All modules are audited by [`tools/scripts/audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) and [`tests/ml/m10_ptx_hygiene_test.aln`](../tests/ml/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`, `sm_89`, and `sm_90`.
+All modules are audited by [`tools/scripts/audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) and [`tests/ml/gpu/m10_ptx_hygiene_test.aln`](../tests/ml/gpu/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`, `sm_89`, and `sm_90`.
 
 These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU certification, fuzz, and stress suites under `tests/ml/`:
 
@@ -1091,7 +1091,7 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
     - Check G (FA4 Fwd): BF16 & native `E4M3 FP8` `Br=128`/`Br=256`/2-CTA `CG2` (`B=1/2`, `Sq=521`, `Sk=528/640`, `qk_scale=1e8` equal-logits=`127`, forced `CG2=1` `256x256`, masked/unmasked NaN V, `CG2=0`, `fa4_fwd_fp8_cg2_launches`).
     - Check G (FA4 Bwd): 3-WG SS-dK (`S=137/256/521`, `521x640` BHSD/BSHD `accum`, `256x640` rect+causal-reject, full-tile `P=0 * dP=+inf`, `FA4_BWD=0`, `+inf` V, L-F1 NaN, CG A/B vs `FA4=0`).
     - Check H (`cp_train_8gpu`, live 4xB300 & 2xA100-80GB strict `alien-run`) covers `H-neg1` missing `world-pg`, `H-neg2` tail `ERR_OOM` rollback, `H-neg-ring` mid-ring `ERR_OOM` rollback, `H-neg3` `DP=2` overlap consensus, and `H-neg4` asymmetric tail OOM peer unwind + retry; live 2xA100 also verifies CP2/OOM-guard & M11 PP2.
-    - Mock-driver rollback suite (`tests/ml/m15_cp_rollback_test.aln`, host & 2xA100): `24/24` partial-ring, `21/21` quiescence/single-SYNC/LIFO, `4/4` `TP=2` free, partial `0 < k-a1 < L` rollback + `world=2` consensus, pending-collective, `G3`/`G4` last-slot, `pad-free`, `double-free`, `dl-fail`, `tail+pad`.
+    - Mock-driver rollback suite (`tests/ml/llm/m15_cp_rollback_test.aln`, host & 2xA100): `24/24` partial-ring, `21/21` quiescence/single-SYNC/LIFO, `4/4` `TP=2` free, partial `0 < k-a1 < L` rollback + `world=2` consensus, pending-collective, `G3`/`G4` last-slot, `pad-free`, `double-free`, `dl-fail`, `tail+pad`.
     - Determinism & PTX: 3-process + `0->1` flip SHA-256 parity (`BF16`/`FP8`/`NVFP4` GEMM, `FA4` BF16/FP8 Fwd & Bwd), 2-layer shared-weight CP4 parity (`7.0258` vs `7.0257`, `7.0397` vs `7.0397`, grad-norm `2.5164` vs `2.5165`), and `ptxas 13.0` `0 B` stack/spill on `sm_100a` & `sm_103a` across all `14` kernels.
     - Sanitizers: single-GPU `compute-sanitizer 13.0` (`memcheck`/`initcheck`/`synccheck`/`racecheck`) reports `0` errors/hazards across Checks A-E + G (including BF16 & FP8 CG2; skipping multi-GPU Checks F/H, which pass unsanitized on 4 GPUs); `H-neg1`/`H-neg2`/`H-neg-ring` + retry pass `initcheck` (`0` errors) on A100 `sm_80`.
 - **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference ([`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
@@ -1275,7 +1275,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` CPU inference), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (17)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `tp4_qwen3_engine.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-    - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local model directory to its family, weight format, exact shard set and bytes, minimum TP degree and matching serving engine, failing closed with `res/Err` (tested by [`tests/ml/m15_model_detect_and_size_test.aln`](../tests/ml/m15_model_detect_and_size_test.aln), which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt` header, embedded-PTX and binary size ratchet).
+    - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local model directory to its family, weight format, exact shard set and bytes, minimum TP degree and matching serving engine, failing closed with `res/Err` (tested by [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln), which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt` header, embedded-PTX and binary size ratchet).
   - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (34)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
     - RecSys serving & training: `init.aln`, `ple_cpu.aln`, `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_cli.aln`, `recsys_serve_http.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_quant_serve.aln`, `recsys_serve_pool.aln`, `recsys_sharded_4gpu.aln`, `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`, `recsys_emb_cache.aln`.

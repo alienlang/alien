@@ -36,7 +36,7 @@ The pure suite runs on x86-64 at `-O1`, `-O2` and GC64K, and AArch64 at `-O2` if
 
 ```sh
 build/alien -O2 --strict-types --caps none --lib-dir lib \
-  --file tests/wasm_test.aln --bin "$scratch/wasm-test"
+  --file tests/stdlib/codec/wasm_test.aln --bin "$scratch/wasm-test"
 "$scratch/wasm-test" --call perf-fixtures > "$scratch/fixtures.txt"
 /usr/bin/node bench/wasm/verify.mjs "$scratch/fixtures.txt"
 ```

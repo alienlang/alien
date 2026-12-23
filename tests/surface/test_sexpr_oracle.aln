@@ -18,11 +18,11 @@
     (string-join (reverse acc) "\n")
     (nodes-to-aln (cdr ns) (cons (sx/node-to-raw-aln (car ns)) acc))))
 
-;; Test One-Reader parity between `sx/parse-file` and builtin `parse-lisp` on `tests/reader_corpus.aln` and tricky edge cases.
+;; Test One-Reader parity between `sx/parse-file` and builtin `parse-lisp` on `tests/tooling/reader_corpus.aln` and tricky edge cases.
 (def- test-reader-parity ((fails i64)) -> i64 (!io !fs-ro !try)
-  (let* ((corpus (read-file "tests/reader_corpus.aln"))
+  (let* ((corpus (read-file "tests/tooling/reader_corpus.aln"))
          (r1 (sx/parse-file corpus))
-         (f1 (chk (eq (at r1 0) 'ok) "sx/parse-file on tests/reader_corpus.aln" fails))
+         (f1 (chk (eq (at r1 0) 'ok) "sx/parse-file on tests/tooling/reader_corpus.aln" fails))
          (raw-reemit (if (eq (at r1 0) 'ok) (nodes-to-aln (at (at r1 1) 1) nil) ""))
          (p-orig (xa-try (lambda () (parse-lisp corpus))))
          (p-re (xa-try (lambda () (parse-lisp raw-reemit))))

@@ -1,0 +1,1164 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/core/m15_wave3_fs_leaves_test.aln
+;;; Direct Pure-Alien boundary, host-integration & adversarial unit suite for all Wave 3
+;;; freestanding Typed Alien-S leaves (--strict-unpriv --verify-ir, 0 undefs, 0 relocs):
+;;;   - Vulkan runtime leaves (ext/ml/kernels/vulkan_spirv_leaves.aln) + unaligned PTX-only host fallback
+;;;   - AlienServe FSM leaves (ext/ml/serve/as_fsm_leaves.aln) + host as_fsm.h 472/473 DFA work-cap parity
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Finds a repo-local tool binary under build/ or on PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Pure-Alien driver preamble + Vulkan freestanding leaf boundary checks.
+(def- vk-driver-src () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-vk-rank \"spv_as_vk_type_rank\" ((dt i64)) -> i64)"
+      "(extern-c c-vk-ids \"spv_as_vk_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
+      "(extern-c c-vk-plan \"spv_as_vk_plan_op\" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-fsm-hash \"as_fsm_hash_u64s\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c c-fsm-eps \"as_fsm_eps_closure\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (m c-ptr) (mn i64)) -> i64)"
+      "(extern-c c-fsm-step \"as_fsm_step_bytes\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-fsm-ptl \"as_fsm_prune_tok_live\" ((h c-ptr) (hn i64) (w c-ptr) (wn i64) (m c-ptr) (mn i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- pu32! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
+      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) t)"
+      "(def- pu16! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255)) t)"
+      "(def- fill-chain! ((hn i64) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (pu16! hn (fx* i 2) (if (fx= i (fx- n 1)) 65534 (fx+ i 1))) (fill-chain! hn (fx+ i 1) n))))"
+      "(def- fill-u32-const! ((p i64) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (pu32! p (fx+ off (fx* i 4)) v) (fill-u32-const! p off (fx+ i 1) n v))))"
+      "(def- zero-buf! ((p i64) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) 0) (zero-buf! p (fx+ i 1) n))))"
+      "(def- prep-req! ((r i64) (k i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !ffi"
+      "  (zero-buf! r 0 24) (ffi-write-i64 r 0 k)"
+      "  (ffi-write-i64 r 8 1) (ffi-write-i64 r 16 2) (ffi-write-i64 r 24 3) (ffi-write-i64 r 32 4)"
+      "  (ffi-write-i64 r 40 b0) (ffi-write-i64 r 48 b1) (ffi-write-i64 r 56 b2) (ffi-write-i64 r 64 b3)"
+      "  (ffi-write-i64 r 72 b0) (ffi-write-i64 r 80 b1) (ffi-write-i64 r 88 b2) (ffi-write-i64 r 96 b3)"
+      "  (ffi-write-i64 r 104 65535) (ffi-write-i64 r 112 65535) t)"
+      "(def- call-plan! ((r i64) (o i64)) -> i64 !ffi (zero-buf! o 0 6) (c-vk-plan r 192 o 48))"
+      "(def- test-vk-plan-all15! () -> bool (!io !ffi)"
+      "  (let ((r (c-calloc 24 8)) (o (c-calloc 12 4)))"
+      "    (chk! \"plan short slices -> -2\" (and (fx= (c-vk-plan r 184 o 48) -2) (fx= (c-vk-plan r 192 o 44) -2)))"
+      "    (ffi-write-i64 r 0 99) (chk! \"plan bad k -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=0 add & k=1 swiglu: valid, zero-work, overflow, oob"
+      "    (prep-req! r 0 512 512 512 0) (ffi-write-i64 r 120 128)"
+      "    (chk! \"plan k=0 add ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 128) (fx= (ffi-read-u32 o 40) 2)))"
+      "    (ffi-write-i64 r 120 0) (chk! \"plan k=0 add n=0 -> 1\" (fx= (call-plan! r o) 1))"
+      "    (ffi-write-i64 r 120 2147483648) (chk! \"plan k=0 add n=2^31 -> -7\" (fx= (call-plan! r o) -7))"
+      "    (ffi-write-i64 r 120 129) (chk! \"plan k=0 add oob -> -2\" (fx= (call-plan! r o) -2))"
+      "    (prep-req! r 1 256 256 256 0) (ffi-write-i64 r 120 64)"
+      "    (chk! \"plan k=1 swiglu ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 64) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (ffi-write-i64 r 120 65) (chk! \"plan k=1 swiglu oob -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=2 rmsnorm: alias rejected before zero-dim; h_w=0 ok"
+      "    (prep-req! r 2 512 512 512 0) (ffi-write-i64 r 16 3) (ffi-write-i64 r 24 3)"
+      "    (chk! \"plan k=2 rms alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 16 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 8)"
+      "    (chk! \"plan k=2 rms no-w ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 12) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    ;; k=3 softmax: valid, zero-work, oob"
+      "    (prep-req! r 3 256 256 0 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16)"
+      "    (chk! \"plan k=3 softmax ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (ffi-write-i64 r 128 17) (chk! \"plan k=3 softmax oob -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=4 rope: odd D rejected, valid accepted"
+      "    (prep-req! r 4 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 7)"
+      "    (chk! \"plan k=4 rope odd D -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 136 8) (chk! \"plan k=4 rope ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    ;; k=5 gemm: alias rejected, valid 2D grid (gx, gy)"
+      "    (prep-req! r 5 8192 8192 8192 0) (ffi-write-i64 r 120 32) (ffi-write-i64 r 128 48) (ffi-write-i64 r 136 16)"
+      "    (chk! \"plan k=5 gemm ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 3) (fx= (ffi-read-u32 o 44) 2)))"
+      "    (ffi-write-i64 r 24 1) (chk! \"plan k=5 gemm alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=6 gemv: valid & N>=2^31 K=0 overflow"
+      "    (prep-req! r 6 1024 1024 1024 0) (ffi-write-i64 r 120 8) (ffi-write-i64 r 128 16)"
+      "    (chk! \"plan k=6 gemv ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 8)))"
+      "    (ffi-write-i64 r 120 2147483648) (ffi-write-i64 r 128 0) (chk! \"plan k=6 gemv ovf -> -7\" (fx= (call-plan! r o) -7))"
+      "    ;; k=7 q8_0_gemv: output alias rejected, valid accepted"
+      "    (prep-req! r 7 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64)"
+      "    (chk! \"plan k=7 q8_0 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (ffi-write-i64 r 32 2) (chk! \"plan k=7 q8_0 alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=8 embed: invalid id_kind rejected, valid u32/i64 accepted"
+      "    (prep-req! r 8 4096 1024 4096 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16) (ffi-write-i64 r 136 10) (ffi-write-i64 r 144 9)"
+      "    (chk! \"plan k=8 embed bad kind -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 144 2) (chk! \"plan k=8 embed i64 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    ;; k=9 q4_g32_gemv: odd gs rejected, valid accepted"
+      "    (prep-req! r 9 4096 4096 4096 4096) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64) (ffi-write-i64 r 136 3)"
+      "    (chk! \"plan k=9 q4_gemv odd gs -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 136 32) (chk! \"plan k=9 q4_gemv ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    ;; k=10 sdpa: full shape/GQA/overflow/causal checks"
+      "    (prep-req! r 10 131072 131072 131072 131072)"
+      "    (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 8) (ffi-write-i64 r 136 2) (ffi-write-i64 r 144 16)"
+      "    (ffi-write-i64 r 152 32) (ffi-write-i64 r 160 64) (ffi-write-i64 r 168 128) (ffi-write-i64 r 176 1048576000) (ffi-write-i64 r 184 1)"
+      "    (chk! \"plan k=10 sdpa ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 256) (fx= (ffi-read-u32 o 12) 4) (fx= (ffi-read-u32 o 36) 1)))"
+      "    (ffi-write-i64 r 136 0) (chk! \"plan k=10 sdpa H_kv=0 -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 136 3) (chk! \"plan k=10 sdpa H%H_kv!=0 -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 136 2) (ffi-write-i64 r 152 65) (chk! \"plan k=10 sdpa Sk>Sk_cap -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 152 32) (ffi-write-i64 r 120 65536) (ffi-write-i64 r 128 65536)"
+      "    (chk! \"plan k=10 sdpa B*H ovf -> -7\" (fx= (call-plan! r o) -7))"
+      "    ;; k=11 & k=12 FP16 casts: odd n=3 requires alloc_bytes >= 8"
+      "    (prep-req! r 11 16 6 0 0) (ffi-write-i64 r 120 3)"
+      "    (chk! \"plan k=11 cast odd ab=6 -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 80 16) (chk! \"plan k=11 cast odd ab=16 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (prep-req! r 12 6 16 0 0) (ffi-write-i64 r 120 3)"
+      "    (chk! \"plan k=12 cast f16->f32 odd ab=6 -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 72 16) (chk! \"plan k=12 cast f16->f32 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    ;; k=13 copy_strided_f32: valid 3D, dst_s1<n2, dst_s0<plane, oob, UINT64_MAX stride unused vs used, zero-dim, alias"
+      "    (prep-req! r 13 96 96 0 0)"
+      "    (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 3) (ffi-write-i64 r 136 4)"
+      "    (ffi-write-i64 r 144 0) (ffi-write-i64 r 152 12) (ffi-write-i64 r 160 4)"
+      "    (ffi-write-i64 r 168 0) (ffi-write-i64 r 176 12) (ffi-write-i64 r 184 4)"
+      "    (chk! \"plan k=13 c3d ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (ffi-write-i64 r 184 3) (chk! \"plan k=13 c3d dst_s1<n2 -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 184 4) (ffi-write-i64 r 176 11) (chk! \"plan k=13 c3d dst_s0<plane -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 176 12) (ffi-write-i64 r 40 92) (chk! \"plan k=13 c3d oob src -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 40 96) (ffi-write-i64 r 120 1) (ffi-write-i64 r 128 1) (ffi-write-i64 r 136 4)"
+      "    (pu32! r 152 4294967295) (pu32! r 156 4294967295) (pu32! r 184 4294967295) (pu32! r 188 4294967295)"
+      "    (chk! \"plan k=13 c3d unused UINT64_MAX ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 16) 0) (fx= (ffi-read-u32 o 32) 0)))"
+      "    (ffi-write-i64 r 120 2) (chk! \"plan k=13 c3d used UINT64_MAX -> -7\" (fx= (call-plan! r o) -7))"
+      "    (ffi-write-i64 r 120 0) (chk! \"plan k=13 c3d n0=0 -> 1\" (fx= (call-plan! r o) 1))"
+      "    (ffi-write-i64 r 16 1) (chk! \"plan k=13 c3d alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    ;; k=14 q4_g32_gemm: odd gs rejected, valid accepted"
+      "    (prep-req! r 14 16384 16384 16384 16384) (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 64) (ffi-write-i64 r 144 3)"
+      "    (chk! \"plan k=14 q4_gemm odd gs -> -2\" (fx= (call-plan! r o) -2))"
+      "    (ffi-write-i64 r 144 32) (chk! \"plan k=14 q4_gemm ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 8)))"
+      "    (c-free r) (c-free o)) t)"
+      "(def- test-vk-leaves! () -> bool (!io !ffi)"
+      "  (chk! \"rank discrete\" (fx= (c-vk-rank 2) 5))"
+      "  (chk! \"rank integrated\" (fx= (c-vk-rank 1) 4))"
+      "  (chk! \"rank virtual\" (fx= (c-vk-rank 3) 3))"
+      "  (chk! \"rank cpu\" (fx= (c-vk-rank 4) 2))"
+      "  (chk! \"rank other\" (and (fx= (c-vk-rank 0) 1) (fx= (c-vk-rank 99) 1)))"
+      "  (let ((b (c-calloc 4 8)))"
+      "    (chk! \"ids T=0 ok\" (fx= (c-vk-ids b 0 0 10 0) 1))"
+      "    (pu32! b 0 0) (pu32! b 4 9) (chk! \"u32 valid\" (fx= (c-vk-ids b 8 2 10 0) 1))"
+      "    (pu32! b 4 10) (chk! \"u32 == V reject\" (fx= (c-vk-ids b 8 2 10 0) 0))"
+      "    (pu32! b 0 1) (pu32! b 4 4294967295)"
+      "    (chk! \"i32 -1 reject even when V > 2^31\" (fx= (c-vk-ids b 8 2 3000000000 1) 0))"
+      "    (chk! \"u32 0xFFFFFFFF reject for V=3e9\" (fx= (c-vk-ids b 8 2 3000000000 0) 0))"
+      "    (pu32! b 4 2147483648)"
+      "    (chk! \"i32 INT32_MIN reject\" (fx= (c-vk-ids b 8 2 3000000000 1) 0))"
+      "    (chk! \"u32 2^31 ok for V=3e9\" (fx= (c-vk-ids b 8 2 3000000000 0) 1))"
+      "    (ffi-write-i64 b 0 0) (ffi-write-i64 b 8 99)"
+      "    (chk! \"i64 valid\" (fx= (c-vk-ids b 16 2 100 2) 1))"
+      "    (chk! \"i64 T=2^61 on 8B slice rejects without trap\" (fx= (c-vk-ids b 8 2305843009213693952 100 2) 0))"
+      "    (chk! \"u32 T=2^62 on 4B slice rejects without trap\" (fx= (c-vk-ids b 4 4611686018427387904 100 0) 0))"
+      "    (ffi-write-i64 b 8 -1) (chk! \"i64 negative reject\" (fx= (c-vk-ids b 16 2 100 2) 0))"
+      "    (ffi-write-i64 b 8 100) (chk! \"i64 == V reject\" (fx= (c-vk-ids b 16 2 100 2) 0))"
+      "    (chk! \"short slice reject\" (fx= (c-vk-ids b 12 2 200 2) 0)) (c-free b))"
+      "  (test-vk-plan-all15!)"
+      "  (print \"[PASS] Vulkan freestanding Typed Alien-S boundary checks (rank, embed_ids, plan_op all 15 kernels)\") t)")
+    "\n"))
+
+;; Direct Pure-Alien boundary & edge-case tests for Wave 6 Vulkan runtime host/slot/device leaves.
+(def- vk-w6-leaves-src () -> str
+  (string-join
+    (list
+      "(extern-c c-vk-score \"spv_as_vk_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
+      "(extern-c c-vk-ext \"spv_as_vk_has_ext\" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)"
+      "(extern-c c-vk-qfam \"spv_as_vk_compute_family\" ((q c-ptr) (ql i64) (nq i64)) -> i64)"
+      "(extern-c c-vk-mem \"spv_as_vk_pick_memory\" ((m c-ptr) (ml i64)) -> i64)"
+      "(extern-c c-vk-lim \"spv_as_vk_check_limits\" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c c-vk-bsz \"spv_as_vk_buf_size\" ((nb i64) (mr i64)) -> i64)"
+      "(extern-c c-vk-res \"spv_as_vk_resolve\" ((s c-ptr) (sl i64) (h i64)) -> i64)"
+      "(extern-c c-vk-afind \"spv_as_vk_alloc_slot_find\" ((b c-ptr) (bl i64) (ac i64) (ma i64)) -> i64)"
+      "(extern-c c-vk-acmt \"spv_as_vk_alloc_commit\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (ix i64)) -> i64)"
+      "(extern-c c-vk-free \"spv_as_vk_free_slot\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (h i64) (wf i64)) -> i64)"
+      "(extern-c c-vk-pop \"spv_as_vk_pop_occupied\" ((b c-ptr) (bl i64)) -> i64)"
+      "(extern-c c-vk-xfer \"spv_as_vk_validate_xfer\" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)"
+      "(extern-c c-vk-rbuf \"spv_as_vk_resolve_bufs\" ((s c-ptr) (sl i64) (r c-ptr) (rl i64) (no i64)) -> i64)"
+      "(extern-c c-vk-info \"spv_as_vk_pack_info\" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)"
+      "(def- put-str! ((p i64) (off i64) (s str) (i i64)) -> bool !ffi"
+      "  (if (fx>= i (len s)) t (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))"
+      "(def- fill-u8! ((p i64) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-u8 p (fx+ off i) v) (fill-u8! p off (fx+ i 1) n v))))"
+      "(def- fill-4096-slots! ((slots i64) (bmp i64) (hs i64) (i i64)) -> bool (!io !ffi)"
+      "  (if (fx>= i 4096) t"
+      "    (let ((idx (c-vk-afind bmp 528 i 0)))"
+      "      (chk! \"o1_bmp monotonic fill idx==i\" (fx= idx i))"
+      "      (ffi-write-i64 slots (fx* idx 64) (fx+ 100 idx))"
+      "      (ffi-write-i64 hs (fx* idx 8) (c-vk-acmt slots 262144 bmp 528 idx))"
+      "      (fill-4096-slots! slots bmp hs (fx+ i 1)))))"
+      "(def- test-vk-w6-dev! () -> bool (!io !ffi)"
+      "  (chk! \"score api<1.1 -> 0\" (fx= (c-vk-score 4194304 2 0 0) 0))"
+      "  (chk! \"score qf=UINT32_MAX -> 0\" (fx= (c-vk-score 4198400 2 4294967295 0) 0))"
+      "  (chk! \"score mt=UINT32_MAX -> 0\" (fx= (c-vk-score 4198400 2 0 4294967295) 0))"
+      "  (chk! \"score all 5 ranks\" (and (fx= (c-vk-score 4198400 2 0 0) 5) (fx= (c-vk-score 4198400 1 0 0) 4)"
+      "    (fx= (c-vk-score 4198400 3 0 0) 3) (fx= (c-vk-score 4198400 4 0 0) 2) (fx= (c-vk-score 4198400 0 0 0) 1)))"
+      "  (let ((exts (c-calloc 3 260)) (nm (c-calloc 260 1)))"
+      "    (put-str! exts 0 \"VK_KHR_foo\" 0) (put-str! exts 260 \"VK_KHR_portability_subset_x\" 0)"
+      "    (put-str! exts 520 \"VK_KHR_portability_subset\" 0) (put-str! nm 0 \"VK_KHR_portability_subset\" 0)"
+      "    (chk! \"has_ext prefix-only not matched at n=2\" (fx= (c-vk-ext exts 780 2 nm 25) 0))"
+      "    (chk! \"has_ext exact match at idx 2\" (fx= (c-vk-ext exts 780 3 nm 25) 1))"
+      "    (chk! \"has_ext n=5000 clamped safely\" (fx= (c-vk-ext exts 520 5000 nm 25) 0))"
+      "    (fill-u8! exts 0 0 256 65) (fill-u8! nm 0 0 256 65)"
+      "    (chk! \"has_ext 256B non-NUL match\" (fx= (c-vk-ext exts 260 1 nm 256) 1))"
+      "    (ffi-write-u8 nm 255 66)"
+      "    (chk! \"has_ext 256B last-byte mismatch\" (fx= (c-vk-ext exts 260 1 nm 256) 0))"
+      "    (c-free exts) (c-free nm))"
+      "  (let ((qf (c-calloc 3 24)))"
+      "    (pu32! qf 0 1) (pu32! qf 4 4) (pu32! qf 24 2) (pu32! qf 28 0) (pu32! qf 48 6) (pu32! qf 52 2)"
+      "    (chk! \"compute_family skips graphics & zero-count\" (fx= (c-vk-qfam qf 72 3) 2))"
+      "    (chk! \"compute_family nq=2 none -> UINT32_MAX\" (fx= (c-vk-qfam qf 72 2) 4294967295))"
+      "    (chk! \"compute_family bounded by slice len\" (fx= (c-vk-qfam qf 48 100) 4294967295))"
+      "    (c-free qf))"
+      "  (let ((mp (c-calloc 520 1)))"
+      "    (pu32! mp 0 3) (pu32! mp 4 1) (pu32! mp 12 6) (pu32! mp 20 14)"
+      "    (chk! \"pick_memory prefers cached idx 2\" (fx= (c-vk-mem mp 520) 2))"
+      "    (pu32! mp 0 2) (chk! \"pick_memory fallback uncached idx 1\" (fx= (c-vk-mem mp 520) 1))"
+      "    (pu32! mp 0 1) (chk! \"pick_memory none -> UINT32_MAX\" (fx= (c-vk-mem mp 520) 4294967295))"
+      "    (chk! \"pick_memory short slice -> UINT32_MAX\" (fx= (c-vk-mem mp 256) 4294967295))"
+      "    (c-free mp))"
+      "  (let ((lim (c-calloc 504 1)) (caps (c-calloc 3 4)))"
+      "    (pu32! lim 32 40) (pu32! lim 36 4096) (pu32! lim 216 2048)"
+      "    (pu32! lim 220 0) (pu32! lim 224 100000) (pu32! lim 232 256) (pu32! lim 236 64) (pu32! lim 240 16)"
+      "    (chk! \"check_limits ok + clamps caps\" (and (fx= (c-vk-lim lim 504 caps 12) 1)"
+      "      (fx= (ffi-read-u32 caps 0) 4096) (fx= (ffi-read-u32 caps 4) 65535) (fx= (ffi-read-u32 caps 8) 65535)))"
+      "    (pu32! lim 32 39) (chk! \"check_limits pc<40 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 32 40)"
+      "    (pu32! lim 216 2047) (chk! \"check_limits shmem<2048 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 216 2048)"
+      "    (pu32! lim 232 255) (chk! \"check_limits wg_inv<256 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 232 256)"
+      "    (pu32! lim 236 63) (chk! \"check_limits wg_sz0<64 fails\" (fx= (c-vk-lim lim 504 caps 12) 0)) (pu32! lim 236 64)"
+      "    (pu32! lim 240 15) (chk! \"check_limits wg_sz1<16 fails\" (fx= (c-vk-lim lim 504 caps 12) 0))"
+      "    (c-free lim) (c-free caps))"
+      "  (chk! \"buf_size 0/1/16/17\" (and (fx= (c-vk-bsz 0 1024) 16) (fx= (c-vk-bsz 1 1024) 16) (fx= (c-vk-bsz 16 1024) 16) (fx= (c-vk-bsz 17 1024) 32)))"
+      "  (chk! \"buf_size max_range & overflow & INT64_MAX\" (and (fx= (c-vk-bsz 100 100) -3) (fx= (c-vk-bsz 96 100) 96)"
+      "    (fx= (c-vk-bsz -1 1024) -7) (fx= (c-vk-bsz -15 1024) -7) (fx= (c-vk-bsz -16 1024) -3) (fx= (c-vk-bsz 0 15) -3)"
+      "    (fx= (c-vk-bsz 9223372036854775807 9223372036854775807) -3)))"
+      "  t)"
+      "(def- test-vk-w6-slots! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 4096 64)) (bmp (c-calloc 66 8)) (hs (c-calloc 4096 8))"
+      "        (req (c-calloc 24 8)) (props (c-calloc 824 1)) (meta (c-calloc 160 1)) (info (c-calloc 440 1)))"
+      "    (chk! \"alloc_slot_find empty->0 & max_allocs cap\" (and (fx= (c-vk-afind bmp 528 0 0) 0)"
+      "      (fx= (c-vk-afind bmp 528 0 2) 0) (fx= (c-vk-afind bmp 528 1 2) -1) (fx= (c-vk-afind bmp 520 0 0) -2)))"
+      "    (chk! \"pop_occupied empty & short -> -1\" (and (fx= (c-vk-pop bmp 528) -1) (fx= (c-vk-pop bmp 520) -1)))"
+      "    (let ((h0 (c-vk-acmt slots 262144 bmp 528 0)))"
+      "      (chk! \"alloc_commit slot0 gen1\" (fx= h0 4096))"
+      "      (chk! \"resolve rejects buf==0\" (fx= (c-vk-res slots 262144 h0) -1))"
+      "      (ffi-write-i64 slots 0 999) (ffi-write-i64 slots 16 64) (ffi-write-i64 slots 24 64)"
+      "      (chk! \"resolve valid->0\" (fx= (c-vk-res slots 262144 h0) 0))"
+      "      (chk! \"resolve forged top bits rejected\" (and (fx= (c-vk-res slots 262144 0) -1)"
+      "        (fx= (c-vk-res slots 262144 -1) -1) (fx= (c-vk-res slots 262144 (+ h0 1152921504606846976)) -1)))"
+      "      (chk! \"xfer n=0 null ok, n>0 null reject, oob reject, ok->0\""
+      "        (and (fx= (c-vk-xfer slots 262144 h0 0 0) 4096) (fx= (c-vk-xfer slots 262144 h0 16 0) -2)"
+      "             (fx= (c-vk-xfer slots 262144 h0 65 1) -2) (fx= (c-vk-xfer slots 262144 h0 -1 1) -2)"
+      "             (fx= (c-vk-xfer slots 262144 h0 64 1) 0)))"
+      "      (ffi-write-i64 slots 16 -2)"
+      "      (chk! \"xfer logical_bytes>=2^63 unsigned compare\" (and (fx= (c-vk-xfer slots 262144 h0 -3 1) 0)"
+      "        (fx= (c-vk-xfer slots 262144 h0 -1 1) -2) (fx= (c-vk-xfer slots 262144 h0 64 1) 0)))"
+      "      (ffi-write-i64 slots 16 64)"
+      "      (ffi-write-i64 slots 128 888) (ffi-write-i64 slots 144 128) (ffi-write-i64 slots 152 128)"
+      "      (let ((h2 (c-vk-acmt slots 262144 bmp 528 2)))"
+      "        (zero-buf! req 0 24) (ffi-write-i64 req 8 h0) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 h2)"
+      "        (let ((pk (c-vk-rbuf slots 262144 req 192 (fxor 3 (fxshl 2 8)))))"
+      "          (chk! \"resolve_bufs packs [0, 4096(dummy), 2] & populates lb/ab\""
+      "            (and (fx= (fxand pk 8191) 0) (fx= (fxand (fxshr pk 13) 8191) 4096)"
+      "                 (fx= (fxand (fxshr pk 26) 8191) 2) (fx= (ffi-read-i64 req 40) 64) (fx= (ffi-read-i64 req 56) 128))))"
+      "        (chk! \"resolve_bufs nbufs>4 & short req -> -2\""
+      "          (and (fx= (c-vk-rbuf slots 262144 req 192 5) -2) (fx= (c-vk-rbuf slots 262144 req 184 3) -2)))"
+      "        (ffi-write-i64 req 16 12345)"
+      "        (chk! \"resolve_bufs bad handle -> -6\" (fx= (c-vk-rbuf slots 262144 req 192 3) -6)))"
+      "      (chk! \"free_slot normal -> 0 & frees bmp bit 0\" (and (fx= (c-vk-free slots 262144 bmp 528 h0 0) 0) (fx= (c-vk-afind bmp 528 0 0) 0)))"
+      "      (let ((h0b (c-vk-acmt slots 262144 bmp 528 0)))"
+      "        (chk! \"free_slot wait_failed -> 4096, retires slot, re-free -> -6\""
+      "          (and (fx= (c-vk-free slots 262144 bmp 528 h0b 1) 4096) (fx= (c-vk-res slots 262144 h0b) -1)"
+      "               (fx= (c-vk-free slots 262144 bmp 528 h0b 0) -6) (fx= (c-vk-afind bmp 528 0 0) 1)))))"
+      "    (ffi-write-i64 slots 96 281474976710655)"
+      "    (chk! \"alloc_commit gen wraparound skips 0 -> gen 1\" (fx= (c-vk-acmt slots 262144 bmp 528 1) 4097))"
+      "    ;; O(1) pop_occupied over sparse live + retired slots across word boundaries (0, 1, 2, 63, 64, 4095)"
+      "    (c-vk-acmt slots 262144 bmp 528 63) (c-vk-acmt slots 262144 bmp 528 64) (c-vk-acmt slots 262144 bmp 528 4095)"
+      "    (chk! \"pop_occupied visits retired+live in order & clears nonempty summary\""
+      "      (and (fx= (c-vk-pop bmp 528) 0) (fx= (c-vk-pop bmp 528) 1) (fx= (c-vk-pop bmp 528) 2)"
+      "           (fx= (c-vk-pop bmp 528) 63) (fx= (c-vk-pop bmp 528) 64) (fx= (c-vk-pop bmp 528) 4095)"
+      "           (fx= (c-vk-pop bmp 528) -1) (fx= (ffi-read-i64 bmp 512) 0) (fx= (ffi-read-i64 bmp 520) 0)"
+      "           (fx= (c-vk-afind bmp 528 0 0) 0)))"
+      "    ;; O(1) two-level bitmap exhaustive 4096-slot fill, full->-2, lowest-index reuse across word boundaries"
+      "    (zero-buf! slots 0 32768) (zero-buf! bmp 0 66)"
+      "    (fill-4096-slots! slots bmp hs 0)"
+      "    (chk! \"o1_bmp full 4096 -> -2\" (fx= (c-vk-afind bmp 528 4096 0) -2))"
+      "    (chk! \"o1_bmp free 137 & 63 -> returns lowest (63) then 137\""
+      "      (and (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 137 8)) 0) 137)"
+      "           (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 63 8)) 0) 63)"
+      "           (fx= (c-vk-afind bmp 528 4094 0) 63)))"
+      "    (c-vk-acmt slots 262144 bmp 528 63)"
+      "    (chk! \"o1_bmp next free is 137\" (fx= (c-vk-afind bmp 528 4095 0) 137))"
+      "    (pu32! props 0 4198400) (pu32! props 8 4318) (pu32! props 12 99) (pu32! props 16 2) (pu32! props 324 1048576)"
+      "    (put-str! props 20 \"AlienTestGPU\" 0) (put-str! meta 0 \"libvulkan.so.1\" 0)"
+      "    (ffi-write-i64 meta 128 3) (ffi-write-i64 meta 136 4096) (ffi-write-i64 meta 144 77) (pu32! meta 152 0)"
+      "    (chk! \"pack_info short slices -> -2\" (and (fx= (c-vk-info info 432 props 824 meta 160) -2)"
+      "      (fx= (c-vk-info info 440 props 320 meta 160) -2) (fx= (c-vk-info info 440 props 824 meta 152) -2)))"
+      "    (chk! \"pack_info ok & fields match\""
+      "      (and (fx= (c-vk-info info 440 props 824 meta 160) 0) (fx= (ffi-read-u8 info 0) 65)"
+      "           (fx= (ffi-read-u8 info 256) 108) (fx= (ffi-read-u32 info 384) 4198400)"
+      "           (fx= (ffi-read-i64 info 400) 1048576) (fx= (ffi-read-u8 info 408) 1)"
+      "           (fx= (ffi-read-i64 info 416) 3) (fx= (ffi-read-i64 info 424) 4096) (fx= (ffi-read-i64 info 432) 77)))"
+      "    (pu32! meta 152 1) (c-vk-info info 440 props 824 meta 160)"
+      "    (chk! \"pack_info lost->available=0\" (fx= (ffi-read-u8 info 408) 0))"
+      "    (c-free slots) (c-free bmp) (c-free hs) (c-free req) (c-free props) (c-free meta) (c-free info))"
+      "  (print \"[PASS] Wave 6 Vulkan freestanding leaves (dev_score, has_ext, qfam, mem, limits, buf_size, O(1) slots, xfer, resolve_bufs, pack_info)\") t)")
+    "\n"))
+
+;; AlienServe FSM freestanding leaf boundary checks + entrypoint.
+(def- fsm-driver-src () -> str
+  (string-join
+    (list
+      "(def- test-fsm-leaves! () -> bool (!io !ffi)"
+      "  (let ((hbuf (c-calloc 2 8)))"
+      "    (ffi-write-i64 hbuf 0 7) (ffi-write-i64 hbuf 8 42)"
+      "    (let ((h1 (c-fsm-hash hbuf 16)))"
+      "      (ffi-write-i64 hbuf 8 43) (chk! \"fnv1a differs on change\" (not (= h1 (c-fsm-hash hbuf 16)))))"
+      "    (c-free hbuf))"
+      "  (let ((csr (c-calloc 8 4)) (bs (c-calloc 1 8)) (ms (c-calloc 28 1)))"
+      "    (pu32! csr 0 3) (pu32! csr 4 2) (pu32! csr 8 0) (pu32! csr 12 1) (pu32! csr 16 2) (pu32! csr 20 2)"
+      "    (pu32! csr 24 1) (pu32! csr 28 2)"
+      "    (ffi-write-i64 bs 0 0) (ffi-write-i64 ms 0 -1) (ffi-write-i64 ms 8 0)"
+      "    (chk! \"eps zero-work UINT64_MAX > max_work=0 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 -1) (ffi-write-i64 ms 8 0)"
+      "    (chk! \"eps UINT64_MAX work with max_work=0 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 1)"
+      "    (chk! \"eps work-cap=1 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 10)"
+      "    (chk! \"eps work-cap=10 ok\" (and (fx= (c-fsm-eps csr 32 bs 8 ms 28) 1) (fx= (ffi-read-i64 bs 0) 7)))"
+      "    (pu32! csr 12 9) (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0)"
+      "    (chk! \"eps bad csr offsets fail closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (c-free csr) (c-free bs) (c-free ms))"
+      "  (let ((csr (c-calloc 75 4)) (bs (c-calloc 2 8)) (ms (c-calloc (fx+ 16 (fx* 70 4)) 1)))"
+      "    (pu32! csr 0 70) (pu32! csr 4 2)"
+      "    (fill-u32-const! csr 8 0 64 0) (pu32! csr (fx+ 8 (fx* 64 4)) 1) (fill-u32-const! csr 8 65 71 2)"
+      "    (pu32! csr (fx+ 8 (fx* 71 4)) 64) (pu32! csr (fx+ 8 (fx* 72 4)) 69)"
+      "    (ffi-write-u8 bs 7 128) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 10)"
+      "    (chk! \"eps bit63->64->69 ok\" (fx= (c-fsm-eps csr 300 bs 16 ms (fx+ 16 (fx* 70 4))) 1))"
+      "    (chk! \"eps word1 has bits 0 and 5 (33)\" (fx= (ffi-read-i64 bs 8) 33))"
+      "    (c-free csr) (c-free bs) (c-free ms))"
+      "  (let ((csr (c-calloc 11 4)) (bs (c-calloc 1 8)) (ob (c-calloc (fx+ 528 (fx* 256 8)) 1)))"
+      "    (pu32! csr 0 3) (pu32! csr 4 2) (pu32! csr 8 0) (pu32! csr 12 2) (pu32! csr 16 2) (pu32! csr 20 2)"
+      "    (pu32! csr 24 3) (pu32! csr 28 0) (pu32! csr 32 0)"
+      "    (pu32! csr 36 (fxor (fxshl 97 24) 1)) (pu32! csr 40 (fxor (fxshl 98 24) 2))"
+      "    (ffi-write-i64 bs 0 0) (ffi-write-i64 ob 0 -1) (ffi-write-i64 ob 8 0)"
+      "    (chk! \"step zero-work UINT64_MAX > max_work=0 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ob 0 -1) (ffi-write-i64 ob 8 0)"
+      "    (chk! \"step UINT64_MAX work with max_work=0 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 4)"
+      "    (chk! \"step eps_deg+sym_deg=5 rejects at max_work=4\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (chk! \"step work-cap cleared flag 'a'\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "    (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 5)"
+      "    (let ((na (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8)))))"
+      "      (chk! \"step n_act==2 at exact max_work=5\" (fx= na 2))"
+      "      (chk! \"step work==5\" (fx= (ffi-read-i64 ob 0) 5))"
+      "      (chk! \"step active[0]=='a'\" (fx= (ffi-read-u8 ob 272) 97))"
+      "      (chk! \"step active[1]=='b'\" (fx= (ffi-read-u8 ob 273) 98))"
+      "      (chk! \"step next['a']==bit1\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 97 8))) 2))"
+      "      (chk! \"step next['b']==bit2\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 98 8))) 4))"
+      "      (chk! \"step cleared active_flag['a']\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "      (chk! \"step cleared active_flag['b']\" (fx= (ffi-read-u8 ob (fx+ 16 98)) 0)))"
+      "    (ffi-write-i64 bs 0 3) (pu32! csr 16 1) (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 20)"
+      "    (chk! \"step bad CSR on state 1 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (chk! \"step bad CSR cleaned flag 'a'\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "    (chk! \"step bad CSR cleaned flag 'b'\" (fx= (ffi-read-u8 ob (fx+ 16 98)) 0))"
+      "    (c-free csr) (c-free bs) (c-free ob))"
+      "  (let ((csr (c-calloc 144 4)) (bs (c-calloc 2 8)) (ob (c-calloc (fx+ 528 (fx* 256 16)) 1)))"
+      "    (pu32! csr 0 70) (pu32! csr 4 1)"
+      "    (fill-u32-const! csr 8 0 64 0) (fill-u32-const! csr 8 64 71 1)"
+      "    (pu32! csr (fx+ 8 (fx* 141 4)) (fxor (fxshl 122 24) 64))"
+      "    (ffi-write-u8 bs 7 128) (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 10)"
+      "    (let ((na (c-fsm-step csr 576 bs 16 ob (fx+ 528 (fx* 256 16)))))"
+      "      (chk! \"step bit63->64 n_act==1\" (fx= na 1))"
+      "      (chk! \"step bit63->64 byte=='z'\" (fx= (ffi-read-u8 ob 272) 122))"
+      "      (chk! \"step bit63->64 word0==0\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 122 16))) 0))"
+      "      (chk! \"step bit63->64 word1==1\" (fx= (ffi-read-i64 ob (fx+ (fx+ 528 (fx* 122 16)) 8)) 1)))"
+      "    (c-free csr) (c-free bs) (c-free ob))"
+      "  (let ((hn (c-calloc 6 2)) (wk (c-calloc 128 1)) (mr (c-calloc 18 1)))"
+      "    (pu16! hn 0 1) (pu16! hn 2 65535) (pu16! hn 4 65534) (pu16! hn 6 65535) (pu16! hn 8 65535) (pu16! hn 10 65535)"
+      "    (pu32! mr 0 3) (pu32! mr 4 2)"
+      "    (let ((ls (c-fsm-ptl hn 12 wk 128 mr 18)))"
+      "      (chk! \"prune_tok_live sparse live_S==2\" (fx= ls 2))"
+      "      (chk! \"remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"remap[1]==1\" (fx= (ffi-read-u16 mr 14) 1))"
+      "      (chk! \"remap[2]==DEAD(0xFFFF)\" (fx= (ffi-read-u16 mr 16) 65535)))"
+      "    (pu16! hn 4 65535) (chk! \"prune_tok_live sparse all dead -> 0\" (fx= (c-fsm-ptl hn 12 wk 128 mr 18) 0))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (let ((hn (c-calloc 70 2)) (wk (c-calloc 1200 1)) (mr (c-calloc 152 1)))"
+      "    (fill-chain! hn 0 70) (pu32! mr 0 70) (pu32! mr 4 1)"
+      "    (let ((ls (c-fsm-ptl hn 140 wk 1200 mr 152)))"
+      "      (chk! \"prune_tok_live sparse S=70 V=1 chain live_S==70\" (fx= ls 70))"
+      "      (chk! \"chain remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"chain remap[69]==69\" (fx= (ffi-read-u16 mr (fx+ 12 (fx* 69 2))) 69)))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (let ((hn (c-calloc 15 2)) (wk (c-calloc 128 1)) (mr (c-calloc 18 1)))"
+      "    (pu16! hn 0 65535) (pu16! hn 2 1) (pu16! hn 4 65535) (pu16! hn 6 65535) (pu16! hn 8 65535)"
+      "    (pu16! hn 10 65535) (pu16! hn 12 65535) (pu16! hn 14 65534) (pu16! hn 16 65535) (pu16! hn 18 65535)"
+      "    (pu16! hn 20 65535) (pu16! hn 22 65535) (pu16! hn 24 65535) (pu16! hn 26 65535) (pu16! hn 28 65535)"
+      "    (pu32! mr 0 3) (pu32! mr 4 5)"
+      "    (let ((ls (c-fsm-ptl hn 30 wk 128 mr 18)))"
+      "      (chk! \"prune_tok_live dense S=3 V=5 live_S==2\" (fx= ls 2))"
+      "      (chk! \"dense remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"dense remap[1]==1\" (fx= (ffi-read-u16 mr 14) 1))"
+      "      (chk! \"dense remap[2]==DEAD\" (fx= (ffi-read-u16 mr 16) 65535)))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (print \"[PASS] AlienServe FSM freestanding Typed Alien-S boundary checks (hash, eps, step, tok_live)\") t)"
+      "(def main () -> i64 (!io !ffi) (test-vk-leaves!) (test-vk-w6-dev!) (test-vk-w6-slots!) (test-fsm-leaves!) 0)"
+      "")
+    "\n"))
+
+;; Minimal C11 probe verifying PTX-only (no-SPIR-V) rt_vulkan_embed_ids_ok handles unaligned +1B buffers safely.
+(def- vk-nospv-probe-src () -> str
+  (string-join
+    (list
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include \"ext/ml/rt_vulkan_ops.h\""
+      "int main(void) {"
+      "  _Alignas(8) uint8_t raw[32]; memset(raw, 0, sizeof(raw));"
+      "  int64_t v64 = 7; memcpy(raw + 1, &v64, 8);"
+      "  if (!rt_vulkan_embed_ids_ok(raw + 1, 1, 8, RT_VULKAN_ID_I64)) return 1;"
+      "  if (rt_vulkan_embed_ids_ok(raw + 1, 1, 7, RT_VULKAN_ID_I64)) return 2;"
+      "  int32_t v32 = -1; memcpy(raw + 1, &v32, 4);"
+      "  if (rt_vulkan_embed_ids_ok(raw + 1, 1, 3000000000u, RT_VULKAN_ID_I32)) return 3;"
+      "  uint32_t u32 = 0; memcpy(raw + 1, &u32, 4);"
+      "  if (!rt_vulkan_embed_ids_ok(raw + 1, 1, 1, RT_VULKAN_ID_U32)) return 4;"
+      "  if (rt_vulkan_add_f32(NULL, 1, 2, 3, 4) != RT_VULKAN_ERR_BAD_HANDLE) return 5;"
+      "  if (rt_vulkan_rmsnorm_f32(NULL, 1, 0, 3, 1, 4, 1e-5f) != RT_VULKAN_ERR_BAD_HANDLE) return 6;"
+      "  if (rt_vulkan_copy_strided_f32(NULL, 1, 2, NULL) != RT_VULKAN_ERR_BAD_HANDLE) return 7;"
+      "  return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Minimal C++17 host probe verifying as_fsm.h build_dfa accepts 472 and rejects 473 anyOf number alternatives.
+(def- fsm-host-probe-src () -> str
+  (string-join
+    (list
+      "#include <cstdio>"
+      "#include <string>"
+      "#include \"ext/ml/serve/as_fsm.h\""
+      "static bool run_anyof(int k) {"
+      "  std::string sch = \"{\\\"anyOf\\\":[\";"
+      "  for (int i = 0; i < k; ++i) { if (i) sch += ','; sch += \"{\\\"type\\\":\\\"number\\\"}\"; }"
+      "  sch += \"]}\";"
+      "  as_fsm::JVal jv; as_fsm::JParser jp{sch.c_str(), sch.c_str() + sch.size(), 0};"
+      "  if (!jp.parse_val(jv)) return false;"
+      "  as_fsm::NfaBuilder nb; int s = nb.new_state(), a = nb.new_state();"
+      "  as_fsm::ByteDfa dfa;"
+      "  return nb.compile_schema_node(jv, s, a, 0) && nb.build_dfa(s, a, dfa);"
+      "}"
+      "int main() { return (run_anyof(472) && !run_anyof(473)) ? 0 : 1; }"
+      "")
+    "\n"))
+
+;; Minimal stub cuda_runtime.h for host-only as_fsm.h NfaBuilder::build_dfa compilation.
+(def- cuda-stub-h () -> str
+  (string-join
+    (list
+      "#pragma once"
+      "#include <cstdlib>"
+      "#include <cstring>"
+      "typedef int cudaError_t; typedef void* cudaStream_t;"
+      "#define cudaSuccess 0"
+      "template <typename T> static inline cudaError_t cudaMalloc(T** p, size_t n) { *p = (T*)malloc(n); return 0; }"
+      "static inline cudaError_t cudaFree(void* p) { free(p); return 0; }"
+      "static inline cudaError_t cudaMemset(void* p, int v, size_t n) { memset(p, v, n); return 0; }"
+      "static inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, int k) { (void)k; memcpy(d,s,n); return 0; }"
+      "static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return 0; }"
+      "#define cudaMemcpyHostToDevice 1"
+      "")
+    "\n"))
+
+;; Probes whether `cc` supports an alignment UBSan trap flag on a minimal stub program.
+;; Returns the supported trap flag string, or "" if neither trap flag is supported.
+(def- probe-align-trap-flag! ((cc str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((stub (sh/path-join tmp "ubsan_flag_probe.c"))
+         (exe (sh/path-join tmp "ubsan_flag_probe"))
+         (_w (write-file stub "int main(void){return 0;}\n"))
+         (f1 "-fsanitize-undefined-trap-on-error")
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-fsanitize=alignment" f1 stub "-o" exe) "")))
+    (if (fx= (at r1 0) 0)
+      f1
+      (let* ((f2 "-fsanitize-trap=alignment")
+             (r2 (sh/exec-cmd (list cc "-std=c11" "-fsanitize=alignment" f2 stub "-o" exe) "")))
+        (if (fx= (at r2 0) 0) f2 "")))))
+
+;; Runs the PTX-only (no-SPIR-V) unaligned embed-id host probe under trapping alignment UBSan.
+;; Checks flag support on a minimal stub first so real C build errors fail closed instead of skipping.
+(def- run-vk-nospv-probe! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+  (let ((trap-flag (probe-align-trap-flag! cc tmp)))
+    (if (fx= (len trap-flag) 0)
+      (progn (print "[SKIP] PTX-only rt_vulkan_embed_ids_ok alignment UBSan check: compiler lacks alignment trap flags") t)
+      (let* ((src (sh/path-join tmp "vk_nospv.c"))
+             (exe (sh/path-join tmp "vk_nospv"))
+             (_w (write-file src (vk-nospv-probe-src)))
+             (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-fsanitize=alignment" trap-flag
+                                    "-I." src "ext/ml/rt_vulkan_ops.c" "-o" exe "-ldl" "-lm") "")))
+        (if (not (fx= (at rc 0) 0))
+          (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok build failed: " (at rc 2))) nil)
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] PTX-only (no-SPIR-V) rt_vulkan_embed_ids_ok unaligned +1B trapping alignment UBSan check") t)
+              (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok alignment probe: " (at rr 2))) nil))))))))
+
+;; Minimal C11 probe verifying RT_VK_CHK evaluates failing Vulkan create calls exactly once (no double-call leak).
+(def- vk-chk-single-eval-src () -> str
+  (string-join
+    (list
+      "#include \"ext/ml/rt_vulkan_ops.c\""
+      "static int g_cb_calls = 0;"
+      "static VkResult fake_create_buf(VkDevice d, const VkBufferCreateInfo *ci, const void *al, VkBuffer *out) {"
+      "  (void)d; (void)ci; (void)al; g_cb_calls++;"
+      "  if (g_cb_calls == 1) { *out = (VkBuffer)0xCAFEu; return (VkResult)-2; }"
+      "  *out = (VkBuffer)0xBEEFu; return VK_SUCCESS;"
+      "}"
+      "int main(void) {"
+      "  RtVulkanCtx *ctx = (RtVulkanCtx *)calloc(1, sizeof(*ctx));"
+      "  if (!ctx) return 1;"
+      "  ctx->device = (VkDevice)(uintptr_t)0x1u;"
+      "  ctx->props.limits.maxStorageBufferRange = 1048576u;"
+      "  ctx->fn.vkCreateBuffer = fake_create_buf;"
+      "  uint64_t h = 99;"
+      "  RtVulkanStatus st = rt_vulkan_alloc(ctx, 64, &h);"
+      "  int bad = (st != RT_VULKAN_ERR_OOM || g_cb_calls != 1 || h != 0 ||"
+      "             ctx->slots[0].buf != VK_NULL_HANDLE || ctx->meta.active_handles != 0 ||"
+      "             strstr(ctx->last_err, \"-2\") == NULL);"
+      "  free(ctx); return bad ? 2 : 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Runs the RT_VK_CHK single-evaluation host probe against ext/ml/rt_vulkan_ops.c + vulkan_spirv_leaves.o.
+(def- run-vk-chk-probe! ((cc str) (tmp str) (vk-o str)) -> bool (!io !fs !exec)
+  (let* ((sdir (sh/path-join tmp "vk_stub_inc"))
+         (_m (sh/mkdir-p sdir))
+         (_h (write-file (sh/path-join sdir "rt_vulkan_spirv_gen.h")
+                         (string-join
+                           (list
+                             "static const uint32_t rt_spv_stub_w[1] = {0};"
+                             "static const uint32_t *const rt_spv_gen_words[15] = { rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w, rt_spv_stub_w };"
+                             "static const size_t rt_spv_gen_nwords[15] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };"
+                             "static const uint8_t rt_spv_gen_op_meta[256] = {0};"
+                             "static const uint8_t rt_spv_gen_op_idmode[256] = {0};")
+                           "\n")))
+         (src (sh/path-join tmp "vk_chk_probe.c"))
+         (exe (sh/path-join tmp "vk_chk_probe"))
+         (_w (write-file src (vk-chk-single-eval-src)))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-DALIEN_ML_HAVE_GENERATED_SPIRV=1" (cat "-I" sdir) "-I."
+                                src vk-o "-o" exe "-ldl" "-lm") "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] RT_VK_CHK single-eval probe build failed: " (at rc 2))) nil)
+      (let ((rr (sh/exec-cmd (list exe) "")))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[PASS] Host rt_vulkan_ops.c RT_VK_CHK single-evaluation failure probe") t)
+          (progn (print-err (cat "[FAIL] RT_VK_CHK single-eval probe: " (at rr 2))) nil))))))
+
+;; Runs the host-level as_fsm.h 472-accept / 473-reject anyOf DFA work-cap regression when a C++ compiler exists.
+(def- run-fsm-host-probe! ((tmp str) (fsm-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))))
+    (if (null cxx)
+      (progn (print "[SKIP] host as_fsm.h 472/473 anyOf probe: no C++ compiler found") t)
+      (let* ((sdir (sh/path-join tmp "stub"))
+             (src (sh/path-join tmp "fsm_host.cpp"))
+             (exe (sh/path-join tmp "fsm_host"))
+             (_m (sh/mkdir-p sdir))
+             (_h (write-file (sh/path-join sdir "cuda_runtime.h") (cuda-stub-h)))
+             (_c (write-file src (fsm-host-probe-src)))
+             (rc (sh/exec-cmd (list (str cxx) "-std=c++17" "-O2" (cat "-I" sdir) "-I."
+                                    src fsm-o "-o" exe "-pthread") ""))
+             (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc)))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[PASS] Host as_fsm.h anyOf 472-accept / 473-reject DFA work-cap parity") t)
+          (progn (print-err (cat "[FAIL] Host as_fsm.h 472/473 probe: " (at rr 2))) nil))))))
+
+;; Counts lines matching run_ml_tests.aln's parent [SKIP] tally rule: (s/starts-with (s/trim line) "[SKIP]").
+(def- count-parent-skips ((lines (list str)) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]") (count-parent-skips (cdr lines) (fx+ n 1)))
+    (t (count-parent-skips (cdr lines) n))))
+
+;; Regression for m13_ffi_inproc_rt_test.aln relay formatting against run_ml_tests.aln's parent [SKIP] tally:
+;; verifies stdout partial skips, stderr partial skips, and full skips all remain [SKIP]-leading with the
+;; job label placed after [SKIP] (neither dropped nor double-counted).
+(def- run-m13-skip-tally-probe! ((ar str)) -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list ar "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln" "--self-check-relay") ""))
+         (out (cat (at r 1) "\n" (at r 2)))
+         (lines (s/split-lines out))
+         (nskips (count-parent-skips lines 0))
+         (ok (and (fx= (at r 0) 0)
+                  (s/contains (at r 1) "[PASS] m13_relay_self_check")
+                  (fx= nskips 3)
+                  (s/contains out "[SKIP] [partial-job] q4-vnni: CPU lacks AVX-512 VNNI")
+                  (s/contains out "[SKIP] [partial-job stderr] bf16-prepack: CPU lacks AVX-512 BF16")
+                  (s/contains out "[SKIP] [full-skip-job] m19_w32b_bigo_ffi_test: timeout not found"))))
+    (if ok
+      (progn (print "[PASS] m13 relay & run_ml_tests parent [SKIP] tally regression (stdout+stderr partial & full skips)") t)
+      (progn (print-err (cat "[FAIL] m13 relay parent [SKIP] tally regression (rc=" (str (at r 0))
+                             " nskips=" (str nskips) "): " out))
+             nil))))
+
+;; Minimal C11 probe exercising mock_libcublas.so + mock_libcublas_fs.o across immediate aliasing,
+;; CUDA Graph capture snapshots, INT64_MAX/MIN unused strides, non-contracted IEEE-754 rounding,
+;; NaN short-circuits, negative strides, F16/BF16 GemmEx, and 4-row blocking tails (run natively and under Memcheck).
+(def- mock-cublas-probe-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#if defined(__linux__)"
+      "#include <sys/mman.h>"
+      "#endif"
+      "typedef void *H; typedef void *S; typedef void *G; typedef int CUr;"
+      "typedef int (*cr_t)(H *); typedef int (*ds_t)(H); typedef int (*ss_t)(H, S);"
+      "typedef int (*sg_t)(H, int, int, int, int, int, const float *, const float *, int, const float *, int, const float *, float *, int);"
+      "typedef int (*dg_t)(H, int, int, int, int, int, const double *, const double *, int, const double *, int, const double *, double *, int);"
+      "typedef int (*sgsb_t)(H, int, int, int, int, int, const float *, const float *, int, long long, const float *, int, long long, const float *, float *, int, long long, int);"
+      "typedef int (*dgsb_t)(H, int, int, int, int, int, const double *, const double *, int, long long, const double *, int, long long, const double *, double *, int, long long, int);"
+      "typedef int (*gex_t)(H, int, int, int, int, int, const void *, const void *, int, int, const void *, int, int, const void *, void *, int, int, int, int);"
+      "typedef int (*gexsb_t)(H, int, int, int, int, int, const void *, const void *, int, int, long long, const void *, int, int, long long, const void *, void *, int, int, long long, int, int, int);"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 3) return 1;"
+      "  void *cu = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);"
+      "  void *bl = dlopen(argv[2], RTLD_NOW);"
+      "  if (!cu || !bl) return 2;"
+      "  H h = NULL; cr_t cr = dlsym(bl, \"cublasCreate_v2\"); ds_t ds = dlsym(bl, \"cublasDestroy_v2\");"
+      "  ss_t set_s = dlsym(bl, \"cublasSetStream_v2\"); sg_t sg = dlsym(bl, \"cublasSgemm_v2\");"
+      "  dg_t dg = dlsym(bl, \"cublasDgemm_v2\"); sgsb_t sgsb = dlsym(bl, \"cublasSgemmStridedBatched\");"
+      "  dgsb_t dgsb = dlsym(bl, \"cublasDgemmStridedBatched\"); gex_t gex = dlsym(bl, \"cublasGemmEx\");"
+      "  gexsb_t gexsb = dlsym(bl, \"cublasGemmStridedBatchedEx\");"
+      "  if (!cr || !ds || !set_s || !sg || !dg || !sgsb || !dgsb || !gex || !gexsb || cr(&h) != 0) return 3;"
+      "  /* 1. Default-stream immediate batched aliasing: alpha points to C[0] -> [12, 144] */"
+      "  { float *A = malloc(8), *B = malloc(8), *C = malloc(8); float be = 0.0f;"
+      "    A[0]=2.f; A[1]=3.f; B[0]=3.f; B[1]=4.f; C[0]=2.f; C[1]=5.f;"
+      "    if (sgsb(h,0,0,1,1,1,&C[0],A,1,1,B,1,1,&be,C,1,1,2)!=0 || C[0]!=12.f || C[1]!=144.f) return 10;"
+      "    free(A); free(B); free(C); }"
+      "  /* 2. INT64_MAX/MIN unused strides + wide >= 2^52 mapped stride on LA57 hosts */"
+      "  { float *A = calloc(4,4), *B = calloc(4,4), *C = calloc(8,4); float a1=1.f, a0=0.f, be=2.f;"
+      "    for (int i=0;i<8;i++) C[i]=(float)(i+1);"
+      "    if (sgsb(h,0,0,2,2,0,&a1,A,2,LLONG_MAX,B,2,LLONG_MIN,&be,C,2,4,2)!=0) return 11;"
+      "    for (int i=0;i<8;i++) if (C[i]!=2.f*(float)(i+1)) return 12;"
+      "    if (sgsb(h,0,0,2,2,2,&a0,A,2,LLONG_MAX,B,2,LLONG_MIN,&be,C,2,4,2)!=0) return 13;"
+      "    for (int i=0;i<8;i++) if (C[i]!=4.f*(float)(i+1)) return 14;"
+      "    free(A); free(B); free(C);"
+      "#if defined(__linux__) && defined(MAP_FIXED_NOREPLACE)"
+      "    uintptr_t a0p = (uintptr_t)1 << 50, sp = (uintptr_t)1 << 54;"
+      "    float *p0 = mmap((void *)a0p, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0);"
+      "    float *p1 = (p0 == (float *)a0p) ? mmap((void *)(a0p + sp), 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0) : MAP_FAILED;"
+      "    if (p0 == (float *)a0p && p1 == (float *)(a0p + sp)) {"
+      "      p0[0]=3.f; p1[0]=5.f;"
+      "      if (sgsb(h,0,0,1,1,0,&a1,NULL,1,0,NULL,1,0,&be,p0,1,(long long)(sp/4),2)!=0 || p0[0]!=6.f || p1[0]!=10.f) return 23;"
+      "    } else { printf(\"[SKIP] la57_wide_stride: host VA layout refused 2^50+2^54 mmap\\n\"); }"
+      "    if (p1 != MAP_FAILED) { munmap(p1, 4096); }"
+      "    if (p0 != MAP_FAILED) { munmap(p0, 4096); }"
+      "#else"
+      "    printf(\"[SKIP] la57_wide_stride: MAP_FIXED_NOREPLACE unavailable\\n\");"
+      "#endif"
+      "  }"
+      "  /* 3. FMA-detecting non-contracted IEEE-754 rounding pin (k=0:-1, k=1:(1+eps)*(1-eps)) + NaN short-circuit */"
+      "  { double *A = malloc(16), *B = malloc(16), *C = malloc(8); double al=1.0, be=0.0;"
+      "    A[0]=-1.0; A[1]=1.0+ldexp(1.0,-27); B[0]=1.0; B[1]=1.0-ldexp(1.0,-27); *C=NAN;"
+      "    if (dg(h,1,0,1,1,2,&al,A,2,B,2,&be,C,1)!=0 || *C!=0.0) return 15;"
+      "    A[0]=NAN; al=0.0; *C=7.0;"
+      "    if (dg(h,0,0,1,1,1,&al,A,1,B,1,&be,C,1)!=0 || *C!=0.0) return 16;"
+      "    free(A); free(B); free(C); }"
+      "  { float *A = malloc(8), *B = malloc(8), *C = malloc(4); float al=1.f, be=0.f;"
+      "    A[0]=-1.f; A[1]=1.f+ldexpf(1.f,-13); B[0]=1.f; B[1]=1.f-ldexpf(1.f,-13); *C=NAN;"
+      "    if (sg(h,1,0,1,1,2,&al,A,2,B,2,&be,C,1)!=0 || *C!=0.f) return 24;"
+      "    free(A); free(B); free(C); }"
+      "  /* 4. 4-row blocking + tails (m=1..9) F32 & F64 + negative strides + F16/BF16 GemmEx */"
+      "  for (int m=1; m<=9; m++) {"
+      "    int n=5, k=7; float *Af=malloc((size_t)m*k*4), *Bf=malloc((size_t)k*n*4), *Cf=calloc((size_t)m*n,4);"
+      "    double *Ad=malloc((size_t)m*k*8), *Bd=malloc((size_t)k*n*8), *Cd=calloc((size_t)m*n,8);"
+      "    float alf=1.5f, bef=0.5f; double ald=1.5, bed=0.5;"
+      "    for (int i=0;i<m*k;i++) { Af[i]=(float)((i%7)-3)*0.5f; Ad[i]=(double)Af[i]; }"
+      "    for (int i=0;i<k*n;i++) { Bf[i]=(float)((i%5)-2)*0.25f; Bd[i]=(double)Bf[i]; }"
+      "    for (int i=0;i<m*n;i++) { Cf[i]=1.0f; Cd[i]=1.0; }"
+      "    if (sg(h,0,0,m,n,k,&alf,Af,m,Bf,k,&bef,Cf,m)!=0 || dg(h,0,0,m,n,k,&ald,Ad,m,Bd,k,&bed,Cd,m)!=0) return 17;"
+      "    for (int j=0;j<n;j++) for (int i=0;i<m;i++) {"
+      "      float sf=0.f; double sd=0.0; for (int p=0;p<k;p++) { sf += Af[i+p*m]*Bf[p+j*k]; sd += Ad[i+p*m]*Bd[p+j*k]; }"
+      "      if (Cf[i+j*m] != alf*sf + bef*1.0f || Cd[i+j*m] != ald*sd + bed*1.0) return 18;"
+      "    }"
+      "    free(Af); free(Bf); free(Cf); free(Ad); free(Bd); free(Cd);"
+      "  }"
+      "  { double *A=malloc(16), *B=malloc(16), *C=malloc(16); double al=1.0, be=0.0;"
+      "    A[0]=3.0; A[1]=2.0; B[0]=5.0; B[1]=4.0; C[0]=0.0; C[1]=0.0;"
+      "    if (dgsb(h,0,0,1,1,1,&al,A+1,1,-1,B+1,1,-1,&be,C+1,1,-1,2)!=0 || C[1]!=8.0 || C[0]!=15.0) return 25;"
+      "    free(A); free(B); free(C); }"
+      "  /* 4b. Overlapping B == C parity (must preserve 1-row scalar order: [10, 19, 36, 69]) */"
+      "  { float *Af=malloc(64), *Cf=malloc(16); double *Ad=malloc(128), *Cd=malloc(32); float af=1.f, bf=0.f; double ad=1.0, bd=0.0;"
+      "    for (int i=0;i<16;i++) { Af[i]=1.f; Ad[i]=1.0; }"
+      "    for (int i=0;i<4;i++) { Cf[i]=(float)(i+1); Cd[i]=(double)(i+1); }"
+      "    if (sg(h,0,0,4,1,4,&af,Af,4,Cf,4,&bf,Cf,4)!=0 || Cf[0]!=10.f || Cf[1]!=19.f || Cf[2]!=36.f || Cf[3]!=69.f) return 27;"
+      "    if (dg(h,0,0,4,1,4,&ad,Ad,4,Cd,4,&bd,Cd,4)!=0 || Cd[0]!=10.0 || Cd[1]!=19.0 || Cd[2]!=36.0 || Cd[3]!=69.0) return 28;"
+      "    free(Af); free(Cf); free(Ad); free(Cd); }"
+      "  { uint16_t *A=malloc(8), *B=malloc(8); float *C=calloc(4,4); float al=1.f, be=0.f;"
+      "    for (int i=0;i<4;i++) { A[i]=0x3c00u; B[i]=0x3c00u; }"
+      "    if (gex(h,0,0,2,2,2,&al,A,2,2,B,2,2,&be,C,0,2,68,0)!=0 || C[0]!=2.f || C[3]!=2.f) return 19;"
+      "    for (int i=0;i<4;i++) { A[i]=0x3f80u; B[i]=0x4000u; }"
+      "    if (gex(h,0,0,2,2,2,&al,A,14,2,B,14,2,&be,C,0,2,68,0)!=0 || C[0]!=4.f || C[3]!=4.f) return 20;"
+      "    free(A); free(B); free(C); }"
+      "  /* 5. Hooked mock stream (explicit non-capturing + CUDA Graph capture) snapshots alpha/beta */"
+      "  { CUr (*init)(unsigned)=dlsym(cu,\"cuInit\"); CUr (*sc)(S*,unsigned)=dlsym(cu,\"cuStreamCreate\");"
+      "    CUr (*bc)(S,int)=dlsym(cu,\"cuStreamBeginCapture_v2\"); CUr (*ec)(S,G*)=dlsym(cu,\"cuStreamEndCapture\");"
+      "    CUr (*gi)(G*,G,unsigned long long)=dlsym(cu,\"cuGraphInstantiateWithFlags\");"
+      "    CUr (*ged)(G)=dlsym(cu,\"cuGraphExecDestroy\"); CUr (*gd)(G)=dlsym(cu,\"cuGraphDestroy\");"
+      "    CUr (*gl)(G,S)=dlsym(cu,\"cuGraphLaunch\"); CUr (*ss)(S)=dlsym(cu,\"cuStreamSynchronize\");"
+      "    CUr (*sd)(S)=dlsym(cu,\"cuStreamDestroy_v2\");"
+      "    S st=NULL; G g=NULL, ge=NULL; init(0); sc(&st,0); set_s(h,st);"
+      "    float *A=malloc(8), *B=malloc(8), *C=malloc(8); float al=2.f, be=0.f;"
+      "    A[0]=2.f; A[1]=3.f; B[0]=3.f; B[1]=4.f; C[0]=2.f; C[1]=5.f;"
+      "    if (gexsb(h,0,0,1,1,1,&C[0],A,0,1,1,B,0,1,1,&be,C,0,1,1,2,68,0)!=0 || C[0]!=12.f || C[1]!=24.f) return 26;"
+      "    C[0]=0.f; if (bc(st,0)!=0 || sg(h,0,0,1,1,1,&al,A,1,B,1,&be,C,1)!=0 || ec(st,&g)!=0 || gi(&ge,g,0)!=0) return 21;"
+      "    al=99.f; if (gl(ge,st)!=0 || ss(st)!=0 || C[0]!=12.f) return 22;"
+      "    set_s(h,NULL); if (ged) ged(ge); if (gd) gd(g); if (sd) sd(st); free(A); free(B); free(C); }"
+      "  ds(h); dlclose(bl); dlclose(cu); return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Prints any [SKIP] diagnostic lines from a list of child stdout lines.
+(def- relay-probe-skips-loop! ((lines (list str))) -> i64 !io
+  (if (null lines)
+    0
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "[SKIP]") (print ln) nil)
+      (relay-probe-skips-loop! (cdr lines)))))
+
+;; Relays any [SKIP] diagnostic lines emitted by a child C probe so parent logs never hide skips.
+(def- relay-probe-skips! ((out str)) -> i64 !io
+  (relay-probe-skips-loop! (s/split-lines out)))
+
+;; Builds mock_libcublas.so + mock_libcublas_fs.o, checks build_rt_lib_leaves.aln CLI fail-closed
+;; flags, and runs the mock cuBLAS parity/edge-case probe natively and under Valgrind Memcheck.
+(def- run-mock-cublas-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cb-dir (sh/path-join tmp "mock_cublas_probe"))
+         (_m (sh/mkdir-p cb-dir))
+         (e1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--with-hsoc" "--leaf" "mock_libcublas_fs") ""))
+         (e2 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--leaf" "mock_libcublas_fs" "--leaf" "mock_libnccl_fs") ""))
+         (e3 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" cb-dir "--leaf" "nonexistent_leaf") "")))
+    (if (not (and (fx= (at e1 0) 2) (fx= (at e2 0) 2) (fx= (at e3 0) 2)))
+      (progn (print-err "[FAIL] build_rt_lib_leaves.aln CLI mutual-exclusion/duplicate/allowlist fail-closed check") nil)
+      (let* ((bl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcublas_fs") ""))
+             (blc (if (fx= (at bl 0) 0)
+                    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                       "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcuda_fs") "")
+                    bl))
+             (cu-so (sh/path-join cb-dir "libmock_cuda.so"))
+             (cu-o (sh/path-join cb-dir "mock_libcuda_fs.o"))
+             (cb-so (sh/path-join cb-dir "libmock_cublas.so"))
+             (cb-o (sh/path-join cb-dir "mock_libcublas_fs.o"))
+             (src (sh/path-join cb-dir "mock_cublas_probe.c"))
+             (exe (sh/path-join cb-dir "mock_cublas_probe"))
+             (_w (write-file src (mock-cublas-probe-src)))
+             (rc1 (if (fx= (at blc 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                       "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl" "-lm") "")
+                    blc))
+             (rc2 (if (fx= (at rc1 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                       "ext/ml/mock_libcublas.c" cb-o "-o" cb-so "-lm") "")
+                    rc1))
+             (rc3 (if (fx= (at rc2 0) 0)
+                    (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                       src "-o" exe "-ldl" "-lm") "")
+                    rc2))
+             (rn (if (fx= (at rc3 0) 0) (sh/exec-cmd (list exe cu-so cb-so) "") rc3)))
+        (if (not (fx= (at rn 0) 0))
+          (progn (print-err (cat "[FAIL] mock_libcublas_fs native probe (rc=" (str (at rn 0)) "): " (at rn 2))) nil)
+          (progn
+            (relay-probe-skips! (at rn 1))
+            (let ((vg (sh/which "valgrind")))
+              (if (null vg)
+                (progn
+                  (print "[PASS] mock_libcublas_fs parity/aliasing/INT64_MAX/rounding/graph probe")
+                  (print "[SKIP] mock_libcublas_fs Valgrind Memcheck: valgrind not found")
+                  t)
+                (let ((rv (sh/exec-cmd (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                             exe cu-so cb-so) "")))
+                  (if (fx= (at rv 0) 0)
+                    (progn
+                      (relay-probe-skips! (at rv 1))
+                      (print "[PASS] mock_libcublas_fs parity/aliasing/INT64_MAX/rounding/graph probe + Valgrind Memcheck (0 errors)")
+                      t)
+                    (progn
+                      (print-err (cat "[FAIL] mock_libcublas_fs Valgrind Memcheck (rc=" (str (at rv 0)) "): " (at rv 2)))
+                      nil)))))))))))
+
+;; Part 1 of Wave 5B-2 C11 probe: headers, atomic 2-stream barrier worker, argsort, topk/graph,
+;; FP8 QGEMM fmaf + K=0, GEMM-epi CR exp/erf/tanh + ReLU/act=6/identity sNaN passthrough.
+(def- mock-cuda-probe-src-p1 () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <pthread.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include \"rt_device_abi.h\""
+      "typedef CUmodule M; typedef CUfunction F; typedef CUstream S; typedef CUgraph G; typedef CUgraphExec GE; typedef CUresult R;"
+      "static uint32_t fb(float f){uint32_t u;memcpy(&u,&f,4);return u;}"
+      "static float bf(uint32_t u){float f;memcpy(&f,&u,4);return f;}"
+      "extern int32_t mock_cu_fs_kernel_schema(const char *, int32_t *, int32_t);"
+      "extern int64_t mock_cu_fs_kernel_scratch_bytes(const char *, const uint64_t *);"
+      "extern void mock_cu_fs_dispatch_kernel(const char *, const uint64_t *, int64_t, int64_t, void *);"
+      "extern void *__libc_malloc(size_t);"
+      "static int g_trk=0; static size_t g_aby=0;"
+      "void *malloc(size_t n){ if (__atomic_load_n(&g_trk,__ATOMIC_RELAXED)) __atomic_add_fetch(&g_aby,n,__ATOMIC_RELAXED); return __libc_malloc(n); }"
+      "static size_t trk_end(void){ __atomic_store_n(&g_trk,0,__ATOMIC_RELAXED); return __atomic_load_n(&g_aby,__ATOMIC_RELAXED); }"
+      "static void trk_beg(void){ __atomic_store_n(&g_aby,0,__ATOMIC_RELAXED); __atomic_store_n(&g_trk,1,__ATOMIC_RELAXED); }"
+      "typedef struct { R (*lk)(F,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,S,void**,void**);"
+      "  R (*ss)(S); pthread_barrier_t *bar; F f; S st; int64_t *k,*v,*r,*c,*cl; int64_t cap,rc; int rc_out; } CA;"
+      "static void *asg_thr(void *a){ CA *x=(CA*)a; void *pk=x->k,*pv=x->v,*pr=x->r,*pc=x->c,*pcl=x->cl;"
+      "  void *p[7]={&pk,&pv,&pr,&pc,&x->cap,&x->rc,&pcl}; pthread_barrier_wait(x->bar);"
+      "  R e1=x->lk(x->f,1,1,1,1,1,1,0,x->st,p,NULL), e2=x->ss(x->st); x->rc_out=(e1||e2)?1:0; return NULL; }"
+      "typedef struct { R (*ss)(S); pthread_barrier_t *bar; S st; int ok; } SA;"
+      "static void *sync_thr(void *a){ SA *x=(SA*)a; pthread_barrier_wait(x->bar); x->ok=(x->ss(x->st)==0)?1:0; return NULL; }"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 2) return 1;"
+      "  void *cu = dlopen(argv[1], RTLD_NOW); if (!cu) return 2;"
+      "  R (*init)(unsigned)=dlsym(cu,\"cuInit\"); R (*ml)(M*,const void*,unsigned,CUjit_option*,void**)=dlsym(cu,\"cuModuleLoadDataEx\");"
+      "  R (*mf)(F*,M,const char*)=dlsym(cu,\"cuModuleGetFunction\"); R (*mu)(M)=dlsym(cu,\"cuModuleUnload\");"
+      "  R (*lk)(F,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,S,void**,void**)=dlsym(cu,\"cuLaunchKernel\");"
+      "  R (*sc)(S*,unsigned)=dlsym(cu,\"cuStreamCreate\"); R (*sd)(S)=dlsym(cu,\"cuStreamDestroy_v2\");"
+      "  R (*ss)(S)=dlsym(cu,\"cuStreamSynchronize\");"
+      "  R (*cb)(S,CUstreamCaptureMode)=dlsym(cu,\"cuStreamBeginCapture_v2\"); R (*ce)(S,G*)=dlsym(cu,\"cuStreamEndCapture\");"
+      "  R (*gi)(GE*,G,unsigned long long)=dlsym(cu,\"cuGraphInstantiateWithFlags\");"
+      "  R (*gl)(GE,S)=dlsym(cu,\"cuGraphLaunch\"); R (*gd)(G)=dlsym(cu,\"cuGraphDestroy\"); R (*ged)(GE)=dlsym(cu,\"cuGraphExecDestroy\");"
+      "  const char *ptx = \".version 8.0\\n.target sm_80\\n\""
+      "    \".visible .entry alien_plan_argsort_i64_rank(){ret;}\\n.visible .entry alien_topk_f32_radix(){ret;}\\n\""
+      "    \".visible .entry alien_fp8_qgemm(){ret;}\\n.visible .entry alien_pr_gemm_epi(){ret;}\\n\""
+      "    \".visible .entry alien_cr9_cast_bf16_f32(){ret;}\\n.visible .entry alien_vec_max_f32(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_quant_fwd(){ret;}\\n.visible .entry alien_pr_tbe_insert(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_assign(){ret;}\\n.visible .entry alien_pr_tbe_accum(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_adagrad(){ret;}\\n.visible .entry alien_plan_jagged_to_padded_f32(){ret;}\\n\""
+      "    \".visible .entry alien_plan_padded_to_jagged_f32(){ret;}\\n.visible .entry alien_plan_rowwise_adagrad_state_f32(){ret;}\\n\""
+      "    \".visible .entry alien_plan_rowwise_adagrad_param_f32(){ret;}\\n.visible .entry alien_pr_interact_fwd(){ret;}\\n\""
+      "    \".visible .entry alien_pr_interact_bwd(){ret;}\\n.visible .entry alien_pr_p2j_bsearch(){ret;}\\n\""
+      "    \".visible .entry alien_plan_bucketize_f32_i64(){ret;}\\n\""
+      "    \".visible .entry alien_pr_hstu_dq(){ret;}\\n.visible .entry alien_pr_hstu_fwd(){ret;}\\n\""
+      "    \".visible .entry alien_plan_embedding_bag_f32(){ret;}\\n.visible .entry alien_plan_embedding_bag_bwd_f32(){ret;}\\n\";"
+      "  M m=NULL; S st=NULL, st2=NULL; init(0); if (ml(&m,ptx,0,NULL,NULL)||sc(&st,0)||sc(&st2,0)) return 3;"
+      "  trk_beg(); void *volatile hm0=malloc(16); int hook=(trk_end()>=16); free((void*)hm0);"
+      "  /* 1. Stable argsort_i64_rank with INT64_MIN/INT64_MAX ties */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_plan_argsort_i64_rank\")) return 10;"
+      "    int64_t x[6]={INT64_MAX,5,INT64_MIN,5,INT64_MIN,5}, o[6]={0}, N=6, outer=1; int32_t desc=0;"
+      "    void *px=x,*po=o; void *ps[5]={&px,&po,&N,&desc,&outer};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)) return 11;"
+      "    int64_t exp[6]={2,4,1,3,5,0}; if (memcmp(o,exp,sizeof(exp))) return 12;"
+      "    int64_t n0=0, bigo=100000000; void *p0s[5]={&px,&po,&n0,&desc,&bigo}; if (lk(fn,1,1,1,1,1,1,0,st,p0s,NULL)) return 12; }"
+      "  /* 2. TopK NaN first, -0==+0, lowest index tie-break via CUDA Graph capture+replay */"
+      "  { F fn=NULL; G g=NULL; GE ge=NULL; if (mf(&fn,m,\"alien_topk_f32_radix\")) return 13;"
+      "    float x[6]={-0.0f, 0.0f, 1.f, NAN, 1.f, -2.f}, v[4]={0}; int64_t idx[4]={0};"
+      "    uint32_t N=6, K=4, sn=6; void *px=x,*pv=v,*pi=idx; void *ps[6]={&px,&pv,&pi,&N,&K,&sn};"
+      "    if (cb(st,0)||lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||ce(st,&g)||gi(&ge,g,0)||gl(ge,st)) return 14;"
+      "    if (!isnan(v[0])||idx[0]!=3||idx[1]!=2||idx[2]!=4||idx[3]!=0) return 15;"
+      "    uint64_t tp0[6]={0,0,0,6,0,6}; if (mock_cu_fs_kernel_scratch_bytes(\"alien_topk_f32_radix\",tp0)!=0) return 15;"
+      "    uint32_t K0=0; void *p0k[6]={&px,&pv,&pi,&N,&K0,&sn}; if (lk(fn,1,1,1,1,1,1,0,st,p0k,NULL)) return 15;"
+      "    /* TopK grid-edge + scratch-bytes checks (direct & graph replay): gx=1,gz=0->256B; gx=0,gz=1->0B */"
+      "    float x32[32]={0}, v1[1]={0}; x32[27]=42.f; int64_t i1[1]={-1}; uint32_t N32=32, K1=1;"
+      "    void *px32=x32,*pv1=v1,*pi1=i1; void *p32[6]={&px32,&pv1,&pi1,&N32,&K1,&N32};"
+      "    trk_beg(); if (lk(fn,1,1,0,1,1,1,0,st,p32,NULL)||v1[0]!=42.f||i1[0]!=27) return 15;"
+      "    if (hook&&trk_end()!=256) return 15;"
+      "    v1[0]=-5.f; i1[0]=-2; trk_beg(); if (lk(fn,0,1,1,1,1,1,0,st,p32,NULL)||v1[0]!=-5.f||i1[0]!=-2) return 15;"
+      "    if (hook&&trk_end()!=0) return 15;"
+      "    G g1=NULL, g2=NULL; GE ge1=NULL, ge2=NULL;"
+      "    if (cb(st,0)||lk(fn,1,1,0,1,1,1,0,st,p32,NULL)||ce(st,&g1)||gi(&ge1,g1,0)) return 15;"
+      "    v1[0]=0.f; i1[0]=-1; trk_beg(); if (gl(ge1,st)||v1[0]!=42.f||i1[0]!=27) return 15;"
+      "    if (hook&&trk_end()!=256) return 15;"
+      "    if (cb(st,0)||lk(fn,0,1,1,1,1,1,0,st,p32,NULL)||ce(st,&g2)||gi(&ge2,g2,0)) return 15;"
+      "    v1[0]=-5.f; i1[0]=-2; trk_beg(); if (gl(ge2,st)||v1[0]!=-5.f||i1[0]!=-2) return 15;"
+      "    if (hook&&trk_end()!=0) return 15;"
+      "    ged(ge2); gd(g2); ged(ge1); gd(g1);"
+      "    ged(ge); gd(g); }"
+      "  /* 3. FP8 QGEMM exact 0-ULP fmaf pin + K=0 zero-fill with NULL inputs */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_fp8_qgemm\")) return 16;"
+      "    float a[2]={-1.f, 1.f+ldexpf(1.f,-13)}, scv[1]={1.f-ldexpf(1.f,-13)}, c[1]={0};"
+      "    uint8_t w[2]={0x38u, 0x38u}; int64_t M=1,N=1,K=2,z=0; int32_t wdt=0;"
+      "    void *pa=a,*pw=w,*psc=scv,*pc=c; void *ps[10]={&pa,&pw,&psc,&pc,&M,&N,&K,&z,&wdt,&z};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||c[0]!=fmaf(a[1],scv[0],-scv[0])) return 17;"
+      "    c[0]=bf(0xdeadbeefu); K=0; void *np=NULL; void *p0[10]={&np,&np,&np,&pc,&M,&N,&K,&z,&wdt,&z};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,p0,NULL)||fb(c[0])!=0u) return 18; }"
+      "  /* 4. GEMM-epi CR exp/erf/tanh + ReLU/act=6/identity sNaN passthrough */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_pr_gemm_epi\")) return 19;"
+      "    void *np=NULL; int64_t o1=1; int32_t acts[5]={2,3,4,4,5}; uint32_t xin[5]={0xbf894863u,0x3fe24600u,0xc0885c74u,0x39e75f29u,0xc126efbau};"
+      "    for (int i=0;i<5;++i){ float x=bf(xin[i]), cv=x, ref=0; void *pc=&cv; void *ps[8]={&pc,&np,&np,&o1,&o1,&acts[i],&np,&np};"
+      "      if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)) return 20;"
+      "      if (acts[i]==2) ref=x/(1.f+(float)expl(-(long double)x));"
+      "      else if (acts[i]==3) ref=(0.5f*x)*(1.f+(float)erfl((long double)(x*0.70710678118654752f)));"
+      "      else if (acts[i]==4){ float cx3=((0.044715f*x)*x)*x; ref=(0.5f*x)*(1.f+(float)tanhl((long double)(0.7978845608028654f*(x+cx3)))); }"
+      "      else ref=1.f/(1.f+(float)expl(-(long double)x));"
+      "      if (fb(cv)!=fb(ref)) return 21; }"
+      "    int32_t pa[3]={0,1,6}; float rv=1.f; void *prv=&rv;"
+      "    for (int i=0;i<3;++i){ float sv=bf(0x7fa01234u); void *pc=&sv, *pr=(pa[i]==6)?prv:np;"
+      "      void *ps[8]={&pc,&np,&pr,&o1,&o1,&pa[i],&np,&np};"
+      "      if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||fb(sv)!=0x7fa01234u) return 22; } }")
+    "\n"))
+
+;; Part 2 of Wave 5B-2 C11 probe: TBE 4b/8b/FP8 + >=2^59 insert/assign/accum/adagrad +
+;; 2-stream barrier atomic tbe_assign slot/row verification + direct leaf fallback +
+;; embedding_bag 64-bit bounds check + fresh-buffer sNaN copies + short-name NUL safety.
+(def- mock-cuda-probe-src-p2 () -> str
+  (string-join
+    (list
+      "  /* 5. TBE quant 4b/8b/FP8 + >=2^59 insert/assign/accum/adagrad + 2-stream atomic tbe_assign */"
+      "  { F fq=NULL, fi=NULL, fa=NULL, fac=NULL, fu=NULL;"
+      "    if (mf(&fq,m,\"alien_pr_tbe_quant_fwd\")||mf(&fi,m,\"alien_pr_tbe_insert\")||mf(&fa,m,\"alien_pr_tbe_assign\")||"
+      "        mf(&fac,m,\"alien_pr_tbe_accum\")||mf(&fu,m,\"alien_pr_tbe_adagrad\")) return 23;"
+      "    uint8_t w4[1]={0x21u}, w8[2]={2,4}, wf[2]={0x38u,0x40u}; float qp48[2]={0.5f,1.f}, qpf[1]={2.f}, out[2]={0};"
+      "    int64_t ro[2]={0,1}, idx[1]={0}, bo[2]={0,1}, B=1,T=1,D=2,L=1,R1=1,qs1=1,qs2=2; int32_t b4=4,b8=8,b9=9,z=0,o=1;"
+      "    void *pw4=w4,*pw8=w8,*pwf=wf,*pqp=qp48,*pqpf=qpf,*pro=ro,*pidx=idx,*pbo=bo,*np=NULL,*pout=out;"
+      "    void *p4[18]={&pw4,&pqp,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs1,&b4,&z,&o,&o,&o};"
+      "    void *p8[18]={&pw8,&pqp,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs2,&b8,&z,&o,&o,&o};"
+      "    void *p9[18]={&pwf,&pqpf,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs2,&b9,&z,&o,&o,&o};"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p4,NULL)||out[0]!=1.5f||out[1]!=2.0f) return 24;"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p8,NULL)||out[0]!=2.0f||out[1]!=3.0f) return 25;"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p9,NULL)||out[0]!=2.0f||out[1]!=4.0f) return 26;"
+      "    int64_t big=(1LL<<60), bro[2]={big,big+4}, bidx[2]={0,3}, bbo[2]={0,2}, keys[8], vals[8], rws[4], bcnt=0, br=INT64_MAX, msk=7, tl=2, c8=8, rc4=4;"
+      "    for (int i=0;i<8;++i){keys[i]=-1; vals[i]=-1;} float dout[2]={3.f,6.f}, gr[8]={0};"
+      "    void *pbro=bro,*pbidx=bidx,*pbbo=bbo,*pk=keys,*pv=vals,*prw=rws,*pbc=&bcnt,*pdo=dout,*pgr=gr;"
+      "    void *pi[12]={&pbro,&pbidx,&pbbo,&pk,&B,&T,&tl,&br,&msk,&o,&o,&o};"
+      "    void *pa[7]={&pk,&pv,&prw,&pbc,&c8,&rc4,&np};"
+      "    void *pac[18]={&pbro,&pbidx,&pbbo,&np,&pdo,&pk,&pv,&pgr,&B,&T,&D,&tl,&br,&msk,&z,&o,&o,&o};"
+      "    if (lk(fi,1,1,1,1,1,1,0,st,pi,NULL)||lk(fa,1,1,1,1,1,1,0,st,pa,NULL)||bcnt!=2) return 27;"
+      "    if (lk(fac,1,1,1,1,1,1,0,st,pac,NULL)||gr[0]!=3.f||gr[1]!=6.f||gr[2]!=3.f||gr[3]!=6.f) return 28;"
+      "    int64_t per=2000, tot=per*2, *k1=malloc(per*8),*k2=malloc(per*8),*v1=calloc(per,8),*v2=calloc(per,8),*rw=calloc(tot,8), cnt=0, clm=0;"
+      "    uint8_t *seen=calloc(tot,1); for (int64_t i=0;i<per;++i){k1[i]=10+i*2;k2[i]=11+i*2;}"
+      "    pthread_t t1,t2; pthread_barrier_t bar; pthread_barrier_init(&bar,NULL,2);"
+      "    CA c1={lk,ss,&bar,fa,st,k1,v1,rw,&cnt,&clm,per,tot,0}, c2={lk,ss,&bar,fa,st2,k2,v2,rw,&cnt,&clm,per,tot,0};"
+      "    pthread_create(&t1,NULL,asg_thr,&c1); pthread_create(&t2,NULL,asg_thr,&c2); pthread_join(t1,NULL); pthread_join(t2,NULL);"
+      "    pthread_barrier_destroy(&bar);"
+      "    int bad=(c1.rc_out||c2.rc_out||cnt!=tot||clm!=tot);"
+      "    for (int64_t i=0;!bad&&i<per;++i){ int64_t s1=v1[i], s2=v2[i];"
+      "      if (s1<0||s1>=tot||s2<0||s2>=tot||seen[s1]||seen[s2]||rw[s1]!=k1[i]||rw[s2]!=k2[i]) bad=1; else {seen[s1]=1;seen[s2]=1;} }"
+      "    free(k1); free(k2); free(v1); free(v2); free(rw); free(seen); if (bad) return 29;"
+      "    /* Direct leaf tbe_assign fallback at high (2^60) and negative (-2) counter */"
+      "    int64_t dk[1]={42}, dv[1]={9}, dr[2]={0}, dc=(1LL<<60), dcap=1, drc=(1LL<<60)+2; uint64_t dsc[8]={0};"
+      "    uint64_t dp[7]={(uint64_t)(uintptr_t)dk,(uint64_t)(uintptr_t)dv,(uint64_t)(uintptr_t)dr,(uint64_t)(uintptr_t)&dc,(uint64_t)dcap,(uint64_t)drc,0};"
+      "    mock_cu_fs_dispatch_kernel(\"alien_pr_tbe_assign\",dp,1,1,dsc); if (dc!=(1LL<<60)+1||dv[0]!=(1LL<<60)) return 30;"
+      "    dc=-2; drc=2; dp[5]=(uint64_t)drc; mock_cu_fs_dispatch_kernel(\"alien_pr_tbe_assign\",dp,1,1,dsc); if (dc!=-1||dv[0]!=-2) return 30;"
+      "    float uw[2]={1.f,2.f}, uacc[1]={0.f}, ug[2]={0.5f,0.5f}, lr=0.1f, eps=1e-4f, wd=0.f, invd=0.5f;"
+      "    int64_t urw[1]={0}, ucnt=(1LL<<59); void *puw=uw,*pua=uacc,*pur=urw,*pug=ug,*puc=&ucnt;"
+      "    void *pu[13]={&puw,&pua,&pur,&pug,&puc,&D,&R1,&R1,&lr,&eps,&wd,&invd,&z};"
+      "    if (lk(fu,1,1,1,1,1,1,0,st,pu,NULL)||uacc[0]<=0.f) return 31; }"
+      "  /* 6. embedding_bag 64-bit bounds check + fresh-buffer sNaN copies + edge shapes */"
+      "  { uint32_t sn=0x7fa01234u, psn=0x7fa54321u; float x[1]={bf(sn)}, out[2]={0,0}, pad=bf(psn), po[1]={0}, ro[1]={0}, so[1]={0}, io[1]={0}, ibo[2]={0,0}, ibx[2]={bf(sn),bf(psn)}, g[1]={0}, na[1]={1};"
+      "    int32_t ofs[2]={0,1}, bid[1]={0}, B1=1, ML=2, z=0, o=1; int64_t D1=1, D2=2, L1=1, V1=1, t0=0; float lr=0.1f, eps=1e-5f, wd=0.f;"
+      "    void *px=x,*pof=ofs,*pout=out,*pbd=bid,*ppo=po,*pg=g,*pna=na,*pro=ro,*pso=so,*pio=io,*pibx=ibx,*pibo=ibo,*np=NULL; F f0,f1,f2,f3,f3s,f4,f4b,f5,f6,f7,f8,f9;"
+      "    if (mf(&f0,m,\"alien_plan_embedding_bag_f32\")||mf(&f1,m,\"alien_plan_jagged_to_padded_f32\")||"
+      "        mf(&f2,m,\"alien_plan_padded_to_jagged_f32\")||mf(&f3,m,\"alien_plan_rowwise_adagrad_param_f32\")||"
+      "        mf(&f3s,m,\"alien_plan_rowwise_adagrad_state_f32\")||mf(&f4,m,\"alien_pr_interact_fwd\")||"
+      "        mf(&f4b,m,\"alien_pr_interact_bwd\")||"
+      "        mf(&f5,m,\"alien_pr_p2j_bsearch\")||mf(&f6,m,\"alien_plan_bucketize_f32_i64\")||"
+      "        mf(&f7,m,\"alien_pr_hstu_dq\")||mf(&f8,m,\"alien_cr9_cast_bf16_f32\")||mf(&f9,m,\"alien_vec_max_f32\")) return 32;"
+      "    float ebt[1]={9.f}, ebo[1]={5.f}; int64_t *ebi=malloc(8), eb_of[2]={0,INT64_MAX}, ebL=(1LL<<60); ebi[0]=0;"
+      "    void *pebt=ebt,*pebi=ebi,*pebof=eb_of,*pebo=ebo;"
+      "    void *a0[13]={&pebt,&pebi,&pebof,&np,&pebo,&V1,&D1,&ebL,&B1,&z,&z,&o,&o};"
+      "    int ebrc=lk(f0,1,1,1,1,1,1,0,st,a0,NULL); free(ebi); if (ebrc||fb(ebo[0])!=0u) return 33;"
+      "    void *a1[9]={&px,&pof,&pout,&D1,&L1,&B1,&ML,&z,&pad}; void *a2[9]={&pout,&pof,&pbd,&ppo,&D1,&L1,&B1,&ML,&z};"
+      "    void *a3[9]={&px,&pg,&pna,&pro,&V1,&D1,&lr,&eps,&wd}; void *a3s[7]={&px,&pg,&pso,&V1,&D1,&np,&wd};"
+      "    void *a4[6]={&px,&pna,&pio,&V1,&t0,&D1}; void *a4b[7]={&pibx,&px,&pna,&pibo,&V1,&t0,&D2};"
+      "    if (lk(f1,1,1,1,1,1,1,0,st,a1,NULL)||fb(out[0])!=sn||fb(out[1])!=psn) return 34;"
+      "    float jw_v[1]={123.f}, jw_o[1]={-17.f}, jw_p=-17.f; int64_t jw_of[2]={0,(1LL<<59)}, jwL=(1LL<<59);"
+      "    int32_t jwML=1; void *pjwv=jw_v,*pjwof=jw_of,*pjwo=jw_o;"
+      "    void *a1w[9]={&pjwv,&pjwof,&pjwo,&D1,&jwL,&B1,&jwML,&o,&jw_p};"
+      "    if (lk(f1,1,1,1,1,1,1,0,st,a1w,NULL)||jw_o[0]!=123.f) return 34;"
+      "    if (lk(f2,1,1,1,1,1,1,0,st,a2,NULL)||fb(po[0])!=sn) return 35;"
+      "    if (lk(f3,1,1,1,1,1,1,0,st,a3,NULL)||fb(ro[0])!=sn) return 36;"
+      "    if (lk(f3s,1,1,1,1,1,1,0,st,a3s,NULL)||fb(so[0])!=sn) return 37;"
+      "    if (lk(f4,1,1,1,1,1,1,0,st,a4,NULL)||fb(io[0])!=sn) return 38;"
+      "    if (lk(f4b,1,1,1,1,1,1,0,st,a4b,NULL)||fb(ibo[0])!=sn||fb(ibo[1])!=psn) return 38;"
+      "    float p123[1]={123.f}, p2o[1]={0}; int64_t o64[2]={0,INT64_MAX}, ML1=1; void *pp1=p123,*po64=o64,*pp2=p2o;"
+      "    void *a5[9]={&pp1,&po64,&pp2,&D1,&L1,&V1,&ML1,&o,&z};"
+      "    if (lk(f5,1,1,1,1,1,1,0,st,a5,NULL)||p2o[0]!=123.f) return 39;"
+      "    float bx[2]={1.5f,NAN}, bb[1]={0.f}; int64_t bo[2]={9,9}, bN=2, bM=-7; void *pbx=bx,*pbb=bb,*pbo=bo;"
+      "    void *a6[6]={&pbx,&pbb,&pbo,&bN,&bM,&z}; if (lk(f6,1,1,1,1,1,1,0,st,a6,NULL)||bo[0]!=0||bo[1]!=-7) return 40;"
+      "    float hq[2]={1,1}, ho[2]={0,0}, db[4]={7,7,7,7}, hsc=1.f; int32_t hof[2]={0,2}, bm3=3, i2=2; int64_t hL=2;"
+      "    void *phq=hq,*pho=ho,*pdb=db,*phof=hof; void *a7[23]={&phq,&phq,&phq,&phof,&np,&pho,&phq,&pdb,&hL,&o,&o,&i2,&bm3,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,1,1,1,1,0,st,a7,NULL)||db[0]!=7.f||db[3]!=7.f) return 41;"
+      "    /* Mixed-batch HSTU dQ: 1023 empty spans + 1 active token asserts exact non-zero dQ & total_L==0 O(1) skip */"
+      "    int32_t *hofm=calloc(1025,sizeof(int32_t)), i1k=1024, h64=64; int64_t hL1=1, hL0=0;"
+      "    if (!hofm) return 41;"
+      "    hofm[1024]=1;"
+      "    float hq1[64]={1}, ho1[64]={0}; ho1[0]=1.f; ho1[1]=2.f;"
+      "    void *phq1=hq1,*pho1=ho1,*phofm=hofm; void *a7m[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&phq1,&np,&hL1,&h64,&o,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,i1k,1,1,1,0,st,a7m,NULL)||!(fabsf(ho1[0]-1.9276705f)<=1e-4f)||ho1[1]!=2.f){ free(hofm); return 41; }"
+      "    ho1[0]=-7.f; int32_t b100k=100000; void *a7z[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&phq1,&np,&hL0,&h64,&o,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,b100k,1,1,1,0,st,a7z,NULL)||ho1[0]!=-7.f){ free(hofm); return 41; }"
+      "    /* HSTU fwd scratch-bytes checks (direct & graph replay): total_L=0->0B; gz=0->0B; gx=0,gz=1,D=32->128B */"
+      "    F fhf; if (mf(&fhf,m,\"alien_pr_hstu_fwd\")){ free(hofm); return 41; }"
+      "    int32_t dmax=INT32_MAX, d32=32; uint64_t hp[23]={0}; hp[0]=hp[1]=hp[2]=hp[3]=hp[5]=(uint64_t)(uintptr_t)hq1; hp[9]=64; hp[10]=(uint64_t)(uint32_t)dmax;"
+      "    void *a7f[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&np,&np,&hL0,&h64,&dmax,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (mock_cu_fs_kernel_scratch_bytes(\"alien_pr_hstu_fwd\",hp)!=0||lk(fhf,1,1,b100k,1,1,1,0,st,a7f,NULL)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    void *a7gz0[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&np,&np,&hL1,&h64,&dmax,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (lk(fhf,1,1,0,1,1,1,0,st,a7gz0,NULL)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    float hf_in[32], hf_out[32]={0}; for (int i=0;i<32;++i) { hf_in[i]=1.f; }"
+      "    int32_t hf_of[2]={0,1}; void *phfi=hf_in,*phfo=hf_out,*phfof=hf_of;"
+      "    void *a7gx0[23]={&phfi,&phfi,&phfi,&phfof,&np,&phfo,&np,&np,&hL1,&o,&d32,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (lk(fhf,0,1,1,1,1,1,0,st,a7gx0,NULL)||!(fabsf(hf_out[0]-32.f/(1.f+expf(-32.f)))<=1e-3f)||!(fabsf(hf_out[31]-hf_out[0])<=1e-6f)){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=128){ free(hofm); return 41; }"
+      "    G hg1=NULL, hg2=NULL, hg3=NULL; GE hge1=NULL, hge2=NULL, hge3=NULL;"
+      "    if (cb(st,0)||lk(fhf,1,1,b100k,1,1,1,0,st,a7f,NULL)||ce(st,&hg1)||gi(&hge1,hg1,0)) { free(hofm); return 41; }"
+      "    trk_beg(); if (gl(hge1,st)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; } if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    if (cb(st,0)||lk(fhf,1,1,0,1,1,1,0,st,a7gz0,NULL)||ce(st,&hg2)||gi(&hge2,hg2,0)) { free(hofm); return 41; }"
+      "    trk_beg(); if (gl(hge2,st)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; } if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    if (cb(st,0)||lk(fhf,0,1,1,1,1,1,0,st,a7gx0,NULL)||ce(st,&hg3)||gi(&hge3,hg3,0)) { free(hofm); return 41; }"
+      "    memset(hf_out,0,sizeof(hf_out)); trk_beg(); if (gl(hge3,st)||!(fabsf(hf_out[0]-32.f/(1.f+expf(-32.f)))<=1e-3f)){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=128){ free(hofm); return 41; }"
+      "    ged(hge3); gd(hg3); ged(hge2); gd(hg2); ged(hge1); gd(hg1);"
+      "    free(hofm);"
+      "    /* eb_bwd L==0 zeroes dtbl and skips B-bag walk in O(1) */"
+      "    F feb; if (mf(&feb,m,\"alien_plan_embedding_bag_bwd_f32\")) return 41;"
+      "    float eb_dt[2]={5.f,6.f}, eb_do[1]={1.f}; int64_t eb_v=2, eb_d=1, eb_l0=0, eb_ix[1]={0}; int32_t eb_b=100000;"
+      "    void *pebdo=eb_do,*pebix=eb_ix,*pebdt=eb_dt; void *aebz[13]={&pebdo,&pebix,&pebix,&np,&pebdt,&eb_v,&eb_d,&eb_l0,&eb_b,&z,&z,&o,&o};"
+      "    if (lk(feb,1,1,1,1,1,1,0,st,aebz,NULL)||eb_dt[0]!=0.f||eb_dt[1]!=0.f) return 41;"
+      "    uint16_t h16[2]={0x7f81u,0x3f80u}; uint32_t c32[2]={0}; uint64_t uz=0, u2=2; void *ph16=h16,*pc32=c32;"
+      "    void *a8[4]={&ph16,&pc32,&uz,&u2}; if (lk(f8,1,1,1,1,1,1,0,st,a8,NULL)||c32[0]!=0x7f810000u||c32[1]!=0x3f800000u) return 42;"
+      "    float va[2]={-0.0f,1.f}, vb[2]={0.0f,NAN}, vo[2]={0}; void *pva=va,*pvb=vb,*pvo=vo; void *a9[4]={&pva,&pvb,&pvo,&u2};"
+      "    if (lk(f9,1,1,1,1,1,1,0,st,a9,NULL)||signbit(vo[0])||!isnan(vo[1])) return 43; }"
+      "  /* 7. Exact-malloc short kernel name NUL safety across all 3 freestanding exports */"
+      "  { const char *sh[]={\"alien_vec_\",\"alien_vec_a\",\"alien_vec_ad\",\"alien_cr9_\",\"\"}; int32_t sz[32]; uint64_t zp[32]={0}, scb[8]={0};"
+      "    for (int i=0;i<5;++i){ size_t n=strlen(sh[i])+1; char *s=malloc(n); memcpy(s,sh[i],n);"
+      "      if (mock_cu_fs_kernel_schema(s,sz,32)!=0||mock_cu_fs_kernel_scratch_bytes(s,zp)!=0) return 44;"
+      "      mock_cu_fs_dispatch_kernel(s,zp,1,1,scb); free(s); } }"
+      "  /* 8. Concurrent 8-stream x 8-round bounded CAS check on ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER */"
+      "  { S s8[8]; pthread_t th[8]; SA sa[8]; pthread_barrier_t b8; pthread_barrier_init(&b8,NULL,8);"
+      "    for (int i=0;i<8;++i) if (sc(&s8[i],0)) return 45;"
+      "    for (int r=0;r<8;++r){ char lim[16]; snprintf(lim,sizeof(lim),\"%d\",3+r);"
+      "      setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER\",lim,1);"
+      "      for (int i=0;i<8;++i){ sa[i]=(SA){ss,&b8,s8[i],0}; pthread_create(&th[i],NULL,sync_thr,&sa[i]); }"
+      "      int oks=0; for (int i=0;i<8;++i){ pthread_join(th[i],NULL); oks+=sa[i].ok; }"
+      "      if (oks!=1) return 46; }"
+      "    for (int i=0;i<8;++i) { sd(s8[i]); }"
+      "    pthread_barrier_destroy(&b8); unsetenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER\"); }"
+      "  sd(st2); sd(st); mu(m); dlclose(cu); return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Concatenates both parts of the Wave 5B-2 mock_libcuda_fs C11 probe source.
+(def- mock-cuda-probe-src () -> str
+  (cat (mock-cuda-probe-src-p1) "\n" (mock-cuda-probe-src-p2)))
+
+;; Builds mock_libcuda.so + mock_libcuda_fs.o and runs the Wave 5B-2 kernel probe natively and under Memcheck.
+(def- run-mock-cuda-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cu-dir (sh/path-join tmp "mock_cuda_probe"))
+         (_m (sh/mkdir-p cu-dir))
+         (bl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--alien" al "--out-dir" cu-dir "--leaf" "mock_libcuda_fs") ""))
+         (cu-o (sh/path-join cu-dir "mock_libcuda_fs.o"))
+         (cu-so (sh/path-join cu-dir "libmock_cuda.so"))
+         (src (sh/path-join cu-dir "mock_cuda_probe.c"))
+         (exe (sh/path-join cu-dir "mock_cuda_probe"))
+         (_w (write-file src (mock-cuda-probe-src)))
+         (rc1 (if (fx= (at bl 0) 0)
+                (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                   "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                   "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl") "")
+                bl))
+         (rc2 (if (fx= (at rc1 0) 0)
+                (sh/exec-cmd (list cc "-std=gnu11" "-O1" "-g" "-ffp-contract=off" "-fstack-protector-all"
+                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" src cu-o "-o" exe "-ldl" "-lm" "-lpthread") "")
+                rc1))
+         (rn (if (fx= (at rc2 0) 0) (sh/exec-cmd (list exe cu-so) "") rc2))
+         (cl (sh/which "clang"))
+         (ub-so (sh/path-join cu-dir "libmock_cuda_ub.so"))
+         (ub-exe (sh/path-join cu-dir "mock_cuda_probe_ub"))
+         (rub (if (and (fx= (at rn 0) 0) (not (null cl)))
+                (let* ((u1 (sh/exec-cmd (list (str cl) "-std=c11" "-O1" "-g" "-ffp-contract=off"
+                                              "-fstack-protector-all" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                              "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                              "ext/ml/mock_libcuda.c" cu-o "-o" ub-so "-ldl") ""))
+                       (u2 (if (fx= (at u1 0) 0)
+                             (sh/exec-cmd (list (str cl) "-std=gnu11" "-O1" "-g" "-ffp-contract=off"
+                                                "-fstack-protector-all" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                "-Wall" "-Wextra" "-Werror" "-Iext/ml" src cu-o "-o" ub-exe
+                                                "-ldl" "-lm" "-lpthread") "")
+                             u1)))
+                  (if (fx= (at u2 0) 0) (sh/exec-cmd (list ub-exe ub-so) "") u2))
+                rn)))
+    (if (not (fx= (at rub 0) 0))
+      (progn (print-err (cat "[FAIL] mock_libcuda_fs native/UBSan probe (rc=" (str (at rub 0)) "): " (at rub 2))) nil)
+      (let ((vg (sh/which "valgrind")))
+        (if (null vg)
+          (progn
+            (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe")
+            (print "[SKIP] mock_libcuda_fs Valgrind Memcheck: valgrind not found")
+            t)
+          (let* ((rv (sh/exec-cmd (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                        exe cu-so) ""))
+                 (rh (if (fx= (at rv 0) 0)
+                       (sh/exec-cmd (list (str vg) "--tool=helgrind" "--error-exitcode=98" exe cu-so) "")
+                       rv)))
+            (if (fx= (at rh 0) 0)
+              (progn
+                (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe + Valgrind Memcheck & Helgrind (0 errors)")
+                t)
+              (progn
+                (print-err (cat "[FAIL] mock_libcuda_fs Valgrind Memcheck/Helgrind (rc=" (str (at rh 0)) "): " (at rh 2)))
+                nil))))))))
+
+;; Entrypoint: builds freestanding leaf objects, runs Pure-Alien boundary checks & host probes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((al (find-tool "alien"))
+        (ar (find-tool "alien-run"))
+        (vf (find-tool "alien-ir-verify"))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] m15_wave3_fs_leaves_test: no C compiler found") 0)
+      (sh/with-temp-dir
+        "m15_w3_fs_leaves"
+        (lambda (tmp)
+          (let* ((vk-o (sh/path-join tmp "vulkan_spirv_leaves.o"))
+                 (fsm-o (sh/path-join tmp "as_fsm_leaves.o"))
+                 (drv-aln (sh/path-join tmp "drv.aln"))
+                 (drv-o (sh/path-join tmp "drv.o"))
+                 (drv-exe (sh/path-join tmp "drv"))
+                 (r1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                        "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                                        "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                                        "--out" vk-o "--alien" al "--verifier" vf) ""))
+                 (r2 (if (fx= (at r1 0) 0)
+                       (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                          "--src" "ext/ml/serve/as_fsm_leaves.aln"
+                                          "--quoted-def" "xa-as-fsm-leaves-src"
+                                          "--out" fsm-o "--alien" al "--verifier" vf) "")
+                       r1))
+                 (_w (if (fx= (at r2 0) 0) (write-file drv-aln (cat (vk-driver-src) "\n" (vk-w6-leaves-src) "\n" (fsm-driver-src))) nil))
+                 (r3 (if (fx= (at r2 0) 0)
+                       (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) "")
+                       r2))
+                 (r4 (if (fx= (at r3 0) 0)
+                       (sh/exec-cmd (list (str cc) drv-o vk-o fsm-o "-o" drv-exe "-lm" "-lpthread") "")
+                       r3))
+                 (r5 (if (fx= (at r4 0) 0) (sh/exec-cmd (list drv-exe) "") r4)))
+            (if (fx> (len (at r5 1)) 0) (print (s/trim-right (at r5 1))) nil)
+            (if (not (fx= (at r5 0) 0))
+              (progn (print-err (cat "[FAIL] m15_wave3_fs_leaves_test: " (at r5 2))) 1)
+              (if (and (run-vk-nospv-probe! (str cc) tmp)
+                       (run-vk-chk-probe! (str cc) tmp vk-o)
+                       (run-fsm-host-probe! tmp fsm-o)
+                       (run-m13-skip-tally-probe! ar)
+                       (run-mock-cublas-fs-probe! ar al (str cc) tmp)
+                       (run-mock-cuda-fs-probe! ar al (str cc) tmp))
+                (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)
+                1))))))))
