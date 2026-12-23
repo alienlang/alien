@@ -17,7 +17,6 @@
 ;;; Numerics: activations bf16, every reduction f32. Decode GEMMs apply the f32 group scale after
 ;;; the tensor-core contraction; prefill uses bf16(q - 8) * scale weights (cuBLASLt operand).
 ;;; RoPE tables are f64 rounded once to f32 (NeoX / HF rotate_half convention, theta from config).
-
 (module ml.llama3_serve
   (import str :as s)
   (import common_util :as _cu)
@@ -870,6 +869,7 @@
                          (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) bufs bp sl))))
 
   ;; True when every prompt has n tokens.
+  ;; @opt-hot
   (def- same-len ((ps (list any)) (n i64)) -> bool
     (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))
 
@@ -999,9 +999,20 @@
       (update-i32! sess (l3engine-ctx e) ctxs)
       (list free ctxs (nth 2 state) tables)))
 
-  ;; Row-major [B, mbps] block table with unused entries -1 (L3_STEP_PREP flags any position without a block).
+  ;; Row-major [B, mbps] block table with unused entries -1 (tail-recursive, zero append).
   (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
-    (if (null seqs) nil (append (_cu/bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
+    (block-table-go seqs mbps nil 0 nil))
+
+  ;; Accumulate padded rows directly, without constructing or reversing a temporary list per row.
+  ;; @opt-hot
+  (def- block-table-go ((seqs (list any)) (width i64) (row (list i64)) (left i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx> left 0)
+       (if (null row)
+         (block-table-go seqs width nil (fx- left 1) (cons -1 acc))
+         (block-table-go seqs width (cdr row) (fx- left 1) (cons (car row) acc))))
+      ((null seqs) (reverse acc))
+      (t (block-table-go (cdr seqs) width (car seqs) width acc))))
 
   ;; Fresh scheduler state for an engine: (free-blocks ctx-lens next-tokens block-lists).
   (def l3-sched-init ((e L3Engine)) -> (list any)
@@ -1041,6 +1052,7 @@
     (cond ((null reqs) -1) ((null (car reqs)) i) (t (idle-slot (cdr reqs) (fx+ i 1)))))
 
   ;; True when every slot is idle.
+  ;; @opt-hot
   (def- all-idle ((reqs (list any))) -> bool
     (cond ((null reqs) t) ((null (car reqs)) (all-idle (cdr reqs))) (t nil)))
 

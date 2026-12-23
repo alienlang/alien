@@ -5,7 +5,6 @@
 ;;; with mb=2 compute/comm overlap and 2 KiB sharded argmax), ml.llama3_scheduler (refcounted
 ;;; 16-token radix KV prefix cache with in-flight deduplication and LRU eviction), and
 ;;; ml.llama3_tokenizer (128K Llama-3 BPE + incremental UTF-8 streaming).
-
 (module ml.tp4_oai_server
   (import acr_http :as http)
   (import str :as s)
@@ -47,22 +46,15 @@
   (def- in-list-i ((x i64) (xs (list i64))) -> bool
     (cond ((null xs) nil) ((fx= (car xs) x) t) (t (in-list-i x (cdr xs)))))
 
-  ;; Converts list of i64 to pvec.
-  (def- pv-of ((xs (list any))) -> any (pv-append (pvec-empty) xs))
-
   ;; Appends list elements onto a pvec.
   (def- pv-append ((pv any) (xs (list any))) -> any
     (if (null xs) pv (pv-append (pvec-push pv (car xs)) (cdr xs))))
 
-  ;; Extracts slice [a, b) of pvec as a list.
-  (def- pv-slice ((pv any) (a i64) (b i64)) -> (list any) (pv-slice-go pv a (fx- b 1) nil))
-
-  ;; Tail accumulator for pv-slice.
-  (def- pv-slice-go ((pv any) (a i64) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i a) acc (pv-slice-go pv a (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-  ;; Converts full pvec to list.
-  (def- pv->list ((pv any)) -> (list any) (pv-slice pv 0 (pvec-len pv)))
+  ;; Prepend the half-open slice [a, end) without reversing the result.
+  ;; @opt-hot
+  (def- pv-slice-go ((pv any) (a i64) (end i64) (acc (list any))) -> (list any)
+    (if (fx<= end a) acc
+      (let ((i (fx- end 1))) (pv-slice-go pv a i (cons (pvec-ref pv i) acc)))))
 
   ;; Integers [a, b).
   (def- range ((a i64) (b i64)) -> (list i64) (range-go a (fx- b 1) nil))
@@ -598,7 +590,8 @@
       ((not (null (map-get-or (get sc 'seqs) rid nil)))
        (error (cat "tp4-sched-submit: request id " (str rid) " is already live")))
       (t
-       (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'plen0 (length prompt) 'gbase 0 'hit0 -1
+       (let* ((tokens (pv-append (pvec-empty) prompt)) (plen (pvec-len tokens))
+              (sq (map 'id rid 'toks tokens 'plen plen 'plen0 plen 'gbase 0 'hit0 -1
                       'ncomp 0 'gen 0 'out nil
                       'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
                       'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason ""
@@ -606,11 +599,14 @@
          (put (put sc 'seqs (put (get sc 'seqs) rid sq))
               'waiting (append (get sc 'waiting) (list rid)))))))
 
+  ;; Tail helper inserting freed row r into ascending row free-list in O(1) stack.
+  (def- insert-row-go ((r i64) (rows (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((or (null rows) (fx< r (car rows))) (rev-onto acc (cons r rows)))
+          (t (insert-row-go r (cdr rows) (cons (car rows) acc)))))
+
   ;; Inserts freed batch row r into sorted ascending row free-list so contiguous SV_COPY hits on every batch.
   (def- insert-row-sorted ((r i64) (rows (list i64))) -> (list i64)
-    (cond ((null rows) (list r))
-          ((fx< r (car rows)) (cons r rows))
-          (t (cons (car rows) (insert-row-sorted r (cdr rows))))))
+    (insert-row-go r rows nil))
 
   ;; Releases all KV blocks, radix nodes, and row slot owned by sequence sq.
   (def- release-seq ((sc any) (sq any)) -> any
@@ -620,8 +616,8 @@
            (c2 (sv/rx-release c1 (get sq 'nodes)))
            (n-radix (length (get sq 'nodes)))
            (n-pend (length (get sq 'pend-nodes)))
-           (all-b (pv->list (get sq 'blocks)))
-           (priv-b (drop-n all-b (fx+ n-radix n-pend)))
+           (bs (get sq 'blocks))
+           (priv-b (pv-slice-go bs (fx+ n-radix n-pend) (pvec-len bs) nil))
            (c3 (sv/rx-free-blocks c2 priv-b))
            (r (get sq 'row))
            (rows1 (if (fx>= r 0) (insert-row-sorted r (get sc 'rows)) (get sc 'rows))))
@@ -630,14 +626,6 @@
   ;; Drops uncomputed pending radix nodes on abort.
   (def- drop-pend-nodes ((c any) (pns (list i64))) -> any
     (if (null pns) c (drop-pend-nodes (sv/rx-drop c (car pns)) (cdr pns))))
-
-  ;; Drops first n elements from xs.
-  (def- drop-n ((xs (list any)) (n i64)) -> (list any)
-    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
-
-  ;; Returns first n elements of xs.
-  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Short-circuiting check: true if any running sequence still has uncomputed prompt tokens.
   (def- any-pf-p ((seqs any) (rids (list i64))) -> bool
@@ -680,8 +668,8 @@
   (def- insert-pend-blocks ((c any) (toks any) (b i64) (end-b i64) (parent i64) (bs (list i64))
                             (owner i64) (nacc (list i64)) (bacc (list i64)) (dacc (list i64))) -> (list any)
     (if (or (fx>= b end-b) (null bs))
-      (list c (reverse nacc) (reverse bacc) (reverse dacc))
-      (let* ((btoks (pv-slice toks (fx* b 16) (fx* (fx+ b 1) 16)))
+      (list c (reverse nacc) (append (reverse bacc) bs) (reverse dacc))
+      (let* ((btoks (pv-slice-go toks (fx* b 16) (fx* (fx+ b 1) 16) nil))
              (ir (sv/rx-insert c parent btoks (car bs) owner nil))
              (nid (nth 0 ir)) (dup (nth 1 ir)) (c1 (nth 2 ir)))
         (if dup
@@ -718,39 +706,34 @@
                 (let* ((new-bs (nth 1 ar)) (c2 (nth 2 ar))
                        (hit-bs (node-blocks c2 mids nil))
                        (full-p-b (if (get sc 'cache-on) (fx/ (fx- plen 1) 16) hit-b))
-                       (pend-cnt (imax 0 (fx- full-p-b hit-b)))
                        (parent0 (if (null mids) 0 (car (reverse mids))))
-                       (ins (if (fx> pend-cnt 0)
-                              (insert-pend-blocks c2 (get sq 'toks) hit-b full-p-b parent0
-                                                  (take-n new-bs pend-cnt nil) rid nil nil nil)
-                              (list c2 nil nil nil)))
+                       (ins (insert-pend-blocks c2 (get sq 'toks) hit-b full-p-b parent0 new-bs rid nil nil nil))
                        (c3 (nth 0 ins)) (pnodes (nth 1 ins))
                        (ins-bs (nth 2 ins)) (dup-nodes (nth 3 ins))
-                       (priv-bs (drop-n new-bs pend-cnt))
-                       (all-bs (append hit-bs (append ins-bs priv-bs)))
+                       (all-bs (append hit-bs ins-bs))
                        (r (car rows))
                        (sq0 (if (fx< (map-get-or sq 'hit0 0) 0) (put sq 'hit0 hit-toks) sq))
-                       (sq1 (put (put (put (put (put (put (put sq0 'row r) 'blocks (pv-of all-bs))
+                       (sq1 (put (put (put (put (put (put (put sq0 'row r) 'blocks (pv-append (pvec-empty) all-bs))
                                                      'nodes (append mids dup-nodes)) 'pend-nodes pnodes)
                                            'ncomp hit-toks) 'hit hit-toks) 'dirty t))
-                       (sc1 (put (put (put (put (put sc 'cache c3) 'rows (cdr rows))
-                                           'seqs (put (get sc 'seqs) rid sq1))
-                                      'running (append (get sc 'running) (list rid)))
+                       (sc1 (put (put (put (put sc 'cache c3) 'rows (cdr rows))
+                                      'seqs (put (get sc 'seqs) rid sq1))
                                  'hit-toks (fx+ (get sc 'hit-toks) hit-toks))))
                   (cons t sc1)))))))))
 
   ;; Admits waiting sequences in FIFO order when free rows and blocks permit (skipping 'wait prefix dedup); a
   ;; (requeued) sequence whose prompt needs more blocks than the whole KV pool finishes with "length".
-  (def- admit-waiting ((sc any) (ws (list i64)) (keep (list i64))) -> any
+  (def- admit-waiting ((sc any) (ws (list i64)) (keep (list i64)) (added (list i64))) -> any
     (if (null ws)
-      (put sc 'waiting (reverse keep))
+      (let ((s (put sc 'waiting (reverse keep))))
+        (if (null added) s (put s 'running (append (get s 'running) (reverse added)))))
       (let ((rid (car ws)))
         (if (fx> (cdiv (get (get (get sc 'seqs) rid) 'plen) 16) (get sc 'nblocks))
-          (admit-waiting (force-finish (put sc 'waiting (remove-item (get sc 'waiting) rid nil)) rid) (cdr ws) keep)
+          (admit-waiting (force-finish sc rid) (cdr ws) keep added)
           (let ((r (try-admit-one sc rid)))
             (if (car r)
-              (admit-waiting (cdr r) (cdr ws) keep)
-              (admit-waiting (cdr r) (cdr ws) (cons rid keep))))))))
+              (admit-waiting (cdr r) (cdr ws) keep (cons rid added))
+              (admit-waiting (cdr r) (cdr ws) (cons rid keep) added)))))))
 
   ;; Retires rid with finish reason "length" (KV pool exhausted by a single sequence), releasing every block and
   ;; queueing the emission (rid -1 t "length" plen hit gen) onto 'forced for the engine to deliver.
@@ -769,7 +752,7 @@
   (def- preempt-seq ((sc any) (rid i64)) -> any
     (let* ((sq (get (get sc 'seqs) rid)) (sr (release-seq sc sq))
            (gen (get sq 'gen)) (gb (get sq 'gbase))
-           (fresh (reverse (take-n (get sq 'out) (fx- gen gb) nil)))
+           (fresh (take-rev (get sq 'out) (fx- gen gb) nil))
            (sq1 (put (put (put (put (put (put (put (put (put (put sq 'toks (pv-append (get sq 'toks) fresh))
                                                              'plen (fx+ (get sq 'plen) (length fresh)))
                                                         'gbase gen) 'ncomp 0) 'row -1)
@@ -838,7 +821,7 @@
         (if (fx<= eff-avail 0)
           (plan-prefills sc (cdr rids) rem cap defer-last-p segs lrids pinfo)
           (let* ((take-n (imin eff-avail (imin rem cap)))
-                 (toks (pv-slice (get sq 'toks) nc (fx+ nc take-n)))
+                 (toks (pv-slice-go (get sq 'toks) nc (fx+ nc take-n) nil))
                  (want-l (fx= (fx+ nc take-n) plen))
                  (sg (list (get sq 'row) nc toks want-l))
                  (pinfo1 (cons (cons rid (fx+ nc take-n)) pinfo)))
@@ -849,102 +832,95 @@
   (def- collect-dirty-bt ((sc any) (rids (list i64)) (acc (list any))) -> (pair any (list any))
     (if (null rids)
       (cons sc (reverse acc))
-      (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid)))
+      (let* ((rid (car rids))
+             (sq (get (get sc 'seqs) rid)))
         (if (get sq 'dirty)
-          (let ((sc1 (put sc 'seqs (put (get sc 'seqs) rid (put sq 'dirty nil)))))
-            (collect-dirty-bt sc1 (cdr rids) (cons (cons (get sq 'row) (pv->list (get sq 'blocks))) acc)))
+          (let* ((sc1 (put sc 'seqs (put (get sc 'seqs) rid (put sq 'dirty nil))))
+                 (bs (get sq 'blocks)))
+            (collect-dirty-bt sc1 (cdr rids) (cons (cons (get sq 'row) (pv-slice-go bs 0 (pvec-len bs) nil)) acc)))
           (collect-dirty-bt sc (cdr rids) acc)))))
 
-  ;; Collects running request IDs that still have unprefilled prompt tokens.
-  (def- collect-pf-rids ((sc any) (rids (list i64)) (acc (list i64))) -> (list i64)
-    (if (null rids) (reverse acc)
-      (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid)))
-        (if (fx< (get sq 'ncomp) (get sq 'plen))
-          (collect-pf-rids sc (cdr rids) (cons rid acc))
-          (collect-pf-rids sc (cdr rids) acc)))))
-
-  ;; Sums remaining unprefilled prompt tokens across rids in O(P).
-  (def- sum-pf-rem ((seqs any) (rids (list i64)) (acc i64)) -> i64
-    (if (null rids) acc
-      (let ((sq (get seqs (car rids))))
-        (sum-pf-rem seqs (cdr rids) (fx+ acc (fx- (get sq 'plen) (get sq 'ncomp)))))))
-
-  ;; Starvation-free aged priority: remaining prompt tokens minus overflow-safe wait-step aging credit.
-  (def- aged-pf-key ((seqs any) (rid i64) (steps i64) (age-rate i64)) -> i64
-    (let* ((sq (get seqs rid))
-           (rem (fx- (get sq 'plen) (get sq 'ncomp)))
-           (rate (imax 1 age-rate))
-           (wait (imax 0 (fx- steps (map-get-or sq 'submit-step steps))))
-           (max-w (fx/ 1000000000000 rate))
-           (credit (if (fx>= wait max-w) 1000000000000 (fx* wait rate))))
-      (fx- rem credit)))
-
-  ;; Stable O(n) merge of two ascending (key . rid) lists (left wins ties to preserve FIFO order).
-  (def- merge-pairs ((xs (list any)) (ys (list any)) (acc (list any))) -> (list any)
-    (cond
-      ((null xs) (rev-append-any acc ys))
-      ((null ys) (rev-append-any acc xs))
-      ((fx<= (car (car xs)) (car (car ys)))
-       (merge-pairs (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-pairs xs (cdr ys) (cons (car ys) acc)))))
+  ;; Collect pending ids and the wave token total together, with one sequence lookup per running request.
+  (def- collect-pf ((seqs any) (rids (list i64)) (acc (list i64)) (total i64)) -> (pair (list i64) i64)
+    (if (null rids) (cons (reverse acc) total)
+      (let* ((rid (car rids)) (sq (get seqs rid)) (n (get sq 'ncomp)) (plen (get sq 'plen)))
+        (if (fx< n plen) (collect-pf seqs (cdr rids) (cons rid acc) (fx+ total (fx- plen n)))
+          (collect-pf seqs (cdr rids) acc total)))))
 
   ;; Prepends reversed acc onto tail in O(len(acc)).
-  (def- rev-append-any ((acc (list any)) (tail (list any))) -> (list any)
-    (if (null acc) tail (rev-append-any (cdr acc) (cons (car acc) tail))))
+  (def- rev-onto ((acc (list any)) (tail (list any))) -> (list any)
+    (if (null acc) tail (rev-onto (cdr acc) (cons (car acc) tail))))
 
-  ;; Stable O(n log n) merge sort over (key . rid) pairs preserving contiguous half order on ties.
-  (def- msort-pairs ((xs (list any)) (n i64)) -> (list any)
-    (if (fx<= n 1) xs
-      (let* ((mid (fx/ n 2))
-             (lo (take-n xs mid nil))
-             (hi (drop-n xs mid)))
-        (merge-pairs (msort-pairs lo mid) (msort-pairs hi (fx- n mid)) nil))))
+  ;; Returns first min(n, len(xs)) elements of xs in reverse order without allocating a split pair.
+  (def- take-rev ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (fx<= n 0) (null xs)) acc (take-rev (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  ;; Extracts rid components from sorted (key . rid) pairs.
-  (def- pairs-rids ((ps (list any)) (acc (list i64))) -> (list i64)
-    (if (null ps) (reverse acc) (pairs-rids (cdr ps) (cons (cdr (car ps)) acc))))
+  ;; Drops at most n elements from xs in O(n) with zero allocation.
+  (def- drop-k ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs)) xs (drop-k (cdr xs) (fx- n 1))))
 
-  ;; Builds (aged-key . rid) pairs for O(P log P) aged-SRPF sorting.
-  (def- build-aged-pairs ((seqs any) (pfs (list i64)) (steps i64) (age-rate i64) (acc (list any))) -> (list any)
-    (if (null pfs) (reverse acc)
-      (let ((rid (car pfs)))
-        (build-aged-pairs seqs (cdr pfs) steps age-rate
-                          (cons (cons (aged-pf-key seqs rid steps age-rate) rid) acc)))))
+  ;; Returns min(len(xs), lim) in O(lim) with zero allocation.
+  (def- len-cap ((xs (list any)) (lim i64) (acc i64)) -> i64
+    (if (or (fx>= acc lim) (null xs)) acc (len-cap (cdr xs) lim (fx+ acc 1))))
 
-  ;; Builds (-rem . rid) pairs for O(P log P) longest-remaining-first wave drainage.
-  (def- build-lpt-pairs ((seqs any) (pfs (list i64)) (acc (list any))) -> (list any)
-    (if (null pfs) (reverse acc)
-      (let* ((rid (car pfs)) (sq (get seqs rid))
-             (rem (fx- (get sq 'plen) (get sq 'ncomp))))
-        (build-lpt-pairs seqs (cdr pfs) (cons (cons (fx- 0 rem) rid) acc)))))
+  ;; Stable insertion is cheaper than initializing buckets for at most 16 pending requests.
+  (def- ins-pair ((x any) (xs (list any))) -> (list any)
+    (if (or (null xs) (fx< (car x) (car (car xs)))) (cons x xs)
+      (cons (car xs) (ins-pair x (cdr xs)))))
 
-  ;; Sorts prefill IDs by ascending aged remaining tokens in O(P log P) with stable FIFO ties.
-  (def- sort-aged-pf ((seqs any) (pfs (list i64)) (steps i64) (age-rate i64)) -> (list i64)
-    (let ((n (length pfs)))
-      (if (fx<= n 1) pfs
-        (pairs-rids (msort-pairs (build-aged-pairs seqs pfs steps age-rate nil) n) nil))))
+  ;; Bucket lists are reversed. Prepending them high-to-low restores FIFO ties on every pass.
+  ;; @opt-hot
+  (def- gather-pf ((bins any) (b i64) (acc (list any))) -> (list any)
+    (if (fx< b 0) acc (gather-pf bins (fx- b 1) (rev-onto (map-get-or bins b nil) acc))))
 
-  ;; Sorts prefill IDs by descending remaining prompt tokens in O(P log P) with stable FIFO ties.
-  (def- sort-lpt-pf ((seqs any) (pfs (list i64))) -> (list i64)
-    (let ((n (length pfs)))
-      (if (fx<= n 1) pfs
-        (pairs-rids (msort-pairs (build-lpt-pairs seqs pfs nil) n) nil))))
+  ;; Scatter pairs by one active byte; arithmetic shifts sign-extend the top fixnum digit.
+  ;; @opt-hot
+  (def- scatter-pf! ((ps (list any)) (sh i64) (flip i64) (bins !map)) -> !map
+    (if (null ps) bins
+      (let ((b (fxxor (fxand (fxshr (car (car ps)) sh) 255) flip)))
+        (scatter-pf! (cdr ps) sh flip (put bins b (cons (car ps) (map-get-or bins b nil)))))))
+
+  ;; Skip constant digits. Flip the sign bit only on the high byte for ascending signed order.
+  (def- radix-pf ((ps (list any)) (diff i64) (sh i64)) -> (list any)
+    (cond ((or (fx= diff 0) (fx>= sh 64)) ps)
+          ((fx= (fxand diff 255) 0) (radix-pf ps (fxshr diff 8) (fx+ sh 8)))
+          (t (let ((bs (scatter-pf! ps sh (if (fx= sh 56) 128 0) (map))))
+               (radix-pf (gather-pf bs 255 nil) (fxshr diff 8) (fx+ sh 8))))))
+
+  ;; Strip the sort keys without retaining references to the temporary bucket lists.
+  (def- pair-rids ((ps (list any)) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (pair-rids (cdr ps) (cons (cdr (car ps)) acc))))
+
+  ;; Zero age-rate selects LPT. Keep the original fixnum negation, including overflow behavior.
+  (def- order-pf ((seqs any) (pfs (list i64)) (steps i64) (rate i64) (small bool) (diff i64) (acc (list any))) -> (list i64)
+    (if (null pfs) (pair-rids (if small acc (radix-pf (reverse acc) diff 0)) nil)
+      (let* ((rid (car pfs)) (sq (get seqs rid)) (rem (fx- (get sq 'plen) (get sq 'ncomp)))
+             (k (if (fx= rate 0) (fx- 0 rem)
+                  (let ((wait (imax 0 (fx- steps (map-get-or sq 'submit-step steps)))))
+                    (fx- rem (if (fx>= wait (fx/ 1000000000000 rate)) 1000000000000 (fx* wait rate))))))
+             (x (cons k rid)))
+        (order-pf seqs (cdr pfs) steps rate small
+                  (if (or small (null acc)) diff (fxor diff (fxxor k (car (car acc)))))
+                  (if small (ins-pair x acc) (cons x acc))))))
+
+  ;; Order pending prefills in O(P) time, preserving request order for equal keys.
+  (def- sort-pf ((seqs any) (pfs (list i64)) (steps i64) (rate i64)) -> (list i64)
+    (if (or (null pfs) (null (cdr pfs))) pfs (order-pf seqs pfs steps rate (fx<= (length pfs) 16) 0 nil)))
 
   ;; Rotates the oldest w active prefillers by (step mod len) for fair round-robin chunked prefill.
   (def- fair-pf-order ((pfs (list i64)) (step i64) (w i64)) -> (list i64)
-    (let* ((head (take-n pfs w nil))
-           (tail (drop-n pfs w))
-           (n (length head)))
-      (if (fx<= n 1) pfs
-        (let ((off (fxmod step n)))
-          (append (append (drop-n head off) (take-n head off nil)) tail)))))
+    (let* ((n (len-cap pfs w 0))
+           (off (if (fx<= n 1) 0 (fxmod step n))))
+      (if (fx= off 0) pfs
+        (let* ((mid (drop-k pfs off)) (k (fx- n off)))
+          (rev-onto (take-rev mid k nil) (rev-onto (take-rev pfs off nil) (drop-k mid k)))))))
 
   ;; Plans one unified mixed step: decode-first with O(1) concurrency-aware adaptive decode-headroom
   ;; mixed budget, exact-excess idle-wake backlog wave (at most max-wave-steps per busy period),
-  ;; zero holdback otherwise, sequential budget fill, and O(P log P) starvation-free aged-SRPF
+  ;; zero holdback otherwise, sequential budget fill, and O(P) starvation-free aged-SRPF
   ;; (or pure FCFS / RR) prefill ordering. Returns (sc segs logit-rids pinfo dirty-rows forced).
   (def tp4-sched-plan ((sc any)) -> (list any)
-    (let* ((sc1 (admit-waiting sc (get sc 'waiting) nil))
+    (let* ((ws (get sc 'waiting)) (sc1 (if (null ws) sc (admit-waiting sc ws nil nil)))
            (rids (get sc1 'running))
            (dr (plan-decodes sc1 rids (get sc1 'budget) nil nil))
            (sc-d (nth 0 dr))
@@ -952,7 +928,7 @@
            (dec-segs (nth 2 dr))
            (dec-lrids (nth 3 dr))
            (n-dec (length dec-segs))
-           (raw-pfs (collect-pf-rids sc-d (get sc-d 'running) nil))
+           (pf (collect-pf (get sc-d 'seqs) (get sc-d 'running) nil 0)) (raw-pfs (car pf))
            (mode (get sc-d 'pf-mode))
            (raw-mb (get sc-d 'mix-budget))
            (eff-mb (tp4-sched-eff-mix-budget sc-d))
@@ -967,11 +943,11 @@
            (wcnt (map-get-or sc-d 'wave-steps 0))
            (wave-elig (and armed high-conc (fx= n-dec 0) (fx> wthresh 0) (fx< wcnt wmax)
                            (not (null raw-pfs)) (not (null (cdr raw-pfs)))))
-           (tot-pf (if wave-elig (sum-pf-rem (get sc-d 'seqs) raw-pfs 0) 0))
+           (tot-pf (cdr pf))
            (try-wave (and wave-elig (fx> tot-pf wthresh)))
            (wave-cap (if try-wave (imin rem-d (fx- tot-pf wthresh)) 0))
            (pr-wave (if try-wave
-                      (plan-prefills sc-d (sort-lpt-pf (get sc-d 'seqs) raw-pfs)
+                      (plan-prefills sc-d (sort-pf (get sc-d 'seqs) raw-pfs 0 0)
                                      wave-cap ch t dec-segs dec-lrids nil)
                       nil))
            (did-wave (and try-wave (not (null (nth 4 pr-wave)))))
@@ -1000,7 +976,7 @@
                  (let ((pf-rids (cond
                                   ((eq mode 'fcfs) raw-pfs)
                                   ((eq mode 'rr) (fair-pf-order raw-pfs steps (get sc-d 'pf-win)))
-                                  (t (sort-aged-pf (get sc-d 'seqs) raw-pfs steps age-rate)))))
+                                  (t (sort-pf (get sc-d 'seqs) raw-pfs steps age-rate)))))
                    (plan-prefills sc-d pf-rids pf-rem ch nil dec-segs dec-lrids nil))))
            (pf-used (fx- pf-rem (nth 1 pr)))
            (mix-full-p (and use-eff (fx> pf-used 0) (fx= (nth 1 pr) 0) (fx<= want-pf rem-d)
@@ -1135,12 +1111,14 @@
     (if (fx= (map-get-or p2r cpid -1) rid) (map-del p2r cpid) p2r))
 
   ;; Checks every token id in xs lies in [0, vocab-size).
+  ;; @opt-hot
   (def- toks-in-vocab-p ((xs (list i64)) (v i64)) -> bool
     (cond ((null xs) t)
           ((or (fx< (car xs) 0) (fx>= (car xs) v)) nil)
           (t (toks-in-vocab-p (cdr xs) v))))
 
   ;; Earliest byte index in text where any non-empty stop string starts (best so far in best), or -1.
+  ;; @opt-hot
   (def- earliest-stop ((text str) (stops (list str)) (best i64)) -> i64
     (if (null stops) best
       (let* ((st (car stops))
@@ -1152,6 +1130,7 @@
     (if (null stops) acc (max-stop-len (cdr stops) (imax acc (len (car stops))))))
 
   ;; Moves byte index i left until it no longer points at a UTF-8 continuation byte (never splits a character).
+  ;; @opt-hot
   (def- utf8-floor ((st str) (i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len st)) (fx= (fxand (byte st i) 192) 128)) (utf8-floor st (fx- i 1)) i))
 

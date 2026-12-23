@@ -9,7 +9,6 @@
 ;;;      COPY_STRIDED when T > 1 and B > 1).
 ;;;   3. 16-bit Tensor Core Dot-Interaction + Concat (ml.cuda_dlrm_fused).
 ;;;   4. Top MLP chain (ml.cuda_quant_mlp): W4A16/W8A16 hidden ReLU + output logit head.
-
 (module ml.recsys_quant_serve
   (export QuantDlrmCfg make-quantdlrmcfg quantdlrmcfg-b quantdlrmcfg-t quantdlrmcfg-d
           quantdlrmcfg-in-dim quantdlrmcfg-bot-dims quantdlrmcfg-top-dims
@@ -97,55 +96,38 @@
 
   ;; Fail-closed validation of QuantDlrmCfg returning (ok . t) or (err . msg).
   (def quant-dlrm-cfg-validate ((c QuantDlrmCfg)) -> (pair sym any)
-    (let* ((b (quantdlrmcfg-b c))
-           (nt (quantdlrmcfg-t c))
-           (d (quantdlrmcfg-d c))
-           (din (quantdlrmcfg-in-dim c))
-           (bdims (quantdlrmcfg-bot-dims c))
-           (tdims (quantdlrmcfg-top-dims c))
-           (eb (quantdlrmcfg-emb-bits c))
-           (eqp (quantdlrmcfg-emb-qp-mode c))
-           (mb (quantdlrmcfg-mlp-bits c))
+    (let* ((b (quantdlrmcfg-b c)) (nt (quantdlrmcfg-t c)) (d (quantdlrmcfg-d c))
+           (din (quantdlrmcfg-in-dim c)) (bdims (quantdlrmcfg-bot-dims c))
+           (tdims (quantdlrmcfg-top-dims c)) (eb (quantdlrmcfg-emb-bits c))
+           (eqp (quantdlrmcfg-emb-qp-mode c)) (mb (quantdlrmcfg-mlp-bits c))
            (adt (quantdlrmcfg-act-dt c))
            (idim (if (and (fx>= nt 1) (fx>= d 1)) (quant-dlrm-inter-dim nt d) 0)))
       (cond
-        ((or (fx< b 1) (fx> b 65535))
-         (cons 'err "quant-dlrm-cfg-validate: B must be in [1, 65535]"))
-        ((or (fx< nt 1) (fx> nt 64))
-         (cons 'err "quant-dlrm-cfg-validate: T must be in [1, 64]"))
-        ((or (fx< d 16) (fx> d 512))
-         (cons 'err "quant-dlrm-cfg-validate: D must be in [16, 512]"))
-        ((or (fx< din 1) (fx> din 65536))
-         (cons 'err "quant-dlrm-cfg-validate: in_dim must be in [1, 65536]"))
+        ((or (fx< b 1) (fx> b 65535)) (cons 'err "quant-dlrm-cfg-validate: B must be in [1, 65535]"))
+        ((or (fx< nt 1) (fx> nt 64)) (cons 'err "quant-dlrm-cfg-validate: T must be in [1, 64]"))
+        ((or (fx< d 16) (fx> d 512)) (cons 'err "quant-dlrm-cfg-validate: D must be in [16, 512]"))
+        ((or (fx< din 1) (fx> din 65536)) (cons 'err "quant-dlrm-cfg-validate: in_dim must be in [1, 65536]"))
         ((or (null bdims) (not (mlp-dims-ok-p bdims)))
          (cons 'err "quant-dlrm-cfg-validate: bot_dims must be non-empty with dims in [1, 65536]"))
-        ((not (fx= (_cu/last-i64 bdims) d))
-         (cons 'err "quant-dlrm-cfg-validate: last(bot_dims) must equal D"))
+        ((not (fx= (_cu/last-i64 bdims) d)) (cons 'err "quant-dlrm-cfg-validate: last(bot_dims) must equal D"))
         ((or (null tdims) (not (mlp-dims-ok-p tdims)))
          (cons 'err "quant-dlrm-cfg-validate: top_dims must be non-empty with dims in [1, 65536]"))
-        ((not (qtbe/tbe-quant-bits-ok-p eb))
-         (cons 'err "quant-dlrm-cfg-validate: emb_bits must be 4 or 8"))
+        ((not (qtbe/tbe-quant-bits-ok-p eb)) (cons 'err "quant-dlrm-cfg-validate: emb_bits must be 4 or 8"))
         ((not (qtbe/tbe-quant-qp-mode-ok-p eqp))
          (cons 'err "quant-dlrm-cfg-validate: emb_qp_mode must be 'f32, 'f16, or 'inline"))
-        ((not (qmlp/quant-mlp-bits-ok-p mb))
-         (cons 'err "quant-dlrm-cfg-validate: mlp_bits must be 4 or 8"))
-        ((not (or (eq adt 'bf16) (eq adt 'f16)))
-         (cons 'err "quant-dlrm-cfg-validate: act_dt must be 'bf16 or 'f16"))
-        ((or (fx> idim 65536)
-             (not (dlrm/dlrm-dot-interact-concat-args-ok-p b nt d idim))
-             (not (mlp-u32-ok-p din bdims))
-             (not (mlp-u32-ok-p idim tdims)))
+        ((not (qmlp/quant-mlp-bits-ok-p mb)) (cons 'err "quant-dlrm-cfg-validate: mlp_bits must be 4 or 8"))
+        ((not (or (eq adt 'bf16) (eq adt 'f16))) (cons 'err "quant-dlrm-cfg-validate: act_dt must be 'bf16 or 'f16"))
+        ((or (fx> idim 65536) (not (dlrm/dlrm-dot-interact-concat-args-ok-p b nt d idim))
+             (not (mlp-u32-ok-p din bdims)) (not (mlp-u32-ok-p idim tdims)))
          (cons 'err "quant-dlrm-cfg-validate: dimensions exceed 32-bit kernel index bounds"))
         (t (cons 'ok t)))))
 
   ;; Boolean convenience wrapper around quant-dlrm-cfg-validate.
-  (def quant-dlrm-cfg-ok-p ((c QuantDlrmCfg)) -> bool
-    (eq (car (quant-dlrm-cfg-validate c)) 'ok))
+  (def quant-dlrm-cfg-ok-p ((c QuantDlrmCfg)) -> bool (eq (car (quant-dlrm-cfg-validate c)) 'ok))
 
   ;; Aborts with a clear diagnostic when QuantDlrmCfg is invalid.
   (def- check-cfg! ((who str) (c QuantDlrmCfg)) -> bool
-    (let ((r (quant-dlrm-cfg-validate c)))
-      (if (eq (car r) 'ok) t (error (cat who ": " (str (cdr r)))))))
+    (let ((r (quant-dlrm-cfg-validate c))) (if (eq (car r) 'ok) t (error (cat who ": " (str (cdr r)))))))
 
   ;; Accumulates (fp32-bytes, fp16-bytes, quant-bytes) across one MLP stack.
   (def- mlp-mem-go ((prev i64) (dims (list i64)) (bits i64)
@@ -189,7 +171,46 @@
   ;; True when v is finite (neither NaN nor +/-Inf).
   (def- f64-finite-p ((v f64)) -> bool (f64= (f64- v v) 0.0))
 
+  ;; Exact IEEE-754 RNE conversion from an exact f32 value (widened to f64) to binary16 bits (u16), zero alloc.
+  (def- f32->f16-bits ((x f64)) -> i64
+    (if (not (f64= x x)) 32256
+      (let* ((u (f64->f32-bits x)) (sign (fxand (fxshr u 16) 32768))
+             (exp8 (fxand (fxshr u 23) 255)) (m23 (fxand u 8388607)))
+        (cond
+          ((fx= exp8 255) (if (fx= m23 0) (fxor sign 31744) 32256))
+          ((fx> exp8 142) (fxor sign 31744))
+          ((fx>= exp8 113)
+           (let* ((m10 (fxshr m23 13)) (rem (fxand m23 8191))
+                  (inc (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand m10 1) 1))) 1 0)))
+             (fxor sign (fx+ (fxor (fxshl (fx- exp8 112) 10) m10) inc))))
+          ((fx< exp8 102) sign)
+          (t
+           (let* ((sig24 (fxor 8388608 m23)) (sh (fx- 126 exp8)) (q (fxshr sig24 sh))
+                  (half (fxshl 1 (fx- sh 1))) (rem (fxand sig24 (fx- (fxshl 1 sh) 1)))
+                  (inc (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) 1 0)))
+             (fxor sign (fx+ q inc))))))))
+
+  ;; Exact IEEE-754 RNE conversion from an exact f32 value (widened to f64) to bf16 bits (u16), zero alloc.
+  (def- f32->bf16-bits ((x f64)) -> i64
+    (if (not (f64= x x)) 32704
+      (let ((u (f64->f32-bits x)))
+        (if (fx= (fxand u 2139095040) 2139095040)
+          (fxand (fxshr u 16) 65535)
+          (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))))
+
+  ;; Decodes unsigned 16-bit IEEE-754 binary16 bits into an exact f64 (NaN matches 0.0/0.0), zero alloc & PWF-safe.
+  (def- bits->f16-f64 ((u i64)) -> f64
+    (let* ((b (fxand u 65535)) (sign (fxshl (fxand b 32768) 16))
+           (exp5 (fxand (fxshr b 10) 31)) (m10 (fxand b 1023)))
+      (cond
+        ((fx= exp5 31) (if (fx= m10 0) (f32-bits->f64 (fxor sign 2139095040)) (f64/ 0.0 0.0)))
+        ((fx= exp5 0)
+         (if (fx= m10 0) (f32-bits->f64 sign)
+           (f64* (f64 (if (fx= sign 0) m10 (fx- 0 m10))) 5.9604644775390625e-8)))
+        (t (f32-bits->f64 (fxor sign (fxor (fxshl (fx+ exp5 112) 23) (fxshl m10 13))))))))
+
   ;; Validates that all elements of f32-vec v are finite.
+  ;; @opt-hot
   (def- f32v-finite-p ((v f32-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
@@ -206,32 +227,28 @@
        (cons 'err "total_rows exceeds 2^31-1"))
       (t (sum-table-rows (cdr rs) (fx+ cnt 1) (fx+ acc (car rs))))))
 
-  ;; True when v is finite, |v| <= 65504.0, and survives IEEE-754 f16 rounding finitely.
+  ;; True when v is finite and |v| <= 65504.0 (survives IEEE-754 f16 rounding finitely).
   (def- f16-range-ok-p ((v f64)) -> bool
-    (and (f64-finite-p v)
-         (not (f64> v 65504.0))
-         (not (f64< v -65504.0))
-         (f64-finite-p (bc/bits-to-f16 (bc/f16-to-bits v)))))
+    (and (f64-finite-p v) (not (f64> v 65504.0)) (not (f64< v -65504.0))))
 
   ;; Validates that all elements of f32-vec v fit finitely in IEEE-754 f16 (|v| <= 65504.0).
+  ;; @opt-hot
   (def- f32v-f16-range-p ((v f32-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (f16-range-ok-p (at v i))) nil)
       (t (f32v-f16-range-p v (fx+ i 1) n))))
 
-  ;; Rounds every element of f32-vec src through IEEE-754 f16 into affine !f32-vec dst, failing closed on overflow.
+  ;; Rounds every element of f32-vec src through IEEE-754 f16 into affine !f32-vec dst (caller pre-checks f16 range).
+  ;; @opt-hot
   (def- round-f32v-f16! ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= i n)
       dst
-      (let* ((x (at src i))
-             (_ok (if (f16-range-ok-p x) t
-                    (error "quant-dlrm-pack-from-fp32: f16 qparam overflow (|v| > 65504.0 or non-finite)")))
-             (v (bc/bits-to-f16 (bc/f16-to-bits x)))
-             ((d1 !f32-vec) (put dst i v)))
+      (let (((d1 !f32-vec) (put dst i (bits->f16-f64 (f32->f16-bits (at src i))))))
         (round-f32v-f16! src (fx+ i 1) n d1))))
 
   ;; Copies raw-rb bytes of row r from src to dst at byte offset dst-base.
+  ;; @opt-hot
   (def- copy-row-bytes! ((src u8-vec) (src-base i64) (dst-base i64)
                          (c i64) (raw-rb i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= c raw-rb)
@@ -251,8 +268,8 @@
              (_ok (if (and (f16-range-ok-p sc) (f16-range-ok-p bi)) t
                     (error "quant-dlrm-pack-from-fp32: inline f16 qparam overflow (|v| > 65504.0 or non-finite)")))
              ((d1 !u8-vec) (copy-row-bytes! qb sb db 0 raw-rb dst))
-             (sc16 (bc/f16-to-bits sc))
-             (bi16 (bc/f16-to-bits bi))
+             (sc16 (f32->f16-bits sc))
+             (bi16 (f32->f16-bits bi))
              (qp-at (fx+ db qpoff))
              ((d2 !u8-vec) (put d1 qp-at (fxand sc16 255)))
              ((d3 !u8-vec) (put d2 (fx+ qp-at 1) (fxand (fxshr sc16 8) 255)))
@@ -325,8 +342,11 @@
              (cond
                ((eq eqp 'inline) (f32-vec-make 0 0.0))
                ((eq eqp 'f16)
-                (let (((dst !f32-vec) (f32-vec-make (fx* nrows 2) 0.0)))
-                  (round-f32v-f16! raw-qp 0 (fx* nrows 2) dst)))
+                (let* ((nqp (fx* nrows 2))
+                       (_qok (if (f32v-f16-range-p raw-qp 0 nqp) t
+                               (error "quant-dlrm-pack-from-fp32: f16 qparam overflow (|v| > 65504.0 or non-finite)")))
+                       ((dst !f32-vec) (f32-vec-make nqp 0.0)))
+                  (round-f32v-f16! raw-qp 0 nqp dst)))
                (t raw-qp)))
            (f16-b (eq (quantdlrmcfg-act-dt cfg) 'f16))
            (bot-lys (pack-mlp-stack (quantdlrmcfg-in-dim cfg) (quantdlrmcfg-bot-dims cfg)
@@ -342,24 +362,28 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Packs an f32-vec as little-endian IEEE-754 f16 bytes into an affine !u8-vec.
+  ;; @opt-hot
   (def- pack-f16-bytes! ((src f32-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n)
       dst
-      (let* ((bits (bc/f16-to-bits (at src i)))
-             ((d1 !u8-vec) (put dst (fx* i 2) (fxand bits 255)))
-             ((d2 !u8-vec) (put d1 (fx+ (fx* i 2) 1) (fxand (fxshr bits 8) 255))))
+      (let* ((bits (f32->f16-bits (at src i)))
+             (off (fxshl i 1))
+             ((d1 !u8-vec) (put dst off (fxand bits 255)))
+             ((d2 !u8-vec) (put d1 (fx+ off 1) (fxand (fxshr bits 8) 255))))
         (pack-f16-bytes! src (fx+ i 1) n d2))))
 
   ;; Unpacks little-endian IEEE-754 f16 bytes from raw string into an affine !f32-vec.
+  ;; @opt-hot
   (def- unpack-f16-bytes! ((raw str) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= i n)
       dst
-      (let* ((off (fx* i 2))
+      (let* ((off (fxshl i 1))
              (bits (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8)))
-             ((d1 !f32-vec) (put dst i (bc/bits-to-f16 bits))))
+             ((d1 !f32-vec) (put dst i (bits->f16-f64 bits))))
         (unpack-f16-bytes! raw (fx+ i 1) n d1))))
 
   ;; Copies bytes from a raw binary string into an affine !u8-vec.
+  ;; @opt-hot
   (def- str-to-u8v! ((raw str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n)
       dst
@@ -395,12 +419,10 @@
       ((or (null dims) (null lys))
        (cons 'err (cat "quant-dlrm-safetensors-encode: " pfx " layer count mismatch")))
       (t
-       (let* ((n (car dims)) (ly (car lys))
-              (rb (qmlp/quant-mlp-row-bytes mb prev))
+       (let* ((n (car dims)) (ly (car lys)) (rb (qmlp/quant-mlp-row-bytes mb prev))
               (base (cat pfx "." (str idx))))
          (cond
-           ((not (and (fx= (quantmlplayer-bits ly) mb)
-                      (fx= (quantmlplayer-n ly) n)
+           ((not (and (fx= (quantmlplayer-bits ly) mb) (fx= (quantmlplayer-n ly) n)
                       (fx= (quantmlplayer-k ly) prev)))
             (cons 'err (cat "quant-dlrm-safetensors-encode: layer metadata mismatch at " base)))
            ((not (fx= (len (quantmlplayer-w-q ly)) (fx* n rb)))
@@ -418,22 +440,14 @@
 
   ;; Validates QuantDlrmModel structural invariants before safetensors serialization.
   (def- validate-model-for-encode ((m QuantDlrmModel)) -> (pair sym any)
-    (let* ((c (quantdlrmmodel-cfg m))
-           (vc (quant-dlrm-cfg-validate c)))
-      (if (not (eq (car vc) 'ok))
-        vc
-        (let* ((sr (sum-table-rows (quantdlrmmodel-table-rows m) 0 0))
-               (nrows (quantdlrmmodel-total-rows m))
-               (eb (quantdlrmcfg-emb-bits c)) (d (quantdlrmcfg-d c))
-               (eqp (quantdlrmcfg-emb-qp-mode c))
-               (exp-erb (if (eq eqp 'inline)
-                          (qtbe/tbe-quant-inline-row-bytes eb d)
-                          (qtbe/tbe-quant-row-bytes eb d)))
+    (let* ((c (quantdlrmmodel-cfg m)) (vc (quant-dlrm-cfg-validate c)))
+      (if (not (eq (car vc) 'ok)) vc
+        (let* ((sr (sum-table-rows (quantdlrmmodel-table-rows m) 0 0)) (nrows (quantdlrmmodel-total-rows m))
+               (eb (quantdlrmcfg-emb-bits c)) (d (quantdlrmcfg-d c)) (eqp (quantdlrmcfg-emb-qp-mode c))
+               (exp-erb (if (eq eqp 'inline) (qtbe/tbe-quant-inline-row-bytes eb d) (qtbe/tbe-quant-row-bytes eb d)))
                (f16-b (eq (quantdlrmcfg-act-dt c) 'f16)))
           (cond
-            ((not (and (eq (car sr) 'ok)
-                       (fx= (car (cdr sr)) (quantdlrmcfg-t c))
-                       (fx= (cdr (cdr sr)) nrows)))
+            ((not (and (eq (car sr) 'ok) (fx= (car (cdr sr)) (quantdlrmcfg-t c)) (fx= (cdr (cdr sr)) nrows)))
              (cons 'err "quant-dlrm-safetensors-encode: table_rows / total_rows mismatch"))
             ((not (fx= (quantdlrmmodel-emb-row-bytes m) exp-erb))
              (cons 'err "quant-dlrm-safetensors-encode: emb_row_bytes mismatch"))
@@ -455,8 +469,7 @@
             (t
              (let ((vb (validate-mlp-layers "bot" 0 (quantdlrmcfg-in-dim c) (quantdlrmcfg-bot-dims c)
                                             (quantdlrmmodel-bot-layers m) (quantdlrmcfg-mlp-bits c) f16-b)))
-               (if (not (eq (car vb) 'ok))
-                 vb
+               (if (not (eq (car vb) 'ok)) vb
                  (validate-mlp-layers "top" 0 (quant-dlrm-inter-dim (quantdlrmcfg-t c) d)
                                       (quantdlrmcfg-top-dims c) (quantdlrmmodel-top-layers m)
                                       (quantdlrmcfg-mlp-bits c) f16-b)))))))))
@@ -484,25 +497,18 @@
                                                  (rm/st-pack-f32v (quantdlrmmodel-emb-qp m)))))))
                (e1 (encode-mlp-entries "bot" 0 (quantdlrmmodel-bot-layers m) e-base))
                (e2 (encode-mlp-entries "top" 0 (quantdlrmmodel-top-layers m) e1))
-               (meta (put (put (put (put (put (put (put (put (put (put (put (put (map)
-                       "format" "alien_quant_dlrm_v1")
-                       "B" (str (quantdlrmcfg-b c)))
-                       "T" (str (quantdlrmcfg-t c)))
-                       "D" (str (quantdlrmcfg-d c)))
-                       "in_dim" (str (quantdlrmcfg-in-dim c)))
-                       "bot_dims" (csv-i64 (quantdlrmcfg-bot-dims c)))
-                       "top_dims" (csv-i64 (quantdlrmcfg-top-dims c)))
-                       "table_rows" (csv-i64 (quantdlrmmodel-table-rows m)))
-                       "emb_bits" (str (quantdlrmcfg-emb-bits c)))
-                       "emb_qp_mode" (str eqp))
-                       "mlp_bits" (str (quantdlrmcfg-mlp-bits c)))
-                       "act_dt" (str (quantdlrmcfg-act-dt c)))))
+               (meta (map "format" "alien_quant_dlrm_v1" "B" (str (quantdlrmcfg-b c))
+                          "T" (str (quantdlrmcfg-t c)) "D" (str (quantdlrmcfg-d c))
+                          "in_dim" (str (quantdlrmcfg-in-dim c)) "bot_dims" (csv-i64 (quantdlrmcfg-bot-dims c))
+                          "top_dims" (csv-i64 (quantdlrmcfg-top-dims c))
+                          "table_rows" (csv-i64 (quantdlrmmodel-table-rows m))
+                          "emb_bits" (str (quantdlrmcfg-emb-bits c)) "emb_qp_mode" (str eqp)
+                          "mlp_bits" (str (quantdlrmcfg-mlp-bits c)) "act_dt" (str (quantdlrmcfg-act-dt c)))))
           (rm/st-encode e2 meta)))))
 
   ;; Parses digits of a canonical unsigned decimal integer string in [1, 2^31-1].
   (def- parse-pos-digits ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
-    (if (fx>= i n)
-      (cons 'ok acc)
+    (if (fx>= i n) (cons 'ok acc)
       (let ((ch (byte raw i)))
         (if (or (fx< ch 48) (fx> ch 57))
           (cons 'err (cat "invalid integer digit in " raw))
@@ -512,90 +518,67 @@
               (parse-pos-digits raw (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
 
   ;; Parses a strict canonical unsigned decimal integer string in [1, 2^31-1], returning (ok . n) or (err . msg).
-  (def- parse-pos-i64 ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
-    (cond
-      ((fx= n 0) (cons 'err "empty integer field"))
-      ((fx= (byte raw i) 48) (cons 'err (cat "leading zero in integer field " raw)))
-      (t (parse-pos-digits raw i n acc))))
+  (def- parse-pos-i64 ((raw str)) -> (pair sym any)
+    (let ((n (len raw)))
+      (cond
+        ((fx= n 0) (cons 'err "empty integer field"))
+        ((fx= (byte raw 0) 48) (cons 'err (cat "leading zero in integer field " raw)))
+        (t (parse-pos-digits raw 0 n 0)))))
 
   ;; Parses a non-empty comma-separated list of positive integers.
   (def- parse-csv-pos ((raw str)) -> (pair sym any)
-    (if (equal raw "")
-      (cons 'err "empty csv integer list")
-      (parse-csv-go (s/split-char raw 44) nil)))
+    (if (equal raw "") (cons 'err "empty csv integer list") (parse-csv-go (s/split-char raw 44) nil)))
 
   ;; Tail helper parsing each CSV token.
   (def- parse-csv-go ((ps (list str)) (acc (list i64))) -> (pair sym any)
-    (if (null ps)
-      (cons 'ok (reverse acc))
-      (let ((r (parse-pos-i64 (car ps) 0 (len (car ps)) 0)))
+    (if (null ps) (cons 'ok (reverse acc))
+      (let ((r (parse-pos-i64 (car ps))))
         (if (eq (car r) 'ok) (parse-csv-go (cdr ps) (cons (cdr r) acc)) r))))
-
-  ;; Looks up a required metadata string key or returns (err . msg).
-  (def- need-meta ((meta (map str str)) (k str)) -> (pair sym any)
-    (if (has meta k) (cons 'ok (get meta k))
-      (cons 'err (cat "quant-dlrm-safetensors-decode: missing metadata key " k))))
 
   ;; Parses emb_qp_mode metadata string into 'f32, 'f16, or 'inline.
   (def- parse-qp-mode ((v str)) -> (pair sym any)
-    (cond
-      ((equal v "f32") (cons 'ok 'f32))
-      ((equal v "f16") (cons 'ok 'f16))
-      ((equal v "inline") (cons 'ok 'inline))
-      (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad emb_qp_mode " v)))))
+    (cond ((equal v "f32") (cons 'ok 'f32)) ((equal v "f16") (cons 'ok 'f16))
+          ((equal v "inline") (cons 'ok 'inline))
+          (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad emb_qp_mode " v)))))
 
   ;; Parses act_dt metadata string into 'bf16 or 'f16.
   (def- parse-act-dt ((v str)) -> (pair sym any)
-    (cond
-      ((equal v "bf16") (cons 'ok 'bf16))
-      ((equal v "f16") (cons 'ok 'f16))
-      (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad act_dt " v)))))
+    (cond ((equal v "bf16") (cons 'ok 'bf16)) ((equal v "f16") (cons 'ok 'f16))
+          (t (cons 'err (cat "quant-dlrm-safetensors-decode: bad act_dt " v)))))
+
+  ;; True when every key in ks exists in meta.
+  (def- has-all-meta-p ((meta (map str str)) (ks (list str))) -> bool
+    (cond ((null ks) t) ((not (has meta (car ks))) nil) (t (has-all-meta-p meta (cdr ks)))))
 
   ;; Parses and validates QuantDlrmCfg and table_rows from decoded metadata.
   (def- decode-meta ((meta (map str str))) -> (pair sym any)
-    (let ((fmt (need-meta meta "format")))
-      (cond
-        ((not (eq (car fmt) 'ok)) fmt)
-        ((not (equal (cdr fmt) "alien_quant_dlrm_v1"))
-         (cons 'err (cat "quant-dlrm-safetensors-decode: unsupported format " (str (cdr fmt)))))
-        (t (decode-meta-fields meta)))))
-
-  ;; Parses numeric and enum metadata fields after format verification.
-  (def- decode-meta-fields ((meta (map str str))) -> (pair sym any)
-    (let* ((sb (need-meta meta "B")) (st (need-meta meta "T")) (sd (need-meta meta "D"))
-           (si (need-meta meta "in_dim")) (sbd (need-meta meta "bot_dims"))
-           (std (need-meta meta "top_dims")) (strw (need-meta meta "table_rows"))
-           (seb (need-meta meta "emb_bits")) (seqp (need-meta meta "emb_qp_mode"))
-           (smb (need-meta meta "mlp_bits")) (sadt (need-meta meta "act_dt")))
-      (if (not (and (eq (car sb) 'ok) (eq (car st) 'ok) (eq (car sd) 'ok) (eq (car si) 'ok)
-                    (eq (car sbd) 'ok) (eq (car std) 'ok) (eq (car strw) 'ok)
-                    (eq (car seb) 'ok) (eq (car seqp) 'ok) (eq (car smb) 'ok) (eq (car sadt) 'ok)))
-        (cons 'err "quant-dlrm-safetensors-decode: missing required metadata field")
-        (let* ((pb (parse-pos-i64 (cdr sb) 0 (len (cdr sb)) 0))
-               (pt (parse-pos-i64 (cdr st) 0 (len (cdr st)) 0))
-               (pd (parse-pos-i64 (cdr sd) 0 (len (cdr sd)) 0))
-               (pi (parse-pos-i64 (cdr si) 0 (len (cdr si)) 0))
-               (pbd (parse-csv-pos (cdr sbd)))
-               (ptd (parse-csv-pos (cdr std)))
-               (ptr (parse-csv-pos (cdr strw)))
-               (peb (parse-pos-i64 (cdr seb) 0 (len (cdr seb)) 0))
-               (peqp (parse-qp-mode (cdr seqp)))
-               (pmb (parse-pos-i64 (cdr smb) 0 (len (cdr smb)) 0))
-               (padt (parse-act-dt (cdr sadt))))
-          (if (not (and (eq (car pb) 'ok) (eq (car pt) 'ok) (eq (car pd) 'ok) (eq (car pi) 'ok)
-                        (eq (car pbd) 'ok) (eq (car ptd) 'ok) (eq (car ptr) 'ok)
-                        (eq (car peb) 'ok) (eq (car peqp) 'ok) (eq (car pmb) 'ok) (eq (car padt) 'ok)))
-            (cons 'err "quant-dlrm-safetensors-decode: malformed metadata value")
-            (let* ((cfg (make-quantdlrmcfg (cdr pb) (cdr pt) (cdr pd) (cdr pi)
-                                           (cdr pbd) (cdr ptd) (cdr peb) (cdr peqp) (cdr pmb) (cdr padt)))
-                   (vc (quant-dlrm-cfg-validate cfg))
-                   (sr (sum-table-rows (cdr ptr) 0 0)))
-              (cond
-                ((not (eq (car vc) 'ok)) vc)
-                ((not (eq (car sr) 'ok)) sr)
-                ((not (fx= (car (cdr sr)) (quantdlrmcfg-t cfg)))
-                 (cons 'err "quant-dlrm-safetensors-decode: table_rows length != T"))
-                (t (cons 'ok (list cfg (cdr ptr) (cdr (cdr sr))))))))))))
+    (cond
+      ((not (has meta "format")) (cons 'err "quant-dlrm-safetensors-decode: missing metadata key format"))
+      ((not (equal (get meta "format") "alien_quant_dlrm_v1"))
+       (cons 'err (cat "quant-dlrm-safetensors-decode: unsupported format " (get meta "format"))))
+      ((not (has-all-meta-p meta (list "B" "T" "D" "in_dim" "bot_dims" "top_dims" "table_rows"
+                                       "emb_bits" "emb_qp_mode" "mlp_bits" "act_dt")))
+       (cons 'err "quant-dlrm-safetensors-decode: missing required metadata field"))
+      (t
+       (let* ((pb (parse-pos-i64 (get meta "B"))) (pt (parse-pos-i64 (get meta "T")))
+              (pd (parse-pos-i64 (get meta "D"))) (pi (parse-pos-i64 (get meta "in_dim")))
+              (pbd (parse-csv-pos (get meta "bot_dims"))) (ptd (parse-csv-pos (get meta "top_dims")))
+              (ptr (parse-csv-pos (get meta "table_rows"))) (peb (parse-pos-i64 (get meta "emb_bits")))
+              (peqp (parse-qp-mode (get meta "emb_qp_mode"))) (pmb (parse-pos-i64 (get meta "mlp_bits")))
+              (padt (parse-act-dt (get meta "act_dt"))))
+         (if (not (and (eq (car pb) 'ok) (eq (car pt) 'ok) (eq (car pd) 'ok) (eq (car pi) 'ok)
+                       (eq (car pbd) 'ok) (eq (car ptd) 'ok) (eq (car ptr) 'ok)
+                       (eq (car peb) 'ok) (eq (car peqp) 'ok) (eq (car pmb) 'ok) (eq (car padt) 'ok)))
+           (cons 'err "quant-dlrm-safetensors-decode: malformed metadata value")
+           (let* ((cfg (make-quantdlrmcfg (cdr pb) (cdr pt) (cdr pd) (cdr pi)
+                                          (cdr pbd) (cdr ptd) (cdr peb) (cdr peqp) (cdr pmb) (cdr padt)))
+                  (vc (quant-dlrm-cfg-validate cfg)) (sr (sum-table-rows (cdr ptr) 0 0)))
+             (cond
+               ((not (eq (car vc) 'ok)) vc)
+               ((not (eq (car sr) 'ok)) sr)
+               ((not (fx= (car (cdr sr)) (quantdlrmcfg-t cfg)))
+                (cons 'err "quant-dlrm-safetensors-decode: table_rows length != T"))
+               (t (cons 'ok (list cfg (cdr ptr) (cdr (cdr sr))))))))))))
 
   ;; Fetches tensor `nm` from decoded StFile and checks exact dtype and shape.
   (def- need-tensor ((ts (map str rm/StTensor)) (nm str) (dt str) (sh (list i64))) -> (pair sym any)
@@ -631,13 +614,14 @@
           (cons 'ok (str-to-u8v! raw 0 n buf))))))
 
   ;; Validates that every inline f16 qparam (scale, bias) in emb-q is finite.
+  ;; @opt-hot
   (def- inline-qp-finite-p ((qb u8-vec) (r i64) (nrows i64) (qpoff i64) (inl-rb i64)) -> bool
     (if (fx>= r nrows)
       t
       (let* ((at0 (fx+ (fx* r inl-rb) qpoff))
              (sc16 (fxor (at qb at0) (fxshl (at qb (fx+ at0 1)) 8)))
              (bi16 (fxor (at qb (fx+ at0 2)) (fxshl (at qb (fx+ at0 3)) 8))))
-        (if (and (f64-finite-p (bc/bits-to-f16 sc16)) (f64-finite-p (bc/bits-to-f16 bi16)))
+        (if (and (f64-finite-p (bits->f16-f64 sc16)) (f64-finite-p (bits->f16-f64 bi16)))
           (inline-qp-finite-p qb (fx+ r 1) nrows qpoff inl-rb)
           nil))))
 
@@ -751,8 +735,9 @@
     (if (null dims)
       nil
       (let ((base (cat pfx "." (str idx))))
-        (append (list (cat base ".w_q") (cat base ".qp") (cat base ".b"))
-                (mlp-keys-go pfx (fx+ idx 1) (cdr dims))))))
+        (cons (cat base ".w_q")
+              (cons (cat base ".qp")
+                    (cons (cat base ".b") (mlp-keys-go pfx (fx+ idx 1) (cdr dims))))))))
 
   ;; Ordered input reference keys expected by quant-dlrm-serve-plan-build.
   (def quant-dlrm-serve-input-keys ((cfg QuantDlrmCfg)) -> (list str)
@@ -858,8 +843,7 @@
            (top-pr (emit-qmlp-stack p4 cfg "top" 0 idim (quantdlrmcfg-top-dims cfg)
                                     'none (mr/pe-rref inter-r) inter-r refs kids))
            (p5 (car top-pr)) (out-r (cdr top-pr))
-           (regs (put (put (put (put (map) "bottom" bot-r) "embs" embs-r)
-                           "inter" inter-r) "logits" out-r)))
+           (regs (map "bottom" bot-r "embs" embs-r "inter" inter-r "logits" out-r)))
       (make-quantdlrmplan (reverse (mr/mpe-rev p5)) (list out-r) (list "logits")
                           regs (quant-dlrm-serve-input-keys cfg))))
 
@@ -867,46 +851,65 @@
   ;; 5. Exact CPU FP64 Dequantized-Weight Reference
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads one quantized integer element q in [0, 15] or [0, 255] at (row, col).
-  (def- read-q-elem ((qb u8-vec) (row-base i64) (col i64) (bits i64)) -> f64
-    (if (fx= bits 4)
-      (let ((bv (at qb (fx+ row-base (fxshr col 1)))))
-        (f64 (if (fx= (fxand col 1) 1) (fxand (fxshr bv 4) 15) (fxand bv 15))))
-      (f64 (at qb (fx+ row-base col)))))
+  ;; Inner dot product of x[m, 0..k) with dequantized INT4 W[j, 0..k) in exact FP64 order.
+  ;; @opt-hot
+  (def- mlp-dot-u4-f64 ((x f64-vec) (xb i64) (wq u8-vec) (wb i64)
+                        (sc f64) (zb f64) (c i64) (k i64) (acc f64)) -> f64
+    (if (fx>= c k) acc
+      (let* ((bv (at wq (fx+ wb (fxshr c 1))))
+             (qv (f64 (fxand (fxshr bv (fxshl (fxand c 1) 2)) 15)))
+             (w (f64+ (f64* qv sc) zb)))
+        (mlp-dot-u4-f64 x xb wq wb sc zb (fx+ c 1) k (f64+ acc (f64* (at x (fx+ xb c)) w))))))
 
-  ;; Inner dot product of x[m, 0..k) with dequantized W[j, 0..k) in FP64.
-  (def- mlp-dot-f64 ((x f64-vec) (xb i64) (wq u8-vec) (wb i64) (bits i64)
-                     (sc f64) (zb f64) (c i64) (k i64) (acc f64)) -> f64
-    (if (fx>= c k)
-      acc
-      (let ((w (f64+ (f64* (read-q-elem wq wb c bits) sc) zb)))
-        (mlp-dot-f64 x xb wq wb bits sc zb (fx+ c 1) k (f64+ acc (f64* (at x (fx+ xb c)) w))))))
+  ;; Inner dot product of x[m, 0..k) with dequantized INT8 W[j, 0..k) in exact FP64 order.
+  ;; @opt-hot
+  (def- mlp-dot-u8-f64 ((x f64-vec) (xb i64) (wq u8-vec) (wb i64)
+                        (sc f64) (zb f64) (c i64) (k i64) (acc f64)) -> f64
+    (if (fx>= c k) acc
+      (let ((w (f64+ (f64* (f64 (at wq (fx+ wb c))) sc) zb)))
+        (mlp-dot-u8-f64 x xb wq wb sc zb (fx+ c 1) k (f64+ acc (f64* (at x (fx+ xb c)) w))))))
 
-  ;; Rounds a scalar f64 through the active 16-bit activation dtype ('bf16 or 'f16).
-  (def- round-act-dt ((adt sym) (v f64)) -> f64
-    (if (eq adt 'bf16)
-      (bc/bits-to-bf16 (bc/bf16-to-bits v))
-      (bc/bits-to-f16 (bc/f16-to-bits v))))
+  ;; Rounds an exact f32 scalar through the active 16-bit activation dtype ('bf16 or 'f16), zero alloc.
+  (def- round-act-dt ((bf16-p bool) (v f64)) -> f64
+    (if bf16-p
+      (let ((r (f32-bits->f64 (fxshl (f32->bf16-bits v) 16)))) (if (f64= r r) r (f64/ 0.0 0.0)))
+      (bits->f16-f64 (f32->f16-bits v))))
 
-  ;; Evaluates one quantized MLP layer in FP64 across [0, B) x [0, N) with bias rounded to act_dt.
-  (def- eval-mlp-layer! ((x f64-vec) (ly QuantMlpLayer) (b i64) (adt sym) (relu-p bool)
-                         (m i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (let ((n (quantmlplayer-n ly)) (k (quantmlplayer-k ly)))
-      (cond
-        ((fx>= m b) out)
-        ((fx>= j n) (eval-mlp-layer! x ly b adt relu-p (fx+ m 1) 0 out))
-        (t
-         (let* ((bits (quantmlplayer-bits ly))
-                (rb (qmlp/quant-mlp-row-bytes bits k))
-                (qp (quantmlplayer-qparams ly))
-                (sc (at qp (fx* j 2)))
-                (zb (at qp (fx+ (fx* j 2) 1)))
-                (bj (round-act-dt adt (at (quantmlplayer-bias ly) j)))
-                (raw (f64+ bj
-                           (mlp-dot-f64 x (fx* m k) (quantmlplayer-w-q ly) (fx* j rb) bits sc zb 0 k 0.0)))
-                (val (if (and relu-p (f64< raw 0.0)) 0.0 raw))
-                ((o1 !f64-vec) (put out (fx+ (fx* m n) j) val)))
-           (eval-mlp-layer! x ly b adt relu-p m (fx+ j 1) o1))))))
+  ;; Evaluates one row m of a quantized INT4 MLP layer in FP64 across j in [0, N).
+  ;; @opt-hot
+  (def- eval-mlp-u4-cols! ((x f64-vec) (xb i64) (wq u8-vec) (qp f32-vec) (bias f32-vec)
+                           (rb i64) (ob i64) (n i64) (k i64) (bf16-p bool) (relu-p bool)
+                           (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (let* ((sc (f32-vec-ref qp (fxshl j 1))) (zb (f32-vec-ref qp (fx+ (fxshl j 1) 1)))
+             (bj (round-act-dt bf16-p (f32-vec-ref bias j)))
+             (raw (f64+ bj (mlp-dot-u4-f64 x xb wq (fx* j rb) sc zb 0 k 0.0)))
+             (val (if (and relu-p (f64< raw 0.0)) 0.0 raw)))
+        (eval-mlp-u4-cols! x xb wq qp bias rb ob n k bf16-p relu-p (fx+ j 1) (f64-vec-set out (fx+ ob j) val)))))
+
+  ;; Evaluates one row m of a quantized INT8 MLP layer in FP64 across j in [0, N).
+  ;; @opt-hot
+  (def- eval-mlp-u8-cols! ((x f64-vec) (xb i64) (wq u8-vec) (qp f32-vec) (bias f32-vec)
+                           (rb i64) (ob i64) (n i64) (k i64) (bf16-p bool) (relu-p bool)
+                           (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (let* ((sc (f32-vec-ref qp (fxshl j 1))) (zb (f32-vec-ref qp (fx+ (fxshl j 1) 1)))
+             (bj (round-act-dt bf16-p (f32-vec-ref bias j)))
+             (raw (f64+ bj (mlp-dot-u8-f64 x xb wq (fx* j rb) sc zb 0 k 0.0)))
+             (val (if (and relu-p (f64< raw 0.0)) 0.0 raw)))
+        (eval-mlp-u8-cols! x xb wq qp bias rb ob n k bf16-p relu-p (fx+ j 1) (f64-vec-set out (fx+ ob j) val)))))
+
+  ;; Evaluates all rows [m, B) of one quantized MLP layer in FP64.
+  (def- eval-mlp-rows! ((x f64-vec) (wq u8-vec) (qp f32-vec) (bias f32-vec) (u4-p bool)
+                        (rb i64) (b i64) (n i64) (k i64) (bf16-p bool) (relu-p bool)
+                        (m i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= m b)
+      out
+      (let (((o1 !f64-vec)
+             (if u4-p
+               (eval-mlp-u4-cols! x (fx* m k) wq qp bias rb (fx* m n) n k bf16-p relu-p 0 out)
+               (eval-mlp-u8-cols! x (fx* m k) wq qp bias rb (fx* m n) n k bf16-p relu-p 0 out))))
+        (eval-mlp-rows! x wq qp bias u4-p rb b n k bf16-p relu-p (fx+ m 1) o1))))
 
   ;; Evaluates a chain of quantized MLP layers in FP64.
   (def- eval-mlp-chain ((cur f64-vec) (lys (list QuantMlpLayer)) (b i64)
@@ -914,56 +917,56 @@
     (if (null lys)
       cur
       (let* ((ly (car lys))
+             (n (quantmlplayer-n ly)) (k (quantmlplayer-k ly))
+             (bits (quantmlplayer-bits ly))
+             (rb (qmlp/quant-mlp-row-bytes bits k))
              (relu-p (or (not (null (cdr lys))) final-relu))
-             ((buf !f64-vec) (f64-vec-make (fx* b (quantmlplayer-n ly)) 0.0))
-             (nxt (eval-mlp-layer! cur ly b adt relu-p 0 0 buf)))
+             ((buf !f64-vec) (f64-vec-make (fx* b n) 0.0))
+             (nxt (eval-mlp-rows! cur (quantmlplayer-w-q ly) (quantmlplayer-qparams ly)
+                                  (quantmlplayer-bias ly) (fx= bits 4) rb b n k (eq adt 'bf16) relu-p 0 buf)))
         (eval-mlp-chain nxt (cdr lys) b adt final-relu))))
 
-  ;; Converts f32-vec to f64-vec in-place, failing closed on any non-finite (NaN/Inf) input.
+  ;; Converts f32-vec to f64-vec in-place (caller pre-validates finiteness).
+  ;; @opt-hot
   (def- f32v-to-f64v! ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst
-      (let ((v (at src i)))
-        (if (f64= (f64- v v) 0.0)
-          (let (((d1 !f64-vec) (put dst i v)))
-            (f32v-to-f64v! src (fx+ i 1) n d1))
-          (error "quant-dlrm-cpu-fp64-ref: non-finite x-f32")))))
+      (let (((d1 !f64-vec) (put dst i (at src i))))
+        (f32v-to-f64v! src (fx+ i 1) n d1))))
 
-  ;; Reads (scale . bias) for embedding row r from either emb-qp or inline emb-q bytes.
-  (def- read-emb-qp ((m QuantDlrmModel) (r i64)) -> (pair f64 f64)
-    (let ((c (quantdlrmmodel-cfg m)))
-      (if (eq (quantdlrmcfg-emb-qp-mode c) 'inline)
-        (let* ((qb (quantdlrmmodel-emb-q m))
-               (at0 (fx+ (fx* r (quantdlrmmodel-emb-row-bytes m))
-                         (qtbe/tbe-quant-inline-qp-offset (quantdlrmcfg-emb-bits c) (quantdlrmcfg-d c))))
-               (sc16 (fxor (at qb at0) (fxshl (at qb (fx+ at0 1)) 8)))
-               (bi16 (fxor (at qb (fx+ at0 2)) (fxshl (at qb (fx+ at0 3)) 8))))
-          (cons (bc/bits-to-f16 sc16) (bc/bits-to-f16 bi16)))
-        (let ((qp (quantdlrmmodel-emb-qp m)))
-          (cons (at qp (fx* r 2)) (at qp (fx+ (fx* r 2) 1)))))))
-
-  ;; Accumulates one quantized embedding row into embs[dst-base + 0..D).
-  (def- add-emb-row! ((m QuantDlrmModel) (row i64) (dst-base i64) (c i64) (d i64)
+  ;; Accumulates one quantized embedding row into embs[dst-base + 0..D) with hoisted row metadata.
+  ;; @opt-hot
+  (def- add-emb-row! ((qb u8-vec) (row-base i64) (u4-p bool) (dst-base i64) (c i64) (d i64)
                       (sc f64) (bi f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c d)
       out
-      (let* ((rb (quantdlrmmodel-emb-row-bytes m))
-             (qv (read-q-elem (quantdlrmmodel-emb-q m) (fx* row rb) c (quantdlrmcfg-emb-bits (quantdlrmmodel-cfg m))))
+      (let* ((qv (if u4-p
+                   (let ((bv (at qb (fx+ row-base (fxshr c 1)))))
+                     (f64 (if (fx= (fxand c 1) 1) (fxand (fxshr bv 4) 15) (fxand bv 15))))
+                   (f64 (at qb (fx+ row-base c)))))
              (v (f64+ (f64* qv sc) bi))
              (idx (fx+ dst-base c))
              ((o1 !f64-vec) (put out idx (f64+ (at out idx) v))))
-        (add-emb-row! m row dst-base (fx+ c 1) d sc bi o1))))
+        (add-emb-row! qb row-base u4-p dst-base (fx+ c 1) d sc bi o1))))
+
+  ;; Returns first out-of-bounds table index scanning up from t0 along trows, or -1 when all are valid.
+  ;; @opt-hot
+  (def- find-bad-table-offset ((toffs i32-vec) (trows (list i64)) (t0 i64) (nrows i64)) -> i64
+    (if (null trows)
+      -1
+      (let ((to (at toffs t0)) (tr (car trows)))
+        (if (or (fx< to 0) (fx> to (fx- nrows tr)))
+          t0
+          (find-bad-table-offset toffs (cdr trows) (fx+ t0 1) nrows)))))
 
   ;; Validates that every table_row_offsets[t] fits [0, total_rows - table_rows[t]].
-  (def- check-table-offsets! ((toffs i32-vec) (trows i64-vec) (t0 i64) (nt i64) (nrows i64)) -> bool
-    (if (fx>= t0 nt)
-      t
-      (let ((to (at toffs t0)) (tr (at trows t0)))
-        (if (or (fx< to 0) (fx> to (fx- nrows tr)))
-          (error (cat "quant-dlrm-cpu-fp64-ref: table_row_offsets out of bounds at table " (str t0)))
-          (check-table-offsets! toffs trows (fx+ t0 1) nt nrows)))))
+  (def- check-table-offsets! ((toffs i32-vec) (trows (list i64)) (nrows i64)) -> bool
+    (let ((bad (find-bad-table-offset toffs trows 0 nrows)))
+      (if (fx< bad 0) t
+        (error (cat "quant-dlrm-cpu-fp64-ref: table_row_offsets out of bounds at table " (str bad))))))
 
   ;; Pools validated indices [k, en) for bag (b, t) into embs[b, t, 0..D) in FP64.
-  (def- eval-tbe-bag! ((m QuantDlrmModel) (indices i32-vec) (toff i64) (trows-t i64) (k i64) (en i64)
+  (def- eval-tbe-bag! ((qb u8-vec) (qp f32-vec) (inline-p bool) (u4-p bool) (rb i64) (qpoff i64)
+                       (indices i32-vec) (toff i64) (trows-t i64) (k i64) (en i64)
                        (dst-base i64) (d i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= k en)
       out
@@ -971,9 +974,17 @@
              (_ok (if (and (fx>= lidx 0) (fx< lidx trows-t)) t
                     (error (cat "quant-dlrm-cpu-fp64-ref: index out of table bounds at " (str k)))))
              (row (fx+ toff lidx))
-             (sb (read-emb-qp m row))
-             ((o1 !f64-vec) (add-emb-row! m row dst-base 0 d (car sb) (cdr sb) out)))
-        (eval-tbe-bag! m indices toff trows-t (fx+ k 1) en dst-base d o1))))
+             (row-base (fx* row rb))
+             (sc (if inline-p
+                   (let ((at0 (fx+ row-base qpoff)))
+                     (bits->f16-f64 (fxor (at qb at0) (fxshl (at qb (fx+ at0 1)) 8))))
+                   (at qp (fxshl row 1))))
+             (bi (if inline-p
+                   (let ((at0 (fx+ row-base qpoff)))
+                     (bits->f16-f64 (fxor (at qb (fx+ at0 2)) (fxshl (at qb (fx+ at0 3)) 8))))
+                   (at qp (fx+ (fxshl row 1) 1))))
+             ((o1 !f64-vec) (add-emb-row! qb row-base u4-p dst-base 0 d sc bi out)))
+        (eval-tbe-bag! qb qp inline-p u4-p rb qpoff indices toff trows-t (fx+ k 1) en dst-base d o1))))
 
   ;; Evaluates quantized multi-table TBE lookup into [B, T, D] f64-vec with strict offset/index checks.
   (def- eval-tbe-all! ((m QuantDlrmModel) (indices i32-vec) (offsets i32-vec) (toffs i32-vec)
@@ -987,16 +998,23 @@
                 (st (at offsets bag)) (en (at offsets (fx+ bag 1)))
                 (_ok (if (and (fx>= st 0) (fx>= en st) (fx<= en nnz)) t
                        (error (cat "quant-dlrm-cpu-fp64-ref: invalid bag offsets at bag " (str bag)))))
+                (eb (quantdlrmcfg-emb-bits c))
+                (inline-p (eq (quantdlrmcfg-emb-qp-mode c) 'inline))
+                (qpoff (if inline-p (qtbe/tbe-quant-inline-qp-offset eb d) 0))
                 (dst-base (fx* (fx+ (fx* b0 nt) t0) d))
-                ((o1 !f64-vec) (eval-tbe-bag! m indices (at toffs t0) (at trows t0) st en dst-base d out)))
+                ((o1 !f64-vec) (eval-tbe-bag! (quantdlrmmodel-emb-q m) (quantdlrmmodel-emb-qp m)
+                                              inline-p (fx= eb 4) (quantdlrmmodel-emb-row-bytes m) qpoff
+                                              indices (at toffs t0) (at trows t0) st en dst-base d out)))
            (eval-tbe-all! m indices offsets toffs trows nnz t0 (fx+ b0 1) o1))))))
 
   ;; Computes FP64 dot product between two vectors at bases a0 and b0 of length d.
+  ;; @opt-hot
   (def- vec-dot-f64 ((va f64-vec) (a0 i64) (vb f64-vec) (b0 i64) (c i64) (d i64) (acc f64)) -> f64
     (if (fx>= c d) acc
       (vec-dot-f64 va a0 vb b0 (fx+ c 1) d (f64+ acc (f64* (at va (fx+ a0 c)) (at vb (fx+ b0 c)))))))
 
   ;; Copies bot[b0, 0..D) into inter[b0, 0..D).
+  ;; @opt-hot
   (def- copy-dense-row! ((bot f64-vec) (src i64) (dst i64) (c i64) (d i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c d) out
       (let (((o1 !f64-vec) (put out (fx+ dst c) (at bot (fx+ src c)))))
@@ -1089,7 +1107,8 @@
            ((tr0 !i64-vec) (i64-vec-make nt 0))
            (trows (fill-check-trows! (quantdlrmmodel-table-rows m) 0 nt 0 nrows tr0))
            (_ms (check-model-struct! m c nt))
-           (_to (check-table-offsets! table-row-offsets trows 0 nt nrows))
+           (_to (check-table-offsets! table-row-offsets (quantdlrmmodel-table-rows m) nrows))
+           (_xf (if (f32v-finite-p x-f32 0 xn) t (error "quant-dlrm-cpu-fp64-ref: non-finite x-f32")))
            (idim (quant-dlrm-inter-dim nt d))
            (adt (quantdlrmcfg-act-dt c))
            ((x0 !f64-vec) (f64-vec-make xn 0.0))

@@ -19,7 +19,6 @@
 ;;; Every public struct, export and the deftile macro live here. Macro-free internals are imported
 ;;; unqualified from triton_pat.aln (AST scanners, strict recognizers) and triton_emit.aln (GPU-FE
 ;;; kernel AST builders), so plain, :as and :only imports of ml.triton are unchanged.
-
 (module ml.triton
   (import ml.num :as num)
   (import ml.gpu_ir :as ir)
@@ -71,6 +70,7 @@
   ;; Configuration, report, IR spec, and translation-validation structs
   ;; ---------------------------------------------------------------------------
 
+  ;; Optimization configuration controlling tile dimensions, staging, MMA, and epilogue fusion.
   (struct TileOptConfig
     (block-m i64)
     (block-n i64)
@@ -82,6 +82,7 @@
     (fuse-epilogue bool)
     (vectorize i64))
 
+  ;; Per-pass optimization statistics and diagnostics emitted by tile kernel compilation.
   (struct TileOptReport
     (kernel-name str)
     (pass1-coalesced-loads i64)
@@ -100,6 +101,7 @@
     (pass5-saved-hbm-roundtrips i64)
     (passes-applied (list str)))
 
+  ;; High-level Triton-like tile kernel specification prior to GPU IR lowering.
   (struct TileSpec
     (name str)
     (params (list any))
@@ -107,6 +109,7 @@
     (kind sym)
     (body (list any)))
 
+  ;; Translation-validation summary comparing reference and optimized kernels plus PTX simulation.
   (struct TileEquivResult
     (k-ref ir/GirKernel)
     (k-opt ir/GirKernel)
@@ -304,27 +307,20 @@
        (err "tile-matmul with use-mma=t requires block-m % 16 == 0, block-n % 8 == 0, block-k % 16 == 0"))
       (t nil)))
 
-  ;; Returns the per-thread FMA cell indices (FMA path) for a bm x bn output tile.
-  (def- matmul-cell-list ((bm i64) (bn i64) (num-warps i64)) -> (list i64)
-    (range-i64 0 (ceil-div (fx* bm bn) (fx* num-warps 32))))
-
-  ;; Returns the per-warp m16n8 MMA slot indices (Tensor Core path) for a bm x bn output tile.
-  (def- matmul-slot-list ((bm i64) (bn i64) (num-warps i64)) -> (list i64)
-    (range-i64 0 (ceil-div (fx* (fx/ bm 16) (fx/ bn 8)) num-warps)))
+  ;; Builds scalar FMA accumulator declarations (_acc0.._accP) without closure allocation.
+  (def- build-fma-acc-decls ((ps (list i64)) (acc (list any))) -> (list any)
+    (if (null ps) (reverse acc)
+      (build-fma-acc-decls (cdr ps) (cons (list (idx-sym "_acc" (car ps)) 'f32 0.0) acc))))
 
   ;; Builds (acc-decls compute-body): accumulator bindings and the per-K-tile FMA or MMA compute statements.
   (def- build-matmul-compute ((bm i64) (bn i64) (bk i64) (ld-a i64) (ld-b i64)
-                              (num-warps i64) (use-mma bool)) -> (list any)
-    (let* ((block-threads (fx* num-warps 32))
-           (total-cells (fx* bm bn))
-           (p-list (matmul-cell-list bm bn num-warps))
-           (n-sub (fx/ bn 8))
-           (total-sub (fx* (fx/ bm 16) n-sub))
-           (slot-list (matmul-slot-list bm bn num-warps)))
-      (if use-mma
-        (list (build-mma-acc-decls slot-list nil)
-              (build-mma-compute-slots slot-list num-warps total-sub n-sub (fx/ bk 16) ld-a ld-b))
-        (list (map-list (lambda (p) (list (idx-sym "_acc" p) 'f32 0.0)) p-list)
+                              (num-warps i64) (use-mma bool) (p-list (list i64))) -> (list any)
+    (if use-mma
+      (let* ((n-sub (fx/ bn 8)) (total-sub (fx* (fx/ bm 16) n-sub)))
+        (list (build-mma-acc-decls p-list nil)
+              (build-mma-compute-slots p-list num-warps total-sub n-sub (fx/ bk 16) ld-a ld-b)))
+      (let* ((block-threads (fx* num-warps 32)) (total-cells (fx* bm bn)))
+        (list (build-fma-acc-decls p-list nil)
               (list
                 (list 'let '((kk i32 0))
                   (cons 'while
@@ -334,7 +330,8 @@
 
   ;; Builds the output store statements, folding the epilogue chain into registers when fused and
   ;; appending a separate re-read epilogue pass when it is not.
-  (def- build-matmul-stores ((bm i64) (bn i64) (num-warps i64) (use-mma bool) (fuse-epi bool) (rec any)) -> (list any)
+  (def- build-matmul-stores ((bm i64) (bn i64) (num-warps i64) (use-mma bool) (fuse-epi bool)
+                             (rec any) (slots (list i64))) -> (list any)
     (let* ((block-threads (fx* num-warps 32))
            (total-cells (fx* bm bn))
            (n-sub (fx/ bn 8))
@@ -346,9 +343,9 @@
            (fused-epi-ops (if fuse-epi all-epi-ops nil))
            (base-store-stmts
             (if use-mma
-              (build-mma-store-slots (matmul-slot-list bm bn num-warps) num-warps total-sub n-sub
+              (build-mma-store-slots slots num-warps total-sub n-sub
                                      fused-epi-ops bias-sym res-sym out-sym)
-              (build-fma-stores (matmul-cell-list bm bn num-warps) block-threads total-cells bn
+              (build-fma-stores slots block-threads total-cells bn
                                 fused-epi-ops bias-sym res-sym out-sym))))
       (if (and (not fuse-epi) (not (null all-epi-ops)))
         (append base-store-stmts
@@ -361,10 +358,12 @@
     (let* ((block-threads (fx* num-warps 32))
            (sa-stage-elems (fx* bm ld-a))
            (sb-stage-elems (fx* bk ld-b))
-           (cb (build-matmul-compute bm bn bk ld-a ld-b num-warps use-mma))
+           (slots (range-i64 0 (if use-mma (ceil-div (fx* (fx/ bm 16) (fx/ bn 8)) num-warps)
+                                  (ceil-div (fx* bm bn) block-threads))))
+           (cb (build-matmul-compute bm bn bk ld-a ld-b num-warps use-mma slots))
            (k-loop-stmts (build-matmul-k-loop bm bn bk ld-a ld-b sa-stage-elems sb-stage-elems
                                               block-threads (fx>= stages 2) (cadr cb)))
-           (store-stmts (build-matmul-stores bm bn num-warps use-mma fuse-epi rec))
+           (store-stmts (build-matmul-stores bm bn num-warps use-mma fuse-epi rec slots))
            (hdr-bindings
             (append
               (list '(tid i32 (tid-x))
@@ -977,44 +976,38 @@
          (cat "vectorize must be >= 1, got " (str (tileoptconfig-vectorize cfg))))
         (t nil))))
 
-  ;; Returns nil when meta-parameter names are distinct symbols disjoint from pnames, else a description.
-  ;; The reader folds case, so BLOCK_N and a parameter block_n are the same symbol and must be rejected.
-  (def- meta-names-error ((ms any) (pnames (list any)) (seen (list any))) -> any
+  ;; Parameters and meta names share one namespace. Preserve the distinction in the diagnostic.
+  (def- meta-names-error ((ms any) (seen !map)) -> any
     (cond
       ((null ms) nil)
       ((not (pairp ms)) "meta-parameter list must be a proper list")
       ((or (not (symbolp (car ms))) (null (car ms)) (eq (car ms) t))
        (cat "meta-parameter " (format-sexp (car ms)) " must be a symbol"))
-      ((not (null (member (car ms) seen))) (cat "duplicate meta-parameter " (str (car ms))))
-      ((not (null (member (car ms) pnames))) (cat "meta-parameter " (str (car ms)) " collides with a kernel parameter"))
-      (t (meta-names-error (cdr ms) pnames (cons (car ms) seen)))))
+      ((not (has seen (car ms))) (meta-names-error (cdr ms) (put seen (car ms) nil)))
+      ((get seen (car ms)) (cat "meta-parameter " (str (car ms)) " collides with a kernel parameter"))
+      (t (cat "duplicate meta-parameter " (str (car ms))))))
 
-  ;; Returns nil when every kernel parameter is a (symbol type) entry with a distinct name, else a description,
-  ;; so recognizers and lowerings never resolve a name to the wrong one of two duplicate parameters.
-  (def- param-list-error ((ps any) (seen (list any))) -> any
+  ;; Validate in source order in O(n), before looking at the meta names or lowering the body.
+  (def- spec-names-error ((ps any) (ms any) (seen !map)) -> any
     (cond
-      ((null ps) nil)
+      ((null ps) (meta-names-error ms seen))
       ((not (pairp ps)) "kernel parameter list must be a proper list")
       ((not (and (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps))))
                  (not (eq (car (car ps)) t)) (pairp (cdr (car ps)))))
        (cat "malformed kernel parameter " (format-sexp (car ps))))
-      ((not (null (member (car (car ps)) seen))) (cat "duplicate kernel parameter " (str (car (car ps)))))
-      (t (param-list-error (cdr ps) (cons (car (car ps)) seen)))))
+      ((has seen (car (car ps))) (cat "duplicate kernel parameter " (str (car (car ps)))))
+      (t (spec-names-error (cdr ps) ms (put seen (car (car ps)) t)))))
 
   ;; Validates cfg and the spec's parameter and meta names, dispatches to the family lowering (which fails
   ;; closed on bodies outside its canonical template), then parses with gpu_fe and checks with gpu_verify.
   ;; Returns (ok (list GirKernel TileOptReport)) or (err . message).
   (def compile-tile-kernel ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
     (let* ((cfg-err (tile-config-error cfg))
-           (param-err (param-list-error (tilespec-params spec) nil))
-           (meta-err (if (null param-err)
-                       (meta-names-error (tilespec-meta-names spec) (param-names (tilespec-params spec)) nil)
-                       nil))
+           (names-err (spec-names-error (tilespec-params spec) (tilespec-meta-names spec) (map)))
            (lowered
             (cond
               ((not (null cfg-err)) (err (cat "triton: invalid TileOptConfig for " (tilespec-name spec) ": " cfg-err)))
-              ((not (null param-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " param-err)))
-              ((not (null meta-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " meta-err)))
+              ((not (null names-err)) (err (cat "triton: invalid tile spec " (tilespec-name spec) ": " names-err)))
               ((eq (tilespec-kind spec) 'matmul-epilogue) (lower-matmul-epilogue spec cfg))
               ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
               ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
@@ -1294,6 +1287,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Compares f32-rounded simulator storage directly, distinguishing the two zeros.
+  ;; @opt-hot
   (def- compare-tile-f32-loop ((xs any) (ys any) (i i64) (n i64) (max-d f64) (exact-p bool)) -> (pair sym any)
     (if (fx= i n)
       (ok (list max-d exact-p))
@@ -1335,20 +1329,24 @@
                     (err (cat tag " on " nm ": max-diff " (str md) " exceeds tol " (str tol))))
                    (t (compare-out-maps-loop (cdr names) m1 m2 tol md ep tag)))))))))))
 
+  ;; Inserts a list of strings into a lookup set map and returns (set . count) in O(n).
+  (def- str-list->set ((xs (list str)) (m (map str bool)) (n i64)) -> (pair (map str bool) i64)
+    (if (null xs) (cons m n) (str-list->set (cdr xs) (put m (car xs) t) (fx+ n 1))))
+
   ;; Requires each writable parameter exactly once, so no output can escape comparison.
-  (def- check-tile-output-names ((params (list ir/GirParam)) (names (list str)) (count i64)) -> (pair sym any)
+  (def- check-tile-output-names ((params (list ir/GirParam)) (nset (map str bool)) (nlen i64) (count i64)) -> (pair sym any)
     (cond
       ((null params)
-       (if (and (fx> count 0) (fx= count (length names)))
+       (if (and (fx> count 0) (fx= count nlen))
          (ok t)
          (err "verify-tile-opt-equiv: name all mutable outputs exactly once")))
       ((not (eq (ir/girparam-kind (car params)) 'slice-mut))
-       (check-tile-output-names (cdr params) names count))
-      ((not (member (ir/girparam-name (car params)) names))
+       (check-tile-output-names (cdr params) nset nlen count))
+      ((not (has nset (ir/girparam-name (car params))))
        (err (cat "verify-tile-opt-equiv: missing mutable output " (ir/girparam-name (car params)))))
       ((not (eq (ir/girparam-elem-ty (car params)) 'f32))
        (err (cat "verify-tile-opt-equiv: unsupported mutable output type for " (ir/girparam-name (car params)))))
-      (t (check-tile-output-names (cdr params) names (fx+ count 1)))))
+      (t (check-tile-output-names (cdr params) nset nlen (fx+ count 1)))))
 
   ;; Identifies configurations exactly equal to make-unopt-config's result.
   (def- reference-tile-config-p ((cfg TileOptConfig)) -> bool
@@ -1370,7 +1368,8 @@
                               (args (list any)) (names (list str)) (tol f64) (arch sym) (max-steps i64)) -> (pair sym any)
     (let* ((k-ref (car ref))
            (k-opt (car opt))
-           (outs (check-tile-output-names (ir/girkernel-params k-opt) names 0)))
+           (ns (str-list->set names (map) 0))
+           (outs (check-tile-output-names (ir/girkernel-params k-opt) (car ns) (cdr ns) 0)))
       (if (not (ok-p outs))
         outs
         (let ((ep (pe/emit-ptx k-opt arch)))

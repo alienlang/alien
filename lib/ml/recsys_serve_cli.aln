@@ -3,7 +3,6 @@
 ;;; Extracted from examples/ml/serve_recsys.aln so the serving entrypoint stays compact while
 ;;; keeping the hardened ACR SHM/AF_UNIX daemon session, worker actor, and CLI/bootstrap helpers
 ;;; reusable across serving binaries and E2E harnesses.
-
 (module ml.recsys_serve_cli
   (import acr_net :as net)
   (import sjson :as sjson)
@@ -637,6 +636,7 @@
     (if (fx> (len (queuedreq-wire q)) 0) (queuedreq-wire q) (queuedreq-req q)))
 
   ;; Extracts the executor inputs (binary bodies or PredictRequests) of a FIFO-ordered list of QueuedReq entries.
+  ;; @opt-hot
   (def queued-to-reqs ((qs (list QueuedReq)) (acc (list any))) -> (list any)
     (if (null qs)
       (reverse acc)
@@ -716,6 +716,7 @@
     (fx>= (string-find emsg "NON_FINITE" 0) 0))
 
   ;; Scales per-request item counts by the number of task outputs per item.
+  ;; @opt-hot
   (def- scale-splits ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
     (if (null xs) (reverse acc) (scale-splits (cdr xs) k (cons (fx* (car xs) k) acc))))
 
@@ -1368,6 +1369,7 @@
       (t (has-dotdot-seg-p (cdr segs)))))
 
   ;; Scans s[i..n) verifying absence of ASCII control/NUL/DEL bytes.
+  ;; @opt-hot
   (def- no-ctl-path-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
