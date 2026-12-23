@@ -1126,7 +1126,7 @@
   (if (null fns) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
            (cands0 (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))
-           (fc (xa-air-ipa-ub-filter-cands fns cands0 (map))))
+           (fc (xa-air-ipa-ub-filter-cands fns (xa-air-ipa-lr-drop-lvf-cands fns cands0) (map))))
       (if (fx= (map-len fc) 0) fns
         (let ((afns (xa-air-ipa-ub-active-fns fns fc nil)))
           (if (null afns) fns
