@@ -2309,9 +2309,11 @@
   (if (null ea) (list (reverse acc) adds tid pidx)
     (let ((a (car ea)) (sp (get sel-pos j)))
       (if (null sp) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons a acc) adds)
-        (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)))
-          (if (not (null hit-u))
-            (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons (xa-air-vop hit-u) acc) adds)
+        (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)) (kc (if (null hit-u) (xa-air-uiv2-const-fix a valtbl) nil)))
+          (cond
+            ((not (null hit-u)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons (xa-air-vop hit-u) acc) adds))
+            ((not (null kc)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons (list 'imm-i kc) acc) adds))
+            (t
             (let* ((pidx1 (if (null pidx)
                             (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
                               (xa-air-uiv2-pred-idx iv 0 (vec-len iv) (map) (map)))
@@ -2332,7 +2334,7 @@
                         (i1 (xa-air-mk-u1 bn "i64" "l.val.bits" a))
                         (i2 (xa-air-mk-i2 un "i64" "l.sar" (xa-air-vop bn) '(imm-i 3))))
                    (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2) pidx1
-                     (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds)))))))))))))
+                     (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds))))))))))))))
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
 ;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), split critical multi-target entry
 ;; edges onto dedicated `uiv2_edg_*` blocks threading monotonic cursor `edg-nid` across rounds for amortized O(1) naming,
