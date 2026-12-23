@@ -334,7 +334,12 @@
       (list "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean")
       (list "lib/bzip2_checked.aln" "bench/verify/bzip2_checked/bzip2_roots.txt")
       (list "bench/verify/bzip2_checked/Bzip2CheckedProof.lean")
-      "./bench/verify/bzip2_checked/check-bzip2-extraction.aln --update")))
+      "./bench/verify/bzip2_checked/check-bzip2-extraction.aln --update")
+    (script-entry "ttf-checked" "bench/verify/ttf_checked/check-ttf-extraction.aln" (list "--check")
+      (list "bench/verify/ttf_checked/TtfCheckedExtracted.lean")
+      (list "lib/ttf_checked.aln" "bench/verify/ttf_checked/ttf_roots.txt")
+      (list "bench/verify/ttf_checked/TtfCheckedProof.lean")
+      "./bench/verify/ttf_checked/check-ttf-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
