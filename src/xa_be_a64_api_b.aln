@@ -1112,7 +1112,7 @@
          (no-tc-p (xa-be-x64-fn-no-tc-p air-l-fn))
          (opt-sz-p (or (and (not (null cmod1)) (xa-cmod-opt-size-p cmod1))
                        (xa-air-v-has-attr-p fattrs "opt-size")))
-         (zext-m (if (and (not opt-sz-p) (xa-air-v-has-attr-p fattrs "loop-opt")) (xa-be-x64-zext-only-loads air-l-fn) nil))
+         (zext-m (if (xa-air-v-has-attr-p fattrs "loop-opt") (xa-be-x64-zext-only-loads air-l-fn) nil))
          (mem16-p (and (not opt-sz-p)
                        (not (and (stringp fname)
                                  (or (and (fx>= (len fname) 3) (string-eq-at fname 0 "rt_"))
