@@ -1,7 +1,9 @@
 ;;; AlienDB Mobile Typed Alien-S POSIX storage adapter leaf (`ext/db_mobile/core/adm_store_posix_leaf_s.aln`).
 ;;; Compiled via `build/alien --alien-s --hidden --out-obj` for Linux/Android x86-64+AArch64 and Apple Mach-O64
 ;;; (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, zero undefined symbols, and hidden visibility.
-;;; Retires the section 5 ancestry barrier path walk and the edition-delete directory batch filter from
+;;; Retires the section 5 ancestry barrier path walk, the edition-delete directory batch filter, the bounded
+;;; edition-dir/engine-file listing row append, the zero-GC canonical log/segment sequence-name parser, and the S9
+;;; destroy per-edition action plan from
 ;;; ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -74,3 +76,89 @@
       (while (< i n) (put! batch (+ base i) (at dname i)) (set! i (+ i 1)))
       (put! batch (+ base n) 0)
       (return (+ cnt 1)))))
+
+;; Append name as NUL-terminated row cnt of a (len rows / stride) x stride listing table (ed-* dirs use a
+;; 20-byte stride, engine files 64). Returns cnt+1, -3 when the table is already full (caller maps to
+;; ADM_ERR_CAPACITY_EXCEEDED), or -2 on NULL/empty/oversized/out-of-range arguments; rows is untouched on reject.
+(def adm_sp_s_row_push ((rows (slice u8 mut)) (cnt i64) (stride i64) (name (slice u8))) -> i64
+  (let ((rl i64 (len rows)) (n i64 (len name)))
+    (if (or (slice-null? name) (< rl 0) (and (slice-null? rows) (!= rl 0))) (return -2))
+    (if (or (< stride 2) (< cnt 0) (<= n 0) (>= n stride)) (return -2))
+    (let ((cap i64 (/ rl stride)))
+      (if (> cnt cap) (return -2))
+      (if (= cnt cap) (return -3))
+      (let ((base i64 (* cnt stride)) (i i64 0))
+        (while (< i n) (put! rows (+ base i) (at name i)) (set! i (+ i 1)))
+        (put! rows (+ base n) 0)
+        (return (+ cnt 1))))))
+
+;; Index of the first non-digit byte of s in [i, lim), or lim when every byte there is a decimal digit.
+(def- adm_sp_s_dec_end ((s (slice u8)) (i i64) (lim i64)) -> i64
+  (let ((p i64 i))
+    (while (and (< p lim) (>= (at s p) 48) (<= (at s p) 57)) (set! p (+ p 1)))
+    (return p)))
+
+;; Value of the all-digit span s[i..end) when it fits ADM_U60_MAX (2^60 - 1), else -1 (overflow rejected).
+(def- adm_sp_s_dec_u60 ((s (slice u8)) (i i64) (end i64)) -> i64
+  (let ((acc i64 0) (p i64 i))
+    (while (< p end)
+      (let ((d i64 (- (at s p) 48)))
+        (if (> acc (/ (- 1152921504606846975 d) 10)) (return -1))
+        (set! acc (+ (* acc 10) d)))
+      (set! p (+ p 1)))
+    (return acc)))
+
+;; Sequence of a canonical engine file name: mode 0 = exact "log-<seq>.adml", mode 1 = exact "seg-<seq>-0.adms",
+;; seq decimal in 1..ADM_U60_MAX without a leading zero. Returns seq, or 0 on mismatch, overflow, unknown mode, or
+;; NULL/short arguments (fail closed: 0 is never a usable sequence). Replaces adm_hc_parse_seq_name (+ the
+;; adm_s_log_name_eq canonical recheck for logs) on the POSIX scan and delete paths.
+(def adm_sp_s_seq_name ((mode i64) (fname (slice u8))) -> i64
+  (let ((n i64 (len fname)))
+    (if (or (slice-null? fname) (< n 10) (< mode 0) (> mode 1)) (return 0))
+    (let ((c0 i64 (at fname 4)) (tail i64 (if (= mode 0) 5 7)))
+      (if (or (< c0 49) (> c0 57) (< n (+ tail 5)) (> n (+ tail 23))) (return 0))
+      (if (!= (load-u32 fname 0) (if (= mode 0) 761753452 761750899)) (return 0))
+      (let ((end i64 (call-leaf adm_sp_s_dec_end fname 4 n)))
+        (if (!= (- n end) tail) (return 0))
+        (if (= mode 0)
+          (if (or (!= (at fname end) 46) (!= (load-u32 fname (+ end 1)) 1819108449)) (return 0))
+          (if (or (!= (at fname end) 45) (!= (at fname (+ end 1)) 48) (!= (at fname (+ end 2)) 46)
+                  (!= (load-u32 fname (+ end 3)) 1936548961))
+            (return 0)))
+        (let ((v i64 (call-leaf adm_sp_s_dec_u60 fname 4 end)))
+          (return (if (> v 0) v 0)))))))
+
+;; AdmEdClass row stride in bytes (adm_types.h; pinned by _Static_assert in adm_store_posix.c).
+(def- adm_sp_s_edclass_stride () -> i64 (return 944))
+
+;; Return -1 if any of the first ed_cnt AdmEdClass rows carries a state outside ADM_ED_DESTROYING (1) ..
+;; ADM_ED_GARBAGE (6), else 0; the caller has already bounded ed_cnt by the classes length.
+(def- adm_sp_s_states_ok ((classes (slice u8)) (ed_cnt i64)) -> i64
+  (let ((i i64 0) (stride i64 (call-leaf adm_sp_s_edclass_stride)))
+    (while (< i ed_cnt)
+      (let ((st i64 (load-u32 classes (* i stride))))
+        (if (or (< st 1) (> st 6)) (return -1)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; S9 destroy per-edition action plan over ed_cnt AdmEdClass rows (eds) and the requested (mode, class) byte pairs
+;; (mc) from adm_s_destroy_plan_editions. act[i] bits: 1 = check the inherited intent quarantine (DESTROYING with
+;; a durable requested mode), 2 = write a fresh .destroying intent (live state 2..5), 4 = remove as garbage
+;; (GARBAGE), 8 = finish with inherited intent (DESTROYING). Returns ed_cnt, or -1 on NULL/undersized/out-of-range
+;; arguments or any state outside 1..6 (fail closed: act is untouched on reject).
+(def adm_sp_s_destroy_actions ((eds (slice u8)) (ed_cnt i64) (mc (slice u8)) (act (slice u8 mut))) -> i64
+  (if (or (slice-null? eds) (slice-null? mc) (slice-null? act) (< ed_cnt 0)
+          (< (len eds) 0) (< (len mc) 0) (< (len act) 0))
+    (return -1))
+  (let ((stride i64 (call-leaf adm_sp_s_edclass_stride)))
+    (if (or (> ed_cnt (len act)) (> ed_cnt (/ (len mc) 2)) (> ed_cnt (/ (len eds) stride))) (return -1))
+    (if (!= (call-leaf adm_sp_s_states_ok eds ed_cnt) 0) (return -1))
+    (let ((i i64 0))
+      (while (< i ed_cnt)
+        (let ((st i64 (load-u32 eds (* i stride))))
+          (cond
+            ((= st 6) (put! act i 4))
+            ((= st 1) (put! act i (if (!= (at mc (* i 2)) 0) 9 8)))
+            (t (put! act i 2))))
+        (set! i (+ i 1)))
+      (return ed_cnt))))
