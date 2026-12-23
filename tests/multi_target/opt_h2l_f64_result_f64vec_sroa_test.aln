@@ -11,40 +11,8 @@
 
 (import str :as s)
 (import sh :as sh)
-(import runner_fixtures :only (safe-home-bin wasi-runner-js))
-
-;; Join directory and child file name.
-(def- jp ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Print one PASS/FAIL line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Validate an explicit override path (absolute via sh/safe-exe-p, or bare name via sh/which).
-(def- safe-override ((ov (? str))) -> (? str) (!fs-ro !exec)
-  (cond
-    ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
-    ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
-    (t (sh/which ov))))
-
-;; Locate a JS runtime (node or bun) via env override, PATH, or safe `$HOME` bin.
-(def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((ov (safe-override (sh/getenv env-name))))
-    (if (not (null ov))
-      ov
-      (let ((w (sh/which bin-name))) (if (not (null w)) w (safe-home-bin bin-name))))))
-
-;; Locate `qemu-aarch64` via env override, `sh/find-qemu-aarch64`, PATH, or safe `$HOME` bin.
-(def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let ((ov (safe-override (sh/getenv "QEMU_AARCH64"))))
-    (if (not (null ov))
-      ov
-      (let ((q0 (sh/find-qemu-aarch64)))
-        (if (not (null q0))
-          q0
-          (let ((w (sh/which "qemu-aarch64"))) (if (not (null w)) w (safe-home-bin "qemu-aarch64"))))))))
+(import runner_fixtures :only (count-substr-from wasi-runner-js))
+(import mt_test_helpers :only (air-fn-slice ck400 find-js-rt find-qemu join-path))
 
 ;; Pure numeric `(f64 x)` fixture for AIR-L and Wasm32 `-Os` size/symbol pins (zero `rt_b_f64` / `rt_f64_parse_str`).
 (def- f64-num-fixture () -> str
@@ -272,15 +240,6 @@
 ;; Full cross-target semantic parity fixture covering `0f` positive/negative and `0e` positive/negative cases.
 (def- parity-fixture () -> str (cat (parity-0f-src) (parity-0e-src)))
 
-;; Extract one function's AIR-L text starting at `(func <name> ` until the next `(func `.
-(def- extract-fn-text ((ir str) (fn-name str)) -> str
-  (let* ((needle (cat "(func " (cat fn-name " ")))
-         (p0 (string-find ir needle 0)))
-    (if (fx< p0 0)
-      ""
-      (let ((p1 (string-find ir "\n  (func " (fx+ p0 1))))
-        (if (fx< p1 0) (sub ir p0 (len ir)) (sub ir p0 p1))))))
-
 ;; Run a command and return `(ok-bool . trimmed-stdout-or-err)`.
 (def- run-out ((argv (list str))) -> (pair bool str) !exec
   (let ((r (sys-exec argv "")))
@@ -290,14 +249,14 @@
 
 ;; Run `0f` AIR-L and Wasm32 `-Os` size/symbol pins, returning failure count.
 (def- check-0f-pins ((alien str) (tmp str)) -> i64 (!io !fs !exec)
-  (let* ((f-num (jp tmp "num0f.aln"))
-         (f-o1 (jp tmp "num0f_o1.airl"))
-         (f-o2 (jp tmp "num0f_o2.airl"))
-         (f-wp (jp tmp "wasm_pin.aln"))
-         (f-wasm (jp tmp "wasm_pin.wasm"))
-         (f-fv (jp tmp "fix_vec.aln"))
-         (f-fvw (jp tmp "fix_vec.wasm"))
-         (f-fva (jp tmp "fix_vec.a64.o"))
+  (let* ((f-num (join-path tmp "num0f.aln"))
+         (f-o1 (join-path tmp "num0f_o1.airl"))
+         (f-o2 (join-path tmp "num0f_o2.airl"))
+         (f-wp (join-path tmp "wasm_pin.aln"))
+         (f-wasm (join-path tmp "wasm_pin.wasm"))
+         (f-fv (join-path tmp "fix_vec.aln"))
+         (f-fvw (join-path tmp "fix_vec.wasm"))
+         (f-fva (join-path tmp "fix_vec.a64.o"))
          (_ (write-file f-num (f64-num-fixture)))
          (_ (write-file f-wp (f64-wasm-pin-fixture)))
          (_ (write-file f-fv (f64-fix-vec-fixture)))
@@ -319,12 +278,12 @@
          (fv-no-rt (and (car rfw) (car rfa)
                         (fx< (string-find fabytes "rt_b_f64_i64" 0) 0)
                         (fx< (string-find fabytes "rt_w1d_big_to_f64" 0) 0))))
-    (fx+ (ck no-rt1 "0f AIR-L -O1: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r1))
-         (fx+ (ck no-rt2 "0f AIR-L -O2: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r2))
-              (fx+ (ck no-pstr "0f Wasm32 -Os: rt_f64_parse_str NOT linked for pure i64/at-i64-vec" (cdr rw))
-                   (fx+ (ck sz-ok (cat "0f Wasm32 -Os size pin (< 22 KiB, got " (cat (str (len wbytes)) " B)")) "")
-                        (fx+ (ck fv-sz-ok (cat "0f Wasm32 -Os kfix1 inline pin (<= 28440 B, got " (cat (str (len fvbytes)) " B)")) (cdr rfw))
-                             (ck fv-no-rt "0f -Os kfix1 inline: zero rt_b_f64_i64 / rt_w1d_big_to_f64 pull-in" (cdr rfa)))))))))
+    (fx+ (ck400 no-rt1 "0f AIR-L -O1: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r1))
+         (fx+ (ck400 no-rt2 "0f AIR-L -O2: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r2))
+              (fx+ (ck400 no-pstr "0f Wasm32 -Os: rt_f64_parse_str NOT linked for pure i64/at-i64-vec" (cdr rw))
+                   (fx+ (ck400 sz-ok (cat "0f Wasm32 -Os size pin (< 22 KiB, got " (cat (str (len wbytes)) " B)")) "")
+                        (fx+ (ck400 fv-sz-ok (cat "0f Wasm32 -Os kfix1 inline pin (<= 28440 B, got " (cat (str (len fvbytes)) " B)")) (cdr rfw))
+                             (ck400 fv-no-rt "0f -Os kfix1 inline: zero rt_b_f64_i64 / rt_w1d_big_to_f64 pull-in" (cdr rfa)))))))))
 
 ;; Negative pin fixture: tail-returned small `f64-vec` factory (`done-vec`, like `num.ode/rk45-3d-done`) must not inline.
 (def- f64v-tail-esc-fixture () -> str
@@ -343,19 +302,19 @@
 
 ;; Run `0e` AIR-L zero-alloc IR pins on `hot-loop` and negative non-inlining pin on tail-returned `f64-vec` factory.
 (def- check-0e-pins ((alien str) (tmp str)) -> i64 (!io !fs !exec)
-  (let* ((f-ir (jp tmp "sroa_pin.aln"))
-         (f-o2 (jp tmp "sroa_pin.airl"))
-         (f-te (jp tmp "f64v_tail_esc.aln"))
-         (f-teo2 (jp tmp "f64v_tail_esc.airl"))
+  (let* ((f-ir (join-path tmp "sroa_pin.aln"))
+         (f-o2 (join-path tmp "sroa_pin.airl"))
+         (f-te (join-path tmp "f64v_tail_esc.aln"))
+         (f-teo2 (join-path tmp "f64v_tail_esc.airl"))
          (_ (write-file f-ir (sroa-ir-pin-fixture)))
          (_ (write-file f-te (f64v-tail-esc-fixture)))
          (r (run-out (list alien "--lib-dir" "lib" "--file" f-ir "-O2" "--emit-air-l" "--out" f-o2)))
          (rt (run-out (list alien "--lib-dir" "lib" "--file" f-te "-O2" "--emit-air-l" "--out" f-teo2)))
          (ir (if (car r) (read-file f-o2) ""))
          (irt (if (car rt) (read-file f-teo2) ""))
-         (fn-txt (extract-fn-text ir "__air_lam_hot-loop_f64"))
-         (te-txt0 (extract-fn-text irt "__air_lam_step-loop_f64"))
-         (te-txt (if (fx> (len te-txt0) 0) te-txt0 (extract-fn-text irt "step-loop")))
+         (fn-txt (air-fn-slice ir "__air_lam_hot-loop_f64"))
+         (te-txt0 (air-fn-slice irt "__air_lam_step-loop_f64"))
+         (te-txt (if (fx> (len te-txt0) 0) te-txt0 (air-fn-slice irt "step-loop")))
          (els-p (string-find fn-txt "(block els_1" 0))
          (els-txt (if (fx>= els-p 0) (sub fn-txt els-p (len fn-txt)) fn-txt))
          (no-make (and (car r) (fx> (len fn-txt) 0) (fx< (string-find fn-txt "rt_b_f64_vec_make" 0) 0)))
@@ -364,15 +323,15 @@
          (te-ok (and (car rt) (fx> (len te-txt) 0)
                      (fx< (string-find te-txt "rt_b_f64_vec_make" 0) 0)
                      (fx>= (string-find te-txt "done-vec" 0) 0))))
-    (fx+ (ck no-make "0e AIR-L -O2: small fixed f64-vec SROA eliminates rt_b_f64_vec_make" fn-txt)
-         (fx+ (ck no-set "0e AIR-L -O2: small fixed f64-vec SROA eliminates f64_vec_set" fn-txt)
-              (fx+ (ck no-alloc "0e AIR-L -O2: Result+f64-vec hot loop body has zero l.alloc" els-txt)
-                   (ck te-ok "0e AIR-L -O2: tail-returned f64-vec factory stays uninlined (no CFG bloat)" te-txt))))))
+    (fx+ (ck400 no-make "0e AIR-L -O2: small fixed f64-vec SROA eliminates rt_b_f64_vec_make" fn-txt)
+         (fx+ (ck400 no-set "0e AIR-L -O2: small fixed f64-vec SROA eliminates f64_vec_set" fn-txt)
+              (fx+ (ck400 no-alloc "0e AIR-L -O2: Result+f64-vec hot loop body has zero l.alloc" els-txt)
+                   (ck400 te-ok "0e AIR-L -O2: tail-returned f64-vec factory stays uninlined (no CFG bloat)" te-txt))))))
 
 ;; Check x86-64 parity (`alien-eval == -O1 == -O2 == GC64K` + `--verify-ir`), returning `(cons fails expected)`.
 (def- check-x64-parity ((alien str) (aeval str) (src str) (tmp str)) -> (pair i64 str) (!io !fs !exec)
-  (let* ((b1 (jp tmp "par_x64_o1"))
-         (b2 (jp tmp "par_x64_o2"))
+  (let* ((b1 (join-path tmp "par_x64_o1"))
+         (b2 (join-path tmp "par_x64_o2"))
          (re (run-out (list aeval "--eval-file" src "--call" "main")))
          (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "-O1" "--verify-ir" "--bin" b1)))
          (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "-O2" "--verify-ir" "--bin" b2)))
@@ -387,23 +346,23 @@
          (o2l (if (car o2) (s/trim (car (s/split-lines (cdr o2)))) ""))
          (ogl (if (car og) (s/trim (car (s/split-lines (cdr og)))) ""))
          (ev-ok (and (car re) nonempty (fx>= (string-find (cdr re) exp 0) 0)))
-         (f0 (fx+ (ck (car c1) "x86-64 -O1 compile + --verify-ir" (cdr c1))
-                  (fx+ (ck (car c2) "x86-64 -O2 compile + --verify-ir" (cdr c2))
-                       (fx+ (ck (and nonempty (car o1) (car o2) (equal exp o2l)) "x86-64 -O1 == -O2 parity"
+         (f0 (fx+ (ck400 (car c1) "x86-64 -O1 compile + --verify-ir" (cdr c1))
+                  (fx+ (ck400 (car c2) "x86-64 -O2 compile + --verify-ir" (cdr c2))
+                       (fx+ (ck400 (and nonempty (car o1) (car o2) (equal exp o2l)) "x86-64 -O1 == -O2 parity"
                               (cat exp (cat " vs " o2l)))
-                            (fx+ (ck (and nonempty (car o1) (car og) (equal exp ogl)) "x86-64 -O1 == -O2 GC64K parity"
+                            (fx+ (ck400 (and nonempty (car o1) (car og) (equal exp ogl)) "x86-64 -O1 == -O2 GC64K parity"
                                    (cat exp (cat " vs " ogl)))
-                                 (ck ev-ok "alien-eval == x86-64 -O1 parity" (cat (cdr re) (cat " vs " exp)))))))))
+                                 (ck400 ev-ok "alien-eval == x86-64 -O1 parity" (cat (cdr re) (cat " vs " exp)))))))))
     (cons f0 exp)))
 
 ;; Check AArch64 parity (`-O1 == -O2 == GC64K == x86-64` + `--verify-ir` under `qemu-aarch64`), returning fail count.
 (def- check-a64-parity ((alien str) (src str) (tmp str) (exp str)) -> i64 (!io !fs-ro !exec)
-  (let* ((b1 (jp tmp "par_a64_o1"))
-         (b2 (jp tmp "par_a64_o2"))
+  (let* ((b1 (join-path tmp "par_a64_o1"))
+         (b2 (join-path tmp "par_a64_o2"))
          (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "aarch64-linux" "-O1" "--verify-ir" "--bin" b1)))
          (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "aarch64-linux" "-O2" "--verify-ir" "--bin" b2)))
-         (fc (fx+ (ck (car c1) "AArch64 -O1 compile + --verify-ir" (cdr c1))
-                  (ck (car c2) "AArch64 -O2 compile + --verify-ir" (cdr c2))))
+         (fc (fx+ (ck400 (car c1) "AArch64 -O1 compile + --verify-ir" (cdr c1))
+                  (ck400 (car c2) "AArch64 -O2 compile + --verify-ir" (cdr c2))))
          (qemu (find-qemu)))
     (if (null qemu)
       (progn (print "[SKIP] AArch64 execution parity: qemu-aarch64 not found") fc)
@@ -414,23 +373,23 @@
              (l2 (if (car o2) (s/trim (car (s/split-lines (cdr o2)))) ""))
              (lg (if (car og) (s/trim (car (s/split-lines (cdr og)))) "")))
         (fx+ fc
-             (fx+ (ck (and (car o1) (equal l1 exp)) "AArch64 -O1 == x86-64 (qemu-aarch64)" l1)
-                  (fx+ (ck (and (car o2) (equal l2 exp)) "AArch64 -O2 == x86-64 (qemu-aarch64)" l2)
-                       (ck (and (car og) (equal lg exp)) "AArch64 -O2 GC64K == x86-64 (qemu-aarch64)" lg))))))))
+             (fx+ (ck400 (and (car o1) (equal l1 exp)) "AArch64 -O1 == x86-64 (qemu-aarch64)" l1)
+                  (fx+ (ck400 (and (car o2) (equal l2 exp)) "AArch64 -O2 == x86-64 (qemu-aarch64)" l2)
+                       (ck400 (and (car og) (equal lg exp)) "AArch64 -O2 GC64K == x86-64 (qemu-aarch64)" lg))))))))
 
 ;; Check Wasm32 parity (`wasm32-wasi -O1 == -O2 == GC64K == x86-64` under Node and Bun), returning fail count.
 (def- check-wasm-parity ((alien str) (src str) (tmp str) (exp str)) -> i64 (!io !fs !exec)
-  (let* ((w1 (jp tmp "par_w32_o1.wasm"))
-         (w2 (jp tmp "par_w32_o2.wasm"))
-         (wg (jp tmp "par_w32_gc.wasm"))
-         (rjs (jp tmp "run_wasi.mjs"))
+  (let* ((w1 (join-path tmp "par_w32_o1.wasm"))
+         (w2 (join-path tmp "par_w32_o2.wasm"))
+         (wg (join-path tmp "par_w32_gc.wasm"))
+         (rjs (join-path tmp "run_wasi.mjs"))
          (_ (write-file rjs (wasi-runner-js)))
          (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O1" "--verify-ir" "--out-obj" w1)))
          (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O2" "--verify-ir" "--out-obj" w2)))
          (cg (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--out-obj" wg)))
-         (fc (fx+ (ck (car c1) "Wasm32 -O1 compile + --verify-ir" (cdr c1))
-                  (fx+ (ck (car c2) "Wasm32 -O2 compile + --verify-ir" (cdr c2))
-                       (ck (car cg) "Wasm32 -O2 GC64K compile" (cdr cg)))))
+         (fc (fx+ (ck400 (car c1) "Wasm32 -O1 compile + --verify-ir" (cdr c1))
+                  (fx+ (ck400 (car c2) "Wasm32 -O2 compile + --verify-ir" (cdr c2))
+                       (ck400 (car cg) "Wasm32 -O2 GC64K compile" (cdr cg)))))
          (node (find-js-rt "ALIEN_NODE" "node"))
          (bun (find-js-rt "ALIEN_BUN" "bun"))
          (fn1 (if (null node)
@@ -438,13 +397,13 @@
                 (let ((o1 (if (car c1) (run-out (list node rjs w1)) (cons nil (cdr c1))))
                       (o2 (if (car c2) (run-out (list node rjs w2)) (cons nil (cdr c2))))
                       (og (if (car cg) (run-out (list node rjs wg)) (cons nil (cdr cg)))))
-                  (fx+ (ck (and (car o1) (equal (cdr o1) exp)) "Wasm32 -O1 (Node) == x86-64" (cdr o1))
-                       (fx+ (ck (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Node) == x86-64" (cdr o2))
-                            (ck (and (car og) (equal (cdr og) exp)) "Wasm32 -O2 GC64K (Node) == x86-64" (cdr og)))))))
+                  (fx+ (ck400 (and (car o1) (equal (cdr o1) exp)) "Wasm32 -O1 (Node) == x86-64" (cdr o1))
+                       (fx+ (ck400 (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Node) == x86-64" (cdr o2))
+                            (ck400 (and (car og) (equal (cdr og) exp)) "Wasm32 -O2 GC64K (Node) == x86-64" (cdr og)))))))
          (fb1 (if (null bun)
                 (progn (print "[SKIP] Wasm32 Bun execution parity: bun not found") 0)
                 (let ((o2 (if (car c2) (run-out (list bun rjs w2)) (cons nil (cdr c2)))))
-                  (ck (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Bun) == x86-64" (cdr o2))))))
+                  (ck400 (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Bun) == x86-64" (cdr o2))))))
     (fx+ fc (fx+ fn1 fb1))))
 
 ;; Build N-branch cond arms for linear compile-time stress tests (Result bypass and OOB f64-vec join).
@@ -478,20 +437,15 @@
        "    ) a" (cat (str (fx- k 1)) "))\n"
        "(def main () -> f64 (caller 1.0))\n")))
 
-;; Count occurrences of substring `sub` in `s` starting at `pos`.
-(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find s sub pos)))
-    (if (fx< hit 0) acc (count-sub s sub (fx+ hit (len sub)) (fx+ acc 1)))))
-
 ;; Verify linear compile-time on 192-branch unliftable Result bypass, 64-branch OOB f64-vec join,
 ;; and 1-block K=256/1024 escaping f64-vec factory calls (O(I+K) def->uses index, zero factory bloat).
 (def- check-linear-compile ((alien str) (tmp str)) -> i64 (!io !fs !exec)
-  (let* ((f-res (jp tmp "lin_res192.aln"))
-         (b-res (jp tmp "lin_res192"))
-         (f-vec (jp tmp "lin_f64v64.aln"))
-         (b-vec (jp tmp "lin_f64v64"))
-         (f-e256 (jp tmp "esc_f64v_256.aln"))
-         (f-e1024 (jp tmp "esc_f64v_1024.aln"))
+  (let* ((f-res (join-path tmp "lin_res192.aln"))
+         (b-res (join-path tmp "lin_res192"))
+         (f-vec (join-path tmp "lin_f64v64.aln"))
+         (b-vec (join-path tmp "lin_f64v64"))
+         (f-e256 (join-path tmp "esc_f64v_256.aln"))
+         (f-e1024 (join-path tmp "esc_f64v_1024.aln"))
          (res-src (cat "(data (Res a e) (ROk a) (RErr e))\n"
                        "(def f ((k i64) (x f64)) -> f64\n"
                        "  (let ((r (cond\n" (cond-arms-src 0 192 "res" "") "    (t (RErr \"e\")))))\n"
@@ -514,13 +468,13 @@
          (t2 (sys-time-ns))
          (dt256 (fx- t1 t0))
          (dt1024 (fx- t2 t1))
-         (mk256 (if (car e256) (count-sub (cdr e256) "rt_b_f64_vec_make" 0 0) 999))
-         (mk1024 (if (car e1024) (count-sub (cdr e1024) "rt_b_f64_vec_make" 0 0) 999))
+         (mk256 (if (car e256) (count-substr-from (cdr e256) "rt_b_f64_vec_make" 0 0) 999))
+         (mk1024 (if (car e1024) (count-substr-from (cdr e1024) "rt_b_f64_vec_make" 0 0) 999))
          (scale-ok (and (car e256) (car e1024) (fx<= mk256 2) (fx<= mk1024 2)
                         (fx< dt1024 (fx* (if (fx> dt256 1) dt256 1) 8)))))
-    (fx+ (ck (car c1) "0e linear compile: 192-branch Result join -O2 --verify-ir" (cdr c1))
-         (fx+ (ck (car c2) "0e linear compile: 64-branch OOB f64-vec join -O2 --verify-ir" (cdr c2))
-              (ck scale-ok "0e linear compile: 1-block K=256/1024 escaping f64-vec factory calls O(I+K)"
+    (fx+ (ck400 (car c1) "0e linear compile: 192-branch Result join -O2 --verify-ir" (cdr c1))
+         (fx+ (ck400 (car c2) "0e linear compile: 64-branch OOB f64-vec join -O2 --verify-ir" (cdr c2))
+              (ck400 scale-ok "0e linear compile: 1-block K=256/1024 escaping f64-vec factory calls O(I+K)"
                   (cat "mk256=" (cat (str mk256) (cat " mk1024=" (cat (str mk1024)
                     (cat " dt256_ms=" (cat (str (fx/ dt256 1000000))
                       (cat " dt1024_ms=" (str (fx/ dt1024 1000000))))))))))))))
@@ -578,9 +532,9 @@
         (airev "build/alien-air-eval"))
     (if (not (and (sh/exec-p stbin) (sh/exec-p airev)))
       (progn (print "[SKIP] AIR-H --check-facts H1/H2 pins: build/alien-compiler-selftest or build/alien-air-eval not found") 0)
-      (let* ((f1i (jp tmp "h1_in.air")) (f1o (jp tmp "h1_out.air"))
-             (f2i (jp tmp "h2s_in.air")) (f2o (jp tmp "h2s_out.air"))
-             (f3i (jp tmp "h2p_in.air")) (f3o (jp tmp "h2p_out.air"))
+      (let* ((f1i (join-path tmp "h1_in.air")) (f1o (join-path tmp "h1_out.air"))
+             (f2i (join-path tmp "h2s_in.air")) (f2o (join-path tmp "h2s_out.air"))
+             (f3i (join-path tmp "h2p_in.air")) (f3o (join-path tmp "h2p_out.air"))
              (_ (write-file f1i (airh-h1-lenof-src)))
              (_ (write-file f2i (airh-h2-straight-src)))
              (_ (write-file f3i (airh-h2-phi-src)))
@@ -595,11 +549,11 @@
              (e2 (if (car o2) (run-out (list airev "--check-facts" "--file" f2o "--call" "main" "--args" "()")) (cons nil (cdr o2))))
              (e3a (if (car o3) (run-out (list airev "--check-facts" "--file" f3o "--call" "main" "--args" "(1)")) (cons nil (cdr o3))))
              (e3b (if (car o3) (run-out (list airev "--check-facts" "--file" f3o "--call" "main" "--args" "(0)")) (cons nil (cdr o3)))))
-        (fx+ (ck (and h1-lifted (car e1a) (equal (cdr e1a) "2") (car e1b) (equal (cdr e1b) "3") (car e1c) (equal (cdr e1c) "0"))
+        (fx+ (ck400 (and h1-lifted (car e1a) (equal (cdr e1a) "2") (car e1b) (equal (cdr e1b) "3") (car e1c) (equal (cdr e1c) "0"))
                  "0e AIR-H --check-facts H1: jump threading rewrites (fact (len-of jv)) -> _tt_*" (cat (cdr e1a) (cat " " (cdr o1))))
-             (fx+ (ck (and (car o2) (car e2) (equal (cdr e2) "2"))
+             (fx+ (ck400 (and (car o2) (car e2) (equal (cdr e2) "2"))
                       "0e AIR-H --check-facts H2a: straight-line f64-vec SROA preserves (fact (len-of v))" (cat (cdr e2) (cat " " (cdr o2))))
-                  (ck (and (car o3) (car e3a) (equal (cdr e3a) "2") (car e3b) (equal (cdr e3b) "2"))
+                  (ck400 (and (car o3) (car e3a) (equal (cdr e3a) "2") (car e3b) (equal (cdr e3b) "2"))
                       "0e AIR-H --check-facts H2b: phi f64-vec SROA preserves (fact (len-of pv))" (cat (cdr e3a) (cat " " (cdr o3))))))))))
 
 ;; AIR-H fixture: colon-containing block names `|a:b| -> c -> d` and `a -> |b:c| -> d` test injective cache keys.
@@ -648,8 +602,8 @@
         (airev "build/alien-air-eval"))
     (if (not (and (sh/exec-p stbin) (sh/exec-p airev)))
       (progn (print "[SKIP] AIR-H tt colon-key/shape pins: build/alien-compiler-selftest or build/alien-air-eval not found") 0)
-      (let* ((fci (jp tmp "tt_colon_in.air")) (fco (jp tmp "tt_colon_out.air"))
-             (fsi (jp tmp "tt_shape_in.air")) (fso (jp tmp "tt_shape_out.air"))
+      (let* ((fci (join-path tmp "tt_colon_in.air")) (fco (join-path tmp "tt_colon_out.air"))
+             (fsi (join-path tmp "tt_shape_in.air")) (fso (join-path tmp "tt_shape_out.air"))
              (_ (write-file fci (airh-tt-colon-key-src)))
              (_ (write-file fsi (airh-tt-shape-cf1-src)))
              (oc (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" fci "\" \"" fco "\")"))))
@@ -659,9 +613,9 @@
              (ec3 (if (car oc) (run-out (list airev "--file" fco "--call" "main" "--args" "(0 err)")) (cons nil (cdr oc))))
              (es1 (if (car os) (run-out (list airev "--file" fso "--call" "main" "--args" "(1 ok 42 99)")) (cons nil (cdr os))))
              (es2 (if (car os) (run-out (list airev "--file" fso "--call" "main" "--args" "(0 err 42 99)")) (cons nil (cdr os)))))
-        (fx+ (ck (and (car oc) (car ec1) (equal (cdr ec1) "110") (car ec2) (equal (cdr ec2) "210") (car ec3) (equal (cdr ec3) "209"))
+        (fx+ (ck400 (and (car oc) (car ec1) (equal (cdr ec1) "110") (car ec2) (equal (cdr ec2) "210") (car ec3) (equal (cdr ec3) "209"))
                  "0e AIR-H tt colon-key: |a:b|->c->d vs a->|b:c|->d passes verify + eval" (cat (cdr oc) (cat " " (cdr ec1))))
-             (ck (and (car os) (car es1) (equal (cdr es1) "42") (car es2) (equal (cdr es2) "0"))
+             (ck400 (and (car os) (car es1) (equal (cdr es1) "42") (car es2) (equal (cdr es2) "0"))
                  "0e AIR-H tt shape C-F1: body_0 (shape __struct_Foo) passes verify + eval" (cat (cdr os) (cat " " (cdr es1)))))))))
 
 ;; Entry point: run all `0f` and `0e` IR/size pins and cross-target parity checks in an isolated temp dir.
@@ -677,7 +631,7 @@
                  (ff (check-airh-facts-pins tmp))
                  (ft (check-airh-tt-edge-shape-pins tmp))
                  (fl (check-linear-compile alien tmp))
-                 (par-src (jp tmp "parity_0f0e.aln"))
+                 (par-src (join-path tmp "parity_0f0e.aln"))
                  (_ (write-file par-src (parity-fixture)))
                  (xr (check-x64-parity alien aeval par-src tmp))
                  (f2 (car xr))

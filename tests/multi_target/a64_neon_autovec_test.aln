@@ -9,29 +9,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Prints one PASS/FAIL line and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Output of `/bin/sh -c cmd` (stdout, trimmed).
-(def- sh-out ((cmd str)) -> str !exec
-  (s/trim (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" cmd) "") 1)))
-
-;; An objdump binary that disassembles AArch64 ELF, or "".
-(def- find-a64-objdump () -> str !exec
-  (sh-out (cat "for b in objdump aarch64-linux-gnu-objdump llvm-objdump; do if command -v \"$b\" >/dev/null 2>&1; then "
-               "if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")))
+(import mt_test_helpers :only (ck400 env-or find-a64-objdump join-path sh-out))
 
 ;; Part 1 of corpus: f64 and f32 kernels (maps, div/sqrt/FMA, fills, copies, in-place, stencil, multi-store SLP, RAW).
 (def- corpus-fp () -> str
@@ -272,7 +250,7 @@
            (o2 (join-path work (cat t1 "_o2.o")))
            (r1 (sh/exec-cmd (list alien "--target" t1 "-O1" "--out-obj" o1 "--file" src) ""))
            (r2 (sh/exec-cmd (list alien "--target" t1 "-O2" "--out-obj" o2 "--file" src) ""))
-           (f (ck (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0)) (cat "AArch64 object build -O1/-O2: " t1)
+           (f (ck400 (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0)) (cat "AArch64 object build -O1/-O2: " t1)
                 (cat (vec-ref r1 2) (vec-ref r2 2)))))
       (check-targets alien src work (cdr tgts) (fx+ acc f)))))
 
@@ -285,7 +263,7 @@
            (rx (cdr p))
            (n (sh-out (cat "\"" od "\" -d \"" obj "\" | grep -cE '" rx "' || true")))
            (ok (and (fx> (len n) 0) (fx> (int n) 0))))
-      (check-disasm-pats od obj (cdr pats) (fx+ acc (ck ok (cat "AArch64 -O2 disasm: " lbl) (cat "count=" n)))))))
+      (check-disasm-pats od obj (cdr pats) (fx+ acc (ck400 ok (cat "AArch64 -O2 disasm: " lbl) (cat "count=" n)))))))
 
 ;; Required baseline ARMv8.0 NEON instruction patterns in the compiled AArch64 -O2 corpus object.
 (def- neon-pats () -> list
@@ -321,7 +299,7 @@
            (c2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--file" tsrc "--out-elf" b2) ""))
            (r1 (if (fx= (vec-ref c1 0) 0) (sh/exec-cmd (list qemu b1) "") (vec 0 "" "")))
            (r2 (if (fx= (vec-ref c2 0) 0) (sh/exec-cmd (list qemu b2) "") (vec 0 "" ""))))
-      (ck (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (not (fx= (vec-ref r1 0) 0)) (not (fx= (vec-ref r2 0) 0)))
+      (ck400 (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (not (fx= (vec-ref r1 0) 0)) (not (fx= (vec-ref r2 0) 0)))
         "aarch64 out-of-range u8 fill traps at -O1 and -O2"
         (cat "rc1=" (str (vec-ref r1 0)) " rc2=" (str (vec-ref r2 0)))))))
 
@@ -372,16 +350,16 @@
          (want "(2139095041 2143289345 2143289346 2143289346)\n(2143289346 2143289346 2143289345 2143289345 2143289345 2143289345)")
          (x1 (build-run alien src (join-path work "sn_x1") (list "-O1") nil nil))
          (x2 (build-run alien src (join-path work "sn_x2") (list "-O2") nil nil))
-         (f0 (ck (and (car x1) (equal (cdr x1) want)) "sNaN raw-bits x86-64 -O1 == expected" (cdr x1)))
-         (f1 (ck (and (car x2) (equal (cdr x2) want)) "sNaN raw-bits x86-64 -O2 == expected" (cdr x2)))
+         (f0 (ck400 (and (car x1) (equal (cdr x1) want)) "sNaN raw-bits x86-64 -O1 == expected" (cdr x1)))
+         (f1 (ck400 (and (car x2) (equal (cdr x2) want)) "sNaN raw-bits x86-64 -O2 == expected" (cdr x2)))
          (f2 (if (null qemu)
                (progn (print "[SKIP] sNaN raw-bits aarch64: qemu-aarch64 not found") 0)
                (let* ((a1 (build-run alien src (join-path work "sn_a1") (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
                       (a2 (build-run alien src (join-path work "sn_a2") (list "--target" "aarch64-linux" "-O2") (list qemu) nil))
                       (ag (sh/exec-cmd (list qemu (join-path work "sn_a2") "--gc-size" "65536") "")))
-                 (fx+ (ck (and (car a1) (equal (cdr a1) want)) "sNaN raw-bits aarch64 -O1 == expected" (cdr a1))
-                   (fx+ (ck (and (car a2) (equal (cdr a2) want)) "sNaN raw-bits aarch64 -O2 == expected" (cdr a2))
-                        (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) want))
+                 (fx+ (ck400 (and (car a1) (equal (cdr a1) want)) "sNaN raw-bits aarch64 -O1 == expected" (cdr a1))
+                   (fx+ (ck400 (and (car a2) (equal (cdr a2) want)) "sNaN raw-bits aarch64 -O2 == expected" (cdr a2))
+                        (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) want))
                           "sNaN raw-bits aarch64 -O2 GC64K == expected" (vec-ref ag 1)))))))
          (node (sh/which "node"))
          (f3 (if (null node)
@@ -395,7 +373,7 @@
                       (c (sh/exec-cmd (list alien "--file" src "--target" "wasm32-unknown-unknown" "--wasm-no-eh"
                                         "--wasm-no-tail-call" "--out-obj" w2 "-O2") ""))
                       (r (if (fx= (vec-ref c 0) 0) (sh/exec-cmd (list node js w2) "") (vec 1 "" (vec-ref c 2)))))
-                 (ck (and (fx= (vec-ref c 0) 0) (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
+                 (ck400 (and (fx= (vec-ref c 0) 0) (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
                    "sNaN raw-bits wasm32 -O2 == expected" (cat (vec-ref r 1) (vec-ref r 2)))))))
     (fx+ (fx+ f0 f1) (fx+ f2 f3))))
 
@@ -432,29 +410,29 @@
          (air-p (join-path work "unrolled_w256.air"))
          (ea (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" air-p) ""))
          (air-s (if (fx= (vec-ref ea 0) 0) (read-file air-p) ""))
-         (f-air (ck (and (fx= (vec-ref ea 0) 0) (fx>= (string-find air-s "(attrs lv-avx2)" 0) 0))
+         (f-air (ck400 (and (fx= (vec-ref ea 0) 0) (fx>= (string-find air-s "(attrs lv-avx2)" 0) 0))
                   "unrolled w256 -O2 AIR-L preserves (attrs lv-avx2)" (vec-ref ea 2)))
          (x1 (build-run alien src (join-path work "uw_x1") (list "-O1") nil nil))
          (x2 (build-run alien src (join-path work "uw_x2") (list "-O2") nil nil))
          (want (cdr x1))
-         (f0 (fx+ (ck (and (car x1) (fx> (len want) 0)) "unrolled w256 x86-64 -O1 baseline" want)
-                  (ck (and (car x2) (equal (cdr x2) want)) "unrolled w256 x86-64 -O2 == -O1" (cdr x2))))
+         (f0 (fx+ (ck400 (and (car x1) (fx> (len want) 0)) "unrolled w256 x86-64 -O1 baseline" want)
+                  (ck400 (and (car x2) (equal (cdr x2) want)) "unrolled w256 x86-64 -O2 == -O1" (cdr x2))))
          (a2-bin (join-path work "uw_a2"))
          (ba2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--out-elf" a2-bin) ""))
-         (f1 (ck (fx= (vec-ref ba2 0) 0) "unrolled w256 aarch64-linux -O2 --verify-ir compile" (cat (vec-ref ba2 1) (vec-ref ba2 2))))
+         (f1 (ck400 (fx= (vec-ref ba2 0) 0) "unrolled w256 aarch64-linux -O2 --verify-ir compile" (cat (vec-ref ba2 1) (vec-ref ba2 2))))
          (f2 (if (null qemu)
                (progn (print "[SKIP] unrolled w256 aarch64 run: qemu-aarch64 not found") 0)
                (let* ((ra2 (if (fx= (vec-ref ba2 0) 0) (sh/exec-cmd (list qemu a2-bin) "") (vec 1 "" "")))
                       (rag (if (fx= (vec-ref ba2 0) 0) (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "") (vec 1 "" ""))))
-                 (fx+ (ck (and (fx= (vec-ref ra2 0) 0) (equal (s/trim (vec-ref ra2 1)) want))
+                 (fx+ (ck400 (and (fx= (vec-ref ra2 0) 0) (equal (s/trim (vec-ref ra2 1)) want))
                         "unrolled w256 aarch64 -O2 == x86-64 -O1" (cat (vec-ref ra2 1) (vec-ref ra2 2)))
-                      (ck (and (fx= (vec-ref rag 0) 0) (equal (s/trim (vec-ref rag 1)) want))
+                      (ck400 (and (fx= (vec-ref rag 0) 0) (equal (s/trim (vec-ref rag 1)) want))
                         "unrolled w256 aarch64 -O2 GC64K == x86-64 -O1" (cat (vec-ref rag 1) (vec-ref rag 2)))))))
          (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
-         (f3 (ck (fx= (vec-ref iv 0) 0) "unrolled w256 alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (f3 (ck400 (fx= (vec-ref iv 0) 0) "unrolled w256 alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
          (w2 (join-path work "uw_w2.wasm"))
          (cw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-no-tail-call" "-O2" "--verify-ir" "--file" src "--out-obj" w2) ""))
-         (f4 (ck (fx= (vec-ref cw 0) 0) "unrolled w256 wasm32-wasi -O2 --verify-ir compile" (cat (vec-ref cw 1) (vec-ref cw 2)))))
+         (f4 (ck400 (fx= (vec-ref cw 0) 0) "unrolled w256 wasm32-wasi -O2 --verify-ir compile" (cat (vec-ref cw 1) (vec-ref cw 2)))))
     (fx+ (fx+ f-air f0) (fx+ (fx+ f1 f2) (fx+ f3 f4)))))
 
 ;; Run qemu-aarch64 -O1 vs -O2 microbenchmark and confirm bit-identical output + real speedup.
@@ -469,7 +447,7 @@
            (l2 (if (car r2) (s/split-lines (cdr r2)) nil))
            (ok (and (car r1) (car r2) (fx>= (len l1) 2) (fx>= (len l2) 2) (equal (nth 0 l1) (nth 0 l2)))))
       (if ok (print (cat "[BENCH] qemu-aarch64 (f64-fdtd f32-slp2 i32-slp2 u8-fill/copy/wrap) -O1 us=" (nth 1 l1) "  -O2 us=" (nth 1 l2))) nil)
-      (ck ok "qemu-aarch64 benchmark -O2 == -O1 results" (cat (cdr r1) " / " (cdr r2))))))
+      (ck400 ok "qemu-aarch64 benchmark -O2 == -O1 results" (cat (cdr r1) " / " (cdr r2))))))
 
 ;; Main test suite driver.
 (def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
@@ -484,26 +462,26 @@
          (_w (write-file src (corpus-src)))
          (rx1 (build-run alien src (join-path work "x64_o1") (list "-O1") nil nil))
          (base (cdr rx1))
-         (f0 (ck (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
+         (f0 (ck400 (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
          (rx2 (build-run alien src (join-path work "x64_o2") (list "-O2") nil nil))
-         (f1 (ck (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
+         (f1 (ck400 (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
          (evr (sh/exec-cmd (list evalb "--eval-file" src) ""))
          (evl (s/split-lines (vec-ref evr 1)))
-         (f2 (ck (and (fx= (vec-ref evr 0) 0) (pairp evl) (equal (s/trim (car evl)) base))
+         (f2 (ck400 (and (fx= (vec-ref evr 0) 0) (pairp evl) (equal (s/trim (car evl)) base))
                "alien-eval == x86-64 -O1" (vec-ref evr 1)))
          (f3 (if (null qemu)
                (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") 0)
                (let* ((a1 (build-run alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
                       (a2 (build-run alien src (join-path work "a64_o2") (list "--target" "aarch64-linux" "-O2") (list qemu) nil))
                       (ag (sh/exec-cmd (list qemu (join-path work "a64_o2") "--gc-size" "65536") "")))
-                 (fx+ (ck (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
-                   (fx+ (ck (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 == x86-64 -O1" (cdr a2))
-                        (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
+                 (fx+ (ck400 (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
+                   (fx+ (ck400 (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 == x86-64 -O1" (cdr a2))
+                        (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
                           "aarch64 -O2 --gc-size 65536 == x86-64 -O1" (vec-ref ag 1)))))))
          (tgts (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios"))
          (f4 (check-targets alien src work tgts 0))
          (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
-         (f5 (ck (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (f5 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)" (cat (vec-ref iv 1) (vec-ref iv 2))))
          (f6 (if (fx= (len od) 0)
                (progn (print "[SKIP] AArch64 NEON disasm: aarch64-capable objdump not found") 0)
                (check-disasm-pats od (join-path work "aarch64-linux_o2.o") (neon-pats) 0)))

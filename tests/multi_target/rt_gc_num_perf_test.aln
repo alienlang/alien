@@ -11,21 +11,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Prints a PASS/FAIL line and returns 0 on pass or 1 on failure.
-(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) 0)
-    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
-
-;; Reads an environment variable or returns fallback when unset or empty.
-(def- env-or ((k str) (d str)) -> str !exec
-  (let ((v (sh/getenv k))) (if (and (stringp v) (fx> (len v) 0)) v d)))
-
-;; Runs a command and returns (ok . trimmed-output).
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+(import mt_test_helpers :only (ck-indented env-or run-bin))
 
 ;; Portable torture source (Part 1): GC64K churn, aliased pairs, reverse crossing nursery wraps,
 ;; closures (rt_alloc_clo fast/slow), old->young remset dedup, with-arena evacuation, LOS (>= 256 KiB),
@@ -248,17 +234,17 @@
          (out1 (cdr r1))
          (gs-err (cat (at rgs 1) (at rgs 2)))
          (maj-ok (and (fx= (at rgs 0) 0) (s/contains gs-err "MAJOR=") (not (s/contains gs-err "MAJOR=0 "))))
-         (f0 (fx+ (ck (and (car r1) (s/ends-with out1 "|NUM=0:1:0:0:0") (s/contains out1 ":1:1:1|NUM="))
+         (f0 (fx+ (ck-indented (and (car r1) (s/ends-with out1 "|NUM=0:1:0:0:0") (s/contains out1 ":1:1:1|NUM="))
                       "x86-64 -O1 GC+LOS+arena+num+Ryu exactness" out1)
-                  (ck (and (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir == -O1 parity" (cdr r2))))
-         (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1) maj-ok)
+                  (ck-indented (and (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir == -O1 parity" (cdr r2))))
+         (f1 (fx+ f0 (fx+ (ck-indented (and (car rg) (equal (cdr rg) out1) maj-ok)
                               "x86-64 -O2 GC64K == -O1 parity (with MAJOR>0 verified)" (cat (cdr rg) " | " gs-err))
-                          (ck (and (car rc) (s/starts-with (cdr rc) "ACR=") (not (s/contains (cdr rc) "-")))
+                          (ck-indented (and (car rc) (s/starts-with (cdr rc) "ACR=") (not (s/contains (cdr rc) "-")))
                               "x86-64 --acr -O2 GC64K 24-actor nursery churn" (cdr rc)))))
          (ae-out (let ((t0 (s/trim (at ae 1))))
                    (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 34)) (sub t0 1 (fx- (len t0) 1)) t0)))
          (f2 (fx+ f1 (if (sh/exec-p air-ev)
-                       (ck (and (fx= (at ae 0) 0) (car ra) (equal ae-out (cdr ra)))
+                       (ck-indented (and (fx= (at ae 0) 0) (car ra) (equal ae-out (cdr ra)))
                            "alien-air-eval --check-facts == native parity" (cat "ae=" ae-out " nat=" (cdr ra)))
                        (progn (print (cat "[SKIP] alien-air-eval: " air-ev " not found")) 0)))))
     (cons f2 out1)))
@@ -275,8 +261,8 @@
                       (cag (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--gc-size" "65536" "--file" core-p "--bin" ag) ""))
                       (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2)) (cons nil (cat (at ca2 1) (at ca2 2)))))
                       (rag (if (fx= (at cag 0) 0) (run-bin (list qemu ag)) (cons nil (cat (at cag 1) (at cag 2))))))
-                 (fx+ (ck (and (car ra2) (equal (cdr ra2) exp)) "AArch64 -O2 --verify-ir parity" (cdr ra2))
-                      (ck (and (car rag) (equal (cdr rag) exp)) "AArch64 -O2 GC64K parity" (cdr rag))))
+                 (fx+ (ck-indented (and (car ra2) (equal (cdr ra2) exp)) "AArch64 -O2 --verify-ir parity" (cdr ra2))
+                      (ck-indented (and (car rag) (equal (cdr rag) exp)) "AArch64 -O2 GC64K parity" (cdr rag))))
                (progn (print "[SKIP] AArch64 parity: qemu-aarch64 not found") 0)))
          (fw (if (and (stringp node) (fx> (len node) 0))
                (let* ((cw2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" core-p "--out-obj" w2) ""))
@@ -285,7 +271,7 @@
                                "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
                                ".then(({instance})=>wasi.start(instance));"))
                       (rw2 (if (fx= (at cw2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
-                 (ck (and (car rw2) (equal (cdr rw2) exp)) "Wasm32 -O2 (node) parity" (cdr rw2)))
+                 (ck-indented (and (car rw2) (equal (cdr rw2) exp)) "Wasm32 -O2 (node) parity" (cdr rw2)))
                (progn (print "[SKIP] Wasm32 parity: node not found") 0))))
     (fx+ fa fw)))
 

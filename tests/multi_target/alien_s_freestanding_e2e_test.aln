@@ -9,36 +9,14 @@
 (import sh :as sh)
 (import str :as s)
 (import json :as json)
+(import mt_test_helpers :only (a64-movk a64-movz enc-u16 env-file-or find-qemu-usr-local host-arch words-to-bytes
+                               zero-bytes))
 
 ;; Print PASS or abort immediately with a concrete diagnostic.
 (def- e2e-check ((name str) (ok bool)) -> bool !io
   (if ok
     (progn (print (cat "[PASS] " name)) t)
     (error (cat "[FAIL] " name))))
-
-;; Resolve a repo-relative build tool binary, honoring an optional environment variable override.
-(def- e2e-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Locate qemu-aarch64 via PATH, /usr/local/bin, or $HOME/bin without hardcoding any username.
-(def- e2e-find-qemu-a64 () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
-
-;; Return host CPU architecture from `uname -m` (e.g. "x86_64" or "aarch64"), or "unknown".
-(def- e2e-host-arch () -> str (!fs-ro !exec)
-  (let ((un (or (sh/which "uname") "/bin/uname")))
-    (if (not (sh/exec-p un))
-      "unknown"
-      (let ((r (sys-exec (list un "-m") "")))
-        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))))
 
 ;; Run a command and assert exit code 0, printing PASS on success.
 (def- e2e-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -96,20 +74,6 @@
     ((fx>= lo hi) t)
     ((not (fx= (byte b lo) 0)) nil)
     (t (zero-span-p b (fx+ lo 1) hi))))
-
-;; Append n zero bytes to string buffer sb.
-(def- push-zeros ((sb any) (n i64)) -> str
-  (if (fx<= n 0)
-    (strbuf-to-str sb)
-    (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
-
-;; Produce a byte string of n zero bytes.
-(def- zero-bytes ((n i64)) -> str
-  (push-zeros (strbuf-new n) n))
-
-;; Encode a 16-bit little-endian integer as 2 raw bytes.
-(def- enc-u16 ((v i64)) -> str
-  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
 
 ;; Core freestanding Typed Alien-S fixture covering struct-layout, slice, call-leaf, MMIO, atomics, and ISR.
 (def- e2e-core-src () -> str
@@ -297,7 +261,7 @@
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_max.aln") "--out-obj" (cat d "/h4.o") "--emit-header" (cat d "/h4.h")))
     (e2e-fail "header rejects struct macro collision X_SIZEOF" "identifier collision"
       (list alien "--target" "x86-64-none" "--file" (cat d "/k_xsz.aln") "--out-obj" (cat d "/h5.o") "--emit-header" (cat d "/h5.h")))
-    (let ((arch (e2e-host-arch)))
+    (let ((arch (host-arch)))
       (cond
         ((not (equal arch "x86_64"))
          (print (cat "[SKIP] live x86-64 C99/C++20 link & execution: host arch is " arch)))
@@ -433,14 +397,6 @@
 
 ;; ---- Pure-Alien AArch64 instruction encoders & minimal static ELF64 harness builder ----
 
-;; Encode AArch64 MOVZ Xd, #imm16, LSL #(hw*16).
-(def- a64-movz ((rd i64) (imm i64) (hw i64)) -> i64
-  (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm 65535) 5) rd))))
-
-;; Encode AArch64 MOVK Xd, #imm16, LSL #(hw*16).
-(def- a64-movk ((rd i64) (imm i64) (hw i64)) -> i64
-  (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm 65535) 5) rd))))
-
 ;; Encode AArch64 MOVN Xd, #imm16, LSL #(hw*16).
 (def- a64-movn ((rd i64) (imm i64) (hw i64)) -> i64
   (fxor 2457862144 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm 65535) 5) rd))))
@@ -523,12 +479,6 @@
 ;; Emit a 64-bit load from [addr] into x22 and assert x22 == expect (else exit_group err).
 (def- a64-emit-chk64 ((st (pair (list i64) i64)) (addr i64) (expect i64) (err i64)) -> (pair (list i64) i64)
   (a64-emit st (append (a64-load-imm 20 addr) (list (a64-ldr-x 22 20 0)) (a64-assert-eq 22 expect err))))
-
-;; Serialize a list of 32-bit instruction words to raw little-endian bytes.
-(def- words-to-bytes ((ws (list i64)) (acc (list str))) -> str
-  (if (null ws)
-    (bytes-concat (reverse acc))
-    (words-to-bytes (cdr ws) (cons (bytes-u32 (car ws)) acc))))
 
 ;; Wrap _start AArch64 words (at VA 0x401000) and verbatim .bin bytes (at VA 0x402000) into a static Linux AArch64 ELF64
 ;; with a 512 KiB zero-initialized RW BSS segment at VA 0x500000 for mock MMIO/RAM testing under qemu-aarch64.
@@ -662,7 +612,7 @@
 ;; Test 5: Live AArch64 execution of core freestanding leaves and unpriv AArch64 HAL GIC/VirtIO leaves under qemu-aarch64.
 (def- test-a64-live-qemu ((alien str) (irv str) (dir str) (core-f str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/t5"))
-         (qemu (e2e-find-qemu-a64))
+         (qemu (find-qemu-usr-local))
          (c-bin (cat d "/core.bin"))
          (c-sym (cat d "/core.json"))
          (h-bin (cat d "/hal.bin"))
@@ -739,7 +689,7 @@
   (let* ((d (cat dir "/t6"))
          (s1-src "examples/alien_os/boot_stage1/stage1_kvm_leaves.aln")
          (hal-src "examples/alien_os/unified_a64/a64_hal_leaves.aln")
-         (qemu (e2e-find-qemu-a64))
+         (qemu (find-qemu-usr-local))
          (gcc (sh/which "gcc")))
     (sh/mkdir-p d)
     ;; Stage-1 K10 x86-64-none
@@ -762,7 +712,7 @@
       (e2e-check "Stage-1 K10 aarch64 ELF64 container audit"
         (audit-fs-elf64 (cat d "/s1_a64.elf") (cat d "/s1_a64.bin") 183 1107296256 0 1107296256 0 0))
       ;; Live x86-64 Stage-1 execution parity
-      (let ((arch (e2e-host-arch)))
+      (let ((arch (host-arch)))
         (cond
           ((not (equal arch "x86_64"))
            (print (cat "[SKIP] Stage-1 K10 live x86-64 execution: host arch is " arch)))
@@ -822,7 +772,7 @@
 ;; Test 7: Run migrated examples/alien_os/embedded/freestanding_footprint.aln (--audit-fixtures & --audit-t0).
 (def- test-migrated-footprint ((dir str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/t7"))
-         (runner (e2e-bin "ALIEN_RUN" "./build/alien-run"))
+         (runner (env-file-or "ALIEN_RUN" "./build/alien-run"))
          (fp "examples/alien_os/embedded/freestanding_footprint.aln"))
     (sh/mkdir-p d)
     (let* ((fx-out (e2e-ok "migrated freestanding_footprint.aln --audit-fixtures"
@@ -911,7 +861,7 @@
          (a-b (cat d "/tc_a64_" tag ".bin"))
          (a-s (cat d "/tc_a64_" tag ".json"))
          (gcc (sh/which "gcc"))
-         (qemu (e2e-find-qemu-a64)))
+         (qemu (find-qemu-usr-local)))
     (e2e-ok (cat "M1: tail call-leaf x86-64-none " opt " (.o/.elf/.bin + --verify-ir)")
       (list alien "--target" "x86-64-none" opt "--file" tf
             "--out-obj" x-o "--out-elf" (cat d "/tc_x64_" tag ".elf") "--out-bin" (cat d "/tc_x64_" tag ".bin")
@@ -920,7 +870,7 @@
       (list alien "--target" "aarch64-none" opt "--file" tf "--leaf-align" "4"
             "--out-obj" (cat d "/tc_a64_" tag ".o") "--out-elf" (cat d "/tc_a64_" tag ".elf") "--out-bin" a-b
             "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
-    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (stringp gcc))
       (let ((c-src (cat d "/tc_" tag ".c"))
             (c-exe (cat d "/tc_" tag)))
         (write-file c-src
@@ -946,7 +896,7 @@
          (fix "bench/verify/alien_s/isr_atomics_fixture.aln")
          (a-bin (cat d "/isr_fix_a64.bin"))
          (a-sym (cat d "/isr_fix_a64.json"))
-         (qemu (e2e-find-qemu-a64)))
+         (qemu (find-qemu-usr-local)))
     (sh/mkdir-p d)
     (write-file mf
       "(def isr_multi ((s (slice u8))) -> i64 (attrs isr)\n  (if (< (len s) 8) (return -1))\n  (return 0))\n")
@@ -1125,7 +1075,7 @@
          (x-h (cat d "/r1_x64.h"))
          (a-b (cat d "/r1_a64.bin"))
          (a-s (cat d "/r1_a64.json"))
-         (qemu (e2e-find-qemu-a64))
+         (qemu (find-qemu-usr-local))
          (gcc (sh/which "gcc")))
     (sh/mkdir-p d)
     (write-file kf (e2e-r1-kernels-src))
@@ -1135,7 +1085,7 @@
     (e2e-ok "R1: 5 kernels aarch64-none -O2 --verify-ir"
       (list alien "--target" "aarch64-none" "-O2" "--file" kf "--leaf-align" "4"
             "--out-bin" a-b "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
-    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (stringp gcc))
       (let ((c-src (cat d "/r1_e2e.c"))
             (c-exe (cat d "/r1_e2e")))
         (write-file c-src
@@ -1243,7 +1193,7 @@
          (x-h (cat d "/sn_x64.h"))
          (a-b (cat d "/sn_a64.bin"))
          (a-s (cat d "/sn_a64.json"))
-         (qemu (e2e-find-qemu-a64))
+         (qemu (find-qemu-usr-local))
          (gcc (sh/which "gcc")))
     (sh/mkdir-p d)
     (write-file sf (e2e-slicenull-src))
@@ -1255,7 +1205,7 @@
             "--out-bin" a-b "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
     (e2e-check "slice-null?: generated header omits def- priv_load16"
       (fx< (string-find (read-file x-h) "priv_load16" 0) 0))
-    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (stringp gcc))
       (let ((c-src (cat d "/sn_e2e.c"))
             (c-exe (cat d "/sn_e2e")))
         (write-file c-src
@@ -1659,7 +1609,7 @@
          (a-s (cat d "/div_a64.json"))
          (a-m (cat d "/div_a64.mir"))
          (gcc (sh/which "gcc"))
-         (qemu (e2e-find-qemu-a64)))
+         (qemu (find-qemu-usr-local)))
     (sh/mkdir-p d)
     (e2e-ok (cat "div/mod x86-64-none " opt " --trap-mode sym:div_panic --verify-ir")
       (list alien "--target" "x86-64-none" "--alien-s" opt "--file" df "--out-obj" x-o
@@ -1677,7 +1627,7 @@
     (if (or (equal opt "-O2") (equal opt "-Os"))
       (e2e-check-div-unsigned-mir opt (read-file x-m) (read-file a-m))
       t)
-    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (stringp gcc))
       (let ((c1 (cat d "/t1.c")) (e1 (cat d "/t1")) (c2 (cat d "/t2.c")) (e2 (cat d "/t2")))
         (write-file c1 (e2e-div-c-src nil))
         (write-file c2 (e2e-div-c-src t))
@@ -1731,7 +1681,7 @@
 
 ;; Verify `alien-air-eval` matches x86-64/AArch64/Lean 4 on Typed Alien-S lowered AIR-L `l.sdiv`/`l.srem` with `trap bounds`.
 (def- test-int-div-air-eval ((dir str)) -> bool (!io !fs !exec)
-  (let* ((ae (e2e-bin "AIR_EVAL" "./build/alien-air-eval"))
+  (let* ((ae (env-file-or "AIR_EVAL" "./build/alien-air-eval"))
          (af (cat dir "/t10/div_airl.sexp"))
          (m (cat "(air-module div_airl\n"
                  "  (func sdiv_bin ((a i64) (b i64)) -> (i64)\n"
@@ -1910,8 +1860,8 @@
 
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((alien (e2e-bin "ALIEN_CLI" "./build/alien"))
-         (irv (e2e-bin "IR_VERIFY" "./build/alien-ir-verify"))
+  (let* ((alien (env-file-or "ALIEN_CLI" "./build/alien"))
+         (irv (env-file-or "IR_VERIFY" "./build/alien-ir-verify"))
          (dir (sh/mktemp-dir "alien-s-fs-e2e"))
          (core-f (cat dir "/core.aln")))
     (write-file core-f (e2e-core-src))

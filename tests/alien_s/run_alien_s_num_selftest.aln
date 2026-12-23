@@ -6,11 +6,7 @@
 (import cli :as cli)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty (name fallback) !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+(import alien_s_kit :only (env-nonempty))
 
 ;; Return the CLI option specifications accepted by run_alien_s_num_selftest.
 (def cli-specs ()

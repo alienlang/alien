@@ -16,6 +16,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (drop-export-c-lines leaf-prefix-ok-p no-call-needle-p))
 
 (def- w3b-check ((name str) (ok bool)) -> bool !io
   (if ok
@@ -48,42 +49,9 @@
     "(export-c \"tc_multi\" tc-multi ((n i64)) -> i64)\n"
     "(export-c \"chain_a\"  chain-a  ((n i64) (m i64)) -> i64)\n"))
 
-;; Report whether `sym`'s objdump body reaches `ret` before calling `rt_lib_enter`.
-(def- w3b-leaf-prefix-ok-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
-  (cond
-    ((or (null rows) (fx<= fuel 0)) nil)
-    (in (cond
-          ((s/contains (car rows) "<rt_lib_enter>") nil)
-          ((or (s/contains (car rows) " ret ") (s/contains (car rows) " retq")
-               (s/ends-with (s/trim (car rows)) "ret")
-               (s/ends-with (s/trim (car rows)) "retq")) t)
-          (t (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))))
-    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
-     (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))
-    (t (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) nil))))
-
-;; True when `sym`'s body in objdump -d output contains no `call <needle>`; nil when `sym` never appears, so a renamed
-;; or missing symbol cannot pass vacuously.
-(def- w3b-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
-  (cond
-    ((null rows) in)
-    (in (cond
-          ((s/blank-p (car rows)) t)
-          ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)
-          (t (w3b-no-call-needle-p (cdr rows) sym needle t))))
-    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
-     (w3b-no-call-needle-p (cdr rows) sym needle t))
-    (t (w3b-no-call-needle-p (cdr rows) sym needle nil))))
-
+;; Source text with its `(export-c ...)` lines removed.
 (def- w3b-strip-exports ((text str)) -> str
-  (s/join-nonempty (w3b-filter-lines (s/split-lines text) nil) "\n"))
-
-(def- w3b-filter-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null lines) (reverse acc))
-    ((s/starts-with (s/trim (car lines)) "(export-c")
-     (w3b-filter-lines (cdr lines) acc))
-    (t (w3b-filter-lines (cdr lines) (cons (car lines) acc)))))
+  (s/join-nonempty (drop-export-c-lines (s/split-lines text) nil) "\n"))
 
 (def- w3b-airl-has-call-p ((airl str) (nm str)) -> bool
   (s/contains airl (cat "(call (sym " nm ")")))
@@ -114,6 +82,7 @@
     "  (print (str (even-loop 100000 0)))\n"
     "  0)\n"))
 
+;; Suite entrypoint: run the W3B leaf-collapse checks; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-build (sh/getenv "BUILD"))
          (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
@@ -134,19 +103,19 @@
         (print "[SKIP] objdump not found")
         (progn
           (w3b-check "T1 tc_wrap hits #267 TC-free leaf fast path"
-            (w3b-leaf-prefix-ok-p rows "tc_wrap" 100000 nil))
+            (leaf-prefix-ok-p rows "tc_wrap" 100000 nil))
           (w3b-check "T1 tc_wrap body contains no `call <leaf-fn>`"
-            (w3b-no-call-needle-p rows "tc_wrap" "<leaf-fn>" nil))
+            (no-call-needle-p rows "tc_wrap" "<leaf-fn>" nil))
           (w3b-check "T1b tc_multi (multi-block pure tailcall) hits #267 TC-free leaf fast path"
-            (w3b-leaf-prefix-ok-p rows "tc_multi" 100000 nil))
+            (leaf-prefix-ok-p rows "tc_multi" 100000 nil))
           (w3b-check "T1b tc_multi body contains no `call <chain-c>`"
-            (w3b-no-call-needle-p rows "tc_multi" "<chain-c>" nil))
+            (no-call-needle-p rows "tc_multi" "<chain-c>" nil))
           (w3b-check "T2 chain_a hits #267 TC-free leaf fast path (2-hop collapse)"
-            (w3b-leaf-prefix-ok-p rows "chain_a" 100000 nil))
+            (leaf-prefix-ok-p rows "chain_a" 100000 nil))
           (w3b-check "T2 chain_a body contains no `call <chain-b>`"
-            (w3b-no-call-needle-p rows "chain_a" "<chain-b>" nil))
+            (no-call-needle-p rows "chain_a" "<chain-b>" nil))
           (w3b-check "T2 chain_a body contains no `call <chain-c>` (B->C hop folded in)"
-            (w3b-no-call-needle-p rows "chain_a" "<chain-c>" nil)))))
+            (no-call-needle-p rows "chain_a" "<chain-c>" nil)))))
     ;; AIR-L: same module (no export-c) to audit the inliner / tc-devirt output directly.
     (write-file airl-src
       (cat (w3b-strip-exports (w3b-source))

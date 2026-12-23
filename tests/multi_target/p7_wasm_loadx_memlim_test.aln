@@ -8,12 +8,7 @@
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)
-
-(def- p7w-trim ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (p7w-trim (sub s 0 (- n 1)))
-      s)))
+(import runner_fixtures :only (trim-trailing-crlf llvm-bin-or-home))
 
 ;; Run a command via sys-exec and return stdout or raise an error with stderr.
 (def- p7w-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -25,17 +20,13 @@
       out
       (error (cat "p7_wasm_loadx_memlim_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
 
-;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
-(def- p7w-find-bin ((name str)) -> str !exec
-  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
-                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
-                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
-         (p (sys-exec (list "sh" "-c" cmd) "")))
-    (p7w-trim (at p 1))))
+;; Discover a host binary via PATH, /opt/llvm/bin, or a vetted $HOME/bin without hardcoded user paths.
+(def- p7w-find-bin ((name str)) -> str (!fs-ro !exec)
+  (llvm-bin-or-home name))
 
 ;; Compute SHA-256 hex digest of a file using sha256sum.
 (def- p7w-sha256 ((path str)) -> str !exec
-  (let* ((out (p7w-trim (p7w-exec-ok (cat "sha256 " path) (list "sha256sum" path))))
+  (let* ((out (trim-trailing-crlf (p7w-exec-ok (cat "sha256 " path) (list "sha256sum" path))))
          (sp (string-find out " " 0)))
     (if (> sp 0) (sub out 0 sp) out)))
 
@@ -953,7 +944,7 @@
          (bun (p7w-find-bin "bun"))
          (ddump (p7w-find-bin "llvm-dwarfdump"))
          (_n (if (> (len node) 0) 0 (error "p7_wasm_loadx_memlim_test: node not found")))
-         (tmp (p7w-trim (p7w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p7w-XXXXXX"))))
+         (tmp (trim-trailing-crlf (p7w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p7w-XXXXXX"))))
          (src (cat tmp "/p7_lib.aln"))
          (air (cat tmp "/p7_air.air"))
          (js (cat tmp "/check.mjs"))
@@ -977,9 +968,9 @@
     (p7w-build-wasm "build -g" src lib-dbg (list "-g") "1")
     (p7w-build-wasm "build compact" src lib-cmp (list "--wasm-compact") "1")
     (p7w-build-wasm "build bench_kernels" "bench/games/bench_kernels_wasm.aln" bk-w nil "1")
-    (print (p7w-trim (p7w-exec-ok "node harness" (list node js lib-w lib-dbg lib-cmp bk-w air-w))))
+    (print (trim-trailing-crlf (p7w-exec-ok "node harness" (list node js lib-w lib-dbg lib-cmp bk-w air-w))))
     (if (> (len bun) 0)
-      (print (p7w-trim (p7w-exec-ok "bun harness" (list bun js lib-w lib-dbg lib-cmp bk-w air-w))))
+      (print (trim-trailing-crlf (p7w-exec-ok "bun harness" (list bun js lib-w lib-dbg lib-cmp bk-w air-w))))
       (print "[SKIP] bun: bun not found"))
     (if (> (len ddump) 0)
       (progn

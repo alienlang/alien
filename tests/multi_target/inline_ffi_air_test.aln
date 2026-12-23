@@ -14,16 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
-(def ifi-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Record a skipped check for a missing optional tool.
-(def ifi-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import mt_test_helpers :only (command-v-or-nil tally-check tally-skip))
 
 ;; Print final summary and return 0 on all-pass or 1 on any failure.
 (def ifi-summary ((st (pair i64 i64))) -> i64 !io
@@ -38,12 +29,6 @@
       (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
       nil)
     res))
-
-;; Return `command -v` path or nil for a host tool.
-(def ifi-which ((tool str)) -> (? str) !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
-         (out (s/trim (nth 1 r))))
-    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
 
 ;; Standalone Alien program exercising all 5 inline scalar FFI builtins, edge cases, and 19-load bench.
 (def ifi-prog-src () -> str
@@ -170,7 +155,7 @@
          (bin-p (cat td "/" label ".bin"))
          (_ (write-file src-p (cat "(def f ((p int)) -> any " expr ")\n")))
          (r (ifi-run label (list "./build/alien" "--file" src-p "--caps" cap-mode "--bin" bin-p) nil)))
-    (ifi-check st label (not (fx= (nth 0 r) 0)))))
+    (tally-check st label (not (fx= (nth 0 r) 0)))))
 
 ;; Main test runner: AIR-L inspection, -O1/-O2/GC64K parity, --caps rejection, and AArch64 cross-compile.
 (def xa-cli-main () -> i64 (!io !fs !exec)
@@ -191,7 +176,7 @@
                ;; 1. Verify emitted AIR-L contains inline l.i64.to.ptr + l.load + cold call.rt fallback
                (air-r (ifi-run "emit-air-l" (list "./build/alien" "--file" src-p "-O2" "--emit-air-l") t))
                (air-txt (nth 1 air-r))
-               (st (ifi-check st "air-l-inline-i64-to-ptr"
+               (st (tally-check st "air-l-inline-i64-to-ptr"
                      (and (fx= (nth 0 air-r) 0)
                           (s/contains air-txt "(l.i64.to.ptr ")
                           (s/contains air-txt "(cap ffi)")
@@ -204,20 +189,20 @@
                (b-o1 (cat td "/prog_o1"))
                (c-o1 (ifi-run "compile-O1" (list "./build/alien" "--file" src-p "-O1" "--bin" b-o1) t))
                (r-o1 (if (fx= (nth 0 c-o1) 0) (ifi-run "run-O1" (list b-o1 "--call" "run-all") t) c-o1))
-               (st (ifi-check st "x64-O1-parity-and-edges"
+               (st (tally-check st "x64-O1-parity-and-edges"
                      (and (fx= (nth 0 r-o1) 0) (s/contains (nth 1 r-o1) "INLINE_FFI_OK"))))
                ;; 3. Compile & run -O2
                (b-o2 (cat td "/prog_o2"))
                (c-o2 (ifi-run "compile-O2" (list "./build/alien" "--file" src-p "-O2" "--bin" b-o2) t))
                (r-o2 (if (fx= (nth 0 c-o2) 0) (ifi-run "run-O2" (list b-o2 "--call" "run-all") t) c-o2))
                (_ (if (fx= (nth 0 r-o2) 0) (print (cat "  [INFO] O2 " (s/trim (nth 1 r-o2)))) nil))
-               (st (ifi-check st "x64-O2-parity-and-edges"
+               (st (tally-check st "x64-O2-parity-and-edges"
                      (and (fx= (nth 0 r-o2) 0) (s/contains (nth 1 r-o2) "INLINE_FFI_OK"))))
                ;; 4. Run -O2 under GC64K
                (r-gc (if (fx= (nth 0 c-o2) 0)
                        (ifi-run "run-GC64K" (list b-o2 "--gc-size" "65536" "--call" "run-all") t)
                        c-o2))
-               (st (ifi-check st "x64-GC64K-parity-and-edges"
+               (st (tally-check st "x64-GC64K-parity-and-edges"
                      (and (fx= (nth 0 r-gc) 0) (s/contains (nth 1 r-gc) "INLINE_FFI_OK"))))
                ;; 5. Static --caps none / --caps io rejection on all 5 inline scalar FFI builtins
                (st (ifi-check-cap-reject st td "caps-none-ptr-add" "none" "(ffi-ptr-add p 8)"))
@@ -229,14 +214,14 @@
                ;; 6. AArch64 cross-compile (+ qemu-aarch64 run if available)
                (b-a64 (cat td "/prog_a64"))
                (c-a64 (ifi-run "compile-a64" (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--bin" b-a64) t))
-               (st (ifi-check st "aarch64-cross-compile" (fx= (nth 0 c-a64) 0)))
-               (qemu (ifi-which "qemu-aarch64"))
+               (st (tally-check st "aarch64-cross-compile" (fx= (nth 0 c-a64) 0)))
+               (qemu (command-v-or-nil "qemu-aarch64"))
                (st (if (null qemu)
-                     (ifi-skip st "aarch64-qemu-run" "qemu-aarch64")
+                     (tally-skip st "aarch64-qemu-run" "qemu-aarch64")
                      (let ((r-a64 (if (fx= (nth 0 c-a64) 0)
                                     (ifi-run "run-a64" (list qemu b-a64 "--call" "run-all") t)
                                     c-a64)))
-                       (ifi-check st "aarch64-qemu-run"
+                       (tally-check st "aarch64-qemu-run"
                          (and (fx= (nth 0 r-a64) 0) (s/contains (nth 1 r-a64) "INLINE_FFI_OK"))))))
                (rc (ifi-summary st)))
           (if (and (fx= rc 0) own)

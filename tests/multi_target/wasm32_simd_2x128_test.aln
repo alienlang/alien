@@ -11,28 +11,18 @@
 (import wasm_bin :as wb)
 (import testkit :as tk)
 (import wasm_simd_scan_lib :as wss)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (ck env-or))
 
-;; Return non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Discover an executable on PATH or $HOME/bin without hardcoded user paths.
+;; Discover an executable on PATH or a vetted $HOME/bin without hardcoded user paths.
 (def- find-bin ((name str)) -> str (!exec !fs-ro)
-  (let* ((w (sh/which name)))
+  (let ((w (sh/which name)))
     (if (and (stringp w) (fx> (len w) 0))
       w
-      (let ((h (sh/exec-cmd (list "/bin/sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "")))
-        (s/trim (vec-ref h 1))))))
+      (let ((h (safe-home-exe (list (cat "bin/" name))))) (if (null h) "" h)))))
 
 ;; Join directory and file name.
 (def- jpath ((dir str) (name str)) -> str (cat dir "/" name))
-
-;; Print one PASS/FAIL line and return its failure count (0 or 1).
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
 
 ;; Corpus part 1: floating-point (f64 & f32) maps, div/sqrt, FMA, fills, copies, in-place, multi-store SLP, stencil, RAW.
 (def- corpus-fp () -> str

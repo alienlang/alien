@@ -18,79 +18,38 @@
 (import dw.sql_render :as sr)
 (import dw.codec_iceberg :as ice)
 (import dw.codec_csv :as csv)
-
-(def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
-  (if (fx>= i (pvec-len r)) acc
-    (row-str r (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (s/dw-val-to-str (pvec-ref r i))))))
-
-(def- rows-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
-  (if (null rs) acc (rows-str (cdr rs) (cat acc "[" (row-str (car rs) 0 "") "]"))))
-
-(def- row3 ((a s/DwVal) (b s/DwVal) (d s/DwVal)) -> (pvec s/DwVal)
-  (s/dw-pvec-from-list (list a b d)))
+(import dw_test_helpers :as th)
 
 ;; Table t(id i64, g i32 nullable, v f64 nullable) with a NULL group, a NULL value and a 61-bit extreme id.
-(def- table-t () -> c/DwTable
-  (let ((sc (match (s/dw-make-schema "t"
-                     (s/dw-pvec-from-list
-                       (list (s/make-dwcoldef "id" (s/DwI64) nil)
-                             (s/make-dwcoldef "g" (s/DwI32) t)
-                             (s/make-dwcoldef "v" (s/DwF64) t)))
-                     (pvec-empty))
-              ((res/Ok x) x) ((res/Err _) (error "schema t")))))
-    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
-      (s/dw-pvec-from-list
-        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
-              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
-              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
-              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
-              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
-              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
-      0)))
+(def- table-t () -> c/DwTable (th/id-g-v-table "t" ""))
 
-;; Table t2(id2 i64, g2 i32 nullable, v2 f64 nullable) for self/LEFT/INNER join tests.
-(def- table-t2 () -> c/DwTable
-  (let ((sc (match (s/dw-make-schema "t2"
-                     (s/dw-pvec-from-list
-                       (list (s/make-dwcoldef "id2" (s/DwI64) nil)
-                             (s/make-dwcoldef "g2" (s/DwI32) t)
-                             (s/make-dwcoldef "v2" (s/DwF64) t)))
-                     (pvec-empty))
-              ((res/Ok x) x) ((res/Err _) (error "schema t2")))))
-    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
-      (s/dw-pvec-from-list
-        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
-              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
-              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
-              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
-              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
-              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
-      0)))
-
-;; Table d(price dec64(2)) holding 1.50.
-(def- table-d () -> c/DwTable
-  (let ((sc (match (s/dw-make-schema "d" (s/dw-pvec-from-list (list (s/make-dwcoldef "price" (s/DwDec64 2) nil)))
-                                     (pvec-empty))
-              ((res/Ok x) x) ((res/Err _) (error "schema d")))))
-    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
-      (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2))))) 0)))
-
+;; Catalog of t and its column-renamed copy t2(id2, g2, v2) for self/LEFT/INNER join tests.
 (def- cat-tabs () -> (map str c/DwTable)
-  (map-put (map-put (make-map) "t" (table-t)) "t2" (table-t2)))
+  (map-put (map-put (make-map) "t" (table-t)) "t2" (th/id-g-v-table "t2" "2")))
 
-(def- q ((aql-str str)) -> str
-  (match (aql/dw-aql-query (s/dw-default-config) (cat-tabs) aql-str)
-    ((res/Ok qr) (rows-str (aql/dwaqlresult-rows qr) ""))
+;; Formats one AlienQL query result against catalog tabs as [row][row]..., or ERR <message>.
+(def- q-in ((tabs (map str c/DwTable)) (aql-str str)) -> str
+  (match (aql/dw-aql-query (s/dw-default-config) tabs aql-str)
+    ((res/Ok qr) (th/rows-str (aql/dwaqlresult-rows qr) ""))
     ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
 
+;; Asserts one query result string against the t/t2 catalog.
 (def- expect ((label str) (aql-str str) (want str)) -> bool
-  (let ((got (q aql-str)))
-    (if (equal got want) t (error (cat label ": " aql-str " => " got " (want " want ")")))))
+  (th/expect-got label aql-str (q-in (cat-tabs) aql-str) want))
 
+;; Asserts that a query against the t/t2 catalog fails closed with a message starting with prefix.
 (def- reject ((label str) (aql-str str) (prefix str)) -> bool
-  (let ((got (q aql-str)))
-    (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
-      (error (cat label ": " aql-str " => " got " (want " prefix "...)")))))
+  (th/reject-got label aql-str (q-in (cat-tabs) aql-str) prefix))
+
+;; Hash join of l and r (n right columns) on the same key columns ks on both sides, with no residual predicate.
+(def- hj ((kind p/DwJoinKind) (cfg s/DwExecConfig) (l (list (pvec s/DwVal))) (r (list (pvec s/DwVal))) (n i64)
+          (ks (pvec i64))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+  (ej/dw-exec-hash-join-rows kind cfg l r n ks ks nil))
+
+;; Inner ASOF LE join of l and r (n right columns) on keys ks and time column ts, untolerated, LastSeq ties.
+(def- asof-le ((l (list (pvec s/DwVal))) (r (list (pvec s/DwVal))) (n i64) (ks (pvec i64)) (ts i64))
+    -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+  (ej/dw-exec-asof-join-rows nil l r n ks ks ts ts (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq)))
 
 (def binder () -> bool
   (and (expect "limit with offset" "(query :from t :select (id) :order ((asc id)) :limit 1 :offset 4)" "[4]")
@@ -125,10 +84,11 @@
        (fx= (s/dw-val-cmp (s/DwValDec64 150 2) (s/DwValF64 1.5)) 0)
        (fx= (s/dw-val-cmp (s/DwValI64 7) (s/DwValF64 (s/dw-f64-nan))) -1)))
 
+;; Mixed-kind zone-map checks (int zone vs float literal and back) and Dec64 zone pruning.
 (def zones () -> bool
   (let* ((iz (c/IntZone 1 10 5 0 0))
          (fz (c/FltZone 0.5 4.0 4 0 0 0))
-         (dt (table-d))
+         (dt (th/table-dec 2 150))
          (pred (p/PredCmp (p/CmpLt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 2))))
          (rows (match (es/dw-scan-table-filtered dt (s/dw-pvec-from-list (list 0)) pred)
                  ((res/Ok chs) (pvec-len chs)) ((res/Err _) -1))))
@@ -167,9 +127,8 @@
                      (equal (s/dwcoldef-name (pvec-ref cols 1)) "new_col"))))
              ((res/Err e) (error (cat "iceberg evolved schema failed: " (s/dw-err-msg e))))))
          (miss-rej
-           (match (ice/dw-iceberg-decode-metadata mj-miss "ice_miss")
-             ((res/Err (s/DwErrCorrupt _)) t)
-             (_ (error "iceberg missing current-schema-id must return DwErrCorrupt"))))
+           (th/ensure (th/err-corrupt-p (ice/dw-iceberg-decode-metadata mj-miss "ice_miss"))
+                      "iceberg missing current-schema-id must return DwErrCorrupt"))
          ;; Duplicate-key parser-differential smuggling, mismatched delimiters, trailing garbage, negative fields, and GC protection.
          (mf-dup "{\"files\":[{\"path\":\"data/ok.parquet\",\"rows\":1,\"bytes\":10,\"format\":\"PARQUET\",\"path\":\"../../etc/passwd\"}]}")
          (mf-delim "{\"files\":[}]}")
@@ -193,16 +152,11 @@
                   (res/err-p (ice/dw-lakehouse-plan-gc all-k live-k "../evil/"))))))
     (and ok-match miss-rej sec-rej gc-ok)))
 
-;; Build a string of `n` ASCII '0' characters.
-(def- mk-zeros ((n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (mk-zeros (fx- n 1) (cat acc "0"))))
-
 ;; NEON-H3 & SOL-11: CSV integer overflow, i32/date32 bounds, malformed fractional signs, >20 frac digits, and 1e-301.
 (def csv-parsing-guards () -> bool
   (let* ((sbbf (i64-vec-make 0 0))
          (mk-sc (lambda ((nm str) (ty s/DwType)) -> s/DwSchema
-                  (match (s/dw-make-schema "c" (s/dw-pvec-from-list (list (s/make-dwcoldef nm ty nil))) (pvec-empty))
-                    ((res/Ok sc) sc) ((res/Err _) (error "csv schema")))))
+                  (th/schema-or-die "c" (list (s/make-dwcoldef nm ty nil)) "csv schema")))
          (sc-f64 (mk-sc "f" (s/DwF64)))
          (sc-i64 (mk-sc "x" (s/DwI64)))
          (sc-i32 (mk-sc "i" (s/DwI32)))
@@ -238,7 +192,7 @@
                   (_ nil))))
              ((res/Err e) (error (cat ">20 frac digits failed: " (s/dw-err-msg e))))))
          (ok-tiny-frac
-           (match (csv/dw-csv-parse-table sbbf sc-f64 (cat "0." (mk-zeros 300 "") "1\n") nil 44)
+           (match (csv/dw-csv-parse-table sbbf sc-f64 (cat "0." (th/repeat-str "0" 300) "1\n") nil 44)
              ((res/Ok tbl)
               (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
                 (match col0
@@ -255,6 +209,7 @@
     (let ((v (match (pvec-ref (car rs) 3) ((s/DwValI64 x) x) (_ 0))))
       (sum-cd-rows (cdr rs) (fx+ acc v)))))
 
+;; dw.aql_exec_cd flat/partitioned COUNT(DISTINCT) and dw.aql_exec_agg F64Mul2/F64SubMul grouped paths.
 (def cd-and-agg-fast-paths () -> bool
   (let* (;; 1. Direct dw.aql_exec_cd 3-key I32 + I64 COUNT(DISTINCT): 6 rows -> 2 groups (0,10,3 -> 2 distinct; 1,10,3 -> 1 distinct)
          (d0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 6 0) 0 0) 1 0) 2 0) 3 1) 4 1))
@@ -283,15 +238,9 @@
                  ((res/Ok hrs) (and (fx= (length hrs) 1) (fx= (sum-cd-rows hrs 0) 2)))
                  ((res/Err _) nil)))
          ;; 2. Direct dw.aql_exec_agg F64Mul2 (f64 * i32) & F64SubMul (a*(1-b) - c*i32) grouped scatter + merge
-         (sc2 (match (s/dw-make-schema "m2"
-                       (s/dw-pvec-from-list
-                         (list (s/make-dwcoldef "k" (s/DwI64) nil)
-                               (s/make-dwcoldef "a" (s/DwF64) nil)
-                               (s/make-dwcoldef "b" (s/DwF64) nil)
-                               (s/make-dwcoldef "c" (s/DwF64) nil)
-                               (s/make-dwcoldef "q" (s/DwI32) nil)))
-                       (pvec-empty))
-                ((res/Ok x) x) ((res/Err _) (error "schema m2"))))
+         (sc2 (th/schema-or-die "m2" (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwF64) nil)
+                                           (s/make-dwcoldef "b" (s/DwF64) nil) (s/make-dwcoldef "c" (s/DwF64) nil)
+                                           (s/make-dwcoldef "q" (s/DwI32) nil)) "schema m2"))
          (mk (lambda ((k i64) (a f64) (b f64) (c0 f64) (q i64)) -> (pvec s/DwVal)
                (s/dw-pvec-from-list (list (s/DwValI64 k) (s/DwValF64 a) (s/DwValF64 b) (s/DwValF64 c0) (s/DwValI32 q)))))
          (tbl2 (c/dw-build-table-from-rows (i64-vec-make 0 0) sc2
@@ -313,45 +262,35 @@
                  ((res/Ok grs)
                   ;; k=1: mul2 = 10*3 + 20*4 = 110.0, submul = (9-6)+(16-4) = 15.0; k=2: mul2 = 10.0, submul = 3.0
                   (and (fx= (length grs) 2)
-                       (equal (rows-str grs "") "[1,110.0,15.0][2,10.0,3.0]")))
+                       (equal (th/rows-str grs "") "[1,110.0,15.0][2,10.0,3.0]")))
                  ((res/Err _) nil))))))
     (and flat-ok part-ok h-ok agg-ok)))
 
 ;; Regressions for missing-zonemap SUM(i64) overflow, projected DwStrDict ChunkStrView grouping, and left-to-right merges.
 (def r615-agg-strdict-regress () -> bool
   (let* (;; 1. Missing zone map on non-empty DwI64 table must NOT silently wrap SUM(i64) in safe-int-sum-col-p!
-         (sc-nz (match (s/dw-make-schema "nz" (s/dw-pvec-from-list
-                         (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "x" (s/DwI64) nil))) (pvec-empty))
-                  ((res/Ok sc) sc) ((res/Err _) (error "sc-nz"))))
+         (sc-nz (th/schema-or-die "nz" (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "x" (s/DwI64) nil))
+                                  "sc-nz"))
          (ch-nz (c/make-dwchunk 2 (s/dw-pvec-from-list
                   (list (c/ChunkI32 (i32-vec-make 2 1) nil) (c/ChunkI64 (i64-vec-make 2 1000000000000000000) nil)))))
          (st-nz (c/make-dwstripe 2 (pvec-push (pvec-empty) ch-nz) (pvec-empty) (pvec-empty) (pvec-empty)))
          (tbl-nz (c/dw-table-from-stripes sc-nz (pvec-push (pvec-empty) st-nz)))
-         (nz-ovf (match (aql/dw-aql-query (s/dw-default-config) (map-put (make-map) "nz" tbl-nz)
-                          "(query :from nz :group (g) :select ((sum x)))")
-                   ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+         (nz-ovf (th/err-overflow-p (aql/dw-aql-query (s/dw-default-config) (map-put (make-map) "nz" tbl-nz)
+                                      "(query :from nz :group (g) :select ((sum x)))")))
          ;; 2. Projected DwStrDict join column (ChunkStrView) + COUNT(*)/SUM(f64) in single-threaded aql_exec_vec!
-         (sc-lp (match (s/dw-make-schema "lp" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) nil))) (pvec-empty))
-                  ((res/Ok sc) sc) ((res/Err _) (error "sc-lp"))))
-         (sc-rd (match (s/dw-make-schema "rd" (s/dw-pvec-from-list
-                         (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "lbl" (s/DwStrDict) nil)
-                               (s/make-dwcoldef "val" (s/DwF64) nil))) (pvec-empty))
-                  ((res/Ok sc) sc) ((res/Err _) (error "sc-rd"))))
-         (tbl-lp (c/dw-table-from-stripes sc-lp (pvec-push (pvec-empty)
-                   (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-lp (pvec-push (pvec-empty)
-                     (c/make-dwchunk 1 (s/dw-pvec-from-list (list (c/ChunkI64 (i64-vec-make 1 1) nil))))) 0))))
-         (tbl-rd (c/dw-table-from-stripes sc-rd (pvec-push (pvec-empty)
-                   (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-rd (pvec-push (pvec-empty)
-                     (c/make-dwchunk 3 (s/dw-pvec-from-list
-                       (list (c/ChunkI64 (i64-vec-make 3 1) nil)
-                             (c/ChunkStrDict (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 0)
-                                             (s/dw-pvec-from-list (list "a" "b")) nil)
-                             (c/ChunkF64 (f64-vec-set (f64-vec-set (f64-vec-make 3 10.0) 1 20.0) 2 5.0) nil))))) 0))))
+         (sc-lp (th/schema-or-die "lp" (list (s/make-dwcoldef "k" (s/DwI64) nil)) "sc-lp"))
+         (sc-rd (th/schema-or-die "rd" (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                                             (s/make-dwcoldef "lbl" (s/DwStrDict) nil)
+                                             (s/make-dwcoldef "val" (s/DwF64) nil)) "sc-rd"))
+         (tbl-lp (th/one-chunk-table sc-lp 1 (list (c/ChunkI64 (i64-vec-make 1 1) nil))))
+         (tbl-rd (th/one-chunk-table sc-rd 3
+                                     (list (c/ChunkI64 (i64-vec-make 3 1) nil)
+                                           (c/ChunkStrDict (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 0)
+                                                           (s/dw-pvec-from-list (list "a" "b")) nil)
+                                           (c/ChunkF64 (f64-vec-set (f64-vec-set (f64-vec-make 3 10.0) 1 20.0) 2 5.0) nil))))
          (tabs-j (map-put (map-put (make-map) "lp" tbl-lp) "rd" tbl-rd))
          (q-j "(with ((j (query :from lp :join ((inner rd :on (= lp.k rd.k))) :select (lbl val)))) (query :from j :group (lbl) :select ((count *) (sum val)) :order ((asc lbl))))")
-         (proj-dict-ok (match (aql/dw-aql-query (s/dw-default-config) tabs-j q-j)
-                         ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[a,2,15.0][b,1,20.0]"))
-                         ((res/Err _) nil)))
+         (proj-dict-ok (equal (q-in tabs-j q-j) "[a,2,15.0][b,1,20.0]"))
          ;; 3. Left-to-right float associativity in dw-fast-merge-cs-pair ([1e16, -1e16, 1.0] -> 1.0, not 0.0!)
          (p-a (cons (i64-vec-make 1 1) (f64-vec-make 1 1.0e16)))
          (p-b (cons (i64-vec-make 1 1) (f64-vec-make 1 -1.0e16)))
@@ -372,9 +311,8 @@
 ;; Regressions for 61-bit span wraps in disjoint-st-lp & semi-join bitset, DW-I61-MIN sentinel, and OOB column guards.
 (def r615-ext-semi-join-regress () -> bool
   (let* (;; 1. disjoint-st-lp 61-bit wrap guard: stripe0 [-7e17, 7e17] + stripe1 [8e17, 8e17+1] must return nil, not crash!
-         (sc-w (match (s/dw-make-schema "w" (s/dw-pvec-from-list
-                        (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil))) (pvec-empty))
-                 ((res/Ok sc) sc) ((res/Err _) (error "sc-w"))))
+         (sc-w (th/schema-or-die "w" (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil))
+                                 "sc-w"))
          (ch0 (c/make-dwchunk 2 (s/dw-pvec-from-list
                 (list (c/ChunkI64 (i64-vec-set (i64-vec-make 2 -700000000000000000) 1 700000000000000000) nil)
                       (c/ChunkI64 (i64-vec-make 2 10) nil)))))
@@ -389,26 +327,21 @@
          (topn-oob (and (null (ext/dw-ext-table-topn tbl-w (pvec-push (pvec-empty) (p/make-dwsortkey -1 t nil)) 5 0))
                         (null (ext/dw-ext-table-topn tbl-w (pvec-push (pvec-empty) (p/make-dwsortkey 99 t nil)) 5 0))))
          ;; 3. dw-semi-bits-slice 61-bit span wrap returns DwErrOverflow; DW-I61-MIN with i32 cmp keeps key!
-         (sc-sm (match (s/dw-make-schema "sm" (s/dw-pvec-from-list
-                         (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwI32) nil)
-                               (s/make-dwcoldef "b" (s/DwI32) nil))) (pvec-empty))
-                  ((res/Ok sc) sc) ((res/Err _) (error "sc-sm"))))
+         (sc-sm (th/schema-or-die "sm" (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwI32) nil)
+                                             (s/make-dwcoldef "b" (s/DwI32) nil)) "sc-sm"))
          (ch-sm (c/make-dwchunk 2 (s/dw-pvec-from-list
                   (list (c/ChunkI64 (i64-vec-set (i64-vec-make 2 -1152921504606846976) 1 -1152921504606846970) nil)
                         (c/ChunkI32 (i32-vec-make 2 1) nil) (c/ChunkI32 (i32-vec-make 2 2) nil)))))
          (pr-lt (p/PredCmp (p/CmpLt) (p/ExprCol 1) (p/ExprCol 2)))
          (wk-sm (pvec-push (pvec-empty) (cons ch-sm pr-lt)))
-         (sm-ovf (match (sj/dw-semi-bits-slice sc-sm wk-sm 0 -700000000000000000 700000000000000000 0 1)
-                   ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+         (sm-ovf (th/err-overflow-p (sj/dw-semi-bits-slice sc-sm wk-sm 0 -700000000000000000 700000000000000000 0 1)))
          (sm-min (match (sj/dw-semi-bits-slice sc-sm wk-sm 0 -1152921504606846976 -1152921504606846960 0 1)
                    ((res/Ok bj) (and (fx= (ext/dwbitsetjoin-nrows bj) 2)
                                      (fx= (fxand (i64-vec-ref (ext/dwbitsetjoin-bits bj) 0) 1) 1)))
                    ((res/Err _) nil)))
          ;; 4. dw-exec-q6-asof-features OOB column indices return DwErrInvalidArg instead of crashing
-         (q6-oob (and (match (ej/dw-exec-q6-asof-features tbl-w tbl-w -1 1 0 1 0 1 0 16)
-                        ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
-                      (match (ej/dw-exec-q6-asof-features tbl-w tbl-w 0 1 0 1 0 1 99 16)
-                        ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))))
+         (q6-oob (and (th/err-invalid-arg-p (ej/dw-exec-q6-asof-features tbl-w tbl-w -1 1 0 1 0 1 0 16))
+                      (th/err-invalid-arg-p (ej/dw-exec-q6-asof-features tbl-w tbl-w 0 1 0 1 0 1 99 16)))))
     (and disj-ok topn-oob sm-ovf sm-min q6-oob)))
 
 ;; Build n copies of item joined by spaces (tail-recursive).
@@ -425,67 +358,54 @@
 (def- build-deep-and ((n i64) (acc p/DwPred)) -> p/DwPred
   (if (fx<= n 0) acc (build-deep-and (fx- n 1) (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 0) (p/ExprLit (s/DwValI64 1))) acc))))
 
+;; Evaluate the one-argument scalar function nm on literal v against row.
+(def- ev1 ((nm str) (v s/DwVal) (row (pvec s/DwVal))) -> (res/Result s/DwVal s/DwErr)
+  (es/dw-eval-expr-row (p/ExprFunc nm (pvec-push (pvec-empty) (p/ExprLit v))) row))
+
+;; True iff nm(v) against row evaluates to DwValI64 want.
+(def- ev1-i64-p ((nm str) (v s/DwVal) (row (pvec s/DwVal)) (want i64)) -> bool
+  (match (ev1 nm v row) ((res/Ok (s/DwValI64 x)) (fx= x want)) (_ nil)))
+
+;; True iff nm(v) against row evaluates to DwValF64 want.
+(def- ev1-f64-p ((nm str) (v s/DwVal) (row (pvec s/DwVal)) (want f64)) -> bool
+  (match (ev1 nm v row) ((res/Ok (s/DwValF64 x)) (f64= x want)) (_ nil)))
+
 ;; Regressions for cast_i64/cast_f64 string safety, pre-1970 EXTRACT floor-div, deep 160-way AND/OR/CASE on
 ;; Wasm32 --wasm-compact, 3VL IN(..., NULL), ASOF OOB guards, cross-scale Dec64 COUNT(DISTINCT), and negative OFFSET.
 (def r739-db-dw-audit-regress () -> bool
   (let* ((row0 (pvec-push (pvec-empty) (s/DwValI64 1)))
-         (pv1 (lambda ((v s/DwVal)) -> (pvec p/DwExpr) (pvec-push (pvec-empty) (p/ExprLit v))))
          ;; 1. cast_i64 / cast_f64 on invalid, empty, and overflow strings return DwErr cleanly (zero panic)
-         (c-i-bad (and (match (es/dw-eval-expr-row (p/ExprFunc "cast_i64" (funcall pv1 (s/DwValStr "abc"))) row0)
-                         ((res/Err (s/DwErrTypeError _)) t) (_ nil))
-                       (match (es/dw-eval-expr-row (p/ExprFunc "cast_i64" (funcall pv1 (s/DwValStr ""))) row0)
-                         ((res/Err (s/DwErrTypeError _)) t) (_ nil))
-                       (match (es/dw-eval-expr-row (p/ExprFunc "cast_i64" (funcall pv1 (s/DwValStr "99999999999999999999"))) row0)
-                         ((res/Err (s/DwErrOverflow _)) t) (_ nil))
-                       (match (es/dw-eval-expr-row (p/ExprFunc "cast_i64" (funcall pv1 (s/DwValStr " -42 "))) row0)
-                         ((res/Ok (s/DwValI64 x)) (fx= x -42)) (_ nil))))
-         (c-f-bad (and (match (es/dw-eval-expr-row (p/ExprFunc "cast_f64" (funcall pv1 (s/DwValStr "not-a-num"))) row0)
-                         ((res/Err (s/DwErrTypeError _)) t) (_ nil))
-                       (match (es/dw-eval-expr-row (p/ExprFunc "cast_f64" (funcall pv1 (s/DwValStr "1e999"))) row0)
-                         ((res/Err (s/DwErrOverflow _)) t) (_ nil))
-                       (match (es/dw-eval-expr-row (p/ExprFunc "cast_f64" (funcall pv1 (s/DwValStr " 3.5e1 "))) row0)
-                         ((res/Ok (s/DwValF64 f)) (f64= f 35.0)) (_ nil))))
+         (c-i-bad (and (th/err-type-p (ev1 "cast_i64" (s/DwValStr "abc") row0))
+                       (th/err-type-p (ev1 "cast_i64" (s/DwValStr "") row0))
+                       (th/err-overflow-p (ev1 "cast_i64" (s/DwValStr "99999999999999999999") row0))
+                       (ev1-i64-p "cast_i64" (s/DwValStr " -42 ") row0 -42)))
+         (c-f-bad (and (th/err-type-p (ev1 "cast_f64" (s/DwValStr "not-a-num") row0))
+                       (th/err-overflow-p (ev1 "cast_f64" (s/DwValStr "1e999") row0))
+                       (ev1-f64-p "cast_f64" (s/DwValStr " 3.5e1 ") row0 35.0)))
          ;; 2. Pre-1970 + 400-year leap-day (2400-02-29, day 157113) EXTRACT + type/overflow validation
-         (ext-ok (and (match (es/dw-eval-expr-row (p/ExprFunc "extract_year" (funcall pv1 (s/DwValI64 -1))) row0)
-                        ((res/Ok (s/DwValI64 y)) (fx= y 1969)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_day" (funcall pv1 (s/DwValI64 -1))) row0)
-                        ((res/Ok (s/DwValI64 d)) (fx= d 31)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_hour" (funcall pv1 (s/DwValI64 -3600000000))) row0)
-                        ((res/Ok (s/DwValI64 h)) (fx= h 23)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_hour" (funcall pv1 (s/DwValI64 -86400000000))) row0)
-                        ((res/Ok (s/DwValI64 h)) (fx= h 0)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_year" (funcall pv1 (s/DwValI32 157113))) row0)
-                        ((res/Ok (s/DwValI64 y)) (fx= y 2400)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_month" (funcall pv1 (s/DwValI32 157113))) row0)
-                        ((res/Ok (s/DwValI64 m)) (fx= m 2)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_day" (funcall pv1 (s/DwValI32 157113))) row0)
-                        ((res/Ok (s/DwValI64 d)) (fx= d 29)) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_year" (funcall pv1 (s/DwValStr "bad"))) row0)
-                        ((res/Err (s/DwErrTypeError _)) t) (_ nil))
-                      (match (es/dw-eval-expr-row (p/ExprFunc "extract_epoch" (funcall pv1 (s/DwValI32 1152921504606846975))) row0)
-                        ((res/Err (s/DwErrOverflow _)) t) (_ nil))))
+         (ext-ok (and (ev1-i64-p "extract_year" (s/DwValI64 -1) row0 1969)
+                      (ev1-i64-p "extract_day" (s/DwValI64 -1) row0 31)
+                      (ev1-i64-p "extract_hour" (s/DwValI64 -3600000000) row0 23)
+                      (ev1-i64-p "extract_hour" (s/DwValI64 -86400000000) row0 0)
+                      (ev1-i64-p "extract_year" (s/DwValI32 157113) row0 2400)
+                      (ev1-i64-p "extract_month" (s/DwValI32 157113) row0 2)
+                      (ev1-i64-p "extract_day" (s/DwValI32 157113) row0 29)
+                      (th/err-type-p (ev1 "extract_year" (s/DwValStr "bad") row0))
+                      (th/err-overflow-p (ev1 "extract_epoch" (s/DwValI32 1152921504606846975) row0))))
          ;; 3. Deep 160-way AND, OR, CASE, and linear 160-deep PredAnd (Wasm32 --wasm-compact 192 KiB stack safe)
          (tabs (map-put (make-map) "t" (table-t)))
          (q-and (cat "(query :from t :where (and " (rep-str "(= id 1)" 160 nil) ") :select (id))"))
          (q-or (cat "(query :from t :where (or " (rep-str "(= id 999)" 159 nil) " (= id 2)) :select (id))"))
          (q-case (cat "(query :from t :where (= id 5) :select ((as " (build-case-branches 0 160 nil) " c)))"))
-         (deep-and-ok (match (aql/dw-aql-query (s/dw-default-config) tabs q-and)
-                        ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[1]"))
-                        ((res/Err _) nil)))
-         (deep-or-ok (match (aql/dw-aql-query (s/dw-default-config) tabs q-or)
-                       ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[2]"))
-                       ((res/Err _) nil)))
-         (deep-case-ok (match (aql/dw-aql-query (s/dw-default-config) tabs q-case)
-                         ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[5]"))
-                         ((res/Err _) nil)))
+         (deep-and-ok (equal (q-in tabs q-and) "[1]"))
+         (deep-or-ok (equal (q-in tabs q-or) "[2]"))
+         (deep-case-ok (equal (q-in tabs q-case) "[5]"))
          (deep-lin (build-deep-and 160 (p/PredTrue)))
          (deep-lin-ok (and (match (es/dw-eval-pred-row deep-lin row0) ((res/Ok es/TriTrue) t) (_ nil))
                            (fx= (len (p/dw-pred-split-and (p/dw-pred-join-and (p/dw-pred-split-and deep-lin)))) 160)))
          ;; 4. SQL 3VL IN / NOT IN with NULL literal in AQL
-         (in-null-ok (and (match (aql/dw-aql-query (s/dw-default-config) tabs
-                                   "(query :from t :where (in g (1 null)) :select (id) :order ((asc id)))")
-                            ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[-1152921504606846975][1][2]"))
-                            ((res/Err _) nil))
+         (in-null-ok (and (equal (q-in tabs "(query :from t :where (in g (1 null)) :select (id) :order ((asc id)))")
+                                 "[-1152921504606846975][1][2]")
                           (match (aql/dw-aql-query (s/dw-default-config) tabs
                                    "(query :from t :where (not-in g (1 null)) :select (id))")
                             ((res/Ok qr) (null (aql/dwaqlresult-rows qr)))
@@ -498,22 +418,21 @@
                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
                         (match (ej/dw-exec-asof-join-rows nil asof-l asof-r 2 eq1 eq1 9 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
-                        (match (ej/dw-exec-asof-join-rows nil asof-l asof-r -1 eq1 eq1 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                          ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))))
+                        (th/err-invalid-arg-p (asof-le asof-l asof-r -1 eq1 1))))
          ;; 6. Cross-scale DwValDec64 COUNT(DISTINCT): 1.5 == 1.50 -> 1 distinct value
          (dec-rows (list (pvec-push (pvec-empty) (s/DwValDec64 15 1))
                          (pvec-push (pvec-empty) (s/DwValDec64 150 2))
                          (pvec-push (pvec-empty) (s/DwValDec64 1500 3))))
          (dec-cd-ok (match (ea/dw-exec-agg-general dec-rows (pvec-empty)
                              (pvec-push (pvec-empty) (aql/aql-count-distinct 0 "cd")))
-                      ((res/Ok rs) (equal (rows-str rs "") "[1]"))
+                      ((res/Ok rs) (equal (th/rows-str rs "") "[1]"))
                       ((res/Err _) nil)))
          ;; 7. Negative offset in PlanLimit(PlanScan) matches ref_eval across multiple chunks
          (pl-neg (p/PlanLimit (p/PlanScan "t" (pvec-empty) nil) 4 -5))
          (neg-off-ok (match (aql/dw-aql-eval-plan (s/dw-default-config) tabs pl-neg)
                        ((res/Ok vr)
                         (match (re/dw-ref-eval-plan (s/dw-default-config) tabs pl-neg)
-                          ((res/Ok rr) (and (fx= (len vr) 4) (equal (rows-str vr "") (rows-str rr ""))))
+                          ((res/Ok rr) (and (fx= (len vr) 4) (equal (th/rows-str vr "") (th/rows-str rr ""))))
                           ((res/Err _) nil)))
                        ((res/Err _) nil))))
     (and c-i-bad c-f-bad ext-ok deep-and-ok deep-or-ok deep-case-ok deep-lin-ok
@@ -594,18 +513,16 @@
                           (p/PlanFilter (p/PlanScan "t" (pvec-empty) nil) (build-deep-and 60 (p/PredTrue))))
                    ((res/Ok o) (fx> (len (sr/renderedsql-sql o)) 500))
                    ((res/Err _) nil)))
-         (sr-e65-err (match (sr/dw-render-query (sr/DialectPostgres) tabs
-                              (p/PlanProject (p/PlanScan "t" (pvec-empty) nil)
-                                             (pvec-push (pvec-empty) (build-deep-add 65 (p/ExprCol 0)))
-                                             (pvec-push (pvec-empty) "v")))
-                       ((res/Err (s/DwErrCorrupt _)) t)
-                       (_ nil)))
+         (sr-e65-err (th/err-corrupt-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                                         (p/PlanProject (p/PlanScan "t" (pvec-empty) nil)
+                                                        (pvec-push (pvec-empty) (build-deep-add 65 (p/ExprCol 0)))
+                                                        (pvec-push (pvec-empty) "v")))))
          (ev-e100 (match (es/dw-eval-expr-row (build-deep-add 100 (p/ExprCol 0)) row0)
                     ((res/Ok (s/DwValI64 v)) (fx= v 110))
                     (_ nil)))
          (aql-q55 (match (aql/dw-aql-query cfg tabs
                            (cat "(query :from t :where (= id 1) :select ((as " (build-deep-sexp-add 55 "id") " v)))"))
-                    ((res/Ok qr) (equal (rows-str (aql/dwaqlresult-rows qr) "") "[56]"))
+                    ((res/Ok qr) (equal (th/rows-str (aql/dwaqlresult-rows qr) "") "[56]"))
                     ((res/Err _) nil))))
     (and oob-agg-meta oob-agg-fast oob-grp-sum oob-grp-key oob-ref-agg oob-scan oob-sort
          oob-win oob-join oob-q6 oob-ext-topn sr-e60 sr-p60 sr-e65-err ev-e100 aql-q55)))
@@ -648,10 +565,6 @@
          (p/dw-pred-total-p not500)
          opt-ok)))
 
-;; Repeat byte b n times into sb for hostile wire regression tests.
-(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
-
 ;; Regressions for dw.codec_csv delimiter/stray-quote/col-cap guards, dw.codec_iceberg O(1)-heap skip-jstr & bulk
 ;; escape decoding, and dw.schema dw-u56-from-le8 OOB bounds.
 (def- r1103-dw-codec-and-schema-regress () -> bool
@@ -668,36 +581,33 @@
                           (equal (csv/dw-csv-emit-table dt2 t 300) "a,b\n")
                           (equal (csv/dw-csv-emit-table dt2 t -1) "a,b\n")))
          (stray-q (res/err-p (csv/dw-csv-parse-line "ab\"cd,ef" 44)))
-         (short-hdr (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 "a\n1,2\n" t 44)
-                      ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         (short-hdr (th/err-corrupt-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 "a\n1,2\n" t 44)))
          (ok-hdr (res/ok-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 "a,b\n1,2\n" t 44)))
-         (comma-flood (res/err-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 (rep-byte 44 5000 (strbuf-new 5000)) nil 44)))
+         (comma-flood (res/err-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 (th/repeat-str (bytes-byte 44) 5000) nil 44)))
          (row0 (pvec-empty))
-         (ev1 (lambda ((nm str) (v s/DwVal)) -> (res/Result s/DwVal s/DwErr)
-                (es/dw-eval-expr-row (p/ExprFunc nm (pvec-push (pvec-empty) (p/ExprLit v))) row0)))
          ;; Pre-0000-03-01 proleptic Gregorian dates: -719469 = 0000-02-29, -719470 = 0000-02-28, -719471 = 0000-02-27.
-         (pre0-ok (and (match (funcall ev1 "extract_year" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
-                       (match (funcall ev1 "extract_month" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 m)) (fx= m 2)) (_ nil))
-                       (match (funcall ev1 "extract_day" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 d)) (fx= d 29)) (_ nil))
-                       (match (funcall ev1 "extract_year" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
-                       (match (funcall ev1 "extract_month" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 m)) (fx= m 2)) (_ nil))
-                       (match (funcall ev1 "extract_day" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 d)) (fx= d 28)) (_ nil))
-                       (match (funcall ev1 "extract_day" (s/DwValI32 -719471)) ((res/Ok (s/DwValI64 d)) (fx= d 27)) (_ nil))
-                       (match (funcall ev1 "extract_year" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
-                       (match (funcall ev1 "extract_month" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 m)) (fx= m 1)) (_ nil))
-                       (match (funcall ev1 "extract_day" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 d)) (fx= d 1)) (_ nil))
-                       (match (funcall ev1 "extract_year" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 y)) (fx= y -1)) (_ nil))
-                       (match (funcall ev1 "extract_month" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 m)) (fx= m 12)) (_ nil))
-                       (match (funcall ev1 "extract_day" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 d)) (fx= d 31)) (_ nil))))
+         (pre0-ok (and (ev1-i64-p "extract_year" (s/DwValI32 -719469) row0 0)
+                       (ev1-i64-p "extract_month" (s/DwValI32 -719469) row0 2)
+                       (ev1-i64-p "extract_day" (s/DwValI32 -719469) row0 29)
+                       (ev1-i64-p "extract_year" (s/DwValI32 -719470) row0 0)
+                       (ev1-i64-p "extract_month" (s/DwValI32 -719470) row0 2)
+                       (ev1-i64-p "extract_day" (s/DwValI32 -719470) row0 28)
+                       (ev1-i64-p "extract_day" (s/DwValI32 -719471) row0 27)
+                       (ev1-i64-p "extract_year" (s/DwValI32 -719528) row0 0)
+                       (ev1-i64-p "extract_month" (s/DwValI32 -719528) row0 1)
+                       (ev1-i64-p "extract_day" (s/DwValI32 -719528) row0 1)
+                       (ev1-i64-p "extract_year" (s/DwValI32 -719529) row0 -1)
+                       (ev1-i64-p "extract_month" (s/DwValI32 -719529) row0 12)
+                       (ev1-i64-p "extract_day" (s/DwValI32 -719529) row0 31)))
          ;; IEEE-754 half-ULP ROUND boundaries: 0.5 - 1 ULP must round to 0.0, not 1.0 (and -0.5 + 1 ULP to 0.0).
-         (rnd-ok (and (match (funcall ev1 "round" (s/DwValF64 0.49999999999999994)) ((res/Ok (s/DwValF64 v)) (f64= v 0.0)) (_ nil))
-                      (match (funcall ev1 "round" (s/DwValF64 -0.49999999999999994)) ((res/Ok (s/DwValF64 v)) (f64= v 0.0)) (_ nil))
-                      (match (funcall ev1 "round" (s/DwValF64 0.5)) ((res/Ok (s/DwValF64 v)) (f64= v 1.0)) (_ nil))
-                      (match (funcall ev1 "round" (s/DwValF64 -0.5)) ((res/Ok (s/DwValF64 v)) (f64= v -1.0)) (_ nil))
-                      (match (funcall ev1 "round" (s/DwValF64 2251799813685247.5)) ((res/Ok (s/DwValF64 v)) (f64= v 2251799813685248.0)) (_ nil))
-                      (match (funcall ev1 "round" (s/DwValF64 4503599627370495.0)) ((res/Ok (s/DwValF64 v)) (f64= v 4503599627370495.0)) (_ nil))))
+         (rnd-ok (and (ev1-f64-p "round" (s/DwValF64 0.49999999999999994) row0 0.0)
+                      (ev1-f64-p "round" (s/DwValF64 -0.49999999999999994) row0 0.0)
+                      (ev1-f64-p "round" (s/DwValF64 0.5) row0 1.0)
+                      (ev1-f64-p "round" (s/DwValF64 -0.5) row0 -1.0)
+                      (ev1-f64-p "round" (s/DwValF64 2251799813685247.5) row0 2251799813685248.0)
+                      (ev1-f64-p "round" (s/DwValF64 4503599627370495.0) row0 4503599627370495.0)))
          ;; Iceberg metadata with large ignored string field (exercises O(1)-heap skip-jstr) + escaped strings.
-         (pad-s (rep-byte 97 4096 (strbuf-new 4096)))
+         (pad-s (th/repeat-str (bytes-byte 97) 4096))
          (ice-j (cat "{\"format-version\":2,\"ignored\":\"" pad-s "\\\"\\n\\u0041\","
                      "\"table-uuid\":\"u-1\",\"location\":\"s3://b/t\\u0031\","
                      "\"last-sequence-number\":1,\"last-updated-ms\":1000,\"current-schema-id\":0,"
@@ -715,9 +625,7 @@
 
 ;; Build a 1-column DwSchema with given name, type, and nullability.
 (def- mk-1col-schema ((tname str) (cname str) (ty s/DwType) (nl bool)) -> s/DwSchema
-  (match (s/dw-make-schema tname (pvec-push (pvec-empty) (s/make-dwcoldef cname ty nl)) (pvec-empty))
-    ((res/Ok sc) sc)
-    ((res/Err e) (error (s/dw-err-msg e)))))
+  (th/ok-or-err (s/dw-make-schema tname (pvec-push (pvec-empty) (s/make-dwcoldef cname ty nl)) (pvec-empty))))
 
 ;; Check that parsing one CSV cell under schema sc yields a 1-row table whose cell equals want.
 (def- csv-cell-eq-p ((sbbf i64-vec) (sc s/DwSchema) (cell str) (want s/DwVal)) -> bool
@@ -758,11 +666,9 @@
                       (csv-cell-eq-p sbbf sc-d2 "11529215046068469.7" (s/DwValDec64 1152921504606846970 2))
                       (csv-cell-eq-p sbbf sc-d2 "-11529215046068469.7" (s/DwValDec64 -1152921504606846970 2))))
          (is-ovf (lambda ((cell str)) -> bool
-                   (match (csv/dw-csv-parse-table sbbf sc-d2 (cat cell "\n") nil 44)
-                     ((res/Err (s/DwErrOverflow _)) t) (_ nil))))
+                   (th/err-overflow-p (csv/dw-csv-parse-table sbbf sc-d2 (cat cell "\n") nil 44))))
          (is-terr (lambda ((cell str)) -> bool
-                    (match (csv/dw-csv-parse-table sbbf sc-d2 (cat cell "\n") nil 44)
-                      ((res/Err (s/DwErrTypeError _)) t) (_ nil))))
+                    (th/err-type-p (csv/dw-csv-parse-table sbbf sc-d2 (cat cell "\n") nil 44))))
          (dec-ovf (and (funcall is-ovf "11529215046068469.76")
                        (funcall is-ovf "-11529215046068469.76")
                        (funcall is-ovf "11529215046068469.8")
@@ -971,52 +877,35 @@
          (ld (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2)))))
          (rf (list (s/dw-pvec-from-list (list (s/DwValF64 1.5)))))
          (rf32 (list (s/dw-pvec-from-list (list (s/DwValF32 1.5)))))
-         (inner-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg ld rf 1 k0 k0 nil)
-                     ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (f32-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg ld rf32 1 k0 k0 nil)
-                   ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (left-ok (match (ej/dw-exec-hash-join-rows (p/JoinLeft) cfg ld rf 1 k0 k0 nil)
+         (inner-ok (th/ok-len-p (hj (p/JoinInner) cfg ld rf 1 k0) 1))
+         (f32-ok (th/ok-len-p (hj (p/JoinInner) cfg ld rf32 1 k0) 1))
+         (left-ok (match (hj (p/JoinLeft) cfg ld rf 1 k0)
                     ((res/Ok rs) (and (fx= (len rs) 1) (not (s/dw-val-null-p (pvec-ref (car rs) 1))))) (_ nil)))
-         (semi-ok (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg ld rf 1 k0 k0 nil)
-                    ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (anti-ok (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg ld rf 1 k0 k0 nil)
-                    ((res/Ok rs) (null rs)) (_ nil)))
-         (na1-ok (match (ej/dw-exec-hash-join-rows (p/JoinNullAwareAnti) cfg ld rf 1 k0 k0 nil)
-                   ((res/Ok rs) (null rs)) (_ nil)))
+         (semi-ok (th/ok-len-p (hj (p/JoinSemi) cfg ld rf 1 k0) 1))
+         (anti-ok (th/ok-empty-p (hj (p/JoinAnti) cfg ld rf 1 k0)))
+         (na1-ok (th/ok-empty-p (hj (p/JoinNullAwareAnti) cfg ld rf 1 k0)))
          (ld2 (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2) (s/DwValI64 1)))))
          (rf2 (list (s/dw-pvec-from-list (list (s/DwValF64 1.5) (s/DwValI64 1)))))
-         (na2-ok (match (ej/dw-exec-hash-join-rows (p/JoinNullAwareAnti) cfg ld2 rf2 2 k01 k01 nil)
-                   ((res/Ok rs) (null rs)) (_ nil)))
+         (na2-ok (th/ok-empty-p (hj (p/JoinNullAwareAnti) cfg ld2 rf2 2 k01)))
          (li53a (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740992)))))
          (ri53b (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993)))))
-         (no-col-inner (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg li53a ri53b 1 k0 k0 nil)
-                         ((res/Ok rs) (null rs)) (_ nil)))
-         (no-col-semi (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg li53a ri53b 1 k0 k0 nil)
-                        ((res/Ok rs) (null rs)) (_ nil)))
-         (no-col-anti (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg li53a ri53b 1 k0 k0 nil)
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (no-col-na (match (ej/dw-exec-hash-join-rows (p/JoinNullAwareAnti) cfg li53a ri53b 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (no-col-inner (th/ok-empty-p (hj (p/JoinInner) cfg li53a ri53b 1 k0)))
+         (no-col-semi (th/ok-empty-p (hj (p/JoinSemi) cfg li53a ri53b 1 k0)))
+         (no-col-anti (th/ok-len-p (hj (p/JoinAnti) cfg li53a ri53b 1 k0) 1))
+         (no-col-na (th/ok-len-p (hj (p/JoinNullAwareAnti) cfg li53a ri53b 1 k0) 1))
          ;; Float-in-column 2^53 vs 2^53+1 bucket collision: forces float-mode f64 bucketing so exact-equality
          ;; checks in both probe-run-loop (Inner/Left) and run-has-key-match-p (Semi/Anti/NullAwareAnti) run.
-         (ri53b-fl (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993)))
-                         (s/dw-pvec-from-list (list (s/DwValF64 0.5)))))
-         (fl-col-inner (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg li53a ri53b-fl 1 k0 k0 nil)
-                         ((res/Ok rs) (null rs)) (_ nil)))
-         (fl-col-left (match (ej/dw-exec-hash-join-rows (p/JoinLeft) cfg li53a ri53b-fl 1 k0 k0 nil)
+         (ri53b-fl (th/row-list (list (list (s/DwValI64 9007199254740993)) (list (s/DwValF64 0.5)))))
+         (fl-col-inner (th/ok-empty-p (hj (p/JoinInner) cfg li53a ri53b-fl 1 k0)))
+         (fl-col-left (match (hj (p/JoinLeft) cfg li53a ri53b-fl 1 k0)
                         ((res/Ok rs) (and (fx= (len rs) 1) (s/dw-val-null-p (pvec-ref (car rs) 1)))) (_ nil)))
-         (fl-col-semi (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg li53a ri53b-fl 1 k0 k0 nil)
-                        ((res/Ok rs) (null rs)) (_ nil)))
-         (fl-col-anti (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg li53a ri53b-fl 1 k0 k0 nil)
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (fl-col-na (match (ej/dw-exec-hash-join-rows (p/JoinNullAwareAnti) cfg li53a ri53b-fl 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (fl-col-semi (th/ok-empty-p (hj (p/JoinSemi) cfg li53a ri53b-fl 1 k0)))
+         (fl-col-anti (th/ok-len-p (hj (p/JoinAnti) cfg li53a ri53b-fl 1 k0) 1))
+         (fl-col-na (th/ok-len-p (hj (p/JoinNullAwareAnti) cfg li53a ri53b-fl 1 k0) 1))
          (ld53 (list (s/dw-pvec-from-list (list (s/DwValDec64 90071992547409930 1)))))
          (rf53 (list (s/dw-pvec-from-list (list (s/DwValF64 9007199254740992.0)))))
-         (d53-i-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg ld53 ri53b 1 k0 k0 nil)
-                     ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (d53-f-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg ld53 rf53 1 k0 k0 nil)
-                     ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (d53-i-ok (th/ok-len-p (hj (p/JoinInner) cfg ld53 ri53b 1 k0) 1))
+         (d53-f-ok (th/ok-len-p (hj (p/JoinInner) cfg ld53 rf53 1 k0) 1))
          (num-f64-ok (s/dw-val-eq (s/DwValDec64 90071992547409930 1) (s/DwValF64 9007199254740992.0))))
     (and inner-ok f32-ok left-ok semi-ok anti-ok na1-ok na2-ok
          no-col-inner no-col-semi no-col-anti no-col-na
@@ -1042,30 +931,26 @@
                     (s/dw-pvec-from-list (list (s/DwValI64 576460752303423490) (s/DwValI64 100)))))
          (ar1 (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValI64 50)))
                     (s/dw-pvec-from-list (list (s/DwValI64 576460752303423500) (s/DwValI64 50)))))
-         (asof-miss (match (ej/dw-exec-asof-join-rows nil al1 ar1 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                      ((res/Ok rs) (null rs)) (_ nil)))
+         (asof-miss (th/ok-empty-p (asof-le al1 ar1 2 k0 1)))
          ;; ASOF Dec64 exact match: Dec64 9007199254740993 -1 vs I64 90071992547409930
          (al2 (list (s/dw-pvec-from-list (list (s/DwValDec64 9007199254740993 -1) (s/DwValI64 100)))))
          (ar2 (list (s/dw-pvec-from-list (list (s/DwValI64 90071992547409930) (s/DwValI64 90)))))
-         (asof-dec-ok (match (ej/dw-exec-asof-join-rows nil al2 ar2 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (asof-dec-ok (th/ok-len-p (asof-le al2 ar2 2 k0 1) 1))
          ;; ASOF mixed column (contains float + >2^53 I64): float matches Dec64, >2^53 I64 still rejects neighbor
          (al3 (list (s/dw-pvec-from-list (list (s/DwValF64 1.5) (s/DwValI64 100)))
                     (s/dw-pvec-from-list (list (s/DwValI64 9007199254740992) (s/DwValI64 100)))))
          (ar3 (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2) (s/DwValI64 80)))
                     (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValI64 80)))))
-         (asof-mix-ok (match (ej/dw-exec-asof-join-rows nil al3 ar3 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (asof-mix-ok (th/ok-len-p (asof-le al3 ar3 2 k0 1) 1))
          ;; 512-row dense I64 join at 2^59 under max-steps=1100 (fails with DwErrStepLimit if f64-bucketed)
          (dense-rows (make-dense-i64-rows 576460752303423488 0 512 nil))
-         (dense-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg-1100 dense-rows dense-rows 1 k0 k0 nil)
-                     ((res/Ok rs) (fx= (len rs) 512)) (_ nil)))
+         (dense-ok (th/ok-len-p (hj (p/JoinInner) cfg-1100 dense-rows dense-rows 1 k0) 512))
          ;; Multi-key collision: col 0 float (F64 1.5 vs Dec64 150 2), col 1 exact I64 at 2^59 vs 2^59+1
          (ml (list (s/dw-pvec-from-list (list (s/DwValF64 1.5) (s/DwValI64 576460752303423488)))
                    (s/dw-pvec-from-list (list (s/DwValF64 1.5) (s/DwValI64 576460752303423489)))))
          (mr (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2) (s/DwValI64 576460752303423488)))
                    (s/dw-pvec-from-list (list (s/DwValDec64 150 2) (s/DwValI64 576460752303423490)))))
-         (multi-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg ml mr 2 k01 k01 nil)
+         (multi-ok (match (hj (p/JoinInner) cfg ml mr 2 k01)
                      ((res/Ok rs) (and (fx= (len rs) 1)
                                        (s/dw-val-eq (pvec-ref (car rs) 1) (s/DwValI64 576460752303423488))))
                      (_ nil)))
@@ -1081,8 +966,7 @@
          ;; Negative-scale Dec64 9007199254740993 -1 vs I64 90071992547409930 in HashJoin
          (neg-sc-l (list (s/dw-pvec-from-list (list (s/DwValDec64 9007199254740993 -1)))))
          (neg-sc-r (list (s/dw-pvec-from-list (list (s/DwValI64 90071992547409930)))))
-         (neg-sc-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg neg-sc-l neg-sc-r 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil))))
+         (neg-sc-ok (th/ok-len-p (hj (p/JoinInner) cfg neg-sc-l neg-sc-r 1 k0) 1)))
     (and asof-miss asof-dec-ok asof-mix-ok dense-ok multi-ok strip-ok neg-sc-ok)))
 
 ;; ASOF right-float fallback, ASOF >2^53 exact-key split, all-F64 fast path, and extreme Dec64 scale (>308) pins.
@@ -1093,20 +977,16 @@
          ;; Pin 1: Left I64 1 at ts 10 vs Right F64 1.0 at ts 5 must return 1 row.
          (p1-l (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10)))))
          (p1-r (list (s/dw-pvec-from-list (list (s/DwValF64 1.0) (s/DwValI64 5)))))
-         (pin1-ok (match (ej/dw-exec-asof-join-rows nil p1-l p1-r 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                    ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (pin1-ok (th/ok-len-p (asof-le p1-l p1-r 2 k0 1) 1))
          ;; Pin 1b: Left I64 1 at ts 10 vs Right I64 2 at ts 5 + F64 1.0 at ts 5 must return 1 row (right-side mixed bailout).
-         (p1b-r (list (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 5)))
-                      (s/dw-pvec-from-list (list (s/DwValF64 1.0) (s/DwValI64 5)))))
-         (pin1b-ok (match (ej/dw-exec-asof-join-rows nil p1-l p1b-r 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                     ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (p1b-r (th/row-list (list (list (s/DwValI64 2) (s/DwValI64 5)) (list (s/DwValF64 1.0) (s/DwValI64 5)))))
+         (pin1b-ok (th/ok-len-p (asof-le p1-l p1b-r 2 k0 1) 1))
          ;; Pin 2: Left I64 2^53 and I64 (2^53+1) at ts 10 vs Right I64 (2^53+1) at ts 5 + F64 0.5 at ts 1 must return 1 row.
          (p2-l (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740992) (s/DwValI64 10)))
                      (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValI64 10)))))
          (p2-r (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValI64 5)))
                      (s/dw-pvec-from-list (list (s/DwValF64 0.5) (s/DwValI64 1)))))
-         (pin2-ok (match (ej/dw-exec-asof-join-rows nil p2-l p2-r 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                    ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (pin2-ok (th/ok-len-p (asof-le p2-l p2-r 2 k0 1) 1))
          ;; All-F64 fast path: -0.0 == +0.0, NaN == NaN, +Inf == +Inf, non-integral floats in HashJoin and ASOF.
          (fl-l (list (s/dw-pvec-from-list (list (s/DwValF64 (s/dw-f64-neg-zero)) (s/DwValI64 10)))
                      (s/dw-pvec-from-list (list (s/DwValF64 (s/dw-f64-nan)) (s/DwValI64 10)))
@@ -1116,23 +996,16 @@
                      (s/dw-pvec-from-list (list (s/DwValF64 (s/dw-f64-nan)) (s/DwValI64 5)))
                      (s/dw-pvec-from-list (list (s/DwValF64 (s/dw-f64-inf)) (s/DwValI64 5)))
                      (s/dw-pvec-from-list (list (s/DwValF64 2.75) (s/DwValI64 5)))))
-         (fl-hj-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg fl-l fl-r 2 k0 k0 nil)
-                     ((res/Ok rs) (fx= (len rs) 4)) (_ nil)))
-         (fl-asof-ok (match (ej/dw-exec-asof-join-rows nil fl-l fl-r 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                       ((res/Ok rs) (fx= (len rs) 4)) (_ nil)))
+         (fl-hj-ok (th/ok-len-p (hj (p/JoinInner) cfg fl-l fl-r 2 k0) 4))
+         (fl-asof-ok (th/ok-len-p (asof-le fl-l fl-r 2 k0 1) 4))
          ;; Mixed-schema 2-key (col 0 all-I64, col 1 all-F64) and float-only-on-last-left-row fallback.
          (mk-l (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740992) (s/DwValF64 1.25)))
                      (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValF64 1.25)))))
          (mk-r (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValF64 1.25)))))
-         (mk-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg mk-l mk-r 2 k01 k01 nil)
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (last-fl-l (list (s/dw-pvec-from-list (list (s/DwValI64 1)))
-                          (s/dw-pvec-from-list (list (s/DwValI64 2)))
-                          (s/dw-pvec-from-list (list (s/DwValF64 3.0)))))
-         (last-fl-r (list (s/dw-pvec-from-list (list (s/DwValI64 1)))
-                          (s/dw-pvec-from-list (list (s/DwValI64 3)))))
-         (last-fl-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg last-fl-l last-fl-r 1 k0 k0 nil)
-                       ((res/Ok rs) (fx= (len rs) 2)) (_ nil)))
+         (mk-ok (th/ok-len-p (hj (p/JoinInner) cfg mk-l mk-r 2 k01) 1))
+         (last-fl-l (th/row-list (list (list (s/DwValI64 1)) (list (s/DwValI64 2)) (list (s/DwValF64 3.0)))))
+         (last-fl-r (th/row-list (list (list (s/DwValI64 1)) (list (s/DwValI64 3)))))
+         (last-fl-ok (th/ok-len-p (hj (p/JoinInner) cfg last-fl-l last-fl-r 1 k0) 2))
          ;; Extreme Dec64 scales (|scale| > 308): exact dw-val-cmp and overflow/underflow-safe dw-val-num-f64.
          (s309-cmp (and (fx= (s/dw-val-cmp (s/DwValDec64 1 0) (s/DwValDec64 1 309)) 1)
                         (fx= (s/dw-val-cmp (s/DwValDec64 1 309) (s/DwValDec64 1 0)) -1)
@@ -1156,24 +1029,16 @@
          (k01 (s/dw-pvec-from-list (list 0 1)))
          ;; Mixed-right-row HashJoin pin: left=[I64 1], right=[I64 2, F64 1.0] -> Inner=1, Semi=1, Anti=0.
          (mr-l (list (s/dw-pvec-from-list (list (s/DwValI64 1)))))
-         (mr-r (list (s/dw-pvec-from-list (list (s/DwValI64 2)))
-                     (s/dw-pvec-from-list (list (s/DwValF64 1.0)))))
-         (mr-in (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg mr-l mr-r 1 k0 k0 nil)
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (mr-sm (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg mr-l mr-r 1 k0 k0 nil)
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (mr-an (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg mr-l mr-r 1 k0 k0 nil)
-                  ((res/Ok rs) (null rs)) (_ nil)))
+         (mr-r (th/row-list (list (list (s/DwValI64 2)) (list (s/DwValF64 1.0)))))
+         (mr-in (th/ok-len-p (hj (p/JoinInner) cfg mr-l mr-r 1 k0) 1))
+         (mr-sm (th/ok-len-p (hj (p/JoinSemi) cfg mr-l mr-r 1 k0) 1))
+         (mr-an (th/ok-empty-p (hj (p/JoinAnti) cfg mr-l mr-r 1 k0)))
          ;; Delayed mixed-right-row after 5 I64 rows.
-         (mr-r2 (list (s/dw-pvec-from-list (list (s/DwValI64 2))) (s/dw-pvec-from-list (list (s/DwValI64 3)))
-                      (s/dw-pvec-from-list (list (s/DwValI64 4))) (s/dw-pvec-from-list (list (s/DwValI64 5)))
-                      (s/dw-pvec-from-list (list (s/DwValI64 6))) (s/dw-pvec-from-list (list (s/DwValF64 1.0)))))
-         (mr2-ok (and (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg mr-l mr-r2 1 k0 k0 nil)
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil))
-                      (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg mr-l mr-r2 1 k0 k0 nil)
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil))
-                      (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg mr-l mr-r2 1 k0 k0 nil)
-                        ((res/Ok rs) (null rs)) (_ nil))))
+         (mr-r2 (th/row-list (list (list (s/DwValI64 2)) (list (s/DwValI64 3)) (list (s/DwValI64 4))
+                                   (list (s/DwValI64 5)) (list (s/DwValI64 6)) (list (s/DwValF64 1.0)))))
+         (mr2-ok (and (th/ok-len-p (hj (p/JoinInner) cfg mr-l mr-r2 1 k0) 1)
+                      (th/ok-len-p (hj (p/JoinSemi) cfg mr-l mr-r2 1 k0) 1)
+                      (th/ok-empty-p (hj (p/JoinAnti) cfg mr-l mr-r2 1 k0))))
          ;; Scale-diff d=18 boundary pin in dw-exact-num-cmp: Dec64(1, 0) < Dec64(1100000000000000000, 18).
          (d1 (s/DwValDec64 1 0))
          (d11 (s/DwValDec64 1100000000000000000 18))
@@ -1187,24 +1052,15 @@
                        (fx= (s/dw-val-cmp d1 d1e) -1)
                        (not (s/dw-val-eq d1 d11))
                        (not (s/dw-val-eq d1 d1e))))
-         (d18-hj (and (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg
-                               (list (s/dw-pvec-from-list (list d1))) (list (s/dw-pvec-from-list (list d11))) 1 k0 k0 nil)
-                        ((res/Ok rs) (null rs)) (_ nil))
-                      (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg
-                               (list (s/dw-pvec-from-list (list d1)) (s/dw-pvec-from-list (list (s/DwValF64 1.0))))
-                               (list (s/dw-pvec-from-list (list d1e))) 1 k0 k0 nil)
-                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil))))
-         (d18-asof (and (match (ej/dw-exec-asof-join-rows nil
-                                 (list (s/dw-pvec-from-list (list d1 (s/DwValI64 10))))
-                                 (list (s/dw-pvec-from-list (list d11 (s/DwValI64 5))))
-                                 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                          ((res/Ok rs) (null rs)) (_ nil))
-                        (match (ej/dw-exec-asof-join-rows nil
-                                 (list (s/dw-pvec-from-list (list d1 (s/DwValI64 10)))
-                                       (s/dw-pvec-from-list (list (s/DwValF64 1.0) (s/DwValI64 10))))
-                                 (list (s/dw-pvec-from-list (list d1e (s/DwValI64 5))))
-                                 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                          ((res/Ok rs) (fx= (len rs) 1)) (_ nil))))
+         (d18-hj (and (th/ok-empty-p (hj (p/JoinInner) cfg (th/row-list (list (list d1))) (th/row-list (list (list d11))) 1 k0))
+                      (th/ok-len-p (hj (p/JoinInner) cfg (th/row-list (list (list d1) (list (s/DwValF64 1.0))))
+                                       (th/row-list (list (list d1e))) 1 k0)
+                                   1)))
+         (d18-asof (and (th/ok-empty-p (asof-le (th/row-list (list (list d1 (s/DwValI64 10))))
+                                                (th/row-list (list (list d11 (s/DwValI64 5)))) 2 k0 1))
+                        (th/ok-len-p (asof-le (th/row-list (list (list d1 (s/DwValI64 10)) (list (s/DwValF64 1.0) (s/DwValI64 10))))
+                                              (th/row-list (list (list d1e (s/DwValI64 5)))) 2 k0 1)
+                                     1)))
          ;; Negative underflow sign consistency in dw-val-num-f64 across scales 324..343 and > 343.
          (nz-ok (and (s/dw-f64-neg-zero-p (s/dw-val-num-f64 (s/DwValDec64 -1 330)))
                      (s/dw-f64-neg-zero-p (s/dw-val-num-f64 (s/DwValDec64 -1 344)))
@@ -1215,12 +1071,9 @@
          ;; Typed cross-side I64-vs-F64, F64-vs-I64, and 2-key (I64, F64) vs (F64, I64) HashJoin + ASOF.
          (tf-l (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993) (s/DwValF64 1.5) (s/DwValI64 10)))))
          (tf-r (list (s/dw-pvec-from-list (list (s/DwValF64 9007199254740992.0) (s/DwValDec64 15 1) (s/DwValI64 5)))))
-         (tf-ok (and (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg tf-l tf-r 3 k01 k01 nil)
-                       ((res/Ok rs) (fx= (len rs) 1)) (_ nil))
-                     (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg tf-r tf-l 3 k01 k01 nil)
-                       ((res/Ok rs) (fx= (len rs) 1)) (_ nil))
-                     (match (ej/dw-exec-asof-join-rows nil tf-l tf-r 3 k01 k01 2 2 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                       ((res/Ok rs) (fx= (len rs) 1)) (_ nil))
+         (tf-ok (and (th/ok-len-p (hj (p/JoinInner) cfg tf-l tf-r 3 k01) 1)
+                     (th/ok-len-p (hj (p/JoinInner) cfg tf-r tf-l 3 k01) 1)
+                     (th/ok-len-p (asof-le tf-l tf-r 3 k01 2) 1)
                      (match (ej/dw-exec-asof-join-rows nil tf-r tf-l 3 k01 k01 2 2 (p/AsofGe) nil -1 -1 -1 (p/TieLastSeq))
                        ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))))
     (and mr-in mr-sm mr-an mr2-ok d18-cmp d18-hj d18-asof nz-ok tf-ok)))
@@ -1231,45 +1084,31 @@
   (let* ((cfg (s/dw-default-config))
          (k0 (s/dw-pvec-from-list (list 0)))
          ;; Pin 1: left [F64 0.5, I64 2^53] vs right [I64 2^53+1] -> Inner 0, Semi 0, Anti 2.
-         (p1-l (list (s/dw-pvec-from-list (list (s/DwValF64 0.5)))
-                     (s/dw-pvec-from-list (list (s/DwValI64 9007199254740992)))))
+         (p1-l (th/row-list (list (list (s/DwValF64 0.5)) (list (s/DwValI64 9007199254740992)))))
          (p1-r (list (s/dw-pvec-from-list (list (s/DwValI64 9007199254740993)))))
-         (p1-in (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p1-l p1-r 1 k0 k0 nil)
-                  ((res/Ok rs) (null rs)) (_ nil)))
-         (p1-sm (match (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg p1-l p1-r 1 k0 k0 nil)
-                  ((res/Ok rs) (null rs)) (_ nil)))
-         (p1-an (match (ej/dw-exec-hash-join-rows (p/JoinAnti) cfg p1-l p1-r 1 k0 k0 nil)
-                  ((res/Ok rs) (fx= (len rs) 2)) (_ nil)))
+         (p1-in (th/ok-empty-p (hj (p/JoinInner) cfg p1-l p1-r 1 k0)))
+         (p1-sm (th/ok-empty-p (hj (p/JoinSemi) cfg p1-l p1-r 1 k0)))
+         (p1-an (th/ok-len-p (hj (p/JoinAnti) cfg p1-l p1-r 1 k0) 2))
          ;; Pin 2: left rows 0..3 NULL key, row 4 F64 1.0, vs right [I64 1] -> HashJoin 1 row AND ASOF 1 row.
          (n1 (s/dw-pvec-from-list (list (s/DwValNull))))
          (p2-hj-l (list n1 n1 n1 n1 (s/dw-pvec-from-list (list (s/DwValF64 1.0)))))
          (p2-hj-r (list (s/dw-pvec-from-list (list (s/DwValI64 1)))))
-         (p2-hj (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p2-hj-l p2-hj-r 1 k0 k0 nil)
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (p2-hj (th/ok-len-p (hj (p/JoinInner) cfg p2-hj-l p2-hj-r 1 k0) 1))
          (n2 (s/dw-pvec-from-list (list (s/DwValNull) (s/DwValI64 10))))
          (p2-as-l (list n2 n2 n2 n2 (s/dw-pvec-from-list (list (s/DwValF64 1.0) (s/DwValI64 10)))))
          (p2-as-r (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 5)))))
-         (p2-as (match (ej/dw-exec-asof-join-rows nil p2-as-l p2-as-r 2 k0 k0 1 1 (p/AsofLe) nil -1 -1 -1 (p/TieLastSeq))
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
+         (p2-as (th/ok-len-p (asof-le p2-as-l p2-as-r 2 k0 1) 1))
          ;; Pin 3: encode-fast-1 bailouts across I64, I32, Dec64, and F32 arms.
          (p3-r (list (s/dw-pvec-from-list (list (s/DwValF64 1.0)))))
-         (p3-l (list (s/dw-pvec-from-list (list (s/DwValF64 2.0)))
-                     (s/dw-pvec-from-list (list (s/DwValI64 1)))))
-         (p3-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p3-l p3-r 1 k0 k0 nil)
-                  ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (p3-i32-l (list (s/dw-pvec-from-list (list (s/DwValF64 2.0)))
-                         (s/dw-pvec-from-list (list (s/DwValI32 1)))))
-         (p3-i32-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p3-i32-l p3-r 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (p3-dec-l (list (s/dw-pvec-from-list (list (s/DwValF64 2.0)))
-                         (s/dw-pvec-from-list (list (s/DwValDec64 10 1)))))
-         (p3-dec-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p3-dec-l p3-r 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil)))
-         (p3-f32-l (list (s/dw-pvec-from-list (list (s/DwValI64 2)))
-                         (s/dw-pvec-from-list (list (s/DwValF32 1.0)))))
+         (p3-l (th/row-list (list (list (s/DwValF64 2.0)) (list (s/DwValI64 1)))))
+         (p3-ok (th/ok-len-p (hj (p/JoinInner) cfg p3-l p3-r 1 k0) 1))
+         (p3-i32-l (th/row-list (list (list (s/DwValF64 2.0)) (list (s/DwValI32 1)))))
+         (p3-i32-ok (th/ok-len-p (hj (p/JoinInner) cfg p3-i32-l p3-r 1 k0) 1))
+         (p3-dec-l (th/row-list (list (list (s/DwValF64 2.0)) (list (s/DwValDec64 10 1)))))
+         (p3-dec-ok (th/ok-len-p (hj (p/JoinInner) cfg p3-dec-l p3-r 1 k0) 1))
+         (p3-f32-l (th/row-list (list (list (s/DwValI64 2)) (list (s/DwValF32 1.0)))))
          (p3-f32-r (list (s/dw-pvec-from-list (list (s/DwValI64 1)))))
-         (p3-f32-ok (match (ej/dw-exec-hash-join-rows (p/JoinInner) cfg p3-f32-l p3-f32-r 1 k0 k0 nil)
-                      ((res/Ok rs) (fx= (len rs) 1)) (_ nil))))
+         (p3-f32-ok (th/ok-len-p (hj (p/JoinInner) cfg p3-f32-l p3-f32-r 1 k0) 1)))
     (and p1-in p1-sm p1-an p2-hj p2-as p3-ok p3-i32-ok p3-dec-ok p3-f32-ok)))
 
 (def main () -> str

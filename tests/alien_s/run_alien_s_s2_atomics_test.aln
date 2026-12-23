@@ -4,35 +4,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty (name fallback) !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Invoke an exported function on the compiled self-test driver and require stdout `"ok"`.
-(def run-driver-ok (st-bin fn-name args-str) (!io !exec)
-  (let* ((argv (if (equal args-str "")
-                 (list st-bin "--call" fn-name)
-                 (list st-bin "--call" fn-name "--args" args-str)))
-         (res (sh/exec-cmd argv ""))
-         (out (s/rstrip-nl (at res 1))))
-    (if (and (fx= (at res 0) 0) (equal out "\"ok\""))
-      t
-      (progn
-        (print (cat "FAIL: " fn-name " " args-str " -> " (s/rstrip-nl (cat (at res 1) (at res 2)))))
-        nil))))
-
-;; Execute an emitted native ELF (optionally under qemu) and check exact exit code.
-(def run-elf-expect (elf runner desc want) (!io !exec)
-  (let* ((argv (if (null runner) (list elf) (list runner elf)))
-         (res (sh/exec-cmd argv ""))
-         (rc (at res 0)))
-    (if (fx= rc want)
-      t
-      (progn
-        (print (cat "FAIL: " desc ": exit " (str rc) ", wanted " (str want)))
-        nil))))
+(import alien_s_kit :only (env-nonempty run-driver-ok run-elf-expect))
 
 ;; Run one alignment/OOB trap probe on `arch` and verify expected exit code (42 = ok, 99 = bounds trap).
 (def run-trap-probe (st-bin work arch runner fn-name base-adj slen off want desc) (!io !exec)

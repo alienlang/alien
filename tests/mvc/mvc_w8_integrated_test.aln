@@ -43,6 +43,7 @@
 (import mvc.auth_flows :as af)
 (import mvc.admin_core :as adc)
 (import mvc.admin :as adm)
+(import mvc_test_kit :only (chk must has-p sleep-ms bs u32))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. The three pillars over one dependency struct
@@ -297,19 +298,6 @@
 ;; 3. Helpers: checks, HTTP, SSE and a software P-256 authenticator
 ;; ---------------------------------------------------------------------------
 
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
-
-;; Sleep ms milliseconds cooperatively.
-(def- sleep-ms ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
-
 ;; Status of a reply.
 (def- st-of ((r http/HttpReply)) -> i64 (http/httpreply-status r))
 
@@ -391,14 +379,8 @@
   (let ((frames (read-until-has (tab-fd t0) "" "event: mvc-revoked" 5)))
     (and (has-p frames "event: mvc-revoked") (eof-p (tab-fd t0) 3))))
 
-;; Bytes from a list of byte values.
-(def- bs ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
-
 ;; base64url without padding.
 (def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
-
-;; u32 big-endian.
-(def- u32 ((n i64)) -> str (bs (list (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 8) 255) (fxand n 255))))
 
 ;; The software authenticator's credential id and P-256 private scalar.
 (def- cred-id () -> str (crypto/sha256 "w8-int:cred"))

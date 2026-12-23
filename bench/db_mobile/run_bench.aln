@@ -6,6 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import dbm_bench_kit :only (must-exec-argv))
 
 ;; Extract a JSON string value for key `"key":"val"` from a compact single-line JSON object.
 (def- json-str-field ((line str) (key str)) -> str
@@ -16,13 +17,6 @@
       (let* ((s0 (fx+ idx (len pat)))
              (e0 (string-find line "\"" s0)))
         (if (fx< e0 0) "" (sub line s0 e0))))))
-
-;; Execute one argv command directly (no shell interpolation), returning trimmed stdout or failing loudly.
-(def- must-exec-argv ((argv (list str))) -> str (!exec !io)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0)
-      (s/trim (at r 1))
-      (error (cat "bench command exit " (str (at r 0)) ": " (car argv) "\n" (at r 2))))))
 
 ;; Run one matched scale (n-docs, n-queries) and verify non-empty equal match_hash and srank_hash parity.
 (def- run-scale ((tmp str) (n-docs i64) (n-queries i64)) -> str (!exec !io)

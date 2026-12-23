@@ -16,26 +16,13 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (a64-assert-eq a64-bl a64-emit a64-load-imm a64-movz-masked cstr elf-find-sec enc-u16
+                               env-file-or find-qemu-usr-local rd-u16 rd-u32 rd-u64 words-to-bytes zero-bytes))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- wb-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
-
-;; Resolve a repo-relative build binary, honoring an environment variable override.
-(def- wb-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Locate `qemu-aarch64` via PATH, /usr/local/bin, or $HOME/bin without hardcoding any username.
-(def- wb-find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
 
 ;; Run command expecting exit code 0, returning combined output.
 (def- wb-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -54,19 +41,6 @@
       (t (wb-check label t)))))
 
 ;; Little-endian integer readers and binary builders.
-(def- rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
-(def- rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
-(def- rd-u64 ((b str) (p i64)) -> i64 (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
-(def- rd-cstr-end ((b str) (p i64) (lim i64)) -> i64
-  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (rd-cstr-end b (fx+ p 1) lim))))
-(def- rd-cstr ((b str) (p i64) (lim i64)) -> str
-  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (rd-cstr-end b p lim))))
-(def- enc-u16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
-(def- zero-bytes-loop ((sb any) (n i64)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes-loop (strbuf-push-byte! sb 0) (fx- n 1))))
-(def- zero-bytes ((n i64)) -> str (zero-bytes-loop (strbuf-new n) n))
-(def- words-to-bytes ((ws (list i64)) (acc (list str))) -> str
-  (if (null ws) (bytes-concat (reverse acc)) (words-to-bytes (cdr ws) (cons (bytes-u32 (car ws)) acc))))
 (def- patch-u32 ((s str) (off i64) (w i64)) -> str
   (cat (sub s 0 off) (bytes-u32 w) (sub s (fx+ off 4) (len s))))
 (def- patch-byte ((s str) (off i64) (v i64)) -> str
@@ -122,20 +96,13 @@
     (a64-scan-reg-hits code (fx+ pos 4) end r
       (if (a64-word-uses-reg-p (rd-u32 code pos) r) (fx+ hits 1) hits))))
 
-;; Locate ELF64 section header index by `wty` (>0) or section name `wnm`.
-(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (sto i64) (ste i64) (wty i64) (wnm str) (i i64)) -> i64
-  (if (fx>= i shnum) -1
-    (let* ((h (fx+ shoff (fx* i 64))) (ty (rd-u32 b (fx+ h 4))) (nm (rd-cstr b (fx+ sto (rd-u32 b h)) ste)))
-      (if (or (and (fx> wty 0) (fx= ty wty)) (and (fx> (len wnm) 0) (equal nm wnm))) i
-        (elf-find-sec b shoff shnum sto ste wty wnm (fx+ i 1))))))
-
 ;; Scan ELF64 `.symtab` returning `#(undef-cnt defs-map)`.
 (def- elf-scan-syms ((b str) (so i64) (es i64) (sto i64) (ste i64) (i i64) (n i64)
                      (uc i64) (dm (map str i64))) -> (vec any)
   (if (fx>= i n) (vec uc dm)
     (let* ((e (fx+ so (fx* i es))) (no (rd-u32 b e)) (bind (fxshr (byte b (fx+ e 4)) 4))
            (shndx (rd-u16 b (fx+ e 6))) (val (rd-u64 b (fx+ e 8)))
-           (nm (if (fx> no 0) (rd-cstr b (fx+ sto no) ste) ""))
+           (nm (if (fx> no 0) (cstr b (fx+ sto no) ste) ""))
            (glob-p (and (fx> no 0) (or (fx= bind 1) (fx= bind 2))))
            (und-p (and glob-p (fx= shndx 0)))
            (def-p (and glob-p (fx> shndx 0))))
@@ -178,7 +145,7 @@
 (def- macho-find-sec ((b str) (pos i64) (ord i64) (rem i64) (ws str) (wg str)) -> (? (vec i64))
   (cond
     ((fx<= rem 0) nil)
-    ((and (equal (rd-cstr b pos (fx+ pos 16)) ws) (equal (rd-cstr b (fx+ pos 16) (fx+ pos 32)) wg))
+    ((and (equal (cstr b pos (fx+ pos 16)) ws) (equal (cstr b (fx+ pos 16) (fx+ pos 32)) wg))
      (vec (rd-u32 b (fx+ pos 48)) (rd-u64 b (fx+ pos 40)) (rd-u32 b (fx+ pos 52))
           (rd-u32 b (fx+ pos 56)) (rd-u32 b (fx+ pos 60)) pos ord (rd-u64 b (fx+ pos 32))))
     (t (macho-find-sec b (fx+ pos 80) (fx+ ord 1) (fx- rem 1) ws wg))))
@@ -234,26 +201,8 @@
 ;; Pure-Alien AArch64 Mini-Linker & `qemu-aarch64` Runner
 ;; ---------------------------------------------------------------------------
 
-(def- a64-movz ((rd i64) (imm16 i64) (hw i64)) -> i64
-  (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
-(def- a64-movk ((rd i64) (imm16 i64) (hw i64)) -> i64
-  (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
-(def- a64-load-imm ((rd i64) (v int)) -> (list i64)
-  (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
-         (c0 (mod u 65536)) (c1 (mod (/ u 65536) 65536))
-         (c2 (mod (/ u 4294967296) 65536)) (c3 (mod (/ u 281474976710656) 65536))
-         (ws (list (a64-movz rd c0 0)))
-         (ws (if (not (= c1 0)) (append ws (list (a64-movk rd c1 1))) ws))
-         (ws (if (not (= c2 0)) (append ws (list (a64-movk rd c2 2))) ws)))
-    (if (not (= c3 0)) (append ws (list (a64-movk rd c3 3))) ws)))
-(def- a64-bl ((pc i64) (tgt i64)) -> i64 (fxor 2483027968 (fxand (fxshr (fx- tgt pc) 2) 67108863)))
-(def- a64-emit ((st (pair (list i64) i64)) (ws (list i64))) -> (pair (list i64) i64)
-  (if (null ws) st (a64-emit (cons (cons (car ws) (car st)) (fx+ (cdr st) 4)) (cdr ws))))
 (def- a64-emit-bl-off ((st (pair (list i64) i64)) (fn-off i64)) -> (pair (list i64) i64)
   (a64-emit st (list (a64-bl (fx+ 4198400 (cdr st)) (fx+ 4202496 fn-off)))))
-(def- a64-assert-eq ((want int) (code i64)) -> (list i64)
-  (append (a64-load-imm 11 want)
-          (list 3943366687 1409286272 (a64-movz 0 code 0) (a64-movz 8 94 0) 3556769793)))
 
 ;; Apply `.rela.text` `R_AARCH64_ADR_PREL_PG_HI21` (275) + `R_AARCH64_ADD_ABS_LO12_NC` (277) against `.rodata` at `ro-va`.
 (def- apply-a64-ro-relas ((obj str) (roff i64) (rend i64) (text-va i64) (ro-va i64) (tcode str)) -> str
@@ -537,7 +486,7 @@
          (st (a64-emit st (a64-load-imm 0 a0)))
          (st (if has-a1 (a64-emit st (a64-load-imm 1 a1)) st))
          (st (a64-emit-bl-off st fn-off))
-         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+         (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
          (elf (cat d "/a64_trap_" (str fn-off) "_" (str a0) ".elf")))
     (write-a64-elf-ro elf (reverse (car st)) tcode robytes "")
     (let* ((r (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; \"$1\" \"$2\"" "_" qemu elf) ""))
@@ -607,7 +556,7 @@
                (st (a64-emit st (append (a64-load-imm 0 5242880) (append (a64-load-imm 1 88) (a64-load-imm 2 28)))))
                (st (a64-emit-bl-off st (get dm "test_imm28_18_and_11stores")))
                (st (a64-emit st (a64-assert-eq 42028 10)))
-               (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+               (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
                (elf (cat d "/a64_b1_live.elf")))
           (write-a64-elf-ro elf (reverse (car st)) tcode robytes (zero-bytes 128))
           (wb-ok "B1 aarch64-none live qemu-aarch64 exec (local-buf, .rodata, div/rem, hex, crc32c, continue, cond, 11-stores)"
@@ -732,7 +681,7 @@
                (st (a64-emit st (a64-load-imm 0 2)))
                (st (a64-emit-bl-off st 32))
                (st (a64-emit st (a64-assert-eq 33 1)))
-               (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+               (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
                (elf (cat d "/a64_flat_pic32.elf")))
           (write-a64-elf-ro elf (reverse (car st)) (cat (zero-bytes 32) fbytes) "" "")
           (wb-ok "B1 aarch64-none live qemu-aarch64 exec of flat --out-bin .rodata at non-page-aligned 0x402020"
@@ -1480,11 +1429,6 @@
     (wb-extract-defs src (cdr names)
       (strbuf-push-str! (strbuf-push-str! sb (wb-extract-def src (car names))) "\n"))))
 
-;; Count non-overlapping occurrences of `needle` in `hay`.
-(def- wb-count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((p (string-find hay needle pos)))
-    (if (fx< p 0) acc (wb-count-substr hay needle (fx+ p (len needle)) (fx+ acc 1)))))
-
 ;; Run Suite 7e: Pin `-O2 --emit-air-l` on the live Mach-O audit & flat-PIC `.rodata` closure from `src/obj/xa_obj_macho.aln`
 ;; so re-introducing `map-keys` or copying `i64-vec-set` is deterministically caught (`15` FBIP, `0` copy, `0` map-keys).
 (def- run-suite-macho-air-l-pin ((alien str) (d str)) -> bool (!io !fs !exec)
@@ -1514,10 +1458,10 @@
          (pf (cat d "/macho_air_l_pin.aln"))
          (_w (write-file pf (cat stubs (wb-extract-defs msrc defs (strbuf-new 8192)) probe)))
          (air (wb-ok "B1 Mach-O audit & flat-PIC -O2 --emit-air-l" (list alien "-O2" "--file" pf "--emit-air-l")))
-         (n-fbip (wb-count-substr air "rt_fbip_i64_vec_set" 0 0))
-         (n-copy (wb-count-substr air "rt_b_i64_vec_set" 0 0))
-         (n-keys (wb-count-substr air "rt_b_map_keys" 0 0))
-         (n-fold (wb-count-substr air "rt_b_map_fold" 0 0)))
+         (n-fbip (count-substr-from air "rt_fbip_i64_vec_set" 0 0))
+         (n-copy (count-substr-from air "rt_b_i64_vec_set" 0 0))
+         (n-keys (count-substr-from air "rt_b_map_keys" 0 0))
+         (n-fold (count-substr-from air "rt_b_map_fold" 0 0)))
     (wb-check (cat "B1 Mach-O -O2 AIR-L pin: 15 rt_fbip_i64_vec_set, 0 rt_b_i64_vec_set, 0 rt_b_map_keys, >=3 rt_b_map_fold (got fbip="
                    (str n-fbip) ", copy=" (str n-copy) ", keys=" (str n-keys) ", fold=" (str n-fold) ")")
       (and (fx= n-fbip 15) (fx= n-copy 0) (fx= n-keys 0) (fx>= n-fold 3)))
@@ -1532,11 +1476,12 @@
         (list alien "--target" "x86-64-none" "--file" f "--out-obj" o))
       (run-neg-cases alien d (cdr cs) (fx+ i 1)))))
 
+;; Suite entrypoint: run every Wave B1 Typed Alien-S check; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((alien (wb-bin "ALIEN_BIN" "build/alien"))
-        (comp (wb-bin "COMPILER" "build/alien-compiler"))
-        (irv (wb-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
-        (qemu (wb-find-qemu)))
+  (let ((alien (env-file-or "ALIEN_BIN" "build/alien"))
+        (comp (env-file-or "COMPILER" "build/alien-compiler"))
+        (irv (env-file-or "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+        (qemu (find-qemu-usr-local)))
     (sh/with-temp-dir "alien-s-wave-b1"
       (lambda ((d str)) -> i64
         (let ((src-f (cat d "/wave_b1.aln")))

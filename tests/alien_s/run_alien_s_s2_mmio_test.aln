@@ -5,11 +5,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+(import alien_s_kit :only (env-nonempty clear-mirs mir-pass-trailer-p))
 
 ;; Invoke an exported function on the compiled self-test driver under a bounded timeout and require `"ok"`.
 (def run-driver-ok ((st-bin str) (fn-name str) (args-str str)) -> bool (!fs-ro !io !exec)
@@ -250,30 +246,13 @@
 (def- d4a-mir-cases () -> (list (pair str i64))
   (list (cons "d4a_x64" 3) (cons "d4a_a64" 3)))
 
-;; Unlink even dangling symlinks so leftovers in a reused work directory cannot satisfy the gate.
-(def- clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
-  (if (null xs) t
-    (let ((p (cat work "/" (car (car xs)) ".mir")))
-      (if (and (sys-lstat p) (not (sys-unlink p)))
-        (progn (print-err (cat "FAIL: cannot clear stale MIR " p)) nil)
-        (clear-mirs work (cdr xs))))))
-
 ;; Check the exact MIR count in the verifier trailer, not a substring of the file name or count.
-;; Exact `--air-file` format (tools/xa_ir_verify.aln):
-;; "IR-VERIFY PASS (<ms> ms): air-file=<path> air_fns=<N> mir_fns=<N> mir_insts=<N>"
-;; Parsing from the right keeps `air_fns=`, `mir_fns=`, and `mir_insts=` exact even if `<path>` has spaces.
 (def- verify-mir ((verifier str) (p str) (want i64)) -> bool (!fs-ro !io !exec)
   (if (not (sh/file-p p))
     (progn (print-err (cat "FAIL: missing S2 MIR dump " p)) nil)
     (let* ((r (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
-           (out (s/rstrip-nl (at r 1)))
-           (fields (reverse (s/split-ws out))))
-      (if (and (fx= (at r 0) 0) (fx< (string-find out "\n" 0) 0)
-               (s/starts-with out "IR-VERIFY PASS (")
-               (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
-               (s/starts-with (car fields) "mir_insts=")
-               (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
-               (s/starts-with (car (cdr (cdr fields))) "air_fns="))
+           (out (s/rstrip-nl (at r 1))))
+      (if (mir-pass-trailer-p (at r 0) out want)
         (progn (print out) t)
         (progn (print-err (cat "FAIL: S2 strict MIR " p " (wanted " (str want) " fns): " out (at r 2))) nil)))))
 
@@ -289,13 +268,7 @@
     (progn (print-err (cat "FAIL: missing D4a MIR dump " p)) nil)
     (let* ((r-ok (sh/exec-timeout 30 nil (list verifier "--air-file" p) ""))
            (out (s/rstrip-nl (at r-ok 1)))
-           (fields (reverse (s/split-ws out)))
-           (pos-ok (and (fx= (at r-ok 0) 0) (fx< (string-find out "\n" 0) 0)
-                        (s/starts-with out "IR-VERIFY PASS (")
-                        (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
-                        (s/starts-with (car fields) "mir_insts=")
-                        (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
-                        (s/starts-with (car (cdr (cdr fields))) "air_fns=")))
+           (pos-ok (mir-pass-trailer-p (at r-ok 0) out want))
            (r-neg (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
            (neg-txt (cat (at r-neg 1) (at r-neg 2)))
            (neg-ok (and (not (fx= (at r-neg 0) 0)) (>= (string-find neg-txt "--strict-unpriv" 0) 0))))

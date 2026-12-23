@@ -10,6 +10,7 @@
 ;;;      matches native x86-64 bit-for-bit.
 
 (import sh :as sh)
+(import runner_fixtures :only (has-substr-p))
 
 ;; Print one pass/fail check line and return 0 on pass or 1 on failure.
 (def- check ((ok bool) (msg str)) -> i64 !io
@@ -23,10 +24,6 @@
     (if (fx= (at res 0) 0)
       (at res 1)
       (error (cat label " failed (rc=" (str (at res 0)) "): " (at res 2) " | " (at res 1))))))
-
-;; Return true when needle occurs anywhere inside hay.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Build a --lib C-ABI source exercising media HW flags, CRC32C, and FFI buffer reads/writes.
 (def- lib-probe-src () -> str
@@ -121,23 +118,23 @@
                       (cat "objdump avx " tgt))
                     dis-hw))
          (f0 (if expect-auxval
-               (fx+ (check (and (has-sub dis-hw "getauxval") (has-sub dis-hw "getenv"))
+               (fx+ (check (and (has-substr-p dis-hw "getauxval") (has-substr-p dis-hw "getenv"))
                       (cat tgt " --lib rt_w1f_media_hw_flags/rt_crc32c_raw call getauxval+getenv"))
-                    (check (and (has-sub dis-hw "tbnz\tw0, #0x1")
-                                (or (has-sub dis-hw "tbnz\tw0, #0x4") (has-sub dis-hw "tst\tx0, #0x10"))
-                                (has-sub dis-hw "tbnz\tw0, #0x7"))
+                    (check (and (has-substr-p dis-hw "tbnz\tw0, #0x1")
+                                (or (has-substr-p dis-hw "tbnz\tw0, #0x4") (has-substr-p dis-hw "tst\tx0, #0x10"))
+                                (has-substr-p dis-hw "tbnz\tw0, #0x7"))
                       (cat tgt " --lib probes ASIMD (bit 1), PMULL (bit 4), and CRC32 (bit 7)")))
-               (check (not (has-sub dis-hw "getauxval"))
+               (check (not (has-substr-p dis-hw "getauxval"))
                  (cat tgt " --lib Mach-O uses static Apple HW baseline without getauxval"))))
-         (f1 (check (and (has-sub dis-mc "ldp\tq0, q1") (has-sub dis-mc "stp\tq0, q1")
+         (f1 (check (and (has-substr-p dis-mc "ldp\tq0, q1") (has-substr-p dis-mc "stp\tq0, q1")
                          (or (not expect-auxval)
-                             (and (has-sub dis-mc "<rt_w1f_u8_copy_avx_ret>")
-                                  (has-sub dis-avx "<rt_w1f_u8_copy_avx>")))
-                         (has-sub dis-avx "ldp\tq0, q1") (has-sub dis-avx "ldp\tq2, q3")
-                         (has-sub dis-avx "stp\tq0, q1") (has-sub dis-avx "stp\tq2, q3"))
+                             (and (has-substr-p dis-mc "<rt_w1f_u8_copy_avx_ret>")
+                                  (has-substr-p dis-avx "<rt_w1f_u8_copy_avx>")))
+                         (has-substr-p dis-avx "ldp\tq0, q1") (has-substr-p dis-avx "ldp\tq2, q3")
+                         (has-substr-p dis-avx "stp\tq0, q1") (has-substr-p dis-avx "stp\tq2, q3"))
                (cat tgt " --lib rt_ffi_memcpy_raw routes >64B to 64B NEON ldp/stp q0..q3 rt_w1f_u8_copy_avx loop")))
          (f2 (if expect-auxval
-               (check (or (has-sub dis-rb "<rt_w1f_u8_copy_avx_ret>") (has-sub dis-rb "<rt_ffi_memcpy_raw>"))
+               (check (or (has-substr-p dis-rb "<rt_w1f_u8_copy_avx_ret>") (has-substr-p dis-rb "<rt_ffi_memcpy_raw>"))
                  (cat tgt " --lib rt_ffi_read_bytes delegates to 64B NEON copy path"))
                0)))
     (fx+ f0 (fx+ f1 f2))))
@@ -151,9 +148,9 @@
               "compile --lib x86-64-linux-android"))
          (dis (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_pal_init_fsgsbase,rt_x64_detect_avx2_fma" obj)
                 "objdump x64 android")))
-    (fx+ (check (and (has-sub dis "getenv") (has-sub dis "rt_x64_detect_avx2_fma"))
+    (fx+ (check (and (has-substr-p dis "getenv") (has-substr-p dis "rt_x64_detect_avx2_fma"))
            "x86-64-linux-android --lib rt_pal_init_fsgsbase probes env and calls rt_x64_detect_avx2_fma")
-         (check (and (has-sub dis "cpuid") (has-sub dis "xgetbv") (has-sub dis "0x38000000"))
+         (check (and (has-substr-p dis "cpuid") (has-substr-p dis "xgetbv") (has-substr-p dis "0x38000000"))
            "x86-64-linux-android --lib rt_x64_detect_avx2_fma probes both F16C (0x38000000) and AVX2+FMA"))))
 
 ;; Locate an `llvm-objdump` binary via `LLVM_OBJDUMP`, `PATH`, `/opt/llvm/bin`, or versioned Ubuntu names.
@@ -195,12 +192,12 @@
                       (f3 (if (null qemu)
                             (progn
                               (print "[SKIP] QEMU AArch64 64B NEON FFI memcpy parity: qemu-aarch64 not found")
-                              (check (and (has-sub out-x64 "FFI_NEON=") (has-sub out-x64 "VEC=262")
-                                          (not (has-sub out-x64 "FFI_NEON=-1")))
+                              (check (and (has-substr-p out-x64 "FFI_NEON=") (has-substr-p out-x64 "VEC=262")
+                                          (not (has-substr-p out-x64 "FFI_NEON=-1")))
                                 (cat "x86-64 64B FFI memcpy (0..4097B unaligned + f64/i64 vecs): " out-x64)))
                             (let ((out-a64 (must-exec (list qemu a64-bin "--call" "main") "run live_a64")))
-                              (check (and (has-sub out-x64 "FFI_NEON=") (has-sub out-x64 "VEC=262")
-                                          (not (has-sub out-x64 "FFI_NEON=-1"))
+                              (check (and (has-substr-p out-x64 "FFI_NEON=") (has-substr-p out-x64 "VEC=262")
+                                          (not (has-substr-p out-x64 "FFI_NEON=-1"))
                                           (equal out-x64 out-a64))
                                 (cat "QEMU AArch64 64B NEON FFI memcpy (0..4097B unaligned + f64/i64 vecs) == x86-64: " out-a64))))))
                  (fx+ fdis f3))))))

@@ -3,8 +3,7 @@
 ;;; Verifies C-host init/call/reentrant-trap-unwind/transient-first-pthread-detach/TLS-destructor/fork-quiescence/
 ;;; shutdown under ASan+UBSan and Valgrind, plus x86-64 & AArch64 --emit-lib-rt --rt-from ABI link gating.
 
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import otel_test_kit :only (has-sub-p run-cmd check))
 
 (def- which-path ((prog str)) -> str !exec
   (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) ""))
@@ -13,16 +12,6 @@
 
 (def- which-p ((prog str)) -> bool !exec
   (fx> (len (which-path prog)) 0))
-
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec argv ""))
-         (rc (nth 0 res)) (out (nth 1 res)) (err (nth 2 res)))
-    (list rc out err (cat out err))))
-
-(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) fails)
-    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
 
 ;; Build a --lib --otel object, link with a C host testing transient first-pthread shard retirement, reentrant
 ;; export-c trap preservation of outer spans, TLS destructor, fork quiescence rejection + recovery, and Valgrind.
@@ -391,6 +380,38 @@
         (and (fx= (nth 0 crb) 0) (fx= (nth 0 grb) 0) (fx= (nth 0 rrb) 0))
         (cat (nth 3 crb) " " (nth 3 grb) " rc=" (str (nth 0 rrb))) fails))))
 
+;; Shared seccomp C-host text: the SIGSYS handler's -ENOSYS fallthrough, then install_bpf's handler setup and the
+;; BPF prefix that lets non-x86-64 and non-munmap syscalls through and loads the munmap length argument.
+(def- sigsys-enosys-bpf-prefix-c () -> str
+  (cat
+    "  uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;\n}\n"
+    "static int install_bpf(void) {\n"
+    "  struct sigaction sa; sa.sa_sigaction = sigsys_h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO;\n"
+    "  if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;\n"
+    "  struct sock_filter f[] = {\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),\n"
+    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0),\n"
+    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),\n"))
+
+;; Build asrc as a --lib --otel -O1 object (flags go before --lib), link it into C host csrc and run it, then check
+;; name; a host exit of 77 means seccomp is unavailable and is reported as [SKIP].
+(def- seccomp-host-check ((dir str) (tag str) (asrc str) (csrc str) (flags (list str)) (name str) (fails i64))
+  -> i64 (!io !fs !exec)
+  (let* ((ap (cat dir "/" tag ".aln")) (cp (cat dir "/" tag ".c")) (op (cat dir "/" tag ".o")) (bp (cat dir "/" tag))
+         (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
+         (cr (run-cmd (append (list "build/alien" "--file" ap) (append flags (list "--lib" "--otel" "-O1" "--out-obj" op)))))
+         (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
+         (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
+    (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
+      (progn (print (cat "[SKIP] " name ": seccomp unavailable")) fails)
+      (check name
+        (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
+        (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails))))
+
 ;; Verify failed-munmap restore of retained shard slot/byte budgets and extent dir/count/bytes across rollback.
 (def- test-lib-rollback-munmap-restore ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "gcc"))
@@ -441,18 +462,7 @@
                       "    if (g_deny_ex) { uc->uc_mcontext.gregs[REG_RAX] = -EPERM; return; }\n"
                       "    long r1 = syscall(SYS_munmap, addr, 32768); long r2 = syscall(SYS_munmap, addr + 32768, 32768);\n"
                       "    uc->uc_mcontext.gregs[REG_RAX] = (r1 == 0 && r2 == 0) ? 0 : -EPERM; return;\n  }\n"
-                      "  uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;\n}\n"
-                      "static int install_bpf(void) {\n"
-                      "  struct sigaction sa; sa.sa_sigaction = sigsys_h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO;\n"
-                      "  if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;\n"
-                      "  struct sock_filter f[] = {\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),\n"
-                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),\n"
-                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),\n"
-                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0),\n"
-                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),\n"
+                      (sigsys-enosys-bpf-prefix-c)
                       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 200704, 2, 0),\n"
                       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 65536, 1, 0),\n"
                       "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
@@ -484,17 +494,8 @@
                       "  if (alien_lib_thread_detach() != 0) return 6;\n"
                       "  if (alien_lib_shutdown() != 0) return 7;\n"
                       "  if ((int)g_ex_calls < 2) return 8;\n"
-                      "  return 0;\n}\n"))
-           (ap (cat dir "/rb_mm.aln")) (cp (cat dir "/rb_mm.c")) (op (cat dir "/rb_mm.o")) (bp (cat dir "/rb_mm"))
-           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
-           (cr (run-cmd (list "build/alien" "--file" ap "--lib" "--otel" "-O1" "--out-obj" op)))
-           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
-           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
-      (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
-        (progn (print "[SKIP] lib-init-rollback-munmap-restore: seccomp unavailable") fails)
-        (check "lib-init-rollback-munmap-restore"
-          (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
-          (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails)))))
+                      "  return 0;\n}\n")))
+      (seccomp-host-check dir "rb_mm" asrc csrc nil "lib-init-rollback-munmap-restore" fails))))
 
 ;; Verify that partial shard-unmap failure during `alien_lib_shutdown()` after cross-worker ACR span completion
 ;; across 24 workers preserves `gp+480` (retired_active_spans), `gp+352` (hi_slots_used), and surviving `ready[i]`
@@ -557,18 +558,7 @@
                       "    if (rc == 0 && !g_deny_partial && g_sh_denied > 0) g_sh_reclaimed++;\n"
                       "    uc->uc_mcontext.gregs[REG_RAX] = rc; return;\n"
                       "  }\n"
-                      "  uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;\n}\n"
-                      "static int install_bpf(void) {\n"
-                      "  struct sigaction sa; sa.sa_sigaction = sigsys_h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO;\n"
-                      "  if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;\n"
-                      "  struct sock_filter f[] = {\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),\n"
-                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),\n"
-                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),\n"
-                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0),\n"
-                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
-                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),\n"
+                      (sigsys-enosys-bpf-prefix-c)
                       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2101248, 3, 0),\n"
                       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1576960, 2, 0),\n"
                       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1052672, 1, 0),\n"
@@ -593,17 +583,8 @@
                       "  if ((int)g_sh_reclaimed < denied) return 5;\n"
                       "  if (alien_lib_thread_detach() != 0) return 6;\n"
                       "  if (alien_lib_shutdown() != 0) return 7;\n"
-                      "  return 0;\n}\n"))
-           (ap (cat dir "/ps_mm.aln")) (cp (cat dir "/ps_mm.c")) (op (cat dir "/ps_mm.o")) (bp (cat dir "/ps_mm"))
-           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
-           (cr (run-cmd (list "build/alien" "--file" ap "--acr" "--lib" "--otel" "-O1" "--out-obj" op)))
-           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
-           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
-      (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
-        (progn (print "[SKIP] lib-shutdown-partial-shard-unmap-recovery: seccomp unavailable") fails)
-        (check "lib-shutdown-partial-shard-unmap-recovery"
-          (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
-          (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails)))))
+                      "  return 0;\n}\n")))
+      (seccomp-host-check dir "ps_mm" asrc csrc (list "--acr") "lib-shutdown-partial-shard-unmap-recovery" fails))))
 
 ;; Entry point running all Wave 2 --lib lifecycle and shared-rt ABI tests.
 (def xa-cli-main () (!io !fs !exec)

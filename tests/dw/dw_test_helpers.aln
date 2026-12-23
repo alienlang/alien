@@ -1,0 +1,224 @@
+;;; tests/dw/dw_test_helpers.aln -- Shared scaffolding for the tests/dw suites (a helper module, not a suite itself).
+;;; Suites import it as `(import dw_test_helpers :as th)`. The schema, row, Result and check helpers are pure and typed,
+;;; so they compile under the strict suites' --strict-types --caps none; the host-tool helpers are only reached from
+;;; the wasm32 suites. Every helper keeps the exact behavior (results, errors, printed lines) of the copies it replaced.
+
+(module dw_test_helpers
+  (import result :as res)
+  (import sh :as sh)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (export schema-or-die schema-or-err ok-or-die ok-or-err ok-or-ctx ok-len-p ok-empty-p ensure
+          err-invalid-arg-p err-type-p err-corrupt-p err-io-p err-overflow-p err-unsupported-p err-step-limit-p
+          err-too-large-p check repeat-str rows-str row-list rows-pvec one-chunk-table id-g-v-table table-dec
+          expect-got reject-got
+          rtrim find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime)
+
+  ;; Build a schema with no primary key from a column list, raising ctx when dw-make-schema rejects it.
+  (def schema-or-die ((name str) (cols (list s/DwColDef)) (ctx str)) -> s/DwSchema
+    (match (s/dw-make-schema name (s/dw-pvec-from-list cols) (pvec-empty)) ((res/Ok x) x) ((res/Err _) (error ctx))))
+
+  ;; Build a schema with no primary key from a column list, raising the DwErr message when dw-make-schema rejects it.
+  (def schema-or-err ((name str) (cols (list s/DwColDef))) -> s/DwSchema
+    (match (s/dw-make-schema name (s/dw-pvec-from-list cols) (pvec-empty))
+      ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+
+  ;; Unwrap an Ok value, raising ctx on any error.
+  (def (ok-or-die a e) ((r (res/Result a e)) (ctx str)) -> a
+    (match r ((res/Ok x) x) ((res/Err _) (error ctx))))
+
+  ;; Unwrap an Ok value, raising the DwErr message on failure.
+  (def (ok-or-err a) ((r (res/Result a s/DwErr))) -> a
+    (match r ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+
+  ;; Unwrap an Ok value, raising "<ctx>: <DwErr message>" on failure.
+  (def (ok-or-ctx a) ((r (res/Result a s/DwErr)) (ctx str)) -> a
+    (match r ((res/Ok x) x) ((res/Err e) (error (cat ctx ": " (s/dw-err-msg e))))))
+
+  ;; True iff r is Ok with exactly n elements.
+  (def (ok-len-p a e) ((r (res/Result (list a) e)) (n i64)) -> bool
+    (match r ((res/Ok xs) (fx= (len xs) n)) (_ nil)))
+
+  ;; True iff r is Ok with an empty list.
+  (def (ok-empty-p a e) ((r (res/Result (list a) e))) -> bool
+    (match r ((res/Ok xs) (null xs)) (_ nil)))
+
+  ;; t when ok holds, else raise msg.
+  (def ensure ((ok bool) (msg str)) -> bool (if ok t (error msg)))
+
+  ;; True iff r failed with DwErrInvalidArg.
+  (def (err-invalid-arg-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrTypeError.
+  (def (err-type-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrTypeError _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrCorrupt.
+  (def (err-corrupt-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrIo.
+  (def (err-io-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrIo _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrOverflow.
+  (def (err-overflow-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrOverflow _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrUnsupported.
+  (def (err-unsupported-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrUnsupported _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrStepLimit.
+  (def (err-step-limit-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrStepLimit _)) t) (_ nil)))
+
+  ;; True iff r failed with DwErrValueTooLarge.
+  (def (err-too-large-p a) ((r (res/Result a s/DwErr))) -> bool
+    (match r ((res/Err (s/DwErrValueTooLarge _)) t) (_ nil)))
+
+  ;; s repeated n times, built in one strbuf.
+  (def repeat-str ((s str) (n i64)) -> str (repeat-str-into s n (strbuf-new (if (fx> n 0) (fx* n (len s)) 0))))
+
+  ;; s pushed n more times onto sb, as one string.
+  (def- repeat-str-into ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-into s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Format one result row r[i..] as comma-separated values appended to acc, in one concatenation.
+  (def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
+    (bytes-concat (cons acc (reverse (row-parts r i nil)))))
+
+  ;; Reversed pieces of r[i..]: each value string, preceded by a comma unless it is at index 0.
+  (def- row-parts ((r (pvec s/DwVal)) (i i64) (rev (list str))) -> (list str)
+    (if (fx>= i (pvec-len r)) rev
+      (row-parts r (fx+ i 1) (cons (s/dw-val-to-str (pvec-ref r i)) (if (fx= i 0) rev (cons "," rev))))))
+
+  ;; Format a result as [row][row]... appended to acc, in one concatenation.
+  (def rows-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+    (bytes-concat (cons acc (reverse (rows-parts rs nil)))))
+
+  ;; Reversed "[", row text, "]" pieces for each row of rs, consed onto rev.
+  (def- rows-parts ((rs (list (pvec s/DwVal))) (rev (list str))) -> (list str)
+    (if (null rs) rev (rows-parts (cdr rs) (cons "]" (cons (row-str (car rs) 0 "") (cons "[" rev))))))
+
+  ;; Rows (pvecs) built from a list of value lists, kept in order.
+  (def row-list ((rows (list (list s/DwVal)))) -> (list (pvec s/DwVal))
+    (reverse (row-list-rev rows nil)))
+
+  ;; Reversed rows built from the value lists rows, consed onto acc.
+  (def- row-list-rev ((rows (list (list s/DwVal))) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (null rows) acc (row-list-rev (cdr rows) (cons (s/dw-pvec-from-list (car rows)) acc))))
+
+  ;; Pvec of rows built from a list of value lists (the shape dw-build-table-from-rows takes).
+  (def rows-pvec ((rows (list (list s/DwVal)))) -> (pvec (pvec s/DwVal))
+    (s/dw-pvec-from-list (row-list rows)))
+
+  ;; Single-stripe, single-chunk table of n rows over sc from its column chunks (no SBBF hashing).
+  (def one-chunk-table ((sc s/DwSchema) (n i64) (cols (list c/DwColChunk))) -> c/DwTable
+    (let* ((ch (c/make-dwchunk n (s/dw-pvec-from-list cols)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))
+      (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))
+
+  ;; Build one three-column row.
+  (def- row3 ((a s/DwVal) (b s/DwVal) (d s/DwVal)) -> (pvec s/DwVal)
+    (s/dw-pvec-from-list (list a b d)))
+
+  ;; Table <tname>(id<sfx> i64, g<sfx> i32 nullable, v<sfx> f64 nullable) of the round-54/56 AlienQL suites, with a
+  ;; NULL group, a NULL value and a 61-bit extreme id.
+  (def id-g-v-table ((tname str) (sfx str)) -> c/DwTable
+    (let ((sc (schema-or-die tname (list (s/make-dwcoldef (cat "id" sfx) (s/DwI64) nil)
+                                         (s/make-dwcoldef (cat "g" sfx) (s/DwI32) t)
+                                         (s/make-dwcoldef (cat "v" sfx) (s/DwF64) t))
+                             (cat "schema " tname))))
+      (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+        (s/dw-pvec-from-list
+          (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
+                (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
+                (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
+                (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
+                (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
+                (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
+        0)))
+
+  ;; Table d(price dec64(scale)) holding the single value v.
+  (def table-dec ((scale i64) (v i64)) -> c/DwTable
+    (let ((sc (schema-or-die "d" (list (s/make-dwcoldef "price" (s/DwDec64 scale) nil)) "schema d")))
+      (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+        (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 v scale))))) 0)))
+
+  ;; Assert one AlienQL result string got, raising "<label>: <aql> => <got> (want <want>)" on mismatch.
+  (def expect-got ((label str) (aql-str str) (got str) (want str)) -> bool
+    (if (equal got want) t (error (cat label ": " aql-str " => " got " (want " want ")"))))
+
+  ;; Assert an AlienQL result string got fails closed with a message starting with prefix.
+  (def reject-got ((label str) (aql-str str) (got str) (prefix str)) -> bool
+    (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
+      (error (cat label ": " aql-str " => " got " (want " prefix "...)"))))
+
+  ;; s[0..n) without its trailing LF, CR, space and tab bytes.
+  (def- trim-end ((s str) (n i64)) -> str
+    (if (fx<= n 0) ""
+      (let ((b (byte s (fx- n 1))))
+        (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9)) (trim-end s (fx- n 1)) (sub s 0 n)))))
+
+  ;; s without trailing whitespace.
+  (def rtrim ((s str)) -> str (trim-end s (len s)))
+
+  ;; True iff needle occurs in hay.
+  (def- contains-p ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+  ;; `$HOME/bin/name` when HOME is absolute and the file passes sh/safe-exe-p, else "".
+  (def- home-bin-tool ((name str)) -> str (!fs-ro !exec)
+    (let ((home (sh/getenv "HOME")))
+      (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
+        ""
+        (let ((p (sh/path-join home (cat "bin/" name))))
+          (if (sh/safe-exe-p p) p "")))))
+
+  ;; Index of the `:` that ends the PATH entry starting at byte `i`, or `(len p)`.
+  (def- path-entry-end ((p str) (i i64)) -> i64
+    (if (and (fx< i (len p)) (not (fx= (byte p i) 58)))
+      (path-entry-end p (fx+ i 1))
+      i))
+
+  ;; First `dir/name` passing sh/safe-exe-p over the absolute entries of `p` from byte `i`, in order, or "".
+  (def- scan-path ((p str) (name str) (i i64)) -> str (!fs-ro !exec)
+    (if (fx>= i (len p))
+      ""
+      (let* ((e (path-entry-end p i))
+             (dir (sub p i e))
+             (cand (if (or (fx= (len dir) 0) (not (fx= (byte dir 0) 47))) "" (cat dir "/" name))))
+        (if (sh/safe-exe-p cand) cand (scan-path p name (fx+ e 1))))))
+
+  ;; Path of host tool name from a vetted PATH entry (in PATH order) or a vetted $HOME/bin, or "" when it is absent.
+  (def find-tool ((name str)) -> str (!fs-ro !exec)
+    (let* ((path (sh/getenv "PATH"))
+           (p (if (stringp path) (scan-path path name 0) "")))
+      (if (fx> (len p) 0) p (home-bin-tool name))))
+
+  ;; Byte size of the file at path (via wc -c), or -1 on failure.
+  (def file-size-bytes ((path str)) -> i64 (!exec)
+    (let* ((r (sys-exec (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")) ""))
+           (s (rtrim (at r 1))))
+      (if (and (fx= (at r 0) 0) (fx> (len s) 0)) (int s) -1)))
+
+  ;; Deterministic gzip -9 -n size of the file at path, or -1 on failure.
+  (def gzip9n-size-bytes ((path str)) -> i64 (!exec)
+    (let* ((r (sys-exec (list "sh" "-c" (cat "gzip -9 -n -c \"" path "\" | wc -c | tr -d ' '")) ""))
+           (s (rtrim (at r 1))))
+      (if (and (fx= (at r 0) 0) (fx> (len s) 0)) (int s) -1)))
+
+  ;; Run JS verifier js-path on wasm-path under runtime bin, printing one [SKIP]/[PASS]/[FAIL] line for label;
+  ;; returns 0 on pass or skip, 1 when the run fails or its stdout lacks marker.
+  (def run-wasm-runtime ((label str) (bin str) (js-path str) (wasm-path str) (marker str)) -> i64 (!exec !io)
+    (if (fx= (len bin) 0)
+      (progn (print (cat "[SKIP] " label ": runtime not found")) 0)
+      (let* ((r (sys-exec (list bin js-path wasm-path) ""))
+             (rc (at r 0)) (out (rtrim (at r 1))) (err (rtrim (at r 2))))
+        (if (and (fx= rc 0) (contains-p out marker))
+          (progn (print (cat "[PASS] " label ": " out)) 0)
+          (progn (print (cat "[FAIL] " label ": rc=" (str rc) " out=" out " err=" err)) 1)))))
+
+  ;; Suite group verdict: 1 when ok, else print "FAIL: <name>" and return 0.
+  (def check ((name str) (ok bool)) -> i64 (!io) (if ok 1 (progn (print "FAIL:" name) 0))))

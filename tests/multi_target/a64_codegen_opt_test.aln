@@ -7,59 +7,48 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-
-;; Record a pass/fail/skip check result into state tuple (pass fail skip).
-(def- ac-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k))
-      ((equal tag "FAIL") (list p (fx+ f 1) k))
-      (t (list p f (fx+ k 1))))))
+(import runner_fixtures :only (safe-home-exe command-v-or-home))
+(import mt_test_helpers :only (exec-sh record-tag3))
 
 ;; Assert boolean ok and record PASS or FAIL with detail message.
 (def- ac-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (ac-record st "PASS" label)
-    (ac-record st "FAIL" (cat label ": " detail))))
-
-;; Run a shell command and return (rc stdout stderr).
-(def- ac-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
+    (record-tag3 st "PASS" label)
+    (record-tag3 st "FAIL" (cat label ": " detail))))
 
 ;; Find an objdump binary that supports AArch64 disassembly, or return "".
 (def- ac-find-objdump () -> str !exec
-  (let ((r (ac-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
+  (let ((r (exec-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
 ;; Find an objdump binary that supports AArch64 Mach-O disassembly (multi-format GNU objdump or llvm-objdump), or return "".
 (def- ac-find-macho-objdump ((od str)) -> str !exec
-  (let ((r (ac-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
+  (let ((r (exec-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
                        "for b in llvm-objdump /opt/llvm/bin/llvm-objdump /usr/bin/llvm-objdump; do "
                        "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --version 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; done"))))
     (s/trim (nth 1 r))))
 
-;; Find a qemu-aarch64 binary in $HOME/bin, $HOME/.local/bin, or PATH, or return "".
-(def- ac-find-qemu () -> str !exec
-  (let ((r (ac-sh "for b in \"$HOME/bin/qemu-aarch64\" \"$HOME/.local/bin/qemu-aarch64\" qemu-aarch64; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
-    (s/trim (nth 1 r))))
+;; Find a qemu-aarch64 binary in a vetted $HOME/bin or $HOME/.local/bin, else on PATH, or return "".
+(def- ac-find-qemu () -> str (!fs-ro !exec)
+  (let ((h (safe-home-exe (list "bin/qemu-aarch64" ".local/bin/qemu-aarch64"))))
+    (if (null h) (command-v-or-home "qemu-aarch64" nil) h)))
 
 ;; Count occurrences of an AArch64 mnemonic token in objdump -d output of path.
 (def- ac-count-mnem ((od str) (path str) (mnem str)) -> i64 !exec
   (let* ((cmd (cat "\"" od "\" -d \"" path "\" | awk '$3 == \"" mnem "\" {c++} END {print c+0}'"))
-         (r (ac-sh cmd))
+         (r (exec-sh cmd))
          (txt (s/trim (nth 1 r))))
     (if (fx= (len txt) 0) 0 (int txt))))
 
 ;; Return true if objdump -d output of path matches extended regex pat.
 (def- ac-disasm-has-p ((od str) (path str) (pat str)) -> bool !exec
-  (let ((r (ac-sh (cat "\"" od "\" -d \"" path "\" | grep -Eq '" pat "'"))))
+  (let ((r (exec-sh (cat "\"" od "\" -d \"" path "\" | grep -Eq '" pat "'"))))
     (fx= (nth 0 r) 0)))
 
 ;; Verify bit-for-bit encodings of all LSE atomics and fmsub via xa-be-a64-emit-raw-elf-nfs + objdump.
 (def- ac-test-encodings ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
   (if (fx= (len od) 0)
-    (ac-record st "SKIP" "LSE + fmsub encoding objdump check: aarch64 objdump not found")
+    (record-tag3 st "SKIP" "LSE + fmsub encoding objdump check: aarch64 objdump not found")
     (let* ((ir-file (cat tmp "/enc_probe.aln"))
            (probe (cat tmp "/enc_probe.elf"))
            (ir-src (cat "(lbl \"_start\")\n"
@@ -74,7 +63,7 @@
            (s0 (ac-check st "emit LSE + fmsub encoding probe ELF" (fx= (nth 0 r) 0) (nth 2 r))))
       (if (not (fx= (nth 0 r) 0))
         s0
-        (let* ((d (nth 1 (ac-sh (cat "\"" od "\" -D -b binary -m aarch64 \"" probe "\""))))
+        (let* ((d (nth 1 (exec-sh (cat "\"" od "\" -D -b binary -m aarch64 \"" probe "\""))))
                (ok-cas (and (not (fx< (string-find d "casal\tx1, x2, [x3]" 0) 0))
                             (not (fx< (string-find d "casal\tw1, w2, [x3]" 0) 0))
                             (not (fx< (string-find d "casalh\tw1, w2, [x3]" 0) 0))
@@ -148,22 +137,22 @@
          (s0 (ac-check st "compile AIR-L l.fmsub (f64 + f32) to AArch64 ELF" (fx= (nth 0 r) 0) (nth 2 r))))
     (if (not (fx= (nth 0 r) 0))
       s0
-      (let* ((_ch (ac-sh (cat "chmod +x \"" elf "\"")))
+      (let* ((_ch (exec-sh (cat "chmod +x \"" elf "\"")))
              (s1 (if (fx= (len od) 0)
-                   (ac-record s0 "SKIP" "fmsub ELF disassembly: aarch64 objdump not found")
-                   (let* ((d (nth 1 (ac-sh (cat "\"" od "\" -D -b binary -m aarch64 \"" elf "\""))))
+                   (record-tag3 s0 "SKIP" "fmsub ELF disassembly: aarch64 objdump not found")
+                   (let* ((d (nth 1 (exec-sh (cat "\"" od "\" -D -b binary -m aarch64 \"" elf "\""))))
                           (ok (and (not (fx< (string-find d "fmsub\td" 0) 0))
                                    (not (fx< (string-find d "fmsub\ts" 0) 0)))))
                      (ac-check s0 "fmsub d/s emitted in compiled AArch64 ELF" ok "missing fmsub in disasm")))))
         (if (fx= (len qemu) 0)
-          (ac-record s1 "SKIP" "fmsub QEMU fused-precision execution: qemu-aarch64 not found")
+          (record-tag3 s1 "SKIP" "fmsub QEMU fused-precision execution: qemu-aarch64 not found")
           (let ((qr (sys-exec (list qemu elf) "")))
             (ac-check s1 "AArch64 fmsub exact 2^-54 cancellation + non-symmetric f64/f32 under QEMU"
               (fx= (nth 0 qr) 42) (cat "exit=" (str (nth 0 qr))))))))))
 
 ;; Return true when the host x86-64 CPU advertises the FMA3 `fma` feature flag in `/proc/cpuinfo`.
 (def- ac-host-has-fma-p () -> bool !exec
-  (fx= (nth 0 (ac-sh "grep -qw fma /proc/cpuinfo 2>/dev/null")) 0))
+  (fx= (nth 0 (exec-sh "grep -qw fma /proc/cpuinfo 2>/dev/null")) 0))
 
 ;; Verify cross-target l.fmsub parity on x86-64 (FMA3 + SSE2 fallback), alien-ir-verify, and alien-air-eval.
 (def- ac-test-fmsub-x64-and-tools ((st any) (tmp str)) -> any (!io !fs !exec)
@@ -198,9 +187,9 @@
                              "--aln-file-arg" x64-sse-in "--out-elf" x64-sse-elf) ""))
          (s0 (ac-check st "compile AIR-L l.fmsub to x86-64 ELF (FMA3 + SSE2 paths)"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)) (cat (nth 2 r1) " " (nth 2 r2))))
-         (_ch (ac-sh (cat "chmod +x \"" x64-fma-elf "\" \"" x64-sse-elf "\"")))
+         (_ch (exec-sh (cat "chmod +x \"" x64-fma-elf "\" \"" x64-sse-elf "\"")))
          (s1 (if (not (ac-host-has-fma-p))
-               (ac-record s0 "SKIP" "x86-64 FMA3 l.fmsub execution: host /proc/cpuinfo lacks fma")
+               (record-tag3 s0 "SKIP" "x86-64 FMA3 l.fmsub execution: host /proc/cpuinfo lacks fma")
                (let ((e1 (if (fx= (nth 0 r1) 0) (sys-exec (list x64-fma-elf) "") (list 1 "" "not built"))))
                  (ac-check s0 "x86-64 FMA3 l.fmsub exact 2^-54 cancellation + non-symmetric f64/f32"
                    (fx= (nth 0 e1) 42) (cat "exit=" (str (nth 0 e1)))))))
@@ -252,14 +241,14 @@
                (cat (nth 2 r1) " " (nth 2 r2))))
          (mod (ac-find-macho-objdump od))
          (s1 (if (fx= (len mod) 0)
-               (ac-record s0 "SKIP" "ACR aarch64-apple-darwin LSE override disassembly: Mach-O objdump not found")
+               (record-tag3 s0 "SKIP" "ACR aarch64-apple-darwin LSE override disassembly: Mach-O objdump not found")
                (let ((dr (sys-exec (list mod "-d" dar-acr) ""))
                      (cd (ac-lse-llsc-counts mod dar-acr)))
                  (ac-check s0 "ACR aarch64-apple-darwin --lib --no-a64-lse emits 0 LSE (LL/SC only)"
                    (and (fx= (nth 0 dr) 0) (fx= (nth 0 cd) 0) (fx> (nth 1 cd) 0))
                    (cat "rc=" (str (nth 0 dr)) " lse=" (str (nth 0 cd)) " llsc=" (str (nth 1 cd))))))))
     (if (fx= (len od) 0)
-      (ac-record s1 "SKIP" "ACR aarch64-linux-android LSE override disassembly counts: aarch64 objdump not found")
+      (record-tag3 s1 "SKIP" "ACR aarch64-linux-android LSE override disassembly counts: aarch64 objdump not found")
       (let ((ca (ac-lse-llsc-counts od and-acr)))
         (ac-check s1 "ACR aarch64-linux-android --lib --a64-lse emits LSE (> 0)"
           (fx> (nth 0 ca) 0)
@@ -277,15 +266,15 @@
          (r18 (sys-exec (list "build/alien" "-O2" "--target" "aarch64-apple-ios" "--minos" "18.0" "--lib" "--out-obj" ios18-o "--file" src) ""))
          (r2 (sys-exec (list "build/alien" "-O2" "--target" "aarch64-apple-ios" "--minos" "26.0" "--lib" "--out-obj" ios26-o "--file" src) ""))
          (r3 (sys-exec (list "build/alien" "-O2" "--target" "aarch64-apple-darwin" "--no-a64-lse" "--out-obj" dno-o "--file" src) ""))
-         (r4 (ac-sh (cat "ALIEN_A64_LSE=0 build/alien -O2 --target aarch64-apple-darwin --out-obj \"" denv0-o "\" --file \"" src "\"")))
-         (r5 (ac-sh (cat "ALIEN_A64_LSE=0 build/alien -O2 --target aarch64-apple-darwin --a64-lse --out-obj \"" dovr-o "\" --file \"" src "\"")))
+         (r4 (exec-sh (cat "ALIEN_A64_LSE=0 build/alien -O2 --target aarch64-apple-darwin --out-obj \"" denv0-o "\" --file \"" src "\"")))
+         (r5 (exec-sh (cat "ALIEN_A64_LSE=0 build/alien -O2 --target aarch64-apple-darwin --a64-lse --out-obj \"" dovr-o "\" --file \"" src "\"")))
          (s0 (ac-check st "build ios-16/ios-18/ios-26/darwin-no-lse/darwin-env0/cli-override objects"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r18) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0) (fx= (nth 0 r5) 0))
                (cat (nth 2 r1) " " (nth 2 r18) " " (nth 2 r2) " " (nth 2 r3) " " (nth 2 r4) " " (nth 2 r5))))
          (mod (ac-find-macho-objdump od)))
     (if (fx= (len mod) 0)
       (ac-test-acr-lse-objs
-        (ac-record s0 "SKIP" "iOS minos + --no-a64-lse Mach-O disassembly counts: Mach-O objdump not found")
+        (record-tag3 s0 "SKIP" "iOS minos + --no-a64-lse Mach-O disassembly counts: Mach-O objdump not found")
         od src tmp)
       (let* ((c16 (ac-lse-llsc-counts mod ios16-o))
              (c18 (ac-lse-llsc-counts mod ios18-o))
@@ -337,7 +326,7 @@
          (r2s (sys-exec (list "build/alien" "-O2" "--target" "aarch64-apple-ios-sim" "--lib" "--out-obj" sim-o "--file" src) ""))
          (r3 (sys-exec (list "build/alien" "-O2" "--target" "aarch64-linux" "--out-obj" lin-o "--file" src) ""))
          (r4 (sys-exec (list "build/alien" "-O2" "--target" "aarch64-linux" "--a64-lse" "--out-obj" lse-o "--file" src) ""))
-         (r5 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien -O2 --target aarch64-linux --out-obj \"" env-o "\" --file \"" src "\"")))
+         (r5 (exec-sh (cat "ALIEN_A64_LSE=1 build/alien -O2 --target aarch64-linux --out-obj \"" env-o "\" --file \"" src "\"")))
          (s0 (ac-check st "build darwin/ios/ios-sim/linux-llsc/linux-lse/env-lse objects"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r2s) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0) (fx= (nth 0 r5) 0))
                (cat (nth 2 r1) " " (nth 2 r2) " " (nth 2 r2s) " " (nth 2 r3) " " (nth 2 r4) " " (nth 2 r5))))
@@ -353,7 +342,7 @@
                (equal (read-file lse-o) (read-file env-o)) "bytes differ"))
          (mod (ac-find-macho-objdump od))
          (s3 (if (fx= (len mod) 0)
-               (ac-record s1 "SKIP" "Apple Mach-O LSE vs LL/SC disassembly counts: Mach-O objdump not found")
+               (record-tag3 s1 "SKIP" "Apple Mach-O LSE vs LL/SC disassembly counts: Mach-O objdump not found")
                (let* ((d-cas (ac-count-mnem mod dar-o "casal"))
                       (d-add (ac-count-mnem mod dar-o "ldaddal"))
                       (d-swp (ac-count-mnem mod dar-o "swpal"))
@@ -371,7 +360,7 @@
                    (and (fx= i-lse 0) (fx> i-ll 0) (fx> sm-lse 0) (fx= sm-ll 0))
                    (cat "ios_lse=" (str i-lse) " ios_llsc=" (str i-ll) " sim_lse=" (str sm-lse) " sim_llsc=" (str sm-ll))))))
          (s5 (if (fx= (len od) 0)
-               (ac-record s3 "SKIP" "Linux ELF LSE vs LL/SC disassembly counts: aarch64 objdump not found")
+               (record-tag3 s3 "SKIP" "Linux ELF LSE vs LL/SC disassembly counts: aarch64 objdump not found")
                (let* ((l-ll (fx+ (ac-count-mnem od lin-o "ldaxr") (ac-count-mnem od lin-o "stlxr")))
                       (l-lse (fx+ (ac-count-mnem od lin-o "casal")
                                (fx+ (ac-count-mnem od lin-o "ldaddal") (ac-count-mnem od lin-o "swpal"))))
@@ -420,7 +409,7 @@
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0))
                (cat (nth 2 r1) " " (nth 2 r2) " " (nth 2 r3) " " (nth 2 r4))))
          (s1 (if (fx= (len od) 0)
-               (ac-record s0 "SKIP" "shifted-ALU + ldp/stp disasm check: aarch64 objdump not found")
+               (record-tag3 s0 "SKIP" "shifted-ALU + ldp/stp disasm check: aarch64 objdump not found")
                (let* ((has-sh (ac-disasm-has-p od a64-obj "(add|sub|orr|eor)[[:space:]]+x[0-9]+, x[0-9]+, x[0-9]+, (lsl|lsr|asr) #"))
                       (has-ldp (fx> (ac-count-mnem od a64-obj "ldp") 0))
                       (has-stp (fx> (ac-count-mnem od a64-obj "stp") 0))
@@ -429,7 +418,7 @@
                  (ac-check sa "adjacent ldp and stp pairing in disassembly"
                    (and has-ldp has-stp) "missing ldp or stp")))))
     (if (fx= (len qemu) 0)
-      (ac-record s1 "SKIP" "peephole differential QEMU execution: qemu-aarch64 not found")
+      (record-tag3 s1 "SKIP" "peephole differential QEMU execution: qemu-aarch64 not found")
       (let* ((ox (sys-exec (list x64-bin) ""))
              (oa (sys-exec (list qemu a64-bin) ""))
              (ol (sys-exec (list qemu lse-bin) "")))
@@ -470,7 +459,7 @@
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0))
                (cat (nth 2 r1) " " (nth 2 r2) " " (nth 2 r3)))))
     (if (fx= (len qemu) 0)
-      (ac-record s0 "SKIP" "multi-threaded contention QEMU test: qemu-aarch64 not found")
+      (record-tag3 s0 "SKIP" "multi-threaded contention QEMU test: qemu-aarch64 not found")
       (let* ((ox (sys-exec (list x64-bin) ""))
              (oa (sys-exec (list qemu llsc-bin) ""))
              (ol (sys-exec (list qemu lse-bin) ""))
@@ -501,23 +490,23 @@
          (boff1 (if (fx= (nth 0 r2) 0) (read-file b-off1) ""))
          (bon2 (if (fx= (nth 0 r3) 0) (read-file b-on2) ""))
          (boff2 (if (fx= (nth 0 r4) 0) (read-file b-off2) ""))
-         (rt-cnt (s/trim (nth 1 (ac-sh (cat "ls -1 \"" cdir "\"/_runtime_*.xao2 2>/dev/null | wc -l")))))
+         (rt-cnt (s/trim (nth 1 (exec-sh (cat "ls -1 \"" cdir "\"/_runtime_*.xao2 2>/dev/null | wc -l")))))
          (s1 (ac-check s0 "H2: --xao-cache --a64-lse != --no-a64-lse, warm hits bit-identical, 2 separate _runtime cache entries"
                (and (not (equal bon1 boff1)) (equal bon1 bon2) (equal boff1 boff2) (equal rt-cnt "2"))
                (cat "eq=" (str (equal bon1 boff1)) " rt-cnt=" rt-cnt)))
          (s2 (if (fx= (len qemu) 0)
-               (ac-record s1 "SKIP" "H2 --xao-cache aarch64-linux run: qemu-aarch64 not found")
+               (record-tag3 s1 "SKIP" "H2 --xao-cache aarch64-linux run: qemu-aarch64 not found")
                (let ((q1 (sys-exec (list qemu b-on1) "")) (q2 (sys-exec (list qemu b-off1) "")))
                  (ac-check s1 "H2: --xao-cache LSE and LL/SC binaries both execute cleanly under QEMU"
                    (and (fx= (nth 0 q1) 0) (fx= (nth 0 q2) 0)
                         (equal (s/trim (nth 1 q1)) "xao-lse-ok") (equal (s/trim (nth 1 q2)) "xao-lse-ok"))
                    (cat (nth 1 q1) " / " (nth 1 q2))))))
-         (e1 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --emit-air --file \"" src "\" >/dev/null")))
-         (e2 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --fmt-check --file \"" src "\" >/dev/null")))
+         (e1 (exec-sh (cat "ALIEN_A64_LSE=1 build/alien --emit-air --file \"" src "\" >/dev/null")))
+         (e2 (exec-sh (cat "ALIEN_A64_LSE=1 build/alien --fmt-check --file \"" src "\" >/dev/null")))
          (pure-src (cat tmp "/pure_m3.aln"))
          (_wp (write-file pure-src "(def main () -> i64 (+ 40 2))\n"))
-         (e3 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --verify-native --file \"" pure-src "\" >/dev/null")))
-         (e4 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --target x86-64-linux --file \"" pure-src "\" --bin \"" tmp "/x64_env.elf\"")))
+         (e3 (exec-sh (cat "ALIEN_A64_LSE=1 build/alien --verify-native --file \"" pure-src "\" >/dev/null")))
+         (e4 (exec-sh (cat "ALIEN_A64_LSE=1 build/alien --target x86-64-linux --file \"" pure-src "\" --bin \"" tmp "/x64_env.elf\"")))
          (s3 (ac-check s2 "M3: ALIEN_A64_LSE=1 allowed on --emit-air, --fmt-check, --verify-native, and x86-64-linux"
                (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (fx= (nth 0 e3) 0) (fx= (nth 0 e4) 0))
                (cat (nth 2 e1) " " (nth 2 e2) " " (nth 2 e3) " " (nth 2 e4))))

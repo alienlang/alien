@@ -16,10 +16,7 @@
 (import mvc.rowpack :as mrp)
 (import mvc.repo_fast :as rf)
 (import mvc.types :as mt)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
+(import mvc_test_kit :only (chk rep))
 
 ;; ---------------------------------------------------------------------------
 ;; Fixtures: schemas (also exercising caller-side shadowing of library short names)
@@ -69,14 +66,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Small helpers
 ;; ---------------------------------------------------------------------------
-
-;; n copies of s.
-(def- rep ((s str) (n i64)) -> str
-  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
-
-;; Append s n times.
-(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
 
 ;; Bytes of a finished builder.
 (def- fin ((b wh/SafeHtmlBuilder)) -> str

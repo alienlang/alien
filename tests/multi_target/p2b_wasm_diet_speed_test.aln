@@ -3,12 +3,7 @@
 ;;; Covers both well-typed specialization and flow-sensitive ill-typed / negative native parity (d1, d3, d4, loop phi).
 ;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p2b_wasm_diet_speed_test.aln
 
-;; Strip trailing CR/LF characters from a command stdout string.
-(def- p2b-trim ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (p2b-trim (sub s 0 (- n 1)))
-      s)))
+(import runner_fixtures :only (trim-trailing-crlf command-v-or-home))
 
 ;; Run a command via sys-exec and return its stdout or fail with stderr.
 (def- p2b-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -20,18 +15,14 @@
       out
       (error (cat "p2b_wasm_diet_speed_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
 
-;; Discover an optional host binary via PATH or $HOME/bin without hardcoded user paths.
-(def- p2b-find-bin ((name str)) -> str !exec
-  (let* ((p (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
-         (s0 (p2b-trim (at p 1))))
-    (if (> (len s0) 0)
-      s0
-      (p2b-trim (at (sys-exec (list "sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "") 1)))))
+;; Discover an optional host binary via PATH or a vetted $HOME/bin without hardcoded user paths.
+(def- p2b-find-bin ((name str)) -> str (!fs-ro !exec)
+  (command-v-or-home name (list (cat "bin/" name))))
 
 ;; Return `(list raw-bytes gz9-bytes)` for a compiled Wasm artifact.
 (def- p2b-measure-size ((path str)) -> (list i64) !exec
-  (let* ((raw-s (p2b-trim (p2b-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
-         (gz-s (p2b-trim (p2b-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
+  (let* ((raw-s (trim-trailing-crlf (p2b-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
+         (gz-s (trim-trailing-crlf (p2b-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
     (list (int raw-s) (int gz-s))))
 
 ;; Assert raw and gzip-9 byte ceilings and print a concise pass line.
@@ -225,14 +216,14 @@
   (let ((bin (p2b-find-bin name)))
     (if (= (len bin) 0)
       (progn (print (cat "[SKIP] p2b-wasm-diet-speed (" name "): " name " not found")) 0)
-      (let ((out (p2b-trim (p2b-exec-ok (cat "run-" name) (cons bin args)))))
+      (let ((out (trim-trailing-crlf (p2b-exec-ok (cat "run-" name) (cons bin args)))))
         (if (equal out "ok")
           (progn (print (cat "[PASS] " name ": positive + 8x6 ill-typed/flow-sensitive negative parity")) 0)
           (error (cat "p2b_wasm_diet_speed_test: " name " unexpected output: " out)))))))
 
 ;; Compile all Wasm32 fixtures, enforce strict size ceilings, verify x86-64 parity on Node and Bun, and clean up.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((dir (p2b-trim (p2b-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p2b-wasm.XXXXXX"))))
+  (let* ((dir (trim-trailing-crlf (p2b-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p2b-wasm.XXXXXX"))))
          (neg-dir (cat dir "/neg"))
          (_mk (p2b-exec-ok "mkdir-neg" (list "mkdir" "-p" neg-dir)))
          (min-s (cat dir "/min.aln"))

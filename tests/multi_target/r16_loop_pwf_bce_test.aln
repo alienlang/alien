@@ -22,15 +22,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import mt_test_helpers :only (air-fn-slice count-of env-or join-path report))
 
 ;; Corpus loops: unique fills and transforms (writable-versioned), offset/reverse/difference reads, and loops that
 ;; must keep their per-iteration ownership checks.
@@ -88,35 +80,16 @@
 (def- expected-lines () -> (list str)
   (list "3999000.0" "11997" "7998000.0" "197475.0" "3999000.0" "986664.0" "31" "15" "8000.0" "32" "23994000.0" "9.0"))
 
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
 ;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
 (def- check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
   (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
          (out (s/rstrip-nl (at r 1))))
     (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
 
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
-;; Number of occurrences of `pat` in `txt` from index `i`.
-(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find txt pat i)))
-    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
-
 ;; Checks the counts of the dispatch mark, ownership probes (upper bound), `l.ult` (upper bound, since stronger
 ;; closed-world length/range IPA and loop passes may prove away additional fallback checks) and fast-clone blocks.
 (def- check-fn ((air str) (name str) (wd i64) (pr i64) (ult i64) (label str)) -> i64 !io
-  (let* ((ft (func-text air name))
+  (let* ((ft (air-fn-slice air name))
          (w (count-of ft "lv-wdisp" 0 0))
          (p (count-of ft "rt_w1d_vec_writable" 0 0))
          (u (count-of ft "(l.ult " 0 0))

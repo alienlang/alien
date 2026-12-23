@@ -17,47 +17,17 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (a64-start-s combined-out env-nonempty first-exec vec3-chk vec3-new vec3-skip))
 
-;; Fresh (pass fail skip) counter triple threaded through every check group.
-(def- es-st0 ()
-  (vec 0 0 0))
-
-;; Record one named check as [PASS] or [FAIL], returning the updated counter triple.
-(def- es-chk (st ok label) !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
-    (progn (print (cat "[FAIL] " label)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
-
-;; Record one honest [SKIP] with its reason (a skip never counts as a pass), returning the updated counters.
-(def- es-skip (st label why) !io
-  (progn (print (cat "[SKIP] " label ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
-
-;; A non-empty environment variable, else fallback.
-(def- es-env (name fallback) !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; The first absolute path among the candidates that is an executable file, or nil.
-(def- es-first-exec (cands) !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
-    (t (es-first-exec (cdr cands)))))
-
-;; ld.lld from $LLD, PATH, then any toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. the Lean 4 toolchain).
+;; ld.lld from $LLD, PATH, then any vetted toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. Lean 4's).
 (def- es-find-lld () (!fs-ro !exec)
-  (let* ((home (es-env "HOME" "/nonexistent"))
-         (r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/.local/opt/*/bin/ld.lld \"$1\"/.local/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; exit 0; }; done; exit 1" "_" home) ""))
-         (bundled (if (fx= (at r 0) 0) (at r 1) nil)))
-    (es-first-exec (list (sh/getenv "LLD") (sh/which "ld.lld") bundled))))
+  (first-exec (list (sh/getenv "LLD") (sh/which "ld.lld")
+                    (safe-home-glob (list ".local/opt/*/bin/ld.lld" ".local/*/bin/ld.lld")))))
 
 ;; Run argv, returning the sh (rc stdout stderr) result.
 (def- es-run (argv) !exec
   (sh/exec-cmd argv ""))
-
-;; stdout and stderr of a command result, joined.
-(def- es-out (r)
-  (cat (at r 1) (at r 2)))
 
 ;; The probe's shared part: the foreign functions, the callback, the JIT hooks, the attacks and their summary.
 (def- es-common-src () -> str
@@ -179,12 +149,6 @@
               "  alien_lib_shutdown();\n  return 0;\n}\n")
          "")))
 
-;; Freestanding AArch64 start: record the entry sp, call main(argc, argv, envp), exit with its status.
-(def- es-a64-start () -> str
-  (cat ".globl _start\n_start:\n  mov x0, sp\n  adrp x1, g_sp0\n  str x0, [x1, :lo12:g_sp0]\n"
-       "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n"
-       "  mov x8, #94\n  svc 0\n"))
-
 ;; Freestanding AArch64 libc subset the probe imports: single-threaded pthread/TLS stubs, clock_gettime (syscall 113),
 ;; getpid (syscall 172), a bump malloc, strlen, getenv over the startup envp, and the callback peer.
 (def- es-a64-libc () -> str
@@ -220,13 +184,13 @@
 
 ;; Check a lane's run result: exit 0 and exactly the expected lines, between `head` and `tail`.
 (def- es-check-run (st r label (tail str) (head str)) !io
-  (es-chk st (and (fx= (at r 0) 0) (equal (at r 1) (cat head (es-want) tail)))
-    (cat label " rc=" (str (at r 0)) " out=" (s/trim (es-out r)))))
+  (vec3-chk st (and (fx= (at r 0) 0) (equal (at r 1) (cat head (es-want) tail)))
+    (cat label " rc=" (str (at r 0)) " out=" (s/trim (combined-out r)))))
 
 ;; x86-64 lanes: the standalone object linked by cc, then the --lib object with a C host.
 (def- es-x64 (st alien dir cc) (!io !fs !exec)
   (if (null cc)
-    (es-skip (es-skip st "x86-64 standalone extern-c sandbox gate" "cc not found")
+    (vec3-skip (vec3-skip st "x86-64 standalone extern-c sandbox gate" "cc not found")
       "x86-64 --lib extern-c sandbox gate" "cc not found")
     (let* ((src (sh/path-join dir "x64.aln"))
            (lsrc (sh/path-join dir "x64lib.aln"))
@@ -242,21 +206,21 @@
            (l1 (if (fx= (at b1 0) 0) (es-run (list cc "-O2" "-pthread" hc obj "-o" exe)) b1))
            (st1 (if (fx= (at l1 0) 0)
                   (es-check-run st (es-run (list "/usr/bin/timeout" "60" exe)) "x86-64 standalone extern-c sandbox gate" "" "")
-                  (es-chk st nil (cat "x86-64 standalone object builds and links: " (s/trim (es-out l1))))))
+                  (vec3-chk st nil (cat "x86-64 standalone object builds and links: " (s/trim (combined-out l1))))))
            (b2 (es-run (list alien "--lib" "--file" lsrc "--out-obj" lobj)))
            (l2 (if (fx= (at b2 0) 0) (es-run (list cc "-O2" "-pthread" lhc lobj "-o" lexe)) b2)))
       (if (fx= (at l2 0) 0)
         (es-check-run st1 (es-run (list "/usr/bin/timeout" "60" lexe)) "x86-64 --lib extern-c sandbox gate" "rc 7\n"
           "inline 10/10\n")
-        (es-chk st1 nil (cat "x86-64 --lib object builds and links: " (s/trim (es-out l2))))))))
+        (vec3-chk st1 nil (cat "x86-64 --lib object builds and links: " (s/trim (combined-out l2))))))))
 
 ;; AArch64 lane: the standalone object linked freestanding by ld.lld and run under qemu-aarch64.
 (def- es-a64 (st alien dir clang lld qemu) (!io !fs !exec)
   (let ((label "aarch64 standalone extern-c sandbox gate (qemu)"))
     (cond
-      ((null clang) (es-skip st label "clang not found"))
-      ((null lld) (es-skip st label "ld.lld not found"))
-      ((null qemu) (es-skip st label "qemu-aarch64 not found"))
+      ((null clang) (vec3-skip st label "clang not found"))
+      ((null lld) (vec3-skip st label "ld.lld not found"))
+      ((null qemu) (vec3-skip st label "qemu-aarch64 not found"))
       (t
        (let* ((src (sh/path-join dir "a64.aln"))
               (obj (sh/path-join dir "a64.o"))
@@ -265,7 +229,7 @@
               (exe (sh/path-join dir "a64.elf"))
               (cfl (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c"))
               (_w (progn (write-file src (es-main-src))
-                         (write-file (sh/path-join dir "start.S") (es-a64-start))
+                         (write-file (sh/path-join dir "start.S") (a64-start-s))
                          (write-file (sh/path-join dir "libc.c") (es-a64-libc))))
               (b (es-run (list alien "--target" "aarch64-linux" "--file" src "--out-obj" obj)))
               (c1 (if (fx= (at b 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "start.S") "-o" so))) b))
@@ -273,17 +237,17 @@
               (l (if (fx= (at c2 0) 0) (es-run (list lld "-static" "-o" exe so lo obj)) c2)))
          (if (fx= (at l 0) 0)
            (es-check-run st (es-run (list "/usr/bin/timeout" "120" qemu exe)) label "" "")
-           (es-chk st nil (cat "aarch64 object builds and links: " (s/trim (es-out l))))))))))
+           (vec3-chk st nil (cat "aarch64 object builds and links: " (s/trim (combined-out l))))))))))
 
 ;; Run every lane in a private temporary directory; the exit status counts the failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((bdir (es-env "BUILD" "build"))
+  (let* ((bdir (env-nonempty "BUILD" "build"))
          (alien (sh/path-join bdir "alien")))
     (if (not (sh/exec-p alien))
       (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
       (sh/with-temp-dir "alien-externc-sb"
         (lambda ((dir str))
-          (let* ((st1 (es-x64 (es-st0) alien dir (sh/which "cc")))
+          (let* ((st1 (es-x64 (vec3-new) alien dir (sh/which "cc")))
                  (st2 (es-a64 st1 alien dir (sh/which "clang") (es-find-lld) (sh/find-qemu-aarch64))))
             (print (cat "externc_sandbox_hostclo_r16: PASS=" (str (at st2 0)) " FAIL=" (str (at st2 1))
                         " SKIP=" (str (at st2 2))))

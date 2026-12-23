@@ -9,30 +9,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Record one check into (pass fail skip) counters and print PASS or FAIL.
-(def r76-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
-    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
-
-;; Record one check skipped because an optional host tool is missing.
-(def r76-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
-  (progn
-    (print (cat "  [SKIP] " name ": " tool " not found"))
-    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
-
-;; True when SKIP must fail the suite: --no-skip on the command line, ALIEN_NO_SKIP set (not "0"), or CI=1.
-(def r76-no-skip-p () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
-        (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
-
-;; Return t when needle occurs in haystack.
-(def r76-has ((haystack str) (needle str)) -> bool
-  (fx>= (string-find haystack needle 0) 0))
+(import runner_fixtures :only (has-substr-p))
+(import mt_test_helpers :only (find-ndk-bin-in-roots no-skip-mode-p tally3-check tally3-skip))
 
 ;; Run the packager from the repository root with args and return (rc stdout stderr).
 (def r76-pack ((args (list str))) -> (tuple i64 str str) !exec
@@ -70,18 +48,18 @@
                      "--dry-run"))
          (r0 (r76-pack (append base (list "--opt-level" "O0"))))
          (r1 (r76-pack (append base (list "--opt-level" "O1")))))
-    (r76-check st "CLI: --opt-level O0 is rejected up front (no -O0 tier) while O1 still plans"
-      (and (fx= (at r0 0) 2) (r76-has (at r0 2) "--opt-level must be O1 or O2")
-           (fx= (at r1 0) 0) (r76-has (at r1 1) "alien-android-aar-plan/1")))))
+    (tally3-check st "CLI: --opt-level O0 is rejected up front (no -O0 tier) while O1 still plans"
+      (and (fx= (at r0 0) 2) (has-substr-p (at r0 2) "--opt-level must be O1 or O2")
+           (fx= (at r1 0) 0) (has-substr-p (at r1 1) "alien-android-aar-plan/1")))))
 
 ;; Class names that shadow a type the wrapper references by simple name are rejected, not emitted uncompilable.
 (def r76-class-names ((st (list i64)) (tmp str) (lib str) (names (list str)) (ok bool)) -> (list i64) (!io !exec)
   (if (null names)
-    (r76-check st "CLI: --name String/System/Long/AutoCloseable/StandardCharsets rejected (shadow wrapper types)" ok)
+    (tally3-check st "CLI: --name String/System/Long/AutoCloseable/StandardCharsets rejected (shadow wrapper types)" ok)
     (let ((r (r76-pack (list "--file" lib "--name" (car names) "--package" "com.example.cls"
                              "--out" (cat tmp "/cls_out") "--dry-run"))))
       (r76-class-names st tmp lib (cdr names)
-        (and ok (fx= (at r 0) 2) (r76-has (at r 2) "a type the wrapper uses"))))))
+        (and ok (fx= (at r 0) 2) (has-substr-p (at r 2) "a type the wrapper uses"))))))
 
 ;; Library sources whose exports clash only across the public-method and private-native namespace.
 (def r76-xns-srcs () -> (list str)
@@ -100,7 +78,7 @@
            (r (r76-pack (list "--file" f "--name" "XnLib" "--package" "com.example.xn"
                               "--out" (cat tmp "/xn_out") "--dry-run"))))
       (r76-xns-loop tmp (cdr srcs) (fx+ i 1)
-        (and ok (not (fx= (at r 0) 0)) (r76-has (at r 2) "collision"))))))
+        (and ok (not (fx= (at r 0) 0)) (has-substr-p (at r 2) "collision"))))))
 
 ;; Return the text of s between the first occurrence of open and the next occurrence of close, or "".
 (def r76-between ((s str) (open str) (close str)) -> str
@@ -145,16 +123,16 @@
                                                               "public static long dedupe(" ")") 44) nil))
          (knames (r76-kt-param-names (s/split-char (r76-between (r76-read (cat sdir "/DupLib.kt"))
                                                                  "@JvmStatic fun dedupe(" ")") 44) nil))
-         (st1 (r76-check st "Codegen: chained parameter renames stay unique (p_ret_2_2, p_ret_2, ret)"
+         (st1 (tally3-check st "Codegen: chained parameter renames stay unique (p_ret_2_2, p_ret_2, ret)"
                 (and (fx= (at r 0) 0) (fx= (len jnames) 3) (r76-distinct-p jnames (map))
                      (fx= (len knames) 3) (r76-distinct-p knames (map)))))
          (javac (sh/which "javac")))
     (if (null javac)
-      (r76-skip st1 "Codegen: emitted DupLib.java compiles with javac" "javac")
+      (tally3-skip st1 "Codegen: emitted DupLib.java compiles with javac" "javac")
       (let* ((cdir (cat tmp "/dedupe_classes"))
              (_mk (sh/mkdir-p cdir))
              (rc (sh/exec-cmd (list javac "-d" cdir (cat sdir "/DupLib.java")) "")))
-        (r76-check st1 "Codegen: emitted DupLib.java compiles with javac" (fx= (at rc 0) 0))))))
+        (tally3-check st1 "Codegen: emitted DupLib.java compiles with javac" (fx= (at rc 0) 0))))))
 
 ;; Java smoke program calling every shadow-prone export through the generated wrapper and checking each value.
 (def r76-shadow-java () -> str
@@ -204,7 +182,7 @@
          (r4 (if (fx= (at r3 0) 0)
                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" hdir) "-cp" hdir "ShadowSmoke") "")
                r3)))
-    (if (and (fx= (at r4 0) 0) (r76-has (at r4 1) "R76_SHADOW_JNI:PASS"))
+    (if (and (fx= (at r4 0) 0) (has-substr-p (at r4 1) "R76_SHADOW_JNI:PASS"))
       t
       (progn (print-err (s/trim (cat (at r4 1) (at r4 2)))) nil))))
 
@@ -215,23 +193,11 @@
          (java (sh/which "java"))
          (cc (let ((c (sh/which "cc"))) (if (null c) (sh/which "gcc") c))))
     (if (or (null javac) (null java) (null cc))
-      (r76-skip st name "javac/java/cc")
+      (tally3-skip st name "javac/java/cc")
       (let ((incs (r76-jdk-includes javac)))
         (if (null incs)
-          (r76-skip st name "JDK jni.h")
-          (r76-check st name (r76-host-jvm-run tmp lib javac java cc incs)))))))
-
-;; Discover an NDK LLVM bin directory from the packager's environment variables, or return "".
-(def r76-find-ndk ((roots (list any))) -> str !fs-ro
-  (if (null roots)
-    ""
-    (let ((r (car roots)))
-      (cond
-        ((and (stringp r) (sh/exec-p (cat r "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang")))
-         (cat r "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
-        ((and (stringp r) (sh/exec-p (cat r "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang")))
-         (cat r "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
-        (t (r76-find-ndk (cdr roots)))))))
+          (tally3-skip st name "JDK jni.h")
+          (tally3-check st name (r76-host-jvm-run tmp lib javac java cc incs)))))))
 
 ;; Build one x86_64 .aar per class name; each lowercase header name doubles as a system header the bridge includes.
 (def r76-ndk-names ((tmp str) (lib str) (names (list str)) (ok bool)) -> bool (!io !fs-ro !exec)
@@ -246,17 +212,17 @@
 
 ;; Real NDK link: system-header-named libraries and the shadow-prone bridge both build (SKIP without an NDK).
 (def r76-ndk ((st (list i64)) (tmp str) (shadow-lib str) (plain-lib str)) -> (list i64) (!io !fs !exec)
-  (let ((ndk (r76-find-ndk (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT")
+  (let ((ndk (find-ndk-bin-in-roots (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT")
                                  (sh/getenv "ANDROID_NDK_LATEST_HOME") (sh/getenv "ANDROID_NDK")))))
     (if (fx= (len ndk) 0)
-      (r76-skip st "NDK: header-named libraries and the shadow-prone JNI bridge link" "ANDROID_NDK_HOME")
-      (let* ((s1 (r76-check st "NDK: --name Jni/Stdint/Stdlib/Malloc link (<lower>.h no longer shadows <jni.h> etc.)"
+      (tally3-skip st "NDK: header-named libraries and the shadow-prone JNI bridge link" "ANDROID_NDK_HOME")
+      (let* ((s1 (tally3-check st "NDK: --name Jni/Stdint/Stdlib/Malloc link (<lower>.h no longer shadows <jni.h> etc.)"
                    (r76-ndk-names tmp plain-lib (list "Jni" "Stdint" "Stdlib" "Malloc") t)))
              (aar (cat tmp "/ShadowNdk.aar"))
              (r (r76-pack (list "--file" shadow-lib "--name" "ShadowNdk" "--package" "com.example.shadow"
                                 "--out" aar "--abis" "arm64-v8a,x86_64" "--no-classes-jar"))))
         (if (fx= (at r 0) 0) nil (print-err (s/trim (at r 2))))
-        (r76-check s1 "NDK: shadow-prone JNI bridge links for arm64-v8a + x86_64 (16 KiB aligned)"
+        (tally3-check s1 "NDK: shadow-prone JNI bridge links for arm64-v8a + x86_64 (16 KiB aligned)"
           (and (fx= (at r 0) 0) (sh/file-p aar)))))))
 
 ;; Verify header parser fails closed when non-field declarations are smuggled inside `ExtBytesRegistry`.
@@ -280,8 +246,8 @@
          (_c (sh/exec-cmd (list "chmod" "+x" fake) ""))
          (r (r76-pack (list "--file" plain "--name" "BadHdr" "--package" "com.example.bad"
                             "--out" (cat tmp "/bad_hdr_out") "--alien" fake "--dry-run"))))
-    (r76-check st "Header parser: rejects non-field typedef smuggled inside ExtBytesRegistry block"
-      (and (not (fx= (at r 0) 0)) (r76-has (at r 2) "unsupported")))))
+    (tally3-check st "Header parser: rejects non-field typedef smuggled inside ExtBytesRegistry block"
+      (and (not (fx= (at r 0) 0)) (has-substr-p (at r 2) "unsupported")))))
 
 ;; Oversized --android-api values (BigInt 20-digit and >4300-digit) must return exit 2 cleanly instead of crashing fx>=.
 (def r76-api-bigint ((st (list i64)) (tmp str) (plain str)) -> (list i64) (!io !exec)
@@ -289,9 +255,9 @@
                      "--dry-run"))
          (r1 (r76-pack (append base (list "--android-api" "99999999999999999999"))))
          (r2 (r76-pack (append base (list "--android-api" (s/repeat "9" 4301))))))
-    (r76-check st "CLI: oversized --android-api (BigInt and 4301-digit) exits 2 cleanly"
-      (and (fx= (at r1 0) 2) (r76-has (at r1 2) "--android-api must be an integer in 26..36")
-           (fx= (at r2 0) 2) (r76-has (at r2 2) "--android-api must be an integer in 26..36")))))
+    (tally3-check st "CLI: oversized --android-api (BigInt and 4301-digit) exits 2 cleanly"
+      (and (fx= (at r1 0) 2) (has-substr-p (at r1 2) "--android-api must be an integer in 26..36")
+           (fx= (at r2 0) 2) (has-substr-p (at r2 2) "--android-api must be an integer in 26..36")))))
 
 ;; Entry point: run every R76 regression in a private temp directory and fail on FAIL (or SKIP under --no-skip/CI).
 (def xa-cli-main () -> i64 (!io !fs !exec)
@@ -306,7 +272,7 @@
              (s1 (r76-opt-level (list 0 0 0) tmp plain))
              (s1b (r76-api-bigint s1 tmp plain))
              (s2 (r76-class-names s1b tmp plain (list "String" "System" "Long" "AutoCloseable" "StandardCharsets") t))
-             (s3 (r76-check s2 "Codegen: public-method/native clashes fail closed (native_abi_version, native_foo + foo)"
+             (s3 (tally3-check s2 "Codegen: public-method/native clashes fail closed (native_abi_version, native_foo + foo)"
                    (r76-xns-loop tmp (r76-xns-srcs) 0 t)))
              (s4 (r76-dedupe s3 tmp))
              (s4b (r76-eb-hdr-bypass s4 tmp plain))
@@ -316,6 +282,6 @@
         (print (cat "=== SUMMARY: PASS=" (str (nth 0 s6)) " FAIL=" (str (nth 1 s6)) " SKIP=" (str (nth 2 s6)) " ==="))
         (cond
           ((fx> (nth 1 s6) 0) 1)
-          ((and (fx> (nth 2 s6) 0) (r76-no-skip-p))
+          ((and (fx> (nth 2 s6) 0) (no-skip-mode-p))
            (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
           (t 0))))))

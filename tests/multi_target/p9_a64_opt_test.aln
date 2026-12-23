@@ -9,46 +9,34 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-
-;; Record a pass/fail/skip check result into state tuple (pass fail skip).
-(def- p9-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k))
-      ((equal tag "FAIL") (list p (fx+ f 1) k))
-      (t (list p f (fx+ k 1))))))
+(import runner_fixtures :only (command-v-or-home))
+(import mt_test_helpers :only (exec-sh record-tag3))
 
 ;; Assert boolean ok and record PASS or FAIL with detail message.
 (def- p9-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (p9-record st "PASS" label)
-    (p9-record st "FAIL" (cat label ": " detail))))
-
-;; Run a shell command and return (rc stdout stderr).
-(def- p9-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
+    (record-tag3 st "PASS" label)
+    (record-tag3 st "FAIL" (cat label ": " detail))))
 
 ;; Find an objdump binary supporting AArch64 disassembly, or return "".
 (def- p9-find-objdump () -> str !exec
-  (let ((r (p9-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
+  (let ((r (exec-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
 ;; Find an objdump binary supporting AArch64 Mach-O disassembly (multi-format GNU objdump or llvm-objdump), or return "".
 (def- p9-find-macho-objdump ((od str)) -> str !exec
-  (let ((r (p9-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
+  (let ((r (exec-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
                        "for b in llvm-objdump /opt/llvm/bin/llvm-objdump /usr/bin/llvm-objdump; do "
                        "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --version 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; done"))))
     (s/trim (nth 1 r))))
 
-;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
-(def- p9-find-qemu () -> str !exec
-  (let ((r (p9-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
-    (s/trim (nth 1 r))))
+;; Find a qemu-aarch64 binary on PATH or vetted user bin dirs, or return "".
+(def- p9-find-qemu () -> str (!fs-ro !exec)
+  (command-v-or-home "qemu-aarch64" (list ".local/bin/qemu-aarch64" "bin/qemu-aarch64")))
 
 ;; Count lines of `cmd` output matching extended regex `pat`.
 (def- p9-count ((cmd str) (pat str)) -> i64 !exec
-  (let ((txt (s/trim (nth 1 (p9-sh (cat cmd " | grep -Ec '" pat "'"))))))
+  (let ((txt (s/trim (nth 1 (exec-sh (cat cmd " | grep -Ec '" pat "'"))))))
     (if (fx= (len txt) 0) 0 (int txt))))
 
 ;; Raw-binary AArch64 disassembly command for a standalone ELF.
@@ -161,13 +149,13 @@
          (s0 (p9-check st "compile 14-predicate x 81-pair l.fcmp probe to AArch64 ELF" (fx= (nth 0 r) 0) (nth 2 r))))
     (if (not (fx= (nth 0 r) 0))
       s0
-      (let* ((_ch (p9-sh (cat "chmod +x \"" elf "\"")))
+      (let* ((_ch (exec-sh (cat "chmod +x \"" elf "\"")))
              (s1 (if (fx= (len od) 0)
-                   (p9-record s0 "SKIP" "fcmp probe disassembly: aarch64 objdump not found")
+                   (record-tag3 s0 "SKIP" "fcmp probe disassembly: aarch64 objdump not found")
                    (p9-fcmp-disasm s0 od elf))))
         (if (fx= (len qemu) 0)
-          (p9-record s1 "SKIP" "fcmp NaN/+-0/+-inf semantics under QEMU: qemu-aarch64 not found")
-          (let ((rq (p9-sh (cat "timeout 60 \"" qemu "\" \"" elf "\""))))
+          (record-tag3 s1 "SKIP" "fcmp NaN/+-0/+-inf semantics under QEMU: qemu-aarch64 not found")
+          (let ((rq (exec-sh (cat "timeout 60 \"" qemu "\" \"" elf "\""))))
             (p9-check s1 "l.fcmp branch + select == IEEE-754 reference on +-0/+-1/+-inf/NaN/0.1/2.5 (QEMU)"
               (fx= (nth 0 rq) 0) (cat "first failing probe code " (str (nth 0 rq))))))))))
 
@@ -223,7 +211,7 @@
     (list t "")
     (let* ((bin (cat tmp "/" tag "_a64_" (str i)))
            (rb (p9-build src (car cfgs) "aarch64-linux" bin))
-           (rq (if (fx= (nth 0 rb) 0) (p9-sh (cat "timeout 120 \"" qemu "\" \"" bin "\"")) (list 1 "" (nth 2 rb)))))
+           (rq (if (fx= (nth 0 rb) 0) (exec-sh (cat "timeout 120 \"" qemu "\" \"" bin "\"")) (list 1 "" (nth 2 rb)))))
       (if (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) want))
         (p9-a64-runs qemu src tmp tag (cdr cfgs) (fx+ i 1) want)
         (list nil (cat "config " (str i) " rc=" (str (nth 0 rq)) " " (s/trunc (cat (nth 1 rq) (nth 2 rq)) 300 "...")))))))
@@ -241,7 +229,7 @@
                (and (fx= (nth 0 ox) 0) (fx> (len (nth 1 ox)) 0) ev-ok)
                (s/trunc (cat (nth 1 ox) " | " (nth 1 re) (nth 2 re)) 300 "..."))))
     (if (fx= (len qemu) 0)
-      (p9-record s0 "SKIP" (cat label ": AArch64 QEMU parity: qemu-aarch64 not found"))
+      (record-tag3 s0 "SKIP" (cat label ": AArch64 QEMU parity: qemu-aarch64 not found"))
       (let ((r (p9-a64-runs qemu src tmp tag (list (list "-O1") (list "-O2") (list "-O2" "--gc-size" "65536")) 0 (nth 1 ox))))
         (p9-check s0 (cat label ": AArch64 -O1 == -O2 == -O2 GC64K == x86-64 (QEMU)") (nth 0 r) (nth 1 r))))))
 
@@ -342,18 +330,18 @@
          (mod (p9-find-macho-objdump od))
          (_w (if (or (fx> (len od) 0) (fx> (len mod) 0)) (write-file src (p9-lib-src)) nil))
          (s2 (if (fx= (len od) 0)
-               (p9-record st "SKIP" "ELF object checks (linux, android): aarch64 objdump not found")
+               (record-tag3 st "SKIP" "ELF object checks (linux, android): aarch64 objdump not found")
                (let ((s1 (p9-obj-one st od tmp src "aarch64-linux" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC")))
                  (p9-obj-one s1 od tmp src "aarch64-linux-android" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC")))))
     (if (fx= (len mod) 0)
-      (p9-record s2 "SKIP" "Mach-O object checks (darwin, ios-sim): Mach-O objdump not found")
+      (record-tag3 s2 "SKIP" "Mach-O object checks (darwin, ios-sim): Mach-O objdump not found")
       (let ((s3 (p9-obj-one s2 mod tmp src "aarch64-apple-darwin" "PAGE21|PGOFF12|PAGEOFF12")))
         (p9-obj-one s3 mod tmp src "aarch64-apple-ios-sim" "PAGE21|PGOFF12|PAGEOFF12")))))
 
 ;; Peephole disassembly on a linked AArch64 ELF of the NHR program: cbz/cbnz zero tests and ldp/stp pairs survive.
 (def- p9-test-peep-disasm ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
   (if (fx= (len od) 0)
-    (p9-record st "SKIP" "peephole disassembly: aarch64 objdump not found")
+    (record-tag3 st "SKIP" "peephole disassembly: aarch64 objdump not found")
     (let* ((src (cat tmp "/peep.aln"))
            (bin (cat tmp "/peep_a64"))
            (_w (write-file src (p9-nhr-src)))

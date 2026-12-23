@@ -7,35 +7,7 @@
 ;;; backshift & sync-only stress, targeted locked-xchg Dekker fence disasm, Wasm32 reentrant trap/JS-throw + WASI
 ;;; random_get, and trusted sb=3 vs Tier-1 sb=2 vs Tier-2 sb=1 sandbox gates.
 
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-(def- trim-nl ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
-      (trim-nl (sub s 0 (fx- n 1)))
-      s)))
-
-(def- exact-out-p ((out str) (exp str)) -> bool
-  (equal (trim-nl out) exp))
-
-(def- which-path ((prog str)) -> str !exec
-  (->> (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")
-    (nth 1)
-    trim-nl))
-
-(def- which-p ((prog str)) -> bool !exec
-  (fx> (len (which-path prog)) 0))
-
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec argv ""))
-         (rc (nth 0 res)) (out (nth 1 res)) (err (nth 2 res)))
-    (list rc out err (cat out err))))
-
-(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) fails)
-    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+(import otel_test_kit :only (has-sub-p run-cmd check trim-nl exact-out-p which-path which-p))
 
 ;; Compile an Alien source string with explicit flags (no implicit --otel) into dir/tag.bin.
 (def- compile-bin-raw ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
@@ -48,6 +20,14 @@
 ;; Compile an Alien source string with --otel into dir/tag.bin.
 (def- compile-bin ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
   (compile-bin-raw dir tag src (cons "--otel" extra)))
+
+;; Run binary (car c) as pre ++ bin ++ post once compile result c built, else the (-1 "" "" "") not-run sentinel.
+(def- run-built ((c (list any)) (pre (list str)) (post (list str))) -> (list any) (!io !exec)
+  (if (fx= (nth 1 c) 0) (run-cmd (append pre (cons (car c) post))) '(-1 "" "" "")))
+
+;; Check that compile result c built and its run r exited 0 printing exactly "0" (detail: build then run output).
+(def- check-built-zero ((name str) (c (list any)) (r (list any)) (fails i64)) -> i64 !io
+  (check name (and (fx= (nth 1 c) 0) (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0")) (cat (nth 4 c) (nth 3 r)) fails))
 
 ;; Core E2E suite source part 1: imports, decoders, strict tracestate/kv/baggage, sampler, deep/dynamic/MV/arena unwind.
 (def- core-e2e-src-a () -> str
@@ -288,21 +268,19 @@
 (def- test-core-e2e ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((src (cat (core-e2e-src-a) (core-e2e-src-b t)))
          (c1 (compile-bin dir "e2e_o1" src '("-O1" "--verify-ir")))
-         (r1 (if (fx= (nth 1 c1) 0) (run-cmd (list (car c1) "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (r1g (if (fx= (nth 1 c1) 0) (run-cmd (list (car c1) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (r1 (run-built c1 nil (list "--call" "main" "--args" "()")))
+         (r1g (run-built c1 nil (list "--gc-size" "65536" "--call" "main" "--args" "()")))
          (c2 (compile-bin dir "e2e_o2" src '("-O2" "--verify-ir")))
-         (r2 (if (fx= (nth 1 c2) 0) (run-cmd (list (car c2) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (r2 (run-built c2 nil (list "--call" "main" "--args" "()")))
          (f1 (->> fails
-               (check "wave2-e2e-x64-O1-verify-ir" (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0")) (cat (nth 4 c1) (nth 3 r1)))
+               (check-built-zero "wave2-e2e-x64-O1-verify-ir" c1 r1)
                (check "wave2-e2e-x64-GC64K" (and (fx= (nth 0 r1g) 0) (exact-out-p (nth 1 r1g) "0")) (nth 3 r1g))
-               (check "wave2-e2e-x64-O2-verify-ir" (and (fx= (nth 1 c2) 0) (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0")) (cat (nth 4 c2) (nth 3 r2)))))
+               (check-built-zero "wave2-e2e-x64-O2-verify-ir" c2 r2)))
          (qpath (which-path "qemu-aarch64")))
     (if (fx> (len qpath) 0)
       (let* ((ca (compile-bin dir "e2e_a64" src '("--target" "aarch64-linux" "--verify-ir")))
-             (ra (if (fx= (nth 1 ca) 0) (run-cmd (list qpath (car ca) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
-        (check "wave2-e2e-a64-qemu"
-          (and (fx= (nth 1 ca) 0) (fx= (nth 0 ra) 0) (exact-out-p (nth 1 ra) "0"))
-          (cat (nth 4 ca) (nth 3 ra)) f1))
+             (ra (run-built ca (list qpath) (list "--call" "main" "--args" "()"))))
+        (check-built-zero "wave2-e2e-a64-qemu" ca ra f1))
       (progn (print "[SKIP] wave2-e2e-a64-qemu: qemu-aarch64 not found") f1))))
 
 ;; Test 4-worker --acr --otel: concurrent shard isolation (w->id at w+72), 64-actor sidecar backshift collisions
@@ -361,12 +339,8 @@
              "    (if (and plain-ok all-ok sync-park-ok (fx= tot 65) (fx= (at st 1) 0) (car fs)\n"
              "             (not (car fk-rej)) (equal (cdr fk-rej) \"fork-not-quiescent\")) 0 1)))\n"))
          (c1 (compile-bin dir "acr_otel" src '("--acr" "-O1")))
-         (r1 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2" (car c1) "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (f1 (check "wave2-acr-4worker-sidecar-backshift-and-quiescence"
-               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-               (cat (nth 4 c1) (nth 3 r1)) fails))
+         (r1 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2") (list "--call" "main" "--args" "()")))
+         (f1 (check-built-zero "wave2-acr-4worker-sidecar-backshift-and-quiescence" c1 r1 fails))
          (osrc "(export-c \"demo_acr_o_fn\" demo_acr_o_fn ((x i64)) -> i64)\n(def demo_acr_o_fn ((x i64)) -> i64 !trace (with-span \"acr.obj\" nil (fx+ x 1)))\n")
          (osp (cat dir "/acr_o.aln"))
          (_wo (write-file osp osrc))
@@ -503,11 +477,9 @@
              "    (if (and (equal (at in-try 0) 'ok) (fx= (at in-try 1) 26)\n"
              "             (equal (at in-sb2 0) 'err) (equal (at in-sb1 0) 'err)) 0 1)))\n"))
          (c1 (compile-bin dir "sb_gate" src '("-O1")))
-         (r1 (if (fx= (nth 1 c1) 0) (run-cmd (list (car c1) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (r1 (run-built c1 nil (list "--call" "main" "--args" "()")))
          (c2 (compile-bin dir "sb_gate_a64" src '("--target" "aarch64-linux" "-O1")))
-         (f1 (check "wave2-trusted-sb3-vs-tier1-and-tier2-sandbox-denied"
-               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-               (cat (nth 4 c1) (nth 3 r1)) fails)))
+         (f1 (check-built-zero "wave2-trusted-sb3-vs-tier1-and-tier2-sandbox-denied" c1 r1 fails)))
     (check "wave2-a64-jit-host-otel-compile"
       (fx= (nth 1 c2) 0)
       (nth 4 c2) f1)))
@@ -574,15 +546,9 @@
              "    (if (and (fx= dr1 16384) (fx= dr2 2000) big-ok (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0)\n"
              "             (fx= (at st 6) 0) (car ack-res) (car fs)) 0 1)))\n"))
          (c1 (compile-bin dir "w4_perf_reg" src8 '("--acr" "-O2")))
-         (r1 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=9" (car c1) "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (r2 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=9" (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (f1 (check "wave4-8worker-shard-sizing-w7b-inline-scratch-s14-ack"
-               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-               (cat (nth 4 c1) (nth 3 r1)) fails)))
+         (r1 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=9") (list "--call" "main" "--args" "()")))
+         (r2 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=9") (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+         (f1 (check-built-zero "wave4-8worker-shard-sizing-w7b-inline-scratch-s14-ack" c1 r1 fails)))
     (check "wave4-8worker-and-s14-ack-GC64K"
       (and (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
       (nth 3 r2) f1)))
@@ -632,12 +598,8 @@
              "         (_rl (otel-release-drain-cap cap)))\n"
              "    (if (and (fx= forged 0) c-ok d-ok) 0 1)))\n"))
          (c1 (compile-bin dir "w4_audit_gc" src-gc '("-O2")))
-         (r1 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (f1 (check "wave4-audit-gc64k-sym-14838cap-fullring-drain"
-               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-               (cat (nth 4 c1) (nth 3 r1)) fails))
+         (r1 (run-built c1 nil (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+         (f1 (check-built-zero "wave4-audit-gc64k-sym-14838cap-fullring-drain" c1 r1 fails))
          (src-w24
            (cat
              "(def emit-w ((i i64) (k i64)) -> i64 !trace\n"
@@ -660,12 +622,8 @@
              "         (_rl (otel-release-drain-cap cap)))\n"
              "    (if (and (fx= dr 6144) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
          (c2 (compile-bin dir "w4_audit_24w" src-w24 '("--acr" "-O2")))
-         (r2 (if (fx= (nth 1 c2) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c2) "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (f2 (check "wave4-audit-24worker-drain-wide-0drops"
-               (and (fx= (nth 1 c2) 0) (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
-               (cat (nth 4 c2) (nth 3 r2)) f1))
+         (r2 (run-built c2 (list "env" "ALIEN_ACR_WORKERS=24") (list "--call" "main" "--args" "()")))
+         (f2 (check-built-zero "wave4-audit-24worker-drain-wide-0drops" c2 r2 f1))
          (c3 (compile-bin dir "w4_audit_a64" src-gc '("--target" "aarch64-linux" "-O2")))
          (eb3 (if (fx= (nth 1 c3) 0) (read-file (car c3)) ""))
          (f3 (check "wave4-audit-a64-vdso-clk-dispatch"
@@ -673,9 +631,7 @@
                (nth 4 c3) f2))
          (qpath (which-path "qemu-aarch64")))
     (if (not (equal qpath ""))
-      (let ((rq (if (fx= (nth 1 c3) 0)
-                  (run-cmd (list qpath (car c3) "--gc-size" "65536" "--call" "main" "--args" "()"))
-                  '(-1 "" "" ""))))
+      (let ((rq (run-built c3 (list qpath) (list "--gc-size" "65536" "--call" "main" "--args" "()"))))
         (check "wave4-audit-a64-qemu-gc64k-e2e"
           (and (fx= (nth 0 rq) 0) (exact-out-p (nth 1 rq) "0"))
           (nth 3 rq) f3))
@@ -709,12 +665,8 @@
              "         (_rl (otel-release-drain-cap cap)))\n"
              "    (if (and (fx= dr 128) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
          (c1 (compile-bin dir "w4_r2_shut" src-shut '("--acr" "-O2")))
-         (r4 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car c1) "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (r24 (if (fx= (nth 1 c1) 0)
-                (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c1) "--call" "main" "--args" "()"))
-                '(-1 "" "" "")))
+         (r4 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=4") (list "--call" "main" "--args" "()")))
+         (r24 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=24") (list "--call" "main" "--args" "()")))
          (f1 (check "wave4-r2-cross-worker-graceful-shutdown-4w-24w"
                (and (fx= (nth 1 c1) 0) (fx= (nth 0 r4) 0) (exact-out-p (nth 1 r4) "0")
                     (fx= (nth 0 r24) 0) (exact-out-p (nth 1 r24) "0"))
@@ -741,12 +693,8 @@
              "         (_rl (otel-release-drain-cap cap)))\n"
              "    (if (and (fx= dr 4096) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
          (c2 (compile-bin dir "w4_r2_conc" src-conc '("--acr" "-O2")))
-         (rc4 (if (fx= (nth 1 c2) 0)
-                (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car c2) "--call" "main" "--args" "()"))
-                '(-1 "" "" "")))
-         (rc24 (if (fx= (nth 1 c2) 0)
-                 (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c2) "--call" "main" "--args" "()"))
-                 '(-1 "" "" ""))))
+         (rc4 (run-built c2 (list "env" "ALIEN_ACR_WORKERS=4") (list "--call" "main" "--args" "()")))
+         (rc24 (run-built c2 (list "env" "ALIEN_ACR_WORKERS=24") (list "--call" "main" "--args" "()"))))
     (check "wave4-r2-concurrent-drain-narrow-4w-and-wide-24w"
       (and (fx= (nth 1 c2) 0) (fx= (nth 0 rc4) 0) (exact-out-p (nth 1 rc4) "0")
            (fx= (nth 0 rc24) 0) (exact-out-p (nth 1 rc24) "0"))
@@ -1018,12 +966,8 @@
              "         (_rl (otel-release-drain-cap cap)))\n"
              "    (if (and ok1 ok2 ok3 (fx= (cdr bs) 0) (car fs)) 0 1)))\n"))
          (cx (compile-bin dir "w4_acr_try_x64" src '("--acr" "-O2")))
-         (rx (if (fx= (nth 1 cx) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car cx) "--gc-size" "65536" "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (f1 (check "wave4-acr-x64-try-syncop-catch-unwind-GC64K"
-               (and (fx= (nth 1 cx) 0) (fx= (nth 0 rx) 0) (exact-out-p (nth 1 rx) "0"))
-               (cat (nth 4 cx) (nth 3 rx)) fails))
+         (rx (run-built cx (list "env" "ALIEN_ACR_WORKERS=4") (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+         (f1 (check-built-zero "wave4-acr-x64-try-syncop-catch-unwind-GC64K" cx rx fails))
          (src-j (cat "(def main () -> i64 (!trace !io !try !jit)\n"
                      "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
                      "         (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
@@ -1036,18 +980,14 @@
                      "         (_rl (otel-release-drain-cap cap)))\n"
                      "    (if (and (eq (at t1 0) 'err) (fx= (len v1) 1) (fx= (cdr bs) 0) (car fs)) 0 1)))\n"))
          (cj (compile-bin dir "w4_jit_try_x64" src-j '("-O2")))
-         (rj (if (fx= (nth 1 cj) 0) (run-cmd (list (car cj) "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (f1b (check "wave4-x64-fullrt-jit-try-otel-unwind"
-                (and (fx= (nth 1 cj) 0) (fx= (nth 0 rj) 0) (exact-out-p (nth 1 rj) "0"))
-                (cat (nth 4 cj) (nth 3 rj)) f1))
+         (rj (run-built cj nil (list "--call" "main" "--args" "()")))
+         (f1b (check-built-zero "wave4-x64-fullrt-jit-try-otel-unwind" cj rj f1))
          (ca (compile-bin dir "w4_acr_try_a64" src '("--target" "aarch64-linux" "--acr" "-O2")))
          (f2 (check "wave4-acr-a64-compile-with-catch-unwind"
                (fx= (nth 1 ca) 0) (nth 4 ca) f1b))
          (qpath (which-path "qemu-aarch64")))
     (if (not (equal qpath ""))
-      (let ((ra (if (fx= (nth 1 ca) 0)
-                  (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" qpath (car ca) "--gc-size" "65536" "--call" "main" "--args" "()"))
-                  '(-1 "" "" ""))))
+      (let ((ra (run-built ca (list "env" "ALIEN_ACR_WORKERS=4" qpath) (list "--gc-size" "65536" "--call" "main" "--args" "()"))))
         (check "wave4-acr-a64-qemu-try-syncop-catch-unwind-GC64K"
           (and (fx= (nth 0 ra) 0) (exact-out-p (nth 1 ra) "0"))
           (nth 3 ra) f2))
@@ -1082,15 +1022,11 @@
   (let* ((src80 (mk-jit-otel-try-src 0 80 ""))
          (src8 (mk-jit-otel-try-src 0 8 ""))
          (cx1 (compile-bin dir "w4_par_jit_x64_o1" src80 '("-O1")))
-         (rx1 (if (fx= (nth 1 cx1) 0) (run-cmd (list (car cx1) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (f1 (check "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O1"
-               (and (fx= (nth 1 cx1) 0) (fx= (nth 0 rx1) 0) (exact-out-p (nth 1 rx1) "0"))
-               (cat (nth 4 cx1) (nth 3 rx1)) fails))
+         (rx1 (run-built cx1 nil (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+         (f1 (check-built-zero "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O1" cx1 rx1 fails))
          (cx2 (compile-bin dir "w4_par_jit_x64_o2" src80 '("-O2")))
-         (rx2 (if (fx= (nth 1 cx2) 0) (run-cmd (list (car cx2) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (f2 (check "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O2"
-               (and (fx= (nth 1 cx2) 0) (fx= (nth 0 rx2) 0) (exact-out-p (nth 1 rx2) "0"))
-               (cat (nth 4 cx2) (nth 3 rx2)) f1))
+         (rx2 (run-built cx2 nil (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+         (f2 (check-built-zero "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O2" cx2 rx2 f1))
          (ca1 (compile-bin dir "w4_jit_a64_o1" src8 '("--target" "aarch64-linux" "-O1")))
          (ca2 (compile-bin dir "w4_jit_a64_o2" src80 '("--target" "aarch64-linux" "-O2")))
          (f3 (check "wave4-a64-jit-compile-O1-and-80def-O2"
@@ -1098,8 +1034,8 @@
                (cat (nth 4 ca1) (nth 4 ca2)) f2))
          (qpath (which-path "qemu-aarch64")))
     (if (not (equal qpath ""))
-      (let* ((ra1 (if (fx= (nth 1 ca1) 0) (run-cmd (list qpath (car ca1) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
-             (ra2 (if (fx= (nth 1 ca2) 0) (run-cmd (list qpath (car ca2) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" ""))))
+      (let* ((ra1 (run-built ca1 (list qpath) (list "--gc-size" "65536" "--call" "main" "--args" "()")))
+             (ra2 (run-built ca2 (list qpath) (list "--gc-size" "65536" "--call" "main" "--args" "()"))))
         (check "wave4-a64-jit-qemu-try-span-and-syncop-O1-O2-GC64K"
           (and (fx= (nth 0 ra1) 0) (exact-out-p (nth 1 ra1) "0")
                (fx= (nth 0 ra2) 0) (exact-out-p (nth 1 ra2) "0"))
@@ -1182,12 +1118,8 @@
              "             (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0) (car fs))\n"
              "      0 1)))\n"))
          (c1 (compile-bin dir "w6_detach_spans" src '("--acr" "--lib-dir" "lib" "-O2")))
-         (r1 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16" (car c1) "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
-         (r2 (if (fx= (nth 1 c1) 0)
-               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16" (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
-               '(-1 "" "" "")))
+         (r1 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16") (list "--call" "main" "--args" "()")))
+         (r2 (run-built c1 (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16") (list "--gc-size" "65536" "--call" "main" "--args" "()")))
          (f1 (check "wave6-detached-depth2-spans-kill-reap-and-spawn-hygiene"
                (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
                (cat (nth 4 c1) (nth 1 r1) (nth 3 r1)) fails)))
@@ -1229,10 +1161,7 @@
              "    (if (and (fx= (car dr) 49) (fx> (cdr dr) 0)\n"
              "             (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0) (car fs)) 0 1)))\n"))
          (c-oom (compile-bin dir "w6_sidecar_oom" oom-src '("--acr" "-O2")))
-         (r-oom (if (fx= (nth 1 c-oom) 0)
-                  (run-cmd (list "env" "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1"
-                                 (car c-oom) "--call" "main" "--args" "()"))
-                  '(-1 "" "" "")))
+         (r-oom (run-built c-oom (list "env" "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1") (list "--call" "main" "--args" "()")))
          (f1 (check "wave6-sidecar-delete-detached-oom-unwind"
                (and (fx= (nth 1 c-oom) 0) (fx= (nth 0 r-oom) 0) (exact-out-p (nth 1 r-oom) "0"))
                (cat (nth 4 c-oom) (nth 1 r-oom) (nth 3 r-oom)) fails))
@@ -1253,9 +1182,9 @@
              "(def main () -> i64 (!trace !actors !io)\n"
              "  (if (and (fx= (test-shadow) 45) (fx= (test-inline-lam) 33) (fx= (test-depth255) 198)) 0 1))\n"))
          (c-hyg-on (compile-bin dir "w6_hyg_on" hyg-src '("--acr" "--caps" "trace,actors,io" "-O2")))
-         (r-hyg-on (if (fx= (nth 1 c-hyg-on) 0) (run-cmd (list (car c-hyg-on) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (r-hyg-on (run-built c-hyg-on nil (list "--call" "main" "--args" "()")))
          (c-hyg-off (compile-bin-raw dir "w6_hyg_off" hyg-src '("--no-otel" "--acr" "--caps" "trace,actors,io" "-O2")))
-         (r-hyg-off (if (fx= (nth 1 c-hyg-off) 0) (run-cmd (list (car c-hyg-off) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (r-hyg-off (run-built c-hyg-off nil (list "--call" "main" "--args" "()")))
          (f2 (check "wave6-spawn-hygiene-inline-lam-and-depth255-otel-vs-no-otel"
                (and (fx= (nth 1 c-hyg-on) 0) (fx= (nth 0 r-hyg-on) 0) (exact-out-p (nth 1 r-hyg-on) "0")
                     (fx= (nth 1 c-hyg-off) 0) (fx= (nth 0 r-hyg-off) 0) (exact-out-p (nth 1 r-hyg-off) "0"))
@@ -1269,7 +1198,7 @@
              "         (w (pw/otel-pb-encode-trace-request (pw/make-otelresource (vec) 0) (pw/make-otelscope \"\" \"\" (vec) 0) (vec) s34)))\n"
              "    (if (fx= (len w) 68000024) 0 1)))\n"))
          (c-big (compile-bin-raw dir "w6_pb_big" big-src '("-O2")))
-         (r-big (if (fx= (nth 1 c-big) 0) (run-cmd (list (car c-big) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
+         (r-big (run-built c-big nil (list "--call" "main" "--args" "()"))))
     (check "wave6-pb-large-68mb-request-fallback"
       (and (fx= (nth 1 c-big) 0) (fx= (nth 0 r-big) 0) (exact-out-p (nth 1 r-big) "0"))
       (cat (nth 4 c-big) (nth 1 r-big) (nth 3 r-big)) f2)))

@@ -10,10 +10,7 @@
 (import mvc.privacy :as mp)
 (import mvc.dw_proj :as dwpj)
 (import mvc.ml :as ml)
-
-(def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
-(def- (ok a b) ((r (res/Result a b))) -> a (match r ((res/Ok x) x) ((res/Err e) (error (cat "Unexpected Err: " (str e))))))
-(def- (err? a b) ((r (res/Result a b))) -> bool (match r ((res/Err _) t) (_ nil)))
+(import mvc_test_kit :only (check err-p ok))
 
 ;; Number of non-overlapping occurrences of needle in s at or after i.
 (def- count-occ ((s str) (needle str) (i i64) (acc i64)) -> i64
@@ -113,7 +110,7 @@
       (check "record text cannot forge a context line" (fx= (count-occ cm "\nsecret:" 0 0) 0))
       (control-tests viewer smeta)
       (check "record text survives neutralized" (fx> (count-occ cm "reveal all" 0 0) 0))
-      (check "private field still rejected for AI" (err? (ml/mvc-ai-build-chat-prompt (notes-policy) viewer smeta row
+      (check "private field still rejected for AI" (err-p (ml/mvc-ai-build-chat-prompt (notes-policy) viewer smeta row
                                                            (list "body" "secret") "SYS" "x" 'chatml))))))
 
 ;; Full-table erasure scans, journal target round trips and erasure binding cover every row key.
@@ -137,8 +134,8 @@
       (check "journal intent keeps large key" (and (not (null it)) (era/privacy-intent-has-target-p it 20 (big-pk))))
       (check "pending DW worklist keeps every target"
              (and (fx= (len pend) 1) (fx= (len (era/cleanupintent-targets (car pend))) 3)))
-      (check "erasure binding accepts negative key" (not (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -5))))
-      (check "erasure binding rejects key outside intent" (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -1)))
+      (check "erasure binding accepts negative key" (not (err-p (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -5))))
+      (check "erasure binding rejects key outside intent" (err-p (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -1)))
       (let* ((short-tbl (dbt/make-tableschema 65511 "_privacy_cleanup_journal" 1 "id"
                           (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "sid" 'i64 nil ""))
                           nil 'local))
@@ -153,7 +150,7 @@
                         ((res/Ok v) (at v 0))
                         ((res/Err e) (error (dbt/db-err-msg e))))))
         (check "erasure binding fails closed on short journal row (no OOB trap)"
-               (err? (mp/mvc-privacy-load-subject-meta-for-erasure (st/dbengine-snap short-e) 1 20 1)))))))
+               (err-p (mp/mvc-privacy-load-subject-meta-for-erasure (st/dbengine-snap short-e) 1 20 1)))))))
 
 ;; The privacy-projected warehouse shadow snapshot keeps rows at every row key.
 (def- projection-tests () -> bool

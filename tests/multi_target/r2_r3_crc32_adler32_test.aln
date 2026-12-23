@@ -7,6 +7,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (any-substr-p parse-hex-strict))
 
 ;; Executes argv via sys-exec and raises with full stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -265,21 +267,10 @@
       (print (cat "PASS x86-64: -O1==-O2==GC64K==VPCLMUL==AVX2==SSSE3==SW, --caps none --strict-types --verify-ir, 30/30 errors: " out-o2))
       out-o2)))
 
-;; Parse an unsigned hexadecimal string (optional 0x prefix) into i64, or -1 on invalid input.
-(def- hex->i64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let* ((c (byte s i))
-           (d (cond
-                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                (t -1))))
-      (if (fx< d 0) -1 (hex->i64-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
-
 ;; Parse hex token `s` (stripping optional leading 0x/0X).
 (def- hex->i64 ((s str)) -> i64
   (let ((t0 (if (or (s/starts-with s "0x") (s/starts-with s "0X")) (sub s 2 (len s)) s)))
-    (if (fx= (len t0) 0) -1 (hex->i64-loop t0 0 (len t0) 0))))
+    (if (fx= (len t0) 0) -1 (parse-hex-strict t0 0 (len t0) 0))))
 
 ;; Find `(addr . size)` of ELF symbol `want` in `readelf -sW` output lines.
 (def- find-elf-sym ((lines (list str)) (want str)) -> (pair i64 i64)
@@ -307,16 +298,9 @@
 (def- check-frameless-disasm ((lines (list str)) (bad (list str)) (label str)) -> bool
   (if (null lines) t
     (let ((ln (car lines)))
-      (if (and (s/contains ln ":\t") (check-any-sub ln bad))
+      (if (and (s/contains ln ":\t") (any-substr-p ln bad))
         (error (cat label ": rt_crc32_ieee_raw is not frameless: " ln))
         (check-frameless-disasm (cdr lines) bad label)))))
-
-;; Return true if `ln` contains any substring in `subs`.
-(def- check-any-sub ((ln str) (subs (list str))) -> bool
-  (cond
-    ((null subs) nil)
-    ((s/contains ln (car subs)) t)
-    (t (check-any-sub ln (cdr subs)))))
 
 ;; Verify via readelf + objdump that `rt_crc32_ieee_raw` and `rt_w1f_media_hw_flags` share the exact same
 ;; `rt_media_hw_flags` relocation target and that `rt_crc32_ieee_raw` has zero frame or call instructions.
@@ -505,9 +489,7 @@
          (a64-err (sh/path-join td "err_a64"))
          (a64-obj (sh/path-join td "par_a64.o"))
          (qemu (or (sh/find-qemu-aarch64)
-                   (let ((h (sh/getenv "HOME")))
-                     (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                       (cat h "/bin/qemu-aarch64") nil)))))
+                   (safe-home-exe (list "bin/qemu-aarch64")))))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--strict-types"
                   "--file" par-aln "--out-elf" a64-par) "compile par_a64")
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--strict-types"

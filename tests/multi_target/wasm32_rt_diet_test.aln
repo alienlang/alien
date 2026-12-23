@@ -4,6 +4,7 @@
 
 ;; Return trimmed stdout of a command or error with its stderr.
 (import testkit :as tk)
+(import runner_fixtures :only (trim-trailing-crlf command-v-or-home))
 
 (def- wd-exec-ok ((label str) (argv (list str))) -> str !exec
   (let* ((res (sys-exec argv ""))
@@ -14,26 +15,13 @@
       out
       (error (cat "wasm32_rt_diet_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
 
-;; Discover an executable by checking PATH and $HOME/bin without hardcoded user paths.
-(def- wd-find-bin ((name str)) -> str !exec
-  (let* ((p (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
-         (s0 (trim-nl (at p 1))))
-    (if (> (len s0) 0)
-      s0
-      (let* ((h (sys-exec (list "sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) ""))
-             (s1 (trim-nl (at h 1))))
-        s1))))
-
-;; Strip trailing newlines from a command stdout string.
-(def- trim-nl ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (trim-nl (sub s 0 (- n 1)))
-      s)))
+;; Discover an executable by checking PATH and a vetted $HOME/bin without hardcoded user paths.
+(def- wd-find-bin ((name str)) -> str (!fs-ro !exec)
+  (command-v-or-home name (list (cat "bin/" name))))
 
 ;; Return the last non-empty line of string `s`.
 (def- wd-last-line ((s str)) -> str
-  (let* ((t0 (trim-nl s))
+  (let* ((t0 (trim-trailing-crlf s))
          (n (len t0)))
     (wd-last-line-scan t0 (- n 1) n)))
 
@@ -46,8 +34,8 @@
 
 ;; Measure `(list raw-bytes gz9-bytes)` for a compiled Wasm file using gzip -9.
 (def- wd-measure-size ((path str)) -> (list i64) !exec
-  (let* ((raw-s (trim-nl (wd-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
-         (gz-s (trim-nl (wd-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
+  (let* ((raw-s (trim-trailing-crlf (wd-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
+         (gz-s (trim-trailing-crlf (wd-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
     (list (int raw-s) (int gz-s))))
 
 ;; Assert raw and gz9 byte ceilings for one Wasm build and print a summary line.
@@ -574,7 +562,7 @@
            (want (at c 1)))
       (if (equal want "div0")
         (wd-exec-ok (cat "air-eval-" fn) (list "./build/alien-air-eval" "--file" air "--call" fn "--expect-trap" "div0"))
-        (let ((got (trim-nl (wd-exec-ok (cat "air-eval-" fn) (list "./build/alien-air-eval" "--file" air "--call" fn)))))
+        (let ((got (trim-trailing-crlf (wd-exec-ok (cat "air-eval-" fn) (list "./build/alien-air-eval" "--file" air "--call" fn)))))
           (if (not (equal got want))
             (error (cat "alien-air-eval mismatch for " fn ": want " want ", got " got)))))
       (wd-check-air-eval air (cdr cases)))))
@@ -710,7 +698,7 @@
   (if (null syms)
     0
     (let* ((sym (car syms))
-           (hit (trim-nl (wd-exec-ok (cat "sym-" sym)
+           (hit (trim-trailing-crlf (wd-exec-ok (cat "sym-" sym)
                            (list "sh" "-c" (cat "grep -a -o -F '" sym "' \"" wasm "\" | head -n 1 || true"))))))
       (if (not (equal hit sym))
         (error (cat "expected compact diet helper '" sym "' missing from " wasm)))
@@ -1368,7 +1356,7 @@
          (engines (if (> (len node-bin) 0) (cons node-bin eng0) eng0)))
     (if (null engines)
       (progn (print "[SKIP] wasm32_rt_diet_test: neither node nor bun found") 0)
-      (let* ((dir (trim-nl (wd-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wasm32-diet.XXXXXX"))))
+      (let* ((dir (trim-trailing-crlf (wd-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wasm32-diet.XXXXXX"))))
              (res (xa-try (lambda () (wd-run-suite dir engines))))
              (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
         (if (eq (at res 0) 'ok)

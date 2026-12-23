@@ -16,11 +16,96 @@
   (if (or ok (fx= (len det) 0)) nil (print (cat "  detail: " (s/trunc det 400 "..."))))
   (if ok 0 1))
 
-;; Probe `$HOME/bin/<nm>` and `PATH` for an optional host tool.
+;; Probe a vetted `$HOME/bin/<nm>` (absolute HOME) and `PATH` for an optional host tool.
 (def- find-tool ((nm str)) -> (? str) (!fs-ro !exec)
   (let* ((h (sh/getenv "HOME"))
-         (p (if (and (stringp h) (fx> (len h) 0)) (cat h (cat "/bin/" nm)) "")))
+         (p (if (and (stringp h) (fx> (len h) 0) (fx= (byte h 0) 47)) (cat h (cat "/bin/" nm)) "")))
     (if (and (fx> (len p) 0) (sh/safe-exe-p p)) p (sh/which nm))))
+
+;; AIR-L lines of leaf `fname` that boxes its f64 argument into a freshly allocated heap cell.
+(def- air-fresh-box-fn ((fname str)) -> str
+  (string-join
+    (list
+      (cat "  (func " fname " ((f f64)) -> (val)")
+      "    (attrs (effects write alloc move hp) loop-opt)"
+      "    (block entry ((f f64))"
+      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
+      "      (l.store (type f64) p (i 8) f)"
+      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
+      "      (ret r)))")
+    "\n"))
+
+;; AIR-L `main (u)` header with the given `attrs` line, its entry block, and the `one = 1.0` constant.
+(def- air-main-entry ((attrs str)) -> str
+  (string-join
+    (list
+      "  (func main ((u i64)) -> (i64)"
+      attrs
+      "    (block entry ((u i64))"
+      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))")
+    "\n"))
+
+;; AIR-L tail returning the f64 payload of box `rb` plus `pv`, converted to i64.
+(def- air-ret-rb-plus-pv () -> str
+  (string-join
+    (list
+      "      (= (rv f64) (l.load (type f64) rb (i 3)))"
+      "      (= (sm f64) (l.fadd rv pv))"
+      "      (= (iv i64) (l.cvt.i64.f64 sm))"
+      "      (ret iv)))")
+    "\n"))
+
+;; AIR-L `disp` branch into the f16-widening `lv-bce-fh` fast loop, the loop itself, and the `slow_hdr` head.
+(def- air-f16-fast-loop-to-slow-hdr () -> str
+  (string-join
+    (list
+      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
+      "    (block fast_hdr ((i i64) (acc i64))"
+      "      (attrs loop-header lv-bce-fh)"
+      "      (= (hc b1) (l.lt i b))"
+      "      (br hc (fbody) (fexit)))"
+      "    (block fbody ()"
+      "      (= (w f32) (l.f16.widen h))"
+      "      (= (wd f64) (l.cvt.f64.f32 w))"
+      "      (= (wb i64) (l.bitcast (type i64) wd))"
+      "      (= (ni i64) (l.add i (i 1)))"
+      "      (= (nacc i64) (l.xor acc wb))"
+      "      (jump fast_hdr ni nacc))"
+      "    (block fexit ()"
+      "      (ret acc))"
+      "    (block slow_hdr ((si i64))"
+      "      (attrs loop-header)")
+    "\n"))
+
+;; AIR-L 1-hop entry body: fresh `one` box, `v` length load, and the `ln + 1` / `ln - 1` overflow guards before `pre`.
+(def- air-one-hop-entry-guards () -> str
+  (string-join
+    (list
+      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
+      "      (= (rv f64) (l.load (type f64) rb (i 3)))"
+      "      (= (ln i64) (l.load (type i64) v (i 3)))"
+      "      (= (ln1 i64) (l.add ln (i 1)))"
+      "      (= (nov b1) (l.gt ln1 ln))"
+      "      (br nov (pre0) (done (i 0))))"
+      "    (block pre0 ()"
+      "      (= (lm1 i64) (l.sub ln (i 1)))"
+      "      (= (ok0 b1) (l.lt lm1 ln))"
+      "      (br ok0 (pre) (done (i 0))))"
+      "    (block pre ()")
+    "\n"))
+
+;; AIR-L FFI reader `read_peer` loading the f64 stored 8 bytes past raw address `addr`.
+(def- air-read-peer-fn () -> str
+  (string-join
+    (list
+      "  (func read_peer ((addr i64)) -> (f64)"
+      "    (attrs (effects read) (caps ffi) loop-opt)"
+      "    (block entry ((addr i64))"
+      "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
+      "      (= (pv f64) (l.load (type f64) peer (i 8)))"
+      "      (ret pv)))")
+    "\n"))
 
 ;; Imported module exercising v.sdot partial-inline BCE, F16C loop versioning, and cross-module f64 returns.
 (def- imp-mod-src () -> str
@@ -592,22 +677,7 @@
       "    (block disp ()"
       (if with-attr-p "      (attrs (lv-bce-disp slow_hdr))" "      (attrs)")
       "      (= (c b1) (l.eq lv (i 0)))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (= (inb b1) (l.ult idx sat))"
       "      (br inb (st_yes) (st_no)))"
       "    (block st_yes ()"
@@ -635,22 +705,7 @@
       "    (block disp ()"
       (if with-attr-p "      (attrs (lv-bce-disp slow_hdr))" "      (attrs)")
       "      (= (c b1) (l.ge x (i 10)))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (= (vp8 i64) (l.add vb (i 8)))"
       "      (= (sp1 i64) (l.sar vp8 (i 3)))"
       "      (= (sc b1) (l.lt si b))"
@@ -769,22 +824,7 @@
       "    (block disp ()"
       "      (attrs (lv-bce-disp slow_hdr))"
       "      (= (c b1) (l.lt a (i 10)))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (= (c2 b1) (l.lt a (i 10)))"
       "      (br c2 (st_yes) (st_no)))"
       "    (block st_yes ()"
@@ -820,22 +860,7 @@
       "      (attrs (lv-bce-disp slow_hdr))"
       "      (= (vb i64) (l.val.bits v))"
       "      (= (c b1) (l.lt vb (i 80)))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (= (sc b1) (l.lt si b))"
       "      (= (nsi i64) (l.add si (i 1)))"
       "      (br sc (slow_hdr nsi) (sret)))"
@@ -856,22 +881,7 @@
       "    (block disp ()"
       "      (attrs (lv-bce-disp slow_hdr))"
       "      (= (c b1) (l.lt a b))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (ret (i 2)))))\n")
     "\n"))
 
@@ -887,22 +897,7 @@
       "    (block disp ()"
       "      (attrs (lv-bce-disp slow_hdr))"
       "      (= (c b1) (l.lt a b))"
-      "      (br c (fast_hdr (i 0) (i 0)) (slow_hdr (i 0))))"
-      "    (block fast_hdr ((i i64) (acc i64))"
-      "      (attrs loop-header lv-bce-fh)"
-      "      (= (hc b1) (l.lt i b))"
-      "      (br hc (fbody) (fexit)))"
-      "    (block fbody ()"
-      "      (= (w f32) (l.f16.widen h))"
-      "      (= (wd f64) (l.cvt.f64.f32 w))"
-      "      (= (wb i64) (l.bitcast (type i64) wd))"
-      "      (= (ni i64) (l.add i (i 1)))"
-      "      (= (nacc i64) (l.xor acc wb))"
-      "      (jump fast_hdr ni nacc))"
-      "    (block fexit ()"
-      "      (ret acc))"
-      "    (block slow_hdr ((si i64))"
-      "      (attrs loop-header)"
+      (air-f16-fast-loop-to-slow-hdr)
       "      (= (c2 b1) (l.lt a b))"
       "      (br c2 (st_yes) (st_no)))"
       "    (block st_yes ()"
@@ -987,33 +982,32 @@
 (def- run-pass-cli ((mode str) (in-p str) (out-p str)) -> (vec any) (!exec)
   (sh/exec-cmd (list "build/alien-compiler-selftest" "--call" "xa-fpx-lvb-pass-cli" "--" mode in-p out-p) ""))
 
+;; Write `src` to `dir/<stem>_in.air`, then `run-pass-cli` it in `mode` into `dir/<stem>_out.air`.
+(def- write-run-pass-cli ((dir str) (stem str) (mode str) (src str)) -> (vec any) (!fs !exec)
+  (let ((in-p (jp dir (cat stem "_in.air"))))
+    (write-file in-p src)
+    (run-pass-cli mode in-p (jp dir (cat stem "_out.air")))))
+
 ;; Run `build/alien-air-eval --file <path> --call <fn> --args <args>` and return trimmed stdout (or error detail).
 (def- eval-air ((air-p str) (fnm str) (args str)) -> (vec any) (!exec)
   (sh/exec-cmd (list "build/alien-air-eval" "--file" air-p "--call" fnm "--args" args) ""))
 
 ;; Run pass-level AIR-eval regression checks for shift-count masking, shared predicates, decoy SIV, and rd-vs-xh.
 (def- run-lvb-air-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((s-neg-in (jp dir "sh65_in.air")) (s-neg-out (jp dir "sh65_out.air"))
-         (s-pos-in (jp dir "sh3_in.air")) (s-pos-out (jp dir "sh3_out.air"))
-         (sp-in (jp dir "shpred_in.air")) (sp-out (jp dir "shpred_out.air"))
-         (so-in (jp dir "shok_in.air")) (so-out (jp dir "shok_out.air"))
-         (dc-in (jp dir "decoy_in.air")) (dc-out (jp dir "decoy_out.air"))
-         (rx-in (jp dir "rdxh_in.air")) (rx-out (jp dir "rdxh_out.air"))
-         (qk-in (jp dir "qkey_in.air")) (qk-out (jp dir "qkey_out.air"))
-         (_w (progn (write-file s-neg-in (air-shift-mask-disp-src 65 t))
-                    (write-file s-pos-in (air-shift-mask-disp-src 3 t))
-                    (write-file sp-in (air-shared-pred-src nil))
-                    (write-file so-in (air-shared-pred-src t))
-                    (write-file dc-in (air-decoy-siv-src))
-                    (write-file rx-in (air-rd-vs-xh-src))
-                    (write-file qk-in (air-quoted-key-decoy-src))))
-         (p1 (run-pass-cli "lvb" s-neg-in s-neg-out))
+  (let* ((s-neg-out (jp dir "sh65_out.air"))
+         (s-pos-out (jp dir "sh3_out.air"))
+         (sp-out (jp dir "shpred_out.air"))
+         (so-out (jp dir "shok_out.air"))
+         (dc-out (jp dir "decoy_out.air"))
+         (rx-out (jp dir "rdxh_out.air"))
+         (qk-out (jp dir "qkey_out.air"))
+         (p1 (write-run-pass-cli dir "sh65" "lvb" (air-shift-mask-disp-src 65 t)))
          (e1 (if (fx= (at p1 0) 0) (eval-air s-neg-out "shift_mask_fn" "(9 2)") p1))
          (f1 (ck (and (fx= (at p1 0) 0) (fx= (at e1 0) 0) (equal (s/trim (at e1 1)) "999")
                       (s/contains (read-file s-neg-out) "(l.ult idx n)"))
                "AIR-eval lvb negative: l.shl(input, 65) masked mod-64 preserves OOB check (returns 999)"
                (cat "p=" (at p1 2) " e=" (at e1 1) " " (at e1 2))))
-         (p2 (run-pass-cli "lvb" s-pos-in s-pos-out))
+         (p2 (write-run-pass-cli dir "sh3" "lvb" (air-shift-mask-disp-src 3 t)))
          (e2a (if (fx= (at p2 0) 0) (eval-air s-pos-out "shift_mask_fn" "(2 2)") p2))
          (e2b (if (fx= (at p2 0) 0) (eval-air s-pos-out "shift_mask_fn" "(3 2)") p2))
          (f2 (ck (and (fx= (at p2 0) 0) (fx= (at e2a 0) 0) (equal (s/trim (at e2a 1)) "0")
@@ -1021,7 +1015,7 @@
                       (not (s/contains (read-file s-pos-out) "(l.ult idx n)")))
                "AIR-eval lvb positive: l.shl(input, 3) folds body bounds check cleanly (0 / 777)"
                (cat "p=" (at p2 2) " e2a=" (at e2a 1) " e2b=" (at e2b 1))))
-         (p3 (run-pass-cli "lvb" sp-in sp-out))
+         (p3 (write-run-pass-cli dir "shpred" "lvb" (air-shared-pred-src nil)))
          (e3a (if (fx= (at p3 0) 0) (eval-air sp-out "shared_pred_fn" "(5 3)") p3))
          (e3b (if (fx= (at p3 0) 0) (eval-air sp-out "shared_pred_fn" "(10 3)") p3))
          (f3 (ck (and (fx= (at p3 0) 0) (fx= (at e3a 0) 0) (equal (s/trim (at e3a 1)) "1")
@@ -1029,26 +1023,26 @@
                       (not (s/contains (read-file sp-out) "(l.ult ix n)")))
                "AIR-eval lvb shared predicate: tight=(xhi+0<n) unmutated (returns 1, not 0) while folding body check"
                (cat "p=" (at p3 2) " e3a=" (at e3a 1) " e3b=" (at e3b 1))))
-         (p4 (run-pass-cli "lvb" so-in so-out))
+         (p4 (write-run-pass-cli dir "shok" "lvb" (air-shared-pred-src t)))
          (e4 (if (fx= (at p4 0) 0) (eval-air so-out "shared_pred_fn" "(5 3)") p4))
          (f4 (ck (and (fx= (at p4 0) 0) (fx= (at e4 0) 0) (equal (s/trim (at e4 1)) "1")
                       (not (s/contains (read-file so-out) "(l.ult ix n)")))
                "AIR-eval lvb shared ok: fresh dispatch predicate emitted without mutating shared ok (returns 1)"
                (cat "p=" (at p4 2) " e4=" (at e4 1))))
-         (p5 (run-pass-cli "lvb" dc-in dc-out))
+         (p5 (write-run-pass-cli dir "decoy" "lvb" (air-decoy-siv-src)))
          (e5 (if (fx= (at p5 0) 0) (eval-air dc-out "decoy_siv_fn" "(5 10 4)") p5))
          (f5 (ck (and (fx= (at p5 0) 0) (fx= (at e5 0) 0) (equal (s/trim (at e5 1)) "999")
                       (s/contains (read-file dc-out) "(l.ult j n1)"))
                "AIR-eval lvb negative: decoy l.mul.ovf secondary IV rejected (returns 999)"
                (cat "p=" (at p5 2) " e5=" (at e5 1))))
-         (p6 (run-pass-cli "lvb" rx-in rx-out))
+         (p6 (write-run-pass-cli dir "rdxh" "lvb" (air-rd-vs-xh-src)))
          (e6a (if (fx= (at p6 0) 0) (eval-air rx-out "rd_vs_xh_fn" "(4 13 10)") p6))
          (e6b (if (fx= (at p6 0) 0) (eval-air rx-out "rd_vs_xh_fn" "(4 13 16)") p6))
          (f6 (ck (and (fx= (at p6 0) 0) (fx= (at e6a 0) 0) (equal (s/trim (at e6a 1)) "999")
                       (fx= (at e6b 0) 0) (equal (s/trim (at e6b 1)) "0"))
                "AIR-eval lvb negative: lv_rd endpoint never confused with exact lv_xh (999 OOB / 0 IB)"
                (cat "p=" (at p6 2) " e6a=" (at e6a 1) " e6b=" (at e6b 1))))
-         (p7 (run-pass-cli "lvb" qk-in qk-out))
+         (p7 (write-run-pass-cli dir "qkey" "lvb" (air-quoted-key-decoy-src)))
          (e7 (if (fx= (at p7 0) 0) (eval-air qk-out "quoted_key_decoy_fn" "(0 10 4 0 0)") p7))
          (f7 (ck (and (fx= (at p7 0) 0) (fx= (at e7 0) 0) (equal (s/trim (at e7 1)) "999")
                       (s/contains (read-file qk-out) "(l.ult i n)"))
@@ -1058,19 +1052,16 @@
 
 ;; Run extra false-edge specialization (`r18_sem`, `w_fn`) and dead slow-backedge defense-in-depth checks.
 (def- run-fpx-disp-extra-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((r18-in (jp dir "r18fe_in.air")) (r18-out (jp dir "r18fe_out.air"))
-         (ilr-in (jp dir "ilrfe_in.air")) (ilr-out (jp dir "ilrfe_out.air"))
-         (dsb-in (jp dir "dsbe_in.air")) (dsb-out (jp dir "dsbe_out.air"))
-         (_w (progn (write-file r18-in (air-r18-disp-false-edge-src))
-                    (write-file ilr-in (air-ipalr-disp-false-edge-src))
-                    (write-file dsb-in (air-dead-slow-backedge-src))))
-         (p1 (run-pass-cli "r18-fpx" r18-in r18-out))
+  (let* ((r18-out (jp dir "r18fe_out.air"))
+         (ilr-out (jp dir "ilrfe_out.air"))
+         (dsb-out (jp dir "dsbe_out.air"))
+         (p1 (write-run-pass-cli dir "r18fe" "r18-fpx" (air-r18-disp-false-edge-src)))
          (t1 (if (fx= (at p1 0) 0) (read-file r18-out) ""))
          (f1 (ck (and (fx= (at p1 0) 0) (s/contains t1 "(l.cpu.has (sym f16c))")
                       (s/contains t1 "(ret (i 1))") (s/contains t1 "(ret (i 2))"))
                "AIR-L r18+hoist (r18_sem): (lv-bce-disp ...) blocks false-edge range fold while hoisting f16c"
                (cat "rc=" (str (at p1 0)) " err=" (at p1 2))))
-         (p2 (run-pass-cli "ipalr-fpx" ilr-in ilr-out))
+         (p2 (write-run-pass-cli dir "ilrfe" "ipalr-fpx" (air-ipalr-disp-false-edge-src)))
          (t2 (if (fx= (at p2 0) 0) (read-file ilr-out) ""))
          (sc-ls (slice-air-fn (s/split-lines t2) "(func slow_callee " nil nil))
          (sc-txt (string-join sc-ls "\n"))
@@ -1079,7 +1070,7 @@
                       (not (s/contains sc-txt "(range ")))
                "AIR-L ipa-lr+hoist (w_fn): (lv-bce-disp ...) blocks false-edge IPA range stamping while hoisting f16c"
                (cat "rc=" (str (at p2 0)) " err=" (at p2 2) " sc=" (s/trunc sc-txt 240 "..."))))
-         (p3 (run-pass-cli "hoist" dsb-in dsb-out))
+         (p3 (write-run-pass-cli dir "dsbe" "hoist" (air-dead-slow-backedge-src)))
          (t3 (if (fx= (at p3 0) 0) (read-file dsb-out) ""))
          (f3 (ck (and (fx= (at p3 0) 0) (not (s/contains t3 "(l.cpu.has (sym f16c))")))
                "AIR-L hoist defense-in-depth: slow_hdr without live back-edge rejected for piggyback"
@@ -1088,23 +1079,20 @@
 
 ;; Run pass-level AIR checks for false-edge specialization guard, inner-before-outer header order, and late IPA f64 unboxing.
 (def- run-fpx-ipa-air-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((fe-in (jp dir "fedge_in.air")) (fe-out (jp dir "fedge_out.air"))
-         (io-in (jp dir "inout_in.air")) (io-out (jp dir "inout_out.air"))
+  (let* ((fe-out (jp dir "fedge_out.air"))
+         (io-out (jp dir "inout_out.air"))
          (ip-in (jp dir "lipa_in.air")) (ip-out (jp dir "lipa_out.air"))
-         (pp-in (jp dir "plipa_in.air")) (pp-out (jp dir "plipa_out.air"))
+         (pp-out (jp dir "plipa_out.air"))
          (lib-s (jp dir "late_ipa_lib.aln")) (lib-o (jp dir "late_ipa_lib.o"))
-         (_w (progn (write-file fe-in (air-disp-false-edge-src))
-                    (write-file io-in (air-inner-before-outer-src))
-                    (write-file ip-in (air-late-ipa-src nil))
-                    (write-file pp-in (air-late-ipa-src t))
-                    (write-file lib-s (late-ipa-lib-src))))
-         (p1 (run-pass-cli "opt-fpx" fe-in fe-out))
+         (_w (progn (write-file ip-in (air-late-ipa-src nil))
+            (write-file lib-s (late-ipa-lib-src))))
+         (p1 (write-run-pass-cli dir "fedge" "opt-fpx" (air-disp-false-edge-src)))
          (fe-txt (if (fx= (at p1 0) 0) (read-file fe-out) ""))
          (f1 (ck (and (fx= (at p1 0) 0) (s/contains fe-txt "(l.cpu.has (sym f16c))")
                       (s/contains fe-txt "(ret (i 1))") (s/contains fe-txt "(ret (i 2))"))
                "AIR-L opt+hoist: (lv-bce-disp ...) blocks false-edge specialization of slow_hdr while hoisting f16c"
                (cat "rc=" (str (at p1 0)) " err=" (at p1 2))))
-         (p2 (run-pass-cli "hoist" io-in io-out))
+         (p2 (write-run-pass-cli dir "inout" "hoist" (air-inner-before-outer-src)))
          (f2 (ck (and (fx= (at p2 0) 0) (s/contains (at p2 1) "PASS_OK:hoist:sw=7:")
                       (not (s/contains (at p2 1) ":f16c=0")))
                "AIR-L hoist: inner header listed before outer header still collects outer-loop FPX block"
@@ -1122,7 +1110,7 @@
                       (fx= (at e3a 0) 0) (fx= (at e3b 0) 0) (equal (s/trim (at e3a 1)) (s/trim (at e3b 1))))
                "AIR-L late IPA: cross-module callee unboxed to -> (f64), ret-guard tailcall kept -> (val), eval parity"
                (cat "rc=" (cat (str (at p3 0)) (cat " err=" (cat (at p3 2) (cat " late=" (cat late-hdr (cat " grd=" grd-hdr)))))))))
-         (p4 (run-pass-cli "ipa-f64" pp-in pp-out))
+         (p4 (write-run-pass-cli dir "plipa" "ipa-f64" (air-late-ipa-src t)))
          (pp-txt (if (fx= (at p4 0) 0) (read-file pp-out) ""))
          (p4-l (slice-air-fn (s/split-lines pp-txt) "(func imp_mod/late_f64 " nil nil))
          (p4-hdr (if (pairp p4-l) (car p4-l) ""))
@@ -1299,36 +1287,27 @@
 
 ;; Run pass-level regressions for `i32` width decoy, dead slow-backedge lvb rejection, `r5ss`/`r1-sar3`/`r8hl` false-edge blocks, and nested FPX single-gate hoisting.
 (def- run-fpx-lvb-seal-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((d32-in (jp dir "d32_in.air")) (d32-out (jp dir "d32_out.air"))
-         (dbe-in (jp dir "lvb_dbe_in.air")) (dbe-out (jp dir "lvb_dbe_out.air"))
-         (r5a-in (jp dir "r5ss_a_in.air")) (r5a-out (jp dir "r5ss_a_out.air"))
-         (r5c-in (jp dir "r5ss_c_in.air")) (r5c-out (jp dir "r5ss_c_out.air"))
-         (r1a-in (jp dir "r1s3_a_in.air")) (r1a-out (jp dir "r1s3_a_out.air"))
-         (r1c-in (jp dir "r1s3_c_in.air")) (r1c-out (jp dir "r1s3_c_out.air"))
-         (r8a-in (jp dir "r8hl_a_in.air")) (r8a-out (jp dir "r8hl_a_out.air"))
-         (r8c-in (jp dir "r8hl_c_in.air")) (r8c-out (jp dir "r8hl_c_out.air"))
-         (nst-in (jp dir "nested_in.air")) (nst-out (jp dir "nested_out.air"))
-         (_w (progn (write-file d32-in (air-i32-decoy-src))
-                    (write-file dbe-in (air-shift-mask-disp-src 3 nil))
-                    (write-file r5a-in (air-r5ss-disp-fe-src t))
-                    (write-file r5c-in (air-r5ss-disp-fe-src nil))
-                    (write-file r1a-in (air-r1s3-disp-fe-src t))
-                    (write-file r1c-in (air-r1s3-disp-fe-src nil))
-                    (write-file r8a-in (air-r8hl-disp-fe-src t))
-                    (write-file r8c-in (air-r8hl-disp-fe-src nil))
-                    (write-file nst-in (air-nested-fpx-hoist-src))))
-         (p1 (run-pass-cli "lvb" d32-in d32-out))
+  (let* ((d32-out (jp dir "d32_out.air"))
+         (dbe-out (jp dir "lvb_dbe_out.air"))
+         (r5a-out (jp dir "r5ss_a_out.air"))
+         (r5c-out (jp dir "r5ss_c_out.air"))
+         (r1a-out (jp dir "r1s3_a_out.air"))
+         (r1c-out (jp dir "r1s3_c_out.air"))
+         (r8a-out (jp dir "r8hl_a_out.air"))
+         (r8c-out (jp dir "r8hl_c_out.air"))
+         (nst-out (jp dir "nested_out.air"))
+         (p1 (write-run-pass-cli dir "d32" "lvb" (air-i32-decoy-src)))
          (e1 (if (fx= (at p1 0) 0) (eval-air d32-out "i32_decoy_fn" "(4294967300 10)") p1))
          (f1 (ck (and (fx= (at p1 0) 0) (fx= (at e1 0) 0) (equal (s/trim (at e1 1)) "999")
                       (s/contains (read-file d32-out) "(l.ult i n)"))
                "AIR-eval lvb negative: i32 truncated decoy rejected (retains l.ult i n, returns 999)"
                (cat "p=" (at p1 2) " e=" (at e1 1) " " (at e1 2))))
-         (p2 (run-pass-cli "lvb" dbe-in dbe-out))
+         (p2 (write-run-pass-cli dir "lvb_dbe" "lvb" (air-shift-mask-disp-src 3 nil)))
          (f2 (ck (and (fx= (at p2 0) 0) (s/contains (read-file dbe-out) "(l.ult idx n)"))
                "AIR-L lvb negative: slow_hdr without live back-edge rejected for BCE folding"
                (cat "rc=" (str (at p2 0)) " err=" (at p2 2))))
-         (p3a (run-pass-cli "r5ss-fpx" r5a-in r5a-out))
-         (p3c (run-pass-cli "r5ss-fpx" r5c-in r5c-out))
+         (p3a (write-run-pass-cli dir "r5ss_a" "r5ss-fpx" (air-r5ss-disp-fe-src t)))
+         (p3c (write-run-pass-cli dir "r5ss_c" "r5ss-fpx" (air-r5ss-disp-fe-src nil)))
          (t3a (if (fx= (at p3a 0) 0) (read-file r5a-out) ""))
          (t3c (if (fx= (at p3c 0) 0) (read-file r5c-out) ""))
          (f3 (ck (and (fx= (at p3a 0) 0) (fx= (at p3c 0) 0)
@@ -1336,8 +1315,8 @@
                       (s/contains t3c "(l.ult idx sub1)"))
                "AIR-L r5ss+hoist: (lv-bce-disp ...) blocks false-edge sat-sub specialization while hoisting f16c"
                (cat "rc=" (str (at p3a 0)) "/" (str (at p3c 0)) " err=" (at p3a 2))))
-         (p4a (run-pass-cli "r1s3-fpx" r1a-in r1a-out))
-         (p4c (run-pass-cli "r1s3-fpx" r1c-in r1c-out))
+         (p4a (write-run-pass-cli dir "r1s3_a" "r1s3-fpx" (air-r1s3-disp-fe-src t)))
+         (p4c (write-run-pass-cli dir "r1s3_c" "r1s3-fpx" (air-r1s3-disp-fe-src nil)))
          (t4a (if (fx= (at p4a 0) 0) (read-file r1a-out) ""))
          (t4c (if (fx= (at p4c 0) 0) (read-file r1c-out) ""))
          (f4 (ck (and (fx= (at p4a 0) 0) (fx= (at p4c 0) 0)
@@ -1345,14 +1324,14 @@
                       (not (s/contains t4c "(l.sar vp8 (i 3))")))
                "AIR-L r1-sar3+hoist: (lv-bce-disp ...) blocks false-edge sar3 specialization while hoisting f16c"
                (cat "rc=" (str (at p4a 0)) "/" (str (at p4c 0)) " err=" (at p4a 2))))
-         (p5a (run-pass-cli "r8hl-sx" r8a-in r8a-out))
-         (p5c (run-pass-cli "r8hl-sx" r8c-in r8c-out))
+         (p5a (write-run-pass-cli dir "r8hl_a" "r8hl-sx" (air-r8hl-disp-fe-src t)))
+         (p5c (write-run-pass-cli dir "r8hl_c" "r8hl-sx" (air-r8hl-disp-fe-src nil)))
          (f5 (ck (and (fx= (at p5a 0) 0) (fx= (at p5c 0) 0)
                       (s/contains (at p5a 1) "PASS_OK:r8hl-sx:false")
                       (s/contains (at p5c 1) "PASS_OK:r8hl-sx:true"))
                "AIR-L r8hl-sx: (lv-bce-disp ...) blocks false-edge storex proof (false with attr, true without)"
                (cat "a=" (at p5a 1) " c=" (at p5c 1))))
-         (p6 (run-pass-cli "hoist" nst-in nst-out))
+         (p6 (write-run-pass-cli dir "nested" "hoist" (air-nested-fpx-hoist-src)))
          (t6 (if (fx= (at p6 0) 0) (read-file nst-out) ""))
          (ng (cnt-with (s/split-lines t6) "(l.cpu.has (sym f16c))" 0))
          (f6 (ck (and (fx= (at p6 0) 0) (fx= ng 1) (not (s/contains (at p6 1) ":f16c=0")))
@@ -1414,17 +1393,8 @@
       "    (attrs (effects read) loop-opt)"
       "    (block entry ((x val ((kind f64))))"
       "      (ret x)))"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-fresh-box-fn "fresh_f64")
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (bp ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) bp (i 8) one)"
@@ -1454,10 +1424,7 @@
       "      (= (alias_ptr ptr) (l.i64.to.ptr hp))"
       "      (l.store (type f64) alias_ptr (i 8) f1)"
       "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (rb val) (call (sym fresh_alias) one two))"
       "      (= (vf f64) (l.load (type f64) rb (i 3)))"
@@ -1488,10 +1455,7 @@
       "    (block merge ((pa val ((kind f64))))"
       "      (l.store (type f64) pa (i 3) f1)"
       "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (rb val) (call (sym phi_mut_ret) (i 1) one two))"
       "      (= (vf f64) (l.load (type f64) rb (i 3)))"
@@ -1526,10 +1490,7 @@
       "      (jump m2 r2))"
       "    (block m2 ((ph2 val ((kind f64))))"
       "      (ret ph2)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (bp ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) bp (i 8) one)"
@@ -1614,13 +1575,7 @@
     (list
       "(air-module ipa_memset_mod"
       "  (attrs privileged)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh_f64")
       "  (func clobber ((u i64)) -> (i64)"
       "    (attrs (effects read write) (caps ffi) loop-opt)"
       "    (block entry ((u i64))"
@@ -1629,10 +1584,7 @@
       "      (= (ap ptr) (l.i64.to.ptr base) (cap ffi))"
       "      (l.memset ap (i 0) (i 16))"
       "      (ret (i 0))))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (rb val) (call (sym fresh_f64) one))"
       "      (= (z i64) (call (sym clobber) u))"
       "      (= (vf f64) (l.load (type f64) rb (i 3)))"
@@ -1646,17 +1598,8 @@
     (list
       "(air-module ipa_priv_caller_mod"
       "  (attrs privileged)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-fresh-box-fn "fresh_f64")
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (= (ai i64) (l.ptr.to.i64 ap))"
@@ -1676,17 +1619,8 @@
     (list
       "(air-module ipa_ffi_caller_mod"
       "  (attrs)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-fresh-box-fn "fresh_f64")
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) ap (i 8) one)"
@@ -1738,10 +1672,7 @@
         "      (= (ap ptr) (l.i64.to.ptr ni) (cap ffi))"
         mut-line
         "      (ret r)))"
-        "  (func main ((u i64)) -> (i64)"
-        (cat "    (attrs " eff-s " (caps ffi) loop-opt)")
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-main-entry (cat "    (attrs " eff-s " (caps ffi) loop-opt)"))
         "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
         "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
         "      (l.store (type f64) ap (i 8) one)"
@@ -1775,10 +1706,7 @@
       "      (l.store (type f64) bp (i 8) lv)"
       "      (= (r val) (l.tag bp (i 5)) (facts (kind f64)))"
       "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) ap (i 8) one)"
       "      (= (av val) (l.tag ap (i 5)) (facts (kind f64)))"
@@ -1801,13 +1729,7 @@
       (list
         "(air-module ipa_hof_clob_mod"
         "  (attrs)"
-        "  (func fresh_f64 ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh_f64")
         "  (func clob_thunk () -> (val)"
         "    (attrs (effects read write) (caps ffi) loop-opt)"
         "    (block entry ()"
@@ -1819,12 +1741,9 @@
         "      (l.store (type f64) wp (i 8) two)"
         "      (= (z val) (h.const (i 0)) (facts fix))"
         "      (ret z)))"
-        "  (func main ((u i64)) -> (i64)"
-        (if (fx= mode 3)
+        (air-main-entry (if (fx= mode 3)
           "    (attrs (effects read write alloc move hp trap div) (caps ffi dyn) loop-opt)"
-          "    (attrs (effects read write alloc move hp trap div) (caps ffi) loop-opt)")
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+          "    (attrs (effects read write alloc move hp trap div) (caps ffi) loop-opt)"))
         "      (= (rb val) (call (sym fresh_f64) one))"
         "      (= (clo val) (h.clo.new (sym clob_thunk)))"
         call-lines
@@ -1839,13 +1758,7 @@
     (list
       "(air-module ipa_mut_bytes_mod"
       "  (attrs)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh_f64")
       "  (func clob_mb ((addr val) (v val)) -> (val)"
       "    (attrs (effects read write alloc move hp trap div) (caps ffi) loop-opt)"
       "    (block entry ((addr val) (v val))"
@@ -1854,10 +1767,7 @@
       "      (= (mb val) (call.rt (sym rt_ffi_cmutbytes_to_val) addr n16) (cap ffi))"
       "      (= (r val) (call.rt (sym rt_mut_bytes_set_i64) mb o8 v))"
       "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap div) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap div) (caps ffi) loop-opt)")
       "      (= (rb val) (call (sym fresh_f64) one))"
       "      (= (a0 val) (h.const (i 268435456)) (facts fix))"
       "      (= (z0 val) (h.const (i 0)) (facts fix))"
@@ -1873,13 +1783,7 @@
     (list
       "(air-module ipa_stash_ptr_mod"
       "  (attrs privileged)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh_f64")
       "  (func stash_ptr ((buf val) (addr i64)) -> (i64)"
       "    (attrs (effects write) (caps ffi) loop-opt)"
       "    (block entry ((buf val) (addr i64))"
@@ -1892,10 +1796,7 @@
       "      (= (ap ptr) (l.load (type ptr) buf (i 3)))"
       "      (l.store (type f64) ap (i 8) v)"
       "      (ret (i 0))))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (buf ptr) (l.alloc (i 16) (i 4312)))"
       "      (= (bufv val) (l.tag buf (i 5)))"
@@ -1913,17 +1814,8 @@
     (list
       "(air-module ipa_ro_alias_mod"
       "  (attrs)"
-      "  (func fresh ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-fresh-box-fn "fresh")
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (nine f64) (l.bitcast (type f64) (i 4621256167635550208)))"
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) ap (i 8) one)"
@@ -1948,17 +1840,8 @@
     (list
       "(air-module ipa_laddr_mod"
       "  (attrs)"
-      "  (func fresh_f64 ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-fresh-box-fn "fresh_f64")
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
       "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) ap (i 8) one)"
@@ -2017,18 +1900,9 @@
       (list
         "(air-module ipa_mutant_k_mod"
         mattr
-        "  (func fresh_f64 ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh_f64")
         helper
-        "  (func main ((u i64)) -> (i64)"
-        (cat "    (attrs (effects read write alloc move hp trap)" mcaps " loop-opt)")
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-main-entry (cat "    (attrs (effects read write alloc move hp trap)" mcaps " loop-opt)"))
         "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
         "      (= (rb val) (call (sym fresh_f64) one))"
         main-body
@@ -2134,23 +2008,9 @@
                  "    (attrs (effects) loop-opt)"
                  "    (block entry ((x val))"
                  "      (ret x)))"
-                 "  (func read_peer ((addr i64)) -> (f64)"
-                 "    (attrs (effects read) (caps ffi) loop-opt)"
-                 "    (block entry ((addr i64))"
-                 "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
-                 "      (= (pv f64) (l.load (type f64) peer (i 8)))"
-                 "      (ret pv)))")
+                 (air-read-peer-fn))
                "\n"))
-            ((fx= mode 1)
-             (string-join
-               (list
-                 "  (func read_peer ((addr i64)) -> (f64)"
-                 "    (attrs (effects read) (caps ffi) loop-opt)"
-                 "    (block entry ((addr i64))"
-                 "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
-                 "      (= (pv f64) (l.load (type f64) peer (i 8)))"
-                 "      (ret pv)))")
-               "\n"))
+            ((fx= mode 1) (air-read-peer-fn))
             (t "")))
         (main-body
           (cond
@@ -2163,10 +2023,7 @@
                  "      (= (sh i64) (l.shl s (i 3)))"
                  "      (= (pi i64) (l.add sh (i 16)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 1)
              (string-join
@@ -2177,10 +2034,7 @@
                  "      (= (t7 i64) (l.and ab (i 7)))"
                  "      (= (pi i64) (l.add ab (i 11)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 2)
              (string-join
@@ -2191,10 +2045,7 @@
                  "      (= (t7 i64) (l.and ab (i 7)))"
                  "      (= (pi i64) (l.add ab (i 11)))"
                  "      (= (pv f64) (call.rt (sym rt_ffi_read_f64_u) pi (i 8)) (cap ffi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             (t
              (string-join
@@ -2210,20 +2061,11 @@
       (list
         "(air-module ipa_vb_seal_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh")
         helpers
-        "  (func main ((u i64)) -> (i64)"
-        (if (fx>= mode 2)
+        (air-main-entry (if (fx>= mode 2)
           "    (attrs (effects read write alloc move hp trap div noreturn) (caps ffi) loop-opt)"
-          "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+          "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"))
         "      (= (nine f64) (l.bitcast (type f64) (i 4621256167635550208)))"
         "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
         "      (l.store (type f64) ap (i 8) one)"
@@ -2250,10 +2092,7 @@
                  "      (= (hit b1) (l.eq x (i 0)))"
                  "      (= (pi i64) (l.select hit (i 268435472) (i 268435488)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 1)
              (string-join
@@ -2263,10 +2102,7 @@
                  "      (= (x i64) (l.xor ab sb))"
                  "      (= (eq32 b1) (l.eq x (i 32)))"
                  "      (= (pv f64) (l.select eq32 one nine))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 2)
              (string-join
@@ -2278,10 +2114,7 @@
                  "      (= (s i64) (l.select cond1 x (i 0)))"
                  "      (= (eq32 b1) (l.eq s (i 32)))"
                  "      (= (pv f64) (l.select eq32 one nine))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 3)
              (string-join
@@ -2293,10 +2126,7 @@
                  "      (= (ab i64) (l.load (type i64) cv (i 7)))"
                  "      (= (pi i64) (l.add ab (i 11)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             ((fx= mode 4)
              (string-join
@@ -2308,10 +2138,7 @@
                  "      (= (cv val) (l.tag cp (i 1)))"
                  "      (= (pi i64) (l.add ab (i 11)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n"))
             (t
              (string-join
@@ -2324,32 +2151,15 @@
                  "      (= (cv val) (l.tag cp (i 1)))"
                  "      (= (pi i64) (l.add ab (i 11)))"
                  "      (= (pv f64) (call (sym read_peer) pi))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))")
+                 (air-ret-rb-plus-pv))
                "\n")))))
     (string-join
       (list
         "(air-module ipa_r11_seal_mod"
         (if (fx= mode 5) "  (attrs privileged)" "  (attrs)")
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
-        "  (func read_peer ((addr i64)) -> (f64)"
-        "    (attrs (effects read) (caps ffi) loop-opt)"
-        "    (block entry ((addr i64))"
-        "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
-        "      (= (pv f64) (l.load (type f64) peer (i 8)))"
-        "      (ret pv)))"
-        "  (func main ((u i64)) -> (i64)"
-        "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-fresh-box-fn "fresh")
+        (air-read-peer-fn)
+        (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
         "      (= (nine f64) (l.bitcast (type f64) (i 4621256167635550208)))"
         "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
         "      (l.store (type f64) ap (i 8) one)"
@@ -2391,10 +2201,7 @@
          "      (= (ab i64) (l.load (type i64) rv0 (i 3)))"
          "      (= (pi i64) (l.add ab (i 11)))"
          "      (= (pv f64) (call (sym read_peer) pi))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     ((fx= mode 1)
      (string-join
@@ -2430,10 +2237,7 @@
          "      (= (ab i64) (l.load (type i64) sv (i 3)))"
          "      (= (pi i64) (l.add ab (i 11)))"
          "      (= (pv f64) (call (sym read_peer) pi))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     ((fx= mode 3)
      (string-join
@@ -2448,10 +2252,7 @@
          "      (= (hit b1) (l.eq ab fb))"
          "      (= (pi i64) (l.select hit (i 268435472) (i 268435488)))"
          "      (= (pv f64) (call (sym read_peer) pi))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     ((fx= mode 4)
      (string-join
@@ -2463,10 +2264,7 @@
          "      (= (addr i64) (l.add u (i 268435512)))"
          "      (= (fv val) (call (sym load_ffi_val) addr))"
          "      (= (pv f64) (l.load (type f64) fv (i 3)))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     ((fx= mode 5)
      (string-join
@@ -2483,10 +2281,7 @@
          "      (= (hit b1) (l.eq ab fb))"
          "      (= (pi i64) (l.select hit (i 268435472) (i 268435488)))"
          "      (= (pv f64) (call (sym read_peer) pi))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     ((fx= mode 6)
      (string-join
@@ -2494,10 +2289,7 @@
          "      (= (k i64) (l.sub u (i 2)))"
          "      (= (ab i64) (l.loadx (type i64) sv k (i 8) (i 3)))"
          "      (= (pv f64) (l.bitcast (type f64) ab))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))
     (t
      (string-join
@@ -2508,10 +2300,7 @@
          "      (= (k i64) (l.sub u (i 5)))"
          "      (= (ab i64) (l.loadx (type i64) uv k (i 8) (i 11)))"
          "      (= (pv f64) (l.bitcast (type f64) ab))"
-         "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-         "      (= (sm f64) (l.fadd rv pv))"
-         "      (= (iv i64) (l.cvt.i64.f64 sm))"
-         "      (ret iv)))")
+         (air-ret-rb-plus-pv))
        "\n"))))
 
 ;; Wrap `air-ipa-r12-q-body` into a complete AIR-L module with `fresh`, `read_peer`, `hide`, and `load_ffi_val`.
@@ -2520,19 +2309,8 @@
     (list
       "(air-module ipa_r12_q_mod"
       "  (attrs)"
-      "  (func fresh ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
-      "  (func read_peer ((addr i64)) -> (f64)"
-      "    (attrs (effects read) (caps ffi) loop-opt)"
-      "    (block entry ((addr i64))"
-      "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
-      "      (= (pv f64) (l.load (type f64) peer (i 8)))"
-      "      (ret pv)))"
+      (air-fresh-box-fn "fresh")
+      (air-read-peer-fn)
       "  (func hide ((x val)) -> (val)"
       "    (attrs loop-opt)"
       "    (block entry ((x val))"
@@ -2543,10 +2321,7 @@
       "      (= (peer ptr) (l.i64.to.ptr addr) (cap ffi))"
       "      (= (fv val) (l.load (type val) peer (i 0)))"
       "      (ret fv)))"
-      "  (func main ((u i64)) -> (i64)"
-      "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)"
-      "    (block entry ((u i64))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+      (air-main-entry "    (attrs (effects read write alloc move hp trap) (caps ffi) loop-opt)")
       "      (= (nine f64) (l.bitcast (type f64) (i 4621256167635550208)))"
       "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
       "      (l.store (type f64) ap (i 8) one)"
@@ -2589,13 +2364,7 @@
       (if unbox-p
         (string-join
           (list
-            "  (func fresh ((f f64)) -> (val)"
-            "    (attrs (effects write alloc move hp) loop-opt)"
-            "    (block entry ((f f64))"
-            "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-            "      (l.store (type f64) p (i 8) f)"
-            "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-            "      (ret r)))")
+            (air-fresh-box-fn "fresh"))
           "\n")
         (string-join
           (list
@@ -2697,10 +2466,7 @@
                  "      (= (k i64) (l.sub u (i 2)))"
                  "      (= (ab i64) (l.loadx (type i64) sv k (i 8) (i 3)))"
                  "      (= (pv f64) (l.bitcast (type f64) ab))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))") "\n"))
+                 (air-ret-rb-plus-pv)) "\n"))
             ((fx= mode 1)
              (string-join
                (list
@@ -2710,10 +2476,7 @@
                  "      (= (k i64) (l.sub u (i 5)))"
                  "      (= (ab i64) (l.loadx (type i64) uv k (i 8) (i 11)))"
                  "      (= (pv f64) (l.bitcast (type f64) ab))"
-                 "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-                 "      (= (sm f64) (l.fadd rv pv))"
-                 "      (= (iv i64) (l.cvt.i64.f64 sm))"
-                 "      (ret iv)))") "\n"))
+                 (air-ret-rb-plus-pv)) "\n"))
             ((fx= mode 2)
              (string-join
                (list
@@ -2759,20 +2522,11 @@
       (list
         "(air-module ipa_r13_noffi_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh")
         "  (func hide ((x val)) -> (val)"
         "    (attrs loop-opt)"
         "    (block entry ((x val)) (ret x)))"
-        "  (func main ((u i64)) -> (i64)"
-        "    (attrs (effects read write alloc move hp trap) loop-opt)"
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
         "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))"
         "      (= (nine f64) (l.bitcast (type f64) (i 4621256167635550208)))"
         "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
@@ -2839,17 +2593,8 @@
       (list
         "(air-module ipa_r13_h12_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
-        "  (func main ((u i64)) -> (i64)"
-        "    (attrs (effects read write alloc move hp trap) loop-opt)"
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-fresh-box-fn "fresh")
+        (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
         "      (= (ap ptr) (l.alloc (i 16) (i 4312)))"
         "      (l.store (type f64) ap (i 8) one)"
         "      (= (anchor val) (l.tag ap (i 5)) (facts (kind f64)))"
@@ -2953,17 +2698,8 @@
       (list
         "(air-module ipa_r13_h34_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
-        "  (func main ((u i64)) -> (i64)"
-        "    (attrs (effects read write alloc move hp trap div) loop-opt)"
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-fresh-box-fn "fresh")
+        (air-main-entry "    (attrs (effects read write alloc move hp trap div) loop-opt)")
         "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
         "      (= (vp ptr) (l.alloc (i 24) (i 6280)))"
         "      (l.store (type i64) vp (i 8) (i 1))"
@@ -3065,17 +2801,8 @@
       (list
         "(air-module ipa_priv_tc_clo_mod"
         "  (attrs privileged)"
-        "  (func fresh_f64 ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
-        "  (func main ((u i64)) -> (i64)"
-        "    (attrs (effects read write alloc move hp trap) loop-opt)"
-        "    (block entry ((u i64))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
+        (air-fresh-box-fn "fresh_f64")
+        (air-main-entry "    (attrs (effects read write alloc move hp trap) loop-opt)")
         "      (= (rb val) (call (sym fresh_f64) one) (facts (kind f64)))"
         body
         ")\n")
@@ -3095,13 +2822,7 @@
       (list
         "(air-module ipa_wide_join_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh")
         "  (func wide_join ((sel i64) (v val ((kind i64-vec)))) -> (i64)"
         "    (attrs (effects read write alloc move hp trap) loop-opt)"
         "    (block entry ((sel i64) (v val ((kind i64-vec))))"
@@ -3146,28 +2867,11 @@
       (list
         "(air-module ipa_one_hop_mod"
         "  (attrs)"
-        "  (func fresh ((f f64)) -> (val)"
-        "    (attrs (effects write alloc move hp) loop-opt)"
-        "    (block entry ((f f64))"
-        "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-        "      (l.store (type f64) p (i 8) f)"
-        "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-        "      (ret r)))"
+        (air-fresh-box-fn "fresh")
         "  (func one_hop ((v val ((kind i64-vec)))) -> (i64)"
         "    (attrs (effects read write alloc move hp trap div) loop-opt)"
         "    (block entry ((v val ((kind i64-vec))))"
-        "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
-        "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
-        "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-        "      (= (ln i64) (l.load (type i64) v (i 3)))"
-        "      (= (ln1 i64) (l.add ln (i 1)))"
-        "      (= (nov b1) (l.gt ln1 ln))"
-        "      (br nov (pre0) (done (i 0))))"
-        "    (block pre0 ()"
-        "      (= (lm1 i64) (l.sub ln (i 1)))"
-        "      (= (ok0 b1) (l.lt lm1 ln))"
-        "      (br ok0 (pre) (done (i 0))))"
-        "    (block pre ()"
+        (air-one-hop-entry-guards)
         (cat "      (jump hdr (i 0) " va "))")
         (cat "    (block hdr ((i i64) " qp ")")
         "      (attrs loop-header)"
@@ -3192,28 +2896,11 @@
     (list
       "(air-module ipa_entry_hop_mod"
       "  (attrs)"
-      "  (func fresh ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh")
       "  (func entry_hop ((r val ((kind i64-vec))) (v val ((kind i64-vec)))) -> (i64)"
       "    (attrs (effects read write alloc move hp trap div) loop-opt)"
       "    (block entry ((r val ((kind i64-vec))) (v val ((kind i64-vec))))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
-      "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
-      "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-      "      (= (ln i64) (l.load (type i64) v (i 3)))"
-      "      (= (ln1 i64) (l.add ln (i 1)))"
-      "      (= (nov b1) (l.gt ln1 ln))"
-      "      (br nov (pre0) (done (i 0))))"
-      "    (block pre0 ()"
-      "      (= (lm1 i64) (l.sub ln (i 1)))"
-      "      (= (ok0 b1) (l.lt lm1 ln))"
-      "      (br ok0 (pre) (done (i 0))))"
-      "    (block pre ()"
+      (air-one-hop-entry-guards)
       "      (jump hdr (i 0) v))"
       "    (block hdr ((i i64) (q val ((kind i64-vec))))"
       "      (attrs loop-header)"
@@ -3237,28 +2924,11 @@
     (list
       "(air-module ipa_catch_hop_mod"
       "  (attrs)"
-      "  (func fresh ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh")
       "  (func catch_hop ((v val ((kind i64-vec))) (s val ((kind i64-vec)))) -> (i64)"
       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)"
       "    (block entry ((v val ((kind i64-vec))) (s val ((kind i64-vec))))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
-      "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
-      "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-      "      (= (ln i64) (l.load (type i64) v (i 3)))"
-      "      (= (ln1 i64) (l.add ln (i 1)))"
-      "      (= (nov b1) (l.gt ln1 ln))"
-      "      (br nov (pre0) (done (i 0))))"
-      "    (block pre0 ()"
-      "      (= (lm1 i64) (l.sub ln (i 1)))"
-      "      (= (ok0 b1) (l.lt lm1 ln))"
-      "      (br ok0 (pre) (done (i 0))))"
-      "    (block pre ()"
+      (air-one-hop-entry-guards)
       "      (jump hdr (i 0) v))"
       "    (block hdr ((i i64) (q val ((kind i64-vec))))"
       "      (attrs loop-header)"
@@ -3289,28 +2959,11 @@
     (list
       "(air-module ipa_hcase_hop_mod"
       "  (attrs)"
-      "  (func fresh ((f f64)) -> (val)"
-      "    (attrs (effects write alloc move hp) loop-opt)"
-      "    (block entry ((f f64))"
-      "      (= (p ptr) (l.alloc (i 16) (i 4312)))"
-      "      (l.store (type f64) p (i 8) f)"
-      "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))"
-      "      (ret r)))"
+      (air-fresh-box-fn "fresh")
       "  (func hcase_hop ((v val ((kind i64-vec))) (s val ((kind i64-vec))) (k val)) -> (i64)"
       "    (attrs (effects read write alloc move hp trap div) loop-opt)"
       "    (block entry ((v val ((kind i64-vec))) (s val ((kind i64-vec))) (k val))"
-      "      (= (one f64) (l.bitcast (type f64) (i 4607182418800017408)))"
-      "      (= (rb val) (call (sym fresh) one) (facts (kind f64)))"
-      "      (= (rv f64) (l.load (type f64) rb (i 3)))"
-      "      (= (ln i64) (l.load (type i64) v (i 3)))"
-      "      (= (ln1 i64) (l.add ln (i 1)))"
-      "      (= (nov b1) (l.gt ln1 ln))"
-      "      (br nov (pre0) (done (i 0))))"
-      "    (block pre0 ()"
-      "      (= (lm1 i64) (l.sub ln (i 1)))"
-      "      (= (ok0 b1) (l.lt lm1 ln))"
-      "      (br ok0 (pre) (done (i 0))))"
-      "    (block pre ()"
+      (air-one-hop-entry-guards)
       "      (jump hdr (i 0) v))"
       "    (block hdr ((i i64) (q val ((kind i64-vec))))"
       "      (attrs loop-header)"
@@ -3363,13 +3016,12 @@
 ;; Run strict `(lv-bce-disp ...)`, public-only TC slot, raw `st == 32/48/208` rejection, wide-join, and one-hop loop scaling pins.
 (def- run-fpx-tc-clo-join-pins ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((f0-in (jp dir "repro_fpx_in.air")) (f0-out (jp dir "repro_fpx_out.air"))
-         (f1-in (jp dir "repro_fpx_disp_in.air")) (f1-out (jp dir "repro_fpx_disp_out.air"))
+         (f1-out (jp dir "repro_fpx_disp_out.air"))
          (wj1 (jp dir "ipa_wj_1024.air")) (wo1 (jp dir "ipa_wj_1024_o.air"))
          (wj4 (jp dir "ipa_wj_4096.air")) (wo4 (jp dir "ipa_wj_4096_o.air"))
          (_w (progn (write-file f0-in (air-fpx-ordinary-br-src nil))
-                    (write-file f1-in (air-fpx-ordinary-br-src t))
-                    (write-file wj1 (air-ipa-wide-join-src 1024))
-                    (write-file wj4 (air-ipa-wide-join-src 4096))))
+            (write-file wj1 (air-ipa-wide-join-src 1024))
+            (write-file wj4 (air-ipa-wide-join-src 4096))))
          (p0 (run-pass-cli "hoist" f0-in f0-out))
          (t0 (if (fx= (at p0 0) 0) (read-file f0-out) ""))
          (ea (eval-air f0-in "repro_fpx" "(1 4)"))
@@ -3382,7 +3034,7 @@
                           (equal e12 (s/trim (at eb 1))))
                    "AIR-eval hoist negative: unattributed br between two lv-bce-fh loops not hijacked (eval 12.0 before & after)"
                    (cat "out=" (at p0 1) " ea=" (at ea 1) " eb=" (at eb 1) " err=" (at p0 2))))
-         (p1 (run-pass-cli "hoist" f1-in f1-out))
+         (p1 (write-run-pass-cli dir "repro_fpx_disp" "hoist" (air-fpx-ordinary-br-src t)))
          (f-fpx1 (ck (and (fx= (at p1 0) 0) (s/contains (at p1 1) "PASS_OK:hoist:sw=0:")
                           (s/contains (read-file f1-out) "l.cpu.has"))
                    "AIR-L hoist positive: verified (lv-bce-disp b_b) unrolled lv-bce-fh piggybacks l.cpu.has"
@@ -3525,16 +3177,15 @@
 (def- run-ipa-failclosed-pins ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((two "4611686018427387904")
          (mb-in (jp dir "ipa_mb_in.air")) (mb-out (jp dir "ipa_mb_out.air"))
-         (rc-in (jp dir "lvb_ref_in.air")) (rc-out (jp dir "lvb_ref_out.air"))
-         (_w (progn (write-file mb-in (air-ipa-mut-bytes-src))
-                    (write-file rc-in (air-lvb-refine-cont-src))))
+         (rc-out (jp dir "lvb_ref_out.air"))
+         (_w (progn (write-file mb-in (air-ipa-mut-bytes-src))))
          (pm (run-pass-cli "ipa-f64" mb-in mb-out))
          (mfl (if (fx= (at pm 0) 0) (slice-air-fn (s/split-lines (read-file mb-out)) "(func fresh_f64 " nil nil) nil))
          (mhdr (if (pairp mfl) (car mfl) ""))
          (f-mb (ck (and (fx= (at pm 0) 0) (s/contains mhdr "-> (val)") (s/contains (string-join mfl "\n") "(l.alloc "))
                  "AIR-L ipa-f64 mut-bytes clobber via rt_ffi_cmutbytes_to_val + rt_mut_bytes_set_i64 keeps fresh_f64 -> (val)"
                  (cat "hdr=" mhdr " err=" (at pm 2))))
-         (pr (run-pass-cli "lvb" rc-in rc-out))
+         (pr (write-run-pass-cli dir "lvb_ref" "lvb" (air-lvb-refine-cont-src)))
          (rtxt (if (fx= (at pr 0) 0) (read-file rc-out) ""))
          (bpos (string-find rtxt "(block body ()" 0))
          (bseg (if (fx>= bpos 0) (sub rtxt bpos (len rtxt)) ""))
@@ -3618,15 +3269,14 @@
 
 ;; Run `switch` multi-edge latch soundness, mutable-box `ipa-f64` aliasing soundness, and nested-loop O(N) scaling regressions.
 (def- run-soundness-and-scale-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((sw-in (jp dir "sw_latch_in.air")) (sw-out (jp dir "sw_latch_out.air"))
+  (let* ((sw-out (jp dir "sw_latch_out.air"))
          (al-in (jp dir "alias_f64_in.air")) (al-out (jp dir "alias_f64_out.air"))
          (lv-in (jp dir "lvb_256.air")) (lv-out (jp dir "lvb_256_out.air"))
          (fp-in (jp dir "fpx_256.air")) (fp-out (jp dir "fpx_256_out.air"))
-         (_w (progn (write-file sw-in (air-switch-latch-src))
-                    (write-file al-in (air-alias-f64-src))
-                    (write-file lv-in (air-nested-scale-src 256 0))
-                    (write-file fp-in (air-nested-scale-src 256 1))))
-         (p1 (run-pass-cli "lvb" sw-in sw-out))
+         (_w (progn (write-file al-in (air-alias-f64-src))
+            (write-file lv-in (air-nested-scale-src 256 0))
+            (write-file fp-in (air-nested-scale-src 256 1))))
+         (p1 (write-run-pass-cli dir "sw_latch" "lvb" (air-switch-latch-src)))
          (e1a (if (fx= (at p1 0) 0) (eval-air sw-out "switch_latch_fn" "(5 1)") p1))
          (e1b (if (fx= (at p1 0) 0) (eval-air sw-out "switch_latch_fn" "(5 0)") p1))
          (f1 (ck (and (fx= (at p1 0) 0) (s/contains (read-file sw-out) "(l.ult i n)")

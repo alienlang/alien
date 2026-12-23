@@ -12,6 +12,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import opt_soundness_kit :only (compiler-call))
+(import runner_fixtures :only (safe-home-exe))
 
 (def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
   (if ok
@@ -132,12 +134,6 @@
     (if (fx< (len ls) 2) -1
       (let ((ts (s/split-ws (nth 1 ls))))
         (if (null ts) -1 (let ((v (string-to-number (car ts)))) (if (numberp v) v -1)))))))
-
-(def- find-dwarfdump () -> (? str) (!fs-ro !exec)
-  (or (sh/which "llvm-dwarfdump") (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil)))
-
-(def- find-objdump-llvm () -> (? str) (!fs-ro !exec)
-  (or (sh/which "llvm-objdump") (if (sh/exec-p "/opt/llvm/bin/llvm-objdump") "/opt/llvm/bin/llvm-objdump" nil)))
 
 ;; ELF64 section table as `#(names-vec types-vec offs-vec sizes-vec infos-vec aligns-vec)`.
 (def- elf-secs ((b str)) -> (vec any)
@@ -290,8 +286,13 @@
                   (and (fx>= tg 0) (fx< (fxshr tg 2) nw) (not (fx= (vec-ref ids (fxshr tg 2)) (vec-ref ids i)))))))
       (macho-branch-scan b toff (fx+ i 1) nw ids cov (if x (fx+ bad 1) bad)))))
 
+;; Resolve host tool `nm` on PATH, else fall back to the fixed install path `alt` when it is executable.
 (def- find-tool ((nm str) (alt str)) -> (? str) (!fs-ro !exec)
   (or (sh/which nm) (if (sh/exec-p alt) alt nil)))
+
+;; Resolve host tool `nm` on PATH, else a vetted `$HOME/rel` (absolute HOME, sh/safe-exe-p), or nil.
+(def- find-home-tool ((nm str) (rel str)) -> (? str) (!fs-ro !exec)
+  (or (sh/which nm) (safe-home-exe (list rel))))
 
 ;; Primary Mach-O atom starts (`vals`) that are not a DWARF `DW_TAG_subprogram` `DW_AT_low_pc` in `dd --debug-info`
 ;; text `txt`: an atom opened at a catch landing pad or other internal `.L*` label has no subprogram there.
@@ -363,7 +364,7 @@
 ;; Section 7: AArch64 ELF64 `ld.lld --gc-sections` (plus `--shuffle-sections`) + `qemu-aarch64` run, and x86-64 `-shared`
 ;; `dlopen` + `dlsym` call of a `--function-sections` export.
 (def- s8c-link-chk ((alien str) (wd str) (lsrc str) (msrc str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+  (let* ((lld (find-home-tool "ld.lld" ".elan/toolchains/stable/bin/ld.lld"))
          (qemu (sh/which "qemu-aarch64")) (clang (sh/which "clang")) (cc (or (sh/which "gcc") (sh/which "cc")))
          (nmb (find-tool "llvm-nm" "/opt/llvm/bin/llvm-nm"))
          (f1 (if (not (and (stringp lld) (stringp qemu) (stringp clang) (stringp nmb)))
@@ -402,8 +403,7 @@
                    (s8c-ng alien (list "--lib" "--acr" "--function-sections" "--out-obj" (cat wd "/na.o")) lsrc)))
          (fs (sh/exec-cmd (list alien "--freestanding" "--lib" "--function-sections" "--out-obj" (cat wd "/nf.o") "--file" lsrc) ""))
          (pw (if (stringp dd) (s8c-pal-win-hits alien wd msrc dd '("x86-64-linux" "aarch64-linux-android" "aarch64-apple-ios") 0) -1))
-         (tc (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-x64-gc-roots" "--args"
-                                "(((0 \"f1\") (21) (0 \"f2\") (174 1 1 2) (0 \"f3\") (21) (0 \"f4\") (9 \"rt_err_oob\") (75) (0 \"f5\") (9 \"helper\") (75) (0 \"f6\") (21)) nil nil nil)") ""))
+         (tc (compiler-call "xa-obj-x64-gc-roots" "(((0 \"f1\") (21) (0 \"f2\") (174 1 1 2) (0 \"f3\") (21) (0 \"f4\") (9 \"rt_err_oob\") (75) (0 \"f5\") (9 \"helper\") (75) (0 \"f6\") (21)) nil nil nil)"))
          (t1 (s8c-chain-ms wd 1000)) (t4 (s8c-chain-ms wd 4000)))
     (->> fail
       (chk neg "CLI rejects --function-sections for --bin, --out-elf (x86-64/AArch64), run mode, and --lib --acr" "")
@@ -439,44 +439,31 @@
     (cons (cat "(6 5 \"L_t" (str i) "\") " fill (if (fx= i 0) "(0 \"L_pre\")" (cat "(0 \"L_t" (str (fx- i 1)) "\")")) " (21) ")
           (s8c-chain-body (fx+ i 1) n fill tail))))
 
+;; Return the byte offset of the ELF64 `.symtab` entry named `want`, or -1 if absent.
+(def- elf-sym-rec ((b str) (ss (vec any)) (want str)) -> i64
+  (let* ((si (elf-sec-named ss ".symtab" 0)) (ti (elf-sec-named ss ".strtab" 0))
+         (so (at (at ss 2) si)) (n (/ (at (at ss 3) si) 24))
+         (sto (at (at ss 2) ti)) (ste (fx+ sto (at (at ss 3) ti))))
+    (elf-sym-rec-loop b so 0 n sto ste want)))
+
+;; Scan `.symtab` entries `i..n` for the first one whose name is `want`.
+(def- elf-sym-rec-loop ((b str) (so i64) (i i64) (n i64) (sto i64) (ste i64) (want str)) -> i64
+  (if (fx>= i n) -1
+    (let ((p (fx+ so (fx* i 24))))
+      (if (equal (cstr b (fx+ sto (u32 b p)) ste) want) p
+        (elf-sym-rec-loop b so (fx+ i 1) n sto ste want)))))
+
 ;; Look up an ELF64 symbol's `st_shndx` by name, or -1 if absent.
 (def- elf-sym-shndx ((b str) (ss (vec any)) (want str)) -> i64
-  (let* ((si (elf-sec-named ss ".symtab" 0)) (ti (elf-sec-named ss ".strtab" 0))
-         (so (at (at ss 2) si)) (n (/ (at (at ss 3) si) 24))
-         (sto (at (at ss 2) ti)) (ste (fx+ sto (at (at ss 3) ti))))
-    (elf-sym-shndx-loop b so 0 n sto ste want)))
+  (let ((p (elf-sym-rec b ss want))) (if (fx< p 0) -1 (u16 b (fx+ p 6)))))
 
-(def- elf-sym-shndx-loop ((b str) (so i64) (i i64) (n i64) (sto i64) (ste i64) (want str)) -> i64
-  (if (fx>= i n) -1
-    (let ((p (fx+ so (fx* i 24))))
-      (if (equal (cstr b (fx+ sto (u32 b p)) ste) want) (u16 b (fx+ p 6))
-        (elf-sym-shndx-loop b so (fx+ i 1) n sto ste want)))))
-
-;; Extract normalized relative CFI rows `+(pc - start): <rule>` for the FDE whose start matches symbol `sym-nm`
-;; (only rows strictly inside `[0, max-rel)` so trailing NOP alignment padding is excluded).
+;; Look up an ELF64 symbol's `st_value` by name, or -1 if absent.
 (def- elf-sym-val ((b str) (ss (vec any)) (want str)) -> i64
-  (let* ((si (elf-sec-named ss ".symtab" 0)) (ti (elf-sec-named ss ".strtab" 0))
-         (so (at (at ss 2) si)) (n (/ (at (at ss 3) si) 24))
-         (sto (at (at ss 2) ti)) (ste (fx+ sto (at (at ss 3) ti))))
-    (elf-sym-val-loop b so 0 n sto ste want)))
+  (let ((p (elf-sym-rec b ss want))) (if (fx< p 0) -1 (rd-u64 b (fx+ p 8)))))
 
-(def- elf-sym-val-loop ((b str) (so i64) (i i64) (n i64) (sto i64) (ste i64) (want str)) -> i64
-  (if (fx>= i n) -1
-    (let ((p (fx+ so (fx* i 24))))
-      (if (equal (cstr b (fx+ sto (u32 b p)) ste) want) (rd-u64 b (fx+ p 8))
-        (elf-sym-val-loop b so (fx+ i 1) n sto ste want)))))
 ;; Look up an ELF64 symbol's `st_size` by name, or -1 if absent.
 (def- elf-sym-size ((b str) (ss (vec any)) (want str)) -> i64
-  (let* ((si (elf-sec-named ss ".symtab" 0)) (ti (elf-sec-named ss ".strtab" 0))
-         (so (at (at ss 2) si)) (n (/ (at (at ss 3) si) 24))
-         (sto (at (at ss 2) ti)) (ste (fx+ sto (at (at ss 3) ti))))
-    (elf-sym-size-loop b so 0 n sto ste want)))
-
-(def- elf-sym-size-loop ((b str) (so i64) (i i64) (n i64) (sto i64) (ste i64) (want str)) -> i64
-  (if (fx>= i n) -1
-    (let ((p (fx+ so (fx* i 24))))
-      (if (equal (cstr b (fx+ sto (u32 b p)) ste) want) (rd-u64 b (fx+ p 16))
-        (elf-sym-size-loop b so (fx+ i 1) n sto ste want)))))
+  (let ((p (elf-sym-rec b ss want))) (if (fx< p 0) -1 (rd-u64 b (fx+ p 16)))))
 
 ;; Verify every `ALNLEAF1` `.note.alien.leaf` record in split ELF64 `b` is self-consistent: `text_sec_idx > 1` names a
 ;; real `.text.*` section and equals the export symbol's `.symtab` `st_shndx`, and `c_off` equals its `st_value`.
@@ -980,12 +967,17 @@
 
 (def- s8c-emit-synth ((wd str) (tag str) (btxt str)) -> str (!fs !exec !try)
   (let* ((of (cat wd "/syn_" tag ".o"))
-         (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-elf-emit-file" "--args" (cat "(" btxt " \"" of "\")")) "")))
+         (r (compiler-call "xa-obj-elf-emit-file" (cat "(" btxt " \"" of "\")"))))
     (if (fx= (at r 0) 0) (read-file of) "")))
+
+;; Emit a synthetic ELF64 object via `s8c-emit-synth` and parse its section table, or nil when emission failed.
+(def- s8c-synth-secs ((wd str) (tag str) (btxt str)) -> any (!fs !exec !try)
+  (let ((b (s8c-emit-synth wd tag btxt)))
+    (if (fx> (len b) 64) (elf-secs b) nil)))
 
 (def- s8c-emit-synth-rc ((wd str) (tag str) (btxt str)) -> i64 (!fs !exec !try)
   (let* ((of (cat wd "/syn_" tag ".o"))
-         (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-elf-emit-file" "--args" (cat "(" btxt " \"" of "\")")) "")))
+         (r (compiler-call "xa-obj-elf-emit-file" (cat "(" btxt " \"" of "\")"))))
     (at r 0)))
 
 ;; Section 9a: Wave S8c Round-2/3 live compiler & oracle regressions (CFI + .debug_loc parity, -O2/-Os -g qualify,
@@ -1116,10 +1108,9 @@
          (ok1 (and (not (null s1)) (fx= (elf-sym-shndx b1 s1 "rt_static_roots_start") (elf-sym-shndx b1 s1 "rt_static_roots_end"))
                    (fx> (elf-sym-shndx b1 s1 "rt_static_roots_start") 0)))
          ;; Synthetic 2: Sol RES-HIGH-1 (partial-provenance non-empty alv preserves text-align=64 on slice 0)
-         (b2 (s8c-emit-synth wd "al64"
+         (s2 (s8c-synth-secs wd "al64"
                (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 128 nil) ") nil 0 nil nil "
                     "((\"fn_a\" text 0 0 func) (\"fn_b\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 64 nil) nil nil ro-split-ok nil (x64-enc 0 64) (8256))")))
-         (s2 (if (fx> (len b2) 64) (elf-secs b2) nil))
          (i2a (if (not (null s2)) (elf-sec-named s2 ".text.fn_a" 0) -1))
          (i2b (if (not (null s2)) (elf-sec-named s2 ".text.fn_b" 0) -1))
          (ok2 (and (fx>= i2a 0) (fx>= i2b 0) (fx= (at (at s2 5) i2a) 64) (fx= (at (at s2 5) i2b) 64)))
@@ -1138,10 +1129,9 @@
                    (fx= (at r3a 0) i3a) (fx= (at r3a 1) 0) (fx= (at r3b 0) i3a) (fx= (at r3b 1) 32)))
          ;; Synthetic 4: Sol RES-HIGH-3 (certified `'a64-enc` with unrelocated cross-slice `bl fn_b` merges fn_a+fn_b so no
          ;; unrelocated cross-section branch is ever emitted; raw `t` without `'a64-enc` fails closed)
-         (b4 (s8c-emit-synth wd "inldata"
+         (s4 (s8c-synth-secs wd "inldata"
                (cat "(\"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 (" nop-a64 "3 0 0 148 " nop-a64 ret-a64 nop-a64 nop-a64 nop-a64 ret-a64 ret-a64 ") nil 0 nil nil "
                     "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"fn_c\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil nil nil nil ro-split-ok nil a64-enc (4 2052 4100))")))
-         (s4 (if (fx> (len b4) 64) (elf-secs b4) nil))
          (i4a (if (not (null s4)) (elf-sec-named s4 ".text.fn_a" 0) -1))
          (i4b (if (not (null s4)) (elf-sec-named s4 ".text.fn_b" 0) -1))
          (i4c (if (not (null s4)) (elf-sec-named s4 ".text.fn_c" 0) -1))
@@ -1163,10 +1153,9 @@
                    (fx>= (elf-sec-named s5 ".text.fn_c" 0) 0) (fx= (at (at s5 3) (elf-sec-named s5 ".text.fn_a" 0)) 64)
                    (fx= (elf-sym-size b5 s5 "fn_a") 40) (not (fx= rc5-neg 0))))
          ;; Synthetic 6: Sol NEW-MED-3 (section-name collision loop: s2_2 + s2 + unnamed -> .text.s2_3)
-         (b6 (s8c-emit-synth wd "secnm"
+         (s6 (s8c-synth-secs wd "secnm"
                (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 48 nil) ") nil 0 nil nil "
                     "((\"s2_2\" text 0 16 func) (\"s2\" text 16 16 func)) ((\"s2_2\" text 0 16 func)) nil nil nil nil ro-split-ok nil (x64-enc 0 16 32) (1 2049 4097))")))
-         (s6 (if (fx> (len b6) 64) (elf-secs b6) nil))
          (ok6 (and (not (null s6)) (fx>= (elf-sec-named s6 ".text.s2_2" 0) 0) (fx>= (elf-sec-named s6 ".text.s2" 0) 0)
                    (fx>= (elf-sec-named s6 ".text.s2_3" 0) 0)))
          ;; Synthetic 7 & 8: Sol NEW-HIGH-1 (.Ldeep vs .Lshallow intra-function relocated branch CFI)
@@ -1181,8 +1170,8 @@
                     "((5 x64-pc32 text \".Lshallow\" 0 9) (19 x64-plt32 ext \"observer\" 0 23)) nil "
                     "((\"F\" text 0 25 func) (\".Ldeep\" text 9 0 func) (\".Lshallow\" text 14 0 func)) "
                     "((\"F\" text 0 25 func)) (\"observer\") nil nil nil nil nil nil nil)")))
-         (re7 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" wd "/syn_cfi_deep.o\")")) ""))
-         (re8 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" wd "/syn_cfi_shallow.o\")")) ""))
+         (re7 (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" wd "/syn_cfi_deep.o\")")))
+         (re8 (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" wd "/syn_cfi_shallow.o\")")))
          (eh7 (if (and (fx= (at re7 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" (cat wd "/syn_cfi_deep.o")) "") 1) ""))
          (eh8 (if (and (fx= (at re8 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" (cat wd "/syn_cfi_shallow.o")) "") 1) ""))
          (ok-cfi-intra (or (not (stringp dd))
@@ -1194,10 +1183,8 @@
          (a64-al-raw (cat wd "/syn_a64_alias_raw.o"))
          (a64-al-forms "((lbl \"_start\") (bl \"fn_a\") (movz 8 93 0) (svc 0) (ret) (lbl \"fn_a\") (stp-pre 29 30 31 -2) (bl \".Lalias\") (ldp-post 29 30 31 2) (ret) (lbl \".Lalias\") (lbl \"fn_b\") (movz 0 42 0) (ret))")
          (a64-gc-td "(\"aarch64-linux\" \"aarch64\" \"linux\" \"elf64\" \"\" 0 0 (\"gc-sec\" \"aarch64-linux\" \"linux-glibc\" \"linux\" \"linux-kernel\" \"aarch64\" \"portable\"))")
-         (ra9 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                (cat "(" a64-al-forms " (\"_start\" \"fn_a\") \"" a64-al-raw "\")")) ""))
-         (ra9-gc (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-obj-bundle" "--args"
-                   (cat "(" a64-al-forms " nil 0 (\"_start\" \"fn_a\") nil " a64-gc-td " ((lib-p . t)))")) ""))
+         (ra9 (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(" a64-al-forms " (\"_start\" \"fn_a\") \"" a64-al-raw "\")")))
+         (ra9-gc (compiler-call "xa-be-a64-emit-obj-bundle" (cat "(" a64-al-forms " nil 0 (\"_start\" \"fn_a\") nil " a64-gc-td " ((lib-p . t)))")))
          (b9-raw (if (fx= (at ra9 0) 0) (read-file a64-al-raw) ""))
          (s9-raw (if (fx> (len b9-raw) 64) (elf-secs b9-raw) nil))
          (i9t-raw (if (not (null s9-raw)) (elf-sec-named s9-raw ".text" 0) -1))
@@ -1213,7 +1200,7 @@
          (i9b (if (not (null s9)) (elf-sec-named s9 ".text.fn_b" 0) -1))
          (rm9 (if (fx>= i9a 0) (elf-rela-map b9 s9 (at (at s9 2) (elf-sec-named s9 ".symtab" 0)) i9a 0 (map)) (map)))
          (r9 (get rm9 4))
-         (lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+         (lld (find-home-tool "ld.lld" ".elan/toolchains/stable/bin/ld.lld"))
          (qemu (sh/which "qemu-aarch64"))
          (a64-al-e (cat wd "/syn_a64_alias"))
          (rk9 (if (and (stringp lld) (stringp qemu) (fx> (len b9) 64))
@@ -1282,10 +1269,9 @@
 (def- s8c-r4-synth-chk ((alien str) (wd str) (dd (? str)) (od (? str)) (env-p str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((ret-a64 "192 3 95 214 ") (nop-a64 "31 32 3 213 ")
          ;; R4-1 (Sol RES-HIGH-1): roots=[0,64], text-align=64, tagged alv=[1, 8256] -> slice 0 MUST keep sh_addralign=64!
-         (r1-b (s8c-emit-synth wd "r4_al64"
+         (r1-s (s8c-synth-secs wd "r4_al64"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 128 nil) ") nil 0 nil nil "
                       "((\"fn_a\" text 0 0 func) (\"fn_b\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 64 nil) nil nil ro-split-ok nil (x64-enc 0 64) (1 8256))")))
-         (r1-s (if (fx> (len r1-b) 64) (elf-secs r1-b) nil))
          (r1-ia (if (not (null r1-s)) (elf-sec-named r1-s ".text.fn_a" 0) -1))
          (r1-ib (if (not (null r1-s)) (elf-sec-named r1-s ".text.fn_b" 0) -1))
          (ok-r4-1 (and (fx>= r1-ia 0) (fx>= r1-ib 0) (fx= (at (at r1-s 5) r1-ia) 64) (fx= (at (at r1-s 5) r1-ib) 64)))
@@ -1303,10 +1289,8 @@
          (ok-r4-2 (and (fx>= r2-ia 0) (fx< r2-ib 0) (fx>= r2-ic 0) (not (null r2-e1)) (fx= (at r2-e1 0) r2-ia) (fx= (at r2-e1 1) 32)))
          ;; R4-3 (Sol RES-HIGH-3): AArch64 `gc-sec` encoder rejects raw `(bytes ...)` AND `(raw-u32 <bl>)` fail-closed
          (gc-td4 "(\"aarch64-linux\" \"aarch64\" \"linux\" \"elf64\" \"\" 0 0 (\"gc-sec\" \"aarch64-linux\" \"linux-glibc\" \"linux\" \"linux-kernel\" \"aarch64\" \"portable\"))")
-         (r3-bytes (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-obj-bundle" "--args"
-                     (cat "(((lbl \"fn_a\") (stp-pre 29 30 31 -2) (bytes \"ABCD\") (ldp-post 29 30 31 2) (ret) (lbl \"fn_b\") (ret)) nil 0 (\"fn_a\") nil " gc-td4 " ((lib-p . t)))")) ""))
-         (r3-rawu (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-obj-bundle" "--args"
-                    (cat "(((lbl \"fn_a\") (stp-pre 29 30 31 -2) (raw-u32 2483027971) (ldp-post 29 30 31 2) (ret) (lbl \"fn_b\") (ret)) nil 0 (\"fn_a\") nil " gc-td4 " ((lib-p . t)))")) ""))
+         (r3-bytes (compiler-call "xa-be-a64-emit-obj-bundle" (cat "(((lbl \"fn_a\") (stp-pre 29 30 31 -2) (bytes \"ABCD\") (ldp-post 29 30 31 2) (ret) (lbl \"fn_b\") (ret)) nil 0 (\"fn_a\") nil " gc-td4 " ((lib-p . t)))")))
+         (r3-rawu (compiler-call "xa-be-a64-emit-obj-bundle" (cat "(((lbl \"fn_a\") (stp-pre 29 30 31 -2) (raw-u32 2483027971) (ldp-post 29 30 31 2) (ret) (lbl \"fn_b\") (ret)) nil 0 (\"fn_a\") nil " gc-td4 " ((lib-p . t)))")))
          (ok-r4-3 (and (not (fx= (at r3-bytes 0) 0)) (not (fx= (at r3-rawu 0) 0))))
          ;; R4-4 (Sol NEW-HIGH-1): AArch64 R_AARCH64_CONDBR19 (280) & R_AARCH64_TSTBR14 (279) CFI resolution
          ;; `sub sp,sp,#32` (ff 83 00 d1); `cbz x0,.Lrestore` (00 00 00 b4); `add sp,sp,#32` (ff 83 00 91); `ret` (c0 03 5f d6);
@@ -1322,8 +1306,8 @@
          (r4-cbz-p (cat wd "/syn_r4_cbz.o")) (r4-tbz-p (cat wd "/syn_r4_tbz.o"))
          (_wcbz (if (fx> (len r4-cbz0) 64) (write-file r4-cbz-p (elf-patch-first-trel-type r4-cbz0 280)) nil))
          (_wtbz (if (fx> (len r4-tbz0) 64) (write-file r4-tbz-p (elf-patch-first-trel-type r4-tbz0 279)) nil))
-         (re-cbz (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" r4-cbz-p "\")")) ""))
-         (re-tbz (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" r4-tbz-p "\")")) ""))
+         (re-cbz (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" r4-cbz-p "\")")))
+         (re-tbz (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" r4-tbz-p "\")")))
          (eh-cbz (if (and (fx= (at re-cbz 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" r4-cbz-p) "") 1) ""))
          (eh-tbz (if (and (fx= (at re-tbz 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" r4-tbz-p) "") 1) ""))
          (ok-r4-4 (or (not (stringp dd))
@@ -1331,11 +1315,10 @@
                            (s/contains eh-cbz "0x10: CFA=WSP+32") (s/contains eh-tbz "0x10: CFA=WSP+32"))))
          ;; R4-5 (Sol RES-MED-2): x86-64 `c7 05 00 00 00 00 44 33 22 11` at 26 with roff=28, nextoff=36, root at 28
          ;; -> cut at 28 eliminated so opcode, disp32, and imm32 stay in `.text.fn_a`; AND roff=0 fails closed!
-         (r5-b (s8c-emit-synth wd "r4_cut_roff"
+         (r5-s (s8c-synth-secs wd "r4_cut_roff"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "144 " 26 nil) "199 5 0 0 0 0 68 51 34 17 " (s8c-rep "144 " 27 nil) "195 " (s8c-rep "195 " 32 nil) ") nil 0 "
                       "((28 x64-pc32 text \"fn_c\" 0 36)) nil ((\"fn_a\" text 0 0 func) (\"fn_b\" text 28 0 func) (\"fn_c\" text 64 0 func)) "
                       "((\"fn_a\" text 0 0 func)) nil nil nil nil ro-split-ok nil (x64-enc 0 28 64) (1 3585 8193))")))
-         (r5-s (if (fx> (len r5-b) 64) (elf-secs r5-b) nil))
          (r5-neg0 (s8c-emit-synth-rc wd "r4_roff0"
                     (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "144 " 31 nil) "195 " (s8c-rep "195 " 32 nil) ") nil 0 "
                          "((0 x64-pc32 text \"fn_c\" 0 4)) nil ((\"fn_a\" text 0 0 func) (\"fn_c\" text 32 0 func)) "
@@ -1371,10 +1354,9 @@
          (ok-r4-7 (and (fx= r7-ok-rc 0) (not (fx= r7-bad-rc 0))))
          ;; R4-8 (Sol NEW-MED-3): 64 duplicate local `"f"` roots allocate `.text.f`, `.text.f_2`, ..., `.text.f_64` in O(N)
          (dp (s8c-dup-f-parts 0 64 nil nil))
-         (r8-b (s8c-emit-synth wd "r4_dupf"
+         (r8-s (s8c-synth-secs wd "r4_dupf"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 1024 nil) ") nil 0 nil nil "
                       "(" (at dp 1) ") ((\"g_entry\" text 0 0 func)) nil nil nil nil ro-split-ok nil (x64-enc " (at dp 0) ") nil)")))
-         (r8-s (if (fx> (len r8-b) 64) (elf-secs r8-b) nil))
          (ok-r4-8 (and (not (null r8-s)) (fx>= (elf-sec-named r8-s ".text.g_entry" 0) 0) (s8c-dup-f-chk r8-s 1 63))))
     (s8c-r5-synth-chk alien wd dd
       (->> fail
@@ -1396,22 +1378,20 @@
 (def- s8c-r5-x64-cut-ok ((wd str) (tag str) (ins-bytes str) (ins-len i64) (fo i64) (nx i64) (root i64) (want-merged bool)) -> bool (!fs !exec !try)
   (let* ((pfx (if (and (not want-merged) (fx= root 26)) (cat (s8c-rep "144 " 25 nil) "195 ") (s8c-rep "144 " 26 nil)))
          (txt (cat pfx ins-bytes (s8c-rep "144 " (fx- (fx- 63 26) ins-len) nil) "195 " (s8c-rep "195 " 32 nil)))
-         (b (s8c-emit-synth wd tag
+         (s (s8c-synth-secs wd tag
               (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" txt ") nil 0 ((" (str fo) " x64-pc32 text \"fn_c\" 0 " (str nx) ")) nil "
                    "((\"fn_a\" text 0 0 func) (\"fn_b\" text " (str root) " 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil "
-                   "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 " (str root) " 64) (1 " (str (fx+ (fx* root 128) 1)) " 8193))")))
-         (s (if (fx> (len b) 64) (elf-secs b) nil)))
+                   "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 " (str root) " 64) (1 " (str (fx+ (fx* root 128) 1)) " 8193))"))))
     (and (not (null s)) (fx>= (elf-sec-named s ".text.fn_a" 0) 0) (fx>= (elf-sec-named s ".text.fn_c" 0) 0)
          (if want-merged (fx< (elf-sec-named s ".text.fn_b" 0) 0) (fx>= (elf-sec-named s ".text.fn_b" 0) 0)))))
 
 ;; Helper for reachable exotic x86-64 encodings (`pk == 0`): expects fail-closed collapse into single unsplit `.text`.
 (def- s8c-r6-x64-exotic-fc ((wd str) (tag str) (ins-bytes str) (ins-len i64) (fo i64) (nx i64) (root i64)) -> bool (!fs !exec !try)
   (let* ((txt (cat (s8c-rep "144 " 26 nil) ins-bytes (s8c-rep "144 " (fx- (fx- 63 26) ins-len) nil) "195 " (s8c-rep "195 " 32 nil)))
-         (b (s8c-emit-synth wd tag
+         (s (s8c-synth-secs wd tag
               (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" txt ") nil 0 ((" (str fo) " x64-pc32 text \"fn_c\" 0 " (str nx) ")) nil "
                    "((\"fn_a\" text 0 0 func) (\"fn_b\" text " (str root) " 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil "
-                   "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 " (str root) " 64) (1 " (str (fx+ (fx* root 128) 1)) " 8193))")))
-         (s (if (fx> (len b) 64) (elf-secs b) nil)))
+                   "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 " (str root) " 64) (1 " (str (fx+ (fx* root 128) 1)) " 8193))"))))
     (and (not (null s)) (fx< (elf-sec-named s ".text.fn_b" 0) 0) (fx< (elf-sec-named s ".text.fn_a" 0) 0)
          (fx>= (elf-sec-named s ".text" 0) 0) (fx= (at (at s 3) (elf-sec-named s ".text" 0)) 96))))
 
@@ -1426,12 +1406,11 @@
          ;; at offset 16 -> BOTH `__eh_frame` and `__debug_frame` keep ONE CFI range `[0, 24)` with `0x10: CFA=WSP+32`!
          (m1-raw (cat wd "/r6_m1_raw.o")) (m1-eh (cat wd "/r6_m1_eh.o")) (m1-g (cat wd "/r6_m1_g.o"))
          (m1-txt "255 131 0 209 0 0 0 20 255 131 0 145 192 3 95 214 255 131 0 145 192 3 95 214")
-         (rm1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m1-raw "\")")) ""))
+         (rm1 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m1-raw "\")")))
          (m1-b0 (if (fx= (at rm1 0) 0) (read-file m1-raw) ""))
          (_wm1 (if (and (fx> (len m1-b0) 64) (s/contains m1-b0 "l_xa_1")) (progn (write-file m1-eh m1-b0) (write-file m1-g m1-b0)) nil))
-         (rm1-eh (if (fx> (len m1-b0) 64) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" m1-eh "\")")) "") (vec 1 "" "")))
-         (rm1-g (if (fx> (len m1-b0) 64) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-file" "--args" (cat "(\"" m1-g "\" (\"/tmp\" nil nil nil nil))")) "") (vec 1 "" "")))
+         (rm1-eh (if (fx> (len m1-b0) 64) (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" m1-eh "\")")) (vec 1 "" "")))
+         (rm1-g (if (fx> (len m1-b0) 64) (compiler-call "xa-dwarf-obj-add-file" (cat "(\"" m1-g "\" (\"/tmp\" nil nil nil nil))")) (vec 1 "" "")))
          (d1-eh (if (and (fx= (at rm1-eh 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" m1-eh) "") 1) ""))
          (d1-g (if (and (fx= (at rm1-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m1-g) "") 1) ""))
          (ok-r6-1 (or (not (stringp dd))
@@ -1440,59 +1419,51 @@
                            (s/contains d1-g "pc=00000000...00000018") (s/contains d1-g "0x10: CFA=WSP+32"))))
          ;; R6-2 (Sol NEW-HIGH-1): unrelocated x86-64 `call rel32` (`E8 0B 00 00 00` -> 16) and RIP-rel (`48 8B 05 09 00 00 00` -> 16)
          ;; merge `[0, 16]` while keeping `fn_c` at 32 split; OOB unrelocated `call` fails closed.
-         (x2a-b (s8c-emit-synth wd "r6_x64_call"
+         (x2a-s (s8c-synth-secs wd "r6_x64_call"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (232 11 0 0 0 195 " (s8c-rep "144 " 10 nil) (s8c-rep "195 " 32 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"fn_c\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil "
                        "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16 32) (1 2049 4097))")))
-         (x2a-s (if (fx> (len x2a-b) 64) (elf-secs x2a-b) nil))
-         (x2b-b (s8c-emit-synth wd "r6_x64_rip"
+         (x2b-s (s8c-synth-secs wd "r6_x64_rip"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 139 5 9 0 0 0 195 " (s8c-rep "144 " 8 nil) (s8c-rep "195 " 32 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"fn_c\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil "
                        "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16 32) (1 2049 4097))")))
-         (x2b-s (if (fx> (len x2b-b) 64) (elf-secs x2b-b) nil))
-         (x2c-r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-elf-emit-file" "--args"
-                  (cat "((\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (232 0 16 0 0 195 " (s8c-rep "144 " 10 nil) (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
+         (x2c-r (compiler-call "xa-obj-elf-emit-file" (cat "((\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (232 0 16 0 0 195 " (s8c-rep "144 " 10 nil) (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func)) ((\"fn_a\" text 0 0 func)) nil "
-                       "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049)) \"" wd "/r6_x64_oob.o\")")) ""))
+                       "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049)) \"" wd "/r6_x64_oob.o\")")))
          (ok-r6-2 (and (not (null x2a-s)) (fx>= (elf-sec-named x2a-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x2a-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x2a-s ".text.fn_c" 0) 0)
                        (not (null x2b-s)) (fx>= (elf-sec-named x2b-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x2b-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x2b-s ".text.fn_c" 0) 0)
                        (not (fx= (at x2c-r 0) 0))))
          ;; R6-3 (Sol NEW-HIGH-2): ordinary local data label at offset 8 (`st_size=0` OR `st_size=8` with live 16B `movdqu`)
          ;; suppresses splitting `xclo_foo` at offset 16.
-         (d3a-b (s8c-emit-synth wd "r6_xclo_sz0"
+         (d3a-s (s8c-synth-secs wd "r6_xclo_sz0"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (243 15 111 5 0 0 0 0 195 " (s8c-rep "144 " 7 nil) (s8c-rep "195 " 16 nil) ") "
                        "(" (s8c-rep "0 " 56 nil) ") 0 ((4 x64-pc32 data \"d_lbl\" 0 8)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"d_lbl\" data 8 0 obj) (\"xclo_foo\" data 16 40 obj)) "
                        "((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049))")))
-         (d3a-s (if (fx> (len d3a-b) 64) (elf-secs d3a-b) nil))
-         (d3b-b (s8c-emit-synth wd "r6_xclo_movdqu"
+         (d3b-s (s8c-synth-secs wd "r6_xclo_movdqu"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (243 15 111 5 0 0 0 0 195 " (s8c-rep "144 " 7 nil) (s8c-rep "195 " 16 nil) ") "
                        "(" (s8c-rep "0 " 56 nil) ") 0 ((4 x64-pc32 data \"d_lbl\" 0 8)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"d_lbl\" data 8 8 obj) (\"xclo_foo\" data 16 40 obj)) "
                        "((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049))")))
-         (d3b-s (if (fx> (len d3b-b) 64) (elf-secs d3b-b) nil))
          (ok-r6-3 (and (not (null d3a-s)) (fx>= (elf-sec-named d3a-s ".text.fn_b" 0) 0) (fx< (elf-sec-named d3a-s ".data.xclo_foo" 0) 0)
                        (not (null d3b-s)) (fx>= (elf-sec-named d3b-s ".text.fn_b" 0) 0) (fx< (elf-sec-named d3b-s ".data.xclo_foo" 0) 0)))
          ;; R6-4 (Sol RES-MED-5): `EB 18` at 0 + NOPs 2..24 + inline `EB` at 25 + `C7 05 ...` at 26 (`rel_off=28, nextoff=36`,
          ;; roots `[0, 27, 64]`), plus `B0` + `48 8B 05` and indirect-jump `FF E0` + `EB` + `C7 05` variants -> all merge root 27!
          (x4a-txt (cat "235 24 " (s8c-rep "144 " 23 nil) "235 199 5 0 0 0 0 68 51 34 17 " (s8c-rep "144 " 27 nil) "195 " (s8c-rep "195 " 32 nil)))
-         (x4a-b (s8c-emit-synth wd "r6_eb_c7"
+         (x4a-s (s8c-synth-secs wd "r6_eb_c7"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" x4a-txt ") nil 0 ((28 x64-pc32 text \"fn_c\" 0 36)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil "
                        "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 27 64) (1 3457 8193))")))
-         (x4a-s (if (fx> (len x4a-b) 64) (elf-secs x4a-b) nil))
          (x4b-txt (cat "235 24 " (s8c-rep "144 " 23 nil) "176 72 139 5 0 0 0 0 " (s8c-rep "144 " 30 nil) "195 " (s8c-rep "195 " 32 nil)))
-         (x4b-b (s8c-emit-synth wd "r6_b0_rex"
+         (x4b-s (s8c-synth-secs wd "r6_b0_rex"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" x4b-txt ") nil 0 ((29 x64-pc32 text \"fn_c\" 0 33)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil "
                        "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 27 64) (1 3457 8193))")))
-         (x4b-s (if (fx> (len x4b-b) 64) (elf-secs x4b-b) nil))
          (x4c-txt (cat "255 224 " (s8c-rep "144 " 23 nil) "235 199 5 0 0 0 0 68 51 34 17 " (s8c-rep "144 " 27 nil) "195 " (s8c-rep "195 " 32 nil)))
-         (x4c-b (s8c-emit-synth wd "r6_ij_c7"
+         (x4c-s (s8c-synth-secs wd "r6_ij_c7"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" x4c-txt ") nil 0 ((28 x64-pc32 text \"fn_c\" 0 36)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil "
                        "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 27 64) (1 3457 8193))")))
-         (x4c-s (if (fx> (len x4c-b) 64) (elf-secs x4c-b) nil))
          (ok-r6-4 (and (not (null x4a-s)) (fx>= (elf-sec-named x4a-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x4a-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x4a-s ".text.fn_c" 0) 0)
                        (not (null x4b-s)) (fx>= (elf-sec-named x4b-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x4b-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x4b-s ".text.fn_c" 0) 0)
                        (not (null x4c-s)) (fx>= (elf-sec-named x4c-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x4c-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x4c-s ".text.fn_c" 0) 0)))
@@ -1502,13 +1473,12 @@
                        (s8c-r6-x64-exotic-fc wd "r6_sse4a_28" "102 15 120 5 0 0 0 0 4 2 " 10 30 36 28)))
          ;; R6-6 (Sol NEW-MED-3): `xa-dwarf-obj-add-eh-only` is idempotent on split ELF64 `.o` (byte-identical, 1 `.eh_frame`).
          (e6-o (cat wd "/r6_eh_idem.o"))
-         (re6-0 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-elf-emit-file" "--args"
-                  (cat "((\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (85 72 137 229 93 195 " (s8c-rep "144 " 10 nil) "85 72 137 229 93 195) nil 0 nil nil "
+         (re6-0 (compiler-call "xa-obj-elf-emit-file" (cat "((\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (85 72 137 229 93 195 " (s8c-rep "144 " 10 nil) "85 72 137 229 93 195) nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func)) ((\"fn_a\" text 0 0 func)) nil "
-                       "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049)) \"" e6-o "\")")) ""))
-         (re6-1 (if (fx= (at re6-0 0) 0) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" e6-o "\")")) "") (vec 1 "" "")))
+                       "(\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16) (1 2049)) \"" e6-o "\")")))
+         (re6-1 (if (fx= (at re6-0 0) 0) (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" e6-o "\")")) (vec 1 "" "")))
          (e6-b1 (if (fx= (at re6-1 0) 0) (read-file e6-o) ""))
-         (re6-2 (if (fx> (len e6-b1) 64) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-eh-only-file" "--args" (cat "(\"" e6-o "\")")) "") (vec 1 "" "")))
+         (re6-2 (if (fx> (len e6-b1) 64) (compiler-call "xa-dwarf-obj-add-eh-only-file" (cat "(\"" e6-o "\")")) (vec 1 "" "")))
          (e6-b2 (if (fx= (at re6-2 0) 0) (read-file e6-o) ""))
          (e6-s (if (fx> (len e6-b2) 64) (elf-secs e6-b2) nil))
          (ok-r6-6 (and (fx> (len e6-b1) 64) (equal e6-b1 e6-b2) (not (null e6-s))
@@ -1736,82 +1706,68 @@
          ;; R7-2 (Sol HIGH-1): Mach-O `-g` with explicit `sym-info` containing `l_xa_1` (`N_ALT_ENTRY` at 16) still emits single FDE 0..0x18, 0x10: CFA=WSP+32!
          (m2-raw (cat wd "/r7_m2_raw.o")) (m2-g (cat wd "/r7_m2_g.o"))
          (m2-txt "255 131 0 209 0 0 0 20 255 131 0 145 192 3 95 214 255 131 0 145 192 3 95 214")
-         (rm2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m2-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m2-raw "\")")) ""))
+         (rm2 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m2-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m2-raw "\")")))
          (_wm2 (if (fx= (at rm2 0) 0) (write-file m2-g (read-file m2-raw)) nil))
          (rm2-g (if (fx= (at rm2 0) 0)
-                  (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                    (cat "(\"" m2-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 24 func) (\"l_xa_1\" text 16 0 func)) . ((\"F\" text 0 24 func))))")) "")
+                  (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m2-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 24 func) (\"l_xa_1\" text 16 0 func)) . ((\"F\" text 0 24 func))))"))
                   (vec 1 "" "")))
          (d2-g (if (and (fx= (at rm2-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m2-g) "") 1) ""))
          (ok-r7-2 (or (not (stringp dd))
                       (and (fx= (at rm2-g 0) 0) (s/contains d2-g "pc=00000000...00000018") (s/contains d2-g "0x10: CFA=WSP+32"))))
          ;; R7-3 (Sol HIGH-2 + Neon MEDIUM-2): unreachable 0xD5 after `jmp +6` does NOT skip `call 32` at 8;
          ;; reachable unrelocated REX2 (+2 root) and SSE4a + unrelocated `call 16` fail closed to single `.text`.
-         (x3a-b (s8c-emit-synth wd "r7_d5_call"
+         (x3a-s (s8c-synth-secs wd "r7_d5_call"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (235 6 213 144 144 144 144 144 232 19 0 0 0 195 " (s8c-rep "144 " 18 nil) (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 32) (1 4097))")))
-         (x3a-s (if (fx> (len x3a-b) 64) (elf-secs x3a-b) nil))
-         (x3b-b (s8c-emit-synth wd "r7_rex2_norel"
+         (x3b-s (s8c-synth-secs wd "r7_rex2_norel"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (213 72 139 5 0 0 0 0 195 " (s8c-rep "144 " 7 nil) (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 2 0 func) (\"fn_c\" text 16 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 2 16) (1 257 2049))")))
-         (x3b-s (if (fx> (len x3b-b) 64) (elf-secs x3b-b) nil))
-         (x3c-b (s8c-emit-synth wd "r7_sse4a_call"
+         (x3c-s (s8c-synth-secs wd "r7_sse4a_call"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (102 15 120 192 4 2 232 5 0 0 0 195 144 144 144 144 " (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 16) (1 2049))")))
-         (x3c-s (if (fx> (len x3c-b) 64) (elf-secs x3c-b) nil))
          (ok-r7-3 (and (not (null x3a-s)) (fx< (elf-sec-named x3a-s ".text.fn_b" 0) 0)
                        (not (null x3b-s)) (fx< (elf-sec-named x3b-s ".text.fn_b" 0) 0)
                        (not (null x3c-s)) (fx< (elf-sec-named x3c-s ".text.fn_b" 0) 0)))
          ;; R7-4 (Sol HIGH-3): `lea rax, [rip+d_lbl]; movdqu xmm0, [rax]` on raw uncertified bundle fails closed on both `.text` and `.data`!
-         (d4-b (s8c-emit-synth wd "r7_lea_xclo"
+         (d4-s (s8c-synth-secs wd "r7_lea_xclo"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 141 5 0 0 0 0 243 15 111 0 195 144 144 144 144 " (s8c-rep "195 " 16 nil) ") "
                       "(" (s8c-rep "0 " 56 nil) ") 0 ((3 x64-pc32 data \"d_lbl\" 0 7)) nil "
                       "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"d_lbl\" data 8 8 obj) (\"xclo_foo\" data 16 40 obj)) "
                       "((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 16) (1 2049))")))
-         (d4-s (if (fx> (len d4-b) 64) (elf-secs d4-b) nil))
          (ok-r7-4 (and (not (null d4-s)) (fx< (elf-sec-named d4-s ".text.fn_b" 0) 0) (fx< (elf-sec-named d4-s ".data.xclo_foo" 0) 0)))
          ;; R7-5 (Sol HIGH-4 + Opus LOW-1): unrelocated `movdqu [rip+16]` reading [24,40) merges cut 32;
          ;; `c7 05 <unreloc disp32->16> <reloc imm32>` merges fn_b; TSX `xbegin` (`c7 f8 disp32->16`) merges fn_b!
-         (x5a-b (s8c-emit-synth wd "r7_movdqu_rip"
+         (x5a-s (s8c-synth-secs wd "r7_movdqu_rip"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (243 15 111 5 16 0 0 0 195 " (s8c-rep "144 " 23 nil) (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 32) (1 4097))")))
-         (x5a-s (if (fx> (len x5a-b) 64) (elf-secs x5a-b) nil))
-         (x5b-b (s8c-emit-synth wd "r7_c7_relimm"
+         (x5b-s (s8c-synth-secs wd "r7_c7_relimm"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (199 5 6 0 0 0 0 0 0 0 195 144 144 144 144 144 " (s8c-rep "195 " 32 nil) ") nil 0 ((6 x64-pc32 text \"fn_c\" 0 10)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"fn_c\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16 32) (1 2049 4097))")))
-         (x5b-s (if (fx> (len x5b-b) 64) (elf-secs x5b-b) nil))
-         (x5c-b (s8c-emit-synth wd "r7_xbegin"
+         (x5c-s (s8c-synth-secs wd "r7_xbegin"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (199 248 10 0 0 0 195 " (s8c-rep "144 " 9 nil) (s8c-rep "195 " 32 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"fn_c\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 16 32) (1 2049 4097))")))
-         (x5c-s (if (fx> (len x5c-b) 64) (elf-secs x5c-b) nil))
          (ok-r7-5 (and (not (null x5a-s)) (fx< (elf-sec-named x5a-s ".text.fn_b" 0) 0)
                        (not (null x5b-s)) (fx>= (elf-sec-named x5b-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x5b-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x5b-s ".text.fn_c" 0) 0)
                        (not (null x5c-s)) (fx>= (elf-sec-named x5c-s ".text.fn_a" 0) 0) (fx< (elf-sec-named x5c-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x5c-s ".text.fn_c" 0) 0)))
          ;; R7-6 (Sol HIGH-5): raw x86-64 live fall-through across cut boundary `[0, 16]` merges into single `.text`.
-         (x6-b (s8c-emit-synth wd "r7_fallthrough"
+         (x6-s (s8c-synth-secs wd "r7_fallthrough"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (184 1 0 0 0 " (s8c-rep "144 " 11 nil) "131 192 2 195 " (s8c-rep "144 " 12 nil) ") nil 0 nil nil "
                       "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 16) (1 2049))")))
-         (x6-s (if (fx> (len x6-b) 64) (elf-secs x6-b) nil))
          (ok-r7-6 (and (not (null x6-s)) (fx< (elf-sec-named x6-s ".text.fn_b" 0) 0) (fx>= (elf-sec-named x6-s ".text" 0) 0)))
          ;; R7-7 (Sol MEDIUM-1 + Neon MEDIUM-1): unreachable 0xB0 resyncs at `troots[ci1]` (1A/1B), unrelocated `lea` (1C),
          ;; and relocated `lea` targeting `.Lentry` at 26 (Sol MEDIUM-1).
-         (x7a-b (s8c-emit-synth wd "r7_resync_1a"
+         (x7a-s (s8c-synth-secs wd "r7_resync_1a"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (195 " (s8c-rep "144 " 24 nil) "176 232 5 0 0 0 195 144 144 144 144 " (s8c-rep "195 " 16 nil) ") nil 0 nil nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_x\" text 26 0 func) (\"fn_c\" text 36 0 func)) ((\"fn_a\" text 0 0 func) (\"fn_x\" text 26 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 26 36) (1 3329 4609))")))
-         (x7a-s (if (fx> (len x7a-b) 64) (elf-secs x7a-b) nil))
-         (x7b-b (s8c-emit-synth wd "r7_resync_1b"
+         (x7b-s (s8c-synth-secs wd "r7_resync_1b"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (255 224 " (s8c-rep "144 " 23 nil) "176 72 139 5 0 0 0 0 " (s8c-rep "144 " 30 nil) "195 " (s8c-rep "195 " 16 nil) ") nil 0 ((29 x64-pc32 text \"fn_c\" 0 33)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_x\" text 26 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func) (\"fn_x\" text 26 0 func)) nil (\".text\" 1 nil) nil nil ro-split-ok nil (x64-enc 0 26 27 64) (1 3329 3457 8193))")))
-         (x7b-s (if (fx> (len x7b-b) 64) (elf-secs x7b-b) nil))
-         (x7c-b (s8c-emit-synth wd "r7_resync_1c"
+         (x7c-s (s8c-synth-secs wd "r7_resync_1c"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 141 5 19 0 0 0 255 224 " (s8c-rep "144 " 16 nil) "176 72 139 5 0 0 0 0 " (s8c-rep "144 " 30 nil) "195 " (s8c-rep "195 " 16 nil) ") nil 0 ((29 x64-pc32 text \"fn_c\" 0 33)) nil "
                        "((\"fn_a\" text 0 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 27 64) (1 3457 8193))")))
-         (x7c-s (if (fx> (len x7c-b) 64) (elf-secs x7c-b) nil))
-         (x7d-b (s8c-emit-synth wd "r7_resync_sol"
+         (x7d-s (s8c-synth-secs wd "r7_resync_sol"
                   (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 141 5 0 0 0 0 255 224 " (s8c-rep "144 " 16 nil) "176 72 139 5 0 0 0 0 " (s8c-rep "144 " 30 nil) "195 " (s8c-rep "195 " 16 nil) ") nil 0 ((3 x64-pc32 text \".Lentry\" 0 7) (29 x64-pc32 text \"fn_c\" 0 33)) nil "
                        "((\"fn_a\" text 0 0 func) (\".Lentry\" text 26 0 func) (\"fn_b\" text 27 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 27 64) (1 3457 8193))")))
-         (x7d-s (if (fx> (len x7d-b) 64) (elf-secs x7d-b) nil))
          (ok-r7-7 (and (not (null x7a-s)) (fx>= (elf-sec-named x7a-s ".text.fn_x" 0) 0) (fx< (elf-sec-named x7a-s ".text.fn_c" 0) 0)
                        (not (null x7b-s)) (fx>= (elf-sec-named x7b-s ".text.fn_x" 0) 0) (fx< (elf-sec-named x7b-s ".text.fn_b" 0) 0)
                        (not (null x7c-s)) (fx< (elf-sec-named x7c-s ".text.fn_b" 0) 0)
@@ -1912,12 +1868,10 @@
          ;; emits ONE single FDE `[0, 0x20)` with `0x18: CFA=WSP+32`!
          (m4-raw (cat wd "/r8_sol_h1_raw.o")) (m4-g (cat wd "/r8_sol_h1_g.o"))
          (m4-txt "255 131 0 209 3 0 0 20 0 0 0 20 31 32 3 213 254 255 255 23 31 32 3 213 255 131 0 145 192 3 95 214")
-         (rm4 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m4-txt ") nil 0 ((8 a64-jump26 text \".Lalt\" 0 12)) nil ((\"F\" text 0 32 func) (\".Lalt\" text 24 0 func)) ((\"F\" text 0 32 func)) nil) \"" m4-raw "\")")) ""))
+         (rm4 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m4-txt ") nil 0 ((8 a64-jump26 text \".Lalt\" 0 12)) nil ((\"F\" text 0 32 func) (\".Lalt\" text 24 0 func)) ((\"F\" text 0 32 func)) nil) \"" m4-raw "\")")))
          (_wm4 (if (fx= (at rm4 0) 0) (write-file m4-g (read-file m4-raw)) nil))
          (rm4-g (if (fx= (at rm4 0) 0)
-                  (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                    (cat "(\"" m4-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 32 func) (\"l_xa_1\" text 24 0 func)) . ((\"F\" text 0 32 func))))")) "")
+                  (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m4-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 32 func) (\"l_xa_1\" text 24 0 func)) . ((\"F\" text 0 32 func))))"))
                   (vec 1 "" "")))
          (d4-g (if (and (fx= (at rm4-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m4-g) "") 1) ""))
          (ok-r8-4 (or (not (stringp dd))
@@ -1968,34 +1922,29 @@
          ;;     -> shared PC 16 reached with sp=32 then sp=64 STILL drops Y -> single FDE [0, 0x24)!
          (m1a-raw (cat wd "/r9_sol_h1_raw.o")) (m1a-g (cat wd "/r9_sol_h1_g.o"))
          (m1a-txt "255 131 0 209 0 0 0 20 31 32 3 213 31 32 3 213 255 67 0 209 2 0 0 20 31 32 3 213 255 67 0 145 0 0 0 20 31 32 3 213 255 131 0 145 192 3 95 214")
-         (rm1a (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                 (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1a-txt ") nil 0 ((4 a64-jump26 text \".Lx\" 0 8) (32 a64-jump26 text \".Ly\" 0 36)) nil ((\"F\" text 0 48 func) (\".Lx\" text 16 0 func) (\".Ly\" text 40 0 func)) ((\"F\" text 0 48 func)) nil) \"" m1a-raw "\")")) ""))
+         (rm1a (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1a-txt ") nil 0 ((4 a64-jump26 text \".Lx\" 0 8) (32 a64-jump26 text \".Ly\" 0 36)) nil ((\"F\" text 0 48 func) (\".Lx\" text 16 0 func) (\".Ly\" text 40 0 func)) ((\"F\" text 0 48 func)) nil) \"" m1a-raw "\")")))
          (_wm1a (if (fx= (at rm1a 0) 0) (write-file m1a-g (read-file m1a-raw)) nil))
          (rm1a-g (if (fx= (at rm1a 0) 0)
-                   (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                     (cat "(\"" m1a-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 48 func) (\"l_xa_1\" text 16 0 func) (\"l_xa_2\" text 40 0 func)) . ((\"F\" text 0 48 func))))")) "")
+                   (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m1a-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 48 func) (\"l_xa_1\" text 16 0 func) (\"l_xa_2\" text 40 0 func)) . ((\"F\" text 0 48 func))))"))
                    (vec 1 "" "")))
          (d1a-g (if (and (fx= (at rm1a-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m1a-g) "") 1) ""))
          (m1b-raw (cat wd "/r9_neon_l1_raw.o")) (m1b-g (cat wd "/r9_neon_l1_g.o"))
          (m1b-txt "96 0 0 180 255 131 0 209 2 0 0 20 255 3 1 209 255 131 0 145 0 0 0 20 31 32 3 213 255 131 0 145 192 3 95 214")
-         (rm1b (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                 (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1b-txt ") nil 0 ((20 a64-jump26 text \".Ly\" 0 24)) nil ((\"F\" text 0 36 func) (\".Ly\" text 28 0 func)) ((\"F\" text 0 36 func)) nil) \"" m1b-raw "\")")) ""))
+         (rm1b (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1b-txt ") nil 0 ((20 a64-jump26 text \".Ly\" 0 24)) nil ((\"F\" text 0 36 func) (\".Ly\" text 28 0 func)) ((\"F\" text 0 36 func)) nil) \"" m1b-raw "\")")))
          (_wm1b (if (fx= (at rm1b 0) 0) (write-file m1b-g (read-file m1b-raw)) nil))
          (rm1b-g (if (fx= (at rm1b 0) 0)
-                   (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                     (cat "(\"" m1b-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 36 func) (\"l_xa_1\" text 28 0 func)) . ((\"F\" text 0 36 func))))")) "")
+                   (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m1b-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 36 func) (\"l_xa_1\" text 28 0 func)) . ((\"F\" text 0 36 func))))"))
                    (vec 1 "" "")))
          (d1b-g (if (and (fx= (at rm1b-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m1b-g) "") 1) ""))
          (ok-r9-1 (or (not (stringp dd))
                       (and (fx= (at rm1a-g 0) 0) (s/contains d1a-g "pc=00000000...00000030") (s/contains d1a-g "0x28: CFA=WSP+32")
                            (fx= (at rm1b-g 0) 0) (s/contains d1b-g "pc=00000000...00000024") (not (s/contains d1b-g "pc=0000001c")))))
          ;; R9-2 (Sol H2 + Neon M1): legal one-past-end `.data` symbol `data_end` at `off == data-sz` (56) on raw bundle fails closed.
-         (d2-b (s8c-emit-synth wd "r9_data_end"
+         (d2-s (s8c-synth-secs wd "r9_data_end"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 141 5 0 0 0 0 243 15 111 64 208 195 " (s8c-rep "144 " 3 nil) (s8c-rep "195 " 16 nil) ") "
                       "(" (s8c-rep "0 " 56 nil) ") 0 ((3 x64-pc32 data \"data_end\" 0 7)) nil "
                       "((\"fn_a\" text 0 0 func) (\"fn_b\" text 16 0 func) (\"d_pad\" data 8 8 obj) (\"xclo_foo\" data 16 40 obj) (\"data_end\" data 56 0 obj)) "
                       "((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 16) (1 2049))")))
-         (d2-s (if (fx> (len d2-b) 64) (elf-secs d2-b) nil))
          (ok-r9-2 (and (not (null d2-s)) (fx< (elf-sec-named d2-s ".text.fn_b" 0) 0) (fx< (elf-sec-named d2-s ".data.xclo_foo" 0) 0)))
          ;; R9-3 (Sol H3 + Neon M2 ProbeB1/ProbeB2c + raw FF /4): raw-bundle `lea` into `.text` (unrelocated or
          ;; relocated) AND raw indirect jump `FF /4` fail closed to single `.text`.
@@ -2022,10 +1971,9 @@
          (ok-r9-4 (and (fx> (len x4-b) 64) (fx< (elf-sec-named (elf-secs x4-b) ".text.fn_b" 0) 0)))
          ;; R9-5 (Sol H5 + Neon L2): `bt qword ptr [rip+base], rcx` (`rr-w == -1`) covers `(0 . text-sz - 1)` (negative bit index!).
          ;; At 64: `48 0f a3 0d f0 ff ff ff` (`bt [rip-16], rcx` -> `base` at 56, next=72, disp=-16 = 0xFFFFFFF0 = 240 255 255 255).
-         (x5-b (s8c-emit-synth wd "r9_sol_h5_bt"
+         (x5-s (s8c-synth-secs wd "r9_sol_h5_bt"
                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 64 nil) "72 15 163 13 240 255 255 255 195 " (s8c-rep "144 " 7 nil) ") nil 0 nil nil "
                       "((\"fn_a\" text 0 0 func) (\"fn_b\" text 32 0 func) (\"fn_c\" text 64 0 func)) ((\"fn_c\" text 64 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 32 64) (1 4097 8193))")))
-         (x5-s (if (fx> (len x5-b) 64) (elf-secs x5-b) nil))
          (ok-r9-5 (and (not (null x5-s)) (fx< (elf-sec-named x5-s ".text.fn_b" 0) 0) (fx< (elf-sec-named x5-s ".text.fn_c" 0) 0)))
          ;; R9-6 (Sol H6 + Neon M2 ProbeE/ProbeE2): inline `.text` data `E9 00 10 00 00` targeted by unrelocated or
          ;; relocated `lea` is NEVER decoded as fake code -> emits cleanly (rc == 0) as single `.text`!
@@ -2052,8 +2000,7 @@
          ;; `bl`-target at 16 (even when an ordinary FDE [16, 24) also covers 16!).
          (m8-raw (cat wd "/r9_sol_m2_raw.o"))
          (m8-txt "4 0 0 148 192 3 95 214 31 32 3 213 31 32 3 213 192 3 95 214 192 3 95 214 192 3 95 214 192 3 95 214")
-         (rm8 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m8-txt ") nil 0 nil nil ((\"F\" text 0 32 func) (\"helper\" text 16 8 func)) ((\"F\" text 0 32 func)) nil) \"" m8-raw "\")")) ""))
+         (rm8 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m8-txt ") nil 0 nil nil ((\"F\" text 0 32 func) (\"helper\" text 16 8 func)) ((\"F\" text 0 32 func)) nil) \"" m8-raw "\")")))
          (m8-eh (cat "00000000 00000018 00000000 CIE\n  Augmentation: \"zPR\"\n  Personality Address: 0000000000000000\n"
                      "0000001c 00000018 00000000 CIE\n  Augmentation: \"zR\"\n"
                      "00000038 00000018 0000003c FDE cie=00000000 pc=00000000...00000020\n  0x0: CFA=WSP:\n"
@@ -2110,15 +2057,13 @@
          (m1-raw (cat wd "/r10_m1_raw.o")) (m1-g (cat wd "/r10_m1_g.o")) (m1-eh (cat wd "/r10_m1_eh.o"))
          ;; F@0: sub sp,#32; bl G(16); b G(16); ret | G@16 (prim-m via bl): sub sp,#16; add sp,#16; b H(32); nop | H@32 (alt-only): ret
          (m1-txt "255 131 0 209 3 0 0 148 2 0 0 20 192 3 95 214 255 67 0 209 255 67 0 145 2 0 0 20 31 32 3 213 192 3 95 214")
-         (rm1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1-txt ") nil 0 nil nil ((\"F\" text 0 36 func) (\".Lg\" text 16 16 func) (\".Lh\" text 32 4 func)) ((\"F\" text 0 36 func)) nil) \"" m1-raw "\")")) ""))
+         (rm1 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m1-txt ") nil 0 nil nil ((\"F\" text 0 36 func) (\".Lg\" text 16 16 func) (\".Lh\" text 32 4 func)) ((\"F\" text 0 36 func)) nil) \"" m1-raw "\")")))
          (_wm1 (if (fx= (at rm1 0) 0) (progn (write-file m1-g (read-file m1-raw)) (write-file m1-eh (read-file m1-raw))) nil))
          (rm1-g (if (fx= (at rm1 0) 0)
-                  (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                    (cat "(\"" m1-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 36 func) (\"l_xa_1\" text 16 16 func) (\"l_xa_2\" text 32 4 func)) . ((\"F\" text 0 36 func))))")) "")
+                  (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m1-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 36 func) (\"l_xa_1\" text 16 16 func) (\"l_xa_2\" text 32 4 func)) . ((\"F\" text 0 36 func))))"))
                   (vec 1 "" "")))
          (rm1-eh (if (fx= (at rm1 0) 0)
-                   (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" m1-eh "\")")) "")
+                   (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" m1-eh "\")"))
                    (vec 1 "" "")))
          (d1-g (if (and (fx= (at rm1-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m1-g) "") 1) ""))
          (d1-eh (if (and (fx= (at rm1-eh 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" m1-eh) "") 1) ""))
@@ -2153,15 +2098,13 @@
          ;; `[0, 0x0c)`, `[0x0c, 0x10)`, `[0x10, 0x1c)` with `0x10: CFA=WSP+32` + W29/W30 saved in BOTH `__debug_frame` & `__eh_frame`!
          (m3-raw (cat wd "/r10_sol_h5_raw.o")) (m3-g (cat wd "/r10_sol_h5_g.o")) (m3-eh (cat wd "/r10_sol_h5_eh.o"))
          (m3-txt "253 123 190 169 2 0 0 148 2 0 0 20 192 3 95 214 31 32 3 213 253 123 194 168 192 3 95 214")
-         (rm3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m3-txt ") nil 0 nil nil ((\"F\" text 0 28 func) (\".Lx\" text 12 4 func) (\".Ly\" text 16 12 func)) ((\"F\" text 0 28 func)) nil) \"" m3-raw "\")")) ""))
+         (rm3 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m3-txt ") nil 0 nil nil ((\"F\" text 0 28 func) (\".Lx\" text 12 4 func) (\".Ly\" text 16 12 func)) ((\"F\" text 0 28 func)) nil) \"" m3-raw "\")")))
          (_wm3 (if (fx= (at rm3 0) 0) (progn (write-file m3-g (read-file m3-raw)) (write-file m3-eh (read-file m3-raw))) nil))
          (rm3-g (if (fx= (at rm3 0) 0)
-                  (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                    (cat "(\"" m3-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 28 func) (\"l_xa_1\" text 12 4 func) (\"l_xa_2\" text 16 12 func)) . ((\"F\" text 0 28 func))))")) "")
+                  (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" m3-g "\" (\"/tmp\" nil nil nil nil) (((\"F\" text 0 28 func) (\"l_xa_1\" text 12 4 func) (\"l_xa_2\" text 16 12 func)) . ((\"F\" text 0 28 func))))"))
                   (vec 1 "" "")))
          (rm3-eh (if (fx= (at rm3 0) 0)
-                   (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" m3-eh "\")")) "")
+                   (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" m3-eh "\")"))
                    (vec 1 "" "")))
          (d3-g (if (and (fx= (at rm3-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m3-g) "") 1) ""))
          (d3-eh (if (and (fx= (at rm3-eh 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" m3-eh) "") 1) ""))
@@ -2225,8 +2168,7 @@
          (e-al (macho-fn-b26-ids m1-m-al 0 0 16 0 0 (map) (map) (vec) rv-al nil))
          ;; (b) Sol M2: N=500 single-FDE unnamed `bl` strict EH check completes fast in O(N log N).
          (m2-raw (cat wd "/r10_sol_m2_raw.o"))
-         (rm2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" (s8c-r10-m2-bl-txt 0 500 nil) ") nil 0 nil nil ((\"F\" text 0 2004 func)) ((\"F\" text 0 2004 func)) nil) \"" m2-raw "\")")) ""))
+         (rm2 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" (s8c-r10-m2-bl-txt 0 500 nil) ") nil 0 nil nil ((\"F\" text 0 2004 func)) ((\"F\" text 0 2004 func)) nil) \"" m2-raw "\")")))
          (m2-eh (cat "00000000 00000018 00000000 CIE\n  Augmentation: \"zR\"\n"
                      "0000001c 00000018 00000020 FDE cie=00000000 pc=00000000...000007d4\n"
                      (s8c-r10-m2-eh-rows 0 500 nil)))
@@ -2249,15 +2191,13 @@
 ;; (`xa-dwarf-obj-macho-add-eh-only-file`), and return `#(dbg-dump eh-dump ok-p)`.
 (def- s8c-r11-macho-cfi ((wd str) (tag str) (dd (? str)) (txt str) (loc-s str) (glob-s str) (si-loc str)) -> (vec any) (!fs !exec)
   (let* ((raw (cat wd "/" tag "_raw.o")) (go (cat wd "/" tag "_g.o")) (eo (cat wd "/" tag "_eh.o"))
-         (r0 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-               (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" txt ") nil 0 nil nil (" loc-s ") (" glob-s ") nil) \"" raw "\")")) ""))
+         (r0 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" txt ") nil 0 nil nil (" loc-s ") (" glob-s ") nil) \"" raw "\")")))
          (_w (if (fx= (at r0 0) 0) (progn (write-file go (read-file raw)) (write-file eo (read-file raw))) nil))
          (rg (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args"
-                 (cat "(\"" go "\" (\"/tmp\" nil nil nil nil) ((" si-loc ") . (" glob-s ")))")) "")
+               (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" go "\" (\"/tmp\" nil nil nil nil) ((" si-loc ") . (" glob-s ")))"))
                (vec 1 "" "")))
          (re (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" eo "\")")) "")
+               (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" eo "\")"))
                (vec 1 "" "")))
          (dg (if (and (fx= (at rg 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" go) "") 1) ""))
          (de (if (and (fx= (at re 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" eo) "") 1) "")))
@@ -2339,10 +2279,8 @@
                          (s/contains (at m1 1) "pc=00000010...00000018") (s/contains (at m1 1) "0x10: CFA=WSP+16:"))))
          ;; R11-6 (Sol H1 residual H4): `xa-be-a64-emit-gc-elf-file` with `adr-lbl` + `raw-u32 3093282816` OR `adr-lbl` + `sub-i` + `ldr-w` fails closed to single `.text`!
          (a4a-o (cat wd "/r11_sol_h1a.o")) (a4b-o (cat wd "/r11_sol_h1b.o"))
-         (ra4a (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                 (cat "(((lbl \"fn_f\") (adr-lbl 0 \"fn_b\") (raw-u32 3093282816) (ret) (lbl \"fn_d\") (ret) (ret) (ret) (lbl \".Lword\") (b \".Lword\") (lbl \"fn_b\") (ret)) (\"fn_f\") \"" a4a-o "\")")) ""))
-         (ra4b (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                 (cat "(((lbl \"fn_f\") (adr-lbl 0 \"fn_b\") (sub-i 0 0 4) (ldr-w 0 0 0) (ret) (lbl \"fn_d\") (ret) (ret) (ret) (lbl \".Lword\") (b \".Lword\") (lbl \"fn_b\") (ret)) (\"fn_f\") \"" a4b-o "\")")) ""))
+         (ra4a (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"fn_f\") (adr-lbl 0 \"fn_b\") (raw-u32 3093282816) (ret) (lbl \"fn_d\") (ret) (ret) (ret) (lbl \".Lword\") (b \".Lword\") (lbl \"fn_b\") (ret)) (\"fn_f\") \"" a4a-o "\")")))
+         (ra4b (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"fn_f\") (adr-lbl 0 \"fn_b\") (sub-i 0 0 4) (ldr-w 0 0 0) (ret) (lbl \"fn_d\") (ret) (ret) (ret) (lbl \".Lword\") (b \".Lword\") (lbl \"fn_b\") (ret)) (\"fn_f\") \"" a4b-o "\")")))
          (a4a-b (if (fx= (at ra4a 0) 0) (read-file a4a-o) ""))
          (a4b-b (if (fx= (at ra4b 0) 0) (read-file a4b-o) ""))
          (ok-sh1 (and (or (not (fx= (at ra4a 0) 0)) (and (fx> (len a4a-b) 64) (fx< (elf-sec-named (elf-secs a4a-b) ".text.fn_d" 0) 0) (fx< (elf-sec-named (elf-secs a4a-b) ".text.fn_b" 0) 0)))
@@ -2371,8 +2309,7 @@
          (w19-eh "00000000 00000018 00000000 CIE\n  Augmentation: \"zR\"\n0000001c 00000018 00000020 FDE cie=00000000 pc=00000000...00000004\n  0x0: CFA=WSP: W30=W19\n")
          (und-eh "00000000 00000018 00000000 CIE\n  Augmentation: \"zR\"\n0000001c 00000018 00000020 FDE cie=00000000 pc=00000000...00000004\n  0x0: CFA=WSP: W30=same\n00000038 00000018 0000003c FDE cie=00000000 pc=00000004...00000008\n  0x4: CFA=WSP: W30=undefined\n")
          (w19-raw (cat wd "/r11_w19_raw.o"))
-         (rw19 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                 (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (192 3 95 214 192 3 95 214) nil 0 nil nil ((\"F\" text 0 4 func) (\".Lb\" text 4 4 func)) ((\"F\" text 0 4 func)) nil) \"" w19-raw "\")")) ""))
+         (rw19 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (192 3 95 214 192 3 95 214) nil 0 nil nil ((\"F\" text 0 4 func) (\".Lb\" text 4 4 func)) ((\"F\" text 0 4 func)) nil) \"" w19-raw "\")")))
          (st-w19 (if (fx= (at rw19 0) 0) (s8c-eh-strict-chk (read-file w19-raw) w19-eh) (vec 0 0 0 0 0 0)))
          (st-und (if (fx= (at rw19 0) 0) (s8c-eh-strict-chk (read-file w19-raw) und-eh) (vec 0 0 0 0 0 0)))
          (ok-m1-l2 (and (not (s8c-eh-row-ok-p "  0x0: CFA=WSP: W30=W19"))
@@ -2403,11 +2340,10 @@
   (let* (;; R12-1 (Sol R12 H1): `xa-be-a64-emit-gc-elf-file` with `bl .Lpc; .Lpc: add x0,x30,#16; ldr w0,[x0]`
          ;; stays single `.text` and executes returning 0xd65f03c0 (exit 42) under live ld.lld --gc-sections + qemu-aarch64!
          (h1-o (cat wd "/r12_sol_h1.o"))
-         (rh1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                (cat "(((lbl \"_start\") (bl \"fn_f\") (movz 1 960 0) (movk 1 54879 1) (sub-r 0 0 1) (cbz 0 \".Lok\") (movz 0 1 0) (b \".Lexit\") (lbl \".Lok\") (movz 0 42 0) (lbl \".Lexit\") (movz 8 93 0) (svc 0) (ret) (lbl \"fn_f\") (add-i 9 30 0) (bl \".Lpc\") (lbl \".Lpc\") (add-i 0 30 16) (ldr-w 0 0 0) (add-i 30 9 0) (ret) (lbl \"fn_b\") (ret)) (\"_start\" \"fn_f\") \"" h1-o "\")")) ""))
+         (rh1 (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"_start\") (bl \"fn_f\") (movz 1 960 0) (movk 1 54879 1) (sub-r 0 0 1) (cbz 0 \".Lok\") (movz 0 1 0) (b \".Lexit\") (lbl \".Lok\") (movz 0 42 0) (lbl \".Lexit\") (movz 8 93 0) (svc 0) (ret) (lbl \"fn_f\") (add-i 9 30 0) (bl \".Lpc\") (lbl \".Lpc\") (add-i 0 30 16) (ldr-w 0 0 0) (add-i 30 9 0) (ret) (lbl \"fn_b\") (ret)) (\"_start\" \"fn_f\") \"" h1-o "\")")))
          (h1-b (if (fx= (at rh1 0) 0) (read-file h1-o) ""))
          (h1-s (if (fx> (len h1-b) 64) (elf-secs h1-b) nil))
-         (lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+         (lld (find-home-tool "ld.lld" ".elan/toolchains/stable/bin/ld.lld"))
          (qemu (sh/which "qemu-aarch64"))
          (h1-lds (cat wd "/r12_sol_h1.lds"))
          (_wlds (write-file h1-lds "SECTIONS { . = 0x400000; .text : { *(.text._start) *(.text.fn_f) *(.text.fn_b) *(.text) LONG(0x12345678); } }\n"))
@@ -2594,7 +2530,7 @@
 ;; Section 9l: Wave S8c Round-13 seal regressions (Sol H1/H2/H3/M1 + Opus L1).
 (def- s8c-r13-synth-chk ((alien str) (wd str) (dd (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
-         (lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+         (lld (find-home-tool "ld.lld" ".elan/toolchains/stable/bin/ld.lld"))
          (qemu (sh/which "qemu-aarch64"))
          ;; R13-1 (Sol R13 H1): relocated x86-64 `lea` (`48 8d 05 00 00 00 00` + `x64-pc32` -> `.Lbody@9`) + KEEP poison
          ;; linker script -> single `.text(16)` returning 42 (not 7), plus `movabs` and certified relocated mem-read!
@@ -2674,8 +2610,7 @@
                          (s/contains (at h3m 1) "0x28: CFA=WSP+32: W29=[CFA-32], W30=[CFA-24]"))))
          ;; R13-4 (Sol R13 M1): `xa-be-a64-emit-gc-elf-file` emits single `.text` with unwidened `cbz 1 "fn_b"` -> `0xd2800540`!
          (m1-o (cat wd "/r13_sol_m1.o")) (m1-e (cat wd "/r13_sol_m1"))
-         (rm1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                (cat "(((lbl \"_start\") (movz 0 0 0) (movz 1 1 0) (bl \"fn_f\") (movz 2 1344 0) (movk 2 53888 1) (sub-r 0 0 2) (cbz 0 \".Lok\") (movz 0 1 0) (b \".Lexit\") (lbl \".Lok\") (movz 0 42 0) (lbl \".Lexit\") (movz 8 93 0) (svc 0) (ret) (lbl \"fn_f\") (add-i 9 30 0) (bl \".Lpc\") (lbl \".Lpc\") (add-i 0 30 20) (add-i 30 9 0) (cbz 1 \"fn_b\") (ldr-w 0 0 0) (ret) (lbl \"fn_b\") (movz 0 42 0) (ret)) (\"_start\" \"fn_f\") \"" m1-o "\")")) ""))
+         (rm1 (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"_start\") (movz 0 0 0) (movz 1 1 0) (bl \"fn_f\") (movz 2 1344 0) (movk 2 53888 1) (sub-r 0 0 2) (cbz 0 \".Lok\") (movz 0 1 0) (b \".Lexit\") (lbl \".Lok\") (movz 0 42 0) (lbl \".Lexit\") (movz 8 93 0) (svc 0) (ret) (lbl \"fn_f\") (add-i 9 30 0) (bl \".Lpc\") (lbl \".Lpc\") (add-i 0 30 20) (add-i 30 9 0) (cbz 1 \"fn_b\") (ldr-w 0 0 0) (ret) (lbl \"fn_b\") (movz 0 42 0) (ret)) (\"_start\" \"fn_f\") \"" m1-o "\")")))
          (m1-s (if (fx= (at rm1 0) 0) (elf-secs (read-file m1-o)) nil))
          (rk-m1 (if (and (stringp lld) (stringp qemu) (fx= (at rm1 0) 0))
                   (sh/exec-cmd (list lld "-static" "--gc-sections" m1-o "-o" m1-e) "") (vec 0 "" "")))
@@ -2773,7 +2708,7 @@
          (rb (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-O2" "--lib-dir" "lib" "--file" src "--out-obj" base-o) ""))
          (_cp (if (fx= (at rb 0) 0) (write-file eh-o (read-file base-o)) nil))
          (reh (if (fx= (at rb 0) 0)
-                (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" eh-o "\")")) "")
+                (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" eh-o "\")"))
                 (vec 1 "" "")))
          (ok-r2
            (or (not (stringp dd))
@@ -3208,40 +3143,35 @@
 (def- s8c-r5-synth-chk ((alien str) (wd str) (dd (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* (;; R5-1a: Live AArch64 `(align32)` fallthrough collapse -> unsplit `.text` retains `sh_addralign >= 32`
          (a1-o (cat wd "/r5_a64_col.o"))
-         (ra1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                (cat "(((lbl \"fn_a\") (align32) (add-i 0 0 1) (lbl \"fn_b\") (align32) (ret)) (\"fn_a\") \"" a1-o "\")")) ""))
+         (ra1 (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"fn_a\") (align32) (add-i 0 0 1) (lbl \"fn_b\") (align32) (ret)) (\"fn_a\") \"" a1-o "\")")))
          (a1-b (if (fx= (at ra1 0) 0) (read-file a1-o) ""))
          (a1-s (if (fx> (len a1-b) 64) (elf-secs a1-b) nil))
          (a1-i (if (not (null a1-s)) (elf-sec-named a1-s ".text" 0) -1))
          (ok-r5-1a (and (fx>= a1-i 0) (fx>= (at (at a1-s 5) a1-i) 32)))
          ;; R5-1b: Live x86-64 `roots=[0,32]`, `alv=[1,4128]`, `fn_a+32` addend collapse -> `.text` Align == 64 (implicit) & 32 (explicit align 1)
-         (x1-nil (s8c-emit-synth wd "r5_x64_col64"
+         (x1-s64 (s8c-synth-secs wd "r5_x64_col64"
                    (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 64 nil) ") (" (s8c-rep "0 " 8 nil) ") 0 nil ((0 text \"fn_a\" 32)) "
                         "((\"fn_a\" text 0 0 func) (\"fn_b\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil nil nil nil nil nil (x64-enc 0 32) (1 4128))")))
-         (x1-ex1 (s8c-emit-synth wd "r5_x64_col32"
+         (x1-s32 (s8c-synth-secs wd "r5_x64_col32"
                    (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (" (s8c-rep "195 " 64 nil) ") (" (s8c-rep "0 " 8 nil) ") 0 nil ((0 text \"fn_a\" 32)) "
                         "((\"fn_a\" text 0 0 func) (\"fn_b\" text 32 0 func)) ((\"fn_a\" text 0 0 func)) nil (\".text\" 1 nil) nil nil nil nil (x64-enc 0 32) (1 4128))")))
-         (x1-s64 (if (fx> (len x1-nil) 64) (elf-secs x1-nil) nil))
-         (x1-s32 (if (fx> (len x1-ex1) 64) (elf-secs x1-ex1) nil))
          (ok-r5-1b (and (not (null x1-s64)) (not (null x1-s32))
                         (fx= (at (at x1-s64 5) (elf-sec-named x1-s64 ".text" 0)) 64)
                         (fx= (at (at x1-s32 5) (elf-sec-named x1-s32 ".text" 0)) 32)))
          ;; R5-2: `(const-u32 ...)` completely removed from AArch64 encoder (fails closed)
-         (rc-cu (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-gc-elf-file" "--args"
-                  (cat "(((lbl \"fn_a\") (const-u32 2483027971) (ret) (lbl \"fn_b\") (ret)) (\"fn_a\") \"" wd "/r5_constu32.o\")")) ""))
+         (rc-cu (compiler-call "xa-be-a64-emit-gc-elf-file" (cat "(((lbl \"fn_a\") (const-u32 2483027971) (ret) (lbl \"fn_b\") (ret)) (\"fn_a\") \"" wd "/r5_constu32.o\")")))
          (ok-r5-2 (not (fx= (at rc-cu 0) 0)))
          ;; R5-3 (Sol NEW-HIGH-2): 24-byte Mach-O ARM64 object with intra-function `ARM64_RELOC_BRANCH26` to alternate entry at 16
          ;; -> BOTH `__eh_frame` (`xa-dwarf-obj-macho-add-eh-only-file`) and `__debug_frame` (`xa-dwarf-obj-add-file`) emit CFA=WSP+32 at 0x10!
          (m3-raw (cat wd "/r5_m3_raw.o")) (m3-eh (cat wd "/r5_m3_eh.o")) (m3-g (cat wd "/r5_m3_g.o"))
          (m3-txt "255 131 0 209 0 0 0 20 255 131 0 145 192 3 95 214 255 131 0 145 192 3 95 214")
-         (rm3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-macho-emit-file" "--args"
-                (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m3-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m3-raw "\")")) ""))
+         (rm3 (compiler-call "xa-obj-macho-emit-file" (cat "((\"aarch64\" \"ios\" \"macho64\" t \"\" 0 0 (" m3-txt ") nil 0 ((4 a64-jump26 text \".Lalt\" 0 8)) nil ((\"F\" text 0 24 func) (\".Lalt\" text 16 0 func)) ((\"F\" text 0 24 func)) nil) \"" m3-raw "\")")))
          (m3-b0 (if (fx= (at rm3 0) 0) (read-file m3-raw) ""))
          (m3-idx (s/index-of m3-b0 "l_xa_1"))
          (m3-b1 (if (fx>= m3-idx 0) (cat (sub m3-b0 0 m3-idx) ".Lalt0" (sub m3-b0 (fx+ m3-idx 6) (len m3-b0))) ""))
          (_wm3 (if (fx> (len m3-b1) 64) (progn (write-file m3-eh m3-b1) (write-file m3-g m3-b1)) nil))
-         (rm3-eh (if (fx> (len m3-b1) 64) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" m3-eh "\")")) "") (vec 1 "" "")))
-         (rm3-g (if (fx> (len m3-b1) 64) (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-add-file" "--args" (cat "(\"" m3-g "\" (\"/tmp\" nil nil nil nil))")) "") (vec 1 "" "")))
+         (rm3-eh (if (fx> (len m3-b1) 64) (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" m3-eh "\")")) (vec 1 "" "")))
+         (rm3-g (if (fx> (len m3-b1) 64) (compiler-call "xa-dwarf-obj-add-file" (cat "(\"" m3-g "\" (\"/tmp\" nil nil nil nil))")) (vec 1 "" "")))
          (d3-eh (if (and (fx= (at rm3-eh 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--eh-frame" m3-eh) "") 1) ""))
          (d3-g (if (and (fx= (at rm3-g 0) 0) (stringp dd)) (at (sh/exec-cmd (list dd "--debug-frame" m3-g) "") 1) ""))
          (ok-r5-3 (or (not (stringp dd))
@@ -3360,10 +3290,10 @@
 ;; `Lru_*`/`L_*` C-ABI roots + reserved `xdbg_`/`xjta_` export rejection, and iOS implied `--lib` `--function-sections`.
 (def- s8c-post-regress-chk ((alien str) (wd str) (lsrc str) (dd (? str)) (od (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cc (sh/which "gcc"))
-         (lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+         (lld (find-home-tool "ld.lld" ".elan/toolchains/stable/bin/ld.lld"))
          (clang (find-tool "clang" "/opt/llvm/bin/clang"))
          (nmb (find-tool "llvm-nm" "/opt/llvm/bin/llvm-nm"))
-         (qemu (find-tool "qemu-aarch64" (cat (or (sh/getenv "HOME") "/") "/bin/qemu-aarch64")))
+         (qemu (find-home-tool "qemu-aarch64" "bin/qemu-aarch64"))
          ;; 1. Closure + switch + leaf library exercising AArch64 tagged-closure addend +4 & trailing-NOP export-c CFI
          (csrc (cat wd "/clo_sw.aln"))
          (_wc (write-file csrc (cat
@@ -3666,8 +3596,7 @@
                "(\"aarch64-apple-ios\" \"aarch64\" \"ios\" \"macho64\" \"aapcs64\" \"lib\" 0 (\"gc-sec\"))"
                "(\"aarch64-apple-ios\" \"aarch64\" \"ios\" \"macho64\" \"aapcs64\" \"lib\" 0 nil)"))
          (out (cat wd "/mc_" tag ".o"))
-         (br (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-macho-file" "--args"
-               (cat "(" c " " d " 0 " g " " exts " " td " " opts " \"" out "\")")) "")))
+         (br (compiler-call "xa-be-a64-emit-macho-file" (cat "(" c " " d " 0 " g " " exts " " td " " opts " \"" out "\")"))))
     (if (not (fx= (at br 0) 0)) (vec "" (map) 0)
       (let* ((bs (at br 1))
              (b (read-file out))
@@ -3946,8 +3875,8 @@
 (def- s8c-macho-a32-repack-ok ((wd str) (tag str) (p str) (want-ro i64) (want-lf bool) (want-sym str) (xoff i64)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((peh (cat wd "/mc_" tag "_eh.o")) (pdw (cat wd "/mc_" tag "_dw.o"))
          (b0 (read-file p)) (_c1 (write-file peh b0)) (_c2 (write-file pdw b0))
-         (reh (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" peh "\")")) ""))
-         (rdw (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-file" "--args" (cat "(\"" pdw "\" (\".\" nil nil nil \".\") nil)")) ""))
+         (reh (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" peh "\")")))
+         (rdw (compiler-call "xa-dwarf-obj-macho-add-file" (cat "(\"" pdw "\" (\".\" nil nil nil \".\") nil)")))
          (beh (read-file peh)) (bdw (read-file pdw)))
     (and (fx= (at reh 0) 0) (fx= (at rdw 0) 0)
          (s8c-macho-a32-one-ok b0 want-ro want-lf want-sym xoff)
@@ -4052,7 +3981,7 @@
                 "nil" "(\"exp_a\" \"exp_b\")"))
          (p24 (cat wd "/mc_isl_unwind.o")) (b24 (read-file p24))
          (w24 (macho-walk-cmds b24 32 (u32 b24 16) -1 0 0 0 0))
-         (r24eh (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" p24 "\")")) ""))
+         (r24eh (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" p24 "\")")))
          (i24eh (s8c-macho-ld-inspect (read-file p24)))
          (ok24 (and (s/contains (at r24 0) "Lr0xa_mci_") (fx= (at w24 1) 4) (fx= (at r24eh 0) 0) (fx= (at i24eh 4) 1)))
          ;; 25. Verified midpoint boundary (`>= 900 KiB`, accounting for `isl-sz`): 25a unbalanced `[1.1 MB, 16 B]` disables
@@ -4095,7 +4024,7 @@
                 "nil" "(\"Lr0xa_mci_test\" \"exp_b\")"))
          (p27 (cat wd "/mc_mci_exp.o")) (p27eh (cat wd "/mc_mci_exp_eh.o"))
          (_c27a (write-file p27eh (read-file p27)))
-         (r27eh (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dwarf-obj-macho-add-eh-only-file" "--args" (cat "(\"" p27eh "\")")) ""))
+         (r27eh (compiler-call "xa-dwarf-obj-macho-add-eh-only-file" (cat "(\"" p27eh "\")")))
          (b27eh (read-file p27eh))
          (m27 (at r27 1)) (off27t (at (get m27 "_Lr0xa_mci_test") 0))
          (off27i (s8c-bundle-text-off (at r27 0) "Lr0xa_mci_0_0"))
@@ -4251,7 +4180,7 @@
                  (cat "Mach-O64 (iOS & Darwin): MH_SUBSECTIONS_VIA_SYMBOLS=0x2000, coalesced primary atoms " (str (at mi-b 1)) " -> " (str (at mi-g 1)) ", " (str (at mi-g 3)) " valid zero-imm BRANCH26 relocs (0 bad)")
                  (cat "ios=" (str mi-g) " dar=" (str md-g)))))
          ;; 2. DWARF --verify on -g outputs (x86-64 ELF64, AArch64 ELF64, iOS Mach-O64)
-         (dd (find-dwarfdump))
+         (dd (find-tool "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
          (f2 (if (stringp dd)
                (let ((dx (sh/exec-cmd (list dd "--verify" x64-g) ""))
                      (da (sh/exec-cmd (list dd "--verify" a64-g) ""))
@@ -4262,7 +4191,7 @@
                    (chk (and (fx= (at di 0) 0) (s/contains (at di 1) "No errors.")) "ios Mach-O64 -g --function-sections llvm-dwarfdump --verify clean" (cat (at di 1) (at di 2)))))
                f1))
          ;; 3. Section 6.3 qualify.aln --obj on --function-sections x86-64 and AArch64 ELF64 objects
-         (od (find-objdump-llvm))
+         (od (find-tool "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
          (f3 (if (and (stringp dd) (stringp od))
                (let* ((env-path (cat (sh/dirname dd) ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
                       (qx (sh/exec-cmd (list "/bin/sh" "-c" (cat "PATH='" env-path "' build/alien-run --lib-dir lib bench/leaf_cabi/qualify.aln --obj '" x64-gc "' s8c_add_fast=1,s8c_heavy_str_len=0,s8c_heavy_vec=0,s8c_sw_dispatch=1")) ""))

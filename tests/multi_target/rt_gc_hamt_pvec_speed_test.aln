@@ -6,17 +6,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Prints a PASS or FAIL line and returns 0 on pass or 1 on failure.
-(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) 0)
-    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
-
-;; Runs an external command and returns (ok . trimmed-output).
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (ck-indented run-bin))
 
 ;; Portable test Part 1: HAMT key-edge parity (0.0/-0.0/NaN/BigInt/string/symbol/struct/compound),
 ;; affine !map FBIP updates/splits/deletes, and small/large map-keys ordering.
@@ -251,13 +242,11 @@
        "    (if (and (fx= c1 8388609) (fx= c2 16777217) (fx= h1 8388609)) 0 1)))\n"
        "(def xa-cli-main () -> i64 !io (main))\n"))
 
-;; Locates a binary by name across PATH and $HOME/bin.
+;; Locates a binary by name across PATH and a vetted $HOME/bin.
 (def- find-tool ((name str)) -> any (!exec !fs-ro)
   (let* ((w (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
          (p (s/trim (at w 1))))
-    (if (fx> (len p) 0) p
-      (let ((h (sh/getenv "HOME")))
-        (if (and (stringp h) (sh/exec-p (cat h "/bin/" name))) (cat h "/bin/" name) nil)))))
+    (if (fx> (len p) 0) p (safe-home-exe (list (cat "bin/" name))))))
 
 ;; Compiles and executes the multi-target GC/HAMT/PVec parity matrix across x86-64, AArch64, Wasm32, and sandbox.
 (def xa-cli-main () (!io !fs !exec !try)
@@ -280,10 +269,10 @@
              (c-a64 (run-bin (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-p "--bin" b-a64)))
              (c-wasm (run-bin (list alien "-O2" "--target" "wasm32-wasi" "--file" src-p "--out-obj" b-wasm)))
              (fails 0)
-             (fails (fx+ fails (ck (car c-o1) "build x86-64 -O1" (cdr c-o1))))
-             (fails (fx+ fails (ck (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
-             (fails (fx+ fails (ck (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
-             (fails (fx+ fails (ck (car c-wasm) "build wasm32-wasi -O2" (cdr c-wasm))))
+             (fails (fx+ fails (ck-indented (car c-o1) "build x86-64 -O1" (cdr c-o1))))
+             (fails (fx+ fails (ck-indented (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
+             (fails (fx+ fails (ck-indented (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
+             (fails (fx+ fails (ck-indented (car c-wasm) "build wasm32-wasi -O2" (cdr c-wasm))))
              (r-o1 (if (car c-o1) (run-bin (list b-o1)) (cons nil "skip")))
              (r-o2 (if (car c-o2) (run-bin (list b-o2)) (cons nil "skip")))
              (r-16k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "16384")) (cons nil "skip")))
@@ -294,29 +283,29 @@
              (_w4 (write-file cap-p (src-pvec-cap-clamp)))
              (c-cap (run-bin (list alien "-O2" "--verify-ir" "--file" cap-p "--bin" b-cap)))
              (r-cap (if (car c-cap) (run-bin (list b-cap)) (cons nil "skip")))
-             (fails (fx+ fails (ck (and (car r-o1) (equal (cdr r-o1) "1:180:135:1:174599:1257900:4674:1")) "run x86-64 -O1" (cdr r-o1))))
-             (fails (fx+ fails (ck (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
-             (fails (fx+ fails (ck (and (car r-16k) (equal (cdr r-16k) (cdr r-o1))) "parity -O1 == GC16K" (cdr r-16k))))
-             (fails (fx+ fails (ck (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
-             (fails (fx+ fails (ck (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
-             (fails (fx+ fails (ck (and (car r-cap) (equal (cdr r-cap) "8388609:16777217:8388609")) "pvec 4x grow cap clamp (8.39M distinct)" (cdr r-cap))))
+             (fails (fx+ fails (ck-indented (and (car r-o1) (equal (cdr r-o1) "1:180:135:1:174599:1257900:4674:1")) "run x86-64 -O1" (cdr r-o1))))
+             (fails (fx+ fails (ck-indented (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
+             (fails (fx+ fails (ck-indented (and (car r-16k) (equal (cdr r-16k) (cdr r-o1))) "parity -O1 == GC16K" (cdr r-16k))))
+             (fails (fx+ fails (ck-indented (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
+             (fails (fx+ fails (ck-indented (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
+             (fails (fx+ fails (ck-indented (and (car r-cap) (equal (cdr r-cap) "8388609:16777217:8388609")) "pvec 4x grow cap clamp (8.39M distinct)" (cdr r-cap))))
              (q-bin (or (sh/find-qemu-aarch64) (find-tool "qemu-aarch64")))
              (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
                       (let* ((ra (run-bin (list q-bin b-a64)))
                              (ra64 (run-bin (list q-bin b-a64 "--gc-size" "65536")))
-                             (f1 (ck (and (car ra) (equal (cdr ra) (cdr r-o1))) "parity aarch64 == x86-64" (cdr ra)))
-                             (f2 (ck (and (car ra64) (equal (cdr ra64) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr ra64))))
+                             (f1 (ck-indented (and (car ra) (equal (cdr ra) (cdr r-o1))) "parity aarch64 == x86-64" (cdr ra)))
+                             (f2 (ck-indented (and (car ra64) (equal (cdr ra64) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr ra64))))
                         (fx+ fails (fx+ f1 f2)))
                       (progn (print "  [SKIP] qemu-aarch64 run: qemu-aarch64 not found") fails)))
              (node-bin (find-tool "node"))
              (fails (if (and (car c-wasm) (stringp node-bin) (fx> (len node-bin) 0))
                       (let ((rn (run-bin (list node-bin js-p b-wasm))))
-                        (fx+ fails (ck (and (car rn) (equal (cdr rn) (cdr r-o1))) "parity wasm32 (node) == x86-64" (cdr rn))))
+                        (fx+ fails (ck-indented (and (car rn) (equal (cdr rn) (cdr r-o1))) "parity wasm32 (node) == x86-64" (cdr rn))))
                       (progn (print "  [SKIP] wasm32 node run: node not found") fails)))
              (bun-bin (find-tool "bun"))
              (fails (if (and (car c-wasm) (stringp bun-bin) (fx> (len bun-bin) 0))
                       (let ((rb (run-bin (list bun-bin js-p b-wasm))))
-                        (fx+ fails (ck (and (car rb) (equal (cdr rb) (cdr r-o1))) "parity wasm32 (bun) == x86-64" (cdr rb))))
+                        (fx+ fails (ck-indented (and (car rb) (equal (cdr rb) (cdr r-o1))) "parity wasm32 (bun) == x86-64" (cdr rb))))
                       (progn (print "  [SKIP] wasm32 bun run: bun not found") fails))))
         (if (fx= fails 0)
           (progn (print "ALL rt_gc_hamt_pvec_speed_test CHECKS PASSED") 0)

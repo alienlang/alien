@@ -5,28 +5,16 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one test check into (pass . fail) and print its status line.
-(def- crc-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (hex-nib run-log-out-err tally-check))
 
 ;; Print a skipped optional-tool check without incrementing pass or fail counts.
 (def- crc-skip ((st (pair i64 i64)) (name str) (why str)) -> (pair i64 i64) !io
   (progn (print (cat "  [SKIP] " name ": " why)) st))
 
-;; Run one command with optional extra env pairs via env(1) and log diagnostics on failure.
-(def- crc-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((r (sys-exec cmd "")))
-    (if (fx= (nth 0 r) 0)
-      nil
-      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
-    r))
-
 ;; Check whether a command succeeds and its stdout contains `needle`.
 (def- crc-run-has ((label str) (cmd (list str)) (needle str)) -> bool (!io !exec)
-  (let ((r (crc-run label cmd))) (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) needle))))
+  (let ((r (run-log-out-err label cmd))) (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) needle))))
 
 ;; Standalone tri-ISA parity fixture exercising 0..130 + 256 + 4096 splits, seed masking, and traps.
 (def- crc-e2e-source () -> str
@@ -88,14 +76,6 @@
     "      (progn (print (cat \"CRC32C_UPD_OK:\" (str c4k) \":\" (str rfc1))) 0)\n"
     "      (progn (print \"CRC32C_UPD_FAIL\") (error \"crc32c-update parity failed\")))))\n"
     "(run-all)\n"))
-
-;; Decode one ASCII hex digit to `0..15`, or `-1` if invalid.
-(def- hex-nib ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    (t -1)))
 
 ;; Parse an unsigned hexadecimal prefix starting at `s[i..n)`, returning `-1` if no hex digit is present.
 (def- parse-hex-span ((s str) (i i64) (n i64) (acc i64) (got bool)) -> i64
@@ -1373,11 +1353,6 @@
              (pslow (string-find rest "stp\tx29, x30" 0)))
         (if (fx>= pslow 0) (sub rest 0 pslow) s1)))))
 
-;; Count occurrences of substring `needle` in `hay`.
-(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((p (string-find hay needle pos)))
-    (if (fx< p 0) acc (count-substr hay needle (fx+ p (len needle)) (fx+ acc 1)))))
-
 ;; Verify synthetic x86-64 negative unit checks proving the objdump guard parser fails closed (incl. 16-bit & implicit clobbers).
 (def- check-parser-neg-x64 ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((s42-off 712)
@@ -1469,13 +1444,13 @@
                      "    2195:\te9 7a 22 00 00       \tjmp    3c80 <rt_crc32c_sw>\n"
                      "    219b:\t89 ff                \tmov    %edi,%edi\n"
                      "    219d:\te9 f1 f4 ff ff       \tjmp    169e <rt_crc32c_hw>\n"))
-         (s1 (crc-chk st "parser neg unit: xa_cz_* je targeting unrelated ret is rejected"
+         (s1 (tally-check st "parser neg unit: xa_cz_* je targeting unrelated ret is rejected"
                (not (x64-je-tail-guard-ok-p cz-ret s42-off "<rt_crc32c_raw>"))))
-         (s2 (crc-chk s1 "parser neg unit: R17 jne targeting SW ret is rejected"
+         (s2 (tally-check s1 "parser neg unit: R17 jne targeting SW ret is rejected"
                (not (x64-r17-guard-ok-p r17-ret s42-off))))
-         (s3 (crc-chk s2 "parser neg unit: rt_crc32c_raw SW edge jumping into HW block is rejected"
+         (s3 (tally-check s2 "parser neg unit: rt_crc32c_raw SW edge jumping into HW block is rejected"
                (not (x64-raw-guard-ok-p raw-jmp-hw s42-off))))
-         (s4 (crc-chk s3 "parser neg unit: x86-64 jumping directly to jne/je skipping load+test is rejected"
+         (s4 (tally-check s3 "parser neg unit: x86-64 jumping directly to jne/je skipping load+test is rejected"
                (and (not (x64-raw-guard-ok-p raw-skip s42-off))
                     (not (x64-r17-guard-ok-p r17-skip s42-off))
                     (not (x64-je-tail-guard-ok-p cz-skip s42-off "<rt_crc32c_raw>")))))
@@ -1509,7 +1484,7 @@
                       "     4fe:\tc3                   \tret\n"
                       "     503:\tf2 48 0f 38 f1 f9    \tcrc32  %rcx,%rdi\n"
                       "     509:\tc3                   \tret\n")))
-    (crc-chk s4 "parser neg unit: x86-64 %ax, cpuid, rdmsr, xlat, 1-op imulq, mov %eax/test %cl, movsl & unknown rejected"
+    (tally-check s4 "parser neg unit: x86-64 %ax, cpuid, rdmsr, xlat, 1-op imulq, mov %eax/test %cl, movsl & unknown rejected"
       (and (not (x64-r17-guard-ok-p r17-ax-clob s42-off))
            (not (x64-r17-guard-ok-p r17-cpuid-clob s42-off))
            (not (x64-r17-guard-ok-p (mk-x64-clob "data16 cpuid") s42-off))
@@ -1604,7 +1579,7 @@
                            "     320:\t9ac35c00 \tcrc32cx\tw0, w0, x3\n"))
          (a64-r17-ok (cat a64-r17-hdr "     324:\td65f03c0 \tret\n     328:\td65f03c0 \tret\n"))
          (a64-r17-selfb (cat a64-r17-hdr "     324:\t17ffffff \tb\t320 <xa_lf_r17_self+0xc>\n     328:\td65f03c0 \tret\n")))
-    (crc-chk st "parser neg unit: AArch64 post-wb, LSE, x30+bl, pac*/aut*/hint, getauxval(11), unknown, NZCV clobbers & local b <self> rejected"
+    (tally-check st "parser neg unit: AArch64 post-wb, LSE, x30+bl, pac*/aut*/hint, getauxval(11), unknown, NZCV clobbers & local b <self> rejected"
       (and (not (a64-tbz-tail-guard-ok-p a64-post-wb a64-s42-off "<rt_crc32c_raw>"))
            (not (a64-tbz-tail-guard-ok-p a64-x30-bl a64-s42-off "<rt_crc32c_raw>"))
            (not (a64-tbz-tail-guard-ok-p (mk-a64-clob "swpal\tx1, x16, [x2]") a64-s42-off "<rt_crc32c_raw>"))
@@ -1748,7 +1723,7 @@
          (w64-xd "Contents of section .xdata:\n 0000 01010100 01300000  .....0..\n")
          (w64-pw-trunc " 0000000000000000:\t0000000000002262 0000000000002263 0000000000000000\n")
          (w64-pw-full " 0000000000000000:\t0000000000002262 000000000000231a 0000000000000000\n")
-         (s5 (crc-chk st0 "parser neg unit: AArch64 tbz-to-next, wrong reloc, skip-load, ldp, wb, retaa-before-tail & br/braa rejected"
+         (s5 (tally-check st0 "parser neg unit: AArch64 tbz-to-next, wrong reloc, skip-load, ldp, wb, retaa-before-tail & br/braa rejected"
                (and (a64-tbz-tail-guard-ok-p a64-ok a64-s42-off "<rt_crc32c_raw>")
                     (not (a64-tbz-tail-guard-ok-p a64-tbz-next a64-s42-off "<rt_crc32c_raw>"))
                     (not (a64-tbz-tail-guard-ok-p a64-wrong-rel a64-s42-off "<rt_crc32c_raw>"))
@@ -1758,7 +1733,7 @@
                     (not (a64-tbz-tail-guard-ok-p a64-retaa-sw a64-s42-off "<rt_crc32c_raw>"))
                     (not (a64-tbz-tail-guard-ok-p a64-br-ind a64-s42-off "<rt_crc32c_raw>"))
                     (not (a64-tbz-tail-guard-ok-p a64-braa-ind a64-s42-off "<rt_crc32c_raw>"))))))
-    (crc-chk s5 "parser neg unit: Win64 .pdata truncated [start, start+1) rejected & full extent accepted"
+    (tally-check s5 "parser neg unit: Win64 .pdata truncated [start, start+1) rejected & full extent accepted"
       (and (not (win64-s42-unwind-ok-p w64-pw-trunc w64-xd w64-dis "0000000000002262"))
            (win64-s42-unwind-ok-p w64-pw-full w64-xd w64-dis "0000000000002262")))))
 
@@ -1890,13 +1865,13 @@
          (nocap-bin (cat td "/nocap"))
          (_w (write-file nocap-src "(def f (p) (ffi-crc32c-update 0 p 4))\n(f 1)\n"))
          (r-cap (sys-exec (list alien "-O2" "--file" nocap-src "--out-elf" nocap-bin) ""))
-         (st1 (crc-chk st "compile-time !ffi capability rejects ffi-crc32c-update without !ffi"
+         (st1 (tally-check st "compile-time !ffi capability rejects ffi-crc32c-update without !ffi"
                 (and (not (fx= (nth 0 r-cap) 0)) (s/contains (cat (nth 1 r-cap) (nth 2 r-cap)) "!ffi"))))
          (eval-bin (if (sh/file-p "build/alien-eval") "build/alien-eval" (sh/which "alien-eval")))
          (r-ev (if (null eval-bin) nil (sys-exec (list eval-bin "--eval" "(ffi-crc32c-update 0 0 0)") ""))))
     (if (null eval-bin)
       (crc-skip st1 "alien-eval refuses ffi-crc32c-update" "build/alien-eval not found")
-      (crc-chk st1 "alien-eval refuses ffi-crc32c-update with FFI diagnostic"
+      (tally-check st1 "alien-eval refuses ffi-crc32c-update with FFI diagnostic"
         (and (not (fx= (nth 0 r-ev) 0))
              (s/contains (cat (nth 1 r-ev) (nth 2 r-ev)) "cannot execute foreign memory builtin 'ffi-crc32c-update'"))))))
 
@@ -1914,11 +1889,11 @@
                              "          (_ (ffi-free-buf b 128))) (print (str c2)) 0))"
                              " (main))"))
              (args-sexp (cat "(" src-forms " \"" img-elf "\" \"" img-mir "\" t)"))
-             (rc1 (crc-run "dump m4b image" (list comp "--call" "xa-dump-air-m4b-image-to" "--args" args-sexp)))
+             (rc1 (run-log-out-err "dump m4b image" (list comp "--call" "xa-dump-air-m4b-image-to" "--args" args-sexp)))
              (rc2 (if (fx= (nth 0 rc1) 0)
-                    (crc-run "alien-ir-verify --image" (list irv "--image" img-elf "--air-file" img-mir))
+                    (run-log-out-err "alien-ir-verify --image" (list irv "--image" img-elf "--air-file" img-mir))
                     rc1)))
-        (crc-chk st "x86-64 linked-image alien-ir-verify --image SSE4.2 guard verification"
+        (tally-check st "x86-64 linked-image alien-ir-verify --image SSE4.2 guard verification"
           (and (fx= (nth 0 rc1) 0) (fx= (nth 0 rc2) 0) (s/contains (nth 1 rc2) "IR-VERIFY PASS")))))))
 
 ;; Compile and run standalone x86-64 and AArch64 (-O1/-O2 --verify-ir, HW + SW toggles, linked image, and qemu in_asm).
@@ -1926,27 +1901,27 @@
   (let* ((x64-o1 (cat td "/e2e_x64_o1"))
          (x64-o2 (cat td "/e2e_x64_o2"))
          (a64-o2 (cat td "/e2e_a64_o2"))
-         (r1 (crc-run "x64 -O1 --verify-ir" (list alien "--verify-ir" "-O1" "--caps" "io,ffi,try" "--file" e2e "--out-elf" x64-o1)))
-         (r2 (crc-run "x64 -O2 --verify-ir" (list alien "--verify-ir" "-O2" "--caps" "io,ffi,try" "--file" e2e "--out-elf" x64-o2)))
-         (st1 (crc-chk st "x86-64 -O1 & -O2 --verify-ir build" (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
+         (r1 (run-log-out-err "x64 -O1 --verify-ir" (list alien "--verify-ir" "-O1" "--caps" "io,ffi,try" "--file" e2e "--out-elf" x64-o1)))
+         (r2 (run-log-out-err "x64 -O2 --verify-ir" (list alien "--verify-ir" "-O2" "--caps" "io,ffi,try" "--file" e2e "--out-elf" x64-o2)))
+         (st1 (tally-check st "x86-64 -O1 & -O2 --verify-ir build" (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
          (st1b (check-linked-image-x64 st1 td))
-         (st2 (crc-chk st1b "x86-64 -O1 HW parity + splits + traps" (crc-run-has "x64 -O1" (list x64-o1) "CRC32C_UPD_OK:")))
-         (st3 (crc-chk st2 "x86-64 -O2 HW parity + splits + traps" (crc-run-has "x64 -O2 HW" (list x64-o2) "CRC32C_UPD_OK:")))
-         (st4 (crc-chk st3 "x86-64 -O2 SW fallback (ALIEN_NO_SSE42=1)"
+         (st2 (tally-check st1b "x86-64 -O1 HW parity + splits + traps" (crc-run-has "x64 -O1" (list x64-o1) "CRC32C_UPD_OK:")))
+         (st3 (tally-check st2 "x86-64 -O2 HW parity + splits + traps" (crc-run-has "x64 -O2 HW" (list x64-o2) "CRC32C_UPD_OK:")))
+         (st4 (tally-check st3 "x86-64 -O2 SW fallback (ALIEN_NO_SSE42=1)"
                 (crc-run-has "x64 -O2 SW" (list "env" "ALIEN_NO_SSE42=1" x64-o2) "CRC32C_UPD_OK:")))
-         (r3 (crc-run "a64 -O2 --verify-ir"
+         (r3 (run-log-out-err "a64 -O2 --verify-ir"
                (list alien "--verify-ir" "--target" "aarch64-linux" "-O2" "--caps" "io,ffi,try" "--file" e2e "--out-elf" a64-o2)))
-         (st5 (crc-chk st4 "AArch64 -O2 --verify-ir build" (fx= (nth 0 r3) 0)))
+         (st5 (tally-check st4 "AArch64 -O2 --verify-ir build" (fx= (nth 0 r3) 0)))
          (qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (crc-skip st5 "AArch64 live HW + SW parity & in_asm guard check under qemu-aarch64" "qemu-aarch64 not found")
-      (let* ((rhw (crc-run "a64 HW in_asm" (list qemu "-d" "in_asm" a64-o2)))
-             (rsw (crc-run "a64 SW in_asm" (list "env" "ALIEN_A64_CRC32=0" qemu "-d" "in_asm" a64-o2)))
+      (let* ((rhw (run-log-out-err "a64 HW in_asm" (list qemu "-d" "in_asm" a64-o2)))
+             (rsw (run-log-out-err "a64 SW in_asm" (list "env" "ALIEN_A64_CRC32=0" qemu "-d" "in_asm" a64-o2)))
              (nhw (count-a64-crc32c-lines (s/split-lines (nth 2 rhw)) 0))
              (nsw (count-a64-crc32c-lines (s/split-lines (nth 2 rsw)) 0))
-             (st6 (crc-chk st5 (cat "AArch64 -O2 HW parity + >=1 crc32c executed (qemu in_asm=" (str nhw) ")")
+             (st6 (tally-check st5 (cat "AArch64 -O2 HW parity + >=1 crc32c executed (qemu in_asm=" (str nhw) ")")
                     (and (fx= (nth 0 rhw) 0) (s/contains (nth 1 rhw) "CRC32C_UPD_OK:") (fx>= nhw 1)))))
-        (crc-chk st6 (cat "AArch64 -O2 SW fallback + 0 crc32c executed (ALIEN_A64_CRC32=0 in_asm=" (str nsw) ")")
+        (tally-check st6 (cat "AArch64 -O2 SW fallback + 0 crc32c executed (ALIEN_A64_CRC32=0 in_asm=" (str nsw) ")")
           (and (fx= (nth 0 rsw) 0) (s/contains (nth 1 rsw) "CRC32C_UPD_OK:") (fx= nsw 0)))))))
 
 ;; Find an objdump binary capable of disassembling AArch64 ELF64 objects, or nil.
@@ -2007,16 +1982,16 @@
          (r17-ios (cat td "/r17_ios17.o"))
          (_wnd (write-file nd-src (crc-lib-nondir-source)))
          (_wr17 (write-file r17-src (crc-r17-lib-source)))
-         (rx (crc-run "lib x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" x64-o)))
-         (rnd (crc-run "lib nondir x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" nd-src "--out-obj" nd-x64)))
-         (ra (crc-run "lib a64" (list alien "--verify-ir" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" a64-o)))
-         (rw (crc-run "lib w64" (list alien "--verify-ir" "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" w64-o)))
-         (rrx (crc-run "r17 x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-x64)))
-         (rra (crc-run "r17 a64" (list alien "--verify-ir" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-a64)))
-         (rrdar (crc-run "r17 darwin" (list alien "--verify-ir" "--target" "aarch64-apple-darwin" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-dar)))
-         (rrsim (crc-run "r17 ios-sim" (list alien "--verify-ir" "--target" "aarch64-apple-ios-sim" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-sim)))
-         (rrios (crc-run "r17 ios17" (list alien "--verify-ir" "--target" "aarch64-apple-ios" "--minos" "17.0" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-ios)))
-         (st1 (crc-chk st "zero-GC, non-direct & R17 --lib --verify-ir builds (x86-64, AArch64, Apple, Win64 COFF)"
+         (rx (run-log-out-err "lib x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" x64-o)))
+         (rnd (run-log-out-err "lib nondir x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" nd-src "--out-obj" nd-x64)))
+         (ra (run-log-out-err "lib a64" (list alien "--verify-ir" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" a64-o)))
+         (rw (run-log-out-err "lib w64" (list alien "--verify-ir" "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" w64-o)))
+         (rrx (run-log-out-err "r17 x64" (list alien "--verify-ir" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-x64)))
+         (rra (run-log-out-err "r17 a64" (list alien "--verify-ir" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-a64)))
+         (rrdar (run-log-out-err "r17 darwin" (list alien "--verify-ir" "--target" "aarch64-apple-darwin" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-dar)))
+         (rrsim (run-log-out-err "r17 ios-sim" (list alien "--verify-ir" "--target" "aarch64-apple-ios-sim" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-sim)))
+         (rrios (run-log-out-err "r17 ios17" (list alien "--verify-ir" "--target" "aarch64-apple-ios" "--minos" "17.0" "--lib" "-O2" "--caps" "ffi" "--file" r17-src "--out-obj" r17-ios)))
+         (st1 (tally-check st "zero-GC, non-direct & R17 --lib --verify-ir builds (x86-64, AArch64, Apple, Win64 COFF)"
                 (and (fx= (nth 0 rx) 0) (fx= (nth 0 rnd) 0) (fx= (nth 0 ra) 0) (fx= (nth 0 rw) 0)
                      (fx= (nth 0 rrx) 0) (fx= (nth 0 rra) 0) (fx= (nth 0 rrdar) 0) (fx= (nth 0 rrsim) 0) (fx= (nth 0 rrios) 0))))
          (nm-bin (sh/which "nm"))
@@ -2059,11 +2034,11 @@
                     (ok-w (win64-s42-unwind-ok-p pw xd dw42 s42-addr))
                     (ok-anm (and (not (s/contains na "rt_gc_run")) (not (s/contains na "rt_alloc"))
                                  (s/contains na "xa_lf_fast_crc_upd_nogc") (s/contains na "xa_lf_fast_crc_one_nogc")))
-                    (s20 (crc-chk st1 "zero-GC --lib + x86-64 xa_cz_* BOTH guard successors (je -> rt_crc32c_raw, HW crc32)" ok-x-cz))
-                    (s20b (crc-chk s20 "x86-64 rt_lib_ffi_crc32c & rt_lib_ffi_crc32c_update BOTH guard successors (je -> rt_ffi_crc32c_tail)" ok-x-lib))
-                    (s21 (crc-chk s20b "x86-64 rt_crc32c_raw BOTH guard successors (jne -> rt_crc32c_hw, full SW path clean)" ok-x-raw))
-                    (s22 (crc-chk s21 "x86-64 R17 xa_lf_fast_* BOTH guard successors (HW crc32 vs SW no-crc32)" ok-x-r17))
-                    (s2a (crc-chk s22 "Win64 COFF full .pdata extent + .xdata UWOP_PUSH_NONVOL rbx (01 01 01 00 01 30) & AArch64 zero-GC nm"
+                    (s20 (tally-check st1 "zero-GC --lib + x86-64 xa_cz_* BOTH guard successors (je -> rt_crc32c_raw, HW crc32)" ok-x-cz))
+                    (s20b (tally-check s20 "x86-64 rt_lib_ffi_crc32c & rt_lib_ffi_crc32c_update BOTH guard successors (je -> rt_ffi_crc32c_tail)" ok-x-lib))
+                    (s21 (tally-check s20b "x86-64 rt_crc32c_raw BOTH guard successors (jne -> rt_crc32c_hw, full SW path clean)" ok-x-raw))
+                    (s22 (tally-check s21 "x86-64 R17 xa_lf_fast_* BOTH guard successors (HW crc32 vs SW no-crc32)" ok-x-r17))
+                    (s2a (tally-check s22 "Win64 COFF full .pdata extent + .xdata UWOP_PUSH_NONVOL rbx (01 01 01 00 01 30) & AArch64 zero-GC nm"
                            (and ok-w ok-anm)))
                     (s2b
                       (if (null aod-bin)
@@ -2076,7 +2051,7 @@
                                (dar (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_r17_small" r17-a64) "")))
                                (draw (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=rt_crc32c_raw" a64-o) "")))
                                (dhw (nth 1 (sys-exec (list aod-bin "-d" "--disassemble=rt_crc32c_hw" a64-o) ""))))
-                          (crc-chk s2a "AArch64 Linux xa_lf_fast_*, R17 & rt_crc32c_raw reloc+reg+BOTH-successor CFG guard checks"
+                          (tally-check s2a "AArch64 Linux xa_lf_fast_*, R17 & rt_crc32c_raw reloc+reg+BOTH-successor CFG guard checks"
                             (and (fx>= s42-aoff 0) (fx>= s42-aroff 0)
                                  (a64-tbz-tail-guard-ok-p da1 s42-aoff "<rt_crc32c_raw>")
                                  (a64-tbz-tail-guard-ok-p da2 s42-aoff "<rt_crc32c_raw>")
@@ -2087,24 +2062,24 @@
                (if (null ddar-res)
                  (crc-skip s2b "Apple aarch64-apple-darwin R17 HW-only disassembly" "Mach-O-capable objdump not found")
                  (let ((ddar (if (car ddar-res) (extract-darwin-r17-fast (cdr ddar-res)) "")))
-                   (crc-chk s2b "Apple aarch64-apple-darwin R17 emits HW-only crc32cx/cb with 0 rt_has_sse42 load & 0 SW fallback"
+                   (tally-check s2b "Apple aarch64-apple-darwin R17 emits HW-only crc32cx/cb with 0 rt_has_sse42 load & 0 SW fallback"
                      (and (car ddar-res)
                           (s/contains ddar "crc32cx") (s/contains ddar "crc32cw")
                           (s/contains ddar "crc32ch") (s/contains ddar "crc32cb")
-                          (fx= (count-substr ddar "\tadrp\t" 0 0) 1)
+                          (fx= (count-substr-from ddar "\tadrp\t" 0 0) 1)
                           (not (s/contains ddar "#0x3b78")) (not (s/contains ddar "#0x82f6"))
                           (not (s/contains ddar "\tcbz\t")))))))))
          (irv (if (sh/file-p "build/alien-ir-verify") "build/alien-ir-verify" (sh/which "alien-ir-verify")))
          (st2b
            (if (null irv)
              (crc-skip st2 "alien-ir-verify --file --target/--minos end-to-end" "alien-ir-verify not found")
-             (let* ((vd (crc-run "irv darwin" (list irv "--file" r17-src "--target" "aarch64-apple-darwin")))
-                    (vi17 (crc-run "irv ios17" (list irv "--file" r17-src "--target" "aarch64-apple-ios" "--minos" "17.0")))
-                    (vi16 (crc-run "irv ios16" (list irv "--file" r17-src "--target" "aarch64-apple-ios" "--minos" "16.0")))
-                    (vai17 (crc-run "irv arm64-ios17" (list irv "--file" r17-src "--target" "arm64-apple-ios" "--minos" "17.0")))
-                    (vasim (crc-run "irv arm64-ios-sim" (list irv "--file" r17-src "--target" "arm64-apple-ios-sim")))
-                    (vlin (crc-run "irv linux" (list irv "--file" r17-src "--target" "aarch64-linux"))))
-               (crc-chk st2 "alien-ir-verify --file --target/--minos end-to-end (darwin, ios 17/16, arm64-apple-ios*, linux)"
+             (let* ((vd (run-log-out-err "irv darwin" (list irv "--file" r17-src "--target" "aarch64-apple-darwin")))
+                    (vi17 (run-log-out-err "irv ios17" (list irv "--file" r17-src "--target" "aarch64-apple-ios" "--minos" "17.0")))
+                    (vi16 (run-log-out-err "irv ios16" (list irv "--file" r17-src "--target" "aarch64-apple-ios" "--minos" "16.0")))
+                    (vai17 (run-log-out-err "irv arm64-ios17" (list irv "--file" r17-src "--target" "arm64-apple-ios" "--minos" "17.0")))
+                    (vasim (run-log-out-err "irv arm64-ios-sim" (list irv "--file" r17-src "--target" "arm64-apple-ios-sim")))
+                    (vlin (run-log-out-err "irv linux" (list irv "--file" r17-src "--target" "aarch64-linux"))))
+               (tally-check st2 "alien-ir-verify --file --target/--minos end-to-end (darwin, ios 17/16, arm64-apple-ios*, linux)"
                  (and (fx= (nth 0 vd) 0) (fx= (nth 0 vi17) 0) (fx= (nth 0 vi16) 0)
                       (fx= (nth 0 vai17) 0) (fx= (nth 0 vasim) 0) (fx= (nth 0 vlin) 0))))))
          (gcc (sh/which "gcc")))
@@ -2113,10 +2088,10 @@
       (let* ((cfile (cat td "/host.c"))
              (exe (cat td "/host"))
              (_w (write-file cfile (crc-c-host-source)))
-             (rc (crc-run "gcc host" (list gcc "-O2" cfile x64-o "-o" exe)))
-             (st3 (crc-chk st2b "x86-64 live --lib HW parity + 16B latency"
+             (rc (run-log-out-err "gcc host" (list gcc "-O2" cfile x64-o "-o" exe)))
+             (st3 (tally-check st2b "x86-64 live --lib HW parity + 16B latency"
                     (and (fx= (nth 0 rc) 0) (crc-run-has "host HW" (list exe) "LIB_X64_OK")))))
-        (crc-chk st3 "x86-64 live --lib SW parity (ALIEN_NO_SSE42=1)"
+        (tally-check st3 "x86-64 live --lib SW parity (ALIEN_NO_SSE42=1)"
           (and (fx= (nth 0 rc) 0) (crc-run-has "host SW" (list "env" "ALIEN_NO_SSE42=1" exe) "LIB_X64_OK")))))))
 
 ;; Build and execute Wasm32 WASI and --lib zero-GC modules under Node and Bun.
@@ -2125,20 +2100,20 @@
          (lib-w (cat td "/lib.wasm"))
          (js (cat td "/run.mjs"))
          (_w (write-file js (crc-wasm-js-source)))
-         (r1 (crc-run "wasm32 wasi" (list alien "--target" "wasm32-wasi" "-O2" "--caps" "io,ffi,try" "--file" e2e "--out-obj" wasi-w)))
-         (r2 (crc-run "wasm32 lib" (list alien "--target" "wasm32" "--lib" "--wasm-strip" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" lib-w)))
-         (st1 (crc-chk st "Wasm32 WASI + zero-GC --lib --wasm-strip builds" (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
+         (r1 (run-log-out-err "wasm32 wasi" (list alien "--target" "wasm32-wasi" "-O2" "--caps" "io,ffi,try" "--file" e2e "--out-obj" wasi-w)))
+         (r2 (run-log-out-err "wasm32 lib" (list alien "--target" "wasm32" "--lib" "--wasm-strip" "-O2" "--caps" "ffi" "--file" libsrc "--out-obj" lib-w)))
+         (st1 (tally-check st "Wasm32 WASI + zero-GC --lib --wasm-strip builds" (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
          (node-bin (sh/which "node"))
          (bun-bin (sh/which "bun"))
          (st2
            (if (null node-bin)
              (crc-skip st1 "Wasm32 WASI + --lib parity (Node)" "node not found")
-             (crc-chk st1 "Wasm32 WASI + --lib parity (Node)"
+             (tally-check st1 "Wasm32 WASI + --lib parity (Node)"
                (and (crc-run-has "node wasi" (list node-bin js "wasi" wasi-w) "CRC32C_UPD_OK:")
                     (crc-run-has "node lib" (list node-bin js "lib" lib-w) "WASM_LIB_OK:"))))))
     (if (null bun-bin)
       (crc-skip st2 "Wasm32 WASI + --lib parity (Bun)" "bun not found")
-      (crc-chk st2 "Wasm32 WASI + --lib parity (Bun)"
+      (tally-check st2 "Wasm32 WASI + --lib parity (Bun)"
         (and (crc-run-has "bun wasi" (list bun-bin js "wasi" wasi-w) "CRC32C_UPD_OK:")
              (crc-run-has "bun lib" (list bun-bin js "lib" lib-w) "WASM_LIB_OK:"))))))
 
@@ -2186,11 +2161,11 @@
                      "  if (__get_cpuid_max(0, NULL) < 7) return 3;\n"
                      "  __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);\n"
                      "  return ((ebx & (1u << 5)) && (ecx & (1u << 10))) ? 7 : 3;\n}\n")))
-         (r-acr (crc-run "acr obj" (list alien "--acr" "-O2" "--file" acr-aln "--out-obj" acr-o)))
-         (r-and (crc-run "and sa obj" (list alien "--target" "x86-64-linux-android" "-O2" "--caps" "ffi" "--file" sa-aln "--out-obj" and-o)))
-         (r-w64 (crc-run "w64 sa obj" (list alien "--target" "x86-64-pc-windows-msvc" "-O2" "--caps" "ffi" "--file" sa-aln "--out-obj" w64-sa-o)))
-         (r-wl (crc-run "w64 lib obj" (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--caps" "ffi" "--file" (cat td "/nondir_lib.aln") "--out-obj" w64-lib-o)))
-         (st1 (crc-chk st "C-hosted --acr, Android-x64 & Win64 standalone + Win64 --lib CRC32C -O2 --out-obj builds"
+         (r-acr (run-log-out-err "acr obj" (list alien "--acr" "-O2" "--file" acr-aln "--out-obj" acr-o)))
+         (r-and (run-log-out-err "and sa obj" (list alien "--target" "x86-64-linux-android" "-O2" "--caps" "ffi" "--file" sa-aln "--out-obj" and-o)))
+         (r-w64 (run-log-out-err "w64 sa obj" (list alien "--target" "x86-64-pc-windows-msvc" "-O2" "--caps" "ffi" "--file" sa-aln "--out-obj" w64-sa-o)))
+         (r-wl (run-log-out-err "w64 lib obj" (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--caps" "ffi" "--file" (cat td "/nondir_lib.aln") "--out-obj" w64-lib-o)))
+         (st1 (tally-check st "C-hosted --acr, Android-x64 & Win64 standalone + Win64 --lib CRC32C -O2 --out-obj builds"
                 (and (fx= (nth 0 r-acr) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-w64) 0) (fx= (nth 0 r-wl) 0))))
          (od-bin (sh/which "objdump"))
          (nm-bin (sh/which "nm"))
@@ -2205,31 +2180,31 @@
                     (d-and (nth 1 (sys-exec (list od-bin "-dr" "--disassemble=main" and-o) "")))
                     (d-w64 (nth 1 (sys-exec (list od-bin "-dr" "--disassemble=main" w64-sa-o) "")))
                     (d-wl (nth 1 (sys-exec (list od-bin "-dr" "--disassemble=rt_lib_ensure_init_locked" w64-lib-o) ""))))
-               (crc-chk st1 "ACR, Android-x64 & Win64 standalone + Win64 --lib call rt_pal_init_fsgsbase before SSE4.2 detect"
+               (tally-check st1 "ACR, Android-x64 & Win64 standalone + Win64 --lib call rt_pal_init_fsgsbase before SSE4.2 detect"
                  (and (ord-ok d-acr "rt_pal_init_fsgsbase" "rt_x64_detect_sse42")
                       (ord-ok d-and "rt_pal_init_fsgsbase" "rt_x64_detect_sse42")
                       (ord-ok d-w64 "rt_pal_init_fsgsbase" "rt_x64_detect_sse42")
                       (ord-ok d-wl "rt_pal_init_fsgsbase" "rt_lib_run_init_on_tc")))))))
     (if (or (null gcc) (null nm-bin))
       (crc-skip st2 "live C-hosted --acr -O2 --out-obj pre-call rt_has_sse42 (default & ALIEN_NO_SSE42=1)" "gcc or nm not found")
-      (let* ((rl (crc-run "gcc acr" (list gcc "-O2" "-no-pie" acr-o acr-c "-lpthread" "-lm" "-o" acr-exe)))
+      (let* ((rl (run-log-out-err "gcc acr" (list gcc "-O2" "-no-pie" acr-o acr-c "-lpthread" "-lm" "-o" acr-exe)))
              (nma (if (fx= (nth 0 rl) 0) (nth 1 (sys-exec (list nm-bin acr-exe) "")) ""))
              (addr (nm-sym-addr nma "rt_has_sse42"))
              (r-def (if (and (fx= (nth 0 rl) 0) (fx> (len addr) 0))
-                      (crc-run "acr default" (list "env" "-u" "ALIEN_NO_SSE42" "-u" "ALIEN_NO_AVX2" "-u" "ALIEN_NO_FMA3"
+                      (run-log-out-err "acr default" (list "env" "-u" "ALIEN_NO_SSE42" "-u" "ALIEN_NO_AVX2" "-u" "ALIEN_NO_FMA3"
                                                (cat "S42_ADDR=" addr) acr-exe))
                       (list 1 "" "link or nm failed")))
              (r-sw (if (and (fx= (nth 0 rl) 0) (fx> (len addr) 0))
-                     (crc-run "acr no-sse42" (list "env" "ALIEN_NO_SSE42=1" (cat "S42_ADDR=" addr) acr-exe))
+                     (run-log-out-err "acr no-sse42" (list "env" "ALIEN_NO_SSE42=1" (cat "S42_ADDR=" addr) acr-exe))
                      (list 1 "" "link or nm failed")))
              (out-d (nth 1 r-def))
              (def-ok (or (s/contains out-d "ACR_S42_PRE=7 POST=7 EXP=7 CRC=3808858755")
                          (s/contains out-d "ACR_S42_PRE=3 POST=3 EXP=3 CRC=3808858755")
                          (s/contains out-d "ACR_S42_PRE=1 POST=1 EXP=1 CRC=3808858755")
                          (s/contains out-d "ACR_S42_PRE=2 POST=2 EXP=2 CRC=3808858755")))
-             (st3 (crc-chk st2 "live C-hosted --acr -O2 --out-obj pre-call rt_has_sse42 matches host CPUID (default)"
+             (st3 (tally-check st2 "live C-hosted --acr -O2 --out-obj pre-call rt_has_sse42 matches host CPUID (default)"
                     (and (fx= (nth 0 r-def) 0) def-ok))))
-        (crc-chk st3 "live C-hosted --acr -O2 --out-obj ALIEN_NO_SSE42=1 sets pre-call rt_has_sse42 == 2 + CRC parity"
+        (tally-check st3 "live C-hosted --acr -O2 --out-obj ALIEN_NO_SSE42=1 sets pre-call rt_has_sse42 == 2 + CRC parity"
           (and (fx= (nth 0 r-sw) 0) (s/contains (nth 1 r-sw) "ACR_S42_PRE=2 POST=2")
                (s/contains (nth 1 r-sw) "CRC=3808858755")))))))
 

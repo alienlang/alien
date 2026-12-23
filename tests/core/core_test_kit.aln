@@ -1,0 +1,31 @@
+;;; tests/core/core_test_kit.aln -- Shared assertion and string-fixture helpers imported by tests/core suites
+;;; (fs_safe, script_raises, ml_ckpt_r59, ml_mem, str_mem).
+
+(module core_test_kit
+  (export assert-true assert-false assert-equal rep)
+
+  ;; Asserts condition is truthy, raising descriptive error on failure.
+  (def assert-true (name cond-val)
+    (if cond-val
+      t
+      (error (cat "ASSERTION FAILED (expected true): " name))))
+
+  ;; Asserts condition is false/nil, raising descriptive error on failure.
+  (def assert-false (name cond-val)
+    (if (not cond-val)
+      t
+      (error (cat "ASSERTION FAILED (expected false): " name))))
+
+  ;; Asserts expected value equals actual value, raising formatted error on mismatch.
+  (def assert-equal (name expected actual)
+    (if (equal expected actual)
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+  ;; Repeats string x k times by halving, so total copying stays O(k * len x).
+  (def rep ((x str) (k i64)) -> str
+    (cond
+      ((fx<= k 0) "")
+      ((fx= k 1) x)
+      (t (let ((h (rep x (fxshr k 1))))
+           (if (fx= (fxand k 1) 0) (cat h h) (cat h h x)))))))

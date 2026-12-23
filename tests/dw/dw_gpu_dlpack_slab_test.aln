@@ -1,8 +1,8 @@
 ;;; CPU-only conformance for the CUDA pointer layout and host CSR staging contract.
 
 (import dw.gpu_dlpack_slab :as slab)
-(import dw.schema :as s)
 (import result :as r)
+(import dw_test_helpers :as th)
 
 ;; Verifies dtype widths against the ordered ABI table.
 (def- widths-ok? ((dtype i64) (widths (list i64))) -> bool
@@ -104,9 +104,7 @@
 (def- lengths-limit-ok? () -> bool
   (let ((n 2147483648) (budget 68719476736))
     (and (r/ok-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 (- n 1) 4 2 4 -1)) budget))
-         (match (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 n 4 2 4 -1)) budget)
-           ((r/Err (s/DwErrInvalidArg _)) t)
-           (_ nil))
+         (th/err-invalid-arg-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 n 4 2 4 -1)) budget))
          (r/ok-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 n 4 4 4 -1)) budget)))))
 
 ;; Makes a list of equal group specs for an ABI descriptor-count boundary test.
@@ -121,9 +119,7 @@
     (and (match (slab/dw-gpu-slab-plan 1 1 0 groups 524288)
            ((r/Ok p) (= (len (slab/dwgpuslabplan-slices p)) 1024))
            ((r/Err _) nil))
-         (match (slab/dw-gpu-slab-plan 1 1 0 (repeat-group 256 weighted nil) 1048576)
-           ((r/Err (s/DwErrOverflow _)) t)
-           (_ nil)))))
+         (th/err-overflow-p (slab/dw-gpu-slab-plan 1 1 0 (repeat-group 256 weighted nil) 1048576)))))
 
 ;; Checks leading, interior and terminal offsets and weight cardinality independently.
 (def- invalid-cols-ok? () -> bool
@@ -165,9 +161,7 @@
                                          (= (bytes-u16-at w 2) 32768)))
                         ((r/None) nil)))
             ((r/Err _) nil))
-          (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 2 4 4 4 8))
-            ((r/Err (s/DwErrInvalidArg _)) t)
-            (_ nil))))))
+          (th/err-invalid-arg-p (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 2 4 4 4 8)))))))
 
 ;; Checks zero-copy logical prefix indexing and that staging only reads retained lanes.
 (def- prefix-ok? ((col slab/DwJaggedCol)) -> bool
@@ -210,9 +204,7 @@
            (i64-vec-from-list (list -9223372036854775808)) (slab/JaggedUnweighted))
     ((r/Err _) nil)
     ((r/Ok col)
-     (and (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 1 2 2 4 -1))
-            ((r/Err (s/DwErrOverflow _)) t)
-            (_ nil))
+     (and (th/err-overflow-p (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 1 2 2 4 -1)))
           (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 1 4 2 4 -1))
             ((r/Err _) nil)
             ((r/Ok b) (and (equal (slab/dwjaggedbytes-values b) (bytes-u64 -9223372036854775808))
