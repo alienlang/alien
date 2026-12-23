@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,eval,a64
+;; Wave 9 regression: `-O2` simplification must respect top-level user definitions
+;; and local bindings that shadow builtin names (`fx+`, `fx*`, `eq`, `car`, `len`).
+
+;; Top-level user function shadowing builtin `fx+`.
+(def fx+ (a b) (* a b))
+
+;; Top-level user function shadowing builtin `fx*`.
+(def fx* (a b) (+ a b))
+
+;; Top-level user function shadowing builtin `eq`.
+(def eq (a b) (+ a b))
+
+;; Local parameters shadowing builtins `car`, `len`, and `fx+`.
+(def shadow-local (car len fx+)
+  (+ (funcall car 5) (+ (funcall len 7) (funcall fx+ 2 3))))
+
+;; Entry point combining shadowed top-level and local calls.
+(def main ()
+  (+ (* (fx+ 2 3) 10000)
+     (+ (* (fx* 2 3) 1000)
+        (+ (* (eq 3 4) 100)
+           (shadow-local (lambda (x) (+ x 10)) (lambda (x) (+ x 100)) (lambda (a b) (- a b)))))))

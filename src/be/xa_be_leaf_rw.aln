@@ -2786,40 +2786,34 @@
 (def xa-be-x64-hoist-imm-stores (ir) (car (xa-be-x64-hoist-imm-stores-st ir nil)))
 
 
-;; Index `hot-ord` positions `bid -> pos` and block names `name -> bid` in one O(B) pass.
-(def- xa-be-sle-index (ord blks (idx i64) pos-m n2b-m)
+;; Index `hot-ord` positions `bid -> pos` and block names `name -> bid` in one O(B) pass with linear `!map`s.
+(def- xa-be-sle-index (ord blks (idx i64) (pos-m !map) (n2b-m !map))
   (if (null ord)
     (cons pos-m n2b-m)
     (let* ((bid (car ord)) (bn (xa-air-blk-name (xa-air-v-blk-at blks bid))))
       (xa-be-sle-index (cdr ord) blks (fx+ idx 1) (put pos-m bid idx) (put n2b-m bn bid)))))
 
-;; Collect predecessor edges `succ-bid -> (list pred-bid ...)`, loop backedge sources, and per-header max backedge span `vpos -> max upos`.
-(def- xa-be-sle-add-edges ((u i64) (upos i64) args pos-m n2b-m pred-m bsrcs end-m)
-  (if (null args)
-    (list pred-m bsrcs end-m)
-    (let ((op (car args)))
-      (if (eq (xa-air-v-op-tag op) 'blk-ref)
-        (let* ((v (get n2b-m (xa-air-v-op-arg1 op))) (vpos (if (numberp v) (get pos-m v) nil)))
-          (if (numberp vpos)
-            (let* ((pm1 (put pred-m v (cons u (get pred-m v))))
-                   (bk (fx<= vpos upos))
-                   (bs1 (if bk (cons u bsrcs) bsrcs))
-                   (em1 (if bk
-                          (let ((old (get end-m vpos)))
-                            (if (or (null old) (fx> upos old)) (put end-m vpos upos) end-m))
-                          end-m)))
-              (xa-be-sle-add-edges u upos (cdr args) pos-m n2b-m pm1 bs1 em1))
-            (xa-be-sle-add-edges u upos (cdr args) pos-m n2b-m pred-m bsrcs end-m)))
-        (xa-be-sle-add-edges u upos (cdr args) pos-m n2b-m pred-m bsrcs end-m)))))
-
-;; Build CFG predecessor map, backedge seeds, and per-header span end map across `hot-ord`.
-(def- xa-be-sle-scan (ord blks pos-m n2b-m pred-m bsrcs end-m)
-  (if (null ord)
-    (list pred-m bsrcs end-m)
-    (let* ((u (car ord)) (tm (xa-air-blk-term (xa-air-v-blk-at blks u)))
-           (r (if (null tm) (list pred-m bsrcs end-m)
-                (xa-be-sle-add-edges u (get pos-m u) (xa-air-term-args tm) pos-m n2b-m pred-m bsrcs end-m))))
-      (xa-be-sle-scan (cdr ord) blks pos-m n2b-m (nth 0 r) (nth 1 r) (nth 2 r)))))
+;; Flat linear-`!map` scan building predecessor map, backedge seeds, and per-header span end map across `hot-ord`.
+(def- xa-be-sle-scan (ord (u i64) (upos i64) args blks pos-m n2b-m (pred-m !map) bsrcs (end-m !map))
+  (cond
+    ((pairp args)
+     (let ((op (car args)))
+       (if (eq (xa-air-v-op-tag op) 'blk-ref)
+         (let* ((v (get n2b-m (xa-air-v-op-arg1 op))) (vpos (if (numberp v) (get pos-m v) nil)))
+           (if (numberp vpos)
+             (let* (((pm1 !map) (put pred-m v (cons u (get pred-m v))))
+                    (bk (fx<= vpos upos))
+                    (bs1 (if bk (cons u bsrcs) bsrcs))
+                    ((em1 !map) (if bk
+                                  (let ((old (get end-m vpos))) (if (or (null old) (fx> upos old)) (put end-m vpos upos) end-m))
+                                  end-m)))
+               (xa-be-sle-scan ord u upos (cdr args) blks pos-m n2b-m pm1 bs1 em1))
+             (xa-be-sle-scan ord u upos (cdr args) blks pos-m n2b-m pred-m bsrcs end-m)))
+         (xa-be-sle-scan ord u upos (cdr args) blks pos-m n2b-m pred-m bsrcs end-m))))
+    ((null ord) (list pred-m bsrcs end-m))
+    (t (let* ((nu (car ord)) (tm (xa-air-blk-term (xa-air-v-blk-at blks nu))))
+         (xa-be-sle-scan (cdr ord) nu (if (null tm) 0 (get pos-m nu)) (if (null tm) nil (xa-air-term-args tm))
+           blks pos-m n2b-m pred-m bsrcs end-m)))))
 
 ;; Partition `hot-ord` per merged loop span `[h..cur-end]`, keeping each loop body contiguous and flushing each
 ;; span's non-loop exit blocks immediately after that span's last backedge (never leaking exits across disjoint loops).
@@ -2851,7 +2845,7 @@
   (if (or (null hot-ord) (null (cdr hot-ord)) (null (cddr hot-ord)) (not (xa-be-sle-has-lh-p hot-ord blks)))
     hot-ord
     (let* ((ix (xa-be-sle-index hot-ord blks 0 (map) (map)))
-           (sc (xa-be-sle-scan hot-ord blks (car ix) (cdr ix) (map) nil (map)))
+           (sc (xa-be-sle-scan hot-ord 0 0 nil blks (car ix) (cdr ix) (map) nil (map)))
            (bsrcs (nth 1 sc)) (end-m (nth 2 sc)))
       (if (or (null bsrcs) (fx= (map-len end-m) 0))
         hot-ord
@@ -2902,17 +2896,19 @@
         ((xa-be-x64-fsr-safe-op-p (car mid) rb) (xa-be-x64-fsr-mid-ok-p (cdr mid) rb))
         (t nil)))
 
-;; Zero-alloc precheck: true when `ir` contains at least two stack loads `(2 _ 4|5 _)` within the same basic block.
-(def- xa-be-x64-fsr-has-cand-p (xs (cnt i64)) -> bool
-  (if (null xs)
-    nil
+;; Fast zero-alloc precheck: true when a basic block has >=3 stack loads or 2 stack loads to the same `(base, off)`.
+(def- xa-be-x64-fsr-has-cand-p (xs (cnt i64) (b0 i64) o0) -> bool
+  (if (null xs) nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 2) (or (fx= (nth 2 ins) 4) (fx= (nth 2 ins) 5)))
-         (if (fx>= cnt 1) t (xa-be-x64-fsr-has-cand-p (cdr xs) (fx+ cnt 1))))
+         (let ((b (nth 2 ins)) (o (nth 3 ins)))
+           (cond ((fx= cnt 0) (xa-be-x64-fsr-has-cand-p (cdr xs) 1 b o))
+                 ((or (fx>= cnt 2) (and (fx= b b0) (equal o o0))) t)
+                 (t (xa-be-x64-fsr-has-cand-p (cdr xs) 2 b0 o0)))))
         ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21))
-         (xa-be-x64-fsr-has-cand-p (cdr xs) 0))
-        (t (xa-be-x64-fsr-has-cand-p (cdr xs) cnt))))))
+         (xa-be-x64-fsr-has-cand-p (cdr xs) 0 0 nil))
+        (t (xa-be-x64-fsr-has-cand-p (cdr xs) cnt b0 o0))))))
 
 ;; Forward straight-line duplicate stack reloads `(2 rA base off) ... (2 rB base off)` -> `(2 rA base off) (1 rB rA) ...`.
 (def- xa-be-x64-fsr-loop (xs acc chg)
@@ -2930,7 +2926,7 @@
 
 ;; Public O(N) MIR pass: forward duplicate straight-line stack reloads into 0-cycle `mov rB, rA` (-1 load, -1..2 B).
 (def xa-be-x64-fwd-stack-reload (ir)
-  (if (not (xa-be-x64-fsr-has-cand-p ir 0)) ir
+  (if (not (xa-be-x64-fsr-has-cand-p ir 0 0 nil)) ir
     (let ((r (xa-be-x64-fsr-loop ir nil nil))) (if (null r) ir r))))
 
 
@@ -2938,24 +2934,25 @@
 (def xa-be-x64-sink-cold-pair (pr blks)
   (cons (xa-be-sink-loop-exits-ord (car pr) blks) (cdr pr)))
 
-;; True when `iv[i..n)` invokes a noreturn error runtime helper (`rt_b_error` / `rt_err_*`).
-(def- xa-be-x64-cold-da-err-iv-p (iv (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    nil
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
-      (if (and (equal op "call.rt")
-               (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
-                 (and (stringp cn) (or (equal cn "rt_b_error")
-                                       (and (fx>= (len cn) 7) (string-eq-at cn 0 "rt_err_"))))))
-        t
-        (xa-be-x64-cold-da-err-iv-p iv (fx+ i 1) n)))))
+;; Single-pass zero-`str` scan of `iv[i..n)`: checks `len == 7` once for both `"l.alloc"` (108) and `"call.rt"` (99).
+(def- xa-be-x64-cold-da-iv-need-p ((iv vec) (i i64) (n i64) has-err has-al) -> bool
+  (cond ((and has-err has-al) t) ((fx>= i n) nil)
+        (t (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)) (c0 (if (and (stringp op) (fx= (len op) 7)) (byte op 0) 0))
+                  (is-al (and (not has-al) (or (and (fx= c0 108) (equal op "l.alloc")) (eq op 'l.alloc))))
+                  (is-er (and (not has-err) (not is-al) (or (and (fx= c0 99) (equal op "call.rt")) (eq op 'call.rt))
+                              (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+                                (and (stringp cn) (or (equal cn "rt_b_error") (and (fx>= (len cn) 7) (string-eq-at cn 0 "rt_err_"))))))))
+             (xa-be-x64-cold-da-iv-need-p iv (fx+ i 1) n (or has-err is-er) (or has-al is-al))))))
 
-;; True when non-loop block `blk` terminates in `trap`/`unreachable` or invokes a noreturn error helper.
+;; True when non-loop block `blk` has an `l.alloc` and terminates in `trap`/`unreachable` or invokes a noreturn error helper.
 (def- xa-be-x64-cold-da-blk-p (blk) -> bool
-  (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
-       (or (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
-             (or (equal top "trap") (equal top "unreachable")))
-           (let ((iv (xa-air-blk-insts blk))) (xa-be-x64-cold-da-err-iv-p iv 0 (vec-len iv))))))
+  (let ((iv (xa-air-blk-insts blk)))
+    (and (fx> (vec-len iv) 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
+         (let* ((tm (xa-air-blk-term blk)) (to (if (null tm) nil (xa-air-term-op tm)))
+                (is-tr (or (eq to 'trap) (eq to 'unreachable)
+                           (and (stringp to) (or (and (fx= (len to) 4) (equal to "trap"))
+                                                 (and (fx= (len to) 11) (equal to "unreachable")))))))
+           (xa-be-x64-cold-da-iv-need-p iv 0 (vec-len iv) is-tr nil)))))
 
 ;; Rewrite only non-loop trap/unreachable/noreturn-error blocks when not under `-Os`; return `nil` if unchanged.
 (def- xa-be-x64-cold-da-rw-blks (blks (i i64) (nb i64) acc chg)

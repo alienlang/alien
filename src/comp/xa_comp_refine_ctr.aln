@@ -1200,15 +1200,20 @@
   (cond
     ((null stk) acc)
     ((pairp (car stk))
-     (let ((x (car stk)))
-       (if (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit "))
+     (let* ((x (car stk)) (hd (car x)))
+       (if (and (symbolp hd) (not (null hd))
+                (or (eq hd 'quote) (eq hd 'quasiquote) (eq hd '__xa_vec_lit)
+                    (let* ((hs (xa-ref-low hd)) (hl (len hs)))
+                      (and (or (fx= hl 5) (fx= hl 10) (fx= hl 12))
+                           (or (equal hs "quote") (equal hs "quasiquote") (equal hs "__xa_vec_lit"))))))
          (xa-ref-wr-used-walk (cdr stk) ratab ctab acc)
          (xa-ref-wr-used-walk (xa-ref-push-list x (cdr stk)) ratab ctab acc))))
     ((and (symbolp (car stk)) (not (null (car stk))))
      (let ((nm (xa-ref-low (car stk))))
        (xa-ref-wr-used-walk (cdr stk) ratab ctab
          (if (and (null (xa-sb-has-p nm acc))
-                  (or (not (null (xa-sb-has-p nm ratab))) (not (null (xa-sb-has-p nm ctab)))))
+                  (or (and (not (null ratab)) (not (null (xa-sb-has-p nm ratab))))
+                      (and (not (null ctab)) (not (null (xa-sb-has-p nm ctab))))))
            (xa-avl-put nm t acc) acc))))
     (t (xa-ref-wr-used-walk (cdr stk) ratab ctab acc))))
 
@@ -1793,31 +1798,22 @@
                   (t (not (null (xa-ref-wr-parts u rtab tnames tpset)))))))
       (if hit t (xa-ref-wr-any-ctr-p (cdr ps) rtab tnames tpset wrm)))))
 
-;; Cheap textual gate: true when a body mentions a binder form outside quoted data.
-(def- xa-ref-wr-binders-p (stk n)
-  (cond
-    ((or (null stk) (> n 200000)) (> n 200000))
-    ((pairp (car stk))
-     (let ((x (car stk)))
-       (cond
-         ((and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit ")) (xa-ref-wr-binders-p (cdr stk) (+ n 1)))
-         ((and (symbolp (car x))
-               (xa-set-has (xa-ref-low (car x)) " lambda let let* par-let bind mv-let if-some when-some ")) t)
-         (t (xa-ref-wr-binders-p (xa-ref-push-list x (cdr stk)) (+ n 1))))))
-    (t (xa-ref-wr-binders-p (cdr stk) (+ n 1)))))
-
 ;; Write-check walk of one definition body under its parameter list `ps`.
+;; Fast-skips immediately when `body` contains zero write/merge ops (`tag 1..4`) or zero refined containers & binders.
 (def xa-ref-wr-body (body ps rtab tnames tpset ctx)
-  (let* ((wrm0 (xa-sb-get-val " ?wrmod" rtab))
-         (wrm (if (and (not (null wrm0)) (or (null tpset) (xa-ref-wr-tpset-safe-p (xa-ref-avl-ks tpset) rtab))) wrm0 nil)))
-    (if (and (null (xa-ref-wr-any-ctr-p ps rtab tnames tpset wrm)) (null (xa-ref-wr-binders-p (list body) 0)))
+  (let* ((sc (xa-ref-wr-scan-body (list body) 0 nil nil)))
+    (if (not (car sc))
       body
-      (let* ((redef (xa-sb-get-val " ?wrredef" rtab))
-             (opm0 (xa-sb-get-val " ?wropm" rtab))
-             (opm (if (null opm0) (xa-ref-wr-mk-opm (xa-ref-wr-op-alist) (map)) opm0))
-             (cx0 (vec rtab tnames tpset ctx redef (map) wrm opm))
-             (ec (xa-ref-wr-env-adds-cx nil ps nil cx0)))
-        (car (xa-ref-wr-step-fr 's (xa-ref-wr-items body (car ec) nil) (car ec) 'none nil (cdr ec) nil))))))
+      (let* ((wrm0 (xa-sb-get-val " ?wrmod" rtab))
+             (wrm (if (and (not (null wrm0)) (or (null tpset) (xa-ref-wr-tpset-safe-p (xa-ref-avl-ks tpset) rtab))) wrm0 nil)))
+        (if (and (not (cdr sc)) (null (xa-ref-wr-any-ctr-p ps rtab tnames tpset wrm)))
+          body
+          (let* ((redef (xa-sb-get-val " ?wrredef" rtab))
+                 (opm0 (xa-sb-get-val " ?wropm" rtab))
+                 (opm (if (null opm0) (xa-ref-wr-mk-opm (xa-ref-wr-op-alist) (map)) opm0))
+                 (cx0 (vec rtab tnames tpset ctx redef (map) wrm opm))
+                 (ec (xa-ref-wr-env-adds-cx nil ps nil cx0)))
+            (car (xa-ref-wr-step-fr 's (xa-ref-wr-items body (car ec) nil) (car ec) 'none nil (cdr ec) nil))))))))
 
 ;;; --- Cross-unit refinement preservation (`__xa_type_meta` slot 5) ---
 
@@ -2671,13 +2667,12 @@
 
 ;; Evaluate relational comparisons (`l.ult` + `"rel?"` `le:`/`ge:`/`gt:`/`lt:`/`ule:`/`uge:`) to `'true`, `'false`, or nil.
 (def xa-air-opt-dp-eval-rel-cmp (op a0 a1 ptr-m)
-  (if (or (not (stringp op)) (fx< (len op) 4)) nil
+  (if (or (fx= (map-len ptr-m) 0) (not (stringp op)) (fx< (len op) 4)
+          (not (eq (xa-air-v-op-tag a0) 'var)) (not (eq (xa-air-v-op-tag a1) 'var))) nil
     (let ((c2 (byte op 2)))
       (cond
         ((and (fx= c2 117) (equal op "l.ult")) (if (xa-air-opt-dp-eval-rel-ult a0 a1 ptr-m) 'true nil))
-        ((not (and (or (fx= c2 108) (fx= c2 103) (fx= c2 117))
-                   (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
-                   (has ptr-m "rel?"))) nil)
+        ((not (and (or (fx= c2 108) (fx= c2 103) (fx= c2 117)) (has ptr-m "rel?"))) nil)
         (t (let ((va (xa-air-v-op-arg1 a0)) (vb (xa-air-v-op-arg1 a1)))
              (cond
                ((fx= c2 108)
@@ -2715,14 +2710,14 @@
 
 ;; Evaluate an `i64` comparison in `xa-air-opt-l-dp-insts` via `srng`, `ptr-m` relational facts, and non-negative add `ult`.
 (def xa-air-opt-dp-cmp-sev (op a0 a1 ptr-m srng blocks valtbl)
-  (let ((s0 (if (or (fx> (map-len srng) 0) (and (pairp a0) (eq (car a0) 'imm-i) (pairp a1) (eq (car a1) 'imm-i)))
-              (xa-air-opt-l-dp-eval-srng-cmp op a0 a1 srng) nil)))
-    (if (not (null s0))
-      s0
-      (let ((rc (xa-air-opt-dp-eval-rel-cmp op a0 a1 ptr-m)))
+  (let* ((hs (fx> (map-len srng) 0))
+         (s0 (if (or hs (and (pairp a0) (eq (car a0) 'imm-i) (pairp a1) (eq (car a1) 'imm-i)))
+               (xa-air-opt-l-dp-eval-srng-cmp op a0 a1 srng) nil)))
+    (if (not (null s0)) s0
+      (let ((rc (if (fx= (map-len ptr-m) 0) nil (xa-air-opt-dp-eval-rel-cmp op a0 a1 ptr-m))))
         (cond
           ((not (null rc)) rc)
-          ((and (equal op "l.ult") (fx> (map-len srng) 0)
+          ((and hs (stringp op) (fx= (len op) 5) (fx= (byte op 2) 117) (equal op "l.ult")
                 (xa-air-dp-ult-nonneg-add-p a0 a1 srng blocks valtbl))
            'false)
           (t nil))))))

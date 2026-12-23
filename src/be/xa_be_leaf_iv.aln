@@ -883,8 +883,8 @@
              (xa-be-leaf-iv-rpo-loop cfg (cons (cons s (xa-be-leaf-iv-succs cfg s)) (cons (cons b (cdr rs)) (cdr stk)))
                (put seen s t) post)))))))
 
-;; Map block -> RPO position.
-(def xa-be-leaf-iv-rpo-pos (rpo i m) (if (null rpo) m (xa-be-leaf-iv-rpo-pos (cdr rpo) (fx+ i 1) (put m (car rpo) i))))
+;; Map block -> RPO position in linear `!map` `m`.
+(def xa-be-leaf-iv-rpo-pos (rpo (i i64) (m !map)) -> !map (if (null rpo) m (xa-be-leaf-iv-rpo-pos (cdr rpo) (fx+ i 1) (put m (car rpo) i))))
 
 ;; Immediate dominators via simple Lengauer-Tarjan (`O((B + E) log B)` worst-case on every CFG, cyclic or acyclic).
 (def xa-be-leaf-iv-idom (cfg rpo pos) (nth 4 (xa-be-leaf-rw-lt-core cfg)))

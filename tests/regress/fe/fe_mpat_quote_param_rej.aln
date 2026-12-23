@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave 9 regression (H2): `xa-mpat-has-match-p` must not mistake a parameter named
+;; `quote` in `(if quote (match ...) 1)` for a quoted expression.
+(type Pos (i64 v (> v 0)))
+
+;; Function with parameter `quote` guarding an inadmissible refined `match` arm.
+(def f ((quote bool) (x (or i64 str))) -> i64
+  (if quote
+    (match x
+      ((: n Pos) n)
+      ((: s str) 0))
+    1))
+
+;; Entry point exercising `f`.
+(def main () -> i64 (f t -42))

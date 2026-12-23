@@ -1542,20 +1542,20 @@
         ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f)))
          (xa-air-plg-fact-refs (cdr facts) hp-set (xa-air-plg-len-lin-refs (cdr (cdr f)) hp-set fref-m)))
         (t (xa-air-plg-fact-refs (cdr facts) hp-set fref-m))))))
-;; Single O(|valtbl| + sum |facts|) pass indexing relational fact refs (`fref-m`), packed-vec kinds (`pvk-m`), `len-is` (`pvlen-m`),
-;; and 2-bit guard flags `vfl-m` (`bit0 = nonptr-facts`, `bit1 = str-kind`).
-(def- xa-air-plg-valtbl-index (ks valtbl hp-set fref-m pvk-m pvlen-m vfl-m)
-  (if (null ks) (list fref-m pvk-m pvlen-m vfl-m)
-    (let* ((k (car ks)) (fs (xa-air-v-val-facts k valtbl)) (fr1 (xa-air-plg-fact-refs fs hp-set fref-m))
-           (kb (xa-air-licm-pvec-kind-bit fs)) (pk1 (if (fx> kb 0) (put pvk-m k kb) pvk-m))
-           (ln (if (fx> kb 0) (xa-air-dp-len-is-fact fs) nil))
-           (pl1 (if (and (numberp ln) (fx> ln 0) (fx<= ln 268435456)) (put pvlen-m k ln) pvlen-m))
-           (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p fs) 1 0) (if (xa-air-opt-licm-str-kind-p fs) 2 0))))
-      (xa-air-plg-valtbl-index (cdr ks) valtbl hp-set fr1 pk1 pl1 (if (fx= vf 0) vfl-m (put vfl-m k vf))))))
-;; Collect relational fact refs from block parameter list `ps`.
-(def- xa-air-plg-ps-frefs (ps hp-set fref-m)
-  (if (null ps) fref-m
-    (xa-air-plg-ps-frefs (cdr ps) hp-set (xa-air-plg-fact-refs (xa-air-v-param-facts (car ps)) hp-set fref-m))))
+;; Single O(|valtbl| + sum |facts|) unordered `map-fold` pass indexing relational fact refs, packed-vec kinds, `len-is`, and guard flags.
+(def- xa-air-plg-valtbl-index (valtbl hp-set)
+  (map-fold
+    (lambda (st k v)
+      (let* ((fs (if (and (pairp v) (pairp (cdr v)) (pairp (cddr v))) (car (cddr v)) nil))
+             (fref-m (nth 0 st)) (pvk-m (nth 1 st)) (pvlen-m (nth 2 st)) (vfl-m (nth 3 st))
+             (fr1 (xa-air-plg-fact-refs fs hp-set fref-m))
+             (kb (xa-air-licm-pvec-kind-bit fs))
+             (pk1 (if (fx> kb 0) (put pvk-m k kb) pvk-m))
+             (ln (if (fx> kb 0) (xa-air-dp-len-is-fact fs) nil))
+             (pl1 (if (and (numberp ln) (fx> ln 0) (fx<= ln 268435456)) (put pvlen-m k ln) pvlen-m))
+             (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p fs) 1 0) (if (xa-air-opt-licm-str-kind-p fs) 2 0))))
+        (list fr1 pk1 pl1 (if (fx= vf 0) vfl-m (put vfl-m k vf)))))
+    (list (map) (map) (map) (map)) valtbl))
 ;; True when any parameter in `hps` is referenced by a relational fact in `fref-m`.
 (def- xa-air-plg-any-fref-p (hps fref-m) -> bool
   (cond ((null hps) nil) ((has fref-m (xa-air-v-param-name (car hps))) t) (t (xa-air-plg-any-fref-p (cdr hps) fref-m))))
@@ -1571,58 +1571,42 @@
       (xa-air-plg-collect-blk-meta blocks (fx+ b 1) nb
         (if (and (fx> b 0) lh-p) (xa-air-plg-add-ps (xa-air-blk-params blk) hp-set) hp-set)
         (if (fx= bf 0) bfl-m (put bfl-m b bf)) cp1))))
-;; Tail-recursive worklist indexing total uses (`tot-m`), per-block `hp-set` uses (`blk-m`), and `imm-fact` refs (`fref-m`).
-(def- xa-air-plg-cnt-ops-wl (ops rest (b i64) hp-set tot-m blk-m fref-m)
-  (cond
-    ((null ops) (if (null rest) (list tot-m blk-m fref-m) (xa-air-plg-cnt-ops-wl (car rest) (cdr rest) b hp-set tot-m blk-m fref-m)))
-    (t
-     (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
-       (cond
-         ((eq tg 'var)
-          (let* ((vn (xa-air-v-op-arg1 o)) (t0 (get tot-m vn))
-                 (tm1 (put tot-m vn (if (numberp t0) (fx+ t0 1) 1)))
-                 (bm1 (if (not (has hp-set vn)) blk-m
-                        (let* ((m0 (get blk-m vn)) (m (if (mapp m0) m0 (map))) (c0 (get m b)))
-                          (put blk-m vn (put m b (if (numberp c0) (fx+ c0 1) 1)))))))
-            (xa-air-plg-cnt-ops-wl (cdr ops) rest b hp-set tm1 bm1 fref-m)))
-         ((eq tg 'imm-fact)
-          (xa-air-plg-cnt-ops-wl (cdr ops) rest b hp-set tot-m blk-m
-            (xa-air-plg-fact-refs (list (xa-air-v-op-arg1 o)) hp-set fref-m)))
-         ((eq tg 'blk-ref) (xa-air-plg-cnt-ops-wl (xa-air-v-op-arg2 o) (cons (cdr ops) rest) b hp-set tot-m blk-m fref-m))
-         ((eq tg 'sw-arm) (xa-air-plg-cnt-ops-wl (list (nth 2 o)) (cons (cdr ops) rest) b hp-set tot-m blk-m fref-m))
-         (t (xa-air-plg-cnt-ops-wl (cdr ops) rest b hp-set tot-m blk-m fref-m)))))))
-;; Single-pass O(I_b) scan of block `b`'s instructions populating def/use/effect/fact-ref/pvec-store indices.
-(def- xa-air-plg-index-iv ((iv vec) (i i64) (n i64) (b i64) ffi-p pvk-m hp-set def-blk-m def-ins-m tot-m blk-m fref-m psts (beff i64))
-  (if (fx>= i n) (list def-blk-m def-ins-m tot-m blk-m fref-m psts beff)
+;; Single-pass `!map` block+inst indexer using register-resident 3..5-arg operand walkers.
+(def- xa-air-plg-index-iv ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) ffi-p pvk-m hp-set has-hp (dm !map) (dim !map) (tot-m !map) (blk-m !map) (eff-m !map) (fref-m !map) (pst-m !map) psts (beff i64) (icnt i64) (pm !map))
+  (if (fx>= i ni)
+    (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (tas (if (null tm) nil (xa-air-term-args tm)))
+           (be (fxor beff (xa-air-plg-term-eff tm)))
+           ((tm1 !map) (if (null tas) tot-m (xa-air-plg-tot-wl tas nil tot-m)))
+           ((bm1 !map) (if (or (null tas) (not has-hp)) blk-m (xa-air-plg-hp-wl tas nil b hp-set blk-m)))
+           ((fr1 !map) (if (or (null tas) (not has-hp)) fref-m (xa-air-plg-fref-wl tas nil hp-set fref-m)))
+           ((em1 !map) (if (fx= be 0) eff-m (put eff-m b be)))
+           ((pm1 !map) (if (null psts) pst-m (put pst-m b psts))))
+      (xa-air-plg-index-blks blocks (fx+ b 1) nb ffi-p pvk-m hp-set has-hp dm dim tm1 bm1 em1 fr1 pm1 (fx+ icnt ni) pm))
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-           (as (xa-air-inst-args ins))
-           (s1p (and (pairp ds) (null (cdr ds)))) (dn (if s1p (xa-air-v-dst-name (car ds)) nil))
-           (dm1 (if s1p (put def-blk-m dn b) def-blk-m))
-           (dim1 (if s1p (put def-ins-m dn ins) def-ins-m))
-           (ur (xa-air-plg-cnt-ops-wl as nil b hp-set tot-m blk-m fref-m))
-           (psts1 (if (xa-air-plg-pvec-store-cand-p ins op as pvk-m) (cons ins psts) psts)))
-      (xa-air-plg-index-iv iv (fx+ i 1) n b ffi-p pvk-m hp-set dm1 dim1 (nth 0 ur) (nth 1 ur) (nth 2 ur) psts1
-        (fxor beff (xa-air-plg-inst-eff ins ffi-p pvk-m))))))
-;; Adds parameter names of `ps` into `def-blk-m` (`vn -> b`) and `pidx-m` (`vn -> (cons b j)`) in one O(|ps|) pass.
-(def- xa-air-plg-add-ps-blk (ps (b i64) (j i64) dm pm)
-  (if (null ps) (cons dm pm)
+           (as (xa-air-inst-args ins)) (s1p (and (pairp ds) (null (cdr ds))))
+           (dn (if s1p (xa-air-v-dst-name (car ds)) nil))
+           ((dm1 !map) (if s1p (put dm dn b) dm))
+           ((dim1 !map) (if s1p (put dim dn ins) dim))
+           ((tm1 !map) (if (null as) tot-m (xa-air-plg-tot-wl as nil tot-m)))
+           ((bm1 !map) (if (or (null as) (not has-hp)) blk-m (xa-air-plg-hp-wl as nil b hp-set blk-m)))
+           ((fr1 !map) (if (or (null as) (not has-hp) (not (xa-air-r1-pinned-inst-p ins))) fref-m (xa-air-plg-fref-wl as nil hp-set fref-m)))
+           (psts1 (if (xa-air-plg-pvec-store-cand-p ins op as pvk-m) (cons ins psts) psts))
+           (be1 (fxor beff (xa-air-plg-inst-eff ins ffi-p pvk-m))))
+      (xa-air-plg-index-iv blocks b nb iv (fx+ i 1) ni ffi-p pvk-m hp-set has-hp dm1 dim1 tm1 bm1 eff-m fr1 pst-m psts1 be1 icnt pm))))
+;; Adds parameter names of `ps` into linear `!map`s `dm` and `pm`, then enters `xa-air-plg-index-iv`.
+(def- xa-air-plg-add-ps-go (ps (j i64) (blocks vec) (b i64) (nb i64) (iv vec) (ni i64) ffi-p pvk-m hp-set has-hp (dm !map) (dim !map) (tot-m !map) (blk-m !map) (eff-m !map) (fref-m !map) (pst-m !map) (icnt i64) (pm !map))
+  (if (null ps)
+    (xa-air-plg-index-iv blocks b nb iv 0 ni ffi-p pvk-m hp-set has-hp dm dim tot-m blk-m eff-m fref-m pst-m nil 0 icnt pm)
     (let ((vn (xa-air-v-param-name (car ps))))
-      (xa-air-plg-add-ps-blk (cdr ps) b (fx+ j 1) (put dm vn b) (put pm vn (cons b j))))))
-;; Single-pass O(B + I) function index returning `(list def-blk-m def-ins-m tot-m hp-blk-m eff-m fref-m pvec-st-m total-insts pidx-m)`.
-(def- xa-air-plg-index-blks ((blocks vec) (b i64) (nb i64) ffi-p pvk-m hp-set dm dim tot-m blk-m eff-m fref-m pst-m (icnt i64) pm)
+      (xa-air-plg-add-ps-go (cdr ps) (fx+ j 1) blocks b nb iv ni ffi-p pvk-m hp-set has-hp (put dm vn b) dim tot-m blk-m eff-m fref-m pst-m icnt (put pm vn (cons b j))))))
+;; Single-pass O(B + I) linear `!map` function index returning `(list def-blk-m def-ins-m tot-m hp-blk-m eff-m fref-m pvec-st-m total-insts pidx-m)`.
+(def- xa-air-plg-index-blks ((blocks vec) (b i64) (nb i64) ffi-p pvk-m hp-set has-hp (dm !map) (dim !map) (tot-m !map) (blk-m !map) (eff-m !map) (fref-m !map) (pst-m !map) (icnt i64) (pm !map))
   (if (fx>= b nb) (list dm dim tot-m blk-m eff-m fref-m pst-m icnt pm)
-    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk))
-           (ap (xa-air-plg-add-ps-blk ps b 0 dm pm)) (dm0 (car ap)) (pm0 (cdr ap))
-           (fr0 (xa-air-plg-ps-frefs ps hp-set fref-m))
-           (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
-           (r (xa-air-plg-index-iv iv 0 ni b ffi-p pvk-m hp-set dm0 dim tot-m blk-m fr0 nil 0))
-           (tm (xa-air-blk-term blk))
-           (ur (if (null tm) (list (nth 2 r) (nth 3 r) (nth 4 r))
-                 (xa-air-plg-cnt-ops-wl (xa-air-term-args tm) nil b hp-set (nth 2 r) (nth 3 r) (nth 4 r))))
-           (be (fxor (nth 6 r) (xa-air-plg-term-eff tm))) (psts (nth 5 r)))
-      (xa-air-plg-index-blks blocks (fx+ b 1) nb ffi-p pvk-m hp-set (nth 0 r) (nth 1 r)
-        (nth 0 ur) (nth 1 ur) (if (fx= be 0) eff-m (put eff-m b be)) (nth 2 ur)
-        (if (null psts) pst-m (put pst-m b psts)) (fx+ icnt ni) pm0))))
+    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
+           ((fr0 !map) (if (or (null ps) (not has-hp)) fref-m (xa-air-plg-ps-frefs-u ps hp-set fref-m))))
+      (if (null ps)
+        (xa-air-plg-index-iv blocks b nb iv 0 ni ffi-p pvk-m hp-set has-hp dm dim tot-m blk-m eff-m fr0 pst-m nil 0 icnt pm)
+        (xa-air-plg-add-ps-go ps 0 blocks b nb iv ni ffi-p pvk-m hp-set has-hp dm dim tot-m blk-m eff-m fr0 pst-m icnt pm)))))
 ;; Non-recursive O(1) mask bound: returns `c` in `[0, 2^28]` if `o` is `imm-i c` or `(l.and _ (imm-i c))`, else -1.
 (def- xa-air-plg-and-imm-ub (o def-ins-m) -> i64
   (cond
@@ -2127,7 +2111,9 @@
                        (tot-u (xa-air-plg-hps-tot-uses hps tot-m 0))
                        (ltm (xa-air-blk-term (vec-ref blocks last-b)))
                        (ltm-as (if (null ltm) nil (xa-air-term-args ltm)))
-                       (no-fref (or (null hps) (not (xa-air-plg-any-fref-p hps fref-m))))
+                       (no-fref (or (null hps)
+                                    (not (or (xa-air-plg-any-fref-p hps fref-m)
+                                             (xa-air-plg-any-fref-p hps (nth 4 meta))))))
                        (can-direct (and t-lh-p no-fref (fx= tot-u (xa-air-plg-ops-cnt-wl ltm-as nil pset 0))
                                         (xa-air-plg-targs-uniq-ok-p tps t-args0 pset (map) nil)))
                        (fref-ok (and no-fref
@@ -2169,11 +2155,11 @@
                      (it (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                      (hp-set (nth 0 bm)) (bfl-m (nth 1 bm))
                      (vt (xa-air-fn-valtbl fn))
-                     (vi (xa-air-plg-valtbl-index (map-keys vt) vt hp-set (map) (map) (map) (map)))
+                     (vi (xa-air-plg-valtbl-index vt hp-set))
                      (fref0 (nth 0 vi)) (pvk-m (nth 1 vi)) (pvlen-m (nth 2 vi)) (vfl-m (nth 3 vi))
-                     (idx (xa-air-plg-index-blks blocks 0 nb (xa-air-opt-fn-raw-call-p fn) pvk-m hp-set (map) (map) (map) (map) (map) fref0 (map) 0 (map)))
+                     (idx (xa-air-plg-index-blks blocks 0 nb (xa-air-opt-fn-raw-call-p fn) pvk-m hp-set (fx> (map-len hp-set) 0) (map) (map) (map) (map) (map) (map) (map) 0 (map)))
                      (bud (fx+ (fx* (fx+ nb (nth 7 idx)) 4) 256))
-                     (f1 (xa-air-plg-try-hdrs (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn it blocks bi vt (list pvk-m pvlen-m vfl-m bfl-m) idx bud fn)))
+                     (f1 (xa-air-plg-try-hdrs (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn it blocks bi vt (list pvk-m pvlen-m vfl-m bfl-m fref0) idx bud fn)))
                 (if (eq f1 fn) fn (xa-air-plg-rounds f1 (fx- rem 1)))))))))))
 ;; Public post-PWF pass: peels loop-invariant tag/subtag/length guard chains out of loop headers into the preheader.
 (def xa-air-opt-peel-inv-lh-guards-fn (fn)
@@ -2496,10 +2482,32 @@
 
 ;; Pure zero-alloc read-only runtime callees safe inside `ro-fns` (matches `xa-air-pwf-ro-rt-ok-p`).
 (def- xa-air-pwf-ro-rt2-p (rtn) -> bool
-  (and (stringp rtn)
-       (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
-           (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
-           (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_u8_vec_eq16_mask rt_b_f64_to_f32_bits rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_non_ascii rt_b_str_eq rt_b_string_eq_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
+  (and (stringp rtn) (fx>= (len rtn) 7) (fx= (byte rtn 0) 114) (fx= (byte rtn 1) 116) (fx= (byte rtn 2) 95)
+       (case (byte rtn 3)
+         (101 (string-eq-at rtn 0 "rt_err_"))
+         (112 (and (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_prim_oob")))
+         (115 (equal rtn "rt_sb_stack_err"))
+         (119 (or (and (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_w1d_err_")) (equal rtn "rt_w1d_val_to_low_u64")))
+         (98
+          (case (len rtn)
+            (8 (or (equal rtn "rt_b_car") (equal rtn "rt_b_cdr")))
+            (11 (equal rtn "rt_b_str_eq"))
+            (12 (or (equal rtn "rt_b_vec_len") (equal rtn "rt_b_i64_ctz") (equal rtn "rt_b_i64_clz")))
+            (15 (or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_strbuf_len") (equal rtn "rt_b_i64_popcnt")))
+            (16 (or (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_i32_vec_len") (equal rtn "rt_b_i64_vec_len")
+                    (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len")))
+            (17 (or (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_bytes_u16_at") (equal rtn "rt_b_bytes_u32_at")
+                    (equal rtn "rt_b_bytes_u56_at") (equal rtn "rt_b_string_eq_at")))
+            (18 (or (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
+                    (equal rtn "rt_b_string_length") (equal rtn "rt_b_bytes_skip_ws")))
+            (19 (or (equal rtn "rt_b_bytes_u16be_at") (equal rtn "rt_b_bytes_u32be_at")))
+            (20 (or (equal rtn "rt_b_f64_to_f32_bits") (equal rtn "rt_b_bytes_find_byte")))
+            (21 (equal rtn "rt_b_u8_vec_eq16_mask"))
+            (22 (equal rtn "rt_b_u8_vec_msb16_mask"))
+            (23 (equal rtn "rt_b_bytes_find_byte_in"))
+            (25 (equal rtn "rt_b_bytes_find_non_ascii"))
+            (else nil)))
+         (else nil))))
 
 ;; Collect SSA vars defined by `(h.const (data vec_...))` carrying `(kind vec)` (static `.rodata` subtag-104 boxed vecs).
 (def- xa-air-pwf-ro-cvec-iv (insts (i i64) (n i64) cv)

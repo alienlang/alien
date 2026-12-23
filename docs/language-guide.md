@@ -3465,8 +3465,8 @@ persistent 32-way vector ops
 [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
 [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
 [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
-[`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1552), and
-[`xa-std-f64-parse`](../src/stdlib/xa_stdlib.aln#L845)) is present in **AOT, `--jit-aln`, and
+[`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577), and
+[`xa-std-f64-parse`](../src/stdlib/xa_stdlib.aln#L870)) is present in **AOT, `--jit-aln`, and
 `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
@@ -3573,7 +3573,7 @@ Keys are compared first by **kind rank**, then ordered within the kind:
   - **Within-Kind Ordering:** By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality)
 - **`12-14`:**
   - **Kind:** Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`)
-  - **Within-Kind Ordering:** Classified after `f64-vec` in [`xa-std-kr`](../src/stdlib/xa_stdlib.aln#L972) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically)
+  - **Within-Kind Ordering:** Classified after `f64-vec` in [`xa-std-kr`](../src/stdlib/xa_stdlib.aln#L997) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically)
 
 > **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs.
 >
@@ -3582,6 +3582,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1552) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1767)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1767)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.
