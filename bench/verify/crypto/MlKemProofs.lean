@@ -143,11 +143,9 @@ theorem fxAnd_mask_nat (a k : Nat) (ha : a < 2 ^ 60) (hk : k ≤ 60) :
 
 theorem fxAnd_65535 (x : Int) : fxAnd x 65535 = x % 65536 := by
   unfold fxAnd
-  rw [show toU 65535 = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
-  have hlt : toU x % 2 ^ 16 < 2 ^ 16 := Nat.mod_lt _ (by decide)
-  rw [fromU_small _ (by omega)]
-  unfold toU
-  omega
+  rw [show toU 65535 = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod,
+    fromU_small _ (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))]
+  unfold toU; omega
 
 /-- Structurally-recursive binary tree range checker over `[lo, lo + 2^level)` (depth `level <= 8`,
     kernel-reducible in `decide` with zero `maxRecDepth` issues). -/
@@ -170,6 +168,10 @@ theorem checkTree_spec (p : Nat → Bool) (lo level : Nat) (h : checkTree p lo l
     · exact ih lo h.1 k h1 hlt
     · exact ih (lo + 2 ^ l) h.2 k (by omega) (by omega)
 
+private theorem checkTree_dec {P : Nat -> Prop} [DecidablePred P] (lo n : Nat)
+    (h : checkTree (fun x => decide (P x)) lo n = true) (k : Nat) (h1 : lo <= k) (h2 : k < lo + 2 ^ n) : P k :=
+  of_decide_eq_true (checkTree_spec _ lo n h k h1 h2)
+
 /-- Structurally-recursive binary modular exponentiation (`fuel` = bit-width, kernel-reducible in `decide`). -/
 def powModAux (a : Nat) : Nat → Nat → Nat → Nat
   | _, 0, m => 1 % m
@@ -185,28 +187,20 @@ private theorem powModAux_eq (a fuel k m : Nat) (hk : k < 2 ^ fuel) :
     powModAux a fuel k m = a ^ k % m := by
   induction fuel generalizing k with
   | zero =>
-    have hk0 : k = 0 := by omega
-    subst hk0; simp [powModAux]
+    obtain rfl : k = 0 := by omega
+    simp [powModAux]
   | succ fuel ih =>
     cases k with
     | zero => simp [powModAux]
     | succ k' =>
       simp only [powModAux]
-      have hhalf : (k' + 1) / 2 < 2 ^ fuel := by
-        rw [Nat.pow_succ] at hk; omega
-      rw [ih ((k' + 1) / 2) hhalf]
-      have hsq : (a ^ ((k' + 1) / 2) % m * (a ^ ((k' + 1) / 2) % m)) % m =
-          a ^ (2 * ((k' + 1) / 2)) % m := by
-        rw [← Nat.mul_mod, ← Nat.pow_add, show (k' + 1) / 2 + (k' + 1) / 2 = 2 * ((k' + 1) / 2) by omega]
-      rw [hsq]
+      rw [ih _ (by rw [Nat.pow_succ] at hk; omega), <- Nat.mul_mod, <- Nat.pow_add]
       by_cases hev : (k' + 1) % 2 = 0
-      · simp only [hev, ↓reduceIte]
-        have : 2 * ((k' + 1) / 2) = k' + 1 := by omega
-        rw [this]
-      · simp only [hev, ↓reduceIte]
-        rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod, ← Nat.pow_succ']
-        have : (2 * ((k' + 1) / 2)).succ = k' + 1 := by omega
-        rw [this]
+      . simp only [hev, reduceIte]
+        congr 2; omega
+      . simp only [hev, reduceIte]
+        rw [Nat.mul_mod, Nat.mod_mod, <- Nat.mul_mod, <- Nat.pow_succ']
+        congr 2; omega
 
 theorem powMod_eq (a k m : Nat) (hk : k < 1024) : powMod a k m = a ^ k % m :=
   powModAux_eq a 10 k m hk
@@ -218,47 +212,24 @@ def IsPrime (n : Nat) : Prop :=
   n ≥ 2 ∧ ∀ d : Nat, 2 ≤ d → d * d ≤ n → n % d ≠ 0
 
 theorem q_prime_bounded : IsPrime 3329 := by
-  refine ⟨by decide, fun d hd hsq => ?_⟩
-  have hlt : d < 64 := by
-    by_cases hge : 64 ≤ d
-    · have : 64 * 64 ≤ d * d := Nat.mul_le_mul hge hge
-      omega
-    · omega
-  have hcheck : checkTree (fun x => decide (x < 2 ∨ 3329 % x ≠ 0)) 0 6 = true := by decide
-  have h := checkTree_spec _ 0 6 hcheck d (Nat.zero_le d) (by omega)
-  simp only [decide_eq_true_eq] at h
-  rcases h with h1 | h2
-  · omega
-  · exact h2
+  refine And.intro (by decide) fun d hd hsq => ?_
+  have hlt : d < 64 := Nat.lt_of_not_le fun hge => absurd (Nat.mul_le_mul hge hge) (by omega)
+  exact (checkTree_dec (P := fun x => x < 2 \/ Ne (3329 % x) 0) 0 6 (by decide) d (Nat.zero_le d)
+    (by omega)).resolve_left (by omega)
 
 /-- Full-divisor primality: the only natural divisors of `3329` are `1` and `3329`. -/
 theorem q_prime_divisors (d : Nat) (hd : d ∣ 3329) : d = 1 ∨ d = 3329 := by
-  rcases hd with ⟨k, hk⟩
-  by_cases h1 : d = 0
-  · subst h1; simp at hk
-  by_cases h2 : d = 1
-  · exact Or.inl h2
-  by_cases h3 : d = 3329
-  · exact Or.inr h3
-  exfalso
-  have hd2 : 2 ≤ d := by omega
-  have hk2 : 2 ≤ k := by
-    by_cases hk0 : k = 0
-    · subst hk0; simp at hk
-    by_cases hk1 : k = 1
-    · subst hk1; simp at hk; omega
+  have .intro k hk := hd
+  have hp (a b : Nat) (hab : a <= b) (h : 3329 = a * b) : a = 1 := by
+    have : Not (a = 0) := by rintro rfl; rw [Nat.zero_mul] at h; exact absurd h (by decide)
+    refine Decidable.byContradiction fun hne => q_prime_bounded.2 a (by omega) ?_ ?_
+    . exact Nat.le_trans (Nat.mul_le_mul_left a hab) (Nat.le_of_eq h.symm)
+    . rw [h]; exact Nat.mul_mod_right a b
+  rcases Nat.le_total d k with hle | hle
+  . exact Or.inl (hp d k hle hk)
+  . have := hp k d hle (by rw [hk, Nat.mul_comm])
+    subst this
     omega
-  by_cases hle : d ≤ k
-  · have hsq : d * d ≤ 3329 := by
-      calc d * d ≤ d * k := Nat.mul_le_mul_left d hle
-        _ = 3329 := hk.symm
-    have hmod : 3329 % d = 0 := by rw [hk]; exact Nat.mul_mod_right d k
-    exact q_prime_bounded.2 d hd2 hsq hmod
-  · have hsq : k * k ≤ 3329 := by
-      calc k * k ≤ d * k := Nat.mul_le_mul_right k (by omega)
-        _ = 3329 := hk.symm
-    have hmod : 3329 % k = 0 := by rw [hk]; exact Nat.mul_mod_left d k
-    exact q_prime_bounded.2 k hk2 hsq hmod
 
 theorem zeta_pow_128 : powMod 17 128 3329 = 3328 := by decide
 
@@ -274,14 +245,11 @@ theorem zeta_pow_256 : 17 ^ 256 % 3329 = 1 := by
 theorem zeta_primitive_256 :
     17 ^ 128 % 3329 = 3328 ∧ 17 ^ 256 % 3329 = 1 ∧
     ∀ k : Nat, 0 < k → k < 256 → 17 ^ k % 3329 ≠ 1 := by
-  refine ⟨by rw [← powMod_eq 17 128 3329 (by decide)]; exact zeta_pow_128, zeta_pow_256, fun k hk1 hk2 => ?_⟩
-  rw [← powMod_eq 17 k 3329 (by omega)]
-  have hcheck : checkTree (fun x => decide (x = 0 ∨ powMod 17 x 3329 ≠ 1)) 0 8 = true := by decide
-  have h := checkTree_spec _ 0 8 hcheck k (Nat.zero_le k) (by omega)
-  simp only [decide_eq_true_eq] at h
-  rcases h with h0 | hne
-  · omega
-  · exact hne
+  refine And.intro (by rw [<- powMod_eq 17 128 3329 (by decide)]; exact zeta_pow_128) (And.intro zeta_pow_256 ?_)
+  intro k hk1 hk2
+  rw [<- powMod_eq 17 k 3329 (by omega)]
+  exact (checkTree_dec (P := fun x => x = 0 \/ Ne (powMod 17 x 3329) 1) 0 8 (by decide) k (Nat.zero_le k)
+    (by omega)).resolve_left (by omega)
 
 /-! ## Section 3: Montgomery Reduction, Barrett Reduction, and `cadd-q` -/
 
@@ -299,58 +267,31 @@ def montRed (a : Int) : Int :=
   (a - mt * Q) / 65536
 
 private theorem xor_32768_of_lt (u : Nat) (hu : u < 32768) : u ^^^ 32768 = u + 32768 := by
-  have h1 : u ^^^ 2 ^ 15 = u + 2 ^ 15 := by
-    apply Nat.eq_of_testBit_eq
-    intro i
-    rw [Nat.testBit_xor, Nat.testBit_two_pow]
-    by_cases hi : i < 15
-    · have hne : decide (15 = i) = false := by simp; omega
-      rw [hne, Bool.xor_false]
-      have htb : (u + 2 ^ 15).testBit i = u.testBit i := by
-        simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-        have hd : 2 ^ (i + 1) ∣ 2 ^ 15 := Nat.pow_dvd_pow 2 (by omega)
-        rcases hd with ⟨d, hd2⟩
-        have h15 : 2 ^ 15 = 2 ^ i * (2 * d) := by
-          rw [hd2, Nat.pow_succ, Nat.mul_assoc]
-        rw [h15, Nat.add_mul_div_left _ _ (Nat.two_pow_pos i)]
-        have hmod : (u / 2 ^ i + 2 * d) % 2 = u / 2 ^ i % 2 := by omega
-        simp [hmod]
-      exact htb.symm
-    · by_cases heq : i = 15
-      · subst heq
-        simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-        have hu0 : u / 2 ^ 15 = 0 := Nat.div_eq_of_lt hu
-        have hu1 : (u + 2 ^ 15) / 2 ^ 15 = 1 := by omega
-        rw [hu0, hu1]; decide
-      · have hne : decide (15 = i) = false := by simp; omega
-        rw [hne, Bool.xor_false]
-        have hp : 2 ^ 16 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-        simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-        have hu0 : u / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-        have hu1 : (u + 2 ^ 15) / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-        rw [hu0, hu1]
-  exact h1
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_xor, show u + 32768 = 2 ^ 15 * 1 + u by omega, Nat.testBit_two_pow_mul_add _ (by omega),
+    show (32768 : Nat) = 2 ^ 15 from rfl, Nat.testBit_two_pow]
+  by_cases hi : i < 15
+  . simp only [hi, reduceIte, decide_eq_false (show Not (15 = i) by omega), Bool.xor_false]
+  . rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_of_not_lt hi)))]
+    simp only [hi, reduceIte, Bool.false_xor, Nat.testBit, Nat.shiftRight_eq_div_pow]
+    rcases Nat.lt_or_ge 15 i with h | h
+    . rw [Nat.div_eq_of_lt (Nat.one_lt_two_pow (by omega)), decide_eq_false (show Not (15 = i) by omega)]; rfl
+    . rw [show i = 15 by omega]; rfl
 
 theorem xor_32768_sub_32768 (u : Nat) (hu : u < 65536) :
     fxSub (fxXor (u : Int) ((32768 : Nat) : Int)) 32768 =
       if (u : Int) < 32768 then (u : Int) else (u : Int) - 65536 := by
   rw [fxXor_nat_small u 32768 (by omega) (by omega)]
   by_cases hlt : u < 32768
-  · rw [xor_32768_of_lt u hlt]
-    have hltI : (u : Int) < 32768 := by omega
-    have hif : (if (u : Int) < 32768 then (u : Int) else (u : Int) - 65536) = (u : Int) := by
-      simp only [hltI, ↓reduceIte]
-    rw [hif, fxSub_eq ((u + 32768 : Nat) : Int) 32768 (by omega) (by omega)]
+  . rw [xor_32768_of_lt u hlt, fxSub_eq ((u + 32768 : Nat) : Int) 32768 (by omega) (by omega)]
+    simp only [show (u : Int) < 32768 by omega, reduceIte]
     omega
-  · have hr : u - 32768 < 32768 := by omega
-    have hxor : u ^^^ 32768 = u - 32768 := by
-      have heq : u = (u - 32768) + 32768 := by omega
-      conv => lhs; rw [heq, ← xor_32768_of_lt (u - 32768) hr, Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
-    rw [hxor]
-    have hltI : ¬ ((u : Int) < 32768) := by omega
-    have hif : (if (u : Int) < 32768 then (u : Int) else (u : Int) - 65536) = (u : Int) - 65536 := by
-      simp only [hltI, ↓reduceIte]
-    rw [hif, fxSub_eq ((u - 32768 : Nat) : Int) 32768 (by omega) (by omega)]
+  . have hxor : u ^^^ 32768 = u - 32768 := by
+      conv => lhs; rw [show u = (u - 32768) + 32768 by omega, <- xor_32768_of_lt (u - 32768) (by omega),
+        Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
+    rw [hxor, fxSub_eq ((u - 32768 : Nat) : Int) 32768 (by omega) (by omega)]
+    simp only [show Not ((u : Int) < 32768) by omega, reduceIte]
     omega
 
 /-- Zero 61-bit fixnum overflow: `fxMontRed` equals `montRed` for all `|a| < q * 2^15`. -/
@@ -358,25 +299,16 @@ theorem fxMontRed_eq (a : Int) (hlo : -(Q * 32768) < a) (hhi : a < Q * 32768) :
     fxMontRed a = montRed a := by
   unfold fxMontRed montRed Q QINV at *
   dsimp only
-  rw [fxMul_eq a 62209 (by omega) (by omega)]
-  rw [fxAnd_65535 (a * 62209)]
-  let u := (a * 62209) % 65536
-  have hu0 : 0 ≤ u := Int.emod_nonneg _ (by decide)
-  have hu1 : u < 65536 := Int.emod_lt_of_pos _ (by decide)
-  have hnat : u = (u.toNat : Int) := by omega
+  rw [fxMul_eq a 62209 (by omega) (by omega), fxAnd_65535 (a * 62209)]
+  generalize hu : (a * 62209) % 65536 = u
+  have hu0 : 0 <= u /\ u < 65536 := by omega
   have hxor : fxSub (fxXor u 32768) 32768 = if u < 32768 then u else u - 65536 := by
     have h := xor_32768_sub_32768 u.toNat (by omega)
-    rw [← hnat] at h
-    exact h
-  change fxShr (fxSub a (fxMul (fxSub (fxXor u 32768) 32768) 3329)) 16 =
-    (a - (if u < 32768 then u else u - 65536) * 3329) / 65536
+    rwa [Int.toNat_of_nonneg hu0.1] at h
   rw [hxor]
-  let mt := if u < 32768 then u else u - 65536
-  have hmt : -32768 ≤ mt ∧ mt ≤ 32767 := by
-    dsimp [mt]; split <;> omega
-  change fxShr (fxSub a (fxMul mt 3329)) 16 = (a - mt * 3329) / 65536
-  rw [fxMul_eq mt 3329 (by omega) (by omega)]
-  rw [fxSub_eq a (mt * 3329) (by omega) (by omega)]
+  generalize hm : (if u < 32768 then u else u - 65536) = mt
+  have hmt : -32768 <= mt /\ mt <= 32767 := by subst hm; split <;> omega
+  rw [fxMul_eq mt 3329 (by omega) (by omega), fxSub_eq a (mt * 3329) (by omega) (by omega)]
   rfl
 
 /-- `montRed a` divides `a - mt * q` exactly by `65536`. -/
@@ -599,27 +531,48 @@ theorem zetaAt_eq_alienZetas (i : Nat) : zetaAt i = alienZetas.getD i 0 := by
 /-- Every single one of Alien's 128 table entries equals `17^BitRev7(i) * 2^16 mod 3329` (centered). -/
 theorem alienZetas_exact_all (i : Nat) (hi : i < 128) :
     zetaAt i = centeredModQ ((powMod 17 (bitRev7 i) 3329 : Int) * 65536) := by
-  have hcheck : checkTree
-      (fun k => decide (zetaAt k = centeredModQ ((powMod 17 (bitRev7 k) 3329 : Int) * 65536)))
-      0 7 = true := by decide
-  have h := checkTree_spec _ 0 7 hcheck i (Nat.zero_le i) (by omega)
-  simp only [decide_eq_true_eq] at h
-  exact h
+  apply checkTree_dec 0 7 _ i (Nat.zero_le i) hi
+  decide
 
 /-- Every zeta entry lies in `[-1664, 1664]`. -/
 theorem alienZetas_bounds_all (i : Nat) (hi : i < 128) :
     -1664 ≤ zetaAt i ∧ zetaAt i ≤ 1664 := by
-  have hcheck : checkTree (fun k => decide (-1664 ≤ zetaAt k ∧ zetaAt k ≤ 1664)) 0 7 = true := by
-    decide
-  have h := checkTree_spec _ 0 7 hcheck i (Nat.zero_le i) (by omega)
-  simp only [decide_eq_true_eq] at h
-  exact h
+  apply checkTree_dec 0 7 _ i (Nat.zero_le i) hi
+  decide
 
 theorem invntt_factor_spec : (F_INVNTT * 128) % Q = (65536 * 65536) % Q := by decide
 
 /-- Pre-fused inverse-NTT scale constant `1397 = mont-red(1441 * -758)` used in `invntt-pass3`
     (`lib/crypto_mlkem_ntt.aln`). -/
 def F_INVNTT_Z1 : Int := 1397
+
+private theorem emod_mul_cancel_65536 (x y : Int) (h : (x * 65536) % Q = (y * 65536) % Q) :
+    x % Q = y % Q := by
+  have hinv : (65536 * 169 : Int) % 3329 = 1 := by decide
+  unfold Q at *
+  have h1 : ((x * 65536) * 169) % 3329 = ((y * 65536) * 169) % 3329 := by
+    rw [Int.mul_emod, h, <- Int.mul_emod]
+  have hx : ((x * 65536) * 169) % 3329 = x % 3329 := by
+    rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
+  have hy : ((y * 65536) * 169) % 3329 = y % 3329 := by
+    rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
+  rw [<- hx, <- hy, h1]
+
+private theorem montRed_fused_z1_cong (x : Int) :
+    montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q := by
+  have hm1 : montRed (F_INVNTT * zetaAt 1) = F_INVNTT_Z1 := by decide
+  have h2 : (F_INVNTT_Z1 * 65536) % Q = (F_INVNTT * zetaAt 1) % Q := by
+    rw [<- hm1]; exact montRed_cong (F_INVNTT * zetaAt 1)
+  have h4 : (montRed (zetaAt 1 * x) * 65536) % Q = (zetaAt 1 * x) % Q := montRed_cong (zetaAt 1 * x)
+  apply emod_mul_cancel_65536
+  rw [montRed_cong, montRed_cong]
+  apply emod_mul_cancel_65536
+  calc ((F_INVNTT_Z1 * x) * 65536) % Q
+      = ((F_INVNTT_Z1 * 65536) * x) % Q := by congr 1; rw [Int.mul_right_comm]
+    _ = ((F_INVNTT * zetaAt 1) * x) % Q := by rw [Int.mul_emod, h2, <- Int.mul_emod]
+    _ = (F_INVNTT * (montRed (zetaAt 1 * x) * 65536)) % Q := by
+          rw [Int.mul_assoc, Int.mul_emod, <- h4, <- Int.mul_emod]
+    _ = ((F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q := by rw [Int.mul_assoc]
 
 /-- Exact equivalence and zero-overflow bound for `invntt-pass3`'s fused `1397` scale factor:
     `fxMontRed (1441 * zetaAt 1) = 1397`, and for any `|x| < 4q` (the layer-64 butterfly difference),
@@ -629,52 +582,11 @@ theorem invntt_fused_scale_spec (x : Int) (hlo : -(4 * Q) < x) (hhi : x < 4 * Q)
     fxMontRed (fxMul F_INVNTT_Z1 x) = montRed (F_INVNTT_Z1 * x) ∧
     montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q ∧
     -Q < montRed (F_INVNTT_Z1 * x) ∧ montRed (F_INVNTT_Z1 * x) < Q := by
-  have hconst : fxMontRed (fxMul F_INVNTT (zetaAt 1)) = F_INVNTT_Z1 := by decide
-  have hm1 : montRed (F_INVNTT * zetaAt 1) = F_INVNTT_Z1 := by decide
-  have hmul : fxMul F_INVNTT_Z1 x = F_INVNTT_Z1 * x :=
-    fxMul_eq F_INVNTT_Z1 x (by unfold F_INVNTT_Z1 Q at *; omega) (by unfold F_INVNTT_Z1 Q at *; omega)
-  have hprod : -(Q * 32768) < F_INVNTT_Z1 * x ∧ F_INVNTT_Z1 * x < Q * 32768 := by
+  have hprod : -(Q * 32768) < F_INVNTT_Z1 * x /\ F_INVNTT_Z1 * x < Q * 32768 := by
     unfold F_INVNTT_Z1 Q at *; omega
-  have hfx : fxMontRed (fxMul F_INVNTT_Z1 x) = montRed (F_INVNTT_Z1 * x) := by
-    rw [hmul]
-    exact fxMontRed_eq (F_INVNTT_Z1 * x) hprod.1 hprod.2
-  have hbnd := montRed_bounds (F_INVNTT_Z1 * x) hprod.1 hprod.2
-  have hcong : montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q := by
-    have h1 : (montRed (F_INVNTT_Z1 * x) * 65536) % Q = (F_INVNTT_Z1 * x) % Q :=
-      montRed_cong (F_INVNTT_Z1 * x)
-    have h2 : (F_INVNTT_Z1 * 65536) % Q = (F_INVNTT * zetaAt 1) % Q := by
-      rw [← hm1]; exact montRed_cong (F_INVNTT * zetaAt 1)
-    have h3 : (montRed (F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q =
-        (F_INVNTT * montRed (zetaAt 1 * x)) % Q :=
-      montRed_cong (F_INVNTT * montRed (zetaAt 1 * x))
-    have h4 : (montRed (zetaAt 1 * x) * 65536) % Q = (zetaAt 1 * x) % Q :=
-      montRed_cong (zetaAt 1 * x)
-    have hcancel : ∀ a b : Int, (a * 65536) % Q = (b * 65536) % Q → a % Q = b % Q := by
-      intro a b hab
-      have hinv : (65536 * 169 : Int) % 3329 = 1 := by decide
-      unfold Q at *
-      have h1' : ((a * 65536) * 169) % 3329 = ((b * 65536) * 169) % 3329 := by
-        rw [Int.mul_emod, hab, ← Int.mul_emod]
-      have h2' : ((a * 65536) * 169) % 3329 = a % 3329 := by
-        rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
-      have h3' : ((b * 65536) * 169) % 3329 = b % 3329 := by
-        rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
-      omega
-    apply hcancel
-    rw [h1, h3]
-    apply hcancel
-    calc ((F_INVNTT_Z1 * x) * 65536) % Q
-        = ((F_INVNTT_Z1 * 65536) * x) % Q := by
-            congr 1; rw [Int.mul_right_comm]
-      _ = ((F_INVNTT * zetaAt 1) * x) % Q := by
-            rw [Int.mul_emod, h2, ← Int.mul_emod]
-      _ = (F_INVNTT * (zetaAt 1 * x)) % Q := by
-            rw [Int.mul_assoc]
-      _ = (F_INVNTT * (montRed (zetaAt 1 * x) * 65536)) % Q := by
-            rw [Int.mul_emod, ← h4, ← Int.mul_emod]
-      _ = ((F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q := by
-            rw [Int.mul_assoc]
-  exact ⟨hconst, hfx, hcong, hbnd.1, hbnd.2⟩
+  refine And.intro (by decide) (And.intro ?_ (And.intro (montRed_fused_z1_cong x) (montRed_bounds _ hprod.1 hprod.2)))
+  rw [fxMul_eq F_INVNTT_Z1 x (by unfold F_INVNTT_Z1 Q at *; omega) (by unfold F_INVNTT_Z1 Q at *; omega)]
+  exact fxMontRed_eq (F_INVNTT_Z1 * x) hprod.1 hprod.2
 
 theorem tomont_factor_spec : R2_MOD_Q = (65536 * 65536) % Q := by decide
 
@@ -686,18 +598,6 @@ def ctButterfly (a b z : Int) : Int × Int :=
 /-- Gentleman-Sande inverse butterfly `(u, v) -> (barrettRed(u + v), montRed(z * (v - u)))`. -/
 def gsButterfly (u v z : Int) : Int × Int :=
   (barrettRed (u + v), montRed (z * (v - u)))
-
-private theorem emod_mul_cancel_65536 (x y : Int) (h : (x * 65536) % Q = (y * 65536) % Q) :
-    x % Q = y % Q := by
-  have hinv : (65536 * 169 : Int) % 3329 = 1 := by decide
-  unfold Q at *
-  have h1 : ((x * 65536) * 169) % 3329 = ((y * 65536) * 169) % 3329 := by
-    rw [Int.mul_emod, h, ← Int.mul_emod]
-  have hx : ((x * 65536) * 169) % 3329 = x % 3329 := by
-    rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
-  have hy : ((y * 65536) * 169) % 3329 = y % 3329 := by
-    rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
-  rw [← hx, ← hy, h1]
 
 /-- Exact butterfly cancellation: `gsButterfly (ctButterfly a b z_fwd) z_inv = (2a, 2b) mod q`
     whenever `z_fwd * z_inv = -2^32 (mod q)`. -/
@@ -858,6 +758,20 @@ private theorem block_end_le_256 (len i : Nat) (hlen : 0 < len) (hi : i < 256)
   rw [Nat.mul_comm c (2 * len)] at hle
   omega
 
+private theorem len_props (s : Nat) (hs : s < 7) :
+    0 < 2 ^ (s + 1) /\ 256 % (2 * 2 ^ (s + 1)) = 0 /\ 128 / 2 ^ (s + 1) * (2 * 2 ^ (s + 1)) = 256 /\
+      1 <= 256 / 2 ^ (s + 1) /\ 256 / 2 ^ (s + 1) <= 128 /\ 256 / 2 ^ (s + 1) = 2 * (128 / 2 ^ (s + 1)) := by
+  have : s = 0 \/ s = 1 \/ s = 2 \/ s = 3 \/ s = 4 \/ s = 5 \/ s = 6 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+private theorem butterfly_idx (s i : Nat) (hs : s < 7) (hi : i < 256)
+    (hoff : i % (2 * 2 ^ (s + 1)) < 2 ^ (s + 1)) : i + 2 ^ (s + 1) < 256 := by
+  have hp := len_props s hs
+  have hbound := block_end_le_256 _ i hp.1 hi (Nat.dvd_of_mod_eq_zero hp.2.1)
+  have hdm : i = i / (2 * 2 ^ (s + 1)) * (2 * 2 ^ (s + 1)) + i % (2 * 2 ^ (s + 1)) := by
+    rw [Nat.mul_comm]; exact (Nat.div_add_mod i _).symm
+  omega
+
 /-- Congruence preservation of `invnttLayer` under pointwise `mod Q` equivalence. -/
 theorem invnttLayer_congr (len : Nat) (f g : Nat → Int) (hlen : 0 < len)
     (hfg : ∀ j < 256, f j % Q = g j % Q) (i : Nat) (hi : i < 256)
@@ -878,23 +792,20 @@ theorem invnttLayer_congr (len : Nat) (f g : Nat → Int) (hlen : 0 < len)
     rw [montRed_cong, montRed_cong, Int.mul_emod, Int.sub_emod, hfg i hi, hfg (i - len) hi2,
         ← Int.sub_emod, ← Int.mul_emod]
 
+private theorem congr_all (len : Nat) (hl : 0 < len /\ 256 % (2 * len) = 0) {f g : Nat -> Int}
+    (hfg : forall j, j < 256 -> f j % Q = g j % Q) :
+    forall j, j < 256 -> invnttLayer len f j % Q = invnttLayer len g j % Q :=
+  fun j hj => invnttLayer_congr len f g hl.1 hfg j hj (Nat.dvd_of_mod_eq_zero hl.2)
+
 /-- Single-layer inversion: `invnttLayer len (nttLayer len f) i = 2 * f i (mod q)` for each of the 7 layers. -/
 theorem invnttLayer_nttLayer_cancel (s : Nat) (hs : s < 7) (f : Nat → Int) (i : Nat) (hi : i < 256) :
     let len := 2 ^ (s + 1)
     invnttLayer len (nttLayer len f) i % Q = (2 * f i) % Q := by
   intro len
-  have hprops : 0 < len ∧ (128 / len) * (2 * len) = 256 ∧ 256 / len = 2 * (128 / len) := by
-    have hcheck : checkTree (fun s' =>
-        if s' < 7 then
-          let l := 2 ^ (s' + 1)
-          decide (0 < l ∧ (128 / l) * (2 * l) = 256 ∧ 256 / l = 2 * (128 / l))
-        else true) 0 3 = true := by decide
-    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
-    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
-    exact h
-  have hlen_pos := hprops.1
-  have hmul256 := hprops.2.1
-  have hnum2 := hprops.2.2
+  have hp := len_props s hs
+  have hlen_pos : 0 < len := hp.1
+  have hmul256 : (128 / len) * (2 * len) = 256 := hp.2.2.1
+  have hnum2 : 256 / len = 2 * (128 / len) := hp.2.2.2.2.2
   have hblock_lt : i / (2 * len) < 128 / len := by
     have hlt : i < (2 * len) * (128 / len) := by rw [Nat.mul_comm]; omega
     exact Nat.div_lt_of_lt_mul hlt
@@ -960,62 +871,27 @@ theorem invnttLayer_scale (len : Nat) (c : Int) (f : Nat → Int) (i : Nat) :
     rw [hR]
     rw [← Int.mul_sub, ← Int.mul_assoc, Int.mul_comm (zetaAt _) c, Int.mul_assoc]
 
+private theorem cancel_step (len s : Nat) (hl : len = 2 ^ (s + 1)) (hs : s < 7) {c : Int} {F G : Nat -> Int}
+    (h : forall j, j < 256 -> F j % Q = (c * nttLayer len G j) % Q) :
+    forall j, j < 256 -> invnttLayer len F j % Q = (2 * c * G j) % Q := by
+  intro j hj
+  subst hl
+  have hp := len_props s hs
+  have hc : invnttLayer (2 ^ (s + 1)) (nttLayer (2 ^ (s + 1)) G) j % Q = (2 * G j) % Q :=
+    invnttLayer_nttLayer_cancel s hs G j hj
+  rw [invnttLayer_congr _ F _ hp.1 h j hj (Nat.dvd_of_mod_eq_zero hp.2.1), invnttLayer_scale, Int.mul_emod, hc,
+    <- Int.mul_emod, <- Int.mul_assoc, Int.mul_comm c 2]
+
+private theorem cancel_first {G : Nat -> Int} :
+    forall j, j < 256 -> invnttLayer 2 (nttLayer 2 G) j % Q = (2 * G j) % Q :=
+  fun j hj => invnttLayer_nttLayer_cancel 0 (by decide) G j hj
+
 /-- Full 7-layer inversion: `invnttLayers (nttLayers f) i = 128 * f i (mod 3329)`. -/
 theorem invnttLayers_nttLayers_cancel (f : Nat → Int) (i : Nat) (hi : i < 256) :
     invnttLayers (nttLayers f) i % Q = (128 * f i) % Q := by
-  unfold invnttLayers nttLayers
-  have h0 : ∀ j < 256,
-      invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))))) j % Q =
-      (2 * nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j) % Q :=
-    fun j hj => invnttLayer_nttLayer_cancel 0 (by decide) _ j hj
-  have h1 : ∀ j < 256,
-      invnttLayer 4 (invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))))))) j % Q =
-      (4 * nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j) % Q := by
-    intro j hj
-    rw [invnttLayer_congr 4 _ _ (by decide) h0 j hj (by decide), invnttLayer_scale]
-    have hc : invnttLayer 4 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))))) j % Q =
-        (2 * nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j) % Q :=
-      invnttLayer_nttLayer_cancel 1 (by decide) _ j hj
-    rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
-  have h2 : ∀ j < 256,
-      invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))))))) j % Q =
-      (8 * nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j) % Q := by
-    intro j hj
-    rw [invnttLayer_congr 8 _ _ (by decide) h1 j hj (by decide), invnttLayer_scale]
-    have hc : invnttLayer 8 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j % Q =
-        (2 * nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j) % Q :=
-      invnttLayer_nttLayer_cancel 2 (by decide) _ j hj
-    rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
-  have h3 : ∀ j < 256,
-      invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))))))))) j % Q =
-      (16 * nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j) % Q := by
-    intro j hj
-    rw [invnttLayer_congr 16 _ _ (by decide) h2 j hj (by decide), invnttLayer_scale]
-    have hc : invnttLayer 16 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j % Q =
-        (2 * nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j) % Q :=
-      invnttLayer_nttLayer_cancel 3 (by decide) _ j hj
-    rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
-  have h4 : ∀ j < 256,
-      invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))))))))) j % Q =
-      (32 * nttLayer 64 (nttLayer 128 f) j) % Q := by
-    intro j hj
-    rw [invnttLayer_congr 32 _ _ (by decide) h3 j hj (by decide), invnttLayer_scale]
-    have hc : invnttLayer 32 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j % Q =
-        (2 * nttLayer 64 (nttLayer 128 f) j) % Q :=
-      invnttLayer_nttLayer_cancel 4 (by decide) _ j hj
-    rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
-  have h5 : ∀ j < 256,
-      invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))))))))))) j % Q =
-      (64 * nttLayer 128 f j) % Q := by
-    intro j hj
-    rw [invnttLayer_congr 64 _ _ (by decide) h4 j hj (by decide), invnttLayer_scale]
-    have hc : invnttLayer 64 (nttLayer 64 (nttLayer 128 f)) j % Q = (2 * nttLayer 128 f j) % Q :=
-      invnttLayer_nttLayer_cancel 5 (by decide) _ j hj
-    rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
-  rw [invnttLayer_congr 128 _ _ (by decide) h5 i hi (by decide), invnttLayer_scale]
-  have hc : invnttLayer 128 (nttLayer 128 f) i % Q = (2 * f i) % Q :=
-    invnttLayer_nttLayer_cancel 6 (by decide) _ i hi
-  rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
+  exact cancel_step 128 6 rfl (by decide) (cancel_step 64 5 rfl (by decide) (cancel_step 32 4 rfl (by decide)
+    (cancel_step 16 3 rfl (by decide) (cancel_step 8 2 rfl (by decide) (cancel_step 4 1 rfl (by decide)
+    cancel_first))))) i hi
 
 /-- Per-layer reference `invntt(ntt(f))` theorem: `invnttPoly (nttPoly f)` computes `2^16 * f (mod 3329)`,
     so `montRed (invnttPoly (nttPoly f) i) = f i (mod 3329)`. See `invnttFused_ntt_invertible` below for
@@ -1025,21 +901,9 @@ theorem invntt_ntt_invertible (f : Nat → Int) (i : Nat) (hi : i < 256) :
     montRed (invnttPoly (nttPoly f) i) % Q = f i % Q := by
   have hbar : ∀ j < 256, nttPoly f j % Q = nttLayers f j % Q :=
     fun j _ => barrettRed_cong (nttLayers f j)
-  have hinv_congr : invnttLayers (nttPoly f) i % Q = invnttLayers (nttLayers f) i % Q := by
-    unfold invnttLayers
-    have c1 : ∀ j < 256, invnttLayer 2 (nttPoly f) j % Q = invnttLayer 2 (nttLayers f) j % Q :=
-      fun j hj => invnttLayer_congr 2 _ _ (by decide) hbar j hj (by decide)
-    have c2 : ∀ j < 256, invnttLayer 4 (invnttLayer 2 (nttPoly f)) j % Q = invnttLayer 4 (invnttLayer 2 (nttLayers f)) j % Q :=
-      fun j hj => invnttLayer_congr 4 _ _ (by decide) c1 j hj (by decide)
-    have c3 : ∀ j < 256, invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttPoly f))) j % Q = invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayers f))) j % Q :=
-      fun j hj => invnttLayer_congr 8 _ _ (by decide) c2 j hj (by decide)
-    have c4 : ∀ j < 256, invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttPoly f)))) j % Q = invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayers f)))) j % Q :=
-      fun j hj => invnttLayer_congr 16 _ _ (by decide) c3 j hj (by decide)
-    have c5 : ∀ j < 256, invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttPoly f))))) j % Q = invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayers f))))) j % Q :=
-      fun j hj => invnttLayer_congr 32 _ _ (by decide) c4 j hj (by decide)
-    have c6 : ∀ j < 256, invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttPoly f)))))) j % Q = invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 (nttLayers f)))))) j % Q :=
-      fun j hj => invnttLayer_congr 64 _ _ (by decide) c5 j hj (by decide)
-    exact invnttLayer_congr 128 _ _ (by decide) c6 i hi (by decide)
+  have hinv_congr : invnttLayers (nttPoly f) i % Q = invnttLayers (nttLayers f) i % Q :=
+    congr_all 128 (by decide) (congr_all 64 (by decide) (congr_all 32 (by decide) (congr_all 16 (by decide)
+      (congr_all 8 (by decide) (congr_all 4 (by decide) (congr_all 2 (by decide) hbar)))))) i hi
   have h1 : invnttPoly (nttPoly f) i % Q = (65536 * f i) % Q := by
     unfold invnttPoly
     apply emod_mul_cancel_65536
@@ -1061,29 +925,6 @@ theorem invnttLayerUnred_congr_invnttLayer (len : Nat) (f : Nat → Int) (i : Na
     exact (barrettRed_cong _).symm
   · simp only [hoff, ↓reduceIte]
 
-private theorem montRed_fused_z1_cong (x : Int) :
-    montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q := by
-  have hm1 : montRed (F_INVNTT * zetaAt 1) = F_INVNTT_Z1 := by decide
-  have h1 : (montRed (F_INVNTT_Z1 * x) * 65536) % Q = (F_INVNTT_Z1 * x) % Q :=
-    montRed_cong (F_INVNTT_Z1 * x)
-  have h2 : (F_INVNTT_Z1 * 65536) % Q = (F_INVNTT * zetaAt 1) % Q := by
-    rw [← hm1]; exact montRed_cong (F_INVNTT * zetaAt 1)
-  have h3 : (montRed (F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q =
-      (F_INVNTT * montRed (zetaAt 1 * x)) % Q :=
-    montRed_cong (F_INVNTT * montRed (zetaAt 1 * x))
-  have h4 : (montRed (zetaAt 1 * x) * 65536) % Q = (zetaAt 1 * x) % Q :=
-    montRed_cong (zetaAt 1 * x)
-  apply emod_mul_cancel_65536
-  rw [h1, h3]
-  apply emod_mul_cancel_65536
-  calc ((F_INVNTT_Z1 * x) * 65536) % Q
-      = ((F_INVNTT_Z1 * 65536) * x) % Q := by congr 1; rw [Int.mul_right_comm]
-    _ = ((F_INVNTT * zetaAt 1) * x) % Q := by rw [Int.mul_emod, h2, ← Int.mul_emod]
-    _ = (F_INVNTT * (zetaAt 1 * x)) % Q := by rw [Int.mul_assoc]
-    _ = (F_INVNTT * (montRed (zetaAt 1 * x) * 65536)) % Q := by
-          rw [Int.mul_emod, ← h4, ← Int.mul_emod]
-    _ = ((F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q := by rw [Int.mul_assoc]
-
 /-- Fused layer 128 + Montgomery scale in `invntt-pass3` is congruent mod `q` to
     `montRed (1441 * invnttLayer 128 f i)` for all `i < 256` (also verifying `invntt-pass3`'s
     literal twiddles `zetaAt 3 = -1517`, `zetaAt 2 = -359`, `zetaAt 1 = -758`). -/
@@ -1102,36 +943,18 @@ theorem invnttLayer128Fused_congr (f : Nat → Int) (i : Nat) (hi : i < 256) :
   · simp only [hlt, ↓reduceIte]
     exact montRed_fused_z1_cong (f i - f (i - 128))
 
+private theorem congr_unred (len : Nat) (hl : 0 < len /\ 256 % (2 * len) = 0) {f g : Nat -> Int}
+    (hfg : forall j, j < 256 -> f j % Q = g j % Q) :
+    forall j, j < 256 -> invnttLayerUnred len f j % Q = invnttLayer len g j % Q := fun j hj => by
+  rw [invnttLayerUnred_congr_invnttLayer]; exact congr_all len hl hfg j hj
+
 /-- Alien's shipped 3-pass fused `invntt-at` (`invntt-pass1`, `invntt-pass2`, `invntt-pass3`) is
     congruent mod `3329` to the per-layer reference `invnttPoly` for every input polynomial `f`. -/
 theorem invnttFused_congr_invnttPoly (f : Nat → Int) (i : Nat) (hi : i < 256) :
     invnttFused f i % Q = invnttPoly f i % Q := by
   unfold invnttFused invnttPass3 invnttPass2 invnttPass1 invnttPoly invnttLayers
-  have c2 : ∀ j < 256, invnttLayerUnred 2 f j % Q = invnttLayer 2 f j % Q :=
-    fun j _ => invnttLayerUnred_congr_invnttLayer 2 f j
-  have c4 : ∀ j < 256,
-      invnttLayerUnred 4 (invnttLayerUnred 2 f) j % Q =
-      invnttLayer 4 (invnttLayer 2 f) j % Q := fun j hj => by
-    rw [invnttLayerUnred_congr_invnttLayer]
-    exact invnttLayer_congr 4 _ _ (by decide) c2 j hj (by decide)
-  have c8 : ∀ j < 256,
-      invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f)) j % Q =
-      invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)) j % Q :=
-    fun j hj => invnttLayer_congr 8 _ _ (by decide) c4 j hj (by decide)
-  have c16 : ∀ j < 256,
-      invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f))) j % Q =
-      invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))) j % Q := fun j hj => by
-    rw [invnttLayerUnred_congr_invnttLayer]
-    exact invnttLayer_congr 16 _ _ (by decide) c8 j hj (by decide)
-  have c32 : ∀ j < 256,
-      invnttLayer 32 (invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f)))) j % Q =
-      invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)))) j % Q :=
-    fun j hj => invnttLayer_congr 32 _ _ (by decide) c16 j hj (by decide)
-  have c64 : ∀ j < 256,
-      invnttLayerUnred 64 (invnttLayer 32 (invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f))))) j % Q =
-      invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))))) j % Q := fun j hj => by
-    rw [invnttLayerUnred_congr_invnttLayer]
-    exact invnttLayer_congr 64 _ _ (by decide) c32 j hj (by decide)
+  have c64 := congr_unred 64 (by decide) (congr_all 32 (by decide) (congr_unred 16 (by decide)
+    (congr_all 8 (by decide) (congr_unred 4 (by decide) (fun j _ => invnttLayerUnred_congr_invnttLayer 2 f j)))))
   rw [invnttLayer128Fused_congr _ i hi]
   apply emod_mul_cancel_65536
   rw [montRed_cong, montRed_cong, Int.mul_emod,
@@ -1224,94 +1047,75 @@ private theorem int_mul_bound (a b A B : Int) (hA : 0 ≤ A)
 theorem nttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
     (hB : B ≤ 7 * Q) (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
     -(B + 2300) < nttLayer (2 ^ (s + 1)) f i ∧ nttLayer (2 ^ (s + 1)) f i < B + 2300 := by
-  let len := 2 ^ (s + 1)
-  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ (128 / len) * (2 * len) = 256 ∧ 128 / len + 128 / len ≤ 128 := by
-    have hcheck : checkTree (fun s' =>
-        if s' < 7 then
-          let l := 2 ^ (s' + 1)
-          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ (128 / l) * (2 * l) = 256 ∧ 128 / l + 128 / l ≤ 128)
-        else true) 0 3 = true := by decide
-    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
-    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
-    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
-  have hblock_lt : i / (2 * len) < 128 / len := by
-    have hlt : i < (2 * len) * (128 / len) := by rw [Nat.mul_comm]; omega
-    exact Nat.div_lt_of_lt_mul hlt
-  have hk_lt : 128 / len + i / (2 * len) < 128 := by omega
-  have hz := alienZetas_bounds_all (128 / len + i / (2 * len)) hk_lt
-  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
-  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
-    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
-  change -(B + 2300) < nttLayer len f i ∧ nttLayer len f i < B + 2300
+  have hp := len_props s hs
+  have hk_lt : 128 / 2 ^ (s + 1) + i / (2 * 2 ^ (s + 1)) < 128 := by
+    have := Nat.div_lt_of_lt_mul (show i < 2 * 2 ^ (s + 1) * (128 / 2 ^ (s + 1)) by rw [Nat.mul_comm]; omega)
+    omega
+  have hz := alienZetas_bounds_all _ hk_lt
+  have hfi := hf i hi
   unfold nttLayer
   dsimp only
-  by_cases hoff : i % (2 * len) < len
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i + len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i + len) hi2
-    have hprod := int_mul_bound (zetaAt (128 / len + i / (2 * len))) (f (i + len)) 1664 (7 * Q)
-      (by decide) hz.1 hz.2 (by omega) (by omega)
-    have hm := montRed_small (zetaAt (128 / len + i / (2 * len)) * f (i + len)) hprod.1 hprod.2
+  by_cases hoff : i % (2 * 2 ^ (s + 1)) < 2 ^ (s + 1)
+  . simp only [hoff, reduceIte]
+    have hfi2 := hf _ (butterfly_idx s i hs hi hoff)
+    have hprod := int_mul_bound _ (f (i + 2 ^ (s + 1))) 1664 (7 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
+    have hm := montRed_small _ hprod.1 hprod.2
     omega
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i - len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i - len) hi2
-    have hprod := int_mul_bound (zetaAt (128 / len + i / (2 * len))) (f i) 1664 (7 * Q)
-      (by decide) hz.1 hz.2 (by omega) (by omega)
-    have hm := montRed_small (zetaAt (128 / len + i / (2 * len)) * f i) hprod.1 hprod.2
+  . simp only [hoff, reduceIte]
+    have hfi2 := hf (i - 2 ^ (s + 1)) (by omega)
+    have hprod := int_mul_bound _ (f i) 1664 (7 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
+    have hm := montRed_small _ hprod.1 hprod.2
     omega
+
+private theorem nttLayer_bound' (len s : Nat) (hl : len = 2 ^ (s + 1)) (hs : s < 7) {f : Nat -> Int} {B : Int}
+    (hB : B <= 7 * Q) (hf : forall j, j < 256 -> -B < f j /\ f j < B) :
+    forall j, j < 256 -> -(B + 2300) < nttLayer len f j /\ nttLayer len f j < B + 2300 := by
+  subst hl; exact nttLayer_bound s hs f B hB hf
 
 /-- Inputs in `(-q, q)` grow by at most 2300 per layer, staying below `7q` in magnitude
     through all seven layers. `nttPoly` then reduces to `[-1664, 1664]`. -/
 theorem nttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
     -(7 * Q) < nttLayers f i ∧ nttLayers f i < 7 * Q ∧
     -1664 ≤ nttPoly f i ∧ nttPoly f i ≤ 1664 := by
-  have b6 : ∀ j < 256, -(Q + 2300) < nttLayer 128 f j ∧ nttLayer 128 f j < Q + 2300 := by
-    intro j hj
-    have h := nttLayer_bound 6 (by decide) f Q (by unfold Q; omega) hf j hj
-    have heq : 2 ^ (6 + 1) = 128 := by decide
-    rw [heq] at h; omega
-  have b5 : ∀ j < 256, -(Q + 4600) < nttLayer 64 (nttLayer 128 f) j ∧
-      nttLayer 64 (nttLayer 128 f) j < Q + 4600 := by
-    intro j hj
-    have h := nttLayer_bound 5 (by decide) _ (Q + 2300) (by decide) b6 j hj
-    have heq : 2 ^ (5 + 1) = 64 := by decide
-    rw [heq] at h; omega
-  have b4 : ∀ j < 256, -(Q + 6900) < nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j ∧
-      nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j < Q + 6900 := by
-    intro j hj
-    have h := nttLayer_bound 4 (by decide) _ (Q + 4600) (by decide) b5 j hj
-    have heq : 2 ^ (4 + 1) = 32 := by decide
-    rw [heq] at h; omega
-  have b3 : ∀ j < 256, -(Q + 9200) < nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j ∧
-      nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j < Q + 9200 := by
-    intro j hj
-    have h := nttLayer_bound 3 (by decide) _ (Q + 6900) (by decide) b4 j hj
-    have heq : 2 ^ (3 + 1) = 16 := by decide
-    rw [heq] at h; omega
-  have b2 : ∀ j < 256, -(Q + 11500) < nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j ∧
-      nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j < Q + 11500 := by
-    intro j hj
-    have h := nttLayer_bound 2 (by decide) _ (Q + 9200) (by decide) b3 j hj
-    have heq : 2 ^ (2 + 1) = 8 := by decide
-    rw [heq] at h; omega
-  have b1 : ∀ j < 256, -(Q + 13800) < nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j ∧
-      nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j < Q + 13800 := by
-    intro j hj
-    have h := nttLayer_bound 1 (by decide) _ (Q + 11500) (by decide) b2 j hj
-    have heq : 2 ^ (1 + 1) = 4 := by decide
-    rw [heq] at h; omega
-  have b0 : -(7 * Q) < nttLayers f i ∧ nttLayers f i < 7 * Q := by
-    unfold nttLayers
-    have h := nttLayer_bound 0 (by decide) _ (Q + 13800) (by decide) b1 i hi
-    have heq : 2 ^ (0 + 1) = 2 := by decide
-    rw [heq] at h
-    unfold Q at h ⊢
-    omega
-  have hbar := barrettRed_bounds (nttLayers f i) (by unfold Q at b0; omega) (by unfold Q at b0; omega)
-  exact ⟨b0.1, b0.2, hbar.1, hbar.2⟩
+  have b0 := nttLayer_bound' 2 0 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 4 1 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 8 2 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 16 3 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 32 4 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 64 5 rfl (by decide) (by unfold Q; omega) <|
+    nttLayer_bound' 128 6 rfl (by decide) (by unfold Q; omega) hf
+  have hb0 : -(7 * Q) < nttLayers f i /\ nttLayers f i < 7 * Q := by
+    have := b0 i hi
+    unfold nttLayers Q at *; omega
+  have hbar := barrettRed_bounds (nttLayers f i) (by unfold Q at hb0; omega) (by unfold Q at hb0; omega)
+  exact And.intro hb0.1 (And.intro hb0.2 hbar)
+
+private theorem invntt_mont_bound (s : Nat) (hs : s < 7) (f : Nat -> Int) (B : Int) (hB : 2 * B <= 8 * Q)
+    (hf : forall j, j < 256 -> -B < f j /\ f j < B) (i : Nat) (hi : i < 256) :
+    -Q < montRed (zetaAt (256 / 2 ^ (s + 1) - 1 - i / (2 * 2 ^ (s + 1))) * (f i - f (i - 2 ^ (s + 1)))) /\
+      montRed (zetaAt (256 / 2 ^ (s + 1) - 1 - i / (2 * 2 ^ (s + 1))) * (f i - f (i - 2 ^ (s + 1)))) < Q := by
+  have hp := len_props s hs
+  have hfi := hf i hi
+  have hfi2 := hf (i - 2 ^ (s + 1)) (by omega)
+  have hz := alienZetas_bounds_all (256 / 2 ^ (s + 1) - 1 - i / (2 * 2 ^ (s + 1)))
+    (Nat.lt_of_le_of_lt (Nat.sub_le _ _) (by omega))
+  have hprod := int_mul_bound _ (f i - f (i - 2 ^ (s + 1))) 1664 (8 * Q) (by decide) hz.1 hz.2 (by omega)
+    (by omega)
+  exact montRed_bounds _ (by unfold Q at hprod |-; omega) (by unfold Q at hprod |-; omega)
+
+private theorem invnttLayer_bound_aux (s : Nat) (hs : s < 7) (f : Nat -> Int) (B : Int) (hB : 2 * B <= 8 * Q)
+    (hf : forall j, j < 256 -> -B < f j /\ f j < B) (i : Nat) (hi : i < 256) :
+    -Q < invnttLayer (2 ^ (s + 1)) f i /\ invnttLayer (2 ^ (s + 1)) f i < Q := by
+  unfold invnttLayer
+  dsimp only
+  by_cases hoff : i % (2 * 2 ^ (s + 1)) < 2 ^ (s + 1)
+  . simp only [hoff, reduceIte]
+    have hfi := hf i hi
+    have hfi2 := hf _ (butterfly_idx s i hs hi hoff)
+    have hb := barrettRed_bounds (f i + f (i + 2 ^ (s + 1))) (by unfold Q at *; omega) (by unfold Q at *; omega)
+    unfold Q; omega
+  . simp only [hoff, reduceIte]
+    exact invntt_mont_bound s hs f B hB hf i hi
 
 /-- Per-layer Barrett-reduced reference inverse NTT layer preserves strict `(-q, q)` bounds.
     See `invnttFused_bounds` below for the real intermediate bounds (`2q`, `4q`, `8q`) of Alien's
@@ -1319,65 +1123,15 @@ theorem nttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q
 theorem invnttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int)
     (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
     -Q < invnttLayer (2 ^ (s + 1)) f i ∧ invnttLayer (2 ^ (s + 1)) f i < Q := by
-  let len := 2 ^ (s + 1)
-  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ 1 ≤ 256 / len ∧ 256 / len ≤ 128 := by
-    have hcheck : checkTree (fun s' =>
-        if s' < 7 then
-          let l := 2 ^ (s' + 1)
-          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ 1 ≤ 256 / l ∧ 256 / l ≤ 128)
-        else true) 0 3 = true := by decide
-    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
-    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
-    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
-  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
-  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
-    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
-  change -Q < invnttLayer len f i ∧ invnttLayer len f i < Q
-  unfold invnttLayer
-  dsimp only
-  by_cases hoff : i % (2 * len) < len
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i + len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i + len) hi2
-    have hb := barrettRed_bounds (f i + f (i + len)) (by unfold Q at *; omega) (by unfold Q at *; omega)
-    unfold Q; omega
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i - len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i - len) hi2
-    have hk_lt : 256 / len - 1 - i / (2 * len) < 128 := by
-      have h1 := hprops.2.2.1
-      have h2 := hprops.2.2.2
-      have h3 : 256 / len - 1 < 128 := by omega
-      exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) h3
-    have hz := alienZetas_bounds_all (256 / len - 1 - i / (2 * len)) hk_lt
-    have hprod := int_mul_bound (zetaAt (256 / len - 1 - i / (2 * len))) (f i - f (i - len))
-      1664 (2 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
-    exact montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
-      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+  exact invnttLayer_bound_aux s hs f Q (by unfold Q; omega) hf i hi
 
 /-- Per-layer reference inverse NTT output lies strictly in `(-q, q)`. -/
 theorem invnttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
     -Q < invnttPoly f i ∧ invnttPoly f i < Q := by
-  have c0 : ∀ j < 256, -Q < invnttLayer 2 f j ∧ invnttLayer 2 f j < Q :=
-    fun j hj => invnttLayer_bound 0 (by decide) f hf j hj
-  have c1 : ∀ j < 256, -Q < invnttLayer 4 (invnttLayer 2 f) j ∧ invnttLayer 4 (invnttLayer 2 f) j < Q :=
-    fun j hj => invnttLayer_bound 1 (by decide) _ c0 j hj
-  have c2 : ∀ j < 256, -Q < invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)) j ∧
-      invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)) j < Q :=
-    fun j hj => invnttLayer_bound 2 (by decide) _ c1 j hj
-  have c3 : ∀ j < 256, -Q < invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))) j ∧
-      invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))) j < Q :=
-    fun j hj => invnttLayer_bound 3 (by decide) _ c2 j hj
-  have c4 : ∀ j < 256, -Q < invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)))) j ∧
-      invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)))) j < Q :=
-    fun j hj => invnttLayer_bound 4 (by decide) _ c3 j hj
-  have c5 : ∀ j < 256, -Q < invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))))) j ∧
-      invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))))) j < Q :=
-    fun j hj => invnttLayer_bound 5 (by decide) _ c4 j hj
-  have c6 : -Q < invnttLayers f i ∧ invnttLayers f i < Q :=
-    invnttLayer_bound 6 (by decide) _ c5 i hi
+  have c6 : -Q < invnttLayers f i /\ invnttLayers f i < Q :=
+    invnttLayer_bound 6 (by decide) _ (invnttLayer_bound 5 (by decide) _ (invnttLayer_bound 4 (by decide) _
+      (invnttLayer_bound 3 (by decide) _ (invnttLayer_bound 2 (by decide) _ (invnttLayer_bound 1 (by decide) _
+      (invnttLayer_bound 0 (by decide) f hf)))))) i hi
   unfold invnttPoly
   have hprod := int_mul_bound F_INVNTT (invnttLayers f i) 1441 Q
     (by decide) (by unfold F_INVNTT; omega) (by unfold F_INVNTT; omega) (by omega) (by omega)
@@ -1390,42 +1144,15 @@ theorem invnttLayerUnred_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int
     (hBQ : Q ≤ B) (hB : 2 * B ≤ 8 * Q)
     (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
     -(2 * B) < invnttLayerUnred (2 ^ (s + 1)) f i ∧ invnttLayerUnred (2 ^ (s + 1)) f i < 2 * B := by
-  let len := 2 ^ (s + 1)
-  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ 1 ≤ 256 / len ∧ 256 / len ≤ 128 := by
-    have hcheck : checkTree (fun s' =>
-        if s' < 7 then
-          let l := 2 ^ (s' + 1)
-          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ 1 ≤ 256 / l ∧ 256 / l ≤ 128)
-        else true) 0 3 = true := by decide
-    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
-    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
-    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
-  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
-  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
-    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
-  change -(2 * B) < invnttLayerUnred len f i ∧ invnttLayerUnred len f i < 2 * B
   unfold invnttLayerUnred
   dsimp only
-  by_cases hoff : i % (2 * len) < len
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i + len < 256 := by omega
+  by_cases hoff : i % (2 * 2 ^ (s + 1)) < 2 ^ (s + 1)
+  . simp only [hoff, reduceIte]
     have hfi := hf i hi
-    have hfi2 := hf (i + len) hi2
+    have hfi2 := hf _ (butterfly_idx s i hs hi hoff)
     omega
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i - len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i - len) hi2
-    have hk_lt : 256 / len - 1 - i / (2 * len) < 128 := by
-      have h1 := hprops.2.2.1
-      have h2 := hprops.2.2.2
-      have h3 : 256 / len - 1 < 128 := by omega
-      exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) h3
-    have hz := alienZetas_bounds_all (256 / len - 1 - i / (2 * len)) hk_lt
-    have hprod := int_mul_bound (zetaAt (256 / len - 1 - i / (2 * len))) (f i - f (i - len))
-      1664 (8 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
-    have hm := montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
-      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+  . simp only [hoff, reduceIte]
+    have hm := invntt_mont_bound s hs f B hB hf i hi
     omega
 
 /-- Generalized Barrett-reduced inverse NTT layer bound for unreduced inputs `|f j| < B` with `2*B <= 8*Q`:
@@ -1435,43 +1162,17 @@ theorem invnttLayer_bound_gen (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
     (hB : 2 * B ≤ 8 * Q)
     (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
     -Q < invnttLayer (2 ^ (s + 1)) f i ∧ invnttLayer (2 ^ (s + 1)) f i < Q := by
-  let len := 2 ^ (s + 1)
-  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ 1 ≤ 256 / len ∧ 256 / len ≤ 128 := by
-    have hcheck : checkTree (fun s' =>
-        if s' < 7 then
-          let l := 2 ^ (s' + 1)
-          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ 1 ≤ 256 / l ∧ 256 / l ≤ 128)
-        else true) 0 3 = true := by decide
-    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
-    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
-    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
-  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
-  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
-    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
-  change -Q < invnttLayer len f i ∧ invnttLayer len f i < Q
-  unfold invnttLayer
-  dsimp only
-  by_cases hoff : i % (2 * len) < len
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i + len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i + len) hi2
-    have hb := barrettRed_bounds (f i + f (i + len)) (by unfold Q at *; omega) (by unfold Q at *; omega)
-    unfold Q; omega
-  · simp only [hoff, ↓reduceIte]
-    have hi2 : i - len < 256 := by omega
-    have hfi := hf i hi
-    have hfi2 := hf (i - len) hi2
-    have hk_lt : 256 / len - 1 - i / (2 * len) < 128 := by
-      have h1 := hprops.2.2.1
-      have h2 := hprops.2.2.2
-      have h3 : 256 / len - 1 < 128 := by omega
-      exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) h3
-    have hz := alienZetas_bounds_all (256 / len - 1 - i / (2 * len)) hk_lt
-    have hprod := int_mul_bound (zetaAt (256 / len - 1 - i / (2 * len))) (f i - f (i - len))
-      1664 (8 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
-    exact montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
-      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+  exact invnttLayer_bound_aux s hs f B hB hf i hi
+
+private theorem unred_bound' (len s : Nat) (hl : len = 2 ^ (s + 1)) (hs : s < 7) {f : Nat -> Int} (B : Int)
+    (hBQ : Q <= B) (hB : 2 * B <= 8 * Q) (hf : forall j, j < 256 -> -B < f j /\ f j < B) :
+    forall j, j < 256 -> -(2 * B) < invnttLayerUnred len f j /\ invnttLayerUnred len f j < 2 * B := by
+  subst hl; exact invnttLayerUnred_bound s hs f B hBQ hB hf
+
+private theorem gen_bound' (len s : Nat) (hl : len = 2 ^ (s + 1)) (hs : s < 7) {f : Nat -> Int} (B : Int)
+    (hB : 2 * B <= 8 * Q) (hf : forall j, j < 256 -> -B < f j /\ f j < B) :
+    forall j, j < 256 -> -Q < invnttLayer len f j /\ invnttLayer len f j < Q := by
+  subst hl; exact invnttLayer_bound_gen s hs f B hB hf
 
 /-- Complete intermediate and output bounds for Alien's shipped 3-pass fused `invntt-at`
     (`invntt-pass1`/`invntt-r8-body`, `invntt-pass2`/`invntt-r4`, `invntt-pass3`):
@@ -1488,36 +1189,17 @@ theorem invnttFused_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j
     -(2 * Q) < invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i ∧
       invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i < 2 * Q ∧
     -Q < invnttFused f i ∧ invnttFused f i < Q := by
-  have b2 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 2 f j ∧ invnttLayerUnred 2 f j < 2 * Q :=
-    fun j hj => invnttLayerUnred_bound 0 (by decide) f Q (Int.le_refl Q) (by unfold Q; omega) hf j hj
-  have b4 : ∀ j < 256, -(4 * Q) < invnttLayerUnred 4 (invnttLayerUnred 2 f) j ∧
+  have b2 := unred_bound' 2 0 rfl (by decide) Q (Int.le_refl Q) (by unfold Q; omega) hf
+  have b4 : forall j, j < 256 -> -(4 * Q) < invnttLayerUnred 4 (invnttLayerUnred 2 f) j /\
       invnttLayerUnred 4 (invnttLayerUnred 2 f) j < 4 * Q := fun j hj => by
-    have h := invnttLayerUnred_bound 1 (by decide) (invnttLayerUnred 2 f) (2 * Q)
-      (by unfold Q; omega) (by unfold Q; omega) b2 j hj
-    have heq : 2 ^ (1 + 1) = 4 := by decide
-    rw [heq] at h; omega
-  have bp1 : ∀ j < 256, -Q < invnttPass1 f j ∧ invnttPass1 f j < Q := fun j hj => by
-    unfold invnttPass1
-    have h := invnttLayer_bound_gen 2 (by decide) _ (4 * Q) (by unfold Q; omega) b4 j hj
-    have heq : 2 ^ (2 + 1) = 8 := by decide
-    rw [heq] at h; exact h
-  have b16 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 16 (invnttPass1 f) j ∧
-      invnttLayerUnred 16 (invnttPass1 f) j < 2 * Q := fun j hj => by
-    have h := invnttLayerUnred_bound 3 (by decide) (invnttPass1 f) Q
-      (Int.le_refl Q) (by unfold Q; omega) bp1 j hj
-    have heq : 2 ^ (3 + 1) = 16 := by decide
-    rw [heq] at h; exact h
-  have bp2 : ∀ j < 256, -Q < invnttPass2 (invnttPass1 f) j ∧ invnttPass2 (invnttPass1 f) j < Q := fun j hj => by
-    unfold invnttPass2
-    have h := invnttLayer_bound_gen 4 (by decide) _ (2 * Q) (by unfold Q; omega) b16 j hj
-    have heq : 2 ^ (4 + 1) = 32 := by decide
-    rw [heq] at h; exact h
-  have b64 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) j ∧
-      invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) j < 2 * Q := fun j hj => by
-    have h := invnttLayerUnred_bound 5 (by decide) (invnttPass2 (invnttPass1 f)) Q
-      (Int.le_refl Q) (by unfold Q; omega) bp2 j hj
-    have heq : 2 ^ (5 + 1) = 64 := by decide
-    rw [heq] at h; exact h
+    have := unred_bound' 4 1 rfl (by decide) (2 * Q) (by unfold Q; omega) (by unfold Q; omega) b2 j hj
+    omega
+  have bp1 : forall j, j < 256 -> -Q < invnttPass1 f j /\ invnttPass1 f j < Q :=
+    gen_bound' 8 2 rfl (by decide) (4 * Q) (by unfold Q; omega) b4
+  have b16 := unred_bound' 16 3 rfl (by decide) Q (Int.le_refl Q) (by unfold Q; omega) bp1
+  have bp2 : forall j, j < 256 -> -Q < invnttPass2 (invnttPass1 f) j /\ invnttPass2 (invnttPass1 f) j < Q :=
+    gen_bound' 32 4 rfl (by decide) (2 * Q) (by unfold Q; omega) b16
+  have b64 := unred_bound' 64 5 rfl (by decide) Q (Int.le_refl Q) (by unfold Q; omega) bp2
   have bp3 : -Q < invnttFused f i ∧ invnttFused f i < Q := by
     unfold invnttFused invnttPass3 invnttLayer128Fused
     by_cases hlt : i < 128
@@ -1603,15 +1285,9 @@ theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (
       simp only [basemulAcc]
       omega
   have hm := hgen k (Nat.le_refl k)
-  have hstrict : -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).1 ∧ (basemulAcc k a0 a1 b0 b1 z).1 < 7 * Q ∧
-      -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).2 ∧ (basemulAcc k a0 a1 b0 b1 z).2 < 7 * Q := by
-    unfold Q
-    omega
-  have hb0' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).1
-    (by unfold Q at hstrict; omega) (by unfold Q at hstrict; omega)
-  have hb1' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).2
-    (by unfold Q at hstrict; omega) (by unfold Q at hstrict; omega)
-  exact ⟨hstrict.1, hstrict.2.1, hstrict.2.2.1, hstrict.2.2.2, hb0'.1, hb0'.2, hb1'.1, hb1'.2⟩
+  have hb0' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).1 (by omega) (by omega)
+  have hb1' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).2 (by omega) (by omega)
+  unfold Q; omega
 
 /-- Exact inner product `sum_{j < k} a(j) * b(j)` used by Alien's deferred-reduction `bm-pairs-k{1,3,4}`
     and `bm-k3-{row,col}` fast paths in `lib/crypto_mlkem_ntt.aln`. -/
@@ -1658,65 +1334,38 @@ theorem basemulDeferred_spec (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int
       (sumProd k a0 b1 + sumProd k a1 b0) % Q ∧
     -Q < (basemulDeferred k a0 a1 b0 b1 z).1 ∧ (basemulDeferred k a0 a1 b0 b1 z).1 < Q ∧
     -Q < (basemulDeferred k a0 a1 b0 b1 z).2 ∧ (basemulDeferred k a0 a1 b0 b1 z).2 < Q := by
-  have h00 := sumProd_bound k a0 b0 4095 3328 (by decide) (by decide)
-    (fun j hj => by have := ha0 j hj; omega) (fun j hj => by have := hb0 j hj; unfold Q at this; omega)
-  have h11 := sumProd_bound k a1 b1 4095 3328 (by decide) (by decide)
-    (fun j hj => by have := ha1 j hj; omega) (fun j hj => by have := hb1 j hj; unfold Q at this; omega)
-  have h01a := sumProd_bound k a0 b1 4095 3328 (by decide) (by decide)
-    (fun j hj => by have := ha0 j hj; omega) (fun j hj => by have := hb1 j hj; unfold Q at this; omega)
-  have h10a := sumProd_bound k a1 b0 4095 3328 (by decide) (by decide)
-    (fun j hj => by have := ha1 j hj; omega) (fun j hj => by have := hb0 j hj; unfold Q at this; omega)
+  have hbnd (a b : Nat -> Int) (ha : forall j, j < k -> -4096 < a j /\ a j < 4096)
+      (hb : forall j, j < k -> -Q < b j /\ b j < Q) :
+      -((k : Int) * (4095 * 3328)) <= sumProd k a b /\ sumProd k a b <= (k : Int) * (4095 * 3328) :=
+    sumProd_bound k a b 4095 3328 (by decide) (by decide) (fun j hj => by have := ha j hj; omega)
+      (fun j hj => by have := hb j hj; unfold Q at this; omega)
+  have h00 := hbnd a0 b0 ha0 hb0
+  have h11 := hbnd a1 b1 ha1 hb1
+  have h01a := hbnd a0 b1 ha0 hb1
+  have h10a := hbnd a1 b0 ha1 hb0
   have hk4 : (k : Int) * (4095 * 3328 : Int) ≤ 4 * (4095 * 3328 : Int) := by omega
-  have hs11_lo : -(Q * 32768) < sumProd k a1 b1 := by unfold Q; omega
-  have hs11_hi : sumProd k a1 b1 < Q * 32768 := by unfold Q; omega
-  have hm11_eq : fxMontRed (sumProd k a1 b1) = montRed (sumProd k a1 b1) :=
-    fxMontRed_eq _ hs11_lo hs11_hi
-  have hm11_bnd := montRed_bounds (sumProd k a1 b1) hs11_lo hs11_hi
+  have hs11 : -(Q * 32768) < sumProd k a1 b1 /\ sumProd k a1 b1 < Q * 32768 := by unfold Q; omega
+  have hm11_bnd := montRed_bounds (sumProd k a1 b1) hs11.1 hs11.2
   have hpz := int_mul_bound (montRed (sumProd k a1 b1)) z Q 1664 (by unfold Q; omega)
     (by omega) (by omega) hz.1 hz.2
-  have hmul_eq : fxMul (montRed (sumProd k a1 b1)) z = montRed (sumProd k a1 b1) * z :=
-    fxMul_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega)
-  have hadd_eq : fxAdd (sumProd k a0 b0) (montRed (sumProd k a1 b1) * z) =
-      sumProd k a0 b0 + montRed (sumProd k a1 b1) * z :=
-    fxAdd_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega)
-  have hr0_lo : -(Q * 32768) < sumProd k a0 b0 + montRed (sumProd k a1 b1) * z := by
-    unfold Q at hpz ⊢; omega
-  have hr0_hi : sumProd k a0 b0 + montRed (sumProd k a1 b1) * z < Q * 32768 := by
-    unfold Q at hpz ⊢; omega
-  have hr0_eq : fxMontRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) =
-      montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) :=
-    fxMontRed_eq _ hr0_lo hr0_hi
-  have hr0_bnd := montRed_bounds _ hr0_lo hr0_hi
-  have hs01_lo : -(Q * 32768) < sumProd k a0 b1 + sumProd k a1 b0 := by unfold Q; omega
-  have hs01_hi : sumProd k a0 b1 + sumProd k a1 b0 < Q * 32768 := by unfold Q; omega
-  have hr1_eq : fxMontRed (sumProd k a0 b1 + sumProd k a1 b0) =
-      montRed (sumProd k a0 b1 + sumProd k a1 b0) :=
-    fxMontRed_eq _ hs01_lo hs01_hi
-  have hr1_bnd := montRed_bounds _ hs01_lo hs01_hi
+  have hr0 : -(Q * 32768) < sumProd k a0 b0 + montRed (sumProd k a1 b1) * z /\
+      sumProd k a0 b0 + montRed (sumProd k a1 b1) * z < Q * 32768 := by unfold Q at hpz |-; omega
+  have hs01 : -(Q * 32768) < sumProd k a0 b1 + sumProd k a1 b0 /\
+      sumProd k a0 b1 + sumProd k a1 b0 < Q * 32768 := by unfold Q; omega
+  have hr0_bnd := montRed_bounds _ hr0.1 hr0.2
+  have hr1_bnd := montRed_bounds _ hs01.1 hs01.2
   have hsimp : basemulDeferred k a0 a1 b0 b1 z =
       (montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z),
        montRed (sumProd k a0 b1 + sumProd k a1 b0)) := by
     unfold basemulDeferred
     dsimp only
-    rw [hm11_eq, hmul_eq, hadd_eq, hr0_eq, hr1_eq]
+    rw [fxMontRed_eq _ hs11.1 hs11.2, fxMul_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega),
+      fxAdd_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega), fxMontRed_eq _ hr0.1 hr0.2,
+      fxMontRed_eq _ hs01.1 hs01.2]
   rw [hsimp]
-  have hc1 : (montRed (sumProd k a0 b1 + sumProd k a1 b0) * 65536) % Q =
-      (sumProd k a0 b1 + sumProd k a1 b0) % Q := montRed_cong _
-  have hc0 : (montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) * 65536) % Q =
-      (sumProd k a0 b0 + sumProd k a1 b1 * gamma) % Q := by
-    rw [montRed_cong]
-    have hprod_z : (montRed (sumProd k a1 b1) * z) % Q = (sumProd k a1 b1 * gamma) % Q := by
-      have hm11_c : (montRed (sumProd k a1 b1) * 65536) % Q = (sumProd k a1 b1) % Q :=
-        montRed_cong _
-      calc (montRed (sumProd k a1 b1) * z) % Q
-          = (montRed (sumProd k a1 b1) * (gamma * 65536)) % Q := by
-              rw [Int.mul_emod, ← hgz, ← Int.mul_emod]
-        _ = ((montRed (sumProd k a1 b1) * 65536) * gamma) % Q := by
-              congr 1; rw [Int.mul_comm gamma 65536, ← Int.mul_assoc]
-        _ = (sumProd k a1 b1 * gamma) % Q := by
-              rw [Int.mul_emod, hm11_c, ← Int.mul_emod]
-    rw [Int.add_emod, hprod_z, ← Int.add_emod]
-  exact ⟨hc0, hc1, hr0_bnd.1, hr0_bnd.2, hr1_bnd.1, hr1_bnd.2⟩
+  refine And.intro ?_ (And.intro (montRed_cong _) (And.intro hr0_bnd.1 (And.intro hr0_bnd.2 hr1_bnd)))
+  rw [montRed_cong, Int.add_emod, Int.mul_emod (montRed _) z, <- hgz, <- Int.mul_emod, Int.mul_comm gamma 65536,
+    <- Int.mul_assoc, Int.mul_emod, montRed_cong, <- Int.mul_emod, <- Int.add_emod]
 
 /-- Exact model of Alien's general-`k` fallback `bm-gen-loop` + `bm-acc-term` (`k not in {1, 3, 4}`
     in `basemul-acc-at`): computes each single term via `basemulDeferred 1` and applies `barrettRed`
@@ -1768,25 +1417,13 @@ theorem basemulGenAcc_spec (k : Nat) (hk : 1 ≤ k) (a0 a1 b0 b1 : Nat → Int) 
       have hb1' := barrettRed_bounds (acc.2 + r.2)
         (by dsimp only [acc, r]; unfold Q at *; omega) (by dsimp only [acc, r]; unfold Q at *; omega)
       refine ⟨?_, ?_, by unfold Q; omega, by unfold Q; omega, by unfold Q; omega, by unfold Q; omega⟩
-      · rw [Int.mul_emod, barrettRed_cong, ← Int.mul_emod, Int.add_mul, Int.add_emod,
-            ih'.1, hterm.1, ← Int.add_emod]
-        have hs00 : sumProd (j + 2) a0 b0 = sumProd (j + 1) a0 b0 + a0 (j + 1) * b0 (j + 1) := rfl
-        have hs11 : sumProd (j + 2) a1 b1 = sumProd (j + 1) a1 b1 + a1 (j + 1) * b1 (j + 1) := rfl
-        have hr00 : sumProd 1 (fun _ => a0 (j + 1)) (fun _ => b0 (j + 1)) = a0 (j + 1) * b0 (j + 1) := by
-          simp [sumProd]
-        have hr11 : sumProd 1 (fun _ => a1 (j + 1)) (fun _ => b1 (j + 1)) = a1 (j + 1) * b1 (j + 1) := by
-          simp [sumProd]
-        rw [hs00, hs11, hr00, hr11, Int.add_mul]
+      . rw [Int.mul_emod, barrettRed_cong, <- Int.mul_emod, Int.add_mul, Int.add_emod,
+            ih'.1, hterm.1, <- Int.add_emod]
+        simp only [sumProd, Int.zero_add, Int.add_mul]
         congr 1; omega
-      · rw [Int.mul_emod, barrettRed_cong, ← Int.mul_emod, Int.add_mul, Int.add_emod,
-            ih'.2.1, hterm.2.1, ← Int.add_emod]
-        have hs01 : sumProd (j + 2) a0 b1 = sumProd (j + 1) a0 b1 + a0 (j + 1) * b1 (j + 1) := rfl
-        have hs10 : sumProd (j + 2) a1 b0 = sumProd (j + 1) a1 b0 + a1 (j + 1) * b0 (j + 1) := rfl
-        have hr01 : sumProd 1 (fun _ => a0 (j + 1)) (fun _ => b1 (j + 1)) = a0 (j + 1) * b1 (j + 1) := by
-          simp [sumProd]
-        have hr10 : sumProd 1 (fun _ => a1 (j + 1)) (fun _ => b0 (j + 1)) = a1 (j + 1) * b0 (j + 1) := by
-          simp [sumProd]
-        rw [hs01, hs10, hr01, hr10]
+      . rw [Int.mul_emod, barrettRed_cong, <- Int.mul_emod, Int.add_mul, Int.add_emod,
+            ih'.2.1, hterm.2.1, <- Int.add_emod]
+        simp only [sumProd, Int.zero_add]
         congr 1; omega
 
 /-! ## Section 5: Division-Free Barrett `Compress_d` / `Decompress_d` (anti-KyberSlash!) -/
@@ -2073,39 +1710,7 @@ def byteEncode12 : List Nat → List Nat
 
 private theorem nat_or_mul_two_pow (a b k : Nat) (ha : a < 2 ^ k) :
     a ||| (b * 2 ^ k) = a + b * 2 ^ k := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_or]
-  have hshl : (b * 2 ^ k).testBit i = (decide (k ≤ i) && b.testBit (i - k)) := by
-    rw [← Nat.shiftLeft_eq]
-    rw [Nat.testBit_shiftLeft]
-  rw [hshl]
-  by_cases hi : i < k
-  · have hge : ¬(k ≤ i) := by omega
-    simp only [hge, decide_false, Bool.false_and, Bool.or_false]
-    have hdiv : (a + b * 2 ^ k) / 2 ^ i = a / 2 ^ i + b * 2 ^ (k - i) := by
-      have hsplit : b * 2 ^ k = (b * 2 ^ (k - i)) * 2 ^ i := by
-        rw [Nat.mul_assoc, ← Nat.pow_add, Nat.sub_add_cancel (by omega)]
-      rw [hsplit, Nat.add_mul_div_right _ _ (Nat.two_pow_pos i)]
-    have hev : (b * 2 ^ (k - i)) % 2 = 0 := by
-      have h2 : 2 ^ (k - i) = 2 ^ (k - i - 1) * 2 := by
-        have hk : k - i = (k - i - 1) + 1 := by omega
-        conv => lhs; rw [hk]
-        exact Nat.pow_succ 2 (k - i - 1)
-      rw [h2, ← Nat.mul_assoc]
-      exact Nat.mul_mod_left _ 2
-    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq, hdiv]
-    have hmod : (a / 2 ^ i + b * 2 ^ (k - i)) % 2 = (a / 2 ^ i) % 2 := by omega
-    rw [hmod]
-  · have hge : k ≤ i := by omega
-    have ha0 : a.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by decide) hge))
-    simp only [hge, decide_true, Bool.true_and, ha0, Bool.false_or]
-    have hdiv : (a + b * 2 ^ k) / 2 ^ i = b / 2 ^ (i - k) := by
-      have hsplit : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by
-        rw [← Nat.pow_add, Nat.add_sub_cancel' hge]
-      rw [hsplit, ← Nat.div_div_eq_div_mul]
-      rw [Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha, Nat.zero_add]
-    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq, hdiv]
+  rw [Nat.or_comm, Nat.mul_comm, Nat.add_comm, Nat.two_pow_add_eq_or_of_lt ha]
 
 /-- Exact bit-accumulator step loop for `enc-loop` from `lib/crypto_mlkem_ntt.aln` (including `cadd-q`
     and fixnum `fxAnd`, `fxShl`, `fxOr`, `fxShr`), structurally recursive on step budget `fuel`. -/
@@ -2172,6 +1777,10 @@ private theorem fxAnd_4095_nat (a : Nat) (ha : a < 2 ^ 60) :
     (fxAnd (a : Int) 4095).toNat = a % 4096 := by
   rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
       fxAnd_mask_nat a 12 ha (by decide), Int.toNat_natCast]
+
+private theorem fxAnd_mask12 (n : Nat) (hn : n < 4096) : fxAnd (n : Int) 4095 = (n : Int) := by
+  rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide, fxAnd_mask_nat n 12 (by omega) (by decide),
+    Nat.mod_eq_of_lt (by omega)]
 
 private theorem fxOr_mul_two_pow (a b k : Nat) (ha : a < 2 ^ k) (hb : b * 2 ^ k < 2 ^ 60) (hk : k ≤ 60) :
     fxOr (a : Int) ((b * 2 ^ k : Nat) : Int) = ((a + b * 2 ^ k : Nat) : Int) := by
@@ -2457,22 +2066,10 @@ private theorem fxEncD12Block_of_nat (n0 n1 n2 n3 : Nat)
     [u0 % 256, (u0 / 256) % 256, (u0 / 65536) % 256, (u0 / 16777216) % 256,
      u1 % 256, (u1 / 256) % 256] = byteEncode12 [n0, n1, n2, n3] := by
   dsimp only
-  have hv0 : fxAnd (n0 : Int) 4095 = (n0 : Int) := by
-    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
-        fxAnd_mask_nat n0 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
-  have hv1 : fxAnd (n1 : Int) 4095 = (n1 : Int) := by
-    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
-        fxAnd_mask_nat n1 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
-  have hv2 : fxAnd (n2 : Int) 4095 = (n2 : Int) := by
-    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
-        fxAnd_mask_nat n2 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
-  have hv3 : fxAnd (n3 : Int) 4095 = (n3 : Int) := by
-    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
-        fxAnd_mask_nat n3 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
   have hv2_lo : fxAnd (n2 : Int) 255 = ((n2 % 256 : Nat) : Int) := by
     rw [show (255 : Int) = ((2 ^ 8 - 1 : Nat) : Int) by decide,
         fxAnd_mask_nat n2 8 (by omega) (by decide)]
-  rw [hv0, hv1, hv2, hv3, hv2_lo,
+  rw [fxAnd_mask12 n0 hn0, fxAnd_mask12 n1 hn1, fxAnd_mask12 n2 hn2, fxAnd_mask12 n3 hn3, hv2_lo,
       fxShl_nat_small n1 12 (by omega),
       fxShl_nat_small (n2 % 256) 24 (by omega),
       fxShr_nat n2 8,
@@ -2871,6 +2468,9 @@ private theorem mem_zip_lt {as bs : List Nat}
   intro p hp
   exact ⟨ha p.1 (List.of_mem_zip hp).1, hb p.2 (List.of_mem_zip hp).2⟩
 
+private theorem xor_byte_lt (a b : Nat) (h : a < 256 /\ b < 256) : a ^^^ b < 2 ^ 32 :=
+  Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
+
 private theorem diffLoopPairs_lt (ps : List (Nat × Nat)) (acc : Nat) (hacc : acc < 2 ^ 32)
     (hp : ∀ p ∈ ps, p.1 < 256 ∧ p.2 < 256) :
     diffLoopPairs ps acc < 2 ^ 32 := by
@@ -2878,25 +2478,15 @@ private theorem diffLoopPairs_lt (ps : List (Nat × Nat)) (acc : Nat) (hacc : ac
   | [] => simpa [diffLoopPairs] using hacc
   | [(a, b)] =>
     simp only [diffLoopPairs]
-    have h0 := hp (a, b) (by simp)
-    have hxor : a ^^^ b < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    exact Nat.or_lt_two_pow (n := 32) hacc hxor
+    exact Nat.or_lt_two_pow hacc (xor_byte_lt _ _ (hp (a, b) (by simp)))
   | [(a0, b0), (a1, b1)] =>
     simp only [diffLoopPairs]
-    have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp)
-    have hxor0 : a0 ^^^ b0 < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 := Nat.or_lt_two_pow (n := 32) hacc hxor0
-    have hxor1 : a1 ^^^ b1 < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    exact Nat.or_lt_two_pow (n := 32) hor0 hxor1
+    exact Nat.or_lt_two_pow (Nat.or_lt_two_pow hacc (xor_byte_lt _ _ (hp (a0, b0) (by simp))))
+      (xor_byte_lt _ _ (hp (a1, b1) (by simp)))
   | [(a0, b0), (a1, b1), (a2, b2)] =>
     simp only [diffLoopPairs]
-    have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp); have h2 := hp (a2, b2) (by simp)
-    have hxor0 : a0 ^^^ b0 < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 := Nat.or_lt_two_pow (n := 32) hacc hxor0
-    have hxor1 : a1 ^^^ b1 < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    have hor1 : (acc ||| (a0 ^^^ b0)) ||| (a1 ^^^ b1) < 2 ^ 32 := Nat.or_lt_two_pow (n := 32) hor0 hxor1
-    have hxor2 : a2 ^^^ b2 < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) (by omega) (by omega)
-    exact Nat.or_lt_two_pow (n := 32) hor1 hxor2
+    exact Nat.or_lt_two_pow (Nat.or_lt_two_pow (Nat.or_lt_two_pow hacc (xor_byte_lt _ _ (hp (a0, b0) (by simp))))
+      (xor_byte_lt _ _ (hp (a1, b1) (by simp)))) (xor_byte_lt _ _ (hp (a2, b2) (by simp)))
   | (a0, b0) :: (a1, b1) :: (a2, b2) :: (a3, b3) :: rest =>
     simp only [diffLoopPairs]
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp)
@@ -2918,11 +2508,7 @@ private theorem fxOrXor_nat_u32 (acc x y : Nat)
     (hacc : acc < 2 ^ 32) (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) :
     fxOr (acc : Int) (fxXor (x : Int) (y : Int)) = ((acc ||| (x ^^^ y) : Nat) : Int) := by
   have hxor : x ^^^ y < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) hx hy
-  have h1 : x < 2 ^ 60 := by omega
-  have h2 : y < 2 ^ 60 := by omega
-  have h3 : acc < 2 ^ 60 := by omega
-  have h4 : x ^^^ y < 2 ^ 60 := by omega
-  rw [fxXor_nat_small x y h1 h2, fxOr_nat_small acc (x ^^^ y) h3 h4]
+  rw [fxXor_nat_small x y (by omega) (by omega), fxOr_nat_small acc (x ^^^ y) (by omega) (by omega)]
 
 private theorem fxDiffLoopPairs_eq (ps : List (Nat × Nat)) (acc : Nat) (hacc : acc < 2 ^ 32)
     (hp : ∀ p ∈ ps, p.1 < 256 ∧ p.2 < 256) :
@@ -2937,31 +2523,18 @@ private theorem fxDiffLoopPairs_eq (ps : List (Nat × Nat)) (acc : Nat) (hacc : 
   | [(a0, b0), (a1, b1)] =>
     unfold fxDiffLoopPairs diffLoopPairs
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 :=
-      Nat.or_lt_two_pow (n := 32) hacc (Nat.xor_lt_two_pow (n := 32) ha0 hb0)
-    have s0 := fxOrXor_nat_u32 acc a0 b0 hacc ha0 hb0
-    have s1 := fxOrXor_nat_u32 (acc ||| (a0 ^^^ b0)) a1 b1 hor0 ha1 hb1
+    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 := Nat.or_lt_two_pow hacc (xor_byte_lt _ _ h0)
+    have s0 := fxOrXor_nat_u32 acc a0 b0 hacc (by omega) (by omega)
+    have s1 := fxOrXor_nat_u32 (acc ||| (a0 ^^^ b0)) a1 b1 hor0 (by omega) (by omega)
     exact (congrArg (fun x => fxOr x (fxXor (a1 : Int) (b1 : Int))) s0).trans s1
   | [(a0, b0), (a1, b1), (a2, b2)] =>
     unfold fxDiffLoopPairs diffLoopPairs
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp); have h2 := hp (a2, b2) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    have ha2 : a2 < 2 ^ 32 := by omega
-    have hb2 : b2 < 2 ^ 32 := by omega
-    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 :=
-      Nat.or_lt_two_pow (n := 32) hacc (Nat.xor_lt_two_pow (n := 32) ha0 hb0)
-    have hor1 : (acc ||| (a0 ^^^ b0)) ||| (a1 ^^^ b1) < 2 ^ 32 :=
-      Nat.or_lt_two_pow (n := 32) hor0 (Nat.xor_lt_two_pow (n := 32) ha1 hb1)
-    have s0 := fxOrXor_nat_u32 acc a0 b0 hacc ha0 hb0
-    have s1 := fxOrXor_nat_u32 (acc ||| (a0 ^^^ b0)) a1 b1 hor0 ha1 hb1
-    have s2 := fxOrXor_nat_u32 ((acc ||| (a0 ^^^ b0)) ||| (a1 ^^^ b1)) a2 b2 hor1 ha2 hb2
+    have hor0 : acc ||| (a0 ^^^ b0) < 2 ^ 32 := Nat.or_lt_two_pow hacc (xor_byte_lt _ _ h0)
+    have hor1 : (acc ||| (a0 ^^^ b0)) ||| (a1 ^^^ b1) < 2 ^ 32 := Nat.or_lt_two_pow hor0 (xor_byte_lt _ _ h1)
+    have s0 := fxOrXor_nat_u32 acc a0 b0 hacc (by omega) (by omega)
+    have s1 := fxOrXor_nat_u32 (acc ||| (a0 ^^^ b0)) a1 b1 hor0 (by omega) (by omega)
+    have s2 := fxOrXor_nat_u32 ((acc ||| (a0 ^^^ b0)) ||| (a1 ^^^ b1)) a2 b2 hor1 (by omega) (by omega)
     exact (congrArg (fun x => fxOr (fxOr x (fxXor (a1 : Int) (b1 : Int))) (fxXor (a2 : Int) (b2 : Int))) s0).trans
       ((congrArg (fun x => fxOr x (fxXor (a2 : Int) (b2 : Int))) s1).trans s2)
   | (a0, b0) :: (a1, b1) :: (a2, b2) :: (a3, b3) :: rest =>
@@ -2984,18 +2557,7 @@ theorem fxDiffLoopW_eq (as bs : List Nat) (acc : Nat) (hacc : acc < 2 ^ 32)
   fxDiffLoopPairs_eq (as.zip bs) acc hacc (mem_zip_lt ha hb)
 
 private theorem nat_or_eq_zero_iff (x y : Nat) : (x ||| y) = 0 ↔ x = 0 ∧ y = 0 := by
-  constructor
-  · intro h
-    constructor
-    · apply Nat.eq_of_testBit_eq; intro i
-      have hi := congrArg (fun n => n.testBit i) h
-      simp only [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
-      rw [Nat.zero_testBit]; exact hi.1
-    · apply Nat.eq_of_testBit_eq; intro i
-      have hi := congrArg (fun n => n.testBit i) h
-      simp only [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
-      rw [Nat.zero_testBit]; exact hi.2
-  · rintro ⟨rfl, rfl⟩; simp
+  exact Nat.or_eq_zero_iff
 
 private theorem nat_xor_eq_zero_iff (x y : Nat) : (x ^^^ y) = 0 ↔ x = y := by
   constructor
@@ -3073,11 +2635,7 @@ theorem fxCtDiffMask_spec (as bs : List Nat) (ha : ∀ x ∈ as, x < 256) (hb : 
     fxCtDiffMask as bs = if as = bs then 0 else -1 := by
   unfold fxCtDiffMask
   by_cases hlen : as.length ≠ bs.length
-  · have hne : as ≠ bs := fun h => hlen (congrArg List.length h)
-    have h1 : (if as.length ≠ bs.length then (-1 : Int) else fxShr (fxSub 0 (fxDiffLoopW as bs 0)) 60) = -1 := by
-      simp [hlen]
-    have h2 : (if as = bs then (0 : Int) else -1) = -1 := by simp [hne]
-    rw [h1, h2]
+  . simp [hlen, show Not (as = bs) from fun h => hlen (congrArg List.length h)]
   · simp only [hlen, ↓reduceIte]
     have heqLen : as.length = bs.length := by omega
     have hdiff := fxDiffLoopW_eq as bs 0 (by decide) ha hb
@@ -3174,23 +2732,14 @@ private theorem fxSelectLoopPairs_zero (ps : List (Nat × Nat))
     rw [fxSelectLoopPairs]
     simp only [List.map_cons, List.map_nil]
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    rw [fxSelectWord_zero a0 b0 ha0 hb0, fxSelectWord_zero a1 b1 ha1 hb1, Int.toNat_natCast, Int.toNat_natCast]
+    rw [fxSelectWord_zero a0 b0 (by omega) (by omega), fxSelectWord_zero a1 b1 (by omega) (by omega),
+      Int.toNat_natCast, Int.toNat_natCast]
   | [(a0, b0), (a1, b1), (a2, b2)] =>
     rw [fxSelectLoopPairs]
     simp only [List.map_cons, List.map_nil]
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp); have h2 := hp (a2, b2) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    have ha2 : a2 < 2 ^ 32 := by omega
-    have hb2 : b2 < 2 ^ 32 := by omega
-    rw [fxSelectWord_zero a0 b0 ha0 hb0, fxSelectWord_zero a1 b1 ha1 hb1, fxSelectWord_zero a2 b2 ha2 hb2,
-        Int.toNat_natCast, Int.toNat_natCast, Int.toNat_natCast]
+    rw [fxSelectWord_zero a0 b0 (by omega) (by omega), fxSelectWord_zero a1 b1 (by omega) (by omega),
+      fxSelectWord_zero a2 b2 (by omega) (by omega), Int.toNat_natCast, Int.toNat_natCast, Int.toNat_natCast]
   | (a0, b0) :: (a1, b1) :: (a2, b2) :: (a3, b3) :: rest =>
     rw [fxSelectLoopPairs]
     simp only [List.map_cons]
@@ -3218,23 +2767,14 @@ private theorem fxSelectLoopPairs_neg1 (ps : List (Nat × Nat))
     rw [fxSelectLoopPairs]
     simp only [List.map_cons, List.map_nil]
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    rw [fxSelectWord_neg1 a0 b0 ha0 hb0, fxSelectWord_neg1 a1 b1 ha1 hb1, Int.toNat_natCast, Int.toNat_natCast]
+    rw [fxSelectWord_neg1 a0 b0 (by omega) (by omega), fxSelectWord_neg1 a1 b1 (by omega) (by omega),
+      Int.toNat_natCast, Int.toNat_natCast]
   | [(a0, b0), (a1, b1), (a2, b2)] =>
     rw [fxSelectLoopPairs]
     simp only [List.map_cons, List.map_nil]
     have h0 := hp (a0, b0) (by simp); have h1 := hp (a1, b1) (by simp); have h2 := hp (a2, b2) (by simp)
-    have ha0 : a0 < 2 ^ 32 := by omega
-    have hb0 : b0 < 2 ^ 32 := by omega
-    have ha1 : a1 < 2 ^ 32 := by omega
-    have hb1 : b1 < 2 ^ 32 := by omega
-    have ha2 : a2 < 2 ^ 32 := by omega
-    have hb2 : b2 < 2 ^ 32 := by omega
-    rw [fxSelectWord_neg1 a0 b0 ha0 hb0, fxSelectWord_neg1 a1 b1 ha1 hb1, fxSelectWord_neg1 a2 b2 ha2 hb2,
-        Int.toNat_natCast, Int.toNat_natCast, Int.toNat_natCast]
+    rw [fxSelectWord_neg1 a0 b0 (by omega) (by omega), fxSelectWord_neg1 a1 b1 (by omega) (by omega),
+      fxSelectWord_neg1 a2 b2 (by omega) (by omega), Int.toNat_natCast, Int.toNat_natCast, Int.toNat_natCast]
   | (a0, b0) :: (a1, b1) :: (a2, b2) :: (a3, b3) :: rest =>
     rw [fxSelectLoopPairs]
     simp only [List.map_cons]
@@ -3250,23 +2790,11 @@ termination_by ps.length
 
 private theorem map_snd_zip (as bs : List Nat) (hlen : as.length = bs.length) :
     (as.zip bs).map Prod.snd = bs := by
-  match as, bs with
-  | [], [] => rfl
-  | [], _ :: _ => simp at hlen
-  | _ :: _, [] => simp at hlen
-  | _ :: as, b :: bs =>
-    simp only [List.length_cons] at hlen
-    simp only [List.zip_cons_cons, List.map_cons, map_snd_zip as bs (by omega)]
+  exact List.map_snd_zip (Nat.le_of_eq hlen.symm)
 
 private theorem map_fst_zip (as bs : List Nat) (hlen : as.length = bs.length) :
     (as.zip bs).map Prod.fst = as := by
-  match as, bs with
-  | [], [] => rfl
-  | [], _ :: _ => simp at hlen
-  | _ :: _, [] => simp at hlen
-  | a :: as, _ :: bs =>
-    simp only [List.length_cons] at hlen
-    simp only [List.zip_cons_cons, List.map_cons, map_fst_zip as bs (by omega)]
+  exact List.map_fst_zip (Nat.le_of_eq hlen)
 
 theorem fxSelectLoopW_zero (as bs : List Nat) (hlen : as.length = bs.length)
     (ha : ∀ x ∈ as, x < 256) (hb : ∀ x ∈ bs, x < 256) :
