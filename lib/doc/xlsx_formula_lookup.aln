@@ -1,8 +1,8 @@
-;;; lib/xlsx_formula_lookup.aln -- Formula evaluation context, Excel coercions/comparisons, and sparse lookup/conditional functions
+;;; lib/doc/xlsx_formula_lookup.aln -- Formula evaluation context, Excel coercions/comparisons, and sparse lookup/conditional functions
 ;;; Pure `--caps none --strict-types`. Implements EvalCtx with column-major cell indices, bounded cell-visit budgets,
 ;;; clamped integer coercions (C1), wildcard matching (*, ?, ~), finite-checked SUMIF (M2), and sparse VLOOKUP/HLOOKUP/INDEX/MATCH/SUMIF/COUNTIF (H5).
 
-(module xlsx_formula_lookup
+(module doc.xlsx_formula_lookup
   (export EvalCtx make-evalctx evalctx-p
           evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-map
           evalctx-formula-vals evalctx-col-sheets evalctx-lim
@@ -12,7 +12,7 @@
 
   (import result :as r)
   (import common_util :as _cu)
-  (import xlsx_types :as t)
+  (import doc.xlsx_types :as t)
 
   ;; ---------------------------------------------------------------------------
   ;; Evaluation context, column-indexed lookups, and bounded cell access

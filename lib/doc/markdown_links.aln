@@ -1,6 +1,6 @@
 ;; Primitive label and autolink scanners for Markdown link recognition.
-(module markdown_links
-  (import markdown_text :only (alnum-p alpha-p lower-byte ws-p ctrl-p ascii-punct-p hws-p skip-hws-fwd unescape-md
+(module doc.markdown_links
+  (import doc.markdown_text :only (alnum-p alpha-p lower-byte ws-p ctrl-p ascii-punct-p hws-p skip-hws-fwd unescape-md
     max-url-bytes safe-url-fixedpoint-p))
   (export normalize-label scan-link-label-loop scan-autolink-scheme scan-autolink-uri-end scan-email-autolink
     skip-link-ws shortcut-label-valid-p parse-link-dest parse-link-title try-parse-autolink parse-inline-link-tail)

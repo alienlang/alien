@@ -1,18 +1,18 @@
-;;; lib/xlsx_formula.aln -- Pure spreadsheet formula parser and O(V + E log M) DAG topological evaluator
+;;; lib/doc/xlsx_formula.aln -- Pure spreadsheet formula parser and O(V + E log M) DAG topological evaluator
 ;;; Pure `--caps none --strict-types`. Uses column-major cell indices (H5), bottom-up segment-tree range
 ;;; dependencies (H4, fail-closed edge cap), iterative Tarjan SCC cycle detection (#REF!), and workbook string/visit budgets (H3/H5).
 
-(module xlsx_formula
+(module doc.xlsx_formula
   (export xlsx-parse-formula xlsx-parse-formula-with
           xlsx-eval-formula xlsx-eval-formula-with
           xlsx-eval-workbook xlsx-eval-workbook-with)
 
   (import result :as r)
   (import common_util :as _cu)
-  (import xlsx_types :as t)
-  (import xlsx_formula_parse :as p)
-  (import xlsx_formula_lookup :as lk)
-  (import xlsx_formula_eval :as ev)
+  (import doc.xlsx_types :as t)
+  (import doc.xlsx_formula_parse :as p)
+  (import doc.xlsx_formula_lookup :as lk)
+  (import doc.xlsx_formula_eval :as ev)
 
   ;; Default workbook-wide formula string memory budget (32 MiB).
   (def- default-str-budget () -> i64 33554432)

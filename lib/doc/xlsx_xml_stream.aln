@@ -1,14 +1,14 @@
-;;; lib/xlsx_xml_stream.aln -- Zero-DOM XML 1.0 streaming pull-scanner for OOXML sharedStrings and worksheets
+;;; lib/doc/xlsx_xml_stream.aln -- Zero-DOM XML 1.0 streaming pull-scanner for OOXML sharedStrings and worksheets
 ;;; Pure `--caps none --strict-types`. Rejects DOCTYPE/ENTITY, validates UTF-8/XML chars and tag nesting,
 ;;; decodes entities on demand, and enforces XlsxLimits while streaming directly into compact cell/string vectors.
 
-(module xlsx_xml_stream
+(module doc.xlsx_xml_stream
   (export xlsx-parse-shared-strings xlsx-parse-worksheet)
 
   (import result :as r)
   (import common_util :as _cu)
   (import json_scan :as utf8)
-  (import xlsx_types :as t)
+  (import doc.xlsx_types :as t)
   (import internal_util :as _iu)
 
   ;; Return the byte at i or -1 at EOF without risking out-of-bounds access.

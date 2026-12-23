@@ -1,9 +1,9 @@
-;;; lib/xlsx_write.aln -- Pure OOXML (.xlsx / ECMA-376) workbook builder and writer
+;;; lib/doc/xlsx_write.aln -- Pure OOXML (.xlsx / ECMA-376) workbook builder and writer
 ;;; Pure `--caps none --strict-types`, built on archive and xlsx_types.
 ;;; Emits standards-compliant .xlsx archives with deduplicated sharedStrings.xml, styles.xml,
 ;;; xml:space="preserve", formulas + cached values, dates, merged cells, and strict 64 MiB bounds.
 
-(module xlsx_write
+(module doc.xlsx_write
   (export XlsxWriteOpts make-xlsxwriteopts xlsxwriteopts-p
           xlsxwriteopts-compression-level xlsxwriteopts-use-shared-strings
           xlsx-default-write-opts
@@ -19,7 +19,7 @@
   (import result :as r)
   (import archive :as arc)
   (import json_scan :as utf8)
-  (import xlsx_types :as t)
+  (import doc.xlsx_types :as t)
 
   ;; ---------------------------------------------------------------------------
   ;; Writer options and built-in style indices

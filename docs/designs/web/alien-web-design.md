@@ -23,7 +23,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
 
 ### Present Foundation in This Repository
 - **Transport & concurrency (`lib/acr_*.aln`)**: `acr_net` (`epoll`, opt-in `io_uring`, Darwin `kqueue`, `sendfile(2)`/`splice(2)`), `acr_tls` (pure-Alien TLS 1.3 with ChaCha20-Poly1305 / AES-128-GCM, X25519, Ed25519/P-256/RSA-PSS, ALPN, mTLS, `KeyUpdate`, PSK resumption), `acr_http` (HTTP/1.1 + HTTPS server/client, `SO_REUSEPORT` multi-acceptor support, bounded lingering close, static `GET /bench` HTTP/1.1 baseline in `bench/acr/conc_bench/`), `acr_h2` (RFC 9113 HTTP/2 + HPACK + Huffman codec), `acr_quic` + `acr_h3` (RFC 9001 QUIC/HTTP/3 + Lean 4 `QuicH2Safety.lean`), `acr_ws` (RFC 6455 WebSocket/WSS), `acr_grpc` + `acr_proto` (unary and server-streaming gRPC over a trailer-capable H2 engine), `acr_session` (session-type descriptors, `SessionPeer`, `BoundedChan`, `session-call` + Lean 4 `SessionSafety.lean`), `acr_supervisor`, `acr_otp`, `acr_qos`, `acr_reload`, `acr_cluster`, `acr_linear`, `acr_observer`, `acr_chaos`.
-- **Pure codecs & auth (`lib/*.aln`, `--caps none --strict-types`)**: `http1`, `template`, `markdown`, `uri`, `webauth`, `deflate`, `sjson`, `json`, `jsonrpc`, `graphql` (lexer/parser/validator/cost-analyzer), `protobuf`, `cbor`, `msgpack`, `sse`, `crypto`, `cidr`.
+- **Pure codecs & auth (`lib/*.aln`, `--caps none --strict-types`)**: `http1`, `template`, `doc.markdown`, `uri`, `webauth`, `deflate`, `sjson`, `json`, `jsonrpc`, `graphql` (lexer/parser/validator/cost-analyzer), `protobuf`, `cbor`, `msgpack`, `sse`, `crypto`, `cidr`.
 - **Multi-target Wasm**: `--target wasm32-unknown-unknown` (`wasm32-web`) emits standalone `.wasm` modules with `export-c`, `alien_wasm_alloc`, coalescing `alien_wasm_free`, `alien_last_error`, and a growable host exchange arena (4 MiB initial, up to 256 MiB instance cap in `src/xa_be_wasm.aln:3107-3214`).
 
 ### Primary Goals (Proposed)
@@ -327,8 +327,8 @@ Because an ordinary boxed Alien struct wrapper around a raw `str` can be mutated
 5. **Safe Script Emitters (`HJsonScript` & `HScriptBootstrap`)**:
    - `HJsonScript`: validates `id` against `^aw-[a-z0-9_-]{1,60}$`, validates `json-str` with `sjson/decode` as strict RFC 8259 JSON BEFORE rendering (failing closed on non-JSON), emits `<script type="application/json" id="...">` with **NO nonce**, and escapes `<` as `\u003c`, `>` as `\u003e`, `&` as `\u0026`, U+2028 as `\u2028`, and U+2029 as `\u2029`.
    - `HScriptBootstrap`: accepts ONLY a static manifest symbol `asset-id` (NEVER caller-supplied `src` or `nonce` strings). `html-render-strbuf` resolves `asset-id` to its verified local single-slash manifest URL (never external `http://`/`https://`) and injects the response's `ReqEnv.csprng-nonce-32` (validated `^[A-Za-z0-9+/_=-]{16,128}$`) directly.
-6. **`template` & `markdown` Boundary**:
-   - `template` triple-brace raw output (`{{{...}}}`) is NEVER accepted into `HtmlNode`. `markdown` integrates by converting its parsed `MdBlock`/`MdInline` AST into validated `HtmlNode` nodes.
+6. **`template` & `doc.markdown` Boundary**:
+   - `template` triple-brace raw output (`{{{...}}}`) is NEVER accepted into `HtmlNode`. `doc.markdown` integrates by converting its parsed `MdBlock`/`MdInline` AST into validated `HtmlNode` nodes.
 7. **High-Speed Rendering (`!strbuf`)**:
    - The `(html ...)` macro validates every literal tag/attribute/URL at macro-expansion time (using hygienic `var#` gensyms and single-evaluation `let` bindings), folds validated static spans into byte literals emitted into one growable `!strbuf`, and streams dynamic expressions through `strbuf-push-html-text`, `strbuf-push-html-attr`, and `strbuf-push-safe-url`.
 

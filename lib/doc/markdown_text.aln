@@ -1,5 +1,5 @@
 ;; Shared byte predicates and bounded text operations for the Markdown parser and renderer.
-(module markdown_text
+(module doc.markdown_text
   (import result :as res)
   (export hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p encode-utf8-cp all-hws-p
     trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run alnum-p lower-byte ws-p ascii-punct-p
