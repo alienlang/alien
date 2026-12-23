@@ -82,7 +82,7 @@
       "  /* Every op 27 verdict carries the valid bit (kind-0 create probe, rollover, INVALID flag words); an op\n"
       "   * the dispatcher does not know returns 0, the stale prebuilt leaf case the host rejects. */\n"
       "  CHK(SETTLE(0, 0, 0, 0, 0, 0, 0) == SV(0, 0) && VALID(SETTLE(4 | 1024, 0, 5, 5, 6, 2, 4)) &&\n"
-      "      VALID(SETTLE(-1, 0, 0, 0, 0, 0, 0)) && am_and_s_scalar(28, 0, 0, 0, 0, 0, 0, 0) == 0, 540);\n"
+      "      VALID(SETTLE(-1, 0, 0, 0, 0, 0, 0)) && am_and_s_scalar(29, 0, 0, 0, 0, 0, 0, 0) == 0, 540);\n"
       "  /* An OK rollover reset turn reports the edit STALE_EVENT. */\n"
       "  CHK((int32_t)SETTLE(4 | 1024, 0, 5, 5, 6, 2, 4) == -102 &&\n"
       "      (int32_t)SETTLE(4 | 1024, -3, 5, 5, 6, 2, 4) == -3, 541);\n"
@@ -1043,7 +1043,7 @@
                     "            throw new IllegalStateException(\"Stale"
                     " am_android_leaf_s: no LEAF_SETTLE (op 27)\");\n"
                     "        }\n"
-                    "        this.instanceGen") "        this.instanceGen" "stale leaf rejected at create")
+                    "        trackPlan(0,") "        trackPlan(0," "stale leaf rejected at create")
           (vec "discard picks a cleanup failure" "abort ? null : (cause instanceof Error) ? cause"
                "(cause instanceof Error) ? cause" "cleanup precedence [2, 0, 0] true")
           (vec "discard e1 suppressed after clearAll" (cat (settle-e1-java) (settle-clear-java))
