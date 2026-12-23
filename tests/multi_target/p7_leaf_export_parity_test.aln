@@ -16,6 +16,8 @@
 (import str :as s)
 (import p7_extent_audit :as px)
 (import testkit :as tk)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (a64-reg-token any-substr-p find-env-file-path-or-fallback sym-address))
 
 ;; Print PASS or raise immediately on a failed invariant.
 (def- p7-check ((name str) (ok bool)) -> bool !io
@@ -28,14 +30,6 @@
   (let ((r (sys-exec argv "")))
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
-
-;; Locate an optional host tool via env override, PATH, or fallback path.
-(def- p7-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let* ((v (sh/getenv env)) (p (sh/which name)))
-    (cond ((and (stringp v) (sh/file-p v)) v)
-          ((stringp p) p)
-          ((and (fx> (len fallback) 0) (sh/file-p fallback)) fallback)
-          (t nil))))
 
 ;; Alien library source exercising f64, mixed, 8-arg f64, i64, :on-error, and slow-path controls.
 (def- p7-lib-src () -> str
@@ -101,13 +95,6 @@
   '("gen_f64_to_i64" "gen_f32_add" "gen_throw" "gen_alloc"
     "e_s9" "e_s8" "e_s8_mix" "e_s3" "e_s3_nil"))
 
-;; Resolve hex address for symbol sym from llvm-objdump -t lines.
-(def- p7-sym-addr ((rows (list str)) (sym str)) -> (? str)
-  (cond
-    ((null rows) nil)
-    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car (s/split-ws (car rows))))
-    (t (p7-sym-addr (cdr rows) sym))))
-
 ;; Return disassembly lines immediately following the `<sym>:` header (or `addr <...>` header).
 (def- p7-sym-body ((rows (list str)) (hdr str)) -> (list str)
   (cond
@@ -131,16 +118,9 @@
     ((let* ((ln (car rows))
             (ci (string-find ln "#" 0))
             (code (if (fx>= ci 0) (sub ln 0 ci) ln)))
-       (p7-str-has-any-p code needles))
+       (any-substr-p code needles))
      t)
     (t (p7-any-token-p (cdr rows) needles))))
-
-;; True when string s contains any needle in ns.
-(def- p7-str-has-any-p ((s str) (ns (list str))) -> bool
-  (cond
-    ((null ns) nil)
-    ((s/contains s (car ns)) t)
-    (t (p7-str-has-any-p s (cdr ns)))))
 
 ;; Audit one x86-64 slow-control export (Linux SysV, Android tc-r15, or Win64 COFF): `c-sym` keeps the general
 ;; trampoline, whose first instruction is `push %rbx`. Leaf exports are audited over their metadata extents
@@ -157,15 +137,11 @@
       (and (p7-audit-x64-sym (car syms) rows leaf win64)
            (p7-audit-x64-syms (cdr syms) rows leaf win64))))
 
-;; Strip AArch64 operand punctuation for exact register token matching.
-(def- p7-a64-reg-tok ((tok str)) -> str
-  (s/replace-all (s/replace-all (s/replace-all (s/replace-all tok "[" "") "]" "") "," "") "!" ""))
-
 ;; True when any AArch64 operand token before comments is in bad.
 (def- p7-a64-bad-reg ((args (list str)) (bad (list str))) -> bool
   (cond
     ((or (null args) (s/starts-with (car args) "//") (s/starts-with (car args) ";")) nil)
-    ((member (p7-a64-reg-tok (car args)) bad) t)
+    ((member (a64-reg-token (car args)) bad) t)
     (t (p7-a64-bad-reg (cdr args) bad))))
 
 ;; True when AArch64 rows contain zero forbidden mnemonics or registers.
@@ -177,7 +153,7 @@
 ;; Audit one AArch64 slow-control export: `c-sym` keeps the general trampoline, whose first instruction is
 ;; `sub sp, sp, ...`. Leaf exports are audited over their metadata extents (`p7-audit-extent`).
 (def- p7-audit-a64-sym ((sym str) (table (list str)) (rows (list str)) (apple bool) (leaf bool)) -> bool !io
-  (let* ((addr (p7-sym-addr table (if apple (cat "_" sym) sym)))
+  (let* ((addr (sym-address table (if apple (cat "_" sym) sym)))
          (body (if (null addr) nil (p7-sym-body rows (cat addr " <"))))
          (i0 (if (pairp body) (p7-inst (car body)) nil)))
     (p7-check (cat (if apple "apple-a64 " "a64 ") "slow " sym)
@@ -520,7 +496,7 @@
 
 ;; Build and execute the live x86-64 C harness via gcc for target label (Linux SysV or Android tc-r15).
 (def- p7-run-live-x64 ((dir str) (tag str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((gcc (p7-tool "GCC" "gcc" "/usr/bin/gcc"))
+  (let ((gcc (find-env-file-path-or-fallback "GCC" "gcc" "/usr/bin/gcc"))
         (limit (sh/which "timeout")))
     (cond
       ((null gcc) (progn (print (cat "[SKIP] " tag " live harness: gcc not found")) t))
@@ -611,9 +587,9 @@
 
 ;; Build and execute the freestanding AArch64 C harness under qemu-aarch64 when tools exist.
 (def- p7-run-live-a64 ((dir str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((clang (p7-tool "CLANG" "clang" "/usr/bin/clang"))
-         (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
-         (lld (p7-tool "LLD" "ld.lld" (at bundled 1)))
+  (let* ((clang (find-env-file-path-or-fallback "CLANG" "clang" "/usr/bin/clang"))
+         (bundled (safe-home-glob (list ".local/opt/*/bin/ld.lld")))
+         (lld (find-env-file-path-or-fallback "LLD" "ld.lld" (if (null bundled) "" bundled)))
          (qemu (sh/find-qemu-aarch64))
          (limit (sh/which "timeout")))
     (cond
@@ -637,9 +613,9 @@
          (alien (cat (sh/abs-path build) "/alien"))
          (comp (cat alien "-compiler"))
          (dir (sh/mktemp-dir "p7-leaf-export-parity"))
-         (od (p7-tool "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
-         (ro (p7-tool "LLVM_READOBJ" "llvm-readobj" "/opt/llvm/bin/llvm-readobj"))
-         (dd (p7-tool "LLVM_DWARFDUMP" "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
+         (od (find-env-file-path-or-fallback "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+         (ro (find-env-file-path-or-fallback "LLVM_READOBJ" "llvm-readobj" "/opt/llvm/bin/llvm-readobj"))
+         (dd (find-env-file-path-or-fallback "LLVM_DWARFDUMP" "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
          (src (cat dir "/p7_leaf.aln")))
     (p7-check "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp)))
     (p7-check "xa-be-x64-leaf-selftest OK" (s/contains (p7-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-leaf-selftest")) "OK "))

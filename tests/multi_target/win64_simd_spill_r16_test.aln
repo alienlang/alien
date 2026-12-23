@@ -12,6 +12,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (first-exe))
 
 ;; Source reaching the scanners (through parse-lisp and directly, the AVX2 bytes-find-html-special kernel included), the
 ;; stack-argument broadcast of f64-vec-mul-add1, the 8-lane mask refinement of f64-vec-mask-filter and the four-row f32
@@ -34,13 +35,6 @@
        "          (parse-lisp \"(a (b c) \\\"str\\\" 1.5)\") (gd))))\n"
        "(def probe () -> i64 (len (main)))\n"
        "(export-c \"spill_probe\" probe () -> i64)\n"))
-
-;; Return the first existing executable among candidate paths (nil or "" entries are skipped), or "".
-(def first-exe (paths) -> str !fs-ro
-  (cond
-    ((null paths) "")
-    ((and (stringp (car paths)) (not (equal (car paths) "")) (sh/exec-p (car paths))) (car paths))
-    (t (first-exe (cdr paths)))))
 
 ;; Compile the probe for one target and optimization level; returns (pass fail skip) deltas as a list.
 (def check-one ((alien str) (readobj str) (src-p str) (scratch str) (tgt str) (opt str)) -> (list i64) (!io !fs-ro !fs !exec)

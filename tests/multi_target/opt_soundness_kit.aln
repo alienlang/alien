@@ -1,0 +1,81 @@
+;;; Shared build/run/report helpers for the multi-target optimizer soundness suites.
+
+(module opt_soundness_kit
+  (import sh :as sh)
+  (import str :as s)
+  (import testkit :as tk)
+  (export report-check
+          tool-call compiler-call selftest-call
+          build-run-o1-o2 write-build-run-o1-o2 o1-o2-agree-p build-run-o2-trap trap-run-o2
+          tool-golden-run node-wasi-runner-js)
+
+  ;; Print `pass-msg` on stdout and return 0 when `ok`, else print `fail-msg` on stderr and return 1.
+  (def report-check ((ok bool) (pass-msg str) (fail-msg str)) -> i64 !io
+    (if ok (progn (print pass-msg) 0) (progn (print-err fail-msg) 1)))
+
+  ;; Run `argv` only when the prior step `res` exited 0; otherwise pass `res` through unchanged.
+  (def- run-if-ok (res (argv (list str))) -> any !exec
+    (if (fx= (at res 0) 0) (sh/exec-cmd argv "") res))
+
+  ;; Invoke compiler entry point `fn` of `tool` with the S-expression argument list `args`.
+  (def tool-call ((tool str) (fn str) (args str)) -> any !exec
+    (sh/exec-cmd (list tool "--call" fn "--args" args) ""))
+
+  ;; Invoke `fn` on the plain `build/alien-compiler` driver.
+  (def compiler-call ((fn str) (args str)) -> any !exec
+    (tool-call "build/alien-compiler" fn args))
+
+  ;; Invoke `fn` on the selftest compiler (which also links the selftest-only entry points).
+  (def selftest-call ((fn str) (args str)) -> any (!io !fs-ro !exec)
+    (tool-call (tk/resolve-selftest-compiler) fn args))
+
+  ;; Compile `aln` at `-O1` and at `-O2 --verify-ir`, run each binary that built, and return `#(r1 r2 x1 x2)`.
+  (def build-run-o1-o2 ((aln str) (o1 str) (o2 str)) -> (vec any) !exec
+    (let* ((r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" aln "--out-elf" o1) ""))
+           (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" aln "--out-elf" o2) ""))
+           (x1 (run-if-ok r1 (list o1)))
+           (x2 (run-if-ok r2 (list o2))))
+      (vec r1 r2 x1 x2)))
+
+  ;; Write `src` to `work/<stem>.aln`, then `build-run-o1-o2` it into `work/<stem>_o1` and `work/<stem>_o2`.
+  (def write-build-run-o1-o2 ((work str) (stem str) (src str)) -> (vec any) (!fs !exec)
+    (let ((aln (cat work "/" stem ".aln")))
+      (write-file aln src)
+      (build-run-o1-o2 aln (cat work "/" stem "_o1") (cat work "/" stem "_o2"))))
+
+  ;; True when both builds and both runs of a `build-run-o1-o2` result exited 0 with identical stdout.
+  (def o1-o2-agree-p ((o12 (vec any))) -> bool
+    (let ((r1 (at o12 0)) (r2 (at o12 1)) (x1 (at o12 2)) (x2 (at o12 3)))
+      (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0)
+           (equal (at x1 1) (at x2 1)))))
+
+  ;; Build `aln` at `-O2 --verify-ir` into `bin` and run it; a failed build yields `(0 "" "")` so callers
+  ;; asserting a trap (non-zero exit) also reject a program that never compiled.
+  (def build-run-o2-trap ((aln str) (bin str)) -> any !exec
+    (let ((cr (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" aln "--out-elf" bin) "")))
+      (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 0 "" ""))))
+
+  ;; Write `src` to `work/<stem>.aln`, then `build-run-o2-trap` it into `work/<stem>_o2`.
+  (def trap-run-o2 ((work str) (stem str) (src str)) -> any (!fs !exec)
+    (let ((aln (cat work "/" stem ".aln")))
+      (write-file aln src)
+      (build-run-o2-trap aln (cat work "/" stem "_o2"))))
+
+  ;; Build with `build-argv`, then run `<tool> run-args...` when `tool` is on PATH (else print `skip-msg`) and check
+  ;; its trimmed stdout equals `want`; returns `#(ran-p ok-p tool-found-p)` where a failed build is never ok.
+  (def tool-golden-run ((build-argv (list str)) (tool str) (run-args (list str)) (want str) (skip-msg str)) -> (vec any)
+    (!io !fs-ro !exec)
+    (let* ((cr (sh/exec-cmd build-argv ""))
+           (tool-p (sh/which tool))
+           (ran (and (fx= (at cr 0) 0) (not (null tool-p))))
+           (_ (if (null tool-p) (print skip-msg) nil))
+           (xr (if ran (sh/exec-cmd (cons tool-p run-args) "") (list 0 "" ""))))
+      (vec ran (and (fx= (at cr 0) 0) (or (not ran) (and (fx= (at xr 0) 0) (equal (s/trim (at xr 1)) want))))
+           (not (null tool-p)))))
+
+  ;; Node `node:wasi` launcher that runs the Wasm32 module named by argv[2] and exits with its status.
+  (def node-wasi-runner-js () -> str
+    (cat "import fs from 'node:fs'; import {WASI} from 'node:wasi';\n"
+         "const w = new WASI({version:'preview1', returnOnExit:true});\n"
+         "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), w.getImportObject());\n"
+         "process.exit(w.start(instance));\n")))

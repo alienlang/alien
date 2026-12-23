@@ -9,10 +9,7 @@
 ;;   5. tests/regress/with_arena_vec_make_fastpath.aln passes at -O2, --gc-size 65536, --acr, and AArch64.
 ;;   6. Inline immediate-init vec-make allocations (n=0..24) retain exact header totb across 64KB GCs.
 
-;; Execute `argv` via `sys-exec` and return `(exit-code . combined-stdout-stderr)`.
-(def- run-cmd ((argv list)) -> (pair i64 str) (!exec)
-  (let ((r (sys-exec argv "")))
-    (cons (nth 0 r) (cat (nth 1 r) (nth 2 r)))))
+(import mt_test_helpers :only (run-rc-combined))
 
 ;; Print `[FAIL] msg` and return 1 when `cond` is false, else return 0.
 (def- assert-ok ((cond bool) (msg str)) -> i64 (!io)
@@ -41,7 +38,7 @@
 
 ;; Probe an existing disassembler binary `bin` for BFD format `bfd-fmt`: returns `(ok-rc . supports-fmt)`.
 (def- probe-objdump-fmt ((bin str) (bfd-fmt str)) -> (pair i64 bool) (!exec)
-  (let ((r (run-cmd (list bin "-i"))))
+  (let ((r (run-rc-combined (list bin "-i"))))
     (if (not (fx= (car r) 0))
       (cons 1 nil)
       (cons 0 (fx>= (string-find (cdr r) bfd-fmt 0) 0)))))
@@ -52,7 +49,7 @@
   (if (null cands)
     (cons 0 "")
     (let* ((cand (car cands))
-           (exists-p (fx= (car (run-cmd (list "/usr/bin/test" "-x" cand))) 0)))
+           (exists-p (fx= (car (run-rc-combined (list "/usr/bin/test" "-x" cand))) 0)))
       (if (not exists-p)
         (find-objdump-for (cdr cands) bfd-fmt)
         (let ((pr (probe-objdump-fmt cand bfd-fmt)))
@@ -207,9 +204,9 @@
        (progn (print "[SKIP] x86-64 objdump unavailable; skipping x86-64 disassembly pin") 0))
       (t
        (let* ((od-bin (cdr fd))
-              (od-raw (run-cmd (list od-bin "-d" obj)))
-              (od-os-raw (run-cmd (list od-bin "-d" obj-os)))
-              (od-acr-raw (run-cmd (list od-bin "-d" obj-acr)))
+              (od-raw (run-rc-combined (list od-bin "-d" obj)))
+              (od-os-raw (run-rc-combined (list od-bin "-d" obj-os)))
+              (od-acr-raw (run-rc-combined (list od-bin "-d" obj-acr)))
               (rt-d (extract-sym-disasm (cdr od-raw) "rt_b_vec_make"))
               (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
               (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
@@ -276,9 +273,9 @@
        (progn (print "[SKIP] aarch64 objdump unavailable; skipping aarch64 disassembly pin") 0))
       (t
        (let* ((od-bin (cdr fd))
-              (od-raw (run-cmd (list od-bin "-d" obj-a64)))
-              (od-os-raw (run-cmd (list od-bin "-d" obj-a64-os)))
-              (od-acr-raw (run-cmd (list od-bin "-d" obj-a64-acr)))
+              (od-raw (run-rc-combined (list od-bin "-d" obj-a64)))
+              (od-os-raw (run-rc-combined (list od-bin "-d" obj-a64-os)))
+              (od-acr-raw (run-rc-combined (list od-bin "-d" obj-a64-acr)))
               (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
               (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
               (bt-acr (extract-sym-disasm (cdr od-acr-raw) "xfn_lam_0"))
@@ -302,7 +299,7 @@
 
 ;; Compile a single fixture with `argv`, cleaning `all-tmp` and raising an error on failure.
 (def- must-compile ((argv list) (label str) (all-tmp list)) -> i64 (!exec)
-  (let ((r (run-cmd argv)))
+  (let ((r (run-rc-combined argv)))
     (if (fx= (car r) 0) 0 (progn (cleanup-paths all-tmp) (error (cat "FAIL compile " (cat label (cat ": " (cdr r)))))))))
 
 ;; Compact GC-retention + tag fixture: keeps 200 inline small-n (0..24) vectors live across 64KB GCs
@@ -341,28 +338,28 @@
          (rc-x64 (pin-x64-disasm obj obj-os obj-acr))
          (rc-a64 (pin-a64-disasm obj-a64 obj-a64-os obj-a64-acr))
          (reg "tests/regress/with_arena_vec_make_fastpath.aln")
-         (c2 (run-cmd (list "build/alien" "-O2" "--file" reg "--out-elf" bin)))
-         (r1 (if (fx= (car c2) 0) (run-cmd (list bin)) (cons 1 (cdr c2))))
-         (c3 (run-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" reg "--out-elf" bin-gc)))
-         (r2 (if (fx= (car c3) 0) (run-cmd (list bin-gc)) (cons 1 (cdr c3))))
-         (c3a (run-cmd (list "build/alien" "-O2" "--acr" "--file" reg "--out-elf" bin-acr)))
-         (r2a (if (fx= (car c3a) 0) (run-cmd (list bin-acr)) (cons 1 (cdr c3a))))
+         (c2 (run-rc-combined (list "build/alien" "-O2" "--file" reg "--out-elf" bin)))
+         (r1 (if (fx= (car c2) 0) (run-rc-combined (list bin)) (cons 1 (cdr c2))))
+         (c3 (run-rc-combined (list "build/alien" "-O2" "--gc-size" "65536" "--file" reg "--out-elf" bin-gc)))
+         (r2 (if (fx= (car c3) 0) (run-rc-combined (list bin-gc)) (cons 1 (cdr c3))))
+         (c3a (run-rc-combined (list "build/alien" "-O2" "--acr" "--file" reg "--out-elf" bin-acr)))
+         (r2a (if (fx= (car c3a) 0) (run-rc-combined (list bin-acr)) (cons 1 (cdr c3a))))
          (_wret (write-file ret-src (gc-retain-src)))
-         (c-ret (run-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" ret-src "--out-elf" bin-ret)))
-         (r-ret (if (fx= (car c-ret) 0) (run-cmd (list bin-ret)) (cons 1 (cdr c-ret))))
-         (r-irv1 (run-cmd (list "build/alien-ir-verify" "--arch" "x86-64" "--file" reg)))
-         (r-irv2 (run-cmd (list "build/alien-ir-verify" "--arch" "x86-64" "--file" sa)))
-         (r-irv3 (run-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--file" reg)))
-         (r-irv4 (run-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--file" sa)))
-         (c4 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" reg "--out-elf" bin-a64)))
-         (unm (run-cmd (list "uname" "-m")))
-         (q-chk (run-cmd (list "which" "qemu-aarch64")))
+         (c-ret (run-rc-combined (list "build/alien" "-O2" "--gc-size" "65536" "--file" ret-src "--out-elf" bin-ret)))
+         (r-ret (if (fx= (car c-ret) 0) (run-rc-combined (list bin-ret)) (cons 1 (cdr c-ret))))
+         (r-irv1 (run-rc-combined (list "build/alien-ir-verify" "--arch" "x86-64" "--file" reg)))
+         (r-irv2 (run-rc-combined (list "build/alien-ir-verify" "--arch" "x86-64" "--file" sa)))
+         (r-irv3 (run-rc-combined (list "build/alien-ir-verify" "--arch" "aarch64" "--file" reg)))
+         (r-irv4 (run-rc-combined (list "build/alien-ir-verify" "--arch" "aarch64" "--file" sa)))
+         (c4 (run-rc-combined (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" reg "--out-elf" bin-a64)))
+         (unm (run-rc-combined (list "uname" "-m")))
+         (q-chk (run-rc-combined (list "which" "qemu-aarch64")))
          (q-bin (if (fx= (car q-chk) 0) (trim-nl (cdr q-chk)) ""))
          (a64-native (and (fx= (car unm) 0) (fx>= (string-find (cdr unm) "aarch64" 0) 0)))
          (r3 (cond
                ((not (fx= (car c4) 0)) (cons 1 (cdr c4)))
-               (a64-native (run-cmd (list bin-a64)))
-               ((fx> (len q-bin) 0) (run-cmd (list q-bin bin-a64)))
+               (a64-native (run-rc-combined (list bin-a64)))
+               ((fx> (len q-bin) 0) (run-rc-combined (list q-bin bin-a64)))
                (t (progn (print "[SKIP] aarch64 runtime unavailable (no native aarch64 or qemu-aarch64); compile-only verified")
                          (cons 0 "PASS: a64-compile-only")))))
          (_ (cleanup-paths all-tmp))

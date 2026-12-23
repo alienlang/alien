@@ -22,15 +22,10 @@
 (import mvc.sync_broker :as sb)
 (import mvc.display :as disp)
 (import mvc.desktop :as desk)
+(import mvc_test_kit :only (err-p ok-p))
 
 (def- chk ((name str) (ok bool)) -> bool !io
   (if ok t (progn (print-err (cat "[FAIL] mvc_universal_test: " name)) nil)))
-
-(def- (err? a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Err _) t) ((res/Ok _) nil)))
-
-(def- (ok? a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Ok _) t) ((res/Err _) nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Universal Capabilities, Effects, Routing & defui-view
@@ -83,24 +78,24 @@
                                                  (null (u/universal-parse-id "+1"))
                                                  (null (u/universal-parse-id "01"))))
       (chk "web preflight blocks % in prefix, %2e dots & %2f/%5c/%00"
-        (and (err? (u/universal-web-preflight-path "/%61pi/v1/photos"))
-             (err? (u/universal-web-preflight-path "/photos/%2e%2e"))
-             (err? (u/universal-web-preflight-path "/a/%2E"))
-             (err? (u/universal-web-preflight-path "/photos/%2f.."))
-             (err? (u/universal-web-preflight-path "/photos/%5c"))
-             (err? (u/universal-web-preflight-path "/photos/%00"))
-             (err? (u/universal-web-preflight-path "/photos/1?x=1"))
-             (ok? (u/universal-web-preflight-path "/api/v1/photos"))))
-      (chk "bearer/session prefix overlap fails closed" (err? (u/universal-routes->bearer-scopes bad-rts)))
+        (and (err-p (u/universal-web-preflight-path "/%61pi/v1/photos"))
+             (err-p (u/universal-web-preflight-path "/photos/%2e%2e"))
+             (err-p (u/universal-web-preflight-path "/a/%2E"))
+             (err-p (u/universal-web-preflight-path "/photos/%2f.."))
+             (err-p (u/universal-web-preflight-path "/photos/%5c"))
+             (err-p (u/universal-web-preflight-path "/photos/%00"))
+             (err-p (u/universal-web-preflight-path "/photos/1?x=1"))
+             (ok-p (u/universal-web-preflight-path "/api/v1/photos"))))
+      (chk "bearer/session prefix overlap fails closed" (err-p (u/universal-routes->bearer-scopes bad-rts)))
       (chk "alienos app:// authority bound to expected-app"
-        (and (ok? (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://alienpic/photos/42"))
-             (err? (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://evil/photos/42"))))
+        (and (ok-p (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://alienpic/photos/42"))
+             (err-p (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://evil/photos/42"))))
       (chk "touch route blocks raw % and dot"
-        (and (err? (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/1%20"))
-             (err? (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/.."))))
+        (and (err-p (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/1%20"))
+             (err-p (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/.."))))
       (chk "round-trip build-path rejects > 2^52-1"
-        (and (ok? (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370495")))
-             (err? (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370496")))))
+        (and (ok-p (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370495")))
+             (err-p (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370496")))))
       (chk "layout-neutral :when omits false child completely"
         (and (fx= (len (ui/vnode-children v-off)) 1) (fx= (len (ui/vnode-children v-on)) 2)))
       (chk "paired :w and :h do not clobber each other"
@@ -172,14 +167,14 @@
       (chk "SSE round-trip parses SyncWireDelta" (match ev1 ((sy/SyncWireDelta _) t) (_ nil)))
       (chk "SSE id mismatch rejected" (match bad-id ((sy/SyncWireInvalid _) t) (_ nil)))
       (chk "duplicate JSON key rejected" (match bad-dup ((sy/SyncWireInvalid _) t) (_ nil)))
-      (chk "escaped \\u0000 rejected" (err? bad-nul))
-      (chk "JSON depth > 16 rejected" (err? bad-depth))
+      (chk "escaped \\u0000 rejected" (err-p bad-nul))
+      (chk "JSON depth > 16 rejected" (err-p bad-depth))
       (chk "unhydrated drops deltas until snapshot" (not (cdr a0)))
       (chk "contiguous seq=1 applies, duplicate drops" (and (cdr a1) (not (cdr a1-dup))))
-      (chk "corrupt tail recovers at last-seq (no stall)" (ok? c-rec))
-      (chk "gap blocks stale snapshot, accepts >= floor" (and (err? gap-stale) (ok? gap-ok)))
-      (chk "new-gen blocks old-gen and lagging new-gen" (and (err? gen-old) (err? gen-lag) (ok? gen-ok)))
-      (chk "SyncRevoked blocks apply-snapshot & rollback reauth" (and (err? rev-snap) (err? rev-back) (ok? rev-ok)))
+      (chk "corrupt tail recovers at last-seq (no stall)" (ok-p c-rec))
+      (chk "gap blocks stale snapshot, accepts >= floor" (and (err-p gap-stale) (ok-p gap-ok)))
+      (chk "new-gen blocks old-gen and lagging new-gen" (and (err-p gen-old) (err-p gen-lag) (ok-p gen-ok)))
+      (chk "SyncRevoked blocks apply-snapshot & rollback reauth" (and (err-p rev-snap) (err-p rev-back) (ok-p rev-ok)))
       (chk "PendingMutation keeps expected-ver" (fx= (sy/pendingmutation-expected-ver m1) 3))
       (chk "403 forbidden quarantines 1 entry without wiping others"
         (and (fx= (len (sy/syncoutbox-pending ob-q)) 1) (fx= (len (sy/syncoutbox-rejected ob-q)) 1)))
@@ -215,21 +210,21 @@
          (_ (sb/sync-broker-stop b)))
     (and
       (chk "gen mismatch attach emits SyncSubResync(2, 2)"
-        (and (ok? a-old)
+        (and (ok-p a-old)
              (match ev-old ((sb/SyncSubResync ch mg ms) (and (equal ch "feed") (fx= mg 2) (fx= ms 2))) (_ nil))))
-      (chk "sweep rejects db-gen < broker-gen fail-closed" (err? sw-bad))
+      (chk "sweep rejects db-gen < broker-gen fail-closed" (err-p sw-bad))
       (chk "same-gen sweep clears stale ring & advances seq"
-        (and (ok? sw-ok) (fx= (sb/syncbrokerinfo-seq info) 10)
+        (and (ok-p sw-ok) (fx= (sb/syncbrokerinfo-seq info) 10)
              (fx> (sb/syncbrokerinfo-ring-oldest info) (sb/syncbrokerinfo-ring-newest info))))
       (chk "revoked principal-key blocked from minting grant" (not mint-after))
       (chk "uid=0 grant rejected fail-closed"
-        (err? (sb/sync-grant-make "grant-uid0-01234567" 0 1 "jwt:jti-0" "feed" 1 0 2000 1500)))
+        (err-p (sb/sync-grant-make "grant-uid0-01234567" 0 1 "jwt:jti-0" "feed" 1 0 2000 1500)))
       (chk "outbox rejects same idem-key with different body-hash"
         (let* ((o0 (sy/sync-outbox-new-os 7 1))
                (ma (sy/make-pendingmutation 7 1 "idem-dup1" "hash-A" "like" 'set-state 1 1 "{\"a\":1}" 100))
                (mb (sy/make-pendingmutation 7 1 "idem-dup1" "hash-B" "like" 'set-state 1 1 "{\"a\":2}" 101))
                (o1 (match (sy/sync-outbox-enqueue o0 ma) ((res/Ok o) o) (_ o0))))
-          (err? (sy/sync-outbox-enqueue o1 mb)))))))
+          (err-p (sy/sync-outbox-enqueue o1 mb)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. DisplayList Presenter & Native Desktop DiskDb Persistence
@@ -283,10 +278,10 @@
              ((res/Ok f2) (not (equal (disp/displayframe-fingerprint f1) (disp/displayframe-fingerprint f2))))
              (_ nil)))
           (_ nil)))
-      (chk "tree depth > 126 refused" (err? too-deep))
+      (chk "tree depth > 126 refused" (err-p too-deep))
       (chk "compact decoder rejects oversized viewport, negative geom, OOB hit-idx"
-        (and (err? bad-vp) (err? bad-neg) (err? bad-hit)))
-      (chk "desktop refuses non-empty manifest-less dir fail-closed" (err? partial-res))
+        (and (err-p bad-vp) (err-p bad-neg) (err-p bad-hit)))
+      (chk "desktop refuses non-empty manifest-less dir fail-closed" (err-p partial-res))
       (chk "desktop skips pixels on fp hit while updating hit-bindings" desk-ok))))
 
 ;; Regression: sync outbox purge wraparound, invalid resync cursor bricking, broker sweep bounds, and dead-broker RPCs.
@@ -306,9 +301,9 @@
     (and (chk "sync-outbox-purge at 2^60-1 stays positive" (fx= (sy/syncoutbox-session-gen ob1) 1))
          (chk "out-of-range SyncWireResync does not brick cursor snapshot" snap-ok)
          (chk "sync-broker-sweep rejects out-of-range gen/seq without poisoning"
-           (and (err? bad-sw) (fx= (sb/syncbrokerinfo-gen inf) 1) (fx= (sb/syncbrokerinfo-seq inf) 0)))
+           (and (err-p bad-sw) (fx= (sb/syncbrokerinfo-gen inf) 1) (fx= (sb/syncbrokerinfo-seq inf) 0)))
          (chk "dead sync-broker RPCs fast-fail without deadlock"
-           (and (err? dead-sw) (fx= (sb/syncbrokerinfo-gen dead-inf) 0))))))
+           (and (err-p dead-sw) (fx= (sb/syncbrokerinfo-gen dead-inf) 0))))))
 
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
   (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))

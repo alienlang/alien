@@ -14,22 +14,7 @@
 (import mvc.controller :as ctrl)
 (import mvc.router :as router)
 (import mvc.telemetry_core :as tc)
-
-;; Fail loudly with label if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; True iff r is an Ok result.
-(def- (ok-p a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Ok _) t) ((res/Err _) nil)))
-
-;; True iff r is an Err result.
-(def- (err-p a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err _) t)))
-
-;; True iff needle appears in s.
-(def- has-p ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
+(import mvc_test_kit :only (chk chk-cases has-p rep-str err-p ok-p))
 
 ;; Build a synthetic WebReq for pure tests.
 (def- mk-req ((method str) (path str) (authority str) (headers (list (pair str str))) (peer str)) -> wt/WebReq
@@ -61,14 +46,6 @@
 (def- make-queues ((i i64) (n i64) (acc (list str))) -> (list str)
   (if (fx>= i n) (reverse acc) (make-queues (fx+ i 1) n (cons (cat "q" (str i)) acc))))
 
-;; Repeat string s n times into !strbuf.
-(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
-
-;; Repeat string s n times.
-(def- rep-str ((s str) (n i64)) -> str
-  (rep-loop s n (strbuf-new (fx* n (len s)))))
-
 ;; ---------------------------------------------------------------------------
 ;; 1. Router RouteDoc Retention & Pre-Otel Normalization
 ;; ---------------------------------------------------------------------------
@@ -81,37 +58,28 @@
      (let ((docs (router/mvcroutes-docs rts)))
        (and
          (chk "router docs len=4" (fx= (len docs) 4))
-         (chk "doc 0 pattern" (equal (tc/telemetry-route-pattern docs 0) "/"))
-         (chk "doc 1 pattern" (equal (tc/telemetry-route-pattern docs 1) "/posts/:id<i64>"))
-         (chk "doc 2 pattern" (equal (tc/telemetry-route-pattern docs 2) "/posts"))
-         (chk "doc 3 pattern" (equal (tc/telemetry-route-pattern docs 3) "/api/health"))
-         (chk "doc -1 unmatched" (equal (tc/telemetry-route-pattern docs -1) "__unmatched__"))
-         (chk "doc oob unmatched" (equal (tc/telemetry-route-pattern docs 99) "__unmatched__")))))))
+         (chk-cases
+           (list (vec "doc 0 pattern" 0 "/") (vec "doc 1 pattern" 1 "/posts/:id<i64>") (vec "doc 2 pattern" 2 "/posts")
+                 (vec "doc 3 pattern" 3 "/api/health") (vec "doc -1 unmatched" -1 "__unmatched__")
+                 (vec "doc oob unmatched" 99 "__unmatched__"))
+           (lambda ((i i64)) -> str (tc/telemetry-route-pattern docs i))))))))
 
 ;; Verify pre-otel HTTP method (10) and status class (6) closed-domain normalization.
 (def- test-normalization () -> bool
   (and
-    (chk "norm GET" (equal (tc/telemetry-norm-method "GET") "GET"))
-    (chk "norm HEAD" (equal (tc/telemetry-norm-method "HEAD") "HEAD"))
-    (chk "norm POST" (equal (tc/telemetry-norm-method "POST") "POST"))
-    (chk "norm PUT" (equal (tc/telemetry-norm-method "PUT") "PUT"))
-    (chk "norm PATCH" (equal (tc/telemetry-norm-method "PATCH") "PATCH"))
-    (chk "norm DELETE" (equal (tc/telemetry-norm-method "DELETE") "DELETE"))
-    (chk "norm OPTIONS" (equal (tc/telemetry-norm-method "OPTIONS") "OPTIONS"))
-    (chk "norm TRACE" (equal (tc/telemetry-norm-method "TRACE") "TRACE"))
-    (chk "norm CONNECT" (equal (tc/telemetry-norm-method "CONNECT") "CONNECT"))
-    (chk "norm lower get -> other" (equal (tc/telemetry-norm-method "get") "__other__"))
-    (chk "norm PURGE -> other" (equal (tc/telemetry-norm-method "PURGE") "__other__"))
-    (chk "norm empty -> other" (equal (tc/telemetry-norm-method "") "__other__"))
-    (chk "status 101" (equal (tc/telemetry-status-to-class 101) "1xx"))
-    (chk "status 204" (equal (tc/telemetry-status-to-class 204) "2xx"))
-    (chk "status 302" (equal (tc/telemetry-status-to-class 302) "3xx"))
-    (chk "status 404" (equal (tc/telemetry-status-to-class 404) "4xx"))
-    (chk "status 503" (equal (tc/telemetry-status-to-class 503) "5xx"))
-    (chk "status 0 -> other" (equal (tc/telemetry-status-to-class 0) "__other__"))
-    (chk "status 99 -> other" (equal (tc/telemetry-status-to-class 99) "__other__"))
-    (chk "status 600 -> other" (equal (tc/telemetry-status-to-class 600) "__other__"))
-    (chk "status -1 -> other" (equal (tc/telemetry-status-to-class -1) "__other__"))))
+    (chk-cases
+      (list (vec "norm GET" "GET" "GET") (vec "norm HEAD" "HEAD" "HEAD") (vec "norm POST" "POST" "POST")
+            (vec "norm PUT" "PUT" "PUT") (vec "norm PATCH" "PATCH" "PATCH") (vec "norm DELETE" "DELETE" "DELETE")
+            (vec "norm OPTIONS" "OPTIONS" "OPTIONS") (vec "norm TRACE" "TRACE" "TRACE") (vec "norm CONNECT" "CONNECT" "CONNECT")
+            (vec "norm lower get -> other" "get" "__other__") (vec "norm PURGE -> other" "PURGE" "__other__")
+            (vec "norm empty -> other" "" "__other__"))
+      (lambda ((m str)) -> str (tc/telemetry-norm-method m)))
+    (chk-cases
+      (list (vec "status 101" 101 "1xx") (vec "status 204" 204 "2xx") (vec "status 302" 302 "3xx")
+            (vec "status 404" 404 "4xx") (vec "status 503" 503 "5xx") (vec "status 0 -> other" 0 "__other__")
+            (vec "status 99 -> other" 99 "__other__") (vec "status 600 -> other" 600 "__other__")
+            (vec "status -1 -> other" -1 "__other__"))
+      (lambda ((n i64)) -> str (tc/telemetry-status-to-class n)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. 50,000 Random-URL + 5,000 Random-Method Cardinality Flood & 15 Families

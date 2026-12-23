@@ -14,6 +14,7 @@
 (import dw.exec_window :as ew)
 (import dw.aql_exec_util :as au)
 (import dw.aql_exec_cd :as cd)
+(import dw_test_helpers :as th)
 
 ;; Raise on failed assertion with diagnostic label.
 (def- assert-true ((ok bool) (label str)) -> bool
@@ -155,14 +156,9 @@
 ;; Group 3: Multi-chunk DwStrDict round-trip across Snappy/LZMA/Zstd + hostile codec bomb guards.
 (def- test-codecs-and-multichunk-dict () -> bool
   (let* ((sbbf-t (s/dw-sbbf-make-table))
-         (sc (match (s/dw-make-schema "w5b_mc"
-                      (s/dw-pvec-from-list
-                        (list (s/make-dwcoldef "id" (s/DwI64) nil)
-                              (s/make-dwcoldef "sd" (s/DwStrDict) t)
-                              (s/make-dwcoldef "sv" (s/DwStrView) t)
-                              (s/make-dwcoldef "b" (s/DwBytes) t)))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (sc (th/schema-or-err "w5b_mc" (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                                              (s/make-dwcoldef "sd" (s/DwStrDict) t)
+                                              (s/make-dwcoldef "sv" (s/DwStrView) t) (s/make-dwcoldef "b" (s/DwBytes) t))))
          (st (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows sbbf-t sc (make-multi-rows 0 2500 (pvec-empty)) 0)) 0))
          (zs-rle100 (bytes-of (list 40 181 47 253 32 100 35 3 0 65) (strbuf-new 10)))
          (zs-bigwin (bytes-of (list 40 181 47 253 0 255 1 0 0) (strbuf-new 9)))

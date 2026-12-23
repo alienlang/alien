@@ -7,18 +7,8 @@
 ;;; AArch64 (qemu-aarch64, default and GC64K), and sandbox mode 2 via xa-jit-sandbox.
 
 (import sh :as sh)
-(import str :as s)
-
-;; Prints a PASS or FAIL line and returns 0 on pass or 1 on failure.
-(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) 0)
-    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
-
-;; Runs an external command and returns (ok . trimmed-output).
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (ck-indented run-bin))
 
 ;; Portable test source Part 1: bounded byte/JSON/string-find and string-eq-at/equal boundaries.
 (def- src-part1 () -> str
@@ -370,26 +360,24 @@
              (c-o2 (run-bin (list alien "-O2" "--verify-ir" "--file" src-p "--bin" b-o2)))
              (c-a64 (run-bin (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-p "--bin" b-a64)))
              (fails 0)
-             (fails (fx+ fails (ck (car c-o1) "build x86-64 -O1" (cdr c-o1))))
-             (fails (fx+ fails (ck (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
-             (fails (fx+ fails (ck (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
+             (fails (fx+ fails (ck-indented (car c-o1) "build x86-64 -O1" (cdr c-o1))))
+             (fails (fx+ fails (ck-indented (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
+             (fails (fx+ fails (ck-indented (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
              (r-o1 (if (car c-o1) (run-bin (list b-o1)) (cons nil "skip")))
              (r-o2 (if (car c-o2) (run-bin (list b-o2)) (cons nil "skip")))
              (r-64k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "65536")) (cons nil "skip")))
              (r-sb (run-bin (list "./build/alien-compiler" "--jit-aln" sb-p "--call" "main")))
-             (fails (fx+ fails (ck (car r-o1) "run x86-64 -O1" (cdr r-o1))))
-             (fails (fx+ fails (ck (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
-             (fails (fx+ fails (ck (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
-             (fails (fx+ fails (ck (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
+             (fails (fx+ fails (ck-indented (car r-o1) "run x86-64 -O1" (cdr r-o1))))
+             (fails (fx+ fails (ck-indented (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
+             (fails (fx+ fails (ck-indented (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
+             (fails (fx+ fails (ck-indented (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
              (q-bin (or (sh/find-qemu-aarch64)
-                        (let ((h (sh/getenv "HOME")))
-                          (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                            (cat h "/bin/qemu-aarch64") nil))))
+                        (safe-home-exe (list "bin/qemu-aarch64"))))
              (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
                       (let* ((r-a64 (run-bin (list q-bin b-a64)))
                              (r-a64-64k (run-bin (list q-bin b-a64 "--gc-size" "65536")))
-                             (f1 (ck (and (car r-a64) (equal (cdr r-a64) (cdr r-o1))) "parity aarch64 == x86-64" (cdr r-a64)))
-                             (f2 (ck (and (car r-a64-64k) (equal (cdr r-a64-64k) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr r-a64-64k))))
+                             (f1 (ck-indented (and (car r-a64) (equal (cdr r-a64) (cdr r-o1))) "parity aarch64 == x86-64" (cdr r-a64)))
+                             (f2 (ck-indented (and (car r-a64-64k) (equal (cdr r-a64-64k) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr r-a64-64k))))
                         (fx+ fails (fx+ f1 f2)))
                       (progn (print "  [SKIP] qemu-aarch64 run: qemu-aarch64 not found") fails))))
         (if (fx= fails 0)

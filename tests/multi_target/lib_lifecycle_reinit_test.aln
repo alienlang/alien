@@ -31,41 +31,7 @@
 ;;;      closed under `ALIEN_NO_SKIP=1` when `qemu-aarch64` is missing.
 
 (import sh :as sh)
-(import str :as s)
-
-;; Record one [PASS]/[FAIL] check and return the updated failure count.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
-
-;; Emit an explicit [SKIP] line, or fail closed when ALIEN_NO_SKIP=1 is set.
-(def- skp ((msg str) (why str) (no-skip bool) (fail i64)) -> i64 !io
-  (if no-skip
-    (progn (print (cat "  [FAIL] " msg " (ALIEN_NO_SKIP=1): " why)) (fx+ fail 1))
-    (progn (print (cat "  [SKIP] " msg ": " why)) fail)))
-
-;; True when environment variable `ALIEN_NO_SKIP` is `"1"`.
-(def- no-skip-p () -> bool (!exec !try)
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_NO_SKIP:-}\"") "")))
-    (and (fx= (at r 0) 0) (equal (at r 1) "1"))))
-
-;; Locate `qemu-aarch64` or `qemu-aarch64-static` in PATH or `$HOME/bin`.
-(def- find-qemu-a64 () -> str (!fs-ro !exec !try)
-  (let ((p0 (sh/which "qemu-aarch64")))
-    (if (stringp p0)
-      p0
-      (let ((p1 (sh/which "qemu-aarch64-static")))
-        (if (stringp p1)
-          p1
-          (let* ((hr (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${HOME:-}\"") ""))
-                 (hm (if (fx= (at hr 0) 0) (at hr 1) ""))
-                 (c0 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64") ""))
-                 (c1 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64-static") "")))
-            (cond
-              ((and (fx> (len c0) 0) (sh/exec-p c0)) c0)
-              ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
-              (t ""))))))))
+(import mt_test_helpers :only (chk find-qemu-a64 no-skip-env-p skip-or-fail))
 
 ;; Count non-overlapping occurrences of `needle` in `hay` (tail-recursive, zero slice allocation).
 (def- count-sub-loop ((hay str) (needle str) (nlen i64) (pos i64) (acc i64)) -> i64
@@ -566,7 +532,7 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((_h (print "=== lib_lifecycle_reinit_test: --lib shutdown/re-init & init-retry verification ==="))
          (td (sh/mktemp-dir "alien-lib-reinit"))
-         (no-skip (no-skip-p))
+         (no-skip (no-skip-env-p))
          (_w1 (write-file (cat td "/val_t.aln") (src-val-t)))
          (_w2 (write-file (cat td "/mon.aln") (src-mon)))
          (_w3 (write-file (cat td "/fut.aln") (src-fut)))
@@ -581,16 +547,16 @@
          (cc (sh/which "cc"))
          (f2 (if (stringp cc)
                (run-android-x64-shared td cc (run-arch-matrix td "x86-64" "x86-64-linux" cc "" opts lbls f1))
-               (skp "x86-64 live lifecycle/re-init matrix" "cc not found" no-skip f1)))
+               (skip-or-fail "x86-64 live lifecycle/re-init matrix" "cc not found" no-skip f1)))
          (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
          (qemu (find-qemu-a64))
          (f3 (cond
                ((and (stringp a64-cc) (fx> (len qemu) 0))
                 (run-arch-matrix td "aarch64" "aarch64-linux" a64-cc qemu opts lbls f2))
                ((fx> (len qemu) 0)
-                (skp "aarch64 live lifecycle/re-init matrix" "aarch64-linux-gnu-gcc not found" nil f2))
+                (skip-or-fail "aarch64 live lifecycle/re-init matrix" "aarch64-linux-gnu-gcc not found" nil f2))
                (t
-                (skp "aarch64 live lifecycle/re-init matrix" "qemu-aarch64 not found" no-skip f2))))
+                (skip-or-fail "aarch64 live lifecycle/re-init matrix" "qemu-aarch64 not found" no-skip f2))))
          (_rm (sh/rm-rf td)))
     (if (fx= f3 0)
       (progn (print "=== lib_lifecycle_reinit_test: ALL PASSED ===") 0)

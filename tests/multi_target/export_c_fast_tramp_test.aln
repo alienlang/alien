@@ -12,40 +12,13 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print its PASS/FAIL line.
-(def ft-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Print a SKIP line for a check that needs a missing optional tool and leave the counters unchanged.
-(def ft-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import mt_test_helpers :only (ok-marker-p run-log-cmd-rc tally-check tally-skip user-mt-tmpdir))
 
 ;; Print the final summary and return 0 when every check passed, else 1.
 (def ft-summary ((st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== export_c_fast_tramp_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run a command and return (rc stdout stderr), printing output to stderr when rc is non-zero.
-(def ft-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec cmd ""))
-         (rc (nth 0 res)))
-    (if (not (fx= rc 0))
-      (print-err (cat "  [CMD rc=" (str rc) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
-
-;; Test whether a command result exited 0 and printed marker on stdout.
-(def ft-ok-marker-p ((res (list any)) (marker str)) -> bool
-  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
-
-;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when unset or empty.
-(def ft-user-tmp-dir () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
 
 ;; Build an Alien library source covering scenarios 1-4 (leaf scalar, err_active, fast->reent->fast, fast catch arena).
 (def ft-lib-src () -> str
@@ -317,29 +290,29 @@
          (cmd (if (fx> (len pfx) 0)
                 (list alien "--target" target "--out-obj" obj "--lib" "--lib-prefix" pfx "--file" src)
                 (list alien "--target" target "--out-obj" obj "--lib" "--file" src)))
-         (r0 (ft-run (cat "compile " tag) cmd))
-         (st1 (ft-check st0 (cat "S5-compile-" tag) (fx= (nth 0 r0) 0)))
+         (r0 (run-log-cmd-rc (cat "compile " tag) cmd))
+         (st1 (tally-check st0 (cat "S5-compile-" tag) (fx= (nth 0 r0) 0)))
          (raw (sh/read-file-or obj ""))
          ;; mt2's unified v2 trampoline supersedes W2's leaf-pure clone naming scheme, so verify the
          ;; W1/W2 err_active data symbol is present and the private trampoline labels are stripped
          ;; (user-visible Alien function names and exports are still present via mt2's .symtab path).
-         (st2 (ft-check st1 (cat "S5-raw-strtab-" tag)
+         (st2 (tally-check st1 (cat "S5-raw-strtab-" tag)
                 (and (s/contains raw "leaf-id")
                      (s/contains raw "helper-sq")
                      (s/contains raw "rt_lib_err_active")
                      (not (s/contains raw ".Ltramp_"))
                      (not (s/contains raw ".Lrt_lib_enter_"))))))
     (if (null (sh/which "readelf"))
-      (ft-skip st2 (cat "S5-readelf-" tag) "readelf")
-      (let* ((rr (ft-run (cat "readelf " tag) (list "readelf" "-sW" obj)))
+      (tally-skip st2 (cat "S5-readelf-" tag) "readelf")
+      (let* ((rr (run-log-cmd-rc (cat "readelf " tag) (list "readelf" "-sW" obj)))
              (ok (and (fx= (nth 0 rr) 0)
                       (s/contains (nth 1 rr) "leaf_id")
                       (s/contains (nth 1 rr) "entry_fn"))))
-        (ft-check st2 (cat "S5-readelf-symtab-" tag) ok)))))
+        (tally-check st2 (cat "S5-readelf-symtab-" tag) ok)))))
 
 ;; Entrypoint: run scenarios 1-4 live on x86-64 (when gcc is available) and scenario 5 on x86-64 + AArch64.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((user-tmp (ft-user-tmp-dir))
+  (let* ((user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_fast_tramp_test")))
     (if (null resolved)
       (progn
@@ -359,30 +332,30 @@
                (full-src (cat tmp "/ft_full.aln"))
                (a64-obj (cat tmp "/ft_full_a64.o"))
                (_wf (write-file full-src (ft-lib-src)))
-               (ra64 (ft-run "compile full a64" (list alien "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--file" full-src)))
-               (st5a (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+               (ra64 (run-log-cmd-rc "compile full a64" (list alien "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--file" full-src)))
+               (st5a (tally-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
                ;; Neon-4 R37: verify x86-64-linux-android (tc-r15) compiles bytes-find-json-special (op 179 paddb-xx)
                ;; without colliding with Win64 stack probe (op 180).
                (p179-src (cat tmp "/op179_android.aln"))
                (p179-obj (cat tmp "/op179_android.o"))
                (_w179 (write-file p179-src
                         "(def scan-js ((s str)) -> i64 (bytes-find-json-special s 0 (len s)))\n(export-c \"scan_js\" scan-js ((s c-str)) -> i64)\n"))
-               (r179 (ft-run "compile op179 android-x64"
+               (r179 (run-log-cmd-rc "compile op179 android-x64"
                        (list alien "--target" "x86-64-linux-android" "--out-obj" p179-obj "--lib" "--file" p179-src)))
-               (st5 (ft-check st5a "S6-x86-64-android-paddb-op179-compiles" (fx= (nth 0 r179) 0)))
+               (st5 (tally-check st5a "S6-x86-64-android-paddb-op179-compiles" (fx= (nth 0 r179) 0)))
                ;; Live x86-64 C host checks for scenarios 1-4
                (st6 (if (null (sh/which "gcc"))
-                      (ft-skip st5 "S1-4-live-x86-64-host-checks" "gcc")
+                      (tally-skip st5 "S1-4-live-x86-64-host-checks" "gcc")
                       (let* ((x64-obj (cat tmp "/ft_full_x64.o"))
                              (x64-obj-g (cat tmp "/ft_full_x64_g.o"))
                              (host-c (cat tmp "/ft_host.c"))
                              (host-exe (cat tmp "/ft_host"))
                              (_wc (write-file host-c (ft-host-c)))
-                             (rx64 (ft-run "compile full x64" (list alien "--target" "x86-64-linux" "--out-obj" x64-obj "--lib" "--file" full-src)))
-                             (s5a (ft-check st5 "S1-4-x86-64-full-obj-compiles" (fx= (nth 0 rx64) 0)))
+                             (rx64 (run-log-cmd-rc "compile full x64" (list alien "--target" "x86-64-linux" "--out-obj" x64-obj "--lib" "--file" full-src)))
+                             (s5a (tally-check st5 "S1-4-x86-64-full-obj-compiles" (fx= (nth 0 rx64) 0)))
                              (has-oc (not (null (sh/which "objcopy"))))
                              (roc (if (and (fx= (nth 0 rx64) 0) has-oc)
-                                    (ft-run "objcopy globalize rt_lib_err_active"
+                                    (run-log-cmd-rc "objcopy globalize rt_lib_err_active"
                                       (list "objcopy" "--globalize-symbol=rt_lib_err_active" x64-obj x64-obj-g))
                                     rx64))
                              (link-obj (if (and has-oc (fx= (nth 0 roc) 0)) x64-obj-g x64-obj))
@@ -390,16 +363,16 @@
                                         (list "gcc" "-std=gnu11" "-O2" "-Wall" "-DCHECK_ERR_ACTIVE" "-o" host-exe host-c link-obj "-lm" "-pthread")
                                         (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" host-exe host-c link-obj "-lm" "-pthread")))
                              (rgcc (if (fx= (nth 0 rx64) 0)
-                                     (ft-run "gcc ft_host" gcc-cmd)
+                                     (run-log-cmd-rc "gcc ft_host" gcc-cmd)
                                      rx64))
                              (rrun (if (fx= (nth 0 rgcc) 0)
-                                     (ft-run "run ft_host" (list "timeout" "60" host-exe))
+                                     (run-log-cmd-rc "run ft_host" (list "timeout" "60" host-exe))
                                      rgcc))
-                             (s5b (ft-check s5a "S1-leaf-boundary-fallback-and-fx-wrap" (ft-ok-marker-p rrun "SCEN1_OK")))
-                             (s5c (ft-check s5b "S2-err-active-transition-and-mt-detach" (ft-ok-marker-p rrun "SCEN2_OK")))
-                             (s5d (ft-check s5c "S3-fast-reent-fast-tc-slot-restoration" (ft-ok-marker-p rrun "SCEN3_OK")))
-                             (s5e (ft-check s5d "S4-fast-catch-nested-arena-unwind-no-leak" (ft-ok-marker-p rrun "SCEN4_OK"))))
-                        (ft-check s5e "S1-4-clean-detach-and-shutdown" (ft-ok-marker-p rrun "ALL_LIVE_OK")))))
+                             (s5b (tally-check s5a "S1-leaf-boundary-fallback-and-fx-wrap" (ok-marker-p rrun "SCEN1_OK")))
+                             (s5c (tally-check s5b "S2-err-active-transition-and-mt-detach" (ok-marker-p rrun "SCEN2_OK")))
+                             (s5d (tally-check s5c "S3-fast-reent-fast-tc-slot-restoration" (ok-marker-p rrun "SCEN3_OK")))
+                             (s5e (tally-check s5d "S4-fast-catch-nested-arena-unwind-no-leak" (ok-marker-p rrun "SCEN4_OK"))))
+                        (tally-check s5e "S1-4-clean-detach-and-shutdown" (ok-marker-p rrun "ALL_LIVE_OK")))))
                (rc (ft-summary st6)))
           (if (and (fx= rc 0) own)
             (sh/rm-rf tmp)

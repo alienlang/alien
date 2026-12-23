@@ -3,9 +3,7 @@
 (import result :as res)
 (import web.html :as html)
 (import web.types :as wt)
-
-;; Report the first broken invariant.
-(def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+(import mvc_test_kit :only (check))
 
 ;; Convert a test success branch into its value.
 (def- (must a) ((x (res/Result a mc/MailErr))) -> a

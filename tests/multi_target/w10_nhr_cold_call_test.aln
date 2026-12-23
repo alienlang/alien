@@ -9,6 +9,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (check-ok))
 
 ;; The regression source whose functions this test inspects (xfn_N numbers its definitions in order).
 (def- w10t-src () -> str "tests/regress/w/w10_nhr_cold_call.aln")
@@ -49,11 +50,6 @@
              (e (string-find b "\n\n" 0)))
         (if (fx< e 0) b (sub b 0 e))))))
 
-;; Prints one PASS/FAIL line and returns `ok`.
-(def- w10t-check ((label str) (ok bool)) -> bool !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") label))
-  ok)
-
 ;; True when any single disassembly line in `ls` emits a direct `call` to a user symbol (`<xfn_...>` with no `+0x` offset).
 (def- w10t-has-user-call-p ((ls (list str))) -> bool
   (cond
@@ -73,7 +69,7 @@
 (def- w10t-lane ((src str) (tag str) (opt str) (tmp str) (od (? str))) -> bool (!io !exec)
   (let* ((obj (cat tmp "/w10c_" tag opt ".o"))
          (c (sh/exec-cmd (list "./build/alien" opt "--file" src "--out-obj" obj) ""))
-         (built (w10t-check (cat "w10 nhr + cold call (" tag "): " opt " compiles with no counted-frame error")
+         (built (check-ok (cat "w10 nhr + cold call (" tag "): " opt " compiles with no counted-frame error")
                   (and (= (at c 0) 0) (not (s/contains (at c 2) "counted GC frame"))))))
     (cond
       ((not built) (progn (print-err (at c 2)) nil))
@@ -81,11 +77,11 @@
       (t
        (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
               (dis (at d 1))
-              (a (w10t-check (cat "w10 nhr (" tag "): " opt " frameless no-heap-regs loop unlocks r12/r13")
+              (a (check-ok (cat "w10 nhr (" tag "): " opt " frameless no-heap-regs loop unlocks r12/r13")
                    (and (= (at d 0) 0) (w10t-unlocked-p dis "xfn_2"))))
-              (b (w10t-check (cat "w10 nhr (" tag "): " opt " no-heap-regs loop with a cold-block call unlocks r12/r13")
+              (b (check-ok (cat "w10 nhr (" tag "): " opt " no-heap-regs loop with a cold-block call unlocks r12/r13")
                    (w10t-unlocked-p dis "xfn_3")))
-              (p (w10t-check (cat "w10 nhr (" tag "): " opt " allocating function keeps r12/r13 pinned")
+              (p (check-ok (cat "w10 nhr (" tag "): " opt " allocating function keeps r12/r13 pinned")
                    (let ((b4 (w10t-body dis "xfn_4")))
                      (and (fx> (len b4) 0) (not (s/contains b4 "%r12,-0x")))))))
          (and a b p))))))
@@ -129,12 +125,13 @@
          (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" src "--bin" e2) ""))
          (r1 (if (= (at c1 0) 0) (sh/exec-cmd (list e1 "--call" "main") "") c1))
          (r2 (if (= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main") "") c2)))
-    (w10t-check "Wave 62 w154-cca-scan lset guard: out-of-loop exit neg + in-loop diamond pos + -O1==-O2 parity"
+    (check-ok "Wave 62 w154-cca-scan lset guard: out-of-loop exit neg + in-loop diamond pos + -O1==-O2 parity"
       (and (= (at dm 0) 0) (fx> (len b-neg) 0) (not (s/contains b-neg "(attrs cold)"))
            (fx> (len b-pos) 0) (s/contains b-pos "(attrs cold)")
            (= (at c1 0) 0) (= (at c2 0) 0) (= (at r1 0) 0) (= (at r2 0) 0)
            (equal (at r1 1) (at r2 1)) (s/contains (at r1 1) "(56 140)")))))
 
+;; Suite entrypoint: run the W10 no-heap-return cold-call checks; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (if (not (sh/exec-p "./build/alien"))
     (progn (print "[FAIL] w10 nhr cold-call test requires build/alien") 1)
@@ -144,7 +141,7 @@
            (od (sh/which "objdump"))
            (o1 (w10t-lane (w10t-src) "reg" "-O1" tmp od))
            (c2 (let ((r (sh/exec-cmd (list "./build/alien" "-O2" "--file" (w10t-src) "--out-obj" (cat tmp "/w10c_reg-O2.o")) "")))
-                 (w10t-check "w10 nhr + cold call (reg): -O2 compiles with no counted-frame error"
+                 (check-ok "w10 nhr + cold call (reg): -O2 compiles with no counted-frame error"
                    (and (= (at r 0) 0) (not (s/contains (at r 2) "counted GC frame"))))))
            (d1 (w10t-lane dyn "dyn" "-O1" tmp od))
            (d2 (w10t-lane dyn "dyn" "-O2" tmp od))
@@ -154,13 +151,13 @@
            (cb2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" dyn "--bin" b2) ""))
            (rb1 (if (= (at cb1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") cb1))
            (rb2 (if (= (at cb2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") cb2))
-           (par (w10t-check "w10 nhr + cold call (dyn): -O1 == -O2 runtime parity"
+           (par (check-ok "w10 nhr + cold call (dyn): -O1 == -O2 runtime parity"
                   (and (= (at cb1 0) 0) (= (at cb2 0) 0) (= (at rb1 0) 0) (= (at rb2 0) 0)
                        (fx> (len (at rb1 1)) 10) (equal (at rb1 1) (at rb2 1)))))
            (iv (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" (w10t-src)) "")))
-                 (w10t-check "w10 nhr + cold call (reg): alien-ir-verify --file" (= (at r 0) 0))))
+                 (check-ok "w10 nhr + cold call (reg): alien-ir-verify --file" (= (at r 0) 0))))
            (ivd (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" dyn) "")))
-                  (w10t-check "w10 nhr + cold call (dyn): alien-ir-verify --file" (= (at r 0) 0))))
+                  (check-ok "w10 nhr + cold call (dyn): alien-ir-verify --file" (= (at r 0) 0))))
            (w62 (w10t-w154-lset-check tmp)))
       (sh/rm-rf tmp)
       (if (and o1 c2 d1 d2 par iv ivd w62) 0 1))))

@@ -20,25 +20,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Record one check result into a (pass . fail) counter pair and print its PASS/FAIL line.
-(def lfp-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Print a SKIP line for a check that needs a missing optional tool and leave the counters unchanged.
-(def lfp-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
-
-;; Run a command and return (rc stdout stderr), echoing both streams to stderr when rc is non-zero.
-(def lfp-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec cmd ""))
-         (rc (nth 0 res)))
-    (if (not (fx= rc 0))
-      (print-err (cat "  [CMD rc=" (str rc) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
+(import mt_test_helpers :only (any-substr-p norm-hex0 run-log-cmd-rc sym-row tally-check tally-skip user-mt-tmpdir))
 
 ;; Return the value following flag in args, or fallback when the flag is absent or last.
 (def lfp-flag ((args (list str)) (flag str) (fallback str)) -> str
@@ -46,11 +28,6 @@
     ((or (null args) (null (cdr args))) fallback)
     ((equal (car args) flag) (car (cdr args)))
     (t (lfp-flag (cdr args) flag fallback))))
-
-;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when unset or empty.
-(def lfp-user-tmp-dir () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
 
 ;; Exports that must get the TC-free leaf entry (including Tier-1 f64 pure leaf `gen_fadd`).
 (def lfp-leaf-syms () -> (list str)
@@ -107,15 +84,8 @@
 (def lfp-any-contains-p ((xs (list str)) (ns (list str))) -> bool
   (cond
     ((null xs) nil)
-    ((lfp-line-has-any-p (car xs) ns) t)
+    ((any-substr-p (car xs) ns) t)
     (t (lfp-any-contains-p (cdr xs) ns))))
-
-;; Report whether line contains any needle of ns.
-(def lfp-line-has-any-p ((line str) (ns (list str))) -> bool
-  (cond
-    ((null ns) nil)
-    ((s/contains line (car ns)) t)
-    (t (lfp-line-has-any-p line (cdr ns)))))
 
 ;; True when a line loads a RIP-relative global into `%r11` (GNU `(%rip),%r11` or LLVM `(%rip), %r11`).
 (def- lfp-rip-r11-p ((ln str)) -> bool
@@ -172,12 +142,12 @@
 ;; Fold one Tier-2 frameless-leaf check per symbol into the counters.
 (def lfp-t2-checks ((st (pair i64 i64)) (lines (list str)) (syms (list str))) -> (pair i64 i64) !io
   (if (null syms) st
-    (lfp-t2-checks (lfp-check st (cat "D1-tier2-frameless-leaf-" (car syms)) (lfp-t2-dis-ok-p lines (car syms))) lines (cdr syms))))
+    (lfp-t2-checks (tally-check st (cat "D1-tier2-frameless-leaf-" (car syms)) (lfp-t2-dis-ok-p lines (car syms))) lines (cdr syms))))
 
 ;; Fold one Wave 4A-3 framed stack-arg leaf check per symbol into the counters.
 (def lfp-stk-checks ((st (pair i64 i64)) (lines (list str)) (syms (list str))) -> (pair i64 i64) !io
   (if (null syms) st
-    (lfp-stk-checks (lfp-check st (cat "D1-w4a3-framed-stack-leaf-" (car syms)) (lfp-stk-dis-ok-p lines (car syms))) lines (cdr syms))))
+    (lfp-stk-checks (tally-check st (cat "D1-w4a3-framed-stack-leaf-" (car syms)) (lfp-stk-dis-ok-p lines (car syms))) lines (cdr syms))))
 
 ;; Fold one disassembly check per symbol into the counters.
 (def lfp-dis-checks ((st (pair i64 i64)) (lines (list str)) (syms (list str)) (leaf-p bool) (tag str))
@@ -185,7 +155,7 @@
   (if (null syms)
     st
     (lfp-dis-checks
-      (lfp-check st (cat tag (car syms))
+      (tally-check st (cat tag (car syms))
         (if leaf-p (lfp-leaf-dis-ok-p lines (car syms)) (lfp-gen-dis-ok-p lines (car syms))))
       lines (cdr syms) leaf-p tag)))
 
@@ -200,7 +170,7 @@
 (def lfp-marker-checks ((st (pair i64 i64)) (out str) (names (list str)) (tag str)) -> (pair i64 i64) !io
   (if (null names)
     st
-    (lfp-marker-checks (lfp-check st (cat tag (car names)) (s/contains out (cat (car names) "_OK"))) out (cdr names) tag)))
+    (lfp-marker-checks (tally-check st (cat tag (car names)) (s/contains out (cat (car names) "_OK"))) out (cdr names) tag)))
 
 ;; Scenario markers of the C host (excluding S10 when objcopy is unavailable).
 (def lfp-scenarios-base () -> (list str)
@@ -220,12 +190,12 @@
          (cmd (if lib-p
                 (list alien "--target" target "--out-obj" obj "--lib" "--file" src)
                 (list alien "--target" target "--out-obj" obj "--file" src)))
-         (r (lfp-run (cat "compile " target) cmd))
-         (st1 (lfp-check st (cat "T1-compiles-" target (if lib-p "-lib" "-standalone")) (fx= (nth 0 r) 0))))
+         (r (run-log-cmd-rc (cat "compile " target) cmd))
+         (st1 (tally-check st (cat "T1-compiles-" target (if lib-p "-lib" "-standalone")) (fx= (nth 0 r) 0))))
     (if (or (not x64-elf-p) (null objdump) (not (fx= (nth 0 r) 0)))
       st1
-      (let ((d (lfp-run (cat "objdump " target) (list objdump "-d" "--no-show-raw-insn" obj))))
-        (lfp-check st1 (cat "T1-no-leaf-entry-" target (if lib-p "-lib" "-standalone"))
+      (let ((d (run-log-cmd-rc (cat "objdump " target) (list objdump "-d" "--no-show-raw-insn" obj))))
+        (tally-check st1 (cat "T1-no-leaf-entry-" target (if lib-p "-lib" "-standalone"))
           (and (fx= (nth 0 d) 0) (lfp-no-leaf-p (s/split-lines (nth 1 d)) (lfp-leaf-syms))))))))
 
 ;; Extract disassembly lines of symbol `sym` from `objdump -d` output.
@@ -241,15 +211,12 @@
         (in-fn (lfp-fn-body (cdr lines) sym t (cons ln acc)))
         (t (lfp-fn-body (cdr lines) sym nil acc))))))
 
-;; Normalize a lowercase hex address token (strip optional `:` suffix, `0x` prefix, and leading zeros).
-(def- lfp-norm-hex0 ((s str)) -> str
-  (if (and (fx> (len s) 1) (s/starts-with s "0")) (lfp-norm-hex0 (sub s 1 (len s))) s))
-
+;; Normalize an objdump hex address token (trim, drop `:` and `0x`, strip leading zeros).
 (def- lfp-norm-hex ((tok str)) -> str
   (let* ((s0 (s/trim tok))
          (s1 (if (s/ends-with s0 ":") (sub s0 0 (fx- (len s0) 1)) s0))
          (s2 (if (s/starts-with s1 "0x") (sub s1 2 (len s1)) s1)))
-    (lfp-norm-hex0 s2)))
+    (norm-hex0 s2)))
 
 ;; Strip `# ...` comments from an x86-64 disassembly line.
 (def- lfp-strip-hash ((s str)) -> str
@@ -351,15 +318,9 @@
 (def- lfp-i64-to-hex ((n i64)) -> str
   (if (fx= n 0) "0" (lfp-i64-to-hex-loop n "")))
 
-;; Find the symbol table row ending with ` sym` and return accepted x86-64 PC32 relocation targets for `sym`.
-(def- lfp-find-sym-row ((rows (list str)) (sym str)) -> (? str)
-  (cond
-    ((null rows) nil)
-    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car rows))
-    (t (lfp-find-sym-row (cdr rows) sym))))
-
+;; Accepted x86-64 RIP-relative relocation spellings for data symbol `sym` (`sym-0x4` plus section+offset forms).
 (def- lfp-x64-sym-relocs ((table (list str)) (sym str)) -> (list str)
-  (let* ((row (lfp-find-sym-row table sym))
+  (let* ((row (sym-row table sym))
          (base (cat sym "-0x4")))
     (if (null row)
       (list base)
@@ -904,14 +865,14 @@
          (objdump (let ((v (sh/getenv "OBJDUMP")))
                     (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v (sh/which "objdump"))))
          (objcopy (let ((lo (sh/which "llvm-objcopy"))) (if (null lo) (sh/which "objcopy") lo)))
-         (u1 (lfp-run "leaf proof selftest" (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-leaf-selftest")))
-         (stu (lfp-check (cons 0 0) "U1-leaf-proof-selftest-hostile-ir" (and (fx= (nth 0 u1) 0) (s/contains (nth 1 u1) "OK"))))
-         (r0 (lfp-run "compile x86-64 --lib" (list alien "--target" "x86-64-linux" "--out-obj" obj "--lib" "--file" src)))
-         (st0 (lfp-check stu "C0-x86-64-lib-obj-compiles" (fx= (nth 0 r0) 0)))
+         (u1 (run-log-cmd-rc "leaf proof selftest" (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-leaf-selftest")))
+         (stu (tally-check (cons 0 0) "U1-leaf-proof-selftest-hostile-ir" (and (fx= (nth 0 u1) 0) (s/contains (nth 1 u1) "OK"))))
+         (r0 (run-log-cmd-rc "compile x86-64 --lib" (list alien "--target" "x86-64-linux" "--out-obj" obj "--lib" "--file" src)))
+         (st0 (tally-check stu "C0-x86-64-lib-obj-compiles" (fx= (nth 0 r0) 0)))
          (st1 (if (null objdump)
-                (lfp-skip st0 "D1-disassembly" "objdump")
-                (let* ((d (lfp-run "objdump" (list objdump "-d" "-r" "--no-show-raw-insn" obj)))
-                       (dt (lfp-run "objdump -t" (list objdump "-t" obj)))
+                (tally-skip st0 "D1-disassembly" "objdump")
+                (let* ((d (run-log-cmd-rc "objdump" (list objdump "-d" "-r" "--no-show-raw-insn" obj)))
+                       (dt (run-log-cmd-rc "objdump -t" (list objdump "-t" obj)))
                        (ls (s/split-lines (nth 1 d)))
                        (eb-relocs (lfp-x64-sym-relocs (s/split-lines (nth 1 dt)) "rt_lib_init_errbuf"))
                        (ie-body (lfp-fn-body ls "rt_lib_set_init_err" nil nil))
@@ -919,22 +880,22 @@
                        (ie-mut (lfp-inject-x64-trunc32 ie-body nil nil))
                        (ie-trunc-rej (and (car ie-mut) (not (lfp-init-err-order-p (cdr ie-mut) eb-relocs))))
                        (sd-ok (lfp-shutdown-gate-before-st-p (lfp-fn-body ls "rt_lib_shutdown" nil nil) t nil 1))
-                       (s1a0 (lfp-check
+                       (s1a0 (tally-check
                                (lfp-stk-checks (lfp-t2-checks (lfp-dis-checks (lfp-dis-checks st0 ls (lfp-leaf-syms) t "D1-leaf-entry-") ls (lfp-gen-syms) nil
                                  "D1-general-trampoline-") ls (lfp-t2-syms)) ls (lfp-stk-syms))
                                "D1-rt-lib-set-init-err-gate-before-write" ie-ok))
-                       (s1a (lfp-check s1a0 "D1-rt-lib-set-init-err-rejects-32bit-trunc" ie-trunc-rej))
-                       (s1b (lfp-check s1a "D1-rt-lib-shutdown-gate-before-state3" sd-ok))
-                       (ra (lfp-run "compile x86-64 --acr --lib" (list alien "--target" "x86-64-linux" "--acr" "--out-obj" acr-obj "--lib" "--file" src)))
-                       (s1c (lfp-check s1b "D1-acr-lib-obj-compiles" (fx= (nth 0 ra) 0))))
+                       (s1a (tally-check s1a0 "D1-rt-lib-set-init-err-rejects-32bit-trunc" ie-trunc-rej))
+                       (s1b (tally-check s1a "D1-rt-lib-shutdown-gate-before-state3" sd-ok))
+                       (ra (run-log-cmd-rc "compile x86-64 --acr --lib" (list alien "--target" "x86-64-linux" "--acr" "--out-obj" acr-obj "--lib" "--file" src)))
+                       (s1c (tally-check s1b "D1-acr-lib-obj-compiles" (fx= (nth 0 ra) 0))))
                   (if (not (fx= (nth 0 ra) 0))
                     s1c
-                    (let* ((da (lfp-run "objdump acr" (list objdump "-d" "-r" "--no-show-raw-insn" acr-obj)))
+                    (let* ((da (run-log-cmd-rc "objdump acr" (list objdump "-d" "-r" "--no-show-raw-insn" acr-obj)))
                            (lsa (s/split-lines (nth 1 da)))
                            (acr-sd-ok (lfp-shutdown-gate-before-st-p (lfp-fn-body lsa "rt_acr_lib_shutdown" nil nil) t t 2)))
-                      (lfp-check s1c "D1-acr-rt-lib-shutdown-gate-before-state3-and-m2" acr-sd-ok))))))
+                      (tally-check s1c "D1-acr-rt-lib-shutdown-gate-before-state3-and-m2" acr-sd-ok))))))
          (st2 (if (null gcc)
-                (lfp-skip st1 "L1/L2-live-c-host" "gcc")
+                (tally-skip st1 "L1/L2-live-c-host" "gcc")
                 (let* ((host-c (cat tmp "/lfp_host.c"))
                        (probe-obj (cat tmp "/lfp_x64_probe.o"))
                        (exe (cat tmp "/lfp_host"))
@@ -942,33 +903,33 @@
                        (_c (write-file host-c (lfp-host-c)))
                        (oc-rc (if (null objcopy)
                                 -1
-                                (nth 0 (lfp-run "objcopy globalize"
+                                (nth 0 (run-log-cmd-rc "objcopy globalize"
                                          (list objcopy "--globalize-symbol=rt_lib_set_init_err" obj probe-obj))))))
                   (if (and (not (null objcopy)) (not (fx= oc-rc 0)))
-                    (lfp-check st1 "L0-objcopy-globalize-rt-lib-set-init-err" nil)
+                    (tally-check st1 "L0-objcopy-globalize-rt-lib-set-init-err" nil)
                     (let* ((oc-ok (and (not (null objcopy)) (fx= oc-rc 0)))
                            (link-obj (if oc-ok probe-obj obj))
                            (pflag (if oc-ok (list "-DLFP_HAS_INIT_ERR_PROBE") nil))
-                           (rg (lfp-run "gcc host" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra") (append pflag (list "-o" exe host-c link-obj "-lm" "-pthread")))))
-                           (rs (lfp-run "gcc host sem" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-DLFP_SEM_ONLY") (append pflag (list "-o" exe-sem host-c link-obj "-lm" "-pthread")))))
-                           (s0 (lfp-check st1 "L0-c-host-builds" (and (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0))))
-                           (rr (if (fx= (nth 0 rg) 0) (lfp-run "run host" (list "timeout" "120" exe)) rg))
+                           (rg (run-log-cmd-rc "gcc host" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra") (append pflag (list "-o" exe host-c link-obj "-lm" "-pthread")))))
+                           (rs (run-log-cmd-rc "gcc host sem" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-DLFP_SEM_ONLY") (append pflag (list "-o" exe-sem host-c link-obj "-lm" "-pthread")))))
+                           (s0 (tally-check st1 "L0-c-host-builds" (and (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0))))
+                           (rr (if (fx= (nth 0 rg) 0) (run-log-cmd-rc "run host" (list "timeout" "120" exe)) rg))
                            (s1a (lfp-marker-checks s0 (nth 1 rr) (if oc-ok (lfp-scenarios) (lfp-scenarios-base)) "L1-"))
-                           (s1 (if oc-ok s1a (lfp-skip s1a "L1-S10_INIT_ERR_CLEAR_PROBE" "llvm-objcopy/objcopy")))
-                           (s2 (lfp-check s1 "L1-all-ok-exit-0" (and (fx= (nth 0 rr) 0) (s/contains (nth 1 rr) "ALL_OK"))))
-                           (rm (if (fx= (nth 0 rs) 0) (lfp-run "run host sem" (list "timeout" "120" exe-sem)) rs)))
-                      (lfp-check s2 "L2-semantics-only-all-ok" (and (fx= (nth 0 rm) 0) (s/contains (nth 1 rm) "ALL_OK"))))))))
+                           (s1 (if oc-ok s1a (tally-skip s1a "L1-S10_INIT_ERR_CLEAR_PROBE" "llvm-objcopy/objcopy")))
+                           (s2 (tally-check s1 "L1-all-ok-exit-0" (and (fx= (nth 0 rr) 0) (s/contains (nth 1 rr) "ALL_OK"))))
+                           (rm (if (fx= (nth 0 rs) 0) (run-log-cmd-rc "run host sem" (list "timeout" "120" exe-sem)) rs)))
+                      (tally-check s2 "L2-semantics-only-all-ok" (and (fx= (nth 0 rm) 0) (s/contains (nth 1 rm) "ALL_OK"))))))))
          (st3 (lfp-other-target st2 alien tmp src "aarch64-linux" t nil objdump))
          (st4 (lfp-other-target st3 alien tmp src "x86-64-linux-android" t nil objdump))
          (st5 (lfp-other-target st4 alien tmp src "x86-64-pc-windows-msvc" t nil objdump))
          (st5b (if (null objdump)
                  st5
                  (let* ((wobj (cat tmp "/lfp_x86-64-pc-windows-msvc_lib.o"))
-                        (dw (lfp-run "objdump win64" (list objdump "-d" "-r" "--no-show-raw-insn" wobj)))
+                        (dw (run-log-cmd-rc "objdump win64" (list objdump "-d" "-r" "--no-show-raw-insn" wobj)))
                         (lsw (s/split-lines (nth 1 dw)))
                         (wsd-ok (and (fx= (nth 0 dw) 0)
                                      (lfp-shutdown-gate-before-st-p (lfp-fn-body lsw "rt_lib_shutdown" nil nil) nil t 2))))
-                   (lfp-check st5 "D1-win64-rt-lib-shutdown-gate-before-state-m2" wsd-ok)))))
+                   (tally-check st5 "D1-win64-rt-lib-shutdown-gate-before-state-m2" wsd-ok)))))
     (lfp-other-target st5b alien tmp src "x86-64-linux" nil t objdump)))
 
 ;; Parse `BENCH <name> <ps>` lines of one bench run into acc (name -> list of picoseconds), keeping CHECKSUM last.
@@ -993,8 +954,8 @@
                        (ok bool)) -> (list any) (!io !exec)
   (if (fx<= r 0)
     (list bacc nacc ok)
-    (let* ((rb (if (null base-cmd) nil (lfp-run "bench base" base-cmd)))
-           (rn (lfp-run "bench new" new-cmd))
+    (let* ((rb (if (null base-cmd) nil (run-log-cmd-rc "bench base" base-cmd)))
+           (rn (run-log-cmd-rc "bench new" new-cmd))
            (ok2 (and ok (fx= (nth 0 rn) 0) (or (null rb) (fx= (nth 0 rb) 0))))
            (b2 (if (null rb) bacc (lfp-parse-bench (s/split-lines (nth 1 rb)) bacc)))
            (n2 (lfp-parse-bench (s/split-lines (nth 1 rn)) nacc)))
@@ -1031,15 +992,15 @@
          (_b (write-file bench-c (lfp-bench-c))))
     (if (null gcc)
       (progn (print "  [SKIP] bench: gcc not found") 0)
-      (let* ((rn (lfp-run "compile new" (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/bench_new.o") "--lib" "--file" src)))
+      (let* ((rn (run-log-cmd-rc "compile new" (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/bench_new.o") "--lib" "--file" src)))
              (rb (if (equal base-alien "")
                    nil
-                   (lfp-run "compile base" (list base-alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/bench_base.o") "--lib"
+                   (run-log-cmd-rc "compile base" (list base-alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/bench_base.o") "--lib"
                                             "--file" src))))
-             (gn (lfp-run "gcc new" (list gcc "-std=gnu11" "-O2" "-o" (cat tmp "/bench_new") bench-c (cat tmp "/bench_new.o") "-lm" "-pthread")))
+             (gn (run-log-cmd-rc "gcc new" (list gcc "-std=gnu11" "-O2" "-o" (cat tmp "/bench_new") bench-c (cat tmp "/bench_new.o") "-lm" "-pthread")))
              (gb (if (null rb)
                    nil
-                   (lfp-run "gcc base" (list gcc "-std=gnu11" "-O2" "-o" (cat tmp "/bench_base") bench-c (cat tmp "/bench_base.o") "-lm"
+                   (run-log-cmd-rc "gcc base" (list gcc "-std=gnu11" "-O2" "-o" (cat tmp "/bench_base") bench-c (cat tmp "/bench_base.o") "-lm"
                                         "-pthread"))))
              (pin (if (and (not (null taskset)) (not (equal cpu ""))) (list taskset "-c" cpu) nil))
              (new-cmd (append pin (list (cat tmp "/bench_new") n)))
@@ -1060,7 +1021,7 @@
 ;; Entrypoint: regression suite by default, paired microbenchmark with --bench.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (user-tmp (lfp-user-tmp-dir))
+         (user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_exportc_leaf_test")))
     (if (null resolved)
       (progn

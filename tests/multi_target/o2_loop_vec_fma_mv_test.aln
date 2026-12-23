@@ -17,40 +17,8 @@
 ;;;      AArch64 (`qemu-aarch64`), Wasm32 (`node`), and standalone `alien-ir-verify --file` (x86-64 & aarch64).
 ;;; Usage: [ALIEN=...] [IRV=...] [EVAL=...] ./tests/multi_target/o2_loop_vec_fma_mv_test.aln [work-dir]
 
-(import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a `[PASS]`/`[FAIL]` line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Runs argv and returns `(cons ok-p trimmed-output)`.
-(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))
-
-;; Extracts one function's AIR-L text from `air`, or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0) ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
-;; Counts occurrences of `pat` in `txt` from index `i`.
-(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find txt pat i)))
-    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
+(import mt_test_helpers :only (air-fn-slice ck count-of env-or join-path run-cmd))
 
 ;; Corpus part 1: f64-fma dot, deep Horner polynomial, dynamic same-vector panel AXPY, and 2x-unrolled FMA maps.
 (def- corpus-part1 () -> str
@@ -268,18 +236,18 @@
 
 ;; Checks AIR-L vectorization structure on every kernel in `air`.
 (def- check-ir ((air str)) -> i64 !io
-  (let* ((f-dot (func-text air "k-dot-fma"))
+  (let* ((f-dot (air-fn-slice air "k-dot-fma"))
          (dot-lf0 (let ((i (string-find f-dot "(block body_0_lf0 " 0))) (if (fx< i 0) f-dot (sub f-dot i (len f-dot)))))
-         (f-poly (func-text air "k-poly14-fma"))
-         (f-pan (func-text air "k-panel-fma"))
-         (f-u2s (func-text air "k-unr2-saxpy-fma"))
-         (f-t2 (func-text air "k-twolatch2-fma"))
-         (f-u2df (func-text air "__air_lam_k-unr2-dot-fma_rmv"))
-         (f-u2dm (func-text air "__air_lam_k-unr2-dot-ma_rmv"))
-         (f-mm (func-text air "__air_lam_k-mv-minmax-xy_rmv"))
-         (f-mm3 (func-text air "__air_lam_k-mv-minmax3-xyz_rmv"))
-         (f-cd (func-text air "__air_lam_k-mv-cdot_rmv"))
-         (f-dr (func-text air "__air_lam_k-mv-dualrhs_rmv")))
+         (f-poly (air-fn-slice air "k-poly14-fma"))
+         (f-pan (air-fn-slice air "k-panel-fma"))
+         (f-u2s (air-fn-slice air "k-unr2-saxpy-fma"))
+         (f-t2 (air-fn-slice air "k-twolatch2-fma"))
+         (f-u2df (air-fn-slice air "__air_lam_k-unr2-dot-fma_rmv"))
+         (f-u2dm (air-fn-slice air "__air_lam_k-unr2-dot-ma_rmv"))
+         (f-mm (air-fn-slice air "__air_lam_k-mv-minmax-xy_rmv"))
+         (f-mm3 (air-fn-slice air "__air_lam_k-mv-minmax3-xyz_rmv"))
+         (f-cd (air-fn-slice air "__air_lam_k-mv-cdot_rmv"))
+         (f-dr (air-fn-slice air "__air_lam_k-mv-dualrhs_rmv")))
     (fx+ (fx+ (fx+ (ck (and (fx> (len dot-lf0) 0) (fx= (count-of dot-lf0 "(l.alloc " 0 0) 0))
                        "ir: k-dot-fma fast loop unboxed (0 l.alloc)" (str (count-of dot-lf0 "(l.alloc " 0 0)))
                    (ck (and (fx> (count-of f-poly "(v f64 4)" 0 0) 0) (fx>= (count-of f-poly "(v.fma " 0 0) 28))

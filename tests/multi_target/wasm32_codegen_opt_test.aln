@@ -7,21 +7,13 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (report))
 
-;; Print one PASS/FAIL result line and return 0 on pass or 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Discover an executable on PATH or $HOME/bin without hardcoded user paths.
+;; Discover an executable on PATH or a vetted $HOME/bin without hardcoded user paths.
 (def- find-runtime ((name str)) -> (? str) (!io !fs-ro !exec)
   (let ((w (sh/which name)))
-    (if (not (null w))
-      w
-      (let* ((p (sh/exec-cmd (list "sh" "-c" (cat "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true")) ""))
-             (cand (s/trim (vec-ref p 1))))
-        (if (fx> (len cand) 0) cand nil)))))
+    (if (not (null w)) w (safe-home-exe (list (cat "bin/" name))))))
 
 ;; Part A of WASI/native parity fixture: br_table switches (raw i64 + tagged val/negative/non-fixnum), select diamonds,
 ;; unsigned narrow byte/u32 loads, NaN-exact f64 eq/ne checks, and swap-cycle loop edge copies.

@@ -3,6 +3,7 @@
 ;;; across x86-64 Linux, AArch64 Linux, x86-64 Windows MSVC, and Wasm32 (live C + Node).
 
 (import sh :as sh)
+(import mt_test_helpers :only (resolve-cmd))
 
 (def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
   (let* ((r (sh/exec-cmd argv ""))
@@ -15,13 +16,6 @@
 
 (def- assert-true ((cond-val bool) (msg str)) -> nil
   (if (not cond-val) (error (cat "ASSERT FAILED: " msg)) nil))
-
-(def- resolve-cmd ((name str)) -> str (!io !exec)
-  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " (cat name " 2>/dev/null"))) ""))
-         (out (vec-ref r 1)))
-    (if (and (= (vec-ref r 0) 0) (> (string-length out) 1))
-      (substring out 0 (- (string-length out) 1))
-      "")))
 
 (def- run-suite ((tmp str)) -> nil (!io !exec !fs)
   (let* ((src (cat tmp "/cbv_lib.aln"))

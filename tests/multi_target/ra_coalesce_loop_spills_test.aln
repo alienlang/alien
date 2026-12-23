@@ -8,28 +8,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Runs a binary and returns `(ok . trimmed-stdout)` (or `(nil . output)` on failure).
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (cons t (s/trim (at r 1)))
-      (cons nil (cat (at r 1) (at r 2))))))
+(import mt_test_helpers :only (ck count-lines-with env-or join-path run-cmd))
 
 ;; Corpus part 1: 4-lane accumulator loop with multi-exit boxing and hot/cold multi-param join walk.
 (def- corpus-part1 () -> str
@@ -205,12 +184,6 @@
         (cons ln acc)
         (take-back-to-pfx (cdr rev) pfx (cons ln acc))))))
 
-;; Counts lines in `xs` containing substring `sub`.
-(def- count-lines-with ((xs (list str)) (sub str) (acc i64)) -> i64
-  (if (null xs)
-    acc
-    (count-lines-with (cdr xs) sub (if (s/contains (car xs) sub) (fx+ acc 1) acc))))
-
 ;; Scans all backward-branch loops in `xs` and returns the loop holding the most `\tmul    ` instructions.
 (def- extract-hot-mul-loop ((xs (list str)) (seen (list str)) (best (list str)) (best-m i64)) -> (list str)
   (if (null xs)
@@ -363,8 +336,8 @@
   (let* ((b1 (cat pfx "_o1")) (b2 (cat pfx "_o2"))
          (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
          (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
-         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
-         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2))))))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2))))))
     (ck (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (car r1) (car r2) (fx> (len (cdr r1)) 0) (equal (cdr r1) (cdr r2)))
         lbl (cat "o1=" (cat (cdr r1) (cat " o2=" (cdr r2)))))))
 
@@ -492,15 +465,15 @@
            (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" r2-exe "--bin" b1) ""))
            (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" r2-exe "--bin" b2) ""))
            (ca (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" r2-exe "--bin" ba) ""))
-           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
-           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
-           (rsw (if (fx= (at c2 0) 0) (run-bin (list "env" "ALIEN_NO_HW_MEDIA=1" b2 "--call" "main")) (cons nil "no b2")))
+           (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rsw (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_HW_MEDIA=1" b2 "--call" "main")) (cons nil "no b2")))
            (qa (sh/which "qemu-aarch64"))
            (f-a64 (cond
                     ((not (fx= (at ca 0) 0)) (ck nil "repro2 aarch64 build" (cat (at ca 1) (at ca 2))))
                     ((or (not (stringp qa)) (fx= (len qa) 0))
                      (progn (print "[SKIP] repro2 u8-vec-macc-u8 aarch64 run: qemu-aarch64 not found") 0))
-                    (t (let ((ra (run-bin (list qa ba "--call" "main"))))
+                    (t (let ((ra (run-cmd (list qa ba "--call" "main"))))
                          (ck (and (car ra) (equal (cdr ra) "66066")) "repro2 u8-vec-macc-u8 aarch64 == 66066" (cdr ra))))))
            (f-run (fx+ f-a64
                     (fx+ (ck (and (car r1) (equal (cdr r1) "66066")) "repro2 u8-vec-macc-u8 x64 -O1 == 66066" (cdr r1))
@@ -522,7 +495,7 @@
       ((or (not (stringp qa)) (fx= (len qa) 0))
        (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0))
       (t
-       (let ((r1 (run-bin (list qa a1 "--call" "main"))) (r2 (run-bin (list qa a2 "--call" "main"))))
+       (let ((r1 (run-cmd (list qa a1 "--call" "main"))) (r2 (run-cmd (list qa a2 "--call" "main"))))
          (fx+ (ck (and (car r1) (equal (cdr r1) want)) "aarch64 -O1 qemu parity" (cdr r1))
               (ck (and (car r2) (equal (cdr r2) want)) "aarch64 -O2 qemu parity" (cdr r2))))))))
 
@@ -541,9 +514,9 @@
     (write-file src-p (cat (corpus-part1) (corpus-part2)))
     (let* ((c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" src-p "--bin" b1) ""))
            (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
-           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
-           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
-           (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--call" "main")) (cons nil "no b2")))
+           (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-cmd (list b2 "--gc-size" "65536" "--call" "main")) (cons nil "no b2")))
            (want (cdr r1))
            (non-empty (and (fx> (len want) 10) (s/contains want "|")))
            (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1) non-empty) "x86-64 -O1 --verify-ir build+run" want)

@@ -5,10 +5,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Print compilable fixture definitions, one per line.
-(def- fixture-source ((forms (list any))) -> str
-  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+(import mt_test_helpers :only (fixture-source run-expect))
 
 ;; Build f64 parser test cases (fast-path 0..15 digits, fallback 16..25 digits & e/E, errors).
 (def- f64-forms () -> (list any)
@@ -143,14 +140,6 @@
         (ffi-free-buf p 128)
         (if ok (progn (print "W8B_SIMD_F64FAST_OK") 0) 1)))))
 
-;; Run one subprocess and report full diagnostics on failure.
-(def- run ((label str) (cmd (list str)) (expected str)) -> bool (!io !exec)
-  (let* ((r (sys-exec cmd ""))
-         (ok (and (= (nth 0 r) 0) (or (equal expected "") (equal (s/trim (nth 1 r)) expected)))))
-    (if ok (print (cat "[PASS] " label))
-      (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
-    ok))
-
 ;; Canonicalize an x86-64 32-bit or 64-bit AT&T GPR name (`%eax`/`%rax`, `%r11d`/`%r11`) to its 64-bit register name.
 (def- gpr-canon ((r0 str)) -> str
   (let* ((r (if (and (fx> (len r0) 0) (equal (sub r0 0 1) "%")) (sub r0 1 (len r0)) r0))
@@ -228,7 +217,7 @@
     (if (null dump)
       (progn (print "[SKIP] x86-64 disassembly checks: objdump not found") t)
       (and
-        (run "x86-64 object compile"
+        (run-expect "x86-64 object compile"
           (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
         (let* ((dr (sys-exec (list dump "-d" "--disassemble=rt_ffi_scan_copy_json_str" obj) ""))
                (out (if (= (nth 0 dr) 0) (nth 1 dr) ""))
@@ -242,7 +231,7 @@
             (print "[PASS] disasm rt_ffi_scan_copy_json_str register-flow SSE2 imm splats (0x20/0x22/0x5c + neg checks)")
             (print-err "[FAIL] disasm rt_ffi_scan_copy_json_str register-flow SSE2 imm splats"))
           (and splat-ok
-               (run "disasm rt_ffi_scan_copy_json_str (frameless, 0 movsbq, 0 lea rip, 0 nopl, pcmpgtb, 0 rip->xmm)"
+               (run-expect "disasm rt_ffi_scan_copy_json_str (frameless, 0 movsbq, 0 lea rip, 0 nopl, pcmpgtb, 0 rip->xmm)"
                  (list "sh" "-c"
                        "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
                         printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
@@ -254,7 +243,7 @@
                         rip_cnt=$(printf '%s\\n' \"$out\" | grep -Ec '\\(%rip\\),%xmm' || true)
                         test \"$rip_cnt\" -eq 0 || { echo \"expected 0 RIP->xmm loads, got $rip_cnt\"; exit 1; }"
                        "sh" dump obj) "")))
-        (run "disasm rt_ffi_parse_f64_to (frameless + RIP table load + divsd + rt_d_pow10_16 template)"
+        (run-expect "disasm rt_ffi_parse_f64_to (frameless + RIP table load + divsd + rt_d_pow10_16 template)"
           (list "sh" "-c"
                 "out=$(\"$1\" -dr --disassemble=rt_ffi_parse_f64_to \"$2\") || exit 1
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_parse_f64_to>:' >/dev/null || exit 1
@@ -267,11 +256,11 @@
 
 ;; Cross-build and run on a given target and optimization level.
 (def- linux-mode ((src str) (out str) (target str) (opt str) (runner (list str))) -> bool (!io !exec)
-  (and (run (cat target " " opt " compile")
+  (and (run-expect (cat target " " opt " compile")
          (list "build/alien" opt "--target" target "--file" src "--out-elf" out) "")
        (if (null runner)
          (progn (print (cat "[SKIP] " target " " opt " run: qemu-aarch64 not found")) t)
-         (run (cat target " " opt " run") (append runner (list out)) "W8B_SIMD_F64FAST_OK"))))
+         (run-expect (cat target " " opt " run") (append runner (list out)) "W8B_SIMD_F64FAST_OK"))))
 
 ;; Execute full disassembly and multi-target parity suite inside a temporary directory.
 (def- run-suite ((tmp str)) -> bool (!io !fs !exec)
@@ -285,12 +274,12 @@
     (let* ((dis (check-disasm src obj))
            (x1 (linux-mode src o1 "x86-64-linux" "-O1" native-runner))
            (x2 (linux-mode src o2 "x86-64-linux" "-O2" native-runner))
-           (gc (and x2 (run "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W8B_SIMD_F64FAST_OK")))
+           (gc (and x2 (run-expect "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W8B_SIMD_F64FAST_OK")))
            (a1 (linux-mode src a64 "aarch64-linux" "-O1" arm-runner))
            (a2 (linux-mode src a64 "aarch64-linux" "-O2" arm-runner))
            (agc (if (null arm-runner)
                   (progn (print "[SKIP] AArch64 GC64K: qemu-aarch64 not found") t)
-                  (and a2 (run "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W8B_SIMD_F64FAST_OK")))))
+                  (and a2 (run-expect "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W8B_SIMD_F64FAST_OK")))))
       (and dis x1 x2 gc a1 a2 agc))))
 
 ;; Entrypoint: clean up temporary files on pass, retain on failure for diagnosis.

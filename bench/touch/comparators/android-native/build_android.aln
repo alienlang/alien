@@ -75,21 +75,18 @@
 ;; CLI entrypoint: parse optional output directory and run the Android comparator scaffold.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((specs (list (list "out" 'str "o" nil "Output directory for compiled jar (default: /tmp/pulse_feed_android_bench)")))
+         (usage (cli/format-usage "build_android.aln"
+                  "Cold and incremental kotlinc build timing scaffold for the Android comparator."
+                  specs))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
       (progn
         (print-err (cat "ERROR: " (cdr parsed)))
-        (print-err (cli/format-usage "build_android.aln"
-                     "Cold and incremental kotlinc build timing scaffold for the Android comparator."
-                     specs))
+        (print-err usage)
         2)
       (let ((opts (cdr parsed)))
         (if (get opts "help")
-          (progn
-            (print (cli/format-usage "build_android.aln"
-                     "Cold and incremental kotlinc build timing scaffold for the Android comparator."
-                     specs))
-            0)
+          (progn (print usage) 0)
           (let* ((pos (get opts "_pos"))
                  (out-flag (get opts "out")))
             (cond

@@ -8,12 +8,7 @@
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/obj_quoted_bignum_test.aln
 
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
-(def- qb-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+(import mt_test_helpers :only (tally-check))
 
 ;; Run `build/alien` with `args`, printing both streams when it fails; returns the `sys-exec` tuple.
 (def- qb-alien ((label str) (args (list str))) -> (list any) (!io !exec)
@@ -55,20 +50,20 @@
          (out (lambda (sfx) (sh/path-join tmp (cat name sfx))))
          (rs (qb-alien "static ELF" (list "--file" src "--bin" (funcall out ".bin"))))
          (ref (if (fx= (nth 0 rs) 0) (sys-exec (list (funcall out ".bin")) "") (list 1 "" "")))
-         (st1 (qb-check st (cat name ": static ELF prints the quoted BigInt") (equal (nth 1 ref) (qb-want nints))))
+         (st1 (tally-check st (cat name ": static ELF prints the quoted BigInt") (equal (nth 1 ref) (qb-want nints))))
          (ro (qb-alien "x86-64 --out-obj" (list "--file" src "--out-obj" (funcall out ".o"))))
-         (st2 (qb-check st1 (cat name ": x86-64 --out-obj builds") (fx= (nth 0 ro) 0)))
+         (st2 (tally-check st1 (cat name ": x86-64 --out-obj builds") (fx= (nth 0 ro) 0)))
          (ra (qb-alien "aarch64 --out-obj" (list "--file" src "--target" "aarch64-linux" "--out-obj" (funcall out ".a64.o"))))
-         (st3 (qb-check st2 (cat name ": aarch64-linux --out-obj builds") (fx= (nth 0 ra) 0))))
+         (st3 (tally-check st2 (cat name ": aarch64-linux --out-obj builds") (fx= (nth 0 ra) 0))))
     (if (null cc)
       (progn (print (cat "  [SKIP] " name ": --link-exe/--link-shared/--link-staticlib: cc not found")) st3)
       (let* ((rx (qb-alien "--link-exe" (list "--file" src "--link-exe" (funcall out ".exe"))))
              (ox (if (fx= (nth 0 rx) 0) (sys-exec (list (funcall out ".exe")) "") (list 1 "" "")))
-             (st4 (qb-check st3 (cat name ": --link-exe runs like the static ELF") (equal (nth 1 ox) (qb-want nints))))
+             (st4 (tally-check st3 (cat name ": --link-exe runs like the static ELF") (equal (nth 1 ox) (qb-want nints))))
              (rl (qb-alien "--link-shared" (list "--file" src "--lib" "--link-shared" (funcall out ".so"))))
-             (st5 (qb-check st4 (cat name ": --lib --link-shared builds") (fx= (nth 0 rl) 0)))
+             (st5 (tally-check st4 (cat name ": --lib --link-shared builds") (fx= (nth 0 rl) 0)))
              (rk (qb-alien "--link-staticlib" (list "--file" src "--link-staticlib" (funcall out ".a")))))
-        (qb-check st5 (cat name ": --link-staticlib builds") (fx= (nth 0 rk) 0))))))
+        (tally-check st5 (cat name ": --link-staticlib builds") (fx= (nth 0 rk) 0))))))
 
 ;; Entry point: run both variants in a private scratch directory; exit status 1 on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)

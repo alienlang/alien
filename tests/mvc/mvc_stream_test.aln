@@ -14,14 +14,7 @@
 (import web.html :as wh)
 (import mvc.types :as mt)
 (import mvc.stream :as ms)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
+(import mvc_test_kit :only (chk has-p))
 
 ;; Number of non-overlapping occurrences of needle in s from i.
 (def- count-of ((s str) (needle str) (i i64) (acc i64)) -> i64

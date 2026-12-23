@@ -11,6 +11,8 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (a64-inst a64-reg-token find-env-file-path-or-fallback sym-address symbol-body))
 
 ;; Print PASS or fail immediately on a violated invariant.
 (def- p5-check ((name str) (ok bool)) -> bool !io
@@ -23,14 +25,6 @@
   (let ((r (sys-exec argv "")))
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
-
-;; Locate an optional host executable via env override, PATH, or absolute fallback.
-(def- p5-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let* ((v (sh/getenv env)) (p (sh/which name)))
-    (cond ((and (stringp v) (sh/file-p v)) v)
-          ((stringp p) p)
-          ((and (fx> (len fallback) 0) (sh/file-p fallback)) fallback)
-          (t nil))))
 
 ;; Build Alien library source covering leaf exports (including x16 bool/imm64, loops, 6+ args, :on-error) and controls.
 (def- p5-source () -> str
@@ -70,31 +64,9 @@
     "(export-c \"gen_throw\" throw-err ((x i64)) -> i64 :on-error -99)\n"
     "(export-c \"gen_call\" call-other ((x i64)) -> i64)\n"))
 
-;; Resolve a symbol's hex address from llvm-objdump -t output.
-(def- p5-sym-addr ((rows (list str)) (sym str)) -> (? str)
-  (cond
-    ((null rows) nil)
-    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car (s/split-ws (car rows))))
-    (t (p5-sym-addr (cdr rows) sym))))
-
-;; Slice disassembly lines starting immediately after the header for hex address addr.
-(def- p5-sym-body ((rows (list str)) (addr str)) -> (list str)
-  (cond
-    ((null rows) nil)
-    ((s/starts-with (car rows) (cat addr " <")) (cdr rows))
-    (t (p5-sym-body (cdr rows) addr))))
-
-;; Parse an instruction line into (mnemonic . operand-tokens), or nil for non-instruction lines.
-(def- p5-inst ((line str)) -> (list str)
-  (let* ((ts (s/split-ws line)) (a (car ts)) (op (nth 1 ts)))
-    (if (and (stringp a) (stringp op) (s/ends-with a ":")
-             (not (s/starts-with op "ARM64_RELOC_")) (not (s/starts-with op "R_AARCH64_")))
-      (cdr ts)
-      nil)))
-
 ;; Report whether line is the general trampoline frame allocation `sub sp, sp, ...`.
 (def- p5-slow-start ((line str)) -> bool
-  (let ((i (p5-inst line)))
+  (let ((i (a64-inst line)))
     (and (equal (car i) "sub") (equal (nth 1 i) "sp,") (equal (nth 2 i) "sp,"))))
 
 ;; Collect disassembly lines from the fast entry up to the general trampoline prologue.
@@ -106,34 +78,30 @@
 
 ;; Count occurrences of instruction mnemonic op across rows.
 (def- p5-op-count ((rows (list str)) (op str) (n i64)) -> i64
-  (if (null rows) n (p5-op-count (cdr rows) op (if (equal (car (p5-inst (car rows))) op) (fx+ n 1) n))))
-
-;; Strip punctuation from an AArch64 operand token.
-(def- p5-reg-tok ((tok str)) -> str
-  (s/replace-all (s/replace-all (s/replace-all (s/replace-all tok "[" "") "]" "") "," "") "!" ""))
+  (if (null rows) n (p5-op-count (cdr rows) op (if (equal (car (a64-inst (car rows))) op) (fx+ n 1) n))))
 
 ;; Report whether any operand before comments names a register in bad.
 (def- p5-bad-reg ((args (list str)) (bad (list str))) -> bool
   (cond
     ((or (null args) (s/starts-with (car args) "//") (s/starts-with (car args) ";")) nil)
-    ((member (p5-reg-tok (car args)) bad) t)
+    ((member (a64-reg-token (car args)) bad) t)
     (t (p5-bad-reg (cdr args) bad))))
 
 ;; Verify no instruction in rows uses a forbidden mnemonic or register.
 (def- p5-clean ((rows (list str)) (ops (list str)) (regs (list str))) -> bool
   (or (null rows)
-      (let ((i (p5-inst (car rows))))
+      (let ((i (a64-inst (car rows))))
         (and (not (member (car i) ops)) (not (p5-bad-reg (cdr i) regs)) (p5-clean (cdr rows) ops regs)))))
 
 ;; Audit one exported symbol for either the TC-free leaf fast path or the general trampoline.
 (def- p5-audit-sym ((sym str) (table (list str)) (rows (list str)) (apple bool) (leaf bool)) -> bool !io
-  (let* ((addr (p5-sym-addr table (if apple (cat "_" sym) sym)))
-         (body (if (null addr) nil (p5-sym-body rows addr)))
+  (let* ((addr (sym-address table (if apple (cat "_" sym) sym)))
+         (body (if (null addr) nil (symbol-body rows addr)))
          (pre (if leaf (p5-prefix body 250 nil) nil)))
     (p5-check (cat (if leaf "leaf " "slow ") sym)
       (and (pairp body)
            (if (not leaf) (p5-slow-start (car body))
-             (and (pairp pre) (equal (car (p5-inst (car pre))) "adrp")
+             (and (pairp pre) (equal (car (a64-inst (car pre))) "adrp")
                   (fx= (p5-op-count pre "ldar" 0) 1)
                   (fx= (p5-op-count pre "ldarb" 0) 0)
                   (fx> (p5-op-count pre "ret" 0) 0)
@@ -244,9 +212,9 @@
 
 ;; Compile and run the freestanding AArch64 C harness under qemu-aarch64 when tools exist.
 (def- p5-run-live ((dir str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((clang (p5-tool "CLANG" "clang" "/usr/bin/clang"))
-         (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
-         (lld (p5-tool "LLD" "ld.lld" (at bundled 1)))
+  (let* ((clang (find-env-file-path-or-fallback "CLANG" "clang" "/usr/bin/clang"))
+         (bundled (safe-home-glob (list ".local/opt/*/bin/ld.lld")))
+         (lld (find-env-file-path-or-fallback "LLD" "ld.lld" (if (null bundled) "" bundled)))
          (qemu (sh/find-qemu-aarch64))
          (limit (sh/which "timeout")))
     (cond
@@ -290,8 +258,8 @@
          (alien (cat (sh/abs-path build) "/alien"))
          (comp (cat alien "-compiler"))
          (dir (sh/mktemp-dir "p5-a64-leaf-export"))
-         (od (p5-tool "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
-         (dd (p5-tool "LLVM_DWARFDUMP" "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
+         (od (find-env-file-path-or-fallback "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+         (dd (find-env-file-path-or-fallback "LLVM_DWARFDUMP" "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
          (src (cat dir "/p5_leaf.aln")))
     (p5-check "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp)))
     (p5-check "xa-be-a64-leaf-selftest OK" (s/contains (p5-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-leaf-selftest")) "OK "))

@@ -6,10 +6,7 @@
 ;;   2. `MicroIntChecked.aln` compiles cleanly under `--verify-ir` for both `x86-64-linux` and `aarch64-linux`.
 ;;   3. `tests/regress/codegen/dom_prop_ovf_range_fold.aln` compiles and passes at `-O2` (including dynamic bignum boundaries).
 
-;; Run a command and return `(exit-code . combined-output)`.
-(def- run-cmd ((argv list)) -> (pair i64 str) (!exec)
-  (let ((r (sys-exec argv "")))
-    (cons (nth 0 r) (cat (nth 1 r) (nth 2 r)))))
+(import mt_test_helpers :only (run-rc-combined))
 
 ;; Assert predicate `ok`; print `[FAIL] <msg>` and return 1 on failure, else 0.
 (def- assert-ok ((ok bool) (msg str)) -> i64 (!io)
@@ -48,7 +45,7 @@
          (bin-reg (cat pfx "_reg"))
          (tmp-fs (list obj-x64 obj-a64 bin-reg))
          (mic "bench/awfy/fairness/MicroIntChecked.aln")
-         (air-r (run-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" mic)))
+         (air-r (run-rc-combined (list "build/alien" "-O2" "--emit-air-l" "--file" mic)))
          (fn-fx (extract-air-fn (cdr air-r) "loop-chk__fx"))
          (has-plain-mul48271 (any-line-has2 fn-fx "(l.mul " "(i 48271))" 0))
          (no-ovf-mul48271 (not (any-line-has2 fn-fx "(l.mul.ovf " "(i 386168))" 0)))
@@ -58,10 +55,10 @@
          (no-ovf-step (not (any-line-has2 fn-fx "(l.add.ovf " "(i 8))" 0)))
          (no-48271-slow (fx< (string-find fn-fx "(h.const (i 48271))" 0) 0))
          (no-12345-slow (fx< (string-find fn-fx "(h.const (i 12345))" 0) 0))
-         (c-x64 (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-x64)))
-         (c-a64 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-a64)))
-         (c-reg (run-cmd (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/codegen/dom_prop_ovf_range_fold.aln" "--out-elf" bin-reg)))
-         (r-reg (if (fx= (car c-reg) 0) (run-cmd (list bin-reg)) (cons 1 "")))
+         (c-x64 (run-rc-combined (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-x64)))
+         (c-a64 (run-rc-combined (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-a64)))
+         (c-reg (run-rc-combined (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/codegen/dom_prop_ovf_range_fold.aln" "--out-elf" bin-reg)))
+         (r-reg (if (fx= (car c-reg) 0) (run-rc-combined (list bin-reg)) (cons 1 "")))
          (_ (rm-files tmp-fs))
          (rc (fx+ (assert-ok (fx= (car air-r) 0) "emit-air-l on MicroIntChecked failed")
                (fx+ (assert-ok (and has-plain-mul48271 no-ovf-mul48271) "loop-chk__fx must fold (* x 48271) l.mul.ovf to plain l.mul")

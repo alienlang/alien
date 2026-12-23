@@ -13,28 +13,8 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Runs a command and returns `(cons ok-p trimmed-stdout-or-err)`.
-(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0)
-      (cons t (s/trim (at r 1)))
-      (cons nil (cat (at r 1) (at r 2))))))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (all-substr-p ck count-lines-with env-or join-path run-cmd))
 
 ;; Test corpus part 1: xor/add/or/and reductions, invariant + variable 64-bit mul, rotl, not, sub, multi-IV/acc, const `js`.
 (def- corpus-part1 () -> str
@@ -250,14 +230,12 @@
     "      (with-live-f64 65 2.5))))\n"
     "(print (run-all))\n"))
 
-;; Locates `qemu-aarch64` via `sh/find-qemu-aarch64` or `$HOME/bin/qemu-aarch64`, returning "" if absent.
+;; Locates `qemu-aarch64` via `sh/find-qemu-aarch64` or a vetted `$HOME/bin/qemu-aarch64`, returning "" if absent.
 (def- find-qemu () -> str (!fs-ro !exec)
   (let ((q0 (sh/find-qemu-aarch64)))
     (if (and (stringp q0) (fx> (len q0) 0))
       q0
-      (let* ((h (sh/getenv "HOME"))
-             (q1 (if (and (stringp h) (fx> (len h) 0)) (cat h "/bin/qemu-aarch64") "")))
-        (if (and (fx> (len q1) 0) (sh/exec-p q1)) q1 "")))))
+      (let ((q1 (safe-home-exe (list "bin/qemu-aarch64")))) (if (null q1) "" q1)))))
 
 ;; Splits `objdump -d` output into per-function chunks (each starting at `<fn>:` header).
 (def- split-objdump-fns ((asm str)) -> (list str)
@@ -277,16 +255,9 @@
   (if (null fns)
     nil
     (let ((f (car fns)))
-      (if (and (all-in-str-p f reqs) (none-in-str-p f forbids))
+      (if (and (all-substr-p f reqs) (none-in-str-p f forbids))
         t
         (any-fn-matches-p (cdr fns) reqs forbids)))))
-
-;; True when every needle in `xs` occurs inside `hay`.
-(def- all-in-str-p ((hay str) (xs (list str))) -> bool
-  (cond
-    ((null xs) t)
-    ((s/contains hay (car xs)) (all-in-str-p hay (cdr xs)))
-    (t nil)))
 
 ;; True when no needle in `xs` occurs inside `hay`.
 (def- none-in-str-p ((hay str) (xs (list str))) -> bool
@@ -304,7 +275,7 @@
              (asm (if (fx= (at rd 0) 0) (at rd 1) ""))
              (fns (split-objdump-fns asm))
              (ok-avx (and (fx= (at rd 0) 0)
-                          (all-in-str-p asm '("vpmuludq" "vpsrlq" "vpsllq" "vpshufd" "vpbroadcastq" "vpaddq" "vpxor"
+                          (all-substr-p asm '("vpmuludq" "vpsrlq" "vpsllq" "vpshufd" "vpbroadcastq" "vpaddq" "vpxor"
                                               "vpor" "vinserti128" "vextracti128" "vmovq" "vmovdqu" "vzeroupper" "%ymm"))
                           (none-in-str-p asm '("\tpmuludq" "\tpshufb"))))
              (ok-m1 (any-fn-matches-p fns '("add    $0xc0," "vpsrlq" "vpor" "vzeroupper") '("vmovdqu")))
@@ -1257,10 +1228,6 @@
         (cons (parse-hex-u (sub ln 0 16) 0 16 0) (parse-hex-u (sub ln 17 33) 0 16 0))
         (find-nm-sym (cdr ls) sym)))))
 
-;; Count lines in `ls` containing `sub`.
-(def- count-lines-sub ((ls (list str)) (sub str) (acc i64)) -> i64
-  (if (null ls) acc (count-lines-sub (cdr ls) sub (if (s/contains (car ls) sub) (fx+ acc 1) acc))))
-
 ;; First whitespace token after `pat` in `s`, or "" if absent.
 (def- tok-after ((s str) (pat str)) -> str
   (let ((i (s/index-of s pat)))
@@ -1314,13 +1281,13 @@
             (clone (if je-p (car sp) (cdr sp))))
        (and (pairp (cdr sp))
             (fx>= (count-lines-addr guarded s41-addr 0) 2)
-            (fx>= (count-lines-sub guarded "\tpshufb " 0) 2)
-            (fx>= (count-lines-sub guarded "\tmul " 0) 2)
-            (fx= (count-lines-sub guarded "\tmulx " 0) 0)
+            (fx>= (count-lines-with guarded "\tpshufb " 0) 2)
+            (fx>= (count-lines-with guarded "\tmul " 0) 2)
+            (fx= (count-lines-with guarded "\tmulx " 0) 0)
             (fx= (count-lines-addr clone s41-addr 0) 0)
-            (fx>= (count-lines-sub clone "\tpshufb " 0) 2)
-            (fx>= (count-lines-sub clone "\tmul " 0) 2)
-            (fx= (count-lines-sub clone "\tmulx " 0) 0))))
+            (fx>= (count-lines-with clone "\tpshufb " 0) 2)
+            (fx>= (count-lines-with clone "\tmul " 0) 2)
+            (fx= (count-lines-with clone "\tmulx " 0) 0))))
     (t (s41-clone-dispatch-ok-p (cdr ls) s41-addr))))
 
 ;; True when `ls` emits an entry `rt_has_sse41` (`s41-addr`) dispatch (`mov`/`test %rax,%rax`/`je|jne`) before the first `pshufb`.

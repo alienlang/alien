@@ -8,42 +8,19 @@
 
 (import str :as s)
 (import sh :as sh)
-(import runner_fixtures :only (wasi-runner-js))
+(import runner_fixtures :only (wasi-runner-js safe-home-bin safe-home-exe))
+(import mt_test_helpers :only (ck400 env-or join-path))
 (import testkit :as tk)
 
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Prints one PASS/FAIL line and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Locate a JS runtime (node or bun) via env/PATH/$HOME/bin/$HOME/.local/bin.
+;; Locate a JS runtime (node or bun) via env/PATH, else a vetted $HOME/bin or $HOME/.local/bin.
 (def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
   (let ((ov (sh/getenv env-name)))
     (if (and (stringp ov) (fx> (len ov) 0) (sh/exec-p ov))
       ov
       (let ((w (sh/which bin-name)))
-        (if (not (null w))
-          w
-          (let ((home (sh/getenv "HOME")))
-            (if (not (stringp home))
-              nil
-              (let ((p1 (cat home (cat "/bin/" bin-name)))
-                    (p2 (cat home (cat "/.local/bin/" bin-name))))
-                (cond
-                  ((sh/exec-p p1) p1)
-                  ((sh/exec-p p2) p2)
-                  (t nil))))))))))
+        (if (not (null w)) w (safe-home-bin bin-name))))))
 
-;; Locate qemu-aarch64 via QEMU_AARCH64, sh/find-qemu-aarch64, PATH, or $HOME/bin.
+;; Locate qemu-aarch64 via QEMU_AARCH64, sh/find-qemu-aarch64, PATH, or a vetted $HOME/bin.
 (def- find-qemu () -> (? str) (!fs-ro !exec)
   (let ((ov (sh/getenv "QEMU_AARCH64")))
     (if (and (stringp ov) (fx> (len ov) 0) (sh/exec-p ov))
@@ -52,12 +29,7 @@
         (if (not (null q0))
           q0
           (let ((w (sh/which "qemu-aarch64")))
-            (if (not (null w))
-              w
-              (let ((home (sh/getenv "HOME")))
-                (if (and (stringp home) (sh/exec-p (cat home "/bin/qemu-aarch64")))
-                  (cat home "/bin/qemu-aarch64")
-                  nil)))))))))
+            (if (not (null w)) w (safe-home-exe (list "bin/qemu-aarch64")))))))))
 
 ;; Pure JS boundary-trap test for Wasm32 `__wasm_memcpy` and `__wasm_memset` single-check guards.
 (def- mem-bounds-js () -> str
@@ -267,7 +239,7 @@
          (wasm (join-path work (cat lbl ".wasm")))
          (_w (write-file src (notc-stack-ovf-src clo-p)))
          (cr (sh/exec-cmd (append (list alien "--target" "wasm32-wasip1" "--file" src "--out-obj" wasm) flags) ""))
-         (f0 (ck (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
+         (f0 (ck400 (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
     (if (or (fx> f0 0) (null node))
       (if (and (fx= f0 0) (null node)) (progn (print (cat "[SKIP] " lbl ": node not found")) 0) f0)
       (let* ((r (sh/exec-cmd (list node rjs wasm) ""))
@@ -275,7 +247,7 @@
              (ok (and (not (fx= (vec-ref r 0) 0))
                       (fx>= (string-find err "Stack overflow" 0) 0)
                       (fx< (string-find err "RangeError" 0) 0))))
-        (ck ok (cat "wasm32 recoverable Stack overflow (no RangeError) " lbl) err)))))
+        (ck400 ok (cat "wasm32 recoverable Stack overflow (no RangeError) " lbl) err)))))
 
 ;; Compile and run native/AArch64 binary, returning `(ok . output)`.
 (def- build-run-bin ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
@@ -291,19 +263,19 @@
 (def- check-wasm-mode ((alien str) (src str) (wasm str) (flags (list str)) (runner-js str)
                        (node (? str)) (bun (? str)) (want str) (lbl str)) -> i64 (!io !exec)
   (let* ((cr (sh/exec-cmd (append (list alien "--target" "wasm32-wasip1" "--file" src "--out-obj" wasm) flags) ""))
-         (f0 (ck (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
+         (f0 (ck400 (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
     (if (fx> f0 0)
       f0
       (let* ((f1 (if (null node)
                    (progn (print (cat "[SKIP] node parity " lbl ": node not found")) 0)
                    (let ((r (sh/exec-cmd (list node runner-js wasm) "")))
-                     (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
+                     (ck400 (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
                          (cat "node parity " lbl)
                          (cat "got=" (cat (s/trim (vec-ref r 1)) (cat " err=" (vec-ref r 2))))))))
              (f2 (if (null bun)
                    (progn (print (cat "[SKIP] bun parity " lbl ": bun not found")) 0)
                    (let ((r (sh/exec-cmd (list bun runner-js wasm) "")))
-                     (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
+                     (ck400 (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
                          (cat "bun parity " lbl)
                          (cat "got=" (cat (s/trim (vec-ref r 1)) (cat " err=" (vec-ref r 2)))))))))
         (fx+ f1 f2)))))
@@ -322,23 +294,23 @@
          (st-comp (tk/resolve-selftest-compiler))
          ;; 1. Compiler unit selftests for Track A & Track B positive + hostile-negative IR/bytecode cases
          (ut (sh/exec-cmd (list st-comp "--call" "xa-be-a64-opt-trackb-selftest") ""))
-         (f-ut (ck (and (fx= (vec-ref ut 0) 0) (equal (s/trim (vec-ref ut 1)) "t"))
+         (f-ut (ck400 (and (fx= (vec-ref ut 0) 0) (equal (s/trim (vec-ref ut 1)) "t"))
                    "xa-be-a64-opt-trackb-selftest (positive + hostile-negative IR)"
                    (cat (vec-ref ut 1) (vec-ref ut 2))))
          (ux (sh/exec-cmd (list st-comp "--call" "xa-be-x64-lv-setcc-ztest-selftest") ""))
-         (f-ux (ck (and (fx= (vec-ref ux 0) 0) (equal (s/trim (vec-ref ux 1)) "t"))
+         (f-ux (ck400 (and (fx= (vec-ref ux 0) 0) (equal (s/trim (vec-ref ux 1)) "t"))
                    "xa-be-x64-lv-setcc-ztest-selftest (setp+cmove & ztest live-flags)"
                    (cat (vec-ref ux 1) (vec-ref ux 2))))
          (uw (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-wave2-selftest") ""))
-         (f-uw (ck (and (fx= (vec-ref uw 0) 0) (equal (s/trim (vec-ref uw 1)) "t"))
+         (f-uw (ck400 (and (fx= (vec-ref uw 0) 0) (equal (s/trim (vec-ref uw 1)) "t"))
                    "xa-be-wasm-wave2-selftest (positive + hostile-negative Wasm)"
                    (cat (vec-ref uw 1) (vec-ref uw 2))))
          ;; 2. Native x86-64 -O1 == -O2 baseline
          (n1 (build-run-bin alien src (join-path work "nat_o1") (list "-O1") nil))
          (want (cdr n1))
-         (f-n1 (ck (and (car n1) (string-eq-at want 0 "OPT:")) (cat "x86-64 -O1 baseline: " want) want))
+         (f-n1 (ck400 (and (car n1) (string-eq-at want 0 "OPT:")) (cat "x86-64 -O1 baseline: " want) want))
          (n2 (build-run-bin alien src (join-path work "nat_o2") (list "-O2" "--verify-ir") nil))
-         (f-n2 (ck (and (car n2) (equal (cdr n2) want)) "x86-64 -O2 --verify-ir == -O1" (cdr n2)))
+         (f-n2 (ck400 (and (car n2) (equal (cdr n2) want)) "x86-64 -O2 --verify-ir == -O1" (cdr n2)))
          ;; 3. Wasm32 -O2 --verify-ir on default, compact+strip, no-tail-call+no-eh, embedded, GC64K (Node + Bun)
          (w-o2 (join-path work "w_o2.wasm"))
          (fw1 (check-wasm-mode alien src w-o2 (list "-O2" "--verify-ir") rjs node bun want "wasm32 -O2"))
@@ -359,33 +331,33 @@
          ;; 3b. Live __wasm_memcpy/__wasm_memset exact memory-bounds pass/trap verification (Node + Bun)
          (fb1 (if (null node) 0
                 (let ((r (sh/exec-cmd (list node bjs w-o2) "")))
-                  (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
+                  (ck400 (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
                       "node wasm32 __wasm_memcpy/__wasm_memset exact bounds & traps"
                       (cat (vec-ref r 1) (vec-ref r 2))))))
          (fb2 (if (null bun) 0
                 (let ((r (sh/exec-cmd (list bun bjs w-o2) "")))
-                  (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
+                  (ck400 (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
                       "bun wasm32 __wasm_memcpy/__wasm_memset exact bounds & traps"
                       (cat (vec-ref r 1) (vec-ref r 2))))))
          ;; 4. Wasm32 -O2 --verify-ir on stdlib unicode.aln (ptw_hd -5 offset regression guard)
          (uc (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasip1" "--verify-ir" "--caps" "none" "--lib-dir" "lib"
                                 "--file" "lib/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
-         (f-uc (ck (fx= (vec-ref uc 0) 0) "wasm32 -O2 --verify-ir lib/unicode.aln" (cat (vec-ref uc 1) (vec-ref uc 2))))
+         (f-uc (ck400 (fx= (vec-ref uc 0) 0) "wasm32 -O2 --verify-ir lib/unicode.aln" (cat (vec-ref uc 1) (vec-ref uc 2))))
          ;; 5. AArch64 -O1/-O2/GC64K parity + alien-ir-verify --arch aarch64
          (a2-bin (join-path work "a64_o2"))
          (f-a64 (if (null qemu)
                   (let ((b2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" a2-bin) "")))
                     (print "[SKIP] qemu-aarch64 live parity: qemu-aarch64 not found")
-                    (ck (fx= (vec-ref b2 0) 0) "aarch64-linux -O2 --verify-ir compile" (cat (vec-ref b2 1) (vec-ref b2 2))))
+                    (ck400 (fx= (vec-ref b2 0) 0) "aarch64-linux -O2 --verify-ir compile" (cat (vec-ref b2 1) (vec-ref b2 2))))
                   (let* ((a1 (build-run-bin alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu)))
                          (a2 (build-run-bin alien src a2-bin (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu)))
                          (ag (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "")))
-                    (fx+ (ck (and (car a1) (equal (cdr a1) want)) "aarch64-linux -O1 parity" (cdr a1))
-                         (fx+ (ck (and (car a2) (equal (cdr a2) want)) "aarch64-linux -O2 --verify-ir parity" (cdr a2))
-                              (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) want))
+                    (fx+ (ck400 (and (car a1) (equal (cdr a1) want)) "aarch64-linux -O1 parity" (cdr a1))
+                         (fx+ (ck400 (and (car a2) (equal (cdr a2) want)) "aarch64-linux -O2 --verify-ir parity" (cdr a2))
+                              (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) want))
                                   "aarch64-linux -O2 GC64K parity" (cat (vec-ref ag 1) (vec-ref ag 2))))))))
          (ir-v (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
-         (f-irv (ck (fx= (vec-ref ir-v 0) 0)
+         (f-irv (ck400 (fx= (vec-ref ir-v 0) 0)
                     "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
                     (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
     (fx+ f-ut (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fw6 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))))))
