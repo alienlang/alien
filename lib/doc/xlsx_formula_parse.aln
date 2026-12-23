@@ -1,8 +1,8 @@
-;;; lib/xlsx_formula_parse.aln -- Tokenizer and recursive-descent parser for Excel spreadsheet formulas
+;;; lib/doc/xlsx_formula_parse.aln -- Tokenizer and recursive-descent parser for Excel spreadsheet formulas
 ;;; Pure `--caps none --strict-types`. Supports arithmetic, comparisons, string concat, unary +/-, postfix %,
 ;;; A1/$A$1/Sheet!A1/'My Sheet'!A1 references, ranges, and function calls with strict depth and token limits.
 
-(module xlsx_formula_parse
+(module doc.xlsx_formula_parse
   (export FRef make-fref fref-p fref-sheet fref-row fref-col
           FExpr FLit FRefExpr FRangeExpr FUnary FPostfixPct FBin FCall FEmptyArg
           fexpr-p
@@ -10,7 +10,7 @@
 
   (import result :as r)
   (import common_util :as _cu)
-  (import xlsx_types :as t)
+  (import doc.xlsx_types :as t)
 
   ;; ---------------------------------------------------------------------------
   ;; Formula AST and token types

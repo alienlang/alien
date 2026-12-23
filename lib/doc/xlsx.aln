@@ -1,8 +1,8 @@
-;;; lib/xlsx.aln -- Pure OOXML (.xlsx / ECMA-376) workbook reader built on archive and xml
+;;; lib/doc/xlsx.aln -- Pure OOXML (.xlsx / ECMA-376) workbook reader built on archive and xml
 ;;; Pure `--caps none --strict-types`, zero C dependencies, zero raises on untrusted/corrupt .xlsx files.
 ;;; Enforces XlsxLimits before ZIP decompression and XML allocation to defeat ZIP bombs and XML entity bombs.
 
-(module xlsx
+(module doc.xlsx
   (export xlsx-open xlsx-open-with
           xlsx-sheet-names xlsx-sheet xlsx-sheet-at xlsx-sheet-rows xlsx-cell xlsx-cell-rc
           xlsx-default-limits xlsx-clamp-limits
@@ -14,8 +14,8 @@
   (import common_util :as _cu)
   (import archive :as arc)
   (import xml :as xml)
-  (import xlsx_types :as t)
-  (import xlsx_xml_stream :as xs)
+  (import doc.xlsx_types :as t)
+  (import doc.xlsx_xml_stream :as xs)
 
   ;; ---------------------------------------------------------------------------
   ;; Re-exported convenience wrappers from xlsx_types

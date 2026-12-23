@@ -1,14 +1,14 @@
-;;; lib/xlsx_formula_eval.aln -- Expression evaluator and 32+ built-in Excel spreadsheet functions
+;;; lib/doc/xlsx_formula_eval.aln -- Expression evaluator and 32+ built-in Excel spreadsheet functions
 ;;; Pure `--caps none --strict-types`. Evaluates operators, lazy IF/IFERROR, column/row-indexed sparse ranges (H5),
 ;;; finite-checked aggregates (M2), clamped integer args (C1), workbook string & visit budgets (H3/H5), and Excel COUNT/% semantics (M7).
 
-(module xlsx_formula_eval
+(module doc.xlsx_formula_eval
   (export xlsx-eval-ast)
 
   (import result :as r)
-  (import xlsx_types :as t)
-  (import xlsx_formula_parse :as p)
-  (import xlsx_formula_lookup :as lk)
+  (import doc.xlsx_types :as t)
+  (import doc.xlsx_formula_parse :as p)
+  (import doc.xlsx_formula_lookup :as lk)
 
   ;; Maximum string length produced by any single formula text op (1 MiB, prevents single-op blowup).
   (def- max-formula-str-bytes () -> i64 1048576)

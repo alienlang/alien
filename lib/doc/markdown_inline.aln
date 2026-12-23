@@ -1,10 +1,10 @@
 ;; Markdown backtick indexing, 4-byte LUT inline scanning, SWAR rfind, and zero-pvec bit-packed delimiter matching.
-(module markdown_inline
-  (import markdown_text :only (count-byte-run ascii-punct-p alnum-p alpha-p digit-p hws-p ws-p skip-hws-fwd fail-sb
+(module doc.markdown_inline
+  (import doc.markdown_text :only (count-byte-run ascii-punct-p alnum-p alpha-p digit-p hws-p ws-p skip-hws-fwd fail-sb
     sb-push-escaped sb-push-escaped-range try-decode-entity scan-entity-fast push-entity-fast! safe-simple-url-range?
     safe-url-fixedpoint-p max-url-bytes))
-  (import markdown_links :only (try-parse-autolink scan-autolink-uri-end))
-  (import markdown_lines :only (parse-delim-row-packed count-header-cells-fast find-close-fence-fast extract-fast-task
+  (import doc.markdown_links :only (try-parse-autolink scan-autolink-uri-end))
+  (import doc.markdown_lines :only (parse-delim-row-packed count-header-cells-fast find-close-fence-fast extract-fast-task
     fast-item-text-ok? strip-atx-closing scan-first-word-end count-hr-chars try-scan-ref-def scan-pipe-bs-u64))
   (export BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span rfind-byte normalize-code-span
     inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p

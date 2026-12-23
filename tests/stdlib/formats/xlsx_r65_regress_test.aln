@@ -7,10 +7,10 @@
 ;;; - SUM/AVERAGE/MIN/MAX/COUNT/AND/OR treated a single-cell reference like a typed-in argument: text in the cell
 ;;;   raised #VALUE!, and TRUE or numeric text counted, while Excel ignores them in any reference.
 
-(import xlsx :as xlsx)
-(import xlsx_types :as xt)
-(import xlsx_write :as xw)
-(import xlsx_formula :as xf)
+(import doc.xlsx :as xlsx)
+(import doc.xlsx_types :as xt)
+(import doc.xlsx_write :as xw)
+(import doc.xlsx_formula :as xf)
 (import archive :as arc)
 (import result :as r)
 
