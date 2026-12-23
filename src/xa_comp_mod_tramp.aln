@@ -1667,7 +1667,7 @@
         (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
           (cond
             ((fx>= i ni) (xa-fsc-mod-has-fp-cvt-p fns (fx+ b 1) 0))
-            ((xa-set-has (str (xa-air-inst-op (vec-ref iv i))) " l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow ") t)
+            ((xa-set-has (str (xa-air-inst-op (vec-ref iv i))) " l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow l.ffloor l.fceil l.ftrunc ") t)
             (t (xa-fsc-mod-has-fp-cvt-p fns b (fx+ i 1)))))))))
 
 ;; True when any symbol in `refs` is a freestanding FFI/FP16/bit-cast helper outside pure-scalar freestanding.
@@ -1708,12 +1708,13 @@
 
 ;; True when `--lib --freestanding` module `lmod`/`exps` should use the zero-lifecycle `c-ptr`/FFI/FP32/FP64/full-i64 leaf emitter.
 (def xa-fsc-need-p (exps lmod cmod)
-  (let ((fns (xa-air-mod-funcs lmod)) (ats (xa-air-mod-attrs lmod)))
+  (let ((fns (xa-air-mod-funcs lmod)) (ats (xa-air-mod-attrs lmod)) (eff (xa-fsc-exps-eff exps nil)))
     (or (xa-air-v-has-attr-p ats "fsc-need")
-        (xa-fsc-exps-in-set-p exps " c-ptr u64 f32 ")
-        (xa-fsc-exps-has-full-i64-p exps cmod)
-        (and (or (xa-air-v-has-attr-p ats "fsc-f64-h") (xa-fsc-exps-in-set-p exps " f64 ") (xa-fsc-exps-has-stk-p exps))
-             (not (xa-fsc-exps-has-onerror-p exps)))
+        (xa-ffi-exps-has-cstruct-p exps)
+        (xa-fsc-exps-in-set-p eff " c-ptr u64 f32 ")
+        (xa-fsc-exps-has-full-i64-p eff cmod)
+        (and (or (xa-air-v-has-attr-p ats "fsc-f64-h") (xa-fsc-exps-in-set-p eff " f64 ") (xa-fsc-exps-has-stk-p eff))
+             (not (xa-fsc-exps-has-onerror-p eff)))
         (xa-fsc-mod-has-fp-cvt-p fns 0 0)
         (xa-fsc-refs-trig-p (xa-air-rt-shake-scan-mod-fns-nofpx fns nil)))))
 
@@ -1731,7 +1732,7 @@
            (and (not pre-p) (xa-set-has s
              " rt_fs_val_to_u64 rt_fs_val_to_i64 rt_fs_u64_to_val rt_fs_i64_to_val rt_fs_ptr_add_raw rt_fs_chk_addr_raw rt_fs_ptr_add_v rt_fs_ptr_null_p_raw rt_fs_write_u64_pp rt_fs_write_u64_be_pp rt_fs_write_i64_pp rt_fs_read_u8_p rt_fs_read_u16_p rt_fs_read_i32_p rt_fs_read_u32_p rt_fs_read_u32_be_p rt_fs_read_i64_fx_p rt_fs_read_i64_p rt_fs_read_u64_p rt_fs_read_u64_be_p rt_fs_read_ptr_p rt_fs_read_f32_u_p rt_fs_read_f64_u_p rt_fs_write_u8_p rt_fs_write_u16_p rt_fs_write_i32_p rt_fs_write_u32_be_p rt_fs_write_i64_p rt_fs_write_u64_p rt_fs_write_ptr_p rt_fs_write_u64_be_p rt_fs_write_f32_u_p rt_fs_write_f64_u_p rt_fs_memcpy_p rt_fs_memmove_p rt_fs_memset_p rt_fs_copy_at_p rt_fs_memeq_p rt_fs_find_byte_p rt_fs_f64_dot_ptr_p rt_fs_crc32_p rt_fs_crc32c_p "))
            (xa-set-has s
-             " rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_ptr rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_u64_be rt_ffi_write_ptr rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_null_p rt_ffi_null_ptr rt_ffi_ptr_add rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_memeq rt_ffi_copy_at rt_ffi_find_byte rt_ffi_f64_dot_ptr_u rt_ffi_crc32 rt_ffi_crc32c rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_bits rt_f16_narrow_bits rt_f16_widen_v rt_f16_narrow_v rt_f64_unbox rt_b_f64_to_f32_bits rt_w1d_val_to_low_u64 rt_b_numberp rt_b_null rt_b_not rt_b_eq rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
+             " rt_fs_val_to_u64 rt_fs_val_to_i64 rt_fs_f64_to_i64 rt_fs_f64_round rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_ptr rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_u64_be rt_ffi_write_ptr rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_null_p rt_ffi_null_ptr rt_ffi_ptr_add rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_memeq rt_ffi_copy_at rt_ffi_find_byte rt_ffi_f64_dot_ptr_u rt_ffi_crc32 rt_ffi_crc32c rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_bits rt_f16_narrow_bits rt_f16_widen_v rt_f16_narrow_v rt_f64_unbox rt_b_f64_to_f32_bits rt_w1d_val_to_low_u64 rt_b_numberp rt_b_null rt_b_not rt_b_eq rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
 
 ;; Raise a freestanding audit error naming `msg` and function `fn`.
 (def- xa-fsc-audit-err (msg fn) (error (cat "--freestanding forbids " (cat msg (cat " in " (xa-air-fn-name fn))))))
@@ -2072,20 +2073,21 @@
                ((not (null (xa-cmod-xcmprof cmod0))) (error "--freestanding forbids --profile"))
                ((xa-cmod-otel-p cmod0) (error "--freestanding forbids --otel"))
                (t t)))
-         (m1 (xa-lrt-prep-f64-mod-opts lmod0 exps data-map nil))
+         (eff-exps (xa-fsc-exps-eff exps nil))
+         (m1 (xa-lrt-prep-f64-mod-opts lmod0 eff-exps data-map nil))
          (m2 (xa-air-opt-no-sb2-mod m1))
          (fns0 (xa-air-mod-funcs m2))
          (fmap0 (xa-be-wasm-fn-map fns0 (map)))
          (_af0 (xa-fsc-audit-fns fns0 data-map fmap0 t 0 0))
-         (_ae0 (xa-fsc-audit-exps exps fmap0 cmod0 nil))
-         (m2u (xa-fsc-rw-box-mod (xa-fsc-unbox-cptr-mod-cmod m2 exps cmod0)))
+         (_ae0 (xa-fsc-audit-exps eff-exps fmap0 cmod0 nil))
+         (m2u (xa-fsc-rw-box-mod (xa-fsc-unbox-cptr-mod-cmod m2 eff-exps cmod0)))
          (m2i (xa-fsc-inline-rw-mod m2u))
          (m2s (xa-fsc-mark-stack-abi-mod m2i isa))
          (fns (xa-air-mod-funcs m2s))
          (fmap (xa-be-wasm-fn-map fns (map)))
          (_af1 (xa-fsc-audit-fns fns data-map fmap nil 0 0))
-         (_ae1 (xa-fsc-audit-exps exps fmap cmod0 t))
-         (pa-exps (xa-fsc-pa-exps-for fns fmap exps))
+         (_ae1 (xa-fsc-audit-exps eff-exps fmap cmod0 t))
+         (pa-exps (xa-fsc-pa-exps-for fns fmap eff-exps))
          (m3 (xa-air-mk-mod (xa-air-mod-name m2s) (xa-air-mod-data m2s) (xa-fsc-stamp-notc-fns fns nil) (xa-air-mod-attrs m2s))))
     (cons m3 pa-exps)))
 
@@ -2347,9 +2349,22 @@
            (raw-ps (if (pairp raw-rec) (car raw-rec) nil))
            (pa-p (has pa-exps (xa-ffi-exp-c-sym d))) (fn (get fmap afn)))
       (xa-fsc-tramps-loop (cdr exps) fmap fn-lbl-map tgt-desc cmod pa-exps align-p
-        (cons (if (null tgt-desc)
-                (xa-fsc-x64-tramp d flbl fn norm-ps raw-ps pa-p align-p)
-                (xa-fsc-a64-tramp d flbl fn norm-ps raw-ps tgt-desc pa-p align-p)) acc)))))
+        (cons (cond
+                ((and (null tgt-desc) (xa-ffi-exp-has-cstruct-p d))
+                 (xa-fsc-x64-cstruct-tramp d flbl fn norm-ps raw-ps pa-p align-p))
+                ((null tgt-desc) (xa-fsc-x64-tramp d flbl fn norm-ps raw-ps pa-p align-p))
+                ((xa-ffi-exp-has-cstruct-p d)
+                 (xa-fsc-a64-cstruct-tramp d flbl fn norm-ps raw-ps tgt-desc pa-p align-p))
+                (t (xa-fsc-a64-tramp d flbl fn norm-ps raw-ps tgt-desc pa-p align-p))) acc)))))
+;; Public wrappers exposing freestanding trampoline primitives to `xa-fsc-{x64,a64}-cstruct-tramp`.
+(def xa-fsc-count-c64-pub (ps fps norm-ps raw-ps n) (xa-fsc-count-c64 ps fps norm-ps raw-ps n))
+(def xa-fsc-has-i64-chk-pub (ps fps norm-ps raw-ps) (xa-fsc-has-i64-chk-p ps fps norm-ps raw-ps))
+(def xa-fsc-x64-box-rax-pub (boff lbg ldn acc) (xa-fsc-x64-box-rax boff lbg ldn acc))
+(def xa-fsc-x64-box-s64-pub (boff lbg lpos lmag ldn acc) (xa-fsc-x64-box-s64-rax boff lbg lpos lmag ldn acc))
+(def xa-fsc-x64-ret-pub (ret-ty rty-air c-sym no-big-p acc) (xa-fsc-x64-ret ret-ty rty-air c-sym no-big-p acc))
+(def xa-fsc-a64-box-gpr-pub (src-r dst-r boff lbg ldn acc) (xa-fsc-a64-box-gpr src-r dst-r boff lbg ldn acc))
+(def xa-fsc-a64-box-s64-pub (src-r dst-r boff lbg lpos ltag ldn acc) (xa-fsc-a64-box-s64-gpr src-r dst-r boff lbg lpos ltag ldn acc))
+(def xa-fsc-a64-ret-pub (ret-ty rty-air c-sym no-big-p acc) (xa-fsc-a64-ret ret-ty rty-air c-sym no-big-p acc))
 
 ;; Collect referenced trap sink symbols from `ext-syms` and emit a shared trap block (`ltag`, `end-ins`) if non-empty.
 (def- xa-fsc-trap-ir (ext-syms seen ltag end-ins acc)

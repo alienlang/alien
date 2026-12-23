@@ -1244,8 +1244,8 @@
          (fsc-p (and fs-p (xa-fsc-need-p exps lmod1a cmod0))))
     (cond
       (fsc-p (let ((r (xa-fsc-prep-mod lmod1a cmod0 top-fn exps exts cbs bclo-pre data-map isa))) (list (car r) nil t (cdr r))))
-      (shake-p (let ((r (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map isa)))
-                 (list (car r) (cdr r) nil nil)))
+      ((xa-ffi-exps-has-cstruct-p exps) (error "FFI error: c-struct by-value in export-c requires --lib --freestanding on x86-64 SysV or AArch64 AAPCS64"))
+      (shake-p (let ((r (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map isa))) (list (car r) (cdr r) nil nil)))
       (t (list lmod1a nil nil nil)))))
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!io !fs !try)
@@ -2358,7 +2358,7 @@
                                                         "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t)
                                "embedded" t))))
       ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip")
-           (equal k "import-memory") (equal k "minimal-abi"))
+           (equal k "import-memory") (equal k "minimal-abi") (equal k "reloc"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 ;; Validate the decimal size and apply the native startup minimum and page rounding.
@@ -2442,15 +2442,14 @@
                    (list fpath))
                   (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))
          (wo (get opts "wasm"))
-         (_wchk (if (or (null wo) (and (pairp td0) (xa-tgt-wasm-p td0))) t
-                  (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
+         (_wchk (if (or (null wo) (and (pairp td0) (xa-tgt-wasm-p td0))) t (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
          (_ichk (if (and (not (null wo)) (get wo "import-memory") (xa-tgt-wasi-p td0))
                   (error "Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi") t))
-         (_machk (cond
-                   ((or (null wo) (null (get wo "minimal-abi"))) t)
+         (_machk (cond ((or (null wo) (null (get wo "minimal-abi"))) t)
                    ((not lib-p) (error "Target error: --wasm-minimal-abi requires --lib on a wasm32 target"))
                    ((null (get wo "no-eh")) (error "Target error: --wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
                    (t t)))
+         (_rchk (xa-obj-wasm-reloc-chk-cli wo td0 lib-p (not (null (get opts "debug-comp-dir")))))
          (_mchk (if (and (not (null wo)) (numberp (get wo "min-pages")))
                   (let ((mn (get wo "min-pages"))
                         (mx (let ((m (get wo "max-pages"))) (if (numberp m) m (xa-be-wasm-max-pages)))))

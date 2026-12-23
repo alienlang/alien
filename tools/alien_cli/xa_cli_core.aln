@@ -1294,8 +1294,8 @@
     (print "  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)")
     (print "  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
     (print "  --wasm-minimal-abi        wasm32 --lib: export only memory + export-c functions (omit alien_* ABI-v1 helpers)")
-    (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
-    (print "                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
+    (print "  --wasm-reloc              wasm32 --lib --wasm-embedded: emit relocatable .o (linking v2 + reloc.CODE) for wasm-ld")
+    (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip --wasm-min-pages 1")
     0))
 
 ;; Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
@@ -1538,12 +1538,11 @@
   (let ((t0 (get opts "target")))
     (or (equal t0 "x86-64-none") (equal t0 "aarch64-none") (equal t0 "aarch64-apple-none") (equal t0 "wasm32-none"))))
 
-;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-;; -import-memory/-min-pages/-max-pages/-stack-size) is set.
+;; Check whether any opt-in `--wasm-*` flag is set in `opts`.
 (def xac-wasm-flags-p ((opts xac-Opts)) -> bool
   (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-no-tail-call") (get opts "wasm-compact")
       (get opts "wasm-strip") (get opts "wasm-embedded") (get opts "wasm-import-memory") (get opts "wasm-minimal-abi")
-      (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))
+      (get opts "wasm-reloc") (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))
       (not (null (get opts "wasm-stack-size")))))
 
 ;; Canonical `alien-link --target` triple for the 6 XAO-capable targets (Linux, Apple Silicon, Win64), or nil.
@@ -1804,6 +1803,7 @@
     ((equal a "--wasm-strip") "wasm-strip")
     ((equal a "--wasm-import-memory") "wasm-import-memory")
     ((equal a "--wasm-minimal-abi") "wasm-minimal-abi")
+    ((equal a "--wasm-reloc") "wasm-reloc")
     ((equal a "--wasm-embedded") "wasm-embedded")
     ((equal a "--auto-xao") "auto-xao")
     ((equal a "--no-stdlib-cache") "no-stdlib-cache")
