@@ -120,15 +120,11 @@
 }
 - (int)applyAmbsChunk:(NSData *)chunk {
   NSCAssert([NSThread isMainThread], @"Alien applyAmbsChunk off main thread");
-  if (!_alienHost || !chunk || chunk.length == 0U)
-    return AM_ERR_INVALID;
-  bool needReset = false;
-  return am_ios_host_apply_ambs_chunk(_alienHost, (const uint8_t *)chunk.bytes,
-                                      (size_t)chunk.length, &needReset);
+  return am_ios_host_apply_ambs_chunk(_alienHost, chunk.bytes, chunk.length, NULL); /* NULL host / empty: invalid */
 }
 - (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4 {
   NSCAssert([NSThread isMainThread], @"Alien varlistInit off main thread");
-  return _alienHost ? am_ios_host_varlist_init(_alienHost, count, defaultHeightQ4) : AM_ERR_INVALID;
+  return am_ios_host_varlist_init(_alienHost, count, defaultHeightQ4);
 }
 - (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
                    anchorIndex:(uint32_t)anchorIdx scrollYQ4:(int64_t)oldScrollQ4
@@ -136,10 +132,8 @@
                       outDelta:(int64_t *)outDelta
                    outScrollQ4:(int64_t *)outScrollQ4 {
   NSCAssert([NSThread isMainThread], @"Alien varlistSetHeight off main thread");
-  return _alienHost ? am_ios_host_varlist_set_height_anchored(
-                          _alienHost, idx, heightQ4, anchorIdx, oldScrollQ4, viewportHQ4,
-                          outDelta, outScrollQ4)
-                    : AM_ERR_INVALID;
+  return am_ios_host_varlist_set_height_anchored(_alienHost, idx, heightQ4, anchorIdx, oldScrollQ4, viewportHQ4,
+                                                 outDelta, outScrollQ4);
 }
 - (int)varlistWindowForScrollYQ4:(int64_t)scrollYQ4 viewportHQ4:(int64_t)viewportHQ4
                         overscan:(uint32_t)overscan outWindow:(AmVarListWindow *)outWindow {

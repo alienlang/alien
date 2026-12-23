@@ -96,9 +96,13 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_anim(int64_t flags, int64_t tx, double
 /* am_uikit_s_img_src: s_base holds s_len (0..65535) readable bytes (NULL only when s_len == 0). */
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_src(const uint8_t *s_base, int64_t s_len, int64_t flags, int64_t fit);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_route(int64_t p, int64_t x, int64_t kind, int64_t cb, int64_t fl);
+/* am_uikit_s_node_index: e holds 16 * cap readable / writable bytes (cap {u32 key, pad, 8 B value} entries). */
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_node_index(uint32_t *e, int64_t cap, int64_t a, int64_t op);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_tint_step(int64_t cls, int64_t nf, int64_t restore);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_delta_cap(int64_t base, int64_t delta, int64_t mx);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_map_cap(int64_t count, int64_t cap);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_deep_route(const uint8_t *r_base, int64_t r_len, const uint8_t *h_base,
+                                                 int64_t h_len);
 #ifdef __cplusplus
 }
 #endif
