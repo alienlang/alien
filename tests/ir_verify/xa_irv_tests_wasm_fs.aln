@@ -1,0 +1,1026 @@
+;;; In-process positive/negative suite for the freestanding Wasm32 verifier (tools/ir_verify/xa_irv_wasm_fs.aln).
+;;; Concatenated right after tools/ir_verify/xa_irv_wasm_fs.aln in Makefile IR_VERIFY_MODULES; run by
+;;; `alien-ir-verify --self-test` and `alien-ir-verify --wasm-fs-self-test`. Fixtures are assembled byte by byte
+;;; (independently of the compiler) so every kill names exactly one policy violation.
+
+;;; ============================================================================
+;;; Section 1: Minimal Wasm32 Byte Assembler (LEB128, Sections, Relocatable Code Bodies)
+;;; ============================================================================
+
+;; Unsigned LEB128 bytes of non-negative `v` (minimal form).
+(def- xwt-uleb ((v i64)) -> list
+  (xwt-uleb-acc v nil))
+
+;; Accumulator for `xwt-uleb`.
+(def- xwt-uleb-acc ((v i64) (acc list)) -> list
+  (if (fx< v 128) (reverse (cons v acc)) (xwt-uleb-acc (fxshr v 7) (cons (fx+ 128 (fxand v 127)) acc))))
+
+;; Arithmetic right shift of `v` by `k` (floor semantics for negative values).
+(def- xwt-sar ((v i64) (k i64)) -> i64
+  (if (fx>= v 0) (fxshr v k) (fx- -1 (fxshr (fx- -1 v) k))))
+
+;; Signed LEB128 bytes of `v` (minimal form).
+(def- xwt-sleb ((v i64) (acc list)) -> list
+  (let ((lo (fxand v 127)) (hi (xwt-sar v 7)))
+    (if (or (and (fx= hi 0) (fx< lo 64)) (and (fx= hi -1) (fx>= lo 64)))
+      (reverse (cons lo acc))
+      (xwt-sleb hi (cons (fx+ lo 128) acc)))))
+
+;; Five-byte padded LEB128 of `v` (unsigned when `v >= 0`, sign-extended otherwise), as relocatable sites use.
+(def- xwt-pad5 ((v i64)) -> list
+  (list (fx+ 128 (fxand v 127)) (fx+ 128 (fxand (xwt-sar v 7) 127)) (fx+ 128 (fxand (xwt-sar v 14) 127))
+        (fx+ 128 (fxand (xwt-sar v 21) 127)) (fxand (xwt-sar v 28) (if (fx< v 0) 127 15))))
+
+;; Length-prefixed name bytes of ASCII string `s`.
+(def- xwt-name ((s str)) -> list
+  (append (xwt-uleb (len s)) (xwt-str-bytes s 0 nil)))
+
+;; Bytes of `s[i..)` as a list.
+(def- xwt-str-bytes ((s str) (i i64) (acc list)) -> list
+  (if (fx>= i (len s)) (reverse acc) (xwt-str-bytes s (fx+ i 1) (cons (at s i) acc))))
+
+;; Framed section `id` around payload byte list `pay`.
+(def- xwt-sec ((id i64) (pay list)) -> list
+  (cons id (append (xwt-uleb (xwt-len pay)) pay)))
+
+;; Custom section `nm` around payload `pay`.
+(def- xwt-custom ((nm str) (pay list)) -> list
+  (xwt-sec 0 (append (xwt-name nm) pay)))
+
+;; Count-prefixed concatenation of byte-list `items`.
+(def- xwt-vec ((items list)) -> list
+  (append (xwt-uleb (xwt-len items)) (xwt-flat items nil)))
+
+;; Concatenate a list of byte lists in O(total) (reverse-prepend, one final `reverse`).
+(def- xwt-flat ((items list) (acc list)) -> list
+  (if (null items) (reverse acc) (xwt-flat (cdr items) (xwt-rev-onto (car items) acc))))
+
+;; Prepend the elements of `xs` in reverse order onto `acc`.
+(def- xwt-rev-onto ((xs list) (acc list)) -> list
+  (if (null xs) acc (xwt-rev-onto (cdr xs) (cons (car xs) acc))))
+
+;; Length of list `xs`.
+(def- xwt-len ((xs list)) -> i64
+  (xwt-len-acc xs 0))
+
+;; Accumulator for `xwt-len`.
+(def- xwt-len-acc ((xs list) (n i64)) -> i64
+  (if (null xs) n (xwt-len-acc (cdr xs) (fx+ n 1))))
+
+;; Binary string of byte list `bs`, prefixed with the Wasm magic and version.
+(def- xwt-module ((secs list)) -> str
+  (bytes-concat (xwt-to-strs (append (list 0 97 115 109 1 0 0 0) (xwt-flat secs nil)) nil)))
+
+;; One-byte strings of `bs` in order.
+(def- xwt-to-strs ((bs list) (acc list)) -> list
+  (if (null bs) (reverse acc) (xwt-to-strs (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Serialize code `items` (bytes, or `(vec rtype value sym [addend])` relocatable 5-byte sites; `rtype` 0 against
+;; symbol 0/1 means a defined-function number offset by `nfi`, 99 an unrelocated padded site) starting at payload
+;; offset `pos` onto reversed `acc`: `(vec bytes-rev relocs-rev pos)`.
+(def- xwt-ser ((items list) (pos i64) (nfi i64) (obj-p bool) (acc list) (rels list)) -> vec
+  (if (null items)
+    (vec acc rels pos)
+    (let ((x (car items)))
+      (if (vecp x)
+        (let* ((ty (at x 0)) (v (if (and (fx= ty 0) (fx<= (at x 2) 1)) (fx+ (at x 1) nfi) (at x 1)))
+               (ad (if (fx>= (vec-len x) 4) (at x 3) 0)))
+          (xwt-ser (cdr items) (fx+ pos 5) nfi obj-p (xwt-rev-onto (xwt-pad5 v) acc)
+            (if (and obj-p (not (fx= ty 99))) (cons (vec ty pos (at x 2) ad) rels) rels)))
+        (xwt-ser (cdr items) (fx+ pos 1) nfi obj-p (cons x acc) rels)))))
+
+;; Byte length of serialized `items` (relocatable sites are five bytes).
+(def- xwt-items-len ((items list) (n i64)) -> i64
+  (cond ((null items) n) ((vecp (car items)) (xwt-items-len (cdr items) (fx+ n 5))) (t (xwt-items-len (cdr items) (fx+ n 1)))))
+
+;; Serialize bodies `(vec locals-bytes items)` into a CODE payload: `(vec payload relocs)`.
+(def- xwt-code ((bodies list) (nfi i64) (obj-p bool)) -> vec
+  (let ((h (xwt-uleb (xwt-len bodies))))
+    (xwt-code-loop bodies (xwt-rev-onto h nil) (xwt-len h) nfi obj-p nil)))
+
+;; Accumulate CODE bodies onto reversed `rev` at payload offset `pos`, tracking relocation offsets in O(total).
+(def- xwt-code-loop ((bodies list) (rev list) (pos i64) (nfi i64) (obj-p bool) (rels list)) -> vec
+  (if (null bodies)
+    (vec (reverse rev) (reverse rels))
+    (let* ((bd (car bodies)) (lb (at bd 0)) (sz (fx+ (xwt-len lb) (xwt-items-len (at bd 1) 0)))
+           (hdr (append (xwt-uleb sz) lb))
+           (r (xwt-ser (at bd 1) (fx+ pos (xwt-len hdr)) nfi obj-p (xwt-rev-onto hdr rev) rels)))
+      (xwt-code-loop (cdr bodies) (at r 0) (at r 2) nfi obj-p (at r 1)))))
+
+;; Encode relocation entries `(vec type offset index addend)` (addend only for memory types) for `reloc.CODE`.
+(def- xwt-relocs ((rels list) (acc list)) -> list
+  (if (null rels)
+    (reverse acc)
+    (let* ((r (car rels)) (ty (at r 0))
+           (a1 (xwt-rev-onto (xwt-uleb (if (fx< (at r 2) 0) 0 (at r 2))) (xwt-rev-onto (xwt-uleb (at r 1)) (cons ty acc)))))
+      (xwt-relocs (cdr rels) (if (or (fx= ty 3) (fx= ty 4) (fx= ty 5)) (xwt-rev-onto (xwt-sleb (at r 3) nil) a1) a1)))))
+
+;;; ============================================================================
+;;; Section 2: Fixture Modules (Compiler-Shaped Framed Object, Linked Module)
+;;; ============================================================================
+
+;; `global.get/set env.__stack_pointer` relocatable site (symbol 2).
+(def- xwt-gsp () -> vec
+  (vec 7 0 2))
+
+;; Committed prologue `SP - 32 -> L0 -> SP`.
+(def- xwt-prologue () -> list
+  (list 35 (xwt-gsp) 65 32 107 34 0 36 (xwt-gsp)))
+
+;; Matching epilogue `L0 + 32 -> SP`.
+(def- xwt-epilogue () -> list
+  (list 32 0 65 32 106 36 (xwt-gsp)))
+
+;; Call `leaf` and keep its result in local 1.
+(def- xwt-call-leaf () -> list
+  (list 16 (vec 0 0 0) 33 1))
+
+;; Framed body: prologue, `call leaf`, then `tail` (default: restore, return).
+(def- xwt-framed-with ((tail list)) -> list
+  (append (xwt-prologue) (append (xwt-call-leaf) tail)))
+
+;; Framed non-leaf body: prologue, `call leaf`, restore, return.
+(def- xwt-framed-items () -> list
+  (xwt-framed-with (append (xwt-epilogue) (list 32 1 15 11))))
+
+;; Over-aligned framed body: `O = SP; SP = L = (O - f) & -a`, restoring `SP = O`.
+(def- xwt-aligned-f ((f i64) (a i64)) -> list
+  (append (list 35 (xwt-gsp) 34 2 65) (append (xwt-sleb f nil) (append (list 107 65) (append (xwt-sleb (fx- 0 a) nil)
+    (list 113 34 0 36 (xwt-gsp) 16 (vec 0 0 0) 33 1 32 2 36 (xwt-gsp) 32 1 15 11))))))
+
+;; Over-aligned framed body with a 32-byte frame.
+(def- xwt-aligned-items ((a i64)) -> list
+  (xwt-aligned-f 32 a))
+
+;; Leaf body returning the constant 7.
+(def- xwt-leaf-items () -> list
+  (list 66 7 11))
+
+;; `v128.const 0` (16 zero lane bytes).
+(def- xwt-v128z () -> list
+  (list 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+;; Leaf pushing two `v128` operands, running `simd` (bytes), dropping its result, and returning 7.
+(def- xwt-simd2 ((simd list)) -> list
+  (append (xwt-v128z) (append (xwt-v128z) (append simd (list 26 66 7 11)))))
+
+;; Count function imports among extra imports `(vec mod name kind desc-bytes)`.
+(def- xwt-nfi ((imps list) (n i64)) -> i64
+  (cond ((null imps) n) ((fx= (at (car imps) 2) 0) (xwt-nfi (cdr imps) (fx+ n 1))) (t (xwt-nfi (cdr imps) n))))
+
+;; Encode extra imports.
+(def- xwt-imps ((imps list) (acc list)) -> list
+  (if (null imps)
+    (reverse acc)
+    (let ((im (car imps)))
+      (xwt-imps (cdr imps) (cons (append (xwt-name (at im 0)) (append (xwt-name (at im 1)) (cons (at im 2) (at im 3)))) acc)))))
+
+;; Shared function types: 0 `()->(i64)`, 1 `(i32)->(i32)`, 2 `()->()`.
+(def- xwt-types () -> list
+  (xwt-sec 1 (xwt-vec (list (list 96 0 1 126) (list 96 1 127 1 127) (list 96 0 0)))))
+
+;; Compiler-shaped relocatable object: imports `env.__linear_memory` (flags `mf`) and mutable `env.__stack_pointer`,
+;; defined `leaf` (symbol flags `lfl`) and framed `framed`, plus knobs (`data`: data-segment entries, `tbl`: a
+;; defined table, `dc`: a DataCount section matching `data`; `reloc.CODE` targets the shifted code section index).
+(def- xwt-obj-d ((leaf list) (framed list) (imps list) (xsyms list) (mf i64) (feats list) (xlink list) (lfl i64)
+                 (data list) (tbl bool) (dc bool)) -> str
+  (let* ((nfi (xwt-nfi imps 0))
+         (cr (xwt-code (list (vec (list 1 1 127) leaf) (vec (list 3 1 127 1 126 1 127) framed)) nfi t))
+         (mem (append (xwt-name "env") (append (xwt-name "__linear_memory") (if (fx= (fxand mf 1) 1) (list 2 mf 1 1) (list 2 mf 1)))))
+         (sp (append (xwt-name "env") (append (xwt-name "__stack_pointer") (list 3 127 1))))
+         (syms (append (list (append (list 0 lfl) (append (xwt-uleb nfi) (xwt-name "leaf")))
+                             (append (list 0 0) (append (xwt-uleb (fx+ nfi 1)) (xwt-name "framed")))
+                             (list 2 16 0))
+                       xsyms))
+         (symtab (xwt-vec syms))
+         (ci (fx+ 3 (fx+ (if tbl 1 0) (if dc 1 0)))))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-types)
+              (xwt-sec 2 (xwt-vec (append (list mem sp) (xwt-imps imps nil))))
+              (xwt-sec 3 (list 2 0 0))
+              (if tbl (xwt-sec 4 (list 1 112 0 1)) nil)
+              (if dc (xwt-sec 12 (xwt-uleb (xwt-len data))) nil)
+              (xwt-sec 10 (at cr 0))
+              (if (pairp data) (xwt-sec 11 (xwt-vec data)) nil)
+              (xwt-custom "linking" (append (list 2 8) (append (xwt-uleb (xwt-len symtab)) (append symtab xlink))))
+              (xwt-custom "reloc.CODE" (append (list ci) (append (xwt-uleb (xwt-len (at cr 1))) (xwt-relocs (at cr 1) nil))))
+              (xwt-custom "target_features" (xwt-vec feats)))
+        nil))))
+
+;; `xwt-obj-d` without data segments or tables.
+(def- xwt-obj ((leaf list) (framed list) (imps list) (xsyms list) (mf i64) (feats list) (xlink list) (lfl i64)) -> str
+  (xwt-obj-d leaf framed imps xsyms mf feats xlink lfl nil nil nil))
+
+;; Baseline strict no-FFI framed object.
+(def- xwt-obj-base () -> str
+  (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 2))
+
+;; Object whose leaf body is `leaf`.
+(def- xwt-obj-leaf ((leaf list)) -> str
+  (xwt-obj leaf (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 2))
+
+;; Object whose framed body is `framed`.
+(def- xwt-obj-framed ((framed list)) -> str
+  (xwt-obj (xwt-leaf-items) framed nil nil 0 (xwt-feats-base) nil 2))
+
+;; Object importing `env.trap : ()->()` (function 0, undefined symbol 3) with `leaf`/`framed` bodies.
+(def- xwt-obj-trap ((leaf list) (framed list)) -> str
+  (xwt-obj leaf framed (list (vec "env" "trap" 0 (list 2))) (list (list 0 16 0)) 0 (xwt-feats-base) nil 2))
+
+;; Object with one 8-byte data segment named `seg` and data symbol 3 `ro` (flags `fl`, size 8) read by `leaf`.
+(def- xwt-obj-data ((leaf list) (fl i64) (seg str)) -> str
+  (xwt-obj-data-sf leaf fl seg 0))
+
+;; `xwt-obj-data` whose `WASM_SEGMENT_INFO` entry carries segment flags `sf`.
+(def- xwt-obj-data-sf ((leaf list) (fl i64) (seg str) (sf i64)) -> str
+  (xwt-obj-data-x leaf fl seg sf nil))
+
+;; `xwt-obj-data-sf` plus a matching DataCount section when `dc`.
+(def- xwt-obj-data-x ((leaf list) (fl i64) (seg str) (sf i64) (dc bool)) -> str
+  (let ((si (append (list 1) (append (xwt-name seg) (list 0 sf)))))
+    (xwt-obj-d leaf (xwt-framed-items) nil (list (append (list 1 fl) (append (xwt-name "ro") (list 0 0 8)))) 0
+               (xwt-feats-base) (append (list 5) (append (xwt-uleb (xwt-len si)) si)) 2
+               (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)) nil dc)))
+
+;; `.rodata.ro` object declaring DataCount, so bulk-memory data-segment opcodes in `leaf` decode and reach the policy gate.
+(def- xwt-obj-dcount ((leaf list)) -> str
+  (xwt-obj-data-x leaf 2 ".rodata.ro" 0 t))
+
+;; Linked module whose single `()->(i64)` body `items` may use bulk-memory data opcodes against one passive segment.
+(def- xwt-linked-dcount ((items list)) -> str
+  (let ((cr (xwt-code (list (vec (list 0) items)) 0 nil)))
+    (xwt-module
+      (list (xwt-types) (xwt-sec 3 (list 1 0)) (xwt-sec 5 (list 1 0 1)) (xwt-sec 12 (list 1)) (xwt-sec 10 (at cr 0))
+            (xwt-sec 11 (xwt-vec (list (list 1 4 1 2 3 4))))))))
+
+;; Import name bytes forging a PASS line and a terminal escape: `x`, LF, a fake verdict, ESC `[2J`, `\`, and U+00E9.
+(def- xwt-forged-name () -> str
+  (bytes-concat (list "x" (bytes-byte 10) "IR-VERIFY PASS (1 ms): ok" (bytes-byte 27) "[2J\\" (bytes-byte 195) (bytes-byte 169))))
+
+;; Object importing the unallowlisted `env.<xwt-forged-name> : ()->()`.
+(def- xwt-obj-forged () -> str
+  (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" (xwt-forged-name) 0 (list 2))) nil 0 (xwt-feats-base) nil 2))
+
+;; `xwf-safe-name` spelling of string `s`.
+(def- xwt-safe ((s str)) -> str
+  (xwf-safe-name (xwf-to-u8 s 0 (len s) (u8-vec-make (len s) 0)) s 0 (len s)))
+
+;; `.rodata.ro` object reading through `leaf`.
+(def- xwt-obj-ro ((leaf list)) -> str
+  (xwt-obj-data leaf 2 ".rodata.ro"))
+
+;; Default `target_features` entries (`+mutable-globals`, `+sign-ext`).
+(def- xwt-feats-base () -> list
+  (list (cons 43 (xwt-name "mutable-globals")) (cons 43 (xwt-name "sign-ext"))))
+
+;; Default linked global 0: mutable `i32` stack pointer starting at 65536.
+(def- xwt-g0 () -> list
+  (list 127 1 65 128 128 4 11))
+
+;; Linked module: extra imports `imps`, optional table, memory flags `mf`, global 0 `g0` plus `xglob`, exports, a
+;; valid `()->()` start function when `start`, and optional element segments.
+(def- xwt-linked-full ((leaf list) (tbl bool) (mf i64) (xexp list) (start bool) (elem list) (xglob list) (imps list)
+                       (g0 list)) -> str
+  (let* ((nfi (xwt-nfi imps 0))
+         (bods (append (list (vec (list 1 1 127) leaf) (vec (list 3 1 127 1 126 1 127) (xwt-framed-items)))
+                       (if start (list (vec (list 0) (list 11))) nil)))
+         (cr (xwt-code bods nfi nil))
+         (exps (append (list (append (xwt-name "framed") (cons 0 (xwt-uleb (fx+ nfi 1)))) (append (xwt-name "memory") (list 2 0)))
+                       xexp)))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-types)
+              (if (pairp imps) (xwt-sec 2 (xwt-vec (xwt-imps imps nil))) nil)
+              (xwt-sec 3 (if start (list 3 0 0 2) (list 2 0 0)))
+              (if tbl (xwt-sec 4 (list 1 112 0 1)) nil)
+              (xwt-sec 5 (if (fx= (fxand mf 1) 1) (list 1 mf 2 2) (list 1 mf 2)))
+              (xwt-sec 6 (xwt-vec (cons g0 xglob)))
+              (xwt-sec 7 (xwt-vec exps))
+              (if start (xwt-sec 8 (xwt-uleb (fx+ nfi 2))) nil)
+              (if (pairp elem) (xwt-sec 9 elem) nil)
+              (xwt-sec 10 (at cr 0)))
+        nil))))
+
+;; Linked module without extra imports and with the default stack-pointer global.
+(def- xwt-linked ((leaf list) (tbl bool) (mf i64) (xexp list) (start bool) (elem list) (xglob list)) -> str
+  (xwt-linked-full leaf tbl mf xexp start elem xglob nil (xwt-g0)))
+
+;; Drop nil entries from a section list (tail-recursive).
+(def- xwt-drop-nil ((xs list) (acc list)) -> list
+  (cond ((null xs) (reverse acc)) ((null (car xs)) (xwt-drop-nil (cdr xs) acc)) (t (xwt-drop-nil (cdr xs) (cons (car xs) acc)))))
+
+;; Baseline linked module (no table, plain memory).
+(def- xwt-linked-leaf ((leaf list)) -> str
+  (xwt-linked leaf nil 0 nil nil nil nil))
+
+;; Linked module importing `env.trap : ()->()` (function 0) with extra exports, table, and element knobs.
+(def- xwt-linked-trap ((xexp list) (tbl bool) (elem list)) -> str
+  (xwt-linked-full (xwt-leaf-items) tbl 0 xexp nil elem nil (list (vec "env" "trap" 0 (list 2))) (xwt-g0)))
+
+;; Import-only linked module re-exporting the allowlisted foreign import `env.puts` (no function section).
+(def- xwt-reexport () -> str
+  (xwt-module
+    (list (xwt-types)
+          (xwt-sec 2 (xwt-vec (xwt-imps (list (vec "env" "puts" 0 (list 1))) nil)))
+          (xwt-sec 5 (list 1 0 1))
+          (xwt-sec 7 (xwt-vec (list (append (xwt-name "puts") (list 0 0))))))))
+
+;;; ============================================================================
+;;; Section 3: Case Table and Runner
+;;; ============================================================================
+
+;; Every case: `(vec name module-bytes cli-flags expected-failure-substring-or-nil)`.
+(def xwt-cases () -> list
+  (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
+                  (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
+                  (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-linked) (xwt-cases-limits)
+                  (xwt-cases-names))
+            nil))
+
+;; Symbol-binding cases: `BINDING_WEAK` and `WASM_SYM_EXPORTED` are rejected on every symbol kind.
+(def- xwt-cases-sym () -> list
+  (let ((imp (list (vec "env" "puts" 0 (list 1)))) (ext (list "--allow-extern-c" "puts:i32->i32")))
+    (list
+      (vec "obj weak defined function (flags 1)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 1)
+           nil "weak function symbol leaf is forbidden")
+      (vec "obj weak local function (flags 3)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 3)
+           nil "weak function symbol leaf is forbidden")
+      (vec "obj weak hidden function (flags 5)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 5)
+           nil "weak function symbol leaf is forbidden")
+      (vec "obj hidden exported function (flags 0x24)"
+           (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 36) nil
+           "exported function symbol leaf is forbidden")
+      (vec "obj hidden function (flags 4)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 4) nil nil)
+      (vec "obj weak undefined function import (flags 0x51)"
+           (xwt-obj (xwt-leaf-items) (xwt-framed-items) imp (list (append (list 0 81 0) (xwt-name "puts"))) 0 (xwt-feats-base) nil 2)
+           ext "weak function symbol puts is forbidden")
+      (vec "obj exported undefined function import (flags 0x30)"
+           (xwt-obj (xwt-leaf-items) (xwt-framed-items) imp (list (list 0 48 0)) 0 (xwt-feats-base) nil 2) ext
+           "exported function symbol #0 is forbidden"))))
+
+;; Relocatable-object cases (strict framed object, policy kills, relocation mutants).
+(def- xwt-cases-obj () -> list
+  (list
+    (vec "obj strict no-FFI framed object" (xwt-obj-base) nil nil)
+    (vec "obj framed object within --max-stack-bytes" (xwt-obj-base) (list "--max-stack-bytes" "32") nil)
+    (vec "obj shadow-stack budget overflow" (xwt-obj-base) (list "--max-stack-bytes" "31") "exceeds --max-stack-bytes")
+    (vec "obj unguarded direct recursion" (xwt-obj-leaf (list 16 (vec 0 0 0) 11)) nil "unguarded direct recursion")
+    (vec "obj --allow-bounded-recursion fails closed" (xwt-obj-leaf (list 16 (vec 0 0 0) 11)) (list "--allow-bounded-recursion")
+         "bounded recursion is unsupported; --allow-bounded-recursion fails closed")
+    (vec "obj --max-recursion-depth fails closed" (xwt-obj-base) (list "--max-recursion-depth" "4")
+         "--max-recursion-depth is unsupported and fails closed")
+    (vec "obj unpermitted memory.grow" (xwt-obj-leaf (list 65 1 64 0 26 66 7 11)) nil "requires --allow-wasm-grow")
+    (vec "obj permitted memory.grow" (xwt-obj-leaf (list 65 1 64 0 26 66 7 11)) (list "--allow-wasm-grow") nil)
+    (vec "obj FP without --allow-fp-simd" (xwt-obj-leaf (list 67 0 0 128 63 26 66 7 11)) nil "requires --allow-fp-simd")
+    (vec "obj unpermitted relaxed-SIMD" (xwt-obj-leaf (xwt-simd2 (list 253 128 2))) (list "--allow-fp-simd")
+         "requires --wasm-feature relaxed-simd")
+    (vec "obj permitted relaxed-SIMD" (xwt-obj-leaf (xwt-simd2 (list 253 128 2)))
+         (list "--allow-fp-simd" "--wasm-feature" "relaxed-simd") nil)
+    (vec "obj atomic opcode" (xwt-obj-leaf (list 254 3 0 66 7 11)) nil "atomic (0xFE) opcode is forbidden")
+    (vec "obj unallowlisted foreign import"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1))) nil 0 (xwt-feats-base) nil 2)
+         nil "unallowlisted foreign import env.puts")
+    (vec "obj allowlisted foreign import"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1))) nil 0 (xwt-feats-base) nil 2)
+         (list "--allow-extern-c" "puts:i32->i32") nil)
+    (vec "obj foreign import signature mismatch"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1))) nil 0 (xwt-feats-base) nil 2)
+         (list "--allow-extern-c" "puts:(i64)->(i32)") "has signature (i32)->(i32) but --allow-extern-c allows (i64)->(i32)")
+    (vec "obj undefined symbol renaming an allowlisted import"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1)))
+                  (list (append (list 0 80 0) (xwt-name "system"))) 0 (xwt-feats-base) nil 2)
+         (list "--allow-extern-c" "puts:i32->i32") "undefined function symbol system does not name its import puts")
+    (vec "obj undefined symbol naming its import"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) (list (vec "env" "puts" 0 (list 1)))
+                  (list (append (list 0 80 0) (xwt-name "puts"))) 0 (xwt-feats-base) nil 2)
+         (list "--allow-extern-c" "puts:i32->i32") nil)
+    (vec "obj shared memory import" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 3 (xwt-feats-base) nil 2) nil
+         "shared/atomic imported memory is forbidden")
+    (vec "obj +atomics target feature"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (list (cons 43 (xwt-name "atomics"))) nil 2) nil
+         "target feature +atomics")
+    (vec "obj init functions" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) (list 6 2 1 0) 2) nil
+         "WASM_INIT_FUNCS")
+    (vec "obj duplicate WASM_SYMBOL_TABLE" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) (list 8 1 0) 2)
+         nil "duplicate WASM_SYMBOL_TABLE subsection")
+    (vec "obj duplicate WASM_SEGMENT_INFO"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) (list 5 1 0 5 1 0) 2) nil
+         "duplicate WASM_SEGMENT_INFO subsection")
+    (vec "obj unrelocated call immediate" (xwt-obj-framed (append (xwt-prologue) (append (list 16 (vec 99 0 0) 33 1)
+                                                                    (append (xwt-epilogue) (list 32 1 15 11)))))
+         nil "lack relocations")
+    (vec "obj R_WASM_MEMORY_ADDR_I32 in code" (xwt-obj-leaf (list 65 (vec 5 0 0) 26 66 7 11)) nil
+         "R_WASM_MEMORY_ADDR_I32 is only valid in reloc.DATA")
+    (vec "obj call_indirect without --allow-extern-c"
+         (xwt-obj (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) (xwt-framed-items)
+                  (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (list (list 5 16 0)) 0 (xwt-feats-base) nil 2)
+         nil "env.__indirect_function_table import requires --allow-extern-c")
+    (vec "obj call_indirect with --allow-extern-c"
+         (xwt-obj (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) (xwt-framed-items)
+                  (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (list (list 5 16 0)) 0 (xwt-feats-base) nil 2)
+         (list "--allow-extern-c" "none") nil)
+    (vec "obj defined table" (xwt-obj-d (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 2 nil t nil)
+         (list "--allow-extern-c" "none") "must import env.__indirect_function_table, not define a table")
+    (vec "obj malformed section framing" (bytes-concat (list (xwt-obj-base) (bytes-byte 1) (bytes-byte 9))) nil
+         "malformed section framing")))
+
+;; Decoder-desync cases: `select t`, `ref.null` heap types, unassigned SIMD sub-opcodes, and SIMD lane immediates.
+(def- xwt-cases-decode () -> list
+  (list
+    (vec "obj select (ref null 14) smuggling memory.grow" (xwt-obj-leaf (list 65 0 65 0 65 0 28 1 99 14 65 1 64 0 26 26 66 7 11))
+         nil "invalid select type 0x63")
+    (vec "obj select (ref null 14) smuggling table.set"
+         (xwt-obj-leaf (list 65 0 65 0 65 0 28 1 99 14 65 0 208 112 38 0 26 66 7 11)) (list "--allow-extern-c" "none")
+         "invalid select type 0x63")
+    (vec "obj select (ref null 14) smuggling global.set"
+         (xwt-obj-leaf (list 65 0 65 0 65 0 28 1 99 14 65 0 36 (vec 7 0 2) 26 66 7 11)) nil "invalid select type 0x63")
+    (vec "obj select t arity 2" (xwt-obj-leaf (list 65 0 65 0 65 0 28 2 127 127 26 66 7 11)) nil "select t arity must be 1")
+    (vec "obj valid select i32" (xwt-obj-leaf (list 65 0 65 0 65 0 28 1 127 26 66 7 11)) nil nil)
+    (vec "obj ref.null 2176 (D0 80 11) smuggling memory.grow" (xwt-obj-leaf (list 208 128 17 65 1 64 0 26 26 66 7 11))
+         (list "--allow-extern-c" "none") "ref.null heap type 0x80 is not funcref")
+    (vec "obj unassigned 0xFD 154" (xwt-obj-leaf (xwt-simd2 (list 253 154 1))) (list "--allow-fp-simd")
+         "unassigned 0xFD sub-opcode 154")
+    (vec "obj unassigned 0xFD 162" (xwt-obj-leaf (xwt-simd2 (list 253 162 1))) (list "--allow-fp-simd")
+         "unassigned 0xFD sub-opcode 162")
+    (vec "obj unassigned 0xFD 276" (xwt-obj-leaf (xwt-simd2 (list 253 148 2))) (list "--allow-fp-simd" "--wasm-feature" "relaxed-simd")
+         "unassigned 0xFD sub-opcode 276")
+    (vec "obj assigned 0xFD 102 (i8x16.narrow_i16x8_u)" (xwt-obj-leaf (xwt-simd2 (list 253 102))) (list "--allow-fp-simd") nil)
+    (vec "obj extract_lane lane 16" (xwt-obj-leaf (append (xwt-v128z) (list 253 21 16 26 66 7 11))) (list "--allow-fp-simd")
+         "SIMD lane index 16 out of range (16)")
+    (vec "obj i64x2 replace_lane lane 2"
+         (xwt-obj-leaf (append (xwt-v128z) (list 66 0 253 30 2 26 66 7 11))) (list "--allow-fp-simd") "SIMD lane index 2 out of range (2)")
+    (vec "obj shuffle lane 32"
+         (xwt-obj-leaf (xwt-simd2 (list 253 13 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 32))) (list "--allow-fp-simd")
+         "SIMD lane index 32 out of range (32)")
+    (vec "obj load32_lane lane 4"
+         (xwt-obj-leaf (append (list 65 0) (append (xwt-v128z) (list 253 86 2 0 4 26 66 7 11))))
+         (list "--allow-fp-simd") "SIMD lane index 4 out of range (4)")))
+
+;; Shadow-stack frame cases: prologue/epilogue shapes, frame exits, and relocated frame immediates.
+(def- xwt-cases-frame () -> list
+  (list
+    (vec "obj over-aligned frame" (xwt-obj-framed (xwt-aligned-items 64)) (list "--max-stack-bytes" "80") nil)
+    (vec "obj over-aligned padding charged" (xwt-obj-framed (xwt-aligned-items 64)) (list "--max-stack-bytes" "79")
+         "exceeds --max-stack-bytes 79")
+    (vec "obj over-aligned frame with a non-power-of-two mask" (xwt-obj-framed (xwt-aligned-items 48)) nil
+         "must be i32.const -32 or -64")
+    (vec "obj over-aligned frame with an i32.const 0 mask" (xwt-obj-framed (xwt-aligned-items 0)) nil
+         "must be i32.const -32 or -64")
+    (vec "obj frame size 1 in an over-aligned frame" (xwt-obj-framed (xwt-aligned-f 1 64)) nil "is not a multiple of 16 bytes")
+    (vec "obj frame size 1" (xwt-obj-framed (append (list 35 (xwt-gsp) 65 1 107 34 0 36 (xwt-gsp)) (append (xwt-call-leaf)
+                              (list 32 0 65 1 106 36 (xwt-gsp) 32 1 15 11))))
+         nil "is not a multiple of 16 bytes")
+    (vec "obj uncommitted leaf frame across a call"
+         (xwt-obj-framed (list 35 (xwt-gsp) 65 32 107 33 0 16 (vec 0 0 0) 15 11)) nil "is live across calls")
+    (vec "obj prologue after control flow"
+         (xwt-obj-framed (append (list 2 64 11) (xwt-framed-items))) nil "not in its entry straight-line region")
+    (vec "obj arbitrary env.__stack_pointer mutation" (xwt-obj-leaf (list 65 0 36 (xwt-gsp) 66 7 11)) nil
+         "arbitrary env.__stack_pointer mutation")
+    (vec "obj forged epilogue constant" (xwt-obj-framed (xwt-framed-with (list 32 0 65 16 106 36 (xwt-gsp) 32 1 15 11))) nil
+         "not a verified frame epilogue")
+    (vec "obj return without restoring the stack pointer" (xwt-obj-framed (xwt-framed-with (list 32 1 15 11))) nil
+         "return in framed leaves the committed stack frame")
+    (vec "obj early return without restoring the stack pointer"
+         (xwt-obj-framed (xwt-framed-with (append (list 32 1 15) (append (xwt-epilogue) (list 32 1 15 11))))) nil
+         "return in framed leaves the committed stack frame")
+    (vec "obj frame local rewritten"
+         (xwt-obj-framed (append (xwt-prologue) (append (list 65 0 33 0) (append (xwt-call-leaf) (append (xwt-epilogue) (list 32 1 15 11))))))
+         nil "rewritten after the prologue")
+    (vec "obj branch to the function label in a committed frame"
+         (xwt-obj-framed (xwt-framed-with (append (list 12 0) (append (xwt-epilogue) (list 32 1 15 11))))) nil
+         "branch to the function label")
+    (vec "obj br_table to the function label in a committed frame"
+         (xwt-obj-framed (xwt-framed-with (append (list 65 0 14 0 0) (append (xwt-epilogue) (list 32 1 15 11))))) nil
+         "branch to the function label")
+    (vec "obj tail call in a committed frame" (xwt-obj-framed (append (xwt-prologue) (list 18 (vec 0 0 0) 11))) nil
+         "tail call inside the committed stack frame")
+    (vec "obj fall off the end without restoring" (xwt-obj-framed (xwt-framed-with (list 32 1 11))) nil
+         "can fall off its end without restoring")
+    (vec "obj restore only inside an if without else"
+         (xwt-obj-framed (xwt-framed-with (append (list 65 1 4 64) (append (xwt-epilogue) (list 32 1 15 11 11))))) nil
+         "can fall off its end without restoring")
+    (vec "obj restore followed by more code"
+         (xwt-obj-framed (xwt-framed-with (append (xwt-epilogue) (append (xwt-call-leaf) (list 32 1 15 11))))) nil
+         "does not immediately leave the function")
+    (vec "obj relocated prologue i32.const"
+         (xwt-obj-framed (append (list 35 (xwt-gsp) 65 (vec 1 32 0) 107 34 0 36 (xwt-gsp)) (append (xwt-call-leaf)
+                           (append (xwt-epilogue) (list 32 1 15 11)))))
+         (list "--allow-extern-c" "none") "rewrites a verified env.__stack_pointer frame immediate")
+    (vec "obj relocated epilogue i32.const"
+         (xwt-obj-framed (xwt-framed-with (list 32 0 65 (vec 1 32 0) 106 36 (xwt-gsp) 32 1 15 11)))
+         (list "--allow-extern-c" "none") "rewrites a verified env.__stack_pointer frame immediate")
+    (vec "obj trap call before the frame restore" (xwt-obj-trap (xwt-leaf-items) (append (xwt-prologue) (list 16 (vec 0 0 3) 0 11)))
+         (list "--wasm-trap-import" "trap") "trap import call in framed leaves the committed stack frame")
+    (vec "obj trap call after the frame restore"
+         (xwt-obj-trap (xwt-leaf-items) (xwt-framed-with (append (xwt-epilogue) (list 16 (vec 0 0 3) 0 11))))
+         (list "--wasm-trap-import" "trap") nil)
+    (vec "obj trap call outside unreachable" (xwt-obj-trap (list 16 (vec 0 0 3) 66 7 11) (xwt-framed-items))
+         (list "--wasm-trap-import" "trap") "must be a plain call followed by unreachable")
+    (vec "obj ref.func of the trap import" (xwt-obj-trap (list 210 (vec 0 0 3) 26 66 7 11) (xwt-framed-items))
+         (list "--allow-extern-c" "none" "--wasm-trap-import" "trap") "ref.func of the --wasm-trap-import handler")
+    (vec "obj R_WASM_TABLE_INDEX_SLEB of the trap import" (xwt-obj-trap (list 65 (vec 1 0 3) 26 66 7 11) (xwt-framed-items))
+         (list "--allow-extern-c" "none" "--wasm-trap-import" "trap") "R_WASM_TABLE_INDEX_SLEB of the --wasm-trap-import handler")))
+
+;; Static-data cases: symbol linkage, segment names, relocated access bounds, and `.rodata` immutability.
+(def- xwt-cases-data () -> list
+  (list
+    (vec "obj rodata load in bounds" (xwt-obj-ro (list 65 0 41 3 (vec 3 0 3) 26 66 7 11)) nil nil)
+    (vec "obj rodata load past the symbol" (xwt-obj-ro (list 65 0 41 3 (vec 3 4 3 4) 26 66 7 11)) nil
+         "relocated 8-byte access at addend 4 + offset 0 overruns data symbol ro")
+    (vec "obj negative rodata addend" (xwt-obj-ro (list 65 0 40 2 (vec 3 0 3 -1) 26 66 7 11)) nil
+         "relocation addend -1 is negative (data symbol ro)")
+    (vec "obj i32.const rodata address feeding a load in bounds" (xwt-obj-ro (list 65 (vec 4 0 3) 40 2 4 26 66 7 11)) nil nil)
+    (vec "obj i32.const rodata address feeding a load past the symbol" (xwt-obj-ro (list 65 (vec 4 0 3) 41 3 4 26 66 7 11)) nil
+         "relocated 8-byte access at addend 0 + offset 4 overruns data symbol ro")
+    (vec "obj rodata store through a relocated memarg" (xwt-obj-ro (list 65 0 66 0 55 3 (vec 3 0 3) 66 7 11)) nil
+         "store or bulk write through a relocated address of read-only data symbol ro")
+    (vec "obj rodata store through a relocated i32.const" (xwt-obj-ro (list 65 (vec 4 0 3) 66 0 55 3 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata memory.fill" (xwt-obj-ro (list 65 (vec 4 0 3) 65 0 65 8 252 11 0 66 7 11)) nil "read-only data symbol ro")
+    (vec "obj rodata store even with --allow-static-mut" (xwt-obj-ro (list 65 (vec 4 0 3) 66 0 55 3 0 66 7 11))
+         (list "--allow-static-mut") "read-only data symbol ro")
+    (vec "obj rodata address stored as a value" (xwt-obj-ro (list 65 0 65 (vec 4 0 3) 54 2 0 66 7 11)) nil nil)
+    (vec "obj .data store with --allow-static-mut" (xwt-obj-data (list 65 (vec 4 0 3) 66 0 55 3 0 66 7 11) 2 ".data.ro")
+         (list "--allow-static-mut") nil)
+    (vec "obj .data segment without --allow-static-mut" (xwt-obj-data (xwt-leaf-items) 2 ".data.ro") nil
+         "mutable data segment .data.ro requires --allow-static-mut")
+    (vec "obj .text segment with --allow-static-mut" (xwt-obj-data (xwt-leaf-items) 2 ".text.ro") (list "--allow-static-mut")
+         "is not a .rodata./.data./.bss./.alien. segment")
+    (vec "obj weak data symbol" (xwt-obj-data (xwt-leaf-items) 5 ".rodata.ro") nil "weak data symbol ro")
+    (vec "obj exported data symbol" (xwt-obj-data (xwt-leaf-items) 36 ".rodata.ro") nil "exported data symbol ro")
+    (vec "obj default-visibility global data symbol" (xwt-obj-data (xwt-leaf-items) 0 ".rodata.ro") nil
+         "must be local (BINDING_LOCAL) or hidden (VISIBILITY_HIDDEN)")
+    (vec "obj hidden data symbol" (xwt-obj-data (xwt-leaf-items) 4 ".rodata.ro") nil nil)
+    (vec "obj WASM_SEG_FLAG_STRINGS segment" (xwt-obj-data-sf (xwt-leaf-items) 2 ".rodata.ro" 1) nil
+         "data segment .rodata.ro has WASM_SEGMENT_INFO flags 0x1 (must be 0)")
+    (vec "obj WASM_SEGMENT_INFO retain flag" (xwt-obj-data-sf (xwt-leaf-items) 2 ".rodata.ro" 4) nil "(must be 0)")))
+
+;; Stack-tracked `.rodata` cases: the abstract operand-stack pass binds a relocated `i32.const` base to the exact
+;; access that pops it as its address (through computed values, `nop`, `local.tee`, and blocks), and a relocated
+;; memarg offset to the constant base under it.
+(def- xwt-cases-stack () -> list
+  (list
+    (vec "obj rodata store with an i32.add value" (xwt-obj-ro (list 65 (vec 4 0 3) 32 0 65 1 106 54 2 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata i64.store with an i64.extend_i32_u value" (xwt-obj-ro (list 65 (vec 4 0 3) 32 0 173 55 3 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata store with an i32.load value" (xwt-obj-ro (list 65 (vec 4 0 3) 32 0 40 2 0 54 2 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata load through nop past the symbol" (xwt-obj-ro (list 65 (vec 4 0 3) 1 40 2 64 26 66 7 11)) nil
+         "relocated 4-byte access at addend 0 + offset 64 overruns data symbol ro")
+    (vec "obj rodata store through local.tee" (xwt-obj-ro (list 65 (vec 4 0 3) 34 0 32 0 54 2 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata store across an empty block" (xwt-obj-ro (list 65 (vec 4 0 3) 2 64 11 32 0 54 2 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata memory.copy destination" (xwt-obj-ro (list 65 (vec 4 0 3) 65 0 65 8 252 10 0 0 66 7 11)) nil
+         "read-only data symbol ro")
+    (vec "obj rodata memory.copy source" (xwt-obj-ro (list 65 0 65 (vec 4 0 3) 65 8 252 10 0 0 66 7 11)) nil nil)
+    (vec "obj rodata indexed load (base arithmetic)" (xwt-obj-ro (list 65 (vec 4 0 3) 32 0 106 45 0 0 26 66 7 11)) nil nil)
+    (vec "obj rodata load through local.tee in bounds" (xwt-obj-ro (list 65 (vec 4 0 3) 34 0 41 3 0 26 66 7 11)) nil nil)
+    (vec "obj dbl.o double-relocated load" (xwt-obj-ro (list 65 (vec 4 0 3) 40 2 (vec 3 0 3) 26 66 7 11)) nil
+         "double-relocate one access")
+    (vec "obj i32.const 100 base under a relocated memarg" (xwt-obj-ro (list 65 228 0 40 2 (vec 3 0 3) 26 66 7 11)) nil
+         "relocated 4-byte access at addend 0 + offset 100 overruns data symbol ro")
+    (vec "obj i32.const 4 base under a relocated memarg in bounds" (xwt-obj-ro (list 65 4 40 2 (vec 3 0 3) 26 66 7 11)) nil nil)
+    (vec "obj negative i32.const base under a relocated memarg" (xwt-obj-ro (list 65 124 40 2 (vec 3 0 3) 26 66 7 11)) nil
+         "negative i32.const base -4")))
+
+;; Merged-provenance kills: `.rodata` addresses reaching a store, `memory.fill`, an out-of-bounds load, or a relocated
+;; memarg through an `else` arm's block parameter, a `block`/`if` result, a `br`/`br_if`/`br_table` value, or `select`.
+(def- xwt-cases-merge () -> list
+  (let ((ro "read-only data symbol ro") (st (list 65 5 54 2 0 66 7 11)) (tb (vec 6 1 1)))
+    (list
+      (vec "obj rodata store in an else arm through a block parameter"
+           (xwt-obj-ro (list 65 (vec 4 0 3) 65 1 4 tb 5 65 5 54 2 0 65 0 11 26 66 7 11)) nil ro)
+      (vec "obj rodata load past the symbol in an else arm"
+           (xwt-obj-ro (list 65 (vec 4 0 3) 65 1 4 tb 5 40 2 64 11 26 66 7 11)) nil
+           "relocated 4-byte access at addend 0 + offset 64 overruns data symbol ro")
+      (vec "obj double-relocated load in an else arm" (xwt-obj-ro (list 65 (vec 4 0 3) 65 1 4 tb 5 40 2 (vec 3 0 3) 11 26 66 7 11))
+           nil "double-relocate one access")
+      (vec "obj rodata load in bounds in an else arm" (xwt-obj-ro (list 65 (vec 4 0 3) 65 1 4 tb 5 40 2 4 11 26 66 7 11)) nil nil)
+      (vec "obj block (result i32) rodata into i32.store" (xwt-obj-ro (append (list 2 127 65 (vec 4 0 3) 11) st)) nil ro)
+      (vec "obj block (result i32) rodata into memory.fill" (xwt-obj-ro (list 2 127 65 (vec 4 0 3) 11 65 0 65 8 252 11 0 66 7 11))
+           nil ro)
+      (vec "obj block (result i32) rodata under a relocated memarg" (xwt-obj-ro (list 2 127 65 (vec 4 0 3) 11 40 2 (vec 3 0 3) 26 66 7 11))
+           nil "double-relocate one access")
+      (vec "obj block (result i32) i32.const 100 under a relocated memarg" (xwt-obj-ro (list 2 127 65 228 0 11 40 2 (vec 3 0 3) 26 66 7 11))
+           nil "relocated 4-byte access at addend 0 + offset 100 overruns data symbol ro")
+      (vec "obj block (result i32) rodata load in bounds" (xwt-obj-ro (list 2 127 65 (vec 4 0 3) 11 40 2 4 26 66 7 11)) nil nil)
+      (vec "obj br 0 carrying a rodata address into i32.store" (xwt-obj-ro (append (list 2 127 65 (vec 4 0 3) 12 0 11) st)) nil ro)
+      (vec "obj br_if 0 rodata value merged with a fall-through 0"
+           (xwt-obj-ro (append (list 2 127 65 (vec 4 0 3) 32 0 13 0 26 65 0 11) st)) nil ro)
+      (vec "obj br_table carrying a rodata address" (xwt-obj-ro (append (list 2 127 65 (vec 4 0 3) 32 0 14 0 0 11) st)) nil ro)
+      (vec "obj if (result i32) returning a rodata address" (xwt-obj-ro (append (list 32 0 4 127 65 (vec 4 0 3) 5 65 0 11) st)) nil ro)
+      (vec "obj if (param i32) without else passing a rodata address"
+           (xwt-obj-ro (append (list 65 (vec 4 0 3) 32 0 4 tb 26 65 0 11) st)) nil ro))))
+
+;; Merged-provenance `select`, constant-base, and loop back-edge cases.
+(def- xwt-cases-merge-b () -> list
+  (let ((ro "read-only data symbol ro") (st (list 65 5 54 2 0 66 7 11)))
+    (list
+      (vec "obj select of a rodata address (first operand)" (xwt-obj-ro (append (list 65 (vec 4 0 3) 65 0 32 0 27) st)) nil ro)
+      (vec "obj select of a rodata address (second operand)" (xwt-obj-ro (append (list 65 0 65 (vec 4 0 3) 32 0 27) st)) nil ro)
+      (vec "obj select t i32 of a rodata address" (xwt-obj-ro (append (list 65 (vec 4 0 3) 65 0 32 0 28 1 127) st)) nil ro)
+      (vec "obj select of a rodata address loading past the symbol"
+           (xwt-obj-ro (list 65 (vec 4 0 3) 65 0 32 0 27 40 2 64 26 66 7 11)) nil
+           "relocated 4-byte access at addend 0 + offset 64 overruns data symbol ro")
+      (vec "obj select of a rodata address loading in bounds" (xwt-obj-ro (list 65 (vec 4 0 3) 65 0 32 0 27 40 2 4 26 66 7 11)) nil nil)
+      (vec "obj select of constant bases 0/4 under a relocated memarg" (xwt-obj-ro (list 65 0 65 4 32 0 27 40 2 (vec 3 0 3) 26 66 7 11))
+           nil nil)
+      (vec "obj select of constant bases 0/8 under a relocated memarg" (xwt-obj-ro (list 65 0 65 8 32 0 27 40 2 (vec 3 0 3) 26 66 7 11))
+           nil "relocated 4-byte access at addend 0 + offset 8 overruns data symbol ro")
+      (vec "obj select of constant bases 0/-4 under a relocated memarg" (xwt-obj-ro (list 65 0 65 124 32 0 27 40 2 (vec 3 0 3) 26 66 7 11))
+           nil "negative i32.const base -4")
+      (vec "obj rodata address carried into loop parameters"
+           (xwt-obj-ro (list 65 0 3 (vec 6 1 1) 26 65 (vec 4 0 3) 32 0 13 0 11 26 66 7 11)) nil "carried into loop parameters"))))
+
+;; Structured-reachability cases: a reachable `unreachable` inside a committed frame must follow a verified restore.
+(def- xwt-cases-reach () -> list
+  (let ((un "reachable unreachable in framed traps"))
+    (list
+      (vec "obj reachable unreachable in a committed frame" (xwt-obj-framed (append (xwt-prologue) (list 0 11))) nil un)
+      (vec "obj restore then unreachable" (xwt-obj-framed (xwt-framed-with (append (xwt-epilogue) (list 0 11)))) nil nil)
+      (vec "obj dead unreachable after return" (xwt-obj-framed (xwt-framed-with (append (xwt-epilogue) (list 32 1 15 0 11)))) nil nil)
+      (vec "obj unreachable after a branched-to block end"
+           (xwt-obj-framed (xwt-framed-with (append (list 2 64 32 0 13 0) (append (xwt-epilogue) (list 32 1 15 11 0 11))))) nil un)
+      (vec "obj unreachable after an if without else"
+           (xwt-obj-framed (xwt-framed-with (append (list 32 0 4 64) (append (xwt-epilogue) (list 32 1 15 11 0 11))))) nil un)
+      (vec "obj dead unreachable after a loop end"
+           (xwt-obj-framed (xwt-framed-with (append (list 3 64) (append (xwt-epilogue) (list 32 1 15 11 0 11))))) nil nil))))
+
+;; Import and symbol gates (imported linked stack pointers, undefined data symbols, escaped untrusted names), relocated
+;; block types, `popcnt` gating, and section-count caps.
+(def- xwt-cases-gates () -> list
+  (let ((ext (list "--allow-extern-c" "none")) (fp (list "--allow-fp-simd")))
+    (list
+      (vec "obj import name forging a PASS line is escaped" (xwt-obj-forged) nil
+           "unallowlisted foreign import env.x\\x0aIR-VERIFY PASS (1 ms): ok\\x1b[2J\\x5c\\xc3\\xa9 (func ()->())")
+      (vec "linked import of env.__stack_pointer with an over-aligned frame" (xwt-linked-spimp) nil
+           "linked module imports env.__stack_pointer")
+      (vec "obj undefined data symbol with addend -1 (negstore.o)" (xwt-obj-undef-data -1) ext "undefined data symbol x is forbidden")
+      (vec "obj undefined data symbol with addend 0" (xwt-obj-undef-data 0) ext "undefined data symbol x is forbidden")
+      (vec "obj undefined data symbol without --allow-extern-c" (xwt-obj-undef-data 0) nil "undefined data symbol x is forbidden")
+      (vec "obj unrelocated block type index" (xwt-obj-leaf (list 65 0 2 1 11 26 66 7 11)) nil "lack relocations")
+      (vec "obj unrelocated padded block type index" (xwt-obj-leaf (list 65 0 2 (vec 99 1 0) 11 26 66 7 11)) nil "lack relocations")
+      (vec "obj R_WASM_TYPE_INDEX_LEB block type index" (xwt-obj-leaf (list 65 0 2 (vec 6 1 1) 11 26 66 7 11)) nil nil)
+      (vec "linked unpadded block type index" (xwt-linked-leaf (list 65 0 2 1 11 26 66 7 11)) nil nil)
+      (vec "obj i32.popcnt without --allow-fp-simd" (xwt-obj-leaf (list 32 0 105 26 66 7 11)) nil "FP/SIMD opcode 0x69")
+      (vec "obj i32.popcnt with --allow-fp-simd" (xwt-obj-leaf (list 32 0 105 26 66 7 11)) fp nil)
+      (vec "obj i64.popcnt without --allow-fp-simd" (xwt-obj-leaf (list 66 7 123 11)) nil "FP/SIMD opcode 0x7b")
+      (vec "obj i64.popcnt with --allow-fp-simd" (xwt-obj-leaf (list 66 7 123 11)) fp nil)
+      (vec "linked type count over 1000000" (xwt-module (list (xwt-sec 1 (xwt-uleb 1000001)))) nil
+           "type section declares 1000001 entries (cap 1000000)")
+      (vec "linked import count over 1000000" (xwt-module (list (xwt-sec 2 (xwt-uleb 1000001)))) nil "import section declares 1000001")
+      (vec "linked function count over 1000000" (xwt-module (list (xwt-sec 3 (xwt-uleb 1000001)))) nil "function section declares 1000001")
+      (vec "linked global count over 1000000" (xwt-module (list (xwt-sec 6 (xwt-uleb 1000001)))) nil "global section declares 1000001")
+      (vec "linked export count over 1000000" (xwt-module (list (xwt-sec 7 (xwt-uleb 1000001)))) nil "export section declares 1000001")
+      (vec "obj symbol count over 1000000"
+           (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) (list 8 3 193 132 61) 2) nil
+           "linking subsection declares 1000001"))))
+
+;; Imported `--wasm-trap-import` handlers: accepted without a budget, but opaque call edges under `--max-stack-bytes`
+;; (the handler runs on top of every caller frame still committed on the shadow stack), from a committed frame, a
+;; frameless leaf, and an uncommitted leaf frame (whose leaf-frame check never counts the non-returning handler).
+(def- xwt-cases-trap-budget () -> list
+  (let* ((tr (list "--wasm-trap-import" "trap")) (tb (append tr (list "--max-stack-bytes" "4096")))
+         (opq "opaque call edge (foreign import, imported --wasm-trap-import handler, or call_indirect)")
+         (com (xwt-obj-trap (xwt-leaf-items) (xwt-framed-with (append (xwt-epilogue) (list 16 (vec 0 0 3) 0 11)))))
+         (lf (xwt-obj-trap (list 32 0 4 64 16 (vec 0 0 3) 0 11 66 7 11) (xwt-framed-items)))
+         (ulf (xwt-obj-trap (xwt-leaf-items) (list 35 (xwt-gsp) 65 32 107 33 0 32 0 4 64 16 (vec 0 0 3) 0 11 66 7 11))))
+    (list
+      (vec "obj trap call after the frame restore within --max-stack-bytes" com tb (cat opq " in the certified stack-budget graph at {framed}"))
+      (vec "obj frameless leaf trap call" lf tr nil)
+      (vec "obj frameless leaf trap call within --max-stack-bytes" lf tb (cat opq " in the certified stack-budget graph at {leaf}"))
+      (vec "obj uncommitted leaf frame calling the trap import" ulf tr nil)
+      (vec "obj uncommitted leaf frame calling the trap import within --max-stack-bytes" ulf tb opq)
+      (vec "obj trap-free framed object keeps its certificate with --wasm-trap-import"
+           (xwt-obj-trap (xwt-leaf-items) (xwt-framed-items)) tb nil))))
+
+;; Linked module of defined functions `fns` (`(vec type-index items)`, function `i` at list position `i`, one i32
+;; local each) with one memory and the default global-0 stack pointer.
+(def- xwt-linked-fns ((fns list)) -> str
+  (let ((cr (xwt-code (xwt-fn-bodies fns nil) 0 nil)))
+    (xwt-module
+      (list (xwt-types) (xwt-sec 3 (xwt-vec (xwt-fn-types fns nil))) (xwt-sec 5 (list 1 0 2))
+            (xwt-sec 6 (xwt-vec (list (xwt-g0)))) (xwt-sec 10 (at cr 0))))))
+
+;; CODE bodies `(vec locals items)` (one i32 local) of `xwt-linked-fns` entries `fns`.
+(def- xwt-fn-bodies ((fns list) (acc list)) -> list
+  (if (null fns) (reverse acc) (xwt-fn-bodies (cdr fns) (cons (vec (list 1 1 127) (at (car fns) 1)) acc))))
+
+;; Function-section type-index entries of `xwt-linked-fns` entries `fns`.
+(def- xwt-fn-types ((fns list) (acc list)) -> list
+  (if (null fns) (reverse acc) (xwt-fn-types (cdr fns) (cons (xwt-uleb (at (car fns) 0)) acc))))
+
+;; Committed prologue `SP - f -> L0 -> SP` (linked: global 0).
+(def- xwt-pro-f ((f i64)) -> list
+  (append (list 35 (xwt-gsp) 65) (append (xwt-sleb f nil) (list 107 34 0 36 (xwt-gsp)))))
+
+;; Restore `L0 + f -> SP`.
+(def- xwt-epi-f ((f i64)) -> list
+  (append (list 32 0 65) (append (xwt-sleb f nil) (list 106 36 (xwt-gsp)))))
+
+;; Uncommitted leaf prologue `SP - f -> L0` (never writes SP).
+(def- xwt-leafpro-f ((f i64)) -> list
+  (append (list 35 (xwt-gsp) 65) (append (xwt-sleb f nil) (list 107 33 0))))
+
+;; Defined `()->()` trap handler (type 2) with a committed `f`-byte frame that stores into it and returns.
+(def- xwt-handler-f ((f i64)) -> vec
+  (vec 2 (append (xwt-pro-f f) (append (list 32 0 65 0 54 2 0) (append (xwt-epi-f f) (list 11))))))
+
+;; `()->(i64)` committed `f`-byte caller whose guarded trap path is `tail` (default: restore; call 0; unreachable).
+(def- xwt-com-caller-with ((f i64) (tail list)) -> vec
+  (vec 0 (append (xwt-pro-f f) (append (list 32 0 4 64) (append tail (append (list 11) (append (xwt-epi-f f) (list 66 7 15 11))))))))
+
+;; Committed `f`-byte caller whose guarded trap path restores and calls the defined handler (function 0).
+(def- xwt-com-caller ((f i64)) -> vec
+  (xwt-com-caller-with f (append (xwt-epi-f f) (list 16 0 0))))
+
+;; `()->(i64)` uncommitted `f`-byte leaf caller whose guarded trap path is `tail` (default: call 0; unreachable).
+(def- xwt-leaf-caller-with ((f i64) (tail list)) -> vec
+  (vec 0 (append (xwt-leafpro-f f) (append (list 32 0 4 64) (append tail (list 11 66 7 11))))))
+
+;; `()->(i64)` committed `f`-byte ancestor calling function `g` (dropping its `i64`).
+(def- xwt-ancestor ((f i64) (g i64)) -> vec
+  (vec 0 (append (xwt-pro-f f) (append (list 16 g 26) (append (xwt-epi-f f) (list 66 7 15 11))))))
+
+;; Defined `()->()` trap handlers resolved by `wasm-ld` (`--trap-mode sym:NAME` linked against a definition): after
+;; the restore of a committed frame and inside an uncommitted leaf frame, `call <handler>; unreachable` passes, and
+;; the handler stays a direct call edge whose frame `--max-stack-bytes` charges exactly.
+(def- xwt-cases-def-trap () -> list
+  (let* ((h (xwt-handler-f 64))
+         (com (xwt-linked-fns (list h (xwt-com-caller 48))))
+         (lf (xwt-linked-fns (list h (xwt-leaf-caller-with 32 (list 16 0 0)))))
+         (acom (xwt-linked-fns (list h (xwt-com-caller 48) (xwt-ancestor 32 1))))
+         (alf (xwt-linked-fns (list h (xwt-leaf-caller-with 32 (list 16 0 0)) (xwt-ancestor 32 1))))
+         (ex "exceeds --max-stack-bytes "))
+    (list
+      (vec "linked committed frame calling a defined ()->() handler after the restore" com nil nil)
+      (vec "linked committed frame + defined handler within --max-stack-bytes 112" com (list "--max-stack-bytes" "112") nil)
+      (vec "linked committed frame + defined handler over --max-stack-bytes 111" com (list "--max-stack-bytes" "111")
+           (cat "worst-case linear shadow-stack use 112 B through {func#1} " ex "111"))
+      (vec "linked uncommitted leaf frame calling a defined ()->() handler" lf nil nil)
+      (vec "linked uncommitted leaf frame + defined handler within --max-stack-bytes 96" lf (list "--max-stack-bytes" "96") nil)
+      (vec "linked uncommitted leaf frame + defined handler over --max-stack-bytes 95" lf (list "--max-stack-bytes" "95")
+           (cat "use 96 B through {func#1} " ex "95"))
+      (vec "linked ancestor -> committed caller -> defined handler within 144" acom (list "--max-stack-bytes" "144") nil)
+      (vec "linked ancestor -> committed caller -> defined handler over 143" acom (list "--max-stack-bytes" "143")
+           (cat "use 144 B through {func#2} " ex "143"))
+      (vec "linked ancestor -> leaf caller -> defined handler within 128" alf (list "--max-stack-bytes" "128") nil)
+      (vec "linked ancestor -> leaf caller -> defined handler over 127" alf (list "--max-stack-bytes" "127")
+           (cat "use 128 B through {func#2} " ex "127")))))
+
+;; Defined-handler kills: no restore before the call, a non-`()->()` handler, a returning or tail call inside an
+;; uncommitted leaf frame, a malformed handler epilogue, and a handler that recurses back into its caller.
+(def- xwt-cases-def-trap-neg () -> list
+  (let ((h (xwt-handler-f 64)) (i64h (vec 0 (list 66 7 11))) (lv "is live across calls"))
+    (list
+      (vec "linked committed frame calling a defined handler without the restore"
+           (xwt-linked-fns (list h (xwt-com-caller-with 48 (list 16 0 0)))) nil
+           "reachable unreachable in func#1 traps inside the committed stack frame without restoring")
+      (vec "linked restore then call of a defined ()->(i64) function"
+           (xwt-linked-fns (list i64h (xwt-com-caller 48))) nil "epilogue in func#1 does not immediately leave the function")
+      (vec "linked restore then a defined ()->() call followed by more code"
+           (xwt-linked-fns (list h (xwt-com-caller-with 48 (append (xwt-epi-f 48) (list 16 0 1 0))))) nil
+           "does not immediately leave the function")
+      (vec "linked uncommitted leaf frame with a returning defined ()->() call"
+           (xwt-linked-fns (list h (xwt-leaf-caller-with 32 (list 16 0)))) nil lv)
+      (vec "linked uncommitted leaf frame calling a defined ()->(i64) function before unreachable"
+           (xwt-linked-fns (list i64h (xwt-leaf-caller-with 32 (list 16 0 0)))) nil lv)
+      (vec "linked uncommitted leaf frame tail-calling a defined ()->() handler"
+           (xwt-linked-fns (list h (vec 2 (append (xwt-leafpro-f 32) (list 18 0 11))))) nil lv)
+      (vec "linked defined handler with a malformed epilogue"
+           (xwt-linked-fns (list (vec 2 (append (xwt-pro-f 64) (append (xwt-epi-f 48) (list 11)))) (xwt-com-caller 48))) nil
+           "arbitrary env.__stack_pointer mutation in func#0 (global.set is not a verified frame epilogue)")
+      (vec "linked defined handler recursing into its leaf caller"
+           (xwt-linked-fns (list (vec 2 (list 16 1 26 11)) (xwt-leaf-caller-with 32 (list 16 0 0)))) nil
+           "unguarded direct recursion through {"))))
+
+;; Bulk-memory data-segment opcodes: `memory.init` and `data.drop` name data segment indices that `wasm-ld` cannot
+;; relocate, so objects reject them (even when DataCount makes them decode) while linked modules keep them.
+(def- xwt-cases-bulk () -> list
+  (list
+    (vec "obj DataCount without data-segment opcodes" (xwt-obj-dcount (xwt-leaf-items)) nil nil)
+    (vec "obj memory.init" (xwt-obj-dcount (list 65 0 65 0 65 0 252 8 0 0 66 7 11)) nil
+         "memory.init in leaf is forbidden in a relocatable object")
+    (vec "obj data.drop" (xwt-obj-dcount (list 252 9 0 66 7 11)) nil "data.drop in leaf is forbidden in a relocatable object")
+    (vec "obj memory.init even with --allow-static-mut" (xwt-obj-dcount (list 65 0 65 0 65 0 252 8 0 0 66 7 11))
+         (list "--allow-static-mut") "memory.init in leaf is forbidden in a relocatable object")
+    (vec "linked memory.init and data.drop" (xwt-linked-dcount (list 65 0 65 0 65 4 252 8 0 0 252 9 0 66 7 11)) nil nil)))
+
+;; Linked module importing `env.__stack_pointer` as global 0 around an over-aligned committed frame.
+(def- xwt-linked-spimp () -> str
+  (let ((cr (xwt-code (list (vec (list 1 1 127) (xwt-leaf-items)) (vec (list 3 1 127 1 126 1 127) (xwt-aligned-items 64))) 0 nil)))
+    (xwt-module
+      (list (xwt-types)
+            (xwt-sec 2 (xwt-vec (xwt-imps (list (vec "env" "__stack_pointer" 3 (list 127 1))) nil)))
+            (xwt-sec 3 (list 2 0 0))
+            (xwt-sec 5 (list 1 0 2))
+            (xwt-sec 7 (xwt-vec (list (append (xwt-name "framed") (list 0 1)))))
+            (xwt-sec 10 (at cr 0))))))
+
+;; Object whose leaf stores through `R_WASM_MEMORY_ADDR_SLEB` (addend `ad`) against undefined data symbol 3 `x`.
+(def- xwt-obj-undef-data ((ad i64)) -> str
+  (xwt-obj (list 65 (vec 4 0 3 ad) 65 0 54 2 0 66 7 11) (xwt-framed-items) nil (list (append (list 1 16) (xwt-name "x"))) 0
+           (xwt-feats-base) nil 2))
+
+;; `n` copies of byte `x` prepended onto `acc`.
+(def- xwt-rep ((x i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xwt-rep x (fx- n 1) (cons x acc))))
+
+;; Linked module with one function type of `np` i32 parameters and `nr` i32 results, and `nf` functions of that
+;; type whose bodies declare `nl` extra i32 locals (0 runs when `nl` is 0) and are `unreachable; end`.
+(def- xwt-wide ((np i64) (nr i64) (nf i64) (nl i64)) -> str
+  (let* ((ty (append (list 96) (append (xwt-uleb np) (xwt-rep 127 np (append (xwt-uleb nr) (xwt-rep 127 nr nil))))))
+         (loc (if (fx= nl 0) (list 0) (append (list 1) (append (xwt-uleb nl) (list 127)))))
+         (body (append loc (list 0 11)))
+         (bod (append (xwt-uleb (xwt-len body)) body)))
+    (xwt-module
+      (list (xwt-sec 1 (append (list 1) ty))
+            (xwt-sec 3 (append (xwt-uleb nf) (xwt-rep 0 nf nil)))
+            (xwt-sec 10 (append (xwt-uleb nf) (xwt-flat (xwt-rep-list bod nf nil) nil)))))))
+
+;; `n` references to list `x`.
+(def- xwt-rep-list ((x list) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xwt-rep-list x (fx- n 1) (cons x acc))))
+
+;; String of `n` copies of byte `c`.
+(def- xwt-rep-str ((c i64) (n i64)) -> str
+  (bytes-concat (xwt-to-strs (xwt-rep c n nil) nil)))
+
+;; Strict linked module followed by a custom section named by `n` copies of byte `c`.
+(def- xwt-long-custom ((c i64) (n i64)) -> str
+  (bytes-concat (list (xwt-linked-leaf (xwt-leaf-items))
+                      (bytes-concat (xwt-to-strs (xwt-sec 0 (append (xwt-uleb n) (xwt-rep c n nil))) nil)))))
+
+;; Name-length cases: every name is capped at 100,000 bytes before its UTF-8 scan and `\xNN` escaping, so a long
+;; control-byte name can never expand into a multi-gigabyte escaped copy; a name of exactly 100,000 bytes still passes.
+(def- xwt-cases-names () -> list
+  (let ((cap "is 100001 bytes (cap 100000)"))
+    (list
+      (vec "linked custom section name of 100001 bytes" (xwt-long-custom 97 100001) nil cap)
+      (vec "linked custom section name of 100001 control bytes" (xwt-long-custom 1 100001) nil cap)
+      (vec "linked custom section name of 100000 control bytes" (xwt-long-custom 1 100000) nil nil)
+      (vec "linked import name of 100001 bytes"
+           (xwt-linked-full (xwt-leaf-items) nil 0 nil nil nil nil (list (vec "env" (xwt-rep-str 97 100001) 0 (list 2))) (xwt-g0))
+           nil cap))))
+
+;; Engine-limit cases: 1000-parameter/result caps, the 50,000-local cap, and O(1) per-body parameter counts.
+(def- xwt-cases-limits () -> list
+  (list
+    (vec "linked type with 1001 parameters" (xwt-wide 1001 0 0 0) nil "function type has more than 1000 parameters")
+    (vec "linked type with 1001 results" (xwt-wide 0 1001 0 0) nil "function type has more than 1000 results")
+    (vec "linked 1000 parameters + 49001 locals" (xwt-wide 1000 0 1 49001) nil "function declares more than 50000 locals")
+    (vec "linked 1000 parameters + 49000 locals" (xwt-wide 1000 0 1 49000) nil nil)
+    (vec "linked 4000 functions with 1000 parameters" (xwt-wide 1000 1 4000 0) nil nil)))
+
+;; Linked-module cases (start, shared memory, tables, indirect calls, exports, globals, trap import, re-exports).
+(def- xwt-cases-linked () -> list
+  (list
+    (vec "linked strict module" (xwt-linked-leaf (xwt-leaf-items)) nil nil)
+    (vec "linked forbidden start function" (xwt-linked (xwt-leaf-items) nil 0 nil t nil nil) nil "start function is forbidden")
+    (vec "linked shared memory" (xwt-linked (xwt-leaf-items) nil 3 nil nil nil nil) nil "shared/atomic memory is forbidden")
+    (vec "linked table without --allow-extern-c" (xwt-linked (list 65 0 17 0 0 11) t 0 nil nil nil nil) nil
+         "table section requires --allow-extern-c")
+    (vec "linked call_indirect with --allow-extern-c" (xwt-linked (list 65 0 17 0 0 11) t 0 nil nil nil nil)
+         (list "--allow-extern-c" "none") nil)
+    (vec "linked imported and defined tables"
+         (xwt-linked-full (xwt-leaf-items) t 0 nil nil nil nil (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (xwt-g0))
+         (list "--allow-extern-c" "none") "at most one table is permitted")
+    (vec "linked second memory import"
+         (xwt-linked-full (xwt-leaf-items) nil 0 nil nil nil nil
+                          (list (vec "env" "memory" 2 (list 0 1)) (vec "env" "__linear_memory" 2 (list 0 1))) (xwt-g0))
+         nil "at most one linear memory is permitted")
+    (vec "linked table.set even with --allow-extern-c" (xwt-linked (list 65 0 208 112 38 0 66 7 11) t 0 nil nil nil nil)
+         (list "--allow-extern-c" "none") "table.set in")
+    (vec "linked table.init even with --allow-extern-c"
+         (xwt-linked (list 65 0 65 0 65 0 252 12 0 0 66 7 11) t 0 nil nil (list 1 1 0 1 0) nil)
+         (list "--allow-extern-c" "none") "table.init in")
+    (vec "linked element segment without --allow-extern-c" (xwt-linked (xwt-leaf-items) nil 0 nil nil (list 1 0 65 0 11 1 0) nil)
+         nil "element segments populate tables")
+    (vec "linked exported table" (xwt-linked (xwt-leaf-items) t 0 (list (append (xwt-name "tbl") (list 1 0))) nil nil nil)
+         (list "--allow-extern-c" "none") "exported table tbl is forbidden")
+    (vec "linked exported stack-pointer global"
+         (xwt-linked (xwt-leaf-items) nil 0 (list (append (xwt-name "sp") (list 3 0))) nil nil nil) nil
+         "exported stack-pointer global sp is forbidden")
+    (vec "linked exported stack-pointer global even with --allow-static-mut"
+         (xwt-linked (xwt-leaf-items) nil 0 (list (append (xwt-name "sp") (list 3 0))) nil nil nil) (list "--allow-static-mut")
+         "exported stack-pointer global sp is forbidden (even with --allow-static-mut)")
+    (vec "linked exported mutable data global"
+         (xwt-linked (xwt-leaf-items) nil 0 (list (append (xwt-name "g") (list 3 1))) nil nil (list (list 126 1 66 0 11)))
+         (list "--allow-static-mut") nil)
+    (vec "linked mutable data global" (xwt-linked (xwt-leaf-items) nil 0 nil nil nil (list (list 126 1 66 0 11))) nil
+         "mutable global 1 requires --allow-static-mut")
+    (vec "linked mutable data global with --allow-static-mut"
+         (xwt-linked (xwt-leaf-items) nil 0 nil nil nil (list (list 126 1 66 0 11))) (list "--allow-static-mut") nil)
+    (vec "linked global.set 1 fake commit"
+         (xwt-linked (list 35 0 65 32 107 34 0 36 1 32 0 65 32 106 36 0 66 7 11) nil 0 nil nil nil (list (list 127 1 65 0 11)))
+         (list "--allow-static-mut") "unrecognized env.__stack_pointer access")
+    (vec "linked mutable i32 global 1 without a global-0 stack pointer"
+         (xwt-linked-full (xwt-leaf-items) nil 0 nil nil nil (list (list 127 1 65 0 11)) nil (list 127 0 65 0 11))
+         (list "--allow-static-mut") "requires global 0 to be the env.__stack_pointer")
+    (vec "linked unaligned initial stack pointer" (xwt-linked-full (xwt-leaf-items) nil 0 nil nil nil nil nil (list 127 1 65 129 128 4 11))
+         nil "non-negative 16-byte-aligned i32.const")
+    (vec "linked negative initial stack pointer" (xwt-linked-full (xwt-leaf-items) nil 0 nil nil nil nil nil (list 127 1 65 112 11))
+         nil "non-negative 16-byte-aligned i32.const")
+    (vec "linked export of the trap import" (xwt-linked-trap (list (append (xwt-name "t") (list 0 0))) nil nil)
+         (list "--wasm-trap-import" "trap") "export t of the --wasm-trap-import handler is forbidden")
+    (vec "linked element entry of the trap import" (xwt-linked-trap nil t (list 1 0 65 0 11 1 0))
+         (list "--allow-extern-c" "none" "--wasm-trap-import" "trap") "element segment entry of the --wasm-trap-import handler")
+    (vec "linked import-only re-export" (xwt-reexport) (list "--allow-extern-c" "puts:i32->i32") nil)))
+
+;; Build a verifier policy from case CLI flags (always `--strict-unpriv`; `obj` when the fixture has `linking`).
+(def- xwt-policy ((flags list) (obj-p bool)) -> any
+  (let ((r (xwt-parse-flags flags (xwt-base-cfg obj-p))))
+    (if (stringp r) r (xwf-cfg-policy r))))
+
+;; Base CLI configuration map for a case (`--strict-unpriv --verify-wasm-fs case.o|case.wasm`).
+(def- xwt-base-cfg ((obj-p bool)) -> any
+  (->> (map) (xwf-mput "strict-unpriv" t) (xwf-mput "wasm-fs" (if obj-p "case.o" "case.wasm"))))
+
+;; Fold CLI flags through `xwf-parse-flag` (plus `--allow-fp-simd`), or return an error string.
+(def- xwt-parse-flags ((fs list) (cfg any)) -> any
+  (cond
+    ((null fs) (let ((e (xwf-check-cfg cfg))) (if (null e) cfg e)))
+    ((equal (car fs) "--allow-fp-simd") (xwt-parse-flags (cdr fs) (put cfg "allow-fp-simd" t)))
+    (t (let ((r (xwf-parse-flag (car fs) (cdr fs) cfg))) (if (car r) (xwt-parse-flags (nth 1 r) (nth 2 r)) (nth 2 r))))))
+
+;; Run one case, returning nil on success or a failure description.
+(def- xwt-run-case ((c vec)) -> any !try
+  (let* ((nm (at c 0)) (bs (at c 1)) (want (at c 3))
+         (pol (xwt-policy (at c 2) (xwt-obj-name-p nm)))
+         (r (if (stringp pol) (cons nil (cat "flag error: " pol)) (xwf-verify-bytes bs pol))))
+    (cond
+      ((and (null want) (car r)) nil)
+      ((null want) (cat nm ": expected PASS, got " (cdr r)))
+      ((car r) (cat nm ": expected rejection containing '" want "', got PASS"))
+      ((fx< (string-find (cdr r) want 0) 0) (cat nm ": expected '" want "', got " (cdr r)))
+      (t nil))))
+
+;; True when case name `nm` denotes a relocatable-object fixture.
+(def- xwt-obj-name-p ((nm str)) -> bool
+  (xwf-str-prefix-p nm "obj "))
+
+;; Run every case plus allowlist-parser units: `(cons ok-p summary)`.
+(def xwf-self-test () -> (pair bool str) !try
+  (let* ((cs (xwt-cases)) (errs (xwt-run-all cs nil))
+         (pe (xwt-parser-errs)))
+    (cond
+      ((pairp errs) (cons nil (cat "wasm-fs self-test: " (str (xwt-len errs)) " failure(s): " (xwt-join-errs errs nil))))
+      ((stringp pe) (cons nil (cat "wasm-fs self-test: " pe)))
+      (t (cons t (cat (str (xwt-len cs)) " wasm-fs cases"))))))
+
+;; Join failure descriptions `es` with `; ` separators in one pass.
+(def- xwt-join-errs ((es list) (acc list)) -> str
+  (if (null es) (bytes-concat (reverse acc)) (xwt-join-errs (cdr es) (cons (car es) (if (null acc) acc (cons "; " acc))))))
+
+;; Collect failure descriptions over cases `cs`.
+(def- xwt-run-all ((cs list) (acc list)) -> list !try
+  (if (null cs)
+    (reverse acc)
+    (let ((e (xwt-run-case (car cs)))) (xwt-run-all (cdr cs) (if (null e) acc (cons e acc))))))
+
+;; True when every byte of `s[i..)` is printable ASCII (no newline, ESC, or other control or non-ASCII byte).
+(def- xwt-printable-p ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) t) ((or (fx< (at s i) 32) (fx>= (at s i) 127)) nil) (t (xwt-printable-p s (fx+ i 1)))))
+
+;; True when every allowlist value in `vs` is rejected with an error string.
+(def- xwt-all-rejected ((vs list)) -> bool
+  (cond ((null vs) t) ((stringp (xwf-parse-extc (car vs))) (xwt-all-rejected (cdr vs))) (t nil)))
+
+;; `--allow-extern-c` / flag parser units, or nil when all hold.
+(def- xwt-parser-errs () -> any !try
+  (let ((m1 (xwf-parse-extc "puts:(i32)->(i32),env.write:i32,i64->i64,f:()->()"))
+        (base (xwt-base-cfg t)))
+    (cond
+      ((stringp m1) (cat "valid allowlist rejected: " m1))
+      ((not (and (equal (xwf-sig-disp (get m1 "env.puts")) "(i32)->(i32)") (equal (xwf-sig-disp (get m1 "env.write")) "(i32,i64)->(i64)")
+                 (equal (xwf-sig-disp (get m1 "env.f")) "()->()")))
+       "allowlist canonicalization mismatch")
+      ((stringp (xwf-parse-extc "none")) "explicit none allowlist rejected")
+      ((not (xwt-all-rejected (list "" " " "bad" "a:i32->i32,a:i64->i64" "x:i8->i32" "puts: i32->i32" "puts:((i32)->i32"
+                                    "puts:(i32->i32" "puts:i32)->i32" "f:i32->i32->i32" "puts:i32,->i32" ",puts:i32->i32"
+                                    "puts:i32->i32,")))
+       "malformed --allow-extern-c value accepted")
+      ((not (stringp (xwt-policy (list "--max-recursion-depth" "8") t))) "--max-recursion-depth accepted")
+      ((not (stringp (xwt-policy (list "--allow-bounded-recursion") t))) "--allow-bounded-recursion accepted")
+      ((not (stringp (xwt-policy (list "--wasm-feature" "relaxed-simd") t))) "relaxed-simd accepted without --allow-fp-simd")
+      ((not (stringp (xwf-check-cfg (put base "arch-val" "x86-64")))) "--arch accepted with --verify-wasm-fs")
+      ((not (stringp (xwf-check-cfg (put base "file" "x.aln")))) "--file accepted with --verify-wasm-fs")
+      ((not (stringp (xwf-check-cfg (put base "air-file" "x.mir")))) "--air-file accepted with --verify-wasm-fs")
+      ((not (stringp (xwf-check-cfg (put base "self-test" t)))) "--self-test accepted with --verify-wasm-fs")
+      ((not (stringp (xwf-check-cfg (->> (map) (xwf-mput "wasm-target" t) (xwf-mput "wasm-fs-self-test" t) (xwf-mput "allow-crc32" t)))))
+       "--allow-crc32 accepted with --target wasm32-none --wasm-fs-self-test")
+      ((not (stringp (xwf-check-cfg (->> (map) (xwf-mput "wasm-fs-self-test" t) (xwf-mput "allow-priv-isa" t)))))
+       "--allow-priv-isa accepted with --wasm-fs-self-test")
+      ((car (xwf-verify-bytes (bytes-concat (list (bytes-byte 0) "asm")) (xwt-policy nil t))) "truncated header accepted")
+      ((not (xwt-printable-p (cdr (xwf-verify-bytes (xwt-obj-forged) (xwt-policy nil t))) 0))
+       "untrusted import name reached a diagnostic with a raw control or non-ASCII byte")
+      ((not (and (equal (xwt-safe "puts") "puts") (equal (xwt-safe "a\\x0a") "a\\x5cx0a")
+                 (equal (xwt-safe (bytes-concat (list "a" (bytes-byte 10)))) "a\\x0a")))
+       "name escaping is not the injective \\xNN spelling")
+      ((let ((r (xa-try (lambda () -> any (xwf-locals (u8-vec-make 1 0) 0 1 0 50001 (xwt-policy nil t))))))
+         (and (vecp r) (eq (at r 0) 'ok)))
+       "50001 locals with zero local declaration runs accepted")
+      (t nil))))
