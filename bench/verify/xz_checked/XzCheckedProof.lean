@@ -124,12 +124,14 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (xz_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (xz_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold xz_checked_meta_fail_typed
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_rc (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    xz_checked_xz_meta_rc_typed (xz_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    xz_checked_xz_meta_rc_typed (xz_checked_meta_fail_typed mt e) = e := by
+  unfold xz_checked_meta_fail_typed
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (i : Int) (hi1 : 1 ≤ i) (hi9 : i < 10) :
@@ -365,7 +367,9 @@ theorem xz_meta_undersized_and_reuse_hygiene_universal (mt : List Int) (err j : 
   · intro hge
     refine ⟨meta_fail_len mt err, meta_fail_rc mt err hge, ?_⟩
     intro hj1 hj9
-    exact meta_fail_ref_tail mt err hge j hj1 hj9
+    unfold xz_checked_meta_fail_typed
+    rw [meta_write_ref mt hge err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj9]
+    repeat (split <;> try omega) <;> rfl
 
 /-- Universal Theorem 3: `xz-validate-into` rejects undersized `< 10`-slot `meta`,
     out-of-bounds `[pos, end)`, invalid `flags`, or negative bomb caps with `-1`, and
@@ -1939,8 +1943,9 @@ private theorem metaEq_write (m1 m2 : List Int) (h1 : 10 ≤ aI64VecLenTyped m1)
       meta_write_ref m2 h2 _ _ _ _ _ _ _ _ _ _ j hj0 hj1]
 
 private theorem metaEq_fail (m1 m2 : List Int) (h1 : 10 ≤ aI64VecLenTyped m1) (h2 : 10 ≤ aI64VecLenTyped m2) (e : Int) :
-    MetaEq (xz_checked_meta_fail_typed m1 e) (xz_checked_meta_fail_typed m2 e) :=
-  metaEq_write m1 m2 h1 h2 e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    MetaEq (xz_checked_meta_fail_typed m1 e) (xz_checked_meta_fail_typed m2 e) := by
+  unfold xz_checked_meta_fail_typed
+  exact metaEq_write m1 m2 h1 h2 _ _ _ _ _ _ _ _ _ _
 
 private theorem scan_index_records_metaEq (buf : List Int)
     (cur crc_pos rem avail sum_pad tot_u max_u : Int) (hrem : rem ≥ 0)
