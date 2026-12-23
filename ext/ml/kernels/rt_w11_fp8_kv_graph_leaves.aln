@@ -1,0 +1,289 @@
+;;; ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln -- Freestanding Typed Alien-S leaves for FP8, KV-Xfer & CUDA Graphs.
+;;;
+;;; Ports pure-integer FP8 autotune gating & positive-f32 candidate selection, FP8 error-code
+;;; classification, FP8 ABI probe key construction, engine teardown flags, KV-transfer bounded
+;;; strlen, block/pipe-slot arithmetic, bounded stream-wait grace/timeout state machine, async
+;;; commit header validation, batch signed-int token parsing with [lo, hi] bounds, and CUDA
+;;; Graph begin/end/run/pin-budget/ws-fallback gates out of ext/ml/rt_cublaslt_fp8.h,
+;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (19 hidden w11_fk_* exports).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
+;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+
+;; Shared little-endian slice helpers & strict signed decimal integer parser.
+(def xa-w11-fk-util-src ()
+  '(
+    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
+    (def- fk_ld_u32 ((b (slice u8)) (off i64)) -> i64
+      (return (bit-or (at b off)
+                      (bit-or (shl (at b (+ off 1)) 8)
+                              (bit-or (shl (at b (+ off 2)) 16)
+                                      (shl (at b (+ off 3)) 24))))))
+
+    ;; Loads little-endian signed i32 (sign-extended) from immutable slice b at offset off.
+    (def- fk_ld_i32 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (call-leaf fk_ld_u32 b off) 32) 32)))
+
+    ;; Loads little-endian u64 from immutable slice b at offset off.
+    (def- fk_ld_u64 ((b (slice u8)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))
+
+    ;; Stores little-endian u32 to mutable slice b at offset off.
+    (def- fk_st_u32 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put-u8! b off (bit-and v 255))
+      (put-u8! b (+ off 1) (bit-and (shr v 8) 255))
+      (put-u8! b (+ off 2) (bit-and (shr v 16) 255))
+      (put-u8! b (+ off 3) (bit-and (shr v 24) 255))
+      (return 0))
+
+    ;; Stores little-endian u64 to mutable slice b at offset off.
+    (def- fk_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 8)
+          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Validates signed 32-bit base-10 integer in b[off..off+n) within [lo, hi] (exact rt_xf_int parity:
+    ;; optional leading '-', NO '+', arbitrary leading zeros, strict [INT32_MIN, INT32_MAX] range).
+    ;; Returns 1 if valid, 0 otherwise.
+    (def- fk_scan_i32_bound ((b (slice u8)) (off i64) (n i64) (lo i64) (hi i64)) -> i64
+      (if (or (< off 0) (<= n 0) (> n (- (len b) off))) (return 0))
+      (let ((i i64 0) (neg i64 0) (acc i64 0) (c0 i64 (at b off)))
+        (if (= c0 45) (progn (set! neg 1) (set! i 1)))
+        (if (>= i n) (return 0))
+        (let ((dlim i64 (if (!= neg 0) 8 7)))
+          (while (< i n)
+            (let ((c i64 (at b (+ off i))))
+              (if (or (< c 48) (> c 57)) (return 0))
+              (let ((d i64 (- c 48)))
+                (if (or (> acc 214748364) (and (= acc 214748364) (> d dlim))) (return 0))
+                (set! acc (+ (* acc 10) d))))
+            (set! i (+ i 1))))
+        (let ((val i64 (if (!= neg 0) (- 0 acc) acc)))
+          (return (if (and (>= val -2147483648) (<= val 2147483647) (>= val lo) (<= val hi)) 1 0)))))
+
+    ;; Parses a validated signed 32-bit base-10 integer from b[off..off+n).
+    (def- fk_val_i32 ((b (slice u8)) (off i64) (n i64)) -> i64
+      (let ((i i64 0) (neg i64 0) (acc i64 0))
+        (if (= (at b off) 45) (progn (set! neg 1) (set! i 1)))
+        (while (< i n)
+          (set! acc (+ (* acc 10) (- (at b (+ off i)) 48)))
+          (set! i (+ i 1)))
+        (return (if (!= neg 0) (- 0 acc) acc))))))
+
+;; cuBLASLt FP8 autotune gate/selection, error-code classification, ABI probe key, and teardown leaves.
+(def xa-w11-fk-fp8-src ()
+  '(
+    ;; Autotune eligibility gate for rt_fp8_tune_entry.
+    ;; flags: bit0=has_hw_fp8, bit1=is_mock, bit2=has_amax_d, bit3..7=event/driver ptrs.
+    ;; Returns 1 iff eligible and env != "0".
+    (def w11_fk_fp8_tune_gate ((flags i64) (env (slice u8))) -> i64
+      (if (or (= (bit-and flags 1) 0) (!= (bit-and flags 2) 0) (!= (bit-and flags 4) 0)
+              (!= (bit-and flags 248) 248))
+        (return 0))
+      (if (and (= (len env) 1) (= (at env 0) 48)) (return 0))
+      (return 1))
+
+    ;; Selects fastest valid positive f32 median (< 1e30f = 0x7149F2CA) across small-GEMM autotune candidates.
+    ;; Writes out[0]=best_i, out[1]=best_u32, out[2]=first_u32. Returns 1 on ok, 0 on bad buffers.
+    (def w11_fk_fp8_tune_select ((idx_arr (slice u8)) (med_bits (slice u8))
+                                 (n_top i64) (first_i i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (< n_top 0) (> n_top 4)
+              (< (len idx_arr) (* n_top 4)) (< (len med_bits) (* n_top 4)))
+        (return 0))
+      (let ((best_i i64 first_i) (best_u i64 1900671690) (first_u i64 1900671690) (k i64 0))
+        (while (< k n_top)
+          (let ((ci i64 (call-leaf fk_ld_i32 idx_arr (* k 4)))
+                (mu i64 (call-leaf fk_ld_u32 med_bits (* k 4))))
+            (if (and (>= ci 0) (> mu 0) (< mu 2139095040))
+              (progn
+                (if (= ci first_i) (set! first_u mu))
+                (if (< mu best_u) (progn (set! best_u mu) (set! best_i ci))))))
+          (set! k (+ k 1)))
+        (call-leaf fk_st_u64 out 0 best_i)
+        (call-leaf fk_st_u64 out 8 best_u)
+        (call-leaf fk_st_u64 out 16 first_u)
+        (return 1)))
+
+    ;; Maps RtFp8PlanOut.err_id -> packed (code_id | (clamped_eid << 8)).
+    ;; code_id: 0=BAD_SHAPE, 1=BAD_DTYPE, 2=OVERFLOW, 3=BAD_ARGS.
+    (def w11_fk_fp8_err_code_id ((err_id i64)) -> i64
+      (let* ((eid i64 (if (and (>= err_id 1) (<= err_id 15)) err_id 8))
+             (cid i64 (if (= eid 1) 0 (if (<= eid 4) 1 (if (= eid 15) 2 3)))))
+        (return (bit-or cid (shl eid 8)))))
+
+    ;; Builds RtFp8CacheKey (52 B) for live cuBLASLt FP8 ABI self-test (pair in 0..2, d_idx in 0..4).
+    (def w11_fk_fp8_probe_key ((pair_idx i64) (d_idx i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 52) (< pair_idx 0) (> pair_idx 2) (< d_idx 0) (> d_idx 4)) (return 0))
+      (let* ((a_dt i64 (if (= pair_idx 2) 29 28))
+             (b_dt i64 (if (= pair_idx 1) 29 28))
+             (d_dt i64 (if (= d_idx 0) 14
+                         (if (= d_idx 1) 2
+                           (if (= d_idx 2) 0
+                             (if (= d_idx 3) 28 29)))))
+             (ep_i i64 (bit-and d_idx 3))
+             (epi i64 (if (= ep_i 0) 1 (if (= ep_i 1) 4 (if (= ep_i 2) 6 36))))
+             (z i64 0))
+        (while (< z 52)
+          (put-u8! out z 0)
+          (set! z (+ z 1)))
+        (call-leaf fk_st_u32 out 0 64)
+        (call-leaf fk_st_u32 out 4 64)
+        (call-leaf fk_st_u32 out 8 64)
+        (call-leaf fk_st_u32 out 12 a_dt)
+        (call-leaf fk_st_u32 out 16 b_dt)
+        (call-leaf fk_st_u32 out 20 d_dt)
+        (call-leaf fk_st_u32 out 24 d_dt)
+        (call-leaf fk_st_u32 out 28 14)
+        (call-leaf fk_st_u32 out 32 epi)
+        (call-leaf fk_st_u32 out 40 1)
+        (put-u8! out 44 1)
+        (put-u8! out 45 1)
+        (put-u8! out 47 1)
+        (put-u8! out 48 1)
+        (put-u8! out 49 1)
+        (return 1)))
+
+    ;; Teardown capability flags for rt_fp8_lt_engine_free:
+    ;; in_flags: bit0=loaded, bit1=poisoned, bit2=is_capturing, bit3=capture_stuck, bit4=has_mem_free.
+    ;; Returns bit0=cap_blocked, bit1=dev_ok, bit2=unload_ok.
+    (def w11_fk_fp8_free_flags ((in_flags i64)) -> i64
+      (let* ((loaded i64 (if (!= (bit-and in_flags 1) 0) 1 0))
+             (poison i64 (if (!= (bit-and in_flags 2) 0) 1 0))
+             (cb i64 (if (or (!= (bit-and in_flags 4) 0) (!= (bit-and in_flags 8) 0)) 1 0))
+             (hf i64 (if (!= (bit-and in_flags 16) 0) 1 0))
+             (ul i64 (if (and (= loaded 1) (= poison 0) (= cb 0)) 4 0))
+             (dok i64 (if (and (!= ul 0) (= hf 1)) 2 0)))
+        (return (bit-or cb (bit-or dok ul)))))))
+
+;; KV-Transfer bounded strlen, block math, wait state machine, commit check, and batch int parser.
+(def xa-w11-fk-kvx-src ()
+  '(
+    ;; Bounded C-string length over slice s (returns smallest n in [0, len(s)] with s[n] == 0).
+    (def w11_fk_kvx_bounded_len ((s (slice u8))) -> i64
+      (let ((n i64 0) (cap i64 (len s)))
+        (while (and (< n cap) (!= (at s n) 0))
+          (set! n (+ n 1)))
+        (return n)))
+
+    ;; Overflow-safe ceiling division (n_tokens + block_sz - 1) / block_sz, or -1 on invalid inputs.
+    (def w11_fk_kvx_nblocks ((n_tokens i64) (block_sz i64)) -> i64
+      (if (or (<= n_tokens 0) (<= block_sz 0)) (return -1))
+      (return (+ 1 (/ (- n_tokens 1) block_sz))))
+
+    ;; Bounded stream-wait step in rt_kvx_wait_stream (1000 ms async-error grace period).
+    ;; Writes out[0]=new_err_since; returns 0 (continue), 1 (async_err), 2 (timeout), or -1 (bad buf).
+    (def w11_fk_kvx_wait_step ((async_err i64) (now i64) (deadline i64) (timeout i64)
+                               (err_since i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 8) (return -1))
+      (let* ((expired i64 (if (and (> timeout 0) (>= now deadline)) 1 0))
+             (es i64 (if (and (!= async_err 0) (< err_since 0)) now err_since))
+             (grace_hit i64 (if (and (<= es 9223372036854774807) (>= now (+ es 1000))) 1 0))
+             (ae_fire i64 (if (and (!= async_err 0) (or (= grace_hit 1) (= expired 1))) 1 0)))
+        (call-leaf fk_st_u64 out 0 es)
+        (if (= ae_fire 1) (return 1))
+        (return (if (= expired 1) 2 0))))
+
+    ;; Checks LLAMA3_KV_RECV_COMMIT header consistency against the posted async receive.
+    (def w11_fk_kvx_commit_hdr_ok ((hdr_nb i64) (hdr_wk i64) (post_nb i64) (post_wk i64)) -> i64
+      (return (if (and (= hdr_nb post_nb) (= hdr_wk post_wk)) 1 0)))
+
+    ;; Parses n signed 32-bit integers from packed tbuf/spans[0..n-1] against bounds[2*i..2*i+1] (i64 lo, hi).
+    ;; Overlap-safe & atomic: parses all n values into locals before writing out_i32. Returns 1 on ok, 0 on fail.
+    (def w11_fk_kvx_parse_int_batch ((tbuf (slice u8)) (spans (slice u8)) (bounds (slice u8))
+                                     (n i64) (out_i32 (slice u8 mut))) -> i64
+      (if (or (<= n 0) (> n 8) (< (len spans) (* n 8))
+              (< (len bounds) (* n 16)) (< (len out_i32) (* n 4)))
+        (return 0))
+      (let ((v0 i64 0) (v1 i64 0) (v2 i64 0) (v3 i64 0)
+            (v4 i64 0) (v5 i64 0) (v6 i64 0) (v7 i64 0) (i i64 0))
+        (while (< i n)
+          (let ((off i64 (call-leaf fk_ld_u32 spans (* i 8)))
+                (tl i64 (call-leaf fk_ld_u32 spans (+ (* i 8) 4)))
+                (lo i64 (call-leaf fk_ld_u64 bounds (* i 16)))
+                (hi i64 (call-leaf fk_ld_u64 bounds (+ (* i 16) 8))))
+            (if (= (call-leaf fk_scan_i32_bound tbuf off tl lo hi) 0) (return 0))
+            (let ((tmp i64 (call-leaf fk_val_i32 tbuf off tl)))
+              (if (= i 0) (set! v0 tmp)
+                (if (= i 1) (set! v1 tmp)
+                  (if (= i 2) (set! v2 tmp)
+                    (if (= i 3) (set! v3 tmp)
+                      (if (= i 4) (set! v4 tmp)
+                        (if (= i 5) (set! v5 tmp)
+                          (if (= i 6) (set! v6 tmp) (set! v7 tmp))))))))))
+          (set! i (+ i 1)))
+        (if (> n 0) (call-leaf fk_st_u32 out_i32 0 v0))
+        (if (> n 1) (call-leaf fk_st_u32 out_i32 4 v1))
+        (if (> n 2) (call-leaf fk_st_u32 out_i32 8 v2))
+        (if (> n 3) (call-leaf fk_st_u32 out_i32 12 v3))
+        (if (> n 4) (call-leaf fk_st_u32 out_i32 16 v4))
+        (if (> n 5) (call-leaf fk_st_u32 out_i32 20 v5))
+        (if (> n 6) (call-leaf fk_st_u32 out_i32 24 v6))
+        (if (> n 7) (call-leaf fk_st_u32 out_i32 28 v7))
+        (return 1)))))
+
+;; CUDA Graph begin/end/run/pin-budget/ws-fallback validation gates for ext/ml/rt_cuda_graph.h.
+(def xa-w11-fk-cgraph-src ()
+  '(
+    ;; Pre-check gate for rt_cgraph_begin_decl: returns 0 (ok), -1 (unsupported), -2 (bad state).
+    (def w11_fk_cg_begin_gate ((caps i64) (poisoned i64) (is_cap i64) (aux_forked i64)) -> i64
+      (if (= (bit-and caps 1) 0) (return -1))
+      (if (or (!= poisoned 0) (!= is_cap 0) (!= aux_forked 0)) (return -2))
+      (return 0))
+
+    ;; Pre-check gate for rt_cgraph_end: returns 0 (ok), -1 (no active capture), -2 (capture stuck).
+    (def w11_fk_cg_end_gate ((caps i64) (is_cap i64) (cap_stuck i64)) -> i64
+      (if (or (= (bit-and caps 1) 0) (= is_cap 0)) (return -1))
+      (if (!= cap_stuck 0) (return -2))
+      (return 0))
+
+    ;; Pre-check gate for rt_cgraph_run: returns 0 (ok), -1 (invalid state/id), -2 (invalid repeat), -3 (dist needs sync).
+    (def w11_fk_cg_run_gate ((caps i64) (slot i64) (has_exec i64) (poisoned i64)
+                             (is_cap i64) (repeat i64) (is_dist i64) (do_sync i64)) -> i64
+      (if (or (= (bit-and caps 1) 0) (= slot 0) (= has_exec 0) (!= poisoned 0) (!= is_cap 0))
+        (return -1))
+      (if (<= repeat 0) (return -2))
+      (if (and (!= is_dist 0) (= do_sync 0)) (return -3))
+      (return 0))
+
+    ;; Overflow-safe pin reservation budget: returns cu_pool_len + n_deferred_frees if <= INT_MAX, else -1.
+    (def w11_fk_cg_pin_budget ((cu_pool_len i64) (n_deferred_frees i64)) -> i64
+      (if (or (< cu_pool_len 0) (< n_deferred_frees 0)
+              (> cu_pool_len (- 2147483647 n_deferred_frees)))
+        (return -1))
+      (return (+ cu_pool_len n_deferred_frees)))
+
+    ;; Checks whether exact-size fallback allocation should be tried in rt_cg_capture_ws_entry:
+    ;; returns 1 iff !poisoned && exact > 0 && exact < capacity, else 0.
+    (def w11_fk_cg_ws_fallback_ok ((poisoned i64) (exact i64) (capacity i64)) -> i64
+      (return (if (and (= poisoned 0) (> exact 0) (u< exact capacity)) 1 0)))
+
+    ;; Checks FP8 cuBLASLt entry eligibility: flags bits 0..5 all set and env != "0".
+    (def w11_fk_fp8_entry_gate ((flags i64) (env (slice u8))) -> i64
+      (if (!= (bit-and flags 63) 63) (return 0))
+      (if (and (= (len env) 1) (= (at env 0) 48)) (return 0))
+      (return 1))
+
+    ;; Maps kv_as_kvx_geom error code (-1..-6) to message index 0..5, default 6.
+    (def w11_fk_kvx_geom_err_idx ((rc i64)) -> i64
+      (if (and (<= rc -1) (>= rc -6)) (return (- (- 0 rc) 1)))
+      (return 6))
+
+    ;; Maps kv_as_kvx_check_hdr error code (-1..-5) to message index 0..4, default 5.
+    (def w11_fk_kvx_hdr_err_idx ((rc i64)) -> i64
+      (if (and (<= rc -1) (>= rc -5)) (return (- (- 0 rc) 1)))
+      (return 5))
+
+    ;; Mode 0: maps w4a_cg_free_check error (-1..-4) to index 0..3. Mode 1: checks end_rc need_info.
+    (def w11_fk_cg_free_err_idx ((mode i64) (val i64) (has_fn i64)) -> i64
+      (if (= mode 0)
+        (progn
+          (if (= val -1) (return 0))
+          (if (= val -2) (return 1))
+          (if (= val -3) (return 2))
+          (return 3)))
+      (return (if (and (!= has_fn 0) (!= val 0) (!= val 901) (!= val 904)) 1 0)))))

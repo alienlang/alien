@@ -1,0 +1,227 @@
+;;; ext/ml/kernels/rt_w11_dist_graph_leaves.aln -- Freestanding Typed Alien-S leaves for Dist Graph & One-Shot.
+;;;
+;;; Ports pure-integer graph status/verification flags, live-group validation, abort-pending
+;;; selection, one-shot mask & wait-mark progression, pointer-capture validation, replay chunk
+;;; stepping, branch-anchor preconditions, one-shot channel readiness/override checks, ready-group
+;;; counting, error-name classification, multicast granularity selection, abstract AF_UNIX
+;;; sockaddr packing, teardown safety flags, and verb bound planning out of
+;;; ext/ml/rt_dist_graph.h and ext/ml/rt_dist_oneshot.h (19 hidden w11_dg_* exports).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
+;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+
+;; Shared little-endian slice helpers for flat C-ABI structs.
+(def xa-w11-dg-util-src ()
+  '(
+    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
+    (def- dg_ld_u32 ((b (slice u8)) (off i64)) -> i64
+      (return (bit-or (at b off)
+                      (bit-or (shl (at b (+ off 1)) 8)
+                              (bit-or (shl (at b (+ off 2)) 16)
+                                      (shl (at b (+ off 3)) 24))))))
+
+    ;; Loads little-endian signed i32 (sign-extended) from immutable slice b at offset off.
+    (def- dg_ld_i32 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (call-leaf dg_ld_u32 b off) 32) 32)))
+
+    ;; Loads little-endian u64 from immutable slice b at offset off.
+    (def- dg_ld_u64 ((b (slice u8)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))
+
+    ;; Stores little-endian u64 to mutable slice b at offset off.
+    (def- dg_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 8)
+          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
+          (set! k (+ k 1)))
+        (return 0)))))
+
+;; Distributed CUDA Graph state/verification/abort/wait/replay leaves for ext/ml/rt_dist_graph.h.
+(def xa-w11-dg-graph-src ()
+  '(
+    ;; Computes RtDistGraph status bits for gid (RT_MAX_CGRAPHS = 258):
+    ;; bit0 = has (n > 0 && pg >= 0), bit1 = needs_verify (pg >= 0 && (n > 0 || declared)),
+    ;; bit2 = run_refused (pending_on && has). Offsets: pg@0 (i32), declared@16 (u8), n@20 (u32).
+    (def w11_dg_graph_flags ((gid i64) (dg (slice u8)) (pending_on i64)) -> i64
+      (if (or (< (len dg) 256) (<= gid 0) (>= gid 258)) (return 0))
+      (let* ((pg i64 (call-leaf dg_ld_i32 dg 0))
+             (decl i64 (at dg 16))
+             (n i64 (call-leaf dg_ld_u32 dg 20))
+             (has i64 (if (and (>= pg 0) (> n 0)) 1 0))
+             (nv i64 (if (and (>= pg 0) (or (> n 0) (!= decl 0))) 2 0))
+             (ref i64 (if (and (!= pending_on 0) (!= has 0)) 4 0)))
+        (return (bit-or has (bit-or nv ref)))))
+
+    ;; Validates dg's verification group pg against live state:
+    ;; flags: bit0=active, bit1=aborted, bit2=has_nccl_comm.
+    ;; Returns 0 (ok), -1 (pg out of [0,16)), -2 (destroyed/gen mismatch), -3 (aborted/no comm).
+    (def w11_dg_group_check ((dg (slice u8)) (flags i64) (close_gen i64)) -> i64
+      (if (< (len dg) 256) (return -1))
+      (let ((pg i64 (call-leaf dg_ld_i32 dg 0)) (gen i64 (call-leaf dg_ld_u64 dg 8)))
+        (if (or (< pg 0) (>= pg 16)) (return -1))
+        (if (or (= (bit-and flags 1) 0) (!= close_gen gen)) (return -2))
+        (if (or (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0)) (return -3))
+        (return 0)))
+
+    ;; Picks (pg, gen) to record in g_dg_pending on capture abort (rt_dist_graph_note_abort).
+    ;; Offsets: pg@0, gen@8, declared@16, n@20, try_pg@192, try_gen@200. Returns 1 if written, else 0.
+    (def w11_dg_note_abort_pick ((gid i64) (dg (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len dg) 256) (< (len out) 16) (<= gid 0) (>= gid 258)) (return 0))
+      (let* ((pg i64 (call-leaf dg_ld_i32 dg 0))
+             (gen i64 (call-leaf dg_ld_u64 dg 8))
+             (decl i64 (at dg 16))
+             (n i64 (call-leaf dg_ld_u32 dg 20))
+             (known i64 (if (and (>= pg 0) (or (> n 0) (!= decl 0))) 1 0))
+             (pick_pg i64 (if (!= known 0) pg (call-leaf dg_ld_i32 dg 192)))
+             (pick_gen i64 (if (!= known 0) gen (call-leaf dg_ld_u64 dg 200))))
+        (call-leaf dg_st_u64 out 0 pick_pg)
+        (call-leaf dg_st_u64 out 8 pick_gen)
+        (return 1)))
+
+    ;; Computes rt_dg_os_mask: bitmask of groups in dg->used whose one-shot channel is live (chan_live_mask),
+    ;; when gid in (0, 258) and (os_gcolls > 0 || dg->fin_barrier != 0). Offsets: used@56 (u32), fin_barrier@226 (u8).
+    (def w11_dg_os_mask ((gid i64) (dg (slice u8)) (os_gcolls i64) (chan_live_mask i64)) -> i64
+      (if (or (< (len dg) 256) (<= gid 0) (>= gid 258)) (return 0))
+      (let ((fb i64 (at dg 226)) (used i64 (call-leaf dg_ld_u32 dg 56)))
+        (if (and (= os_gcolls 0) (= fb 0)) (return 0))
+        (return (bit-and (bit-and used chan_live_mask) 65535))))
+
+    ;; Validates pointer-form capture arguments (op 1 = allreduce_ptr, op 2 = allgather_ptr). Returns 1 or 0.
+    (def w11_dg_capture_ptr_check ((op i64) (red_op i64) (numel i64) (in_p i64)
+                                   (out_p i64) (has_ndt i64)) -> i64
+      (if (or (< numel 0) (= in_p 0) (= out_p 0) (= has_ndt 0)) (return 0))
+      (if (= op 1) (return (if (and (>= red_op 0) (<= red_op 2)) 1 0)))
+      (return (if (= op 2) 1 0)))
+
+    ;; Advances one completed mark step in rt_dist_graph_wait: updates out[0]=span_start, out[1]=span_mask, returns cur+1.
+    (def w11_dg_wait_step_cur ((cur i64) (non_null_post i64) (coll_pg_byte i64)
+                               (span_start i64) (span_mask i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (< cur 0) (>= cur 9223372036854775807)) (return -1))
+      (let ((ns i64 span_start) (nm i64 span_mask))
+        (if (!= non_null_post 0)
+          (progn (set! ns (+ cur 1)) (set! nm 0))
+          (if (!= (bit-and coll_pg_byte 128) 0)
+            (let ((pg i64 (bit-and coll_pg_byte 127)))
+              (if (< pg 64) (set! nm (bit-or nm (shl 1 pg)))))))
+        (call-leaf dg_st_u64 out 0 ns)
+        (call-leaf dg_st_u64 out 8 nm)
+        (return (+ cur 1))))
+
+    ;; Computes chunk_end = min(it + (batch_os ? chunk_cap : 1), repeat) without signed overflow for rt_dist_graph_run.
+    (def w11_dg_replay_chunk ((it i64) (repeat i64) (batch_os i64) (chunk_cap i64)) -> i64
+      (if (or (< it 0) (<= repeat 0) (>= it repeat)) (return repeat))
+      (let ((step i64 (if (and (!= batch_os 0) (> chunk_cap 0)) chunk_cap 1)))
+        (return (if (<= (- repeat it) step) repeat (+ it step)))))
+
+    ;; Checks branch-anchor preconditions in rt_dg_anchor_begin (mode 0 = pre-query, mode 1 = post-query with ntip).
+    (def w11_dg_anchor_ok ((mode i64) (tail_ok i64) (tail_n i64) (tip_cap i64)
+                           (has_update_fn i64) (ntip i64)) -> i64
+      (if (= mode 0)
+        (return (if (and (!= tail_ok 0) (> tail_n 0) (>= tip_cap 2) (!= has_update_fn 0)) 1 0))
+        (return (if (and (> ntip 0) (< ntip tip_cap)) 1 0))))))
+
+;; One-Shot / Two-Shot / NVSwitch-5 Multimem channel helpers for ext/ml/rt_dist_oneshot.h.
+(def xa-w11-dg-oneshot-src ()
+  '(
+    ;; Mode 0 (rt_os_chan): returns 1 iff pg_id in [0,16), state == RT_OS_READY (1), chan_gen == close_gen.
+    ;; Mode 1 (rt_os_override): returns 1 iff pg_id in [0,16) and req_gen == close_gen + 1.
+    (def w11_dg_os_chan_ready ((mode i64) (pg_id i64) (state i64) (chan_gen i64) (close_gen i64)) -> i64
+      (if (or (< pg_id 0) (>= pg_id 16)) (return 0))
+      (if (= mode 0)
+        (return (if (and (= state 1) (= chan_gen close_gen)) 1 0))
+        (return (if (= chan_gen (+ close_gen 1)) 1 0))))
+
+    ;; Counts ready one-shot channels across RT_MAX_DIST_GROUPS (16) RtOsChan structs (stride 496 B: state@0, gen@8).
+    (def w11_dg_os_ready_count ((chans (slice u8)) (close_gens (slice u8)) (live_mask i64)) -> i64
+      (if (or (< (len chans) 7936) (< (len close_gens) 128)) (return 0))
+      (let ((i i64 0) (cnt i64 0))
+        (while (< i 16)
+          (if (!= (bit-and live_mask (shl 1 i)) 0)
+            (let* ((off i64 (* i 496))
+                   (st i64 (call-leaf dg_ld_i32 chans off))
+                   (gn i64 (call-leaf dg_ld_u64 chans (+ off 8)))
+                   (cg i64 (call-leaf dg_ld_u64 close_gens (* i 8))))
+              (if (and (= st 1) (= gn cg)) (set! cnt (+ cnt 1)))))
+          (set! i (+ i 1)))
+        (return cnt)))
+
+    ;; Maps one-shot error word e -> index in {"error", "host abort", "device deadline", "channel poisoned"} (0..3).
+    (def w11_dg_os_errname_id ((e i64)) -> i64
+      (return (if (and (>= e 1) (<= e 3)) e 0)))
+
+    ;; Computes multicast allocation granularity max(g_min, g_mem) with fallback def_gran (returns 0 on failure).
+    (def w11_dg_os_mm_gran ((g_min i64) (g_mem i64) (def_gran i64) (min_ok i64) (mem_ok i64)) -> i64
+      (let ((a i64 (if (and (!= min_ok 0) (u> g_min 0)) g_min 0)))
+        (if (and (= a 0) (= def_gran 0)) (return 0))
+        (let* ((b i64 (if (and (!= mem_ok 0) (u> g_mem 0)) g_mem a))
+               (gr i64 (if (u> a b) a b)))
+          (return (if (u> gr 0) gr def_gran)))))
+
+    ;; Packs abstract AF_UNIX sockaddr_un sun_path: writes '\0' + sname[0..len-1] into sun_path,
+    ;; returning path_off + 1 + len(sname) on success or 0 on invalid/overflowing name.
+    (def w11_dg_os_mm_sockaddr_fill ((sname (slice u8)) (sun_path (slice u8 mut)) (path_off i64)) -> i64
+      (let ((sn i64 (len sname)) (cap i64 (len sun_path)))
+        (if (or (<= sn 0) (<= cap 1) (>= sn (- cap 1)) (< path_off 0)
+                (> path_off (- 9223372036854775807 (+ 1 sn))))
+          (return 0))
+        (put-u8! sun_path 0 0)
+        (let ((i i64 0))
+          (while (< i sn)
+            (put-u8! sun_path (+ i 1) (at sname i))
+            (set! i (+ i 1))))
+        (return (+ path_off (+ 1 sn)))))
+
+    ;; Computes teardown safety flags for rt_os_free / rt_os_park_or_free / rt_os_cleanup_all.
+    ;; st_flags: bit0=st_nonnull, bit1=is_cuda, bit2=cu_loaded, bit3=poisoned, bit4=is_capturing, bit5=capture_stuck.
+    ;; Returns bit0=cap_blocked, bit1=cuda_ok.
+    (def w11_dg_os_free_flags ((st_flags i64)) -> i64
+      (let* ((nn i64 (if (!= (bit-and st_flags 1) 0) 1 0))
+             (cb i64 (if (and (= nn 1) (or (!= (bit-and st_flags 16) 0) (!= (bit-and st_flags 32) 0))) 1 0))
+             (co i64 (if (and (= nn 1) (!= (bit-and st_flags 2) 0) (!= (bit-and st_flags 4) 0)
+                              (= (bit-and st_flags 8) 0) (= cb 0)) 2 0)))
+        (return (bit-or cb co))))
+
+    ;; Plans bounds (lo, hi, vtok_idx) for rt_os_try_dispatch (vid 1=TS_CAP, 2=TWOSHOT, 3=ONESHOT).
+    ;; Writes out[0]=lo, out[1]=hi, out[2]=vtok_idx (3 or 4); returns 1 if valid vid, 0 otherwise.
+    (def w11_dg_os_try_verb_bounds ((vid i64) (limit_bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (< vid 1) (> vid 3) (< limit_bytes 0)
+              (and (= vid 2) (>= limit_bytes 9223372036854775807)))
+        (return 0))
+      (let ((lo i64 (if (= vid 1) 0 -1))
+            (hi i64 (if (= vid 1) 32 (if (= vid 2) (+ limit_bytes 1) 9223372036854775807)))
+            (vidx i64 (if (= vid 1) 3 4)))
+        (call-leaf dg_st_u64 out 0 lo)
+        (call-leaf dg_st_u64 out 8 hi)
+        (call-leaf dg_st_u64 out 16 vidx)
+        (return 1)))
+
+    ;; Validates basic POSIX SHM name: starts with '/', non-empty after '/', no second '/'.
+    (def w11_dg_os_shm_name_basic_ok ((name (slice u8))) -> i64
+      (let ((n i64 (len name)))
+        (if (or (< n 2) (!= (at name 0) 47)) (return 0))
+        (let ((i i64 1))
+          (while (< i n)
+            (let ((c i64 (at name i)))
+              (if (= c 0) (return (if (> i 1) 1 0)))
+              (if (= c 47) (return 0)))
+            (set! i (+ i 1))))
+        (return 1)))
+
+    ;; Resolves cached Blackwell P2P preference: 0=false, 1=true, 2=driver query needed.
+    (def w11_dg_os_p2p_pref_cache ((st_ok i64) (pref i64) (pref_dev i64) (dev i64)) -> i64
+      (if (= st_ok 0) (return 0))
+      (if (and (!= pref 0) (= pref_dev dev)) (return (if (= pref 2) 1 0)))
+      (return 2))
+
+    ;; Validates one-shot host SHM open nonce match for non-zero ranks (1=ok, 0=mismatch).
+    (def w11_dg_os_open_host_ok ((rank i64) (tok i64) (nonce i64)) -> i64
+      (if (= rank 0) (return 1))
+      (return (if (and (!= tok 0) (= tok nonce)) 1 0)))
+
+    ;; Validates anchor-end dep count (mode 0: has_deps!=0 && nb==1) or sparse-tail close gate (mode 1: a!=0 && b==0).
+    (def w11_dg_anchor_end_ok ((mode i64) (a i64) (b i64)) -> i64
+      (if (= mode 0) (return (if (and (!= a 0) (= b 1)) 1 0)))
+      (return (if (and (!= a 0) (= b 0)) 1 0)))))

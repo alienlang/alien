@@ -10,6 +10,9 @@
 #ifndef ALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES
 #error "ext/ml/rt_cuda_optim.h requires -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES + rt_w7_optim_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
+#error "ext/ml/rt_cuda_optim.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_optim_etbe_leaves.o"
+#endif
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 Multi-Tensor Optimizer, Global L2 Grad-Clip & GradScaler
@@ -284,6 +287,17 @@ extern int64_t w7_opt_train_plan_splitk(int64_t ns, int64_t n, int64_t p_pr, int
                                         int64_t o_ptr, int64_t sms);
 extern int64_t w7_opt_train_plan_embed(int64_t bwd, int64_t m, int64_t d, int64_t v,
                                        const uint8_t *args, int64_t alen);
+_Static_assert(sizeof(RtOptimZombie) == 24 && offsetof(RtOptimZombie, dev) == 0 && offsetof(RtOptimZombie, alloc) == 8 &&
+               offsetof(RtOptimZombie, graph_mask) == 16 && RT_OPTIM_STATE_LANES == 64 && sizeof(bool) == 1 &&
+               RT_OPTIM_KIND_ADAM == 2 && RT_OPTIM_KIND_AMP == 3 && RT_OPTIM_KIND_SGD == 4, "W11 optim ABI");
+extern int64_t w11_oe_opt_graphs_live(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_opt_reap_pick(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t),
+    w11_oe_opt_zombie_grow(int64_t, int64_t, int64_t), w11_oe_opt_find_free_list(const uint8_t *, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_opt_list_add_check(int64_t, int64_t, int64_t, int64_t), w11_oe_opt_list_wd_check(int64_t, int64_t, int64_t, int64_t),
+    w11_oe_opt_train_sm_ok(int64_t, const uint8_t *, int64_t, int64_t),
+    w11_oe_opt_restore_parse(int64_t, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                             uint8_t *, int64_t, uint8_t *, int64_t),
+    w11_oe_opt_state_slot_check(int64_t, int64_t, int64_t, int64_t, int64_t), w11_oe_opt_step_check(int64_t, int64_t, int64_t, int64_t);
 
 static inline int64_t rt_opt_f64b(double v) {
     int64_t b = 0;
@@ -297,10 +311,7 @@ static inline int64_t rt_opt_f32b(float v) {
     return (int64_t)u;
 }
 
-static void rt_optim_err(char *errcode, const char *code, char *errbuf, size_t errsz, const char *msg) {
-    if (errcode) strcpy(errcode, code);
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
-}
+#define rt_optim_err(ec, c, eb, es, m) ((void)rt_op_errf((ec), (eb), (es), (c), "%s", (m)))
 #define O_ERR(c, m) rt_optim_err(errcode, (c), errbuf, errsz, (m))
 
 static void rt_optim_list_reset(RtOptimList *l) {
@@ -309,55 +320,45 @@ static void rt_optim_list_reset(RtOptimList *l) {
     memset(l, 0, sizeof(*l));
 }
 
-static bool rt_optim_graphs_live(RtState *st, uint64_t mask) {
-    for (int g = 1; g < RT_MAX_CGRAPHS && g < 64; ++g) {
-        if ((mask & (1ULL << g)) && st->cgraphs[g].in_use) return true;
-    }
-    return false;
+static bool rt_optim_graphs_live(RtState *st, uint64_t m) {
+    return w11_oe_opt_graphs_live((const uint8_t *)st->cgraphs, sizeof(st->cgraphs), sizeof(RtCudaGraph),
+                                  offsetof(RtCudaGraph, in_use), RT_MAX_CGRAPHS, (int64_t)m) != 0;
 }
 
 static void rt_optim_reap_zombies(RtState *st, RtOptimCtx *cx) {
-    for (int i = 0; i < cx->n_zombies;) {
-        if (!rt_optim_graphs_live(st, cx->zombies[i].graph_mask)) {
-            rt_cuda_free_dev(st, cx->zombies[i].dev, cx->zombies[i].alloc);
-            cx->zombies[i] = cx->zombies[--cx->n_zombies];
-        } else {
-            ++i;
-        }
+    uint64_t sb[64];
+    int skip = 0;
+    while (skip < cx->n_zombies) {
+        int rem = cx->n_zombies - skip;
+        int64_t r = w11_oe_opt_reap_pick((uint8_t *)(cx->zombies + skip), (int64_t)rem * (int64_t)sizeof(RtOptimZombie),
+            rem, (const uint8_t *)st->cgraphs, sizeof(st->cgraphs), sizeof(RtCudaGraph), offsetof(RtCudaGraph, in_use),
+            RT_MAX_CGRAPHS, (uint8_t *)sb, sizeof(sb));
+        if (r < 0) break;
+        int64_t nf = r & 0xffffffffLL;
+        skip += (int)((uint64_t)r >> 32);
+        cx->n_zombies -= (int)nf;
+        for (int64_t i = 0; i < nf; ++i) rt_cuda_free_dev(st, (CUdeviceptr)sb[2 * i], (size_t)sb[2 * i + 1]);
+        if (nf == 0) break;
     }
 }
 
-/* Releases a list's private descriptor: back to the pool (after a stream sync) unless a live CUDA Graph
- * captured it, in which case it is parked as a zombie until all capturing graphs are freed. */
+/* Park descriptor as zombie if captured by a live graph; never let pool alias live graph VRAM. */
 static void rt_optim_release_desc(RtState *st, RtOptimCtx *cx, RtOptimList *l) {
     if (!l->desc_dev) return;
-    if (st->active_bytes >= l->desc_bytes) st->active_bytes -= l->desc_bytes;
-    else st->active_bytes = 0;
+    st->active_bytes = st->active_bytes >= l->desc_bytes ? st->active_bytes - l->desc_bytes : 0;
     if (rt_optim_graphs_live(st, l->graph_mask)) {
-        if (cx->n_zombies == cx->cap_zombies && cx->cap_zombies >= 0 && cx->cap_zombies <= INT_MAX / 2) {
-            int nc = cx->cap_zombies ? cx->cap_zombies * 2 : 16;
-            size_t zb = 0;
-            if (!__builtin_mul_overflow((size_t)nc, sizeof(RtOptimZombie), &zb)) {
-                RtOptimZombie *nz = (RtOptimZombie *)realloc(cx->zombies, zb);
-                if (nz) {
-                    cx->zombies = nz;
-                    cx->cap_zombies = nc;
-                }
-            }
+        int64_t nc = w11_oe_opt_zombie_grow(cx->n_zombies, cx->cap_zombies, sizeof(RtOptimZombie));
+        if (nc > 0) {
+            RtOptimZombie *nz = (RtOptimZombie *)realloc(cx->zombies, (size_t)nc * sizeof(RtOptimZombie));
+            if (nz) { cx->zombies = nz; cx->cap_zombies = (int)nc; }
         }
-        if (cx->n_zombies < cx->cap_zombies) {
+        if (cx->n_zombies < cx->cap_zombies)
             cx->zombies[cx->n_zombies++] = (RtOptimZombie){ l->desc_dev, l->desc_alloc, l->graph_mask };
-        }
-        /* If zombie table cannot grow, keep descriptor out of allocator pool rather than alias live graph VRAM. */
     } else {
         if (!st->poisoned && st->cu.stream) (void)rt_cuda_sync(st);
         rt_cuda_free_dev(st, l->desc_dev, l->desc_alloc);
     }
-    l->desc_dev = 0;
-    l->desc_alloc = 0;
-    l->desc_bytes = 0;
-    l->graph_mask = 0;
-    l->packed = false;
+    l->desc_dev = 0; l->desc_alloc = 0; l->desc_bytes = 0; l->graph_mask = 0; l->packed = false;
 }
 
 /* Frees host registry plus every private descriptor/zombie. Called by rt_cuda_shutdown after graphs finish. */
@@ -412,17 +413,12 @@ __attribute__((unused))
 static bool rt_opt_bind_mod(RtState *st, CUmodule mod, CUresult load_r, CUmodule *dst_mod,
                             CUfunction **dsts, const char *const *names, int n,
                             const char *tag, char *errcode, char *errbuf, size_t errsz) {
-    if (load_r != CUDA_SUCCESS || !mod) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(%s) failed: %d", tag, load_r);
-        return false;
-    }
+    if (load_r != CUDA_SUCCESS || !mod)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleLoadDataEx(%s) failed: %d", tag, load_r);
     for (int i = 0; i < n; ++i) {
         if (st->cu.cuModuleGetFunction(dsts[i], mod, names[i]) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
-            if (errcode) strcpy(errcode, "ERR_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed", tag);
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleGetFunction(%s) failed", tag);
         }
     }
     *dst_mod = mod;
@@ -475,12 +471,10 @@ static bool rt_optim_check_live(RtState *st, RtOptimList *l, char *errcode, char
     size_t n = (size_t)l->n_tensors * (size_t)l->arity;
     for (size_t i = 0; i < n; ++i) {
         RtSlot *s = rt_lookup_handle(st, l->handles[i]);
-        if (!s || !s->is_cuda) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "optim list tensor %zu member %zu was freed; repack the list",
-                     i / (size_t)l->arity, i % (size_t)l->arity);
-            return false;
-        }
+        if (!s || !s->is_cuda)
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                              "optim list tensor %zu member %zu was freed; repack the list",
+                              i / (size_t)l->arity, i % (size_t)l->arity);
     }
     return true;
 }
@@ -489,7 +483,7 @@ static bool rt_optim_check_live(RtState *st, RtOptimList *l, char *errcode, char
 static RtSlot *rt_optim_state_by_handle(RtState *st, uint64_t h, RtOptimStateReg **out_reg,
                                         char *errcode, char *errbuf, size_t errsz) {
     RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
-    int64_t idx = cx ? w7_opt_find_state((const uint8_t *)cx->states, (int64_t)sizeof(cx->states), (int64_t)h) : -1;
+    int64_t idx = cx ? w7_opt_find_state((const uint8_t *)cx->states, sizeof(cx->states), (int64_t)h) : -1;
     RtOptimStateReg *reg = idx >= 0 ? &cx->states[idx] : NULL;
     RtSlot *s = reg ? rt_lookup_any(st, h) : NULL;
     if (!s || !s->is_cuda || s->dtype != DT_F32 || s->numel < RT_OPTIM_STATE_LANES) {
@@ -533,11 +527,8 @@ static bool rt_optim_pack(RtState *st, RtOptimList *l, uint64_t chunk_req,
         O_ERR("ERR_INVALID_ARG", "OPTIM_PACK_LIST is not allowed during CUDA Graph capture");
         return false;
     }
-    if (l->n_added != l->n_tensors) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "optim list has %d of %d tensors", l->n_added, l->n_tensors);
-        return false;
-    }
+    if (l->n_added != l->n_tensors)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "optim list has %d of %d tensors", l->n_added, l->n_tensors);
     size_t nptr = (size_t)l->n_tensors * (size_t)l->arity;
     size_t pbuf_bytes = nptr * 2u * sizeof(uint64_t) + 1024u;
     RtOptSlotMeta *metas = (RtOptSlotMeta *)calloc(nptr > 0 ? nptr : 1, sizeof(RtOptSlotMeta));
@@ -577,14 +568,15 @@ static bool rt_optim_pack(RtState *st, RtOptimList *l, uint64_t chunk_req,
             else if (vrc == -4) snprintf(errbuf, errsz, "optim G list mixes f32 and bf16 grads (tensor %d)", ft);
             else if (vrc == -5) snprintf(errbuf, errsz, "optim list tensor %d member %d has the wrong dtype", ft, fj);
             else if (vrc == -6) snprintf(errbuf, errsz, "optim list tensor %d members disagree on numel", ft);
-            else if (vrc == -7) snprintf(errbuf, errsz, "optim list repeats a buffer (all tuple members must be distinct)");
-            else snprintf(errbuf, errsz, "optim list total numel overflow");
+            else snprintf(errbuf, errsz, "%s",
+                          vrc == -7 ? "optim list repeats a buffer (all tuple members must be distinct)"
+                                    : "optim list total numel overflow");
         }
         return false;
     }
     RtOptDescPlan dp;
     int64_t prc = w7_opt_plan_desc(l->n_tensors, l->arity, (int64_t)chunk_req, (const uint8_t *)metas,
-                                   (int64_t)(nptr * sizeof(RtOptSlotMeta)), (uint8_t *)&dp, (int64_t)sizeof(dp));
+                                   (int64_t)(nptr * sizeof(RtOptSlotMeta)), (uint8_t *)&dp, sizeof(dp));
     if (prc < 0) {
         free(metas);
         static const char *const k_pmsg[4] = {
@@ -627,23 +619,13 @@ static bool rt_optim_pack(RtState *st, RtOptimList *l, uint64_t chunk_req,
     free(host);
     if (r != CUDA_SUCCESS) {
         rt_cuda_free_dev(st, dev, alloc);
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "optim descriptor upload failed: %d", r);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "optim descriptor upload failed: %d", r);
     }
     st->active_bytes += (size_t)dp.desc_bytes;
     if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
-    l->packed = true;
-    l->desc_dev = dev;
-    l->desc_alloc = alloc;
-    l->desc_bytes = dp.desc_bytes;
-    l->blk_off = dp.blk_off;
-    l->part_off = dp.part_off;
-    l->graph_mask = 0;
-    l->chunk = dp.chunk;
-    l->total_numel = vinfo[1];
-    l->n_blocks = (uint32_t)dp.nblk;
-    l->grad_dt = (RtDtype)vinfo[0];
+    l->packed = true; l->desc_dev = dev; l->desc_alloc = alloc; l->desc_bytes = dp.desc_bytes;
+    l->blk_off = dp.blk_off; l->part_off = dp.part_off; l->graph_mask = 0; l->chunk = dp.chunk;
+    l->total_numel = vinfo[1]; l->n_blocks = (uint32_t)dp.nblk; l->grad_dt = (RtDtype)vinfo[0];
     snprintf(payload, payload_sz, "%u %" PRIu64 " %" PRIu64 " %" PRIu64, l->n_blocks, vinfo[1], dp.chunk, dp.desc_bytes);
     return true;
 }
@@ -652,15 +634,10 @@ static bool rt_optim_launch(RtState *st, CUfunction fn, RtOptimList *l, void **p
                             char *errcode, char *errbuf, size_t errsz) {
     CUresult r = st->cu.cuLaunchKernel(fn, l->n_blocks, 1u, 1u, RT_OPTIM_THREADS, 1u, 1u, 0,
                                        st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "%s launch failed: %d", what, r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s launch failed: %d", what, r);
     /* Remember graphs that baked this descriptor in (see rt_optim_release_desc). */
-    if (st->cu.is_capturing && st->cu.capturing_gid > 0 && st->cu.capturing_gid < 64) {
+    if (st->cu.is_capturing && st->cu.capturing_gid > 0 && st->cu.capturing_gid < 64)
         l->graph_mask |= 1ULL << st->cu.capturing_gid;
-    }
     st->cuda_launches++;
     return true;
 }
@@ -688,7 +665,7 @@ static bool rt_optim_round_err(int64_t rc, char *ec, char *eb, size_t esz) {
         "raw CGRAPH supports at most 4 optimizer states"
     };
     const char *code = (rc == -4) ? "ERR_CAPTURE" : "ERR_INVALID_ARG";
-    rt_optim_err(ec, code, eb, esz, k_msg[(-rc >= 1 && -rc <= 4) ? (-rc - 1) : 0]);
+    (void)rt_op_errf(ec, eb, esz, code, "%s", k_msg[(-rc >= 1 && -rc <= 4) ? (-rc - 1) : 0]);
     return false;
 }
 
@@ -721,7 +698,8 @@ static void rt_optim_note_opt(RtOptimStateReg *reg, uint32_t flags) {
 static bool rt_optim_state_io(RtState *st, RtSlot *s, RtOptimStateImg *img, bool upload,
                               char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda) {
-        if (!s || s->is_cuda || s->dtype != DT_F32 || s->numel < RT_OPTIM_STATE_LANES || !s->host_ptr) {
+        int64_t fl = s ? (1 | (s->is_cuda ? 2 : 0) | (s->host_ptr ? 4 : 0)) : 0;
+        if (!w11_oe_opt_state_slot_check(fl, s ? (int64_t)s->dtype : 0, s ? s->numel : 0, 0, 0)) {
             O_ERR("ERR_INVALID_ARG", "CPU optim state must be an f32[64] slot");
             return false;
         }
@@ -743,11 +721,8 @@ static bool rt_optim_state_io(RtState *st, RtSlot *s, RtOptimStateImg *img, bool
     }
     CUresult r = upload ? st->cu.cuMemcpyHtoD_v2(s->dev_ptr, img, sizeof(*img))
                         : st->cu.cuMemcpyDtoH_v2(img, s->dev_ptr, sizeof(*img));
-    if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "optim state %s failed: %d", upload ? "upload" : "download", r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "optim state %s failed: %d", upload ? "upload" : "download", r);
     return true;
 }
 
@@ -836,11 +811,12 @@ static int rt_optim_step_verb(RtState *st, RtOptimCtx *cx, int64_t vid, bool fus
     int nf = (vid == 20) ? 1 : (vid == 21 ? 5 : 4);
     double fv[5] = { 0 };
     uint64_t flags = 0;
-    if (ntoks != 6 + nf || !rt_opt_parse_f64s(toks, 5, nf, fv) ||
-        !rt_parse_u64(toks[5 + nf], &flags) || flags > 0xFFFFFFFFULL) {
-        O_ERR("ERR_PARSE", vid == 20 ? "OPTIM_MULTI_GRAD_NORM expects <lid> <state> <max_norm> <flags>"
-                                     : (vid == 21 ? "OPTIM_MULTI_ADAMW expects <lid> <state> <lr> <beta1> <beta2> <eps> <wd> <flags>"
-                                                  : "OPTIM_MULTI_SGD expects <lid> <state> <lr> <momentum> <dampening> <wd> <flags>"));
+    if (w11_oe_opt_step_check(vid, ntoks, 0, -1) != 0 || !rt_opt_parse_f64s(toks, 5, nf, fv) ||
+        !rt_parse_u64(toks[5 + nf], &flags) || w11_oe_opt_step_check(vid, ntoks, (int64_t)flags, -1) != 0) {
+        O_ERR("ERR_PARSE",
+              vid == 20 ? "OPTIM_MULTI_GRAD_NORM expects <lid> <state> <max_norm> <flags>"
+                        : (vid == 21 ? "OPTIM_MULTI_ADAMW expects <lid> <state> <lr> <beta1> <beta2> <eps> <wd> <flags>"
+                                     : "OPTIM_MULTI_SGD expects <lid> <state> <lr> <momentum> <dampening> <wd> <flags>"));
         return -1;
     }
     RtOptimList *l = rt_optim_get_list(st, toks[3], errcode, errbuf, errsz);
@@ -873,12 +849,9 @@ static int rt_optim_step_verb(RtState *st, RtOptimCtx *cx, int64_t vid, bool fus
         (void)w7_opt_note_gnorm((uint8_t *)reg, (int64_t)sizeof(*reg), cg, cg ? 73 : 0, cap_mode, (int64_t)fl);
         return 1;
     }
-    if (vid == 21 && l->kind != RT_OPTIM_KIND_ADAM && l->kind != RT_OPTIM_KIND_AMP) {
-        O_ERR("ERR_INVALID_ARG", "OPTIM_MULTI_ADAMW needs an ADAM or AMP list");
-        return -1;
-    }
-    if (vid == 22 && l->kind != RT_OPTIM_KIND_SGD) {
-        O_ERR("ERR_INVALID_ARG", "OPTIM_MULTI_SGD needs an SGD list");
+    int64_t sk = w11_oe_opt_step_check(vid, ntoks, (int64_t)flags, l->kind);
+    if (sk < 0) {
+        O_ERR("ERR_INVALID_ARG", sk == -2 ? "OPTIM_MULTI_ADAMW needs an ADAM or AMP list" : "OPTIM_MULTI_SGD needs an SGD list");
         return -1;
     }
     int64_t vrc = (vid == 21)
@@ -908,29 +881,15 @@ static int rt_optim_step_verb(RtState *st, RtOptimCtx *cx, int64_t vid, bool fus
     return 1;
 }
 
-static bool rt_optim_parse_hex64(const char *s, uint64_t *out) {
-    return s && w7_opt_parse_hex((const uint8_t *)s, (int64_t)strlen(s), 0, (uint8_t *)out, 8) == 1;
-}
-
-static bool rt_optim_parse_hex32(const char *s, uint32_t *out) {
-    uint64_t v = 0;
-    if (!s || w7_opt_parse_hex((const uint8_t *)s, (int64_t)strlen(s), 1, (uint8_t *)&v, 8) != 1) return false;
-    *out = (uint32_t)v;
-    return true;
-}
-
 static RtSlot *rt_optim_state_slot_any(RtState *st, const char *tok, bool writable, RtOptimStateReg **out_reg,
                                        char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda) return rt_optim_state_slot(st, tok, out_reg, errcode, errbuf, errsz);
     uint64_t h = 0;
     if (out_reg) *out_reg = NULL;
-    if (!rt_parse_u64(tok, &h)) {
-        O_ERR("ERR_INVALID_ARG", "bad CPU optim state handle");
-        return NULL;
-    }
+    if (!rt_parse_u64(tok, &h)) { O_ERR("ERR_INVALID_ARG", "bad CPU optim state handle"); return NULL; }
     RtSlot *s = rt_lookup_any(st, h);
-    if (!s || s->is_cuda || s->dtype != DT_F32 || s->numel < RT_OPTIM_STATE_LANES || !s->host_ptr ||
-        s->is_mmap || (writable && s->is_readonly)) {
+    int64_t fl = s ? (1 | (s->is_cuda ? 2 : 0) | (s->host_ptr ? 4 : 0) | (s->is_mmap ? 8 : 0) | (s->is_readonly ? 16 : 0)) : 0;
+    if (!w11_oe_opt_state_slot_check(fl, s ? (int64_t)s->dtype : 0, s ? s->numel : 0, writable ? 1 : 0, 1)) {
         O_ERR("ERR_INVALID_ARG", "CPU optim state must be a writable f32[64] slot");
         return NULL;
     }
@@ -968,9 +927,7 @@ static bool rt_train_opt_launch(RtState *st, CUfunction fn, unsigned gx, void **
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "%s launch failed: %d", what, r);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s launch failed: %d", what, r);
     }
     st->cuda_launches++;
     return true;
@@ -1162,10 +1119,9 @@ static int rt_train_opt_dispatch(RtState *st, int64_t vid, char **toks, int ntok
                                  size_t payload_sz, char *errcode, char *errbuf, size_t errsz) {
     RtOptimCtx *cx = rt_optim_ctx(st, errcode, errbuf, errsz);
     if (!cx) return -1;
-    /* Targets sm_80 PTX; reject mock drivers and older devices before any driver call. */
-    if (st->cu.is_mock || strncmp(st->sm_arch, "sm_", 3) != 0 || strtoul(st->sm_arch + 3, NULL, 10) < 80 ||
-        !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction || !st->cu.cuLaunchKernel ||
-        !st->cu.cuMemcpyHtoD_v2 || !st->cu.cuModuleUnload) {
+    int64_t fm = (st->cu.cuModuleLoadDataEx ? 1 : 0) | (st->cu.cuModuleGetFunction ? 2 : 0) |
+                 (st->cu.cuLaunchKernel ? 4 : 0) | (st->cu.cuMemcpyHtoD_v2 ? 8 : 0) | (st->cu.cuModuleUnload ? 16 : 0);
+    if (!w11_oe_opt_train_sm_ok(st->cu.is_mock ? 1 : 0, (const uint8_t *)st->sm_arch, (int64_t)strlen(st->sm_arch), fm)) {
         O_ERR("ERR_UNSUPPORTED", "OPTIM_TRAIN_* requires a physical sm_80 or later device and a complete driver API");
         return -1;
     }
@@ -1176,24 +1132,19 @@ static int rt_train_opt_dispatch(RtState *st, int64_t vid, char **toks, int ntok
             O_ERR("ERR_PARSE", "OPTIM_TRAIN_SPANS_NEW expects <n> (1..4096), outside capture");
             return -1;
         }
-        for (int id = 1; id < RT_TRAIN_MAX_LISTS; ++id) {
-            RtTrainSpanList *l = &cx->tspans[id];
-            if (l->in_use) continue;
-            if (l->dev) rt_train_release_desc(st, cx, l);
-            free(l->recs);
-            memset(l, 0, sizeof(*l));
-            l->recs = (RtTrainSpanRec *)calloc((size_t)n, sizeof(RtTrainSpanRec));
-            if (!l->recs) {
-                O_ERR("ERR_OOM", "OPTIM_TRAIN_SPANS_NEW: host list");
-                return -1;
-            }
-            l->n = (int)n;
-            l->in_use = true;
-            snprintf(payload, payload_sz, "%d", id);
-            return 1;
-        }
-        O_ERR("ERR_OOM", "OPTIM_TRAIN_SPANS_NEW: too many span lists");
-        return -1;
+        int id = (int)w11_oe_opt_find_free_list((const uint8_t *)cx->tspans, (int64_t)sizeof(cx->tspans),
+                                               (int64_t)sizeof(RtTrainSpanList), (int64_t)offsetof(RtTrainSpanList, in_use),
+                                               RT_TRAIN_MAX_LISTS);
+        if (id < 0) { O_ERR("ERR_OOM", "OPTIM_TRAIN_SPANS_NEW: too many span lists"); return -1; }
+        RtTrainSpanList *l = &cx->tspans[id];
+        if (l->dev) rt_train_release_desc(st, cx, l);
+        free(l->recs);
+        memset(l, 0, sizeof(*l));
+        l->recs = (RtTrainSpanRec *)calloc((size_t)n, sizeof(RtTrainSpanRec));
+        if (!l->recs) { O_ERR("ERR_OOM", "OPTIM_TRAIN_SPANS_NEW: host list"); return -1; }
+        l->n = (int)n; l->in_use = true;
+        snprintf(payload, payload_sz, "%d", id);
+        return 1;
     }
     if (vid == 31) { /* OPTIM_TRAIN_SPANS */
         int64_t first = -1, nn = 0;
@@ -1284,13 +1235,10 @@ static int rt_train_opt_dispatch(RtState *st, int64_t vid, char **toks, int ntok
             if (!rt_train_parse_xf_arg(st, toks[3 + i], &xa[i], &oa[i], errcode, errbuf, errsz)) return -1;
         }
         if (!bwd && !rt_train_parse_xf_arg(st, toks[8], &xa[2], &oa[2], errcode, errbuf, errsz)) return -1;
-        int64_t gx = w7_opt_train_plan_embed(bwd ? 1 : 0, m64, d64, v64, (const uint8_t *)oa, (int64_t)sizeof(oa));
-        if (gx == -1) {
-            O_ERR("ERR_PARSE", "OPTIM_TRAIN_EMBED: bad m/d/v");
-            return -1;
-        }
+        int64_t gx = w7_opt_train_plan_embed(bwd ? 1 : 0, m64, d64, v64, (const uint8_t *)oa, sizeof(oa));
         if (gx < 0) {
-            O_ERR("ERR_INVALID_ARG", "OPTIM_TRAIN_EMBED: invalid operands, alignment, or overlap");
+            O_ERR(gx == -1 ? "ERR_PARSE" : "ERR_INVALID_ARG",
+                  gx == -1 ? "OPTIM_TRAIN_EMBED: bad m/d/v" : "OPTIM_TRAIN_EMBED: invalid operands, alignment, or overlap");
             return -1;
         }
         if (!rt_train_opt_ensure(st, cx, errcode, errbuf, errsz)) return -1;
@@ -1352,17 +1300,10 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
             O_ERR("ERR_PARSE", "OPTIM_LIST_NEW expects <G|ADAM|AMP|SGD> <n_tensors>");
             return -1;
         }
-        int lid = -1;
-        for (int i = 1; i < RT_OPTIM_MAX_LISTS; ++i) {
-            if (!cx->lists[i].in_use) {
-                lid = i;
-                break;
-            }
-        }
-        if (lid < 0) {
-            O_ERR("ERR_OOM", "too many optimizer lists");
-            return -1;
-        }
+        int lid = (int)w11_oe_opt_find_free_list((const uint8_t *)cx->lists, (int64_t)sizeof(cx->lists),
+                                                (int64_t)sizeof(RtOptimList), (int64_t)offsetof(RtOptimList, in_use),
+                                                RT_OPTIM_MAX_LISTS);
+        if (lid < 0) { O_ERR("ERR_OOM", "too many optimizer lists"); return -1; }
         RtOptimList *l = &cx->lists[lid];
         memset(l, 0, sizeof(*l));
         l->kind = (int)kind;
@@ -1382,18 +1323,16 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         return 1;
     }
     if (vid == 11) { /* OPTIM_LIST_ADD */
-        if (ntoks < 4) {
-            O_ERR("ERR_PARSE", "OPTIM_LIST_ADD expects <lid> <handles...>");
-            return -1;
-        }
+        if (ntoks < 4) { O_ERR("ERR_PARSE", "OPTIM_LIST_ADD expects <lid> <handles...>"); return -1; }
         RtOptimList *l = rt_optim_get_list(st, toks[3], errcode, errbuf, errsz);
         if (!l) return -1;
-        int nh = ntoks - 4;
-        if (nh % l->arity != 0 || l->n_added + nh / l->arity > l->n_tensors) {
+        int64_t base64 = w11_oe_opt_list_add_check(ntoks, l->arity, l->n_added, l->n_tensors);
+        if (base64 < 0) {
             O_ERR("ERR_INVALID_ARG", "OPTIM_LIST_ADD handle count must be whole tuples within n_tensors");
             return -1;
         }
-        size_t base = (size_t)l->n_added * (size_t)l->arity;
+        int nh = ntoks - 4;
+        size_t base = (size_t)base64;
         for (int i = 0; i < nh; ++i) {
             uint64_t h = 0;
             if (!rt_parse_u64(toks[4 + i], &h) || !rt_lookup_handle(st, h)) {
@@ -1414,15 +1353,12 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         }
         RtOptimList *l = rt_optim_get_list(st, toks[3], errcode, errbuf, errsz);
         if (!l) return -1;
-        if (l->packed) {
-            O_ERR("ERR_INVALID_ARG", "OPTIM_LIST_WD must precede OPTIM_PACK_LIST");
+        int64_t nv64 = w11_oe_opt_list_wd_check(ntoks, l->packed ? 1 : 0, start, l->n_tensors);
+        if (nv64 < 0) {
+            O_ERR("ERR_INVALID_ARG", nv64 == -2 ? "OPTIM_LIST_WD must precede OPTIM_PACK_LIST" : "OPTIM_LIST_WD range out of bounds");
             return -1;
         }
-        int nv = ntoks - 5;
-        if (start < 0 || start > l->n_tensors || nv > l->n_tensors - start) {
-            O_ERR("ERR_INVALID_ARG", "OPTIM_LIST_WD range out of bounds");
-            return -1;
-        }
+        int nv = (int)nv64;
         for (int i = 0; i < nv; ++i) {
             double w = 0.0;
             if (!rt_optim_parse_f64(toks[5 + i], &w) || !isfinite(w)) {
@@ -1492,11 +1428,7 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         uint64_t h = 0;
         char ebuf[160] = { 0 };
         int slot = rt_alloc_slot_ex(st, DT_F32, RT_OPTIM_STATE_LANES, false, &h, ebuf, sizeof(ebuf));
-        if (slot < 0) {
-            if (errcode) strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "optim state alloc failed: %s", ebuf);
-            return -1;
-        }
+        if (slot < 0) { rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "optim state alloc failed: %s", ebuf); return -1; }
         if (!rt_optim_state_io(st, &st->slots[slot], &img, true, errcode, errbuf, errsz)) {
             rt_free_slot_idx(st, slot);
             return -1;
@@ -1544,48 +1476,42 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         return 1;
     }
     if (vid == 18) { /* OPTIM_STATE_RESTORE */
-        uint32_t st_b = 0, sc_b = 0, ns_b = 0, tn_b = 0, cc_b = 0x3F800000u;
-        uint64_t b1_b = 0, b2_b = 0, lr_b = 0, gf_b = 0, bf_b = 0, gt = 0, gi = 0, sk = 0, fi = 0, as_b = 0, ai = 0, nf = 0;
-        if ((ntoks != 14 && ntoks != 17 && ntoks != 18 && ntoks != 20 && ntoks != 21) ||
-            !rt_optim_parse_hex32(toks[4], &st_b) || !rt_optim_parse_hex64(toks[5], &b1_b) ||
-            !rt_optim_parse_hex64(toks[6], &b2_b) || !rt_optim_parse_hex32(toks[7], &sc_b) ||
-            !rt_optim_parse_hex64(toks[8], &lr_b) || !rt_parse_u64(toks[9], &gt) || !rt_parse_u64(toks[10], &gi) ||
-            !rt_optim_parse_hex64(toks[11], &gf_b) || !rt_optim_parse_hex64(toks[12], &bf_b) ||
-            !rt_parse_u64(toks[13], &sk) ||
-            (ntoks == 17 && (!rt_optim_parse_hex32(toks[14], &ns_b) || !rt_parse_u64(toks[15], &fi) ||
-                             !rt_optim_parse_hex32(toks[16], &cc_b) || fi > 1u)) ||
-            (ntoks >= 18 && (!rt_optim_parse_hex32(toks[14], &ns_b) || !rt_optim_parse_hex32(toks[15], &tn_b) ||
-                             !rt_parse_u64(toks[16], &fi) || !rt_optim_parse_hex32(toks[17], &cc_b) || fi > 1u)) ||
-            (ntoks >= 20 && (!rt_optim_parse_hex64(toks[18], &as_b) || !rt_parse_u64(toks[19], &ai) || ai > 1u)) ||
-            (ntoks == 21 && (!rt_parse_u64(toks[20], &nf) || nf > 2u)) ||
-            gt > UINT32_MAX || gi == 0 || gi > UINT32_MAX || sk > UINT32_MAX) {
+        uint8_t tb[1024];
+        uint32_t sp[42] = { 0 };
+        size_t tl = 0;
+        uint64_t st_b = 0, rtail[3] = { 0 };
+        bool pok = (ntoks == 14 || ntoks == 17 || ntoks == 18 || ntoks == 20 || ntoks == 21) && toks[4] &&
+                   w7_opt_parse_hex((const uint8_t *)toks[4], (int64_t)strlen(toks[4]), 1, (uint8_t *)&st_b, 8) == 1;
+        for (int i = 5; pok && i < ntoks; ++i) {
+            const char *p = toks[i];
+            if (!p || !*p) { pok = false; break; }
+            size_t st0 = tl;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                if (tl + 2 > sizeof(tb)) { pok = false; break; }
+                tb[tl++] = (uint8_t)p[0]; tb[tl++] = (uint8_t)p[1]; p += 2;
+                while (p[0] == '0' && p[1]) ++p;
+            } else {
+                while (p[0] == '0' && p[1]) ++p;
+                if (p[0] == 'x' || p[0] == 'X') { pok = false; break; }
+            }
+            size_t l = strlen(p);
+            if (l > 32 || tl + l > sizeof(tb)) { pok = false; break; }
+            memcpy(tb + tl, p, l); tl += l;
+            sp[2 * i] = (uint32_t)st0; sp[2 * i + 1] = (uint32_t)(tl - st0);
+        }
+        RtOptimStateImg img;
+        bool rok = pok && w11_oe_opt_restore_parse(ntoks, (int64_t)st_b, tb, tl, (const uint8_t *)sp, sizeof(sp),
+                                                   (uint8_t *)&img, sizeof(img), (uint8_t *)rtail, sizeof(rtail)) == 1;
+        if (!rok) {
             O_ERR("ERR_PARSE", "OPTIM_STATE_RESTORE expects <state> and 10..17 OPTIM_STATE_DUMP fields");
             return -1;
         }
         RtOptimStateReg *reg = NULL;
         RtSlot *s = rt_optim_state_slot_any(st, toks[3], true, &reg, errcode, errbuf, errsz);
         if (!s) return -1;
-        RtOptimStateImg img;
-        memset(&img, 0, sizeof(img));
-        memcpy(&img.step, &st_b, 4);
-        memcpy(&img.scale, &sc_b, 4);
-        memcpy(&img.norm_sq, &ns_b, 4);
-        memcpy(&img.clip_coef, &cc_b, 4);
-        memcpy(&img.beta1_pow, &b1_b, 8);
-        memcpy(&img.beta2_pow, &b2_b, 8);
-        memcpy(&img.acc_sq, &as_b, 8);
-        memcpy(&img.lr, &lr_b, 8);
-        memcpy(&img.growth_factor, &gf_b, 8);
-        memcpy(&img.backoff_factor, &bf_b, 8);
-        img.growth_tracker = (uint32_t)gt;
-        img.growth_interval = (uint32_t)gi;
-        img.skipped = (uint32_t)sk;
-        img.found_inf = (float)fi;
-        img.acc_inf = (uint32_t)ai;
-        if (ntoks >= 18) memcpy(&img.total_norm, &tn_b, 4);
-        else img.total_norm = fi ? INFINITY : sqrtf(img.norm_sq);
-        if (w7_opt_state_restore_check((uint8_t *)&img, (int64_t)sizeof(img), rt_opt_f64b((double)img.scale),
-                                       (int64_t)ai, (int64_t)fi, (int64_t)nf, ntoks == 21 ? 1 : 0) != 1) {
+        if (ntoks < 18) img.total_norm = rtail[0] ? INFINITY : sqrtf(img.norm_sq);
+        if (w7_opt_state_restore_check((uint8_t *)&img, sizeof(img), rt_opt_f64b((double)img.scale),
+                                       (int64_t)rtail[1], (int64_t)rtail[0], (int64_t)rtail[2], ntoks == 21 ? 1 : 0) != 1) {
             O_ERR("ERR_INVALID_ARG", "OPTIM_STATE_RESTORE invalid field values");
             return -1;
         }
