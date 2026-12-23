@@ -161,7 +161,7 @@
 
   ;; Inline big-endian to little-endian 32-bit word swap using hardware u64-bswap for strbuf-push-u32!.
   (defmacro bswap32-inline (w)
-    `(u64-shr (u64-bswap (u64 ,w)) 32))
+    `(u64-shr (u64-bswap (fx+ ,w 0)) 32))
 
   ;; Reverses the four octets of a 32-bit word, turning a big-endian word into strbuf-push-u32! order.
   (def- bswap32 ((w i64)) -> i64
@@ -273,11 +273,11 @@
 
   ;; Pushes 1 length byte (128|hl) + 7-byte big-endian word w0 (ZERO u64/BigInt boxing!).
   (defmacro push-hl-be56! (sb hl w)
-    `(strbuf-push-u56! (strbuf-push-byte! ,sb (fxor 128 ,hl)) (u64-shr (u64-bswap (u64 ,w)) 8)))
+    `(strbuf-push-u56! (strbuf-push-byte! ,sb (fxor 128 ,hl)) (u64-shr (u64-bswap (fx+ ,w 0)) 8)))
 
   ;; Pushes a 56-bit big-endian word w (7 octets) in ONE single strbuf-push-u56! store.
   (defmacro push-be56! (sb w)
-    `(strbuf-push-u56! ,sb (u64-shr (u64-bswap (u64 ,w)) 8)))
+    `(strbuf-push-u56! ,sb (u64-shr (u64-bswap (fx+ ,w 0)) 8)))
 
   ;; General two-pass Section 5.2 string emitter (also handles h == 0 literal policy, > 40 B strings, cold < 16-insert
   ;; encoders with len(tbl) == 771, or rare > 14-bit codes).
@@ -304,7 +304,7 @@
 
   ;; Pushes 1 length byte (128|hl) + 7-byte big-endian word w0 in ONE single 8-byte strbuf-push-u64! store!
   (defmacro push-hl-w0-u64! (sb hl w)
-    `(strbuf-push-u64! ,sb (u64-or (u64-bswap (u64 ,w)) (u64 (fxor 128 ,hl)))))
+    `(strbuf-push-u64! ,sb (u64-or (u64-bswap (fx+ ,w 0)) (fxor 128 ,hl))))
 
   ;; Inline 128x128 pair lookup for low/high 16-bit halves of an already ASCII-validated u32 w32.
   (defmacro pair-lo (tbl w32)
@@ -718,11 +718,13 @@
         (if (or (fx< hit 0) (fx> l nb) (fx= sym 256)) -1 (fxor sym (fxshl l 16))))))
 
   ;; Strictly self-tail-recursive ultra-compact tail drainer for the final nb (1..51) bits left-aligned at bit 59 of acc:
-  ;; only 3 strbuf-push sites (u32, u16, byte) and single padding check -> minimal L1i footprint, O(1) Wasm32 stack.
+  ;; fast-exits nb < 5 (shortest RFC 7541 Huffman code is 5 bits) before the per-symbol LUT decode lookup.
   (def- dec32-tail ((sb !strbuf) (lut i32-vec) (acc i64) (nb i64)) -> !strbuf
     (let ((_g (i32-vec-ref lut 8544)))
-      (if (fx<= nb 0)
-        sb
+      (if (fx< nb 5)
+        (if (fx<= nb 0) sb
+          (let ((mask (fx- (fxshl 1 nb) 1)))
+            (if (fx= (fxand (fxshr acc (fx- 60 nb)) mask) mask) sb (strbuf-new 0))))
         (let* ((e1 (i32-vec-ref lut (fxand (fxshr acc 47) 8191)))
                (l2 (fxand e1 15)))
           (if (and (fx>= e1 0) (fx<= l2 nb))
