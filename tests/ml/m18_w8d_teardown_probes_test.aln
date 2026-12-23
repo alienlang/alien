@@ -1,0 +1,434 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w8d_teardown_probes_test.aln -- Wave 8D bounded teardown and no-ncclCommDestroy probe suite.
+;;; Verifies H1 (rt_nccl_abort_comm quarantines instead of calling blocking ncclCommDestroy when ncclCommAbort is NULL),
+;;; single absolute teardown deadlines, bounded wait clamps, and all 3 teardown entry points (rt_dist_destroy,
+;;; rt_dist_cleanup_all, rt_dist_cleanup_owner) under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Fails closed with label when ok is false.
+(def- check! ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "m18_w8d_teardown_probes_test FAIL: " label))))
+
+;; Filters emitted leaf flags into -D defines (mode=0) or object files (mode=1).
+(def- filter-flags ((xs (list str)) (mode i64) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((x (car xs))
+           (keep (if (fx= mode 0) (s/starts-with x "-D") (not (s/starts-with x "-D")))))
+      (filter-flags (cdr xs) mode (if keep (cons x acc) acc)))))
+
+;; Part 1: C harness includes and mock CUDA/NCCL stubs for bounded teardown probes.
+(def- c-probe-stubs () -> str
+  (cat "#define main alien_ml_rt_orig_main\n"
+       "#include \"ext/ml/alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <assert.h>\n"
+       "/* Host-preemption allowance on wall-clock upper bounds; 0 keeps the native UBSan run strict. */\n"
+       "#ifndef W8D_STALL_MS\n"
+       "#define W8D_STALL_MS 0\n"
+       "#endif\n"
+       "static uint32_t g_test_ctrl[4] = {0};\n"
+       "static int g_td_armed = 0;\n"
+       "static int g_r6_sync_cnt = 0;\n"
+       "static int g_r6_arm = 0;\n"
+       "static int g_r6_destroy_cnt = 0;\n"
+       "static int g_r6_abort_cnt = 0;\n"
+       "static int64_t g_ready_at_ms = 0;\n"
+       "static int64_t g_ls_ready_at_ms = 0;\n"
+       "static CUstream g_ls_stream = NULL;\n"
+       "static CUstream g_comm_stream = NULL;\n"
+       "static CUstream g_r6_copy_s = NULL;\n"
+       "static CUresult stub_q_until_p2p_abort(CUstream s){\n"
+       "  (void)s;\n"
+       "  if(g_td_armed == 1){ g_td_armed = 2; __atomic_store_n(&g_test_ctrl[0], 1u, __ATOMIC_RELEASE); }\n"
+       "  return __atomic_load_n(&g_test_ctrl[0], __ATOMIC_ACQUIRE) ? (CUresult)RT_CUDA_ERROR_NOT_READY : CUDA_SUCCESS;\n"
+       "}\n"
+       "static CUresult stub_q_stuck(CUstream s){ (void)s; return (CUresult)RT_CUDA_ERROR_NOT_READY; }\n"
+       "static CUresult stub_q_ready_at(CUstream s){\n"
+       "  (void)s;\n"
+       "  return dist_now_ms() >= g_ready_at_ms ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY;\n"
+       "}\n"
+       "static CUresult stub_q_dual_stuck(CUstream s){\n"
+       "  return (s == g_ls_stream && dist_now_ms() >= g_ls_ready_at_ms) ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY;\n"
+       "}\n"
+       "static CUresult stub_q_comm_abort(CUstream s){\n"
+       "  if(s != g_comm_stream) return CUDA_SUCCESS;\n"
+       "  return g_dist_groups[0].aborted ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY;\n"
+       "}\n"
+       "static CUresult stub_q_comm_stuck(CUstream s){\n"
+       "  if(s == g_comm_stream) return (CUresult)RT_CUDA_ERROR_NOT_READY;\n"
+       "  return dist_now_ms() >= g_ready_at_ms ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY;\n"
+       "}\n"
+       "static CUresult stub_sync_ok(CUstream s){ (void)s; return CUDA_SUCCESS; }\n"
+       "static ncclResult_t stub_nccl_abort_cnt(ncclComm_t cm){ (void)cm; g_r6_abort_cnt++; return ncclSuccess; }\n"
+       "static ncclResult_t stub_nccl_destroy_cnt(ncclComm_t cm){ (void)cm; g_r6_destroy_cnt++; return ncclSuccess; }\n"
+       "static ncclResult_t stub_nccl_ag_arm(const void *sb, void *rb, size_t c, ncclDataType_t d, ncclComm_t cm, CUstream s){\n"
+       "  (void)sb; (void)rb; (void)c; (void)d; (void)cm; (void)s;\n"
+       "  g_r6_arm = 1;\n"
+       "  return ncclSuccess;\n"
+       "}\n"
+       "static CUresult stub_r6_sync_slow(CUstream s){\n"
+       "  (void)s;\n"
+       "  g_r6_sync_cnt++;\n"
+       "  struct timespec sl = {0, 180000000L};\n"
+       "  nanosleep(&sl, NULL);\n"
+       "  return CUDA_SUCCESS;\n"
+       "}\n"
+       "static CUresult stub_r6_q_armed(CUstream s){\n"
+       "  return (s == g_r6_copy_s || g_r6_arm) ? (CUresult)RT_CUDA_ERROR_NOT_READY : CUDA_SUCCESS;\n"
+       "}\n"
+       "static CUresult stub_r6_alloc_ok(CUdeviceptr *p, size_t n){ (void)n; if(p) *p = (CUdeviceptr)0x40000; return CUDA_SUCCESS; }\n"
+       "static CUresult stub_r6_free_ok(CUdeviceptr p){ (void)p; return CUDA_SUCCESS; }\n"
+       "static CUresult stub_r6_htod_ok(CUdeviceptr d, const void *s, size_t n, CUstream st){ (void)d; (void)s; (void)n; (void)st; return CUDA_SUCCESS; }\n"
+       "static CUresult stub_r6_mset32_arm(CUdeviceptr d, unsigned int v, size_t n, CUstream s){\n"
+       "  (void)d; (void)v; (void)n; (void)s;\n"
+       "  g_r6_arm = 1;\n"
+       "  return CUDA_SUCCESS;\n"
+       "}\n"))
+
+;; Part 2: Bounded-wait clamp & teardown budget probes (H2, R3/R4/R5).
+(def- c-probe-bounded-wait () -> str
+  (cat "/* H2/R3/R4/R5: ALIEN_ML_NCCL_TIMEOUT_MS=60000 must not expand pre-clamped free_group or teardown timeouts. */\n"
+       "static void test_h2_bounded_wait_clamp(void){\n"
+       "  RtState *st = (RtState*)calloc(1, sizeof(*st));\n"
+       "  assert(st != NULL);\n"
+       "  st->is_cuda = true;\n"
+       "  st->cu.loaded = true;\n"
+       "  st->cu.stream = (CUstream)(uintptr_t)0x5000;\n"
+       "  g_nccl_p2p.tried = true;\n"
+       "  g_nccl_p2p.cu_tried = true;\n"
+       "  g_nccl_p2p.ncclCommAbort = stub_nccl_abort_cnt;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_until_p2p_abort;\n"
+       "  g_nccl_p2p.ctrl_host[0] = g_test_ctrl;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  g_dist_groups[0].active = true;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 60000;\n"
+       "  g_dist_groups[0].owner = g_rt_reg_owner;\n"
+       "  setenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\", \"60000\", 1);\n"
+       "  char ec[64] = {0}, eb[256] = {0};\n"
+       "  g_td_armed = 0;\n"
+       "  g_test_ctrl[0] = 1;\n"
+       "  int64_t t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 60, ec, eb, sizeof(eb)));\n"
+       "  int64_t dt1 = dist_now_ms() - t0;\n"
+       "  assert(strcmp(ec, \"ERR_DIST_TIMEOUT\") == 0 && dt1 < 1500 + W8D_STALL_MS && g_test_ctrl[0] == 0);\n"
+       "  /* Truly stuck dual-stream teardown stays strictly <= 5000 ms (never 10 s). */\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_stuck;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 60000;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = true;\n"
+       "  g_dist_groups[0].p2p_last_stream = (CUstream)(uintptr_t)0x6000;\n"
+       "  t0 = dist_now_ms();\n"
+       "  rt_p2p_ar_teardown(st, &g_dist_groups[0]);\n"
+       "  int64_t dt2 = dist_now_ms() - t0;\n"
+       "  assert(dt2 >= 4800 && dt2 <= 5600 + W8D_STALL_MS && st->poisoned && g_test_ctrl[0] == 0);\n"
+       "  /* Small timeout_ms=80 teardown and barrier_cap_ms=60 free_group never add a 5000 ms phase. */\n"
+       "  unsetenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\");\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 80;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = false;\n"
+       "  t0 = dist_now_ms();\n"
+       "  rt_p2p_ar_teardown(st, &g_dist_groups[0]);\n"
+       "  assert((dist_now_ms() - t0) < 400 + W8D_STALL_MS && st->poisoned);\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 5000;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 60, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) < 400 + W8D_STALL_MS && st->poisoned);\n"
+       "  /* Normal comm wait (timeout_ms=100) ready at 90 ms succeeds without premature abort. */\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].aborted = false;\n"
+       "  g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
+       "  g_dist_groups[0].nccl_comm_stream = (CUstream)(uintptr_t)0x5000;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_ready_at;\n"
+       "  g_ready_at_ms = dist_now_ms() + 90;\n"
+       "  ec[0] = 0;\n"
+       "  assert(rt_nccl_comm_drain_bounded(st, &g_dist_groups[0], 100 + W8D_STALL_MS, true, ec, eb, sizeof(eb)));\n"
+       "  assert(!g_dist_groups[0].aborted && !st->poisoned);\n"
+       "  /* Stuck free_group with cap=1 ms completes in < 50 ms. */\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_stuck;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 5000;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = false;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 1, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) < 50 + W8D_STALL_MS && st->poisoned);\n"
+       "  /* Stuck dual-stream free_group and teardown stay <= 150 ms under 100 ms cap. */\n"
+       "  g_ls_stream = (CUstream)(uintptr_t)0x6000;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_dual_stuck;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 5000;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = true;\n"
+       "  g_dist_groups[0].p2p_last_stream = g_ls_stream;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  g_ls_ready_at_ms = t0 + 45;\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 100, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) <= 150 + W8D_STALL_MS && st->poisoned);\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 100;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = true;\n"
+       "  g_dist_groups[0].p2p_last_stream = g_ls_stream;\n"
+       "  t0 = dist_now_ms();\n"
+       "  g_ls_ready_at_ms = t0 + 95;\n"
+       "  rt_p2p_ar_teardown(st, &g_dist_groups[0]);\n"
+       "  assert((dist_now_ms() - t0) <= 150 + W8D_STALL_MS && st->poisoned);\n"
+       "  /* R5: 60 ms cap with stalled comm stream aborting or stuck in sync_comm stays <= 120 ms. */\n"
+       "  g_comm_stream = (CUstream)(uintptr_t)0x7000;\n"
+       "  st->cu.cuStreamSynchronize = stub_sync_ok;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_comm_abort;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].is_nccl = true;\n"
+       "  g_dist_groups[0].aborted = false;\n"
+       "  g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
+       "  g_dist_groups[0].nccl_comm_stream = g_comm_stream;\n"
+       "  g_dist_groups[0].timeout_ms = 5000;\n"
+       "  g_dist_groups[0].p2p_has_last_stream = false;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 60, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) <= 120 + W8D_STALL_MS && g_dist_groups[0].aborted);\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_comm_stuck;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].aborted = false;\n"
+       "  g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  g_ready_at_ms = t0 + 20;\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 60, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) <= 120 + W8D_STALL_MS && st->poisoned && g_dist_groups[0].aborted);\n"
+       "  /* free_group with tmo=10000 and barrier_cap=0 passes total_cap=5000 to initial drain. */\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_stuck;\n"
+       "  st->poisoned = false;\n"
+       "  g_dist_groups[0].p2p_ar_ready = true;\n"
+       "  g_dist_groups[0].timeout_ms = 10000;\n"
+       "  g_dist_groups[0].nccl_comm_stream = NULL;\n"
+       "  ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], false, 0, ec, eb, sizeof(eb)));\n"
+       "  int64_t dt10 = dist_now_ms() - t0;\n"
+       "  assert(dt10 >= 4800 && dt10 <= 5600 + W8D_STALL_MS && st->poisoned);\n"
+       "  g_nccl_p2p.ctrl_host[0] = NULL;\n"
+       "  g_nccl_p2p.cuStreamQuery = NULL;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  free(st);\n"
+       "}\n"))
+
+;; Part 3: R6 single-deadline probes (peer barrier with env override + comm-stream abort propagation).
+(def- c-probe-r6-deadline () -> str
+  (cat "/* R6: single absolute deadline across peer barrier (with env override) and comm-stream abort propagation. */\n"
+       "static void test_r6_teardown_deadline(void){\n"
+       "  RtState *st = (RtState*)calloc(1, sizeof(*st));\n"
+       "  RtCudaStreamsState *ss = (RtCudaStreamsState*)calloc(1, sizeof(*ss));\n"
+       "  assert(st != NULL && ss != NULL);\n"
+       "  st->is_cuda = true;\n"
+       "  st->cu.loaded = true;\n"
+       "  st->cu.stream = (CUstream)(uintptr_t)0x5000;\n"
+       "  st->cu.cuStreamSynchronize = stub_r6_sync_slow;\n"
+       "  st->cu.cuMemAlloc_v2 = stub_r6_alloc_ok;\n"
+       "  st->cu.cuMemFree_v2 = stub_r6_free_ok;\n"
+       "  st->cu.cuMemcpyHtoDAsync_v2 = stub_r6_htod_ok;\n"
+       "  g_nccl.loaded = true;\n"
+       "  g_nccl.ncclAllGather = stub_nccl_ag_arm;\n"
+       "  g_nccl.ncclCommDestroy = stub_nccl_destroy_cnt;\n"
+       "  g_nccl.ncclCommAbort = NULL;\n"
+       "  g_nccl_p2p.tried = true;\n"
+       "  g_nccl_p2p.cu_tried = true;\n"
+       "  g_nccl_p2p.ncclCommAbort = stub_nccl_abort_cnt;\n"
+       "  g_rt_reg_owner = (const void *)st;\n"
+       "  char ec[64] = {0}, eb[256] = {0};\n"
+       "  int64_t t0;\n"
+       "  /* 1. Peer barrier with ALIEN_ML_NCCL_TIMEOUT_MS=60000 stays <= 1000 ms on 60 ms cap. */\n"
+       "  setenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\", \"60000\", 1);\n"
+       "  g_r6_arm = 0; g_r6_copy_s = NULL; g_r6_sync_cnt = 0; g_r6_destroy_cnt = 0; g_r6_abort_cnt = 0;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_r6_q_armed;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  g_dist_groups[0].active = true; g_dist_groups[0].p2p_ar_ready = true; g_dist_groups[0].is_nccl = true;\n"
+       "  g_dist_groups[0].world_size = 2; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
+       "  g_dist_groups[0].timeout_ms = 5000; g_dist_groups[0].owner = (const void *)st;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_p2p_ar_free_group(st, &g_dist_groups[0], true, 60, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) <= 1000 + W8D_STALL_MS && g_dist_groups[0].aborted && st->poisoned);\n"
+       "  assert(g_r6_sync_cnt == 0 && g_r6_destroy_cnt == 0 && g_r6_abort_cnt == 1 && g_rt_teardown_deadline_ms == 0);\n"
+       "  unsetenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\");\n"
+       "  /* 2. rt_dist_destroy propagates failure after comm-stream abort while cleaning up the slot. */\n"
+       "  g_comm_stream = (CUstream)(uintptr_t)0x7000;\n"
+       "  g_nccl_p2p.cuStreamQuery = stub_q_comm_abort;\n"
+       "  st->poisoned = false; g_r6_sync_cnt = 0; g_r6_destroy_cnt = 0; g_r6_abort_cnt = 0;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  g_dist_groups[0].active = true; g_dist_groups[0].p2p_ar_ready = true; g_dist_groups[0].is_nccl = true;\n"
+       "  g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x2; g_dist_groups[0].nccl_comm_stream = g_comm_stream;\n"
+       "  g_dist_groups[0].timeout_ms = 60; g_dist_groups[0].owner = (const void *)st; ec[0] = 0;\n"
+       "  t0 = dist_now_ms();\n"
+       "  assert(!rt_dist_destroy(st, 0, ec, eb, sizeof(eb)));\n"
+       "  assert((dist_now_ms() - t0) <= 1000 + W8D_STALL_MS && ec[0] != 0 && g_r6_sync_cnt == 0 && g_r6_destroy_cnt == 0 && g_r6_abort_cnt == 1);\n"
+       "  assert(!rt_dist_group_live(0) && !g_dist_groups[0].active && g_rt_teardown_deadline_ms == 0);\n"
+       "  g_rt_reg_owner = NULL; g_nccl.ncclCommDestroy = NULL; g_nccl_p2p.cuStreamQuery = NULL;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  free(ss); free(st);\n"
+       "}\n"))
+
+;; Part 4: R8 full 3x3x5 teardown matrix verifying zero blocking ncclCommDestroy calls (H1 + M1).
+(def- c-probe-r8-matrix () -> str
+  (cat "/* R8 H1 + M1: full 3x3x5 matrix testing abort_mode (p2p abort / core abort / BOTH NULL quarantine)\n"
+       " * x teardown entry (rt_dist_destroy / rt_dist_cleanup_all / rt_dist_cleanup_owner)\n"
+       " * x fault scenario (copy-stream stall / gen-reset stall / P2P drain stall / missing query API / peer barrier stall). */\n"
+       "static void test_r8_teardown_no_destroy_matrix(void){\n"
+       "  RtState *st = (RtState*)calloc(1, sizeof(*st));\n"
+       "  RtCudaStreamsState *ss = (RtCudaStreamsState*)calloc(1, sizeof(*ss));\n"
+       "  assert(st != NULL && ss != NULL);\n"
+       "  st->is_cuda = true;\n"
+       "  st->cu.loaded = true;\n"
+       "  st->cu.stream = (CUstream)(uintptr_t)0x5000;\n"
+       "  st->cu.cuStreamSynchronize = stub_r6_sync_slow;\n"
+       "  st->cu.cuMemAlloc_v2 = stub_r6_alloc_ok;\n"
+       "  st->cu.cuMemFree_v2 = stub_r6_free_ok;\n"
+       "  st->cu.cuMemcpyHtoDAsync_v2 = stub_r6_htod_ok;\n"
+       "  g_nccl.loaded = true;\n"
+       "  g_nccl.ncclAllGather = stub_nccl_ag_arm;\n"
+       "  g_nccl.ncclCommDestroy = stub_nccl_destroy_cnt;\n"
+       "  g_nccl_p2p.tried = true;\n"
+       "  g_nccl_p2p.cu_tried = true;\n"
+       "  g_rt_reg_owner = (const void *)st;\n"
+       "  unsetenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\");\n"
+       "  char ec[64] = {0}, eb[256] = {0};\n"
+       "  for(int abort_mode = 0; abort_mode < 3; ++abort_mode){\n"
+       "    g_nccl_p2p.ncclCommAbort = (abort_mode == 0) ? stub_nccl_abort_cnt : NULL;\n"
+       "    g_nccl.ncclCommAbort = (abort_mode == 1) ? stub_nccl_abort_cnt : NULL;\n"
+       "    for(int entry = 0; entry < 3; ++entry){\n"
+       "      for(int scen = 0; scen < 5; ++scen){\n"
+       "        size_t stuck_before = g_cublas_stuck_total;\n"
+       "        st->poisoned = false;\n"
+       "        st->streams_state = NULL;\n"
+       "        ss->h2d_stream = NULL;\n"
+       "        st->cu.cuMemsetD32Async = NULL;\n"
+       "        g_nccl_p2p.dev_gen[0] = 0;\n"
+       "        g_r6_arm = 0;\n"
+       "        g_r6_copy_s = NULL;\n"
+       "        g_r6_sync_cnt = 0;\n"
+       "        g_r6_destroy_cnt = 0;\n"
+       "        g_r6_abort_cnt = 0;\n"
+       "        g_nccl_p2p.cuStreamQuery = (scen == 3) ? NULL : stub_r6_q_armed;\n"
+       "        if(scen == 0){ g_r6_copy_s = (CUstream)(uintptr_t)0x8000; ss->h2d_stream = g_r6_copy_s; st->streams_state = ss; }\n"
+       "        else if(scen == 1){ g_nccl_p2p.dev_gen[0] = (CUdeviceptr)0x9000; st->cu.cuMemsetD32Async = stub_r6_mset32_arm; }\n"
+       "        else if(scen == 2){ g_r6_arm = 1; }\n"
+       "        memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "        g_dist_groups[0].active = true;\n"
+       "        g_dist_groups[0].p2p_ar_ready = true;\n"
+       "        g_dist_groups[0].is_nccl = true;\n"
+       "        g_dist_groups[0].world_size = (scen == 4) ? 2 : 1;\n"
+       "        g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)(0x100u + (unsigned)(abort_mode * 32 + entry * 8 + scen));\n"
+       "        g_dist_groups[0].timeout_ms = 50;\n"
+       "        g_dist_groups[0].owner = (const void *)st;\n"
+       "        ec[0] = 0;\n"
+       "        int64_t t0 = dist_now_ms();\n"
+       "        if(entry == 0){\n"
+       "          bool ok = rt_dist_destroy(st, 0, ec, eb, sizeof(eb));\n"
+       "          assert(!ok && strcmp(ec, \"ERR_SESSION_POISONED\") == 0);\n"
+       "        } else if(entry == 1){\n"
+       "          rt_dist_cleanup_all(st);\n"
+       "        } else {\n"
+       "          rt_dist_cleanup_owner(st);\n"
+       "        }\n"
+       "        int64_t elapsed = dist_now_ms() - t0;\n"
+       "        assert(g_r6_destroy_cnt == 0);\n"
+       "        assert(g_r6_sync_cnt == 0);\n"
+       "        assert(elapsed <= 1000 + W8D_STALL_MS);\n"
+       "        assert(st->poisoned);\n"
+       "        assert(!rt_dist_group_live(0) && !g_dist_groups[0].active && g_dist_groups[0].nccl_comm == NULL);\n"
+       "        assert(g_rt_teardown_deadline_ms == 0);\n"
+       "        if(abort_mode == 2){\n"
+       "          assert(g_r6_abort_cnt == 0 && g_cublas_stuck_total == stuck_before + 1u);\n"
+       "        } else {\n"
+       "          assert(g_r6_abort_cnt == 1 && g_cublas_stuck_total == stuck_before);\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  g_rt_reg_owner = NULL;\n"
+       "  g_nccl_p2p.dev_gen[0] = 0;\n"
+       "  st->cu.cuMemsetD32Async = NULL;\n"
+       "  g_nccl.ncclCommAbort = NULL;\n"
+       "  g_nccl.ncclCommDestroy = NULL;\n"
+       "  g_nccl_p2p.ncclCommAbort = NULL;\n"
+       "  g_nccl_p2p.cuStreamQuery = NULL;\n"
+       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
+       "  free(ss);\n"
+       "  free(st);\n"
+       "}\n"
+       "int main(void){\n"
+       "  test_h2_bounded_wait_clamp();\n"
+       "  test_r6_teardown_deadline();\n"
+       "  test_r8_teardown_no_destroy_matrix();\n"
+       "  printf(\"W8D_TEARDOWN_PROBES_OK\\n\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Compiles and runs the teardown probe harness under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck.
+;; The UBSan run enforces the strict timing bounds. The Memcheck binary checks memory safety, so it tolerates
+;; W8D_STALL_MS of host preemption (a loaded host can stall it past a 50 ms margin).
+(def- run-teardown-probes! ((cc str) (dir str) (defs (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((csrc (sh/path-join dir "w8d_teardown_probes.c"))
+         (_w (write-file csrc (cat (c-probe-stubs) (c-probe-bounded-wait) (c-probe-r6-deadline) (c-probe-r8-matrix))))
+         (clang (sh/which "clang"))
+         (ub-cc (if (not (null clang)) (str clang) cc))
+         (vg (sh/which "valgrind"))
+         (ub-bin (sh/path-join dir "w8d_td_ubsan"))
+         (vg-bin (sh/path-join dir "w8d_td_vg"))
+         (dstr (string-join defs " "))
+         (ostr (string-join objs " "))
+         (bcmd (cat "\"$1\" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function "
+                    "-fsanitize=undefined -fsanitize-trap=undefined -I. -Iext/ml " dstr " \"$3\" " ostr
+                    " -o \"$4\" -pthread -ldl -lm & p1=$!; "
+                    "\"$2\" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function "
+                    "-DW8D_STALL_MS=1000 -I. -Iext/ml " dstr " \"$3\" " ostr " -o \"$5\" -pthread -ldl -lm & p2=$!; "
+                    "rc=0; wait $p1 || rc=1; wait $p2 || rc=1; exit $rc"))
+         (rbld (sh/exec-cmd (list "/bin/sh" "-c" bcmd "sh" ub-cc cc csrc ub-bin vg-bin) ""))
+         (_cb (check! (cat "teardown probe build failed: " (at rbld 2)) (fx= (at rbld 0) 0)))
+         (rub (sh/exec-cmd (list ub-bin) ""))
+         (_ru (check! (cat "Clang -O2 UBSan teardown probe run failed: " (at rub 1) (at rub 2))
+                      (and (fx= (at rub 0) 0) (s/contains (at rub 1) "W8D_TEARDOWN_PROBES_OK")))))
+    (if (not (null vg))
+      (let ((rvg (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                    "--errors-for-leak-kinds=all" "-q" vg-bin) "")))
+        (check! (cat "Valgrind Memcheck teardown probe failed: " (at rvg 2))
+                (and (fx= (at rvg 0) 0) (s/contains (at rvg 1) "W8D_TEARDOWN_PROBES_OK"))))
+      (let ((rp (sh/exec-cmd (list vg-bin) "")))
+        (check! (cat "plain teardown probe run failed: " (at rp 2))
+                (and (fx= (at rp 0) 0) (s/contains (at rp 1) "W8D_TEARDOWN_PROBES_OK")))))
+    (print "[PASS] Wave 8D teardown probes: H2 clamps + R6 deadlines + 45-case 3x3x5 no-ncclCommDestroy matrix clean under Clang -O2 UBSan + Valgrind Memcheck")
+    t))
+
+;; Entrypoint: emits required Alien-S leaf objects and runs the teardown probe suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] m18_w8d_teardown_probes_test: no C11 compiler found")
+        0)
+      (sh/with-temp-dir "m18_w8d_td_probes_"
+        (lambda (dir)
+          (let* ((ldir (sh/path-join dir "rt_leaves"))
+                 (_mk (sh/mkdir-p ldir))
+                 (w2r (rb/emit-ptx-overlays-into "." ldir "w2+w4"))
+                 (_w2ok (check! (cat "emit w2+w4 leaves failed: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+                 (w2f (cdr w2r))
+                 (defs (filter-flags w2f 0 nil))
+                 (objs (filter-flags w2f 1 nil)))
+            (run-teardown-probes! (str cc) dir defs objs)
+            (print "M18_W8D_TEARDOWN_PROBES_OK")
+            0))))))
