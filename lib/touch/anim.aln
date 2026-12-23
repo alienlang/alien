@@ -115,20 +115,6 @@
       ((f64> x hi) hi)
       (t x)))
 
-  ;; Validate that spring parameters are finite and physically well-posed. gamma = c/(2m) is computed as
-  ;; (0.5c)/m, which overflows only when gamma does (c/m alone overflows up to a factor of 2 earlier).
-  (def- spring-cfg-valid? ((cfg SpringConfig)) -> bool
-    (let* ((k (springconfig-stiffness cfg))
-           (c (springconfig-damping cfg))
-           (m (springconfig-mass cfg))
-           (pe (springconfig-pos-eps cfg))
-           (ve (springconfig-vel-eps cfg))
-           (km (if (f64> m 0.0) (f64/ k m) 0.0))
-           (gm (if (f64> m 0.0) (f64/ (f64* 0.5 c) m) 0.0)))
-      (and (f-finite? k) (f-finite? c) (f-finite? m) (f-finite? pe) (f-finite? ve)
-           (f64> k 0.0) (f>= c 0.0) (f64> m 0.0) (f>= pe 0.0) (f>= ve 0.0)
-           (f-finite? km) (f64> km 0.0) (f-finite? gm))))
-
   ;; Snappy spring preset (zeta ~= 0.90) for crisp interactive UI transitions.
   (def spring-snappy () -> SpringConfig
     (make-springconfig 400.0 36.0 1.0 (DEFAULT-POS-EPS) (DEFAULT-VEL-EPS)))
@@ -148,9 +134,9 @@
   ;; Look up a spring preset by symbol ('snappy, 'bouncy, 'gentle, or 'stiff).
   (def spring-preset ((name sym)) -> SpringConfig
     (cond
-      ((equal name 'bouncy) (spring-bouncy))
-      ((equal name 'gentle) (spring-gentle))
-      ((equal name 'stiff) (spring-stiff))
+      ((eq name 'bouncy) (spring-bouncy))
+      ((eq name 'gentle) (spring-gentle))
+      ((eq name 'stiff) (spring-stiff))
       (t (spring-snappy))))
 
   ;; Construct an active spring state from sanitized finite initial conditions.
@@ -178,13 +164,14 @@
                           (pos-eps f64) (vel-eps f64) (dt-s f64)) -> SpringState
     (let* ((wd (f64* w0 (f64sqrt (f64- 1.0 (f64* zeta zeta)))))
            (decay (m/exp (f64- 0.0 (f64* gamma dt-s))))
-           (b (f64/ (f64+ v0 (f64* gamma x0)) wd))
+           (gx0 (f64* gamma x0))
+           (b (f64/ (f64+ v0 gx0) wd))
            (ang (f64* wd dt-s))
            (s (m/sin ang))
            (co (m/cos ang))
            (x-new (f64* decay (f64+ (f64* x0 co) (f64* b s))))
            (v-new (f64* decay
-                        (f64- (f64* (f64- (f64* b wd) (f64* gamma x0)) co)
+                        (f64- (f64* (f64- (f64* b wd) gx0) co)
                               (f64* (f64+ (f64* x0 wd) (f64* gamma b)) s)))))
       (finish-spring x-new v-new target pos-eps vel-eps)))
 
@@ -220,36 +207,39 @@
                (v-new (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2))))
           (finish-spring x-new v-new target pos-eps vel-eps)))))
 
-  ;; Advance an analytical damped harmonic oscillator by dt-us microseconds.
+  ;; Advance an analytical damped harmonic oscillator by dt-us microseconds (single k/m and (0.5c)/m computation).
   (def spring-step ((st SpringState) (cfg SpringConfig) (dt-us i64)) -> SpringState
-    (let ((target (springstate-target st))
-          (pos (springstate-pos st))
-          (vel (springstate-vel st)))
+    (let* ((target (springstate-target st))
+           (pos (springstate-pos st))
+           (vel (springstate-vel st))
+           (k (springconfig-stiffness cfg))
+           (c (springconfig-damping cfg))
+           (m (springconfig-mass cfg))
+           (pe (springconfig-pos-eps cfg))
+           (ve (springconfig-vel-eps cfg))
+           (m-ok (and (f-finite? m) (f64> m 0.0)))
+           (km (if m-ok (f64/ k m) 0.0))
+           (gamma (if m-ok (f64/ (f64* 0.5 c) m) 0.0))
+           (cfg-ok (and m-ok (f-finite? k) (f-finite? c) (f-finite? pe) (f-finite? ve)
+                        (f64> k 0.0) (f>= c 0.0) (f>= pe 0.0) (f>= ve 0.0)
+                        (f-finite? km) (f64> km 0.0) (f-finite? gamma))))
       (cond
-        ((or (not (spring-cfg-valid? cfg))
-             (not (f-finite? pos)) (not (f-finite? vel)) (not (f-finite? target)))
+        ((or (not cfg-ok) (not (f-finite? pos)) (not (f-finite? vel)) (not (f-finite? target)))
          (make-springstate (if (f-finite? target) target 0.0) 0.0
                            (if (f-finite? target) target 0.0) t))
         ((springstate-settled st) st)
         ((<= dt-us 0)
-         (finish-spring (f64- pos target) vel target
-                        (springconfig-pos-eps cfg) (springconfig-vel-eps cfg)))
+         (finish-spring (f64- pos target) vel target pe ve))
         (t
          (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6))
                 (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
-                (k (springconfig-stiffness cfg))
-                (c (springconfig-damping cfg))
-                (m (springconfig-mass cfg))
-                (w0 (f64sqrt (f64/ k m)))
-                (gamma (f64/ (f64* 0.5 c) m))
+                (w0 (f64sqrt km))
                 (zeta (if (f64> w0 0.0) (f64/ gamma w0) 1.0))
-                (x0 (f64- pos target))
-                (pe (springconfig-pos-eps cfg))
-                (ve (springconfig-vel-eps cfg)))
+                (x0 (f64- pos target)))
            (cond
              ((or (not (f-finite? w0)) (f<= w0 0.0))
               (make-springstate target 0.0 target t))
-             ((or (not (f-finite? gamma)) (not (f-finite? zeta)))
+             ((not (f-finite? zeta))
               (let* ((r1 (if (f64> c 0.0) (f64/ (f64- 0.0 k) c) 0.0))
                      (e1 (m/exp (f64* r1 dt-s)))
                      (x-new (f64* x0 e1))
@@ -449,30 +439,30 @@
                        (if (f64< rr 0.0) 0.0 rr)
                        (f-clamp ro 0.0 1.0)))))
 
-  ;; Shape normalized segment parameter t in [0, 1] with the selected easing curve.
+  ;; Shape normalized segment parameter t in [0, 1] with the selected easing curve (O(1) symbol eq dispatch).
   (def- apply-ease ((t f64) (ease sym)) -> f64
     (let ((c (f-clamp t 0.0 1.0)))
       (cond
-        ((equal ease 'ease-in-out-quad)
+        ((eq ease 'ease-in-out-quad)
          (if (f64< c 0.5)
            (f64* 2.0 (f64* c c))
            (let ((u (f64- 1.0 c)))
              (f64- 1.0 (f64* 2.0 (f64* u u))))))
-        ((equal ease 'ease-in-out-cubic)
+        ((eq ease 'ease-in-out-cubic)
          (if (f64< c 0.5)
            (f64* 4.0 (f64* c (f64* c c)))
            (let ((u (f64- 1.0 c)))
              (f64- 1.0 (f64* 4.0 (f64* u (f64* u u)))))))
-        ((equal ease 'ease-out-cubic)
+        ((eq ease 'ease-out-cubic)
          (let ((u (f64- 1.0 c)))
            (f64- 1.0 (f64* u (f64* u u)))))
         (t c))))
 
-  ;; Pre-validated monotonic piecewise keyframe table enabling O(log N) per-frame evaluation.
+  ;; Pre-validated monotonic piecewise keyframe table storing packed unboxed f64-vec for O(log N) zero-unbox evaluation.
   ;; Raw constructor make-keyframetable is intentionally unexported so validity is enforced at creation.
   (struct KeyframeTable
-    (inputs (vec f64))
-    (outputs (vec f64))
+    (inputs f64-vec)
+    (outputs f64-vec)
     (n i64)
     (valid bool))
 
@@ -487,11 +477,18 @@
           nil
           (keyframes-valid? inputs outputs (fx+ i 1) n)))))
 
-  ;; Construct a pre-validated KeyframeTable once in O(N) so per-frame interpolation runs in O(log N).
+  ;; Copy boxed (vec f64) into packed f64-vec once during table creation.
+  (def- copy-vec-to-f64v ((src (vec f64)) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (copy-vec-to-f64v src (fx+ i 1) n (f64-vec-set dst i (at src i)))))
+
+  ;; Construct a pre-validated KeyframeTable once in O(N) so per-frame interpolation runs in O(log N) unboxed.
   (def keyframe-table-new ((inputs (vec f64)) (outputs (vec f64))) -> KeyframeTable
     (let* ((n (len inputs))
            (ok (and (= n (len outputs)) (> n 0) (keyframes-valid? inputs outputs 0 n))))
-      (make-keyframetable inputs outputs n ok)))
+      (if ok
+        (make-keyframetable (copy-vec-to-f64v inputs 0 n (f64-vec-make n 0.0))
+                            (copy-vec-to-f64v outputs 0 n (f64-vec-make n 0.0)) n t)
+        (make-keyframetable (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) n nil))))
 
   ;; True iff kt holds a non-empty, finite, monotonically non-decreasing keyframe table.
   (def keyframe-table-valid? ((kt KeyframeTable)) -> bool
@@ -501,7 +498,7 @@
   (def keyframe-table-len ((kt KeyframeTable)) -> i64
     (if (keyframetable-valid kt) (keyframetable-n kt) 0))
 
-  ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1].
+  ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1] (boxed vec).
   (def- find-segment ((x f64) (inputs (vec f64)) (lo i64) (hi i64)) -> i64
     (if (<= (fx- hi lo) 1)
       lo
@@ -509,6 +506,15 @@
         (if (f<= (at inputs mid) x)
           (find-segment x inputs mid hi)
           (find-segment x inputs lo mid)))))
+
+  ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1] (unboxed f64-vec).
+  (def- find-segment-f64v ((x f64) (inputs f64-vec) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1)
+      lo
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (f<= (f64-vec-ref inputs mid) x)
+          (find-segment-f64v x inputs mid hi)
+          (find-segment-f64v x inputs lo mid)))))
 
   ;; Overflow-safe linear extrapolation along segment (x0, y0) -> (x1, y1) anchored at (xa, ya).
   (def- extrap-edge ((x f64) (x0 f64) (x1 f64) (y0 f64) (y1 f64) (xa f64) (ya f64)) -> f64
@@ -526,42 +532,65 @@
                 (res (f64+ ya (f64* (f64- x xa) slope))))
            (if (f-finite? res) res ya))))))
 
-  ;; Evaluate piecewise interpolation in O(log N) over already-validated monotonic keyframe vectors.
+  ;; Interpolate segment (x0, y0) -> (x1, y1) at x with easing curve ease.
+  (def- interp-seg ((x f64) (x0 f64) (x1 f64) (y0 f64) (y1 f64) (ease sym)) -> f64
+    (let* ((span (f64- x1 x0))
+           (t-norm (cond
+                     ((not (f-finite? span))
+                      (let ((hspan (f64- (f64* x1 0.5) (f64* x0 0.5))))
+                        (if (f64> hspan 0.0) (f64/ (f64- (f64* x 0.5) (f64* x0 0.5)) hspan) 0.0)))
+                     ((f64> span 0.0) (f64/ (f64- x x0) span))
+                     (t 0.0))))
+      (safe-lerp y0 y1 (apply-ease t-norm ease))))
+
+  ;; Evaluate piecewise interpolation in O(log N) over packed f64-vec keyframe arrays.
+  (def- interp-piecewise-f64v ((x f64) (inputs f64-vec) (outputs f64-vec) (n i64)
+                               (mode sym) (ease sym)) -> f64
+    (cond
+      ((fx= n 1) (f64-vec-ref outputs 0))
+      ((f<= x (f64-vec-ref inputs 0))
+       (if (eq mode 'extend)
+         (extrap-edge x (f64-vec-ref inputs 0) (f64-vec-ref inputs 1)
+                      (f64-vec-ref outputs 0) (f64-vec-ref outputs 1)
+                      (f64-vec-ref inputs 0) (f64-vec-ref outputs 0))
+         (f64-vec-ref outputs 0)))
+      ((f>= x (f64-vec-ref inputs (fx- n 1)))
+       (let ((last (fx- n 1)))
+         (if (eq mode 'extend)
+           (extrap-edge x (f64-vec-ref inputs (fx- last 1)) (f64-vec-ref inputs last)
+                        (f64-vec-ref outputs (fx- last 1)) (f64-vec-ref outputs last)
+                        (f64-vec-ref inputs last) (f64-vec-ref outputs last))
+           (f64-vec-ref outputs last))))
+      (t
+       (let ((lo (find-segment-f64v x inputs 0 (fx- n 1))))
+         (interp-seg x (f64-vec-ref inputs lo) (f64-vec-ref inputs (fx+ lo 1))
+                     (f64-vec-ref outputs lo) (f64-vec-ref outputs (fx+ lo 1)) ease)))))
+
+  ;; Evaluate piecewise interpolation in O(log N) over already-validated monotonic boxed keyframe vectors.
   (def- interp-piecewise-core ((x f64) (inputs (vec f64)) (outputs (vec f64)) (n i64)
                                (mode sym) (ease sym)) -> f64
     (cond
       ((= n 1) (at outputs 0))
       ((f<= x (at inputs 0))
-       (if (equal mode 'extend)
+       (if (eq mode 'extend)
          (extrap-edge x (at inputs 0) (at inputs 1) (at outputs 0) (at outputs 1) (at inputs 0) (at outputs 0))
          (at outputs 0)))
       ((f>= x (at inputs (fx- n 1)))
        (let ((last (fx- n 1)))
-         (if (equal mode 'extend)
+         (if (eq mode 'extend)
            (extrap-edge x (at inputs (fx- last 1)) (at inputs last)
                         (at outputs (fx- last 1)) (at outputs last) (at inputs last) (at outputs last))
            (at outputs last))))
       (t
-       (let* ((lo (find-segment x inputs 0 (fx- n 1)))
-              (x0 (at inputs lo))
-              (x1 (at inputs (fx+ lo 1)))
-              (y0 (at outputs lo))
-              (y1 (at outputs (fx+ lo 1)))
-              (span (f64- x1 x0))
-              (t-norm (cond
-                        ((not (f-finite? span))
-                         (let ((hspan (f64- (f64* x1 0.5) (f64* x0 0.5))))
-                           (if (f64> hspan 0.0) (f64/ (f64- (f64* x 0.5) (f64* x0 0.5)) hspan) 0.0)))
-                        ((f64> span 0.0) (f64/ (f64- x x0) span))
-                        (t 0.0)))
-              (u (apply-ease t-norm ease)))
-         (safe-lerp y0 y1 u)))))
+       (let ((lo (find-segment x inputs 0 (fx- n 1))))
+         (interp-seg x (at inputs lo) (at inputs (fx+ lo 1))
+                     (at outputs lo) (at outputs (fx+ lo 1)) ease)))))
 
   ;; Scroll-linked piecewise interpolation in O(log N) over a pre-validated KeyframeTable.
   (def interp-piecewise-table ((x f64) (kt KeyframeTable) (mode sym) (ease sym)) -> f64
     (if (or (not (keyframetable-valid kt)) (not (f-finite? x)))
       0.0
-      (interp-piecewise-core x (keyframetable-inputs kt) (keyframetable-outputs kt)
+      (interp-piecewise-f64v x (keyframetable-inputs kt) (keyframetable-outputs kt)
                              (keyframetable-n kt) mode ease)))
 
   ;; Scroll-linked piecewise interpolation over raw monotonic keyframes with 'clamp/'extend and ease shaping.

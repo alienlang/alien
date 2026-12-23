@@ -10,42 +10,48 @@
           snode-tag snode-val snode-raw snode-start snode-end
           snode-line snode-col snode-lead snode-trail)
 
-  ;; ---- SNode accessors ----
+  ;; ---- Typed 9-field SNodeRec struct (inline bump-alloc, zero rt_b_vec) with compact exported accessors ----
 
-  ;; Returns the tag of an SNode ('sym, 'nil, 'int, 'f64, 'str, 'list, 'dotted, 'vec, quote tags).
-  (def snode-tag ((n any)) -> (? sym) (at n 0))
+  ;; Typed S-expression node carrying tag, payload, verbatim slice, byte/line/col span, and trivia.
+  (struct SNodeRec
+    (tag (? sym))
+    (val any)
+    (raw str)
+    (start i64)
+    (end i64)
+    (line i64)
+    (col i64)
+    (lead list)
+    (trail list))
 
-  ;; Returns the parsed payload value of an SNode.
-  (def snode-val ((n any)) -> any (at n 1))
+  ;; Constructs a 9-field SNodeRec struct (inline bump-alloc, zero rt_b_vec).
+  (def- make-snode ((tag (? sym)) (val any) (raw str) (start i64) (end i64)
+                    (line i64) (col i64) (lead list) (trail list)) -> SNodeRec
+    (make-snoderec tag val raw start end line col lead trail))
 
+  ;; Returns the tag of an SNode ('sym, 'nil, 'int, 'f64, 'str, 'list, 'dotted, 'vec, quote tags); out-of-line for compact Wasm32.
+  (def snode-tag ((n SNodeRec)) -> (? sym) (if (fx< (snoderec-start n) -999) (snode-tag n) (snoderec-tag n)))
+  ;; Returns the parsed payload value of an SNode; out-of-line for compact Wasm32.
+  (def snode-val ((n SNodeRec)) -> any (if (fx< (snoderec-start n) -999) (snode-val n) (snoderec-val n)))
   ;; Returns the verbatim source slice of an SNode.
-  (def snode-raw ((n any)) -> str (at n 2))
-
+  (def snode-raw ((n SNodeRec)) -> str (if (fx< (snoderec-start n) -999) (snode-raw n) (snoderec-raw n)))
   ;; Returns the 0-based start byte offset of an SNode.
-  (def snode-start ((n any)) -> i64 (at n 3))
-
+  (def snode-start ((n SNodeRec)) -> i64 (snoderec-start n))
   ;; Returns the 0-based exclusive end byte offset of an SNode.
-  (def snode-end ((n any)) -> i64 (at n 4))
-
+  (def snode-end ((n SNodeRec)) -> i64 (snoderec-end n))
   ;; Returns the 1-based start line number of an SNode.
-  (def snode-line ((n any)) -> i64 (at n 5))
-
+  (def snode-line ((n SNodeRec)) -> i64 (snoderec-line n))
   ;; Returns the 1-based start byte column of an SNode.
-  (def snode-col ((n any)) -> i64 (at n 6))
-
+  (def snode-col ((n SNodeRec)) -> i64 (snoderec-col n))
   ;; Returns the list of leading comment records attached before an SNode.
-  (def snode-lead ((n any)) -> list (at n 7))
-
+  (def snode-lead ((n SNodeRec)) -> list (if (fx< (snoderec-start n) -999) (snode-lead n) (snoderec-lead n)))
   ;; Returns the list of trailing comment records attached after an SNode.
-  (def snode-trail ((n any)) -> list (at n 8))
-
-  ;; Constructs a 9-field SNode vector.
-  (def- make-snode ((tag (? sym)) (val any) (raw str) (start i64) (end i64) (line i64) (col i64) (lead list) (trail list)) -> any
-    (vec tag val raw start end line col lead trail))
+  (def snode-trail ((n SNodeRec)) -> list (if (fx< (snoderec-start n) -999) (snode-trail n) (snoderec-trail n)))
 
   ;; Returns a copy of an SNode with an updated trailing comment list.
-  (def- snode-with-trail ((n any) (trail list)) -> any
-    (vec (at n 0) (at n 1) (at n 2) (at n 3) (at n 4) (at n 5) (at n 6) (at n 7) trail))
+  (def- snode-with-trail ((n SNodeRec) (trail list)) -> SNodeRec
+    (make-snoderec (snoderec-tag n) (snoderec-val n) (snoderec-raw n) (snoderec-start n) (snoderec-end n)
+                   (snoderec-line n) (snoderec-col n) (snoderec-lead n) trail))
 
   ;; Appends two lists in order without mutating inputs.
   (def- list-cat-rev ((rhead list) (tail list)) -> list
@@ -60,18 +66,18 @@
 
   ;; ---- ASCII folding, hex helpers, and string/symbol encoding ----
 
-  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n), or returns n when already folded.
+  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n), or returns n when already folded (lowercase-first fast path).
   (def- find-upper ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((cc (char-code-at s i)))
-        (if (and (fx>= cc 65) (fx<= cc 90)) i (find-upper s (fx+ i 1) n)))))
+      (let ((cc (byte s i)))
+        (if (or (fx> cc 90) (fx< cc 65)) (find-upper s (fx+ i 1) n) i))))
 
   ;; Tail-recursively folds ASCII A-Z bytes into a strbuf.
   (def- fold-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let* ((cc (char-code-at s i))
+      (let* ((cc (byte s i))
              (lo (if (and (fx>= cc 65) (fx<= cc 90)) (fx+ cc 32) cc)))
         (fold-loop s (fx+ i 1) n (strbuf-push-byte! sb lo)))))
 
@@ -97,27 +103,27 @@
   (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (if (or (fx< cc 48) (fx> cc 57)) nil (all-digits-p s (fx+ i 1) n)))))
 
   ;; Recognizes Alien base-10 integer literals (optional leading '-' followed by 1+ digits).
   (def- is-int-str ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0)
-           (all-digits-p s (if (and (fx> n 1) (fx= (char-code-at s 0) 45)) 1 0) n))))
+           (all-digits-p s (if (and (fx> n 1) (fx= (byte s 0) 45)) 1 0) n))))
 
   ;; Scans contiguous ASCII decimal digits starting at i and returns the first non-digit index.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (if (and (fx>= cc 48) (fx<= cc 57)) (scan-digits s (fx+ i 1) n) i))))
 
   ;; Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i if absent.
   (def- fl-exp-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((cc (char-code-at s i))) (or (fx= cc 101) (fx= cc 69))))
+    (if (and (fx< i n) (let ((cc (byte s i))) (or (fx= cc 101) (fx= cc 69))))
       (let* ((j (if (and (fx< (fx+ i 1) n)
-                         (let ((c1 (char-code-at s (fx+ i 1)))) (or (fx= c1 45) (fx= c1 43))))
+                         (let ((c1 (byte s (fx+ i 1)))) (or (fx= c1 45) (fx= c1 43))))
                   (fx+ i 2)
                   (fx+ i 1)))
              (k (scan-digits s j n)))
@@ -127,12 +133,12 @@
   ;; Recognizes Alien f64 literals matching src/xa_stdlib.aln xa-std-fl-lit-p exactly.
   (def- is-fl-lit ((s str)) -> bool
     (let* ((n (len s))
-           (c0 (if (fx> n 0) (char-code-at s 0) 0))
+           (c0 (if (fx> n 0) (byte s 0) 0))
            (i1 (if (or (fx= c0 45) (fx= c0 43)) 1 0))
            (e1 (scan-digits s i1 n)))
       (if (fx= e1 i1)
         nil
-        (let* ((dot (and (fx< e1 n) (fx= (char-code-at s e1) 46)))
+        (let* ((dot (and (fx< e1 n) (fx= (byte s e1) 46)))
                (e2 (if dot (scan-digits s (fx+ e1 1) n) e1)))
           (if (and dot (fx= e2 (fx+ e1 1)))
             nil
@@ -151,14 +157,14 @@
   (def- sym-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((sym-bad-byte-p (char-code-at s i)) t)
+      ((sym-bad-byte-p (byte s i)) t)
       (t (sym-has-bad-byte-p s (fx+ i 1) n))))
 
   ;; Decides whether a symbol must be bar-quoted to round-trip safely through Alien's reader.
   (def sym-needs-bar-p ((s str)) -> bool
     (let* ((f (sym-ascii-fold s))
            (n (len f))
-           (cc (if (fx= n 0) 0 (char-code-at f 0))))
+           (cc (if (fx= n 0) 0 (byte f 0))))
       (or (fx= n 0)
           (fx= cc 35)
           (and (fx= cc 46) (fx= n 1))
@@ -171,7 +177,7 @@
   (def- bar-esc-run ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (if (or (fx= cc 124) (fx= cc 92)) i (bar-esc-run s (fx+ i 1) n)))))
 
   ;; Pushes a bar-quoted symbol into a strbuf, escaping '|' and '\' while slicing plain runs.
@@ -180,7 +186,7 @@
            ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
       (if (fx>= e n)
         (strbuf-push-byte! sb1 124)
-        (let ((esc (if (fx= (char-code-at s e) 124) "\\|" "\\\\")))
+        (let ((esc (if (fx= (byte s e) 124) "\\|" "\\\\")))
           (push-bar-sym! (strbuf-push-str! sb1 esc) s (fx+ e 1) n)))))
 
   ;; Encodes a symbol name as plain or |...| after ASCII-folding (so "NIL" -> "|nil|").
@@ -208,7 +214,7 @@
   (def- al-str-run ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (if (or (fx< cc 32) (fx= cc 127) (fx= cc 34) (fx= cc 92))
           i
           (al-str-run s (fx+ i 1) n)))))
@@ -219,7 +225,7 @@
            ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
       (if (fx>= e n)
         (strbuf-push-byte! sb1 34)
-        (push-al-str! (push-al-str-byte! sb1 (char-code-at s e)) s (fx+ e 1) n))))
+        (push-al-str! (push-al-str-byte! sb1 (byte s e)) s (fx+ e 1) n))))
 
   ;; Encodes s as a double-quoted string with \\, \", \n, \r, \t, and \xHH for control bytes < 32 / 127.
   (def encode-str ((s str)) -> str
@@ -230,7 +236,7 @@
   (def- aln-str-run ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (if (or (fx= cc 92) (fx= cc 34) (fx= cc 10) (fx= cc 9) (fx= cc 13))
           i
           (aln-str-run s (fx+ i 1) n)))))
@@ -250,7 +256,7 @@
            ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))
       (if (fx>= e n)
         (strbuf-push-byte! sb1 34)
-        (push-aln-str! (push-aln-str-esc! sb1 (char-code-at s e)) s (fx+ e 1) n))))
+        (push-aln-str! (push-aln-str-esc! sb1 (byte s e)) s (fx+ e 1) n))))
 
   ;; Encodes s as a stock parse-lisp-compatible .aln double-quoted string literal.
   (def encode-aln-str ((s str)) -> str
@@ -263,7 +269,7 @@
   (def- advance-pos ((s str) (i i64) (end i64) (line i64) (col i64)) -> (values i64 i64)
     (cond
       ((fx>= i end) (values line col))
-      ((fx= (char-code-at s i) 10)
+      ((fx= (byte s i) 10)
        (advance-pos s (fx+ i 1) end (fx+ line 1) 1))
       (t (advance-pos s (fx+ i 1) end line (fx+ col 1)))))
 
@@ -271,7 +277,7 @@
   (def- scan-atom ((s str) (idx i64) (n i64)) -> i64
     (if (fx>= idx n)
       idx
-      (let ((cc (char-code-at s idx)))
+      (let ((cc (byte s idx)))
         (cond
           ((fx> cc 96) (scan-atom s (fx+ idx 1) n))
           ((fx>= cc 60) (if (fx= cc 96) idx (scan-atom s (fx+ idx 1) n)))
@@ -282,7 +288,7 @@
   (def- scan-delim-run ((s str) (idx i64) (n i64) (term i64)) -> i64
     (if (fx>= idx n)
       idx
-      (let ((cc (char-code-at s idx)))
+      (let ((cc (byte s idx)))
         (if (or (fx= cc term) (fx= cc 92)) idx (scan-delim-run s (fx+ idx 1) n term)))))
 
   ;; Decodes one backslash escape byte using One-Reader xa-std-unesc rules.
@@ -302,11 +308,11 @@
       (cond
         ((fx>= e n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
-        ((fx= (char-code-at s e) term) (values (fx+ e 1) (strbuf-to-str sb1)))
+        ((fx= (byte s e) term) (values (fx+ e 1) (strbuf-to-str sb1)))
         ((fx>= (fx+ e 1) n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
         (t
-         (read-delim-sb s (fx+ e 2) n term (strbuf-push-byte! sb1 (unesc-byte (char-code-at s (fx+ e 1)))))))))
+         (read-delim-sb s (fx+ e 2) n term (strbuf-push-byte! sb1 (unesc-byte (byte s (fx+ e 1)))))))))
 
   ;; Reads a delimited "..." string or |...| symbol with a zero-copy unescaped fast path.
   (def- read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
@@ -314,18 +320,18 @@
       (cond
         ((fx>= e n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
-        ((fx= (char-code-at s e) term) (values (fx+ e 1) (sub s idx e)))
+        ((fx= (byte s e) term) (values (fx+ e 1) (sub s idx e)))
         ((fx>= (fx+ e 1) n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
         (t
          (let* (((sb !strbuf) (strbuf-new (fx+ (fx- e idx) 16)))
                 ((sb1 !strbuf) (if (fx> e idx) (strbuf-push-slice! sb s idx e) sb))
-                ((sb2 !strbuf) (strbuf-push-byte! sb1 (unesc-byte (char-code-at s (fx+ e 1))))))
+                ((sb2 !strbuf) (strbuf-push-byte! sb1 (unesc-byte (byte s (fx+ e 1))))))
            (read-delim-sb s (fx+ e 2) n term sb2))))))
 
   ;; Counts 1..4 leading semicolons of a Lisp line comment.
   (def- count-semis ((s str) (idx i64) (n i64) (k i64)) -> i64
-    (if (or (fx>= k 4) (fx>= idx n) (not (fx= (char-code-at s idx) 59)))
+    (if (or (fx>= k 4) (fx>= idx n) (not (fx= (byte s idx) 59)))
       k
       (count-semis s (fx+ idx 1) n (fx+ k 1))))
 
@@ -343,7 +349,7 @@
            (body (fx+ idx k))
            (nl (string-find s "\n" body))
            (eol (if (fx< nl 0) n nl))
-           (tend (if (and (fx> eol body) (fx= (char-code-at s (fx- eol 1)) 13)) (fx- eol 1) eol)))
+           (tend (if (and (fx> eol body) (fx= (byte s (fx- eol 1)) 13)) (fx- eol 1) eol)))
       (values eol (vec line col (semi-kind k) (sub s body tend)))))
 
   ;; Skips whitespace, blank lines, and ';' comments before the next token or EOF.
@@ -351,7 +357,7 @@
     -> (values i64 i64 i64 list)
     (if (fx>= idx n)
       (values idx line col (reverse acc))
-      (let ((cc (char-code-at s idx)))
+      (let ((cc (byte s idx)))
         (cond
           ((or (fx= cc 32) (fx= cc 9) (fx= cc 13))
            (skip-trivia s (fx+ idx 1) n line (fx+ col 1) saw-nl acc))
@@ -371,7 +377,7 @@
   (def- scan-horiz-ws ((s str) (idx i64) (n i64) (col i64)) -> (values i64 i64)
     (if (fx>= idx n)
       (values idx col)
-      (let ((cc (char-code-at s idx)))
+      (let ((cc (byte s idx)))
         (if (or (fx= cc 32) (fx= cc 9))
           (scan-horiz-ws s (fx+ idx 1) n (fx+ col 1))
           (values idx col)))))
@@ -379,7 +385,7 @@
   ;; Reads an optional same-line trailing ';' comment without consuming the terminating LF.
   (def- read-trail-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 i64 i64 list)
     (bind ((j i64) (jcol i64)) (scan-horiz-ws s idx n col)
-      (if (and (fx< j n) (fx= (char-code-at s j) 59))
+      (if (and (fx< j n) (fx= (byte s j) 59))
         (bind ((eol i64) c) (read-line-comment s j n line jcol)
           (values eol line (fx+ jcol (fx- eol j)) (list c)))
         (values idx line col nil))))
@@ -388,7 +394,7 @@
   (def- suffix-lex-check ((s str) (idx i64) (n i64) (msg str)) -> (tuple sym any)
     (if (fx>= idx n)
       (vec 'err msg)
-      (let ((cc (char-code-at s idx))
+      (let ((cc (byte s idx))
             (next (fx+ idx 1)))
         (cond
           ((fx= cc 59)
@@ -397,7 +403,7 @@
           ((or (fx= cc 34) (fx= cc 124))
            (bind ((nidx (? i64)) (sv str)) (read-delimited s next n cc)
              (if (null nidx) (vec 'err sv) (suffix-lex-check s nidx n msg))))
-          ((and (fx= cc 44) (fx< next n) (fx= (char-code-at s next) 64))
+          ((and (fx= cc 44) (fx< next n) (fx= (byte s next) 64))
            (suffix-lex-check s (fx+ next 1) n msg))
           ((is-delim cc) (suffix-lex-check s next n msg))
           (t (suffix-lex-check s (scan-atom s next n) n msg))))))
@@ -452,12 +458,12 @@
   (def- make-atom-node ((s str) (idx i64) (end i64) (line i64) (col i64) (lead list)) -> any
     (let* ((raw (sub s idx end))
            (n (fx- end idx))
-           (cc (char-code-at s idx)))
+           (cc (byte s idx)))
       (cond
         ((and (fx= n 3)
               (or (fx= cc 110) (fx= cc 78))
-              (let ((c1 (char-code-at s (fx+ idx 1)))
-                    (c2 (char-code-at s (fx+ idx 2))))
+              (let ((c1 (byte s (fx+ idx 1)))
+                    (c2 (byte s (fx+ idx 2))))
                 (and (or (fx= c1 105) (fx= c1 73))
                      (or (fx= c2 108) (fx= c2 76)))))
          (make-snode 'nil nil raw idx end line col lead nil))
@@ -569,7 +575,7 @@
         (if (or (not (null parents)) (not (null pfx)))
           (vec 'err "Unclosed '(' or '#(' or dangling quote")
           (vec 'ok (vec shebang (undot-rev items nil) lead)))
-        (let ((cc (char-code-at s idx1))
+        (let ((cc (byte s idx1))
               (next (fx+ idx1 1))
               (ncol (fx+ col1 1)))
           (cond
@@ -581,7 +587,7 @@
                    (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) shebang nd 0)))))
             ((fx= cc 41)
              (handle-rparen s next n line1 ncol lead items pfx kind parents shebang))
-            ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+            ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
              (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
                (if (fx> nd 512)
                  (vec 'err "nesting depth exceeds maximum (512)")
@@ -592,7 +598,7 @@
             ((fx= cc 96)
              (push-prefix s next n line1 ncol 'quasiquote idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth))
             ((fx= cc 44)
-             (if (and (fx< next n) (fx= (char-code-at s next) 64))
+             (if (and (fx< next n) (fx= (byte s next) 64))
                (push-prefix s (fx+ next 1) n line1 (fx+ ncol 1) 'unquote-splicing
                             idx1 line1 col1 lead items pfx kind parents shebang fdepth pdepth)
                (push-prefix s next n line1 ncol 'unquote
@@ -608,7 +614,7 @@
       (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
         (let* ((nl (string-find src "\n" 2))
                (eol (if (fx< nl 0) n nl))
-               (sheb-end (if (and (fx> eol 2) (fx= (char-code-at src (fx- eol 1)) 13)) (fx- eol 1) eol))
+               (sheb-end (if (and (fx> eol 2) (fx= (byte src (fx- eol 1)) 13)) (fx- eol 1) eol))
                (sheb (sub src 0 sheb-end)))
           (if (fx< eol n)
             (parse-loop src (fx+ eol 1) n 2 1 t nil nil 0 nil sheb 0 0)
