@@ -379,10 +379,13 @@
   ;; GPU PTX / CUDA-Graph Bridge Helpers (ml.cuda_ple & ml.cuda_node_tree)
   ;; ---------------------------------------------------------------------------
 
+  ;; Copies a list of numeric indices into affine !i32-vec dst without boxed rt_b_int fallback.
+  ;; @opt-hot
   (def- list->i32-vec-loop ((xs (list any)) (i i64) (dst !i32-vec)) -> i32-vec
-    (if (null xs)
-      dst
-      (list->i32-vec-loop (cdr xs) (fx+ i 1) (put dst i (int (car xs))))))
+    (if (null xs) dst
+      (let ((v (car xs)))
+        (list->i32-vec-loop (cdr xs) (fx+ i 1)
+                            (i32-vec-set dst i (if (fixnump v) v (if (f64p v) (f64->int v) (int v))))))))
 
   ;; Converts a fitted PleSpec into a ml.cuda_ple PleCudaCfg for fused GPU PLE (+ optional atoms).
   (def ple-spec->cuda-cfg ((spec PleSpec) (dt sym) (b-sz i64) (with-atoms bool)) -> cple/PleCudaCfg

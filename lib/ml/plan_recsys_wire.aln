@@ -333,9 +333,9 @@
     (and (f64p v)
          (or (f64= v (f64/ 1.0 (f64 cols)))
              (f64= (f64 (f32-round v)) (f64 (f32-round (f64/ 1.0 (f64 cols))))))))
-  ;; Rounds an f64 through f32.
+  ;; Rounds an f64 through f32 via hardware bitcast (zero allocation).
   (def- f32-round ((v f64)) -> f64
-    (f32-vec-ref (f32-vec-from-list (list v)) 0))
+    (f32-bits->f64 (f64->f32-bits v)))
   ;; True when f32/f64 constant v equals cols (for t-mean's div(sum, cols)).
   (def- eq-cols-p ((v any) (cols i64)) -> bool
     (and (f64p v) (f64= v (f64 cols))))
