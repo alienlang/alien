@@ -32,6 +32,21 @@
   (let ((r (p8-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
+;; Find an objdump binary supporting AArch64 Mach-O disassembly (multi-format GNU objdump or llvm-objdump), or return "".
+(def- p8-find-macho-objdump ((od str)) -> str !exec
+  (let ((r (p8-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
+                       "for b in llvm-objdump /opt/llvm/bin/llvm-objdump /usr/bin/llvm-objdump; do "
+                       "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --version 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; done"))))
+    (s/trim (nth 1 r))))
+
+;; Disassemble an AArch64 Mach-O object via GNU objdump (`-d`) or `llvm-objdump` (`-d --macho`), returning `(cons ok-p stdout)`.
+(def- p8-disasm-macho ((mod str) (path str)) -> (pair bool str) !exec
+  (let* ((is-llvm (s/contains mod "llvm-objdump"))
+         (r (if is-llvm
+              (sys-exec (list mod "-d" "--macho" path) "")
+              (sys-exec (list mod "-d" path) ""))))
+    (cons (fx= (nth 0 r) 0) (nth 1 r))))
+
 ;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
 (def- p8-find-qemu () -> str !exec
   (let ((r (p8-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
@@ -326,26 +341,32 @@
          (s0 (p8-check st "emit --lib --out-obj for aarch64-linux/android/darwin"
                (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0))
                (cat (nth 2 r-lin) " " (nth 2 r-and) " " (nth 2 r-dar)))))
-    (cond
-      ((not (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0))) s0)
-      ((fx= (len od) 0) (p8-record s0 "SKIP" "export-c leaf fastpath objdump check: objdump not found"))
-      (t
-       (let* ((lin-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" lin-o "\""))))
-              (and-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" and-o "\""))))
-              (dar-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" dar-o "\""))))
-              (ok-lin (and (not (fx< (string-find lin-d "<leaf_add_i64>:" 0) 0))
-                           (not (fx< (string-find lin-d "<leaf_add_int>:" 0) 0))
-                           (not (fx< (string-find lin-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-              (ok-and (and (not (fx< (string-find and-d "<leaf_add_i64>:" 0) 0))
-                           (not (fx< (string-find and-d "<leaf_add_int>:" 0) 0))
-                           (not (fx< (string-find and-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-              (ok-dar (and (not (fx< (string-find dar-d "<_leaf_add_i64>:" 0) 0))
-                           (not (fx< (string-find dar-d "<_leaf_add_int>:" 0) 0))
-                           (not (fx< (string-find dar-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-              (s1 (p8-check s0 "aarch64-linux-gnu --lib hits TC-free leaf fastpath + int range check" ok-lin "missing leaf/sbfx"))
-              (s2 (p8-check s1 "aarch64-linux-android --lib hits TC-free leaf fastpath + int range check" ok-and "missing leaf/sbfx"))
-              (s3 (p8-check s2 "aarch64-apple-darwin --lib Mach-O hits TC-free leaf fastpath + int range check" ok-dar "missing leaf/sbfx")))
-         s3)))))
+    (if (not (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0)))
+      s0
+      (let* ((s2 (if (fx= (len od) 0)
+                   (p8-record s0 "SKIP" "aarch64-linux/android --lib leaf fastpath check: aarch64 objdump not found")
+                   (let* ((lin-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" lin-o "\""))))
+                          (and-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" and-o "\""))))
+                          (ok-lin (and (not (fx< (string-find lin-d "<leaf_add_i64>:" 0) 0))
+                                       (not (fx< (string-find lin-d "<leaf_add_int>:" 0) 0))
+                                       (not (fx< (string-find lin-d "sbfx\tx9, x0, #0, #61" 0) 0))))
+                          (ok-and (and (not (fx< (string-find and-d "<leaf_add_i64>:" 0) 0))
+                                       (not (fx< (string-find and-d "<leaf_add_int>:" 0) 0))
+                                       (not (fx< (string-find and-d "sbfx\tx9, x0, #0, #61" 0) 0))))
+                          (s1 (p8-check s0 "aarch64-linux-gnu --lib hits TC-free leaf fastpath + int range check" ok-lin "missing leaf/sbfx")))
+                     (p8-check s1 "aarch64-linux-android --lib hits TC-free leaf fastpath + int range check" ok-and "missing leaf/sbfx"))))
+             (mod (p8-find-macho-objdump od)))
+        (if (fx= (len mod) 0)
+          (p8-record s2 "SKIP" "aarch64-apple-darwin --lib Mach-O leaf fastpath check: Mach-O objdump not found")
+          (let* ((dar-r (p8-disasm-macho mod dar-o))
+                 (dar-d (cdr dar-r))
+                 (ok-dar (and (car dar-r)
+                              (or (not (fx< (string-find dar-d "<_leaf_add_i64>:" 0) 0))
+                                  (not (fx< (string-find dar-d "_leaf_add_i64:" 0) 0)))
+                              (or (not (fx< (string-find dar-d "<_leaf_add_int>:" 0) 0))
+                                  (not (fx< (string-find dar-d "_leaf_add_int:" 0) 0)))
+                              (not (fx< (string-find dar-d "sbfx\tx9, x0, #0, #61" 0) 0)))))
+            (p8-check s2 "aarch64-apple-darwin --lib Mach-O hits TC-free leaf fastpath + int range check" ok-dar "missing leaf/sbfx")))))))
 
 ;; Read a little-endian 32-bit unsigned integer from raw binary string `s` at byte offset `off`.
 (def- p8-u32-at ((s str) (off i64)) -> i64

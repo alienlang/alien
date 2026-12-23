@@ -53,6 +53,14 @@
 ;; C11 source for the memory-BIO OpenSSL 3.5+ libssl server peer helper (part 2: main driver).
 (def- peer-c-main () -> str
   (cat "int main(int argc,char **argv){\n"
+       "  if(argc==2&&strcmp(argv[1],\"--probe-pq\")==0){\n"
+       "    SSL_CTX *pc=SSL_CTX_new(TLS_server_method());\n"
+       "    if(!pc)die(\"probe-ctx\");\n"
+       "    int ok=SSL_CTX_set1_groups_list(pc,\"X25519MLKEM768\");\n"
+       "    SSL_CTX_free(pc);\n"
+       "    puts(ok?\"PQ_OK\":\"PQ_UNSUPPORTED\");\n"
+       "    return 0;\n"
+       "  }\n"
        "  if(argc<6)die(\"args\");\n"
        "  SSL_CTX *ctx=SSL_CTX_new(TLS_server_method());\n"
        "  if(!ctx)die(\"ctx\");\n"
@@ -257,25 +265,35 @@
                      (_2 (write-file srv-key-p (ed25519-pkcs8-der srv-seed)))
                      (_3 (write-file cli-ca-p cli-der))
                      (cred (core/make-sansioclientcred cli-der cli-seed))
+                     (pq-r (sh/exec-cmd (list bin-path "--probe-pq") ""))
+                     (pq-out (s/trim (at pq-r 1)))
+                     (pq-ok (and (fx= (at pq-r 0) 0) (equal pq-out "PQ_OK")))
+                     (pq-unsup (and (fx= (at pq-r 0) 0) (equal pq-out "PQ_UNSUPPORTED")))
                      (res
                        (xa-try (lambda ()
                          (progn
+                           (if (not (or pq-ok pq-unsup))
+                             (error (cat "peer --probe-pq failed rc=" (str (at pq-r 0)) " out=" pq-out " err=" (s/trim (at pq-r 2))))
+                             nil)
                            (run-interop-case "1rtt-aes128gcm-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
                              "TLS_AES_128_GCM_SHA256" "X25519" "1rtt" 0 srv-der nil)
                            (run-interop-case "1rtt-aes256gcm-sha384-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
                              "TLS_AES_256_GCM_SHA384" "X25519" "1rtt" 0 srv-der nil)
                            (run-interop-case "1rtt-chacha20-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
                              "TLS_CHACHA20_POLY1305_SHA256" "X25519" "1rtt" 0 srv-der nil)
-                           (run-interop-case "1rtt-pq-x25519mlkem768-aes256gcm+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
-                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "1rtt" 1 srv-der nil)
                            (run-interop-case "hrr-cookie-x25519-aes128gcm" bin-path srv-cert-p srv-key-p cli-ca-p
                              "TLS_AES_128_GCM_SHA256" "X25519" "hrr" 0 srv-der nil)
-                           (run-interop-case "hrr-cookie-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
-                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "hrr" 1 srv-der nil)
-                           (run-interop-case "mtls-ed25519-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
-                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "mtls" 1 srv-der cred)
+                           (if pq-ok
+                             (progn
+                               (run-interop-case "1rtt-pq-x25519mlkem768-aes256gcm+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
+                                 "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "1rtt" 1 srv-der nil)
+                               (run-interop-case "hrr-cookie-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
+                                 "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "hrr" 1 srv-der nil)
+                               (run-interop-case "mtls-ed25519-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
+                                 "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "mtls" 1 srv-der cred))
+                             (print "[SKIP] tls_sansio_openssl_test: peer libssl does not support X25519MLKEM768"))
                            t))))
                      (_rm (sh/rm-rf wd)))
                 (if (eq (at res 0) 'ok)
-                  (progn (print "TLS_SANSIO_OPENSSL_INTEROP_PASSED 7 cases") 0)
+                  (progn (print (if pq-ok "TLS_SANSIO_OPENSSL_INTEROP_PASSED 7 cases" "TLS_SANSIO_OPENSSL_INTEROP_PASSED 4 classical cases (X25519MLKEM768 unsupported by libssl)")) 0)
                   (progn (print (cat "FAIL: " (str (at res 1)))) 1))))))))))
