@@ -7,33 +7,14 @@
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
-
-;; Record a pass/fail/skip check result into state tuple (pass fail skip).
-(def- mt-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k))
-      ((equal tag "FAIL") (list p (fx+ f 1) k))
-      (t (list p f (fx+ k 1))))))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (exec-sh no-skip-mode-p record-tag3))
 
 ;; Assert boolean ok and record PASS or FAIL with detail message.
 (def- mt-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (mt-record st "PASS" label)
-    (mt-record st "FAIL" (cat label ": " detail))))
-
-;; Run a shell command and return (rc stdout stderr).
-(def- mt-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
-
-;; True when SKIP must fail the suite: --no-skip on argv, ALIEN_NO_SKIP set (not "0"), or CI=1.
-(def- mt-no-skip-p () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
-        (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
+    (record-tag3 st "PASS" label)
+    (record-tag3 st "FAIL" (cat label ": " detail))))
 
 ;; True when running on an x86-64 host (`uname -m` is "x86_64").
 (def- mt-host-x64-p () -> bool !exec
@@ -131,15 +112,8 @@
   (let ((q (sh/find-qemu-aarch64)))
     (if (and (stringp q) (fx> (len q) 0))
       q
-      (let ((home (sh/getenv "HOME")))
-        (if (or (null home) (not (stringp home)) (fx= (len home) 0))
-          ""
-          (let ((c1 (cat home "/.local/bin/qemu-aarch64"))
-                (c2 (cat home "/bin/qemu-aarch64")))
-            (cond
-              ((sh/safe-exe-p c1) c1)
-              ((sh/safe-exe-p c2) c2)
-              (t ""))))))))
+      (let ((h (safe-home-exe (list ".local/bin/qemu-aarch64" "bin/qemu-aarch64"))))
+        (if (null h) "" h)))))
 
 ;; Find a C99 compiler (clang, gcc, or cc) via sh/which, or return "".
 (def- mt-find-cc () -> str (!fs-ro !exec)
@@ -322,7 +296,7 @@
                (cat (nth 2 rx) " " (nth 2 ra1) " " (nth 2 ra2) " " (nth 2 rao))))
          (od (if (fx= (nth 0 rao) 0) (mt-find-objdump a64-obj) nil))
          (s1 (if (null od)
-               (mt-record s0 "SKIP" "AArch64 objdump frameless LEB128 & NEON memeq audit: AArch64 objdump/llvm-objdump not found")
+               (record-tag3 s0 "SKIP" "AArch64 objdump frameless LEB128 & NEON memeq audit: AArch64 objdump/llvm-objdump not found")
                (let* ((err-f (mt-audit-frameless-syms od a64-obj
                                (list "rt_ffi_read_leb128_core" "rt_ffi_write_leb128_core"
                                      "rt_ffi_read_zigzag_arr_core" "rt_ffi_write_zigzag_arr_core"
@@ -334,14 +308,14 @@
                    (fx= (len err-n) 0) err-n))))
          (x64-host (mt-host-x64-p))
          (s2 (if (not x64-host)
-               (mt-record s1 "SKIP" "native x86-64 Wave-11 baseline execution: host is not x86_64")
+               (record-tag3 s1 "SKIP" "native x86-64 Wave-11 baseline execution: host is not x86_64")
                (let* ((ex (sys-exec (list "timeout" "30" x64-bin) ""))
                       (out-x (s/trim (nth 1 ex))))
                  (mt-check s1 "native x86-64 Wave-11 scalars/memeq/LEB128 baseline == (t t t)"
                    (and (fx= (nth 0 ex) 0) (equal out-x "(t t t)"))
                    (cat "rc=" (str (nth 0 ex)) " out=" out-x))))))
     (if (fx= (len qemu) 0)
-      (mt-record s2 "SKIP" "qemu-aarch64 Wave-11 parity (-O1/-O2/GC64K): qemu-aarch64 not found")
+      (record-tag3 s2 "SKIP" "qemu-aarch64 Wave-11 parity (-O1/-O2/GC64K): qemu-aarch64 not found")
       (let* ((ea1 (sys-exec (list "timeout" "30" qemu a64-o1) ""))
              (ea2 (sys-exec (list "timeout" "30" qemu a64-o2) ""))
              (eag (sys-exec (list "timeout" "30" qemu a64-o2 "--gc-size" "65536") ""))
@@ -382,12 +356,12 @@
                "missing expected prototypes in header"))
          (re-ok (stringp (sh/which "readelf")))
          (s2 (if (not re-ok)
-               (mt-record s1 "SKIP" "Android ELF64 readelf layout audit: readelf not found")
-               (let* ((eh (mt-sh (cat "readelf -h \"" and-obj "\" | grep -q 'ELF64' && readelf -h \"" and-obj "\" | grep -q 'AArch64' && readelf -h \"" and-obj "\" | grep -q 'REL'")))
-                      (nx (mt-sh (cat "readelf -SW \"" and-obj "\" | grep -F '.note.GNU-stack' | grep -qv 'X'")))
-                      (nr (mt-sh (cat "readelf -rW \"" and-obj "\" | awk '/Relocation section/{s=$3} s==\"'\"'\"'.rela.text'\"'\"'\" && /R_AARCH64_ABS64/{exit 1}'")))
-                      (pr (mt-sh (cat "readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_ADR_PREL_PG_HI21' && readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_ADD_ABS_LO12_NC' && readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_CALL26'")))
-                      (sy (mt-sh (cat "readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*jni_add_i32' && readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*jni_memeq' && readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*alien_lib_init'"))))
+               (record-tag3 s1 "SKIP" "Android ELF64 readelf layout audit: readelf not found")
+               (let* ((eh (exec-sh (cat "readelf -h \"" and-obj "\" | grep -q 'ELF64' && readelf -h \"" and-obj "\" | grep -q 'AArch64' && readelf -h \"" and-obj "\" | grep -q 'REL'")))
+                      (nx (exec-sh (cat "readelf -SW \"" and-obj "\" | grep -F '.note.GNU-stack' | grep -qv 'X'")))
+                      (nr (exec-sh (cat "readelf -rW \"" and-obj "\" | awk '/Relocation section/{s=$3} s==\"'\"'\"'.rela.text'\"'\"'\" && /R_AARCH64_ABS64/{exit 1}'")))
+                      (pr (exec-sh (cat "readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_ADR_PREL_PG_HI21' && readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_ADD_ABS_LO12_NC' && readelf -rW \"" and-obj "\" | grep -q 'R_AARCH64_CALL26'")))
+                      (sy (exec-sh (cat "readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*jni_add_i32' && readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*jni_memeq' && readelf -sW \"" and-obj "\" | grep -q 'GLOBAL.*alien_lib_init'"))))
                  (mt-check s1 "Android ELF64 .o: AArch64 REL, non-exec GNU-stack, zero .text ABS64 textrels, PIC relocs, GLOBAL exports"
                    (and (fx= (nth 0 eh) 0) (fx= (nth 0 nx) 0) (fx= (nth 0 nr) 0) (fx= (nth 0 pr) 0) (fx= (nth 0 sy) 0))
                    (cat "eh=" (str (nth 0 eh)) " nx=" (str (nth 0 nx)) " nr=" (str (nth 0 nr))
@@ -405,7 +379,7 @@
 ;; Pillar 3: Verify SDK-free Vulkan ML adapter compiles cleanly in C99 with -D__ANDROID__ and probes libvulkan.so only.
 (def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !fs !fs-ro !exec)
   (if (fx= (len cc) 0)
-    (mt-record st "SKIP" "Vulkan ML Android C99 dry-run check: no C compiler found")
+    (record-tag3 st "SKIP" "Vulkan ML Android C99 dry-run check: no C compiler found")
     (let* ((spv-dir (cat tmp "/spv_gen"))
            (_mk (sh/mkdir-p spv-dir))
            (ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
@@ -428,8 +402,8 @@
                  (cat (nth 2 cg) " " (nth 2 c1) " " (nth 2 c2))))
            (st-ok (stringp (sh/which "strings"))))
       (if (not st-ok)
-        (mt-record s0 "SKIP" "Vulkan Android libvulkan.so symbol probe: strings not found")
-        (let ((pr (mt-sh (cat "strings \"" o-obj "\" | grep -qx 'libvulkan.so' && ! strings \"" o-obj "\" | grep -q 'libvulkan.so.1'"))))
+        (record-tag3 s0 "SKIP" "Vulkan Android libvulkan.so symbol probe: strings not found")
+        (let ((pr (exec-sh (cat "strings \"" o-obj "\" | grep -qx 'libvulkan.so' && ! strings \"" o-obj "\" | grep -q 'libvulkan.so.1'"))))
           (mt-check s0 "Vulkan ML -D__ANDROID__ dlopen probes libvulkan.so (and NOT libvulkan.so.1)"
             (fx= (nth 0 pr) 0) "expected libvulkan.so without libvulkan.so.1"))))))
 
@@ -455,6 +429,6 @@
             (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
             (cond
               ((fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")))
-              ((and (mt-no-skip-p) (fx> skip 0))
+              ((and (no-skip-mode-p) (fx> skip 0))
                (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
               (t 0))))))))

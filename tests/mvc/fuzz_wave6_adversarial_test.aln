@@ -43,30 +43,11 @@
 (import mvc.transport_core :as trc)
 (import mvc.app :as app)
 (import mvc.app_unified :as appu)
-
-;; Abort immediately with probe label if invariant fails.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap a mandatory optional value or abort.
-(def- (need a) ((label str) (v (? a))) -> a
-  (if (null v) (error (cat "FAIL: " label)) v))
+(import mvc_test_kit :only (chk has-p rep rng-pick need))
 
 ;; Unwrap a mandatory Result or abort.
 (def- (must a b) ((label str) (r (res/Result a b))) -> a
   (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " label)))))
-
-;; True iff needle appears anywhere in hay.
-(def- has-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Repeat s n times into sb.
-(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
-
-;; Repeat s n times.
-(def- rep ((s str) (n i64)) -> str
-  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
 
 ;; One xorshift64 step kept inside positive 48-bit fixnum range.
 (def- rng-next ((x i64)) -> i64
@@ -74,10 +55,6 @@
          (b (fxxor a (fxshr a 7)))
          (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
     (if (fx= c 0) 716253445566778 c)))
-
-;; Uniform index in 0..n-1 from PRNG state.
-(def- rng-pick ((x i64) (n i64)) -> i64
-  (fxmod (fxshr x 5) n))
 
 ;; Build a random string of k tokens from tv, returning (string . next-state).
 (def- rand-str ((x i64) (k i64) (tv (vec str)) (sb !strbuf)) -> (pair str i64)

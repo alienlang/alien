@@ -5,22 +5,13 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one test check result into a (pass . fail) counter pair and print PASS/FAIL line.
-(def e2e-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+(import mt_test_helpers :only (exec-argv file-nonempty-p probe-dirs tally-check user-mt-tmpdir))
 
 ;; Print final pass/fail summary and return 0 on all-pass or 1 on any failure.
 (def e2e-summary ((suite str) (st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== " suite ": PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run a command returning (rc out err) via sys-exec.
-(def e2e-run ((cmd (list str))) -> (list any) !exec
-  (sys-exec cmd ""))
 
 ;; Run a command and assert rc == 0, printing stderr on failure.
 (def e2e-must-ok ((label str) (cmd (list str))) -> (list any) (!io !exec)
@@ -33,25 +24,13 @@
       nil)
     res))
 
-;; Check that a file exists and has non-zero size.
-(def e2e-file-nonempty-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx> (nth 0 st) 0))))
-
-;; Return first executable dir/name among dirs, or "".
-(def e2e-find-in-dirs ((name str) (dirs (list str))) -> str !fs-ro
-  (cond
-    ((null dirs) "")
-    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
-    (t (e2e-find-in-dirs name (cdr dirs)))))
-
 ;; Resolve first available tool from names via PATH then standard LLVM/system directories.
 (def e2e-find-tool ((names (list str))) -> str (!fs-ro !exec)
   (if (null names)
     ""
     (let* ((w (sh/which (car names)))
            (hit (if (not (null w)) w
-                  (e2e-find-in-dirs (car names)
+                  (probe-dirs (car names)
                     (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin"
                           "/usr/lib/llvm-17/bin" "/usr/local/bin" "/usr/bin")))))
       (if (fx> (len hit) 0) hit (e2e-find-tool (cdr names))))))
@@ -365,11 +344,6 @@
     "    return 0;\n"
     "}\n"))
 
-;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when it is unset or empty.
-(def e2e-user-tmp-dir () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
-
 ;; Run Phase 1 checks: rich x86-64 Linux .o/.h + -O2 parity, .so dlopen/dlclose, dual staticlibs, standalone exe,
 ;; negative caps/elf rejections, and AArch64 Linux ELF64 .o inspection.
 (def- e2e-run-phase1 ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
@@ -400,16 +374,16 @@
                      (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
                            rich-c rich-o2-o "-lm" "-pthread" "-o" rich-o2-exe)))
          (r-run-o2 (e2e-must-ok "x64-rich-run-o2" (list rich-o2-exe)))
-         (st1 (e2e-check st0 "P1-x64-compile-rich-obj" (and (fx= (nth 0 r-comp) 0) (e2e-file-nonempty-p rich-o))))
-         (st2 (e2e-check st1 "P1-x64-header-c99-and-live-run"
+         (st1 (tally-check st0 "P1-x64-compile-rich-obj" (and (fx= (nth 0 r-comp) 0) (file-nonempty-p rich-o))))
+         (st2 (tally-check st1 "P1-x64-header-c99-and-live-run"
                 (and (fx= (nth 0 r-gcc) 0) (fx= (nth 0 r-run) 0)
                      (s/contains (nth 1 r-run) "ALL_RICH_X64_CHECKS_OK"))))
-         (st2b (e2e-check st2 "P1-x64-rich-O2-parity"
+         (st2b (tally-check st2 "P1-x64-rich-O2-parity"
                  (and (fx= (nth 0 r-comp-o2) 0) (fx= (nth 0 r-gcc-o2) 0) (fx= (nth 0 r-run-o2) 0)
                       (s/contains (nth 1 r-run-o2) "ALL_RICH_X64_CHECKS_OK"))))
-         (st2c (e2e-check st2b "RT2-L4-header-param-dedup"
+         (st2c (tally-check st2b "RT2-L4-header-param-dedup"
                  (and (s/contains rich-hdr-txt "foo_bar") (s/contains rich-hdr-txt "foo_bar_1"))))
-         (st3 (e2e-check st2c "P1-x64-header-g++-strict" (fx= (nth 0 r-gxx) 0)))
+         (st3 (tally-check st2c "P1-x64-header-g++-strict" (fx= (nth 0 r-gxx) 0)))
          ;; --- 2. Shared .so + dlopen/dlclose 3x cycles with 8 concurrent pthreads ---
          (so-aln (cat tmp "/dl_lib.aln"))
          (so-path (cat tmp "/libdl_alien.so"))
@@ -427,7 +401,7 @@
          (r-dlc (e2e-must-ok "x64-dlopen-gcc"
                   (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" dl-c "-ldl" "-pthread" "-o" dl-exe)))
          (r-dlr (e2e-must-ok "x64-dlopen-run" (list dl-exe so-path)))
-         (st4 (e2e-check st3 "P1-x64-so-dlopen-dlclose-8threads"
+         (st4 (tally-check st3 "P1-x64-so-dlopen-dlclose-8threads"
                 (and (fx= (nth 0 r-so) 0) (fx= (nth 0 r-dlc) 0) (fx= (nth 0 r-dlr) 0)
                      (s/contains (nth 1 r-dlr) "DLOPEN_CYCLES_OK"))))
          ;; --- 3. Dual independent .a libraries (--lib-prefix lib1_ + lib2_) ---
@@ -449,7 +423,7 @@
          (r-dc (e2e-must-ok "x64-dual-gcc"
                  (list "gcc" "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" dual-c l1-a l2-a "-pthread" "-o" dual-exe)))
          (r-dr (e2e-must-ok "x64-dual-run" (list dual-exe)))
-         (st5 (e2e-check st4 "P1-x64-dual-staticlib-prefix-isolation"
+         (st5 (tally-check st4 "P1-x64-dual-staticlib-prefix-isolation"
                 (and (fx= (nth 0 r-a1) 0) (fx= (nth 0 r-a2) 0) (fx= (nth 0 r-dc) 0)
                      (fx= (nth 0 r-dr) 0) (s/contains (nth 1 r-dr) "DUAL_LIB_OK"))))
          ;; --- 4. Standalone x86-64-linux --link-exe ---
@@ -460,17 +434,17 @@
          (r-ex (e2e-must-ok "x64-link-exe"
                  (list alien "--target" "x86-64-linux" "--link-exe" exe-bin "--file" exe-aln)))
          (r-exr (e2e-must-ok "x64-link-exe-run" (list exe-bin)))
-         (st6 (e2e-check st5 "P1-x64-standalone-link-exe"
+         (st6 (tally-check st5 "P1-x64-standalone-link-exe"
                 (and (fx= (nth 0 r-ex) 0) (fx= (nth 0 r-exr) 0)
                      (s/contains (nth 1 r-exr) "STANDALONE_X64_OK"))))
          ;; --- 5. Negative security checks: --caps none & static --out-elf fail closed on !ffi/extern-c ---
          (neg-aln (cat tmp "/neg_ffi.aln"))
          (_wn (write-file neg-aln
                 "(extern-c c-abs \"abs\" ((x i32)) -> i32)\n(def f ((x i32)) -> i32 !ffi (c-abs x))\n(export-c \"neg_f\" f ((x i32)) -> i32)\n"))
-         (r-ncaps (e2e-run (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/neg1.o") "--lib" "--caps" "none" "--file" neg-aln)))
-         (r-nelf (e2e-run (list alien "--out-elf" (cat tmp "/neg.elf") "--file" neg-aln)))
-         (st7 (e2e-check st6 "P1-neg-caps-none-rejects-ffi" (not (fx= (nth 0 r-ncaps) 0))))
-         (st8 (e2e-check st7 "P1-neg-static-elf-rejects-extern-c" (not (fx= (nth 0 r-nelf) 0))))
+         (r-ncaps (exec-argv (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/neg1.o") "--lib" "--caps" "none" "--file" neg-aln)))
+         (r-nelf (exec-argv (list alien "--out-elf" (cat tmp "/neg.elf") "--file" neg-aln)))
+         (st7 (tally-check st6 "P1-neg-caps-none-rejects-ffi" (not (fx= (nth 0 r-ncaps) 0))))
+         (st8 (tally-check st7 "P1-neg-static-elf-rejects-extern-c" (not (fx= (nth 0 r-nelf) 0))))
          ;; --- 6. Phase 1 AArch64 Linux ELF64 .o inspection (readelf + llvm-objdump) ---
          (a64-o (cat tmp "/rich_a64.o"))
          (r-a64 (e2e-must-ok "a64-linux-obj"
@@ -479,7 +453,7 @@
          (r-od (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o)))
          (re-out (nth 1 r-re))
          (od-out (nth 1 r-od)))
-    (e2e-check st8 "P1-a64-linux-elf64-obj-valid"
+    (tally-check st8 "P1-a64-linux-elf64-obj-valid"
       (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0) (fx= (nth 0 r-od) 0)
            (s/contains re-out "AArch64")
            (s/contains re-out ".note.GNU-stack")
@@ -524,25 +498,25 @@
          (od2-out (nth 1 r-od2))
          (od3-out (nth 1 r-od3))
          (nm-out (nth 1 r-nm))
-         (st10 (e2e-check st9 "P2-apple-darwin-ios-iossim-macho-build"
+         (st10 (tally-check st9 "P2-apple-darwin-ios-iossim-macho-build"
                  (and (fx= (nth 0 r-dm) 0) (fx= (nth 0 r-dl) 0)
                       (fx= (nth 0 r-io) 0) (fx= (nth 0 r-sm) 0)
-                      (e2e-file-nonempty-p ap-dar-h))))
-         (st11 (e2e-check st10 "P2-apple-macho-platforms-and-relocs"
+                      (file-nonempty-p ap-dar-h))))
+         (st11 (tally-check st10 "P2-apple-macho-platforms-and-relocs"
                  (and (s/contains ro-out "Platform: macos")
                       (s/contains ro-out "Platform: ios")
                       (s/contains ro-out "Platform: iossimulator")
                       (s/contains ro-out "ARM64_RELOC_BRANCH26")
                       (s/contains ro-out "ARM64_RELOC_PAGE21")
                       (s/contains ro-out "ARM64_RELOC_PAGEOFF12"))))
-         (st12 (e2e-check st11 "P2-apple-zero-svc-and-zero-unknown-opcodes"
+         (st12 (tally-check st11 "P2-apple-zero-svc-and-zero-unknown-opcodes"
                  (and (not (s/contains od1-out "\tsvc\t"))
                       (not (s/contains od2-out "\tsvc\t"))
                       (not (s/contains od3-out "\tsvc\t"))
                       (not (s/contains od1-out "<unknown>"))
                       (not (s/contains od2-out "<unknown>"))
                       (not (s/contains od3-out "<unknown>")))))
-         (st13 (e2e-check st12 "P2-apple-llvm-ar-and-nm-exports"
+         (st13 (tally-check st12 "P2-apple-llvm-ar-and-nm-exports"
                  (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-nm) 0)
                       (s/contains nm-out "_al_add_i64")
                       (s/contains nm-out "_alien_lib_init")
@@ -552,10 +526,10 @@
          (ios-exec-aln (cat tmp "/ios_exec.aln"))
          (_wj (write-file ios-jit-aln "(def f () -> i64 !jit (progn (xa-jit-call nil \"x\" nil) 0))\n(export-c \"bad_j\" f () -> void)\n"))
          (_wx (write-file ios-exec-aln "(def f () -> i64 !exec (progn (sys-exec (list \"true\") \"\") 0))\n(export-c \"bad_x\" f () -> void)\n"))
-         (r-ij (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ij.o") "--lib" "--file" ios-jit-aln)))
-         (r-ix (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ix.o") "--lib" "--file" ios-exec-aln)))
-         (st14 (e2e-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
-         (st15 (e2e-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
+         (r-ij (exec-argv (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ij.o") "--lib" "--file" ios-jit-aln)))
+         (r-ix (exec-argv (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ix.o") "--lib" "--file" ios-exec-aln)))
+         (st14 (tally-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
+         (st15 (tally-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
          ;; --- 9. Unit regression checks: RT2-M1 (local x64-plt32 offset) & RT2-M2 (Apple svc fail-closed) ---
          (unit-src (cat tmp "/rt2_unit.aln"))
          (unit-bin (cat tmp "/rt2_unit_bin"))
@@ -575,13 +549,13 @@
          (r-uc (e2e-must-ok "rt2-unit-compile"
                  (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src)))
          (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main"))))
-    (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
+    (tally-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
       (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
            (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
 
 ;; Run all Phase 1 (x86-64 Linux live + AArch64 Linux ELF64 .o) and Phase 2 (Apple Mach-O) E2E tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((user-tmp (e2e-user-tmp-dir))
+  (let* ((user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_e2e_mt")))
     (if (null resolved)
       (progn

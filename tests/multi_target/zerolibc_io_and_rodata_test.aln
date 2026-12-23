@@ -6,12 +6,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one test assertion into (pass . fail) state and print status line.
-(def- z-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+(import mt_test_helpers :only (tally-check-err))
 
 ;; Return Alien source containing 42 distinct f64 literals including subnormals and extreme exponents.
 (def- f64-lib-src () -> str
@@ -214,15 +209,15 @@
          (rx1 (sys-exec (list alien "--file" f64-aln "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-x64-o "-O2") ""))
          (rx2 (sys-exec (list "gcc" "-O2" f64-c f64-x64-o "-o" f64-x64-bin "-lpthread" "-lm") ""))
          (rx3 (sys-exec (list f64-x64-bin) ""))
-         (st (z-check st "f64-42-consts-lib-x64-run"
+         (st (tally-check-err st "f64-42-consts-lib-x64-run"
                (and (fx= (nth 0 rx1) 0) (fx= (nth 0 rx2) 0) (fx= (nth 0 rx3) 0)
                     (s/contains (nth 1 rx3) "F64_LIB_OK 42.5"))))
          (ra1 (sys-exec (list alien "--file" f64-aln "--target" "aarch64-linux" "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-a64-o "-O2") ""))
          (ra2 (sys-exec (list "readelf" "-h" f64-a64-o) ""))
-         (st (z-check st "f64-42-consts-lib-a64-obj"
+         (st (tally-check-err st "f64-42-consts-lib-a64-obj"
                (and (fx= (nth 0 ra1) 0) (fx= (nth 0 ra2) 0) (s/contains (nth 1 ra2) "AArch64"))))
          (rm1 (sys-exec (list alien "--file" f64-aln "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "f64lib_" "--out-obj" f64-mac-o "-O2") ""))
-         (st (z-check st "f64-42-consts-lib-darwin-macho" (fx= (nth 0 rm1) 0)))
+         (st (tally-check-err st "f64-42-consts-lib-darwin-macho" (fx= (nth 0 rm1) 0)))
          ;; --- 2. Zero-libc --out-elf pipe streaming (x86-64 -O1/-O2/GC64K + qemu-aarch64) ---
          (pipe-aln (cat tmp "/pipe_stream.aln"))
          (pipe-o1 (cat tmp "/pipe_x64_o1"))
@@ -239,16 +234,16 @@
                  (print "  [SKIP] zerolibc-pipe-x64-O2: /usr/bin/python3 not found")
                  (print "  [SKIP] zerolibc-pipe-x64-GC64K: /usr/bin/python3 not found")
                  st)
-               (let* ((st (z-check st "zerolibc-pipe-x64-O1" (and (fx= (nth 0 rp1) 0) (run-pipe-py tmp pipe-o1 "" ""))))
-                      (st (z-check st "zerolibc-pipe-x64-O2" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" ""))))
-                      (st (z-check st "zerolibc-pipe-x64-GC64K" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" "65536")))))
+               (let* ((st (tally-check-err st "zerolibc-pipe-x64-O1" (and (fx= (nth 0 rp1) 0) (run-pipe-py tmp pipe-o1 "" ""))))
+                      (st (tally-check-err st "zerolibc-pipe-x64-O2" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" ""))))
+                      (st (tally-check-err st "zerolibc-pipe-x64-GC64K" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" "65536")))))
                  st)))
          (st (cond
                ((equal qemu "")
                 (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: qemu-aarch64 not found") st))
                ((not have-py)
                 (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: /usr/bin/python3 not found") st))
-               (t (z-check st "zerolibc-pipe-a64-qemu" (and (fx= (nth 0 rp3) 0) (run-pipe-py tmp pipe-a64 qemu ""))))))
+               (t (tally-check-err st "zerolibc-pipe-a64-qemu" (and (fx= (nth 0 rp3) 0) (run-pipe-py tmp pipe-a64 qemu ""))))))
          ;; --- 3. sys-fd-read-bytes & sys-fd-write-bytes (str + u8-vec) + trap checks ---
          (bio-aln (cat tmp "/bytes_io.aln"))
          (bio-x64 (cat tmp "/bytes_io_x64"))
@@ -257,14 +252,14 @@
          (rb1 (sys-exec (list alien "--file" bio-aln "--out-elf" bio-x64 "-O2") ""))
          (rb2 (sys-exec (list alien "--file" bio-aln "--target" "aarch64-linux" "--out-elf" bio-a64 "-O2") ""))
          (rb-x (sys-exec (list bio-x64) "hello-bytes-io-1234567890"))
-         (st (z-check st "sys-fd-bytes-io-x64"
+         (st (tally-check-err st "sys-fd-bytes-io-x64"
                (and (fx= (nth 0 rb1) 0) (fx= (nth 0 rb-x) 0)
                     (equal (nth 1 rb-x) "HDR:hello-bytes-io-1234567890")
                     (equal (s/trim (nth 2 rb-x)) "25"))))
          (st (if (equal qemu "")
                (progn (print "  [SKIP] sys-fd-bytes-io-a64-qemu: qemu-aarch64 not found") st)
                (let ((rb-a (sys-exec (list qemu bio-a64) "hello-bytes-io-1234567890")))
-                 (z-check st "sys-fd-bytes-io-a64-qemu"
+                 (tally-check-err st "sys-fd-bytes-io-a64-qemu"
                    (and (fx= (nth 0 rb2) 0) (fx= (nth 0 rb-a) 0)
                         (equal (nth 1 rb-a) "HDR:hello-bytes-io-1234567890")
                         (equal (s/trim (nth 2 rb-a)) "25"))))))
@@ -290,19 +285,19 @@
                    "    0))\n")))
          (rbc1 (sys-exec (list alien "--file" bclo-aln "--out-elf" bclo-bin "-O2") ""))
          (rbc2 (sys-exec (list bclo-bin) ""))
-         (st (z-check st "w4-bclo-funcall-x64"
+         (st (tally-check-err st "w4-bclo-funcall-x64"
                (and (fx= (nth 0 rbc1) 0) (fx= (nth 0 rbc2) 0) (equal (nth 1 rbc2) "BCLO"))))
          (rbc3 (sys-exec (list alien "--file" bclo-aln "--target" "aarch64-linux" "--out-elf" bclo-a64 "-O2") ""))
-         (st (z-check st "w4-bclo-funcall-a64-compile" (fx= (nth 0 rbc3) 0)))
+         (st (tally-check-err st "w4-bclo-funcall-a64-compile" (fx= (nth 0 rbc3) 0)))
          ;; --- 4. Static --caps enforcement ---
          (rc1 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap1") "--caps" "none") ""))
          (rc2 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap2") "--caps" "io") ""))
          (rc3 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap3") "--caps" "ffi") ""))
          (rc4 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap4") "--caps" "io,ffi") ""))
-         (st (z-check st "caps-none-rejects-fd-ptr" (not (fx= (nth 0 rc1) 0))))
-         (st (z-check st "caps-io-rejects-fd-ptr" (not (fx= (nth 0 rc2) 0))))
-         (st (z-check st "caps-ffi-rejects-fd-ptr" (not (fx= (nth 0 rc3) 0))))
-         (st (z-check st "caps-io-ffi-allows-fd-ptr" (fx= (nth 0 rc4) 0)))
+         (st (tally-check-err st "caps-none-rejects-fd-ptr" (not (fx= (nth 0 rc1) 0))))
+         (st (tally-check-err st "caps-io-rejects-fd-ptr" (not (fx= (nth 0 rc2) 0))))
+         (st (tally-check-err st "caps-ffi-rejects-fd-ptr" (not (fx= (nth 0 rc3) 0))))
+         (st (tally-check-err st "caps-io-ffi-allows-fd-ptr" (fx= (nth 0 rc4) 0)))
          (_rm (sys-exec (list "rm" "-rf" tmp) "")))
     (print (cat "zerolibc_io_and_rodata_test: " (str (car st)) " passed, " (str (cdr st)) " failed"))
     (if (fx= (cdr st) 0) 0 1)))

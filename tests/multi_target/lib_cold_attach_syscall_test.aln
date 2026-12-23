@@ -14,18 +14,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Record one check result into (pass fail skip) counters and print PASS or FAIL.
-(def- lca-chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
-    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
-
-;; Record one skipped optional-tool check into (pass fail skip) counters and print SKIP.
-(def- lca-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
-  (progn
-    (print (cat "  [SKIP] " name ": " tool " not found"))
-    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (count-lines-with tally3-check tally3-skip))
 
 ;; Run command argv under a 60 s timeout and return #(rc stdout stderr).
 (def- lca-run ((argv (list str))) -> (vec any) (!fs-ro !exec)
@@ -38,6 +28,14 @@
       w
       (lca-probe-dirs name dirs))))
 
+;; lca-find-tool for /usr/bin and /opt/llvm/bin, probing a vetted `$HOME/bin/name` before those two directories.
+(def- lca-find-home-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (let ((h (safe-home-exe (list (cat "bin/" name)))))
+        (if (not (null h)) h (lca-probe-dirs name (list "/usr/bin" "/opt/llvm/bin")))))))
+
 ;; Probe absolute directories for an executable named name, returning the first match or nil.
 (def- lca-probe-dirs ((name str) (dirs (list str))) -> (? str) !fs-ro
   (cond
@@ -47,13 +45,7 @@
 
 ;; Count lines in text containing needle.
 (def- lca-count-lines ((text str) (needle str)) -> i64
-  (lca-count-lines-loop (s/split-lines text) needle 0))
-
-;; Tail-recursively count lines matching needle.
-(def- lca-count-lines-loop ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls)
-    acc
-    (lca-count-lines-loop (cdr ls) needle (if (s/contains (car ls) needle) (fx+ acc 1) acc))))
+  (count-lines-with (s/split-lines text) needle 0))
 
 ;; Emit the minimal Alien --lib source exporting scalar, recursive, and allocating/GC functions.
 (def- lca-lib-src () -> str
@@ -356,32 +348,30 @@
          (r-fk (lca-run (list bin "worker-fork")))
          (r-sa (lca-run (list bin "sigalt")))
          (r-co (lca-run (list bin "coroutine")))
-         (s1 (lca-chk st (cat label ": main + ext_bytes + 8M/128K/64K/32K/24K/16K/custom-canary pthreads")
+         (s1 (tally3-check st (cat label ": main + ext_bytes + 8M/128K/64K/32K/24K/16K/custom-canary pthreads")
                (fx= (at r-all 0) 0)))
-         (s2 (lca-chk s1 (cat label ": setrlimit, ulimit 256/128/unlimited, worker-only, 8x-16K-init, 16K/24K/32K-sweep-par-fut, fork, sigalt + coroutine fail-closed")
+         (s2 (tally3-check s1 (cat label ": setrlimit, ulimit 256/128/unlimited, worker-only, 8x-16K-init, 16K/24K/32K-sweep-par-fut, fork, sigalt + coroutine fail-closed")
                (and (fx= (at r-rl 0) 0) (fx= (at r-u256 0) 0) (fx= (at r-u128 0) 0) (fx= (at r-uinf 0) 0)
                     (fx= (at r-wo 0) 0) (fx= (at r-w16 0) 0) (fx= (at r-wpar 0) 0)
                     (fx= (at r-fk 0) 0) (fx= (at r-sa 0) 0) (fx= (at r-co 0) 0)))))
     (if (null strace)
-      (lca-skip s2 (cat label ": strace /proc/self/* open count") "strace")
+      (tally3-skip s2 (cat label ": strace /proc/self/* open count") "strace")
       (let* ((rs (lca-run (list strace "-f" "-e" "trace=openat,gettid,getpid" bin "all")))
              (tr (at rs 2))
              (n-maps (lca-count-lines tr "/proc/self/maps"))
              (n-auxv (lca-count-lines tr "/proc/self/auxv"))
              (n-wtid (lca-count-lines tr "] gettid(")))
-        (lca-chk s2 (cat label ": strace 0 /proc/self/maps, <=" (str max-auxv) " /proc/self/auxv, 0 worker gettid (got maps="
+        (tally3-check s2 (cat label ": strace 0 /proc/self/maps, <=" (str max-auxv) " /proc/self/auxv, 0 worker gettid (got maps="
                          (str n-maps) " auxv=" (str n-auxv) " wtid=" (str n-wtid) ")")
           (and (fx= (at rs 0) 0) (fx= n-maps 0) (fx<= n-auxv max-auxv) (fx= n-wtid 0)))))))
 
 ;; Run freestanding AArch64 --lib live test + qemu-aarch64 -strace syscall audit when clang + qemu-aarch64 are present.
 (def- lca-run-a64-live ((st (list i64)) (dir str) (a64-obj str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (let* ((home (sh/getenv "HOME"))
-         (cdirs (if (and (stringp home) (fx> (len home) 0)) (list (cat home "/bin") "/usr/bin" "/opt/llvm/bin") (list "/usr/bin" "/opt/llvm/bin")))
-         (clang (lca-find-tool "clang" cdirs))
-         (qemu (or (sh/find-qemu-aarch64) (lca-find-tool "qemu-aarch64" cdirs))))
+  (let* ((clang (lca-find-home-tool "clang"))
+         (qemu (or (sh/find-qemu-aarch64) (lca-find-home-tool "qemu-aarch64"))))
     (cond
-      ((null clang) (lca-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "clang"))
-      ((null qemu) (lca-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "qemu-aarch64"))
+      ((null clang) (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "clang"))
+      ((null qemu) (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "qemu-aarch64"))
       (t (let* ((hc (cat dir "/a64_host.c"))
                 (ho (cat dir "/a64_host.o"))
                 (exe (cat dir "/a64_live"))
@@ -391,12 +381,12 @@
                        (lca-run (list clang "--target=aarch64-linux-gnu" "-fuse-ld=lld" "-nostdlib" "-static" "-Wl,--no-dynamic-linker" "-o" exe ho a64-obj))
                        (vec 1 "" "compile failed"))))
            (if (not (fx= (at rc2 0) 0))
-             (lca-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "lld aarch64 cross-link")
+             (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "lld aarch64 cross-link")
              (let* ((rq (lca-run (list qemu "-strace" exe)))
                     (tr (at rq 2))
                     (n-maps (lca-count-lines tr "/proc/self/maps"))
                     (n-auxv (lca-count-lines tr "/proc/self/auxv")))
-               (lca-chk st (cat "aarch64-linux live qemu-aarch64: fast AT_EXECFN overflow + 5x ext_bytes, 0 maps, 1 auxv (got maps="
+               (tally3-check st (cat "aarch64-linux live qemu-aarch64: fast AT_EXECFN overflow + 5x ext_bytes, 0 maps, 1 auxv (got maps="
                                 (str n-maps) " auxv=" (str n-auxv) ")")
                  (and (fx= (at rq 0) 0) (fx= n-maps 0) (fx<= n-auxv 1))))))))))
 
@@ -414,18 +404,18 @@
          (b4 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-apple-darwin" "--out-obj" darw "-O2")) 0) 0))
          (b5 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-apple-ios" "--out-obj" ios "-O2")) 0) 0))
          (b6 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "x86-64-pc-windows-msvc" "--out-obj" win "-O2")) 0) 0))
-         (s1 (lca-chk st "cross-target --lib .o builds (aarch64-linux, Android x64/arm64, Darwin, iOS, Win64)"
+         (s1 (tally3-check st "cross-target --lib .o builds (aarch64-linux, Android x64/arm64, Darwin, iOS, Win64)"
                (and b1 b2 b3 b4 b5 b6)))
          (s2 (if (null nm)
-               (lca-skip s1 "cross-target import audit (zero getauxval on aarch64-linux & Android)" "llvm-nm")
+               (tally3-skip s1 "cross-target import audit (zero getauxval on aarch64-linux & Android)" "llvm-nm")
                (let ((u1 (at (lca-run (list nm "-u" a64-lin)) 1))
                      (u2 (at (lca-run (list nm "-u" a64-and)) 1))
                      (u3 (at (lca-run (list nm "-u" x64-and)) 1)))
-                 (lca-chk s1 "zero getauxval imports on aarch64-linux, aarch64-linux-android, x86-64-linux-android"
+                 (tally3-check s1 "zero getauxval imports on aarch64-linux, aarch64-linux-android, x86-64-linux-android"
                    (and (not (s/contains u1 "getauxval")) (not (s/contains u1 "getpagesize"))
                         (not (s/contains u2 "getauxval")) (not (s/contains u3 "getauxval")))))))
          (s3 (if (null od)
-               (lca-skip s2 "Apple Mach-O zero-svc, Apple & Win64 stack-limit fail-closed audit" "llvm-objdump")
+               (tally3-skip s2 "Apple Mach-O zero-svc, Apple & Win64 stack-limit fail-closed audit" "llvm-objdump")
                (let* ((ap-awk "'/_pthread_get_stacksize_np/{p=1} p{print} p&&/\tret$/{r=1} p&&r&&/^$/{exit}'")
                       (dd (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d --no-show-raw-insn \"" darw "\" | grep -c '\tsvc' || true"))) 1))
                       (di (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d --no-show-raw-insn \"" ios "\" | grep -c '\tsvc' || true"))) 1))
@@ -443,9 +433,9 @@
                       (win-ok (and (or (s/contains wf "$-0x1, %rax") (s/contains wf "$-1, %rax"))
                                    (not (s/contains wf "$0x80000"))
                                    (not (s/contains wf "$0x1000,"))))
-                      (s2b (lca-chk s2 "Apple Mach-O (darwin + ios) zero-svc & rt_pal_stack_limit_raw fail-closed (-1, no fp-512K)"
+                      (s2b (tally3-check s2 "Apple Mach-O (darwin + ios) zero-svc & rt_pal_stack_limit_raw fail-closed (-1, no fp-512K)"
                              (and (equal (s/trim dd) "0") (equal (s/trim di) "0") ap-ok))))
-                 (lca-chk s2b "Win64 rt_pal_stack_limit_raw fail-closed (-1 return, no fp-512K or +4096 slop)"
+                 (tally3-check s2b "Win64 rt_pal_stack_limit_raw fail-closed (-1 return, no fp-512K or +4096 slop)"
                    win-ok)))))
     (lca-run-a64-live s3 dir a64-lin)))
 
@@ -471,11 +461,11 @@
          (od (lca-find-tool "llvm-objdump" '("/opt/llvm/bin" "/usr/bin")))
          (r-x64 (lca-run (list alien "--file" src "--lib" "--out-obj" x64-obj "--emit-header" hdr "-O2")))
          (r-r15 (lca-run (list alien "--file" src "--lib" "--lib-tc=r15" "--out-obj" x64-r15 "-O2")))
-         (st0 (lca-chk (list 0 0 0) "x86-64-linux --lib .o (gs + r15) + header builds"
+         (st0 (tally3-check (list 0 0 0) "x86-64-linux --lib .o (gs + r15) + header builds"
                 (and (fx= (at r-x64 0) 0) (fx= (at r-r15 0) 0))))
          (st1 (lca-cross-target-audits st0 alien src dir nm od))
          (st2 (if (null gcc)
-                (lca-skip st1 "live x86-64-linux, x86-64-linux-android, and dlopen C host checks" "gcc")
+                (tally3-skip st1 "live x86-64-linux, x86-64-linux-android, and dlopen C host checks" "gcc")
                 (let* ((bin-lin (cat dir "/host_lin"))
                        (bin-r15 (cat dir "/host_r15"))
                        (bin-and (cat dir "/host_and"))
@@ -488,7 +478,7 @@
                        (rl3 (lca-run (list gcc "-shared" "-o" so-lin x64-obj "-lpthread")))
                        (rl4 (lca-run (list gcc "-O3" dl-c "-ldl" "-lpthread" "-o" bin-dl)))
                        (rl5 (lca-run (list gcc "-O3" (cat "-I" dir) dg-c x64-obj "-ldl" "-lpthread" "-o" bin-dg)))
-                       (sa (lca-chk st1 "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
+                       (sa (tally3-check st1 "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
                              (and (fx= (at rl1 0) 0) (fx= (at rl1b 0) 0) (fx= (at rl2 0) 0)
                                   (fx= (at rl3 0) 0) (fx= (at rl4 0) 0) (fx= (at rl5 0) 0))))
                        (sb (lca-run-x64-suite sa "x86-64-linux" bin-lin strace 0))
@@ -496,13 +486,13 @@
                        (rr15 (lca-run (list bin-r15 "all")))
                        (rr15w (lca-run (list bin-r15 "worker-16k-init")))
                        (rr15p (lca-run (list bin-r15 "worker-16k-par")))
-                       (sd (lca-chk sc "x86-64-linux --lib-tc=r15: 16K..8M pthreads + 8x-16K-init + 16K/24K/32K-sweep-par + canary"
+                       (sd (tally3-check sc "x86-64-linux --lib-tc=r15: 16K..8M pthreads + 8x-16K-init + 16K/24K/32K-sweep-par + canary"
                              (and (fx= (at rr15 0) 0) (fx= (at rr15w 0) 0) (fx= (at rr15p 0) 0))))
                        (rdg (lca-run (list bin-dg)))
-                       (se (lca-chk sd "x86-64-linux degenerate stack bounds (<16K/0/wrap/OOB) fail closed & exact 16K attaches"
+                       (se (tally3-check sd "x86-64-linux degenerate stack bounds (<16K/0/wrap/OOB) fail closed & exact 16K attaches"
                              (fx= (at rdg 0) 0)))
                        (rdl (lca-run (list bin-dl so-lin))))
-                  (lca-chk se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
+                  (tally3-check se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
                     (fx= (at rdl 0) 0))))))
     (sh/rm-rf dir)
     (print (cat "=== lib_cold_attach_syscall_test: PASS=" (str (nth 0 st2))

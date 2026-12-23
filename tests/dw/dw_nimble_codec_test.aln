@@ -6,6 +6,7 @@
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.codec_nimble :as nb)
+(import dw_test_helpers :as th)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & Helpers
@@ -471,34 +472,37 @@
     t
     (run-fuzz-500 corpus (fx+ i 1) (fuzz-one corpus i st))))
 
-;; Append ns identical RLE i64 directory entries pointing to a single shared 16-byte payload.
-(def- push-bomb-dirs-lp ((i i64) (ns i64) (ecnt i64) (pay-off i64) (sb !strbuf)) -> !strbuf
+;; Append ns identical RLE directory entries of dtype pointing to one shared plen-byte payload at pay-off.
+(def- push-bomb-dirs-lp ((i i64) (ns i64) (dtype i64) (ecnt i64) (pay-off i64) (plen i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i ns)
     sb
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (nb/DTYPE-I64)))
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb dtype))
            ((s2 !strbuf) (strbuf-push-byte! s1 (nb/ENC-TAG-RLE)))
            ((s3 !strbuf) (strbuf-push-byte! s2 (nb/COMP-TAG-NONE)))
            ((s4 !strbuf) (strbuf-push-byte! s3 0))
            ((s5 !strbuf) (strbuf-push-u32! s4 i))
            ((s6 !strbuf) (strbuf-push-u32! s5 ecnt))
            ((s7 !strbuf) (strbuf-push-u32! s6 pay-off))
-           ((s8 !strbuf) (strbuf-push-u32! s7 16))
-           ((s9 !strbuf) (strbuf-push-u32! s8 16))
+           ((s8 !strbuf) (strbuf-push-u32! s7 plen))
+           ((s9 !strbuf) (strbuf-push-u32! s8 plen))
            ((s10 !strbuf) (strbuf-push-u32! s9 0))
            ((s11 !strbuf) (strbuf-push-u32! s10 0)))
-      (push-bomb-dirs-lp (fx+ i 1) ns ecnt pay-off s11))))
+      (push-bomb-dirs-lp (fx+ i 1) ns dtype ecnt pay-off plen s11))))
+
+;; Push the ALNNMB1 stripe header (magic, ns streams, ecnt rows, directory offset, reserved 0) onto sb.
+(def- push-bomb-header ((sb !strbuf) (ns i64) (ecnt i64) (dir-off i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-str! sb (nb/NIMBLE-MAGIC)))
+         ((s2 !strbuf) (strbuf-push-u32! s1 ns))
+         ((s3 !strbuf) (strbuf-push-u32! s2 ecnt))
+         ((s4 !strbuf) (strbuf-push-u32! s3 dir-off)))
+    (strbuf-push-u32! s4 0)))
 
 ;; Build a compact ns-stream ALNNMB1 RLE memory-bomb stripe (ecnt i64s/stream, 16-byte shared payload).
 (def- mk-rle-bomb-buf ((ns i64) (ecnt i64)) -> u8-vec
   (let* ((dir-off 24)
          (pay-off (fx+ dir-off (fx* ns 32)))
-         ((s0 !strbuf) (strbuf-new (fx+ pay-off 16)))
-         ((s1 !strbuf) (strbuf-push-str! s0 (nb/NIMBLE-MAGIC)))
-         ((s2 !strbuf) (strbuf-push-u32! s1 ns))
-         ((s3 !strbuf) (strbuf-push-u32! s2 ecnt))
-         ((s4 !strbuf) (strbuf-push-u32! s3 dir-off))
-         ((s5 !strbuf) (strbuf-push-u32! s4 0))
-         ((s6 !strbuf) (push-bomb-dirs-lp 0 ns ecnt pay-off s5))
+         ((s5 !strbuf) (push-bomb-header (strbuf-new (fx+ pay-off 16)) ns ecnt dir-off))
+         ((s6 !strbuf) (push-bomb-dirs-lp 0 ns (nb/DTYPE-I64) ecnt pay-off 16 s5))
          ((s7 !strbuf) (strbuf-push-u32! s6 1))
          ((s8 !strbuf) (strbuf-push-u32! s7 ecnt))
          ((s9 !strbuf) (strbuf-push-u32! s8 42))
@@ -510,12 +514,7 @@
 (def- mk-prealloc-bomb-buf ((etag i64) (ecnt i64) (pay str)) -> u8-vec
   (let* ((plen (len pay))
          (dir-off (fx+ 24 plen))
-         ((s0 !strbuf) (strbuf-new (fx+ dir-off 32)))
-         ((s1 !strbuf) (strbuf-push-str! s0 (nb/NIMBLE-MAGIC)))
-         ((s2 !strbuf) (strbuf-push-u32! s1 1))
-         ((s3 !strbuf) (strbuf-push-u32! s2 ecnt))
-         ((s4 !strbuf) (strbuf-push-u32! s3 dir-off))
-         ((s5 !strbuf) (strbuf-push-u32! s4 0))
+         ((s5 !strbuf) (push-bomb-header (strbuf-new (fx+ dir-off 32)) 1 ecnt dir-off))
          ((s6 !strbuf) (strbuf-push-str! s5 pay))
          ((s7 !strbuf) (strbuf-push-byte! s6 (nb/DTYPE-I64)))
          ((s8 !strbuf) (strbuf-push-byte! s7 etag))
@@ -575,32 +574,10 @@
          (plen (len raw-rle))
          (dir-off 24)
          (pay-off (fx+ dir-off (fx* ns 32)))
-         ((s0 !strbuf) (strbuf-new (fx+ pay-off plen)))
-         ((s1 !strbuf) (strbuf-push-str! s0 (nb/NIMBLE-MAGIC)))
-         ((s2 !strbuf) (strbuf-push-u32! s1 ns))
-         ((s3 !strbuf) (strbuf-push-u32! s2 ecnt))
-         ((s4 !strbuf) (strbuf-push-u32! s3 dir-off))
-         ((s5 !strbuf) (strbuf-push-u32! s4 0))
-         ((s6 !strbuf) (push-str-bomb-dirs-lp 0 ns ecnt pay-off plen s5))
+         ((s5 !strbuf) (push-bomb-header (strbuf-new (fx+ pay-off plen)) ns ecnt dir-off))
+         ((s6 !strbuf) (push-bomb-dirs-lp 0 ns (nb/DTYPE-STR) ecnt pay-off plen s5))
          (bs (strbuf-to-str (strbuf-push-str! s6 raw-rle))))
     (u8-vec-copy-str (u8-vec-make (len bs) 0) 0 bs)))
-
-;; Append ns identical RLE DTYPE-STR directory entries pointing to a shared payload at pay-off.
-(def- push-str-bomb-dirs-lp ((i i64) (ns i64) (ecnt i64) (pay-off i64) (plen i64) (sb !strbuf)) -> !strbuf
-  (if (fx>= i ns)
-    sb
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (nb/DTYPE-STR)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (nb/ENC-TAG-RLE)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (nb/COMP-TAG-NONE)))
-           ((s4 !strbuf) (strbuf-push-byte! s3 0))
-           ((s5 !strbuf) (strbuf-push-u32! s4 i))
-           ((s6 !strbuf) (strbuf-push-u32! s5 ecnt))
-           ((s7 !strbuf) (strbuf-push-u32! s6 pay-off))
-           ((s8 !strbuf) (strbuf-push-u32! s7 plen))
-           ((s9 !strbuf) (strbuf-push-u32! s8 plen))
-           ((s10 !strbuf) (strbuf-push-u32! s9 0))
-           ((s11 !strbuf) (strbuf-push-u32! s10 0)))
-      (push-str-bomb-dirs-lp (fx+ i 1) ns ecnt pay-off plen s11))))
 
 ;; Push n copies of string s onto pvec acc.
 (def- push-str-refs-lp ((s str) (n i64) (acc (pvec str))) -> (pvec str)
@@ -610,13 +587,9 @@
 (def- mk-distinct-big-strs-lp ((base str) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
   (if (fx>= i n) acc (mk-distinct-big-strs-lp base (fx+ i 1) n (pvec-push acc (cat (str i) base)))))
 
-;; Assert a stripe-encode Result is specifically Err DwErrValueTooLarge.
-(def- assert-enc-too-large ((r (res/Result u8-vec s/DwErr)) (msg str)) -> bool
-  (assert-true (match r ((res/Err (s/DwErrValueTooLarge _)) t) (_ nil)) msg))
-
-;; Assert a stream-spec Result is specifically Err DwErrValueTooLarge.
-(def- assert-spec-too-large ((r (res/Result (list nb/NimbleStreamSpec) s/DwErr)) (msg str)) -> bool
-  (assert-true (match r ((res/Err (s/DwErrValueTooLarge _)) t) (_ nil)) msg))
+;; Assert a Result is specifically Err DwErrValueTooLarge.
+(def- (assert-too-large a) ((r (res/Result a s/DwErr)) (msg str)) -> bool
+  (assert-true (th/err-too-large-p r) msg))
 
 ;; Regression tests for string-column expansion cap, DTYPE-STR decoded budget, incremental 64 MiB cap & single-stream staging.
 (def- test-string-memory-guards () -> bool
@@ -642,7 +615,7 @@
          (bad-bool (nb/make-nimblestreamspec 1 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone)
                      (nb/NsBool (u8-vec-set (u8-vec-make 4 0) 0 2) nil)))
          (specs6 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) sp) sp) sp) sp) sp) bad-bool)))
-    (assert-enc-too-large (nb/dw-nimble-encode-stripe 4 specs6)
+    (assert-too-large (nb/dw-nimble-encode-stripe 4 specs6)
                           "enc-cap: 5x14 MiB stops with ValueTooLarge before trailing bad bool"))
   ;; 4. Single-stream staging bounds (EncTrivial, EncRle, EncDict) & ChunkStrView bridge symmetry
   (let* ((s4m (repeat-byte-lp "Z" 4194300 (strbuf-new 4194300)))
@@ -654,19 +627,19 @@
          (sp-rle17 (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncRle) (nb/CompNone) (nb/NsStr v17d nil)))
          (sp-dict17 (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncDict) (nb/CompNone) (nb/NsStr v17d nil)))
          (big-view (c/dw-col-make-str-view (push-str-refs-lp s4m 5 (pvec-empty)) nil)))
-    (assert-enc-too-large (nb/dw-nimble-encode-stripe 64 (pvec-push (pvec-empty) sp-triv64))
+    (assert-too-large (nb/dw-nimble-encode-stripe 64 (pvec-push (pvec-empty) sp-triv64))
                           "stage-cap: 64x4 MiB EncTrivial returns ValueTooLarge without abort")
     (match (nb/nimblestream-payload (pvec-ref (nb/nimblestripe-streams dec-rle1m) 0))
       ((nb/NsStr vs _)
        (let ((sp-re (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone) (nb/NsStr vs nil))))
-         (assert-enc-too-large (nb/dw-nimble-encode-stripe 1000000 (pvec-push (pvec-empty) sp-re))
+         (assert-too-large (nb/dw-nimble-encode-stripe 1000000 (pvec-push (pvec-empty) sp-re))
                                "stage-cap: decoded 1Mx4 MiB RLE re-encoded EncTrivial returns ValueTooLarge")))
       (_ (error "rle-1m: expected NsStr")))
-    (assert-enc-too-large (nb/dw-nimble-encode-stripe 17 (pvec-push (pvec-empty) sp-rle17))
+    (assert-too-large (nb/dw-nimble-encode-stripe 17 (pvec-push (pvec-empty) sp-rle17))
                           "stage-cap: 17 distinct 4 MiB EncRle returns ValueTooLarge without strbuf abort")
-    (assert-enc-too-large (nb/dw-nimble-encode-stripe 17 (pvec-push (pvec-empty) sp-dict17))
+    (assert-too-large (nb/dw-nimble-encode-stripe 17 (pvec-push (pvec-empty) sp-dict17))
                           "stage-cap: 17 distinct 4 MiB EncDict returns ValueTooLarge without strbuf abort")
-    (assert-spec-too-large (nb/dw-nimble-from-dw-col-chunk 0 big-view (nb/EncRle) (nb/CompNone))
+    (assert-too-large (nb/dw-nimble-from-dw-col-chunk 0 big-view (nb/EncRle) (nb/CompNone))
                            "bridge-cap: 20 MiB ChunkStrView rejected symmetrically"))
   ;; 5. Empty n=0 streams across all encodings and LZ4/ZSTD compression
   (let ((empty-i64 (nb/NsI64 (i64-vec-make 0 0) nil)))

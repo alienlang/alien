@@ -12,12 +12,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Record one [PASS]/[FAIL] check and update failure counter.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
+(import mt_test_helpers :only (chk find-qemu-a64-or-nil list-has-str-p))
 
 ;; Emit an honest [SKIP] line for an unavailable host runtime without altering the failure count.
 (def- skip-note ((msg str) (fail i64)) -> i64 !io (progn (print (cat "  [SKIP] " msg)) fail))
@@ -212,10 +207,6 @@
 (def- first-missing ((xs (list str)) (def-m (map str bool))) -> str
   (cond ((null xs) "") ((has def-m (car xs)) (first-missing (cdr xs) def-m)) (t (car xs))))
 
-;; True when string list `xs` contains `want`.
-(def- str-list-has-p ((xs (list str)) (want str)) -> bool
-  (cond ((null xs) nil) ((equal (car xs) want) t) (t (str-list-has-p (cdr xs) want))))
-
 ;; Strip leading Mach-O `_` or `l_` prefix from symbol name `raw`.
 (def- strip-macho-pfx ((raw str)) -> str
   (cond ((s/starts-with raw "l_") (sub raw 2 (len raw)))
@@ -311,8 +302,8 @@
          (miss2 (first-missing u2 defs))
          (miss3 (first-missing u3 defs))
          (m1-qs (if ok (obj-has-sym-prefix-p o1 macho-p "xa_qs_") t))
-         (m1-cons (str-list-has-p u1 "rt_b_cons"))
-         (m1-jitf (str-list-has-p u1 "rt_w2s_jit_init_freeze"))
+         (m1-cons (list-has-str-p u1 "rt_b_cons"))
+         (m1-jitf (list-has-str-p u1 "rt_w2s_jit_init_freeze"))
          (m1-uinit (if ok (obj-has-undef-sym-p o1 macho-p "xa_init_program") t))
          (sh-tot (if ok (fx+ (fx+ (len (read-file o1)) (len (read-file o2))) (fx+ (len (read-file o3)) (len (read-file rt)))) 0))
          (sa-tot (if ok (fx+ (fx+ (len (read-file sa1)) (len (read-file sa2))) (len (read-file sa3))) 0)))
@@ -1346,7 +1337,7 @@
          (a-ok (and (fx= (at ca1 0) 0) (fx= (at car1 0) 0)))
          (a-qs (if a-ok (obj-has-sym-prefix-p ao nil "xa_qs_") t))
          (a-u (if a-ok (at (parse-obj-syms ao nil) 1) nil))
-         (f1 (chk (and a-ok (not a-qs) (str-list-has-p a-u "rt_b_cons"))
+         (f1 (chk (and a-ok (not a-qs) (list-has-str-p a-u "rt_b_cons"))
                "aarch64-linux top-level BigInt+symbol static-quote shared-rt module compiles eagerly (0 xa_qs_*, rt_b_cons resolved)"
                (cat "has_xa_qs=" (str a-qs) " " (at ca1 2) (at car1 2)) f0))
          (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
@@ -1428,20 +1419,6 @@
                 (not (pairp (at (xa-try (lambda () (sys-stat short-out))) 1))))
         "reject --rt-from ELF64 SHF_COMPRESSED section with sh_size < 24 (16 B) and leave output untouched"
         (cat (at r3 1) (at r3 2))))))
-
-;; Locate `qemu-aarch64` or `qemu-aarch64-static` via `PATH` (`sh/find-qemu-aarch64`), with `$HOME/bin` fallback.
-(def- find-qemu-a64 () -> (? str) (!fs-ro !exec)
-  (let ((q (sh/find-qemu-aarch64)))
-    (if (stringp q)
-      q
-      (let ((h (sh/getenv "HOME")))
-        (if (and (stringp h) (fx> (len h) 0))
-          (let ((p1 (cat h "/bin/qemu-aarch64")) (p2 (cat h "/bin/qemu-aarch64-static")))
-            (cond
-              ((and (sh/file-p p1) (sh/exec-p p1)) p1)
-              ((and (sh/file-p p2) (sh/exec-p p2)) p2)
-              (t nil)))
-          nil)))))
 
 ;; True when `path` does not exist on disk.
 (def- absent-p ((path str)) -> bool (!fs-ro !try)
@@ -1537,7 +1514,7 @@
 ;; Optional AArch64 live link + qemu-aarch64 check (discovers qemu-aarch64 via PATH/$HOME/bin; reports exact missing tool in [SKIP]).
 (def- test-shared-a64-live ((alien str) (wd str) (s1 str) (s2 str) (s3 str) (hc str) (f0 i64)) -> i64 (!io !fs-ro !exec)
   (let ((a64-cc (sh/which "aarch64-linux-gnu-gcc"))
-        (a64-q (find-qemu-a64)))
+        (a64-q (find-qemu-a64-or-nil)))
     (if (and (stringp a64-cc) (stringp a64-q))
       (let* ((a1 (cat wd "/m1_a64l.o")) (a2 (cat wd "/m2_a64l.o")) (a3 (cat wd "/m3_a64l.o")) (art (cat wd "/rt_a64l.o"))
              (aexe (cat wd "/a64_exe"))

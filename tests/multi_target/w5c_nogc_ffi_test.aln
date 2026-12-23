@@ -4,6 +4,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import mt_test_helpers :only (counted-push-p root-init-p))
 
 ;; Compile this complete AIR-L call graph together so direct-call GC facts can cross functions.
 (def- w5c-air () -> str
@@ -111,28 +112,14 @@ int main(void) {
       (nth 1 r)
       (error (cat (format-sexp argv) "\n" (nth 1 r) "\n" (nth 2 r))))))
 
-;; Recognize positive immediate pushes (the zero-slot uncounted header is allowed).
-(def- w5c-counted-p ((xs (list str))) -> bool
-  (and (pairp xs)
-       (or (and (s/contains (car xs) "push") (s/contains (car xs) "$0x")
-                (not (s/contains (car xs) "$0x0")))
-           (w5c-counted-p (cdr xs)))))
-
-;; Find root initialization stores, not comparisons against tagged nil.
-(def- w5c-root-init-p ((xs (list str))) -> bool
-  (and (pairp xs)
-       (or (and (s/contains (car xs) "movq") (s/contains (car xs) "$0x7,-0x")
-                (s/contains (car xs) "(%rbp)"))
-           (w5c-root-init-p (cdr xs)))))
-
 ;; Check actual bytes, requiring the allocating caller to keep a counted frame as a positive control.
 (def- w5c-disasm ((od str) (obj str) (name str) (counted bool)) -> bool (!io !exec)
   (let* ((label (cat "xfn_" name))
          (out (w5c-run (list od "-d" "--no-show-raw-insn" (cat "--disassemble=" label) obj)))
          (lines (s/split-lines out)))
     (if (and (s/contains out (cat "<" label ">:"))
-             (equal (w5c-counted-p lines) counted)
-             (or counted (not (w5c-root-init-p lines))))
+             (equal (counted-push-p lines) counted)
+             (or counted (not (root-init-p lines))))
       (progn (print (cat "[PASS] disassembly " name)) t)
       (error (cat "unexpected frame in " name ":\n" out)))))
 

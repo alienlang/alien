@@ -4,12 +4,8 @@
 ;;; AArch64 QEMU) for JSON string scan/copy, special-byte scan, and ctz/clz edge paths.
 
 (import sh :as sh)
-(import str :as s)
 (import testkit :as tk)
-
-;; Serialize a list of top-level forms into compilable Alien source text.
-(def- fixture-source ((forms (list any))) -> str
-  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+(import mt_test_helpers :only (fixture-source run-expect))
 
 ;; Build the multi-target fixture exercising scan-copy lengths 0..32, find-json-special,
 ;; and BigInt/f64 paths that depend on ctz/clz.
@@ -97,23 +93,15 @@
         (ffi-free-buf p 128)
         (if ok (progn (print "W9B_X64_PEEP_CTZ_OK") 0) 1)))))
 
-;; Run one subprocess and report full diagnostics on failure.
-(def- run ((label str) (cmd (list str)) (expected str)) -> bool (!io !exec)
-  (let* ((r (sys-exec cmd ""))
-         (ok (and (= (nth 0 r) 0) (or (equal expected "") (equal (s/trim (nth 1 r)) expected)))))
-    (if ok (print (cat "[PASS] " label))
-      (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
-    ok))
-
 ;; Verify x86-64 disassembly invariants on rt_ffi_scan_copy_json_str and rt_ffi_find_json_special.
 (def- check-disasm ((src str) (obj str)) -> bool (!io !fs-ro !exec)
   (let ((dump (sh/which "objdump")))
     (if (null dump)
       (progn (print "[SKIP] x86-64 disassembly checks: objdump not found") t)
       (and
-        (run "x86-64 object compile"
+        (run-expect "x86-64 object compile"
           (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
-        (run "disasm rt_ffi_scan_copy_json_str (0 movslq, 0 movsbq, bsf/tzcnt, 0 cmov)"
+        (run-expect "disasm rt_ffi_scan_copy_json_str (0 movslq, 0 movsbq, bsf/tzcnt, 0 cmov)"
           (list "sh" "-c"
                 "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
@@ -121,7 +109,7 @@
                  printf '%s\\n' \"$out\" | grep -E '[[:space:]](bsf|tzcnt)[[:space:]]' >/dev/null || exit 1
                  if printf '%s\\n' \"$out\" | grep -E '[[:space:]]cmov[a-z]+[[:space:]]'; then exit 1; fi"
                 "sh" dump obj) "")
-        (run "disasm rt_ffi_find_json_special (bsf/tzcnt, 0 cmov)"
+        (run-expect "disasm rt_ffi_find_json_special (bsf/tzcnt, 0 cmov)"
           (list "sh" "-c"
                 "out=$(\"$1\" -d --disassemble=rt_ffi_find_json_special \"$2\") || exit 1
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_find_json_special>:' >/dev/null || exit 1
@@ -156,20 +144,20 @@
            "      (ret s3))))\n"))
     (let ((st-comp (tk/resolve-selftest-compiler)))
       (and
-        (run "x64 peephole unit selftests (sext + ctz)"
+        (run-expect "x64 peephole unit selftests (sext + ctz)"
           (list st-comp "--call" "xa-be-x64-peep-sext-selftest") "t")
-        (run "x64 ctz/clz guard unit selftest"
+        (run-expect "x64 ctz/clz guard unit selftest"
           (list st-comp "--call" "xa-be-x64-peep-ctz-selftest") "t")
-        (run "AIR-L ctz/clz edge cases (0, 1, 0x8000000000000000)"
+        (run-expect "AIR-L ctz/clz edge cases (0, 1, 0x8000000000000000)"
           (list "build/alien-air-eval" "--file" air-src) "640063646300")))))
 
 ;; Cross-build and run on a given target and optimization level.
 (def- linux-mode ((src str) (out str) (target str) (opt str) (runner (list str))) -> bool (!io !exec)
-  (and (run (cat target " " opt " compile")
+  (and (run-expect (cat target " " opt " compile")
          (list "build/alien" opt "--target" target "--file" src "--out-elf" out) "")
        (if (null runner)
          (progn (print (cat "[SKIP] " target " " opt " run: qemu-aarch64 not found")) t)
-         (run (cat target " " opt " run") (append runner (list out)) "W9B_X64_PEEP_CTZ_OK"))))
+         (run-expect (cat target " " opt " run") (append runner (list out)) "W9B_X64_PEEP_CTZ_OK"))))
 
 ;; Execute full disassembly, ctz/clz edge-case, and multi-target parity suite inside a temporary directory.
 (def- run-suite ((tmp str)) -> bool (!io !fs !exec)
@@ -186,12 +174,12 @@
            (edg (check-ctz-edges tmp))
            (x1 (linux-mode src o1 "x86-64-linux" "-O1" native-runner))
            (x2 (linux-mode src o2 "x86-64-linux" "-O2" native-runner))
-           (gc (and x2 (run "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))
+           (gc (and x2 (run-expect "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))
            (a1 (linux-mode src a64 "aarch64-linux" "-O1" arm-runner))
            (a2 (linux-mode src a64 "aarch64-linux" "-O2" arm-runner))
            (agc (if (null arm-runner)
                   (progn (print "[SKIP] AArch64 GC64K: qemu-aarch64 not found") t)
-                  (and a2 (run "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))))
+                  (and a2 (run-expect "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))))
       (and dis edg x1 x2 gc a1 a2 agc))))
 
 ;; Entrypoint: clean up temporary files on pass, retain on failure for diagnosis.

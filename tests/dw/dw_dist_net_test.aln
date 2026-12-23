@@ -9,6 +9,7 @@
 (import dw.dist_net :as dn)
 (import dw.lakehouse :as lh)
 (import dw.server_wire :as sw)
+(import dw_test_helpers :as th)
 
 ;; Assert predicate holds or raise descriptive error.
 (def- assert-true ((ok bool) (msg str)) -> bool
@@ -19,19 +20,9 @@
   (let* ((cols (s/dw-pvec-from-list
                  (list (s/make-dwcoldef "id" (s/DwI64) nil)
                        (s/make-dwcoldef "val" (s/DwF64) nil))))
-         (sc (match (s/dw-make-schema "metrics" cols (s/dw-pvec-from-list nil))
-               ((res/Ok v) v)
-               ((res/Err e) (error (cat "schema err: " (s/dw-err-msg e))))))
-         (iv (let* (((v !i64-vec) (i64-vec-make 3 0))
-                    ((v1 !i64-vec) (i64-vec-set v 0 10))
-                    ((v2 !i64-vec) (i64-vec-set v1 1 20))
-                    ((v3 !i64-vec) (i64-vec-set v2 2 30)))
-               v3))
-         (fv (let* (((v !f64-vec) (f64-vec-make 3 0.0))
-                    ((v1 !f64-vec) (f64-vec-set v 0 1.5))
-                    ((v2 !f64-vec) (f64-vec-set v1 1 2.5))
-                    ((v3 !f64-vec) (f64-vec-set v2 2 3.5)))
-               v3))
+         (sc (th/ok-or-ctx (s/dw-make-schema "metrics" cols (s/dw-pvec-from-list nil)) "schema err"))
+         (iv (i64-vec-from-list (list 10 20 30)))
+         (fv (f64-vec-from-list (list 1.5 2.5 3.5)))
          (st (c/dw-stripe-from-chunks (s/dw-sbbf-make-table) sc (s/dw-pvec-from-list (list (c/make-dwchunk 3 (s/dw-pvec-from-list (list (c/ChunkI64 iv nil) (c/ChunkF64 fv nil)))))) 4)))
     (c/dw-table-from-stripes sc (s/dw-pvec-from-list (list st)))))
 
@@ -235,10 +226,6 @@
               (assert-true (res/ok-p alive-q1) "worker stays alive after non-fixnum Q1 frame")
               (assert-true (res/ok-p st-ok) "worker stops cleanly")))))))
 
-;; Repeat string s n times into sb for server_wire header-count / frame-size regression tests.
-(def- rep-sw-str ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-sw-str s (fx- n 1) (strbuf-push-str! sb s))))
-
 ;; Verify dw.server_wire rejects HTTP trailing-body smuggling, body without Content-Length, >64 headers, and >max-frame ALNR.
 (def- test-server-wire-smuggle-and-frame-cap ((tbl c/DwTable)) -> bool !io
   (let* ((tok "0123456789abcdef0123456789abcdef")
@@ -249,10 +236,10 @@
                              "\r\nContent-Length: 0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n"))))
          (r-nocl (cdr (sw/dw-http-handle-request wcat
                         (cat "GET /health HTTP/1.1\r\nAuthorization: Bearer " tok "\r\n\r\nextra"))))
-         (h65 (rep-sw-str "X-Pad: 1\r\n" 65 (strbuf-new 700)))
+         (h65 (th/repeat-str "X-Pad: 1\r\n" 65))
          (r-h65 (cdr (sw/dw-http-handle-request wcat
                        (cat "GET /health HTTP/1.1\r\nAuthorization: Bearer " tok "\r\n" h65 "\r\n"))))
-         (big-pay (rep-sw-str "A" 1200 (strbuf-new 1200)))
+         (big-pay (th/repeat-str "A" 1200))
          (r-big (cdr (sw/dw-alnr-handle-frame wcat (sw/dw-alnr-encode-frame (sw/ALNR-OP-PING) tok big-pay))))
          (big-dec (sw/dw-alnr-decode-reply r-big)))
     (and (assert-true (string-eq-at r-smug 0 "HTTP/1.1 400 ") "HTTP trailing-body smuggling rejected 400")

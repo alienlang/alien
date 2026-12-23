@@ -48,6 +48,7 @@
 (import mvc.auth_mfa_core :as mf)
 (import mvc.auth_session :as as)
 (import mvc.auth_flows :as af)
+(import mvc_test_kit :only (chk must has-p bs u32 ok-p))
 
 ;; The seven auth tables at ids 900..906.
 (af/defauth-tables AuthTables :base-table-id 900)
@@ -129,17 +130,6 @@
   (:post "/app/role" (AppCtrl role) :as role :format :json)
   (:get "/auth/session-ctx" (CtxAuthCtrl session) :as auth-session-ctx :format :json)
   (:get "/admin" (AuthAdmin index) :as admin-home))
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Fixture: boot, per-request AuthRt, browser state
@@ -239,9 +229,6 @@
 ;; 2. Software P-256 authenticator
 ;; ---------------------------------------------------------------------------
 
-;; Bytes from a list of byte values.
-(def- bs ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
-
 ;; base64url without padding.
 (def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
 
@@ -250,9 +237,6 @@
 
 ;; Authenticator n.
 (def- authn ((n str)) -> Authn (make-authn (crypto/sha256 (cat "cred:" n)) (crypto/sha256 (cat "priv:" n))))
-
-;; u32 big-endian.
-(def- u32 ((n i64)) -> str (bs (list (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 8) 255) (fxand n 255))))
 
 ;; clientDataJSON for the options' challenge.
 (def- cdj ((e Env) (typ str) (opts str)) -> str
@@ -748,9 +732,6 @@
 
 ;; True iff r is Err st.
 (def- (err-is a) ((r (res/Result a i64)) (st i64)) -> bool (match r ((res/Err x) (fx= x st)) (_ nil)))
-
-;; True iff r is Ok.
-(def- (ok-p a b) ((r (res/Result a b))) -> bool (match r ((res/Ok _) t) (_ nil)))
 
 ;; Lockout step 5 (section 5.5): a success write whose CAS lost to an interleaved guess's charge is retried once
 ;; against the new version without any refund; the attempt-kind fences (TOTP: last step, totp-gen; recovery: rc-gen,

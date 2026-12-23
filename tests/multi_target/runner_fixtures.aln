@@ -1,17 +1,82 @@
-;;; Shared executable lookup and WASI fixtures for multi-target parity tests.
+;;; Shared executable lookup, WASI fixtures, and str-free text/report helpers for multi-target parity tests.
+;;; Keep this module --strict-types clean and free of the str import: strict suites import it. Gradual and
+;;; str-dependent helpers live in mt_test_helpers.
 
 (module runner_fixtures
   (import sh :as sh)
-  (export safe-home-bin wasi-runner-js wasi-buffered-runner-js)
+  (export safe-exe-under safe-home-exe safe-home-bin safe-home-glob safe-path-exe command-v-or-home llvm-bin-or-home
+    wasi-runner-js wasi-buffered-runner-js has-substr-p count-substr-from trim-trailing-crlf chk-indented)
+
+  ;; First `home/rel` among `rels`, in order, that passes sh/safe-exe-p, or nil unless `home` is absolute.
+  (def safe-exe-under ((home (? str)) (rels (list str))) -> (? str) (!fs-ro !exec)
+    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)) (null rels))
+      nil
+      (let ((p (sh/path-join home (car rels))))
+        (if (sh/safe-exe-p p) p (safe-exe-under home (cdr rels))))))
+
+  ;; First vetted `$HOME/rel` among `rels` (user-owned, not other-writable), or nil unless HOME is absolute.
+  (def safe-home-exe ((rels (list str))) -> (? str) (!fs-ro !exec)
+    (safe-exe-under (sh/getenv "HOME") rels))
 
   ;; Probe user-owned executable paths without accepting a relative HOME.
   (def safe-home-bin ((bin-name str)) -> (? str) (!fs-ro !exec)
+    (safe-home-exe (list (cat "bin/" bin-name) (cat ".local/bin/" bin-name))))
+
+  ;; First newline-terminated path in `out` from byte `i` that passes sh/safe-exe-p, or nil.
+  (def- first-safe-line ((out str) (i i64)) -> (? str) (!fs-ro !exec)
+    (let ((e (string-find out "\n" i)))
+      (if (fx< e 0)
+        nil
+        (let ((p (sub out i e)))
+          (if (sh/safe-exe-p p) p (first-safe-line out (fx+ e 1)))))))
+
+  ;; First vetted match of the `$HOME`-relative shell globs `pats` (pattern, then glob order), or nil.
+  (def safe-home-glob ((pats (list str))) -> (? str) (!fs-ro !exec)
     (let ((home (sh/getenv "HOME")))
       (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
         nil
-        (let ((p1 (cat home (cat "/bin/" bin-name)))
-              (p2 (cat home (cat "/.local/bin/" bin-name))))
-          (cond ((sh/safe-exe-p p1) p1) ((sh/safe-exe-p p2) p2) (t nil))))))
+        (let* ((script "h=$1; shift; for p in \"$@\"; do for f in \"$h\"/$p; do [ -x \"$f\" ] && printf '%s\\n' \"$f\"; done; done")
+               (r (sys-exec (append (list "/bin/sh" "-c" script "_" home) pats) "")))
+          (first-safe-line (at r 1) 0)))))
+
+  ;; Index of the `:` that ends the PATH entry starting at byte `i`, or `(len p)`.
+  (def- path-entry-end ((p str) (i i64)) -> i64
+    (if (and (fx< i (len p)) (not (fx= (byte p i) 58)))
+      (path-entry-end p (fx+ i 1))
+      i))
+
+  ;; First `dir/name` passing sh/safe-exe-p over the absolute entries of `p` from byte `i`, in order, or nil.
+  (def- scan-path ((p str) (name str) (i i64)) -> (? str) (!fs-ro !exec)
+    (if (fx>= i (len p))
+      nil
+      (let* ((e (path-entry-end p i))
+             (dir (sub p i e))
+             (cand (if (or (fx= (len dir) 0) (not (fx= (byte dir 0) 47))) "" (cat dir "/" name))))
+        (if (sh/safe-exe-p cand) cand (scan-path p name (fx+ e 1))))))
+
+  ;; Vetted `command -v name` over PATH (a rejected hit falls through), or nil. PATH is split here, not by a
+  ;; line-framed shell listing, so a directory name may hold newlines.
+  (def safe-path-exe ((name str)) -> (? str) (!fs-ro !exec)
+    (let ((p (sh/getenv "PATH")))
+      (if (stringp p) (scan-path p name 0) nil)))
+
+  ;; `hit` when present, else the first vetted `$HOME/rel` among `rels`, else "".
+  (def- hit-or-home ((hit (? str)) (rels (list str))) -> str (!fs-ro !exec)
+    (if (null hit)
+      (let ((h (safe-home-exe rels)))
+        (if (null h) "" h))
+      hit))
+
+  ;; Vetted PATH hit for `name`, else the first vetted `$HOME/rel` among `rels`, else "".
+  (def command-v-or-home ((name str) (rels (list str))) -> str (!fs-ro !exec)
+    (hit-or-home (safe-path-exe name) rels))
+
+  ;; Vetted PATH hit for `name`, else executable `/opt/llvm/bin/name`, else a vetted `$HOME/bin/name`, else "".
+  (def llvm-bin-or-home ((name str)) -> str (!fs-ro !exec)
+    (let* ((hit (safe-path-exe name))
+           (llvm (cat "/opt/llvm/bin/" name)))
+      (hit-or-home (if (and (null hit) (fx= (car (sys-exec (list "test" "-x" llvm) "")) 0)) llvm hit)
+        (list (cat "bin/" name)))))
 
   ;; WASI fixture for Node and Bun with separate stdout and stderr.
   (def wasi-runner-js () -> str
@@ -75,4 +140,32 @@
         "const { instance } = await WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi });"
         "mem = instance.exports.memory; instance.exports._start();"
         "process.stdout.write(Buffer.concat(chunks));")
-      "\n")))
+      "\n"))
+
+  ;; True when `needle` occurs in `haystack`.
+  (def has-substr-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Count non-overlapping occurrences of `needle` in `hay` from `pos`, added to `acc` (`acc` for an empty needle).
+  (def count-substr-from ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (if (fx= (len needle) 0)
+      acc
+      (let ((idx (string-find hay needle pos)))
+        (if (fx< idx 0) acc (count-substr-from hay needle (fx+ idx (len needle)) (fx+ acc 1))))))
+
+  ;; End of `s[0..i)` after skipping trailing CR/LF bytes.
+  (def- crlf-end ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (or (fx= (byte s (fx- i 1)) 10) (fx= (byte s (fx- i 1)) 13)))
+      (crlf-end s (fx- i 1))
+      i))
+
+  ;; Strip trailing CR/LF bytes from command output in O(n) with at most one slice.
+  (def trim-trailing-crlf ((s str)) -> str
+    (let ((e (crlf-end s (len s))))
+      (if (fx= e (len s)) s (sub s 0 e))))
+
+  ;; Print an indented PASS or `FAIL name: detail` line and return 0 on pass or 1 on fail.
+  (def chk-indented ((name str) (ok bool) (detail str)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) 0)
+      (progn (print (cat "  [FAIL] " name ": " detail)) 1))))

@@ -19,6 +19,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (disasm-fn-slice))
 
 ;; Print PASS or abort with a diagnostic.
 (def- os-chk ((name str) (ok bool)) -> bool (!io !try)
@@ -673,19 +675,6 @@
                    (str (car iwc)) " B loop=" (str (cdr iwc)) " vs O2=" (str (car io2)) " B loop=" (str (cdr io2)) ")")
         (and (fx> (car iwc) 0) (cdr iwc) (not (cdr io2)) (fx< (car iwc) (car io2)))))))
 
-;; Count occurrences of substring `sub` in string `s`.
-(def- os-count-substr ((s str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find s needle pos)))
-    (if (fx< hit 0) acc (os-count-substr s needle (fx+ hit (len needle)) (fx+ acc 1)))))
-
-;; Extract disassembly slice of function `<fn>:` from `objdump -d` output.
-(def- os-fn-disasm ((d str) (fn str)) -> str
-  (let* ((hdr (cat "<" fn ">:"))
-         (p0 (string-find d hdr 0)))
-    (if (fx< p0 0) ""
-      (let ((p1 (string-find d "\n\n" p0)))
-        (if (fx< p1 0) (sub d p0 (len d)) (sub d p0 p1))))))
-
 ;; Wave B1 AArch64 size & codegen regression guard:
 ;; 1) Multi-value Result framed epilogue tail-merging (7-arm Ok/Err collapses to <=4 MV pubs + live qemu parity).
 ;; 2) Live-r cset+cmp0+csel fusion, redundant duplicate cmp elision, MRS NZCV preservation, and ret-block dedup.
@@ -732,19 +721,19 @@
       t)
     (if (not (null objd))
       (let* ((dm (os-run (list objd "-d" mv-elf)))
-             (mv-pubs (fx+ (os-count-substr dm "str\tx16, [x28, #0xd8]" 0 0)
-                           (os-count-substr dm "str\tx16, [x28, #216]" 0 0))))
+             (mv-pubs (fx+ (count-substr-from dm "str\tx16, [x28, #0xd8]" 0 0)
+                           (count-substr-from dm "str\tx16, [x28, #216]" 0 0))))
         (os-chk (cat "AArch64 7-arm MV Result parse-k merges MV epilogues (str x16,[x28,#216] count=" (str mv-pubs) " <= 4)")
           (and (fx>= mv-pubs 1) (fx<= mv-pubs 4))))
       t)
     (os-run (list alien "--target" "aarch64-none" "-O2" "--leaf-align" "4" "--file" "bench/alien_s/leaves.aln" "--out-obj" lv-obj))
     (if (not (null objd))
       (let* ((dl (os-run (list objd "-d" lv-obj)))
-             (cb (os-fn-disasm dl "cmp_bytes"))
-             (se (os-fn-disasm dl "scan_dec_exp"))
-             (eq (os-fn-disasm dl "eq_bytes"))
-             (s-rets (os-count-substr se "\tret" 0 0))
-             (e-rets (os-count-substr eq "\tret" 0 0)))
+             (cb (disasm-fn-slice dl "cmp_bytes"))
+             (se (disasm-fn-slice dl "scan_dec_exp"))
+             (eq (disasm-fn-slice dl "eq_bytes"))
+             (s-rets (count-substr-from se "\tret" 0 0))
+             (e-rets (count-substr-from eq "\tret" 0 0)))
         (os-chk (cat "AArch64 cmp_bytes fuses live-r cset+cmp0+csel & drops dup cmp")
           (and (fx> (len cb) 0)
                (s/contains cb "csel\tx5, x1, x3, lt")
@@ -764,10 +753,10 @@
       (let ((eh (os-run (list dwd "--eh-frame" dsp-g-obj)))
             (df (os-run (list dwd "--debug-frame" dsp-g-obj))))
         (os-chk "AArch64 freestanding -Os -g guard slow-path keeps x30 recoverable in .eh_frame & .debug_frame"
-          (and (fx>= (os-count-substr eh "CFA=WSP+16: W29=[CFA-16], W30=[CFA-8]" 0 0) 6)
+          (and (fx>= (count-substr-from eh "CFA=WSP+16: W29=[CFA-16], W30=[CFA-8]" 0 0) 6)
                (s/contains eh "CFA=WSP: W30=same")
                (not (s/contains eh "W30=undefined")) (not (s/contains eh "LR=undefined"))
-               (fx>= (os-count-substr df "CFA=WSP+16: W29=[CFA-16], W30=[CFA-8]" 0 0) 6)
+               (fx>= (count-substr-from df "CFA=WSP+16: W29=[CFA-16], W30=[CFA-8]" 0 0) 6)
                (s/contains df "CFA=WSP: W30=same")
                (not (s/contains df "W30=undefined")) (not (s/contains df "LR=undefined")))))
       t)
@@ -837,10 +826,10 @@
       (let* ((n-os (os-run (list nm o-os)))
              (n-osg (os-run (list nm o-osg)))
              (n-o2 (os-run (list nm o-o2)))
-             (xen-os (os-count-substr n-os " xen_" 0 0))
-             (xen-osg (os-count-substr n-osg " xen_" 0 0))
-             (xen-o2 (os-count-substr n-o2 " xen_" 0 0))
-             (xclo-o2 (os-count-substr n-o2 " xclo_" 0 0))
+             (xen-os (count-substr-from n-os " xen_" 0 0))
+             (xen-osg (count-substr-from n-osg " xen_" 0 0))
+             (xen-o2 (count-substr-from n-o2 " xen_" 0 0))
+             (xclo-o2 (count-substr-from n-o2 " xclo_" 0 0))
              (n-o2-nl (cat n-o2 "\n"))
              (has-lam1 (s/contains n-o2-nl " xfn_lam_1\n"))
              (want-xclo (if has-lam1 3 2)))
@@ -864,8 +853,8 @@
              (p-rdg-end (if (fx< p-rdg 0) -1 (string-find r-osg "\nRelocation section" (fx+ p-rdg 1))))
              (rd-os (if (fx< p-rd 0) "" (sub r-os p-rd (if (fx< p-rd-end 0) (len r-os) p-rd-end))))
              (rd-osg (if (fx< p-rdg 0) "" (sub r-osg p-rdg (if (fx< p-rdg-end 0) (len r-osg) p-rdg-end))))
-             (n-os (os-count-substr rd-os "R_AARCH64_ABS64" 0 0))
-             (n-osg (os-count-substr rd-osg "R_AARCH64_ABS64" 0 0))
+             (n-os (count-substr-from rd-os "R_AARCH64_ABS64" 0 0))
+             (n-osg (count-substr-from rd-osg "R_AARCH64_ABS64" 0 0))
              (d-os (os-run (list readelf "-x" ".data" o-os)))
              (d-osg (os-run (list readelf "-x" ".data" o-osg))))
         (os-chk (cat "AArch64 --lib -Os drops BTBL2 marker (0x42544143) & .rela.data relocs (" (str n-os) " vs -Os -g " (str n-osg) ")")
@@ -911,9 +900,9 @@
          (al-o2 (cat dir "/b2_alloc_o2.a64"))
          (al-os (cat dir "/b2_alloc_os.a64")))
     (os-chk "AArch64 deep-frame epilogue merge merges paired sub+ldr restores and never swallows non-restore sub (negative control)"
-      (and (fx= (os-count-substr dp-ok "(sub-i 25 29 312)" 0 0) 1)
-           (fx= (os-count-substr dp-ok "(sub-i 17 29 320)" 0 0) 1)
-           (fx= (os-count-substr dp-neg "(sub-i 25 29 312)" 0 0) 2)))
+      (and (fx= (count-substr-from dp-ok "(sub-i 25 29 312)" 0 0) 1)
+           (fx= (count-substr-from dp-ok "(sub-i 17 29 320)" 0 0) 1)
+           (fx= (count-substr-from dp-neg "(sub-i 25 29 312)" 0 0) 2)))
     (write-file al-src
       (cat "(def mk-once ((x i64)) -> any\n"
            "  (cond\n"
@@ -952,10 +941,10 @@
       (if (not (null objd))
         (let* ((d2 (os-run (list objd "-d" o2-obj)))
                (ds (os-run (list objd "-d" os-obj)))
-               (o2-once (os-fn-disasm d2 "xfn_1"))
-               (os-once (os-fn-disasm ds "xfn_1"))
-               (os-loop (os-fn-disasm ds "xfn_2"))
-               (os-nest (os-fn-disasm ds "xfn_3")))
+               (o2-once (disasm-fn-slice d2 "xfn_1"))
+               (os-once (disasm-fn-slice ds "xfn_1"))
+               (os-loop (disasm-fn-slice ds "xfn_2"))
+               (os-nest (disasm-fn-slice ds "xfn_3")))
           (os-chk (cat "AArch64 -Os non-loop l.alloc uses direct bl rt_alloc (no cmp x16,x26) and shrinks (" (str (len os-once)) " < " (str (len o2-once)) ")")
             (and (fx> (len os-once) 0) (fx> (len o2-once) 0)
                  (s/contains os-once "<rt_alloc>")

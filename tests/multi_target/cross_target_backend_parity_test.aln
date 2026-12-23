@@ -13,57 +13,8 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Return env var value when non-empty, else fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory and file name.
-(def- jp ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Print one PASS/FAIL line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Validate an explicit override path (absolute via sh/safe-exe-p, or bare name via sh/which).
-(def- safe-override ((ov (? str))) -> (? str) (!fs-ro !exec)
-  (cond
-    ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
-    ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
-    (t (sh/which ov))))
-
-;; Probe `$HOME/bin/<name>` and `$HOME/.local/bin/<name>` strictly via `sh/safe-exe-p` (owner + not other-writable).
-(def- safe-home-bin ((bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((home (sh/getenv "HOME")))
-    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
-      nil
-      (let ((p1 (cat home (cat "/bin/" bin-name)))
-            (p2 (cat home (cat "/.local/bin/" bin-name))))
-        (cond
-          ((sh/safe-exe-p p1) p1)
-          ((sh/safe-exe-p p2) p2)
-          (t nil))))))
-
-;; Locate a JS runtime (node or bun) via validated env override, sh/which, or safe $HOME/{bin,.local/bin}.
-(def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((ov (safe-override (sh/getenv env-name))))
-    (if (not (null ov))
-      ov
-      (let ((w (sh/which bin-name)))
-        (if (not (null w)) w (safe-home-bin bin-name))))))
-
-;; Locate qemu-aarch64 via validated QEMU_AARCH64, sh/find-qemu-aarch64, sh/which, or safe $HOME/{bin,.local/bin}.
-(def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let ((ov (safe-override (sh/getenv "QEMU_AARCH64"))))
-    (if (not (null ov))
-      ov
-      (let ((q0 (sh/find-qemu-aarch64)))
-        (if (not (null q0))
-          q0
-          (let ((w (sh/which "qemu-aarch64")))
-            (if (not (null w)) w (safe-home-bin "qemu-aarch64"))))))))
+(import runner_fixtures :only (wasi-runner-js))
+(import mt_test_helpers :only (ck400 env-or find-js-rt find-qemu join-path))
 
 ;; Return path `p` when it passes `sh/safe-exe-p` and its `-i` output lists `arch-tok`, else nil.
 (def- od-arch-ok ((p (? str)) (arch-tok str)) -> (? str) (!fs-ro !exec)
@@ -84,38 +35,6 @@
 (def- find-x64-objdump () -> (? str) (!fs-ro !exec)
   (let ((c1 (od-arch-ok "/usr/local/bin/objdump" "x86-64")))
     (if (not (null c1)) c1 (od-arch-ok (sh/which "objdump") "x86-64"))))
-
-;; Minimal pure JS WASI runner for Node and Bun.
-(def- wasi-runner-js () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const bytes = fs.readFileSync(process.argv[2]);\n"
-    "let mem = null; const out = [];\n"
-    "const wasi = {\n"
-    "  args_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
-    "  args_get(){ return 0; },\n"
-    "  environ_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
-    "  environ_get(){ return 0; },\n"
-    "  fd_write(fd,iovs,len,nwr){\n"
-    "    const dv=new DataView(mem.buffer); let tot=0;\n"
-    "    for(let i=0;i<len;i++){\n"
-    "      const p=dv.getUint32(iovs+i*8,true), l=dv.getUint32(iovs+i*8+4,true);\n"
-    "      if(fd===1) out.push(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
-    "      else if(fd===2) process.stderr.write(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
-    "      tot+=l;\n"
-    "    }\n"
-    "    dv.setUint32(nwr,tot,true); return 0;\n"
-    "  },\n"
-    "  fd_read(){ return 8; }, fd_close(){ return 0; }, fd_fdstat_get(){ return 8; }, fd_seek(){ return 0; },\n"
-    "  fd_prestat_get(){ return 8; }, fd_prestat_dir_name(){ return 8; },\n"
-    "  clock_time_get(id,p,outp){ new DataView(mem.buffer).setBigUint64(outp,1000000n,true); return 0; },\n"
-    "  random_get(buf,len){ new Uint8Array(mem.buffer,buf,len).fill(7); return 0; },\n"
-    "  proc_exit(code){ process.stdout.write(out.join('')); process.exit(code); },\n"
-    "};\n"
-    "const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), { wasi_snapshot_preview1: wasi });\n"
-    "mem = inst.exports.memory;\n"
-    "inst.exports._start();\n"
-    "process.stdout.write(out.join(''));\n"))
 
 ;; JS Wasm bytecode verifier strictly scoped to named user functions parsed via Section 2 (imports) and
 ;; Section 0 custom `name` subsection 1, explicitly excluding `xa_init_program` and binding every check
@@ -707,7 +626,7 @@
            (body (get-or bm fnm ""))
            (ok (and (fx> (len body) 0) (any-needle-p body ns))))
       (check-fn-any-pats prefix bm (cdr checks)
-        (fx+ fails (ck ok (cat prefix (cat fnm (cat ": " lbl)))
+        (fx+ fails (ck400 ok (cat prefix (cat fnm (cat ": " lbl)))
                      (if (fx= (len body) 0) (cat "missing symbol <" (cat fnm ">")) (string-join ns " | "))))))))
 
 ;; Run x86-64 function-scoped `objdump -d` native codegen verification (`-O2 -g`, byte-identical to `-O2`);
@@ -715,16 +634,16 @@
 (def- run-x64-disasm-checks ((alien str) (src str) (dir str) (od (? str))) -> (pair i64 i64) (!io !fs !exec)
   (if (null od)
     (progn (print "[SKIP] x86-64 user-function objdump proof: x86-64 objdump not found") (cons 0 1))
-    (let* ((x2o (jp dir "parity_x64_o2.o"))
+    (let* ((x2o (join-path dir "parity_x64_o2.o"))
            (co (sys-exec (list alien "-O2" "-g" "--target" "x86-64-linux" "--out-obj" x2o "--file" src) ""))
            (rd (if (fx= (nth 0 co) 0) (sys-exec (list od "-d" x2o) "") co)))
       (if (not (fx= (nth 0 rd) 0))
-        (cons (ck nil "x86-64 objdump -d" (nth 2 rd)) 0)
+        (cons (ck400 nil "x86-64 objdump -d" (nth 2 rd)) 0)
         (let* ((bm (car (extract-elf-fn-bodies (nth 1 rd) t)))
                (u8r (get-or bm "u8-red-sum" ""))
-               (f0 (fx+ (ck (and (has bm "mask16-ops") (has bm "sw512"))
+               (f0 (fx+ (ck400 (and (has bm "mask16-ops") (has bm "sw512"))
                           "x86-64 -O2 -g named user-fn symbols present" "missing named user symbols")
-                        (ck (disasm-has-line-pair u8r "\tpsadbw " "%xmm")
+                        (ck400 (disasm-has-line-pair u8r "\tpsadbw " "%xmm")
                           "x86-64 -O2 fn disasm: u8-red-sum: non-v SSE2 psadbw %xmm (for ALIEN_NO_AVX512=1 ALIEN_NO_AVX2=1)" u8r)))
                (f1 (check-fn-any-pats "x86-64 -O2 fn disasm: " bm
                      '(("bit-mix" "popcnt" "popcnt")
@@ -751,19 +670,19 @@
 ;; Run all Wasm32 checks (compile -O1/-O2/GC64K, Node/Bun execution, user-function-scoped bytecode proofs);
 ;; returns `(cons fails skips)`.
 (def- run-wasm-checks ((alien str) (src str) (dir str) (base-out str) (node (? str)) (bun (? str))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((w1 (jp dir "parity_o1.wasm"))
-         (w2 (jp dir "parity_o2.wasm"))
-         (wgc (jp dir "parity_gc64k.wasm"))
-         (runner (jp dir "run_wasi.mjs"))
-         (scanner (jp dir "scan_wasm.mjs"))
+  (let* ((w1 (join-path dir "parity_o1.wasm"))
+         (w2 (join-path dir "parity_o2.wasm"))
+         (wgc (join-path dir "parity_gc64k.wasm"))
+         (runner (join-path dir "run_wasi.mjs"))
+         (scanner (join-path dir "scan_wasm.mjs"))
          (_w1 (write-file runner (wasi-runner-js)))
          (_w2 (write-file scanner (wasm-scan-js)))
          (c1 (sys-exec (list alien "-O1" "--target" "wasm32-wasi" "--out-obj" w1 "--file" src) ""))
          (c2 (sys-exec (list alien "-O2" "--target" "wasm32-wasi" "--out-obj" w2 "--file" src) ""))
          (c3 (sys-exec (list alien "-O2" "--gc-size" "65536" "--target" "wasm32-wasi" "--out-obj" wgc "--file" src) ""))
-         (f0 (fx+ (ck (fx= (nth 0 c1) 0) "compile wasm32 -O1" (nth 2 c1))
-                  (fx+ (ck (fx= (nth 0 c2) 0) "compile wasm32 -O2" (nth 2 c2))
-                       (ck (fx= (nth 0 c3) 0) "compile wasm32 -O2 GC64K" (nth 2 c3))))))
+         (f0 (fx+ (ck400 (fx= (nth 0 c1) 0) "compile wasm32 -O1" (nth 2 c1))
+                  (fx+ (ck400 (fx= (nth 0 c2) 0) "compile wasm32 -O2" (nth 2 c2))
+                       (ck400 (fx= (nth 0 c3) 0) "compile wasm32 -O2 GC64K" (nth 2 c3))))))
     (if (fx> f0 0)
       (cons f0 0)
       (let* ((nr (if (null node)
@@ -776,17 +695,17 @@
                      (if (fx= (nth 0 sc) 0) (print (cat "  wasm32 -O2 user-fn bytecode: " (s/trim (nth 1 sc)))) nil)
                      (cons
                        (fx+ f0
-                         (fx+ (ck (and (fx= (nth 0 r1) 0) (equal o1 base-out)) "wasm32 -O1 (Node) == x86-64 -O1" o1)
-                              (fx+ (ck (and (fx= (nth 0 r2) 0) (equal o2 base-out)) "wasm32 -O2 (Node) == x86-64 -O1" o2)
-                                   (fx+ (ck (and (fx= (nth 0 r3) 0) (equal o3 base-out)) "wasm32 -O2 GC64K (Node) == x86-64 -O1" o3)
-                                        (ck (fx= (nth 0 sc) 0) "wasm32 -O2 user-fn native bytecode (sw512 br_table/load{8,16,32}_u/rotl/rotr/f32/SIMD128)" (nth 2 sc))))))
+                         (fx+ (ck400 (and (fx= (nth 0 r1) 0) (equal o1 base-out)) "wasm32 -O1 (Node) == x86-64 -O1" o1)
+                              (fx+ (ck400 (and (fx= (nth 0 r2) 0) (equal o2 base-out)) "wasm32 -O2 (Node) == x86-64 -O1" o2)
+                                   (fx+ (ck400 (and (fx= (nth 0 r3) 0) (equal o3 base-out)) "wasm32 -O2 GC64K (Node) == x86-64 -O1" o3)
+                                        (ck400 (fx= (nth 0 sc) 0) "wasm32 -O2 user-fn native bytecode (sw512 br_table/load{8,16,32}_u/rotl/rotr/f32/SIMD128)" (nth 2 sc))))))
                        0))))
              (f1 (car nr)) (sk1 (cdr nr)))
         (if (null bun)
           (progn (print "[SKIP] wasm32 Bun execution: bun not found") (cons f1 (fx+ sk1 1)))
           (let* ((rb (sys-exec (list bun runner w2) ""))
                  (ob (s/trim (nth 1 rb))))
-            (cons (fx+ f1 (ck (and (fx= (nth 0 rb) 0) (equal ob base-out)) "wasm32 -O2 (Bun) == x86-64 -O1" ob)) sk1)))))))
+            (cons (fx+ f1 (ck400 (and (fx= (nth 0 rb) 0) (equal ob base-out)) "wasm32 -O2 (Bun) == x86-64 -O1" ob)) sk1)))))))
 
 ;; Verify strictly function-scoped AArch64 disassembly of `parity_a64_o2.o` (`-O2 -g`, byte-identical to `-O2`).
 (def- check-a64-user-disasm ((dis str) (fails i64)) -> i64 !io
@@ -798,12 +717,12 @@
          (rc-b (get-or bm "rot-const-one" ""))
          (rvl-b (get-or bm "rot-var-l" ""))
          (rvr-b (get-or bm "rot-var-r" ""))
-         (f0 (fx+ fails (ck (and (has bm "bzhi-u64") (has bm "u8-red-sum") (has bm "sw512"))
+         (f0 (fx+ fails (ck400 (and (has bm "bzhi-u64") (has bm "u8-red-sum") (has bm "sw512"))
                           "AArch64 -O2 -g named user-fn symbols present" "missing named user symbols")))
          (f1 (fx+ f0
-               (fx+ (ck (and (fx>= (string-find ubfx-b "\tlsr\tx0, x0, #58" 0) 0) (fx< (string-find ubfx-b "#0xff" 0) 0))
+               (fx+ (ck400 (and (fx>= (string-find ubfx-b "\tlsr\tx0, x0, #58" 0) 0) (fx< (string-find ubfx-b "#0xff" 0) 0))
                       "AArch64 -O2 fn disasm: ubfx-wide-only: lsr #58 with zero #0xff mask" ubfx-b)
-                    (fx+ (ck (and (or (and (or (fx>= (string-find bzhi-b "\tmov\tx16, #0xffffffffffffffff" 0) 0)
+                    (fx+ (ck400 (and (or (and (or (fx>= (string-find bzhi-b "\tmov\tx16, #0xffffffffffffffff" 0) 0)
                                                (fx>= (string-find bzhi-b "\tmov\tx16, #-0x1" 0) 0))
                                            (fx>= (string-find bzhi-b "\tlsl\tx16, x16," 0) 0))
                                       (and (or (fx>= (string-find bzhi-b "\tmov\tx17, #0xffffffffffffffff" 0) 0)
@@ -811,17 +730,17 @@
                                            (fx>= (string-find bzhi-b "\tlsl\tx16, x17," 0) 0)))
                                   (fx>= (string-find bzhi-b "\tbic\t" 0) 0))
                            "AArch64 -O2 fn disasm: bzhi-u64: movn #0 + lslv + bic" bzhi-b)
-                         (fx+ (ck (and (fx>= (string-find bt-b "\tlsr\tx16," 0) 0)
+                         (fx+ (ck400 (and (fx>= (string-find bt-b "\tlsr\tx16," 0) 0)
                                        (or (fx>= (string-find bt-b "\ttbz\tw16, #0," 0) 0)
                                            (fx>= (string-find bt-b "\ttbnz\tw16, #0," 0) 0)))
                                 "AArch64 -O2 fn disasm: bittest-u64-br: lsr x16 + tbz/tbnz w16, #0" bt-b)
-                              (fx+ (ck (disasm-has-line-pair m16-b "\tmovi\tv" ".16b, #0x2a")
+                              (fx+ (ck400 (disasm-has-line-pair m16-b "\tmovi\tv" ".16b, #0x2a")
                                      "AArch64 -O2 fn disasm: mask16-ops: movi v*.16b, #0x2a non-zero splat" m16-b)
-                                   (fx+ (ck (and (fx>= (string-find rvl-b "\tneg\tx16," 0) 0) (disasm-has-ror-kind rvl-b 0 nil))
+                                   (fx+ (ck400 (and (fx>= (string-find rvl-b "\tneg\tx16," 0) 0) (disasm-has-ror-kind rvl-b 0 nil))
                                           "AArch64 -O2 fn disasm: rot-var-l: neg + rorv" rvl-b)
-                                        (fx+ (ck (disasm-has-ror-kind rvr-b 0 nil)
+                                        (fx+ (ck400 (disasm-has-ror-kind rvr-b 0 nil)
                                                "AArch64 -O2 fn disasm: rot-var-r: rorv" rvr-b)
-                                             (ck (disasm-has-ror-kind rc-b 0 t)
+                                             (ck400 (disasm-has-ror-kind rc-b 0 t)
                                                "AArch64 -O2 fn disasm: rot-const-one: ror #imm (extr)" rc-b))))))))))
     (check-fn-any-pats "AArch64 -O2 fn disasm: " bm
       '(("bit-mix" "rbit (ctz)" "\trbit\t")
@@ -853,12 +772,12 @@
 (def- check-air-a64-objdump ((stbin str) (dir str) (od (? str))) -> (pair i64 i64) (!io !fs !exec)
   (if (null od)
     (progn (print "[SKIP] AArch64 AIR-L dyn_mem/zext_multi objdump pin: aarch64 objdump not found") (cons 0 1))
-    (let* ((a64-o (jp dir "air_pin_a64.o"))
+    (let* ((a64-o (join-path dir "air_pin_a64.o"))
            (ec (sys-exec (list stbin "--call" "xa-be-a64-emit-air-obj-file" "--args"
                                (cat "(" (format-sexp (air-dyn-mem-and-zext-src)) " " (format-sexp a64-o) ")")) ""))
            (rd (if (fx= (nth 0 ec) 0) (sys-exec (list od "-d" a64-o) "") ec)))
       (if (not (fx= (nth 0 rd) 0))
-        (cons (ck nil "AArch64 AIR-L dyn_mem/zext_multi emit+objdump" (nth 2 rd)) 0)
+        (cons (ck400 nil "AArch64 AIR-L dyn_mem/zext_multi emit+objdump" (nth 2 rd)) 0)
         (let* ((bm (car (extract-elf-fn-bodies (nth 1 rd) t)))
                (dmc (get-or bm "xfn_dyn_mem_copy" ""))
                (dms (get-or bm "xfn_dyn_mem_set" ""))
@@ -871,22 +790,22 @@
                               (fx< (string-find b "\tsxtw\t" 0) 0) (fx< (string-find b "\tuxtb\t" 0) 0)
                               (fx< (string-find b "\tuxth\t" 0) 0) (fx< (string-find b "\tuxtw\t" 0) 0)))))
           (cons
-            (fx+ (ck (and (fx>= (string-find dmc "\tsub\tx16, x0, x1" 0) 0)
+            (fx+ (ck400 (and (fx>= (string-find dmc "\tsub\tx16, x0, x1" 0) 0)
                           (fx>= (string-find dmc "\tand\tx16, x16, #0xffffffffffffff" 0) 0)
                           (fx>= (string-find dmc "\tcmp\tx16, #0x10" 0) 0)
                           (fx>= (string-find dmc "\tldp\tx16, x17, [x1]" 0) 0)
                           (fx>= (string-find dmc "\tstp\tx16, x17, [x0]" 0) 0))
                    "AArch64 AIR-L <xfn_dyn_mem_copy>: TBI-masked overlap guard + 16B ldp/stp dynamic l.memcpy" dmc)
-                 (fx+ (ck (fx>= (string-find dms "\tstp\tx3, x3, [x0]" 0) 0)
+                 (fx+ (ck400 (fx>= (string-find dms "\tstp\tx3, x3, [x0]" 0) 0)
                         "AArch64 AIR-L <xfn_dyn_mem_set>: 16B stp dynamic l.memset" dms)
-                      (fx+ (ck (and (fx> (len rm) 0) (fx< (string-find rm "\tldp\tx16, x17" 0) 0)
+                      (fx+ (ck400 (and (fx> (len rm) 0) (fx< (string-find rm "\tldp\tx16, x17" 0) 0)
                                     (fx< (string-find rm "\tstp\tx3, x3" 0) 0))
                              "AArch64 AIR-L <xfn_rt_dyn_mem>: runtime helper stays compact 8B loop" rm)
-                           (fx+ (ck (and (fx> (len omc) 0) (fx> (len oms) 0)
+                           (fx+ (ck400 (and (fx> (len omc) 0) (fx> (len oms) 0)
                                          (fx< (string-find omc "\tldp\tx16, x17" 0) 0)
                                          (fx< (string-find oms "\tstp\tx3, x3" 0) 0))
                                   "AArch64 AIR-L <xfn_os_dyn_mem_{copy,set}>: opt-size stays compact 8B loop" omc)
-                                (ck (and (or (fx>= (string-find zm "\tldrb\t" 0) 0) (fx>= (string-find zm "\tldurb\t" 0) 0))
+                                (ck400 (and (or (fx>= (string-find zm "\tldrb\t" 0) 0) (fx>= (string-find zm "\tldurb\t" 0) 0))
                                          (or (fx>= (string-find zm "\tldrh\t" 0) 0) (fx>= (string-find zm "\tldurh\t" 0) 0))
                                          (or (fx>= (string-find zm "\tldr\tw" 0) 0) (fx>= (string-find zm "\tldur\tw" 0) 0))
                                          (funcall no-ext zm))
@@ -903,40 +822,40 @@
       (let* ((ra (check-air-a64-objdump stbin dir od))
              (rq (if (null qemu)
                    (progn (print "[SKIP] AArch64 AIR-L dyn_mem overlap/bytes QEMU run: qemu-aarch64 not found") (cons 0 1))
-                   (let* ((airp (jp dir "air_pin_a64.air"))
-                          (elfp (jp dir "air_pin_a64.elf"))
+                   (let* ((airp (join-path dir "air_pin_a64.air"))
+                          (elfp (join-path dir "air_pin_a64.elf"))
                           (_wa (write-file airp (air-dyn-mem-and-zext-src)))
                           (ce (sys-exec (list stbin "--call" "xa-be-a64-air-elf-cli" "--" airp elfp) ""))
                           (_cm (if (fx= (nth 0 ce) 0) (sys-exec (list "chmod" "+x" elfp) "") ce))
                           (re (if (fx= (nth 0 ce) 0) (sys-exec (list qemu elfp) "") ce)))
-                     (cons (ck (fx= (nth 0 re) 0)
+                     (cons (ck400 (fx= (nth 0 re) 0)
                              "AArch64 AIR-L (QEMU): dyn_mem_copy bytes + untagged & TBI-tagged overlap == opt-size + zext_multi"
                              (cat "exit=" (cat (str (nth 0 re)) (cat " " (nth 2 re)))))
                            0))))
              (rw (if (null node)
                    (progn (print "[SKIP] Wasm32 AIR-L zext_multi pin: node not found") (cons 0 1))
-                   (let* ((wz (jp dir "air_pin_zext.wasm"))
-                          (wjs (jp dir "check_zext_multi.mjs"))
+                   (let* ((wz (join-path dir "air_pin_zext.wasm"))
+                          (wjs (join-path dir "check_zext_multi.mjs"))
                           (_w (write-file wjs (wasm-zext-multi-js)))
                           (ew (sys-exec (list stbin "--call" "xa-be-wasm-emit-zext-multi-file" "--args"
                                               (cat "(" (format-sexp (air-wasm-zext-multi-src)) " " (format-sexp wz) ")")) ""))
                           (rn (if (fx= (nth 0 ew) 0) (sys-exec (list node wjs wz) "") ew)))
                      (if (fx= (nth 0 rn) 0) (print (cat "  " (s/trim (nth 1 rn)))) nil)
-                     (cons (ck (fx= (nth 0 rn) 0) "Wasm32 AIR-L zext_multi: non-adjacent multi-use i64.load{8,16,32}_u + live unsigned run" (nth 2 rn)) 0)))))
+                     (cons (ck400 (fx= (nth 0 rn) 0) "Wasm32 AIR-L zext_multi: non-adjacent multi-use i64.load{8,16,32}_u + live unsigned run" (nth 2 rn)) 0)))))
         (cons (fx+ (car ra) (fx+ (car rq) (car rw))) (fx+ (cdr ra) (fx+ (cdr rq) (cdr rw))))))))
 
 ;; Run all AArch64 checks (compile -O1/-O2/GC64K + --verify-ir, QEMU parity, user-fn objdump proof);
 ;; returns `(cons fails skips)`.
 (def- run-a64-checks ((alien str) (src str) (dir str) (base-out str) (qemu (? str)) (od (? str))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((a1 (jp dir "parity_a64_o1"))
-         (a2 (jp dir "parity_a64_o2"))
-         (agc (jp dir "parity_a64_gc64k"))
+  (let* ((a1 (join-path dir "parity_a64_o1"))
+         (a2 (join-path dir "parity_a64_o2"))
+         (agc (join-path dir "parity_a64_gc64k"))
          (c1 (sys-exec (list alien "-O1" "--verify-ir" "--target" "aarch64-linux" "--out-elf" a1 "--file" src) ""))
          (c2 (sys-exec (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--out-elf" a2 "--file" src) ""))
          (c3 (sys-exec (list alien "-O2" "--gc-size" "65536" "--target" "aarch64-linux" "--out-elf" agc "--file" src) ""))
-         (f0 (fx+ (ck (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
-                  (fx+ (ck (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
-                       (ck (fx= (nth 0 c3) 0) "compile aarch64 -O2 GC64K" (nth 2 c3))))))
+         (f0 (fx+ (ck400 (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
+                  (fx+ (ck400 (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
+                       (ck400 (fx= (nth 0 c3) 0) "compile aarch64 -O2 GC64K" (nth 2 c3))))))
     (if (fx> f0 0)
       (cons f0 0)
       (let* ((qr (if (null qemu)
@@ -947,18 +866,18 @@
                           (o1 (s/trim (nth 1 r1))) (o2 (s/trim (nth 1 r2))) (o3 (s/trim (nth 1 r3))))
                      (cons
                        (fx+ f0
-                         (fx+ (ck (and (fx= (nth 0 r1) 0) (equal o1 base-out)) "aarch64 -O1 (QEMU) == x86-64 -O1" o1)
-                              (fx+ (ck (and (fx= (nth 0 r2) 0) (equal o2 base-out)) "aarch64 -O2 (QEMU) == x86-64 -O1" o2)
-                                   (ck (and (fx= (nth 0 r3) 0) (equal o3 base-out)) "aarch64 -O2 GC64K (QEMU) == x86-64 -O1" o3))))
+                         (fx+ (ck400 (and (fx= (nth 0 r1) 0) (equal o1 base-out)) "aarch64 -O1 (QEMU) == x86-64 -O1" o1)
+                              (fx+ (ck400 (and (fx= (nth 0 r2) 0) (equal o2 base-out)) "aarch64 -O2 (QEMU) == x86-64 -O1" o2)
+                                   (ck400 (and (fx= (nth 0 r3) 0) (equal o3 base-out)) "aarch64 -O2 GC64K (QEMU) == x86-64 -O1" o3))))
                        0))))
              (f1 (car qr)) (sk1 (cdr qr)))
         (if (null od)
           (progn (print "[SKIP] aarch64 user-fn objdump proof: aarch64 objdump not found") (cons f1 (fx+ sk1 1)))
-          (let* ((a2o (jp dir "parity_a64_o2.o"))
+          (let* ((a2o (join-path dir "parity_a64_o2.o"))
                  (co (sys-exec (list alien "-O2" "-g" "--target" "aarch64-linux" "--out-obj" a2o "--file" src) ""))
                  (rd (if (fx= (nth 0 co) 0) (sys-exec (list od "-d" a2o) "") co)))
             (if (not (fx= (nth 0 rd) 0))
-              (cons (fx+ f1 (ck nil "aarch64 objdump -d" (nth 2 rd))) sk1)
+              (cons (fx+ f1 (ck400 nil "aarch64 objdump -d" (nth 2 rd))) sk1)
               (cons (check-a64-user-disasm (nth 1 rd) f1) sk1))))))))
 
 ;; Main driver: compile and compare x86-64, AArch64, and Wasm32 outputs + function-scoped codegen proofs.
@@ -971,17 +890,17 @@
          (bun (find-js-rt "BUN" "bun"))
          (tmp (sh/mktemp-dir "alien-ct-parity")))
     (print "=== Cross-Target Backend Parity Suite (x86-64 / AArch64 NEON / Wasm32 SIMD128) ===")
-    (let* ((src (jp tmp "parity_workload.aln"))
+    (let* ((src (join-path tmp "parity_workload.aln"))
            (_w (write-file src (parity-workload-src)))
-           (x1 (jp tmp "parity_x64_o1"))
-           (x2 (jp tmp "parity_x64_o2"))
-           (xgc (jp tmp "parity_x64_gc64k"))
+           (x1 (join-path tmp "parity_x64_o1"))
+           (x2 (join-path tmp "parity_x64_o2"))
+           (xgc (join-path tmp "parity_x64_gc64k"))
            (cx1 (sys-exec (list alien "-O1" "--verify-ir" "--out-elf" x1 "--file" src) ""))
            (cx2 (sys-exec (list alien "-O2" "--verify-ir" "--out-elf" x2 "--file" src) ""))
            (cxgc (sys-exec (list alien "-O2" "--gc-size" "65536" "--out-elf" xgc "--file" src) ""))
-           (fx0 (fx+ (ck (fx= (nth 0 cx1) 0) "compile x86-64 -O1 --verify-ir" (nth 2 cx1))
-                     (fx+ (ck (fx= (nth 0 cx2) 0) "compile x86-64 -O2 --verify-ir" (nth 2 cx2))
-                          (ck (fx= (nth 0 cxgc) 0) "compile x86-64 -O2 GC64K" (nth 2 cxgc))))))
+           (fx0 (fx+ (ck400 (fx= (nth 0 cx1) 0) "compile x86-64 -O1 --verify-ir" (nth 2 cx1))
+                     (fx+ (ck400 (fx= (nth 0 cx2) 0) "compile x86-64 -O2 --verify-ir" (nth 2 cx2))
+                          (ck400 (fx= (nth 0 cxgc) 0) "compile x86-64 -O2 GC64K" (nth 2 cxgc))))))
       (if (fx> fx0 0)
         (progn (sh/rm-rf tmp) 1)
         (let* ((rx1 (sys-exec (list x1) ""))
@@ -993,10 +912,10 @@
                (ox2s (s/trim (nth 1 rx2s)))
                (oxgc (s/trim (nth 1 rxgc)))
                (fx1 (fx+ fx0
-                      (fx+ (ck (and (fx= (nth 0 rx1) 0) (string-eq-at base 0 "PARITY:")) (cat "x86-64 -O1 baseline: " base) (nth 2 rx1))
-                           (fx+ (ck (and (fx= (nth 0 rx2) 0) (equal ox2 base)) "x86-64 -O2 == x86-64 -O1" ox2)
-                                (fx+ (ck (and (fx= (nth 0 rx2s) 0) (equal ox2s base)) "x86-64 -O2 SSE2 (ALIEN_NO_AVX512=1 ALIEN_NO_AVX2=1) == x86-64 -O1" ox2s)
-                                     (ck (and (fx= (nth 0 rxgc) 0) (equal oxgc base)) "x86-64 -O2 GC64K == x86-64 -O1" oxgc))))))
+                      (fx+ (ck400 (and (fx= (nth 0 rx1) 0) (string-eq-at base 0 "PARITY:")) (cat "x86-64 -O1 baseline: " base) (nth 2 rx1))
+                           (fx+ (ck400 (and (fx= (nth 0 rx2) 0) (equal ox2 base)) "x86-64 -O2 == x86-64 -O1" ox2)
+                                (fx+ (ck400 (and (fx= (nth 0 rx2s) 0) (equal ox2s base)) "x86-64 -O2 SSE2 (ALIEN_NO_AVX512=1 ALIEN_NO_AVX2=1) == x86-64 -O1" ox2s)
+                                     (ck400 (and (fx= (nth 0 rxgc) 0) (equal oxgc base)) "x86-64 -O2 GC64K == x86-64 -O1" oxgc))))))
                (rxd (run-x64-disasm-checks alien src tmp x64-od))
                (ra (run-a64-checks alien src tmp base qemu a64-od))
                (rap (run-air-pin-checks tmp qemu a64-od node))

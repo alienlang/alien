@@ -16,6 +16,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (ir-verify-file lane-check))
 
 ;; Alien test program exercising streaming FFI chain, diamond call/store barriers, and loop fixpoint.
 (def- w6b-source () -> str
@@ -138,26 +139,6 @@
            (check-fn-counts air "diamond-store" 1 1)
            (check-fn-counts air "loop-scan" 1 1)))))
 
-;; Compile and run `src` on one target/optimization lane and check for `needle` in stdout.
-(def- w6b-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))
-                (needle str)) -> bool (!exec !io !fs-ro)
-  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
-         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
-                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
-                compile))
-         (ok (and (= (at run 0) 0) (s/contains (at run 1) needle))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
-    (if ok nil (print-err (cat (at run 1) (at run 2))))
-    ok))
-
-;; Confirm `alien-ir-verify --file` accepts the W6B source at default -O2.
-(def- w6b-ir-verify ((src str)) -> bool (!exec !io)
-  (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
-         (ok (= (at r 0) 0)))
-    (print (if ok "[PASS] alien-ir-verify --file" "[FAIL] alien-ir-verify --file"))
-    (if ok nil (print-err (cat (at r 1) (at r 2))))
-    ok))
-
 ;; Confirm Tier-1 sandbox (`sandbox == 2`) still traps on the very first inline FFI op (live r51 gate + alien-eval).
 (def- w6b-sandbox-check ((tmp str)) -> bool (!exec !io !fs-ro)
   (let* ((sbin (cat tmp "/r51_sb"))
@@ -184,13 +165,13 @@
            (bin (cat tmp "/probe"))
            (_ (write-file src (w6b-source)))
            (air (w6b-air-check src))
-           (iv (w6b-ir-verify src))
+           (iv (ir-verify-file src))
            (sb (w6b-sandbox-check tmp))
-           (o1 (w6b-lane src bin "-O1" "x86_64-linux" nil nil "W6B_OK"))
-           (o2 (w6b-lane src bin "-O2" "x86_64-linux" nil nil "W6B_OK"))
-           (gc (w6b-lane src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W6B_OK"))
+           (o1 (lane-check src bin "-O1" "x86_64-linux" nil nil "W6B_OK"))
+           (o2 (lane-check src bin "-O2" "x86_64-linux" nil nil "W6B_OK"))
+           (gc (lane-check src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W6B_OK"))
            (qemu (sh/which "qemu-aarch64"))
-           (a64 (if qemu (w6b-lane src bin "-O2" "aarch64-linux" (list qemu) nil "W6B_OK")
+           (a64 (if qemu (lane-check src bin "-O2" "aarch64-linux" (list qemu) nil "W6B_OK")
                   (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") t))))
       (sh/rm-rf tmp)
       (if (and air iv sb o1 o2 gc a64) 0 1))))

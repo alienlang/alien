@@ -15,6 +15,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import mt_test_helpers :only (u16-le))
 
 (def- chk ((name str) (ok bool)) -> bool (!io !try)
   (if ok
@@ -27,9 +28,6 @@
     (if (fx= rc 0)
       (at r 1)
       (error (cat "cmd failed (" (str rc) "): " (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
-
-(def- u16-le ((b str) (o i64)) -> i64
-  (fxor (char-code-at b o) (fxshl (char-code-at b (fx+ o 1)) 8)))
 
 (def- u32-le ((b str) (o i64)) -> i64
   (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))

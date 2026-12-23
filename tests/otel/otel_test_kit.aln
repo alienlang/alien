@@ -1,0 +1,115 @@
+;;; tests/otel/otel_test_kit.aln -- Shared command, output and check helpers for the tests/otel scripts (not a suite).
+;;; Suites import it as `(import otel_test_kit :only (...))`. `check` threads a failure count; `check-st` and
+;;; `record-skip` thread a (failures . skips) pair. The `-nl` trimmers strip CR/LF, the `-ws` ones CR/LF/SP.
+
+(module otel_test_kit
+  (import sh :as sh)
+  (export has-sub-p run-cmd check check-st record-skip trim-nl exact-out-p which-path which-p trim-ws exact-ws-p
+          which-path-ws compile-bin compile-run-zero)
+
+  ;; True iff needle occurs anywhere in hay.
+  (def has-sub-p ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Run command argv and return (list rc stdout stderr combined).
+  (def run-cmd ((argv (list str))) -> (list any) (!io !exec)
+    (let* ((res (sys-exec argv ""))
+           (rc (nth 0 res)) (out (nth 1 res)) (err (nth 2 res)))
+      (list rc out err (cat out err))))
+
+  ;; Print [PASS] or [FAIL] for name and return the updated failure count.
+  (def check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
+    (if ok
+      (progn (print (cat "[PASS] " name)) fails)
+      (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+
+  ;; Print [PASS] or [FAIL] for name, incrementing (car st) on failure.
+  (def check-st ((name str) (ok bool) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
+    (if ok
+      (progn (print (cat "[PASS] " name)) st)
+      (progn (print (cat "[FAIL] " name ": " detail)) (cons (fx+ (car st) 1) (cdr st)))))
+
+  ;; Print an honest [SKIP] for an absent optional host tool, incrementing (cdr st).
+  (def record-skip ((name str) (why str) (st (pair i64 i64))) -> (pair i64 i64) !io
+    (print (cat "[SKIP] " name ": " why))
+    (cons (car st) (fx+ (cdr st) 1)))
+
+  ;; Scan backwards from `i` over trailing CR/LF bytes (and SP when `sp`) in O(n).
+  (def- trim-tail-idx ((s str) (i i64) (sp bool)) -> i64
+    (if (fx<= i 0)
+      0
+      (let ((b (byte s (fx- i 1))))
+        (if (or (fx= b 10) (fx= b 13) (and sp (fx= b 32)))
+          (trim-tail-idx s (fx- i 1) sp)
+          i))))
+
+  ;; Drop the trailing CR/LF (and SP when `sp`) bytes of `s` with at most one slice.
+  (def- trim-tail ((s str) (sp bool)) -> str
+    (let ((e (trim-tail-idx s (len s) sp)))
+      (if (fx= e (len s)) s (sub s 0 e))))
+
+  ;; Strip trailing CR/LF bytes in O(n).
+  (def trim-nl ((s str)) -> str
+    (trim-tail s nil))
+
+  ;; True iff out equals exp once trailing CR/LF are stripped.
+  (def exact-out-p ((out str) (exp str)) -> bool
+    (equal (trim-nl out) exp))
+
+  ;; Index of the `:` that ends the PATH entry starting at byte `i`, or `(len p)`.
+  (def- path-entry-end ((p str) (i i64)) -> i64
+    (if (and (fx< i (len p)) (not (fx= (byte p i) 58)))
+      (path-entry-end p (fx+ i 1))
+      i))
+
+  ;; First `dir/name` passing sh/safe-exe-p over the absolute entries of `p` from byte `i`, in order, or "".
+  (def- scan-path ((p str) (name str) (i i64)) -> str (!fs-ro !exec)
+    (if (fx>= i (len p))
+      ""
+      (let* ((e (path-entry-end p i))
+             (dir (sub p i e))
+             (cand (if (or (fx= (len dir) 0) (not (fx= (byte dir 0) 47))) "" (cat dir "/" name))))
+        (if (sh/safe-exe-p cand) cand (scan-path p name (fx+ e 1))))))
+
+  ;; First vetted PATH hit for prog, or "".
+  (def which-path ((prog str)) -> str (!fs-ro !exec)
+    (let ((p (sh/getenv "PATH")))
+      (if (stringp p) (scan-path p prog 0) "")))
+
+  ;; True iff prog resolves on PATH.
+  (def which-p ((prog str)) -> bool (!fs-ro !exec)
+    (fx> (len (which-path prog)) 0))
+
+  ;; Trim trailing CR/LF/SP in O(n).
+  (def trim-ws ((s str)) -> str
+    (trim-tail s t))
+
+  ;; True iff out equals exp once trailing CR/LF/SP are trimmed.
+  (def exact-ws-p ((out str) (exp str)) -> bool
+    (equal (trim-ws out) exp))
+
+  ;; `which-path` under the name the `-ws` trimming suites import.
+  (def which-path-ws ((prog str)) -> str (!fs-ro !exec)
+    (which-path prog))
+
+  ;; Compile src to dir/name.bin with extra flags and return (bin-path . (rc out err combined)).
+  (def compile-bin ((dir str) (name str) (src str) (extra (list str))) -> (pair str (list any)) (!io !fs !exec)
+    (let* ((sp (cat dir "/" name ".aln"))
+           (bp (cat dir "/" name ".bin"))
+           (_w (write-file sp src))
+           (argv (append (list "build/alien" "--lib-dir" "lib") (append extra (list "--file" sp "--bin" bp)))))
+      (cons bp (run-cmd argv))))
+
+  ;; Run compiled binary bp invoking main() and return (list rc stdout stderr combined).
+  (def- run-main-bin ((bp str)) -> (list any) (!io !exec)
+    (run-cmd (list bp "--call" "main" "--args" "()")))
+
+  ;; Compile src, run its main and check-st name: the build and run must exit 0 and print exactly "0".
+  (def compile-run-zero ((dir str) (tag str) (src str) (extra (list str)) (name str) (st (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((cc (compile-bin dir tag src extra))
+           (cr (cdr cc)))
+      (if (not (fx= (nth 0 cr) 0))
+        (check-st name nil (nth 3 cr) st)
+        (let ((rr (run-main-bin (car cc))))
+          (check-st name (and (fx= (nth 0 rr) 0) (exact-ws-p (nth 1 rr) "0")) (nth 3 rr) st))))))

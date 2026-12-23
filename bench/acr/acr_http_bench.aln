@@ -8,19 +8,13 @@
 
 (import acr_net :as net)
 (import acr_http :as http)
+(import acr_bench_kit :only (parse-pos-or sort-i64))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) cond-ok)
   (if cond-ok
     t
     (error (cat "acr_http_bench FAIL: " label))))
-
-;; Parse optional positive integer positional arg at idx, or return fallback.
-(def- parse-pos-or ((args (list str)) (idx i64) (fallback i64)) -> i64
-  (if (fx< (length args) (fx+ idx 1))
-    fallback
-    (let ((v (int (nth idx args))))
-      (if (fx> v 0) v fallback))))
 
 ;; Simple JSON benchmark endpoint handler.
 (def- bench-ok-handler ((req map)) -> map
@@ -133,44 +127,6 @@
   (if (null xs)
     acc
     (prepend-all (cdr xs) (cons (car xs) acc))))
-
-;; Reverses prefix rev onto tail in O(|rev|) time and O(1) stack.
-(def- rev-append-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-  (if (null rev)
-    tail
-    (rev-append-i64 (cdr rev) (cons (car rev) tail))))
-
-;; Tail-recursively merges two sorted i64 lists in ascending order.
-(def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-  (cond
-    ((null a) (rev-append-i64 acc b))
-    ((null b) (rev-append-i64 acc a))
-    ((<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
-    (t (merge-i64 a (cdr b) (cons (car b) acc)))))
-
-;; Wraps each i64 element into a singleton sorted run.
-(def- singleton-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
-  (if (null xs)
-    (reverse acc)
-    (singleton-runs (cdr xs) (cons (list (car xs)) acc))))
-
-;; Performs one pairwise merge pass over sorted i64 runs.
-(def- merge-pass ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (merge-pass (cddr runs) (cons (merge-i64 (car runs) (cadr runs) nil) acc)))))
-
-;; Repeatedly merges adjacent sorted runs until one sorted list remains.
-(def- merge-all ((runs (list (list i64)))) -> (list i64)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (merge-all (merge-pass runs nil)))))
-
-;; Sorts a list of i64 latency samples in ascending order in O(N log N) time and O(1) stack.
-(def- sort-i64 ((xs (list i64))) -> (list i64)
-  (merge-all (singleton-runs xs nil)))
 
 ;; Collect latency sample lists from rem benchmark client actors.
 (def- collect-lats ((rem i64) (acc (list i64))) -> (list i64) !actors

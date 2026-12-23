@@ -16,50 +16,14 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print its PASS/FAIL line.
-(def h-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Print a SKIP line for a check that needs a missing optional tool and leave the counters unchanged.
-(def h-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (fail-with-p ok-marker-p run-log-cmd-rc tally-check tally-skip user-mt-tmpdir))
 
 ;; Print the final summary and return 0 when every check passed, else 1.
 (def h-summary ((st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== e2e_mt_harden_r15_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run a command and return (rc stdout stderr), printing the output when rc is non-zero.
-(def h-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec cmd ""))
-         (rc (nth 0 res)))
-    (if (not (fx= rc 0))
-      (print-err (cat "  [CMD rc=" (str rc) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
-
-;; Test whether a command result exited 0 and printed marker on stdout.
-(def h-ok-marker-p ((res (list any)) (marker str)) -> bool
-  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
-
-;; Test whether a command result failed and mentioned needle on stdout or stderr.
-(def h-fail-with-p ((res (list any)) (needle str)) -> bool
-  (and (not (fx= (nth 0 res) 0))
-       (or (s/contains (nth 1 res) needle) (s/contains (nth 2 res) needle))))
-
-;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when it is unset or empty.
-(def h-user-tmp-dir () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
-
-;; Count the non-overlapping occurrences of needle in hay from position pos.
-(def h-count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (h-count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Build a byte string from a list of byte values.
 (def h-bytes ((bs (list i64)) (acc str)) -> str
@@ -786,12 +750,12 @@
          (sx (cat tmp "/ib_stuck_host"))
          (_w1 (write-file hc (h-ib-c)))
          (_w2 (write-file sc (h-ib-stuck-c)))
-         (g1 (h-run "gcc ib_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" hx hc "-ldl" "-pthread")))
-         (g2 (h-run "gcc ib_stuck_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" sx sc "-ldl" "-pthread"))))
+         (g1 (run-log-cmd-rc "gcc ib_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" hx hc "-ldl" "-pthread")))
+         (g2 (run-log-cmd-rc "gcc ib_stuck_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" sx sc "-ldl" "-pthread"))))
     (if (and built (fx= (nth 0 g1) 0) (fx= (nth 0 g2) 0))
-      (list (h-run "run ib_host" (list "timeout" "120" hx (cat tmp "/libib_actor.so") (cat tmp "/libib_pool.so")
+      (list (run-log-cmd-rc "run ib_host" (list "timeout" "120" hx (cat tmp "/libib_actor.so") (cat tmp "/libib_pool.so")
                                        (cat tmp "/libib_key.so")))
-            (h-run "run ib_stuck_host" (list "timeout" "60" sx (cat tmp "/libib_stuck.so"))))
+            (run-log-cmd-rc "run ib_stuck_host" (list "timeout" "60" sx (cat tmp "/libib_stuck.so"))))
       (list (list 1 "" "") (list 1 "" "")))))
 
 ;; Link each (name source) pair into tmp/lib<name>.so; t when every link succeeded.
@@ -801,7 +765,7 @@
     (let* ((nm (nth 0 (car libs)))
            (src (cat tmp "/" nm ".aln"))
            (_w (write-file src (nth 1 (car libs))))
-           (r (h-run (cat "link-shared " nm)
+           (r (run-log-cmd-rc (cat "link-shared " nm)
                 (list alien "--target" "x86-64-linux" "--link-shared" (cat tmp "/lib" nm ".so") "--lib" "--file" src))))
       (h-ib-build-loop (cdr libs) alien tmp (and ok (fx= (nth 0 r) 0))))))
 
@@ -833,9 +797,9 @@
            (obj-p (and (not (null flags)) (equal (car flags) "--target")))
            (out (if obj-p (list "--out-obj" (cat tmp "/deny.o")) (list "--out-elf" (cat tmp "/deny_elf"))))
            (res (sys-exec (cons alien (append flags (append out (list "--file" src)))) ""))
-           (ok (and (h-fail-with-p res (nth 3 c)) (not (h-fail-with-p res "Unknown")))))
+           (ok (and (fail-with-p res (nth 3 c)) (not (fail-with-p res "Unknown")))))
       (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " err=" (nth 2 res))))
-      (h-deny-loop (cdr cases) alien tmp (h-check st (nth 0 c) ok)))))
+      (h-deny-loop (cdr cases) alien tmp (tally-check st (nth 0 c) ok)))))
 
 ;; --lib-prefix values whose generated lifecycle symbols are reserved: (label prefix).
 (def h-pfx-cases () -> (list any)
@@ -855,9 +819,9 @@
     (let* ((c (car cases))
            (res (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx.o") "--lib" "--lib-prefix" (nth 1 c)
                                 "--file" src) ""))
-           (ok (h-fail-with-p res "reserved")))
+           (ok (fail-with-p res "reserved")))
       (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " err=" (nth 2 res))))
-      (h-pfx-loop (cdr cases) alien src tmp (h-check st (nth 0 c) ok)))))
+      (h-pfx-loop (cdr cases) alien src tmp (tally-check st (nth 0 c) ok)))))
 
 ;; H2 negative cases: (label source expected-diagnostic-substring), each compiled as an x86-64 --lib object.
 (def h-h2-cases () -> (list any)
@@ -899,15 +863,15 @@
            (src (cat tmp "/" (nth 0 c) ".aln"))
            (_w (write-file src (nth 1 c)))
            (res (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/" (nth 0 c) ".o") "--lib" "--file" src) ""))
-           (ok (h-fail-with-p res (nth 2 c))))
+           (ok (fail-with-p res (nth 2 c))))
       (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " out=" (nth 1 res) " err=" (nth 2 res))))
-      (h-h2-loop (cdr cases) alien tmp (h-check st (nth 0 c) ok)))))
+      (h-h2-loop (cdr cases) alien tmp (tally-check st (nth 0 c) ok)))))
 
 ;; Compile one Alien library source to an object for target tgt (extra flags before --file), returning the result.
 (def h-obj ((alien str) (tgt str) (src-path str) (src str) (obj str) (extra (list str))) -> (list any) (!io !fs !exec)
   (progn
     (write-file src-path src)
-    (h-run (cat "compile " src-path " for " tgt)
+    (run-log-cmd-rc (cat "compile " src-path " for " tgt)
       (append (list alien "--target" tgt "--out-obj" obj) (append extra (list "--file" src-path))))))
 
 ;; Build an x86-64 --lib object plus its C host with gcc and run the host under `timeout`, returning the run result
@@ -920,10 +884,10 @@
     (if (not (fx= (nth 0 r1) 0))
       r1
       (let* ((_w (write-file cpath csrc))
-             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
+             (r2 (run-log-cmd-rc (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
         (if (not (fx= (nth 0 r2) 0))
           r2
-          (h-run (cat "run " name) (list "timeout" "120" exe)))))))
+          (run-log-cmd-rc (cat "run " name) (list "timeout" "120" exe)))))))
 
 ;; Standalone --out-obj (non---lib) host gs: preservation across extern-c from main and spawned actors.
 (def h-obj-gs-src () -> str
@@ -1205,10 +1169,10 @@
     (if (not (fx= (nth 0 r1) 0))
       r1
       (let* ((_w (write-file cpath csrc))
-             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe obj cpath "-lm" "-pthread" "-ldl"))))
+             (r2 (run-log-cmd-rc (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe obj cpath "-lm" "-pthread" "-ldl"))))
         (if (not (fx= (nth 0 r2) 0))
           r2
-          (h-run (cat "run " name) (list "timeout" "60" exe)))))))
+          (run-log-cmd-rc (cat "run " name) (list "timeout" "60" exe)))))))
 
 ;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7, plus standalone --out-obj gs:
 ;; (host gs: set or never set, register and >6-GPR stack-arg calls, and ffi-callback/export-c re-entry across both
@@ -1216,86 +1180,86 @@
 (def h-live-checks ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((c1a (h-live alien tmp "c1" (h-c1-src) (h-c1-c)))
          (c1-exe (cat tmp "/c1_host"))
-         (c1b (if (fx= (nth 0 c1a) 0) (h-run "run c1 #2" (list "timeout" "120" c1-exe)) c1a))
-         (c1c (if (fx= (nth 0 c1b) 0) (h-run "run c1 #3" (list "timeout" "120" c1-exe)) c1b))
+         (c1b (if (fx= (nth 0 c1a) 0) (run-log-cmd-rc "run c1 #2" (list "timeout" "120" c1-exe)) c1a))
+         (c1c (if (fx= (nth 0 c1b) 0) (run-log-cmd-rc "run c1 #3" (list "timeout" "120" c1-exe)) c1b))
          (c1-obj (sh/read-file-or (cat tmp "/c1.o") ""))
-         (st1 (h-check st0 "C1-actors-are-pthreads-malloc-free-3-runs"
-                (and (h-ok-marker-p c1a "C1_OK") (h-ok-marker-p c1b "C1_OK") (h-ok-marker-p c1c "C1_OK"))))
-         (st2 (h-check st1 "C1-obj-imports-pthread_create-and-defines-rt_thr_pthread_start"
+         (st1 (tally-check st0 "C1-actors-are-pthreads-malloc-free-3-runs"
+                (and (ok-marker-p c1a "C1_OK") (ok-marker-p c1b "C1_OK") (ok-marker-p c1c "C1_OK"))))
+         (st2 (tally-check st1 "C1-obj-imports-pthread_create-and-defines-rt_thr_pthread_start"
                 (and (s/contains c1-obj "pthread_create") (s/contains c1-obj "rt_thr_pthread_start"))))
          ;; M5: every arch_prctl in the lifecycle/thread trampolines reads GS with ARCH_GET_GS (0x1004), never 0x1003.
          (get-gs (h-bytes (list 184 158 0 0 0 191 4 16 0 0) ""))
          (get-fs (h-bytes (list 184 158 0 0 0 191 3 16 0 0) ""))
-         (st3 (h-check st2 "M5-arch_prctl-uses-ARCH_GET_GS"
-                (and (fx>= (h-count-occ c1-obj get-gs 0 0) 2) (fx= (h-count-occ c1-obj get-fs 0 0) 0))))
+         (st3 (tally-check st2 "M5-arch_prctl-uses-ARCH_GET_GS"
+                (and (fx>= (count-substr-from c1-obj get-gs 0 0) 2) (fx= (count-substr-from c1-obj get-fs 0 0) 0))))
          ;; H1: shared library with pool + actors across dlopen/dlclose cycles.
          (so-src (cat tmp "/h1.aln"))
          (so (cat tmp "/libh1.so"))
          (_ws (write-file so-src (h-h1-src)))
-         (rso (h-run "link-shared h1" (list alien "--target" "x86-64-linux" "--link-shared" so "--lib" "--file" so-src)))
+         (rso (run-log-cmd-rc "link-shared h1" (list alien "--target" "x86-64-linux" "--link-shared" so "--lib" "--file" so-src)))
          (h1c (cat tmp "/h1_host.c"))
          (h1x (cat tmp "/h1_host"))
          (_wh (write-file h1c (h-h1-c)))
-         (rh1g (if (fx= (nth 0 rso) 0) (h-run "gcc h1" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" h1x h1c "-ldl" "-pthread")) rso))
-         (rh1 (if (fx= (nth 0 rh1g) 0) (h-run "run h1" (list "timeout" "120" h1x so)) rh1g))
-         (st4 (h-check st3 "H1-shutdown-joins-pool-and-actors-3-dlopen-cycles" (h-ok-marker-p rh1 "H1_OK")))
-         (st5 (h-check st4 "H3-bigint-literal-in-lib-object" (h-ok-marker-p (h-live alien tmp "h3" (h-h3-src) (h-h3-c)) "H3_OK")))
-         (st6 (h-check st5 "H4-catch-return-x86-64-object-live" (h-ok-marker-p (h-live alien tmp "h4" (h-h4-src) (h-h4-c)) "H4_OK")))
-         (st7 (h-check st6 "M2-last-error-clamped-to-1023" (h-ok-marker-p (h-live alien tmp "m2" (h-m2-src) (h-m2-c)) "M2_OK")))
-         (st8 (h-check st7 "M3-catch-records-survive-nested-callbacks" (h-ok-marker-p (h-live alien tmp "m3" (h-m3-src) (h-m3-c)) "M3_OK")))
-         (st9 (h-check st8 "M4-reentrant-init-fails-closed-no-deadlock" (h-ok-marker-p (h-live alien tmp "m4" (h-m4-src) (h-m4-c)) "M4_OK")))
-         (st10 (h-check st9 "M6-bool-return-low-byte" (h-ok-marker-p (h-live alien tmp "m6" (h-m6-src) (h-m6-c)) "M6_OK")))
+         (rh1g (if (fx= (nth 0 rso) 0) (run-log-cmd-rc "gcc h1" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" h1x h1c "-ldl" "-pthread")) rso))
+         (rh1 (if (fx= (nth 0 rh1g) 0) (run-log-cmd-rc "run h1" (list "timeout" "120" h1x so)) rh1g))
+         (st4 (tally-check st3 "H1-shutdown-joins-pool-and-actors-3-dlopen-cycles" (ok-marker-p rh1 "H1_OK")))
+         (st5 (tally-check st4 "H3-bigint-literal-in-lib-object" (ok-marker-p (h-live alien tmp "h3" (h-h3-src) (h-h3-c)) "H3_OK")))
+         (st6 (tally-check st5 "H4-catch-return-x86-64-object-live" (ok-marker-p (h-live alien tmp "h4" (h-h4-src) (h-h4-c)) "H4_OK")))
+         (st7 (tally-check st6 "M2-last-error-clamped-to-1023" (ok-marker-p (h-live alien tmp "m2" (h-m2-src) (h-m2-c)) "M2_OK")))
+         (st8 (tally-check st7 "M3-catch-records-survive-nested-callbacks" (ok-marker-p (h-live alien tmp "m3" (h-m3-src) (h-m3-c)) "M3_OK")))
+         (st9 (tally-check st8 "M4-reentrant-init-fails-closed-no-deadlock" (ok-marker-p (h-live alien tmp "m4" (h-m4-src) (h-m4-c)) "M4_OK")))
+         (st10 (tally-check st9 "M6-bool-return-low-byte" (ok-marker-p (h-live alien tmp "m6" (h-m6-src) (h-m6-c)) "M6_OK")))
          (r7 (h-live alien tmp "m7" (h-m7-src) (h-m7-c)))
          (_p7 (print (cat "  [INFO] M7 " (s/trim (nth 1 r7)))))
-         (st11 (h-check st10 "M7-cstr-scratch-arena-sizes-reentry-traps-perf" (h-ok-marker-p r7 "M7_OK")))
-         (st12 (h-check st11 "C1-4-host-threads-actors-pmap-detach-shutdown"
-                 (h-ok-marker-p (h-live alien tmp "mh" (h-mh-src) (h-mh-c)) "MH_OK")))
+         (st11 (tally-check st10 "M7-cstr-scratch-arena-sizes-reentry-traps-perf" (ok-marker-p r7 "M7_OK")))
+         (st12 (tally-check st11 "C1-4-host-threads-actors-pmap-detach-shutdown"
+                 (ok-marker-p (h-live alien tmp "mh" (h-mh-src) (h-mh-c)) "MH_OK")))
          (rgs (h-live alien tmp "gs" (h-gs-src) (h-gs-c)))
          (_pg (print (cat "  [INFO] " (s/trim (nth 1 rgs)))))
-         (st13 (h-check st12 "C1-actor-extern-c-sees-host-gs-not-alien-tc" (h-ok-marker-p rgs "GS_OK")))
+         (st13 (tally-check st12 "C1-actor-extern-c-sees-host-gs-not-alien-tc" (ok-marker-p rgs "GS_OK")))
          (rtr (h-live alien tmp "tr" (h-tr-src) (h-tr-c)))
          (_pt (print (cat "  [INFO] " (s/trim (nth 1 rtr)))))
-         (st14 (h-check st13 "M7-xa-try-caught-trap-releases-cstr-host-and-actor" (h-ok-marker-p rtr "TRY_OK")))
+         (st14 (tally-check st13 "M7-xa-try-caught-trap-releases-cstr-host-and-actor" (ok-marker-p rtr "TRY_OK")))
          (rib (h-ib-run alien tmp))
-         (st15 (h-check st14 "H1-failed-init-stops-actors-and-pool-before-teardown-x3-dlopen"
-                 (h-ok-marker-p (nth 0 rib) "IB_OK")))
-         (st16 (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses"
-                 (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK")))
+         (st15 (tally-check st14 "H1-failed-init-stops-actors-and-pool-before-teardown-x3-dlopen"
+                 (ok-marker-p (nth 0 rib) "IB_OK")))
+         (st16 (tally-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses"
+                 (ok-marker-p (nth 1 rib) "IB_STUCK_OK")))
          (rogs (h-live-standalone alien tmp "obj_gs" (h-obj-gs-src) (h-obj-gs-c)))
-         (st17 (h-check st16 "C1-standalone-out-obj-preserves-host-gs-main-and-actor" (h-ok-marker-p rogs "OBJ_GS_OK")))
+         (st17 (tally-check st16 "C1-standalone-out-obj-preserves-host-gs-main-and-actor" (ok-marker-p rogs "OBJ_GS_OK")))
          (rogsn (h-live-standalone alien tmp "obj_gs_nofs" (h-obj-gs-src) (cat (h-obj-gs-c) (h-nofsgs-c))))
-         (st18 (h-check st17 "C1-standalone-out-obj-preserves-host-gs-arch-prctl-fallback"
-                 (and (h-ok-marker-p rogsn "OBJ_GS_OK") (h-ok-marker-p rogsn "NOFS_HIT"))))
+         (st18 (tally-check st17 "C1-standalone-out-obj-preserves-host-gs-arch-prctl-fallback"
+                 (and (ok-marker-p rogsn "OBJ_GS_OK") (ok-marker-p rogsn "NOFS_HIT"))))
          (rog0 (h-live-standalone alien tmp "obj_gs0" (h-obj-gs0-src) (h-obj-gs0-c)))
-         (st19 (h-check st18 "C1-standalone-out-obj-zero-host-gs-skips-swap-main-and-actor" (h-ok-marker-p rog0 "OBJ_GS0_OK")))
+         (st19 (tally-check st18 "C1-standalone-out-obj-zero-host-gs-skips-swap-main-and-actor" (ok-marker-p rog0 "OBJ_GS0_OK")))
          (rog0n (h-live-standalone alien tmp "obj_gs0_nofs" (h-obj-gs0-src) (cat (h-obj-gs0-c) (h-nofsgs-c))))
-         (st20 (h-check st19 "C1-standalone-out-obj-zero-host-gs-skips-swap-arch-prctl-fallback"
-                 (and (h-ok-marker-p rog0n "OBJ_GS0_OK") (h-ok-marker-p rog0n "NOFS_HIT"))))
+         (st20 (tally-check st19 "C1-standalone-out-obj-zero-host-gs-skips-swap-arch-prctl-fallback"
+                 (and (ok-marker-p rog0n "OBJ_GS0_OK") (ok-marker-p rog0n "NOFS_HIT"))))
          (rcb (h-live-standalone alien tmp "obj_cb_gs" (h-obj-cb-gs-src) (h-obj-cb-gs-c)))
-         (st21 (h-check st20 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs"
-                 (h-ok-marker-p rcb "OBJ_CB_GS_OK")))
+         (st21 (tally-check st20 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs"
+                 (ok-marker-p rcb "OBJ_CB_GS_OK")))
          (rcbn (h-live-standalone alien tmp "obj_cb_gs_nofs" (h-obj-cb-gs-src) (cat (h-obj-cb-gs-c) (h-nofsgs-c))))
-         (st22 (h-check st21 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs-arch-prctl"
-                 (and (h-ok-marker-p rcbn "OBJ_CB_GS_OK") (h-ok-marker-p rcbn "NOFS_HIT"))))
+         (st22 (tally-check st21 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs-arch-prctl"
+                 (and (ok-marker-p rcbn "OBJ_CB_GS_OK") (ok-marker-p rcbn "NOFS_HIT"))))
          (rac0 (h-live-standalone alien tmp "obj_act_cb_gs0" (h-obj-actor-cb-src) (h-obj-actor-cb-gs0-c)))
-         (st23 (h-check st22 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0"
-                 (h-ok-marker-p rac0 "OBJ_ACT_CB_OK")))
+         (st23 (tally-check st22 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0"
+                 (ok-marker-p rac0 "OBJ_ACT_CB_OK")))
          (rac0n (h-live-standalone alien tmp "obj_act_cb_gs0_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gs0-c) (h-nofsgs-c))))
-         (st24 (h-check st23 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0-arch-prctl"
-                 (and (h-ok-marker-p rac0n "OBJ_ACT_CB_OK") (h-ok-marker-p rac0n "NOFS_HIT"))))
+         (st24 (tally-check st23 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0-arch-prctl"
+                 (and (ok-marker-p rac0n "OBJ_ACT_CB_OK") (ok-marker-p rac0n "NOFS_HIT"))))
          (racs (h-live-standalone alien tmp "obj_act_cb_gsset" (h-obj-actor-cb-src) (h-obj-actor-cb-gsset-c)))
-         (st25 (h-check st24 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs"
-                 (h-ok-marker-p racs "OBJ_ACT_CB_OK")))
+         (st25 (tally-check st24 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs"
+                 (ok-marker-p racs "OBJ_ACT_CB_OK")))
          (racsn (h-live-standalone alien tmp "obj_act_cb_gsset_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gsset-c) (h-nofsgs-c))))
-         (st26 (h-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
-                 (and (h-ok-marker-p racsn "OBJ_ACT_CB_OK") (h-ok-marker-p racsn "NOFS_HIT"))))
+         (st26 (tally-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
+                 (and (ok-marker-p racsn "OBJ_ACT_CB_OK") (ok-marker-p racsn "NOFS_HIT"))))
          (rara (h-live-standalone alien tmp "obj_act_arena" (h-obj-actor-arena-src) (h-obj-actor-arena-c))))
-    (h-check st26 "C1-standalone-out-obj-actor-with-arena-exit-and-foreign-pthread"
-      (h-ok-marker-p rara "OBJ_ACT_ARENA_OK"))))
+    (tally-check st26 "C1-standalone-out-obj-actor-with-arena-exit-and-foreign-pthread"
+      (ok-marker-p rara "OBJ_ACT_ARENA_OK"))))
 
 ;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((user-tmp (h-user-tmp-dir))
+  (let* ((user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_mt_harden")))
     (if (null resolved)
       (progn
@@ -1311,45 +1275,45 @@
                (lu-src (cat tmp "/h2_lead_u.aln"))
                (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
                (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
-               (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
+               (st2b (tally-check st1 "H2-darwin-export-leading-underscore-rejected" (fail-with-p rlu "reserved")))
                ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
                (pos-src (cat tmp "/h2_pos.aln"))
                (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
                (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
-               (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
+               (st2 (tally-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
                ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
                ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
                (nl-src (cat tmp "/h3_nolib.aln"))
                (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
                (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
-               (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
+               (st3 (tally-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
                ;; M11: functions are pure by default, so calling ffi-alloc-buf without !ffi (or under --caps none) is rejected up front.
                (sf-src (cat tmp "/m11_static_ffi.aln"))
                (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi (ffi-alloc-buf x))\n(def main () -> i64 !ffi (f 64))\n"))
                (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--caps" "none" "--file" sf-src) ""))
-               (st4a (h-check st3 "M11-caps-none-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
+               (st4a (tally-check st3 "M11-caps-none-rejects-ffi-capability" (fail-with-p rsf "ffi")))
                (pfx-src (cat tmp "/pfx.aln"))
                (_wpf (write-file pfx-src "(def f ((x i64)) -> i64 x)\n(export-c \"pfx_f\" f ((x i64)) -> i64)\n"))
                (st4b (h-pfx-loop (h-pfx-cases) alien pfx-src tmp st4a))
                (rpf (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx_ok.o") "--lib" "--lib-prefix" "mylib_"
                                     "--file" pfx-src) ""))
-               (st4c (h-check st4b "H2-lib-prefix-plain-compiles" (fx= (nth 0 rpf) 0)))
+               (st4c (tally-check st4b "H2-lib-prefix-plain-compiles" (fx= (nth 0 rpf) 0)))
                (st4 (h-deny-loop (h-deny-cases) alien tmp st4c))
                ;; H4: catch-return objects for AArch64 Linux (ELF64) and Apple (Mach-O) compile; ELF keeps block symbols.
                (h4a (h-obj alien "aarch64-linux" (cat tmp "/h4a.aln") (h-h4-src) (cat tmp "/h4_a64.o") (list "--lib")))
                (h4m (h-obj alien "aarch64-apple-darwin" (cat tmp "/h4m.aln") (h-h4-src) (cat tmp "/h4_macho.o") (list "--lib")))
                (h4i (h-obj alien "aarch64-apple-ios" (cat tmp "/h4i.aln") (h-h4-src) (cat tmp "/h4_ios.o") (list "--lib")))
-               (st5 (h-check st4 "H4-catch-return-aarch64-linux-object"
+               (st5 (tally-check st4 "H4-catch-return-aarch64-linux-object"
                       (and (fx= (nth 0 h4a) 0) (s/contains (sh/read-file-or (cat tmp "/h4_a64.o") "") ".Lxa_blk_"))))
-               (st6 (h-check st5 "H4-catch-return-macho-darwin-and-ios-objects" (and (fx= (nth 0 h4m) 0) (fx= (nth 0 h4i) 0))))
+               (st6 (tally-check st5 "H4-catch-return-macho-darwin-and-ios-objects" (and (fx= (nth 0 h4m) 0) (fx= (nth 0 h4i) 0))))
                ;; C1 on AArch64 Linux: the actor object starts runtime threads through pthread_create.
                (c1a (h-obj alien "aarch64-linux" (cat tmp "/c1a.aln") (h-c1-src) (cat tmp "/c1_a64.o") (list "--lib")))
-               (st7 (h-check st6 "C1-aarch64-linux-object-uses-pthread_create"
+               (st7 (tally-check st6 "C1-aarch64-linux-object-uses-pthread_create"
                       (and (fx= (nth 0 c1a) 0)
                            (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "pthread_create")
                            (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "rt_thr_pthread_start"))))
                (st8 (if (null (sh/which "gcc"))
-                      (h-skip st7 "live x86-64 C1/H1/H3/H4/M2-M7 checks" "gcc")
+                      (tally-skip st7 "live x86-64 C1/H1/H3/H4/M2-M7 checks" "gcc")
                       (h-live-checks alien tmp st7)))
                (rc (h-summary st8)))
           ;; Keep the run's child dir after a failure; drop a passing run's own child dir.

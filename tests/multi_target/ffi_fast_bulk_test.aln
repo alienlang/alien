@@ -15,50 +15,14 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
-(def ff-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Record a skipped check for a missing optional tool (never silently drop).
-(def ff-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import mt_test_helpers :only (command-v-or-nil ok-marker-p run-log-stdout-stderr tally-check tally-skip
+                               user-mt-tmpdir))
 
 ;; Final summary: return 0 on all-pass, 1 on any failure.
 (def ff-summary ((st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== ffi_fast_bulk_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run a command and return (rc out err), printing stderr on non-zero rc.
-(def ff-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((res (sys-exec cmd "")))
-    (if (not (fx= (nth 0 res) 0))
-      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
-
-;; Test command result exited 0 and stdout contains marker.
-(def ff-ok-marker ((res (list any)) (marker str)) -> bool
-  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
-
-;; Test command result failed and stdout/stderr mentions needle.
-(def ff-fail-with ((res (list any)) (needle str)) -> bool
-  (and (not (fx= (nth 0 res) 0))
-       (or (s/contains (nth 1 res) needle) (s/contains (nth 2 res) needle))))
-
-;; Return $ALIEN_MT_TMPDIR or nil.
-(def ff-user-tmp () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
-
-;; Return `command -v` path or nil for a tool.
-(def ff-which ((tool str)) -> (? str) !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
-         (out (s/trim (nth 1 r))))
-    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
 
 ;; Alien library source for the live --lib + C host test. Exercises all 9 new builtins, ffi-write-bytes on
 ;; u8-vec AND str, 64-bit boundaries, ffi-read-f64-vec-into! happy path, and (funcall ffi-read-u8 ...).
@@ -277,13 +241,13 @@
          (_w2 (write-file cpath (ff-c-host)))
          (cflags (if (equal opt "-O1") (list "--target" "x86-64-linux" "-O1" "--out-obj" obj "--lib" "--file" aln)
                    (list "--target" "x86-64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln)))
-         (r1 (ff-run (cat "compile " tag " " opt) (cons alien cflags))))
+         (r1 (run-log-stdout-stderr (cat "compile " tag " " opt) (cons alien cflags))))
     (if (not (fx= (nth 0 r1) 0))
       r1
-      (let ((r2 (ff-run (cat "gcc " tag) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
+      (let ((r2 (run-log-stdout-stderr (cat "gcc " tag) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
         (if (not (fx= (nth 0 r2) 0))
           r2
-          (ff-run (cat "run " tag) (list "timeout" "120" exe)))))))
+          (run-log-stdout-stderr (cat "run " tag) (list "timeout" "120" exe)))))))
 
 ;; Run the same library under $ALIEN_GC_SIZE=65536 to validate GC64K parity.
 (def ff-live-gc64k ((tmp str) (tag str)) -> (list any) (!io !fs !exec)
@@ -295,7 +259,7 @@
   (let* ((aln (cat tmp "/ffi_a64.aln"))
          (obj (cat tmp "/ffi_a64.o"))
          (_w (write-file aln (ff-lib-src))))
-    (ff-run "aarch64 cross-compile"
+    (run-log-stdout-stderr "aarch64 cross-compile"
       (list alien "--target" "aarch64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln))))
 
 ;; Compile-time negative: aliasing the unique !f64-vec dst and re-using the original after ffi-read-f64-vec-into!
@@ -338,7 +302,7 @@
                  (fx= (nth 0 res) 0))))
       (if ok nil
         (print-err (cat "  " label " rc=" (str (nth 0 res)) " stderr=" (nth 2 res))))
-      (ff-static-loop (cdr cases) alien tmp (ff-check st label ok)))))
+      (ff-static-loop (cdr cases) alien tmp (tally-check st label ok)))))
 
 ;; alien-eval must emit a clear FFI error for the new builtins (not "Unbound symbol").
 (def ff-eval-cases () -> (list (list str))
@@ -366,11 +330,11 @@
                     (s/contains joined "cannot execute foreign memory builtin")
                     (s/contains joined nm))))
       (if ok nil (print-err (cat "  eval " nm " rc=" (str (nth 0 res)) " out=" (nth 1 res) " err=" (nth 2 res))))
-      (ff-eval-loop (cdr cases) (ff-check st (cat "alien-eval-" nm) ok)))))
+      (ff-eval-loop (cdr cases) (tally-check st (cat "alien-eval-" nm) ok)))))
 
 ;; Top-level test driver.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((user-tmp (ff-user-tmp))
+  (let* ((user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_ffi_fast_bulk")))
     (if (null resolved)
       (progn
@@ -386,20 +350,20 @@
                ;; 2. alien-eval error-message regressions.
                (st2 (ff-eval-loop (ff-eval-cases) st1))
                ;; 3. Live x86-64 Linux -O1 and -O2 runs (requires gcc).
-               (has-gcc (not (null (ff-which "gcc"))))
-               (st3 (if (not has-gcc) (ff-skip st2 "x64-live-O1" "gcc")
+               (has-gcc (not (null (command-v-or-nil "gcc"))))
+               (st3 (if (not has-gcc) (tally-skip st2 "x64-live-O1" "gcc")
                       (let ((r (ff-live alien tmp "ffi_O1" "-O1")))
-                        (ff-check st2 "x64-live-O1" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
-               (st4 (if (not has-gcc) (ff-skip st3 "x64-live-O2" "gcc")
+                        (tally-check st2 "x64-live-O1" (ok-marker-p r "FFI_FAST_BULK_OK")))))
+               (st4 (if (not has-gcc) (tally-skip st3 "x64-live-O2" "gcc")
                       (let ((r (ff-live alien tmp "ffi_O2" "-O2")))
-                        (ff-check st3 "x64-live-O2" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
+                        (tally-check st3 "x64-live-O2" (ok-marker-p r "FFI_FAST_BULK_OK")))))
                ;; 4. GC64K parity: rerun the -O2 binary under ALIEN_GC_SIZE=65536.
-               (st5 (if (not has-gcc) (ff-skip st4 "x64-live-O2-gc64k" "gcc")
+               (st5 (if (not has-gcc) (tally-skip st4 "x64-live-O2-gc64k" "gcc")
                       (let ((r (ff-live-gc64k tmp "ffi_O2")))
-                        (ff-check st4 "x64-live-O2-gc64k" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
+                        (tally-check st4 "x64-live-O2-gc64k" (ok-marker-p r "FFI_FAST_BULK_OK")))))
                ;; 5. AArch64 cross-compile (compile-only is enough to catch backend regressions).
                (r-a64 (ff-xcompile-a64 alien tmp))
-               (st6 (ff-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
+               (st6 (tally-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
                (rc (ff-summary st6)))
           ;; Keep the run's child dir after a failure; drop a passing run's own child dir.
           (if (and (fx= rc 0) own)

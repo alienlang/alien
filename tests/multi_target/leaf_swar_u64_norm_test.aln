@@ -16,23 +16,13 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (probe-dirs tally3-check tally3-skip-reason))
 
-;; Record one check result into (pass fail skip) counters and print PASS or FAIL.
-(def- chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
-    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
-
+;; Record one check, printing the command result `r` before a failure.
 (def- chk-r ((st (list i64)) (name str) (ok bool) (r (vec any))) -> (list i64) !io
   (if ok
-    (chk st name t)
-    (progn (print (cat "    rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))) (chk st name nil))))
-
-;; Record one skipped optional-tool check into (pass fail skip) counters and print SKIP.
-(def- skip-chk ((st (list i64)) (name str) (reason str)) -> (list i64) !io
-  (progn
-    (print (cat "  [SKIP] " name ": " reason))
-    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+    (tally3-check st name t)
+    (progn (print (cat "    rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))) (tally3-check st name nil))))
 
 ;; Run command argv under a 120 s timeout and return #(rc stdout stderr).
 (def- run-cmd ((argv (list str))) -> (vec any) (!fs-ro !exec)
@@ -53,13 +43,7 @@
   (let ((w (sh/which name)))
     (if (not (null w))
       w
-      (find-tool-dirs name dirs))))
-
-(def- find-tool-dirs ((name str) (dirs (list str))) -> str !fs-ro
-  (cond
-    ((null dirs) "")
-    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
-    (t (find-tool-dirs name (cdr dirs)))))
+      (probe-dirs name dirs))))
 
 ;; Disassemble one symbol using llvm-objdump (preferred) or GNU objdump.
 (def- disasm-sym ((llvm-od str) (gnu-od str) (obj str) (sym str)) -> (vec any) (!fs-ro !exec)
@@ -545,7 +529,7 @@
            (cond
              ((not (ok-p br)) st1)
              ((or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
-              (skip-chk st1 (cat "SWAR qualify " lbl) "llvm-objdump or llvm-dwarfdump not found"))
+              (tally3-skip-reason st1 (cat "SWAR qualify " lbl) "llvm-objdump or llvm-dwarfdump not found"))
              (t
               (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
                                         "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
@@ -555,7 +539,7 @@
          (st3 (if (or (not (ok-p br)) (not (equal tgt "x86-64-linux")))
                 st2
                 (let* ((s-d (if (and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
-                              (skip-chk st2 (cat "SWAR disasm " lbl) "llvm-objdump/objdump not found")
+                              (tally3-skip-reason st2 (cat "SWAR disasm " lbl) "llvm-objdump/objdump not found")
                               (let* ((dr (disasm-sym llvm-od gnu-od obj "xa_lf_fast_repro_norm_v1"))
                                      (dt (at dr 1))
                                      (dok (and (ok-p dr)
@@ -565,11 +549,11 @@
                                 (chk-r st2 (cat "SWAR hot-arm disasm " lbl " has <xa_lf_fast_repro_norm_v1>: + SWAR word op") dok dr)))))
                   (cond
                     ((not x64-linux-p)
-                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "non-x86_64-Linux host"))
+                     (tally3-skip-reason s-d (cat "SWAR live C parity+zero-bailout " lbl) "non-x86_64-Linux host"))
                     ((fx= (len cc) 0)
-                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "gcc/cc not found"))
+                     (tally3-skip-reason s-d (cat "SWAR live C parity+zero-bailout " lbl) "gcc/cc not found"))
                     ((fx= (len objcopy) 0)
-                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "objcopy not found"))
+                     (tally3-skip-reason s-d (cat "SWAR live C parity+zero-bailout " lbl) "objcopy not found"))
                     (t
                      (let* ((objg (cat td "/swar_" lbl "_g.o"))
                             (oc (run-cmd (list objcopy
@@ -609,7 +593,7 @@
          (ca (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" wf "--bin" ba)))
          (st4 (cond
                 ((not (ok-p ca)) (chk-r st3 "u64 'fix oracle aarch64-linux -O2 compile+run" nil ca))
-                ((fx= (len qemu-a64) 0) (skip-chk st3 "u64 'fix oracle aarch64-linux -O2 run" "qemu-aarch64 not found"))
+                ((fx= (len qemu-a64) 0) (tally3-skip-reason st3 "u64 'fix oracle aarch64-linux -O2 run" "qemu-aarch64 not found"))
                 (t (let ((ra (run-cmd (list qemu-a64 ba "--call" "main"))))
                      (chk-r st3 "u64 'fix oracle aarch64-linux -O2 qemu exact match"
                             (and (ok-p ra) (equal (at ra 1) (cat exp "0\n"))) ra))))))
@@ -621,11 +605,11 @@
          (br (run-cmd (append (list "build/alien" "--target" tgt "-O2" "--lib" "--strict-c-abi" "--strict-types"
                                     "--caps" "ffi" "--verify-ir" "--lib-dir" td "--out-obj" obj "--file" seal-f)
                               extra)))
-         (st1 (chk st (cat "15-param imported-pred compile+verify-ir (" lbl ")") (ok-p br))))
+         (st1 (tally3-check st (cat "15-param imported-pred compile+verify-ir (" lbl ")") (ok-p br))))
     (cond
       ((not (ok-p br)) st1)
       ((or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
-       (skip-chk st1 (cat "15-param imported-pred qualify (" lbl ")") "llvm-objdump or llvm-dwarfdump not found"))
+       (tally3-skip-reason st1 (cat "15-param imported-pred qualify (" lbl ")") "llvm-objdump or llvm-dwarfdump not found"))
       (t
        (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
                                  "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
@@ -643,13 +627,13 @@
                             "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" ox "--file" rf)))
          (ba (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "-g" "--lib" "--strict-c-abi" "--strict-types"
                             "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" oa "--file" rf)))
-         (st1 (chk st "tight-stack recursive --lib compiles cleanly with --verify-ir (x86-64 + aarch64)"
+         (st1 (tally3-check st "tight-stack recursive --lib compiles cleanly with --verify-ir (x86-64 + aarch64)"
                    (and (ok-p bx) (ok-p ba))))
          (st2
            (cond
              ((not (ok-p bx)) st1)
              ((and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
-              (skip-chk st1 "x86-64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump/objdump not found"))
+              (tally3-skip-reason st1 "x86-64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump/objdump not found"))
              (t
               (let* ((dr (disasm-sym llvm-od gnu-od ox "trim-probe"))
                      (dt (at dr 1))
@@ -664,12 +648,12 @@
                               (fx>= sub-imm 8)
                               (fx<= sub-imm 64)
                               (fx= (fxand sub-imm 7) 0))))
-                (chk st1 (cat "x86-64 trim-probe tmp0..tmp3 frame trim positive pin (sub " (str sub-imm) " B <= 64 B < 128 B)") ok)))))
+                (tally3-check st1 (cat "x86-64 trim-probe tmp0..tmp3 frame trim positive pin (sub " (str sub-imm) " B <= 64 B < 128 B)") ok)))))
          (st3
            (cond
              ((not (ok-p ba)) st2)
              ((fx= (len llvm-od) 0)
-              (skip-chk st2 "aarch64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump not found"))
+              (tally3-skip-reason st2 "aarch64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump not found"))
              (t
               (let* ((da (run-cmd (list llvm-od "-d" "--disassemble-symbols=trim-probe" oa)))
                      (atxt (at da 1))
@@ -677,19 +661,19 @@
                                (s/contains atxt "<trim-probe>:")
                                (s/contains atxt "#-0x68]")
                                (s/contains atxt "sp, sp, #0x70"))))
-                (chk st2 "aarch64 trim-probe tmp0..tmp3 frame trim positive pin (sub sp, sp, #0x70 < #0xb0)" aok)))))
+                (tally3-check st2 "aarch64 trim-probe tmp0..tmp3 frame trim positive pin (sub sp, sp, #0x70 < #0xb0)" aok)))))
          (st4
            (cond
              ((not (ok-p bx)) st3)
-             ((not x64-linux-p) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "non-x86_64-Linux host"))
-             ((fx= (len cc) 0) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "gcc/cc not found"))
+             ((not x64-linux-p) (tally3-skip-reason st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "non-x86_64-Linux host"))
+             ((fx= (len cc) 0) (tally3-skip-reason st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "gcc/cc not found"))
              (t
               (let* ((tc (cat td "/tight_host.c"))
                      (_tw (write-file tc (tight-stack-host-c)))
                      (te (cat td "/tight_host"))
                      (cr (run-cmd (list cc "-O2" "-pthread" tc ox "-o" te "-lm")))
                      (rx (if (ok-p cr) (run-cmd (list te)) cr)))
-                (chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib json_ok + tight_rec + tight_probe execution" (ok-p rx)))))))
+                (tally3-check st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib json_ok + tight_rec + tight_probe execution" (ok-p rx)))))))
     st4))
 
 ;; Check alien-lean --emit-prelude public exports + AlienPrelude.lean & contracts_demo.lean freshness.
@@ -706,11 +690,11 @@
                    (s/contains out "\ntheorem aFxWrap_aFxDivInt ")
                    (s/contains out "\ntheorem aFxMulInt_of_small ")
                    (equal out disk)))
-         (st1 (chk st "alien-lean --emit-prelude exposes public aFxWrap_of_bounds & companions matching AlienPrelude.lean" ok1))
+         (st1 (tally3-check st "alien-lean --emit-prelude exposes public aFxWrap_of_bounds & companions matching AlienPrelude.lean" ok1))
          (cd-out (cat td "/contracts_demo_fresh.lean"))
          (rcd (run-cmd (list "build/alien-lean" "--file" "bench/verify/contracts_demo.aln" "--module" "ContractsDemo" "--out" cd-out)))
          (ok2 (and (ok-p rcd) (equal (read-file cd-out) (read-file "bench/verify/contracts_demo.lean"))))
-         (st2 (chk st1 "bench/verify/contracts_demo.lean matches fresh alien-lean extraction" ok2))
+         (st2 (tally3-check st1 "bench/verify/contracts_demo.lean matches fresh alien-lean extraction" ok2))
          ;; Verify alien --verify --json excludes all 6 newly public prelude helpers (0 user theorems on 0-contract file).
          (zt (cat td "/zero_thms.aln"))
          (_wz (write-file zt "(def id ((x i64)) -> i64 x)\n"))
@@ -761,7 +745,7 @@
          (st11 (check-lean-prelude st10 td))
          ;; Regression: non-executable LLVM_OBJDUMP override must fall back cleanly to resolved executable and pass qualify.
          (st12 (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
-                 (skip-chk st11 "stale non-executable LLVM_OBJDUMP override fallback" "llvm-objdump or llvm-dwarfdump not found")
+                 (tally3-skip-reason st11 "stale non-executable LLVM_OBJDUMP override fallback" "llvm-objdump or llvm-dwarfdump not found")
                  (let* ((qr (run-cmd (list "/usr/bin/env" "LLVM_OBJDUMP=/etc/hosts"
                                            (cat "LLVM_DWARFDUMP=" llvm-dd)
                                            "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
