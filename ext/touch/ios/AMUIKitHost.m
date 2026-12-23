@@ -12,15 +12,17 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-/* am_uikit_s_nav_plan reads AmIosPresentation[] as a 32 B / 8 u32 stride with pres_kind at byte 8;
+/* am_uikit_s_nav_plan / pres_plan read AmIosPresentation[<= 8] as a 32 B / 8 u32 stride with pres_kind at byte 8;
  * am_uikit_s_anim_plan and am_uikit_s_nav_plan mirror the AM_ANIM_CURVE_* / AM_PRES_NAV wire values. */
 _Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, screen_id) == 0U &&
                sizeof(((AmIosPresentation *)0)->screen_id) == 4U && offsetof(AmIosPresentation, pres_kind) == 8U &&
-               sizeof(((AmIosPresentation *)0)->pres_kind) == 1U, "am_uikit_s_nav_plan AmIosPresentation ABI");
+               sizeof(((AmIosPresentation *)0)->pres_kind) == 1U && AM_IOS_MAX_PRESENT_DEPTH == 8U,
+               "am_uikit_s_nav_plan / pres_plan AmIosPresentation ABI");
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
-/* am_uikit_s_ui_enum / text_rev / pres_layout / sf_symbol (template weights) mirror these UIKit + wire values. */
+/* am_uikit_s_ui_enum / text_rev / pres_layout / pres_plan / sf_symbol (template weights) mirror these UIKit + wire
+ * values. */
 _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2 &&
                UIViewContentModeScaleToFill == 0 && UIViewContentModeScaleAspectFit == 1 &&
                UIViewContentModeScaleAspectFill == 2 && UIKeyboardTypeDefault == 0 && UIKeyboardTypeNumberPad == 4 &&
@@ -139,10 +141,8 @@ static UIFontWeight weight(int32_t w) {
 
 @interface AMUIKitSheetController : UIViewController <UISheetPresentationControllerDelegate>
 @property(nonatomic, weak) AMUIKitViewController *hostVC;
-@property(nonatomic) uint32_t screenId;
 @property(nonatomic) uint32_t viewEpoch;
 @property(nonatomic) uint32_t resultingDepth;
-@property(nonatomic, strong) UIScrollView *bodyScroll;
 @end
 @implementation AMUIKitSheetController
 - (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
@@ -159,7 +159,6 @@ static UIFontWeight weight(int32_t w) {
 @interface AMUIKitNode : NSObject {
 @public
   uint32_t _handlers[AM_EV_KIND_MAX_UI + 1];
-  uint32_t _epochs[AM_EV_KIND_MAX_UI + 1];
   uint32_t _ps[AM_PROP_FOCUSED + 1]; /* am_uikit_s_prop_state: has-mask + last AM_PROP_* 1..32 values */
   int64_t _ls[AML_N];                /* am_uikit_s_list_state: parked, logical base, content h, window ids */
   UIGestureRecognizer *_gr[AMG_SLOTS]; /* am_uikit_s_gesture_bind slots: tap, double tap, pinch, pan, long, 4 swipe */
@@ -234,7 +233,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 @interface AMUIKitDismissControl : UIButton
 @property(nonatomic) uint32_t screenId;
-@property(nonatomic) uint32_t viewEpoch;
 @property(nonatomic) uint32_t resultingDepth;
 @end
 @implementation AMUIKitDismissControl
@@ -269,13 +267,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   CFTimeInterval _animLastTs;
   int64_t _scrollSt[3]; /* Typed Alien-S am_uikit_s_scroll_sample: {last sample epoch, sample seq, clamped y} */
   NSMutableArray *_pools[AMP_BOX + 1]; /* reuse pools by am_uikit_s_kind_bits pool code (AMP_*) */
+  uint32_t _presIds[AM_IOS_MAX_PRESENT_DEPTH]; /* screen id of each modalViews entry (am_uikit_s_pres_plan old ids) */
 }
 @property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
 @property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong) UIView *rootNodeView;
 @property(nonatomic, strong) NSMutableArray *modalViews;
-@property(nonatomic, strong) NSMutableArray<NSNumber *> *modalScreenIds;
 @property(nonatomic, strong)
     NSMutableArray<AMUIKitSheetController *> *presentedSheets;
 @property(nonatomic, strong)
@@ -470,6 +468,28 @@ static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   });
 }
 
+/* Cancels n's remote image fetch and bumps its request generation, so every pending decode / apply goes stale. */
+static uint64_t cancelImageLoad(AMUIKitViewController *vc, AMUIKitNode *n) {
+  [n.imageTask cancel];
+  n.imageTask = nil;
+  n.imageRequestGen = ++vc.nextImageReqGen;
+  return n.imageRequestGen;
+}
+/* Dismisses every native sheet, then drops the presentation entries above keep (a native sheet's NSNull entry has no
+ * overlay view); am_uikit_s_pres_plan keeps entries only while no native sheet is presented. */
+static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
+  for (AMUIKitSheetController *sc in vc.presentedSheets) {
+    if (sc.presentingViewController)
+      [sc dismissViewControllerAnimated:NO completion:nil];
+  }
+  [vc.presentedSheets removeAllObjects];
+  while (vc.modalViews.count > keep) {
+    id top = vc.modalViews.lastObject;
+    if ([top isKindOfClass:UIView.class])
+      [(UIView *)top removeFromSuperview];
+    [vc.modalViews removeLastObject];
+  }
+}
 static int ui_reset(void *c) {
   AMUIKitViewController *v = VC(c);
   BOOL wasSuppressed = v.suppressCallbacks;
@@ -482,20 +502,11 @@ static int ui_reset(void *c) {
   for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
     if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
     n.desiredFocused = NO;
-    if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-    n.imageRequestGen = ++v.nextImageReqGen;
+    (void)cancelImageLoad(v, n);
     [n.view removeFromSuperview];
   }
-  for (AMUIKitSheetController *sc in v.presentedSheets) {
-    if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
-  }
-  [v.presentedSheets removeAllObjects];
-  for (id overlay in v.modalViews) {
-    if ([overlay isKindOfClass:UIView.class]) [(UIView *)overlay removeFromSuperview];
-  }
+  dropModals(v, 0);
   node_map_clear(&v->_nodes);
-  [v.modalViews removeAllObjects];
-  [v.modalScreenIds removeAllObjects];
   for (int k = AMP_LABEL; k <= AMP_BOX; ++k)
     [v->_pools[k] removeAllObjects];
   v.rootNodeView = nil;
@@ -644,8 +655,7 @@ static int ui_destroy(void *c, uint32_t id) {
     return AM_ERR_INVALID;
   if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
   n.desiredFocused = NO;
-  if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-  n.imageRequestGen = ++v.nextImageReqGen;
+  (void)cancelImageLoad(v, n);
   if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
   if (n.blurView) { [n.blurView removeFromSuperview]; n.blurView = nil; }
   [n.view removeFromSuperview];
@@ -972,9 +982,7 @@ static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode
 }
 static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
                                     UIImageView *iv, NSString *assetKey, BOOL tryNamed) {
-  if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-  uint64_t reqGen = ++vc.nextImageReqGen;
-  n.imageRequestGen = reqGen;
+  (void)cancelImageLoad(vc, n);
   if (assetKey.length == 0) {
     UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
     iv.image = ph;
@@ -1011,18 +1019,16 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     return AM_ERR_INVALID;
   NSString *x = S(s, z);
   if (p == AM_PROP_TEXT) {
-    if (n.kind == AM_VIEW_TEXT) {
-      UILabel *lbl = (UILabel *)n.view;
-      if (!lbl.text || ![lbl.text isEqualToString:x])
-        lbl.text = x;
-    } else if (n.kind == AM_VIEW_BUTTON) {
-      UIButton *btn = (UIButton *)n.view;
-      if (![[btn titleForState:UIControlStateNormal] isEqualToString:x]) {
-        [UIView performWithoutAnimation:^{
-          [btn setTitle:x forState:UIControlStateNormal];
-        }];
-      }
-    } else if (n.kind == AM_VIEW_TEXT_FIELD) {
+    int64_t ts = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S applyFont targets: 1 button, 2 label, 3 field */
+    UILabel *lb = ts == 2 ? (UILabel *)n.view : nil;
+    UIButton *btn = ts == 1 ? (UIButton *)n.view : nil;
+    if (lb && ![lb.text isEqualToString:x]) /* a nil text never equals x */
+      lb.text = x;
+    if (btn && ![[btn titleForState:UIControlStateNormal] isEqualToString:x])
+      [UIView performWithoutAnimation:^{
+        [btn setTitle:x forState:UIControlStateNormal];
+      }];
+    if (ts == 3) {
       n.pendingText = x;
       applyPendingText(vc, n);
     }
@@ -1031,8 +1037,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
   else if (p == AM_PROP_ASSET_ID && n.kind == AM_VIEW_IMAGE) {
     UIImageView *iv = (UIImageView *)n.view;
     if ([x hasPrefix:@"icon:"]) {
-      if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-      n.imageRequestGen = ++vc.nextImageReqGen;
+      (void)cancelImageLoad(vc, n);
       n.isIcon = YES;
       UIImage *tmpl = sfTemplate([x substringFromIndex:5], CHROME_ID(n) == AMC_HEART_BURST); /* 68 pt burst */
       if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil)) iv.image = tmpl;
@@ -1056,12 +1061,10 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       loadBundledPlaceholderOffMain(vc, n, iv, x);
     }
   } else if (p == AM_PROP_IMAGE_URI && n.kind == AM_VIEW_IMAGE) {
-    if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-    if (x.length == 0 && n.isIcon) {
+    uint64_t reqGen = cancelImageLoad(vc, n); /* no decode or fetch holds an icon's generation */
+    if (x.length == 0 && n.isIcon)
       return AM_OK;
-    }
     n.isIcon = NO;
-    n.imageRequestGen = ++vc.nextImageReqGen;
     UIImageView *iv = (UIImageView *)n.view;
     iv.tintColor = nil;
     NSData *ud = [x dataUsingEncoding:NSUTF8StringEncoding];
@@ -1093,7 +1096,6 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       del.controller = vc;
       vc.imageSession = [NSURLSession sessionWithConfiguration:sc delegate:del delegateQueue:nil];
     }
-    uint64_t reqGen = n.imageRequestGen;
     uint32_t nodeId = n.nodeId;
     __weak AMUIKitViewController *wvc = vc;
     __weak AMUIKitNode *wn = n;
@@ -1174,7 +1176,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
   if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev))
     return AM_ERR_INVALID;
   n->_handlers[ev] = hd;
-  n->_epochs[ev] = ep;
+  (void)ep; /* the reconciler checks every event's view epoch (am_ios_s_event_op); no per-binding copy */
   if (ev == AM_EV_SCROLL)
     (void)am_uikit_s_list_state(n->_ls, 1, NULL, (int64_t)incarnation, gen, jump);
   /* Typed Alien-S recognizer plan: slot | count << 4 | class << 8 | require-fail peer + 1 << 12 | 0x10000 peer waits;
@@ -1256,7 +1258,6 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if ((self = [super init])) {
     _uiProfile = profile;
     _modalViews = [NSMutableArray new];
-    _modalScreenIds = [NSMutableArray new];
     _presentedSheets = [NSMutableArray new];
     _nativeViewFactories = [NSMutableDictionary new];
     _nativeEffectHandlers = [NSMutableDictionary new];
@@ -1738,15 +1739,6 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   uint32_t oldRev = n->_tx[0]; /* local edit revision */
   /* Typed Alien-S: -1 revision rollover reset, 0 oversized edit, else the next even local revision. */
   int64_t rev = am_uikit_s_text_rev(n->_ps[AM_PROP_TEXT_REV], oldRev, d ? (int64_t)d.length : -1);
-  if (rev < 0) {
-    _suppressCallbacks = YES;
-    f.text = n.committedText ?: @"";
-    _suppressCallbacks = NO;
-    int rc = [self sendViewportRequestReset:YES];
-    if (rc != AM_OK)
-      NSLog(@"Alien text revision reset: %d", rc);
-    return;
-  }
   int rc = AM_ERR_INVALID;
   if (rev > 0) {
     n->_tx[0] = (uint32_t)rev;
@@ -1760,12 +1752,15 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
     /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
     n.committedText = f.text ?: @"";
     [self dispatchCommittedEffects];
-  } else {
-    n->_tx[0] = oldRev;
-    _suppressCallbacks = YES;
-    f.text = n.committedText ?: @"";
-    _suppressCallbacks = NO;
+    return;
   }
+  n->_tx[0] = oldRev; /* rejected, oversized (0) or rollover (-1) edit: restore the committed text */
+  _suppressCallbacks = YES;
+  f.text = n.committedText ?: @"";
+  _suppressCallbacks = NO;
+  rc = rev < 0 ? [self sendViewportRequestReset:YES] : AM_OK;
+  if (rc != AM_OK)
+    NSLog(@"Alien text revision reset: %d", rc);
 }
 - (void)textSubmitted:(UITextField *)f {
   [self textChanged:f];
@@ -1830,10 +1825,8 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender {
   NSCAssert([NSThread isMainThread], @"Alien dismissal off main thread");
   uint32_t depth = sender.resultingDepth;
-  if (depth < _modalScreenIds.count && depth < _modalViews.count &&
-      _modalScreenIds[depth].unsignedIntValue == sender.screenId &&
-      [_modalViews[depth] isKindOfClass:UIView.class] &&
-      [sender isDescendantOfView:(UIView *)_modalViews[depth]]) {
+  if (depth < _modalViews.count && depth < AM_IOS_MAX_PRESENT_DEPTH && _presIds[depth] == sender.screenId &&
+      [_modalViews[depth] isKindOfClass:UIView.class] && [sender isDescendantOfView:(UIView *)_modalViews[depth]]) {
     (void)am_ios_host_send_dismiss_modal(_alienHost, am_ios_host_view_epoch(_alienHost), depth, 0);
     [self dispatchCommittedEffects];
   }
