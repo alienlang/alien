@@ -1171,7 +1171,7 @@
   (if (null privmap) st (xa-mod-sig-close metas privmap pub-set pub-pfx st)))
 ;; Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 ;; so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
-(def- xa-xif-expand-mac-forms (forms0 ifm partial) !jit
+(def- xa-xif-expand-mac-forms (forms0 ifm partial) (!jit !try)
   (if (null partial)
     (xa-expand-program-if forms0 ifm)
     (let* ((forms1 (xa-nt-desugar-forms forms0))
