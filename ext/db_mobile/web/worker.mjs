@@ -30,14 +30,13 @@ export const checkWorkerSyncHandleSupport = (env = globalThis) => Boolean(
   env?.FileSystemSyncAccessHandle !== undefined
   || typeof env?.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function',
 );
-const enumStr = (v) => (C.isWellFormedStr(v, 64) ? v : '');
-// Wasm op 30 validates every schema/column field type and derives maxBytes/range presence flags and defaults.
+// Wasm op 30 validates every schema/column field type (enum strings too) and derives maxBytes/range flags/defaults.
 const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
   const out = !Array.isArray(t?.columns) || t.columns.length > 256 ? null : C.wcCtlIn(30, [
-    t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, enumStr(t.syncGranularity ?? 'local'),
+    t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
     t.extraLocalStructs ?? 0n, t.columns.map((c) => [
-      c?.id ?? null, c?.name ?? null, enumStr(c?.type), Boolean(c?.nullable), c?.maxBytes ?? null,
+      c?.id ?? null, c?.name ?? null, c?.type ?? null, Boolean(c?.nullable), c?.maxBytes ?? null,
       optCol(c?.min), optCol(c?.max),
     ]),
   ]);
@@ -55,11 +54,11 @@ function encodeWriteOp(op) {
 // Wasm op 32 resolves access/page kinds and validates every tableId/pk/limit/col/budget/aggMode/groupCol as a bigint.
 function encodeQuerySpec(spec) {
   const { access: a, page: p, tableId, predicate, sorts, projection, budget, aggMode: amO, aggOps, groupCol } = spec;
-  const ak = a ? a.kind : null, pk = p ? p.kind : null, am = amO ?? 0n;
+  const ak = a ? (a.kind ?? '') : null, pk = p ? (p.kind ?? '') : null, am = amO ?? 0n;
   const badS = sorts != null && (!Array.isArray(sorts) || sorts.length > 256);
   const out = badS ? null : C.wcCtlIn(32, [
-    tableId, a ? enumStr(ak) : null, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
-    sorts ? sorts.map((s) => [s.col, Boolean(s.desc), Boolean(s.nullsLast)]) : null, p ? enumStr(pk) : null,
+    tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
+    sorts ? sorts.map((s) => [s.col, Boolean(s.desc), Boolean(s.nullsLast)]) : null, pk,
     !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [Boolean(p.hasAfter), p.afterPk, p.limit]
       : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
     projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
@@ -265,9 +264,9 @@ export class AlienDBWorkerHost {
         heapBudget: hb = BigInt(DEFAULT_DB_HEAP_BUDGET), gcHeadroom: gc = BigInt(DEFAULT_GC_HEADROOM),
         replicaId: rid = randomU60(this._randomBytes), structs, profile = 'core', wasmUrl, sealWasmUrl,
       } = o;
-      i61(sv, 'sv'); u60(hb, 'hb'); u60(gc, 'gc'); u60(rid, 'rid');
-      const expLvl = profileLevelFromName(profile), cr = C.wcCtl(33, [profile, enumStr(dm), hb, gc, rid]);
-      if (!Array.isArray(cr)) throw dbErr('bad-argument', `create opts: ${dm}`);
+      i61(sv, 'sv');
+      const expLvl = profileLevelFromName(profile), cr = C.wcCtlIn(33, [profile, dm, hb, gc, rid]);
+      if (!Array.isArray(cr)) throw dbErr('bad-argument', 'invalid create options');
       const mode = Number(cr[1]), cls = this._probeCls(mode);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE + Number(hb));
       let br = null, sb = null, kr = 0n;
@@ -361,7 +360,7 @@ export class AlienDBWorkerHost {
         sealWasmUrl, searchDefs,
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
-      // Wasm op 34 takes openVerify as an enum string or safe-integer Number, segFormat as a Number or 1n/2n.
+      // Wasm op 34 takes openVerify as an enum string or safe Number, segFormat as a Number or 1n/2n, gc as u60 bigint.
       const expLvl = profileLevelFromName(profile);
       const vp = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, Boolean(sealSnap), gc]);
       if (!Array.isArray(vp)) throw dbErr('bad-arg', 'invalid open options');
