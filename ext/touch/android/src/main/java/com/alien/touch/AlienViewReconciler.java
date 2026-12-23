@@ -123,10 +123,9 @@ public final class AlienViewReconciler {
     private final AmProtocol.LongObjMap<ShadowNode> committedNodes = new AmProtocol.LongObjMap<ShadowNode>(16);
     private final AmProtocol.LongLongMap committedFieldIdToNode = new AmProtocol.LongLongMap(8);
     private final AmProtocol.LongLongMap committedListIdToNode = new AmProtocol.LongLongMap(8);
-    private final AmProtocol.LongSet committedLazyListIds = new AmProtocol.LongSet(8);
-    private final AmProtocol.LongSet committedScrollViewIds = new AmProtocol.LongSet(8);
-    private final AmProtocol.LongSet committedTextFieldIds = new AmProtocol.LongSet(8);
-    private final AmProtocol.LongSet committedToggleIds = new AmProtocol.LongSet(8);
+    static final int[] TRACKED_KINDS = {AmProtocol.VIEW_LAZY_LIST, AmProtocol.VIEW_SCROLL_VIEW,
+        AmProtocol.VIEW_TEXT_FIELD, AmProtocol.VIEW_TOGGLE};
+    private final AmProtocol.LongSet[] tracked = new AmProtocol.LongSet[AmProtocol.VIEW_KIND_COUNT_UI];
     private final AmProtocol.LongSet committedPresentRoots = new AmProtocol.LongSet(8);
     private final int profile;
     private long committedRootId, committedViewEpoch, committedFrameSeq, shadowRevision;
@@ -138,6 +137,7 @@ public final class AlienViewReconciler {
     public AlienViewReconciler(int profile) {
         if (!AmProtocol.isValidProfile(profile)) throw new IllegalArgumentException("Invalid profile: " + profile);
         this.profile = profile;
+        for (int kind : TRACKED_KINDS) tracked[kind] = new AmProtocol.LongSet(8);
     }
 
     public int getProfile()                                           { return profile; }
@@ -147,10 +147,7 @@ public final class AlienViewReconciler {
     public int getCommittedNodeCount()                                { return committedNodes.size(); }
     public ShadowNode getCommittedNode(long nodeId)                   { return committedNodes.get(nodeId); }
     public List<AlienViewBackend.PresentationEntry> getCommittedPresentStack() { return Collections.unmodifiableList(committedPresentStack); }
-    AmProtocol.LongSet getCommittedLazyListIds()                      { return committedLazyListIds; }
-    AmProtocol.LongSet getCommittedScrollViewIds()                    { return committedScrollViewIds; }
-    AmProtocol.LongSet getCommittedTextFieldIds()                     { return committedTextFieldIds; }
-    AmProtocol.LongSet getCommittedToggleIds()                        { return committedToggleIds; }
+    AmProtocol.LongSet trackedIds(int kind)                           { return tracked[kind]; }
     long findLazyListNodeByListId(long listId)                        { return committedListIdToNode.getOrDefault(listId, 0L); }
     long findTextFieldNodeByFieldId(long fieldId)                     { return committedFieldIdToNode.getOrDefault(fieldId, 0L); }
     public static boolean isSupportedViewKind(int kind)               { return AmProtocol.isValidViewKind(kind); }
@@ -201,13 +198,7 @@ public final class AlienViewReconciler {
         if (applying) throw new IllegalStateException("Cannot reset shadow during patch application");
         shadowRevision++;
         releaseAllScratch();
-        committedNodes.clear();
-        committedFieldIdToNode.clear();
-        committedListIdToNode.clear();
-        committedLazyListIds.clear();
-        committedScrollViewIds.clear();
-        committedTextFieldIds.clear();
-        committedToggleIds.clear();
+        clearCommittedNodes();
         committedPresentRoots.clear();
         committedRootId = 0L;
         committedPresentStack = new ArrayList<AlienViewBackend.PresentationEntry>(0);
@@ -671,15 +662,16 @@ public final class AlienViewReconciler {
                     }
                 }
             }
-            if (!isFullReset && !committedScrollViewIds.isEmpty()) {
-                AlienReconcilerSupport.validateScrollViewsInSet(committedScrollViewIds, baseNodes, stagedNodes, displayScaleQ4);
+            AmProtocol.LongSet scroll = tracked[AmProtocol.VIEW_SCROLL_VIEW], lazy = tracked[AmProtocol.VIEW_LAZY_LIST];
+            if (!isFullReset && !scroll.isEmpty()) {
+                AlienReconcilerSupport.validateScrollViewsInSet(scroll, baseNodes, stagedNodes, displayScaleQ4);
             }
             if (createdScrollViewIds != null) {
                 AlienReconcilerSupport.validateScrollViewsInSet(createdScrollViewIds, baseNodes, stagedNodes, displayScaleQ4);
             }
-            if (!isFullReset && !committedLazyListIds.isEmpty()) {
+            if (!isFullReset && !lazy.isEmpty()) {
                 if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(4);
-                rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(committedLazyListIds, baseNodes, stagedNodes,
+                rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(lazy, baseNodes, stagedNodes,
                     displayScaleQ4, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
             }
             if (createdLazyListIds != null) {
@@ -881,13 +873,7 @@ public final class AlienViewReconciler {
     private void publishCommitted(ValidatedPatch patch) {
         AmProtocol.LongObjMap<ShadowNode> staged = patch.stagedNodes;
         if (patch.header.isFullReset()) {
-            committedNodes.clear();
-            committedFieldIdToNode.clear();
-            committedListIdToNode.clear();
-            committedLazyListIds.clear();
-            committedScrollViewIds.clear();
-            committedTextFieldIds.clear();
-            committedToggleIds.clear();
+            clearCommittedNodes();
         } else if (staged != null) {
             /* Apply deletion tombstones before live writes so fieldId/listId index transfers never clobber new owners. */
             for (int i = 0, cap = staged.capacity(); i < cap; i++) {
@@ -920,28 +906,24 @@ public final class AlienViewReconciler {
         nextIncarnation = patch.nextIncarnation;
     }
 
+    private void clearCommittedNodes() {
+        committedNodes.clear();
+        committedFieldIdToNode.clear();
+        committedListIdToNode.clear();
+        for (int kind : TRACKED_KINDS) tracked[kind].clear();
+    }
+
     private void updateCommittedIndex(ShadowNode n, boolean add) {
-        if (n.kind == AmProtocol.VIEW_LAZY_LIST) {
-            if (add) {
-                committedLazyListIds.add(n.id);
-                if (n.listId != 0L) committedListIdToNode.put(n.listId, n.id);
-            } else {
-                committedLazyListIds.remove(n.id);
-                if (n.listId != 0L && committedListIdToNode.getOrDefault(n.listId, 0L) == n.id) committedListIdToNode.remove(n.listId);
-            }
-        } else if (n.kind == AmProtocol.VIEW_SCROLL_VIEW) {
-            if (add) committedScrollViewIds.add(n.id); else committedScrollViewIds.remove(n.id);
-        } else if (n.kind == AmProtocol.VIEW_TEXT_FIELD) {
-            if (add) {
-                committedTextFieldIds.add(n.id);
-                if (n.fieldId != 0L) committedFieldIdToNode.put(n.fieldId, n.id);
-            } else {
-                committedTextFieldIds.remove(n.id);
-                if (n.fieldId != 0L && committedFieldIdToNode.getOrDefault(n.fieldId, 0L) == n.id) committedFieldIdToNode.remove(n.fieldId);
-            }
-        } else if (n.kind == AmProtocol.VIEW_TOGGLE) {
-            if (add) committedToggleIds.add(n.id); else committedToggleIds.remove(n.id);
-        }
+        AmProtocol.LongSet ids = tracked[n.kind];
+        if (ids == null) return;
+        if (add) ids.add(n.id);
+        else ids.remove(n.id);
+        boolean lazy = n.kind == AmProtocol.VIEW_LAZY_LIST;
+        long key = lazy ? n.listId : (n.kind == AmProtocol.VIEW_TEXT_FIELD) ? n.fieldId : 0L;
+        if (key == 0L) return;
+        AmProtocol.LongLongMap owners = lazy ? committedListIdToNode : committedFieldIdToNode;
+        if (add) owners.put(key, n.id);
+        else if (owners.getOrDefault(key, 0L) == n.id) owners.remove(key);
     }
 
     private int initialRoleOf(boolean isFullReset, long nodeId) {
