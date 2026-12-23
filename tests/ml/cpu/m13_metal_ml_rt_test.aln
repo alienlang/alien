@@ -190,6 +190,7 @@
                                                            "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
                                                            "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
                                                            "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                                                           "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"
                                                            "ext/ml/alien_ml_rt.c")))
         (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
     t))
