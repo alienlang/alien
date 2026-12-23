@@ -45,39 +45,24 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Raw command that raises on error, returning the payload.
-  (def- call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
-    (l3/l3-call! sess cmd))
-
+  (def- call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try) (l3/l3-call! sess cmd))
   ;; Formats every element with str (strings unchanged).
   (def- map-str ((xs (list any)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (map-str (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
-
   ;; Space-joined tokens.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs nil) " "))
-
+  (def- j ((xs (list any))) -> str (string-join (map-str xs nil) " "))
   ;; Comma-joined tokens.
-  (def- csv ((xs (list any))) -> str
-    (string-join (map-str xs nil) ","))
-
+  (def- csv ((xs (list any))) -> str (string-join (map-str xs nil) ","))
   ;; Wire token for element offset off of handle h ("h" or "h+off"; 0 stays "0").
-  (def- hoff ((h i64) (off i64)) -> str
-    (cond ((fx= h 0) "0") ((fx= off 0) (str h)) (t (cat (str h) "+" (str off)))))
-
+  (def- hoff ((h i64) (off i64)) -> str (cond ((fx= h 0) "0") ((fx= off 0) (str h)) (t (cat (str h) "+" (str off)))))
   ;; Allocates an uninitialized device slot.
-  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (l3/l3-alloc! sess dt (if (fx< n 1) 1 n)))
-
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try) (l3/l3-alloc! sess dt (if (fx< n 1) 1 n)))
   ;; Allocates and zero-fills a slot.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (alloc! sess dt n)))
-      (call! sess (j (list "SV_ZERO" h (if (fx< n 1) 1 n))))
-      h))
-
+    (let ((h (alloc! sess dt n))) (call! sess (j (list "SV_ZERO" h (if (fx< n 1) 1 n)))) h))
   ;; Uploads integers into an i32/u32 slot at an element offset (synchronous, outside capture).
   (def sv-set-i32! ((sess rt/RtSession) (h i64) (off i64) (xs (list i64))) -> bool (!io !net !try)
     (if (null xs) t (progn (call! sess (j (list "SV_SET_I32" (hoff h off) (csv xs)))) t)))
-
   ;; Uploads floats into an f32 slot at an element offset.
   (def- set-f32! ((sess rt/RtSession) (h i64) (off i64) (xs (list f64))) -> bool (!io !net !try)
     (if (null xs) t (progn (call! sess (j (list "SV_SET_F32" (hoff h off) (csv xs)))) t)))
@@ -111,65 +96,54 @@
         (if (fx> n m) (append vals (sv-get-i32! sess h (fx+ off m) (fx- n m))) vals))))
 
   ;; n copies of v.
-  (def- rep ((v any) (n i64)) -> (list any)
-    (rep-go v n nil))
+  (def- rep ((v any) (n i64)) -> (list any) (rep-go v n nil))
   ;; Accumulator of rep.
   (def- rep-go ((v any) (n i64) (acc (list any))) -> (list any)
     (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
-
   ;; Integers [a, b).
-  (def- range ((a i64) (b i64)) -> (list i64)
-    (range-go a (fx- b 1) nil))
+  (def- range ((a i64) (b i64)) -> (list i64) (range-go a (fx- b 1) nil))
   ;; Accumulator of range.
   (def- range-go ((a i64) (i i64) (acc (list i64))) -> (list i64)
     (if (fx< i a) acc (range-go a (fx- i 1) (cons i acc))))
-
   ;; First n elements of xs.
-  (def- take ((xs (list any)) (n i64)) -> (list any)
-    (take-go xs n nil))
+  (def- take ((xs (list any)) (n i64)) -> (list any) (take-go xs n nil))
   ;; Accumulator of take.
   (def- take-go ((xs (list any)) (n i64) (acc (list any))) -> (list any)
     (if (or (fx<= n 0) (null xs)) (reverse acc) (take-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
   ;; xs without its first n elements.
-  (def- drop ((xs (list any)) (n i64)) -> (list any)
-    (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
-
+  (def- drop ((xs (list any)) (n i64)) -> (list any) (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
   ;; Elements [a, b) of a persistent vector as a list.
-  (def- pv-slice ((pv any) (a i64) (b i64)) -> (list any)
-    (pv-slice-go pv a (fx- b 1) nil))
+  (def- pv-slice ((pv any) (a i64) (b i64)) -> (list any) (pv-slice-go pv a (fx- b 1) nil))
   ;; Accumulator of pv-slice (walks down from i).
   (def- pv-slice-go ((pv any) (a i64) (i i64) (acc (list any))) -> (list any)
     (if (fx< i a) acc (pv-slice-go pv a (fx- i 1) (cons (pvec-ref pv i) acc))))
-
   ;; Persistent vector from a list.
-  (def- pv-of ((xs (list any))) -> any
-    (pv-append (pvec-empty) xs))
+  (def- pv-of ((xs (list any))) -> any (pv-append (pvec-empty) xs))
   ;; Appends every element of xs to pv.
   (def- pv-append ((pv any) (xs (list any))) -> any
     (if (null xs) pv (pv-append (pvec-push pv (car xs)) (cdr xs))))
-
   ;; Maximum of two integers.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; Minimum of two integers.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Ceiling division.
   (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
-
   ;; Sum of integers.
-  (def- isum ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (isum (cdr xs) (fx+ acc (car xs)))))
-
+  (def- isum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (isum (cdr xs) (fx+ acc (car xs)))))
   ;; Index of the first element equal to x, or -1.
   (def- index-of ((xs (list any)) (x any) (i i64)) -> i64
     (cond ((null xs) -1) ((equal (car xs) x) i) (t (index-of (cdr xs) x (fx+ i 1)))))
-
   ;; xs without the elements equal to x.
-  (def- remove ((xs (list any)) (x any)) -> (list any)
-    (remove-go xs x nil))
+  (def- remove ((xs (list any)) (x any)) -> (list any) (remove-go xs x nil))
   ;; Accumulator of remove.
   (def- remove-go ((xs (list any)) (x any) (acc (list any))) -> (list any)
     (cond ((null xs) (reverse acc)) ((equal (car xs) x) (remove-go (cdr xs) x acc)) (t (remove-go (cdr xs) x (cons (car xs) acc)))))
+  ;; Removes the first element equal to x from xs (O(1) zero-alloc when x is at head).
+  (def- remove-first ((xs (list any)) (x any)) -> (list any)
+    (if (and (pairp xs) (equal (car xs) x)) (cdr xs) (remove-first-go xs x nil)))
+  ;; Accumulator of remove-first (preserves remaining suffix sharing via rev-onto).
+  (def- remove-first-go ((xs (list any)) (x any) (acc (list any))) -> (list any)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (rev-onto acc (cdr xs))) (t (remove-first-go (cdr xs) x (cons (car xs) acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -1144,22 +1118,32 @@
   ;; 'prefill-first N (up to N consecutive prefill-only steps while requests wait: decoders pause instead of riding along in
   ;; every long prefill step, so each sequence sees at most one stall per burst; 0, the default, keeps decode-first steps).
   (def sched-new ((e any) (opts any)) -> any
-    (map 'e e 'cache (rx-new (get e 'nblocks)) 'seqs (map) 'arrivals nil 'waiting nil 'running nil
-         'rows (range 0 (get e 'max-seqs)) 'step 0 'done nil 'aborted nil
-         'budget (imin (opt opts 'budget (get e 'tmax)) (get e 'tmax)) 'chunk (opt opts 'chunk 512)
-         'cache-on (opt opts 'prefix-cache t) 'stop (opt opts 'stop nil) 'trace (opt opts 'trace nil) 'check (opt opts 'check t)
-         'prefill-tokens 0 'decode-tokens 0 'hit-tokens 0 'peak-used 0 'preemptions 0 'steps 0 'step-ns nil
-         'prefill-first (opt opts 'prefill-first 0) 'pf-run 0))
+    (let ((stop (opt opts 'stop nil)))
+      (map 'e e 'cache (rx-new (get e 'nblocks)) 'seqs (map) 'arrivals nil 'waiting nil 'waiting-back nil 'running nil
+           'rows (range 0 (get e 'max-seqs)) 'step 0 'done nil 'aborted nil
+           'budget (imin (opt opts 'budget (get e 'tmax)) (get e 'tmax)) 'chunk (opt opts 'chunk 512)
+           'cache-on (opt opts 'prefix-cache t) 'stop stop 'stop-idx (stop-index stop)
+           'trace (opt opts 'trace nil) 'check (opt opts 'check t)
+           'prefill-tokens 0 'decode-tokens 0 'hit-tokens 0 'peak-used 0 'preemptions 0 'steps 0 'step-ns nil
+           'prefill-first (opt opts 'prefill-first 0) 'pf-run 0)))
 
-  ;; Field of the scheduler state.
-  (def sched-get ((s any) (k sym)) -> any (get s k))
+  ;; Materializes the two-list waiting FIFO queue into forward order.
+  (def- waiting-list ((s any)) -> (list any)
+    (let ((wb (map-get-or s 'waiting-back nil)))
+      (if (null wb) (get s 'waiting) (append (get s 'waiting) (reverse wb)))))
+
+  ;; Field of the scheduler state (materializes FIFO order for 'arrivals and 'waiting).
+  (def sched-get ((s any) (k sym)) -> any
+    (cond ((eq k 'arrivals) (reverse (get s 'arrivals)))
+          ((eq k 'waiting) (waiting-list s))
+          (t (get s k))))
 
   ;; Sequence record.
   (def- seq ((s any) (id any)) -> any (get (get s 'seqs) id))
   ;; Replaces a sequence record.
   (def- seq-put ((s any) (sq any)) -> any (put s 'seqs (put (get s 'seqs) (get sq 'id) sq)))
 
-  ;; Queues a request (it becomes schedulable at its arrival step).
+  ;; Queues a request in O(1) (arrivals stored newest-first and reversed once on drain).
   (def sched-submit ((s any) (rq (list any))) -> any
     (let* ((id (nth 0 rq)) (prompt (nth 1 rq))
            (plen (length prompt))
@@ -1175,17 +1159,17 @@
       (if (or (fx< plen 1) (fx< (nth 2 rq) 1)) (error "llama3_scheduler: request needs a prompt and max-new >= 1") nil)
       (if (and (fx> pmax 0) (fx> plen pmax)) (error "llama3_scheduler: prompt exceeds engine max-ctx") nil)
       (lr/lr-check-adapter (get s 'e) (get sq 'adapter))
-      (put (seq-put s sq) 'arrivals (append (get s 'arrivals) (list id)))))
+      (put (seq-put s sq) 'arrivals (cons id (get s 'arrivals)))))
 
   ;; True when nothing is queued, waiting or running.
   (def sched-idle-p ((s any)) -> bool
-    (and (null (get s 'arrivals)) (null (get s 'waiting)) (null (get s 'running))))
+    (and (null (get s 'arrivals)) (null (get s 'waiting)) (null (map-get-or s 'waiting-back nil)) (null (get s 'running))))
 
-  ;; Moves requests whose arrival step has come into the waiting queue in O(W + K) (single append).
+  ;; Moves requests whose arrival step has come into the two-list waiting FIFO in O(A) amortized (never scans waiting).
   (def- activate ((s any) (ids (list any)) (keep (list any)) (act-rev (list any)) (now i64)) -> any !io
     (if (null ids)
-      (let ((s1 (put s 'arrivals (reverse keep))))
-        (if (null act-rev) s1 (put s1 'waiting (append (get s1 'waiting) (reverse act-rev)))))
+      (let ((s1 (put s 'arrivals keep)))
+        (if (null act-rev) s1 (put s1 'waiting-back (append act-rev (map-get-or s1 'waiting-back nil)))))
       (let ((sq (seq s (car ids))))
         (if (fx<= (get sq 'arrival) (get s 'step))
           (activate (seq-put s (put (put sq 'state 'waiting) 't-arrive now))
@@ -1233,9 +1217,11 @@
                               (insert-blocks (nth 2 al) toks blocks (last-or ids root) have (fx/ ll 16) id nil nil)
                               (list nil (nth 2 al))))
                        (row (car rows))
-                       (sq2 (put (put (put (put (put (put (put (put (put sq 'row row) 'blocks blocks) 'nb nb) 'nodes (append ids (nth 0 ins)))
-                                                'ncomp (fx* 16 have)) 'hit (fx* 16 have)) 'state 'running) 'pending-start have)
-                    'nodes-ready nil)))
+                       (sq2 (put (put (put (put (put (put (put (put (put (put sq 'row row) 'blocks blocks) 'nb nb)
+                                                                    'nodes (append ids (nth 0 ins)))
+                                                               'ncomp (fx* 16 have)) 'hit (fx* 16 have)) 'state 'running)
+                                                'pend-nodes (nth 0 ins)) 'pend-idx have)
+                                 'nodes-ready (null (nth 0 ins)))))
                   (sv-set-row! sess (get s 'e) row (pv-slice blocks 0 nb))
                   (sv-set-sampling! sess (get s 'e) row (get sq 'temp) (get sq 'topp) (get sq 'seed))
                   (let ((gr (get (get s 'e) 'grammar)))
@@ -1244,7 +1230,7 @@
                       nil))
                   (list 'ok (put (put (put (put (put (seq-put s sq2) 'cache (nth 1 ins)) 'rows (cdr rows))
                                            'running (append (get s 'running) (list id)))
-                                      'waiting (remove (get s 'waiting) id))
+                                      'waiting (remove-first (get s 'waiting) id))
                                  'hit-tokens (fx+ (get s 'hit-tokens) (fx* 16 have))))))))))))
 
   ;; Splits a sequence's nodes into computed ones (pending computed nodes become ready) and uncomputed pending
@@ -1275,8 +1261,9 @@
            (alln (append kept (nth 0 ins)))
            (c2 (rx-release (nth 1 ins) alln))
            (c3 (rx-free-blocks c2 (pv-slice blocks (imax (length alln) (length nodes)) (get sq 'nb))))
-           (s1 (put (put (put s 'cache c3) 'rows (cons (get sq 'row) (get s 'rows))) 'running (remove (get s 'running) id)))
-           (base (put (put (put (put (put sq 'row -1) 'blocks (pvec-empty)) 'nb 0) 'nodes nil) 'ncomp 0)))
+           (s1 (put (put (put s 'cache c3) 'rows (cons (get sq 'row) (get s 'rows))) 'running (remove-first (get s 'running) id)))
+           (base (put (put (put (put (put (put (put sq 'row -1) 'blocks (pvec-empty)) 'nb 0) 'nodes nil) 'pend-nodes nil)
+                           'pend-idx 0) 'ncomp 0)))
       (cond
         ((eq mode 'preempt)
          (put (put (seq-put s1 (put base 'state 'waiting)) 'waiting (cons id (get s1 'waiting)))
@@ -1291,7 +1278,8 @@
       (cond ((null sq) s)
             ((eq (get sq 'state) 'running) (retire s id 'abort 0))
             ((or (eq (get sq 'state) 'waiting) (eq (get sq 'state) 'arriving))
-             (put (put (put (seq-put s (put sq 'state 'aborted)) 'waiting (remove (get s 'waiting) id))
+             (put (put (put (put (seq-put s (put sq 'state 'aborted)) 'waiting (remove (get s 'waiting) id))
+                            'waiting-back (remove (map-get-or s 'waiting-back nil) id))
                        'arrivals (remove (get s 'arrivals) id))
                   'aborted (cons id (get s 'aborted))))
             (t s))))
@@ -1345,18 +1333,24 @@
             (plan-prefill s (cdr ids) (cons (list (car ids) ch) plan) (put planned (car ids) t) (fx- budget ch)))
           (plan-prefill s (cdr ids) plan planned budget)))))
 
-  ;; Admits waiting requests in FIFO order while rows, blocks and budget remain (requests waiting on an in-flight
-  ;; prefix are skipped): (s plan budget).
+  ;; Admits waiting requests in FIFO order across the two-list waiting queue while rows, blocks and budget remain.
   (def- plan-admit! ((sess rt/RtSession) (s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any) (!io !net !try)
-    (if (or (null ids) (fx<= budget 0))
-      (list s plan budget)
-      (let ((r (try-admit! sess s (car ids))))
-        (cond
-          ((eq (nth 0 r) 'ok)
-           (let* ((s2 (nth 1 r)) (sq (seq s2 (car ids))) (ch (imin (fx- (get sq 'len) (get sq 'ncomp)) (imin budget (get s2 'chunk)))))
-             (plan-admit! sess s2 (cdr ids) (cons (list (car ids) ch) plan) (fx- budget ch))))
-          ((eq (nth 0 r) 'wait) (plan-admit! sess (nth 1 r) (cdr ids) plan budget))
-          (t (list (nth 1 r) plan budget))))))
+    (cond
+      ((fx<= budget 0) (list s plan budget))
+      ((null ids)
+       (let ((wb (map-get-or s 'waiting-back nil)))
+         (if (null wb)
+           (list s plan budget)
+           (let ((wf (reverse wb)))
+             (plan-admit! sess (put (put s 'waiting (append (get s 'waiting) wf)) 'waiting-back nil) wf plan budget)))))
+      (t
+       (let ((r (try-admit! sess s (car ids))))
+         (cond
+           ((eq (nth 0 r) 'ok)
+            (let* ((s2 (nth 1 r)) (sq (seq s2 (car ids))) (ch (imin (fx- (get sq 'len) (get sq 'ncomp)) (imin budget (get s2 'chunk)))))
+              (plan-admit! sess s2 (cdr ids) (cons (list (car ids) ch) plan) (fx- budget ch))))
+           ((eq (nth 0 r) 'wait) (plan-admit! sess (nth 1 r) (cdr ids) plan budget))
+           (t (list (nth 1 r) plan budget)))))))
 
   ;; Step segments of a plan (in plan order).
   (def- plan-segs ((s any) (plan (list any)) (acc (list any))) -> (list any)
@@ -1371,13 +1365,13 @@
                           (get sq 'adapter)))))
         (plan-segs s (cdr plan) (cons seg acc)))))
 
-  ;; Marks pending nodes of a sequence ready once their 16 positions are computed.
-  (def- ready-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64)) -> any
+  ;; Marks newly completed pending nodes ready from block index i in O(k) amortized: returns (cache rem-ids next-i).
+  (def- ready-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64)) -> (list any)
     (if (or (null ids) (fx> (fx* (fx+ i 1) 16) ncomp))
-      c
+      (list c ids i)
       (ready-nodes (if (get (rx-node c (car ids)) 'ready) c (rx-mark-ready c (car ids))) (cdr ids) (fx+ i 1) ncomp)))
 
-  ;; Applies a finished step: advances computed counts, appends sampled tokens, finishes sequences.
+  ;; Applies a finished step: advances computed counts, pending-node cursor in O(P) total, and appends sampled tokens.
   (def- absorb ((s any) (plan (list any)) (toks (list i64)) (lgs (list any)) (now i64)) -> any
     (if (null plan)
       s
@@ -1385,14 +1379,19 @@
              (rem0 (fx- (get sq 'len) (get sq 'ncomp)))
              (ncomp (fx+ (get sq 'ncomp) ch))
              (want (fx= ncomp (get sq 'len)))
-             ;; A one-token segment past the prompt is a decode step; everything else is (re)prefill.
-             ;; Once every prompt node is ready (decode steps) the node walk is skipped.
-             (nready (or (map-get-or sq 'nodes-ready nil) (fx>= ncomp (fx* 16 (length (get sq 'nodes))))))
+             ;; Advance pending-node cursor only across newly completed 16-token blocks (O(P) total over all chunks).
+             (done-nd (map-get-or sq 'nodes-ready nil))
+             (rn (if done-nd
+                   (list (get s 'cache) nil 0)
+                   (ready-nodes (get s 'cache)
+                                (if (has sq 'pend-nodes) (get sq 'pend-nodes) (get sq 'nodes))
+                                (map-get-or sq 'pend-idx 0) ncomp)))
              (s1 (put (if (and (fx= ch 1) (fx= rem0 1) (fx>= (get sq 'ncomp) (get sq 'plen)))
                         (put s 'decode-tokens (fx+ (get s 'decode-tokens) 1))
                         (put s 'prefill-tokens (fx+ (get s 'prefill-tokens) ch)))
-                      'cache (if (map-get-or sq 'nodes-ready nil) (get s 'cache) (ready-nodes (get s 'cache) (get sq 'nodes) 0 ncomp))))
-             (sq1 (put (put sq 'ncomp ncomp) 'nodes-ready nready)))
+                      'cache (nth 0 rn)))
+             (sq1 (put (put (put (put sq 'ncomp ncomp) 'pend-nodes (nth 1 rn)) 'pend-idx (nth 2 rn))
+                       'nodes-ready (or done-nd (null (nth 1 rn))))))
         (if (not want)
           (absorb (seq-put s1 sq1) (cdr plan) toks lgs now)
           (let* ((tk (car toks)) (gen (fx+ (get sq 'gen) 1))
@@ -1401,7 +1400,7 @@
                            't-first (if (fx= gen 1) now (get sq 't-first))))
                  (s2 (seq-put s1 (if (null lgs) sq2 (put sq2 'lgs (cons (car lgs) (get sq 'lgs)))))))
             (absorb (if (or (fx>= gen (get sq 'max-new))
-                            (and (not (get sq 'ignore-eos)) (fx>= (index-of (get s 'stop) tk 0) 0)))
+                            (and (not (get sq 'ignore-eos)) (stop-hit-p (get s 'stop-idx) tk)))
                       (retire s2 id 'finish now)
                       s2)
                     (cdr plan) (cdr toks) (if (null lgs) nil (cdr lgs)) now))))))
@@ -1414,7 +1413,7 @@
   ;; f32 logits row of every sampled token is kept in the sequence record ('lgs, newest first).
   (def sched-step! ((sess rt/RtSession) (s0 any)) -> any (!io !fs-ro !net !try)
     (let* ((t0 (sys-time-ns))
-           (s (activate s0 (get s0 'arrivals) nil nil t0))
+           (s (activate s0 (reverse (get s0 'arrivals)) nil nil t0))
            (pf (if (fx< (get s 'pf-run) (get s 'prefill-first)) (plan-prefill-first! sess s) nil))
            (a (if (null pf) (plan-decode-first! sess (put s 'pf-run 0)) pf))
            (s3 (nth 0 a)) (plan (reverse (nth 1 a))))
@@ -1440,7 +1439,7 @@
   ;; Prefill-only plan while requests wait (prefill chunks, then admissions): (s plan budget) with 'pf-run advanced, or
   ;; nil when there is no prefill work (the step falls back to decode-first).
   (def- plan-prefill-first! ((sess rt/RtSession) (s any)) -> any (!io !net !try)
-    (if (null (get s 'waiting))
+    (if (and (null (get s 'waiting)) (null (map-get-or s 'waiting-back nil)))
       nil
       (let* ((p (plan-prefill s (get s 'running) nil (map) (get s 'budget)))
              (a (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
@@ -1479,12 +1478,24 @@
         s
         (put (put (put (put s 'seqs (map-del (get s 'seqs) id)) 'done nil) 'aborted nil) 'step-ns nil))))
 
-  ;; Aborts every running and waiting request.
+  ;; Aborts every running and waiting/arriving request in O(R + N) preserving exact aborted order.
   (def sched-release-all! ((s any)) -> any
-    (sched-abort-all (sched-abort-all s (get s 'running)) (append (get s 'waiting) (get s 'arrivals))))
-  ;; Aborts the listed requests.
+    (let* ((s1 (sched-abort-all s (get s 'running)))
+           (p1 (abort-queued (get s1 'seqs) (get s1 'waiting) (get s1 'aborted)))
+           (p2 (abort-queued (car p1) (reverse (map-get-or s1 'waiting-back nil)) (cdr p1)))
+           (p3 (abort-queued (car p2) (reverse (get s1 'arrivals)) (cdr p2))))
+      (put (put (put (put (put s1 'seqs (car p3)) 'aborted (cdr p3)) 'waiting nil) 'waiting-back nil) 'arrivals nil)))
+  ;; Aborts the listed requests (used for running sequences that must release rows/blocks).
   (def- sched-abort-all ((s any) (ids (list any))) -> any
     (if (null ids) s (sched-abort-all (sched-abort s (car ids)) (cdr ids))))
+  ;; Marks queued ('waiting/'arriving) request ids aborted in a single O(N) pass without rescanning lists.
+  (def- abort-queued ((seqs any) (ids (list any)) (aborted (list any))) -> (pair any (list any))
+    (if (null ids)
+      (cons seqs aborted)
+      (let* ((id (car ids)) (sq (get seqs id)))
+        (if (and (not (null sq)) (or (eq (get sq 'state) 'waiting) (eq (get sq 'state) 'arriving)))
+          (abort-queued (put seqs id (put sq 'state 'aborted)) (cdr ids) (cons id aborted))
+          (abort-queued seqs (cdr ids) aborted)))))
 
   ;; Block accounting: (free cached-nodes private-live total consistent).
   (def sched-stats ((s any)) -> (list any)
@@ -1586,13 +1597,13 @@
     (!io !net !try)
     (if (null prompts)
       (reverse acc)
-      (let ((tk (prefill-one! sess e b (car prompts) 0 want)))
+      (let ((tk (prefill-one! sess e b (car prompts) (length (car prompts)) 0 want)))
         (prefill-rows! sess e (cdr prompts) (fx+ b 1) want (cons tk acc)))))
-  ;; Chunked prefill of one prompt from position p0.
-  (def- prefill-one! ((sess rt/RtSession) (e any) (row i64) (prompt (list i64)) (p0 i64) (want bool)) -> i64 (!io !net !try)
-    (let* ((n (length prompt)) (ch (imin n (get e 'tmax))) (last (fx= ch n))
+  ;; Chunked prefill of one prompt from position p0 with rem remaining tokens.
+  (def- prefill-one! ((sess rt/RtSession) (e any) (row i64) (prompt (list i64)) (rem i64) (p0 i64) (want bool)) -> i64 (!io !net !try)
+    (let* ((ch (imin rem (get e 'tmax))) (last (fx= ch rem))
            (r (sv-step! sess e (list (list row p0 (take prompt ch) (and last want))))))
-      (if last (if want (car r) -1) (prefill-one! sess e row (drop prompt ch) (fx+ p0 ch) want))))
+      (if last (if want (car r) -1) (prefill-one! sess e row (drop prompt ch) (fx- rem ch) (fx+ p0 ch) want))))
 
   ;; Static per-row block lists: row b owns blocks b*nb .. b*nb+nb-1.
   (def- set-static-rows! ((sess rt/RtSession) (e any) (bb i64) (nb i64) (b i64)) -> bool (!io !net !try)
@@ -1644,61 +1655,70 @@
   (def- split-out ((vals (list i64)) (ns (list i64)) (w i64) (acc (list any))) -> (list any)
     (if (null ns) (reverse acc) (split-out (drop vals w) (cdr ns) w (cons (take vals (car ns)) acc))))
 
+  ;; Builds an O(1) lookup set map when stop has > 4 fixnums, else keeps stop for exact index-of scan.
+  (def- stop-index ((stop any)) -> any
+    (if (and (pairp stop) (pairp (cdr stop)) (pairp (cdr (cdr stop)))
+             (pairp (cdr (cdr (cdr stop)))) (pairp (cdr (cdr (cdr (cdr stop))))))
+      (let ((m (stop-set-go stop (map)))) (if (null m) stop m))
+      stop))
+  ;; Populates an i64 lookup set map from xs, returning nil on non-fixnum or improper tail (exact index-of parity).
+  (def- stop-set-go ((xs any) (m any)) -> any
+    (cond ((null xs) m) ((and (pairp xs) (fixnump (car xs))) (stop-set-go (cdr xs) (put m (car xs) t))) (t nil)))
+  ;; True when token tk matches stop index si (short list <= 4 or O(1) lookup map).
+  (def- stop-hit-p ((si any) (tk i64)) -> bool
+    (if (mapp si) (has si tk) (fx>= (index-of si tk 0) 0)))
+
   ;; Generates max-new tokens for every sequence (after spec-start!): returns (outs rounds accepted proposed ns).
   ;; Sequences stop at max-new or at a stop token (outputs truncated there).
   (def spec-generate! ((sess rt/RtSession) (sp any) (max-new i64) (stop (list i64))) -> (list any) (!io !net !try)
-    (let ((t0 (sys-time-ns)))
-      (spec-loop sess sp (get sp 'outs) max-new stop 0 0 0 t0 (rep nil (get sp 'B)))))
-  ;; Round loop.
-  (def- spec-loop ((sess rt/RtSession) (sp any) (outs (list any)) (max-new i64) (stop (list i64)) (rounds i64) (acc i64)
-                   (prop i64) (t0 i64) (done (list any))) -> (list any) (!io !net !try)
-    (if (all-done outs max-new stop)
-      (list (trunc-all outs max-new stop nil) rounds acc prop (fx- (sys-time-ns) t0))
+    (let ((t0 (sys-time-ns)) (si (stop-index stop)))
+      (spec-loop sess sp (seq-st-init (get sp 'outs) max-new si nil) max-new si 0 0 0 t0)))
+  ;; Round loop over O(1)-append reversed per-sequence states.
+  (def- spec-loop ((sess rt/RtSession) (sp any) (sts (list any)) (max-new i64) (si any) (rounds i64) (acc i64)
+                   (prop i64) (t0 i64)) -> (list any) (!io !net !try)
+    (if (st-all-done sts)
+      (list (st-trunc-all sts max-new si nil) rounds acc prop (fx- (sys-time-ns) t0))
       (let* ((em (spec-round! sess sp))
-             (live (live-count outs max-new stop 0))
-             (outs2 (append-all outs em nil))
-             (na (accepted-sum outs max-new stop em 0))
-             (newly (newly-done outs outs2 max-new stop 0 nil)))
+             (r (spec-step-sts sts em max-new si 0 nil 0 0 nil))
+             (newly (nth 3 r)))
         (if (null newly) nil (deactivate! sess sp newly))
-        (spec-loop sess sp outs2 max-new stop (fx+ rounds 1) (fx+ acc na) (fx+ prop (fx* live (get sp 'K))) t0 done))))
-  ;; True when a token list is finished.
-  (def- out-done ((o (list i64)) (max-new i64) (stop (list i64))) -> bool
-    (or (fx>= (length o) max-new) (has-stop o stop)))
-  ;; True when any stop token is present.
-  (def- has-stop ((o (list i64)) (stop (list i64))) -> bool
-    (cond ((null o) nil) ((fx>= (index-of stop (car o) 0) 0) t) (t (has-stop (cdr o) stop))))
-  ;; True when every sequence is finished.
-  (def- all-done ((outs (list any)) (max-new i64) (stop (list i64))) -> bool
-    (cond ((null outs) t) ((out-done (car outs) max-new stop) (all-done (cdr outs) max-new stop)) (t nil)))
-  ;; Number of unfinished sequences.
-  (def- live-count ((outs (list any)) (max-new i64) (stop (list i64)) (n i64)) -> i64
-    (if (null outs) n (live-count (cdr outs) max-new stop (if (out-done (car outs) max-new stop) n (fx+ n 1)))))
-  ;; Appends emitted tokens of unfinished sequences.
-  (def- append-all ((outs (list any)) (em (list any)) (acc (list any))) -> (list any)
-    (if (null outs) (reverse acc) (append-all (cdr outs) (cdr em) (cons (append (car outs) (car em)) acc))))
-  ;; Accepted drafts (emitted - 1) of unfinished sequences.
-  (def- accepted-sum ((outs (list any)) (max-new i64) (stop (list i64)) (em (list any)) (n i64)) -> i64
+        (spec-loop sess sp (nth 0 r) max-new si (fx+ rounds 1) (fx+ acc (nth 2 r))
+                   (fx+ prop (fx* (nth 1 r) (get sp 'K))) t0))))
+  ;; Initializes O(1)-append sequence states (rev-toks . (len . done?)) from initial forward token lists.
+  (def- seq-st-init ((outs (list any)) (max-new i64) (si any) (acc (list any))) -> (list any)
     (if (null outs)
-      n
-      (accepted-sum (cdr outs) max-new stop (cdr em)
-                    (if (or (out-done (car outs) max-new stop) (null (car em))) n (fx+ n (fx- (length (car em)) 1))))))
-  ;; Indices of sequences that finished this round.
-  (def- newly-done ((a (list any)) (b (list any)) (max-new i64) (stop (list i64)) (i i64) (acc (list i64))) -> (list i64)
-    (if (null a)
       (reverse acc)
-      (newly-done (cdr a) (cdr b) max-new stop (fx+ i 1)
-                  (if (and (not (out-done (car a) max-new stop)) (out-done (car b) max-new stop)) (cons i acc) acc))))
+      (let* ((o (car outs)) (n (length o)))
+        (seq-st-init (cdr outs) max-new si (cons (cons (reverse o) (cons n (or (fx>= n max-new) (has-stop o si)))) acc)))))
+  ;; True when any stop token in si is present in o.
+  (def- has-stop ((o (list i64)) (si any)) -> bool
+    (cond ((null o) nil) ((stop-hit-p si (car o)) t) (t (has-stop (cdr o) si))))
+  ;; True when every sequence state is finished in O(B).
+  (def- st-all-done ((sts (list any))) -> bool
+    (cond ((null sts) t) ((cdr (cdr (car sts))) (st-all-done (cdr sts))) (t nil)))
+  ;; Updates speculative sequence states in one O(B * K) pass: (states2 live accepted newly-done).
+  (def- spec-step-sts ((sts (list any)) (em (list any)) (max-new i64) (si any) (i i64)
+                       (acc (list any)) (live i64) (na i64) (newly (list i64))) -> (list any)
+    (if (null sts)
+      (list (reverse acc) live na (reverse newly))
+      (let* ((st (car sts)) (e (car em)) (dn (cdr (cdr st))) (el (length e)) (n2 (fx+ (car (cdr st)) el))
+             (dn2 (or dn (fx>= n2 max-new) (has-stop e si))))
+        (spec-step-sts (cdr sts) (cdr em) max-new si (fx+ i 1)
+                       (cons (cons (rev-onto e (car st)) (cons n2 dn2)) acc)
+                       (if dn live (fx+ live 1))
+                       (if (or dn (null e)) na (fx+ na (fx- el 1)))
+                       (if (and (not dn) dn2) (cons i newly) newly)))))
   ;; Stops device-side progress of finished sequences.
   (def- deactivate! ((sess rt/RtSession) (sp any) (ids (list i64))) -> bool (!io !net !try)
     (if (null ids) t (progn (sv-set-i32! sess (get sp 'active) (car ids) (list 0)) (deactivate! sess sp (cdr ids)))))
-  ;; Truncates every output at max-new tokens and after the first stop token.
-  (def- trunc-all ((outs (list any)) (max-new i64) (stop (list i64)) (acc (list any))) -> (list any)
-    (if (null outs) (reverse acc) (trunc-all (cdr outs) max-new stop (cons (trunc-stop (take (car outs) max-new) stop nil) acc))))
-  ;; Keeps tokens up to and including the first stop token.
-  (def- trunc-stop ((o (list i64)) (stop (list i64)) (acc (list i64))) -> (list i64)
+  ;; Reverses each sequence state's accumulated tokens once and truncates at max-new / first stop token.
+  (def- st-trunc-all ((sts (list any)) (max-new i64) (si any) (acc (list any))) -> (list any)
+    (if (null sts) (reverse acc) (st-trunc-all (cdr sts) max-new si (cons (trunc-stop (take (reverse (car (car sts))) max-new) si nil) acc))))
+  ;; Keeps tokens up to and including the first stop token in si.
+  (def- trunc-stop ((o (list i64)) (si any) (acc (list i64))) -> (list i64)
     (cond ((null o) (reverse acc))
-          ((fx>= (index-of stop (car o) 0) 0) (reverse (cons (car o) acc)))
-          (t (trunc-stop (cdr o) stop (cons (car o) acc)))))
+          ((stop-hit-p si (car o)) (reverse (cons (car o) acc)))
+          (t (trunc-stop (cdr o) si (cons (car o) acc)))))
 
   ;; Acceptance statistics: (rounds accepted proposed alpha mean-emitted-per-round) of a spec-generate! result.
   (def spec-stats ((res (list any))) -> (list any)
@@ -1716,34 +1736,40 @@
   ;; (outs decode-ns prefill-ns).
   (def target-generate! ((sess rt/RtSession) (e any) (prompts (list any)) (max-new i64) (max-pos i64) (temp f64) (topp f64)
                          (seed i64) (stop (list i64))) -> (list any) (!io !net !try)
-    (let* ((bb (length prompts)) (nb (cdiv (fx+ max-pos 2) 16))
+    (let* ((bb (length prompts)) (nb (cdiv (fx+ max-pos 2) 16)) (si (stop-index stop))
            (_r (set-static-rows! sess e bb nb 0))
            (_s (set-rows-sampling! sess e bb temp topp seed 0))
            (t0 (sys-time-ns))
            (firsts (prefill-rows! sess e prompts 0 t nil))
            (t1 (sys-time-ns))
-           (outs (decode-loop sess e (lmap-list firsts) (lens prompts nil) max-new stop))
+           (sts (decode-loop sess e (seq-st-init (lmap-list firsts) max-new si nil) (lens prompts nil) max-new si))
            (t2 (sys-time-ns)))
       (sv-check-err! sess e)
-      (list (trunc-all outs max-new stop nil) (fx- t2 t1) (fx- t1 t0))))
+      (list (st-trunc-all sts max-new si nil) (fx- t2 t1) (fx- t1 t0))))
   ;; Decode steps until every sequence is finished (finished sequences are no longer scheduled).
-  (def- decode-loop ((sess rt/RtSession) (e any) (outs (list any)) (plens (list i64)) (max-new i64) (stop (list i64))) -> (list any)
+  (def- decode-loop ((sess rt/RtSession) (e any) (sts (list any)) (plens (list i64)) (max-new i64) (si any)) -> (list any)
     (!io !net !try)
-    (if (all-done outs max-new stop)
-      outs
-      (let* ((segs (decode-segs outs plens max-new stop 0 nil))
+    (if (st-all-done sts)
+      sts
+      (let* ((segs (decode-segs sts plens 0 nil))
              (toks (sv-step! sess e segs)))
-        (decode-loop sess e (merge-toks outs toks max-new stop nil) plens max-new stop))))
-  ;; One segment (row pos [last-token] t) per unfinished sequence.
-  (def- decode-segs ((outs (list any)) (plens (list i64)) (max-new i64) (stop (list i64)) (b i64) (acc (list any))) -> (list any)
-    (if (null outs)
+        (decode-loop sess e (merge-toks sts toks max-new si nil) plens max-new si))))
+  ;; One segment (row pos [last-token] t) per unfinished sequence in O(B).
+  (def- decode-segs ((sts (list any)) (plens (list i64)) (b i64) (acc (list any))) -> (list any)
+    (if (null sts)
       (reverse acc)
-      (decode-segs (cdr outs) (cdr plens) max-new stop (fx+ b 1)
-                   (if (out-done (car outs) max-new stop)
-                     acc
-                     (cons (list b (fx+ (car plens) (fx- (length (car outs)) 1)) (list (last-of (car outs))) t) acc)))))
-  ;; Appends sampled tokens to the unfinished sequences (in order).
-  (def- merge-toks ((outs (list any)) (toks (list i64)) (max-new i64) (stop (list i64)) (acc (list any))) -> (list any)
-    (cond ((null outs) (reverse acc))
-          ((out-done (car outs) max-new stop) (merge-toks (cdr outs) toks max-new stop (cons (car outs) acc)))
-          (t (merge-toks (cdr outs) (cdr toks) max-new stop (cons (append (car outs) (list (car toks))) acc))))))
+      (let ((st (car sts)))
+        (decode-segs (cdr sts) (cdr plens) (fx+ b 1)
+                     (if (cdr (cdr st))
+                       acc
+                       (cons (list b (fx+ (car plens) (fx- (car (cdr st)) 1)) (list (car (car st))) t) acc))))))
+  ;; Prepends sampled tokens to reversed unfinished sequence states in O(B).
+  (def- merge-toks ((sts (list any)) (toks (list i64)) (max-new i64) (si any) (acc (list any))) -> (list any)
+    (if (null sts)
+      (reverse acc)
+      (let ((st (car sts)))
+        (if (cdr (cdr st))
+          (merge-toks (cdr sts) toks max-new si (cons st acc))
+          (let* ((tk (car toks)) (n2 (fx+ (car (cdr st)) 1))
+                 (dn2 (or (fx>= n2 max-new) (stop-hit-p si tk))))
+            (merge-toks (cdr sts) (cdr toks) max-new si (cons (cons (cons tk (car st)) (cons n2 dn2)) acc))))))))
