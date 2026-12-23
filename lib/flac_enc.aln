@@ -266,32 +266,45 @@
     (if (null (cdr xs)) (car xs)
       (let ((h (fxshr (len xs) 1))) (list 'u64+ (u64-sum-tree (take-n xs h)) (u64-sum-tree (drop-n xs h))))))
 
-  ;; SWAR pair product forms cp[p] * (x[i - 2p - 1] + (x[i - 2p - 2] << 32)) for p in [p, np).
+  ;; Pre-packs x[0 .. n) into xpk[i] = x[i] + (x[i-1] << 32) for i >= 1 (xpk[0] = x[0]) with xpk at param #0.
+  (def- pack-xpk-loop ((xpk !i64-vec) (x &i64-vec) (i i64) (n i64) (prev int)) -> !i64-vec
+    (if (fx>= i n) xpk
+      (let ((cur (u64 (i64-vec-ref x i))))
+        (pack-xpk-loop (i64-vec-set xpk i (u64->i64 (u64+ cur (u64-shl prev 32)))) x (fx+ i 1) n cur))))
+
+  ;; Packs x[0 .. n) into caller-owned xpk[0 .. n) for single-load SWAR LPC residuals.
+  (def- pack-xpk ((xpk !i64-vec) (x &i64-vec) (n i64)) -> !i64-vec
+    (if (fx<= n 0) xpk
+      (let ((x0 (u64 (i64-vec-ref x 0))))
+        (pack-xpk-loop (i64-vec-set xpk 0 (u64->i64 x0)) x 1 n x0))))
+
+  ;; SWAR pair product forms cp[p] * xpk[i - 2p - 1] for p in [p, np) (1 load per pair, zero shift/add per sample).
   (def- lpcres-swar-pairs ((p i64) (np i64)) -> (list any)
     (if (fx>= p np) nil
-      (let ((k1 (fx+ (fx* 2 p) 1)) (k2 (fx+ (fx* 2 p) 2)))
+      (let ((k1 (fx+ (fx* 2 p) 1)))
         (cons (list 'u64* (list 'u64 (list 'i64-vec-ref 'cp p))
-                    (list 'u64+ (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i k1)))
-                          (list 'u64-shl (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i k2))) 32)))
+                    (list 'u64 (list 'i64-vec-ref 'xpk (list 'fx- 'i k1))))
               (lpcres-swar-pairs (fx+ p 1) np)))))
 
-  ;; Generates lpcressw<n>: 6-param zero-spill SWAR 2x-tap LPC residual loop (halves paired imuls with zero
-  ;; serial recurrence and zero per-sample ovf check since encoder inputs are already validated to sbps <= 17 bits).
+  ;; Generates lpcressw<n>: 6-param zero-spill pre-packed SWAR 2x-tap LPC residual loop with res at param #0 (zero PWF
+  ;; check, #505 BCE, 1 load per tap pair, single fused sarx (32+sh) shift). Exact for sbps<=16 & sum|cf|<65536 or
+  ;; sbps==17 & sum|cf|<32768.
   (defmacro def-lpcres-swar (n)
     (let* ((name (sym (cat "lpcressw" (str n))))
            (np (fxshr n 1))
            (odd-p (fx= (fxand n 1) 1))
            (psum (u64-sum-tree (lpcres-swar-pairs 0 np)))
-           (hi (list 'u64-sar (list 'u64+ psum 2147483648) 32))
-           (pred (if odd-p
-                   (list 'u64+ hi (list 'u64* (list 'u64 (list 'i64-vec-ref 'cp np))
-                                        (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i n)))))
-                   hi)))
-      (list 'def- name '((x &i64-vec) (res !i64-vec) (cp i64-vec) (i i64) (n i64) (sh i64)) '-> '!i64-vec
+           (full (if odd-p
+                   (list 'u64+ psum
+                         (list 'u64-shl (list 'u64* (list 'u64 (list 'i64-vec-ref 'cp np))
+                                              (list 'u64-sar (list 'u64-shl (list 'u64 (list 'i64-vec-ref 'xpk (list 'fx- 'i n))) 32) 32)) 32))
+                   psum))
+           (pred (list 'u64-sar (list 'u64+ full 2147483648) '(u64 sh32))))
+      (list 'def- name '((res !i64-vec) (xpk &i64-vec) (cp i64-vec) (i i64) (n i64) (sh32 i64)) '-> '!i64-vec
             (list 'if '(fx>= i n) 'res
-                  (list 'let* (list (list 'p (list 'u64-sar pred '(u64 sh)))
-                                    (list 'r '(u64- (u64 (i64-vec-ref x i)) p)))
-                        (list name 'x '(i64-vec-set res i (u64->i64 r)) 'cp '(fx+ i 1) 'n 'sh))))))
+                  (list 'let* (list (list 'p pred)
+                                    (list 'r '(u64- (u64-sar (u64-shl (u64 (i64-vec-ref xpk i)) 32) 32) p)))
+                        (list name '(i64-vec-set res i (u64->i64 r)) 'xpk 'cp '(fx+ i 1) 'n 'sh32))))))
 
   (def-lpcres-swar 5)
   (def-lpcres-swar 6)
@@ -301,6 +314,28 @@
   (def-lpcres-swar 10)
   (def-lpcres-swar 11)
   (def-lpcres-swar 12)
+
+  ;; Unrolled 12-tap product forms cf12[j] * x[i - j - 1] for j in [j, 12).
+  (def- lpcres-u64-taps ((j i64) (lim i64)) -> (list any)
+    (if (fx>= j lim) nil
+      (cons (list 'u64* (list 'u64 (list 'i64-vec-ref 'cf12 j))
+                  (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i (fx+ j 1)))))
+            (lpcres-u64-taps (fx+ j 1) lim))))
+
+  ;; Generates 6-param zero-spill unrolled 12-tap exact u64 LPC residual loop for non-SWAR orders <= 12 (e.g. 17-bit
+  ;; side channels at L8 with 15-bit coef precision, eliminating the slow 9-param lpc-res-any fallback).
+  (defmacro def-lpcres-u64-12 ()
+    (let ((pred (u64-sum-tree (lpcres-u64-taps 0 12))))
+      (list 'def- 'lpcres-u64-12 '((res !i64-vec) (x &i64-vec) (cf12 i64-vec) (i i64) (n i64) (sh i64)) '-> '!i64-vec
+            (list 'if '(fx>= i n) 'res
+                  (list 'let (list (list 'r (list 'u64- '(u64 (i64-vec-ref x i)) (list 'u64-sar pred '(u64 sh)))))
+                        '(lpcres-u64-12 (i64-vec-set res i (u64->i64 r)) x cf12 (fx+ i 1) n sh))))))
+
+  (def-lpcres-u64-12)
+
+  ;; Copies cf[0..o) into zero-padded 12-lane dst[0..12) for lpcres-u64-12.
+  (def- pad-cf12 ((dst !i64-vec) (cf i64-vec) (j i64) (o i64)) -> i64-vec
+    (if (fx>= j o) dst (pad-cf12 (i64-vec-set dst j (i64-vec-ref cf j)) cf (fx+ j 1) o)))
 
   ;; Sum of |cf[j]| for j in [j, stop).
   (def- cf-abs-sum ((cf i64-vec) (j i64) (stop i64) (acc i64)) -> i64
@@ -324,21 +359,32 @@
            ((c1 !i64-vec) (pack-enc-swar-loop cf (i64-vec-make sz 0) 0 np)))
       (if odd-p (i64-vec-set c1 np (i64-vec-ref cf (fx- o 1))) c1)))
 
-  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n), using SWAR 2x-tap when proven exact.
-  (def- lpc-residual-into ((x &i64-vec) (res !i64-vec) (n i64) (cf i64-vec) (o i64) (sh i64) (sbps i64)) -> !i64-vec
+  ;; Single source of truth for exact 2-tap SWAR LPC residual eligibility (`sbps <= 17`, `o in 5..12`, bounded coef sum).
+  (def- swar-lpc-ok? ((cf i64-vec) (o i64) (sh i64) (sbps i64)) -> bool
+    (and (fx>= sh 0) (fx<= sbps 17) (fx>= o 5) (fx<= o 12)
+         (fx< (cf-abs-sum cf 0 o 0) (if (fx<= sbps 16) 65536 32768))))
+
+  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n), using pre-packed SWAR 2x-tap in xpk
+  ;; when proven exact and 6-param unrolled lpcres-u64-12 for non-SWAR orders <= 12.
+  (def- lpc-residual-into ((x &i64-vec) (res !i64-vec) (xpk &i64-vec) (n i64) (cf i64-vec) (o i64) (sh i64)
+                           (sbps i64)) -> !i64-vec
     (cond
-      ((and (fx<= sbps 17) (fx>= o 5) (fx<= o 12)
-            (fx< (cf-abs-sum cf 0 (fx* 2 (fxshr o 1)) 0) 32768))
-       (let ((cp (pack-enc-swar cf o)))
-         (cond ((fx= o 8) (lpcressw8 x res cp o n sh))
-               ((fx= o 7) (lpcressw7 x res cp o n sh))
-               ((fx= o 12) (lpcressw12 x res cp o n sh))
-               ((fx= o 11) (lpcressw11 x res cp o n sh))
-               ((fx= o 10) (lpcressw10 x res cp o n sh))
-               ((fx= o 9) (lpcressw9 x res cp o n sh))
-               ((fx= o 6) (lpcressw6 x res cp o n sh))
-               (t (lpcressw5 x res cp o n sh)))))
-      (t (lpc-res-any x res cf o n o sh 0 (u64 0)))))
+      ((and (swar-lpc-ok? cf o sh sbps) (fx>= (len xpk) n))
+       (let ((cp (pack-enc-swar cf o))
+               (sh32 (fx+ 32 sh)))
+           (cond ((fx= o 8) (lpcressw8 res xpk cp o n sh32))
+                 ((fx= o 7) (lpcressw7 res xpk cp o n sh32))
+                 ((fx= o 12) (lpcressw12 res xpk cp o n sh32))
+                 ((fx= o 11) (lpcressw11 res xpk cp o n sh32))
+                 ((fx= o 10) (lpcressw10 res xpk cp o n sh32))
+                 ((fx= o 9) (lpcressw9 res xpk cp o n sh32))
+                 ((fx= o 6) (lpcressw6 res xpk cp o n sh32))
+                 (t (lpcressw5 res xpk cp o n sh32)))))
+        ((and (fx>= o 1) (fx<= o 12) (fx> n 12))
+         (let* (((r0 !i64-vec) (if (fx< o 12) (lpc-res-any x res cf o 12 o sh 0 (u64 0)) res))
+                (cf12 (pad-cf12 (i64-vec-make 12 0) cf 0 o)))
+           (lpcres-u64-12 r0 x cf12 12 n sh)))
+        (t (lpc-res-any x res cf o n o sh 0 (u64 0)))))
 
   ;; Zero-spill 8-GPR pass computing |e| sums for FIXED orders 0, 1, 2 over x[i..n).
   (def- fixed-sums-012 ((x &i64-vec) (i i64) (n i64) (a1 i64) (d1 i64) (s0 i64) (s1 i64) (s2 i64)) -> (values i64 i64 i64)
@@ -579,99 +625,133 @@
       (t (let* ((v (i64-vec-ref x i)) (hi (fxand (fxshr v 16) (fx- (fxshl 1 (fx- w 16)) 1))) (lo (fxand v 65535)) (wh (fx- w 16)))
            (put-bits sb acc an hi wh s1 a1 n1 (put-bits s1 a1 n1 lo 16 s2 a2 n2 (emit-raw s2 a2 n2 x (fx+ i 1) n w chunks)))))))
 
-  ;; Flushes full 8-bit bytes of 64-bit accumulator acc (holding an pending bits, 0 <= an < 64) into sb, returning a 1-chunk BitW.
-  (def- flush-bw ((sb !strbuf) (acc int) (an i64)) -> BitW
-    (if (fx< an 8)
-      (make-bitw (list (strbuf-to-str sb)) (u64-fx acc 255) an)
-      (let ((n1 (fx- an 8)))
-        (flush-bw (strbuf-push-byte! sb (u64-fx (u64-shr acc (u64 n1)) 255))
-                  (u64-bzhi acc (u64 n1)) n1))))
-
   ;; Packs cold partition metadata (touched only once per partition): p (0..15) | ps (16..31) | np (32..47) | r2 (48).
   (def- pack-emit-meta ((p i64) (ps i64) (np i64) (r2 i64)) -> i64
     (fxor p (fxor (fxshl ps 16) (fxor (fxshl np 32) (fxshl r2 48)))))
 
-  ;; Hot 4-sample-packed 64-bit u64 Rice bitwriter with hot state (i, stop, acc, an, k) directly in registers
-  ;; (zero st bit-field unpacking on the hot path!) and cold partition metadata (p, ps, np, r2) packed in meta.
-  (def- emit-rice-u64 ((sb !strbuf) (res &i64-vec) (params i64-vec) (i i64) (stop i64) (acc int)
+  ;; Stores (wp, acc_lo32, acc_hi32, an, next_i) into the 20-byte trailer of out at offset (len(out) - 20).
+  (def- rice-part-exit ((out !u8-vec) (wp i64) (acc int) (an i64) (i i64)) -> !u8-vec
+    (let* ((t0 (fx- (len out) 20))
+           ((o0 !u8-vec) (u8-vec-set-u32 out t0 wp))
+           ((o1 !u8-vec) (u8-vec-set-u32 o0 (fx+ t0 4) (u64-fx acc 4294967295)))
+           ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ t0 8) (u64-fx (u64-shr acc 32) 4294967295)))
+           ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ t0 12) an)))
+      (u8-vec-set-u32 o3 (fx+ t0 16) i)))
+
+  ;; Zero-spill 7-param single-partition 4-sample-packed 64-bit u64 Rice bitwriter into pre-sized !u8-vec out.
+  ;; sk = stop4 | (k << 20) is 100% loop-invariant so LICM hoists stop4/k/uk/uk1/one/msk outside the loop, out is
+  ;; param #0 (zero PWF check), and u8-vec-set-u64 writes directly with zero strbuf resize calls.
+  (def- emit-rice-part4 ((out !u8-vec) (res &i64-vec) (i i64) (wp i64) (acc int) (an i64) (sk i64)) -> !u8-vec
+    (let ((stop4 (fxand sk 1048575))
+          (tlim (fx- (len out) 28)))
+      (if (or (fx> i stop4) (fx> wp tlim))
+        (rice-part-exit out wp acc an i)
+        (let* ((uk (u64 (fxshr sk 20)))
+               (uk1 (u64+ uk 1))
+               (one (u64-shl (u64 1) uk))
+               (msk (u64- one 1))
+               (u0 (u64-fold (u64 (i64-vec-ref res i))))
+               (w0 (u64+ (u64-shr u0 uk) uk1))
+               (v0 (u64-or one (u64-and u0 msk)))
+               (u1 (u64-fold (u64 (i64-vec-ref res (fx+ i 1)))))
+               (w1 (u64+ (u64-shr u1 uk) uk1))
+               (v01 (u64-or (u64-shl v0 w1) (u64-or one (u64-and u1 msk))))
+               (w01 (u64+ w0 w1))
+               (u2 (u64-fold (u64 (i64-vec-ref res (fx+ i 2)))))
+               (w2 (u64+ (u64-shr u2 uk) uk1))
+               (v2 (u64-or one (u64-and u2 msk)))
+               (u3 (u64-fold (u64 (i64-vec-ref res (fx+ i 3)))))
+               (w3 (u64+ (u64-shr u3 uk) uk1))
+               (v23 (u64-or (u64-shl v2 w3) (u64-or one (u64-and u3 msk))))
+               (w23 (u64+ w2 w3))
+               (tot (u64+ w01 w23)))
+          (cond
+            ((u64<= tot 56)
+             (let* ((v (u64-or (u64-shl v01 w23) v23))
+                    (n (fx+ an (u64-fx tot 63))))
+               (if (fx< n 64)
+                 (emit-rice-part4 out res (fx+ i 4) wp (u64-or (u64-shl acc tot) v) n sk)
+                 (let* ((rem (fx- n 64))
+                        (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v (u64 rem)))))
+                   (emit-rice-part4 (u8-vec-set-u64 out wp (u64-bswap word)) res (fx+ i 4) (fx+ wp 8)
+                                    (u64-bzhi v (u64 rem)) rem sk)))))
+            ((u64<= w0 56)
+             (let ((n (fx+ an (u64-fx w0 63))))
+               (if (fx< n 64)
+                 (emit-rice-part4 out res (fx+ i 1) wp (u64-or (u64-shl acc w0) v0) n sk)
+                 (let* ((rem (fx- n 64))
+                        (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v0 (u64 rem)))))
+                   (emit-rice-part4 (u8-vec-set-u64 out wp (u64-bswap word)) res (fx+ i 1) (fx+ wp 8)
+                                    (u64-bzhi v0 (u64 rem)) rem sk)))))
+            (t (rice-part-exit out wp acc an i)))))))
+
+  ;; Flushes full 8-bit bytes of 64-bit accumulator acc into out[wp..), returning a 1-chunk BitW.
+  (def- flush-u8-bw ((out !u8-vec) (wp i64) (acc int) (an i64)) -> BitW
+    (if (fx< an 8)
+      (make-bitw (list (bytes-from-tvec out 0 wp)) (u64-fx acc 255) an)
+      (let ((n1 (fx- an 8)))
+        (flush-u8-bw (u8-vec-set out wp (u64-fx (u64-shr acc (u64 n1)) 255)) (fx+ wp 1)
+                     (u64-bzhi acc (u64 n1)) n1))))
+
+  ;; Partition coordinator driving zero-spill emit-rice-part4, scalar partition tails, and partition headers in !u8-vec out.
+  ;; Advances partition boundary (i >= stop) BEFORE checking wp > tlim so any mid-partition fallback strictly has i < stop,
+  ;; and a buffer-full hit at a partition boundary returns (p1, -1) so emit-parts-outer opens p1 cleanly with a fresh buffer.
+  (def- emit-rice-u64 ((out !u8-vec) (wp i64) (res &i64-vec) (params i64-vec) (i i64) (stop i64) (acc int)
                        (an i64) (k i64) (meta i64)) -> (values BitW i64 i64)
-    (cond
-      ((fx<= (fx+ i 4) stop)
-       (let* ((uk (u64 k))
-              (uk1 (u64+ uk 1))
-              (one (u64-shl (u64 1) uk))
-              (msk (u64- one 1))
-              (u0 (u64-fold (u64 (i64-vec-ref res i))))
-              (u1 (u64-fold (u64 (i64-vec-ref res (fx+ i 1)))))
-              (u2 (u64-fold (u64 (i64-vec-ref res (fx+ i 2)))))
-              (u3 (u64-fold (u64 (i64-vec-ref res (fx+ i 3)))))
-              (w0 (u64+ (u64-shr u0 uk) uk1))
-              (w1 (u64+ (u64-shr u1 uk) uk1))
-              (w2 (u64+ (u64-shr u2 uk) uk1))
-              (w3 (u64+ (u64-shr u3 uk) uk1))
-              (w23 (u64+ w2 w3))
-              (tot (u64+ (u64+ w0 w1) w23)))
-         (cond
-           ((u64<= tot 56)
-            (let* ((v0 (u64-or one (u64-and u0 msk))) (v1 (u64-or one (u64-and u1 msk)))
-                   (v2 (u64-or one (u64-and u2 msk))) (v3 (u64-or one (u64-and u3 msk)))
-                   (v (u64-or (u64-shl (u64-or (u64-shl v0 w1) v1) w23) (u64-or (u64-shl v2 w3) v3)))
-                   (n (fx+ an (u64-fx tot 63))))
-              (if (fx< n 64)
-                (emit-rice-u64 sb res params (fx+ i 4) stop (u64-or (u64-shl acc tot) v) n k meta)
-                (let* ((rem (fx- n 64))
-                       (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v (u64 rem)))))
-                  (emit-rice-u64 (strbuf-push-u64! sb (u64-bswap word)) res params (fx+ i 4) stop
-                                 (u64-bzhi v (u64 rem)) rem k meta)))))
-           ((u64<= w0 56)
-            (let* ((v0 (u64-or one (u64-and u0 msk)))
-                   (n (fx+ an (u64-fx w0 63))))
-              (if (fx< n 64)
-                (emit-rice-u64 sb res params (fx+ i 1) stop (u64-or (u64-shl acc w0) v0) n k meta)
-                (let* ((rem (fx- n 64))
-                       (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v0 (u64 rem)))))
-                  (emit-rice-u64 (strbuf-push-u64! sb (u64-bswap word)) res params (fx+ i 1) stop
-                                 (u64-bzhi v0 (u64 rem)) rem k meta)))))
-           (t (values (flush-bw sb acc an) (fxand meta 65535) i)))))
-      ((fx< i stop)
-       (let* ((uk (u64 k))
-              (u (u64-fold (u64 (i64-vec-ref res i))))
-              (w (u64+ (u64-shr u uk) (u64+ uk 1))))
-         (if (u64<= w 56)
-           (let* ((v (u64-or (u64-shl (u64 1) uk) (u64-bzhi u uk)))
-                  (n (fx+ an (u64-fx w 63))))
-             (if (fx< n 64)
-               (emit-rice-u64 sb res params (fx+ i 1) stop (u64-or (u64-shl acc w) v) n k meta)
-               (let* ((rem (fx- n 64))
-                      (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v (u64 rem)))))
-                 (emit-rice-u64 (strbuf-push-u64! sb (u64-bswap word)) res params (fx+ i 1) stop
-                                (u64-bzhi v (u64 rem)) rem k meta))))
-           (values (flush-bw sb acc an) (fxand meta 65535) i))))
-      (t
-       (let* ((p1 (fx+ (fxand meta 65535) 1))
-              (ps (fxand (fxshr meta 16) 65535))
-              (np (fxand (fxshr meta 32) 65535))
-              (r2 (fxshr meta 48)))
-         (if (fx>= p1 np)
-           (values (flush-bw sb acc an) np 0)
-           (let ((pk (i64-vec-ref params p1)))
-             (if (fx< pk 0)
-               (values (flush-bw sb acc an) p1 -1)
-               (let* ((pb (fx+ 4 r2))
-                      (n (fx+ an pb))
-                      (upk (u64 pk))
-                      (st1 (fx+ stop ps))
-                      (m1 (fx+ meta 1)))
-                 (if (fx< n 64)
-                   (emit-rice-u64 sb res params i st1 (u64-or (u64-shl acc (u64 pb)) upk) n pk m1)
-                   (let* ((rem (fx- n 64))
-                          (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr upk (u64 rem)))))
-                     (emit-rice-u64 (strbuf-push-u64! sb (u64-bswap word)) res params i st1
-                                    (u64-bzhi upk (u64 rem)) rem pk m1)))))))))))
+    (let ((tlim (fx- (len out) 28)))
+      (cond
+        ((fx>= i stop)
+         (let* ((p1 (fx+ (fxand meta 65535) 1))
+                (ps (fxand (fxshr meta 16) 65535))
+                (np (fxand (fxshr meta 32) 65535))
+                (r2 (fxshr meta 48)))
+           (if (fx>= p1 np)
+             (values (flush-u8-bw out wp acc an) np 0)
+             (let ((pk (i64-vec-ref params p1)))
+               (if (or (fx< pk 0) (fx> wp tlim))
+                 (values (flush-u8-bw out wp acc an) p1 -1)
+                 (let* ((pb (fx+ 4 r2))
+                        (n (fx+ an pb))
+                        (upk (u64 pk))
+                        (st1 (fx+ stop ps))
+                        (m1 (fx+ meta 1)))
+                   (if (fx< n 64)
+                     (emit-rice-u64 out wp res params i st1 (u64-or (u64-shl acc (u64 pb)) upk) n pk m1)
+                     (let* ((rem (fx- n 64))
+                            (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr upk (u64 rem)))))
+                       (emit-rice-u64 (u8-vec-set-u64 out wp (u64-bswap word)) (fx+ wp 8) res params i st1
+                                      (u64-bzhi upk (u64 rem)) rem pk m1)))))))))
+        ((fx> wp tlim) (values (flush-u8-bw out wp acc an) (fxand meta 65535) i))
+        ((fx<= (fx+ i 4) stop)
+         (let* (((o1 !u8-vec) (emit-rice-part4 out res i wp acc an (fxor (fx- stop 4) (fxshl k 20))))
+                (t0 (fx- (len o1) 20))
+                (wp1 (u8-vec-u32-at o1 t0))
+                (lo (u8-vec-u32-at o1 (fx+ t0 4)))
+                (hi (u8-vec-u32-at o1 (fx+ t0 8)))
+                (an1 (u8-vec-u32-at o1 (fx+ t0 12)))
+                (i1 (u8-vec-u32-at o1 (fx+ t0 16)))
+                (acc1 (u64-or (u64-shl (u64 hi) 32) (u64 lo))))
+           (if (fx<= (fx+ i1 4) stop)
+             (values (flush-u8-bw o1 wp1 acc1 an1) (fxand meta 65535) i1)
+             (emit-rice-u64 o1 wp1 res params i1 stop acc1 an1 k meta))))
+        (t
+         (let* ((uk (u64 k))
+                (u (u64-fold (u64 (i64-vec-ref res i))))
+                (w (u64+ (u64-shr u uk) (u64+ uk 1))))
+           (if (u64<= w 56)
+             (let* ((v (u64-or (u64-shl (u64 1) uk) (u64-bzhi u uk)))
+                    (n (fx+ an (u64-fx w 63))))
+               (if (fx< n 64)
+                 (emit-rice-u64 out wp res params (fx+ i 1) stop (u64-or (u64-shl acc w) v) n k meta)
+                 (let* ((rem (fx- n 64))
+                        (word (u64-or (u64-shl acc (u64 (fx- 64 an))) (u64-shr v (u64 rem)))))
+                   (emit-rice-u64 (u8-vec-set-u64 out wp (u64-bswap word)) (fx+ wp 8) res params (fx+ i 1) stop
+                                  (u64-bzhi v (u64 rem)) rem k meta))))
+             (values (flush-u8-bw out wp acc an) (fxand meta 65535) i)))))))
 
   ;; Outer O(1)-stack partition emitter coordinating emit-rice-u64 with cold escape partitions and w > 56 unary runs.
   (def- emit-parts-outer ((b BitW) (res &i64-vec) (params i64-vec) (bs i64) (order i64) (ps i64) (np i64)
-                          (r2 i64) (p i64) (i i64)) -> BitW
+                          (r2 i64) (p i64) (i i64) (cap-hint i64)) -> BitW
     (if (fx>= p np)
       b
       (let* ((pb (fx+ 4 r2))
@@ -685,24 +765,24 @@
                   (b2 (if (fx= w 0) b1
                         (emit-raw (strbuf-new (fx+ 8 (fx* 4 (fx- i1 i0)))) (bitw-acc b1) (bitw-an b1)
                                   res i0 i1 w (bitw-chunks b1)))))
-             (emit-parts-outer b2 res params bs order ps np r2 (fx+ p 1) -1)))
+             (emit-parts-outer b2 res params bs order ps np r2 (fx+ p 1) -1 cap-hint)))
           ((fx< i 0)
            (let ((b1 (bw-put b pk pb)))
              (bind (bw2 p2 i2)
-                   (emit-rice-u64 (strbuf-new (fx+ 64 (fx* bs 2))) res params i0 i1
+                   (emit-rice-u64 (u8-vec-make (fx+ cap-hint 32) 0) 0 res params i0 i1
                                   (u64 (bitw-acc b1)) (bitw-an b1) pk (pack-emit-meta p ps np r2))
                (let ((bm (make-bitw (append (bitw-chunks bw2) (bitw-chunks b1)) (bitw-acc bw2) (bitw-an bw2))))
-                 (emit-parts-outer bm res params bs order ps np r2 p2 i2)))))
+                 (emit-parts-outer bm res params bs order ps np r2 p2 i2 cap-hint)))))
           (t
            (let* ((u (u64-fold (u64 (i64-vec-ref res i))))
                   (q (u64-fx (u64-shr u (u64 pk)) 1152921504606846975))
                   (v (u64-fx (u64-or (u64-shl (u64 1) (u64 pk)) (u64-bzhi u (u64 pk))) 4294967295))
                   (b1 (bw-put-wide (bw-put-zeros b q) v (fx+ pk 1))))
              (bind (bw2 p2 i2)
-                   (emit-rice-u64 (strbuf-new (fx+ 64 (fx* (fx- bs i) 2))) res params (fx+ i 1) i1
+                   (emit-rice-u64 (u8-vec-make (fx+ cap-hint 32) 0) 0 res params (fx+ i 1) i1
                                   (u64 (bitw-acc b1)) (bitw-an b1) pk (pack-emit-meta p ps np r2))
                (let ((bm (make-bitw (append (bitw-chunks bw2) (bitw-chunks b1)) (bitw-acc bw2) (bitw-an bw2))))
-                 (emit-parts-outer bm res params bs order ps np r2 p2 i2)))))))))
+                 (emit-parts-outer bm res params bs order ps np r2 p2 i2 cap-hint)))))))))
 
   ;; Subframe type code of a plan.
   (def- type-code ((pl Plan)) -> i64
@@ -739,10 +819,12 @@
                 (r2 (if (riceplan-rice2 rp) 1 0))
                 (np (fxshl 1 po))
                 (ps (fxshr bs po))
-                (b5 (bw-put b4 (fxor (fxshl r2 4) po) 6)))
+                (b5 (bw-put b4 (fxor (fxshl r2 4) po) 6))
+                (rbits (riceplan-bits rp))
+                (cap-h (fx+ 64 (if (fx> rbits 0) (fxshr rbits 3) (fx* bs 2)))))
            (if (null pr)
-             (emit-parts-outer b5 res0 (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1)
-             (emit-parts-outer b5 pr (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1)))))))
+             (emit-parts-outer b5 res0 (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)
+             (emit-parts-outer b5 pr (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Frames
@@ -942,14 +1024,14 @@
                  best0)))
       (write-subframe b pl x0 res1 bs)))
 
-  ;; Continues running CRC-16 over a list of byte chunks (zero copy).
-  (def- crc16-chunks ((tb16 i64-vec) (cs (list str)) (c i64)) -> i64
+  ;; Continues running slicing-by-16 CRC-16 over a list of byte chunks (zero copy).
+  (def- crc16-chunks ((tb16 i32-vec) (cs (list str)) (c i64)) -> i64
     (if (null cs) c
       (let ((s (car cs)))
-        (crc16-chunks tb16 (cdr cs) (fc/crc16-update tb16 c s 0 (len s))))))
+        (crc16-chunks tb16 (cdr cs) (fc/crc16-update16 tb16 c s 0 (len s))))))
 
   ;; Finalizes a frame's BitW into bytes with trailing CRC-16 in a single bytes-concat (no double copy of body).
-  (def- finish-frame ((b1 BitW) (tb16 i64-vec)) -> str
+  (def- finish-frame ((b1 BitW) (tb16 i32-vec)) -> str
     (let* ((pad (fxand (fx- 8 (fxand (bitw-an b1) 7)) 7))
            (a (fxshl (bitw-acc b1) pad))
            (n (fx+ (bitw-an b1) pad))
@@ -958,21 +1040,27 @@
            (tail (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxshr crc 8)) (fxand crc 255)))))
       (bytes-concat (append cs (list tail)))))
 
-  ;; Thin scratch-threading wrapper: calls prep-subframe, window-into, solve-lpc-q (lag-dot-w8), lpc-residual-into,
-  ;; and finish-lpc-subframe while keeping (resbuf, ybuf) affine and zero-bloat (no ysbuf needed).
-  (defmacro enc-subframe-scratch (b-in x0 bs bps o fo res-in y-in b-out res-out y-out body)
+  ;; Thin scratch-threading wrapper: calls prep-subframe, window-into-pcm, solve-lpc-q (lag-dot-w8), lpc-residual-into
+  ;; (reusing xpk-in scratch for pre-packed SWAR), and finish-lpc-subframe while keeping (resbuf, xpkbuf, ybuf) affine.
+  (defmacro enc-subframe-scratch (b-in x0 bs bps o fo res-in xpk-in y-in b-out res-out xpk-out y-out body)
     `(bind (mode# w# sbps# xown#) (prep-subframe ,x0 ,bs ,bps ,o)
        (if (not (fx= mode# 3))
          (let* ((,b-out (write-simple-subframe ,b-in mode# w# sbps# xown# ,x0 ,res-in ,bs ,o ,fo))
-                ((,res-out !i64-vec) ,res-in) ((,y-out !f64-vec) ,y-in))
+                ((,res-out !i64-vec) ,res-in) ((,xpk-out !i64-vec) ,xpk-in) ((,y-out !f64-vec) ,y-in))
            ,body)
-         (let* (((,y-out !f64-vec) (if (null xown#) (lpc/window-into ,x0 (encctx-win ,o) ,y-in ,bs)
-                                     (lpc/window-into xown# (encctx-win ,o) ,y-in ,bs))))
+         (let* (((,y-out !f64-vec) (if (null xown#) (lpc/window-into-pcm ,x0 (encctx-win ,o) ,y-in ,bs)
+                                     (lpc/window-into-pcm xown# (encctx-win ,o) ,y-in ,bs))))
            (bind (ord# sh# prec# cf#) (solve-lpc-q ,y-out ,bs sbps# ,o)
-             (let* (((,res-out !i64-vec) (if (fx>= sh# 0)
-                                           (if (null xown#) (lpc-residual-into ,x0 ,res-in ,bs cf# ord# sh# sbps#)
-                                             (lpc-residual-into xown# ,res-in ,bs cf# ord# sh# sbps#))
-                                           ,res-in))
+             (let* ((do-pk# (swar-lpc-ok? cf# ord# sh# sbps#))
+                    ((,xpk-out !i64-vec)
+                     (if do-pk#
+                       (if (null xown#) (pack-xpk ,xpk-in ,x0 ,bs) (pack-xpk ,xpk-in xown# ,bs))
+                       ,xpk-in))
+                    ((,res-out !i64-vec)
+                     (if (fx>= sh# 0)
+                       (if (null xown#) (lpc-residual-into ,x0 ,res-in ,xpk-out ,bs cf# ord# sh# sbps#)
+                         (lpc-residual-into xown# ,res-in ,xpk-out ,bs cf# ord# sh# sbps#))
+                       ,res-in))
                     (,b-out (finish-lpc-subframe ,b-in ,x0 ,res-out ,bs w# sbps# xown# ,o ,fo ord# sh# prec# cf#)))
                ,body))))))
 
@@ -982,17 +1070,22 @@
       (if (not (fx= mode 3))
         (write-simple-subframe b mode w sbps xown x0 x0 bs o fo)
         (let* ((win (window-for o bs))
-               ((y0 !f64-vec) (if (null xown) (lpc/window-into x0 win (f64-vec-make bs 0.0) bs)
-                                (lpc/window-into xown win (f64-vec-make bs 0.0) bs))))
+               ((y0 !f64-vec) (if (null xown) (lpc/window-into-pcm x0 win (f64-vec-make bs 0.0) bs)
+                                (lpc/window-into-pcm xown win (f64-vec-make bs 0.0) bs))))
           (bind (ord sh prec cf) (solve-lpc-q y0 bs sbps o)
-            (let (((res1 !i64-vec) (if (fx>= sh 0)
-                                     (if (null xown) (lpc-residual-into x0 (i64-vec-make bs 0) bs cf ord sh sbps)
-                                       (lpc-residual-into xown (i64-vec-make bs 0) bs cf ord sh sbps))
-                                     (i64-vec-make 0 0))))
+            (let* ((do-pk (swar-lpc-ok? cf ord sh sbps))
+                   (xpk (if do-pk
+                          (if (null xown) (pack-xpk (i64-vec-make bs 0) x0 bs) (pack-xpk (i64-vec-make bs 0) xown bs))
+                          (i64-vec-make 0 0)))
+                   ((res1 !i64-vec)
+                    (if (fx>= sh 0)
+                      (if (null xown) (lpc-residual-into x0 (i64-vec-make bs 0) xpk bs cf ord sh sbps)
+                        (lpc-residual-into xown (i64-vec-make bs 0) xpk bs cf ord sh sbps))
+                      (i64-vec-make 0 0))))
               (finish-lpc-subframe b x0 res1 bs w sbps xown o fo ord sh prec cf)))))))
 
   ;; Standalone frame encoder for partial tail frames, mono, > 2 channels, and variable-blocksize streams.
-  (def- encode-frame-fresh ((p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (num i64) (variable bool) (tb16 i64-vec)) -> str
+  (def- encode-frame-fresh ((p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (num i64) (variable bool) (tb16 i32-vec)) -> str
     (let* ((nch (pcm/pcm-channels p)) (bps (pcm/pcm-bits p)) (v (pcm/pcm-samples p))
            (stereo (and (fx= nch 2) (not (fx= (encctx-stereo o) 0)) (fx< bps 32)))
            (l (extract v (i64-vec-make bs 0) 0 bs start 0 nch))
@@ -1073,7 +1166,7 @@
   ;; phase == 0: extracts & range-checks frame (l1, r1), chooses stereo assignment, and reorders buffers into (lbuf, rbuf)
   ;;   passing meta = (bp0 | (bp1 << 8) | ((o0 + 1) << 16) | ((o1 + 1) << 24)) to phase == 1.
   ;; phase == 1: encodes the two channels (lbuf at bp0, rbuf at bp1) using enc-subframe-scratch only twice (compact Wasm32).
-  (def- encode-run-stereo ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i64-vec) (run (list (list i64))) (acc (list EncFrame))
+  (def- encode-run-stereo ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))
                            (phase i64) (bcur BitW) (meta i64)
                            (lbuf !i64-vec) (rbuf !i64-vec) (sbuf !i64-vec) (mbuf !i64-vec)
                            (resbuf !i64-vec) (ybuf !f64-vec)) -> (list EncFrame)
@@ -1082,11 +1175,11 @@
        (let* ((f (car run)) (start (car f)) (bs (car (cdr f)))
               (bp0 (fxand meta 255)) (bp1 (fxand (fxshr meta 8) 255))
               (o0 (fx- (fxand (fxshr meta 16) 255) 1)) (o1 (fx- (fxand (fxshr meta 24) 255) 1)))
-         (enc-subframe-scratch bcur lbuf bs bp0 cx o0 resbuf ybuf b1 res1 y1
-           (enc-subframe-scratch b1 rbuf bs bp1 cx o1 res1 y1 b2 res2 y2
+         (enc-subframe-scratch bcur lbuf bs bp0 cx o0 resbuf sbuf ybuf b1 res1 xp1 y1
+           (enc-subframe-scratch b1 rbuf bs bp1 cx o1 res1 xp1 y1 b2 res2 xp2 y2
              (encode-run-stereo p variable cx tb (cdr run)
                                 (cons (make-encframe (finish-frame b2 tb) start bs) acc)
-                                0 bcur 0 lbuf rbuf sbuf mbuf res2 y2)))))
+                                0 bcur 0 lbuf rbuf xp2 mbuf res2 y2)))))
       ((null run) (reverse acc))
       (t
        (let* ((f (car run)) (start (car f)) (bs (car (cdr f))) (num (car (cdr (cdr f))))
@@ -1128,7 +1221,7 @@
                                             l1 r1 s2 m2 resbuf ybuf)))))))))))
 
   ;; Generic frame loop for non-stereo runs (checks range on each frame slice).
-  (def- encode-run-any ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i64-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
+  (def- encode-run-any ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
     (if (null run) (reverse acc)
       (let* ((f (car run)) (start (car f)) (bs (car (cdr f))) (num (car (cdr (cdr f))))
              (nch (pcm/pcm-channels p)))
@@ -1138,7 +1231,7 @@
 
   ;; Encodes the frames of a layout run, allocating one reusable set of per-run scratch buffers for stereo streams
   ;; (lbuf/rbuf have length wbs + 1 so slot wbs carries the fused range-check overflow flag).
-  (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i64-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
+  (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
     (if (and (fx= (pcm/pcm-channels p) 2) (fx> (encctx-win-bs cx) 0))
       (let ((wbs (encctx-win-bs cx)))
         (encode-run-stereo p variable cx tb run acc 0 (make-bitw nil 0 0) 0
@@ -1170,12 +1263,12 @@
     (let* ((variable (variable-stream-p o)) (lay (layout o variable (pcm/pcm-frames p) 0 0 nil))
            (th (clamp-threads (flacencopts-threads o))) (md5 (flacencopts-md5 o)))
       (if (or (fx<= th 1) (fx< (len lay) (fx* 2 th)))
-        (make-encpart (encode-run p variable cx (fc/crc16-table) lay nil) (if md5 (pcm/pcm-md5 p) ""))
+        (make-encpart (encode-run p variable cx (fc/crc16-table16) lay nil) (if md5 (pcm/pcm-md5 p) ""))
         (let* ((runs (split-layout lay (fx+ (fx/ (len lay) (fx* 2 th)) 1) nil 0 nil))
                (jobs (apply vec (if md5 (cons nil runs) runs)))
                (parts (pmap-vec (lambda ((r (list (list i64)))) -> EncPart
                                   (if (null r) (make-encpart nil (pcm/pcm-md5 p))
-                                    (make-encpart (encode-run p variable cx (fc/crc16-table) r nil) "")))
+                                    (make-encpart (encode-run p variable cx (fc/crc16-table16) r nil) "")))
                                 jobs)))
           (make-encpart (join-parts parts (fx- (len parts) 1) nil) (parts-md5 parts 0))))))
 
