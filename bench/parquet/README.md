@@ -13,7 +13,7 @@ export PATH="$PWD/build:$PATH"
 d=$(mktemp -d)
 mkdir "$d/run"
 python3 -m venv "$d/venv"
-"$d/venv/bin/pip" install numpy==2.5.5 pyarrow==26.0.1
+"$d/venv/bin/pip" install numpy==2.5.5 pyarrow==27.0.0
 "$d/venv/bin/python" bench/parquet/baseline.py gen "$d/fixtures"
 (cd bench/parquet/go && go build -trimpath -o "$d/parquet-go" .)
 # Example assumes CPUs 80 through 87 are available on the same NUMA node.
@@ -52,21 +52,22 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 "$d/hybrid-check" --call main
 ```
 
-## Latest Verified Results (`bench/parquet/results.json`, 1-core `116` / 8-core `116-123`, 5 reps; noise caveats disclosed)
+## Latest Verified Results (`bench/parquet/results.json`, 1-core `72` / 8-core `72-79`, 5 reps; multi-run & noise caveats disclosed)
 
-- **Alien `-O2` wins 9 of 11 projections on 8-core (`1.99x` [`1.987x`] equal-projection geomean vs PyArrow 26.0.1 8-core) and 9 of 11 projections on 1-core (`1.42x` [`1.418x`] geomean)** with exact full-column SHA-256 parity against PyArrow 26.0.1 and `parquet-go` 1-core (note: all 11 1-core Alien arms have `med/min <= 1.11` and 10 of 11 8-core Alien arms have `med/min <= 1.15`; 8c `med/min > 1.15` variance on Alien `zstd:i` `1.28` and PyArrow `plain:i` `1.32`, `plain:j` `2.11`, `plain:s` `2.03`, `snappy:i` `1.16`, `dict:i` `1.17` disclosed):
-  - `plain:i`: Alien 8c **2.77 ms** (`min 2.72 ms`) vs PyArrow 8c `8.41 ms` (`min 6.37 ms`, **3.04x**); Alien 1c **9.44 ms** vs PyArrow 1c `12.67 ms` (**1.34x**).
-  - `plain:d`: Alien 8c **2.46 ms** (`min 2.22 ms`) vs PyArrow 8c `6.97 ms` (`min 6.53 ms`, **2.84x**); Alien 1c **9.62 ms** vs PyArrow 1c `13.82 ms` (**1.44x**).
-  - `plain:j`: Alien 8c **2.53 ms** (`min 2.33 ms`) vs PyArrow 8c `6.95 ms` (`min 3.29 ms`, **2.75x**); Alien 1c **9.10 ms** vs PyArrow 1c `10.56 ms` (**1.16x**).
-  - `plain:s`: Alien 8c **3.95 ms** (`min 3.75 ms`) vs PyArrow 8c `29.84 ms` (`min 14.71 ms`, **7.56x**); Alien 1c **16.30 ms** vs PyArrow 1c `57.82 ms` (**3.55x**).
-  - `plain:all`: Alien 8c **13.11 ms** vs PyArrow 8c `23.25 ms` (**1.77x**); Alien 1c **57.60 ms** vs PyArrow 1c `92.38 ms` (**1.60x**).
-  - `snappy:all`: Alien 8c **32.48 ms** vs PyArrow 8c `47.61 ms` (**1.47x**); Alien 1c **170.06 ms** vs PyArrow 1c `202.07 ms` (**1.19x**).
-  - `dict:i`: Alien 8c **3.18 ms** (`min 3.07 ms`, `med/min 1.04`) flips `#1` vs PyArrow 8c `6.27 ms` (`min 5.39 ms`, **1.97x**); Alien 1c **12.71 ms** beats PyArrow 1c `13.22 ms` (**1.04x**).
-  - `dict:all`: Alien 8c **13.07 ms** vs PyArrow 8c `30.99 ms` (**2.37x**); Alien 1c **61.77 ms** vs PyArrow 1c `103.69 ms` (**1.68x**).
-  - `zstd:all`: Alien 8c **46.40 ms** (`min 46.19 ms`, `med/min 1.00`) flips `#1` vs PyArrow 8c `47.37 ms` (`min 46.60 ms`, **1.02x**); Alien 1c `222.78 ms` trails PyArrow 1c `204.00 ms` (`+9.2%`, **Active WIP**).
-  - `snappy:i` (8c **Active WIP**; 1c `#1`): Alien 8c `5.57 ms` (`min 5.41 ms`) trails PyArrow 8c `5.34 ms` (`+4.3%`); Alien 1c **9.06 ms** beats PyArrow 1c `18.90 ms` (**2.09x**).
-  - `zstd:i` (**Active WIP**): Alien 8c `12.73 ms` (`min 9.96 ms` beats PyArrow min `10.18 ms`, `med/min 1.28`) trails PyArrow 8c median `11.40 ms` (`+11.7%`); Alien 1c `38.26 ms` trails PyArrow 1c `35.24 ms` (`+8.6%`).
+- **Alien `-O2` wins 11 of 11 projections by median in the committed run on 8-core (10 of 11 in Run 1 and an independent rerun; 10 of 11 at min-vs-min; `2.29x` [`2.287x`] equal-projection geomean vs PyArrow `27.0.0` 8-core, up from `1.987x` vs PyArrow `26.0.1`; 4-run 8c geomean range `[1.850x, 2.287x, 2.655x, 1.915x]`), 9 of 11 projections on 1-core (`1.49x` [`1.491x`] geomean, up from `1.418x`; `9/11` in Runs 1-3, `8/11` in Run 4 where `plain:j` 1c was `0.976x`), and `53.96x` geomean vs `parquet-go` 1-core** with exact 11/11 full-column SHA-256 parity (`Python 3.14.11`, PyArrow `27.0.0`, Go `1.27.4`). Across 4 independent quiet confirmatory runs (8-core blocks `120-127`, `72-79`, `144-151`, `32-39`), `snappy:i` 8c won 4/4 (`1.49x`, `1.05x`, `3.40x`, `1.25x`) and `zstd:i` 8c is a noise-sensitive near-tie that won 3/4 (`0.988x`, `1.828x`, `2.001x`, `1.009x`; min-vs-min `0.974x` at `8.36 vs 8.15 ms`; Alien 8c medians `8.53-8.65 ms` across Runs 1-4 vs prior `12.73 ms`). Variance disclosure: all 11 1-core Alien arms have `med/min <= 1.17`; 8c `med/min > 1.15` caveats on Alien (`plain:i` `1.25`, `plain:d` `1.32`, `plain:all` `1.57`, `snappy:i` `1.79`, `dict:i` `1.22`, `snappy:all` `1.30`) and PyArrow (`plain:i` `1.83`, `plain:d` `1.91`, `plain:j` `1.80`, `plain:s` `1.22`, `zstd:i` `1.92`, `dict:i` `1.19`, `snappy:all` `1.25`) disclosed:
+  - `plain:i`: Alien 8c **2.09 ms** (`min 1.68 ms`) vs PyArrow 8c `6.45 ms` (`min 3.53 ms`, **3.08x**); Alien 1c **7.25 ms** vs PyArrow 1c `9.24 ms` (**1.27x**).
+  - `plain:d`: Alien 8c **2.23 ms** (`min 1.69 ms`) vs PyArrow 8c `7.22 ms` (`min 3.78 ms`, **3.24x**); Alien 1c **7.33 ms** vs PyArrow 1c `10.06 ms` (**1.37x**).
+  - `plain:j`: Alien 8c **0.61 ms** (`min 0.57 ms`) vs PyArrow 8c `4.95 ms` (`min 2.75 ms`, **8.18x**); Alien 1c **4.20 ms** vs PyArrow 1c `4.37 ms` (**1.04x**; `0.976x` in Run 4, `8/11` 1c vs `9/11` in Runs 1-3).
+  - `plain:s`: Alien 8c **2.38 ms** (`min 2.30 ms`) vs PyArrow 8c `13.94 ms` (`min 11.43 ms`, **5.87x**); Alien 1c **12.35 ms** vs PyArrow 1c `44.33 ms` (**3.59x**).
+  - `plain:all`: Alien 8c **8.62 ms** (`min 5.49 ms`) vs PyArrow 8c `19.82 ms` (`min 18.15 ms`, **2.30x**); Alien 1c **26.89 ms** vs PyArrow 1c `63.58 ms` (**2.36x**).
+  - `snappy:all`: Alien 8c **21.26 ms** (`min 16.36 ms`) vs PyArrow 8c `38.06 ms` (`min 30.38 ms`, **1.79x**); Alien 1c **143.06 ms** vs PyArrow 1c `170.07 ms` (**1.19x**).
+  - `dict:i`: Alien 8c **2.56 ms** (`min 2.10 ms`) vs PyArrow 8c `3.41 ms` (`min 2.87 ms`, **1.33x**); Alien 1c **8.07 ms** vs PyArrow 1c `9.50 ms` (**1.18x**).
+  - `dict:all` (8c **Active WIP** scaling check; `#1` vs PyArrow on both 8c and 1c): Alien 8c **14.34 ms** (`min 12.75 ms`; `+9.7%` vs prior `13.07 ms` at load `15.25 -> 16.79`) vs PyArrow 8c `17.37 ms` (`min 16.02 ms`, **1.21x**); Alien 1c **20.69 ms** (`2.99x` faster than prior `61.77 ms`, reducing 8c scaling from `4.73x` to `1.44x`; flagged for matched-load bisect) vs PyArrow 1c `65.16 ms` (**3.15x**).
+  - `snappy:i` (8c flipped `#2 -> #1`, 4/4 confirmatory runs; 1c `#1`): Alien 8c **4.66 ms** (`min 2.60 ms`) vs PyArrow 8c `4.89 ms` (`min 4.26 ms`, **1.05x**); Alien 1c **7.36 ms** vs PyArrow 1c `13.30 ms` (**1.81x**).
+  - `zstd:all` (8c `#1`; 1c **Active WIP**): Alien 8c **23.89 ms** (`min 23.77 ms`) vs PyArrow 8c `35.08 ms` (`min 31.43 ms`, **1.47x**); Alien 1c `187.07 ms` trails PyArrow 1c `171.20 ms` by `+9.3%` (`0.92x`, **Active WIP**).
+  - `zstd:i` (8c noise-sensitive near-tie, **Active WIP**: won 3/4 runs [`0.988x`, `1.828x`, `2.001x`, `1.009x`], min-vs-min `0.974x` at `8.36 vs 8.15 ms`; 1c **Active WIP**): Alien 8c **8.58 ms** (`min 8.36 ms`) vs PyArrow 8c `15.67 ms` (`min 8.15 ms`, **1.83x** median in Run 2, `0.974x` min-vs-min); Alien 1c `39.02 ms` trails PyArrow 1c `27.99 ms` by `+39.4%` (`0.72x`, **Active WIP**).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Zstd page decompression (`zstd:i` 8c `12.73` vs `11.40 ms` [`+11.7%`] & 1c `38.26` vs `35.24 ms` [`+8.6%`]; `zstd:all` 1c `222.78` vs `204.00 ms` [`+9.2%`]) and 8-core `snappy:i` (`5.57` vs `5.34 ms` [`+4.3%`]):** Pure-Alien Zstd page decompression (`lib/zstd.aln`) and short-projection 8-core dispatch overhead remain Active WIP to close the final single-digit gap against C `libzstd` and PyArrow.
+- **1-core Zstd page decompression (`zstd:i` 1c `39.02` vs `27.99 ms` [`+39.4%`]; `zstd:all` 1c `187.07` vs `171.20 ms` [`+9.3%`]) and 8-core `zstd:i` min floor (`8.36` vs PyArrow min `8.15 ms`, `0.974x` min-vs-min; 3/4 median wins `0.988x`, `1.828x`, `2.001x`, `1.009x`):** Single-threaded Zstd page decompression in `lib/data/parquet.aln` + `lib/zstd.aln` remains Active WIP to flip 1-core Zstd projections to `#1` and widen the 8-core `zstd:i` margin past the `8.15 ms` min floor.
+- **8-core `dict:all` scaling (`13.07 -> 14.34 ms`, `+9.7%` vs prior load `15-20` capture; Active WIP):** While 1-core `dict:all` sped up `2.99x` (`61.77 -> 20.69 ms`, beating PyArrow 1c by `3.15x`), 8-core `dict:all` moved from `13.07` to `14.34 ms` (still `#1` vs PyArrow `17.37 ms` at `1.21x`, but reducing 8c scaling from `4.73x` to `1.44x`); flagged for matched-load bisect to recover full multi-core scaling.
