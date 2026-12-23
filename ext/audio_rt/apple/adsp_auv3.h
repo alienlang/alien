@@ -123,17 +123,6 @@ struct adsp_auv3_adapter {
   uint64_t param_dirty_mask;
 };
 
-/* Overflow-free checked addition `out = sat(a + (int64_t)b)` (zero signed overflow UB).
- * Returns 1 if exact, 0 if saturated to INT64_MAX. */
-static inline int adsp_add_i64_u32_checked(int64_t a, uint32_t b, int64_t *out) {
-  if (a > INT64_MAX - (int64_t)b) {
-    *out = INT64_MAX;
-    return 0;
-  }
-  *out = a + (int64_t)b;
-  return 1;
-}
-
 /* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design section 4.3). */
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t);
 
