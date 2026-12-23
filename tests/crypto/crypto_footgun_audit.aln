@@ -164,7 +164,7 @@
      (or (and (equal fnm "sha1-hex") (equal n "sha1"))
          (and (member fnm '("sha1" "sha1-span" "sha1-pair")) (equal n "bytes-sha1"))))
     ;; Git object identifiers/checksums and FLAC STREAMINFO sample checksums are public.
-    ((member p '("lib/git_obj.aln" "lib/git_index.aln" "lib/git_pack.aln"))
+    ((member p '("lib/git/git_obj.aln" "lib/git/git_index.aln" "lib/git/git_pack.aln"))
      (member n '("sha1" "sha1-pair" "sha1-span")))
     ((member p '("lib/flac.aln" "lib/flac_crc.aln" "lib/flac_meta.aln" "lib/flac_enc.aln" "lib/audio_pcm.aln" "lib/audio.aln"))
      (or (s/starts-with n "md5") (s/ends-with n "-md5") (equal n "def-md5-run")))
