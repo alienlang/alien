@@ -14,6 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-bin))
 
 ;; Return env var value when non-empty, else fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -35,18 +36,6 @@
     ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
     ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
     (t (sh/which ov))))
-
-;; Probe `$HOME/bin/<name>` and `$HOME/.local/bin/<name>` strictly via `sh/safe-exe-p`.
-(def- safe-home-bin ((bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((home (sh/getenv "HOME")))
-    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
-      nil
-      (let ((p1 (cat home (cat "/bin/" bin-name)))
-            (p2 (cat home (cat "/.local/bin/" bin-name))))
-        (cond
-          ((sh/safe-exe-p p1) p1)
-          ((sh/safe-exe-p p2) p2)
-          (t nil))))))
 
 ;; Locate a JS runtime (node or bun) via env override, sh/which, or safe $HOME/{bin,.local/bin}.
 (def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)

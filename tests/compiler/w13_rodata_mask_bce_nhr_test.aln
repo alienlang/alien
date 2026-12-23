@@ -17,6 +17,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import air_fixture_text :only (func-text))
 
 ;; Returns environment variable `name` if non-empty, else `fallback`.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -32,14 +33,6 @@
 ;; Joins a list of source lines with trailing newlines.
 (def- join-lines ((xs (list str))) -> str
   (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
-
-;; Extracts the AIR-L `(func <name> ...)` definition slice from `air`, or `""` if absent.
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
 
 ;; Counts non-overlapping occurrences of `pat` in `text` starting at offset `i`.
 (def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
