@@ -587,15 +587,15 @@
        (error (cat fn-name ": element count does not match shape")))
       (t t)))
 
-  ;; Builds a pure-buf pvec and unboxed 120-bit hash for f32 elements rounded via num/f32-round.
-  (def- build-f32-pvec ((xs (list f64)) (pv any) (a i64) (b i64)) -> (values any i64 i64)
+  ;; Builds a packed !f32-vec and 120-bit hash and constructs the realized f32 Tensor directly (zero multi-value _rmv bloat).
+  (def- build-f32-tensor ((shape (list i64)) (xs (list f64)) (i i64) (dst !f32-vec) (a i64) (b i64)) -> Tensor
     (if (null xs)
-      (values pv a b)
+      (make-tensor a b 'f32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
       (let* ((raw (car xs))
              (v (num/f32-round (if (f64p raw) raw (kern/to-f64 raw))))
              (bits (bc/f32-rounded-to-bits v)))
         (bind (a b) (h120-int-mv a b bits)
-          (build-f32-pvec (cdr xs) (pvec-push pv v) a b)))))
+          (build-f32-tensor shape (cdr xs) (fx+ i 1) (f32-vec-set dst i v) a b)))))
 
   ;; Builds a pure-buf pvec and unboxed 120-bit hash for f64 elements.
   (def- build-f64-pvec ((xs (list f64)) (pv any) (a i64) (b i64)) -> (values any i64 i64)
@@ -633,14 +633,13 @@
         (bind (a b) (h120-int-mv a b v)
           (build-bool-pvec (cdr xs) (pvec-push pv v) a b)))))
 
-  ;; Creates a realized f32 Tensor from a shape and flat list of f64 values.
+  ;; Creates a realized f32 Tensor from a shape and flat list of f64 values (packed f32-vec).
   (def tensor-from-f32-list ((shape (list i64)) (vals (list f64))) -> Tensor
-    (let ((_ (check-list-shape "tensor-from-f32-list" shape (length vals))))
+    (let* ((n (length vals))
+           (_ (check-list-shape "tensor-from-f32-list" shape n)))
       ;; (932025409582580662 . 502930366438311672) is (num/hash120-mix-str (num/hash120-init) "const-f32").
       (bind (a b) (h120-i64-list-mv 932025409582580662 502930366438311672 shape)
-        (bind (pv lo hi) (build-f32-pvec vals (pvec-empty) a b)
-          (make-tensor lo hi 'f32 shape (shf/fast-contiguous-strides shape) 0
-                       (list 'pure-buf pv) '(const))))))
+        (build-f32-tensor shape vals 0 (f32-vec-make n 0.0) a b))))
 
   ;; Creates a realized f64 Tensor from a shape and flat list of f64 values.
   (def tensor-from-f64-list ((shape (list i64)) (vals (list f64))) -> Tensor
@@ -1011,7 +1010,7 @@
   ;; Reads the element at row-major linear index idx from a realized pure Tensor.
   (def- read-at-linear ((t Tensor) (sh-rev (list i64)) (st-rev (list i64)) (idx i64)) -> any
     (let* ((off (linear-to-offset-loop idx sh-rev st-rev (tensor-offset t))))
-      (pvec-ref (tensor-pure-vec t) off)))
+      (kern/pure-buf-ref (tensor-pure-vec t) off)))
 
   ;; Materializes a realized pure Tensor into a flat contiguous pvec.
   (def- materialize-pure-loop ((t Tensor) (sh-rev (list i64)) (st-rev (list i64)) (i i64) (n i64) (pv any)) -> any
@@ -1020,33 +1019,34 @@
       (materialize-pure-loop t sh-rev st-rev (fx+ i 1) n
                              (pvec-push pv (read-at-linear t sh-rev st-rev i)))))
 
-  ;; Non-acyclic implementation of contiguous pvec extraction so eval-node-* helpers never inline it.
+  ;; Non-acyclic implementation of contiguous pure-buf extraction so eval-node-* helpers never inline it.
   (def- ensure-pure-contiguous-vec-impl ((t Tensor) (tag str)) -> any
     (if (fx< (len tag) 0)
       (ensure-pure-contiguous-vec-impl t tag)
-      (let ((pv (tensor-pure-vec t)))
+      (let* ((pv (tensor-pure-vec t))
+             (n (tensor-numel t)))
         (if (and (tensor-contiguous-p t)
                  (fx= (tensor-offset t) 0)
-                 (fx= (pvec-len pv) (tensor-numel t)))
+                 (fx= (kern/pure-buf-len pv) n))
           pv
           (materialize-pure-loop t (reverse (tensor-shape t)) (reverse (tensor-strides t))
-                                 0 (tensor-numel t) (pvec-empty))))))
+                                 0 n (pvec-empty))))))
 
-  ;; Returns a contiguous pvec for a realized pure Tensor (O(1) if already contiguous at offset 0).
+  ;; Returns a contiguous pure-buf for a realized pure Tensor (O(1) if already contiguous at offset 0).
   (def- ensure-pure-contiguous-vec ((t Tensor)) -> any
     (ensure-pure-contiguous-vec-impl t ""))
 
-  ;; Wraps a newly computed contiguous pvec into a realized Tensor matching template t.
+  ;; Wraps a newly computed contiguous pure-buf into a realized Tensor matching template t.
   (def- realize-with-pvec ((t Tensor) (pv any)) -> Tensor
     (make-tensor (tensor-id-lo t) (tensor-id-hi t) (tensor-dtype t) (tensor-shape t)
                  (sh/shape-contiguous-strides (tensor-shape t)) 0
                  (list 'pure-buf pv) (tensor-node t)))
 
-  ;; Extracts a realized pure Tensor into a flat Alien list in row-major order.
+  ;; Extracts a realized pure-buf (f32-vec, f64-vec, or pvec) into a flat Alien list in row-major order.
   (def- extract-to-list-loop ((pv any) (dt sym) (i i64) (acc (list any))) -> (list any)
     (if (fx< i 0)
       acc
-      (let* ((raw (pvec-ref pv i))
+      (let* ((raw (kern/pure-buf-ref pv i))
              (val (if (eq dt 'bool) (if (fx= raw 0) nil t) raw)))
         (extract-to-list-loop pv dt (fx- i 1) (cons val acc)))))
 
@@ -1054,7 +1054,7 @@
   (def tensor-to-list ((t Tensor)) -> (list any)
     (let* ((real (if (tensor-is-pure-p t) t (ml-eval-pure t)))
            (pv (ensure-pure-contiguous-vec real)))
-      (extract-to-list-loop pv (tensor-dtype real) (fx- (pvec-len pv) 1) nil)))
+      (extract-to-list-loop pv (tensor-dtype real) (fx- (kern/pure-buf-len pv) 1) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure op kernels for ml-eval-pure
@@ -1102,12 +1102,12 @@
            ((eq op 'relu) (if (> x 0) x 0))
            (t (error "ml-eval-pure: unsupported int unary op")))))))
 
-  ;; Evaluates a unary op elementwise across a contiguous pvec.
+  ;; Evaluates a unary op elementwise across a contiguous pure-buf into a pvec.
   (def- eval-unary-loop ((op sym) (dt sym) (src-pv any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
       (eval-unary-loop op dt src-pv (fx+ i 1) n
-                       (pvec-push dst (apply-unary-elem op dt (pvec-ref src-pv i))))))
+                       (pvec-push dst (apply-unary-elem op dt (kern/pure-buf-ref src-pv i))))))
 
   ;; Applies a binary op to two scalar elements.
   (def- apply-binary-elem ((op sym) (in-dt sym) (out-dt sym) (va any) (vb any)) -> any
@@ -1162,23 +1162,23 @@
       (values (tensor-pure-vec x) 0)
       (values (ensure-pure-contiguous-vec x) 1)))
 
-  ;; Evaluates a binary op elementwise, keeping scalar broadcasts as stride-zero reads.
+  ;; Evaluates a binary op elementwise into a pvec, keeping scalar broadcasts as stride-zero reads.
   (def- eval-binary-loop ((op sym) (in-dt sym) (out-dt sym) (apv any) (bpv any)
                           (ai i64) (bi i64) (ast i64) (bst i64) (left i64) (dst any)) -> any
     (if (fx= left 0)
       dst
-      (let* ((a (pvec-ref apv ai))
-             (b (pvec-ref bpv bi))
+      (let* ((a (kern/pure-buf-ref apv ai))
+             (b (kern/pure-buf-ref bpv bi))
              (v (apply-binary-elem op in-dt out-dt a b)))
         (eval-binary-loop op in-dt out-dt apv bpv (fx+ ai ast) (fx+ bi bst) ast bst (fx- left 1)
                           (pvec-push dst v)))))
 
-  ;; Evaluates a ternary where op elementwise across three contiguous pvecs.
+  ;; Evaluates a ternary where op elementwise across three contiguous pure-bufs.
   (def- eval-where-loop ((cpv any) (xpv any) (ypv any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
-      (let* ((c (pvec-ref cpv i))
-             (v (if (not (= (to-int c) 0)) (pvec-ref xpv i) (pvec-ref ypv i))))
+      (let* ((c (kern/pure-buf-ref cpv i))
+             (v (if (not (= (to-int c) 0)) (kern/pure-buf-ref xpv i) (kern/pure-buf-ref ypv i))))
         (eval-where-loop cpv xpv ypv (fx+ i 1) n (pvec-push dst v)))))
 
   ;; Drops the first k elements of a list of i64.
@@ -1339,7 +1339,7 @@
   (def- reduce-axis-slice ((op sym) (dt sym) (pv any) (base i64) (step i64) (j i64) (alen i64) (acc any)) -> any
     (if (fx>= j alen)
       (if (kern/float-dtype-p dt) (round-float-dtype dt (kern/to-f64 acc)) (normalize-scalar dt acc))
-      (let* ((v (pvec-ref pv (fx+ base (fx* j step))))
+      (let* ((v (kern/pure-buf-ref pv (fx+ base (fx* j step))))
              (next-acc
                (cond
                  ((eq op 'sum)
@@ -1360,7 +1360,7 @@
              (init
                (if (eq op 'sum)
                  (if (kern/float-dtype-p dt) 0.0 0)
-                 (pvec-ref pv base)))
+                 (kern/pure-buf-ref pv base)))
              (start-j (if (eq op 'sum) 0 1))
              (val (reduce-axis-slice op dt pv base inner start-j alen init)))
         (reduce-inner-loop op dt pv o-base alen (fx+ in-i 1) inner (pvec-push dst val)))))
@@ -1396,13 +1396,13 @@
   (def- copy-row-loop ((tbl-pv any) (row-off i64) (c i64) (row-len i64) (dst any)) -> any
     (if (fx>= c row-len)
       dst
-      (copy-row-loop tbl-pv row-off (fx+ c 1) row-len (pvec-push dst (pvec-ref tbl-pv (fx+ row-off c))))))
+      (copy-row-loop tbl-pv row-off (fx+ c 1) row-len (pvec-push dst (kern/pure-buf-ref tbl-pv (fx+ row-off c))))))
 
   ;; Loops over all index positions for gather (supports arbitrary leading index dims).
   (def- eval-gather-loop ((tbl-pv any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst any)) -> any
     (if (fx>= i n-idx)
       dst
-      (let* ((r (to-int (pvec-ref idx-pv i))))
+      (let* ((r (to-int (kern/pure-buf-ref idx-pv i))))
         (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
           (error "ml-eval-pure: gather index out of bounds")
           (eval-gather-loop tbl-pv idx-pv v-rows row-len (fx+ i 1) n-idx
@@ -1424,7 +1424,7 @@
     (if (fx>= c cols)
       dst
       (let* ((cur (pvec-ref dst (fx+ dst-off c)))
-             (addv (pvec-ref src-pv (fx+ src-off c)))
+             (addv (kern/pure-buf-ref src-pv (fx+ src-off c)))
              (nv (if (kern/float-dtype-p dt)
                    (round-float-dtype dt (f64+ (kern/to-f64 cur) (kern/to-f64 addv)))
                    (normalize-scalar dt (+ (to-int cur) (to-int addv))))))
@@ -1434,7 +1434,7 @@
   (def- scatter-add-loop ((idx-pv any) (src-pv any) (rows i64) (cols i64) (dt sym) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
-      (let* ((r (to-int (pvec-ref idx-pv i))))
+      (let* ((r (to-int (kern/pure-buf-ref idx-pv i))))
         (if (or (not (fixnump r)) (fx< r 0) (fx>= r rows))
           (error "ml-eval-pure: scatter-add index out of bounds")
           (scatter-add-loop idx-pv src-pv rows cols dt (fx+ i 1) n
@@ -1468,7 +1468,7 @@
   (def- copy-chunk-loop ((src-pv any) (off i64) (i i64) (count i64) (dst any)) -> any
     (if (fx>= i count)
       dst
-      (copy-chunk-loop src-pv off (fx+ i 1) count (pvec-push dst (pvec-ref src-pv (fx+ off i))))))
+      (copy-chunk-loop src-pv off (fx+ i 1) count (pvec-push dst (kern/pure-buf-ref src-pv (fx+ off i))))))
 
   ;; Copies the o-th outer slice of every input tensor for concat.
   (def- concat-inputs-loop ((pvs (list any)) (lens (list i64)) (o i64) (inner i64) (dst any)) -> any
@@ -1568,6 +1568,12 @@
                      (tensor-storage src) (tensor-node x))
         (realize-with-pvec x (ensure-pure-contiguous-vec src)))))
 
+  ;; Tail-recursively extracts contiguous pvecs for legacy callbacks requiring persistent vectors.
+  (def- collect-pvecs-as-pvec ((ts (list Tensor)) (acc (list any))) -> (list any)
+    (if (null ts)
+      (reverse acc)
+      (collect-pvecs-as-pvec (cdr ts) (cons (kern/pure-buf->pvec (ensure-pure-contiguous-vec (car ts))) acc))))
+
   ;; Evaluates binary nodes, keeping scalar broadcasts compact and comparisons in input dtype (non-acyclic).
   (def- eval-node-binary ((x Tensor) (ins (list Tensor)) (op sym) (dt sym) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1586,17 +1592,22 @@
       (let* ((cpv (ensure-pure-contiguous-vec (car ins)))
              (xpv (ensure-pure-contiguous-vec (car (cdr ins))))
              (ypv (ensure-pure-contiguous-vec (car (cdr (cdr ins))))))
-        (eval-where-loop cpv xpv ypv 0 (pvec-len cpv) (pvec-empty)))))
+        (eval-where-loop cpv xpv ypv 0 (kern/pure-buf-len cpv) (pvec-empty)))))
 
   ;; Dispatches operations that produce a new flat buffer from realized inputs.
   (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
     (case op
-      (fill (kern/fill-pvec-loop (tensor-numel x) (car attrs) (pvec-empty)))
+      (fill
+       (let ((n (tensor-numel x))
+             (v (car attrs)))
+         (if (and (eq dt 'f32) (fx<= n 33554432))
+           (f32-vec-make n (kern/to-f64 v))
+           (kern/fill-pvec-loop n v (pvec-empty)))))
       (arange (arange-pvec-loop 0 (car attrs) dt (pvec-empty)))
       (contiguous (ensure-pure-contiguous-vec (car ins)))
       ((neg abs exp log sqrt rsqrt tanh sigmoid relu silu gelu sin cos cast)
        (let ((pv (ensure-pure-contiguous-vec (car ins))))
-         (eval-unary-loop op dt pv 0 (pvec-len pv) (pvec-empty))))
+         (eval-unary-loop op dt pv 0 (kern/pure-buf-len pv) (pvec-empty))))
       ((add sub mul div pow max min eq ne lt le gt ge) (eval-node-binary x ins op dt ""))
       (where (eval-node-where ins ""))
       ((matmul bmm) (eval-matmul (car ins) (car (cdr ins)) dt ""))
@@ -1610,7 +1621,7 @@
        (let ((s (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
          (eval-tril-mask-loop 0 0 s (num/f64-ninf) (pvec-empty))))
       ((istft-f64 conv-transpose2d)
-       (funcall (car (car (reverse attrs))) (collect-pvecs-loop ins nil) attrs dt))
+       (funcall (car (car (reverse attrs))) (collect-pvecs-as-pvec ins nil) attrs dt))
       (else
        (kern/eval-fused-op-node op (collect-pvecs-loop ins nil) (collect-shapes-loop ins nil)
                                 (collect-dtypes-loop ins nil) attrs dt ""))))

@@ -120,11 +120,11 @@
   (def- f32-round-fast ((x f64)) -> f64
     (bc/bits-to-f32 (bc/f32-to-bits x)))
 
-  ;; Packs a contiguous pure pvec of f64 values into a flat f64-vec for fast inner loops.
+  ;; Packs a contiguous pure buffer (f32-vec or pvec) of f64 values into a flat f64-vec for fast inner loops.
   (def- pvec-to-f64-vec-loop ((pv any) (i i64) (acc (list f64))) -> f64-vec
     (if (fx< i 0)
       (f64-vec-from-list acc)
-      (pvec-to-f64-vec-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+      (pvec-to-f64-vec-loop pv (fx- i 1) (cons (if (f32-vecp pv) (f32-vec-ref pv i) (pvec-ref pv i)) acc))))
 
   ;; Computes exact left-to-right f64 dot product A[row, :] . B[:, col] matching tensor.aln/eval-matmul.
   (def- lora-dot-loop ((av f64-vec) (bv f64-vec) (ai i64) (bi i64) (d1 i64) (left i64) (acc f64)) -> f64
@@ -133,7 +133,7 @@
       (lora-dot-loop av bv (fx+ ai 1) (fx+ bi d1) d1 (fx- left 1)
                      (f64+ acc (f64* (f64-vec-ref av ai) (f64-vec-ref bv bi))))))
 
-  ;; Fused flat row-major loop computing f32(w[i, j] + f32(f32(dot) * scale_f32)) using one scratch !f32-vec for hardware rounding.
+  ;; Fused flat row-major loop computing f32(w[i, j] + f32(f32(dot) * scale_f32)) using one scratch !f32-vec.
   (def- lora-merge-loop ((wpv any) (w-is-fill bool) (w-fill f64)
                          (av f64-vec) (bv f64-vec) (i i64) (j i64)
                          (d0 i64) (r i64) (d1 i64) (a-row i64) (w-row i64)
@@ -148,7 +148,8 @@
               (dot (f32-vec-ref rb1 0))
               ((rb2 !f32-vec) (put rb1 0 (f64* dot scale-f32)))
               (delta (f32-vec-ref rb2 0))
-              (wv (if w-is-fill w-fill (pvec-ref wpv (fx+ w-row j))))
+              (idx (fx+ w-row j))
+              (wv (cond (w-is-fill w-fill) ((f32-vecp wpv) (f32-vec-ref wpv idx)) (t (pvec-ref wpv idx))))
               ((rb3 !f32-vec) (put rb2 0 (f64+ wv delta)))
               (out (f32-vec-ref rb3 0)))
          (lora-merge-loop wpv w-is-fill w-fill av bv i (fx+ j 1) d0 r d1 a-row w-row
@@ -190,8 +191,8 @@
               (r (car (cdr (ten/tensor-shape a))))
               (apv (car (cdr (ten/tensor-storage a))))
               (bpv (car (cdr (ten/tensor-storage b))))
-              (av (pvec-to-f64-vec-loop apv (fx- (pvec-len apv) 1) nil))
-              (bv (pvec-to-f64-vec-loop bpv (fx- (pvec-len bpv) 1) nil))
+              (av (pvec-to-f64-vec-loop apv (fx- (if (f32-vecp apv) (f32-vec-len apv) (pvec-len apv)) 1) nil))
+              (bv (pvec-to-f64-vec-loop bpv (fx- (if (f32-vecp bpv) (f32-vec-len bpv) (pvec-len bpv)) 1) nil))
               (w-is-fill (lazy-fill-f32-p w))
               (wpv (if w-is-fill nil (car (cdr (ten/tensor-storage w)))))
               (w-fill (if w-is-fill (car (car (cdr (cdr (cdr (ten/tensor-node w)))))) 0.0))

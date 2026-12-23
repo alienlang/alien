@@ -10,6 +10,7 @@
   (import ml.philox :as ph)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
+  (import ml.tensor_kernels :as kern)
   (import ml.ops :as ops)
   (import ml.init :as minit)
   (import ml.recsys :as rec)
@@ -812,6 +813,10 @@
   (def- pure-elem-f64 ((v any)) -> f64
     (if (f64p v) v (f64 v)))
 
+  ;; Reads element i from pure-buf storage as f64 via shared ml.tensor_kernels/pure-buf-ref.
+  (def- pure-buf-f64 ((pv any) (i i64)) -> f64
+    (pure-elem-f64 (kern/pure-buf-ref pv i)))
+
   ;; Self-tail-recursive size-K min-heap top-K selector over row [row-off, row-off + n) of pv.
   ;; Keeps the worst of the K best entries at root 0; modes: 0=seed, 1=heapify, 2=scan, 3=extract.
   (def- topk-row-loop ((pv any) (row-off i64) (n i64) (k i64)
@@ -840,7 +845,7 @@
                  (topk-row-loop pv row-off n k hv1 hi1 mode idx hsz w2)))))))
       ((fx= mode 0)
        (if (fx< idx k)
-         (let* ((v (pure-elem-f64 (pvec-ref pv (fx+ row-off idx))))
+         (let* ((v (pure-buf-f64 pv (fx+ row-off idx)))
                 ((hv1 !f64-vec) (f64-vec-set hv idx v))
                 ((hi1 !i64-vec) (i64-vec-set hi idx idx)))
            (topk-row-loop pv row-off n k hv1 hi1 0 (fx+ idx 1) k -1))
@@ -851,7 +856,7 @@
          (topk-row-loop pv row-off n k hv hi 2 k k -1)))
       ((fx= mode 2)
        (if (fx< idx n)
-         (let ((vj (pure-elem-f64 (pvec-ref pv (fx+ row-off idx))))
+         (let ((vj (pure-buf-f64 pv (fx+ row-off idx)))
                (r0 (f64-vec-ref hv 0)))
            (cond
              ((and (f64= vj vj) (f64= r0 r0) (not (f64> vj r0)))

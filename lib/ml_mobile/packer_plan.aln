@@ -78,19 +78,26 @@
            (s (add48 v m)))
       (if (fx< s 0) -1 (fx- s (fxand s m)))))
 
-  ;; Validate all BufReq records before placement.
-  (def- check-reqs ((xs (list BufReq)) (seen (list i64))) -> (? str)
+  ;; True iff adjacent items in id-sorted BufReq list share a duplicate id.
+  (def- reqs-has-dup-id-p ((xs (list BufReq))) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) nil)
+      ((fx= (bufreq-id (car xs)) (bufreq-id (car (cdr xs)))) t)
+      (t (reqs-has-dup-id-p (cdr xs)))))
+
+  ;; Validate all BufReq records in O(N) when no duplicate id exists (dup-check=nil) or exact left-to-right order (dup-check=t).
+  (def- check-reqs ((xs (list BufReq)) (seen (list i64)) (dup-check bool)) -> (? str)
     (if (null xs)
       nil
       (let* ((r (car xs)) (id (bufreq-id r)) (sz (bufreq-size r)) (al (bufreq-align r)))
         (cond
           ((fx< id 0) "buffer id must be non-negative")
-          ((ad/member-p id seen) "duplicate buffer id")
+          ((and dup-check (ad/member-p id seen)) "duplicate buffer id")
           ((or (fx<= sz 0) (fx>= sz (ad/value-limit))) "buffer size out of range (1 .. 2^48-1)")
           ((or (fx< al 0) (fx> al 16)) "buffer alignment exponent out of range (0..16)")
           ((and (not (bufreq-persistent r)) (or (fx< (bufreq-first r) 0) (fx> (bufreq-first r) (bufreq-last r))))
            "invalid buffer live interval")
-          (t (check-reqs (cdr xs) (cons id seen)))))))
+          (t (check-reqs (cdr xs) (if dup-check (cons id seen) seen) dup-check))))))
 
   ;; True when two buffers have intersecting live intervals (persistent buffers overlap everything).
   (def- live-overlap-p ((a BufReq) (b PlacedBuf)) -> bool
@@ -99,36 +106,35 @@
         (and (fx<= (bufreq-first a) (placedbuf-last b))
              (fx<= (placedbuf-first b) (bufreq-last a)))))
 
-  ;; True when half-open byte ranges [o1, o1+s1) and [o2, o2+s2) overlap.
-  (def- byte-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
-    (and (fx> s1 0) (fx> s2 0) (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
-
-  ;; Find lowest aligned offset >= cand avoiding every live-overlapping PlacedBuf, or -1 on 2^48 overflow.
+  ;; Single-pass O(N) first-fit over offset-sorted placed list avoiding live-overlapping PlacedBufs, or -1 on 2^48 overflow.
   (def- find-first-fit ((req BufReq) (placed (list PlacedBuf)) (cand i64) (al-bytes i64)) -> i64
     (let ((end (add48 cand (bufreq-size req))))
-      (if (fx< end 0)
-        -1
-        (let ((bump (first-conflict req placed cand)))
-          (if (fx< bump 0)
-            cand
-            (let ((nx (align48 bump al-bytes)))
-              (if (fx< nx 0) -1 (find-first-fit req placed nx al-bytes))))))))
+      (cond
+        ((fx< end 0) -1)
+        ((null placed) cand)
+        (t
+         (let ((pb (car placed)))
+           (cond
+             ((not (live-overlap-p req pb)) (find-first-fit req (cdr placed) cand al-bytes))
+             ((fx>= (placedbuf-off pb) end) cand)
+             ((fx> (fx+ (placedbuf-off pb) (placedbuf-size pb)) cand)
+              (let ((nx (align48 (fx+ (placedbuf-off pb) (placedbuf-size pb)) al-bytes)))
+                (if (fx< nx 0) -1 (find-first-fit req (cdr placed) nx al-bytes))))
+             (t (find-first-fit req (cdr placed) cand al-bytes))))))))
 
-  ;; End byte offset of first live-overlapping PlacedBuf colliding with [cand, cand+size), or -1.
-  (def- first-conflict ((req BufReq) (placed (list PlacedBuf)) (cand i64)) -> i64
-    (if (null placed)
-      -1
-      (let ((pb (car placed)))
-        (if (and (live-overlap-p req pb) (byte-overlap-p cand (bufreq-size req) (placedbuf-off pb) (placedbuf-size pb)))
-          (fx+ (placedbuf-off pb) (placedbuf-size pb))
-          (first-conflict req (cdr placed) cand)))))
+  ;; Inserts PlacedBuf into ascending-offset order (tail-recursive, O(1) stack).
+  (def- insert-placed-off ((pb PlacedBuf) (ps (list PlacedBuf)) (acc (list PlacedBuf))) -> (list PlacedBuf)
+    (cond
+      ((null ps) (rev-app-pb (cons pb acc) nil))
+      ((fx<= (placedbuf-off pb) (placedbuf-off (car ps))) (rev-app-pb (cons pb acc) ps))
+      (t (insert-placed-off pb (cdr ps) (cons (car ps) acc)))))
 
-  ;; Sort BufReq descending by size, ties broken by ascending id (Section 6.3).
-  (def- sort-reqs-desc ((xs (list BufReq))) -> (list BufReq)
+  ;; Sort BufReq either ascending by id (by-id=t) or descending by size with ascending id ties (by-id=nil).
+  (def- sort-reqs ((xs (list BufReq)) (by-id bool)) -> (list BufReq)
     (if (or (null xs) (null (cdr xs)))
       xs
       (let ((sp (split-reqs xs nil nil)))
-        (merge-reqs-desc (sort-reqs-desc (car sp)) (sort-reqs-desc (cdr sp))))))
+        (merge-reqs-acc (sort-reqs (car sp) by-id) (sort-reqs (cdr sp) by-id) by-id nil))))
 
   ;; Split BufReq list.
   (def- split-reqs ((xs (list BufReq)) (a (list BufReq)) (b (list BufReq))) -> (pair (list BufReq) (list BufReq))
@@ -138,20 +144,18 @@
   (def- rev-app-reqs ((rev (list BufReq)) (tail (list BufReq))) -> (list BufReq)
     (if (null rev) tail (rev-app-reqs (cdr rev) (cons (car rev) tail))))
 
-  ;; Tail-recursive merge of two BufReq lists descending by size, ties by ascending id.
-  (def- merge-reqs-desc-acc ((a (list BufReq)) (b (list BufReq)) (acc (list BufReq))) -> (list BufReq)
+  ;; Tail-recursive merge of two BufReq lists by id ascending (by-id=t) or size descending + id ascending.
+  (def- merge-reqs-acc ((a (list BufReq)) (b (list BufReq)) (by-id bool) (acc (list BufReq))) -> (list BufReq)
     (cond
       ((null a) (rev-app-reqs acc b))
       ((null b) (rev-app-reqs acc a))
-      ((or (fx> (bufreq-size (car a)) (bufreq-size (car b)))
-           (and (fx= (bufreq-size (car a)) (bufreq-size (car b)))
-                (fx< (bufreq-id (car a)) (bufreq-id (car b)))))
-       (merge-reqs-desc-acc (cdr a) b (cons (car a) acc)))
-      (t (merge-reqs-desc-acc a (cdr b) (cons (car b) acc)))))
-
-  ;; Merge BufReq descending by size in O(1) stack space.
-  (def- merge-reqs-desc ((a (list BufReq)) (b (list BufReq))) -> (list BufReq)
-    (merge-reqs-desc-acc a b nil))
+      ((if by-id
+         (fx<= (bufreq-id (car a)) (bufreq-id (car b)))
+         (or (fx> (bufreq-size (car a)) (bufreq-size (car b)))
+             (and (fx= (bufreq-size (car a)) (bufreq-size (car b)))
+                  (fx< (bufreq-id (car a)) (bufreq-id (car b))))))
+       (merge-reqs-acc (cdr a) b by-id (cons (car a) acc)))
+      (t (merge-reqs-acc a (cdr b) by-id (cons (car b) acc)))))
 
   ;; Sort PlacedBuf ascending by id.
   (def- sort-placed-id ((xs (list PlacedBuf))) -> (list PlacedBuf)
@@ -188,7 +192,7 @@
       ((bufreq-persistent (car xs)) (part-reqs (cdr xs) (cons (car xs) pers) nonp))
       (t (part-reqs (cdr xs) pers (cons (car xs) nonp)))))
 
-  ;; Place requests greedily; returns (ok . placed).
+  ;; Place requests greedily keeping placed sorted by offset ascending for single-pass first-fit.
   (def- place-loop ((reqs (list BufReq)) (placed (list PlacedBuf))) -> (pair bool (list PlacedBuf))
     (if (null reqs)
       (cons t placed)
@@ -198,9 +202,9 @@
         (if (fx< off 0)
           (cons nil nil)
           (place-loop (cdr reqs)
-                      (cons (make-placedbuf (bufreq-id r) (bufreq-persistent r) off (bufreq-size r)
-                                            (bufreq-align r) (bufreq-first r) (bufreq-last r))
-                            placed))))))
+                      (insert-placed-off (make-placedbuf (bufreq-id r) (bufreq-persistent r) off (bufreq-size r)
+                                                         (bufreq-align r) (bufreq-first r) (bufreq-last r))
+                                         placed nil))))))
 
   ;; Compute tight static region size = max over all placed buffers of align_up(off + size, 2^align), or -1.
   (def- max-aligned-end ((ps (list PlacedBuf)) (acc i64)) -> i64
@@ -225,12 +229,13 @@
   ;; first, then non-persistent buffers descending by size using first-fit on derived live intervals.
   ;; Returns (t . ("" . PlacedPlan)) or (nil . (err . nil)).
   (def plan-static-buffers ((reqs (list BufReq))) -> (pair bool (pair str (? PlacedPlan)))
-    (let ((err (check-reqs reqs nil)))
+    (let* ((has-dup (reqs-has-dup-id-p (sort-reqs reqs t)))
+           (err (check-reqs reqs nil has-dup)))
       (if (not (null err))
         (cons nil (cons err nil))
         (let* ((pr (part-reqs reqs nil nil))
                (r1 (place-loop (car pr) nil))
-               (r2 (if (car r1) (place-loop (sort-reqs-desc (cdr pr)) (cdr r1)) (cons nil nil))))
+               (r2 (if (car r1) (place-loop (sort-reqs (cdr pr) nil) (cdr r1)) (cons nil nil))))
           (if (not (car r2))
             (cons nil (cons "static slab placement overflows 2^48" nil))
             (let* ((sorted (sort-placed-id (cdr r2)))
@@ -241,8 +246,9 @@
 
   ;; ---- Binary64 RoPE cos/sin table generator with exact RNE narrowing & rope_freqs (Sections 5.2, 9.1) ----
 
-  ;; Exact binary64 -> binary32 RNE bit pattern (never truncating).
-  (def- f64-to-f32-rne-bits ((x f64)) -> i64 (rn/f32-bits (rn/r32 x)))
+  ;; Exact binary64 -> binary32 RNE bit pattern with canonical quiet NaN 0x7FC00000.
+  (def- f64-to-f32-rne-bits ((x f64)) -> i64
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
 
   ;; True when IEEE-754 f32 bit pattern represents a finite strictly positive number.
   (def- f32-bits-finite-pos-p ((u i64)) -> bool
@@ -270,29 +276,33 @@
         (rope-inv-freqs half hd log-base (fx+ j 1) (if (null facs) nil (cdr facs)) (cons freq acc)))))
 
   ;; Emit RoPE cos and sin tables `[t_max, head_dim / 2]` computed in binary64, rounded once (RNE) to binary32.
-  ;; `rope-freqs`: optional list of `head_dim / 2` positive divisors from `rope_freqs.weight` (Section 9.1).
+  ;; Uses pre-sized !u8-vecs + u8-vec-set-u32 + bytes-from-tvec (zero strbuf runtime, zero per-element string alloc).
   (def build-rope-cos-sin ((t-max i64) (hd i64) (rope-base f64) (rope-freqs (? (list f64)))) -> (pair str str)
-    (let* ((half (fx/ hd 2))
-           (freqs (rope-inv-freqs half hd (mp/log rope-base) 0 rope-freqs nil)))
-      (rope-rows-loop 0 t-max freqs nil nil)))
+    (let ((half (fx/ hd 2)))
+      (if (or (fx<= t-max 0) (fx<= half 0))
+        (cons "" "")
+        (let* ((freqs (rope-inv-freqs half hd (mp/log rope-base) 0 rope-freqs nil))
+               (nbytes (fxshl (fx* t-max half) 2)))
+          (rope-pack-u8 0 t-max freqs freqs 0 nbytes (u8-vec-make nbytes 0) (u8-vec-make nbytes 0))))))
 
-  ;; Row loop for build-rope-cos-sin.
-  (def- rope-rows-loop ((pos i64) (t-max i64) (freqs (list f64)) (c-acc (list str)) (s-acc (list str)))
-    -> (pair str str)
-    (if (fx>= pos t-max)
-      (cons (bytes-concat (reverse c-acc)) (bytes-concat (reverse s-acc)))
-      (let ((p (rope-cols-loop (f64 pos) freqs c-acc s-acc)))
-        (rope-rows-loop (fx+ pos 1) t-max freqs (car p) (cdr p)))))
+  ;; Write little-endian u32 bits into !u8-vec at off using u8-vec-set (avoids pulling u8-vec-set-u32 runtime into Wasm32).
+  (def- u8-put-u32! ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v off (fxand u 255))
+                                        (fx+ off 1) (fxand (fxshr u 8) 255))
+                            (fx+ off 2) (fxand (fxshr u 16) 255))
+                (fx+ off 3) (fxand (fxshr u 24) 255)))
 
-  ;; Column loop for build-rope-cos-sin (exact RNE narrowing).
-  (def- rope-cols-loop ((pf f64) (freqs (list f64)) (c-acc (list str)) (s-acc (list str)))
-    -> (pair (list str) (list str))
-    (if (null freqs)
-      (cons c-acc s-acc)
-      (let* ((ang (f64* pf (car freqs)))
-             (cb (ad/le32 (f64-to-f32-rne-bits (mp/cos ang))))
-             (sb (ad/le32 (f64-to-f32-rne-bits (mp/sin ang)))))
-        (rope-cols-loop pf (cdr freqs) (cons cb c-acc) (cons sb s-acc)))))
+  ;; Combined row/col !u8-vec loop for build-rope-cos-sin using canonical-NaN RNE narrowing (compact Wasm32).
+  (def- rope-pack-u8 ((pos i64) (t-max i64) (freqs (list f64)) (cur (list f64)) (off i64) (nbytes i64)
+                      (c-v !u8-vec) (s-v !u8-vec)) -> (pair str str)
+    (cond
+      ((fx>= pos t-max) (cons (bytes-from-tvec c-v 0 nbytes) (bytes-from-tvec s-v 0 nbytes)))
+      ((null cur) (rope-pack-u8 (fx+ pos 1) t-max freqs freqs off nbytes c-v s-v))
+      (t
+       (let* ((ang (f64* (f64 pos) (car cur)))
+              ((c1 !u8-vec) (u8-put-u32! c-v off (f64-to-f32-rne-bits (mp/cos ang))))
+              ((s1 !u8-vec) (u8-put-u32! s-v off (f64-to-f32-rne-bits (mp/sin ang)))))
+         (rope-pack-u8 pos t-max freqs (cdr cur) (fx+ off 4) nbytes c1 s1)))))
 
   ;; ---- GPT-2 byte-to-Unicode inverse map & validated AMPK tokenizer builder (Appendix A.8) ----
 
