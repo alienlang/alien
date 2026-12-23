@@ -668,13 +668,14 @@
          (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" g2-src "--arg" g2-da) ""))
          (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-dx) ""))
          (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-da) ""))
+         ;; Store non-frame param `k` (`r3`) through aliased `lea+add`/`lea+sub` onto `y`'s `[rbp-40]` slot right after `(96 5 -40 15)`.
          (_madd (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -48)\"; print \"(11 0 8)\"; print \"(3 0 0 11)\"; done=1; ia=ix+1; ik=3; next} "
-                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(96 5 -40 15)\"{print; print \"(14 0 5 -48)\"; print \"(11 0 8)\"; print \"(3 0 0 3)\"; done=1; ia=ix+1; ik=3; next} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print} END{if(!done) exit 2}' '"
                        cr-dx "' > '" al-add "'")) ""))
          (_msub (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -32)\"; print \"(12 0 8)\"; print \"(3 0 0 11)\"; done=1; ia=ix+1; ik=3; next} "
-                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(96 5 -40 15)\"{print; print \"(14 0 5 -32)\"; print \"(12 0 8)\"; print \"(3 0 0 3)\"; done=1; ia=ix+1; ik=3; next} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print} END{if(!done) exit 2}' '"
                        cr-dx "' > '" al-sub "'")) ""))
          (_maal (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(stur-d 30 29 -144)\"{print; print \"(movz 10 144 0)\"; print \"(sub-r 9 29 10)\"; print \"(str-x 31 9 0)\"; done=1; ia=ix+1; ik=3; next} "
@@ -697,9 +698,9 @@
          (vcca (sh/exec-cmd (list irv "--air-file" cc-da "--compiler" comp) ""))
          (vcatkx (sh/exec-cmd (list irv "--air-file" cc-atk-x "--compiler" comp) ""))
          (vcatka (sh/exec-cmd (list irv "--legacy-dump" "--air-file" cc-atk-a "--compiler" comp) "")))
-    (fx+ (ck (and (not (fx= (vec-ref vadd 0) 0)) (s/contains (cat (vec-ref vadd 1) (vec-ref vadd 2)) "expected '(fadd"))
+    (fx+ (ck (and (fx= (vec-ref _madd 0) 0) (not (fx= (vec-ref vadd 0) 0)) (s/contains (cat (vec-ref vadd 1) (vec-ref vadd 2)) "expected '(fadd"))
            "R7 Finding #1a: x86-64 al_add aliased frame clobber rejected" (cat (vec-ref vadd 1) (vec-ref vadd 2)))
-      (fx+ (ck (and (not (fx= (vec-ref vsub 0) 0)) (s/contains (cat (vec-ref vsub 1) (vec-ref vsub 2)) "expected '(fadd"))
+      (fx+ (ck (and (fx= (vec-ref _msub 0) 0) (not (fx= (vec-ref vsub 0) 0)) (s/contains (cat (vec-ref vsub 1) (vec-ref vsub 2)) "expected '(fadd"))
              "R7 Finding #1b: x86-64 al_sub aliased frame clobber rejected" (cat (vec-ref vsub 1) (vec-ref vsub 2)))
         (fx+ (ck (and (not (fx= (vec-ref vaal 0) 0)) (s/contains (cat (vec-ref vaal 1) (vec-ref vaal 2)) "expected '(fadd"))
                "R7 Finding #1c: AArch64 a_alias movz+sub-r+str-x frame clobber rejected" (cat (vec-ref vaal 1) (vec-ref vaal 2)))
