@@ -59,6 +59,42 @@
     "    if (fn == 7) return (jlong)am_sdk_s_measured_q4(a0, a1, a2, (int64_t)(uint32_t)a3);\n"
     "    return 0;\n}\n\n"))
 
+;; Return part 1b of the generated C11 JNI bridge (bundled-asset and opacity slices of the 36-word node state).
+(def- jni-part-1b () -> str
+  (cat
+    "/* Bundled-asset slice (flags, frame w/h q4, buckets) for am_sdk_s_asset_op: 4 words in, and flags + buckets\n"
+    " * written back only after a non-negative jint result (op 6 is read-only); -1 = bad arguments, no writes. */\n"
+    "static jint asset_slice_op(JNIEnv *env, jlongArray st, jsize n, jlong op, jlong a0, jlong a1, jlong db) {\n"
+    "    if (n != 36) return -1;\n"
+    "    int64_t buf[36] = {0};\n    jlong tmp[2];\n"
+    "    (*env)->GetLongArrayRegion(env, st, 1, 1, tmp);\n    if ((*env)->ExceptionCheck(env)) return -1;\n"
+    "    buf[1] = (int64_t)tmp[0];\n    (*env)->GetLongArrayRegion(env, st, 24, 2, tmp);\n"
+    "    if ((*env)->ExceptionCheck(env)) return -1;\n    buf[24] = (int64_t)tmp[0]; buf[25] = (int64_t)tmp[1];\n"
+    "    (*env)->GetLongArrayRegion(env, st, 35, 1, tmp);\n    if ((*env)->ExceptionCheck(env)) return -1;\n"
+    "    buf[35] = (int64_t)tmp[0];\n"
+    "    int64_t r = am_sdk_s_asset_op(buf, 36, op, a0, a1, (int64_t)(uint32_t)db);\n"
+    "    if (r < 0 || r > INT32_MAX) return -1;\n"
+    "    if (op != 6) {\n"
+    "        tmp[0] = (jlong)buf[1];\n        (*env)->SetLongArrayRegion(env, st, 1, 1, tmp);\n"
+    "        if ((*env)->ExceptionCheck(env)) return -1;\n"
+    "        tmp[0] = (jlong)buf[35];\n        (*env)->SetLongArrayRegion(env, st, 35, 1, tmp);\n"
+    "        if ((*env)->ExceptionCheck(env)) return -1;\n    }\n"
+    "    return (*env)->ExceptionCheck(env) ? -1 : (jint)r;\n}\n\n"
+    "/* Read-only 2-word slice (flags, animation ms) for am_sdk_s_alpha_plan; out[0] = ms only when animating. A bad\n"
+    " * array, short out, or pending exception plans a no-op (dirty flags unchanged, nothing animated). */\n"
+    "static jint alpha_slice_op(JNIEnv *env, jlongArray st, jsize n, jlong tb, jlong cb, jlong flags, jlong dirty,\n"
+    "                           jlongArray out) {\n"
+    "    jint noop = (jint)((dirty & 0x3FFFFFF) << 3);\n"
+    "    if (n != 36 || !check_out(env, out, 1)) return noop;\n"
+    "    int64_t buf[36] = {0};\n    int64_t ob[1] = {0};\n    jlong tmp[1];\n"
+    "    (*env)->GetLongArrayRegion(env, st, 1, 1, tmp);\n    if ((*env)->ExceptionCheck(env)) return noop;\n"
+    "    buf[1] = (int64_t)tmp[0];\n    (*env)->GetLongArrayRegion(env, st, 22, 1, tmp);\n"
+    "    if ((*env)->ExceptionCheck(env)) return noop;\n    buf[22] = (int64_t)tmp[0];\n"
+    "    int64_t r = am_sdk_s_alpha_plan(buf, 36, (int64_t)(uint32_t)tb, (int64_t)(uint32_t)cb, flags, dirty, ob);\n"
+    "    if (r < 0 || r > INT32_MAX) return noop;\n"
+    "    if ((r & 4) != 0) write_out(env, out, ob, 1);\n"
+    "    return (*env)->ExceptionCheck(env) ? noop : (jint)r;\n}\n\n"))
+
 ;; Return part 2 of the generated C11 JNI bridge (O(1) bucket tcache & stack-bounded stateOp).
 (def- jni-part-2 () -> str
   (cat
@@ -161,14 +197,16 @@
     "    JNIEnv *env, jclass cls, jint fn, jlongArray st, jlong a0, jlong a1, jlong a2, jlong a3,\n"
     "    jlong a4, jlong a5, jlongArray out) {\n"
     "    (void)cls;\n"
-    "    if (st == NULL || (*env)->ExceptionCheck(env)) return -1;\n"
+    "    if (st == NULL || (*env)->ExceptionCheck(env)) return (fn == 10) ? (jint)((a3 & 0x3FFFFFF) << 3) : -1;\n"
     "    jsize n = (*env)->GetArrayLength(env, st);\n"
     "    if (fn == 0) return tcache_bucket_op(env, st, n, a0, a1, a2, a3, a4, a5);\n"
     "    if (fn == 4) return prop_int_slice_op(env, st, n, a0, a1, a2, out);\n"
     "    if (fn == 5) return xform_slice_op(env, st, n, a0, a1, a2, a3, a4, a5, out);\n"
     "    if (fn == 8) return clip_slice_op(env, st, n, a0, a1);\n"
+    "    if (fn == 9) return asset_slice_op(env, st, n, a0, a1, a2, a3);\n"
+    "    if (fn == 10) return alpha_slice_op(env, st, n, a0, a1, a2, a3, out);\n"
     "    jsize on = (fn == 2) ? 3 : ((fn == 3) ? 5 : ((fn == 7) ? 1 : 0));\n"
-    "    if (fn < 1 || fn > 7 || n <= 0 || n > 36 || !check_out(env, out, on)) return -1;\n"
+    "    if (fn < 1 || (fn > 7 && fn != 11 && fn != 12) || n <= 0 || n > 36 || !check_out(env, out, on)) return -1;\n"
     "    jlong jbuf[36];\n    int64_t buf[36];\n    int64_t ob[5] = {0, 0, 0, 0, 0};\n"
     "    (*env)->GetLongArrayRegion(env, st, 0, n, jbuf);\n"
     "    if ((*env)->ExceptionCheck(env)) return -1;\n"
@@ -180,11 +218,14 @@
     "    } else if (fn == 3) { r = am_sdk_s_bg_clip_plan(buf, n, a0, a1, ob); ro = 0; }\n"
     "    else if (fn == 6) { r = am_sdk_s_pool_typo_op(buf, n, a0, a1, a2, a3); ro = (a0 == 3); }\n"
     "    else if (fn == 7) { r = am_sdk_s_touch_fsm_op(buf, n, a0, a1, a2, a3, a4, a5, ob); ro = 0; }\n"
+    "    else if (fn == 11 && n == 3) { r = am_sdk_s_text_rev_op(buf, n, a0, a1); ro = (r < 0); }\n"
+    "    else if (fn == 12 && n == 4) { r = am_sdk_s_surface_op(buf, n, a0, a1, a2, a3, a4); ro = (r < 0); }\n"
+    "    if (r < INT32_MIN || r > INT32_MAX) return -1;\n"
     "    if (!ro) {\n"
     "        for (jsize i = 0; i < n; i++) jbuf[i] = (jlong)buf[i];\n"
     "        (*env)->SetLongArrayRegion(env, st, 0, n, jbuf);\n    }\n"
     "    if (on > 0) write_out(env, out, ob, on);\n"
-    "    return (jint)r;\n}\n\n"))
+    "    return (*env)->ExceptionCheck(env) ? -1 : (jint)r;\n}\n\n"))
 
 ;; Return part 3 of the generated C11 JNI bridge (planOp, overflow-safe modalDiff, O(1)-sniff imgAssetOp).
 (def- jni-part-3 () -> str
@@ -380,5 +421,5 @@
       (progn (print-err "usage: gen_sdk_jni.aln <out.c>") 2)
       (let* ((out (car args))
              (_ (sh/mkdir-p (sh/dirname out))))
-        (write-file out (cat (jni-part-1) (jni-part-2) (jni-part-3) (jni-part-4)))
+        (write-file out (cat (jni-part-1) (jni-part-1b) (jni-part-2) (jni-part-3) (jni-part-4)))
         0))))

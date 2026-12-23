@@ -1704,3 +1704,91 @@
           ((= repos 0) -1)
           ((< px 0) 0)
           (t px))))))
+
+;; Bundled-asset image state over NodeRecord st[1] (bit 19 = NF_HAS_BUNDLED_ASSET) and st[35] (low 32 bits = loaded
+;; bucket px, high 32 bits = pending bucket px, each a Java int): op 0=reset (no buckets, not bundled; returns 1 so
+;; the caller forgets the loaded id), op 1=drop pending (a0 != 0 also clears bundled), op 2=loaded(a0 bucket; a1 != 0
+;; marks bundled), op 3=batched begin(a0 != 0: same id as loaded keeps the loaded bucket, else returns 1 with no
+;; buckets), op 4=async begin(a0 != 0: same id) keeps a positive loaded bucket, else returns 1 with no buckets (ops 3
+;; and 4 mark bundled), op 5=pending(a0 bucket), op 6=frame upgrade: 1 when bundled and the density bucket of the
+;; st[24..25] q4 frame (db = density bits) exceeds max(loaded, pending). Returns -1 on bad arguments.
+(def am_sdk_s_asset_op ((st (ptr i64 mut)) (st_len i64) (op i64) (a0 i64) (a1 i64) (db i64)) -> i64
+  (if (or (ptr-null? st) (< st_len 36) (< op 0) (> op 6)) (return -1))
+  (let* ((fl i64 (ptr-load-i64 st 1))
+         (bk i64 (ptr-load-i64 st 35))
+         (loaded i64 (sar (shl bk 32) 32))
+         (lo i64 (bit-and bk 4294967295))
+         (cleared i64 (bit-and fl (bit-not 524288)))
+         (marked i64 (bit-or fl 524288)))
+    (if (= op 0)
+      (progn (ptr-put-i64! st 35 0) (ptr-put-i64! st 1 cleared) (return 1)))
+    (if (= op 1)
+      (progn (ptr-put-i64! st 35 lo) (if (!= a0 0) (ptr-put-i64! st 1 cleared)) (return 0)))
+    (if (= op 2)
+      (progn (ptr-put-i64! st 35 (bit-and a0 4294967295)) (if (!= a1 0) (ptr-put-i64! st 1 marked)) (return 0)))
+    (if (= op 5)
+      (progn (ptr-put-i64! st 35 (bit-or lo (shl (bit-and a0 4294967295) 32))) (return 0)))
+    (if (= op 6)
+      (progn
+        (if (= (bit-and fl 524288) 0) (return 0))
+        (let* ((pending i64 (sar bk 32))
+               (active i64 (if (> loaded pending) loaded pending))
+               (want i64 (call-leaf am_sdk_s_scalar_plan 5 (ptr-load-i64 st 24) (ptr-load-i64 st 25) db)))
+          (return (if (> want active) 1 0)))))
+    (ptr-put-i64! st 1 marked)
+    (if (and (!= a0 0) (or (= op 3) (> loaded 0)))
+      (progn (if (= op 3) (ptr-put-i64! st 35 lo)) (return 0)))
+    (ptr-put-i64! st 35 0)
+    (return 1)))
+
+;; PROP_OPACITY_Q8 planner over raw float32 target/current alpha bits, NodeRecord st[1] (bit 9 = has initial frame)
+;; and st[22] (animation ms as a Java int), flags b0 = alpha animation pending, flags b1 = animators enabled (ms
+;; capped at 150 when 0). Returns b0=cancel pending animation, b1=setAlpha(target) now, b2=animate for out[0] ms,
+;; and bits 3.. = new dirty flags (DIRTY_ALPHA = 1 recomputed as target != 1f, or set while animating); dirty is masked to
+;; 26 bits so the result is always a positive jint. Bad arguments plan a no-op (dirty unchanged).
+(def am_sdk_s_alpha_plan ((st (ptr i64)) (st_len i64) (t_bits i64) (c_bits i64) (flags i64) (dirty i64)
+                          (out (ptr i64 mut))) -> i64
+  (let ((d i64 (bit-and dirty 67108863)))
+    (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return (shl d 3)))
+    (let* ((not_one i64 (bit-xor (call-leaf am_sdk_s_f32_eq t_bits 1065353216) 1))
+           (nd i64 (bit-or (bit-and d (bit-not 1)) not_one))
+           (dur i64 (sar (shl (ptr-load-i64 st 22) 32) 32)))
+      (if (and (= (bit-and flags 1) 0) (= (call-leaf am_sdk_s_f32_eq c_bits t_bits) 1)) (return (shl nd 3)))
+      (if (and (> dur 150) (= (bit-and flags 2) 0)) (set! dur 150))
+      (if (or (= (bit-and (ptr-load-i64 st 1) 512) 0) (<= dur 0))
+        (return (bit-or (if (or (!= not_one 0) (!= (bit-and d 1) 0)) 3 1) (shl nd 3))))
+      (if (or (!= (bit-and flags 1) 0) (!= not_one 0) (!= (bit-and d 1) 0))
+        (progn (ptr-put-i64! out 0 dur) (return (bit-or 4 (shl (bit-or d 1) 3)))))
+      (return (shl d 3)))))
+
+;; TextField programmatic (text, rev) pairing over tr[0..2]: [0]=max seen rev, [1]=pending rev, [2] b0=rev staged,
+;; b1=text staged. op 0=stage rev (low 32 bits of a0, unsigned), op 1=stage text; once both halves are staged they
+;; are cleared and the call returns 2 (newer rev: it becomes the watermark, apply the text) or 1 (stale or echo rev:
+;; drop the text), else 0. op 2=ack(a0 committed rev) raises the watermark. Returns -1 on bad arguments.
+(def am_sdk_s_text_rev_op ((tr (ptr i64 mut)) (tr_len i64) (op i64) (a0 i64)) -> i64
+  (if (or (ptr-null? tr) (< tr_len 3) (< op 0) (> op 2)) (return -1))
+  (if (= op 2)
+    (progn (if (> a0 (ptr-load-i64 tr 0)) (ptr-put-i64! tr 0 a0)) (return 0)))
+  (let ((fl i64 (bit-or (ptr-load-i64 tr 2) (if (= op 0) 1 2))))
+    (if (= op 0) (ptr-put-i64! tr 1 (bit-and a0 4294967295)))
+    (if (!= (bit-and fl 3) 3) (progn (ptr-put-i64! tr 2 fl) (return 0)))
+    (ptr-put-i64! tr 2 (bit-and fl (bit-not 3)))
+    (if (<= (ptr-load-i64 tr 1) (ptr-load-i64 tr 0)) (return 1))
+    (ptr-put-i64! tr 0 (ptr-load-i64 tr 1))
+    (return 2)))
+
+;; AlienLayoutViewGroup surface sf[0..3] = width px, height px (-1 = no override), logical base y q4, window origin
+;; y q4: op 0=set(a0 w, a1 h as Java ints clamped to >= 0, a2 base, a3 origin) returns 1 when the size changed (the
+;; caller requests layout), op 1=reset for pooling; returns -1 on bad arguments.
+(def am_sdk_s_surface_op ((sf (ptr i64 mut)) (sf_len i64) (op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (if (or (ptr-null? sf) (< sf_len 4) (< op 0) (> op 1)) (return -1))
+  (let* ((w0 i64 (sar (shl a0 32) 32))
+         (h0 i64 (sar (shl a1 32) 32))
+         (w i64 (if (= op 1) -1 (if (< w0 0) 0 w0)))
+         (h i64 (if (= op 1) -1 (if (< h0 0) 0 h0)))
+         (changed i64 (if (or (!= (ptr-load-i64 sf 0) w) (!= (ptr-load-i64 sf 1) h)) 1 0)))
+    (ptr-put-i64! sf 0 w)
+    (ptr-put-i64! sf 1 h)
+    (ptr-put-i64! sf 2 (if (= op 1) 0 a2))
+    (ptr-put-i64! sf 3 (if (= op 1) 0 a3))
+    (return (if (= op 1) 0 changed))))

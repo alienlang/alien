@@ -182,7 +182,8 @@ final class AndroidViewModalPresenter {
         boolean animated = (effective != null && effective.isAnimated()
             && ValueAnimator.areAnimatorsEnabled());
         if (animated) {
-            View outgoing = resolveOutgoingTransitionView(effective.outgoingRootId);
+            NodeRecord outRec = (effective.outgoingRootId != 0L) ? host.nodes().get(effective.outgoingRootId) : null;
+            View outgoing = (outRec != null) ? outRec.view : null;
             if (outgoing != null) {
                 int w = outgoing.getWidth();
                 int h = outgoing.getHeight();
@@ -207,12 +208,6 @@ final class AndroidViewModalPresenter {
         } else {
             pendingFocusRootId = host.activeRootId();
         }
-    }
-
-    private View resolveOutgoingTransitionView(long outgoingRootId) {
-        if (outgoingRootId == 0L) return null;
-        NodeRecord rec = host.nodes().get(outgoingRootId);
-        return (rec != null) ? rec.view : null;
     }
 
     private void updateCoveredLayerAccessibility(PresentationEntry[] entries) {
@@ -263,9 +258,7 @@ final class AndroidViewModalPresenter {
                  * wraps sheet root in ScrollView for 100% reachability at medium & large detents
                  * and intercepts Back/scrim without pre-dismissing. */
                 final View screenRoot = screenRec.view;
-                if (screenRoot.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) screenRoot.getParent()).removeView(screenRoot);
-                }
+                AndroidViewTypes.detach(screenRoot);
                 final Dialog dlg = new Dialog(context, android.R.style.Theme_Translucent_NoTitleBar);
                 FrameLayout sheetScrim = new FrameLayout(context);
                 sheetScrim.setBackgroundColor(0x66000000);
@@ -308,9 +301,7 @@ final class AndroidViewModalPresenter {
             }
             if (screenRec != null) {
                 View screenRoot = screenRec.view;
-                if (screenRoot.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) screenRoot.getParent()).removeView(screenRoot);
-                }
+                AndroidViewTypes.detach(screenRoot);
                 scrim.addView(screenRoot);
                 if (!suppressNextTransition && entry.presKind == AmProtocol.PRES_ALERT
                         && i == entries.length - 1 && entries.length > prevDepth
