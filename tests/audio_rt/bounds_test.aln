@@ -5,6 +5,7 @@
 (import result :as res)
 (import audio_rt.ir :as ir)
 (import audio_rt.bounds :as bd)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; An environment with loop counter i (8 trips), loop counter j (3 trips), and data integer p.
 (def- env () -> (list bd/VarInfo)
@@ -197,12 +198,6 @@
          (match (bd/kernel-access-sites k)
            ((res/Ok xs) (fx= (len xs) 4000))
            ((res/Err _) nil)))))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64

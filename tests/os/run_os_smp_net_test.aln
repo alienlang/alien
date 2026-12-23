@@ -23,37 +23,9 @@
 ;;; wrapper bound to it, with tampered-artifact and fake-verifier rejections), stale-output cleanup and C-twin symbol
 ;;; parity.
 
+(import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
-
-;; Prints one check outcome and returns its status symbol (pass or fail).
-(def- report ((ok bool) (name str) (detail str)) -> sym !io
-  (progn
-    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
-    (if ok 'pass 'fail)))
-
-;; Prints a skipped check with its missing prerequisite.
-(def- skip ((name str) (why str)) -> sym !io
-  (progn
-    (print (cat "[SKIP] " name ": " why))
-    'skip))
-
-;; Prints one host-CPU-feature skip that --require-kvm tolerates (a pre-UMIP KVM host).
-(def- skip-host ((name str) (why str)) -> sym !io
-  (progn
-    (print (cat "[SKIP] " name ": " why))
-    'skip-host))
-
-;; True when /dev/kvm exists and opens read-write (the only valid reason to skip the live KVM checks).
-(def- kvm-available-p () -> bool (!fs-ro !exec)
-  (and (sh/exists-p "/dev/kvm")
-       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
-
-;; True when /proc/cpuinfo advertises a host CPU flag (smep, smap, umip).
-(def- host-cpu-flag-p ((flag str)) -> bool !fs-ro
-  (if (not (sh/file-p "/proc/cpuinfo")) nil
-    (let ((ln (line-with (read-file "/proc/cpuinfo") "flags")))
-      (and (fx> (len ln) 0) (not (null (member flag (s/split-ws ln))))))))
 
 ;; Host CPU protections #(smep smap umip) the live guests must report (UMIP may also be KVM-emulated).
 (def- host-prot () -> (vec bool) !fs-ro
@@ -63,34 +35,12 @@
 (def- bit ((b bool)) -> str
   (if b "1" "0"))
 
-;; Number of statuses equal to `want`.
-(def- tally ((st (list sym)) (want sym)) -> i64
-  (cond
-    ((null st) 0)
-    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
-    (t (tally (cdr st) want))))
-
 ;; Lines of `ls` that contain `needle`, in order.
 (def- keep-lines ((ls (list str)) (needle str)) -> (list str)
   (cond
     ((null ls) nil)
     ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
     (t (keep-lines (cdr ls) needle))))
-
-;; Value of `key=` in a whitespace-separated line, or "" when absent.
-(def- field ((line str) (key str)) -> str
-  (let* ((pat (cat " " key "="))
-         (padded (cat " " line))
-         (i (string-find padded pat 0)))
-    (if (fx< i 0) ""
-      (let* ((b (fx+ i (len pat)))
-             (e (string-find padded " " b)))
-        (sub padded b (if (fx< e 0) (len padded) e))))))
-
-;; Integer value of `key=` in `line` (-1 when absent or malformed).
-(def- ifield ((line str) (key str)) -> i64
-  (let ((v (s/parse-uint (field line key))))
-    (if (null v) -1 v)))
 
 ;; First output line containing `needle`, or "".
 (def- line-with ((out str) (needle str)) -> str
@@ -465,13 +415,6 @@
         ((fx= (len pass) 0) "build printed no MIR-GATE PASS line")
         (t why)))))
 
-;; Seeds stale regular files, or confirms the build removed each entry.
-(def- stale-files-p ((dir str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
-  (if (null names) t
-    (let ((p (cat dir "/" (car names))))
-      (and (if seed (progn (write-file p "stale\n") t) (null (sys-lstat p)))
-           (stale-files-p dir (cdr names) seed)))))
-
 ;; build_smp_net.aln must fail closed on directory blockers (mid-list and last output) while still removing every
 ;; stale regular file and a dangling symlink, before compiling anything.
 (def- check-stale-cleanup ((work str)) -> sym (!fs-ro !fs !exec !io)
@@ -519,29 +462,6 @@
     ((null names) nil)
     ((fx>= (string-find syms (cat " T " (car names) "\n") 0) 0) (keep-missing (cdr names) syms))
     (t (cons (car names) (keep-missing (cdr names) syms)))))
-
-;; Read an unsigned 16-bit little-endian integer from buf at off.
-(def- u16-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
-
-;; Read an unsigned 32-bit little-endian integer from buf at off.
-(def- u32-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off)
-       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
-            (fx+ (fxshl (byte buf (fx+ off 2)) 16)
-                 (fxshl (byte buf (fx+ off 3)) 24)))))
-
-;; Splice replacement bytes into buf starting at off without changing length.
-(def- patch-bytes ((buf str) (off i64) (rep str)) -> str
-  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
-
-;; Locates a program header by tag and zero-based occurrence for loader diagnostics.
-(def- find-phdr ((buf str) (phoff i64) (i i64) (n i64) (tag i64) (want i64)) -> i64
-  (if (fx>= i n) -1
-    (let ((off (fx+ phoff (fx* i 56))))
-      (if (fx= (u32-le buf off) tag)
-        (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
-        (find-phdr buf phoff (fx+ i 1) n tag want)))))
 
 ;; Compiles and runs vnet_unit_test.aln against vmm_vnet.h to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
 (def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
@@ -663,10 +583,6 @@
     (write-file path img)
     (reject-kernel-path work path want (cat "case " (str idx)))))
 
-;; Applies a list of (offset . bytes) patches to an image.
-(def- patch-all ((img str) (ps (list pair))) -> str
-  (if (null ps) img (patch-all (patch-bytes img (car (car ps)) (cdr (car ps))) (cdr ps))))
-
 ;; Patches moving PT_LOAD header `ph` to identity address `va` with file offset `off`, no file bytes and `msz` bytes.
 (def- move-seg ((ph i64) (off int) (va int) (msz int)) -> (list pair)
   (list (cons (fx+ ph 8) (bytes-u64 off)) (cons (fx+ ph 16) (bytes-u64 va)) (cons (fx+ ph 24) (bytes-u64 va))
@@ -720,10 +636,6 @@
     (let ((why (reject-bad-elf work idx (car (car cases)) (cdr (car cases)))))
       (if (fx> (len why) 0) why (run-elf-cases work (cdr cases) (fx+ idx 1))))))
 
-;; Turns header-patch cases into image cases.
-(def- apply-cases ((raw str) (cases (list pair))) -> (list pair)
-  (if (null cases) nil (cons (cons (patch-all raw (car (car cases))) (cdr (car cases))) (apply-cases raw (cdr cases)))))
-
 ;; Path-level kernel cases: a FIFO (O_NONBLOCK: no hang), a directory, an empty file and a missing file. Returns
 ;; #(first-failure-or-"" case-count mkfifo-found).
 (def- run-bad-kernel-paths ((work str)) -> (vec any) (!fs-ro !fs !exec)
@@ -745,10 +657,6 @@
   (if (null cases) ""
     (let ((why (reject-kernel-path work (car (car cases)) (cdr (car cases)) (car (car cases)))))
       (if (fx> (len why) 0) why (run-path-loop work (cdr cases))))))
-
-;; Read an unsigned 64-bit little-endian integer (exact) from buf at off.
-(def- u64-le ((buf str) (off i64)) -> int
-  (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
 
 ;; kvm_smp_net's ELF64 loader rejects every malformed image (header, program headers, notes, segment placement,
 ;; alignment, flags, identity, exact same-page 4 KiB W^X, PVH/DMA/domain-pool overlap, PT_TLS, executable stack,
@@ -772,7 +680,7 @@
       ((not same-page)
        (list (report nil name "same-page W^X fixture precondition violated: rx-end+16 crossed a 4 KiB page")))
       (t
-       (let* ((cases (append (apply-cases raw (elf-phdr-cases p0 p1 p2 pn raw wx-va)) (elf-file-cases raw pn p2)))
+       (let* ((cases (append (apply-elf-patches raw (elf-phdr-cases p0 p1 p2 pn raw wx-va)) (elf-file-cases raw pn p2)))
               (why (run-elf-cases work cases 0))
               (paths (if (fx= (len why) 0) (run-bad-kernel-paths work) (vec "" 0 t)))
               (why2 (if (fx> (len why) 0) why (at paths 0)))

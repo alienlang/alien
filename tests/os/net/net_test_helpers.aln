@@ -1,0 +1,27 @@
+;;; Shared named checks and ordered section summaries for AlienNet tests.
+(module net_test_helpers
+  (export ck section sum-at)
+
+  ;; Build a named boolean check record.
+  (def ck ((name str) (okp bool)) -> (pair str bool)
+    (cons name okp))
+
+  ;; Count failures in cs, printing each failing check to stderr.
+  (def- tally ((sect str) (cs-list (list (pair str bool))) (fails i64)) -> i64 !io
+    (cond
+      ((null cs-list) fails)
+      ((cdr (car cs-list)) (tally sect (cdr cs-list) fails))
+      (t (progn
+           (print-err (cat "[FAIL] " sect ": " (car (car cs-list))))
+           (tally sect (cdr cs-list) (fx+ fails 1))))))
+
+  ;; Report one check section and return (vec total-checks failed-checks).
+  (def section ((name str) (cs-list (list (pair str bool)))) -> (vec i64) !io
+    (let ((f (tally name cs-list 0)))
+      (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs-list)) " checks, " (str f) " failed"))
+      (vec (length cs-list) f)))
+
+  ;; Sum element idx across all vectors in rs.
+  (def sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+    (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+)

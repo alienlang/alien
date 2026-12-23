@@ -1,0 +1,15 @@
+;;; Keep the graph lowering dependency out of the leaf test helpers.
+
+(module audio_rt_lower_helpers
+  (export must-lower)
+
+  (import result :as res)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+  (import audio_rt.sched :as sc)
+
+  ;; Unwrap a lowered graph, preserving the lowering diagnostic on failure.
+  (def must-lower ((g gr/Graph)) -> sc/Program
+    (match (lw/lower-graph g)
+      ((res/Ok p) p)
+      ((res/Err m) (error m)))))

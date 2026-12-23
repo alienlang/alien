@@ -41,6 +41,8 @@
 (import audio_rt.nodes_synth_p3 :as ns3)
 (import audio_rt.nodes_fx_p3 :as nf3)
 (import audio_rt.midi_ump :as mu)
+(import audio_rt_test_helpers :only (hex32 hex64))
+(import audio_rt_host_helpers :only (repo-root))
 
 ;; Abort with diagnostic message if `ok` is false.
 (def- need ((ok bool) (msg str)) -> bool
@@ -51,25 +53,6 @@
 
 ;; True when `x` is finite (neither NaN nor +/-Inf).
 (def- fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
-
-;; Resolve repository root.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
-
-;; Format 32-bit unsigned integer as 8-char lowercase hex.
-(def- hex32 ((u i64)) -> str
-  (let* ((hx "0123456789abcdef")
-         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
-    (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
-
-;; Format 64-bit unsigned exact integer as 16-char lowercase hex.
-(def- hex64 ((u int)) -> str
-  (let* ((lo-i (mod u 4294967296))
-         (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296))
-         (lo (if (fixnump lo-i) lo-i 0))
-         (hi (if (fixnump hi-i) hi-i 0)))
-    (cat (hex32 hi) (hex32 lo))))
 
 ;; Exact unsigned 64-bit FNV-1a step folding a 32-bit IEEE f32 bit pattern `u32` into `h`.
 (def- fnv64-u32 ((h int) (u32 i64)) -> int

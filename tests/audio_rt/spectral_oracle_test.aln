@@ -19,12 +19,7 @@
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_elf :as oe)
-
-;; Format 32-bit unsigned integer as 8-char lowercase hex.
-(def- hex32 ((u i64)) -> str
-  (let* ((hx "0123456789abcdef")
-         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
-    (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
+(import audio_rt_test_helpers :only (hex32 take-n))
 
 ;; Deterministic rational signal matching `fill_sig` in generated C/JS drivers (`(2*((5*(i+off)+1)%16)-15) * 0.05f`).
 (def- sig-list ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
@@ -40,10 +35,6 @@
 ;; Build one golden hex line `"TAG h0 h1 ..."`.
 (def- fmt-line ((tag str) (xs (list f64))) -> str
   (s/join-nonempty (cons tag (fmt-hex-loop xs nil)) " "))
-
-;; Take first `n` items of a list.
-(def- take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Run `n-blks` 128-frame stereo calls (`in-p = t`) or 0-in calls (`in-p = nil`) and return last block's `(ch0 . ch1)`.
 (def- run-stereo-blks ((p sc/Program) (st sc/SchedState) (blk i64) (n-blks i64) (in-p bool))

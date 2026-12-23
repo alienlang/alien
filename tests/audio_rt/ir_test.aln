@@ -3,6 +3,7 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; Group 1: value types: lanes, classes, lane types, names, and stored lane sizes.
 (def- t-types () -> bool
@@ -55,12 +56,6 @@
       (equal (ir/region-name (car (ir/kernel-const-regions k))) "w")
       (fx= (ir/kernel-chans-out k) 2)
       (fx= (ir/kernel-group-g k) 4))))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64

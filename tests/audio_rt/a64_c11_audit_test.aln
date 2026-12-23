@@ -14,20 +14,7 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
-
-;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or cwd.
-(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
-  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null env-r)) (not (equal env-r "")))
-      env-r
-      (find-root-up dir))))
-
-;; Walk upward looking for `ext/audio_rt/adsp_abi.h`.
-(def- find-root-up ((dir (? str))) -> str !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "ext/audio_rt/adsp_abi.h")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+(import audio_rt_host_helpers :only (find-root-at))
 
 ;; Probe `clang` binary on PATH.
 (def- find-clang () -> (? str) !exec
@@ -175,7 +162,7 @@
 
 ;; Entry point: test CLI `a64` bundle + 5-triple Clang C11 section 6.5 positive and negative audits.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (find-root (sh/cwd)))
+  (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi.h"))
          (inc-dir (sh/path-join root "ext/audio_rt")))
     (sh/with-temp-dir "adsp-c11-a64-audit"
       (lambda ((tmp str)) -> i64

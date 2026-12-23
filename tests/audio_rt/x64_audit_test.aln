@@ -36,6 +36,10 @@
 (def- find-sym ((syms (list od/DecSym)) (nm str)) -> (? od/DecSym)
   (cond ((null syms) nil) ((equal (od/decsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
 
+;; Decode symbol `s`'s `[st_value, st_value + st_size)` span of `text` in `mode`, or nil when decoding fails.
+(def- sym-insns ((text str) (s od/DecSym) (mode i64)) -> (list dec/DecInsn)
+  (match (dec/decode-span text (od/decsym-val s) (fx+ (od/decsym-val s) (od/decsym-size s)) mode) ((res/Ok xs) xs) (_ nil)))
+
 ;; Find section by exact name in `DecObj`.
 (def- find-sec ((secs (list od/DecSec)) (nm str)) -> (? od/DecSec)
   (cond ((null secs) nil) ((equal (od/decsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
@@ -153,9 +157,7 @@
               (let* ((poff (od/decsym-val s-proc))
                      (ins-p (match (dec/decode-span text poff (fx+ poff (od/decsym-size s-proc)) (dec/MODE-DIRECT))
                               ((res/Ok xs) xs) (_ nil)))
-                     (ins-pos (match (dec/decode-span text (od/decsym-val s-pos)
-                                                      (fx+ (od/decsym-val s-pos) (od/decsym-size s-pos)) (dec/MODE-DIRECT))
-                                ((res/Ok xs) xs) (_ nil)))
+                     (ins-pos (sym-insns text s-pos (dec/MODE-DIRECT)))
                      ;; M1: inject `syscall` (`0F 05`) into `_process`
                      (m1 (patch-text bs obj poff (mk-bs (list 15 5) (strbuf-new 2))))
                      ;; M2: inject `call rel32` (`E8 00 00 00 00`) into `_process`
@@ -627,9 +629,7 @@
                  (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
                  (s-c11i (find-sym (od/decobj-syms obj) (cat pfx "_c11_process_interleaved"))))
             (if (or (null s-prb) (null s-st) (null s-ro) (null s-sym) (null s-rel) (null s-proc) (null s-c11i)) nil
-              (let* ((pins (match (dec/decode-span text (od/decsym-val s-prb)
-                                                   (fx+ (od/decsym-val s-prb) (od/decsym-size s-prb)) (dec/MODE-DISP))
-                             ((res/Ok xs) xs) (_ nil)))
+              (let* ((pins (sym-insns text s-prb (dec/MODE-DISP)))
                      ;; H3a: invert `jb` (`0F 82`) -> `jae` (`0F 83`) after `cmp eax, 7`!
                      (ijb (find-insn pins (lambda ((i dec/DecInsn)) -> bool
                                             (and (fx= (dec/decinsn-op i) (dec/OP-JCC)) (fx= (dec/decinsn-cc i) (enc/CC-B))))))
@@ -682,15 +682,9 @@
                  (s-rel (find-sec (od/decobj-secs obj) ".rela.text"))
                  (text (od/decobj-text obj)))
             (if (or (null s-proc) (null s-int) (null s-rpn) (null s-rel)) nil
-              (let* ((ins-p (match (dec/decode-span text (od/decsym-val s-proc)
-                                                    (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-i (match (dec/decode-span text (od/decsym-val s-int)
-                                                    (fx+ (od/decsym-val s-int) (od/decsym-size s-int)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-r (match (dec/decode-span text (od/decsym-val s-rpn)
-                                                    (fx+ (od/decsym-val s-rpn) (od/decsym-size s-rpn)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT)))
                      (itst (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
                                               (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
                                                    (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-src1 i) 14)))))
@@ -739,9 +733,7 @@
        ((res/Ok dobj)
         (let ((sprb (find-sym (od/decobj-syms dobj) (cat "__" pfx "_x64_probe_isa"))))
           (if (null sprb) nil
-            (let* ((pins (match (dec/decode-span (od/decobj-text dobj) (od/decsym-val sprb)
-                                                 (fx+ (od/decsym-val sprb) (od/decsym-size sprb)) (dec/MODE-DISP))
-                           ((res/Ok xs) xs) (_ nil)))
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
                    (im2 (find-insn pins (lambda ((i dec/DecInsn)) -> bool
                                           (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
                                                (fx= (dec/decinsn-dst i) 0) (fx= (dec/decinsn-imm i) 2)))))
@@ -782,12 +774,8 @@
                  (s-int (find-sym (od/decobj-syms obj) (cat pfx "_process_interleaved")))
                  (text (od/decobj-text obj)))
             (if (or (null s-proc) (null s-int)) nil
-              (let* ((ins-p (match (dec/decode-span text (od/decsym-val s-proc)
-                                                    (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-i (match (dec/decode-span text (od/decsym-val s-int)
-                                                    (fx+ (od/decsym-val s-int) (od/decsym-size s-int)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
                      ;; `_process` idx 18 is `test rbx, rbx` (3B); `_process_interleaved` idx 25 + 26 are 3B + 3B.
                      (k18 (nth 18 ins-p))
                      (k25 (nth 25 ins-i))
@@ -814,9 +802,7 @@
        ((res/Ok dobj)
         (let ((sprb (find-sym (od/decobj-syms dobj) (cat "__" pfx "_x64_probe_isa"))))
           (if (null sprb) nil
-            (let* ((pins (match (dec/decode-span (od/decobj-text dobj) (od/decsym-val sprb)
-                                                 (fx+ (od/decsym-val sprb) (od/decsym-size sprb)) (dec/MODE-DISP))
-                           ((res/Ok xs) xs) (_ nil)))
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
                    (ixg (find-idx-ins pins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-XGETBV)))))
                    (icp (find-idx-ins pins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) (dec/OP-CPUID)))))
                    (pxg (if (fx< ixg 1) nil (nth (fx- ixg 1) pins)))
@@ -1023,9 +1009,7 @@
                (s-sym (find-sec (od/decobj-secs obj) ".symtab"))
                (ds-str (find-sec (od/decobj-secs dobj) ".strtab")))
           (if (or (null sprb) (null s-str) (null s-sym) (null ds-str) (null ds-ro) (null ds-shs)) nil
-            (let* ((pins (match (dec/decode-span (od/decobj-text dobj) (od/decsym-val sprb)
-                                                 (fx+ (od/decsym-val sprb) (od/decsym-size sprb)) (dec/MODE-DISP))
-                           ((res/Ok xs) xs) (_ nil)))
+            (let* ((pins (sym-insns (od/decobj-text dobj) sprb (dec/MODE-DISP)))
                    (i5 (nth 5 pins))
                    (jmp-to (lambda ((tidx i64)) -> str
                              (let ((rel (fx- (dec/decinsn-off (nth tidx pins)) (fx+ (dec/decinsn-off i5) 5))))
@@ -1084,15 +1068,9 @@
                  (s-rpn (find-sym (od/decobj-syms obj) (cat pfx "_ring_push_n")))
                  (text (od/decobj-text obj)))
             (if (or (null s-proc) (null s-int) (null s-rpn)) nil
-              (let* ((ins-p (match (dec/decode-span text (od/decsym-val s-proc)
-                                                    (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-i (match (dec/decode-span text (od/decsym-val s-int)
-                                                    (fx+ (od/decsym-val s-int) (od/decsym-size s-int)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-r (match (dec/decode-span text (od/decsym-val s-rpn)
-                                                    (fx+ (od/decsym-val s-rpn) (od/decsym-size s-rpn)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil))))
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-i (sym-insns text s-int (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT))))
                 (and (t-low2-abi-epilogue p bs obj ins-p ins-r)
                      (t-low2-vex-p2-p3 p bs obj ins-p ins-i)
                      (t-low2-probe-p1 p pfx bs obj)))))))))))
@@ -1111,12 +1089,8 @@
                  (s-rpn (find-sym (od/decobj-syms obj) (cat pfx "_ring_push_n")))
                  (text (od/decobj-text obj)))
             (if (or (null s-proc) (null s-rpn)) nil
-              (let* ((ins-p (match (dec/decode-span text (od/decsym-val s-proc)
-                                                    (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
-                     (ins-r (match (dec/decode-span text (od/decsym-val s-rpn)
-                                                    (fx+ (od/decsym-val s-rpn) (od/decsym-size s-rpn)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                     (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT)))
                      ;; VEX `vmovd esp, xmm0` (4B: C5 F9 7E C4) inside `_process` (must trigger rsp mod rejection)
                      (m-vmovd-esp (patch-span-nop bs obj ins-p 18 19 (list 197 249 126 196)))
                      ;; Mid-body `mov rbx, rax` (3B: 48 89 C3) at idx 19 (must trigger rbx mod rejection)
@@ -1153,9 +1127,7 @@
                  (s-proc (find-sym (od/decobj-syms obj) (cat pfx "_process")))
                  (text (od/decobj-text obj)))
             (if (or (null s-abs) (null s-c1) (null s-abi) (null s-proc)) nil
-              (let* ((ins-p (match (dec/decode-span text (od/decsym-val s-proc)
-                                                    (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc)) (dec/MODE-DIRECT))
-                              ((res/Ok xs) xs) (_ nil)))
+              (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
                      (fbytes (dec/decinsn-imm (nth 2 ins-p)))
                      ;; YMM1: corrupt lane 4 (upper 128-bit half, +16) of `Lx64_abs_f32`!
                      (m-ro-abs (patch-rodata bs obj (fx+ (od/decsym-val s-abs) 16) (mk-bs (list 254 255 255 127) (strbuf-new 4))))
