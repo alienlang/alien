@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/lsp_test.aln -- Pure regression suite for lib/lsp.aln (run with --strict-types --caps none)
+;;; tests/stdlib/text/lsp_test.aln -- Pure regression suite for lib/devtools/lsp.aln (run with --strict-types --caps none)
 ;;;
 ;;; `main` covers the JSON codec, Content-Length framing (split, multi-message, malformed and oversized headers),
 ;;; UTF-8/UTF-16/UTF-32 positions, the file:// URI codec, the reader's agreement with try-parse-lisp (error texts
@@ -6,9 +6,9 @@
 ;;; references, completion, symbols, diagnostics, formatting). `index-mini` and `index-result` index the real
 ;;; bench/mini_alien.aln and lib/result.aln passed with --file-arg.
 
-(import lsp :as lsp)
-(import lsp_sx :as sx)
-(import lsp_util :as lu)
+(import devtools.lsp :as lsp)
+(import devtools.lsp_sx :as sx)
+(import devtools.lsp_util :as lu)
 (import result :as r)
 (import text_test_helpers :as th)
 

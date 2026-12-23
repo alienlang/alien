@@ -23,21 +23,77 @@
   (let ((r (sh/exec-cmd argv "")))
     (if (= (at r 0) 0) (at r 1) (error (cat label ": " (at r 2) " " (at r 1))))))
 
-;; The case program for a library tree: a flat pre-Wave-3K tree (lib/glob.aln, no lib/text/glob.aln) gets the
-;; flat (import glob ...) spelling, so older reference trees still build instead of failing on text.glob.
-(def- cases-for-layout ((lib str) (text str)) -> str !fs-ro
-  (if (and (not (sh/file-p (cat lib "/text/glob.aln"))) (sh/file-p (cat lib "/glob.aln")))
-    (s/replace-all text "(import text.glob " "(import glob ")
-    text))
+;; The modules diff_cases.aln imports that moved into a package: canonical path, flat path (both relative to a
+;; library tree), canonical import prefix and flat import prefix (pre-Wave-3K glob, pre-Wave-3M semver).
+(def- layout-probes () -> (list (list str))
+  (list (list "text/glob.aln" "glob.aln" "(import text.glob " "(import glob ")
+        (list "devtools/semver.aln" "semver.aln" "(import devtools.semver " "(import semver ")))
+
+;; The kind of the directory entry at p without following a final symlink: 'none when absent, 'file for a regular
+;; file, and 'bad for anything else (a symlink, dangling or not, a directory, a FIFO, a socket or a device). Each call
+;; is a constant number of stat/lstat probes on the raw path; a NUL-bearing path is never present.
+(def- entry-kind ((p str)) -> sym !fs-ro
+  (cond
+    ((sh/symlink-p p) 'bad)
+    ((sh/file-p p) 'file)
+    ((sh/exists-p p) 'bad)
+    (t 'none)))
+
+;; #(kind "") for the entry at p, or #('err message) naming p when a probe raises (for example ELOOP or EACCES on a
+;; parent directory), so an unreadable layout fails closed instead of escaping.
+(def- probe-kind ((p str)) -> (vec any) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> sym (entry-kind p)))))
+    (if (eq (at tr 0) 'ok) (vec (at tr 1) "") (vec 'err (cat "cannot probe " p ": " (s/trim (str (at tr 1))))))))
+
+;; The validated layout of library tree lib: #("" selection) where selection holds, per probe in order, t when the
+;; flat entry is the one regular file and nil when the canonical entry is, or #(message nil) for the first probe
+;; with both or neither entry present, a non-regular entry, or a probe error.
+(def- layout-select ((lib str) (probes (list (list str))) (acc (list bool))) -> (vec any) (!fs-ro !try)
+  (if (null probes)
+    (vec "" (reverse acc))
+    (let* ((p (car probes))
+           (canon (cat lib "/" (nth 0 p)))
+           (flat (cat lib "/" (nth 1 p)))
+           (pc (probe-kind canon))
+           (pf (probe-kind flat))
+           (kc (at pc 0))
+           (kf (at pf 0)))
+      (cond
+        ((eq kc 'err) (vec (at pc 1) nil))
+        ((eq kf 'err) (vec (at pf 1) nil))
+        ((and (not (eq kc 'none)) (not (eq kf 'none))) (vec (cat "found both " canon " and " flat) nil))
+        ((and (eq kc 'none) (eq kf 'none)) (vec (cat "found neither " canon " nor " flat) nil))
+        ((eq kc 'bad) (vec (cat "not a regular file: " canon) nil))
+        ((eq kf 'bad) (vec (cat "not a regular file: " flat) nil))
+        (t (layout-select lib (cdr probes) (cons (eq kf 'file) acc)))))))
+
+;; "" when the layouts of ref-lib and new-lib still match the selections validated before any build, else why not.
+(def- layout-drift ((ref-lib str) (ref-sel (list bool)) (new-lib str) (new-sel (list bool))) -> str (!fs-ro !try)
+  (let ((r (layout-select ref-lib (layout-probes) nil))
+        (n (layout-select new-lib (layout-probes) nil)))
+    (cond
+      ((not (equal (at r 0) "")) (at r 0))
+      ((not (equal (at n 0) "")) (at n 0))
+      ((not (equal (at r 1) ref-sel)) (cat "layout of " ref-lib " changed during the run"))
+      ((not (equal (at n 1) new-sel)) (cat "layout of " new-lib " changed during the run"))
+      (t ""))))
+
+;; The case program for a validated selection (layout-select): every probe selected flat gets the flat (import ...)
+;; spelling, so older reference trees still build instead of failing on the package name. Pure: no file system probe.
+(def- cases-for-layout ((text str) (probes (list (list str))) (sel (list bool))) -> str
+  (if (or (null probes) (null sel))
+    text
+    (let ((p (car probes)))
+      (cases-for-layout (if (car sel) (s/replace-all text (nth 2 p) (nth 3 p)) text) (cdr probes) (cdr sel)))))
 
 ;; Copies the case program and the side's adapter into SCRATCH/side and builds it for every target, returning the
 ;; binary paths (-O1, -O2, AArch64 -O2 or "" without qemu).
-(def- build-side ((side str) (lib str) (scratch str) (qemu str)) -> (list str) (!io !fs !exec)
+(def- build-side ((side str) (lib str) (sel (list bool)) (scratch str) (qemu str)) -> (list str) (!io !fs !exec)
   (let* ((dir (cat scratch "/" side))
          (src (cat dir "/diff_cases.aln"))
          (alien (cat (here) "/build/alien")))
     (sh/mkdir-p dir)
-    (write-file src (cases-for-layout lib (read-file "bench/json_web/diff_cases.aln")))
+    (write-file src (cases-for-layout (read-file "bench/json_web/diff_cases.aln") (layout-probes) sel))
     (checked (list "cp" "--" (cat "bench/json_web/diffcompat/" side "/jwdiff_compat.aln") (cat dir "/jwdiff_compat.aln"))
              "copy adapter")
     (build-targets side lib dir src alien qemu
@@ -170,7 +226,7 @@
   (let ((ls (s/split-lines text))) (if (null ls) "" (nth (fx- (length ls) 1) ls))))
 
 ;; Builds both sides, runs every mode and exits non-zero on any difference.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((args (sys-argv)))
     (if (fx< (len args) 3)
       (progn (print "Usage: ./bench/json_web/difftest.aln REF_LIB SCRATCH [CASES_PER_FAMILY]") 2)
@@ -183,12 +239,33 @@
                  2)
           (run-sides ref-lib scratch (str (parse-count count))))))))
 
-;; Builds both sides for a validated count, runs every mode and returns 0 only when every mode matches and every
-;; summary line is valid.
-(def- run-sides ((ref-lib str) (scratch str) (count str)) -> i64 (!io !fs !exec)
+;; Validates both library layouts before any scratch directory or build, then builds both sides for a validated count,
+;; runs every mode and returns 0 only when every mode matches and every summary line is valid (1 on an ambiguous,
+;; missing, non-regular or unreadable layout).
+(def- run-sides ((ref-lib str) (scratch str) (count str)) -> i64 (!io !fs !exec !try)
+  (let* ((new-lib (cat (here) "/lib"))
+         (r (layout-select ref-lib (layout-probes) nil))
+         (n (if (equal (at r 0) "") (layout-select new-lib (layout-probes) nil) (vec "" nil)))
+         (lerr (if (equal (at r 0) "") (at n 0) (at r 0))))
+    (if (equal lerr "")
+      (build-and-compare ref-lib (at r 1) new-lib (at n 1) scratch count)
+      (progn (print (cat "[FAIL] json_web differential: library layout: " lerr)) 1))))
+
+;; Builds the reference side with its validated selection, re-validates both layouts against the selections (a tree
+;; that changed during the run fails with 1 instead of switching imports), builds the candidate side, runs every mode
+;; and returns 0 only when every mode matches and every summary line is valid.
+(def- build-and-compare ((ref-lib str) (ref-sel (list bool)) (new-lib str) (new-sel (list bool)) (scratch str)
+                         (count str)) -> i64 (!io !fs !exec !try)
   (let* ((qemu (let ((q (sh/find-qemu-aarch64))) (if (null q) "" q)))
-         (ref-bins (build-side "ref" ref-lib scratch qemu))
-         (new-bins (build-side "new" (cat (here) "/lib") scratch qemu)))
+         (ref-bins (build-side "ref" ref-lib ref-sel scratch qemu))
+         (drift (layout-drift ref-lib ref-sel new-lib new-sel)))
+    (if (equal drift "")
+      (compare-sides ref-bins (build-side "new" new-lib new-sel scratch qemu) qemu count)
+      (progn (print (cat "[FAIL] json_web differential: library layout: " drift)) 1))))
+
+;; Runs every mode of both built sides and returns 0 only when every mode matches and every summary line is valid.
+(def- compare-sides ((ref-bins (list str)) (new-bins (list str)) (qemu str) (count str)) -> i64 (!io !exec)
+  (progn
     (if (equal qemu "") (print "[SKIP] json_web differential AArch64: qemu-aarch64 not found") nil)
     (let ((diffs (compare-modes (side-modes ref-bins qemu) (side-modes new-bins qemu) count "" 0)))
       (print (cat "=== json_web differential: " (str diffs) " differing lines or invalid outputs ==="))

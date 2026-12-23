@@ -1,10 +1,10 @@
-;;; lib/prof_elf.aln -- Internal static Alien ELF64 symbolizer (BTBL backtrace table) of prof
+;;; lib/devtools/prof_elf.aln -- Internal static Alien ELF64 symbolizer (BTBL backtrace table) of prof
 ;;;
-;;; Macro-free, 100% pure helper module imported only by lib/prof.aln, which keeps the public elf-symtab entry.
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/prof.aln, which keeps the public elf-symtab entry.
 
-(module prof_elf
+(module devtools.prof_elf
   (import result :as r)
-  (import prof_text)
+  (import devtools.prof_text)
   (export u64-at u16-at elf-segs btbl-loop btbl2-end btbl2-loop exports-loop find-term seg-ends sym-vec
           parse-symtab parse-symtab-strict)
 

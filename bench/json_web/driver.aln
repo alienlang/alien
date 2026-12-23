@@ -8,7 +8,7 @@
 (import sse :as sse)
 (import webauth :as wa)
 (import crypto :as crypto)
-(import semver :as sv)
+(import devtools.semver :as sv)
 (import text.glob :as g)
 (import result :as r)
 
