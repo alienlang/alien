@@ -9,6 +9,7 @@
   (import touch.codec :as cod)
   (import touch.app :as app)
   (import result :as res)
+  (import macros :only (let-result))
   (export AM-DESKTOP-OK AM-DESKTOP-FAULTED
           AM-DESKTOP-INJECT-NONE AM-DESKTOP-INJECT-COMMIT-UNCOMMITTED
           AM-DESKTOP-INJECT-COMMIT-UNCERTAIN AM-DESKTOP-INJECT-PRESENT-FAIL-ONCE
@@ -199,10 +200,8 @@
     (let* ((eff-mask (fxand host-policy-mask (p/am-profile-cap-mask prof)))
            (orig-upd (app/appspec-update-fn spec))
            (upd-fn (lambda ((st s) (ev cod/AmevRecord)) -> (res/Result (pair s (list ui/Effect)) i64)
-                     (match (orig-upd st ev)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok pr)
-                        (if (effs-caps-allowed? (cdr pr) eff-mask) (res/Ok pr) (res/Err (p/AM-ERR-CAP-DENIED)))))))
+                     (let-result ((pr (orig-upd st ev)))
+                       (if (effs-caps-allowed? (cdr pr) eff-mask) (res/Ok pr) (res/Err (p/AM-ERR-CAP-DENIED))))))
            (meas-fn (match (desktopcallbacks-measure-text cb)
                       ((res/None) (app/appspec-measure-fn spec))
                       ((res/Some mf) (make-meas-fn mf cb-ctx -2147483648 -2147483648)))))
@@ -213,12 +212,10 @@
   (def (desktop-host-init s c) ((host-policy-mask i64) (spec (app/AppSpec s))
                                 (cb (DesktopCallbacks s c)) (cb-ctx c)) -> (res/Result (DesktopHost s c) i64)
     (let ((wrapped (adapt-spec spec (p/AM-PROFILE-UI-V1) host-policy-mask cb cb-ctx)))
-      (match (app/app-init-profile (p/AM-PROFILE-UI-V1) wrapped)
-        ((res/Err e) (res/Err e))
-        ((res/Ok rt)
-         (res/Ok (make-desktophost rt (p/AM-PROFILE-UI-V1) host-policy-mask 1 nil (AM-DESKTOP-OK)
-                                   nil nil nil (empty-desktop-tree) (empty-desktop-tree)
-                                   "" nil cb cb-ctx (AM-DESKTOP-INJECT-NONE) 0 0 0))))))
+      (let-result ((rt (app/app-init-profile (p/AM-PROFILE-UI-V1) wrapped)))
+        (res/Ok (make-desktophost rt (p/AM-PROFILE-UI-V1) host-policy-mask 1 nil (AM-DESKTOP-OK)
+                                  nil nil nil (empty-desktop-tree) (empty-desktop-tree)
+                                  "" nil cb cb-ctx (AM-DESKTOP-INJECT-NONE) 0 0 0)))))
 
   ;; Destroy host, clearing has-committed-frame and entering terminal FAULTED state.
   (def (desktop-host-destroy s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
@@ -233,9 +230,8 @@
       (t
        (let ((wrapped (adapt-spec spec (desktophost-profile h) (desktophost-host-policy-mask h)
                                   (desktophost-cb h) (desktophost-cb-ctx h))))
-         (match (app/app-init-profile (desktophost-profile h) wrapped)
-           ((res/Err e) (res/Err e))
-           ((res/Ok rt) (res/Ok (upd host h app rt spec-loaded t))))))))
+         (let-result ((rt (app/app-init-profile (desktophost-profile h) wrapped)))
+           (res/Ok (upd host h app rt spec-loaded t)))))))
 
   ;; Insert element v at 0-based index idx in bounded child list xs.
   (def- list-insert-at ((xs (list i64)) (idx i64) (v i64)) -> (list i64)
@@ -373,9 +369,8 @@
                       (dirty bool)) -> (res/Result (pair DesktopTree bool) i64)
     (if (null ops) (res/Ok (cons t0 dirty))
       (let ((op (car ops)))
-        (match (apply-bp-op prof vep t0 op)
-          ((res/Err e) (res/Err e))
-          ((res/Ok t1) (apply-bp-ops prof vep t1 (cdr ops) (or dirty (op-struct-dirty? op))))))))
+        (let-result ((t1 (apply-bp-op prof vep t0 op)))
+          (apply-bp-ops prof vep t1 (cdr ops) (or dirty (op-struct-dirty? op)))))))
 
   ;; DFS check verifying strict tree acyclicity, max depth, and AM_VIEW_NATIVE leaf invariants.
   (def- check-acyclic-children ((ns (map i64 DesktopNode)) (chs (list i64)) (depth i64)
@@ -400,22 +395,18 @@
   ;; Phase-1 shadow decode & validate an AMBP v1 wire patch BEFORE app-commit (skips O(V) DFS when non-structural).
   (def (desktop-validate-patch s c) ((h (DesktopHost s c)) (patch-bytes str))
        -> (res/Result (pair (DesktopHost s c) i64) i64)
-    (match (cod/decode-ambp-profile (desktophost-profile h) patch-bytes)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pkt)
-       (let* ((flags (cod/ambppacket-flags pkt)) (vep (cod/ambppacket-view-epoch pkt))
-              (fseq (cod/ambppacket-frame-seq pkt))
-              (full-rst (not (= (fxand flags (p/AMBP-FLAG-FULL-RESET)) 0)))
-              (base (if full-rst (empty-desktop-tree) (desktophost-committed h))))
-         (match (apply-bp-ops (desktophost-profile h) vep base (cod/ambppacket-ops pkt) full-rst)
-           ((res/Err e) (res/Err e))
-           ((res/Ok opr)
-            (let* ((sh0 (car opr)) (dirty (cdr opr)) (rid (desktoptree-root-id sh0)))
-              (if (and dirty (not (= rid 0))
-                       (match (check-acyclic-dfs (desktoptree-nodes sh0) rid 0 (map)) ((res/None) t) ((res/Some _) nil)))
-                (res/Err (p/AM-ERR-INVALID))
-                (res/Ok (cons (upd host h shadow (make-desktoptree (desktoptree-nodes sh0) rid (not (= rid 0)) vep fseq))
-                              flags))))))))))
+    (let-result ((pkt (cod/decode-ambp-profile (desktophost-profile h) patch-bytes)))
+      (let* ((flags (cod/ambppacket-flags pkt)) (vep (cod/ambppacket-view-epoch pkt))
+             (fseq (cod/ambppacket-frame-seq pkt))
+             (full-rst (not (= (fxand flags (p/AMBP-FLAG-FULL-RESET)) 0)))
+             (base (if full-rst (empty-desktop-tree) (desktophost-committed h))))
+        (let-result ((opr (apply-bp-ops (desktophost-profile h) vep base (cod/ambppacket-ops pkt) full-rst)))
+          (let* ((sh0 (car opr)) (dirty (cdr opr)) (rid (desktoptree-root-id sh0)))
+            (if (and dirty (not (= rid 0))
+                     (match (check-acyclic-dfs (desktoptree-nodes sh0) rid 0 (map)) ((res/None) t) ((res/Some _) nil)))
+              (res/Err (p/AM-ERR-INVALID))
+              (res/Ok (cons (upd host h shadow (make-desktoptree (desktoptree-nodes sh0) rid (not (= rid 0)) vep fseq))
+                            flags))))))))
 
   ;; Clamp measured width/height to [0, min(max-w, AM-Q4-COORD-MAX)] x [0, AM-Q4-COORD-MAX].
   (def- clamp-measure ((w i64) (h i64) (max-w i64)) -> (pair i64 i64)
@@ -437,12 +428,10 @@
                          ((res/None) (res/Ok (vec ctx dw dh)))
                          ((res/Some f) (f ctx fs (cod/ammqreq-font-weight rq) mw
                                           (cod/ammqreq-max-lines rq) (cod/ammqreq-font-id rq) txt)))))
-            (match mres
-              ((res/Err e) (res/Err e))
-              ((res/Ok t3)
-               (let ((cl (clamp-measure (at t3 1) (at t3 2) mw)))
-                 (answer-ammq-reqs cb (at t3 0) (cdr reqs)
-                                   (cons (cod/make-ammrres (cod/ammqreq-req-id rq) (car cl) (cdr cl)) acc))))))))))
+            (let-result ((t3 mres))
+              (let ((cl (clamp-measure (at t3 1) (at t3 2) mw)))
+                (answer-ammq-reqs cb (at t3 0) (cdr reqs)
+                                  (cons (cod/make-ammrres (cod/ammqreq-req-id rq) (car cl) (cdr cl)) acc)))))))))
 
   ;; Validate AMMQ wire bytes strictly and produce the canonical AMMR v1 response packet.
   (def (desktop-answer-ammq s c) ((h (DesktopHost s c)) (pending-token cod/U64) (ammq-bytes str))
@@ -453,13 +442,11 @@
        (if (or (not (cod/u64-eq? (cod/ammqpacket-pending-token pkt) pending-token))
                (not (= (cod/ammqpacket-measure-env-gen pkt) (desktophost-measure-env-gen h))))
          (res/Err (p/AM-ERR-INVALID))
-         (match (answer-ammq-reqs (desktophost-cb h) (desktophost-cb-ctx h) (cod/ammqpacket-reqs pkt) nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (match (cod/encode-ammr (cod/make-ammrpacket (cod/ammqpacket-round pkt) pending-token
-                                                         (desktophost-measure-env-gen h) (cdr pr)))
-              ((res/Err e) (res/Err e))
-              ((res/Ok rbytes) (res/Ok (cons (upd host h cb-ctx (car pr)) rbytes))))))))))
+         (let-result ((pr (answer-ammq-reqs (desktophost-cb h) (desktophost-cb-ctx h) (cod/ammqpacket-reqs pkt) nil)))
+           (match (cod/encode-ammr (cod/make-ammrpacket (cod/ammqpacket-round pkt) pending-token
+                                                        (desktophost-measure-env-gen h) (cdr pr)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok rbytes) (res/Ok (cons (upd host h cb-ctx (car pr)) rbytes)))))))))
 
   ;; Stage committed AMEF effects into the pre-reserved FIFO, checking cap-mask before ACK.
   (def- (phase2-intake-effects s c) ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
@@ -469,14 +456,12 @@
         ((= (len ef) 0) (res/Ok h))
         ((> (len ef) 65536) (res/Err (p/AM-ERR-OOM)))
         (t
-         (match (cod/decode-amef-profile (desktophost-profile h) ef)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pkt)
-            (let ((eff-mask (fxand (desktophost-host-policy-mask h) (p/am-profile-cap-mask (desktophost-profile h)))))
-              (if (not (amef-caps-allowed? (cod/amefpacket-effects pkt) eff-mask))
-                (res/Err (p/AM-ERR-CAP-DENIED))
-                (res/Ok (upd host h app (app/app-ack-effects (desktophost-app h))
-                             effect-fifo ef effect-fifo-staged t))))))))))
+         (let-result ((pkt (cod/decode-amef-profile (desktophost-profile h) ef)))
+           (let ((eff-mask (fxand (desktophost-host-policy-mask h) (p/am-profile-cap-mask (desktophost-profile h)))))
+             (if (not (amef-caps-allowed? (cod/amefpacket-effects pkt) eff-mask))
+               (res/Err (p/AM-ERR-CAP-DENIED))
+               (res/Ok (upd host h app (app/app-ack-effects (desktophost-app h))
+                            effect-fifo ef effect-fifo-staged t)))))))))
 
   ;; Walk a VNode list probing live cb.measure-text to recover the exact error code after a layout overflow abort.
   (def- (probe-vnodes-measure-err c) ((ns (list ui/VNode)) (avail-w i64) (ctx c)
@@ -585,9 +570,8 @@
                                    (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
                                    (mode i64) (depth i64)) -> (res/Result c i64)
     (if (null chs) (res/Ok ctx)
-      (match (live-measure-node tr (car chs) ctx mf mode depth)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ctx1) (live-measure-children tr (cdr chs) ctx1 mf mode depth)))))
+      (let-result ((ctx1 (live-measure-node tr (car chs) ctx mf mode depth)))
+        (live-measure-children tr (cdr chs) ctx1 mf mode depth))))
 
   ;; Invoke caller measure-text callback on text/button/text-field nodes (mode 0 = live frame width + max-lines;
   ;; mode 1 = recovery frame width + ml=0; mode 2 = recovery unconstrained AM-Q4-COORD-MAX + ml=0).
@@ -606,9 +590,8 @@
                             (if (= mode 0) (node-prop-or n (p/AM-PROP-MAX-LINES) 0) 0)
                             0 (desktopnode-text n))
                         (res/Ok (vec ctx 0 0)))))
-           (match mres
-             ((res/Err e) (res/Err e))
-             ((res/Ok t3) (live-measure-children tr (desktopnode-children n) (at t3 0) mf mode (fx+ depth 1)))))))))
+           (let-result ((t3 mres))
+             (live-measure-children tr (desktopnode-children n) (at t3 0) mf mode (fx+ depth 1))))))))
 
   ;; Execute live cb.measure-text pass over validated shadow tree before Phase-2 commit.
   (def- (live-measure-shadow s c) ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
@@ -618,9 +601,8 @@
         ((res/Some mf)
          (let* ((sh (desktophost-shadow h)) (rid (desktoptree-root-id sh)))
            (if (= rid 0) (res/Ok h)
-             (match (live-measure-node sh rid (desktophost-cb-ctx h) mf 0 0)
-               ((res/Err e) (res/Err e))
-               ((res/Ok ctx1) (res/Ok (upd host h cb-ctx ctx1))))))))))
+             (let-result ((ctx1 (live-measure-node sh rid (desktophost-cb-ctx h) mf 0 0)))
+               (res/Ok (upd host h cb-ctx ctx1)))))))))
 
   ;; Dispatch decoded AMEF records one by one via handle-effect while host stays healthy.
   (def- (dispatch-effect-recs s c) ((h (DesktopHost s c)) (recs (list cod/AmefRecord))) -> (DesktopHost s c)

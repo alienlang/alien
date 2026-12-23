@@ -324,6 +324,19 @@
           (raw-indices-byte-ok? raw (fx+ i 1) n pn trans)
           nil))))
 
+  ;; True when palette index trans occurs in raw[i..n): 64-byte strides OR four inline 16-lane compare masks and
+  ;; branch once, then 16-byte strides and a scalar tail (never reads raw[n..]; no u8-vec-find mask table).
+  (def- raw-has-index? ((raw &u8-vec) (i i64) (n i64) (trans i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 64) n)
+       (let ((m0 (u8-vec-eq16-mask raw i trans)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) trans))
+             (m2 (u8-vec-eq16-mask raw (fx+ i 32) trans)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) trans)))
+         (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (raw-has-index? raw (fx+ i 64) n trans) t)))
+      ((fx<= (fx+ i 16) n) (if (fx= (u8-vec-eq16-mask raw i trans) 0) (raw-has-index? raw (fx+ i 16) n trans) t))
+      ((fx>= i n) nil)
+      ((fx= (u8-vec-ref raw i) trans) t)
+      (t (raw-has-index? raw (fx+ i 1) n trans))))
+
   ;; Pre-validates decoded LZW palette indices before allocating or cloning the full canvas buffer.
   (def- raw-indices-ok? ((raw &u8-vec) (n i64) (pn i64) (trans i64)) -> bool
     (cond
@@ -373,8 +386,7 @@
              (accept-frame h q rem-budget ctl count loop-count before after tile keep acc fold)))
           ((res/None)
            (let* ((trans (if (and (fx>= trans0 0) has-ptab)
-                           (let ((ft (u8-vec-find raw trans0 0)))
-                             (if (or (fx< ft 0) (fx>= ft n)) -1 trans0))
+                           (if (raw-has-index? raw 0 n trans0) trans0 -1)
                            trans0))
                   (full-opaque (and (fx< trans 0) full-tile)))
              (match base
