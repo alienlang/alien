@@ -85,7 +85,8 @@
 
 ;; Pure color & sizing arithmetic: op 0=rgbaToArgb, 1=argbIsDark (bit-exact across all 2^24 RGB
 ;; triples vs Java double BT.601 < 0.28), 2=assetCacheBytes, 3=assetBucketPx, 4=clampQ4Long,
-;; 5=clampQ4Coord, 6=scaleQ4Clamp, 7=fontWeightStyle, 8=maxLines, 9=textAlignGravity.
+;; 5=clampQ4Coord, 6=scaleQ4Clamp, 7=fontWeightStyle, 8=maxLines, 9=textAlignGravity,
+;; 10=unsetPropClass (1=styled scalar BG/RADIUS/BORDER/Z/NAV_TRANSITION, 2=string prop, 0=other).
 (def am_sdk_s_color_math_op ((op i64) (a0 i64) (a1 i64)) -> i64
   (if (= op 0)
     (let ((argb i64 (bit-or (shl (bit-and a0 255) 24) (bit-and (shr (bit-and a0 4294967295) 8) 16777215))))
@@ -133,6 +134,11 @@
   (if (= op 9)
     (let ((h i64 (if (= a0 1) 17 (if (= a0 2) 8388613 8388611))))
       (return (bit-or h 16))))
+  (if (= op 10)
+    (progn
+      (if (or (= a0 1) (= a0 5) (= a0 6) (= a0 7) (= a0 9) (= a0 21)) (return 1))
+      (if (or (and (>= a0 100) (<= a0 104)) (= a0 106) (= a0 107)) (return 2))
+      (return 0)))
   (return 0))
 
 ;; Check exact suffix bytes at utf8[7..7+m) against packed little-endian 8-byte word `lo` and `hi`.
@@ -1206,3 +1212,256 @@
         (progn (ptr-put-i64! ts 4 (bit-or bits 2)) (return 1)))
       (return 0)))
   (return 0))
+
+;; Exact Java `Math.round(float)` over raw float32 bits: round half up, NaN -> 0, saturating to int32.
+(def am_sdk_s_f32_round ((bits i64)) -> i64
+  (let* ((b i64 (bit-and bits 4294967295))
+         (e i64 (bit-and (shr b 23) 255))
+         (sh i64 (- 149 e))
+         (neg_p i64 (if (>= b 2147483648) 1 0))
+         (mag i64 (bit-or (bit-and b 8388607) 8388608)))
+    (if (and (>= sh 0) (< sh 32))
+      (let ((r i64 (if (!= neg_p 0) (neg mag) mag)))
+        (return (sar (+ (sar r sh) 1) 1))))
+    (if (> sh 31) (return 0))
+    (if (and (= e 255) (!= (bit-and b 8388607) 0)) (return 0))
+    (if (>= e 158) (return (if (!= neg_p 0) -2147483648 2147483647)))
+    (let ((m i64 (shl mag (- e 150))))
+      (return (if (!= neg_p 0) (neg m) m)))))
+
+;; Exact Java `Math.round(double)` over raw float64 bits: round half up, NaN -> 0, saturating to int64.
+(def am_sdk_s_f64_round ((bits i64)) -> i64
+  (let* ((e i64 (bit-and (shr bits 52) 2047))
+         (sh i64 (- 1074 e))
+         (neg_p i64 (if (< bits 0) 1 0))
+         (mag i64 (bit-or (bit-and bits 4503599627370495) 4503599627370496)))
+    (if (and (>= sh 0) (< sh 64))
+      (let ((r i64 (if (!= neg_p 0) (neg mag) mag)))
+        (return (sar (+ (sar r sh) 1) 1))))
+    (if (> sh 63) (return 0))
+    (if (and (= e 2047) (!= (bit-and bits 4503599627370495) 0)) (return 0))
+    (if (>= e 1086) (return (if (!= neg_p 0) (- -9223372036854775807 1) 9223372036854775807)))
+    (let ((m i64 (shl mag (- e 1075))))
+      (return (if (!= neg_p 0) (neg m) m)))))
+
+;; Density-aware unit & scalar planner with float32 math matching Java bit-for-bit (a0/a1 carry Java int32
+;; values: int32->f64 is exact, so i64->f32 via f64 rounds once like Java int->float, zero double rounding;
+;; x/16f is computed as x*0.0625f, bit-identical since a power-of-two reciprocal is exact):
+;; op 0=q4ToPx(a0) `round((q4 / 16f) * d)`, 1=pxToQ4(a0) `round((px / d) * 16f)`, 2=scaleQ4 clamp(round(d * 16f)),
+;; 3=chromeBorderPx(a0 quarter-dp) `max(1, (int) round(q * (double) d))`, 4=chromeRadiusBits(a0 dp) `bits(a0 * d)`,
+;; 5=assetBucketPx(a0=wQ4, a1=hQ4), 6=scrollVelQ4(a0=dyPx, a1=dtNs), 7=refreshDensityBits(a0=densityDpi,
+;; a1=dmDensityBits, d=current).
+(def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
+  (if (= op 0)
+    (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
+      (return (call-leaf am_sdk_s_f32_round (f32->bits v)))))
+  (if (= op 1)
+    (let ((v f32 (f32* (f32/ (i64->f32 a0) (bits->f32 db)) 16.0)))
+      (return (call-leaf am_sdk_s_f32_round (f32->bits v)))))
+  (if (= op 2)
+    (let ((s i64 (call-leaf am_sdk_s_f32_round (f32->bits (f32* (bits->f32 db) 16.0)))))
+      (return (call-leaf am_sdk_s_color_math_op 6 s 0))))
+  (if (= op 3)
+    (let* ((x f64 (f64* (f64/ (i64->f64 a0) 4.0) (f32->f64 (bits->f32 db))))
+           (r i64 (call-leaf am_sdk_s_f64_round (f64->bits x)))
+           (i i64 (sar (shl r 32) 32)))
+      (return (if (< i 1) 1 i))))
+  (if (= op 4)
+    (return (bit-and (f32->bits (f32* (i64->f32 a0) (bits->f32 db))) 4294967295)))
+  (if (= op 5)
+    (let* ((wf f32 (f32* (f32* (i64->f32 (sar (shl a0 32) 32)) 0.0625) (bits->f32 db)))
+           (hf f32 (f32* (f32* (i64->f32 (sar (shl a1 32) 32)) 0.0625) (bits->f32 db)))
+           (w i64 (call-leaf am_sdk_s_f32_round (f32->bits wf)))
+           (h i64 (call-leaf am_sdk_s_f32_round (f32->bits hf))))
+      (return (call-leaf am_sdk_s_color_math_op 3 (if (> w h) w h) 0))))
+  (if (= op 6)
+    (progn
+      (if (<= a1 0) (return 0))
+      (let ((ms i64 (sdiv a1 1000000)))
+        (return (call-leaf am_sdk_s_scroll_vel_q4 a0 (if (< ms 1) 1 ms))))))
+  (if (= op 7)
+    (progn
+      (if (> a0 0) (return (bit-and (f32->bits (f32/ (i64->f32 a0) 160.0)) 4294967295)))
+      (let ((u i64 (bit-and a1 4294967295)))
+        (if (and (> u 0) (<= u 2139095040)) (return u)))
+      (return (bit-and db 4294967295))))
+  (return 0))
+
+;; Density-driven Material 3 chrome apply: derives 8dp/16dp radius bits and 1dp/0.75dp (>= 1 px) border widths
+;; exactly as Java float/double math, then delegates to am_sdk_s_chrome_apply (same out/return contract).
+(def am_sdk_s_chrome_apply_d ((st (ptr i64 mut)) (st_len i64) (role_id i64) (is_dark i64) (db i64)
+                              (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return 0))
+  (let ((r8 i64 (call-leaf am_sdk_s_scalar_plan 4 8 0 db))
+        (r16 i64 (call-leaf am_sdk_s_scalar_plan 4 16 0 db))
+        (bw1 i64 (call-leaf am_sdk_s_scalar_plan 3 4 0 db))
+        (bw075 i64 (call-leaf am_sdk_s_scalar_plan 3 3 0 db)))
+    (return (call-leaf am_sdk_s_chrome_apply st st_len role_id is_dark r8 r16 bw1 bw075 out))))
+
+;; Java float `a == b` over raw float32 bits (NaN never equal, +0f == -0f).
+(def am_sdk_s_f32_eq ((a i64) (b i64)) -> i64
+  (let ((ua i64 (bit-and a 4294967295)) (ub i64 (bit-and b 4294967295)))
+    (if (or (> (bit-and ua 2147483647) 2139095040) (> (bit-and ub 2147483647) 2139095040)) (return 0))
+    (if (= ua ub) (return 1))
+    (return (if (= (bit-and (bit-or ua ub) 2147483647) 0) 1 0))))
+
+;; applyTransformValues planner over raw float32 bits (target t*, current c*):
+;; returns b0=setTx, b1=setTy, b2=setRot, b3=setScale, and bits 4.. = updated dirty flags
+;; (DIRTY_TRANSLATE_X=4, DIRTY_TRANSLATE_Y=8, DIRTY_ROTATION=16, DIRTY_SCALE=32 recomputed from targets).
+;; All DIRTY_* bits are <= bit 17 (well within 28 bits), so `m | (dirty << 4)` always fits a positive jint.
+(def am_sdk_s_xform_apply ((tx i64) (ty i64) (rot i64) (sc i64) (cx i64) (cy i64) (crot i64) (csx i64)
+                           (csy i64) (dirty i64)) -> i64
+  (let* ((nz_tx i64 (bit-xor (call-leaf am_sdk_s_f32_eq tx 0) 1))
+         (nz_ty i64 (bit-xor (call-leaf am_sdk_s_f32_eq ty 0) 1))
+         (nz_rot i64 (bit-xor (call-leaf am_sdk_s_f32_eq rot 0) 1))
+         (ne_sc i64 (bit-xor (call-leaf am_sdk_s_f32_eq sc 1065353216) 1))
+         (m i64 0))
+    (if (and (or (!= nz_tx 0) (!= (bit-and dirty 4) 0)) (= (call-leaf am_sdk_s_f32_eq cx tx) 0))
+      (set! m (bit-or m 1)))
+    (if (and (or (!= nz_ty 0) (!= (bit-and dirty 8) 0)) (= (call-leaf am_sdk_s_f32_eq cy ty) 0))
+      (set! m (bit-or m 2)))
+    (if (and (or (!= nz_rot 0) (!= (bit-and dirty 16) 0)) (= (call-leaf am_sdk_s_f32_eq crot rot) 0))
+      (set! m (bit-or m 4)))
+    (if (and (or (!= ne_sc 0) (!= (bit-and dirty 32) 0))
+             (or (= (call-leaf am_sdk_s_f32_eq csx sc) 0) (= (call-leaf am_sdk_s_f32_eq csy sc) 0)))
+      (set! m (bit-or m 8)))
+    (let ((nd i64 (bit-and dirty (bit-not 60))))
+      (if (!= nz_tx 0) (set! nd (bit-or nd 4)))
+      (if (!= nz_ty 0) (set! nd (bit-or nd 8)))
+      (if (!= nz_rot 0) (set! nd (bit-or nd 16)))
+      (if (!= ne_sc 0) (set! nd (bit-or nd 32)))
+      (return (bit-or m (shl nd 4))))))
+
+;; applyCompositorTransform planner: float32 targets tx=(txQ4/16f)*d, ty=(tyQ4/16f)*d, rot=rotQ4/16f,
+;; scale=scaleQ8/256f (slots hold Java int32 values, so i64->f32 via f64 has zero double rounding) vs the
+;; current View bits, then am_sdk_s_xform_op op 0 (in_flags b0=hasAnim, b1=animOn, bits 4..=dirtyFlags).
+;; Writes out[0..3]=target bits and, only when the lazy pivot (op 0 b0) fires, out[4..5]=pivot w/h px.
+;; Returns op 0 bits 0..3; on b2 (applyImmediate) bits 4..7=setter mask, bits 8..=dirtyFlags (one crossing):
+;; exactly am_sdk_s_xform_apply (DIRTY_PIVOT folded in) specialized to the known current-value match mask.
+(def am_sdk_s_compositor_plan ((st (ptr i64 mut)) (st_len i64) (db i64) (cx i64) (cy i64) (crot i64)
+                               (csx i64) (csy i64) (in_flags i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return 0))
+  (let ((d f32 (bits->f32 db)))
+    (ptr-put-i64! out 0 (bit-and (f32->bits (f32* (f32* (i64->f32 (ptr-load-i64 st 19)) 0.0625) d)) 4294967295))
+    (ptr-put-i64! out 1 (bit-and (f32->bits (f32* (f32* (i64->f32 (ptr-load-i64 st 20)) 0.0625) d)) 4294967295))
+    (ptr-put-i64! out 2 (bit-and (f32->bits (f32* (i64->f32 (ptr-load-i64 st 21)) 0.0625)) 4294967295))
+    (ptr-put-i64! out 3 (bit-and (f32->bits (f32* (i64->f32 (ptr-load-i64 st 18)) 0.00390625)) 4294967295)))
+  ;; Same predicate as xform_op op 0 b0 (hasInit, non-identity, no DIRTY_PIVOT); runs before the f32_eq calls.
+  (if (and (!= (bit-and (ptr-load-i64 st 1) 512) 0) (= (bit-and in_flags 1024) 0)
+           (or (!= (ptr-load-i64 st 21) 0) (!= (ptr-load-i64 st 18) 256)))
+    (let ((wp i64 (call-leaf am_sdk_s_scalar_plan 0 (ptr-load-i64 st 24) 0 db)))
+      (ptr-put-i64! out 4 (if (< wp 0) 0 wp))
+      (let ((hp i64 (call-leaf am_sdk_s_scalar_plan 0 (ptr-load-i64 st 25) 0 db)))
+        (ptr-put-i64! out 5 (if (< hp 0) 0 hp)))))
+  (let* ((m0 i64 (call-leaf am_sdk_s_f32_eq cx (ptr-load-i64 out 0)))
+         (m1 i64 (call-leaf am_sdk_s_f32_eq cy (ptr-load-i64 out 1)))
+         (m2 i64 (call-leaf am_sdk_s_f32_eq crot (ptr-load-i64 out 2)))
+         (m3 i64 (call-leaf am_sdk_s_f32_eq csx (ptr-load-i64 out 3)))
+         (m4 i64 (call-leaf am_sdk_s_f32_eq csy (ptr-load-i64 out 3)))
+         (eqm i64 (bit-or (bit-or m0 (shl m1 1)) (bit-or (bit-or (shl m2 2) (shl m3 3)) (shl m4 4))))
+         (fl i64 (bit-or (bit-or (bit-and in_flags 3) (if (!= (bit-and in_flags 1024) 0) 8 0))
+                         (if (= eqm 31) 4 0)))
+         (act i64 (call-leaf am_sdk_s_xform_op st 36 0 (ptr-load-i64 out 0) (ptr-load-i64 out 1)
+                             (ptr-load-i64 out 2) (ptr-load-i64 out 3) fl out)))
+    (if (= (bit-and act 4) 0) (return act))
+    (let* ((t0 i64 (ptr-load-i64 out 0))
+           (t1 i64 (ptr-load-i64 out 1))
+           (t2 i64 (ptr-load-i64 out 2))
+           (t3 i64 (ptr-load-i64 out 3))
+           (dirty i64 (bit-or (bit-and (shr in_flags 4) 4194303) (shl (bit-and act 1) 6)))
+           (nz i64 (bit-or (bit-or (if (!= (bit-and t0 2147483647) 0) 4 0) (if (!= (bit-and t1 2147483647) 0) 8 0))
+                           (bit-or (if (!= (bit-and t2 2147483647) 0) 16 0) (if (!= t3 1065353216) 32 0))))
+           (want i64 (bit-or nz (bit-and dirty 60)))
+           (m i64 0))
+      (if (and (!= (bit-and want 4) 0) (= (bit-and eqm 1) 0)) (set! m (bit-or m 1)))
+      (if (and (!= (bit-and want 8) 0) (= (bit-and eqm 2) 0)) (set! m (bit-or m 2)))
+      (if (and (!= (bit-and want 16) 0) (= (bit-and eqm 4) 0)) (set! m (bit-or m 4)))
+      (if (and (!= (bit-and want 32) 0) (!= (bit-and eqm 24) 24)) (set! m (bit-or m 8)))
+      (return (bit-or act (shl (bit-or m (shl (bit-or (bit-and dirty (bit-not 60)) nz) 4)) 4))))))
+
+;; PROP_CLIP outline planner for non-scroll ViewGroups (reads flags, chrome role, radius, applied clip radius):
+;; returns 1=pin BOUNDS outline + clipToOutline, 2=disable clipToOutline (in_flags b0=outline dirty), 0=none.
+(def am_sdk_s_clip_plan ((st (ptr i64)) (st_len i64) (value i64) (in_flags i64)) -> i64
+  (if (or (ptr-null? st) (< st_len 36)) (return 0))
+  (let* ((flags i64 (ptr-load-i64 st 1))
+         (cf i64 (call-leaf am_sdk_s_chrome_flags (ptr-load-i64 st 2)))
+         (rounded i64 (if (and (!= (bit-and flags 8) 0) (= (call-leaf am_sdk_s_f32_pos (ptr-load-i64 st 9)) 1)
+                               (!= (bit-and cf 32) 0)) 1 0))
+         (ab i64 (bit-and (ptr-load-i64 st 11) 4294967295))
+         (app_le0 i64 (if (or (= ab 0) (and (>= ab 2147483648) (<= ab 4286578688))) 1 0)))
+    (if (or (!= rounded 0) (= app_le0 0)) (return 0))
+    (if (!= value 0) (return 1))
+    (return (if (!= (bit-and in_flags 1) 0) 2 0))))
+
+;; Exact AlienInsetsTracker.pxToQ4Android: round-half-away rational q4 = (px * 256) / scaleQ4,
+;; returning -2147483649 (out-of-int sentinel) when scale or the result leaves the q4 coordinate envelope.
+(def am_sdk_s_px_q4_rational ((px i64) (scale i64)) -> i64
+  (if (or (< scale 16) (> scale 128) (> px 36028797018963967) (< px -36028797018963967)) (return -2147483649))
+  (let* ((num i64 (* px 256))
+         (q i64 (sdiv num scale))
+         (r i64 (- num (* q scale))))
+    (if (>= num 0)
+      (if (>= (* 2 r) scale) (set! q (+ q 1)))
+      (if (>= (* 2 (neg r)) scale) (set! q (- q 1))))
+    (if (or (< q -536870912) (> q 536870911)) (return -2147483649))
+    (return q)))
+
+;; Activity viewport/insets state machine over vp[0..18]: [0..4]=pending safe top/bot/left/right/ime px,
+;; [5..11]=last committed w/h/top/bot/left/right/ime, [12..18]=candidate w/h/top/bot/left/right/ime.
+;; op 0=plan(w, h; flags b0=forceInvalidate, b1=rational mode): clamps insets into the candidate, returns 0 when
+;; unchanged and not forced, else writes out[0..7]=scaleQ4, vpW, vpH, safeTop, safeBot, safeLeft, safeRight, imeBot
+;; (q4) and returns 1 (-1 on q4 envelope / non-finite density failure in rational mode); op 1=commit candidate.
+;; Negative pending insets (even INT64_MIN) clamp to 0, so `h - top` / `w - left` can never wrap.
+(def am_sdk_s_viewport_op ((vp (ptr i64 mut)) (vp_len i64) (op i64) (w i64) (h i64) (flags i64) (db i64)
+                           (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? vp) (< vp_len 19) (ptr-null? out)) (return -1))
+  (if (= op 1)
+    (let ((i i64 0))
+      (while (< i 7) (ptr-put-i64! vp (+ i 5) (ptr-load-i64 vp (+ i 12))) (set! i (+ i 1)))
+      (return 0)))
+  (if (or (!= op 0) (<= w 0) (<= h 0)) (return -1))
+  (let* ((p0 i64 (if (< (ptr-load-i64 vp 0) 0) 0 (ptr-load-i64 vp 0)))
+         (p1 i64 (if (< (ptr-load-i64 vp 1) 0) 0 (ptr-load-i64 vp 1)))
+         (p2 i64 (if (< (ptr-load-i64 vp 2) 0) 0 (ptr-load-i64 vp 2)))
+         (p3 i64 (if (< (ptr-load-i64 vp 3) 0) 0 (ptr-load-i64 vp 3)))
+         (p4 i64 (if (< (ptr-load-i64 vp 4) 0) 0 (ptr-load-i64 vp 4)))
+         (top i64 (if (< p0 h) p0 h))
+         (bot_cap i64 (- h top))
+         (bot i64 (if (< p1 bot_cap) p1 bot_cap))
+         (left i64 (if (< p2 w) p2 w))
+         (right_cap i64 (- w left))
+         (right i64 (if (< p3 right_cap) p3 right_cap))
+         (ime i64 (if (< p4 h) p4 h))
+         (changed i64 0)
+         (i i64 0))
+    (ptr-put-i64! vp 12 w)
+    (ptr-put-i64! vp 13 h)
+    (ptr-put-i64! vp 14 top)
+    (ptr-put-i64! vp 15 bot)
+    (ptr-put-i64! vp 16 left)
+    (ptr-put-i64! vp 17 right)
+    (ptr-put-i64! vp 18 ime)
+    (while (< i 7)
+      (if (!= (ptr-load-i64 vp (+ i 12)) (ptr-load-i64 vp (+ i 5))) (set! changed 1))
+      (set! i (+ i 1)))
+    (if (and (= changed 0) (= (bit-and flags 1) 0)) (return 0))
+    (if (= (bit-and flags 2) 0)
+      (progn
+        (ptr-put-i64! out 0 (call-leaf am_sdk_s_scalar_plan 2 0 0 db))
+        (set! i 0)
+        (while (< i 7)
+          (ptr-put-i64! out (+ i 1) (call-leaf am_sdk_s_scalar_plan 1 (ptr-load-i64 vp (+ i 12)) 0 db))
+          (set! i (+ i 1)))
+        (return 1)))
+    (let* ((d f64 (if (= (call-leaf am_sdk_s_f32_pos db) 1) (f32->f64 (bits->f32 db)) 1.0)))
+      (if (= (bit-and db 4294967295) 2139095040) (return -1))
+      (let* ((u f64 (f64+ (f64* d 16.0) 0.5))
+             (scale i64 (if (!= (f64-ge u 128.0) 0) 128 (if (!= (f64-le u 16.0) 0) 16 (f64->i64 u)))))
+        (ptr-put-i64! out 0 scale)
+        (set! i 0)
+        (while (< i 7)
+          (let ((q i64 (call-leaf am_sdk_s_px_q4_rational (ptr-load-i64 vp (+ i 12)) scale)))
+            (if (= q -2147483649) (return -1))
+            (ptr-put-i64! out (+ i 1) q))
+          (set! i (+ i 1)))
+        (return 1)))))
