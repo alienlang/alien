@@ -1995,10 +1995,10 @@
           (cons (cdr mm) (cons (car mm) acc)) fmask clo-rev)
         (let* ((mi0 (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns
                       (not (fx= (fxand fmask 16384) 0))))
-               (mi (cond
-                     ((fx= (fxand fmask 13312) 1024) (xa-be-x64-mir-cold-call op mi0 nil))
-                     ((fx= (fxand fmask 13312) 9216) (xa-be-x64-mir-cold-call op mi0 t))
-                     (t mi0)))
+               (mi (xa-be-x64-mir-tag-pa-fpx c0 op ins fmask
+                     (cond ((fx= (fxand fmask 13312) 1024) (xa-be-x64-mir-cold-call op mi0 nil))
+                           ((fx= (fxand fmask 13312) 9216) (xa-be-x64-mir-cold-call op mi0 t))
+                           (t mi0))))
                (extra (cond
                         ((and (fx= c0 104) (equal op "h.case")) 512)
                         ((and (fx= c0 99) (fx= (fxand fmask 3072) 0)
@@ -2010,7 +2010,7 @@
                        clo-rev)))
           (xa-be-x64-mir-insts-rev
             insts (fx+ i 1) n vmap vrep-m target all-caller-clobs nogc-fns
-            (cons mi acc) (fxor fmask (fxor (vec-ref mi 4) extra)) clo1))))))
+            (cons mi acc) (fxor fmask (fxor (fxand (vec-ref mi 4) 32767) extra)) clo1))))))
 ;; True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
 ;; cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
 ;; the arena scrub plan does not cover the save slots.
@@ -2151,11 +2151,11 @@
          (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
          (csp0 (cond ((not (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 4096)
                      ((xa-air-ra-tgt-is-pinned-p target "r12") 0) (t 8192)))
-         (csp-off (if (xa-be-x64-bmi2-enabled-p flm) (fxor csp0 16384) csp0))
+         (pa-m (if (or (null mir-vrep-m) (and (mapp flm) (has flm 'xa-no-pa-fpx))) 0 (xa-be-x64-pa-fpx-mask air-fn target csp0 flm)))
+         (csp-off (fxor (if (xa-be-x64-bmi2-enabled-p flm) (fxor csp0 16384) csp0) pa-m))
          (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil csp-off
                  (xa-air-int-fn-layout air-fn target))))
-    (list
-      (xa-air-ra-mk-mfn (xa-air-fn-name air-fn) vregs (nth 0 bres) (nth 1 bres) (nth 2 bres) (xa-air-fn-attrs air-fn))
+    (list (xa-air-ra-mk-mfn (xa-air-fn-name air-fn) vregs (nth 0 bres) (nth 1 bres) (nth 2 bres) (if (fx= pa-m 0) (xa-air-fn-attrs air-fn) (cons "pa-fpx" (xa-air-fn-attrs air-fn))))
       vmap vrep-m bmap (nth 3 bres))))
 ;; Build MIR with direct-callee `nogc-fns` and conservative BMI2 disabled (`flm = nil`).
 (def xa-be-x64-build-mir-nogc (air-fn target nogc-fns) (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns nil))
@@ -2301,8 +2301,8 @@
 ;; Exact software helpers neither allocate nor use the moving heap.
 (def xa-be-x64-fpx-soft-nogc-p (nm)
   (and (stringp nm) (fx>= (len nm) 13) (fx= (char-code-at nm 0) 114)
-       (xa-set-has nm
-         " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round ")))
+       (or (xa-be-x64-pa-rt-p nm) (xa-set-has nm
+             " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round "))))
 ;; Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
 ;; consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
 ;; redundant next zero-extend), 'drop1 (drop `145` alone), or nil.

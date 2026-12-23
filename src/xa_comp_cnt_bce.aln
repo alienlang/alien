@@ -959,3 +959,346 @@
   (if (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
     (put (if (null flm) (map) flm) 'xa-opt-size-p t)
     flm))
+
+;;; ============================================================================
+;;; Shared Preserve-All Cold Soft-FMA Runtime Leaves (x86-64 SysV ABI)
+;;; ============================================================================
+;;; Scalar cold fallbacks `rt_fma_soft_f{32,64}` / `rt_fmsub_soft_f{32,64}` at `-O2`
+;;; (SysV x86-64 non-`-Os`, non-Win64, non-freestanding) are tagged with MIR flag `32768`
+;;; so RA saves only live `{xmm0,xmm1,xmm2}` inline and records each site with `>= 4`
+;;; eliminated caller-saved GPR / `xmm3..xmm15` saves in `ra-result` slot 18. ISel calls
+;;; one of 4 shared module-level preserve-all leaves (`rt_fma_soft_*_pa`) ONLY at those
+;;; profitable sites, and linkers emit leaves strictly from actual emitted `_pa` references.
+;;; Each leaf preserves all 9 caller-saved GPRs + `xmm3..xmm15`, maintains exact 16-byte
+;;; SysV stack alignment (`call` 8 + 9 pushes 72 + `sub rsp, 208` = 288 B, 288 % 16 == 0)
+;;; before calling `rt_fma_soft_*`, and returns the IEEE-754 result in `xmm0`.
+
+;; Canonical 4-leaf descriptor table: `((base-rt pa-rt csp-bit tramp-bit) ...)`.
+(def xa-be-x64-pa-fpx-specs ()
+  '(("rt_fma_soft_f32"  "rt_fma_soft_f32_pa"   32768  2097152)
+    ("rt_fma_soft_f64"  "rt_fma_soft_f64_pa"   65536  4194304)
+    ("rt_fmsub_soft_f32" "rt_fmsub_soft_f32_pa" 131072  8388608)
+    ("rt_fmsub_soft_f64" "rt_fmsub_soft_f64_pa" 262144 16777216)))
+
+;; Lookup a descriptor entry in `specs` matching field index `col` (0 = base-rt, 1 = pa-rt) against `nm`, or `nil`.
+(def- xa-be-x64-pa-find (specs (col i64) nm)
+  (cond
+    ((null specs) nil)
+    ((equal (nth col (car specs)) nm) (car specs))
+    (t (xa-be-x64-pa-find (cdr specs) col nm))))
+
+;; Tail-recursive worker collecting all `_pa` leaf names from `specs` into `acc`.
+(def- xa-be-x64-pa-rt-names-loop (specs acc)
+  (if (null specs) (reverse acc) (xa-be-x64-pa-rt-names-loop (cdr specs) (cons (nth 1 (car specs)) acc))))
+
+;; List all 4 `_pa` leaf names from `xa-be-x64-pa-fpx-specs` (for full shared-rt ABI root/ref expansion).
+(def xa-be-x64-pa-rt-names () (xa-be-x64-pa-rt-names-loop (xa-be-x64-pa-fpx-specs) nil))
+
+;; Bit in trampoline mask (`2097152..16777216`) for preserve-all leaf name `pa-nm`, or `0`.
+;; Fast-paths on length >= 18, leading `'r'`, and trailing `"_pa"` before comparing the 4 full leaf names.
+(def xa-be-x64-pa-rt-tramp-bit (pa-nm) -> i64
+  (if (not (stringp pa-nm)) 0
+    (let ((n (len pa-nm)))
+      (if (and (fx>= n 18) (fx= (byte pa-nm 0) 114) (string-eq-at pa-nm (fx- n 3) "_pa"))
+        (let ((sp (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 1 pa-nm)))
+          (if (null sp) 0 (nth 3 sp)))
+        0))))
+
+;; True iff `tgt` is one of the 4 shared x86-64 SysV preserve-all soft-FMA runtime leaves.
+(def xa-be-x64-pa-rt-p (tgt) -> bool (not (fx= (xa-be-x64-pa-rt-tramp-bit tgt) 0)))
+
+;; Map scalar soft-FMA helper `nm` to its shared preserve-all leaf name, or `nil`.
+(def xa-be-x64-pa-rt-name (nm)
+  (let ((sp (if (stringp nm) (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 0 nm) nil)))
+    (if (null sp) nil (nth 1 sp))))
+
+;; Bit in `csp-off` (`32768..262144`) for scalar soft-FMA helper `nm`, or `0`.
+(def xa-be-x64-pa-soft-fma-bit (nm) -> i64
+  (let ((sp (if (stringp nm) (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 0 nm) nil)))
+    (if (null sp) 0 (nth 2 sp))))
+
+;; Single source of truth attaching module-level `-Os` and `_pa` eligibility flags onto `flm` before x86-64 RA.
+;; Disables `_pa` prescan/tagging on `-O0`/`-O1`/`-Os` (including lifted lambdas), Win64, and freestanding targets
+;; while allowing explicit `(attrs loop-opt)` raw AIR-L fixtures when `cmod` has no `-Os`.
+(def xa-be-x64-flm-for-ra (flm cmod td fast-ra-p air-fn)
+  (let* ((f0 (xa-air-flm-with-opt-size flm cmod))
+         (no-pa (or fast-ra-p
+                    (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
+                    (and (not (null cmod)) (not (eq (xa-cmod-o2-p cmod) t)) (not (xa-air-opt-loop-enabled-p air-fn)))
+                    (and (not (null td)) (or (xa-tgt-win64-abi-p td) (xa-tgt-freestanding-p td))))))
+    (if no-pa (put (if (null f0) (map) f0) 'xa-no-pa-fpx t) f0)))
+
+;; Tail-recursive worker accumulating `_pa` trampoline bits exported by host JIT `symalist` into `m`.
+(def- xa-be-x64-jit-pa-fpx-loop (symalist (m i64)) -> bool
+  (cond
+    ((fx= m 31457280) t)
+    ((null symalist) nil)
+    (t
+     (let* ((e (car symalist)) (b (if (pairp e) (xa-be-x64-pa-rt-tramp-bit (car e)) 0)))
+       (xa-be-x64-jit-pa-fpx-loop (cdr symalist) (if (fx= b 0) m (fxor m b)))))))
+
+;; Single-pass check verifying host JIT `symalist` exports ALL 4 `_pa` leaves from `xa-be-x64-pa-fpx-specs`.
+(def xa-be-x64-jit-pa-fpx-ok-p (symalist) -> bool (xa-be-x64-jit-pa-fpx-loop symalist 0))
+
+;; True iff an x86-64 SysV ELF module needs precompiled exact `_pa` discovery before Stage 2:
+;; false for full JIT hosts (which already emit all 4 or 0 under `-Os`), `-O0`, `-O1`, and `-Os`.
+(def xa-be-x64-need-pa-precompile-p (cmod uses-jit-p o0-p) -> bool
+  (and (not uses-jit-p) (not o0-p) (eq (xa-cmod-o2-p cmod) t)))
+
+;; Fast O(|refs|) check: true iff shaken runtime reference list `refs` contains any scalar soft-FMA base helper.
+(def xa-be-x64-refs-have-soft-fma-p (refs) -> bool
+  (cond
+    ((null refs) nil)
+    ((not (fx= (xa-be-x64-pa-soft-fma-bit (car refs)) 0)) t)
+    (t (xa-be-x64-refs-have-soft-fma-p (cdr refs)))))
+
+;; Filter `pa-rem` (`pos -> removable-save-entries`) in strict O(P) via unordered `map-fold` (zero `map-keys` sort):
+;; sites eliminating `>= 4` caller-saved GPR/`xmm3..xmm15` saves are marked in `pa-u` for `_pa`; below-threshold sites
+;; restore their removable saves onto `grp[pos]` so they call base `rt_fma_soft_*` directly. Returns `(cons grp' pa-u)`.
+(def xa-air-ra-save-filter-pa (grp pa-rem)
+  (if (null pa-rem)
+    (cons grp nil)
+    (map-fold
+      (lambda (st pos rents)
+        (if (fx>= (xa-list-len rents) 4)
+          (let ((pu (cdr st)))
+            (cons (car st) (put (if (null pu) (map) pu) pos t)))
+          (cons (put (car st) pos (xa-append-fast rents (get (car st) pos))) (cdr st))))
+      (cons grp nil) pa-rem)))
+
+;; Scan cold block instructions `iv[i..n)` accumulating 4-bit presence mask (`32768..262144`) in `m`.
+(def- xa-be-x64-pa-mask-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 491520)) m
+    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins))
+           (bit (if (xa-air-sag-op-eq-p op "call.rt")
+                  (xa-be-x64-pa-soft-fma-bit (xa-air-v-callee-name (xa-air-inst-args ins))) 0)))
+      (xa-be-x64-pa-mask-iv iv (fx+ i 1) n (if (fx= bit 0) m (fxor m bit))))))
+
+;; Scan cold blocks `blks[b..nb)` accumulating `32768..262144` mask for any `>= 1` scalar soft-FMA call.
+(def- xa-be-x64-pa-mask-blks ((blks vec) (b i64) (nb i64) (m i64)) -> i64
+  (if (or (fx>= b nb) (fx= m 491520)) m
+    (let* ((blk (vec-ref blks b)) (at (xa-air-blk-attrs blk)))
+      (xa-be-x64-pa-mask-blks blks (fx+ b 1) nb
+        (if (and (pairp at) (or (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "pwf-cold")))
+          (let ((iv (xa-air-blk-insts blk)))
+            (if (vecp iv) (xa-be-x64-pa-mask-iv iv 0 (vec-len iv) m) m))
+          m)))))
+
+;; Compute `32768..262144` mask for helpers with >= 1 cold call in `air-fn` (SysV x86-64 `-O2` non-`-Os` non-Win64 only).
+(def xa-be-x64-pa-fpx-mask (air-fn target (csp-off i64) flm) -> i64
+  (let ((at (xa-air-fn-attrs air-fn)) (nm (xa-air-fn-name air-fn)) (blks (xa-air-fn-blocks air-fn)))
+    (if (or (not (vecp blks)) (not (fx= (fxand csp-off 4096) 0))
+            (and (mapp flm) (or (has flm 'xa-no-pa-fpx) (has flm 'xa-fast-ra-p) (has flm 'xa-opt-size-p)))
+            (not (equal (xa-air-ra-tgt-name target) "x86-64"))
+            (fx<= (xa-list-len (xa-air-ra-tgt-fp target)) 6)
+            (and (stringp nm) (fx>= (len nm) 3) (string-eq-at nm 0 "rt_"))
+            (xa-air-v-has-attr-p at "opt-size")
+            (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "no-rt") (xa-air-v-has-attr-p at "isr"))
+      0
+      (xa-be-x64-pa-mask-blks blks 0 (vec-len blks) 0))))
+
+;; Tag cold `call.rt` MIR inst `mi1` with flag `32768` (`csp-xmm012-only`) when its soft-FMA bit is active in `fmask`.
+(def xa-be-x64-mir-tag-pa-fpx ((c0 i64) op ins (fmask i64) mi1)
+  (if (and (fx= c0 99) (not (fx= (fxand fmask 491520) 0))
+           (not (fx= (fxand (vec-ref mi1 4) 256) 0)) (equal op "call.rt")
+           (not (fx= (fxand fmask (xa-be-x64-pa-soft-fma-bit (xa-air-v-callee-name (xa-air-inst-args ins)))) 0)))
+    (xa-air-ra-mk-minst (vec-ref mi1 0) (vec-ref mi1 1) (vec-ref mi1 2) (vec-ref mi1 3) (fxor (vec-ref mi1 4) 32768))
+    mi1))
+
+;; Collect `ipos -> t` for MIR instructions with flag `32768` (`csp-xmm012-only`) across `minsts[i..n)`.
+(def- xa-air-ra-csp-pa-insts ((minsts vec) (i i64) (n i64) (blk-start i64) m)
+  (if (fx>= i n) m
+    (xa-air-ra-csp-pa-insts minsts (fx+ i 1) n blk-start
+      (if (fx= (fxand (vec-ref (vec-ref minsts i) 4) 32768) 0) m
+        (put m (fx+ blk-start (fx* 2 (fx+ i 1))) t)))))
+
+;; Collect `ipos -> t` across `ord` in `blks` (`nil` when no flag-`32768` instruction exists).
+(def- xa-air-ra-csp-pa-loop (ord blks blk-spans m)
+  (if (null ord) (if (fx= (map-len m) 0) nil m)
+    (let* ((bid (car ord)) (bs (get blk-spans bid)) (minsts (vec-ref (vec-ref blks bid) 4)))
+      (xa-air-ra-csp-pa-loop (cdr ord) blks blk-spans
+        (if (null bs) m (xa-air-ra-csp-pa-insts minsts 0 (vec-len minsts) (car bs) m))))))
+
+;; Public helper: map of flag-`32768` (`csp-xmm012-only`) linear positions in `mfn`, or `nil` (O(1) fast-exit via `"pa-fpx"` tag).
+(def xa-air-ra-csp-pa-map (mfn order blk-spans)
+  (let ((at (vec-ref mfn 6)))
+    (if (and (pairp at) (equal (car at) "pa-fpx"))
+      (xa-air-ra-csp-pa-loop order (xa-air-ra-mfn-blks mfn) blk-spans (map))
+      nil)))
+
+;; Attach `'xa-fpx-pa-map` (`ipos -> t`) onto `flm` strictly for sites where RA eliminated `>= 4` caller-saved saves.
+(def xa-be-x64-pa-fpx-attach-flm (ra-res flm)
+  (let ((pm (xa-air-ra-res-pa-used ra-res)))
+    (if (null pm) flm (put (if (null flm) (map) flm) 'xa-fpx-pa-map pm))))
+
+;; Rewrite `call.rt` callee symbol `rt_fma_soft_*` -> `rt_fma_soft_*_pa` at RA-confirmed profitable flag-`32768` sites.
+(def xa-be-x64-pa-call-args (ctx (ipos i64) opstr args)
+  (let* ((flm (vec-ref ctx 0)) (pm (if (mapp flm) (get flm 'xa-fpx-pa-map) nil)))
+    (if (and (mapp pm) (equal opstr "call.rt") (has pm ipos))
+      (let ((pa (xa-be-x64-pa-rt-name (xa-air-v-callee-name args))))
+        (if (null pa) args (cons (list 'imm-sym pa) (cdr args))))
+      args)))
+
+;; Compute trampoline bits `2097152..16777216` strictly from object `ref-m` map using the shared descriptor table.
+(def- xa-obj-x64-fpx-pa-mask-loop (specs ref-m (acc i64)) -> i64
+  (if (null specs) acc
+    (let ((sp (car specs)))
+      (xa-obj-x64-fpx-pa-mask-loop (cdr specs) ref-m
+        (if (xa-sb-has-p (nth 1 sp) ref-m) (fxor acc (nth 3 sp)) acc)))))
+
+;; Public helper: trampoline bits `2097152..16777216` referenced in object `ref-m` (strictly ref-driven).
+(def xa-obj-x64-fpx-pa-mask (ref-m) -> i64
+  (xa-obj-x64-fpx-pa-mask-loop (xa-be-x64-pa-fpx-specs) ref-m 0))
+
+;; Scan one flat x86-64 IR instruction list `ir` for actual `(9 "rt_fma_soft_*_pa")` references into `acc`.
+(def xa-be-x64-ir-fpx-pa-mask (ir (acc i64)) -> i64
+  (if (or (null ir) (fx= acc 31457280)) acc
+    (let* ((ins (car ir))
+           (bit (if (and (pairp ins) (fx= (car ins) 9)) (xa-be-x64-pa-rt-tramp-bit (nth 1 ins)) 0)))
+      (xa-be-x64-ir-fpx-pa-mask (cdr ir) (if (fx= bit 0) acc (fxor acc bit))))))
+
+;; Scan a list of emitted function IR lists `irs` for actual `(9 "rt_fma_soft_*_pa")` references into `acc`.
+(def xa-be-x64-irs-fpx-pa-mask (irs (acc i64)) -> i64
+  (if (or (null irs) (fx= acc 31457280)) acc
+    (xa-be-x64-irs-fpx-pa-mask (cdr irs) (xa-be-x64-ir-fpx-pa-mask (car irs) acc))))
+
+;; Scan one chunk's relocation list `rels` (`((off . (lbl . kind)) ...)`) for actual `_pa` references into `acc`.
+(def- xa-m4b-rels-fpx-pa-mask (rels (acc i64)) -> i64
+  (if (or (null rels) (fx= acc 31457280)) acc
+    (let* ((el (cdr (car rels)))
+           (bit (if (pairp el) (xa-be-x64-pa-rt-tramp-bit (car el)) 0)))
+      (xa-m4b-rels-fpx-pa-mask (cdr rels) (if (fx= bit 0) acc (fxor acc bit))))))
+
+;; Scan parallel chunk vector `res-vec[i..n)` for actual emitted `_pa` relocation references into `acc`.
+(def- xa-m4b-chunk-vec-pa-mask (res-vec (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx= acc 31457280)) acc
+    (xa-m4b-chunk-vec-pa-mask res-vec (fx+ i 1) n (xa-m4b-rels-fpx-pa-mask (nth 3 (at res-vec i)) acc))))
+
+;; Compute exact reference-driven trampoline bits `2097152..16777216` from compiled M4b `user-res-vec` and `top-cres`.
+(def xa-m4b-chunks-fpx-pa-mask (user-res-vec top-cres) -> i64
+  (let* ((m0 (if (vecp user-res-vec) (xa-m4b-chunk-vec-pa-mask user-res-vec 0 (vec-len user-res-vec) 0) 0)))
+    (if (null top-cres) m0 (xa-m4b-rels-fpx-pa-mask (nth 3 top-cres) m0))))
+
+;; Compute exact trampoline bits `2097152..16777216` present in resolved ELF label table `tbl` (for `--verify-elf-mir`).
+(def- xa-m4b-pin-pa-mask-loop (specs tbl (acc i64)) -> i64
+  (if (null specs) acc
+    (let ((sp (car specs)))
+      (xa-m4b-pin-pa-mask-loop (cdr specs) tbl
+        (if (numberp (xa-lbl-get-val (nth 1 sp) tbl)) (fxor acc (nth 3 sp)) acc)))))
+
+;; Public helper for `xa-m4b-pin-tramp-mask` reconstructing emitted `_pa` bits from `tbl`.
+(def xa-m4b-pin-pa-mask (tbl) -> i64 (xa-m4b-pin-pa-mask-loop (xa-be-x64-pa-fpx-specs) tbl 0))
+
+;; Expand any `rt_fma_soft_*_pa` / `rt_fmsub_soft_*_pa` in `--lib-shared-rt --from-objs` `syms` to include its callee.
+(def xa-lrt-expand-pa-roots (syms acc)
+  (if (null syms) (reverse acc)
+    (let* ((s (car syms))
+           (sp (if (stringp s) (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 1 s) nil)))
+      (xa-lrt-expand-pa-roots (cdr syms) (if (null sp) (cons s acc) (cons (nth 0 sp) (cons s acc)))))))
+
+;; Emit one SysV x86-64 preserve-all soft-FMA runtime leaf onto reversed IR accumulator `acc`.
+;; Stack alignment: caller `%rsp % 16 == 0`, `call` pushes 8B (`%rsp % 16 == 8`), 9 GPR pushes = 72B (`%rsp % 16 == 0`),
+;; `sub $208, %rsp` (`208 = 13 * 16`, `%rsp % 16 == 0`) -> exact 16-byte SysV alignment before `call rt-lbl`.
+(def- xa-air-m4b-tramp-fpx-pa-one (acc pa-lbl rt-lbl)
+  (xa-rev-prepend
+    (list
+      (list 0 pa-lbl)
+      '(18 0) '(18 1) '(18 2) '(18 6) '(18 7) '(18 8) '(18 9) '(18 10) '(18 11)
+      '(12 4 208)
+      '(151 4 0 3) '(151 4 16 4) '(151 4 32 5) '(151 4 48 6) '(151 4 64 7)
+      '(151 4 80 8) '(151 4 96 9) '(151 4 112 10) '(151 4 128 11)
+      '(151 4 144 12) '(151 4 160 13) '(151 4 176 14) '(151 4 192 15)
+      (list 9 rt-lbl)
+      '(81 3 4 0) '(81 4 4 16) '(81 5 4 32) '(81 6 4 48) '(81 7 4 64)
+      '(81 8 4 80) '(81 9 4 96) '(81 10 4 112) '(81 11 4 128)
+      '(81 12 4 144) '(81 13 4 160) '(81 14 4 176) '(81 15 4 192)
+      '(11 4 208)
+      '(19 11) '(19 10) '(19 9) '(19 8) '(19 7) '(19 6) '(19 2) '(19 1) '(19 0)
+      '(21))
+    acc))
+
+;; Walk shared descriptor table emitting enabled preserve-all soft-FMA leaves in canonical order.
+(def- xa-air-m4b-tramp-fpx-pa-loop (specs acc (mask i64))
+  (if (null specs) acc
+    (let ((sp (car specs)))
+      (xa-air-m4b-tramp-fpx-pa-loop (cdr specs)
+        (if (fx= (fxand mask (nth 3 sp)) 0) acc (xa-air-m4b-tramp-fpx-pa-one acc (nth 1 sp) (nth 0 sp)))
+        mask))))
+
+;; Emit whichever of the 4 shared x86-64 preserve-all soft-FMA leaves are enabled in `mask` bits 21..24.
+(def xa-air-m4b-tramp-fpx-pa-onto (acc (mask i64))
+  (if (fx= (fxand mask 31457280) 0) acc (xa-air-m4b-tramp-fpx-pa-loop (xa-be-x64-pa-fpx-specs) acc mask)))
+
+;; Scan `((ir . mode) ...)` pairs for actual `(9 "rt_fma_soft_*_pa")` references into `acc`.
+(def- xa-be-x64-mode-irs-pa-mask (mirs (acc i64)) -> i64
+  (if (or (null mirs) (fx= acc 31457280)) acc
+    (xa-be-x64-mode-irs-pa-mask (cdr mirs) (xa-be-x64-ir-fpx-pa-mask (car (car mirs)) acc))))
+
+;; Stream `((ir . mode) ...)` pairs onto `sst`.
+(def- xa-air-stream-mode-irs (mirs sst)
+  (if (null mirs) sst
+    (let ((p (car mirs)))
+      (xa-air-stream-mode-irs (cdr mirs) (xa-stream-add-fn-ir-user-mode (car p) 4194304 sst (cdr p))))))
+
+;; Precompile M4b Stage 3 user + top functions via the shared `xa-air-par-compile-fns` (or verified IR) path.
+;; Returns `(list kind payload top-irs cmod-ut pa-mask)` (`pa-mask` computed only when `scan-pa-p`).
+;; The `'ver` path runs `xa-obj-x64-compile-fns-td-ir` (per-function `xa-be-x64-final-ir-err` verification).
+(def xa-air-m4b-stage3-precompile (lfuncs fn-lbl-map data-map cmod0b top-fn o0-p verify-ir scan-pa-p)
+  (if verify-ir
+    (let* ((split (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 lfuncs fn-lbl-map) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+           (tgt (xa-air-ra-target-x64))
+           (user (xa-obj-x64-compile-fns-td-ir (car split) fn-lbl-map data-map cmod0b tgt nil t nil))
+           (top (xa-obj-x64-compile-fns-td-ir (cdr split) fn-lbl-map data-map (car user) tgt nil t nil))
+           (pm (if scan-pa-p (xa-be-x64-irs-fpx-pa-mask (cdr user) (xa-be-x64-irs-fpx-pa-mask (cdr top) 0)) 0)))
+      (list 'ver (cdr user) (cdr top) (car top) pm))
+    (let* ((flm (if o0-p (put (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-fast-ra-p t) 'xa-fast-peep-p t) fn-lbl-map))
+           (f-sp (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 lfuncs flm) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+           (tpr (xa-air-compile-top-irs (cdr f-sp) flm data-map cmod0b nil nil))
+           (cmod-t (xa-cmod-upd (car tpr) :code nil))
+           (top-irs (cdr tpr))
+           (pm-t (if scan-pa-p (xa-be-x64-irs-fpx-pa-mask top-irs 0) 0))
+           (ur (xa-air-par-compile-fns (car f-sp) nil flm data-map cmod-t nil nil))
+           (kind (nth 0 ur))
+           (upay (nth 1 ur)))
+      (list kind
+        upay
+        top-irs
+        (nth 2 ur)
+        (cond
+          ((not scan-pa-p) 0)
+          ((eq kind 'par) (fxor pm-t (xa-m4b-chunks-fpx-pa-mask upay nil)))
+          (t (xa-be-x64-mode-irs-pa-mask upay pm-t)))))))
+
+;; Stream/merge precompiled M4b Stage 3 payload `pre` onto Stage 2 `(cmod0d, sst2)` and emit `xa_init_program`.
+;; Concatenates combined `all-irs` ONLY when `keep-irs-p` is true (`'tv` translation validation or `'dump` MIR dump);
+;; plain `--verify-ir` (`verify-ir = t`) skips concatenation and returns `nil` in slot 2.
+(def xa-air-m4b-stage3-finish (pre cmod0d top-fn sst2 keep-irs-p)
+  (let* ((kind (nth 0 pre)) (upay (nth 1 pre)) (top-irs (nth 2 pre)))
+    (cond
+      ((eq kind 'ver)
+       (let ((init (xa-air-m4b-compile-init-program cmod0d top-fn (xa-air-stream-irs upay sst2))))
+         (list (car init) (xa-air-stream-irs top-irs (cdr init))
+           (if keep-irs-p (xa-append-fast upay top-irs) nil) cmod0d)))
+      ((eq kind 'par)
+       (let* ((fpr (xa-air-par-merge-chunks upay cmod0d sst2 (xa-cmod-o2-p cmod0d)))
+              (c1 (xa-cmod-upd (car fpr) :code nil))
+              (init (xa-air-m4b-compile-init-program c1 top-fn (cdr fpr))))
+         (list (car init) (xa-air-stream-irs top-irs (cdr init)) nil c1)))
+      (t
+       (let ((init (xa-air-m4b-compile-init-program cmod0d top-fn (xa-air-stream-mode-irs upay sst2))))
+         (list (car init) (xa-air-stream-irs top-irs (cdr init)) nil cmod0d))))))
+
+;; Dispatch M4b Stage 3 after Stage 2: merges precompiled `pre3` when `need-pa`, else streams directly onto `sst2`.
+;; `verify-ir` is `nil` (streaming), `t` (plain `--verify-ir`, drops combined IRs), `'tv`, or `'dump` (keeps combined IRs).
+(def xa-air-m4b-stage3-dispatch (need-pa pre3 lfuncs fn-lbl-map data-map cmod0d top-fn sst2 o0-p verify-ir uses-jit-p)
+  (let ((keep-irs-p (or (eq verify-ir 'tv) (eq verify-ir 'dump))))
+    (cond
+      (need-pa (xa-air-m4b-stage3-finish pre3 cmod0d top-fn sst2 keep-irs-p))
+      (verify-ir
+       (let* ((flm (if uses-jit-p fn-lbl-map (put fn-lbl-map 'xa-no-pa-fpx t)))
+              (p (xa-air-m4b-stage3-precompile lfuncs flm data-map cmod0d top-fn o0-p verify-ir nil)))
+         (xa-air-m4b-stage3-finish p (nth 3 p) top-fn sst2 keep-irs-p)))
+      (t
+       (let* ((flm (if uses-jit-p fn-lbl-map (put fn-lbl-map 'xa-no-pa-fpx t)))
+              (p (xa-air-m4b-stage3-compile-opts lfuncs flm data-map cmod0d top-fn sst2 o0-p)))
+         (list (car p) (cdr p) nil cmod0d))))))

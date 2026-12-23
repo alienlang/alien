@@ -2094,12 +2094,13 @@
     defs
     (let ((ins (car xs)))
       (xa-be-x64-ovf-collect-defs (cdr xs) (if (fx= (car ins) 0) (put defs (nth 1 ins) t) defs)))))
-;; True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+;; True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input and clobbers `r11`.
 (def xa-be-x64-r11-ext-clobber-p (tgt defs)
   (and (stringp tgt)
        (not (has defs tgt))
        (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk"))
+       (not (xa-be-x64-pa-rt-p tgt))
        (fx< (string-find tgt "_r11" 0) 0)))
 ;; True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
 (def- xa-be-x64-r11-dead-at-p (xs defs)
@@ -2111,6 +2112,7 @@
         ((and (fx= op 1) (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
         ((and (or (fx= op 4) (fx= op 70)) (fx= (nth 1 ins) 11)) t)
         ((fx= op 21) t)
+        ((and (fx= op 9) (xa-be-x64-pa-rt-p (nth 1 ins))) (xa-be-x64-r11-dead-at-p (cdr xs) defs))
         ((or (fx= op 9) (fx= op 7)) (xa-be-x64-r11-ext-clobber-p (nth 1 ins) defs))
         ((or (fx= op 150)
              (and (fx= op 1) (not (fx= (nth 2 ins) 11)))

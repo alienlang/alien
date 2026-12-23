@@ -2323,7 +2323,7 @@
 (def- xa-be-x64-pp-ext-kills-r11-p (tgt)
   (and (stringp tgt) (not (xa-be-x64-peep-local-lbl-p tgt))
        (not (equal tgt "rt_sb_longjmp")) (not (equal tgt "rt_tail_guard"))
-       (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11"))
+       (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11")) (not (xa-be-x64-pa-rt-p tgt))
        (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
@@ -2347,7 +2347,8 @@
     ((50 51 191 267) 0)
     (21 (if (or (fx= r 6) (fx= r 7) (fx= r 9) (fx= r 10) (fx= r 11)
                 (and single-ret-p (or (fx= r 1) (fx= r 8) (and (eq single-ret-p 'sr1) (fx= r 2))))) 1 -1))
-    ((0 5 6 7 8 9) 2)
+    ((0 5 6 7 8) 2)
+    (9 (if (xa-be-x64-pa-rt-p (nth 1 ins)) 0 2))
     (else (let ((m (xa-be-x64-ccw-ins-gpr-mask ins))) (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0)) 0 -1)))))
 
 ;; Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `!map` `seen`).
