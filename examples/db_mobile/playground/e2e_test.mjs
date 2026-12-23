@@ -21,15 +21,13 @@ const readBundle = (f) => new Uint8Array(fs.readFileSync(path.join(bundleDir, f)
 const manifest = JSON.parse(fs.readFileSync(path.join(bundleDir, 'playground_manifest.json'), 'utf8'));
 const fullWasmBytes = readBundle('profile_full.wasm');
 const sealWasmBytes = readBundle('profile_seal.wasm');
-const coreWasmBytes = readBundle('playground_core.wasm'), codecWasmBytes = readBundle('web_codec.wasm');
-const coreMeta = manifest.modules.playground_core;
+const coreWasmBytes = readBundle('playground_core.wasm');
 
-const appMod = await import(pathToFileURL(path.join(bundleDir, 'playground_app.mjs')).href);
 const { AlienDBError } = await import(pathToFileURL(path.join(bundleDir, 'index.mjs')).href);
 const {
   buildTree, ensurePlaygroundCoreLoaded, hasPlaygroundCore,
   initPlaygroundCore, playgroundView, runPlan,
-} = appMod;
+} = await import(pathToFileURL(path.join(bundleDir, 'playground_app.mjs')).href);
 const isCode = (code) => (e) => e instanceof AlienDBError && e.code === code;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -77,11 +75,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     seen.alias = () => (seen.scratch ??= alloc(1 << 20));
     assert.throws(() => initPlaygroundCore(coreWasmBytes), overlap, 'overlapping scratch spans at init');
   } finally { WebAssembly.Instance = RealInstance; }
-  await ensurePlaygroundCoreLoaded({ bytes: coreWasmBytes, expectedMeta: coreMeta });
+  await ensurePlaygroundCoreLoaded({ bytes: coreWasmBytes, expectedMeta: manifest.modules.playground_core });
   await assert.rejects(runPlan('tamper', {}, { topen: async () => { throw null; } }, {}), (e) => e === null);
 }
 
-// 2. Fake-DOM UI smoke: index.html mount slots only, fail-closed buildTree refusals, auto-boot on import, core
+// 2. Fake-DOM UI smoke: index.html mount slots only, SVG namespace inheritance, auto-boot on import, core
 // action ids (chips, typing, modes, sync, note edit, seal + tamper), SVG footprint bars, decrypted readback never
 // entering playground_core.wasm, and 1,300-note replica lists in bounded view chunks
 {
@@ -129,15 +127,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     },
     createElementNS: (ns, t) => new El(t, ns), createTextNode: (t) => ({ textContent: t }), getElementById: $,
   };
-  const refused = [{ g: 'script' }, { g: 'svg' }, { g: 'div', at: { onclick: 'x' } }, { g: 'div', at: { style: 'x' } },
-    { g: 'input', at: { type: 'file' } }, { g: 'span', at: { id: ' javascript:x' } }, { g: 'div', at: { srcdoc: 'x' } },
-    { g: 'span', at: { 'aria-label': 'data:x' } }, { g: 'span', at: { id: 'java\tscript:x' } }, { g: 'p', ns: 'math' },
-    { g: 'div', ns: '' }, { g: '#t', t: 'x', ns: 'svg2' },
-    { g: 'svg', ns: 'svg', k: [{ g: 'foreignObject' }] }, { g: 'rect', ns: 'svg', at: { href: '#' } },
-    { g: 'button', a: 'sync', on: 'mouseover' }];
-  for (const spec of refused) {
-    assert.throws(() => buildTree(spec, null), isCode('protocol-error'), `must refuse ${JSON.stringify(spec)}`);
-  }
+  // buildTree's refusal matrix runs in the Pure-Alien step program (playground_pages_test.aln).
   const bar = buildTree({ g: 'svg', ns: 'svg', c: 'bar-svg', k: [{ g: 'rect', c: 'bar-fill', at: { width: '9' } }] });
   assert.deepEqual([bar.ns.endsWith('/svg'), bar.kids[0].ns, bar.kids[0].className], [true, bar.ns, 'bar-fill'],
     'SVG nodes must be created in (and inherit) the SVG namespace');

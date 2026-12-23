@@ -1,9 +1,13 @@
 /** AlienDB Mobile Interactive Playground (thin Wasm32 + DOM/Worker/OPFS glue over `playground_core.wasm`). */
 import { AlienDBMobile, AlienDBError, checkPlatformSupport, initWebCodec } from './index.mjs';
 import { AlienDBWorkerHost } from './worker.mjs';
+// The SDK's hardened Wasm bridge helpers (zero-import instantiation, validated disjoint spans, wipes, frees).
+import {
+  allocDisjointPair, defaultRng, errStr as errText, instantiateZeroImportMod, isValidSpan, safeFree, te as TE,
+  tdFatal as TD, wipeSealCfg, zeroSpan,
+} from './admp_codec.mjs';
 
 export const VEC_DIM = 32, SEAL_GROUP_ID = 42n, DEFAULT_OPFS_BOOT_TIMEOUT_MS = 8000;
-const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const IN_MEMORY_ENV = Object.freeze({
   navigator: Object.freeze({ storage: Object.freeze({ persist: async () => false }) }),
 });
@@ -21,14 +25,13 @@ let _core = null, _coreMeta = null;
 const bad = (code, msg) => new AlienDBError(code, msg);
 const isValidMeta = (m) => !!(m && typeof m === 'object' && Number.isSafeInteger(m.bytes) && m.bytes > 0
   && typeof m.sha256 === 'string' && SHA256_RE.test(m.sha256));
-const safeFree = (c, p, sz) => { if (p) try { c.e.alien_wasm_free(p, sz); } catch {} };
-const freeCore = (c) => { if (c) { safeFree(c, c.outPtr, CORE_OUT_CAP); safeFree(c, c.inPtr, CORE_IN_CAP); } };
+const freeCore = (c) => { if (c) { safeFree(c.e, c.outPtr, CORE_OUT_CAP); safeFree(c.e, c.inPtr, CORE_IN_CAP); } };
 const memLen = (c) => c.e.memory.buffer.byteLength, overlaps = (a, n, b, m) => a < b + m && b < a + n;
+/** Allocate a temporary core span (callers cap size at SPAN_MAX), validated inside linear memory at once. */
 function allocSpan(c, size) {
-  if (!Number.isSafeInteger(size) || size <= 0 || size > SPAN_MAX) throw bad('bad-argument', `span ${size} B`);
   const p = Number(c.e.alien_wasm_alloc(size)) >>> 0;
   if (!p) throw bad('capacity-exceeded', 'core span alloc');
-  if (p + size > memLen(c)) throw bad('protocol-error', 'core span OOB');
+  if (!isValidSpan(c.e, p, size)) throw bad('protocol-error', 'core span OOB');
   return p;
 }
 function writeSpan(c, ptr, bytes) {
@@ -40,21 +43,13 @@ function readSpan(c, ptr, n, cap) {
   try { return n === 0 ? '' : TD.decode(new Uint8Array(c.e.memory.buffer, ptr, n)); }
   catch { throw bad('protocol-error', 'core bad UTF-8'); }
 }
+/** Instantiate the zero-import core, check its ABI, and allocate its validated, disjoint scratch spans (an
+ * overlapping pair means a faulty allocator: both spans stay untouched and the instance is dropped). */
 function instantiateCoreMod(mod) {
-  if (WebAssembly.Module.imports(mod).length !== 0) throw bad('unsupported-platform', 'core: 0 imports required');
-  const e = new WebAssembly.Instance(mod, {}).exports;
-  if (!(e.memory instanceof WebAssembly.Memory)) throw bad('unsupported-platform', 'core: no memory');
-  for (const sym of CORE_FNS) {
-    if (!Object.hasOwn(e, sym) || typeof e[sym] !== 'function') throw bad('unsupported-platform', `core: no ${sym}`);
-  }
-  const rc = e.alien_lib_init(), abi = e.pg_version();
-  if (rc !== 0 && rc !== 0n) throw bad('unsupported-platform', `core init ${rc}`);
+  const { e } = instantiateZeroImportMod(mod, 'playground_core.wasm', CORE_FNS), abi = e.pg_version();
   if (abi !== CORE_ABI_VERSION) throw bad('unsupported-platform', `core ABI v${abi}`);
-  const c = { mod, e, inPtr: 0, outPtr: 0 };
-  try { c.inPtr = allocSpan(c, CORE_IN_CAP); c.outPtr = allocSpan(c, CORE_OUT_CAP); }
-  catch (err) { safeFree(c, c.inPtr, CORE_IN_CAP); throw err; }
-  if (overlaps(c.inPtr, CORE_IN_CAP, c.outPtr, CORE_OUT_CAP)) throw bad('protocol-error', 'core scratch spans overlap');
-  return c;
+  const [inPtr, outPtr] = allocDisjointPair(e, CORE_IN_CAP, CORE_OUT_CAP, 'core in alloc', 'core out alloc');
+  return { mod, e, inPtr, outPtr };
 }
 export function initPlaygroundCore(wasmSource, verifiedMeta = null) {
   const prev = _core;
@@ -76,9 +71,6 @@ function coreRun(fn) {
 }
 
 const hitsScratch = (c, p, n) => overlaps(p, n, c.inPtr, CORE_IN_CAP) || overlaps(p, n, c.outPtr, CORE_OUT_CAP);
-const wipeSpan = (c, ptr, n) => {
-  if (ptr && n > 0 && ptr + n <= memLen(c)) new Uint8Array(c.e.memory.buffer, ptr, n).fill(0);
-};
 /** Run fn(c, inPtr, inLen, outPtr) over the scratch spans, or temporary spans when the input or outCap exceed them;
  * the input and the outCap output bytes are wiped (and temporary spans freed) afterwards. Overlapping spans (or a
  * temporary span hitting either scratch span) mean a faulty allocator: they stay untouched and the core is dropped. */
@@ -103,10 +95,10 @@ function coreCall(input, outCap, fn) {
       return fn(c, inP, inLen, outP);
     } finally {
       if (disjoint) {
-        wipeSpan(c, inP, inLen);
-        wipeSpan(c, outP, outCap);
-        if (tmpOut) safeFree(c, outP, outCap);
-        if (tmpIn) safeFree(c, inP, inLen);
+        zeroSpan(c.e, inP, inLen);
+        zeroSpan(c.e, outP, outCap);
+        if (tmpOut) safeFree(c.e, outP, outCap);
+        if (tmpIn) safeFree(c.e, inP, inLen);
       }
     }
   });
@@ -116,6 +108,9 @@ export const reviveBig = (_, v) => (v && typeof v === 'object' && Object.keys(v)
   && typeof v.$bi === 'string' && BIGINT_RE.test(v.$bi) ? BigInt(v.$bi) : v);
 const stepReplacer = (_, v) => (typeof v === 'bigint' ? `${v}` : typeof v === 'string' ? TD.decode(TE.encode(v)) : v);
 const isThenable = (v) => (typeof v === 'object' || typeof v === 'function') && typeof v?.then === 'function';
+// A failure's code for the core: never empty or non-string, so a malformed error can never pass as a success.
+const coreErrCode = (e) => (!(e instanceof AlienDBError) ? 'foreign-error'
+  : typeof e.code === 'string' && e.code ? e.code : 'error');
 
 /** One core step (lone surrogates sent as U+FFFD): exactly {s, op} or exactly {done}; anything else fails closed. */
 function coreStep(p, s, r) {
@@ -150,7 +145,7 @@ export async function runPlan(plan, init, ops, reg, live = null, catchAll = fals
     } catch (err) {
       if (!op.c && !catchAll) throw err;
       if (!catchAll || !reg.hasErr) [reg.err, reg.hasErr] = [err, true];
-      r = { $err: err instanceof AlienDBError ? err.code : 'foreign-error' };
+      r = { $err: coreErrCode(err) };
     }
     if (r === undefined) r = null;
     if (live && !live()) return null;
@@ -191,17 +186,15 @@ async function fetchBytes(url, label) {
 const sameMeta = (a, b) => !!(a && b && a.bytes === b.bytes && a.sha256 === b.sha256);
 
 /** Fetch (if needed), snapshot, fail-closed SHA-256 verify BEFORE instantiation, and reuse a verified core. */
-export async function ensurePlaygroundCoreLoaded(opts = {}) {
-  const { bytes = null, url = null, expectedMeta = null } = opts;
+export async function ensurePlaygroundCoreLoaded({ bytes = null, url = null, expectedMeta = null } = {}) {
+  const label = 'playground_core.wasm';
   let raw = bytes ? new Uint8Array(bytes) : null;
-  if (!isValidMeta(expectedMeta)) {
-    throw bad('integrity-error', 'playground_core.wasm: missing or malformed manifest metadata');
-  }
+  if (!isValidMeta(expectedMeta)) throw bad('integrity-error', `${label}: missing or malformed manifest metadata`);
   if (_core && !raw && sameMeta(_coreMeta, expectedMeta)) return true;
-  if (_core && !raw && !url) throw bad('integrity-error', 'playground_core.wasm: loaded core mismatches the manifest');
-  if (!raw && url) raw = await fetchBytes(url, 'playground_core.wasm');
-  if (!raw) throw bad('invalid-state', 'playground_core.wasm bytes or URL not provided');
-  const verified = await verifyWasmIntegrity(raw, expectedMeta, 'playground_core.wasm');
+  if (_core && !raw && !url) throw bad('integrity-error', `${label}: loaded core mismatches the manifest`);
+  if (!raw && url) raw = await fetchBytes(url, label);
+  if (!raw) throw bad('invalid-state', `${label} bytes or URL not provided`);
+  const verified = await verifyWasmIntegrity(raw, expectedMeta, label);
   if (_core && sameMeta(_coreMeta, verified)) return true;
   return initPlaygroundCore(verified.owned, verified);
 }
@@ -275,14 +268,14 @@ function makeRandomKey32() {
   if (typeof globalThis.crypto?.getRandomValues !== 'function') {
     throw bad('unsupported-platform', 'crypto.getRandomValues required for ADME v1 seal keys');
   }
-  return globalThis.crypto.getRandomValues(new Uint8Array(32));
+  return defaultRng(32);
 }
 function withDeadline(promise, timeoutMs, label) {
-  let timer = null;
+  let timer;
   const timeout = new Promise((_, rej) => {
     timer = setTimeout(() => rej(bad('timeout', `${label} timed out after ${timeoutMs}ms`)), timeoutMs);
   });
-  return Promise.race([promise, timeout]).finally(() => { if (timer !== null) clearTimeout(timer); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 const nowMs = () => (typeof performance?.now === 'function' ? performance.now() : Date.now());
 const errorCodeOf = (err) => (typeof err?.code === 'string' && err.code ? err.code
@@ -363,7 +356,7 @@ function memDirHandle(d) {
       }
       d.children.delete(name);
     },
-    async *entries() { for (const [k, ch] of d.children.entries()) yield [k, wrap(ch)]; },
+    async *entries() { for (const [k, ch] of d.children) yield [k, wrap(ch)]; },
   };
 }
 
@@ -436,8 +429,8 @@ export class PlaygroundController {
       _customWorkerEnv: o.workerEnv ?? null, _customWorkerUrl: o.workerUrl ?? null,
       _inMemoryProvider: o.inMemoryProvider ?? null,
       storageMode: 'Initializing', isOpfs: false, fallbackReason: null, fallbackMessage: null,
-      host: null, _workerEnv: null, _workerUrl: null, catalogDb: null, repA: null, repB: null,
-      docCount: 0, vecCount: 0, _unflushed: 0, _catalogGen: 0, _scalePromise: null, _scaleTarget: 0,
+      host: null, _workerEnv: null, _workerUrl: null, _ownWorkers: new Set(), catalogDb: null, repA: null, repB: null,
+      docCount: 0, vecCount: 0, _unflushed: 0, _catalogGen: 0, _bootGen: 0, _scalePromise: null, _scaleTarget: 0,
       nextNotePkA: 100n, nextNotePkB: 101n, syncPassSeq: 1n, syncClockMs: 5000n,
       _p3Queue: Promise.resolve(), _p3MutationGen: 0, _activeSyncPromise: null, _activeSyncGen: -1,
       _pausedPassId: null, _sealQueue: Promise.resolve(), _sealLoadPromise: null, _sealWasmMod: null,
@@ -461,9 +454,31 @@ export class PlaygroundController {
     const stepOf = (reg, st) => ((reg.wire = st.wire), { kind: Number(st.kind), wire: wireLen(st.wire) });
     return {
       now: () => nowMs(),
-      open: async (op) => {
+      // Boot ops: the core boot plan picks the backend, its storage-mode label, and when to fall back (and why).
+      opfs: () => this._canTryOpfsWorker(),
+      backend: async (op, reg) => {
+        const mem = op.opfs ? null : this._inMemoryProvider ?? createInMemoryOpfsProvider();
+        [this.isOpfs, this.storageMode] = [!!op.opfs, String(op.mode)];
+        this.host = mem ? memHost(mem, await this._compileFullWasmAsync()) : null;
+        const seed = this._seedAll(reg.opts);
+        await (op.dl ? withDeadline(seed, this._opfsTimeoutMs, 'OPFS Worker boot') : seed);
+      },
+      // A failed OPFS boot retires its generation and terminates its own Workers before the (never awaited) handle
+      // teardown, so a wedged Worker cannot stall the fallback and late replies cannot touch controller state.
+      fallback: (op, reg) => {
+        const [code, msg] = op.code ? [op.code, op.msg] : [errorCodeOf(reg.err), errText(reg.err)];
+        [this.fallbackReason, this.fallbackMessage] = [String(code), String(msg)];
+        if (op.code) return;
+        this._bootGen++;
+        this._retireWorkers();
+        this._closeMainHandles();
+        [this.isOpfs, this.host] = [false, null];
+      },
+      open: async (op, reg) => {
         if (!Object.hasOwn(DB_KEYS, op.db)) throw bad('protocol-error', `unknown database ${op.db}`);
-        this[DB_KEYS[op.db]] = await AlienDBMobile.open({ name: op.name, profile: 'full', ...op.x, ...tx(op) });
+        const d = await AlienDBMobile.open({ name: op.name, profile: 'full', ...op.x, ...tx(op) });
+        if (reg.live && !reg.live()) { d.close().catch(() => {}); throw bad('invalid-state', 'boot attempt retired'); }
+        this[DB_KEYS[op.db]] = d;
       },
       create: (op) => nil(AlienDBMobile.create({ ...op.cfg, profile: 'full', ...tx(op) })),
       destroy: (op) => nil(AlienDBMobile.destroy(op.name, this._transportOpts())),
@@ -526,7 +541,7 @@ export class PlaygroundController {
 
   /** Run core plan `plan` with a fresh register; applies the plan's telemetry and returns its result (or null). */
   async _run(plan, init, reg = {}, live = null) {
-    Object.assign(reg, { rows: [], t: [[], [], []], raw: [], hits: [], ...reg });
+    Object.assign(reg, { rows: [], t: [[], [], []], raw: [], hits: [], live, ...reg });
     const done = await runPlan(plan, init, this._ops, reg, live);
     if (!done) return null;
     const { tm, ...res } = done;
@@ -541,8 +556,7 @@ export class PlaygroundController {
   }
 
   _wipeSealKeys() {
-    if (!this._sealCfg) return;
-    for (const k of ['dbId', 'dekAtRest', 'dekSync']) this._sealCfg[k]?.fill?.(0);
+    wipeSealCfg(this._sealCfg);
     this._sealCfg = this._sealOpt = null;
   }
 
@@ -552,7 +566,7 @@ export class PlaygroundController {
       wasmBytes: this._fullWasmBytes, wasmUrl: this._fullWasmUrl,
       codecWasmBytes: this._codecWasmBytes, codecWasmUrl: this._codecWasmUrl,
     };
-    return { workerUrl: this._workerUrl, env: this._workerEnv, ...wasm, ...extra };
+    return { workerUrl: this._workerUrl, env: this._workerEnv, dedicatedWorker: true, ...wasm, ...extra };
   }
   async _ensureCoreWasm() {
     await ensurePlaygroundCoreLoaded({
@@ -561,90 +575,77 @@ export class PlaygroundController {
     });
     if (!this.manifest && this._rawManifest) this.manifest = validateManifest(this._rawManifest);
   }
+  /** Snapshot module `label` (held bytes, else `load()`, which defaults to fetching a non-empty `url`; `missing` =
+   * [code, msg] when no source is configured, while a configured loader yielding nothing fails integrity) and verify
+   * it fail-closed against manifest entry `meta`, checked before any fetch. */
+  async _verified(label, meta, held, url, missing, load = url ? () => fetchBytes(url, label) : null) {
+    if (!isValidMeta(meta)) throw bad('integrity-error', `${label}: missing or malformed manifest metadata`);
+    if (!held && !load) throw bad(...missing);
+    return (await verifyWasmIntegrity(held || await load(), meta, label)).owned;
+  }
   async _ensureCodecWasm() {
-    const meta = this.manifest?.codec ?? this._rawManifest?.codec ?? null;
-    if (!isValidMeta(meta)) {
-      throw bad('integrity-error', 'manifest missing codec metadata for web_codec.wasm');
-    }
-    const url = this._codecWasmUrl, bytes = this._codecWasmBytes || (url && await fetchBytes(url, 'web_codec.wasm'));
-    if (!bytes) throw bad('integrity-error', 'web_codec.wasm: verified bytes or URL required');
-    const { owned } = await verifyWasmIntegrity(bytes, meta, 'web_codec.wasm');
+    const meta = this.manifest?.codec ?? this._rawManifest?.codec ?? null, label = 'web_codec.wasm';
+    const owned = await this._verified(label, meta, this._codecWasmBytes, this._codecWasmUrl,
+      ['integrity-error', `${label}: verified bytes or URL required`]);
     initWebCodec(owned); this._codecWasmBytes = owned;
   }
-  async _verifiedOwned(bytes, key, label) {
-    return (await verifyWasmIntegrity(bytes, this.manifest?.modules?.[key] ?? null, label)).owned;
-  }
   async _ensureFullWasmBytes() {
-    let bytes = this._fullWasmBytes;
-    if (!bytes) {
-      if (!this._fullWasmUrl) throw bad('bad-argument', 'profile_full.wasm bytes or URL not provided');
-      bytes = await fetchBytes(this._fullWasmUrl, 'profile_full.wasm');
-    }
-    return (this._fullWasmBytes = await this._verifiedOwned(bytes, 'profile_full', 'profile_full.wasm'));
+    const label = 'profile_full.wasm', missing = ['bad-argument', `${label} bytes or URL not provided`];
+    return (this._fullWasmBytes = await this._verified(label, this.manifest?.modules?.profile_full ?? null,
+      this._fullWasmBytes, this._fullWasmUrl, missing));
   }
   async _compileFullWasmAsync() {
     if (!this._fullWasmMod) this._fullWasmMod = await WebAssembly.compile(await this._ensureFullWasmBytes());
     return this._fullWasmMod;
   }
-  async _closeMainHandles() {
+  /** Detach the main handles at once, then close them best-effort (the returned promise settles once all have). */
+  _closeMainHandles() {
     const dbs = [this.repA, this.repB, this.catalogDb];
     this.repA = this.repB = this.catalogDb = null;
-    for (const db of dbs) if (db && !db.closed) try { await db.close(); } catch {}
+    return Promise.all(dbs.map((db) => (db && !db.closed ? db.close().catch(() => {}) : null)));
   }
 
   _canTryOpfsWorker() {
     if (!this._preferOpfsWorker) return false;
     const env = this._customWorkerEnv ?? globalThis;
     if (typeof env.Worker !== 'function' || env.isSecureContext !== true) return false;
-    const sup = checkPlatformSupport(env);
-    if (!sup.details.wasmTailCalls || !sup.details.webLocks) return false;
+    const { details } = checkPlatformSupport(env);
+    if (!details.wasmTailCalls || !details.webLocks) return false;
     if (typeof env.navigator?.storage?.getDirectory !== 'function') return false;
     this._workerUrl = this._customWorkerUrl ?? new URL('./worker.mjs', import.meta.url).href;
-    this._workerEnv = sup.supported ? env : {
-      isSecureContext: true, WebAssembly: env.WebAssembly, Worker: env.Worker, navigator: env.navigator,
-      FileSystemSyncAccessHandle: true,
+    // Every SDK Worker is built via this env, so the controller tracks just the live Workers it owns.
+    const own = this._ownWorkers, W = env.Worker;
+    this._workerEnv = {
+      isSecureContext: true, WebAssembly: env.WebAssembly, navigator: env.navigator, FileSystemSyncAccessHandle: true,
+      Worker: class extends W {
+        constructor(...a) { super(...a); own.add(this); }
+        terminate() { own.delete(this); super.terminate(); }
+      },
     };
     return true;
   }
 
-  /** Seed (or reopen) the catalog and both replicas, recovering the disjoint parity-lane note PK counters. */
+  /** Fail each owned Worker via its SDK transport's error path (terminate, reject pending, free its shared slot). */
+  _retireWorkers() { for (const w of [...this._ownWorkers]) w.dispatchEvent(new Event('error')); }
+
+  /** Seed (or reopen) the catalog and both replicas, recovering the disjoint parity-lane note PK counters; a retired
+   * boot generation (a fallback replaced it) abandons the run and never writes controller state. */
   async _seedAll({ initialDocs, initialVecDocs }) {
-    const cat = await this._run('catalog', { docs: intArg(initialDocs), vec: intArg(initialVecDocs) });
+    const gen = this._bootGen, live = () => gen === this._bootGen;
+    const cat = await this._run('catalog', { docs: intArg(initialDocs), vec: intArg(initialVecDocs) }, {}, live);
+    if (!cat || !live()) return;
     [this.docCount, this.vecCount, this._unflushed, this._pausedPassId] = [cat.docs, cat.vecs, 0, null];
-    ({ a: this.nextNotePkA, b: this.nextNotePkB } = await this._run('replicas', {}));
+    const reps = await this._run('replicas', {}, {}, live);
+    if (reps && live()) ({ a: this.nextNotePkA, b: this.nextNotePkB } = reps);
   }
 
-  async _bootWithBackend(useOpfs, opts) {
-    this.isOpfs = useOpfs;
-    const mem = useOpfs ? null : this._inMemoryProvider ?? createInMemoryOpfsProvider();
-    this.host = mem ? memHost(mem, await this._compileFullWasmAsync()) : null;
-    this.storageMode = useOpfs ? 'OPFS SyncAccessHandle' : 'In-Memory Fallback';
-    await this._seedAll(opts);
-  }
-
+  /** Verify the core, codec, and full profile, then run the core boot plan (OPFS first, in-memory fallback). */
   async boot({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
     const t0 = nowMs(), opts = { initialDocs: countArg(initialDocs, 'initialDocs') };
     opts.initialVecDocs = countArg(initialVecDocs, 'initialVecDocs');
     this.fallbackReason = this.fallbackMessage = null;
     await this._ensureCoreWasm(); await this._ensureCodecWasm(); await this._ensureFullWasmBytes();
-    if (this._canTryOpfsWorker()) {
-      const opfsBoot = this._bootWithBackend(true, opts);
-      try { await withDeadline(opfsBoot, this._opfsTimeoutMs, 'OPFS Worker boot'); } catch (err) {
-        this.fallbackReason = errorCodeOf(err);
-        this.fallbackMessage = err instanceof Error ? err.message : String(err);
-        await this._closeMainHandles();
-        AlienDBMobile.disposeSharedWorker();
-        this.isOpfs = false;
-        this.host = null;
-        await this._bootWithBackend(false, opts);
-      }
-    } else {
-      if (this._preferOpfsWorker) {
-        this.fallbackReason = 'opfs-unavailable';
-        this.fallbackMessage = 'OPFS SyncAccessHandle or Web Locks unavailable in this context';
-      }
-      await this._bootWithBackend(false, opts);
-    }
+    await this._run('boot', { prefer: !!this._preferOpfsWorker }, { opts });
     this.timings.bootMs = nowMs() - t0;
     const { storageMode, isOpfs, fallbackReason, fallbackMessage, docCount, vecCount } = this;
     return { storageMode, isOpfs, fallbackReason, fallbackMessage, docCount, vecCount, bootMs: this.timings.bootMs };
@@ -688,16 +689,16 @@ export class PlaygroundController {
   }
 
   async searchBm25(query, k = 6n, isStale = null) {
-    return await this._search({ mode: 'p1', q: String(query || '').trim(), k }, isStale);
+    return await this._search({ mode: 'p1', q: query, k }, isStale);
   }
 
   async searchVectorOrHybrid(query, mode = 'hybrid', k = 5n, isStale = null) {
-    return await this._search({ mode, q: String(query || '').trim(), k }, isStale);
+    return await this._search({ mode, q: query, k }, isStale);
   }
 
-  /** Run the search plan (null once stale); its hydrated hits come straight from the register. */
-  async _search({ q, ...init }, isStale) {
-    const reg = { pin: this.catalogDb, q }, live = () => !isStale?.();
+  /** Run the search plan on the trimmed query (null once stale); its hydrated hits come straight from the register. */
+  async _search({ q: raw, ...init }, isStale) {
+    const q = String(raw || '').trim(), reg = { pin: this.catalogDb, q }, live = () => !isStale?.();
     const res = await this._run('search', { ...init, k: intArg(init.k), empty: q === '' }, reg, live);
     return res && { ...res, query: q, hits: reg.hits };
   }
@@ -744,33 +745,25 @@ export class PlaygroundController {
       const res = await this._run('sync', { pass: passId, max: intArg(maxRounds), budget: intArg(roundBudget) }, reg);
       return { ...res, notesA: reg.A, notesB: reg.B };
     });
-    this._activeSyncPromise = p;
-    this._activeSyncGen = startGen;
+    [this._activeSyncPromise, this._activeSyncGen] = [p, startGen];
     try { return await p; } finally {
-      if (this._activeSyncPromise === p) {
-        this._activeSyncPromise = null;
-        this._activeSyncGen = -1;
-      }
+      if (this._activeSyncPromise === p) [this._activeSyncPromise, this._activeSyncGen] = [null, -1];
     }
   }
 
-  async _fetchSealBytes() {
-    if (typeof this._loadSealWasm === 'function') return await this._loadSealWasm();
-    if (this._sealWasmUrl) return await fetchBytes(this._sealWasmUrl, 'profile_seal.wasm');
-    throw bad('unsupported-profile', 'profile_seal.wasm loader or URL not configured');
-  }
-
   async _loadSealWasmOnce() {
-    if (this._sealWasmMod) return { mod: this._sealWasmMod };
+    if (this._sealWasmMod) return this._sealWasmMod;
     this._sealLoadPromise ??= (async () => {
-      const bytes = await this._fetchSealBytes();
-      const owned = await this._verifiedOwned(bytes, 'profile_seal', 'profile_seal.wasm');
+      const label = 'profile_seal.wasm', missing = ['unsupported-profile', `${label} loader or URL not configured`];
+      const load = typeof this._loadSealWasm === 'function' ? () => this._loadSealWasm() : undefined;
+      const meta = this.manifest?.modules?.profile_seal ?? null;
+      const owned = await this._verified(label, meta, null, this._sealWasmUrl, missing, load);
       const mod = await WebAssembly.compile(owned);
       this._sealWasmMod = mod;
       this.sealLoadedBytes = owned.byteLength;
-      const gz = this.manifest?.modules?.profile_seal?.gzip9_bytes;
+      const gz = meta?.gzip9_bytes;
       this.sealGzipBytes = Number.isSafeInteger(gz) && gz > 0 ? gz : 0;
-      return { mod };
+      return mod;
     })().catch((err) => {
       this._sealLoadPromise = null;
       throw err;
@@ -809,7 +802,7 @@ export class PlaygroundController {
 
   async _enableSealLocked(secretText, t0) {
     try {
-      const [{ mod: sealMod }, fullMod] = await Promise.all([this._loadSealWasmOnce(), this._compileFullWasmAsync()]);
+      const [sealMod, fullMod] = await Promise.all([this._loadSealWasmOnce(), this._compileFullWasmAsync()]);
       const [dbId, dekAtRest, dekSync] = [makeRandomKey32(), makeRandomKey32(), makeRandomKey32()];
       this._sealCfg = { dbId, dekAtRest, groupId: SEAL_GROUP_ID, dekSync };
       this._sealHost = memHost(createInMemoryOpfsProvider(), fullMod);
@@ -841,7 +834,7 @@ export class PlaygroundController {
   async testSealTamper() {
     return await this._enqueue('_sealQueue', async () => {
       const reg = {}, res = await this._run('tamper', {}, reg);
-      return { ...res, message: res.rejected ? errText(reg.err) : 'Tampered envelope was accepted' };
+      return res.rejected ? { ...res, message: errText(reg.err) } : res;
     });
   }
 
@@ -853,7 +846,7 @@ export class PlaygroundController {
   async dispose() {
     await this._enqueue('_sealQueue', () => this._teardownSealedDbLocked());
     await this._closeMainHandles();
-    if (this.isOpfs) AlienDBMobile.disposeSharedWorker();
+    this._retireWorkers();
   }
 }
 
@@ -877,7 +870,6 @@ const VT_GLOBAL = /^(id|hidden|role|aria-(label|labelledby|live|hidden))$/;
 const VT_DENY = /^(on|srcdoc$|style$)/i, VT_URL = /^(javascript|vbscript|data):/i;
 const vtAttrOk = (tag, k, v) => !VT_DENY.test(k) && !VT_URL.test(v.replace(/[\s\0-\x1f]+/g, ''))
   && (VT_GLOBAL.test(k) || !!VT_ATTRS.get(tag)?.has(k)) && (k !== 'type' || !!VT_TYPES.get(tag)?.has(v));
-const errText = (e) => (e instanceof Error ? e.message : String(e));
 
 /** Build one DOM node from a core render spec {g, ns, c, at, t, a, on, k}: per-namespace (HTML / SVG) tag and per-tag
  * attribute allowlists, no inline handlers, styles, srcdoc, or script/data URLs, and text never parsed as HTML. */
@@ -954,20 +946,19 @@ function makeUi(ctrl, manifest) {
     reset: () => {
       coord.invalidatePanel1();
       coord.invalidatePanel2();
-      return ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 });
+      return ctrl.resetPlayground();
     },
     seal: () => ctrl.toggleSeal($('seal-toggle').checked, $('seal-secret-input').value),
     write: () => ctrl.writeSealedRecord($('seal-secret-input').value),
     tamper: () => ctrl.testSealTamper(),
     bench: () => ctrl.runMicroBenchmark(20),
-    boot: () => ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 }),
+    boot: () => ctrl.boot(),
   };
   // Results stay in the register (decrypted readback and note lists never reach the core); the core sees only flags.
   const ops = {
     show: (op, reg) => {
       const res = typeof op.res === 'string' ? reg.by[op.res] : op.res ? reg.res : {};
-      const code = reg.err instanceof AlienDBError ? reg.err.code : 'foreign-error';
-      const err = op.err ? { rejected: false, code } : {};
+      const err = op.err ? { rejected: false, code: coreErrCode(reg.err) } : {};
       show(op.v, { ...(op.snap ? snap() : {}), ...res, ...op.st, ...err }, op.ms ? res?.[op.ms] : undefined);
     },
     enable: (op) => { if ($(op.id)) $(op.id).disabled = false; },

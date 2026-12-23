@@ -1,9 +1,10 @@
 ;;; examples/db_mobile/playground/pg_step.aln -- Pure-Alien resumable step machines for the AlienDB Mobile playground
-;;; controller: catalog seeding, replica bootstrap with PK-lane recovery, cursor scans, corpus scaling, bounded
-;;; two-replica sync passes, BM25 / HNSW / hybrid RRF search with row hydration, the sealed-database open, and the
-;;; live micro-benchmark. Each call maps {p, s, r} (plan, state, last op result) to exactly {s, op} (a step whose op
-;;; the JS bridge runs before resuming) or exactly {done} (terminal). State stays O(1): rows, sync wires, embeddings,
-;;; and latency samples live in the bridge's per-run register, and ops flagged "c" feed failures back as {"$err"}.
+;;; controller: the OPFS-first boot with in-memory fallback, catalog seeding, replica bootstrap with PK-lane
+;;; recovery, cursor scans, corpus scaling, bounded two-replica sync passes, BM25 / HNSW / hybrid RRF search with row
+;;; hydration, the sealed-database open, and the live micro-benchmark. Each call maps {p, s, r} (plan, state, last
+;;; op result) to exactly {s, op} (a step whose op the JS bridge runs before resuming) or exactly {done} (terminal).
+;;; State stays O(1): rows, sync wires, embeddings, and latency samples live in the bridge's per-run register, and
+;;; ops flagged "c" feed failures back as {"$err"}.
 
 (module pg_step
   (export step-str step-go step-op step-fin kr ki kis kbi rethrow fail-op jn jn-bad int-in rnum rint rerr max-fix)
@@ -634,9 +635,59 @@
            (step-go (fx+ pc 1) nil (step-op "destroy" (list (kt "name" (db-name db)) (ki "c" 1))))))
         (t (step-fin nil)))))
 
-  ;; Dispatch plan p at program counter pc.
-  (def- (plan-step a b) ((p str) (s a) (pc i64) (r b)) -> str
+  ;; Serialize a backend boot op: the OPFS Worker store (under the bridge's boot deadline, failure fed back) or the
+  ;; in-memory fallback store, each with its storage-mode label.
+  (def- backend-op ((opfs bool)) -> str
+    (step-op "backend" (if opfs
+                         (list (ki "opfs" 1) (ki "dl" 1) (ki "c" 1) (kt "mode" "OPFS SyncAccessHandle"))
+                         (list (kt "mode" "In-Memory Fallback")))))
+
+  ;; Serialize the fallback op: record code / msg as the fallback reason, or (code "") record the fed-back OPFS boot
+  ;; failure and tear its handles and its own Workers down (never another caller's Worker).
+  (def- fallback-op ((code str) (msg str)) -> str
+    (step-op "fallback" (if (equal code "") nil (list (kt "code" code) (kt "msg" msg)))))
+
+  ;; True when boot state s carries no pc (a fresh run) or an exact integer pc in [0, 4].
+  (def- (boot-pc-ok a) ((s a)) -> bool
+    (and (mapp s)
+         (or (not (has s "pc")) (let ((v (get s "pc"))) (and (fixnump v) (fx>= v 0) (fx<= v 4))))))
+
+  ;; True when result r (hr: present in the message) has the shape boot pc expects: absent or null at pc 0, and on
+  ;; every resume an explicit r: a boolean OPFS probe verdict at pc 1, a success (null) or a fed-back failure map of
+  ;; exactly {"$err": non-empty code} at pc 2, and a bare success (null) at pc 3 and 4.
+  (def- (boot-r-ok a) ((pc i64) (r a) (hr bool)) -> bool
     (cond
+      ((fx= pc 0) (json/json-null-p r))
+      ((not hr) nil)
+      ((fx= pc 1) (or (json/json-true-p r) (json/json-false-p r)))
+      ((fx= pc 2)
+       (or (json/json-null-p r)
+           (and (mapp r) (fx= (len r) 1) (has r "$err") (stringp (get r "$err")) (fx> (len (get r "$err")) 0))))
+      (t (json/json-null-p r))))
+
+  ;; Boot plan: when the host prefers OPFS, probe it and boot the OPFS Worker store under the boot deadline, falling
+  ;; back to the in-memory store (with the reason recorded) when OPFS is unavailable or its boot fails in any way;
+  ;; otherwise boot in memory directly. An in-memory boot failure propagates. Done {}. A malformed continuation
+  ;; (non-integer or out-of-range pc, an omitted resume result, or a result of the wrong shape for its pc) yields ""
+  ;; so the bridge fails closed.
+  (def- (boot-step a b) ((s a) (pc i64) (r b) (hr bool)) -> str
+    (cond
+      ((not (and (boot-pc-ok s) (boot-r-ok pc r hr))) "")
+      ((and (fx= pc 0) (jtrue s "prefer")) (step-go 1 nil (step-op "opfs" nil)))
+      ((fx= pc 0) (step-go 4 nil (backend-op nil)))
+      ((and (fx= pc 1) (json/json-true-p r)) (step-go 2 nil (backend-op t)))
+      ((fx= pc 1)
+       (step-go 3 nil
+                (fallback-op "opfs-unavailable" "OPFS SyncAccessHandle or Web Locks unavailable in this context")))
+      ((and (fx= pc 2) (json/json-null-p r)) (step-fin nil))
+      ((fx= pc 2) (step-go 3 nil (fallback-op "" "")))
+      ((fx= pc 3) (step-go 4 nil (backend-op nil)))
+      (t (step-fin nil))))
+
+  ;; Dispatch plan p at program counter pc with result r (hr: r was present in the message).
+  (def- (plan-step a b) ((p str) (s a) (pc i64) (r b) (hr bool)) -> str
+    (cond
+      ((equal p "boot") (boot-step s pc r hr))
       ((equal p "catalog") (catalog-step s pc r))
       ((equal p "replicas") (replicas-step s pc r))
       ((equal p "scan") (scan-step s pc r))
@@ -656,4 +707,4 @@
     (if (not (and (mapp m) (has m "p") (stringp (get m "p")) (has m "s") (mapp (get m "s"))))
       ""
       (let ((s (get m "s")))
-        (plan-step (jstr m "p") s (jint s "pc" 0) (if (has m "r") (get m "r") (json/json-null)))))))
+        (plan-step (jstr m "p") s (jint s "pc" 0) (if (has m "r") (get m "r") (json/json-null)) (has m "r"))))))
