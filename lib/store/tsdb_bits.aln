@@ -4,7 +4,8 @@
 (module store.tsdb_bits
   (export raw-f64-bits raw-bits-f64 raw-hi-lo-f64
           gorilla-enc-raw-fx gorilla-enc-vec-fx gorilla-enc-raw-u8 gorilla-enc-vec-u8
-          gorilla-dec-fast gorilla-dec-many gorilla-dec-many-tail)
+          gorilla-dec-fast gorilla-dec-many gorilla-dec-many-tail
+          gorilla-dec-one gorilla-dec-one-tail)
   (import internal_util :only (u64->fx))
 
   ;; Reinterprets an IEEE-754 f64 as its raw 64-bit unsigned bit pattern (preserving NaN payloads).
@@ -612,11 +613,12 @@
       (let ((b (u64 (byte s (fx+ pos k)))))
         (peek64-tail s pos sz (fx+ k 1) (bits->f64 (u64-or (f64->bits acc) (u64-shl b (fxshl k 3))))))))
 
-  ;; Zero-allocation 64-bit little-endian peek at byte pos of s (zero-padded past sz; cold def- keeps Wasm32 lean!).
+  ;; Zero-allocation 64-bit little-endian peek at byte pos of s (zero-padded past sz; 2-insn shift path when sz >= 8).
   (def- peek64-safe ((s str) (sz i64) (pos i64)) -> f64
     (cond
       ((fx<= (fx+ pos 8) sz) (bits->f64 (bytes-u64-at s pos)))
       ((fx>= pos sz) (bits->f64 (u64 0)))
+      ((fx>= sz 8) (bits->f64 (u64-shr (bytes-u64-at s (fx- sz 8)) (fxshl (fx- pos (fx- sz 8)) 3))))
       (t (peek64-tail s pos sz 0 (bits->f64 (u64 0))))))
 
   ;; Zero-alloc m-bit (1..64) reader at absolute bit q of chunk s (length sz, zero-padded past sz).
@@ -629,9 +631,9 @@
                             (u64-shr 18446744073709551615 (fx- 96 m)))))
           (bits->f64 (u64-or (u64-and w 4294967295) (u64-shl hi 32)))))))
 
-  ;; Packs (slim-abs, next-ci) into one raw u64 stored in an f64 register (0 GPR pressure!).
-  (defmacro pack-slimci (slim-abs next-ci)
-    `(bits->f64 (u64-or (u64 ,slim-abs) (u64-shl (u64 ,next-ci) 32))))
+  ;; Packs (stop-n, next-ci) into one raw u64 stored in an f64 register (0 GPR pressure!).
+  (defmacro pack-stopci (stop-n next-ci)
+    `(bits->f64 (u64-or (u64 ,stop-n) (u64-shl (u64 ,next-ci) 32))))
 
   ;; Converts packed window (pt | m<<6) into (values winf maskf) for gorilla-dec-go (m==0 means unset).
   (def- dec-win-init ((dw i64)) -> (values f64 f64)
@@ -664,9 +666,10 @@
                          (if (or (fx< max-safe 0) (fx>= sz 536870912)
                                  (not (fx= (fxshr (fx+ t0f 72057594037927936) 57) 0)))
                            (finish-tail v1 t1 c n (fx+ i 1) 192 t0f 0 -1 stop-n chunks (fx+ ci 1))
-                           (gorilla-dec-go v1 t1 c n (fx+ i 1) 192 t0f 0 stop-n chunks v0
+                           (gorilla-dec-go v1 t1 c n (fx+ i 1) 192 t0f 0 chunks v0
                                            (bits->f64 (u64 0)) (bits->f64 (u64 0))
-                                           (pack-slimci (fx+ max-safe 192) (fx+ ci 1)))))
+                                           (bits->f64 (u64 (fx+ max-safe 192)))
+                                           (pack-stopci stop-n (fx+ ci 1)))))
                        (dec-err 0)))))))))))
 
   ;; Zero-alloc fixnum tail decoder reading directly from chunk at absolute bit cursor p-abs (zero strbuf alloc!).
@@ -739,73 +742,60 @@
         (let ((pv (f64-vec-ref vso (fx- i 1))))
           (dec-tail-direct vso tso chunk sz (fxshl sz 3) n i p-abs tv d win pv stop-n chunks next-ci)))))
 
-  ;; Unpacks winf and slimci and exits gorilla-dec-go to finish-tail (keeps gorilla-dec-go exit path tiny!).
+  ;; Unpacks winf and stopci and exits gorilla-dec-go to finish-tail (keeps gorilla-dec-go exit path tiny!).
   (def- dec-go-exit ((vso !f64-vec) (tso !i64-vec) (chunk str) (n i64) (i i64) (p i64)
-                     (tv i64) (d i64) (stop-n i64) (chunks (vec str)) (winf f64) (slimci f64))
+                     (tv i64) (d i64) (chunks (vec str)) (winf f64) (stopci f64))
       -> (values i64 i64-vec f64-vec)
     (let* ((wu (f64->bits winf))
            (win (if (fx= (u64->fx (u64-shr wu 6)) 0) -1 (u64->fx wu)))
-           (next-ci (u64->fx (u64-shr (f64->bits slimci) 32))))
+           (su (f64->bits stopci))
+           (stop-n (u64->fx (u64-and su 4294967295)))
+           (next-ci (u64->fx (u64-shr su 32))))
       (finish-tail vso tso chunk n i p tv d win stop-n chunks next-ci)))
 
-  ;; @opt-hot BMI2+LICM self-tail-recursive Gorilla decode loop (<=288 BBs -> full BMI2 shrx/shlx + LICM!):
-  ;; single-tag chunks vec, unpacked n, precomputed maskf, nested 2x->3x 010, 1-load m>54, fast dd0+vnew!
+  ;; @opt-hot BMI2+LICM+__pwf self-tail-recursive Gorilla decode loop (<=288 BBs, 9 GPR + 5 XMM):
+  ;; 010-first 1-branch dispatch, late t1..t3, zero (len chunk) inside loop, full BMI2 shrx/shlx!
   (def- gorilla-dec-go ((vso !f64-vec) (tso !i64-vec) (chunk str) (n i64) (i i64) (p i64)
-                       (tv i64) (d i64) (stop-n i64) (chunks (vec str)) (pv f64) (maskf f64) (winf f64) (slimci f64)) -> (values i64 i64-vec f64-vec)
-    (let ((safe-lim (u64->fx (u64-and (f64->bits slimci) 4294967295))))
+                       (tv i64) (d i64) (chunks (vec str)) (pv f64) (maskf f64) (winf f64) (slimf f64) (stopci f64))
+      -> (values i64 i64-vec f64-vec)
+    (let ((safe-lim (u64->fx (u64-and (f64->bits slimf) 4294967295))))
       (if (or (fx>= i n) (fx> p safe-lim))
-        (dec-go-exit vso tso chunk n i p tv d stop-n chunks winf slimci)
+        (dec-go-exit vso tso chunk n i p tv d chunks winf stopci)
         (let* ((w0 (u64-shr (bytes-u64-at chunk (fxshr p 3)) (fxand p 7)))
                (b0 (u64->fx (u64-and w0 15))))
           (cond
-            ((fx= (fxand b0 3) 0)
-             (cond
-               ((and (fx= (u64->fx (u64-and w0 255)) 0) (fx<= (fx+ i 4) n))
-                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)) (t3 (fx+ t2 d)) (t4 (fx+ t3 d)))
-                  (gorilla-dec-go (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv) (fx+ i 2) pv) (fx+ i 3) pv)
-                                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2) (fx+ i 2) t3) (fx+ i 3) t4)
-                                  chunk n (fx+ i 4) (fx+ p 8) t4 d stop-n chunks pv maskf winf slimci)))
-               ((and (fx= b0 0) (fx<= (fx+ i 2) n))
-                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)))
-                  (gorilla-dec-go (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv)
-                                  (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
-                                  chunk n (fx+ i 2) (fx+ p 4) t2 d stop-n chunks pv maskf winf slimci)))
-               (t
-                (let ((t2 (fx+ tv d)))
-                  (gorilla-dec-go (f64-vec-set vso i pv) (i64-vec-set tso i t2)
-                                  chunk n (fx+ i 1) (fx+ p 2) t2 d stop-n chunks pv maskf winf slimci)))))
             ((fx= (fxand b0 7) 2)
              (let* ((wu (f64->bits winf))
                     (m (u64->fx (u64-shr wu 6))))
                (if (fx= m 0)
                  (dec-err -1)
                  (let ((pt (u64->fx (u64-and wu 63)))
-                       (step (fx+ 3 m))
-                       (mask (f64->bits maskf)))
+                       (step (fx+ 3 m)))
                    (cond
                      ((fx<= m 54)
-                      (let* ((t1 (fx+ tv d))
+                      (let* ((mask (f64->bits maskf))
                              (nv1u (u64-xor (f64->bits pv) (u64-shl (u64-and (u64-shr w0 3) mask) pt)))
                              (nv1 (bits->f64 nv1u))
                              (w1 (u64-shr w0 step)))
                         (if (and (fx<= m 25) (fx<= (fx+ i 2) n) (fx= (u64->fx (u64-and w1 7)) 2))
-                          (let* ((t2 (fx+ t1 d))
-                                 (nv2u (u64-xor nv1u (u64-shl (u64-and (u64-shr w1 3) mask) pt)))
+                          (let* ((nv2u (u64-xor nv1u (u64-shl (u64-and (u64-shr w1 3) mask) pt)))
                                  (nv2 (bits->f64 nv2u))
                                  (w2 (u64-shr w1 step)))
                             (if (and (fx<= m 16) (fx<= (fx+ i 3) n) (fx= (u64->fx (u64-and w2 7)) 2))
-                              (let* ((t3 (fx+ t2 d))
-                                     (nv3 (bits->f64 (u64-xor nv2u (u64-shl (u64-and (u64-shr w2 3) mask) pt)))))
+                              (let* ((nv3 (bits->f64 (u64-xor nv2u (u64-shl (u64-and (u64-shr w2 3) mask) pt))))
+                                     (t1 (fx+ tv d)) (t2 (fx+ t1 d)) (t3 (fx+ t2 d)))
                                 (gorilla-dec-go (f64-vec-set (f64-vec-set (f64-vec-set vso i nv1) (fx+ i 1) nv2) (fx+ i 2) nv3)
                                                 (i64-vec-set (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2) (fx+ i 2) t3)
-                                                chunk n (fx+ i 3) (fx+ p (fx+ step (fxshl step 1))) t3 d stop-n chunks nv3 maskf winf slimci))
-                              (gorilla-dec-go (f64-vec-set (f64-vec-set vso i nv1) (fx+ i 1) nv2)
-                                              (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
-                                              chunk n (fx+ i 2) (fx+ p (fxshl step 1)) t2 d stop-n chunks nv2 maskf winf slimci)))
-                          (gorilla-dec-go (f64-vec-set vso i nv1) (i64-vec-set tso i t1)
-                                          chunk n (fx+ i 1) (fx+ p step) t1 d stop-n chunks nv1 maskf winf slimci))))
-                     ((fx> (fx+ p 104) (fxshl (len chunk) 3))
-                      (dec-go-exit vso tso chunk n i p tv d stop-n chunks winf slimci))
+                                                chunk n (fx+ i 3) (fx+ p (fx+ step (fxshl step 1))) t3 d chunks nv3 maskf winf slimf stopci))
+                              (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)))
+                                (gorilla-dec-go (f64-vec-set (f64-vec-set vso i nv1) (fx+ i 1) nv2)
+                                                (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
+                                                chunk n (fx+ i 2) (fx+ p (fxshl step 1)) t2 d chunks nv2 maskf winf slimf stopci))))
+                          (let ((t1 (fx+ tv d)))
+                            (gorilla-dec-go (f64-vec-set vso i nv1) (i64-vec-set tso i t1)
+                                            chunk n (fx+ i 1) (fx+ p step) t1 d chunks nv1 maskf winf slimf stopci)))))
+                     ((fx> p (fx- safe-lim 40))
+                      (dec-go-exit vso tso chunk n i p tv d chunks winf stopci))
                      (t
                       (let* ((t1 (fx+ tv d))
                              (q2 (fx+ p 35))
@@ -814,7 +804,23 @@
                              (pay (u64-or (u64-and (u64-shr w0 3) 4294967295) (u64-shl hi 32)))
                              (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt)))))
                         (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t1)
-                                        chunk n (fx+ i 1) (fx+ p step) t1 d stop-n chunks nv maskf winf slimci))))))))
+                                        chunk n (fx+ i 1) (fx+ p step) t1 d chunks nv maskf winf slimf stopci))))))))
+            ((fx= (fxand b0 3) 0)
+             (cond
+               ((and (fx= (u64->fx (u64-and w0 255)) 0) (fx<= (fx+ i 4) n))
+                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)) (t3 (fx+ t2 d)) (t4 (fx+ t3 d)))
+                  (gorilla-dec-go (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv) (fx+ i 2) pv) (fx+ i 3) pv)
+                                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2) (fx+ i 2) t3) (fx+ i 3) t4)
+                                  chunk n (fx+ i 4) (fx+ p 8) t4 d chunks pv maskf winf slimf stopci)))
+               ((and (fx= b0 0) (fx<= (fx+ i 2) n))
+                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)))
+                  (gorilla-dec-go (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv)
+                                  (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
+                                  chunk n (fx+ i 2) (fx+ p 4) t2 d chunks pv maskf winf slimf stopci)))
+               (t
+                (let ((t2 (fx+ tv d)))
+                  (gorilla-dec-go (f64-vec-set vso i pv) (i64-vec-set tso i t2)
+                                  chunk n (fx+ i 1) (fx+ p 2) t2 d chunks pv maskf winf slimf stopci)))))
             ((fx= (fxand b0 7) 6)
              (let* ((l (u64->fx (u64-and (u64-shr w0 3) 31)))
                     (s6 (u64->fx (u64-and (u64-shr w0 8) 63)))
@@ -822,15 +828,15 @@
                     (tz (fx- 64 (fx+ l sig))))
                (cond
                  ((fx< tz 0) (dec-err -1))
-                 ((and (fx> sig 43) (fx> (fx+ p 184) (fxshl (len chunk) 3)))
-                  (dec-go-exit vso tso chunk n i p tv d stop-n chunks winf slimci))
+                 ((and (fx> sig 43) (fx> p (fx- safe-lim 120)))
+                  (dec-go-exit vso tso chunk n i p tv d chunks winf stopci))
                  (t (let* ((t1 (fx+ tv d))
                            (mask2 (u64-shr 18446744073709551615 (fx- 64 sig)))
                            (pay (if (fx<= sig 43) (u64-and (u64-shr w0 14) mask2) (u64-read-abs chunk (fx+ p 14) sig)))
                            (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay tz)))))
                       (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t1)
-                                      chunk n (fx+ i 1) (fx+ p (fx+ 14 sig)) t1 d stop-n chunks nv
-                                      (bits->f64 mask2) (bits->f64 (u64 (fxor tz (fxshl sig 6)))) slimci))))))
+                                      chunk n (fx+ i 1) (fx+ p (fx+ 14 sig)) t1 d chunks nv
+                                      (bits->f64 mask2) (bits->f64 (u64 (fxor tz (fxshl sig 6)))) slimf stopci))))))
             (t
              (bind ((d2 i64) (u1 i64))
                  (cond
@@ -842,8 +848,8 @@
                (let ((t2 (fx+ tv d2)))
                  (if (or (fx= u1 100)
                          (not (fx= (fxor (fxshr (fx+ t2 72057594037927936) 57) (fxshr (fx+ d2 1073741824) 31)) 0))
-                         (and (fx> u1 16) (fx> (fx+ p 184) (fxshl (len chunk) 3))))
-                   (dec-go-exit vso tso chunk n i p tv d stop-n chunks winf slimci)
+                         (and (fx> u1 16) (fx> p (fx- safe-lim 120))))
+                   (dec-go-exit vso tso chunk n i p tv d chunks winf stopci)
                    (let* ((p1 (fx+ p u1))
                           (wv (if (fx<= u1 16) (u64-shr w0 u1)
                                 (u64-shr (bytes-u64-at chunk (fxshr p1 3)) (fxand p1 7))))
@@ -851,7 +857,7 @@
                           (vtag (u64->fx (u64-and wv 3))))
                      (if (fx= (fxand vtag 1) 0)
                        (gorilla-dec-go (f64-vec-set vso i pv) (i64-vec-set tso i t2)
-                                       chunk n (fx+ i 1) (fx+ p1 1) t2 d2 stop-n chunks pv maskf winf slimci)
+                                       chunk n (fx+ i 1) (fx+ p1 1) t2 d2 chunks pv maskf winf slimf stopci)
                        (bind ((pt i64) (m i64) (hdr i64) (is-new bool))
                            (if (fx= vtag 1)
                              (let* ((wu (f64->bits winf)) (mw (u64->fx (u64-shr wu 6))))
@@ -862,8 +868,8 @@
                                (values (fx- 64 (fx+ l sig)) sig 13 t)))
                          (cond
                            ((fx< pt 0) (dec-err -1))
-                           ((and (fx> (fx+ hdr m) rem) (fx> (fx+ p 184) (fxshl (len chunk) 3)))
-                            (dec-go-exit vso tso chunk n i p tv d stop-n chunks winf slimci))
+                           ((and (fx> (fx+ hdr m) rem) (fx> p (fx- safe-lim 120)))
+                            (dec-go-exit vso tso chunk n i p tv d chunks winf stopci))
                            (t (let* ((mask2 (if is-new (u64-shr 18446744073709551615 (fx- 64 m)) (f64->bits maskf)))
                                      (winf2 (if is-new (bits->f64 (u64 (fxor pt (fxshl m 6)))) winf))
                                      (pay (if (fx<= (fx+ hdr m) rem)
@@ -871,8 +877,8 @@
                                             (u64-read-abs chunk (fx+ p1 hdr) m)))
                                      (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt)))))
                                 (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t2)
-                                                chunk n (fx+ i 1) (fx+ p1 (fx+ hdr m)) t2 d2 stop-n chunks nv
-                                                (bits->f64 mask2) winf2 slimci))))))))))))))))
+                                                chunk n (fx+ i 1) (fx+ p1 (fx+ hdr m)) t2 d2 chunks nv
+                                                (bits->f64 mask2) winf2 slimf stopci))))))))))))))))
 
   ;; Converts caller window format (pl | pt<<6) into internal decoder format (pt | m<<6) where m = 64 - pl - pt.
   (def- win-to-dec ((win i64)) -> i64
@@ -905,8 +911,51 @@
            (if (or (fx< slim0 0) (fx>= sz 536870912) (not ind-ok))
              (finish-tail vso tso chunk n i (fx+ p 192) tv d dw n empty-cks 0)
              (bind ((winf f64) (maskf f64)) (dec-win-init dw)
-               (gorilla-dec-go vso tso chunk n i (fx+ p 192) tv d n empty-cks pv maskf winf
-                               (pack-slimci slim-abs 0)))))))))
+               (gorilla-dec-go vso tso chunk n i (fx+ p 192) tv d empty-cks pv maskf winf
+                               (bits->f64 (u64 slim-abs)) (pack-stopci n 0)))))))))
+
+  ;; Shared single-chunk header decoder into pre-allocated (v0a, t0a) for gorilla-dec-one and gorilla-dec-one-tail.
+  (def- dec-one-into ((v0a !f64-vec) (t0a !i64-vec) (chunk str) (expect-n i64)) -> (values i64 i64-vec f64-vec)
+    (let ((sz (len chunk)))
+      (if (or (fx< sz 24) (fx>= sz 536870912)
+              (not (fx= (u64->fx (u64-and (bytes-u64-at chunk 0) 4294967295)) 826757972)))
+        (dec-err -1)
+        (let ((cnt (u64->fx (u64-and (u64-shr (bytes-u64-at chunk 0) 32) 4294967295)))
+              (t0 (bytes-i64-at chunk 8)))
+          (cond
+            ((or (not (fx= cnt expect-n)) (fx< cnt 1) (fx> cnt 33554432)
+                 (fx> (fxshl (fx- cnt 1) 1) (fxshl (fx- sz 24) 3)))
+             (dec-err -1))
+            ((not (and (fixnump t0) (fx= (fxshr (fx+ (fx+ t0 0) 72057594037927936) 57) 0)))
+             (dec-err 0))
+            (t
+             (let* ((t0f (fx+ t0 0)) (v0 (bytes-f64-at chunk 16))
+                    (max-safe (fx- (fxshl (fx- sz 24) 3) 64))
+                    ((v1 !f64-vec) (f64-vec-set v0a 0 v0))
+                    ((t1 !i64-vec) (i64-vec-set t0a 0 t0f))
+                    (empty-cks (vec-make 0 "")))
+               (if (fx< max-safe 0)
+                 (finish-tail v1 t1 chunk cnt 1 192 t0f 0 -1 cnt empty-cks 0)
+                 (gorilla-dec-go v1 t1 chunk cnt 1 192 t0f 0 empty-cks v0
+                                 (bits->f64 (u64 0)) (bits->f64 (u64 0))
+                                 (bits->f64 (u64 (fx+ max-safe 192))) (pack-stopci cnt 0))))))))))
+
+  ;; Direct single-chunk Gorilla decoder skipping wrapper checks/Samples/Result boxing (status 1 ok, 0 retry, <0 err).
+  (def gorilla-dec-one ((chunk str) (expect-n i64)) -> (values i64 i64-vec f64-vec)
+    (if (or (fx< expect-n 1) (fx> expect-n 33554432))
+      (dec-err -1)
+      (dec-one-into (f64-vec-make expect-n 0.0) (i64-vec-make expect-n 0) chunk expect-n)))
+
+  ;; Direct single-interior-chunk + pre-decoded tail decoder (skips vec-make 1 and dec-chunk-at for 2-chunk series!).
+  (def gorilla-dec-one-tail ((c0 str) (total i64) (tail-ts i64-vec) (tail-vs f64-vec) (tn i64))
+      -> (values i64 i64-vec f64-vec)
+    (let ((stop-n (fx- total tn)))
+      (if (or (fx< total 0) (fx> total 33554432) (fx< tn 0) (fx> tn total) (fx< stop-n 1)
+              (fx> tn (i64-vec-len tail-ts)) (fx> tn (f64-vec-len tail-vs)))
+        (dec-err -1)
+        (let* (((v0a !f64-vec) (if (fx> tn 0) (copy-tail-fv (f64-vec-make total 0.0) tail-vs stop-n 0 tn) (f64-vec-make total 0.0)))
+               ((t0a !i64-vec) (if (fx> tn 0) (copy-tail-iv (i64-vec-make total 0) tail-ts stop-n 0 tn) (i64-vec-make total 0))))
+          (dec-one-into v0a t0a c0 stop-n)))))
 
   ;; Copies a list of chunk strings into an affine vec for single-tag indexed dispatch.
   (def- str-list-to-vec ((xs (list str)) (i i64) (out (!vec str))) -> (vec str)
