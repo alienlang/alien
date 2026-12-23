@@ -34,8 +34,7 @@ private theorem aIsFix_true {x : Int} (hlo : -1152921504606846976 <= x)
 
 private theorem aIn61_true {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aIn61 (AVal.int x) = true := by
-  simp only [aIn61, decide_eq_true_eq]
-  omega
+  simp_all
 
 private theorem aRet61_eq {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aRet61 (AVal.int x) = AVal.int x := by
