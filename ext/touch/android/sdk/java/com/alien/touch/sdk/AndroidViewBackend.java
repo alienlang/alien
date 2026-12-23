@@ -1297,7 +1297,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean zeroHeight = sv.viewportHQ4 == 0;
         int wFlags = (sv.hasListWindow ? 1 : 0) | (sv.windowHadZeroHeight ? 2 : 0)
             | (sv.hasJumpWatermark ? 4 : 0) | (zeroHeight ? 8 : 0);
-        long[] wOut = new long[3];
+        long[] wOut = sv.scrollOut;
         TextMeasureCache.scrollPlanOp(2, wFlags, sv.logicalBaseYQ4, logicalBaseYQ4,
             sv.scrollGen, scrollGen, sv.lastJumpSeq, jumpSeq, restoreScrollYQ4, wOut);
         boolean needsReposition = wOut[0] != 0L;
@@ -1344,8 +1344,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             sv.hasJumpWatermark = true;
         }
         sv.committedLogicalScrollYQ4 = targetYQ4;
-        long physQ4 = Math.max(0L, targetYQ4 - sv.logicalBaseYQ4);
-        sv.scrollToPhysicalSuppressed(q4ToPxLong(physQ4));
+        sv.scrollToPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, targetYQ4, sv.logicalBaseYQ4, density));
     }
 
     @Override
@@ -1359,8 +1358,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         sv.lastJumpSeq = jumpSeq;
         sv.hasJumpWatermark = true;
         sv.committedLogicalScrollYQ4 = restoreYQ4;
-        long physQ4 = Math.max(0L, restoreYQ4 - sv.logicalBaseYQ4);
-        sv.scrollToPhysicalSuppressed(q4ToPxLong(physQ4));
+        sv.scrollToPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, restoreYQ4, sv.logicalBaseYQ4, density));
     }
 
     @Override
@@ -1389,8 +1387,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (sv == null) {
             return false;
         }
-        long physQ4 = Math.max(0L, logicalYQ4 - sv.logicalBaseYQ4);
-        sv.syncPhysicalSuppressed(q4ToPxLong(physQ4));
+        sv.syncPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, logicalYQ4, sv.logicalBaseYQ4, density));
         return true;
     }
 
@@ -1454,8 +1451,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv != null) {
             sv.committedLogicalScrollYQ4 = committedLogicalScrollYQ4;
-            long physQ4 = Math.max(0L, committedLogicalScrollYQ4 - sv.logicalBaseYQ4);
-            sv.scrollToPhysicalSuppressed(q4ToPxLong(physQ4));
+            sv.scrollToPhysicalSuppressed(
+                (int) TextMeasureCache.scalarPlan(8, committedLogicalScrollYQ4, sv.logicalBaseYQ4, density));
         }
     }
 
@@ -1946,10 +1943,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.PROP_IMAGE_FIT: {
-                long[] fitOut = new long[2];
-                TextMeasureCache.propIntOp(rec.state, propId, value, 0, fitOut);
+                TextMeasureCache.propIntOp(rec.state, propId, value, 0, propOut);
                 if (v instanceof ImageView && !rec.isIcon) {
-                    int stCode = (int) fitOut[0];
+                    int stCode = (int) propOut[0];
                     ((ImageView) v).setScaleType(stCode == 1 ? ImageView.ScaleType.CENTER_CROP
                         : (stCode == 2 ? ImageView.ScaleType.FIT_XY : ImageView.ScaleType.FIT_CENTER));
                 }
@@ -1981,9 +1977,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_INPUT_TYPE:
                 if (v instanceof EditText) {
                     EditText et = (EditText) v;
-                    long[] itOut = new long[2];
-                    TextMeasureCache.propIntOp(rec.state, propId, value, et.getInputType(), itOut);
-                    int it = (int) itOut[0];
+                    TextMeasureCache.propIntOp(rec.state, propId, value, et.getInputType(), propOut);
+                    int it = (int) propOut[0];
                     if (et.getInputType() != it) {
                         int s0 = et.getSelectionStart();
                         int s1 = et.getSelectionEnd();
@@ -2008,9 +2003,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_RETURN_KEY:
                 if (v instanceof EditText) {
-                    long[] imeOut = new long[2];
-                    TextMeasureCache.propIntOp(rec.state, propId, value, 0, imeOut);
-                    ((EditText) v).setImeOptions((int) imeOut[0]);
+                    TextMeasureCache.propIntOp(rec.state, propId, value, 0, propOut);
+                    ((EditText) v).setImeOptions((int) propOut[0]);
                 }
                 break;
             case AmProtocol.PROP_FOCUSED:
@@ -2212,8 +2206,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         /* 1 = styled scalar (BG/BORDER/RADIUS/Z/NAV_TRANSITION), 2 = string prop, 0 = other. */
         long propClass = TextMeasureCache.colorMathOp(10, propId, 0);
         if (propClass == 1L) {
-            long[] uOut = new long[2];
-            int act = TextMeasureCache.propIntOp(rec.state, -propId, 0, 0, uOut);
+            int act = TextMeasureCache.propIntOp(rec.state, -propId, 0, 0, propOut);
+            boolean resetElev = propOut[1] != 0L;
             if ((act & 1) != 0) {
                 markBackgroundDirty(id, rec);
             }
@@ -2221,7 +2215,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 View v = rec.view;
                 PooledButton pb = (v instanceof PooledButton) ? (PooledButton) v : null;
                 v.setTranslationZ(pb != null ? pb.defaultTranslationZ : 0f);
-                if (uOut[1] != 0L) {
+                if (resetElev) {
                     v.setElevation(pb != null ? pb.defaultElevation : 0f);
                 }
                 AndroidViewChromeStyle.updateZDirty(rec);

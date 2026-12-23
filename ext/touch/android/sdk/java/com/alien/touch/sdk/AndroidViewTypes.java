@@ -91,7 +91,7 @@ final class AndroidViewTypes {
         boolean hasLastScrollTime;
         int pendingPhysicalScrollYPx;
         boolean hasPendingPhysicalScroll;
-        private final long[] scrollOut = new long[3];
+        final long[] scrollOut = new long[3];
 
         AlienScrollView(Context ctx, ScrollHost host, long nodeId, boolean isLazyList, long bindIncarnation) {
             super(ctx);
