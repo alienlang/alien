@@ -419,6 +419,15 @@
     (if (= k 6) (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_scroll fl st live ck cx x)) st)))
     (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_misc k fl st live ck cx x)) st))))
 
+;; LAZY_LIST: reset samples (1) on post-bind gen change; restore (2) on reset/window flags 1/2. Valid bit: 1024.
+;; TEXT_FIELD: accept (4) ties for snapshots (prior INT64_MIN if absent), only newer receipts (flag 4). Else no action.
+(def am_and_s_track ((kind i64) (flags i64) (live i64) (prior i64)) -> i64
+  (if (and (= kind 9) (= (bit-and flags -4) 0))
+    (return (bit-or 1024 (bit-or (if (!= live prior) 1 0) (if (!= flags 0) 2 0)))))
+  (if (and (= kind 6) (= flags 0)) (return (if (>= live prior) 1028 1024)))
+  (if (and (= kind 6) (= flags 4)) (return (if (> live prior) 1028 1024)))
+  (return 1024))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -455,6 +464,7 @@
   (if (= op 25) (return (call-leaf am_and_s_epoch a b c d)))
   (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))
   (if (= op 27) (return (call-leaf am_and_s_settle a b c d e f g)))
+  (if (= op 28) (return (call-leaf am_and_s_track a b c d)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice

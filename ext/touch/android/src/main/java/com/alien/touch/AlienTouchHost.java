@@ -82,6 +82,7 @@ public final class AlienTouchHost implements AutoCloseable {
         if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L) >> 32) & 1024L) == 0L) {
             throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
         }
+        trackPlan(0, 0, 0L, 0L);
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();
@@ -754,10 +755,7 @@ public final class AlienTouchHost implements AutoCloseable {
             AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(effBuf, effLen);
             lastEffects = pkt;
             if (effectHandler != null) effectHandler.onEffects(pkt);
-            if (!closeRequested && autoAckEffects) {
-                int ackRc = AlienJniBridge.nativeAckEffects(handle);
-                if (ackRc != AmProtocol.AM_OK) return ackRc;
-            }
+            if (!closeRequested && autoAckEffects) return AlienJniBridge.nativeAckEffects(handle);
         }
         return AmProtocol.AM_OK;
     }
@@ -767,78 +765,68 @@ public final class AlienTouchHost implements AutoCloseable {
         return commitPatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4, hostMeasureEnvGen, 1);
     }
 
-    private ScrollTrack getOrCreateTrack(long id) {
-        ScrollTrack t = scrollTracks.get(id);
-        if (t == null) { t = new ScrollTrack(); scrollTracks.put(id, t); }
-        return t;
+    /** am_and_s_track: reset samples (1), restore the window (2), accept text (4); even no-ops carry bit 1024. */
+    private static long trackPlan(int kind, int flags, long live, long prior) {
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_TRACK, kind, flags, live, prior, 0L, 0L, 0L);
+        if ((v & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_TRACK (op 28)");
+        return v;
     }
 
-    /** Publish a commit at measure-env gen gen: sync the host tracking tables, consume the core receipts, notify. */
-    private void publishCommit(long gen, AlienViewReconciler.ValidatedPatch validated) {
-        committedMeasureEnvGen = gen;
-        boolean isFullReset = validated.header.isFullReset();
-        if (isFullReset) {
-            clearTrackingTables();
-        } else if (validated.destroyedIds != null && !validated.destroyedIds.isEmpty()) {
-            for (int i = 0, cap = validated.destroyedIds.capacity(); i < cap; i++) {
-                if (!validated.destroyedIds.isSlotOccupied(i)) continue;
-                long deadId = validated.destroyedIds.keyAt(i);
-                if (reconciler.getCommittedNode(deadId) == null) {
-                    scrollTracks.remove(deadId);
-                    textMaxRevByNode.remove(deadId);
-                    committedTextByNode.remove(deadId);
-                    committedCheckedByNode.remove(deadId);
+    /** Sync each committed index in order, sampling lazy generations after the backend bind callback. */
+    private void syncIndex(int kind, AmProtocol.LongSet ids, AlienViewReconciler.ValidatedPatch patch) {
+        if (ids == null) return;
+        for (int i = 0, cap = ids.capacity(); !ids.isEmpty() && i < cap; i++) {
+            if (!ids.isSlotOccupied(i)) continue;
+            long id = ids.keyAt(i);
+            AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
+            if (kind == -1) {
+                if (n != null) continue;
+                scrollTracks.remove(id);
+                textMaxRevByNode.remove(id);
+                committedTextByNode.remove(id);
+                committedCheckedByNode.remove(id);
+            } else if (n == null) continue;
+            else if (kind == AmProtocol.VIEW_TOGGLE) committedCheckedByNode.put(id, n.checked);
+            else if (kind == AmProtocol.VIEW_TEXT_FIELD) {
+                long prior = textMaxRevByNode.getOrDefault(id, Long.MIN_VALUE);
+                if ((trackPlan(kind, 0, n.textRev, prior) & 4L) == 0L) continue;
+                textMaxRevByNode.put(id, n.textRev);
+                committedTextByNode.put(id, n.text);
+            } else {
+                ScrollTrack t = scrollTracks.get(id);
+                if (t == null) {
+                    t = new ScrollTrack();
+                    scrollTracks.put(id, t);
+                }
+                t.listId = n.listId;
+                t.bindIncarnation = backend.getScrollBindIncarnation(id);
+                if (kind == AmProtocol.VIEW_SCROLL_VIEW) {
+                    t.committedLogicalScrollYQ4 = n.committedScrollYQ4;
+                    continue;
+                }
+                int flags = patch.header.isFullReset() ? 1
+                    : (patch.listWindowUpdated != null && patch.listWindowUpdated.contains(id)) ? 2 : 0;
+                long plan = trackPlan(kind, flags, n.scrollGen, t.scrollGen);
+                if ((plan & 1L) != 0L) {
+                    t.scrollGen = n.scrollGen;
+                    t.lastSampleSeq = 0L;
+                    t.hasPendingScroll = false;
+                }
+                t.jumpSeq = n.jumpSeq;
+                if ((plan & 2L) != 0L) {
+                    t.committedLogicalScrollYQ4 = n.restoreScrollYQ4;
+                    n.committedScrollYQ4 = n.restoreScrollYQ4;
                 }
             }
         }
-        AmProtocol.LongSet lazyIds = reconciler.getCommittedLazyListIds();
-        for (int i = 0, cap = lazyIds.capacity(); !lazyIds.isEmpty() && i < cap; i++) {
-            if (!lazyIds.isSlotOccupied(i)) continue;
-            long id = lazyIds.keyAt(i);
-            AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
-            if (n == null) continue;
-            ScrollTrack t = getOrCreateTrack(id);
-            t.listId = n.listId;
-            t.bindIncarnation = backend.getScrollBindIncarnation(id);
-            if (t.scrollGen != n.scrollGen) {
-                t.scrollGen = n.scrollGen;
-                t.lastSampleSeq = 0L;
-                t.hasPendingScroll = false;
-            }
-            t.jumpSeq = n.jumpSeq;
-            if (isFullReset || (validated.listWindowUpdated != null && validated.listWindowUpdated.contains(id))) {
-                t.committedLogicalScrollYQ4 = n.restoreScrollYQ4;
-                n.committedScrollYQ4 = n.restoreScrollYQ4;
-            }
-        }
-        AmProtocol.LongSet scrollIds = reconciler.getCommittedScrollViewIds();
-        for (int i = 0, cap = scrollIds.capacity(); !scrollIds.isEmpty() && i < cap; i++) {
-            if (!scrollIds.isSlotOccupied(i)) continue;
-            long id = scrollIds.keyAt(i);
-            AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
-            if (n == null) continue;
-            ScrollTrack t = getOrCreateTrack(id);
-            t.listId = n.listId;
-            t.bindIncarnation = backend.getScrollBindIncarnation(id);
-            t.committedLogicalScrollYQ4 = n.committedScrollYQ4;
-        }
-        AmProtocol.LongSet tfIds = reconciler.getCommittedTextFieldIds();
-        for (int i = 0, cap = tfIds.capacity(); !tfIds.isEmpty() && i < cap; i++) {
-            if (!tfIds.isSlotOccupied(i)) continue;
-            long id = tfIds.keyAt(i);
-            AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
-            if (n != null && (!textMaxRevByNode.containsKey(id) || n.textRev >= textMaxRevByNode.getOrDefault(id, 0L))) {
-                textMaxRevByNode.put(id, n.textRev);
-                committedTextByNode.put(id, n.text);
-            }
-        }
-        AmProtocol.LongSet tgIds = reconciler.getCommittedToggleIds();
-        for (int i = 0, cap = tgIds.capacity(); !tgIds.isEmpty() && i < cap; i++) {
-            if (!tgIds.isSlotOccupied(i)) continue;
-            long id = tgIds.keyAt(i);
-            AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
-            if (n != null) committedCheckedByNode.put(id, n.checked ? Boolean.TRUE : Boolean.FALSE);
-        }
+    }
+
+    /** Publish tracking updates before receipts and the backend notification. */
+    private void publishCommit(long gen, AlienViewReconciler.ValidatedPatch validated) {
+        committedMeasureEnvGen = gen;
+        if (validated.header.isFullReset()) clearTrackingTables();
+        else syncIndex(-1, validated.destroyedIds, validated);
+        for (int kind : AlienViewReconciler.TRACKED_KINDS) syncIndex(kind, reconciler.trackedIds(kind), validated);
         consumeCoreReceipts(validated);
         backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq());
@@ -854,7 +842,9 @@ public final class AlienTouchHost implements AutoCloseable {
             long rev = scratchReceipts[pos + 1] & 0xFFFFFFFFL;
             pos += 2;
             long nodeId = reconciler.findTextFieldNodeByFieldId(fieldId);
-            if (nodeId != 0L && rev > getMaxTextRev(nodeId)) textMaxRevByNode.put(nodeId, rev);
+            if (nodeId != 0L && (trackPlan(AmProtocol.VIEW_TEXT_FIELD, 4, rev, getMaxTextRev(nodeId)) & 4L) != 0L) {
+                textMaxRevByNode.put(nodeId, rev);
+            }
         }
         for (int i = 0; i < scrollAckCount && pos + 2 < scratchReceipts.length; i++) {
             long listId = scratchReceipts[pos] & 0xFFFFFFFFL;
@@ -895,7 +885,7 @@ public final class AlienTouchHost implements AutoCloseable {
     private long getMaxTextRev(long nodeId) {
         if (textMaxRevByNode.containsKey(nodeId)) return textMaxRevByNode.getOrDefault(nodeId, 0L);
         AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(nodeId);
-        return (n != null) ? n.textRev : 0L;
+        return n != null ? n.textRev : 0L;
     }
 
     /** Measure the n records am_and_s_ammq validated and unpacked into scratchMeasureRecs (the AMMR header and req ids
