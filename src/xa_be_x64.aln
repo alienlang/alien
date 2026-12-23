@@ -548,8 +548,7 @@
        (let ((nm (xa-air-v-callee-name args)))
          (and (stringp nm)
               (xa-set-has nm " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth ")))))
-;; Single-pass scan for (cons max-stage flags) over a block's instructions;
-;; flags bits: 1=call, 2=alloca, 4=fp.get, 8=switch, 16=direct-tailcall, 32=ctz, 64=store, 128=dt-unsafe, 256=eh, 512=lh.
+;; Scan block -> (cons max-stage flags); bits: 1=call 2=alloca 4=fp.get 8=sw 16=dtail 32=ctz/clz 64=st 128=dt-u 256=eh 512=lh.
 (def- xa-be-x64-scan-blk-frame (insts i n mx fl)
   (if (fx>= i n)
     (cons mx fl)
@@ -573,7 +572,8 @@
                 ((equal op "l.store") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 64)))
                 ((equal op "l.store.wb") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
                 (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
-             ((and (fx= c2 99) (equal op "l.ctz")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 32)))
+             ((and (fx= c2 99) (or (equal op "l.ctz") (equal op "l.clz")))
+              (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 32)))
              ((and (fx= c2 116) (equal op "l.trunc")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1024)))
              ((and (fx= c2 109) (equal op "l.memset")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
              ((and (fx= c2 102) (equal op "l.fp.get")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 4)))
