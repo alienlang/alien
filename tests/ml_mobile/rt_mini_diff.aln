@@ -13,18 +13,16 @@
 
   (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
-  (extern-c c-mini-new "ampk_wb_mini_new" () -> c-ptr)
-  (extern-c c-mini-free "ampk_wb_mini_free" ((e c-ptr)) -> void)
+  (extern-c c-mini-size "ampk_wb_mini_size" () -> u64)
   (extern-c c-mini-init "ampk_wb_mini_init" ((e c-ptr)) -> void)
-  (extern-c c-mini-model "ampk_wb_mini_model" ((e c-ptr)) -> c-ptr)
   (extern-c c-mini-set-role "ampk_wb_mini_set_role" ((e c-ptr) (role u32) (ptr c-ptr) (sz u64)) -> i32)
   (extern-c c-model-meta32 "ampk_wb_model_meta32" ((m c-ptr) (key u32)) -> u32)
   (extern-c c-model-role "ampk_wb_model_role" ((m c-ptr) (role u32)) -> c-ptr)
   (extern-c c-model-role-size "ampk_wb_model_role_size" ((m c-ptr) (role u32)) -> u64)
-  (extern-c c-ip-enabled "ampk_wb_interpose_enabled" () -> i32)
-  (extern-c c-ip-arm "ampk_wb_interpose_arm" ((on i32)) -> void)
-  (extern-c c-ip-total "ampk_wb_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
+  (extern-c c-ip-ctrl "ampk_wb_interpose_ctrl" ((op i32) (ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
 
   ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
   (def k-view-tensor () -> i64 2147483648)
@@ -110,10 +108,10 @@
     0)
 
   ;; Allocate a fresh zeroed white-box mini_env on the C heap.
-  (def mini-new () -> int (!ffi) (c-mini-new))
+  (def mini-new () -> int (!ffi) (c-calloc 1 (c-mini-size)))
 
   ;; Release a white-box mini_env allocated by mini-new.
-  (def mini-free ((e int)) -> i64 (!ffi) (if (= e 0) 0 (progn (c-mini-free e) 0)))
+  (def mini-free ((e int)) -> i64 (!ffi) (if (= e 0) 0 (progn (c-free e) 0)))
 
   ;; Reset mini_env fields, wire internal pointers, and set plan.programs = 1 for a new single-op test case.
   (def mini-init ((e int)) -> i64 (!ffi)
@@ -322,8 +320,8 @@
                 (mini-init e)
                 cur-ok)))))))
 
-  ;; Return pointer to the embedded ampk_model inside mini_env, or 0 if e is NULL.
-  (def mini-model ((e int)) -> int (!ffi) (if (= e 0) 0 (c-mini-model e)))
+  ;; Return pointer to the embedded ampk_model inside mini_env (offsetof(mini_env, m) == 88 pinned in mlm_mini_env.h).
+  (def mini-model ((e int)) -> int (!ffi) (if (= e 0) 0 (ffi-ptr-add e 88)))
 
   ;; Bind a role slot pointer and byte extent inside mini_env; returns non-zero on success.
   (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 (!ffi)
@@ -342,13 +340,13 @@
     (if (or (< role 0) (> role 13)) 0 (c-model-role-size m role)))
 
   ;; Return 1 when alloc_interpose is compiled into the harness binary, else 0.
-  (def ip-enabled () -> i64 (!ffi) (c-ip-enabled))
+  (def ip-enabled () -> i64 (!ffi) (if (not (= (c-ip-ctrl 0 0 0 0) 0)) 1 0))
 
   ;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
-  (def ip-arm ((on i64)) -> i64 (!ffi) (progn (c-ip-arm on) 0))
+  (def ip-arm ((on i64)) -> i64 (!ffi) (progn (c-ip-ctrl (if (not (fx= on 0)) 1 2) 0 0 0) 0))
 
   ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
-  (def ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (c-ip-total ca cm ct))
+  (def ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (c-ip-ctrl 3 ca cm ct))
 
   ;; Read exactly want bytes from fd starting at off via pread(2); returns true iff all bytes were read.
   (def- pread-all-loop ((fd i64) (buf int) (off i64) (rem i64)) -> bool (!ffi)

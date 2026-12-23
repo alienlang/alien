@@ -22,7 +22,6 @@ extern int alien_lib_shutdown(void);
 extern float alien_q8_0_dot_row(const uint8_t *w, const uint8_t *a, int64_t nb);
 extern float alien_q8_0_dot_row_nocopy(const uint8_t *w, const uint8_t *a, int64_t nb);
 extern float alien_q8_0_dot_row_i32(const uint8_t *w, const uint8_t *a, int64_t nb);
-extern int64_t alien_q8_0_max_nb_i32(void);
 extern int64_t alien_q8_0_gemv(const uint8_t *w, const uint8_t *a, int64_t m, int64_t nb, float *out);
 extern int64_t alien_q8_0_gemv_nocopy(const uint8_t *w, const uint8_t *a, int64_t m, int64_t nb, float *out);
 extern int64_t alien_q8_0_noop(int64_t x);
@@ -73,55 +72,32 @@ static uint64_t now_ns(void) {
 
 static uint64_t d2u(double d) { uint64_t u = 0; AMPK_MEMCPY(&u, &d, 8); return u; }
 
-int32_t w7b_init(void);
-int32_t w7b_shut(void);
-int32_t w7b_is_nolibc(void);
-int32_t w7b_arch_kind(void);
-const void *w7b_find_tier(const char *name);
-const char *w7b_tier_name(const void *t);
-int32_t w7b_tier_has_dot(const void *t);
-int64_t w7b_read_file(const char *path, void *out_ptr8);
-void w7b_copy_bytes(void *dst, const void *src, uint64_t n);
+int32_t w7b_lib_ctrl(int32_t op);
+int32_t w7b_arch_flags(void);
 uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, int64_t nb);
-int64_t w7b_gemv(int32_t kind, const void *w, const void *a, int64_t m, int64_t nb, void *out);
 void w7b_bracket_enter(int32_t hostile, void *out_regs32);
 void w7b_bracket_leave(void *out_regs32);
 void w7b_fenv_set(uint64_t mode);
 void w7b_fenv_reset(void);
-uint64_t w7b_bench_resident_bits(const void *w, const void *a, int64_t m, int64_t nb, int64_t iters, int64_t mode);
 uint64_t w7b_bench_loop(int32_t kind, const void *t, const void *w, const void *a, uint64_t m, uint64_t nb,
                         uint64_t iters, void *out_f, void *out_sum8);
 
-int32_t w7b_init(void) { return alien_lib_init(); }
-int32_t w7b_shut(void) { return alien_lib_shutdown(); }
-int32_t w7b_is_nolibc(void) {
-#if defined(AMPK_NOLIBC)
-    return 1;
-#else
-    return 0;
-#endif
-}
-int32_t w7b_arch_kind(void) {
+int32_t w7b_lib_ctrl(int32_t op) { return op ? alien_lib_shutdown() : alien_lib_init(); }
+/* Bits 0..1 = arch (0=x64, 1=a64, 2=other), bit 2 = AMPK_NOLIBC. */
+int32_t w7b_arch_flags(void) {
+    int32_t f =
 #if defined(__x86_64__)
-    return 0;
+        0
 #elif defined(__aarch64__)
-    return 1;
+        1
 #else
-    return 2;
+        2
 #endif
-}
-const void *w7b_find_tier(const char *name) { return (const void *)ampk_find_tier(name); }
-const char *w7b_tier_name(const void *t) { return t && ((const ampk_tier *)t)->name ? ((const ampk_tier *)t)->name : ""; }
-int32_t w7b_tier_has_dot(const void *t) { return (t && ((const ampk_tier *)t)->dot_q8_0 != 0) ? 1 : 0; }
-int64_t w7b_read_file(const char *path, void *out_ptr8) {
-    char *p = 0;
-    long n = hx_read_file(path, &p);
-    *(void **)out_ptr8 = (void *)p;
-    return (int64_t)n;
-}
-void w7b_copy_bytes(void *dst, const void *src, uint64_t n) {
-    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
-    for (uint64_t i = 0; i < n; i++) d[i] = s[i];
+        ;
+#if defined(AMPK_NOLIBC)
+    f |= 4;
+#endif
+    return f;
 }
 uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, int64_t nb) {
     const uint8_t *wb = (const uint8_t *)w, *ab = (const uint8_t *)a;
@@ -129,11 +105,6 @@ uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, 
     if (kind == 1) return ampk_f32_bits(alien_q8_0_dot_row(wb, ab, nb));
     if (kind == 2) return ampk_f32_bits(alien_q8_0_dot_row_nocopy(wb, ab, nb));
     return ampk_f32_bits(alien_q8_0_dot_row_i32(wb, ab, nb));
-}
-int64_t w7b_gemv(int32_t kind, const void *w, const void *a, int64_t m, int64_t nb, void *out) {
-    const uint8_t *wb = (const uint8_t *)w, *ab = (const uint8_t *)a;
-    return kind == 0 ? alien_q8_0_gemv(wb, ab, m, nb, (float *)out)
-                     : alien_q8_0_gemv_nocopy(wb, ab, m, nb, (float *)out);
 }
 /* Saved caller environment for the w7b_bracket_enter/leave halves. The full W7P1 parity suite (pack, GEMV
  * and ABI guards) runs between them; every kernel call is an out-of-line call into another translation unit. */
@@ -168,9 +139,6 @@ void w7b_fenv_reset(void) {
 #if !defined(HX_NO_FENV)
     hx_fenv_set(HX_CONTRACT_CONTROL, 0);
 #endif
-}
-uint64_t w7b_bench_resident_bits(const void *w, const void *a, int64_t m, int64_t nb, int64_t iters, int64_t mode) {
-    return d2u(alien_q8_0_bench_resident((const uint8_t *)w, (const uint8_t *)a, m, nb, iters, mode));
 }
 uint64_t w7b_bench_loop(int32_t kind, const void *t, const void *w, const void *a, uint64_t m, uint64_t nb,
                         uint64_t iters, void *out_f, void *out_sum8) {

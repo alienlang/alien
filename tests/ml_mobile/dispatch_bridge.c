@@ -3,21 +3,13 @@
 #include "harness_io.h"
 #include "ampk_kernels.h"
 
-static _Alignas(16) uint8_t g_dt_arena[2u << 20];
-static size_t g_dt_top = 0u;
-
-void *dt_alloc(uint32_t bytes);
-void dt_set_ptr(void *ap, int32_t idx, const void *p);
 int32_t dt_target_kind(void);
+int32_t dt_ptr_size(void);
+const void *dt_scalar_tier(void);
 int32_t dt_detect_feats(void);
 const void *dt_select_detected(void);
 const void *dt_select_forced(int32_t mask);
-const void *dt_find_tier(const char *name);
-const void *dt_scalar_tier(void);
-const char *dt_tier_name(const void *t);
-int32_t dt_has_op(const void *t, int32_t op);
 int32_t dt_tier_supported(const void *t, int32_t mask);
-uint64_t dt_tier_slot(const void *t, int32_t slot);
 int32_t dt_sym_count(void);
 const char *dt_sym_name(int32_t i);
 uint64_t dt_sym_addr(int32_t i);
@@ -34,14 +26,6 @@ void dt_dot_qk_mt(const void *t, int32_t is_q6, const void *h, uint32_t hs, cons
 void dt_dot_qk_4r(const void *t, int32_t is_q6, const void *h, uint32_t hs, uint32_t hrs, const void *q, uint32_t qs,
                   uint32_t qrs, uint32_t nrg, const void *ap, uint32_t m, uint32_t nb, void *out);
 
-void *dt_alloc(uint32_t bytes) {
-    size_t n = ((size_t)bytes + 15u) & ~(size_t)15u;
-    if (n > sizeof(g_dt_arena) - g_dt_top) return NULL;
-    void *p = g_dt_arena + g_dt_top;
-    g_dt_top += n;
-    return p;
-}
-void dt_set_ptr(void *ap, int32_t idx, const void *p) { ((const void **)ap)[idx] = p; }
 int32_t dt_target_kind(void) {
 #if defined(__aarch64__)
     return 1;
@@ -53,6 +37,8 @@ int32_t dt_target_kind(void) {
     return 0;
 #endif
 }
+int32_t dt_ptr_size(void) { return (int32_t)sizeof(void *); }
+const void *dt_scalar_tier(void) { return (const void *)&ampk_tier_scalar; }
 int32_t dt_detect_feats(void) {
     ampk_cpu_features f = ampk_cpu_detect();
     return (f.dotprod ? 1 : 0) | (f.i8mm ? 2 : 0);
@@ -63,18 +49,6 @@ const void *dt_select_forced(int32_t mask) {
     unsigned long h2 = (mask & 2) ? AMPK_HWCAP2_I8MM : 0ul;
     return (const void *)ampk_select_tier(ampk_cpu_from_hwcap(h1, h2));
 }
-const void *dt_find_tier(const char *name) { return (const void *)ampk_find_tier(name); }
-const void *dt_scalar_tier(void) { return (const void *)&ampk_tier_scalar; }
-const char *dt_tier_name(const void *t) { return (t && ((const ampk_tier *)t)->name) ? ((const ampk_tier *)t)->name : "(none)"; }
-int32_t dt_has_op(const void *t, int32_t op) {
-    const ampk_tier *p = (const ampk_tier *)t;
-    if (!p) return 0;
-    if (op == 0) return p->dot_q8_0_l2_rg != NULL;
-    if (op == 1) return p->dot_q8_0_4r != NULL;
-    if (op == 2) return p->dot_q4_k_4r != NULL;
-    if (op == 3) return p->dot_q6_k_4r != NULL;
-    return 0;
-}
 /* Raw ampk_tier_supported probe for tier t (NULL allowed) under hwcap mask bit 0 = ASIMDDP, bit 1 = I8MM; the
  * expected feature matrix lives in rt_dispatch_core.aln. */
 int32_t dt_tier_supported(const void *t, int32_t mask) {
@@ -83,21 +57,6 @@ int32_t dt_tier_supported(const void *t, int32_t mask) {
     return ampk_tier_supported((const ampk_tier *)t, ampk_cpu_from_hwcap(h1, h2)) ? 1 : 0;
 }
 #define DT_FN(f) ((void (*)(void))(f))
-#define DT_U(f) ((uint64_t)(uintptr_t)DT_FN(f))
-/* Raw vtable probe: the address of tier slot 0..20 in ampk_tier field order (0 when NULL or out of range). */
-uint64_t dt_tier_slot(const void *t, int32_t slot) {
-    const ampk_tier *p = (const ampk_tier *)t;
-    switch (slot) {
-    case 0: return DT_U(p->quant_a8_32);     case 1: return DT_U(p->quant_a8_256);    case 2: return DT_U(p->dot_q8_0);
-    case 3: return DT_U(p->dot_q8_0_4r);     case 4: return DT_U(p->dot_q4_0);        case 5: return DT_U(p->dot_q8_0_l1);
-    case 6: return DT_U(p->dot_q8_0_l1_mt);  case 7: return DT_U(p->dot_q4_0_l1);     case 8: return DT_U(p->dot_q4_0_l1_mt);
-    case 9: return DT_U(p->dot_q8_0_l2);     case 10: return DT_U(p->dot_q8_0_l2_rg); case 11: return DT_U(p->dot_q4_0_l2);
-    case 12: return DT_U(p->dot_q4_k);       case 13: return DT_U(p->dot_q4_k_l3);    case 14: return DT_U(p->dot_q4_k_mt);
-    case 15: return DT_U(p->dot_q6_k);       case 16: return DT_U(p->dot_q6_k_l3);    case 17: return DT_U(p->dot_q6_k_mt);
-    case 18: return DT_U(p->dot_q4_k_4r);    case 19: return DT_U(p->dot_q6_k_4r);    case 20: return DT_U(p->dot_f32);
-    default: return 0u;
-    }
-}
 /* Symbol table (name, address) of every kernel compiled into this build, so rt_dispatch_core.aln resolves the
  * expected function of each tier slot by name; the expected tables themselves live in Alien. */
 typedef struct { const char *name; void (*fn)(void); } dt_sym;

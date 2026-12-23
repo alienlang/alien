@@ -43,30 +43,39 @@ int ampk_bench_sampler_stop(void *h, uint64_t *out_peak);
 uint64_t ampk_bench_mono_ns(void);
 void ampk_bench_snap_paging(int64_t *out_ru4, uint64_t *out_ap5);
 uint32_t ampk_bench_read_p_cap(const char *path);
-int ampk_bench_open(const char *path, uint32_t threads, uint32_t weights, uint32_t backend, uint32_t metal_policy,
-                    const char *force_tier, uint64_t ceiling, uint32_t disable_pinning, void **out_m, char *err_buf,
-                    size_t err_cap);
-int ampk_bench_sample_greedy(void *m, int32_t *out_tok);
+int32_t ampk_bench_is_physical_ios(void);
 
-_Static_assert(AMPK_OK == 0, "AMPK_OK ABI pin");
-_Static_assert(sizeof(ampk_err) <= 32u, "ampk_err size pin");
-_Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_WEIGHTS_MAP == 1, "AMPK_WEIGHTS ABI pin");
-_Static_assert(AMPK_BACKEND_AUTO == 0 && AMPK_BACKEND_CPU == 1 && AMPK_BACKEND_METAL_PREFERRED == 2 &&
-                   AMPK_BACKEND_METAL_REQUIRED == 3,
-               "AMPK_BACKEND ABI pin");
-_Static_assert(AMPK_METAL_POLICY_ANY == 0 && AMPK_METAL_POLICY_STRICT_ONLY == 1, "AMPK_METAL_POLICY ABI pin");
-_Static_assert(AMPK_MTL_PROF_NONE == 0 && AMPK_MTL_PROF_STRICT == 1 && AMPK_MTL_PROF_FTZ_V1 == 2,
-               "AMPK_MTL_PROF ABI pin");
+_Static_assert(AMPK_OK == 0 && sizeof(ampk_err) == 16u && offsetof(ampk_err, message) == 8u, "ampk_err ABI pin");
+_Static_assert(sizeof(ampk_open_opts) == 64u && offsetof(ampk_open_opts, weights) == 0u &&
+               offsetof(ampk_open_opts, threads) == 8u && offsetof(ampk_open_opts, backend) == 12u &&
+               offsetof(ampk_open_opts, memory_ceiling) == 16u &&
+               offsetof(ampk_open_opts, disable_avail_check) == 32u &&
+               offsetof(ampk_open_opts, disable_thread_pinning) == 36u &&
+               offsetof(ampk_open_opts, force_tier) == 48u &&
+               offsetof(ampk_open_opts, metal_profile_policy) == 56u,
+               "ampk_open_opts ABI pin");
+_Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperature) == 0u &&
+               offsetof(ampk_sampling, top_k) == 8u && offsetof(ampk_sampling, top_p) == 16u &&
+               offsetof(ampk_sampling, min_p) == 24u && offsetof(ampk_sampling, repetition_penalty) == 32u &&
+               offsetof(ampk_sampling, seed) == 40u,
+               "ampk_sampling ABI pin");
+_Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_WEIGHTS_MAP == 1 &&
+               AMPK_BACKEND_AUTO == 0 && AMPK_BACKEND_CPU == 1 && AMPK_BACKEND_METAL_PREFERRED == 2 &&
+               AMPK_BACKEND_METAL_REQUIRED == 3 && AMPK_METAL_POLICY_ANY == 0 && AMPK_METAL_POLICY_STRICT_ONLY == 1 &&
+               AMPK_MTL_PROF_NONE == 0 && AMPK_MTL_PROF_STRICT == 1 && AMPK_MTL_PROF_FTZ_V1 == 2,
+               "AMPK enum ABI pin");
 
-/* Compile-time signature pins matching the direct extern-c declarations in ampk_bench_driver.aln. */
+/* Compile-time signature pins matching all 8 direct extern-c declarations in ampk_bench_driver.aln. */
 static void ampk_bench_abi_pins(void) {
+    int (*p_opn)(const char *, const ampk_open_opts *, ampk_model **, ampk_err *) = ampk_open_path;
+    int (*p_smp)(ampk_model *, const ampk_sampling *, int32_t *, ampk_err *) = ampk_sample;
     int (*p_pre)(ampk_model *, const int32_t *, int32_t, ampk_err *) = ampk_prefill;
     int (*p_app)(ampk_model *, int32_t, ampk_err *) = ampk_append;
     int (*p_rst)(ampk_model *, int32_t, ampk_err *) = ampk_reset;
     const float *(*p_log)(const ampk_model *, int32_t *) = ampk_logits;
     uint32_t (*p_prf)(const ampk_model *) = ampk_metal_active_profile;
     void (*p_cls)(ampk_model *) = ampk_close;
-    (void)p_pre; (void)p_app; (void)p_rst; (void)p_log; (void)p_prf; (void)p_cls;
+    (void)p_opn; (void)p_smp; (void)p_pre; (void)p_app; (void)p_rst; (void)p_log; (void)p_prf; (void)p_cls;
 }
 #endif
 
@@ -257,49 +266,13 @@ uint32_t ampk_bench_read_p_cap(const char *path) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
-static int is_physical_ios(void) {
+int32_t ampk_bench_is_physical_ios(void) {
 #if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && \
     !(defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
     return 1;
 #else
     return 0;
 #endif
-}
-
-int ampk_bench_open(const char *path, uint32_t threads, uint32_t weights, uint32_t backend, uint32_t metal_policy,
-                    const char *force_tier, uint64_t ceiling, uint32_t disable_pinning, void **out_m, char *err_buf,
-                    size_t err_cap) {
-    if (out_m) *out_m = NULL;
-    if (!path || !out_m) return AMPK_ERR_ARG;
-    ampk_open_opts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.threads = threads;
-    opts.weights = weights;
-    opts.backend = backend;
-    opts.metal_profile_policy = metal_policy;
-    opts.force_tier = (force_tier && force_tier[0] != '\0') ? force_tier : NULL;
-    opts.memory_ceiling = ceiling;
-    opts.disable_thread_pinning = disable_pinning ? 1u : 0u;
-    opts.disable_avail_check = is_physical_ios() ? 0u : 1u;
-    ampk_model *m = NULL;
-    ampk_err err = {0, NULL};
-    int rc = ampk_open_path(path, &opts, &m, &err);
-    *out_m = (void *)m;
-    if (rc != AMPK_OK && err_buf && err_cap > 0u) {
-        const char *msg = err.message ? err.message : "unknown";
-        size_t n = strlen(msg);
-        if (n >= err_cap) n = err_cap - 1u;
-        memcpy(err_buf, msg, n);
-        err_buf[n] = '\0';
-    }
-    return rc;
-}
-
-int ampk_bench_sample_greedy(void *m, int32_t *out_tok) {
-    if (!m || !out_tok) return AMPK_ERR_ARG;
-    ampk_sampling samp = {0.0, 0, 1.0, 0.0, 1.0, 0u};
-    ampk_err err = {0, NULL};
-    return ampk_sample((ampk_model *)m, &samp, out_tok, &err);
 }
 #endif
 

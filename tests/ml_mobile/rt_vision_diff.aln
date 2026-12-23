@@ -8,8 +8,35 @@
   (export cmd-diff-ops)
 
   (extern-c c-vis-exec-raw "ampk_wb_vis_exec_op" ((e c-ptr)) -> i32)
-  (extern-c c-vis-resize "ampk_wb_vis_resize"
-            ((arch u32) (s u32) (rgb c-ptr) (w u32) (h u32) (stride u32) (out c-ptr)) -> i32)
+  (extern-c c-vis-ws-size "ampk_wb_vis_ws_size" ((s u32)) -> u64)
+  (extern-c c-vis-resize-raw "ampk_vis_resize"
+            ((arch u32) (s u32) (ws c-ptr) (ws-sz u64) (row c-ptr) (ctx c-ptr)
+             (w u32) (h u32) (out c-ptr)) -> i32)
+
+  ;; Callback returning base + y * stride from 16-byte row context {base, stride}.
+  (def- vis-row-cb ((ctx int) (y i64) (scratch int)) -> int (!ffi)
+    (ffi-ptr-add (ffi-read-ptr ctx 0) (fx* y (ffi-read-i64 ctx 8))))
+
+  ;; Bounds-check and run ampk_vis_resize with Pure-Alien workspace and row callback.
+  (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!ffi)
+    (if (or (= rgb 0) (= out 0) (fx<= s 0) (fx> s 4096) (fx<= w 0) (fx<= h 0)
+            (fx> w 4096) (fx> h 4096) (fx< stride (fx* 3 w)) (fx> stride 1048576))
+      (md/k-err-arg)
+      (let ((wsz (c-vis-ws-size s)))
+        (if (<= wsz 0)
+          (md/k-err-arg)
+          (let ((ws (fc/xalloc wsz)) (ctx (fc/xalloc 16)))
+            (if (or (= ws 0) (= ctx 0))
+              (progn (fc/xfree ctx) (fc/xfree ws) 3)
+              (progn
+                (ffi-write-ptr ctx 0 rgb)
+                (ffi-write-i64 ctx 8 stride)
+                (let ((rc (c-vis-resize-raw arch s ws wsz
+                                            (ffi-callback vis-row-cb ((ctx c-ptr) (y u32) (scratch c-ptr)) -> c-ptr)
+                                            ctx w h out)))
+                  (fc/xfree ctx)
+                  (fc/xfree ws)
+                  rc))))))))
 
   ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
   (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)

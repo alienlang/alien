@@ -18,46 +18,18 @@ static uint8_t g_rank_bmp[16384u];
 static ampk_trie_node g_trie[32768u];
 static uint32_t g_vocab_idx[8192u];
 static _Alignas(16) uint8_t g_scratch[AMPK_TOKENIZER_SCRATCH_BYTES];
-static int32_t g_out[AMPK_TOKENIZER_INPUT_CAP];
-static uint8_t g_big[AMPK_TOKENIZER_INPUT_CAP + 2u];
-static uint8_t g_exp_bytes[AMPK_TOKENIZER_INPUT_CAP];
-static int32_t g_ov[2];
 static ampk_model g_model;
 static ampk_err g_err;
-static int32_t g_out_n;
-static const uint8_t *g_tb_p;
-static size_t g_tb_l;
-static void *g_file_p;
 
-void *tk_buf(int32_t id);
-int64_t tk_read_file(const char *path);
 int32_t tk_setup_model(uint32_t fam, uint32_t vocab, uint32_t merges, uint32_t sp_bytes,
                        const void *tok_sec, uint32_t tok_len, int32_t expect_valid);
 const char *tk_err_msg(void);
-int32_t tk_tokenize(const void *text, uint32_t tlen, uint32_t flags, void *out, int32_t cap);
-int32_t tk_token_bytes(int32_t tok_id);
+int32_t tk_tokenize(const void *text, uint32_t tlen, uint32_t flags, void *out, int32_t cap, void *out_n);
+const void *tk_token_bytes(int32_t tok_id, void *out_len4, void *out_rc4);
+const void *tk_trie_ptr(void);
 int32_t tk_info(int32_t field);
-int32_t tk_byte_tok(int32_t b);
-int32_t tk_has_interpose(void);
-void tk_ip_arm(int32_t on);
-uint64_t tk_ip_total(void);
-int32_t tk_is_32bit(void);
+int64_t tk_ip_ctrl(int32_t op);
 
-void *tk_buf(int32_t id) {
-    if (id == 0) return g_out;
-    if (id == 1) return g_big;
-    if (id == 2) return g_exp_bytes;
-    if (id == 3) return g_ov;
-    if (id == 4) return &g_out_n;
-    if (id == 5) return (void *)g_tb_p;
-    if (id == 6) return (void *)(uintptr_t)g_tb_l;
-    if (id == 7) return g_file_p;
-    if (id == 8) return (void *)g_model.tok.trie;
-    return NULL;
-}
-int64_t tk_read_file(const char *path) {
-    char *p = NULL; long n = hx_read_file(path, &p); g_file_p = p; return (int64_t)n;
-}
 int32_t tk_setup_model(uint32_t fam, uint32_t vocab, uint32_t merges, uint32_t sp_bytes,
                        const void *tok_sec, uint32_t tok_len, int32_t expect_valid) {
     AMPK_MEMSET(&g_model, 0, sizeof(g_model));
@@ -84,42 +56,31 @@ int32_t tk_setup_model(uint32_t fam, uint32_t vocab, uint32_t merges, uint32_t s
     return 0;
 }
 const char *tk_err_msg(void) { return g_err.message ? g_err.message : ""; }
-int32_t tk_tokenize(const void *text, uint32_t tlen, uint32_t flags, void *out, int32_t cap) {
+int32_t tk_tokenize(const void *text, uint32_t tlen, uint32_t flags, void *out, int32_t cap, void *out_n) {
     g_err = (ampk_err){0, NULL};
-    return ampk_tokenize(&g_model, (const uint8_t *)text, (size_t)tlen, flags, (int32_t *)out, cap, &g_out_n, &g_err);
+    return ampk_tokenize(&g_model, (const uint8_t *)text, (size_t)tlen, flags,
+                         (int32_t *)out, cap, (int32_t *)out_n, &g_err);
 }
-int32_t tk_token_bytes(int32_t tok_id) {
-    g_tb_p = NULL; g_tb_l = 0u;
-    return ampk_token_bytes(&g_model, tok_id, &g_tb_p, &g_tb_l);
+const void *tk_token_bytes(int32_t tok_id, void *out_len4, void *out_rc4) {
+    const uint8_t *p = NULL; size_t l = 0u;
+    *(int32_t *)out_rc4 = (int32_t)ampk_token_bytes(&g_model, tok_id, &p, &l);
+    *(uint32_t *)out_len4 = (uint32_t)l;
+    return p;
 }
+const void *tk_trie_ptr(void) { return g_model.tok.trie; }
 int32_t tk_info(int32_t field) {
+    if (field >= 16) return g_model.tok.byte_tok[(field - 16) & 255];
     if (field == 0) return (int32_t)g_model.tok.family;
     if (field == 1) return (int32_t)g_model.tok.has_user_defined;
-    if (field == 2) return (int32_t)g_model.tok.trie_nodes;
-    if (field == 3) return (int32_t)g_tb_l;
-    return 0;
+    return (int32_t)g_model.tok.trie_nodes;
 }
-int32_t tk_byte_tok(int32_t b) { return g_model.tok.byte_tok[b & 255]; }
-int32_t tk_has_interpose(void) {
+int64_t tk_ip_ctrl(int32_t op) {
 #if defined(AMPK_HAVE_INTERPOSE)
-    return 1;
-#else
-    return 0;
-#endif
-}
-void tk_ip_arm(int32_t on) {
-#if defined(AMPK_HAVE_INTERPOSE)
-    ampk_interpose_arm(on);
-#else
-    (void)on;
-#endif
-}
-uint64_t tk_ip_total(void) {
-#if defined(AMPK_HAVE_INTERPOSE)
+    if (op == 0) return 1;
+    if (op == 1 || op == 2) { ampk_interpose_arm(op == 1 ? 1 : 0); return 0; }
     uint64_t na = 0, nm = 0, nt = 0;
-    return ampk_interpose_total(&na, &nm, &nt);
+    return (int64_t)ampk_interpose_total(&na, &nm, &nt);
 #else
-    return 0u;
+    (void)op; return 0;
 #endif
 }
-int32_t tk_is_32bit(void) { return ((size_t)0x40000001u > SIZE_MAX / sizeof(int32_t)) ? 1 : 0; }
