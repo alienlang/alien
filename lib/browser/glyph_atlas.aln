@@ -250,18 +250,17 @@
                         (fxshr (fx+ (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) rnd) 8)
                         (fxshr (fx+ (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) rnd) 8))))))
 
-  ;; Clipped single-cell scaled square fill for edge-straddling or translucent 3x5 glyphs.
-  (def- fill-cell-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
-                            (x0 i64) (y0 i64) (sc i64) (dy i64) (dx i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
-    (cond
-      ((fx>= dy sc) buf)
-      ((fx>= dx sc) (fill-cell-clipped! buf w cx0 cy0 cx1 cy1 x0 y0 sc (fx+ dy 1) 0 rr gg bb aa))
-      (t
-       (let* ((x (fx+ x0 dx)) (y (fx+ y0 dy))
-              ((b1 !u8-vec)
-               (if (or (fx< x cx0) (fx>= x cx1) (fx< y cy0) (fx>= y cy1)) buf
-                 (blend-px! buf (fxshl (fx+ (fx* y w) x) 2) rr gg bb aa 0))))
-         (fill-cell-clipped! b1 w cx0 cy0 cx1 cy1 x0 y0 sc dy (fx+ dx 1) rr gg bb aa)))))
+  ;; Inner pre-clipped horizontal row fill for `fill-cell-clipped!`: opaque u32 store or alpha blend.
+  (def- fill-cell-row! ((buf !u8-vec) (off i64) (end i64) (px i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (if (fx>= off end) buf (fill-cell-row! (if (fx= aa 255) (u8-vec-set-u32 buf off px) (blend-px! buf off rr gg bb aa 0)) (fx+ off 4) end px rr gg bb aa)))
+  ;; Pre-clipped row loop over `y in [y0, y1)` filling `x in [x0, x1)` (zero per-pixel clip tests).
+  (def- fill-cell-rows! ((buf !u8-vec) (stride i64) (off i64) (w4 i64) (rem i64) (px i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (if (fx<= rem 0) buf (fill-cell-rows! (fill-cell-row! buf off (fx+ off w4) px rr gg bb aa) stride (fx+ off stride) w4 (fx- rem 1) px rr gg bb aa)))
+  ;; Clipped single-cell scaled square fill: clips `[x0, x0+sc) x [y0, y0+sc)` once against `[cx0, cx1) x [cy0, cy1)`.
+  (def- fill-cell-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (x0 i64) (y0 i64) (sc i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (let ((e (fx+ x0 sc))) (if (fx< e cx1) e cx1))) (ay0 (if (fx> y0 cy0) y0 cy0)) (ay1 (let ((e (fx+ y0 sc))) (if (fx< e cy1) e cy1))))
+      (if (or (fx>= ax0 ax1) (fx>= ay0 ay1)) buf
+        (fill-cell-rows! buf (fxshl w 2) (fxshl (fx+ (fx* ay0 w) ax0) 2) (fxshl (fx- ax1 ax0) 2) (fx- ay1 ay0) (if (fx= aa 255) (pack-rgb-u32 rr gg bb) 0) rr gg bb aa))))
 
   ;; Clipped 3x5 glyph loop for edge-straddling or alpha<255 glyphs.
   (def- draw-glyph-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
@@ -274,7 +273,7 @@
        (let* ((bit (fx- 14 (fx+ (fx* r0 3) c0)))
               ((b1 !u8-vec) (if (not (fx= (fxand (fxshr mask bit) 1) 0))
                               (fill-cell-clipped! buf w cx0 cy0 cx1 cy1 (fx+ gx (fx* c0 sc)) (fx+ gy (fx* r0 sc))
-                                sc 0 0 rr gg bb aa)
+                                sc rr gg bb aa)
                               buf)))
          (draw-glyph-clipped! b1 w cx0 cy0 cx1 cy1 mask gx gy sc r0 (fx+ c0 1) rr gg bb aa)))))
 

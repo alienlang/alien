@@ -48,7 +48,7 @@
   (def- url-attr? ((k str)) -> bool
     (lim/tbl-has? ";src;srcset;href;action;formaction;xlink:href;poster;data;" k))
   ;; Out-of-line monomorphic `(map str str)` helpers for `legacy_parse`.
-  (def- lp-gs ((m (map str str)) (k str)) -> str (get-or m k ""))
+  (def- lp-gs ((m (map str str)) (k str)) -> str (let ((v (get m k))) (if (null v) "" v)))
   ;; Out-of-line `(put (map str str) k v)` insertion.
   (def- lp-ps ((m (map str str)) (k str) (v str)) -> (map str str) (put m k v))
   ;; Filter HTML attributes: strip on* inline handlers and <a ping>, record blocked sinks & external URLs (M10 fix).

@@ -776,33 +776,27 @@
       ((not (f64= (f64-vec-ref delta (fx+ di 2)) z)) (fx+ di 2))
       (t (fx+ di 3))))
 
-  ;; 4-wide #505-BCE scan of delta[di .. end) (zero XMM register copies; resolves hit inline).
+  ;; 4-wide bitwise #505-BCE scan of delta[di .. end) using f64->bits (0 FP mul/add, exact for +-0.0/subnormals/NaN).
   (def- find-nz-4 ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
     (if (fx>= (fx+ di 3) end)
       (find-nz-1 delta di end z)
-      (let* ((d0 (f64-vec-ref delta di)) (d1 (f64-vec-ref delta (fx+ di 1)))
-             (d2 (f64-vec-ref delta (fx+ di 2))) (d3 (f64-vec-ref delta (fx+ di 3))))
-        (if (f64= (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))) z)
+      (let ((b0 (u64-or (u64-or (f64->bits (f64-vec-ref delta di)) (f64->bits (f64-vec-ref delta (fx+ di 1))))
+                        (u64-or (f64->bits (f64-vec-ref delta (fx+ di 2))) (f64->bits (f64-vec-ref delta (fx+ di 3)))))))
+        (if (u64= (u64-shl b0 1) 0)
           (find-nz-4 delta (fx+ di 4) end z)
           (find-nz-hit4 delta di z)))))
 
-  ;; 8-wide #505-BCE scan of delta[di .. end) with precomputed end7 = end - 7 (zero per-iter di+7 add or end spill).
+  ;; 8-wide sequential bitwise #505-BCE scan of delta[di .. end) using f64->bits (0 FP ops, 0 stack spills!).
   (def- find-nz-8 ((delta &f64-vec) (di i64) (end7 i64) (end i64) (z f64)) -> i64
     (if (fx>= di end7)
       (find-nz-4 delta di end z)
-      (let* ((d0 (f64-vec-ref delta di))
-             (d1 (f64-vec-ref delta (fx+ di 1)))
-             (d2 (f64-vec-ref delta (fx+ di 2)))
-             (d3 (f64-vec-ref delta (fx+ di 3)))
-             (s0 (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))))
-             (d4 (f64-vec-ref delta (fx+ di 4)))
-             (d5 (f64-vec-ref delta (fx+ di 5)))
-             (d6 (f64-vec-ref delta (fx+ di 6)))
-             (d7 (f64-vec-ref delta (fx+ di 7)))
-             (s1 (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7)))))
+      (let* ((a0 (u64-or (f64->bits (f64-vec-ref delta di)) (f64->bits (f64-vec-ref delta (fx+ di 1)))))
+             (a1 (u64-or (u64-or a0 (f64->bits (f64-vec-ref delta (fx+ di 2)))) (f64->bits (f64-vec-ref delta (fx+ di 3)))))
+             (a2 (u64-or (u64-or a1 (f64->bits (f64-vec-ref delta (fx+ di 4)))) (f64->bits (f64-vec-ref delta (fx+ di 5)))))
+             (a3 (u64-or (u64-or a2 (f64->bits (f64-vec-ref delta (fx+ di 6)))) (f64->bits (f64-vec-ref delta (fx+ di 7))))))
         (cond
-          ((f64= (f64+ s0 s1) z) (find-nz-8 delta (fx+ di 8) end7 end z))
-          ((not (f64= s0 z)) (find-nz-hit4 delta di z))
+          ((u64= (u64-shl a3 1) 0) (find-nz-8 delta (fx+ di 8) end7 end z))
+          ((not (u64= (u64-shl a1 1) 0)) (find-nz-hit4 delta di z))
           (t (find-nz-hit4 delta (fx+ di 4) z))))))
 
   ;; Dispatches delta[di .. end) non-zero scan with thresholds matching find-nz-8 (>=24) and find-nz-4 (>=12) BCE guards.
@@ -851,14 +845,14 @@
        (blend-rbg ,dp (fxand bcp 4294967295) (fxand (fxshr bcp 32) 65535) (fxshr bcp 48))))
 
   ;; Module-private closed-world SIMD kernels (zero cross-module tag-check prologues on hot spans).
-  ;; Packs m pairs of opaque i32 pixels px[pi + 2k .. pi + 2k + 1] into 64-bit i64-vec tmp[0..m) (#505 BCE).
+  ;; Packs m pairs of opaque i32 pixels px[pi + 2k .. pi + 2k + 1] into 64-bit i64-vec tmp[0..m) (unboxed u64 + #505 BCE).
   (def- pack-px32-64! ((tmp !i64-vec) (px &i32-vec) (pi i64) (k i64) (m i64)) -> !i64-vec
     (if (fx>= k m)
       tmp
       (let* ((j (fx+ pi (fxshl k 1)))
-             (p0 (fxand (i32-vec-ref px j) 4294967295))
-             (p1 (fxshl (i32-vec-ref px (fx+ j 1)) 32)))
-        (pack-px32-64! (i64-vec-set tmp k (fxor p0 p1)) px pi (fx+ k 1) m))))
+             (p0 (u64-and (i32-vec-ref px j) 4294967295))
+             (p1 (u64-shl (i32-vec-ref px (fx+ j 1)) 32)))
+        (pack-px32-64! (i64-vec-set tmp k (u64->i64 (u64-or p0 p1))) px pi (fx+ k 1) m))))
 
   ;; Unpacks m 64-bit opaque pixel pairs from tmp[0..m) back into px[pi .. pi + 2m) (#505 BCE, zero i32 range checks).
   (def- unpack-64-px32! ((px !i32-vec) (tmp &i64-vec) (pi i64) (k i64) (m i64)) -> !i32-vec
