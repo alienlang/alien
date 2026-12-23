@@ -894,7 +894,22 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Produces an `11.41 KiB` (`11,679 B` gz9) `alienpic.aot.wasm`, `30.23 KiB` (`30,959 B` gz9 / `67.0 KB` raw) `alien_touch_core.wasm`, and a **`64.80 KiB`** (`66,357 B <= 65.0 KiB` gz9) cold PWA UI shell (`71.18 KiB` / `72,891 B` gz9 lazy `alienpic_db.wasm`), live on GitHub Pages `/alienpic/` and `/touch/`. See [Quickstart & Production Shipping Guide](touch-quickstart.md) for zero-to-running `touch_cli.aln init` / `pack` onboarding.
 - **Standalone Native Swift 6 + SwiftUI & Kotlin + Jetpack Compose Backends (`lib/touch/aot_swift*.aln`, `lib/touch/aot_kotlin*.aln`, `lib/touch/native_project.aln`)**:
   - Pure-Alien (`--strict-types --caps none`, 0 `!dyn`) source-code backends `#5` (`--target swiftui`) and `#6` (`--target compose`) lowering `MIR-Mob` directly to zero-Alien-runtime Swift 6 + SwiftUI and Kotlin + Jetpack Compose Material 3 source or ejected SwiftPM/XcodeGen and Android SDK 35 Gradle projects (`0 B` diff on `ext/touch/core/` and existing compiled backends).
-  - Verified byte-exact across 4/5 engines (`AMBC v1` == `C11 AOT` == `[ARM64 AOT]` == `swiftc` Swift 6 == `kotlinc` + JVM 21 Kotlin) via `ATOB v2` (`make test-touch-native-codegen`), archived stripped `iphoneos` ARM64 Mach-O binaries (`884.6 KiB` raw / `413.5 KiB` `.text` / `353.7 KiB` gz9 `PulseFeed`, `1,142.0 KiB` raw / `645.5 KiB` `.text` / `495.5 KiB` gz9 `AlienPic`, Xcode 27.1 `swiftc -Osize` + `strip -x`), and Android SDK 35 R8 Compose APKs (`754.2 KiB` APK / `1.20 MiB` DEX `PulseFeed` with unified Foundation `BasicText` + direct-native `MIR-Mob -> Compose` lowering, `1.000x` APK and `0.995x` DEX vs idiomatic Material3 Compose, `+2,848 B` / `1.002x` vs bare `PulseFeedBasicTextActivity.kt` omitting `+2,752 B` of SDK 35 insets/LTR/viewport guards, and `0 B` APK / `-49 B` gz9 / `+96 B` 2-file vs 1-file `ComposableSingletons` layout artifact vs 1-file guard-matched `PulseFeedBasicTextGuardedActivity.kt`, or `-20 B` smaller raw DEX on matched 2-file layout; `1.19 MiB` APK / `2.02 MiB` DEX `AlienPic`, excluding demo assets). Serves as AlienTouch's zero-lock-in escape hatch (`--mode eject` for standalone Xcode/Android Studio handoff, `--mode codegen` for drop-in embedding inside existing SwiftUI/Compose apps without C FFI/JNI/NDK), with default directional slide transitions on `PRES_NAV` detail panes (honoring explicit `0=none` snap and `1=fade`) and opt-in slide transitions on nav-bar tab hosts. See [Native SwiftUI & Compose Codegen Guide](designs/touch/touch-native-codegen.md).
+  - Verified byte-exact across 4/5 engines (`AMBC v1` == `C11 AOT` == `[ARM64 AOT]` == `swiftc` Swift 6 ==
+    `kotlinc` + JVM 21 Kotlin) via `ATOB v2` (`make test-touch-native-codegen`), archived stripped
+    `iphoneos` ARM64 Mach-O binaries (`884.6 KiB` raw / `413.5 KiB` `.text` / `353.7 KiB` gz9 `PulseFeed`,
+    `1,142.0 KiB` raw / `645.5 KiB` `.text` / `495.5 KiB` gz9 `AlienPic`, Xcode 27.1 `swiftc -Osize` +
+    `strip -x`), and Android SDK 35 R8 Compose APKs (`754.2 KiB` APK / `1.20 MiB` DEX `PulseFeed` with
+    unified Foundation `BasicText` + direct-native `MIR-Mob -> Compose` lowering, `1.000x` APK and `0.995x`
+    DEX vs idiomatic Material3 Compose, `+2,848 B` / `1.002x` vs bare `PulseFeedBasicTextActivity.kt`
+    omitting `+2,752 B` of SDK 35 insets/LTR/viewport guards, and `0 B` APK / `-49 B` gz9 / `+96 B` 2-file
+    vs 1-file `ComposableSingletons` layout artifact vs 1-file guard-matched
+    `PulseFeedBasicTextGuardedActivity.kt`, or `-20 B` smaller raw DEX on matched 2-file layout;
+    `1.19 MiB` APK / `2.02 MiB` DEX `AlienPic`, excluding demo assets). Serves as AlienTouch's zero-lock-in
+    escape hatch (`--mode eject` for standalone Xcode/Android Studio handoff, `--mode codegen` for drop-in
+    embedding inside existing SwiftUI/Compose apps without C FFI/JNI/NDK), with default directional slide
+    transitions on `PRES_NAV` detail panes (honoring explicit `0=none` snap and `1=fade`) and opt-in slide
+    transitions on nav-bar tab hosts. See
+    [Native SwiftUI & Compose Codegen Guide](designs/touch/touch-native-codegen.md).
   - [Clean AOT benchmarks](../bench/touch/README.md) separate source generation, object emission, whole builds, and stripped sizes. On a virtualized Apple M4 Pro, `AlienPic` takes **6.26 ms** to emit the ARM64 object and **109.8 ms** to emit and link with a prebuilt UIKit engine. The stripped executable is **409.6 KiB**, excluding demo assets.
 - **Zero-VM Release AOT Packaging & `AMBS v2` Streaming (`am_vm.c`, `ext/touch/core/am_ambp_stream.{h,c}`, `lib/touch/ambp_stream.aln`)**:
   - Under `-DALIEN_TOUCH_AOT_ONLY` (`629 KB` widget slab trim, `touch_cli.aln build --release --aot-only`), the bytecode verifier, VM dispatch, reload, and tape paths dead-strip completely (`0` VM/reload/tape symbols).
@@ -942,15 +957,62 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Hardened against signed overflow and visible-row drops (`AM_MAX_LAZY_ROWS` / `AM_ERR_VIEWPORT_ROWS` matching Section 4.2, flush `space-between` remainder): passes `AmVarList` C11-vs-Alien parity, 50/50 pinned flex-wrap golden vectors (`FWX`, `FWB`, `FW 0..47`) + `NOWRAP`-vs-`touch.layout` equivalence + 61-bit fuzz, 10,000-item stress, trapping UBSan, Valgrind, and ASan+UBSan.
 - **Consumer Mobile Primitives, Host Wiring & CLI `a11y-lint` (`lib/touch/primitives.aln`, `ext/touch/core/am_primitives.{h,c}`, [`docs/designs/touch/touch-varlist-prim-design.md`](designs/touch/touch-varlist-prim-design.md))**:
   - Virtualized 10K 2D Grid (`O(1)`) & Masonry (`O(log N)`), envelope/sort-guarded sticky headers with push-up collision math, rich multiline UTF-8/emoji wrapping, and zero-alloc `pull`/`sheet`/`swipe` gesture reducers (canonical in pure `lib/touch/primitives.aln`; freestanding C11 bridge retains only live sticky-header and gesture reducers).
-  - Accessibility & form/lifecycle controls: VoiceOver/TalkBack/ARIA focus-trap and WCAG/44pt linter (exact 44-stop / 46-finding mounted `AlienPic` audit; zero-release-bloat `touch_cli.aln a11y-lint [--strict]`), backward-compatible `AM_PROFILE_UI_V1` form props (`AM_PROP_INPUT_TYPE=30` text/email/number/search/password, `AM_PROP_RETURN_KEY=31` default/done/next/search/send, `AM_PROP_FOCUSED=32` declarative focus/blur, DSL `p-input-type`/`p-return-key`/`p-focused`), Web IME `compositionstart`/`compositionend` guard, and singleton `AM_EV_LIFECYCLE=19` (foreground/background/memory-warning/theme-change) across C11, Pure Alien, iOS UIKit, Android Views, and Web DOM (`0 B` slab growth).
-  - Host wiring: iOS (animation-safe transform/alpha deduplication, `NSNull` sheet placeholders, staged Pass-1 scale validation), Android JNI & SDK (Java 8 `--release 8 -Xlint:all -Werror` + zero-alloc 63-bit UTF-8 input guards + fail-closed `Error`-precedence cleanup + modular `AndroidViewBackend` / `AndroidViewTypes` / `AndroidViewChromeStyle` / `AndroidViewModalPresenter` with bounded `GradientDrawable[128]` and `RoundRectOutlineProvider[96]` pools, `PooledButton` typography/color deduplication and constructor-time `StateListAnimator` disable for explicit AlienTouch styling, `beginApplyBatch`/`endApplyBatch` coalesced dirty-background commit flushes, solid-rect `setBackgroundColor` fast path, and in-place `AlienLayoutParams` frame updates; Android NDK r27b `arm64-v8a` + SHIM clean; 100% of AlienTouch source files `<= 2,000 LOC`), and Web/Wasm32 (`-Oz -flto --lto-O3 --merge-data-segments` with `AM_WASM_OUTLINE_HELPERS` deduplication: `<= 43.0 KiB` gz9 release VM with `13,536 B` stack witness, `0 B` slab growth; AOT core `30,959 B` / `30.23 KiB <= 30.25 KiB` gz9 (including 120 Hz `AM_VIEW_SCROLL_VIEW` fast scroll; clang 21.1.0); pure-Wasm32 core modules `16.80 KiB` / `18.90 KiB` = `17,208 B` / `19,358 B <= 24 KiB` gz9 with `poly_rt_hits = 0`).
+  - Accessibility & form/lifecycle controls: VoiceOver/TalkBack/ARIA focus-trap and WCAG/44pt linter (exact
+    44-stop / 46-finding mounted `AlienPic` audit; zero-release-bloat `touch_cli.aln a11y-lint [--strict]`),
+    backward-compatible `AM_PROFILE_UI_V1` form props (`AM_PROP_INPUT_TYPE=30`
+    text/email/number/search/password, `AM_PROP_RETURN_KEY=31` default/done/next/search/send,
+    `AM_PROP_FOCUSED=32` declarative focus/blur, DSL `p-input-type`/`p-return-key`/`p-focused`), Web IME
+    `compositionstart`/`compositionend` guard, and singleton `AM_EV_LIFECYCLE=19`
+    (foreground/background/memory-warning/theme-change) across C11, Pure Alien, iOS UIKit, Android Views,
+    and Web DOM (`0 B` slab growth).
+  - Host wiring: iOS (animation-safe transform/alpha deduplication, `NSNull` sheet placeholders, staged
+    Pass-1 scale validation), Android JNI & SDK (Java 8 `--release 8 -Xlint:all -Werror` + zero-alloc 63-bit
+    UTF-8 input guards + fail-closed `Error`-precedence cleanup + modular `AndroidViewBackend` /
+    `AndroidViewTypes` / `AndroidViewChromeStyle` / `AndroidViewModalPresenter` with bounded
+    `GradientDrawable[128]` and `RoundRectOutlineProvider[96]` pools, `PooledButton` typography/color
+    deduplication and constructor-time `StateListAnimator` disable for explicit AlienTouch styling,
+    `beginApplyBatch`/`endApplyBatch` coalesced dirty-background commit flushes, solid-rect
+    `setBackgroundColor` fast path, and in-place `AlienLayoutParams` frame updates; Android NDK r27b
+    `arm64-v8a` + SHIM clean; 100% of AlienTouch source files `<= 2,000 LOC`), and Web/Wasm32
+    (`-Oz -flto --lto-O3 --merge-data-segments` with `AM_WASM_OUTLINE_HELPERS` deduplication: `<= 43.0 KiB`
+    gz9 release VM with `13,536 B` stack witness, `0 B` slab growth; AOT core `30,959 B` /
+    `30.23 KiB <= 30.25 KiB` gz9 (including 120 Hz `AM_VIEW_SCROLL_VIEW` fast scroll; clang 21.1.0);
+    pure-Wasm32 core modules `16.80 KiB` / `18.90 KiB` = `17,208 B` / `19,358 B <= 24 KiB` gz9 with
+    `poly_rt_hits = 0`).
 - **`AlienPic 2.2` with Pure `AlienDB Mobile` (ADML v1 + HLC Sync + BM25 Search) & `AlienPic Studio` (`examples/alienpic/`)**:
-  - Standalone `AlienPic` across Web PWA (`https://alienlang.github.io/alien/alienpic/`), iOS, and Android persists likes, unlikes, bookmarks, follows, and comments via pure `lib/db_mobile/{log,registers,search_norm}` (zero desktop `db.store`): salted CRC32C `ADML v1` WAL, live `fold-v1` BM25 search bar (`>= 44 pt`, `Top #<id>` jump + `Clear`), Pull-to-Refresh offline multi-device 60-bit HLC LWW register merge (`ADML-OP-SYNC-MERGE`), feed-card swipe-right Like & swipe-left Bookmark, `AM_PRES_SHEET` comment drawer, sticky world header, and live `LTR/RTL` flex-wrap chips.
+  - Standalone `AlienPic` across Web PWA (`https://alienlang.github.io/alien/alienpic/`), iOS, and Android
+    persists likes, unlikes, bookmarks, follows, and comments via pure
+    `lib/db_mobile/{log,registers,search_norm}` (zero desktop `db.store`): salted CRC32C `ADML v1` WAL, live
+    `fold-v1` BM25 search bar (`>= 44 pt`, `Top #<id>` jump + `Clear`), Pull-to-Refresh offline multi-device
+    60-bit HLC LWW register merge (`ADML-OP-SYNC-MERGE`), feed-card swipe-right Like & swipe-left Bookmark,
+    `AM_PRES_SHEET` comment drawer, sticky world header, and live `LTR/RTL` flex-wrap chips.
   - **Footprints:**
     - Cold UI shell: `66,357 B` (`30,959 + 11,679 + 17,900 + 5,819 = 66,357 B` / `64.80 KiB <= 65.0 KiB`, including 120 Hz `AM_VIEW_SCROLL_VIEW` fast scroll, clang 21.1.0; `7-module` combined Web JS `23,265 B` gz6 `<= 24.0 KiB`).
-    - Consolidated core JS: shared pure bundler `lib/touch/web_bundle.aln` (binding-safe leading-prelude `ALL_CAPS` & comma-grouped `export const` integer constant folding with TDZ/destructuring/regex/update/pow guards, dead `AM.*` alias pruning, provenance-exact slim internal mangling, reachability tree-shaking, fail-closed JS-lexical `bundle-core-js-slim` legacy `boot()` removal, top-level static import/re-export rewriting & ASI/regex/template/url/CSS-escape-safe minification) emits single-file `alien_touch_web.mjs` (`17,900 B <= 17.50 KiB`) for both AlienPic and Playground, eliminating 6 cold-start HTTP fetches; Playground Wasm+JS/CSS compaction saves `543.7 KiB` (`556,771 B`) raw / `251.2 KiB` (`257,192 B`) gz9, and `playground_app.mjs` is modularized (`1,366 LOC` + `playground_live_host.mjs` `674 LOC`).
-    - Wasm artifacts: `93,841 B` raw / `43,696 B` gz9 release `alien_touch_vm.wasm`, `67,033 B` raw / `30,959 B` gz9 AOT-only `alien_touch_core.wasm` (bulk-memory `memory.copy`/`memory.fill`, zero-SHA-256 AOT-only core, LE `__builtin_memcpy` unaligned loads/stores, 3-tier `slab_cfg_ok`, `-inline-threshold=-10`), `11,679 B` gz9 `alienpic.aot.wasm` (full global `cur_ctx`/`cur_err` ABI, compact 2-byte `u16` cstr offset table, `local.set+get -> local.tee` & `block`-tail `br_if 0` peepholes, compact `i32` `vec-get-i`/`eq-i32`/`add-i`/`mk-effect-ic`/`mk-vnode-n` & `MK-PAIR-{II,I,ICSTR,CSTR}` helpers; live Bun 1.3 full turn **`50.2 us` min / `55.9 us` p50** and Node v24 **`52.1 us` min / `57.3 us` p50**), and `71.18 KiB` (`72,891 B` gz9) zero-float lazy `alienpic_db.wasm`.
-  - **Verification gates:** `0` issues under `touch_cli.aln a11y-lint --strict` on both `alienpic.aln` and Playground `alienpic_live.aln`, `28/28` AlienPic E2E PASS, `15/15` Playground E2E PASS, `119/119` Web host PASS (`191` golden vectors, form/keyboard/IME composition, `AM_EV_LIFECYCLE` singleton, unreachable-node/zero-id AMEF/epoch-pinned tap/modal-dispose/dispatch containment guards), `54/54` Wasm32 AOT adversarial parity PASS, `IP_HITS = 0`, automated `test_touch_size_budgets.aln` 65-file zero-core-bloat gate, and 3-platform iOS/Android/Web `touch.bridge.db.v1` parity (verified live on `iPhone 17 Pro` `iOS 26.2`).
+    - Consolidated core JS: shared pure bundler `lib/touch/web_bundle.aln` (binding-safe leading-prelude
+      `ALL_CAPS` & comma-grouped `export const` integer constant folding with
+      TDZ/destructuring/regex/update/pow guards, dead `AM.*` alias pruning, provenance-exact slim internal
+      mangling, reachability tree-shaking, fail-closed JS-lexical `bundle-core-js-slim` legacy `boot()`
+      removal, top-level static import/re-export rewriting & ASI/regex/template/url/CSS-escape-safe
+      minification) emits single-file `alien_touch_web.mjs` (`17,900 B <= 17.50 KiB`) for both AlienPic and
+      Playground, eliminating 6 cold-start HTTP fetches; Playground Wasm+JS/CSS compaction saves `543.7 KiB`
+      (`556,771 B`) raw / `251.2 KiB` (`257,192 B`) gz9, and `playground_app.mjs` is modularized
+      (`1,366 LOC` + `playground_live_host.mjs` `674 LOC`).
+    - Wasm artifacts: `93,841 B` raw / `43,696 B` gz9 release `alien_touch_vm.wasm`, `67,033 B` raw /
+      `30,959 B` gz9 AOT-only `alien_touch_core.wasm` (bulk-memory `memory.copy`/`memory.fill`, zero-SHA-256
+      AOT-only core, LE `__builtin_memcpy` unaligned loads/stores, 3-tier `slab_cfg_ok`,
+      `-inline-threshold=-10`), `11,679 B` gz9 `alienpic.aot.wasm` (full global `cur_ctx`/`cur_err` ABI,
+      compact 2-byte `u16` cstr offset table, `local.set+get -> local.tee` & `block`-tail `br_if 0`
+      peepholes, compact `i32` `vec-get-i`/`eq-i32`/`add-i`/`mk-effect-ic`/`mk-vnode-n` &
+      `MK-PAIR-{II,I,ICSTR,CSTR}` helpers; live Bun 1.3 full turn **`50.2 us` min / `55.9 us` p50** and Node
+      v24 **`52.1 us` min / `57.3 us` p50**), and `71.18 KiB` (`72,891 B` gz9) zero-float lazy
+      `alienpic_db.wasm`.
+  - **Verification gates:** `0` issues under `touch_cli.aln a11y-lint --strict` on both `alienpic.aln` and
+    Playground `alienpic_live.aln`, `28/28` AlienPic E2E PASS, `15/15` Playground E2E PASS, `119/119` Web
+    host PASS (`191` golden vectors, form/keyboard/IME composition, `AM_EV_LIFECYCLE` singleton,
+    unreachable-node/zero-id AMEF/epoch-pinned tap/modal-dispose/dispatch containment guards), `54/54`
+    Wasm32 AOT adversarial parity PASS, `IP_HITS = 0`, automated `test_touch_size_budgets.aln` 65-file
+    zero-core-bloat gate, and 3-platform iOS/Android/Web `touch.bridge.db.v1` parity (verified live on
+    `iPhone 17 Pro` `iOS 26.2`).
   - Opt-in companion pillar bridges (`lib/touch/bridges.aln`, `touch.bridge.{ml,audio,media,db}.v1`, `0 B` core slab bloat when unimported) drive `examples/alienpic/studio/`.
 - **Live App Shootout & Multi-Framework Comparators ([`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json))**:
   - **iOS 26 Reload:** `AMUIKitHost.m` `CATransaction` batching + `UIColor`/SF-Symbol caching + property deduplication cut live M1 `104 B AMDP` reload to **2.12 ms cold**, **0.76 ms warm**, and **0.12 ms same-theme** (and full `29.6 KiB` `alienpic.ambc` simulator hot reload to **6.26 ms** with animation-safe deduplication).
@@ -959,16 +1021,71 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - **Android 15 `AlienPic` vs Native SDK:** cold-start TTFF **203 vs 738 ms** (`3.64x`), peak PSS **56.1 vs 90.3 MiB** (`-37.9%`), and live touch-to-frame **0.29 ms** p50 / **1.90 ms** max across 169 frames (`100%` under the 120 Hz budget).
   - **Direct ARM64 & Zero-VM AOT Pinch vs Comparators (Apple Silicon M4 Pro):**
     - `AlienPic 2.2` `am_app_step` pinch: **9.17 us** min / **9.67 us** p50 (**1.13x** p50 vs accelerated Clang `-O2` `10.88 us`; prior RN/V8 reference `22.49 us` p50); `w3_lazy10k` **1.46 us** min / **1.58 us** p50 (**1.06x** p50 vs Clang `-O2` `1.67 us`); `w1_flex500` **43.25 us** min / **45.58 us** p50 (**1.16x** p50 vs Clang `-O2` `52.75 us`); `w2_diff1k` **58.88 us** min / **63.62 us** p50 (**1.13x** p50 vs Clang `-O2` `72.17 us`).
-    - Engine optimizations: O(1) prop LUTs, scalar-hoisted nursery/string-arena (`spaces[3]`) provenance (`vn_get_vec_fast`/`vn_get_str_fast`) + native-only `AM_LAY_NATIVE_LE_FAST` layout provenance (0 B Wasm32 growth), `spaces[1]` committed-state nursery peel, 8-byte `AmTProp` compare, ordered-children `rec_emit` skip, fused `LDRH` halfword kind/arena & `AmCodeSlot` checks, exact inline 1-work metering, inline exact 59-bit constant shifts (`0` `am_rt_i59_op` relocs in `AlienPic 2.2`), `CMN` negative immediate comparisons/`case`/`+`/`-` across `[-511, 511]`, zero-spill leaf allocators (`STUB-MK-VEC1..6`, `STUB-MK-STRUCT1..6`, `STUB-MK-VNODE` argc 2..6 with fast-fail, `STUB-STRUCT-PRED`, `STUB-FREEZE`, `STUB-MK-EFFECT`, `STUB-STR-BYTE-LEN`, `STUB-STRUCT-TAG-OF`), zero-spill all-atom reverse-register staging (`n <= 6`), and pure leaf-frame elision (`leaf-no-frame` + `emit-cold-stubs-leaf`).
+    - Engine optimizations: O(1) prop LUTs, scalar-hoisted nursery/string-arena (`spaces[3]`) provenance
+      (`vn_get_vec_fast`/`vn_get_str_fast`) + native-only `AM_LAY_NATIVE_LE_FAST` layout provenance (0 B
+      Wasm32 growth), `spaces[1]` committed-state nursery peel, 8-byte `AmTProp` compare, ordered-children
+      `rec_emit` skip, fused `LDRH` halfword kind/arena & `AmCodeSlot` checks, exact inline 1-work metering,
+      inline exact 59-bit constant shifts (`0` `am_rt_i59_op` relocs in `AlienPic 2.2`), `CMN` negative
+      immediate comparisons/`case`/`+`/`-` across `[-511, 511]`, zero-spill leaf allocators
+      (`STUB-MK-VEC1..6`, `STUB-MK-STRUCT1..6`, `STUB-MK-VNODE` argc 2..6 with fast-fail,
+      `STUB-STRUCT-PRED`, `STUB-FREEZE`, `STUB-MK-EFFECT`, `STUB-STR-BYTE-LEN`, `STUB-STRUCT-TAG-OF`),
+      zero-spill all-atom reverse-register staging (`n <= 6`), and pure leaf-frame elision
+      (`leaf-no-frame` + `emit-cold-stubs-leaf`).
     - Verified parity: bit-identical AMBP output on `AlienPic`, `w1`, `w2`, and `w3_lazy10k`, plus live `qemu-aarch64` exact work-budget (`0..75`), OOM slow-path (`cap 16..512`), 59-bit shift & `CMN` negative-immediate edge cases, `spaces[0..3]` provenance guards, and frameless-leaf cold-trap parity on `vec1..6`/`struct1..6`.
   - **Direct ARM64 10K LazyList & Comparators:** `w3_lazy10k` runs in **1.46 us** min / **1.58 us** p50 on Apple Silicon M4 Pro (**1.06x** p50 vs Clang `-O2` `1.67 us`) with byte-identical AMBP + AMEF parity, alongside matched Jetpack Compose (`bench/touch/comparators/android-compose/AlienPicComposeActivity.kt`) and React Native (`bench/touch/comparators/react-native/AlienPicRNApp.js`) comparators.
 - **All-Pillar `AlienPic Studio` v12 (`examples/alienpic/studio/`):**
   - Exercises all 4 companion mobile pillars end-to-end with `0 B` core bloat in `lib/touch/` or `ext/touch/core/` (65 core files audited):
-    - `ml_mobile`: `131 KiB` vision AMPK v1 + streaming XXH64 `ampk_verify_hash` integrity/tamper checks, `Q8_0`/`A8_32` inference, `ampk_metal_qual_table` qualification metadata verification, pure Alien-native `ml_mobile.kernels_q8` non-power-of-two f16 `Q8_0` x `A8_32` verified **0-ULP bit-exact** across direct `u8-vec`, 4-wide SIMD `i32-vec`, multi-row GEMV, and independent `ml_mobile.ref_numerics`, plus 3 live 1-layer GGUF v3 text families (**Llama 3.2**, **Qwen3**, **SmolLM2**) verified 0-ULP bit-exact between native C11 and browser **Wasm32 SIMD128**.
-    - `db_mobile`: `ADML v1` WAL recovery, `SimFs` reboot open, budgeted AQL query & grouped analytics, reactive live-query SHA-256 dedup, 120-bit XOR Merkle `sync_tree`, 2-device Phone/Tablet Merkle sync over `ADMC v1`, `ADGP`/`ADSM` binary codec round-trips, `ADMF v1`/`ADMD v1` search segments, `CompactSeg` CSR BM25, local HNSW `ADMV v1` + RRF, **ADRS v2 zero-copy sorted row-segment views** (`row_seg_view.aln`: exact `O(log N)` get, `O(log N + K)` range+limit, delta/tombstone overlay, ADMS CRC32C 1-bit tamper rejection), and Native C11 vs Web OPFS SDK CRC32C/ADMF wire parity.
-    - `audio_rt` & `mobile_media`: shutter DSP, lookahead comp/limiter, 8-section stereo biquad, 48 kHz WebRTC AGC2 (480/480 0-ULP C11 == Wasm32 + AArch64), delayed feedback cycle (64/64 3-way 0-ULP C11 == Wasm32 == AArch64 NEON + hostile FPCR/FPSR isolation), **3D Binaural HRTF + LR4 Multiband Comp**, **certified zero-alloc neural `RNN-VAD` (`W7` + `W10b_full`) across all 4 backends (C11, audited Wasm32, Direct AArch64 NEON, and Direct x86-64 AVX2/FMA ELF64)**, JPEG (`640x480`) -> `64x64` RGBA + `32x32` crop -> RFC 9649 VP8L preset 0/4 lossless WebP, and **33-point G5 3D tetrahedral LUT + integer Contrast/Vignette camera filters** (`media_lut`, `media_filter`, 100% alpha preservation).
+    - `ml_mobile`: `131 KiB` vision AMPK v1 + streaming XXH64 `ampk_verify_hash` integrity/tamper checks,
+      `Q8_0`/`A8_32` inference, `ampk_metal_qual_table` qualification metadata verification, pure
+      Alien-native `ml_mobile.kernels_q8` non-power-of-two f16 `Q8_0` x `A8_32` verified **0-ULP bit-exact**
+      across direct `u8-vec`, 4-wide SIMD `i32-vec`, multi-row GEMV, and independent
+      `ml_mobile.ref_numerics`, plus 3 live 1-layer GGUF v3 text families (**Llama 3.2**, **Qwen3**,
+      **SmolLM2**) verified 0-ULP bit-exact between native C11 and browser **Wasm32 SIMD128**.
+    - `db_mobile`: `ADML v1` WAL recovery, `SimFs` reboot open, budgeted AQL query & grouped analytics,
+      reactive live-query SHA-256 dedup, 120-bit XOR Merkle `sync_tree`, 2-device Phone/Tablet Merkle sync
+      over `ADMC v1`, `ADGP`/`ADSM` binary codec round-trips, `ADMF v1`/`ADMD v1` search segments,
+      `CompactSeg` CSR BM25, local HNSW `ADMV v1` + RRF, **ADRS v2 zero-copy sorted row-segment views**
+      (`row_seg_view.aln`: exact `O(log N)` get, `O(log N + K)` range+limit, delta/tombstone overlay, ADMS
+      CRC32C 1-bit tamper rejection), and Native C11 vs Web OPFS SDK CRC32C/ADMF wire parity.
+    - `audio_rt` & `mobile_media`: shutter DSP, lookahead comp/limiter, 8-section stereo biquad, 48 kHz
+      WebRTC AGC2 (480/480 0-ULP C11 == Wasm32 + AArch64), delayed feedback cycle (64/64 3-way 0-ULP C11 ==
+      Wasm32 == AArch64 NEON + hostile FPCR/FPSR isolation), **3D Binaural HRTF + LR4 Multiband Comp**,
+      **certified zero-alloc neural `RNN-VAD` (`W7` + `W10b_full`) across all 4 backends (C11, audited
+      Wasm32, Direct AArch64 NEON, and Direct x86-64 AVX2/FMA ELF64)**, JPEG (`640x480`) -> `64x64` RGBA +
+      `32x32` crop -> RFC 9649 VP8L preset 0/4 lossless WebP, and **33-point G5 3D tetrahedral LUT + integer
+      Contrast/Vignette camera filters** (`media_lut`, `media_filter`, 100% alpha preservation).
 - **Formal Verification & Multi-Target CLI (`lib/touch/verify_touch_theorems.lean`, `examples/touch/touch_cli.aln`):**
   - **Lean 4 proof count:** **475 public / 504 total** machine-checked Init-only axiom-audited Lean 4 v4.36.0 core/host theorems (`lib/touch/verify_touch_theorems.lean`, `min-touch-theorems = 475`) plus **35** compiler-extracted kernel theorems (`bench/verify/touch/TouchExtractedProof.lean`, `0`-byte `--touch-extract` drift; **510** combined public theorems verified via `make verify-touch`, `#print axioms` clean).
-  - **Core & AOT proof coverage:** operational models, inductive invariants, and specification/arithmetic lemmas covering core protocol/layout/AOT, `State` auto-migration, `AmDevTape` rollback, Layout v2, `AMBS v2`, `AmVarList`/primitives, O(1) LUTs (including extended 33-entry `1..32` scalar prop monotonicity), nursery/`spaces[3]`/32-bit LE pack-extract bijectivity & ordered-children `rec_emit` fast paths, Direct ARM64/Wasm32 leaf stubs (`STUB-MK-VEC1..6` & `STUB-MK-STRUCT1..6` fast-slow equivalence & 16-byte stack alignment, `CMN` negative-immediate signed comparison/equality/rewrite & `cmp-cc-swap` involution, reverse-register staging non-clobber bijection, bidirectional exact 59-bit `shl`/`shr`, frameless-leaf LR/SP/sticky-trap preservation, sticky `*cur_err` consistency, `UInt32` saturating `__w_leave`, clamped `nspaces <= 8`, masked `u32-leb <= 5 B`, normalized `s32-leb`, dual-toolchain witness no-blend), Desktop unconditional transparent RGBA clear over arbitrary prior memory & post-destroy effect-dispatch halt, SwiftUI `SeqBox` stale-update drop & Compose `DisarmableEmitter` teardown ordering, iOS strict decimal digit parser, missing-only photo prefetch & HUD trace reattach, RFC 4648 base64 SRI length, segment-boundary `out-overlaps-repo?`, 1-based caret diagnostic line/col bounds, form props `30..32`, `AM_EV_LIFECYCLE (19)` profile/OOB/singleton-drain/signed-Int codec semantics, Web IME composition shield & mid-composition type-change reset, non-integer `amPropI32Default` guard, and AOT linemap symbolication soundness/membership/maximality/none-completeness.
+  - **Core & AOT proof coverage:** operational models, inductive invariants, and specification/arithmetic
+    lemmas covering core protocol/layout/AOT, `State` auto-migration, `AmDevTape` rollback, Layout v2,
+    `AMBS v2`, `AmVarList`/primitives, O(1) LUTs (including extended 33-entry `1..32` scalar prop
+    monotonicity), nursery/`spaces[3]`/32-bit LE pack-extract bijectivity & ordered-children `rec_emit` fast
+    paths, Direct ARM64/Wasm32 leaf stubs (`STUB-MK-VEC1..6` & `STUB-MK-STRUCT1..6` fast-slow equivalence &
+    16-byte stack alignment, `CMN` negative-immediate signed comparison/equality/rewrite & `cmp-cc-swap`
+    involution, reverse-register staging non-clobber bijection, bidirectional exact 59-bit `shl`/`shr`,
+    frameless-leaf LR/SP/sticky-trap preservation, sticky `*cur_err` consistency, `UInt32` saturating
+    `__w_leave`, clamped `nspaces <= 8`, masked `u32-leb <= 5 B`, normalized `s32-leb`, dual-toolchain
+    witness no-blend), Desktop unconditional transparent RGBA clear over arbitrary prior memory &
+    post-destroy effect-dispatch halt, SwiftUI `SeqBox` stale-update drop & Compose `DisarmableEmitter`
+    teardown ordering, iOS strict decimal digit parser, missing-only photo prefetch & HUD trace reattach,
+    RFC 4648 base64 SRI length, segment-boundary `out-overlaps-repo?`, 1-based caret diagnostic line/col
+    bounds, form props `30..32`, `AM_EV_LIFECYCLE (19)` profile/OOB/singleton-drain/signed-Int codec
+    semantics, Web IME composition shield & mid-composition type-change reset, non-integer
+    `amPropI32Default` guard, and AOT linemap symbolication
+    soundness/membership/maximality/none-completeness.
   - **Host, bundler & Studio proof coverage:** bundler ASCII-identifier/EOL/parenthesization/filter/ASI, `ALL_CAPS` const-fold guard specification, dead export filtering, JS-lexical slim `boot()` tail, regex-vs-division sentinel disjointness, mutually-recursive nested-brace ternary stack preservation & `U+2028`/form-feed/after-brace guards, Web `memory.grow` generation tracking, rAF receiver binding, wheel-guard & `begin()` ledger retirement, UTF-8 continuation boundary clamping, Android teardown order, UI_V1 `PROP_NAV_TRANSITION` shadowing, deferred presentation-root destroy ordering, bounded `ViewPool`, host skip/sync predicates, inductive UTF-16->UTF-8 lower bound & 3-segment surrogate carry, source-preserving cleanup `Error` precedence, iOS `NSNull` modal ID alignment, HTTPS + allowlist-subset monotonicity & scale rollback, AlienOS boot-ID fencing, Mach-O `sizeofcmds`/`LC_BUILD_VERSION` size & uniqueness, 3-way 0-ULP DSP transitivity, `BitVec 32` raw bit-pattern metric (`d=0 ↔ a=b`, needed for 0-ULP parity) & 2-block delay swap, `BitVec 64` AArch64 FPCR/FPSR isolation round-trip, zero-growth Wasm32 LLM memory invariants, `CompactSeg` CSR delete preservation & bounded 6-section ADMF sum, bit-level 4-byte LE `ADGP` `groupId` encode/decode round-trip & `ADSM` length guard, RGBA `image-crop` sub-rect index bounds, zero-core-bloat namespace disjointness, exact cold-shell/reload budget arithmetic checks, and `ADMC v1`/`ADMF`/`ADMD`/ADMP I61-U60 bounds/consensus RRF/`SmolLM2` sparse-vocab/`audio_rt` LICM & delay-echo/crossfade monotonicity.
-  - **Multi-target CLI (`touch_cli.aln`):** `init DIR [--name AppName]` (accessible starter app + `smoke.tape` + manifest), `pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]` (drop-in iOS SwiftPM package + `AMSwiftUIBridge.swift` + zero-VM Mach-O `.o`, Android Gradle/Compose AAR 16 KB-aligned CMake + 15 Java host classes + `AlienComposeBridge.kt` + ELF64 `.o`, and SRI-pinned Web/PWA dist with `sri-manifest.json`), `build --target ambc|aot-c11|ios-arm64|ios-sim|android-arm64|android-apk|wasm|all [--profile legacy|wave3|ui-v1] --release --aot-only [--direct-arm64] --a11y-strict` (`ios-arm64.o` `85,903 B` / `83.9 KiB`, `ios-sim.o` `PLATFORM_IOSSIMULATOR = 7` verified live under Apple `ld64 -Wl,-fatal_warnings` against Xcode iOS 27.1 Simulator SDK on iPhone 17 Pro / iOS 26.2 Simulator runtime, `android-arm64.o` `99,256 B` / `96.9 KiB`, `app.aot.wasm` `11,679 B` gz9, `64.80 KiB` / `66,357 B` cold shell with `17,900 B <= 17.50 KiB` `core-js`, `0` VM/reload/tape symbols; `--profile` requires `--direct-arm64` and emits `0`/`1`/`2` into `<prefix>_surface_profile`), `doctor`, `bench` (4/4 backends), fail-closed gesture-tape `replay [--expect-sig HEX]`, `symbolicate`, lexically scoped `a11y-lint --strict`, and `file:line:col` caret diagnostics with actionable fix hints (`fe/fe-format-diag`).
+  - **Multi-target CLI (`touch_cli.aln`):** `init DIR [--name AppName]` (accessible starter app +
+    `smoke.tape` + manifest),
+    `pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]` (drop-in iOS
+    SwiftPM package + `AMSwiftUIBridge.swift` + zero-VM Mach-O `.o`, Android Gradle/Compose AAR 16
+    KB-aligned CMake + 15 Java host classes + `AlienComposeBridge.kt` + ELF64 `.o`, and SRI-pinned Web/PWA
+    dist with `sri-manifest.json`),
+    `build --target ambc|aot-c11|ios-arm64|ios-sim|android-arm64|android-apk|wasm|all [--profile legacy|wave3|ui-v1] --release --aot-only [--direct-arm64] --a11y-strict`
+    (`ios-arm64.o` `85,903 B` / `83.9 KiB`, `ios-sim.o` `PLATFORM_IOSSIMULATOR = 7` verified live under
+    Apple `ld64 -Wl,-fatal_warnings` against Xcode iOS 27.1 Simulator SDK on iPhone 17 Pro / iOS 26.2
+    Simulator runtime, `android-arm64.o` `99,256 B` / `96.9 KiB`, `app.aot.wasm` `11,679 B` gz9, `64.80 KiB`
+    / `66,357 B` cold shell with `17,900 B <= 17.50 KiB` `core-js`, `0` VM/reload/tape symbols;
+    `--profile` requires `--direct-arm64` and emits `0`/`1`/`2` into `<prefix>_surface_profile`), `doctor`,
+    `bench` (4/4 backends), fail-closed gesture-tape `replay [--expect-sig HEX]`, `symbolicate`, lexically
+    scoped `a11y-lint --strict`, and `file:line:col` caret diagnostics with actionable fix hints
+    (`fe/fe-format-diag`).

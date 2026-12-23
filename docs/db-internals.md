@@ -299,7 +299,13 @@ Every number above comes from `bench/db/results_*.json`; jump to a full breakdow
 - **1M columnar aggregation:** **1.38 ms** (**5.8x** DuckDB, **6.9x** LMDB, **28.2x** LevelDB, **29.7x** SQLite, **57.8x** RocksDB).
 - **50k bulk load:** **21.16 ms** (**1.2x** DuckDB, **1.9x** LMDB, **2.3x** LevelDB, **2.4x** SQLite, **5.1x** RocksDB).
 - **2k transactions (in-memory & buffered WAL):** **1.39 ms** `:mem` (**1.5x** SQLite `:mem`); buffered WAL `gc100` (**3.22 ms**) beats LevelDB `sync=off` (`3.39 ms`) and RocksDB `sync=off` (`5.00 ms`), while single-txn buffered WAL (`t1_buf`) is **6.34 ms**.
-- **2k transactions (Tier 2 `fdatasync`):** 50-txn group commit `gc50` takes **101.72 ms** (**47.5x** vs RocksDB per-txn sync `4,830.12 ms`, **50.4x** vs LevelDB per-txn sync `5,126.21 ms`, **135.6x** vs LMDB per-txn sync `13,795.80 ms`; note `gc50` amortizes 50 transactions per `fdatasync` vs rivals' per-txn sync). Single-txn `aliendb_t2_sync` is **5,847.19 ms** on shared btrfs (where 2,000 individual `fdatasync` calls dominate ~99% of wall time at ~2.4-2.9 ms/call), while dedicated `db.wal_fast` `FastSync` beats LevelDB `sync=true` (**5,242.6** vs `5,729.8 ms`, **1.09x**, [`results_wal_w11.json`](../bench/db/results_wal_w11.json)).
+- **2k transactions (Tier 2 `fdatasync`):** 50-txn group commit `gc50` takes **101.72 ms** (**47.5x** vs
+  RocksDB per-txn sync `4,830.12 ms`, **50.4x** vs LevelDB per-txn sync `5,126.21 ms`, **135.6x** vs LMDB
+  per-txn sync `13,795.80 ms`; note `gc50` amortizes 50 transactions per `fdatasync` vs rivals' per-txn
+  sync). Single-txn `aliendb_t2_sync` is **5,847.19 ms** on shared btrfs (where 2,000 individual `fdatasync`
+  calls dominate ~99% of wall time at ~2.4-2.9 ms/call), while dedicated `db.wal_fast` `FastSync` beats
+  LevelDB `sync=true` (**5,242.6** vs `5,729.8 ms`, **1.09x**,
+  [`results_wal_w11.json`](../bench/db/results_wal_w11.json)).
 
 <details>
 <summary>Full Linux x86-64 7-database benchmark breakdown (3-run median, ms)</summary>
@@ -1225,7 +1231,13 @@ Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w1
 
 - **No-WAL durability:** 10M no-WAL `mmap` bulk ingest sweeps LMDB 7/7 (`2,792` vs `4,526 ms`, `574` vs `646 MiB` VmHWM) but is durable only at checkpoints (matching LMDB `MDB_NOSYNC`); acknowledged transactions require WAL-logged modes.
 - **Pager reads, unbuffered load & copying-GC memory:**
-  - Unbuffered `single_load1M` (`1,712.4` vs RocksDB `1,334.8 ms`) is a documented loss (not a verified ceiling): process-wide `strace -c` totals on the isolated `single_load1M` run measure `17` `fdatasync` (`17.8 ms`), `4,632` `pwrite64` (`30.95 ms`), `108` `io_uring_enter` (`33.1 ms`), and `5` `fsync` (`231.3 ms`, of which `4` `fsync` calls occur outside the timed load; total syscalls `336.6 ms`), leaving the residual gap unattributed. Within the same 16 MiB pool budget, `wb_single` (`1,062.4 ms`), `batch` (`1,223.7 ms`), `wb_batch`, and `mmap` all win `#1` over RocksDB (`1,052-1,307 ms` load, `308.0` vs `309.3 ms` `update200k`).
+  - Unbuffered `single_load1M` (`1,712.4` vs RocksDB `1,334.8 ms`) is a documented loss (not a verified
+    ceiling): process-wide `strace -c` totals on the isolated `single_load1M` run measure `17` `fdatasync`
+    (`17.8 ms`), `4,632` `pwrite64` (`30.95 ms`), `108` `io_uring_enter` (`33.1 ms`), and `5` `fsync`
+    (`231.3 ms`, of which `4` `fsync` calls occur outside the timed load; total syscalls `336.6 ms`),
+    leaving the residual gap unattributed. Within the same 16 MiB pool budget, `wb_single` (`1,062.4 ms`),
+    `batch` (`1,223.7 ms`), `wb_batch`, and `mmap` all win `#1` over RocksDB (`1,052-1,307 ms` load, `308.0`
+    vs `309.3 ms` `update200k`).
   - 10M pool VmHWM (`158 MiB` vs RocksDB `47 MiB`) reflects Alien's 2-space copying GC reserving `2 x 64 MiB` (`128 MiB` `RssAnon`) once `27.9 MB` of live state crosses 50% of the 32 MiB semispace (`--gc-stats`).
 - **Relational `SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` (`2.612 ms`) leads relational `WalSyncUnbuffered` (`4.771 ms`); for dense fixed-width integer KV tables, `wal_fast` achieves **2/2 matched-durability `#1` wins** (`FastUnbuffered` `1.847` vs `2.612 ms` = `1.41x` `SIGKILL`-safe; `FastSync` `5,242.6` vs `5,729.8 ms` = `1.09x` power-loss durable), while opt-in `FastBuffered` (`0.295 ms` = `8.85x`, 32 KiB userspace buffer, NOT `SIGKILL`-safe) is reported separately.
 - **Edge WebAssembly (`wasm32`):**

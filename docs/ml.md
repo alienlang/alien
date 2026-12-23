@@ -429,7 +429,12 @@ Do not modify input files while a reader is open.
 - **Ecosystem & Maturity (Honest Trade-off)**:
   - *PyTorch + Triton + NCCL*: Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand.
   - *Alien-ML (`ml`)*:
-    - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, Hopper `sm_90a` WGMMA+TMA FA3, Blackwell `sm_100`/`sm_103` native `tcgen05` FlashAttention-4 (BF16 fwd/bwd + E4M3 FP8 fwd, disable via `ALIEN_ML_FA4_SM100=0`), cuBLASLt FP4/FP8, NVSwitch-5 `multimem` one-shot collectives, GPU PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
+    - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` +
+      `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, Hopper `sm_90a` WGMMA+TMA FA3, Blackwell
+      `sm_100`/`sm_103` native `tcgen05` FlashAttention-4 (BF16 fwd/bwd + E4M3 FP8 fwd, disable via
+      `ALIEN_ML_FA4_SM100=0`), cuBLASLt FP4/FP8, NVSwitch-5 `multimem` one-shot collectives, GPU
+      PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P
+      IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`113/120` clear matched-precision and `27/32` weight-only Genoa scale CPU wins, `35/39` live RecSys CPU wins, `60/0/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
     - Single-GPU A100-80GB LLM pre-training ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)): **1.053x-1.262x** faster across all 8 cells (**8/8** parity-verified wins vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
       - **`gpt-f32` (`EFFICIENT_ATTENTION` SDPA):** **1.053x** faster (`123.55 ms`, `85.1%` MFU vs same-host PyTorch `2.8.0+cu128` `130.05 ms`; `1.033x` vs retained PyTorch `2.15`, `3/3` exact FP32 reps PASS).
@@ -930,7 +935,14 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
     - Pure (`--caps none`, zero `!dyn`) `sm_80` `mma.sync.m16n8k16` + 3-stage `cp.async.cg` + `ldmatrix` 128x128x32 GEMMs with fused DCN-V2 cross epilogues, backward prep, odd-shape scalar fallbacks, and CUDA-Graph plan compilation via `dcn-tc-plan-compile!`.
     - See [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
   - **Test & benchmark coverage**:
-    - Verification: [`tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln`](../tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln), [`tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln`](../tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln), [`tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln`](../tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln), and [`tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln`](../tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln) verify bit-exact CAST, paired-`u32` fused kernels, fused MMoE and TensorCore DCN-V2 PTX kernels, and full-model parity.
+    - Verification:
+      [`tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln`](../tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln),
+      [`tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln`](../tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln),
+      [`tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln`](../tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln),
+      and
+      [`tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln`](../tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln)
+      verify bit-exact CAST, paired-`u32` fused kernels, fused MMoE and TensorCore DCN-V2 PTX kernels, and
+      full-model parity.
     - Benchmarks: [`bench/ml/cr/bench_cr9_bf16_fullmodel.aln`](../bench/ml/cr/bench_cr9_bf16_fullmodel.aln) and [`bench/ml/cr/bench_cr10_bf16_pure_fusion.aln`](../bench/ml/cr/bench_cr10_bf16_pure_fusion.aln) compare BF16 against FP32 and legacy autocast.
 - **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/ml/flash_attn.aln`)**:
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).

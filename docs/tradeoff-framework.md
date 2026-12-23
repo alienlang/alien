@@ -33,7 +33,11 @@ Most strong compiler and runtime changes are **strictly Pareto**: they improve a
 
 ## Layer 3: Profiles, Log-Ratio ROI & Hurdle Rates
 
-Changes on positive ratio metrics are scored with exact additive log ratios (`g = ln(before / after)` for gains, `c = ln(after / before)` for positive unwaived effective costs; zero effective cost takes `roi=inf`). Effective cost ignores noise inside `epsilon_bp` (`0.10%` compile/runtime insns, `0.50%` memory, `0%` exact bytes), aggregate gain requires a strict `> 0.10%` (`epsilon_gain_bp = 10`) threshold, and raw drift still counts toward Debt-Bank replay. Wave 3 isolated CI additionally requires wall-time confirmation.
+Changes on positive ratio metrics are scored with exact additive log ratios (`g = ln(before / after)` for
+gains, `c = ln(after / before)` for positive unwaived effective costs; zero effective cost takes `roi=inf`).
+Effective cost ignores noise inside `epsilon_bp` (`0.10%` compile/runtime insns, `0.50%` memory, `0%` exact
+bytes), aggregate gain requires a strict `> 0.10%` (`epsilon_gain_bp = 10`) threshold, and raw drift still
+counts toward Debt-Bank replay. Wave 3 isolated CI additionally requires wall-time confirmation.
 
 - **Formula:** `ROI_norm = (M * g_primary) / sum_B(H_B * dmult_B * max_cost_in_bucket_B)`
   - Scope multiplier `M`:
@@ -78,7 +82,12 @@ Changes on positive ratio metrics are scored with exact additive log ratios (`g 
 - **Metric domains and zero-capable rows:**
   - Report counts are exact JSON integer tokens. A fraction or exponent token (`1e-400`, `1000.00000000000001`, `1000.5`, `-0.0`) fails closed with exit `2` in the `--score-tradeoff` report loader, in Step 0, and in the compiler-size amendment.
   - `runtime.leaf_cabi.insns` is `nonneg_num` (zero-capable, because it records `max(0, Alien - C)`), so `0` is a valid value; every other `runtime_tail` row (`runtime.*.insns`) stays `pos_num`.
-  - A zero-capable Rule 5 row rising from `0` has no finite log ratio and is never priced. `runtime.leaf_cabi.insns` `0 -> positive` is rejected in Step 2 and Step 3, even with a confirmed metric- or `runtime_tail`-scoped `Perf-Exempt:` (`0 -> 0` and `positive -> 0` pass). `mem.*.alloc_bytes` and `mem.*.peak_live_bytes` `0 -> positive` is a Step 1 Layer 2 `REJECT_RED_LINE`, exempted or not, and Step 3 rejects it too. Only `0 -> positive` `.loc` creation may pass Step 2, and only with a confirmed exemption.
+  - A zero-capable Rule 5 row rising from `0` has no finite log ratio and is never priced.
+    `runtime.leaf_cabi.insns` `0 -> positive` is rejected in Step 2 and Step 3, even with a confirmed
+    metric- or `runtime_tail`-scoped `Perf-Exempt:` (`0 -> 0` and `positive -> 0` pass). `mem.*.alloc_bytes`
+    and `mem.*.peak_live_bytes` `0 -> positive` is a Step 1 Layer 2 `REJECT_RED_LINE`, exempted or not, and
+    Step 3 rejects it too. Only `0 -> positive` `.loc` creation may pass Step 2, and only with a confirmed
+    exemption.
 
 ## Layer 4: Cumulative Debt Bank (Anti-Boiling-Frog)
 
@@ -96,13 +105,37 @@ Small individually rational regressions cannot silently compound forever. `bench
 
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
 
-Live now for [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json) (to be mirrored in `tradeoff.json`): **only** the five compiler self-size and pure-`.aln` tools metrics (`size.src.loc`, `size.compiler.text`, `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`) may grow and be re-baselined in a **standalone re-baselining commit** (raising only those five metrics) via a 3-LLM-reviewed `Perf-Budget-Raise: <metric> <old>-><new> compiler-size-policy: <evidence>` trailer when all three conditions hold against each metric's **pre-growth baseline** (the commit where its budget was last re-baselined, or matched per-commit deltas for the commits being re-baselined since then when unrelated commits intervened):
+Live now for [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json) (to be mirrored in
+`tradeoff.json`): **only** the five compiler self-size and pure-`.aln` tools metrics (`size.src.loc`,
+`size.compiler.text`, `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with
+`size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`) may grow and be re-baselined
+in a **standalone re-baselining commit** (raising only those five metrics) via a 3-LLM-reviewed
+`Perf-Budget-Raise: <metric> <old>-><new> compiler-size-policy: <evidence>` trailer when all three
+conditions hold against each metric's **pre-growth baseline** (the commit where its budget was last
+re-baselined, or matched per-commit deltas for the commits being re-baselined since then when unrelated
+commits intervened):
 
 - **No compile-time regression:** Zero `-O0`/`-O1` regression (Rule 3 holds) and `<= +0.10%` `-O2` compile-time regression introduced by those commits. Pre-existing unrelated Gate 2 compile-speed `FAIL`s stay untouched as visible `FAIL`s on their own budgets (provided their budgets are unchanged, Gate 1 passes, and they did not regress vs the matched baseline).
 - **No runtime regression:** Zero `runtime.*.insns` regression and zero `#1` surrenders introduced by those commits.
 - **No copy-pasta bloat:** Every `src/*.aln` and `tools/**/*.aln` module stays `<= 3,000` LOC, every function stays `<= 150` LOC, and `Stage-2 == Stage-3` holds.
-- **Mechanical enforcement (`--score-tradeoff --budget-raise` & `check_pre_push.aln`):** A `compiler-size-policy:` raise fails closed unless `Reviewed-By:` / `--reviewed-by` carries the designated 3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `claude-sonnet-5-5` or a 1-reviewer commit fails closed), the raise set contains no ordinary raise, and the full protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes` (including `abs_limit_bytes.size.tools.loc`, while ordinary non-CSP `size.tools.loc` raises stay rejected), `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included) stays present and does not rise, no key or profile is added or dropped (a duplicate host entry fails closed), and no effective `ratchet_floor_bp` rises (an omitted key counts as its category default). The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer counts in both reports and compares every valid pair, zeros included.
-- **Strictly excluded from this carve-out:** `size.tools_non_aln.loc`, `size.tests_non_aln.loc`, `size.examples_non_aln.loc`, all emitted user-program sizes (`-Os`, mobile `*_a64`, Wasm32 `*_wasm32`, `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`, `size.rt_templates.bytes`), and all compile-time and runtime budgets (`-Os`/mobile/Wasm32/`hello_*`/`app_media_full_x64`, `*_non_aln`, and `-O0`/`-O1` compile remain strictly downward-only `+0`; `-O2` compile/runtime/emitted-size require an explicitly reviewed Layer 3 Tradeoff gate).
+- **Mechanical enforcement (`--score-tradeoff --budget-raise` & `check_pre_push.aln`):** A
+  `compiler-size-policy:` raise fails closed unless `Reviewed-By:` / `--reviewed-by` carries the designated
+  3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `claude-sonnet-5-5`
+  or a 1-reviewer commit fails closed), the raise set contains no ordinary raise, and the full
+  protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes`
+  (including `abs_limit_bytes.size.tools.loc`, while ordinary non-CSP `size.tools.loc` raises stay
+  rejected), `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included)
+  stays present and does not rise, no key or profile is added or dropped (a duplicate host entry fails
+  closed), and no effective `ratchet_floor_bp` rises (an omitted key counts as its category default).
+  The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer
+  counts in both reports and compares every valid pair, zeros included.
+- **Strictly excluded from this carve-out:** `size.tools_non_aln.loc`, `size.tests_non_aln.loc`,
+  `size.examples_non_aln.loc`, all emitted user-program sizes (`-Os`, mobile `*_a64`, Wasm32 `*_wasm32`,
+  `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`,
+  `size.rt_templates.bytes`), and all compile-time and runtime budgets
+  (`-Os`/mobile/Wasm32/`hello_*`/`app_media_full_x64`, `*_non_aln`, and `-O0`/`-O1` compile remain strictly
+  downward-only `+0`; `-O2` compile/runtime/emitted-size require an explicitly reviewed Layer 3 Tradeoff
+  gate).
 
 ## Practical Developer Cheatsheet
 

@@ -1,6 +1,12 @@
 # AlienTouch Mobile FAQ
 
-Objective engineering answers for iOS (`UIKit` / `SwiftUI`) and Android (`Views` / `Jetpack Compose`) developers evaluating [AlienTouch](touch.md) alongside first-party native toolkits, React Native, and Flutter. Every performance figure below comes from checked-in benchmarks ([`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json), [`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json)) and live simulator/emulator captures ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)).
+Objective engineering answers for iOS (`UIKit` / `SwiftUI`) and Android (`Views` / `Jetpack Compose`)
+developers evaluating [AlienTouch](touch.md) alongside first-party native toolkits, React Native, and
+Flutter. Every performance figure below comes from checked-in benchmarks
+([`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json),
+[`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json)) and live
+simulator/emulator captures ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json),
+[`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)).
 
 For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production Shipping Guide](touch-quickstart.md). For binary wire specs and formal verification details, see the [AlienTouch Technical Internals](touch-internals.md) (or the [AlienTouch Developer Guide](touch.md) for widget screenshots and APIs).
 
@@ -23,7 +29,13 @@ For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production
 
 AlienTouch renders **real native platform views** on both mobile operating systems rather than re-implementing widgets on a custom GPU canvas:
 
-- **iOS ([`ext/touch/ios/`](../ext/touch/ios/)):** [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and drives [`AMUIKitHost.m`](../ext/touch/ios/AMUIKitHost.m), which mounts native `UIKit` controls (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing. Navigation pushes and pops use a host-managed Core Animation stack ([`AMUIKitHostPresent.h`](../ext/touch/ios/AMUIKitHostPresent.h)) rather than `UINavigationController`.
+- **iOS ([`ext/touch/ios/`](../ext/touch/ios/)):**
+  [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and
+  drives [`AMUIKitHost.m`](../ext/touch/ios/AMUIKitHost.m), which mounts native `UIKit` controls
+  (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native
+  `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing.
+  Navigation pushes and pops use a host-managed Core Animation stack
+  ([`AMUIKitHostPresent.h`](../ext/touch/ios/AMUIKitHostPresent.h)) rather than `UINavigationController`.
 - **Android ([`ext/touch/android/`](../ext/touch/android/)):** [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
 - **What stays authentic out of the box:** native scroll deceleration and bounce physics, platform IME composition and default spellcheck, Dynamic Type / font scaling, VoiceOver, TalkBack, and GPU-composited native transitions.
 
@@ -85,7 +97,11 @@ Mutable object graphs make live code replacement tricky because closures, hidden
 
 - **Checked pure UI profile ([`lib/touch/fe.aln`](../lib/touch/fe.aln)):** App logic runs under `--strict-types --caps none` with pure-value immutable `State` and explicit `(update state event)` and `(view state)` entrypoints. Closures inside `State`, unordered maps, and hidden mutable globals are rejected statically by the frontend.
 - **Canonical `AMST v1` state snapshots:** Before swapping bytecode, the runtime serializes the committed `State` into `AMST v1` (copying all live strings out of retiring bytecode string pools). Traversal is strictly bounded by depth and size caps; exceeding a cap returns `AM_ERR_STATE_TOO_LARGE` transactionally without disturbing the running screen.
-- **Schema verification and structural migration:** The runtime verifies the incoming `AMBC v1` module (36-opcode fixed-frame ISA, register bounds, capability subset check) and compares canonical schema descriptors. With `AM_RELOAD_FLAG_AUTO_MIGRATE`, adding, removing, or reordering fields in `State` migrates live values structurally by field name without resetting mounted views. Any verification error leaves the previous valid code and state untouched and surfaces a non-destructive dev HUD overlay.
+- **Schema verification and structural migration:** The runtime verifies the incoming `AMBC v1` module
+  (36-opcode fixed-frame ISA, register bounds, capability subset check) and compares canonical schema
+  descriptors. With `AM_RELOAD_FLAG_AUTO_MIGRATE`, adding, removing, or reordering fields in `State`
+  migrates live values structurally by field name without resetting mounted views. Any verification error
+  leaves the previous valid code and state untouched and surfaces a non-destructive dev HUD overlay.
 - **Honest trade-off:** That determinism comes directly from a restricted programming model. Because `State` cannot hold closures, reference-counted service handles, or arbitrary mutable singletons, developers must model stateful resources explicitly as data IDs and side-effect commands rather than capturing objects directly in view closures.
 - **Same model on the server:** Alien applies the same explicit-state hot-reload discipline to tail-recursive server actors in [`lib/acr_reload.aln`](../lib/acr_reload.aln) (see the [ACR Concurrency Guide](acr.md)).
 
@@ -97,7 +113,12 @@ Mutable object graphs make live code replacement tricky because closures, hidden
 
 At 120 Hz, each frame has an **`8.33 ms`** total budget across event dispatch, layout, diffing, and GPU commit.
 
-- **Direct C-ABI ARM64 calls in Release AOT:** There is no JS VM, no JSON serialization bridge, and no asynchronous bridge queue. On the 10,000-photo `AlienPic` interactive pinch turn (update + layout + diff + wire apply), Zero-VM AOT runs in **`34.14 us` p50** (`0.41%` of an `8.33 ms` frame) / **`51.43 us` p99** (`0.62%` of an `8.33 ms` frame). Compared to a V8 JSON-bridge arm (`22.49 us` p50 / `132.0 us` p99), V8 JIT is faster at median (`1.52x`), while Alien Zero-VM AOT cuts the **p99 tail latency by 2.57x** (`51.43 us` vs `132.0 us`).
+- **Direct C-ABI ARM64 calls in Release AOT:** There is no JS VM, no JSON serialization bridge, and no
+  asynchronous bridge queue. On the 10,000-photo `AlienPic` interactive pinch turn (update + layout + diff +
+  wire apply), Zero-VM AOT runs in **`34.14 us` p50** (`0.41%` of an `8.33 ms` frame) / **`51.43 us` p99**
+  (`0.62%` of an `8.33 ms` frame). Compared to a V8 JSON-bridge arm (`22.49 us` p50 / `132.0 us` p99), V8
+  JIT is faster at median (`1.52x`), while Alien Zero-VM AOT cuts the **p99 tail latency by 2.57x**
+  (`51.43 us` vs `132.0 us`).
 - **Dedicated 120 Hz animation engine:** `AmAnimEngine` runs spring and interpolation ticks directly in native code (`CADisplayLink` on iOS with `0%` idle CPU; per-slot `tickPhysics` on Android). Stepping **64 simultaneous 120 Hz springs** takes **`5.91 us` p50 / `6.93 us` p99** (`0.071%` of an `8.33 ms` frame).
 - **Intra-frame scroll fast path & live simulator/emulator captures:**
   - `AM_VIEW_SCROLL_VIEW` smooth scroll takes **`0.24 us`** p50 in C11 (`183.3x` faster than full layout rebuild `43.99 us`).
@@ -124,7 +145,13 @@ AlienTouch is designed for **bidirectional incremental embedding** inside existi
   - **iOS:** Mount `AMUIKitViewController` directly inside any existing `UINavigationController`, `UITabBarController`, or SwiftUI view hierarchy via [`AMSwiftUIBridge.swift`](../ext/touch/ios/swiftui/AMSwiftUIBridge.swift) (verified under Swift 6 strict concurrency). `touch_cli.aln pack --target ios` emits a drop-in SwiftPM package.
   - **Android:** Mount `AlienTouchHost` inside any existing `Activity`, `Fragment`, or Jetpack Compose screen via [`AlienComposeBridge.kt`](../ext/touch/android/compose/AlienComposeBridge.kt). `touch_cli.aln pack --target android` emits a 16 KiB-aligned Gradle/CMake AAR module.
 - **Embed existing native widgets inside AlienTouch screens:** Use `AM_VIEW_NATIVE` to mount existing UIKit, SwiftUI, Android View, or Jetpack Compose components inside an AlienTouch layout tree. Registries (`AlienNativeRegistries` on Android, `AMSwiftUIBridge.register(on:kind:content:)` on iOS) are default-deny per host instance and communicate through typed `AM_EV_NATIVE_EVENT` events and `AM_EFF_NATIVE` effects.
-- **Or eject to standalone zero-Alien-runtime SwiftUI / Jetpack Compose source:** If a team wants pure Swift 6 + SwiftUI or Kotlin + Jetpack Compose Material 3 source with zero Alien runtime dependency, run `touch_cli.aln build APP.aln --target swiftui|compose --mode eject` ([`examples/touch/emit_swift.aln`](../examples/touch/emit_swift.aln) / [`emit_kotlin.aln`](../examples/touch/emit_kotlin.aln)). See the [Native SwiftUI & Compose Codegen Guide](designs/touch/touch-native-codegen.md) for parity guarantees and release binary sizes.
+- **Or eject to standalone zero-Alien-runtime SwiftUI / Jetpack Compose source:** If a team wants pure Swift
+  6 + SwiftUI or Kotlin + Jetpack Compose Material 3 source with zero Alien runtime dependency, run
+  `touch_cli.aln build APP.aln --target swiftui|compose --mode eject`
+  ([`examples/touch/emit_swift.aln`](../examples/touch/emit_swift.aln) /
+  [`emit_kotlin.aln`](../examples/touch/emit_kotlin.aln)). See the
+  [Native SwiftUI & Compose Codegen Guide](designs/touch/touch-native-codegen.md) for parity guarantees and
+  release binary sizes.
 - **Honest integration considerations for large existing codebases:**
   - Adopting AlienTouch screen-by-screen means building and maintaining thin typed bridges to your app's existing networking client, authentication/session layer, analytics/logging pipeline, and feature-flag system.
   - That bridge layer stays small when screens communicate via coarse-grained domain commands (`AM_EFF_NATIVE`) rather than mirroring dozens of fine-grained native singletons across the boundary.

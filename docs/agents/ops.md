@@ -21,7 +21,14 @@ Each recurring job below lists its target cadence, reproducible repository comma
 
 2. **Daily Engineering Changelog**
    - **Cadence & SLA:** Daily at `00:05 America/Los_Angeles` (`08:05 UTC` in PST / `07:05 UTC` in PDT) (stale if previous calendar day's `docs/changelog/YYYY-MM-DD.md` is missing more than `2h` past midnight PT on any day with landed commits).
-   - **Commands & Scope:** Extract all first-parent commits landed on `origin/main` for the prior calendar day, inspect merged/closed community GitHub PRs and issues (`gh pr list --repo alienlang/alien --state all --limit 100`, `gh issue list --repo alienlang/alien --state all --limit 100`), publish `docs/changelog/YYYY-MM-DD.md` (~55-80 lines with first-mention relative deep links, public `@handle` and PR/issue credits for every community contributor with zero headcount cap [grouped cleanly on high-volume days], plus clean-room open-source design credits), update the previous day's `Next:` footer, and prepend the summary entry in [`docs/CHANGELOG.md`](../CHANGELOG.md).
+   - **Commands & Scope:** Extract all first-parent commits landed on `origin/main` for the prior calendar
+     day, inspect merged/closed community GitHub PRs and issues
+     (`gh pr list --repo alienlang/alien --state all --limit 100`,
+     `gh issue list --repo alienlang/alien --state all --limit 100`), publish `docs/changelog/YYYY-MM-DD.md`
+     (~55-80 lines with first-mention relative deep links, public `@handle` and PR/issue credits for every
+     community contributor with zero headcount cap [grouped cleanly on high-volume days], plus clean-room
+     open-source design credits), update the previous day's `Next:` footer, and prepend the summary entry in
+     [`docs/CHANGELOG.md`](../CHANGELOG.md).
    - **Verification Gates:** `./tools/scripts/sync-doc-links.aln --check`, `./tools/scripts/update-bench-docs.aln --check`, zero Unicode dashes (`U+2013`/`U+2014`), zero tables, and `STRICT_IP_HITS = 0`.
 
 3. **Perf-Guard Continuous Ratchet & Longitudinal Benchmark History**
@@ -41,7 +48,16 @@ Each recurring job below lists its target cadence, reproducible repository comma
 
 6. **GitHub Pull Request & Issue Triage**
    - **Cadence & SLA:** Every `2h` (stale if any new public PR or issue goes unacknowledged `> 4h`).
-   - **Commands & Scope:** Poll `gh pr list --repo alienlang/alien --state open` and `gh issue list --repo alienlang/alien --state open`; promptly thank contributors, request splitting for oversized PRs, and run local isolated verification plus full 3-frontier-LLM adversarial review (`0C/0H/0M`). For sound external PRs with straightforward, self-contained findings, fix them directly on the PR or merge commit (preserving git authorship / `Co-authored-by:` and `docs/CHANGELOG.md` credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and merge (requesting author changes for major redesigns, oversized PRs that need splitting, or author design intent). Resolve small bugs and doc issues autonomously, and escalate potentially bloating feature proposals to the maintainer. Internal agent-authored changes merge directly to `main`, without opening GitHub PRs, after passing required adversarial review and verification gates.
+   - **Commands & Scope:** Poll `gh pr list --repo alienlang/alien --state open` and
+     `gh issue list --repo alienlang/alien --state open`; promptly thank contributors, request splitting for
+     oversized PRs, and run local isolated verification plus full 3-frontier-LLM adversarial review
+     (`0C/0H/0M`). For sound external PRs with straightforward, self-contained findings, fix them directly
+     on the PR or merge commit (preserving git authorship / `Co-authored-by:` and `docs/CHANGELOG.md`
+     credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and
+     merge (requesting author changes for major redesigns, oversized PRs that need splitting, or author
+     design intent). Resolve small bugs and doc issues autonomously, and escalate potentially bloating
+     feature proposals to the maintainer. Internal agent-authored changes merge directly to `main`, without
+     opening GitHub PRs, after passing required adversarial review and verification gates.
    - **Verification Gates:** Full checklist in [`docs/agents/review.md`](review.md#7-github-pull-requests--issues-triage-policy), `make check-pre-push` (`--require-3-llm` on PR merges), and explicit AI-agent disclosure on public comments.
 
 7. **Runner & Fleet Operations Supervisor**

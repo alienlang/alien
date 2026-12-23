@@ -116,12 +116,31 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - Pure CPU & model definitions: [`lib/ml/recsys_models.aln`](../lib/ml/recsys_models.aln), [`lib/ml/ple_cpu.aln`](../lib/ml/ple_cpu.aln).
   - Fused GPU gate/combine, packed multi-level PLE (`L=1..4`), and single-pass tower backward: [`lib/ml/cuda_recsys_mmoe.aln`](../lib/ml/cuda_recsys_mmoe.aln), [`lib/ml/cuda_mmoe_fused.aln`](../lib/ml/cuda_mmoe_fused.aln), [`lib/ml/cuda_mmoe_ple_fused.aln`](../lib/ml/cuda_mmoe_ple_fused.aln), [`lib/ml/cuda_mmoe_tower_fused.aln`](../lib/ml/cuda_mmoe_tower_fused.aln), [`lib/ml/cuda_ple_multilevel.aln`](../lib/ml/cuda_ple_multilevel.aln).
 - **Jagged Sequential Ranking (HSTU):**
-  - Pure jagged Flash-HSTU reference & GPU kernels: [`lib/ml/flash_hstu.aln`](../lib/ml/flash_hstu.aln), [`lib/ml/cuda_recsys_hstu.aln`](../lib/ml/cuda_recsys_hstu.aln), [`lib/ml/cuda_jagged_hstu_attn.aln`](../lib/ml/cuda_jagged_hstu_attn.aln), [`lib/ml/cuda_jagged_hstu_gate.aln`](../lib/ml/cuda_jagged_hstu_gate.aln), [`lib/ml/cuda_hstu_small_fused.aln`](../lib/ml/cuda_hstu_small_fused.aln), [`lib/ml/cuda_hstu_prefix_cache.aln`](../lib/ml/cuda_hstu_prefix_cache.aln), [`lib/ml/cuda_hstu_sm90a.aln`](../lib/ml/cuda_hstu_sm90a.aln).
+  - Pure jagged Flash-HSTU reference & GPU kernels: [`lib/ml/flash_hstu.aln`](../lib/ml/flash_hstu.aln),
+    [`lib/ml/cuda_recsys_hstu.aln`](../lib/ml/cuda_recsys_hstu.aln),
+    [`lib/ml/cuda_jagged_hstu_attn.aln`](../lib/ml/cuda_jagged_hstu_attn.aln),
+    [`lib/ml/cuda_jagged_hstu_gate.aln`](../lib/ml/cuda_jagged_hstu_gate.aln),
+    [`lib/ml/cuda_hstu_small_fused.aln`](../lib/ml/cuda_hstu_small_fused.aln),
+    [`lib/ml/cuda_hstu_prefix_cache.aln`](../lib/ml/cuda_hstu_prefix_cache.aln),
+    [`lib/ml/cuda_hstu_sm90a.aln`](../lib/ml/cuda_hstu_sm90a.aln).
 - **Two-Tower Retrieval, Ranking Losses & Optimizers:**
   - CPU ANN retrieval (`flat`, `ivf_flat`, `ivf_pq`, `hnsw`): [`lib/ml/ann.aln`](../lib/ml/ann.aln), [`lib/ml/ann_rt.aln`](../lib/ml/ann_rt.aln), [CPU ANN Guide](designs/ml/ml-ann.md).
-  - Fused multi-task BCE/Focal, InfoNCE/Log-Q, chunked CE/sampled-softmax, ListNet/LambdaRank, LayerNorm/RMSNorm, and multi-tensor AdamW: [`lib/ml/cuda_recsys_loss.aln`](../lib/ml/cuda_recsys_loss.aln), [`lib/ml/cuda_retrieval_infonce.aln`](../lib/ml/cuda_retrieval_infonce.aln), [`lib/ml/cuda_fused_ce_retrieval.aln`](../lib/ml/cuda_fused_ce_retrieval.aln), [`lib/ml/cuda_listwise_rank_loss.aln`](../lib/ml/cuda_listwise_rank_loss.aln), [`lib/ml/cuda_recsys_fused_ln.aln`](../lib/ml/cuda_recsys_fused_ln.aln), [`lib/ml/cuda_recsys_adamw_fused.aln`](../lib/ml/cuda_recsys_adamw_fused.aln).
+  - Fused multi-task BCE/Focal, InfoNCE/Log-Q, chunked CE/sampled-softmax, ListNet/LambdaRank,
+    LayerNorm/RMSNorm, and multi-tensor AdamW:
+    [`lib/ml/cuda_recsys_loss.aln`](../lib/ml/cuda_recsys_loss.aln),
+    [`lib/ml/cuda_retrieval_infonce.aln`](../lib/ml/cuda_retrieval_infonce.aln),
+    [`lib/ml/cuda_fused_ce_retrieval.aln`](../lib/ml/cuda_fused_ce_retrieval.aln),
+    [`lib/ml/cuda_listwise_rank_loss.aln`](../lib/ml/cuda_listwise_rank_loss.aln),
+    [`lib/ml/cuda_recsys_fused_ln.aln`](../lib/ml/cuda_recsys_fused_ln.aln),
+    [`lib/ml/cuda_recsys_adamw_fused.aln`](../lib/ml/cuda_recsys_adamw_fused.aln).
 - **Tabular Feature Embeddings & GPU GBDT:**
-  - Piecewise-Linear Quantile Embeddings (`PLE`), Flash-NODE, and oblivious, leaf-wise, and multi-task vector-leaf GPU GBDT: [`lib/ml/tabular_layers.aln`](../lib/ml/tabular_layers.aln), [`lib/ml/cuda_ple.aln`](../lib/ml/cuda_ple.aln), [`lib/ml/cuda_node_flash.aln`](../lib/ml/cuda_node_flash.aln), [`lib/ml/cuda_gbdt_oblivious.aln`](../lib/ml/cuda_gbdt_oblivious.aln), [`lib/ml/cuda_gbdt_hist_leafwise.aln`](../lib/ml/cuda_gbdt_hist_leafwise.aln), [`lib/ml/cuda_gbdt_multitask.aln`](../lib/ml/cuda_gbdt_multitask.aln).
+  - Piecewise-Linear Quantile Embeddings (`PLE`), Flash-NODE, and oblivious, leaf-wise, and multi-task
+    vector-leaf GPU GBDT: [`lib/ml/tabular_layers.aln`](../lib/ml/tabular_layers.aln),
+    [`lib/ml/cuda_ple.aln`](../lib/ml/cuda_ple.aln),
+    [`lib/ml/cuda_node_flash.aln`](../lib/ml/cuda_node_flash.aln),
+    [`lib/ml/cuda_gbdt_oblivious.aln`](../lib/ml/cuda_gbdt_oblivious.aln),
+    [`lib/ml/cuda_gbdt_hist_leafwise.aln`](../lib/ml/cuda_gbdt_hist_leafwise.aln),
+    [`lib/ml/cuda_gbdt_multitask.aln`](../lib/ml/cuda_gbdt_multitask.aln).
 
 ---
 
