@@ -5,8 +5,8 @@
 ;;; O2 + ASan/UBSan + Valgrind unit/fuzz suite (incl. NULL-slice / negative-length C-ABI rejects) for
 ;;; `ext/touch/android/am_android_leaf_s.aln`, fresh-JVM -Xcheck:jni (plain + ASan/UBSan) lazy-bind,
 ;;; mismatched-array-class and AMBP allocation probes, and a prebuilt-only CMake configure. The leaf mutant gate,
-;;; direct-pin JNI harness, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe + host Java mutants),
-;;; staging-plan, overlap and turn unit C, column 4 staging JVM probe and JNI mutant tables live in
+;;; direct-pin JNI harness, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe and CommitProbe + host Java
+;;; mutants), staging-plan, overlap, turn and commit unit C, column 4 staging JVM probe and JNI mutant tables live in
 ;;; tests/touch/android_leaf_s_helpers.aln.
 
 (import sh :as sh)
@@ -1454,15 +1454,16 @@
     "  }\n"
     "  return 0;\n}\n"))
 
-;; Unit C main: every unit / fuzz / differential suite in order, or only the host event and turn suites (`unit ev`,
-;; used by the leaf mutation gate) when given an argument.
+;; Unit C main: every unit / fuzz / differential suite in order, or only the host event, turn and commit suites
+;; (`unit ev`, used by the leaf mutation gate) when given an argument.
 (def- unit-c-main () -> str
   (cat
     "int main(int argc, char **argv) {\n"
     "  (void)argv;\n"
     "  if (argc > 1) {\n"
     "    int e = test_ev();\n"
-    "    return e ? e : test_turn();\n"
+    "    if (!e) e = test_turn();\n"
+    "    return e ? e : test_commit();\n"
     "  }\n"
     "  int r = test_scalar(); if (r) return r;\n"
     "  r = test_utf8_amev(); if (r) return r;\n"
@@ -1488,12 +1489,14 @@
     "  r = test_overlap(); if (r) return r;\n"
     "  r = fuzz_ammq_overlap(); if (r) return r;\n"
     "  r = test_turn(); if (r) return r;\n"
+    "  r = test_commit();\n"
+    "  if (r) return r;\n"
     "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
     "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
     "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
     "20,000-table LongTable rehash layout diff + 1,000,000-event host admission diff + staging plan vectors + "
     "100,000-case plan-vs-leaf extent / reject diff + direct C-ABI AMBP / AMMQ overlap + 20,000-packet AMMQ r <= q "
-    "overlap diff + 1,000,000-case host turn / commit epoch diff)\\n\");\n"
+    "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
@@ -1540,7 +1543,8 @@
              (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part4) (unit-c-part5) (unit-c-part6)
                                     (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part10) (unit-c-part11)
                                     (unit-c-part3) (alh/unit-c-plan) (alh/unit-c-plan-fuzz)
-                                    (alh/unit-c-overlap) (alh/unit-c-turn) (unit-c-main))))
+                                    (alh/unit-c-overlap) (alh/unit-c-turn) (alh/unit-c-commit)
+                                    (unit-c-main))))
              (bin (sh/path-join wd "unit_o2"))
              (r0 (check-shared cc re wd obj inc))
              (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
@@ -2314,8 +2318,8 @@
       (progn (print-err (cat "[FAIL] test_android_leaf_s AAR DSO copy:\n" (at cp 2))) -1))))
 
 ;; Fresh JVM probes with NO AlienJniBridge.loadLibrary* call: plain -O2 DSO, then an ASan/UBSan DSO with the
-;; dynamic ASan runtime preloaded. Returns 0 ok, >= 1 skips, -1 failure.
-(def- run-jvm-checks ((root str) (wd str) (jc str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+;; dynamic ASan runtime preloaded; htgt builds the stale leaf object. Returns 0 ok, >= 1 skips, -1 failure.
+(def- run-jvm-checks ((root str) (wd str) (jc str) (obj str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((jh (alh/java-home)) (javac (or (alh/find-tool "javac") "")) (java (or (alh/find-tool "java") ""))
         (cc (or (alh/find-tool "clang") (alh/find-tool "gcc") "")))
     (if (or (equal jh "") (equal javac "") (equal java "") (equal cc ""))
@@ -2328,6 +2332,8 @@
                                  (jvm-probe-7) (alh/jvm-probe-staging) (jvm-probe-2))))
              (_ (write-file (sh/path-join pdir "HostProbe.java") (alh/host-probe-java)))
              (_ (write-file (sh/path-join pdir "TurnProbe.java") (alh/turn-probe-java)))
+             (_ (write-file (sh/path-join pdir "CommitProbe.java") (alh/commit-probe-java)))
+             (_ (write-file (sh/path-join pdir "StaleProbe.java") (alh/stale-probe-java)))
              (srcs (prefix-paths jdir
                         (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                               "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -2339,7 +2345,9 @@
              (jc-r (sh/exec-cmd (append (list javac "-Xlint:all" "-Werror" "-d" cls)
                                         (append srcs (list (sh/path-join pdir "LeafJvmProbe.java")
                                                            (sh/path-join pdir "HostProbe.java")
-                                                           (sh/path-join pdir "TurnProbe.java")))) ""))
+                                                           (sh/path-join pdir "TurnProbe.java")
+                                                           (sh/path-join pdir "CommitProbe.java")
+                                                           (sh/path-join pdir "StaleProbe.java")))) ""))
              (plain (sh/path-join wd "jvm-plain"))
              (b1 (if (= (at jc-r 0) 0) (alh/build-leaf-so cc jh root jc obj plain (list "-O2")) jc-r))
              (p1 (if (= (at b1 0) 0) (run-probes java cls plain nil 0 "plain") -1))
@@ -2349,10 +2357,13 @@
              (p3 (if (= p2 0) (run-probe java cls nd nil -1 "no-DSO pure-Java") -1))
              (p4 (if (= p3 0) (alh/check-host-probe cc jh java root jc obj wd cls) -1))
              (p5 (if (= p4 0) (alh/check-turn-probe cc jh java root jc obj wd cls) -1))
-             (p6 (if (= p5 0) (alh/check-turn-mutants javac java srcs (sh/path-join pdir "TurnProbe.java") wd) -1)))
+             (p6 (if (= p5 0) (alh/check-turn-mutants javac java srcs (sh/path-join pdir "TurnProbe.java") wd) -1))
+             (p7 (if (= p6 0) (alh/check-commit-probe cc jh java root jc obj wd cls) -1))
+             (p8 (if (= p7 0) (alh/check-commit-mutants javac java srcs (sh/path-join pdir "CommitProbe.java") wd) -1))
+             (p9 (if (= p8 0) (alh/check-stale-leaf (vec cc jh java javac htgt) root jc wd cls srcs pdir) -1)))
       (cond
         ((not (= (at b1 0) 0)) (progn (print-err (cat "[FAIL] JVM probe build:\n" (at b1 1) (at b1 2))) -1))
-        ((< p6 0) -1)
+        ((< p9 0) -1)
         (t (progn
              (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
                          " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
@@ -2468,7 +2479,7 @@
                   (s3m (if (>= s3 0) (alh/check-leaf-gates root wd htgt) -1))
                   (s4 (if (>= s3m 0) (run-cli-checks root wd re) -1))
                   (s5 (if (>= s4 0)
-                        (run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
+                        (run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")) htgt)
                         -1))
                   (s6 (if (>= s5 0) (check-cmake-prebuilt root wd) -1))
                   (what (cat "4 ELF64 targets, " (str want) " hidden leaves, wrapper/header parity, ASan/UBSan +"
