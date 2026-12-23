@@ -469,7 +469,7 @@
         ""
         "## Reproducing and testing"
         ""
-        "- Conformance, differential Linux-vs-AlienOS HTTP/1.1 parity, GC/credit stress, W^X/guard/Page-0 triple-faults, malformed ELF64 rejection, and TAP altname lock security suite: `make test-os-uk-web` (or `build/alien-run --lib-dir lib tests/run_os_uk_web_test.aln --require-kvm`)."
+        "- Conformance, differential Linux-vs-AlienOS HTTP/1.1 parity, GC/credit stress, W^X/guard/Page-0 triple-faults, malformed ELF64 rejection, and TAP altname lock security suite: `make test-os-uk-web` (or `build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln --require-kvm`)."
         "- Full pinned 5-round benchmark: `build/alien-run --lib-dir lib bench/alien_os/uk_web/run_uk_web_bench.aln --rounds 5 --out-json bench/alien_os/uk_web/results.json`."
         "- Mechanical README regeneration from `results.json` and pinned Wave 2 baseline: `build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln bench/alien_os/uk_web/results.json /tmp/w2_results.json bench/alien_os/uk_web/README.md`."
         "")

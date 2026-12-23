@@ -946,7 +946,7 @@ AlienOS App API & SDK (specification: [`docs/os.md`](../docs/os.md)):
 - **Reference microkernel (`os_ref*`)**: declarative boot manifest, generation-bound slots with resource prefixes and one-shot argument-scoped caps, canonical CAS VFS with immutable prefixes and quotas (`os_vfs`), direct and staged linear IPC with `fid@k` handle tombstones, the `RUNNING -> QUIESCING -> RECOVERING -> RUNNING | FAILED` lifecycle, the `framed_ro` latch, and structured effects.
 - **Service (`os_service`)**: pure dispatcher, reference compartment and broker model for the `os_k_boot` / `os_k_exec` / `os_k_read` ABI (at-most-once broker-numbered requests, endpoint-scoped reads, sticky latch across reboots, `< 8 KiB` snapshot pages).
 - **Host adapter (`os_host`)**: runs an app over a scoped host directory mounted at `/host` and commits its writes back on exit code 0, re-resolving every target with `fs_safe` (advisory against concurrent writers).
-- **Tests**: `./build/alien-run --lib-dir lib tests/os_app_api_test.aln`; sample apps in [`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln).
+- **Tests**: `./build/alien-run --lib-dir lib tests/os/os_app_api_test.aln`; sample apps in [`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln).
 
 ### `sse` (`lib/sse.aln`)
 Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator:

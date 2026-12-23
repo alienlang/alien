@@ -981,16 +981,16 @@
 ;; Audit all Lean proof files recursively across bench/verify/** and lib/** using comment-stripped runners and Makefile.
 (def- check-all-lean-wiring ((root str) (mk-code str) (fails i64)) -> i64 (!io !fs-ro)
   (let* ((os-f (cat (read-aln-code (sh/path-join root "tests/run_os_formal_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_capstone_verify_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_net_freestanding_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_access_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_v4_access_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_v4_composition_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_boot_sm_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_boot_m5_sm_test.aln"))))
+                    (read-aln-code (sh/path-join root "tests/os/run_os_capstone_verify_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/net/run_os_net_freestanding_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/net/run_os_net_wl_access_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/net/run_os_net_wl_v4_access_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/net/run_os_net_wl_v4_composition_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/run_os_boot_sm_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/run_os_boot_m5_sm_test.aln"))))
          (os-e (cat (read-aln-code (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
-                    (read-aln-code (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
+                    (read-aln-code (sh/path-join root "tests/os/run_os_unified_extract_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/os/net/run_os_net_freestanding_test.aln"))))
          (rv (read-aln-code (sh/path-join root "bench/verify/run_verify.aln")))
          (crypto-r (read-aln-code (sh/path-join root "tests/crypto/run_verify_crypto.aln")))
          (all-leans (append (walk-lean-files root "bench/verify") (walk-lean-files root "lib"))))
