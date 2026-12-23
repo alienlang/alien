@@ -534,7 +534,7 @@
            (if (pairp t4) (list op dst (nth 2 ins) (nth 3 ins) (car t4)) (list op dst (nth 2 ins) (nth 3 ins))))
          nil))
       (163 (if (and (not flag-free-only-p) (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)) (list 163 dst dst) nil))
-      ((69 78 189 139) (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list op dst (nth 2 ins)) nil))
+      ((69 189) (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list op dst (nth 2 ins)) nil))
       (77 (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list 77 dst (nth 2 ins) (nth 3 ins)) nil))
       (else nil))))
 ;; Retarget a 2-op read-modify-write ALU instruction on `r` to operate on `dst` (when `dst` is not its rhs).
@@ -800,7 +800,7 @@
 (def- xa-be-x64-lv-prod-dst (ins)
   (let ((op (car ins)))
     (case op
-      ((1 2 4 14 15 16 38 40 42 44 56 69 70 77 78 80 84 93 120 132 135 139 143 148 187 189 245 246 247 261 271 272 396 397) (nth 1 ins))
+      ((1 2 4 14 15 16 38 40 42 44 56 69 70 77 80 84 93 120 132 135 143 148 187 189 245 246 247 261 271 272 396 397) (nth 1 ins))
       (163 (if (fx= (nth 1 ins) (nth 2 ins)) (nth 1 ins) -1))
       (145 (nth 2 ins))
       (else -1))))
@@ -900,11 +900,9 @@
 ;; Return the GPR tested against zero by `(28 r r)` or `(10 r 0)`, or -1 otherwise.
 (def- xa-be-x64-lv-nz-test-reg (ins)
   (let ((op (car ins)))
-    (cond
-      ((and (fx= op 28) (fx= (nth 1 ins) (nth 2 ins))) (nth 1 ins))
-      ((and (fx= op 10) (numberp (nth 2 ins)) (fx= (nth 2 ins) 0)) (nth 1 ins))
-      (t -1))))
-
+    (cond ((and (fx= op 28) (fx= (nth 1 ins) (nth 2 ins))) (nth 1 ins))
+          ((and (fx= op 10) (numberp (nth 2 ins)) (fx= (nth 2 ins) 0)) (nth 1 ins))
+          (t -1))))
 ;; True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
 (def- xa-be-x64-lv-ctz-guard-match-p (src xs ls)
   (if (and (fx>= src 0) (not (fx= src 11)) (pairp xs) (pairp (cdr xs)) (pairp (cdr (cdr xs))))
@@ -917,24 +915,26 @@
                   (fx= (fxand l2 2048) 0)))))
     nil))
 
-;; Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` immediately after `test/cmp src, 0; je lbl`.
+;; Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` after `test/cmp src, 0; je lbl` (keeping `xor32 dst, dst` when `dst != src`).
 (def- xa-be-x64-lv-rw-nz-ctz (ins rem o0 o0-op out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((src (xa-be-x64-lv-nz-test-reg ins)))
     (if (and (fx>= src 0) (or (fx= o0-op 5) (fx= o0-op 6)) (equal (nth 1 o0) "e")
              (xa-be-x64-lv-ctz-guard-match-p src (cdr out) (cdr out-lives)))
-      (let* ((o2 (nth 2 out))
-             (l3 (nth 3 out-lives))
-             (tail-o (cdr (cdr (cdr (cdr out)))))
-             (tail-l (cdr (cdr (cdr (cdr out-lives)))))
-             (l0-new (xa-be-x64-lv-step o2 l3 lbl-to-bid live-in-m call-arity-m ret-mask))
+      (let* ((o2 (nth 2 out)) (dst (nth 1 o2)) (l3 (nth 3 out-lives))
+             (tail-o (cdr (cdr (cdr (cdr out))))) (tail-l (cdr (cdr (cdr (cdr out-lives)))))
+             (l2 (xa-be-x64-lv-step o2 l3 lbl-to-bid live-in-m call-arity-m ret-mask))
+             (pre-o (if (fx= dst src) (cons o2 tail-o) (cons (list 163 dst dst) (cons o2 tail-o))))
+             (l0-new (if (fx= dst src) l2 (xa-be-x64-lv-step (car pre-o) l2 lbl-to-bid live-in-m call-arity-m ret-mask)))
+             (pre-l (if (fx= dst src) (cons l3 tail-l) (cons l2 (cons l3 tail-l))))
              (l-ins (xa-be-x64-lv-step o0 l0-new lbl-to-bid live-in-m call-arity-m ret-mask))
              (nlive (xa-be-x64-lv-step ins l-ins lbl-to-bid live-in-m call-arity-m ret-mask)))
-        (list rem nlive (cons ins (cons o0 (cons o2 tail-o))) (cons l-ins (cons l0-new (cons l3 tail-l)))))
+        (list rem nlive (cons ins (cons o0 pre-o)) (cons l-ins (cons l0-new pre-l))))
       nil)))
-
-;; Finalize a rewritten block, stripping a leading `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is proven non-zero on entry.
+;; Finalize a rewritten block, stripping `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is nonzero (keeping `xor32 dst, dst` when `dst != nz-r`).
 (def- xa-be-x64-lv-finish-blk (nz-r out out-lives)
-  (if (xa-be-x64-lv-ctz-guard-match-p nz-r out out-lives) (cons (nth 1 out) (cdr (cdr (cdr out)))) out))
+  (if (xa-be-x64-lv-ctz-guard-match-p nz-r out out-lives)
+    (let* ((bsx (nth 1 out)) (dst (nth 1 bsx)) (tl (cons bsx (cdr (cdr (cdr out))))))
+      (if (fx= dst nz-r) tl (cons (list 163 dst dst) tl))) out))
 
 ;; Live-in mask of local jump target `lbl`, or -1 when it is not a block of this function or liveness is unsolved.
 (def xa-be-x64-lv-tgt-in (lbl lbl-to-bid live-in-m)
