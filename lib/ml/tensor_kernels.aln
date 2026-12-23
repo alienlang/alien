@@ -16,6 +16,10 @@
           eval-dot-interact-bwd-pv eval-tbe-fwd-pv eval-ln-fwd-rows
           eval-ln-bwd-rows eval-pure-fused-op eval-fused-op-node)
 
+  ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
+  (def- empty-pv ((tag str)) -> any
+    (if (fx< (len tag) 0) (empty-pv tag) (pvec-empty)))
+
   ;; Builds a pvec of n copies of val.
   (def- fill-pvec-loop ((n i64) (val any) (pv any)) -> any
     (if (fx<= n 0)
@@ -23,18 +27,14 @@
       (fill-pvec-loop (fx- n 1) val (pvec-push pv val))))
 
   ;; Non-acyclic scalar-to-f64 converter so kernel loops never inline the 5-way type dispatch.
-  (def- to-f64-impl ((v any) (tag str)) -> f64
+  (def- to-f64 ((v any)) -> f64
     (cond
-      ((fx< (len tag) 0) (to-f64-impl v tag))
+      ((and (f32-vecp v) (fx< (f32-vec-len v) 0)) (to-f64 v))
       ((f64p v) v)
       ((numberp v) (f64 v))
       ((eq v t) 1.0)
       ((null v) 0.0)
       (t (error "tensor: cannot convert value to f64"))))
-
-  ;; Converts an integer or float scalar value to f64.
-  (def- to-f64 ((v any)) -> f64
-    (to-f64-impl v ""))
 
   ;; Non-acyclic fused pure-buf element load + f64 conversion so pure kernels avoid repeated inline bloat.
   (def- pvec-f64 ((pv any) (idx i64) (tag str)) -> f64
@@ -47,17 +47,13 @@
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
 
   ;; Non-acyclic float rounding helper so reference kernels never inline rounding at 35+ call sites.
-  (def- eval-cast-flt-impl ((dt sym) (v f64) (tag str)) -> f64
+  (def- eval-cast-flt ((dt sym) (v f64)) -> f64
     (cond
-      ((fx< (len tag) 0) (eval-cast-flt-impl dt v tag))
+      ((and (f64< v 0.0) (f64> v 0.0)) (eval-cast-flt dt v))
       ((eq dt 'f32) (num/f32-round v))
       ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits v)))
       ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits v)))
       (t v)))
-
-  ;; Rounds a float value to the target dtype (f16, bf16, f32, or f64).
-  (def- eval-cast-flt ((dt sym) (v f64)) -> f64
-    (eval-cast-flt-impl dt v ""))
 
   ;; Narrows each of the first n f32 accumulator values of pv once to half dtype dt (f16 or bf16).
   (def- eval-round-pvec-loop ((dt sym) (pv any) (i i64) (n i64) (dst any)) -> any
@@ -90,7 +86,7 @@
         (error (cat "ml-eval-pure: " who " offset out of bounds"))
         t)))
 
-  ;; Loops entries k in [s0, s1) for one bag of embedding-bag forward (O(lookups * D), zero table copy).
+  ;; Loops entries k in [s0, s1) for one bag of embedding-bag forward (unbranched inner loop, O(lookups * D), zero table copy).
   (def- eval-eb-bag-loop ((tpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (dt sym) (dst any)) -> any
     (if (fx>= k s1)
       dst
@@ -117,7 +113,7 @@
                          dst1)))
             (eval-eb-bags-loop tpv vpv opv wpv v (fx+ b 1) bsz d mode dt dst2))))))
 
-  ;; Loops entries k in [s0, s1) for one bag of embedding-bag backward.
+  ;; Loops entries k in [s0, s1) for one bag of embedding-bag backward (unbranched inner loop).
   (def- eval-eb-bwd-bag-loop ((gpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (msc f64) (dt sym) (dst any)) -> any
     (if (fx>= k s1)
       dst
@@ -191,31 +187,30 @@
       dst
       (eval-copy-into src src-off dst-off (fx+ j 1) n (pvec-set dst (fx+ dst-off j) (pure-buf-ref src (fx+ src-off j))))))
 
-  ;; Loops batches for jagged-to-padded pure evaluation.
-  (def- eval-j2p-loop ((vpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
+  ;; Loops batches for jagged-to-padded (pad-p=t) or padded-to-jagged (pad-p=nil) pure evaluation.
+  (def- eval-jp-loop ((pad-p bool) (src any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
     (if (fx>= b bsz)
       dst
       (let* ((s0 (pure-buf-ref opv b))
              (s1 (pure-buf-ref opv (fx+ b 1))))
         (if (or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 l))
-          (error "ml-eval-pure: jagged-to-padded offset out of bounds")
+          (error (if pad-p
+                   "ml-eval-pure: jagged-to-padded offset out of bounds"
+                   "ml-eval-pure: padded-to-jagged offset out of bounds"))
           (let* ((cnt0 (fx- s1 s0))
                  (cnt (if (fx> cnt0 ml) ml cnt0))
-                 (dst1 (eval-copy-into vpv (fx* s0 d) (fx* (fx* b ml) d) 0 (fx* cnt d) dst)))
-            (eval-j2p-loop vpv opv (fx+ b 1) bsz ml d l dst1))))))
+                 (j-off (fx* s0 d))
+                 (p-off (fx* (fx* b ml) d))
+                 (dst1 (eval-copy-into src (if pad-p j-off p-off) (if pad-p p-off j-off) 0 (fx* cnt d) dst)))
+            (eval-jp-loop pad-p src opv (fx+ b 1) bsz ml d l dst1))))))
+
+  ;; Loops batches for jagged-to-padded pure evaluation.
+  (def- eval-j2p-loop ((vpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
+    (eval-jp-loop t vpv opv b bsz ml d l dst))
 
   ;; Loops batches for padded-to-jagged pure evaluation.
   (def- eval-p2j-loop ((dpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
-    (if (fx>= b bsz)
-      dst
-      (let* ((s0 (pure-buf-ref opv b))
-             (s1 (pure-buf-ref opv (fx+ b 1))))
-        (if (or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 l))
-          (error "ml-eval-pure: padded-to-jagged offset out of bounds")
-          (let* ((cnt0 (fx- s1 s0))
-                 (cnt (if (fx> cnt0 ml) ml cnt0))
-                 (dst1 (eval-copy-into dpv (fx* (fx* b ml) d) (fx* s0 d) 0 (fx* cnt d) dst)))
-            (eval-p2j-loop dpv opv (fx+ b 1) bsz ml d l dst1))))))
+    (eval-jp-loop nil dpv opv b bsz ml d l dst))
 
   ;; Compares two (val . idx) pairs for stable argsort (NaN last in asc, first in desc; BigInt-safe for i64).
   (def- eval-sort-less-p ((a any) (b any) (dt sym) (desc-p bool)) -> bool
@@ -348,10 +343,6 @@
        (let ((e (mp/exp s)))
          (f64* s (f64/ e (f64+ 1.0 e)))))))
 
-  ;; Computes numerically stable SiLU(s) = s / (1 + exp(-s)) in f64.
-  (def- eval-hstu-silu ((s f64)) -> f64
-    (eval-hstu-silu-impl s ""))
-
   ;; Returns the normalization multiplier 1/max_S, 1/L_b, or 1.0 for HSTU norm-mode.
   (def- eval-hstu-norm-scale ((lb i64) (max-s i64) (norm-mode i64)) -> f64
     (cond
@@ -395,9 +386,12 @@
   (def- buf->pvec-loop ((src any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n) dst (buf->pvec-loop src (fx+ i 1) n (pvec-push dst (pure-buf-ref src i)))))
 
-  ;; Converts any pure-buf (f32-vec or pvec) into a pvec (O(1) when already pvec).
+  ;; Non-acyclic conversion from any pure-buf (f32-vec or pvec) into a pvec (O(1) when already pvec).
   (def pure-buf->pvec ((buf any)) -> any
-    (if (f32-vecp buf) (buf->pvec-loop buf 0 (pure-buf-len buf) (pvec-empty)) buf))
+    (cond
+      ((and (f32-vecp buf) (fx< (f32-vec-len buf) 0)) (pure-buf->pvec buf))
+      ((f32-vecp buf) (buf->pvec-loop buf 0 (f32-vec-len buf) (empty-pv "")))
+      (t buf)))
 
   ;; Non-acyclic in-place f64-vec store helper (avoids multi-store BCE/unroll Wasm32 bloat on cold/descending loops).
   (def- f64v-set-at ((dst !f64-vec) (idx i64) (v f64) (tag str)) -> !f64-vec
@@ -421,14 +415,18 @@
              (v (if (f64p raw) raw (to-f64 raw))))
         (pvec->f64-vec-loop pv (fx- i 1) (f64v-set-at dst i v "")))))
 
-  ;; Materializes any pure-buf (f32-vec or pvec) into a fresh affine !f64-vec.
+  ;; Non-acyclic materialization of any pure-buf (f32-vec or pvec) into a fresh affine !f64-vec.
   (def pvec->f64-vec ((pv any)) -> !f64-vec
-    (let ((n (pure-buf-len pv))) (pvec->f64-vec-loop pv (fx- n 1) (f64-vec-make n 0.0))))
+    (if (and (f32-vecp pv) (fx< (f32-vec-len pv) 0))
+      (pvec->f64-vec pv)
+      (let ((n (pure-buf-len pv))) (pvec->f64-vec-loop pv (fx- n 1) (f64-vec-make n 0.0)))))
 
-  ;; Returns a read-only f32-vec for pure-buf (O(1) identity when already f32-vec).
+  ;; Non-acyclic conversion to a read-only f32-vec for pure-buf (O(1) identity when already f32-vec).
   (def pure-buf->f32-vec ((buf any)) -> f32-vec
-    (if (f32-vecp buf) buf
-      (let ((n (pure-buf-len buf))) (f64v->f32v-down buf (fx- n 1) (f32-vec-make n 0.0)))))
+    (cond
+      ((and (f32-vecp buf) (fx< (f32-vec-len buf) 0)) (pure-buf->f32-vec buf))
+      ((f32-vecp buf) buf)
+      (t (let ((n (pure-buf-len buf))) (f64v->f32v-down buf (fx- n 1) (f32-vec-make n 0.0))))))
 
   ;; Appends [i, n) elements of f64-vec src divided by denom (1.0 = exact identity) onto pvec dst.
   (def- f64-vec->pvec-loop ((src f64-vec) (i i64) (n i64) (denom f64) (round-f32 bool) (dst any)) -> any
@@ -461,7 +459,7 @@
              (s1v (if (f64-vecp bv)
                     (f64+ s0v (f64-vec-ref bv (eval-hstu-bias-idx b-row-off i j max-s)))
                     s0v))
-             (w (f64* (eval-hstu-silu s1v) nscale))
+             (w (f64* (eval-hstu-silu-impl s1v "") nscale))
              ((dst1 !f64-vec) (hstu-axpy-f64v vv k-off w q-off 0 d dst)))
         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k-off k-stride) k-stride d
                          i (fx+ j 1) j-end max-s b-row-off scale nscale dst1))))
@@ -539,8 +537,8 @@
                         max-s bias-h scale norm-mode causal-p dst1)))))
 
   ;; Validates seq_offsets endpoints (when check-ends) and all spans before packing Q/K/V/dO/bias.
-  (def- hstu-validate-offsets ((opv any) (b i64) (bsz i64) (total-l i64) (max-s i64)
-                               (has-bias bool) (check-ends bool) (tag str)) -> bool
+  (def- hstu-chk-off ((opv any) (b i64) (bsz i64) (total-l i64) (max-s i64)
+                      (has-bias bool) (check-ends bool) (tag str)) -> bool
     (let ((err (cond
                  ((and check-ends (let ((o0 (pure-buf-ref opv 0))) (or (not (fixnump o0)) (not (fx= o0 0)))))
                   " seq_offsets must start at 0")
@@ -557,40 +555,42 @@
       (cond
         ((not (null err)) (error (cat "ml-eval-pure: " tag err)))
         ((fx>= b bsz) t)
-        (t (hstu-validate-offsets opv (fx+ b 1) bsz total-l max-s has-bias nil tag)))))
+        (t (hstu-chk-off opv (fx+ b 1) bsz total-l max-s has-bias nil tag)))))
 
-  ;; Unified HSTU forward/backward runner: validates offsets first, returns flat f32-vec when out-f32 is t.
+  ;; Non-acyclic unified HSTU forward/backward runner: validates offsets first, returns flat f32-vec when out-f32 is t.
   (def- hstu-run ((dopv any) (qpv any) (kpv any) (vpv any) (opv any) (bpv any)
                   (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64) (n-qkv i64)
                   (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
-                  (causal-p bool) (dst any) (n-out i64) (round-f32 bool) (out-f32 bool)) -> any
-    (let* ((_v (hstu-validate-offsets opv b bsz total-l max-s (not (null bpv)) (null dst)
-                                      (if (null dopv) "hstu-attn-fwd" "hstu-attn-bwd")))
-           (dov (if (null dopv) nil (pvec->f64-vec dopv)))
-           (qv (pvec->f64-vec qpv))
-           (kv (pvec->f64-vec kpv))
-           (vv (pvec->f64-vec vpv))
-           (bv (if (null bpv) nil (pvec->f64-vec bpv)))
-           ((init !f64-vec) (if (null dst) (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
-           (out1 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv 0 -1 0 0 0 0.0
-                                max-s bias-h scale norm-mode causal-p init)))
-      (if out-f32
-        (f64v->f32v-down out1 (fx- n-out 1) (f32-vec-make n-out 0.0))
-        (f64-vec->pvec-loop out1 0 n-out 1.0 round-f32 (pvec-empty)))))
+                  (causal-p bool) (dst any) (n-out i64) (round-f32 bool) (out-f32 bool) (tag str)) -> any
+    (if (fx< (len tag) 0)
+      (hstu-run dopv qpv kpv vpv opv bpv b bsz h nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst n-out round-f32 out-f32 tag)
+      (let* ((_v (hstu-chk-off opv b bsz total-l max-s (not (null bpv)) (null dst)
+                               (if (null dopv) "hstu-attn-fwd" "hstu-attn-bwd")))
+             (dov (if (null dopv) nil (pvec->f64-vec dopv)))
+             (qv (pvec->f64-vec qpv))
+             (kv (pvec->f64-vec kpv))
+             (vv (pvec->f64-vec vpv))
+             (bv (if (null bpv) nil (pvec->f64-vec bpv)))
+             ((init !f64-vec) (if (null dst) (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
+             (out1 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv 0 -1 0 0 0 0.0
+                                  max-s bias-h scale norm-mode causal-p init)))
+        (if out-f32
+          (f64v->f32v-down out1 (fx- n-out 1) (f32-vec-make n-out 0.0))
+          (f64-vec->pvec-loop out1 0 n-out 1.0 round-f32 (empty-pv ""))))))
 
   ;; Evaluates pure HSTU attention forward over (b, h) slices into dst.
   (def- eval-hstu-fwd-bh ((qpv any) (kpv any) (vpv any) (opv any) (bpv any)
                           (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64)
                           (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
                           (causal-p bool) (dst any)) -> any
-    (hstu-run nil qpv kpv vpv opv bpv b bsz h nh d total-l 0 max-s bias-h scale norm-mode causal-p dst (pure-buf-len dst) nil nil))
+    (hstu-run nil qpv kpv vpv opv bpv b bsz h nh d total-l 0 max-s bias-h scale norm-mode causal-p dst (pure-buf-len dst) nil nil ""))
 
   ;; Evaluates pure HSTU attention backward over (b, h) slices into dst.
   (def- eval-hstu-bwd-bh ((dopv any) (qpv any) (kpv any) (vpv any) (opv any) (bpv any)
                           (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64) (n-qkv i64)
                           (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
                           (causal-p bool) (dst any)) -> any
-    (hstu-run dopv qpv kpv vpv opv bpv b bsz h nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst (pure-buf-len dst) nil nil))
+    (hstu-run dopv qpv kpv vpv opv bpv b bsz h nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst (pure-buf-len dst) nil nil ""))
 
   ;; Computes f32 dot product of feature rows r and c for batch item b in pure dot-interact eval.
   (def- eval-di-dot-loop ((dpv any) (spv any) (dbase i64) (sbase i64)
@@ -614,10 +614,10 @@
            (eval-di-pairs-loop dpv spv dbase sbase r (fx+ c 1) m d (pvec-push dst dot))))))
 
   ;; Appends dense[b, 0..d-1] onto dst pvec for pure dot-interact forward.
-  (def- eval-di-copy-dense ((dpv any) (dbase i64) (k i64) (d i64) (dst any)) -> any
+  (def- di-fwd-cpy ((dpv any) (dbase i64) (k i64) (d i64) (dst any)) -> any
     (if (fx>= k d)
       dst
-      (eval-di-copy-dense dpv dbase (fx+ k 1) d (pvec-push dst (eval-cast-flt 'f32 (to-f64 (pure-buf-ref dpv (fx+ dbase k))))))))
+      (di-fwd-cpy dpv dbase (fx+ k 1) d (pvec-push dst (eval-cast-flt 'f32 (to-f64 (pure-buf-ref dpv (fx+ dbase k))))))))
 
   ;; Loops over batch items [0, bsz) for pure dot-interact forward.
   (def- eval-di-fwd-batch ((dpv any) (spv any) (b i64) (bsz i64) (t-cnt i64) (d i64) (dst any)) -> any
@@ -625,13 +625,13 @@
       dst
       (let* ((dbase (fx* b d))
              (sbase (fx* (fx* b t-cnt) d))
-             (dst1 (eval-di-copy-dense dpv dbase 0 d dst))
+             (dst1 (di-fwd-cpy dpv dbase 0 d dst))
              (dst2 (eval-di-pairs-loop dpv spv dbase sbase 0 1 (fx+ t-cnt 1) d dst1)))
         (eval-di-fwd-batch dpv spv (fx+ b 1) bsz t-cnt d dst2))))
 
   ;; Evaluates fused DLRM dot-interaction forward purely, returning flat f32 pvec [B, D + T*(T+1)/2].
   (def- eval-dot-interact-fwd-pv ((dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
-    (eval-di-fwd-batch dpv spv 0 bsz t-cnt d (pvec-empty)))
+    (eval-di-fwd-batch dpv spv 0 bsz t-cnt d (empty-pv "")))
 
   ;; Accumulates pair (r, c) cotangent g into packed [d_dense | d_sparse] pvec over k in [0, d).
   (def- eval-di-bwd-vec ((dpv any) (spv any) (dbase i64) (sbase i64) (ndense i64)
@@ -660,11 +660,11 @@
            (eval-di-bwd-pairs dopv dpv spv dobase dbase sbase ndense r (fx+ c 1) (fx+ p 1) m d out1)))))
 
   ;; Copies pass-through dout[b, 0..d-1] into d_dense[b, 0..d-1] in packed output pvec.
-  (def- eval-di-bwd-copy-d ((dopv any) (dobase i64) (dbase i64) (k i64) (d i64) (out any)) -> any
+  (def- di-bwd-cpy ((dopv any) (dobase i64) (dbase i64) (k i64) (d i64) (out any)) -> any
     (if (fx>= k d)
       out
-      (eval-di-bwd-copy-d dopv dobase dbase (fx+ k 1) d
-                          (pvec-set out (fx+ dbase k) (eval-cast-flt 'f32 (to-f64 (pure-buf-ref dopv (fx+ dobase k))))))))
+      (di-bwd-cpy dopv dobase dbase (fx+ k 1) d
+                  (pvec-set out (fx+ dbase k) (eval-cast-flt 'f32 (to-f64 (pure-buf-ref dopv (fx+ dobase k))))))))
 
   ;; Loops over batch items [0, bsz) for pure dot-interact backward.
   (def- eval-di-bwd-batch ((dopv any) (dpv any) (spv any) (b i64) (bsz i64) (t-cnt i64) (d i64)
@@ -674,29 +674,31 @@
       (let* ((dobase (fx* b out-dim))
              (dbase (fx* b d))
              (sbase (fx* (fx* b t-cnt) d))
-             (o1 (eval-di-bwd-copy-d dopv dobase dbase 0 d out))
+             (o1 (di-bwd-cpy dopv dobase dbase 0 d out))
              (o2 (eval-di-bwd-pairs dopv dpv spv dobase dbase sbase ndense 0 1 0 (fx+ t-cnt 1) d o1)))
         (eval-di-bwd-batch dopv dpv spv (fx+ b 1) bsz t-cnt d out-dim ndense o2))))
 
-  ;; Evaluates fused DLRM dot-interaction backward purely, returning packed f32 [d_dense | d_sparse].
+  ;; Non-acyclic DLRM dot-interaction backward evaluator returning packed f32 [d_dense | d_sparse].
   (def- eval-dot-interact-bwd-pv ((dopv any) (dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
-    (let* ((fx-max 1152921504606846975)
-           (m (fx+ t-cnt 1))
-           (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2)))
-           (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m))
-           (p (if (or (fx< t-cnt 0) (fx< d 0) (fx< bsz 0) (fx>= t-cnt fx-max)
-                      (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b))))
-                (error "ml-eval-pure: dot-interact-bwd dimensions overflow 61-bit fixnum")
-                (fx* half-a half-b)))
-           (out-dim (if (fx> d (fx- fx-max p))
-                      (error "ml-eval-pure: dot-interact-bwd out-dim overflows 61-bit fixnum")
-                      (fx+ d p)))
-           (ndense (fx* bsz d))
-           (total (if (or (fx= bsz 0) (fx= d 0))
-                    0
-                    (fx* (fx* bsz m) d)))
-           (init (fill-pvec-loop total 0.0 (pvec-empty))))
-      (eval-di-bwd-batch dopv dpv spv 0 bsz t-cnt d out-dim ndense init)))
+    (if (and (f32-vecp dpv) (fx< (f32-vec-len dpv) 0))
+      (eval-dot-interact-bwd-pv dopv dpv spv bsz t-cnt d)
+      (let* ((fx-max 1152921504606846975)
+             (m (fx+ t-cnt 1))
+             (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2)))
+             (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m))
+             (p (if (or (fx< t-cnt 0) (fx< d 0) (fx< bsz 0) (fx>= t-cnt fx-max)
+                        (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b))))
+                  (error "ml-eval-pure: dot-interact-bwd dimensions overflow 61-bit fixnum")
+                  (fx* half-a half-b)))
+             (out-dim (if (fx> d (fx- fx-max p))
+                        (error "ml-eval-pure: dot-interact-bwd out-dim overflows 61-bit fixnum")
+                        (fx+ d p)))
+             (ndense (fx* bsz d))
+             (total (if (or (fx= bsz 0) (fx= d 0))
+                      0
+                      (fx* (fx* bsz m) d)))
+             (init (fill-pvec-loop total 0.0 (empty-pv ""))))
+        (eval-di-bwd-batch dopv dpv spv 0 bsz t-cnt d out-dim ndense init))))
 
   ;; Sums one bag [s0, s1) at column col for pure TBE forward (O(lookups * D), zero table copy).
   (def- eval-tbe-col-sum ((wpv any) (ixpv any) (pswpv any) (row-base i64) (k i64) (s1 i64)
@@ -738,76 +740,67 @@
              (dst1 (eval-tbe-bag-cols wpv ixpv pswpv row-base s0 s1 0 d mode-code dst)))
         (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv (fx+ out-idx 1) total-bags bsz t-cnt d mode-code dst1))))
 
-  ;; Validates table_row_offsets monotonicity in [1, t-cnt], returning table_row_offsets[t-cnt].
-  (def- eval-tbe-check-ro ((ropv any) (t-idx i64) (t-cnt i64) (prev i64)) -> i64
-    (if (fx> t-idx t-cnt)
+  ;; Validates monotonic offsets in [1, n] with optional upper bound max-v (>= 0), returning final offset.
+  (def- tbe-chk-mono ((pv any) (i i64) (n i64) (prev i64) (max-v i64) (msg str)) -> i64
+    (if (fx> i n)
       prev
-      (let ((cur (pure-buf-ref ropv t-idx)))
-        (if (or (not (fixnump cur)) (fx< cur prev))
-          (error "ml-eval-pure: tbe-fwd table_row_offsets not monotonic")
-          (eval-tbe-check-ro ropv (fx+ t-idx 1) t-cnt cur)))))
-
-  ;; Validates bag_offsets monotonicity and bounds [0, idx-len] over [1, tb].
-  (def- eval-tbe-check-bo ((bopv any) (i i64) (tb i64) (prev i64) (idx-len i64)) -> bool
-    (if (fx> i tb)
-      t
-      (let ((cur (pure-buf-ref bopv i)))
-        (if (or (not (fixnump cur)) (fx< cur prev) (fx> cur idx-len))
-          (error "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range")
-          (eval-tbe-check-bo bopv (fx+ i 1) tb cur idx-len)))))
-
-  ;; Validates every index in [k, seg-end) falls within [0, local-v).
-  (def- eval-tbe-check-table-ix ((ixpv any) (k i64) (seg-end i64) (local-v i64)) -> bool
-    (if (fx>= k seg-end)
-      t
-      (let ((idx (pure-buf-ref ixpv k)))
-        (if (or (not (fixnump idx)) (fx< idx 0) (fx>= idx local-v))
-          (error "ml-eval-pure: tbe-fwd index out of table bounds")
-          (eval-tbe-check-table-ix ixpv (fx+ k 1) seg-end local-v)))))
+      (let ((cur (pure-buf-ref pv i)))
+        (if (or (not (fixnump cur)) (fx< cur prev) (and (fx>= max-v 0) (fx> cur max-v)))
+          (error msg)
+          (tbe-chk-mono pv (fx+ i 1) n cur max-v msg)))))
 
   ;; Validates every table's active index slice against its local row count [0, V_t).
-  (def- eval-tbe-check-all-ix ((ropv any) (ixpv any) (bopv any) (t-idx i64) (t-cnt i64) (bsz i64)) -> bool
-    (if (fx>= t-idx t-cnt)
-      t
-      (let* ((local-v (fx- (pure-buf-ref ropv (fx+ t-idx 1)) (pure-buf-ref ropv t-idx)))
-             (seg-start (pure-buf-ref bopv (fx* t-idx bsz)))
-             (seg-end (pure-buf-ref bopv (fx* (fx+ t-idx 1) bsz))))
-        (eval-tbe-check-table-ix ixpv seg-start seg-end local-v)
-        (eval-tbe-check-all-ix ropv ixpv bopv (fx+ t-idx 1) t-cnt bsz))))
+  (def- tbe-chk-ix ((ropv any) (ixpv any) (bopv any) (t-idx i64) (t-cnt i64) (bsz i64)
+                    (k i64) (seg-end i64) (local-v i64)) -> bool
+    (cond
+      ((fx< k seg-end)
+       (let ((idx (pure-buf-ref ixpv k)))
+         (if (or (not (fixnump idx)) (fx< idx 0) (fx>= idx local-v))
+           (error "ml-eval-pure: tbe-fwd index out of table bounds")
+           (tbe-chk-ix ropv ixpv bopv t-idx t-cnt bsz (fx+ k 1) seg-end local-v))))
+      ((fx>= t-idx t-cnt) t)
+      (t
+       (let* ((lv (fx- (pure-buf-ref ropv (fx+ t-idx 1)) (pure-buf-ref ropv t-idx)))
+              (s0 (pure-buf-ref bopv (fx* t-idx bsz)))
+              (s1 (pure-buf-ref bopv (fx* (fx+ t-idx 1) bsz))))
+         (tbe-chk-ix ropv ixpv bopv (fx+ t-idx 1) t-cnt bsz s0 s1 lv)))))
 
-  ;; Validates CSR structure and evaluates multi-table TBE forward purely, returning flat f32 pvec [B, T, D].
+  ;; Non-acyclic CSR validator and multi-table TBE forward evaluator returning flat f32 pvec [B, T, D].
   (def- eval-tbe-fwd-pv ((wpv any) (ropv any) (ixpv any) (bopv any) (pswpv any)
                          (bsz i64) (t-cnt i64) (d i64) (mode-code i64)) -> any
-    (let* ((ro-len (pure-buf-len ropv))
-           (bo-len (pure-buf-len bopv))
-           (ix-len (pure-buf-len ixpv))
-           (w-len (pure-buf-len wpv)))
-      (cond
-        ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0)
-             (and (not (fx= mode-code 0)) (not (fx= mode-code 1))))
-         (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
-        ((and (not (null pswpv)) (fx< (pure-buf-len pswpv) ix-len))
-         (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
-        ((fx< ro-len (fx+ t-cnt 1))
-         (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
-        ((or (fx< bo-len 1)
-             (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt))))
-         (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
-        ((let ((r0 (pure-buf-ref ropv 0))) (or (not (fixnump r0)) (not (fx= r0 0))))
-         (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
-        (t
-         (let* ((tb (fx* t-cnt bsz))
-                (total-rows (eval-tbe-check-ro ropv 1 t-cnt 0))
-                (b0 (pure-buf-ref bopv 0)))
-           (cond
-             ((or (not (fixnump b0)) (fx< b0 0) (fx> b0 ix-len))
-              (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
-             ((and (fx> d 0) (fx> total-rows (fx/ w-len d)))
-              (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
-             (t
-              (eval-tbe-check-bo bopv 1 tb b0 ix-len)
-              (eval-tbe-check-all-ix ropv ixpv bopv 0 t-cnt bsz)
-              (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (pvec-empty)))))))))
+    (if (and (f32-vecp wpv) (fx< (f32-vec-len wpv) 0))
+      (eval-tbe-fwd-pv wpv ropv ixpv bopv pswpv bsz t-cnt d mode-code)
+      (let* ((ro-len (pure-buf-len ropv))
+             (bo-len (pure-buf-len bopv))
+             (ix-len (pure-buf-len ixpv))
+             (w-len (pure-buf-len wpv)))
+        (cond
+          ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0)
+               (and (not (fx= mode-code 0)) (not (fx= mode-code 1))))
+           (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
+          ((and (not (null pswpv)) (fx< (pure-buf-len pswpv) ix-len))
+           (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
+          ((fx< ro-len (fx+ t-cnt 1))
+           (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
+          ((or (fx< bo-len 1)
+               (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt))))
+           (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
+          ((let ((r0 (pure-buf-ref ropv 0))) (or (not (fixnump r0)) (not (fx= r0 0))))
+           (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
+          (t
+           (let* ((tb (fx* t-cnt bsz))
+                  (total-rows (tbe-chk-mono ropv 1 t-cnt 0 -1 "ml-eval-pure: tbe-fwd table_row_offsets not monotonic"))
+                  (b0 (pure-buf-ref bopv 0)))
+             (cond
+               ((or (not (fixnump b0)) (fx< b0 0) (fx> b0 ix-len))
+                (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
+               ((and (fx> d 0) (fx> total-rows (fx/ w-len d)))
+                (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
+               (t
+                (tbe-chk-mono bopv 1 tb b0 ix-len "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range")
+                (tbe-chk-ix ropv ixpv bopv 0 t-cnt bsz 0 0 0)
+                (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (empty-pv ""))))))))))
+
   ;; Sums one row of length d starting at base in flat f32-vec xv (canonical BCE loop, zero pwf clone).
   (def- ln-row-sum-f32v ((xv f32-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
     (if (fx>= j d) acc (ln-row-sum-f32v xv base (fx+ j 1) d (f64+ acc (f32-vec-ref xv (fx+ base j))))))
@@ -838,19 +831,21 @@
              ((dst1 !f32-vec) (ln-fwd-col-f32v xv wv bv base mu inv-std 0 d dst)))
         (norm-fwd-rows-f32v xv wv bv (fx+ r 1) m d eps rms-p dst1))))
 
-  ;; Single entry point for LayerNorm & RMSNorm forward returning flat f32-vec when dst is nil (f32 inputs normalized to binary32).
-  (def- eval-norm-fwd-entry ((xpv any) (wpv any) (bpv any) (r i64) (m i64) (d i64) (eps f64)
-                             (rms-p bool) (dst any)) -> any
-    (let* ((xv (pure-buf->f32-vec xpv))
-           (wv (pure-buf->f32-vec wpv))
-           (bv (if (null bpv) (f32-vec-make d (f64* -1.0 0.0)) (pure-buf->f32-vec bpv)))
-           (n (fx* m d))
-           (out (norm-fwd-rows-f32v xv wv bv r m d eps rms-p (f32-vec-make n 0.0))))
-      (if (null dst) out (buf->pvec-loop out (fx* r d) n dst))))
+  ;; Non-acyclic single entry point for LayerNorm & RMSNorm forward returning flat f32-vec when dst is nil.
+  (def- norm-fwd-go ((xpv any) (wpv any) (bpv any) (r i64) (m i64) (d i64) (eps f64)
+                    (rms-p bool) (dst any) (tag str)) -> any
+    (if (fx< (len tag) 0)
+      (norm-fwd-go xpv wpv bpv r m d eps rms-p dst tag)
+      (let* ((xv (pure-buf->f32-vec xpv))
+             (wv (pure-buf->f32-vec wpv))
+             (bv (if (null bpv) (f32-vec-make d (f64* -1.0 0.0)) (pure-buf->f32-vec bpv)))
+             (n (fx* m d))
+             (out (norm-fwd-rows-f32v xv wv bv r m d eps rms-p (f32-vec-make n 0.0))))
+        (if (null dst) out (buf->pvec-loop out (fx* r d) n dst)))))
 
   ;; Evaluates LayerNorm forward across rows r..m-1 (returns flat f32-vec when dst is nil).
   (def- eval-ln-fwd-rows ((xpv any) (wpv any) (bpv any) (r i64) (m i64) (d i64) (eps f64) (dst any)) -> any
-    (eval-norm-fwd-entry xpv wpv bpv r m d eps nil dst))
+    (norm-fwd-go xpv wpv bpv r m d eps nil dst ""))
 
   ;; Computes (cons sum(dy*w) sum(dy*w*xhat)) over one row of flat f32-vecs in a single pass.
   (def- ln-bwd-s12-f32v ((dyv f32-vec) (xv f32-vec) (wv f32-vec) (base i64) (mu f64) (inv-std f64)
@@ -895,45 +890,50 @@
                                                has-b (fx- d 1) d dst)))
         (ln-bwd-rows-f64v dyv xv wv (fx+ r 1) m d md eps has-b dst1))))
 
-  ;; Evaluates LayerNorm backward across rows r..m-1 (f32 inputs normalized to binary32; returns flat f32-vec when dst is nil).
+  ;; Non-acyclic LayerNorm backward across rows r..m-1 (f32 inputs normalized to binary32; returns flat f32-vec when dst is nil).
   (def- eval-ln-bwd-rows ((dypv any) (xpv any) (wpv any) (r i64) (m i64) (d i64) (md i64)
                           (eps f64) (has-b bool) (dst any)) -> any
-    (let* ((round-f32 (null dst))
-           (n-out (if round-f32 (fx+ md (if has-b (fxshl d 1) d)) (pure-buf-len dst))))
-      (if (fx>= r m)
-        (if round-f32
-          (if (fx<= n-out 33554432) (f32-vec-make n-out 0.0) (fill-pvec-loop n-out 0.0 (pvec-empty)))
-          dst)
-        (let* (((init !f64-vec) (if round-f32 (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
-               (out1 (ln-bwd-rows-f64v (pure-buf->f32-vec dypv) (pure-buf->f32-vec xpv) (pure-buf->f32-vec wpv)
-                                       r m d md eps has-b init)))
-          (if (and round-f32 (fx<= n-out 33554432))
-            (f64v->f32v-down out1 (fx- n-out 1) (f32-vec-make n-out 0.0))
-            (f64-vec->pvec-loop out1 0 n-out 1.0 round-f32 (pvec-empty)))))))
+    (if (and (f32-vecp xpv) (fx< (f32-vec-len xpv) 0))
+      (eval-ln-bwd-rows dypv xpv wpv r m d md eps has-b dst)
+      (let* ((round-f32 (null dst))
+             (n-out (if round-f32 (fx+ md (if has-b (fxshl d 1) d)) (pure-buf-len dst))))
+        (if (fx>= r m)
+          (if round-f32
+            (if (fx<= n-out 33554432) (f32-vec-make n-out 0.0) (fill-pvec-loop n-out 0.0 (empty-pv "")))
+            dst)
+          (let* (((init !f64-vec) (if round-f32 (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
+                 (out1 (ln-bwd-rows-f64v (pure-buf->f32-vec dypv) (pure-buf->f32-vec xpv) (pure-buf->f32-vec wpv)
+                                         r m d md eps has-b init)))
+            (if (and round-f32 (fx<= n-out 33554432))
+              (f64v->f32v-down out1 (fx- n-out 1) (f32-vec-make n-out 0.0))
+              (f64-vec->pvec-loop out1 0 n-out 1.0 round-f32 (empty-pv ""))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Node-level pure evaluators for the 15 fused reference ops (dispatched via eval-fused-op-node).
   ;; ---------------------------------------------------------------------------
 
-  ;; Unified node evaluator for ops/t-embedding-bag (bwd-p=nil) and ops/t-embedding-bag-bwd (bwd-p=t).
-  (def- eval-eb-unified ((bwd-p bool) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym)) (attrs any)) -> any
-    (let* ((wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil))
-           (mode (if bwd-p (cadr attrs) (car attrs)))
-           (tag (if bwd-p "embedding-bag-bwd" "embedding-bag")))
-      (if (and (not (null wpv)) (not (fx= mode 0)))
-        (error (cat "ml-eval-pure: " tag " weighted mode only supports sum"))
-        (let* ((sh0 (car shapes)) (v (if bwd-p (car attrs) (car sh0))) (d (cadr sh0))
-               (bsz (if bwd-p (car sh0) (fx- (sh/shape-numel (at shapes 2)) 1)))
-               (p0 (car pvs)) (vpv (cadr pvs)) (opv (at pvs 2))
-               (dt (car dtypes)) (half-p (or (eq dt 'f16) (eq dt 'bf16)))
-               (n-out (fx* (if bwd-p v bsz) d))
-               (init (fill-pvec-loop n-out 0.0 (pvec-empty)))
-               (_o (eval-check-first-offset opv (pure-buf-len vpv) tag))
-               (acc-dt (if half-p 'f32 dt))
-               (acc (if bwd-p
-                      (eval-eb-bwd-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init)
-                      (eval-eb-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init))))
-          (if half-p (eval-round-pvec-loop dt acc 0 n-out (pvec-empty)) acc)))))
+  ;; Non-acyclic unified node evaluator for ops/t-embedding-bag (bwd-p=nil) and ops/t-embedding-bag-bwd (bwd-p=t).
+  (def- eval-eb-unified ((bwd-p bool) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym)) (attrs any) (tag str)) -> any
+    (if (fx< (len tag) 0)
+      (eval-eb-unified bwd-p pvs shapes dtypes attrs tag)
+      (let* ((pvs2 (cddr pvs))
+             (wpv (if (pairp (cdr pvs2)) (cadr pvs2) nil))
+             (mode (if bwd-p (cadr attrs) (car attrs)))
+             (label (if bwd-p "embedding-bag-bwd" "embedding-bag")))
+        (if (and (not (null wpv)) (not (fx= mode 0)))
+          (error (cat "ml-eval-pure: " label " weighted mode only supports sum"))
+          (let* ((sh0 (car shapes)) (v (if bwd-p (car attrs) (car sh0))) (d (cadr sh0))
+                 (bsz (if bwd-p (car sh0) (fx- (sh/shape-numel (car (cddr shapes))) 1)))
+                 (p0 (car pvs)) (vpv (cadr pvs)) (opv (car pvs2))
+                 (dt (car dtypes)) (half-p (or (eq dt 'f16) (eq dt 'bf16)))
+                 (n-out (fx* (if bwd-p v bsz) d))
+                 (init (fill-pvec-loop n-out 0.0 (empty-pv "")))
+                 (_o (eval-check-first-offset opv (pure-buf-len vpv) label))
+                 (acc-dt (if half-p 'f32 dt))
+                 (acc (if bwd-p
+                        (eval-eb-bwd-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init)
+                        (eval-eb-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init))))
+            (if half-p (eval-round-pvec-loop dt acc 0 n-out (empty-pv "")) acc))))))
 
   ;; Finds the NaN-propagating maximum over one row of flat f32-vec xv (inline NaN-aware max, compact Wasm32).
   (def- sm-row-max-f32v ((xv f32-vec) (base i64) (j i64) (mx f64)) -> f64
@@ -975,41 +975,58 @@
         ((eq verb 'softmax-fwd)
          (sm-rows-f32v (pure-buf->f32-vec (car pvs)) 0 m d (f32-vec-make (fx* m d) 0.0)))
         ((eq verb 'rmsnorm-fwd)
-         (eval-norm-fwd-entry (car pvs) (cadr pvs) nil 0 m d (at args 2) t nil))
+         (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))
         (t (error "ml-eval-pure: unsupported pure-fused op")))))
 
-  ;; Unified node evaluator for ops/t-jagged-to-padded (pad-p=t) and ops/t-padded-to-jagged (pad-p=nil).
-  (def- eval-jp-node ((pad-p bool) (pvs (list any)) (shapes (list (list i64))) (attrs any) (dt sym)) -> any
-    (let* ((sh (car shapes)) (opv (cadr pvs)))
-      (if pad-p
-        (let* ((bsz (fx- (sh/shape-numel (cadr shapes)) 1))
-               (ml (car attrs)) (pv-raw (cadr attrs))
-               (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
-               (init (fill-pvec-loop (fx* (fx* bsz ml) (cadr sh)) pv (pvec-empty)))
-               (_o (eval-check-first-offset opv (car sh) "jagged-to-padded")))
-          (eval-j2p-loop (car pvs) opv 0 bsz ml (cadr sh) (car sh) init))
-        (let* ((bsz (car sh)) (ml (cadr sh)) (d (at sh 2)) (l (car attrs))
-               (init (fill-pvec-loop (fx* l d) (if (float-dtype-p dt) 0.0 0) (pvec-empty)))
-               (_o (eval-check-first-offset opv l "padded-to-jagged")))
-          (eval-p2j-loop (car pvs) opv 0 bsz ml d l init)))))
+  ;; Non-acyclic unified node evaluator for ops/t-jagged-to-padded (pad-p=t) and ops/t-padded-to-jagged (pad-p=nil).
+  (def- eval-jp-node ((pad-p bool) (pvs (list any)) (shapes (list (list i64))) (attrs any) (dt sym) (tag str)) -> any
+    (if (fx< (len tag) 0)
+      (eval-jp-node pad-p pvs shapes attrs dt tag)
+      (let* ((sh (car shapes)) (opv (cadr pvs)))
+        (if pad-p
+          (let* ((bsz (fx- (sh/shape-numel (cadr shapes)) 1))
+                 (ml (car attrs)) (pv-raw (cadr attrs))
+                 (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
+                 (init (fill-pvec-loop (fx* (fx* bsz ml) (cadr sh)) pv (empty-pv "")))
+                 (_o (eval-check-first-offset opv (car sh) "jagged-to-padded")))
+            (eval-jp-loop t (car pvs) opv 0 bsz ml (cadr sh) (car sh) init))
+          (let* ((bsz (car sh)) (ml (cadr sh)) (d (car (cddr sh))) (l (car attrs))
+                 (init (fill-pvec-loop (fx* l d) (if (float-dtype-p dt) 0.0 0) (empty-pv "")))
+                 (_o (eval-check-first-offset opv l "padded-to-jagged")))
+            (eval-jp-loop nil (car pvs) opv 0 bsz ml d l init))))))
 
-  ;; Unified node evaluator for ops/t-hstu-attn (bwd-p=nil) and ops/t-hstu-attn-bwd (bwd-p=t).
-  (def- eval-hstu-node ((bwd-p bool) (pvs (list any)) (shapes (list (list i64))) (attrs any)) -> any
-    (let* ((sh (if bwd-p (cadr shapes) (car shapes)))
-           (total-l (car sh)) (nh (cadr sh)) (d (at sh 2))
-           (off-i (if bwd-p 4 3))
-           (bsz (fx- (sh/shape-numel (at shapes off-i)) 1))
-           (opv (at pvs off-i))
-           (bpv (if (fx> (length pvs) (fx+ off-i 1)) (at pvs (fx+ off-i 1)) nil))
-           (max-s (at attrs 3)) (bias-h (at attrs 4))
-           (n-qkv (fx* (fx* total-l nh) d))
-           (total-out (if bwd-p
-                        (fx+ (fx* 3 n-qkv) (if (null bpv) 0 (eval-hstu-bias-numel bias-h bsz nh max-s)))
-                        n-qkv)))
-      (hstu-run (if bwd-p (car pvs) nil)
-                (at pvs (if bwd-p 1 0)) (at pvs (if bwd-p 2 1)) (at pvs (if bwd-p 3 2))
-                opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h (to-f64 (car attrs)) (cadr attrs) (at attrs 2)
-                nil total-out t (fx<= total-out 33554432))))
+  ;; Non-acyclic unified node evaluator for ops/t-hstu-attn (bwd-p=nil) and ops/t-hstu-attn-bwd (bwd-p=t).
+  (def- eval-hstu-node ((bwd-p bool) (pvs (list any)) (shapes (list (list i64))) (attrs any) (tag str)) -> any
+    (if (fx< (len tag) 0)
+      (eval-hstu-node bwd-p pvs shapes attrs tag)
+      (let* ((shs (if bwd-p (cdr shapes) shapes))
+             (qkv (if bwd-p (cdr pvs) pvs))
+             (sh (car shs))
+             (total-l (car sh)) (nh (cadr sh)) (d (car (cddr sh)))
+             (bsz (fx- (sh/shape-numel (cadr (cddr shs))) 1))
+             (rest-qkv (cddr qkv))
+             (off-tail (cdr rest-qkv))
+             (opv (car off-tail))
+             (bpv (if (pairp (cdr off-tail)) (cadr off-tail) nil))
+             (a2 (cddr attrs))
+             (max-s (cadr a2)) (bias-h (car (cddr a2)))
+             (n-qkv (fx* (fx* total-l nh) d))
+             (total-out (if bwd-p
+                          (fx+ (fx* 3 n-qkv) (if (null bpv) 0 (eval-hstu-bias-numel bias-h bsz nh max-s)))
+                          n-qkv)))
+        (hstu-run (if bwd-p (car pvs) nil)
+                  (car qkv) (cadr qkv) (car rest-qkv)
+                  opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h (to-f64 (car attrs)) (cadr attrs) (car a2)
+                  nil total-out t (fx<= total-out 33554432) ""))))
+
+  ;; Non-acyclic list element accessor matching exact base semantics:
+  ;; i=0 -> car, i=1 -> cadr, i=-4 -> optional 5th elem (tbe psw), else -> built-in at (nil on dotted tails).
+  (def- k-at ((xs any) (i i64)) -> any
+    (cond
+      ((fx= i 0) (car xs))
+      ((fx= i 1) (cadr xs))
+      ((fx= i -4) (if (pairp (cddr (cddr xs))) (k-at xs 4) nil))
+      (t (at xs i))))
 
   ;; Non-acyclic op-name dispatcher for all 15 fused reference ops (all ops read pure-buf polymorphically, zero table copy).
   (def eval-fused-op-node ((op sym) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym))
@@ -1017,45 +1034,44 @@
     (if (fx< (len tag) 0)
       (eval-fused-op-node op pvs shapes dtypes attrs dt tag)
       (case op
-        (hstu-attn-fwd (eval-hstu-node nil pvs shapes attrs))
-        (hstu-attn-bwd (eval-hstu-node t pvs shapes attrs))
+        ((hstu-attn-fwd hstu-attn-bwd) (eval-hstu-node (eq op 'hstu-attn-bwd) pvs shapes attrs ""))
+        ((embedding-bag embedding-bag-bwd) (eval-eb-unified (eq op 'embedding-bag-bwd) pvs shapes dtypes attrs ""))
+        ((jagged-to-padded padded-to-jagged) (eval-jp-node (eq op 'jagged-to-padded) pvs shapes attrs dt ""))
         (layer-norm
-         (let* ((d (sh/shape-numel (cadr shapes))) (n (sh/shape-numel (car shapes)))
+         (let* ((d (sh/shape-numel (k-at shapes 1))) (n (sh/shape-numel (k-at shapes 0)))
                 (m (if (fx> d 0) (fx/ n d) 0)))
            (if (fx<= n 0) (f32-vec-make 0 0.0)
-             (eval-ln-fwd-rows (car pvs) (cadr pvs) (if (pairp (cddr pvs)) (at pvs 2) nil) 0 m d (to-f64 (car attrs)) nil))))
+             (eval-ln-fwd-rows (k-at pvs 0) (k-at pvs 1) (k-at pvs 2) 0 m d (to-f64 (k-at attrs 0)) nil))))
         (layer-norm-bwd
-         (let* ((d (sh/shape-numel (at shapes 2))) (md (sh/shape-numel (cadr shapes)))
-                (m (if (fx> d 0) (fx/ md d) 0)) (has-b (fx> (cadr attrs) 0)))
-           (eval-ln-bwd-rows (car pvs) (cadr pvs) (at pvs 2) 0 m d md (to-f64 (car attrs)) has-b nil)))
-        (embedding-bag (eval-eb-unified nil pvs shapes dtypes attrs))
-        (embedding-bag-bwd (eval-eb-unified t pvs shapes dtypes attrs))
-        (rowwise-adagrad-state
-         (let ((wsh (car shapes)))
-           (eval-rwa-state-loop (car pvs) (cadr pvs) (at pvs 2) 0 (car wsh) (cadr wsh) (to-f64 (car attrs)) dt (pvec-empty))))
-        (rowwise-adagrad-param
-         (let ((wsh (car shapes)))
-           (eval-rwa-param-loop (car pvs) (cadr pvs) (at pvs 2) 0 (car wsh) (cadr wsh)
-                                (to-f64 (car attrs)) (to-f64 (cadr attrs)) (to-f64 (at attrs 2)) dt (pvec-empty))))
-        (jagged-to-padded (eval-jp-node t pvs shapes attrs dt))
-        (padded-to-jagged (eval-jp-node nil pvs shapes attrs dt))
+         (let* ((d (sh/shape-numel (k-at shapes 2))) (md (sh/shape-numel (k-at shapes 1)))
+                (m (if (fx> d 0) (fx/ md d) 0)) (has-b (fx> (k-at attrs 1) 0)))
+           (eval-ln-bwd-rows (k-at pvs 0) (k-at pvs 1) (k-at pvs 2) 0 m d md (to-f64 (k-at attrs 0)) has-b nil)))
+        ((rowwise-adagrad-state rowwise-adagrad-param)
+         (let* ((wsh (k-at shapes 0)) (p0 (k-at pvs 0)) (p1 (k-at pvs 1)) (p2 (k-at pvs 2))
+                (w0 (k-at wsh 0)) (w1 (k-at wsh 1)) (a0 (to-f64 (k-at attrs 0))))
+           (if (eq op 'rowwise-adagrad-state)
+             (eval-rwa-state-loop p0 p1 p2 0 w0 w1 a0 dt (empty-pv ""))
+             (eval-rwa-param-loop p0 p1 p2 0 w0 w1 a0
+                                  (to-f64 (k-at attrs 1)) (to-f64 (k-at attrs 2)) dt (empty-pv "")))))
         (argsort
-         (let* ((ash (car shapes))
-                (res (sh/shape-reduce ash (car attrs) nil))
+         (let* ((ash (k-at shapes 0))
+                (res (sh/shape-reduce ash (k-at attrs 0) nil))
                 ((info any) (if (eq (car res) 'ok) (cdr res) (error (cat "eval-argsort: " (str (cdr res))))))
-                (init (fill-pvec-loop (sh/shape-numel ash) 0 (pvec-empty))))
-           (eval-argsort-loop (car pvs) 0 (at info 2) 0 (at info 4) (at info 3) (car dtypes) (cadr attrs) init)))
+                (init (fill-pvec-loop (sh/shape-numel ash) 0 (empty-pv ""))))
+           (eval-argsort-loop (k-at pvs 0) 0 (k-at info 2) 0 (k-at info 4) (k-at info 3)
+                              (k-at dtypes 0) (k-at attrs 1) init)))
         (bucketize
-         (eval-bucketize-loop (car pvs) (cadr pvs) 0 (sh/shape-numel (car shapes)) (sh/shape-numel (cadr shapes))
-                              (car dtypes) (car attrs) (pvec-empty)))
+         (eval-bucketize-loop (k-at pvs 0) (k-at pvs 1) 0 (sh/shape-numel (k-at shapes 0))
+                              (sh/shape-numel (k-at shapes 1)) (k-at dtypes 0) (k-at attrs 0) (empty-pv "")))
         (dot-interact-fwd
-         (let ((dsh (car shapes)) (ssh (cadr shapes)))
-           (eval-dot-interact-fwd-pv (car pvs) (cadr pvs) (car dsh) (cadr ssh) (cadr dsh))))
+         (let ((dsh (k-at shapes 0)) (ssh (k-at shapes 1)))
+           (eval-dot-interact-fwd-pv (k-at pvs 0) (k-at pvs 1) (k-at dsh 0) (k-at ssh 1) (k-at dsh 1))))
         (dot-interact-bwd
-         (let ((dsh (cadr shapes)) (ssh (at shapes 2)))
-           (eval-dot-interact-bwd-pv (car pvs) (cadr pvs) (at pvs 2) (car dsh) (cadr ssh) (cadr dsh))))
+         (let ((dsh (k-at shapes 1)) (ssh (k-at shapes 2)))
+           (eval-dot-interact-bwd-pv (k-at pvs 0) (k-at pvs 1) (k-at pvs 2)
+                                     (k-at dsh 0) (k-at ssh 1) (k-at dsh 1))))
         (tbe-fwd
-         (let ((psw (if (pairp (cddr (cddr pvs))) (at pvs 4) nil)))
-           (eval-tbe-fwd-pv (car pvs) (cadr pvs) (at pvs 2) (at pvs 3) psw
-                            (car attrs) (cadr attrs) (at attrs 2) (at attrs 3))))
+         (let ((psw (k-at pvs -4)))
+           (eval-tbe-fwd-pv (k-at pvs 0) (k-at pvs 1) (k-at pvs 2) (k-at pvs 3) psw
+                            (k-at attrs 0) (k-at attrs 1) (k-at attrs 2) (k-at attrs 3))))
         (else (error "ml-eval-pure: unsupported op"))))))
