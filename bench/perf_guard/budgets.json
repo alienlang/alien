@@ -79,7 +79,7 @@
     "bench/symbolic_lisp/symbolic_lisp.aln": "c80a3c7ed8f7b0fb59ce446ff9e7d258c9da7189643a8384b54208dfe4e41f6f",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "4f8aea8decefd43aecb2cefac4c46877c57e96eb3cca4842cf8e64529482847a"
+    "tools/scripts/perf_guard/catalog.aln": "ff7adb40694f3afcc3eb2a4e350e4638b1d4c68f933e372542b1b86810655ca0"
   },
   "debts": [],
   "raises": [
