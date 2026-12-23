@@ -12,36 +12,8 @@
 (import str :as s)
 (import sh :as sh)
 (import air_fixture_text :only (func-text))
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
-;; REGRESS_DIR override holding the fixtures directly).
-(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
-  (let ((nested (join-path root bucket)))
-    (if (sh/dir-p nested) nested root)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Number of non-overlapping occurrences of `pat` in `text` from offset `i`.
-(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
-  (let ((j (string-find text pat i)))
-    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
-
-;; Total occurrences in `text` of every pattern of `pats`.
-(def- count-all ((text str) (pats (list str)) (n i64)) -> i64
-  (if (null pats) n (count-all text (cdr pats) (fx+ n (count-sub text (car pats) 0 0)))))
+(import compiler_test_util :only (count-all count-sub join-path))
+(import compiler_test_io :only (env-or regress-bucket-dir report))
 
 ;; Calls of the copying updaters an in-place update replaces.
 (def- copy-pats () -> (list str)

@@ -15,32 +15,8 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import air_fixture_text :only (func-text))
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
-;; REGRESS_DIR override holding the fixtures directly).
-(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
-  (let ((nested (join-path root bucket)))
-    (if (sh/dir-p nested) nested root)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Counts non-overlapping occurrences of `pat` in `text` from offset `i`.
-(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
-  (let ((j (string-find text pat i)))
-    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+(import compiler_test_util :only (count-sub join-path))
+(import compiler_test_io :only (env-or regress-bucket-dir report))
 
 ;; Corpus entries: `(file zero-check-fns keep-check-fns no-lvd0-fns)`.
 (def- corpus () -> list
@@ -138,16 +114,17 @@
 (def- xa-append-fast ((a list) (b list)) -> list
   (if (null a) b (cons (car a) (xa-append-fast (cdr a) b))))
 
-;; Finds `qemu-aarch64` if installed on the host, else "".
+;; Finds a vetted (sh/safe-exe-p) `qemu-aarch64` under an absolute $HOME or a system bin directory, else "".
 (def- find-qemu () -> str (!fs-ro !exec)
-  (let* ((home (sh/getenv "HOME"))
-         (hb (if (and (stringp home) (fx> (len home) 0)) (cat home "/bin/qemu-aarch64") ""))
-         (hl (if (and (stringp home) (fx> (len home) 0)) (cat home "/.local/bin/qemu-aarch64") "")))
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (rooted (s/starts-with home "/"))
+         (hb (if rooted (cat home "/bin/qemu-aarch64") ""))
+         (hl (if rooted (cat home "/.local/bin/qemu-aarch64") "")))
     (cond
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      ((and (fx> (len hl) 0) (sh/exec-p hl)) hl)
-      ((sh/exec-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((sh/safe-exe-p hb) hb)
+      ((sh/safe-exe-p hl) hl)
+      ((sh/safe-exe-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((sh/safe-exe-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
       (t ""))))
 
 ;; Runs value/trap parity for one corpus entry across -O1, -O2, -O2 --no-typecheck, GC64K, and optional AArch64.

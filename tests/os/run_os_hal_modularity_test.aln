@@ -25,6 +25,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import os_test_helpers :only (ck))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Manifests (shared append window: append rows, never rewrite another track's)
@@ -226,10 +227,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
-
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
 
 ;; Count failures of checks cs, printing each failing name.
 (def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io

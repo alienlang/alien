@@ -1,0 +1,99 @@
+;;; Shared tool-discovery, process and PASS/FAIL reporting helpers for tests/compiler regression scripts.
+(module compiler_test_io
+  (export alloc-bytes build-run check-fn chk elf-loaded-eq-p env-or file-sha has-avx2-p regress-bucket-dir report
+          skip skip-chk trap-ok)
+  (import sh :as sh)
+  (import air_fixture_text :only (func-text))
+  (import compiler_test_util :only (bytes-to-hex-loop count-lf0-blks count-lf0-ult count-of join-path parse-alloc))
+
+  ;; `ALLOC_BYTES` of one run of workload `w` at `n` iterations, or -1.
+  (def alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
+    (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--call" "main" "--" w (str n))) "")))
+      (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
+
+  ;; Compiles src with `flags` (ending in an output flag) to `out` and runs `pre out args`: `(ok . stdout-or-error)`.
+  (def build-run ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (args (list str)))
+    -> (pair bool str) !exec
+    (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
+      (if (not (fx= (at c 0) 0))
+        (cons nil (cat "compile failed: " (cat (at c 1) (at c 2))))
+        (let ((r (sh/exec-cmd (append pre (cons out args)) "")))
+          (if (fx= (at r 0) 0)
+            (cons t (at r 1))
+            (cons nil (cat "run failed rc=" (cat (str (at r 0)) (cat ": " (at r 2))))))))))
+
+  ;; Checks AIR-L function `name`: `pat` occurs >= `lo` times and, when `ult >= 0`, `_lf0` fast-loop blocks have 0
+  ;; `(l.ult ` bounds checks while whole-function `l.ult` stays within the guard budget (`<= ult + 2`).
+  (def check-fn ((air str) (name str) (pat str) (lo i64) (ult i64) (label str)) -> i64 !io
+    (let* ((ft (func-text air name))
+           (n (count-of ft pat 0 0))
+           (u (count-of ft "(l.ult " 0 0))
+           (nb (count-lf0-blks ft 0 0))
+           (uf (count-lf0-ult ft 0 0))
+           (need-lf (equal pat "_lf0 ("))
+           (lf-ok (if need-lf (and (fx> nb 0) (fx= uf 0)) (fx= uf 0))))
+      (report (and (fx>= n lo)
+                   (or (fx< ult 0) (if (fx= ult 0) (fx= u 0) (and lf-ok (fx<= u (fx+ ult 2))))))
+              (cat "ir: " label)
+              (cat (str n) (cat " x " (cat pat (cat ", _lf0 blks=" (cat (str nb) (cat " l.ult=" (cat (str uf) (cat ", fn l.ult=" (str u))))))))))))
+
+  ;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+  (def chk ((name str) (ok bool) (detail str)) -> i64 (!io)
+    (if ok
+      (progn (print (cat "[PASS] " name)) 0)
+      (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+
+  ;; True when two static ELF images have 0-byte loaded drift (identical bytes except e_shoff/shnum/shstrndx in 40..64).
+  (def elf-loaded-eq-p ((plain-path str) (dbg-path str)) -> bool (!fs-ro !try)
+    (let* ((pb (read-file plain-path))
+           (db (read-file dbg-path))
+           (pn (len pb)))
+      (and (fx>= pn 64)
+           (fx>= (len db) pn)
+           (equal (sub pb 0 40) (sub db 0 40))
+           (equal (sub pb 64 pn) (sub db 64 pn)))))
+
+  ;; Returns a non-empty environment variable value or the fallback.
+  (def env-or ((name str) (fallback str)) -> str !exec
+    (let ((v (sh/getenv name)))
+      (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+  ;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+  (def file-sha ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () (read-file path)))))
+      (if (eq (vec-ref r 0) 'ok)
+        (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
+        "")))
+
+  ;; True when /proc/cpuinfo lists the avx2 and fma flags.
+  (def has-avx2-p () -> bool !exec
+    (and (fx= (vec-ref (sh/exec-cmd (list "/bin/grep" "-qw" "avx2" "/proc/cpuinfo") "") 0) 0)
+         (fx= (vec-ref (sh/exec-cmd (list "/bin/grep" "-qw" "fma" "/proc/cpuinfo") "") 0) 0)))
+
+  ;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
+  ;; REGRESS_DIR override holding the fixtures directly).
+  (def regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
+    (let ((nested (join-path root bucket)))
+      (if (sh/dir-p nested) nested root)))
+
+  ;; Prints one result line and returns 1 on failure, 0 otherwise.
+  (def report ((ok bool) (label str) (detail str)) -> i64 !io
+    (if ok
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+  ;; Prints a [SKIP] line for a check whose optional tool is missing; counts as no failure.
+  (def skip ((lbl str) (tool str)) -> i64 !io
+    (print (cat "[SKIP] " (cat lbl (cat ": " (cat tool " not found")))))
+    0)
+
+  ;; Print an explicit `[SKIP]` line for an unavailable optional host tool without altering failure count.
+  (def skip-chk ((lbl str) (tool str) (fail i64)) -> i64 !io
+    (progn (print (cat "  [SKIP] " lbl ": " tool " not found")) fail))
+
+  ;; Builds and runs one trap program on one target; true when it exits non-zero with `msg` on stderr.
+  (def trap-ok ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (msg str)) -> bool !exec
+    (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
+      (and (fx= (at c 0) 0)
+           (let ((r (sh/exec-cmd (append pre (list out)) "")))
+             (and (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) msg 0) 0)))))))

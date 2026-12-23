@@ -1,0 +1,94 @@
+;;; Shared process, filesystem and verdict-printing helpers for AlienOS tests (strict-types clean).
+(module os_test_io
+  (export all-files-p as-obj chk concat-files emit-and-verify-pair ext-tpm-sim-present-p find-qemu-user read-all
+          rm-state run-ok slurp write-fakes)
+  (import sh :as sh)
+
+  ;; True when every name exists as a regular file under dir.
+  (def all-files-p ((dir str) (names (list str))) -> bool !fs-ro
+    (or (null names) (and (sh/file-p (cat dir "/" (car names))) (all-files-p dir (cdr names)))))
+
+  ;; Assembles one .S leaf wrapper inside work/ to an x86-64 .o file.
+  (def as-obj ((as-p str) (work str) (asm-rel str) (obj-rel str)) -> bool (!fs-ro !exec !io)
+    (run-ok (list as-p "-I" work (cat work "/" asm-rel) "-o" (cat work "/" obj-rel)) 60))
+
+  ;; Record one boolean check result and print a failure message on nil.
+  (def chk ((cond bool) (msg str) (ok bool)) -> bool !io
+    (if cond
+      ok
+      (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+  ;; Reads each path and concatenates with newline separators.
+  (def concat-files ((fs (list str)) (acc (list str))) -> str !fs-ro
+    (if (null fs)
+      (bytes-concat (reverse acc))
+      (concat-files (cdr fs) (cons "\n" (cons (read-file (car fs)) acc)))))
+
+  ;; Emits one x86-64 leaf blob + AArch64 MIR dump and verifies both with alien-ir-verify --strict-unpriv.
+  (def emit-and-verify-pair ((exe str) (x-fn str) (a-fn str) (work str) (pfx str)) -> bool (!fs-ro !exec !io)
+    (let* ((elf (cat work "/" pfx ".elf"))
+           (asm (cat work "/" pfx ".S"))
+           (xd (cat work "/" pfx ".x64.airdump"))
+           (ad (cat work "/" pfx ".a64.airdump")))
+      (and (run-ok (list exe "--call" x-fn "--args" (str (list elf asm xd))) 300)
+           (run-ok (list exe "--call" a-fn "--args" (str (list ad))) 300)
+           (run-ok (list "build/alien-ir-verify" "--air-file" xd "--strict-unpriv") 120)
+           (run-ok (list "build/alien-ir-verify" "--air-file" ad "--strict-unpriv") 120))))
+
+  ;; Probe for usable live libtpms reference TPM simulator (prebuilt binary OR gcc + libtpms header + library).
+  (def ext-tpm-sim-present-p () -> bool (!fs-ro !exec !try)
+    (let* ((gcc-p (sh/which "gcc"))
+           (has-loc (and (not (null gcc-p))
+                         (sh/file-p (home-path ".local/include/libtpms/tpm_library.h"))
+                         (sh/file-p (home-path ".local/lib/libtpms.a"))))
+           (has-sys (and (not (null gcc-p))
+                         (sh/file-p "/usr/include/libtpms/tpm_library.h")
+                         (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
+                             (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")))))
+      (or (not (null (sh/which "alien-libtpms-sim")))
+          (sh/safe-exe-p (home-path ".local/bin/alien-libtpms-sim"))
+          has-loc has-sys)))
+
+  ;; Vetted qemu-aarch64 lookup: sh/which, then an absolute-$HOME .local/bin copy passing sh/safe-exe-p; else nil.
+  (def find-qemu-user () -> (list str) (!fs-ro !exec)
+    (let ((q (sh/which "qemu-aarch64")))
+      (if (not (null q))
+        (list q)
+        (let ((cand (home-path ".local/bin/qemu-aarch64")))
+          (if (sh/safe-exe-p cand) (list cand) nil)))))
+
+  ;; `rel` under an absolute $HOME, else "" (an unset or relative HOME never yields a probe candidate).
+  (def- home-path ((rel str)) -> str !exec
+    (let ((home (sh/getenv "HOME")))
+      (if (and (not (null home)) (fx> (len home) 0) (fx= (byte home 0) 47)) (sh/path-join home rel) "")))
+
+  ;; Read work/<name> for every name, in order.
+  (def read-all ((work str) (names (list str))) -> (list str) !fs-ro
+    (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
+
+  ;; Remove a state file with its .lock and .tmp siblings (ignoring failures); always true.
+  (def rm-state ((path str)) -> bool (!fs !exec)
+    (progn
+      (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "")
+      t))
+
+  ;; Executes argv with timeout secs and returns true iff exit code is 0.
+  (def run-ok ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
+    (let ((r (sh/exec-timeout secs nil argv "")))
+      (if (fx= (at r 0) 0)
+        t
+        (progn
+          (print-err (cat "FAIL cmd: " (str argv) "\n" (at r 1) (at r 2)))
+          nil))))
+
+  ;; The bytes of path, or "" when unreadable.
+  (def slurp ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+  ;; Writes one executable /bin/sh fake verifier per body; returns their paths in order.
+  (def write-fakes ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
+    (if (null bodies) nil
+      (let ((p (cat dir "/fake-verify-" (str idx))))
+        (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
+        (sh/chmod "755" p)
+        (cons p (write-fakes dir (cdr bodies) (fx+ idx 1)))))))

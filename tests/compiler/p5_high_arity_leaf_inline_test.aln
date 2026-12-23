@@ -12,12 +12,8 @@
 ;;;      zero fixnum traps), and `llvm-dwarfdump --verify` clean.
 
 (import sh)
-
-;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
-(def- chk ((name str) (ok bool) (detail str)) -> i64 (!io)
-  (if ok
-    (progn (print (cat "[PASS] " name)) 0)
-    (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+(import compiler_test_util :only (count-str has-sub))
+(import compiler_test_io :only (chk elf-loaded-eq-p))
 
 ;; Run command list and return `(exit-code . combined-output)`.
 (def- run-cmd ((cmd any)) -> any (!exec !try)
@@ -36,30 +32,9 @@
   (let ((w (sh/sys-which name)))
     (if (not (null w)) w (find-tool-extras extras))))
 
-;; True when substring `needle` occurs inside `hay`.
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
-(def- count-sub-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find hay needle pos)))
-    (if (fx< hit 0)
-      acc
-      (count-sub-loop hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
-
 ;; Count occurrences of `needle` in `hay`.
 (def- count-sub ((hay str) (needle str)) -> i64
-  (count-sub-loop hay needle 0 0))
-
-;; Compare loaded bytes of two ELF64 executables (skipping e_shoff/e_shnum at bytes 40..64) for 0-byte -g drift.
-(def- elf-loaded-equal-p ((p1 str) (p2 str)) -> bool (!fs-ro !try)
-  (let* ((pb (read-file p1))
-         (db (read-file p2))
-         (pn (len pb)))
-    (and (fx>= pn 64)
-         (fx>= (len db) pn)
-         (equal (sub pb 0 40) (sub db 0 40))
-         (equal (sub pb 64 pn) (sub db 64 pn)))))
+  (count-str hay needle 0 0))
 
 ;; Source program exercising 7/13-wide/16/35/45-arg pure leaf, non-leaf (call/GC/rec/tailcall), and dynamic guard.
 (def- test-prog-src () -> str
@@ -264,25 +239,25 @@
          (r10 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-fua2)))
          (r11 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-fok)))
          (e1 (chk "tc-ovf-leaf-fwd preserves spill after op 31 (and) and op 137 (ror)"
-               (and (fx= (car r1) 0) (has-sub-p (cdr r1) "(3 5 -8 0)") (has-sub-p (cdr r1) "(2 0 5 -8)")
-                    (fx= (car r2) 0) (has-sub-p (cdr r2) "(3 5 -8 0)") (has-sub-p (cdr r2) "(2 0 5 -8)"))
+               (and (fx= (car r1) 0) (has-sub (cdr r1) "(3 5 -8 0)") (has-sub (cdr r1) "(2 0 5 -8)")
+                    (fx= (car r2) 0) (has-sub (cdr r2) "(3 5 -8 0)") (has-sub (cdr r2) "(2 0 5 -8)"))
                (cat (cdr r1) (cdr r2))))
          (e2 (chk "tc-ovf-leaf-fwd detects loop cycle past op 75 (pause)"
-               (and (fx= (car r3) 0) (has-sub-p (cdr r3) "(3 5 -8 11)") (has-sub-p (cdr r3) "(2 0 5 -8)"))
+               (and (fx= (car r3) 0) (has-sub (cdr r3) "(3 5 -8 11)") (has-sub (cdr r3) "(2 0 5 -8)"))
                (cdr r3)))
          (e3 (chk "tc-ovf-leaf-fwd preserves live r11 across local (7 lbl) and (7 rt_tail_guard)"
-               (and (fx= (car r4) 0) (has-sub-p (cdr r4) "(70 11 512)")
-                    (fx= (car r5) 0) (has-sub-p (cdr r5) "(70 11 512)"))
+               (and (fx= (car r4) 0) (has-sub (cdr r4) "(70 11 512)")
+                    (fx= (car r5) 0) (has-sub (cdr r5) "(70 11 512)"))
                (cat (cdr r4) (cdr r5))))
          (e4 (chk "fwd-imm-ovf-stores clears slot-m on op 151/72 and preserves r11 across local (7 lbl)"
-               (and (fx= (car r6) 0) (not (has-sub-p (cdr r6) "(150 512 77)"))
-                    (fx= (car r7) 0) (not (has-sub-p (cdr r7) "(150 512 77)"))
-                    (fx= (car r8) 0) (not (has-sub-p (cdr r8) "(150 512 77)")))
+               (and (fx= (car r6) 0) (not (has-sub (cdr r6) "(150 512 77)"))
+                    (fx= (car r7) 0) (not (has-sub (cdr r7) "(150 512 77)"))
+                    (fx= (car r8) 0) (not (has-sub (cdr r8) "(150 512 77)")))
                (cat (cdr r6) (cat (cdr r7) (cdr r8)))))
          (e5 (chk "fwd-imm-ovf-stores invalidates unaligned overlapping slots across stores and forwards aligned control"
-               (and (fx= (car r9) 0) (not (has-sub-p (cdr r9) "(150 512 36)"))
-                    (fx= (car r10) 0) (not (has-sub-p (cdr r10) "(150 512 188)"))
-                    (fx= (car r11) 0) (has-sub-p (cdr r11) "(150 512 7)"))
+               (and (fx= (car r9) 0) (not (has-sub (cdr r9) "(150 512 36)"))
+                    (fx= (car r10) 0) (not (has-sub (cdr r10) "(150 512 188)"))
+                    (fx= (car r11) 0) (has-sub (cdr r11) "(150 512 7)"))
                (cat (cdr r9) (cat (cdr r10) (cdr r11))))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))
 
@@ -326,15 +301,15 @@
          (needle "Type error: expected i64, got string")
          (e1 (chk "IPA loop-header entry-block soundness (list repro) raises i64 type error at -O1 and -O2"
                (and (fx= (car r1a) 1) (fx= (car r1b) 1)
-                    (has-sub-p (cdr r1a) needle) (has-sub-p (cdr r1b) needle))
+                    (has-sub (cdr r1a) needle) (has-sub (cdr r1b) needle))
                (cat "o1_rc=" (cat (str (car r1a)) (cat " o2_rc=" (cat (str (car r1b)) (cat " o2=" (cdr r1b))))))))
          (e2 (chk "IPA loop-header entry-block soundness (fx+ repro) raises i64 type error at -O1 and -O2"
                (and (fx= (car r2a) 1) (fx= (car r2b) 1)
-                    (has-sub-p (cdr r2a) needle) (has-sub-p (cdr r2b) needle))
+                    (has-sub (cdr r2a) needle) (has-sub (cdr r2b) needle))
                (cat "o1_rc=" (cat (str (car r2a)) (cat " o2_rc=" (cat (str (car r2b)) (cat " o2=" (cdr r2b))))))))
          (e3 (chk "direct-TC overflow-arg fxand spill regression (exact 1160 1172 1202 across -O1/-O2/GC64K/--verify-ir)"
                (and (fx= (car r3a) 0) (fx= (car r3b) 0) (fx= (car r3g) 0)
-                    (has-sub-p (cdr r3a) "1160 1172 1202")
+                    (has-sub (cdr r3a) "1160 1172 1202")
                     (equal (cdr r3a) (cdr r3b)) (equal (cdr r3b) (cdr r3g)))
                (cat "o1=" (cat (cdr r3a) (cat " o2=" (cdr r3b))))))
          (e4 (run-x64-ovf-ir-checks comp))
@@ -351,17 +326,17 @@
                     (dc (run-cmd (list objdump "-d" "--disassemble-symbols=caller-var" b-dis)))
                     (df (run-cmd (list objdump "-d" "--disassemble-symbols=kern35.lambda0" b-dis)))
                     (f5 (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
-                          (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:"))) "found %gs: in tc-r15 obj"))
+                          (and (fx= (car da) 0) (not (has-sub (cdr da) "%gs:"))) "found %gs: in tc-r15 obj"))
                     (f6 (chk "kern35 inlines all small leaf-bool helpers (zero leaf-id-ok / leaf-flag-ok calls)"
-                          (and (fx= (car dd) 0) (has-sub-p (cdr dd) "<kern35>:")
-                               (not (has-sub-p (cdr dd) "leaf-id-ok")) (not (has-sub-p (cdr dd) "leaf-flag-ok")))
+                          (and (fx= (car dd) 0) (has-sub (cdr dd) "<kern35>:")
+                               (not (has-sub (cdr dd) "leaf-id-ok")) (not (has-sub (cdr dd) "leaf-flag-ok")))
                           "uninlined leaf helper call or missing kern35"))
                     (f7 (chk "non-vacuous specialized leaf worker emits direct %gs:0x2.. reads, zero %r11->[rbp] spills, zero fixnum traps"
-                          (and (fx= (car dc) 0) (has-sub-p (cdr dc) "kern35.lambda0")
-                               (fx= (car df) 0) (has-sub-p (cdr df) "<kern35.lambda0>:")
+                          (and (fx= (car dc) 0) (has-sub (cdr dc) "kern35.lambda0")
+                               (fx= (car df) 0) (has-sub (cdr df) "<kern35.lambda0>:")
                                (fx> (count-sub (cdr df) "%gs:0x2") 0)
                                (fx= (count-sub (cdr df) "%r11, -0x") 0)
-                               (not (has-sub-p (cdr df) "rt_err_i64_val")))
+                               (not (has-sub (cdr df) "rt_err_i64_val")))
                           "missing specialized worker or unexpected spill/trap")))
                (fx+ f5 (fx+ f6 f7)))))
          (f-dw
@@ -398,9 +373,9 @@
          (f1 (chk "-O1 == -O2 == GC64K == -O2 -g differential parity (leaf 7/13-wide/16/35/45, non-leaf, tailrec, dyn-guard)"
                (and (fx= (car r1) 0) (fx= (car r2) 0) (fx= (car r3) 0) (fx= (car r4) 0)
                     (equal (cdr r1) (cdr r2)) (equal (cdr r2) (cdr r3)) (equal (cdr r2) (cdr r4))
-                    (has-sub-p (cdr r2) "74600 14729 600 20015998343887 1"))
+                    (has-sub (cdr r2) "74600 14729 600 20015998343887 1"))
                (cat "o1=" (cat (cdr r1) (cat " o2=" (cat (cdr r2) (cat " gc=" (cdr r3))))))))
-         (f2 (chk "-O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-equal-p b-o2 b-o2g) "loaded bytes differ"))
+         (f2 (chk "-O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-eq-p b-o2 b-o2g) "loaded bytes differ"))
          (cl (run-cmd (list alien "--file" src "--out-obj" o-lib "--lib" "-O2")))
          (ca (run-cmd (list alien "--file" src "--target" "x86_64-linux-android" "--out-obj" o-and "--lib" "-O2")))
          (f3 (chk "--out-obj --lib (Linux + Android x86-64 tc-r15) builds"

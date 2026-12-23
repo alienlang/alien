@@ -17,14 +17,8 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or))
 
 ;; Prints one PASS/FAIL line and returns its failure count.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
@@ -32,14 +26,16 @@
   (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 600 "..."))))
   (if ok 0 1))
 
-;; A qemu-aarch64 binary on PATH or in the user bin directories, or "".
-(def- find-qemu () -> str !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
-                          (cat "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; "
-                               "for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do "
-                               "if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done"))
-            "")))
-    (s/trim (vec-ref r 1))))
+;; A vetted qemu-aarch64: sh/which, then absolute-$HOME .local/bin or bin copies passing sh/safe-exe-p; "" if none.
+(def- find-qemu () -> str (!fs-ro !exec)
+  (let ((w (sh/which "qemu-aarch64")))
+    (if (not (null w))
+      w
+      (let* ((home (sh/getenv-or "HOME" ""))
+             (rooted (s/starts-with home "/"))
+             (h1 (if rooted (cat home "/.local/bin/qemu-aarch64") ""))
+             (h2 (if rooted (cat home "/bin/qemu-aarch64") "")))
+        (cond ((sh/safe-exe-p h1) h1) ((sh/safe-exe-p h2) h2) (t ""))))))
 
 ;; Kernel sources `(name . text)`; each prints its results and the last one ends in a runtime error.
 (def- kernels () -> list

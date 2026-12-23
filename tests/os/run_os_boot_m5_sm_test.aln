@@ -22,6 +22,7 @@
 (import os.keystore :as ks)
 (import os.keystore_user :as ku)
 (import os.boot_ops_v2 :as ops2)
+(import os_test_util :only (has-flag))
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] boot_m5_sm: " msg)) nil)))
@@ -288,22 +289,19 @@
              (run-mutant root lean-bin pre-dir src "(fx= pol-ver 2) (fx= in-s1 1) (or (fx= pend-gen 0)"
                          "(fx>= pol-ver 1) (fx= in-s1 1) (or (fx= pend-gen 0)" "roll_v1_begin_refused" "m4_roll_v1_allowed" td))))))
 
+;; Vetted lean lookup: sh/which, then an absolute-$HOME .local/bin/lean passing sh/safe-exe-p; nil if absent.
 (def- find-lean () -> (? str) (!fs-ro !exec)
   (let ((in-p (sh/which "lean")))
     (if (not (null in-p)) in-p
       (let* ((home (sh/getenv "HOME"))
-             (hl (if (null home) "" (sh/path-join home ".local/bin/lean"))))
-        (if (and (fx> (len hl) 0) (sh/exec-p hl)) hl nil)))))
+             (hl (if (and (not (null home)) (s/starts-with home "/")) (sh/path-join home ".local/bin/lean") "")))
+        (if (sh/safe-exe-p hl) hl nil)))))
 
-(def- has-flag-p ((xs (list str)) (f str)) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) f) t)
-    (t (has-flag-p (cdr xs) f))))
-
+;; Entry point: M5 parity, caller-link and zero-drift gates, then Lean proofs and mutants; exit 0 on pass, or on a
+;; missing Lean unless `--require-lean`, else 1.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/cwd))
-         (req-lean (has-flag-p (sys-argv) "--require-lean"))
+         (req-lean (has-flag (sys-argv) "--require-lean"))
          (td (sh/mktemp-dir "alien_boot_m5_sm_")))
     (if (or (null root) (null td))
         (progn (print-err "[FAIL] run_os_boot_m5_sm_test: cwd/mktemp failed") 1)

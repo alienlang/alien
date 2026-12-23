@@ -16,54 +16,19 @@
 (import sh :as sh)
 (import str :as s)
 (import os.whole_audit_v4 :as v4)
-
-(def- report ((ok bool) (name str) (detail str)) -> sym !io
-  (progn
-    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
-    (if ok 'pass 'fail)))
-
-(def- tally ((st (list sym)) (want sym)) -> i64
-  (cond ((null st) 0) ((eq (car st) want) (fx+ 1 (tally (cdr st) want))) (t (tally (cdr st) want))))
-
-(def- has-sub ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+(import os_kvm_test_helpers :only (report kvm-available-p))
+(import os_test_util :only (find-work has-sub parse-kv-after tally w3-common-args))
+(import os_test_io :only (all-files-p rm-state))
+(import os_test_text :only (audit-dig-of))
+(import os_test_check :only (make-blank-r3-disk))
 
 (def- why ((r (vec any))) -> str (cat "rc=" (str (at r 0)) " " (s/trim (at r 1)) " " (s/trim (at r 2))))
-
-(def- kvm-available-p () -> bool (!fs-ro !exec)
-  (and (sh/exists-p "/dev/kvm")
-       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
-
-(def- rm-state ((path str)) -> bool (!fs !exec)
-  (progn (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "") t))
-
-(def- make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
-  (let* ((raw (read-file src-img)) (r3-off (fx* 1026 4096)) (r3-len (fx- (len raw) r3-off)))
-    (progn (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len))) t)))
-
-(def- parse-digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len text)) (if seen acc -1)
-    (let ((c (byte text i)))
-      (cond ((and (fx>= c 48) (fx<= c 57)) (parse-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-            (seen acc) (t -1)))))
-
-(def- parse-kv-after ((text str) (anchor str) (key str)) -> i64
-  (let ((a (string-find text anchor 0)))
-    (if (fx< a 0) -1
-      (let* ((pat (cat key "=")) (i (string-find text pat a)))
-        (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))))
-
-(def- audit-dig-of ((out str) (key str)) -> str
-  (let* ((pat (cat key "=")) (i (s/index-of out pat)) (off (fx+ i (len pat))))
-    (if (or (fx< i 0) (fx< (len out) (fx+ off 64))) "" (sub out off (fx+ off 64)))))
 
 (def- run-audit ((args (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 60 nil (append (list "build/alien-run" "--lib-dir" "lib" "tools/os_whole_audit.aln") args) ""))
 
 (def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 60 nil (cons (cat work "/kvm_unified") args) ""))
-
-(def- all-files-p ((dir str) (names (list str))) -> bool !fs-ro
-  (or (null names) (and (sh/file-p (cat dir "/" (car names))) (all-files-p dir (cdr names)))))
 
 (def- build-capstone-bins ((work str)) -> sym (!fs !fs-ro !io !exec)
   (let* ((needed (list "unified.elf" "kvm_unified" "cap_init.elf" "cap_blk.elf" "cap_files.elf"
@@ -81,14 +46,6 @@
               "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
               "--svn" "2" "--variant" "normal") "")))
     (report (fx= (at r 0) 0) "pack_capstone_w3_disk" (if (fx= (at r 0) 0) "" (why r)))))
-
-(def- w3-common-args ((work str) (disk str)) -> (list str)
-  (list "--kernel" (cat work "/unified.elf") "--disk" disk "--cpus" "4" "--timeout" "45"
-        "--capstone" "--net-udp-peer" "10.42.0.1:4242"
-        "--input-event" "1:18:1" "--input-event" "1:18:0"
-        "--input-event" "1:15:1" "--input-event" "1:15:0"
-        "--input-event" "1:28:1" "--input-event" "1:28:0"
-        "--input-delay-ms" "450" "--script-text" "x"))
 
 (def- emit-aosw4 ((boot i64) (anc-dig str) (sub-v1 i64) (d1-cls str) (d2-extra str)
                   (d3-extra str) (d5-extra str) (d18-extra str) (d64-extra str)) -> str
@@ -226,19 +183,19 @@
 
 ;; Kernel-verify emitted host-bound Lean 4.36.0 V4 certificate if `lean` is installed (skip cleanly if absent).
 (def- verify-lean-cert ((work str) (cert-p str)) -> sym (!fs !fs-ro !io !exec)
-  (let ((wl (sh/exec-timeout 10 nil (list "sh" "-c" "command -v lean") "")))
-    (if (not (fx= (at wl 0) 0))
+  (let ((lean (sh/which "lean")))
+    (if (null lean)
       (report t "v4_emitted_cert_lean_check_skipped" "lean not on PATH")
       (let* ((ldir (cat work "/lean_v4_cert"))
              (_ (sh/exec-timeout 10 nil (list "mkdir" "-p" ldir) ""))
              (_ (sh/exec-timeout 10 nil (list "cp" "bench/verify/AlienPrelude.lean"
                    "bench/verify/os/OsWholeSystemExtracted.lean"
                    "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean" cert-p ldir) ""))
-             (cmd (cat "cd " ldir " && lean -o AlienPrelude.olean AlienPrelude.lean && "
-                       "LEAN_PATH=. lean -o OsWholeSystemExtracted.olean OsWholeSystemExtracted.lean && "
-                       "LEAN_PATH=. lean -o OsWholeSystemV4Extracted.olean OsWholeSystemV4Extracted.lean && "
-                       "LEAN_PATH=. lean -DwarningAsError=true CapstoneV21Aosw4Cert.lean"))
-             (r (sh/exec-timeout 180 nil (list "sh" "-c" cmd) ""))
+             (cmd (cat "cd " ldir " && \"$1\" -o AlienPrelude.olean AlienPrelude.lean && "
+                       "LEAN_PATH=. \"$1\" -o OsWholeSystemExtracted.olean OsWholeSystemExtracted.lean && "
+                       "LEAN_PATH=. \"$1\" -o OsWholeSystemV4Extracted.olean OsWholeSystemV4Extracted.lean && "
+                       "LEAN_PATH=. \"$1\" -DwarningAsError=true CapstoneV21Aosw4Cert.lean"))
+             (r (sh/exec-timeout 180 nil (list "sh" "-c" cmd "sh" lean) ""))
              (out (cat (at r 1) "\n" (at r 2)))
              (ok (and (fx= (at r 0) 0)
                       (not (has-sub out "sorryAx"))
@@ -331,9 +288,6 @@
     (progn
       (print (cat "CAPSTONE-AOSW4 SUMMARY (offline matrix, KVM skipped): pass=" (str npass) " fail=" (str nfail)))
       (if (fx= nfail 0) 0 1))))
-
-(def- find-work ((args (list str))) -> str
-  (cond ((null args) "") ((equal (car args) "--require-kvm") (find-work (cdr args))) (t (car args))))
 
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
   (let* ((args (cdr (sys-argv)))

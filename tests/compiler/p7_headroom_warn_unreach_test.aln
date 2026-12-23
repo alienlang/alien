@@ -9,16 +9,8 @@
 (import str :as s)
 (import sh :as sh)
 (import sjson :as j)
-
-;; Print one test result line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import compiler_test_util :only (has-sub))
+(import compiler_test_io :only (report))
 
 ;; Count physical lines (`wc -l` newline semantics) in string `txt`.
 (def- count-lines-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64

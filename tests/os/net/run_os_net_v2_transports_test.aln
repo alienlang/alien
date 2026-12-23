@@ -31,14 +31,11 @@
 (import acr_net :as anet)
 (import acr_tls :as atls)
 (import result :as res)
+(import net_test_helpers :only (ck))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Build a named boolean test check.
-(def- ck ((name str) (ok bool)) -> (pair str bool)
-  (cons name ok))
 
 ;; Report one test section and return failure count.
 (def- run-section ((title str) (checks (list (pair str bool)))) -> i64 !io

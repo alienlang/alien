@@ -1,0 +1,277 @@
+;;; Shared pure byte, text and fixture helpers for AlienOS tests (no capabilities, strict-types clean).
+(module os_test_util
+  (export all-p all-subs-p any-sub-p b2i bad-cli-whole bit design-doc drop-entry drop-n elf-find-symtab find-work
+          flip forbidden-tokens has-flag has-mod-p has-sub id-char-p ident-byte-p keep-lines
+          missing-required-theorem parse-kv parse-kv-after parse-leading-nat patch-nth rd-cstr rd-i64
+          rd-u16 rd-u32 rep-byte rep-cmd skip-block skip-line skip-string splice take-n tally tcase
+          to-hex u32-be u8v-to-str vcase w3-common-args with-base)
+
+  ;; True when every element is true.
+  (def all-p ((xs (list bool))) -> bool
+    (or (null xs) (and (car xs) (all-p (cdr xs)))))
+
+  ;; 1 for t, 0 for nil.
+  (def b2i ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Whole bad argument vectors (no kernel, empty or option-like kernel operand).
+  (def bad-cli-whole () -> (list (list str))
+    (list nil (list "--kernel") (list "--kernel" "") (list "--kernel" "--cpus" "1") (list "--cpus" "1")
+          (list "--script-text" "halt\n")))
+
+  ;; "1" or "0" for a boolean, as the guests print protection bits.
+  (def bit ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; The design document, relative to the repository root.
+  (def design-doc () -> str
+    "docs/designs/os/alien-os-boot-pkg-keystore-design.md")
+
+  ;; Removes the dump entry whose header starts with `head` up to the next entry header `next`.
+  (def drop-entry ((dump str) (head str) (next str)) -> str
+    (let* ((i (string-find dump head 0))
+           (j (if (fx< i 0) -1 (string-find dump next (fx+ i 1)))))
+      (if (fx< j 0) dump (cat (sub dump 0 i) (sub dump j (len dump))))))
+
+  ;; Drop at most n leading elements of xs.
+  (def drop-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Finds the SHT_SYMTAB (type 2) section header index in an ELF64 object, or -1 if absent.
+  (def elf-find-symtab ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+    (if (fx>= i shnum) -1
+      (let ((off (fx+ shoff (fx* i shent))))
+        (if (fx= (rd-u32 b (fx+ off 4)) 2) i
+          (elf-find-symtab b shoff shent shnum (fx+ i 1))))))
+
+  ;; The first CLI operand that is not `--require-kvm` (the work directory), or "" when absent.
+  (def find-work ((args (list str))) -> str
+    (cond
+      ((null args) "")
+      ((equal (car args) "--require-kvm") (find-work (cdr args)))
+      (t (car args))))
+
+  ;; b with byte at index i xor-ed with mask.
+  (def flip ((b str) (i i64) (mask i64)) -> str
+    (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) mask)) (sub b (fx+ i 1) (len b))))
+
+  ;; Forbidden Lean 4 escape-hatch tokens rejected outside comments and literals.
+  (def forbidden-tokens () -> (list str)
+    (list "sorry" "sorryAx" "admit" "axiom" "opaque" "instance"
+          "native_decide" "bv_decide" "config" "DecideConfig"
+          "ofReduceBool" "ofReduceNat" "reduceBool" "reduceNat" "trustCompiler"
+          "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
+          "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
+          "run_cmd" "run_meta" "initialize" "builtin_initialize"
+          "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
+
+  ;; Checks whether flag appears in CLI argument list args.
+  (def has-flag ((args (list str)) (flag str)) -> bool
+    (cond
+      ((null args) nil)
+      ((equal (car args) flag) t)
+      (t (has-flag (cdr args) flag))))
+
+  ;; True iff module name m appears in list xs.
+  (def has-mod-p ((m str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal m (car xs)) t) (t (has-mod-p m (cdr xs)))))
+
+  ;; True when needle appears anywhere in hay.
+  (def has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; True when every string of `needles` occurs in hay (left to right, stopping at the first miss).
+  (def all-subs-p ((hay str) (needles (list str))) -> bool
+    (or (null needles) (and (has-sub hay (car needles)) (all-subs-p hay (cdr needles)))))
+
+  ;; True when some string of `needles` occurs in hay (left to right, stopping at the first hit).
+  (def any-sub-p ((hay str) (needles (list str))) -> bool
+    (and (not (null needles)) (or (has-sub hay (car needles)) (any-sub-p hay (cdr needles)))))
+
+  ;; True for identifier continuation bytes.
+  (def id-char-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
+
+  ;; True iff byte b is an ASCII identifier character (alphanumeric or underscore).
+  (def ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+  ;; Lines of `ls` that contain `needle`, in order.
+  (def keep-lines ((ls (list str)) (needle str)) -> (list str)
+    (cond
+      ((null ls) nil)
+      ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
+      (t (keep-lines (cdr ls) needle))))
+
+  ;; Return the first required qualified theorem missing from `pubs`, or "".
+  (def missing-required-theorem ((req (list str)) (pubs (list str))) -> str
+    (cond
+      ((null req) "")
+      ((not (null (member (car req) pubs))) (missing-required-theorem (cdr req) pubs))
+      (t (car req))))
+
+  ;; Accumulate decimal digits of `text` from `i`; -1 unless at least one digit was seen.
+  (def- parse-digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
+    (if (fx>= i (len text))
+      (if seen acc -1)
+      (let ((c (byte text i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (parse-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+          (seen acc)
+          (t -1)))))
+
+  ;; Parse unsigned decimal integer following key= in text, or -1 if absent.
+  (def parse-kv ((text str) (key str)) -> i64
+    (let* ((pat (cat key "="))
+           (i (string-find text pat 0)))
+      (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))
+
+  ;; Parse the unsigned decimal value of key= at or after the first `anchor` in text, or -1 if absent.
+  (def parse-kv-after ((text str) (anchor str) (key str)) -> i64
+    (let ((a (string-find text anchor 0)))
+      (if (fx< a 0) -1
+        (let* ((pat (cat key "="))
+               (i (string-find text pat a)))
+          (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))))
+
+  ;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
+  (def parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len str0))
+      (if (fx> i 0) acc -1)
+      (let ((b (byte str0 i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
+          ((fx> i 0) acc)
+          (t -1)))))
+
+  ;; Copy of xs with element i replaced by v.
+  (def patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
+    (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
+
+  ;; Reads a NUL-terminated ASCII string from byte buffer b starting at off.
+  (def rd-cstr ((b str) (off i64)) -> str
+    (rd-cstr-loop b off off (len b)))
+
+  ;; Tail-recursive NUL scan for ELF .strtab / .shstrtab strings.
+  (def- rd-cstr-loop ((b str) (start i64) (cur i64) (n i64)) -> str
+    (if (or (fx>= cur n) (fx= (byte b cur) 0))
+      (sub b start cur)
+      (rd-cstr-loop b start (fx+ cur 1) n)))
+
+  ;; Reads a 64-bit little-endian signed integer from b at off.
+  (def rd-i64 ((b str) (off i64)) -> i64
+    (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+  ;; Reads a 16-bit little-endian unsigned integer from b at off.
+  (def rd-u16 ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  ;; Reads a 32-bit little-endian unsigned integer from b at off.
+  (def rd-u32 ((b str) (off i64)) -> i64
+    (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+          (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+  ;; Repeat byte b n times in one linear pass.
+  (def rep-byte ((b i64) (n i64)) -> str
+    (rep-byte-loop b n (strbuf-new (if (fx> n 0) n 0))))
+
+  ;; Push byte b n more times onto sb for rep-byte.
+  (def- rep-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Appends `line` `n` times to `acc` as a serial command script, in linear time.
+  (def rep-cmd ((line str) (n i64) (acc str)) -> str
+    (rep-cmd-loop line n (strbuf-push-str! (strbuf-new (fx+ (len acc) (fx* (len line) (if (fx> n 0) n 0)))) acc)))
+
+  ;; Push `line` n more times onto sb for rep-cmd.
+  (def- rep-cmd-loop ((line str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-cmd-loop line (fx- n 1) (strbuf-push-str! sb line))))
+
+  ;; Skip a nested `/- ... -/` block comment (returns -1 on EOF).
+  (def skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+       (skip-block src (fx+ i 2) n (fx+ depth 1)))
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+       (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
+      (t (skip-block src (fx+ i 1) n depth))))
+
+  ;; Skip a `--` line comment up to newline.
+  (def skip-line ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte src i) 10) i)
+      (t (skip-line src (fx+ i 1) n))))
+
+  ;; Skip a double-quoted string literal (returns -1 on EOF).
+  (def skip-string ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte src i) 92) (if (fx< (fx+ i 1) n) (skip-string src (fx+ i 2) n) -1))
+      ((fx= (byte src i) 34) (fx+ i 1))
+      (t (skip-string src (fx+ i 1) n))))
+
+  ;; b with bytes [i, i + len(x)) replaced by x.
+  (def splice ((b str) (i i64) (x str)) -> str
+    (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
+
+  ;; Take at most n leading elements of xs.
+  (def take-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+  ;; Count status symbols equal to want.
+  (def tally ((st (list sym)) (want sym)) -> i64
+    (cond
+      ((null st) 0)
+      ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+      (t (tally (cdr st) want))))
+
+  ;; One tamper case: (wrapper map x64 a64 offsets blob verifier expected-stderr-substring).
+  (def tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
+    (append (patch-nth base slot text 0) (list "" want)))
+
+  ;; Converts raw bytes to lowercase hex string.
+  (def to-hex ((b str)) -> str
+    (to-hex-loop b 0 (len b) (strbuf-new (fx* 2 (len b)))))
+
+  ;; Tail-recursive lowercase hex encoder writing two digits per byte into one buffer (linear time).
+  (def- to-hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((v (byte b i)))
+        (to-hex-loop b (fx+ i 1) n
+          (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr v 4))) (byte "0123456789abcdef" (fxand v 15)))))))
+
+  ;; Encode v as 4 big-endian bytes.
+  (def u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Copy a u8-vec into a flat byte string for byte-exact comparison and SHA-256 hashing.
+  (def u8v-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (u8v-to-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; One verifier case: unmodified gate inputs run against `verifier`, with the wanted diagnostic ("PASS" = accept).
+  (def vcase ((base (list str)) (verifier str) (want str)) -> (list str)
+    (append base (list verifier want)))
+
+  ;; Shared VMM argv for the W3 capstone boots: 4 vCPUs, UDP peer, scripted key events and input delay.
+  (def w3-common-args ((work str) (disk str)) -> (list str)
+    (list "--kernel" (cat work "/unified.elf") "--disk" disk "--cpus" "4" "--timeout" "45"
+          "--capstone" "--net-udp-peer" "10.42.0.1:4242"
+          "--input-event" "1:18:1" "--input-event" "1:18:0"
+          "--input-event" "1:15:1" "--input-event" "1:15:0"
+          "--input-event" "1:28:1" "--input-event" "1:28:0"
+          "--input-delay-ms" "450" "--script-text" "x"))
+
+  ;; Prefixes every suffix with a valid kernel and script.
+  (def with-base ((k str) (cases (list (list str)))) -> (list (list str))
+    (if (null cases) nil (cons (append (list "--kernel" k "--script-text" "halt\n") (car cases)) (with-base k (cdr cases))))))

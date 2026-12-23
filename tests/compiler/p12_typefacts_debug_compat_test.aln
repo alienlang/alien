@@ -21,21 +21,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import compiler_test_util :only (cstr-at join-path count-sub))
+(import compiler_test_io :only (env-or report))
 
 ;; Corpus definitions: `(? node)` traversals (private, exported, truthiness and nested narrowing) and SpMV rows.
 (def- defs-src () -> str
@@ -129,11 +116,6 @@
       (fx+ (fx+ f1 (fx+ f2 f3))
            (fx+ (check-mode "aarch64 -O1" (run-mode alien (cons "-O1" a64) nil qemu src (join-path work "c-a1")) want)
                 (check-mode "aarch64 -O2" (run-mode alien (cons "-O2" a64) nil qemu src (join-path work "c-a2")) want))))))
-
-;; Number of non-overlapping occurrences of `needle` in `hay` from byte `i`.
-(def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-sub hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Text of function `fname` in an AIR dump (from its `(func` line up to the next one), or "".
 (def- func-text ((air str) (fname str)) -> str
@@ -308,11 +290,6 @@
 ;; Prepends the `(addr . size)` of `n` 80-byte section headers at `off` onto `acc` (reversed order).
 (def- macho-sects ((b str) (off i64) (n i64) (acc (list any))) -> (list any)
   (if (fx<= n 0) acc (macho-sects b (fx+ off 80) (fx- n 1) (cons (cons (le-u b (fx+ off 32) 8) (le-u b (fx+ off 40) 8)) acc))))
-
-;; NUL-terminated string of `b` at `off`.
-(def- cstr-at ((b str) (off i64)) -> str
-  (let ((e (string-find b (bytes-byte 0) off)))
-    (sub b off (if (fx< e 0) (len b) e))))
 
 ;; Scans `n` nlist_64 entries: `(bad export-ok)`, where a defined (N_SECT) symbol is bad unless its section index
 ;; and value lie inside a real section, and export-ok marks an external text-section `_tree_sum_depth`.

@@ -11,21 +11,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Print `[PASS]`/`[FAIL]` diagnostic and return 0 on pass or 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Join source lines with trailing newlines.
-(def- join-lines ((xs (list str))) -> str
-  (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
-
-;; Count non-overlapping occurrences of `pat` in `text` starting at `i`.
-(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
-  (let ((j (string-find text pat i)))
-    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+(import compiler_test_util :only (count-sub join-lines))
+(import compiler_test_io :only (report))
 
 ;; Extract disassembly block for symbol `<sym>:` from `objdump -d` output.
 (def- sym-disasm ((dis str) (sym str)) -> str

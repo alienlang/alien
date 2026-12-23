@@ -8,44 +8,16 @@
 
 (import str :as s)
 (import sh :as sh)
+(import compiler_test_util :only (all-found has-sub))
+(import compiler_test_io :only (elf-loaded-eq-p file-sha report))
 
-;; Print one test result line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Convert nibble 0..15 to lowercase ASCII hex byte.
-(def- hex-nib ((v i64)) -> i64
-  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
-(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((b (at bs i)))
-      (bytes-to-hex-loop bs (fx+ i 1) n
-        (cons (bytes-byte (hex-nib (fxand b 15)))
-          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
-
-;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
-(def- file-sha ((path str)) -> str (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file path)))))
-    (if (eq (vec-ref r 0) 'ok)
-      (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
-      "")))
-
-;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+;; Locate a `/opt/llvm/bin/<name>` passing sh/safe-exe-p, else a vetted `sh/which` hit, returning "" when absent.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
   (let ((opt-p (cat "/opt/llvm/bin/" name)))
-    (if (sys-stat opt-p)
+    (if (sh/safe-exe-p opt-p)
       opt-p
-      (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
-        (s/trim-right (cadr r))))))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+      (let ((w (sh/which name)))
+        (if (null w) "" w)))))
 
 ;; Verify Deliverable 1: Phase 0 forward-macro allowlist is strictly empty (`nil`) and Phase 0 passes.
 (def- test-zero-waiver-phase0 () -> i64 (!io !fs-ro !exec)
@@ -160,16 +132,6 @@
                "warn: -Werror / --warn-error fails compilation in text and JSON modes" (cat (at r-werr 2) (at r-werr-j 1)))))
     (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
 
-;; True when two static ELF images have 0-byte loaded drift (identical bytes except e_shoff/shnum/shstrndx in 40..64).
-(def- elf-loaded-eq-p ((plain-path str) (dbg-path str)) -> bool (!fs-ro !try)
-  (let* ((pb (read-file plain-path))
-         (db (read-file dbg-path))
-         (pn (len pb)))
-    (and (fx>= pn 64)
-         (fx>= (len db) pn)
-         (equal (sub pb 0 40) (sub db 0 40))
-         (equal (sub pb 64 pn) (sub db 64 pn)))))
-
 ;; Verify Deliverable 3a: --xao-cache -g and --auto-xao -g builds, warm hits, cache isolation, and 0-byte drift.
 (def- test-xao-dbg-cache ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((f-mod (cat tmp "/mod_math.aln"))
@@ -257,12 +219,7 @@
                   ""))
              (out (cat (cadr r) (nth 2 r))))
         (report (and (fx= (car r) 0)
-                     (has-sub out "mod_math.aln:6")
-                     (has-sub out "main.aln:6")
-                     (has-sub out "b=5")
-                     (has-sub out "scaled = 40")
-                     (has-sub out "base = 4")
-                     (has-sub out "ans = 45"))
+                     (all-found out '("mod_math.aln:6" "main.aln:6" "b=5" "scaled = 40" "base = 4" "ans = 45")))
           "xao -g: live gdb breaks & inspects locals in both main.aln and imported mod_math.aln"
           out)))))
 

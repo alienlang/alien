@@ -21,6 +21,7 @@
 (import os.net_profiles :as nprof)
 (import os.net_profiles_v6 :as v6)
 (import os.net_profiles_v7 :as v7)
+(import net_test_util :only (has-flag-p ip4 mac6 rep-bytes))
 
 ;; Assert okp is true; print failure label otherwise.
 (def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
@@ -52,19 +53,6 @@
       (print-err (cat "[FAIL] os_net_wl_v4_access: " label " (got: "
                       (if (res/err-p r) (res/err-err r) "Ok") ")"))
       nil)))
-
-;; Build 4-byte IPv4 string from octets.
-(def- ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
-  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
-
-;; Build 6-byte MAC string from octets.
-(def- mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
-  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
-       (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
-
-;; Build repeating n-byte string of byte b.
-(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Build base AOSN1 v6 NetPolicy envelope carrying real digests and a domain row.
 (def- mk-v6-base-envelope ((gf i64) (ef i64)) -> nprof/NetPolicy
@@ -445,10 +433,6 @@
            (ok (chk (fx= (at r 0) 0)
                     (cat "Lean verify failed on " f ": " (at r 2)) ok)))
       (test-lean-loop (cdr fs) ok))))
-
-;; Check whether CLI arguments contain flag.
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (if (null args) nil (or (equal (car args) flag) (has-flag-p (cdr args) flag))))
 
 ;; Verify zero-alloc self-contained AOSWL1 v2 buf encoder + wire validator parity & hostile rejections.
 (def- test-aoswl1-v2-buf-parity () -> bool !io

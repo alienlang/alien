@@ -32,6 +32,7 @@
 (import os.net_tcp :as tcp)
 (import os.net_timed :as tmd)
 (import os.time_auth :as ota)
+(import net_test_util :only (digest32))
 
 ;; Assert condition with message and thread boolean accumulator.
 (def- chk ((condp bool) (msg str) (ok bool)) -> bool !io
@@ -47,12 +48,6 @@
                               (fxor (ht/LINK-QUAL-OVERSIZE-DROP)
                                     (ht/LINK-QUAL-COMPLETION-AFTER-EMISSION))
                               0)))
-
-;; Build a 32-byte deterministic seed string with byte b repeated.
-(def- seed32 ((b i64) (i i64) (sb !strbuf)) -> str
-  (if (fx>= i 32)
-    (strbuf-to-str sb)
-    (seed32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
 
 ;; Build a T2 native NetBrokerState (with v6 allow_hal_admin_resume = 1 per V24) and initial HalReg
 ;; with group 1 attached to kernel dom 1.
@@ -316,7 +311,7 @@
 ;; Group 4: os.net_timed HW-HAL Section 5.2 IETF Roughtime draft-12 verifier, verbatim os.time_auth interop & r - f hull.
 (def- test-timed-roughtime () -> bool !io
   (let* ((ok t)
-         (nonc (seed32 7 0 (strbuf-new 32)))
+         (nonc (digest32 7 0 (strbuf-new 32)))
          (bad-req (tmd/timed-build-request "short"))
          (ok-req (tmd/timed-build-request nonc))
          (ref-req (ota/rt-build-request nonc))
@@ -329,11 +324,11 @@
                        (equal (tmd/timed-merkle-leaf req-pkt) (ota/rt-merkle-leaf req-pkt)))
                   "H4: timed-build-request & Merkle leaf match lib/os/time_auth.aln draft-12 byte-for-byte" ok))
          ;; Real Ed25519 + 2-level SHA-512 Merkle inclusion proof verification (MIDP/RADI/MINT/MAXT in seconds!).
-         (rseed1 (seed32 10 0 (strbuf-new 32)))
-         (oseed1 (seed32 20 0 (strbuf-new 32)))
+         (rseed1 (digest32 10 0 (strbuf-new 32)))
+         (oseed1 (digest32 20 0 (strbuf-new 32)))
          (rpub1 (res/ok-val (cr/ed25519-public-key rseed1)))
-         (sib1 (seed32 30 0 (strbuf-new 32)))
-         (sib2 (seed32 40 0 (strbuf-new 32)))
+         (sib1 (digest32 30 0 (strbuf-new 32)))
+         (sib2 (digest32 40 0 (strbuf-new 32)))
          (path (cat sib1 sib2))
          (pkt1 (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 req-pkt
                                                          1700000000 1800000000 1750000000 5 path 2)))
