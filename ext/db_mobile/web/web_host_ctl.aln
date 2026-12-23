@@ -9,25 +9,6 @@
   (import web_host_opfs :as wo)
   (import db.types :as dbt)
 
-  ;; True iff ptr+off holds a canonical signed 61-bit LE integer.
-  (def- i61-ok-p ((ptr int) (off i64)) -> bool !ffi
-    (let ((top4 (fxand (ffi-read-u32 ptr (fx+ off 4)) 4026531840)))
-      (or (fx= top4 0) (fx= top4 4026531840))))
-
-  ;; Decode canonical signed 61-bit LE integer at ptr+off.
-  (def- i61-val ((ptr int) (off i64)) -> i64 !ffi
-    (let ((lo (ffi-read-u32 ptr off)) (hi (ffi-read-u32 ptr (fx+ off 4))))
-      (if (fx= (fxand hi 4026531840) 0)
-        (fxor lo (fxshl hi 32))
-        (fx+ -1152921504606846976 (fxor lo (fxshl (fxand hi 268435455) 32))))))
-
-  ;; Copy n bytes from src+soff into dst+doff.
-  (def- copy-b! ((dst int) (doff i64) (src int) (soff i64) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n)
-      0
-      (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src (fx+ soff i)))
-             (copy-b! dst doff src soff (fx+ i 1) n))))
-
   ;; Skip count Mv items starting at off in ptr[0..end) at recursion depth d; returns next offset or -1.
   (def- mv-skip-n ((ptr int) (end i64) (off i64) (rem i64) (d i64)) -> i64 !ffi
     (if (or (fx< off 0) (fx<= rem 0))
@@ -63,8 +44,8 @@
 
   ;; Read tag-3 i64 at ptr[off..end), or fb if not an i64.
   (def- mv-i64 ((ptr int) (end i64) (off i64) (fb i64)) -> i64 !ffi
-    (if (and (fx>= off 0) (fx<= (fx+ off 9) end) (fx= (ffi-read-u8 ptr off) 3) (i61-ok-p ptr (fx+ off 1)))
-      (i61-val ptr (fx+ off 1))
+    (if (and (fx>= off 0) (fx<= (fx+ off 9) end) (fx= (ffi-read-u8 ptr off) 3) (wc/canon-i61-ok-p ptr (fx+ off 1)))
+      (wc/canon-i61-val ptr (fx+ off 1))
       fb))
 
   ;; Read the JS Number (MvF64) at ptr[off..end) as an int: sat = nil -> exactly integral |v| < 2^53 (-0 as 0);
@@ -158,7 +139,7 @@
   (def- mw-span ((out int) (cap i64) (p i64) (tag i64) (src int) (n i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx< n 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
       (progn (ffi-write-u8 out p tag) (wc/write-u32-le! out (fx+ p 1) n)
-             (if (fx> n 0) (copy-b! out (fx+ p 5) src 0 0 n) 0) (fx+ p (fx+ 5 n)))))
+             (if (fx> n 0) (wc/copy-b! out (fx+ p 5) src 0 0 n) 0) (fx+ p (fx+ 5 n)))))
 
   ;; Write MvRec header (tag 8 + u32 field count) at out+p; returns next offset or -1 on overflow.
   (def- mw-rec ((out int) (cap i64) (p i64) (cnt i64)) -> i64 !ffi
@@ -273,9 +254,9 @@
           (ffi-write-u8 sc 6 (fxand nml 255)) (ffi-write-u8 sc 7 (fxshr nml 8))
           (ffi-write-u64 sc 8 hb)
           (ffi-write-u8 sc 16 (fxand bdl 255)) (ffi-write-u8 sc 17 (fxshr bdl 8))
-          (if (fx> edl 0) (copy-b! sc 20 edp 0 0 edl) 0)
-          (if (fx> nml 0) (copy-b! sc (fx+ 20 edl) nmp 0 0 nml) 0)
-          (if (fx> bdl 0) (copy-b! sc (fx+ 20 (fx+ edl nml)) bdp 0 0 bdl) 0)
+          (if (fx> edl 0) (wc/copy-b! sc 20 edp 0 0 edl) 0)
+          (if (fx> nml 0) (wc/copy-b! sc (fx+ 20 edl) nmp 0 0 nml) 0)
+          (if (fx> bdl 0) (wc/copy-b! sc (fx+ 20 (fx+ edl nml)) bdp 0 0 bdl) 0)
           (let ((rl (wc/web-rec-encode kind sc tot (ffi-ptr-add out 5) (fx- cap 5))))
             (if (fx< rl 1) -1 (progn (ffi-write-u8 out 0 6) (wc/write-u32-le! out 1 rl) (fx+ 5 rl))))))))
 
@@ -300,8 +281,8 @@
           (ffi-write-u8 sc 1 (fxshr edl 8))
           (ffi-write-u8 sc 2 (fxand nml 255))
           (ffi-write-u8 sc 3 (fxshr nml 8))
-          (if (fx> edl 0) (copy-b! sc 4 edp 0 0 edl) 0)
-          (if (fx> nml 0) (copy-b! sc (fx+ 4 edl) nmp 0 0 nml) 0)
+          (if (fx> edl 0) (wc/copy-b! sc 4 edp 0 0 edl) 0)
+          (if (fx> nml 0) (wc/copy-b! sc (fx+ 4 edl) nmp 0 0 nml) 0)
           (cond
             ((not (fx= (wc/web-rec-decode kind bp bl sc elen tmp 512) 0))
              (mw-null out cap 0))
@@ -317,7 +298,7 @@
   ;; Append optional byte span at in[mv-at(idx)] into sc+off if non-null; returns new off.
   (def- copy-opt-span ((in int) (n i64) (idx i64) (sc int) (off i64) (max-l i64)) -> i64 !ffi
     (let* ((o (mv-at in n 0 idx)) (p (mv-sp-ptr in n o)) (l (mv-sp-len in n o)))
-      (if (and (fx> l 0) (fx<= l max-l)) (progn (copy-b! sc off p 0 0 l) (fx+ off l)) off)))
+      (if (and (fx> l 0) (fx<= l max-l)) (progn (wc/copy-b! sc off p 0 0 l) (fx+ off l)) off)))
 
   ;; O(N) check iff any string element of MvList starting at cur is a post-create engine filename.
   (def- has-post-create-p ((in int) (n i64) (cur i64) (rem i64)) -> bool !ffi
@@ -351,7 +332,7 @@
           (ffi-write-u8 pkt 18 (fxand cl 255)) (ffi-write-u8 pkt 19 (fxshr cl 8))
           (ffi-write-u8 pkt 20 (fxand tl 255)) (ffi-write-u8 pkt 21 (fxshr tl 8))
           (ffi-write-u8 pkt 22 (if h0 1 0)) (ffi-write-u8 pkt 23 (if h1 1 0))
-          (if (and (fx>= l1l 6) (fx<= l1l 404)) (progn (copy-b! pkt 24 l1p 0 0 6) (ffi-write-u8 pkt 30 1) 0) 0)
+          (if (and (fx>= l1l 6) (fx<= l1l 404)) (progn (wc/copy-b! pkt 24 l1p 0 0 6) (ffi-write-u8 pkt 30 1) 0) 0)
           (let* ((p 32)
                  (p (copy-opt-span in n 0 pkt p 16)) (p (copy-opt-span in n 1 pkt p 240))
                  (p (copy-opt-span in n 6 pkt p 404)) (p (copy-opt-span in n 7 pkt p 404))
@@ -388,30 +369,28 @@
         (let ((q (kv-bool out cap (mw-rec out cap q 2) (K "ok") nil)))
           (mw-lit out cap (mw-lit out cap q (K "error")) (K "persist-failed"))))))
 
-  ;; Pack 10 u8 fields (exact JS integers in [0, 255], else -1 before any store) of one edition MvList starting
-  ;; at fcur into dst+o; returns next offset or -1.
+  ;; Pack 10 u8 fields (exact JS integers in [0, 255], stateId field 0 in [0, 5], else -1 before any store) of one
+  ;; edition MvList starting at fcur into dst+o; returns next offset or -1.
   (def- pack-ed-fields ((in int) (n i64) (fcur i64) (k i64) (dst int) (o i64)) -> i64 !ffi
     (let ((v (mv-int in n fcur -1)))
       (cond
         ((fx< fcur 0) -1)
         ((fx>= k 10) fcur)
-        ((or (fx< v 0) (fx> v 255)) -1)
+        ((or (fx< v 0) (fx> v (if (fx= k 0) 5 255))) -1)
         (t (ffi-write-u8 dst (fx+ o k) v)
            (pack-ed-fields in n (mv-skip in n fcur 0) (fx+ k 1) dst o)))))
 
-  ;; O(N) pack MvList of 10-int edition summary lists starting at cur into 12B structs at dst; returns cnt or -1.
+  ;; Pack the cnt (>= 10)-field edition MvLists at cur into 12B structs at dst in one forward pass (fields read in
+  ;; place, fields past 10 skipped once); returns the cursor past the list or -1.
   (def- pack-eds-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
     (cond
-      ((fx>= i cnt) cnt)
+      ((fx>= i cnt) cur)
       ((or (fx< cur 0) (fx> (fx+ cur 5) n) (not (fx= (ffi-read-u8 in cur) 7))
            (fx< (ffi-read-u32 in (fx+ cur 1)) 10))
        -1)
       (t
-       (let* ((o (fx* i 12))
-              (_ (ffi-zeroize! (ffi-ptr-add dst o) 12))
-              (nxt (mv-skip in n cur 0))
-              (ok (pack-ed-fields in n (fx+ cur 5) 0 dst o)))
-         (if (or (fx< ok 0) (fx< nxt 0)) -1 (pack-eds-loop in n nxt (fx+ i 1) cnt dst))))))
+       (let ((f (pack-ed-fields in n (fx+ cur 5) 0 dst (fx* i 12))))
+         (pack-eds-loop in n (mv-skip-n in n f (fx- (ffi-read-u32 in (fx+ cur 1)) 10) 1) (fx+ i 1) cnt dst)))))
 
   ;; Write OPFS action field a0 at out+p: RM_FILE (3) / FLUSH_FILE (4) name their metadata file (0 = .destroying,
   ;; 1 = .stable, 2 = .created) as an MvStr and fail closed (-1) on any other a0; every other action keeps a0 as
@@ -424,47 +403,77 @@
       ((fx= a0 2) (mw-lit out cap p (K ".created")))
       (t -1)))
 
-  ;; Encode cnt 8B OPFS actions (u8 op, u8 a0, u8 a1, u8 0, u32 idx) from abuf+4 into an MvList of
-  ;; [op, idx, a0, a1] lists at out+p (MvU32 JS Numbers; a0 per mw-act-a0).
-  (def- enc-acts-loop ((abuf int) (i i64) (cnt i64) (out int) (cap i64) (p i64)) -> i64 !ffi
+  ;; Encode cnt 8B OPFS actions (u8 op, u8 a0, u8 a1, u8 0, u32 idx) from abuf+16 into an MvList of
+  ;; [op, idx, a0, a1] lists at out+p (MvU32 JS Numbers; a0 per mw-act-a0); chunk-local edition idx of acts 1..6
+  ;; gain the chunk base, while select (7) is already global and raise (8) carries an error code.
+  (def- enc-acts-loop ((abuf int) (i i64) (cnt i64) (base i64) (out int) (cap i64) (p i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx>= i cnt))
       p
-      (let* ((k (fx+ 4 (fx* i 8)))
+      (let* ((k (fx+ 16 (fx* i 8)))
+             (op (ffi-read-u8 abuf k))
+             (idx (ffi-read-u32 abuf (fx+ k 4)))
              (p (mw-list out cap p 4))
-             (p (mw-num out cap p (ffi-read-u8 abuf k)))
-             (p (mw-num out cap p (ffi-read-u32 abuf (fx+ k 4))))
-             (p (mw-act-a0 out cap p (ffi-read-u8 abuf k) (ffi-read-u8 abuf (fx+ k 1))))
+             (p (mw-num out cap p op))
+             (p (mw-num out cap p (if (fx>= op 7) idx (fx+ base idx))))
+             (p (mw-act-a0 out cap p op (ffi-read-u8 abuf (fx+ k 1))))
              (p (mw-num out cap p (ffi-read-u8 abuf (fx+ k 2)))))
-        (enc-acts-loop abuf (fx+ i 1) cnt out cap p))))
+        (enc-acts-loop abuf (fx+ i 1) cnt base out cap p))))
 
-  ;; Handle op 20: opfs_plan_lifecycle [op, aCls, [[st,rm,rc,gOk,gM,gC,gAlr,fl,dm,dc], ...], ?scCap]; zeroizes the
-  ;; packed editions plus emitted actions (after a planner error: the <= 3 * cnt + 3 actions any plan may emit), or
-  ;; the whole cnt * 12 packed prefix when an edition fails validation mid-array.
+  ;; Read the optional argument at cursor cur (absent when k <= 0 arguments remain) as a JS integer: absent or MvNull
+  ;; -> dflt; a declared but missing or truncated item, or any other non-integer -> -1.
+  (def- opt-arg ((in int) (n i64) (cur i64) (k i64) (dflt i64)) -> i64 !ffi
+    (cond
+      ((fx<= k 0) dflt)
+      ((or (fx< cur 0) (fx>= cur n)) -1)
+      ((fx= (ffi-read-u8 in cur) 0) dflt)
+      (t (mv-int in n cur -1))))
+
+  ;; Handle op 20: opfs_plan_lifecycle [op, aCls, [[st,rm,rc,gOk,gM,gC,gAlr,fl,dm,dc], ...] (<= 4096 editions),
+  ;; ?scCap, ?pass, ?carry, ?base, ?last] -> [err, acts, nextPass (-1 = done), carry]: one call plans one pass over
+  ;; one chunk. scCap defaults to and is clamped at the host's 196608-byte (192 KiB) scratch; pass/carry/base default
+  ;; to 0 and last to true. Scalar op at 5 (op > 3 skips args 1..7 and writes its err 6 reply straight to out in
+  ;; O(1), never touching sc), scalar aCls at 14 and the list header at 23 (count <= 4096, 12 * count < cap) are
+  ;; checked in O(1); then one forward pass packs the editions into out[0, 12 * count) and its trailing cursor reads
+  ;; args 3..7, so sc is first written only after scCap >= 16 is known. A list in place of op/aCls or a declared but
+  ;; truncated argument fails closed (-1). Zeroizes the packed out prefix before the reply and the emitted sc actions
+  ;; (after a planner error: the <= 3 * cnt + 3 actions any pass may emit).
   (def- ctl-opfs-plan ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (let* ((op (arg-int in n 0 -1))
-           (ac (arg-int in n 1 0))
-           (lo (mv-at in n 0 2))
-           (scap (arg-int in n 3 196608)))
-      (if (or (fx< op 0) (fx< lo 0) (fx> (fx+ lo 5) n) (not (fx= (ffi-read-u8 in lo) 7)) (fx< scap 12))
-        -1
-        (let* ((cnt (ffi-read-u32 in (fx+ lo 1)))
-               (eb (fx* cnt 12))
-               (aoff (fxand (fx+ eb 7) -8))
-               (acap (fx- scap aoff)))
-          (cond
-            ((or (fx> cnt 65536) (fx< acap 12)) -1)
-            ((fx< (pack-eds-loop in n (fx+ lo 5) 0 cnt sc) 0) (ffi-zeroize! sc eb) -1)
-            (t
-             (let* ((abuf (ffi-ptr-add sc aoff))
-                    (rc (wo/web-opfs-plan-lifecycle op ac cnt sc eb abuf acap))
-                    (worst (fx+ 28 (fx* cnt 24)))
-                    (r (if (fx< rc 0)
-                         (let* ((p (mw-list out cap 0 2)) (p (mw-i64 out cap p (fx- 0 rc)))) (mw-list out cap p 0))
-                         (let* ((acnt (ffi-read-u32 abuf 0))
-                                (p (mw-list out cap 0 2)) (p (mw-i64 out cap p 0)) (p (mw-list out cap p acnt)))
-                           (enc-acts-loop abuf 0 acnt out cap p)))))
-               (ffi-zeroize! sc (fx+ aoff (cond ((fx>= rc 0) rc) ((fx< acap worst) acap) (t worst))))
-               r)))))))
+    (let* ((op (if (list-ge-p in n 0 3) (mv-int in n 5 -1) -1))
+           (ac (if (fx= (fxand op -4) 0) (mv-int in n 14 -1) -1))
+           (cnt (if (or (fx< ac 0) (not (list-ge-p in n 23 0))) 4097 (ffi-read-u32 in 24)))
+           (eb (if (fx> cnt 4096) cap (fx* cnt 12)))
+           (pk (if (fx< eb cap) (progn (ffi-zeroize! out eb) (pack-eds-loop in n 28 0 cnt out)) -1))
+           (k (if (fx< ac 0) 0 (fx- (ffi-read-u32 in 1) 3)))
+           (c3 (if (fx> k 0) pk -1))
+           (scap (let ((v (opt-arg in n c3 k 196608))) (if (fx> v 196608) 196608 v)))
+           (c4 (mv-skip in n c3 0)) (pass (opt-arg in n c4 (fx- k 1) 0))
+           (c5 (mv-skip in n c4 0)) (c0 (opt-arg in n c5 (fx- k 2) 0))
+           (c6 (mv-skip in n c5 0)) (base (opt-arg in n c6 (fx- k 3) 0))
+           (c7 (mv-skip in n c6 0))
+           (last (if (fx< k 5) 1 (mv-bool in n c7 -1))))
+      (cond
+        ;; Unknown op: the [6, [], -1, 0] reply plan-reply would encode for -6, without the planner or sc.
+        ((fx> op 3) (mw-i64 out cap (mw-i64 out cap (mw-list out cap (mw-i64 out cap (mw-list out cap 0 4) 6) 0) -1) 0))
+        ((fx>= eb cap) -1)
+        (t
+          ;; rc 1 (never a planner result, which is >= 16 or < 0) marks a failed edition or argument.
+          (let ((rc (if (or (fx< pk 0) (fx< scap 16) (fx< pass 0) (fx< c0 0) (fx< base 0) (fx< last 0))
+                      1
+                      (wo/web-opfs-plan-lifecycle op ac cnt out eb pass c0 base (fx= last 1) sc scap))))
+            (ffi-zeroize! out eb)
+            (if (fx= rc 1) -1 (plan-reply rc cnt base sc scap out cap)))))))
+
+  ;; Encode op 20 planner result rc (plan header + actions in sc) as [err, acts, nextPass, carry] at out, then
+  ;; zeroize the emitted sc actions (after a planner error: the <= 3 * cnt + 3 actions any pass may emit).
+  (def- plan-reply ((rc i64) (cnt i64) (base i64) (sc int) (scap i64) (out int) (cap i64)) -> i64 !ffi
+    (let* ((worst (fx+ 40 (fx* cnt 24)))
+           (_ (if (fx< rc 0) (ffi-zeroize! sc 16) 0))
+           (acnt (ffi-read-u32 sc 0))
+           (p (mw-list out cap (mw-i64 out cap (mw-list out cap 0 4) (if (fx< rc 0) (fx- 0 rc) 0)) acnt))
+           (p (enc-acts-loop sc 0 acnt base out cap p))
+           (r (mw-i64 out cap (mw-i64 out cap p (fx- (ffi-read-u32 sc 4) 1)) (ffi-read-i64 sc 8))))
+      (ffi-zeroize! sc (cond ((fx>= rc 0) rc) ((fx< scap worst) scap) (t worst)))
+      r))
 
   ;; O(N) pack MvList of [seq, firstLsn, replayEndLsn] starting at cur into 24B structs at dst; returns cnt/-1.
   (def- pack-ring-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
@@ -507,9 +516,9 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: ctl ABI version probe (5: op 34 answers the OPEN_BEGIN tail, op 37 raw maintain act policy);
-      ;; older codecs answer -1, 2, 3 or 4, so mixed-version hosts fail closed at init.
-      ((fx= op 0) (mw-num out cap 0 5))
+      ;; Op 0: ctl ABI version probe (6: op 20 plans resumable passes over <= 4096-edition chunks);
+      ;; older codecs answer -1, 2, 3, 4 or 5, so mixed-version hosts fail closed at init.
+      ((fx= op 0) (mw-num out cap 0 6))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -688,7 +697,7 @@
       (if (or (fx< p 0) (fx< nxt 0) (fx> (fx+ p (fx- nxt off)) cap))
         -1
         (let ((sz (fx- nxt off)))
-          (copy-b! out p in off 0 sz)
+          (wc/copy-b! out p in off 0 sz)
           (fx+ p sz)))))
 
   ;; Copy k consecutive Mv items starting at fcur into out+p; returns new p or -1 on error/overflow.
@@ -699,12 +708,12 @@
       (t (let ((nxt (mv-skip in n fcur 0)))
            (if (or (fx< nxt 0) (fx> (fx+ p (fx- nxt fcur)) cap))
              -1
-             (progn (copy-b! out p in fcur 0 (fx- nxt fcur))
+             (progn (wc/copy-b! out p in fcur 0 (fx- nxt fcur))
                     (copy-k-mv in n nxt (fx- k 1) out cap (fx+ p (fx- nxt fcur)))))))))
 
   ;; True iff in[off..n) holds an MvInt (tag 3) with a canonical signed 61-bit payload.
   (def- mv-int-p ((in int) (n i64) (off i64)) -> bool !ffi
-    (and (fx>= off 0) (fx<= (fx+ off 9) n) (fx= (ffi-read-u8 in off) 3) (i61-ok-p in (fx+ off 1))))
+    (and (fx>= off 0) (fx<= (fx+ off 9) n) (fx= (ffi-read-u8 in off) 3) (wc/canon-i61-ok-p in (fx+ off 1))))
 
   ;; True iff in[off..n) holds an in-bounds MvStr (tag 5).
   (def- mv-str-p ((in int) (n i64) (off i64)) -> bool !ffi
@@ -906,12 +915,9 @@
           (kv-items in n (if sp (fx+ s2 5) -2)
                     (K "cutLsn,nextLsn,manifestGen,activeLogSeq,liveBytes,dirtySubscriptions") out cap p)))))
 
-  ;; Fast-path integer control dispatch (0..3: proto-query; 4..6: parse-opt 0..2).
+  ;; Fast-path integer control dispatch (0..3: proto-query; parse-opt lives in ctl ops 34/37).
   (def web-ctl-i ((kind i64) (a i64) (b i64)) -> i64
-    (cond
-      ((and (fx>= kind 0) (fx<= kind 3)) (wc/web-proto-query kind a b))
-      ((and (fx>= kind 4) (fx<= kind 6)) (wc/web-parse-opt (fx- kind 4) a))
-      (t -1)))
+    (if (and (fx>= kind 0) (fx<= kind 3)) (wc/web-proto-query kind a b) -1))
 
   ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan); web-ctl zeroizes it on every return.
   (def- sc-used ((op i64)) -> i64
@@ -931,11 +937,11 @@
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes Mv list at in-ptr[0..in-len), uses scratch sc (which must span at
-  ;; least sc-used(op) bytes; op 20 uses its whole declared scCap span, input arg 3 defaulting to 196608 = 192 KiB,
-  ;; so callers must really allocate scCap bytes; the host passes 192 KiB or the larger scCap it declares), writes
-  ;; Mv to out, and zeroizes the scratch the op may have written before returning (the host only wipes scratch after
-  ;; failed calls). The in, sc and out spans must be pairwise non-overlapping: ops read input while writing scratch
-  ;; and output.
+  ;; least sc-used(op) bytes; op 20 uses at most its scCap, input arg 3 defaulting to and clamped at the host's fixed
+  ;; 196608-byte = 192 KiB scratch, so sc must span min(scCap, 192 KiB) bytes, and stages its 12 * count packed
+  ;; editions in out, so cap must exceed them), writes Mv to out, and zeroizes the scratch the op may have written
+  ;; before returning (the host only wipes scratch after failed calls). The in, sc and out spans must be pairwise
+  ;; non-overlapping: ops read input while writing scratch and output.
   (def web-ctl ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? sc) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16))
       -1

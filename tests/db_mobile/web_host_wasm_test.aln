@@ -35,8 +35,34 @@
         ((and (fx= id 2) (not (fx= (car (read-uleb b body 0 0)) 0))) nil)
         (t (check-wasm-sections b next n))))))
 
+;; Shipped web_codec.wasm size budgets: raw bytes and `gzip -9n` bytes (the transfer size browsers fetch).
+(def- web-codec-raw-max () -> i64 108544)
+
+;; Shipped web_codec.wasm gz9 budget (40 KiB).
+(def- web-codec-gz9-max () -> i64 40960)
+
+;; Enforce the raw budget, then the gz9 budget: gzip -9n writes dst into a temp file (paths passed as positional sh
+;; arguments, never interpolated into shell source), whose zero exit status and positive byte size are checked
+;; before the temp file is removed ([SKIP] when gzip is unavailable).
+(def- check-wasm-budget ((dst str) (raw i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((gz (sh/sys-which "gzip"))
+         (tmp (cat dst ".gz9"))
+         (r (if (null gz) nil (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" -9n -c -- \"$2\" > \"$3\"" "_" gz dst tmp) "")))
+         (sz (if (and r (fx= (at r 0) 0)) (sh/file-size tmp) nil))
+         (gz9 (if (and (not (null sz)) (fx> sz 0)) sz nil))
+         (_ (if (sh/file-p tmp) (sys-unlink tmp) 0)))
+    (cond
+      ((fx> raw (web-codec-raw-max))
+       (print-err (cat "[FAIL] web_codec.wasm raw " (str raw) " B > budget " (str (web-codec-raw-max)) " B")) 1)
+      ((null gz) (print (cat "[SKIP] web_codec.wasm gz9 budget: gzip not found (raw " (str raw) " B)")) 0)
+      ((or (null gz9) (fx> gz9 (web-codec-gz9-max)))
+       (print-err (cat "[FAIL] web_codec.wasm gz9 " (if (null gz9) "unmeasured" (str gz9)) " B > budget "
+                       (str (web-codec-gz9-max)) " B")) 1)
+      (t (print (cat "[PASS] web_codec.wasm (-Os): " (str raw) " B raw <= " (str (web-codec-raw-max)) ", " (str gz9)
+                     " B gz9 <= " (str (web-codec-gz9-max)) ", 0 imports, 0 custom sections")) 0))))
+
 ;; Build web_codec.wasm with -Os --wasm-strip --wasm-no-eh --wasm-compact and verify 0 imports / 0 custom sections.
-(def- verify-wasm-binary ((root str) (wd str)) -> i64 (!io !fs-ro !exec !try)
+(def- verify-wasm-binary ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
@@ -51,7 +77,7 @@
                  (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
                  (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
                  (check-wasm-sections b 8 (len b)))
-          (progn (print (cat "[PASS] web_codec.wasm (-Os): " (str (len b)) " B, 0 imports, 0 custom sections")) 0)
+          (check-wasm-budget dst (len b))
           (progn (print-err "[FAIL] web_host_wasm_test: invalid header, non-zero imports, or custom section present") 1))))))
 
 ;; Emit native parity driver header (module imports, chk helper) and pure scalar export checks.
@@ -167,16 +193,16 @@
     "    (chk (fx= (wc/web-seal-parse-select buf 65576 out 32) -1) \"seal sel hi32 rej\")\n"
     "    (ffi-zeroize! buf 24)\n"
     "    (ffi-write-u8 buf 0 5) (ffi-write-u8 buf 12 2)\n"
-    "    (chk (fx> (wo/web-opfs-plan-lifecycle 1 1 2 buf 24 out 128) 0) \"opfs plan open ok\")\n"
-    "    (chk (and (fx= (ffi-read-u32 out 0) 1) (fx= (ffi-read-u8 out 4) 7)\n"
-    "              (fx= (ffi-read-u32 out 8) 1)) \"opfs plan sel 1\")\n"
-    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -2) \"opfs plan create exists\")\n"
+    "    (chk (fx> (wo/web-opfs-plan-lifecycle 1 1 2 buf 24 0 0 0 t out 128) 0) \"opfs plan open ok\")\n"
+    "    (chk (and (fx= (ffi-read-u32 out 0) 1) (fx= (ffi-read-u32 out 4) 0) (fx= (ffi-read-u8 out 16) 7)\n"
+    "              (fx= (ffi-read-u32 out 20) 1)) \"opfs plan sel 1\")\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 0 0 0 t out 128) -2) \"opfs plan create exists\")\n"
     "    (ffi-zeroize! buf 24)\n"
     "    (ffi-write-u8 buf 0 0) (ffi-write-u8 buf 8 1) (ffi-write-u8 buf 9 2)\n"
     "    (ffi-write-u8 buf 12 2)\n"
-    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -2) \"create exists beats dur\")\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 0 0 0 t out 128) -2) \"create exists beats dur\")\n"
     "    (ffi-write-u8 buf 12 1)\n"
-    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 out 128) -1) \"create unr beats dur\")\n"
+    "    (chk (fx= (wo/web-opfs-plan-lifecycle 0 1 2 buf 24 0 0 0 t out 128) -1) \"create unr beats dur\")\n"
     "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"))
 
 ;; Emit native parity driver checks for the adm_web_ctl dispatcher (ABI probe, MvRec layout, op 24/44 validation).
@@ -196,8 +222,8 @@
     "    (chk (fx= (wctl/web-ctl 18 buf 21 st out 128) 1) \"ctl op18 short span false\")\n"
     "    (chk (fx= (ffi-read-u8 out 0) 1) \"ctl op18 false tag\")\n"
     "    (chk (fx= (wctl/web-ctl-i 1 16 0) 1) \"ctl-i op write\")\n"
-    "    (chk (fx= (wctl/web-ctl-i 4 2 0) 2) \"ctl-i parse opt\")\n"
-    "    (chk (fx= (wctl/web-ctl-i 6 1 0) 1) \"ctl-i raw maintain guard\")\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 4 2 0) -1) (fx= (wctl/web-ctl-i 5 1 0) -1) (fx= (wctl/web-ctl-i 6 1 0) -1))\n"
+    "         \"ctl-i kinds 4..6 retired (parse-opt is ctl ops 34/37)\")\n"
     "    (chk (fx= (wctl/web-ctl-i 7 1 34) -1) \"ctl-i kind 7 retired (sync policy is ctl op 36)\")\n"
     "    (ffi-zeroize! buf 64)\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 3)\n"
@@ -227,7 +253,7 @@
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
     "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
-    "              (fx= (ffi-read-u32 out 1) 5)) \"ctl op0 ABI probe MvU32 5\")\n"
+    "              (fx= (ffi-read-u32 out 1) 6)) \"ctl op0 ABI probe MvU32 6\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 6)\n"
     "    (ffi-write-u8 buf 5 3) (ffi-write-i64 buf 6 1) (ffi-write-u8 buf 14 3) (ffi-write-i64 buf 15 2)\n"
     "    (ffi-write-u8 buf 23 3) (ffi-write-i64 buf 24 0) (ffi-write-u8 buf 32 3) (ffi-write-i64 buf 33 0)\n"
@@ -416,22 +442,178 @@
     "         \"op3 Wasm-owned 24-byte scratch wipe\")\n"
     "    (ffi-memset sc 170 64)\n"
     "    (chk (and (fx> (plan1 b o sc 4 1072693248) 0) (= (ffi-read-u64 sc 0) 0) (= (ffi-read-u64 sc 8) 0))\n"
-    "         \"op20 Wasm-owned packed-edition scratch wipe\")\n"
-    "    (ffi-memset sc 170 64)\n"
+    "         \"op20 Wasm-owned plan scratch wipe\")\n"
+    "    (ffi-memset sc 170 64) (ffi-memset o 170 64)\n"
     "    (let* ((p (w-list b (w-num b (w-num b (w-list b 0 4) 1072693248) 1072693248) 2))\n"
     "           (p (w-nums b (w-num b (w-list b p 10) 1075052544) 9 1072693248))\n"
     "           (p (w-int b (w-int b (w-nums b (w-num b (w-list b p 10) 1073741824) 8 1072693248) 256) 1024)))\n"
-    "      (chk (and (fx= (wctl/web-ctl 20 b p sc o 4608) -1) (= (ffi-read-u64 sc 0) 0) (= (ffi-read-u64 sc 8) 0)\n"
-    "                (= (ffi-read-u64 sc 16) 0) (fx= (ffi-read-u8 sc 24) 170))\n"
-    "           \"op20 mid-array edition rejection wipes the packed sc[0..24) prefix\"))\n"
+    "      (chk (and (fx= (wctl/web-ctl 20 b p sc o 4608) -1) (= (ffi-read-u64 o 0) 0) (= (ffi-read-u64 o 8) 0)\n"
+    "                (= (ffi-read-u64 o 16) 0) (fx= (ffi-read-u8 o 24) 170) (fx= (ffi-read-u8 sc 0) 170))\n"
+    "           \"op20 mid-array edition rejection wipes the packed out[0..24) prefix and never writes sc\"))\n"
     "    (ffi-free-buf b 1024) (ffi-free-buf o 4608) (ffi-free-buf sc 1024) 0))\n"))
+
+;; Emit native parity driver checks for the resumable op 20 lifecycle passes: check-pass carries, global OPEN
+;; select/cleanup indices across chunks, later-chunk STABILIZE garbage and fail-closed pass/carry inputs.
+(def- native-driver-plan-src () -> str
+  (cat
+    "(def- ed! ((b int) (i i64) (st i64) (gok i64) (gm i64) (gc i64) (dm i64) (dc i64)) -> i64 !ffi\n"
+    "  (let ((o (fx* i 12)))\n"
+    "    (ffi-zeroize! (ffi-ptr-add b o) 12) (ffi-write-u8 b o st) (ffi-write-u8 b (fx+ o 3) gok)\n"
+    "    (ffi-write-u8 b (fx+ o 4) gm) (ffi-write-u8 b (fx+ o 5) gc) (ffi-write-u8 b (fx+ o 8) dm)\n"
+    "    (ffi-write-u8 b (fx+ o 9) dc) 0))\n"
+    "(def- pl ((op i64) (b int) (pass i64) (c i64) (base i64) (last bool) (o int)) -> i64 !ffi\n"
+    "  (wo/web-opfs-plan-lifecycle op 1 2 b 24 pass c base last o 128))\n"
+    "(def- act-at ((o int) (k i64) (f i64)) -> i64 !ffi\n"
+    "  (if (fx= f 4) (ffi-read-u32 o (fx+ 20 (fx* k 8))) (ffi-read-u8 o (fx+ (fx+ 16 (fx* k 8)) f))))\n"
+    "(def- test-ffi-plan () -> i64 !ffi\n"
+    "  (let* ((b (ffi-alloc-buf 64)) (o (ffi-alloc-buf 128)))\n"
+    "    (ed! b 0 0 1 0 0 1 2) (ed! b 1 5 1 0 0 0 0)\n"
+    "    (chk (and (fx= (pl 0 b 0 0 0 nil o) 16) (= (ffi-read-i64 o 8) 1) (fx= (ffi-read-u32 o 4) 2))\n"
+    "         \"plan create check carries has-dur\")\n"
+    "    (chk (fx= (pl 0 b 0 1 2 t o) -5) \"plan create carried has-dur raised on the last chunk\")\n"
+    "    (ed! b 1 2 1 0 0 0 0)\n"
+    "    (chk (fx= (pl 0 b 0 1 2 t o) -2) \"plan create exists beats carried has-dur\")\n"
+    "    (ed! b 0 2 0 0 0 0 0) (ed! b 1 5 1 0 0 0 0)\n"
+    "    (chk (and (fx= (pl 2 b 0 0 0 nil o) 16) (= (ffi-read-i64 o 8) 1)) \"plan destroy check carries has-unr\")\n"
+    "    (chk (fx= (pl 2 b 0 1 2 t o) -1) \"plan destroy carried has-unr raised on the last chunk\")\n"
+    "    (ed! b 1 2 1 1 3 0 0)\n"
+    "    (chk (fx= (pl 2 b 0 1 2 t o) -5) \"plan destroy durability beats carried has-unr\")\n"
+    "    (ed! b 0 5 1 0 0 0 0) (ed! b 1 2 1 0 0 0 0)\n"
+    "    (chk (and (fx= (pl 1 b 0 0 0 nil o) 16) (= (ffi-read-i64 o 8) 137)) \"plan open scan carry\")\n"
+    "    (ed! b 1 5 1 0 0 0 0)\n"
+    "    (chk (and (fx= (pl 1 b 0 137 2 t o) 24) (fx= (act-at o 0 0) 7) (fx= (act-at o 0 4) 1)\n"
+    "              (fx= (ffi-read-u32 o 4) 0)) \"plan open select keeps the global index across chunks\")\n"
+    "    (chk (fx= (pl 1 b 0 138 2 t o) -4) \"plan open two non-garbage editions -> corrupt\")\n"
+    "    (chk (and (fx= (pl 1 b 0 449 2 t o) 16) (fx= (ffi-read-u32 o 4) 2) (= (ffi-read-i64 o 8) 9))\n"
+    "         \"plan open destroying edition -> cleanup pass carry\")\n"
+    "    (chk (fx= (pl 1 b 0 481 2 t o) -5) \"plan open destroying edition needs a stronger class\")\n"
+    "    (chk (and (fx= (pl 1 b 1 9 0 nil o) 40) (fx= (act-at o 0 0) 1) (fx= (act-at o 0 4) 3) (fx= (act-at o 0 2) 1)\n"
+    "              (fx= (act-at o 1 0) 2) (fx= (act-at o 1 1) 1) (fx= (act-at o 2 4) 1))\n"
+    "         \"plan open cleanup finishes the destroying edition on the first chunk\")\n"
+    "    (chk (and (fx= (pl 1 b 1 9 2 t o) 40) (fx= (act-at o 0 0) 2) (fx= (act-at o 2 0) 8) (fx= (act-at o 2 4) 3))\n"
+    "         \"plan open cleanup last chunk raises not-found\")\n"
+    "    (chk (and (fx= (pl 3 b 0 0 4096 t o) 32) (fx= (act-at o 0 0) 2) (fx= (act-at o 1 1) 1))\n"
+    "         \"plan stabilize later chunk removes garbage only\")\n"
+    "    (chk (and (fx= (pl 0 b 3 0 0 t o) -6) (fx= (pl 1 b 2 0 0 t o) -6) (fx= (pl 2 b 0 -1 0 t o) -6)\n"
+    "              (fx= (pl 2 b 0 0 -1 t o) -6)) \"plan bad pass/carry/base fails closed\")\n"
+    "    (chk (and (fx= (pl 2 b 3 0 4294967294 t o) 32) (fx= (pl 2 b 3 0 4294967295 t o) -6)\n"
+    "              (fx= (pl 2 b 3 0 4294967296 t o) -6) (fx= (pl 2 b 3 0 18014398509481984 t o) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 2 1 0 b 0 3 0 4294967295 t o 128) 16)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 2 1 0 b 0 3 0 4294967296 t o 128) -6))\n"
+    "         \"plan base <= 2^32 - 1 and base + n <= 2^32 (2^32 - 1 / 2^32 / 2^54 with 2 editions fail closed)\")\n"
+    "    (chk (and (fx= (wo/web-opfs-plan-lifecycle 2 1 4097 b 64 3 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 2 1 1152921504606846975 b 64 3 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 2 1 768614336404564651 b 64 3 0 0 t o 128) -6))\n"
+    "         \"plan n-eds > 4096 (near INT61_MAX) fails closed before n-eds * 12 or base + n-eds can wrap\")\n"
+    "    (chk (carries-ok b o) \"plan valid resume carries accepted\")\n"
+    "    (chk (carries-bad b o) \"plan invalid carry for every (op, pass) fails closed\")\n"
+    "    (ed! b 0 8 1 0 0 0 0) (ed! b 1 5 1 0 0 0 0)\n"
+    "    (chk (states-bad b o) \"plan stateId 8 fails closed for every op\")\n"
+    "    (ed! b 0 5 1 0 0 0 0) (ed! b 1 32 1 0 0 0 0)\n"
+    "    (chk (states-bad b o) \"plan stateId 32 fails closed for every op\")\n"
+    "    (ed! b 1 34 1 0 0 0 0)\n"
+    "    (chk (states-bad b o) \"plan stateId 34 fails closed for every op\")\n"
+    ;; ed-ptr 16 is unreadable: any edition read before the op/pass rejection would fault the driver.
+    "    (chk (and (fx= (wo/web-opfs-plan-lifecycle 99 1 4096 16 49152 0 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 4 1 4096 16 49152 0 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle -1 1 4096 16 49152 0 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 0 1 4096 16 49152 3 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 1 1 4096 16 49152 2 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 2 1 4096 16 49152 4 0 0 t o 128) -6)\n"
+    "              (fx= (wo/web-opfs-plan-lifecycle 3 1 4096 16 49152 1 0 0 t o 128) -6))\n"
+    "         \"plan unknown op or unsupported pass fails closed in O(1) without reading any of 4096 editions\")\n"
+    "    (ffi-free-buf b 64) (ffi-free-buf o 128) 0))\n"
+    (native-driver-plan-ctl-src)))
+
+;; Emit native checks for op 20 resume-state validation: per-(op, pass) carry vectors (impossible OPEN flag pairs
+;; included), stateId > 5 rejection in the planner and in pack-ed-fields, fail-closed truncated or declared but
+;; missing optional arguments, and an edition list count > 4096 rejected before the walk.
+(def- native-driver-plan-ctl-src () -> str
+  (cat
+    "(def- carries-ok ((b int) (o int)) -> bool !ffi\n"
+    "  (ed! b 0 5 1 0 0 0 0) (ed! b 1 5 1 0 0 0 0)\n"
+    "  (and (fx= (pl 0 b 0 1 0 nil o) 16) (fx= (pl 2 b 0 1 0 nil o) 16) (fx= (pl 1 b 0 2 0 nil o) 16)\n"
+    "       (fx= (pl 1 b 0 (fx+ 1 (fx+ (fxshl 4 2) (fxshl 4294967295 7))) 0 nil o) 16)\n"
+    "       (fx> (pl 1 b 1 8589934593 0 nil o) 0) (= (ffi-read-u32 o 20) 4294967295)\n"
+    "       (fx= (pl 1 b 0 97 0 nil o) 16) (fx= (pl 1 b 0 66 0 nil o) 16)))\n"
+    "(def- pbad ((op i64) (b int) (pass i64) (c i64) (o int)) -> bool !ffi (fx= (pl op b pass c 0 t o) -6))\n"
+    "(def- carries-bad ((b int) (o int)) -> bool !ffi\n"
+    "  (and (pbad 0 b 0 2 o) (pbad 2 b 0 2 o) (pbad 0 b 1 1 o) (pbad 0 b 2 1 o) (pbad 2 b 1 1 o) (pbad 2 b 2 1 o)\n"
+    "       (pbad 2 b 3 1 o) (pbad 3 b 0 1 o) (pbad 1 b 0 4 o) (pbad 1 b 0 3 o) (pbad 1 b 0 (fx+ 1 (fxshl 5 2)) o)\n"
+    "       (pbad 1 b 0 (fx+ 1 (fxshl 4294967296 7)) o) (pbad 1 b 1 1 o) (pbad 1 b 1 8589934594 o) (pbad 1 b 2 1 o)\n"
+    "       (pbad 1 b 0 33 o) (pbad 1 b 0 34 o) (pbad 1 b 0 (fx+ 33 (fxshl 2 2)) o)))\n"
+    "(def- states-bad ((b int) (o int)) -> bool !ffi\n"
+    "  (and (fx= (pl 0 b 0 0 0 t o) -6) (fx= (pl 1 b 0 0 0 t o) -6) (fx= (pl 1 b 1 0 0 t o) -6)\n"
+    "       (fx= (pl 2 b 0 0 0 t o) -6) (fx= (pl 3 b 0 0 0 t o) -6)))\n"
+    "(def- pargs ((b int) (op i64) (decl i64) (st i64) (pass i64) (c i64) (base i64)) -> i64 !ffi\n"
+    "  (let* ((p (w-list b (w-int b (w-int b (w-list b 0 decl) op) 1) 1))\n"
+    "         (p (w-nums b (w-int b (w-list b p 10) st) 9 0)))\n"
+    "    (w-tag b (w-int b (w-int b (w-int b (w-tag b p 0) pass) c) base) 2)))\n"
+    "(def- perr ((b int) (o int) (sc int) (n i64)) -> i64 !ffi\n"
+    "  (let ((r (wctl/web-ctl 20 b n sc o 4608))) (if (fx< r 0) r (ffi-read-i64 o 6))))\n"
+    "(def- pcap ((b int) (k i64) (v i64)) -> i64 !ffi\n"
+    "  (let* ((p (w-nums b (w-int b (w-list b (w-list b (w-int b (w-int b (w-list b 0 8) 2) 1) k) 10) 5) 9 0))\n"
+    "         (p (if (fx> k 1) (w-nums b (w-int b (w-list b p 10) 5) 9 0) p)))\n"
+    "    (w-tag b (w-int b (w-int b (w-int b (w-int b p v) 3) 0) 0) 2)))\n"
+    "(def- err6-p ((o int) (r i64)) -> bool !ffi\n"
+    "  (and (fx= r 37) (fx= (ffi-read-u8 o 0) 7) (fx= (ffi-read-u32 o 1) 4) (fx= (ffi-read-u8 o 5) 3)\n"
+    "       (= (ffi-read-i64 o 6) 6) (fx= (ffi-read-u8 o 14) 7) (fx= (ffi-read-u32 o 15) 0)\n"
+    "       (fx= (ffi-read-u8 o 19) 3) (= (ffi-read-i64 o 20) -1)\n"
+    "       (fx= (ffi-read-u8 o 28) 3) (= (ffi-read-i64 o 29) 0)))\n"
+    ;; sc 16 is unreadable: any sc access for an unknown op would fault the driver.
+    "(def- bad-op-p ((b int) (o int) (op i64) (cap i64)) -> bool !ffi\n"
+    "  (let ((n (w-int b (w-list b (w-int b (w-int b (w-list b 0 4) op) 1) 0) cap)))\n"
+    "    (ffi-memset o 170 64)\n"
+    "    (err6-p o (wctl/web-ctl 20 b n 16 o 4608))))\n"
+    "(def- test-ffi-plan-ctl () -> i64 !ffi\n"
+    "  (let* ((b (ffi-alloc-buf 1024)) (o (ffi-alloc-buf 4608)) (sc (ffi-alloc-buf 4096))\n"
+    "         (n (pargs b 2 8 5 3 0 4294967295)))\n"
+    "    (chk (fx= (perr b o sc n) 0) \"ctl op20 base 2^32 - 1 with one edition accepted\")\n"
+    "    (chk (and (fx= (perr b o sc (fx- n 1)) -1) (fx= (perr b o sc (fx- n 2)) -1)\n"
+    "              (fx= (perr b o sc (fx- n 10)) -1) (fx= (perr b o sc (fx- n 19)) -1)\n"
+    "              (fx= (perr b o sc (fx- n 28)) -1) (fx= (perr b o sc (fx- n 29)) -1))\n"
+    "         \"ctl op20 truncated or declared but missing last/base/carry/pass/scCap args fail closed\")\n"
+    "    (wc/write-u32-le! b 1 4)\n"
+    "    (chk (fx= (perr b o sc n) 0) \"ctl op20 declared 4 args ignores the trailing bytes\")\n"
+    "    (chk (and (fx= (perr b o sc (pargs b 2 8 5 3 0 4294967296)) 6)\n"
+    "              (fx= (perr b o sc (pargs b 2 8 5 3 0 18014398509481984)) 6))\n"
+    "         \"ctl op20 base 2^32 / 2^54 answers persist-failed\")\n"
+    "    (chk (and (fx= (perr b o sc (pargs b 0 8 5 0 2 0)) 6) (fx= (perr b o sc (pargs b 1 8 5 0 3 0)) 6)\n"
+    "              (fx= (perr b o sc (pargs b 1 8 5 1 8589934594 0)) 6) (fx= (perr b o sc (pargs b 3 8 5 0 1 0)) 6))\n"
+    "         \"ctl op20 invalid carries answer persist-failed\")\n"
+    "    (chk (and (fx= (perr b o sc (pargs b 4 8 5 0 0 0)) 6) (fx= (perr b o sc (pargs b 99 8 5 0 9 0)) 6))\n"
+    "         \"ctl op20 unknown op 4/99 answers persist-failed before reading aCls or the editions\")\n"
+    "    (chk (and (bad-op-p b o 4 15) (bad-op-p b o 99 (fx- -1152921504606846975 1))\n"
+    "              (bad-op-p b o 4 -1152921504606846961) (bad-op-p b o 4 64))\n"
+    "         \"ctl op20 [4|99, 1, [], scCap] answers the exact err 6 reply and never touches sc\")\n"
+    "    (ffi-memset sc 170 64)\n"
+    "    (chk (and (fx= (perr b o sc (pcap b 1 (fx- -1152921504606846975 1))) -1)\n"
+    "              (fx= (perr b o sc (pcap b 1 -1152921504606846961)) -1)\n"
+    "              (fx= (perr b o sc (pcap b 2 -1152921504606846953)) -1) (fx= (perr b o sc (pcap b 2 15)) -1)\n"
+    "              (fx= (ffi-read-u8 sc 0) 170) (fx= (perr b o sc (pcap b 2 64)) 0))\n"
+    "         \"ctl op20 scCap -(2^60), -(2^60) + 15/23 and 15 fail closed before any sc write (64 accepted)\")\n"
+    "    (ffi-memset o 170 64)\n"
+    "    (chk (and (fx= (wctl/web-ctl 20 b (pcap b 2 64) sc o 24) -1) (fx= (ffi-read-u8 o 0) 170))\n"
+    "         \"ctl op20 cap <= 12 * count fails closed before packing the editions into out\")\n"
+    "    (chk (and (fx= (perr b o sc (pargs b 1 8 5 0 0 0)) 0) (fx= (perr b o sc (pargs b 1 8 6 0 0 0)) -1)\n"
+    "              (fx= (perr b o sc (pargs b 1 8 8 0 0 0)) -1) (fx= (perr b o sc (pargs b 1 8 32 0 0 0)) -1)\n"
+    "              (fx= (perr b o sc (pargs b 1 8 34 0 0 0)) -1))\n"
+    "         \"ctl op20 pack rejects stateId 6/8/32/34\")\n"
+    "    (let ((n2 (pargs b 2 8 5 3 0 0)))\n"
+    "      (chk (fx= (perr b o sc n2) 0) \"ctl op20 rebuilt one-edition args accepted\")\n"
+    "      (wc/write-u32-le! b 24 4097)\n"
+    "      (chk (fx= (perr b o sc n2) -1) \"ctl op20 edition list count 4097 fails closed before the walk\")\n"
+    "      (wc/write-u32-le! b 24 4294967295)\n"
+    "      (chk (fx= (perr b o sc n2) -1) \"ctl op20 edition list count 2^32 - 1 fails closed before the walk\"))\n"
+    "    (ffi-free-buf b 1024) (ffi-free-buf o 4608) (ffi-free-buf sc 4096) 0))\n"))
 
 ;; Emit native Alien parity driver exercising web_host_codec, web_host_state, and adm_web_ctl exports.
 (def- native-driver-src () -> str
   (cat (native-driver-scalars-src) (native-driver-codecs-src) (native-driver-ctl-src) (native-driver-mv-src)
-       (native-driver-num-src)
+       (native-driver-num-src) (native-driver-plan-src)
        "(def xa-cli-main () -> i64 (!io !ffi)\n"
-       "  (test-scalars) (test-ffi-codecs) (test-ffi-ctl) (test-ffi-num) (print \"PARITY_OK\") 0)\n"))
+       "  (test-scalars) (test-ffi-codecs) (test-ffi-ctl) (test-ffi-num) (test-ffi-plan) (test-ffi-plan-ctl)\n"
+       "  (print \"PARITY_OK\") 0)\n"))
 
 ;; Emit pure (--caps none -O2) scalar verification driver exercising pure web_host_{codec,state} logic.
 (def- pure-driver-src () -> str
