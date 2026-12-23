@@ -1006,3 +1006,41 @@
       (if (null jc) ir
         (let ((r (xa-lea11-inv-walk ir nil jc nil nil)))
           (if (null r) ir r))))))
+
+;; Fused single-pass `-O1` prescan over `insts[i..n)` accumulating `bswap` bits (1..16), `l.fcmp` (32), and
+;; per-block `>= 2` big-imm `ci64` witness (64; `bi = -1` skips `n < 2` blocks) so `bswap`/`fminmax`/`cse-imm64` run 1 pass.
+(def xa-air-m4b-o1-mask-insts ((insts vec) (i i64) (n i64) (m i64) (bi i64)) -> i64
+  (if (fx>= i n) (if (fx>= bi 2) (fxor m 64) m)
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+      (if (not (and (fx>= (len op) 4) (fx= (byte op 0) 108) (fx= (byte op 1) 46)))
+        (xa-air-m4b-o1-mask-insts insts (fx+ i 1) n m bi)
+        (let* ((c2 (byte op 2))
+               (b0 (cond
+                     ((fx= c2 111) (if (equal op "l.or") 1 0))
+                     ((fx= c2 120) (if (equal op "l.xor") 1 0))
+                     ((fx= c2 115) (cond ((or (equal op "l.shl") (equal op "l.shr")) 2) ((equal op "l.sar") 8) (t 0)))
+                     ((fx= c2 122) (if (equal op "l.zext") 4 0))
+                     ((fx= c2 116) (if (equal op "l.trunc") 8 0))
+                     ((fx= c2 98) (if (equal op "l.bswap") 16 0))
+                     ((fx= c2 102) (if (equal op "l.fcmp") 32 0))
+                     (t 0)))
+               (m1 (fxor m b0))
+               (bi1 (if (or (fx< bi 0) (fx>= bi 2) (not (fx= (fxand m1 64) 0))) bi
+                      (let ((as (xa-air-inst-args ins)))
+                        (if (and (pairp as) (pairp (cdr as)) (null (cddr as)))
+                          (let* ((a0 (car as)) (a1 (car (cdr as)))
+                                 (k0 (if (and (pairp a0) (eq (car a0) 'imm-i)) (nth 1 a0) 0))
+                                 (k1 (if (and (pairp a1) (eq (car a1) 'imm-i)) (nth 1 a1) 0)))
+                            (fx+ bi (fx+ (if (or (< k0 -2147483648) (> k0 2147483647)) 1 0)
+                                         (if (or (< k1 -2147483648) (> k1 2147483647)) 1 0))))
+                          bi)))))
+          (xa-air-m4b-o1-mask-insts insts (fx+ i 1) n m1 bi1))))))
+
+;; Single-pass `-O1` prescan across `blocks[b..nb)` returning combined `(bswap|fminmax|ci64)` bitmask (gates the
+;; non-loop branch of `xa-air-m4b-opt-l-fn-pre-on` in src/xa_comp_mod_m4b.aln).
+(def xa-air-m4b-o1-scan-mask ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
+  (if (or (fx>= b nb) (fx= m 127)) m
+    (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (ni (vec-len iv)))
+      (xa-air-m4b-o1-scan-mask blocks (fx+ b 1) nb
+        (xa-air-m4b-o1-mask-insts iv 0 ni m (if (or (fx< ni 2) (not (fx= (fxand m 64) 0))) -1 0))))))

@@ -2454,7 +2454,7 @@
           edits)))))
 ;; Stamp converged facts onto entry/loop params and call-result lengths/ranges, applying `rel-m` `len-sub` seeds via `dom-prop`.
 ;; Apply inferred IPA facts to one function (pure, order-preserving `pmap-vec` worker for >= 8 fns).
-(def- xa-air-ipa-lr-apply-one (t0)
+(def xa-air-ipa-lr-apply-one (t0)
   (let* ((fn (car t0)) (sh (cdr t0))
          (pris (nth 0 sh)) (cands (nth 1 sh)) (plen (nth 2 sh)) (rlen (nth 3 sh)) (blen (nth 4 sh))
          (prng (nth 5 sh)) (brng (nth 6 sh)) (rrng (nth 7 sh)) (rel-m (nth 8 sh))
@@ -2482,7 +2482,8 @@
                               (xa-air-fn-blocks rb) (xa-air-fn-valtbl rb) (xa-air-fn-valord rb) (xa-air-fn-blkidx rb) (xa-air-fn-attrs rb))))))
                  (fn1r (if has-rel (xa-air-opt-l-dom-prop-core-rel fn1 rseed) fn1)))
             (if (and (eq fn1r fn) (not (cdr fp-r)) (fx= (map-len edits) 0)) fn
-              (xa-air-opt-unbox-tag-iv-fn (xa-air-opt-drop-dead-bp-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-pre fn1r)))))))))))
+              (let ((o (xa-air-opt-unbox-tag-iv-fn (xa-air-opt-drop-dead-bp-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-pre fn1r))))))
+                (xa-air-stamp-ipa-spec-fn o)))))))))
 (def- xa-air-ipa-lr-apply-fns (fns pris cands plen rlen blen prng brng rrng rel-m acc)
   (if (and (null acc) (fx= (map-len plen) 0) (fx= (map-len rlen) 0) (fx= (map-len blen) 0)
            (fx= (map-len prng) 0) (fx= (map-len brng) 0) (fx= (map-len rrng) 0) (fx= (map-len rel-m) 0))
@@ -2510,11 +2511,28 @@
             (not (xa-air-v-has-attr-p a "noguard"))))
      t)
     (t (xa-air-ipa-lr-any-cand-p (cdr fns)))))
+;; Names in `fns` that are both `len-range` IPA `cands` and heavy `'lp` `(vec f32 8)` fast-path candidates.
+(def- xa-air-ipa-lr-fp-names (fns cands acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (xa-air-ipa-lr-fp-names (cdr fns) cands (if (and (has cands nm) (xa-lvf-inl-fp-cand-p fn)) (cons nm acc) acc)))))
+;; Delete from `cands` every name of `nms` present in the non-tail callee set `nt`.
+(def- xa-air-ipa-lr-del-nt (nms nt cands)
+  (if (null nms) cands (xa-air-ipa-lr-del-nt (cdr nms) nt (if (has nt (str (car nms))) (map-del cands (car nms)) cands))))
+;; Exclude heavy `'lp` `(vec f32 8)` fast-path candidates from `len-range` IPA `cands` only when some direct non-tail
+;; `call`/`call.u` site lets Wave-4H `cold_rem` partial inlining synthesize restart calls with updated loop-carried
+;; fixnums (`i`, bitmasks) after `len-range`. Tailcall-only candidates (e.g. a `ptw-wrap` `W__pwf`) keep their facts: a
+;; non-tail site created later still fails closed in `xa-lvf-fp-analyze` on the `"ipa-param-spec"`/`"ipa-ub"` stamps.
+;; O(F + I): the call-site scan runs only when some candidate is a fast-path candidate.
+(def xa-air-ipa-lr-drop-lvf-cands (fns cands)
+  (if (or (null fns) (fx= (map-len cands) 0)) cands
+    (let ((nms (xa-air-ipa-lr-fp-names fns cands nil)))
+      (if (null nms) cands (xa-air-ipa-lr-del-nt nms (xa-lvf-inl-nt-callees fns (map)) cands)))))
 ;; Whole-module (or sound subset) AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds.
 (def xa-air-ipa-len-range-l-sub (fns mod-data ext-esc)
   (if (or (null fns) (not (xa-air-ipa-lr-any-cand-p fns))) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
-           (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map))))
+           (cands (xa-air-ipa-lr-drop-lvf-cands fns (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))))
       (if (fx= (map-len cands) 0) fns
         (let* ((pris (xa-air-ipa-lr-pris fns (map)))
                (lpres (xa-air-ipa-lr-lpres fns pris (map)))

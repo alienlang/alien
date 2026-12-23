@@ -1426,26 +1426,23 @@
     attrs
     (xa-air-drop-attr-key-lp attrs key acc)))
 
-;; Rename `(lv-bce-disp target)` target block name through `bren`, or drop it when `bren` is nil or omits `target`.
-(def xa-air-ren-disp-attr (attrs bren)
-  (if (null attrs)
-    attrs
-    (let ((ld (xa-air-v-get-attr attrs "lv-bce-disp")))
-      (if (null ld)
-        attrs
-        (let* ((d (xa-air-drop-attr-key attrs "lv-bce-disp" nil))
-               (nh (if (mapp bren) (get bren (str (cdr ld))) nil)))
-          (if (stringp nh) (cons (list "lv-bce-disp" nh) d) d))))))
+;; Rename keyed `(key target)` block-name attr through `bren` (map) or prepend `pfx` (str), dropping when unmapped/nil.
+(def- xa-air-rw-blk-attr (attrs key bren-or-pfx)
+  (let ((ld (xa-air-v-get-attr attrs key)))
+    (if (null ld) attrs
+      (let* ((d (xa-air-drop-attr-key attrs key nil))
+             (nh (cond ((mapp bren-or-pfx) (get bren-or-pfx (str (cdr ld))))
+                       ((stringp bren-or-pfx) (cat bren-or-pfx (str (cdr ld))))
+                       (t nil))))
+        (if (stringp nh) (cons (list key nh) d) d)))))
 
-;; Rename `(lv-bce-disp target)` target block name by prepending string `pfx`, or drop it when `pfx` is nil.
+;; Rename `(lv-bce-disp X)` and `(lv-bce-slow X)` target block names through `bren`, dropping any unmapped entry.
+(def xa-air-ren-disp-attr (attrs bren)
+  (if (null attrs) attrs (xa-air-rw-blk-attr (xa-air-rw-blk-attr attrs "lv-bce-disp" bren) "lv-bce-slow" bren)))
+
+;; Rename `(lv-bce-disp X)` and `(lv-bce-slow X)` target block names by prepending `pfx`, or drop when `pfx` is nil.
 (def xa-air-pfx-disp-attr (attrs pfx)
-  (if (null attrs)
-    attrs
-    (let ((ld (xa-air-v-get-attr attrs "lv-bce-disp")))
-      (if (null ld)
-        attrs
-        (let ((d (xa-air-drop-attr-key attrs "lv-bce-disp" nil)))
-          (if (stringp pfx) (cons (list "lv-bce-disp" (cat pfx (str (cdr ld)))) d) d))))))
+  (if (null attrs) attrs (xa-air-rw-blk-attr (xa-air-rw-blk-attr attrs "lv-bce-disp" pfx) "lv-bce-slow" pfx)))
 
 ;; Tail-recursively formats block attributes (bare tags or `(key val)` pairs) using canonical escaping.
 (def- xa-air-fmt-blk-attrs (xs acc)
