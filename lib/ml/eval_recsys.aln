@@ -119,57 +119,47 @@
       (let ((w (check-weight fn-name (f64-vec-ref weights i))))
         (max-weight-loop fn-name weights (fx+ i 1) n (if (f64> w mx) w mx)))))
 
-  ;; Computes rescaled weight sum and positive weight sum (multiply by sc or divide by sc when use-div).
-  (def- prev-loop-rescaled ((labels f64-vec) (weights f64-vec) (use-div bool) (sc f64) (i i64) (n i64)
+  ;; Encodes weight rescale factor for max weight mx (> 0: multiply by 1/mx; < 0: divide by -sc when 1/mx overflows).
+  (def- w-scale-param ((mx f64)) -> f64
+    (if (num/f64-le mx 0.0) 1.0
+      (let ((inv (f64/ 1.0 mx))) (if (f64= (f64- inv inv) 0.0) inv (f64- 0.0 mx)))))
+
+  ;; Scales weight w by signed factor sc (multiply by sc when sc >= 0, divide by -sc when sc < 0).
+  (def- scale-w ((w f64) (sc f64)) -> f64
+    (if (f64< sc 0.0) (f64/ w (f64- 0.0 sc)) (f64* w sc)))
+
+  ;; Computes rescaled weight sum and positive weight sum using signed rescale factor sc.
+  (def- prev-loop-rescaled ((labels f64-vec) (weights f64-vec) (sc f64) (i i64) (n i64)
                             (wsum f64) (wysum f64)) -> (pair f64 f64)
     (if (fx>= i n) (cons wsum wysum)
-      (let ((w (if use-div (f64/ (f64-vec-ref weights i) sc) (f64* (f64-vec-ref weights i) sc)))
-            (y (f64-vec-ref labels i)))
-        (prev-loop-rescaled labels weights use-div sc (fx+ i 1) n (f64+ wsum w) (f64+ wysum (f64* w y))))))
+      (let ((w (scale-w (f64-vec-ref weights i) sc)) (y (f64-vec-ref labels i)))
+        (prev-loop-rescaled labels weights sc (fx+ i 1) n (f64+ wsum w) (f64+ wysum (f64* w y))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Weighted prevalence, BCE, NE, calibration ratio, and ECE
   ;; ---------------------------------------------------------------------------
 
-  (def- prev-loop ((labels f64-vec) (weights f64-vec) (i i64) (n i64)
-                   (wsum f64) (wysum f64)) -> (pair f64 f64)
-    (if (fx>= i n)
-      (cons wsum wysum)
-      (let ((w (check-weight "weighted-prevalence" (f64-vec-ref weights i)))
-            (y (f64-vec-ref labels i)))
+  ;; Accumulates unscaled weighted positive rate numerator and denominator with weight validation.
+  ;; @opt-hot
+  (def- prev-loop ((labels f64-vec) (weights f64-vec) (i i64) (n i64) (wsum f64) (wysum f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons wsum wysum)
+      (let ((w (check-weight "weighted-prevalence" (f64-vec-ref weights i))) (y (f64-vec-ref labels i)))
         (prev-loop labels weights (fx+ i 1) n (f64+ wsum w) (f64+ wysum (f64* w y))))))
 
   ;; Weighted positive rate sum(w * y) / sum(w); returns NaN when weight sum is 0.
   (def weighted-prevalence ((labels f64-vec) (weights f64-vec)) -> f64
     (let ((n (f64-vec-len labels)))
-      (if (not (fx= n (f64-vec-len weights)))
-        (error "weighted-prevalence: vector lengths must match")
-        (let* ((acc0 (prev-loop labels weights 0 n 0.0 0.0))
-               (ws0 (car acc0))
+      (if (not (fx= n (f64-vec-len weights))) (error "weighted-prevalence: vector lengths must match")
+        (let* ((acc0 (prev-loop labels weights 0 n 0.0 0.0)) (ws0 (car acc0))
                (acc (if (and (f64= (f64- ws0 ws0) 0.0) (or (not (f64> ws0 0.0)) (not (f64< ws0 1e-200))))
                       acc0
                       (let ((mx (max-weight-loop "weighted-prevalence" weights 0 n 0.0)))
-                        (if (num/f64-le mx 0.0)
-                          acc0
-                          (let ((inv (f64/ 1.0 mx)))
-                            (if (f64= (f64- inv inv) 0.0)
-                              (prev-loop-rescaled labels weights nil inv 0 n 0.0 0.0)
-                              (prev-loop-rescaled labels weights t mx 0 n 0.0 0.0)))))))
-               (wsum (car acc))
-               (wysum (cdr acc)))
-          (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum))))))
-
-  ;; Overflow- and subnormal-safe rescaled accumulation pass for BCE/NE/calibration statistics.
-  (def- bce-stats-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (use-div bool) (sc f64)
-                                 (i i64) (n i64) (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
-    (if (fx>= i n) (vec wsum wysum wpsum wloss)
-      (let* ((w (if use-div (f64/ (f64-vec-ref weights i) sc) (f64* (f64-vec-ref weights i) sc)))
-             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i))
-             (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
-        (bce-stats-loop-rescaled logits labels weights use-div sc (fx+ i 1) n
-          (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
+                        (if (num/f64-le mx 0.0) acc0 (prev-loop-rescaled labels weights (w-scale-param mx) 0 n 0.0 0.0)))))
+               (wsum (car acc)))
+          (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ (cdr acc) wsum))))))
 
   ;; Accumulates unscaled weighted BCE/NE totals across rows [i, n) with per-row weight validation.
+  ;; @opt-hot
   (def- bce-stats-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
                         (i i64) (n i64) (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
     (if (fx>= i n) (vec wsum wysum wpsum wloss)
@@ -179,53 +169,49 @@
         (bce-stats-loop logits labels weights (fx+ i 1) n
           (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
 
+  ;; Accumulates rescaled weighted BCE/NE totals across rows [i, n) using signed scale factor sc.
+  (def- bce-stats-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
+                                 (i i64) (n i64) (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
+    (if (fx>= i n) (vec wsum wysum wpsum wloss)
+      (let* ((w (scale-w (f64-vec-ref weights i) sc)) (z (f64-vec-ref logits i))
+             (y (f64-vec-ref labels i)) (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
+        (bce-stats-loop-rescaled logits labels weights sc (fx+ i 1) n
+          (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
+
+  ;; Rescales raw BCE stats vector st0 on overflow or subnormal underflow.
+  (def- bce-stats-finish ((logits f64-vec) (labels f64-vec) (weights f64-vec) (st0 vec) (n i64)) -> vec
+    (let ((ws (at st0 0)) (wl (at st0 3)))
+      (if (and (f64= (f64- ws ws) 0.0) (or (not (f64= wl wl)) (f64= (f64- wl wl) 0.0))
+               (not (and (f64> ws 0.0) (f64< ws 1e-200))))
+        st0
+        (let ((mx (max-weight-loop "eval-recsys" weights 0 n 0.0)))
+          (if (num/f64-le mx 0.0) st0
+            (bce-stats-loop-rescaled logits labels weights (w-scale-param mx) 0 n 0.0 0.0 0.0 0.0))))))
+
   ;; Accumulates BCE/NE stats, automatically rescaling weights on overflow or subnormal underflow.
   (def- bce-stats-safe ((logits f64-vec) (labels f64-vec) (weights f64-vec) (n i64)) -> vec
-    (let* ((st (bce-stats-loop logits labels weights 0 n 0.0 0.0 0.0 0.0))
-           (ws (at st 0))
-           (wl (at st 3)))
-      (if (and (f64= (f64- ws ws) 0.0)
-               (or (not (f64= wl wl)) (f64= (f64- wl wl) 0.0))
-               (not (and (f64> ws 0.0) (f64< ws 1e-200))))
-        st
-        (let ((mx (max-weight-loop "eval-recsys" weights 0 n 0.0)))
-          (if (num/f64-le mx 0.0) st
-            (bce-stats-window logits labels weights mx n))))))
+    (bce-stats-finish logits labels weights (bce-stats-loop logits labels weights 0 n 0.0 0.0 0.0 0.0) n))
 
   ;; Weighted binary cross-entropy loss from logits.
   (def weighted-bce-from-logits ((logits f64-vec) (labels f64-vec) (weights f64-vec)) -> f64
-    (let* ((n (check-len3 "weighted-bce-from-logits" logits labels weights))
-           (st (bce-stats-safe logits labels weights n))
-           (wsum (at st 0))
-           (wloss (at st 3)))
-      (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wloss wsum))))
+    (let* ((st (bce-stats-safe logits labels weights (check-len3 "weighted-bce-from-logits" logits labels weights)))
+           (wsum (at st 0)))
+      (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ (at st 3) wsum))))
 
   ;; Inverse-sampling-weighted Normalized Entropy (NE) from logits.
   (def weighted-ne-from-logits ((logits f64-vec) (labels f64-vec) (weights f64-vec)) -> f64
-    (let* ((n (check-len3 "weighted-ne-from-logits" logits labels weights))
-           (st (bce-stats-safe logits labels weights n))
-           (wsum (at st 0))
-           (wysum (at st 1))
-           (wloss (at st 3)))
-      (if (num/f64-le wsum 0.0)
-        (num/f64-nan)
-        (let* ((pw (f64/ wysum wsum))
-               (h0 (binary-entropy pw)))
-          (if (or (num/f64-nan-p h0) (num/f64-le h0 0.0))
-            (num/f64-nan)
-            (f64/ (f64/ wloss wsum) h0))))))
+    (let* ((st (bce-stats-safe logits labels weights (check-len3 "weighted-ne-from-logits" logits labels weights)))
+           (wsum (at st 0)))
+      (if (num/f64-le wsum 0.0) (num/f64-nan)
+        (let ((h0 (binary-entropy (f64/ (at st 1) wsum))))
+          (if (or (num/f64-nan-p h0) (num/f64-le h0 0.0)) (num/f64-nan) (f64/ (f64/ (at st 3) wsum) h0))))))
 
   ;; Weighted NE from probability predictions (finite probs clamped to [1e-7, 1 - 1e-7]; non-finite -> NaN).
   (def- probs-to-logits-loop ((probs f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n)
-      out
+    (if (fx>= i n) out
       (let* ((p0 (f64-vec-ref probs i))
-             (z (if (not (f64= (f64- p0 p0) 0.0))
-                  (num/f64-nan)
-                  (let ((p (cond
-                             ((f64< p0 1e-7) 1e-7)
-                             ((f64> p0 0.9999999) 0.9999999)
-                             (t p0))))
+             (z (if (not (f64= (f64- p0 p0) 0.0)) (num/f64-nan)
+                  (let ((p (cond ((f64< p0 1e-7) 1e-7) ((f64> p0 0.9999999) 0.9999999) (t p0))))
                     (mp/log (f64/ p (f64- 1.0 p)))))))
         (probs-to-logits-loop probs (f64-vec-set out i z) (fx+ i 1) n))))
 
@@ -236,27 +222,26 @@
 
   ;; Global weighted calibration ratio sum(w * sigmoid(z)) / sum(w * y).
   (def weighted-cal-ratio-from-logits ((logits f64-vec) (labels f64-vec) (weights f64-vec)) -> f64
-    (let* ((n (check-len3 "weighted-cal-ratio-from-logits" logits labels weights))
-           (st (bce-stats-safe logits labels weights n))
-           (wysum (at st 1))
-           (wpsum (at st 2)))
-      (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum))))
+    (let* ((st (bce-stats-safe logits labels weights (check-len3 "weighted-cal-ratio-from-logits" logits labels weights)))
+           (wysum (at st 1)))
+      (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ (at st 2) wysum))))
 
-  ;; Overflow- and subnormal-safe rescaled ECE bin fill pass.
-  (def- ece-fill-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (use-div bool) (sc f64)
+  ;; Overflow- and subnormal-safe rescaled ECE bin fill pass using signed scale factor sc.
+  (def- ece-fill-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
                                 (bw !f64-vec) (bp !f64-vec) (by !f64-vec)
                                 (i i64) (n i64) (nb i64) (nbf f64) (wsum f64)) -> vec
     (if (fx>= i n) (vec bw bp by wsum)
-      (let* ((w (if use-div (f64/ (f64-vec-ref weights i) sc) (f64* (f64-vec-ref weights i) sc)))
+      (let* ((w (scale-w (f64-vec-ref weights i) sc))
              (p (sigmoid-clamped-u (f64-vec-ref logits i))) (y (f64-vec-ref labels i))
              (b0 (f64->int (f64* p nbf))) (b (cond ((fx< b0 0) 0) ((fx>= b0 nb) (fx- nb 1)) (t b0))))
-        (ece-fill-loop-rescaled logits labels weights use-div sc
+        (ece-fill-loop-rescaled logits labels weights sc
           (f64-vec-set bw b (f64+ (f64-vec-ref bw b) w))
           (f64-vec-set bp b (f64+ (f64-vec-ref bp b) (f64* w p)))
           (f64-vec-set by b (f64+ (f64-vec-ref by b) (f64* w y)))
           (fx+ i 1) n nb nbf (f64+ wsum w)))))
 
   ;; Bins logits/labels/weights into nb calibration buckets in one unscaled pass, tracking NaN contamination.
+  ;; @opt-hot
   (def- ece-fill-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
                        (bw !f64-vec) (bp !f64-vec) (by !f64-vec)
                        (i i64) (n i64) (nb i64) (nbf f64) (wsum f64) (has-nan bool)) -> vec
@@ -273,15 +258,14 @@
               (fx+ i 1) n nb nbf (f64+ wsum w) has-nan))))))
 
   ;; Sums weighted absolute calibration error |bp[b] - by[b]| across nonempty bins b..nb-1.
-  (def- ece-sum-loop ((bw f64-vec) (bp f64-vec) (by f64-vec)
-                      (b i64) (nb i64) (acc f64)) -> f64
-    (if (fx>= b nb)
-      acc
-      (let ((w (f64-vec-ref bw b)))
-        (if (num/f64-le w 0.0)
-          (ece-sum-loop bw bp by (fx+ b 1) nb acc)
-          (let ((diff (num/f64-abs (f64- (f64-vec-ref bp b) (f64-vec-ref by b)))))
-            (ece-sum-loop bw bp by (fx+ b 1) nb (f64+ acc diff)))))))
+  ;; @opt-hot
+  (def- ece-sum-loop ((bw f64-vec) (bp f64-vec) (by f64-vec) (b i64) (nb i64) (acc f64)) -> f64
+    (cond
+      ((fx>= b nb) acc)
+      ((num/f64-le (f64-vec-ref bw b) 0.0)
+       (ece-sum-loop bw bp by (fx+ b 1) nb acc))
+      (t
+       (ece-sum-loop bw bp by (fx+ b 1) nb (f64+ acc (num/f64-abs (f64- (f64-vec-ref bp b) (f64-vec-ref by b))))))))
 
   ;; Weighted Expected Calibration Error (ECE) over equal-width bins in [0, 1].
   (def weighted-ece-from-logits ((logits f64-vec) (labels f64-vec)
@@ -299,203 +283,179 @@
                          st0
                          (let ((mx (max-weight-loop "weighted-ece-from-logits" weights 0 n 0.0)))
                            (if (num/f64-le mx 0.0) st0
-                             (let* ((inv (f64/ 1.0 mx)) (use-div (not (f64= (f64- inv inv) 0.0))))
-                               (ece-fill-loop-rescaled logits labels weights use-div (if use-div mx inv)
-                                 (f64-vec-make nb 0.0) (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)
-                                 0 n nb (f64 nb) 0.0))))))
+                             (ece-fill-loop-rescaled logits labels weights (w-scale-param mx)
+                               (f64-vec-make nb 0.0) (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)
+                               0 n nb (f64 nb) 0.0)))))
                    (wsum (at st 3)))
               (if (num/f64-le wsum 0.0) (num/f64-nan)
                 (f64/ (ece-sum-loop (at st 0) (at st 1) (at st 2) 0 nb 0.0) wsum))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Exact O(N log N) weighted ROC-AUC via iterative bottom-up merge sort
+  ;; Exact weighted ROC-AUC via zero-alloc-per-pass ping-pong threaded mergesort
+  ;; (with zero-alloc sorted fast path and L1-hot 8-element insertion runs)
   ;; ---------------------------------------------------------------------------
 
+  ;; Initializes affine permutation vector out[i..n) = i.
+  ;; @opt-hot
   (def- iota-loop ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n)
-      out
-      (iota-loop (i64-vec-set out i i) (fx+ i 1) n)))
+    (if (fx>= i n) out (iota-loop (i64-vec-set out i i) (fx+ i 1) n)))
 
-  (def- merge-run ((scores f64-vec) (src i64-vec) (dst !i64-vec)
-                   (l i64) (m i64) (r i64) (i i64) (j i64) (k i64)) -> !i64-vec
-    (cond
-      ((fx>= k r) dst)
-      ((fx>= i m)
-       (merge-run scores src (i64-vec-set dst k (i64-vec-ref src j)) l m r i (fx+ j 1) (fx+ k 1)))
-      ((fx>= j r)
-       (merge-run scores src (i64-vec-set dst k (i64-vec-ref src i)) l m r (fx+ i 1) j (fx+ k 1)))
-      (t
-       (let* ((ii (i64-vec-ref src i))
-              (jj (i64-vec-ref src j))
-              (si (f64-vec-ref scores ii))
-              (sj (f64-vec-ref scores jj)))
-         (if (num/f64-le si sj)
-           (merge-run scores src (i64-vec-set dst k ii) l m r (fx+ i 1) j (fx+ k 1))
-           (merge-run scores src (i64-vec-set dst k jj) l m r i (fx+ j 1) (fx+ k 1)))))))
+  ;; Shifts one index left into sorted position inside ord[lo..j] for stable insertion sort.
+  (def- ins-shift-f64 ((scores f64-vec) (ord !i64-vec) (lo i64) (j i64) (ki i64) (ks f64)) -> !i64-vec
+    (if (fx< j lo) (i64-vec-set ord lo ki)
+      (let ((oj (i64-vec-ref ord j)))
+        (if (f64> (f64-vec-ref scores oj) ks)
+          (ins-shift-f64 scores (i64-vec-set ord (fx+ j 1) oj) lo (fx- j 1) ki ks)
+          (i64-vec-set ord (fx+ j 1) ki)))))
 
-  (def- merge-pass ((scores f64-vec) (src i64-vec) (dst !i64-vec)
-                    (n i64) (width i64) (l i64)) -> !i64-vec
-    (if (fx>= l n)
-      dst
-      (let* ((m0 (fx+ l width))
-             (m (if (fx< m0 n) m0 n))
-             (r0 (fx+ l (fx+ width width)))
-             (r (if (fx< r0 n) r0 n))
-             ((dst2 !i64-vec) (merge-run scores src dst l m r l m l)))
-        (merge-pass scores src dst2 n width r))))
+  ;; Stable insertion argsort over NaN-free scores on ord[lo..hi).
+  ;; @opt-hot
+  (def- ins-sort-f64-idx ((scores f64-vec) (ord !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
+    (if (fx>= i hi) ord
+      (let* ((ki (i64-vec-ref ord i)) (ks (f64-vec-ref scores ki)))
+        (ins-sort-f64-idx scores
+          (if (f64> (f64-vec-ref scores (i64-vec-ref ord (fx- i 1))) ks)
+            (ins-shift-f64 scores ord lo (fx- i 1) ki ks)
+            ord)
+          lo (fx+ i 1) hi))))
 
-  (def- sort-indices-loop ((scores f64-vec) (a i64-vec)
-                           (n i64) (width i64)) -> i64-vec
-    (if (fx>= width n)
-      a
-      (let* (((b0 !i64-vec) (i64-vec-make n 0))
-             (b2 (merge-pass scores a b0 n width 0)))
-        (sort-indices-loop scores b2 n (fx+ width width)))))
+  ;; Sorts consecutive 8-element L1-hot runs of ord[0..n) in place via stable insertion sort.
+  (def- sort-runs8 ((scores f64-vec) (ord !i64-vec) (lo i64) (n i64)) -> !i64-vec
+    (if (fx>= lo n) ord
+      (let* ((hi0 (fx+ lo 8)) (hi (if (fx< hi0 n) hi0 n)))
+        (sort-runs8 scores (ins-sort-f64-idx scores ord lo (fx+ lo 1) hi) hi n))))
 
+  ;; Copies remaining run slice src[i..end) into dst[k..) in place.
+  ;; @opt-hot
+  (def- copy-i64-run ((src &i64-vec) (dst !i64-vec) (i i64) (end i64) (k i64)) -> !i64-vec
+    (if (fx>= i end) dst (copy-i64-run src (i64-vec-set dst k (i64-vec-ref src i)) (fx+ i 1) end (fx+ k 1))))
+
+  ;; Register-threaded stable merge of src[i..m) and src[j..r) into dst[k..r), halving score loads vs base.
+  ;; @opt-hot
+  (def- merge-run ((scores f64-vec) (src &i64-vec) (dst !i64-vec) (m i64) (r i64)
+                   (i i64) (j i64) (k i64) (ii i64) (si f64) (jj i64) (sj f64)) -> !i64-vec
+    (if (not (f64< sj si))
+      (let* (((d1 !i64-vec) (i64-vec-set dst k ii)) (i1 (fx+ i 1)) (k1 (fx+ k 1)))
+        (if (fx>= i1 m) (copy-i64-run src d1 j r k1)
+          (let ((ni (i64-vec-ref src i1)))
+            (merge-run scores src d1 m r i1 j k1 ni (f64-vec-ref scores ni) jj sj))))
+      (let* (((d1 !i64-vec) (i64-vec-set dst k jj)) (j1 (fx+ j 1)) (k1 (fx+ k 1)))
+        (if (fx>= j1 r) (copy-i64-run src d1 i m k1)
+          (let ((nj (i64-vec-ref src j1)))
+            (merge-run scores src d1 m r i j1 k1 ii si nj (f64-vec-ref scores nj)))))))
+
+  ;; Merges adjacent width-sized runs across [0..n) from src into dst, skipping already-ordered run pairs.
+  (def- merge-pass ((scores f64-vec) (src &i64-vec) (dst !i64-vec) (n i64) (w i64) (l i64)) -> !i64-vec
+    (if (fx>= l n) dst
+      (let ((m (fx+ l w)))
+        (if (fx>= m n) (copy-i64-run src dst l n l)
+          (let* ((r0 (fx+ m w)) (r (if (fx< r0 n) r0 n))
+                 (rm (i64-vec-ref src m))
+                 ((d1 !i64-vec)
+                  (if (not (f64< (f64-vec-ref scores rm) (f64-vec-ref scores (i64-vec-ref src (fx- m 1)))))
+                    (copy-i64-run src dst l r l)
+                    (let ((ii (i64-vec-ref src l)))
+                      (merge-run scores src dst m r l m l ii (f64-vec-ref scores ii) rm (f64-vec-ref scores rm))))))
+            (merge-pass scores src d1 n w r))))))
+
+  ;; Ping-pong bottom-up stable mergesort starting at width 8 (zero per-pass allocations, zero extra templates).
+  (def- merge-pingpong ((scores f64-vec) (a !i64-vec) (b !i64-vec) (n i64) (w i64)) -> i64-vec
+    (if (fx>= w n) a
+      (let (((b1 !i64-vec) (merge-pass scores a b n w 0)))
+        (merge-pingpong scores b1 a n (fxshl w 1)))))
+
+  ;; Stable ascending argsort over NaN-free f64-vec scores: 8-elem L1 runs + zero-alloc ping-pong threaded merge.
+  (def- argsort-f64 ((scores f64-vec) (n i64)) -> i64-vec
+    (let (((a0 !i64-vec) (sort-runs8 scores (iota-loop (i64-vec-make n 0) 0 n) 0 n)))
+      (if (fx<= n 8) a0 (merge-pingpong scores a0 (i64-vec-make n 0) n 8))))
+
+  ;; Fused O(N) NaN + ascending-order scan: returns -1 on NaN, 1 if NaN-free and non-decreasing, 0 if unsorted.
+  ;; @opt-hot
+  (def- scores-check-sorted ((scores f64-vec) (i i64) (n i64) (prev f64) (sorted? bool)) -> i64
+    (if (fx>= i n) (if sorted? 1 0)
+      (let ((x (f64-vec-ref scores i)))
+        (if (not (f64= x x)) -1 (scores-check-sorted scores (fx+ i 1) n x (and sorted? (not (f64< x prev))))))))
+
+  ;; Returns t iff any element in xs[i..n) is NaN.
+  ;; @opt-hot
   (def- any-nan-loop ((xs f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
       ((not (f64= (f64-vec-ref xs i) (f64-vec-ref xs i))) t)
       (t (any-nan-loop xs (fx+ i 1) n))))
 
-  ;; Accumulates positive and negative raw weights over a tied-score span (weights already validated).
-  (def- auc-tie-span-raw ((scores f64-vec) (labels f64-vec) (weights f64-vec)
-                          (ord i64-vec) (j i64) (n i64) (s0 f64)
-                          (wp f64) (wn f64)) -> vec
-    (if (fx>= j n)
-      (vec j wp wn)
-      (let* ((idx (i64-vec-ref ord j))
-             (s (f64-vec-ref scores idx)))
-        (if (not (f64= s s0))
-          (vec j wp wn)
-          (let ((w (check-weight "weighted-roc-auc" (f64-vec-ref weights idx)))
-                (y (f64-vec-ref labels idx)))
-            (cond
-              ((f64> y 0.5) (auc-tie-span-raw scores labels weights ord (fx+ j 1) n s0 (f64+ wp w) wn))
-              ((f64= y y) (auc-tie-span-raw scores labels weights ord (fx+ j 1) n s0 wp (f64+ wn w)))
-              (t (auc-tie-span-raw scores labels weights ord (fx+ j 1) n s0 wp (f64+ wn (f64* w y))))))))))
+  ;; Accumulates positive and negative weights over a tied-score span (raw when max-p <= 0, scaled otherwise; ord=nil walks 0..n-1).
+  (def- auc-tie-span ((scores f64-vec) (labels f64-vec) (weights f64-vec) (max-p f64) (max-n f64)
+                      (ord (? i64-vec)) (j i64) (n i64) (s0 f64) (wp f64) (wn f64)) -> vec
+    (if (fx>= j n) (vec j wp wn)
+      (let* ((idx (if (null ord) j (i64-vec-ref ord j))) (s (f64-vec-ref scores idx)))
+        (if (not (f64= s s0)) (vec j wp wn)
+          (let ((raw? (num/f64-le max-p 0.0)) (w0 (f64-vec-ref weights idx)) (y (f64-vec-ref labels idx)))
+            (let ((w (if raw? (check-weight "weighted-roc-auc" w0) w0)))
+              (cond
+                ((f64> y 0.5)
+                 (auc-tie-span scores labels weights max-p max-n ord (fx+ j 1) n s0
+                   (f64+ wp (if raw? w (f64/ w max-p))) wn))
+                ((f64= y y)
+                 (auc-tie-span scores labels weights max-p max-n ord (fx+ j 1) n s0
+                   wp (f64+ wn (if raw? w (f64/ w max-n)))))
+                (t (auc-tie-span scores labels weights max-p max-n ord (fx+ j 1) n s0
+                     wp (f64+ wn (f64* (if raw? w (f64/ w max-n)) y)))))))))))
 
-  ;; Scans sorted indices collecting raw (tot-pos, cum-neg, concord).
-  (def- auc-scan-loop-raw ((scores f64-vec) (labels f64-vec) (weights f64-vec)
-                           (ord i64-vec) (i i64) (n i64)
-                           (cum-neg f64) (tot-pos f64) (concord f64)) -> vec
-    (if (fx>= i n)
-      (vec tot-pos cum-neg concord)
-      (let* ((idx (i64-vec-ref ord i))
-             (s0 (f64-vec-ref scores idx))
-             (sp (auc-tie-span-raw scores labels weights ord i n s0 0.0 0.0))
-             (nxt (at sp 0))
-             (wp (at sp 1))
-             (wn (at sp 2))
-             (add (f64* wp (f64+ cum-neg (f64* 0.5 wn)))))
-        (auc-scan-loop-raw scores labels weights ord nxt n
-          (f64+ cum-neg wn) (f64+ tot-pos wp) (f64+ concord add)))))
+  ;; Scans sorted indices collecting (tot-pos, cum-neg, concord); raw when max-p <= 0, scaled otherwise, ord=nil walks 0..n-1.
+  (def- auc-scan-loop ((scores f64-vec) (labels f64-vec) (weights f64-vec) (max-p f64) (max-n f64)
+                       (ord (? i64-vec)) (i i64) (n i64) (cum-neg f64) (tot-pos f64) (concord f64)) -> vec
+    (if (fx>= i n) (vec tot-pos cum-neg concord)
+      (let* ((s0 (f64-vec-ref scores (if (null ord) i (i64-vec-ref ord i))))
+             (sp (auc-tie-span scores labels weights max-p max-n ord i n s0 0.0 0.0))
+             (wp (at sp 1)) (wn (at sp 2)))
+        (auc-scan-loop scores labels weights max-p max-n ord (at sp 0) n (f64+ cum-neg wn) (f64+ tot-pos wp)
+          (f64+ concord (f64* wp (f64+ cum-neg (f64* 0.5 wn))))))))
 
   ;; Finds per-class maximum weights (max-pos . max-neg) over validated weights for scale-invariant AUC.
-  (def- max-class-weights-loop ((labels f64-vec) (weights f64-vec) (i i64) (n i64)
-                                (mp f64) (mn f64)) -> (pair f64 f64)
-    (if (fx>= i n)
-      (cons mp mn)
-      (let ((w (f64-vec-ref weights i))
-            (y (f64-vec-ref labels i)))
-        (if (f64> y 0.5)
+  (def- max-class-weights-loop ((labels f64-vec) (weights f64-vec) (i i64) (n i64) (mp f64) (mn f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons mp mn)
+      (let ((w (f64-vec-ref weights i)))
+        (if (f64> (f64-vec-ref labels i) 0.5)
           (max-class-weights-loop labels weights (fx+ i 1) n (if (f64> w mp) w mp) mn)
           (max-class-weights-loop labels weights (fx+ i 1) n mp (if (f64> w mn) w mn))))))
 
-  ;; Accumulates positive and negative weights scaled by per-class maxima over a tied-score span.
-  (def- auc-tie-span ((scores f64-vec) (labels f64-vec) (weights f64-vec)
-                      (max-p f64) (max-n f64)
-                      (ord i64-vec) (j i64) (n i64) (s0 f64)
-                      (wp f64) (wn f64)) -> vec
-    (if (fx>= j n)
-      (vec j wp wn)
-      (let* ((idx (i64-vec-ref ord j))
-             (s (f64-vec-ref scores idx)))
-        (if (not (f64= s s0))
-          (vec j wp wn)
-          (let ((w (f64-vec-ref weights idx))
-                (y (f64-vec-ref labels idx)))
-            (if (f64> y 0.5)
-              (auc-tie-span scores labels weights max-p max-n ord (fx+ j 1) n s0 (f64+ wp (f64/ w max-p)) wn)
-              (auc-tie-span scores labels weights max-p max-n ord (fx+ j 1) n s0 wp (f64+ wn (f64/ w max-n)))))))))
-
-  ;; Scans sorted indices collecting (tot-pos, cum-neg, concord) scaled by per-class weight maxima.
-  (def- auc-scan-loop ((scores f64-vec) (labels f64-vec) (weights f64-vec)
-                       (max-p f64) (max-n f64)
-                       (ord i64-vec) (i i64) (n i64)
-                       (cum-neg f64) (tot-pos f64) (concord f64)) -> vec
-    (if (fx>= i n)
-      (vec tot-pos cum-neg concord)
-      (let* ((idx (i64-vec-ref ord i))
-             (s0 (f64-vec-ref scores idx))
-             (sp (auc-tie-span scores labels weights max-p max-n ord i n s0 0.0 0.0))
-             (nxt (at sp 0))
-             (wp (at sp 1))
-             (wn (at sp 2))
-             (add (f64* wp (f64+ cum-neg (f64* 0.5 wn)))))
-        (auc-scan-loop scores labels weights max-p max-n ord nxt n
-          (f64+ cum-neg wn) (f64+ tot-pos wp) (f64+ concord add)))))
-
   ;; Finalizes ROC-AUC ratio from (tot-pos, cum-neg, concord), rescaling per class on overflow/underflow.
-  (def- auc-finalize ((scores f64-vec) (labels f64-vec) (weights f64-vec) (ord i64-vec)
-                      (n i64)) -> f64
-    (let* ((r0 (auc-scan-loop-raw scores labels weights ord 0 n 0.0 0.0 0.0))
-           (tp0 (at r0 0)) (cn0 (at r0 1)) (cc0 (at r0 2))
-           (d0 (f64* tp0 cn0)))
+  (def- auc-finalize ((scores f64-vec) (labels f64-vec) (weights f64-vec) (ord (? i64-vec)) (n i64)) -> f64
+    (let* ((r0 (auc-scan-loop scores labels weights 0.0 0.0 ord 0 n 0.0 0.0 0.0))
+           (tp0 (at r0 0)) (cn0 (at r0 1)) (cc0 (at r0 2)) (d0 (f64* tp0 cn0)))
       (cond
         ((or (num/f64-le tp0 0.0) (num/f64-le cn0 0.0)) (num/f64-nan))
         ((and (num/f64-finite-p cc0) (num/f64-finite-p d0) (num/f64-ge d0 1e-280) (num/f64-le d0 1e280)) (f64/ cc0 d0))
         ((any-nan-loop labels 0 n) (num/f64-nan))
-        (t (let* ((mx (max-class-weights-loop labels weights 0 n 0.0 0.0))
-                  (mp (car mx))
-                  (mn (cdr mx)))
-             (if (or (num/f64-le mp 0.0) (num/f64-le mn 0.0))
-               (num/f64-nan)
+        (t (let* ((mx (max-class-weights-loop labels weights 0 n 0.0 0.0)) (mp (car mx)) (mn (cdr mx)))
+             (if (or (num/f64-le mp 0.0) (num/f64-le mn 0.0)) (num/f64-nan)
                (let* ((r1 (auc-scan-loop scores labels weights mp mn ord 0 n 0.0 0.0 0.0))
-                      (tp1 (at r1 0)) (cn1 (at r1 1)) (cc1 (at r1 2))
-                      (d1 (f64* tp1 cn1)))
+                      (tp1 (at r1 0)) (cn1 (at r1 1)) (d1 (f64* tp1 cn1)))
                  (if (or (num/f64-le tp1 0.0) (num/f64-le cn1 0.0) (num/f64-le d1 0.0))
-                   (num/f64-nan)
-                   (f64/ cc1 d1)))))))))
+                   (num/f64-nan) (f64/ (at r1 2) d1)))))))))
 
-  ;; Exact weighted ROC-AUC via tie-averaged Mann-Whitney U statistic.
+  ;; Exact weighted ROC-AUC via tie-averaged Mann-Whitney U statistic (ping-pong threaded merge + zero-alloc sorted path).
   (def weighted-roc-auc ((scores f64-vec) (labels f64-vec) (weights f64-vec)) -> f64
-    (let ((n (check-len3 "weighted-roc-auc" scores labels weights)))
-      (if (or (fx<= n 1) (any-nan-loop scores 0 n))
-        (let ((mx (max-weight-loop "weighted-roc-auc" weights 0 n 0.0)))
-          (if (f64= mx mx) (num/f64-nan) mx))
-        (let* (((a0 !i64-vec) (i64-vec-make n 0))
-               (a (iota-loop a0 0 n))
-               (ord (sort-indices-loop scores a n 1)))
-          (auc-finalize scores labels weights ord n)))))
+    (let* ((n (check-len3 "weighted-roc-auc" scores labels weights))
+           (st (if (fx<= n 1) -1
+                 (let ((s0 (f64-vec-ref scores 0))) (if (not (f64= s0 s0)) -1 (scores-check-sorted scores 1 n s0 t))))))
+      (if (fx< st 0)
+        (let ((mx (max-weight-loop "weighted-roc-auc" weights 0 n 0.0))) (if (f64= mx mx) (num/f64-nan) mx))
+        (auc-finalize scores labels weights (if (fx= st 1) nil (argsort-f64 scores n)) n))))
 
   ;; Full binary evaluation summary over logits.
-  (def eval-binary-logits ((logits f64-vec) (labels f64-vec)
-                           (weights f64-vec) (n-bins i64)) -> EvalSummary
+  (def eval-binary-logits ((logits f64-vec) (labels f64-vec) (weights f64-vec) (n-bins i64)) -> EvalSummary
     (let* ((n (check-len3 "eval-binary-logits" logits labels weights))
            (st0 (bce-stats-loop logits labels weights 0 n 0.0 0.0 0.0 0.0))
-           (raw-wsum (at st0 0))
-           (raw-wl (at st0 3))
-           (st (if (and (f64= (f64- raw-wsum raw-wsum) 0.0)
-                        (or (not (f64= raw-wl raw-wl)) (f64= (f64- raw-wl raw-wl) 0.0))
-                        (not (and (f64> raw-wsum 0.0) (f64< raw-wsum 1e-200))))
-                 st0
-                 (let ((mx (max-weight-loop "eval-recsys" weights 0 n 0.0)))
-                   (if (num/f64-le mx 0.0) st0
-                     (bce-stats-window logits labels weights mx n)))))
-           (wsum (at st 0))
-           (wysum (at st 1))
-           (wpsum (at st 2))
-           (wloss (at st 3))
-           (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum)))
-           (h0 (binary-entropy pw))
+           (st (bce-stats-finish logits labels weights st0 n))
+           (wsum (at st 0)) (wysum (at st 1)) (wpsum (at st 2)) (wloss (at st 3))
+           (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum))) (h0 (binary-entropy pw))
            (wbce (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wloss wsum)))
-           (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0))
-                 (num/f64-nan) (f64/ wbce h0)))
-           (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum)))
-           (auc (weighted-roc-auc logits labels weights))
-           (ece (weighted-ece-from-logits logits labels weights n-bins)))
-      (make-evalsummary n raw-wsum pw h0 wbce ne auc cal ece)))
+           (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0)) (num/f64-nan) (f64/ wbce h0)))
+           (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum))))
+      (make-evalsummary n (at st0 0) pw h0 wbce ne (weighted-roc-auc logits labels weights) cal
+        (weighted-ece-from-logits logits labels weights n-bins))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stratified slice-level NE diagnostics
@@ -521,75 +481,49 @@
 
   ;; Computes per-group maximum weight over validated weights for overflow/subnormal-safe slicing.
   (def- slice-group-max-loop ((weights f64-vec) (gids i64-vec) (gmx !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n)
-      gmx
-      (let* ((g (i64-vec-ref gids i))
-             (w (f64-vec-ref weights i))
-             (cur (f64-vec-ref gmx g)))
-        (slice-group-max-loop weights gids
-          (if (f64> w cur) (f64-vec-set gmx g w) gmx)
-          (fx+ i 1) n))))
+    (if (fx>= i n) gmx
+      (let* ((g (i64-vec-ref gids i)) (w (f64-vec-ref weights i)))
+        (slice-group-max-loop weights gids (if (f64> w (f64-vec-ref gmx g)) (f64-vec-set gmx g w) gmx) (fx+ i 1) n))))
 
   ;; Overflow- and subnormal-safe per-group slice accumulation dividing by each group's max weight.
   (def- slice-acc-loop-div ((logits f64-vec) (labels f64-vec) (weights f64-vec) (gmx f64-vec)
                             (gids i64-vec) (ws !f64-vec) (wy !f64-vec) (wp !f64-vec) (wl !f64-vec)
                             (i i64) (n i64)) -> vec
-    (if (fx>= i n)
-      (vec ws wy wp wl)
-      (let* ((g (i64-vec-ref gids i))
-             (mg (f64-vec-ref gmx g))
+    (if (fx>= i n) (vec ws wy wp wl)
+      (let* ((g (i64-vec-ref gids i)) (mg (f64-vec-ref gmx g))
              (w (if (num/f64-le mg 0.0) 0.0 (f64/ (f64-vec-ref weights i) mg)))
-             (z (f64-vec-ref logits i))
-             (y (f64-vec-ref labels i))
-             (p (sigmoid-clamped-u z))
-             (l (bce-logit-term-u z y)))
+             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i))
+             (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
         (slice-acc-loop-div logits labels weights gmx gids
-          (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w))
-          (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
-          (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p)))
-          (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
+          (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w)) (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
+          (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p))) (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
           (fx+ i 1) n))))
 
   ;; Returns t iff any group has a positive weight sum below 1e-200 (subnormal underflow risk).
   (def- any-tiny-pos-loop ((xs f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((let ((x (f64-vec-ref xs i))) (and (f64> x 0.0) (f64< x 1e-200))) t)
-      (t (any-tiny-pos-loop xs (fx+ i 1) n))))
+    (cond ((fx>= i n) nil) ((let ((x (f64-vec-ref xs i))) (and (f64> x 0.0) (f64< x 1e-200))) t)
+          (t (any-tiny-pos-loop xs (fx+ i 1) n))))
 
   ;; Returns t iff any group's weight sum overflowed to non-finite.
   (def- any-nonfinite-loop ((xs f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((not (let ((x (f64-vec-ref xs i))) (f64= (f64- x x) 0.0))) t)
-      (t (any-nonfinite-loop xs (fx+ i 1) n))))
+    (cond ((fx>= i n) nil) ((not (let ((x (f64-vec-ref xs i))) (f64= (f64- x x) 0.0))) t)
+          (t (any-nonfinite-loop xs (fx+ i 1) n))))
 
   ;; Returns t iff any group's weighted loss sum overflowed to +-Inf.
   (def- any-inf-loop ((xs f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((num/f64-inf-p (f64-vec-ref xs i)) t)
-      (t (any-inf-loop xs (fx+ i 1) n))))
+    (cond ((fx>= i n) nil) ((num/f64-inf-p (f64-vec-ref xs i)) t) (t (any-inf-loop xs (fx+ i 1) n))))
 
   ;; Builds per-group SliceMetric structs using raw weight-sum and overflow-safe ratios.
   (def- slice-build-loop ((cnt i64-vec) (raw-ws f64-vec) (ws f64-vec) (wy f64-vec) (wp f64-vec) (wl f64-vec)
                           (g i64) (ng i64) (acc (list SliceMetric))) -> (list SliceMetric)
-    (if (fx>= g ng)
-      (reverse acc)
-      (let* ((c (i64-vec-ref cnt g))
-             (rwsum (f64-vec-ref raw-ws g))
-             (wsum (f64-vec-ref ws g))
-             (wysum (f64-vec-ref wy g))
-             (wpsum (f64-vec-ref wp g))
-             (wloss (f64-vec-ref wl g))
-             (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum)))
-             (h0 (binary-entropy pw))
-             (wbce (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wloss wsum)))
-             (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0))
-                   (num/f64-nan) (f64/ wbce h0)))
-             (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum)))
-             (sm (make-slicemetric g c rwsum pw wbce ne cal)))
-        (slice-build-loop cnt raw-ws ws wy wp wl (fx+ g 1) ng (cons sm acc)))))
+    (if (fx>= g ng) (reverse acc)
+      (let* ((wsum (f64-vec-ref ws g)) (wysum (f64-vec-ref wy g))
+             (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum))) (h0 (binary-entropy pw))
+             (wbce (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ (f64-vec-ref wl g) wsum)))
+             (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0)) (num/f64-nan) (f64/ wbce h0)))
+             (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ (f64-vec-ref wp g) wysum))))
+        (slice-build-loop cnt raw-ws ws wy wp wl (fx+ g 1) ng
+          (cons (make-slicemetric g (i64-vec-ref cnt g) (f64-vec-ref raw-ws g) pw wbce ne cal) acc)))))
 
   ;; Computes per-group (count, weight-sum, pos-rate, BCE, NE, calibration ratio).
   (def slice-ne-by-group ((logits f64-vec) (labels f64-vec) (weights f64-vec)
@@ -636,6 +570,7 @@
           (f64+ haa (f64* v (f64* z z))) (f64+ hab (f64* v z)) (f64+ hbb v)))))
 
   ;; Evaluates normalized weighted Platt objective for backtracking line search.
+  ;; @opt-hot
   (def- platt-loss-only ((logits f64-vec) (labels f64-vec) (nw f64-vec) (a f64) (b f64) (i i64) (n i64) (loss f64)) -> f64
     (if (fx>= i n) loss
       (let ((w (f64-vec-ref nw i)) (z (clamp-logit-u (f64-vec-ref logits i))) (y (f64-vec-ref labels i)))
@@ -672,6 +607,7 @@
               (platt-newton-loop logits labels nw n a2 b2 (fx+ it 1) max-it)))))))
 
   ;; Applies Platt affine transform (a * clamp(z) + b) across logits [i, n) into affine !f64-vec out.
+  ;; @opt-hot
   (def- apply-platt-loop ((logits f64-vec) (out !f64-vec) (a f64) (b f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
       (apply-platt-loop logits (f64-vec-set out i (f64+ (f64* a (clamp-logit-u (f64-vec-ref logits i))) b))
@@ -739,66 +675,48 @@
 
   ;; Aggregates per-cluster (w, w*y, w*lossA, w*lossB), tracking NaN inputs and total weight overflow.
   (def- boot-agg-loop ((la f64-vec) (lb f64-vec) (labels f64-vec) (weights f64-vec)
-                       (cids i64-vec) (cw !f64-vec) (cwy !f64-vec)
-                       (ca !f64-vec) (cb !f64-vec) (i i64) (n i64) (nc i64)
-                       (wsum f64) (has-nan bool)) -> vec
-    (if (fx>= i n)
-      (vec cw cwy ca cb wsum has-nan)
+                       (cids i64-vec) (cw !f64-vec) (cwy !f64-vec) (ca !f64-vec) (cb !f64-vec)
+                       (i i64) (n i64) (nc i64) (wsum f64) (has-nan bool)) -> vec
+    (if (fx>= i n) (vec cw cwy ca cb wsum has-nan)
       (let ((c (i64-vec-ref cids i)))
         (if (or (fx< c 0) (fx>= c nc))
           (error "paired-bootstrap-ne-delta: cluster id out of range [0, n-clusters)")
           (let* ((w (check-weight "paired-bootstrap-ne-delta" (f64-vec-ref weights i)))
-                 (y (f64-vec-ref labels i))
-                 (za (f64-vec-ref la i))
-                 (zb (f64-vec-ref lb i))
-                 (l-a (bce-logit-term-u za y))
-                 (l-b (bce-logit-term-u zb y))
-                 (bad (or has-nan (num/f64-nan-p y) (num/f64-nan-p za) (num/f64-nan-p zb))))
+                 (y (f64-vec-ref labels i)) (za (f64-vec-ref la i)) (zb (f64-vec-ref lb i))
+                 (l-a (bce-logit-term-u za y)) (l-b (bce-logit-term-u zb y)))
             (boot-agg-loop la lb labels weights cids
-              (f64-vec-set cw c (f64+ (f64-vec-ref cw c) w))
-              (f64-vec-set cwy c (f64+ (f64-vec-ref cwy c) (f64* w y)))
-              (f64-vec-set ca c (f64+ (f64-vec-ref ca c) (f64* w l-a)))
-              (f64-vec-set cb c (f64+ (f64-vec-ref cb c) (f64* w l-b)))
-              (fx+ i 1) n nc (f64+ wsum w) bad))))))
+              (f64-vec-set cw c (f64+ (f64-vec-ref cw c) w)) (f64-vec-set cwy c (f64+ (f64-vec-ref cwy c) (f64* w y)))
+              (f64-vec-set ca c (f64+ (f64-vec-ref ca c) (f64* w l-a))) (f64-vec-set cb c (f64+ (f64-vec-ref cb c) (f64* w l-b)))
+              (fx+ i 1) n nc (f64+ wsum w) (or has-nan (num/f64-nan-p y) (num/f64-nan-p za) (num/f64-nan-p zb))))))))
 
   ;; Deterministic full-period 60-bit LCG step ((st * a + c) mod 2^60; a = 1 mod 4, c odd).
   (def- lcg-next ((st i64)) -> i64
     (fxand (fx+ (fx* st 599014690818568109) 289773536282116431) 1152921504606846975))
 
   ;; Runs one cluster-resampled bootstrap replicate; returns (valid? . (delta . next-rng)).
+  ;; @opt-hot
   (def- boot-one-rep ((cw f64-vec) (cwy f64-vec) (ca f64-vec) (cb f64-vec)
-                      (nc i64) (k i64) (rng i64)
-                      (wsum f64) (wysum f64) (asum f64) (bsum f64)) -> (pair bool (pair f64 i64))
+                      (nc i64) (k i64) (rng i64) (wsum f64) (wysum f64) (asum f64) (bsum f64))
+    -> (pair bool (pair f64 i64))
     (if (fx>= k nc)
-      (if (num/f64-le wsum 0.0)
-        (cons nil (cons 0.0 rng))
-        (let* ((pw (f64/ wysum wsum))
-               (h0 (binary-entropy pw)))
-          (if (or (num/f64-nan-p h0) (num/f64-le h0 0.0))
-            (cons nil (cons 0.0 rng))
+      (if (num/f64-le wsum 0.0) (cons nil (cons 0.0 rng))
+        (let ((h0 (binary-entropy (f64/ wysum wsum))))
+          (if (or (num/f64-nan-p h0) (num/f64-le h0 0.0)) (cons nil (cons 0.0 rng))
             (let ((delta (f64/ (f64- (f64/ bsum wsum) (f64/ asum wsum)) h0)))
-              (if (num/f64-finite-p delta)
-                (cons t (cons delta rng))
-                (cons nil (cons 0.0 rng)))))))
-      (let* ((r2 (lcg-next rng))
-             (idx (fxmulhi r2 nc)))
+              (if (num/f64-finite-p delta) (cons t (cons delta rng)) (cons nil (cons 0.0 rng)))))))
+      (let* ((r2 (lcg-next rng)) (idx (fxmulhi r2 nc)))
         (boot-one-rep cw cwy ca cb nc (fx+ k 1) r2
-          (f64+ wsum (f64-vec-ref cw idx))
-          (f64+ wysum (f64-vec-ref cwy idx))
-          (f64+ asum (f64-vec-ref ca idx))
-          (f64+ bsum (f64-vec-ref cb idx))))))
+          (f64+ wsum (f64-vec-ref cw idx)) (f64+ wysum (f64-vec-ref cwy idx))
+          (f64+ asum (f64-vec-ref ca idx)) (f64+ bsum (f64-vec-ref cb idx))))))
 
   ;; Executes nb bootstrap replicates, compacting valid finite deltas into deltas[0 .. n-valid - 1].
   (def- boot-reps-loop ((cw f64-vec) (cwy f64-vec) (ca f64-vec) (cb f64-vec)
                         (deltas !f64-vec) (nc i64) (b i64) (nb i64)
                         (rng i64) (n-val i64) (sum-d f64) (n-imp i64)) -> vec
-    (if (fx>= b nb)
-      (vec deltas n-val sum-d n-imp)
+    (if (fx>= b nb) (vec deltas n-val sum-d n-imp)
       (let* ((rep (boot-one-rep cw cwy ca cb nc 0 rng 0.0 0.0 0.0 0.0))
-             (ok (car rep))
-             (d (car (cdr rep)))
-             (r2 (cdr (cdr rep))))
-        (if ok
+             (d (car (cdr rep))) (r2 (cdr (cdr rep))))
+        (if (car rep)
           (boot-reps-loop cw cwy ca cb (f64-vec-set deltas n-val d) nc (fx+ b 1) nb r2
             (fx+ n-val 1) (f64+ sum-d d) (if (f64< d 0.0) (fx+ n-imp 1) n-imp))
           (boot-reps-loop cw cwy ca cb deltas nc (fx+ b 1) nb r2 n-val sum-d n-imp)))))
@@ -821,6 +739,7 @@
     (cond ((f64< a b) (cond ((f64< b c) b) ((f64< a c) c) (t a))) ((f64< a c) a) ((f64< b c) c) (t b)))
 
   ;; 3-way Dutch National Flag partition of NaN-free v[lo..hi] around piv, continuing Introselect for k.
+  ;; @opt-hot
   (def- qsel-part ((v !f64-vec) (lo i64) (hi i64) (k i64) (dep i64) (piv f64) (lt i64) (i i64) (gt i64)) -> !f64-vec
     (if (fx> i gt)
       (cond ((fx< k lt) (qsel-select v lo (fx- lt 1) k (fx- dep 1)))
@@ -841,7 +760,7 @@
       ((fx>= lo hi) v)
       ((fx<= dep 0)
        (let* ((m (fx+ (fx- hi lo) 1)) (sub (qsel-slice v (f64-vec-make m 0.0) lo 0 m))
-              (ord (sort-indices-loop sub (iota-loop (i64-vec-make m 0) 0 m) m 1)))
+              (ord (argsort-f64 sub m)))
          (qsel-writeback v sub ord lo 0 m)))
       (t (let ((piv (qsel-med3 (f64-vec-ref v lo) (f64-vec-ref v (fxshr (fx+ lo hi) 1)) (f64-vec-ref v hi))))
            (qsel-part v lo hi k dep piv lo lo hi)))))
@@ -924,25 +843,39 @@
                    (make-bootstrapci (f64/ sum-d (f64 n-val)) (car lh) (cdr lh)
                      (f64/ (f64 n-imp) (f64 n-val)) n-boot n-clusters))))))))))
 
-  ;; Formats a lowercase hex digit for JSON \u00XX escaping.
-  (def- hex-dig ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))
+  ;; Lowercase ASCII hex byte for nibble d in [0..15].
+  (def- hex-byte-lo ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
 
-  ;; Escapes JSON string content per RFC 8259 (quotes, backslash, control chars < 0x20).
-  (def- json-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
+  ;; Scans s[i..n) for the first byte needing RFC 8259 JSON escaping (< 32, '"', or '\'), returning n if plain.
+  ;; @opt-hot
+  (def- json-first-special ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
       (let ((c (byte s i)))
-        (json-escape-loop s (fx+ i 1) n
-          (cons (cond ((fx= c 34) "\\\"") ((fx= c 92) "\\\\") ((fx= c 8) "\\b") ((fx= c 12) "\\f")
-                      ((fx= c 10) "\\n") ((fx= c 13) "\\r") ((fx= c 9) "\\t")
-                      ((fx< c 32) (cat "\\u00" (cat (hex-dig (fxshr c 4)) (hex-dig (fxand c 15)))))
-                      (t (sub s i (fx+ i 1)))) acc)))))
+        (if (or (fx< c 32) (fx= c 34) (fx= c 92)) i (json-first-special s (fx+ i 1) n)))))
+
+  ;; Escapes RFC 8259 JSON string chunks of s[i..n) onto acc and joins once via bytes-concat (avoids strbuf templates).
+  (def- json-escape-chunks ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let* ((p (json-first-special s i n)) (a1 (if (fx> p i) (cons (sub s i p) acc) acc)))
+        (if (fx>= p n) (bytes-concat (reverse a1))
+          (let* ((c (byte s p))
+                 (esc (cond
+                        ((fx= c 34) "\\\"") ((fx= c 92) "\\\\") ((fx= c 8) "\\b") ((fx= c 12) "\\f")
+                        ((fx= c 10) "\\n") ((fx= c 13) "\\r") ((fx= c 9) "\\t")
+                        (t (cat "\\u00" (bytes-byte (hex-byte-lo (fxshr c 4))) (bytes-byte (hex-byte-lo (fxand c 15))))))))
+            (json-escape-chunks s (fx+ p 1) n (cons esc a1)))))))
+
+  ;; Escapes JSON string content per RFC 8259 (zero-alloc when plain ASCII, zero strbuf template footprint).
+  (def- json-escape ((s str)) -> str
+    (let* ((n (len s)) (p (json-first-special s 0 n)))
+      (if (fx= p n) s (json-escape-chunks s p n (if (fx> p 0) (list (sub s 0 p)) nil)))))
 
   ;; Formats a finite f64 as a JSON number, or "null" for NaN/+-Inf per RFC 8259.
   (def- json-f64 ((x f64)) -> str (if (num/f64-finite-p x) (str x) "null"))
 
   ;; Formats an EvalSummary as a compact RFC 8259 JSON object string.
   (def eval-summary-json ((name str) (s EvalSummary)) -> str
-    (cat "{\"name\":\"" (json-escape-loop name 0 (len name) nil) "\",\"count\":" (str (evalsummary-count s))
+    (cat "{\"name\":\"" (json-escape name) "\",\"count\":" (str (evalsummary-count s))
          ",\"weight_sum\":" (json-f64 (evalsummary-weight-sum s)) ",\"pos_rate\":" (json-f64 (evalsummary-weighted-pos-rate s))
          ",\"base_entropy\":" (json-f64 (evalsummary-base-entropy s)) ",\"bce\":" (json-f64 (evalsummary-weighted-bce s))
          ",\"ne\":" (json-f64 (evalsummary-ne s)) ",\"roc_auc\":" (json-f64 (evalsummary-roc-auc s))
@@ -961,6 +894,7 @@
     (max-raw-cal-drift f64) (max-ewma-cal-drift f64) (final-ewma-bias f64) (windows (list StreamingWindowMetric)))
 
   ;; Accumulates weighted 1D logit-bias gradient and Hessian over normalized weights.
+  ;; @opt-hot
   (def- bias-grad-hess-loop ((logits f64-vec) (labels f64-vec) (nw f64-vec) (shift f64)
                              (i i64) (n i64) (g f64) (h f64)) -> (pair f64 f64)
     (if (fx>= i n) (cons g h)
@@ -1003,18 +937,34 @@
               (let ((delta (bias-newton-loop logits labels (platt-norm-weights weights mx n) cur-bias l2-reg 0.0 0 15 n)))
                 (clamp-box (f64+ cur-bias (f64* decay delta)) -10.0 10.0)))))))))
 
-  ;; Accumulates BCE/NE/cal stats scaled by local max weight mx-w, safe for normal, huge, and subnormal weights.
-  (def- bce-stats-window ((logits f64-vec) (labels f64-vec) (weights f64-vec) (mx-w f64) (m i64)) -> vec
-    (if (num/f64-le mx-w 0.0)
-      (bce-stats-loop-rescaled logits labels weights nil 1.0 0 m 0.0 0.0 0.0 0.0)
-      (let* ((inv-w (f64/ 1.0 mx-w)) (use-div (not (f64= (f64- inv-w inv-w) 0.0))))
-        (bce-stats-loop-rescaled logits labels weights use-div (if use-div mx-w inv-w) 0 m 0.0 0.0 0.0 0.0))))
-
   ;; Finds maximum non-negative value over pre-validated weights in a window.
   (def- max-valid-weight-loop ((weights f64-vec) (i i64) (n i64) (mx f64)) -> f64
     (if (fx>= i n) mx (let ((w (f64-vec-ref weights i))) (max-valid-weight-loop weights (fx+ i 1) n (if (f64> w mx) w mx)))))
 
+  ;; Applies optional affine logit transform (exact identity when a=1, b=0, !clamp-in).
+  (def- affine-logit ((z0 f64) (a f64) (b f64) (clamp-in bool)) -> f64
+    (if (and (f64= a 1.0) (f64= b 0.0) (not clamp-in))
+      z0
+      (f64+ (f64* a (if clamp-in (clamp-logit-u z0) z0)) b)))
+
+  ;; Accumulates rescaled BCE/NE/cal stats under an inline affine logit transform (exact identity when a=1, b=0, !clamp).
+  (def- bce-stats-affine-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
+                                   (a f64) (b f64) (clamp-in bool) (i i64) (n i64)
+                                   (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
+    (if (fx>= i n) (vec wsum wysum wpsum wloss)
+      (let* ((w (scale-w (f64-vec-ref weights i) sc))
+             (z (affine-logit (f64-vec-ref logits i) a b clamp-in))
+             (y (f64-vec-ref labels i)) (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
+        (bce-stats-affine-rescaled logits labels weights sc a b clamp-in (fx+ i 1) n
+          (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
+
+  ;; Accumulates affine-transformed window BCE/NE/cal stats scaled by local max weight mx-w without allocating temp logits.
+  (def- bce-stats-window-affine ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                                 (a f64) (b f64) (clamp-in bool) (mx-w f64) (m i64)) -> vec
+    (bce-stats-affine-rescaled logits labels weights (w-scale-param mx-w) a b clamp-in 0 m 0.0 0.0 0.0 0.0))
+
   ;; Counts samples per chronological window id while validating bounds [0, nw).
+  ;; @opt-hot
   (def- stream-count-loop ((wids i64-vec) (cnt !i64-vec) (i i64) (n i64) (nw i64)) -> !i64-vec
     (if (fx>= i n) cnt
       (let ((w (i64-vec-ref wids i)))
@@ -1022,24 +972,23 @@
           (stream-count-loop wids (i64-vec-set cnt w (fx+ (i64-vec-ref cnt w) 1)) (fx+ i 1) n nw)))))
 
   ;; Computes exclusive prefix offsets off[0..nw] from per-window counts.
+  ;; @opt-hot
   (def- stream-prefix-loop ((cnt i64-vec) (off !i64-vec) (w i64) (nw i64) (acc i64)) -> !i64-vec
     (if (fx>= w nw) (i64-vec-set off nw acc)
       (stream-prefix-loop cnt (i64-vec-set off w acc) (fx+ w 1) nw (fx+ acc (i64-vec-ref cnt w)))))
 
   ;; Scatters sample indices into window-contiguous permutation ord[0..n).
+  ;; @opt-hot
   (def- stream-scatter-loop ((wids i64-vec) (cur !i64-vec) (ord !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) ord
       (let* ((w (i64-vec-ref wids i)) (pos (i64-vec-ref cur w)))
         (stream-scatter-loop wids (i64-vec-set cur w (fx+ pos 1)) (i64-vec-set ord pos i) (fx+ i 1) n))))
 
   ;; Gathers m elements of src indexed by ord[base..base+m) into dst.
+  ;; @opt-hot
   (def- stream-gather-loop ((src f64-vec) (ord i64-vec) (dst !f64-vec) (base i64) (j i64) (m i64)) -> f64-vec
     (if (fx>= j m) dst
       (stream-gather-loop src ord (f64-vec-set dst j (f64-vec-ref src (i64-vec-ref ord (fx+ base j)))) base (fx+ j 1) m)))
-
-  ;; Applies affine shift a * z + b to logits into dst.
-  (def- shift-logits-loop ((src f64-vec) (dst !f64-vec) (a f64) (b f64) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst (shift-logits-loop src (f64-vec-set dst i (f64+ (f64* a (f64-vec-ref src i)) b)) a b (fx+ i 1) n)))
 
   ;; Copies n entries from i64-vec src into affine dst.
   (def- stream-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -1082,25 +1031,26 @@
                  (yw (stream-gather-loop labels ord (f64-vec-make m 0.0) s0 0 m))
                  (ww (stream-gather-loop weights ord (f64-vec-make m 0.0) s0 0 m))
                  (mx-w (max-valid-weight-loop ww 0 m 0.0))
-                 (z-ew (shift-logits-loop lw (f64-vec-make m 0.0) 1.0 b-ewma 0 m))
-                 (z-pl (apply-platt-loop lw (f64-vec-make m 0.0) pa pb 0 m))
-                 (st-raw (bce-stats-window lw yw ww mx-w m)) (st-ew (bce-stats-window z-ew yw ww mx-w m))
-                 (st-pl (bce-stats-window z-pl yw ww mx-w m))
+                 (st-raw (bce-stats-window-affine lw yw ww 1.0 0.0 nil mx-w m))
+                 (st-ew (bce-stats-window-affine lw yw ww 1.0 b-ewma nil mx-w m))
+                 (st-pl (bce-stats-window-affine lw yw ww pa pb t mx-w m))
                  (m-raw (stream-metric-from-stats st-raw)) (m-ew (stream-metric-from-stats st-ew))
                  (m-pl (stream-metric-from-stats st-pl)) (sr0 (at st-raw 0)) (sr1 (at st-raw 1))
                  (w-raw-sum (if (num/f64-le mx-w 0.0) 0.0 (f64* sr0 mx-w)))
                  (w-pos (if (num/f64-le sr0 0.0) nn (f64/ sr1 sr0)))
                  (wm (make-streamingwindowmetric w m w-raw-sum w-pos (car m-raw) (cdr m-raw) b-ewma
                        (car m-ew) (cdr m-ew) (car m-pl) (cdr m-pl)))
-                 (cand-b (online-ewma-bias-step lw yw ww b-ewma decay l2))
+                 (clean-ly (and (not (any-nan-loop lw 0 m)) (not (any-nonfinite-loop yw 0 m))))
+                 (nw-vec (if (and clean-ly (f64> mx-w 0.0)) (platt-norm-weights ww mx-w m) nil))
+                 (cand-b (if (null nw-vec) b-ewma
+                           (clamp-box (f64+ b-ewma (f64* decay (bias-newton-loop lw yw nw-vec b-ewma l2 0.0 0 15 m))) -10.0 10.0)))
                  (next-b (if (f64= (f64- cand-b cand-b) 0.0) cand-b b-ewma))
-                 (has-both (and (not (any-nan-loop lw 0 m)) (not (any-nonfinite-loop yw 0 m))
-                                (f64= (f64- sr0 sr0) 0.0) (f64= (f64- sr1 sr1) 0.0) (f64> sr1 0.0) (f64< sr1 sr0)))
-                 (next-pl (if has-both (fit-platt-calibration lw yw ww 25) nil))
+                 (has-both (and clean-ly (f64= (f64- sr0 sr0) 0.0) (f64= (f64- sr1 sr1) 0.0) (f64> sr1 0.0) (f64< sr1 sr0)))
+                 (next-pl (if (and has-both (not (null nw-vec))) (platt-newton-loop lw yw nw-vec m 1.0 0.0 0 25) nil))
                  (pl-ok (and (not (null next-pl))
-                             (let ((ps (plattcal-scale next-pl)) (pb2 (plattcal-bias next-pl)))
+                             (let ((ps (at next-pl 0)) (pb2 (at next-pl 1)))
                                (and (f64= (f64- ps ps) 0.0) (f64= (f64- pb2 pb2) 0.0)))))
-                 (npa (if pl-ok (plattcal-scale next-pl) pa)) (npb (if pl-ok (plattcal-bias next-pl) pb))
+                 (npa (if pl-ok (at next-pl 0) pa)) (npb (if pl-ok (at next-pl 1) pb))
                  (wr (if (or (num/f64-le mx-w 0.0) (num/f64-le global-mx 0.0)) 1.0 (f64/ mx-w global-mx))))
             (stream-window-loop logits labels weights off ord (fx+ w 1) nw decay l2 next-b npa npb global-mx
               (f64+ tot-ws (f64* sr0 wr)) (f64+ tot-raw-ws w-raw-sum) (f64+ tot-wy (f64* sr1 wr))
@@ -1134,7 +1084,7 @@
 
   ;; Formats a StreamingCalSummary as a compact JSON object string.
   (def streaming-cal-summary-json ((name str) (s StreamingCalSummary)) -> str
-    (cat "{\"name\":\"" (json-escape-loop name 0 (len name) nil) "\",\"n_windows\":" (str (streamingcalsummary-n-windows s))
+    (cat "{\"name\":\"" (json-escape name) "\",\"n_windows\":" (str (streamingcalsummary-n-windows s))
          ",\"decay\":" (json-f64 (streamingcalsummary-decay s)) ",\"total_weight\":" (json-f64 (streamingcalsummary-total-weight s))
          ",\"raw_ne\":" (json-f64 (streamingcalsummary-raw-ne s)) ",\"raw_cal_ratio\":" (json-f64 (streamingcalsummary-raw-cal-ratio s))
          ",\"ewma_ne\":" (json-f64 (streamingcalsummary-ewma-ne s)) ",\"ewma_cal_ratio\":" (json-f64 (streamingcalsummary-ewma-cal-ratio s))
