@@ -12,12 +12,7 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-/* am_uikit_s_nav_plan / pres_plan read AmIosPresentation[<= 8] as a 32 B / 8 u32 stride with pres_kind at byte 8;
- * am_uikit_s_anim_plan and am_uikit_s_nav_plan mirror the AM_ANIM_CURVE_* / AM_PRES_NAV wire values. */
-_Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, screen_id) == 0U &&
-               sizeof(((AmIosPresentation *)0)->screen_id) == 4U && offsetof(AmIosPresentation, pres_kind) == 8U &&
-               sizeof(((AmIosPresentation *)0)->pres_kind) == 1U && AM_IOS_MAX_PRESENT_DEPTH == 8U,
-               "am_uikit_s_nav_plan / pres_plan AmIosPresentation ABI");
+/* am_ios_reconciler.c pins the complete AmIosPresentation ABI for both the producer and nav_plan / pres_plan. */
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
@@ -129,20 +124,6 @@ static UIFontWeight weight(int32_t w) {
 @implementation AMUIKitNativeFactory
 @end
 
-@interface AMUIKitSheetController : UIViewController <UISheetPresentationControllerDelegate>
-@property(nonatomic, weak) AMUIKitViewController *hostVC;
-@property(nonatomic) uint32_t viewEpoch;
-@property(nonatomic) uint32_t resultingDepth;
-@end
-@implementation AMUIKitSheetController
-- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
-  (void)pc;
-  AMUIKitViewController *vc = self.hostVC;
-  (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch, self.resultingDepth, 0); /* NULL host: invalid */
-  [vc dispatchCommittedEffects];
-}
-@end
-
 /* The text styling accessors that UILabel and UITextField share. */
 @protocol AMTextStyle
 @property(nonatomic, strong) UIFont *font;
@@ -195,13 +176,6 @@ static UIFontWeight weight(int32_t w) {
 #define PS_HAS(n, p) (((n)->_ps[0] >> ((p) - 1)) & 1U)
 #define PS_VAL(n, p) ((int32_t)(n)->_ps[p])
 
-@interface AMUIKitDismissControl : UIButton
-@property(nonatomic) uint32_t screenId;
-@property(nonatomic) uint32_t resultingDepth;
-@end
-@implementation AMUIKitDismissControl
-@end
-
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
 @package
   AMUIKitNodeMap _nodes;
@@ -220,8 +194,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong) UIView *rootNodeView;
 @property(nonatomic, strong) NSMutableArray *modalViews;
-@property(nonatomic, strong)
-    NSMutableArray<AMUIKitSheetController *> *presentedSheets;
+@property(nonatomic, strong) NSMutableArray<UIViewController *> *presentedSheets;
 @property(nonatomic, strong)
     NSMutableDictionary<NSString *, AMUIKitNativeFactory *> *nativeViewFactories;
 @property(nonatomic, strong)
@@ -445,7 +418,7 @@ static uint64_t cancelImageLoad(AMUIKitViewController *vc, AMUIKitNode *n) {
 /* Dismisses every native sheet, then drops the presentation entries above keep (a native sheet's NSNull entry has no
  * overlay view); am_uikit_s_pres_plan keeps entries only while no native sheet is presented. */
 static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
-  for (AMUIKitSheetController *sc in vc.presentedSheets)
+  for (UIViewController *sc in vc.presentedSheets)
     if (sc.presentingViewController)
       [sc dismissViewControllerAnimated:NO completion:nil];
   [vc.presentedSheets removeAllObjects];
@@ -1549,7 +1522,7 @@ static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
       _scrollSt[2], h, 0, 0);
   if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n) return; /* In-flight patch or reset owns this view. */
   if (rc != AM_OK) snapScroll(self, n, s, n->_ls[AML_COMMITTED], NULL);
-  else if (!pendingScroll(_alienHost, n.nodeId, NULL)) /* A jump may have re-anchored: sample again. */
+  else if (!pendingScroll(_alienHost, n.nodeId, NULL)) /* Re-read the native offset after a possible jump. */
     (void)am_uikit_s_list_state(n->_ls, 5, NULL, q4(s.contentOffset.y), q4(s.bounds.size.height), 0);
 }
 - (UIScrollView *)primaryScrollView {
@@ -1559,14 +1532,13 @@ static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
       return (UIScrollView *)n.view;
   return nil;
 }
-- (void)dismissPresentation:(AMUIKitDismissControl *)sender {
+- (void)dismissPresentation:(UIButton *)sender {
   assertMain(@"Alien dismissal");
-  uint32_t depth = sender.resultingDepth;
-  if (depth < _modalViews.count && depth < AM_IOS_MAX_PRESENT_DEPTH && _presIds[depth] == sender.screenId &&
-      [_modalViews[depth] isKindOfClass:UIView.class] && [sender isDescendantOfView:(UIView *)_modalViews[depth]]) {
-    (void)am_ios_host_send_dismiss_modal(_alienHost, viewEpoch(self), depth, 0);
-    [self dispatchCommittedEffects];
-  }
+  int64_t depth = am_uikit_s_dismiss(_presIds, (int64_t)_modalViews.count, sender.tag);
+  UIView *overlay = depth < 0 ? nil : asView(_modalViews[depth]);
+  if (!overlay || ![sender isDescendantOfView:overlay]) return;
+  (void)am_ios_host_send_dismiss_modal(_alienHost, viewEpoch(self), (uint32_t)depth, 0);
+  [self dispatchCommittedEffects];
 }
 #include "AMUIKitHostAnim.h"
 - (void)dealloc {

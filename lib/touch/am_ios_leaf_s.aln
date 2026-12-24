@@ -272,7 +272,7 @@
         (ptr-put-u32! ch pos (bit-and cid 4294967295)) (return 0)))
     (return -1)))
 
-;; ShadowNode ops: 0=frame, 1=proj_y, 2=scroll_chk, 3=lazy_row, 4=p2_defer, 5=p1_mut, 6=local_rev_bump.
+;; ShadowNode ops: 0=frame, 1=proj_y, 2=scroll_chk, 3=lazy_row, 4=p2_defer, 5=p1_mut, 6=local_rev_bump, 7=claim root.
 (def am_ios_s_node_op ((node (ptr u32 mut)) (other (ptr u32)) (a i64) (mode i64)) -> i64
   (if (= mode 1)
     (progn
@@ -317,6 +317,12 @@
       (if (and (= vk 8) (= pid 17) (!= op 9)) (return 1))
       (if (and (= vk 6) (or (and (= op 8) (or (= pid 16) (= pid 13))) (and (= op 9) (= pid 100)))) (return 1))
       (if (and (= vk 12) (= op 9) (= pid 108) (= (bit-and (shr (ptr-load-u32 node 17) 16) 255) 0)) (return 1))
+      (return 0)))
+  (if (= mode 7)
+    (let* ((word i64 (ptr-load-u32 node 4)) (role i64 (bit-and (shr word 8) 255)))
+      ;; A detached node may become a main (1) or presentation (3) root, never switch between them.
+      (if (or (and (!= a 1) (!= a 3)) (and (!= role 4) (!= role a)) (!= (ptr-load-u32 node 1) 0)) (return -1))
+      (ptr-put-u32! node 4 (bit-or (bit-and word 4294902015) (shl a 8)))
       (return 0)))
   (if (= mode 6)
     (let ((vk i64 (bit-and (ptr-load-u32 node 4) 255)) (rev i64 (bit-and a 4294967295)))
@@ -466,14 +472,18 @@
         (ptr-put-u32! node 13 jseq) (return 0)))
     (return -1)))
 
-;; ShadowPresentation[count] (32B=8 u32) checks: mode 0=is_present_root(id=arg), 1=check_dups(root_id=arg).
+;; AmIosPresentation[count] (32 B) checks: 0=root membership, 1=duplicates/main collision. Mode 2 searches only
+;; the compact committed root ids (no patch pointers). At most eight entries, hence at most 28 pair comparisons.
 (def am_ios_s_check_present ((pres (ptr u32)) (cnt i64) (arg i64) (mode i64)) -> i64
   (if (or (< cnt 0) (> cnt 8)) (return (if (= mode 0) 0 -1)))
   (if (= cnt 0) (return 0))
   (if (ptr-null? pres) (return (if (= mode 0) 0 -1)))
-  (if (= mode 0)
+  (if (or (= mode 0) (= mode 2))
     (let ((i i64 0))
-      (while (< i cnt) (if (= (ptr-load-u32 pres (+ (shl i 3) 1)) arg) (return 1)) (set! i (+ i 1))) (return 0)))
+      (while (< i cnt)
+        (if (= (ptr-load-u32 pres (if (= mode 2) i (+ (shl i 3) 1))) arg) (return 1))
+        (set! i (+ i 1)))
+      (return 0)))
   (if (= mode 1)
     (let ((i i64 0))
       (while (< i cnt)
@@ -484,6 +494,37 @@
         (set! i (+ i 1)))
       (return 0)))
   (return -1))
+
+;; Read an unaligned little-endian id after checking the complete entry header.
+(def- ios_pres_id ((buf (ptr u8)) (p i64)) -> i64
+  (return (bit-or (bit-or (at buf p) (shl (at buf (+ p 1)) 8))
+                  (bit-or (shl (at buf (+ p 2)) 16) (shl (at buf (+ p 3)) 24)))))
+
+;; Project a core-validated AM_BP_PRESENT_STACK payload into disjoint scratch arrays: root ids for the shadow tree
+;; and LP64 AmIosPresentation entries for this patch only. Empty titles stay NULL. Discard both outputs on -1.
+(def am_ios_s_present ((buf (ptr u8)) (n i64) (roots (ptr u32 mut)) (entries (ptr u32 mut))) -> i64
+  (if (or (ptr-null? buf) (< n 1) (ptr-null? roots) (ptr-null? entries)) (return -1))
+  (let ((depth i64 (at buf 0)) (p i64 1) (i i64 0))
+    (if (> depth 8) (return -1))
+    (while (< i depth)
+      (if (< (- n p) 11) (return -1))
+      (let* ((base i64 (shl i 3)) (root i64 (call-leaf ios_pres_id buf (+ p 4))) (kind i64 (at buf (+ p 8)))
+             (size i64 (bit-or (at buf (+ p 9)) (shl (at buf (+ p 10)) 8))) (title i64 (+ p 11))
+             (addr i64 (if (= size 0) 0 (+ (ptr-addr buf) title))))
+        (if (or (< kind 1) (> kind 3) (> size (- n title))) (return -1))
+        (ptr-put-u32! roots i root)
+        (ptr-put-u32! entries base (call-leaf ios_pres_id buf p))
+        (ptr-put-u32! entries (+ base 1) root)
+        (ptr-put-u32! entries (+ base 2) kind)
+        (ptr-put-u32! entries (+ base 3) 0)
+        (ptr-put-u32! entries (+ base 4) (bit-and addr 4294967295))
+        (ptr-put-u32! entries (+ base 5) (shr addr 32))
+        (ptr-put-u32! entries (+ base 6) size)
+        (ptr-put-u32! entries (+ base 7) 0)
+        (set! p (+ title size)))
+      (set! i (+ i 1)))
+    (if (or (!= p n) (!= (call-leaf am_ios_s_check_present entries depth 0 1) 0)) (return -1))
+    (return depth)))
 
 ;; Misc validators: 0=ops_ok, 1=patch_hdr, 2=ammq_hdr, 3=sticky_sections, 4=empty_noop_patch.
 (def am_ios_s_validate_misc ((buf (ptr u8)) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64
