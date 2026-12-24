@@ -59,9 +59,8 @@ static int check_caps(const ampk_prefix_info *pi, ampk_diag *d) {
 static int check_meta_counts(const ampk_prefix_info *pi, ampk_diag *d) {
     const uint8_t *m = pi->meta; uint32_t kind = ampk_le32(m + AMPK_M_MODEL_KIND), arch = ampk_le32(m + AMPK_M_ARCH);
     if (kind < AMPK_KIND_TEXT || kind > AMPK_KIND_VISION) return REJ(META_KIND, AMPK_M_MODEL_KIND);
-    int arch_ok = (kind == AMPK_KIND_TEXT && arch >= AMPK_ARCH_LLAMA && arch <= AMPK_ARCH_SMOLLM2) || (kind == AMPK_KIND_WHISPER && arch == AMPK_ARCH_WHISPER) ||
-                  (kind == AMPK_KIND_VAD && arch == AMPK_ARCH_SILERO) || (kind == AMPK_KIND_VISION && (arch == AMPK_ARCH_SIGLIP || arch == AMPK_ARCH_CLIP));
-    if (!arch_ok) return REJ(META_ARCH, AMPK_M_ARCH);
+    static const uint8_t arch_kind[] = {0, 1, 1, 1, 1, 2, 3, 4, 4};
+    if (arch >= sizeof arch_kind || arch_kind[arch] != kind) return REJ(META_ARCH, AMPK_M_ARCH);
     uint64_t region = ampk_le64(m + AMPK_M_STATIC_REGION);
     uint32_t buffers = ampk_le32(m + AMPK_M_BUFFER_COUNT), roles = ampk_le32(m + AMPK_M_ROLE_COUNT), programs = ampk_le32(m + AMPK_M_PROGRAM_COUNT), ops = ampk_le32(m + AMPK_M_OP_COUNT), views = ampk_le32(m + AMPK_M_VIEW_COUNT);
     if (region > AMPK_STATIC_REGION_MAX || buffers > AMPK_BUFFER_COUNT_MAX || roles > AMPK_ROLE_COUNT_MAX || programs < 1 || programs > AMPK_PROGRAM_COUNT_MAX || ops < 1 || ops > AMPK_OP_COUNT_MAX || views < 1 || views > AMPK_VIEW_COUNT_MAX) { return REJ(META_COUNTS, AMPK_M_STATIC_REGION); }
@@ -70,49 +69,7 @@ static int check_meta_counts(const ampk_prefix_info *pi, ampk_diag *d) {
     if (pi->sec[pi->idx[AMPK_SEC_MEMPLAN]].size != memplan) return REJ(MEMPLAN_LENGTH, AMPK_SEC_MEMPLAN);
     return AMPK_OK;
 }
-enum { R_RANGE, R_KV_HEADS, R_HEAD_DIM, R_KV_FORMAT, R_F32_POS, R_AUDIO, R_MERGES, R_SPECIAL, R_F32_EPS };
-enum { K_T = 1u, K_W = 2u, K_V = 4u, K_I = 8u };
-typedef struct { uint16_t off; uint8_t kinds, rule; uint32_t lo, hi; } meta_rule;
-static const meta_rule k_meta_rules[] = {
-    {AMPK_M_LAYERS, K_T | K_W | K_I, R_RANGE, 1, 256}, {AMPK_M_ENCODER_LAYERS, K_W, R_RANGE, 1, 256}, {AMPK_M_EMBED, K_T | K_W | K_I, R_RANGE, 1, 16384}, {AMPK_M_FFN, K_T | K_W | K_I, R_RANGE, 1, 65536},
-    {AMPK_M_HEADS, K_T | K_W | K_I, R_RANGE, 1, 256}, {AMPK_M_KV_HEADS, K_T | K_W | K_I, R_KV_HEADS, 1, 256}, {AMPK_M_HEAD_DIM, K_T | K_W | K_I, R_HEAD_DIM, 32, 256}, {AMPK_M_VOCAB, K_T | K_W, R_RANGE, 256, 262144},
-    {AMPK_M_T_MAX, K_T | K_W, R_RANGE, 1, 131072}, {AMPK_M_P, K_T | K_W, R_RANGE, 1, 512}, {AMPK_M_KV_FORMAT, K_T | K_W, R_KV_FORMAT, 0, 0}, {AMPK_M_ROPE_MODE, K_T, R_RANGE, AMPK_ROPE_NORMAL, AMPK_ROPE_NEOX},
-    {AMPK_M_ROPE_BASE, K_T, R_F32_POS, 0, 0}, {AMPK_M_T_SRC, K_W | K_I, R_RANGE, 1, 4096}, {AMPK_M_AUDIO_WINDOW, K_W | K_V, R_AUDIO, 1, 480000}, {AMPK_M_IMAGE_SIZE, K_I, R_RANGE, 1, 1024},
-    {AMPK_M_EMBEDDING_OUT, K_I, R_RANGE, 1, 4096}, {AMPK_M_VAD_STFT, K_V | (9u << 4), R_RANGE, 1, 1024}, {AMPK_M_VAD_STATE, K_V, R_RANGE, 1, 65536}, {AMPK_M_MEL_BINS, K_W, R_RANGE, 1, 128},
-    {AMPK_M_FFT_BINS, K_W, R_RANGE, 201, 201}, {AMPK_M_PATCH_SIZE, K_I, R_RANGE, 1, 32}, {AMPK_M_INPUT_CHANNELS, K_I, R_RANGE, 3, 3}, {AMPK_M_MERGES, K_T | K_W, R_MERGES, 0, 1000000},
-    {AMPK_M_SPECIAL_BYTES, K_T | K_W, R_SPECIAL, 0, 262144}, {AMPK_M_MAX_THREADS, K_T | K_W | K_V | K_I, R_RANGE, 1, 64}, {AMPK_M_NORM_EPS, K_T | K_W | K_I, R_F32_EPS, 0, 0},
-};
-static int rule_ok(const meta_rule *r, uint32_t v, uint32_t kind, const uint8_t *m, int has_tok) {
-    uint32_t heads = ampk_le32(m + AMPK_M_HEADS);
-    switch (r->rule) {
-        case R_RANGE:
-            return v >= r->lo && v <= r->hi;
-        case R_KV_HEADS: return v >= 1 && v <= heads && heads % v == 0 && (kind != AMPK_KIND_VISION || v == heads);
-        case R_HEAD_DIM: if (v != 32 && v != 64 && v != 80 && v != 96 && v != 128 && v != 256) return 0; return kind == AMPK_KIND_VISION || ampk_le32(m + AMPK_M_KV_FORMAT) != AMPK_DT_Q8_0 || v % 32 == 0;
-        case R_KV_FORMAT: return v == AMPK_DT_F16 || v == AMPK_DT_Q8_0;
-        case R_F32_POS: return v != 0 && v < 0x7F800000u;
-        case R_AUDIO: return kind == AMPK_KIND_VAD ? v == 512 : (v >= r->lo && v <= r->hi);
-        case R_MERGES: if (!has_tok) return v == 0; return kind == AMPK_KIND_WHISPER ? v == 0 : v <= r->hi;
-        case R_SPECIAL:
-            return has_tok ? v <= r->hi : v == 0;
-        case R_F32_EPS: return v >= 0x2B800000u && v <= 0x3F800000u; /* [2^-40, 1] */
-        default: return 0;
-    }
-}
-static int check_meta_fields(const ampk_prefix_info *pi, ampk_diag *d) {
-    const uint8_t *m = pi->meta; uint32_t kind = ampk_le32(m + AMPK_M_MODEL_KIND); int has_tok = pi->idx[AMPK_SEC_TOKENIZER] >= 0;
-    if (has_tok && kind != AMPK_KIND_TEXT && kind != AMPK_KIND_WHISPER) return REJ(META_FIELD, AMPK_M_MERGES);
-    for (size_t i = 0; i < sizeof k_meta_rules / sizeof k_meta_rules[0]; i++) {
-        const meta_rule *r = &k_meta_rules[i]; uint32_t km = r->kinds & 15u, cnt = 1u + (r->kinds >> 4);
-        for (uint32_t j = 0; j < cnt; j++) {
-            uint32_t off = r->off + 4u * j, v = ampk_le32(m + off);
-            if ((km & (1u << (kind - 1))) == 0) { if (v != 0) return ampk_reject(d, AMPK_CHK_META_UNUSED, off);
-            } else if (!rule_ok(r, v, kind, m, has_tok)) { return REJ(META_FIELD, off); }
-        }
-    }
-    if (!all_zero(m + AMPK_M_RESERVED, AMPK_META_PREFIX_BYTES - AMPK_M_RESERVED)) { return REJ(META_RESERVED, AMPK_M_RESERVED); }
-    return AMPK_OK;
-}
+int64_t ampk_view_scratch(const uint8_t *a_base, int64_t a_len, int64_t validate);
 int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm32, ampk_prefix_info *out, ampk_diag *diag) {
     diag->check = AMPK_CHK_OK; diag->where = 0; for (int k = 0; k < 7; k++) out->idx[k] = -1;
     out->unknown_optional = 0; out->meta = prefix + AMPK_META_OFFSET;
@@ -120,7 +77,9 @@ int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm
     out->file_size = observed_size; out->count = ampk_le32(prefix + AMPK_H_SECTION_COUNT);
     if ((rc = check_slots(prefix, out, diag)) != AMPK_OK || (rc = check_placement(out, diag)) != AMPK_OK ||
         (rc = check_caps(out, diag)) != AMPK_OK || (rc = check_meta_counts(out, diag)) != AMPK_OK) return rc;
-    return check_meta_fields(out, diag);
+    int64_t mode = out->idx[AMPK_SEC_TOKENIZER] < 0 ? 2 : 3;
+    int64_t result = ampk_view_scratch(out->meta, AMPK_META_PREFIX_BYTES, mode);
+    return result ? ampk_reject(diag, result & 255, result >> 8) : AMPK_OK;
 }
 static int inside(uint64_t off, uint64_t size, uint64_t s_off, uint64_t s_size) { return off >= s_off && size <= s_size && off - s_off <= s_size - size; }
 static int check_spans(const uint8_t *sec, uint32_t ntensors, uint32_t nspans, uint64_t wsize, ampk_diag *d) {

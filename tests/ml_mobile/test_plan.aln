@@ -102,6 +102,9 @@
          (more-ops (cat (fx/p32 pl 4 5) (sub pl o0 (fx+ o0 64))))
          ;; Swap whisper's two program descriptors (still disjoint, covering all ops, in reverse order).
          (wrev (cat (sub wpl 0 16) (cat (sub wpl 32 48) (cat (sub wpl 16 32) (sub wpl 48 (len wpl))))))
+         ;; Only the second record covers op 9. The third must visit it before checking the program set.
+         (third (cat (fx/p32 (sub wpl 0 48) 0 3) (ad/le32 3) (ad/le32 9) (ad/le64 1) (sub wpl 48 (len wpl))))
+         (three (fx/relayout (fx/p32 (at wq 0) 664 3) (fx/kind-slot (at wq 0) 4 0) (len third)))
          ;; Whisper AUDIO_ENCODE first op is at offset 48 + 32*12 + 64*6 = 816; give it view 1 (row mode n).
          (wa0 (fx+ 48 (fx+ (fx* 32 12) (fx* 64 6))))
          ;; Reassign ops 0..3 to AUDIO_ENCODE and 4..9 to STEP without moving the row-mode-N input at op 0.
@@ -130,7 +133,8 @@
                     "PROGRAM_COVER" 1 "one-op overlap precedes duplicate STEP")
             (fx/fcw (fx/fx-plan (fx/relayout (fx/p32 p (fx+ 640 28) 5) 2 (len more-ops)) ts more-ops mp) "PROGRAM_COVER" 1 "an op outside every program")
             (fx/fc (fx/fx-plan p ts (fx/p32 pl 16 2) mp) "PROGRAM_SET" "a text package with AUDIO_ENCODE")
-            (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 32 1) (at wq 3)) "PROGRAM_SET" "STEP twice")
+            (fx/fcw (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 32 1) (at wq 3)) "PROGRAM_SET" 1 "STEP twice")
+            (fx/fcw (fx/fx-plan three (at wq 1) third (at wq 3)) "PROGRAM_COVER" 2 "third overlaps second")
             (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 36 0) (at wq 3)) "PROGRAM_COVER" "programs sharing op 0")
             (fx/fc (fx/fx-plan (at wq 0) (at wq 1) wrev (at wq 3)) "OK" "programs listed out of op order")
             (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 32 3) (at wq 3)) "PROGRAM_SET" "Whisper with VAD_STEP")
@@ -279,6 +283,13 @@
 (def- missing-roles ((ps (list str))) -> (list fx/Case)
   (if (null ps) nil (append (missing-role-cases (car ps) 0 nil) (missing-roles (cdr ps)))))
 
+;; In the Q4_0 plan, moving view 8's in-place write left makes the next attention read start
+;; below its latest overlapping write. An older full-width write must not hide this INIT error.
+(def- init-lower-bound ((positive (list fx/Case))) -> (list fx/Case)
+  (let* ((f (fx/case-fx (car positive))) (pl (fx/p64 (fx/fixture-plan f) (fx+ 32 (fx+ (fx* 8 32) 8)) 128))
+         (bad (fx/fx-plan (fx/fixture-prefix f) (fx/fixture-tensors f) pl (fx/fixture-memplan f))))
+    (cons (fx/fcw bad "INIT" 6 "attention read starts before the latest overlapping write") positive)))
+
 ;; Every targeted PLAN and MEMPLAN case (predicates 1 to 7 + canonical/tight + positive + scale).
 (def- targeted-cases () -> (list fx/Case) !io
   (let ((b (fx/base-package)) (k (fx/text-tok-package)) (w (fx/whisper-package)) (w16 (fx/whisper16-package))
@@ -289,7 +300,7 @@
                             (append (extra-role-cases w 2 t)
                                     (append (extra-role-cases v 3 nil)
                                             (append (extra-role-cases i 4 nil)
-                                                    (append (pc3/positive-plan-cases)
+                                                    (append (init-lower-bound (pc3/positive-plan-cases))
                                                             (append (pc3/op-negative-cases b w w16 v i)
                                                                     (pc3/scale-cases b)))))))))))
 
@@ -425,7 +436,7 @@
 
 ;; Source mutations of ext/ml_mobile/ampk_plan_ops.c covering every rule 120..132.
 (def- plan-ops-mutations () -> (list (pair str str))
-  (list (cons "if ((prog_allowlist(prog) & ((uint64_t)1u << op)) == 0u) return" "if (0) return")
+  (list (cons "!(prog_allowlist[prog] & (UINT64_C(1) << op))" "0")
         (cons "if ((op == AMPK_OP_CROSS_ATTN || op == AMPK_OP_CROSS_KV || op == AMPK_OP_LOGIT_RULES) && kind != AMPK_KIND_WHISPER)" "if (0)")
         (cons "if ((prog == AMPK_PROG_STEP && amode == 1u) || (prog != AMPK_PROG_STEP && amode == 0u))" "if (0)")
         (cons "if (!decode_op(o, v0, ts, pi, prog, &desc)) return" "if (0) return")
@@ -439,32 +450,35 @@
         (cons "if (unit == 0u || off % unit != 0u || st % unit != 0u || rb % unit != 0u) return" "if (0) return")
         (cons "if (sl->req_role != 0u && bs->role != sl->req_role) return" "if (0) return")
         (cons "if (sl->rep != role_rep(bs->role)) return" "if (0) return")
-        (cons "if (sl->acc != ACC_R && !role_write_allowed(bs->role, prog)) return" "if (0) return")
+        (cons "!(WRITABLE_ROLES & (1u << bs->role))" "0")
         (cons "if (sl->acc != ACC_W && !role_read_allowed(bs->role, op)) return" "if (0) return")
         (cons "if (bs->rep != 0u && bs->rep != sl->rep) return" "if (0) return")
         (cons "if (bs->stride != 0u && bs->stride != st)" "if (0)")
         (cons "if (!allowed || !views_identical(va, vb)) return" "if (0) return")
-        (cons "if (bs->ref_count > AMPK_BUF_MAX_OPS_PER_PROG) return" "if (0) return")
-        (cons "if (!check_init_read(ampk_le32(v + AMPK_V_TARGET), v, &desc.s[s], v0, p_max, wc)) return" "if (0) return")
-        (cons "if (*logits_s && op != AMPK_OP_LOGIT_RULES) return" "if (0) return")
-        (cons "if (kv_w[l] || attn_s[l]) return" "if (0) return")
-        (cons "if (!kv_w[l] || attn_s[l]) return" "if (0) return")
-        (cons "if (!logits_s) return ampk_reject(d, AMPK_CHK_OP_ROLE, AMPK_ROLE_LOGITS_OUT);" "")
+        (cons "++bs->ref_count > AMPK_BUF_MAX_OPS_PER_PROG" "0")
+        (cons "!check_init_read(&views[s], wc)" "0")
+        (cons "if (df->logits != (op == AMPK_OP_LOGIT_RULES))" "if (0)")
+        (cons "if (df->layer[l] != (op == AMPK_OP_ATTN))" "if (op == AMPK_OP_ATTN && df->layer[l] != 1)")
+        (cons "if (df->layer[l] != (op == AMPK_OP_ATTN))" "if (op != AMPK_OP_ATTN && df->layer[l])")
+        (cons "if (!df.logits) return REJ(OP_ROLE, AMPK_ROLE_LOGITS_OUT);" "")
         (cons "if (bsz != 0u && aoff < boff + bsz && boff < aoff + asz) return" "if (0) return")
         (cons "return check_canonical_prog(prog, wc, d);" "return AMPK_OK;")
         (cons "if (!wc->bufs[b].used_ever) return" "if (0) return")
         (cons "if (sz != align_up64(wc->bufs[b].global_max_end, al)) return" "if (0) return")
         (cons "if (region != max_end) return" "if (0) return")
         (cons "if (next_lo - reach >= max_al) return" "if (0) return")
-        (cons "k > meta_max_k(pi) || nr < 1u || nr > meta_max_n(pi)" "nr < 1u")
+        (cons "k > meta_width(pi, 0) || nr > meta_width(pi, 1)" "0")
         (cons "bs->wcount < AMPK_INIT_RECENT_WRITES ? bs->wcount : AMPK_INIT_RECENT_WRITES" "bs->wcount < 1u ? bs->wcount : 1u")
-        (cons "wr1 >= sl->rows1 && wrN >= sl->rowsN;" "1;")
-        (cons "rrb <= wrb && roff - woff <= wrb - rrb &&" "")
-        (cons "if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, wc))" "if (0)")
+        (cons "w.r1 >= r->r1 && w.rN >= r->rN;" "1;")
+        (cons "w.off <= r->off &&" "")
+        (cons "r->off + r->rb <= w.off + w.rb &&" "")
+        (cons "if (!check_role_written(role, wc))" "if (0)")
         (cons "matmul && dt <= AMPK_DT_F16" "matmul")
         (cons "matmul && dt <= AMPK_DT_F16" "dt <= AMPK_DT_F16")
-        (cons "if (!view_bytes_overlap(&ia, &ib)) continue;" "")
-        (cons "return spans_cover_range(wc->spans, collect_views(wc, 2u, b, 0u), 0u, bsize);" "return 1;")
+        (cons "if (!view_bytes_overlap(&views[a], &views[b])) continue;" "")
+        (cons "return covers_buffer(wc, b, ampk_le64(wc->m + 16u + 32u * b + AMPK_B_SIZE));" "return 1;")
+        (cons "pass == bs->has_subrow" "pass == 0 && !bs->has_subrow")
+        (cons "wc->vnext[id] = wc->vhead[b];" "wc->vnext[id] = UINT32_MAX;")
         (cons "endN > bsize" "endN > bsize || endN > UINT32_MAX")
         (cons "if (prog != AMPK_PROG_STEP && (r1 != rN || (r1 != 1u && r1 != tsrc))) return 0;" "if (0) return 0;")
         (cons "if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;" "if (i0 < 1u || i0 > tsrc) return 0;")
@@ -474,6 +488,38 @@
 ;; The C boundary must retain the first bad view's exact position.
 (def- internal-mutations () -> (list (pair str str))
   (list (cons "d->where = where;" "d->where = check == 87 ? 0 : where;")))
+
+;; Reuse the two independent oracles built for PLAN. Compilation, link failures and traps never count.
+(def- probe ((cc str) (dir str) (objs (list str)) (args (list str)) (old str) (new str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((text (tc/mutate-source (read-file "ext/ml_mobile/ampk_view_s.aln") old new))
+         (bin (cat dir "/probe"))
+         (src (cat bin ".aln"))
+         (obj (cat bin ".o")))
+    (if (null text) (error (cat "PLAN mutation drift: " old)) (write-file src text))
+    (let ((c (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target"
+                                (tc/host-alien-target) "--file" src "--quoted-def" "xa-mlm-view-src"
+                                "--out-obj" obj) "")))
+      (if (not (fx= (at c 0) 0)) (error (cat old (at c 1) (at c 2))) nil))
+    (let ((l (sh/exec-cmd (append (cons cc objs) (list obj "-o" bin "-lm") (tc/host-link-libs)) "")))
+      (if (not (fx= (at l 0) 0)) (error (cat old (at l 2))) nil))
+    (let ((r (sh/exec-cmd (cons bin args) "")))
+      (cond
+        (args (tc/mutant-outcome old r))
+        ((and (fx= (at r 0) 1) (equal (s/trim (at r 1)) "view oracle mismatch"))
+         0)
+        (t (error (cat "scratch mutant did not report a mismatch: " old)))))))
+
+;; Scratch probes exercise synthetic KV limits; the fixture replay checks both program rule and location.
+(def- probe-boundaries ((dir str) (hosted (list str)) (fix str) (expected str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")))
+    (if (or (null cc) (equal (tc/host-alien-target) "")) (tc/skip "PLAN probes: clang or native target unavailable")
+      (let* ((rt (list (cat dir "/oracle.o"))) (objs (fx/leaf-companions cc hosted dir)) (args (list fix expected))
+             (bad (+ (probe cc dir rt nil "(<= kind 2)" "(< kind 2)")
+                     (probe cc dir rt nil "(* 34 dim)" "(* 32 dim)")
+                     (probe cc dir objs args "(+ 83 (* 256 kind))" "83")
+                     (probe cc dir objs args "(set! j (+ j 16))" "(set! j (+ j 32))"))))
+        (if (fx= bad 0) (print "[PASS] PLAN: 4 KV and program boundary mutants killed") nil)
+        bad))))
 
 ;; Build and run every plan, plan-ops and internal-helper mutation; returns failures.
 (def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -549,6 +595,7 @@
              (_cln (sh/rm-rf bin-dir))
              (_mkb (sh/mkdir-p bin-dir))
              (views (view/run bin-dir (input-of "view-oracle") full hosted fix expected))
+             (probes (if full (probe-boundaries bin-dir hosted fix expected) 0))
              (archive (fx/run-archive "plan" hosted fix want dir))
              (vg (if (and full (fx= archive 0)) (view/valgrind (cat dir "/plan-archive") fix expected) 0))
              (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
@@ -560,8 +607,8 @@
                                              (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
                                         (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
                                              (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
-             (fails (tc/fails-of (fx+ total views)))
-             (skips (tc/skips-of (fx+ total views))))
+             (fails (tc/fails-of (+ total views probes)))
+             (skips (tc/skips-of (+ total views probes))))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] plan: " (cat (str skips) " skipped checks above are NOT verified"))) 0)

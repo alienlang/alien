@@ -53,6 +53,10 @@
                     (workspace p 1 (list (cons 36 65536) (cons 68 33554432)) -3)
                     (workspace p 1 (list (cons 36 1073741824) (cons 68 134217728)) -3)
                     (workspace p 1 (list (cons 36 65536) (cons 68 33554432) (cons 76 8)) 0)
+                    ;; Whisper must validate KV too. For dim 32 the last legal Q8_0 token is floor((2^31-1)/34).
+                    (workspace p 2 (list (cons 36 65536) (cons 68 33554432)) -3)
+                    (workspace p 1 (list (cons 36 65536) (cons 68 63161283) (cons 76 8)) 0)
+                    (workspace p 1 (list (cons 36 65536) (cons 68 63161284) (cons 76 8)) -3)
                     (workspace p 3 (list (cons 108 1024) (cons 124 1024) (cons 172 67108864)) -4))))
       (release raw)
       ok)))
