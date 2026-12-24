@@ -546,6 +546,26 @@
     (v (drain-all-now (if (fixnump v) (fx+ acc (int v)) acc)))
     ((:after 0) acc)))
 
+;; Drain at most `rem` queued messages from main until `acc > 10` or idle (0 ms timeout),
+;; bounding pre-stop drains while `c1-sender` is still actively producing.
+(def- drain-c1-bounded ((acc i64) (rem i64)) -> i64 !actors
+  (if (or (fx> acc 10) (fx<= rem 0))
+    acc
+    (recv-match
+      (v (drain-c1-bounded (if (fixnump v) (fx+ acc (int v)) acc) (fx- rem 1)))
+      ((:after 0) acc))))
+
+;; Drive link/unlink bursts against active A<->B handoffs until > 10 rounds complete (or wave cap hits),
+;; letting ring[k] refill unread during each burst before sampling up to 16 messages.
+(def- c1-drive-handoff ((a pid) (got i64) (waves-left i64)) -> i64 !actors
+  (if (or (fx> got 10) (fx<= waves-left 0))
+    got
+    (let ((g1 (recv-match
+                (v (fx+ got (if (fixnump v) (int v) 0)))
+                ((:after 5) got))))
+      (c1-link-loop a 500)
+      (c1-drive-handoff a (drain-c1-bounded g1 16) (fx- waves-left 1)))))
+
 ;; Child mode --c1-handoff: verifies zero deadlock between main link/unlink and green handoff with unread ring[k].
 (def- run-c1-mode () -> i64 (!io !actors)
   (let* ((me (self))
@@ -554,10 +574,11 @@
          (_wire (send b a))
          (_go (send a 'go))
          (_lk (c1-link-loop a 4000))
+         (got0 (c1-drive-handoff a (drain-c1-bounded 0 16) 400))
          (_s1 (send a 'stop))
          (_s2 (send b 'stop))
          (_z (settle-token-waits))
-         (got (drain-all-now 0)))
+         (got (drain-all-now got0)))
     (if (fx> got 10)
       (progn (print (cat "C1-OK=" (str got))) 0)
       (fail (cat "c1 too few handoff rounds got=" (str got))))))
