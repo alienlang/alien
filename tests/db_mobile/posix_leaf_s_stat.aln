@@ -123,7 +123,32 @@
 
   ;; Compare with the retired fstat predicates, including untouched output on rejection and optional size.
   (def reg-bridge () -> str
-    (cat "static int reg_case(int i, int site, int k, int64_t links, int64_t sz) {\n"
+    (cat "static int record_run(void) {\n"
+         "  /* kind, read state, bytes, decode success, plan, changed flag (-1 for none). */\n"
+         "  static const int cases[][6] = {\n"
+         "    {0,1,512,1,1,21}, {1,1,1,1,1,283}, {2,1,512,1,1,568}, {3,1,65536,1,1,857},\n"
+         "    {4,1,65536,1,1,888}, {5,1,65536,1,1,857}, {6,1,65536,1,1,888},\n"
+         "    {0,2,0,0,0,22}, {1,2,0,0,0,284}, {2,2,0,0,0,569}, {3,2,0,0,0,858}, {4,2,0,0,0,889},\n"
+         "    {5,2,0,0,0,-1}, {6,2,0,0,0,-1}, {3,1,65535,1,2,-1}, {4,1,65536,0,2,-1},\n"
+         "    {3,1,65537,1,0,-1}, {5,1,65536,0,0,-1}, {6,1,0,1,0,-1}, {1,1,513,1,0,-1},\n"
+         "    {2,1,512,0,0,-1}, {3,0,0,0,0,-1}, {0,0,512,1,0,-1}, {4,1,-1,1,0,-1},\n"
+         "    {-1,1,512,1,0,-1}, {7,1,65536,1,0,-1}, {4,1,0,0,2,-1} };\n"
+         "  uint8_t ed[945], expected[945];\n"
+         "  for (int i = 0; i < W_N(cases); ++i) {\n"
+         "    const int *v = cases[i];\n"
+         "    w_fill(ed, 945);\n"
+         "    w_fill(expected, 945);\n"
+         "    W_EQ(\"w16x short\", i, adm_sp_s_record(ed, 943, v[0], v[1], v[2], v[3]), 0);\n"
+         "    W_EQ(\"w16x unchanged\", i, w_same(ed, expected, 945), 1);\n"
+         "    if (v[5] >= 0) expected[v[5]] = 1;\n"
+         "    if (i == 0) for (int j = 0; j < 4; j++) expected[j] = j == 0;\n"
+         "    int64_t plan = adm_sp_s_record(ed, 944, v[0], v[1], v[2], v[3]);\n"
+         "    W_EQ(\"w16x plan\", i, plan, v[4]);\n"
+         "    W_EQ(\"w16x bytes\", i, w_same(ed, expected, 945), 1);\n"
+         "  }\n"
+         "  W_EQ(\"w16x null\", 0, adm_sp_s_record(NULL, 944, 1, 1, 512, 1), 0);\n"
+         "  return 0;\n}\n"
+         "static int reg_case(int i, int site, int k, int64_t links, int64_t sz) {\n"
          "  int want = 0;\n"
          "  int64_t expected = 99;\n"
          "  if (k == -1 && site == 7) want = -16;\n"
@@ -149,7 +174,7 @@
          "  for (int s = 0; s < W_N(sites); s++) for (int k = -2; k <= 2; k++)\n"
          "    for (int n = 0; n < W_N(edges); n++) for (int z = 0; z < W_N(edges); z++, i++)\n"
          "      if (reg_case(i, sites[s], k, edges[n], edges[z])) return W_MISMATCH;\n"
-         "  return 0;\n}\n"))
+         "  return record_run();\n}\n"))
 
   ;; Fault the descriptor stat after creation. Check dirty latching, close ownership and raw size at both APIs.
   (def reg-wb () -> str
@@ -177,11 +202,39 @@
          "  fd = open_reg_in_ed(dir, file, O_RDWR, PIN_LOG, &sz, NULL);\n"
          "  if (fd < 0 || sz != UINT64_MAX - 1 || close(fd)) return 878;\n"
          "  negative_size = 0;\n"
+         "  AdmEdClass ed = {0};\n"
+         "  if (mkdirat(dir, \".stable\", 0700) || mkdirat(dir, \"manifest.0\", 0700)) return 880;\n"
+         "  if (inspect_record(NULL, dir, \"db\", &ed, 2, NULL, NULL) || !ed.stable_unreadable) return 881;\n"
+         "  EdManPref pref = { .fd = {-1, -1} };\n"
+         "  if (inspect_record(NULL, dir, \"db\", &ed, 3, &h, &pref) || ed.slot0_unreadable || h.cached_m0)\n"
+         "    return 882;\n"
+         "  if (inspect_record(NULL, dir, \"db\", &ed, 3, &h, NULL) || !ed.slot0_unreadable || h.cached_m0)\n"
+         "    return 883;\n"
+         "  fd = openat(dir, \"manifest.1\", O_CREAT | O_EXCL | O_RDWR, 0600);\n"
+         "  if (fd < 0 || write(fd, \"abc\", 3) != 3 || close(fd)) return 884;\n"
+         "  if (inspect_record(NULL, dir, \"db\", &ed, 4, &h, NULL) || !h.cached_m1 || h.cached_m1_len != 3 ||\n"
+         "      memcmp(h.cached_m1 + ADM_SLOT_FRAME_HEAD, \"abc\", 3) || ed.slot1_valid || ed.slot1_unreadable)\n"
+         "    return 885;\n"
+         "  adm_store_release_slot_buf(NULL, h.cached_m1);\n"
          "  return z_nfds() == before && !close(dir) ? 0 : 879;\n}\n"))
 
   ;; Pin error precedence, one-link admission, signed size handling and optional output independently.
   (def reg-mutants () -> (list (vec any))
-    (list (vec "map stat as corrupt" "(= site 7)" "(= site 8)" "w16r rc case 0 got -6 want -16")
+    (list (vec "short edition admitted" "(< (len ed) 944) (u> k 6)" "(< (len ed) 943) (u> k 6)"
+               "w16x short case 0 got 1 want 0")
+          (vec "lose destruction verdict" "(put-u32! ed 0 1)" "(put-u32! ed 0 2)" "w16x bytes case 0 got 0 want 1")
+          (vec "swap creation flags" "21 283 568 857 888" "21 568 283 857 888" "w16x bytes case 1 got 0 want 1")
+          (vec "fast slot selects peer" "(if (> k 4) (- k 2) k)" "(if (> k 4) 4 k)" "w16x bytes case 5 got 0 want 1")
+          (vec "miss unreadable" "(put! ed (+ p 1) 1)" "(put! ed (+ p 1) 0)" "w16x bytes case 7 got 0 want 1")
+          (vec "latch speculative fault" "(= rs 2) (<= k 4)" "(= rs 2) (<= k 6)" "w16x bytes case 12 got 0 want 1")
+          (vec "validate short slot" "(or (< k 3) (= n 65536))" "(or (< k 3) (<= n 65536))"
+               "w16x plan case 14 got 1 want 2")
+          (vec "cache only first slot" "(or (= k 3) (= k 4)) 2 0" "(= k 3) 2 0" "w16x plan case 15 got 0 want 2")
+          (vec "cache oversize" "(if (< k 3) 512 65536)" "(if (< k 3) 512 65537)" "w16x plan case 16 got 2 want 0")
+          (vec "cache bad speculative read" "(or (= k 3) (= k 4)) 2 0" "(>= k 3) 2 0" "w16x plan case 17 got 2 want 0")
+          (vec "decode overlong marker" "(if (< k 3) 512 65536)" "65536" "w16x plan case 19 got 1 want 0")
+          (vec "missing reads cacheable" "(!= rs 1) (u> n" "(> rs 1) (u> n" "w16x plan case 21 got 2 want 0")
+          (vec "map stat as corrupt" "(= site 7)" "(= site 8)" "w16r rc case 0 got -6 want -16")
           (vec "all stat failures IO" "(and (= kind -1) (= site 7))" "(= kind -1)" "w16r rc case 1 got -16 want -6")
           (vec "map directory IO" "(= kind -1)" "(<= kind 0)" "w16r rc case 2 got -16 want -6")
           (vec "accept directory" "(!= kind 1) (and (= site -1)" "(< kind 0) (and (= site -1)"
@@ -202,7 +255,12 @@
 
   ;; The real adapter must forward the site, file kind, size and optional output on each path.
   (def reg-c-mutants () -> (list (vec any))
-    (list (vec "lose creation on stat failure" "    return rc ? close_result(fd, rc) : fd;"
+    (list (vec "skip stable flag" "p ? k + 2 : k, rs," "p ? k + 2 : k == 2 ? 1 : k, rs," "621")
+          (vec "drop unreadable slot" "p ? k + 2 : k, rs," "p ? k + 2 : k, k == 3 ? 0 : rs," "592")
+          (vec "discard readable short slot" "if (slot && h && plan)" "if (slot && h && plan == 1)" "628")
+          (vec "speculative winner always zero" "k = 3 + fast_slot(p, b);" "k = fast_slot(p, b) < 0 ? 2 : 3;" "621")
+          (vec "publish wrong slot length" "&h->cached_m1_len) = n;" "&h->cached_m1_len) = n + 1;" "885")
+          (vec "lose creation on stat failure" "    return rc ? close_result(fd, rc) : fd;"
                "    if (rc && missed) *dirty = false;\n    return rc ? close_result(fd, rc) : fd;" "871")
           (vec "IO on cache stat failure" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(7, -1," "871")
           (vec "map stat as nonregular" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(site, 0," "872")

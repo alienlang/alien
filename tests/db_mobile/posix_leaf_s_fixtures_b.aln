@@ -2047,8 +2047,7 @@
     (list (vec "non-regular fd leak" "rc ? close_result(fd, rc) : fd;"
                "rc ? close_result(site == 7 ? -1 : fd, rc) : fd;" "782")
           (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
-          (vec "failed write not poisoned" "h->poisoned = true;\n    return errno_to_write_status(err);"
-               "return errno_to_write_status(err);" "786")
+          (vec "failed write not poisoned" "if (h) h->poisoned = true;" "" "786")
           (vec "failed transient flush leaks fd" "if (transient) close(fd);" "if (transient && !bad) close(fd);" "789")
           (vec "failed transient flush closes twice" "if (transient) close(fd);"
                "if (transient) close(fd);\n    if (transient && bad) close(fd);" "789")
@@ -2157,7 +2156,7 @@
           (vec "a missing root still has a nearest dir" "    return n > 0;" "    return true;" "670")
           (vec "reads at the fd offset restart at 0" "(off == k_off_cur) ? read(fd, buf + done, len - done)"
                "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
-          (vec "a read past INT64_MAX is tried" "if (off != k_off_cur && !check_io_span(off, len))"
+          (vec "a read past INT64_MAX is tried" "if (off != k_off_cur && !adm_s_check_io_span(off, len))"
                "if (off != k_off_cur && false)" "686")
           (vec "the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
           (vec "a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
