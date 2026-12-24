@@ -1,0 +1,98 @@
+;;; Hybrid page reconciliation. Each failing group has a distinct exit number.
+(import db_mobile.hybrid_search :as h)
+
+;; Displayed payload and key are independent so winning source can be observed.
+(def- hit ((key str) (v i64)) -> (h/HybridHit i64) (h/make-hybridhit key v nil))
+
+;; One query ticket is captured with the request and returned on completion.
+(def- query () -> h/HybridQuery (h/make-hybridquery 7 "fir" "notes" 0))
+
+;; Verify that stale replies can neither render nor hydrate a cache.
+(def- stale-p ((other h/HybridQuery)) -> bool
+  (and (not (h/hybrid-current-p (query) other))
+       (null (h/hybrid-merge (query) other nil (list (hit "x" 1)) 5))))
+
+;; Epoch alone fences an ABA edit. Scope, page and text are independently checked.
+(def- tickets () -> bool
+  (and (h/hybrid-current-p (query) (h/make-hybridquery 7 "fir" "notes" 0))
+       (stale-p (h/make-hybridquery 6 "fir" "notes" 0))
+       (stale-p (h/make-hybridquery 7 "fire" "notes" 0))
+       (stale-p (h/make-hybridquery 7 "fir" "books" 0))
+       (stale-p (h/make-hybridquery 7 "fir" "notes" 10))))
+
+;; Compare keys and payloads in rank order, including the hydration side channel.
+(def- same ((page (? (h/HybridPage i64))) (display (list (h/HybridHit i64))) (cache (list (h/HybridHit i64)))) -> bool
+  (and (not (null page)) (equal display (h/hybridpage-hits page)) (equal cache (h/hybridpage-hydrate page))))
+
+;; Prefer pending edits, then the authoritative rank, then suggestions missing
+;; remotely. Duplicates in either input never reach the caller twice.
+(def- precedence () -> bool
+  (let* ((p (h/make-hybridhit "note:1" 5 t)) (u (hit "author:1" 2)) (x (hit "note:2" 3))
+         (z (hit "note:3" 4)) (fresh (hit "note:2" 8))
+         (local (list u x (hit "note:1" 1) p (h/make-hybridhit "note:1" 6 t) u))
+         (remote (list fresh (hit "note:1" 7) z x z)) (hydration (list fresh z)))
+    (and (same (h/hybrid-merge (query) (query) local remote 9) (list p fresh z u) hydration)
+         (same (h/hybrid-merge (query) (query) local remote 2) (list p fresh) hydration)
+         (same (h/hybrid-merge (query) (query) local remote 0) nil hydration)
+         (same (h/hybrid-merge (query) (query) local remote -1) nil hydration))))
+
+;; Pending records beyond the visible window still block stale cache updates.
+(def- shadow () -> bool
+  (let* ((a (h/make-hybridhit "a" 1 t)) (b (h/make-hybridhit "b" 2 t)) (c (hit "c" 7))
+         (remote (list (hit "b" 9) (h/make-hybridhit "bad" 42 t) c)))
+    (and (same (h/hybrid-merge (query) (query) (list a b) remote 1) (list a) (list c))
+         (same (h/hybrid-merge (query) (query) (list a b) nil 5) (list a b) nil)
+         (same (h/hybrid-merge (query) (query) nil (list c c) 5) (list c) (list c))
+         (same (h/hybrid-merge (query) (query) nil nil 12) nil nil))))
+
+;; Exercise nonnumeric payloads and independent domain keys with identical values.
+(def- typed-rows () -> bool
+  (let* ((a (h/make-hybridhit "a" (vec "a" "b") nil)) (b (h/make-hybridhit "b" (vec "a" "b") nil))
+         (out (h/hybrid-merge (query) (query) (list a) (list b) 2)))
+    (and (not (null out)) (equal (h/hybridpage-hits out) (list b a))
+         (equal (h/hybridpage-hydrate out) (list b)))))
+
+;; The membership predicate may return a nonempty tail, not the symbol t.
+(def- truthy () -> bool
+  (let* ((p (h/make-hybridhit "n" 7 (member "n" (list "n" "k")))) (r (hit "n" 1)))
+    (and (same (h/hybrid-merge (query) (query) (list p) (list r) 1) (list p) nil)
+         (same (h/hybrid-merge (query) (query) nil (list p r) 1) (list r) (list r)))))
+
+;; Deleted, edited out, on another local page, or acknowledged since send:
+;; no version returned by the old request should escape the remote fence.
+(def- protected () -> bool
+  (let* ((held (map "gone" nil "edited" t "paged" t "ack" t)) (ok (hit "visible" 3)) (ack (hit "ack" 99))
+         (stale (list (hit "gone" 1) (hit "edited" 2) (hit "paged" 7) (hit "ack" 0)))
+         (out (h/hybrid-merge-held (query) (query) (list ack) (cons ok stale) held 4)))
+    (and (same (h/hybrid-merge-held (query) (query) nil stale held 1) nil nil)
+         (same out (list ok ack) (list ok)))))
+
+;; Pinned items can displace the end of a remote page. Recover it in order.
+(def- overflow () -> bool
+  (let* ((p (h/make-hybridhit "p" 1 t)) (a (hit "a" 2)) (b (hit "b" 3)) (c (hit "c" 4))
+         (rs (list a b b c)) (out (h/hybrid-merge (query) (query) (list p) rs 2))
+         (all (h/hybrid-merge (query) (query) nil rs 0)) (none (h/hybrid-merge (query) (query) nil rs 3)))
+    (and (not (null out)) (not (null all)) (not (null none))
+         (same out (list p a) (list a b c)) (equal (h/hybridpage-overflow out) (list b c))
+         (equal (h/hybridpage-overflow all) (list a b c)) (null (h/hybridpage-overflow none)))))
+
+;; Generate far more entries than the display window without recursive append.
+(def- many ((n i64) (pending bool) (acc (list (h/HybridHit i64)))) -> (list (h/HybridHit i64))
+  (if (fx= n 0) acc (many (fx- n 1) pending (cons (h/make-hybridhit (str n) n pending) acc))))
+
+;; Large duplicate-heavy pages must remain stack safe, deterministic and bounded.
+(def- stress () -> bool
+  (let* ((xs (many 4096 nil nil)) (writes (many 4096 t nil)) (p (h/hybrid-merge (query) (query) xs xs 3))
+         (o (hit "other" 3)))
+    (and (not (null p)) (fx= (len (h/hybridpage-hydrate p)) 4096)
+         (same (h/hybrid-merge (query) (query) writes nil 1) (list (car writes)) nil)
+         (same (h/hybrid-merge (query) (query) writes (list (hit "4096" 0)) 1) (list (car writes)) nil)
+         (same (h/hybrid-merge (query) (query) xs nil 0) nil nil)
+         (same (h/hybrid-merge (query) (query) xs (list o) 1) (list o) (list o))
+         (equal (h/hybridpage-hits p) (list (hit "1" 1) (hit "2" 2) (hit "3" 3))))))
+
+;; Pure suite entry used by the native and wasm32 directory runners.
+(def main () -> i64
+  (cond ((not (tickets)) 1) ((not (precedence)) 2) ((not (shadow)) 3)
+        ((not (typed-rows)) 4) ((not (stress)) 5) ((not (truthy)) 6)
+        ((not (protected)) 7) ((not (overflow)) 8) (t 0)))
