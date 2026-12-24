@@ -549,9 +549,12 @@
   ;; Cache keys / ASTs of SwishLayerNorm dW/dB Stage 1 and Stage 2 (nat: native bf16 rounding) for f32 and bf16.
   (def swish-ln-bwd-dwdb-s1-key-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> str
     (cat "swish_ln_bwd_dwdb_s1_" (sln-dt-tag dt wdt biased) (if nat "_nat" "")))
+  ;; Identify the final reduction independently from the partials kernel.
   (def swish-ln-bwd-dwdb-s2-key-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> str
     (cat "swish_ln_bwd_dwdb_s2_" (sln-dt-tag dt wdt biased) (if nat "_nat" "")))
+  ;; Build the typed partial-gradient kernel.
   (def swish-ln-bwd-dwdb-s1-ast-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> any (make-dwdb-s1-ast t dt wdt biased nat))
+  ;; Build the typed final reduction.
   (def swish-ln-bwd-dwdb-s2-ast-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> any (make-dwdb-s2-ast t dt wdt biased nat))
   ;; Coalesced 128-thread 2D split-row f32 SwishLayerNorm dW/dB Stage 1 GIR kernel AST.
   (def swish-ln-bwd-dwdb-s1-ast ((biased bool)) -> any (swish-ln-bwd-dwdb-s1-ast-dt 'f32 'f32 biased nil))
@@ -568,6 +571,7 @@
   ;; Cache key / AST of 1-launch 256-thread 2D SMEM-fold f32/bf16 SwishLayerNorm dW/dB (nat: native bf16 rounding).
   (def swish-ln-bwd-dwdb-1k-key-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> str
     (cat "swish_ln_bwd_dwdb_1k_" (sln-dt-tag dt wdt biased) (if nat "_nat" "")))
+  ;; Build the single-launch gradient kernel.
   (def swish-ln-bwd-dwdb-1k-ast-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> any (make-dwdb-1k-ast t dt wdt biased nat))
   ;; 1-launch 256-thread 2D SMEM-fold f32 SwishLayerNorm dW/dB GIR kernel AST.
   (def swish-ln-bwd-dwdb-1k-ast ((biased bool)) -> any (swish-ln-bwd-dwdb-1k-ast-dt 'f32 'f32 biased nil))
@@ -914,9 +918,12 @@
       (let ((id (ten/tensor-id x)))
         (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
              (fx= (map-get-or (cdr ctx) id 0) 0)))))
-  ;; Binary op inputs (p . q), or nil.
+  ;; Binary op inputs (p . q), or nil. A malformed shared fanout can carry thousands of inputs,
+  ;; so accept exactly two by inspecting three list cells rather than walking the whole list.
   (def- bin-op ((tn ten/Tensor) (op sym)) -> any
-    (if (and (eq (node-op tn) op) (fx= (length (node-ins tn)) 2)) (cons (car (node-ins tn)) (cadr (node-ins tn))) nil))
+    (if (eq (node-op tn) op)
+      (let ((ins (node-ins tn)))
+        (if (and (pairp ins) (pairp (cdr ins)) (null (cddr ins))) (cons (car ins) (cadr ins)) nil)) nil))
   ;; Pushes value v into map m under key k (list bucket).
   (def- map-push ((m any) (k any) (v any)) -> any (put m k (cons v (map-get-or m k nil))))
   ;; Prepends ('visit . child) entries onto work stack.
@@ -929,7 +936,8 @@
         (cond
           ((and (eq op 'fill) (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16)) (fx= (ten/tensor-numel tn) 1))
            (car (node-attrs tn)))
-          ((and (eq op 'expand) (fx= (length (node-ins tn)) 1)) (fill-f64-val (car (node-ins tn)) memo))
+          ((eq op 'expand)
+           (let ((ins (node-ins tn))) (if (and (pairp ins) (null (cdr ins))) (fill-f64-val (car ins) memo) nil)))
           (t nil)))))
   ;; Returns src when tn is cast(f32|f64, src) with src of dtype bf16, else nil.
   (def- unwrap-bf16-cast ((tn ten/Tensor)) -> any
@@ -1179,6 +1187,7 @@
                  (uc2 (deduct-bwd-edges roots2 stop fwd-set (map) uc)))
             (swish-ln-adjust-ctx (cons uc2 (cdr ctx)) (cdr bwd-groups)))))))
   ;; Collects all reachable un-memoized lazy op nodes in exact topological post-order.
+  ;; @opt-hot
   (def- collect-postorder ((work (list any)) (memo any) (vis any) (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (null work)
       (reverse acc)
@@ -1256,6 +1265,7 @@
       (let ((cs (map-get-or cs-m (ten/tensor-id tn) nil)))
         (if (and (pairp cs) (null (cdr cs)) (eq (ten/tensor-dtype (car cs)) 'bf16)) (car cs) nil))))
   ;; Builds reverse maps of slice, reshape, add, and cast consumers.
+  ;; @opt-hot
   (def- index-bwd-consumers ((nodes (list ten/Tensor)) (sl-m any) (rs-m any) (ad-m any) (cs-m any)) -> (list any)
     (if (null nodes) (list sl-m rs-m ad-m cs-m)
       (let* ((tn (car nodes)) (op (node-op tn)))
@@ -1376,52 +1386,66 @@
                               (eq (ten/tensor-dtype (car (node-ins tn))) 'f32)))
                    (car (node-ins tn)) tn)))
           (ax0-base s bm)))))
-  ;; Indexes decomposed bf16 t-layernorm backward dw and db candidates keyed by d_inner tensor ID in O(n): bm memoizes
-  ;; each axis-0 sum's chain base as post-order reaches it, so nested reduction chains are never re-walked.
-  (def- index-decomp-dwdb ((nodes (list ten/Tensor)) (bm any) (dw-m any) (db-m any)) -> (pair any any)
+  ;; Store both operand orders with their post-order rank. An expand with no input goes under the partial
+  ;; key instead, because the old bucket scan trapped only when it reached that candidate before a match.
+  (def- index-xhat ((m any) (key any) (xc ten/Tensor) (ex ten/Tensor) (tn ten/Tensor) (rank i64)) -> any
+    (if (eq (node-op ex) 'expand)
+      (let ((ins (node-ins ex)))
+        (if (pairp ins) (put m (list key (ten/tensor-id xc) (ten/tensor-id (car ins))) (cons rank tn))
+          (put m (list key (ten/tensor-id xc)) (cons rank ex)))) m))
+
+  ;; The old buckets consed candidates, so scanning one ran latest post-order first. A malformed expand
+  ;; therefore traps here exactly when its rank beats the matching dw, or when no dw matches at all.
+  (def- lookup-dw ((m any) (key any) (xc ten/Tensor) (rstd ten/Tensor)) -> any
+    (let* ((xid (ten/tensor-id xc))
+           (v (map-get-or m (list key xid (ten/tensor-id rstd)) nil))
+           (bad (map-get-or m (list key xid) nil)))
+      (cond
+        ((and (pairp bad) (or (null v) (fx> (car bad) (car v))))
+         (progn (ten/tensor-id-lo (car (node-ins (cdr bad)))) nil))
+        ((pairp v) (cdr v))
+        (t nil))))
+  ;; Index a product of d_inner and normalized activations, never scanning a shared gradient's fanout.
+  (def- index-dw ((m any) (tn ten/Tensor) (d ten/Tensor) (xh ten/Tensor) (rank i64)) -> any
+    (let ((pq (bin-op xh 'mul)))
+      (if (null pq) m
+        (let ((key (list (ten/tensor-id d) (ten/tensor-dtype tn) (car (ten/tensor-shape tn)))))
+          (index-xhat (index-xhat m key (car pq) (cdr pq) tn rank) key (cdr pq) (car pq) tn rank)))))
+  ;; Memoize nested axis-0 reductions in post-order, indexing matches by dtype and columns when build holds.
+  ;; With build nil the same pass only walks the reductions and product inputs that can trap on a malformed
+  ;; graph, so a graph with no backward root keeps the old errors without paying for the gradient maps.
+  ;; @opt-hot
+  (def- index-decomp-dwdb ((nodes (list ten/Tensor)) (bm any) (dw-m any) (db-m any) (build bool) (rank i64)) -> (pair any any)
     (if (null nodes) (cons dw-m db-m)
       (let* ((tn (car nodes))
              (bm1 (if (sum-ax0-p tn) (put bm (ten/tensor-id tn) (ax0-base tn bm)) bm))
-             (src (unwrap-decomp-grad tn bm1)))
+             (src (unwrap-decomp-grad tn bm1)) (r1 (fx+ rank 1)))
         (cond
-          ((null src) (index-decomp-dwdb (cdr nodes) bm1 dw-m db-m))
-          ((eq (node-op src) 'cast) (index-decomp-dwdb (cdr nodes) bm1 dw-m (map-push db-m (ten/tensor-id src) tn)))
+          ((null src) (index-decomp-dwdb (cdr nodes) bm1 dw-m db-m build r1))
+          ((eq (node-op src) 'cast)
+           (let ((key (if build (list (ten/tensor-id src) (ten/tensor-dtype tn) (car (ten/tensor-shape tn))) nil)))
+             (index-decomp-dwdb (cdr nodes) bm1 dw-m (if build (put db-m key tn) db-m) build r1)))
           ((eq (node-op src) 'mul)
-           (let* ((ins (node-ins src))
-                  (d1 (map-push dw-m (ten/tensor-id (car ins)) (cons tn (cadr ins))))
-                  (d2 (map-push d1 (ten/tensor-id (cadr ins)) (cons tn (car ins)))))
-             (index-decomp-dwdb (cdr nodes) bm1 d2 db-m)))
-          (t (index-decomp-dwdb (cdr nodes) bm1 dw-m db-m))))))
-  ;; Finds the dw candidate matching (d-inner, xc, rstd, wdt, [cols]) from dw-m bucket, or nil.
-  (def- find-decomp-dw ((cands (list any)) (xc ten/Tensor) (rstd ten/Tensor) (wdt sym) (cols i64)) -> any
-    (if (null cands) nil
-      (let* ((tn (car (car cands))) (xh (cdr (car cands))) (pq (bin-op xh 'mul)))
-        (if (and (eq (ten/tensor-dtype tn) wdt) (equal (ten/tensor-shape tn) (list cols)) (not (null pq))
-                 (or (and (same-tid-p (car pq) xc) (eq (node-op (cdr pq)) 'expand)
-                          (same-tid-p (car (node-ins (cdr pq))) rstd))
-                     (and (same-tid-p (cdr pq) xc) (eq (node-op (car pq)) 'expand)
-                          (same-tid-p (car (node-ins (car pq))) rstd))))
-          tn (find-decomp-dw (cdr cands) xc rstd wdt cols)))))
-  ;; Finds the db candidate matching (wdt, [cols]) from db-m bucket, or nil.
-  (def- find-decomp-db ((cands (list ten/Tensor)) (wdt sym) (cols i64)) -> any
-    (cond ((null cands) nil)
-          ((and (eq (ten/tensor-dtype (car cands)) wdt) (equal (ten/tensor-shape (car cands)) (list cols))) (car cands))
-          (t (find-decomp-db (cdr cands) wdt cols))))
+           (let* ((ins (node-ins src)) (a (car ins)) (b (cadr ins)))
+             (index-decomp-dwdb (cdr nodes) bm1 (if build (index-dw (index-dw dw-m tn a b rank) tn b a rank)
+                                                     (progn (ten/tensor-id-lo a) (ten/tensor-id-lo b) dw-m)) db-m build r1)))
+          (t (index-decomp-dwdb (cdr nodes) bm1 dw-m db-m build r1))))))
   ;; Operand of binary pair pq other than x (either order), or nil.
   (def- other-of ((pq any) (x ten/Tensor)) -> any
     (cond ((null pq) nil) ((same-tid-p (car pq) x) (cdr pq)) ((same-tid-p (cdr pq) x) (car pq)) (t nil)))
   ;; True when s = sum(mul(dyw, xc), -1, keepdim) in either operand order (the rstd cotangent).
   (def- drstd-p ((s ten/Tensor) (xc ten/Tensor) (dyw ten/Tensor)) -> bool
     (let* ((a (row-sum-src s)) (o (if (null a) nil (other-of (bin-op a 'mul) xc)))) (and (not (null o)) (same-tid-p o dyw))))
-  ;; True when k = mul(-0.5, mul(mul(rstd, rstd), rstd)) in any operand order (the rsqrt VJP factor -0.5 * rstd^3).
+  ;; Match the scalar and cube in one orientation without allocating closures per candidate.
+  (def- half-cube-p ((c ten/Tensor) (r3 ten/Tensor) (rstd ten/Tensor) (memo any)) -> bool
+    (let ((v (fill-f64-val c memo)))
+      (and (f64p v) (f64= v -0.5)
+           (let* ((sq (other-of (bin-op r3 'mul) rstd)) (pp (if (null sq) nil (bin-op sq 'mul))))
+             (and (not (null pp)) (same-tid-p (car pp) rstd) (same-tid-p (cdr pp) rstd))))))
+  ;; Accept either operand order for the rsqrt VJP factor -0.5 * rstd^3.
   (def- rsqrt-k-p ((k ten/Tensor) (rstd ten/Tensor) (memo any)) -> bool
-    (let* ((pq (bin-op k 'mul))
-           (c-p (lambda ((c ten/Tensor)) -> bool (let ((v (fill-f64-val c memo))) (and (f64p v) (f64= v -0.5)))))
-           (cube-p (lambda ((r3 ten/Tensor)) -> bool
-                     (let* ((sq (other-of (bin-op r3 'mul) rstd)) (pp (if (null sq) nil (bin-op sq 'mul))))
-                       (and (not (null pp)) (same-tid-p (car pp) rstd) (same-tid-p (cdr pp) rstd))))))
-      (and (not (null pq)) (or (and (funcall c-p (car pq)) (funcall cube-p (cdr pq)))
-                               (and (funcall c-p (cdr pq)) (funcall cube-p (car pq)))))))
+    (let ((pq (bin-op k 'mul)))
+      (and (not (null pq)) (or (half-cube-p (car pq) (cdr pq) rstd memo) (half-cube-p (cdr pq) (car pq) rstd memo)))))
   ;; True when u = mul(xc, expand(d_var / cols)) with d_var = mul(drstd, -0.5 * rstd^3): u is exactly the LayerNorm
   ;; variance cotangent contribution of each mul(xc, xc) operand.
   (def- var-grad-p ((u ten/Tensor) (xc ten/Tensor) (rstd ten/Tensor) (dyw ten/Tensor) (cols i64) (memo any)) -> bool
@@ -1475,11 +1499,13 @@
                    (rows (at u 4)) (has-b (not (null b-src)))
                    (rdx (resolve-dx-add tn dy-b sig ad-m ctx memo)))
               (if (null rdx) nil
-                (let ((dw (find-decomp-dw (map-get-or dw-m (ten/tensor-id d-in) nil) (at u 6) rstd wdt cols))
-                      (db (if has-b (find-decomp-db (map-get-or db-m (ten/tensor-id d-in) nil) wdt cols) nil)))
+                (let* ((key (list (ten/tensor-id d-in) wdt cols))
+                       (dw (lookup-dw dw-m key (at u 6) rstd))
+                       (db (if has-b (map-get-or db-m key nil) nil)))
                   (make-swishlnbwdmatch (car rdx) (cdr rdx) dw db dy-b xb w-src b-src
                                         sig ln eps rows cols has-b 3 t)))))))))
   ;; Scans post-order nodes collecting f32 and bf16 SwishLnBwdMatch records in exact topological post-order.
+  ;; @opt-hot
   (def- collect-bwd-groups ((nodes (list ten/Tensor)) (sl-m any) (rs-m any) (ad-m any) (cs-m any)
                             (dw-m any) (db-m any) (ctx any) (memo any)
                             (acc (list SwishLnBwdMatch))) -> (list SwishLnBwdMatch)
@@ -1495,13 +1521,23 @@
            (let ((m (match-sln-bwd-decomp tn ad-m dw-m db-m ctx memo)))
              (collect-bwd-groups (cdr nodes) sl-m rs-m ad-m cs-m dw-m db-m ctx memo (if (null m) acc (cons m acc)))))
           (t (collect-bwd-groups (cdr nodes) sl-m rs-m ad-m cs-m dw-m db-m ctx memo acc))))))
+  ;; Look for a node that can start a backward match, reading the inputs index-bwd-consumers reads for each
+  ;; slice, reshape, cast and add along the way. Those reads are what trapped on a malformed graph, so the
+  ;; shortcut below can skip the consumer maps only after this scan, never instead of it.
+  (def- bwd-root-p ((nodes (list ten/Tensor))) -> bool
+    (and (pairp nodes)
+      (let* ((tn (car nodes)) (op (node-op tn)))
+        (progn (if (or (eq op 'slice) (eq op 'reshape) (eq op 'cast) (eq op 'add))
+                 (let ((ins (node-ins tn))) (progn (ten/tensor-id-lo (car ins)) (if (eq op 'add) (ten/tensor-id-lo (cadr ins)) nil))) nil)
+          (or (eq op 'layer-norm-bwd) (and (eq op 'cast) (eq (ten/tensor-dtype tn) 'bf16)) (bwd-root-p (cdr nodes)))))))
   ;; Finds all fusable f32 and bf16 SwishLayerNorm autograd VJP backward groups reachable from outputs in post-order.
   (def swish-ln-bwd-groups ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list SwishLnBwdMatch)
     (if (null ctx) nil
-      (let* ((nodes (collect-postorder (push-visits outputs nil) memo (map) nil))
-             (idx (index-bwd-consumers nodes (map) (map) (map) (map)))
-             (dd (index-decomp-dwdb nodes (map) (map) (map))))
-        (collect-bwd-groups nodes (at idx 0) (at idx 1) (at idx 2) (at idx 3) (car dd) (cdr dd) ctx memo nil))))
+      (let ((nodes (collect-postorder (push-visits outputs nil) memo (map) nil)))
+        (if (not (bwd-root-p nodes))
+          (progn (index-decomp-dwdb nodes (map) (map) (map) nil 0) nil)
+          (let ((idx (index-bwd-consumers nodes (map) (map) (map) (map))) (dd (index-decomp-dwdb nodes (map) (map) (map) t 0)))
+            (collect-bwd-groups nodes (at idx 0) (at idx 1) (at idx 2) (at idx 3) (car dd) (cdr dd) ctx memo nil))))))
   ;; 6. Full-DAG internal 2D axis-1 split-groups-all matcher
   ;; Extracts every unrealized 2D axis-1 'slice node from post-order nodes, preserving post-order.
   (def- filter-2d-ax1-slices ((nodes (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)

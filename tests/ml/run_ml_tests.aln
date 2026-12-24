@@ -268,6 +268,8 @@
         nil (vec 'strict-tail "M47_CPU_OPT_HOT_BATCH4_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m49_bigo_fixes_test" "tests/ml/cpu/m49_bigo_fixes_test.aln"
         nil (vec 'strict-tail "M49_BIGO_FIXES_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m51_cpu_opt_hot_batch7_test" "tests/ml/cpu/m51_cpu_opt_hot_batch7_test.aln"
+        nil (vec 'strict-tail "M51_CPU_OPT_HOT_BATCH7_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m48_cpu_opt_hot_batch5_test" "tests/ml/cpu/m48_cpu_opt_hot_batch5_test.aln"
         nil (vec 'strict-tail "M48_CPU_OPT_HOT_BATCH5_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m50_cpu_opt_hot_batch6_test" "tests/ml/cpu/m50_cpu_opt_hot_batch6_test.aln"
