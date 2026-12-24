@@ -167,7 +167,7 @@
     (rn/r32 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 q)) 400.0))))
   ;; Build 400-point FFT twiddles: (cos-list . sin-list) where row0[k] = f32(cos(-2*pi*k/400))
   ;; and row1[k] = f32(sin(-2*pi*k/400)) for k = 0..399 using exact quarter-turn symmetry
-  ;; (matches fill_default_twiddles400 in ext/ml_mobile/ampk_ops_speech.c bit for bit).
+  ;; (matches ampk_speech_e10_fill_twiddles400 in lib/ml_mobile_speech_native.aln bit for bit).
   (def fft400-twiddles () -> (pair (list f64) (list f64))
     (tw400-loop 0 nil nil))
   ;; Loop for fft400-twiddles.

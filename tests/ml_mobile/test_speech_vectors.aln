@@ -96,13 +96,18 @@
   (def- build-elem-cases () -> (list str)
     (let* ((r-in (car (gen-f32s 12 0.05 11 nil)))
            (r-out (rs/ref-reflect-pad r-in 3 5 nil))
+           ;; Odd-length v128+tail reflect pad preserving -0.0f across the middle copy.
+           (r15-in (cons (nzero) (car (gen-f32s 14 0.05 19 nil))))
+           (r15-out (rs/ref-reflect-pad r15-in 3 5 nil))
            ;; whisper.cpp's log_mel_spectrogram padding: reflect left, zero right (wider than the input here).
            (r-zr (rs/ref-reflect-pad r-in 3 15 t))
            (r-nan (cons (qnan) (cdr r-in)))
-           (relu-in (list (rn/r32 -3.5) (nzero) 0.0 (rn/r32 0.25) (rn/r32 -1.0e-6) (rn/r32 7.25)))
+           (relu-in (list (rn/r32 -3.5) (nzero) 0.0 (rn/r32 0.25) (rn/r32 -1.0e-6) (rn/r32 7.25)
+                          (rn/r32 -1.0e-40) (rn/r32 1.0e-40) (nzero) (rn/r32 -0.125) (rn/r32 3.5)))
            (relu-out (cdr (rs/ref-relu relu-in)))
-           (sig-in (list (rn/r32 -100.0) (rn/r32 -8.5) (rn/r32 -0.75) (nzero) 0.0 (rn/r32 0.5) (rn/r32 4.25) (rn/r32
-               80.0)))
+           ;; Exercises v128 fast path, cold |x|>=86.3 fallback (-100, +100), -0.0, subnormals, and 3-lane tail.
+           (sig-in (list (rn/r32 -100.0) (rn/r32 -8.5) (rn/r32 -0.75) (nzero) 0.0 (rn/r32 0.5) (rn/r32 4.25)
+                         (rn/r32 80.0) (rn/r32 100.0) (rn/r32 -1.0e-40) (rn/r32 -90.0)))
            (sig-out (cdr (rs/ref-sigmoid sig-in)))
            (mag-in (list 0.0 0.0 (rn/r32 3.0) (rn/r32 -4.0) (rn/r32 -1.5) (rn/r32 2.25) (rn/r32 1.0e-18) (rn/r32
                2.0e-18)))
@@ -113,11 +118,12 @@
            (cp (rs/ref-copy cc 0 12)))
       (list
         (cat "REFLECT_PAD 12 3 5 0 0\n" (cat (f32s->hex r-in nil) (cat "\n" (f32s->hex r-out nil))))
+        (cat "REFLECT_PAD 15 3 5 0 0\n" (cat (f32s->hex r15-in nil) (cat "\n" (f32s->hex r15-out nil))))
         (cat "REFLECT_PAD 12 3 15 1 0\n" (cat (f32s->hex r-in nil) (cat "\n" (f32s->hex r-zr nil))))
         (cat "REFLECT_PAD 12 3 5 0 5\n" (f32s->hex r-nan nil))
-        (cat "RELU 6 0\n" (cat (f32s->hex relu-in nil) (cat "\n" (f32s->hex relu-out nil))))
+        (cat "RELU 11 0\n" (cat (f32s->hex relu-in nil) (cat "\n" (f32s->hex relu-out nil))))
         (cat "RELU 2 5\n" (f32s->hex (list 1.0 (qnan)) nil))
-        (cat "SIGMOID 8 0\n" (cat (f32s->hex sig-in nil) (cat "\n" (f32s->hex sig-out nil))))
+        (cat "SIGMOID 11 0\n" (cat (f32s->hex sig-in nil) (cat "\n" (f32s->hex sig-out nil))))
         (cat "SIGMOID 2 5\n" (f32s->hex (list (qnan) 0.0) nil))
         (cat "MAGNITUDE 4 0\n" (cat (f32s->hex mag-in nil) (cat "\n" (f32s->hex mag-out nil))))
         (cat "MAGNITUDE 2 5\n" (f32s->hex mag-ovf nil))
@@ -132,11 +138,13 @@
            (stft-ref (cdr (rs/ref-stft-power pcm hann nil 5)))
            (stft-tw (cdr (rs/ref-stft-power pcm hann tw 5)))
            (_ (if (not (equal stft-ref stft-tw)) (error "ref-stft-power default != packed twiddles") nil))
-           ;; MEL_LOG: 3 frames x 201 bins -> 8 mel bins (wide dynamic range + NaN mel-filter negative)
+           ;; MEL_LOG: 3 frames x 201 bins -> 8 mel bins & odd 11 mel bins (v128 + 3-lane tail + NaN negative)
            (mpw0 (gen-pos-mat 3 201 0.001 202 nil))
            (mpw (cons (cons 0.0 (cdr (car (car mpw0)))) (cdr (car mpw0))))
            (mmw (car (gen-pos-mat 8 201 0.0005 303 nil)))
            (mout (cdr (rs/ref-mel-log mpw mmw)))
+           (mmw11 (car (gen-pos-mat 11 201 0.0005 313 nil)))
+           (mout11 (cdr (rs/ref-mel-log mpw mmw11)))
            (mmw-nan (cons (cons (qnan) (cdr (car mmw))) (cdr mmw)))
            ;; CONV1D plain (stride 1) & biased (stride 2)
            (cx (car (gen-mat 7 5 0.05 404 nil)))
@@ -157,6 +165,13 @@
            (lb (car (gen-f32s 16 0.05 711 nil)))
            (lo0 (cdr (rs/ref-lstm lx lh lc lw nil 4)))
            (lo1 (cdr (rs/ref-lstm lx lh lc lw lb 4)))
+           ;; Multi-chunk LSTM (hid=69 -> 64-neuron chunk + 5-neuron chunk with v128 + 1-lane tail).
+           (lx69 (car (gen-f32s 5 0.05 721 nil)))
+           (lh69 (car (gen-f32s 69 0.03 722 nil)))
+           (lc69 (car (gen-f32s 69 0.03 723 nil)))
+           (lw69 (car (gen-mat 276 74 0.01 724 nil)))
+           (lb69 (car (gen-f32s 276 0.04 725 nil)))
+           (lo69 (cdr (rs/ref-lstm lx69 lh69 lc69 lw69 lb69 69)))
            (lw-ovf (cons (cons (rn/r32 1.0e38) (cdr (car lw))) (cdr lw)))
            (lx-ovf (cons (rn/r32 1.0e10) (cdr lx))))
       (list
@@ -169,6 +184,8 @@
             (f32s->hex hann nil))))
         (cat "MEL_LOG 3 201 8 0\n" (cat (mat->hex mpw nil) (cat "\n" (cat (mat->hex mmw nil) (cat "\n" (mat->hex mout
             nil))))))
+        (cat "MEL_LOG 3 201 11 0\n" (cat (mat->hex mpw nil) (cat "\n" (cat (mat->hex mmw11 nil) (cat "\n" (mat->hex
+            mout11 nil))))))
         (cat "MEL_LOG 3 201 8 5\n" (cat (mat->hex mpw nil) (cat "\n" (mat->hex mmw-nan nil))))
         (cat "CONV1D 5 4 3 1 7 5 0 0 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil) (cat "\n" (mat->hex
             co-plain nil))))))
@@ -186,6 +203,10 @@
                                    (cat "\n" (cat (mat->hex lw nil) (cat "\n" (cat (f32s->hex lb nil)
                                   (cat "\n" (cat (f32s->hex (car lo1) nil) (cat "\n" (f32s->hex (cdr lo1)
                                       nil))))))))))))
+        (cat "LSTM 5 69 1 0\n" (cat (f32s->hex lx69 nil) (cat "\n" (cat (f32s->hex (append lh69 lc69) nil)
+                                    (cat "\n" (cat (mat->hex lw69 nil) (cat "\n" (cat (f32s->hex lb69 nil)
+                                   (cat "\n" (cat (f32s->hex (car lo69) nil) (cat "\n" (f32s->hex (cdr lo69)
+                                       nil))))))))))))
         (cat "LSTM 6 4 0 5\n" (cat (f32s->hex lx-ovf nil) (cat "\n" (cat (f32s->hex (append lh lc) nil) (cat "\n"
             (mat->hex lw-ovf nil)))))))))
 

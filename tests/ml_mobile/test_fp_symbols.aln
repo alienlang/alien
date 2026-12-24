@@ -1,4 +1,4 @@
-;; Freestanding symbol, visibility, relocation, and Metal link audit for the four Wave E10 FP leaves.
+;; Freestanding symbol, visibility, relocation, and Metal link audit for the five Wave E10 FP leaves.
 (module test_fp_symbols
   (export audit)
   (import sh :as sh)
@@ -104,7 +104,7 @@
                       (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
 
-  ;; Build and audit all four FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
+  ;; Build and audit all five FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
   (def- target-check ((dir str) (nm str) (od str) (tgt str) (pfx str) (kind str)) -> bool (!io !fs-ro !exec)
     (let* ((r (tc/build-e10-leaves-pfx tgt "all" dir pfx)) (objs (cdr r)))
       (and (fx= (at (car r) 0) 0) (audit-fp-objs nm od objs kind))))
@@ -161,6 +161,6 @@
          (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
         ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
         ((and (apple-check dir nm od ar ld "macos" "14.0") (apple-check dir nm od ar ld "ios" "15.0"))
-         (print (cat "[PASS] freestanding FP audit (5 targets x4 objs + libampk.a): 0 UND, allowlisted relocs,"
+         (print (cat "[PASS] freestanding FP audit (5 targets x5 objs + libampk.a): 0 UND, allowlisted relocs,"
                      " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
         (t (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))

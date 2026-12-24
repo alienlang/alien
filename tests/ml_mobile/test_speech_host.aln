@@ -491,16 +491,17 @@
 
   ;; Verify both 0xA5 poisoning paths: LOGIT_RULES mask fill (ampk_whisper.c) and r2 arena fill (ampk_ops_speech.c RELU).
   (def- run-poison-canaries ((cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((w-pat (bytes-concat
+    (let ((unary "rc = (int)ampk_speech_e10_unary(in, ii[0], out, ii[0], op != AMPK_OP_RELU);")
+          (w-pat (bytes-concat
                    (list "int64_t rc = ampk_whisper_e9_logit_prep(&m->wm, 1096, hist, "
                          "(int64_t)(4u * (uint64_t)total_len),\n"
                          "                                       mask, (int64_t)mbytes, io, 32);"))))
       (fx+ (check-one-poison-canary cl harness rt-obj whisper-c
                                     w-pat (cat "if (!m->wpg_tent.valid) return AMPK_OK; " w-pat)
                                     "mask" "got 0xa5 want 0x00" dir)
-           (check-one-poison-canary cl harness rt-obj ops-c
-                                    "y[j] = ampk_relu_f32(xv);"
-                                    "if (xv > 0.0f) y[j] = xv;"
+           (check-one-poison-canary cl harness rt-obj ops-c unary
+                                    (cat "if (op == AMPK_OP_RELU) { for (uint32_t j = 0u; j < ii[0]; j++) "
+                                         "if (in[j] > 0.0f) out[j] = in[j]; rc = AMPK_OK; } else " unary)
                                     "r2" "got 0xa5a5a5a5 want 0x00000000" dir))))
 
   ;; Run diff-ops (plus negative/FIFO/hostile-bounds/0xA5-poison-canary checks), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
@@ -508,7 +509,9 @@
                         (has-gcc bool) (is-linux bool) (cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str))
     -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
     (let* ((dv (cat dir "/diff_vectors.txt"))
-           (fneg (run-diff-negatives eubin dir))
+           (leaf (run-pass "speech direct leaf ABI" (list ebin "leaf-checks")))
+           (_leaf (if (car leaf) (print (cdr leaf)) nil))
+           (fneg (fx+ (if (car leaf) 0 1) (run-diff-negatives eubin dir)))
            (fpoi (run-poison-canaries cl harness rt-obj whisper-c ops-c dir))
            (rd1 (run-pass "speech diff-ops clang" (list ebin "diff-ops" dv)))
            (rd2 (run-pass "speech diff-ops ubsan" (list eubin "diff-ops" dv)))
