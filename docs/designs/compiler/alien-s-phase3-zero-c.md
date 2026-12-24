@@ -170,11 +170,11 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
      never candidate module declarations. It separates typed **ABI infrastructure imports**
      (`env.__linear_memory` with validated memory limits and non-shared flag, mutable `i32`
      `env.__stack_pointer` when framed per
-     [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2662-L2665) (lines 2662-2665), and
+     [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2791-L2794) (lines 2791-2794), and
      `env.__indirect_function_table` `funcref` strictly under `--allow-extern-c`) from **foreign function
      imports** validated by name, kind, and full Wasm signature against `--allow-extern-c`. It runs a
      **direct-call-graph SCC check** on decoded function bodies (rejecting direct recursion unless
-     `--allow-bounded-recursion` certifies depth `<= N + 1` and shadow-stack bytes
+     `--allow-bounded-recursion` certifies `<= N + 2` frames per recursive SCC and shadow-stack bytes
      `<= --max-stack-bytes`), restricts all `global.set` writes to `env.__stack_pointer` strictly to
      verified balanced prologue/epilogue frame transitions, audits internal element segments,
      default-denies all indirect calls (`call_indirect` and `return_call_indirect`, cf.
@@ -207,9 +207,10 @@ capabilities:
   (`32` or `64`), the prologue reserves the fixed frame and then rounds the 16-byte-aligned stack pointer
   down directly: `and rsp, -A` (with unaligned `rbp` frame anchor) on x86-64, **`mov x9, sp; and sp, x9,
   #-A`** (encoded as `add x9, sp, #0; and sp, x9, #-A`, or `sub x9, sp, #F; and sp, x9, #-A` when folding
-  fixed frame `F`, with unaligned `x29` frame anchor) on AArch64, and on `wasm32-none`
-  ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L1885-L1901) (lines 1885-1901) and
-  [`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2400-L2406) (lines 2400-2406)) saving
+  fixed frame `F`, with unaligned `x29` frame anchor) on AArch64, and on `wasm32-none` (over-aligned
+  prologue and epilogue shapes audited by
+  [`tools/ir_verify/xa_irv_wasm_fs.aln`](../../../tools/ir_verify/xa_irv_wasm_fs.aln#L1436-L1459) (lines 1436-1459) and
+  [`tools/ir_verify/xa_irv_wasm_fs.aln`](../../../tools/ir_verify/xa_irv_wasm_fs.aln#L1474-L1479) (lines 1474-1479)) saving
   `old_sp` in a Wasm local, forming `aligned_sp = (old_sp - fsz) & -A`, and restoring
   `env.__stack_pointer = old_sp` directly in the epilogue. Across all three targets, for every incoming
   16-byte-aligned `sp`, rounding down adds `0 .. (A - 16)` bytes of padding (exactly matching the
@@ -635,16 +636,17 @@ section plumbing), `--allow-fp-simd`.
    capping user ABI words at `<= 15`, and forbidding `(leaf-addr ...)` on SCC members. Verifies a single
    guarded entry, exact `depth + 1` flow on every recursive edge, and zero re-entrancy. On native targets,
    computes whole-entry worst-case stack use along the collapsed call graph from every certified root:
-   `root_caller_prefix + wrapper_frame + (N + 1) * max_scc_frame + max_downstream_stack <= stack_budget`
-   (default `64 KiB`, overridable with `--max-stack-bytes <B>` passed to both compiler and
+   `root_caller_prefix + wrapper_frame + (N + 2) * max_scc_frame + max_downstream_stack <= stack_budget`
+   (`N + 2` frames: live depths `0..N` plus the trapping activation at depth `N + 1`, whose prologue runs
+   before the guard; default `64 KiB`, overridable with `--max-stack-bytes <B>` passed to both compiler and
    `alien-ir-verify --strict-unpriv --allow-bounded-recursion --max-stack-bytes <B>`), charging outgoing
    stack args, `A - 16` over-alignment padding (matching `S3-1`'s `and rsp, -A` / `mov x9, sp; and sp,
    x9, #-A`), failure/trap paths, and downstream SCCs; opaque `extern-c` / `extern-leaf` / `call-fn-ptr`
    edges are rejected inside a certified stack-budget graph unless supplied with a separately trusted
-   stack bound. On `wasm32-none`
-   ([`src/be/wasm/xa_be_wasm_vec_c.aln`](../../../src/be/wasm/xa_be_wasm_vec_c.aln#L2367-L2401) (lines 2367-2401)),
-   `xa_irv_wasm_fs.aln` certifies **two separate bounds**: activation depth (`<= N + 1` calls across the
-   SCC, noting native Wasm engine call-stack capacity is host-dependent) and linear-memory shadow-stack
+   stack bound. On `wasm32-none`,
+   [`tools/ir_verify/xa_irv_wasm_fs.aln`](../../../tools/ir_verify/xa_irv_wasm_fs.aln#L2459-L2486) (lines 2459-2486)
+   certifies **two separate bounds**: activation depth (`<= N + 2` frames per recursive SCC, including the
+   trapping one, noting native Wasm engine call-stack capacity is host-dependent) and linear-memory shadow-stack
    bytes (`<= --max-stack-bytes <B>` against the integrator's linear-stack reservation).
 5. **Target-Width `usize`/`isize` and Overlap-Safe Byte-Slice Bulk Ops:**
    `usize`/`isize` lower to `u64`/`i64` (native) and `u32`/`i32` (`wasm32-none`; `size_t`/`ptrdiff_t` in
