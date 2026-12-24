@@ -594,16 +594,17 @@
   (def- quad4-x2-no0-fn ((mo i64)) -> i64
     (quad4-x2-no0 mo))
 
-  ;; 4-stream interleaved 2-symbol round for depth == 9 (constant shift 55 -> 0 `and 2047`, 0 accumulator spills, 4x ILP).
+  ;; 4-stream rolling 2-ahead interleaved 2-symbol round for depth == 9 (inlines into quad4-batch-d9 with 0-BCE,
+  ;; cuts peak live table entries from 4 to 2 -> eliminates eE0/od stack spills without touching quad4-batch!).
   (defmacro decode-quad-x1-2-d9 (table out bA bC bD bE oa oc od oe off bA2 bC2 bD2 bE2 nout body)
     `(let* ((eA0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bA 55)))) (bA1# (u64-shl ,bA (u64-or eA0# 0)))
             (eC0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bC 55)))) (bC1# (u64-shl ,bC (u64-or eC0# 0)))
-            (eD0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bD 55)))) (bD1# (u64-shl ,bD (u64-or eD0# 0)))
-            (eE0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bE 55)))) (bE1# (u64-shl ,bE (u64-or eE0# 0)))
             (eA1# (i32-vec-ref ,table (u64-to-fx (u64-shr bA1# 55)))) (,bA2 (u64-shl bA1# (u64-or eA1# 0)))
             ((o1# !u8-vec) (u8-vec-set-u16 ,out ,(if (= off 0) oa `(fx+ ,oa ,off)) (fxor (fxshr eA0# 8) (fxand eA1# 65280))))
+            (eD0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bD 55)))) (bD1# (u64-shl ,bD (u64-or eD0# 0)))
             (eC1# (i32-vec-ref ,table (u64-to-fx (u64-shr bC1# 55)))) (,bC2 (u64-shl bC1# (u64-or eC1# 0)))
             ((o2# !u8-vec) (u8-vec-set-u16 o1# ,(if (= off 0) oc `(fx+ ,oc ,off)) (fxor (fxshr eC0# 8) (fxand eC1# 65280))))
+            (eE0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bE 55)))) (bE1# (u64-shl ,bE (u64-or eE0# 0)))
             (eD1# (i32-vec-ref ,table (u64-to-fx (u64-shr bD1# 55)))) (,bD2 (u64-shl bD1# (u64-or eD1# 0)))
             ((o3# !u8-vec) (u8-vec-set-u16 o2# ,(if (= off 0) od `(fx+ ,od ,off)) (fxor (fxshr eD0# 8) (fxand eD1# 65280))))
             (eE1# (i32-vec-ref ,table (u64-to-fx (u64-shr bE1# 55)))) (,bE2 (u64-shl bE1# (u64-or eE1# 0)))
@@ -1082,8 +1083,13 @@
                         (dstart (i32-vec-ref fs1 279)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fs1 21 0 0 0 0 0 hs-clean)
-                     ;; For depth == 9, keep < 24 KiB single-use blocks on quad4-x1-d9 (skipping X2 table build) while >= 24 KiB blocks build X2.
-                     (let* ((want-x2 (and (fx>= n 4096) (or (fx= fmt 0) (and (or (not (fx= depth 9)) (fx>= n 24576)) (fx< r 134217720)))))
+                     ;; For depth == 9, build X2 only when avg code length <= 5.0 bits/sym (8*k <= 5*n) and n >= 24 KiB
+                     ;; (keeps huff_heavy >= 1.28x on X2 while routing high-entropy Parquet int64/zstd:i/j to quad4-x1-d9).
+                     (let* ((want-x2 (and (fx>= n 4096)
+                                          (or (fx= fmt 0)
+                                              (and (or (not (fx= depth 9))
+                                                       (and (fx>= n 24576) (fx<= (fxshl k 3) (fx* n 5))))
+                                                   (fx< r 134217720)))))
                             (nhs (fxor depth (fxor 32 (if want-x2 80 0)))))
                        (stamp-hdr-wksp fs1 0 kind fmt dstart (fx+ hs k) n nhs)))))
                 (t
@@ -1091,7 +1097,10 @@
                        (has-x2 (fx> (fxand hs-clean 16) 0)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fscr 21 0 0 0 0 0 hs-clean)
-                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048) (or (fx= fmt 0) (fx< r 134217720))))
+                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048)
+                                          (or (fx= fmt 0)
+                                              (and (or (not (fx= depth 9)) (fx<= (fxshl k 3) (fx* n 5)))
+                                                   (fx< r 134217720)))))
                             (nhs (if want-x2 (fxor depth 80) hs-clean)))
                        (stamp-hdr-wksp fscr 0 kind fmt hs (fx+ hs k) n nhs))))))))))))
 

@@ -790,29 +790,28 @@
              (let ((wu (f64->bits winf)))
                (cond
                  ((u64< wu 8192)
-                  (let* ((step (u64->fx (u64-shr wu 6)))
-                         (sh (u64->fx (u64-and wu 63)))
+                  (let* ((stepu (u64-shr wu 6))
                          (smask (f64->bits maskf))
-                         (nv1u (u64-xor (f64->bits pv) (u64-and (u64-shl w0 sh) smask)))
+                         (nv1u (u64-xor (f64->bits pv) (u64-and (u64-shl w0 wu) smask)))
                          (nv1 (bits->f64 nv1u))
-                         (w1 (u64-shr w0 step)))
-                    (if (and (fx<= step 28) (fx<= (fx+ i 2) n) (fx= (u64->fx (u64-and w1 7)) 2))
-                      (let* ((nv2u (u64-xor nv1u (u64-and (u64-shl w1 sh) smask)))
+                         (w1 (u64-shr w0 stepu)))
+                    (if (and (u64<= stepu 28) (fx<= (fx+ i 2) n) (fx= (u64->fx (u64-and w1 7)) 2))
+                      (let* ((nv2u (u64-xor nv1u (u64-and (u64-shl w1 wu) smask)))
                              (nv2 (bits->f64 nv2u))
-                             (w2 (u64-shr w1 step)))
-                        (if (and (fx<= step 19) (fx<= (fx+ i 3) n) (fx= (u64->fx (u64-and w2 7)) 2))
-                          (let* ((nv3 (bits->f64 (u64-xor nv2u (u64-and (u64-shl w2 sh) smask))))
+                             (w2 (u64-shr w1 stepu)))
+                        (if (and (u64<= stepu 19) (fx<= (fx+ i 3) n) (fx= (u64->fx (u64-and w2 7)) 2))
+                          (let* ((nv3 (bits->f64 (u64-xor nv2u (u64-and (u64-shl w2 wu) smask))))
                                  (t1 (fx+ tv d)) (t2 (fx+ t1 d)) (t3 (fx+ t2 d))
                                  ((v3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set vso (fx+ i 2) nv3) (fx+ i 1) nv2) i nv1))
                                  ((ts3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tso (fx+ i 2) t3) (fx+ i 1) t2) i t1)))
-                            (gorilla-dec-go v3 ts3 chunk n (fx+ i 3) (fx+ p (fx+ step (fxshl step 1))) t3 d chunks nv3 maskf winf stopci))
+                            (gorilla-dec-go v3 ts3 chunk n (fx+ i 3) (fx+ p (u64->fx (u64+ stepu (u64-shl stepu 1)))) t3 d chunks nv3 maskf winf stopci))
                           (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d))
                                  ((v2 !f64-vec) (f64-vec-set (f64-vec-set vso (fx+ i 1) nv2) i nv1))
                                  ((ts2 !i64-vec) (i64-vec-set (i64-vec-set tso (fx+ i 1) t2) i t1)))
-                            (gorilla-dec-go v2 ts2 chunk n (fx+ i 2) (fx+ p (fxshl step 1)) t2 d chunks nv2 maskf winf stopci))))
+                            (gorilla-dec-go v2 ts2 chunk n (fx+ i 2) (fx+ p (u64->fx (u64-shl stepu 1))) t2 d chunks nv2 maskf winf stopci))))
                       (let ((t1 (fx+ tv d)))
                         (gorilla-dec-go (f64-vec-set vso i nv1) (i64-vec-set tso i t1)
-                                        chunk n (fx+ i 1) (fx+ p step) t1 d chunks nv1 maskf winf stopci)))))
+                                        chunk n (fx+ i 1) (fx+ p (u64->fx stepu)) t1 d chunks nv1 maskf winf stopci)))))
                  ((u64>= wu 16384) (dec-err -1))
                  (t
                   (let ((step (u64->fx (u64-and (u64-shr wu 6) 127)))
@@ -1022,13 +1021,25 @@
   (def- str-list-to-vec ((xs (list str)) (i i64) (out (!vec str))) -> (vec str)
     (if (null xs) out (str-list-to-vec (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
 
-  ;; Copies tail-ts[0..m) into out[dst..dst+m) (unit-step AVX-512 vectorizable copy with zero ta offset!).
-  (def- copy-tail-iv ((out !i64-vec) (src i64-vec) (dst i64) (k i64) (m i64)) -> !i64-vec
-    (if (fx>= k m) out (copy-tail-iv (i64-vec-set out (fx+ dst k) (i64-vec-ref src k)) src dst (fx+ k 1) m)))
+  ;; Zero-BCE unit-step AVX-512 vectorizable inner copy for tail-ts[0..m) -> out[dst..dst+m).
+  (def- copy-tail-iv-loop ((out !i64-vec) (src i64-vec) (dst i64) (k i64) (m i64)) -> !i64-vec
+    (if (fx>= k m) out (copy-tail-iv-loop (i64-vec-set out (fx+ dst k) (i64-vec-ref src k)) src dst (fx+ k 1) m)))
 
-  ;; Copies tail-vs[0..m) into out[dst..dst+m) (unit-step AVX-512 vectorizable copy with zero ta offset!).
+  ;; Dominating 0-BCE preheader proving 0 <= k <= m <= len(src) and dst+m <= len(out) for copy-tail-iv-loop.
+  (def- copy-tail-iv ((out !i64-vec) (src i64-vec) (dst i64) (k i64) (m i64)) -> !i64-vec
+    (if (or (fx< k 0) (fx< m k) (fx< dst 0) (fx> m (i64-vec-len src)) (fx> (fx+ dst m) (i64-vec-len out)))
+      out
+      (copy-tail-iv-loop out src dst k m)))
+
+  ;; Zero-BCE unit-step AVX-512 vectorizable inner copy for tail-vs[0..m) -> out[dst..dst+m).
+  (def- copy-tail-fv-loop ((out !f64-vec) (src f64-vec) (dst i64) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) out (copy-tail-fv-loop (f64-vec-set out (fx+ dst k) (f64-vec-ref src k)) src dst (fx+ k 1) m)))
+
+  ;; Dominating 0-BCE preheader proving 0 <= k <= m <= len(src) and dst+m <= len(out) for copy-tail-fv-loop.
   (def- copy-tail-fv ((out !f64-vec) (src f64-vec) (dst i64) (k i64) (m i64)) -> !f64-vec
-    (if (fx>= k m) out (copy-tail-fv (f64-vec-set out (fx+ dst k) (f64-vec-ref src k)) src dst (fx+ k 1) m)))
+    (if (or (fx< k 0) (fx< m k) (fx< dst 0) (fx> m (f64-vec-len src)) (fx> (fx+ dst m) (f64-vec-len out)))
+      out
+      (copy-tail-fv-loop out src dst k m)))
 
   ;; Zero-copy multi-chunk Gorilla decoder: allocates ONE (tso, vso) of length total and decodes every chunk
   ;; in chunks directly in place (returns status 1 ok, 0 retry per-chunk on BigInt escape, <0 error).

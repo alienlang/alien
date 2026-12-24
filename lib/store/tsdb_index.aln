@@ -121,13 +121,28 @@
   (def labels-key ((xs (list Label))) -> str
     (key-loop xs (strbuf-new 64)))
 
-  ;; Fast 4-byte label lookup with pre-loaded u32 word (eliminates repeated bytes-u32-at on name inside loop).
+  ;; Fast 4x-unrolled 4-byte label lookup with pre-loaded u32 word (zero recursion on 1..4-label Prometheus series).
   (def- labels-get-4 ((xs (list Label)) (w4 i64)) -> str
     (if (null xs) ""
-      (let* ((l (car xs)) (ln (label-name l)))
-        (if (and (fx= (len ln) 4) (fx= (bytes-u32-at ln 0) w4))
-          (label-value l)
-          (labels-get-4 (cdr xs) w4)))))
+      (let* ((l0 (car xs)) (n0 (label-name l0)))
+        (if (and (fx= (len n0) 4) (fx= (bytes-u32-at n0 0) w4))
+          (label-value l0)
+          (let ((r1 (cdr xs)))
+            (if (null r1) ""
+              (let* ((l1 (car r1)) (n1 (label-name l1)))
+                (if (and (fx= (len n1) 4) (fx= (bytes-u32-at n1 0) w4))
+                  (label-value l1)
+                  (let ((r2 (cdr r1)))
+                    (if (null r2) ""
+                      (let* ((l2 (car r2)) (n2 (label-name l2)))
+                        (if (and (fx= (len n2) 4) (fx= (bytes-u32-at n2 0) w4))
+                          (label-value l2)
+                          (let ((r3 (cdr r2)))
+                            (if (null r3) ""
+                              (let* ((l3 (car r3)) (n3 (label-name l3)))
+                                (if (and (fx= (len n3) 4) (fx= (bytes-u32-at n3 0) w4))
+                                  (label-value l3)
+                                  (labels-get-4 (cdr r3) w4)))))))))))))))))
 
   ;; Fast 8-byte label lookup with pre-loaded u64 word in f64 (eliminates repeated bytes-u64-at on name inside loop).
   (def- labels-get-8 ((xs (list Label)) (w8f f64)) -> str
