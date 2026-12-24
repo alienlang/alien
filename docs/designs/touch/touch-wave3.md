@@ -1,7 +1,7 @@
 # AlienTouch Wave 3: Widgets, Platform Services, and Direct ARM64 AOT
 
-**Status:** Reviewed contract (Opus + Neon `APPROVE` ). **Landed on `main` :** Milestone 1 Direct Native ARM64 AOT codegen & Mach-O/ELF64 writers ([`lib/touch/aot_arm64.aln`](../../../lib/touch/aot_arm64.aln), [`examples/touch/emit_arm64.aln`](../../../examples/touch/emit_arm64.aln) , [`bench/touch/bench_aot_arm64.aln`](../../../bench/touch/bench_aot_arm64.aln) ), Milestone 2 C/Pure/iOS profile & `AM_SLAB_WIDGET` runtime (`a85befd19`),
-and Milestone 3 Android Wave 3 host/reconciler (`a9e83f2da`).
+**Status:** Reviewed contract (Opus + Neon `APPROVE` ). **Landed on `main` :** Milestone 1 Direct Native ARM64 AOT codegen & Mach-O/ELF64 writers ([`lib/touch/aot_arm64.aln`](../../../lib/touch/aot_arm64.aln), [`examples/touch/emit_arm64.aln`](../../../examples/touch/emit_arm64.aln) , [`bench/touch/bench_aot_arm64.aln`](../../../bench/touch/bench_aot_arm64.aln) ), Milestone 2 C/Pure/iOS profile & `AM_SLAB_WIDGET` runtime (`11b9f62c8`),
+and Milestone 3 Android Wave 3 host/reconciler (`43c8273a7`).
 **Boundary:** Opt-in `touch` only (`lib/touch/`, `ext/touch/`, `tests/touch/`, `examples/touch/`, `bench/touch/`). Zero changes to `src/`, embedded stdlib, or default binaries; extends the [base design](../../touch-internals.md#8-phased-implementation-plan-4-implementation-phases--review-gate).
 
 ---

@@ -9,8 +9,8 @@
 
 ### 1.1 Architectural Thesis
 
-- Playground v2 (`3cdc6cc5b`) runs six pure-Alien Wasm engines (`alien_touch_vm_dev.wasm`, `alien_touch_compiler.wasm`, `alienpic_backend.wasm`, `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`) glued by ad-hoc JS.
-- AlienOS (`1adeddfa7`, `examples/alien_os/`) is a pure-Alien (`--caps none`) capability/actor microkernel (`alien_os.wasm`, ~283 KiB gzipped: domains, supervision trees, `ObjectTable` epochs, attenuated `CapTable` slots, `ERR_MOVED` linear IPC, gated RamFS, crash reclamation). Hosting the Playground on it yields:
+- Playground v2 (`b52315d3d`) runs six pure-Alien Wasm engines (`alien_touch_vm_dev.wasm`, `alien_touch_compiler.wasm`, `alienpic_backend.wasm`, `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`) glued by ad-hoc JS.
+- AlienOS (`b77bb6568`, `examples/alien_os/`) is a pure-Alien (`--caps none`) capability/actor microkernel (`alien_os.wasm`, ~283 KiB gzipped: domains, supervision trees, `ObjectTable` epochs, attenuated `CapTable` slots, `ERR_MOVED` linear IPC, gated RamFS, crash reclamation). Hosting the Playground on it yields:
 
 1. **Authoritative in-Wasm kernel** over `lib/os/service.aln` + `lib/os/ref*.aln` exporting ONLY `os_k_boot`, `os_k_exec`, `os_k_read` (Section 3.2).
 2. **Capability-enforced AI**: `dom:alienai` starts read-only (`ZERO WRITE`, `ZERO GRANT`, `ZERO REVOKE`, `ZERO IPC`); approved `like_post` consumes a `workbench`-derived `CAP_FLAG_ONESHOT` (`flags=1`) cap on `o_db` scoped to `/dev/db/tx` (atomic CAS `fs_write` in `alien_os.wasm`); `draft_caption` consumes a one-shot `W` cap on `o_ui` (`/dev/ui/composer`), never minting `o_db` `WRITE` (Section 4.4).

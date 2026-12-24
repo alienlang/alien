@@ -5,7 +5,7 @@ Run from a Linux checkout with a rebuilt Alien compiler and tools:
 ```sh
 set -eu
 scratch=$(mktemp -d)
-base=1e34079a3869cad2c4de9e6e1609cde43f51c828
+base=9959b17d9e0f8486323d0486090ecaa1871f4eba
 ORACLE_DIR="$scratch/oracle"
 ORACLE_TAR="$scratch/oracle.tar"
 if [ -e "$ORACLE_DIR" ]; then

@@ -153,7 +153,7 @@ All `9` theorems cover `lib/jpeg_thumb_geom.aln` and `lib/media_tile_geom.aln`, 
 
 ### 6.1 Hard Non-Loosening Byte Ceilings (`--wasm-strip --wasm-compact`, `--target wasm32-web`)
 
-- **Hard caps from W13-A (never looser than Wave 12 baseline `630f5e85b`):** `alien_media_decode.wasm` `<= 789,414 B` raw / `<= 302,273 B` `gzip -9n` (W13-D stretch `<= 680,000 B` / `<= 261,120 B` (`255 KiB`)); `alien_media_full.wasm` `<= 1,423,193 B` raw / `<= 553,989 B` `gzip -9n` (stretch `<= 1,220,000 B` / `<= 460,800 B` (`450 KiB`)).
+- **Hard caps from W13-A (never looser than Wave 12 baseline `f6f359c4e`):** `alien_media_decode.wasm` `<= 789,414 B` raw / `<= 302,273 B` `gzip -9n` (W13-D stretch `<= 680,000 B` / `<= 261,120 B` (`255 KiB`)); `alien_media_full.wasm` `<= 1,423,193 B` raw / `<= 553,989 B` `gzip -9n` (stretch `<= 1,220,000 B` / `<= 460,800 B` (`450 KiB`)).
 - **Monotonic tightening:** every ratchet update in `tests/media/wasm_parity_test.aln` takes `min(previous_ratchet, hard_ceiling, measured + slack)` independently for raw and `gzip -9n`. Missing `gzip` prints `[SKIP]` locally but CANNOT certify the compressed gate (`gzip` required before landing).
 
 ### 6.2 Emitted-Wasm Reachability Audit & Wave Plan
