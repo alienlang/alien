@@ -78,7 +78,8 @@ int64_t adm_s_seal_pack_seg_hdr(uint8_t *req_base, int64_t req_len, const uint8_
 int64_t adm_s_seal_pack_frame_req(const uint8_t *frame_base, int64_t frame_len, const int64_t *meta, uint8_t *req_base, int64_t req_len);
 int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);
 int64_t adm_s_admit_check(int64_t cur_s, int64_t add_s, int64_t max_s, int64_t cur_b, int64_t add_b, int64_t budget);
-int64_t adm_s_mapped_collect_staged(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, uint8_t *out_base, int64_t out_len);
+int64_t adm_s_revoke_plan(int64_t rpc, int64_t rc, int64_t strict);
+int64_t adm_s_next_staged(const uint8_t *segs_base, int64_t segs_len, int64_t start);
 int64_t adm_s_vec_check_retired(const uint8_t *segs_base, int64_t segs_len, const uint8_t *ret_id_base, int64_t ret_id_len, const uint8_t *exp_old, int64_t exp_old_len);
 int64_t adm_s_open_can_defer(int64_t flags, const int64_t *vals);
 int64_t adm_s_vec_heap_budget_check(int64_t fsz, int64_t max_b, int64_t res_b, int64_t ret_b, int64_t *out);

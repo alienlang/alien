@@ -278,7 +278,7 @@
                      (r8b (if (fx= r8 0) (run-w11m-rot-check root wd cc hc-obj) r8))
                      (r8c (if (fx= r8b 0) (run-w12v-scan-check root wd cc hc-obj) r8b))
                      (r9 (if (fx= r8c 0) (run-w6a-r3-cabi-check root wd cc) r8c)))
-                r9))))))))
+                (if (fx= r9 0) (run-revoke-checks root wd cc) r9)))))))))
 
 ;; Build Pure-Alien C-ABI driver source verifying adm_store_destroy_name no-valid-slot durability gating.
 (def- wave5a-store-drv-src () -> str
@@ -1669,7 +1669,8 @@
        "  free(mo);\n"
        "  uint8_t ms[2*224]; memset(ms,0,sizeof(ms)); ms[0]=1; memcpy(ms+1,\"imp-1\",5); memcpy(ms+97,\"stg-1\",5); wr64(ms+200,77);\n"
        "  ms[224]=1; memcpy(ms+225,\"imp-2\",5); wr64(ms+224+200,77); wr64(ms+224+208,4096);\n"
-       "  uint8_t stg[96]={0}; if(adm_s_mapped_collect_staged(ms,sizeof(ms),2,NULL,0)!=1 || adm_s_mapped_collect_staged(ms,sizeof(ms),2,stg,96)!=1 || strcmp((char*)stg,\"stg-1\")!=0) return 116;\n"
+       "  if(adm_s_next_staged(ms,sizeof(ms),0)!=0 || adm_s_next_staged(ms,sizeof(ms),1)!=-1 ||\n"
+       "     strcmp((char*)ms+97,\"stg-1\")!=0) return 116;\n"
        "  if(adm_s_mapped_find_sid(ms,sizeof(ms),2,77,0)!=0 || adm_s_mapped_find_sid(ms,sizeof(ms),2,77,2)!=1) return 116;\n"
        "  if(adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,(const uint8_t*)\"imp-1\",5)!=1 || adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,(const uint8_t*)\"other\",5)!=0 || adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,(const uint8_t*)\"\",0)!=0 || adm_s_vec_check_retired(ms,sizeof(ms),NULL,0,(const uint8_t*)\"\",0)!=0 || adm_s_vec_check_retired(ms,sizeof(ms),NULL,0,NULL,0)!=1 || adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,NULL,0)!=1 || adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,NULL,5)!=0 || adm_s_vec_check_retired(ms,sizeof(ms),(const uint8_t*)\"imp-1\",5,(const uint8_t*)\"imp-1\",-1)!=0) return 117;\n"
        "  int64_t dv[9]={0,2,1,10,3,10,10,11,36};\n"
@@ -2316,6 +2317,193 @@
         (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] w6a_r3_cabi_drv"))
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] w6a_r3_cabi_drv run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Interpose mapping, revoke and unlink calls. Keep the real RPC, row writes and quarantine tables.
+(def- revoke-probe ((core str)) -> str
+  (cat "#define alien_ext_bytes_force_revoke_tag probe_force\n"
+       "#define alien_ext_bytes_unpin probe_unpin\n"
+       "#define alien_ext_bytes_revoke probe_revoke\n"
+       "#define alien_ext_bytes_va_reserve probe_reserve\n"
+       "#define alien_ext_bytes_register probe_register\n"
+       "#define adm_store_handle_mmap_segment probe_map\n"
+       "#define adm_store_vec_unlink_staged probe_unlink\n" core "\n"
+       "static AdmShell sh;\n"
+       "static AdmMappedSegEntry rows[449];\n"
+       "static AdmDbHandle db = { .shell=&sh, .mapped_segs=rows, .mapped_seg_cap=448, .db_incarnation_tag=71 };\n"
+       "static int result, calls, unpins, unlinks, bad, token = 17;\n"
+       "int32_t probe_reserve(uint64_t n, uint64_t *id) {\n"
+       "  *id = n;\n"
+       "  return 0;\n}\n"
+       "AdmStatus probe_map(AdmStoreHandle *h, const char *name, uint64_t n, int k, void **p, size_t *len) {\n"
+       "  if (h != &db.store_h || !name || k != 2) ++bad;\n"
+       "  *p = rows;\n"
+       "  *len = n;\n"
+       "  return ADM_OK;\n}\n"
+       "int64_t probe_register(const void *p, size_t n, uint64_t tag, uint32_t mode, uint64_t id) {\n"
+       "  if (p != rows || n != 8 || tag != 71 || mode != 1 || id != n) ++bad;\n"
+       "  return token;\n}\n"
+       "static int64_t attach(int64_t eh, const void *name, int64_t n, int64_t tok, void *p, int64_t cap) {\n"
+       "  if (eh != 1 || !name || n != 1 || tok != token || cap < 21) ++bad;\n"
+       "  memset(p, 0, 21);\n"
+       "  return 21;\n}\n"
+       "int32_t probe_force(uint64_t tag, uint32_t flags) {\n"
+       "  if (tag != 71 || flags != 1 || unlinks) ++bad;\n"
+       "  ++calls;\n"
+       "  return result;\n}\n"
+       "int32_t probe_unpin(int64_t tok) {\n"
+       "  if (tok != token || calls) ++bad;\n"
+       "  ++unpins;\n"
+       "  return 0;\n}\n"
+       "int32_t probe_revoke(int64_t tok) {\n"
+       "  if (tok != token || unpins != 1) ++bad;\n"
+       "  ++calls;\n"
+       "  return result;\n}\n"
+       "void probe_unlink(AdmStoreHandle *h, const char *name) {\n"
+       "  if (h != &db.store_h || calls != 1 || result || strcmp(name, unlinks ? \"last\" : \"first\")) ++bad;\n"
+       "  ++unlinks;\n}\n"
+       "static int blocked(void) {\n"
+       "  const char *n = db.store_h.enc_name;\n"
+       "  return unmap_quarantine_is_edition_blocked(n, \"e\") +\n"
+       "         adm_store_is_unmap_quarantined(&sh.store, n, \"e\");\n}\n"
+       "static int check(void) {\n"
+       "  sh.owner_tid = pthread_self();\n"
+       "  sh.use_r1_direct = sh.direct_caller_mode = sh.thread_running = true;\n"
+       "  if (pthread_mutex_init(&sh.store.mu, NULL)) return 2;\n"
+       "  strcpy(db.store_h.ed_id, \"e\");\n"
+       "  strcpy(db.store_h.enc_name, \"a\");\n"
+       "  if (!db_record_mapped_entry(&db, 1, \"a\", \"first\", 1, 8, 17) ||\n"
+       "      !db_record_mapped_entry(&db, 2, \"b\", \"foreign\", 2, 8, 18) ||\n"
+       "      !db_record_mapped_entry(&db, 1, \"c\", NULL, 3, 8, 19)) return 3;\n"
+       "  rows[447] = rows[448] = rows[0];\n"
+       "  strcpy(rows[447].stage_name, \"last\");\n"
+       "  const uint8_t *p = (const uint8_t *)rows;\n"
+       "  if (adm_s_next_staged(p, 224, 0) != 0) return 4;\n"
+       "  if (adm_s_next_staged(p, 223, 0) != -1 || adm_s_next_staged(p, 224, -1) != -1) return 5;\n"
+       "  if (adm_s_next_staged(p, sizeof(rows), 1) != 447) return 6;\n"
+       "  if (adm_s_next_staged(p, sizeof(rows), 448) != -1) return 7;\n"
+       "  if (adm_s_revoke_plan(-5, 0, 0) != -21) return 8;\n"
+       "  if (adm_s_revoke_plan(0, 0, 1)) return 9;\n"
+       "  if (adm_s_revoke_plan(0, -2, 0) != -1) return 10;\n"
+       "  if (adm_s_revoke_plan(0, -2, 1) != -21) return 11;\n"
+       "  if (adm_s_revoke_plan(0, -13, 0) != -21) return 12;\n"
+       "  atomic_store(&db.mapped_seg_count, 448);\n"
+       "  if (ext_db_force_revoke_all(&db) || calls != 1 || unlinks != 2 || unpins || bad || blocked() ||\n"
+       "      atomic_load(&db.mapped_seg_count)) return 13;\n"
+       "  calls = unlinks = 0;\n"
+       "  atomic_store(&db.mapped_seg_count, 3);\n"
+       "  result = -2;\n"
+       "  if (ext_db_force_revoke_all(&db) != -21 || calls != 1 || unlinks || bad || blocked() != 2 ||\n"
+       "      atomic_load(&db.mapped_seg_count)) return 14;\n"
+       "  strcpy(db.store_h.enc_name, \"b\");\n"
+       "  calls = 0;\n"
+       "  atomic_store(&db.mapped_seg_count, 3);\n"
+       "  const uint8_t *key = (const uint8_t *)\"a\";\n"
+       "  if (db_revoke_mapped_seg_by_name(&db,key,1) != -21 || blocked() || unlinks || calls != 1 || bad ||\n"
+       "      atomic_load(&db.mapped_seg_count) != 3) return 15;\n"
+       "  calls = unpins = 0;\n"
+       "  result = -13;\n"
+       "  if (db_revoke_mapped_seg_by_name(&db,key,1) != -21 || blocked() != 2 || unlinks || bad) return 16;\n"
+       "  calls = unpins = result = 0;\n"
+       "  if (db_revoke_mapped_seg_by_name(&db,key,1) || calls != 1 || unlinks != 1 || bad ||\n"
+       "      atomic_load(&db.mapped_seg_count) != 2 || rows[0].slot_tok != 19) return 17;\n"
+       "  sh.thread_running = false;\n"
+       "  calls = unpins = unlinks = 0;\n"
+       "  strcpy(db.store_h.enc_name, \"c\");\n"
+       "  ExtRevokeArg arg = { .slot_tok=17, .on_worker=true, .stage=\"\" };\n"
+       "  if (ext_revoke(&db,&arg) || calls != 1 || unlinks || bad || blocked()) return 18;\n"
+       "  arg.on_worker = false;\n"
+       "  if (ext_revoke(&db,&arg) != -21 || calls != 1 || blocked() != 2 || unlinks) return 19;\n"
+       "  if (ext_revoke(&db,&(ExtRevokeArg){0}) || calls != 1) return 20;\n"
+       "  sh.thread_running = true;\n"
+       "  calls = unpins = 0;\n"
+       "  token = 18;\n"
+       "  if (db_revoke_mapped_seg_by_name(&db,(const uint8_t *)\"b\",1) || unlinks || calls != 1 || bad) return 21;\n"
+       "  sh.r1_ckpt_attach_ext = attach;\n"
+       "  atomic_store(&db.mapped_seg_count, 448);\n"
+       "  for (int fail = 0; fail <= 1; ++fail) {\n"
+       "    calls = unpins = 0;\n"
+       "    result = -2 * fail;\n"
+       "    strcpy(db.store_h.enc_name, \"d\");\n"
+       "    int st = db_attach_mapped_seg_locked(&sh, &db, &db.store_h, 1, \"x\", 8, 2, true, NULL);\n"
+       "    if (st != (fail ? -21 : -11) || blocked() != 2 * fail || calls != 1 || unlinks || bad) return 22+fail;\n"
+       "  }\n"
+       "  pthread_mutex_destroy(&sh.store.mu);\n"
+       "  return 0;\n}\n"
+       "int main(void) {\n"
+       "  int rc = check();\n"
+       "  printf(\"revoke %d\\n\", rc);\n"
+       "  return rc != 0;\n}\n"))
+
+;; Pin the first divergent check for each leaf or adapter mutation, including strict versus tracked failures.
+(def- revoke-leaf-mutants () -> (list (vec str))
+  (list (vec "(u< i 448)" "(u< i 447)" "6")
+        (vec "(u< i 448)" "(u<= i 448)" "7")
+        (vec "(> (+ base 224) (len segs))" "(>= (+ base 224) (len segs))" "4")
+        (vec "(> (+ base 224) (len segs))" "(> (+ base 223) (len segs))" "5")
+        (vec "(= (at segs base) 1)" "(!= (at segs base) 0)" "6")
+        (vec "(!= (at segs (+ base 97)) 0)" "(>= (at segs (+ base 97)) 0)" "6")
+        (vec "(!= rpc 0) (return -21)" "(!= rpc 0) (return 0)" "8")
+        (vec "(= rc 0) (return 0)" "(= rc 0) (return -1)" "9")
+        (vec "(= rc -13)) -21 -1" "(= rc -13)) -21 0" "10")
+        (vec "(!= strict 0)" "(= strict 2)" "11")
+        (vec "(= rc -13)" "(= rc -12)" "12")))
+
+;; Exercise tag and token dispatch, publication, quarantine, worker bypass, and unlink ownership.
+(def- revoke-adapter-mutants () -> (list (vec str))
+  (list (vec "a->tag, ADM_EXT_BYTES_REVOKE_QUAR" "a->tag, 0" "13")
+        (vec "if (a->tag) return alien_ext" "if (!a->tag) return alien_ext" "13")
+        (vec "if (a->tag) atomic_store" "if (!a->tag) atomic_store" "13")
+        (vec "n * 224, i + 1" "n * 224, i + 2" "13")
+        (vec "db->db_incarnation_tag, .strict = true" "db->db_incarnation_tag, .strict = false" "14")
+        (vec "if (st || !db->mapped_segs)" "if (!db->mapped_segs)" "14")
+        (vec "plan == ADM_ERR_UNMAP_FAILED" "plan != 0" "15")
+        (vec "if (plan) return ADM_ERR_UNMAP_FAILED" "if (plan == -21) return ADM_ERR_UNMAP_FAILED" "15")
+        (vec "(void)alien_ext_bytes_unpin(a->slot_tok)" "(void)alien_ext_bytes_unpin(0)" "15")
+        (vec "a->stage && *a->stage" "a->stage && !*a->stage" "17")
+        (vec "if (a->on_worker)" "if (a->on_worker && !a->slot_tok)" "18")
+        (vec "adm_s_revoke_plan(rpc, rc," "adm_s_revoke_plan(rpc && !rc, rc," "19")
+        (vec "!a->tag && a->slot_tok <= 0" "!a->tag && a->slot_tok < 0" "20")
+        (vec "row->map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY" "row->map_kind != ADM_MAP_KIND_MANIFEST_SEG" "21")
+        (vec "marg.out_slot_tok, .strict = true" "marg.out_slot_tok, .strict = false" "23")
+        (vec "return st ? st : ADM_ERR_CAPACITY_EXCEEDED;" "return st ? st : ADM_ERR_BAD_ARG;" "22")))
+
+;; Rebuild just the mutated side. A missing anchor, compile error, crash or wrong diagnostic cannot count as a kill.
+(def- revoke-cases ((src str) (path str) (build (list str)) (link (list str)) (exe str) (ms (list (vec str))))
+      -> bool (!io !fs !fs-ro !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (pat (at m 0)) (want (at m 2)) (base (equal want "0")))
+      (if (and (not base) (not (fx= (len (s/split-str src pat)) 2)))
+        (progn (print-err (cat "[FAIL] missing or ambiguous revoke anchor: " pat)) nil)
+        (let* ((_ (write-file path (if base src (s/replace-all src pat (at m 1)))))
+               (b (sh/exec-cmd build ""))
+               (l (if (fx= (at b 0) 0) (sh/exec-cmd link "") b))
+               (r (if (fx= (at l 0) 0) (sh/exec-cmd (list exe) "") l)))
+          (if (and (fx= (at l 0) 0) (fx= (at r 0) (if base 0 1)) (equal (at r 1) (cat "revoke " want "\n")))
+            (revoke-cases src path build link exe (cdr ms))
+            (progn (print-err (cat "[FAIL] revoke " pat " expected " want ": " (at r 1) (at r 2))) nil)))))))
+
+;; Link against the full engine and reuse the unmutated POSIX object across all cases.
+(def- run-revoke-checks ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join root "ext/db_mobile/core")) (inc (cat "-I" dir))
+         (c (sh/path-join wd "revoke.c")) (obj (cat c ".o")) (posix (sh/path-join wd "revoke_posix.o"))
+         (src (sh/path-join wd "revoke.aln")) (leaf (cat src ".o")) (exe (sh/path-join wd "revoke"))
+         (cb (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" inc "-c" c "-o" obj))
+         (sb (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-alien-target)
+                   "-O2" "--file" src "--out-obj" leaf))
+         (objs (list obj posix (sh/path-join wd "profile_full_native.o") (sh/path-join wd "adm_store_leaf_s.o")
+                     (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_core_s.o")
+                     (sh/path-join wd "host_codec_native.o") "-pthread" "-lm" "-o" exe))
+         (cr (sh/exec-cmd (list cc "-std=c11" inc "-c" (sh/path-join dir "adm_store_posix.c") "-o" posix) ""))
+         (cm (revoke-adapter-mutants)) (sm (revoke-leaf-mutants)) (n (str (fx+ (len cm) (len sm))))
+         (probe (revoke-probe (read-file (sh/path-join dir "adm_core.c"))))
+         (normal (cons cc (cons (sh/path-join wd "adm_core_leaf_s.o") objs))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] revoke POSIX build: " (at cr 2))) 1))
+      ((not (revoke-cases probe c cb normal exe (list (vec "" "" "0")))) 1)
+      ((not (revoke-cases (read-file (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")) src sb
+                          (cons cc (cons leaf objs)) exe sm)) 1)
+      ((not (revoke-cases probe c cb normal exe cm)) 1)
+      (t (progn (print (cat "[PASS] mapped cleanup " n "/" n " leaf and adapter mutants killed")) 0)))))
 
 ;; Compile and audit adm_{core,store,store_posix}_leaf_s.aln across all 7 native ELF64 + Apple Mach-O64 targets.
 (def- run-leaf-s-6target-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
