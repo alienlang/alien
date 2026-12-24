@@ -880,10 +880,10 @@
     "static int64_t ref_op(RefTab *t, int64_t op, int64_t a0, int64_t a1, int64_t *io) {\n"
     "  if (op < 0 || op > 10 || (io == NULL && op > 1)) return op == 3 ? 0 : -1;\n"
     "  if (op == 0 || op == 4 || op == 5) return ref_shell(t, op, a0, io);\n"
-    "  if (op == 3) return ref_publish(t, a0, a1, io);\n"
+    "  if (op == 3) return ref_publish(t, a1, a0, io);\n"
     "  return op == 7 ? ref_unpin(t, io) : ref_db(t, op, a0, a1, io);\n"
     "}\n"
-    "/* Byte layout of the Typed Alien-S AdmJniTables blob. */\n"
+    "/* Byte layout of the Typed Alien-S g_tab blob. */\n"
     "typedef struct {\n"
     "  uint64_t ptr;\n"
     "  uint32_t in_flight, open_dbs;\n"
@@ -901,8 +901,8 @@
     "  int64_t gen;\n"
     "  uint64_t last_owner;\n"
     "} LeafTab;\n"
-    "_Static_assert(sizeof(LeafShell) == 24u && sizeof(LeafDb) == 64u, \"AdmJniTables slot layout\");\n"
-    "_Static_assert(sizeof(LeafTab) == 4496u, \"AdmJniTables layout\");\n"
+    "_Static_assert(sizeof(LeafShell) == 24u && sizeof(LeafDb) == 64u, \"g_tab slot layout\");\n"
+    "_Static_assert(sizeof(LeafTab) == 4496u, \"g_tab layout\");\n"
     "/* 1 iff every live slot and both counters of the leaf's table match the model. */\n"
     "static int tab_same(const LeafTab *l, const RefTab *t) {\n"
     "  if (l->gen != t->gen || l->last_owner != t->last_owner) return 0;\n"
@@ -977,6 +977,12 @@
     "    if (((r >> 34) & 15u) == 0) a1 ^= (int64_t)(1ULL << ((r >> 38) % 64u));\n"
     "    if (((r >> 44) & 31u) == 0) a0 = rnd_val();\n"
     "    if (((r >> 49) & 31u) == 0) a1 = rnd_val();\n"
+    "    /* Preserve the seeded fault stream, then pass the uniform (handle, owner) pair. */\n"
+    "    if (op == 3) {\n"
+    "      int64_t owner = a0;\n"
+    "      a0 = a1;\n"
+    "      a1 = owner;\n"
+    "    }\n"
     "    int is_pin = op >= 5 && op <= 7;\n"
     "    if ((op == 5 || op == 6) && pb[pin][1] != 0) op = 7;\n"
     "    if (op == 7 && pb[pin][3] == 0 && (r >> 63) != 0) pa[pin][2] = pb[pin][2] = 0x20000 + i;\n"
@@ -1058,6 +1064,8 @@
     "  g_null_case = 6;\n"
     "  CHK(adm_jni_s_wipe(NULL, 1) == 0, 230);\n"
     "  CHK(adm_jni_s_wipe_inputs(272, NULL, 16, NULL, 96) == 0, 230);\n"
+    "  g_null_case = 7;\n"
+    "  CHK(adm_jni_s_wipe_aligned(NULL, 8, NULL) == 0, 245);\n"
     "  signal(SIGSEGV, SIG_DFL);\n"
     "  signal(SIGBUS, SIG_DFL);\n"
     "  return 0;\n"
@@ -1105,22 +1113,22 @@
     "  CHK(tab_ok(3, sh[3] == ((0x80000000LL << 7) | 4) && g_lt.gen == 0x8000000DLL, sh[3]), 173);\n"
     "  CHK(tab_ok(4, SLOT(&g_lt, 0, 0x9000, 0, NULL) == 0 && g_lt.gen == 0x8000000DLL, g_lt.gen), 173);\n"
     "  /* Publishing needs a pinned shell; the first publish claims owner id 1 and later threads get fresh ids. */\n"
-    "  CHK(tab_ok(5, SLOT(&g_lt, 3, 0, h, io) == 0 && io[1] == 1 && g_lt.gen == 0x8000000DLL, io[1]), 174);\n"
+    "  CHK(tab_ok(5, SLOT(&g_lt, 3, h, 0, io) == 0 && io[1] == 1 && g_lt.gen == 0x8000000DLL, io[1]), 174);\n"
     "  for (int i = 0; i < 64; i++) {\n"
-    "    CHK(SLOT(&g_lt, 5, h, 0, p) == 0 && SLOT(&g_lt, 3, i == 0 ? 1 : 0, h, io) > 0, 174);\n"
+    "    CHK(SLOT(&g_lt, 5, h, 0, p) == 0 && SLOT(&g_lt, 3, h, i == 0 ? 1 : 0, io) > 0, 174);\n"
     "    int moved = g_lt.sh[0].in_flight == 0 && (int)g_lt.sh[0].open_dbs == i + 1;\n"
     "    CHK(tab_ok(6, io[1] == i + 1 && moved, io[1]), 174);\n"
     "  }\n"
     "  CHK(SLOT(&g_lt, 5, h, 0, p) == 0, 174);\n"
-    "  int64_t full = SLOT(&g_lt, 3, 7, h, io);\n"
+    "  int64_t full = SLOT(&g_lt, 3, h, 7, io);\n"
     "  CHK(tab_ok(7, full == 0 && io[1] == 7 && g_lt.gen == 0x8000004DLL && g_lt.sh[0].in_flight == 1, full), 174);\n"
     "  CHK(tab_ok(8, SLOT(&g_lt, 4, h, 0, io) == ADM_ERR_LOCKED, 0), 174);\n"
     "  /* Owner ids saturate at u64 max: no id is handed out, while a thread that already has one still publishes. */\n"
     "  io[0] = 0x8000;\n"
     "  g_lt.last_owner = UINT64_MAX;\n"
     "  g_lt.db[5].handle = 0;\n"
-    "  CHK(tab_ok(9, SLOT(&g_lt, 3, 0, h, io) == 0 && io[1] == 0 && g_lt.last_owner == UINT64_MAX, io[1]), 175);\n"
-    "  CHK(tab_ok(10, SLOT(&g_lt, 3, 7, h, io) == ((0x8000004DLL << 7) | 6), io[1]), 175);\n"
+    "  CHK(tab_ok(9, SLOT(&g_lt, 3, h, 0, io) == 0 && io[1] == 0 && g_lt.last_owner == UINT64_MAX, io[1]), 175);\n"
+    "  CHK(tab_ok(10, SLOT(&g_lt, 3, h, 7, io) == ((0x8000004DLL << 7) | 6), io[1]), 175);\n"
     "  g_lt.sh[1].in_flight = UINT32_MAX;\n"
     "  p[1] = 0;\n"
     "  CHK(tab_ok(11, SLOT(&g_lt, 5, sh[1], 0, p) == -1 && g_lt.sh[1].in_flight == UINT32_MAX && p[1] == 0, 0), 175);\n"
@@ -1134,7 +1142,7 @@
     "  memset(&g_lt, 0, sizeof(g_lt));\n"
     "  int64_t s = SLOT(&g_lt, 0, 0x7000, 0, NULL);\n"
     "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0 && SLOT(&g_lt, 7, 0, 0, p) == 0 && SLOT(&g_lt, 5, s, 0, p) == 0, 176);\n"
-    "  int64_t h = SLOT(&g_lt, 3, 0, s, io);\n"
+    "  int64_t h = SLOT(&g_lt, 3, s, 0, io);\n"
     "  CHK(h > 0 && SLOT(&g_lt, 10, h, 1, out) == 0 && out[0] == 5, 176);\n"
     "  /* Wave 13O: an unpin keeps the pin's response buffer in the slot, and the next pin hands it out again. */\n"
     "  CHK(SLOT(&g_lt, 6, h, 1, p) == 0 && p[2] == 0, 176);\n"
@@ -1159,7 +1167,7 @@
     "  /* The next DB reuses slot 0 under a new handle: no inherited loss or response buffer, no stale record. */\n"
     "  io[0] = 0x8001;\n"
     "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 178);\n"
-    "  int64_t h2 = SLOT(&g_lt, 3, 1, s, io);\n"
+    "  int64_t h2 = SLOT(&g_lt, 3, s, 1, io);\n"
     "  CHK((h2 & 127) == 1 && h2 != h && SLOT(&g_lt, 2, h, 0, rng) == -1, 178);\n"
     "  CHK(tab_ok(23, SLOT(&g_lt, 10, h2, 1, out) == 0 && SLOT(&g_lt, 6, h2, 1, p) == 0 && p[2] == 0, p[2]), 178);\n"
     "  CHK(SLOT(&g_lt, 8, h2, 1, io) == ADM_ERR_LOCKED && SLOT(&g_lt, 7, 0, 0, p) == 0 && p[1] == 0, 178);\n"
@@ -1189,13 +1197,13 @@
     "  int64_t s = SLOT(&g_lt, 0, 0x7000, 0, NULL);\n"
     "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 179);\n"
     "  g_lt.gen = last;\n"
-    "  int64_t h = SLOT(&g_lt, 3, 1, s, io);\n"
+    "  int64_t h = SLOT(&g_lt, 3, s, 1, io);\n"
     "  CHK(tab_ok(30, h == (int64_t)(((uint64_t)last << 7) | 1u) && h > 0, h), 179);\n"
     "  CHK(SLOT(&g_lt, 8, h, 1, io) == 0 && SLOT(&g_lt, 9, h, 0, out) == 0, 179);\n"
     "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 179);\n"
     "  memcpy(&before, &g_lt, sizeof(g_lt));\n"
     "  io[0] = 0x8001;\n"
-    "  int64_t h2 = SLOT(&g_lt, 3, 1, s, io);\n"
+    "  int64_t h2 = SLOT(&g_lt, 3, s, 1, io);\n"
     "  CHK(tab_ok(31, h2 == 0 && memcmp(&before, &g_lt, sizeof(g_lt)) == 0, h2), 179);\n"
     "  CHK(SLOT(&g_lt, 2, h, 0, rng) == -1 && SLOT(&g_lt, 1, h, 0, NULL) == 0, 179);\n"
     "  int64_t s2 = SLOT(&g_lt, 0, 0x7100, 0, NULL);\n"
@@ -1326,6 +1334,17 @@
 ;; Exercise actual volatile stores on disjoint spans, including partial copies and unselected guard bytes.
 (def- unit-cleanup () -> str
   (cat
+    "#include <signal.h>\n#include <unistd.h>\n"
+    "static volatile sig_atomic_t g_skew;\n"
+    "/* A trapping wide store on an unaligned span exits 254 with its offset instead of dying on a signal. */\n"
+    "static void skew_trap(int sig) {\n"
+    "  char msg[] = \"UNALIGNED WIPE TRAP off=0\\nUNIT FAIL 254 line 0\\n\";\n"
+    "  msg[24] = (char)('0' + g_skew);\n"
+    "  ssize_t w = write(2, msg, sizeof(msg) - 1);\n"
+    "  (void)w;\n"
+    "  (void)sig;\n"
+    "  _Exit(254);\n"
+    "}\n"
     "static int test_cleanup(void) {\n"
     "  uint8_t data[4098], keys[98];\n"
     "  memset(data, 0xAB, sizeof(data));\n"
@@ -1346,6 +1365,29 @@
     "  CHK(adm_jni_s_wipe_inputs(272, NULL, 0, keys, 1) == 1 && keys[0] == 0, 240);\n"
     "  data[0] = 9;\n"
     "  CHK(adm_jni_s_wipe_inputs(272, data, 1, NULL, 0) == 1 && data[0] == 0, 241);\n"
+    "  _Alignas(8) uint8_t aligned[48];\n"
+    "  for (int n = -1; n <= 32; n++) {\n"
+    "    memset(aligned, 0xA7, sizeof(aligned));\n"
+    "    CHK(adm_jni_s_wipe_aligned(aligned + 8, n, aligned + 8) == (n < 0 ? 0 : n), 246);\n"
+    "    for (int i = 0; i < 48; i++) CHK(aligned[i] == (i >= 8 && i < 8 + n ? 0 : 0xA7), 247);\n"
+    "  }\n"
+    "  /* Unaligned spans take the byte loop: no trap, every span byte cleared, both guards intact. */\n"
+    "  static const int lens[6] = {8, 9, 15, 16, 17, 64};\n"
+    "  _Alignas(8) uint8_t skewed[96];\n"
+    "  signal(SIGILL, skew_trap);\n"
+    "  signal(SIGTRAP, skew_trap);\n"
+    "  for (int off = 1; off <= 7; off++) {\n"
+    "    for (int j = 0; j < 6; j++) {\n"
+    "      uint8_t *p = skewed + 8 + off;\n"
+    "      int n = lens[j];\n"
+    "      memset(skewed, 0x5C, sizeof(skewed));\n"
+    "      g_skew = off;\n"
+    "      CHK(adm_jni_s_wipe_aligned(p, n, p) == n, 252);\n"
+    "      for (int i = 0; i < 96; i++) CHK(skewed[i] == (i >= 8 + off && i < 8 + off + n ? 0 : 0x5C), 253);\n"
+    "    }\n"
+    "  }\n"
+    "  signal(SIGILL, SIG_DFL);\n"
+    "  signal(SIGTRAP, SIG_DFL);\n"
     "  /* A zero index must not alias the last shell's counters as a DB handle. */\n"
     "  memset(&g_lt, 0, sizeof(g_lt));\n"
     "  g_lt.sh[15].in_flight = 128;\n"
@@ -1367,20 +1409,23 @@
     "  int64_t min = (plan & 1) != 0 ? 1 : 0, max = 16777216 - ((plan & 1) != 0 ? 0 : 20);\n"
     "  return n < min || n > max ? -1 : 0;\n"
     "}\n"
-    "/* Wave 13V mode 0: every length edge under every call plan that copies a request or search defs. */\n"
+    "/* Check every length edge and the pin selector under each request and search-defs plan. */\n"
     "static int test_req_len(void) {\n"
     "  static const int64_t nv[13] = {INT64_MIN, -1, 0, 1, 2, 4096, 16777195, 16777196, 16777197, 16777215, 16777216,\n"
     "                                 16777217, INT32_MAX};\n"
     "  static const int64_t pv[10] = {513, 537, 585, 551, 643, 907, 1154, 1410, 1, 1024};\n"
     "  for (int i = 0; i < 130; i++) {\n"
     "    int64_t n = nv[i % 13], plan = pv[i / 13];\n"
-    "    int64_t got = adm_jni_s_check_args(0, n, plan, 0), want = ref_req_len(n, plan);\n"
+    "    int64_t op = adm_jni_s_pin_plan(n, plan);\n"
+    "    int64_t got = op < 0 ? op : 0, want = ref_req_len(n, plan);\n"
     "    if (got != want) {\n"
     "      fprintf(stderr, \"REQ LEN n=%lld plan=%lld got=%lld want=%lld\\n\", (long long)n, (long long)plan,\n"
     "              (long long)got, (long long)want);\n"
     "    }\n"
     "    CHK(got == want, 57);\n"
+    "    CHK(want || op == ((plan & 128) ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB), 248);\n"
     "  }\n"
+    "  CHK(adm_jni_s_pin_plan(0, 0) == ADM_JNI_PIN_DB && adm_jni_s_pin_plan(0, 128) == ADM_JNI_PIN_SHELL, 249);\n"
     "  return 0;\n"
     "}\n"
     "static int test_args(void) {\n"
@@ -1405,7 +1450,7 @@
     "  CHK(legacy_chk(10, 1, 0, 0, 0) == 0 && legacy_chk(10, 2, 0, 0, 0) == 0, 67);\n"
     "  CHK(legacy_chk(10, 3, 0, 0, 0) == -1, 67);\n"
     "  /* Retired modes, including the old response check, fail closed. */\n"
-    "  static const int64_t retired[] = {1, 2, 3, 4, 6, 7, 8, 10};\n"
+    "  static const int64_t retired[] = {0, 1, 2, 3, 4, 6, 7, 8, 10};\n"
     "  for (size_t i = 0; i < sizeof(retired) / sizeof(retired[0]); i++) {\n"
     "    int64_t got = adm_jni_s_check_args(retired[i], 1, 1, 1);\n"
     "    if (got != -1) fprintf(stderr, \"RETIRED mode=%lld got=%lld\\n\", (long long)retired[i], (long long)got);\n"
@@ -1643,7 +1688,7 @@
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
-;; copy_seal_keys decisions (built on the legacy_chk modes 1 and 2), edges, and a
+;; seal-key copy decisions (built on the legacy_chk modes 1 and 2), edges, and a
 ;; mock of the adm_jni.c key-copy routing (distinct key bytes) with region-copy failure cleanup; the wipe of the real
 ;; production adm_jni.c key buffer on every injected copy failure is asserted by packaged_consumer_smoke_test.
 (def- unit-c-part5 () -> str
@@ -1990,7 +2035,7 @@
 ;; Wave 12X/13G lib-leaf mutants (find replace expected-exit diagnostic "lib"): the DFA UTF-8 validator's lead-byte
 ;; classes, first-continuation ranges, range reset, continuation count, and truncation; the retired
 ;; adm_jni_s_check_args modes; the UTF-8 and jstring slice-null? guards; the adm_jni_s_valid_jstr mode range,
-;; dispatch, empty-name, and UTF-8 rules; and the Wave 13V request and search-defs length bounds.
+;; dispatch, empty-name, and UTF-8 rules; and the publish handle and owner order.
 (def- lib-leaf-mutants () -> (list (vec str))
   (list (vec "((< c 194) (return 0))" "((< c 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
         (vec "(set! hi 159)" "(set! hi 160)" "161" "UTF8 n=3 b=ed,a0,80,00 got=1 want=0" "lib")
@@ -2017,13 +2062,29 @@
              "JSTR mode=-1 n=0 b=00,00 got=1 want=0 ident=0,0" "lib")
         (vec "(call-leaf adm_jni_s_valid_utf8_no_nul s) 0))" "(call-leaf adm_jni_s_valid_utf8_no_nul s) 2))" "165"
              "JSTR mode=-1 n=1 b=00,00 got=1 want=0 ident=0,0" "lib")
-        (vec "(req i64 (bit-and b 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1" "lib")
-        (vec "(req i64 (bit-and b 1))" "(req i64 1)" "57" "REQ LEN n=0 plan=1154 got=-1 want=0" "lib")
-        (vec "(or (< a req)" "(or (<= a req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0" "lib")
-        (vec "16777216 16777196" "16777217 16777196" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1" "lib")
-        (vec "16777216 16777196" "16777215 16777196" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0" "lib")
-        (vec "16777216 16777196" "16777216 16777216" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1" "lib")
-        (vec "16777216 16777196" "16777216 16777195" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0" "lib")))
+        (vec "(call-leaf adm_jni_s_publish st a1 a0 io)" "(call-leaf adm_jni_s_publish st a0 a1 io)" "170"
+             "SLOT MISMATCH i=2 op=3 got=0 want=0 same=0" "lib")))
+
+;; Preserve the request-length witnesses in the shell leaf and check both pin choices and both volatile loops.
+(def- pin-mutants () -> (list (vec str))
+  (list (vec "(req i64 (bit-and plan 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1")
+        (vec "(req i64 (bit-and plan 1))" "(req i64 1)" "57" "REQ LEN n=0 plan=1154 got=-1 want=0")
+        (vec "(or (< n req)" "(or (<= n req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0")
+        (vec "16777216 16777196" "16777217 16777196" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1")
+        (vec "16777216 16777196" "16777215 16777196" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0")
+        (vec "16777216 16777196" "16777216 16777216" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1")
+        (vec "16777216 16777196" "16777216 16777195" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0")
+        (vec "(shr plan 7)" "(shr plan 8)" "248" "")
+        (vec "(- 6 (bit-and (shr plan 7) 1))" "5" "248" "")
+        (vec "(bit-and (shr plan 7) 1)" "(shr plan 7)" "248" "")
+        (vec "(slice-null? span)" "(= (len span) 99)" "185" "NULL SLICE TRAP case=7")
+        (vec "(<= (len span) 0)" "(<= (len span) 1)" "246" "")
+        (vec "      (mmio-put-u64! span i 0)\n" "" "247" "")
+        (vec "      (mmio-put-u8! span i 0)\n" "" "247" "")
+        (vec "(while (< i (len span))" "(while (< i (- (len span) 1))" "246" "")
+        (vec "(set! i (+ i 8))" "(set! i (+ i 16))" "246" "")
+        (vec "(= (bit-and (ptr-addr start) 7) 0)" "(= 0 0)" "254" "UNALIGNED WIPE TRAP off=1")
+        (vec "(bit-and (ptr-addr start) 7)" "(bit-and (ptr-addr start) 3)" "254" "UNALIGNED WIPE TRAP off=4")))
 
 ;; Drop each length guard independently. A zero-length optional output is not a failed JNI read.
 (def- region-mutants () -> (list (vec str))
@@ -2311,7 +2372,8 @@
                                           (list (cat "-I" inc-core) (cat "-I" inc-and))
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (append (cleanup-mutants) (slot-leaf-mutants-a) (slot-leaf-mutants-b)
+                                          (append (pin-mutants) (cleanup-mutants)
+                                                  (slot-leaf-mutants-a) (slot-leaf-mutants-b)
                                                   (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
                                                   (lib-leaf-mutants))
                                           0)
