@@ -174,7 +174,7 @@ Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protoc
     - `bench/verify/os/OsNetWlV4SmSafety.lean`: wireless v4 multi-peripheral BLE, vault bond, failover (WSM4_1..WSM4_10; `OsNetWlV4SmExtractionProofs.lean`)
   - `bench/verify/vault/OsVaultLockDag.lean`: Vault 5-lock DAG acyclicity and deadlock-freedom theorem
   - Standalone parametric contract proofs: `bench/verify/audio_rt/AdspPhase2.lean` (RT audio ring, DSP scheduler), `bench/verify/audio_rt/AdspPhase3.lean` (RNNoise, Opus, Win64, CLAP, MPE, GEMV ABI), `bench/verify/audio_rt/AdspWave345.lean` (RT audio Wave 3-5 scheduler, lock-free)
-- **Mobile/Web/DB** (1 file): `lib/browser/verify_sec_theorems.lean`: model-level AlienBrowser security proofs (capability lattice, pixel budget, BIPC stream bounds, V12 admission invariants)
+- **Mobile/Web/DB** (1 file): `bench/verify/browser/verify_sec_theorems.lean`: model-level AlienBrowser security proofs (capability lattice, pixel budget, BIPC stream bounds, V12 admission invariants)
 - **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)
 
@@ -226,7 +226,7 @@ Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier
 
 ### Mobile/Web/DB Remaining Legacy Backlog (6 files: 5 `extracted`, 1 `pinned-model`, 0 `design-spec`)
 
-- `lib/browser/verify_sec_theorems.lean` (tagged `design-spec`) and `lib/touch/verify_touch_theorems.lean` (tagged `pinned-model`) are listed above.
+- `bench/verify/browser/verify_sec_theorems.lean` (tagged `design-spec`) and `lib/touch/verify_touch_theorems.lean` (tagged `pinned-model`) are listed above.
 - **`extracted`** (pure `.aln`): `bench/verify/db/AlienDbSafety.lean` (AlienDB MVCC/WAL/AQL; partial extraction in `AlienDbExtractedProof.lean`), `bench/verify/dw/DwOptProofs.lean` (AlienDW query optimizer, pushdown rules)
   - `bench/verify/mvc/AlienMvcSafety.lean` (AlienMVC routing, auth, sync), `bench/verify/web/AlienWebSafety.lean` (AlienWeb HTTP, SafeHtml, RPC), `bench/verify/web/AlienWebWave6Safety.lean` (AlienWeb Wave 6 session, CSRF, stream guards)
 - **`pinned-model`**: `bench/verify/web/AlienWebWave75Safety.lean` (AlienWeb Wave 7.5 protocol guards; align with Wave 7/8 `.pins` + vector harness)

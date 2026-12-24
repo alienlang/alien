@@ -774,7 +774,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**432** Lean 4 proof files prove **16,492 public / 23,413 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,252 public / 24,194 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -4250,11 +4250,12 @@ promotion into `.github/workflows/multi-target.yml`).
     theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd
     FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see
     [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
-- **AlienBrowser Rendering Math & Bounds Proofs (`bench/verify/browser/`):**
-  - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/) (`BrowserRenderMathExtracted`, `BrowserRenderMath`)
-  - **Files:** 2
-  - **Public Theorems:** 50
-  - **Total Theorems:** 98
+- **AlienBrowser Security and Rendering Proofs (`bench/verify/browser/`):**
+  - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/) (`verify_sec_theorems`, `BrowserRenderMathExtracted`, `BrowserRenderMath`)
+  - **Files:** 3
+  - **Public Theorems:** 810
+  - **Total Theorems:** 879
+  - **Security:** `make verify-browser` checks the security models (760 public / 781 total). The 90 contracts extracted at verification time are not counted in this directory.
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; `0 sorry`, `0`
     custom axioms). The extraction and the theorems are about
     [`lib/browser/render_math.aln`](../lib/browser/render_math.aln), a proof mirror of browser code that never ships.
@@ -4265,9 +4266,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **432**
-  - **Public Theorems:** **16,492**
-  - **Total Theorems:** **23,413**
+  - **Files:** **433**
+  - **Public Theorems:** **17,252**
+  - **Total Theorems:** **24,194**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -4283,8 +4284,8 @@ promotion into `.github/workflows/multi-target.yml`).
   [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)).
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/gates/w8_verify_neg_test.aln`](../tests/web/gates/w8_verify_neg_test.aln).
 
-**Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** [`verify_sec_theorems.lean`](../lib/browser/verify_sec_theorems.lean) (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from [`verify_sec.aln`](../lib/browser/verify_sec.aln) (81) and [`verify_sec_v18.aln`](../lib/browser/verify_sec_v18.aln) (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,729/1,729** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks, and **25/25** unified verification gates).
+**Browser and touch proof counts by target:**
+- **[`bench/verify/browser/`](../bench/verify/browser/):** [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean) (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from [`verify_sec.aln`](../lib/browser/verify_sec.aln) (81) and [`verify_sec_v18.aln`](../lib/browser/verify_sec_v18.aln) (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,729/1,729** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks, and **25/25** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** [`verify_touch_theorems.lean`](../lib/touch/verify_touch_theorems.lean) (**475 public / 504 total** Init-only theorems including 29 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---

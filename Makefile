@@ -4302,9 +4302,9 @@ verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/touch/TouchExtractedProof.lean
 	@$(MAKE) --no-print-directory verify-touch-kit
 
-# Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (lib/browser/verify_sec_theorems.lean).
+# Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (bench/verify/browser/verify_sec_theorems.lean).
 # FAILS, exit 1, if lean is missing.
-verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln lib/browser/verify_sec_theorems.lean
+verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/browser/verify_sec_theorems.lean bench/verify/browser/verify_sec_manifest.sha256
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean
@@ -4357,7 +4357,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
 	bench/verify/db_mobile/DbMobileExtractedProof.lean bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
-	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
+	bench/verify/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
 	bench/verify/contracts_demo.lean
 

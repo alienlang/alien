@@ -1597,7 +1597,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Crash-atomic AlienFS OPFS storage, 4-peer Merkle sync, BM25 Omnibox, CORS/SRI/CSP3, and IP-pinned TLS 1.3 / HTTP/2 / HTTP/3
   - Zero-import in-tab Wasm32 sandbox (`CAP_WASM`) and native zero-WebView iOS/Android app (`14.1 KiB` gz9 ARM64 Mach-O, **20%** smaller than Clang `-O2`)
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **850** public (**871** total) Lean 4.36.0 security proofs (`0 sorry`, zero skipped proof steps inside Lean; combining extracted pure guards and hand-written abstract security models in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **850** public (**871** total) Lean 4.36.0 security proofs (`0 sorry`, zero skipped proof steps inside Lean; combining extracted pure guards and hand-written abstract security models in [`verify_sec_theorems.lean`](bench/verify/browser/verify_sec_theorems.lean))
   - **25.0M** differential fuzz trials across a **180-page** corpus
   - **285** conformance & snapshot checks (`69` WPT CSS reftests, `24` html5lib, Acid2, `191` layout snapshots)
   - **1,729** adversarial security assertions (`1,375` core + `354` V18)
@@ -1637,7 +1637,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
 Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** handler via `(waml/aml-dual-serve-response req-headers aml-doc html-fallback 1)` ([`docs/browser.md`](docs/browser.md#dual-serve-with-alienweb--alienmvc)).
 
 **Deep links:** [AlienBrowser User Guide](docs/browser.md) · [Architecture Spec](docs/designs/web/alien-browser-design.md) · [AML vs Legacy & 5-Engine Benchmarks](bench/browser/README.md) ·
-[Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/browser/verify_sec_theorems.lean)
+[Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](bench/verify/browser/verify_sec_theorems.lean)
 
 ---
 

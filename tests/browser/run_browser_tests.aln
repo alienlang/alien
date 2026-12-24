@@ -2,7 +2,7 @@
 ;;; Runs:
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, >= 65 contracts)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, >= 65 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 611 public / 632 total, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file bench/verify/browser/verify_sec_theorems.lean`, 760 public / 781 total, 0 sorry)
 ;;;   4. 1,026 adversarial security & V15 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
@@ -665,7 +665,7 @@
                "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81 && PATH=\"$HOME/.local/bin:$PATH\" out2=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out2\" && n2=$(printf '%s\\n' \"$out2\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n2\" && test \"$n2\" -ge 9"
                require-lean))
          (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 760 public / 781 total => 850 public / 871 total, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file bench/verify/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760"
                require-lean))
          (r3 (run-cmd (cat "4. Adversarial security V1..V18 suite (" (str (fx+ (TSEC-ASSERTIONS) (TSEC-V18-ASSERTIONS)))
                            " assertions = 1,375 V1..V17 + 354 V18/R1, -O2 + -O1 --check-contracts) + regression guards")

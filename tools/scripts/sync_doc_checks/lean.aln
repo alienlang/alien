@@ -1,10 +1,10 @@
 ;;; tools/scripts/sync_doc_checks/lean.aln -- Live Lean 4 verification inventory guard ([LEAN-INVENTORY])
 ;;;
 ;;; Verifies that docs/verification-and-security.md (Complete Lean 4 Verification
-;;; Inventory rows, Total row, prose summary, and library-local bullets) and
+;;; Inventory rows, Total row, prose summary, and per-file bullets) and
 ;;; cross-doc Lean theorem counts in README.md, docs/designs/os/alien-os-formal-extract.md,
 ;;; and docs/cli-and-tooling.md match the live .lean files under bench/verify/**
-;;; and lib/{browser,touch}/, failing closed on symlinks.
+;;; and lib/touch/, failing closed on symlinks.
 
 (module sync_doc_checks.lean
   (export sdl-check-lean-inventory)
@@ -532,7 +532,7 @@
                               e1)))
                     e1)))))))))
 
-  ;; Scans doc lines (skipping fences, indented code, and HTML comments) checking library-local proof counts.
+  ;; Scans doc lines (skipping fences, indented code, and HTML comments) checking per-file proof counts.
   (def- sdl-check-local-doc-loop ((doc-rel str) (lines (list str)) (ln i64) (fence (? i64))
                                   (in-comm bool) (prev-blank bool) (in-indent bool)
                                   (needle str) (live-pub i64) (live-tot i64)
@@ -553,7 +553,7 @@
         (sdl-check-local-doc-loop doc-rel (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) needle live-pub live-tot e1))))
 
-  ;; Checks library-local Lean files (lib/browser, lib/touch) against verification-and-security and cli-and-tooling.
+  ;; Checks individual browser and touch proofs against verification-and-security and cli-and-tooling.
   (def- sdl-check-lib-local ((root str) (vs-lines (list str)) (cli-lines (list str))
                              (specs (list (vec str))) (errs (list str))) -> (list str) (!fs-ro !try)
     (if (null specs)
@@ -1316,7 +1316,7 @@
               (append e-dr
                 (append e-ar (append e-mg (append e-wf e-dg))))))))))
 
-  ;; Verifies bench/verify/** and lib/{browser,touch}/ Lean 4 proof counts against docs.
+  ;; Verifies bench/verify/** and lib/touch/ Lean 4 proof counts against docs.
   (def sdl-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
     (let* ((bv-p (path/normalize-lexical (sh/path-join root "bench/verify")))
            (bv-st (sdl-try-lstat bv-p))
@@ -1350,7 +1350,7 @@
                     (cli-errs (if (eq (car cli-rd) 'err) (list (str (cdr cli-rd))) nil))
                     (cli-lines (if (eq (car cli-rd) 'ok) (s/split-lines (str (cdr cli-rd))) nil))
                     (loc-errs (reverse (sdl-check-lib-local root vs-lines cli-lines
-                                         (list (vec "lib/browser/verify_sec_theorems.lean" "verify_sec_theorems.lean")
+                                         (list (vec "bench/verify/browser/verify_sec_theorems.lean" "verify_sec_theorems.lean")
                                                (vec "lib/touch/verify_touch_theorems.lean" "verify_touch_theorems.lean"))
                                          nil)))
                     (cross-errs (sdl-check-cross-docs root cli-lines (at live 0) (at live 5) (at live 6)

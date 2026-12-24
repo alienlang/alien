@@ -63,10 +63,10 @@
   (cond
     (ext-only (cons 0 "[OK] --extracted-only: verify_sec_theorems.lean audited by verify-domains\n"))
     ((fx> (len lean-bin) 0)
-     (sh-cap-args "out=$(./build/alien-run --lib-dir lib bench/verify/run_verify.aln --lean \"$1\" --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" | tail -n 3 && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test \"$n\" = \"760\""
+     (sh-cap-args "out=$(./build/alien-run --lib-dir lib bench/verify/run_verify.aln --lean \"$1\" --verify-acr-file bench/verify/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" | tail -n 3 && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test \"$n\" = \"760\""
                   (list lean-bin)))
     (t
-     (sh-cap "PATH=\"$PATH:$HOME/.local/bin\" out=$(./build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" | tail -n 3 && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test \"$n\" = \"760\""))))
+     (sh-cap "PATH=\"$PATH:$HOME/.local/bin\" out=$(./build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" | tail -n 3 && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test \"$n\" = \"760\""))))
 
 ;; Run all Lean 4 verification steps using optional `shim-dir` (symlinked `lean`) and optional explicit `lean-bin`.
 (def- run-lean-steps ((shim-dir str) (lean-bin str) (ext-only bool)) -> i64 (!io !exec)
@@ -129,7 +129,7 @@
                              "v18_desktop_domain_disjointness" "v18_tile_count_le_70"
                              "v18_present_atomic_commit_reachable" "v18_grand_unified_master"))
             (v18-src (read-file "lib/browser/verify_sec_v18.aln"))
-            (lean-src (read-file "lib/browser/verify_sec_theorems.lean")))
+            (lean-src (read-file "bench/verify/browser/verify_sec_theorems.lean")))
        (say "=== AlienBrowser V18 Shared Proof Runner (850 public / 871 total target) ===")
        (cond
          ((not lean-ok)

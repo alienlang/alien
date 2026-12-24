@@ -33,7 +33,7 @@ The Alien repository currently totals 8,192,763 text LOC (521.3 MB of text plus 
 ### Top-Level Directory Breakdown (origin/main at 1164f8835f)
 
 - tests/: 1,963,989 LOC (23.97 percent), 11,707 text files, 227 binary files, 127.39 MB text. Primarily Pure Alien .aln (1,888,848 LOC across 7,086 files), plus .txt test vectors (27,442 LOC), C-ABI interop tests (14,224 LOC), and 4,336 tiny .expected files (11,714 LOC).
-- lib/: 1,868,987 LOC (22.81 percent), 2,432 text files, 0 binary files, 118.18 MB text. Contains 1,847,000 LOC of .aln across 2,416 modules, plus 17,650 LOC across two misplaced Lean 4 proof files (lib/browser/verify_sec_theorems.lean and lib/touch/verify_touch_theorems.lean) and 3,255 LOC of Markdown docs.
+- lib/: 1,868,987 LOC (22.81 percent), 2,432 text files, 0 binary files, 118.18 MB text. Contains 1,847,000 LOC of .aln across 2,416 modules, plus 17,650 LOC across two misplaced Lean 4 proof files (the browser proof, now at bench/verify/browser/verify_sec_theorems.lean, and lib/touch/verify_touch_theorems.lean) and 3,255 LOC of Markdown docs.
 - bench/: 1,630,463 LOC (19.90 percent), 3,125 text files, 36 binary files, 91.61 MB text. Dominated by Lean 4 verification proofs (566,113 LOC across 376 files), Alien benchmark arms and verification runners (329,900 LOC), pretty-printed JSON snapshots (262,381 LOC across 361 files), and external rival baselines in Python (158,893 LOC), C (94,626 LOC), Go (75,602 LOC), Rust (43,974 LOC), and JS/MJS/CJS (48,148 LOC).
 - src/: 1,155,752 LOC (14.11 percent), 271 text files, 0 binary files, 79.14 MB text. Split almost 50/50 between 261 modular compiler .aln files (577,689 LOC), one assembled concatenation file src/xa_compiler_all.aln (577,949 LOC), and 9 small .sexp files (114 LOC).
 - ext/: 587,677 LOC (7.17 percent), 1,070 text files, 3 binary files, 33.11 MB text. Led by ext/ml/ (497,712 LOC, 84.7 percent of ext/), ext/touch/ (40,384 LOC), ext/db_mobile/ (21,450 LOC), ext/audio_rt/ (9,981 LOC), ext/ml_mobile/ (9,685 LOC), ext/game/ (4,208 LOC), ext/media_mobile/ (2,594 LOC), and ext/touch_kit/ (1,663 LOC).
@@ -166,7 +166,7 @@ Where the 1.87M LOC is actually distributed:
 
 Low-value and hygiene opportunities in lib/:
 
-- Misplaced Lean 4 proofs inside lib/: 17,650 LOC across lib/browser/verify_sec_theorems.lean (9,464 LOC) and lib/touch/verify_touch_theorems.lean (8,186 LOC). Relocating them under bench/verify/ keeps lib/ strictly runtime/stdlib code.
+- At audit time, two Lean 4 proofs inside lib/ accounted for 17,650 LOC: the browser proof (9,464 LOC, now at bench/verify/browser/verify_sec_theorems.lean) and lib/touch/verify_touch_theorems.lean (8,186 LOC).
 - Repeated small internal helpers: 317 exact or renamed cross-file duplicate definitions (4,164 extra LOC), led by pack-words (47 files, 282 LOC), ok-let (29 files, 201 LOC), meta-write (19 files, 278 LOC), utf8-step (10 files, 240 LOC across checked codecs), put-le32 / push-u32-le (11 files), hex-digit (6 files), dtype-bytes (7 files), swar-bad-u64 (4 files), and emit-block-sum (3 files). Factoring these into shared internal modules trims ~3k to 6k LOC cleanly.
 - Flat directory sprawl: lib/<flat> still holds 1,201 files (991,619 LOC, 53.1 percent of lib/). Continuing the Wave 3C package grouping pattern (which moved 74 numerics modules into lib/num/) improves discoverability without changing LOC.
 
@@ -329,7 +329,7 @@ Ordered by LOC saved relative to effort and risk:
    - Action: Introduce shared domain preludes and tactic macros for bench/verify/tv/ (91.9k LOC, 64 to 106 LOC/theorem), bench/verify/os/ (110.7k LOC), bench/verify/acr/ (46.4k LOC), bench/verify/crypto/ (26.4k LOC), bench/verify/web/ (19.9k LOC), bench/verify/db/ (14.2k LOC), and bench/verify/db_mobile/ (13.3k LOC).
 6. Targeted structural dedup across lib/, examples/, tools/, and bench/ml/*.py (Tier: Low Risk, Low-Medium Effort)
    - Estimated savings: -15,000 to -25,000 LOC (plus 17,650 LOC cleaner lib/ accounting).
-   - Action: Relocate the 2 misplaced .lean files from lib/{browser,touch}/ to bench/verify/;
+   - Action: Move the remaining Lean proof from lib/touch/ to bench/verify/ (browser proof relocated);
      delete the 3 truly unreferenced lib/ orphans (-287 LOC); share repeated internal helpers in lib/
      (pack-words, ok-let, meta-write, utf8-step, put-le32, hex-digit, -3k to -6k LOC) and ext/ml/ PTX
      emitter preludes (-2k to -4k LOC); consolidate examples/alien_os/ duplicated x64/ELF emitters (-2k to

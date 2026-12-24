@@ -2039,14 +2039,15 @@
                (cat (nth 1 r-sl) (nth 2 r-sl)))))
     t))
 
-;; Populate synthetic bench/verify/** and lib/{browser,touch}/ fixtures for [LEAN-INVENTORY] tests.
+;; Populate synthetic bench/verify/** and lib/touch/ fixtures for [LEAN-INVENTORY] tests.
 (def- test-sync-lean-inventory-seed ((repo str)) -> bool (!fs !exec)
-  (let* ((_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs")
+  (let* ((_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs/designs/os")
                               (cat repo "/bench/verify/acr")
                               (cat repo "/bench/verify/os/extract")
                               (cat repo "/bench/verify/ml_mobile")
                               (cat repo "/bench/verify/db")
                               (cat repo "/bench/verify/audio_rt")
+                              (cat repo "/bench/verify/browser")
                               (cat repo "/lib/browser")
                               (cat repo "/lib/touch"))))
          ;; Root AlienPrelude.lean: 2 public theorems (plus block/line comments & string literals).
@@ -2077,7 +2078,7 @@
                      "theorem pre_one : True := trivial\n"
                      "theorem pre_two : True := trivial\n"
                      "theorem own_contract : True := trivial\n")))
-         (_lb (write-file (cat repo "/lib/browser/verify_sec_theorems.lean")
+         (_lb (write-file (cat repo "/bench/verify/browser/verify_sec_theorems.lean")
                 (cat "theorem b1 : True := trivial\n"
                      "theorem b2 : True := trivial\n"
                      "private theorem bp1 : True := trivial\n")))
@@ -2090,7 +2091,7 @@
                 (cat "# Docs\n\n"
                      "- [Verification](verification-and-security.md)\n"
                      "- [CLI](cli-and-tooling.md)\n"
-                     "- [OS Extract](ALIEN-OS-FORMAL-EXTRACT.md)\n")))
+                     "- [OS Extract](designs/os/alien-os-formal-extract.md)\n")))
          (_rm (write-file (cat repo "/README.md")
                 "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n")))
     t))
@@ -2101,7 +2102,7 @@
          (script (cat root "/tools/scripts/sync-doc-links.aln"))
          (repo (cat work "/lean-inv-repo"))
          (_seed (test-sync-lean-inventory-seed repo))
-         ;; Negative: missing prose summary, stale Total/acr/os, stale lib/touch & lib/browser.
+         ;; Negative: missing prose summary, stale Total/acr/os, stale touch and browser counts.
          (_vs-bad (write-file (cat repo "/docs/verification-and-security.md")
                     (cat "# Verification\n\n"
                          "### Complete Lean 4 Verification Inventory\n\n"
@@ -2120,12 +2121,12 @@
                          "- **Total:**\n"
                          "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
                          "  - **Files:** **4**\n  - **Public Theorems:** **5**\n  - **Total Theorems:** **7**\n\n"
-                         "**Library-local Lean 4 proofs:**\n"
-                         "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 9 total**).\n"
+                         "**Browser and touch proof counts by target:**\n"
+                         "- **[`bench/verify/browser/`](../bench/verify/browser/):** `verify_sec_theorems.lean` (**2 public / 9 total**).\n"
                          "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**1 public / 2 total**).\n")))
          (_cli-bad (write-file (cat repo "/docs/cli-and-tooling.md")
                      (cat "# CLI\n\n"
-                          "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                          "- Browser & Touch: `bench/verify/browser/verify_sec_theorems.lean` (2 public / 3 total), "
                           "`lib/touch/verify_touch_theorems.lean` (1 public / 4 total).\n"
                           "- ACR: `bench/verify/acr/Acr.lean` (9 public / 9 total).\n"
                           "- **`make verify-ml-mobile`:**\n"
@@ -2163,7 +2164,7 @@
          (_vs-ok (write-file (cat repo "/docs/verification-and-security.md")
                    (cat "# Verification\n\n"
                         "### Complete Lean 4 Verification Inventory\n\n"
-                        "In Lean 4, across `bench/verify/**/*.lean`, **7** Lean 4 proof files prove **8 public / 10 total**.\n\n"
+                        "In Lean 4, across `bench/verify/**/*.lean`, **8** Lean 4 proof files prove **10 public / 13 total**.\n\n"
                         "- **Shared Prelude:**\n"
                         "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
                         "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
@@ -2185,18 +2186,21 @@
                         "- **Audio:**\n"
                         "  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/)\n"
                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **Browser:**\n"
+                        "  - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 3\n"
                         "- **Total:**\n"
                         "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
-                        "  - **Files:** **7**\n  - **Public Theorems:** **8**\n  - **Total Theorems:** **10**\n\n"
+                        "  - **Files:** **8**\n  - **Public Theorems:** **10**\n  - **Total Theorems:** **13**\n\n"
                         "<!-- `verify_touch_theorems.lean` (**99 public / 99 total**) -->\n\n"
                         "    `verify_touch_theorems.lean` (**88 public / 88 total**)\n\n"
                         "```md\n`verify_touch_theorems.lean` (**77 public / 77 total**)\n```\n\n"
-                        "**Library-local Lean 4 proofs:**\n"
-                        "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 3 total**).\n"
+                        "**Browser and touch proof counts by target:**\n"
+                        "- **[`bench/verify/browser/`](../bench/verify/browser/):** `verify_sec_theorems.lean` (**2 public / 3 total**).\n"
                         "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**3 public / 4 total**).\n")))
          (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
                     (cat "# CLI\n\n"
-                         "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                         "- Browser & Touch: `bench/verify/browser/verify_sec_theorems.lean` (2 public / 3 total), "
                          "`lib/touch/verify_touch_theorems.lean` (3 public / 4 total).\n"
                          "- ACR: `*Acr.lean` (99 public) and `bench/verify/acr/Acr.lean` checks SHA-256 pin for every public theorem (1 public / 2 total).\n"
                          "- **`make verify-ml-mobile`:**\n"
