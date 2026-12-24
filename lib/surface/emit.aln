@@ -358,10 +358,10 @@
   (def- node-flat-len ((node any) (budget i64)) -> i64
     (cond
       ((fx< budget 0) (fx+ budget 1))
-      ((or (not (null (at node 8))) (not (null (at node 9)))) (fx+ budget 1))
+      ((or (not (null (vec-ref node 8))) (not (null (vec-ref node 9)))) (fx+ budget 1))
       (t
-       (let ((k (at node 0))
-             (p (at node 1)))
+       (let ((k (vec-ref node 0))
+             (p (vec-ref node 1)))
          (cond
            ((eq k 'atom) (len p))
            ((eq k 'quote) (fx+ 1 (node-flat-len p (fx- budget 1))))
@@ -371,8 +371,8 @@
             (let ((w1 (list-flat-len (car p) 5 budget)))
               (if (fx> w1 budget) w1 (fx+ w1 (node-flat-len (cdr p) (fx- budget w1))))))
            ((eq k 'raw)
-            (let ((rs (at p 0)))
-              (if (or (at p 1) (at p 2) (fx>= (string-find rs "\n" 0) 0))
+            (let ((rs (vec-ref p 0)))
+              (if (or (vec-ref p 1) (vec-ref p 2) (fx>= (bytes-find-byte rs 0 10) 0))
                 (fx+ budget 1)
                 (len rs))))
            (t (fx+ budget 1)))))))
@@ -395,20 +395,20 @@
 
   ;; Returns the atom payload string of the first element of items, or "" if empty/non-atom.
   (def- head-atom ((items (list any))) -> str
-    (if (and (not (null items)) (eq (at (car items) 0) 'atom))
-      (at (car items) 1)
+    (if (and (not (null items)) (eq (vec-ref (car items) 0) 'atom))
+      (vec-ref (car items) 1)
       ""))
 
   ;; True iff node represents a single effect atom (!io) or grouped effect list ((!io !fs)).
   (def- effect-node-p ((nd any)) -> bool
-    (let ((k (at nd 0))
-          (p (at nd 1)))
+    (let ((k (vec-ref nd 0))
+          (p (vec-ref nd 1)))
       (cond
         ((eq k 'atom) (and (fx> (len p) 1) (fx= (byte p 0) 33)))
         ((eq k 'list)
          (and (not (null p))
-              (eq (at (car p) 0) 'atom)
-              (let ((s (at (car p) 1)))
+              (eq (vec-ref (car p) 0) 'atom)
+              (let ((s (vec-ref (car p) 1)))
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
@@ -863,11 +863,11 @@
       (let ((c (car cs)))
         (push-nonblank-cmts (cdr cs) (if (eq (at c 2) 'blank) acc (cons c acc))))))
 
-  ;; Linearly collects every non-blank comment across token vector toks[i..n) (skips nil trivia fast).
-  (def- collect-tok-cmts ((toks any) (i i64) (n i64) (acc list)) -> list
+  ;; Linearly collects every non-blank comment across typed token vector toks[i..n) (inline vec-ref, zero struct tag check).
+  (def- collect-tok-cmts ((toks (vec lx/Tok)) (i i64) (n i64) (acc list)) -> list
     (if (fx>= i n)
       acc
-      (let* ((tok (at toks i))
+      (let* ((tok (vec-ref toks i))
              (ld (lx/tok-lead tok))
              (tr (lx/tok-trail tok))
              (acc1 (if (null ld) acc (push-nonblank-cmts ld acc)))
@@ -962,8 +962,8 @@
              (hoist-node-list (cdr nodes) (at tk 1) (cons nd1 acc))))))))
 
   ;; Guarantees 100% zero-drop pragma-safe comment hoisting across all tokens into emits / eof-cmts in O(N).
-  (def hoist-missing-comments ((toks any) (emits list) (eof-cmts list)) -> any
-    (let* ((all0 (collect-tok-cmts toks 0 (len toks) nil))
+  (def hoist-missing-comments ((toks (vec lx/Tok)) (emits list) (eof-cmts list)) -> any
+    (let* ((all0 (collect-tok-cmts toks 0 (vec-len toks) nil))
            (all (reverse (push-nonblank-cmts eof-cmts all0))))
       (if (null all)
         (vec emits eof-cmts)

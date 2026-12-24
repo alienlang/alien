@@ -47,12 +47,12 @@
   (def os-vfs-under-p ((path str) (scope str)) -> bool
     (and (os-vfs-canon-p path) (os-vfs-canon-p scope) (under-canon-p path scope)))
 
-  ;; Validate and copy the manifest via affine `!map` FBIP; ancestors are checked against the whole
-  ;; input when `max-dir >= min-len`, so rejection and byte accounting are order-independent.
+  ;; Validate and copy the manifest via affine `!map` FBIP using a shared `{"rev": 1}` template;
+  ;; ancestors are checked against the whole input when `max-dir >= min-len`, so rejection is order-independent.
   (def- init-files ((init (map str any)) (qfile i64) (qtotal i64)) -> (values bool (map str any) i64)
     (let* ((pairs (map-fold (lambda ((acc list) (k any) (v any)) -> list (cons k (cons v acc))) nil init))
            ((out0 (!map str any)) (map)))
-      (bind (ok files used min-len max-dir) (init-build-loop pairs out0 0 qfile qtotal 1025 0)
+      (bind (ok files used min-len max-dir) (init-build-loop pairs (map "rev" 1) out0 0 qfile qtotal 1025 0)
         (if (and ok (or (fx< max-dir min-len) (check-ancestors-loop pairs init min-len)))
           (values t files used)
           (values nil (map) 0)))))
@@ -195,9 +195,9 @@
            ((m6 (!map str any)) (put m5 "used" used)))
       (put m6 "rev" rev)))
 
-  ;; Validate entries in one pass and populate an affine `!map` in place (FBIP) while tracking min-len and max-dir.
+  ;; Validate entries in one pass and populate an affine `!map` in place (FBIP) using shared rev1 template.
   ;; When `max-dir < min-len`, no file in `init` can be a proper ancestor of any other file.
-  (def- init-build-loop ((pairs list) (out (!map str any)) (used i64) (qfile i64) (qtotal i64)
+  (def- init-build-loop ((pairs list) (rev1 (map str any)) (out (!map str any)) (used i64) (qfile i64) (qtotal i64)
                          (min-len i64) (max-dir i64)) -> (values bool (map str any) i64 i64 i64)
     (if (null pairs)
       (values t out used min-len max-dir)
@@ -207,11 +207,9 @@
             (if (and (fx>= pn 2) (fx<= pn 1024) (fx= (byte p 0) 47))
               (let ((sl (segs-scan p 1 pn 1 0 1 0)) (vn (len v)))
                 (if (and (fx>= sl 0) (fx<= vn qfile) (fx<= vn (fx- qtotal used)))
-                  (let* (((e0 (!map str any)) (map))
-                         ((e1 (!map str any)) (put e0 "data" v)))
-                    (init-build-loop (cddr pairs) (put out p (put e1 "rev" 1)) (fx+ used vn) qfile qtotal
-                                     (if (fx< pn min-len) pn min-len)
-                                     (if (fx> sl max-dir) sl max-dir)))
+                  (init-build-loop (cddr pairs) rev1 (put out p (put rev1 "data" v)) (fx+ used vn) qfile qtotal
+                                   (if (fx< pn min-len) pn min-len)
+                                   (if (fx> sl max-dir) sl max-dir))
                   (values nil (map) 0 0 0)))
               (values nil (map) 0 0 0)))
           (values nil (map) 0 0 0)))))
@@ -260,23 +258,34 @@
                 (or hit (and (fx> (len k) plen) (fx= (byte k plen) 47) (string-eq-at k 0 path))))
               nil files))
 
-  ;; Deduplicate root `/` children in one fold using SIMD slash scan and zero-alloc slice lookup (`rt_b_map_get_str_sub`).
+  ;; Inline 5-byte prefix slash check avoiding rt_b_bytes_find_byte call overhead on typical short directory segments.
+  (def- find-slash-end ((p str) (start i64)) -> i64
+    (let ((n (len p)))
+      (cond
+        ((and (fx< (fx+ start 1) n) (fx= (byte p (fx+ start 1)) 47)) (fx+ start 1))
+        ((and (fx< (fx+ start 2) n) (fx= (byte p (fx+ start 2)) 47)) (fx+ start 2))
+        ((and (fx< (fx+ start 3) n) (fx= (byte p (fx+ start 3)) 47)) (fx+ start 3))
+        ((and (fx< (fx+ start 4) n) (fx= (byte p (fx+ start 4)) 47)) (fx+ start 4))
+        ((and (fx< (fx+ start 5) n) (fx= (byte p (fx+ start 5)) 47)) (fx+ start 5))
+        ((fx>= (fx+ start 6) n) n)
+        (t (let ((sl (bytes-find-byte p (fx+ start 6) 47))) (if (fx< sl 0) n sl))))))
+
+  ;; Deduplicate root `/` children in one fold using inline short-segment slash scan and zero-alloc slice lookup.
   (def- child-names-root ((files (map str any))) -> (list str)
     (map-keys
       (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
-                  (let* ((sl (bytes-find-byte p 1 47))
-                         (e (if (fx< sl 0) (len p) sl)))
+                  (let ((e (find-slash-end p 1)))
                     (if (get acc (sub p 1 e)) acc (put acc (sub p 1 e) t))))
                 (map) files)))
 
   ;; Deduplicate one non-root directory level's children; map-keys orders the resulting byte strings.
   (def- child-names ((files (map str any)) (prefix str)) -> (list str)
-    (let ((plen (len prefix)))
+    (let ((plen (len prefix))
+          (b1 (byte prefix 1)))
       (map-keys
         (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
-                    (if (string-eq-at p 0 prefix)
-                      (let* ((sl (bytes-find-byte p plen 47))
-                             (e (if (fx< sl 0) (len p) sl)))
+                    (if (and (fx> (len p) plen) (fx= (byte p 1) b1) (string-eq-at p 0 prefix))
+                      (let ((e (find-slash-end p plen)))
                         (if (get acc (sub p plen e)) acc (put acc (sub p plen e) t)))
                       acc))
                   (map) files))))

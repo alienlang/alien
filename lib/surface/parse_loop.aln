@@ -3,14 +3,14 @@
 
 (module surface.parse_loop
   (export
-    p-atom p-sym p-list p-vec p-quote p-raw p-emit p-lcall p-form p-cmt pnode-depth pnode->emit pnodes->emits
+    p-atom p-sym p-sym-folded p-list p-vec p-quote p-raw p-emit p-lcall p-form p-cmt pnode-depth pnode->emit pnodes->emits
     acc-empty acc-empty-cached acc-helpers acc-recs acc-used acc-fvs acc-binders acc-lcall-count acc-pidx
     acc-cache4 acc-with-cache4 acc-ty-anns acc-add-ty-ann
     acc-with-helpers acc-add-fv acc-add-binder acc-inc-lcall acc-new-for-loop
     env-new env-consts env-alias-mods env-val-decls env-all-decls env-type-defs env-enum-ctors env-wild-maps
     env-lex env-shadows env-scope-kind env-fn-meta env-loop-depth
     env-with-scope env-with-effs env-set-fn-meta env-enter-fn env-enter-loop env-bind env-bind-pat-vars
-    env-check-case-collision env-lookup-loop env-lookup-local env-is-const-p env-note-use
+    env-check-case-collision env-check-case-collision-folded env-lookup-loop env-lookup-local env-is-const-p env-note-use
     prescan-scope finalize-loop)
 
   (import surface.lex :as lx)
@@ -60,10 +60,14 @@
     (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
       (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
+  ;; Builds an atom PNode from an already ASCII-folded symbol name (avoids redundant sym-ascii-fold).
+  (def p-sym-folded ((fnm str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+      (vec 'atom (sx/encode-sym-folded fnm) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+
   ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
   (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
-      (vec 'atom (sx/encode-sym raw-name) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+    (p-sym-folded (sx/sym-ascii-fold raw-name) l0 c0 l1 c1 mk ms lead trail))
 
   ;; Builds a list PNode with O(direct children) cached depth + dirty + has-cmt metadata and nil form tag.
   (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
@@ -400,47 +404,54 @@
            (lm1 (put (at e 9) fnm (vec ndepth arity))))
       (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) (at e 8) lm1 ndepth (at e 11) (at e 12))))
 
+  ;; Checks value-namespace ASCII case-folding collisions using pre-folded fnm (O(1) fast-exit when shadows map is empty).
+  (def env-check-case-collision-folded ((e any) (raw-name str) (fnm str) (l0 i64) (c0 i64)) -> any
+    (let ((sh (at e 6)))
+      (if (fx= (len sh) 0)
+        t
+        (let ((rec (map-get-or sh fnm nil)))
+          (if (null rec)
+            t
+            (let ((binder-orig (at rec 0))
+                  (outer-orig (at rec 1)))
+              (if (and (not (equal raw-name binder-orig)) (equal raw-name outer-orig))
+                (pt/p-fail-at l0 c0
+                  (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
+                       "', shadowing value declaration '" outer-orig "'"))
+                t)))))))
+
   ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0).
   (def env-check-case-collision ((e any) (raw-name str) (l0 i64) (c0 i64)) -> any
-    (let* ((fnm (sx/sym-ascii-fold raw-name))
-           (sh (at e 6)))
-      (if (has sh fnm)
-        (let* ((rec (get sh fnm))
-               (binder-orig (at rec 0))
-               (outer-orig (at rec 1)))
-          (if (and (not (equal raw-name binder-orig)) (equal raw-name outer-orig))
-            (pt/p-fail-at l0 c0
-              (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
-                   "', shadowing value declaration '" outer-orig "'"))
-            t))
-        t)))
+    (let ((sh (at e 6)))
+      (if (fx= (len sh) 0)
+        t
+        (env-check-case-collision-folded e raw-name (sx/sym-ascii-fold raw-name) l0 c0))))
 
   ;; Looks up folded name fnm in the active loop map in O(1), returning #(is-innermost arity) or nil (fast-exits when outside loops).
   (def env-lookup-loop ((e any) (fnm str)) -> any
     (let ((ld (at e 10)))
       (if (fx<= ld 0)
         nil
-        (let ((lm (at e 9)))
-          (if (has lm fnm)
-            (let ((entry (get lm fnm)))
-              (if (null entry)
-                nil
-                (vec (fx= (at entry 0) ld) (at entry 1))))
-            nil)))))
+        (let ((entry (map-get-or (at e 9) fnm nil)))
+          (if (null entry)
+            nil
+            (vec (fx= (at entry 0) ld) (at entry 1)))))))
 
-  ;; Looks up folded name fnm in the lexical binding map in O(1), returning its entry or nil.
+  ;; Looks up folded name fnm in the lexical binding map in O(1) single probe, returning its entry or nil.
   (def env-lookup-local ((e any) (fnm str)) -> any
     (let ((lex (at e 5)))
-      (if (has lex fnm) (get lex fnm) nil)))
+      (if (fx= (len lex) 0) nil (map-get-or lex fnm nil))))
 
-  ;; Resolves in strict O(1) whether a bare or module-qualified name refers to an unshadowed visible constant.
+  ;; Resolves in strict O(1) whether a bare or module-qualified name refers to an unshadowed visible constant (O(1) empty fast-exit).
   (def env-is-const-p ((e any) (is-qual bool) (alias-fold str) (mem-fold str) (full-fold str)) -> bool
     (if is-qual
       (let ((am (at e 1)))
-        (if (has am alias-fold)
-          (has (get am alias-fold) mem-fold)
-          nil))
-      (has (at e 0) full-fold)))
+        (if (fx= (len am) 0)
+          nil
+          (let ((mm (map-get-or am alias-fold nil)))
+            (if (null mm) nil (has mm mem-fold)))))
+      (let ((cs (at e 0)))
+        (if (fx= (len cs) 0) nil (has cs full-fold)))))
 
   ;; Records a free variable use in acc if fnm refers to a lexical variable bound outside the current loop.
   (def env-note-use ((e any) (fnm str) (acc any)) -> any
@@ -463,8 +474,8 @@
         (and (eq open-k 'lbrace) (eq k 'hash-lbrace))
         (and (eq open-k 'lbrack) (eq k 'hash-lbrack))))
 
-  ;; Zero-alloc index scan skipping one balanced group over token vector toks[i..n).
-  (def- skip-balanced-vec ((toks (vec any)) (i i64) (n i64) (open-k sym) (close-k sym) (depth i64)) -> i64
+  ;; Zero-alloc index scan skipping one balanced group over typed token vector toks[i..n).
+  (def- skip-balanced-vec ((toks (vec lx/Tok)) (i i64) (n i64) (open-k sym) (close-k sym) (depth i64)) -> i64
     (if (fx>= i n)
       (if (fx> n 0) (fx- n 1) 0)
       (let ((k (lx/tok-kind (vec-ref toks i))))
@@ -1009,8 +1020,30 @@
                                   (if is-new (cons fnm refs) refs))))
         (t (collect-authored-refs (pt/ps-next ps) stop-rbrace bdepth adecls rseen refs)))))
 
-  ;; Zero-alloc linear check for loop/for/while keywords in toks[i..n); skips authored-ref HAMT pass when no loops or wildcards exist.
-  (def- has-loop-kw-vec ((toks (vec any)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)) -> bool
+  ;; Advances past dotted module path tails ('.' (ident|raw-ident))* and skips '{ ... }' iff immediately followed by '{'.
+  (def- skip-mod-path-tail-vec ((toks (vec lx/Tok)) (p i64) (n i64) (fallback i64)) -> i64
+    (if (fx>= p n)
+      fallback
+      (let ((k (lx/tok-kind (vec-ref toks p))))
+        (cond
+          ((eq k 'lbrace) (skip-balanced-vec toks p n 'lbrace 'rbrace 0))
+          ((and (eq k 'dot) (fx< (fx+ p 1) n)
+                (let ((k2 (lx/tok-kind (vec-ref toks (fx+ p 1))))) (or (eq k2 'ident) (eq k2 'raw-ident))))
+           (skip-mod-path-tail-vec toks (fx+ p 2) n fallback))
+          (t fallback)))))
+
+  ;; Skips past a top-level 'module ident(.ident)* { ... }' decl at index i (only at statement start; otherwise returns i+1).
+  (def- skip-mod-block-vec ((toks (vec lx/Tok)) (i i64) (n i64)) -> i64
+    (let ((fb (fx+ i 1)))
+      (if (and (fx< fb n)
+               (or (fx= i 0)
+                   (let ((pk (lx/tok-kind (vec-ref toks (fx- i 1))))) (or (eq pk 'semi) (eq pk 'rbrace))))
+               (let ((k1 (lx/tok-kind (vec-ref toks fb)))) (or (eq k1 'ident) (eq k1 'raw-ident))))
+        (skip-mod-path-tail-vec toks (fx+ i 2) n fb)
+        fb)))
+
+  ;; Zero-alloc linear check for loop/for/while keywords in toks[i..n); skips verified top-level module bodies (each prescans itself).
+  (def- has-loop-kw-vec ((toks (vec lx/Tok)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)) -> bool
     (if (fx>= i n)
       nil
       (let* ((tok (vec-ref toks i))
@@ -1020,21 +1053,24 @@
           ((and stop-rbrace (fx= bdepth 0) (eq k 'rbrace)) nil)
           ((eq k 'ident)
            (let* ((txt (lx/tok-text tok)) (tl (len txt)))
-             (if (and (fx>= tl 3) (fx<= tl 5)
-                      (let ((b0 (byte txt 0)))
-                        (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
-                            (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
-                            (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))
-               t
-               (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace bdepth))))
+             (cond
+               ((and (not stop-rbrace) (fx= bdepth 0) (fx= tl 6) (fx= (byte txt 0) 109) (equal txt "module"))
+                (has-loop-kw-vec toks (skip-mod-block-vec toks i n) n stop-rbrace 0))
+               ((and (fx>= tl 3) (fx<= tl 5)
+                     (let ((b0 (byte txt 0)))
+                       (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
+                           (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
+                           (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))
+                t)
+               (t (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace bdepth)))))
           ((or (eq k 'lbrace) (eq k 'hash-lbrace))
            (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace (fx+ bdepth 1)))
           ((eq k 'rbrace)
            (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace (if (fx> bdepth 0) (fx- bdepth 1) 0)))
           (t (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace bdepth))))))
 
-  ;; Zero-alloc index scan over toks[i..n) reserving authored ident/raw-ident/sexp symbols (skips rseen/refs when no wildcards).
-  (def- collect-authored-refs-vec ((toks (vec any)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)
+  ;; Zero-alloc index scan over typed toks[i..n) reserving authored ident/raw-ident/sexp symbols (skips rseen/refs when no wildcards).
+  (def- collect-authored-refs-vec ((toks (vec lx/Tok)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)
                                    (need-refs bool) (adecls any) (rseen any) (refs (list str))) -> any
     (if (fx>= i n)
       (vec adecls refs rseen)

@@ -885,13 +885,15 @@
   (def- h2-prefetch-tail ((buf str) (p i64) (e i64) (acc i64)) -> i64
     (if (fx>= p e) acc (h2-prefetch-tail buf (fx+ p 64) e (fxxor acc (byte buf p)))))
 
-  ;; Inner 4x-unrolled 64-byte cache-line prefetch loop over buf[p..e), finishing the last 0..3 samples via tail loop.
-  (def- h2-prefetch-loop ((buf str) (p i64) (e4 i64) (e i64) (acc i64)) -> i64
-    (if (fx>= p e4)
+  ;; Inner 8x-unrolled 64-byte cache-line prefetch loop over buf[p..e), finishing the last 0..7 samples via tail loop.
+  (def- h2-prefetch-loop ((buf str) (p i64) (e8 i64) (e i64) (acc i64)) -> i64
+    (if (fx>= p e8)
       (h2-prefetch-tail buf p e acc)
-      (let ((x (fxxor (fxxor (byte buf p) (byte buf (fx+ p 64)))
-                      (fxxor (byte buf (fx+ p 128)) (byte buf (fx+ p 192))))))
-        (h2-prefetch-loop buf (fx+ p 256) e4 e (fxxor acc x)))))
+      (let* ((x0 (fxxor (fxxor (byte buf p) (byte buf (fx+ p 64)))
+                        (fxxor (byte buf (fx+ p 128)) (byte buf (fx+ p 192)))))
+             (x1 (fxxor (fxxor (byte buf (fx+ p 256)) (byte buf (fx+ p 320)))
+                        (fxxor (byte buf (fx+ p 384)) (byte buf (fx+ p 448))))))
+        (h2-prefetch-loop buf (fx+ p 512) e8 e (fxxor acc (fxxor x0 x1))))))
 
   ;; Prefetches every 64-byte-stride cache line in buf[off..end) (s, s+64, s+128, ... < e) into L2 cache and dTLB so
   ;; subsequent variable-stride frame-header parsing runs at L2 hit latency instead of serialized DRAM pointer-chasing.
@@ -902,8 +904,8 @@
            (s (cond ((fx< off 0) 0) ((fx> off e) e) (t off))))
       (cond
         ((fx>= s e) 0)
-        ((fx<= (fx- e s) 192) (h2-prefetch-tail buf s e 0))
-        (t (h2-prefetch-loop buf s (fx- e 192) e 0)))))
+        ((fx<= (fx- e s) 448) (h2-prefetch-tail buf s e 0))
+        (t (h2-prefetch-loop buf s (fx- e 448) e 0)))))
 
   ;; Zero-call inline RFC 9113 frame parser macro for single-pass connection engines: validates ALL RFC 9113 Sections
   ;; 4-6 frame rules (DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE,

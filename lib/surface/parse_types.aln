@@ -8,7 +8,7 @@
     ps-depth ps-with-depth ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
     ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
-    p-err-p p-fail p-fail-at tok-end-lc
+    p-err-p p-fail p-fail-at tok-end-lc ps-end-col
     encode-aln-str
     mk-atom mk-sym mk-list mk-vec mk-quote mk-raw
     raw-ends-in-comment-p parse-sexp-escape
@@ -27,7 +27,7 @@
 
   ;; File-invariant parser context shared across all ParseState transitions (allocated once per file).
   (struct ParseCtx
-    (toks (vec any))
+    (toks (vec lx/Tok))
     (n i64)
     (src str))
 
@@ -40,13 +40,13 @@
     (flags i64))
 
   ;; Creates a parser stream over token vector toks at index 0 with depth 0, in-loop nil, and empty raw source.
-  (def ps-new ((toks (vec any))) -> ParseState
+  (def ps-new ((toks (vec lx/Tok))) -> ParseState
     (let ((n (vec-len toks)))
       (make-parsestate (make-parsectx toks n "") 0
                        (if (fx> n 0) (vec-ref toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0)))
 
   ;; Creates a parser stream over token vector toks retaining original raw source src for exact token spans.
-  (def ps-new-with-src ((toks (vec any)) (src str)) -> ParseState
+  (def ps-new-with-src ((toks (vec lx/Tok)) (src str)) -> ParseState
     (let ((n (vec-len toks)))
       (make-parsestate (make-parsectx toks n src) 0
                        (if (fx> n 0) (vec-ref toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0)))
@@ -102,7 +102,7 @@
     (if (parsestate-pend ps) nil (lx/tok-trail (parsestate-cur ps))))
 
   ;; Returns the underlying token vector shared by ps (for zero-alloc index scans when pend is nil).
-  (def ps-toks ((ps ParseState)) -> (vec any)
+  (def ps-toks ((ps ParseState)) -> (vec lx/Tok)
     (parsectx-toks (parsestate-ctx ps)))
 
   ;; Returns the current token index into ps-toks.
@@ -293,6 +293,12 @@
       ((fx>= i end) (vec ln cl))
       ((fx= (byte src i) 10) (scan-raw-end-lc src (fx+ i 1) end (fx+ ln 1) 1))
       (t (scan-raw-end-lc src (fx+ i 1) end ln (fx+ cl 1)))))
+
+  ;; Returns positive-width end column for any single-line (non-'str) token with zero heap allocation.
+  (def ps-end-col ((ps ParseState)) -> i64
+    (let* ((c (parsestate-cur ps))
+           (w (fx- (lx/tok-end c) (lx/tok-start c))))
+      (fx+ (lx/tok-col c) (if (fx> w 0) w 1))))
 
   ;; Returns positive-width end (line, col) for the current token using raw byte spans (never decoded string text).
   (def tok-end-lc ((ps ParseState)) -> (vec i64)

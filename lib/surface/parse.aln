@@ -803,13 +803,13 @@
 
   ;; Parses .al source text into #(ok EmitDoc) or #(err msg), hoisting any unattached interior comments safely.
   (def parse-al ((src str)) -> any
-    (let ((lr (lx/tokenize src)))
+    (let ((lr (lx/tokenize-vec src)))
       (if (not (eq (at lr 0) 'ok))
         lr
         (let* ((lv (at lr 1))
                (sheb-raw (at lv 0))
                (shebang (if (stringp sheb-raw) sheb-raw ""))
-               (toks (list->vec (at lv 1)))
+               (toks (at lv 1))
                (eof-cmts (at lv 2)))
           (p-let* ((ps0 (pt/ps-new-with-src toks src))
                    (:try pre (pl/prescan-scope ps0 nil nil nil))
