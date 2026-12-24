@@ -176,10 +176,10 @@
   ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
   (def- tmpl-shard-sha-pin ((nm str)) -> str
     (cond
-      ((equal nm "core") "0dfc1c6ce2214666087c0c9880ecc24818765e0189515053c1dc0e50266e249e")
+      ((equal nm "core") "6a1030f3a5d122a3d2c0e48889cc32de3e26bab7fe69ee86087f22c0defc978a")
       ((equal nm "num")  "96a6bc6b282040302984e242c325e9cfdca5b9e037c681fa7d1981954e907731")
       ((equal nm "data") "87b51f61a0e939dbce77b4cc3a0d208161b21884b352455a09df2258e4733431")
-      ((equal nm "sys")  "dda5318dcb44e86a211d952589a087484fddc089255c264cfc6a94a982c8f370")
+      ((equal nm "sys")  "6ffb429a2d2efb4da0e4b417c09fd9cb9fde87170a898a052b7484292bb57c3d")
       ((equal nm "sb")   "cddff0645787c914786f509bf43bc33fa68f2119a3c776c902645ad016bf8bb9")
       ((equal nm "par")  "23d2b6af2a46a3e1819ead9c402fc4a65b1b66732f5517385b77da615ca8a20e")
       ((equal nm "pal")  "2c7de18241bec75b6d91eaf41258009fbeb20fb795a3e203cd54d39ddc8e0105")

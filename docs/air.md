@@ -211,7 +211,7 @@ Every target uses the same tagged-word model.
   The transfer image holds one reference per distinct leaf; receivers register their own holds before
   dropping the image. Major GC marks live holds and releases the others. These leaves can never be reused in
   place by FBIP. Capped receivers instead copy them into their own heap so they remain charged to the cap.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L317) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L256) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L325) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L256) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -591,13 +591,13 @@ Capabilities (§5.6) are tracked as a separate mask.
 
 ### 6.1 Safepoints
 
-- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1091) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
+- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1098) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
 - **Arena exit** takes **all** result values `(v0..v(k-1) -> v0'..v(k-1)')` without relying on the dynamic
   `mv-marker`, so exact multiple values work inside
   [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena). It kills every other `val` defined
   inside the arena region, and no load (including token-free `l.load.imm`) may move across an arena exit or
   unwind edge. For single-value exits (`k == 1`),
-  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1091) rewinds immediately on non-arena results or
+  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1098) rewinds immediately on non-arena results or
   calls `rt_w1s_arena_exit_evac`, whose nursery-compacting evacuation (`rt_w1s_arena_evac_nur`) lays out the
   compacted return graph parents-first (reverse of bump allocation order) and defensively aborts to old-gen
   `rt_w1s_arena_evac_val` whenever it encounters any HAMT map (`hdr == 6312`), returning `2` on a root hit
@@ -647,7 +647,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
 - **Cold-safepoint `l.alloc` (x86-64 & AArch64):** plain `l.alloc` carries MIR flag `256` (cold safepoint).
   Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved) on x86-64 and `x0`/`x16`/`x17`
   on AArch64, so other caller-saved registers stay live across allocations on the hot path. The out-of-line
-  [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L306) slow path saves every caller-saved register live
+  [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L314) slow path saves every caller-saved register live
   across the safepoint into RA-planned save slots
   ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L346): counted GC slots for `val`, raw slots
   otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
@@ -854,7 +854,7 @@ Instruction selection runs **before** register allocation and produces target MI
 - **`reserved`:** reload/cycle/veneer temps
 
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
-- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1091) resets them to `nil` before it can rewind the heap over the region.
+- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1098) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
   costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L1007)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
@@ -2178,7 +2178,9 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
 - **`arena-epoch` / `arena-epoch-gen`:** 70112 / 70120 (active lazy per-arena epoch and monotonic per-TC generator for arena-born old-gen `!strbuf` writability)
 - **`arena-epochs`:** 72192-72703 (64 saved outer `arena-epoch` qwords restored on nested `with-arena` exit/unwind)
 - **`ext-bytes-owner-id` / `ext-bytes-tab-ptr` / `ext-bytes-tab-cap` / `ext-bytes-live-cnt`:** 73728 / 73736 / 73744 / 73752 (per-thread pinned host-mapping owner ID, private slot-table pointer/capacity, and unreleased slot count; ACR `rt_acr_madvise_pages` starts at 73760)
-- **arena prefault high-water mark (raw TC offset):** 73760 (monotonic per-TC address limit for main-thread non-ACR `rt_w1s_arena_grow` background nursery prefaulting; zeroed by ACR `rt_acr_madvise_pages` on actor reuse)
+- **arena prefault high-water mark (raw TC offset):** 73760 (monotonic page-aligned per-TC address limit for
+  main-thread non-ACR `rt_w1s_arena_grow_pf` background nursery prefaulting; zeroed by
+  `rt_w1s_nursery_unmap` and ACR `rt_acr_madvise_pages` on actor reuse)
 - **arena saved nursery-end (raw TC offset):** 73768 (pre-growth `nursery-end` saved on first `rt_w1s_arena_grow` so outermost `with-arena` exit and non-sandbox GC drop region growth back to the active soft young end or `base + nursery-size`, with outermost exit preserving growth state across `rt_w1s_arena_do_reset` so `rt_w1s_arena_shrink_ret` may run a fail-open Path-B minor GC when nursery occupancy is high; zeroed by ACR `rt_acr_madvise_pages` on actor reuse)
 - **arena nursery-compaction abort cooldown (raw TC offsets):** 73816 (single-value non-map arena frames)
   and 73824 (single-value map-allocating arena frames, selected when `arena-stack[d].flags` bit 2 is set by
@@ -2215,5 +2217,10 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
   transfer, or freeze in `rt_w2p_xfer_pack_opt`, `rt_w2p_xf_val_slow`, `rt_w2p_sbin_register_tc`, and
   `rt_w1s_freeze_xf_leaf`, and masked off perm/heap copies via `and hdr -7`). Hot `-O2` loop-bearing x86-64
   `l.vec.writable` probes test `TC[73936] & [obj]` inline before falling through to `rt_x64_wr_slow`.
+- **`--lib` runtime transient init-error flag (raw TC offset):** 73984 (non-spoofable per-TC bit cleared
+  before every `rt_lib_run_init_on_tc` / `rt_lib_run_mod_init_on_tc` attempt and cleared on every user
+  `(error ...)` / non-transient `rt_fatal_str`; set to `1` exclusively by runtime `rt_gc_oom` and
+  non-sandbox-2 `rt_sb_stack_err` on non-static/non-wasm32/non-freestanding builds so `--lib` init retry
+  never trusts user error text).
 
 `*` = scanned by the GC (extra arguments only up to `extra-argc`). Raw data must never be stored in scanned slots.

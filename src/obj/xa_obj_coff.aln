@@ -627,6 +627,20 @@
                (ret))))
     (xa-qs-fix-ir a0)))
 
+;; Reset `xa_qs_state` to 0 immediately after `xa_init_program`'s SEH-compliant GC-frame prologue so a
+;; Win64 `--lib` retry after transient OOM re-unpacks `>= 4`-cell static quotes instead of reading `nil`.
+(def- xa-obj-coff-inject-qs-reset (ir acc)
+  (if (null ir)
+    (reverse (xa-asm acc (lea-rip 0 "xa_qs_state") (mov-ri 1 0) (mov-mr 0 0 1)))
+    (let* ((ins (car ir))
+           (op (if (pairp ins) (car ins) -1))
+           (pro-p (or (and (null acc) (fx= op 0)) (fx= op 18) (fx= op 20)
+                      (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+                      (and (fx= op 12) (fx= (nth 1 ins) 4)))))
+      (if pro-p
+        (xa-obj-coff-inject-qs-reset (cdr ir) (cons ins acc))
+        (xa-append-fast (reverse (xa-asm acc (lea-rip 0 "xa_qs_state") (mov-ri 1 0) (mov-mr 0 0 1))) ir)))))
+
 ;; Emit Win64 `xa_init_program` plus lazy 1..7B variable-length global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 ;; and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 (def xa-obj-coff-init-program-ir-qs (cmod top-fn tc-r15-p)
@@ -641,9 +655,10 @@
              (ncells (at st1 10))
              (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq (map)) nil))
              (ipr (xa-obj-x64-init-program-ir-for qmod1 eager top-fn tc-r15-p))
+             (init-ir (xa-obj-coff-inject-qs-reset (cdr ipr) nil))
              (packed (bytes-concat (reverse (at st1 9))))
              (qsd (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells qmod1)))
-        (list (car ipr) (xa-append-fast (cdr ipr) (xa-obj-coff-qs-routines-ir)) qsd)))))
+        (list (car ipr) (xa-append-fast init-ir (xa-obj-coff-qs-routines-ir)) qsd)))))
 
 ;;; ============================================================================
 ;;; Win64 COFF Native `-g` DWARF 4 Sections (.debug_abbrev .. .debug_loc)
