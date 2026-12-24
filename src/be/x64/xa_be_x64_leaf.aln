@@ -1690,42 +1690,14 @@
 ;; Convert rep list `xs` into printable strings.
 (def- xa-be-t2-str-list (xs acc)
   (if (null xs) (reverse acc) (xa-be-t2-str-list (cdr xs) (cons (xa-air-fmt-type (car xs)) acc))))
-;; Collect all RIP-relative rodata labels referenced by `movdqu xmm, [rip+lbl]` (op 180) in `ninsts`.
-(def- xa-be-x64-t2-collect-ro-lbls (insts acc)
-  (if (null insts)
-    acc
-    (let ((ins (car insts)))
-      (xa-be-x64-t2-collect-ro-lbls (cdr insts)
-        (if (and (pairp ins) (equal (car ins) 180) (pairp (cdr ins)) (pairp (cdr (cdr ins))) (stringp (nth 2 ins)))
-          (put acc (nth 2 ins) t)
-          acc)))))
-
-;; Scan reversed `xcmdata` for immutable 16B rodata pool entries `(50) (0 lbl) (46 lo) (46 hi)` whose `lbl` is in `want`.
-(def- xa-be-x64-t2-rodata-scan (xs want seen acc)
-  (if (null xs)
-    (bytes-concat acc)
-    (let ((d0 (car xs)) (r1 (cdr xs)))
-      (if (and (pairp d0) (eq (car d0) 46) (pairp r1) (pairp (car r1)) (eq (car (car r1)) 46) (numberp (cadr (car r1))))
-        (let ((r2 (cdr r1)))
-          (if (and (pairp r2) (pairp (car r2)) (eq (car (car r2)) 0) (stringp (cadr (car r2)))
-                   (has want (cadr (car r2))) (not (has seen (cadr (car r2))))
-                   (pairp (cdr r2)) (equal (car (cdr r2)) '(50)))
-            (let* ((lbl (cadr (car r2)))
-                   (lo (cadr (car r1)))
-                   (row (bytes-concat (list " (" (xa-ir-sexp-esc lbl) " " (str lo) ")"))))
-              (xa-be-x64-t2-rodata-scan (cdr r2) want (put seen lbl t) (cons row acc)))
-            (xa-be-x64-t2-rodata-scan r1 want seen acc)))
-        (xa-be-x64-t2-rodata-scan r1 want seen acc)))))
-
-;; Format optional ` (rodata (LBL BITS) ...)` evidence section for rodata constants referenced in `ninsts`.
-(def- xa-be-x64-t2-fmt-rodata (ninsts xcmdata)
-  (if (null xcmdata)
+;; Format optional ` (rodata (LBL BITS) ...)` evidence section for rodata constants referenced in `ninsts` via O(1) lookup.
+;; Accepts either a pre-indexed `lbl -> lo` map (O(I_fn) per function, O(F + D) per module) or raw reversed `xcmdata`.
+(def- xa-be-x64-t2-fmt-rodata (ninsts ro-src)
+  (if (null ro-src)
     ""
-    (let ((want (xa-be-x64-t2-collect-ro-lbls ninsts (map))))
-      (if (fx= (map-len want) 0)
-        ""
-        (let ((rows (xa-be-x64-t2-rodata-scan xcmdata want (map) nil)))
-          (if (equal rows "") "" (cat " (rodata" (cat rows ")"))))))))
+    (let* ((ro-m (if (mapp ro-src) ro-src (xa-be-x64-t2-index-rodata ro-src (map))))
+           (rows (if (fx= (map-len ro-m) 0) "" (xa-be-x64-t2-fmt-rodata-rows ninsts ro-m (map) nil))))
+      (if (equal rows "") "" (cat " (rodata" (cat rows ")"))))))
 
 ;; Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
 ;; and optional `xcmdata` for exact rodata constant pool resolution.

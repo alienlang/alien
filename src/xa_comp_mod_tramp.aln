@@ -2203,7 +2203,7 @@
   (if (null insts) acc
     (let* ((ins (car insts)) (op (if (pairp ins) (car ins) -1))
            (lbl (cond
-                  ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16) (fx= op 180)) (nth 2 ins))
+                  ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (nth 2 ins))
                   ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 17)) (nth 1 ins))
                   (t nil))))
       (xa-fsc-x64-ext-refs (cdr insts) def-m

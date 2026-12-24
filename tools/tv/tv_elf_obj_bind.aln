@@ -1765,6 +1765,17 @@
                          "\n")))
             (cons t (cat mn sfx "ymm" (str d) ", ymm" (str s1) ", " mem tail)))))))
 
+  ;; Format Wave-4K RIP-relative 256-bit broadcast op 420 `(420 ymm lbl kind)` in Intel-syntax GAS (fail-closed).
+  (def- fmt-x64-vbcast-yrip ((it any)) -> any
+    (if (not (fx= (length it) 4))
+      (cons nil (cat "malformed op 420 arity: " (format-sexp it)))
+      (let ((y (nth 1 it)) (lbl (x64-lbl (nth 2 it))) (k (nth 3 it)))
+        (if (not (and (x64-reg16-ok-p y) (not (equal lbl "")) (not (s/contains lbl "\n"))
+                      (fixnump k) (or (fx= k 0) (fx= k 1))))
+          (cons nil (cat "invalid op 420 operands: " (format-sexp it)))
+          (cons t (cat (if (fx= k 0) "  vbroadcastss ymm" "  vbroadcastsd ymm") (str y)
+                       (if (fx= k 0) ", dword ptr [rip + " ", qword ptr [rip + ") lbl "]\n"))))))
+
   ;; Format one x86-64 MIR instruction into Intel-syntax GAS for ELF translation validation (fail-closed).
   (def- fmt-x64-mir-inst ((it any)) -> any
     (if (or (not (pairp it)) (not (numberp (car it))))
@@ -1847,6 +1858,7 @@
           (288 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
           (388 (cons t (cat "  cmp " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
           (419 (fmt-x64-vex-ym-op it))
+          (420 (fmt-x64-vbcast-yrip it))
           (else (cons nil (cat "unsupported x64 MIR opcode in TCB MIR->GAS printer: " (str op))))))))
 
   (def- emit-x64-mir-insts ((xs any) (acc (list str))) -> any

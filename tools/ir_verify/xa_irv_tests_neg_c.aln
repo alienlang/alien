@@ -1408,6 +1408,8 @@
       "xfn_sp_150@3: address-derived or raw allocation pointer in rax passed to <return>")
     (cons "air-mir-neg-x64-raw-s-spoof-op180"
       "xfn_sp_180@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op420"
+      "xfn_sp_420@3: address-derived or raw allocation pointer in rax passed to <return>")
     (cons "air-mir-neg-x64-raw-s-spoof-jcc-rt"
       "xfn_sp_j5@4: address-derived or raw allocation pointer in rax passed to <return>")
     (cons "air-mir-neg-x64-raw-s-spoof-jccfar-rt"
@@ -2284,6 +2286,7 @@
                   ("raw-s-spoof-op71" "xfn_sp_71" ((4 11 0) (71 216 11) (14 0 7 -5)))
                   ("raw-s-spoof-op150" "xfn_sp_150" ((150 224 0) (14 0 7 -5)))
                   ("raw-s-spoof-op180" "xfn_sp_180" ((180 0 "xstr_1") (14 0 7 -5)))
+                  ("raw-s-spoof-op420" "xfn_sp_420" ((420 0 "xbx_f32k_1" 0) (14 0 7 -5)))
                   ("raw-s-spoof-jcc-rt" "xfn_sp_j5" ((28 6 6) (5 "e" "rt_sb_stack_err") (14 0 7 -5)))
                   ("raw-s-spoof-jccfar-rt" "xfn_sp_j6" ((28 6 6) (6 "e" "rt_sb_stack_err") (14 0 7 -5)))
                   ("raw-s-spoof-call-rt" "xfn_sp_rt" 0 32 ((18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_not") (14 0 0 -5) (1 4 5) (19 5)))
