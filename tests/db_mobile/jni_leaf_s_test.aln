@@ -1736,11 +1736,12 @@
     "static void ref_call_post(int64_t k, int64_t rc, int64_t v, int64_t w, int64_t out[4]) {\n"
     "  int64_t res = rc;\n"
     "  if (k == 5) res = rc > 0 ? 1 : 0;\n"
-    "  if (k == 9) res = rc != 0 ? -1 : legacy_chk(8, v, 0, 0, 0);\n"
+    "  /* The count now comes directly from the core, widened before the signed error check. */\n"
+    "  if (k == 9) res = rc < 0 ? -1 : legacy_chk(8, rc > UINT32_MAX ? UINT32_MAX : rc, 0, 0, 0);\n"
     "  out[0] = k == 3 ? legacy_chk(7, v, 0, 0, 0) : v;\n"
     "  out[1] = res;\n"
     "  out[2] = (k == 3 || k == 6) ? -16 : k == 8 ? -1 : res;\n"
-    "  out[3] = rc != 0 ? 0 : w == 2 ? -1 : w;\n"
+    "  out[3] = k == 9 || rc != 0 ? 0 : w == 2 ? -1 : w;\n"
     "}\n"
     "static int chk_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg) {\n"
     "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
@@ -1782,6 +1783,12 @@
     "  CHK(adm_jni_s_call_post(6, 0, INT64_MIN, args) == -1 && args[0] == INT64_MIN, 223);\n"
     "  args[0] = 1;\n"
     "  CHK(adm_jni_s_call_post(2, 0, INT32_MIN, args) == 1 && args[0] == INT32_MIN, 224);\n"
+    "  args[0] = 2;\n"
+    "  CHK(!adm_jni_s_call_post(9, 0, 77, args) && args[1] == 0 && args[2] == 0, 225);\n"
+    "  CHK(!adm_jni_s_call_post(9, -5, 3, args) && args[1] == -1 && args[2] == -1, 226);\n"
+    "  CHK(!adm_jni_s_call_post(9, 7, 0, args) && args[1] == 7 && args[2] == 7, 227);\n"
+    "  CHK(!adm_jni_s_call_post(9, INT32_MAX + 1LL, 0, args) && args[1] == INT32_MAX, 228);\n"
+    "  CHK(!adm_jni_s_call_post(9, UINT32_MAX, 0, args) && args[2] == INT32_MAX, 229);\n"
     "  CHK(adm_jni_s_call_pre(4, 1, 0, 255, args) == 0 && args[2] == 1, 220);\n"
     "  CHK(adm_jni_s_call_pre(7, 1, 0, 0, args) == 0 && args[2] == 0, 221);\n"
     "  CHK(adm_jni_s_call_pre(10, 1, 0, 2, args) == 0 && args[2] == 2, 222);\n"
@@ -1818,7 +1825,7 @@
     "  CHK(adm_jni_s_call_pre(6, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 0, 157);\n"
     "  CHK(adm_jni_s_call_pre(2, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 128, 157);\n"
     "  CHK(adm_jni_s_call_post(3, 0, -1, io) == 1 && io[0] == INT64_MAX && io[1] == 0 && io[2] == -16, 158);\n"
-    "  CHK(adm_jni_s_call_post(9, 0, 0x1FFFFFFFFLL, io) == 0 && io[1] == INT32_MAX, 158);\n"
+    "  CHK(adm_jni_s_call_post(9, UINT32_MAX, 0, io) == 0 && io[1] == INT32_MAX, 158);\n"
     "  CHK(adm_jni_s_call_post(9, -1, 3, io) == 0 && io[1] == -1, 158);\n"
     "  CHK(adm_jni_s_call_post(5, -1, 0, io) == 0 && io[1] == 0 && io[2] == 0, 158);\n"
     "  io[0] = 2;\n"
@@ -1882,15 +1889,18 @@
              "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=0,0,128")
         (vec "(and (= kind 3) (< v 0))" "(and (= kind 3) (< v -1))" "151"
              "CALL POST k=3 rc=-17 v=-1 w=0 got=0,-1,-17,-16 want=0,9223372036854775807,-17,-16")
-        (vec "((> cnt 2147483647) 2147483647)" "((> cnt 2147483648) 2147483647)" "151"
-             (cat "CALL POST k=9 rc=0 v=2147483648 w=0 got=0,2147483648,2147483648,2147483648 "
-                  "want=0,2147483648,2147483647,2147483647"))
-        (vec "(set! res (if (> rc 0) 1 0))" "(set! res (if (>= rc 0) 1 0))" "151"
+        (vec "(> raw 2147483647)" "(> raw 2147483648)" "228" "")
+        (vec "(< raw 0) -1" "(<= raw 0) -1" "225" "")
+        (vec "(< raw 0) -1" "(< raw 0) raw" "226" "")
+        (vec "(t raw)" "(t v)" "225" "")
+        (vec "(> raw 2147483647)" "(> raw 6)" "227" "")
+        (vec "(= kind 9) (u> w 2)" "(u> w 2)" "225" "")
+        (vec "(set! res (if (> raw 0) 1 0))" "(set! res (if (>= raw 0) 1 0))" "151"
              (cat "CALL POST k=5 rc=0 v=-9223372036854775808 w=0 got=0,-9223372036854775808,1,1 "
                   "want=0,-9223372036854775808,0,0"))
         (vec "(if (= w 2) -1 w)" "w" "223" "")
         (vec "(if (= w 2) -1 w)" "(if (!= w 0) -1 w)" "224" "")
-        (vec "(or (!= rc 0) (u> w 2))" "(u> w 2)" "151"
+        (vec "(or (!= raw 0) (= kind 9)" "(or (= kind 9)" "151"
              (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
                   "want=0,-9223372036854775808,-17,-17"))
         (vec "33286" "32774" "150"

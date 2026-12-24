@@ -617,7 +617,10 @@
     "  pthread_cond_broadcast(&g_sync_cv);\n"
     "  pthread_mutex_unlock(&g_sync_mu);\n"
     "}\n"
-    "uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h) { return h ? h->mapped : 0u; }\n"
+    "static uint32_t mapped_override;\n"
+    "uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h) {\n"
+    "  return !h ? 0u : mapped_override ? mapped_override : h->mapped;\n"
+    "}\n"
     "int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
     "  if (!q) return ADM_ERR_CORRUPT; /* the call plan must refuse a missing request first */\n"
     "  if (!h || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
@@ -874,6 +877,9 @@
     "  if (db_opt <= 0 || fl_arr[0] != ADM_OK || g_last_mmap_override != 1 || g_last_defs_len != 90 || memcmp(g_last_defs_buf, golden_defs, 90) != 0) return 42;\n"
     "  if (g_last_open_verify != 0 || g_last_seg_format != 0 || g_last_require_writable != 1) return 42;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount(&env, NULL, db_opt) != 3) return 43;\n"
+    "  mapped_override = UINT32_MAX;\n"
+    "  if (JN(nativeMappedSegmentCount)(&env, NULL, db_opt) != INT32_MAX) return 43;\n"
+    "  mapped_override = 0;\n"
     "  g_total_cancel_calls = 0;\n"
     "  ThreadArg cta = { &env, db_opt, 0 }; pthread_t cth;\n"
     "  if (pthread_create(&cth, NULL, cross_thread_cancel_fn, &cta) != 0) return 10;\n"
@@ -1811,8 +1817,8 @@
         (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_REQ" "42")
         (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_DEFS" "5")
         (vec "if ((plan & ADM_JNI_PLAN_NAME)" "if (!(plan & ADM_JNI_PLAN_NAME)" "2")
-        (vec "if (plan & ADM_JNI_PLAN_SEAL) rc" "if (ka != NULL && ka->arr[2] != NULL) rc" "83")
-        (vec "    return (*env)->ExceptionCheck(env) ? ADM_ERR_BAD_ARG : ADM_OK;\n}\n\n/* Wipe a sealed"
+        (vec "if (plan & ADM_JNI_PLAN_SEAL) {" "if (ka != NULL && ka->arr[2] != NULL) {" "83")
+        (vec "    return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;\n}\n\n/* Wipe a sealed"
              "    return ADM_OK;\n}\n\n/* Wipe a sealed" "102")
         (vec "out_loss_range, -3, io)" "out_loss_range, -3, (jlong[]){1, io[1], io[2]})" "68")
         (vec "locked_op(ADM_JNI_DB_CLOSE_END, db_handle, 0, io) >= 0" "false" "22")
@@ -1849,14 +1855,19 @@
         (vec "ADM_OPEN(nativeDbOpen, PLAIN," "ADM_OPEN(nativeDbOpen, OPTS," "69")
         (vec "nativeOpenWithOpts2, OPTS, mm, verify, fmt," "nativeOpenWithOpts2, OPTS, mm, fmt, verify," "64")
         (vec "c.name, opts.require_writable, &c.keys.cfg" "c.name, opts.mmap_override + 1, &c.keys.cfg" "47")
-        (vec "rc == ADM_OK && mode == ADM_JNI_OPEN_SEALED" "rc == ADM_OK && mode != ADM_JNI_OPEN_SEALED" "6")
-        (vec "c->name, x, y, RESP" "c->name, y, x, RESP" "58")
-        (vec "c->status + 1, c->status + 2" "c->status + 2, c->status + 1" "54")
+        (vec "rc = (io[1] & ADM_JNI_PLAN_SEAL)" "rc = !(io[1] & ADM_JNI_PLAN_SEAL)" "6")
+        (vec "c->name, x, y, DB_RESP" "c->name, y, x, DB_RESP" "58")
+        (vec "DB_META(c->status)" "c->status + 2, c->status + 1" "54")
         (vec "adm_jni_s_bytes_post(rc, ran," "adm_jni_s_bytes_post(rc, 1," "102")
         (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(10, &c, (jint)plan[4]," "5")
         (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(kind, &c, arg," "33")
         (vec "return adm_db_manifest_generation(p->dbh, v);" "return ADM_OK;" "92")
-        (vec "            *v = adm_db_mapped_segment_count(p->dbh);\n" "" "43")
+        (vec "return adm_db_mapped_segment_count(p->dbh);" "return ADM_OK;" "43")
+        (vec "return adm_db_mapped_segment_count(p->dbh);" "return (jint)adm_db_mapped_segment_count(p->dbh);" "43")
+        (vec "adm_shell_detect_class(p->shell, c->status)" "adm_shell_detect_class(p->shell, c->status + 1)" "3")
+        (vec "(const void *)c.status : io" "(const void *)(c.status + 1) : io" "3")
+        (vec "adm_jni_s_call_post(kind, raw," "adm_jni_s_call_post(kind, (jint)raw," "43")
+        (vec "COPY_STR(query_tag, buf, TAG)" "COPY_STR(query_tag, buf, STORE_ID)" "29")
         (vec "ADM_JNI_CANCEL && r != 0" "ADM_JNI_CANCEL && r == 0" "45")
         (vec "(int32_t)plan[1]);" "(int32_t)plan[2]);" "33")
         (vec "(jsize)plan[3], c.status" "plan[3] ? 1 : 0, c.status" "54")

@@ -32,7 +32,7 @@ ADM_JNI_LEAF_HIDDEN
 int64_t adm_jni_s_call_pre(int64_t kind, int64_t has_env, int64_t out_len, int64_t arg, int64_t *io);
 /* Region: +1 int, -1 long, 0 skip. */
 ADM_JNI_LEAF_HIDDEN
-int64_t adm_jni_s_call_post(int64_t kind, int64_t rc, int64_t v, int64_t *io);
+int64_t adm_jni_s_call_post(int64_t kind, int64_t raw, int64_t v, int64_t *io);
 #ifdef __cplusplus
 }
 #endif
