@@ -803,15 +803,16 @@
 
   ;; Shared parser core: parses .alh source text into #(ok EmitDoc) or #(err msg), optionally hoisting interior comments.
   (def- parse-al-core ((src str) (do-hoist bool)) -> any
-    (let ((lr (lx/tokenize-vec src)))
+    (let ((lr (lx/tokenize-vec-info src)))
       (if (not (eq (vec-ref lr 0) 'ok))
         lr
         (let* ((lv (vec-ref lr 1))
                (sheb-raw (vec-ref lv 0))
                (shebang (if (stringp sheb-raw) sheb-raw ""))
                (toks (vec-ref lv 1))
-               (eof-cmts (vec-ref lv 2)))
-          (p-let* ((ps0 (pt/ps-new-with-src toks src))
+               (eof-cmts (vec-ref lv 2))
+               (has-loop (vec-ref lv 3)))
+          (p-let* ((ps0 (pt/ps-new-with-src-hl toks src has-loop))
                    (:try pre (pl/prescan-scope ps0 nil nil nil))
                    (env0 (pl/env-new (vec-ref pre 0) (vec-ref pre 1) (vec-ref pre 2) (vec-ref pre 3)
                                      (vec-ref pre 4) (vec-ref pre 5) (vec-ref pre 6) (vec-ref pre 8)))

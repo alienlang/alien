@@ -3,7 +3,7 @@
 
 (module surface.parse_loop
   (export
-    p-atom p-sym p-sym-folded p-list p-vec p-quote p-raw p-emit p-lcall p-form p-cmt pnode-depth pnode->emit pnodes->emits
+    p-atom p-sym p-sym-folded p-list p-vec p-quote p-raw p-emit p-lcall p-form p-cmt pnode-depth pnode-ftag pnode-fmeta pnode-fslot pnode->emit pnodes->emits
     acc-empty acc-empty-cached acc-helpers acc-recs acc-used acc-fvs acc-binders acc-lcall-count acc-pidx
     acc-cache4 acc-with-cache4 acc-ty-anns acc-add-ty-ann
     acc-with-helpers acc-add-fv acc-add-binder acc-inc-lcall acc-new-for-loop
@@ -33,8 +33,10 @@
       (go go bindings)))
 
   ;; ---- PNode constructors & EmitNode conversion (opaque to surface.emit internals) ----
-  ;; PNode (13 slots): #(tag payload l0 c0 l1 c1 mk ms lead trail depth ftag fmeta)
-  ;; 'lcall (13 slots): #('lcall loop-folded args l0 c0 l1 c1 lead trail nil depth nil nil)
+  ;; Untyped PNode (11 slots <= 12 -> inline bump-alloc): #(tag payload l0 c0 l1 c1 mk ms lead trail meta)
+  ;; Tagged PNode (12 slots <= 12 -> inline bump-alloc):  #(tag payload l0 c0 l1 c1 mk ms lead trail meta fslot)
+  ;;   where fslot is either ftag (when fmeta is nil) or (cons ftag fmeta).
+  ;; 'lcall (12 slots <= 12 -> inline bump-alloc):       #('lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)
 
   ;; Returns the maximum of two i64 values.
   (def- max-i64 ((a i64) (b i64)) -> i64
@@ -42,7 +44,23 @@
 
   ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21].
   (def- pnode-meta ((pn any)) -> i64
-    (if (fx> (vec-len pn) 10) (vec-ref pn 10) 1))
+    (vec-ref pn 10))
+
+  ;; Returns raw slot-11 form-tag/meta payload of a PNode (nil for 11-slot untagged PNodes).
+  (def pnode-fslot ((pn any)) -> any
+    (if (fx> (vec-len pn) 11) (vec-ref pn 11) nil))
+
+  ;; Returns parser-supplied form tag symbol of a PNode (or nil for untagged PNodes).
+  (def pnode-ftag ((pn any)) -> any
+    (if (fx> (vec-len pn) 11)
+      (let ((f (vec-ref pn 11))) (if (pairp f) (car f) f))
+      nil))
+
+  ;; Returns parser-supplied form metadata of a PNode (or nil when absent).
+  (def pnode-fmeta ((pn any)) -> any
+    (if (fx> (vec-len pn) 11)
+      (let ((f (vec-ref pn 11))) (if (pairp f) (cdr f) nil))
+      nil))
 
   ;; Returns the cached O(1) S-expression nesting depth of a PNode (masks out metadata flag bits).
   (def pnode-depth ((pn any)) -> i64
@@ -55,71 +73,71 @@
       (let ((m (pnode-meta (car items))))
         (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 3145728))))))
 
-  ;; Builds an atom PNode from pre-encoded .aln text (clean bit 20=0, has-cmt bit 21 iff lead/trail present).
+  ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, zero rt_b_vec).
   (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
-      (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+      (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Builds an atom PNode from an already ASCII-folded symbol name (avoids redundant sym-ascii-fold).
+  ;; Builds an 11-slot atom PNode from an already ASCII-folded symbol name (inline bump-alloc, zero rt_b_vec).
   (def p-sym-folded ((fnm str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
-      (vec 'atom (sx/encode-sym-folded fnm) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+      (vec 'atom (sx/encode-sym-folded fnm) l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
   (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (p-sym-folded (sx/sym-ascii-fold raw-name) l0 c0 l1 c1 mk ms lead trail))
 
-  ;; Builds a list PNode with O(direct children) cached depth + dirty + has-cmt metadata and nil form tag.
+  ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt metadata (inline bump-alloc).
   (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((cm (max-pnode-meta items 0 0))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
-      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Builds a tagged special-form list PNode carrying ftag and parser-supplied fmeta.
+  ;; Builds a 12-slot tagged special-form list PNode carrying ftag and optional fmeta (inline bump-alloc).
   (def p-form ((ftag sym) (fmeta any) (items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)
                (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((cm (max-pnode-meta items 0 0))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
-      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta ftag fmeta)))
+      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta (if (null fmeta) ftag (cons ftag fmeta)))))
 
-  ;; Builds a comment-only PNode emitted without atoms or parentheses (clean bit 20=0, has-cmt bit 21=1).
+  ;; Builds an 11-slot comment-only PNode emitted without atoms or parentheses (inline bump-alloc).
   (def p-cmt ((cmts any) (l0 i64) (c0 i64)) -> any
-    (vec 'cmt cmts l0 c0 l0 c0 "" "" nil nil 2097153 nil nil))
+    (vec 'cmt cmts l0 c0 l0 c0 "" "" nil nil 2097153))
 
-  ;; Builds a datum vector PNode.
+  ;; Builds an 11-slot datum vector PNode (inline bump-alloc).
   (def p-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((cm (max-pnode-meta items 0 0))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
-      (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+      (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Builds a quoted PNode tagged 'quote-lit automatically.
+  ;; Builds a 12-slot quoted PNode tagged 'quote-lit automatically (inline bump-alloc).
   (def p-quote ((inner any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((im (pnode-meta inner))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 3145728)))))
-      (vec 'quote inner l0 c0 l1 c1 mk ms lead trail meta 'quote-lit nil)))
+      (vec 'quote inner l0 c0 l1 c1 mk ms lead trail meta 'quote-lit)))
 
-  ;; Builds a raw sexp("...") PNode.
+  ;; Builds an 11-slot raw sexp("...") PNode (inline bump-alloc).
   (def p-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
-      (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
+      (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Wraps an already-constructed EmitNode (from parse_types) as a 13-slot pass-through PNode (sets dirty bit 20).
+  ;; Wraps an already-constructed EmitNode (from parse_types) as a 12-slot pass-through PNode (inline bump-alloc, dirty bit 20).
   (def p-emit ((en any)) -> any
     (let* ((em (if (fx> (vec-len en) 10) (vec-ref en 10) 1))
            (meta (fxor (fxor (fxand em 1048575) 1048576) (fxand em 2097152))))
       (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
-           meta (if (eq (at en 0) 'quote) 'quote-lit nil) nil)))
+           meta (if (eq (at en 0) 'quote) 'quote-lit nil))))
 
-  ;; Builds a placeholder tail-call PNode for an enclosing loop binder (sets dirty bit 20).
+  ;; Builds a 12-slot placeholder tail-call PNode for an enclosing loop binder (inline bump-alloc, dirty bit 20).
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
     (let* ((am (max-pnode-meta args 0 0))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand am 1048575)) (fxor 1048576 (fxor sc (fxand am 2097152))))))
-      (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil nil)))
+      (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)))
 
   ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on small AST lists).
   (def- rev-emit-list ((xs (list any))) -> (list any)
@@ -269,7 +287,7 @@
   (def env-new ((consts any) (alias-mods any) (val-decls any) (all-decls any) (type-defs any)
                 (forbid-loop bool) (enum-ctors any) (wild-maps any)) -> any
     (vec consts alias-mods val-decls all-decls type-defs (map) (map) 'other
-         (vec "" nil nil (map) nil nil forbid-loop) (map) 0 enum-ctors wild-maps))
+         (vec "" nil nil (map) nil nil forbid-loop) (map) 0 (cons enum-ctors wild-maps)))
 
   ;; Accessors for Env fields.
   (def env-consts ((e any)) -> any (vec-ref e 0))
@@ -292,17 +310,17 @@
   ;; Returns the current lexical loop nesting depth (0 outside loops).
   (def env-loop-depth ((e any)) -> i64 (vec-ref e 10))
   ;; Returns the same-scope declared enum variant constructor folded-name HAMT map in e.
-  (def env-enum-ctors ((e any)) -> any (vec-ref e 11))
+  (def env-enum-ctors ((e any)) -> any (car (vec-ref e 11)))
   ;; Returns the list of O(1)-shared immutable wildcard-imported module export maps in e.
-  (def env-wild-maps ((e any)) -> any (vec-ref e 12))
+  (def env-wild-maps ((e any)) -> any (cdr (vec-ref e 11)))
 
-  ;; Returns a copy of e with updated scope-kind.
+  ;; Returns a copy of e with updated scope-kind (12-slot inline bump-alloc, zero rt_b_vec).
   (def env-with-scope ((e any) (sk sym)) -> any
-    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk (at e 8) (at e 9) (at e 10) (at e 11) (at e 12)))
+    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk (at e 8) (at e 9) (at e 10) (at e 11)))
 
   ;; Returns a copy of e with updated scope-kind and function metadata vector fm.
   (def env-set-fn-meta ((e any) (sk sym) (fm any)) -> any
-    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk fm (map) 0 (at e 11) (at e 12)))
+    (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) sk fm (map) 0 (at e 11)))
 
   ;; Returns a copy of e with enclosing function default effects replaced by effs (#(eff-en eff-nms) or nil for pure).
   (def env-with-effs ((e any) (effs any)) -> any
@@ -310,13 +328,13 @@
            (een (if (null effs) nil (at effs 0)))
            (enms (if (null effs) nil (at effs 1)))
            (fm1 (vec (at fm 0) een enms (at fm 3) (at fm 4) (at fm 5) (at fm 6))))
-      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) fm1 (at e 9) (at e 10) (at e 11) (at e 12))))
+      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) fm1 (at e 9) (at e 10) (at e 11))))
 
   ;; Enters a function scope, recording fn metadata and resetting lexical bindings and loop depth.
   (def env-enter-fn ((e any) (sk sym) (fn-name str) (eff-en any) (eff-nms any) (tparams any) (eparams any) (has-where bool)) -> any
     (let ((forbid (at (at e 8) 6)))
       (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (map) (map) sk
-           (vec fn-name eff-en eff-nms tparams eparams has-where forbid) (map) 0 (at e 11) (at e 12))))
+           (vec fn-name eff-en eff-nms tparams eparams has-where forbid) (map) 0 (at e 11))))
 
   ;; Scans wild-maps for folded name fnm counting actual probes against budget rem, returning #(hit rem1) or #('over 0).
   (def- scan-wild-maps ((wmaps list) (fnm str) (rem i64)) -> any
@@ -386,7 +404,7 @@
                   (t sh0)))
            (lm0 (at e 9))
            (lm1 (if (has lm0 fnm) (put lm0 fnm nil) lm0)))
-      (vec (at e 0) (at e 1) vdecls (at e 3) (at e 4) lex1 sh1 (at e 7) (at e 8) lm1 depth (at e 11) (at e 12))))
+      (vec (at e 0) (at e 1) vdecls (at e 3) (at e 4) lex1 sh1 (at e 7) (at e 8) lm1 depth (at e 11))))
 
   ;; Binds a list of unannotated pattern variables #(orig l0 c0) into e and records them in acc.
   (def env-bind-pat-vars ((e any) (bvs (list any)) (acc any)) -> any
@@ -402,7 +420,7 @@
     (let* ((fnm (sx/sym-ascii-fold loop-orig))
            (ndepth (fx+ (at e 10) 1))
            (lm1 (put (at e 9) fnm (vec ndepth arity))))
-      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) (at e 8) lm1 ndepth (at e 11) (at e 12))))
+      (vec (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6) (at e 7) (at e 8) lm1 ndepth (at e 11))))
 
   ;; Checks value-namespace ASCII case-folding collisions using pre-folded fnm (O(1) fast-exit when shadows map is empty).
   (def env-check-case-collision-folded ((e any) (raw-name str) (fnm str) (l0 i64) (c0 i64)) -> any
@@ -492,24 +510,26 @@
         (and (eq open-k 'lbrace) (eq k 'hash-lbrace))
         (and (eq open-k 'lbrack) (eq k 'hash-lbrack))))
 
-  ;; Zero-alloc index scan skipping one balanced group over typed token vector toks[i..n).
-  (def- skip-balanced-vec ((toks (vec lx/Tok)) (i i64) (n i64) (open-k sym) (close-k sym) (depth i64)) -> i64
+  ;; Zero-alloc index scan skipping one balanced group over typed token vector toks[i..n) with pre-resolved alt-open.
+  (def- skip-balanced-vec ((toks (vec lx/Tok)) (i i64) (n i64) (open-k sym) (alt-open sym) (close-k sym) (depth i64)) -> i64
     (if (fx>= i n)
       (if (fx> n 0) (fx- n 1) 0)
       (let ((k (lx/tok-kind (vec-ref toks i))))
         (cond
-          ((eq k 'eof) i)
-          ((open-matches-p k open-k) (skip-balanced-vec toks (fx+ i 1) n open-k close-k (fx+ depth 1)))
           ((eq k close-k)
            (if (fx<= depth 1)
              (if (fx< (fx+ i 1) n) (fx+ i 1) i)
-             (skip-balanced-vec toks (fx+ i 1) n open-k close-k (fx- depth 1))))
-          (t (skip-balanced-vec toks (fx+ i 1) n open-k close-k depth))))))
+             (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx- depth 1))))
+          ((or (eq k open-k) (eq k alt-open))
+           (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx+ depth 1)))
+          ((eq k 'eof) i)
+          (t (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k depth))))))
 
   ;; Skips one balanced {...}/#{...}, (...), or [...]/#[...] group starting at the opening delimiter (zero-alloc when pend=nil).
   (def- skip-balanced ((ps any) (open-k sym) (close-k sym) (depth i64)) -> any
     (if (not (pt/ps-has-pend ps))
-      (pt/ps-seek ps (skip-balanced-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps) open-k close-k depth))
+      (let ((alt-open (cond ((eq open-k 'lbrace) 'hash-lbrace) ((eq open-k 'lbrack) 'hash-lbrack) (t open-k))))
+        (pt/ps-seek ps (skip-balanced-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps) open-k alt-open close-k depth)))
       (let ((k (pt/ps-kind ps)))
         (cond
           ((eq k 'eof) ps)
@@ -1044,7 +1064,7 @@
       fallback
       (let ((k (lx/tok-kind (vec-ref toks p))))
         (cond
-          ((eq k 'lbrace) (skip-balanced-vec toks p n 'lbrace 'rbrace 0))
+          ((eq k 'lbrace) (skip-balanced-vec toks p n 'lbrace 'hash-lbrace 'rbrace 0))
           ((and (eq k 'dot) (fx< (fx+ p 1) n)
                 (let ((k2 (lx/tok-kind (vec-ref toks (fx+ p 1))))) (or (eq k2 'ident) (eq k2 'raw-ident))))
            (skip-mod-path-tail-vec toks (fx+ p 2) n fallback))
@@ -1137,7 +1157,7 @@
                (need-refs (fx> (at wctx 0) 0))
                (cr (if (not (pt/ps-has-pend ps))
                      (let ((toks (pt/ps-toks ps)) (i0 (pt/ps-idx ps)) (n0 (pt/ps-len ps)))
-                       (if (or need-refs (has-loop-kw-vec toks i0 n0 stop-rbrace 0))
+                       (if (or need-refs (and (pt/ps-has-loop ps) (has-loop-kw-vec toks i0 n0 stop-rbrace 0)))
                          (collect-authored-refs-vec toks i0 n0 stop-rbrace 0 need-refs (at r 3) (map) nil)
                          (vec (at r 3) nil (map))))
                      (collect-authored-refs ps stop-rbrace 0 (at r 3) (map) nil)))
@@ -1314,18 +1334,18 @@
           (rewrite-match-arms-loop (cdr arms) target hsym cap-args rmap sh (cons a acc))
           (let* ((aitems (at a 1))
                  (pat (car aitems))
-                 (fmeta (at a 12))
+                 (fmeta (pnode-fmeta a))
                  (sh1 (add-str-list-shadow fmeta sh))
                  (rest1 (rewrite-body-list (cdr aitems) target hsym cap-args rmap sh1))
                  (a1 (p-form 'match-arm fmeta (cons pat rest1)
                              (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9))))
             (rewrite-match-arms-loop (cdr arms) target hsym cap-args rmap sh (cons a1 acc)))))))
 
-  ;; Rewrites a list PNode dispatching exclusively on parser-supplied ftag (slot 11) and fmeta (slot 12).
+  ;; Rewrites a list PNode dispatching exclusively on parser-supplied ftag and fmeta (slot 11).
   (def- rewrite-list-form ((pn any) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> any
     (let ((items (at pn 1))
-          (ftag (at pn 11))
-          (fmeta (at pn 12)))
+          (ftag (pnode-ftag pn))
+          (fmeta (pnode-fmeta pn)))
       (cond
         ((or (eq ftag 'quote-lit) (eq ftag 'const-ref)) pn)
         ((eq ftag 'cond-form)

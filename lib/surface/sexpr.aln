@@ -29,8 +29,8 @@
                     (line i64) (col i64) (lead list) (trail list)) -> SNodeRec
     (make-snoderec tag val raw start end line col lead trail))
 
-  ;; Returns the tag of an SNode ('sym, 'nil, 'int, 'f64, 'str, 'list, 'dotted, 'vec, quote tags); out-of-line for compact Wasm32.
-  (def snode-tag ((n SNodeRec)) -> (? sym) (if (fx< (snoderec-start n) -999) (snode-tag n) (snoderec-tag n)))
+  ;; Returns the tag of an SNode ('sym, 'nil, 'int, 'f64, 'str, 'list, 'dotted, 'vec, quote tags).
+  (def snode-tag ((n SNodeRec)) -> (? sym) (snoderec-tag n))
   ;; Returns the parsed payload value of an SNode; out-of-line for compact Wasm32.
   (def snode-val ((n SNodeRec)) -> any (if (fx< (snoderec-start n) -999) (snode-val n) (snoderec-val n)))
   ;; Returns the verbatim source slice of an SNode.
@@ -73,25 +73,31 @@
       (let ((cc (byte s i)))
         (if (or (fx> cc 90) (fx< cc 65)) (find-upper-byte s (fx+ i 1) n) i))))
 
-  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n) using 8B u64 + 4B u32 SWAR with i64-ctz direct hit.
+  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n) using 8B u64 + 4B u32 SWAR (single 0x80.. mask per word).
   (def- find-upper ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
        (let* ((w (bytes-u64-at s i))
               (lo (u64-and w 9187201950435737471))
-              (ge65 (u64-and (u64+ lo 4557430888798830399) 9259542123273814144))
-              (ge91 (u64-and (u64+ lo 2676586395008836901) 9259542123273814144))
-              (hit (u64-and (u64-and (u64-not w) 9259542123273814144) (u64-and ge65 (u64-not ge91)))))
+              (hit (u64-and (u64-and (u64-not w) (u64-and (u64+ lo 4557430888798830399)
+                                                         (u64-not (u64+ lo 2676586395008836901))))
+                            9259542123273814144)))
          (if (u64= hit 0) (find-upper s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz hit) 3)))))
       ((fx<= (fx+ i 4) n)
        (let* ((w (bytes-u32-at s i))
               (lo (fxand w 2139062143))
-              (ge65 (fxand (fx+ lo 1061109567) 2155905152))
-              (ge91 (fxand (fx+ lo 623191333) 2155905152))
-              (hit (fxand (fxand (fxxor w 2155905152) 2155905152)
-                          (fxand ge65 (fxxor ge91 2155905152)))))
+              (hit (fxand (fxand (fxxor w 2155905152) (fxand (fx+ lo 1061109567) (fxxor (fx+ lo 623191333) 2155905152)))
+                          2155905152)))
          (if (fx= hit 0) (find-upper-byte s (fx+ i 4) n) (fx+ i (fxshr (i64-ctz hit) 3)))))
       (t (find-upper-byte s i n))))
+
+  ;; Pure-fixnum 4-byte A-Z bitmask (nonzero iff any byte in 32-bit word w is in 65..90).
+  (defmacro upper4-hit (w-e)
+    `(let* ((u4--w ,w-e)
+            (u4--lo (fxand u4--w 2139062143)))
+       (fxand (fxand (fxxor u4--w 2155905152)
+                     (fxand (fx+ u4--lo 1061109567) (fxxor (fx+ u4--lo 623191333) 2155905152)))
+              2155905152)))
 
   ;; Tail-recursively folds ASCII A-Z bytes into a strbuf.
   (def- fold-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -101,7 +107,7 @@
              (lo (if (and (fx>= cc 65) (fx<= cc 90)) (fx+ cc 32) cc)))
         (fold-loop s (fx+ i 1) n (strbuf-push-byte! sb lo)))))
 
-  ;; Folds ASCII uppercase A-Z to lowercase a-z with zero-alloc inline 0..3B and 8B/4B SWAR fast paths.
+  ;; Folds ASCII uppercase A-Z to lowercase a-z with zero-alloc inline 0..7B pure-fixnum and 8B SWAR fast paths.
   (def sym-ascii-fold ((s str)) -> str
     (let ((n (len s)))
       (cond
@@ -123,6 +129,18 @@
                      (if (and (fx>= b2 65) (fx<= b2 90))
                        (fold-loop s 2 n (strbuf-push-byte! (strbuf-push-byte! (strbuf-new n) b0) b1))
                        s)))))))))
+        ((fx<= n 7)
+         (let ((h0 (upper4-hit (bytes-u32-at s 0))))
+           (if (not (fx= h0 0))
+             (let* ((hit (fxshr (i64-ctz h0) 3))
+                    ((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
+               (fold-loop s hit n sb))
+             (let ((h1 (upper4-hit (bytes-u32-at s (fx- n 4)))))
+               (if (fx= h1 0)
+                 s
+                 (let* ((hit (fx+ (fx- n 4) (fxshr (i64-ctz h1) 3)))
+                        ((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
+                   (fold-loop s hit n sb)))))))
         (t
          (let ((hit (find-upper s 0 n)))
            (if (fx= hit n)

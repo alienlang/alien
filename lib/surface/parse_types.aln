@@ -4,8 +4,8 @@
 (module surface.parse_types
   (export
     ParseState
-    ps-new ps-new-with-src ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
-    ps-toks ps-idx ps-len ps-has-pend ps-seek
+    ps-new ps-new-with-src ps-new-with-src-hl ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
+    ps-toks ps-idx ps-len ps-has-pend ps-has-loop ps-seek
     ps-depth ps-with-depth ps-next-with-depth ps-skip2-with-depth ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
     ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
@@ -30,7 +30,8 @@
   (struct ParseCtx
     (toks (vec lx/Tok))
     (n i64)
-    (src str))
+    (src str)
+    (has-loop bool))
 
   ;; Compact 5-field typed parser stream struct (flags = (depth << 1) | (in-loop ? 1 : 0)).
   (struct ParseState
@@ -43,14 +44,24 @@
   ;; Creates a parser stream over token vector toks at index 0 with depth 0, in-loop nil, and empty raw source.
   (def ps-new ((toks (vec lx/Tok))) -> ParseState
     (let ((n (vec-len toks)))
-      (make-parsestate (make-parsectx toks n "") 0
+      (make-parsestate (make-parsectx toks n "" t) 0
                        (if (fx> n 0) (vec-ref toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0)))
 
   ;; Creates a parser stream over token vector toks retaining original raw source src for exact token spans.
   (def ps-new-with-src ((toks (vec lx/Tok)) (src str)) -> ParseState
     (let ((n (vec-len toks)))
-      (make-parsestate (make-parsectx toks n src) 0
+      (make-parsestate (make-parsectx toks n src t) 0
                        (if (fx> n 0) (vec-ref toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0)))
+
+  ;; Creates a parser stream with lexer-precomputed has-loop flag (skips O(N) loop-keyword prescan when nil).
+  (def ps-new-with-src-hl ((toks (vec lx/Tok)) (src str) (has-loop bool)) -> ParseState
+    (let ((n (vec-len toks)))
+      (make-parsestate (make-parsectx toks n src has-loop) 0
+                       (if (fx> n 0) (vec-ref toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0)))
+
+  ;; Returns t iff the file may contain loop/for/while keywords.
+  (def ps-has-loop ((ps ParseState)) -> bool
+    (parsectx-has-loop (parsestate-ctx ps)))
 
   ;; Returns the current recursion nesting depth tracked on ps.
   (def ps-depth ((ps ParseState)) -> i64

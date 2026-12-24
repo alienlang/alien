@@ -165,28 +165,35 @@
 
   ;; ---- Typed Emitter state & position-tracked O(N) chunked !strbuf helpers ----
 
-  ;; Typed 12-field emitter state (zero untyped vec tag checks, cons-list rows replacing HAMT row-map).
+  ;; Typed 7-field emitter state (8 words <= 12 -> 100% inline bump-alloc, zero variadic rt_b_vec, -36% alloc size).
+  ;; pos-pk:  cur-line[0..27] | cur-col[28..55] | last-cr[56] | at-byte0[57]
+  ;; prev-pk: prev-l[0..27]   | prev-c[28..55]
+  ;; idx-pk:  (cur-parent+1)[0..27] | next-idx[24+4=28..55]
   (struct EmitState
-    (cur-line i64)
-    (cur-col i64)
-    (prev-l i64)
-    (prev-c i64)
-    (last-cr bool)
-    (at-byte0 bool)
-    (cur-parent i64)
-    (next-idx i64)
+    (pos-pk i64)
+    (prev-pk i64)
+    (idx-pk i64)
     (rows list)
     (src-idx any)
     (chunks list)
     (nbytes i64))
 
+  ;; Inline bit-pack/unpack helpers for 28-bit line/col/index fields (supports up to 268M lines/cols/rows).
+  (def- pk-pos ((l i64) (c i64) (cr bool) (b0 bool)) -> i64
+    (fxor l (fxor (fxshl c 28) (fxor (if cr 72057594037927936 0) (if b0 144115188075855872 0)))))
+  (def- pk-pair ((a i64) (b i64)) -> i64 (fxor a (fxshl b 28)))
+  (def- es-line ((st EmitState)) -> i64 (fxand (emitstate-pos-pk st) 268435455))
+  (def- es-col ((st EmitState)) -> i64 (fxand (fxshr (emitstate-pos-pk st) 28) 268435455))
+  (def- es-last-cr ((st EmitState)) -> bool (not (fx= (fxand (emitstate-pos-pk st) 72057594037927936) 0)))
+  (def- es-at-byte0 ((st EmitState)) -> bool (not (fx= (fxand (emitstate-pos-pk st) 144115188075855872) 0)))
+  (def- es-prev-l ((st EmitState)) -> i64 (fxand (emitstate-prev-pk st) 268435455))
+  (def- es-prev-c ((st EmitState)) -> i64 (fxshr (emitstate-prev-pk st) 28))
+  (def- es-parent ((st EmitState)) -> i64 (fx- (fxand (emitstate-idx-pk st) 268435455) 1))
+  (def- es-next-idx ((st EmitState)) -> i64 (fxshr (emitstate-idx-pk st) 28))
+
   ;; Creates an initial emitter state at 1:1 (byte 0) with optional source line index for ALMAP1 tracking.
   (def- mk-state ((src-idx any)) -> EmitState
-    (make-emitstate 1 1 1 1 nil t -1 0 nil src-idx nil 0))
-
-  ;; Reverses a chunk list in O(k) time.
-  (def- rev-chunks ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (rev-chunks (cdr xs) (cons (car xs) acc))))
+    (make-emitstate (pk-pos 1 1 nil t) (pk-pair 1 1) 0 nil src-idx nil 0))
 
   ;; Appends all chunks in forward order into a single pre-sized !strbuf in O(output), inlining 1-byte delimiters.
   (def- flush-chunks-loop ((cs (list str)) (sb !strbuf)) -> !strbuf
@@ -196,7 +203,7 @@
         (flush-chunks-loop (cdr cs)
                            (if (fx= (len s) 1) (strbuf-push-byte! sb (byte s 0)) (strbuf-push-str! sb s))))))
 
-  ;; Materializes accumulated chunks in st into the final output string via one exact-sized !strbuf pass.
+  ;; Materializes accumulated chunks in st into the final output string via one exact-sized !strbuf pass (FBIP reverse).
   (def- state-to-str ((st EmitState)) -> str
     (let* ((nbytes (emitstate-nbytes st))
            (cap
@@ -204,7 +211,7 @@
                ((fx< nbytes 0) 0)
                ((fx> nbytes 67108864) 67108864)
                (t nbytes)))
-           (fwd (rev-chunks (emitstate-chunks st) nil))
+           (fwd (reverse (emitstate-chunks st)))
            ((sb !strbuf) (flush-chunks-loop fwd (strbuf-new cap))))
       (strbuf-to-str sb)))
 
@@ -227,29 +234,29 @@
       (if (fx= n 0)
         st
         (bind ((nl i64) (nc i64) (pl i64) (pc i64) (cr bool))
-          (advance-pos-loop s 0 n (emitstate-cur-line st) (emitstate-cur-col st)
-                            (emitstate-prev-l st) (emitstate-prev-c st) (emitstate-last-cr st))
-          (make-emitstate nl nc pl pc cr nil (emitstate-cur-parent st) (emitstate-next-idx st)
+          (advance-pos-loop s 0 n (es-line st) (es-col st)
+                            (es-prev-l st) (es-prev-c st) (es-last-cr st))
+          (make-emitstate (pk-pos nl nc cr nil) (pk-pair pl pc) (emitstate-idx-pk st)
                           (emitstate-rows st) (emitstate-src-idx st)
                           (cons s (emitstate-chunks st)) (fx+ (emitstate-nbytes st) n))))))
 
-  ;; Appends a single-line non-CR/LF string s to st in O(1) position arithmetic.
+  ;; Appends a single-line non-CR/LF string s to st in O(1) position arithmetic (clears cr/b0 + adds n to col in 2 ops).
   (def- push-flat ((s str) (st EmitState)) -> EmitState
     (let ((n (len s)))
       (if (fx= n 0)
         st
-        (make-emitstate (emitstate-cur-line st) (fx+ (emitstate-cur-col st) n)
-                        (emitstate-prev-l st) (emitstate-prev-c st) nil nil
-                        (emitstate-cur-parent st) (emitstate-next-idx st)
+        (make-emitstate (fx+ (fxand (emitstate-pos-pk st) 72057594037927935) (fxshl n 28))
+                        (emitstate-prev-pk st) (emitstate-idx-pk st)
                         (emitstate-rows st) (emitstate-src-idx st)
                         (cons s (emitstate-chunks st)) (fx+ (emitstate-nbytes st) n)))))
 
   ;; Appends a single LF newline byte to st and updates line/col tracking.
   (def- push-nl ((st EmitState)) -> EmitState
-    (let* ((l (emitstate-cur-line st))
-           (c (emitstate-cur-col st))
-           (pc (if (emitstate-last-cr st) (fx- c 1) c)))
-      (make-emitstate (fx+ l 1) 1 l pc nil nil (emitstate-cur-parent st) (emitstate-next-idx st)
+    (let* ((pp (emitstate-pos-pk st))
+           (l (fxand pp 268435455))
+           (c (fxand (fxshr pp 28) 268435455))
+           (pc (if (not (fx= (fxand pp 72057594037927936) 0)) (fx- c 1) c)))
+      (make-emitstate (fxor (fx+ l 1) 268435456) (pk-pair l pc) (emitstate-idx-pk st)
                       (emitstate-rows st) (emitstate-src-idx st)
                       (cons "\n" (emitstate-chunks st)) (fx+ (emitstate-nbytes st) 1))))
 
@@ -279,7 +286,7 @@
 
   ;; Ensures the emitter cursor is at column 1 by emitting LF if currently mid-line.
   (def- ensure-bol ((st EmitState)) -> EmitState
-    (if (fx> (emitstate-cur-col st) 1) (push-nl st) st))
+    (if (fx> (es-col st) 1) (push-nl st) st))
 
   ;; ---- Span validity & bounded flat-width estimation ----
 
@@ -477,11 +484,12 @@
       (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
         (emit-flat-list-sb (cdr items) nil (emit-flat-node-sb (car items) s1)))))
 
-  ;; Fuses optional leading space + flat commentless atom + ALMAP1 MapRow into 1 EmitState alloc instead of 3..4.
+  ;; Fuses optional leading space + flat commentless atom + ALMAP1 MapRow into 1 inline 8-word EmitState alloc.
   (def- emit-flat-atom-fast ((node any) (p str) (add-sp bool) (st EmitState)) -> EmitState
     (let* ((pn (len p))
-           (l (emitstate-cur-line st))
-           (c0 (emitstate-cur-col st))
+           (pp (emitstate-pos-pk st))
+           (l (fxand pp 268435455))
+           (c0 (fxand (fxshr pp 28) 268435455))
            (sc (if add-sp (fx+ c0 1) c0))
            (ec (fx+ sc pn))
            (ch0 (if add-sp (cons " " (emitstate-chunks st)) (emitstate-chunks st)))
@@ -491,17 +499,17 @@
            (mk (vec-ref node 6)))
       (cond
         ((and (not (null src-idx)) (fx> (len mk) 0) (want-row-p node src-idx))
-         (let* ((ni (emitstate-next-idx st))
-                (par (emitstate-cur-parent st))
+         (let* ((ip (emitstate-idx-pk st))
+                (par (fx- (fxand ip 268435455) 1))
+                (ni (fxshr ip 28))
                 (row (smap/mk-map-row par l sc l ec
                                       (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5)
                                       mk (vec-ref node 7))))
-           (make-emitstate l ec (emitstate-prev-l st) (emitstate-prev-c st) nil nil
-                           par (fx+ ni 1) (cons (cons ni row) (emitstate-rows st)) src-idx ch1 nb1)))
+           (make-emitstate (fxor l (fxshl ec 28)) (emitstate-prev-pk st) (fx+ ip 268435456)
+                           (cons (cons ni row) (emitstate-rows st)) src-idx ch1 nb1)))
         ((and (not add-sp) (fx= pn 0)) st)
         (t
-         (make-emitstate l ec (emitstate-prev-l st) (emitstate-prev-c st) nil nil
-                         (emitstate-cur-parent st) (emitstate-next-idx st)
+         (make-emitstate (fxor l (fxshl ec 28)) (emitstate-prev-pk st) (emitstate-idx-pk st)
                          (emitstate-rows st) src-idx ch1 nb1)))))
 
   ;; Emits elements of items separated by single spaces on the current line (fuses sep + flat commentless atoms into 1 EmitState).
@@ -513,7 +521,7 @@
       (t
        (let ((nd (car items)))
          (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
-                  (or (not first) (fx> (emitstate-cur-col st) 1) (fx= indent 0))
+                  (or (not first) (fx> (es-col st) 1) (fx= indent 0))
                   (atom-flat-p (vec-ref nd 1)))
            (emit-inline-items (cdr items) nil indent kmax (emit-flat-atom-fast nd (vec-ref nd 1) (not first) st))
            (let* ((st1 (if first st (push-flat " " st)))
@@ -573,34 +581,32 @@
   (def- open-row ((want bool) (st EmitState)) -> EmitState
     (if (not want)
       st
-      (let ((ni (emitstate-next-idx st)))
-        (make-emitstate (emitstate-cur-line st) (emitstate-cur-col st)
-                        (emitstate-prev-l st) (emitstate-prev-c st)
-                        (emitstate-last-cr st) (emitstate-at-byte0 st)
-                        ni (fx+ ni 1) (emitstate-rows st) (emitstate-src-idx st)
+      (let ((ni (es-next-idx st)))
+        (make-emitstate (emitstate-pos-pk st) (emitstate-prev-pk st)
+                        (pk-pair (fx+ ni 1) (fx+ ni 1))
+                        (emitstate-rows st) (emitstate-src-idx st)
                         (emitstate-chunks st) (emitstate-nbytes st)))))
 
   ;; Closes a MapRow reservation on st, prepending (my-idx . row) in O(1) without HAMT allocation.
   (def- close-row ((want bool) (node any) (saved-par i64) (my-idx i64) (sl i64) (sc i64) (st EmitState)) -> EmitState
     (if (not want)
       st
-      (let* ((cl (emitstate-cur-line st))
-             (cc (emitstate-cur-col st))
+      (let* ((cl (es-line st))
+             (cc (es-col st))
              (at-nl (and (fx= cc 1) (fx> cl sl)))
-             (el (if at-nl (emitstate-prev-l st) cl))
-             (ec (if at-nl (emitstate-prev-c st) cc))
+             (el (if at-nl (es-prev-l st) cl))
+             (ec (if at-nl (es-prev-c st) cc))
              (row (smap/mk-map-row saved-par sl sc el ec
                                    (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5)
                                    (vec-ref node 6) (vec-ref node 7))))
-        (make-emitstate cl cc (emitstate-prev-l st) (emitstate-prev-c st)
-                        (emitstate-last-cr st) (emitstate-at-byte0 st)
-                        saved-par (emitstate-next-idx st)
+        (make-emitstate (emitstate-pos-pk st) (emitstate-prev-pk st)
+                        (pk-pair (fx+ saved-par 1) (es-next-idx st))
                         (cons (cons my-idx row) (emitstate-rows st))
                         (emitstate-src-idx st) (emitstate-chunks st) (emitstate-nbytes st)))))
 
   ;; Emits closing ')' safely on current line or indented on a fresh line when cur-col == 1.
   (def- emit-close-paren ((indent i64) (st EmitState)) -> EmitState
-    (if (fx= (emitstate-cur-col st) 1)
+    (if (fx= (es-col st) 1)
       (push-flat ")" (push-spaces indent st))
       (push-flat ")" st)))
 
@@ -630,10 +636,10 @@
             (fx<= (node-flat-len bnd-node 56) 56))
       (emit-node bnd-node indent 0 st)
       (let* ((want (want-row-p bnd-node (emitstate-src-idx st)))
-             (saved-par (emitstate-cur-parent st))
-             (my-idx (emitstate-next-idx st))
-             (sl (emitstate-cur-line st))
-             (sc (emitstate-cur-col st))
+             (saved-par (es-parent st))
+             (my-idx (es-next-idx st))
+             (sl (es-line st))
+             (sc (es-col st))
              (b-indent (if (fx> sc 40) 40 sc))
              (bs (vec-ref bnd-node 1))
              (st1 (push-flat "(" (open-row want st)))
@@ -784,7 +790,7 @@
       (let ((c (car cs)))
         (if (eq (vec-ref c 2) 'blank)
           (emit-trail-list (cdr cs) indent (push-nl st))
-          (let* ((at-bol (fx= (emitstate-cur-col st) 1))
+          (let* ((at-bol (fx= (es-col st) 1))
                  (st1 (if at-bol (push-spaces indent st) (push-flat " " st)))
                  (line (if at-bol (emit-trail-bol-comment-line c) (emit-comment-line c)))
                  (st2 (push-str line st1)))
@@ -798,7 +804,7 @@
       (t
        (if (eq (vec-ref trail 2) 'blank)
          (push-nl st)
-         (let* ((at-bol (fx= (emitstate-cur-col st) 1))
+         (let* ((at-bol (fx= (es-col st) 1))
                 (st1 (if at-bol (push-spaces indent st) (push-flat " " st)))
                 (line (if at-bol (emit-trail-bol-comment-line trail) (emit-comment-line trail)))
                 (st2 (push-str line st1)))
@@ -812,7 +818,7 @@
            (p (vec-ref node 1)))
       (cond
         ((and (eq k 'atom) (null lead) (null trail)
-              (or (fx> (emitstate-cur-col st) 1) (fx= indent 0))
+              (or (fx> (es-col st) 1) (fx= indent 0))
               (atom-flat-p p))
          (emit-flat-atom-fast node p nil st))
         ((eq k 'cmt)
@@ -825,20 +831,20 @@
                   (cond
                     ((not (null lead))
                      (push-spaces indent (emit-lead-loop lead indent (ensure-bol st))))
-                    ((and (fx= (emitstate-cur-col st) 1) (fx> indent 0))
+                    ((and (fx= (es-col st) 1) (fx> indent 0))
                      (push-spaces indent st))
                     (t st)))
-                (st1 (if (and (eq k 'raw) (vec-ref p 2) (emitstate-at-byte0 st0))
+                (st1 (if (and (eq k 'raw) (vec-ref p 2) (es-at-byte0 st0))
                        (push-nl st0)
                        st0))
                 (want (want-row-p node (emitstate-src-idx st1)))
-                (saved-par (emitstate-cur-parent st1))
-                (my-idx (emitstate-next-idx st1))
-                (sl (emitstate-cur-line st1))
-                (sc (emitstate-cur-col st1))
+                (saved-par (es-parent st1))
+                (my-idx (es-next-idx st1))
+                (sl (es-line st1))
+                (sc (es-col st1))
                 (st2 (emit-node-body node indent kmax (open-row want st1)))
                 (st3 (close-row want node saved-par my-idx sl sc st2))
-                (st4 (if (and (eq k 'raw) (vec-ref p 1) (fx> (emitstate-cur-col st3) 1))
+                (st4 (if (and (eq k 'raw) (vec-ref p 1) (fx> (es-col st3) 1))
                        (push-nl st3)
                        st3)))
            (if (null trail) st4 (emit-trail trail indent st4)))))))
@@ -1040,15 +1046,22 @@
            (if (vec-ref p 1) (strbuf-push-byte! s1 10) s1)))
         (t sb))))
 
-  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf (skipping comment-only nodes).
+  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf (inlining hot 'atom elements).
   (def- emit-compact-list ((items (list any)) (first bool) (sb !strbuf)) -> !strbuf
     (if (null items)
       sb
-      (let ((nd (car items)))
-        (if (eq (vec-ref nd 0) 'cmt)
-          (emit-compact-list (cdr items) first sb)
-          (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
-            (emit-compact-list (cdr items) nil (emit-compact-node nd s1)))))))
+      (let* ((nd (car items))
+             (k (vec-ref nd 0)))
+        (cond
+          ((eq k 'atom)
+           (let* ((p (vec-ref nd 1))
+                  ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32)))
+                  ((s2 !strbuf) (if (fx= (len p) 1) (strbuf-push-byte! s1 (byte p 0)) (strbuf-push-str! s1 p))))
+             (emit-compact-list (cdr items) nil s2)))
+          ((eq k 'cmt) (emit-compact-list (cdr items) first sb))
+          (t
+           (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
+             (emit-compact-list (cdr items) nil (emit-compact-node nd s1))))))))
 
   ;; Emits top-level EmitNodes separated by newlines directly into affine !strbuf.
   (def- emit-compact-top ((items (list any)) (sb !strbuf)) -> !strbuf
@@ -1077,7 +1090,7 @@
            (st1 (if (fx> (len shebang) 0) (ensure-bol (push-str shebang st0)) st0))
            (st2 (emit-top-loop top-items t st1))
            (st3 (if (null eof-comments) st2 (emit-lead-loop eof-comments 0 st2)))
-           (st4 (if (and (fx> (emitstate-nbytes st3) 0) (fx> (emitstate-cur-col st3) 1)) (push-nl st3) st3)))
+           (st4 (if (and (fx> (emitstate-nbytes st3) 0) (fx> (es-col st3) 1)) (push-nl st3) st3)))
       (state-to-str st4)))
 
   ;; Emits an EmitDoc to formatted .aln text and a validated ALMAP1 SourceMap: (vec aln-text smap).
@@ -1091,9 +1104,9 @@
            (st1 (if (fx> (len shebang) 0) (ensure-bol (push-str shebang st0)) st0))
            (st2 (emit-top-loop top-items t st1))
            (st3 (if (null eof-comments) st2 (emit-lead-loop eof-comments 0 st2)))
-           (st4 (if (and (fx> (emitstate-nbytes st3) 0) (fx> (emitstate-cur-col st3) 1)) (push-nl st3) st3))
+           (st4 (if (and (fx> (emitstate-nbytes st3) 0) (fx> (es-col st3) 1)) (push-nl st3) st3))
            (aln-text (state-to-str st4))
-           (rows (finalize-rows (emitstate-rows st4) (emitstate-next-idx st4)))
+           (rows (finalize-rows (emitstate-rows st4) (es-next-idx st4)))
            (gsha (smap/sha256-hex aln-text))
            (ssha (smap/sha256-hex src-bytes))
            (sm (smap/mk-source-map src-path gen-path gsha ssha loop-recs rows)))
