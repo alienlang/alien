@@ -1,0 +1,309 @@
+;;; lean_extract_manifest_ast.aln -- Pure structural candidate-manifest AST and suite-row validators.
+;;; Pure (--caps none) sibling module imported by `bench/verify/check-lean-extraction.aln`.
+;;; Parses candidate check-lean-extraction.aln tables without executing candidate code, tracks
+;;; role-specific path inventories (extracted / watched / proofs), rejects shadowed top-level
+;;; definitions regardless of visibility or return type, and validates extraction_manifest.txt
+;;; and *_roots.txt rows fail-closed.
+
+(module lean_extract_manifest_ast
+  (import internal_util :as util)
+  (import str :as s)
+  (export CandSuite make-candsuite candsuite-id candsuite-mode candsuite-flags
+          candsuite-extracted candsuite-watched
+          Candidate make-candidate candidate-suites candidate-extracted
+          candidate-watched candidate-proofs
+          ascii-lower strip-shebang list->set
+          clean-manifest-path-p clean-check-path-p
+          data-lines suite-mode-flags-ok-p suite-row-ok-p
+          token-bytes-p tokens-ok-p roots-row-ok-p parse-roots
+          parse-candidate cand-has-extracted-p cand-has-watched-p
+          cand-has-role-path-p cand-has-any-path-p)
+
+  ;; One candidate suite registration parsed strictly from reachable (suite-entry ...) forms.
+  (struct CandSuite (id str) (mode str) (flags str)
+                    (extracted (list str)) (watched (list str)))
+
+  ;; Role-separated candidate registration inventory. Only candidate-suites authorizes suite changes;
+  ;; extracted / watched / proofs authorize role-specific additions and deletions.
+  (struct Candidate (suites (map str CandSuite))
+                    (extracted (map str bool))
+                    (watched (map str bool))
+                    (proofs (map str bool)))
+
+  ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Returns an ASCII-lowercased copy of s in O(N).
+  (def ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Strip an optional leading `#!` shebang line before passing Alien source to try-parse-lisp.
+  (def strip-shebang ((raw str)) -> str
+    (if (s/starts-with raw "#!")
+      (let ((nl (string-find raw "\n" 0))) (if (fx< nl 0) "" (sub raw (fx+ nl 1) (len raw))))
+      raw))
+
+  ;; Build a HAMT set `{path -> t}` from a list of strings in O(N).
+  (def list->set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (list->set (cdr xs) (put m (car xs) t))))
+
+  ;; True when every slash-separated segment of p[i..end) is non-empty and not "." or "..".
+  (def- clean-segs-p ((p str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      nil
+      (let* ((sl (bytes-find-byte-in p i end 47))
+             (e (if (fx< sl 0) end sl))
+             (k (fx- e i)))
+        (cond
+          ((fx= k 0) nil)
+          ((and (fx= k 1) (fx= (at p i) 46)) nil)
+          ((and (fx= k 2) (fx= (at p i) 46) (fx= (at p (fx+ i 1)) 46)) nil)
+          ((fx< sl 0) t)
+          (t (clean-segs-p p (fx+ sl 1) end))))))
+
+  ;; File paths never denote directories or contain empty, dot, traversal or NUL segments.
+  (def clean-manifest-path-p ((p str)) -> bool
+    (and (fx< (bytes-find-byte-in p 0 (len p) 0) 0) (clean-segs-p p 0 (len p))))
+
+  ;; Only canonical watched prefixes support a directory marker, including the repo root.
+  (def clean-check-path-p ((role str) (p str)) -> bool
+    (if (and (equal role "watched") (s/ends-with p "/"))
+      (or (equal p "./") (clean-manifest-path-p (sub p 0 (fx- (len p) 1))))
+      (clean-manifest-path-p p)))
+
+  ;; Skip comments but preserve every byte of data, including blank rows and whitespace.
+  (def data-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((ln (car lines)))
+        (data-lines (cdr lines) (if (s/starts-with ln "#") acc (cons ln acc))))))
+
+  ;; True when (mode, flags) is a legal extraction_manifest.txt combination.
+  (def suite-mode-flags-ok-p ((mode str) (flags str)) -> bool
+    (cond
+      ((or (equal mode "roots") (equal mode "imports")) (or (equal flags "-") (equal flags "typed")))
+      ((equal mode "slice-roots") (equal flags "-"))
+      (t nil)))
+
+  ;; Byte allowlists: Lean module names, Alien import tokens, and qualified root symbols.
+  (def token-bytes-p ((x str) (i i64) (kind sym)) -> bool
+    (if (fx= i (len x))
+      (fx> i 0)
+      (let ((b (byte x i)))
+        (and (or (fx= b 95) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                 (and (or (not (eq kind 'lean)) (fx> i 0))
+                      (or (and (fx>= b 48) (fx<= b 57))
+                          (if (eq kind 'lean) (fx= b 46)
+                            (or (fx= b 45) (fx= b 47) (and (eq kind 'root) (fx= b 63)))))))
+             (token-bytes-p x (fx+ i 1) kind)))))
+
+  ;; True when a split manifest row has a known mode and a flags value legal for that mode.
+  (def suite-row-ok-p ((f (list str))) -> bool
+    (and (fx= (length f) 4)
+         (token-bytes-p (car f) 0 'import) (not (s/contains (car f) "/"))
+         (clean-manifest-path-p (nth 2 f)) (s/ends-with (nth 2 f) "_roots.txt")
+         (suite-mode-flags-ok-p (nth 1 f) (nth 3 f))))
+
+  ;; Imports are interpolated into source. Only allow literal names backed by watched modules.
+  (def tokens-ok-p ((xs (list str)) (kind sym) (watched (map str bool))) -> bool
+    (if (null xs)
+      t
+      (let ((x (car xs)))
+        (and (token-bytes-p x 0 kind) (clean-manifest-path-p x)
+             (or (eq kind 'root) (has watched (cat "lib/" x ".aln")))
+             (tokens-ok-p (cdr xs) kind watched)))))
+
+  ;; Validate all four fields before using any of them as paths, arguments or source.
+  (def roots-row-ok-p ((row (list str)) (imports bool) (watched (map str bool))) -> bool
+    (and (fx= (length row) 4) (token-bytes-p (car row) 0 'lean)
+         (not (s/contains (car row) "..")) (not (s/ends-with (car row) "."))
+         (clean-manifest-path-p (nth 1 row)) (s/ends-with (nth 1 row) ".lean")
+         (let ((entry (nth 2 row)))
+           (if imports (tokens-ok-p (s/split-char entry ",") 'import watched)
+             (and (clean-manifest-path-p entry) (s/ends-with entry ".aln") (has watched entry))))
+         (tokens-ok-p (s/split-char (nth 3 row) ",") 'root watched)))
+
+  ;; Share the seen set across suites. ':' prefixes outputs, '#' prefixes IDs; neither starts a module.
+  (def parse-roots ((lines (list str)) (imports bool) (watched (map str bool)) (remaining (map str bool))
+                    (names (map str bool)) (acc (list (list str))) (unexpected (? str))) -> (pair bool any)
+    (if (null lines)
+      (cond
+        ((fx> (len remaining) 0)
+         (cons nil (cat (if acc "" "empty roots file; ") "missing output: " (car (map-keys remaining))
+                        (if unexpected (cat "; " unexpected) ""))))
+        (unexpected (cons nil unexpected))
+        ((null acc) (cons nil "empty roots file"))
+        (t (cons t (cons names (reverse acc)))))
+      (let ((row (s/split-char (car lines) "|")))
+        (cond
+          ((not (roots-row-ok-p row imports watched)) (cons nil "malformed roots row"))
+          ((has names (car row)) (cons nil (cat "duplicate module: " (car row))))
+          (t (let ((out (nth 1 row)))
+               ;; Finish the set difference so an undeclared rename also names the missing original key.
+               (parse-roots (cdr lines) imports watched (del remaining out)
+                 (put (put names (car row) t) (cat ":" out) t) (cons row acc)
+                 (if (or (has names (cat ":" out)) (not (has remaining out)))
+                   (cat "duplicate or unexpected output: " out) unexpected))))))))
+
+  ;; True when s is any top-level definition keyword that can bind or shadow a table name.
+  (def- top-def-kw-p ((s any)) -> bool
+    (and (symbolp s)
+         (not (null (member (ascii-lower (str s)) (list "def" "def-" "defun" "defun-local" "defmacro"))))))
+
+  ;; Index top-level nullary (list CheckEntry) and (list str) helpers. Reject (return empty maps)
+  ;; whenever ANY second top-level def/def-/defun/defun-local/defmacro reuses a name, regardless of
+  ;; visibility or return type.
+  (def- table-defs ((forms (list any)) (seen (map sym bool))
+                    (edefs (map sym any)) (sdefs (map sym any))) -> (pair (map sym any) (map sym any))
+    (if (null forms)
+      (cons edefs sdefs)
+      (let ((f (car forms)))
+        (cond
+          ((and (pairp f) (symbolp (car f)) (equal (ascii-lower (str (car f))) "progn")
+                (util/proper-list-p f))
+           (table-defs (append (cdr f) (cdr forms)) seen edefs sdefs))
+          ((and (pairp f) (top-def-kw-p (car f)) (pairp (cdr f)) (symbolp (nth 1 f)))
+           (let ((nm (nth 1 f)))
+             (if (has seen nm)
+               (cons (map) (map))
+               (let* ((nullary (and (or (eq (car f) 'def-) (eq (car f) 'def))
+                                    (util/proper-list-p f) (fx= (length f) 6)
+                                    (null (nth 2 f)) (eq (nth 3 f) '->)))
+                      (is-ent (and nullary (equal (nth 4 f) '(list CheckEntry))))
+                      (is-str (and nullary (equal (nth 4 f) '(list str)))))
+                 (table-defs (cdr forms) (put seen nm t)
+                   (if is-ent (put edefs nm (nth 5 f)) edefs)
+                   (if is-str (put sdefs nm (nth 5 f)) sdefs))))))
+          (t (table-defs (cdr forms) seen edefs sdefs))))))
+
+  ;; Follow only full-manifest's append tree, consuming each referenced table once. Never evaluate candidate code.
+  (def- manifest-rows ((todo (list any)) (defs (map sym any)) (rows (list any))) -> (list any)
+    (if (null todo)
+      rows
+      (let ((x (car todo)))
+        (cond
+          ((not (and (pairp x) (util/proper-list-p x))) nil)
+          ((and (eq (car x) 'append) (fx= (length x) 3))
+           (manifest-rows (cons (nth 1 x) (cons (nth 2 x) (cdr todo))) defs rows))
+          ((eq (car x) 'list) (manifest-rows (cdr todo) defs (append (cdr x) rows)))
+          ((and (symbolp (car x)) (null (cdr x)) (has defs (car x)))
+           (manifest-rows (cons (get defs (car x)) (cdr todo)) (del defs (car x)) rows))
+          (t nil)))))
+
+  ;; A path list's elements must be literal strings, never expressions containing strings.
+  (def- literal-paths-p ((xs any)) -> bool
+    (or (null xs) (and (pairp xs) (stringp (car xs)) (literal-paths-p (cdr xs)))))
+
+  ;; Recursively resolve nil, literal (list "a" ...), (append ...), or nullary (list str) helper
+  ;; calls with cycle detection via visiting.
+  (def- resolve-path-list-rec ((expr any) (sdefs (map sym any)) (visiting (map sym bool))) -> (pair bool (list str))
+    (cond
+      ((null expr) (cons t nil))
+      ((not (and (pairp expr) (util/proper-list-p expr))) (cons nil nil))
+      ((eq (car expr) 'list)
+       (if (literal-paths-p (cdr expr)) (cons t (cdr expr)) (cons nil nil)))
+      ((and (eq (car expr) 'append) (fx= (length expr) 3))
+       (let ((l (resolve-path-list-rec (nth 1 expr) sdefs visiting)))
+         (if (not (car l))
+           (cons nil nil)
+           (let ((r (resolve-path-list-rec (nth 2 expr) sdefs visiting)))
+             (if (car r) (cons t (append (cdr l) (cdr r))) (cons nil nil))))))
+      ((and (null (cdr expr)) (symbolp (car expr)) (has sdefs (car expr)) (not (has visiting (car expr))))
+       (let ((nm (car expr)))
+         (resolve-path-list-rec (get sdefs nm) sdefs (put visiting nm t))))
+      (t (cons nil nil))))
+
+  ;; Resolve a literal (list "a" ...), nil, (append ...), or nullary (list str) helper reference.
+  (def- resolve-path-list ((expr any) (sdefs (map sym any))) -> (pair bool (list str))
+    (resolve-path-list-rec expr sdefs (map)))
+
+  ;; Extract role-specific (extracted watched proofs) path lists for one manifest entry form.
+  ;; Returns (ok . #(ext-list watch-list proof-list suite-or-nil)).
+  (def- parse-entry-roles ((f (list any)) (id str) (sdefs (map sym any))) -> (pair bool any)
+    (let ((tag (car f)) (n (length f)))
+      (cond
+        ((and (eq tag 'rv-entry) (fx= n 7) (stringp (nth 3 f)))
+         (let ((wr (resolve-path-list (nth 4 f) sdefs)) (pr (resolve-path-list (nth 5 f) sdefs)))
+           (if (and (car wr) (car pr)) (cons t (vec (list (nth 3 f)) (cdr wr) (cdr pr) nil)) (cons nil nil))))
+        ((and (eq tag 'script-entry) (fx= n 8) (stringp (nth 2 f)))
+         (let ((er (resolve-path-list (nth 4 f) sdefs)) (wr (resolve-path-list (nth 5 f) sdefs))
+               (pr (resolve-path-list (nth 6 f) sdefs)))
+           (if (and (car er) (car wr) (car pr))
+             (cons t (vec (cdr er) (cons (nth 2 f) (cdr wr)) (cdr pr) nil))
+             (cons nil nil))))
+        ((and (eq tag 'direct-entry) (fx= n 9) (stringp (nth 2 f)) (stringp (nth 4 f)))
+         (let ((wr (resolve-path-list (nth 6 f) sdefs)) (pr (resolve-path-list (nth 7 f) sdefs)))
+           (if (and (car wr) (car pr))
+             (cons t (vec (list (nth 4 f)) (cons (nth 2 f) (cdr wr)) (cdr pr) nil))
+             (cons nil nil))))
+        ((and (eq tag 'direct-prefix-entry) (fx= n 7) (stringp (nth 2 f)) (stringp (nth 4 f)))
+         (let ((pr (resolve-path-list (nth 5 f) sdefs)))
+           (if (car pr) (cons t (vec (list (nth 4 f)) (list (nth 2 f)) (cdr pr) nil)) (cons nil nil))))
+        ((and (eq tag 'make-checkentry) (or (fx= n 8) (fx= n 10)))
+         (let ((er (resolve-path-list (nth 4 f) sdefs)) (wr (resolve-path-list (nth 5 f) sdefs))
+               (pr (resolve-path-list (nth 6 f) sdefs)))
+           (if (and (car er) (car wr) (car pr)) (cons t (vec (cdr er) (cdr wr) (cdr pr) nil)) (cons nil nil))))
+        ((and (eq tag 'suite-entry) (fx= n 7) (stringp (nth 2 f)) (stringp (nth 3 f))
+              (suite-mode-flags-ok-p (nth 2 f) (nth 3 f)))
+         (let ((er (resolve-path-list (nth 4 f) sdefs))
+               (wr (resolve-path-list (nth 5 f) sdefs))
+               (pr (resolve-path-list (nth 6 f) sdefs)))
+           (if (and (car er) (pairp (cdr er)) (car wr) (pairp (cdr wr)) (car pr))
+             (cons t (vec (cdr er) (cdr wr) (cdr pr)
+                          (make-candsuite id (nth 2 f) (nth 3 f) (cdr er) (cdr wr))))
+             (cons nil nil))))
+        (t (cons nil nil)))))
+
+  ;; Only direct entry calls in reachable tables can authorize registrations. Reject partial or duplicate IDs.
+  (def- index-registrations ((rows (list any)) (sdefs (map sym any)) (ids (map str bool))
+                             (suites (map str CandSuite)) (exts (map str bool))
+                             (watched (map str bool)) (proofs (map str bool))) -> (? Candidate)
+    (if (null rows)
+      (make-candidate suites exts watched proofs)
+      (let* ((f (car rows)) (id (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil)))
+        (if (or (not (stringp id)) (has ids id) (not (util/proper-list-p f)))
+          nil
+          (let ((rr (parse-entry-roles f id sdefs)))
+            (if (not (car rr))
+              nil
+              (let* ((v (cdr rr))
+                     (cs (at v 3))
+                     (suites1 (if cs (put suites id cs) suites)))
+                (index-registrations (cdr rows) sdefs (put ids id t) suites1
+                  (list->set (at v 0) exts) (list->set (at v 1) watched) (list->set (at v 2) proofs)))))))))
+
+  ;; An unreadable, malformed, shadowed, or empty table never establishes a registration change.
+  (def parse-candidate ((src str)) -> (? Candidate)
+    (let* ((pr (try-parse-lisp (strip-shebang src)))
+           (tdefs (if (eq (at pr 0) 'ok) (table-defs (at pr 1) (map) (map) (map)) (cons (map) (map))))
+           (rows (manifest-rows '((full-manifest)) (car tdefs) nil)))
+      (if rows (index-registrations rows (cdr tdefs) (map) (map) (map) (map) (map)) nil)))
+
+  ;; True when candidate explicitly registers f as an extracted output.
+  (def cand-has-extracted-p ((cand-mf (? Candidate)) (f str)) -> bool
+    (and cand-mf (has (candidate-extracted cand-mf) f)))
+
+  ;; True when candidate explicitly registers f as a watched/script path.
+  (def cand-has-watched-p ((cand-mf (? Candidate)) (f str)) -> bool
+    (and cand-mf (has (candidate-watched cand-mf) f)))
+
+  ;; True when candidate explicitly registers f under role ("extracted", "watched", or "proof").
+  (def cand-has-role-path-p ((cand-mf (? Candidate)) (role str) (f str)) -> bool
+    (and cand-mf
+         (cond
+           ((equal role "extracted") (has (candidate-extracted cand-mf) f))
+           ((equal role "watched") (has (candidate-watched cand-mf) f))
+           ((equal role "proof") (has (candidate-proofs cand-mf) f))
+           (t nil))))
+
+  ;; True when candidate still mentions f in ANY role inventory (extracted, watched, or proofs).
+  (def cand-has-any-path-p ((cand-mf (? Candidate)) (f str)) -> bool
+    (and cand-mf
+         (or (has (candidate-extracted cand-mf) f)
+             (has (candidate-watched cand-mf) f)
+             (has (candidate-proofs cand-mf) f)))))

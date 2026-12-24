@@ -11,47 +11,57 @@
 ;;;                                  [--check-manifest] [--has-triggers] [--verify-affected-lean]
 ;;;                                  [--require-lean] [--lean PATH] [--root DIR]
 ;;;                                  [--trusted-mode] [--trusted-scripts-dir DIR] [--self-test]
+;;;        check-lean-extraction.aln --suite NAME [--update] | --all [--update]
+;;;
+;;; Per-suite extraction rows live in bench/verify/extraction_manifest.txt.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import cli :as cli)
+(import internal_util :as util)
+(import lean_extract_manifest_ast :as lma)
 (import sh :as sh)
 (import sjson :as sjson)
 (import str :as s)
 
 ;; One deterministic extraction-drift check entry in the canonical manifest.
-(struct CheckEntry
-  (id str)
-  (kind sym)
-  (cmd-spec (list str))
-  (extracted (list str))
-  (watched (list str))
-  (proofs (list str))
-  (regen str))
+(struct CheckEntry (id str) (kind sym) (cmd-spec (list str)) (extracted (list str))
+                   (watched (list str)) (proofs (list str)) (regen str)
+                   (suite-mode str) (suite-flags str))
 
 ;; Construct one CheckEntry for a bench/verify/run_verify.aln --check-crypto-extraction module.
 (def- rv-entry ((id str) (mod str) (ext-file str) (watched (list str)) (proofs (list str)) (regen str)) -> CheckEntry
-  (make-checkentry id 'rv-mod (list mod) (list ext-file) watched proofs regen))
+  (make-checkentry id 'rv-mod (list mod) (list ext-file) watched proofs regen "" ""))
 
 ;; Construct one CheckEntry for a standalone Pure-Alien extraction check script.
 (def- script-entry ((id str) (script str) (args (list str)) (extracted (list str)) (watched (list str))
                     (proofs (list str)) (regen str)) -> CheckEntry
-  (make-checkentry id 'script (cons script args) extracted (cons script watched) proofs regen))
+  (make-checkentry id 'script (cons script args) extracted (cons script watched) proofs regen "" ""))
+
+;; Repo-relative path of this runner, which is also the script every declarative suite entry executes.
+(def- runner-rel () -> str "bench/verify/check-lean-extraction.aln")
+
+;; Construct one CheckEntry for a suite row of bench/verify/extraction_manifest.txt. The runner is not
+;; listed as watched: editing it is already a global trigger. Mode and flags pin the manifest row.
+(def- suite-entry ((id str) (mode str) (flags str) (extracted (list str))
+                   (watched (list str)) (proofs (list str))) -> CheckEntry
+  (make-checkentry id 'script (list (runner-rel) "--suite" id) extracted watched proofs
+    (cat "./" (runner-rel) " --suite " id " --update") mode flags))
 
 ;; Construct one CheckEntry for direct build/alien-lean byte-exact comparison with optional extra watched paths.
 (def- direct-entry ((id str) (src str) (mod str) (ext-file str) (imp-pre bool)
                     (extra-watched (list str)) (proofs (list str)) (regen str)) -> CheckEntry
   (make-checkentry id 'direct-lean
     (list src mod ext-file (if imp-pre "1" "0"))
-    (list ext-file) (cons src extra-watched) proofs regen))
+    (list ext-file) (cons src extra-watched) proofs regen "" ""))
 
 ;; Construct one CheckEntry for direct build/alien-lean prefix comparison up to a marker line.
 (def- direct-prefix-entry ((id str) (src str) (marker str) (ext-file str)
                            (proofs (list str)) (regen str)) -> CheckEntry
   (make-checkentry id 'direct-lean-prefix
-    (list src marker ext-file) (list ext-file) (list src) proofs regen))
+    (list src marker ext-file) (list ext-file) (list src) proofs regen "" ""))
 
-;; ===========================================================================
-;; Canonical Extraction Manifest (97 deterministic checks)
-;; ===========================================================================
+;;; Canonical extraction checks and their watched paths
 
 ;; Core prelude, verif targets, contracts demo, u64 ALU, and cryptography extraction checks.
 (def- manifest-core-and-crypto () -> (list CheckEntry)
@@ -118,24 +128,19 @@
 ;; Compression, math, SwissTable, and checked wire-protocol extraction checks.
 (def- manifest-codecs-and-wire () -> (list CheckEntry)
   (list
-    (script-entry "zstd" "bench/verify/zstd/check-zstd-extraction.aln" (list "--check")
+    (suite-entry "zstd" "roots" "-"
       (list "bench/verify/zstd/ZstdFseExtracted.lean" "bench/verify/zstd/ZstdFrameExtracted.lean")
       (list "lib/zstd_fse.aln" "lib/zstd_huff.aln" "lib/zstd.aln" "lib/zstd_seq.aln"
             "lib/compress_bytes.aln" "lib/compress_output.aln" "lib/compress_xxh.aln"
             "bench/verify/zstd/zstd_roots.txt" "bench/verify/zstd/ZstdFseHuffContract.txt"
             "bench/verify/zstd/ZstdSeqFrameContract.txt")
-      (list "bench/verify/zstd/ZstdFseHuffProof.lean" "bench/verify/zstd/ZstdSeqFrameProof.lean")
-      "./bench/verify/zstd/check-zstd-extraction.aln --update")
-    (script-entry "codec" "bench/verify/codec/check-codec-extraction.aln" (list "--check")
-      (list "bench/verify/codec/CodecEmitExtracted.lean")
+      (list "bench/verify/zstd/ZstdFseHuffProof.lean" "bench/verify/zstd/ZstdSeqFrameProof.lean"))
+    (suite-entry "codec" "roots" "-" (list "bench/verify/codec/CodecEmitExtracted.lean")
       (list "lib/codec_emit.aln" "bench/verify/codec/codec_roots.txt")
-      (list "bench/verify/codec/CodecEmitProof.lean")
-      "./bench/verify/codec/check-codec-extraction.aln --update")
-    (script-entry "f32-math" "bench/verify/f32_math/check-f32-math-extraction.aln" (list "--check")
-      (list "bench/verify/f32_math/F32MathExtracted.lean")
+      (list "bench/verify/codec/CodecEmitProof.lean"))
+    (suite-entry "f32-math" "slice-roots" "-" (list "bench/verify/f32_math/F32MathExtracted.lean")
       (list "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt")
-      (list "bench/verify/f32_math/F32MathProof.lean")
-      "./bench/verify/f32_math/check-f32-math-extraction.aln --update")
+      (list "bench/verify/f32_math/F32MathProof.lean"))
     (rv-entry "typed-pilot-f32" "F32MathTypedExtracted"
       "bench/verify/typed_pilot/F32MathTypedExtracted.lean"
       (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
@@ -160,226 +165,144 @@
             "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
       (list "bench/verify/typed_pilot/AlienDbTypedPilot.lean")
       "./bench/verify/run_verify.aln --typed-pilot-extract")
-    (script-entry "swiss-map" "bench/verify/swiss_map/check-swiss-extraction.aln" (list "--check")
-      (list "bench/verify/swiss_map/SwissMapExtracted.lean")
+    (suite-entry "swiss-map" "roots" "-" (list "bench/verify/swiss_map/SwissMapExtracted.lean")
       (list "lib/swiss_map.aln" "bench/verify/swiss_map/swiss_roots.txt")
-      (list "bench/verify/swiss_map/SwissMapProof.lean")
-      "./bench/verify/swiss_map/check-swiss-extraction.aln --update")
-    (script-entry "wire-checked" "bench/verify/wire_checked/check-wire-extraction.aln" (list "--check")
-      (list "bench/verify/wire_checked/WireCheckedExtracted.lean")
+      (list "bench/verify/swiss_map/SwissMapProof.lean"))
+    (suite-entry "wire-checked" "imports" "-" (list "bench/verify/wire_checked/WireCheckedExtracted.lean")
       (list "lib/wasm_checked.aln" "lib/hpack_checked.aln" "bench/verify/wire_checked/wire_roots.txt")
-      (list "bench/verify/wire_checked/WireCheckedProof.lean")
-      "./bench/verify/wire_checked/check-wire-extraction.aln --update")
-    (script-entry "dns-checked" "bench/verify/dns_checked/check-dns-extraction.aln" (list "--check")
-      (list "bench/verify/dns_checked/DnsCheckedExtracted.lean")
+      (list "bench/verify/wire_checked/WireCheckedProof.lean"))
+    (suite-entry "dns-checked" "roots" "-" (list "bench/verify/dns_checked/DnsCheckedExtracted.lean")
       (list "lib/dns_checked.aln" "lib/codec_emit.aln" "bench/verify/dns_checked/dns_roots.txt")
-      (list "bench/verify/dns_checked/DnsCheckedProof.lean")
-      "./bench/verify/dns_checked/check-dns-extraction.aln --update")
-    (script-entry "ws-checked" "bench/verify/ws_checked/check-ws-extraction.aln" (list "--check")
-      (list "bench/verify/ws_checked/WsCheckedExtracted.lean")
+      (list "bench/verify/dns_checked/DnsCheckedProof.lean"))
+    (suite-entry "ws-checked" "roots" "-" (list "bench/verify/ws_checked/WsCheckedExtracted.lean")
       (list "lib/ws_checked.aln" "lib/codec_emit.aln" "bench/verify/ws_checked/ws_roots.txt")
-      (list "bench/verify/ws_checked/WsCheckedProof.lean")
-      "./bench/verify/ws_checked/check-ws-extraction.aln --update")
-    (script-entry "asn1-checked" "bench/verify/asn1_checked/check-asn1-extraction.aln" (list "--check")
-      (list "bench/verify/asn1_checked/Asn1CheckedExtracted.lean")
+      (list "bench/verify/ws_checked/WsCheckedProof.lean"))
+    (suite-entry "asn1-checked" "roots" "-" (list "bench/verify/asn1_checked/Asn1CheckedExtracted.lean")
       (list "lib/asn1_checked.aln" "bench/verify/asn1_checked/asn1_roots.txt")
-      (list "bench/verify/asn1_checked/Asn1CheckedProof.lean")
-      "./bench/verify/asn1_checked/check-asn1-extraction.aln --update")
-    (script-entry "quic-checked" "bench/verify/quic_checked/check-quic-extraction.aln" (list "--check")
-      (list "bench/verify/quic_checked/QuicCheckedExtracted.lean")
+      (list "bench/verify/asn1_checked/Asn1CheckedProof.lean"))
+    (suite-entry "quic-checked" "roots" "-" (list "bench/verify/quic_checked/QuicCheckedExtracted.lean")
       (list "lib/quic_checked.aln" "bench/verify/quic_checked/quic_roots.txt")
-      (list "bench/verify/quic_checked/QuicCheckedProof.lean")
-      "./bench/verify/quic_checked/check-quic-extraction.aln --update")
-    (script-entry "tls13-checked" "bench/verify/tls13_checked/check-tls13-extraction.aln" (list "--check")
-      (list "bench/verify/tls13_checked/Tls13CheckedExtracted.lean")
+      (list "bench/verify/quic_checked/QuicCheckedProof.lean"))
+    (suite-entry "tls13-checked" "roots" "-" (list "bench/verify/tls13_checked/Tls13CheckedExtracted.lean")
       (list "lib/tls13_checked.aln" "lib/codec_emit.aln" "bench/verify/tls13_checked/tls13_roots.txt")
-      (list "bench/verify/tls13_checked/Tls13CheckedProof.lean")
-      "./bench/verify/tls13_checked/check-tls13-extraction.aln --update")
-    (script-entry "http2-checked" "bench/verify/http2_checked/check-http2-extraction.aln" (list "--check")
-      (list "bench/verify/http2_checked/Http2CheckedExtracted.lean")
+      (list "bench/verify/tls13_checked/Tls13CheckedProof.lean"))
+    (suite-entry "http2-checked" "roots" "-" (list "bench/verify/http2_checked/Http2CheckedExtracted.lean")
       (list "lib/http2_checked.aln" "bench/verify/http2_checked/http2_roots.txt")
-      (list "bench/verify/http2_checked/Http2CheckedProof.lean")
-      "./bench/verify/http2_checked/check-http2-extraction.aln --update")
-    (script-entry "cbor-checked" "bench/verify/cbor_checked/check-cbor-extraction.aln" (list "--check")
-      (list "bench/verify/cbor_checked/CborCheckedExtracted.lean")
+      (list "bench/verify/http2_checked/Http2CheckedProof.lean"))
+    (suite-entry "cbor-checked" "imports" "-" (list "bench/verify/cbor_checked/CborCheckedExtracted.lean")
       (list "lib/cbor_checked.aln" "bench/verify/cbor_checked/cbor_roots.txt")
-      (list "bench/verify/cbor_checked/CborCheckedProof.lean")
-      "./bench/verify/cbor_checked/check-cbor-extraction.aln --update")
-    (script-entry "proto-checked" "bench/verify/proto_checked/check-proto-extraction.aln" (list "--check")
-      (list "bench/verify/proto_checked/ProtoCheckedExtracted.lean")
+      (list "bench/verify/cbor_checked/CborCheckedProof.lean"))
+    (suite-entry "proto-checked" "imports" "-" (list "bench/verify/proto_checked/ProtoCheckedExtracted.lean")
       (list "lib/cbor_checked.aln" "lib/proto_checked.aln" "bench/verify/proto_checked/proto_roots.txt")
-      (list "bench/verify/proto_checked/ProtoCheckedProof.lean")
-      "./bench/verify/proto_checked/check-proto-extraction.aln --update")
-    (script-entry "msgpack-checked" "bench/verify/msgpack_checked/check-msgpack-extraction.aln" (list "--check")
-      (list "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean")
+      (list "bench/verify/proto_checked/ProtoCheckedProof.lean"))
+    (suite-entry "msgpack-checked" "roots" "-" (list "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean")
       (list "lib/msgpack_checked.aln" "bench/verify/msgpack_checked/msgpack_roots.txt")
-      (list "bench/verify/msgpack_checked/MsgpackCheckedProof.lean")
-      "./bench/verify/msgpack_checked/check-msgpack-extraction.aln --update")
-    (script-entry "jwt-checked" "bench/verify/jwt_checked/check-jwt-extraction.aln" (list "--check")
-      (list "bench/verify/jwt_checked/JwtCheckedExtracted.lean")
+      (list "bench/verify/msgpack_checked/MsgpackCheckedProof.lean"))
+    (suite-entry "jwt-checked" "roots" "-" (list "bench/verify/jwt_checked/JwtCheckedExtracted.lean")
       (list "lib/jwt_checked.aln" "bench/verify/jwt_checked/jwt_roots.txt")
-      (list "bench/verify/jwt_checked/JwtCheckedProof.lean")
-      "./bench/verify/jwt_checked/check-jwt-extraction.aln --update")
-    (script-entry "http1-checked" "bench/verify/http1_checked/check-http1-extraction.aln" (list "--check")
-      (list "bench/verify/http1_checked/Http1CheckedExtracted.lean")
+      (list "bench/verify/jwt_checked/JwtCheckedProof.lean"))
+    (suite-entry "http1-checked" "roots" "-" (list "bench/verify/http1_checked/Http1CheckedExtracted.lean")
       (list "lib/http1_checked.aln" "bench/verify/http1_checked/http1_roots.txt")
-      (list "bench/verify/http1_checked/Http1CheckedProof.lean")
-      "./bench/verify/http1_checked/check-http1-extraction.aln --update")
-    (script-entry "uri-checked" "bench/verify/uri_checked/check-uri-extraction.aln" (list "--check")
-      (list "bench/verify/uri_checked/UriCheckedExtracted.lean")
+      (list "bench/verify/http1_checked/Http1CheckedProof.lean"))
+    (suite-entry "uri-checked" "roots" "-" (list "bench/verify/uri_checked/UriCheckedExtracted.lean")
       (list "lib/uri_checked.aln" "bench/verify/uri_checked/uri_roots.txt")
-      (list "bench/verify/uri_checked/UriCheckedProof.lean")
-      "./bench/verify/uri_checked/check-uri-extraction.aln --update")
-    (script-entry "pem-checked" "bench/verify/pem_checked/check-pem-extraction.aln" (list "--check")
-      (list "bench/verify/pem_checked/PemCheckedExtracted.lean")
+      (list "bench/verify/uri_checked/UriCheckedProof.lean"))
+    (suite-entry "pem-checked" "roots" "-" (list "bench/verify/pem_checked/PemCheckedExtracted.lean")
       (list "lib/pem_checked.aln" "bench/verify/pem_checked/pem_roots.txt")
-      (list "bench/verify/pem_checked/PemCheckedProof.lean")
-      "./bench/verify/pem_checked/check-pem-extraction.aln --update")
-    (script-entry "x509-checked" "bench/verify/x509_checked/check-x509-extraction.aln" (list "--check")
-      (list "bench/verify/x509_checked/X509CheckedExtracted.lean")
+      (list "bench/verify/pem_checked/PemCheckedProof.lean"))
+    (suite-entry "x509-checked" "roots" "-" (list "bench/verify/x509_checked/X509CheckedExtracted.lean")
       (list "lib/x509_checked.aln" "bench/verify/x509_checked/x509_roots.txt")
-      (list "bench/verify/x509_checked/X509CheckedProof.lean")
-      "./bench/verify/x509_checked/check-x509-extraction.aln --update")
-    (script-entry "cose-checked" "bench/verify/cose_checked/check-cose-extraction.aln" (list "--check")
-      (list "bench/verify/cose_checked/CoseCheckedExtracted.lean")
+      (list "bench/verify/x509_checked/X509CheckedProof.lean"))
+    (suite-entry "cose-checked" "roots" "-" (list "bench/verify/cose_checked/CoseCheckedExtracted.lean")
       (list "lib/cose_checked.aln" "bench/verify/cose_checked/cose_roots.txt")
-      (list "bench/verify/cose_checked/CoseCheckedProof.lean")
-      "./bench/verify/cose_checked/check-cose-extraction.aln --update")
-    (script-entry "multipart-checked" "bench/verify/multipart_checked/check-multipart-extraction.aln" (list "--check")
-      (list "bench/verify/multipart_checked/MultipartCheckedExtracted.lean")
+      (list "bench/verify/cose_checked/CoseCheckedProof.lean"))
+    (suite-entry "multipart-checked" "roots" "-" (list "bench/verify/multipart_checked/MultipartCheckedExtracted.lean")
       (list "lib/multipart_checked.aln" "bench/verify/multipart_checked/multipart_roots.txt")
-      (list "bench/verify/multipart_checked/MultipartCheckedProof.lean")
-      "./bench/verify/multipart_checked/check-multipart-extraction.aln --update")
-    (script-entry "ssh-checked" "bench/verify/ssh_checked/check-ssh-extraction.aln" (list "--check")
-      (list "bench/verify/ssh_checked/SshCheckedExtracted.lean")
+      (list "bench/verify/multipart_checked/MultipartCheckedProof.lean"))
+    (suite-entry "ssh-checked" "roots" "-" (list "bench/verify/ssh_checked/SshCheckedExtracted.lean")
       (list "lib/ssh_checked.aln" "bench/verify/ssh_checked/ssh_roots.txt")
-      (list "bench/verify/ssh_checked/SshCheckedProof.lean")
-      "./bench/verify/ssh_checked/check-ssh-extraction.aln --update")
-    (script-entry "elf-checked" "bench/verify/elf_checked/check-elf-extraction.aln" (list "--check")
-      (list "bench/verify/elf_checked/ElfCheckedExtracted.lean")
+      (list "bench/verify/ssh_checked/SshCheckedProof.lean"))))
+
+;; Binary formats, archives, media, and packet extraction checks.
+(def- manifest-formats () -> (list CheckEntry)
+  (list
+    (suite-entry "elf-checked" "roots" "-" (list "bench/verify/elf_checked/ElfCheckedExtracted.lean")
       (list "lib/elf_checked.aln" "bench/verify/elf_checked/elf_roots.txt")
-      (list "bench/verify/elf_checked/ElfCheckedProof.lean")
-      "./bench/verify/elf_checked/check-elf-extraction.aln --update")
-    (script-entry "png-checked" "bench/verify/png_checked/check-png-extraction.aln" (list "--check")
-      (list "bench/verify/png_checked/PngCheckedExtracted.lean")
+      (list "bench/verify/elf_checked/ElfCheckedProof.lean"))
+    (suite-entry "png-checked" "roots" "-" (list "bench/verify/png_checked/PngCheckedExtracted.lean")
       (list "lib/png_checked.aln" "bench/verify/png_checked/png_roots.txt")
-      (list "bench/verify/png_checked/PngCheckedProof.lean")
-      "./bench/verify/png_checked/check-png-extraction.aln --update")
-    (script-entry "tar-checked" "bench/verify/tar_checked/check-tar-extraction.aln" (list "--check")
-      (list "bench/verify/tar_checked/TarCheckedExtracted.lean")
+      (list "bench/verify/png_checked/PngCheckedProof.lean"))
+    (suite-entry "tar-checked" "roots" "-" (list "bench/verify/tar_checked/TarCheckedExtracted.lean")
       (list "lib/tar_checked.aln" "bench/verify/tar_checked/tar_roots.txt")
-      (list "bench/verify/tar_checked/TarCheckedProof.lean")
-      "./bench/verify/tar_checked/check-tar-extraction.aln --update")
-    (script-entry "zip-checked" "bench/verify/zip_checked/check-zip-extraction.aln" (list "--check")
-      (list "bench/verify/zip_checked/ZipCheckedExtracted.lean")
+      (list "bench/verify/tar_checked/TarCheckedProof.lean"))
+    (suite-entry "zip-checked" "roots" "-" (list "bench/verify/zip_checked/ZipCheckedExtracted.lean")
       (list "lib/zip_checked.aln" "bench/verify/zip_checked/zip_roots.txt")
-      (list "bench/verify/zip_checked/ZipCheckedProof.lean")
-      "./bench/verify/zip_checked/check-zip-extraction.aln --update")
-    (script-entry "gzip-checked" "bench/verify/gzip_checked/check-gzip-extraction.aln" (list "--check")
-      (list "bench/verify/gzip_checked/GzipCheckedExtracted.lean")
+      (list "bench/verify/zip_checked/ZipCheckedProof.lean"))
+    (suite-entry "gzip-checked" "roots" "-" (list "bench/verify/gzip_checked/GzipCheckedExtracted.lean")
       (list "lib/gzip_checked.aln" "bench/verify/gzip_checked/gzip_roots.txt")
-      (list "bench/verify/gzip_checked/GzipCheckedProof.lean")
-      "./bench/verify/gzip_checked/check-gzip-extraction.aln --update")
-    (script-entry "bmp-checked" "bench/verify/bmp_checked/check-bmp-extraction.aln" (list "--check")
-      (list "bench/verify/bmp_checked/BmpCheckedExtracted.lean")
+      (list "bench/verify/gzip_checked/GzipCheckedProof.lean"))
+    (suite-entry "bmp-checked" "roots" "-" (list "bench/verify/bmp_checked/BmpCheckedExtracted.lean")
       (list "lib/bmp_checked.aln" "bench/verify/bmp_checked/bmp_roots.txt")
-      (list "bench/verify/bmp_checked/BmpCheckedProof.lean")
-      "./bench/verify/bmp_checked/check-bmp-extraction.aln --update")
-    (script-entry "xz-checked" "bench/verify/xz_checked/check-xz-extraction.aln" (list "--check")
-      (list "bench/verify/xz_checked/XzCheckedExtracted.lean")
+      (list "bench/verify/bmp_checked/BmpCheckedProof.lean"))
+    (suite-entry "xz-checked" "roots" "-" (list "bench/verify/xz_checked/XzCheckedExtracted.lean")
       (list "lib/xz_checked.aln" "bench/verify/xz_checked/xz_roots.txt")
-      (list "bench/verify/xz_checked/XzCheckedProof.lean")
-      "./bench/verify/xz_checked/check-xz-extraction.aln --update")
+      (list "bench/verify/xz_checked/XzCheckedProof.lean"))
     (script-entry "xaoa-checked" "bench/verify/check-xaoa-extraction.aln" (list "--check")
       (list "bench/verify/xaoa_checked_proof.lean")
       (list "tools/xao_linker/xa_xao_checked.aln")
       (list "bench/verify/xaoa_checked_proof.lean")
       "./bench/verify/check-xaoa-extraction.aln --update")
-    (script-entry "gif-checked" "bench/verify/gif_checked/check-gif-extraction.aln" (list "--check")
-      (list "bench/verify/gif_checked/GifCheckedExtracted.lean")
+    (suite-entry "gif-checked" "roots" "-" (list "bench/verify/gif_checked/GifCheckedExtracted.lean")
       (list "lib/gif_checked.aln" "bench/verify/gif_checked/gif_roots.txt")
-      (list "bench/verify/gif_checked/GifCheckedProof.lean")
-      "./bench/verify/gif_checked/check-gif-extraction.aln --update")
-    (script-entry "wav-checked" "bench/verify/wav_checked/check-wav-extraction.aln" (list "--check")
-      (list "bench/verify/wav_checked/WavCheckedExtracted.lean")
+      (list "bench/verify/gif_checked/GifCheckedProof.lean"))
+    (suite-entry "wav-checked" "roots" "-" (list "bench/verify/wav_checked/WavCheckedExtracted.lean")
       (list "lib/wav_checked.aln" "bench/verify/wav_checked/wav_roots.txt")
-      (list "bench/verify/wav_checked/WavCheckedProof.lean")
-      "./bench/verify/wav_checked/check-wav-extraction.aln --update")
-    (script-entry "webp-checked" "bench/verify/webp_checked/check-webp-extraction.aln" (list "--check")
-      (list "bench/verify/webp_checked/WebpCheckedExtracted.lean")
+      (list "bench/verify/wav_checked/WavCheckedProof.lean"))
+    (suite-entry "webp-checked" "roots" "-" (list "bench/verify/webp_checked/WebpCheckedExtracted.lean")
       (list "lib/webp_checked.aln" "bench/verify/webp_checked/webp_roots.txt")
-      (list "bench/verify/webp_checked/WebpCheckedProof.lean")
-      "./bench/verify/webp_checked/check-webp-extraction.aln --update")
-    (script-entry "zstd-checked" "bench/verify/zstd_checked/check-zstd-extraction.aln" (list "--check")
-      (list "bench/verify/zstd_checked/ZstdCheckedExtracted.lean")
+      (list "bench/verify/webp_checked/WebpCheckedProof.lean"))
+    (suite-entry "zstd-checked" "roots" "-" (list "bench/verify/zstd_checked/ZstdCheckedExtracted.lean")
       (list "lib/zstd_checked.aln" "bench/verify/zstd_checked/zstd_roots.txt")
-      (list "bench/verify/zstd_checked/ZstdCheckedProof.lean")
-      "./bench/verify/zstd_checked/check-zstd-extraction.aln --update")
-    (script-entry "lz4-checked" "bench/verify/lz4_checked/check-lz4-extraction.aln" (list "--check")
-      (list "bench/verify/lz4_checked/Lz4CheckedExtracted.lean")
+      (list "bench/verify/zstd_checked/ZstdCheckedProof.lean"))
+    (suite-entry "lz4-checked" "roots" "-" (list "bench/verify/lz4_checked/Lz4CheckedExtracted.lean")
       (list "lib/lz4_checked.aln" "bench/verify/lz4_checked/lz4_roots.txt")
-      (list "bench/verify/lz4_checked/Lz4CheckedProof.lean")
-      "./bench/verify/lz4_checked/check-lz4-extraction.aln --update")
-    (script-entry "flac-checked" "bench/verify/flac_checked/check-flac-extraction.aln" (list "--check")
-      (list "bench/verify/flac_checked/FlacCheckedExtracted.lean")
+      (list "bench/verify/lz4_checked/Lz4CheckedProof.lean"))
+    (suite-entry "flac-checked" "roots" "-" (list "bench/verify/flac_checked/FlacCheckedExtracted.lean")
       (list "lib/flac_checked.aln" "bench/verify/flac_checked/flac_roots.txt")
-      (list "bench/verify/flac_checked/FlacCheckedProof.lean")
-      "./bench/verify/flac_checked/check-flac-extraction.aln --update")
-    (script-entry "jpeg-checked" "bench/verify/jpeg_checked/check-jpeg-extraction.aln" (list "--check")
-      (list "bench/verify/jpeg_checked/JpegCheckedExtracted.lean")
+      (list "bench/verify/flac_checked/FlacCheckedProof.lean"))
+    (suite-entry "jpeg-checked" "roots" "-" (list "bench/verify/jpeg_checked/JpegCheckedExtracted.lean")
       (list "lib/jpeg_checked.aln" "bench/verify/jpeg_checked/jpeg_roots.txt")
-      (list "bench/verify/jpeg_checked/JpegCheckedProof.lean")
-      "./bench/verify/jpeg_checked/check-jpeg-extraction.aln --update")
-    (script-entry "bzip2-checked" "bench/verify/bzip2_checked/check-bzip2-extraction.aln" (list "--check")
-      (list "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean")
+      (list "bench/verify/jpeg_checked/JpegCheckedProof.lean"))
+    (suite-entry "bzip2-checked" "roots" "-" (list "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean")
       (list "lib/bzip2_checked.aln" "bench/verify/bzip2_checked/bzip2_roots.txt")
-      (list "bench/verify/bzip2_checked/Bzip2CheckedProof.lean")
-      "./bench/verify/bzip2_checked/check-bzip2-extraction.aln --update")
-    (script-entry "ttf-checked" "bench/verify/ttf_checked/check-ttf-extraction.aln" (list "--check")
-      (list "bench/verify/ttf_checked/TtfCheckedExtracted.lean")
+      (list "bench/verify/bzip2_checked/Bzip2CheckedProof.lean"))
+    (suite-entry "ttf-checked" "roots" "-" (list "bench/verify/ttf_checked/TtfCheckedExtracted.lean")
       (list "lib/ttf_checked.aln" "bench/verify/ttf_checked/ttf_roots.txt")
-      (list "bench/verify/ttf_checked/TtfCheckedProof.lean")
-      "./bench/verify/ttf_checked/check-ttf-extraction.aln --update")
-    (script-entry "pe-checked" "bench/verify/pe_checked/check-pe-extraction.aln" (list "--check")
-      (list "bench/verify/pe_checked/PeCheckedExtracted.lean")
+      (list "bench/verify/ttf_checked/TtfCheckedProof.lean"))
+    (suite-entry "pe-checked" "roots" "-" (list "bench/verify/pe_checked/PeCheckedExtracted.lean")
       (list "lib/pe_checked.aln" "bench/verify/pe_checked/pe_roots.txt")
-      (list "bench/verify/pe_checked/PeCheckedProof.lean")
-      "./bench/verify/pe_checked/check-pe-extraction.aln --update")
-    (script-entry "snappy-checked" "bench/verify/snappy_checked/check-snappy-extraction.aln" (list "--check")
-      (list "bench/verify/snappy_checked/SnappyCheckedExtracted.lean")
+      (list "bench/verify/pe_checked/PeCheckedProof.lean"))
+    (suite-entry "snappy-checked" "roots" "-" (list "bench/verify/snappy_checked/SnappyCheckedExtracted.lean")
       (list "lib/snappy_checked.aln" "bench/verify/snappy_checked/snappy_roots.txt")
-      (list "bench/verify/snappy_checked/SnappyCheckedProof.lean")
-      "./bench/verify/snappy_checked/check-snappy-extraction.aln --update")
-    (script-entry "macho-checked" "bench/verify/macho_checked/check-macho-extraction.aln" (list "--check")
-      (list "bench/verify/macho_checked/MachoCheckedExtracted.lean")
+      (list "bench/verify/snappy_checked/SnappyCheckedProof.lean"))
+    (suite-entry "macho-checked" "roots" "-" (list "bench/verify/macho_checked/MachoCheckedExtracted.lean")
       (list "lib/macho_checked.aln" "bench/verify/macho_checked/macho_roots.txt")
-      (list "bench/verify/macho_checked/MachoCheckedProof.lean")
-      "./bench/verify/macho_checked/check-macho-extraction.aln --update")
-    (script-entry "sqlite-checked" "bench/verify/sqlite_checked/check-sqlite-extraction.aln" (list "--check")
-      (list "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean")
+      (list "bench/verify/macho_checked/MachoCheckedProof.lean"))
+    (suite-entry "sqlite-checked" "roots" "-" (list "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean")
       (list "lib/sqlite_checked.aln" "bench/verify/sqlite_checked/sqlite_roots.txt")
-      (list "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
-      "./bench/verify/sqlite_checked/check-sqlite-extraction.aln --update")
-    (script-entry "ogg-checked" "bench/verify/ogg_checked/check-ogg-extraction.aln" (list "--check")
-      (list "bench/verify/ogg_checked/OggCheckedExtracted.lean")
+      (list "bench/verify/sqlite_checked/SqliteCheckedProof.lean"))
+    (suite-entry "ogg-checked" "roots" "typed" (list "bench/verify/ogg_checked/OggCheckedExtracted.lean")
       (list "lib/ogg_checked.aln" "bench/verify/ogg_checked/ogg_roots.txt")
-      (list "bench/verify/ogg_checked/OggCheckedProof.lean")
-      "./bench/verify/ogg_checked/check-ogg-extraction.aln --update")
-    (script-entry "mp4-checked" "bench/verify/mp4_checked/check-mp4-extraction.aln" (list "--check")
-      (list "bench/verify/mp4_checked/Mp4CheckedExtracted.lean")
+      (list "bench/verify/ogg_checked/OggCheckedProof.lean"))
+    (suite-entry "mp4-checked" "roots" "typed" (list "bench/verify/mp4_checked/Mp4CheckedExtracted.lean")
       (list "lib/mp4_checked.aln" "bench/verify/mp4_checked/mp4_roots.txt")
-      (list "bench/verify/mp4_checked/Mp4CheckedProof.lean")
-      "./bench/verify/mp4_checked/check-mp4-extraction.aln --update")
-    (script-entry "pcap-checked" "bench/verify/pcap_checked/check-pcap-extraction.aln" (list "--check")
-      (list "bench/verify/pcap_checked/PcapCheckedExtracted.lean")
+      (list "bench/verify/mp4_checked/Mp4CheckedProof.lean"))
+    (suite-entry "pcap-checked" "roots" "typed" (list "bench/verify/pcap_checked/PcapCheckedExtracted.lean")
       (list "lib/pcap_checked.aln" "bench/verify/pcap_checked/pcap_roots.txt")
-      (list "bench/verify/pcap_checked/PcapCheckedProof.lean")
-      "./bench/verify/pcap_checked/check-pcap-extraction.aln --update")
-    (script-entry "net-pkt-checked" "bench/verify/net_pkt_checked/check-net-pkt-extraction.aln" (list "--check")
-      (list "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean")
+      (list "bench/verify/pcap_checked/PcapCheckedProof.lean"))
+    (suite-entry "net-pkt-checked" "roots" "typed" (list "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean")
       (list "lib/net_pkt_checked.aln" "bench/verify/net_pkt_checked/net_pkt_roots.txt")
-      (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean")
-      "./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --update")))
+      (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
@@ -426,8 +349,7 @@
 (def- manifest-domains () -> (list CheckEntry)
   (list
     (rv-entry "db" "AlienDbExtracted" "bench/verify/db/AlienDbExtracted.lean"
-      (list "bench/verify/db/check-db-extraction.aln"
-            "bench/verify/db/AlienDbExtractedContract.txt" "bench/verify/db/AlienDbSafetyContract.txt"
+      (list "bench/verify/db/AlienDbExtractedContract.txt" "bench/verify/db/AlienDbSafetyContract.txt"
             "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln"
             "lib/db/pager_wb.aln" "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln"
             "lib/db/embed_reactive_core.aln" "lib/db/embed_wasm_accounts.aln"
@@ -489,7 +411,8 @@
       (list "examples/alienpic/mvc/alienpic_privacy.aln" "examples/alienpic/mvc/alienpic_schema.aln"
             "examples/alienpic/mvc/alienpic_store.aln" "lib/privacy/policy.aln")
       (list "bench/verify/privacy/AlienPicPrivacyCert.lean")
-      "make verify-mvc (regenerate bench/verify/privacy/AlienPicPrivacyCert.lean via ap-emit-privacy-lean-cert)")
+      "make verify-mvc (regenerate bench/verify/privacy/AlienPicPrivacyCert.lean via ap-emit-privacy-lean-cert)"
+      "" "")
     (direct-entry "ml-mobile-quant" "lib/ml_mobile/verify_quant.aln" "MlMobileQuantContracts"
       "bench/verify/ml_mobile/MlMobileQuantContracts.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
@@ -788,13 +711,12 @@
 (def- full-manifest () -> (list CheckEntry)
   (append (manifest-core-and-crypto)
     (append (manifest-codecs-and-wire)
-      (append (manifest-domains)
-        (append (manifest-alien-s-and-os-extract)
-          (append (manifest-os-core-and-ui) (manifest-os-net-and-vault)))))))
+      (append (manifest-formats)
+        (append (manifest-domains)
+          (append (manifest-alien-s-and-os-extract)
+            (append (manifest-os-core-and-ui) (manifest-os-net-and-vault))))))))
 
-;; ===========================================================================
-;; Safe regular-file reads, path validation, and transitive .aln import closure
-;; ===========================================================================
+;;; Safe regular-file reads, path validation, and transitive .aln import closure
 
 ;; Strip find's leading "./" prefix while preserving leading/trailing whitespace in names.
 (def- strip-dot-slash ((p str)) -> str
@@ -887,30 +809,6 @@
     ((eq kind 'other) (cat "non-regular " what " (FIFO, socket or device): " f))
     ((not rd-ok) (cat "unreadable " what ": " f))
     (t "")))
-
-;; True when manifest path p is clean and repo-relative: no NUL, and no empty, "." or ".."
-;; segment (so no leading "/"); one trailing "/" marks a directory and "./" is the root.
-(def- clean-manifest-path-p ((p str)) -> bool
-  (let ((n (len p)))
-    (cond
-      ((equal p "./") t)
-      ((fx= n 0) nil)
-      ((fx>= (bytes-find-byte-in p 0 n 0) 0) nil)
-      (t (clean-segs-p p 0 (if (fx= (at p (fx- n 1)) 47) (fx- n 1) n))))))
-
-;; True when every slash-separated segment of p[i..end) is non-empty and not "." or "..".
-(def- clean-segs-p ((p str) (i i64) (end i64)) -> bool
-  (if (fx>= i end)
-    nil
-    (let* ((sl (bytes-find-byte-in p i end 47))
-           (e (if (fx< sl 0) end sl))
-           (k (fx- e i)))
-      (cond
-        ((fx= k 0) nil)
-        ((and (fx= k 1) (fx= (at p i) 46)) nil)
-        ((and (fx= k 2) (fx= (at p i) 46) (fx= (at p (fx+ i 1)) 46)) nil)
-        ((fx< sl 0) t)
-        (t (clean-segs-p p (fx+ sl 1) end))))))
 
 ;; Read regular (non-symlink) file path, returning fallback when missing, symlink, or unreadable.
 (def- read-regular-file-or ((p str) (fallback str)) -> str (!fs-ro !try)
@@ -1025,6 +923,7 @@
 ;; True when path p modifies the global extraction manifest or runner spec itself.
 (def- spec-source-path-p ((p str)) -> bool
   (or (equal p "bench/verify/check-lean-extraction.aln")
+      (equal p "bench/verify/lean_extract_manifest_ast.aln")
       (equal p "tools/scripts/check-lean-extraction.aln")
       (equal p "bench/verify/run_verify.aln")))
 
@@ -1037,7 +936,7 @@
 
 ;; True when changing path p invalidates the gate or extractor and must run ALL extraction checks.
 (def- global-trigger-p ((p str)) -> bool
-  (or (extractor-source-path-p p) (spec-source-path-p p)))
+  (or (extractor-source-path-p p) (spec-source-path-p p) (equal p "bench/verify/extraction_manifest.txt")))
 
 ;; True when any path in ps is a global trigger (in trusted-mode, extractor/spec edits emit [TRUST-DEFER] instead
 ;; of falsely blocking valid PRs against the old base spec, while still running targeted checks on edited files).
@@ -1048,47 +947,28 @@
     ((global-trigger-p (car ps)) t)
     (t (any-global-trigger-p (cdr ps) nil))))
 
-;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
-(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (at s i)))
-      (ascii-lower-loop s (fx+ i 1) n
-        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-
-;; Returns an ASCII-lowercased copy of s in O(N).
-(def- ascii-lower ((s str)) -> str
-  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
-
-;; Strip an optional leading `#!` shebang line before passing Alien source to try-parse-lisp.
-(def- strip-shebang ((raw str)) -> str
-  (if (s/starts-with raw "#!")
-    (let ((nl (string-find raw "\n" 0))) (if (fx< nl 0) "" (sub raw (fx+ nl 1) (len raw))))
-    raw))
-
 ;; True when path p is a case-insensitive extraction check script (`*check*extraction.aln`).
 (def- is-extraction-script-p ((p str)) -> bool
-  (let ((lo (ascii-lower p)))
+  (let ((lo (lma/ascii-lower p)))
     (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))))
 
-;; True when any changed path requires running audit-manifest in targeted mode (.lean or extraction script).
+;; Audit extraction data changes even when no remaining suite would select the changed path.
 (def- any-manifest-trigger-p ((ps (list str))) -> bool
   (if (null ps)
     nil
     (let* ((p (car ps))
-           (lo (ascii-lower p)))
+           (lo (lma/ascii-lower p)))
       (if (or (s/ends-with lo ".lean")
               (s/ends-with lo "extraction.aln")
               (is-extraction-script-p p)
               (equal p "bench/verify/run_verify.aln")
               (equal p "bench/verify/check-lean-extraction.aln")
-              (equal p "tools/scripts/check-lean-extraction.aln"))
+              (equal p "bench/verify/lean_extract_manifest_ast.aln")
+              (equal p "tools/scripts/check-lean-extraction.aln")
+              (s/ends-with lo "_roots.txt")
+              (equal p "bench/verify/extraction_manifest.txt"))
         t
         (any-manifest-trigger-p (cdr ps))))))
-
-;; Build a HAMT set `{path -> t}` from a list of strings in O(N).
-(def- list->set ((xs (list str)) (m (map str bool))) -> (map str bool)
-  (if (null xs) m (list->set (cdr xs) (put m (car xs) t))))
 
 ;; True when any path in changed-list starts with directory prefix pfx.
 (def- any-starts-with-p ((xs (list str)) (pfx str)) -> bool
@@ -1114,12 +994,12 @@
     (let ((f (car forms)))
       (cond
         ((not (pairp f)) (ast-collect-import-names (cdr forms) acc))
-        ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "import")
+        ((and (symbolp (car f)) (equal (lma/ascii-lower (str (car f))) "import")
               (pairp (cdr f)) (symbolp (car (cdr f))))
          (ast-collect-import-names (cdr forms) (cons (str (car (cdr f))) acc)))
-        ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "module") (pairp (cdr f)))
+        ((and (symbolp (car f)) (equal (lma/ascii-lower (str (car f))) "module") (pairp (cdr f)))
          (ast-collect-import-names (cdr forms) (ast-collect-import-names (cdr (cdr f)) acc)))
-        ((and (symbolp (car f)) (equal (ascii-lower (str (car f))) "progn"))
+        ((and (symbolp (car f)) (equal (lma/ascii-lower (str (car f))) "progn"))
          (ast-collect-import-names (cdr forms) (ast-collect-import-names (cdr f) acc)))
         (t (ast-collect-import-names (cdr forms) acc))))))
 
@@ -1141,7 +1021,7 @@
   (let ((txt (read-repo-regular-file-or root rel-file "")))
     (if (fx= (len txt) 0)
       nil
-      (let ((pr (try-parse-lisp (strip-shebang txt))))
+      (let ((pr (try-parse-lisp (lma/strip-shebang txt))))
         (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)))
           (resolve-mod-list root rel-file (reverse (ast-collect-import-names (at pr 1) nil)) cset nil)
           nil)))))
@@ -1196,7 +1076,7 @@
     ((null changed) nil)
     ((any-global-trigger-p changed trusted-mode) entries)
     (t
-     (let ((cset (list->set changed (map)))
+     (let ((cset (lma/list->set changed (map)))
            (has-aln (any-aln-path-p changed)))
        (select-entries-loop root entries cset changed has-aln (map) nil)))))
 
@@ -1224,7 +1104,8 @@
   (if (null entries)
     (reverse acc)
     (let* ((e (car entries))
-           (direct-hit (or (paths-match-p (checkentry-extracted e) cset clist)
+           (direct-hit (or (and (has cset "bench/verify/extraction_manifest.txt") (suite-entry-p e))
+                           (paths-match-p (checkentry-extracted e) cset clist)
                            (paths-match-p (checkentry-watched e) cset clist)
                            (paths-match-p (checkentry-proofs e) cset clist)
                            (paths-match-p (entry-proof-dep-paths (checkentry-proofs e) nil) cset clist))))
@@ -1238,9 +1119,7 @@
            (select-entries-loop root (cdr entries) cset clist has-aln (cdr tr)
              (if (car tr) (cons e acc) acc))))))))
 
-;; ===========================================================================
-;; Repo root, binary resolution, hardened git queries, and snapshot isolation
-;; ===========================================================================
+;;; Repo root, binary resolution, hardened git queries, and snapshot isolation
 
 ;; Walk up from dir until bench/verify/run_verify.aln is found, or return nil.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -1400,18 +1279,20 @@
        (if (not (car r)) r (apply-staged-overlay-loop root wt nil (cdr lives)))))
     (t (cons t ""))))
 
-;; True when any untracked or gitignored (non-cache) .lean, *extraction.aln, or dual-layout os_net_freestanding file exists.
+;; Untracked data or scripts must not shadow a deletion in the index or HEAD.
 (def- has-untracked-lean-or-ext-p ((paths (list str))) -> bool
   (if (null paths)
     nil
     (let* ((p (car paths))
-           (lo (ascii-lower p)))
+           (lo (lma/ascii-lower p)))
       (if (and (fx> (len p) 0)
                (not (s/starts-with p "build/"))
                (not (s/starts-with p ".build_cache/"))
                (not (s/starts-with p ".alien-cache/"))
                (or (s/ends-with lo ".lean")
                    (s/ends-with lo "extraction.aln")
+                   (s/ends-with lo "_roots.txt")
+                   (equal p "bench/verify/extraction_manifest.txt")
                    (os-net-fs-dual-path-p p)))
         t
         (has-untracked-lean-or-ext-p (cdr paths))))))
@@ -1477,9 +1358,308 @@
         (sh/exec-in-dir root nil (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "remove" "--force" wt) "")
         (sh/rm-rf td)))))
 
-;; ===========================================================================
-;; Manifest printing (--list / --json) and fail-closed self-audit (--check-manifest)
-;; ===========================================================================
+;;; Declarative per-suite extraction runner (--suite NAME, --all --update)
+
+;; A preflighted suite. Execute the checked rows, never a second read of candidate data.
+(struct Suite (name str) (mode str) (flags str) (rows (list (list str))))
+
+;; Check input components and kinds before expansion, including lib paths implied by imports.
+(def- regular-inputs-p ((root str) (inputs (list str)) (imports bool)) -> bool !fs-ro
+  (if (null inputs)
+    t
+    (let ((entry (if imports (cat "lib/" (car inputs) ".aln") (car inputs))))
+      (and (not (path-has-symlink-component-p root entry)) (eq (lstat-kind (sh/path-join root entry)) 'reg)
+           (regular-inputs-p root (cdr inputs) imports)))))
+
+;; Missing outputs can be regenerated, but never follow a symlink or overwrite a special file.
+(def- safe-rows-p ((root str) (rows (list (list str))) (imports bool)) -> bool !fs-ro
+  (if (null rows)
+    t
+    (let ((rel (nth 1 (car rows))) (entry (nth 2 (car rows))))
+      (and (not (path-has-symlink-component-p root rel))
+           (member (lstat-kind (sh/path-join root rel)) (list 'reg 'absent))
+           (regular-inputs-p root (if imports (s/split-char entry ",") (list entry)) imports)
+           (safe-rows-p root (cdr rows) imports)))))
+
+;; Both the manifest audit and the --suite worker must report every removed registration.
+(def- missing-suite ((ids (list str)) (cand (? lma/Candidate))) -> (? str) !io
+  (cond ((null ids) nil)
+        ((or (not cand) (has (lma/candidate-suites cand) (car ids))) (car ids))
+        (t (print (cat "[TRUST-DEFER] " (car ids) ": suite removed in candidate runner"))
+           (missing-suite (cdr ids) cand))))
+
+;; Validate a suite's mode, flags, watched roots spec, and exact output set against one registration.
+(def- validate-registered-roots ((id str) (lines (list str)) (mode str) (flags str) (spec str)
+                                 (exp-mode str) (exp-flags str) (watched (list str))
+                                 (extracted (list str)) (seen (map str bool))) -> (pair bool any)
+  (cond
+    ((not (member spec watched))
+     (cons nil (cat "suite '" id "' does not watch its roots file: " spec)))
+    ((or (not (equal mode exp-mode)) (not (equal flags exp-flags)))
+     (cons nil (cat "mode/flags mismatch (expected " exp-mode "|" exp-flags ", got " mode "|" flags ")")))
+    (t (lma/parse-roots lines (equal mode "imports") (lma/list->set watched (map))
+         (lma/list->set extracted (map)) seen nil nil))))
+
+;; Require a complete match to the base CheckEntry registration.
+(def- registered-base-roots ((lines (list str)) (mode str) (flags str) (spec str)
+                             (e (? CheckEntry)) (seen (map str bool))) -> (pair bool any)
+  (if e
+    (validate-registered-roots (checkentry-id e) lines mode flags spec
+      (checkentry-suite-mode e) (checkentry-suite-flags e)
+      (checkentry-watched e) (checkentry-extracted e) seen)
+    (cons nil "new registration")))
+
+;; Require a complete match to the candidate CandSuite registration.
+(def- registered-cand-roots ((lines (list str)) (mode str) (flags str) (spec str)
+                             (c (? lma/CandSuite)) (seen (map str bool))) -> (pair bool any)
+  (if c
+    (validate-registered-roots (lma/candsuite-id c) lines mode flags spec
+      (lma/candsuite-mode c) (lma/candsuite-flags c)
+      (lma/candsuite-watched c) (lma/candsuite-extracted c) seen)
+    (cons nil "removed in candidate runner")))
+
+;; Require candidate registration consistency BEFORE permitting any deferral; only base-compatible
+;; (and candidate-consistent) suites execute.
+(def- preflight-suite ((root str) (f (list str)) (base (? CheckEntry)) (cand-mf (? lma/Candidate))
+                       (cand (? lma/CandSuite)) (seen (map str bool)) (acc (list Suite)))
+  -> (pair bool any) (!io !fs-ro !try)
+  (let* ((id (car f)) (mode (nth 1 f)) (spec (nth 2 f)) (flags (nth 3 f))
+         (imports (equal mode "imports"))
+         (lines (lma/data-lines (s/split-lines (read-repo-regular-file-or root spec "")) nil))
+         (strict (registered-base-roots lines mode flags spec base seen))
+         (parsed (if cand-mf (registered-cand-roots lines mode flags spec cand seen) strict)))
+    (if (not (car parsed))
+      (cons nil (cat spec ": " (cdr parsed)))
+      (let ((next (car (cdr parsed))) (rows (cdr (cdr parsed))))
+        (cond
+          ((not (safe-rows-p root rows imports)) (cons nil (cat spec ": unsafe input or output path")))
+          ((car strict) (cons t (cons next (cons (make-suite id mode flags rows) acc))))
+          (t (print (cat "[TRUST-DEFER] " id ": registration changed in candidate runner (" (cdr strict) ")"))
+             (cons t (cons next acc))))))))
+
+;; Track seen IDs, base remaining suites, and candidate-only remaining suites separately so duplicates,
+;; orphaned rows, and candidate-only suites missing a manifest row all fail closed.
+(def- parse-suites ((root str) (lines (list str)) (remaining (map str CheckEntry))
+                    (cand-mf (? lma/Candidate)) (cand-rem (map str lma/CandSuite))
+                    (seen (map str bool)) (acc (list Suite))) -> (pair bool any) (!io !fs-ro !try)
+  (if (null lines)
+    (let ((missing (missing-suite (map-keys remaining) cand-mf)))
+      (cond
+        ((fx= (len seen) 0) (cons nil "manifest missing or empty"))
+        (missing (cons nil (cat "missing suite: " missing)))
+        ((fx> (len cand-rem) 0) (cons nil (cat "missing suite: " (car (map-keys cand-rem)))))
+        (t (cons t (reverse acc)))))
+    (let* ((f (s/split-char (car lines) "|")) (id (car f)) (key (cat "#" id))
+           (cand (if cand-mf (get (lma/candidate-suites cand-mf) id) nil)))
+      (cond
+        ((not (lma/suite-row-ok-p f)) (cons nil "malformed manifest row"))
+        ((or (has seen key) (not (if cand-mf cand (has remaining id))))
+         (cons nil (cat "duplicate or unknown suite: " id)))
+        (t
+         (let ((r (preflight-suite root f (get remaining id) cand-mf cand (put seen key t) acc)))
+           (if (not (car r)) r
+             (parse-suites root (cdr lines) (del remaining id) cand-mf (del cand-rem id)
+               (car (cdr r)) (cdr (cdr r))))))))))
+
+;; The executable supplies policy, but plain data always comes from the candidate snapshot.
+;; Duplicate registration IDs fail closed during index construction before any extraction or write.
+(def- load-suites ((root str) (entries (list CheckEntry)) (cand-mf (? lma/Candidate)))
+  -> (pair bool any) (!io !fs-ro !try)
+  (let ((idx (index-suite-entries-checked entries (map) (map))))
+    (if (not (car idx))
+      idx
+      (let ((raw (read-repo-regular-file-or root "bench/verify/extraction_manifest.txt" ""))
+            (cand-rem (if cand-mf (lma/candidate-suites cand-mf) (map))))
+        (parse-suites root (lma/data-lines (s/split-lines raw) nil) (cdr idx) cand-mf cand-rem (map) nil)))))
+
+;; Keep the (def ...) forms of a module body named in roots; returns (formatted-defs, exported-names).
+(def- filter-mod-body ((mod-name str) (body (list any)) (roots (map str bool)) (defs (list str)) (exps (list str))) ->
+                      (values (list str) (list str))
+  (if (null body)
+    (values (reverse defs) (reverse exps))
+    (let ((f (car body)))
+      (if (and (pairp f) (pairp (cdr f))
+               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")
+                   (equal (str (car f)) "defun") (equal (str (car f)) "defun-local"))
+               (has roots (cat mod-name "/" (str (car (cdr f))))))
+        (filter-mod-body mod-name (cdr body) roots (cons (format-sexp f) defs) (cons (str (car (cdr f))) exps))
+        (filter-mod-body mod-name (cdr body) roots defs exps)))))
+
+;; Slice only the root definitions out of the first (module ...) form; returns (kept-count, source).
+(def- slice-expanded ((forms (list any)) (roots (list str))) -> (values i64 str)
+  (if (null forms)
+    (values 0 "")
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
+        (let ((mname (str (car (cdr f)))))
+          (bind ((defs (list str)) (exps (list str))) (filter-mod-body mname (cdr (cdr f)) (lma/list->set roots (map)) nil nil)
+            (values (length defs)
+                    (cat "(module " mname " (export " (s/join-nonempty exps " ") ")\n"
+                         (s/join-nonempty defs "\n") ")\n"))))
+        (slice-expanded (cdr forms) roots)))))
+
+;; One (import m) line per comma-separated module.
+(def- import-wrapper ((mods (list str)) (acc (list str))) -> str
+  (if (null mods)
+    (s/join-nonempty (reverse acc) "")
+    (import-wrapper (cdr mods) (cons (cat "(import " (car mods) ")\n") acc))))
+
+;; Compare one fresh extraction with the checked-in file, failing closed on missing or empty files.
+(def- compare-suite-output ((name str) (rel str) (root str) (fresh str) (update bool) (hint str))
+  -> i64 (!io !fs !fs-ro !try)
+  (cond
+    ((fx= (len fresh) 0)
+     (progn (print-err (cat "[FAIL] " name ": freshly extracted Lean output missing or empty")) 1))
+    (update
+     (if (and (not (path-has-symlink-component-p root rel)) (sh/write-atomic (sh/path-join root rel) fresh 420))
+       (progn (print (cat "Updated " rel)) 0)
+       (progn (print-err (cat "[FAIL] cannot write " rel)) 1)))
+    (t
+     (let ((old (read-repo-regular-file-or root rel "")))
+       (cond
+         ((fx= (len old) 0)
+          (progn (print-err (cat "[FAIL] " rel " is missing, unreadable, or empty")) 1))
+         ((equal old fresh)
+          (progn (print (cat "[PASS] " name " is byte-identical to a fresh alien-lean extraction")) 0))
+         (t
+          (progn (print-err (cat "[FAIL] " rel " is stale or hand-edited (rerun with " hint ")")) 1)))))))
+
+;; Run alien-lean on input for one roots row (name path entry roots), then compare.
+(def- extract-suite-input ((su Suite) (lean str) (root str) (stem str) (row (list str)) (input str) (update bool))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((name (car row))
+         (rel (nth 1 row))
+         (out (cat stem ".lean"))
+         (argv (append (list lean "--file" input "--roots" (nth 3 row) "--module" name)
+                       (append (if (equal (suite-flags su) "typed") (list "--typed") nil)
+                               (list "--import-prelude" "--out" out))))
+         (r (sh/exec-in-dir root nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r 1) (at r 2))) 1)
+      (compare-suite-output name rel root (read-regular-file-or out "") update
+        (cat "--suite " (suite-name su) " --update")))))
+
+;; Expand macros for one roots row (through an import wrapper or a root slice when the mode asks), then extract.
+(def- extract-suite-row ((su Suite) (alien str) (lean str) (root str) (stem str) (row (list str)) (update bool))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((imports-p (equal (suite-mode su) "imports"))
+         (entry (if imports-p (cat stem ".entry.aln") (nth 2 row)))
+         (expanded (cat stem ".expanded.aln")))
+    (if (and imports-p
+             (not (sh/write-atomic entry (import-wrapper (s/split-str (nth 2 row) ",") nil) 420)))
+        (progn (print-err (cat "[FAIL] cannot write temp entry " entry)) 1)
+        (let ((r (sh/exec-in-dir root nil
+                   (list alien "--expand-macros" "--file" entry "--lib-dir" "lib" "--out" expanded) "")))
+          (cond
+            ((not (fx= (at r 0) 0))
+             (progn (print-err (cat "[FAIL] alien --expand-macros " (nth 2 row) ": " (at r 1) (at r 2))) 1))
+            ((not (equal (suite-mode su) "slice-roots"))
+             (extract-suite-input su lean root stem row expanded update))
+            (t
+             (let ((roots (s/split-str (nth 3 row) ","))
+                   (sliced (cat stem ".roots.aln")))
+               (bind ((nkept i64) (mod-src str))
+                     (slice-expanded (parse-lisp (read-regular-file-or expanded "")) roots)
+                 (cond
+                   ((not (fx= nkept (length roots)))
+                    (progn (print-err (cat "[FAIL] expected " (str (length roots)) " root defs, found " (str nkept))) 1))
+                   ((not (sh/write-atomic sliced mod-src 420))
+                    (progn (print-err (cat "[FAIL] cannot write " sliced)) 1))
+                   (t (extract-suite-input su lean root stem row sliced update)))))))))))
+
+;; Extract every roots row of one suite, returning the failure count.
+(def- extract-suite-rows ((su Suite) (alien str) (lean str) (root str) (dir str) (rows (list (list str)))
+                          (i i64) (update bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null rows)
+    0
+    (fx+ (extract-suite-row su alien lean root (sh/path-join dir (cat "row-" (str i))) (car rows) update)
+         (extract-suite-rows su alien lean root dir (cdr rows) (fx+ i 1) update))))
+
+;; Check or regenerate one suite, returning a non-zero count on any failure.
+(def- run-one-suite ((su Suite) (root str) (update bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (resolve-tool root "alien"))
+        (lean (resolve-tool root "alien-lean")))
+    (if (or (fx= (len alien) 0) (fx= (len lean) 0))
+      (progn (print-err "[FAIL] check-lean-extraction: missing build/alien or build/alien-lean") 1)
+      (sh/with-temp-dir "suite-ext"
+        (lambda ((dir str)) (extract-suite-rows su alien lean root dir (suite-rows su) 0 update))))))
+
+;; Run every selected suite without short-circuiting, returning the number of failed suites.
+(def- run-suites ((sus (list Suite)) (root str) (update bool) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null sus)
+    fails
+    (run-suites (cdr sus) root update
+      (if (fx= (run-one-suite (car sus) root update) 0) fails (fx+ fails 1)))))
+
+;; Suites named name (zero or one, names being unique).
+(def- suites-named ((sus (list Suite)) (name str)) -> (list Suite)
+  (cond ((null sus) nil) ((equal (suite-name (car sus)) name) (list (car sus))) (t (suites-named (cdr sus) name))))
+
+;; A file selector alone is not evidence that the candidate edited the runner.
+;; Returns (t . nil) when unchanged/not-trusted, (t . cand) when edited and valid,
+;; or (nil . nil) when edited and candidate registration AST failed validation (fail closed).
+(def- edited-candidate ((root str) (scripts-root str) (trusted bool)) -> (pair bool (? lma/Candidate)) (!fs-ro !try)
+  (if trusted
+    (let ((src (read-cand-manifest-text root)))
+      (if (equal src (read-cand-manifest-text scripts-root))
+        (cons t nil)
+        (let ((c (lma/parse-candidate src)))
+          (if c (cons t c) (cons nil nil)))))
+    (cons t nil)))
+
+;; Handle --suite NAME [--update] and --all --update; duplicate IDs, unknown suites, or flag mixes fail closed.
+(def- run-suite-cli ((opts any) (root str) (scripts-root str) (mf (list CheckEntry)))
+  -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((name (get opts "suite")) (trusted (get opts "trusted-mode"))
+         (cand-res (edited-candidate root scripts-root trusted))
+         (cand-mf (cdr cand-res))
+         (idx (index-suite-entries-checked mf (map) (map))))
+    (cond
+      ((not (car cand-res))
+       (print-err "[FAIL] candidate check-lean-extraction.aln registration AST invalid or unsupported") 1)
+      ((not (car idx))
+       (print-err (cat "[FAIL] extraction_manifest.txt: " (cdr idx))) 1)
+      (t
+       (let ((loaded (load-suites root mf cand-mf)))
+         (if (not (car loaded))
+           (progn (print-err (cat "[FAIL] extraction_manifest.txt: " (cdr loaded))) 1)
+           (let ((sel (if name (suites-named (cdr loaded) name) (cdr loaded)))
+                 (e (if (and trusted name) (get (cdr idx) name) nil)))
+             (cond
+               ((and (null sel) e cand-mf) 0)
+               ((null sel) (progn (print-err (cat "[FAIL] unknown suite '" name "' (see extraction_manifest.txt)")) 2))
+               ;; Trusted workers and direct --suite calls must both guard expansion of candidate macros.
+               ((and trusted (car (any-dep-has-defmacro root scripts-root (filter-trace-sources (checkentry-watched e) nil) (map))))
+                (print (cat "[TRUST-DEFER] " name ": candidate macro or unparseable import")) 0)
+               ((fx= (run-suites sel root (get opts "update") 0) 0) 0)
+               (t 1)))))))))
+
+;; True when entry e executes a manifest suite.
+(def- suite-entry-p ((e CheckEntry)) -> bool
+  (and (eq (checkentry-kind e) 'script)
+       (equal (car (checkentry-cmd-spec e)) (runner-rel))))
+
+;; Map of suite id -> entry, rejecting ANY duplicate check ID across the entire manifest fail-closed.
+(def- index-suite-entries-checked ((entries (list CheckEntry)) (seen (map str bool)) (m (map str CheckEntry)))
+  -> (pair bool any)
+  (if (null entries)
+    (cons t m)
+    (let* ((e (car entries)) (id (checkentry-id e)))
+      (if (has seen id)
+        (cons nil (cat "duplicate manifest check id: " id))
+        (index-suite-entries-checked (cdr entries) (put seen id t)
+          (if (suite-entry-p e) (put m id e) m))))))
+
+;; Only the edited runner's parsed registrations can differ. All data must still pass preflight.
+(def- check-suite-manifest ((root str) (entries (list CheckEntry)) (sym-trie any) (cand-mf (? lma/Candidate)) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
+  (if (sym-trie-has-prefix-p sym-trie "bench/verify/extraction_manifest.txt")
+    (cons "forbidden symlink on bench/verify/extraction_manifest.txt" errs)
+    (let ((loaded (load-suites root entries cand-mf)))
+      (if (car loaded) errs (cons (cat "extraction_manifest.txt: " (cdr loaded)) errs)))))
+
+;;; Manifest printing (--list / --json) and fail-closed self-audit (--check-manifest)
 
 ;; Format the human-readable command summary for one manifest entry.
 (def- format-cmd-desc ((e CheckEntry)) -> str
@@ -1551,8 +1731,8 @@
     (let* ((e (car entries))
            (id (checkentry-id e))
            (dups1 (if (has ids id) (cons id dups) dups))
-           (exts1 (list->set (checkentry-extracted e) exts))
-           (scripts1 (list->set (checkentry-watched e) scripts))
+           (exts1 (lma/list->set (checkentry-extracted e) exts))
+           (scripts1 (lma/list->set (checkentry-watched e) scripts))
            (rvmods1 (if (eq (checkentry-kind e) 'rv-mod)
                       (put rvmods (car (checkentry-cmd-spec e)) t)
                       rvmods)))
@@ -1569,7 +1749,7 @@
 ;; True when repo-relative path p matches audit kind ('lean or 'ext-script), case-insensitively.
 (def- audit-kind-match-p ((kind sym) (p str)) -> bool
   (if (eq kind 'lean)
-    (s/ends-with (ascii-lower p) ".lean")
+    (s/ends-with (lma/ascii-lower p) ".lean")
     (is-extraction-script-p p)))
 
 ;; Partition raw git ls-files -z paths into (lean-paths . script-paths) in one O(N) pass.
@@ -1629,18 +1809,6 @@
              (chk-all (dedup-strs (append (cdr gk) (at fc 2)) (map) nil)))
         (vec t (at fc 0) lean-all chk-all)))))
 
-;; Collect active string literals from a parsed Alien AST into HAMT set m (NEVER matching `;` comments).
-(def- ast-collect-strings ((x any) (m (map str bool))) -> (map str bool)
-  (cond
-    ((stringp x) (put m x t))
-    ((pairp x) (ast-collect-strings (cdr x) (ast-collect-strings (car x) m)))
-    ((vecp x) (ast-collect-vec-strings x 0 (len x) m))
-    (t m)))
-
-;; Collect active string literals from vector v[i..n) into HAMT set m.
-(def- ast-collect-vec-strings ((v any) (i i64) (n i64) (m (map str bool))) -> (map str bool)
-  (if (fx>= i n) m (ast-collect-vec-strings v (fx+ i 1) n (ast-collect-strings (at v i) m))))
-
 ;; True when both canonical bench/verify/ and legacy tools/scripts/ check-lean-extraction.aln exist under root.
 (def- duplicate-orchestrator-p ((root str)) -> bool !fs-ro
   (let ((p-new (sh/path-join root "bench/verify/check-lean-extraction.aln"))
@@ -1656,23 +1824,10 @@
       (read-repo-regular-file-or root "bench/verify/check-lean-extraction.aln" "")
       (read-repo-regular-file-or root "tools/scripts/check-lean-extraction.aln" ""))))
 
-;; Parse candidate check-lean-extraction.aln via One-Reader try-parse-lisp and return its active AST string-literal set.
-;; Returns (parsed-ok? . string-set); unparseable candidate fails closed with empty set.
-(def- parse-cand-manifest-strings ((cand-mf-txt str)) -> (pair bool (map str bool))
-  (if (fx= (len cand-mf-txt) 0)
-    (cons nil (map))
-    (let ((pr (try-parse-lisp (strip-shebang cand-mf-txt))))
-      (if (eq (at pr 0) 'ok)
-        (cons t (ast-collect-strings (at pr 1) (map)))
-        (cons nil (map))))))
-
-;; True when parsed candidate manifest AST contains path f as an active string literal (never a comment).
-(def- cand-manifest-mentions-p ((cand-mf (pair bool (map str bool))) (f str)) -> bool
-  (and (car cand-mf) (has (cdr cand-mf) f)))
-
 ;; Scan all .lean files and report any forbidden symlink or uncovered generated file.
+;; Only explicit extracted-output membership in candidate may defer an uncovered generated Lean file.
 (def- check-uncovered-lean ((root str) (files (list str)) (sym-trie any)
-                            (exts (map str bool)) (cand-mf (pair bool (map str bool)))
+                            (exts (map str bool)) (cand-mf (? lma/Candidate))
                             (errs (list str))) -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
@@ -1689,14 +1844,14 @@
                 (rd (if (eq kind 'reg) (read-reg-result full) (cons t "")))
                 (bad (audit-entry-error "Lean file" f kind (car rd)))
                 (is-gen (and (eq kind 'reg)
-                             (or (s/ends-with (ascii-lower f) "extracted.lean")
+                             (or (s/ends-with (lma/ascii-lower f) "extracted.lean")
                                  (generated-lean-header-p (cdr rd))))))
            (cond
              ((fx> (len bad) 0)
               (check-uncovered-lean root (cdr files) sym-trie exts cand-mf (cons bad errs)))
              ((not is-gen)
               (check-uncovered-lean root (cdr files) sym-trie exts cand-mf errs))
-             ((cand-manifest-mentions-p cand-mf f)
+             ((lma/cand-has-extracted-p cand-mf f)
               (print (cat "[TRUST-DEFER] newly registered Lean file in candidate"
                           " check-lean-extraction.aln: " f))
               (check-uncovered-lean root (cdr files) sym-trie exts cand-mf errs))
@@ -1707,8 +1862,7 @@
 
 ;; Report any forbidden symlink or uncovered check*extraction.aln script.
 (def- check-uncovered-scripts ((root str) (files (list str)) (sym-trie any)
-                               (scripts (map str bool))
-                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+                               (scripts (map str bool)) (cand-mf (? lma/Candidate)) (errs (list str)))
   -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
@@ -1732,13 +1886,13 @@
            (uncovered-script-errs f (lstat-kind (sh/path-join root f)) cand-mf errs)))))))
 
 ;; Classify one unregistered check script: absent or directory paths are skipped, a
-;; non-regular entry fails, and a regular file is deferred or reported as uncovered.
-(def- uncovered-script-errs ((f str) (kind sym) (cand-mf (pair bool (map str bool)))
+;; non-regular entry fails, and a regular file is deferred (only if watched/script in candidate) or reported.
+(def- uncovered-script-errs ((f str) (kind sym) (cand-mf (? lma/Candidate))
                              (errs (list str))) -> (list str) !io
   (cond
     ((or (eq kind 'absent) (eq kind 'dir)) errs)
     ((not (eq kind 'reg)) (cons (audit-entry-error "extraction check script" f kind t) errs))
-    ((cand-manifest-mentions-p cand-mf f)
+    ((lma/cand-has-watched-p cand-mf f)
      (print (cat "[TRUST-DEFER] newly registered check script in candidate"
                  " check-lean-extraction.aln: " f))
      errs)
@@ -1746,7 +1900,7 @@
                   " (add to check-lean-extraction.aln): " f) errs))))
 
 ;; Extract all quoted repo paths of generated bridge modules from bench/verify/run_verify.aln.
-(def- scan-rv-generated-paths ((lines (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
+(def- scan-rv-generated-paths ((lines (list str)) (exts (map str bool)) (cand-mf (? lma/Candidate))
                                (errs (list str))) -> (list str) !io
   (if (null lines)
     errs
@@ -1759,8 +1913,8 @@
            (errs1 (if is-gen (check-rv-line-path ln exts cand-mf errs) errs)))
       (scan-rv-generated-paths (cdr lines) exts cand-mf errs1))))
 
-;; Check the quoted Lean path on a generated rv-crypto-modules line against exts set (or candidate manifest AST).
-(def- check-rv-line-path ((ln str) (exts (map str bool)) (cand-mf (pair bool (map str bool))) (errs (list str))) -> (list str) !io
+;; Check the quoted Lean path on a generated rv-crypto-modules line against exts set (or candidate extracted set).
+(def- check-rv-line-path ((ln str) (exts (map str bool)) (cand-mf (? lma/Candidate)) (errs (list str))) -> (list str) !io
   (let ((i (string-find ln "bench/verify/" 0)))
     (if (fx< i 0)
       errs
@@ -1770,15 +1924,14 @@
           (let ((p (sub ln i j)))
             (cond
               ((has exts p) errs)
-              ((cand-manifest-mentions-p cand-mf p)
+              ((lma/cand-has-extracted-p cand-mf p)
                (print (cat "[TRUST-DEFER] newly registered run_verify module in candidate check-lean-extraction.aln: " p))
                errs)
               (t (cons (cat "run_verify.aln generated module missing from manifest: " p) errs)))))))))
 
 ;; Verify every manifest entry's extracted files, scripts, and watched paths exist as regular files/dirs (not symlinks).
 ;; In --trusted-mode when cand-mf parsed cleanly, a removed path also dropped from cand-mf AST emits [TRUST-DEFER].
-(def- check-manifest-paths-exist ((root str) (entries (list CheckEntry))
-                                  (cand-mf (pair bool (map str bool))) (errs (list str)))
+(def- check-manifest-paths-exist ((root str) (entries (list CheckEntry)) (cand-mf (? lma/Candidate)) (errs (list str)))
   -> (list str) (!io !fs-ro !try)
   (if (null entries)
     errs
@@ -1791,8 +1944,7 @@
 
 ;; Check that each clean repo-relative file or directory path in ps exists under root with
 ;; zero symlink components; the raw path is validated before any filesystem probe.
-(def- check-paths-list-exist ((root str) (id str) (role str) (ps (list str))
-                              (cand-mf (pair bool (map str bool))) (errs (list str)))
+(def- check-paths-list-exist ((root str) (id str) (role str) (ps (list str)) (cand-mf (? lma/Candidate)) (errs (list str)))
   -> (list str) (!io !fs-ro !try)
   (if (null ps)
     errs
@@ -1801,7 +1953,7 @@
                             (os-net-fs-dual-path-p p)))
            (errs1 (cond
                     (dual-os-fs errs)
-                    ((not (clean-manifest-path-p p))
+                    ((not (lma/clean-check-path-p role p))
                      (cons (cat "manifest entry '" id "' " role
                                 " path is not a clean repo-relative path: " p)
                            errs))
@@ -1813,9 +1965,8 @@
       (check-paths-list-exist root id role (cdr ps) cand-mf errs1))))
 
 ;; Probe clean symlink-free manifest path p by one lstat: a matching readable entry passes,
-;; an absent one is missing (or deferred once the candidate drops it), any other kind fails.
-(def- manifest-path-kind-errs ((root str) (id str) (role str) (p str)
-                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+;; an absent one is missing (or deferred once the candidate drops it from all roles), any other kind fails.
+(def- manifest-path-kind-errs ((root str) (id str) (role str) (p str) (cand-mf (? lma/Candidate)) (errs (list str)))
   -> (list str) (!io !fs-ro !try)
   (let* ((dir-p (s/ends-with p "/"))
          (full (sh/path-join root (if dir-p (sub p 0 (fx- (len p) 1)) p)))
@@ -1823,7 +1974,7 @@
          (pre (cat "manifest entry '" id "' ")))
     (cond
       ((eq kind 'absent)
-       (if (and (car cand-mf) (not (cand-manifest-mentions-p cand-mf p)))
+       (if (and cand-mf (not (lma/cand-has-any-path-p cand-mf p)))
          (progn
            (print (cat "[TRUST-DEFER] base manifest path removed in candidate"
                        " check-lean-extraction.aln (" id "): " p))
@@ -1842,11 +1993,8 @@
     (reverse acc)
     (dup-id-errs (cdr dups) (cons (cat "duplicate manifest check id: " (car dups)) acc))))
 
-;; Run the complete fail-closed manifest self-audit; returns list of error strings (nil = PASS).
-;; In --trusted-mode when cand-mf-edited is true, active AST string literals in candidate check-lean-extraction.aln
-;; permit [TRUST-DEFER] on domain additions/renames/deletions (comments & unparseable manifests fail closed).
-(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf-edited bool))
-  -> (list str) (!io !fs-ro !exec !try)
+;; Audit against the same parsed candidate as job selection. Comments and parse errors grant no deferrals.
+(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf (? lma/Candidate))) -> (list str) (!io !fs-ro !exec !try)
   (let* ((idx (index-manifest entries (map) (map) (map) (map) nil))
          (exts (at idx 1))
          (scripts (at idx 2))
@@ -1860,23 +2008,21 @@
       (let* ((sym-trie (at scan 1))
              (lean-files (at scan 2))
              (chk-files (at scan 3))
-             (cand-mf-txt (if cand-mf-edited (read-cand-manifest-text root) ""))
-             (cand-mf (parse-cand-manifest-strings cand-mf-txt))
              (e1 (check-manifest-paths-exist root entries cand-mf e0b))
              (e2 (check-uncovered-lean root lean-files sym-trie exts cand-mf e1))
              (e3 (check-uncovered-scripts root chk-files sym-trie scripts cand-mf e2))
              (rv-rel "bench/verify/run_verify.aln")
              (rv-txt (if (sym-trie-has-prefix-p sym-trie rv-rel)
                        ""
-                       (read-regular-file-or (sh/path-join root rv-rel) "")))
-             (e4 (if (fx= (len rv-txt) 0)
-                   (cons "cannot read bench/verify/run_verify.aln during --check-manifest" e3)
-                   (scan-rv-generated-paths (s/split-lines rv-txt) exts cand-mf e3))))
-        (reverse e4)))))
+                       (read-regular-file-or (sh/path-join root rv-rel) ""))))
+        (->>
+          (if (fx= (len rv-txt) 0)
+            (cons "cannot read bench/verify/run_verify.aln during --check-manifest" e3)
+            (scan-rv-generated-paths (s/split-lines rv-txt) exts cand-mf e3))
+          (check-suite-manifest root entries sym-trie cand-mf)
+          reverse)))))
 
-;; ===========================================================================
-;; Parallel zero-Lean extraction execution & opt-in --verify-affected-lean
-;; ===========================================================================
+;;; Parallel zero-Lean extraction execution & opt-in --verify-affected-lean
 
 ;; True when any entry in entries needs bench/verify/run_verify.aln pre-built.
 (def- any-needs-rv-p ((entries (list CheckEntry))) -> bool
@@ -1925,15 +2071,24 @@
     (list (cons "PATH" tool-path) (cons "ALIEN_ROOT" root) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" scripts-root))
     (list (cons "PATH" tool-path) (cons "ALIEN_ROOT" root))))
 
+;; scripts-root/script-rel, except that a trusted tree predating the bench/verify/ move keeps the runner
+;; under tools/scripts/.
+(def- suite-script-path ((scripts-root str) (script-rel str)) -> str !fs-ro
+  (let ((p (sh/path-join scripts-root script-rel)))
+    (if (and (equal script-rel (runner-rel)) (not (sh/file-p p)))
+      (sh/path-join scripts-root "tools/scripts/check-lean-extraction.aln")
+      p)))
+
 ;; Build script argv, appending --root and --scripts-root for gen-w{7,8}-vectors.aln so --root overrides ALIEN_ROOT.
 (def- build-script-argv ((runner str) (lib-dir str) (scripts-root str) (root str)
-                         (script-rel str) (script-args (list str)) (trusted-mode bool)) -> (list str)
-  (let* ((script-abs (sh/path-join scripts-root script-rel))
+                         (script-rel str) (script-args (list str)) (trusted-mode bool)) -> (list str) !fs-ro
+  (let* ((script-abs (suite-script-path scripts-root script-rel))
          (base (append (list runner "--lib-dir" lib-dir script-abs) script-args)))
-    (if (or (equal script-rel "tools/scripts/gen-w7-vectors.aln")
+    (if (or (equal script-rel (runner-rel))
+            (equal script-rel "tools/scripts/gen-w7-vectors.aln")
             (equal script-rel "tools/scripts/gen-w8-vectors.aln"))
       (let ((with-root (append base (list "--root" root))))
-        (if trusted-mode (append with-root (list "--scripts-root" scripts-root)) with-root))
+        (if (and trusted-mode (not (equal script-rel (runner-rel)))) (append with-root (list "--scripts-root" scripts-root)) with-root))
       base)))
 
 ;; One-Reader AST predicate: true when form x (pair/list or vector) contains any `(defmacro ...)` call.
@@ -1941,7 +2096,7 @@
 (def- ast-has-defmacro-p ((x any)) -> bool
   (cond
     ((pairp x)
-     (if (and (symbolp (car x)) (equal (ascii-lower (str (car x))) "defmacro"))
+     (if (and (symbolp (car x)) (equal (lma/ascii-lower (str (car x))) "defmacro"))
        t
        (or (ast-has-defmacro-p (car x)) (ast-has-defmacro-p (cdr x)))))
     ((vecp x) (ast-vec-has-defmacro-p x 0 (len x)))
@@ -1968,7 +2123,7 @@
          (cons nil (put dmemo cur 'miss))
          (let* ((base-txt (read-repo-regular-file-or scripts-root cur ""))
                 (same-as-base (and (fx> (len base-txt) 0) (equal txt base-txt)))
-                (pr (try-parse-lisp (strip-shebang txt))))
+                (pr (try-parse-lisp (lma/strip-shebang txt))))
            (cond
              ((and (not same-as-base) (not (eq (at pr 0) 'ok)))
               (cons t (put dmemo cur 'hit)))
@@ -1991,7 +2146,7 @@
       (if (car r) r (any-dep-has-defmacro root scripts-root (cdr deps) (cdr r))))))
 
 ;; True when any path in ps is missing under root AND also removed from candidate check-lean-extraction.aln AST.
-(def- any-path-removed-in-cand-p ((root str) (id str) (ps (list str)) (cand-mf (pair bool (map str bool)))) -> bool !fs-ro
+(def- any-path-removed-in-cand-p ((root str) (id str) (ps (list str)) (cand-mf (? lma/Candidate))) -> bool !fs-ro
   (if (null ps)
     nil
     (let* ((p (car ps))
@@ -2000,14 +2155,15 @@
         (any-path-removed-in-cand-p root id (cdr ps) cand-mf)
         (let* ((full (sh/path-join root p))
                (exists (if (s/ends-with p "/") (sh/dir-p full) (sh/file-p full))))
-          (if (and (not exists) (not (cand-manifest-mentions-p cand-mf p)))
+          (if (and (not exists) (not (lma/cand-has-any-path-p cand-mf p)))
             t
             (any-path-removed-in-cand-p root id (cdr ps) cand-mf)))))))
 
-;; True when check entry e had an extracted/watched path deleted in candidate AND removed from cand-mf AST.
-(def- entry-removed-in-cand-p ((e CheckEntry) (root str) (cand-mf (pair bool (map str bool)))) -> bool !fs-ro
+;; True when non-suite check entry e had an extracted/watched path deleted in candidate AND removed from cand-mf AST.
+;; Declarative suite entries ALWAYS go through suite preflight so path deletion never suppresses sibling drift.
+(def- entry-removed-in-cand-p ((e CheckEntry) (root str) (cand-mf (? lma/Candidate))) -> bool !fs-ro
   (let ((id (checkentry-id e)))
-    (and (car cand-mf)
+    (and cand-mf (not (suite-entry-p e))
          (or (any-path-removed-in-cand-p root id (checkentry-extracted e) cand-mf)
              (any-path-removed-in-cand-p root id (checkentry-watched e) cand-mf)))))
 
@@ -2025,7 +2181,7 @@
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
                        (alien-bin str) (runner str) (alien-lean str) (tool-path str)
-                       (tmp-dir str) (trusted-mode bool) (cand-mf (pair bool (map str bool))) (dmemo (map str sym))
+                       (tmp-dir str) (trusted-mode bool) (cand-mf (? lma/Candidate)) (dmemo (map str sym))
                        (acc (list any))) -> (list any) (!io !fs !fs-ro !try)
   (if (null entries)
     (reverse acc)
@@ -2058,7 +2214,9 @@
            (build-job-specs (cdr entries) root scripts-root lib-dir alien-bin runner alien-lean
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
         ((eq k 'script)
-         (let* ((argv (build-script-argv runner lib-dir scripts-root root (car cs) (cdr cs) trusted-mode))
+         (let* ((args (if (and (suite-entry-p e) cand-mf)
+                        (append (cdr cs) (list "--trusted-mode" "--trusted-scripts-dir" scripts-root)) (cdr cs)))
+                (argv (build-script-argv runner lib-dir scripts-root root (car cs) args trusted-mode))
                 (spec (vec id argv envp root 120)))
            (build-job-specs (cdr entries) root scripts-root lib-dir alien-bin runner alien-lean
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
@@ -2318,15 +2476,59 @@
     1
     (progn (print-err (cat "  [FAIL] " (car errs))) (print-fail-lines (cdr errs)))))
 
-;; ===========================================================================
-;; Pure unit self-test (`--self-test`)
-;; ===========================================================================
+;;; Pure unit self-test (`--self-test`)
 
 ;; Assert one self-test condition, returning incremented failure count on mismatch.
 (def- st-assert ((ok bool) (msg str) (fails i64)) -> i64 !io
   (if ok
     (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print-err (cat "  [FAIL] " msg)) (fx+ fails 1))))
+
+;; Exercise the shared preflight without invoking a compiler or writing candidate files.
+(def- suite-self-test ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((src "lib/codec_emit.aln")
+         (watched (put (map) src t))
+         (suffix "|A.lean|codec_emit|codec_emit/f")
+         (row (cat "A" suffix))
+         (out (put (map) "A.lean" t))
+         (both (put out "B.lean" t))
+         (wire "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-")
+         (zstd "zstd|roots|bench/verify/zstd/zstd_roots.txt|-")
+         (idx (index-suite-entries-checked (full-manifest) (map) (map)))
+         (entries (if (car idx) (cdr idx) (map)))
+         (suite (put (map) "suite" "codec"))
+         (all (put (map) "all" t)))
+    (->>
+      (st-assert (and (car idx)
+                      (car (lma/parse-roots (list row) t watched out (map) nil nil))
+                      (not (lma/roots-row-ok-p (s/split-char (cat "../escape" suffix) "|") t watched))
+                      (not (lma/roots-row-ok-p (s/split-char (cat "/tmp/escape" suffix) "|") t watched))
+                      (not (lma/token-bytes-p "a) (defmacro x () 0) (import b" 0 'import))
+                      (not (lma/tokens-ok-p (list "codec_emit" "") 'import watched)))
+        "module traversal and import source injection rejected" 0)
+      (st-assert
+        (and (not (car (lma/parse-roots (list "A|A.lean") t watched out (map) nil nil)))
+             (not (car (lma/parse-roots (list row row) t watched out (map) nil nil)))
+             (not (car (lma/parse-roots (list row (cat "B" suffix)) t watched out (map) nil nil)))
+             (not (car (lma/parse-roots (list row "A|B.lean|codec_emit|f") t watched both (map) nil nil)))
+             (not (car (lma/parse-roots (list row) t watched both (map) nil nil))))
+        "truncated, duplicate and incomplete roots rejected")
+      (st-assert
+        (and (any-manifest-trigger-p (list "bench/verify/extraction_manifest.txt"))
+             (any-manifest-trigger-p (list "bench/verify/zstd/zstd_roots.txt"))
+             (any-manifest-trigger-p (list "bench/verify/lean_extract_manifest_ast.aln"))
+             (not (car (parse-suites root (list wire) entries nil (map) (map) nil)))
+             (not (car (parse-suites root (list zstd zstd) entries nil (map) (map) nil)))
+             (not (car (parse-suites root (list "bad|row") entries nil (map) (map) nil)))
+             (not (car (parse-suites root (list "png-checked|roots|bench/verify/gif_checked/gif_roots.txt|-") entries nil (map) (map) nil)))
+             (not (car (parse-suites root (list "ogg-checked|roots|bench/verify/ogg_checked/ogg_roots.txt|-") entries nil (map) (map) nil))))
+        "candidate manifest and roots trigger audit; dropped, duplicate, malformed, mismatched, or wrong-flag suites rejected")
+      (st-assert
+        (and (conflicting-modes-p (put suite "check-manifest" t)) (conflicting-modes-p (put suite "list" t))
+             (conflicting-modes-p (put all "files" (list "docs/cli-and-tooling.md")))
+             (conflicting-modes-p (put (put all "update" t) "trusted-mode" t))
+             (not (conflicting-modes-p (put suite "update" t))))
+        "mode conflicts and trusted updates rejected"))))
 
 ;; Run pure unit self-tests + transitive import closure + path hardening + live --check-manifest self-audit.
 (def- run-self-test ((root str)) -> i64 (!io !fs-ro !exec !try)
@@ -2344,7 +2546,7 @@
          (bad-ref (resolve-safe-base-sha root "--output=/tmp/pwn"))
          (nul (cat "lib/" (at (sh/exec-cmd (list "printf" "\\000") "") 1) "x.aln"))
          (m-errs (audit-manifest root mf nil))
-         (f0 0)
+         (f0 (suite-self-test root))
          (f1 (st-assert (fx>= (len mf) 85) "manifest covers >= 85 deterministic extraction checks (incl. db-mobile & os-whole-cert)" f0))
          (f2 (st-assert (and (fx= (len sel-wire) 1) (equal (checkentry-id (car sel-wire)) "wire-checked"))
                "targeted --files lib/wasm_checked.aln selects only wire-checked" f1))
@@ -2368,28 +2570,26 @@
                (if (null m-errs) "live --check-manifest reports 0 uncovered/missing/symlink paths"
                  (cat "live --check-manifest failed: " (car m-errs)))
                f10))
-         (f12 (st-assert (and (clean-manifest-path-p "lib/db/types.aln")
-                              (clean-manifest-path-p "lib/browser/")
-                              (clean-manifest-path-p "./") (clean-manifest-path-p " a /...")
-                              (clean-manifest-path-p ".a/b./c")
-                              (fx= (len nul) 10) (not (clean-manifest-path-p nul))
-                              (not (clean-manifest-path-p ""))
-                              (not (clean-manifest-path-p "/"))
-                              (not (clean-manifest-path-p "/etc/passwd"))
-                              (not (clean-manifest-path-p "lib//x"))
-                              (not (clean-manifest-path-p "lib/x//"))
-                              (not (clean-manifest-path-p "lib/./x"))
-                              (not (clean-manifest-path-p "lib/../x"))
-                              (not (clean-manifest-path-p "."))
-                              (not (clean-manifest-path-p "..")))
+         (f12 (st-assert (and (lma/clean-manifest-path-p "lib/db/types.aln")
+                              (not (lma/clean-manifest-path-p "lib/browser/"))
+                              (not (lma/clean-manifest-path-p "./")) (lma/clean-manifest-path-p " a /...")
+                              (lma/clean-manifest-path-p ".a/b./c")
+                              (fx= (len nul) 10) (not (lma/clean-manifest-path-p nul))
+                              (not (lma/clean-manifest-path-p ""))
+                              (not (lma/clean-manifest-path-p "/"))
+                              (not (lma/clean-manifest-path-p "/etc/passwd"))
+                              (not (lma/clean-manifest-path-p "lib//x"))
+                              (not (lma/clean-manifest-path-p "lib/x//"))
+                              (not (lma/clean-manifest-path-p "lib/./x"))
+                              (not (lma/clean-manifest-path-p "lib/../x"))
+                              (not (lma/clean-manifest-path-p "."))
+                              (not (lma/clean-manifest-path-p "..")))
                "manifest paths must be clean repo-relative spellings" f11)))
     (print (if (fx= f12 0) "check-lean-extraction self-test: ALL PASSED"
              (cat "check-lean-extraction self-test: " (str f12) " FAILED")))
     (if (fx= f12 0) 0 1)))
 
-;; ===========================================================================
-;; CLI entrypoint
-;; ===========================================================================
+;;; CLI entrypoint
 
 ;; Parse strictly positive ASCII decimal digits in s[i..n), or return -1 on any non-digit.
 (def- parse-pos-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -2443,64 +2643,70 @@
 
 ;; Execute selected extraction checks in parallel (from scripts-root against root) and print summary.
 (def- execute-checks ((root str) (scripts-root str) (selected (list CheckEntry)) (full-run bool)
-                      (jobs i64) (trusted-mode bool) (cand-mf (pair bool (map str bool))) (verify-lean bool)
+                      (jobs i64) (trusted-mode bool) (cand-mf (? lma/Candidate)) (verify-lean bool)
                       (req-lean bool) (lean-opt (? str)))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((t0 (sys-time-ns)))
-    (if (null selected)
-      (progn (print "[PASS] check-lean-extraction: 0 affected extraction checks (0 ms)") 0)
-      (let* ((os-fs-r (if (has-entry-id-p selected "os-extract-net-freestanding")
-                        (resolve-os-net-fs-under root)
-                        (cons 'ok "")))
-             (alien-bin (resolve-tool root "alien"))
-             (lean-bin-tool (resolve-tool root "alien-lean"))
-             (runner (resolve-tool root "alien-run"))
-             (lib-dir (sh/path-join scripts-root "lib")))
-        (cond
-          ((not (eq (car os-fs-r) 'ok))
-           (print-err (cat "[FAIL] check-lean-extraction (os-extract-net-freestanding): " (cdr os-fs-r)))
-           1)
-          ((or (fx= (len alien-bin) 0) (fx= (len lean-bin-tool) 0) (fx= (len runner) 0))
-           (print-err "[FAIL] check-lean-extraction: missing build/alien, build/alien-lean, or build/alien-run (run make tools)")
-           1)
-          (t
-           (let* ((tool-path (build-tool-path root alien-bin))
-                  (pre-rc (if (any-needs-rv-p selected)
-                            (at (sh/exec-in-dir root (build-child-env tool-path root scripts-root trusted-mode)
-                                  (list runner "--lib-dir" lib-dir "--build-only"
-                                        (sh/path-join scripts-root "bench/verify/run_verify.aln")) "") 0)
-                            0)))
-             (if (not (fx= pre-rc 0))
-               (progn (print-err "[FAIL] check-lean-extraction: failed to pre-build bench/verify/run_verify.aln") 1)
-               (let* ((td (sh/mktemp-dir "alien-lean-extract-"))
-                      (specs (build-job-specs selected root scripts-root lib-dir alien-bin runner
-                               lean-bin-tool tool-path td trusted-mode cand-mf (map) nil))
-                      (emap (index-entries-by-id selected (map)))
-                      (par-res (if (null specs) nil (sh/run-parallel jobs specs)))
-                      (pre-errs (if (and (not full-run) (direct-import-p selected)
-                                         (not (fresh-prelude-p root lean-bin-tool (sh/path-join td "AlienPrelude.lean"))))
-                                  (list "bench/verify/AlienPrelude.lean missing or stale vs --emit-prelude") nil))
-                      (ev1 (evaluate-parallel-results par-res emap root td 0 pre-errs))
-                      (_rm (sh/rm-rf td))
-                      (l-errs (if (and verify-lean (null (cdr ev1)))
-                                (run-affected-lean-verify selected root scripts-root lib-dir runner
-                                  tool-path jobs trusted-mode lean-opt req-lean)
-                                nil))
-                      (all-errs (append (cdr ev1) l-errs))
-                      (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-                      (mode-tag (if full-run "all" "targeted"))
-                      (ran-n (len specs)))
-                 (if (null all-errs)
-                   (progn
-                     (print (cat "[PASS] check-lean-extraction (" mode-tag "): "
-                                 (str (car ev1)) "/" (str ran-n)
-                                 " checks passed in " (str dt-ms) " ms (jobs=" (str jobs) ")"))
-                     0)
-                   (progn
-                     (print-err (cat "[FAIL] check-lean-extraction (" mode-tag "): "
-                                     (str (len all-errs)) " failure(s) out of " (str ran-n)
-                                     " checks in " (str dt-ms) " ms:"))
-                     (print-fail-lines all-errs))))))))))))
+  (let ((t0 (sys-time-ns))
+        (dup-chk (index-suite-entries-checked selected (map) (map))))
+    (cond
+      ((not (car dup-chk))
+       (print-err (cat "[FAIL] check-lean-extraction: " (cdr dup-chk)))
+       1)
+      ((null selected)
+       (progn (print "[PASS] check-lean-extraction: 0 affected extraction checks (0 ms)") 0))
+      (t
+       (let* ((os-fs-r (if (has-entry-id-p selected "os-extract-net-freestanding")
+                         (resolve-os-net-fs-under root)
+                         (cons 'ok "")))
+              (alien-bin (resolve-tool root "alien"))
+              (lean-bin-tool (resolve-tool root "alien-lean"))
+              (runner (resolve-tool root "alien-run"))
+              (lib-dir (sh/path-join scripts-root "lib")))
+         (cond
+           ((not (eq (car os-fs-r) 'ok))
+            (print-err (cat "[FAIL] check-lean-extraction (os-extract-net-freestanding): " (cdr os-fs-r)))
+            1)
+           ((or (fx= (len alien-bin) 0) (fx= (len lean-bin-tool) 0) (fx= (len runner) 0))
+            (print-err "[FAIL] check-lean-extraction: missing build/alien, build/alien-lean, or build/alien-run (run make tools)")
+            1)
+           (t
+            (let* ((tool-path (build-tool-path root alien-bin))
+                   (pre-rc (if (any-needs-rv-p selected)
+                             (at (sh/exec-in-dir root (build-child-env tool-path root scripts-root trusted-mode)
+                                   (list runner "--lib-dir" lib-dir "--build-only"
+                                         (sh/path-join scripts-root "bench/verify/run_verify.aln")) "") 0)
+                             0)))
+              (if (not (fx= pre-rc 0))
+                (progn (print-err "[FAIL] check-lean-extraction: failed to pre-build bench/verify/run_verify.aln") 1)
+                (let* ((td (sh/mktemp-dir "alien-lean-extract-"))
+                       (specs (build-job-specs selected root scripts-root lib-dir alien-bin runner
+                                lean-bin-tool tool-path td trusted-mode cand-mf (map) nil))
+                       (emap (index-entries-by-id selected (map)))
+                       (par-res (if (null specs) nil (sh/run-parallel jobs specs)))
+                       (pre-errs (if (and (not full-run) (direct-import-p selected)
+                                          (not (fresh-prelude-p root lean-bin-tool (sh/path-join td "AlienPrelude.lean"))))
+                                   (list "bench/verify/AlienPrelude.lean missing or stale vs --emit-prelude") nil))
+                       (ev1 (evaluate-parallel-results par-res emap root td 0 pre-errs))
+                       (_rm (sh/rm-rf td))
+                       (l-errs (if (and verify-lean (null (cdr ev1)))
+                                 (run-affected-lean-verify selected root scripts-root lib-dir runner
+                                   tool-path jobs trusted-mode lean-opt req-lean)
+                                 nil))
+                       (all-errs (append (cdr ev1) l-errs))
+                       (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                       (mode-tag (if full-run "all" "targeted"))
+                       (ran-n (len specs)))
+                  (if (null all-errs)
+                    (progn
+                      (print (cat "[PASS] check-lean-extraction (" mode-tag "): "
+                                  (str (car ev1)) "/" (str ran-n)
+                                  " checks passed in " (str dt-ms) " ms (jobs=" (str jobs) ")"))
+                      0)
+                    (progn
+                      (print-err (cat "[FAIL] check-lean-extraction (" mode-tag "): "
+                                      (str (len all-errs)) " failure(s) out of " (str ran-n)
+                                      " checks in " (str dt-ms) " ms:"))
+                      (print-fail-lines all-errs)))))))))))))
 
 ;; Run targeted mode against target-root (with mandatory manifest audit when .lean or extraction scripts changed).
 (def- run-targeted-flow ((target-root str) (scripts-root str) (mf (list CheckEntry)) (changed (list str))
@@ -2508,12 +2714,13 @@
                          (verify-lean bool) (req-lean bool) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ext-src-p (and trusted-mode (any-extractor-source-p changed)))
          (spec-src-p (and trusted-mode (any-spec-source-p changed)))
-         (chg-set (list->set changed (map)))
+         (chg-set (lma/list->set changed (map)))
          (cand-mf-p (and trusted-mode
                          (or (has chg-set "bench/verify/check-lean-extraction.aln")
                              (has chg-set "tools/scripts/check-lean-extraction.aln"))))
-         (cand-mf-txt (if cand-mf-p (read-cand-manifest-text target-root) ""))
-         (cand-mf (parse-cand-manifest-strings cand-mf-txt))
+         (cand-res (edited-candidate target-root scripts-root cand-mf-p))
+         (cand-ok (car cand-res))
+         (cand-mf (cdr cand-res))
          (_defer1 (if (and ext-src-p (not has-triggers-only))
                     (print "[TRUST-DEFER] tools/lean/** extractor-source changes require rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)")
                     nil))
@@ -2521,16 +2728,26 @@
                     (print "[TRUST-DEFER] extraction manifest/spec edit deferred from global re-run against base spec (verified in unprivileged linux-x64 CI; targeted checks still run)")
                     nil))
          (need-mf (any-manifest-trigger-p changed))
-         (selected (select-entries target-root mf changed trusted-mode)))
-    (if has-triggers-only
-      (if (or need-mf (not (null selected))) 0 3)
-      (let ((m-errs (if need-mf (audit-manifest target-root mf cand-mf-p) nil)))
-        (if (not (null m-errs))
-          (progn
-            (print-err (cat "[FAIL] check-lean-extraction manifest audit: " (str (len m-errs)) " violation(s):"))
-            (print-fail-lines m-errs))
-          (execute-checks target-root scripts-root selected nil jobs trusted-mode cand-mf
-            verify-lean req-lean lean-opt))))))
+         (selected (select-entries target-root mf changed trusted-mode))
+         (dup-chk (index-suite-entries-checked mf (map) (map))))
+    (cond
+      (has-triggers-only (if (or need-mf (not (null selected))) 0 3))
+      ((and (not need-mf) (not (car dup-chk)))
+       (print-err (cat "[FAIL] check-lean-extraction: " (cdr dup-chk)))
+       1)
+      ((and (not need-mf) (not cand-ok))
+       (print-err "[FAIL] check-lean-extraction: candidate check-lean-extraction.aln registration AST invalid or unsupported")
+       1)
+      (t
+       (let* ((m-errs0 (if need-mf (audit-manifest target-root mf cand-mf) nil))
+              (m-errs (if cand-ok m-errs0
+                        (cons "candidate check-lean-extraction.aln registration AST invalid or unsupported" m-errs0))))
+         (if (not (null m-errs))
+           (progn
+             (print-err (cat "[FAIL] check-lean-extraction manifest audit: " (str (len m-errs)) " violation(s):"))
+             (print-fail-lines m-errs))
+           (execute-checks target-root scripts-root selected nil jobs trusted-mode cand-mf
+             verify-lean req-lean lean-opt)))))))
 
 ;; Collect explicit --files, --files-file, and positional paths with strict validation.
 (def- collect-explicit-paths ((files-opt any) (files-file (? str)) (pos (list str))) -> (pair bool any) (!fs-ro !try)
@@ -2545,6 +2762,21 @@
               r3
               (cons t (append (cdr r1) (append (cdr r2) (cdr r3)))))))))))
 
+;; File lists can augment either git snapshot. All other primary modes are exclusive.
+(def- conflicting-modes-p ((opts any)) -> bool
+  (let* ((suite (get opts "suite")) (all (get opts "all")) (update (get opts "update"))
+         (listing (get opts "list")) (check (get opts "check-manifest")) (self (get opts "self-test"))
+         (target (or (pairp (get opts "files")) (get opts "files-file") (pairp (get opts "_pos"))
+                     (get opts "changed-from") (get opts "staged")))
+         (probe (get opts "has-triggers")) (verify (get opts "verify-affected-lean")))
+    (or (and (get opts "changed-from") (get opts "staged"))
+        (and self (or listing check suite all target)) (and listing (or check suite all target))
+        (and check (or suite all target)) (and suite (or all target)) (and all target)
+        (and update (or (get opts "trusted-mode") (not (or suite all))))
+        (and (get opts "json") (not listing)) (and probe (or (not target) verify))
+        (and verify (or self listing check suite update))
+        (and (or (get opts "require-lean") (get opts "lean")) (not verify)))))
+
 ;; Dispatch CLI options after argument parsing and root/trusted-mode validation.
 (def- dispatch-main ((opts any) (root str) (scripts-root str) (explicit-sroot bool) (trusted-mode bool) (jobs i64))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -2556,10 +2788,17 @@
          (staged (get opts "staged"))
          (has-triggers-only (get opts "has-triggers")))
     (cond
+      ((and trusted-mode (or staged changed-from))
+       (print-err "ERROR: --trusted-mode requires a prepared snapshot, not --staged or --changed-from") 2)
+      ((conflicting-modes-p opts) (print-err "ERROR: conflicting or incomplete extraction modes") 2)
       ((get opts "self-test") (run-self-test root))
       ((get opts "list") (print-manifest mf (get opts "json")))
+      ((or (get opts "suite") (get opts "update")) (run-suite-cli opts root scripts-root mf))
       ((get opts "check-manifest")
-       (let ((errs (audit-manifest root mf nil)))
+       (let* ((cand-res (edited-candidate root scripts-root trusted-mode))
+              (errs0 (audit-manifest root mf (cdr cand-res)))
+              (errs (if (car cand-res) errs0
+                      (cons "candidate check-lean-extraction.aln registration AST invalid or unsupported" errs0))))
          (if (null errs)
            (progn
              (print (cat "[PASS] check-lean-extraction --check-manifest: " (str (len mf))
@@ -2568,9 +2807,6 @@
              0)
            (progn (print-err (cat "[FAIL] check-lean-extraction --check-manifest: " (str (len errs)) " violation(s):"))
                   (print-fail-lines errs)))))
-      ((and (not (null changed-from)) staged)
-       (print-err "ERROR: --changed-from and --staged are mutually exclusive")
-       2)
       (t
        (let ((exp-r (collect-explicit-paths files-opt files-file pos)))
          (if (not (car exp-r))
@@ -2587,7 +2823,7 @@
                    (progn
                      (print-err (cat "[FAIL] check-lean-extraction manifest audit: " (str (len m-errs)) " violation(s):"))
                      (print-fail-lines m-errs))
-                   (execute-checks root scripts-root mf t jobs trusted-mode (cons nil (map))
+                   (execute-checks root scripts-root mf t jobs trusted-mode nil
                      (get opts "verify-affected-lean") (get opts "require-lean") (get opts "lean"))))
                (let ((base-r (if has-cf (resolve-safe-base-sha root changed-from) (cons t ""))))
                  (if (not (car base-r))
@@ -2596,7 +2832,7 @@
                      (if (not (car git-r))
                        (progn (print-err (cat "[FAIL] check-lean-extraction: " (cdr git-r))) 1)
                        (let* ((changed (dedup-strs (append explicit-files (cdr git-r)) (map) nil))
-                              (need-snap (and has-git-mode (not trusted-mode) (not has-triggers-only)))
+                              (need-snap (and has-git-mode (not has-triggers-only)))
                               (snap-r (if need-snap (prepare-git-snapshot root staged) (cons t (cons root nil)))))
                          (if (not (car snap-r))
                            (progn (print-err (cat "[FAIL] check-lean-extraction: " (cdr snap-r))) 1)
@@ -2617,6 +2853,9 @@
                   (list "files-file" 'str nil nil "File containing newline- or NUL-separated changed repo paths")
                   (list "changed-from" 'str nil nil "Target only checks affected by git diff <rev>..HEAD (HEAD snapshot)")
                   (list "staged" 'flag nil nil "Target only checks affected by git diff --cached (staged index snapshot)")
+                  (list "suite" 'str nil nil "Check (or with --update, regenerate) one extraction_manifest.txt suite")
+                  (list "all" 'flag nil nil "All checks (the default); with --update, regenerate every manifest suite")
+                  (list "update" 'flag nil nil "With --suite or --all: rewrite checked-in extractions from a fresh run")
                   (list "list" 'flag nil nil "Print deterministic manifest of (check-id | runner/cmd | watched-paths)")
                   (list "json" 'flag nil nil "With --list: emit JSON manifest")
                   (list "check-manifest" 'flag nil nil "Fail-closed self-audit verifying manifest coverage and non-symlink integrity")
@@ -2625,7 +2864,7 @@
                   (list "require-lean" 'flag nil nil "With --verify-affected-lean: fail closed if lean binary is absent")
                   (list "lean" 'str nil nil "Explicit lean executable path for --verify-affected-lean")
                   (list "root" 'str nil nil "Candidate repository root directory (default: auto-detected)")
-                  (list "trusted-mode" 'flag nil nil "Trust-boundary isolation: execute scripts strictly from --trusted-scripts-dir, never candidate code")
+                  (list "trusted-mode" 'flag nil nil "Use --trusted-scripts-dir on a prepared snapshot; incompatible with --staged and --changed-from")
                   (list "trusted-scripts-dir" 'str nil nil "Trusted repository root supplying lib/ and validator scripts")
                   (list "self-test" 'flag nil nil "Run unit, transitive-import, path-hardening, and live manifest self-tests")))
          (parsed (cli/parse-args args specs)))

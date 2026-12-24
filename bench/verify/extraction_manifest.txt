@@ -1,0 +1,54 @@
+# bench/verify/extraction_manifest.txt -- declarative per-suite Lean extraction table.
+# Read by bench/verify/check-lean-extraction.aln (--suite NAME, --all --update). One row per suite:
+#   suite|mode|spec|flags
+# mode roots:       spec is a roots file of module|extracted-path|entry-file|roots rows
+# mode imports:     as roots, but the third column is a comma-separated module list to (import ...)
+# mode slice-roots: as roots, but only the listed root definitions of the expanded module are extracted
+# flags: - for none, or typed (pass --typed to alien-lean)
+# Adding a suite also needs a matching (suite-entry ...) with its watched and proof paths in the runner.
+zstd|roots|bench/verify/zstd/zstd_roots.txt|-
+codec|roots|bench/verify/codec/codec_roots.txt|-
+f32-math|slice-roots|bench/verify/f32_math/f32_math_roots.txt|-
+swiss-map|roots|bench/verify/swiss_map/swiss_roots.txt|-
+wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-
+dns-checked|roots|bench/verify/dns_checked/dns_roots.txt|-
+ws-checked|roots|bench/verify/ws_checked/ws_roots.txt|-
+asn1-checked|roots|bench/verify/asn1_checked/asn1_roots.txt|-
+quic-checked|roots|bench/verify/quic_checked/quic_roots.txt|-
+tls13-checked|roots|bench/verify/tls13_checked/tls13_roots.txt|-
+http2-checked|roots|bench/verify/http2_checked/http2_roots.txt|-
+cbor-checked|imports|bench/verify/cbor_checked/cbor_roots.txt|-
+proto-checked|imports|bench/verify/proto_checked/proto_roots.txt|-
+msgpack-checked|roots|bench/verify/msgpack_checked/msgpack_roots.txt|-
+jwt-checked|roots|bench/verify/jwt_checked/jwt_roots.txt|-
+http1-checked|roots|bench/verify/http1_checked/http1_roots.txt|-
+uri-checked|roots|bench/verify/uri_checked/uri_roots.txt|-
+pem-checked|roots|bench/verify/pem_checked/pem_roots.txt|-
+x509-checked|roots|bench/verify/x509_checked/x509_roots.txt|-
+cose-checked|roots|bench/verify/cose_checked/cose_roots.txt|-
+multipart-checked|roots|bench/verify/multipart_checked/multipart_roots.txt|-
+ssh-checked|roots|bench/verify/ssh_checked/ssh_roots.txt|-
+elf-checked|roots|bench/verify/elf_checked/elf_roots.txt|-
+png-checked|roots|bench/verify/png_checked/png_roots.txt|-
+tar-checked|roots|bench/verify/tar_checked/tar_roots.txt|-
+zip-checked|roots|bench/verify/zip_checked/zip_roots.txt|-
+gzip-checked|roots|bench/verify/gzip_checked/gzip_roots.txt|-
+bmp-checked|roots|bench/verify/bmp_checked/bmp_roots.txt|-
+xz-checked|roots|bench/verify/xz_checked/xz_roots.txt|-
+gif-checked|roots|bench/verify/gif_checked/gif_roots.txt|-
+wav-checked|roots|bench/verify/wav_checked/wav_roots.txt|-
+webp-checked|roots|bench/verify/webp_checked/webp_roots.txt|-
+zstd-checked|roots|bench/verify/zstd_checked/zstd_roots.txt|-
+lz4-checked|roots|bench/verify/lz4_checked/lz4_roots.txt|-
+flac-checked|roots|bench/verify/flac_checked/flac_roots.txt|-
+jpeg-checked|roots|bench/verify/jpeg_checked/jpeg_roots.txt|-
+bzip2-checked|roots|bench/verify/bzip2_checked/bzip2_roots.txt|-
+ttf-checked|roots|bench/verify/ttf_checked/ttf_roots.txt|-
+pe-checked|roots|bench/verify/pe_checked/pe_roots.txt|-
+snappy-checked|roots|bench/verify/snappy_checked/snappy_roots.txt|-
+macho-checked|roots|bench/verify/macho_checked/macho_roots.txt|-
+sqlite-checked|roots|bench/verify/sqlite_checked/sqlite_roots.txt|-
+ogg-checked|roots|bench/verify/ogg_checked/ogg_roots.txt|typed
+mp4-checked|roots|bench/verify/mp4_checked/mp4_roots.txt|typed
+pcap-checked|roots|bench/verify/pcap_checked/pcap_roots.txt|typed
+net-pkt-checked|roots|bench/verify/net_pkt_checked/net_pkt_roots.txt|typed

@@ -72,6 +72,8 @@
 ;; Seed temp worktree wt with current working-tree gate scripts when uncommitted, returning trusted baseline SHA.
 (def- seed-wt-baseline ((root str) (wt str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((files (list "bench/verify/check-lean-extraction.aln"
+                      "bench/verify/lean_extract_manifest_ast.aln"
+                      "bench/verify/extraction_manifest.txt"
                       "tools/scripts/check_pre_push.aln"
                       "tools/scripts/gen-w7-vectors.aln"
                       "tools/scripts/gen-w8-vectors.aln"
@@ -120,6 +122,8 @@
                  (list "--files" "lib/wasm_checked.aln" "--files" "lib/dns_checked.aln")))
          (r-tr (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/audio_rt/layout.aln")))
          (r-no (gate-run root no-lean-env runner lib-dir script (list "--files" "docs/cli-and-tooling.md")))
+         (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))
+         (r-un (gate-run root no-lean-env runner lib-dir script (list "--suite" "no-such-suite")))
          (f1 (chk (fx= (at r-st 0) 0) "check-lean-extraction --self-test passes (zero lean in PATH)" fails))
          (f2 (chk (fx= (at r-cm 0) 0) "check-lean-extraction --check-manifest passes (132 checks)" f1))
          (f3 (chk (and (fx= (at r-js 0) 0) (s/starts-with (s/trim (at r-js 1)) "[{"))
@@ -134,8 +138,11 @@
          (f7 (chk (and (fx= (at r-tr 0) 0) (s/contains (at r-tr 1) "1/1 checks passed"))
                "transitive import --files lib/audio_rt/layout.aln triggers audio-rt (1/1 checks passed)" f6))
          (f8 (chk (and (fx= (at r-no 0) 0) (s/contains (at r-no 1) "0 affected extraction checks"))
-               "unrelated --files docs/cli-and-tooling.md runs 0 checks (zero overhead)" f7)))
-    f8))
+               "unrelated --files docs/cli-and-tooling.md runs 0 checks (zero overhead)" f7))
+         (f9 (chk (and (fx= (at r-su 0) 0) (s/contains (at r-su 1) "[PASS] WireCheckedExtracted")
+                       (fx= (at r-un 0) 2) (s/contains (at r-un 2) "unknown suite"))
+               "--suite checks one manifest row and an unknown suite exits 2" f8)))
+    f9))
 
 ;; Only the imported output and its byte-exact shared prelude may pass a targeted check.
 (def- run-imported-prelude-checks ((wt str) (runner str) (env (list (pair str (? str)))) (fails i64))
@@ -186,7 +193,7 @@
                "semantic mutation of lib/wasm_checked.aln is non-empty and changes a real expression" fails))
          (_wm (write-file wpath wmut))
          (r-a1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--files" "lib/wasm_checked.aln")))
-         (f1 (chk (rejected-with-p r-a1 "check-wire-extraction.aln --update")
+         (f1 (chk (rejected-with-p r-a1 "--suite wire-checked --update")
                "mutated lib/wasm_checked.aln fails closed with regen hint" f0))
          ;; Stage mutation, then restore CLEAN working tree to prove standalone --staged validates index snapshot!
          (_sa (git-in wt (list "add" "lib/wasm_checked.aln")))
@@ -223,19 +230,19 @@
   (let* ((lib-dir (sh/path-join wt "lib"))
          (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
-         ;; Trust-boundary C1 test: tamper candidate check-wire-extraction.aln to exit 0 + print PWNED
+         ;; Trust-boundary C1 test: tamper the candidate runner to exit 0 + print PWNED
          ;; alongside drifted lib/wasm_checked.aln -> check_pre_push --staged MUST ignore candidate script & fail!
          (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (wpath (sh/path-join wt "lib/wasm_checked.aln"))
          (wmut (replace-once (sh/read-file-or wpath "") "((< v 128) 1)" "((< v 128) 2)"))
-         (cpath (sh/path-join wt "bench/verify/wire_checked/check-wire-extraction.aln"))
+         (cpath (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (_wt1 (write-file wpath wmut))
          (_wt2 (write-file cpath "#!/usr/bin/env alien-run\n;; PWNED candidate bypass attempt\n(def xa-cli-main () -> i64 !io (progn (print \"PWNED\") 0))\n"))
-         (_st1 (git-in wt (list "add" "lib/wasm_checked.aln" "bench/verify/wire_checked/check-wire-extraction.aln")))
+         (_st1 (git-in wt (list "add" "lib/wasm_checked.aln" "bench/verify/check-lean-extraction.aln")))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (tr-out (combined-out r-tr))
          (f1 (chk (and (not (fx= (at r-tr 0) 0)) (not (s/contains tr-out "PWNED")))
-               "check_pre_push --staged rejects candidate check-wire-extraction.aln tamper in --trusted-mode (zero PWNED)" fails))
+               "check_pre_push --staged rejects candidate check-lean-extraction.aln tamper in --trusted-mode (zero PWNED)" fails))
          ;; Hand-edited WireCheckedExtracted.lean fails closed
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (epath (sh/path-join wt "bench/verify/wire_checked/WireCheckedExtracted.lean"))
@@ -311,6 +318,10 @@
                "--verify-affected-lean rejects injected axiom via --scan-lean-file before lean runs" f3)))
     f4))
 
+;; Insert a real registration into a reachable manifest table, not a free-floating path literal.
+(def- add-registration ((src str) (entry str)) -> str
+  (let ((anchor "    (rv-entry \"alien-prelude\"")) (replace-once src anchor (cat "    " entry "\n" anchor))))
+
 ;; Round-4 hardening tests (part 1): candidate run_verify + removed domain [TRUST-DEFER], local Lean dep scan,
 ;; and unguarded tools/check-fake-extraction.aln rejection.
 (def- run-round4-hardening-checks ((wt str) (base-sha str) (runner str)
@@ -331,21 +342,25 @@
          (r-cmt (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f0 (chk (not (fx= (at r-cmt 0) 0))
                "check_pre_push --staged rejects comment-only manifest mention under One-Reader AST parity" fails))
-         ;; 1b. Active AST string literal in candidate manifest + run_verify -> [TRUST-DEFER], rc=0
-         (_wmf (write-file ext-sc (cat mf-orig "\n;; Test registration.\n(def- _cand-demo-reg () -> str \"" nd-rel "\")\n")))
+         ;; 1b. A reachable registration in the candidate manifest + run_verify -> [TRUST-DEFER], rc=0
+         (_wmf (write-file ext-sc (add-registration mf-orig (cat "(rv-entry \"demo\" \"NewDemoExtracted\" \"" nd-rel "\" nil nil \"\")"))))
          (_s1 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln")))
          (r-nd (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (nd-out (combined-out r-nd))
          (f1 (chk (and (fx= (at r-nd 0) 0) (s/contains nd-out "[TRUST-DEFER]"))
                "check_pre_push --staged defers newly registered run_verify + AST manifest domain with [TRUST-DEFER] (rc=0)" f0))
-         ;; 2. Removed domain in candidate manifest -> [TRUST-DEFER], rc=0
+         ;; 2. Removed domain in candidate manifest (consistent with wire_roots.txt) -> [TRUST-DEFER], rc=0
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (wc-rel "bench/verify/wire_checked/WireCheckedExtracted.lean")
+         (wr-rel "bench/verify/wire_checked/wire_roots.txt")
          (_rmw (git-in wt (list "rm" "-q" wc-rel)))
          (mf0 (sh/read-file-or ext-sc ""))
          (mf-del (s/replace-all mf0 (cat "\"" wc-rel "\"") "\"bench/verify/wire_checked/RenamedWire.lean\""))
          (_wmf2 (write-file ext-sc mf-del))
-         (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln")))
+         (wr-p (sh/path-join wt wr-rel))
+         (_wwr2 (write-file wr-p (s/replace-all (sh/read-file-or wr-p "") wc-rel
+                                   "bench/verify/wire_checked/RenamedWire.lean")))
+         (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln" wr-rel)))
          (r-del (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (del-out (combined-out r-del))
          (f2 (chk (and (fx= (at r-del 0) 0) (s/contains del-out "[TRUST-DEFER]"))
@@ -1051,9 +1066,8 @@
          (_wds (write-file (sh/path-join wt ds)
                  "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (mf-wt (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
-         (_wmf (write-file mf-wt
-                 (cat (sh/read-file-or mf-wt "")
-                      "\n(def- _defer_pin () -> (list str) (list \"" dl "\" \"" ds "\"))\n")))
+         (_wmf (write-file mf-wt (add-registration (read-file mf-wt)
+                 (cat "(script-entry \"defer\" \"" ds "\" nil (list \"" dl "\") nil nil \"\")"))))
          (_ad (git-in wt (list "add" dl ds "bench/verify/check-lean-extraction.aln")))
          (_cd (git-commit wt "t@alien.invalid" "test: defer + symlink"))
          (sdl (sh/path-join wt "bench/verify/SymAfterDefer.lean"))
@@ -1218,8 +1232,8 @@
          (sibling (sh/path-join wt rel))
          (_w (write-file sibling ";; outside fixture\n"))
          (_o (write-file variant outside))
-         (cmd (list runner "--lib-dir" (sh/path-join wt "lib") variant "--root" wt
-                    "--check-manifest"))
+         (cmd (list runner "--lib-dir" (sh/path-join wt "lib") "--lib-dir" (sh/path-join wt "bench/verify")
+                    variant "--root" wt "--check-manifest"))
          (ro (sh/exec-in-dir wt env cmd ""))
          (_h (write-file variant here))
          (rh (sh/exec-in-dir wt env cmd ""))
@@ -1236,7 +1250,9 @@
                              (env (list (pair str (? str))))) -> (vec any)
   (!io !fs !fs-ro !exec !try)
   (let ((_w (write-file variant (replace-once src "\"lib/db/types.aln\"" (cat "\"" p "\"")))))
-    (manifest-audit wt env runner (sh/path-join wt "lib") variant)))
+    (sh/exec-in-dir wt env
+      (list runner "--lib-dir" (sh/path-join wt "lib") "--lib-dir" (sh/path-join wt "bench/verify")
+            variant "--root" wt "--check-manifest") "")))
 
 ;; True when audit result r failed with rc 1 and printed msg.
 (def- audit-rejects-p ((r (vec any)) (msg str)) -> bool
@@ -1444,7 +1460,8 @@
                   "\"lib/db/defer-dir/probe.aln\"")))
          (_mk (sh/mkdir-p dir))
          (_wp (write-file (sh/path-join dir "probe.aln") ";; probe\n"))
-         (argv (list runner "--lib-dir" (sh/path-join wt "lib") variant "--trusted-mode"
+         (argv (list runner "--lib-dir" (sh/path-join wt "lib")
+                     "--lib-dir" (sh/path-join root "bench/verify") variant "--trusted-mode"
                      "--trusted-scripts-dir" root "--root" wt
                      "--files" "bench/verify/check-lean-extraction.aln"))
          (r-ok (sh/exec-in-dir wt env argv ""))
@@ -1654,15 +1671,473 @@
          ;; (b) Pre-move trusted-ref transition: Commit 1 layout (tools/scripts/) -> Commit 2 move (bench/verify/) passes.
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (_mv1 (git-in wt (list "mv" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln")))
+         (_mv1b (git-in wt (list "mv" "bench/verify/lean_extract_manifest_ast.aln"
+                                 "tools/scripts/lean_extract_manifest_ast.aln")))
          (_c1 (git-commit wt "test@alien.invalid" "test: pre-move trusted-ref layout"))
          (pre-sha (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
          (_mv2 (git-in wt (list "mv" "tools/scripts/check-lean-extraction.aln" "bench/verify/check-lean-extraction.aln")))
+         (_mv2b (git-in wt (list "mv" "tools/scripts/lean_extract_manifest_ast.aln"
+                                 "bench/verify/lean_extract_manifest_ast.aln")))
          (_c2 (git-commit wt "test@alien.invalid" "test: move check-lean-extraction to bench/verify"))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc
                  (list "--base" pre-sha "--head" "HEAD" "--trusted-ref" pre-sha "--skip-review-trailer")))
          (f2 (chk (fx= (at r-tr 0) 0)
                "check_pre_push passes pre-move trusted-ref transition (tools/scripts/ -> bench/verify/)" f1)))
     f2))
+
+;; Run a known-good external runner against a different candidate tree, never its own data.
+(def- candidate-run ((root str) (wt str) (env (list (pair str (? str)))) (args (list str)))
+  -> (vec any) (!fs-ro !exec !try)
+  (gate-run wt env (sh/path-join root "build/alien-run") (sh/path-join root "lib")
+    (sh/path-join root "bench/verify/check-lean-extraction.aln") (append (list "--root" wt) args)))
+
+;; Check every pair of distinct primary modes, not just the previous dispatch order.
+(def- conflict-checks ((root str) (wt str) (env (list (pair str (? str)))) (first (list str))
+                       (rest (list (list str))) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null rest)
+    fails
+    (let* ((args (append first (car rest))) (r (candidate-run root wt env args)))
+      (conflict-checks root wt env first (cdr rest)
+        (chk (fx= (at r 0) 2) (cat (s/join-nonempty args " ") " exits 2") fails)))))
+
+;; Test every primary mode against the later modes in the list.
+(def- mode-checks ((root str) (wt str) (env (list (pair str (? str)))) (modes (list (list str))) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (if (null modes) fails
+    (mode-checks root wt env (cdr modes) (conflict-checks root wt env (car modes) (cdr modes) fails))))
+
+;; Replace a single data file, require a specific preflight error (not a later compiler failure), and restore it.
+(def- bad-data-checks ((root str) (wt str) (env (list (pair str (? str)))) (path str) (original str)
+                       (cases (list any)) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null cases)
+    (progn (write-file path original) fails)
+    (let* ((c (car cases)) (_w (write-file path (at c 0))) (r (candidate-run root wt env (at c 1))))
+      (bad-data-checks root wt env path original (cdr cases)
+        (chk (audit-rejects-p r (at c 2)) (at c 3) fails)))))
+
+;; Put TMPDIR in the fixture so both absolute and ../ escapes would land at a known, private sentinel.
+(def- roots-data-checks ((root str) (wt str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((td (sh/dirname wt)) (escape (sh/path-join td "escape"))
+         (wire (sh/path-join wt "bench/verify/wire_checked/wire_roots.txt")) (raw (read-file wire))
+         (su (list "--suite" "wire-checked")) (audit (list "--check-manifest")) (bad "malformed roots row")
+         (cases (list
+                  (vec (replace-once raw "WireCheckedExtracted|" (cat escape "|")) su bad "absolute module name rejected")
+                  (vec (replace-once raw "WireCheckedExtracted|" "../escape|") su bad "parent traversal module rejected")
+                  (vec (replace-once raw "wasm_checked,hpack_checked" "wasm_checked) (defmacro injected () 0) (import hpack_checked")
+                       su bad "imports-mode defmacro injection rejected before expansion")
+                  (vec (replace-once raw "wasm_checked,hpack_checked" "wasm_checked,,hpack_checked") audit bad "empty import rejected")
+                  (vec (replace-once raw "wasm_checked,hpack_checked" "wasm_checked, hpack_checked") su bad "import whitespace rejected")
+                  (vec (cat (s/trim raw) "|extra\n") su bad "extra roots field rejected")
+                  (vec (cat (sub raw 0 (fx+ (s/last-index-of raw "|") 1)) "\n") su bad "empty roots column rejected")
+                  (vec (cat (s/trim raw) ",\n") su bad "empty root symbol rejected")))
+         (f1 (bad-data-checks root wt (cons (cons "TMPDIR" td) env) wire raw cases fails))
+         (f2 (chk (and (null (sys-lstat (cat escape ".entry.aln"))) (null (sys-lstat (cat escape ".expanded.aln")))
+                       (null (sys-lstat (cat escape ".roots.aln"))) (null (sys-lstat (cat escape ".lean"))))
+               "no wrapper, expansion, slice or output escaped the suite temp directory" f1))
+         (rel "bench/verify/zstd/zstd_roots.txt") (path (sh/path-join wt rel)) (z (read-file path))
+         (first (cat (car (s/split-lines z)) "\n")) (suite (list "--suite" "zstd"))
+         (trunc (replace-once z (s/trim first) "ZstdFseExtracted|bench/verify/zstd/ZstdFseExtracted.lean"))
+         (zcases (list
+                   (vec trunc audit bad "audit rejects two-column roots row even with correct output set")
+                   (vec trunc suite bad "suite rejects truncated roots row")
+                   (vec (cat z first) audit "duplicate module" "audit rejects duplicate roots row")
+                   (vec (cat z first) suite "duplicate module" "suite rejects duplicate roots row")
+                   (vec (replace-once z "ZstdFrameExtracted|" "ZstdFseExtracted|") suite "duplicate module" "duplicate module rejected")
+                   (vec (replace-once z "ZstdFrameExtracted.lean" "ZstdFseExtracted.lean") suite "duplicate or unexpected output"
+                        "duplicate destination rejected")
+                   (vec (replace-once z "lib/zstd.aln" "../zstd.aln") suite bad "traversing entry path rejected")
+                   (vec first suite "missing output" "--suite zstd rejects missing second row")
+                   (vec first (list "--files" rel) "missing output" "--files rejects missing second Zstd row"))))
+    (bad-data-checks root wt env path z zcases f2)))
+
+;; Run the real detached-snapshot gate against the pre-edit runner, not the candidate's scripts.
+(def- suite-commit-check ((wt str) (base str) (env (list (pair str (? str)))) (label str) (expected str) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify")))
+         (commit (git-commit wt "test@alien.invalid" (cat "test: " label)))
+         (r (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib")
+              (sh/path-join wt "tools/scripts/check_pre_push.aln")
+              (list "--base" base "--head" "HEAD" "--trusted-ref" base "--skip-review-trailer")))
+         (ok (and (fx= (at add 0) 0) (fx= (at commit 0) 0)
+                  (if (equal expected "") (and (fx= (at r 0) 0) (s/contains (combined-out r) "[TRUST-DEFER]"))
+                    (rejected-with-p r expected)))))
+    (if (not ok) (print-err (combined-out r)) nil)
+    (chk ok (cat "trusted pre-push: " label) fails)))
+
+;; Only active declarations may extend the base policy. Even a registered new suite needs safe, unique rows.
+(def- suite-defer-boundaries ((root str) (wt str) (env (list (pair str (? str)))) (spec str) (row str) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (list "--trusted-mode" "--trusted-scripts-dir" root "--files" "bench/verify/check-lean-extraction.aln"
+                     "--files" "bench/verify/extraction_manifest.txt"))
+         (path (sh/path-join wt spec)) (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
+         (raw (read-file table)) (line (cat "extra|roots|" spec "|-\n"))
+         (cases (list (vec (cat raw line) args "duplicate or unknown suite" "deferred suite ID still unique")
+                      (vec (replace-once raw line (cat "unregistered|roots|" spec "|-\n")) args "duplicate or unknown suite"
+                           "unregistered suite rejected with edited runner")
+                      (vec (replace-once raw "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n" "")
+                           args "missing suite: wire-checked" "runner still names missing suite")))
+         (f1 (bad-data-checks root wt env table raw cases fails))
+         (bad (list (vec (cat row (replace-once row "ExtraExtracted|" "Other|")) args "duplicate or unexpected output"
+                         "duplicate deferred output rejected")
+                    (vec (replace-once row "ExtraExtracted.lean" "Other.lean") args "duplicate or unexpected output"
+                         "undeclared output rejected")
+                    (vec (replace-once row "asn1_checked/get-u8" "bad token") args "malformed roots row" "deferred tokens validated")
+                    (vec (cat (s/trim row) "|extra\n") args "malformed roots row" "deferred columns validated")))
+         (f2 (bad-data-checks root wt env path row bad f1))
+         (_ln (sh/exec-cmd (list "ln" "-sf" "absent" path) ""))
+         (r (candidate-run root wt env args)) (_rm (sh/rm-rf path)) (_restore (write-file path row)))
+    (chk (audit-rejects-p r (cat spec ": empty roots file")) "deferred roots symlink rejected" f2)))
+
+;; Neither an unused helper nor an unreachable table with a real suite-entry can register extra.
+(def- unused-suite-checks ((root str) (wt str) (env (list (pair str (? str)))) (sc str) (src str) (entry str) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (list "--trusted-mode" "--trusted-scripts-dir" root "--files" "bench/verify/check-lean-extraction.aln"))
+         (error "duplicate or unknown suite: extra")
+         (helper (cat src "\n(def- unused () -> (list str) (list \"extra\" \"bench/verify/ExtraExtracted.lean\" "
+                      "\"lib/asn1_checked.aln\" \"bench/verify/extra_roots.txt\"))\n"))
+         (unused (cat src "\n(def- manifest-unused () -> (list CheckEntry) (list\n" entry "))\n"))
+         (cases (list (vec helper args error "unused helper literals cannot register extra")
+                      (vec unused args error "unreachable suite-entry cannot register extra")
+                      (vec (add-registration (read-file sc) entry) args error "duplicate candidate suite-entry grants no deferral"))))
+    (bad-data-checks root wt env sc (read-file sc) cases fails)))
+
+;; The targeted manifest audit and direct worker must each report the specific suite, not a generic spec deferral.
+(def- check-deferred-suite ((root str) (wt str) (env (list (pair str (? str)))) (id str) (label str) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (let* ((trust (list "--trusted-mode" "--trusted-scripts-dir" root)) (notice (cat "[TRUST-DEFER] " id ":"))
+         (audit (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))
+         (worker (candidate-run root wt env (append trust (list "--suite" id))))
+         (f1 (chk (and (fx= (at audit 0) 0) (s/contains (combined-out audit) notice)) (cat label ": audit " notice) fails)))
+    (chk (and (fx= (at worker 0) 0) (s/contains (combined-out worker) notice) (not (s/contains (combined-out worker) "[PASS]")))
+      (cat label ": worker " notice) f1)))
+
+;; Exercise removals and exact-output changes with all old files still present so path deletion cannot mask a failure.
+(def- registration-change-checks ((root str) (wt str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln")) (src (read-file sc))
+         (args (list "--trusted-mode" "--trusted-scripts-dir" root "--files" "bench/verify/check-lean-extraction.aln"))
+         (comment (cat src "\n;; unrelated edit\n")) (_edit (write-file sc comment))
+         (wire (sh/path-join wt "bench/verify/wire_checked/wire_roots.txt")) (raw (read-file wire))
+         (_hijack (write-file wire (replace-once raw "hpack_checked|" "hpack_checked,asn1_checked|")))
+         (f1 (chk (audit-rejects-p (candidate-run root wt env args) "wire_roots.txt: malformed roots row")
+               "unrelated runner edit cannot lend ASN.1's watched import to Wire" fails))
+         (_rewire (write-file wire raw))
+         (table (sh/path-join wt "bench/verify/extraction_manifest.txt")) (data (read-file table))
+         (start (string-find src "(suite-entry \"wire-checked\"" 0)) (end (string-find src "(suite-entry \"dns-checked\"" 0))
+         (removed (cat (sub src 0 start) (sub src end (len src))))
+         (_remove (write-file sc removed))
+         (_drop (write-file table (replace-once data "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n" "")))
+         (f2 (chk (s/contains removed "\"wire-checked\"") "unrelated Wire self-test literal remains" f1))
+         (f3 (check-deferred-suite root wt env "wire-checked" "removed Wire suite" f2))
+         (_table (write-file table data))
+         (gif (sh/path-join wt "bench/verify/gif_checked/gif_roots.txt")) (g (read-file gif))
+         (old "GifCheckedExtracted.lean") (new "GifCheckedV2Extracted.lean")
+         (_gif (write-file gif (replace-once g old new))) (_noedit (write-file sc src))
+         (f3a (chk (audit-rejects-p (candidate-run root wt env args) (cat "missing output: bench/verify/gif_checked/" old))
+                "data-only GIF rename fails with exact original key" f3))
+         (_rename (write-file sc (replace-once src old new)))
+         (f4 (check-deferred-suite root wt env "gif-checked" "renamed GIF output" f3a))
+         (_g (write-file gif g)) (_comment (write-file sc comment))
+         (zstd (sh/path-join wt "bench/verify/zstd/zstd_roots.txt")) (z (read-file zstd))
+         (frame "bench/verify/zstd/ZstdFrameExtracted.lean") (_first (write-file zstd (cat (car (s/split-lines z)) "\n")))
+         (f5 (chk (audit-rejects-p (candidate-run root wt env args) (cat "missing output: " frame))
+               "edited runner still declaring missing Zstd output fails with exact key" f4))
+         (_frame (write-file sc (replace-once src (cat " \"" frame "\"") "")))
+         (f6 (check-deferred-suite root wt env "zstd" "dropped second Zstd output" f5))
+         (_z (write-file zstd z)) (_restore (write-file sc src)))
+    f6))
+
+;; Generate a real additional suite, then remove it against the just-committed trusted registration.
+(def- suite-transition-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln")) (src (read-file sc))
+         (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
+         (spec "bench/verify/extra_roots.txt") (out "bench/verify/ExtraExtracted.lean")
+         (anchor "    (suite-entry \"asn1-checked\"")
+         (entry (cat "    (suite-entry \"extra\" \"roots\" \"-\"\n      (list \"" out "\")\n"
+                     "      (list \"lib/asn1_checked.aln\" \"" spec "\") nil)\n"))
+         (_sc (write-file sc (replace-once src anchor (cat entry anchor))))
+         (_tab (write-file table (cat (read-file table) "extra|roots|" spec "|-\n")))
+         (row (cat "ExtraExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n"))
+         (_spec (write-file (sh/path-join wt spec) row))
+         (gen (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib") sc
+                (list "--suite" "extra" "--update")))
+         (f0 (chk (and (fx= (at gen 0) 0) (sh/file-p (sh/path-join wt out))) "generate new candidate suite" fails))
+         (f0a (suite-defer-boundaries root wt env spec row (unused-suite-checks root wt env sc src entry f0)))
+         (f1 (suite-commit-check wt base env "add registered suite" "" f0a))
+         (added (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
+         (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify")))
+         (f2 (suite-commit-check wt added env "remove suite and registration" "" f1))
+         (_reset (git-in wt (list "reset" "--hard" "-q" base)))
+         (wire (sh/path-join wt "bench/verify/wire_checked/wire_roots.txt")) (raw (read-file wire))
+         (more (replace-once raw "wasm_checked,hpack_checked|" "wasm_checked,hpack_checked,str|"))
+         (_extend (write-file wire more))
+         (f3 (suite-commit-check wt base env "reject unregistered data-only import" "malformed roots row" f2))
+         (_reset2 (git-in wt (list "reset" "--hard" "-q" base)))
+         (_wire (write-file wire more))
+         (_comment (write-file sc (cat src "\n;; \"lib/str.aln\"\n")))
+         (r (candidate-run root wt env (list "--trusted-mode" "--trusted-scripts-dir" root "--files"
+                                            "bench/verify/check-lean-extraction.aln" "--files" "bench/verify/wire_checked/wire_roots.txt")))
+         (f3a (chk (audit-rejects-p r "malformed roots row") "comment-only watched import rejected" f3))
+         (_watch (write-file sc (replace-once src "\"lib/hpack_checked.aln\"" "\"lib/hpack_checked.aln\" \"lib/str.aln\"")))
+         (f4 (suite-commit-check wt base env "extend watched imports" "" f3a))
+         (_reset3 (git-in wt (list "reset" "--hard" "-q" base))))
+    f4))
+
+;; Verify the index and committed snapshot win over both a clean working copy and the runner's own tree.
+(def- snapshot-data-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((rel "bench/verify/extraction_manifest.txt") (path (sh/path-join wt rel)) (raw (read-file path))
+         (line "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n")
+         (dropped (replace-once raw line "")) (missing "missing suite: wire-checked")
+         (audit (list "--check-manifest")) (all (list "--all" "--update"))
+         (trust (list "--trusted-mode" "--trusted-scripts-dir" root))
+         (out (sh/path-join wt "bench/verify/zstd/ZstdFseExtracted.lean")) (old (read-file out))
+         (_mark (write-file out "-- do not update\n")) (_drop (write-file path dropped))
+         (r (candidate-run root wt env all))
+         (f1 (chk (and (audit-rejects-p r missing) (equal (read-file out) "-- do not update\n")
+                       (not (s/contains (combined-out r) "Updated ")))
+               "--all --update rejects missing wire-checked before writing even the first suite" fails))
+         (_restore (write-file out old))
+         (cases (list (vec dropped audit missing "--root audits candidate, not runner's neighboring manifest")
+                      (vec dropped (list "--files" rel) missing "--files validates candidate table")
+                      (vec dropped (append trust (list "--files" rel)) missing "trusted runner rejects missing candidate row")
+                      (vec (cat raw line) audit "duplicate or unknown suite" "duplicate manifest row rejected")
+                      (vec (replace-once raw line "wire-checked|imports\n") audit "malformed manifest row" "malformed manifest row rejected")
+                      (vec (replace-once raw "png_checked/png_roots.txt" "gif_checked/gif_roots.txt")
+                           (list "--suite" "png-checked") "does not watch" "png-checked cannot point at GIF roots")))
+         (f2 (bad-data-checks root wt env path raw cases f1))
+         (f3 (conflict-checks root wt env trust (list all (list "--suite" "codec" "--update")) f2))
+         (_link (sh/exec-cmd (list "ln" "-sf" (sh/path-join root rel) path) ""))
+         (f4 (chk (audit-rejects-p (candidate-run root wt env audit) "forbidden symlink on bench/verify/extraction_manifest.txt")
+               "candidate manifest cannot be a symlink to a valid table" f3))
+         (_unlink (sh/rm-rf path)) (_bad (write-file path dropped)) (_stage (git-in wt (list "add" rel)))
+         (_clean (write-file path raw))
+         (f5 (chk (audit-rejects-p (candidate-run root wt env (list "--staged")) missing)
+               "--staged rejects deleted row hidden by clean worktree" f4))
+         (f5a (conflict-checks root wt env trust (list (list "--staged") (list "--changed-from" base)) f5))
+         (pp (gate-run wt env (sh/path-join root "build/alien-run") (sh/path-join root "lib")
+               (sh/path-join root "tools/scripts/check_pre_push.aln") (list "--staged" "--trusted-ref" base)))
+         (f6 (chk (rejected-with-p pp missing) "trusted pre-push rejects staged manifest deletion" f5a))
+         (_drop2 (write-file path dropped))
+         (f7 (suite-commit-check wt base env "reject data-only suite deletion" missing f6))
+         (_hide (write-file path raw)))
+    (chk (audit-rejects-p (candidate-run root wt env (list "--changed-from" base)) missing)
+      "--changed-from rejects committed deletion hidden by clean worktree" f7)))
+
+;; Exercise the full CLI and isolate data mutations from other groups' git operations.
+(def- suite-data-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((modes (list (list "--self-test") (list "--suite" "codec") (list "--all") (list "--check-manifest")
+                     (list "--list") (list "--files" "docs/cli-and-tooling.md"))))
+    (->> fails
+      (mode-checks root wt env modes)
+      (roots-data-checks root wt env)
+      (registration-change-checks root wt env)
+      (suite-transition-checks root wt base env)
+      (snapshot-data-checks root wt base env))))
+
+;; R5 M1: deleting a sibling output or watched contract must never bypass registration consistency or suppress drift.
+(def- r5-m1-sibling-drift-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (src (read-file sc))
+         (frame-rel "bench/verify/zstd/ZstdFrameExtracted.lean")
+         (fse-rel "bench/verify/zstd/ZstdFseExtracted.lean")
+         (ctr-rel "bench/verify/zstd/ZstdSeqFrameContract.txt")
+         (fse-p (sh/path-join wt fse-rel))
+         (trust (list "--trusted-mode" "--trusted-scripts-dir" root))
+         (_sc1 (write-file sc (replace-once src (cat " \"" frame-rel "\"") "")))
+         (_rm1 (sh/rm-rf (sh/path-join wt frame-rel)))
+         (_dr1 (write-file fse-p (cat (read-file fse-p) "\n-- r5 m1 drift\n")))
+         (r-cm (candidate-run root wt env (append trust (list "--check-manifest"))))
+         (r-tg (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                             "--files" frame-rel "--files" fse-rel))))
+         (r-wk (candidate-run root wt env (append trust (list "--suite" "zstd"))))
+         (_st1 (git-in wt (list "add" "-A" "--" "bench/verify")))
+         (r-pp (gate-run wt env (sh/path-join root "build/alien-run") (sh/path-join root "lib")
+                 (sh/path-join root "tools/scripts/check_pre_push.aln") (list "--staged" "--trusted-ref" base)))
+         (_rs1 (git-in wt (list "reset" "--hard" "-q" base)))
+         (_sc2 (write-file sc (replace-once src (cat "\n            \"" ctr-rel "\"") "")))
+         (_rm2 (sh/rm-rf (sh/path-join wt ctr-rel)))
+         (_dr2 (write-file fse-p (cat (read-file fse-p) "\n-- r5 m1 watched drift\n")))
+         (r-wd (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                             "--files" ctr-rel "--files" fse-rel))))
+         (_rs2 (git-in wt (list "reset" "--hard" "-q" base))))
+    (->> fails
+      (chk (audit-rejects-p r-cm (cat "duplicate or unexpected output: " frame-rel))
+        "R5 M1: trusted --check-manifest rejects deleted Zstd sibling left in zstd_roots.txt")
+      (chk (audit-rejects-p r-tg (cat "duplicate or unexpected output: " frame-rel))
+        "R5 M1: trusted targeted run rejects deleted Zstd sibling + surviving drift")
+      (chk (audit-rejects-p r-wk (cat "duplicate or unexpected output: " frame-rel))
+        "R5 M1: trusted --suite zstd worker rejects candidate/roots mismatch")
+      (chk (rejected-with-p r-pp (cat "duplicate or unexpected output: " frame-rel))
+        "R5 M1: staged check_pre_push rejects deleted Zstd sibling + surviving drift")
+      (chk (audit-rejects-p r-wd "stale or hand-edited")
+        "R5 M1: deleting a watched contract never skips suite or suppresses surviving sibling drift"))))
+
+;; R5 M2 + M3 + L1: role-specific candidate inventories, candidate-only missing manifest row, and shadowed tables.
+(def- r5-m2-m3-l1-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (src (read-file sc))
+         (trust (list "--trusted-mode" "--trusted-scripts-dir" root))
+         ;; M2: proof-only Lean output and proof-only check script must never authorize [TRUST-DEFER].
+         (orphan "bench/verify/gif_checked/OrphanExtracted.lean")
+         (rogue "bench/verify/check-rogue-extraction.aln")
+         (_wo (write-file (sh/path-join wt orphan) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wr (write-file (sh/path-join wt rogue) "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
+         (gif-prf "\"bench/verify/gif_checked/GifCheckedProof.lean\"")
+         (_sc-m2 (write-file sc (replace-once src gif-prf (cat gif-prf " \"" orphan "\" \"" rogue "\""))))
+         (r-m2 (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                             "--files" orphan "--files" rogue))))
+         (o-m2 (combined-out r-m2))
+         (_rs-m2 (progn (sh/rm-rf (sh/path-join wt orphan)) (sh/rm-rf (sh/path-join wt rogue))
+                        (write-file sc src)))
+         ;; M3: candidate-only suite missing its extraction_manifest.txt row must fail closed.
+         (spec "bench/verify/extra_roots.txt")
+         (out "bench/verify/ExtraExtracted.lean")
+         (anchor "    (suite-entry \"asn1-checked\"")
+         (entry (cat "    (suite-entry \"extra\" \"roots\" \"-\"\n      (list \"" out "\")\n"
+                     "      (list \"lib/asn1_checked.aln\" \"" spec "\") nil)\n"))
+         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wes (write-file (sh/path-join wt spec) (cat "ExtraExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n")))
+         (_sc-m3 (write-file sc (replace-once src anchor (cat entry anchor))))
+         (r-m3a (candidate-run root wt env (append trust (list "--check-manifest"))))
+         (r-m3b (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))
+         (_rs-m3 (progn (sh/rm-rf (sh/path-join wt out)) (sh/rm-rf (sh/path-join wt spec)) (write-file sc src)))
+         ;; L1: shadowed top-level table (public def or different return type) must grant zero deferrals.
+         (shd "bench/verify/gif_checked/ShadowExtracted.lean")
+         (_wsh (write-file (sh/path-join wt shd) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (with-reg (add-registration src (cat "(rv-entry \"shadow\" \"ShadowExtracted\" \"" shd "\" nil nil \"\")")))
+         (_sc-l1a (write-file sc (cat with-reg "\n(def manifest-formats () -> (list CheckEntry) nil)\n")))
+         (r-l1a (candidate-run root wt env (append trust (list "--check-manifest"))))
+         (_sc-l1b (write-file sc (cat with-reg "\n(def- manifest-formats () -> any nil)\n")))
+         (r-l1b (candidate-run root wt env (append trust (list "--check-manifest"))))
+         (_rs-l1 (progn (sh/rm-rf (sh/path-join wt shd)) (git-in wt (list "reset" "--hard" "-q" base)))))
+    (->> fails
+      (chk (and (audit-rejects-p r-m2 (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " orphan))
+                (s/contains o-m2 (cat "uncovered extraction check script (add to check-lean-extraction.aln): " rogue))
+                (not (s/contains o-m2 "[TRUST-DEFER] newly registered")))
+        "R5 M2: proof-only Lean output and check script cannot authorize extraction deferrals")
+      (chk (and (audit-rejects-p r-m3a "missing suite: extra")
+                (audit-rejects-p r-m3b "missing suite: extra"))
+        "R5 M3: candidate-only suite missing its extraction_manifest.txt row fails closed")
+      (chk (and (audit-rejects-p r-l1a (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " shd))
+                (audit-rejects-p r-l1b (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " shd)))
+        "R5 L1: shadowed top-level table (def or other return type) grants zero deferrals"))))
+
+;; R5 M4 + L2: duplicate registration IDs fail before any write/extraction; mode/flags tamper fails closed.
+(def- r5-m4-l2-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (src (read-file sc))
+         (runner (sh/path-join wt "build/alien-run"))
+         (lib-dir (sh/path-join wt "lib"))
+         (gif-out (sh/path-join wt "bench/verify/gif_checked/GifCheckedExtracted.lean"))
+         (sentinel "-- r5 m4 do not overwrite\n")
+         (dup-gif (cat "(suite-entry \"gif-checked\" \"roots\" \"-\""
+                       " (list \"bench/verify/gif_checked/GifCheckedExtracted.lean\")"
+                       " (list \"lib/gif_checked.aln\" \"bench/verify/gif_checked/gif_roots.txt\") nil)"))
+         (_wdup (write-file sc (add-registration src dup-gif)))
+         (_wgif (write-file gif-out sentinel))
+         (r-m4a (gate-run wt env runner lib-dir sc (list "--root" wt "--suite" "gif-checked" "--update")))
+         (r-m4b (gate-run wt env runner lib-dir sc (list "--root" wt "--all" "--update")))
+         (r-m4c (gate-run wt env runner lib-dir sc (list "--root" wt "--suite" "gif-checked")))
+         (r-m4d (gate-run wt env runner lib-dir sc (list "--root" wt "--files" "lib/gif_checked.aln")))
+         (kept (equal (read-file gif-out) sentinel))
+         (_rs-m4 (git-in wt (list "reset" "--hard" "-q" base)))
+         ;; L2: changing ogg-checked from typed to - in extraction_manifest.txt without runner update fails closed.
+         (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
+         (raw (read-file table))
+         (ogg-old "ogg-checked|roots|bench/verify/ogg_checked/ogg_roots.txt|typed")
+         (ogg-new "ogg-checked|roots|bench/verify/ogg_checked/ogg_roots.txt|-")
+         (trust (list "--trusted-mode" "--trusted-scripts-dir" root))
+         (_wt1 (write-file table (replace-once raw ogg-old ogg-new)))
+         (r-l2a (candidate-run root wt env (list "--check-manifest")))
+         (r-l2b (candidate-run root wt env (list "--suite" "ogg-checked")))
+         (r-l2c (candidate-run root wt env (append trust (list "--files" "bench/verify/extraction_manifest.txt"))))
+         (_sc-cmt (write-file sc (cat src "\n;; unrelated edit\n")))
+         (r-l2d (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                               "--files" "bench/verify/extraction_manifest.txt"))))
+         (_sc-ogg (write-file sc (replace-once src "(suite-entry \"ogg-checked\" \"roots\" \"typed\""
+                                   "(suite-entry \"ogg-checked\" \"roots\" \"-\"")))
+         (r-l2e (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                               "--files" "bench/verify/extraction_manifest.txt"))))
+         (_wt2 (write-file table raw))
+         (r-l2f (candidate-run root wt env (append trust (list "--check-manifest"))))
+         (_rs-l2 (git-in wt (list "reset" "--hard" "-q" base))))
+    (->> fails
+      (chk (and kept
+                (audit-rejects-p r-m4a "duplicate manifest check id: gif-checked")
+                (audit-rejects-p r-m4b "duplicate manifest check id: gif-checked")
+                (audit-rejects-p r-m4c "duplicate manifest check id: gif-checked")
+                (audit-rejects-p r-m4d "duplicate manifest check id: gif-checked"))
+        "R5 M4: duplicate registration ID fails closed across --suite/--all/--update/--files before any write")
+      (chk (and (audit-rejects-p r-l2a "mode/flags mismatch")
+                (audit-rejects-p r-l2b "mode/flags mismatch")
+                (audit-rejects-p r-l2c "mode/flags mismatch")
+                (audit-rejects-p r-l2d "mode/flags mismatch"))
+        "R5 L2: silent mode/flags tamper in extraction_manifest.txt fails closed in normal and trusted modes")
+      (chk (and (fx= (at r-l2e 0) 0) (s/contains (combined-out r-l2e) "[TRUST-DEFER] ogg-checked:")
+                (audit-rejects-p r-l2f "mode/flags mismatch"))
+        "R5 L2: explicit candidate suite-entry mode/flags change defers only when manifest matches"))))
+
+;; R6 M3: nullary helper resolution in suite-entry and fail-closed edited candidate AST validation.
+(def- r6-m3-helper-and-failclosed-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (src (read-file sc))
+         (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
+         (raw-tab (read-file table))
+         (trust (list "--trusted-mode" "--trusted-scripts-dir" root))
+         (runner (sh/path-join wt "build/alien-run"))
+         (lib-dir (sh/path-join wt "lib"))
+         ;; (a) Candidate-only suite whose outputs/watched come from valid nullary helpers.
+         (spec "bench/verify/extra_helper_roots.txt")
+         (out "bench/verify/ExtraHelperExtracted.lean")
+         (anchor "    (suite-entry \"asn1-checked\"")
+         (helpers (cat "\n(def- extra-outs () -> (list str) (list \"" out "\"))\n"
+                       "(def- extra-watch () -> (list str) (append (list \"lib/asn1_checked.aln\") (list \"" spec "\")))\n"))
+         (entry "    (suite-entry \"extra\" \"roots\" \"-\" (extra-outs) (extra-watch) nil)\n")
+         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wes (write-file (sh/path-join wt spec) (cat "ExtraHelperExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n")))
+         (_wsc-a (write-file sc (cat (replace-once src anchor (cat entry anchor)) helpers)))
+         (r-a-trust (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))
+         (r-a-local (gate-run wt env runner lib-dir sc (list "--root" wt "--check-manifest")))
+         (_wtab (write-file table (cat raw-tab "extra|roots|" spec "|-\n")))
+         (r-a-pass (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"
+                                                                  "--files" "bench/verify/extraction_manifest.txt"))))
+         (_rs-a (progn (sh/rm-rf (sh/path-join wt out)) (sh/rm-rf (sh/path-join wt spec))
+                       (write-file table raw-tab) (write-file sc src)))
+         ;; (b) Edited candidate runner whose registration AST is malformed or unsupported must fail closed.
+         (_wsc-b1 (write-file sc (cat src "\n(unclosed-candidate-form\n")))
+         (r-b1 (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))
+         (bad-entry "    (suite-entry \"extra\" \"roots\" \"-\" (dynamic-outs \"x\") (list \"lib/asn1_checked.aln\") nil)\n")
+         (_wsc-b2 (write-file sc (replace-once src anchor (cat bad-entry anchor))))
+         (r-b2-files (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))
+         (r-b2-suite (candidate-run root wt env (append trust (list "--suite" "wire-checked"))))
+         (_rs-b (git-in wt (list "reset" "--hard" "-q" base)))
+         (ast-err "candidate check-lean-extraction.aln registration AST invalid or unsupported"))
+    (->> fails
+      (chk (and (audit-rejects-p r-a-trust "missing suite: extra")
+                (audit-rejects-p r-a-local "missing suite: extra"))
+        "R6 M3(a1): nullary helper suite-entry without manifest row fails closed with missing suite: extra (trusted == local)")
+      (chk (and (fx= (at r-a-pass 0) 0) (s/contains (combined-out r-a-pass) "[TRUST-DEFER]"))
+        "R6 M3(a2): nullary helper suite-entry passes trusted --files once valid manifest row is present")
+      (chk (and (audit-rejects-p r-b1 ast-err)
+                (audit-rejects-p r-b2-files ast-err)
+                (audit-rejects-p r-b2-suite ast-err))
+        "R6 M3(b): edited candidate with malformed or unsupported registration AST fails closed (no silent fallback to base)"))))
+
+;; Run R5/R6 surgical hardening regressions in dedicated group g8 (keeps g7 well under timeout).
+(def- run-r5-hardening-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (->> fails
+    (r5-m1-sibling-drift-checks root wt base env)
+    (r5-m2-m3-l1-checks root wt base env)
+    (r5-m4-l2-checks root wt base env)
+    (r6-m3-helper-and-failclosed-checks root wt base env)))
 
 ;; Dispatch one isolated fixture group inside parent-owned temp dir td (`git clone --shared`, zero .git races).
 (def- run-single-group ((root str) (runner str) (no-lean-env (list (pair str (? str)))) (grp str) (td str))
@@ -1684,8 +2159,9 @@
                    ((equal grp "g3") (run-round3-hardening-checks wt base-sha runner no-lean-env f0))
                    ((equal grp "g4") (run-round4-hardening-checks wt base-sha runner no-lean-env f0))
                    ((equal grp "g5") (run-round4-isolation-checks root wt base-sha runner no-lean-env f0))
-                   ((equal grp "g6")
-                    (run-g6-checks root wt base-sha runner no-lean-env f0))
+                   ((equal grp "g6") (run-g6-checks root wt base-sha runner no-lean-env f0))
+                   ((equal grp "g7") (suite-data-checks root wt base-sha no-lean-env f0))
+                   ((equal grp "g8") (run-r5-hardening-checks root wt base-sha no-lean-env f0))
                    (t (chk nil (cat "unknown test group: " grp) f0)))))
         f1))))
 
@@ -1715,13 +2191,13 @@
         (cons (vec g (list runner "--lib-dir" lib-dir self-sc "--group" g "--td" (sh/path-join base-td g))
                    envp root 600) acc)))))
 
-;; Run all 6 independent worktree fixture groups 3-way parallel under parent-owned sh/with-temp-dir cleanup.
+;; Run independent worktree fixture groups 3-way parallel under parent-owned sh/with-temp-dir cleanup.
 (def- run-tamper-checks ((root str) (runner str) (no-lean-path str) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((self-sc (sh/path-join root "tests/tooling/test_lean_extraction_gate.aln"))
          (lib-dir (sh/path-join root "lib"))
          (envp (list (cons "PATH" no-lean-path)))
-         (grps (list "g1" "g2" "g3" "g4" "g5" "g6")))
+         (grps (list "g1" "g2" "g3" "g4" "g5" "g6" "g7" "g8")))
     (sh/with-temp-dir "alien-lean-gate-"
       (lambda (base-td)
         (let* ((specs (build-group-specs grps runner lib-dir self-sc base-td envp root nil))
@@ -1734,7 +2210,7 @@
     (car (cdr rest))
     fallback))
 
-;; Entrypoint for the Lean extraction-drift gate regression test suite (supports internal `--group <g1..g6> --td <dir>`).
+;; Entrypoint for the Lean extraction-drift gate regression test suite (supports internal `--group <g1..g8> --td <dir>`).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (script-p (sh/getenv "ALIEN_SCRIPT_PATH"))

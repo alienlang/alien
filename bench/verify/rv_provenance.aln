@@ -645,7 +645,8 @@
            (gw0 (put (put (put (put (map) "Makefile" t) "bench/verify/run_verify.aln" t)
                           "bench/verify/verif_targets.aln" t)
                      "bench/verify/check-lean-extraction.aln" t))
-           (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0))))
+           (gw0b (put gw0 "bench/verify/extraction_manifest.txt" t))
+           (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0b))))
       (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines)))
 
   ;; True iff rel is a genuine mechanically generated extraction output, prelude, or emitted certificate:

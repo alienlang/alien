@@ -222,7 +222,7 @@ Loop contract (roots 6, 11, 15): `(requires (and (>= idx 0) (<= idx n-toks))) (d
 
 ### 5.3 Lean 4.36.0 Formal Proof & 14-Mutant Semantic Gate Plan (`bench/verify/codec/`)
 
-[`bench/verify/codec/CodecEmitProof.lean`](../../../bench/verify/codec/CodecEmitProof.lean) is `Init`-only, `0 sorry` / `0 sorryAx`, 100% `#print axioms` audited via `./bench/verify/run_verify.aln`, drift-checked by [`bench/verify/codec/check-codec-extraction.aln`](../../../bench/verify/codec/check-codec-extraction.aln) (like [`bench/verify/zstd/check-zstd-extraction.aln`](../../../bench/verify/zstd/check-zstd-extraction.aln)), and wired into `Makefile` (`verify-codec` and `verify:`):
+[`bench/verify/codec/CodecEmitProof.lean`](../../../bench/verify/codec/CodecEmitProof.lean) is `Init`-only, `0 sorry` / `0 sorryAx`, 100% `#print axioms` audited via `./bench/verify/run_verify.aln`, drift-checked by [`check-lean-extraction.aln --suite codec`](../../../bench/verify/check-lean-extraction.aln) (like [`check-lean-extraction.aln --suite zstd`](../../../bench/verify/check-lean-extraction.aln)), and wired into `Makefile` (`verify-codec` and `verify:`):
 
 - **Core (explicit `0 <= b < 256` and `aIn61` hypotheses):** `extracted_check_lit_span_iff`, `extracted_check_match_meta_iff`.
   - `extracted_bytes_match_periodic_exact` (given `0 <= pos`, `1 <= dist <= pos`, `0 <= rem`, `pos + rem <= src.length`, `codec_emit_bytes_match_at_p_typed src pos dist rem = true`: `src[pos + k] = src[pos + k - dist]` for `0 <= k < rem`, and by strong induction on `k`, `copyMatchBytewise` reproduces `src[0..pos + rem)` incl. overlapping RLE `1 <= dist < rem`).
