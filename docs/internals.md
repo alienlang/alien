@@ -812,7 +812,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals live in **immortal read-only memory** (`0` static const roots scanned during GC).
-  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1725) walks graphs iteratively with an explicit worklist in O(1) native stack.
+  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1714) walks graphs iteratively with an explicit worklist in O(1) native stack.
 - A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init;
   if the process is already multicore (parallel compile),
   [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L725) freezes them into the perm heap before
@@ -822,7 +822,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 ### Init Prefix and Static Quote Images
 
-Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1925)).
+Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1914)).
 It stays resident in every process, setting the startup time and memory floor of `alien-compiler`, the compile daemon, and JIT hosts.
 
 - **Static quote DAG images (x86-64 ELF64, Win64 COFF, Linux AArch64 ELF64, and Apple Silicon Mach-O 64)**:
@@ -850,9 +850,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1783)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1828)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1796) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1841) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -867,7 +867,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Pages are touched
   on demand; only programs whose startup prefaults the nursery (compiler-sized static quote images of 64Ki+
   cells, a large init program, or 4+ MiB of constants) also prefault its growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1866)). A compile run (`--out-elf` or
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1911)). A compile run (`--out-elf` or
   `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L639)) starts with the whole
   nursery, since it allocates tens of MiB anyway, and a Tier-1 sandbox lifts the soft limit on entry.
 - **Fork-join pool workers**: **`16 MiB`** `MAP_NORESERVE` nursery (capped by `--gc-size`) starting at a
@@ -885,7 +885,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`256 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1248): single-threaded normal cap of 32
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1275): single-threaded normal cap of 32
   slabs / `<= 72 MiB` and mixed cap `<= 128 MiB` when holding at most one oversized slab in
   `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 64 slabs / `<= 193 MiB` static multicore
   still capped at one oversized slab; supporting best-fit `[need, 2 * need]` reuse for arena slabs with
@@ -895,7 +895,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap (`72 MiB` single-threaded,
   `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS major sweep does
   not perform that drain), or Linux `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1322) allocates non-moving slabs
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1349) allocates non-moving slabs
   directly both for `pmap-vec` workers (`1..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE`, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take`
   in `rt_w2p_xfer_pack_opt`, O(1) for a sole slab and O(cap) reindex when other holds remain, and hold
@@ -903,10 +903,10 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   regular-thread pointer-free leaves `>= 12 MiB` (exact page-aligned `rt_w1s_los_map_bytes` slabs reused
   from `rt_slab_pool`, opting out ACR actors/workers/native main via `TC+122888`/`TC+122904`/`TC+123000` so
   linear-send `mremap(MREMAP_DONTUNMAP)` stays zero-copy; `read-file` snapshots and packed typed vectors use
-  2 MiB-aligned Linux x86-64 VMAs above `8 MiB + 16 KiB` with interior object-bounded `MADV_HUGEPAGE`,
-  exact-object batched `MADV_POPULATE_WRITE` on fresh Linux x86-64 packed vectors `<= 68 MiB`, OS-zero
-  elision on fresh `mmap`, header bit 1 + fail-closed `TC+73936` inline FBIP writability checks, adaptive
-  `max(24 MiB, (old_live + surviving_los) / 2)` / 128-slab major-GC pressure where
+  2 MiB-aligned Linux VMAs (x86-64 and AArch64) above `8 MiB + 16 KiB` with interior object-bounded
+  `MADV_HUGEPAGE`, exact-object batched `MADV_POPULATE_WRITE` on fresh Linux x86-64 packed vectors `<= 68 MiB`,
+  OS-zero elision on fresh `mmap`, header bit 1 + fail-closed `TC+73936` inline FBIP writability checks,
+  adaptive `max(24 MiB, (old_live + surviving_los) / 2)` / 128-slab major-GC pressure where
   `surviving_los = max(0, TC[69992] - TC[69704])` trading up to half of surviving LOS in dead slabs for
   fewer major GCs, and one non-fatal zero-mmap LOS-only sweep retry on `mmap` OOM for both regular threads
   and pool workers when held slabs exist so live-only misses fall back cleanly to heap allocation).

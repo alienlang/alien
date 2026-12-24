@@ -310,34 +310,26 @@
     (parse-s "rt_w1s_grow_buf" (($x7 old_p used cap other_cap)) (i64) (attrs noguard)
       "(routine\"rt_w1s_grow_buf\"(($x7 old_p used cap other_cap))i64(let((ncap i64(if(and(== cap 2048)(!=(tc-load sandbox)2))65536(shl cap 1))))($x14(<=
   ncap 0)-1)(if(==(tc-load sandbox)2)($x8(tc(tc-load base)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc
-  336)0))($x14(u> used_sb mlft)-2)($x9(rem(- mlft used_sb))($x9(old_m(if(> cap 2048)cap 0))($x14(or(u> ncap rem)(u> old_m(- rem ncap))(u> other_cap(-(- rem ncap)old_m)))-2)))))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0)))($x14(<= nbuf 0)-1)(if(> used 0)(
+  336)0))($x14(u> used_sb mlft)-2)($x9(rem(- mlft used_sb))($x9(old_m(if(> cap 2048)cap 0))($x14(or(u> ncap rem)(u> old_m(- rem ncap))(u> other_cap(-(- rem ncap)old_m)))-2)))))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0)))($x14(<= nbuf 0)-1)(impl(linux-kernel(if(u>= ncap 2097152)(call-void\"rt_w1s_thp_hint\"nbuf ncap 0)))(portable(progn)))(if(> used 0)(
   memcpy(i64->ptr nbuf)(i64->ptr old_p)used))(if(> cap 2048)(sys-void munmap old_p cap))(ret nbuf))))")
     (parse-s "rt_w1s_read_stream" ((fd i64)) (val) nil
       "(routine\"rt_w1s_read_stream\"((fd i64))->(val)(let((tc i64(tc-load base))(sbuf ptr(alloca 4096))(lb ptr(
-  alloca 8))(off i64 0))($x45(+ tc 65520)0(+ fd 1))($x8(sb_i(ptr->i64 sbuf)lb_i(ptr->i64 lb))(while(< off 4096)
-  ($x9(rc(sys read fd(+ sb_i off)(- 4096 off)))(if(== rc -4)(continue))($x11(< rc 0)($x45(+ tc 65520)0 0)(
-  sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))($x11(== rc 0)($x45(+ tc 65520)0 0)(sys-void close
-  fd)(if(== off 0)(ret(data\"rt_d_empty\"))(ret(call\"rt_w1s_str_from_buf\"sb_i off))))($x23 off rc)))(let((
-  pr0 i64 -4))(while(== pr0 -4)(set! pr0(sys read fd lb_i 1)))($x11(< pr0 0)($x45(+ tc 65520)0 0)(sys-void
-  close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))($x11(== pr0 0)($x45(+ tc 65520)0 0)(sys-void close fd)(ret(
-  call\"rt_w1s_str_from_buf\"sb_i off))))($x9(cap 65536 m(call\"rt_w1s_mmap_anon\"65536 0))($x11(<= m 0)($x45(+
-  tc 65520)0 0)(sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))($x45(+ tc 88)0 m)($x45(+ tc 312)0 cap
-  )(memcpy(i64->ptr m)sbuf off)(store i8(i64->ptr(+ m off))0(load i8 lb 0))($x23 off 1)(while(== 1 1)(if(== off
-  cap)(let((pr i64(sys read fd lb_i 1)))(if(== pr -4)(continue))($x11(< pr 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0
-  0)($x45(+ tc 65520)0 0)(sys-void munmap m cap)(sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))(if(
-  == pr 0)(break))($x11(>= cap 67108864)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void
-  munmap m cap)(sys-void close fd)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_rf_toolarge\"))(ret(nil)))($x9(ncap
-  (shl cap 1))(if(==(tc-load sandbox)2)($x8(used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u>
-  used_sb mlft)(u> ncap(- mlft used_sb)))($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void
-  munmap m cap)(sys-void close fd)(call-void\"rt_sandbox_mem_err\")(ret(nil)))))($x9(nb(call\"rt_w1s_mmap_anon\"
-  ncap 0))($x11(<= nb 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m cap)(
-  sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))(memcpy(i64->ptr nb)(i64->ptr m)off)(store i8(
-  i64->ptr(+ nb off))0(load i8 lb 0))($x45(+ tc 88)0 nb)($x45(+ tc 312)0 ncap)(sys-void munmap m cap)(set! m nb
-  )(set! cap ncap)($x23 off 1)))))($x8(rem(- cap off)chunk(if(> rem 262144)262144 rem)rc(sys read fd(+ m off)
-  chunk))(if(== rc -4)(continue))($x11(< rc 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(
-  sys-void munmap m cap)(sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))(if(== rc 0)(break))($x23 off
-  rc)))($x45(+ tc 65520)0 0)(sys-void close fd)(let((s val(call\"rt_w1s_str_from_buf\"m off)))($x45(+ tc 88)0 0
-  )($x45(+ tc 312)0 0)(sys-void munmap m cap)(ret s))))))")))
+  alloca 8))(off i64 0)(err i64 0)(m i64 0))($x45(+ tc 65520)0(+ fd 1))($x8(sb_i(ptr->i64 sbuf)lb_i(ptr->i64
+  lb))(while(< off 4096)($x9(rc(sys read fd(+ sb_i off)(- 4096 off)))(if(== rc -4)(continue))($x11(< rc 0)(
+  set! err 1)(break))($x11(== rc 0)(set! err -1)(break))($x23 off rc)))($x11(== err 0)(let((pr0 i64 -4))(
+  while(== pr0 -4)(set! pr0(sys read fd lb_i 1)))(if(< pr0 0)(set! err 1)(if(== pr0 0)(set! err -1)(progn(
+  set! m(call\"rt_w1s_mmap_anon\"65536 0))($x15(<= m 0)err 1))))))($x11(!= err 0)($x45(+ tc 65520)0 0)(
+  sys-void close fd)($x11(> err 0)(call-void\"rt_w1s_io_err\")(ret(nil)))($x14(== off 0)(data\"rt_d_empty\"))(
+  ret(call\"rt_w1s_str_from_buf\"sb_i off)))($x9(cap 65536)($x45(+ tc 88)0 m)($x45(+ tc 312)0 cap)(memcpy(i64->ptr m)sbuf off)(store i8(i64->ptr(+ m off))0
+  (load i8 lb 0))($x23 off 1)(while(== 1 1)(if(== off cap)(let((pr i64(sys read fd lb_i 1)))(if(== pr -4)(
+  continue))($x11(< pr 0)(set! err 1)(break))(if(== pr 0)(break))($x11(>= cap 67108864)(set! err 2)(break))(
+  $x9(ncap(shl cap 1))(if(==(tc-load sandbox)2)($x8(used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))(
+  $x11(or(u> used_sb mlft)(u> ncap(- mlft used_sb)))(set! err 3)(break))))($x9(nb(call\"rt_w1s_mmap_anon\"ncap
+  0))($x11(<= nb 0)(set! err 1)(break))(impl(linux-kernel(if(u>= ncap 2097152)(call-void\"rt_w1s_thp_hint\"nb
+  ncap 0)))(portable(progn)))(memcpy(i64->ptr nb)(i64->ptr m)off)(store i8(i64->ptr(+ nb off))0(load i8 lb 0))
+  ($x45(+ tc 88)0 nb)($x45(+ tc 312)0 ncap)(sys-void munmap m cap)(set! m nb)(set! cap ncap)($x23 off 1)))))($x8
+  (rem(- cap off)chunk(if(> rem 262144)262144 rem)rc(sys read fd(+ m off)chunk))(if(== rc -4)(continue))($x11(
+  < rc 0)(set! err 1)(break))(if(== rc 0)(break))($x23 off rc)))($x11(!= err 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m cap)(sys-void close fd)(if(== err 2)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_rf_toolarge\"))(if(== err 3)(call-void\"rt_sandbox_mem_err\")(call-void\"rt_w1s_io_err\")))(ret(nil)))($x45(+ tc 65520)0 0)(sys-void close fd)(let((s val(call\"rt_w1s_str_from_buf\"m off)))($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap m cap)(ret s))))))")))
 
 ;; Builds the shared Apple PAL stat copy block for `rt_w1s_stat_fd` and `rt_w1s_stat_path`.
 (def- xa-air-rt-w1s-apple-stat-arm (call-expr)
