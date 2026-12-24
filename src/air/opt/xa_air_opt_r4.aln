@@ -1297,15 +1297,9 @@
                (nm1 (if holds-ne (put ne-m (cat vn (cat ":" (number-to-string kv))) t) ne-m)))
           (xa-air-r4jt-facts p blocks idom pred-cnt def-m inst-tgts em1 nm1 (fx- fuel 1)))))))
 
-;; Zero-alloc check whether any operand in worklist `wl` references a var in `dset`.
+;; Check whether any operand in `wl` (incl. `imm-fact` `len-of`/`len-lin`) hits `dset`.
 (def- xa-air-r4jt-ops-hit-p (wl dset) -> bool
-  (if (null wl) nil
-    (let* ((a (car wl)) (rem (cdr wl)) (tg (xa-air-v-op-tag a)))
-      (cond
-        ((and (eq tg 'var) (has dset (xa-air-v-op-arg1 a))) t)
-        ((eq tg 'blk-ref) (let ((as (xa-air-v-op-arg2 a))) (xa-air-r4jt-ops-hit-p (if (null rem) as (xa-rev-prepend as rem)) dset)))
-        ((eq tg 'sw-arm) (xa-air-r4jt-ops-hit-p (cons (nth 2 a) rem) dset))
-        (t (xa-air-r4jt-ops-hit-p rem dset))))))
+  (pairp (xa-air-opt-ops-hit-b wl dset -1)))
 ;; Zero-alloc check whether any instruction in `iv[i..n)` references a var in `dset`.
 (def- xa-air-r4jt-iv-hit-p ((iv vec) (i i64) (n i64) dset) -> bool
   (cond
