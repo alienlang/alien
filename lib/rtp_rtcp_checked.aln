@@ -1,0 +1,705 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 3550 / RFC 8285 / RFC 5761 RTP + RTCP
+;;; Compound Packet & Header-Extension Checked Validator and Canonical
+;;; RFC 3550 RTP v2 Packet Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest Scope: validates RFC 3550 RTP v2 headers, CSRC lists, RFC 8285 one-byte
+;;; (0xBEDE, with 0x00 pad skip and immediate stop on ID=15 or ID=0 with non-zero
+;;; length nibble) and two-byte (0x1000..0x100F appbits) header extensions, opaque
+;;; RFC 3550 extensions, RTP padding with anti-underflow and optional zero-byte
+;;; checks, RFC 5761 RTP/RTCP auto-demuxing (192..223 RTCP window, forced
+;;; RTP-FLAG-RFC5761-MUX on auto-demux RTP branch; dedicated rtp-validate-into
+;;; honors caller's RTP-FLAG-RFC5761-MUX bit directly; rtp-encode-into emits
+;;; ordinary RTP without mux-policy filtering), and RFC 3550 / RFC 4585 / RFC 3611
+;;; / RFC 5760 RTCP compound packets:
+;;;   - Sub-block / format-specific checks: SR (200), RR (201), SDES (202 chunks,
+;;;     TLV items, non-empty CNAME under strict compound, END + 32-bit zero
+;;;     alignment relative to packet start), BYE (203 SSRCs + optional reason with
+;;;     exact 32-bit aligned extent and unconditional null alignment octets),
+;;;     XR (207 generic 32-bit-aligned report-block bounds starting at cur+8;
+;;;     per-BT XR internal payloads are not walked), RTPFB Generic NACK (205
+;;;     FMT=1, >= 16 B), and RSI (209 framing-envelope minimum >= 20 B; RSI
+;;;     sub-reports are not walked).
+;;;   - Envelope-only minimum header framing: APP (204, >= 12 B), PSFB (206,
+;;;     >= 12 B), other RTPFB FMTs (205 FMT!=1, >= 12 B), and AVB (208, >= 8 B).
+;;; SRTP cryptography, media payload decoding, and jitter-buffer reordering remain
+;;; out of scope.
+;;; RTCP Error-Code Precedence: -1 (args/span/flags/caps/short meta) -> -2 (short
+;;; < 4 B) -> -3 (first sub-packet version != 2) -> -11 (O(1) preflight slen >
+;;; max-payload, covering whole RTCP datagram) -> compound loop (-10/-7/-3/-8/-6/-9).
+;;; Vulnerability Classes Rejected: RTP/RTCP version spoofing, truncated headers,
+;;; CSRC list OOB overread, RFC 5761 mux PT ambiguity (64..95), forbidden/truncated/
+;;; oversized RTP header extensions, RFC 8285 one-byte/two-byte extension element
+;;; overrun and element-count storms, RTP/RTCP padding underflow (pad_len == 0 or
+;;; pad_len > body), non-4-byte-aligned RTCP padding, non-zero padding bytes,
+;;; unknown RTCP payload types, RTCP packet length overrun and trailing partial bytes,
+;;; RTCP SR/RR report-block buffer overread, RFC 3550 s6.1 compound violations
+;;; (non-SR/RR first packet, missing SDES CNAME, padding on non-final packet),
+;;; malformed SDES chunks/TLV items/missing END/non-zero alignment padding, malformed
+;;; BYE/APP/RTPFB/PSFB/XR sub-blocks, RTCP compound sub-packet storms, payload-cap
+;;; overflow, and encoder dst overflow.
+;;; Flags (0..31):
+;;;   0  = RTP-FLAG-NONE
+;;;   1  = RTP-FLAG-RFC5761-MUX          (reject RTP PT 64..95 per RFC 5761)
+;;;   2  = RTP-FLAG-FORBID-EXTENSIONS    (reject RTP X == 1 header extensions)
+;;;   4  = RTP-FLAG-FORBID-PADDING       (reject RTP/RTCP P == 1 padding)
+;;;   8  = RTP-FLAG-FORBID-NONZERO-PAD   (require zero bytes before final pad_len byte)
+;;;   16 = RTP-FLAG-STRICT-RTCP-COMPOUND (RFC 3550 s6.1: first SR/RR, SDES CNAME, P last)
+;;; Error codes (-1..-12; validator success returns 1 RTP or 2 RTCP, never 0):
+;;;   1   valid RTP (meta[0] = 1; rtp-rtcp-valid? iff rc >= 0)
+;;;   2   valid RTCP (meta[0] = 2; meta[7] = whole RTCP datagram length slen)
+;;;   -1  bad arguments, span, flags (> 31), caps, or short meta (< 10 cleared to -1)
+;;;   -2  truncated packet (< 12 B for RTP or < 4 B for RTCP)
+;;;   -3  invalid RTP/RTCP version (!= 2)
+;;;   -4  invalid RTP CSRC list bounds (12 + 4*CC > slen), RFC 3550 s12 reserved PT
+;;;       72..73, or forbidden RFC 5761 PT 64..95 (when RTP-FLAG-RFC5761-MUX is set)
+;;;   -5  malformed/truncated/forbidden RTP header extension or RFC 8285 overrun
+;;;   -6  invalid/underflow/forbidden/non-zero RTP or RTCP padding
+;;;   -7  unknown RTCP PT (< 200 or > 209, including 192..199 and 210..223 in auto-demux),
+;;;       RTCP length overrun, or trailing partial bytes
+;;;   -8  malformed RTCP SR/RR report-block bounds or RFC 3550 s6.1 compound violation
+;;;       (including missing non-empty SDES CNAME under strict compound mode)
+;;;   -9  malformed RTCP SDES chunk/item, BYE (incl. trailing bytes / non-zero null
+;;;       alignment), APP, RTPFB/PSFB (incl. FMT=1 < 16 B), XR, AVB, or RSI (< 20 B)
+;;;  -10  RTCP compound sub-packet count exceeds max-rtcp-pkts
+;;;  -11  RTP payload length or whole RTCP datagram length slen exceeds max-payload
+;;;  -12  encoder invalid arguments or dst too small (rtp-encode-into leaves dst untouched)
+;;; Meta !i64-vec layout (10 slots; separate RTP vs RTCP layouts):
+;;;   RTP layout (meta[0] = 1):
+;;;     [0]=kind (1=RTP, or -1..-11 on error), [1]=pt (0..127), [2]=seq (0..65535),
+;;;     [3]=timestamp (u32), [4]=ssrc (u32), [5]=header_len (12 + 4*CC + ext),
+;;;     [6]=payload_off (off + header_len), [7]=payload_len, [8]=ext_elems,
+;;;     [9]=pad_len.
+;;;   RTCP layout (meta[0] = 2):
+;;;     [0]=kind (2=RTCP, or -1..-11 on error), [1]=first_pt (200..209),
+;;;     [2]=sub_packet_count, [3]=sr_count (PT=200), [4]=first_ssrc (be32(off+4)
+;;;     when the first unpadded packet is >= 8 B and not a zero-source BYE;
+;;;     otherwise 0 even with reason text), [5]=4 * sub_packet_count
+;;;     (total RTCP common-header bytes across compound datagram, NOT first-packet
+;;;     header length), [6]=datagram_off (off, start offset in buf; 0 when off=0),
+;;;     [7]=datagram_len (whole RTCP compound datagram slen), [8]=sdes_count
+;;;     (PT=202), [9]=total_pad_len (sum of outer P=1 padding across sub-packets).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module rtp_rtcp_checked
+  (export RTP-FLAG-NONE RTP-FLAG-RFC5761-MUX RTP-FLAG-FORBID-EXTENSIONS
+          RTP-FLAG-FORBID-PADDING RTP-FLAG-FORBID-NONZERO-PAD
+          RTP-FLAG-STRICT-RTCP-COMPOUND
+          rtp-flags-valid? rtp-meta-new rtp-meta-rc rtp-err-msg
+          rtp-validate-into rtcp-validate-into rtp-rtcp-validate-into
+          rtp-rtcp-validate rtp-rtcp-valid?
+          rtp-encode-size rtp-encode-check rtp-encode-into rtp-encode)
+
+  ;; 1. Constants, Overflow-Free Bounds, Readers/Writers & 10-Slot Metadata
+
+  ;; Default validation policy with no optional restriction flags enabled.
+  (def RTP-FLAG-NONE () -> i64 0)
+
+  ;; Reject RTP payload types 64..95 per RFC 5761 RTP/RTCP multiplexing rules.
+  (def RTP-FLAG-RFC5761-MUX () -> i64 1)
+
+  ;; Reject RTP packets carrying an X == 1 header extension.
+  (def RTP-FLAG-FORBID-EXTENSIONS () -> i64 2)
+
+  ;; Reject RTP or RTCP packets carrying P == 1 trailing padding.
+  (def RTP-FLAG-FORBID-PADDING () -> i64 4)
+
+  ;; Require all padding octets before the trailing pad-length byte to be zero.
+  (def RTP-FLAG-FORBID-NONZERO-PAD () -> i64 8)
+
+  ;; Enforce RFC 3550 s6.1 compound RTCP rules (SR/RR first, non-empty SDES CNAME, P last).
+  (def RTP-FLAG-STRICT-RTCP-COMPOUND () -> i64 16)
+
+  ;; Maximum signed 61-bit Alien fixnum used to guard cap arguments against overflow.
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Overflow-free check that [off, off + slen) lies inside [0, n].
+  (def- check-span ((n i64) (off i64) (slen i64)) -> bool
+    (and (>= n 0) (>= off 0) (<= off n) (>= slen 0) (<= slen (- n off))))
+
+  ;; Total bounds-checked byte read returning 0 when index i is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte write leaving out unchanged when index or value is invalid.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked metadata slot read returning -1 when index i is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked metadata slot write leaving m unchanged when index i is out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Decode an unsigned 16-bit big-endian integer at buf[p..p+2).
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  ;; Decode an unsigned 32-bit big-endian integer at buf[p..p+4).
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  ;; Write an unsigned 16-bit big-endian integer at dst[p..p+2).
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+
+  ;; Write an unsigned 32-bit big-endian integer at dst[p..p+4).
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand (fxshr v 24) 255))
+          (+ p 1) (fxand (fxshr v 16) 255))
+        (+ p 2) (fxand (fxshr v 8) 255))
+      (+ p 3) (fxand v 255)))
+
+  ;; True when flags only sets known bits 0..4 (0 <= flags <= 31).
+  (def rtp-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; Test whether power-of-two policy flag bit (1, 2, 4, 8, or 16) is set in flags.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a reusable 10-slot !i64-vec metadata buffer initialized to -1.
+  (def rtp-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / kind from meta[0] without consuming meta (-1 if < 10 slots).
+  (def rtp-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots in place when meta has at least 10 slots.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Clear slots [0, rem) of an undersized metadata buffer to -1.
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  ;; Clear every existing slot of a short (< 10-slot) metadata buffer to -1 without resizing.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  ;; Record deterministic error code err in meta[0] and reset slots 1..9 to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Check that all n bytes in buf[start..start+n) are 0x00.
+  (def- zero-bytes-loop ((buf &u8-vec) (p i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf p) 0)) nil)
+      (t (zero-bytes-loop buf (+ p 1) (- rem 1)))))
+
+  ;; True when every byte in buf[start..start+n) is zero (vacuously true for n <= 0).
+  (def- zero-bytes-ok? ((buf &u8-vec) (start i64) (n i64)) -> bool
+    (if (<= n 0) t (zero-bytes-loop buf start n)))
+
+  ;; 2. RFC 8285 RTP Header Extension Validators (One-Byte 0xBEDE & Two-Byte 0x1000..0x100F)
+  ;; Walk RFC 8285 one-byte extension elements in [p..ext-end); returns elem count or -5.
+  ;; Per RFC 8285 s4.1.2 / s4.2: 0x00 skips 1 pad byte; ID=15 (0xF0..0xFF) and ID=0 with
+  ;; non-zero length nibble (0x01..0x0F) stop extension scanning immediately.
+  (def- scan-ext-one-byte ((buf &u8-vec) (p i64) (ext-end i64)
+                           (max-elems i64) (elems i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p ext-end) elems)
+      ((<= rem 0) -5)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (= b 0)
+           (scan-ext-one-byte buf (+ p 1) ext-end max-elems elems (- rem 1))
+           (let ((id (fxshr b 4))
+                 (elen (+ (fxand b 15) 1)))
+             (cond
+               ((= id 15) elems)
+               ((= id 0) elems)
+               ((>= elems max-elems) -5)
+               ((> (+ 1 elen) (- ext-end p)) -5)
+               (t (scan-ext-one-byte buf (+ (+ p 1) elen) ext-end
+                                     max-elems (+ elems 1) (- rem 1))))))))))
+
+  ;; Walk RFC 8285 two-byte extension elements in [p..ext-end); returns elem count or -5.
+  (def- scan-ext-two-byte ((buf &u8-vec) (p i64) (ext-end i64)
+                           (max-elems i64) (elems i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p ext-end) elems)
+      ((<= rem 0) -5)
+      (t
+       (let ((id (get-u8 buf p)))
+         (cond
+           ((= id 0)
+            (scan-ext-two-byte buf (+ p 1) ext-end max-elems elems (- rem 1)))
+           ((>= elems max-elems) -5)
+           ((< (- ext-end p) 2) -5)
+           (t
+            (let ((elen (get-u8 buf (+ p 1))))
+              (if (> (+ 2 elen) (- ext-end p))
+                -5
+                (scan-ext-two-byte buf (+ (+ p 2) elen) ext-end
+                                   max-elems (+ elems 1) (- rem 1))))))))))
+
+  ;; Validate RTP extension payload for profile; returns element count >= 0 or -5.
+  ;; Recognizes one-byte 0xBEDE (48862) and full two-byte appbits range 0x1000..0x100F.
+  (def- check-rtp-ext-elems ((buf &u8-vec) (profile i64) (start i64) (ext-bytes i64)
+                             (max-elems i64)) -> i64
+    (cond
+      ((< ext-bytes 0) -5)
+      ((= profile 48862)
+       (scan-ext-one-byte buf start (+ start ext-bytes) max-elems 0 ext-bytes))
+      ((= (fxshr profile 4) 256)
+       (scan-ext-two-byte buf start (+ start ext-bytes) max-elems 0 ext-bytes))
+      (t 0)))
+
+  ;; 3. RFC 3550 RTP v2 Packet Validator
+  ;; Finish RTP validation after header_end and ext_elems are determined.
+  (def- finish-rtp ((buf &u8-vec) (off i64) (end i64) (p-bit i64) (pt i64)
+                    (seq i64) (ts i64) (ssrc i64) (header-end i64) (ext-elems i64)
+                    (flags i64) (max-payload i64) (meta !i64-vec)) -> !i64-vec
+    (let ((rem-after (- end header-end)))
+      (cond
+        ((= p-bit 1)
+         (cond
+           ((flag-set? flags 4) (meta-fail meta -6))
+           ((< rem-after 1) (meta-fail meta -6))
+           (t
+            (let ((pad-len (get-u8 buf (- end 1))))
+              (cond
+                ((or (< pad-len 1) (> pad-len rem-after)) (meta-fail meta -6))
+                ((and (flag-set? flags 8)
+                      (not (zero-bytes-ok? buf (- end pad-len) (- pad-len 1))))
+                 (meta-fail meta -6))
+                ((> (- rem-after pad-len) max-payload) (meta-fail meta -11))
+                (t (meta-write meta 1 pt seq ts ssrc (- header-end off)
+                               header-end (- rem-after pad-len) ext-elems pad-len)))))))
+        ((> rem-after max-payload) (meta-fail meta -11))
+        (t
+         (meta-write meta 1 pt seq ts ssrc (- header-end off)
+                     header-end rem-after ext-elems 0)))))
+
+  ;; Validate an RTP v2 header, CSRC list, optional RFC 8285/3550 extension, padding, and payload cap.
+  (def- validate-rtp-body ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                           (max-ext-bytes i64) (max-ext-elems i64) (max-payload i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (if (< slen 12)
+      (meta-fail meta -2)
+      (let* ((b0 (get-u8 buf off))
+             (ver (fxshr b0 6))
+             (p-bit (fxand (fxshr b0 5) 1))
+             (x-bit (fxand (fxshr b0 4) 1))
+             (cc (fxand b0 15))
+             (pt (fxand (get-u8 buf (+ off 1)) 127))
+             (seq (get-be16 buf (+ off 2)))
+             (ts (get-be32 buf (+ off 4)))
+             (ssrc (get-be32 buf (+ off 8)))
+             (end (+ off slen))
+             (csrc-bytes (+ 12 (* cc 4))))
+        (cond
+          ((not (= ver 2)) (meta-fail meta -3))
+          ((and (flag-set? flags 1) (>= pt 64) (<= pt 95)) (meta-fail meta -4))
+          ((or (= pt 72) (= pt 73)) (meta-fail meta -4))
+          ((> csrc-bytes slen) (meta-fail meta -4))
+          ((= x-bit 1)
+           (let ((csrc-end (+ off csrc-bytes)))
+             (cond
+               ((flag-set? flags 2) (meta-fail meta -5))
+               ((< (- end csrc-end) 4) (meta-fail meta -5))
+               (t
+                (let* ((profile (get-be16 buf csrc-end))
+                       (ext-bytes (* (get-be16 buf (+ csrc-end 2)) 4))
+                       (ext-start (+ csrc-end 4)))
+                  (if (or (> ext-bytes (- end ext-start)) (> ext-bytes max-ext-bytes))
+                    (meta-fail meta -5)
+                    (let ((elems (check-rtp-ext-elems buf profile ext-start
+                                                      ext-bytes max-ext-elems)))
+                      (if (< elems 0)
+                        (meta-fail meta -5)
+                        (finish-rtp buf off end p-bit pt seq ts ssrc
+                                    (+ ext-start ext-bytes) elems
+                                    flags max-payload meta)))))))))
+          (t (finish-rtp buf off end p-bit pt seq ts ssrc
+                         (+ off csrc-bytes) 0 flags max-payload meta))))))
+
+  ;; 4. RFC 3550 / RFC 4585 / RFC 3611 RTCP Compound Packet Validator
+  ;; Walk TLV items inside one SDES chunk starting at p within [p..body-end).
+  ;; Returns (+ (* next-p 2) (if saw-cname 1 0)) on valid END, or -9 on error.
+  (def- scan-sdes-items ((buf &u8-vec) (cur i64) (p i64) (body-end i64)
+                         (saw-cname bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p body-end) -9)
+      ((<= rem 0) -9)
+      (t
+       (let ((itype (get-u8 buf p)))
+         (cond
+           ((= itype 0)
+            (let* ((after (+ p 1))
+                   (rem4 (mod (- after cur) 4))
+                   (pad-z (if (= rem4 0) 0 (- 4 rem4))))
+              (if (or (> pad-z (- body-end after))
+                      (not (zero-bytes-ok? buf after pad-z)))
+                -9
+                (+ (* (+ after pad-z) 2) (if saw-cname 1 0)))))
+           ((< (- body-end p) 2) -9)
+           (t
+            (let ((ilen (get-u8 buf (+ p 1))))
+              (if (> (+ 2 ilen) (- body-end p))
+                -9
+                (scan-sdes-items buf cur (+ (+ p 2) ilen) body-end
+                                 (or saw-cname (and (= itype 1) (> ilen 0))) (- rem 1))))))))))
+
+  ;; Walk exact sc SDES chunks in [p..body-end); returns 1 (valid+CNAME), 0 (valid), or -9.
+  (def- scan-sdes-chunks ((buf &u8-vec) (cur i64) (p i64) (body-end i64)
+                          (chunks-left i64) (saw-cname bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= chunks-left 0)
+       (if (= p body-end) (if saw-cname 1 0) -9))
+      ((<= rem 0) -9)
+      ((< (- body-end p) 4) -9)
+      (t
+       (let ((res (scan-sdes-items buf cur (+ p 4) body-end saw-cname (- body-end (+ p 4)))))
+         (if (< res 0)
+           -9
+           (scan-sdes-chunks buf cur (/ res 2) body-end (- chunks-left 1)
+                             (= (mod res 2) 1) (- rem 1)))))))
+
+  ;; Walk XR (PT 207) report blocks in [p..body-end); returns 0 on OK or -9 on error.
+  (def- scan-xr-blocks ((buf &u8-vec) (p i64) (body-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p body-end) 0)
+      ((> p body-end) -9)
+      ((<= rem 0) -9)
+      ((< (- body-end p) 4) -9)
+      (t
+       (let ((bbytes (* (+ (get-be16 buf (+ p 2)) 1) 4)))
+         (if (> bbytes (- body-end p))
+           -9
+           (scan-xr-blocks buf (+ p bbytes) body-end (- rem 1)))))))
+
+  ;; Validate one RTCP sub-packet body (excluding outer P=1 padding) per PT 200..209.
+  ;; Sub-block/format checks: SR (200), RR (201), SDES (202), BYE (203 exact aligned reason
+  ;; + unconditional null alignment), RTPFB FMT=1 (205 >= 16 B), XR (207 blocks at cur+8),
+  ;; RSI (209 >= 20 B). Envelope-only minimums: APP (204 >= 12 B), other RTPFB FMTs (205 >= 12 B),
+  ;; PSFB (206 >= 12 B), AVB (208 >= 8 B).
+  ;; Returns 1 (SDES with non-empty CNAME), 0 (valid), -8 (SR/RR bounds), or -9 (other PT bounds).
+  (def- check-rtcp-pt-body ((buf &u8-vec) (cur i64) (pt i64) (rc-sc i64)
+                            (body-bytes i64)) -> i64
+    (let ((body-end (+ cur body-bytes)))
+      (case pt
+        (200 (if (< body-bytes (+ 28 (* rc-sc 24))) -8 0))
+        (201 (if (< body-bytes (+ 8 (* rc-sc 24))) -8 0))
+        (202 (if (< rc-sc 0) -9 (scan-sdes-chunks buf cur (+ cur 4) body-end rc-sc nil rc-sc)))
+        (203
+         (let ((srcs-bytes (+ 4 (* rc-sc 4))))
+           (cond
+             ((< body-bytes srcs-bytes) -9)
+             ((= body-bytes srcs-bytes) 0)
+             (t
+              (let* ((pos (+ cur srcs-bytes))
+                     (rlen (get-u8 buf pos))
+                     (reason-end (+ (+ pos 1) rlen))
+                     (pad-bytes (fxand (fx- 4 (fxand (fx+ 1 rlen) 3)) 3))
+                     (aligned-end (+ reason-end pad-bytes)))
+                (cond
+                  ((> reason-end body-end) -9)
+                  ((not (= aligned-end body-end)) -9)
+                  ((not (zero-bytes-ok? buf reason-end pad-bytes)) -9)
+                  (t 0)))))))
+        (204 (if (< body-bytes 12) -9 0))
+        (205 (cond
+               ((and (= rc-sc 1) (< body-bytes 16)) -9)
+               ((< body-bytes 12) -9)
+               (t 0)))
+        (206 (if (< body-bytes 12) -9 0))
+        (207 (if (< body-bytes 8) -9 (scan-xr-blocks buf (+ cur 8) body-end (- body-bytes 8))))
+        (208 (if (< body-bytes 8) -9 0))
+        (209 (if (< body-bytes 20) -9 0))
+        (else -7))))
+
+  ;; Validate RTCP padding on a single sub-packet; returns pad-len >= 0 or -6.
+  (def- check-rtcp-pad ((buf &u8-vec) (next-cur i64) (pkt-bytes i64)
+                        (p-bit i64) (flags i64)) -> i64
+    (cond
+      ((= p-bit 0) 0)
+      ((flag-set? flags 4) -6)
+      ((< pkt-bytes 8) -6)
+      (t
+       (let ((pad-len (get-u8 buf (- next-cur 1))))
+         (cond
+           ((or (< pad-len 1) (> pad-len (- pkt-bytes 4)) (not (= (fxand pad-len 3) 0))) -6)
+           ((and (flag-set? flags 8)
+                 (not (zero-bytes-ok? buf (- next-cur pad-len) (- pad-len 1))))
+            -6)
+           (t pad-len))))))
+
+  ;; Validate one RTCP sub-packet at cur; updates meta in-place with next_cur in meta[0] or meta-fail.
+  (def- step-rtcp-pkt ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                       (max-rtcp-pkts i64) (meta !i64-vec)) -> !i64-vec
+    (let ((subpkts (get-i64 meta 2)))
+      (cond
+        ((>= subpkts max-rtcp-pkts) (meta-fail meta -10))
+        ((< (- end cur) 4) (meta-fail meta -7))
+        (t
+         (let* ((b0 (get-u8 buf cur))
+                (ver (fxshr b0 6))
+                (p-bit (fxand (fxshr b0 5) 1))
+                (rc-sc (fxand b0 31))
+                (pt (get-u8 buf (+ cur 1)))
+                (pkt-bytes (* (+ (get-be16 buf (+ cur 2)) 1) 4))
+                (next-cur (+ cur pkt-bytes)))
+           (cond
+             ((not (= ver 2)) (meta-fail meta -3))
+             ((or (< pt 200) (> pt 209)) (meta-fail meta -7))
+             ((> pkt-bytes (- end cur)) (meta-fail meta -7))
+             ((and (flag-set? flags 16) (= subpkts 0) (not (or (= pt 200) (= pt 201))))
+              (meta-fail meta -8))
+             ((and (flag-set? flags 16) (= p-bit 1) (< next-cur end))
+              (meta-fail meta -8))
+             (t
+              (let ((pad-len (check-rtcp-pad buf next-cur pkt-bytes p-bit flags)))
+                (if (< pad-len 0)
+                  (meta-fail meta pad-len)
+                  (let* ((body-bytes (- pkt-bytes pad-len))
+                         (brc (check-rtcp-pt-body buf cur pt rc-sc body-bytes)))
+                    (if (< brc 0)
+                      (meta-fail meta brc)
+                      (let* ((sr-cnt (get-i64 meta 3))
+                             (has-cn (get-i64 meta 5))
+                             (sdes-cnt (get-i64 meta 8))
+                             (tot-pad (get-i64 meta 9))
+                             (n-fpt (if (= subpkts 0) pt (get-i64 meta 1)))
+                             (n-fssrc (if (= subpkts 0)
+                                        (if (and (>= body-bytes 8) (not (and (= pt 203) (= rc-sc 0))))
+                                          (get-be32 buf (+ cur 4)) 0)
+                                        (get-i64 meta 4)))
+                             ((m1 !i64-vec) (put-i64 (put-i64 meta 0 next-cur) 1 n-fpt))
+                             ((m2 !i64-vec) (put-i64 (put-i64 m1 2 (+ subpkts 1)) 3 (if (= pt 200) (+ sr-cnt 1) sr-cnt)))
+                             ((m3 !i64-vec) (put-i64 (put-i64 m2 4 n-fssrc) 5 (if (= brc 1) 1 has-cn))))
+                        (put-i64 (put-i64 m3 8 (if (= pt 202) (+ sdes-cnt 1) sdes-cnt))
+                                 9 (+ tot-pad pad-len))))))))))))))
+
+  ;; Walk RTCP compound sub-packets in [cur..end) with fuel rem = end - cur.
+  (def- scan-rtcp-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                        (max-rtcp-pkts i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end)
+       (let ((subpkts (get-i64 meta 2))
+             (has-cn (get-i64 meta 5)))
+         (if (and (flag-set? flags 16) (not (= has-cn 1)))
+           (meta-fail meta -8)
+           (put-i64 (put-i64 meta 0 2) 5 (* subpkts 4)))))
+      ((<= rem 0) (meta-fail meta -7))
+      (t
+       (let* (((m1 !i64-vec) (step-rtcp-pkt buf cur end flags max-rtcp-pkts meta))
+              (ncur (get-i64 m1 0)))
+         (if (< ncur 0)
+           m1
+           (scan-rtcp-loop buf ncur end flags max-rtcp-pkts m1 (- rem 1)))))))
+
+  ;; RTCP preflight: -2 (< 4 B) -> -3 (ver != 2) -> -11 (O(1) slen > max-payload) -> loop.
+  (def- validate-rtcp-body ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                            (max-rtcp-pkts i64) (max-payload i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< slen 4) (meta-fail meta -2))
+      ((not (= (fxshr (get-u8 buf off) 6) 2)) (meta-fail meta -3))
+      ((> slen max-payload) (meta-fail meta -11))
+      (t
+       (let (((m0 !i64-vec) (meta-write meta off 0 0 0 0 0 off slen 0 0)))
+         (scan-rtcp-loop buf off (+ off slen) flags max-rtcp-pkts m0 slen)))))
+
+  ;; 5. Public Validator APIs
+  ;; Zero-alloc dedicated RTP v2 + RFC 8285 validator writing all 10 slots into meta.
+  ;; Honors caller's RTP-FLAG-RFC5761-MUX bit directly (use for known non-mux RTP streams).
+  (def rtp-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                          (max-ext-bytes i64) (max-ext-elems i64) (max-payload i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off slen))
+           (not (rtp-flags-valid? flags))
+           (< max-ext-bytes 0) (> max-ext-bytes (max-fixnum))
+           (< max-ext-elems 0) (> max-ext-elems (max-fixnum))
+           (< max-payload 0) (> max-payload (max-fixnum)))
+       (meta-fail meta -1))
+      (t (validate-rtp-body buf off slen flags max-ext-bytes max-ext-elems max-payload meta))))
+
+  ;; Zero-alloc dedicated RTCP compound packet validator writing all 10 slots into meta.
+  ;; Precedence: -1 args/span -> -2 (< 4 B) -> -3 (ver != 2) -> -11 (slen > max-payload) -> loop.
+  (def rtcp-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                           (max-rtcp-pkts i64) (max-payload i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off slen))
+           (not (rtp-flags-valid? flags))
+           (< max-rtcp-pkts 1) (> max-rtcp-pkts (max-fixnum))
+           (< max-payload 0) (> max-payload (max-fixnum)))
+       (meta-fail meta -1))
+      (t (validate-rtcp-body buf off slen flags max-rtcp-pkts max-payload meta))))
+
+  ;; Zero-alloc RFC 5761 s4 auto-demuxing RTP / RTCP compound validator writing 10 slots into meta.
+  ;; Routes b1 in 192..223 to RTCP (unsupported PTs outside 200..209 fail closed with -7) and
+  ;; forces RTP-FLAG-RFC5761-MUX on the RTP branch so M=0, PT=64..95 fails closed with -4.
+  (def rtp-rtcp-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                               (max-ext-bytes i64) (max-ext-elems i64)
+                               (max-rtcp-pkts i64) (max-payload i64)
+                               (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off slen))
+           (not (rtp-flags-valid? flags))
+           (< max-ext-bytes 0) (> max-ext-bytes (max-fixnum))
+           (< max-ext-elems 0) (> max-ext-elems (max-fixnum))
+           (< max-rtcp-pkts 1) (> max-rtcp-pkts (max-fixnum))
+           (< max-payload 0) (> max-payload (max-fixnum)))
+       (meta-fail meta -1))
+      ((< slen 4) (meta-fail meta -2))
+      (t
+       (let ((ver (fxshr (get-u8 buf off) 6))
+             (b1 (get-u8 buf (+ off 1))))
+         (cond
+           ((not (= ver 2)) (meta-fail meta -3))
+           ((and (>= b1 192) (<= b1 223))
+            (validate-rtcp-body buf off slen flags max-rtcp-pkts max-payload meta))
+           (t (validate-rtp-body buf off slen (fxor flags (RTP-FLAG-RFC5761-MUX))
+                                 max-ext-bytes max-ext-elems max-payload meta)))))))
+
+  ;; Convenience auto-demux validator returning 1 (RTP), 2 (RTCP), or exact error -1..-11.
+  (def rtp-rtcp-validate ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                          (max-ext-bytes i64) (max-ext-elems i64)
+                          (max-rtcp-pkts i64) (max-payload i64)) -> i64
+    (rtp-meta-rc
+      (rtp-rtcp-validate-into buf off slen flags max-ext-bytes max-ext-elems
+                              max-rtcp-pkts max-payload (rtp-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[off..off+slen) passes rtp-rtcp-validate.
+  (def rtp-rtcp-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                        (max-ext-bytes i64) (max-ext-elems i64)
+                        (max-rtcp-pkts i64) (max-payload i64)) -> bool
+    (>= (rtp-rtcp-validate buf off slen flags max-ext-bytes max-ext-elems
+                           max-rtcp-pkts max-payload)
+        0))
+
+  ;; Human-readable diagnostic message for error codes -1..-12.
+  (def rtp-err-msg ((r i64)) -> str
+    (case r
+      (-1 "rtp_rtcp: bad arguments, bounds, flags, caps, or undersized meta")
+      (-2 "rtp_rtcp: truncated RTP (<12 B) or RTCP (<4 B) packet")
+      (-3 "rtp_rtcp: invalid RTP/RTCP version (!= 2)")
+      (-4 "rtp_rtcp: RTP CSRC bounds overflow or reserved/forbidden PT (72..73 / RFC 5761 64..95)")
+      (-5 "rtp_rtcp: malformed, truncated, or forbidden RTP header extension")
+      (-6 "rtp_rtcp: invalid, underflow, forbidden, or non-zero padding")
+      (-7 "rtp_rtcp: unknown RTCP PT, length overrun, or trailing partial bytes")
+      (-8 "rtp_rtcp: malformed RTCP SR/RR bounds or RFC 3550 s6.1 compound violation")
+      (-9 "rtp_rtcp: malformed RTCP SDES, BYE, APP, RTPFB/PSFB, XR, or AVB/RSI block")
+      (-10 "rtp_rtcp: RTCP compound sub-packet count exceeds max-rtcp-pkts")
+      (-11 "rtp_rtcp: payload length exceeds max-payload")
+      (-12 "rtp_rtcp: encoder invalid arguments or destination buffer too small")
+      (else "rtp_rtcp: malformed")))
+
+  ;; 6. Canonical RFC 3550 RTP v2 Packet Encoder
+  ;; Exact encoded byte length for a canonical RFC 3550 RTP v2 packet (12 + pay-len).
+  (def rtp-encode-size ((pay-len i64)) -> i64
+    (if (or (< pay-len 0) (> pay-len (- (max-fixnum) 12))) -12 (+ 12 pay-len)))
+
+  ;; Validate encoder arguments and destination capacity BEFORE writing.
+  ;; Returns 12 + pay-len on success, or -12 on invalid arguments / insufficient dst.
+  (def rtp-encode-check ((marker i64) (pt i64) (seq i64) (ts i64) (ssrc i64)
+                         (payload &u8-vec) (pay-off i64) (pay-len i64)
+                         (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (< marker 0) (> marker 1)
+           (< pt 0) (> pt 127) (= pt 72) (= pt 73)
+           (< seq 0) (> seq 65535)
+           (< ts 0) (> ts 4294967295)
+           (< ssrc 0) (> ssrc 4294967295)
+           (< pay-len 0) (> pay-len (- (max-fixnum) 12))
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -12)
+      ((not (check-span (u8-vec-len payload) pay-off pay-len)) -12)
+      ((< (- dst-len wp) (+ 12 pay-len)) -12)
+      (t (+ 12 pay-len))))
+
+  ;; Copy rem bytes from src[sp + i .. sp + i + rem) into dst[dp + i .. dp + i + rem).
+  (def- copy-span-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                        (i i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-span-loop (put-u8 dst (+ dp i) (get-u8 src (+ sp i)))
+                      dp src sp (+ i 1) (- rem 1))))
+
+  ;; Zero-alloc canonical RFC 3550 RTP v2 encoder returning the mutated !u8-vec dst.
+  ;; Emits ordinary RTP (not RFC 5761 mux-policy-filtered); unlike rtp-encode-check
+  ;; (which returns scalar 12 + pay-len or -12), this returns dst untouched on error.
+  (def rtp-encode-into ((marker i64) (pt i64) (seq i64) (ts i64) (ssrc i64)
+                        (payload &u8-vec) (pay-off i64) (pay-len i64)
+                        (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< pay-len 0)
+            (< (rtp-encode-check marker pt seq ts ssrc payload pay-off pay-len
+                                 (u8-vec-len dst) wp)
+               12))
+      dst
+      (let* (((d0 !u8-vec) (put-u8 dst wp 128))
+             ((d1 !u8-vec) (put-u8 d0 (+ wp 1) (+ (* marker 128) pt)))
+             ((d2 !u8-vec) (put-be16 d1 (+ wp 2) seq))
+             ((d3 !u8-vec) (put-be32 d2 (+ wp 4) ts))
+             ((d4 !u8-vec) (put-be32 d3 (+ wp 8) ssrc)))
+        (copy-span-loop d4 (+ wp 12) payload pay-off 0 pay-len))))
+
+  ;; Allocating convenience canonical RFC 3550 RTP v2 encoder.
+  ;; Returns empty !u8-vec on invalid arguments or oversized payload.
+  (def rtp-encode ((marker i64) (pt i64) (seq i64) (ts i64) (ssrc i64)
+                   (payload &u8-vec) (pay-off i64) (pay-len i64)) -> !u8-vec
+    (let ((need (rtp-encode-size pay-len)))
+      (if (and (>= need 12) (<= need 268435456))
+        (if (>= (rtp-encode-check marker pt seq ts ssrc payload pay-off pay-len need 0) 12)
+          (rtp-encode-into marker pt seq ts ssrc payload pay-off pay-len
+                           (u8-vec-make need 0) 0)
+          (u8-vec-make 0 0))
+        (u8-vec-make 0 0)))))
