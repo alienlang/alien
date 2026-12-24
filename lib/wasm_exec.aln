@@ -3,8 +3,9 @@
   (import wasm_num)
   (export iref cref cu32 sref sref-s sput sput-s pack-i32-vec pack-frames32 clone-i32-vec clone-i32-skip build-tab0-raw
           i32-binop i32-alu! store-word store-word-fast! simple-branch-pc
-          put4 cexpr-op st-exit! fused-f64-hot! fused-f32-hot! f64-cvt-binop-hot! f32-cvt-binop-hot!
+          put4 cexpr-op st-exit-fn! st-exit! trap-code-msg fused-f64-hot! fused-f32-hot! f64-cvt-binop-hot! f32-cvt-binop-hot!
           f64-chain-hot! f32-chain-hot! f64-binop-hot! f32-binop-hot! hot-fused-at! hot-fused-top!
+          hot-select! hot-br-table! hot-load-op! hot-i64-op!
           hot-op20! hot-op21! hot-op22! hot-op199! hot-op200! hot-op201! hot-op205! hot-op206! hot-op207! hot-op246!
           run-arx-dec-loop! run-mem-load-loop! mem-store-plan run-mem-store-loop! run-fp-dec-loop! run-tail2-loop! run-binrec-self!
           detect-leaf1-i32 eval-leaf1-i32 try-leaf1-i32 copy-words-fast! eval-narrow-load apply-narrow-store apply-v128-store
@@ -134,19 +135,45 @@
            (78 (if (fx>= (fx- (fxxor a# 2147483648) 2147483648) (fx- (fxxor b# 2147483648) 2147483648)) 1 0))
            (else (if (fx>= a# b#) 1 0))))))
 
-  ;; Inline call-free exit from run-hot: stores 8 control-meta slots (61-bit fuel split lo/hi) into !i32-vec st.
+  ;; Out-of-line exit metadata writer (high-offset-first BCE; keeps run-hot < 3000 blocks for bw & compact Wasm32!).
+  ;; Leaves st[m+7] (seeded with px-maxslots) untouched when status == 2 so run skips per-store maxslots writes.
+  (def st-exit-fn! ((st !i32-vec) (status i64) (pc i64) (sp i64) (fp i64) (fuel i64) (dleft i64) (code i64)) -> !i32-vec
+    (let* ((m (fx- (i32-vec-len st) 8))
+           ((s0 !i32-vec) (if (fx= status 2) st (i32-vec-set st (fx+ m 7) (fxshr (fxshl code 29) 29)))))
+      (i32-vec-set
+        (i32-vec-set
+          (i32-vec-set
+            (i32-vec-set
+              (i32-vec-set
+                (i32-vec-set
+                  (i32-vec-set s0 (fx+ m 6) (fxshr (fxshl dleft 29) 29))
+                  (fx+ m 5) (fxshr fuel 32))
+                (fx+ m 4) (fxshr (fxshl fuel 29) 29))
+              (fx+ m 3) (fxshr (fxshl fp 29) 29))
+            (fx+ m 2) (fxshr (fxshl sp 29) 29))
+          (fx+ m 1) (fxshr (fxshl pc 29) 29))
+        m (fxshr (fxshl status 29) 29))))
+
+  ;; Trap diagnostic for a numeric cold-step trap code.
+  (def trap-code-msg ((code i64) (op i64)) -> str
+    (case code
+      (1 "wasm: trap: unreachable")
+      (2 "wasm: out of fuel")
+      (3 "wasm: call stack exhausted")
+      (4 "wasm: trap: integer divide by zero")
+      (5 "wasm: trap: integer overflow")
+      (6 "wasm: trap: invalid conversion to integer")
+      (7 "wasm: trap: integer overflow (float unrepresentable in integer range)")
+      (8 "wasm: trap: out of bounds memory access")
+      (9 "wasm: trap: undefined element")
+      (10 "wasm: trap: uninitialized element")
+      (11 "wasm: trap: indirect call type mismatch")
+      (12 "wasm: uncaught exception")
+      (else (cat "wasm: internal: bad opcode " (str op)))))
+
+  ;; Compact tail-exit macro delegating cold exits from run-hot to st-exit-fn! (O(1) leaf call on Wasm32).
   (defmacro st-exit! (st status pc sp fp fuel dleft code)
-    `(let* ((fl# ,fuel) ((st# !i32-vec) ,st) (m# (fx- (i32-vec-len st#) 8)))
-       (i32-vec-set
-         (i32-vec-set
-           (i32-vec-set
-             (i32-vec-set
-               (i32-vec-set
-                 (i32-vec-set
-                   (i32-vec-set
-                     (i32-vec-set st# m# ,status) (fx+ m# 1) ,pc) (fx+ m# 2) ,sp) (fx+ m# 3) ,fp)
-                 (fx+ m# 4) (fxshr (fxshl fl# 29) 29)) (fx+ m# 5) (fxshr fl# 32))
-           (fx+ m# 6) ,dleft) (fx+ m# 7) ,code)))
+    `(st-exit-fn! ,st ,status ,pc ,sp ,fp ,fuel ,dleft ,code))
 
   ;; Inline aligned-word fast path for bounds-checked i32.store, falling back to store-word when unaligned.
   (defmacro store-word-fast! (mem addr v)
@@ -210,19 +237,19 @@
                    (fx+ p 2) (fxshr (fxshl w2 29) 29))
       (fx+ p 3) (fxshr (fxshl w3 29) 29)))
 
-  ;; Computes the next pc of a validated simple conditional from i32-vec code with zero tagged boolean materialization.
+  ;; Computes the next pc of a validated simple conditional from i32-vec code (high-offset-first BCE).
   (defmacro simple-branch-pc (code p v)
-    `(let* ((p# ,p) (op# (cref ,code p#)) (tgt# (cref ,code (fx+ p# 1))))
+    `(let* ((p# ,p) (tgt# (cref ,code (fx+ p# 1))) (op# (cref ,code p#)))
        (if (fx= op# 5)
          (if (fx= ,v 0) (fx+ p# 2) tgt#)
          (if (fx= ,v 0) tgt# (fx+ p# 2)))))
 
-  ;; Inline call-free fused f64.const + f64.binop [+ local.set64/tee64]; NaN falls back to f64.const at pc+3.
+  ;; Inline call-free fused f64.const + f64.binop [+ local.set64/tee64] (high-offset-first BCE); NaN falls back to pc+3.
   (defmacro fused-f64-hot! (code pc st sp fp f1 op cont)
-    `(let ((cl# (cu32 ,code (fx+ ,pc 1))) (ch# (cu32 ,code (fx+ ,pc 2))) (fop# (cref ,code (fx+ ,pc 3))))
+    `(let ((fop# (cref ,code (fx+ ,pc 3))) (ch# (cu32 ,code (fx+ ,pc 2))) (cl# (cu32 ,code (fx+ ,pc 1))))
        (if (fx< ,f1 1)
-         (,cont (fx+ ,pc 3) (sput-s (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) (cref ,code (fx+ ,pc 2))) (fx+ ,sp 2) ,f1)
-         (let* ((al# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 1)))
+         (,cont (fx+ ,pc 3) (sput-s (sput-s ,st (fx+ ,sp 1) (cref ,code (fx+ ,pc 2))) ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 2) ,f1)
+         (let* ((ah# (sref ,st (fx- ,sp 1))) (al# (sref ,st (fx- ,sp 2)))
                 (x# (bits->f64 (u64-or al# (u64-shl ah# 32))))
                 (y# (bits->f64 (u64-or cl# (u64-shl ch# 32))))
                 (r# (case fop# (160 (f64+ x# y#)) (161 (f64- x# y#)) (162 (f64* x# y#)) (else (f64/ x# y#)))))
@@ -231,17 +258,17 @@
                     (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32))
                     (rl# (if (fixnump rl0#) rl0# 0)) (rh# (if (fixnump rh0#) rh0# 0)))
                (if (and (fx= ,op 238) (fx>= ,f1 2))
-                 (let* ((sop# (cref ,code (fx+ ,pc 4))) (o# (fx+ ,fp (cref ,code (fx+ ,pc 5))))
-                        ((u2# !i32-vec) (sput (sput ,st o# rl#) (fx+ o# 1) rh#)))
+                 (let* ((o# (fx+ ,fp (cref ,code (fx+ ,pc 5)))) (sop# (cref ,code (fx+ ,pc 4)))
+                        ((u2# !i32-vec) (sput (sput ,st (fx+ o# 1) rh#) o# rl#)))
                    (if (fx= sop# 38)
                      (,cont (fx+ ,pc 6) u2# (fx- ,sp 2) (fx- ,f1 2))
-                     (,cont (fx+ ,pc 6) (sput (sput u2# (fx- ,sp 2) rl#) (fx- ,sp 1) rh#) ,sp (fx- ,f1 2))))
-                 (,cont (fx+ ,pc 4) (sput (sput ,st (fx- ,sp 2) rl#) (fx- ,sp 1) rh#) ,sp (fx- ,f1 1))))
-             (,cont (fx+ ,pc 3) (sput-s (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) (cref ,code (fx+ ,pc 2))) (fx+ ,sp 2) ,f1))))))
+                     (,cont (fx+ ,pc 6) (sput (sput u2# (fx- ,sp 1) rh#) (fx- ,sp 2) rl#) ,sp (fx- ,f1 2))))
+                 (,cont (fx+ ,pc 4) (sput (sput ,st (fx- ,sp 1) rh#) (fx- ,sp 2) rl#) ,sp (fx- ,f1 1))))
+             (,cont (fx+ ,pc 3) (sput-s (sput-s ,st (fx+ ,sp 1) (cref ,code (fx+ ,pc 2))) ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 2) ,f1))))))
 
-  ;; Inline call-free fused f32.const + f32.binop [+ local.set32/tee32]; NaN operands fall back before widening so guest sNaN never traps under FE_INVALID.
+  ;; Inline call-free fused f32.const + f32.binop [+ local.set32/tee32] (high-offset BCE); NaN falls back before widening.
   (defmacro fused-f32-hot! (code pc st sp fp f1 op cont)
-    `(let ((cb# (cu32 ,code (fx+ ,pc 1))) (fop# (cref ,code (fx+ ,pc 2))))
+    `(let ((fop# (cref ,code (fx+ ,pc 2))) (cb# (cu32 ,code (fx+ ,pc 1))))
        (if (fx< ,f1 1)
          (,cont (fx+ ,pc 2) (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) ,f1)
          (let ((ab# (sref ,st (fx- ,sp 1))))
@@ -254,20 +281,20 @@
                (if (f64= r# r#)
                  (let ((res# (f64->f32-bits r#)))
                    (if (and (fx= ,op 240) (fx>= ,f1 2))
-                     (let* ((sop# (cref ,code (fx+ ,pc 3)))
-                            ((u2# !i32-vec) (sput ,st (fx+ ,fp (cref ,code (fx+ ,pc 4))) res#)))
+                     (let* ((dst# (fx+ ,fp (cref ,code (fx+ ,pc 4)))) (sop# (cref ,code (fx+ ,pc 3)))
+                            ((u2# !i32-vec) (sput ,st dst# res#)))
                        (if (fx= sop# 33)
                          (,cont (fx+ ,pc 5) u2# (fx- ,sp 1) (fx- ,f1 2))
                          (,cont (fx+ ,pc 5) (sput u2# (fx- ,sp 1) res#) ,sp (fx- ,f1 2))))
                      (,cont (fx+ ,pc 3) (sput ,st (fx- ,sp 1) res#) ,sp (fx- ,f1 1))))
                  (,cont (fx+ ,pc 2) (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) ,f1))))))))
 
-  ;; Inline call-free fused local.get + f64.convert_i32_s + f64.binop (op 253).
+  ;; Inline call-free fused local.get + f64.convert_i32_s + f64.binop (op 253, high-offset-first BCE).
   (defmacro f64-cvt-binop-hot! (code pc st sp fp f1 cont push-loc)
     `(if (fx< ,f1 2)
        ,push-loc
-       (let* ((li# (cref ,code (fx+ ,pc 1))) (fop# (cref ,code (fx+ ,pc 3)))
-              (al# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 1)))
+       (let* ((fop# (cref ,code (fx+ ,pc 3))) (li# (cref ,code (fx+ ,pc 1)))
+              (ah# (sref ,st (fx- ,sp 1))) (al# (sref ,st (fx- ,sp 2)))
               (x# (bits->f64 (u64-or al# (u64-shl ah# 32))))
               (y# (f64 (sref-s ,st (fx+ ,fp li#))))
               (r# (case fop# (160 (f64+ x# y#)) (161 (f64- x# y#)) (162 (f64* x# y#)) (else (f64/ x# y#)))))
@@ -275,7 +302,7 @@
            (let* ((u# (f64->bits r#))
                   (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32))
                   (rl# (if (fixnump rl0#) rl0# 0)) (rh# (if (fixnump rh0#) rh0# 0)))
-             (,cont (fx+ ,pc 4) (sput (sput ,st (fx- ,sp 2) rl#) (fx- ,sp 1) rh#) ,sp (fx- ,f1 2)))
+             (,cont (fx+ ,pc 4) (sput (sput ,st (fx- ,sp 1) rh#) (fx- ,sp 2) rl#) ,sp (fx- ,f1 2)))
            ,push-loc))))
 
   ;; Inline call-free fused f32.convert_i32_s + f32.binop (op 254); NaN operand exits cold before widening (254 -> 178).
@@ -295,16 +322,16 @@
                  (,cont (fx+ ,pc 2) (sput ,st (fx- ,sp 2) (f64->f32-bits r#)) (fx- ,sp 1) (fx- ,f1 1))
                  ,cold-exit)))))))
 
-  ;; Inline call-free fused local.get64 + local.get + f64.convert_i32_s + f64.op1 + f64.const + f64.op2 + local.set64 (op 203).
+  ;; Inline call-free fused local.get64 + local.get + f64.convert_i32_s + f64.op1 + f64.const + f64.op2 + local.set64 (op 203, high-offset BCE).
   (defmacro f64-chain-hot! (code pc st sp fp f1 cont)
     `(let ((xo# (cref ,code (fx+ ,pc 1))))
        (if (fx< ,f1 6)
-         (let* ((o# (fx+ ,fp xo#)) (lo# (sref-s ,st o#)) (hi# (sref-s ,st (fx+ o# 1))))
-           (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp lo#) (fx+ ,sp 1) hi#) (fx+ ,sp 2) ,f1))
-         (let* ((io# (cref ,code (fx+ ,pc 3))) (fop1# (cref ,code (fx+ ,pc 5)))
-                (cl# (cu32 ,code (fx+ ,pc 7))) (ch# (cu32 ,code (fx+ ,pc 8)))
-                (fop2# (cref ,code (fx+ ,pc 9))) (do# (cref ,code (fx+ ,pc 11)))
-                (o# (fx+ ,fp xo#)) (al# (sref ,st o#)) (ah# (sref ,st (fx+ o# 1)))
+         (let* ((o# (fx+ ,fp xo#)) (hi# (sref-s ,st (fx+ o# 1))) (lo# (sref-s ,st o#)))
+           (,cont (fx+ ,pc 2) (sput-s (sput-s ,st (fx+ ,sp 1) hi#) ,sp lo#) (fx+ ,sp 2) ,f1))
+         (let* ((do# (cref ,code (fx+ ,pc 11))) (fop2# (cref ,code (fx+ ,pc 9)))
+                (ch# (cu32 ,code (fx+ ,pc 8))) (cl# (cu32 ,code (fx+ ,pc 7)))
+                (fop1# (cref ,code (fx+ ,pc 5))) (io# (cref ,code (fx+ ,pc 3)))
+                (o# (fx+ ,fp xo#)) (ah# (sref ,st (fx+ o# 1))) (al# (sref ,st o#))
                 (x# (bits->f64 (u64-or al# (u64-shl ah# 32))))
                 (y# (f64 (sref-s ,st (fx+ ,fp io#))))
                 (r1# (case fop1# (160 (f64+ x# y#)) (161 (f64- x# y#)) (162 (f64* x# y#)) (else (f64/ x# y#))))
@@ -315,16 +342,16 @@
                     (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32))
                     (rl# (if (fixnump rl0#) rl0# 0)) (rh# (if (fixnump rh0#) rh0# 0))
                     (dst# (fx+ ,fp do#)))
-               (,cont (fx+ ,pc 12) (sput (sput ,st dst# rl#) (fx+ dst# 1) rh#) ,sp (fx- ,f1 6)))
-             (let ((lo# (sref-s ,st o#)) (hi# (sref-s ,st (fx+ o# 1))))
-               (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp lo#) (fx+ ,sp 1) hi#) (fx+ ,sp 2) ,f1)))))))
+               (,cont (fx+ ,pc 12) (sput (sput ,st (fx+ dst# 1) rh#) dst# rl#) ,sp (fx- ,f1 6)))
+             (let ((hi# (sref-s ,st (fx+ o# 1))) (lo# (sref-s ,st o#)))
+               (,cont (fx+ ,pc 2) (sput-s (sput-s ,st (fx+ ,sp 1) hi#) ,sp lo#) (fx+ ,sp 2) ,f1)))))))
 
-  ;; Inline call-free fused f32.convert_i32_s + f32.op1 + f32.const + f32.op2 + local.set (op 204), rounding between ops.
+  ;; Inline call-free fused f32.convert_i32_s + f32.op1 + f32.const + f32.op2 + local.set (op 204, high-offset BCE).
   (defmacro f32-chain-hot! (code pc st sp fp f1 cont cold-exit)
     `(if (fx< ,f1 4)
        ,cold-exit
-       (let* ((fop1# (cref ,code (fx+ ,pc 1))) (cb# (cu32 ,code (fx+ ,pc 3)))
-              (fop2# (cref ,code (fx+ ,pc 4))) (do# (cref ,code (fx+ ,pc 6)))
+       (let* ((do# (cref ,code (fx+ ,pc 6))) (fop2# (cref ,code (fx+ ,pc 4)))
+              (cb# (cu32 ,code (fx+ ,pc 3))) (fop1# (cref ,code (fx+ ,pc 1)))
               (ab# (sref ,st (fx- ,sp 2))))
          (if (or (fx> (fxand ab# 2147483647) 2139095040)
                  (fx> (fxand cb# 2147483647) 2139095040))
@@ -369,12 +396,12 @@
              (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp 2) (f64->f32-bits r#)) (fx- ,sp 1) ,f1)
              ,cold-exit)))))
 
-  ;; Inline call-free fused local.get + rhs + i32-alu [+ set/tee/br] reading i32-vec code into !i32-vec st.
+  ;; Inline call-free fused local.get + rhs + i32-alu [+ set/tee/br] reading i32-vec code (high-offset-first BCE).
   (defmacro hot-fused-at! (code st pc sp fp f1 op cont push-loc)
     `(if (fx< ,f1 2)
        ,push-loc
-       (let* ((la# (cref ,code (fx+ ,pc 1))) (rk# (cref ,code (fx+ ,pc 2)))
-              (r0# (cref ,code (fx+ ,pc 3))) (alu# (cref ,code (fx+ ,pc 4)))
+       (let* ((alu# (cref ,code (fx+ ,pc 4))) (la# (cref ,code (fx+ ,pc 1)))
+              (rk# (cref ,code (fx+ ,pc 2))) (r0# (cref ,code (fx+ ,pc 3)))
               (a# (sref ,st (fx+ ,fp la#)))
               (b# (if (fx= rk# 32) (sref ,st (fx+ ,fp r0#)) (fxand r0# 4294967295)))
               (v# (i32-alu! alu# a# b#))
@@ -382,18 +409,18 @@
          (cond
            ((or (fx= ,op 226) (fx= ,f1 2)) (,cont p# (sput ,st ,sp v#) (fx+ ,sp 1) (fx- ,f1 2)))
            ((fx= ,op 228) (,cont (simple-branch-pc ,code p# v#) ,st ,sp (fx- ,f1 3)))
-           (t (let* ((sop# (cref ,code p#)) (dst# (fx+ ,fp (cref ,code (fx+ p# 1))))
+           (t (let* ((dst# (fx+ ,fp (cref ,code (fx+ p# 1)))) (sop# (cref ,code p#))
                      ((u# !i32-vec) (sput ,st dst# v#)))
                 (cond
                   ((and (fx= ,op 230) (fx>= ,f1 4)) (,cont (simple-branch-pc ,code (fx+ p# 2) v#) u# ,sp (fx- ,f1 4)))
                   ((fx= sop# 33) (,cont (fx+ p# 2) u# ,sp (fx- ,f1 3)))
                   (t (,cont (fx+ p# 2) (sput u# ,sp v#) (fx+ ,sp 1) (fx- ,f1 3))))))))))
 
-  ;; Inline call-free fused (local.get | i32.const) + i32-alu [+ set/tee/br] consuming stack top.
+  ;; Inline call-free fused (local.get | i32.const) + i32-alu [+ set/tee/br] consuming stack top (high-offset-first BCE).
   (defmacro hot-fused-top! (code st pc sp fp f1 op cont push-loc)
     `(if (fx< ,f1 1)
        (if (fx>= ,op 234) (,cont (fx+ ,pc 2) (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) ,f1) ,push-loc)
-       (let* ((r0# (cref ,code (fx+ ,pc 1))) (alu# (cref ,code (fx+ ,pc 2)))
+       (let* ((alu# (cref ,code (fx+ ,pc 2))) (r0# (cref ,code (fx+ ,pc 1)))
               (a# (sref ,st (fx- ,sp 1)))
               (b# (if (fx>= ,op 234) (fxand r0# 4294967295) (sref ,st (fx+ ,fp r0#))))
               (v# (i32-alu! alu# a# b#))
@@ -401,39 +428,113 @@
          (cond
            ((or (fx= ,op 231) (fx= ,op 234) (fx= ,f1 1)) (,cont p# (sput ,st (fx- ,sp 1) v#) ,sp (fx- ,f1 1)))
            ((or (fx= ,op 233) (fx= ,op 236)) (,cont (simple-branch-pc ,code p# v#) ,st (fx- ,sp 1) (fx- ,f1 2)))
-           (t (let* ((sop# (cref ,code p#)) (dst# (fx+ ,fp (cref ,code (fx+ p# 1))))
+           (t (let* ((dst# (fx+ ,fp (cref ,code (fx+ p# 1)))) (sop# (cref ,code p#))
                      ((u# !i32-vec) (sput ,st dst# v#)))
                 (if (fx= sop# 33)
                   (,cont (fx+ p# 2) u# (fx- ,sp 1) (fx- ,f1 2))
                   (,cont (fx+ p# 2) (sput u# (fx- ,sp 1) v#) ,sp (fx- ,f1 2)))))))))
 
-  ;; Inline call-free op 20: local.get a; local.get b; i32.add; i32.const k; i32.rotl; local.get c; i32.xor; local.set d.
+  ;; Inline call-free select (op 16) for 1-slot and 2-slot values inside run-hot; v128 exits cold.
+  (defmacro hot-select! (code st pc sp f1 cont cold-exit)
+    `(let ((c# (sref-s ,st (fx- ,sp 1))) (n# (cref ,code (fx+ ,pc 1))))
+       (cond
+         ((fx= n# 1)
+          (let ((v# (if (fx= c# 0) (sref-s ,st (fx- ,sp 2)) (sref-s ,st (fx- ,sp 3)))))
+            (,cont (fx+ ,pc 2) (sput-s ,st (fx- ,sp 3) v#) (fx- ,sp 2) ,f1)))
+         ((fx= n# 2)
+          (let ((hi# (if (fx= c# 0) (sref-s ,st (fx- ,sp 2)) (sref-s ,st (fx- ,sp 4))))
+                (lo# (if (fx= c# 0) (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 5)))))
+            (,cont (fx+ ,pc 2) (sput-s (sput-s ,st (fx- ,sp 4) hi#) (fx- ,sp 5) lo#) (fx- ,sp 3) ,f1)))
+         (t ,cold-exit))))
+
+  ;; Inline call-free br_table (op 7) for 0/1 kept slots and non-return target inside run-hot.
+  (defmacro hot-br-table! (code st pc sp fp f1 cont cold-exit)
+    `(let* ((n# (cref ,code (fx+ ,pc 1))) (idx# (sref ,st (fx- ,sp 1)))
+            (e# (fx+ (fx+ ,pc 4) (fx* 3 (if (fx< idx# n#) idx# n#))))
+            (dst# (fx+ ,fp (cref ,code (fx+ e# 2)))) (keep# (cref ,code (fx+ e# 1))) (tgt# (cref ,code e#)))
+       (cond
+         ((fx< tgt# 0) ,cold-exit)
+         ((fx= keep# 0) (,cont tgt# ,st dst# ,f1))
+         ((fx= keep# 1) (,cont tgt# (sput-s ,st dst# (sref-s ,st (fx- ,sp 2))) (fx+ dst# 1) ,f1))
+         (t ,cold-exit))))
+
+  ;; Inline call-free aligned i64.load (41) and narrow i32 loads (44..47) inside run-hot; unaligned/OOB exit cold.
+  (defmacro hot-load-op! (code st mem msz pc sp op f1 cont cold-exit)
+    `(let ((ea# (fx+ (sref ,st (fx- ,sp 1)) (cu32 ,code (fx+ ,pc 1)))))
+       (case ,op
+         (41 (if (and (fx= (fxand ea# 3) 0) (fx<= (fx+ ea# 8) ,msz))
+               (let* ((w# (fxshr ea# 2)) (hi# (i32-vec-ref ,mem (fx+ w# 1))) (lo# (i32-vec-ref ,mem w#)))
+                 (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp hi#) (fx- ,sp 1) lo#) (fx+ ,sp 1) ,f1))
+               ,cold-exit))
+         ((44 45)
+          (if (fx< ea# ,msz)
+            (let ((b# (fxand (fxshr (i32-vec-ref ,mem (fxshr ea# 2)) (fxshl (fxand ea# 3) 3)) 255)))
+              (,cont (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) (if (fx= ,op 44) (fx- (fxxor b# 128) 128) b#)) ,sp ,f1))
+            ,cold-exit))
+         (else
+          (if (and (fx= (fxand ea# 1) 0) (fx<= (fx+ ea# 2) ,msz))
+            (let ((u# (fxand (fxshr (i32-vec-ref ,mem (fxshr ea# 2)) (fxshl (fxand ea# 3) 3)) 65535)))
+              (,cont (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) (if (fx= ,op 46) (fx- (fxxor u# 32768) 32768) u#)) ,sp ,f1))
+            ,cold-exit)))))
+
+  ;; Inline call-free unboxed u64 i64 arithmetic/bitwise/shift/eq opcodes (81, 82, 124..126, 131..136) inside run-hot.
+  (defmacro hot-i64-op! (st sp op f1 pc cont)
+    `(case ,op
+       ((81 82)
+        (let ((eq64# (and (fx= (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 1)))
+                          (fx= (sref-s ,st (fx- ,sp 4)) (sref-s ,st (fx- ,sp 2))))))
+          (,cont (fx+ ,pc 1) (sput-s ,st (fx- ,sp 4) (if eq64# (if (fx= ,op 81) 1 0) (if (fx= ,op 81) 0 1))) (fx- ,sp 3) ,f1)))
+       (131 (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) (fxand (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 1))))
+              (fx- ,sp 4) (fxand (sref-s ,st (fx- ,sp 4)) (sref-s ,st (fx- ,sp 2)))) (fx- ,sp 2) ,f1))
+       (132 (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) (fxor (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 1))))
+              (fx- ,sp 4) (fxor (sref-s ,st (fx- ,sp 4)) (sref-s ,st (fx- ,sp 2)))) (fx- ,sp 2) ,f1))
+       (133 (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) (fxxor (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 1))))
+              (fx- ,sp 4) (fxxor (sref-s ,st (fx- ,sp 4)) (sref-s ,st (fx- ,sp 2)))) (fx- ,sp 2) ,f1))
+       (else
+        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2)))
+               (ahs# (sref-s ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+               (au# (u64-or al# (u64-shl (fxand ahs# 4294967295) 32)))
+               (k# (fxand bl# 63))
+               (ru# (case ,op
+                      (124 (u64+ au# (u64-or bl# (u64-shl bh# 32))))
+                      (125 (u64- au# (u64-or bl# (u64-shl bh# 32))))
+                      (126 (u64* au# (u64-or bl# (u64-shl bh# 32))))
+                      (134 (u64-shl au# k#))
+                      (136 (u64-shr au# k#))
+                      (else (if (or (fx= k# 0) (fx>= ahs# 0))
+                              (u64-shr au# k#)
+                              (u64-or (u64-shr au# k#) (u64-shl (u64- 0 1) (fx- 64 k#)))))))
+               (rl0# (u64-and ru# 4294967295)) (rh0# (u64-and (u64-shr ru# 32) 4294967295))
+               (rl# (if (fixnump rl0#) rl0# 0)) (rh# (if (fixnump rh0#) rh0# 0)))
+          (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) rh#) (fx- ,sp 4) rl#) (fx- ,sp 2) ,f1)))))
+
+  ;; Inline call-free op 20: local.get a; local.get b; i32.add; i32.const k; i32.rotl; local.get c; i32.xor; local.set d (high-offset BCE).
   (defmacro hot-op20! (code st pc sp fp f1 cont push-loc)
     `(if (fx< ,f1 7) ,push-loc
-       (let* ((la# (cref ,code (fx+ ,pc 1))) (lb# (cref ,code (fx+ ,pc 3)))
-              (k# (fxand (cref ,code (fx+ ,pc 6)) 31)) (lc# (cref ,code (fx+ ,pc 9))) (ld# (cref ,code (fx+ ,pc 12)))
+       (let* ((ld# (cref ,code (fx+ ,pc 12))) (lc# (cref ,code (fx+ ,pc 9)))
+              (k# (fxand (cref ,code (fx+ ,pc 6)) 31)) (lb# (cref ,code (fx+ ,pc 3))) (la# (cref ,code (fx+ ,pc 1)))
               (sum# (fxand (fx+ (sref-s ,st (fx+ ,fp la#)) (sref-s ,st (fx+ ,fp lb#))) 4294967295))
               (rot# (fxor (fxshl sum# k#) (fxshr sum# (fx- 32 k#)))))
          (,cont (fx+ ,pc 13) (sput ,st (fx+ ,fp ld#) (fxxor rot# (sref-s ,st (fx+ ,fp lc#)))) ,sp (fx- ,f1 7)))))
 
-  ;; Inline call-free op 21: local.get a; i32.eqz; br_if/br_if_false tgt (zero-test branch!).
+  ;; Inline call-free op 21: local.get a; i32.eqz; br_if/br_if_false tgt (high-offset BCE).
   (defmacro hot-op21! (code st pc sp fp f1 cont push-loc)
     `(if (fx< ,f1 2) ,push-loc
-       (let* ((v# (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1)))))
-              (bop# (cref ,code (fx+ ,pc 3))) (tgt# (cref ,code (fx+ ,pc 4))))
+       (let* ((tgt# (cref ,code (fx+ ,pc 4))) (bop# (cref ,code (fx+ ,pc 3)))
+              (v# (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1))))))
          (,cont (if (fx= bop# 5) (if (fx= v# 0) tgt# (fx+ ,pc 5)) (if (fx= v# 0) (fx+ ,pc 5) tgt#))
                 ,st ,sp (fx- ,f1 2)))))
 
-  ;; Inline call-free op 22: local.get y; local.get n; i32.const m; i32.and; f32.convert_i32_s; f32.op1; f32.const c; f32.op2; local.set d.
+  ;; Inline call-free op 22: local.get y; local.get n; i32.const m; i32.and; f32.convert_i32_s; f32.op1; f32.const c; f32.op2; local.set d (high-offset BCE).
   ;; NaN operands fall back to push-local before widening so guest sNaN never traps under FE_INVALID.
   (defmacro hot-op22! (code st pc sp fp f1 cont push-loc)
     `(if (fx< ,f1 8) ,push-loc
-       (let* ((ly# (cref ,code (fx+ ,pc 1))) (ab# (sref ,st (fx+ ,fp ly#)))
-              (cb# (cu32 ,code (fx+ ,pc 10))))
+       (let* ((ld# (cref ,code (fx+ ,pc 13))) (cb# (cu32 ,code (fx+ ,pc 10)))
+              (ly# (cref ,code (fx+ ,pc 1))) (ab# (sref ,st (fx+ ,fp ly#))))
          (if (or (fx> (fxand ab# 2147483647) 2139095040) (fx> (fxand cb# 2147483647) 2139095040))
            ,push-loc
-           (let* ((ln# (cref ,code (fx+ ,pc 3))) (mk# (cref ,code (fx+ ,pc 5)))
-                  (fop1# (cref ,code (fx+ ,pc 8))) (fop2# (cref ,code (fx+ ,pc 11))) (ld# (cref ,code (fx+ ,pc 13)))
+           (let* ((fop2# (cref ,code (fx+ ,pc 11))) (fop1# (cref ,code (fx+ ,pc 8)))
+                  (mk# (cref ,code (fx+ ,pc 5))) (ln# (cref ,code (fx+ ,pc 3)))
                   (s# (fxand (sref-s ,st (fx+ ,fp ln#)) mk#))
                   (yf# (f64 s#))
                   (y# (if (and (fx>= s# -16777216) (fx<= s# 16777216)) yf# (f32-bits->f64 (f64->f32-bits yf#))))
@@ -446,14 +547,15 @@
                (,cont (fx+ ,pc 14) (sput ,st (fx+ ,fp ld#) (f64->f32-bits r2#)) ,sp (fx- ,f1 8))
                ,push-loc))))))
 
-  ;; Inline call-free op 199: local.get a; local.get i; i32.const k; i32.shl; i32.load off; i32.alu; local.set d.
+  ;; Inline call-free op 199: local.get a; local.get i; i32.const k; i32.shl; i32.load off; i32.alu; local.set d (high-offset BCE).
   (defmacro hot-op199! (code st mem msz pc sp fp f1 cont push-loc)
     `(if (fx< ,f1 6) ,push-loc
-       (let* ((li# (cref ,code (fx+ ,pc 3))) (k# (fxand (cref ,code (fx+ ,pc 5)) 31))
-              (off# (cu32 ,code (fx+ ,pc 8)))
+       (let* ((ld# (cref ,code (fx+ ,pc 11))) (alu# (cref ,code (fx+ ,pc 9)))
+              (off# (cu32 ,code (fx+ ,pc 8))) (k# (fxand (cref ,code (fx+ ,pc 5)) 31))
+              (li# (cref ,code (fx+ ,pc 3)))
               (ea# (fx+ (fxand (fxshl (sref ,st (fx+ ,fp li#)) k#) 4294967295) off#)))
          (if (and (fx= (fxand ea# 3) 0) (fx<= (fx+ ea# 4) ,msz))
-           (let* ((la# (cref ,code (fx+ ,pc 1))) (alu# (cref ,code (fx+ ,pc 9))) (ld# (cref ,code (fx+ ,pc 11)))
+           (let* ((la# (cref ,code (fx+ ,pc 1)))
                   (mv# (i32-vec-ref ,mem (fxshr ea# 2)))
                   (res# (if (fx= alu# 106)
                           (fx+ (sref-s ,st (fx+ ,fp la#)) mv#)
@@ -473,69 +575,71 @@
            (,store-cont (fx+ ,pc 8) (fx- ,sp 2) (i32-vec-set ,mem (fxshr ea# 2) (fxshr (fxshl v# 29) 29)) (fx- ,f1 4)))
          (,cont (fx+ ,pc 2) (sput-s ,st ,sp (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1))))) (fx+ ,sp 1) ,f1))))
 
-  ;; Inline call-free op 201: local.get a; i32.const c; i32.sub; i32.const idx; call_indirect(canon, 0).
+  ;; Inline call-free op 201: local.get a; i32.const c; i32.sub; i32.const idx; call_indirect(canon, 0) (high-offset BCE).
   (defmacro hot-op201! (code st frames tab0 pc sp fp mem msz f1 dleft push-loc run-fn)
     `(if (fx< ,f1 4) ,push-loc
-       (let* ((la# (cref ,code (fx+ ,pc 1))) (c# (cref ,code (fx+ ,pc 3)))
-              (idx# (cu32 ,code (fx+ ,pc 6))) (canon# (cref ,code (fx+ ,pc 8)))
+       (let* ((canon# (cref ,code (fx+ ,pc 8))) (idx# (cu32 ,code (fx+ ,pc 6)))
+              (c# (cref ,code (fx+ ,pc 3))) (la# (cref ,code (fx+ ,pc 1)))
               (v# (fxshr (fxshl (fx- (sref-s ,st (fx+ ,fp la#)) c#) 29) 29))
               (b# (fxshl idx# 2)) (sp1# (fx+ ,sp 1)))
          (if (and (fx< b# (i32-vec-len ,tab0)) (fx= (cref ,tab0 b#) canon#))
-           (let* ((en# (cref ,tab0 (fx+ b# 1))) (nps# (cref ,tab0 (fx+ b# 2)))
-                  (need# (cref ,tab0 (fx+ b# 3))) (nfp# (fx- sp1# nps#)))
+           (let* ((need# (cref ,tab0 (fx+ b# 3))) (nps# (cref ,tab0 (fx+ b# 2)))
+                  (en# (cref ,tab0 (fx+ b# 1))) (nfp# (fx- sp1# nps#)))
              (if (and (fx> ,dleft 0) (fx<= (fx+ nfp# need#) (fx- (i32-vec-len ,st) 8)))
-               (,run-fn (sput-s (sput-s (sput-s ,st ,sp v#) sp1# (fx+ ,pc 10)) (fx+ sp1# 1) ,fp)
+               (,run-fn (sput-s (sput-s (sput-s ,st (fx+ sp1# 1) ,fp) sp1# (fx+ ,pc 10)) ,sp v#)
                  ,code ,frames ,tab0 en# (fx+ sp1# 2) nfp# ,mem ,msz (fx- ,f1 4) (fx- ,dleft 1))
-               (st-exit! (sput-s (sput-s ,st ,sp v#) sp1# (cref ,code (fx+ ,pc 6))) 2 (fx+ ,pc 7) (fx+ sp1# 1) ,fp (fx- ,f1 3) ,dleft 0)))
-           (st-exit! (sput-s (sput-s ,st ,sp v#) sp1# (cref ,code (fx+ ,pc 6))) 2 (fx+ ,pc 7) (fx+ sp1# 1) ,fp (fx- ,f1 3) ,dleft 0)))))
+               (st-exit! (sput-s (sput-s ,st sp1# (cref ,code (fx+ ,pc 6))) ,sp v#) 2 (fx+ ,pc 7) (fx+ sp1# 1) ,fp (fx- ,f1 3) ,dleft 0)))
+           (st-exit! (sput-s (sput-s ,st sp1# (cref ,code (fx+ ,pc 6))) ,sp v#) 2 (fx+ ,pc 7) (fx+ sp1# 1) ,fp (fx- ,f1 3) ,dleft 0)))))
 
-  ;; Inline call-free op 205: i32.const k; i32.rotl; local.get b; i32.xor; local.set d (ARX mix step).
+  ;; Inline call-free op 205: i32.const k; i32.rotl; local.get b; i32.xor; local.set d (high-offset BCE).
   (defmacro hot-op205! (code st pc sp fp f1 cont)
     `(if (fx< ,f1 4)
        (,cont (fx+ ,pc 2) (sput-s ,st ,sp (cref ,code (fx+ ,pc 1))) (fx+ ,sp 1) ,f1)
-       (let* ((k# (fxand (cref ,code (fx+ ,pc 1)) 31)) (lb# (cref ,code (fx+ ,pc 4))) (ld# (cref ,code (fx+ ,pc 7)))
+       (let* ((ld# (cref ,code (fx+ ,pc 7))) (lb# (cref ,code (fx+ ,pc 4))) (k# (fxand (cref ,code (fx+ ,pc 1)) 31))
               (a# (sref ,st (fx- ,sp 1))) (b# (sref-s ,st (fx+ ,fp lb#)))
               (rot# (fxor (fxshl a# k#) (fxshr a# (fx- 32 k#)))))
          (,cont (fx+ ,pc 8) (sput ,st (fx+ ,fp ld#) (fxxor rot# b#)) (fx- ,sp 1) (fx- ,f1 4)))))
 
-  ;; Inline call-free op 206: if (local[a] <u c) return local[b] (via jmp->ret1), else goto else_tgt.
+  ;; Inline call-free op 206: if (local[a] <u c) return local[b] (via jmp->ret1), else goto else_tgt (high-offset BCE).
   (defmacro hot-op206! (code st pc sp fp f1 cont push-loc ret1-fn)
-    `(let* ((la# (cref ,code (fx+ ,pc 1))) (c# (cu32 ,code (fx+ ,pc 3))) (etgt# (cref ,code (fx+ ,pc 6)))
+    `(let* ((etgt# (cref ,code (fx+ ,pc 6))) (c# (cu32 ,code (fx+ ,pc 3))) (la# (cref ,code (fx+ ,pc 1)))
             (sv# (sref-s ,st (fx+ ,fp la#))))
        (if (fx< (fxand sv# 4294967295) c#)
          (if (fx< ,f1 6) ,push-loc
-           (let* ((lb# (cref ,code (fx+ ,pc 8))) (rtgt# (cref ,code (fx+ ,pc 10))) (nls# (cref ,code (fx+ rtgt# 2))))
+           (let* ((rtgt# (cref ,code (fx+ ,pc 10))) (lb# (cref ,code (fx+ ,pc 8))) (nls# (cref ,code (fx+ rtgt# 2))))
              (,ret1-fn (if (fx= lb# la#) sv# (sref-s ,st (fx+ ,fp lb#))) nls# (fx- ,f1 6))))
          (if (fx< ,f1 3) ,push-loc (,cont etgt# ,st ,sp (fx- ,f1 3))))))
 
-  ;; Inline call-free op 207: local.get a; i32.const c; i32.add; local.tee d; local.get e; i32.lt_u; br_if tgt.
+  ;; Inline call-free op 207: local.get a; i32.const c; i32.add; local.tee d; local.get e; i32.lt_u; br_if tgt (high-offset BCE).
   (defmacro hot-op207! (code st pc sp fp f1 cont push-loc)
     `(if (fx< ,f1 6) ,push-loc
-       (let* ((la# (cref ,code (fx+ ,pc 1))) (c# (cref ,code (fx+ ,pc 3)))
-              (ld# (cref ,code (fx+ ,pc 6))) (le# (cref ,code (fx+ ,pc 8))) (tgt# (cref ,code (fx+ ,pc 11)))
+       (let* ((tgt# (cref ,code (fx+ ,pc 11))) (la# (cref ,code (fx+ ,pc 1)))
+              (c# (cref ,code (fx+ ,pc 3))) (ld# (cref ,code (fx+ ,pc 6))) (le# (cref ,code (fx+ ,pc 8)))
               (v# (fxshr (fxshl (fx+ (sref-s ,st (fx+ ,fp la#)) c#) 29) 29))
               (vu# (fxand v# 4294967295))
               (lim# (if (fx= ld# le#) vu# (sref ,st (fx+ ,fp le#)))))
          (,cont (if (fx< vu# lim#) tgt# (fx+ ,pc 12)) (sput-s ,st (fx+ ,fp ld#) v#) ,sp (fx- ,f1 6)))))
 
-  ;; Inline call-free op 246: local.get a; i32.const c; i32.sub; call f.
+  ;; Inline call-free op 246: local.get a; i32.const c; i32.sub; call f (high-offset BCE).
   (defmacro hot-op246! (code st frames tab0 pc sp fp mem msz f1 dleft push-loc run-fn)
     `(if (fx< ,f1 3) ,push-loc
-       (let* ((la# (cref ,code (fx+ ,pc 1))) (c# (cref ,code (fx+ ,pc 3))) (fi# (fxshl (cref ,code (fx+ ,pc 6)) 2))
-              (en# (cref ,frames fi#)) (nps# (cref ,frames (fx+ fi# 1)))
-              (nls# (cref ,frames (fx+ fi# 2))) (need# (cref ,frames (fx+ fi# 3)))
+       (let* ((fi# (fxshl (cref ,code (fx+ ,pc 6)) 2)) (c# (cref ,code (fx+ ,pc 3))) (la# (cref ,code (fx+ ,pc 1)))
+              (need# (cref ,frames (fx+ fi# 3))) (nls# (cref ,frames (fx+ fi# 2)))
+              (nps# (cref ,frames (fx+ fi# 1))) (en# (cref ,frames fi#))
               (v# (fxshr (fxshl (fx- (sref-s ,st (fx+ ,fp la#)) c#) 29) 29))
               (sp1# (fx+ ,sp 1)) (nfp# (fx- sp1# nps#)))
          (if (and (fx>= en# 0) (fx= nps# nls#) (fx> ,dleft 0) (fx<= (fx+ nfp# need#) (fx- (i32-vec-len ,st) 8)))
-           (,run-fn (sput-s (sput-s (sput-s ,st ,sp v#) sp1# (fx+ ,pc 7)) (fx+ sp1# 1) ,fp)
+           (,run-fn (sput-s (sput-s (sput-s ,st (fx+ sp1# 1) ,fp) sp1# (fx+ ,pc 7)) ,sp v#)
              ,code ,frames ,tab0 en# (fx+ sp1# 2) nfp# ,mem ,msz (fx- ,f1 3) (fx- ,dleft 1))
            (st-exit! (sput-s ,st ,sp v#) 2 (fx+ ,pc 5) sp1# ,fp (fx- ,f1 2) ,dleft 0)))))
 
-  ;; Compact helper writing (npc, fuel_lo, fuel_hi, tag) into trailing metadata slots m..m+3 of !i32-vec st.
+  ;; Compact helper writing (npc, fuel_lo, fuel_hi, tag) high-offset-first into trailing metadata slots m..m+3.
   (def- st-kres ((s !i32-vec) (npc i64) (fl i64) (tag i64)) -> !i32-vec
     (let ((m (fx- (i32-vec-len s) 8)))
-      (sput-s (sput-s (sput-s (sput-s s m npc) (fx+ m 1) (fxshr (fxshl fl 29) 29))
-                      (fx+ m 2) (fxshr fl 32)) (fx+ m 3) tag)))
+      (sput-s (sput-s (sput-s (sput-s s (fx+ m 3) (fxshr (fxshl tag 29) 29))
+                      (fx+ m 2) (fxshr fl 32))
+                      (fx+ m 1) (fxshr (fxshl fl 29) 29))
+              m (fxshr (fxshl npc 29) 29))))
 
   ;; One 32-bit ARX step over untagged u64 x and i using compile-time constant shifts k + rk = 32 (lowers to 1-cycle l.rotr32!).
   (defmacro arx-step-c (xv iv k rk)
@@ -650,15 +754,15 @@
       (msx-xor-ip (i32-vec-set dst (fx+ base i) (fxxor (i32-vec-ref dst (fx+ base i)) (i32-vec-ref qv i)))
         qv base (fx+ i 1) n)))
 
-  ;; Canonical in-place i32-vec scalar add dst[i] += d (auto-vectorizes to AVX2/SSE2/NEON/Wasm SIMD128 vpaddd).
+  ;; Canonical in-place i32-vec scalar add dst[i] = (dst[i] + d) & 0x7fffffff (0 overflow check, pure AVX-512/AVX2/NEON vpaddd!).
   (def- msx-add-sc ((dst !i32-vec) (d i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst
-      (msx-add-sc (i32-vec-set dst i (fx+ (i32-vec-ref dst i) d)) d (fx+ i 1) n)))
+      (msx-add-sc (i32-vec-set dst i (fxand (fx+ (i32-vec-ref dst i) d) 2147483647)) d (fx+ i 1) n)))
 
-  ;; Canonical shift-copy + scalar add dst[dbase+i] = dst[sbase+i] + d for in-place SIMD doubling (zero stack spill!).
+  ;; Canonical shift-copy + scalar add dst[dbase+i] = (dst[sbase+i] + d) & 0x7fffffff (0 overflow check, pure SIMD doubling!).
   (def- msx-dbl-at ((dst !i32-vec) (sbase i64) (dbase i64) (d i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst
-      (msx-dbl-at (i32-vec-set dst (fx+ dbase i) (fx+ (i32-vec-ref dst (fx+ sbase i)) d))
+      (msx-dbl-at (i32-vec-set dst (fx+ dbase i) (fxand (fx+ (i32-vec-ref dst (fx+ sbase i)) d) 2147483647))
         sbase dbase d (fx+ i 1) n)))
 
   ;; Doubles dst[base..base+k) up to dst[base..base+tot) via SIMD doubling with per-element step d0 * k.
@@ -769,27 +873,28 @@
   (defmacro fp-dec1-ystep (y c2 d)
     `(f32-fma (f32-fma ,y 1.0 ,d) ,c2 -0.0))
 
-  ;; 8x-unrolled zero-alloc unit-decrement (step==1, i0>0) dual f64/f32 decay leaf returning (rl rh yb ok) in fixnums.
-  ;; Executes every single IEEE-754 f64/f32 step honestly; NaN is sticky so checking finiteness at exit is 100% exact.
+  ;; Binds 4 consecutive exact IEEE-754 f64/f32 steps (x, y) at offsets i0..i0-3 and evaluates body.
+  (defmacro fp-dec1-4 (x y c1 c2 i0 mk xout yout body)
+    `(let* ((i0# ,i0)
+            (xa# (f64* (f64+ ,x (f64 i0#)) ,c1)) (ya# (fp-dec1-ystep ,y ,c2 (f64 (fxand i0# ,mk))))
+            (i1# (fx- i0# 1))
+            (xb# (f64* (f64+ xa# (f64 i1#)) ,c1)) (yb# (fp-dec1-ystep ya# ,c2 (f64 (fxand i1# ,mk))))
+            (i2# (fx- i0# 2))
+            (xc# (f64* (f64+ xb# (f64 i2#)) ,c1)) (yc# (fp-dec1-ystep yb# ,c2 (f64 (fxand i2# ,mk))))
+            (i3# (fx- i0# 3))
+            (,xout (f64* (f64+ xc# (f64 i3#)) ,c1)) (,yout (fp-dec1-ystep yc# ,c2 (f64 (fxand i3# ,mk)))))
+       ,body))
+
+  ;; 16x-unrolled zero-alloc unit-decrement (step==1, i0>0) dual f64/f32 decay leaf returning (rl rh yb ok) in fixnums.
+  ;; Executes every single IEEE-754 f64/f32 step honestly; 16x halves the loop-edge cvtss2sd/cvtsd2ss penalty on y.
   (def- fp-dec1-go ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (end i64) (mk i64)) -> (values i64 i64 i64 i64)
     (cond
-      ((fx<= (fx+ end 8) i)
-       (let* ((x1 (f64* (f64+ x (f64 i)) c1)) (y1 (fp-dec1-ystep y c2 (f64 (fxand i mk))))
-              (i1 (fx- i 1))
-              (x2 (f64* (f64+ x1 (f64 i1)) c1)) (y2 (fp-dec1-ystep y1 c2 (f64 (fxand i1 mk))))
-              (i2 (fx- i 2))
-              (x3 (f64* (f64+ x2 (f64 i2)) c1)) (y3 (fp-dec1-ystep y2 c2 (f64 (fxand i2 mk))))
-              (i3 (fx- i 3))
-              (x4 (f64* (f64+ x3 (f64 i3)) c1)) (y4 (fp-dec1-ystep y3 c2 (f64 (fxand i3 mk))))
-              (i4 (fx- i 4))
-              (x5 (f64* (f64+ x4 (f64 i4)) c1)) (y5 (fp-dec1-ystep y4 c2 (f64 (fxand i4 mk))))
-              (i5 (fx- i 5))
-              (x6 (f64* (f64+ x5 (f64 i5)) c1)) (y6 (fp-dec1-ystep y5 c2 (f64 (fxand i5 mk))))
-              (i6 (fx- i 6))
-              (x7 (f64* (f64+ x6 (f64 i6)) c1)) (y7 (fp-dec1-ystep y6 c2 (f64 (fxand i6 mk))))
-              (i7 (fx- i 7))
-              (x8 (f64* (f64+ x7 (f64 i7)) c1)) (y8 (fp-dec1-ystep y7 c2 (f64 (fxand i7 mk)))))
-         (fp-dec1-go x8 c1 y8 c2 (fx- i 8) end mk)))
+      ((fx<= (fx+ end 16) i)
+       (fp-dec1-4 x y c1 c2 i mk x4 y4
+         (fp-dec1-4 x4 y4 c1 c2 (fx- i 4) mk x8 y8
+           (fp-dec1-4 x8 y8 c1 c2 (fx- i 8) mk x12 y12
+             (fp-dec1-4 x12 y12 c1 c2 (fx- i 12) mk x16 y16
+               (fp-dec1-go x16 c1 y16 c2 (fx- i 16) end mk))))))
       ((fx> i end)
        (let* ((x2 (f64* (f64+ x (f64 i)) c1)) (y2 (fp-dec1-ystep y c2 (f64 (fxand i mk)))))
          (fp-dec1-go x2 c1 y2 c2 (fx- i 1) end mk)))
@@ -873,16 +978,19 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; Honest 8x-unrolled per-iteration modular accumulator loop for positive non-wrapping range (zero closed-form shortcuts).
-  ;; Every 8 steps, 0 <= acc < 2^32 and 0 < n <= 2^31-1 so acc + 8*n < 2^35 << 2^60 (100% fixnum-safe, exact mod 2^32!).
+  ;; Honest 16x-unrolled per-iteration modular accumulator loop for positive non-wrapping range (zero closed-form shortcuts).
+  ;; Every 16 steps, 0 <= acc < 2^32 and 0 < n <= 2^31-1 so acc + 16*n < 2^36 << 2^60 (100% fixnum-safe, exact mod 2^32!).
   (def- tail2-pos-go ((n i64) (acc i64) (c i64) (stps i64)) -> (values i64 i64)
     (cond
-      ((fx>= stps 8)
+      ((fx>= stps 16)
        (let* ((n1 (fx- n c)) (n2 (fx- n1 c)) (n3 (fx- n2 c)) (n4 (fx- n3 c))
               (n5 (fx- n4 c)) (n6 (fx- n5 c)) (n7 (fx- n6 c)) (n8 (fx- n7 c))
-              (a1 (fx+ (fx+ (fx+ acc n) (fx+ n1 n2)) (fx+ (fx+ n3 n4) (fx+ n5 n6))))
-              (a2 (fxand (fx+ a1 n7) 4294967295)))
-         (tail2-pos-go n8 a2 c (fx- stps 8))))
+              (n9 (fx- n8 c)) (n10 (fx- n9 c)) (n11 (fx- n10 c)) (n12 (fx- n11 c))
+              (n13 (fx- n12 c)) (n14 (fx- n13 c)) (n15 (fx- n14 c)) (n16 (fx- n15 c))
+              (s0 (fx+ (fx+ (fx+ acc n) (fx+ n1 n2)) (fx+ (fx+ n3 n4) (fx+ n5 n6))))
+              (s1 (fx+ (fx+ (fx+ n7 n8) (fx+ n9 n10)) (fx+ (fx+ n11 n12) (fx+ n13 n14))))
+              (a2 (fxand (fx+ (fx+ s0 s1) n15) 4294967295)))
+         (tail2-pos-go n16 a2 c (fx- stps 16))))
       ((fx> stps 0) (tail2-pos-go (fx- n c) (fxand (fx+ acc n) 4294967295) c (fx- stps 1)))
       (t (values (fxshr (fxshl n 29) 29) (fxshr (fxshl acc 29) 29)))))
 
@@ -920,34 +1028,35 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; Single-register 5-bit zero-sentinel binary-recursion leaf (1 <= cbase <= arg < 32, c1 <= c2, depth <= 11).
+  ;; 5-param zero-spill single-register 5-bit binary-recursion leaf (cfg = cbase | (c1 << 6) | (c2 << 12), 1 <= c1 <= c2 <= cbase < 32).
   ;; Executes every recursive subtree call explicitly without algebraic memoization or DP shortcuts.
-  (def- binrec-reg5-go ((cur i64) (acc i64) (stk i64) (cbase i64) (c1 i64) (c2 i64) (f i64))
+  (def- binrec-reg5-go ((cur i64) (acc i64) (stk i64) (cfg i64) (f i64))
     -> (values i64 i64)
-    (let ((a (fx- cur c1)) (b (fx- cur c2)))
+    (let* ((cbase (fxand cfg 63)) (c1 (fxand (fxshr cfg 6) 63)) (c2 (fxshr cfg 12))
+           (a (fx- cur c1)) (b (fx- cur c2)))
       (cond
         ((fx< a cbase)
          (if (fx>= f 29)
            (let ((acc2 (fx+ acc (fx+ a b))) (f2 (fx- f 29)))
              (if (fx= stk 0)
                (values (fxshr (fxshl acc2 29) 29) f2)
-               (binrec-reg5-go (fxand stk 31) acc2 (fxshr stk 5) cbase c1 c2 f2)))
+               (binrec-reg5-go (fxand stk 31) acc2 (fxshr stk 5) cfg f2)))
            (values 0 -1)))
         ((fx< b cbase)
-         (if (fx>= f 22) (binrec-reg5-go a (fx+ acc b) stk cbase c1 c2 (fx- f 22)) (values 0 -1)))
+         (if (fx>= f 22) (binrec-reg5-go a (fx+ acc b) stk cfg (fx- f 22)) (values 0 -1)))
         (t
          (let ((b1 (fx- b c1)) (b2 (fx- b c2)))
            (cond
              ((fx< b1 cbase)
               (if (fx>= f 44)
-                (binrec-reg5-go a (fx+ acc (fx+ b1 b2)) stk cbase c1 c2 (fx- f 44))
+                (binrec-reg5-go a (fx+ acc (fx+ b1 b2)) stk cfg (fx- f 44))
                 (values 0 -1)))
              ((and (fx< b2 cbase) (fx< (fx- b1 c1) cbase))
               (if (fx>= f 66)
-                (binrec-reg5-go a (fx+ acc (fx+ b2 (fx+ (fx- b1 c1) (fx- b1 c2)))) stk cbase c1 c2 (fx- f 66))
+                (binrec-reg5-go a (fx+ acc (fx+ b2 (fx+ (fx- b1 c1) (fx- b1 c2)))) stk cfg (fx- f 66))
                 (values 0 -1)))
              ((fx>= f 15)
-              (binrec-reg5-go b acc (fxor (fxshl stk 5) a) cbase c1 c2 (fx- f 15)))
+              (binrec-reg5-go b acc (fxor (fxshl stk 5) a) cfg (fx- f 15)))
              (t (values 0 -1))))))))
 
   ;; 1-arg additive self-binary-recursion explicit-stack fallback leaf for deep trees (depth > 11, exact 7/15/22 fuel!).
@@ -1001,7 +1110,7 @@
                    (m-off (if (fx< hi-c (fxshl lo-c 1)) hi-c (fxshl lo-c 1))))
               (cond
                 ((and (fx>= cbase 1) (fx< arg 32) (fx<= (fx- arg (fx+ cbase m-off)) (fx* 11 hi-c)))
-                 (bind ((res i64) (fl2 i64)) (binrec-reg5-go arg 0 0 cbase lo-c hi-c fuel)
+                 (bind ((res i64) (fl2 i64)) (binrec-reg5-go arg 0 0 (fxor cbase (fxor (fxshl lo-c 6) (fxshl hi-c 12))) fuel)
                    (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1))))
                 ((fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8))
                  (binrec-self-go st arg 0 sp sp cbase lo-c hi-c fuel))

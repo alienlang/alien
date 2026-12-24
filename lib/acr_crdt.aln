@@ -279,13 +279,15 @@
   (def orset-new () -> ORSet
     (make-orset (map) (map) (map)))
 
-  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf.
+  ;; Format a collision-free length-prefixed dot tag "(replica, seq)" in a single !strbuf (zero-div fast path!).
   (def- make-dot ((replica str) (seq i64)) -> str
     (let* ((rlen (len replica))
            ((sb !strbuf) (strbuf-new (fx+ rlen 24)))
-           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb rlen) 58))
+           ((sb1 !strbuf) (sb-enc-uint-delim! sb rlen 58))
            ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 replica) 58)))
-      (strbuf-to-str (strbuf-push-i64! sb2 seq))))
+      (strbuf-to-str (if (and (fx>= seq 0) (fx< seq 10))
+                       (strbuf-push-byte! sb2 (fx+ 48 seq))
+                       (strbuf-push-i64! sb2 seq)))))
 
   ;; Add elem to the OR-Set from replica, minting a fresh (replica, clocks[replica] + 1) dot.
   ;; The decoder guarantees every dot is <= its replica clock, so the minted dot is fresh; a
@@ -302,14 +304,13 @@
                (new-dots (put cur-dots dot t)))
           (make-orset (put adds elem new-dots) (orset-tombstones s) (put clocks replica next-seq))))))
 
-  ;; Remove elem from the OR-Set by tombstoning all currently observed dots of elem.
+  ;; Remove elem from the OR-Set by tombstoning all currently observed dots of elem (single HAMT lookup!).
   (def orset-remove ((s ORSet) (elem str)) -> ORSet
-    (let ((adds (orset-adds s)))
-      (if (has adds elem)
-        (let* ((edots (get adds elem))
-               (new-tombs (union-bool-maps (orset-tombstones s) edots)))
-          (make-orset adds new-tombs (orset-clocks s)))
-        s)))
+    (let* ((adds (orset-adds s))
+           (edots (get adds elem)))
+      (if (null edots)
+        s
+        (make-orset adds (union-bool-maps (orset-tombstones s) edots) (orset-clocks s)))))
 
   ;; Return t iff at least one dot in dot-map edots is absent from tombstones (zero map-keys allocation).
   (def- any-live-dot-map ((edots (map str bool)) (tombs (map str bool))) -> bool
@@ -317,12 +318,10 @@
                 (if live t (not (has tombs d))))
               nil edots))
 
-  ;; Return t iff elem is currently present (has at least one non-tombstoned dot).
+  ;; Return t iff elem is currently present (has at least one non-tombstoned dot; single HAMT lookup!).
   (def orset-contains ((s ORSet) (elem str)) -> bool
-    (let ((adds (orset-adds s)))
-      (if (has adds elem)
-        (any-live-dot-map (get adds elem) (orset-tombstones s))
-        nil)))
+    (let ((edots (get (orset-adds s) elem)))
+      (if (null edots) nil (any-live-dot-map edots (orset-tombstones s)))))
 
   ;; Return the sorted list of all elements currently present in the OR-Set (zero map-keys alloc + O(1) zero-tombstone fast path).
   (def orset-elements ((s ORSet)) -> (list str)
@@ -333,7 +332,7 @@
                            nil (orset-adds s))))
       (sort-strings live)))
 
-  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) via larger-base map-fold (zero full adds rebuild).
+  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) via larger-base map-fold (single HAMT lookup per key!).
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
     (let* ((aa (orset-adds a))
            (ab (orset-adds b))
@@ -344,9 +343,8 @@
                             (small (if (fx>= (len aa) (len ab)) ab aa)))
                         (map-fold (lambda ((dst (map str (map str bool))) (k str) (sdots (map str bool)))
                                       -> (map str (map str bool))
-                                    (if (has dst k)
-                                      (put dst k (union-bool-maps (get dst k) sdots))
-                                      (put dst k sdots)))
+                                    (let ((cur (get dst k)))
+                                      (put dst k (if (null cur) sdots (union-bool-maps cur sdots)))))
                                   big small)))))
            (tombs (union-bool-maps (orset-tombstones a) (orset-tombstones b)))
            (clocks (merge-i64-maps (orset-clocks a) (orset-clocks b))))
@@ -366,11 +364,14 @@
       acc
       (vc-lub-entries (cdr xs) (merge-i64-maps acc (mventry-vc (car xs))))))
 
-  ;; Write val from replica, advancing the least upper bound of all observed vector clocks.
+  ;; Write val from replica, advancing the least upper bound of all observed vector clocks (0/1-entry fast paths!).
   ;; A replica whose clock component reached crdt-fx-cap cannot advance; the register is returned unchanged.
   (def mvreg-set ((reg MVRegister) (replica str) (val str)) -> MVRegister
-    (let* ((lub (vc-lub-entries (mvregister-entries reg) (map)))
-           (cur-c (get-or lub replica 0)))
+    (let* ((xs (mvregister-entries reg))
+           (lub (cond ((null xs) (map))
+                      ((null (cdr xs)) (mventry-vc (car xs)))
+                      (t (vc-lub-entries (cdr xs) (mventry-vc (car xs))))))
+           (cur-c (if (null xs) 0 (get-or lub replica 0))))
       (if (fx>= cur-c (crdt-fx-cap))
         reg
         (make-mvregister (list (make-mventry (put lub replica (fx+ 1 cur-c)) val))))))
@@ -417,16 +418,32 @@
   (def- pick-bool-key ((_ str) (k str) (_v bool)) -> str k)
 
   ;; Precompute canonical key and vector-clock summary for one MVEntry once before sorting and filtering.
-  ;; Uses zero-div sb-enc-uint-delim! and zero-map-keys path for 1-entry vector clocks.
+  ;; Uses a single !strbuf with zero temp cks string for 1-entry vector clocks (0 <= c < 1000, len(k) < 100)!
   (def- prep-mventry ((e MVEntry)) -> MVPrep
-    (let* ((vc (mventry-vc e)) (v (mventry-val e)) (nvc (len vc))
-           (ks (if (fx= nvc 1) (list (map-fold pick-i64-key "" vc)) (map-keys vc))))
-      (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
-            (prep-vc-loop ks vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
-        (let* (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24))))
-               ((sb1 !strbuf) (strbuf-push-str! (sb-enc-uint-delim! sb (len cks) 58) cks))
-               ((sb2 !strbuf) (strbuf-push-str! (sb-enc-uint-delim! sb1 (len v) 58) v)))
-          (make-mvprep (strbuf-to-str sb2) e vc pairs cnt sum pk pv)))))
+    (let* ((vc (mventry-vc e))
+           (v (mventry-val e))
+           (nvc (len vc))
+           (k1 (if (fx= nvc 1) (map-fold pick-i64-key "" vc) ""))
+           (kl (len k1))
+           (c1 (if (and (fx= nvc 1) (fx< kl 100)) (get-or vc k1 0) -1)))
+      (if (and (fx>= c1 0) (fx< c1 1000))
+        (let* ((kd (if (fx< kl 10) 1 2))
+               (cd
+                 (cond
+                   ((fx< c1 10) 1)
+                   ((fx< c1 100) 2)
+                   (t 3)))
+               (cksl (fx+ (fx+ kd cd) (fx+ kl 3)))
+               ((sb0 !strbuf) (strbuf-new (fx+ (fx+ cksl (len v)) 16)))
+               ((sb1 !strbuf) (strbuf-push-byte! (sb-enc-str! (sb-enc-uint-delim! sb0 cksl 58) k1) 61))
+               ((sb2 !strbuf) (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v))
+               (pos (fx> c1 0)))
+          (make-mvprep (strbuf-to-str sb2) e vc (if pos (list (cons k1 c1)) nil)
+            (if pos 1 0) (if pos c1 0) (if pos k1 "") (if pos c1 0)))
+        (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
+              (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
+          (let (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24)))))
+            (make-mvprep (strbuf-to-str (sb-enc-str! (sb-enc-str! sb cks) v)) e vc pairs cnt sum pk pv))))))
 
   ;; Return t iff every positive (k . v) pair in ps has v <= b[k] (zero map-keys allocation).
   (def- prep-vc-leq ((ps (list (pair str i64))) (b (map str i64))) -> bool
@@ -449,11 +466,11 @@
         ((fx< sa sb) t)
         (t (not (prep-vc-leq (mvprep-pairs b) (mvprep-vc a)))))))
 
-  ;; Return t iff prepared entry p is strictly dominated by any entry in all.
+  ;; Return t iff prepared entry p is strictly dominated by any entry in all (O(1) self-comparison skip).
   (def- prep-dominated ((p MVPrep) (all (list MVPrep))) -> bool
     (cond
       ((null all) nil)
-      ((prep-vc-lt p (car all)) t)
+      ((and (not (eq p (car all))) (prep-vc-lt p (car all))) t)
       (t (prep-dominated p (cdr all)))))
 
   ;; Filter prepared entries xs, keeping only entries not strictly dominated by any entry in all.
@@ -677,9 +694,9 @@
         ((fx= cnt 1) (sb-enc-str! (strbuf-push-u16! sb 15153) (map-fold pick-bool-key "" m)))
         (t (sb-enc-bool-map-loop! (map-keys m) (sb-enc-i64! sb cnt))))))
 
-  ;; Check whether wire string s begins with 4-byte magic prefix tag (zero allocation via string-eq-at).
-  (def- has-magic ((s str) (tag str)) -> bool
-    (and (fx>= (len s) 4) (string-eq-at s 0 tag)))
+  ;; Check whether wire string s begins with 4-byte LE magic word (zero rt_b_string_eq_at call, compact Wasm32!).
+  (def- has-magic-u32 ((s str) (tag i64)) -> bool
+    (and (fx>= (len s) 4) (fx= (bytes-u32-at s 0) tag)))
 
   ;; Encode a GCounter to a canonical wire string in a single !strbuf.
   (def gcounter-encode ((gc GCounter)) -> str
@@ -689,7 +706,7 @@
 
   ;; Decode a GCounter from a wire string, returning nil on malformed or non-canonical input.
   (def gcounter-decode ((s str)) -> (? GCounter)
-    (if (not (has-magic s "GC1;"))
+    (if (not (has-magic-u32 s 993084231))
       nil
       (let ((n (len s)))
         (bind ((p1 i64) (m (map str i64))) (dec-i64-map s 4 n)
@@ -704,7 +721,7 @@
 
   ;; Decode a PNCounter from a wire string, returning nil on malformed or non-canonical input.
   (def pncounter-decode ((s str)) -> (? PNCounter)
-    (if (not (has-magic s "PN1;"))
+    (if (not (has-magic-u32 s 993087056))
       nil
       (let ((n (len s)))
         (bind ((p1 i64) (m1 (map str i64))) (dec-i64-map s 4 n)
@@ -722,7 +739,7 @@
 
   ;; Decode an LWWRegister from a wire string, returning nil on malformed or out-of-range input.
   (def lww-decode ((s str)) -> (? LWWRegister)
-    (if (not (has-magic s "LW1;"))
+    (if (not (has-magic-u32 s 993089356))
       nil
       (let ((n (len s)))
         (bind ((p1 i64) (v str)) (dec-str s 4 n)
@@ -746,9 +763,10 @@
     (let* ((adds (orset-adds os))
            (tombs (orset-tombstones os))
            (clocks (orset-clocks os))
+           (na (len adds))
            (ks (map-keys adds))
-           (est (fx+ (fxshl (fx+ (len adds) (fx+ (len tombs) (len clocks))) 5) 32))
-           ((sb0 !strbuf) (sb-enc-i64! (strbuf-push-u32! (strbuf-new est) 993088079) (len adds)))
+           (est (fx+ (fxshl (fx+ na (fx+ (len tombs) (len clocks))) 5) 32))
+           ((sb0 !strbuf) (sb-enc-i64! (strbuf-push-u32! (strbuf-new est) 993088079) na))
            ((sb1 !strbuf) (sb-enc-orset-adds-loop! ks adds sb0))
            ((sb2 !strbuf) (sb-enc-bool-map! sb1 tombs)))
       (strbuf-to-str (sb-enc-i64-map! sb2 clocks))))
@@ -808,7 +826,7 @@
 
   ;; Decode an ORSet from a wire string in one affine FBIP pass, verifying canonicality, disjoint dots, tombstones, and clocks.
   (def orset-decode ((s str)) -> (? ORSet)
-    (if (not (has-magic s "OR1;"))
+    (if (not (has-magic-u32 s 993088079))
       nil
       (let ((n (len s)))
         (bind ((p1 i64) (cnt i64)) (dec-count s 4 n)
@@ -866,7 +884,7 @@
   ;; Decode an MVRegister (at most crdt-mv-max-entries entries and crdt-mv-max-vc-entries total VC components),
   ;; normalizing to the canonical maximal antichain so decoded states merge associatively and idempotently.
   (def mvreg-decode ((s str)) -> (? MVRegister)
-    (if (not (has-magic s "MV1;"))
+    (if (not (has-magic-u32 s 993089101))
       nil
       (let ((n (len s)))
         (bind ((p1 i64) (cnt i64)) (dec-count s 4 n)
