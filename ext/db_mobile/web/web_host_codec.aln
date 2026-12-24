@@ -60,29 +60,18 @@
       (let ((b0 (ffi-read-u8 ptr pos)))
         (cond
           ((fx< b0 128) (utf8-ptr-valid-p ptr (fx+ pos 1) end))
-          ((and (fx>= b0 194) (fx<= b0 223))
-           (if (and (fx<= (fx+ pos 2) end) (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 1))))
-             (utf8-ptr-valid-p ptr (fx+ pos 2) end) nil))
-          ((and (fx>= b0 224) (fx<= b0 239))
-           (if (and (fx<= (fx+ pos 3) end)
-                    (let ((b1 (ffi-read-u8 ptr (fx+ pos 1))))
-                      (cond
-                        ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
-                        ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
-                        (t (utf8-cont-p b1))))
-                    (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 2))))
-             (utf8-ptr-valid-p ptr (fx+ pos 3) end) nil))
-          ((and (fx>= b0 240) (fx<= b0 244))
-           (if (and (fx<= (fx+ pos 4) end)
-                    (let ((b1 (ffi-read-u8 ptr (fx+ pos 1))))
-                      (cond
-                        ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
-                        ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
-                        (t (utf8-cont-p b1))))
-                    (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 2)))
-                    (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 3))))
-             (utf8-ptr-valid-p ptr (fx+ pos 4) end) nil))
-          (t nil)))))
+          ((or (fx< b0 194) (fx> b0 244)) nil)
+          (t
+           (let* ((width (cond ((fx< b0 224) 2) ((fx< b0 240) 3) (t 4))) (next (fx+ pos width)))
+             (and (fx<= next end)
+                  (let ((b1 (ffi-read-u8 ptr (fx+ pos 1))))
+                    (and (utf8-cont-p b1)
+                         ;; Reject overlong forms, surrogates and scalars above U+10FFFF.
+                         (cond ((fx= b0 224) (fx>= b1 160)) ((fx= b0 237) (fx< b1 160))
+                               ((fx= b0 240) (fx>= b1 144)) ((fx= b0 244) (fx< b1 144)) (t t))))
+                  (or (fx< width 3) (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 2))))
+                  (or (fx< width 4) (utf8-cont-p (ffi-read-u8 ptr (fx+ pos 3))))
+                  (utf8-ptr-valid-p ptr next end))))))))
 
   ;; Zero-allocation tail-recursive ADMP Mv list validator; packs (next << 26) | left or -err.
   (def- validate-mv-list ((ptr int) (end i64) (off i64) (depth i64) (left i64) (rem i64) (rsv i64)) -> i64 !ffi
@@ -625,7 +614,4 @@
           (progn
             (write-u32-le! out 0 sel)
             (write-u32-le! out 4 nlogs)
-            (ffi-write-u64 out 8 (ffi-read-u64 buf 8))
-            (ffi-write-u64 out 16 (ffi-read-u64 buf 16))
-            (ffi-write-u64 out 24 (ffi-read-u64 buf 24))
-            0))))))
+            (copy-b! out 8 buf 8 0 24)))))))
