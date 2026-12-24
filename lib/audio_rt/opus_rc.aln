@@ -51,25 +51,10 @@
   ;; 31-bit mask `0x7FFFFFFF`.
   (def- TOP-MASK () -> i64 2147483647)
 
-  ;; Integer floor(log2(v)) + 1 for unsigned 32-bit `v` (`0` for `v <= 0`), matching `EC_ILOG`.
+  ;; Integer floor(log2(v)) + 1 for unsigned 32-bit `v` (`0` for `v <= 0`), matching `EC_ILOG` via 1 hardware clz.
   (def ec-ilog ((v i64)) -> i64
     (let ((u (fxand v (U32-MASK))))
-      (if (fx<= u 0)
-        0
-        (let* ((r0 1)
-               (m4 (if (not (fx= (fxand u 4294901760) 0)) 16 0))
-               (u1 (fxshr u m4))
-               (r1 (fxor r0 m4))
-               (m3 (if (not (fx= (fxand u1 65280) 0)) 8 0))
-               (u2 (fxshr u1 m3))
-               (r2 (fxor r1 m3))
-               (m2 (if (not (fx= (fxand u2 240) 0)) 4 0))
-               (u3 (fxshr u2 m2))
-               (r3 (fxor r2 m2))
-               (m1 (if (not (fx= (fxand u3 12) 0)) 2 0))
-               (u4 (fxshr u3 m1))
-               (r4 (fxor r3 m1)))
-          (fx+ r4 (if (not (fx= (fxand u4 2) 0)) 1 0))))))
+      (if (fx<= u 0) 0 (fx- 64 (i64-clz u)))))
 
   ;; Lookup table for `ec_tell_frac` matching `celt/entcode.c`.
   (def- tell-frac-corr ((b i64)) -> i64
