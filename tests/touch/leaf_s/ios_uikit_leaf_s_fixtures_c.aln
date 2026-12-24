@@ -8,7 +8,85 @@
   (import sh :as sh)
   (import str :as s)
   (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
-          uikit-w13t-host-mutants)
+          uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants uikit-write-pins)
+
+  ;; Complement the randomized write log with exact payloads, skipped writes and all raw focus observations.
+  (def uikit-write-checks () -> str
+    (cat
+      "static int t_write_plan(void) {\n"
+      "  for (int bits = 0; bits < 16; ++bits) {\n"
+      "    int want = bits & 1, direct = bits & 2, window = bits & 4, first = bits & 8;\n"
+      "    int expected = 0;\n"
+      "    if (!want && direct && first) expected = 1;\n"
+      "    if (want && window && !first) expected = 2;\n"
+      "    if (want && !window && direct) expected = 3;\n"
+      "    CHK(am_uikit_s_focus(want, direct, window, first) == expected, 338);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_prop_write(1, 0, 0, 0, -1) == -1, 339);\n"
+      "  CHK(am_uikit_s_prop_write(4, 0, 4, 0, 512) == -1, 339);\n"
+      "  CHK(am_uikit_s_prop_write(INT64_MIN, 0, 0, 0, 1) == 0, 339);\n"
+      "  CHK(am_uikit_s_prop_write(INT64_MAX, 0, 6, 0, 1) == 0, 339);\n"
+      "  for (int p = 1; p <= 32; ++p) {\n"
+      "    CHK(am_uikit_s_prop_write(p, -1, 6, 0, 0) == 0, 339);\n"
+      "    if (p >= 23 && p <= 26) CHK(am_uikit_s_prop_write(p, 0, 0, 0, 1) == 23, 340);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_prop_write(4, 400, 4, 0, 1) == 3, 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, -1, 0, 0, 5) == 9 + (2 << 16), 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, 0, 0, 0, 9) == 9, 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, 1, 0, 0, 1) == 9 + (1 << 16), 340);\n"
+      "  for (int x = -256; x <= 256; ++x) {\n"
+      "    CHK(am_uikit_s_prop_write(21, x, 0, 0, 1) == 21 + ((uint8_t)x << 16), 341);\n"
+      "    CHK(am_uikit_s_prop_write(22, x, 0, 0, 1) == 22 + ((x & 4) ? 256 : 0), 341);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Require the actual host to consume the same payload, focus snapshot and overlay route as the write logs.
+  (def uikit-write-pins ((m str) (p str)) -> bool
+    (and (s/contains m (cat "  BOOL want = n.desiredFocused, visible = want && tf.window;\n"
+                            "  BOOL first = (want ? visible : direct) && tf.isFirstResponder;\n"
+                            "  int64_t action = am_uikit_s_focus(want, direct, visible, first);\n"
+                            "  if (action == 1) [tf resignFirstResponder];\n"
+                            "  else if (action == 2) [tf becomeFirstResponder];\n"
+                            "  else if (action == 3) {\n    __weak AMUIKitNode *wn = n;\n"
+                            "    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(wn, NO); });\n"))
+         (s/contains m "  if (r <= 0) return AM_OK;\n  int64_t op = r & 255, arg = r >> 16;")
+         (s/contains m "  BOOL b = (r >> 8) & 1, alt = (r >> 9) & 1;")
+         (s/contains m "  vc.suppressCallbacks = wasSuppressed || (r & 1024);")
+         (s/contains m "  vc.suppressCallbacks = wasSuppressed;\n  return AM_OK;")
+         (s/contains m "else if (op == AM_PROP_FONT_SIZE_Q4)\n    applyFont(vc, n);")
+         (s/contains m "else if (op == AM_PROP_SCALE_Q8)\n    applyTransform(vc, n);")
+         (s/contains m "parent.nonzeroChildZCount += (NSUInteger)arg - 1U;")
+         (s/contains m "[vc.modalViews containsObject:v.superview]) v.superview.tag = arg;")
+         (s/contains m "v.accessibilityElementsHidden = b;\n    if (b) v.isAccessibilityElement = NO;")
+         (s/contains p (cat "if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n"
+                            "      pushOverlay(vc, n, &es[i], i, route[i]);"))
+         (s/contains p "BOOL nav = (r & 3) == 1;")
+         (s/contains p "BOOL animate = (r & 4) && (nav || !UIAccessibilityIsReduceMotionEnabled());")
+         (s/contains p (cat "if (!nav || !nodeHasChromeNav(n))\n"
+                            "    card = addPresChrome(vc, overlay, nav ? nil : n, e, i, L);"))
+         (s/contains p (cat "  [vc.view addSubview:overlay];\n  [vc.modalViews addObject:overlay];\n"
+                            "  if (!animate) return;\n  [overlay layoutIfNeeded];"))))
+
+  ;; Focus actions, projection payloads and refusal paths. The write log runs before the raw payload checks.
+  (def uikit-write-mutants () -> (list (vec str))
+    (list (vec "focus retry cannot enqueue" "281" "(if (!= direct 0) 3 0)" "3")
+          (vec "focus inverted responder state" "286" "(if (= first 0) 2 0)" "(if (!= first 0) 2 0)")
+          (vec "focus direct resign" "286" "(and (!= direct 0) (!= first 0))" "(and (= direct 0) (!= first 0))")
+          (vec "focus stale retry resign" "338" "(and (!= direct 0) (!= first 0))" "(!= first 0)")
+          (vec "write invalid flags swallowed" "339" "(if (<= r 0) (return r))" "(if (<= r 0) (return 0))")
+          (vec "write font canonicalization" "280" "((= p 4) (return 3))" "((= p 4) (return 4))")
+          (vec "write rotation omitted" "280" "(<= p 26)) (return 23)" "(< p 26)) (return 23)")
+          (vec "write z delta sign" "280" "(+ 1 (- was now))" "(+ 1 (- now was))")
+          (vec "write nav tag sign bit" "280" "(bit-or 21 (shl (bit-and x 255) 16))"
+               "(bit-or 21 (shl (bit-and x 127) 16))")
+          (vec "write hidden mask" "280" "(bit-or 22 (shl (bit-and x 4) 6))" "(bit-or 22 (shl (bit-and x 2) 6))")))
+
+  ;; Kill host-model mistakes independently of mutations to the leaf source.
+  (def uikit-write-host-mutants () -> (list (vec str))
+    (list (vec "overlay nav motion gate" "260" "(nav || !env->rm)" "(!env->rm)")
+          (vec "overlay native sheet route" "260" "if (r != 2 || !env->ios16)" "if (r != 2)")
+          (vec "write z bias" "280" "i32_log(m, 10, (r >> 16) - 1);" "i32_log(m, 10, r >> 16);")))
 
   ;; am_uikit_s_* parity driver C source (Wave 13T create and photo cache models, part 27).
   (def uikit-drv-ref-27 () -> str

@@ -383,16 +383,19 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
   }
 }
 
-/* Applies changes now or inside the Typed Alien-S am_uikit_s_anim_plan animator of n, then the optional completion. */
-static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, void (^changes)(void), BOOL isColorOrAlpha,
-                             void (^completion)(void)) {
-  BOOL skip = vc.suppressAnimations || vc.themeSwitching || am_ios_host_is_bulk_update(vc.alienHost) ||
-              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame ||
-              PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0;
+static BOOL hostAllowsMotion(AMUIKitViewController *vc) {
+  return !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
+         !am_ios_host_is_full_reset(vc.alienHost);
+}
+/* Apply now or in the planned animator, then run the optional completion. */
+static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, dispatch_block_t changes, BOOL isColorOrAlpha,
+                             dispatch_block_t completion) {
+  int32_t ms = PS_VAL(n, AM_PROP_ANIM_DURATION_MS);
+  BOOL skip = vc.themeSwitching || !hostAllowsMotion(vc) || !n.hasAppliedInitialFrame || ms <= 0;
   /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}.
    * Immediate updates never query the reduce-motion accessibility setting. */
-  double ap[3] = {0.0, 0.0, 0.0};
-  int64_t mode = am_uikit_s_anim_plan(PS_VAL(n, AM_PROP_ANIM_DURATION_MS), PS_VAL(n, AM_PROP_ANIM_CURVE),
+  double ap[3] = {0};
+  int64_t mode = am_uikit_s_anim_plan(ms, PS_VAL(n, AM_PROP_ANIM_CURVE),
       (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) | (!skip && UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
   if (mode <= 0) {
     changes();
@@ -416,18 +419,19 @@ static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, void (^c
   [anim startAnimation];
 }
 
+static CGAffineTransform nodeTransform(AMUIKitNode *n) {
+  const uint32_t *xf = n->_ps + AM_PROP_SCALE_Q8;
+  return am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);
+}
 static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
-  CGAffineTransform target = am_uikit_build_transform(PS_VAL(n, AM_PROP_TRANSLATE_X_Q4),
-      PS_VAL(n, AM_PROP_TRANSLATE_Y_Q4), PS_VAL(n, AM_PROP_ROTATE_Q4), PS_VAL(n, AM_PROP_SCALE_Q8));
-  if (PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0 && n.view.layer.animationKeys.count != 0)
-    [n.view.layer removeAnimationForKey:@"transform"];
-  if (n.view.layer.animationKeys.count == 0 && CGAffineTransformEqualToTransform(n.view.transform, target)) {
-    ++n.appTransformGen;
-    n.appTransformAnimating = NO;
-    return;
-  }
+  CGAffineTransform target = nodeTransform(n);
+  CALayer *layer = n.view.layer;
+  if (PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0 && layer.animationKeys.count)
+    [layer removeAnimationForKey:@"transform"];
+  BOOL change = layer.animationKeys.count || !CGAffineTransformEqualToTransform(n.view.transform, target);
   uint64_t gen = ++n.appTransformGen;
-  n.appTransformAnimating = YES;
+  n.appTransformAnimating = change;
+  if (!change) return;
   __weak AMUIKitNode *wn = n;
   applyVisualProps(vc, n, ^{
     n.view.transform = target;
@@ -702,152 +706,110 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w, int32
   });
   return AM_OK;
 }
-/* Focuses n's desired text field when on screen (the branch is chosen before UIKit runs: an off-screen one retries
- * once on the next main-queue turn), else resigns it; only the direct prop call (direct YES) retries or resigns. */
+/* Snapshot before UIKit can detach the field. The weak retry cannot resign or retry again. */
 static void focusIfDesired(AMUIKitNode *n, BOOL direct) {
   UITextField *tf = (UITextField *)n.view;
-  if (!n.desiredFocused) {
-    if (direct && tf.isFirstResponder)
-      [tf resignFirstResponder];
-  } else if (tf.window) {
-    if (!tf.isFirstResponder)
-      [tf becomeFirstResponder];
-  } else if (direct) {
+  BOOL want = n.desiredFocused, visible = want && tf.window;
+  BOOL first = (want ? visible : direct) && tf.isFirstResponder;
+  int64_t action = am_uikit_s_focus(want, direct, visible, first);
+  if (action == 1) [tf resignFirstResponder];
+  else if (action == 2) [tf becomeFirstResponder];
+  else if (action == 3) {
     __weak AMUIKitNode *wn = n;
     dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(wn, NO); });
   }
 }
+/* Apply a role or update traits in place, preserving UIKit's unrelated flags. */
+static void setTraits(UIView *v, UIAccessibilityTraits base, int32_t mask, int64_t mode) {
+  v.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)base, mask,
+      (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, mode);
+}
 static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n)
-    return AM_ERR_INVALID;
+  if (!n) return AM_ERR_INVALID;
   UIView *v = n.view;
-  /* Typed Alien-S prop state stores every AM_PROP_* 1..32 in n->_ps (ps 0 = repeated 1..8 value, 2 = repeated bg /
-   * opacity, re-applied only while a layer animation is in flight); the route of p then skips (0) a repeat or a p
-   * this kind / chrome role / node ignores, else 1 | bool b << 8 | variant << 9 | suppress callbacks << 10 | UIKit
-   * enum << 16. */
+  /* Commit before routing. Only repeated background / opacity (ps 2) need an animation query. */
   int64_t ps = am_uikit_s_prop_state(n->_ps, 0, p, x);
-  int64_t r = am_uikit_s_prop_route(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count ? 16 : 0) |
+  int64_t r = am_uikit_s_prop_write(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count ? 16 : 0) |
                                     (n.isIcon ? 32 : 0) | (n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |
                                     (n.chromeTinted ? 128 : 0) | (n.blurView ? 256 : 0));
-  BOOL b = (r >> 8) & 1;
-  BOOL alt = (r >> 9) & 1;
+  if (r <= 0) return AM_OK;
+  int64_t op = r & 255, arg = r >> 16;
+  BOOL b = (r >> 8) & 1, alt = (r >> 9) & 1;
   BOOL wasSuppressed = vc.suppressCallbacks;
-  UITextField *tf = (UITextField *)v; /* messaged only on text field routes */
-  vc.suppressCallbacks = wasSuppressed || (r > 0 && (r & 1024));
-  switch (r > 0 ? p : 0) {
-  case AM_PROP_BG_RGBA:
-    if (alt) /* chrome:root, b = dark luma */
-      applyChromeRootTheme(vc, n, b);
-    else
-      applyVisualProps(vc, n, ^{
-        v.backgroundColor = color(x);
-      }, YES, nil); /* applies immediately when not animating */
-    break;
-  case AM_PROP_FG_RGBA:
+  vc.suppressCallbacks = wasSuppressed || (r & 1024);
+  if (op == AM_PROP_BG_RGBA) {
+    if (alt) applyChromeRootTheme(vc, n, b);
+    else applyVisualProps(vc, n, ^{
+      v.backgroundColor = color(x);
+    }, YES, nil);
+  } else if (op == AM_PROP_FG_RGBA) {
     n.fgColor = color(x);
-    (void)setNodeFg(n, nil, 0); /* walks for the tint only on slots 1, 2, 4; a text field keeps its own fg */
-    break;
-  case AM_PROP_FONT_SIZE_Q4:
-  case AM_PROP_FONT_WEIGHT:
+    (void)setNodeFg(n, nil, 0);
+  } else if (op == AM_PROP_FONT_SIZE_Q4)
     applyFont(vc, n);
-    break;
-  case AM_PROP_RADIUS_Q4:
+  else if (op == AM_PROP_RADIUS_Q4) {
     if (b) {
       v.layer.cornerRadius = pt(x);
       v.layer.cornerCurve = kCACornerCurveContinuous;
     }
-    if (alt)
-      syncChromeLayout(vc, n);
-    break;
-  case AM_PROP_BORDER_W_Q4:
+    if (alt) syncChromeLayout(vc, n);
+  } else if (op == AM_PROP_BORDER_W_Q4)
     v.layer.borderWidth = pt(x);
-    break;
-  case AM_PROP_BORDER_RGBA:
+  else if (op == AM_PROP_BORDER_RGBA)
     v.layer.borderColor = color(x).CGColor;
-    break;
-  case AM_PROP_OPACITY_Q8: {
+  else if (op == AM_PROP_OPACITY_Q8) {
     CGFloat alpha = (CGFloat)x / 255.0;
-    if (v.layer.animationKeys.count != 0 || v.alpha != alpha)
+    if (v.layer.animationKeys.count || v.alpha != alpha)
       applyVisualProps(vc, n, ^{
         v.alpha = alpha;
       }, YES, nil);
-    break;
-  }
-  case AM_PROP_Z_INDEX: { /* changed: ps | 4 = was 0, | 8 = now 0 */
-    AMUIKitNode *parent = n.parent; /* a nil parent ignores the count update */
-    parent.nonzeroChildZCount += (NSUInteger)((ps >> 2) & 1) - (NSUInteger)((ps >> 3) & 1);
-    if (parent)
-      ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
-    break;
-  }
-  case AM_PROP_CHECKED:
+  } else if (op == AM_PROP_Z_INDEX) {
+    AMUIKitNode *parent = n.parent;
+    parent.nonzeroChildZCount += (NSUInteger)arg - 1U;
+    if (parent) ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
+  } else if (op == AM_PROP_CHECKED)
     [(UISwitch *)v setOn:b animated:NO];
-    break;
-  case AM_PROP_ENABLED:
-    if (alt) /* a UIControl (button, text field, toggle) */
-      ((UIControl *)v).enabled = b;
-    else
-      v.userInteractionEnabled = b;
-    break;
-  case AM_PROP_CLIP:
+  else if (op == AM_PROP_ENABLED) {
+    if (alt) ((UIControl *)v).enabled = b;
+    else v.userInteractionEnabled = b;
+  } else if (op == AM_PROP_CLIP)
     v.clipsToBounds = b;
-    break;
-  case AM_PROP_TEXT_REV:
-    (void)am_uikit_s_text_state(n->_tx, 0, x); /* pending revision */
-    applyPendingText(VC(c), n);
-    break;
-  case AM_PROP_MAX_LINES:
+  else if (op == AM_PROP_TEXT_REV) {
+    (void)am_uikit_s_text_state(n->_tx, 0, x);
+    applyPendingText(vc, n);
+  } else if (op == AM_PROP_MAX_LINES)
     ((UILabel *)v).numberOfLines = x;
-    break;
-  case AM_PROP_TEXT_ALIGN:
-    ((NSObject<AMTextStyle> *)v).textAlignment = (NSTextAlignment)(r >> 16);
-    break;
-  case AM_PROP_SCROLL_CONTENT_H:
+  else if (op == AM_PROP_TEXT_ALIGN)
+    ((NSObject<AMTextStyle> *)v).textAlignment = (NSTextAlignment)arg;
+  else if (op == AM_PROP_SCROLL_CONTENT_H) {
     n->_ls[AML_CONTENT_H] = x;
     ((UIScrollView *)v).contentSize = CGSizeMake(v.bounds.size.width, pt(x));
-    break;
-  case AM_PROP_IMAGE_FIT:
-    ((UIImageView *)v).contentMode = (UIViewContentMode)(r >> 16);
-    break;
-  case AM_PROP_SCALE_Q8:
-  case AM_PROP_TRANSLATE_X_Q4:
-  case AM_PROP_TRANSLATE_Y_Q4:
-  case AM_PROP_ROTATE_Q4:
+  } else if (op == AM_PROP_IMAGE_FIT)
+    ((UIImageView *)v).contentMode = (UIViewContentMode)arg;
+  else if (op == AM_PROP_SCALE_Q8)
     applyTransform(vc, n);
-    break;
-  case AM_PROP_INPUT_TYPE: /* UIKeyboardType enum, b secure, alt no autocorrect / capitalize */
+  else if (op == AM_PROP_INPUT_TYPE) {
+    UITextField *tf = (UITextField *)v;
     tf.secureTextEntry = b;
-    tf.keyboardType = (UIKeyboardType)(r >> 16);
+    tf.keyboardType = (UIKeyboardType)arg;
     tf.autocapitalizationType = alt ? UITextAutocapitalizationTypeNone : UITextAutocapitalizationTypeSentences;
     tf.autocorrectionType = alt ? UITextAutocorrectionTypeNo : UITextAutocorrectionTypeDefault;
-    break;
-  case AM_PROP_RETURN_KEY:
-    tf.returnKeyType = (UIReturnKeyType)(r >> 16);
-    break;
-  case AM_PROP_FOCUSED:
+  } else if (op == AM_PROP_RETURN_KEY)
+    ((UITextField *)v).returnKeyType = (UIReturnKeyType)arg;
+  else if (op == AM_PROP_FOCUSED) {
     n.desiredFocused = b;
     focusIfDesired(n, YES);
-    break;
-  case AM_PROP_NAV_TRANSITION:
-    if (v.superview && [vc.modalViews containsObject:v.superview])
-      v.superview.tag = (uint8_t)x;
-    break;
-  case AM_PROP_REFRESHING: /* a nil refresh control ignores both */
-    if (b)
-      [n.refreshControl beginRefreshing];
-    else
-      [n.refreshControl endRefreshing];
-    break;
-  case AM_PROP_A11Y_TRAITS:
-    v.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)v.accessibilityTraits, x,
-        (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 1);
-    v.accessibilityElementsHidden = (x & 4) != 0;
-    if (x & 4) v.isAccessibilityElement = NO;
-    break;
-  default:
-    break;
+  } else if (op == AM_PROP_NAV_TRANSITION) {
+    if (v.superview && [vc.modalViews containsObject:v.superview]) v.superview.tag = arg;
+  } else if (op == AM_PROP_REFRESHING) {
+    if (b) [n.refreshControl beginRefreshing];
+    else [n.refreshControl endRefreshing];
+  } else if (op == AM_PROP_A11Y_TRAITS) {
+    setTraits(v, v.accessibilityTraits, x, 1);
+    v.accessibilityElementsHidden = b;
+    if (b) v.isAccessibilityElement = NO;
   }
   vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
@@ -1049,8 +1011,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
           UIAccessibilityTraitImage, UIAccessibilityTraitHeader, UIAccessibilityTraitLink,
           UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently};
       int64_t row = am_uikit_s_a11y_role(b, bl); /* ASCII 4..11 B roles only */
-      n.view.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)rt[row],
-          n->_ps[AM_PROP_A11Y_TRAITS], (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 0);
+      setTraits(n.view, rt[row], PS_VAL(n, AM_PROP_A11Y_TRAITS), 0);
     }
   }
   else if (p == AM_PROP_TEST_ID)
