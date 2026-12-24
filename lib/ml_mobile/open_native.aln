@@ -1,5 +1,5 @@
 ;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S slab layout, budget, admission and proc parsers.
-;;; Wasm32 links only xa-mlm-layout-src. Native builds include the same leaf in open_native_fits.o.
+;;; Wasm32 adds read planning to the layout and program leaves shared with native open_native_fits.o.
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
 ;;; --visibility hidden into two code-only (.text) objects with 0 UND, 0 relocations, 0 GC, 0 libc,
@@ -12,8 +12,8 @@
 ;;;     `ampk_open_build_cg_dir`, `ampk_open_parse_cg2_mount`).
 
 ;; Lay out the six regions from validated META and section sizes indexed by kind (minus one).
-;; C zeroes the layout. After the six sizes come base, scratch, work, vocab index, vision, Wasm flag and stack.
-(def xa-mlm-layout-src ()
+;; C zeroes the layout. Sizes end with base, scratch, work, vocab index, vision, initial extent and stack/retained.
+(def- xa-mlm-slab-src ()
   '((def ampk_open_layout ((l (slice u8 mut)) (s (slice u8)) (m (slice u8)) (o (slice u8)) (b (slice u8 mut))) -> i64
       (if (or (< (len m) 176) (< (len o) 44) (< (len s) 104) (< (len l) 296)) (return 4))
       (if (> (load-u32 o 0) 1) (return 1))
@@ -108,24 +108,96 @@
             (put-u64! l 104 slab)
             (if (= (len b) 0) (return 0))
             (if (or (< (len b) 88) (u>= (load-u64 s 96) limit)) (return 5))
-            (let* ((stack i64 (load-u64 s 96)) (owned i64 (+ (+ slab 65536) (* (- nt 1) stack)))
-                   (meas i64 (+ (+ 131072 (* nt 16384)) (shr (+ (+ slab mapped) 511) 9)))
-                   (total i64 (+ owned meas)) (cg i64 (+ total mapped)) (floor i64 (udiv total 20))
-                   (margin i64 (load-u64 o 24)))
-              (if (>= cg limit) (return 5))
-              (if (< floor 33554432) (set! floor 33554432))
-              (put-u64! b 0 total)
-              (put-u64! b 8 owned)
-              (put-u64! b 16 meas)
-              (put-u64! b 24 cg)
-              (put-u64! b 32 (if (u> margin floor) margin floor))
-              (put-u64! b 40 slab)
-              (put-u64! b 48 stack)
-              (put-u64! b 56 mapped)
-              (put-u64! b 64 (load-u64 l 288))
-              (put-u64! b 72 0)
-              (put-u64! b 80 0))))
+            ;; Wasm charges linear memory, not the native stack and mapping budget.
+            (let* ((init i64 (load-u64 s 88)) (owned i64 (+ init slab)) (meas i64 0)
+                   (stack i64 0) (retained i64 (load-u64 s 96)))
+              (if (= init 0)
+                (progn
+                  (set! stack retained)
+                  (set! retained 0)
+                  (set! owned (+ (+ slab 65536) (* (- nt 1) stack)))
+                  (set! meas (+ (+ 131072 (* nt 16384)) (shr (+ (+ slab mapped) 511) 9))))
+                (if (or (u>= init 4294901760) (u> owned 4294901760)) (return 6)))
+              (let* ((total i64 (+ owned meas)) (cg i64 (+ total mapped)) (floor i64 (udiv total 20))
+                     (margin i64 (load-u64 o 24)))
+                (if (>= cg limit) (return 5))
+                (if (< floor 33554432) (set! floor 33554432))
+                (put-u64! b 0 total)
+                (put-u64! b 8 owned)
+                (put-u64! b 16 meas)
+                (put-u64! b 24 cg)
+                (put-u64! b 32 (if (u> margin floor) margin floor))
+                (put-u64! b 40 slab)
+                (put-u64! b 48 stack)
+                (put-u64! b 56 mapped)
+                (put-u64! b 64 (load-u64 l 288))
+                (put-u64! b 72 init)
+                (put-u64! b 80 retained)))))
         (return 0)))))
+
+;; Index validated PLAN programs as four little-endian (first, count) pairs. Whisper also needs STEP.
+(def- xa-mlm-programs-src ()
+  '((def ampk_open_programs ((p (slice u8)) (idx (slice u8 mut)) (kind i64)) -> i64
+      (if (or (< (len p) 16) (< (len idx) 32)) (return 0))
+      (put-u64! idx 0 0)
+      (put-u64! idx 8 0)
+      (put-u64! idx 16 0)
+      (put-u64! idx 24 0)
+      (let ((last i64 (shl (load-u32 p 0) 4)) (i i64 16))
+        (if (> last (- (len p) 16)) (return 0))
+        (while (<= i last)
+          (let ((slot i64 (- (load-u32 p i) 1)))
+            (if (u< slot 4) (put-u64! idx (shl slot 3) (load-u64 p (+ i 4)))))
+          (set! i (+ i 16))))
+      (if (and (= kind 2) (= (load-u32 idx 4) 0)) (return 0))
+      (let ((slot i64 (- kind 1)))
+        (if (u>= slot 4) (return 1))
+        (return (if (> (load-u32 idx (+ (shl slot 3) 4)) 0) 1 0))))))
+
+;; Both hosts bind programs after structural validation.
+(def xa-mlm-layout-src ()
+  (append (xa-mlm-slab-src) (xa-mlm-programs-src)))
+
+;; Walk validated sections in order. Placement validation pins META first and the last end to file size.
+;; Emit gaps before each section, splitting reads at 64 MiB. Only the runtime sees slab destinations.
+(def xa-mlm-reads-src ()
+  '((def ampk_open_reads ((sec (slice u8)) (lay (slice u8)) (out (slice u8 mut)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len lay) 256) (< (len out) 3080) (< (len dst) 1024)) (return 0))
+      (let ((i i64 0) (pos i64 1152) (n i64 0) (ns i64 0) (r1 i64 (load-u64 lay 24)))
+        (if (u> (len sec) 512) (return 0))
+        (while (<= i (- (len sec) 32))
+          (let* ((k i64 (load-u32 sec i)) (start i64 (load-u64 sec (+ i 8)))
+                 (end i64 (+ start (load-u64 sec (+ i 16)))) (stage i64 2) (base i64 0) (stop i64 start))
+            (while (< pos end)
+              (if (u>= n 128) (return 0))
+              (if (and (= stage 2) (>= pos start))
+                (progn
+                  (set! stop end)
+                  (set! stage 1)
+                  (cond ((= k 1) (set! base (+ (+ r1 (load-u64 lay 216)) 512)))
+                        ((= k 2) (set! base (+ r1 (load-u64 lay 224))))
+                        ((= k 3) (set! stage 4) (set! base (load-u64 lay 88)))
+                        ((= k 4) (set! base (+ r1 (load-u64 lay 232))))
+                        ((= k 5) (set! base (+ r1 (load-u64 lay 240))))
+                        ((= k 6) (set! base (+ r1 (load-u64 lay 248))))
+                        (else (set! stage 3)))))
+              (let ((at0 i64 (+ 8 (* 24 n))) (chunk i64 (- stop pos)))
+                (if (> chunk 67108864) (set! chunk 67108864))
+                (put-u64! out at0 (bit-or n (shl stage 32)))
+                (put-u64! out (+ at0 8) pos)
+                (put-u64! out (+ at0 16) chunk)
+                (put-u64! dst (shl n 3) base)
+                (if (= stage 1) (set! ns (+ ns 1)))
+                (if (or (= stage 1) (= stage 4)) (set! base (+ base chunk)))
+                (set! pos (+ pos chunk))
+                (set! n (+ n 1)))))
+          (set! i (+ i 32)))
+        (put-u64! out 0 (bit-or n (shl ns 32)))
+        (return 1)))))
+
+;; Only Wasm32 needs a staged read plan.
+(def xa-mlm-wasm-src ()
+  (append (xa-mlm-layout-src) (xa-mlm-reads-src)))
 
 ;; Native builds keep the portable layout with the admission ledger in one archive member.
 (def xa-mlm-open-fits-src ()

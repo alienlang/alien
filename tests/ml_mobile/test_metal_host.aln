@@ -522,18 +522,22 @@
     ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier scratch))
     (t (parse-args (cdr args) tier (car args)))))
 
-;; Pin the C layout prototype to the emitted header, joining the wrapped C declaration before comparing.
+;; Require a single matching declaration per leaf in the generated header and in its C caller.
+(def- check-protos ((lines (list str)) (c str) (n i64)) -> bool
+  (cond ((null lines) (fx= n 3))
+        ((not (s/starts-with (car lines) "int64_t ampk_open_")) (check-protos (cdr lines) c n))
+        (t (and (s/contains c (cat "AMPK_INTERNAL " (car lines))) (check-protos (cdr lines) c (fx+ n 1))))))
+
+;; The Wasm module includes both portable leaves and the read planner. Join wrapped C prototypes only.
 (def- check-layout-abi ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((h (cat dir "/layout_abi.h"))
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "x86-64-none"
-                               "--file" (input-of "open-native") "--quoted-def" "xa-mlm-layout-src"
+                               "--file" (input-of "open-native") "--quoted-def" "xa-mlm-wasm-src"
                                "--emit-header" h "--out-obj" (cat dir "/layout_abi.o")) ""))
-         (proto (cat "int64_t ampk_open_layout(uint8_t *l_base, int64_t l_len, const uint8_t *s_base, "
-                     "int64_t s_len, const uint8_t *m_base, int64_t m_len, const uint8_t *o_base, int64_t o_len, "
-                     "uint8_t *b_base, int64_t b_len);"))
-         (c (s/replace-all (read-file "ext/ml_mobile/ampk_run.c") ",\n    " ", ")))
-    (if (and (fx= (at r 0) 0) (s/contains (read-file h) proto) (s/contains c (cat "AMPK_INTERNAL " proto))) 0
-      (progn (print-err (cat "[FAIL] metal host: ampk_open_layout ABI drift " (at r 2))) 1))))
+         (src (cat (read-file "ext/ml_mobile/ampk_run.c") "\n" (read-file "ext/ml_mobile/ampk_wasm.c")))
+         (c (s/replace-all src ",\n    " ", ")))
+    (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) c 0)) 0
+      (progn (print-err (cat "[FAIL] metal host: open leaf ABI drift " (at r 2))) 1))))
 
 ;; Entry point: generate fixtures and run Clang, GCC, trapping UBSan and ASan+UBSan metal host tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

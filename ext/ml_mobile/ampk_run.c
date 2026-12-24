@@ -2,11 +2,10 @@
 #include "ampk_rt_internal.h"
 #if defined(__clang__)
 #define RUN_MINSIZE __attribute__((minsize))
-#define RUN_COLD static __attribute__((noinline, minsize))
 #else
 #define RUN_MINSIZE
-#define RUN_COLD static __attribute__((noinline))
 #endif
+#define RUN_COLD AMPK_NOINLINE RUN_MINSIZE
 RUN_COLD int run_err(ampk_err *e, int code, const char *msg) { return ampk_set_err(e, code, msg); }
 #define run_fmt(e, m) run_err((e), AMPK_ERR_FORMAT, (m))
 #define run_arg(e, m) run_err((e), AMPK_ERR_ARG, (m))
@@ -19,10 +18,14 @@ static inline uint64_t xxh_rotl(uint64_t x, int r) { return (x << r) | (x >> (64
 static inline uint64_t xxh_round(uint64_t acc, uint64_t in) { return xxh_rotl(acc + in * XXH64_P2, 31) * XXH64_P1; }
 static inline uint64_t xxh_merge(uint64_t acc, uint64_t v) { return (acc ^ xxh_round(0u, v)) * XXH64_P1 + XXH64_P4; }
 static inline void xxh_stripe(ampk_xxh64_state *s, const uint8_t *p) {
-    s->v1 = xxh_round(s->v1, ampk_le64(p)); s->v2 = xxh_round(s->v2, ampk_le64(p + 8));
-    s->v3 = xxh_round(s->v3, ampk_le64(p + 16)); s->v4 = xxh_round(s->v4, ampk_le64(p + 24));
+    s->v[0] = xxh_round(s->v[0], ampk_le64(p));
+    s->v[1] = xxh_round(s->v[1], ampk_le64(p + 8));
+    s->v[2] = xxh_round(s->v[2], ampk_le64(p + 16));
+    s->v[3] = xxh_round(s->v[3], ampk_le64(p + 24));
 }
-void ampk_xxh64_init(ampk_xxh64_state *s) { s->v1 = XXH64_P1 + XXH64_P2; s->v2 = XXH64_P2; s->v3 = 0u; s->v4 = 0u - XXH64_P1; s->total = 0u; s->memsize = 0u; }
+void ampk_xxh64_init(ampk_xxh64_state *s) {
+    *s = (ampk_xxh64_state){.v = {XXH64_P1 + XXH64_P2, XXH64_P2, 0, 0u - XXH64_P1}};
+}
 void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
     if (len == 0u) return;
     s->total += len; const uint8_t *p = data; size_t rem = len;
@@ -34,8 +37,8 @@ void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
 uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) {
     uint64_t h = XXH64_P5;
     if (s->total >= 32u) {
-        h = xxh_rotl(s->v1, 1) + xxh_rotl(s->v2, 7) + xxh_rotl(s->v3, 12) + xxh_rotl(s->v4, 18);
-        h = xxh_merge(xxh_merge(xxh_merge(xxh_merge(h, s->v1), s->v2), s->v3), s->v4);
+        h = xxh_rotl(s->v[0], 1) + xxh_rotl(s->v[1], 7) + xxh_rotl(s->v[2], 12) + xxh_rotl(s->v[3], 18);
+        for (unsigned i = 0; i < 4; i++) h = xxh_merge(h, s->v[i]);
     }
     h += s->total; const uint8_t *p = s->mem; size_t rem = s->memsize;
     for (; rem >= 8u; p += 8u, rem -= 8u) h = xxh_rotl(h ^ xxh_round(0u, ampk_le64(p)), 27) * XXH64_P1 + XXH64_P4;
@@ -43,12 +46,9 @@ uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) {
     for (; rem > 0u; p++, rem--) h = xxh_rotl(h ^ ((uint64_t)(*p) * XXH64_P5), 11) * XXH64_P1;
     h ^= h >> 33; h *= XXH64_P2; h ^= h >> 29; h *= XXH64_P3; return h ^ (h >> 32);
 }
-static inline int reader_read_once(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n, size_t *got) {
-    return r->read_at ? r->read_at(r->ctx, off, dst, n, got) : r->read_seq(r->ctx, dst, n, got);
-}
-static int reader_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n) {
-    for (size_t done = 0u, got = 0u; done < n; done += got)
-        if (reader_read_once(r, off + done, dst + done, n - done, &got) != 0 || got == 0u || got > n - done) return 0;
+int ampk_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n) {
+    for (size_t done = 0u, got; done < n; done += got)
+        if (ampk_read_once(r, off + done, dst + done, n - done, &got) || !got || got > n - done) return 0;
     return 1;
 }
 RUN_MINSIZE int ampk_verify_hash(const ampk_reader *r, ampk_err *e) {
@@ -56,17 +56,17 @@ RUN_MINSIZE int ampk_verify_hash(const ampk_reader *r, ampk_err *e) {
     uint64_t fsize = 0u;
     if (r->size(r->ctx, &fsize) != 0 || fsize < AMPK_PREFIX_BYTES || fsize >= AMPK_FILE_LIMIT) return run_fmt(e, "invalid package size");
     uint8_t buf[4096], b = 0u; ampk_prefix_info pi; ampk_diag diag;
-    if (!reader_read_exact(r, 0u, buf, AMPK_PREFIX_BYTES)) return run_fmt(e, "short prefix read");
+    if (!ampk_read_exact(r, 0u, buf, AMPK_PREFIX_BYTES)) return run_fmt(e, "short prefix read");
     if (ampk_validate_prefix(buf, fsize, 0, &pi, &diag) != AMPK_OK) return run_fmt(e, "prefix validation failed");
     uint64_t expected = ampk_le64(buf + 56u); AMPK_MEMSET(buf + 56u, 0, 8u);
     ampk_xxh64_state st; ampk_xxh64_init(&st); ampk_xxh64_update(&st, buf, AMPK_PREFIX_BYTES);
     for (uint64_t pos = AMPK_PREFIX_BYTES; pos < fsize;) {
         size_t want = (fsize - pos > sizeof(buf)) ? sizeof(buf) : (size_t)(fsize - pos);
-        if (!reader_read_exact(r, pos, buf, want)) return run_fmt(e, "short read during hash verification");
+        if (!ampk_read_exact(r, pos, buf, want)) return run_fmt(e, "short read during hash verification");
         ampk_xxh64_update(&st, buf, want); pos += want;
     }
     size_t extra = 0u;
-    if (reader_read_once(r, fsize, &b, 1u, &extra) != 0 || extra != 0u) return run_fmt(e, "trailing bytes past file size");
+    if (ampk_read_once(r, fsize, &b, 1u, &extra) || extra) return run_fmt(e, "trailing bytes past file size");
     return (ampk_xxh64_final(&st) == expected) ? AMPK_OK : run_fmt(e, "XXH64 hash mismatch");
 }
 /* The layout leaf consumes the validated prefix, not raw section headers. */
@@ -92,10 +92,13 @@ _Static_assert(sizeof(ampk_budget_info)==88 && B(total_bytes,0) && B(owned_bytes
     B(cgroup_bytes,24) && B(margin_bytes,32) && B(slab_bytes,40) && B(worker_stack_bytes,48) &&
     B(mapped_weights_bytes,56) && B(eff_ctx,64) && B(eff_threads,68) && B(wasm_initial_extent,72) &&
     B(wasm_retained_bytes,80), "ampk_budget_info ABI");
+#undef B
+#undef O
+#undef L
 AMPK_INTERNAL int64_t ampk_open_layout(uint8_t *l_base, int64_t l_len, const uint8_t *s_base, int64_t s_len,
     const uint8_t *m_base, int64_t m_len, const uint8_t *o_base, int64_t o_len, uint8_t *b_base, int64_t b_len);
 RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *o, uint64_t base,
-                                    uint64_t stack, ampk_layout *lay, ampk_budget_info *bi, ampk_err *e) {
+                                    uint64_t stack_or_retained, ampk_layout *lay, ampk_budget_info *bi, ampk_err *e) {
     static const char msg[][30] = {"", "invalid weights mode", "eff_ctx must be >= 1",
         "vision max_input exceeds 4096", "layout overflow", "budget overflow"};
     uint64_t sizes[13];
@@ -110,13 +113,16 @@ RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_
     sizes[10] = vw.size;
     sizes[11] = 0;
 #if defined(__wasm__)
-    sizes[11] = 1;
+    sizes[11] = ampk_wasm_initial_extent();
 #endif
-    sizes[12] = stack;
+    sizes[12] = stack_or_retained;
     AMPK_MEMSET(lay, 0, sizeof(*lay));
     int64_t r = ampk_open_layout((uint8_t *)lay, sizeof(*lay), (const uint8_t *)sizes, sizeof(sizes), pi->meta,
         AMPK_META_PREFIX_BYTES, (const uint8_t *)(o ? o : &(ampk_open_opts){0}), sizeof(*o),
         (uint8_t *)bi, bi ? sizeof(*bi) : 0);
+#if defined(__wasm__)
+    if (r == 6) return run_err(e, AMPK_ERR_MEMORY, "model exceeds 4 GiB WebAssembly linear memory limit");
+#endif
     return r ? run_err(e, r <= 3 ? AMPK_ERR_ARG : AMPK_ERR_FORMAT, msg[r]) : AMPK_OK;
 }
 static inline void wpg_reset(ampk_model *m) { AMPK_MEMSET(&m->wpg, 0, sizeof(m->wpg)); m->wpg.valid = 1; m->wpg_tent.valid = 0; }
@@ -134,6 +140,15 @@ RUN_COLD uint32_t wpg_sync(ampk_model *m) {
         if (wpg_advance_one(&m->wm, &m->wpg, hist[i], i) == UINT32_MAX) return (m->wpg.st = UINT32_MAX);
     return m->wpg.st;
 }
+#define I(f,n) (offsetof(ampk_model,f) == offsetof(ampk_model,step_first_op) + (n))
+_Static_assert(I(step_op_count,4) && I(audio_first_op,8) && I(audio_op_count,12) && I(vad_first_op,16) &&
+    I(vad_op_count,20) && I(image_first_op,24) && I(image_op_count,28) && AMPK_P_PROGRAMS==0 && AMPK_PLAN_HEADER==16 &&
+    AMPK_PROGRAM_ENTRY==16 && AMPK_PG_KIND==0 && AMPK_PG_FIRST==4 && AMPK_PG_COUNT==8 && AMPK_PROG_STEP==1 &&
+    AMPK_PROG_AUDIO_ENCODE==2 && AMPK_PROG_VAD_STEP==3 && AMPK_PROG_IMAGE_ENCODE==4 && AMPK_KIND_TEXT==1 &&
+    AMPK_KIND_WHISPER==2 && AMPK_KIND_VAD==3 && AMPK_KIND_VISION==4, "ampk_open_programs ABI");
+#undef I
+AMPK_INTERNAL int64_t ampk_open_programs(const uint8_t *p_base, int64_t p_len, uint8_t *idx_base, int64_t idx_len,
+    int64_t kind);
 RUN_MINSIZE int ampk_init_roles(ampk_model *m, ampk_err *e) {
     AMPK_MEMSET(m->role_ptr, 0, sizeof(m->role_ptr)); AMPK_MEMSET(m->role_size, 0, sizeof(m->role_size));
     uint32_t nb = ampk_le16(m->memplan_sec + AMPK_MP_BUFFERS), nr = ampk_le16(m->memplan_sec + AMPK_MP_ROLES);
@@ -145,22 +160,11 @@ RUN_MINSIZE int ampk_init_roles(ampk_model *m, ampk_err *e) {
             m->role_ptr[r] = m->r2_static + ampk_le64(b + AMPK_B_OFFSET); m->role_size[r] = ampk_le64(b + AMPK_B_SIZE);
         }
     }
-    _Static_assert(AMPK_PROG_STEP == 1u && AMPK_PROG_AUDIO_ENCODE == 2u && AMPK_PROG_VAD_STEP == 3u && AMPK_PROG_IMAGE_ENCODE == 4u, "program kind table index pin");
-    uint32_t *pfirst[4] = {&m->step_first_op, &m->audio_first_op, &m->vad_first_op, &m->image_first_op};
-    uint32_t *pcnt[4] = {&m->step_op_count, &m->audio_op_count, &m->vad_op_count, &m->image_op_count};
-    for (uint32_t i = 0; i < 4u; i++) *pfirst[i] = *pcnt[i] = 0u;
-    m->enc_state = AMPK_ENC_NONE; wpg_reset(m);
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS), kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
-    const uint8_t *pgs = m->plan_sec + AMPK_PLAN_HEADER;
-    for (uint32_t i = 0; i < np; i++) {
-        uint32_t pk = ampk_le32(pgs + 16ull * i + AMPK_PG_KIND);
-        if (pk >= AMPK_PROG_STEP && pk <= AMPK_PROG_IMAGE_ENCODE) {
-            *pfirst[pk - 1u] = ampk_le32(pgs + 16ull * i + AMPK_PG_FIRST); *pcnt[pk - 1u] = ampk_le32(pgs + 16ull * i + AMPK_PG_COUNT);
-        }
-    }
-    static const uint8_t k_req[4] = {(1u << AMPK_KIND_TEXT) | (1u << AMPK_KIND_WHISPER), (1u << AMPK_KIND_WHISPER), (1u << AMPK_KIND_VAD), (1u << AMPK_KIND_VISION)};
-    for (int i = 0; i < 4; i++) if (kind < 8u && (k_req[i] & (1u << kind)) && *pcnt[i] == 0u) return run_fmt(e, "missing required program");
-    return AMPK_OK;
+    m->enc_state = AMPK_ENC_NONE;
+    wpg_reset(m);
+    uint8_t *idx = (uint8_t *)m + offsetof(ampk_model, step_first_op);
+    return ampk_open_programs(m->plan_sec, m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size, idx, 32,
+        ampk_meta32(&m->pi, AMPK_M_MODEL_KIND)) ? AMPK_OK : run_fmt(e, "missing required program");
 }
 #define AMPK_WEAK __attribute__((weak, noinline))
 #if !defined(AMPK_SPEECH_STRONG)
