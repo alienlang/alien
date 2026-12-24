@@ -2,6 +2,7 @@
 ;;;
 ;;; Every expectation comes from an abstract scenario in unbounded integers, never from the bytes under test:
 ;;;   - ampk_mtl_plan_gate against an op cost table, with exact-size heap buffers for Valgrind;
+;;;   - ampk_open_layout against independent region extents and native budget arithmetic;
 ;;;   - ampk_open_admit and ampk_open_ledger_set against a map of claimed slots;
 ;;;   - ampk_mtl_str_op against string equality and prefix tests, over all short strings;
 ;;;   - ml_mobile.metal_qual against a search for a device name that two rows both match.
@@ -13,6 +14,8 @@
 (extern-c c-gate "ampk_mtl_plan_gate"
   ((m c-ptr) (ml i64) (p c-ptr) (pl i64) (t c-ptr) (tl i64) (e c-ptr) (el i64) (d c-ptr) (dl i64)
    (eff i64) (s0 i64) (sc i64) (r4 u64) (r5 u64) (w u64)) -> i64)
+(extern-c c-layout "ampk_open_layout"
+  ((l c-ptr) (ll i64) (s c-ptr) (sl i64) (m c-ptr) (ml i64) (o c-ptr) (ol i64) (b c-ptr) (bl i64)) -> i64)
 (extern-c c-admit "ampk_open_admit"
   ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
 (extern-c c-set "ampk_open_ledger_set"
@@ -33,6 +36,106 @@
 
 ;; The smaller of two integers.
 (def- smaller ((a int) (b int)) -> int (if (< a b) a b))
+
+;; Compare consecutive ABI words without walking a list from its head for each word.
+(def- words-match ((p int) (off i64) (xs (list int))) -> bool !ffi
+  (or (null xs) (and (= (ffi-read-u64 p off) (car xs)) (words-match p (fx+ off 8) (cdr xs)))))
+
+;; Populate the fixed size vector shared by the native and Wasm wrappers.
+(def- sizes-put ((p int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (ffi-write-u64 p off (car xs))
+      (sizes-put p (fx+ off 8) (cdr xs)))))
+
+;; Use whole pages rather than the production bit masks.
+(def- rounded ((n int) (a int)) -> int (* a (/ (+ n (- a 1)) a)))
+
+;; A nonzero user limit clamps to the package maximum.
+(def- effective ((cap int) (req int)) -> int (if (= req 0) cap (smaller cap req)))
+
+;; Derive the start of each region by summing independently rounded lengths. Check all 37 layout and 11
+;; budget words, including unused fields, unaligned sizes, unsigned margins and both KV formats.
+(def- layout-case ((i i64) (l int) (s int) (m int) (o int) (b int)) -> bool !ffi
+  (let* ((kind (fx+ 1 (pick i 0 4))) (wasm (pick i 1 2)) (map-w (if (= wasm 1) 0 (pick i 2 2)))
+         (max-t (choose i 3 (list 1 3 7 64))) (req-t (choose i 4 (list 0 1 2 8 65)))
+         (nt (if (= wasm 1) 1 (effective max-t req-t))) (max-c (choose i 5 (list 1 37 4096 131072)))
+         (req-c (choose i 6 (list 0 1 3 300 131073))) (ctx (if (> kind 2) 0 (effective max-c req-c)))
+         (edge (choose i 7 (list 0 1 63 4096 4097))) (side (if (= edge 0) 2048 edge))
+         (ingress (and (= kind 4) (= wasm 1))) (image (if ingress (* 3 side side) 0))
+         (fmt (choose i 8 (list 1 8))) (hd (choose i 9 (list 32 64 256)))
+         (layers (choose i 10 (list 1 5 256))) (heads (choose i 11 (list 1 3 256)))
+         (row (cond ((= ctx 0) 0) ((= fmt 1) (* 2 hd)) (t (/ (* 34 hd) 32))))
+         (head (* ctx row)) (kv (* heads head)) (r3 (* 2 kv layers))
+         (base (pick i 12 8192)) (meta (fx+ 512 (pick i 13 512))) (ten (pick i 14 8192))
+         (plan (pick i 15 65536)) (mp (pick i 16 4096)) (tok (choose i 17 (list 0 100 4097)))
+         (merges (if (= tok 0) 0 (pick i 18 5000))) (special (pick i 19 1000))
+         (rank (/ (+ merges 7) 8)) (trie (if (= tok 0) 0 (* 16 (+ special 1))))
+         (idx (if (= tok 0) 0 (pick i 20 65536))) (work (pick i 21 8192))
+         (w (choose i 22 (list 65536 131072 4294967296))) (mapped (* map-w w)) (copy (- w mapped))
+         (scratch (pick i 23 4096)) (stack (choose i 24 (list 65536 131072 281474976710655)))
+         (static (pick i 25 131072)) (ws (if (= kind 4) (pick i 26 90000) 0))
+         (margin (if (= (pick i 27 5) 0) 18446744073709551615 (pick i 28 67108864)))
+         (gpu (+ (rounded base 64) 65536)) (r0 (+ gpu 64)) (to (rounded meta 64)) (po (+ to (rounded ten 64)))
+         (mo (+ po (rounded plan 64))) (ko (+ mo (rounded mp 64))) (ro (+ ko (rounded tok 64)))
+         (tr (+ ro (rounded rank 64))) (vi (+ tr (rounded trie 64))) (wo (+ vi (rounded idx 64)))
+         (r1 (+ wo (rounded work 64))) (r2o (rounded (+ r0 r1) 16384)) (r3o (+ r2o (rounded static 64)))
+         (r4o (+ r3o (rounded r3 64))) (pool (* nt scratch)) (vo (if (= kind 4) (rounded pool 64) 0))
+         (ioff (if ingress (+ vo (rounded ws 64)) 0))
+         (r4 (cond (ingress (+ ioff image)) ((= kind 4) (+ vo ws)) (t pool)))
+         (r5o (rounded (+ r4o r4) 65536)) (slab (+ r5o copy)) (owned (+ slab 65536 (* (- nt 1) stack)))
+         (meas (+ 131072 (* nt 16384) (/ (rounded (+ slab mapped) 512) 512))) (total (+ owned meas))
+         (cg (+ total mapped)) (mg (larger margin (larger 33554432 (/ total 20))))
+         (eff (+ ctx (* 4294967296 nt))) (bad (and ingress (> side 4096))))
+    (ffi-memset l 0 296)
+    (ffi-memset b 255 88)
+    (sizes-put s 0 (list meta ten w plan mp tok base scratch work idx ws wasm stack))
+    (put32 m 0 (list (cons 0 kind) (cons 36 layers) (cons 56 heads) (cons 60 hd) (cons 68 max-c) (cons 76 fmt)
+                     (cons 164 merges) (cons 168 special) (cons 172 max-t)))
+    (ffi-write-u64 m 8 static)
+    (put32 o 0 (list (cons 0 map-w) (cons 4 req-c) (cons 8 req-t) (cons 40 edge)))
+    (ffi-write-u64 o 24 margin)
+    (let ((rc (c-layout l 296 s 104 m 176 o 44 b 88)))
+      (cond (bad (= rc 3))
+            ((>= cg 281474976710656) (and (= rc 5) (= (ffi-read-u64 b 0) 18446744073709551615)))
+            (t (and (= rc 0)
+                    (words-match l 0 (list 0 r0 gpu r0 r1 r2o static r3o r3 r4o r4 r5o copy slab scratch row head kv
+                                           (* 2 kv) wo work ro rank tr trie vi idx 0 to po mo ko ioff image vo ws eff))
+                    (words-match b 0 (list total owned meas cg mg slab stack mapped eff 0 0))))))))
+
+;; Walk the fixture space in constant stack and reuse five disjoint blocks.
+(def- layouts ((i i64) (l int) (s int) (m int) (o int) (b int)) -> bool !ffi
+  (or (= i 0) (and (layout-case i l s m o b) (layouts (fx- i 1) l s m o b))))
+
+;; Reject short ABI slices, invalid options and exactly 2^48. With no budget requested, ignore the stack size.
+(def- layout-edges ((l int) (s int) (m int) (o int) (b int)) -> bool !ffi
+  (ffi-write-i32 m 0 1)
+  (ffi-write-i32 m 172 1)
+  (ffi-write-i32 o 0 2)
+  (and (= (c-layout l 296 s 104 m 176 o 44 b 88) 1)
+       (progn (ffi-write-i32 o 0 0) (= (c-layout l 296 s 104 m 176 o 44 b 88) 2))
+       (progn (ffi-write-i32 m 68 1) (= (c-layout l 295 s 104 m 176 o 44 b 88) 4))
+       (= (c-layout l 296 s 103 m 176 o 44 b 88) 4)
+       (= (c-layout l 296 s 104 m 175 o 44 b 88) 4)
+       (= (c-layout l 296 s 104 m 176 o 43 b 88) 4)
+       (= (c-layout l 296 s 104 m 176 o 44 b 87) 5)
+       (progn (ffi-write-u64 s 96 281474976710656) (= (c-layout l 296 s 104 m 176 o 44 b 88) 5))
+       (= (c-layout l 296 s 104 m 176 o 44 0 0) 0)
+       (progn (ffi-write-u64 s 16 281474976579584) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))
+       (progn (ffi-write-u64 s 16 281474976579583) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))
+       (progn (ffi-write-u64 s 16 281474976514048) (= (c-layout l 296 s 104 m 176 o 44 0 0) 0))
+       (progn (ffi-write-u64 s 0 18446744073709551615) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))))
+
+;; Check allocations before any access and release every block, including on mismatch.
+(def- layout-cases () -> bool !ffi
+  (let* ((l (fc/xalloc 296)) (s (fc/xalloc 104)) (m (fc/xalloc 176)) (o (fc/xalloc 44)) (b (fc/xalloc 88))
+         (ok (and (> l 0) (> s 0) (> m 0) (> o 0) (> b 0) (layout-edges l s m o b) (layouts 4096 l s m o b))))
+    (fc/xfree l)
+    (fc/xfree s)
+    (fc/xfree m)
+    (fc/xfree o)
+    (fc/xfree b)
+    ok))
 
 ;; One plan op: opcode, flags, two operand views, and two integer operands.
 (struct Op (code i64) (fl i64) (v0 i64) (v1 i64) (i0 i64) (i1 i64))
@@ -440,6 +543,7 @@
 ;; Name the first oracle that disagrees.
 (def- first-bad () -> str !ffi
   (cond
+    ((not (layout-cases)) "layout")
     ((not (str-cases)) "string match") ((not (gate-count-limit)) "op count") ((not (gate-cases 40000 1)) "plan gate")
     ((not (ledger-cases)) "ledger") ((not (qual-cases 20000 1)) "table") (t "")))
 

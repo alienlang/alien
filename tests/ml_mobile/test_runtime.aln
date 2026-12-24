@@ -1274,6 +1274,8 @@
                                                                   (list (input-of "a64-bridge") (input-of "nolibc")
                                                                         alno mobj m3obj
                                                                         (tc/view-obj "aarch64-linux" dir)
+                                                                        (tc/layout-obj (input-of "open-native")
+                                                                                       "aarch64-linux" dir)
                                                                         dp i8 fenv "-o" bin))))) "")
                     c2e)))
          (if (not (fx= (at c3 0) 0))

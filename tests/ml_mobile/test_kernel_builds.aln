@@ -1330,7 +1330,9 @@
     (if (null cl)
       (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
       (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
-             (objs (wasm-objs (units) dir)) (view (tc/view-obj "wasm32-none" dir))
+             (objs (wasm-objs (units) dir))
+             (leaves (list (tc/view-obj "wasm32-none" dir)
+                           (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
              (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
              (c0 (wasm-compile-var cl flags nil nil (units) objs))
              (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
@@ -1338,7 +1340,7 @@
         (if (not (fx= (at c2 0) 0))
           (progn (print-err (cat "[FAIL] wasm32 compile: " (at c2 2))) 1)
           (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
-                 (wasm-link-run cl dir (cons view objs) (cons view sobjs) (cons view robjs))))))))
+                 (wasm-link-run cl dir (append leaves objs) (append leaves sobjs) (append leaves robjs))))))))
 
 ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
 (def- wasm-kernel-exports () -> (list str)
@@ -1907,7 +1909,8 @@
   (let* ((ws (cat dir (cat "/ampk-" (cat tag "-stripped.wasm")))) (tws (cat dir (cat "/ampk-" (cat tag "-text-stripped.wasm"))))
          (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag "-kernels-stripped.wasm"))))
          (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2" (tc/view-obj "wasm32-none" dir)))
+         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"
+                      (tc/view-obj "wasm32-none" dir) (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
          (vls (sh/exec-cmd (append (append wbase (append (wasm-vision-exports) tier-exps)) (cons "-o" (cons vws (wasm-objs-tag (vision-units (units)) dir tag)))) ""))
          (ls (sh/exec-cmd (append (append wbase (append (wasm-exports) tier-exps)) (cons "-o" (cons ws (wasm-objs-tag (units) dir tag)))) ""))
          (tls (sh/exec-cmd (append (append wbase (append (wasm-text-exports) tier-exps)) (cons "-o" (cons tws (wasm-objs-tag (text-units (units)) dir tag)))) ""))
