@@ -1,6 +1,6 @@
 /**
  * Pure-Alien Wasm32 host-codec and state-machine bridge for AlienDB Mobile Web SDK.
- * Requires `web_codec.wasm` (0 host imports) for CRC32C, ADMP framing/validation,
+ * Requires the matching ABI 11 `web_codec.wasm` (0 imports) for CRC32C, ADMP framing/validation,
  * streaming ADMS/ADMB/ADRS verification, unified `adm_web_ctl` codec/OPFS/policy planners, and
  * MvRec (tag 8/9) result shaping into plain JS objects.
  */
@@ -52,8 +52,13 @@ export const te = new TextEncoder(), tdFatal = new TextDecoder('utf-8', { fatal:
 const descs = Object.getOwnPropertyDescriptors, ta = descs(Object.getPrototypeOf(Uint8Array.prototype));
 const spans = [ta, descs(DataView.prototype)].map((d) => [d.buffer.get, d.byteOffset.get, d.byteLength.get]);
 const bufs = [ArrayBuffer, globalThis.SharedArrayBuffer].map((T) => T && descs(T.prototype).byteLength.get);
-const tagOf = ta[Symbol.toStringTag].get, [bufOf, offOf, taLen] = spans[0];
-const dataView = (b) => b === _serPool ? poolView : new DataView(bufOf.call(b), offOf.call(b), taLen.call(b));
+const tagOf = ta[Symbol.toStringTag].get, [bufOf, offOf, lenOf] = spans[0];
+// Not subarray(): it and its species are overridable. Clamped to b's intrinsic view, not its backing buffer.
+const U8 = Uint8Array, sub8 = (b, s, n) => {
+  const l = lenOf.call(b), a = Math.max(0, Math.min(s, l));
+  return new U8(bufOf.call(b), offOf.call(b) + a, Math.max(0, Math.min(n, l - a)));
+};
+const dataView = (b) => b === _serPool ? poolView : new DataView(bufOf.call(b), offOf.call(b), lenOf.call(b));
 // Uncopied byte view; rejects non-binary, detached or shrunk input.
 function boundView(x, st = {}) {
   try {
@@ -149,13 +154,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 10): old or trapping codecs fail closed here.
+  // Op 0 ABI probe ([] -> MvU32 11): old or trapping codecs fail closed here.
   let r = -1;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = wcU8(w, outPtr, 5);
-    if (r === 5 && o[0] === 9 && readU32LE(o, 1) === 10) return w;
+    if (r === 5 && o[0] === 9 && readU32LE(o, 1) === 11) return w;
   } catch {}
   teardownWc(w);
   throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`);
@@ -219,11 +224,14 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, dst) {
   const copies = [];
   let r = -1, ok = false;
   try {
+    const checkPlan = op === 20 && bLen >= 5 && readU32LE(wcU8(w, inP, 5), 1) === 9;
     r = w.e.adm_web_ctl(op, inP, bLen, scP, outP, outCap);
     const cap = op >= 40 && op <= 50 ? [545, 13, 101, 73, null, 57, 77, 29, null, 77, 77][op - 40] ?? outCap : outCap;
     if (!Number.isInteger(r) || r > cap) throw dbErr('protocol-error', 'ctl output overflow');
     if (r <= 0) return r < 0 ? undefined : null;
     const raw = wcU8(w, outP, r);
+    if (checkPlan && w.e.adm_web_ctl(51, outP, r, scP, inP, bLen) !== 0)
+      throw dbErr('protocol-error', 'bad lifecycle plan');
     if (dst) {
       const n = r - 5, at = op === 40 ? 24 : op === 42 ? 28 : op === 43 ? 0 : -1; // Count offset.
       if (raw[0] !== 6 || readU32LE(raw, 1) !== n
@@ -246,7 +254,7 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, dst) {
     if (!ok) _wc = null;
     throw err;
   } finally {
-    // Ctl ABI v10 wipes each op's scratch (op 20 stays in this fixed 192 KiB span); JS wipes all on failure.
+    // Ctl ABI v11 wipes each op's scratch (op 20 stays in this fixed 192 KiB span); JS wipes all on failure.
     if (!ok) zeroSpan(w.e, scP, WC_SC_CAP);
     zeroSpan(w.e, outP, outCap, ok ? r : outCap);
     if (dynOut) safeFree(w.e, outP, outCap);
@@ -305,20 +313,20 @@ export const writeU64LE = (b, o, v) => {
   writeU32LE(b, o, Number(u & 0xffffffffn) >>> 0); writeU32LE(b, o + 4, Number((u >> 32n) & 0xffffffffn) >>> 0);
 };
 export const readU64LE = (b, o) => BigInt(readU32LE(b, o)) | (BigInt(readU32LE(b, o + 4)) << 32n);
-export function crc32cUpdate(seed, bytes, offset = 0, length = bytes.byteLength - offset, wipe = false) {
-  const start = Math.max(0, offset | 0), end = Math.min(bytes.byteLength, start + Math.max(0, length | 0));
+export function crc32cUpdate(seed, bytes, offset = 0, length = lenOf.call(bytes) - offset, wipe = false) {
+  const start = Math.max(0, offset | 0), end = Math.min(lenOf.call(bytes), start + Math.max(0, length | 0));
   const wc = end <= start || requireWc(); // Before seed.valueOf().
   let cur = seed >>> 0;
   for (let pos = start; pos < end; pos += 65536) {
     const ch = Math.min(65536, end - pos);
     cur = wcCall((w) => {
-      wcU8(w, w.ioPtr, ch).set(bytes.subarray(pos, pos + ch));
+      wcU8(w, w.ioPtr, ch).set(sub8(bytes, pos, ch));
       return w.e.adm_web_crc32c_update(cur, w.ioPtr, ch) >>> 0;
     }, wipe ? ch : 0, 0, wc);
   }
   return cur;
 }
-export const crc32c = (b, o = 0, l = b.byteLength - o) => crc32cUpdate(0, b, o, l);
+export const crc32c = (b, o = 0, l = lenOf.call(b) - o) => crc32cUpdate(0, b, o, l);
 const mkErrName = (k, fb) => (v) => (isI32(v) ? wcErrStr(k, v) : fb);
 export const errorCodeFromStatus = mkErrName(0, 'protocol-error'), edStateName = mkErrName(6, 'corrupt');
 export const durModeToName = mkErrName(4, 'unknown'), durClassToName = mkErrName(5, 'unknown');
@@ -361,7 +369,7 @@ function serFree(s) {
 const serFail = (s, c, msg) => raise(s.e = msg ? dbErr('bad-argument', msg, c) : protoErr(c));
 function serGrow(s, need) {
   const next = new Uint8Array(Math.min(s.end, Math.max(s.buf.length * 2, need)));
-  next.set(s.buf.subarray(0, s.pos));
+  next.set(sub8(s.buf, 0, s.pos));
   serFree(s);
   s.buf = next;
   s.view = dataView(next);
@@ -398,13 +406,13 @@ function mvWalk(s, x, d, rsv) {
 function mvSpan(s, x, d, rsv, snap, room) {
   const str = typeof x === 'string';
   if (str || x instanceof Uint8Array) {
-    const bytes = str ? null : boundView(x, s), n = str ? utf8LenWithin(x, room - 5) : taLen.call(bytes);
+    const bytes = str ? null : boundView(x, s), n = str ? utf8LenWithin(x, room - 5) : lenOf.call(bytes);
     if (str ? n < 0 : n > room - 5) serFail(s, str && n === -2 ? 11 : 1);
     const p = s.pos + 5;
     if (!snap) writeTag(s, str ? 5 : 6, 5 + n, n);
     s.pos = p + n;
     if (snap) return str ? x : new Uint8Array(bytes);
-    if (str) te.encodeInto(x, s.buf.subarray(p, s.pos));
+    if (str) te.encodeInto(x, sub8(s.buf, p, n));
     else s.buf.set(bytes, p);
     return;
   }
@@ -432,7 +440,7 @@ function withWire(v, end, framed, fn) {
   try {
     mvWalk(s, v, 1, 0);
     return wcCall((w) => wcWithBuf(w, s.pos + (framed ? 20 : 0), (p, cap, st) => {
-      wcU8(w, framed ? p + 16 : p, s.pos).set(s.buf.subarray(0, s.pos));
+      wcU8(w, framed ? p + 16 : p, s.pos).set(sub8(s.buf, 0, s.pos));
       return fn(w, p, s.pos, cap, st);
     }, framed ? w.ioCap : WC_CTL_IN_CAP));
   } finally { serFree(s); }
@@ -441,7 +449,7 @@ function withWire(v, end, framed, fn) {
 function decodeStr(raw, s, n) {
   let j = s;
   if (n <= 32) while (j < s + n && raw[j] < 128) j++;
-  const sub = raw.subarray(s, s + n);
+  const sub = sub8(raw, s, n);
   return n <= 32 && j === s + n ? String.fromCharCode.apply(null, sub) : tdFatal.decode(sub);
 }
 function decodeTrustedMv(raw, off, end = raw.byteLength, depth = 0, copies = null, view = dataView(raw)) {
@@ -498,7 +506,7 @@ function heapLeft(x, d, left) {
   if (x === null || typeof x === 'boolean') return left;
   if (typeof x === 'bigint' || typeof x === 'number') return isI61(x) || Number.isFinite(x) ? left : -1;
   if (typeof x === 'string' || x instanceof Uint8Array) {
-    const n = typeof x === 'string' ? utf8LenWithin(x, left) : tagOf.call(x) ? taLen.call(x) : -1;
+    const n = typeof x === 'string' ? utf8LenWithin(x, left) : tagOf.call(x) ? lenOf.call(x) : -1;
     return isIntIn(n, 0, left) ? left - ((n + 8) & ~7) : -1;
   }
   const len = Array.isArray(x) ? x.length : -1;
@@ -562,14 +570,14 @@ export const isProtectedDbFile = (fn, act = null) => (
 export const parseLogSeq = (f) => strCtl(8, null, f, 32) ?? null;
 export const segKindFromName = (f) => (requireWc(), chkS(f, 64) ? Number(wcCtl(9, [0n, f, 0n])) : 0);
 export const segKindFromAdms = (b, fb = 0) => (
-  (requireWc(), !(b instanceof Uint8Array) || b.byteLength < 9 || !isI32(fb))
-    ? fb : Number(wcCtl(9, [1n, b.subarray(0, 9), fb]))
+  (requireWc(), !(b instanceof Uint8Array) || lenOf.call(b) < 9 || !isI32(fb))
+    ? fb : Number(wcCtl(9, [1n, sub8(b, 0, 9), fb]))
 );
 export function checkAdmlFrame(fb, expLsn = null) {
-  requireWc();
-  if (!(fb instanceof Uint8Array) || !isIntIn(fb.byteLength, 24, 0x7fffffff)) throw dbErr('protocol-error', 'short');
+  requireWc(); const n = fb instanceof Uint8Array ? lenOf.call(fb) : 0;
+  if (!isIntIn(n, 24, 0x7fffffff)) throw dbErr('protocol-error', 'short');
   // Wasm op 10 takes expLsn as null, a u60 bigint, or a non-negative safe-integer Number (else MvNull).
-  const r = wcCtlIn(10, [fb.subarray(0, 24), fb.byteLength, expLsn]);
+  const r = wcCtlIn(10, [sub8(fb, 0, 24), n, expLsn]);
   if (r === null) throw dbErr('bad-argument', 'expLsn');
   return need(typeof r === 'object' ? r : null, 'protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
 }
@@ -619,7 +627,7 @@ export function verifySealedInnerV1(rawPt, expLen, expCrc, expKind = 2) {
   const pt = toOwnedBytes(rawPt);
   try {
     return pt.byteLength === expLen && verifySegReader((o, d) => {
-      const b = pt.subarray(o, o + d.byteLength);
+      const b = sub8(pt, o, d.byteLength);
       d.set(b);
       return b.byteLength;
     }, expLen, expCrc >>> 0, expKind, 1, false, true);
