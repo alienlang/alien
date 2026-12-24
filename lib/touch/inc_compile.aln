@@ -393,12 +393,19 @@
       (let ((ci (fxshr (car (car ps)) 2)))
         (invalidate-chunks (if (fx< ci nc) (put dst ci "") dst) (cdr ps) nc))))
 
-  ;; Return updated chunks vector with touched chunks cleared (shares old vector when no chunk was touched).
+  ;; Apply 1-2 chunk invalidations via runtime SIMD vec-set (zero vec-clone-loop!).
+  (def- inv-chunks-set ((src (vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
+    (if (null ps) src
+      (let ((ci (fxshr (car (car ps)) 2)))
+        (inv-chunks-set (if (and (fx< ci nc) (fx> (len (vec-ref src ci)) 0)) (vec-set src ci "") src) (cdr ps) nc))))
+
+  ;; Return updated chunks vector with touched chunks cleared (fast SIMD vec-set for 1-2 patches -> zero loop!).
   (def- update-chunks ((old (vec str)) (ps (list (pair i64 CachedForm)))) -> (vec str)
     (let ((nc (vec-len old)))
-      (if (or (fx= nc 0) (null ps))
-        old
-        (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc))))
+      (cond
+        ((or (fx= nc 0) (null ps)) old)
+        ((or (null (cdr ps)) (null (cdr (cdr ps)))) (inv-chunks-set old ps nc))
+        (t (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc)))))
 
   ;; Single shared path staging one changed function at src[start..n): tries direct cached-header parse first (skipping scan-form-fast),
   ;; falling back to scan-form-end + fe-lower-single-def on header change, ->>, |, or multi-body forms (compact Wasm32!).
