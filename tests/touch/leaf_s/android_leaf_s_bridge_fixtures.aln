@@ -1,7 +1,7 @@
 ;;; Production JNI bridge probes, separate from the generated Android host leaf wrapper.
 (module android_leaf_s_bridge_fixtures
   (import str :as s)
-  (export bridge-plan-c bridge-plan-mutants bridge-guard-mutants bridge-plan-runs)
+  (export bridge-plan-c bridge-plan-mutants bridge-guard-mutants wrapper-mutants bridge-plan-runs)
 
   ;; Exercise real slot acquisition and output publication. Count destination queries separately from outLen.
   (def- effects-probe () -> str
@@ -142,9 +142,139 @@
       "  return 0;\n"
       "}\n"))
 
+  ;; Inject exceptions on either length query, even though GetArrayLength returns an otherwise valid size.
+  (def- wrapper-probe () -> str
+    (cat
+      "#include \"host_probe.c\"\n"
+      "static int alias_calls, wrong_order, written, fail_alias, fail_class, released;\n"
+      "static jclass find_class(void *e, const char *name) {\n"
+      "  (void)e;\n"
+      "  (void)name;\n"
+      "  pending = fail_class == 1;\n"
+      "  return dst;\n"
+      "}\n"
+      "static jobject global_ref(void *e, jobject o) {\n"
+      "  (void)e;\n"
+      "  late_calls += pending;\n"
+      "  pending = fail_class == 2;\n"
+      "  return o;\n"
+      "}\n"
+      "static void release_ref(void *e, jobject o) {\n"
+      "  (void)e;\n"
+      "  released += o == dst;\n"
+      "}\n"
+      "static void *unexpected_pin(void *e, void *a, jboolean *copying) {\n"
+      "  (void)e;\n"
+      "  (void)a;\n"
+      "  (void)copying;\n"
+      "  ++late_calls;\n"
+      "  return NULL;\n"
+      "}\n"
+      "static jsize query(void *e, void *a) {\n"
+      "  (void)e;\n"
+      "  late_calls += pending;\n"
+      "  if (a != (len_calls == 2 ? fresh : len_calls ? payload : dst)) ++wrong_order;\n"
+      "  if (++len_calls == fail_len) pending = 1;\n"
+      "  return a == dst ? 128 : 2;\n"
+      "}\n"
+      "static jboolean same(void *e, jobject a, jobject b) {\n"
+      "  (void)e;\n"
+      "  late_calls += pending;\n"
+      "  ++alias_calls;\n"
+      "  if (fail_len == 3 || alias_calls == fail_alias) pending = 1;\n"
+      "  return a == b;\n"
+      "}\n"
+      "static void emit(void *e, jbyteArray a, jsize i, jsize n, const jbyte *p) {\n"
+      "  delta_set(e, a, i, n, p);\n"
+      "  written = n;\n"
+      "}\n"
+      "static jboolean instance(void *e, jobject a, jclass c) {\n"
+      "  (void)e;\n"
+      "  late_calls += pending;\n"
+      "  return a && c;\n"
+      "}\n"
+      "static int wrapper_probe(void) {\n"
+      "  static const struct JNINativeInterface_ ops = {\n"
+      "    .GetArrayLength = query, .ExceptionCheck = exception, .IsSameObject = same,\n"
+      "    .GetByteArrayRegion = delta_get, .SetByteArrayRegion = emit, .IsInstanceOf = instance,\n"
+      "    .FindClass = find_class, .NewGlobalRef = global_ref, .DeleteLocalRef = drop,\n"
+      "    .DeleteGlobalRef = release_ref, .GetPrimitiveArrayCritical = unexpected_pin\n"
+      "  };\n"
+      "  JNIEnv env = &ops;\n"
+      "  for (fail_class = 1; fail_class <= 2; ++fail_class) {\n"
+      "    pending = 0;\n"
+      "    if (leaf_esz(&env, dst, 2) != -1 || late_calls || !pending || leaf_cls[2]) return 130 + fail_class;\n"
+      "  }\n"
+      "  if (released != 1) return 133;\n"
+      "  pending = 0;\n"
+      "  if (leaf_esz(&env, dst, 2) != 8 || !leaf_cls[2]) return 134;\n"
+      "  for (fail_len = 1; fail_len <= 4; ++fail_len) {\n"
+      "    pending = len_calls = late_calls = alias_calls = in_copies = written = 0;\n"
+      "    jint r = Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(\n"
+      "        &env, NULL, 1, dst, payload, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);\n"
+      "    if (wrong_order || late_calls) return 100 + fail_len;\n"
+      "    if (len_calls != (fail_len == 1 ? 1 : 2) || alias_calls != (fail_len > 2)) return 105;\n"
+      "    if (fail_len == 4) {\n"
+      "      if (r != 66 || written != r || in_copies != 1 || pending) return 106;\n"
+      "    } else if (r != -1 || !pending || in_copies || written) return 107;\n"
+      "    if (fail_len <= 2) {\n"
+      "      pending = len_calls = 0;\n"
+      "      jlong v = Java_com_alien_touch_AlienJniBridge_nativeLeafCall(\n"
+      "          &env, NULL, 16, NULL, 0, 0, dst, payload, 0, 0, 0, 0, 0, 0);\n"
+      "      if (v != -1 || !pending || wrong_order || late_calls || alias_calls) return 108;\n"
+      "      if (len_calls != fail_len) return 109;\n"
+      "    }\n"
+      "  }\n"
+      "  for (fail_alias = 1; fail_alias <= 3; ++fail_alias) {\n"
+      "    pending = len_calls = alias_calls = 0;\n"
+      "    jlong v = Java_com_alien_touch_AlienJniBridge_nativeLeafCall(\n"
+      "        &env, NULL, 16, fresh, 0, 1, dst, payload, 0, 0, 0, 0, 0, 0);\n"
+      "    if (v != -1 || !pending || wrong_order || late_calls || alias_calls != fail_alias)\n"
+      "      return 134 + fail_alias;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Run the bridge's real envelope-to-span adapter and distinguish each receipt and token-selection failure.
+  (def- batch-probe () -> str
+    (cat
+      "static int batch_probe(void) {\n"
+      "  AmAsyncReceipt a = {7, {1, 2, 3}, 42};\n"
+      "  AmTextRevReceipt b = {8, 9};\n"
+      "  AmScrollAckReceipt c = {10, 11, 12};\n"
+      "  AmPatchEnvelope p = {0, 0, 0, NULL, 0, 1, &a, 1, &b, 1, &c};\n"
+      "  jint out[8] = {0};\n"
+      "  if (pack_receipts(&p, NULL, 0) != 7) return 110;\n"
+      "  if (pack_receipts(&p, out, 6) != -1 || out[0]) return 111;\n"
+      "  if (pack_receipts(&p, out, 7) != 7 || out[7]) return 112;\n"
+      "  if (out[0] != 7 || out[1] != 42) return 113;\n"
+      "  if (out[2] != 8 || out[3] != 9) return 114;\n"
+      "  if (out[4] != 10 || out[5] != 11 || out[6] != 12) return 115;\n"
+      "  p.consumed_count = 1025;\n"
+      "  if (pack_receipts(&p, NULL, 0) != -1) return 116;\n"
+      "  p.consumed_count = 1024;\n"
+      "  if (pack_receipts(&p, NULL, 0) != 2053) return 117;\n"
+      "  p.committed_text_rev_count = 1025;\n"
+      "  if (pack_receipts(&p, NULL, 0) != -1) return 118;\n"
+      "  p.committed_text_rev_count = 0;\n"
+      "  p.committed_scroll_ack_count = 1025;\n"
+      "  if (pack_receipts(&p, NULL, 0) != -1) return 119;\n"
+      "  p.committed_scroll_ack_count = 1;\n"
+      "  p.committed_scroll_acks = NULL;\n"
+      "  if (pack_receipts(&p, NULL, 0) != -1) return 120;\n"
+      "  static uint8_t turn[65548];\n"
+      "  if (!am_jni_s_tape_turn(turn, sizeof(turn), payload, 2, 1, 11, 22)) return 121;\n"
+      "  if (am_jni_s_tape_turn(turn, sizeof(turn), NULL, 0, AM_TAPE_COMMIT, 11, 0) != 2) return 122;\n"
+      "  if (!am_jni_s_tape_turn(turn, sizeof(turn), payload, 2, 2, 11, 22)) return 123;\n"
+      "  if (am_jni_s_tape_turn(turn, sizeof(turn), NULL, 0, AM_TAPE_COMMIT, 22, 0) != 2) return 124;\n"
+      "  if (!am_jni_s_tape_turn(turn, sizeof(turn), payload, 2, 0, 11, 22) || turn[8]) return 125;\n"
+      "  if (am_jni_s_tape_turn(turn, sizeof(turn)-1, payload, 2, 2, 11, 22)) return 126;\n"
+      "  return 0;\n"
+      "}\n"))
+
   ;; Independent C-ABI vectors for the bridge. Each reject exits uniquely before exercising the JNI shim.
   (def bridge-plan-c () -> str
-    (cat (effects-probe) (delta-probe)
+    (cat (effects-probe) (delta-probe) (wrapper-probe) (batch-probe)
       "int main(void) {\n"
       "  if (am_jni_s_check_len(5, 9, 0, 1) != 9) return 11;\n"
       "  if (am_jni_s_check_len(5, 9, 1, 1) != 0) return 12;\n"
@@ -196,7 +326,11 @@
       "  if (am_jni_s_check_args(AM_PLAN_INPUT, 7, 1, 1, 0) != -1) return 59;\n"
       "  if (am_jni_s_check_args(AM_PLAN_INPUT, -1, 1, 1, 0) != -1) return 60;\n"
       "  int delta = delta_probe();\n"
-      "  return delta ? delta : effects_probe();\n}\n"))
+      "  if (delta) return delta;\n"
+      "  int effects = effects_probe();\n"
+      "  if (effects) return effects;\n"
+      "  int batch = batch_probe();\n"
+      "  return batch ? batch : wrapper_probe();\n}\n"))
 
   ;; [unique production needle, replacement, expected normal exit]. A build failure or signal never counts.
   (def bridge-plan-mutants () -> (list (vec str))
@@ -231,7 +365,37 @@
           (vec "(and (= a 6) (= c 0))" "(and (= a 6) (< c 0))" "57")
           (vec "(and (= a 6) (= c 0))" "(= a 6)" "58")
           (vec "(> a 6)" "(> a 7)" "59")
-          (vec "(< a 0) (> a 6)" "(< a -1) (> a 6)" "60")))
+          (vec "(< a 0) (> a 6)" "(< a -1) (> a 6)" "60")
+          (vec "(+ ab (* c 3))" "(+ ab (* c 2))" "110")
+          (vec "(< cap total)" "(< (+ cap 1) total)" "111")
+          (vec "(< cap total)" "(<= cap total)" "112")
+          (vec "(ptr-load-u32 events i) 255" "(ptr-load-u32 events i) 65535" "113")
+          (vec "(ptr-load-u32 revs (- i (shl a 1)))" "(ptr-load-u32 revs 0)" "114")
+          (vec "(ptr-load-u32 acks (- i ab))" "(ptr-load-u32 acks 0)" "115")
+          (vec "(> a 1024)" "(> a 1025)" "116")
+          (vec "(> a 1024)" "(>= a 1024)" "117")
+          (vec "(> b 1024)" "(> b 1025)" "118")
+          (vec "(> c 1024)" "(> c 1025)" "119")
+          (vec "(and (> c 0) (ptr-null? acks))" "(and (> c 1) (ptr-null? acks))" "120")
+          (vec "(if (= op 2) patch token)" "patch" "122")
+          (vec "(>= op 3)" "(>= op 2)" "123")
+          (vec "(if (= op 2) patch token)" "token" "124")
+          (vec "(<= op 0)" "(< op 0)" "125")
+          (vec "(< (len staged) 65548)" "(< (len staged) 65547)" "126")))
+
+  ;; Reintroduce the old eager length query and drop each independent short circuit. Restore pristine C last.
+  (def wrapper-mutants () -> (list (vec str))
+    (list (vec (cat "  if (dl < 0) return -1;\n  jint sl = mode == 1 ? leaf_arr_len(env, str) : 0;\n")
+               "  jint sl = mode == 1 ? leaf_arr_len(env, str) : 0;\n  if (dl < 0) return -1;\n" "101")
+          (vec "if (sl < 0 || mode < 0" "if (mode < 0" "102")
+          (vec "  if ((*env)->ExceptionCheck(env)) return -1;\n  if (sl > 0)" "  if (sl > 0)" "103")
+          (vec "  if (bl < 0) return -1;\n" "" "108")
+          (vec "if (!loc || (*env)->ExceptionCheck(env))" "if (!loc)" "131")
+          (vec "if ((*env)->ExceptionCheck(env)) {\n    if (g)" "if (0) {\n    if (g)" "132")
+          (vec "IsSameObject(env, a, b)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, a, b))" "135")
+          (vec "IsSameObject(env, a, c)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, a, c))" "136")
+          (vec "IsSameObject(env, b, c)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, b, c))" "137")
+          (vec "baseline" "" "0")))
 
   ;; Bridge C mutants restore the unguarded length evaluation; the last row puts the production source back.
   (def bridge-guard-mutants () -> (list (vec str))

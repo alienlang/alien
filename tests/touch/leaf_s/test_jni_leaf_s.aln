@@ -43,9 +43,9 @@
 
 ;; Return the canonical list of all 12 expected `am_jni_s_*` Typed Alien-S leaf symbol names.
 (def- expected-jni-leaf-names () -> (list str)
-  (list "am_jni_s_slot_op" "am_jni_s_cstr_eq" "am_jni_s_aot_op" "am_jni_s_tape_op"
+  (list "am_jni_s_slot_op" "am_jni_s_cstr_eq" "am_jni_s_aot_op" "am_jni_s_tape_turn"
         "am_jni_s_check_len" "am_jni_s_check_args" "am_jni_s_pack_staged_meta"
-        "am_jni_s_receipts_op" "am_jni_s_anim_op" "am_jni_s_pack_v2"
+        "am_jni_s_pack_receipts" "am_jni_s_anim_op" "am_jni_s_pack_v2"
         "am_jni_s_sticky_op" "am_jni_s_aot_match"))
 
 ;; Map `nm` to its index 0..11 in `names`, or -1 if unexpected.
@@ -257,7 +257,8 @@
                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
          (cpaths (join-paths root core))
          (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
-                            "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" (sh/path-join root "ext/touch/core")))
+                            "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android")
+                            (cat "-I" (sh/path-join root "ext/touch/core")))
                       (append extra (cons (sh/path-join root "ext/touch/android/am_jni_bridge.c")
                                           (append cpaths (cons obj (append core-os (list "-o" so))))))))
          (cr (sh/exec-cmd cmd ""))
@@ -280,10 +281,14 @@
            (r1 (if (fx= r0 0) (check-one-so cc re root wd obj "rel" (list "-DALIEN_TOUCH_RELEASE")) -1))
            (r2 (if (fx= r1 0) (check-one-so cc re root wd obj "w3"
                                 (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE")) -1))
-           (r3 (if (fx= r2 0) (check-one-so cc re root wd obj "aot"
-                                (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
-      (if (fx= r3 0)
-        (progn (print "[OK] test_jni_leaf_s (shared -fPIC .so dev+rel+w3+aot: 0 JUMP_SLOT & 0 exported am_jni_s_*)") 0)
+           (aot (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY"))
+           (r3 (if (fx= r2 0) (check-one-so cc re root wd obj "aot" aot) -1))
+           ;; A prebuilt without --hidden still must not leak leaves unused by the AOT-only bridge.
+           (pre (cat wd "/prebuilt.o"))
+           (build (sys-exec (list (cat root "/build/alien") "--alien-s" "--verify-ir" "-O2" "--target" (host-target)
+                                  "--file" (cat root "/lib/touch/am_jni_leaf_s.aln") "--out-obj" pre) "")))
+      (if (and (= r3 0) (= (car build) 0) (= (check-one-so cc re root wd pre "prebuilt" aot) 0))
+        (progn (print "[OK] test_jni_leaf_s (dev+rel+w3+aot+prebuilt: 0 leaf JUMP_SLOT or exports)") 0)
         -1))
     (progn (print "[SKIP] test_jni_leaf_s (shared .so visibility): readelf not found") 1)))
 
@@ -352,23 +357,34 @@
     "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0x9999, 1) == AM_OK, 38);\n"
     "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0, 0) == 0x9999, 39);\n"
     "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"missing\", 0, 0) == 0, 40);\n"
-    "  /* Dev tape stage (incl. negative AM_ERR_* keeping recording active) + commit */\n"
-    "  uint8_t *staged = (uint8_t *)calloc(1, 65552); CHK(staged != NULL, 41);\n"
-    "  uint8_t ev[19]; for (int i = 0; i < 19; ++i) ev[i] = (uint8_t)(i + 1);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 777) == 1, 42);\n"
-    "  CHK(memcmp(staged + 12, ev, 19) == 0, 43);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, AM_ERR_INVALID, 0) == 1, 431);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 777) == 0, 432);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, -2, 0) == 1 && am_jni_s_tape_op(staged, 65552, ev, 19, -16, 0) == 1 && am_jni_s_tape_op(staged, 65552, ev, 19, 0, 0) == 1, 433);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 777) == 1, 434);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 776) == 0, 44);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 888) == 1, 45);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 2, 888) == 0, 451);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 19, 1, 888) == 1, 452);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 888) == 19, 46);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, NULL, 0, 3, 888) == 0, 47);\n"
-    "  CHK(am_jni_s_tape_op(staged, 65552, ev, 0, 1, 1) == 0, 48);\n"
-    "  free(staged);\n"
+    "  static uint8_t turn[65549], ev[65537];\n"
+    "  for (size_t i = 0; i < sizeof(ev); ++i) ev[i] = (uint8_t)(i + 1);\n"
+    "  const int sizes[] = {-1, 0, 1, 7, 8, 9, 19, 65535, 65536, 65537};\n"
+    "  for (int rc = -27; rc <= 2; ++rc) for (size_t i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {\n"
+    "    int n = sizes[i];\n"
+    "    int pend = rc == AM_STATUS_PATCH_PENDING || rc == AM_STATUS_MEASURE_PENDING;\n"
+    "    int valid = pend && n > 0 && n <= 65536;\n"
+    "    int64_t token = rc == AM_STATUS_PATCH_PENDING ? INT64_MIN : INT64_MAX;\n"
+    "    for (int action = 0; action < 3; ++action) {\n"
+    "      memset(turn, 0x5a, sizeof(turn));\n"
+    "      int64_t r = am_jni_s_tape_turn(turn, 65548, ev, n, rc, INT64_MAX, INT64_MIN);\n"
+    "      CHK(r == (!pend || valid), 41);\n"
+    "      int64_t seq;\n"
+    "      uint32_t len;\n"
+    "      memcpy(&seq, turn, 8);\n"
+    "      memcpy(&len, turn + 8, 4);\n"
+    "      CHK(seq == (valid ? token : 0) && len == (valid ? (uint32_t)n : 0), 42);\n"
+    "      CHK(!memcmp(turn + 12, ev, len) && turn[12 + len] == 0x5a, 43);\n"
+    "      int op = action == 2 ? AM_TAPE_DISCARD : AM_TAPE_COMMIT;\n"
+    "      int64_t got = am_jni_s_tape_turn(turn, 65548, NULL, 0, op, action == 1 ? ~token : token, 0);\n"
+    "      CHK(got == (action == 0 ? len : 0), 44);\n"
+    "      CHK(!memcmp(turn, (uint8_t[12]){0}, 12) && !memcmp(turn + 12, ev, len), 45);\n"
+    "      CHK(!am_jni_s_tape_turn(turn, 65548, NULL, 0, AM_TAPE_COMMIT, token, 0), 46);\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(!am_jni_s_tape_turn(NULL, 65548, ev, 1, 2, 7, 9), 47);\n"
+    "  CHK(!am_jni_s_tape_turn(turn, 65547, ev, 1, 2, 7, 9), 48);\n"
+    "  CHK(!am_jni_s_tape_turn(turn, 65548, NULL, 1, 2, 7, 9), 88);\n"
     "  /* Validators + INT64_MAX wraparound guards */\n"
     "  CHK(am_jni_s_check_len(0, 100, 50, 60) == 50 && am_jni_s_check_len(1, 100, 50, 60) == AM_ERR_PAYLOAD_TOO_LARGE, 49);\n"
     "  CHK(am_jni_s_check_len(0, 100, 101, 200) == AM_ERR_INVALID, 50);\n"
@@ -383,6 +399,60 @@
     "  CHK(am_jni_s_check_args(2, 0, 0xFFFFFFFFLL, 0, 0) == 1 && am_jni_s_check_args(2, -1, 0, 0, 0) == 0 && am_jni_s_check_args(2, 0, 0x100000000LL, 0, 0) == 0, 58);\n"
     "  return 0;\n}\n\n"))
 
+;; Cross independent count boundaries, missing spans and capacities against a field-wise oracle with canaries.
+(def- receipt-c () -> str
+  (cat
+    "static int test_receipts(void) {\n"
+    "  static AmAsyncReceipt events[1024];\n"
+    "  static AmTextRevReceipt revs[1024];\n"
+    "  static AmScrollAckReceipt acks[1024];\n"
+    "  static uint32_t got[7170], want[7170];\n"
+    "  for (uint32_t i = 0; i < 1024; ++i) {\n"
+    "    events[i] = (AmAsyncReceipt){(uint8_t)i, {1, 2, 3}, UINT32_MAX - i};\n"
+    "    revs[i] = (AmTextRevReceipt){i + 99, i + 777};\n"
+    "    acks[i] = (AmScrollAckReceipt){i + 42, 0x80000000u + i, 9 - i};\n"
+    "  }\n"
+    "  const uint32_t counts[] = {0, 1, 2, 64, 1024, 1025, UINT32_MAX};\n"
+    "  AmPatchEnvelope p = {0};\n"
+    "  const uint8_t *e = (const uint8_t *)&p;\n"
+    "  CHK(am_jni_s_pack_receipts(NULL, 0, e, 71, NULL, NULL, NULL) == -1, 90);\n"
+    "  CHK(am_jni_s_pack_receipts(NULL, 0, NULL, 72, NULL, NULL, NULL) == -1, 91);\n"
+    "  CHK(am_jni_s_pack_receipts(NULL, 1, e, 72, NULL, NULL, NULL) == -1, 92);\n"
+    "  for (int k = 0; k < 7*7*7; ++k) for (int mask = 0; mask < 8; ++mask) {\n"
+    "    uint32_t a = counts[k % 7], b = counts[k / 7 % 7], c = counts[k / 49];\n"
+    "    p.consumed_count = a;\n"
+    "    p.committed_text_rev_count = b;\n"
+    "    p.committed_scroll_ack_count = c;\n"
+    "    const uint32_t *x = mask & 1 ? (const uint32_t *)events : NULL;\n"
+    "    const uint32_t *y = mask & 2 ? (const uint32_t *)revs : NULL;\n"
+    "    const uint32_t *z = mask & 4 ? (const uint32_t *)acks : NULL;\n"
+    "    int valid = a <= 1024 && b <= 1024 && c <= 1024 && (!a || x) && (!b || y) && (!c || z);\n"
+    "    int64_t n = valid ? (int64_t)(2*a + 2*b + 3*c) : -1;\n"
+    "    CHK(am_jni_s_pack_receipts(NULL, 0, e, 72, x, y, z) == n, 93);\n"
+    "    memset(got, 0xa5, sizeof(got));\n"
+    "    memset(want, 0xa5, sizeof(want));\n"
+    "    CHK(am_jni_s_pack_receipts(got+1, valid ? n-1 : 7168, e, 72, x, y, z) == -1, 94);\n"
+    "    CHK(!memcmp(got, want, sizeof(got)), 95);\n"
+    "    if (!valid) continue;\n"
+    "    int j = 1;\n"
+    "    for (uint32_t i = 0; i < a; ++i) {\n"
+    "      want[j++] = events[i].kind;\n"
+    "      want[j++] = events[i].id;\n"
+    "    }\n"
+    "    for (uint32_t i = 0; i < b; ++i) {\n"
+    "      want[j++] = revs[i].field_id;\n"
+    "      want[j++] = revs[i].rev;\n"
+    "    }\n"
+    "    for (uint32_t i = 0; i < c; ++i) {\n"
+    "      want[j++] = acks[i].list_id;\n"
+    "      want[j++] = acks[i].origin_scroll_gen;\n"
+    "      want[j++] = acks[i].sample_seq;\n"
+    "    }\n"
+    "    CHK(am_jni_s_pack_receipts(got+1, n, e, 72, x, y, z) == n, 96);\n"
+    "    CHK(!memcmp(got, want, sizeof(got)), 97);\n"
+    "  }\n"
+    "  return 0;\n}\n"))
+
 ;; Unit test C source part 3: staged meta, receipts, anim, varlist, sticky header, main.
 (def- unit-c-part3 () -> str
   (cat
@@ -396,12 +466,7 @@
     "  CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&pe, sizeof(pe), 2, ((int64_t)9 << 32) | 13) == 1, 60);\n"
     "  CHK(meta[0]==2 && meta[1]==555 && meta[2]==7 && meta[3]==11 && meta[5]==13 && meta[6]==1 && meta[7]==1 && meta[8]==1 && meta[9]==1, 61);\n"
     "  pe.patch_bytes = NULL; CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&pe, sizeof(pe), 2, 0) == 2, 62);\n"
-    "  CHK(am_jni_s_receipts_op(NULL, 0, 0, (const uint8_t *)&pe, sizeof(pe), 3) == 7, 63);\n"
-    "  int32_t rbuf[7]; int64_t off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), 0, (const uint8_t *)ar, sizeof(ar), 0);\n"
-    "  off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), off, (const uint8_t *)tr, sizeof(tr), 1);\n"
-    "  off = am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), off, (const uint8_t *)sa, sizeof(sa), 2);\n"
-    "  CHK(off == (int64_t)sizeof(rbuf) && rbuf[0]==8 && rbuf[1]==42 && rbuf[2]==10 && rbuf[3]==3 && rbuf[4]==20 && rbuf[5]==4 && rbuf[6]==9, 64);\n"
-    "  CHK(am_jni_s_receipts_op((uint8_t *)rbuf, sizeof(rbuf), INT64_MAX, (const uint8_t *)ar, sizeof(ar), 0) == -1, 641);\n"
+    "  CHK(test_receipts() == 0, 63);\n"
     "  AmMeasureEnvelope me = { 999, 5, 2, 0, &dummy, 1 };\n"
     "  CHK(am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), (const uint8_t *)&me, sizeof(me), 1, ((int64_t)4 << 32) | 6) == 1, 65);\n"
     "  CHK(meta[1]==999 && meta[2]==4 && meta[3]==5 && meta[4]==2 && meta[5]==6 && meta[9]==1, 66);\n"
@@ -434,7 +499,6 @@
     "  CHK(am_jni_s_aot_match((const uint8_t *)\"pulse_feed\", (const uint8_t *)\"pulse_feed\") == 1 && am_jni_s_aot_match((const uint8_t *)\"other\", (const uint8_t *)\"pulse_feed\") == 0, 84);\n"
     "  CHK(am_jni_s_check_args(4, 10, 12, 0, 0) == 1 && am_jni_s_check_args(4, 128, 12, 0, 0) == 0, 85);\n"
     "  CHK(am_jni_s_check_args(5, 2, 1, 0, 1) == 1 && am_jni_s_check_args(5, 2, 1, 1, 0) == 2 && am_jni_s_check_args(5, 2, 2, 1, 1) == 3 && am_jni_s_check_args(5, 2, 1, 1, 1) == 0, 86);\n"
-    "  pe.consumed_async = NULL; CHK(am_jni_s_receipts_op(NULL, 0, 0, (const uint8_t *)&pe, sizeof(pe), 3) == -1, 87);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
     "  int r = test_handles_and_slots(); if (r) return r;\n"
@@ -455,7 +519,7 @@
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
                (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
                (src (sh/path-join wd "am_jni_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-part3))))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (receipt-c) (unit-c-part3))))
                (b-o2 (sh/path-join wd "am_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-so 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

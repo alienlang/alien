@@ -76,20 +76,22 @@
         (while (< k nlen) (put! table (+ (+ foff 1) k) (ptr-load-u8 name k)) (set! k (+ k 1)))
         (put! table (+ (+ foff 1) nlen) 0) (put-u64! table (+ foff 136) vtable_addr) (put! table foff 1) (return 0)))))
 
-;; Stage (op<2: op==1 stages pending, else clears & returns 1 incl. negative AM_ERR_*) or consume (op==2 off, op==3 rec).
-(def am_jni_s_tape_op ((staged (slice u8 mut)) (amev (slice u8)) (op i64) (tape_id i64)) -> i64
-  (if (< (len staged) 65548) (return 0))
-  (if (>= op 2)
+;; Stage from step status (1 measure, 2 patch, else clear); 3 commits a matching token, 4 discards it.
+(def am_jni_s_tape_turn ((staged (slice u8 mut)) (amev (slice u8)) (op i64) (token i64) (patch i64)) -> i64
+  (if (or (slice-null? staged) (< (len staged) 65548)) (return 0))
+  (if (>= op 3)
     (let ((plen i64 (load-u32 staged 8)) (pseq i64 (load-u64 staged 0)))
       (if (= plen 0) (return 0)) (put-u64! staged 0 0) (put-u32! staged 8 0)
-      (return (if (and (= op 3) (= pseq tape_id) (<= plen 65536)) plen 0))))
+      (return (if (and (= op 3) (= pseq token) (<= plen 65536)) plen 0))))
   (put-u64! staged 0 0) (put-u32! staged 8 0)
-  (if (!= op 1) (return 1))
+  (if (<= op 0) (return 1))
   (let ((n i64 (len amev)) (i i64 0))
-    (if (or (<= n 0) (> n 65536)) (return 0))
+    (if (or (slice-null? amev) (<= n 0) (> n 65536)) (return 0))
     (while (<= (+ i 8) n) (put-u64! staged (+ 12 i) (load-u64 amev i)) (set! i (+ i 8)))
     (while (< i n) (put! staged (+ 12 i) (at amev i)) (set! i (+ i 1)))
-    (put-u64! staged 0 tape_id) (put-u32! staged 8 n) (return 1)))
+    (put-u64! staged 0 (if (= op 2) patch token))
+    (put-u32! staged 8 n)
+    (return 1)))
 
 ;; 0=slice, 1=full, 2=bytecode, 3=delta_cap, 4=copy_out_ok, 5=metadata words to publish (0 rejects).
 ;; Pending turns need all 9 or 10 metadata words. Mode 6 admits only nonempty, bounded AMBS chunks.
@@ -159,28 +161,26 @@
         (put-u64! meta 32 (load-u16 env_buf 12))))
     (return (if (= (call-leaf am_jni_s_check_len 4 plen 4194304 src) 0) 2 1))))
 
-;; Pack receipt arrays (mode 0=async 8B, 1=text_rev 8B, 2=scroll_ack 12B) or validate+count receipt words (mode 3).
-(def am_jni_s_receipts_op ((dst (slice u8 mut)) (dst_off i64) (src (slice u8)) (mode i64)) -> i64
-  (let ((slen i64 (len src)) (i i64 0))
-    (if (= mode 3)
-      (progn (if (< slen 72) (return -1))
-        (let ((c0 i64 (load-u32 src 28)) (c1 i64 (load-u32 src 40)) (c2 i64 (load-u32 src 56)))
-          (if (or (and (> c0 0) (= (load-u64 src 32) 0)) (and (> c1 0) (= (load-u64 src 48) 0))
-                  (and (> c2 0) (= (load-u64 src 64) 0))) (return -1))
-          (let ((tot i64 (+ (+ (shl c0 1) (shl c1 1)) (* c2 3)))) (return (if (> tot 2147483647) -1 tot))))))
-    (if (or (< dst_off 0) (< slen 0) (> dst_off (len dst)) (> slen (- (len dst) dst_off))) (return -1))
-    (if (= slen 0) (return dst_off))
-    (if (or (= mode 0) (= mode 1))
-      (progn (if (!= (bit-and slen 7) 0) (return -1))
-        (while (< i slen) (put-u32! dst (+ dst_off i) (if (= mode 0) (at src i) (load-u32 src i))) (put-u32! dst (+ (+ dst_off i) 4) (load-u32 src (+ i 4))) (set! i (+ i 8)))
-        (return (+ dst_off slen))))
-    (if (= mode 2)
-      (progn
-        (while (<= (+ i 12) slen)
-          (put-u32! dst (+ dst_off i) (load-u32 src i)) (put-u32! dst (+ (+ dst_off i) 4) (load-u32 src (+ i 4)))
-          (put-u32! dst (+ (+ dst_off i) 8) (load-u32 src (+ i 8))) (set! i (+ i 12)))
-        (return (if (!= i slen) -1 (+ dst_off slen)))))
-    (return -1)))
+;; Size (null dst, zero cap) or pack all three borrowed receipt spans. Validate the entire batch before writing.
+(def am_jni_s_pack_receipts ((dst (ptr u32 mut)) (cap i64) (env (slice u8))
+                             (events (ptr u32)) (revs (ptr u32)) (acks (ptr u32))) -> i64
+  (if (or (slice-null? env) (< (len env) 72)) (return -1))
+  (let* ((a i64 (load-u32 env 28)) (b i64 (load-u32 env 40)) (c i64 (load-u32 env 56))
+         (ab i64 (shl (+ a b) 1)) (total i64 (+ ab (* c 3))) (i i64 0))
+    (if (or (> a 1024) (> b 1024) (> c 1024) (and (> a 0) (ptr-null? events))
+            (and (> b 0) (ptr-null? revs)) (and (> c 0) (ptr-null? acks))) (return -1))
+    (if (ptr-null? dst) (return (if (= cap 0) total -1)) (if (< cap total) (return -1)))
+    (while (< i (shl a 1))
+      (ptr-put-u32! dst i (bit-and (ptr-load-u32 events i) 255))
+      (ptr-put-u32! dst (+ i 1) (ptr-load-u32 events (+ i 1)))
+      (set! i (+ i 2)))
+    (while (< i ab)
+      (ptr-put-u32! dst i (ptr-load-u32 revs (- i (shl a 1))))
+      (set! i (+ i 1)))
+    (while (< i total)
+      (ptr-put-u32! dst i (ptr-load-u32 acks (- i ab)))
+      (set! i (+ i 1)))
+    (return total)))
 
 ;; Anim helpers: mode 0=pack(slot,gen), 1=unpack(packed), 2=start_valid(node,prop,fmt), 3=tick_cap(dt,len).
 (def am_jni_s_anim_op ((mode i64) (a i64) (b i64) (c i64)) -> i64
