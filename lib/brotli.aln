@@ -31,11 +31,11 @@
   ;; Peak auxiliary table + construction scratch ceiling per meta-block (8 MiB of i64 entries).
   (def BROTLI-MAX-AUX-ENTRIES () -> i64 1048576)
 
-  ;; Load the RFC 7932 static dictionary and verify both dictionary and transform-table SHA-256 digests.
+  ;; Load the RFC 7932 static dictionary and verify dictionary plus both transform-table SHA-256 digests.
   (def brotli-dict-load () -> (res/Result BrotliDict str)
     (match (bx/brotli-xform-check bd/brotli-dict-check-digest)
       ((res/Err msg) (res/Err msg))
-      ((res/Ok _) (bd/brotli-dict-load))))
+      ((res/Ok _) (brotli-dict-load-fast-checked))))
 
   ;; Map a brotli_huff error to the corresponding BrotliOutcome.
   (def- map-huff-err ((e bh/HuffErr)) -> BrotliOutcome
@@ -94,8 +94,7 @@
     (i0-meta i64)
     (d0-meta i64)
     (multi-l bool)
-    (multi-d bool)
-    (cmd-lut (i64-vec 1024)))
+    (multi-d bool))
 
   ;; Linear cursor layout (!i64-vec of 24 slots):
   ;; 0=pos 1=bb 2=bc 3=work 4=rem 5=olen 6=tl 7=pl 8=bl 9=ti 10=pi 11=bi 12=td 13=pd 14=bd
@@ -220,26 +219,6 @@
   ;; RFC 7932 section 5 packed copy-length base | (extra << 16) table (24 x u32 LE, 96 bytes).
   (def- cpy-packed-str () -> str
     (mk-cmd-packed (2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118) "AAAAAAAABBCCDDEEFFGHIJKY"))
-  ;; Build 1024-entry packed command LUT once per stream (0 BCE on cmd & 1023, 0 Wasm32 rodata bloat):
-  ;; ins-base(0..14) | ieb(15..19) | cpy-base(20..31) | ceb(32..36) | imp0(37) | wcost(38..39) | (ieb+ceb)(40..45).
-  (def- fill-cmd-lut ((lut (!i64-vec 1024)) (crs str) (ips str) (cps str) (cmd i64)) -> (!i64-vec 1024)
-    (if (fx>= cmd 704) lut
-      (let* ((rc (byte crs (fxshr cmd 6)))
-             (ic (fx+ (fxshl (fxand rc 3) 3) (fxand (fxshr cmd 3) 7)))
-             (cc (fx+ (fxshl (fxshr rc 2) 3) (fxand cmd 7)))
-             (ip (bytes-u32-at ips (fxshl ic 2)))
-             (cp (bytes-u32-at cps (fxshl cc 2)))
-             (ib (fxand ip 65535)) (ieb (fxshr ip 16))
-             (cb (fxand cp 65535)) (ceb (fxshr cp 16))
-             (imp0 (if (fx< cmd 128) 1 0))
-             (wcost (fx+ 1 (fx+ (if (fx> ieb 0) 1 0) (if (fx> ceb 0) 1 0))))
-             (v (fxor ib (fxor (fxshl ieb 15) (fxor (fxshl cb 20)
-                  (fxor (fxshl ceb 32) (fxor (fxshl imp0 37) (fxor (fxshl wcost 38) (fxshl (fx+ ieb ceb) 40)))))))))
-        (fill-cmd-lut (i64-vec-set lut (fxand cmd 1023) v) crs ips cps (fx+ cmd 1)))))
-
-  ;; Allocates and populates the 1024-entry stream-wide command LUT once per brotli-decompress call.
-  (def- make-cmd-lut () -> (i64-vec 1024)
-    (fill-cmd-lut (i64-vec-make 1024 0) (cmd-range-str) (ins-packed-str) (cpy-packed-str) 0))
 
   ;; Resolve short distance code (0 <= dcode < 16) from the stream-wide distance ring (r0..r3).
   (def- ring-dist ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (dcode i64)) -> i64
@@ -638,7 +617,7 @@
              (let ((w1 (fx- (i64-vec-ref cur 3) cpy-len)))
                (if (fx< w1 0)
                  (br-pack-err! out -1)
-                 (let* (((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen cpy-len) (metacfg-max-out cfg)))
+                 (let* (((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen cpy-len) (imin (metacfg-max-out cfg) (fx+ olen rem))))
                         ((o1 !u8-vec) (if (and (fx>= dist cpy-len) (fx>= cpy-len 16))
                                         (u8-vec-copy o0 olen o0 (fx- olen dist) cpy-len)
                                         (bh/br-copy-backref-4 o0 (fx- olen dist) olen cpy-len)))
@@ -819,7 +798,7 @@
       (t (let ((ulen (u8-vec-len out)))
            (u8-vec-set-u32 (u8-vec-set-u56 out (fx- ulen 16) bitpos) (fx- ulen 8) n)))))
 
-  ;; PWF-hoisted 3x-unrolled UTF8 context-modeled literal burst using raw LUTs & 49-bit bytes-u56-at (cb-lim = cbase | lim-bit<<16).
+  ;; PWF-hoisted 3x-unrolled UTF8 context-modeled literal burst using raw 0-BCE LUTs & 49-bit bytes-u56-at.
   (def- fast-lit-utf8! ((out !u8-vec) (src str) (flat-l i32-vec) (cmap-l i32-vec) (cb-lim i64)
                         (bitpos i64) (olen i64) (n i64) (lv12 i64)) -> !u8-vec
     (let ((cbase (fxand cb-lim 65535)) (lim-bit (fxshr cb-lim 16)) (l0 (utf8-lut0-raw)) (l1 (utf8-lut1-raw)))
@@ -827,7 +806,8 @@
         ((and (fx>= n 3) (fx<= bitpos lim-bit))
          (let* ((w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
                 (lv1 (fxand lv12 255))
-                (m0 (i32-vec-ref cmap-l (fx+ cbase (fxor (byte l0 lv1) (byte l1 (fxshr lv12 8))))))
+                (lv2 (fxand (fxshr lv12 8) 255))
+                (m0 (i32-vec-ref cmap-l (fx+ cbase (fxor (byte l0 lv1) (byte l1 lv2)))))
                 (p0 (br-huff-lookup flat-l (fxshr m0 10) (fxand m0 1023) w))
                 (s0 (fxshr p0 5)) (t0 (fxand p0 31)) (w1 (fxshr w t0))
                 (m1 (i32-vec-ref cmap-l (fx+ cbase (fxor (byte l0 s0) (byte l1 lv1)))))
@@ -842,7 +822,8 @@
         ((and (fx>= n 1) (fx<= bitpos lim-bit))
          (let* ((w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
                 (lv1 (fxand lv12 255))
-                (m0 (i32-vec-ref cmap-l (fx+ cbase (fxor (byte l0 lv1) (byte l1 (fxshr lv12 8))))))
+                (lv2 (fxand (fxshr lv12 8) 255))
+                (m0 (i32-vec-ref cmap-l (fx+ cbase (fxor (byte l0 lv1) (byte l1 lv2)))))
                 (p0 (br-huff-lookup flat-l (fxshr m0 10) (fxand m0 1023) w))
                 (s0 (fxshr p0 5)) (t0 (fxand p0 31)))
            (fast-lit-utf8! (u8-vec-set out olen s0) src flat-l cmap-l cb-lim (fx+ bitpos t0) (fx+ olen 1) (fx- n 1)
@@ -858,27 +839,29 @@
         ((and (fx>= n 2) (fx<= bitpos lim-bit))
          (let* ((w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
                 (lv1 (fxand lv12 255))
+                (lv2 (fxand (fxshr lv12 8) 255))
                 (c0 (cond ((fx= cm 0) (fxand lv1 63)) ((fx= cm 1) (fxshr lv1 2))
-                          (t (fxor (fxshl (byte sl lv1) 3) (byte sl (fxshr lv12 8))))))
+                          (t (fxor (fxshl (byte sl lv1) 3) (byte sl lv2)))))
                 (m0 (i32-vec-ref cmap-l (fx+ cbase c0)))
                 (p0 (br-huff-lookup flat-l (fxshr m0 10) (fxand m0 1023) w))
-                (s0 (fxshr p0 5)) (t0 (fxand p0 31)) (w1 (fxshr w t0))
+                (s0 (fxand (fxshr p0 5) 255)) (t0 (fxand p0 31)) (w1 (fxshr w t0))
                 (c1 (cond ((fx= cm 0) (fxand s0 63)) ((fx= cm 1) (fxshr s0 2))
                           (t (fxor (fxshl (byte sl s0) 3) (byte sl lv1)))))
                 (m1 (i32-vec-ref cmap-l (fx+ cbase c1)))
                 (p1 (br-huff-lookup flat-l (fxshr m1 10) (fxand m1 1023) w1))
-                (s1 (fxshr p1 5)) (t1 (fxand p1 31))
+                (s1 (fxand (fxshr p1 5) 255)) (t1 (fxand p1 31))
                 ((o1 !u8-vec) (u8-vec-set-u16 out olen (fxor s0 (fxshl s1 8)))))
            (fast-lit-ctx! o1 src flat-l cmap-l cm-cb (fx+ bitpos (fx+ t0 t1)) (fx+ olen 2) (fx- n 2)
                           (fxor s1 (fxshl s0 8)) lim-bit)))
         ((and (fx>= n 1) (fx<= bitpos lim-bit))
          (let* ((w (fxshr (bytes-u56-at src (fxshr bitpos 3)) (fxand bitpos 7)))
                 (lv1 (fxand lv12 255))
+                (lv2 (fxand (fxshr lv12 8) 255))
                 (c0 (cond ((fx= cm 0) (fxand lv1 63)) ((fx= cm 1) (fxshr lv1 2))
-                          (t (fxor (fxshl (byte sl lv1) 3) (byte sl (fxshr lv12 8))))))
+                          (t (fxor (fxshl (byte sl lv1) 3) (byte sl lv2)))))
                 (m0 (i32-vec-ref cmap-l (fx+ cbase c0)))
                 (p0 (br-huff-lookup flat-l (fxshr m0 10) (fxand m0 1023) w))
-                (s0 (fxshr p0 5)) (t0 (fxand p0 31)))
+                (s0 (fxand (fxshr p0 5) 255)) (t0 (fxand p0 31)))
            (fast-lit-ctx! (u8-vec-set out olen s0) src flat-l cmap-l cm-cb (fx+ bitpos t0) (fx+ olen 1) (fx- n 1)
                           (fxor s0 (fxshl lv1 8)) lim-bit)))
         (t (let ((ulen (u8-vec-len out)))
@@ -907,13 +890,11 @@
                 (dd# (fx+ 1 (fxshr (fx- ,dcode (if (fx< ,dcode 10) 4 10)) 1))))
             (if (fx= (fxand ,dcode 1) 0) (fx- rb# dd#) (fx+ rb# dd#))))))
 
-  ;; Inline literal emit (0-lit no-op, inline 1-lit reusing wx, or PWF-hoisted burst helper) inside fast-meta-loop.
-  (defmacro br-emit-lits! (cfg out src lmode ins-len bp2 olen lim-bit need wx tot-ex k-o1 k-bp3 k-lrem body)
-    `(let* ((lit1-in# (and (fx= ,ins-len 1)
-                           (or (fx<= (fx+ ,need 15) 49) (fx<= ,bp2 ,lim-bit))
+  ;; Inline literal emit (0-lit no-op, inline 1-lit reusing wx when tot-ex<=19 so ctot+tot-ex+15<=49, or PWF-hoisted burst helper).
+  (defmacro br-emit-lits! (cfg out src lmode ins-len bp2 olen lim-bit wx tot-ex k-o1 k-bp3 k-lrem body)
+    `(let* ((lit1-in# (and (fx= ,ins-len 1) (fx<= ,tot-ex 19)
                            (or (fx>= ,lmode 0) (fx= (fxand (fx- -1 ,lmode) 3) 2))))
-            (wlit# (cond ((not lit1-in#) 0) ((fx<= (fx+ ,need 15) 49) (fxshr ,wx ,tot-ex))
-                         (t (fxshr (bytes-u56-at ,src (fxshr ,bp2 3)) (fxand ,bp2 7)))))
+            (wlit# (if lit1-in# (fxshr ,wx ,tot-ex) 0))
             (pe1# (cond ((not lit1-in#) 0)
                         ((fx>= ,lmode 0) (br-huff-lookup (metacfg-flat-l ,cfg) 0 ,lmode wlit#))
                         (t (let* ((lv1# (if (fx>= ,olen 1) (u8-vec-ref ,out (fx- ,olen 1)) 0))
@@ -941,7 +922,7 @@
             (,k-lrem (if (or (fx= ,ins-len 0) lit1-in#) 0 (u8-vec-u32-at ,k-o1 (fx- (u8-vec-len ,k-o1) 8)))))
        ,body))
 
-  ;; Zero-cur register-carried fast meta-block loop (10-bit cmd root, 0-BCE cmd-lut, inline 1-lit + 8B/16B u64 wild-copy).
+  ;; Zero-cur register-carried fast meta-block loop (4 KiB 0-BCE u32 cmd-lut covering 0..577B lits & all copy lengths + nogc dict!).
   ;; lmode >= 0 is single-tree rmask; < 0 encodes -1 - ((cbase << 2) | cmode). imd = imeta | (td << 32).
   (def- fast-meta-loop ((cfg MetaCfg) (out !u8-vec) (bitpos i64) (rem i64) (olen i64) (work i64)
                         (lmode i64) (imd i64) (r01 i64) (r23 i64) (blbi i64) (bd i64)) -> !u8-vec
@@ -949,7 +930,6 @@
            (lim-bit (fxshl (fx- (metacfg-slen cfg) 8) 3))
            (flat-i (metacfg-flat-i cfg))
            (flat-d (metacfg-flat-d cfg))
-           (cmd-lut (metacfg-cmd-lut cfg))
            (bl (fxand blbi 33554431))
            (bi (fxshr blbi 25)))
       (cond
@@ -962,23 +942,20 @@
                 (pe (br-huff-lookup flat-i (fxshr imeta 10) (fxand imeta 1023) w))
                 (cmd (fxshr pe 5))
                 (ctot (fxand pe 31))
-                (bp1 (fx+ bitpos ctot))
-                (ce (i64-vec-ref cmd-lut (fxand cmd 1023)))
-                (ieb (fxand (fxshr ce 15) 31))
-                (ceb (fxand (fxshr ce 32) 31))
-                (tot-ex (fxshr ce 40))
-                (need (fx+ ctot tot-ex)))
-           (if (and (fx> need 49) (fx> bp1 lim-bit))
-             (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 16)
-             (let* ((wx (if (fx<= need 49) (fxshr w ctot)
-                          (fxshr (bytes-u56-at src (fxshr bp1 3)) (fxand bp1 7))))
+                (ce (bytes-u32-at (bh/br-cmd-lut-u32) (fxshl (fxand cmd 1023) 2))))
+           (if (fx= ce 0)
+             (fast-meta-exit! out src bitpos work rem olen blbi bd r01 r23 0 0 21)
+             (let* ((ieb (fxand (fxshr ce 9) 15))
+                    (ceb (fxand (fxshr ce 24) 31))
+                    (tot-ex (fx+ ieb ceb))
+                    (wx (fxshr w ctot))
                     (iex (fxand wx (fx- (fxshl 1 ieb) 1)))
                     (cex (fxand (fxshr wx ieb) (fx- (fxshl 1 ceb) 1)))
-                    (bp2 (fx+ bp1 tot-ex))
-                    (w1 (fx- work (fxand (fxshr ce 38) 3)))
-                    (ins-len (fx+ (fxand ce 32767) iex))
-                    (cpy-len (fx+ (fxand (fxshr ce 20) 4095) cex))
-                    (imp0 (fxand (fxshr ce 37) 1))
+                    (bp2 (fx+ bitpos (fx+ ctot tot-ex)))
+                    (w1 (fx- work (fxshr ce 30)))
+                    (ins-len (fx+ (fxand ce 511) iex))
+                    (cpy-len (fx+ (fxor (fxand (fxshr ce 13) 2047) (fxshl (fxshr ceb 4) 11)) cex))
+                    (imp0 (fxand (fxshr ce 29) 1))
                     (cinfo (fxor (fxshl cpy-len 1) imp0))
                     (bi1 (if (fx> (metacfg-ntypes-i cfg) 1) (fx- bi 1) bi))
                     (blbi1 (fxor bl (fxshl bi1 25)))
@@ -988,7 +965,7 @@
                             (fx< w1 (fxshl ins-len 1))
                             (and (fx> (metacfg-ntypes-l cfg) 1) (fx> ins-len bl))))
                  (fast-meta-exit! out src bp2 w1 rem olen blbi1 bd r01 r23 ins-len cinfo 17)
-                 (br-emit-lits! cfg out src lmode ins-len bp2 olen lim-bit need wx tot-ex o1 bp3 lrem
+                 (br-emit-lits! cfg out src lmode ins-len bp2 olen lim-bit wx tot-ex o1 bp3 lrem
                    (let* ((ldone (fx- ins-len lrem)) (rem1 (fx- rem ldone)) (olen1 (fx+ olen ldone))
                           (w2 (fx- w1 (fxshl ldone 1)))
                           (bl1 (if (fx> (metacfg-ntypes-l cfg) 1) (fx- bl ldone) bl))
@@ -1026,7 +1003,18 @@
                                    (w3 (fx- w2 2)))
                               (cond
                                 ((fx<= dist 0) (br-pack-err! o1 -6))
-                                ((or (fx> dist max-dist) (fx> cpy-len rem1) (fx> (fx+ olen1 cpy-len) cap-lim) (fx< w3 cpy-len))
+                                ((fx> dist max-dist)
+                                 (let* (((o2 !u8-vec) (br-dict-copy-inline! cfg o1 olen1 cpy-len dist max-dist cap-lim rem1 w3))
+                                        (st (fx- (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 8)) 1024)))
+                                   (cond
+                                     ((fx>= st 0)
+                                      (fast-meta-loop cfg o2 bp4 (fx- rem1 st) (fx+ olen1 st) (fx- w3 st)
+                                                      lmode imd r01 r23 blbi2 bd1))
+                                     ((fx= st -100)
+                                      (fast-meta-exit! o2 src bp4 w3 rem1 olen1 blbi2 bd1 r01 r23 0 cinfo
+                                                       (fxor 19 (fxshl (fxor (fxshl dist 1) 1) 5))))
+                                     (t (br-pack-err! o2 st)))))
+                                ((or (fx> cpy-len rem1) (fx> (fx+ olen1 cpy-len) cap-lim) (fx< w3 cpy-len))
                                  (fast-meta-exit! o1 src bp4 w3 rem1 olen1 blbi2 bd1 r01 r23 0 cinfo
                                                   (fxor 19 (fxshl (fxor (fxshl dist 1) 1) 5))))
                                 (t
@@ -1038,7 +1026,18 @@
                             (let* ((bp4 (fx+ bp3 dtot)) (dist (br-short-dist dcode r01 r23)) (w3 (fx- w2 1)))
                               (cond
                                 ((fx<= dist 0) (br-pack-err! o1 -6))
-                                ((or (fx> dist max-dist) (fx> cpy-len rem1) (fx> (fx+ olen1 cpy-len) cap-lim) (fx< w3 cpy-len))
+                                ((fx> dist max-dist)
+                                 (let* (((o2 !u8-vec) (br-dict-copy-inline! cfg o1 olen1 cpy-len dist max-dist cap-lim rem1 w3))
+                                        (st (fx- (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 8)) 1024)))
+                                   (cond
+                                     ((fx>= st 0)
+                                      (fast-meta-loop cfg o2 bp4 (fx- rem1 st) (fx+ olen1 st) (fx- w3 st)
+                                                      lmode imd r01 r23 blbi2 bd1))
+                                     ((fx= st -100)
+                                      (fast-meta-exit! o2 src bp4 w3 rem1 olen1 blbi2 bd1 r01 r23 0 cinfo
+                                                       (fxor 19 (fxshl (fxor (fxshl dist 1) (if (fx= dcode 0) 0 1)) 5))))
+                                     (t (br-pack-err! o2 st)))))
+                                ((or (fx> cpy-len rem1) (fx> (fx+ olen1 cpy-len) cap-lim) (fx< w3 cpy-len))
                                  (fast-meta-exit! o1 src bp4 w3 rem1 olen1 blbi2 bd1 r01 r23 0 cinfo
                                                   (fxor 19 (fxshl (fxor (fxshl dist 1) (if (fx= dcode 0) 0 1)) 5))))
                                 (t
@@ -1082,7 +1081,7 @@
                              lmode imd r01 r23 blbi (i64-vec-ref cur 14))))))))
 
   ;; Strictly self-tail-recursive compressed meta-block trampoline (O(1) stack under --wasm-no-tail-call).
-  ;; Phases: 0=cmd, 1=emit-literals, 2=after-literals, 3=perform-copy, 4=meta-done, <0=error.
+  ;; Phases: 0=cmd, 1=emit-literals, 2=after-literals, 3=perform-copy, 4=meta-done, 5=slow-cmd (ic>=19), <0=error.
   (def- run-compressed-meta ((cfg MetaCfg) (out !u8-vec) (phase i64)) -> !u8-vec
     (if (or (fx= phase 4) (fx< phase 0))
       out
@@ -1094,6 +1093,7 @@
              ((o1 !u8-vec)
               (cond
                 ((fx= phase 0) (run-cmd-step! cfg cur out pos bb bc))
+                ((fx= phase 5) (run-meta-cmds-slow cfg cur out pos bb bc))
                 ((fx= phase 1) (emit-literals cfg cur out pos bb bc))
                 ((fx= phase 2) (after-literals cfg cur out pos bb bc))
                 (t (let ((cpyl (i64-vec-ref cur 21)))
@@ -1108,7 +1108,7 @@
   ;; Pure parser for compressed meta-block headers (block switches, context modes/maps, flat prefix tables).
   (def- parse-compressed-meta-maps ((st bh/BrBits) (dict str) (window i64) (max-out i64) (is-last bool)
                                     (empty-left i64) (cl bh/CatCfg) (ci bh/CatCfg) (cd bh/CatCfg)
-                                    (npf i64) (ndir i64) (cmd-lut (i64-vec 1024))) -> (res/Result CompMetaHdr BrotliOutcome)
+                                    (npf i64) (ndir i64)) -> (res/Result CompMetaHdr BrotliOutcome)
     (let ((ntl (bh/catcfg-ntypes cl)) (nti (bh/catcfg-ntypes ci)) (ntd (bh/catcfg-ntypes cd)))
       (match (bh/br-read-cmodes st ntl)
         ((res/Err e) (res/Err (map-huff-err e)))
@@ -1152,14 +1152,14 @@
                                                           (i32-vec-ref (cdr fl) 0)
                                                           (i32-vec-ref (cdr fi) 0)
                                                           (i32-vec-ref (cdr fd) 0)
-                                                          ml md cmd-lut)))
+                                                          ml md)))
                                   (res/Ok (make-compmetahdr cfg st-end (bh/catcfg-init-blen cl)
                                                             (bh/catcfg-init-blen ci)
                                                             (bh/catcfg-init-blen cd)))))))))))))))))))))))
 
   ;; Pure parser for compressed meta-block category configs and distance parameters.
   (def- parse-compressed-meta ((st bh/BrBits) (dict str) (window i64) (max-out i64) (is-last bool)
-                               (empty-left i64) (cmd-lut (i64-vec 1024))) -> (res/Result CompMetaHdr BrotliOutcome)
+                               (empty-left i64)) -> (res/Result CompMetaHdr BrotliOutcome)
     (match (bh/br-read-cat-cfg st)
       ((res/Err e) (res/Err (map-huff-err e)))
       ((res/Ok pl)
@@ -1177,7 +1177,7 @@
                   ((res/Ok pnd)
                    (let* ((npf (car pnp)) (ndir (fxshl (car pnd) npf)))
                      (parse-compressed-meta-maps (cdr pnd) dict window max-out is-last empty-left
-                                                 (car pl) (car pi) (car pd) npf ndir cmd-lut)))))))))))))
+                                                 (car pl) (car pi) (car pd) npf ndir)))))))))))))
 
   ;; Pure parser/skipper for an RFC 7932 metadata meta-block; returns updated BrBits or error outcome.
   (def- parse-metadata-meta ((st bh/BrBits) (empty-left i64)) -> (res/Result bh/BrBits BrotliOutcome)
@@ -1233,7 +1233,7 @@
                                                  0 (bh/brbits-max-aux st2))))))))))))
 
   ;; Strictly self-tail-recursive RFC 7932 meta-block loop (O(1) stack under --wasm-no-tail-call across all meta-blocks).
-  (def- meta-loop ((st0 bh/BrBits) (dict str) (cmd-lut (i64-vec 1024)) (window i64) (max-out i64) (empty-left i64)
+  (def- meta-loop ((st0 bh/BrBits) (dict str) (window i64) (max-out i64) (empty-left i64)
                    (olen i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (out !u8-vec)) -> BrotliOutcome
     (let ((st (bh/br-bits-reset-aux st0)))
       (match (bh/br-read-bits st 1)
@@ -1255,7 +1255,7 @@
                          ((res/Ok st3)
                           (if is-last
                             (finish-stream st3 out olen)
-                            (meta-loop st3 dict cmd-lut window max-out (fx- empty-left 1) olen r0 r1 r2 r3 out))))
+                            (meta-loop st3 dict window max-out (fx- empty-left 1) olen r0 r1 r2 r3 out))))
                        (let ((mn (fx+ 4 mnc)))
                          (match (bh/br-read-bits (cdr p-mn) (fxshl mn 2))
                            ((res/Err e) (map-huff-err e))
@@ -1273,9 +1273,9 @@
                                         (let* ((p (car ps)) (st3 (cdr ps))
                                                ((o1 !u8-vec) (ensure-out-cap out olen (fx+ olen mlen) max-out))
                                                ((o2 !u8-vec) (if (fx= mlen 0) o1
-                                                               (u8-vec-copy-str o1 olen (sub (bh/brbits-src st3) p (fx+ p mlen))))))
-                                          (meta-loop st3 dict cmd-lut window max-out empty-left (fx+ olen mlen) r0 r1 r2 r3 o2))))
-                                     (match (parse-compressed-meta (cdr p-unc) dict window max-out is-last empty-left cmd-lut)
+                                                               (bh/br-copy-str-slice! o1 olen (bh/brbits-src st3) p mlen))))
+                                          (meta-loop st3 dict window max-out empty-left (fx+ olen mlen) r0 r1 r2 r3 o2))))
+                                     (match (parse-compressed-meta (cdr p-unc) dict window max-out is-last empty-left)
                                        ((res/Err outc) outc)
                                        ((res/Ok hdr)
                                         (let* ((cfg (compmetahdr-cfg hdr))
@@ -1302,7 +1302,7 @@
                                                                             pos1 bb1 bc1 wk1 0 (metacfg-max-aux cfg))))
                                               (if is-last
                                                 (finish-stream st-next o2 olen1)
-                                                (meta-loop st-next dict cmd-lut window max-out empty-left olen1
+                                                (meta-loop st-next dict window max-out empty-left olen1
                                                            nr0 nr1 nr2 nr3 o2)))))))))))))))))))))))))))
 
   ;; ---- Public decompression entry points ----
@@ -1329,7 +1329,7 @@
                   (BrotliWindowLimit)
                   (let (((out !u8-vec) (u8-vec-make 208 0)))
                     ;; Stream-wide distance ring initialized to (r0=4, r1=11, r2=15, r3=16) per RFC 7932 Section 4.
-                    (meta-loop (cdr pw) (bd/brotli-dict-bytes d) (make-cmd-lut) window max-out max-empty 0
+                    (meta-loop (cdr pw) (bd/brotli-dict-bytes d) window max-out max-empty 0
                                4 11 15 16 out)))))))))))
 
   ;; Decompress an RFC 7932 Brotli stream with explicit output, window, and empty-meta-block budgets.
@@ -1339,4 +1339,26 @@
 
   ;; Decompress an RFC 7932 Brotli stream with explicit output and window limits (max-empty = 8).
   (def brotli-decompress-limits ((d BrotliDict) (s str) (max-out i64) (max-window i64)) -> BrotliOutcome
-    (brotli-decompress-aux-cap d s max-out max-window 8 (BROTLI-MAX-AUX-ENTRIES))))
+    (brotli-decompress-aux-cap d s max-out max-window 8 (BROTLI-MAX-AUX-ENTRIES)))
+
+  ;; Zero-alloc nogc static dictionary copy handling ALL 121 RFC 7932 transforms directly from fast-meta-loop (100% PWF-safe!).
+  (def- br-dict-copy-inline! ((cfg MetaCfg) (out !u8-vec) (olen i64) (cpy-len i64) (dist i64)
+                              (max-dist i64) (cap-lim i64) (rem i64) (work i64)) -> !u8-vec
+    (let ((ulen (u8-vec-len out)))
+      (if (or (fx< cpy-len 4) (fx> cpy-len 24))
+        (u8-vec-set-u32 out (fx- ulen 8) (fx+ -10 1024))
+        (let* ((wid (fx- (fx- dist max-dist) 1))
+               (ndb (bx/brotli-ndbits cpy-len))
+               (widx (fxand wid (fx- (fxshl 1 ndb) 1)))
+               (xfid (fxshr wid ndb)))
+          (if (or (fx< xfid 0) (fx>= xfid 121))
+            (u8-vec-set-u32 out (fx- ulen 8) (fx+ -11 1024))
+            (let ((off (fx+ (bx/brotli-doffset cpy-len) (fx* widx cpy-len))))
+              (bh/br-dict-xform-u8! out olen (metacfg-dict cfg) off cpy-len xfid
+                                    (metacfg-max-out cfg) cap-lim rem work)))))))
+
+  ;; Verify the fast .rodata transform table in brotli_huff against the pinned RFC 7932 SHA-256 digest before loading dict.
+  (def- brotli-dict-load-fast-checked () -> (res/Result BrotliDict str)
+    (if (bd/brotli-dict-check-digest (bh/br-xform-canonical-bytes) (bx/brotli-xform-expected-sha256-hex))
+      (bd/brotli-dict-load)
+      (res/Err "brotli_huff: transform table SHA-256 digest mismatch"))))

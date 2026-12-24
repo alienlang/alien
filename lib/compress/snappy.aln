@@ -145,36 +145,39 @@
     `(let (((c1# !u8-vec) (u8-vec-set-u64 ,out ,o (bytes-u64-at ,s ,at))))
        (u8-vec-set-u64 c1# (fx+ ,o 8) (bytes-u64-at ,s (fx+ ,at 8)))))
 
-  ;; Stores resume state (p, o) into the 16-byte scratch trailer out[n..n+14) so replay-fast stays 100% leaf/call-free.
-  (defmacro pause-out (out n p o)
-    `(u8-vec-set-u56 (u8-vec-set-u56 ,out ,n ,p) (fx+ ,n 7) ,o))
+  ;; Cold trailer writer storing resume state (p, o) into out[n..n+14) on replay-fast exit (keeps replay-fast 100% PWF + ipa-ub).
+  (def- exit-replay! ((out !u8-vec) (limo i64) (p i64) (o i64)) -> !u8-vec
+    (let ((n (fx+ limo 64)))
+      (u8-vec-set-u56 (u8-vec-set-u56 out n p) (fx+ n 7) o)))
 
-  ;; Compile-time 1024-byte .rodata u32 copy-tag LUT for replay-fast (exact libsnappy char_table idiom: 0 alloc, 0 BCE!).
-  ;; Entry layout for tag 0..255: k (bits 0..6) | hi (bits 8..10, pre-shifted <<8) | adv (bits 12..13, 2 or 3) | dmask (bits 16..31).
+  ;; Compile-time 1024-byte .rodata unified Snappy tag LUT shared by replay-fast and branchless check-fast-loop (0 alloc, 0 BCE!).
+  ;; Entry layout for tag 0..255: k(0..6, 0=slow) | hi(8..10, copy1 upper dist << 8) | is_copy(15) | dmask(16..31).
   (defmacro mk-snap-tag-lut ()
     (let ((go (lambda (self tag sb)
                 (if (fx>= tag 256) (strbuf-to-str sb)
                   (let* ((kind (fxand tag 3))
                          (v (cond
+                              ((and (fx= kind 0) (fx< tag 240))
+                               (fx+ (fxshr tag 2) 1))
                               ((fx= kind 1)
                                (let ((k (fx+ 4 (fxand (fxshr tag 2) 7)))
                                      (hi (fxshl (fxand tag 224) 3)))
-                                 (fxor k (fxor hi (fxor 8192 16711680)))))
+                                 (fxor k (fxor hi (fxor 32768 16711680)))))
                               ((fx= kind 2)
                                (let ((k (fx+ 1 (fxshr tag 2))))
-                                 (fxor k (fxor 12288 4294901760))))
+                                 (fxor k (fxor 32768 4294901760))))
                               (t 0))))
                     (self self (fx+ tag 1) (strbuf-push-u32! sb v)))))))
       (go go 0 (strbuf-new 1024))))
 
-  ;; Static 1024-byte .rodata copy-tag LUT (constant length 1024 -> compile-time 0-BCE, zero runtime allocation).
+  ;; Static 1024-byte .rodata unified tag LUT (constant length 1024 -> compile-time 0-BCE, zero runtime allocation).
   (def- snap-tag-lut () -> str (mk-snap-tag-lut))
 
-  ;; Leaf 0-BCE PWF-hoisted Snappy inner loop over !u8-vec (len >= n + 16, limo = n - 64) with inline 1..60B u64 literals,
-  ;; 1024-byte .rodata copy-tag LUT (7 insns vs 30), and single d >= 16 overlap-safe 16B-chunked copy ladder (6 GPR params, 0 BCE).
+  ;; Leaf 0-BCE PWF+ipa-ub Snappy inner loop over !u8-vec (len >= n + 16, limo = n - 64) with inline 1..60B u64 literals,
+  ;; 1024-byte .rodata unified tag LUT, and overlap-safe 16B/8B/4B copy ladders (6 GPR params, 5 jae).
   (def- replay-fast ((s str) (p i64) (limp i64) (out !u8-vec) (o i64) (limo i64)) -> !u8-vec
     (if (or (fx< p 0) (fx> p limp) (fx< o 0) (fx> o limo))
-      (pause-out out (fx+ limo 64) p o)
+      (exit-replay! out limo p o)
       (let* ((w (bytes-u32-at s p))
              (tag (fxand w 255))
              (kind (fxand tag 3)))
@@ -192,8 +195,8 @@
                                  ((o4 !u8-vec) (lit-copy16 s (fx+ at 32) o3 (fx+ o 32))))
                             (lit-copy16 s (fx+ at 48) o4 (fx+ o 48)))))))
                (replay-fast s (fx+ at k) limp o2 (fx+ o k) limo))
-             (pause-out out (fx+ limo 64) p o)))
-          ((fx= kind 3) (pause-out out (fx+ limo 64) p o))
+             (exit-replay! out limo p o)))
+          ((fx= kind 3) (exit-replay! out limo p o))
           (t
            (let* ((e (bytes-u32-at (snap-tag-lut) (fxshl tag 2)))
                   (k (fxand e 127))
@@ -202,7 +205,7 @@
                   (src (fx- o d)))
              (cond
                ((or (fx= d 0) (fx< src 0) (fx> src limo))
-                (pause-out out (fx+ limo 64) p (fx+ limo 65)))
+                (exit-replay! out limo p (fx+ limo 65)))
                ((fx>= d 16)
                 (let (((m1 !u8-vec) (u8-vec-copy out o out src 16)))
                   (if (fx<= k 16)
@@ -222,15 +225,21 @@
                 (let* (((m1 !u8-vec) (u8-vec-copy out o out src 4))
                        ((m2 !u8-vec) (u8-vec-copy m1 (fx+ o 4) m1 (fx+ src 4) 4)))
                   (replay-fast s np limp (u8-vec-copy m2 (fx+ o 8) m2 (fx+ src 8) 4) (fx+ o k) limo)))
-               (t (pause-out out (fx+ limo 64) p o)))))))))
+               ((and (fx= d 1) (fx<= k 16))
+                (let* ((r8 (u64* (u8-vec-ref out src) 72340172838076673))
+                       ((m1 !u8-vec) (u8-vec-set-u64 out o r8)))
+                  (replay-fast s np limp (if (fx<= k 8) m1 (u8-vec-set-u64 m1 (fx+ o 8) r8)) (fx+ o k) limo)))
+               (t (exit-replay! out limo p o)))))))))
 
   ;; Non-recursive entry wrapper establishing direct SSA ipa-ub & f60 bounds on s (limp <= len-65) and out (limo <= len-80).
   (def- enter-replay-fast! ((s str) (p i64) (limp i64) (out !u8-vec) (o i64) (limo i64)) -> !u8-vec
-    (if (and (fx>= limp 0) (fx< limp 268435456) (fx<= limp (fx- (len s) 65))
-             (fx>= limo 0) (fx< limo 268435456) (fx<= limo (fx- (u8-vec-len out) 80))
-             (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo))
-      (replay-fast s p limp out o limo)
-      (pause-out out (fx+ limo 64) p o)))
+    (let ((sn (len s)) (un (u8-vec-len out)))
+      (if (and (fx>= sn 65) (fx>= un 80)
+               (fx>= limp 0) (fx< limp 268435456) (fx<= limp (fx- sn 65))
+               (fx>= limo 0) (fx< limo 268435456) (fx<= limo (fx- un 80))
+               (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo))
+        (replay-fast s p limp out o limo)
+        (exit-replay! out limo p o))))
 
   ;; True when the tag at s[p] is handled faster directly by replay-u8's slow/bulk arm without bouncing via replay-fast.
   (def- slow-tag? ((s str) (p i64) (limp i64)) -> bool
@@ -238,7 +247,7 @@
       (let* ((tag (byte s p)) (kind (fxand tag 3)))
         (or (fx= kind 3) (and (fx= kind 0) (fx>= tag 240))))))
 
-  ;; Outer self-tail driver coordinating zero-call replay-fast with bulk/slow tags and tail window (O(1) Wasm32 stack).
+  ;; Outer self-tail driver coordinating zero-call enter-replay-fast! with bulk/slow tags and tail window (O(1) Wasm32 stack).
   (def- replay-u8 ((s str) (p i64) (end i64) (out !u8-vec) (o i64) (n i64) (fast bool)) -> !u8-vec
     (let ((limp (fx- end 65))
           (limo (fx- n 64)))
@@ -302,18 +311,46 @@
                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
                  (replay-u8-tail s (fx+ p 5) end (copy-match-slow out o d k) (fx+ o k) n)))))))))
 
-  ;; Re-walks a block that replay rejected to name the first violation. Returns the tag count, or a negative code:
-  ;; -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
-  (def- check ((s str) (p i64) (end i64) (o i64) (n i64) (tags i64)) -> i64
-    (cond
-      ((fx= p end) (if (fx= o n) tags -3))
-      ((fx= o n) -4)
-      (t (let ((tag (byte s p)))
-           (if (fx= (fxand tag 3) 0)
-             (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
-               (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) -1 (check s (fx+ at k) end (fx+ o k) n (fx+ tags 1))))
-             (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
-               (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) -2 (check s next end (fx+ o k) n (fx+ tags 1)))))))))
+  ;; Branchless 5-param Snappy tag validator: inline tag==254 constant-stride arm + unified LUT (0 opt fallbacks, O(1) Wasm32 stack!).
+  (def- check-fast-loop ((s str) (p i64) (limp i64) (o i64) (limo i64)) -> i64
+    (if (or (fx< p 0) (fx> p limp) (fx< o 0) (fx> o limo))
+      (fxor p (fxshl o 28))
+      (let ((tag (byte s p)))
+        (if (fx= tag 254)
+          (let ((d (bytes-u16-at s (fx+ p 1))))
+            (if (or (fx= d 0) (fx> d o))
+              -2
+              (check-fast-loop s (fx+ p 3) limp (fx+ o 64) limo)))
+          (let ((e (bytes-u32-at (snap-tag-lut) (fxshl tag 2))))
+            (if (fx= e 0)
+              (fxor p (fxshl o 28))
+              (let* ((d (fxor (fxand e 1792) (fxand (bytes-u16-at s (fx+ p 1)) (fxshr e 16))))
+                     (isc (fxand (fxshr e 15) 1)))
+                (if (fx< (fxor (fx- d isc) (fx- o d)) 0)
+                  -2
+                  (let* ((kind (fxand tag 3))
+                         (np (fx+ p (fx+ (fx+ (fxand (fxshr tag 2) (fxshr (fx- kind 1) 59)) 2) (fxshr kind 1)))))
+                    (check-fast-loop s np limp (fx+ o (fxand e 127)) limo))))))))))
+
+  ;; Re-walks a block (or pre-validates >1 MiB >4x blocks before allocation) to name the first violation:
+  ;; returns 0 when valid, or -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
+  (def- check ((s str) (p i64) (end i64) (o i64) (n i64)) -> i64
+    (let ((limp (fx- end 65))
+          (limo (fx- n 64)))
+      (cond
+        ((and (fx>= limp 0) (fx< limp 134217728) (fx<= limp (fx- (len s) 65))
+              (fx>= limo 0) (fx< limo 134217728) (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo)
+              (not (slow-tag? s p limp)))
+         (let ((st (check-fast-loop s p limp o limo)))
+           (if (fx< st 0) st (check s (fxand st 268435455) end (fxshr st 28) n))))
+        ((fx= p end) (if (fx= o n) 0 -3))
+        ((fx= o n) -4)
+        (t (let ((tag (byte s p)))
+             (if (fx= (fxand tag 3) 0)
+               (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+                 (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) -1 (check s (fx+ at k) end (fx+ o k) n)))
+               (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
+                 (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) -2 (check s next end (fx+ o k) n)))))))))
 
   ;; Maps a check code to its message.
   (def- code-error ((code i64)) -> str
@@ -359,8 +396,6 @@
           ((or (fx< p 0) (not (fx= n want))) (u8-vec-make 0 0))
           ((fx= n 0) (if (fx= p end) out (u8-vec-make 0 0)))
           ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (u8-vec-make 0 0))
-          ((and (fx> n 1048576) (fx> n (fx* 4 (fx- end p))) (fx< (check s p end 0 n 0) 0))
-           (u8-vec-make 0 0))
           (t
            (let ((tag (byte s p)))
              (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
@@ -369,12 +404,19 @@
                  (replay-u8 s p end out 0 n (not (slow-tag? s p (fx- end 65))))))))))))
 
   ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh affine !u8-vec of length cap + 16;
-  ;; validates extent, varint header, and 32x expansion-ratio bomb guard BEFORE allocating cap + 16 bytes.
+  ;; validates extent, varint header, 32x expansion-ratio, and >4x >1 MiB bomb guard BEFORE allocating cap + 16 bytes.
   (def decompress-to-u8-cap ((s str) (start i64) (end i64) (want i64) (cap i64)) -> !u8-vec
     (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0) (fx>= cap want) (fx<= cap (w/string-limit))
                   (or (fx= want 0) (and (fx> (fx- end start) 1) (fx<= want (fx* 32 (fx- (fx- end start) 1)))))))
       (u8-vec-make 0 0)
-      (decompress-into-u8! s start end want (u8-vec-make (fx+ cap 16) 0))))
+      (bind ((p i64) (n i64)) (w/read-u32-var s start end)
+        (cond
+          ((or (fx< p 0) (not (fx= n want))) (u8-vec-make 0 0))
+          ((fx= n 0) (if (fx= p end) (u8-vec-make (fx+ cap 16) 0) (u8-vec-make 0 0)))
+          ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (u8-vec-make 0 0))
+          ((and (fx> n 1048576) (fx> n (fx* 4 (fx- end p))) (fx< (check s p end 0 n) 0))
+           (u8-vec-make 0 0))
+          (t (decompress-into-u8! s start end want (u8-vec-make (fx+ cap 16) 0)))))))
 
   ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh u8-vec (length want + 16).
   (def decompress-to-u8 ((s str) (start i64) (end i64) (want i64)) -> u8-vec
@@ -392,7 +434,7 @@
           ((fx= n 0) (if (fx= p end) (r/Ok "") (r/Err "snappy: trailing bytes after declared output")))
           ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (r/Err "snappy: impossible output size"))
           (t
-           (let ((ec (if (and (fx> n 1048576) (fx> n (fx* 4 (fx- end p)))) (check s p end 0 n 0) 0)))
+           (let ((ec (if (and (fx> n 1048576) (fx> n (fx* 4 (fx- end p)))) (check s p end 0 n) 0)))
              (if (fx< ec 0)
                (r/Err (code-error ec))
                (let ((tag (byte s p)))
@@ -402,11 +444,11 @@
                       (r/Ok (sub s at end)))
                      ((or (fx>= (fx- end p) n) (fx<= n 256) (fx>= n 16777216))
                       (let ((out (replay-sb s p end (strbuf-new n) 0 n)))
-                        (if (fx= (len out) n) (r/Ok out) (r/Err (code-error (check s p end 0 n 0))))))
+                        (if (fx= (len out) n) (r/Ok out) (r/Err (code-error (check s p end 0 n))))))
                      (t
                       (let (((out !u8-vec) (replay-u8 s p end (u8-vec-make (fx+ n 16) 0) 0 n (not (slow-tag? s p (fx- end 65))))))
                         (if (fx= (u8-vec-len out) (fx+ n 16)) (r/Ok (freeze-u8! out n))
-                          (r/Err (code-error (check s p end 0 n 0))))))))))))))))
+                          (r/Err (code-error (check s p end 0 n))))))))))))))))
 
   ;; Decodes a whole string under a caller-supplied output cap.
   (def decompress-limit ((s str) (cap i64)) -> (r/Result str str) (decompress-range s 0 (len s) cap))
