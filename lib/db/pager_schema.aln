@@ -222,8 +222,7 @@
         (let ((rpk (bytes-i64-at s 8)))
           (if (not (and (fixnump rpk) (fx= rpk pk)))
             nil
-            (let* ((nc (bytes-u16-at s 16))
-                   (vs (dec-vals-into s 18 (fx+ ln 8) 0 nc (vec-make nc (dbt/DbNull)))))
+            (let* ((nc (bytes-u16-at s 16)) (vs (dec-vals-into s 18 (fx+ ln 8) 0 nc (vec-make nc (dbt/DbNull)))))
               (if (null vs) nil (dbt/make-dbrow pk vs))))))))
 
   ;; Read and decode the row at loc (from pschema-get, pschema-scan-range or an index query) for pk, or nil when the
@@ -728,8 +727,7 @@
 
   ;; Write chunk u8-vec (nb bytes) at the heap tail with one fd-pwrite-u8 (append-file fallback on Apple -38 ENOSYS).
   (def- heap-append-u8 ((st !i64-vec) (buf u8-vec) (nb i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((hfd (rd-fx st (ux hfd))) (tail (rd-fx st (ux htail)))
-           (rc (fd-pwrite-u8 hfd buf 0 nb tail))
+    (let* ((hfd (rd-fx st (ux hfd))) (tail (rd-fx st (ux htail))) (rc (fd-pwrite-u8 hfd buf 0 nb tail))
            (ok (or (fx= rc nb)
                    (and (fx= rc -38) (fx= (fd-size hfd) tail)
                         (let ((path (cat (st-dir st) "/heap.dat")) (chunk (bytes-from-tvec buf 0 nb)))
@@ -808,10 +806,7 @@
 
   ;; Last pk of pks[i..n) when strictly ascending after prev, else -1 (vector-direct, zero list allocation).
   (def- pks-asc-last ((pks i64-vec) (i i64) (n i64) (prev i64)) -> i64
-    (if (fx>= i n)
-      prev
-      (let ((pk (i64-vec-ref pks i)))
-        (if (fx<= pk prev) -1 (pks-asc-last pks (fx+ i 1) n pk)))))
+    (if (fx>= i n) prev (let ((pk (i64-vec-ref pks i))) (if (fx<= pk prev) -1 (pks-asc-last pks (fx+ i 1) n pk)))))
 
   ;; found = 1 when the batch pks[0..n) needs covering upkeep (non-ascending or overlaps stored keys).
   (def- cov-check-vec ((st !i64-vec) (pks i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -1111,8 +1106,7 @@
   ;; fast path and skips redundant checks when lo and hi are identical (pschema-idx-lookup).
   (def pschema-idx-range ((st !i64-vec) (c i64) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64) (from i64)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* ((idx (rd-fx st (ux idx)))
-           (s (if (and (fx>= c 0) (fx< c 20)) (col-slot idx c 1) 0))
+    (let* ((idx (rd-fx st (ux idx))) (s (if (and (fx>= c 0) (fx< c 20)) (col-slot idx c 1) 0))
            (tc (if (fx> s 0) (col-type (rd-fx st (ux types)) c) 0))
            (same (eq lo hi))
            (ok (and (fx> s 0) (query-val-ok-p lo tc) (or same (query-val-ok-p hi tc))))
@@ -1122,8 +1116,7 @@
         ((not ok) (set-err st (PS-ERR-IDX)))
         ((or (fx= lim 0) (and (not same) (fx> (dbt/dbval-compare lo hi) 0))) (wr (wr st (ux count) 0) (ux next) -1))
         (t
-         (let* ((plo (val-prefix lo)) (phi (if same plo (val-prefix hi)))
-                (cov (or (inl-p st) (cov-p idx s)))
+         (let* ((plo (val-prefix lo)) (phi (if same plo (val-prefix hi))) (cov (or (inl-p st) (cov-p idx s)))
                 (khi (ikey s phi (PKMASK)))
                 (k0 (if (fx< from (ikey s plo 0)) (ikey s plo 0) from)))
            (cond
@@ -1199,16 +1192,14 @@
       ((fx> h 0) (st-row st h pk))
       ((not (il/inl-head-ok-p h)) nil)
       (t
-       (let* ((k (il/inl-head-count h))
-              (d (fxxor h -1152921504606846976))
-              ((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
-              ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
-              (k0 (rkey pk (il/inl-head-base h)))
-              (uv (if (and (fx= k 2) (fx>= (fx- i1 2) i0) (fx= (rd-fx st (pg/pager-ix-scan-key (fx- i1 2))) k0))
+       (let* ((k (il/inl-head-count h)) (d (fxxor h -1152921504606846976)) (k0 (rkey pk (il/inl-head-base h)))
+              (vs (if (and (fx= k 2) (fx>= (fx- i1 2) i0) (fx= (rd-fx st (pg/pager-ix-scan-key (fx- i1 2))) k0))
                     (let ((w (rd st (pg/pager-ix-scan-val (fx- i1 2)))))
-                      (if (il/inl-word-ok-p w) (u8-vec-set-u56 u1 6 w) nil))
-                    (buf-fill-u8 st (fxor (fxshl i0 16) i1) k0 (fx- k 1) u1 6)))
-              (vs (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))
+                      (if (il/inl-word-ok-p w) (il/inl-decode-2w d w (rd-fx st (ux types)) (rd-fx st (ux ncols))) nil))
+                    (let* (((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
+                           ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
+                           (uv (buf-fill-u8 st (fxor (fxshl i0 16) i1) k0 (fx- k 1) u1 6)))
+                      (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))))
          (if (null vs) nil (dbt/make-dbrow pk vs))))))
 
   ;; The row pschema-get just found for pk, or nil when it found none: read through the heap mapping (or pread) for a
@@ -1330,14 +1321,11 @@
   (def- ikeys-dense ((rows (vec dbt/DbRow)) (c i64) (s i64) (out !i64-vec) (i i64) (n i64)) -> (? i64-vec)
     (if (fx>= i n)
       out
-      (let* ((r (at rows i))
-             (v (at (dbt/dbrow-vals r) c))
+      (let* ((r (at rows i)) (v (at (dbt/dbrow-vals r) c))
              (p (match v
                   ((dbt/DbInt x) (cond ((fx< x -33554432) 0) ((fx> x 33554431) (PMAX)) (t (fx+ x 33554432))))
                   (_ (val-prefix v)))))
-        (if (fx< p 0)
-          nil
-          (ikeys-dense rows c s (i64-vec-set out i (ikey s p (dbt/dbrow-pk r))) (fx+ i 1) n)))))
+        (if (fx< p 0) nil (ikeys-dense rows c s (i64-vec-set out i (ikey s p (dbt/dbrow-pk r))) (fx+ i 1) n)))))
 
   ;; Stage the index entries (key of slot s, the value's prefix and the pk; value the row's head or loc in heads) of
   ;; every used slot from s, in batch order, one pager batch per slot (null values have no entry).
@@ -1347,8 +1335,7 @@
         ((or (fx> s 7) (errp st)) st)
         ((fx< c 0) (idx-fresh st rows heads (fx+ s 1)))
         (t
-         (let* ((n (len rows))
-                (kd (ikeys-dense rows c s (i64-vec-make n 0) 0 n)))
+         (let* ((n (len rows)) (kd (ikeys-dense rows c s (i64-vec-make n 0) 0 n)))
            (if (not (null kd))
              (idx-fresh (pg/pager-put-batch st kd heads) rows heads (fx+ s 1))
              (let* ((ps (prefixes rows c (i64-vec-make n 0) 0 n)) (m (nonneg-count ps 0 n 0))

@@ -22,8 +22,7 @@
   ;; Claim the fd once. Checkpoint replaces the fd without dropping the LOCK.
   (def- retire ((log WalFastLog) (release bool) (badfd bool)) -> i64 !fs
     (if (fx= (fd-munmap (walfastlog-token log)) 0)
-      (let* ((_ (fd-munmap (walfastlog-init log)))
-             (rc (if badfd 0 (fd-close (walfastlog-fd log))))
+      (let* ((_ (fd-munmap (walfastlog-init log))) (rc (if badfd 0 (fd-close (walfastlog-fd log))))
              (lk (if release (fd-close (walfastlog-lock log)) 0)))
         (if (fx< rc 0) rc lk))
       -9))
@@ -47,8 +46,7 @@
   (defmacro get-le (buf off width)
     (cond
       ((= width 8)
-       `(let ((gl-b ,buf) (gl-o ,off))
-          (fxor (u8-vec-u56-at gl-b gl-o) (fxshl (u8-vec-ref gl-b (fx+ gl-o 7)) 56))))
+       `(let ((gl-b ,buf) (gl-o ,off)) (fxor (u8-vec-u56-at gl-b gl-o) (fxshl (u8-vec-ref gl-b (fx+ gl-o 7)) 56))))
       ((= width 7) `(u8-vec-u56-at ,buf ,off))
       ((= width 4) `(u8-vec-u32-at ,buf ,off))
       ((= width 2) `(u8-vec-u16-at ,buf ,off))
@@ -56,8 +54,7 @@
 
   ;; Bind the buffer to the same generation as its writer before touching the cursor.
   (def- owns? ((log WalFastLog) (buf &u8-vec)) -> bool !fs-ro
-    (and (wal-fast-alive-p log) (fx>= (len buf) 32784)
-         (fx= (get-le buf 32768 8) (walfastlog-token log))))
+    (and (wal-fast-alive-p log) (fx>= (len buf) 32784) (fx= (get-le buf 32768 8) (walfastlog-token log))))
 
   ;; Metadata follows scratch: token (8), record count (4), pending count in bytes (2), padding (2).
   (def- row-pos ((pk i64)) -> i64 (fx+ 32784 (fx* pk 25)))
@@ -152,15 +149,11 @@
   ;; Never truncate or replace the lock inode.
   (def- lock-dir ((dir str)) -> i64 !fs
     (let ((fd (fd-open (cat dir "/LOCK") 70 420)))
-      (if (fx< fd 0) fd
-        (let ((rc (fd-flock fd 6)))
-          (if (fx= rc 0) fd (let ((_ (fd-close fd))) rc))))))
+      (if (fx< fd 0) fd (let ((rc (fd-flock fd 6))) (if (fx= rc 0) fd (let ((_ (fd-close fd))) rc))))))
 
   ;; Convert throwing pread to a recovery failure so callers release both fds.
   (def- read-at ((fd i64) (off i64) (n i64)) -> (? str) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> str (fd-pread fd n off))))
-      ((res/Ok raw) raw)
-      ((res/Err _) nil)))
+    (match (res/from-try (xa-try (lambda () -> str (fd-pread fd n off)))) ((res/Ok raw) raw) ((res/Err _) nil)))
 
   ;; Validate the complete frame including the logical ordering and supported numeric domain.
   (def- apply-record ((raw str) (i i64) (lsn i64) (snapshot? bool) (buf !u8-vec)) -> !u8-vec
@@ -306,22 +299,19 @@
                          (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp (cat dir "/fast.adbw")))))
                            ((res/Ok ok) ok) ((res/Err _) nil)))))
       (if (and renamed (fx= (fd-fsync-dir dir) 0))
-        (let* ((n (fx- (len buf) 32776))
-               (rows (bytes-from-tvec (cursor buf count 0) 32776 n))
+        (let* ((n (fx- (len buf) 32776)) (rows (bytes-from-tvec (cursor buf count 0) 32776 n))
                (_ (retire log nil nil)))
           (attach dir fd (walfastlog-lock log) (walfastlog-mode log) base count rows))
         (let ((_ (fd-close fd)) (_f (fence log -5))) nil))))
 
   ;; Unlink a stale staging name under LOCK, then create exclusively so a hard link cannot truncate the live log.
   (def- open-stage ((tmp str)) -> i64 (!fs !try)
-    (let ((_ (xa-try (lambda () -> bool (sys-unlink tmp)))))
-      (fd-open tmp 78 420)))
+    (let ((_ (xa-try (lambda () -> bool (sys-unlink tmp))))) (fd-open tmp 78 420)))
 
   ;; Flush before staging. Adopt the new generation and claim its state after success.
   ;; Any I/O failure fences the old writer, including failure after rename but before directory fsync.
   (def wal-fast-checkpoint ((log WalFastLog) (buf !u8-vec)) -> (? WalFastLog) (!fs !fs-ro !try)
-    (let* (((next !u8-vec) (wal-fast-flush log buf t))
-           (base (fx+ (walfastlog-base log) (get-le next 32776 4)))
+    (let* (((next !u8-vec) (wal-fast-flush log buf t)) (base (fx+ (walfastlog-base log) (get-le next 32776 4)))
            (count (count-rows next 32784 0))
            (tmp (cat (walfastlog-dir log) "/fast.adbw.tmp"))
            (fd (if (fx<= base (fx- 1152921504606846975 count)) (open-stage tmp) -75)))

@@ -42,24 +42,20 @@
   (def- valid-rows-p ((n i64)) -> bool (acct/valid-rows-p n))
 
   ;; Keep the caller's code and derive tier from the primary key.
-  (def- account-row ((id i64) (bal i64) (code i64)) -> dbt/DbRow
-    (acct/account-row id bal code))
+  (def- account-row ((id i64) (bal i64) (code i64)) -> dbt/DbRow (acct/account-row id bal code))
 
   ;; These pure transaction operations thread their state through Alien callers.
   ;; The scalar C ABI cannot retain a heap root. The optional host adapter uses a caller-owned raw buffer.
 
   ;; Open an empty snapshot with the accounts table and its ordered index.
-  (def alndb-wasm-open () -> st/DbSnap
-    (acct/open-accounts))
+  (def alndb-wasm-open () -> st/DbSnap (acct/open-accounts))
 
   ;; Reserve affine staging lanes. Lane zero is the row count, or -1 after overflow.
-  (def alndb-wasm-begin () -> !i64-vec
-    (i64-vec-make 769 0))
+  (def alndb-wasm-begin () -> !i64-vec (i64-vec-make 769 0))
 
   ;; Copy the occupied lanes only when the staging buffer needs to grow.
   (def- stage-copy ((src &i64-vec) (dst !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx>= i end) dst
-      (stage-copy src (i64-vec-set dst i (at src i)) (fx+ i 1) end)))
+    (if (fx>= i end) dst (stage-copy src (i64-vec-set dst i (at src i)) (fx+ i 1) end)))
 
   ;; Stage an insert, not an upsert. Overflow poisons the batch; duplicate PKs abort it at commit.
   (def alndb-wasm-stage-insert ((buf !i64-vec) (pk i64) (bal i64) (code i64)) -> !i64-vec
@@ -114,8 +110,7 @@
           ((res/Ok s) (st/db-ensure-col-segment s 1 2))))))
 
   ;; Consume the staged writes without changing the committed snapshot.
-  (def alndb-wasm-rollback ((snap st/DbSnap) (_buf !i64-vec)) -> st/DbSnap
-    snap)
+  (def alndb-wasm-rollback ((snap st/DbSnap) (_buf !i64-vec)) -> st/DbSnap snap)
 
   ;; Autocommit a single upsert, replacing an existing PK unlike an insert-only transaction.
   (def alndb-wasm-put ((snap st/DbSnap) (pk i64) (bal i64) (code i64)) -> (res/Result st/DbSnap dbt/DbErr)
@@ -133,13 +128,11 @@
     (acct/load-ordered-staged (stage-fixture (i64-vec-make (fx* n 3) 0) 0 n) n))
 
   ;; Row count of an optional snapshot, or -1 when the build failed.
-  (def- count-or-fail ((snap (? st/DbSnap))) -> i64
-    (if snap (st/db-snap-count snap 1) -1))
+  (def- count-or-fail ((snap (? st/DbSnap))) -> i64 (if snap (st/db-snap-count snap 1) -1))
 
   ;; Stage the known-size fixture into reserved slots, without exercising buffer growth.
   (def- stage-fixture ((buf !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx= i n) buf
-      (stage-fixture (write-stage buf i (core/gen-bal i) (core/gen-code i) (fx* 3 i)) (fx+ i 1) n)))
+    (if (fx= i n) buf (stage-fixture (write-stage buf i (core/gen-bal i) (core/gen-code i) (fx* 3 i)) (fx+ i 1) n)))
 
   ;; Measure a known-size fixture load plus balance projection, not public transaction staging.
   (def alndb-wasm-build-staged ((n i64)) -> i64
@@ -154,24 +147,19 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Lightweight pure probe used to measure exact per-call JS-to-Wasm boundary cost.
-  (def alndb-wasm-ping ((key i64)) -> i64
-    (core/gen-bal (if (fx< key 0) 0 key)))
+  (def alndb-wasm-ping ((key i64)) -> i64 (core/gen-bal (if (fx< key 0) 0 key)))
 
   (export-c "alndb_wasm_ping" alndb-wasm-ping ((key i64)) -> i64)
 
   ;; Build a real DbSnap with n_rows rows and B+Tree idx_code via transactional batch load, returning row count.
   (def alndb-wasm-build-10k ((n-rows i64)) -> i64
-    (if (not (valid-rows-p n-rows))
-      -1
-      (count-or-fail (build-accounts-snap n-rows))))
+    (if (not (valid-rows-p n-rows)) -1 (count-or-fail (build-accounts-snap n-rows))))
 
   (export-c "alndb_wasm_build_10k" alndb-wasm-build-10k ((n_rows i64)) -> i64)
 
   ;; Build a real DbSnap with n_rows rows via persistent single-row writes (single-row baseline), returning row count.
   (def alndb-wasm-build-10k-single ((n-rows i64)) -> i64
-    (if (not (valid-rows-p n-rows))
-      -1
-      (count-or-fail (fill-snap-loop (acct/open-accounts) 0 n-rows))))
+    (if (not (valid-rows-p n-rows)) -1 (count-or-fail (fill-snap-loop (acct/open-accounts) 0 n-rows))))
 
   (export-c "alndb_wasm_build_10k_single" alndb-wasm-build-10k-single ((n_rows i64)) -> i64)
 
@@ -221,16 +209,14 @@
 
   ;; Run n_ticks reactive mutations over real DbSnap, returning the incremental sum verified by a ColSegment recompute.
   (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
-    (let ((pr (run-reactive n-rows n-ticks thresh)))
-      (if pr (car pr) -1)))
+    (let ((pr (run-reactive n-rows n-ticks thresh))) (if pr (car pr) -1)))
 
   (export-c "alndb_wasm_reactive_bench" alndb-wasm-reactive-bench
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64)
 
   ;; Run n_ticks reactive mutations over real DbSnap and return the verified monotonic published delta counter.
   (def alndb-wasm-reactive-delta-count ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
-    (let ((pr (run-reactive n-rows n-ticks thresh)))
-      (if pr (cdr pr) -1)))
+    (let ((pr (run-reactive n-rows n-ticks thresh))) (if pr (cdr pr) -1)))
 
   (export-c "alndb_wasm_reactive_delta_count" alndb-wasm-reactive-delta-count
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))
