@@ -14,6 +14,7 @@
 (def- dbm-options ()
   (list (list "jobs" 'pos-int "-j" 8 "Maximum parallel test processes (1..16, the sh/run-parallel pool limit)")
         (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
+        (list "fast" 'flag nil nil "Run all native suites only (alias for --no-wasm)")
         (list "no-wasm" 'flag nil nil "Skip the wasm32 pass (and live Wasm runner fixtures)")
         (list "help" 'flag "-h" nil "Show usage")))
 
@@ -46,6 +47,7 @@
     (if (not (cli/ok-p parsed))
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
+             (native-only (or (get opts "fast") (get opts "no-wasm")))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
              (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
         (cond
@@ -53,9 +55,9 @@
            (print (cli/format-usage "run_db_mobile_tests.aln" "Parallel AlienDB Mobile test runner" specs)) 0)
           ((null root)
            (print-err "[FAIL] AlienDB Mobile: run from the Alien checkout") 1)
-          ((and (get opts "no-wasm") (not (equal (sh/getenv "DB_MOBILE_NO_WASM") "1")))
+          ((and native-only (not (equal (sh/getenv "DB_MOBILE_NO_WASM") "1")))
            (rerun-with-env root args "1"))
-          ((and (not (get opts "no-wasm")) (not (null (sh/getenv "DB_MOBILE_NO_WASM"))))
+          ((and (not native-only) (not (null (sh/getenv "DB_MOBILE_NO_WASM"))))
            (rerun-with-env root args nil))
           (t (let* ((flags (list "-O2" "--caps" "none" "--strict-types"))
                     (native (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" (get opts "filter")
@@ -63,7 +65,8 @@
                (cond
                  ((not (fx= native 0)) native)
                  ((null (sh/sys-which "timeout")) 0)
-                 ((get opts "no-wasm")
-                  (progn (print "[SKIP] AlienDB Mobile (wasm32): skipped by --no-wasm") 0))
+                 (native-only
+                  (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by "
+                                     (if (get opts "fast") "--fast" "--no-wasm"))) 0))
                  (t (sr/run-wasm-suite-dir root "tests/db_mobile" "AlienDB Mobile (wasm32)" (get opts "filter")
                                            (get opts "jobs") flags))))))))))

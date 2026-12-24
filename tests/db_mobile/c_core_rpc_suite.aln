@@ -1,53 +1,34 @@
-;;; Independent command sets for the owning thread, R1 handoff, serve loop and reply barrier.
+#!/usr/bin/env alien-run
+;;; Standalone native RPC gate. The full c_core_test runner reuses the same linked checks.
 
-(extern-c plan "adm_s_rpc_plan" ((op i64) (phase i64) (seal i64) (down i64) (trap i64) (owner i64)) -> i64)
+(import c_core_test_core_s_helpers :as cs)
+(import sh :as sh)
+(import str :as s)
 
-;; Specify allowed transports by command family rather than the leaf's exclusion tests.
-(def- expected ((op i64) (phase i64) (seal i64) (down i64) (trap i64) (owner i64)) -> i64
-  (let ((common (or (and (>= op 0) (<= op 4)) (= op 20)))
-        (native (or (and (>= op 5) (<= op 7)) (= op 21)))
-        (wire (and (>= op 22) (<= op 26))))
-    (cond
-      ((or (< phase 0) (> phase 3) (not (or common native wire))) -1)
-      ((and (= op 20) (= seal -1)) -17)
-      ((and (= op 20) (= seal 1)) -13)
-      ((= phase 3) (if (and (= trap 0) (or (= op 0) (= down 0))) 0 -14))
-      ((if (= phase 2) native wire) -12)
-      ((and (= phase 0) (= owner 0)) -5)
-      ((and (= phase 0) (= op 20)) 0)
-      ((> (+ down trap) 0) -14)
-      ((and (= phase 1) (or (= op 20) (= op 7) (= op 6))) 1)
-      (t 0))))
+;; Build the same verified freestanding objects and paired ABI headers as the full runner.
+(def- leaf ((root str) (wd str) (tgt str) (dir str) (name str)) -> bool (!io !exec)
+  (let* ((base (sh/path-join wd name))
+         (src (sh/path-join root (sh/path-join dir (cat name ".aln"))))
+         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--alien-s" "--hidden"
+                                "--verify-ir" "--file" src "--emit-header" (cat base ".h")
+                                "--out-obj" (cat base ".o")) "")))
+    (if (fx= (at rc 0) 0) t (progn (print-err (at rc 2)) nil))))
 
-;; Pin the first failing diagnostic for each mutation before enumerating all combinations.
-(def- edges () -> (list (vec i64))
-  (list (vec 1 -1 0 0 0 1) (vec 1 4 0 0 0 1) (vec -1 1 0 0 0 1) (vec 27 2 0 0 0 1)
-        (vec 8 1 0 0 0 1) (vec 19 2 0 0 0 1) (vec 20 0 -1 1 1 0) (vec 20 3 1 1 1 1)
-        (vec 0 3 0 1 0 1) (vec 0 3 0 0 1 1) (vec 1 3 0 1 0 1) (vec 1 3 1 0 0 1)
-        (vec 21 2 0 0 0 1) (vec 5 2 0 0 0 1) (vec 7 2 0 0 0 1) (vec 22 1 0 0 0 1)
-        (vec 1 0 0 0 0 0) (vec 20 0 0 1 1 1) (vec 1 1 0 1 0 1) (vec 2 2 0 0 1 1)
-        (vec 6 1 0 0 0 1) (vec 7 1 0 0 0 1) (vec 20 1 0 0 0 1) (vec 6 0 0 0 0 1)
-        (vec 21 1 0 0 0 1) (vec 26 2 0 0 0 1) (vec 5 1 0 0 0 1) (vec 20 0 0 0 0 0)))
-
-;; Walk the edge list once, never indexing into a linked list.
-(def- check-edges ((xs (list (vec i64))) (i i64)) -> bool (!io !ffi)
-  (if (null xs)
-    t
-    (let* ((x (car xs)) (op (at x 0)) (ph (at x 1)) (s (at x 2)) (d (at x 3)) (r (at x 4)) (o (at x 5)))
-      (if (= (plan op ph s d r o) (expected op ph s d r o))
-        (check-edges (cdr xs) (fx+ i 1))
-        (progn (print (cat "[FAIL] core_s rpc edge " (str i))) nil)))))
-
-;; 29 opcodes x 6 phases x 3 seal states x all eight down/trap/owner combinations.
-(def- sweep ((i i64)) -> i64 (!io !ffi)
-  (if (fx= i 4176)
-    (progn (print "[PASS] adm_core_s rpc differential (4176 cases, 28 edges)") 0)
-    (let ((op (fx- (fxmod i 29) 1)) (ph (fx- (fxmod (fx/ i 29) 6) 1)) (s (fx- (fxmod (fx/ i 174) 3) 1))
-          (d (fxmod (fx/ i 522) 2)) (r (fxmod (fx/ i 1044) 2)) (o (fx/ i 2088)))
-      (if (= (plan op ph s d r o) (expected op ph s d r o))
-        (sweep (fx+ i 1))
-        (progn (print (cat "[FAIL] core_s rpc case " (str i))) 1)))))
-
-;; Fail on any mismatched decision, not just on the final action.
-(def main () -> i64 (!io !ffi)
-  (if (check-edges (edges) 1) (sweep 0) 1))
+;; Select the native ABI and isolate mutant objects from other conformance runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (if (null script) (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script)))))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc")))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                    ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+                    (t "x86-64-linux"))))
+    (if (null cc)
+      (progn (print "[SKIP] c_core_rpc_suite: no C compiler found") 0)
+      (sh/with-temp-dir "adm-rpc"
+        (lambda ((wd str))
+          (if (and (leaf root wd tgt "ext/db_mobile/core" "adm_core_s")
+                   (leaf root wd tgt "lib/db_mobile" "adm_store_leaf_s"))
+            (cs/run-rpc-checks root wd cc tgt)
+            1))))))
