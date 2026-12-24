@@ -2447,3 +2447,121 @@
 ;; returning `(list outs ins visits eops mops)`.
 (def xa-be-wasm-ssync-solve (blks infos n preds bparams across slots fn-cmp)
   (xa-be-wasm-ssync-seed (fx- n 1) preds (map) nil (map) blks infos bparams across slots fn-cmp))
+
+;;; ============================================================================
+;;; Freestanding / Typed Alien-S Opt-In Zero-GC (extern-c ...) Compiler Helpers
+;;; ============================================================================
+
+;; Build map `c-sym -> t` for all declared Typed Alien-S `(extern-c ...)` symbols in `ext-recs`.
+(def xa-fs-extc-csym-set (ext-recs m)
+  (if (null ext-recs) m (xa-fs-extc-csym-set (cdr ext-recs) (put m (nth 1 (car ext-recs)) t))))
+
+;; Merge all declared `extern-c` C symbols into allowed MIR direct-call map `call-m`.
+(def xa-fs-extc-call-set (ext-recs call-m)
+  (if (null ext-recs) call-m (xa-fs-extc-call-set (cdr ext-recs) (put call-m (nth 1 (car ext-recs)) t))))
+
+;; Validate that no declared `extern-c` C symbol collides with any emitted leaf symbol or trap symbol.
+(def xa-fs-validate-extc-syms (ext-recs leaves trap-mode trap-sym)
+  (xa-fs-validate-extc-syms-loop ext-recs (xa-fs-emit-leaf-set leaves (map)) trap-mode trap-sym))
+
+;; Collect emitted leaf symbol names (`nth 1 lf`) into a lookup map.
+(def- xa-fs-emit-leaf-set (leaves m)
+  (if (null leaves) m (xa-fs-emit-leaf-set (cdr leaves) (put m (nth 1 (car leaves)) t))))
+
+;; Loop checking each `extern-c` C symbol against emitted leaves, `rt_prim_oob`, and `--trap-mode` target.
+(def- xa-fs-validate-extc-syms-loop (ext-recs emit-m trap-mode trap-sym)
+  (if (null ext-recs)
+    t
+    (let ((csym (nth 1 (car ext-recs))))
+      (cond
+        ((equal csym "rt_prim_oob")
+         (error "freestanding: extern-c symbol collides with reserved rt_prim_oob"))
+        ((and (not (eq trap-mode 'inline)) (equal csym trap-sym))
+         (error (cat "freestanding: extern-c symbol collides with --trap-mode target: " trap-sym)))
+        ((has emit-m csym)
+         (error (cat "freestanding: extern-c symbol collides with emitted leaf symbol: " csym)))
+        (t (xa-fs-validate-extc-syms-loop (cdr ext-recs) emit-m trap-mode trap-sym))))))
+
+;; Rewrite frameless `xa-be-x64-crf` tail-jumps `(7 csym)` to `extern-c` targets back into aligned direct calls
+;; `(12 4 8) (9 csym) (11 4 8) (21)` (`sub rsp, 8; call csym; add rsp, 8; ret`); framed functions are untouched (fail closed).
+(def- xa-fs-x64-has-pro-p (xs)
+  (cond ((null xs) nil) ((equal (car xs) '(18 5)) t) (t (xa-fs-x64-has-pro-p (cdr xs)))))
+
+(def- xa-fs-x64-untail-fn (xs ext-c-set acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (fx= op 7) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins)))
+        (xa-fs-x64-untail-fn (cdr xs) ext-c-set
+          (cons '(21) (cons '(11 4 8) (cons (list 9 (nth 1 ins)) (cons '(12 4 8) acc)))))
+        (xa-fs-x64-untail-fn (cdr xs) ext-c-set (cons ins acc))))))
+
+(def xa-fs-x64-untail-extc (irs ext-c-set acc)
+  (if (null irs)
+    (reverse acc)
+    (let ((ir (car irs)))
+      (xa-fs-x64-untail-extc (cdr irs) ext-c-set
+        (cons (if (or (null ext-c-set) (fx= (map-len ext-c-set) 0) (xa-fs-x64-has-pro-p ir))
+                ir (xa-fs-x64-untail-fn ir ext-c-set nil))
+              acc)))))
+
+;; Scan flattened MIR stream `xs` collecting actually-referenced `extern-c` C symbols (deduplicated, in order).
+(def xa-fs-scan-used-extc (xs is-x64 ext-c-set seen acc)
+  (if (or (null xs) (null ext-c-set) (fx= (map-len ext-c-set) 0))
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins))
+           (sym (cond
+                  ((and is-x64 (fx= op 9) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins))) (nth 1 ins))
+                  ((and (not is-x64) (eq op 'bl) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins))) (nth 1 ins))
+                  (t nil))))
+      (if (and (not (null sym)) (not (has seen sym)))
+        (xa-fs-scan-used-extc (cdr xs) is-x64 ext-c-set (put seen sym t) (cons sym acc))
+        (xa-fs-scan-used-extc (cdr xs) is-x64 ext-c-set seen acc)))))
+
+;; Prefix every symbol string in `xs` with `"_"` for Mach-O64 undefined symbol verification.
+(def xa-fs-prefix-us (xs acc)
+  (if (null xs) (reverse acc) (xa-fs-prefix-us (cdr xs) (cons (cat "_" (car xs)) acc))))
+
+(def- xa-fs-extc-slot-bit (widx is-x64)
+  (cond
+    (is-x64 (case widx (0 128) (1 64) (2 4) (3 2) (4 256) (5 512) (else 0)))
+    ((and (fx>= widx 0) (fx< widx 8)) (fxshl 1 widx))
+    (t 0)))
+
+;; Compute `(cons gpr-mask cb-mask)` for `extern-c` parameter kinds `ks` (respecting Apple ARM64 `nfixed` variadic GPR limit).
+(def- xa-fs-extc-masks-loop (ks lim is-x64 widx gm cbm)
+  (if (or (null ks) (fx= lim 0))
+    (cons gm cbm)
+    (let ((k (car ks)) (nlim (if (fx> lim 0) (fx- lim 1) -1)))
+      (cond
+        ((or (eq k 'f32) (eq k 'f64))
+         (xa-fs-extc-masks-loop (cdr ks) nlim is-x64 widx gm cbm))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut))
+         (let ((b0 (xa-fs-extc-slot-bit widx is-x64))
+               (b1 (xa-fs-extc-slot-bit (fx+ widx 1) is-x64)))
+           (xa-fs-extc-masks-loop (cdr ks) nlim is-x64 (fx+ widx 2) (fxor gm (fxor b0 b1)) cbm)))
+        (t
+         (let ((b (xa-fs-extc-slot-bit widx is-x64)))
+           (xa-fs-extc-masks-loop (cdr ks) nlim is-x64 (fx+ widx 1) (fxor gm b)
+             (if (xa-air-rt-s-cfn-ty-p k) (fxor cbm b) cbm))))))))
+
+;; Compute `(cons gpr-mask cb-mask)` for `extern-c` kinds (`966` SysV subset on x86-64, `255` AAPCS64 subset on AArch64).
+(def- xa-fs-extc-gpr-masks (ks nfixed is-x64 apple-p)
+  (let ((lim (if (and (not is-x64) apple-p (fx> nfixed 0)) nfixed -1)))
+    (xa-fs-extc-masks-loop ks lim is-x64 0 0 0)))
+
+;; Format optional `(extern-c ("sym1" mask1 [cb-mask1]) ...)` MIR trailer from `ext-recs` (empty string when `ext-recs` is nil).
+(def- xa-fs-fmt-mir-extc-loop (recs is-x64 apple-p seen acc)
+  (if (null recs)
+    (bytes-concat (reverse (cons ")" acc)))
+    (let* ((r (car recs)) (csym (nth 1 r)))
+      (if (has seen csym)
+        (xa-fs-fmt-mir-extc-loop (cdr recs) is-x64 apple-p seen acc)
+        (let* ((ms (xa-fs-extc-gpr-masks (nth 2 r) (nth 4 r) is-x64 apple-p))
+               (gm (car ms)) (cbm (cdr ms))
+               (a1 (cons (str gm) (cons " " (cons (xa-ir-sexp-esc csym) (cons " (" acc)))))
+               (a2 (if (fx= cbm 0) (cons ")" a1) (cons ")" (cons (str cbm) (cons " " a1))))))
+          (xa-fs-fmt-mir-extc-loop (cdr recs) is-x64 apple-p (put seen csym t) a2))))))
+
+(def xa-fs-fmt-mir-extc (ext-recs is-x64 apple-p)
+  (if (null ext-recs) "" (xa-fs-fmt-mir-extc-loop ext-recs is-x64 apple-p (map) (list "\n(extern-c"))))

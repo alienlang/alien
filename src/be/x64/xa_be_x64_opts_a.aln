@@ -1554,7 +1554,7 @@
                         (kept0 (xa-be-x64-crf-filter-saves saves used-cs nil))
                         (dem (xa-be-x64-crf-demote-loop ir1 kept0 (xa-be-x64-pp-lbl-tails ir1 (map)) nil))
                         (ir2 (car dem)) (kept (cdr dem)) (k (xa-list-len kept)) (even-k (fx= (fxand k 1) 0))
-                        (tail-opt (and (fx= k 0) has-ret-call (xa-be-x64-crf-all-tail-p ir2 saves)))
+                        (tail-opt (and (fx= k 0) has-ret-call (not (xa-be-x64-fn-has-ext-raw-p air-fn)) (xa-be-x64-crf-all-tail-p ir2 saves)))
                         (eff-ret-call (and has-ret-call (not tail-opt)))
                         (pad8 (and eff-ret-call even-k)) (pad-traps has-trap-call))
                    (if (or (xa-be-x64-crf-has-heap-p kept) (and has-trap-jmp (or (not even-k) pad8)))
@@ -2745,16 +2745,6 @@
                          ((eq op 'mul) (list 77 v v (cdr arg)))
                          (t (list (case op (add 11) (sub 12) (and 31) (or 32) (else 33)) v (cdr arg))))))
           (xa-be-x64-st-emit-fold v k-tmp (cdr fops) (cons ins acc)))))))
-
-;; Emit Mode 5 preheader guards (trip-count, signed overflow, and CPUID flag `feat`) using only `g-tmp`.
-(def xa-be-x64-st-emit-guards (lh kind cnt lim step g-tmp l-sc (feat str))
-  (let* ((a0 (list (list 0 lh)))
-         (a1 (cond ((eq kind 'jl-m) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt g-tmp (xa-cl4 2 g-tmp 5 (car lim) a0))))))
-                   ((eq kind 'jl-r) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 1 g-tmp lim (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt lim a0))))))
-                   (t (xa-cl3 5 "ge" l-sc (xa-cl3 10 cnt lim a0)))))
-         (a2 (xa-cl3 5 "l" l-sc (xa-cl3 10 g-tmp (fx* 4 step) (xa-cl3 5 "o" l-sc (xa-cl3 24 g-tmp cnt (cons (cond ((eq kind 'jl-m) (list 2 g-tmp 5 (car lim)))
-                                                     ((eq kind 'jl-r) (list 1 g-tmp lim)) (t (list 4 g-tmp lim))) a1)))))))
-    (xa-cl3 5 "e" l-sc (xa-cl3 28 g-tmp g-tmp (xa-cl3 16 g-tmp feat a2)))))
 
 ;; Build 4 forward lane extract+fold lists for prepped Mode 5H vector `py`.
 (def- xa-be-x64-st-fold-lanes (py hi ty k vs fops)

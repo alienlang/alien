@@ -242,7 +242,8 @@
                                     st2a)))
                           (xa-be-a64-save-raw-pairs 'x (cdr all-x) s2))
                         (xa-be-a64-save-raw-pairs 'x all-x (xa-be-a64-e4 'stur-x 31 29 -8 st2a)))))))
-        (->> st3 (xa-be-a64-save-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr)) (xa-be-a64-emit-prof-entry fr))))))
+        (->> st3 (xa-be-a64-save-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr))
+          (xa-be-a64-p3-emit-realign fr) (xa-be-a64-emit-prof-entry fr))))))
 
 ;; Restore callee-saved GC/raw/FP registers and tear down the AArch64 frame (`mov sp, x29; ldp x29, x30`).
 (def xa-be-a64-emit-epilogue (fr st)

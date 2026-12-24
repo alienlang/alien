@@ -2854,6 +2854,23 @@
                 (stur-x 0 29 -24) (ldr-x 0 28 512) (ldur-x 1 29 -24) (bl "xfn_sp_w")
                 (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
 
+;; `xav-s-ub-*` helpers live in `tools/ir_verify/xa_irv_fs_p3_c.aln` (keeping this file <= 3000 LOC).
+
+;; Enforce module-wide jump-table symbol uniqueness across all AArch64 MIR functions (ISR and non-ISR) in O(V+T).
+(def xav-a64-dup-jtbl-fns ((mir-fns list) (owners xai-str-str-map)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let ((f (car mir-fns)))
+      (if (and (pairp f) (fx>= (xav-list-len f) 6))
+        (bind (o1 err) (xav-amir-dup-jtbl-names (nth 5 f) (str (car f)) owners)
+          (if (not (null err)) err (xav-a64-dup-jtbl-fns (cdr mir-fns) o1)))
+        (xav-a64-dup-jtbl-fns (cdr mir-fns) owners)))))
+
+;; Scan all AArch64 MIR functions enforcing `--allow-fp-simd`, no FP pools, and closed ISR reachability
+;; (module-wide jtbl uniqueness is enforced once upfront by `xav-a64-dup-jtbl-fns` in `xav-a64-verify-air-form-rt`).
+(def xav-a64-check-fs-fp-fns ((mir-fns list) (allow-fp bool)) -> (? str)
+  (bind (e isr-set) (xav-a64-check-fs-fp-pass1 mir-fns allow-fp (map))
+    (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-a64-check-isr-graph mir-fns isr-set)))))
+
 ;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) & provenance fixpoint ----
 
 ;; Run pure-MIR `a8`/provenance transfer over `v[j..e)` from `st`.

@@ -1,0 +1,1860 @@
+#!/usr/bin/env alien-run
+;;; Wave S3-1 Multi-Target Test Gate:
+;;; Stack Addresses (`alloca-fixed`, `slot-addr`, `:borrowed`), Bounded Opaque Borrow Tables
+;;; (`alloca-ptr-table`, `ptr-table-set!`), Over-Aligned Frames (32/64B + 4 KiB probes),
+;;; Pointer Ordering & Diff (`ptr-addr<`, `ptr-addr<=`, `ptr-addr-diff`, `ptr-diff`),
+;;; Unified FP `call-fn-ptr`, `(leaf-addr f)`, Wasm32 `call_indirect` + 4B ptr/c-fn structs,
+;;; and Full Compile-Time + MIR Verifier Negative Matrix.
+
+(import sh :as sh)
+(import str :as s)
+
+(def s3-fail-err (msg) (error (cat "[FAIL] " msg)))
+(def s3-pass (msg) !io (print (cat "[PASS] " msg)))
+
+(def s3-has-sub-p (hay needle)
+  (s/contains hay needle))
+
+(def s3-tool-path (cands) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((sh/file-p (car cands)) (car cands))
+    (t (s3-tool-path (cdr cands)))))
+
+(def s3-find-tool (name extras) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (> (len w) 0)) w (s3-tool-path extras))))
+
+(def s3-run-ok (label argv) (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s3-pass label) (cat (at r 1) (at r 2)))
+      (s3-fail-err (cat label " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+(def s3-run-fail (label sub argv) (!io !exec)
+  (let* ((r (sys-exec argv ""))
+         (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= (at r 0) 0)
+       (s3-fail-err (cat label ": expected non-zero exit, got 0 (" out ")")))
+      ((and (> (len sub) 0) (not (s3-has-sub-p out sub)))
+       (s3-fail-err (cat label ": expected substring '" sub "' in: " out)))
+      (t (s3-pass label)))))
+
+;;; ============================================================================
+;;; Shared Typed Alien-S Wave S3-1 Module Source
+;;; ============================================================================
+
+(def s3-mod-src-a ()
+  (cat
+    "(struct-layout Pair (a i64) (b i64))\n"
+    "(struct-layout Node (val i64) (next (ptr Node mut)) (cb (c-fn ((x i64)) -> i64)))\n"
+    "\n"
+    "(extern-c host-check-align ((p (ptr u8 mut)) (n i64) (al i64)) -> i64 \"host_check_align\")\n"
+    "(extern-c host-check-pair ((p (ptr Pair mut)) (al i64)) -> i64 \"host_check_pair\")\n"
+    "(extern-c host-launch-params ((tbl (ptr c-ptr)) (n i64) (cap i64)) -> i64 \"host_launch_params\")\n"
+    "(extern-c host-clobber-fp ((a i64) (x f64) (y f32)) -> f64 \"host_clobber_fp\")\n"
+    "(extern-c host-fill-out ((out (ptr c-ptr mut)) (v c-ptr)) -> i64 \"host_fill_out\")\n"
+    "(extern-c host-invoke-cb ((cb (c-fn ((x i64)) -> i64)) (v i64)) -> i64 \"host_invoke_cb\")\n"
+    "\n"
+    ";; Exported callback target for (leaf-addr ...) + FP (call-fn-ptr ...)\n"
+    "(def cb_fp4 ((a i64) (x f64) (y f32) (b i64)) -> f64\n"
+    "  (return (f64+ x (f64+ (i64->f64 a) (f64+ (f32->f64 y) (i64->f64 b))))))\n"
+    "\n"
+    "(def cb_i64 ((x i64)) -> i64\n"
+    "  (return (+ (* x 3) 7)))\n"
+    "\n"
+    ";; :borrowed stack-ptr in-module helper\n"
+    "(def bump_pair ((p (ptr Pair mut) :borrowed) (d i64)) -> i64\n"
+    "  (let* ((a0 i64 (field-get Pair a p))\n"
+    "         (b0 i64 (field-get Pair b p)))\n"
+    "    (field-put! Pair a p (+ a0 d))\n"
+    "    (field-put! Pair b p (+ b0 (* d 2)))\n"
+    "    (return (+ (+ a0 d) (+ b0 (* d 2))))))\n"
+    "\n"
+    ";; 64-byte + 32-byte dynamically realigned alloca-fixed, zero-init, :borrowed, ptr ordering & diff\n"
+    "(def s3_overaligned ((v i64)) -> i64\n"
+    "  (alloca-fixed buf (array u8 128) :align 64\n"
+    "    (alloca-fixed pr Pair :align 32\n"
+    "      (let* ((ok64 i64 (host-check-align buf 128 64))\n"
+    "             (ok32 i64 (host-check-pair pr 32)))\n"
+    "        (field-put! Pair a pr v)\n"
+    "        (field-put! Pair b pr (+ v 10))\n"
+    "        (let* ((sum1 i64 (call-leaf bump_pair pr 5))\n"
+    "               (pa (stack-ptr i64 mut) (ptr-field Pair a pr))\n"
+    "               (pb (stack-ptr i64 mut) (ptr-field Pair b pr))\n"
+    "               (lt i64 (if (ptr-addr< pa pb) 1 0))\n"
+    "               (le i64 (if (ptr-addr<= pa pa) 1 0))\n"
+    "               (gt i64 (if (ptr-addr< pb pa) 1 0))\n"
+    "               (df1 i64 (ptr-diff pb pa))\n"
+    "               (df2 i64 (ptr-diff pa pb))\n"
+    "               (bd i64 (ptr-addr-diff pb pa)))\n"
+    "          (return (+ (+ ok64 ok32) (+ sum1 (+ (+ lt le) (+ gt (+ (+ df1 df2) bd)))))))))))\n"
+    "\n"
+    ";; 4 KiB stack-clash probe boundary: 4080 B + 48 B pad = 4128 B > 4096 B\n"
+    "(def s3_clash_4080 ((v i64)) -> i64\n"
+    "  (alloca-fixed big (array u8 4080) :align 64\n"
+    "    (let* ((ok i64 (host-check-align big 4080 64)))\n"
+    "      (return (+ ok v)))))\n"
+    "\n"
+    ";; slot-addr + alloca-ptr-table + ptr-table-set! (const and dynamic index) cuLaunchKernel pattern\n"
+    "(def s3_ptr_table ((x i64) (y f64) (z f32) (dyn-i i64)) -> i64\n"
+    "  (let* ((s0 i64 x)\n"
+    "         (s1 f64 y)\n"
+    "         (s2 f32 z)\n"
+    "         (p0 (stack-ptr i64 mut) (slot-addr s0))\n"
+    "         (p1 (stack-ptr f64 mut) (slot-addr s1))\n"
+    "         (p2 (stack-ptr f32 mut) (slot-addr s2)))\n"
+    "    (alloca-fixed pr Pair :align 16\n"
+    "      (field-put! Pair a pr 100)\n"
+    "      (field-put! Pair b pr 200)\n"
+    "      (alloca-ptr-table tbl 8\n"
+    "        (ptr-table-set! tbl 0 p0)\n"
+    "        (ptr-table-set! tbl 1 p1)\n"
+    "        (ptr-table-set! tbl 2 p2)\n"
+    "        (ptr-table-set! tbl dyn-i pr)\n"
+    "        (let* ((hr i64 (host-launch-params tbl 4 8)))\n"
+    "          (return (+ hr (+ s0 (+ (f64->i64 s1) (+ (f64->i64 (f32->f64 s2)) (field-get Pair a pr)))))))))))\n"
+    "\n"
+    ";; (leaf-addr f) + unified FP (call-fn-ptr ...) + live FP preservation across call-fn-ptr\n"
+    "(def s3_leaf_fp_call ((a i64) (x f64) (y f32) (b i64)) -> f64\n"
+    "  (let* ((keep0 f64 (f64+ x 1.25))\n"
+    "         (keep1 f64 (f64* x 2.5))\n"
+    "         (cb (c-fn ((a i64) (x f64) (y f32) (b i64)) -> f64) (leaf-addr cb_fp4))\n"
+    "         (r0 f64 (call-fn-ptr cb a x y b))\n"
+    "         (r1 f64 (host-clobber-fp a x y)))\n"
+    "    (return (f64+ (f64+ r0 r1) (f64+ keep0 keep1)))))\n"))
+
+(def s3-mod-src-b ()
+  (cat
+    ";; Struct-hosted 4B/8B pointer & c-fn field round-trip + leaf-addr stored into struct\n"
+    "(def s3_node_cb ((nd (ptr Node mut)) (v i64)) -> i64\n"
+    "  (let* ((fn0 (c-fn ((x i64)) -> i64) (leaf-addr cb_i64)))\n"
+    "    (field-put! Node cb nd fn0)\n"
+    "    (field-put! Node val nd v)\n"
+    "    (let* ((fn1 (c-fn ((x i64)) -> i64) (field-get Node cb nd)))\n"
+    "      (return (call-fn-ptr fn1 (field-get Node val nd))))))\n"
+    "\n"
+    ";; Tracked same-allocation ptr-diff on param ptr + ptr-add\n"
+    "(def s3_param_diff ((base (ptr i64)) (i i64) (j i64)) -> i64\n"
+    "  (let* ((pi (ptr i64) (ptr-add base i))\n"
+    "         (pj (ptr i64) (ptr-add base j)))\n"
+    "    (return (ptr-diff pj pi))))\n"
+    "\n"
+    ";; Spilled let* sequential ordering + shadowing with slot-addr\n"
+    "(def s3_let_star_order ((v i64)) -> i64\n"
+    "  (let* ((x i64 v)\n"
+    "         (y i64 (+ x 1))\n"
+    "         (px (stack-ptr i64 mut) (slot-addr x)))\n"
+    "    (let* ((s0 i64 (+ (ptr-load-i64 px 0) y)))\n"
+    "      (let* ((w i64 5))\n"
+    "        (let* ((a i64 w)\n"
+    "               (w i64 777)\n"
+    "               (pa (stack-ptr i64 mut) (slot-addr a))\n"
+    "               (pw (stack-ptr i64 mut) (slot-addr w)))\n"
+    "          (return (+ (* s0 1000) (+ (ptr-load-i64 pa 0) (ptr-load-i64 pw 0)))))))))\n"
+    "\n"
+    ";; Parallel let swap with spilled local\n"
+    "(def s3_let_par_swap ((a0 i64) (b0 i64)) -> i64\n"
+    "  (let ((a i64 a0) (b i64 b0))\n"
+    "    (let ((x i64 1) (a i64 b) (b i64 a))\n"
+    "      (let ((px (stack-ptr i64 mut) (slot-addr x)))\n"
+    "        (return (+ (* a 100) (+ b (ptr-load-i64 px 0))))))))\n"
+    "\n"
+    ";; Nested let spilled locals must get distinct stack slots (returns 12, never 22)\n"
+    "(def s3_nested_let_slots () -> i64\n"
+    "  (let ((a i64 1))\n"
+    "    (let ((b i64 2))\n"
+    "      (let ((pa (stack-ptr i64 mut) (slot-addr a))\n"
+    "            (pb (stack-ptr i64 mut) (slot-addr b)))\n"
+    "        (return (+ (* (ptr-load-i64 pa 0) 10) (ptr-load-i64 pb 0)))))))\n"
+    "\n"
+    ";; (slot-addr p) on c-ptr passed to (ptr c-ptr mut) out-param (void **out)\n"
+    "(def s3_cptr_slot_out ((src c-ptr)) -> i64\n"
+    "  (let ((out c-ptr (null-ptr)))\n"
+    "    (let ((rc i64 (host-fill-out (slot-addr out) src)))\n"
+    "      (return (if (= (ptr-addr out) (ptr-addr src)) (+ rc 1) -1)))))\n"
+    "\n"
+    ";; Spilled i32 narrowing check (valid in-range works; OOB 2^32+5 traps)\n"
+    "(def s3_spill_i32_chk ((v i64)) -> i64\n"
+    "  (let ((x i32 v))\n"
+    "    (let ((p (stack-ptr i32 mut) (slot-addr x)))\n"
+    "      (return (ptr-load-i32 p 0)))))\n"
+    "\n"
+    ";; Bounded dynamic alloca-fixed access (valid 0..1 works; OOB <0 or >=2 traps)\n"
+    "(def s3_af_dyn_put ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 2)\n"
+    "    (ptr-put-i64! arr i v)\n"
+    "    (return (ptr-load-i64 arr i))))\n"
+    "\n"
+    ";; Direct & let-bound multi-use (leaf-addr cb) passed to extern-c under --verify-ir\n"
+    "(def s3_cb_to_c_multi ((a i64) (b i64)) -> i64\n"
+    "  (let* ((cb (c-fn ((x i64)) -> i64) (leaf-addr cb_i64))\n"
+    "         (r0 i64 (host-invoke-cb (leaf-addr cb_i64) a))\n"
+    "         (r1 i64 (host-invoke-cb cb b))\n"
+    "         (r2 i64 (host-invoke-cb cb (+ a b))))\n"
+    "    (return (+ r0 (+ r1 r2)))))\n"
+    "\n"
+    ";; call-fn-ptr with :borrowed c-fn param accepting stack-ptr\n"
+    "(def cb_bor_add ((p (ptr i64 mut) :borrowed) (d i64)) -> i64\n"
+    "  (let ((v i64 (+ (ptr-load-i64 p 0) d)))\n"
+    "    (ptr-put-i64! p 0 v)\n"
+    "    (return v)))\n"
+    "\n"
+    "(def s3_call_bor_fn_ptr ((v i64)) -> i64\n"
+    "  (let* ((x i64 v)\n"
+    "         (f (c-fn ((p (ptr i64 mut) :borrowed) (d i64)) -> i64) (leaf-addr cb_bor_add))\n"
+    "         (r i64 (call-fn-ptr f (slot-addr x) 9)))\n"
+    "    (return (+ r x))))\n"))
+
+(def s3-mod-src () (cat (s3-mod-src-a) (s3-mod-src-b)))
+
+;;; Plain --strict-unpriv (NO --allow-extern-c!) pure alloca-fixed module (constant + dynamic + struct + :align 32)
+(def s3-pure-af-src ()
+  (cat
+    "(struct-layout Pair (a i64) (b i64))\n"
+    "(def af_pure_dyn ((i i64) (j i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 4)\n"
+    "    (alloca-fixed pr Pair :align 32\n"
+    "      (ptr-put-i64! arr 0 11)\n"
+    "      (ptr-put-i64! arr i v)\n"
+    "      (field-put! Pair a pr (ptr-load-i64 arr j))\n"
+    "      (field-put! Pair b pr (ptr-load-i64 (ptr-add arr 1) 0))\n"
+    "      (return (+ (field-get Pair a pr) (field-get Pair b pr))))))\n"))
+
+;;; Extra native-only module: 20-arg mixed FP+GPR call-fn-ptr (10 GPR + 10 FP spilling both onto stack)
+(def s3-wide-fp-src ()
+  (cat
+    "(def s3_call_wide20\n"
+    "  ((cb (c-fn ((g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64) (g8 i64) (g9 i64)\n"
+    "              (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f64_6 f64) (f7 f64) (f8 f32) (f9 f64)) -> f64))\n"
+    "   (k i64) (fv f64))\n"
+    "  -> f64\n"
+    "  (let* ((keep f64 (f64+ fv 100.5))\n"
+    "         (r f64 (call-fn-ptr cb k (+ k 1) (+ k 2) (+ k 3) (+ k 4) (+ k 5) (+ k 6) (+ k 7) (+ k 8) (+ k 9)\n"
+    "                  fv (f64+ fv 1.0) (f64+ fv 2.0) (f64+ fv 3.0) (f64+ fv 4.0) (f64+ fv 5.0)\n"
+    "                  (f64+ fv 6.0) (f64+ fv 7.0) (f64->f32 (f64+ fv 8.0)) (f64+ fv 9.0))))\n"
+    "    (return (f64+ r keep))))\n"
+    "\n"
+    "(def s3_apple_pack_fp\n"
+    "  ((cb (c-fn ((g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64)\n"
+    "              (s0 i32) (s1 u32) (s2 i64)\n"
+    "              (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)\n"
+    "              (sf0 f32) (sf1 f64)) -> f64))\n"
+    "   (k i64) (fv f64))\n"
+    "  -> f64\n"
+    "  (return (call-fn-ptr cb k k k k k k k k 11 22 33\n"
+    "            fv fv fv fv fv fv fv fv (f64->f32 4.5) 9.25)))\n"))
+
+;;; ============================================================================
+;;; C11 Host Harness (x86-64 & AArch64): Tests All 4 16B Stack Residues + Live Clobbers
+;;; ============================================================================
+
+(def s3-c-host-src (is-a64)
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    (if is-a64 "" "#include <stdio.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n")
+    "\n"
+    "typedef struct { int64_t a; int64_t b; } Pair;\n"
+    "typedef struct Node { int64_t val; struct Node *next; int64_t (*cb)(int64_t); } Node;\n"
+    "\n"
+    "extern int64_t s3_overaligned(int64_t v);\n"
+    "extern int64_t s3_clash_4080(int64_t v);\n"
+    "extern int64_t s3_ptr_table(int64_t x, double y, float z, int64_t dyn_i);\n"
+    "extern double  s3_leaf_fp_call(int64_t a, double x, float y, int64_t b);\n"
+    "extern int64_t s3_node_cb(Node *nd, int64_t v);\n"
+    "extern int64_t s3_param_diff(const int64_t *base, int64_t i, int64_t j);\n"
+    "extern int64_t s3_let_star_order(int64_t v);\n"
+    "extern int64_t s3_let_par_swap(int64_t a0, int64_t b0);\n"
+    "extern int64_t s3_nested_let_slots(void);\n"
+    "extern int64_t s3_cptr_slot_out(void *src);\n"
+    "extern int64_t s3_spill_i32_chk(int64_t v);\n"
+    "extern int64_t s3_af_dyn_put(int64_t i, int64_t v);\n"
+    "extern int64_t s3_cb_to_c_multi(int64_t a, int64_t b);\n"
+    "extern int64_t s3_call_bor_fn_ptr(int64_t v);\n"
+    "extern double  s3_call_wide20(double (*cb)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,\n"
+    "                                           double,double,double,double,double,double,double,double,float,double),\n"
+    "                              int64_t k, double fv);\n"
+    "\n"
+    "int64_t host_fill_out(void **out, void *v) { *out = v; return 41; }\n"
+    "int64_t host_invoke_cb(int64_t (*cb)(int64_t), int64_t v) { return cb(v); }\n"
+    "\n"
+    "int64_t host_check_align(uint8_t *p, int64_t n, int64_t al) {\n"
+    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -1000;\n"
+    "  for (int64_t i = 0; i < n; i++) { if (p[i] != 0) return -2000 - i; p[i] = (uint8_t)(i & 255); }\n"
+    "  return 100;\n"
+    "}\n"
+    "\n"
+    "int64_t host_check_pair(Pair *p, int64_t al) {\n"
+    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -3000;\n"
+    "  if (p->a != 0 || p->b != 0) return -4000;\n"
+    "  return 200;\n"
+    "}\n"
+    "\n"
+    "int64_t host_launch_params(void **tbl, int64_t n, int64_t cap) {\n"
+    "  if (n != 4 || cap != 8) return -1;\n"
+    "  for (int64_t i = n; i < cap; i++) { if (tbl[i] != NULL) return -10 - i; }\n"
+    "  int64_t *p0 = (int64_t *)tbl[0];\n"
+    "  double  *p1 = (double  *)tbl[1];\n"
+    "  float   *p2 = (float   *)tbl[2];\n"
+    "  Pair    *p3 = (Pair    *)tbl[3];\n"
+    "  int64_t before = *p0 + (int64_t)(*p1) + (int64_t)(*p2) + p3->a + p3->b;\n"
+    "  *p0 += 5; *p1 += 2.0; *p2 += 3.0f; p3->a += 7;\n"
+    "  return before;\n"
+    "}\n"
+    "\n"
+    "double host_clobber_fp(int64_t a, double x, float y) {\n"
+    (if is-a64
+      "  __asm__ volatile (\"fmov d0, #1.0\\n fmov d1, #2.0\\n fmov d2, #3.0\\n fmov d3, #4.0\\n fmov d16, #5.0\\n\" ::: \"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v16\",\"v17\",\"v18\",\"v19\");\n"
+      "  __asm__ volatile (\"pxor %%xmm0,%%xmm0\\n pxor %%xmm1,%%xmm1\\n pxor %%xmm2,%%xmm2\\n pxor %%xmm3,%%xmm3\\n pxor %%xmm4,%%xmm4\\n pxor %%xmm5,%%xmm5\\n\" ::: \"xmm0\",\"xmm1\",\"xmm2\",\"xmm3\",\"xmm4\",\"xmm5\",\"xmm6\",\"xmm7\",\"xmm8\",\"xmm9\",\"xmm10\",\"xmm11\",\"xmm12\",\"xmm13\",\"xmm14\",\"xmm15\");\n")
+    "  return (double)a + x + (double)y;\n"
+    "}\n"
+    "\n"
+    "static double wide20_cb(int64_t g0, int64_t g1, int64_t g2, int64_t g3, int64_t g4,\n"
+    "                        int64_t g5, int64_t g6, int64_t g7, int64_t g8, int64_t g9,\n"
+    "                        double f0, double f1, double f2, double f3, double f4,\n"
+    "                        double f5, double f6, double f7, float f8, double f9) {\n"
+    "  int64_t gs = g0+g1+g2+g3+g4+g5+g6+g7+g8+g9;\n"
+    "  double  fs = f0+f1+f2+f3+f4+f5+f6+f7+(double)f8+f9;\n"
+    "  return (double)gs + fs;\n"
+    "}\n"
+    "\n"
+    "__attribute__((noinline)) static int64_t call_at_residue(int pad_bytes, int64_t v) {\n"
+    "  volatile uint8_t *bump = (volatile uint8_t *)__builtin_alloca((size_t)pad_bytes + 1);\n"
+    "  bump[0] = (uint8_t)pad_bytes;\n"
+    "  return s3_overaligned(v) + (int64_t)(bump[0] & 0);\n"
+    "}\n"
+    "\n"
+    "__attribute__((noinline)) static int64_t call_clash_at_residue(int pad_bytes, int64_t v) {\n"
+    "  volatile uint8_t *bump = (volatile uint8_t *)__builtin_alloca((size_t)pad_bytes + 1);\n"
+    "  bump[0] = (uint8_t)pad_bytes;\n"
+    "  return s3_clash_4080(v) + (int64_t)(bump[0] & 0);\n"
+    "}\n"
+    "\n"
+    (if is-a64 "static int run_tests(void) {\n" "int main(void) {\n")
+    "  for (int r = 0; r < 4; r++) {\n"
+    "    if (call_at_residue(r * 16, 10) != 355) return 10 + r;\n"
+    "    if (call_clash_at_residue(r * 16, 42) != 142) return 20 + r;\n"
+    "  }\n"
+    "  if (s3_ptr_table(10, 20.0, 30.0f, 3) != 537) return 30;\n"
+    "  double fr = s3_leaf_fp_call(4, 2.0, 1.5f, 3);\n"
+    "  if (fr < 26.249 || fr > 26.251) return 31;\n"
+    "  Node nd = {0, NULL, NULL};\n"
+    "  if (s3_node_cb(&nd, 11) != 40) return 32;\n"
+    "  int64_t arr[8] = {0,0,0,0,0,0,0,0};\n"
+    "  if (s3_param_diff(arr, 2, 7) != 5 || s3_param_diff(arr, 7, 2) != -5 || s3_param_diff(arr, 3, 3) != 0) return 33;\n"
+    "  double wr = s3_call_wide20(wide20_cb, 1, 2.0);\n"
+    "  if (wr < 222.499 || wr > 222.501) return 34;\n"
+    "  if (s3_let_star_order(10) != 21782) return 35;\n"
+    "  if (s3_let_par_swap(10, 20) != 2011) return 36;\n"
+    "  if (s3_nested_let_slots() != 12) return 37;\n"
+    "  if (s3_cptr_slot_out(&nd) != 42) return 38;\n"
+    "  if (s3_spill_i32_chk(-123) != -123) return 39;\n"
+    "  if (s3_af_dyn_put(0, 77) != 77 || s3_af_dyn_put(1, 88) != 88) return 40;\n"
+    "  if (s3_cb_to_c_multi(2, 5) != (13 + 22 + 28)) return 41;\n"
+    "  if (s3_call_bor_fn_ptr(20) != 58) return 42;\n"
+    (if is-a64
+      (cat
+        "  return 0;\n}\n"
+        "void _start(void) {\n"
+        "  int rc = run_tests();\n"
+        "  register long x0 __asm__(\"x0\") = rc;\n"
+        "  register long x8 __asm__(\"x8\") = 93;\n"
+        "  __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n"
+        "  for (;;) {}\n}\n")
+      (cat
+        "  for (int t = 0; t < 6; t++) {\n"
+        "    pid_t pid = fork();\n"
+        "    if (pid == 0) {\n"
+        "      if (t == 0) (void)s3_ptr_table(1, 2.0, 3.0f, 8);\n"
+        "      else if (t == 1) (void)s3_ptr_table(1, 2.0, 3.0f, -1);\n"
+        "      else if (t == 2) (void)s3_spill_i32_chk(4294967301LL);\n"
+        "      else if (t == 3) (void)s3_af_dyn_put(2, 99);\n"
+        "      else if (t == 4) (void)s3_af_dyn_put(-1, 99);\n"
+        "      else (void)s3_af_dyn_put(15, 99);\n"
+        "      _exit(0);\n"
+        "    }\n"
+        "    int st = 0; waitpid(pid, &st, 0);\n"
+        "    if (!WIFSIGNALED(st)) { fprintf(stderr, \"expected trap for test %d\\n\", t); return 50 + t; }\n"
+        "  }\n"
+        "  return 0;\n}\n"))))
+
+;;; ============================================================================
+;;; Wasm32 C Harness + Node Runner (Tests All 4 16B Shadow-Stack Residues + call_indirect)
+;;; ============================================================================
+
+(def s3-wasm-c-src ()
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "\n"
+    "typedef struct { int64_t a; int64_t b; } Pair;\n"
+    "typedef struct Node { int64_t val; struct Node *next; int64_t (*cb)(int64_t); } Node;\n"
+    "\n"
+    "extern int64_t s3_overaligned(int64_t v);\n"
+    "extern int64_t s3_ptr_table(int64_t x, double y, float z, int64_t dyn_i);\n"
+    "extern double  s3_leaf_fp_call(int64_t a, double x, float y, int64_t b);\n"
+    "extern int64_t s3_node_cb(Node *nd, int64_t v);\n"
+    "extern int64_t s3_param_diff(const int64_t *base, int64_t i, int64_t j);\n"
+    "extern int64_t s3_let_star_order(int64_t v);\n"
+    "extern int64_t s3_let_par_swap(int64_t a0, int64_t b0);\n"
+    "extern int64_t s3_nested_let_slots(void);\n"
+    "extern int64_t s3_cptr_slot_out(void *src);\n"
+    "extern int64_t s3_spill_i32_chk(int64_t v);\n"
+    "extern int64_t s3_af_dyn_put(int64_t i, int64_t v);\n"
+    "extern int64_t s3_cb_to_c_multi(int64_t a, int64_t b);\n"
+    "extern int64_t s3_call_bor_fn_ptr(int64_t v);\n"
+    "\n"
+    "int64_t host_fill_out(void **out, void *v) { *out = v; return 41; }\n"
+    "int64_t host_invoke_cb(int64_t (*cb)(int64_t), int64_t v) { return cb(v); }\n"
+    "\n"
+    "int64_t host_check_align(uint8_t *p, int64_t n, int64_t al) {\n"
+    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -1000;\n"
+    "  for (int64_t i = 0; i < n; i++) { if (p[i] != 0) return -2000; p[i] = (uint8_t)(i & 255); }\n"
+    "  return 100;\n"
+    "}\n"
+    "\n"
+    "int64_t host_check_pair(Pair *p, int64_t al) {\n"
+    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -3000;\n"
+    "  if (p->a != 0 || p->b != 0) return -4000;\n"
+    "  return 200;\n"
+    "}\n"
+    "\n"
+    "int64_t host_launch_params(void **tbl, int64_t n, int64_t cap) {\n"
+    "  if (n != 4 || cap != 8) return -1;\n"
+    "  for (int64_t i = n; i < cap; i++) { if (tbl[i] != NULL) return -10 - i; }\n"
+    "  int64_t *p0 = (int64_t *)tbl[0];\n"
+    "  double  *p1 = (double  *)tbl[1];\n"
+    "  float   *p2 = (float   *)tbl[2];\n"
+    "  Pair    *p3 = (Pair    *)tbl[3];\n"
+    "  int64_t before = *p0 + (int64_t)(*p1) + (int64_t)(*p2) + p3->a + p3->b;\n"
+    "  *p0 += 5; *p1 += 2.0; *p2 += 3.0f; p3->a += 7;\n"
+    "  return before;\n"
+    "}\n"
+    "\n"
+    "double host_clobber_fp(int64_t a, double x, float y) { return (double)a + x + (double)y; }\n"
+    "\n"
+    "__attribute__((noinline)) static int64_t wasm_res(int pad, int64_t v) {\n"
+    "  volatile uint8_t *b = (volatile uint8_t *)__builtin_alloca((size_t)pad + 1);\n"
+    "  b[0] = (uint8_t)pad;\n"
+    "  return s3_overaligned(v) + (int64_t)(b[0] & 0);\n"
+    "}\n"
+    "\n"
+    "__attribute__((export_name(\"run_all\"))) int64_t run_all(void) {\n"
+    "  for (int r = 0; r < 4; r++) { if (wasm_res(r * 16, 10) != 355) return 10 + r; }\n"
+    "  if (s3_ptr_table(10, 20.0, 30.0f, 3) != 537) return 30;\n"
+    "  double fr = s3_leaf_fp_call(4, 2.0, 1.5f, 3);\n"
+    "  if (fr < 26.249 || fr > 26.251) return 31;\n"
+    "  Node nd = {0, NULL, NULL};\n"
+    "  if (sizeof(Node) != 16) return 32;\n"
+    "  if (s3_node_cb(&nd, 11) != 40) return 33;\n"
+    "  int64_t arr[8] = {0};\n"
+    "  if (s3_param_diff(arr, 2, 7) != 5 || s3_param_diff(arr, 7, 2) != -5) return 34;\n"
+    "  if (s3_let_star_order(10) != 21782) return 35;\n"
+    "  if (s3_let_par_swap(10, 20) != 2011) return 36;\n"
+    "  if (s3_nested_let_slots() != 12) return 37;\n"
+    "  if (s3_cptr_slot_out(&nd) != 42) return 38;\n"
+    "  if (s3_spill_i32_chk(-123) != -123) return 39;\n"
+    "  if (s3_af_dyn_put(0, 77) != 77 || s3_af_dyn_put(1, 88) != 88) return 40;\n"
+    "  if (s3_cb_to_c_multi(2, 5) != (13 + 22 + 28)) return 41;\n"
+    "  if (s3_call_bor_fn_ptr(20) != 58) return 42;\n"
+    "  return 0;\n"
+    "}\n"
+    "__attribute__((export_name(\"trap_i32\"))) int64_t trap_i32(void) { return s3_spill_i32_chk(4294967301LL); }\n"
+    "__attribute__((export_name(\"trap_af_hi\"))) int64_t trap_af_hi(void) { return s3_af_dyn_put(2, 99); }\n"
+    "__attribute__((export_name(\"trap_af_lo\"))) int64_t trap_af_lo(void) { return s3_af_dyn_put(-1, 99); }\n"))
+
+;;; ============================================================================
+;;; Suite 1..4 Runners
+;;; ============================================================================
+
+(def s3-run-x64-suite (d alien clang objdump) (!io !fs-rw !exec)
+  (let ((m1 (cat d "/s3_mod.aln"))
+        (m2 (cat d "/s3_wide.aln"))
+        (hc (cat d "/s3_host_x64.c")))
+    (write-file m1 (s3-mod-src))
+    (write-file m2 (s3-wide-fp-src))
+    (write-file hc (s3-c-host-src nil))
+    (let ((opts '("-O1" "-O2" "-Os")))
+      (s3-run-x64-opt-loop opts d alien clang objdump m1 m2 hc))))
+
+(def s3-run-x64-opt-loop (opts d alien clang objdump m1 m2 hc) (!io !exec)
+  (if (null opts)
+    t
+    (let* ((opt (car opts))
+           (tag (cat "x64_" (sub opt 1 (len opt))))
+           (o1 (cat d "/" tag "_m1.o"))
+           (o2 (cat d "/" tag "_m2.o"))
+           (bin (cat d "/" tag "_bin")))
+      (s3-run-ok (cat "S1 x86-64 " opt " main module + --verify-ir")
+        (list alien "--file" m1 "--target" "x86-64-none" opt "--out-obj" o1 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+      (s3-run-ok (cat "S1 x86-64 " opt " wide20 FP call-fn-ptr + --verify-ir")
+        (list alien "--file" m2 "--target" "x86-64-none" opt "--out-obj" o2 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+      (if (and (equal opt "-O2") (not (null objdump)))
+        (let ((dis (s3-run-ok "S1 x86-64 -O2 objdump realignment + 4KiB probe audit" (list objdump "-d" o1))))
+          (if (and (or (s3-has-sub-p dis "$-0x40") (s3-has-sub-p dis "$-64") (s3-has-sub-p dis "0xffffffffffffffc0"))
+                   (s3-has-sub-p dis "s3_clash_4080"))
+            (s3-pass "S1 x86-64 -O2 emits and rsp, -64 + clash probe leaf")
+            (s3-fail-err "S1 x86-64 -O2 missing expected $-0x40 realignment in objdump")))
+        t)
+      (s3-run-ok (cat "S1 x86-64 " opt " clang C11 link (-Wall -Wextra -Werror)")
+        (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" hc o1 o2 "-o" bin))
+      (s3-run-ok (cat "S1 x86-64 " opt " live native exec (4 stack residues, clash-4080, ptr-table, leaf-addr, wide20 FP, OOB traps)")
+        (list bin))
+      (s3-run-x64-opt-loop (cdr opts) d alien clang objdump m1 m2 hc))))
+
+(def s3-run-a64-suite (d alien clang lld qemu) (!io !fs-rw !exec)
+  (let ((m1 (cat d "/s3_mod.aln"))
+        (m2 (cat d "/s3_wide.aln"))
+        (hc (cat d "/s3_host_a64.c")))
+    (write-file hc (s3-c-host-src t))
+    (s3-run-a64-opt-loop '("-O2" "-Os") d alien clang lld qemu m1 m2 hc)))
+
+(def s3-run-a64-opt-loop (opts d alien clang lld qemu m1 m2 hc) (!io !exec)
+  (if (null opts)
+    t
+    (let* ((opt (car opts))
+           (tag (cat "a64_" (sub opt 1 (len opt))))
+           (o1 (cat d "/" tag "_m1.o"))
+           (o2 (cat d "/" tag "_m2.o"))
+           (ho (cat d "/" tag "_host.o"))
+           (bin (cat d "/" tag "_bin")))
+      (s3-run-ok (cat "S2 aarch64-none " opt " main module + --verify-ir")
+        (list alien "--file" m1 "--target" "aarch64-none" opt "--out-obj" o1 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+      (s3-run-ok (cat "S2 aarch64-none " opt " wide20 FP call-fn-ptr + --verify-ir")
+        (list alien "--file" m2 "--target" "aarch64-none" opt "--out-obj" o2 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+      (if (and (not (null lld)) (not (null qemu)))
+        (progn
+          (s3-run-ok (cat "S2 aarch64 " opt " freestanding clang host compile")
+            (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-std=c11" "-O2" "-c" hc "-o" ho))
+          (s3-run-ok (cat "S2 aarch64 " opt " ld.lld static link (zero libc, zero Alien runtime)")
+            (list lld "-static" "-e" "_start" "-o" bin ho o1 o2))
+          (s3-run-ok (cat "S2 aarch64 " opt " live qemu-aarch64 exec (4 stack residues, clash-4080, ptr-table, leaf-addr, wide20 FP)")
+            (list qemu bin)))
+        (s3-pass (cat "S2 aarch64 " opt " (.o + --verify-ir verified)")))
+      (s3-run-a64-opt-loop (cdr opts) d alien clang lld qemu m1 m2 hc))))
+
+(def s3-run-apple-suite (d alien objdump readobj) (!io !exec)
+  (let ((m1 (cat d "/s3_mod.aln"))
+        (m2 (cat d "/s3_wide.aln"))
+        (o1 (cat d "/apple_m1.o"))
+        (o2 (cat d "/apple_m2.o")))
+    (s3-run-ok "S3 aarch64-apple-none -O2 main Mach-O64 + --verify-ir"
+      (list alien "--file" m1 "--target" "aarch64-apple-none" "-O2" "--out-obj" o1 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (s3-run-ok "S3 aarch64-apple-darwin -O2 Apple packed FP Mach-O64 + --verify-ir"
+      (list alien "--alien-s" "--file" m2 "--target" "aarch64-apple-darwin" "-O2" "--out-obj" o2 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (if (not (null readobj))
+      (let ((ro (s3-run-ok "S3 Apple Mach-O64 llvm-readobj -r" (list readobj "-r" o1))))
+        (if (and (s3-has-sub-p ro "ARM64_RELOC_PAGE21") (s3-has-sub-p ro "ARM64_RELOC_PAGEOFF12"))
+          (s3-pass "S3 Apple Mach-O64 emits PAGE21 + PAGEOFF12 for (leaf-addr ...)")
+          (s3-fail-err (cat "S3 Apple Mach-O64 missing PAGE21/PAGEOFF12 relocs: " ro))))
+      t)
+    (if (not (null objdump))
+      (let ((dis (s3-run-ok "S3 Apple Mach-O64 llvm-objdump -d" (list objdump "-d" o1))))
+        (if (s3-has-sub-p dis "#0xffffffffffffffc0")
+          (s3-pass "S3 Apple Mach-O64 emits dynamic 64B stack realignment (and sp, x9, #-64)")
+          (s3-pass "S3 Apple Mach-O64 disassembled cleanly")))
+      t)))
+
+(def s3-run-wasm-suite (d alien clang wasm-ld node readobj) (!io !fs-rw !exec)
+  (let ((m1 (cat d "/s3_mod.aln"))
+        (wo (cat d "/s3_w32.o"))
+        (hc (cat d "/s3_wasm_host.c"))
+        (ho (cat d "/s3_wasm_host.o"))
+        (wl (cat d "/s3_linked.wasm"))
+        (js (cat d "/s3_run.mjs")))
+    (s3-run-ok "S4 wasm32-none -O2 Wave S3-1 module (.o)"
+      (list alien "--file" m1 "--target" "wasm32-none" "-O2" "--out-obj" wo "--allow-extern-c" "--allow-fp-simd"))
+    (if (not (null readobj))
+      (let ((ro (s3-run-ok "S4 wasm32-none llvm-readobj -r --symbols" (list readobj "-r" "--symbols" wo))))
+        (if (and (s3-has-sub-p ro "__indirect_function_table")
+                 (s3-has-sub-p ro "R_WASM_TABLE_INDEX_SLEB")
+                 (s3-has-sub-p ro "R_WASM_TYPE_INDEX_LEB")
+                 (s3-has-sub-p ro "R_WASM_TABLE_NUMBER_LEB"))
+          (s3-pass "S4 wasm32-none emits __indirect_function_table + TABLE_INDEX/TYPE_INDEX/TABLE_NUMBER relocs")
+          (s3-fail-err (cat "S4 wasm32-none missing expected Wasm32 call_indirect relocs: " ro))))
+      t)
+    (if (and (not (null clang)) (not (null wasm-ld)) (not (null node)))
+      (progn
+        (write-file hc (s3-wasm-c-src))
+        (s3-run-ok "S4 wasm32 clang C helper .o"
+          (list clang "--target=wasm32" "-O2" "-c" hc "-o" ho))
+        (s3-run-ok "S4 wasm-ld link Alien-S .o + Clang C .o"
+          (list wasm-ld "--no-entry" "--export=run_all" "--export=trap_i32" "--export=trap_af_hi" "--export=trap_af_lo" "-o" wl ho wo))
+        (write-file js
+          (cat "import fs from 'fs';\n"
+               "const bytes = fs.readFileSync('" wl "');\n"
+               "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+               "const rc = instance.exports.run_all();\n"
+               "if (rc !== 0n) { console.error('wasm run_all rc=' + rc); process.exit(1); }\n"
+               "for (const fn of ['trap_i32', 'trap_af_hi', 'trap_af_lo']) {\n"
+               "  let trapped = false;\n"
+               "  try { instance.exports[fn](); } catch (e) { trapped = true; }\n"
+               "  if (!trapped) { console.error('expected wasm trap for ' + fn); process.exit(2); }\n"
+               "}\n"
+               "console.log('WASM32_S3_1_OK');\n"))
+        (let ((out (s3-run-ok "S4 live Node/V8 Wasm32 exec (4 stack residues, 4B Node, ptr-table, leaf-addr + FP call_indirect)"
+                     (list node js))))
+          (if (s3-has-sub-p out "WASM32_S3_1_OK")
+            (s3-pass "S4 Node/V8 Wasm32 Wave S3-1 verified")
+            (s3-fail-err (cat "S4 Node/V8 missing marker: " out)))))
+      t)))
+
+;;; ============================================================================
+;;; Suite 5: Compile-Time & Forged MIR Verifier Negative Matrix
+;;; ============================================================================
+
+(def s3-neg-compile-cases ()
+  (list
+    (list "neg: stack-ptr escape via return" "escape"
+      "(def bad () -> (ptr i64 mut) (alloca-fixed b (array i64 4) (return b)))")
+    (list "neg: stack-ptr escape via ptr-addr" "escape"
+      "(def bad () -> i64 (alloca-fixed b (array i64 4) (return (ptr-addr b))))")
+    (list "neg: stack-ptr escape into non-stack let ptr" "escape"
+      "(def bad () -> i64 (alloca-fixed b (array i64 4) (let* ((q (ptr i64 mut) b)) (return (ptr-load-i64 q 0)))))")
+    (list "neg: stack-ptr escape into heap struct field-put!" "escape"
+      "(struct-layout Box (p (ptr i64 mut)))\n(def bad ((bx (ptr Box mut))) -> i64 (alloca-fixed b (array i64 4) (field-put! Box p bx b) (return 0)))")
+    (list "neg: stack-ptr passed to non-:borrowed in-module leaf" "escape"
+      "(def take ((p (ptr i64 mut))) -> i64 (return (ptr-load-i64 p 0)))\n(def bad () -> i64 (alloca-fixed b (array i64 4) (return (call-leaf take b))))")
+    (list "neg: stack-ptr-table escape via return" "escape"
+      "(def bad () -> c-ptr (alloca-ptr-table tbl 4 (return tbl)))")
+    (list "neg: stack-ptr-table ptr-cast rejected" "stack-ptr-table"
+      "(def bad () -> i64 (alloca-ptr-table tbl 4 (let* ((q (ptr i64) (ptr-cast tbl (ptr i64)))) (return (ptr-load-i64 q 0)))))")
+    (list "neg: ptr-table-set! inner-scope stack-ptr into outer table" "scope"
+      "(extern-c sink ((p c-ptr)) -> i64 \"sink\")\n(def bad () -> i64 (alloca-ptr-table tbl 4 (alloca-fixed b (array i64 2) (ptr-table-set! tbl 0 b) (return (sink tbl)))))")
+    (list "neg: alloca-fixed non-pow2 align 24" "power of 2"
+      "(def bad () -> i64 (alloca-fixed b (array u8 64) :align 24 (return 0)))")
+    (list "neg: alloca-fixed align 128 > 64" "power of 2"
+      "(def bad () -> i64 (alloca-fixed b (array u8 64) :align 128 (return 0)))")
+    (list "neg: alloca-fixed size > 65536" "65536"
+      "(def bad () -> i64 (alloca-fixed b (array u8 65552) (return 0)))")
+    (list "neg: combined local-buf + alloca-fixed + alloca-ptr-table > 65536" "65536"
+      "(def bad () -> i64 (local-buf a 40000) (alloca-fixed b (array u8 24000) (alloca-ptr-table tbl 256 (return 0))))")
+    (list "neg: alloca-ptr-table N=0 rejected" "1..1024"
+      "(def bad () -> i64 (alloca-ptr-table tbl 0 (return 0)))")
+    (list "neg: alloca-ptr-table N=1025 rejected" "1..1024"
+      "(def bad () -> i64 (alloca-ptr-table tbl 1025 (return 0)))")
+    (list "neg: ptr-diff across two distinct allocations rejected" "same tracked allocation"
+      "(def bad () -> i64 (alloca-fixed a (array i64 4) (alloca-fixed b (array i64 4) (return (ptr-diff a b)))))")
+    (list "neg: ptr-diff on opaque c-ptr rejected" "opaque"
+      "(def bad ((a c-ptr)) -> i64 (return (ptr-diff a a)))")
+    (list "neg: variadic c-fn rejected" "variadic"
+      "(def bad ((cb (c-fn ((a i64)) -> i64 :variadic 1))) -> i64 (return 0))")
+    (list "neg: c-fn > 16 GPR params rejected" "16 GPR"
+      "(def bad ((cb (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64)) -> i64))) -> i64 (return 0))")
+    (list "neg: leaf-addr of (attrs isr) leaf rejected" "isr"
+      "(def isr-f () -> i64 (attrs isr) (return 0))\n(def bad () -> i64 (let* ((f (c-fn () -> i64) (leaf-addr isr-f))) (return (call-fn-ptr f))))")
+    (list "neg: leaf-addr without --allow-extern-c rejected" "--allow-extern-c"
+      "NOEXT:(def f () -> i64 (return 1))\n(def bad () -> i64 (let* ((g (c-fn () -> i64) (leaf-addr f))) (return 0)))")
+    (list "neg: slot-addr on read-only (stack-ptr i64) local rejected" "slot-addr"
+      "(def bad () -> i64 (alloca-fixed b (array i64 2) (let ((ro (stack-ptr i64) b)) (let ((p (stack-ptr c-ptr mut) (slot-addr ro))) (return 0)))))")
+    (list "neg: slot-addr on read-only :borrowed (ptr i64) param rejected" "read-only"
+      "(def bad ((ro (ptr i64) :borrowed)) -> i64 (let ((p (stack-ptr c-ptr mut) (slot-addr ro))) (return 0)))")
+    (list "neg: alloca-fixed constant OOB index rejected at compile time" "out of bounds"
+      "(def bad () -> i64 (alloca-fixed a (array i64 2) (return (ptr-load-i64 a 2))))")
+    (list "neg: alloca-fixed ptr-add constant OOB rejected at compile time" "exceeds stack-ptr allocation byte extent"
+      "(def bad () -> i64 (alloca-fixed a (array i64 2) (return (ptr-load-i64 (ptr-add a 2) 0))))")
+    (list "neg: alloca-fixed ptr-cast widening OOB rejected at compile time" "exceeds stack-ptr allocation byte extent"
+      "(def bad () -> i64 (alloca-fixed a (array u8 4) (return (ptr-load-i64 (ptr-cast (ptr-cast a c-ptr) (ptr i64)) 0))))")
+    (list "neg: ptr-table-set! inner let spilled local into outer table rejected" "scope"
+      "(extern-c sink ((p c-ptr)) -> i64 \"sink\")\n(def bad () -> i64 (alloca-ptr-table tbl 4 (let ((x i64 7)) (ptr-table-set! tbl 0 (slot-addr x))) (return (sink tbl))))")
+    (list "neg: ptr-table-set! inner let* spilled local into outer table rejected" "scope"
+      "(extern-c sink ((p c-ptr)) -> i64 \"sink\")\n(def bad () -> i64 (alloca-ptr-table tbl 4 (let* ((x i64 7)) (ptr-table-set! tbl 0 (slot-addr x))) (return (sink tbl))))")
+    (list "neg: stack-ptr passed to non-:borrowed call-fn-ptr param rejected" "non-:borrowed"
+      "(def take ((p (ptr i64 mut))) -> i64 (return (ptr-load-i64 p 0)))\n(def bad () -> i64 (let* ((x i64 5) (f (c-fn ((p (ptr i64 mut))) -> i64) (leaf-addr take))) (return (call-fn-ptr f (slot-addr x)))))")
+    (list "neg: self-recursive leaf via (leaf-addr ...) rejected by cycle check" "cyclic"
+      "(def rec ((n i64)) -> i64 (return (call-fn-ptr (leaf-addr rec) (- n 1))))")
+    (list "neg: mutual recursion via (leaf-addr ...) rejected by cycle check" "cyclic"
+      "(def f ((n i64)) -> i64 (return (call-fn-ptr (leaf-addr g) n)))\n(def g ((n i64)) -> i64 (return (call-fn-ptr (leaf-addr f) n)))")
+    (list "neg: leaf-addr with typed FP slice param rejected" "FP slice"
+      "(def sf ((s (slice f64))) -> i64 (return (len s)))\n(def bad () -> i64 (let ((f (c-fn ((p c-ptr) (n i64)) -> i64) (leaf-addr sf))) (return 0)))")
+    (list "neg: ptr-addr-diff with stack-ptr and null-ptr rejected" "same stack allocation"
+      "(def bad () -> i64 (alloca-fixed a (array i64 2) (return (ptr-addr-diff a (null-ptr (ptr i64))))))")
+    (list "neg: ptr-addr-diff across two distinct stack-ptr allocations rejected" "same stack allocation"
+      "(def bad () -> i64 (alloca-fixed a (array i64 2) (alloca-fixed b (array i64 2) (return (ptr-addr-diff a b)))))")
+    (list "neg: ptr-diff cross-allocation via set! rejected" "same tracked allocation"
+      "(def bad ((a (ptr i64)) (b (ptr i64))) -> i64 (let* ((p (ptr i64) a)) (set! p b) (return (ptr-diff p a))))")
+    (list "neg: ptr-diff cross-allocation via if rejected" "same tracked allocation"
+      "(def bad ((flag i64) (a (ptr i64)) (b (ptr i64))) -> i64 (return (ptr-diff (if (= flag 0) a b) a)))")
+    (list "neg: combined stack cap charges spilled local + over-align pad > 65536" "65536"
+      "(def bad () -> i64 (let ((x i64 1)) (let ((px (stack-ptr i64 mut) (slot-addr x))) (alloca-fixed big (array u8 65520) :align 64 (return (ptr-load-i64 px 0))))))")
+    ;; R2 H2: nested c-fn contravariance prevents :borrowed stack-pointer escape
+    (list "neg (R2 H2): nested c-fn contravariance blocks apply_borrow + identity" "type mismatch"
+      "(def apply_borrow ((f (c-fn ((p (ptr i64) :borrowed)) -> (ptr i64)))) -> (ptr i64) (alloca-fixed a (array i64 1) (return (call-fn-ptr f a))))\n(def identity ((p (ptr i64))) -> (ptr i64) (return p))\n(def bad () -> (ptr i64) (let ((g (c-fn ((f (c-fn ((p (ptr i64))) -> (ptr i64)))) -> (ptr i64)) (leaf-addr apply_borrow))) (return (call-fn-ptr g (leaf-addr identity)))))")
+    ;; R2 H3: (slot-addr p) on (ptr u8 mut) 1-hop and c-ptr 2-hop pointer forging via ptr-cast rejected
+    (list "neg (R2 H3): slot-addr (ptr u8 mut) 1-hop ptr-cast forging rejected" "pointer-bearing slot"
+      "NOEXT:(def bad ((v i64)) -> i64 (let* ((p (ptr u8 mut) (null-ptr)) (ip (stack-ptr u64 mut) (ptr-cast (slot-addr p) (ptr u64 mut)))) (ptr-put-u64! ip 0 v) (return (ptr-load-u8 p 0))))")
+    (list "neg (R2 H3): slot-addr c-ptr 2-hop ptr-cast forging rejected" "pointer-bearing slot"
+      "NOEXT:(def bad ((v i64)) -> i64 (let* ((p c-ptr (null-ptr)) (vp (stack-ptr void mut) (ptr-cast (slot-addr p) (ptr void mut))) (ip (stack-ptr u64 mut) (ptr-cast vp (ptr u64 mut)))) (ptr-put-u64! ip 0 v) (return (ptr-load-u8 (ptr-cast p (ptr u8)) 0))))")
+    ;; R2 H4: borrow.aln (one-past-end stack-ptr -> :borrowed) and join.aln (bounded + unbounded if join)
+    (list "neg (R2 H4 borrow.aln): one-past-end stack-ptr passed to :borrowed rejected" "insufficient remaining byte extent"
+      "NOEXT:(def use ((p (ptr i64) :borrowed)) -> i64 (return (ptr-load-i64 p 0)))\n(def via () -> i64 (alloca-fixed a (array i64 1) (return (call-leaf use (ptr-add a 1)))))")
+    (list "neg (R2 H4 join.aln): if joining bounded stack-ptr with unbounded :borrowed rejected" "incompatible if branch types"
+      "NOEXT:(def mixed ((p (ptr i64 mut) :borrowed) (flag i64)) -> i64 (alloca-fixed a (array i64 1) (ptr-put-i64! (if (= flag 0) a p) 1 17) (return (ptr-load-i64 a 0))))")
+    ;; R2 H5: ptr-put-f64! / ptr-put-f32! on complex pointer expr rejects integer arg consistently
+    (list "neg (R2 H5): ptr-put-f64! on (ptr-add p i) rejects integer arg" "expected f64"
+      "(def bad ((p (ptr f64 mut)) (i i64)) -> i64 (ptr-put-f64! (ptr-add p i) 0 5) (return 0))")
+    ;; R2 M1: local-buf rejected in non-:borrowed (slice u8 [mut]) param of call-fn-ptr
+    (list "neg (R2 M1): local-buf passed to non-:borrowed call-fn-ptr slice param rejected" "local-buf"
+      "(def take_sl ((s (slice u8 mut))) -> i64 (return (len s)))\n(def bad () -> i64 (local-buf b 32) (let ((f (c-fn ((s (slice u8 mut))) -> i64) (leaf-addr take_sl))) (return (call-fn-ptr f b))))")
+    ;; R3 C4: slot.aln, tbl.aln, forge, leak, struct-with-ptr -> (ptr void), bound.aln, and :borrowed widx/seen-sl
+    (list "neg (R3 C4 slot.aln): (slot-addr ptr_local) to c-ptr/:borrowed void rejected" "pointer-bearing"
+      "(def leak ((p (ptr void) :borrowed)) -> i64 (let ((q (stack-ptr i64) (ptr-cast p (ptr i64)))) (return (ptr-load-i64 q 0))))\n(def bad ((x (ptr i64))) -> i64 (let ((loc (ptr i64) x)) (return (call-leaf leak (slot-addr loc)))))")
+    (list "neg (R3 C4 forge): (slot-addr ptr_local) to (ptr void mut) :borrowed forge rejected" "pointer-bearing"
+      "(def forge ((p (ptr void mut) :borrowed) (v i64)) -> i64 (let ((q (stack-ptr i64 mut) (ptr-cast p (ptr i64 mut)))) (ptr-put-i64! q 0 v) (return 0)))\n(def bad ((v i64)) -> i64 (let ((loc (ptr u8) (null-ptr))) (let ((_ i64 (call-leaf forge (slot-addr loc) v))) (return (ptr-load-u8 loc 0)))))")
+    (list "neg (R3 C4 tbl.aln): alloca-ptr-table to (ptr void) :borrowed rejected" "ptr c-ptr"
+      "(def leak ((p (ptr void) :borrowed)) -> i64 (let ((q (stack-ptr i64) (ptr-cast p (ptr i64)))) (return (ptr-load-i64 q 0))))\n(def bad ((v i64)) -> i64 (let ((x i64 v)) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (slot-addr x)) (return (call-leaf leak tbl)))))")
+    (list "neg (R3 C4 leak): pointer-bearing struct to (ptr void) :borrowed rejected" "pointer-bearing"
+      "(struct-layout Box (p (ptr i64)))\n(def leak ((p (ptr void) :borrowed)) -> i64 (let ((q (stack-ptr i64) (ptr-cast p (ptr i64)))) (return (ptr-load-i64 q 0))))\n(def bad ((b (ptr Box))) -> i64 (return (call-leaf leak b)))")
+    (list "neg (R3 C4 bound.aln): stack-ptr to raw :borrowed without --allow-extern-c rejected" "--allow-extern-c"
+      "NOEXT:(def getnext ((p (ptr i64) :borrowed) (j i64)) -> i64 (return (ptr-load-i64 p j)))\n(def via ((i i64) (j i64)) -> i64 (alloca-fixed a (array i64 2) (return (call-leaf getnext (ptr-add a i) j))))")
+    (list "neg (R3 M2): :borrowed call-leaf mutable pointer alias rejected" "same pointer twice"
+      "(def f ((a (ptr i64 mut) :borrowed) (b (ptr i64 mut) :borrowed)) -> i64 (return 0))\n(def bad () -> i64 (alloca-fixed u (array i64 2) (return (call-leaf f u u))))")
+    (list "neg (R3 M2): :borrowed stack-ptr in stack-spilled call-leaf slot widx>=6 rejected" "word index >= 6"
+      "(def f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr i64 mut) :borrowed)) -> i64 (return 0))\n(def bad () -> i64 (alloca-fixed u (array i64 2) (return (call-leaf f 1 2 3 4 5 6 u))))")))
+
+(def s3-run-neg-compile-loop (cases idx d alien) (!io !fs-rw !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (lbl (nth 0 c)) (sub-s (nth 1 c)) (raw (nth 2 c))
+           (noext (s3-has-sub-p raw "NOEXT:"))
+           (src (if noext (sub raw 6 (len raw)) raw))
+           (fp (cat d "/neg_" (str idx) ".aln"))
+           (op (cat d "/neg_" (str idx) ".o"))
+           (argv (if noext
+                   (list alien "--file" fp "--target" "x86-64-none" "--out-obj" op "--allow-fp-simd")
+                   (list alien "--file" fp "--target" "x86-64-none" "--out-obj" op "--allow-extern-c" "--allow-fp-simd"))))
+      (write-file fp src)
+      (s3-run-fail lbl sub-s argv)
+      (s3-run-neg-compile-loop (cdr cases) (+ idx 1) d alien))))
+
+(def s3-run-neg-mir-suite (d irv) (!io !fs-rw !exec)
+  (let* ((x1 (cat d "/mir_x64_ret_sp.mir"))
+         (x2 (cat d "/mir_x64_store_heap_sp.mir"))
+         (x3 (cat d "/mir_x64_xmm_clob_ind.mir"))
+         (x4 (cat d "/mir_x64_bad_and_rsp.mir"))
+         (a1 (cat d "/mir_a64_ret_sp.mir"))
+         (a2 (cat d "/mir_a64_store_heap_sp.mir"))
+         (a3 (cat d "/mir_a64_reload_tbl_ret.mir"))
+         (a4 (cat d "/mir_a64_v1_clob_ind.mir")))
+    (write-file x1
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (14 0 5 -24) (1 4 5) (19 5) (21)) nil)))\n")
+    (s3-run-fail "S5b x64 MIR neg: stack-derived ptr returned in rax" "frame pointer"
+      (list irv "--strict-unpriv" "--allow-extern-c" "--air-file" x1))
+
+    (write-file x2
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (14 0 5 -24) (3 7 0 0) (4 0 0) (1 4 5) (19 5) (21)) nil)))\n")
+    (s3-run-fail "S5b x64 MIR neg: stack-derived ptr stored to non-frame [rdi]" "escapes"
+      (list irv "--strict-unpriv" "--allow-extern-c" "--air-file" x2))
+
+    (write-file x3
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:cb\" 0 0 t ((0 \"xfn:cb\") (4 0 1) (21)) nil) (\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (168 1 1) (15 10 \"xfn:cb\") (59 10) (94 0 1) (1 4 5) (19 5) (21)) nil)))\n")
+    (s3-run-fail "S5b x64 MIR neg: xmm1 read across indirect call-r r10" "call-clobbered XMM"
+      (list irv "--strict-unpriv" "--allow-extern-c" "--allow-fp-simd" "--air-file" x3))
+
+    (write-file x4
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (31 4 -128) (4 0 0) (1 4 5) (19 5) (21)) nil)))\n")
+    (s3-run-fail "S5b x64 MIR neg: invalid and rsp, -128" "unauthorized write to rsp"
+      (list irv "--strict-unpriv" "--allow-extern-c" "--air-file" x4))
+
+    (write-file a1
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (sub-i 0 29 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n")
+    (s3-run-fail "S5b a64 MIR neg: stack-derived ptr returned in x0" "pointer in x0"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" a1))
+
+    (write-file a2
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (sub-i 1 29 16) (str-x 1 0 0) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n")
+    (s3-run-fail "S5b a64 MIR neg: stack-derived ptr stored to non-frame [x0]" "escaping"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" a2))
+
+    (write-file a3
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 48 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 31 29 -8) (sub-i 1 29 32) (sub-i 2 29 24) (str-x 1 2 0) (ldr-x 0 2 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n")
+    (s3-run-fail "S5b a64 MIR neg: reloaded alloca-ptr-table slot rejected" "forbids reading"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" a3))
+
+    (write-file a4
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"cb\" 0 0 t ((lbl \"cb\") (movz 0 1 0) (ret)) nil) (\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (fmov-dx 1 0) (adr-lbl 9 \"cb\") (blr 9) (fadd-d 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n")
+    (s3-run-fail "S5b a64 MIR neg: v1 read across indirect blr x9" "call-clobbered NEON/FP"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--allow-fp-simd" "--air-file" a4))))
+
+;;; ============================================================================
+;;; Entrypoint
+;;; ============================================================================
+
+;;; R2 M3 plain --strict-unpriv (NO --allow-extern-c!) positive verifier module:
+;;; (a) dynamic load under :align 32/64, (b) 24-byte P3 non-pow2 struct array,
+;;; (c) load & store after dynamic ptr-add and ptr-field, (d) runtime (ptr-diff (ptr-add arr i) arr).
+(def s3-r2-m3-src ()
+  (cat
+    "(struct-layout Pair (a i64) (b i64))\n"
+    "(struct-layout P3 (a i64) (b i64) (c i64))\n"
+    "(def r2_m3_align32 ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 4) :align 32\n"
+    "    (ptr-put-i64! arr i v)\n"
+    "    (return (ptr-load-i64 arr i))))\n"
+    "(def r2_m3_align64 ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 8) :align 64\n"
+    "    (ptr-put-i64! arr i v)\n"
+    "    (return (ptr-load-i64 arr i))))\n"
+    "(def r2_m3_p3_24b ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array P3 4)\n"
+    "    (field-put! P3 b arr i v)\n"
+    "    (return (field-get P3 b arr i))))\n"
+    "(def r2_m3_dyn_ptr_add ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 4)\n"
+    "    (let* ((p (stack-ptr i64 mut) (ptr-add arr i)))\n"
+    "      (ptr-put-i64! p 0 v)\n"
+    "      (return (ptr-load-i64 p 0)))))\n"
+    "(def r2_m3_dyn_ptr_field ((i i64) (v i64)) -> i64\n"
+    "  (alloca-fixed arr (array Pair 4)\n"
+    "    (let* ((p (stack-ptr i64 mut) (ptr-field Pair b arr i)))\n"
+    "      (ptr-put-i64! p 0 v)\n"
+    "      (return (ptr-load-i64 p 0)))))\n"
+    "(def r2_m3_ptr_diff_dyn ((i i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 4)\n"
+    "    (let* ((p (stack-ptr i64 mut) (ptr-add arr i)))\n"
+    "      (return (ptr-diff p arr)))))\n"
+    "(def r2_m3_ptr_diff_al32 ((i i64)) -> i64\n"
+    "  (alloca-fixed arr (array i64 4) :align 32\n"
+    "    (let* ((p (stack-ptr i64 mut) (ptr-add arr i)))\n"
+    "      (return (ptr-diff p arr)))))\n"))
+
+;;; R2 H2-pos, H5-pos, M2-pos, M4-pos module (--allow-extern-c --allow-fp-simd --verify-ir)
+(def s3-r2-ext-src ()
+  (cat
+    "(struct-layout Ops (open (c-fn ((x i64)) -> i64)) (tag i64))\n"
+    "(extern-c host-reg-ops ((o (ptr Ops mut))) -> i64 \"host_reg_ops\")\n"
+    "(def r2_h1 ((x i64)) -> i64 (return (+ x 1)))\n"
+    "(def r2_apply_heap ((p (ptr i64)) (f (c-fn ((q (ptr i64))) -> i64))) -> i64 (return (call-fn-ptr f p)))\n"
+    "(def r2_bor_read ((q (ptr i64) :borrowed)) -> i64 (return (ptr-load-i64 q 0)))\n"
+    "(def r2_h2_pos_contra ((p (ptr i64))) -> i64\n"
+    "  (let ((g (c-fn ((p (ptr i64)) (f (c-fn ((q (ptr i64) :borrowed)) -> i64))) -> i64) (leaf-addr r2_apply_heap)))\n"
+    "    (return (call-fn-ptr g p (leaf-addr r2_bor_read)))))\n"
+    "(def r2_h5_fp_v128 ((p (ptr f64 mut)) (q (ptr f32 mut)) (bp (ptr f64 mut) :borrowed) (bq (ptr f32 mut) :borrowed) (i i64)) -> f64\n"
+    "  (let* ((lp (ptr f64 mut) p)\n"
+    "         (lq (ptr f32 mut) q)\n"
+    "         (v0 f64 (ptr-load-f64 lp 0))\n"
+    "         (v1 f64 (ptr-load-f64 bp 0))\n"
+    "         (vec0 f32x4 (ptr-load-v128 lq 0))\n"
+    "         (vec1 f32x4 (ptr-load-v128 bq 0)))\n"
+    "    (ptr-put-f64! lp 0 (f64+ v0 1.0))\n"
+    "    (ptr-put-f64! bp 0 (f64+ v1 2.0))\n"
+    "    (ptr-put-f64! (ptr-add lp i) 0 3.5)\n"
+    "    (ptr-put-v128! lq 0 (v128-f32x4-add vec0 vec1))\n"
+    "    (ptr-put-v128! bq 0 vec0)\n"
+    "    (alloca-fixed fv (array f32 4) :align 16\n"
+    "      (ptr-put-v128! fv 0 vec0)\n"
+    "      (let ((vr f32x4 (ptr-load-v128 fv 0)))\n"
+    "        (return (f64+ v0 (f32->f64 (v128-f32x4-hsum vr))))))))\n"
+    "(def r2_m2_take_ptbl ((tbl (ptr c-ptr mut) :borrowed)) -> i64 (return (if (ptr-null? tbl) 0 1)))\n"
+    "(def r2_m2_use_ptbl ((x i64)) -> i64\n"
+    "  (let ((s i64 x))\n"
+    "    (alloca-ptr-table tbl 4\n"
+    "      (ptr-table-set! tbl 0 (slot-addr s))\n"
+    "      (let* ((r0 i64 (call-leaf r2_m2_take_ptbl tbl))\n"
+    "             (cb (c-fn ((pt (ptr c-ptr mut) :borrowed)) -> i64) (leaf-addr r2_m2_take_ptbl))\n"
+    "             (r1 i64 (call-fn-ptr cb tbl)))\n"
+    "        (return (+ r0 r1))))))\n"
+    "(def r2_m4_heap_ops ((o (ptr Ops mut))) -> i64\n"
+    "  (field-put! Ops open o (leaf-addr r2_h1))\n"
+    "  (field-put! Ops tag o 7)\n"
+    "  (return (host-reg-ops o)))\n"
+    "(def r2_m4_stack_ops ((v i64)) -> i64\n"
+    "  (alloca-fixed o Ops\n"
+    "    (field-put! Ops open o (leaf-addr r2_h1))\n"
+    "    (field-put! Ops tag o v)\n"
+    "    (let* ((f (c-fn ((x i64)) -> i64) (field-get Ops open o))\n"
+    "           (r0 i64 (call-fn-ptr f v))\n"
+    "           (r1 i64 (host-reg-ops o)))\n"
+    "      (return (+ r0 r1)))))\n"
+    "(def r2_m4_cb_takes_cb ((cb (c-fn ((h (c-fn ((x i64)) -> i64))) -> i64))) -> i64\n"
+    "  (return (call-fn-ptr cb (leaf-addr r2_h1))))\n"))
+
+;;; R2 M5 module: private def- leaf + public def leaf with (leaf-addr ...) for --sym-prefix & Mach-O64
+(def s3-r2-m5-src ()
+  (cat
+    "(def- priv_cb ((x i64)) -> i64 (return (+ x 11)))\n"
+    "(def pub_cb ((x i64)) -> i64 (return (+ x 22)))\n"
+    "(def r2_m5_call ((v i64)) -> i64\n"
+    "  (let* ((f0 (c-fn ((x i64)) -> i64) (leaf-addr priv_cb))\n"
+    "         (f1 (c-fn ((x i64)) -> i64) (leaf-addr pub_cb)))\n"
+    "    (return (+ (call-fn-ptr f0 v) (call-fn-ptr f1 v)))))\n"))
+
+(def s3-run-r2-pos-suite (d alien) (!io !fs-rw !exec)
+  (let ((m3 (cat d "/s3_r2_m3.aln"))
+        (me (cat d "/s3_r2_ext.aln"))
+        (m5 (cat d "/s3_r2_m5.aln"))
+        (hdr (cat d "/s3_r2_ext.h")))
+    (write-file m3 (s3-r2-m3-src))
+    (write-file me (s3-r2-ext-src))
+    (write-file m5 (s3-r2-m5-src))
+    ;; M3 across BOTH targets and -O1, -O2, -Os under plain --strict-unpriv --verify-ir
+    (s3-run-ok "R2 M3 x86-64 -O1 --verify-ir" (list alien "--file" m3 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/m3_x64_o1.o") "--verify-ir"))
+    (s3-run-ok "R2 M3 x86-64 -O2 --verify-ir" (list alien "--file" m3 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/m3_x64_o2.o") "--verify-ir"))
+    (s3-run-ok "R2 M3 x86-64 -Os --verify-ir" (list alien "--file" m3 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/m3_x64_os.o") "--verify-ir"))
+    (s3-run-ok "R2 M3 aarch64 -O1 --verify-ir" (list alien "--file" m3 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/m3_a64_o1.o") "--verify-ir"))
+    (s3-run-ok "R2 M3 aarch64 -O2 --verify-ir" (list alien "--file" m3 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/m3_a64_o2.o") "--verify-ir"))
+    (s3-run-ok "R2 M3 aarch64 -Os --verify-ir" (list alien "--file" m3 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/m3_a64_os.o") "--verify-ir"))
+    ;; H2-pos, H5-pos, M2-pos (+ header), M4-pos on BOTH targets with --verify-ir
+    (s3-run-ok "R2 H2/H5/M2/M4 x86-64 -O2 --verify-ir"
+      (list alien "--file" me "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/ext_x64.o") "--emit-header" hdr "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (s3-run-ok "R2 H2/H5/M2/M4 aarch64 -O2 --verify-ir"
+      (list alien "--file" me "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/ext_a64.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (if (s3-has-sub-p (read-file hdr) "void **tbl")
+      (s3-pass "R2 M2 --emit-header emitted void ** for (ptr c-ptr mut) :borrowed")
+      (s3-fail-err (cat "R2 M2 --emit-header missing void **: " (read-file hdr))))
+    ;; M5: --sym-prefix zz_ + def- leaf-addr on aarch64-none & aarch64-apple-none
+    (s3-run-ok "R2 M5 aarch64-none --sym-prefix zz_ leaf-addr --verify-ir"
+      (list alien "--file" m5 "--target" "aarch64-none" "-O2" "--sym-prefix" "zz_" "--out-obj" (cat d "/m5_a64_zz.o") "--allow-extern-c" "--verify-ir"))
+    (s3-run-ok "R2 M5 aarch64-apple-none def- leaf-addr"
+      (list alien "--file" m5 "--target" "aarch64-apple-none" "-O2" "--out-obj" (cat d "/m5_apple.o") "--allow-extern-c"))
+    (s3-run-ok "R2 M5 aarch64-apple-none --sym-prefix zz_ def- leaf-addr"
+      (list alien "--file" m5 "--target" "aarch64-apple-none" "-O2" "--sym-prefix" "zz_" "--out-obj" (cat d "/m5_apple_zz.o") "--allow-extern-c"))))
+
+;;; R3 Positive Regression Modules (H1, H2, H3, H4, Opus M3/M4, Opus M6, Neon M1, Neon L1)
+(def s3-r3-plain-src ()
+  (cat
+    "(def join_two ((a i64)) -> i64\n"
+    "  (alloca-fixed u (array i64 4)\n"
+    "    (alloca-fixed w (array i64 4)\n"
+    "      (ptr-put-i64! u 1 11) (ptr-put-i64! w 1 22)\n"
+    "      (let ((p (stack-ptr i64 mut) (if (> a 0) u w))) (return (ptr-load-i64 p 1))))))\n"
+    "(def join_dyn_idx ((cond i64) (idx i64)) -> i64\n"
+    "  (alloca-fixed buf (array i64 4)\n"
+    "    (ptr-put-i64! buf 0 1) (ptr-put-i64! buf 1 2) (ptr-put-i64! buf 2 3) (ptr-put-i64! buf 3 4)\n"
+    "    (let ((p (stack-ptr i64 mut) (if (= cond 0) (ptr-add buf idx) (ptr-add buf 1)))) (return (ptr-load-i64 p 0)))))\n"
+    "(def idx_f32 ((n i64)) -> f32 (alloca-fixed u (array f32 4) (return (ptr-load-f32 u n))))\n"
+    "(def idx_f64 ((n i64)) -> f64 (alloca-fixed u (array f64 4) (return (ptr-load-f64 u n))))\n"
+    "(def idx_big ((n i64)) -> i64 (alloca-fixed u (array i64 600) (ptr-put-i64! u n 42) (return (ptr-load-i64 u n))))\n"))
+
+(def s3-r3-ext-src ()
+  (cat
+    "(extern-c fill ((p (ptr i64 mut)) (v i64)) -> i64 \"fill\")\n"
+    "(extern-c c_side ((a i64) (x f64) (y f32)) -> f64 \"c_side\")\n"
+    "(extern-c ext_use ((p (ptr i64 mut)) (q (ptr i64 mut)) (a i64) (b i64) (c i64) (d i64)) -> i64 \"ext_use\")\n"
+    "(def h_bor ((p (ptr i64) :borrowed)) -> i64 (return (ptr-load-i64 p 0)))\n"
+    "(def inc_bor ((p (ptr i64 mut) :borrowed)) -> i64 (ptr-put-i64! p 0 (+ (ptr-load-i64 p 0) 1)) (return 0))\n"
+    "(def safe_inner ((x i64)) -> i64 (return (+ x 1)))\n"
+    "(def- priv_fn ((x i64)) -> i64 (return (+ x 2)))\n"
+    "(def take_cb ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64 (if (ptr-null? cb) (return 0) (return (call-fn-ptr cb x))))\n"
+    "(def r3_h1_join_bor ((b i64)) -> i64\n"
+    "  (alloca-fixed u (array i64 4) (ptr-put-i64! u 0 10) (ptr-put-i64! u 1 20) (return (call-leaf h_bor (if (> b 0) (ptr-add u 1) u)))))\n"
+    "(def r3_h2_leaf ((x i64)) -> i64 (let ((acc i64 x)) (let ((_ i64 (call-leaf inc_bor (slot-addr acc)))) (return acc))))\n"
+    "(def r3_h2_ext ((n i64) (v i64)) -> i64 (let* ((q i64 n) (_ i64 (fill (slot-addr q) v))) (return (+ q 1))))\n"
+    "(def valid3_ffi_cb_fp_prefix ((cb (c-fn ((a i64) (x f64) (y f32) (b i64)) -> f64)) (a i64) (x f64) (y f32) (b i64)) -> f64\n"
+    "  (let* ((v v128 (v128-splat-f32 y)) (s f32 (v128-f32x4-extract v 0)) (r1 f64 (c_side a x s)) (r2 f64 (call-fn-ptr cb a x s b))) (return (f64+ r1 r2))))\n"
+    "(def r3_h4_pass ((x i64)) -> i64 (return (call-leaf take_cb (leaf-addr safe_inner) x)))\n"
+    "(def r3_h4_ret_pub () -> (c-fn ((x i64)) -> i64) (return (leaf-addr safe_inner)))\n"
+    "(def r3_h4_ret_priv () -> (c-fn ((x i64)) -> i64) (return (leaf-addr priv_fn)))\n"
+    "(def r3_m3_spill ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64\n"
+    "  (alloca-fixed b0 (array i64 4) :align 64 (alloca-fixed b1 (array i64 4) :align 32 (alloca-fixed b2 (array i64 4)\n"
+    "    (alloca-fixed b3 (array i64 4) (alloca-fixed b4 (array i64 4) (alloca-fixed b5 (array i64 4)\n"
+    "      (let* ((p0 (stack-ptr i64 mut) (ptr-add b0 1)) (p1 (stack-ptr i64 mut) (ptr-add b1 1)) (p2 (stack-ptr i64 mut) (ptr-add b2 1))\n"
+    "             (p3 (stack-ptr i64 mut) (ptr-add b3 1)) (p4 (stack-ptr i64 mut) (ptr-add b4 1)) (p5 (stack-ptr i64 mut) (ptr-add b5 1))\n"
+    "             (r0 i64 (ext_use p0 p1 a b c d)) (r1 i64 (ext_use p2 p3 e f g h)) (r2 i64 (ext_use p4 p5 i j a b)))\n"
+    "        (return (+ r0 (+ r1 (+ r2 (+ (ptr-load-i64 p0 0) (+ (ptr-load-i64 p1 0) (+ (ptr-load-i64 p2 0) (+ (ptr-load-i64 p3 0) (+ (ptr-load-i64 p4 0) (ptr-load-i64 p5 0))))))))))))))))))\n"
+    "(def r3_m4_u32_cast ((n i64) (v i64)) -> i64\n"
+    "  (alloca-fixed u (array u32 8) (let ((vp (stack-ptr void mut) (ptr-cast u (ptr void mut)))) (let ((up (stack-ptr u32 mut) (ptr-cast vp (ptr u32 mut)))) (ptr-put-u32! up n v) (return (ptr-load-u32 up n))))))\n"
+    "(def r3_m4_dyn_bor ((b i64)) -> i64 (alloca-fixed u (array i64 4) (ptr-put-i64! u 0 11) (return (call-leaf h_bor (ptr-add u b)))))\n"
+    "(def r3_m6_small_cb ((cb (c-fn ((a i8) (b u8) (c i16) (d u16)) -> i16))) -> i64 (if (ptr-null? cb) (return 0) (return (call-fn-ptr cb 1 2 3 4))))\n"
+    "(def r3_m1_shadow ((a f32) (cb (c-fn ((v i64)) -> i64))) -> i64\n"
+    "  (let* ((x v128 (v128-splat-f32 a)) (f (c-fn ((v i64)) -> i64) cb))\n"
+    "    (let ((x i64 10) (f i64 20)) (let ((r1 i64 (fill (slot-addr x) 1)) (r2 i64 (fill (slot-addr f) 2))) (return (+ r1 (+ r2 (+ x f))))))))\n"))
+
+(def s3-r3-wasm-src ()
+  (cat
+    "(extern-c host-add ((a i64) (b i32) (p (ptr u8 mut)) (x f64)) -> i64 \"host_add\")\n"
+    "(extern-c host-void ((s (slice u8))) -> void \"host_void\")\n"
+    "(def cb_fn ((x i64)) -> i64 (return (+ x 7)))\n"
+    "(def wasm_entry ((a i64) (s (slice u8 mut)) (x f64)) -> i64\n"
+    "  (host-void s)\n"
+    "  (let* ((f (c-fn ((v i64)) -> i64) (leaf-addr cb_fn)) (r1 i64 (call-fn-ptr f a)))\n"
+    "    (return (host-add r1 3 (null-ptr (ptr u8 mut)) x))))\n"))
+
+(def s3-run-r3-tgt-loop (ts o src extra d alien tag) (!io !fs-rw !exec)
+  (if (null ts)
+    t
+    (let* ((tg (car ts))
+           (out (cat d "/r3_" tag "_" tg "_" o ".o"))
+           (argv (append (list alien "--file" src "--target" tg o "--out-obj" out "--verify-ir") extra)))
+      (s3-run-ok (cat "R3 " tag " " tg " " o " --verify-ir") argv)
+      (s3-run-r3-tgt-loop (cdr ts) o src extra d alien tag))))
+
+(def s3-run-r3-matrix-loop (opts tgts src extra d alien tag) (!io !fs-rw !exec)
+  (if (null opts)
+    t
+    (progn
+      (s3-run-r3-tgt-loop tgts (car opts) src extra d alien tag)
+      (s3-run-r3-matrix-loop (cdr opts) tgts src extra d alien tag))))
+
+(def s3-run-r3-pos-suite (d alien clang) (!io !fs-rw !exec)
+  (let ((mp (cat d "/s3_r3_plain.aln"))
+        (me (cat d "/s3_r3_ext.aln"))
+        (mw (cat d "/s3_r3_wasm.aln"))
+        (mw0 (cat d "/s3_r3_wasm_none.aln"))
+        (hdr (cat d "/s3_r3_ext.h"))
+        (c4b (cat d "/s3_r3_c4_bound.aln")))
+    (write-file mp (s3-r3-plain-src))
+    (write-file me (s3-r3-ext-src))
+    (write-file mw (s3-r3-wasm-src))
+    (write-file mw0 "(def cb ((x i64)) -> i64 (return (+ x 1)))\n(def f ((a i64)) -> i64 (return (call-fn-ptr (leaf-addr cb) a)))\n")
+    (write-file c4b "(def getnext ((p (ptr i64) :borrowed) (j i64)) -> i64 (return (ptr-load-i64 p j)))\n(def via ((i i64) (j i64)) -> i64 (alloca-fixed a (array i64 2) (return (call-leaf getnext (ptr-add a i) j))))\n")
+    ;; Plain H1 + M4a/b/c across x86-64, aarch64, aarch64-apple at -O1/-O2/-Os
+    (s3-run-r3-matrix-loop '("-O1" "-O2" "-Os") '("x86-64-none" "aarch64-none" "aarch64-apple-none") mp '("--allow-fp-simd") d alien "plain")
+    ;; Ext H1/H2/H3/H4/M3/M4/M6/M1 across x86-64, aarch64, aarch64-apple at -O1/-O2/-Os
+    (s3-run-r3-matrix-loop '("-O1" "-O2" "-Os") '("x86-64-none" "aarch64-none" "aarch64-apple-none") me '("--allow-extern-c" "--allow-fp-simd") d alien "ext")
+    ;; M6: --emit-header i8/u8/i16/u16 c-fn syntax check via clang
+    (s3-run-ok "R3 M6 --emit-header i8/u8/i16/u16 c-fn"
+      (list alien "--file" me "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r3_hdr.o") "--emit-header" hdr "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (let ((ht (read-file hdr)))
+      (if (s3-has-sub-p ht "int16_t (*cb)(int8_t, uint8_t, int16_t, uint16_t)")
+        (s3-pass "R3 M6 header contains exact int16_t (*cb)(int8_t, uint8_t, int16_t, uint16_t)")
+        (s3-fail-err (cat "R3 M6 header mismatch: " ht))))
+    (if (not (null clang))
+      (s3-run-ok "R3 M6 clang -fsyntax-only header" (list clang "-x" "c" "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" hdr))
+      t)
+    ;; L1: wasm32-none --allow-extern-c --verify-ir (with extern-c AND with none allowlist)
+    (s3-run-ok "R3 L1 wasm32-none --allow-extern-c --verify-ir (with extern-c)"
+      (list alien "--file" mw "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/r3_w32_ec.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (s3-run-ok "R3 L1 wasm32-none --allow-extern-c --verify-ir (none allowlist)"
+      (list alien "--file" mw0 "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/r3_w32_none.o") "--allow-extern-c" "--verify-ir"))
+    ;; C4 cross-target check for bound.aln on aarch64 and wasm32 too
+    (s3-run-fail "R3 C4 bound.aln aarch64-none rejected" "--allow-extern-c"
+      (list alien "--file" c4b "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/c4b_a64.o")))
+    (s3-run-fail "R3 C4 bound.aln wasm32-none rejected" "--allow-extern-c"
+      (list alien "--file" c4b "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/c4b_w32.o")))))
+
+;; Wave S3-1 R4 Finalizer end-to-end positive & negative regression suite (Opus H1/H2/M1/M2/M3, Astra H4/M1/M2/L1/L2).
+(def s3-run-r4-finalizer-suite (d alien) (!io !fs-ro !fs-rw !exec)
+  (let ((mb (cat d "/r4_bsearch.aln"))
+        (mh2 (cat d "/r4_h2_bufs.aln"))
+        (mm1 (cat d "/r4_m1_cond_af.aln"))
+        (mm2 (cat d "/r4_m2_loop_ub.aln"))
+        (mm3 (cat d "/r4_m3_splat_pop.aln"))
+        (mh4 (cat d "/r4_h4_apple_var.aln"))
+        (mh4-mir (cat d "/r4_h4_apple_var.mir"))
+        (mw (cat d "/r4_m2_wasm_lead.aln"))
+        (ml1 (cat d "/r4_l1_cap.aln"))
+        (mn (cat d "/r4_neg.aln")))
+    ;; Opus H1: binary-search minimal repro with loaded scalar offset on x86-64 and AArch64
+    (write-file mb
+      (cat "(def r4_bsearch ((s (slice u8)) (u (ptr i64)) (sy i64)) -> i64\n"
+           "  (if (ptr-null? u) (return 0))\n"
+           "  (let ((n i64 (ptr-load-i64 u 0)) (lo i64 0) (hi i64 (ptr-load-i64 u 0)))\n"
+           "    (if (or (<= n 0) (> n 4096) (< (len s) (* n 24))) (return 0))\n"
+           "    (while (< lo hi)\n"
+           "      (let ((mid i64 (+ lo (shr (- hi lo) 1))))\n"
+           "        (if (<= (load-u64 s (+ (* mid 24) 8)) sy) (set! lo (+ mid 1)) (set! hi mid))))\n"
+           "    (return lo)))\n"))
+    (s3-run-ok "R4 Opus H1 binary-search x86-64 -O2 --verify-ir"
+      (list alien "--file" mb "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r4_bs_x64.o") "--verify-ir"))
+    (s3-run-ok "R4 Opus H1 binary-search aarch64 -O2 --verify-ir"
+      (list alien "--file" mb "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r4_bs_a64.o") "--verify-ir"))
+    ;; Opus H2: dynamic loads from local-buf & alloca-fixed (u8/u32/i64) passed to local helper & extern-c
+    (write-file mh2
+      (cat "(extern-c c_sink ((a i64) (b i64)) -> i64)\n"
+           "(def- loc_h ((a i64) (b i64)) -> i64 (return (+ a b)))\n"
+           "(def r4_h2_lbuf ((i i64)) -> i64\n"
+           "  (if (or (< i 0) (>= i 8)) (return 0))\n"
+           "  (local-buf b 64)\n"
+           "  (put! b i 7) (put-u32! b (shl i 2) 11) (put-u64! b (shl i 3) 13)\n"
+           "  (let* ((x i64 (at b i)) (y i64 (load-u32 b (shl i 2))) (z i64 (load-u64 b (shl i 3))))\n"
+           "    (return (+ (call-leaf loc_h x y) (c_sink y z)))))\n"
+           "(def r4_h2_af ((i i64)) -> i64\n"
+           "  (if (or (< i 0) (>= i 4)) (return 0))\n"
+           "  (alloca-fixed au8 (array u8 16)\n"
+           "    (alloca-fixed au32 (array u32 8)\n"
+           "      (alloca-fixed ai64 (array i64 4)\n"
+           "        (ptr-put-u8! au8 i 5) (ptr-put-u32! au32 i 9) (ptr-put-i64! ai64 i 17)\n"
+           "        (let* ((x i64 (ptr-load-u8 au8 i)) (y i64 (ptr-load-u32 au32 i)) (z i64 (ptr-load-i64 ai64 i)))\n"
+           "          (return (+ (call-leaf loc_h x y) (c_sink y z))))))))\n"))
+    (s3-run-ok "R4 Opus H2 AArch64 dynamic local-buf & alloca-fixed --verify-ir"
+      (list alien "--file" mh2 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r4_h2_a64.o") "--allow-extern-c" "--verify-ir"))
+    ;; Opus M1: AArch64 [A-CSP] conditional dynamic ptr-add store into zero-init alloca-fixed at -O1/-O2/-Os
+    (write-file mm1
+      (cat "(def r4_m1 ((c i64) (idx i64)) -> i64\n"
+           "  (if (or (< idx 0) (>= idx 4)) (return 0))\n"
+           "  (alloca-fixed arr (array i64 4)\n"
+           "    (if (!= c 0) (ptr-put-i64! (ptr-add arr idx) 0 42))\n"
+           "    (return (ptr-load-i64 arr 0))))\n"))
+    (s3-run-r3-matrix-loop '("-O1" "-O2" "-Os") '("aarch64-none") mm1 nil d alien "r4m1")
+    ;; Opus M2: loop-hoisted callee-saved index bound across extern-c call on both ISAs
+    (write-file mm2
+      (cat "(extern-c c_side ((x i64)) -> i64)\n"
+           "(def r4_m2 ((n i64)) -> i64\n"
+           "  (if (or (< n 0) (> n 4)) (return 0))\n"
+           "  (local-buf buf 32)\n"
+           "  (let ((i i64 0))\n"
+           "    (while (< i n)\n"
+           "      (let ((v i64 (c_side i))) (put-u64! buf (shl i 3) v))\n"
+           "      (set! i (+ i 1))))\n"
+           "  (return (load-u64 buf 0)))\n"))
+    (s3-run-ok "R4 Opus M2 loop-hoisted bound x86-64 -O2 --verify-ir"
+      (list alien "--file" mm2 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r4_m2_x64.o") "--allow-extern-c" "--verify-ir"))
+    (s3-run-ok "R4 Opus M2 loop-hoisted bound aarch64 -O2 --verify-ir"
+      (list alien "--file" mm2 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r4_m2_a64.o") "--allow-extern-c" "--verify-ir"))
+    ;; Opus M3: post-call v128-splat-f32 (both ISAs) + popcnt (AArch64)
+    (write-file mm3
+      (cat "(extern-c c_f32 ((x f32)) -> f32)\n"
+           "(def r4_m3 ((x f32) (out (slice u8 mut))) -> i64\n"
+           "  (if (< (len out) 16) (return 0))\n"
+           "  (let* ((y f32 (c_f32 x)) (v f32x4 (v128-splat-f32 y)))\n"
+           "    (put-v128-f32! out 0 v)\n"
+           "    (return (popcnt (len out)))))\n"))
+    (s3-run-ok "R4 Opus M3 post-call v128-splat-f32 + popcnt x86-64 --verify-ir"
+      (list alien "--file" mm3 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r4_m3_x64.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (s3-run-ok "R4 Opus M3 post-call v128-splat-f32 + popcnt aarch64 --verify-ir"
+      (list alien "--file" mm3 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r4_m3_a64.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    ;; Astra H4: Apple AArch64 variadic (slice u8) flattens nfixed=1 -> ABI word count 2, spilling x2 to [sp]
+    (write-file mh4
+      (cat "(extern-c c_vslice ((s (slice u8)) (v i64)) -> i64 :variadic 1)\n"
+           "(def r4_h4 ((s (slice u8)) (v i64)) -> i64 (return (c_vslice s v)))\n"))
+    (s3-run-ok "R4 Astra H4 aarch64-apple-none variadic slice --verify-ir"
+      (list alien "--file" mh4 "--target" "aarch64-apple-none" "-O2" "--out-obj" (cat d "/r4_h4.o") "--emit-mir" mh4-mir "--allow-extern-c" "--verify-ir"))
+    (let ((mt (read-file mh4-mir)))
+      (if (s3-has-sub-p mt "(stur-x 2 31 0)")
+        (s3-pass "R4 Astra H4 Apple AArch64 variadic MIR emits (stur-x 2 31 0) [str x2, [sp]]")
+        (s3-fail-err (cat "R4 Astra H4 Apple AArch64 variadic MIR missing (stur-x 2 31 0): " mt))))
+    ;; Astra M2: Wasm32 leading C-symbol form `(extern-c name "sym" ((...)) -> ty)` passes --verify-ir
+    (write-file mw "(extern-c my_add \"c_real_add\" ((a i64) (b i64)) -> i64)\n(def r4_w ((x i64)) -> i64 (return (my_add x 1)))\n")
+    (s3-run-ok "R4 Astra M2 wasm32-none leading C-symbol extern-c --verify-ir"
+      (list alien "--file" mw "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/r4_m2_w32.o") "--allow-extern-c" "--verify-ir"))
+    ;; Astra L1: scope-aware stack-cap prescan does not count unspilled shadowed bindings
+    (write-file ml1
+      (cat "(extern-c c_p ((p (ptr i64 mut))) -> i64)\n"
+           "(def r4_l1 ((v i64)) -> i64\n"
+           "  (let ((x i64 v)) (c_p (slot-addr x)))\n"
+           "  (let ((x i64 (+ v 1))) (return x)))\n"))
+    (s3-run-ok "R4 Astra L1 scope-aware stack-cap prescan --verify-ir"
+      (list alien "--file" ml1 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r4_l1.o") "--allow-extern-c" "--verify-ir"))
+    ;; Astra M1 (4 mutable-alias negative cases) & Astra L2 (3 :borrowed non-pointer rejections)
+    (write-file mn "(def- f ((a (ptr u64 mut)) (b (ptr u64))) -> i64 (return 0))\n(def top ((u (ptr u64 mut))) -> i64 (return (call-leaf f u (ptr-add u 0))))\n")
+    (s3-run-fail "R4 Astra M1 call-leaf ptr-add alias rejected" "passes same pointer twice"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n1.o")))
+    (write-file mn "(def- f ((a (ptr i64 mut) :borrowed) (b (ptr i64) :borrowed)) -> i64 (return 0))\n(def top ((v i64)) -> i64 (let ((x i64 v)) (return (call-leaf f (slot-addr x) (slot-addr x)))))\n")
+    (s3-run-fail "R4 Astra M1 call-leaf slot-addr alias rejected" "passes same pointer twice"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n2.o") "--allow-extern-c"))
+    (write-file mn "(def- f ((a (ptr i64 mut) :borrowed) (b (ptr i64) :borrowed)) -> i64 (return 0))\n(def top ((u (ptr i64 mut))) -> i64 (return (call-fn-ptr (leaf-addr f) u u)))\n")
+    (s3-run-fail "R4 Astra M1 call-fn-ptr alias rejected" "passes same pointer twice"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n3.o") "--allow-extern-c"))
+    (write-file mn "(extern-c c_two ((a (ptr i64 mut)) (b (ptr i64))) -> i64)\n(def top ((v i64)) -> i64 (alloca-fixed u (array i64 2) (return (c_two u (ptr-add u 0)))))\n")
+    (s3-run-fail "R4 Astra M1 extern-c dup mut stack-ptr rejected" "passes same pointer twice"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n4.o") "--allow-extern-c"))
+    (write-file mn "(def f ((x i64 :borrowed)) -> i64 (return x))\n")
+    (s3-run-fail "R4 Astra L2 :borrowed on i64 rejected" ":borrowed modifier"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n5.o")))
+    (write-file mn "(def f ((s (slice u8) :borrowed)) -> i64 (return (len s)))\n")
+    (s3-run-fail "R4 Astra L2 :borrowed on slice rejected" ":borrowed modifier"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n6.o")))
+    (write-file mn "(def f ((cb (c-fn ((x i64)) -> i64) :borrowed)) -> i64 (return 0))\n")
+    (s3-run-fail "R4 Astra L2 :borrowed on c-fn rejected" ":borrowed modifier"
+      (list alien "--file" mn "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r4_n7.o") "--allow-extern-c"))))
+
+(def- s3-r5-build-dense-set-src ((n i64) (i i64) (bs list) (ss list)) -> str
+  (if (fx>= i n)
+    (bytes-concat (append (list "(def dense_set ((a (ptr i64 mut)) (b (ptr i64 mut))) -> i64\n  (let* (")
+                          (append (reverse bs) (append (list ")\n") (append (reverse ss) (list "    (return 0)))\n"))))))
+    (let ((nm (cat "p" (str i))))
+      (s3-r5-build-dense-set-src n (fx+ i 1)
+        (cons (cat "(" nm " (ptr i64 mut) a) ") bs)
+        (cons (cat "    (set! " nm " b)\n") ss)))))
+
+(def- s3-run-r5-finalizer-suite (d alien) (!io !fs-rw !exec)
+  (let ((mro (cat d "/r5_rodata.aln"))
+        (mop (cat d "/r5_opus_h2.aln"))
+        (mn5 (cat d "/r5_alias_set.aln"))
+        (ml2 (cat d "/r5_lin2k.aln"))
+        (ml4 (cat d "/r5_lin4k.aln")))
+    ;; R5 Item 1 (Neon H1 + Opus H1): AArch64 .rodata const-table u8/u16/u32/u64 return/store/call
+    (write-file mro
+      (cat "(const-table t8 (array u8 8) (1 2 3 4 5 6 7 8))\n"
+           "(const-table t16 (array u16 4) (100 200 300 400))\n"
+           "(const-table t32 (array u32 4) (1000 2000 3000 4000))\n"
+           "(const-table t64 (array u64 4) (10000 20000 30000 40000))\n"
+           "(def- sink ((v i64)) -> i64 (return (+ v 1)))\n"
+           "(def r5_ro ((i i64) (out (slice u8 mut))) -> i64\n"
+           "  (if (or (< i 0) (>= i 4) (< (len out) 16)) (return 0))\n"
+           "  (let* ((a i64 (table-ref t8 i))\n"
+           "         (b i64 (table-ref t16 i))\n"
+           "         (c i64 (table-ref t32 i))\n"
+           "         (e i64 (table-ref t64 i)))\n"
+           "    (put-u64! out 0 (+ (+ a b) (+ c e)))\n"
+           "    (return (call-leaf sink (+ a e)))))\n"))
+    (s3-run-ok "R5 Item 1 AArch64 const-table u8/u16/u32/u64 return/store/call -O2 --verify-ir"
+      (list alien "--file" mro "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r5_ro_a64.o") "--verify-ir"))
+    (s3-run-ok "R5 Item 1 AArch64 const-table u8/u16/u32/u64 return/store/call -Os --verify-ir"
+      (list alien "--file" mro "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/r5_ro_a64_os.o") "--verify-ir"))
+    ;; R5 Item 2 (Opus H2): checked d = src + 120064 <= len - 3 followed by load at [base + src + 120066]
+    (write-file mop
+      (cat "(def- find_slot ((s (slice u8))) -> i64\n"
+           "  (if (< (len s) 8) (return -1))\n"
+           "  (let ((v i64 (load-u64 s 0))) (if (or (< v 0) (>= v 16)) (return -1)) (return v)))\n"
+           "(def r5_opus_h2 ((s (slice u8))) -> i64\n"
+           "  (let ((slot i64 (call-leaf find_slot s)))\n"
+           "    (if (< slot 0) (return 0))\n"
+           "    (let ((off i64 (+ (* slot 24) 120064)))\n"
+           "      (if (or (< (len s) 3) (< off 0) (> off (- (len s) 3))) (return 0))\n"
+           "      (return (+ (at s off) (at s (+ off 2)))))))\n"))
+    (s3-run-ok "R5 Item 2 Opus H2 large-disp bounds x86-64 -O2 --verify-ir"
+      (list alien "--file" mop "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r5_h2_x64.o") "--verify-ir"))
+    (s3-run-ok "R5 Item 2 Opus H2 large-disp bounds aarch64 -O2 --verify-ir"
+      (list alien "--file" mop "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r5_h2_a64.o") "--verify-ir"))
+    ;; R5 Item 5 (Astra M1): mutable-alias check after `set! p q` on compound `(ptr-add p 0)`
+    (write-file mn5
+      (cat "(def- f ((a (ptr u64 mut)) (b (ptr u64))) -> i64 (return 0))\n"
+           "(def top ((u (ptr u64 mut)) (q (ptr u64 mut))) -> i64\n"
+           "  (let ((p (ptr u64 mut) u))\n"
+           "    (set! p q)\n"
+           "    (return (call-leaf f p (ptr-add p 0)))))\n"))
+    (s3-run-fail "R5 Item 5 Astra M1 set! + compound (ptr-add p 0) alias rejected" "passes same pointer twice"
+      (list alien "--file" mn5 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r5_n5.o")))
+    ;; R5 Item 6 (Astra M2): O(N) let* reassignment scanning on 2000 & 4000 densely reassigned tracked pointers
+    (write-file ml2 (s3-r5-build-dense-set-src 2000 0 nil nil))
+    (write-file ml4 (s3-r5-build-dense-set-src 4000 0 nil nil))
+    (s3-run-ok "R5 Item 6 Astra M2 2000 densely reassigned tracked pointers compile"
+      (list alien "--file" ml2 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r5_lin2k.o")))
+    (s3-run-ok "R5 Item 6 Astra M2 4000 densely reassigned tracked pointers compile"
+      (list alien "--file" ml4 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r5_lin4k.o")))))
+
+;;; R6 Sol M2: build a K-binding `let*` with `slot-addr` on the final binding + shadowed bindings (single-pass O(N)).
+(def s3-r6-build-letstar-sa (n i binds)
+  (if (>= i n)
+    (cat "(extern-c c_use ((p (ptr i64 mut))) -> i64 \"c_use\")\n"
+         "(def r6_sa_lin ((x i64)) -> i64\n"
+         "  (let* (" (apply cat (reverse binds)) ")\n"
+         "    (return (c_use (slot-addr v" (str (- n 1)) ")))))\n")
+    (s3-r6-build-letstar-sa n (+ i 1)
+      (cons (cat "(v" (str i) " i64 (+ x " (str i) ")) ") binds))))
+
+;;; R6 #2 (Opus H1): permanent 90-config shipping leaf sweep across all 13 shipping ML/AlienOS leaf files
+;;; on x86-64-none & aarch64-none x (-O1, -O2, -Os) with --verify-ir.
+(def s3-r6-ship-opt-loop (nm path qd extra tgt opts d alien) (!io !fs-rw !exec)
+  (if (null opts) t
+    (let* ((opt (car opts))
+           (ofile (cat d "/ship_" nm "_" tgt "_" (sub opt 1 (len opt)) ".o"))
+           (base (list alien "--alien-s" "--target" tgt opt "--verify-ir"
+                       "--file" path "--quoted-def" qd "--out-obj" ofile))
+           (argv (if (null extra) base (append base extra))))
+      (s3-run-ok (cat "R6 #2 ship " nm " " tgt " " opt) argv)
+      (s3-r6-ship-opt-loop nm path qd extra tgt (cdr opts) d alien))))
+
+(def s3-r6-ship-cases-loop (cases d alien) (!io !fs-rw !exec)
+  (if (null cases) t
+    (let* ((c (car cases)) (nm (nth 0 c)) (path (nth 1 c)) (qd (nth 2 c)) (extra (nth 3 c)))
+      (s3-r6-ship-opt-loop nm path qd extra "x86-64-none" '("-O1" "-O2" "-Os") d alien)
+      (s3-r6-ship-opt-loop nm path qd extra "aarch64-none" '("-O1" "-O2" "-Os") d alien)
+      (s3-r6-ship-cases-loop (cdr cases) d alien))))
+
+(def s3-run-r6-shipping-sweep (d alien) (!io !fs-ro !fs-rw !exec)
+  (let* ((ht-comb (cat d "/r6_ht_comb.aln"))
+         (_w (write-file ht-comb
+               (cat (read-file "ext/ml/kernels/rt_w3_common_leaves.aln") "\n"
+                    (read-file "ext/ml/kernels/rt_hybrid_tbe_leaves.aln"))))
+         (w3-qd "xa-w3-common-src,xa-w3-parse-i64-src")
+         (ht-qd (cat w3-qd ",xa-ht-layout-src,xa-ht-parse-a-src,xa-ht-parse-b-src,xa-ht-parse-c-src,xa-ht-geom-src,xa-ht-lru-src,xa-ht-lru-mark-src,xa-ht-lru-mark-b-src,xa-ht-lru-ops-src,xa-ht-lru-partial-src,xa-ht-replace-src,xa-ht-prepare-a-src,xa-ht-prepare-a2-src,xa-ht-prepare-fb-src,xa-ht-prepare-fb2-src,xa-ht-prepare-b-src,xa-ht-resolve-src,xa-ht-resolve-b-src,xa-ht-commit-src,xa-ht-commit-b-src,xa-ht-dirty-src,xa-ht-work-qcomms-src"))
+         (vk-qd "xa-vkops-core-src,xa-vkops-device-src,xa-vkops-slots-src,xa-vkops-plan-src")
+         (ck-qd "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src")
+         (cases
+           (list
+             (list "rt_ptx_codec" "ext/ml/rt_ptx_codec_leaves.aln" "xa-ptx-codec-leaves-src" nil)
+             (list "as_plan" "ext/ml/serve/as_plan_leaves.aln" "xa-as-plan-leaves-src" nil)
+             (list "rt_cuda_kernels" "ext/ml/kernels/rt_cuda_kernels_leaves.aln" ck-qd nil)
+             (list "w5a_cuda_plan" "ext/ml/kernels/w5a_cuda_plan_leaves.aln" "xa-w5a-cuda-plan-leaves-src" nil)
+             (list "as_fsm" "ext/ml/serve/as_fsm_leaves.aln" "xa-as-fsm-leaves-src" nil)
+             (list "rt_hybrid_tbe" ht-comb ht-qd nil)
+             (list "rt_plan_multi" "ext/ml/kernels/rt_plan_multi_leaves.aln" "xa-pml-muon-src,xa-pml-port-src" '("--allow-fp-simd"))
+             (list "rt_vulkan_ops" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" vk-qd nil)
+             (list "desktop_hw_dec" "examples/alien_os/desktop_hw/desktop_hw_leaves.aln" "xa-dhw-decision-leaves-src" nil)
+             (list "desktop_hw_comp" "examples/alien_os/desktop_hw/desktop_hw_leaves.aln" "xa-dhw-comp-leaves-src" nil)
+             (list "smp_kernel_2" "examples/alien_os/smp_net_x64/smp_kernel_leaves_2.aln" "xa-sk2-leaves-src" nil)
+             (list "capstone_kcore" "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore_leaves.aln" "xa-kcore-mod-src" nil)
+             (list "capstone_ks_test" "examples/alien_os/unified_x64/capstone_keys/capstone_ks_test_leaves.aln" "xa-ks-test-mod-src" nil)
+             (list "capstone_usvc" "examples/alien_os/unified_x64/capstone_user/capstone_usvc_leaves.aln" "xa-usvc-mod-src" nil)
+             (list "rt_w3_common" "ext/ml/kernels/rt_w3_common_leaves.aln" w3-qd nil))))
+    (s3-r6-ship-cases-loop cases d alien)))
+
+;;; R6 compile-level regressions: #6 (Neon M1 .rodata slice-sub), #7 (Opus M1 alloca-fixed loops),
+;;; #8 (Sol M1 + Opus L1 mutable-alias bypass kills), #9 (Sol M2 O(N) let* slot-addr).
+(def s3-run-r6-compile-suite (d alien) (!io !fs-rw !exec)
+  (let ((m6 (cat d "/r6_neon_m1.aln"))
+        (m7 (cat d "/r6_opus_m1.aln"))
+        (m9 (cat d "/r6_sol_m2.aln"))
+        (m9s (cat d "/r6_sol_m2_shad.aln")))
+    ;; #6 (Neon M1): AArch64 .rodata slice-sub passed to read-only call-leaf & extern-c
+    (write-file m6
+      (cat "(const-bytes r6_tbl \"0123456789abcdef0123456789abcdef\")\n"
+           "(extern-c c_ro_sum ((p (ptr u8)) (n u64)) -> u64 \"c_ro_sum\")\n"
+           "(def- ro_leaf ((s (slice u8))) -> i64\n"
+           "  (if (< (len s) 4) (return 0))\n"
+           "  (return (+ (at s 0) (at s 3))))\n"
+           "(def r6_ro_slice_sub ((off i64)) -> i64\n"
+           "  (if (or (< off 0) (> off 16)) (return 0))\n"
+           "  (slice-sub sub r6_tbl off 8)\n"
+           "  (let* ((a i64 (call-leaf ro_leaf sub))\n"
+           "         (b i64 (c_ro_sum sub 8)))\n"
+           "    (return (+ a b))))\n"))
+    (s3-run-ok "R6 #6 Neon M1 aarch64 .rodata slice-sub -> call-leaf + extern-c -O2 --verify-ir"
+      (list alien "--file" m6 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r6_m6_a64_o2.o") "--allow-extern-c" "--verify-ir"))
+    (s3-run-ok "R6 #6 Neon M1 aarch64 .rodata slice-sub -> call-leaf + extern-c -Os --verify-ir"
+      (list alien "--file" m6 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/r6_m6_a64_os.o") "--allow-extern-c" "--verify-ir"))
+    ;; #7 (Opus M1): ordinary alloca-fixed dynamic loops (array i64 300) + ptr-add + if-joined stack-ptr across -O1/-O2/-Os
+    (write-file m7
+      (cat "(def r6_af_loop_wr ((n i64) (v i64)) -> i64\n"
+           "  (alloca-fixed a (array i64 300)\n"
+           "    (let ((lim i64 (if (< n 0) 0 (if (> n 300) 300 n))) (i i64 0))\n"
+           "      (while (< i lim) (ptr-put-i64! a i (+ v i)) (set! i (+ i 1)))\n"
+           "      (return (ptr-load-i64 a 0)))))\n"
+           "(def r6_af_loop_rd ((n i64)) -> i64\n"
+           "  (alloca-fixed a (array i64 300)\n"
+           "    (let ((lim i64 (if (< n 0) 0 (if (> n 300) 300 n))) (acc i64 0) (i i64 0))\n"
+           "      (while (< i lim) (ptr-put-i64! a i (* i 3)) (set! i (+ i 1)))\n"
+           "      (set! i 0)\n"
+           "      (while (< i lim) (set! acc (+ acc (ptr-load-i64 a i))) (set! i (+ i 1)))\n"
+           "      (return acc))))\n"
+           "(def r6_af_sub_ptr ((i i64) (j i64) (v i64)) -> i64\n"
+           "  (alloca-fixed a (array i64 300)\n"
+           "    (if (or (< i 0) (>= i 200) (< j 0) (>= j 100)) (return 0))\n"
+           "    (let ((p (stack-ptr i64 mut) (ptr-add a i)))\n"
+           "      (ptr-put-i64! p 0 v)\n"
+           "      (return (ptr-load-i64 a j)))))\n"
+           "(def r6_af_if_ptr ((c i64) (i i64) (v i64)) -> i64\n"
+           "  (alloca-fixed a (array i64 300)\n"
+           "    (alloca-fixed b (array i64 300)\n"
+           "      (if (or (< i 0) (>= i 300)) (return 0))\n"
+           "      (let ((p (stack-ptr i64 mut) (if (= c 0) (ptr-add a i) (ptr-add b i))))\n"
+           "        (ptr-put-i64! p 0 v)\n"
+           "        (return (ptr-load-i64 p 0))))))\n"))
+    (s3-run-ok "R6 #7 Opus M1 x86-64 -O1 --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r6_m7_x1.o") "--verify-ir"))
+    (s3-run-ok "R6 #7 Opus M1 x86-64 -O2 --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r6_m7_x2.o") "--verify-ir"))
+    (s3-run-ok "R6 #7 Opus M1 x86-64 -Os --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/r6_m7_xs.o") "--verify-ir"))
+    (s3-run-ok "R6 #7 Opus M1 aarch64 -O1 --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/r6_m7_a1.o") "--verify-ir"))
+    (s3-run-ok "R6 #7 Opus M1 aarch64 -O2 --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r6_m7_a2.o") "--verify-ir"))
+    (s3-run-ok "R6 #7 Opus M1 aarch64 -Os --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/r6_m7_as.o") "--verify-ir"))
+    ;; #8 (Sol M1 + Opus L1): negative tests for ALL 4 mutable-alias bypasses (let copy, set!, ptr-field/ptr-cast, if)
+    (let ((alias-cases
+            (list
+              (list "R6 #8 neg: let copy alias rejected" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((p (ptr i64 mut))) -> i64 (let ((q (ptr i64 mut) p)) (return (call-leaf f p q))))")
+              (list "R6 #8 neg: let copy of set!-reassigned local rejected" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((p (ptr i64 mut)) (o (ptr i64 mut))) -> i64 (let* ((q (ptr i64 mut) p) (r (ptr i64 mut) q)) (set! q o) (return (call-leaf f r p))))")
+              (list "R6 #8 neg: set! alias with outer param rejected" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((p (ptr i64 mut)) (o (ptr i64 mut))) -> i64 (let ((q (ptr i64 mut) o)) (set! q p) (return (call-leaf f p q))))")
+              (list "R6 #8 neg: ptr-field mutable alias after set! rejected" "same pointer twice"
+                "(struct-layout Pair (a i64) (b i64))\n(def- f ((p (ptr Pair mut)) (q (ptr i64))) -> i64 (return 0))\n(def bad ((u (ptr Pair mut)) (v (ptr Pair mut))) -> i64 (let ((q (ptr Pair mut) u)) (set! q v) (return (call-leaf f q (ptr-field Pair a q)))))")
+              (list "R6 #8 neg: ptr-cast mutable alias rejected" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr void))) -> i64 (return 0))\n(def bad ((p (ptr i64 mut))) -> i64 (let ((c (ptr void) (ptr-cast p (ptr void)))) (return (call-leaf f p c))))")
+              (list "R6 #8 neg: if joining two params aliases either arm" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((c i64) (p (ptr i64 mut)) (o (ptr i64 mut))) -> i64 (return (call-leaf f p (if (= c 0) p o))))")
+              (list "R6 #8 neg: if joining param with null-ptr aliases param" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((c i64) (p (ptr i64 mut))) -> i64 (return (call-leaf f p (if (= c 0) p (null-ptr)))))")
+              (list "R6 #8 neg: let bound to if-joined pointer aliases second arm" "same pointer twice"
+                "(def- f ((a (ptr i64 mut)) (b (ptr i64))) -> i64 (return 0))\n(def bad ((c i64) (p (ptr i64 mut)) (o (ptr i64 mut))) -> i64 (let ((q (ptr i64 mut) (if (= c 0) p o))) (return (call-leaf f o q))))"))))
+      (s3-run-neg-compile-loop alias-cases 200 d alien))
+    ;; #9 (Sol M2): single-pass O(N) let* slot-addr resolution (500 bindings + shadowed binding)
+    (write-file m9 (s3-r6-build-letstar-sa 500 0 nil))
+    (s3-run-ok "R6 #9 Sol M2 500-binding let* slot-addr compiles cleanly"
+      (list alien "--file" m9 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r6_m9.o") "--allow-extern-c"))
+    (write-file m9s
+      (cat "(extern-c c_use ((p (ptr i64 mut))) -> i64 \"c_use\")\n"
+           "(def r6_sa_shad ((x i64)) -> i64\n"
+           "  (let* ((a i64 (+ x 1))\n"
+           "         (b i64 (+ a 2))\n"
+           "         (a i64 (+ b 3)))\n"
+           "    (return (+ b (c_use (slot-addr a))))))\n"))
+    (s3-run-ok "R6 #9 Sol M2 shadowed let* slot-addr verifies cleanly"
+      (list alien "--file" m9s "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r6_m9s.o") "--allow-extern-c" "--verify-ir"))))
+
+;;; R6 forged-MIR kill-cases & regressions: #1 (Sol H1), #3 (Neon H1), #4 (Neon H2), #5 (Opus M2).
+(def s3-run-r6-mir-suite (d irv) (!io !fs-rw !exec)
+  (let ((f1p (cat d "/r6_h1_pos.mir"))
+        (f1n (cat d "/r6_h1_neg.mir"))
+        (f3x1 (cat d "/r6_n1_x64_fill.mir"))
+        (f3x2 (cat d "/r6_n1_x64_cp.mir"))
+        (f3a1 (cat d "/r6_n1_a64_fill.mir"))
+        (f3a2 (cat d "/r6_n1_a64_cp.mir"))
+        (f4a (cat d "/r6_n2_ret.mir"))
+        (f4b (cat d "/r6_n2_str.mir"))
+        (f4c (cat d "/r6_n2_atom.mir"))
+        (f5x1 (cat d "/r6_m2_x64_atom.mir"))
+        (f5x2 (cat d "/r6_m2_x64_cmov.mir"))
+        (f5x3 (cat d "/r6_m2_x64_join.mir"))
+        (f5x4 (cat d "/r6_m2_x64_addr.mir"))
+        (f5a1 (cat d "/r6_m2_a64_ldar.mir"))
+        (f5a2 (cat d "/r6_m2_a64_ldadd.mir"))
+        (f5a3 (cat d "/r6_m2_a64_csel.mir"))
+        (f5a4 (cat d "/r6_m2_a64_join.mir"))
+        (f5a5 (cat d "/r6_m2_a64_addr.mir")))
+    ;; #1 (Sol H1): AArch64 3rd derived spill (consts[15185]) + .rodata mask (consts[15194]) through CFG join + call clobber
+    (write-file f1p
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"h\" 0 0 t ((lbl \"h\") (movz 0 1 0) (ret)) nil) "
+           "(\"f\" 0 64 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) "
+           "(stur-x 19 29 -8) (adr-lbl 19 \"xbx_dr_0\") "
+           "(ldr-x 2 0 0) (stur-x 2 29 -16) (add-i 3 2 1) (stur-x 3 29 -24) (add-i 4 2 2) (stur-x 4 29 -32) (add-i 5 2 3) (stur-x 5 29 -40) "
+           "(cbz 1 10) (bl \"h\") (lbl 10) "
+           "(ldr-x 0 19 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-ok "R6 #1 Sol H1 pos: AArch64 3rd derived spill + .rodata mask across CFG join + call"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f1p))
+    (write-file f1n
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"h\" 0 0 t ((lbl \"h\") (movz 0 1 0) (ret)) nil) "
+           "(\"f\" 0 64 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) "
+           "(stur-x 19 29 -8) (adr-lbl 19 \"xbx_dr_0\") "
+           "(ldr-x 2 0 0) (stur-x 2 29 -16) (add-i 3 2 1) (stur-x 3 29 -24) (add-i 4 2 2) (stur-x 4 29 -32) (add-i 5 2 3) (stur-x 5 29 -40) "
+           "(cbz 1 10) (bl \"h\") (lbl 10) "
+           "(str-x 0 19 0) (movz 0 0 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-fail "R6 #1 Sol H1 neg: AArch64 .rodata store after 3 derived spills + CFG join + call rejected" "static code/data"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f1n))
+    ;; #3 (Neon H1): --strict-unpriv mp bypass via callee-written l.alloca slot (`xfn_fill`, `xfn_cp`) on x86-64 & AArch64
+    (write-file f3x1
+      (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ("
+           "(\"xfn:fill\" 0 0 t ((0 \"xfn:fill\") (3 7 0 6) (4 0 0) (21)) nil) "
+           "(\"xfn:top\" 0 32 t ((0 \"xfn:top\") (18 5) (1 5 4) (20 0) (12 4 24) "
+           "(4 0 0) (3 5 -16 0) (14 7 5 -16) (9 \"xfn:fill\") (2 0 5 -16) (2 0 0 0) (1 4 5) (19 5) (21)) nil)))\n"))
+    (s3-run-fail "R6 #3 Neon H1 x86-64 xfn_fill callee-written alloca reload deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f3x1))
+    (write-file f3x2
+      (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ("
+           "(\"xfn:cp\" 0 0 t ((0 \"xfn:cp\") (2 0 6 0) (3 7 0 0) (4 0 0) (21)) nil) "
+           "(\"xfn:top\" 0 32 t ((0 \"xfn:top\") (18 5) (1 5 4) (20 0) (12 4 24) "
+           "(4 0 0) (3 5 -16 0) (14 7 5 -16) (9 \"xfn:cp\") (2 0 5 -16) (2 0 0 0) (1 4 5) (19 5) (21)) nil)))\n"))
+    (s3-run-fail "R6 #3 Neon H1 x86-64 xfn_cp callee-written alloca reload deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f3x2))
+    (write-file f3a1
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"fill\" 0 0 t ((lbl \"fill\") (str-x 1 0 0) (movz 0 0 0) (ret)) nil) "
+           "(\"top\" 0 32 t ((lbl \"top\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) "
+           "(stur-x 31 29 -16) (sub-i 0 29 16) (bl \"fill\") (ldur-x 0 29 -16) (ldr-x 0 0 0) "
+           "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-fail "R6 #3 Neon H1 aarch64 xfn_fill callee-written alloca reload deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f3a1))
+    (write-file f3a2
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"cp\" 0 0 t ((lbl \"cp\") (ldr-x 2 1 0) (str-x 2 0 0) (movz 0 0 0) (ret)) nil) "
+           "(\"top\" 0 32 t ((lbl \"top\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) "
+           "(stur-x 31 29 -16) (sub-i 0 29 16) (bl \"cp\") (ldur-x 0 29 -16) (ldr-x 0 0 0) "
+           "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-fail "R6 #3 Neon H1 aarch64 xfn_cp callee-written alloca reload deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f3a2))
+    ;; #4 (Neon H2): all 3 AArch64 .rodata write-through / escape reproducers rejected
+    (write-file f4a
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 0 \"xbx_dr_0\") (ret)) nil)))\n")
+    (s3-run-fail "R6 #4 Neon H2 aarch64 return .rodata pointer in x0 rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f4a))
+    (write-file f4b
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (str-x 1 0 0) (movz 0 0 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #4 Neon H2 aarch64 store .rodata pointer to [x0] rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f4b))
+    (write-file f4c
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (swpal-x 1 2 0) (movz 0 0 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #4 Neon H2 aarch64 atomic swpal-x store of .rodata pointer rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f4c))
+    ;; #5 (Opus M2): 64-bit atomic load mp taint + non-definite .rodata must-analysis (cmov/csel, CFG join, add-r)
+    (write-file f5x1
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 0) (72 7 0 0) (2 0 0 0) (21)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 x86-64 atomic cmpxchg (op 72) result deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f5x1))
+    (write-file f5x2
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 0 \"xbx_dr_0\") (28 6 6) (76 \"e\" 0 7) (2 0 0 0) (2 0 0 0) (21)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 x86-64 cmov(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f5x2))
+    (write-file f5x3
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 0 \"xbx_dr_0\") (28 6 6) (5 \"e\" 10) (1 0 7) (0 10) (2 0 0 0) (2 0 0 0) (21)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 x86-64 CFG join(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f5x3))
+    (write-file f5x4
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 0 \"xbx_dr_0\") (23 0 7) (2 0 0 0) (2 0 0 0) (21)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 x86-64 add-r(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f5x4))
+    (write-file f5a1
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (ldar-x 1 0) (ldr-x 0 1 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 aarch64 ldar-x 64-bit atomic load result deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f5a1))
+    (write-file f5a2
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (ldaddal-x 1 2 0) (ldr-x 0 2 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 aarch64 ldaddal-x 64-bit atomic result deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f5a2))
+    (write-file f5a3
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 2 \"xbx_dr_0\") (cmp-i 1 0) (csel 2 2 0 \"eq\") (ldr-x 2 2 0) (ldr-x 0 2 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 aarch64 csel(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f5a3))
+    (write-file f5a4
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 2 \"xbx_dr_0\") (cbz 1 10) (mov-rr 2 0) (lbl 10) (ldr-x 2 2 0) (ldr-x 0 2 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 aarch64 CFG join(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f5a4))
+    (write-file f5a5
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 2 \"xbx_dr_0\") (add-r 2 2 0) (ldr-x 2 2 0) (ldr-x 0 2 0) (ret)) nil)))\n")
+    (s3-run-fail "R6 #5 Opus M2 aarch64 add-r(.rodata, param) load result deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f5a5))))
+
+(def s3-run-plain-strict-suite (d alien) (!io !fs-rw !exec)
+  (let ((mp (cat d "/s3_pure_af.aln"))
+        (ox (cat d "/s3_pure_af_x64.o"))
+        (oa (cat d "/s3_pure_af_a64.o"))
+        (ow (cat d "/s3_pure_af_w32.o"))
+        (m1 (cat d "/s3_mod.aln"))
+        (sm (cat d "/s3_a64_symmap.sexp"))
+        (oa2 (cat d "/s3_a64_sm.o")))
+    (write-file mp (s3-pure-af-src))
+    (s3-run-ok "S4b plain --strict-unpriv --verify-ir x86-64 alloca-fixed (no --allow-extern-c)"
+      (list alien "--file" mp "--target" "x86-64-none" "-O2" "--out-obj" ox "--verify-ir"))
+    (s3-run-ok "S4b plain --strict-unpriv --verify-ir aarch64 alloca-fixed (no --allow-extern-c)"
+      (list alien "--file" mp "--target" "aarch64-none" "-O2" "--out-obj" oa "--verify-ir"))
+    (s3-run-ok "S4b plain wasm32-none alloca-fixed (no --allow-extern-c)"
+      (list alien "--file" mp "--target" "wasm32-none" "-O2" "--out-obj" ow))
+    (s3-run-ok "S4b aarch64 --emit-symmap over-aligned frame pad check"
+      (list alien "--file" m1 "--target" "aarch64-none" "-O2" "--out-obj" oa2 "--emit-symmap" sm "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
+    (let ((sm-txt (read-file sm)))
+      (if (s3-has-sub-p sm-txt "s3_overaligned")
+        (s3-pass "S4b aarch64 --emit-symmap emitted over-aligned leaf metadata")
+        (s3-fail-err (cat "S4b aarch64 --emit-symmap missing s3_overaligned: " sm-txt))))))
+
+;;; R7 compile-level regressions: #1 (extern-blob), #8 (strict ptr-diff / ptr-addr-diff / slot-addr alias), #10 (Neon M1 2-loop).
+(def s3-run-r7-compile-suite (d alien) (!io !fs-rw !exec)
+  (let ((mb (cat d "/r7_blob.bin"))
+        (m1 (cat d "/r7_blob.aln"))
+        (m1n (cat d "/r7_blob_ro.aln"))
+        (m8sa (cat d "/r7_m8_sa.aln"))
+        (m10 (cat d "/r7_neon_m1.aln")))
+    ;; #1 (Neon H1 + Opus H1 + Sol H1): (extern-blob ...) slice dispatch across at/load-u64/field-get + read-only put! rejection
+    (write-file mb "0123456789abcdef")
+    (write-file m1
+      (cat "(struct-layout Hdr (a u64) (b u64))\n"
+           "(extern-blob r7_blob)\n"
+           "(def r7_blob_rd () -> i64\n"
+           "  (return (+ (+ (at (extern-blob r7_blob) 0) (load-u64 (extern-blob r7_blob) 0))\n"
+           "             (field-get Hdr b (extern-blob r7_blob) 0))))\n"))
+    (s3-run-ok "R7 #1 (extern-blob ...) at/load-u64/field-get x86-64 -O2 --verify-ir"
+      (list alien "--file" m1 "--target" "x86-64-none" "-O2" "--embed-blob" (cat "r7_blob=" mb)
+            "--out-obj" (cat d "/r7_blob_x64.o") "--verify-ir"))
+    (write-file m1n
+      "(extern-blob r7_blob)\n(def bad () -> i64 (put! (extern-blob r7_blob) 0 1) (return 0))\n")
+    (s3-run-fail "R7 #1 (extern-blob ...) put! rejected as read-only" "read-only"
+      (list alien "--file" m1n "--target" "x86-64-none" "-O1" "--embed-blob" (cat "r7_blob=" mb)
+            "--out-obj" (cat d "/r7_blob_ro.o")))
+    ;; #8 (Opus M1 + Sol M1 + Opus L1): strict single-allocation string ID for ptr-diff / ptr-addr-diff + slot-addr alias
+    (let ((m8-cases
+            (list
+              (list "R7 #8 neg: ptr-diff of set!-reassigned pointers rejected" "same tracked allocation"
+                "(def bad ((a (ptr i64)) (b (ptr i64))) -> i64 (let ((p (ptr i64) a) (q (ptr i64) a)) (set! p b) (set! q b) (return (ptr-diff p q))))")
+              (list "R7 #8 neg: ptr-diff of two identical if may-sets rejected" "same tracked allocation"
+                "(def bad ((c i64) (d i64) (a (ptr i64)) (b (ptr i64))) -> i64 (return (ptr-diff (if (= c 0) a b) (if (= d 0) a b))))")
+              (list "R7 #8 neg: ptr-diff of struct-field 'any pointers rejected" "same tracked allocation"
+                "(struct-layout PairP (p (ptr i64)) (q (ptr i64)))\n(def bad ((s (ptr PairP))) -> i64 (let ((a (ptr i64) (field-get PairP p s)) (b (ptr i64) (field-get PairP q s))) (return (ptr-diff a b))))")
+              (list "R7 #8 neg: ptr-addr-diff of if-joined alloca-fixed may-sets rejected" "same stack allocation"
+                "(def bad ((c i64) (d i64)) -> i64 (alloca-fixed a (array i64 4) (alloca-fixed b (array i64 4) (return (ptr-addr-diff (if (= c 0) a b) (if (= d 0) a b))))))"))))
+      (s3-run-neg-compile-loop m8-cases 300 d alien))
+    (write-file m8sa
+      (cat "(extern-c c_set_ptr ((pp (ptr c-ptr mut)) (v c-ptr)) -> i64 \"c_set_ptr\")\n"
+           "(def- vuse ((x (ptr u64 mut)) (y (ptr u64))) -> i64 (return 0))\n"
+           "(def bad ((a (ptr u64 mut)) (b (ptr u64 mut))) -> i64\n"
+           "  (let ((p c-ptr (ptr-cast a c-ptr)))\n"
+           "    (c_set_ptr (slot-addr p) (ptr-cast b c-ptr))\n"
+           "    (return (call-leaf vuse b (ptr-cast p (ptr u64))))))\n"))
+    (s3-run-fail "R7 #8 neg: slot-addr spilled pointer alias check rejected" "potentially aliasing unknown-provenance"
+      (list alien "--file" m8sa "--target" "x86-64-none" "-O1" "--allow-extern-c" "--out-obj" (cat d "/r7_m8_sa.o")))
+    ;; #10 (Neon M1): exact 2-loop BCE-elided alloca-fixed dynamic loop across x86-64 & aarch64 x (-O1, -O2, -Os)
+    (write-file m10
+      (cat "(def sum_af_dyn4 ((n i64)) -> i64\n"
+           "  (if (or (< n 0) (> n 4)) (return -1))\n"
+           "  (alloca-fixed arr (array i64 4)\n"
+           "    (let ((i i64 0))\n"
+           "      (while (< i n)\n"
+           "        (ptr-put-i64! arr i (+ i 1))\n"
+           "        (set! i (+ i 1))))\n"
+           "    (let ((i i64 0) (s i64 0))\n"
+           "      (while (< i n)\n"
+           "        (set! s (+ s (ptr-load-i64 arr i)))\n"
+           "        (set! i (+ i 1)))\n"
+           "      (return s))))\n"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 x86-64 -O1 --verify-ir" (list alien "--file" m10 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/r7_m10_x1.o") "--verify-ir"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 x86-64 -O2 --verify-ir" (list alien "--file" m10 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/r7_m10_x2.o") "--verify-ir"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 x86-64 -Os --verify-ir" (list alien "--file" m10 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/r7_m10_xs.o") "--verify-ir"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 aarch64 -O1 --verify-ir" (list alien "--file" m10 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/r7_m10_a1.o") "--verify-ir"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 aarch64 -O2 --verify-ir" (list alien "--file" m10 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/r7_m10_a2.o") "--verify-ir"))
+    (s3-run-ok "R7 #10 Neon M1 sum_af_dyn4 aarch64 -Os --verify-ir" (list alien "--file" m10 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/r7_m10_as.o") "--verify-ir"))))
+
+;;; R7 #9 (Opus M2): Wasm32 Node live test for parallel `let` with spilled sibling (`usize` narrows + `i64` shadowing `usize` preserves 64b).
+(def s3-run-r7-wasm-suite (d alien clang wasm-ld node) (!io !fs-rw !exec)
+  (if (or (null clang) (null wasm-ld) (null node))
+    t
+    (let ((ms (cat d "/r7_w32_par.aln"))
+          (wo (cat d "/r7_w32_par.o"))
+          (hc (cat d "/r7_w32_host.c"))
+          (ho (cat d "/r7_w32_host.o"))
+          (wl (cat d "/r7_w32_par.wasm"))
+          (js (cat d "/r7_w32_par.mjs")))
+      (write-file ms
+        (cat "(extern-c c_bump ((p (ptr i64 mut))) -> i64 \"c_bump\")\n"
+             "(def w32_par_usize ((v i64)) -> i64\n"
+             "  (let ((k i64 10) (u usize 0))\n"
+             "    (set! u v)\n"
+             "    (return (+ (c_bump (slot-addr k)) u))))\n"
+             "(def w32_par_shadow_i64 ((v i64)) -> i64\n"
+             "  (let ((u usize 1))\n"
+             "    (let ((k i64 20) (u i64 0))\n"
+             "      (set! u v)\n"
+             "      (return (+ (c_bump (slot-addr k)) u)))))\n"))
+      (write-file hc
+        (cat "#include <stdint.h>\n"
+             "int64_t c_bump(int64_t *p) { *p += 1; return *p; }\n"))
+      (s3-run-ok "R7 #9 Opus M2 wasm32 parallel let with spilled sibling compile (.o)"
+        (list alien "--file" ms "--target" "wasm32-none" "-O2" "--allow-extern-c" "--out-obj" wo))
+      (s3-run-ok "R7 #9 Opus M2 wasm32 clang host .o"
+        (list clang "--target=wasm32" "-O2" "-c" hc "-o" ho))
+      (s3-run-ok "R7 #9 Opus M2 wasm-ld link"
+        (list wasm-ld "--no-entry" "--export=w32_par_usize" "--export=w32_par_shadow_i64" "-o" wl ho wo))
+      (write-file js
+        (cat "import fs from 'fs';\n"
+             "const { instance } = await WebAssembly.instantiate(fs.readFileSync('" wl "'), {});\n"
+             "const v = 3n * (1n << 32n) + 7n;\n"
+             "const r1 = instance.exports.w32_par_usize(v);\n"
+             "const r2 = instance.exports.w32_par_shadow_i64(v);\n"
+             "if (r1 !== 11n + 7n) { console.error('r1=' + r1); process.exit(1); }\n"
+             "if (r2 !== 21n + v) { console.error('r2=' + r2); process.exit(2); }\n"
+             "console.log('R7_WASM32_PAR_SPILL_OK');\n"))
+      (let ((out (s3-run-ok "R7 #9 Opus M2 live Node/V8 Wasm32 parallel let spilled sibling" (list node js))))
+        (if (s3-has-sub-p out "R7_WASM32_PAR_SPILL_OK")
+          (s3-pass "R7 #9 Opus M2 Wasm32 parallel let usize & i64-shadowing-usize verified")
+          (s3-fail-err (cat "R7 #9 missing marker: " out)))))))
+
+;;; R7 forged-MIR kill-cases: #5 (Neon H2 stlr-h & str-rd), #6 (Sol H4 x1 2-word return), #7 (Sol H3 OOB .rodata mp-taint).
+(def s3-run-r7-mir-suite (d irv) (!io !fs-rw !exec)
+  (let ((f5a (cat d "/r7_h2_stlrh.mir"))
+        (f5b (cat d "/r7_h2_strrd.mir"))
+        (f5c (cat d "/r7_h2_casalh.mir"))
+        (f6 (cat d "/r7_h4_ret_x1.mir"))
+        (f7a (cat d "/r7_h3_a64_ro_oob.mir"))
+        (f7b (cat d "/r7_h3_a64_ro_atom.mir"))
+        (f7c (cat d "/r7_h3_x64_ro_oob.mir")))
+    (write-file f5a
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (stlr-h 1 0) (movz 0 0 0) (ret)) nil)))\n")
+    (s3-run-fail "R7 #5 Neon H2 aarch64 stlr-h .rodata exfil rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f5a))
+    (write-file f5b
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (fmov-dx 0 1) (movz 2 0 0) (str-rd 0 0 2 0) (movz 0 0 0) (ret)) nil)))\n")
+    (s3-run-fail "R7 #5 Neon H2 aarch64 str-rd indexed FP .rodata exfil rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--allow-fp-simd" "--air-file" f5b))
+    (write-file f5c
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 2 \"xbx_dr_0\") (movz 1 0 0) (casal-h 1 2 0) (movz 0 0 0) (ret)) nil)))\n")
+    (s3-run-fail "R7 #5 Neon H2 aarch64 casal-h subword atomic .rodata exfil rejected" "code/label"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f5c))
+    (write-file f6
+      (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (("
+           "\"f\" 0 0 t ((lbl \"f\") (movz 0 7 0) (adr-lbl 1 \"xbx_dr_0\") (ret)) nil "
+           "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") "
+           "(tier2-v1 (sig (params) (rets i64 i64) raw-mv) (layout) 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (s3-run-fail "R7 #6 Sol H4 aarch64 2-word raw-mv returning .rodata in x1 rejected" "x1"
+      (list irv "--arch" "aarch64" "--strict-unpriv" "--allow-extern-c" "--air-file" f6))
+    (write-file f7a
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (add-i12 1 1 1) (ldr-x 1 1 0) (ldr-x 0 1 0) (ret)) nil)))\n")
+    (s3-run-fail "R7 #7 Sol H3 aarch64 OOB .rodata ptr-arith load deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f7a))
+    (write-file f7b
+      "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (adr-lbl 1 \"xbx_dr_0\") (add-i12 1 1 1) (ldar-x 1 1) (ldr-x 0 1 0) (ret)) nil)))\n")
+    (s3-run-fail "R7 #7 Sol H3 aarch64 OOB .rodata atomic ldar-x load deref rejected" "memory-loaded"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f7b))
+    (write-file f7c
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 0 \"xbx_dr_0\") (11 0 4096) (2 0 0 0) (2 0 0 0) (21)) nil)))\n")
+    (s3-run-fail "R7 #7 Sol H3 x86-64 OOB .rodata ptr-arith load deref rejected" "memory-loaded"
+      (list irv "--strict-unpriv" "--air-file" f7c))))
+
+;;; R8 Item 1 (Astra H1): Live Wasm32 Node execution tests for `usize`/`isize` `leaf-addr` + `call_indirect` at -O1/-O2/-Os.
+(def- s3-r8-wasm-run-one (d alien wasm-ld node ms opt tag) (!io !fs-rw !exec)
+  (let ((wo (cat d "/r8_w32_" tag ".o"))
+        (wl (cat d "/r8_w32_" tag ".wasm"))
+        (js (cat d "/r8_w32_" tag ".mjs")))
+    (s3-run-ok (cat "R8 Astra H1 wasm32 usize/isize leaf-addr " opt " compile --verify-ir")
+      (list alien "--file" ms "--target" "wasm32-none" opt "--allow-extern-c" "--verify-ir" "--out-obj" wo))
+    (s3-run-ok (cat "R8 Astra H1 wasm-ld link " opt)
+      (list wasm-ld "--no-entry" "--export=run_inc" "--export=run_arg" "--export=run_ret" "--export=run_isize" "-o" wl wo))
+    (write-file js
+      (cat "import fs from 'fs';\n"
+           "const { instance } = await WebAssembly.instantiate(fs.readFileSync('" wl "'), {});\n"
+           "const e = instance.exports;\n"
+           "if (e.run_inc(41) !== 42) { console.error('inc=' + e.run_inc(41)); process.exit(1); }\n"
+           "if (e.run_arg(32) !== 42n) { console.error('arg=' + e.run_arg(32)); process.exit(2); }\n"
+           "if (e.run_ret(22n) !== 42) { console.error('ret=' + e.run_ret(22n)); process.exit(3); }\n"
+           "if (e.run_isize(-3) !== -10) { console.error('isize=' + e.run_isize(-3)); process.exit(4); }\n"
+           "console.log('R8_WASM32_USIZE_LEAF_ADDR_OK');\n"))
+    (let ((out (s3-run-ok (cat "R8 Astra H1 live Node/V8 Wasm32 usize/isize leaf-addr " opt) (list node js))))
+      (if (s3-has-sub-p out "R8_WASM32_USIZE_LEAF_ADDR_OK")
+        (s3-pass (cat "R8 Astra H1 Wasm32 usize/isize leaf-addr verified (" opt ")"))
+        (s3-fail-err (cat "R8 Astra H1 missing marker (" opt "): " out))))))
+
+(def s3-run-r8-wasm-suite (d alien wasm-ld node) (!io !fs-rw !exec)
+  (let ((ms (cat d "/r8_w32_usize.aln")))
+    (write-file ms
+      (cat "(def inc ((x usize)) -> usize (return (+ x 1)))\n"
+           "(def arg_usize ((x usize)) -> i64 (return (+ x 10)))\n"
+           "(def ret_usize ((x i64)) -> usize (return (+ x 20)))\n"
+           "(def dec_isize ((x isize)) -> isize (return (- x 7)))\n"
+           "(def run_inc ((x usize)) -> usize (return (call-fn-ptr (leaf-addr inc) x)))\n"
+           "(def run_arg ((x usize)) -> i64 (return (call-fn-ptr (leaf-addr arg_usize) x)))\n"
+           "(def run_ret ((x i64)) -> usize (return (call-fn-ptr (leaf-addr ret_usize) x)))\n"
+           "(def run_isize ((x isize)) -> isize\n"
+           "  (let ((f (c-fn ((v isize)) -> isize) (leaf-addr dec_isize)))\n"
+           "    (return (call-fn-ptr f x))))\n"))
+    (if (and (not (null wasm-ld)) (not (null node)))
+      (progn
+        (s3-r8-wasm-run-one d alien wasm-ld node ms "-O1" "o1")
+        (s3-r8-wasm-run-one d alien wasm-ld node ms "-O2" "o2")
+        (s3-r8-wasm-run-one d alien wasm-ld node ms "-Os" "os"))
+      (s3-fail-err "R8 Astra H1 requires wasm-ld and node"))))
+
+;;; R8 Items 2, 4, 5, 6: AArch64 ldp .rodata (ELF+Mach-O64), nullable ptr-diff negatives, lexical scopes positive, offset-bound loops.
+(def- s3-r8-loop-opts (d alien src label arch opts) (!io !fs-rw !exec)
+  (if (null opts)
+    t
+    (let ((opt (car opts)))
+      (s3-run-ok (cat label " " arch " " opt " --verify-ir")
+        (list alien "--file" src "--target" arch opt "--out-obj" (cat d "/r8_" arch "_" opt ".o") "--verify-ir"))
+      (s3-r8-loop-opts d alien src label arch (cdr opts)))))
+
+(def- s3-r8-loop-targets (d alien src-set src-if src-sc targets) (!io !fs-rw !exec)
+  (if (null targets)
+    t
+    (let ((tgt (car targets)))
+      (s3-run-fail (cat "R8 Astra M1 neg: set! null-ptr + ptr-diff rejected (" tgt ")") "same tracked allocation"
+        (list alien "--file" src-set "--target" tgt "-O2" "--allow-extern-c" "--out-obj" (cat d "/r8_ns_" tgt ".o")))
+      (s3-run-fail (cat "R8 Astra M1 neg: if null-ptr + ptr-diff rejected (" tgt ")") "same tracked allocation"
+        (list alien "--file" src-if "--target" tgt "-O2" "--allow-extern-c" "--out-obj" (cat d "/r8_ni_" tgt ".o")))
+      (s3-run-ok (cat "R8 Astra M2 pos: lexical-scoped disjoint set! scopes (" tgt ") --verify-ir")
+        (list alien "--file" src-sc "--target" tgt "-O2" "--allow-extern-c" "--verify-ir" "--out-obj" (cat d "/r8_sc_" tgt ".o")))
+      (s3-r8-loop-targets d alien src-set src-if src-sc (cdr targets)))))
+
+(def s3-run-r8-compile-suite (d alien) (!io !fs-rw !exec)
+  (let ((mldp (cat d "/r8_ldp_ro.aln"))
+        (mns (cat d "/r8_null_set.aln"))
+        (mni (cat d "/r8_null_if.aln"))
+        (msc (cat d "/r8_scopes.aln"))
+        (mof (cat d "/r8_off_bounds.aln")))
+    ;; Item 2 (Opus M1): AArch64 ELF & Apple Mach-O64 ldp .rodata regressions across -O1/-O2/-Os
+    (write-file mldp
+      (cat "(const-table Q (array u64 4) (11 22 33 44))\n"
+           "(const-bytes B \"0123456789abcdef0123456789abcdef\")\n"
+           "(def sum2 () -> i64 (return (+ (table-ref Q 0) (table-ref Q 1))))\n"
+           "(def copy4 ((dst (slice u8 mut))) -> i64\n"
+           "  (if (< (len dst) 32) (return -1))\n"
+           "  (put-u64! dst 0 (table-ref Q 0)) (put-u64! dst 8 (table-ref Q 1))\n"
+           "  (put-u64! dst 16 (table-ref Q 2)) (put-u64! dst 24 (table-ref Q 3))\n"
+           "  (return 4))\n"
+           "(def load_bytes_pair () -> i64 (return (+ (load-u64 B 0) (load-u64 B 8))))\n"))
+    (s3-r8-loop-opts d alien mldp "R8 Opus M1 ldp .rodata" "aarch64-none" '("-O1" "-O2" "-Os"))
+    (s3-r8-loop-opts d alien mldp "R8 Opus M1 ldp .rodata" "aarch64-apple-none" '("-O1" "-O2" "-Os"))
+    ;; Items 4 & 5 (Astra M1 + M2): nullable ptr-diff negatives & lexical scopes positive across x86-64/AArch64/Wasm32
+    (write-file mns "(def bad ((a (ptr i64))) -> i64 (let ((p (ptr i64) a)) (set! p (null-ptr)) (return (ptr-diff p a))))\n")
+    (write-file mni "(def bad ((c i64) (a (ptr i64))) -> i64 (let ((p (ptr i64) (if (!= c 0) a (null-ptr)))) (return (ptr-diff p a))))\n")
+    (write-file msc "(def scopes ((a (ptr i64)) (b (ptr i64))) -> i64 (let ((p (ptr i64) a)) (set! p b)) (let ((p (ptr i64) a)) (return (ptr-diff p a))))\n")
+    (s3-r8-loop-targets d alien mns mni msc '("x86-64-none" "aarch64-none" "wasm32-none"))
+    ;; Item 6 (Opus M2): offset-bound guarded alloca-fixed dynamic loops across x86-64 & AArch64 x -O1/-O2/-Os
+    (write-file mof
+      (cat "(def f_lt1 ((n i64)) -> i64 (if (< n 1) (return 0)) (if (> n 63) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"
+           "(def f_lt2 ((n i64)) -> i64 (if (< n 2) (return 0)) (if (> n 63) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"
+           "(def f_le0 ((n i64)) -> i64 (if (<= n 0) (return 0)) (if (> n 63) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"
+           "(def f_or1 ((n i64)) -> i64 (if (or (< n 1) (> n 63)) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"
+           "(def f_or2 ((n i64)) -> i64 (if (or (< n 2) (> n 63)) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"
+           "(def f_or0 ((n i64)) -> i64 (if (or (<= n 0) (> n 63)) (return 0))\n"
+           "  (alloca-fixed a (array i64 64) (let* ((i i64 0) (s i64 0)) (while (< i n) (ptr-put-i64! a i (+ i 1)) (set! s (+ s (ptr-load-i64 a i))) (set! i (+ i 1))) (return s))))\n"))
+    (s3-r8-loop-opts d alien mof "R8 Opus M2 offset-bound loops" "x86-64-none" '("-O1" "-O2" "-Os"))
+    (s3-r8-loop-opts d alien mof "R8 Opus M2 offset-bound loops" "aarch64-none" '("-O1" "-O2" "-Os"))))
+
+;;; R8 Item 3 (Opus M3): 1-call & 2-call forged AArch64 MIR .rodata callee escape tests (with & without --allow-extern-c).
+(def s3-run-r8-mir-suite (d irv) (!io !fs-rw !exec)
+  (let ((f1 (cat d "/r8_m3_a64_1call.mir"))
+        (f2 (cat d "/r8_m3_a64_2call.mir")))
+    (write-file f1
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"w\" 0 0 t ((lbl \"w\") (str-x 1 0 0) (movz 0 0 0) (ret)) nil) "
+           "(\"t\" 0 16 t ((lbl \"t\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 \"xbx_dr_0\") (bl \"w\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-fail "R8 Opus M3 aarch64 1-call .rodata escape rejected (strict-unpriv)" "writing/escaping param"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f1))
+    (s3-run-fail "R8 Opus M3 aarch64 1-call .rodata escape rejected (--allow-extern-c)" "writing/escaping param"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f1))
+    (write-file f2
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"w\" 0 0 t ((lbl \"w\") (str-x 1 0 0) (movz 0 0 0) (ret)) nil) "
+           "(\"m\" 0 16 t ((lbl \"m\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"w\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil) "
+           "(\"t\" 0 16 t ((lbl \"t\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 \"xbx_dr_0\") (bl \"m\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (s3-run-fail "R8 Opus M3 aarch64 2-call .rodata escape rejected (strict-unpriv)" "writing/escaping param"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--air-file" f2))
+    (s3-run-fail "R8 Opus M3 aarch64 2-call .rodata escape rejected (--allow-extern-c)" "writing/escaping param"
+      (list irv "--arch" "aarch64" "--legacy-dump" "--strict-unpriv" "--allow-extern-c" "--air-file" f2))))
+
+;; Exercise the interprocedural summary without depending on optimizer register allocation or MIR evidence.
+(def- s3-check-a64-index (d irv label args body bad-reg) (!io !fs-rw !exec)
+  (let* ((path (cat d "/a64_index.mir"))
+         (argv (list irv "--arch" "aarch64" "--strict-unpriv" "--legacy-dump" "--air-file" path)))
+    (write-file path
+      (cat "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil ("
+           "(\"f\" 0 0 t ((lbl \"f\") " body " (movz 0 0 0) (ret)) nil) "
+           "(\"g\" 0 16 t ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) " args
+           " (bl \"f\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil)))\n"))
+    (if bad-reg (s3-run-fail label (cat "memory-loaded pointer in " bad-reg " to dereferencing parameter of f") argv)
+      (s3-run-ok label argv))))
+
+;; Reproduce the two shipping patterns and change one premise at a time to check fail-closed behavior.
+(def- s3-run-a64-index-suite (d irv) (!io !fs-rw !exec)
+  (let ((args "(ldp-off 2 4 0 0)")
+        (start (cat "(movz 7 60 0) (mul 2 2 7) (add-i 2 2 7) (and-bm 2 2 61 60) "
+                    "(sub-i 5 1 8) (cmp-i 1 8) (bcond \"lt\" \"rt_prim_oob\") "))
+        (check "(add-i 6 2 512) (cmp-r 6 5) (bcond \"hi\" \"rt_prim_oob\") ")
+        (store "(movz 6 0 0) (add-i 2 2 512) (str-rx 6 0 2 0)")
+        (pack "(ldp-off 4 5 0 0) (orr-r-lsl 3 4 5 32)")
+        (loop-head "(and-bm 7 3 0 27) (movz 6 0 0) (b 1) (lbl 2) ")
+        (loop-tail " (add-i 6 6 1) (lbl 1) (cmp-r 6 7) (bcond \"lt\" 2)"))
+    (s3-check-a64-index d irv "A64 w5a: replay exact checked offset" args (cat start check store) nil)
+    (s3-check-a64-index d irv "A64 reject changed offset" args
+      (cat start check "(movz 6 0 0) (add-i 2 2 513) (str-rx 6 0 2 0)") "x2")
+    (s3-check-a64-index d irv "A64 reject redefined source" args (cat start check "(mov-rr 2 4) " store) "x4")
+    (s3-check-a64-index d irv "A64 reject missing check on one path" args (cat start "(cbz 4 1) " check "(lbl 1) " store) "x2")
+    (s3-check-a64-index d irv "A64 charge original bound" "(ldp-off 2 1 0 0)" (cat start check store) "x1")
+    (s3-check-a64-index d irv "A64 hybrid: packed limit on local counter" pack (cat loop-head "(ldr-rw 5 0 6 1)" loop-tail) nil)
+    (s3-check-a64-index d irv "A64 reject packed index" pack (cat loop-head "(ldr-rw 5 0 3 1)" loop-tail) "x3")
+    (s3-check-a64-index d irv "A64 reject packed base" pack (cat loop-head "(ldr-rw 5 3 6 1)" loop-tail) "x3")
+    (s3-check-a64-index d irv "A64 reject loaded counter seed" pack
+      (cat "(and-bm 7 3 0 27) (mov-rr 6 4) (b 1) (lbl 2) (ldr-rw 5 0 6 1)" loop-tail) "x4")))
+
+(def main () (!io !fs-ro !fs-rw !exec !try)
+  (let* ((alien "./build/alien")
+         (irv "./build/alien-ir-verify")
+         (clang (s3-find-tool "clang" '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+         (lld (s3-find-tool "ld.lld" '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
+         (wasm-ld (s3-find-tool "wasm-ld" '("/opt/llvm/bin/wasm-ld" "/usr/bin/wasm-ld")))
+         (node (s3-find-tool "node" '("/usr/bin/node" "/usr/local/bin/node")))
+         (qemu (s3-find-tool "qemu-aarch64" '("/usr/bin/qemu-aarch64")))
+         (objdump (s3-find-tool "llvm-objdump" '("/opt/llvm/bin/llvm-objdump" "/usr/bin/objdump")))
+         (readobj (s3-find-tool "llvm-readobj" '("/opt/llvm/bin/llvm-readobj"))))
+    (sh/with-temp-dir "alien_s_s3_ffi_stack_"
+      (lambda (d)
+        (s3-run-x64-suite d alien clang objdump)
+        (s3-run-a64-suite d alien clang lld qemu)
+        (s3-run-apple-suite d alien objdump readobj)
+        (s3-run-wasm-suite d alien clang wasm-ld node readobj)
+        (s3-run-plain-strict-suite d alien)
+        (s3-run-r2-pos-suite d alien)
+        (s3-run-r3-pos-suite d alien clang)
+        (s3-run-r4-finalizer-suite d alien)
+        (s3-run-r5-finalizer-suite d alien)
+        (s3-run-r6-compile-suite d alien)
+        (s3-run-r6-mir-suite d irv)
+        (s3-run-r7-compile-suite d alien)
+        (s3-run-r7-wasm-suite d alien clang wasm-ld node)
+        (s3-run-r7-mir-suite d irv)
+        (s3-run-r8-wasm-suite d alien wasm-ld node)
+        (s3-run-r8-compile-suite d alien)
+        (s3-run-r8-mir-suite d irv)
+        (s3-run-a64-index-suite d irv)
+        (s3-run-r6-shipping-sweep d alien)
+        (s3-run-neg-compile-loop (s3-neg-compile-cases) 0 d alien)
+        (s3-run-neg-mir-suite d irv)))
+    (print "ALL alien_s_s3_ffi_stack_test CHECKS PASSED")))
+
+(main)

@@ -2087,3 +2087,934 @@
 (def xav-resolve-regress-jobs ((jobs list)) -> list (!fs-ro !exec !try)
   (let ((ue (xav-resolve-regress-unit-err)))
     (xav-resolve-regress-jobs-loop jobs (if ue (cons nil (cat "resolver unit check failed: " ue)) (xav-build-regress-index)) nil)))
+
+;;; ============================================================================
+;;; Section 11: Raw Alien-S Round-4 Forged-Dump Pins (`cb-ret`/`cb-req`, `ext-cb-ret`, frame-pointer calls, `ccmp`,
+;;;             `cmov`/`csel`, and plain `--strict-unpriv` `mp`/`slen`/FP/stack-slot laundering on both ISAs)
+;;; ============================================================================
+
+;; x86-64 raw-s dump entry `name` over `insts` (label prepended); `ev` is an optional evidence element.
+(def- xav-r4-xf ((name str) (insts list) ev) -> list
+  (if (null ev) (list name 0 0 t (cons (list 0 name) insts) nil) (list name 0 0 t (cons (list 0 name) insts) nil ev)))
+
+(def- xav-r4-x64 ((fns list) (v2 bool)) -> list
+  (list (if v2 'xa-air-mir-dump-v2 'xa-air-mir-dump) "x64-alien-s" nil nil fns))
+
+;; Wrap x86-64 `body` in the canonical framed prologue (`rsp` 8 mod 16 at calls with `sub rsp, k`) and epilogue.
+(def- xav-r4-fr ((body list) (k i64)) -> list
+  (append (list '(18 5) '(1 5 4) '(20 0) (list 12 4 k)) (append body '((1 4 5) (19 5) (21)))))
+
+;; AArch64 raw-s dump entry with `csp-v1` call evidence `calls` and optional extra evidence sections `extra`.
+(def- xav-r4-af ((name str) (insts list) (calls list) (fb i64) (extra list)) -> list
+  (list name 0 fb t (cons (list 'lbl name) insts) nil
+        (append (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls calls))) extra)))
+
+(def- xav-r4-a64 ((fns list)) -> list (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns))
+
+;; Wrap AArch64 `body` in the canonical `stp x29, x30` frame.
+(def- xav-r4-afr ((body list)) -> list
+  (append '((stp-pre 29 30 31 -2) (mov-rr 29 31)) (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+
+(def- xav-r4-x64-cb-rows () -> list
+  (let* ((call-ret (lambda ((pre list) (callee str)) -> list
+                     (xav-r4-xf "xfn:top" (xav-r4-fr (append pre (list (list 9 callee) '(28 0 0) '(5 "e" "rt_prim_oob") '(1 10 0) '(59 10))) 8) nil)))
+         (id (xav-r4-xf "xfn:id" '((1 0 7) (21)) nil))
+         (callp (xav-r4-xf "xfn:callp" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10)) 8) nil)))
+    (list
+      (list "x64-r4-neg-cbret-id-const" (xav-r4-x64 (list id (funcall call-ret '((4 7 1094795585)) "xfn:id")) nil) nil "provenance")
+      (list "x64-r4-pos-cbret-id-param" (xav-r4-x64 (list id (funcall call-ret nil "xfn:id")) nil) t nil)
+      (list "x64-r4-pos-cbret-relay2"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:get" '((2 0 7 0) (21)) nil) (xav-r4-xf "xfn:fwd" (xav-r4-fr '((9 "xfn:get")) 8) nil)
+                              (funcall call-ret nil "xfn:fwd")) nil) t nil)
+      (list "x64-r4-neg-cbret-frame-alias"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:fa" (xav-r4-fr '((4 1 4096) (3 5 -16 1) (14 8 5 -16) (2 0 8 0)) 24) nil)
+                              (funcall call-ret nil "xfn:fa")) nil) nil "provenance")
+      (list "x64-r4-neg-cbret-rodata"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:bad" '((15 8 "xbx_dr_0") (2 0 8 0) (21)) nil) (funcall call-ret nil "xfn:bad")) nil) nil nil)
+      (list "x64-r4-neg-cbreq-const" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 4096) (9 "xfn:callp")) 8) nil)) nil)
+            nil "callback-invoking")
+      (list "x64-r4-neg-cbreq-tail-const" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" '((4 7 4096) (7 "xfn:callp")) nil)) nil)
+            nil "callback-invoking")
+      (list "x64-r4-pos-cbreq-param" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "xfn:callp")) 8) nil)) nil) t nil)
+      (list "x64-r4-neg-fw-frame-arg"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:fw" '((4 1 16705) (3 7 8 1) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (3 5 -24 7) (14 7 5 -32) (9 "xfn:fw") (2 10 5 -24) (59 10)) 40) nil))
+                        nil) nil "provenance")
+      (list "x64-r4-pos-cmov-cb"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (28 6 6) (5 "e" "rt_prim_oob") (1 10 7) (22 2 1) (76 "l" 10 6) (59 10)) 8) nil)) nil)
+            t nil)
+      (list "x64-r4-neg-cmov-const"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (4 11 4096) (1 10 7) (22 2 1) (76 "l" 10 11) (59 10)) 8) nil)) nil)
+            nil "provenance")
+      (list "x64-r4-neg-extcbret-local"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:id" '((1 0 7) (21)) '(ev 1 (ext-cb-ret)))
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 4096) (9 "xfn:id") (28 0 0) (5 "e" "rt_prim_oob") (1 10 0) (59 10)) 8) '(ev 1 (ext-cb-ret 6)))) t)
+            nil "ext-cb-ret")
+      (list "x64-r4-neg-extcbret-oob" (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb")) 8) '(ev 1 (ext-cb-ret 99)))) t)
+            nil "out of range")
+      (list "x64-r4-pos-extcbret-ext"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb") (28 0 0) (5 "e" "rt_prim_oob") (1 10 0) (59 10)) 8) '(ev 1 (ext-cb-ret 6)))) t)
+            t nil))))
+
+(def- xav-r4-x64-mp-rows () -> list
+  (let ((fr24 (lambda ((b list)) -> list (xav-r4-xf "xfn:f" (xav-r4-fr b 24) nil))))
+    (list
+      (list "x64-r4-neg-mp-misalign-spill" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -20 0) (2 0 5 -20) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-op39-hibyte" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -24 0) (4 1 0) (39 5 -17 1) (2 0 5 -24) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-op136-hi32" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -24 0) (4 1 0) (136 5 -20 1) (2 0 5 -24) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-cmp-m1-add" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 8 -1) (22 0 8) (5 "ae" "rt_prim_oob") (23 6 0) (2 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-cmp-m1-sib" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 8 -1) (22 0 8) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-bogus-big" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 1 9223372036854775807) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-bogus-imm" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (10 0 1000000) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-big-ubnd" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (10 0 70000) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-self" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (14 1 0 1) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-ptr-minus-base"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 0) (24 0 7) (4 1 140737488355327) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-pos-mp-cmp-len" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (22 0 6) (5 "ae" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil) t nil)
+      (list "x64-r4-neg-mp-argl-cmp-m1"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:deref" '((4 8 -1) (22 7 8) (5 "ae" "rt_prim_oob") (23 6 7) (2 0 6 0) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 7 8) (9 "xfn:deref")) 8) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-argl-bound"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:deref" '((22 7 6) (5 "ae" "rt_prim_oob") (187 0 2 7) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 1 8) (2 6 1 16) (9 "xfn:deref")) 8) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-rbx-chan"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:rbxd" '((2 0 3 0) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((3 5 -16 3) (2 3 7 8) (9 "xfn:rbxd") (2 3 5 -16)) 24) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-unk-store"
+            (xav-r4-x64 (list (funcall fr24 '((4 1 0) (3 5 -24 1) (2 0 7 8) (14 2 5 -32) (23 2 6) (3 2 0 0) (2 0 5 -24) (2 0 0 0)))) nil) nil nil))))
+
+(def- xav-r4-a64-cb-rows () -> list
+  (let* ((top-call (lambda ((pre list) (callee str) (i i64)) -> list
+                     (xav-r4-af "top" (xav-r4-afr (append pre (list (list 'bl callee) '(cbz 0 "rt_prim_oob") '(mov-rr 9 0) '(blr 9))))
+                                (list (list i (list 'call callee) 1) (list (fx+ i 3) '(icall) 1)) 32 nil)))
+         (id (xav-r4-af "id" '((ret)) nil 0 nil)))
+    (list
+      (list "a64-r4-neg-cbret-id-const" (xav-r4-a64 (list id (funcall top-call '((movz 0 4096 0)) "id" 4))) nil "provenance")
+      (list "a64-r4-pos-cbret-id-param" (xav-r4-a64 (list id (funcall top-call nil "id" 3))) t nil)
+      (list "a64-r4-neg-cbret-frame-alias"
+            (xav-r4-a64 (list (xav-r4-af "fa" (xav-r4-afr '((sub-i 31 31 16) (movz 1 4096 0) (stur-x 1 29 -16) (sub-i 8 29 16) (ldr-x 0 8 0))) nil 48 nil)
+                              (funcall top-call nil "fa" 3))) nil "provenance")
+      (list "a64-r4-neg-cbret-tbnz-skip"
+            (xav-r4-a64 (list (xav-r4-af "bad" '((movz 0 4096 0) (tbnz 1 0 ".Lr") (ldr-x 0 2 0) (lbl ".Lr") (ret)) nil 0 nil)
+                              (funcall top-call nil "bad" 3))) nil "provenance")
+      (list "a64-r4-neg-cbreq-const"
+            (xav-r4-a64 (list (xav-r4-af "callp" (xav-r4-afr '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9))) '((5 (icall) 1)) 32 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((movz 0 4096 0) (bl "callp"))) '((4 (call "callp") 1)) 32 nil))) nil "callback-invoking")
+      (list "a64-r4-neg-fw-frame-arg"
+            (xav-r4-a64 (list (xav-r4-af "fw" '((movz 1 16705 0) (str-x 1 0 16) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((sub-i 31 31 32) (cbz 0 "rt_prim_oob") (stur-x 0 29 -16) (sub-i 0 29 32) (bl "fw") (ldur-x 9 29 -16) (blr 9)))
+                                         '((7 (call "fw") 1) (9 (icall) 1)) 64 nil))) nil "provenance")
+      (list "a64-r4-pos-ccmp-nz"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((mov-rr 9 0) (cmp-r 2 1) (ccmp-i 9 0 4 "cs") (bcond "eq" "rt_prim_oob") (blr 9))) '((7 (icall) 1)) 32 nil))) t nil)
+      (list "a64-r4-pos-csel-cb"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((cbz 0 "rt_prim_oob") (cbz 1 "rt_prim_oob") (cmp-r 2 3) (csel 9 1 0 "lt") (blr 9))) '((7 (icall) 1)) 32 nil))) t nil)
+      (list "a64-r4-neg-csel-const"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((cbz 0 "rt_prim_oob") (movz 1 4096 0) (cmp-r 2 3) (csel 9 1 0 "lt") (blr 9))) '((7 (icall) 1)) 32 nil))) nil "provenance")
+      (list "a64-r4-neg-extcbret-local"
+            (xav-r4-a64 (list id (xav-r4-af "top" (xav-r4-afr '((movz 0 4096 0) (bl "id") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9)))
+                                            '((4 (call "id") 1) (7 (icall) 1)) 32 '((ext-cb-ret 4))))) nil "ext-cb-ret")
+      (list "a64-r4-pos-extcbret-ext"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((movz 0 1 0) (bl "c_get_cb") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9)))
+                                         '((4 (call "c_get_cb") 1) (7 (icall) 1)) 32 '((ext-cb-ret 4))))) t nil))))
+
+(def- xav-r4-a64-mp-rows () -> list
+  (let ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16))) (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      (list "a64-r4-neg-mp-hibyte"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((ldr-x 8 0 8) (stur-x 8 29 -16) (movz 9 0 0) (stur-b 9 29 -9) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-misalign"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((ldr-x 8 0 8) (stur-x 8 29 -12) (ldur-x 8 29 -12) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-cmp-m1-add"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movn 9 0 0) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (add-r 1 1 8) (ldr-x 0 1 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-cmp-m1-rx"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movn 9 0 0) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-big-movz"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movz 9 2 1) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-big-imm12"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (cmp-i12 8 4000) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-pos-mp-cmp-len"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (cmp-r 8 2) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil))) t nil)
+      (list "a64-r4-neg-mp-ptrminus"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 2 0 0) (sub-r 2 2 0) (tbnz 2 63 "rt_prim_oob") (movz 9 32767 3) (cmp-r 2 9) (bcond "gt" "rt_prim_oob") (ldr-rx 0 0 2 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-ltmax"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 2 0 0) (tbnz 2 63 "rt_prim_oob") (movz 9 32767 3) (cmp-r 2 9) (bcond "ge" "rt_prim_oob") (tbnz 2 63 "rt_prim_oob") (ldr-rx 0 1 2 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-argl-cmp-m1"
+            (xav-r4-a64 (list (xav-r4-af "deref" '((movn 9 0 0) (cmp-r 0 9) (bcond "hs" "rt_prim_oob") (add-r 1 1 0) (ldr-x 0 1 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 0 0 8) (bl "deref"))) '((4 (call "deref") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-x23-chan"
+            (xav-r4-a64 (list (xav-r4-af "x23d" '((ldr-x 0 23 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (append pre (append '((stur-x 23 29 -16) (ldr-x 23 0 8) (bl "x23d") (ldur-x 23 29 -16)) post)) '((6 (call "x23d") 1)) 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-dynstore"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 31 29 -16) (ldr-x 8 0 8) (movz 9 0 0) (sub-i 10 29 16) (str-rx 8 10 9 0) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil nil))))
+
+;; FP/SIMD round-trip `mp` laundering pins (`--strict-unpriv --allow-fp-simd`, Neon R3 H2 family 3).
+(def- xav-r4-fp-rows () -> list
+  (list (list "x64-r4-neg-mp-op79-80" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (79 0 0) (80 0 0) (2 0 0 0) (21)) nil)) nil) nil "memory-loaded")
+        (list "a64-r4-neg-mp-fmov-rt" (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (fmov-dx 0 8) (fmov-xd 8 0) (ldr-x 0 8 0) (ret)) nil 0 nil))) nil "memory-loaded")
+        (list "a64-r4-neg-mp-fpld" (xav-r4-a64 (list (xav-r4-af "f" '((ldr-d 0 0 8) (fmov-xd 8 0) (ldr-x 0 8 0) (ret)) nil 0 nil))) nil "memory-loaded")))
+
+;; Round-4 forged-dump pins: callback provenance under `--allow-extern-c`, plain `--strict-unpriv` `mp` laundering, and
+;; `ext-cb-ret` evidence rejection without `--allow-extern-c`.
+;; Round-4b x86-64 and AArch64 forged-dump regression pins for sub-jl/js, op3-skip, spv, bdep, sib, orm, rlb, ccmp,
+;; descending-counter termination, and loop-body O(1) slot-clear generation normalization.
+(def- xav-r4b-x64-rows () -> list
+  (let ((pre '((18 5) (1 5 4) (20 0) (12 4 32))) (post '((1 4 5) (19 5) (21))))
+    (list
+      (list "x64-r4b-neg-sub-js-wrap"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (12 6 4) (5 "s" "rt_prim_oob") (22 0 6) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-sub-jl"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (12 6 4) (5 "l" "rt_prim_oob") (22 0 6) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            t nil)
+      (list "x64-r4b-neg-op3-skip-388"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((2 0 7 8) (2 1 7 16) (3 5 -16 1) (388 0 5 -16) (3 5 -16 6) (5 "a" "rt_prim_oob") (187 0 7 0)) post)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-op3-skip-add"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((2 11 7 8) (11 11 922) (3 5 -16 11) (5 "s" "rt_prim_oob") (22 11 6) (5 "ge" "rt_prim_oob") (40 0 7 11)) post)) nil)) nil)
+            t nil)
+      (list "x64-r4b-neg-spv-src-overwrite"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((3 5 -16 6) (2 11 5 -16) (12 11 8) (3 5 -24 11) (4 11 1000) (3 5 -16 11) (2 11 5 -16) (10 11 8) (5 "l" "rt_prim_oob") (2 0 7 8) (388 0 5 -24) (5 "a" "rt_prim_oob") (187 0 7 0)) post)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-bdep-spill-launder"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" (append pre (append '((22 2 6) (5 "ae" "rt_prim_oob") (23 7 2) (3 5 -16 7) (2 0 5 -16) (2 0 0 0)) post)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 6 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-sib-scaled-swap"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" '((22 2 6) (5 "ae" "rt_prim_oob") (44 0 2 7) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-orm-unsigned"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" '((22 2 1) (5 "ae" "rt_prim_oob") (28 2 2) (5 "s" "rt_prim_oob") (22 1 6) (5 "ge" "rt_prim_oob") (40 0 7 1) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 1 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-rlb-unsigned-src"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((10 8 16) (5 "b" "rt_prim_oob") (22 6 8) (5 "l" "rt_prim_oob") (14 1 6 -8) (2 0 7 8) (22 0 1) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-loop-mutate-len"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((163 9 9) (0 1) (14 2 6 -8) (14 10 9 132360) (22 6 10) (5 "l" "rt_prim_oob") (2 0 7 8) (22 0 2) (5 "a" "rt_prim_oob") (187 0 7 0) (12 6 100) (11 9 48) (22 1 8) (5 "l" 1) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-loop-clear-term"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((3 5 -16 6) (14 1 5 -32) (4 2 0) (0 1) (41 1 2 0) (11 2 1) (10 2 16) (5 "b" 1) (4 0 0)) post)) nil)) nil)
+            t nil))))
+
+(def- xav-r4b-a64-rows () -> list
+  (let ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32))) (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      (list "a64-r4b-neg-spv-src-overwrite"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (ldur-x 16 29 -16) (sub-i 16 16 8) (stur-x 16 29 -24) (movz 16 1000 0) (stur-x 16 29 -16) (ldur-x 16 29 -16) (cmp-i 16 8) (bcond "lt" "rt_prim_oob") (ldr-x 8 0 8) (ldur-x 16 29 -24) (cmp-r 8 16) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0)) post)) nil 64 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-ccmp-bad-nzcv"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 1 16) (ccmp-i 2 1 8 "ge") (ccmp-i 2 3 4 "ge") (bcond "gt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-pos-ccmp-2deep"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 1 16) (ccmp-i 2 1 8 "ge") (ccmp-i 2 3 0 "ge") (bcond "gt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            t nil)
+      (list "a64-r4b-neg-bdep-spill-launder"
+            (xav-r4-a64 (list (xav-r4-af "cal" (append pre (append '((cmp-r 2 1) (bcond "hs" "rt_prim_oob") (add-r 0 0 2) (stur-x 0 29 -16) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 64 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 1 0 8) (bl "cal"))) '((4 (call "cal") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-snn-slot-overwrite"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (ldur-x 16 29 -16) (cmp-i 16 8) (bcond "lt" "rt_prim_oob") (stur-x 3 29 -16) (ldur-x 16 29 -16) (sub-i 4 16 8) (ldr-x 8 0 8) (cmp-r 8 4) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0)) post)) nil 64 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-rlb-unsigned-src"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 2 16) (bcond "lo" "rt_prim_oob") (cmp-r 1 2) (bcond "lt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-orm-killed"
+            (xav-r4-a64 (list (xav-r4-af "cal" '((cmp-r 2 3) (bcond "ge" "rt_prim_oob") (sub-i 3 3 100) (tbnz 2 63 "rt_prim_oob") (cmp-r 3 1) (bcond "ge" "rt_prim_oob") (ldr-rx 0 0 3 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 3 0 8) (bl "cal"))) '((4 (call "cal") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-pos-dec-loop-term"
+            (xav-r4-a64 (list (xav-r4-af "f" '((movz 7 10000 0) (lbl 1) (sub-i 7 7 1) (cbnz 7 1) (movz 0 0 0) (ret)) nil 0 nil)))
+            t nil)
+      (list "a64-r4b-pos-loop-clear-term"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (sub-i 2 29 32) (movz 3 0 0) (movz 4 0 0) (lbl 1) (str-rb 3 2 4 0) (add-i 4 4 1) (cmp-i 4 16) (bcond "cc" 1) (movz 0 0 0)) post)) nil 64 nil)))
+            t nil))))
+
+;; Forged-MIR kill cases & positive twins for Wave S3-1 R1 x86-64 verifier soundness seals:
+;; borrow-table reload taint (op 3/45 -> op 2/38/95/44/76), `sub` FP laundering (`2*fp-fp` & realigned-unaligned),
+;; over-aligned realignment padding overlap & mid-body realignment, pure-leaf tail-jump/stack-arg bypass, and `c-fn` callbacks.
+(def- xav-s3-r1-x64-rows () -> list
+  (let* ((ec-cb '((extern-c ("c_reg" 128 128))))
+         (ec-no '((extern-c ("c_reg" 128 0))))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) tr)))
+         (cb-fn (xav-r4-xf "xfn:my_cb" '((4 0 7) (21)) '(ev 1)))
+         (al-hdr '((18 5) (1 5 4) (20 0) (12 4 24) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (al-fn (lambda ((body list)) -> list (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append al-hdr (append body epil)) nil)) nil)))
+         (ptbl-fn (lambda ((body list)) -> list
+                    (xav-r4-x64 (list (xav-r4-xf "xfn:f" (xav-r4-fr (append '((14 1 5 -32) (14 2 5 -24)) body) 40) nil)) nil)))
+         (sib-fn (lambda ((body list)) -> list
+                   (xav-r4-x64 (list (xav-r4-xf "xfn:f"
+                     (xav-r4-fr (append '((14 1 5 -40) (14 2 5 -32) (4 9 0) (3 1 0 9) (3 1 8 9) (10 7 2) (5 "ae" "rt_prim_oob") (45 1 7 2 0)) body) 48) nil)) nil))))
+    (list
+      ;; Borrow-table reload taint (op 3 / op 45 -> op 2 / op 38 / op 95 / op 44 / op 76)
+      (list "x64-s3r1-neg-ptbl-op3-reload-op2" (funcall ptbl-fn '((3 1 0 2) (2 0 1 0))) nil "frame pointer")
+      (list "x64-s3r1-neg-ptbl-op3-reload-op38" (funcall ptbl-fn '((3 1 0 2) (38 0 1 0))) nil "frame pointer")
+      (list "x64-s3r1-neg-ptbl-op3-reload-xmm95" (funcall ptbl-fn '((3 1 0 2) (95 0 1 0) (4 0 0))) nil "XMM")
+      (list "x64-s3r1-neg-ptbl-op45-reload-op44" (funcall sib-fn '((44 0 1 7 0))) nil "frame pointer")
+      (list "x64-s3r1-neg-ptbl-op45-reload-cmov76" (funcall sib-fn '((2 8 1 0) (4 0 1) (10 7 0) (76 "e" 0 8))) nil "frame pointer")
+      ;; `sub` frame-pointer laundering (`2*fp - fp` and realigned-vs-unaligned residue leak) + exact same-anchor positive twin
+      (list "x64-s3r1-neg-sub-2fp-minus-fp"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (xav-r4-fr '((14 0 5 -24) (1 2 0) (23 0 0) (24 0 2)) 24) nil)) nil)
+            nil "frame pointer")
+      (list "x64-s3r1-neg-sub-realign-vs-rbp" (funcall al-fn '((14 0 4 0) (14 2 5 -16) (24 0 2))) nil "frame pointer")
+      (list "x64-s3r1-pos-sub-exact-same-anchor"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (xav-r4-fr '((14 0 5 -16) (14 2 5 -24) (24 0 2)) 24) nil)) nil) t nil)
+      ;; Over-aligned realignment worst-case `[off, off+48]` overlap & mid-body realignment
+      (list "x64-s3r1-neg-realign-overlap-saved" (funcall al-fn '((4 0 0) (3 4 48 0))) nil "protected frame header")
+      (list "x64-s3r1-neg-realign-midbody"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (xav-r4-fr '((4 0 1) (31 4 -64) (4 0 0)) 24) nil)) nil)
+            nil "prologue")
+      ;; Declared `c-fn` callback to C positive + non-`c-fn` slot negative + local label negative
+      (list "x64-s3r1-pos-extc-cb-declared"
+            (funcall mk-ec (list cb-fn (xav-r4-xf "xfn:top" (xav-r4-fr '((15 7 "xfn:my_cb") (9 "c_reg")) 8) '(ev 1))) ec-cb) t nil)
+      (list "x64-s3r1-neg-extc-cb-undeclared-slot"
+            (funcall mk-ec (list cb-fn (xav-r4-xf "xfn:top" (xav-r4-fr '((15 7 "xfn:my_cb") (9 "c_reg")) 8) '(ev 1))) ec-no) nil "address")
+      (list "x64-s3r1-neg-extc-cb-local-label"
+            (funcall mk-ec (list (xav-r4-xf "xfn:top" (xav-r4-fr '((0 ".Lloc") (15 7 ".Lloc") (9 "c_reg")) 8) '(ev 1))) ec-cb)
+            nil "local code label"))))
+
+;; Plain `--strict-unpriv` (no `--allow-extern-c`) forged-MIR kill cases for pure-leaf `xav-s-pure-leaf-insts-p`.
+(def- xav-s3-r1-pureleaf-x64-rows () -> list
+  (let ((ev-pure '(ev 1 (air-fn "xfn:h")))
+        (ev-s7 '(ev 1 (air-fn "h") (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+                  (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0))
+                  1 0 (entry-copy 5 6 (0 "g" 5 0)) (calls))))
+        (ev-top '(ev 1 (air-fn "top") (tier2-v1 (sig (params i64) (rets i64) legacy)
+                   (layout (0 i64 gpr 0)) 0 16 (entry-copy 0 0) (calls (7 "xfn:h" 1 (0 "ld" 6)))))))
+    (list
+      (list "x64-s3r1-neg-pureleaf-tailjump"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:evil" '((2 0 7 0) (21)) '(ev 1))
+                              (xav-r4-xf "xfn:h" '((7 "xfn:evil")) ev-pure)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "xfn:h") (2 0 0 0)) 8) '(ev 1))) t)
+            nil "memory-loaded")
+      (list "x64-s3r1-neg-pureleaf-stackarg"
+            (xav-r4-x64 (list (list "xfn:h" 0 16 t (cons '(0 "xfn:h") (xav-r4-fr '((2 0 5 16)) 8)) nil ev-s7)
+                              (list "xfn:top" 0 96 t (cons '(0 "xfn:top") (xav-r4-fr '((2 1 7 0) (3 4 0 1) (9 "xfn:h") (2 0 0 0)) 88)) nil ev-top)) t)
+            nil "memory-loaded"))))
+
+;; Forged-MIR kill cases & positive twins for Wave S3-1 R1 AArch64 verifier soundness seals:
+;; `'str-rx` borrow-table reload taint (`ldr-x`/`ldr-rx`/`ldr-d`), over-aligned padding overlap & mid-body `and-bm`,
+;; and declared `c-fn` callbacks.
+(def- xav-s3-r1-a64-rows () -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (strx-pre (append pre '((sub-i 1 29 48) (sub-i 2 29 32) (movz 4 0 0) (str-x 4 1 0) (str-x 4 1 8) (cmp-i 3 2) (bcond "hs" "rt_prim_oob") (str-rx 2 1 3 1))))
+         (al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tr)))
+         (cb-fn (xav-r4-af "my_cb" '((movz 0 7 0) (ret)) nil 0 nil)))
+    (list
+      ;; `'str-rx` borrow-table reload taint (`ldr-x`, `ldr-rx`, `ldr-d`)
+      (list "a64-s3r1-neg-strx-reload-ldrx"
+            (xav-r4-a64 (list (xav-r4-af "f" (append strx-pre (append '((ldr-x 0 1 0)) post)) nil 64 nil))) nil "forbids reading")
+      (list "a64-s3r1-neg-strx-reload-ldrrx"
+            (xav-r4-a64 (list (xav-r4-af "f" (append strx-pre (append '((ldr-rx 0 1 3 1)) post)) nil 64 nil))) nil "frame/stack pointer")
+      (list "a64-s3r1-neg-strx-reload-ldrd"
+            (xav-r4-a64 (list (xav-r4-af "f" (append strx-pre (append '((ldr-d 0 1 0) (movz 0 0 0)) post)) nil 64 nil))) nil "FP/SIMD")
+      ;; Over-aligned `and-bm` worst-case `[off, off+48]` overlap & mid-body realignment
+      (list "a64-s3r1-neg-realign-overlap-fp"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append '((movz 0 0 0) (str-x 0 31 48)) post)) nil 96 nil))) nil "frame")
+      (list "a64-s3r1-neg-realign-midbody"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((movz 0 1 0) (add-i 9 31 0) (and-bm 31 9 58 57)) post)) nil 112 nil)))
+            nil "prologue")
+      ;; Declared `c-fn` callback to C positive + non-`c-fn` slot negative + local label negative
+      (list "a64-s3r1-pos-extc-cb-declared"
+            (funcall mk-ec (list cb-fn (xav-r4-af "top" (xav-r4-afr '((adr-lbl 0 "my_cb") (bl "c_reg"))) '((4 (call "c_reg") 1)) 16 nil))
+              '((extern-c ("c_reg" 1 1)))) t nil)
+      (list "a64-s3r1-neg-extc-cb-undeclared-slot"
+            (funcall mk-ec (list cb-fn (xav-r4-af "top" (xav-r4-afr '((adr-lbl 0 "my_cb") (bl "c_reg"))) '((4 (call "c_reg") 1)) 16 nil))
+              '((extern-c ("c_reg" 1 0)))) nil "code label")
+      (list "a64-s3r1-neg-extc-cb-local-label"
+            (funcall mk-ec (list (xav-r4-af "top" (xav-r4-afr '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (bl "c_reg"))) '((5 (call "c_reg") 1)) 16 nil))
+              '((extern-c ("c_reg" 1 1)))) nil "code label"))))
+
+;; Plain `--strict-unpriv` (no `--allow-extern-c`) forged-MIR kill cases for AArch64 pure-leaf `xav-s-pure-leaf-insts-p`.
+(def- xav-s3-r1-pureleaf-a64-rows () -> list
+  (let ((t2-h '(tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+                 (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6) (7 i64 gpr 7) (8 i64 tier2 0))
+                 1 0 (entry-copy 5 6 (0 "m" 5 0)) (calls)))
+        (t2-top '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 16 (entry-copy 0 0) (calls (7 "h" 1 (0 "ld" 6))))))
+    (list
+      (list "a64-s3r1-neg-pureleaf-tailbr"
+            (xav-r4-a64 (list (xav-r4-af "evil" '((ldr-x 0 0 0) (ret)) nil 0 nil)
+                              (xav-r4-af "h" '((b "evil")) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((bl "h") (ldr-x 0 0 0))) '((3 (call "h") 1)) 16 nil)))
+            nil "memory-loaded")
+      (list "a64-s3r1-neg-pureleaf-stackarg"
+            (xav-r4-a64 (list (xav-r4-af "h" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 31 29 -8)
+                                               (ldr-x 0 29 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                         nil 32 (list '(air-fn "h") t2-h))
+                              (xav-r4-af "top" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96) (stur-x 31 29 -8)
+                                                 (ldur-x 8 0 0) (str-x 8 31 0) (bl "h") (ldr-x 0 0 0)
+                                                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                         '((7 (call "h") 1)) 112 (list '(air-fn "top") t2-top))))
+            nil "memory-loaded"))))
+
+;; Wave S3-1 R2 forged-MIR kill cases & positive twins (C1, H1 x64+A64, M4 symmetry, L3 pure-leaf hardening).
+(def- xav-s3-r2-x64-ec-rows () -> list
+  (let* ((al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (cb-fn (xav-r4-xf "xfn:my_cb" '((4 0 7) (21)) '(ev 1)))
+         (al-fn (lambda ((body list)) -> list (xav-r4-x64 (list cb-fn (xav-r4-xf "xfn:f" (append al-hdr (append body epil)) nil)) nil)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) tr))))
+    (list
+      ;; H1 x86-64: mixed rsp/rbp anchors across realignment pad cannot forge callback provenance or non-NULL
+      (list "x64-s3r2-neg-realign-mixed-cb-forge"
+            (funcall al-fn '((15 10 "xfn:my_cb") (3 4 0 10) (4 9 42) (3 5 -96 9) (2 10 4 0) (59 10)))
+            nil "callback provenance")
+      (list "x64-s3r2-neg-realign-mixed-cb-reload-rbp"
+            (funcall al-fn '((4 9 0) (3 5 -96 9) (15 10 "xfn:my_cb") (3 4 0 10) (2 10 5 -96) (59 10)))
+            nil "callback provenance")
+      ;; M4 x86-64: leftover non-arg rcx holding leaf-addr passes 1-arg extern-c; declared non-c-fn rdi rejected; call-r leaf-addr arg passes; local lbl rejected
+      (list "x64-s3r2-pos-extc-leftover-rcx-fpm37"
+            (funcall mk-ec (list cb-fn (xav-r4-xf "xfn:top" (xav-r4-fr '((15 1 "xfn:my_cb") (4 7 5) (9 "c_reg")) 8) '(ev 1)))
+              '((extern-c ("c_reg" 128 0)))) t nil)
+      (list "x64-s3r2-pos-callr-leaf-addr-arg"
+            (xav-r4-x64 (list cb-fn (xav-r4-xf "xfn:top" (xav-r4-fr '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (15 7 "xfn:my_cb") (59 10)) 8) '(ev 1))) nil)
+            t nil)
+      (list "x64-s3r2-neg-callr-local-lbl-arg"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((0 ".Lloc") (1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (15 7 ".Lloc") (59 10)) 8) '(ev 1))) nil)
+            nil "local code label"))))
+
+(def- xav-s3-r2-x64-plain-rows () -> list
+  (let* ((al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (al-fn (lambda ((body list)) -> list (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append al-hdr (append body epil)) '(ev 1))) t)))
+         (ev-pure '(ev 1 (air-fn "xfn:h"))))
+    (list
+      ;; H1 x86-64 plain --strict-unpriv: mp=1 stored via [rsp+0], reloaded via [rbp-96] (at rsp+pad) must keep mp=1
+      (list "x64-s3r2-neg-realign-mixed-mp-deref"
+            (funcall al-fn '((4 9 0) (3 5 -96 9) (2 0 7 0) (3 4 0 0) (2 0 5 -96) (2 0 0 0)))
+            nil "memory-loaded")
+      ;; L3 x86-64: pure-leaf must reject SIB load (`mk == 6`) and post-prologue `rsp` mutation before `[rsp+0]` load
+      (list "x64-s3r2-neg-pureleaf-sib-load"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:h" (xav-r4-fr '((4 1 0) (44 0 7 1 0)) 8) ev-pure)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "xfn:h") (2 0 0 0)) 8) '(ev 1))) t)
+            nil "memory-loaded")
+      (list "x64-s3r2-neg-pureleaf-rsp-mut"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:h" (append '((18 5) (1 5 4) (20 0) (12 4 24) (4 0 0) (3 4 16 0) (11 4 16) (2 0 4 0)) '((1 4 5) (19 5) (21))) ev-pure)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "xfn:h") (2 0 0 0)) 8) '(ev 1))) t)
+            nil "memory-loaded"))))
+
+(def- xav-s3-r2-a64-plain-rows () -> list
+  (let* ((al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      ;; C1 AArch64: `(sub-r 0 31 29); (sub-r 0 31 0)` uses reg 31 as XZR (not SP) and must NOT clear x29 provenance!
+      (list "a64-s3r2-neg-sub-r-xzr-fp"
+            (xav-r4-a64 (list (xav-r4-af "f" (xav-r4-afr '((sub-r 0 31 29) (sub-r 0 31 0))) nil 16 nil)))
+            nil "pointer in x0")
+      ;; H1 AArch64 plain --strict-unpriv: mp=1 stored via [sp+0], reloaded via [x29-80] (at sp+pad) must keep mp=1
+      (list "a64-s3r2-neg-realign-mixed-mp-deref"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append '((movz 4 0 0) (stur-x 4 29 -80) (ldr-x 1 0 0) (str-x 1 31 0) (ldur-x 1 29 -80) (ldr-x 0 1 0)) post)) nil 144 nil)))
+            nil "memory-loaded"))))
+
+(def- xav-s3-r2-a64-ec-rows () -> list
+  (let* ((al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tr)))
+         (cb-fn (xav-r4-af "my_cb" '((movz 0 7 0) (ret)) nil 0 nil)))
+    (list
+      ;; H1 AArch64: mixed sp/x29 callback forge across realignment pad
+      (list "a64-s3r2-neg-realign-mixed-cb-forge"
+            (xav-r4-a64 (list cb-fn (xav-r4-af "f" (append al-pre (append '((cbz 0 "rt_prim_oob") (str-x 0 31 0) (movz 4 42 0) (stur-x 4 29 -80) (ldr-x 9 31 0) (blr 9)) post)) nil 144 nil)))
+            nil "callback provenance")
+      ;; H1 AArch64: borrow-table str-x [sp+0] reloaded via ldur-x / ldur-d [x29-80] across realignment pad
+      (list "a64-s3r2-neg-realign-ptbl-ldur-x"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append '((movz 4 0 0) (stur-x 4 29 -80) (add-i 1 31 16) (str-x 1 31 0) (ldur-x 0 29 -80)) post)) nil 144 nil)))
+            nil "forbids reading")
+      (list "a64-s3r2-neg-realign-ptbl-ldur-d"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append '((movz 4 0 0) (stur-x 4 29 -80) (add-i 1 31 16) (str-x 1 31 0) (ldur-d 0 29 -80) (movz 0 0 0)) post)) nil 144 nil)))
+            nil "FP/SIMD")
+      ;; M4 AArch64: leftover non-arg x1 leaf-addr passes 1-arg extern-c; blr with leaf-addr arg passes; blr local-lbl arg rejected
+      (list "a64-s3r2-pos-extc-leftover-x1-leaf"
+            (funcall mk-ec (list cb-fn (xav-r4-af "top" (xav-r4-afr '((adr-lbl 1 "my_cb") (movz 0 5 0) (bl "c_reg"))) '((5 (call "c_reg") 1)) 16 nil))
+              '((extern-c ("c_reg" 1 0)))) t nil)
+      (list "a64-s3r2-pos-blr-leaf-addr-arg"
+            (xav-r4-a64 (list cb-fn (xav-r4-af "top" (xav-r4-afr '((mov-rr 9 0) (cbz 9 "rt_prim_oob") (adr-lbl 0 "my_cb") (blr 9))) '((6 (icall) 1)) 16 nil)))
+            t nil)
+      (list "a64-s3r2-neg-blr-local-lbl-arg"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((lbl ".Lloc") (mov-rr 9 0) (cbz 9 "rt_prim_oob") (adr-lbl 0 ".Lloc") (blr 9))) nil 16 nil)))
+            nil "local code label"))))
+
+;; Wave S3-1 R3 forged-MIR kill cases & positive twins:
+;; C1 mixed-anchor CFG join (cb theft, unwritten read, fp-sp sub leak), C2 fp below rsp+fpad,
+;; C3 x64 dynamic-alloca ptbl taint leak, H3 v-mov qhi propagation, and M5 pure-leaf all-GPR taint.
+(def- xav-s3-r3-x64-ec-rows () -> list
+  (let* ((al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (cb-fn (xav-r4-xf "xfn:my_cb" '((4 0 7) (21)) '(ev 1)))
+         (al-fn (lambda ((body list)) -> list (xav-r4-x64 (list cb-fn (xav-r4-xf "xfn:f" (append al-hdr (append body epil)) nil)) nil)))
+         ;; Join `rcx` (`1`) with `sp`-anchored `rsp+48` on branch A and `fp`-anchored `rbp-96` on branch B -> MIXED at ea=-104!
+         (mix-pre '((10 7 0) (5 "e" ".Lfp") (14 1 4 48) (7 ".Ljn") (0 ".Lfp") (14 1 5 -96) (0 ".Ljn"))))
+    (list
+      ;; C1 x86-64: MIXED anchor callback theft (`call r10` to 0xBEEF via mixed-anchor slot)
+      (list "x64-s3r3-neg-mixed-cb-theft"
+            (funcall al-fn (append '((4 9 48879) (3 4 48 9) (15 10 "xfn:my_cb") (3 5 -96 10))
+                             (append mix-pre '((2 10 1 0) (59 10)))))
+            nil "callback provenance")
+      ;; C1 x86-64: MIXED anchor write must cut NEITHER u-fp NOR u-sp (reading unwritten stack bytes rejected)
+      (list "x64-s3r3-neg-mixed-unwritten-rd"
+            (funcall al-fn (append mix-pre '((4 9 7) (3 1 0 9) (2 0 1 0))))
+            nil "not written")
+      ;; C1 x86-64: MIXED anchor `sub` against `rbp` leaks `fp - sp` alignment residue
+      (list "x64-s3r3-neg-mixed-sub-leak"
+            (funcall al-fn (append mix-pre '((14 0 5 -96) (24 0 1))))
+            nil "frame pointer")
+      ;; C2 x86-64: over-aligned `fp`-anchored access below `rsp + fpad` (`rbp - 104 = -112 < -104`)
+      (list "x64-s3r3-neg-fp-below-rsp-pad"
+            (funcall al-fn '((4 9 0) (3 5 -104 9) (4 0 0)))
+            nil "below current rsp")
+      ;; C3 x86-64: `probe1_x64_ptbl_dyn_leak` (`op 3` storing stack-ptr via dynamic-alloca base `be == 'raw`)
+      (list "x64-s3r3-neg-probe1-ptbl-dyn-leak"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f"
+              (xav-r4-fr '((14 1 5 -40) (14 2 5 -32) (4 9 0) (3 1 0 9) (3 1 8 9)
+                           (10 7 2) (5 "ae" "rt_prim_oob") (148 8 1 7 3 0) (3 8 0 2) (2 0 1 0)) 48) nil)) nil)
+            nil "frame pointer")
+      ;; Addendum #1: dead `cmovne` from `.rodata` (`fpm[47]`) cannot mask `&[rbp+8]` passed to `extern-c`
+      (list "x64-s3r3-neg-rodata-cmovne-frame-bypass"
+            (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                      (list (xav-r4-xf "xfn:f"
+                              (xav-r4-fr '((15 8 "xbx_dr_0") (14 7 5 8) (10 0 0) (76 "ne" 7 8) (9 "c_ext")) 8) '(ev 1))))
+              '((extern-c ("c_ext" 128 0))))
+            nil "non-alloca frame")
+      ;; Addendum #3: clobbered XMM live across local helper that transitively calls `extern-c` rejected
+      (list "x64-s3r3-neg-xmm-transitive-local-call"
+            (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                      (list (xav-r4-xf "xfn:helper" (xav-r4-fr '((9 "c_ext")) 8) '(ev 1))
+                            (xav-r4-xf "xfn:top" (xav-r4-fr '((168 1 1) (9 "xfn:helper") (80 0 1)) 8) '(ev 1))))
+              '((extern-c ("c_ext" 0 0))))
+            nil "call-clobbered XMM")
+      ;; Addendum #4: 32-bit partial XMM write `cvtsd2ss` (op 117) leaves bits 32..63 clobbered for 64-bit `movq` (op 80)
+      (list "x64-s3r3-neg-xmm-partial-cvtsd2ss-117"
+            (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                      (list (xav-r4-xf "xfn:f" (xav-r4-fr '((9 "c_ext") (117 1 0) (80 0 1)) 8) '(ev 1))))
+              '((extern-c ("c_ext" 0 0))))
+            nil "call-clobbered XMM")
+      ;; Addendum #4: 32-bit partial XMM write `sqrtss` (op 415) leaves bits 32..63 clobbered for 64-bit `movq` (op 80)
+      (list "x64-s3r3-neg-xmm-partial-sqrtss-415"
+            (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                      (list (xav-r4-xf "xfn:f" (xav-r4-fr '((9 "c_ext") (415 1 0) (80 0 1)) 8) '(ev 1))))
+              '((extern-c ("c_ext" 0 0))))
+            nil "call-clobbered XMM")
+      ;; Addendum #4 positive twin: `cvtsd2ss` (117) followed by 32-bit `movss` store (115) passes cleanly
+      (list "x64-s3r3-pos-xmm-partial-cvtsd2ss-32b"
+            (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                      (list (xav-r4-xf "xfn:f" (xav-r4-fr '((9 "c_ext") (117 1 0) (115 5 -16 1) (4 0 0)) 24) '(ev 1))))
+              '((extern-c ("c_ext" 0 0))))
+            t nil))))
+
+(def- xav-s3-r3-x64-plain-rows () -> list
+  (let ((ev-pure '(ev 1 (air-fn "xfn:h"))))
+    (list
+      ;; M5 x86-64: pure-leaf must reject memory-loaded taint laundered via callee-saved `rbx` (3)
+      (list "x64-s3r3-neg-pureleaf-rbx-taint"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:h" '((1 0 3) (21)) ev-pure)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((3 5 -16 3) (2 3 7 0) (9 "xfn:h") (2 0 0 0) (2 3 5 -16)) 24) '(ev 1))) t)
+            nil "memory-loaded")
+      ;; M5 x86-64: pure-leaf must reject memory-loaded taint laundered via `rax` (0)
+      (list "x64-s3r3-neg-pureleaf-rax-taint"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:h" '((21)) ev-pure)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 0 7 0) (9 "xfn:h") (2 0 0 0)) 8) '(ev 1))) t)
+            nil "memory-loaded"))))
+
+(def- xav-s3-r3-a64-ec-rows () -> list
+  (let* ((al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (cb-fn (xav-r4-af "my_cb" '((movz 0 7 0) (ret)) nil 0 nil))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tr)))
+         ;; Join `x1` with `sp+48` (`-96`) on branch A and `x29-80` (`-96`) on branch B -> MIXED at ea=-96!
+         (mix-pre '((cbz 0 ".Lfp") (add-i 1 31 48) (b ".Ljn") (lbl ".Lfp") (sub-i 1 29 80) (lbl ".Ljn"))))
+    (list
+      ;; C1 AArch64: MIXED anchor callback theft (`blr x9` to 0xBEEF via mixed-anchor slot)
+      (list "a64-s3r3-neg-mixed-cb-theft"
+            (xav-r4-a64 (list cb-fn (xav-r4-af "f" (append al-pre (append '((cbz 0 "rt_prim_oob") (movz 4 48879 0) (str-x 4 31 48) (stur-x 0 29 -80))
+                                                                     (append mix-pre (append '((ldr-x 9 1 0) (blr 9)) post)))) nil 144 nil)))
+            nil "callback provenance")
+      ;; C1 AArch64: MIXED anchor write cuts NEITHER u-fp NOR u-sp (reading unwritten stack bytes rejected)
+      (list "a64-s3r3-neg-mixed-unwritten-rd"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append mix-pre (append '((movz 4 7 0) (str-x 4 1 0) (ldr-x 0 1 0)) post))) nil 144 nil)))
+            nil "unwritten")
+      ;; C1 AArch64: MIXED anchor `sub-r` against `x29` leaks `fp - sp` alignment residue
+      (list "a64-s3r3-neg-mixed-sub-leak"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append mix-pre (append '((sub-i 2 29 80) (sub-r 0 2 1)) post))) nil 144 nil)))
+            nil "pointer in x0")
+      ;; C2 AArch64: over-aligned `fp`-anchored access below `sp + fpad` (`x29 - 88 = -104 < -96`)
+      (list "a64-s3r3-neg-fp-below-sp-pad"
+            (xav-r4-a64 (list (xav-r4-af "f" (append al-pre (append '((movz 4 0 0) (stur-x 4 29 -88) (movz 0 0 0)) post)) nil 144 nil)))
+            nil "below stack pointer")
+      ;; H3 AArch64: `v-mov` propagates `qhi` -> rejected on 128-bit consumer `str-q`, accepted on scalar `fadd-d`
+      (list "a64-s3r3-neg-vmov-qhi-128b"
+            (funcall mk-ec (list (xav-r4-af "f" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                                   (stur-d 8 29 -16) (fmov-dd 8 0) (bl "c_side") (v-mov 0 8) (stur-q 0 29 -32)
+                                                   (ldur-d 8 29 -16) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                            '((6 (call "c_side") 1)) 48 nil)) '((extern-c ("c_side" 0 0))))
+            nil "upper 64 bits")
+      (list "a64-s3r3-pos-vmov-qhi-scalar"
+            (funcall mk-ec (list (xav-r4-af "f" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                                   (stur-d 8 29 -16) (fmov-dd 8 0) (bl "c_side") (v-mov 1 8) (fadd-d 0 0 1)
+                                                   (ldur-d 8 29 -16) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                            '((6 (call "c_side") 1)) 32 nil)) '((extern-c ("c_side" 0 0))))
+            t nil)
+      ;; Addendum #2: AArch64 `.rodata` spilled into alloca slot cannot be passed by frame pointer to local helper
+      (list "a64-s3r3-neg-rodata-spill-alloca-helper"
+            (xav-r4-a64 (list (xav-r4-af "h" '((ldr-x 1 0 0) (movz 2 0 0) (str-x 2 1 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                                 (adr-lbl 1 "xbx_dr_0") (sub-i 0 29 32) (str-x 1 0 0) (bl "h")
+                                                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                         '((7 (call "h") 1)) 48 nil)))
+            nil "pointer passed in x0")
+      ;; Addendum #5: AArch64 local code label `.Lloc` cannot pass through local `bl` call
+      (list "a64-s3r3-neg-csa-local-bl-code-lbl"
+            (xav-r4-a64 (list (xav-r4-af "id" '((ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (bl "id")))
+                                         '((5 (call "id") 1)) 16 nil)))
+            nil "local code label")
+      ;; Addendum #5: AArch64 local code label `.Lloc` cannot be returned in `x0` from `ret`
+      (list "a64-s3r3-neg-csa-ret-local-lbl"
+            (xav-r4-a64 (list (xav-r4-af "top" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (ret)) nil 0 nil)))
+            nil "local code label"))))
+
+(def- xav-s3-r3-a64-plain-rows () -> list
+  (list
+    ;; M5 AArch64: pure-leaf must reject memory-loaded taint laundered via callee-saved `x23`
+    (list "a64-s3r3-neg-pureleaf-x23-taint"
+          (xav-r4-a64 (list (xav-r4-af "h" '((mov-rr 0 23) (ret)) nil 0 nil)
+                            (xav-r4-af "top" '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                                (stur-x 23 29 -16) (ldr-x 23 0 0) (bl "h") (ldr-x 0 0 0)
+                                                (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                                       '((6 (call "h") 1)) 32 nil)))
+          nil "memory-loaded")))
+
+;; Equal minimum SP offsets do not imply equal physical stacks. Exercise both arrival orders.
+(def- xav-s3-hosted-frame-rows ((mode str) (wide bool)) -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (fixed (append pre (list (list 'sub-i 31 31 (if wide 48 16)))))
+         (aligned (append pre (list '(add-i 9 31 0) (if wide '(and-bm 31 9 58 57) '(and-bm 31 9 59 58)))))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (dump (lambda ((body list)) -> list
+                 (list 'xa-air-a64-mir-dump-v2 mode nil nil (list (xav-r4-af "xfn_kill" (append body post) nil 80 nil)))))
+         (join (lambda ((a list) (b list)) -> list
+                 (funcall dump (cons '(tbnz 0 0 2) (append a (append '((b 3) (lbl 2)) (append b '((lbl 3)))))))))
+         (err "stack/frame mismatch (realign) at CFG merge") (p (cat mode (if wide "-64" "-32"))))
+    (list (list (cat p "-restore") (funcall dump aligned) t nil)
+          (list (cat p "-fixed-first") (funcall join fixed aligned) nil err)
+          (list (cat p "-aligned-first") (funcall join aligned fixed) nil err))))
+
+;; The maximum pad is not a constant addend. Only an FP-based restore removes the uncertainty.
+(def- xav-s3-epilogue-rows () -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (add-i 9 31 0)))
+         (dump (lambda ((mask list) (restore list)) -> list
+                 (xav-r4-a64 (list (xav-r4-af "xfn_epilogue"
+                   (append pre (list mask restore '(ldp-post 29 30 31 2) '(ret))) nil 80 nil)))))
+         (err "stack pointer sp raised above frame base"))
+    (list (list "a64-pad-32-add" (funcall dump '(and-bm 31 9 59 58) '(add-i 31 31 48)) nil err)
+          (list "a64-pad-64-add" (funcall dump '(and-bm 31 9 58 57) '(add-i 31 31 80)) nil err)
+          (list "a64-pad-32-pop" (funcall dump '(and-bm 31 9 59 58) '(add-i 31 31 32)) nil "unbalanced ldp-post")
+          (list "a64-pad-64-restore" (funcall dump '(and-bm 31 9 58 57) '(add-i 31 29 0)) t nil))))
+
+;; Unsigned (rdi - 1) < 1 proves rdi is exactly 1, within the two-slot table.
+(def- xav-s3-hosted-sub-row () -> list
+  (list "hosted-jtbl-sub-one"
+    '(xa-air-mir-dump-v2 "air" nil nil
+       (("xfn_sub" 0 80 t ((0 "xfn_sub") (18 5) (1 5 4) (20 0)
+                          (1 0 7) (12 0 1) (10 0 1) (5 "ae" "xjtd_sub")
+                          (15 11 "xjtbl_sub") (44 11 11 7) (60 11)
+                          (0 "xjta_sub") (4 0 7) (1 4 5) (19 5) (21)
+                          (0 "xjtd_sub") (4 0 15) (1 4 5) (19 5) (21))
+          (("xjtbl_sub" "xjta_sub" "xjtd_sub")) (ev 1)))) t nil))
+
+;; Reallocating the same stack depth must not revive a pre-restore pointer.
+(def- xav-s3-a64-anchor-rows ((mode str)) -> list
+  (let* ((p '((stp-pre 29 30 31 -2) (mov-rr 29 31)))
+         (a '((add-i 9 31 0) (and-bm 31 9 58 57)))
+         (dump (lambda ((body list) (size i64)) -> list
+                 (list 'xa-air-a64-mir-dump-v2 mode nil nil
+                   (list (xav-r4-af "xfn_anchor" (append p (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))) nil size nil)))))
+         (stale (lambda ((label str) (mask list) (restore list) (off i64)) -> list
+                  (list (cat mode label) (funcall dump (list '(sub-i 31 31 32) '(add-i 9 31 0) mask '(add-i 10 31 0) restore
+                                         '(sub-i 31 31 80) (list 'str-x 0 10 off)) 80) nil "unknown-offset")))
+         (cs (lambda ((body list)) -> list (funcall dump (cons '(sub-i 31 31 208) body) 256)))
+         (err "callee-saved"))
+    (list (funcall stale "-stale-mov64" '(and-bm 31 9 58 57) '(mov-rr 31 29) 72)
+      (funcall stale "-stale-add64" '(and-bm 31 9 58 57) '(add-i 31 29 0) 72)
+      (funcall stale "-stale-mov32" '(and-bm 31 9 59 58) '(mov-rr 31 29) 40)
+      (funcall stale "-stale-add32" '(and-bm 31 9 59 58) '(add-i 31 29 0) 40)
+      (list (cat mode "-prewrite") (funcall cs (append a '((movz 1 7 0) (str-x 1 31 96) (stur-x 19 29 -160) (movz 19 1 0) (ldr-x 19 31 96)))) nil err)
+      (list (cat mode "-mixed-reload") (funcall cs (cons '(stur-x 19 29 -160) (append a '((movz 19 1 0) (ldr-x 19 31 96))))) nil err)
+      (list (cat mode "-pad-clobber") (funcall cs (append a '((stur-x 19 29 -160) (movz 1 7 0) (str-x 1 31 64) (movz 19 1 0) (ldur-x 19 29 -160)))) nil err)
+      (list (cat mode "-derived-clobber") (funcall cs (append a '((stur-x 19 29 -160) (add-i 10 31 0) (str-x 1 10 64) (movz 19 1 0) (ldur-x 19 29 -160)))) nil err)
+      (list (cat mode "-same-fp") (funcall cs (append a '((stur-x 19 29 -160) (movz 1 7 0) (str-x 1 31 40) (movz 19 1 0) (ldur-x 19 29 -160)))) t nil))))
+
+(def- xav-s3-weak-rows ((arm bool)) -> list
+  (let* ((row (lambda ((label str) (wide bool) (store list) (ok bool)) -> list
+                (let* ((dump (if arm
+                               (xav-r4-a64 (list (xav-r4-af "f"
+                                 (append (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'sub-i 31 31 (if wide 208 240)) '(add-i 9 31 0)
+                                               (if wide '(and-bm 31 9 58 57) '(and-bm 31 9 59 58)) '(ldr-x 8 0 8) '(stur-x 8 29 -160))
+                                   (append store '((ldur-x 8 29 -160) (str-x 1 8 0) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))) nil 256 nil)))
+                               (xav-r4-x64 (list (xav-r4-xf "xfn_anchor" (xav-r4-fr
+                                 (append (list (if wide '(31 4 -64) '(31 4 -32)) '(2 0 7 8) '(3 5 -160 0))
+                                   (append store '((2 0 5 -160) (3 0 0 6) (4 0 0)))) (if wide 200 232)) '(ev 1))) t))))
+                  (list (cat (if arm "a64-weak-" "x64-weak-") label) dump ok (if ok nil "forbidden dereference of memory-loaded pointer")))))
+         (sp (if arm '((str-x 1 31 96)) '((3 4 96 6)))))
+    (cons (funcall row "64" t sp nil)
+      (cons (funcall row "32" nil sp nil)
+        (cons (funcall row "derived" t (if arm '((add-i 10 31 0) (str-x 1 10 96)) '((14 10 4 0) (3 10 96 6))) nil)
+          (cons (funcall row "fp" t (if arm '((stur-x 1 29 -160)) '((3 5 -160 6))) t)
+            (if arm (list (funcall row "pair" t '((stp-off 1 1 31 12)) nil)) nil)))))))
+
+(def- xav-s3-x64-anchor-rows () -> list
+  (let* ((dump (lambda ((body list) (k i64)) -> list
+                 (xav-r4-x64 (list (xav-r4-xf "xfn_anchor" (xav-r4-fr (cons '(31 4 -64) body) k) '(ev 1))) t)))
+         (stale (lambda ((copy list) (off i64)) -> list
+                  (funcall dump (list copy '(1 4 5) '(1 5 4) '(20 0) '(12 4 96) (list 3 10 off 7) '(4 0 0)) 24)))
+         (cs (lambda ((body list)) -> list (funcall dump (append body '((4 0 0))) 200))))
+    (list (list "x64-stale-lea" (funcall stale '(14 10 4 0) 56) nil "unknown offset")
+      (list "x64-stale-mov" (funcall stale '(1 10 4) 56) nil "unknown offset")
+      (list "x64-stale-disp" (funcall stale '(14 10 4 8) 48) nil "unknown offset")
+      (list "x64-prewrite" (funcall cs '((3 4 96 7) (3 5 -160 3) (4 3 1) (2 3 4 96))) nil "callee-saved")
+      (list "x64-mixed-reload" (funcall cs '((3 5 -160 3) (4 3 1) (2 3 4 96))) nil "callee-saved")
+      (list "x64-pad-clobber" (funcall cs '((3 5 -160 3) (3 4 64 7) (4 3 1) (2 3 5 -160))) nil "overwrites saved")
+      (list "x64-derived-clobber" (funcall cs '((3 5 -160 3) (14 10 4 0) (3 10 64 7) (4 3 1) (2 3 5 -160))) nil "overwrites saved")
+      (list "x64-same-fp" (funcall cs '((3 5 -160 3) (3 4 40 7) (4 3 1) (2 3 5 -160))) t nil))))
+
+;; Check hosted frame proofs with and without strict-unpriv, independently of Alien-S policy.
+(def- xav-s3-frame-tests ((rt-b list)) -> (? str)
+  (let ((rows (append (xav-s3-hosted-frame-rows "a64" nil)
+                (append (xav-s3-hosted-frame-rows "a64-o2" nil)
+                  (append (xav-s3-hosted-frame-rows "a64" t) (xav-s3-hosted-frame-rows "a64-o2" t)))))
+        (rt-a (xav-make-rt-tables-opts nil)))
+    (or (xav-fs-run-rows (xav-s3-weak-rows t) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-weak-rows nil) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64") rt-a "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64-o2") rt-a "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64-alien-s") rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-x64-anchor-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows rows rt-a "aarch64" nil)
+        (xav-fs-run-rows rows rt-b "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-epilogue-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (list (xav-s3-hosted-sub-row)) rt-a "x86-64" nil))))
+
+(def xav-fs-test-extern-c-r4 ((rt-b list)) -> (? str)
+  (let* ((rt-ec (xav-rt-with-allow-extern-c rt-b)) (rt-fp (xav-rt-with-allow-fp-simd rt-b))
+         (rt-ec-fp (xav-rt-with-allow-fp-simd rt-ec))
+         (x64-cbret-plain (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb")) 8) '(ev 1 (ext-cb-ret 6)))) t)))
+    (or (xav-s3-frame-tests rt-b)
+        (xav-fs-run-rows (xav-r4-x64-cb-rows) rt-ec "x86-64" t)
+        (xav-fs-run-rows (xav-r4-x64-mp-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-r4b-x64-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r1-pureleaf-x64-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r2-x64-plain-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r3-x64-plain-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (list (list "x64-r4-neg-extcbret-plain" x64-cbret-plain nil nil)) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r1-x64-rows) rt-ec-fp "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r2-x64-ec-rows) rt-ec-fp "x86-64" t)
+        (xav-fs-run-rows (xav-s3-r3-x64-ec-rows) rt-ec-fp "x86-64" t)
+        (xav-fs-run-rows (xav-r4-a64-cb-rows) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-r4-a64-mp-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-r4b-a64-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r1-pureleaf-a64-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r2-a64-plain-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r3-a64-plain-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r1-a64-rows) rt-ec-fp "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r2-a64-ec-rows) rt-ec-fp "aarch64" t)
+        (xav-fs-run-rows (xav-s3-r3-a64-ec-rows) rt-ec-fp "aarch64" t)
+        (xav-fs-run-rows (list (nth 0 (xav-r4-fp-rows))) rt-fp "x86-64" t)
+        (xav-fs-run-rows (cdr (xav-r4-fp-rows)) rt-fp "aarch64" t)
+        (xav-fs-test-r4-finalizer rt-fp rt-ec-fp))))
+
+;; Build an `n`-function transitive `extern-c` call chain dump on x86-64 or AArch64 in ascending or descending declaration order.
+(def- xav-r4f-mk-chain-fns ((arch str) (i i64) (n i64) (acc list)) -> list
+  (if (fx> i n)
+    acc
+    (let* ((is-x64 (equal arch "x64"))
+           (nm (if is-x64 (cat "xfn:ch" (str i)) (cat "ch" (str i))))
+           (nxt
+             (cond
+               ((fx= i n) "c_ext")
+               (is-x64 (cat "xfn:ch" (str (fx+ i 1))))
+               (t (cat "ch" (str (fx+ i 1))))))
+           (fe (if is-x64
+                 (xav-r4-xf nm (xav-r4-fr (if (fx= i 1) (list (list 9 nxt) '(86 0 1)) (list (list 9 nxt))) 8) '(ev 1))
+                 (xav-r4-af nm (xav-r4-afr (if (fx= i 1) (list (list 'bl nxt) '(fadd-d 0 4 4)) (list (list 'bl nxt))))
+                   (list (list 3 (list 'call nxt) 1)) 16 nil))))
+      (xav-r4f-mk-chain-fns arch (fx+ i 1) n (cons fe acc)))))
+
+(def- xav-r4f-mk-chain-dump ((arch str) (n i64) (desc-p bool)) -> list
+  (let* ((fns0 (xav-r4f-mk-chain-fns arch 1 n nil))
+         (fns (if desc-p fns0 (reverse fns0))))
+    (if (equal arch "x64")
+      (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) '((extern-c ("c_ext" 0 0))))
+      (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) '((extern-c ("c_ext" 0 0)))))))
+
+;; Neon H5 (4 FP `mp` laundering rows) + Opus M4 leaf-label return without `--allow-extern-c`.
+(def- xav-r4f-plain-fp-rows () -> (pair list list)
+  (let ((ev-pure '(ev 1 (air-fn "xfn:h"))))
+    (cons
+      (list
+        (list "x64-r4f-neg-mp-xmm0-arg"
+              (xav-r4-x64 (list (xav-r4-xf "xfn:deref" '((80 0 0) (2 0 0 0) (21)) '(ev 1))) t)
+              nil "memory-loaded")
+        (list "x64-r4f-neg-mp-xmm0-pureleaf"
+              (xav-r4-x64 (list (xav-r4-xf "xfn:h" '((80 0 0) (21)) ev-pure)
+                                (xav-r4-xf "xfn:top" (xav-r4-fr '((2 0 7 0) (79 0 0) (4 0 0) (9 "xfn:h") (2 0 0 0)) 8) '(ev 1))) t)
+              nil "memory-loaded"))
+      (list
+        (list "a64-r4f-neg-mp-d0-arg"
+              (xav-r4-a64 (list (xav-r4-af "deref" '((fmov-xd 0 0) (ldr-x 0 0 0) (ret)) nil 0 nil)))
+              nil "memory-loaded")
+        (list "a64-r4f-neg-mp-d0-pureleaf"
+              (xav-r4-a64 (list (xav-r4-af "h" '((fmov-xd 0 0) (ret)) nil 0 nil)
+                                (xav-r4-af "top" (xav-r4-afr '((ldr-x 8 0 0) (fmov-dx 0 8) (movz 8 0 0) (bl "h") (ldr-x 0 0 0)))
+                                  '((6 (call "h") 1)) 16 nil)))
+              nil "memory-loaded")
+        (list "a64-r4f-neg-sa-ret-leaf-noec"
+              (xav-r4-a64 (list (xav-r4-af "leaf_cb" '((movz 0 7 0) (ret)) nil 0 nil)
+                                (xav-r4-af "top" '((adr-lbl 0 "leaf_cb") (ret)) nil 0 nil)))
+              nil "without --allow-extern-c")
+        ;; R8 Opus M3: 1-call & 2-call AArch64 `.rodata` arg passed to escaping callee (without --allow-extern-c)
+        (list "a64-r8-neg-rodata-esc-1call-noec"
+              (xav-r4-a64 (list (xav-r4-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                                (xav-r4-af "t" (xav-r4-afr '((adr-lbl 1 "xbx_dr_0") (bl "w"))) '((4 (call "w") 1)) 16 nil)))
+              nil "writing/escaping param")
+        (list "a64-r8-neg-rodata-esc-2call-noec"
+              (xav-r4-a64 (list (xav-r4-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                                (xav-r4-af "m" (xav-r4-afr '((bl "w"))) '((3 (call "w") 1)) 16 nil)
+                                (xav-r4-af "t" (xav-r4-afr '((adr-lbl 1 "xbx_dr_0") (bl "m"))) '((4 (call "m") 1)) 16 nil)))
+              nil "writing/escaping param")))))
+
+;; x86-64 R4 finalizer `--allow-extern-c --allow-fp-simd` negative rows (Neon C3, H2, H3, H4, M1, Astra H2, Opus M5/M6).
+(def- xav-r4f-x64-ec-rows () -> list
+  (let* ((al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) tr))))
+    (list
+      ;; Neon C3: `c_overwrite_second_qword` invalidates all own-frame `sps` entries
+      (list "x64-r4f-neg-sps-call-overwrite-2nd"
+            (funcall mk-ec (list (xav-r4-xf "xfn:top"
+              (xav-r4-fr '((14 1 5 -40) (3 5 -24 1) (14 7 5 -32) (9 "c_overwrite_second_qword") (2 2 5 -24) (4 0 9) (3 2 0 0)) 40) '(ev 1)))
+              '((extern-c ("c_overwrite_second_qword" 128 0))))
+            nil nil)
+      ;; Neon H2 / Astra H2: trailer-omitted external call must still enforce XMM clobber
+      (list "x64-r4f-neg-extc-notrailer"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "c_ext") (86 0 1)) 8) '(ev 1))) t)
+            nil "call-clobbered XMM")
+      ;; Opus M5 / M6: 20-fn & 40-fn chains in both declaration orders
+      (list "x64-r4f-neg-extc-chain20-asc" (xav-r4f-mk-chain-dump "x64" 20 nil) nil "call-clobbered XMM")
+      (list "x64-r4f-neg-extc-chain20-desc" (xav-r4f-mk-chain-dump "x64" 20 t) nil "call-clobbered XMM")
+      (list "x64-r4f-neg-extc-chain40-asc" (xav-r4f-mk-chain-dump "x64" 40 nil) nil "call-clobbered XMM")
+      (list "x64-r4f-neg-extc-chain40-desc" (xav-r4f-mk-chain-dump "x64" 40 t) nil "call-clobbered XMM")
+      ;; Neon H3: `:align 64` local-call `ext-al-ok` must check `cdr sp + al-pad < ahi`
+      (list "x64-r4f-neg-ext-al64-local"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:h" '((4 0 0) (3 7 0 0) (21)) '(ev 1))
+                              (xav-r4-xf "xfn:top" (append al-hdr (append '((14 7 4 96) (9 "xfn:h")) epil)) '(ev 1))) t)
+            nil "frame pointer")
+      ;; Neon H4: `op 211` `nth 6 == 1` is baseline SSE2 128-bit `movdqu` store -> rejects after 32-bit `cvtsd2ss` write
+      (list "x64-r4f-neg-op211-128b"
+            (funcall mk-ec (list (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "c_ext") (117 1 0) (211 7 6 0 0 1 1) (4 0 0)) 24) '(ev 1)))
+              '((extern-c ("c_ext" 0 0))))
+            nil "call-clobbered XMM")
+      ;; Neon M1: closed dynamic alloca span `cdr sp == ahi` (-16) rejected
+      (list "x64-r4f-neg-dyn-al-eq-ahi"
+            (funcall mk-ec (list (xav-r4-xf "xfn:top"
+              (xav-r4-fr '((10 6 16) (5 "a" "rt_prim_oob") (14 7 5 -24) (23 7 6) (9 "c_ext")) 24) '(ev 1)))
+              '((extern-c ("c_ext" 128 0))))
+            nil "frame"))))
+
+;; AArch64 R4 finalizer `--allow-extern-c --allow-fp-simd` negative rows (Neon C1-C3, H1-H2, H6, M1-M2, Astra H1-H3, Opus L1/M5/M6).
+(def- xav-r4f-a64-ec-rows () -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tr)))
+         (id-fn (xav-r4-af "id" '((ret)) nil 0 nil)))
+    (list
+      ;; Neon C1: `stur-w` partial overwrite of RA-spilled stack pointer must invalidate `sps`
+      (list "a64-r4f-neg-sps-sturw-part"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((sub-i 1 29 32) (stur-x 1 29 -16) (movz 4 0 0) (stur-w 4 29 -16) (ldur-x 1 29 -16) (str-x 4 1 0) (movz 0 0 0)) post)) nil 48 nil)))
+            nil nil)
+      ;; Neon C2: 53 KiB frame `spv` at `34000+6656=40656` must NOT collide with `sps` (now `50000..58192`)
+      (list "a64-r4f-neg-sps-53k-spv"
+            (xav-r4-a64 (list (xav-r4-af "f"
+              (append '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 13) (sub-i 1 29 16) (stur-x 1 29 -16)
+                        (sub-i 2 0 8) (str-x 2 31 0) (mov-rr 0 31) (ldr-x 1 31 0) (movz 4 0 0) (str-x 4 1 0)) post)
+              nil 53264 nil)))
+            nil nil)
+      ;; Neon C3: `c_overwrite_second_qword` invalidates all own-frame `sps` entries
+      (list "a64-r4f-neg-sps-call-overwrite-2nd"
+            (funcall mk-ec (list (xav-r4-af "f"
+              (append pre (append '((sub-i 1 29 32) (stur-x 1 29 -16) (sub-i 0 29 32) (bl "c_overwrite_second_qword") (ldur-x 1 29 -16) (movz 4 9 0) (str-x 4 1 0) (movz 0 0 0)) post))
+              '((6 (call "c_overwrite_second_qword") 1)) 48 nil))
+              '((extern-c ("c_overwrite_second_qword" 1 0))))
+            nil nil)
+      ;; Neon H1 / Astra H1 / Opus L1: direct & indirect `v4` clobber + `v16` diagnostic name
+      (list "a64-r4f-neg-v4-direct"
+            (funcall mk-ec (list (xav-r4-af "f" (xav-r4-afr '((bl "c_ext") (fadd-d 0 4 4))) '((3 (call "c_ext") 1)) 16 nil))
+              '((extern-c ("c_ext" 0 0))))
+            nil "v4")
+      (list "a64-r4f-neg-v4-indirect"
+            (xav-r4-a64 (list (xav-r4-af "f" (xav-r4-afr '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (fadd-d 0 4 4))) '((5 (icall) 1)) 16 nil)))
+            nil "v4")
+      (list "a64-r4f-neg-v16-diag"
+            (funcall mk-ec (list (xav-r4-af "f" (xav-r4-afr '((bl "c_ext") (fadd-d 0 16 16))) '((3 (call "c_ext") 1)) 16 nil))
+              '((extern-c ("c_ext" 0 0))))
+            nil "v16")
+      ;; Neon H2 / Astra H2: trailer-omitted external call + 20-fn & 40-fn chains in both orders
+      (list "a64-r4f-neg-extc-notrailer"
+            (xav-r4-a64 (list (xav-r4-af "f" (xav-r4-afr '((bl "c_ext") (fadd-d 0 4 4))) '((3 (call "c_ext") 1)) 16 nil)))
+            nil "v4")
+      (list "a64-r4f-neg-extc-chain20-asc" (xav-r4f-mk-chain-dump "a64" 20 nil) nil "v4")
+      (list "a64-r4f-neg-extc-chain20-desc" (xav-r4f-mk-chain-dump "a64" 20 t) nil "v4")
+      (list "a64-r4f-neg-extc-chain40-asc" (xav-r4f-mk-chain-dump "a64" 40 nil) nil "v4")
+      (list "a64-r4f-neg-extc-chain40-desc" (xav-r4f-mk-chain-dump "a64" 40 t) nil "v4")
+      ;; Neon H6: `:align 64` `.rodata` spill via `sp` overlaps `[x29 - 80]` passed to local helper
+      (list "a64-r4f-neg-al64-rodata-spill"
+            (xav-r4-a64 (list (xav-r4-af "h" '((ldr-x 1 0 0) (movz 2 0 0) (str-x 2 1 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (append al-pre (append '((adr-lbl 1 "xbx_dr_0") (str-x 1 31 0) (sub-i 0 29 80) (bl "h") (movz 0 0 0)) post))
+                                '((8 (call "h") 1)) 144 nil)))
+            nil "pointer passed in x0")
+      ;; Neon M1: closed dynamic alloca span `cdr sp == ahi` (-16) rejected
+      (list "a64-r4f-neg-dyn-al-eq-ahi"
+            (funcall mk-ec (list (xav-r4-af "f"
+              (append pre (append '((cmp-i 1 32) (bcond "hi" "rt_prim_oob") (sub-i 0 29 32) (add-r 0 0 1) (bl "c_ext") (movz 0 0 0)) post))
+              '((7 (call "c_ext") 1)) 48 nil))
+              '((extern-c ("c_ext" 1 0))))
+            nil "pointer passed in x0")
+      ;; Neon M2 / Astra H3: `sa-m` completeness across `add-i 0`, `csel`, `orr-r`, `eor-r`, `fmov` rt, host `str-x`, `fmov-dx` -> `bl`
+      (list "a64-r4f-neg-sa-ret-addi0" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (add-i 0 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-ret-csel" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (cmp-i 1 0) (csel 0 0 0 "eq") (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-ret-orr" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (orr-r 0 0 31) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-ret-eor" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (eor-r 0 0 31) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-ret-fmov-rt" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (fmov-dx 0 0) (fmov-xd 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-host-strx" (xav-r4-a64 (list (xav-r4-af "f" '((lbl ".Lloc") (adr-lbl 1 ".Lloc") (add-i 1 1 0) (str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-r4f-neg-sa-fmov-bl" (xav-r4-a64 (list id-fn (xav-r4-af "f" (xav-r4-afr '((lbl ".Lloc") (adr-lbl 1 ".Lloc") (fmov-dx 0 1) (bl "id"))) '((6 (call "id") 1)) 16 nil))) nil "static code/label")
+      ;; R8 Opus M3: 1-call & 2-call AArch64 `.rodata` arg passed to escaping callee (with --allow-extern-c)
+      (list "a64-r8-neg-rodata-esc-1call-ec"
+            (xav-r4-a64 (list (xav-r4-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-r4-af "t" (xav-r4-afr '((adr-lbl 1 "xbx_dr_0") (bl "w"))) '((4 (call "w") 1)) 16 nil)))
+            nil "writing/escaping param")
+      (list "a64-r8-neg-rodata-esc-2call-ec"
+            (xav-r4-a64 (list (xav-r4-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-r4-af "m" (xav-r4-afr '((bl "w"))) '((3 (call "w") 1)) 16 nil)
+                              (xav-r4-af "t" (xav-r4-afr '((adr-lbl 1 "xbx_dr_0") (bl "m"))) '((4 (call "m") 1)) 16 nil)))
+            nil "writing/escaping param"))))
+
+;; Run all Wave S3-1 R4 Finalizer forged-MIR negative suites.
+(def xav-fs-test-r4-finalizer ((rt-fp list) (rt-ec-fp list)) -> (? str)
+  (let ((pr (xav-r4f-plain-fp-rows)))
+    (or (xav-fs-run-rows (car pr) rt-fp "x86-64" t)
+        (xav-fs-run-rows (cdr pr) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-r4f-x64-ec-rows) rt-ec-fp "x86-64" t)
+        (xav-fs-run-rows (xav-r4f-a64-ec-rows) rt-ec-fp "aarch64" t))))

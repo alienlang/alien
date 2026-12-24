@@ -788,10 +788,12 @@
          (alloca-start-pos (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16))
          (alloca-end-pos (xa-be-x64-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
          (alloca-base-rbp-off (if has-alloca (fx- 0 alloca-end-pos) 0))
+         (al-req (if (and has-alloca (mapp alloca-offs-map) (numberp (get alloca-offs-map 'align))) (get alloca-offs-map 'align) 16))
+         (t2-pad (if (and (fx> al-req 16) (fx> t2-out 0)) (xa-air-ra-align-up t2-out al-req) t2-out))
          (total-below
            (cond
              (frameless-p 0)
-             (has-alloca (fx+ alloca-end-pos t2-out))
+             (has-alloca (fx+ alloca-end-pos t2-pad))
              (t (fx+ (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16) t2-out))))
          (raw-sub (if frameless-p 0 (fx- total-below top-used)))
          (xloc-v (xa-be-x64-build-xloc-vec vregs (fx- nv 1) (vec-ref rscan 2) rmap1 tmp0-off tmp1-off nil))
@@ -1546,7 +1548,12 @@
 ;; Load either a vreg or a constant AIR operand into a target GPR.
 (def xa-be-x64-load-op-gpr (op reg loc-map vmap fr box-int-p data-map st)
   (if (eq (xa-air-v-op-tag op) 'var)
-    (xa-be-x64-load-gpr (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) reg st)
+    (let* ((vn (xa-air-v-op-arg1 op))
+           (sloc (xa-be-x64-vreg-loc vn loc-map vmap fr))
+           (aoff (xa-be-x64-p3-spilled-alloca-off vn sloc fr)))
+      (if (numberp aoff)
+        (xa-be-x64-p3-load-alloca-reg reg aoff fr st)
+        (xa-be-x64-load-gpr sloc reg st)))
     (xa-be-x64-load-const-reg op reg box-int-p data-map st)))
 ;; Load a vreg or constant AIR operand into an XMM register (routing immediates via r11 + movq).
 (def xa-be-x64-load-op-xmm (op xreg loc-map vmap fr data-map st)
@@ -1583,8 +1590,12 @@
 (def xa-be-x64-move-op-to-xloc (dst-xloc op loc-map vmap fr box-int-p data-map st)
   (cond
     ((eq (xa-air-v-op-tag op) 'var)
-     (let ((sloc (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)))
-       (xa-be-x64-mov-xloc dst-xloc sloc fr st)))
+     (let* ((vn (xa-air-v-op-arg1 op))
+            (sloc (xa-be-x64-vreg-loc vn loc-map vmap fr))
+            (aoff (xa-be-x64-p3-spilled-alloca-off vn sloc fr)))
+       (if (and (numberp aoff) (eq (car dst-xloc) 'gpr))
+         (xa-be-x64-p3-load-alloca-reg (cdr dst-xloc) aoff fr st)
+         (xa-be-x64-mov-xloc dst-xloc sloc fr st))))
     ((eq (car dst-xloc) 'xmm) (xa-be-x64-load-op-xmm op (cdr dst-xloc) loc-map vmap fr data-map st))
     (t (xa-be-x64-store-const-xloc dst-xloc op box-int-p data-map st))))
 
@@ -1948,13 +1959,7 @@
               (use-args (if (or ext-call-p ext-raw-p)
                           (if (and (pairp raw-args) (pairp (cdr raw-args))) (cdr (cdr raw-args)) nil)
                           raw-args))
-              (uses
-                (cond
-                  (fixed-call-p
-                   (let ((ucfg (if (null lay) call-ucfg (xa-be-x64-mir-call-use-cfg target nil lay))))
-                     (xa-be-x64-mir-add-uses-raw use-args 0 vmap vrep-m ucfg 0 0 nil nil)))
-                  ((null vrep-m) (xa-be-x64-mir-add-uses-nofixed-int use-args vmap nil))
-                  (t (xa-be-x64-mir-add-uses-nofixed use-args vmap vrep-m nil))))
+              (uses (xa-be-x64-mir-call-uses fixed-call-p ext-raw-p target lay call-ucfg raw-args use-args vmap vrep-m))
               (defs (if (null def-vids) nil (xa-be-x64-mir-build-call-defs def-vids vrep-m target call-p lay))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags))))))
 ;; Match adjacent fusible `(l.mul a b)` + `(l.umulh|l.mulh a b)` (same condition as `xa-be-x64-try-mul-mulh`) and

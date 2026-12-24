@@ -619,3 +619,99 @@
 
 ;; Entry point for the validator suite.
 (def xav-sd-selftest () -> (pair bool str) (xav-sd-self-loop (xav-sd-cases) 0))
+
+;; Run one positive or negative `extern-c` verifier self-test case and return `""` on pass or error diagnostic.
+(def- xav-extc-run-case ((nm str) (arch str) form (rt-tbls list) (want-ok bool) (want-sub str)) -> str
+  (bind (ok msg _af _mf _mi)
+    (if (equal arch "x64")
+      (xav-verify-air-form-rt form rt-tbls)
+      (xav-a64-verify-form-rt form rt-tbls))
+    (cond
+      ((and want-ok ok) "")
+      ((and want-ok (not ok)) (cat "extc-selftest FAIL (expected OK) " nm ": " msg))
+      ((and (not want-ok) ok) (cat "extc-selftest FAIL (expected reject) " nm ": unexpectedly passed"))
+      ((and (fx> (len want-sub) 0) (fx< (string-find msg want-sub 0) 0))
+       (cat "extc-selftest FAIL (wrong msg) " nm ": got '" msg "', want '" want-sub "'"))
+      (t ""))))
+
+;; Run self-test cases `cs` sequentially, returning `(cons t summary)` or `(cons nil first-err)`.
+(def- xav-extc-run-cases ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs)
+    (cons t (cat "extern-c=" (str n) "/" (str n)))
+    (let* ((c (car cs)) (e (xav-extc-run-case (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c))))
+      (if (equal e "") (xav-extc-run-cases (cdr cs) (fx+ n 1)) (cons nil e)))))
+
+;; Keep the declared symbol independent of the actual call target so undeclared-call cases stay meaningful.
+(def- xav-extc-x-fixture ((name str) (body list) (sym str) mode) -> list
+  (list 'xa-air-mir-dump "x64-alien-s" nil nil
+    (list (list name 0 32 mode (cons (list 0 name) (xav-r4-fr body 24)) nil)) (list 'extern-c sym)))
+
+;; Build the exact AArch64 call evidence, including the instruction index after any argument setup.
+(def- xav-extc-a-fixture ((name str) (pre list) (tgt str) (post list) (sym str) mode) -> list
+  (let* ((code (append (list (list 'lbl name) '(stp-pre 29 30 31 -2) '(mov-rr 29 31))
+                 (append pre (cons (list 'bl tgt) (append post '((ldp-post 29 30 31 2) (ret)))))))
+         (calls (list 'calls (list (fx+ 3 (xav-list-len pre)) (list 'call tgt) 1)))
+         (ev (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) calls) (list 'air-fn name))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (list (list name 0 16 mode code nil ev)) (list 'extern-c sym))))
+
+;; Self-test suite verifying positive and forged-MIR negative `extern-c` checks on both x86-64 and AArch64.
+(def xav-extc-selftests () -> (pair bool str)
+  (let* ((rt-s (xav-make-rt-tables-opts t))
+         (rt-ec (xav-rt-with-allow-extern-c rt-s))
+         (rt-ec-fp (xav-rt-with-allow-fp-simd rt-ec))
+         (x64-pos (xav-extc-x-fixture "xfn:caller" '((4 7 42) (9 "c_add_one")) "c_add_one" t))
+         (x64-pos-fp (xav-extc-x-fixture "xfn:fpcaller" '((9 "c_mix_f64") (80 0 0)) "c_mix_f64" t))
+         (x64-neg-undec (xav-extc-x-fixture "xfn:bad" '((9 "evil_undeclared")) "c_add_one" t))
+         (x64-neg-rsv '(xa-air-mir-dump "x64-alien-s" nil nil
+                         (("xfn:rsv" 0 32 t ((0 "xfn:rsv") (4 0 0) (21)) nil))
+                         (extern-c "rt_alloc")))
+         (x64-neg-tail '(xa-air-mir-dump "x64-alien-s" nil nil
+                          (("xfn:tl" 0 0 t ((0 "xfn:tl") (7 "c_add_one")) nil))
+                          (extern-c "c_add_one")))
+         (x64-neg-isr (xav-extc-x-fixture "xfn:isr_bad" '((9 "c_add_one")) "c_add_one" 'isr))
+         (x64-neg-align '(xa-air-mir-dump "x64-alien-s" nil nil
+                           (("xfn:unal" 0 16 t
+                             ((0 "xfn:unal") (18 5) (1 5 4) (20 0) (9 "c_add_one") (1 4 5) (19 5) (21)) nil))
+                           (extern-c "c_add_one")))
+         (x64-neg-gpr (xav-extc-x-fixture "xfn:cgpr" '((9 "c_add_one") (1 0 6)) "c_add_one" t))
+         (x64-neg-xmm (xav-extc-x-fixture "xfn:cxmm" '((9 "c_mix_f64") (80 0 1)) "c_mix_f64" t))
+         (x64-neg-fp-arg (xav-extc-x-fixture "xfn:fpa" '((1 7 5) (9 "c_add_one")) "c_add_one" t))
+         (a64-pos (xav-extc-a-fixture "caller" '((movz 0 42 0)) "c_add_one" nil "c_add_one" t))
+         (a64-pos-fp (xav-extc-a-fixture "fpcaller" nil "c_mix_f64" '((fmov-xd 0 0)) "c_mix_f64" t))
+         (a64-neg-undec (xav-extc-a-fixture "bad" nil "evil_undeclared" nil "c_add_one" t))
+         (a64-neg-rsv '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                         (("rsv" 0 16 t ((lbl "rsv") (movz 0 0 0) (ret))
+                           nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "rsv"))))
+                         (extern-c "alien_rt_foo")))
+         (a64-neg-tail '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                          (("tl" 0 16 t ((lbl "tl") (b "c_add_one"))
+                            nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "tl"))))
+                          (extern-c "c_add_one")))
+         (a64-neg-isr (xav-extc-a-fixture "isr_bad" nil "c_add_one" nil "c_add_one" 'isr))
+         (a64-neg-neon (xav-extc-a-fixture "cneon" nil "c_mix_f64" '((fmov-xd 0 1)) "c_mix_f64" t))
+         (a64-neg-q8 (xav-extc-a-fixture "cq8" nil "c_mix_f64" '((v-add s4 0 8 8) (fmov-xd 0 0)) "c_mix_f64" t))
+         (a64-neg-fp-arg (xav-extc-a-fixture "fpa" '((mov-rr 0 29)) "c_add_one" nil "c_add_one" t)))
+    (xav-extc-run-cases
+      (list
+        (list "x64-pos" "x64" x64-pos rt-ec t "")
+        (list "x64-pos-fp" "x64" x64-pos-fp rt-ec-fp t "")
+        (list "x64-neg-noopt" "x64" x64-pos rt-s nil "--allow-extern-c")
+        (list "x64-neg-undec" "x64" x64-neg-undec rt-ec nil "forbidden cross-unit")
+        (list "x64-neg-rsv" "x64" x64-neg-rsv rt-ec nil "invalid or reserved")
+        (list "x64-neg-tail" "x64" x64-neg-tail rt-ec nil "tail-jump")
+        (list "x64-neg-isr" "x64" x64-neg-isr rt-ec nil "isr")
+        (list "x64-neg-align" "x64" x64-neg-align rt-ec nil "unaligned rsp")
+        (list "x64-neg-gpr" "x64" x64-neg-gpr rt-ec nil "clobbered")
+        (list "x64-neg-xmm" "x64" x64-neg-xmm rt-ec-fp nil "call-clobbered XMM")
+        (list "x64-neg-fp-arg" "x64" x64-neg-fp-arg rt-ec nil "non-alloca frame")
+        (list "a64-pos" "a64" a64-pos rt-ec t "")
+        (list "a64-pos-fp" "a64" a64-pos-fp rt-ec-fp t "")
+        (list "a64-neg-noopt" "a64" a64-pos rt-s nil "--allow-extern-c")
+        (list "a64-neg-undec" "a64" a64-neg-undec rt-ec nil "forbidden cross-unit")
+        (list "a64-neg-rsv" "a64" a64-neg-rsv rt-ec nil "invalid or reserved")
+        (list "a64-neg-tail" "a64" a64-neg-tail rt-ec nil "tail-branch")
+        (list "a64-neg-isr" "a64" a64-neg-isr rt-ec nil "isr")
+        (list "a64-neg-neon" "a64" a64-neg-neon rt-ec-fp nil "call-clobbered NEON/FP")
+        (list "a64-neg-q8" "a64" a64-neg-q8 rt-ec-fp nil "upper 64 bits")
+        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame"))
+      0)))

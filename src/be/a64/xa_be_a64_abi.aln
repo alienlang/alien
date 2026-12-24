@@ -501,10 +501,12 @@
          (alloca-start-pos (xa-be-a64-align-up (fx+ tmp-base 64) 16))
          (alloca-end-pos (xa-be-a64-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
          (alloca-base-fp-off (if has-alloca (fx- 0 alloca-end-pos) 0))
+         (al-req (if (and has-alloca (mapp alloca-offs-map) (numberp (get alloca-offs-map 'align))) (get alloca-offs-map 'align) 16))
+         (t2-pad (if (and (fx> al-req 16) (fx> t2-out 0)) (xa-air-ra-align-up t2-out al-req) t2-out))
          (total-below
            (cond
              (frameless-p 0)
-             (has-alloca (fx+ alloca-end-pos t2-out))
+             (has-alloca (fx+ alloca-end-pos t2-pad))
              (t (fx+ (xa-be-a64-align-up (fx+ tmp-base 64) 16) t2-out))))
          (sp-rel-p (and force-frame-p (not frameless-p) (not eff-counted) (not isr-p) (not has-call) (not has-simd)
                         (not has-alloca) (null prof-fid) (fx= t2-out 0) (fx> total-below 256) (fx<= total-below 4080)
@@ -1026,7 +1028,12 @@
 ;; Load either a vreg or a constant AIR operand into target GPR `reg`.
 (def xa-be-a64-load-op-gpr (op reg loc-map vmap fr box-int-p data-map st)
   (if (eq (xa-air-v-op-tag op) 'var)
-    (xa-be-a64-load-gpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) reg st)
+    (let* ((vn (xa-air-v-op-arg1 op))
+           (sloc (xa-be-a64-vreg-loc vn loc-map vmap fr))
+           (aoff (xa-be-a64-p3-spilled-alloca-off vn sloc fr)))
+      (if (numberp aoff)
+        (xa-be-a64-p3-load-alloca-reg reg aoff fr st)
+        (xa-be-a64-load-gpr sloc reg st)))
     (xa-be-a64-load-const-reg op reg box-int-p data-map st)))
 
 ;; Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
@@ -1051,8 +1058,12 @@
 (def xa-be-a64-move-op-to-xloc (dst-xloc op loc-map vmap fr box-int-p data-map st)
   (cond
     ((eq (xa-air-v-op-tag op) 'var)
-     (let ((sloc (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)))
-       (xa-be-a64-mov-xloc dst-xloc sloc fr st)))
+     (let* ((vn (xa-air-v-op-arg1 op))
+            (sloc (xa-be-a64-vreg-loc vn loc-map vmap fr))
+            (aoff (xa-be-a64-p3-spilled-alloca-off vn sloc fr)))
+       (if (and (numberp aoff) (eq (car dst-xloc) 'gpr))
+         (xa-be-a64-p3-load-alloca-reg (cdr dst-xloc) aoff fr st)
+         (xa-be-a64-mov-xloc dst-xloc sloc fr st))))
     ((eq (car dst-xloc) 'fpr) (xa-be-a64-load-op-fpr op (cdr dst-xloc) loc-map vmap fr data-map st))
     (t (xa-be-a64-store-const-xloc dst-xloc op box-int-p data-map st))))
 
@@ -1267,8 +1278,12 @@
               (clobs (xa-append-fast all-caller-clobs (xa-air-ra-tgt-root target))))
          (xa-air-ra-mk-minst opstr uses defs clobs 3)))
       ((and (fx= c0 99) (equal opstr "call.ext.raw"))
-       (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
-              (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
+       (let* ((a0 (if (pairp raw-args) (car raw-args) nil))
+              (cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
+              (uses0 (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
+              (fn-vid (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'var))
+                        (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 a0)) nil))
+              (uses (if (null fn-vid) uses0 (cons (xa-air-ra-mk-use fn-vid (list 'fixed "x9")) uses0)))
               (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil))))
          (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 2)))
       (t
@@ -1762,7 +1777,7 @@
        (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
               (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
          (xa-be-a64-emit-call-ext (cond ((equal opstr "call.ext.raw") 'raw) ((equal opstr "call.ext.ind") 'ind) (t nil))
-           dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
+           dsts args (xa-air-inst-attrs ins) loc-map vmap fr valtbl data-map cmod-c td st)))
       ((equal opstr "call.clo")
        (if (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "raw-direct")
          (xa-be-a64-emit-call-clo-raw dsts args loc-map vmap fr valtbl data-map (at ctx 8) st)

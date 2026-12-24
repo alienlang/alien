@@ -2964,3 +2964,12 @@
         ((or (not ok) (and lb (has ref-m (nth 1 (car r1))))) (xa-be-x64-pp-inv-br-loop orig r1 o2-p ref-m (cons i0 acc) chg))
         (t (let ((j (list 5 (xa-be-x64-invert-cc (nth 1 i0)) (nth 1 (car rj)))))
              (xa-be-x64-pp-inv-br-loop orig (cdr rj) o2-p ref-m (if lb (cons (car r1) (cons j acc)) (cons j acc)) t)))))))
+
+;; Rematerialize any RA-spilled cached `l.cpu.has` flag directly at its uses so stack-slot spills never lose `alien-ir-verify` guard proofs.
+(def xa-be-x64-sink-spilled-cpuhas-fn (fn vmap loc-map)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (fx= nb 0) nil
+      (let ((sp-m (xa-be-x64-sch-scan-blks blks 0 nb vmap loc-map nil)))
+        (if (null sp-m) nil
+          (xa-air-opt-rebuild-fn fn
+            (xa-be-x64-sch-rw-blks blks 0 nb sp-m (xa-air-fn-valtbl fn) 0 nil)))))))

@@ -2603,7 +2603,7 @@
             (cond
               ((and (eq op 'mov-rr) (equal (xav-i2 ins) 29) (not (equal (xav-i1 ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids copying x29 to non-sp register"))
-              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29))
+              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29) (not (xav-a64-restore-sp-p ins)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids positive add from x29"))
               ((and (xav-t2-a64-dyn-store-p ins) (or (fx= (xav-a64-any-mem-base ins) 29) (fx= (xav-a64-any-mem-base ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids dynamic store through x29/sp"))
@@ -2915,3 +2915,77 @@
 ;; Verify Tier-2 `fs-stack` evidence across a closed, heap-free raw Alien-S dump (`x64-alien-s` or `a64-alien-s`).
 (def xav-raw-s-t2-verify-mod ((arch str) fents (v2-p bool) am s-sum (allow-fp bool)) -> (values bool str)
   (xav-raw-s-t2-verify-mod-p3 arch fents v2-p am s-sum allow-fp (list nil 65536 nil)))
+
+;; Collect local `(lbl L)` keys of one AArch64 MIR function in O(I).
+(def- xav-a64-collect-local-lbls ((insts list) (acc xai-str-set)) -> xai-str-set
+  (if (not (pairp insts)) acc
+    (let ((ins (car insts)))
+      (xav-a64-collect-local-lbls (cdr insts)
+        (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)) (or (stringp (nth 1 ins)) (fixnump (nth 1 ins))))
+          (put acc (xav-lbl-key (nth 1 ins)) t) acc)))))
+
+;; True when AArch64 `(br dst)` at `idx` in `imap` is a canonical jump-table dispatch to `local-jtbls` in O(1).
+(def- xav-a64-isr-jtbl-br-ok-p (imap (blk-start i64) (idx i64) (ins list) (local-jtbls xai-str-int-map)) -> bool
+  (if (not (and (not (null imap)) (pairp (cdr ins)) (fixnump (xav-i1 ins)) (fx>= idx (fx+ blk-start 2)))) nil
+    (let ((ld (at imap (fx- idx 1))) (ad (at imap (fx- idx 2))))
+      (if (and (pairp ld) (fx>= (xav-list-len ld) 5) (fixnump (xav-i1 ld)) (fixnump (xav-i2 ld)) (fixnump (xav-i3 ld))
+               (fixnump (xav-i4 ld)) (pairp ad) (fx>= (xav-list-len ad) 3) (fixnump (xav-i1 ad)))
+        (bind (is-jt tlbl _ir) (xav-a64-match-jtbl-br imap blk-start idx (xav-i1 ins))
+          (and is-jt (fx= (get-or local-jtbls tlbl 0) 1)))
+        nil))))
+
+;; Enforce closed ISR call/tail-transfer boundary on one AArch64 `(attrs isr)` function in O(I).
+(def- xav-a64-check-isr-edges ((insts list) (fn-name str) (idx i64) (blk-start i64) imap
+                               (llbls xai-str-set) (isr-set xai-str-set) (local-jtbls xai-str-int-map)) -> (? str)
+  (cond
+    ((null insts) nil)
+    ((not (pairp insts)) (cat fn-name "@" (str idx) ": malformed AArch64 instruction list in (attrs isr) function"))
+    (t
+     (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil))
+            (next-bs (if (or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)
+                             (eq op 'tbz) (eq op 'tbnz) (eq op 'ret) (eq op 'br) (eq op 'brk)) (fx+ idx 1) blk-start)))
+       (cond
+         ((eq op 'bl)
+          (let ((tgt (if (pairp (cdr ins)) (nth 1 ins) nil)))
+            (if (or (xav-a64-trap-lbl-p tgt) (and (stringp tgt) (has isr-set tgt)))
+              (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+              (cat fn-name "@" (str idx) ": forbidden call from (attrs isr) function to non-ISR/external target: " (str tgt)))))
+         ((eq op 'blr) (cat fn-name "@" (str idx) ": forbidden indirect call (blr) in (attrs isr) function"))
+         ((eq op 'br)
+          (if (xav-a64-isr-jtbl-br-ok-p imap blk-start idx ins local-jtbls)
+            (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+            (cat fn-name "@" (str idx) ": forbidden indirect branch (br) in (attrs isr) function")))
+         ((or (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz))
+          (let* ((tgt (cond ((eq op 'b) (xav-i1 ins)) ((or (eq op 'tbz) (eq op 'tbnz)) (xav-i3 ins)) (t (xav-i2 ins))))
+                 (loc-p (and (or (stringp tgt) (fixnump tgt)) (has llbls (xav-lbl-key tgt)))))
+            (if (or loc-p (xav-a64-trap-lbl-p tgt) (and (stringp tgt) (has isr-set tgt)))
+              (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+              (cat fn-name "@" (str idx) ": forbidden tail transfer from (attrs isr) function to non-ISR/external target: " (str tgt)))))
+         (t (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)))))))
+
+;; Pass 1 of AArch64 freestanding FP/SIMD audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
+(def xav-a64-check-fs-fp-pass1 ((mir-fns list) (allow-fp bool) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
+  (if (not (pairp mir-fns)) (values nil isr-set)
+    (let* ((f (car mir-fns)) (ok-f (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))))
+           (e (if ok-f
+                (cond
+                  ((not (or (stringp (car f)) (symbolp (car f)))) (cat (str (car f)) ": malformed AArch64 MIR function name"))
+                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
+                   (cat (str (car f)) ": invalid AArch64 MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
+                  (t (xav-a64-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp (eq (nth 3 f) 'isr))))
+                nil)))
+      (if (not (null e)) (values e isr-set)
+        (xav-a64-check-fs-fp-pass1 (cdr mir-fns) allow-fp (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set (str (car f)) t) isr-set))))))
+
+;; Pass 2 of AArch64 freestanding FP/SIMD audit: prove every `'isr` function only transfers to verified `'isr` targets in O(V+I+T).
+(def xav-a64-check-isr-graph ((mir-fns list) (isr-set xai-str-set)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let ((f (car mir-fns)))
+      (if (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f)) (eq (nth 3 f) 'isr))
+        (let* ((insts (nth 4 f)) (jtbls (if (fx>= (xav-list-len f) 6) (nth 5 f) nil))
+               (llbls (xav-a64-collect-local-lbls insts (map)))
+               (local-jtbls (xav-fs-collect-local-jtbls jtbls llbls (map)))
+               (imap (if (and (fx> (map-len local-jtbls) 0) (fx>= (xav-list-len insts) 0)) (apply vec insts) nil))
+               (e (xav-a64-check-isr-edges insts (str (car f)) 0 0 imap llbls isr-set local-jtbls)))
+          (if (not (null e)) e (xav-a64-check-isr-graph (cdr mir-fns) isr-set)))
+        (xav-a64-check-isr-graph (cdr mir-fns) isr-set)))))

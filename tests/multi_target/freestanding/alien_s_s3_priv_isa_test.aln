@@ -674,6 +674,24 @@
     (write-file f-hw "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (hw-isr-set-gpr! f 0 (ptr-load-u64 f 21)) (return 0))\n")
     (s36-fail "hw-isr rejects raw ptr-load-u64 on frame" "raw ptr-load-*"
       (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
+    ;; R7 #4 (Sol H2 + Opus M3): load-u64, let-alias, ptr-add, ptr-cast, and :borrowed call-leaf rejections on hw-isr frame.
+    (write-file f-hw "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (hw-isr-set-gpr! f 0 (load-u64 f 21)) (return 0))\n")
+    (s36-fail "R7 #4 hw-isr rejects load-u64 on frame" "forbidden on hw-isr frame"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
+    (write-file f-hw "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (let ((p (ptr u64) f)) (return (ptr-load-u64 p 0))))\n")
+    (s36-fail "R7 #4 hw-isr rejects let alias of frame" "forbidden on hw-isr frame"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
+    (write-file f-hw "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (return (ptr-load-u64 (ptr-add f 1) 0)))\n")
+    (s36-fail "R7 #4 hw-isr rejects ptr-add on frame" "forbidden on hw-isr frame"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
+    (write-file f-hw "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (return (ptr-addr (ptr-cast f c-ptr))))\n")
+    (s36-fail "R7 #4 hw-isr rejects ptr-cast on frame" "forbidden on hw-isr frame"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
+    (write-file f-hw
+      (cat "(def sub_b ((p (ptr u64) :borrowed)) -> i64 (attrs isr) (return (ptr-load-u64 p 0)))\n"
+           "(def irq0 ((f (ptr u64))) -> i64 (attrs hw-isr) (return (call-leaf sub_b f)))\n"))
+    (s36-fail "R7 #4 hw-isr rejects passing frame to :borrowed call-leaf" "forbidden on hw-isr frame"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-hw "--out-obj" f-out))
     ;; Multi-segment ELF displacement, VA/PA overlap, and --embed-blob hygiene rejections.
     (write-file f-hw "(def rd () -> i64 (return (at (extern-blob logo_blob) 0)))\n")
     (s36-fail "ELF rejects overlapping --base-addr == --rodata-addr" "overlap"

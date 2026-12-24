@@ -152,7 +152,7 @@
       (s3-live-mutants mir target a64 (cdr regs)))))
 
 ;; Build verified code, link without libc, and execute on a host with the matching instruction set.
-(def- s3-opt ((dir str) (src str) (target str) (opt str) (runner (list str)) (live bool) (bare bool) (has-nm bool)) -> bool (!fs !fs-ro !io !exec)
+(def- s3-opt ((dir str) (src str) (target str) (opt str) (runner (list str)) (live bool) (bare bool) (link str) (has-nm bool)) -> bool (!fs !fs-ro !io !exec)
   (let* ((name (cat target " " opt))
          (base (cat dir "/" target opt))
          (obj (cat base ".o"))
@@ -169,7 +169,7 @@
       nil)
     (if live
       (progn
-        (if bare nil (s3-ok (cat name " zero-libc link") (list "ld.lld" "-static" "-e" "s3_entry" "-o" exe obj) ""))
+        (if bare nil (s3-ok (cat name " zero-libc link") (list link "-static" "-e" "s3_entry" "-o" exe obj) ""))
         (if (sh/chmod "+x" exe) nil (error (cat "could not make executable: " exe)))
         (let ((out (s3-ok (cat name (if bare " bare syscall projection, live values and pwrite ABI" " Linux getpid/clock/file/mmap/futex/ENOENT"))
                     (append runner (list exe)) data)))
@@ -228,13 +228,14 @@
     (s3-fail (cat op " arity") "expects a number" on)))
 
 ;; Run the two native ABIs under the same optimization matrix.
-(def- s3-run-opts ((dir str) (xs str) (as str) (qemu (? str)) (opts (list str)) (bare bool) (link bool) (has-nm bool) (is-x64-host bool)) -> bool (!fs !fs-ro !io !exec)
+(def- s3-run-opts ((dir str) (xs str) (as str) (qemu (? str)) (opts (list str)) (bare bool) (link str) (has-nm bool) (is-x64-host bool)) -> bool (!fs !fs-ro !io !exec)
   (if (null opts) t
-    (let ((live-x64 (and is-x64-host (or bare link)))
-          (live-a64 (and (stringp qemu) (or bare link))))
-      (s3-opt dir xs (if bare "x86-64-none" "x86-64-linux") (car opts) nil live-x64 bare has-nm)
+    (let* ((can-link (or bare (not (equal link ""))))
+           (live-x64 (and is-x64-host can-link))
+           (live-a64 (and (stringp qemu) can-link)))
+      (s3-opt dir xs (if bare "x86-64-none" "x86-64-linux") (car opts) nil live-x64 bare link has-nm)
       (s3-opt dir as (if bare "aarch64-none" "aarch64-linux") (car opts) (if (stringp qemu) (list qemu) nil)
-        live-a64 bare has-nm)
+        live-a64 bare link has-nm)
       (if bare (progn (if is-x64-host (s3-live-poison dir "x86-64-none" (car opts) nil nil) nil)
         (if (stringp qemu) (s3-live-poison dir "aarch64-none" (car opts) (list qemu) t) nil))
         (s3-x64-def-pairs dir (car opts)))
@@ -1116,13 +1117,13 @@
         "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil " (ev "h" "" "") ") "
         "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
         ") (syscall-abi \"a64-svc0\"))\n"))
-      (s3-fail "r5-b1n a64 callee returning raw adr-lbl passed to svc rejected" "address passed to svc"
+      (s3-fail "r5-b1n a64 callee returning raw adr-lbl passed to svc rejected" "ret returns a static code/label address"
         (s3-irv mir-b "aarch64-none" t))
       (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
         "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 1 \"f\") (and-bm 0 0 0 1) (ldr-rb 0 1 0 0) (ret)) nil " (ev "h" "" "") ") "
         "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
         ") (syscall-abi \"a64-svc0\"))\n"))
-      (s3-fail "r5-b1n a64 callee loading from code-label adr-lbl passed to svc rejected" "address passed to svc"
+      (s3-fail "r5-b1n a64 callee loading from code-label adr-lbl passed to svc rejected" "ret returns a static code/label address"
         (s3-irv mir-b "aarch64-none" t))))
   t)
 
@@ -1151,7 +1152,7 @@
       "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (ret)) nil " (ev "h" "" "") ") "
       "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
-    (s3-fail "r6-c1 a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (s3-fail "r6-c1 a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "ret returns a static code/label address" acmd)
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"xbx_dr_code\" 0 16 t ((lbl \"xbx_dr_code\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "xbx_dr_code" "" "") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
@@ -1276,12 +1277,14 @@
 ;; Run all optimization levels for each ELF64 ABI and compile the hosted allowlist.
 (def- s3-suite ((dir str) (qemu (? str))) -> i64 (!fs !fs-ro !io !exec)
   (let* ((xs (cat dir "/x86.aln")) (as (cat dir "/arm.aln"))
-         (link (fx= (at (sys-exec '("ld.lld" "--version") "") 0) 0))
+         ;; Bare sys-exec names only search system directories. Use the same vetted linker for probing and linking.
+         (lld (sh/which "ld.lld"))
+         (link (if (and (stringp lld) (fx= (at (sys-exec (list lld "--version") "") 0) 0)) lld ""))
          (has-nm (fx= (at (sys-exec '("nm" "--version") "") 0) 0))
          (arch-r (sys-exec '("uname" "-m") ""))
          (is-x64-host (and (fx= (at arch-r 0) 0) (equal (s/trim (at arch-r 1)) "x86_64")))
          (opts '("-O1" "-O2" "-Os")))
-    (if link nil (print "[SKIP] ld.lld not found; hosted Linux live syscall execution"))
+    (if (equal link "") (print "[SKIP] ld.lld not found; hosted Linux live syscall execution") nil)
     (if has-nm nil (print "[SKIP] nm not found; undefined-symbol check"))
     (if is-x64-host nil (print "[SKIP] host arch is not x86_64; x86-64 live syscall execution"))
     (write-file xs (s3-source nil))

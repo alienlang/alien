@@ -2909,7 +2909,7 @@
   (let ((lm (xa-air-ra-res-loc-map ra-res))
         (lv (xa-air-ra-res-loc-vec ra-res))
         (fnm (vec-ref mfn 1)))
-    (if (or (null a-map) (fx= (map-len a-map) 0)
+    (if (or (null a-map) (fx= (map-len a-map) 0) (has a-map 'align)
             (and (stringp fnm) (fx>= (len fnm) 3) (string-eq-at fnm 0 "rt_")))
       (vec ra-res (if use-lv-p (or lv lm) lm) fr)
       (let* ((ord (xa-air-ra-res-order ra-res))

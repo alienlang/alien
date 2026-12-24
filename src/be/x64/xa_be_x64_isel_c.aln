@@ -938,12 +938,7 @@
        (cond
          ((null aoff) (error (cat "Missing alloca frame slot for: " dname)))
          ((and (pairp d0-xloc) (eq (car d0-xloc) 'alloca)) st)
-         (t
-          (let* ((eff-off (+ (xa-be-x64-fr-alloca-base fr) aoff))
-                 (dg (xa-be-x64-op-gpr-id d0-xloc))
-                 (r-d (if (fx>= dg 0) dg 11))
-                 (st1 (xa-be-x64-load-alloca-gpr r-d eff-off st)))
-            (xa-be-x64-store-gpr d0-xloc r-d st1))))))
+         (t (xa-be-x64-p3-emit-alloca d0-xloc aoff fr st)))))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 
@@ -1158,7 +1153,7 @@
          (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td (equal opstr "call.ext.ind") st)))
       ((equal opstr "call.ext.raw")
        (let ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil)))
-         (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map td st)))
+         (xa-be-x64-emit-call-ext-raw-td dsts args (xa-air-inst-attrs ins) loc-map vmap fr valtbl data-map td st)))
       ((equal opstr "call.clo")
        (xa-be-x64-mv-post-clear dsts rdsts
          (if (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "raw-direct")
@@ -1682,25 +1677,6 @@
       ir
       (let ((dead (fxand (car sc) (fxxor (cdr sc) -1))))
         (if (fx= dead 0) ir (xa-be-x64-dead-pp-drop ir dead nil))))))
-
-;; Lower a fused 3-instruction 64-bit bit-test + `br` directly into x86-64 `bt r64, r64` + `jb`/`jae`.
-(def xa-be-x64-lower-fused-bt-br (bid prev2 prev1 last-ins term next-bid air-fn ctx st)
-  (let* ((targs (xa-air-term-args term))
-         (cname (xa-air-v-op-arg1 (car targs)))
-         (tbref (xa-be-x64-bref-subst cname 1 (nth 1 targs)))
-         (fbref (xa-be-x64-bref-subst cname 0 (nth 2 targs)))
-         (data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
-         (info (xa-be-x64-bt-test-info prev2 prev1 last-ins (at ctx 8) loc-map vmap fr))
-         (cc (nth 0 info)) (mop (nth 1 info)) (iop (nth 2 info)) (mg (nth 3 info)) (ig (nth 4 info))
-         (st1 (cond
-                ((and (fx>= mg 0) (fx>= ig 0)) (xa-be-x64-emit (list 263 mg ig) st))
-                ((fx>= mg 0)
-                 (->> st (xa-be-x64-load-op-gpr iop 11 loc-map vmap fr nil data-map)
-                   (xa-be-x64-emit (list 263 mg 11))))
-                (t
-                 (->> st (xa-be-x64-load-op-gpr mop 11 loc-map vmap fr nil data-map)
-                   (xa-be-x64-emit (list 263 11 ig)))))))
-    (xa-be-x64-emit-cc-br cc bid tbref fbref next-bid air-fn ctx st1)))
 
 ;; Lower `(trap (sym user) arg...)`: 1-arg calls register-passing `rt_err_val(rdi=v)`, others stage argv for `rt_b_error`.
 (def xa-be-x64-lower-term-trap-user (targs air-fn loc-map vmap fr data-map st)
@@ -2948,3 +2924,22 @@
                      (ivm (if (null ivinfo) (map) (xa-be-x64-sttr-iv-map (xa-air-ra-ivinfo-ivs ivinfo) want (map))))
                      (res (xa-be-x64-sttr-build cand bad ivm loc-map vmap a64-p sc1 sc2)))
                 (if (fx= (map-len res) 0) nil res)))))))))
+
+;; Lower a fused 3-instruction 64-bit bit-test + `br` directly into x86-64 `bt r64, r64` + `jb`/`jae`.
+(def xa-be-x64-lower-fused-bt-br (bid prev2 prev1 last-ins term next-bid air-fn ctx st)
+  (let* ((targs (xa-air-term-args term))
+         (cname (xa-air-v-op-arg1 (car targs)))
+         (tbref (xa-be-x64-bref-subst cname 1 (nth 1 targs)))
+         (fbref (xa-be-x64-bref-subst cname 0 (nth 2 targs)))
+         (data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
+         (info (xa-be-x64-bt-test-info prev2 prev1 last-ins (at ctx 8) loc-map vmap fr))
+         (cc (nth 0 info)) (mop (nth 1 info)) (iop (nth 2 info)) (mg (nth 3 info)) (ig (nth 4 info))
+         (st1 (cond
+                ((and (fx>= mg 0) (fx>= ig 0)) (xa-be-x64-emit (list 263 mg ig) st))
+                ((fx>= mg 0)
+                 (->> st (xa-be-x64-load-op-gpr iop 11 loc-map vmap fr nil data-map)
+                   (xa-be-x64-emit (list 263 mg 11))))
+                (t
+                 (->> st (xa-be-x64-load-op-gpr mop 11 loc-map vmap fr nil data-map)
+                   (xa-be-x64-emit (list 263 11 ig)))))))
+    (xa-be-x64-emit-cc-br cc bid tbref fbref next-bid air-fn ctx st1)))

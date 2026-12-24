@@ -194,6 +194,7 @@
                      (xa-be-x64-emit (list 1 5 4))
                      (xa-be-x64-emit (list 20 (xa-be-x64-nhr-hdr-tag sraw))))))
          (->> (if (fx> raw-sub 0) (xa-be-x64-emit (list 12 4 raw-sub) st2) st2)
+           (xa-be-x64-p3-emit-realign fr)
            (xa-be-x64-save-raw-roots sraw)
            (xa-be-x64-emit-prof-entry fr)))))))
 

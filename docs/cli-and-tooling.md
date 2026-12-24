@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 271 modules in `COMPILER_MODULES` (`251` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 272 modules in `COMPILER_MODULES` (`252` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core

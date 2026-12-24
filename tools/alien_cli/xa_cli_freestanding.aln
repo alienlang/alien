@@ -20,6 +20,7 @@
     ((equal a "--allow-wasm-grow") "allow-wasm-grow")
     ((equal a "--allow-wasm-atomics") "allow-wasm-atomics")
     ((equal a "--tsan-atomics") "tsan-atomics")
+    ((equal a "--allow-extern-c") "allow-extern-c")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
@@ -83,6 +84,7 @@
     (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
     (print "  --allow-wasm-atomics      Emit native Wasm32 0xFE atomic opcodes + target feature +atomics on wasm32-none")
     (print "  --tsan-atomics            Instrument Typed Alien-S atomics/fences with C11 __tsan_atomic* calls (--out-obj only)")
+    (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations, (leaf-addr ...), and (call-fn-ptr ...) C callbacks (--out-obj only)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -148,7 +150,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
-      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model")
+      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "allow-extern-c")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -170,7 +172,7 @@
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
-                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "ir-verify-bin")))
+                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "allow-extern-c" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -297,6 +299,8 @@
        (cat (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse") " requires an AArch64 target"))
       ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
        "--ir-verify-bin requires --verify-ir")
+      ((and (get opts "allow-extern-c") (or (not has-obj) has-elf has-bin))
+       "--allow-extern-c requires --out-obj (not --out-elf or --out-bin)")
       ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
       ((not (null (xac-fs-trap-mode-err opts))) (xac-fs-trap-mode-err opts))
       ((not (null serr)) serr)
@@ -546,6 +550,7 @@
               (cons "allow-wasm-grow" "--allow-wasm-grow")
               (cons "allow-wasm-atomics" "--allow-wasm-atomics")
               (cons "tsan-atomics" "--tsan-atomics")
+              (cons "allow-extern-c" "--allow-extern-c")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -599,6 +604,68 @@
           "--allow-tls" (get opts "allow-tls"))
         "--tsan-atomics" (get opts "tsan-atomics")))))
 
+;; Map one Typed Alien-S `extern-c` type AST to its Wasm32 `--verify-wasm-fs` valtype string(s) onto reversed `acc`.
+(def- xac-fs-wasm-ty-vts ((ty any) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((or (eq ty 'i64) (eq ty 'u64)) (cons "i64" acc))
+    ((eq ty 'f32) (cons "f32" acc))
+    ((eq ty 'f64) (cons "f64" acc))
+    ((and (pairp ty) (eq (car ty) 'slice)) (cons "i64" (cons "i32" acc)))
+    (t (cons "i32" acc))))
+
+;; Format Wasm32 `--verify-wasm-fs` parameter list from Typed Alien-S `extern-c` params `((nm ty [:borrowed]) ...)`.
+(def- xac-fs-wasm-extc-params ((ps any) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xac-fs-wasm-extc-params (cdr ps)
+        (if (and (pairp p) (pairp (cdr p))) (xac-fs-wasm-ty-vts (nth 1 p) acc) acc)))))
+
+;; Join strings with `","` tail-recursively.
+(def- xac-fs-join-comma ((xs xac-StrList) (acc xac-StrList)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (xac-fs-join-comma (cdr xs) (if (null acc) (cons (car xs) acc) (cons (car xs) (cons "," acc))))))
+
+;; Format one `(extern-c name ["csym"] (params...) -> ret ["csym"])` form as `"sym:params->results"` for `--verify-wasm-fs`, or nil.
+(def- xac-fs-wasm-extc-entry ((f any)) -> any
+  (if (not (and (pairp f) (eq (car f) 'extern-c) (pairp (cdr f)) (pairp (cdr (cdr f)))
+                (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))))
+    nil
+    (let* ((nm (nth 1 f))
+           (lead-sym (stringp (nth 2 f)))
+           (ok (or (not lead-sym) (pairp (cdr (cdr (cdr (cdr (cdr f))))))))
+           (ps (if lead-sym (nth 3 f) (nth 2 f)))
+           (rty (if (and lead-sym ok) (nth 5 f) (nth 4 f)))
+           (tail (if lead-sym (if ok (cdr (cdr (cdr (cdr (cdr (cdr f)))))) nil) (cdr (cdr (cdr (cdr (cdr f)))))))
+           (csym
+             (cond
+               (lead-sym (nth 2 f))
+               ((and (pairp tail) (stringp (car tail))) (car tail))
+               ((symbolp nm) (symbol-to-string nm))
+               (t (str nm))))
+           (pvs (if ok (xac-fs-wasm-extc-params ps nil) nil))
+           (pstr (if (null pvs) "()" (xac-fs-join-comma pvs nil)))
+           (rstr (if (eq rty 'void) "()" (car (xac-fs-wasm-ty-vts rty nil)))))
+      (if ok (cons csym (cat csym (cat ":" (cat pstr (cat "->" rstr))))) nil))))
+
+;; Scan parsed top-level module forms collecting unique `extern-c` allowlist entries in declaration order.
+(def- xac-fs-wasm-extc-scan ((forms any) (seen map) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((e (xac-fs-wasm-extc-entry (car forms))))
+      (if (and (pairp e) (not (has seen (car e))))
+        (xac-fs-wasm-extc-scan (cdr forms) (put seen (car e) t) (cons (cdr e) acc))
+        (xac-fs-wasm-extc-scan (cdr forms) seen acc)))))
+
+;; Synthesize exact `--allow-extern-c <sym:sig,...|none>` manifest for `alien-ir-verify --verify-wasm-fs`.
+(def- xac-fs-wasm-extc-manifest ((opts xac-Opts)) -> str (!fs-ro !try)
+  (let* ((fpath (get opts "file"))
+         (rd (if (stringp fpath) (xac-try-read-file fpath) (cons nil nil)))
+         (pr (if (car rd) (xac-parse-lisp (cdr rd)) (cons nil nil)))
+         (ents (if (car pr) (xac-fs-wasm-extc-scan (cdr pr) (map) nil) nil)))
+    (if (null ents) "none" (xac-fs-join-comma ents nil))))
+
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) before publishing.
 (def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
   (if (not (xac-regular-file-p mir-path))
@@ -611,9 +678,13 @@
            (r3s (xac-push-opt-flag r3 "--smap" (get opts "smap")))
            (r4 (xac-push-opt-flag r3s "--allow-fp-simd" (get opts "allow-fp-simd")))
            (r5 (xac-push-opt-flag r4 "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
-           (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
-           (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r7 "--allow-syscall" (get opts "allow-syscall"))) ""))
+           (r5b (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
+           (r5c (xac-push-opt-flag r5b "--allow-crc32" (get opts "allow-crc32")))
+           (r5d (xac-push-opt-flag r5c "--allow-syscall" (get opts "allow-syscall")))
+           (r6 (if (and (xac-fs-wasm-p opts) (get opts "allow-extern-c"))
+                 (xac-push-opt-kv r5d "--allow-extern-c" (xac-fs-wasm-extc-manifest opts))
+                 (xac-push-opt-flag r5d "--allow-extern-c" (get opts "allow-extern-c"))))
+           (ex (sys-exec (reverse r6) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))

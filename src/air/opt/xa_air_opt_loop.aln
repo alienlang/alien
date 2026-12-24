@@ -2120,8 +2120,7 @@
 (def- xa-air-opt-loop-drop (insts (i i64) (n i64) dead acc)
   (if (fx>= i n) (reverse acc) (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
     (xa-air-opt-loop-drop insts (fx+ i 1) n dead (if (and (pairp ds) (null (cdr ds)) (has dead (nth 0 (car ds)))) acc (cons ins acc))))))
-;; Strength reduction of one plain-add loop: admits `l.mul` up to `room`, then `l.shl` within x86-64 caller-saved GPR
-;; headroom `7 - clob_union - gp_live` (using backend clobber union and CFG live-through liveness).
+;; Strength reduction of one plain-add loop.
 (def- xa-air-opt-loop-lsr (fn fx (lp vec) iv)
   (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2))
          (gp-hps (xa-air-opt-loop-lsr-hdr-gp (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))) 0))
@@ -2486,10 +2485,11 @@
 ;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 ;; Loop optimization phases with optional opt-notes (`on-p`): returns `(fn count ev)` when `on-p`, else `(fn count)`.
 (def xa-air-opt-loop-phases-on (fn on-p)
-  (let* ((sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size")) (fx0 (xa-air-opt-loop-fcx fn)))
+  (let* ((sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size")) (fx0 (xa-air-opt-loop-fcx fn))
+         (no-fs-al (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "no-tc") (fx> (car (xa-air-ra-scan-allocas fn)) 0))))
     (if sz-p
       (let ((ev-sz (if on-p (list (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "opt_size_disabled" "entry" "" nil)) nil)))
-        (if (null fx0) (if on-p (list fn 0 ev-sz) (list fn 0))
+        (if (or (null fx0) no-fs-al) (if on-p (list fn 0 ev-sz) (list fn 0))
           (let ((p2 (xa-air-opt-loop-phase-c 'lsr fn (map) 0 3 (cons fn fx0))))
             (if on-p (list (nth 0 p2) (nth 2 p2) ev-sz) (list (nth 0 p2) (nth 2 p2))))))
       (let* ((f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
@@ -2529,10 +2529,9 @@
                    (xa-air-opt-loop-phase-c 'wbce f3 (nth 1 pm) (nth 2 pm) 6 (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))
                    (list f3 (nth 1 pm) (nth 2 pm) (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))))
              (f4 (if (fx> (nth 2 pw) (nth 2 pm)) (xa-air-opt-l-fn-core (nth 0 pw)) (nth 0 pw)))
-             (p2 (xa-air-opt-loop-phase-c 'lsr f4 (nth 1 pw) (nth 2 pw) 6 (if (eq f4 (nth 0 pw)) (nth 3 pw) nil)))
+             (p2 (if no-fs-al (list f4 (nth 1 pw) (nth 2 pw) (if (eq f4 (nth 0 pw)) (nth 3 pw) nil)) (xa-air-opt-loop-phase-c 'lsr f4 (nth 1 pw) (nth 2 pw) 6 (if (eq f4 (nth 0 pw)) (nth 3 pw) nil))))
              (f5 (nth 0 p2))
-             (no-unroll (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "wasm-compact"))
-             (p3 (if no-unroll p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
+             (p3 (if (or no-fs-al (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "wasm-compact")) p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
         (if on-p (list (nth 0 p3) (nth 2 p3) evv) (list (nth 0 p3) (nth 2 p3)))))))
 
 ;; Loop optimization phases (wrapper over `xa-air-opt-loop-phases-on`).

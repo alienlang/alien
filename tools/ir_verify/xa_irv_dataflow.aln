@@ -383,7 +383,8 @@
       (else
        (if (fx= wmask 0)
          fpm
-         (let* ((zero-p (and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (xav-i1 ins) (xav-i2 ins))))
+         (let* ((sub-fp-p (and (fx= op 24) (xav-x64-s3-sub-fp-ok-p (xav-i1 ins) (xav-i2 ins) rsp framed fpm)))
+                (zero-p (or sub-fp-p (and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (xav-i1 ins) (xav-i2 ins)))))
                 (f0 (if (and (not zero-p) (not (fx= (fxand rmask (xav-fp-mask fpm)) 0)))
                       (xav-fpm-taint-mask fpm wmask 0)
                       (xav-fpm-del-mask fpm wmask))))
@@ -760,14 +761,26 @@
   (map-fold
     (lambda ((a xai-fp-map) (k i64) va) -> xai-fp-map
       (cond
-        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 55))
+        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 69) (fx= k 75))
          (let ((m (fxor va (get-or b k 0))))
            (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
-        ((fx= k 40)
+        ((or (fx= k 40) (fx= k 67) (fx= k 71))
          (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
+        ((fx= k 48)
+         (let ((m (xav-x64-s3-dm-merge va (get-or b 48 nil))))
+           (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
+        ((fx= k 72)
+         (let ((m (xav-x64-s3-sps-merge va (get-or b 72 nil))))
+           (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
         ((fx= k 41)
          (let ((m (xav-hp-join va (get-or b k nil))))
            (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
+        ((fx= k 70)
+         (let* ((vb (get-or b 70 0))
+                (mlo (xav-s3-shb-min (fxand va 4294967295) (fxand vb 4294967295) 0 0))
+                (mhi (fxand (fxand (fxshr va 32) 65535) (fxand (fxshr vb 32) 65535)))
+                (m (fxor mlo (fxshl mhi 32))))
+           (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
         ((or (fx= k 42) (fx= k 43) (fx= k 45) (fx= k 49) (fx= k 56))
          (let ((m (fxand va (get-or b k 0))))
            (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
@@ -784,21 +797,22 @@
     (lambda ((acc xai-fp-map) (k i64) vb) -> xai-fp-map
       (cond
         ((has orig-a k) acc)
-        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 55)) (if (fx= vb 0) acc (put acc k vb)))
-        ((fx= k 40) (put acc k vb))
+        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 69) (fx= k 75)) (if (fx= vb 0) acc (put acc k vb)))
+        ((or (fx= k 40) (fx= k 67) (fx= k 71)) (put acc k vb))
         ((fx>= k 32) acc)
         (t (put acc k 'raw))))
     acc0
     b))
 
 ;; Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
-(def xav-fpm-merge ((a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
+(def xav-fpm-merge ((a xai-fp-map) (b xai-fp-map) (raw-s-p bool)) -> xai-fp-map
   (cond
     ((eq a b) a)
     ((and (fx= (map-len a) 0) (fx= (map-len b) 0)) a)
     ((fx= (map-len a) 0) (xav-fpm-merge-right a b a))
     ((fx= (map-len b) 0) (xav-fpm-merge-left a b))
-    (t (xav-fpm-merge-right a b (xav-fpm-merge-left a b)))))
+    (t (let ((m (xav-fpm-merge-right a b (xav-fpm-merge-left a b))))
+         (if raw-s-p (xav-x64-s3-merge-dm-fpm m a b) m)))))
 
 ;; Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 (def xav-fpm-eq-p ((a xai-fp-map) (b xai-fp-map)) -> bool

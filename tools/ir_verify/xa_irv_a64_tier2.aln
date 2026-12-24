@@ -765,7 +765,7 @@
             (if (and seen-bp (fixnump pro-sp) (not in-pro))
               (xav-t2-prove-frame-sp arch imap (fx+ i 1) n pro-sp (fx+ cur-sp (nth 3 ins)) nil t)
               nil))
-           ((and (equal ins '(mov-rr 31 29)) (fx< (fx+ i 1) n)
+           ((and (xav-a64-restore-sp-p ins) (fx< (fx+ i 1) n)
                  (equal (vec-ref imap (fx+ i 1)) '(ldp-post 29 30 31 2)))
             (xav-t2-prove-frame-sp arch imap (fx+ i 2) n pro-sp pro-sp nil seen-bp))
            ((and seen-bp (or (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-r) (eq op 'add-r) (eq op 'mov-rr))
@@ -1764,7 +1764,7 @@
 (def- xav-t2-step-tok-a64-plain (op ins (idx i64) rmap tmap (pool vec))
   (cond
     ((equal ins '(mov-rr 29 31)) (put (put tmap "sp" "fp:0") "g:29" "fp:0"))
-    ((equal ins '(mov-rr 31 29)) (put tmap "sp" "fp:0"))
+    ((xav-a64-restore-sp-p ins) (put tmap "sp" "fp:0"))
     ((and (eq op 'v-movi0) (fx>= (xav-list-len ins) 2) (fixnump (nth 1 ins)))
      (put tmap (cat "f:" (str (nth 1 ins))) "imm:0"))
     ((and (eq op 'movz) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))

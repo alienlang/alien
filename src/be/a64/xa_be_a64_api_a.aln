@@ -515,7 +515,7 @@
       (mov-rr
        (let ((d (xa-air-ra-chk-cls (nth 1 ins) remap-m)) (s (xa-air-ra-chk-cls (nth 2 ins) remap-m)))
          (if (fx= d s) 'drop (list 'mov-rr d s))))
-      ((blr br) (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m)))
+      ((blr br) (cons op (cons (xa-air-ra-chk-cls (nth 1 ins) remap-m) (cddr ins))))
       ((cmp-i cmn-i cmp-i12 cmn-i12 cbz cbnz cbz-far cbnz-far cset adr-lbl fmov-xd fmov-xs fcvtzs-xd)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (nth 2 ins)))
       (ccmp-i (list 'ccmp-i (xa-air-ra-chk-cls (nth 1 ins) remap-m) (nth 2 ins) (nth 3 ins) (nth 4 ins)))

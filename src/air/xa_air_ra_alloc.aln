@@ -2284,36 +2284,8 @@
       ivinfo
       (nth 0 splan) (nth 3 splan) ec-v2e (fxor (if (fx> gc-next 0) 1 0) (if (fx> raw-next 0) 2 0)))))
 
-;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
-(def- xa-air-ra-scan-allocas-insts (insts i n tot offs-m)
-  (if (fx>= i n)
-    (cons tot offs-m)
-    (let* ((inst (xa-air-v-inst-at insts i)) (opstr (str (xa-air-inst-op inst))))
-      (if (equal opstr "l.alloca")
-        (let* ((dsts (xa-air-inst-dsts inst))
-               (args (xa-air-inst-args inst))
-               (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
-               (a0 (if (pairp args) (car args) nil))
-               (sz (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-i)) (xa-air-v-op-arg1 a0) 0))
-               (asz (if (fx> sz 0) (xa-air-ra-align-up sz 16) 0)))
-          (if (and (not (null d0)) (fx> asz 0))
-            (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n (fx+ tot asz) (put offs-m d0 tot))
-            (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m)))
-        (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m)))))
-
-;; Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
-(def- xa-air-ra-scan-allocas-blks (blocks b nb tot offs-m)
-  (if (fx>= b nb)
-    (cons tot offs-m)
-    (let* ((blk (xa-air-v-blk-at blocks b))
-           (insts (xa-air-blk-insts blk))
-           (res (xa-air-ra-scan-allocas-insts insts 0 (xa-air-v-ninsts insts) tot offs-m)))
-      (xa-air-ra-scan-allocas-blks blocks (fx+ b 1) nb (car res) (cdr res)))))
-
 ;; Entry point computing `(total-bytes . dst-offset-map)` for fixed-size `l.alloca` buffers in an AIR function.
-(def xa-air-ra-scan-allocas (fn)
-  (let ((blocks (xa-air-fn-blocks fn)))
-    (xa-air-ra-scan-allocas-blks blocks 0 (xa-air-v-nblks blocks) 0 (map))))
+(def xa-air-ra-scan-allocas (fn) (xa-fs-p3-scan-allocas fn))
 
 ;; Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
 (def- xa-air-ra-single-blk-p (mfn)

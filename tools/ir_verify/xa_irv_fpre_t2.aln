@@ -1014,10 +1014,10 @@
                (43 (vec (xav-i2 ins) 4 4 disp)) ((188 190) (vec (xav-i2 ins) 1 8 disp)) (45 (vec (xav-i2 ins) 8 8 disp)) (else nil))))))
 
 ;; Return entry-rsp-relative verified span `(cons lo hi)` for bounded x86-64 `l.alloca` SIB access `ins`, or `nil`.
-(def- xav-amir-alloca-sib-span ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str))
+(def xav-amir-alloca-sib-span ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str))
   (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
-         (bbe (if (and (xav-rt-raw-s-p rt-tbls) framed (not (fx= base 4)) (not (fx= base 5))) (xav-fp-base-ea base rsp framed fpm) nil))
-         (g (if (and (fixnump bbe) (fx< bbe -16) (fx>= bbe rsp)) (xav-amir-sib-geom ins mkind) nil)))
+         (bsp (if (and (xav-rt-raw-s-p rt-tbls) framed) (xav-amir-al-span base rsp framed fpm (get-or fpm 48 nil)) nil))
+         (g (if (pairp bsp) (xav-amir-sib-geom ins mkind) nil)))
     (if (null g) nil
       (let* ((ir (at g 0)) (sc (at g 1)) (w (at g 2)) (dp (at g 3)) (um (at st 12)) (ubnds (at st 11)))
         (if (or (not (fixnump ir)) (fx< ir 0) (fx>= ir 16) (not (null (xav-fp-base-ea ir rsp framed fpm))) (xav-amir-ro-reg-p fpm ir)
@@ -1025,11 +1025,13 @@
           nil
           (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1))
                  (min-i (if (and (fx>= u 2) (not (fx= (fxand (fxshr (get-or fpm 49 0) 32) (xav-bitm ir)) 0))) 1 0))
-                 (lo (fx+ bbe (fx+ (fx* min-i sc) dp))) (hi (fx+ bbe (fx+ dp (fx+ (fx* mx sc) w))))
+                 (lo (fx+ (car bsp) (fx+ (fx* min-i sc) dp)))
+                 (hi-raw (fx+ (cdr bsp) (fx+ dp (fx+ (fx* mx sc) w))))
+                 (hi (fx+ hi-raw (xav-x64-s3-al-pad fpm base)))
                  (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
-            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx<= hi ahi)
+            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo (xav-x64-s3-min-ea fpm base rsp)) (fx<= hi ahi)
                      (or (and (not (fx= mkind 6)) (not (fx= (car ins) 190)))
-                         (not (xav-us-hit-p (xav-fpm-us fpm) lo hi))))
+                         (not (xav-us-hit-p (xav-x64-s3-us-for fpm base) lo hi-raw))))
               (cons lo hi) nil)))))))
 
 ;; True when x86-64 SIB load (`mkind == 6`) or store (`mkind == 7`) through `l.alloca` base `base` is proven in-bounds.

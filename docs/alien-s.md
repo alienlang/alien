@@ -191,21 +191,32 @@ All multi-byte slice accesses are unaligned little-endian and fail closed with a
 
 Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt/xa_air_rt_expand.aln) add fixed-layout plain-data records and acyclic cross-leaf calls while keeping every routine allocation-free and safepoint-free:
 
-### Fixed-Layout Plain-Data Structs (`struct-layout`)
+### Fixed-Layout Plain-Data Structs (`struct-layout`), Pointers-in-Structs, and C-ABI Callbacks
 
-- **Declaration:** `(struct-layout [:packed] Name (field u8|i8|u16|i16|u32|i32|u64|i64|f32|f64|usize|isize|c-ptr|NestedStruct) ...)` with `sizeof <= 65536` bytes. Without `:packed`, fields use natural alignment and tail padding; `:packed` lays out fields at byte granularity; `usize`, `isize`, and `c-ptr` use target pointer width (`8` bytes on x86-64/AArch64, `4` bytes on `wasm32-none`).
+- **Declaration:** `(struct-layout [:packed] Name (field ty) ...)` with `sizeof <= 65536` bytes. Without `:packed`, fields use natural C ABI alignment and tail padding; `:packed` lays out fields at byte granularity. Supported field types:
+  - Primitive GPR-resident scalars: `u8` (1B), `u16` (2B), `u32` (4B), `i32` (4B signed, sign-extended on load and range-checked `[-2^31, 2^31-1]` on store), `u64` (8B), `i64` (8B), `f32` (4B IEEE-754 bit pattern in GPR, zero FP/SIMD regs), and `f64` (8B IEEE-754 bit pattern in GPR, zero FP/SIMD regs).
+  - Typed pointers (8B, align 8): `(ptr T [mut])` where `T` is any primitive scalar above, `void`, or any declared `struct-layout` name (including forward-declared and self-referential struct pointers such as `(next (ptr Node mut))`), plus `c-ptr` (mutable opaque `void *` pointer).
+  - C function-pointer callbacks (8B, align 8): `(c-fn ((p0 ty0) ...) -> ret-ty)`.
+  - Embedded nested structs: any previously declared `struct-layout` name (accessed via `(ptr-field Outer field p [idx])`).
 - **Compile-time layout queries:** `(sizeof Name)` and `(offsetof Name field)` fold to exact integer constants and feed directly into difference-constraint bounds proofs.
 - **Language-guarded C/C++ struct headers (`--emit-struct-defs`):** Passing `--emit-struct-defs` with `--emit-header <path>` emits `typedef struct Name { ... } Name;` (with `#pragma pack(push, 1)` / `#pragma pack(pop)` for `:packed` layouts, `struct <Nested>` C++20-safe nested field types, and field/struct name collision rejection) plus language-guarded `sizeof` and per-field `offsetof` static assertions (`static_assert` in C++20, `_Static_assert` in C11, and `typedef char ...[(cond)?1:-1]` in strict C99).
-- **Checked field accessors:**
-  - `(field-get Name field slice base-off)` loads the field at `base-off + offsetof(Name, field)`.
-  - `(field-put! Name field mut-slice base-off val)` stores `val` into the field after verifying both bounds and sub-64-bit value range.
-  - Both validate `base-off` against `offset + width` **before** adding `offset` so integer wraparound cannot forge an in-bounds address.
-- **Overlap-safe byte-slice bulk operations (GPR-only, ISR-safe, zero SIMD):**
-  - `(slice-memcpy! dst d-off src s-off n)`: copies `n` bytes from `(slice u8)` `src` into `(slice u8 mut)` `dst` using 8-byte + 1-byte GPR loops with overflow-safe bounds checks and runtime disjointness traps (overlapping non-zero ranges trap fail-closed).
-  - `(slice-memmove! dst d-off src s-off n)`: overlap-safe forward/backward GPR copy (`DF=0`, works identically on overlapping slices and `local-buf` buffers).
-  - `(slice-memset! dst d-off byte n)`: fills `n` bytes with `(byte & 255)` using 8-byte + 1-byte GPR loops.
-  - `(slice-memcmp a a-off b b-off n) -> i64`: unsigned bytewise lexicographical compare returning `<0`, `0`, or `>0`.
-  - All four reject non-`u8` slices fail-closed, preserve `local-buf` alloca provenance through `--verify-ir`, and enforce 32-bit `<= 2^32` address bounds on `wasm32-none`.
+- **Checked field & pointer accessors (works on slices, `local-buf`, and typed struct pointers):**
+  - Slice form: `(field-get Name field slice base-off)` and `(field-put! Name field mut-slice base-off val)` operate on scalar fields only (reading or writing pointer or `c-fn` fields through raw byte slices or `local-buf` is rejected to prevent pointer forging) and validate `base-off` against `offset + width` **before** adding `offset` so integer wraparound cannot forge an in-bounds address.
+  - Struct-pointer form: `(field-get Name field ptr-expr [idx])` and `(field-put! Name field mut-ptr-expr [idx] val)` evaluate `ptr-expr` once, enforce strict struct type matching, trap fail-closed on `NULL` or negative/overflowing `idx` (including unsigned 64-bit address wrap), and support direct chained dereferencing such as `(field-get Inner count (field-get Node inner cur))` and `(ptr-load-f64 (field-get Node f64s cur) i)`.
+  - Pointer helpers, scoped stack allocations & locals: `(let ((cur (ptr Node mut) head)) ...)` and `(set! cur next-ptr)` bind/update local typed pointers (pointer parameters remain unassignable); `(null-ptr [ty])` produces a typed null pointer; `(ptr-add p idx)` computes null- and overflow-checked `&p[idx]`; `(ptr-field S f p [idx])` computes `&p[idx].f` preserving mutability and rejecting aligned pointers into unaligned `:packed` fields; `(ptr-cast p target-ptr-ty)` requires one side to be `c-ptr`/`(ptr void [mut])` (never typed-to-typed, never `ro`-to-`mut`, trapping on misalignment when narrowing from `void`/`c-ptr` to alignment > 1, and gating pointer-bearing structs behind `--allow-extern-c`); scalar loads/stores cover `ptr-load-{u8,u16,u32,i32,u64,i64,f32,f64}` / `ptr-put-{u8,u16,u32,i32,u64,i64,f32,f64}!` (and `load-*`/`put-*!`). Leaves may also return `-> (ptr T [mut])`, `-> c-ptr`, or `-> (c-fn ...)` (never `(slice ...)`, `local-buf`, `stack-ptr`, or `stack-ptr-table`).
+  - Scoped stack addresses, borrow tables & pointer ordering/diff:
+    - `(alloca-fixed name (array T N)|StructType [:align A] body...)` allocates a zero-initialized scoped stack object (`1..65536` bytes combined with `local-buf`, `alloca-ptr-table`, spilled locals, and alignment padding; optional power-of-2 `:align A` in `1..64` emits dynamic stack realignment, plus 4 KiB stack-clash probing on native `x86-64` and `aarch64` targets while `wasm32-none` realigns and updates its linear-memory shadow stack pointer `__stack_pointer`) bound as a non-escaping `(stack-ptr T mut)`. Constant out-of-bounds indices (propagated through `ptr-add`, `ptr-field`, and `ptr-cast`) are rejected at compile time; dynamic indices emit explicit `0 <= idx < cnt` runtime bounds checks across x86-64, AArch64, and `wasm32-none`. Stack pointers cannot escape via `return`, `ptr-addr`, heap/struct stores, non-stack `let` bindings, or non-`:borrowed` calls; intra-module helpers accept them via `:borrowed` pointer parameters (`(p (ptr T [mut]) :borrowed)`).
+    - `(slot-addr var)` yields a non-escaping `(stack-ptr T mut)` to a mutable scalar or `c-ptr` local (spilled into a zero-initialized stack slot with exact `i32`/`u32` narrowing range traps, preserving sequential `let*`, parallel `let`, and nested-scope slot isolation; rejected on read-only `(stack-ptr T)` and read-only `:borrowed` `(ptr T)` bindings).
+    - `(alloca-ptr-table name N body...)` (`1 <= N <= 1024`) allocates a zero-initialized, non-escaping opaque borrow table (`void **` on C ABI, `4*N` bytes on `wasm32-none`) populated via bounds-checked `(ptr-table-set! tbl idx ptr-expr)` (rejecting inner-scope stack pointers stored into outer-scope tables and forbidding reloads back into pointers) for C driver parameter arrays.
+    - `(ptr-addr< a b)` and `(ptr-addr<= a b)` return `bool` via unsigned address comparison (without exposing raw integer addresses of `stack-ptr`); `(ptr-addr-diff a b)` returns the signed byte difference (requiring the same stack allocation when either operand is a `stack-ptr`); `(ptr-diff a b)` returns the signed element difference `(a - b) / sizeof(T)` and requires both operands to share the same tracked allocation (dropped on non-matching `set!` and preserved across `if` only when both arms agree).
+
+### Opt-In `extern-c` C Helpers and Function-Pointer Callbacks (`--allow-extern-c`)
+
+- **Declaration, callbacks & calls:** Freestanding C-ABI object builds (`--out-obj` with explicit `--allow-extern-c`) may declare `(extern-c name ((p0 ty0) ...) -> ret-ty "c_sym" [:variadic nfixed])` (0..16 GPR + up to 8 FP register arguments across `i64`, `u64`, `i32`, `u32`, `f32`, `f64`, `(slice u8 [mut])`, `(ptr T [mut])`, `c-ptr`, and `(c-fn ...)`; returns `void`, `i64`, `u64`, `i32`, `u32`, `f32`, `f64`, `(ptr T [mut])`, `c-ptr`, or `(c-fn ...)`) and invoke them directly via `(name args...)`, take the C-ABI address of a non-ISR module leaf via `(leaf-addr fn-name) -> (c-fn ...)` (preserving `:borrowed` parameter markers, participating in the acyclic call-graph cycle check, and rejecting typed FP slice parameters), or invoke C function pointers (from parameters, locals, `leaf-addr`, or struct fields) via `(call-fn-ptr fn-expr args...)` (supporting mixed GPR + FP arguments and stack spilling on native targets and `call_indirect` over `__indirect_function_table` on `wasm32-none`; passing a `stack-ptr` requires a `:borrowed` `c-fn` parameter). Borrowed `local-buf` arguments are restricted to register-passed ABI word slots (`< 6`), mutable aliasing across slice/pointer arguments is rejected, and slice-to-typed-pointer conversions enforce natural alignment.
+- **ABI & runtime discipline:** Lowers via `call.ext.raw` (`call c_sym` / `call r10` on x86-64 SysV; `bl c_sym` / `blr x9` on AArch64 Linux & Apple Mach-O64 with automatic `_` prefix, `PAGE21`/`PAGEOFF12` relocations for `leaf-addr`, and Apple ARM64 4-byte packed `i32`/`u32` stack-spilled args matching `clang --target=arm64-apple-macos13`; typed `env.<c_sym>` imports and `R_WASM_TABLE_INDEX_SLEB` + `call_indirect` with 4-byte pointer/`c-fn` struct fields on `wasm32-none`), range-checks `i32`/`u32` arguments, sign-/zero-extends `i32`/`u32` returns, traps `bounds` on `NULL` callback pointers before indirect transfer, and enforces 16-byte stack alignment across stack-spilled calls (`> 6` x86-64 / `> 8` AArch64 GPR args or `> 8` FP args).
+- **Fail-closed Ring-0 security boundary:** Rejected by default without `--allow-extern-c`, rejected inside `(attrs isr)` leaves, rejected on `--out-elf`/`--out-bin` when `(extern-c ...)` is declared, `:variadic` is rejected on `wasm32-none` and in `(c-fn ...)`, and reserved runtime/internal C symbol prefixes (`rt_`, `_rt_`, `__rt_`, `xa_`, `_xa_`, `__xa_`, `xfn_`, `_xfn_`, `xfn:`, `m4b_`, `acr_`, `alien_`, `_alien_`, `__alien_`, `xclo_`, `xstr_`, `xsym_`, `xbig_`, `xen_`, `xq_`, `xjtbl_`, `xglb_`, `xbx_`) are rejected.
+- **Plain `--strict-unpriv` (without `--allow-extern-c`):** `--verify-ir` and `build/alien-ir-verify --strict-unpriv` **always reject** external C calls (MIR and AIR-only) and indirect `call-r`/`blr`. The primary memory policy is enforced by the compiler front end (`xa-fs-strict-raw-ptr-check` rejects lowered routines that dereference raw struct pointers), which permits pure bounds-checked slice accesses (including dynamic offsets loaded from slices) and type-only pointer-identity leaves. The standalone MIR check is a taint-based defense-in-depth audit of compiler output, not an independent proof that arbitrary hand-written MIR is memory safe: it tracks 64-bit memory-loaded values (`mp`) through GPRs, FP/SIMD registers, `cmov`/`csel`, aligned, misaligned, and partial spill-slot writes (a partial overwrite never erases taint), unknown-offset frame stores, all GPRs (including callee-saved registers) and stack arguments across dump-local calls, and rejects any such value used as a dereference base or as an index that is not bounds-checked against a slice-length bound (an entry argument, a copy, shift, or small mask of one, a `len - k` value for signed checks paired with a non-negativity check, or for unsigned checks only after a dominating `len >= k` check, or an immediate in `0..65536`; never `-1`, a large constant, an unsigned bound above `65537`, or another memory-loaded value, and callees charge the bounds they rely on to their callers; interprocedural summaries are branch-sensitive and treat a signed upper-bound check as complete only for values known non-negative). Bounds facts belong to register values, never to entry sources (a check on `x` covers neither `x + 8` nor `x << 3`), refined by unsigned interval reasoning: compares against immediates, known constants, or registers with known bounds narrow a register's range, which flows through copies, constant adds, subtracts below a proven lower bound, shifts, masks, and constant multiplies without ever assuming no wrap-around (`x + 12 <= 512` does not bound `x`); a range below `65537` counts as checked, a register checked against `len >> s` may be shifted left by up to `s`, a bound proven on `d = src + k` also bounds `src` and its siblings, and slice-length bounds are taken to be below `2^50` (callers are charged for them like any bound). Sub-word (8/16/32-bit) loads are not tracked as pointers, so MIR that synthesizes addresses from sub-word data is outside this audit. AIR-only `--strict-unpriv` verification validates CFG/SSA/types, effects, and external-call bans (marked `[air-type-effect-only]`).
+- **`--strict-unpriv --allow-extern-c` MIR audit:** On raw `x64-alien-s` / `a64-alien-s` dumps only, `alien-ir-verify` audits 16-byte stack alignment, zero GC/TC (`gs:`/`x28`), zero `x18` reads and writes, ISR call bans, non-escaping frame/callee-saved/code-label argument provenance, positive non-constant callback provenance (`r10`/`x9`) with copy-aware dominating non-NULL checks (including AArch64 `cmp`+`ccmp` fused checks), and target symbol hygiene. **Callback provenance trust boundary:** callback targets must originate from entry parameters (registers or verified incoming Tier-2 stack-argument slots), non-frame 64-bit memory loads (such as host-populated struct vtables), verified aligned spills and reloads thereof (invalidated by any overlapping or partial write, any unknown-offset frame store, and any call that receives a frame or stack pointer), `cmov`/`csel` of two such values, dump-local `call-leaf` helpers whose control-flow-graph return summary proves the result is a callback-carrying parameter (instantiated against the caller's actual arguments, composing across helper chains) or a non-frame memory load, or calls carrying compiler-emitted `(ext-cb-ret IDX ...)` evidence that marks an `extern-c` or callback call whose declared return type is `(c-fn ...)`. The verifier rejects `ext-cb-ret` evidence that names a dump-local, runtime, or non-call instruction or an out-of-range index, and ignores it without `--allow-extern-c` (where every external and indirect call is rejected anyway). Dump-local helpers whose parameters reach an indirect call target require every dump-local caller to pass callback values in those parameters (registers and stack arguments). Return registers (`rax`/`x0`) of other opaque external or indirect calls are never granted callback provenance, and host-owned non-frame memory and `(c-fn ...)` returns of C code are trusted not to contain forged function pointers. Interprocedural callback and dereference summaries run in `O(V + E)` (callee-first Kahn order; cycles fail closed for callback summaries and use a reverse-edge worklist for dereference summaries), and spill-slot fact invalidation is `O(1)` per unknown-offset store or frame-pointer call (generation-tagged facts). Verified end-to-end across x86-64 native, AArch64 (`qemu-aarch64`), and Apple Mach-O64 by [`tests/multi_target/alien_s_struct_ptr_extcall_test.aln`](../tests/multi_target/alien_s_struct_ptr_extcall_test.aln).
 
 ### Acyclic Leaf Calls, Multi-Word Returns, and Opt-In Bounded Recursion
 
@@ -718,20 +729,21 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     `--target aarch64-apple-none` (ARM64 Mach-O64 `.o`),
     `--alien-s --target wasm32-none [--lib --freestanding] --out-obj <path.o>` (standard LLVM WebAssembly
     relocatable `.o` with `linking` v2 + `reloc.CODE` + per-constant `.rodata.<sym>` segments, linkable
-    directly by `wasm-ld --gc-sections` alongside Clang/Rust `.o` files with `0` Wasm imports, `0`
-    `memory.grow`, `0` GC, and exact Clang Wasm32 C-ABI parity: pointer = `i32`, slice = `(i32, i64)`,
-    `i64`/`u64` = `i64`, `env.__stack_pointer` imported only when `local-buf` is used), or
+    directly by `wasm-ld --gc-sections` alongside Clang/Rust `.o` files with `0` Wasm imports unless
+    `--allow-extern-c` declares `env.<c_sym>` imports, `0` `memory.grow`, `0` GC, and exact Clang Wasm32
+    C-ABI parity: pointer/`c-fn` = `i32`, slice = `(i32, i64)`, `i64`/`u64` = `i64`, `env.__stack_pointer`
+    imported only when stack allocations are used), or
     `--alien-s --target aarch64-apple-{darwin,ios,ios-sim} --out-obj [--minos ...]` and
     `--alien-s --target aarch64-linux-android --out-obj [--android-api ...]` with zero hosted runtime, zero
-    libc, zero TLS (`gs:` / `x28`), zero Apple/Android `x18` (the compiler forbids `x18` reads and writes
-    while the standalone MIR verifier checks `x18` writes), zero external assembler/linker, and zero
-    per-example compiler-concatenation glue.
-  - On `wasm32-none`, leaf `local-buf` functions (no `call-leaf`) compute their local frame directly from
-    `env.__stack_pointer - fsz` without mutating `env.__stack_pointer` (matching Clang leaf frames: `0`
-    bytes leaked on caught traps); non-leaf `local-buf` functions commit `env.__stack_pointer` across calls
-    and restore it on both normal returns and direct explicit traps. Hosts that catch
-    `WebAssembly.RuntimeError` from any callee (even one call level deep) inside a non-leaf `local-buf`
-    frame or from unrelated Wasm engine memory faults and reuse the instance must follow standard Wasm C ABI
+    libc, zero TLS (`gs:` / `x28`), zero Apple/Android `x18` (both the compiler and the standalone MIR
+    verifier reject `x18` reads and writes), zero external assembler/linker, and zero per-example
+    compiler-concatenation glue.
+  - On `wasm32-none`, leaf stack-allocating functions (no `call-leaf` or `extern-c` calls) compute their
+    local frame directly from `env.__stack_pointer - fsz` without mutating `env.__stack_pointer` (matching
+    Clang leaf frames: `0` bytes leaked on caught traps); non-leaf functions commit `env.__stack_pointer`
+    across calls and restore it on both normal returns and direct explicit traps. Hosts that catch
+    `WebAssembly.RuntimeError` from any callee (even one call level deep) inside a non-leaf stack frame or
+    from unrelated Wasm engine memory faults and reuse the instance must follow standard Wasm C ABI
     stack-pointer reset semantics (saving/restoring exported `__stack_pointer` or re-instantiating, matching
     Clang non-leaf frames). All compiler-checked bounds, NULL-ptr, arithmetic, and 32-bit effective-address
     wraparound guards (for both literal and dynamic offsets) dispatch through `--trap-mode`, except that
@@ -749,13 +761,16 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     `(slice f64 [mut])` under `--allow-fp-simd` across x86-64, AArch64, and `wasm32-none`; `_len` on
     `(slice f32|f64 [mut])` is an **element count** of `float`/`double` elements, NOT bytes, while
     `(slice u8 [mut])` remains a byte count) and 1-word null-checked raw C pointers
-    (`(ptr u8|u16|u32|u64|i64 [mut])`, plus opt-in `(ptr f32 [mut])` and `(ptr f64 [mut])` under
-    `--allow-fp-simd` across x86-64, AArch64, and `wasm32-none`, trapping on `NULL` with zero bounds
-    metadata beyond non-null, strictly element-width matched to `ptr-load-*` / `ptr-put-*!` / `load-*` /
-    `put-*!`, element-indexed `p[idx]` at `base + idx * sizeof(T)` trapping on negative or overflowing
-    `idx`, plus `ptr-null?`, `ptr-addr`, and `call-leaf` mut-to-ro narrowing).
+    (`(ptr u8|u16|u32|i32|u64|i64 [mut])`, plus opt-in `(ptr f32 [mut])` and `(ptr f64 [mut])` under
+    `--allow-fp-simd` across x86-64, AArch64, and `wasm32-none`, plus `(ptr void|<Struct> [mut])`, `c-ptr`,
+    and `(c-fn ...)`, trapping on `NULL` with zero bounds metadata beyond non-null, strictly element/struct
+    matched to `ptr-load-*` / `ptr-put-*!` / `load-*` / `put-*!`, element-indexed `p[idx]` at
+    `base + idx * sizeof(T)` trapping on negative or overflowing `idx`, plus `ptr-null?`, `ptr-addr`,
+    `null-ptr`, `ptr-add`, `ptr-field`, `ptr-cast`, struct-hosted pointer dereferencing, and `call-leaf`
+    mut-to-ro narrowing).
   - **Opt-in unboxed FP & portable `v128` SIMD (`--allow-fp-simd`):**
-    - Off by default and always rejected in `(attrs isr)` leaves at both compile time and independent `alien-ir-verify --strict-unpriv` (even when `--allow-fp-simd` is passed).
+    - Off by default and always rejected in `(attrs isr)` leaves at both compile time and independent
+      `alien-ir-verify --strict-unpriv` (even when `--allow-fp-simd` is passed).
     - Enables unboxed `f32`/`f64` scalar parameters, return types (`-> f32`, `-> f64`, up to 8 FP parameters
       uniformly across SysV AMD64 `XMM0..XMM7`, AAPCS64 `V0..V7`, and `wasm32-none`), `let`/`let*` locals,
       float literals (`0.0`, `1.5`, `-3.25`, `(f32 1.5)`, `(f64 1.5)`), arithmetic/math
@@ -785,35 +800,56 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       zero libc math calls, zero `gs:`, and zero `x18`/`x28`). On `wasm32-none`, `f64->i64` / `f32->i64` use
       guarded total truncation returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without
       trapping (matching x86-64 and AArch64 bit-for-bit).
-  - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone
-    strict-W^X callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--rodata-addr`,
-    `--rodata-phys-addr`, `--entry` on ELF64 `*-none` targets only; stateless images emit a single `RX`
-    `PT_LOAD`, while modules with `.rodata` or `--embed-blob` emit page-aligned strict-W^X multi-segment `RX`
-    + `R` `PT_LOAD`s with canonical 48-bit VA/PA disjointness and exact per-site PC32/ADRP displacement
-    checks, verifiable byte-for-byte via `alien-ir-verify --verify-elf-mir`), position-independent flat
-    machine-code binaries (`--out-bin` on native `*-none` targets only), freestanding C99/C11/C++20 headers
-    (`--emit-header`, with `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
-    `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, non-callable
-    `extern const uint8_t <sym>[];` declarations for `(attrs hw-isr)`/`(attrs hw-isr-err)` entries, opt-in
-    `--header-size-t` on 64-bit native targets emitting `size_t <name>_len` with `+0 B` object parity and a
-    C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` check for `-Wconversion`/`-Wsign-conversion` callers --
-    callers must pass lengths in `0..INT64_MAX`, as values `> INT64_MAX` are reinterpreted as negative
-    `int64_t` where checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes
-    while `(len s)` observes a negative value and `(< i (len s))` loops run 0 times and return normally --
-    and a built-in C99/C11/C23/C++20/GNU denylist rejecting keywords, `std`, `linux`/`unix`,
-    `<stdint.h>`/`<stddef.h>` including `unreachable`, standard-library functions including
-    `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header macros/types such as
-    `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; use `--sym-prefix` for portable collision-free exports against
-    platform/third-party headers), deterministic JSON/S-exp symbol/relocation/SHA-256 manifests
-    (`--emit-symmap`), and canonical post-RA MIR dumps (`--emit-mir` on x86-64/AArch64) in a single
-    invocation. Mach-O targets (`aarch64-apple-none` and hosted
+  - **Opt-in zero-GC direct C-ABI imports & callbacks (`--allow-extern-c`, `--out-obj` only):**
+    - Strictly fail-closed by default: any top-level
+      `(extern-c alias ((p1 ty1) ...) -> ret-ty "c_sym" [:variadic nfixed])` declaration, `(leaf-addr f)`, or
+      `(call-fn-ptr ...)` call is rejected unless `--allow-extern-c` is explicitly passed AND the output is
+      `--out-obj` (always rejected with `--out-elf`, `--out-bin`, or inside `(attrs isr)` leaves).
+    - Emits direct zero-GC C-ABI calls (`call.ext.raw`) with zero safepoints, zero GC rooting, and zero Alien
+      runtime symbol linkage (`alien_rt_*` / `rt_*` prefixes are rejected as link names). Supports
+      `i32`/`u32`/`i64`/`u64`/`(ptr ...)`/`(c-fn ...)`/`local-buf`/`alloca-fixed`/`slot-addr`/
+      `alloca-ptr-table`/`const-bytes` plus opt-in `f32`/`f64` (under `--allow-fp-simd`) and `void` returns,
+      exact SysV AMD64 (including `al = nf` for `:variadic`), AAPCS64 (including Apple ARM64 packed/variadic
+      stack args), and typed `env.<c_sym>` imports + `__indirect_function_table` `call_indirect` on
+      `wasm32-none` (non-variadic), arbitrary valid C link symbols including linker `--wrap` / `__real_*`,
+      and proper external relocations (`R_X86_64_PLT32`, `R_AARCH64_CALL26`, Mach-O64 `_`-prefixed
+      `ARM64_RELOC_BRANCH26`/`PAGE21`/`PAGEOFF12`, and Wasm32 `IMPORT` + `WASM_SYMBOL_TABLE` + `reloc.CODE`).
+    - Independently verified on native targets (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and
+      hosted native `--alien-s`) by `alien-ir-verify --strict-unpriv --allow-extern-c` (`--verify-ir`), which
+      checks the declared `(extern-c ...)` allowlist and `c-fn` callback argument positions (`leaf-addr` entry
+      labels permitted only in declared `c-fn` slots; local code labels always rejected), forbids tail-jumps
+      and `(attrs isr)` calls to `extern-c` targets, enforces 16-byte stack alignment, prologue-only
+      over-aligned realignment padding safety, borrow-table reload taint (preventing stack-pointer laundering
+      through own-frame `alloca-ptr-table` reloads), argument pointer provenance (`l.alloca`/`.rodata`
+      allowed; raw frame/TC/code-label/dead-arg pointers rejected), and full C-ABI caller-saved register
+      clobbers across both GPRs and XMM/NEON (`xmm0..xmm15`, `x0..x18`, `v0..v31` including upper 64 bits of
+      `v8..v15`). On `wasm32-none`, `alien-ir-verify --verify-wasm-fs` requires an explicit valued
+      `--allow-extern-c <sym:params->results,...>` allowlist when foreign imports or tables are present.
+  - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone W^X
+    callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on ELF64
+    `*-none` targets only), position-independent flat machine-code binaries (`--out-bin` on native `*-none`
+    targets only), freestanding C99/C11/C++20 headers (`--emit-header`, with
+    `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
+    `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, forward `struct <Name>;` declarations
+    and C function-pointer prototypes when used, opt-in `--header-size-t` on 64-bit native targets emitting
+    `size_t <name>_len` with `+0 B` object parity and a C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` check
+    for `-Wconversion`/`-Wsign-conversion` callers -- callers must pass lengths in `0..INT64_MAX`, as values
+    `> INT64_MAX` are reinterpreted as negative `int64_t` where checked element/subslice/wipe/crc accesses
+    trap fail-closed with zero OOB reads/writes while `(len s)` observes a negative value and
+    `(< i (len s))` loops run 0 times and return normally -- and a built-in C99/C11/C23/C++20/GNU denylist
+    rejecting keywords, `std`, `linux`/`unix`, `<stdint.h>`/`<stddef.h>` including `unreachable`,
+    standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header
+    macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; use `--sym-prefix` for portable
+    collision-free exports against platform/third-party headers), deterministic JSON/S-exp
+    symbol/relocation/SHA-256 manifests (`--emit-symmap`), and canonical post-RA MIR dumps (`--emit-mir` on
+    x86-64/AArch64) in a single invocation. Mach-O targets (`aarch64-apple-none` and hosted
     `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`) emit Mach-O64 `.o` via `--out-obj`
     (`aarch64-apple-none` also accepts `--out-bin`; `--out-elf` is rejected on all Mach-O targets, and
     hosted `--alien-s` targets reject both `--out-bin` and `--out-elf`). `wasm32-none` emits relocatable
     Wasm32 `.o` via `--out-obj` (accepting `--lib`, `--freestanding`, `--hidden`, `--emit-header`,
-    `--emit-symmap`, `--trap-mode`, `--sym-prefix`, `--quoted-def`, `--allow-fp-simd`, `--verify-ir`
-    (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`), `-O1`/`-O2`/`-Os`, and
-    failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
+    `--emit-symmap`, `--trap-mode`, `--sym-prefix`, `--quoted-def`, `--allow-fp-simd`, `--allow-extern-c`,
+    `--verify-ir` (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`), `-O1`/`-O2`/`-Os`,
+    and failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
     `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, `(attrs isr)`,
     and hosted `wasm32`/`wasm32-wasi` targets).
   - Support `--quoted-def <d1,d2,...>`, repeatable `--embed-blob <sym>=<path>` (binding `(extern-blob sym)`
@@ -823,14 +859,15 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     exports `STV_HIDDEN` on ELF64, `N_PEXT` private external on Mach-O64, or `WASM_SYM_VISIBILITY_HIDDEN` on
     `wasm32-none` with `--out-obj`, while `def-` private helpers stay `STB_LOCAL` / non-external `N_SECT` /
     `WASM_SYM_BINDING_LOCAL` and are omitted from `--emit-header`), `--header-size-t` (with `--emit-header`
-    on 64-bit native targets), opt-in `--allow-priv-isa`, `--smap`, and `--allow-fp-simd`, and full Tier-B
-    MIR verification via `--verify-ir` (invoking
-    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--smap] [--allow-fp-simd]`
+    on 64-bit native targets), opt-in `--allow-priv-isa`, `--allow-fp-simd`, `--allow-crc32`, and
+    `--allow-extern-c`, and full Tier-B verification via `--verify-ir` (invoking
+    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-extern-c]`
     on native targets, and the independent Wasm32 object verifier
     `build/alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o>` on
     `wasm32-none`, before atomic publication, supporting full 3-target (`x86-64`, `AArch64`, `Wasm32`)
     independent bounded-recursion and stack-budget certification under `--allow-bounded-recursion` and
-    `--max-stack-bytes <B>`; see [`multi-target.md`](multi-target.md)
+    `--max-stack-bytes <B>` and requiring an explicit valued `--allow-extern-c <sym:sig,...>` allowlist
+    for external C imports on Wasm32; see [`multi-target.md`](multi-target.md)
     and [Freestanding Wasm32 verification](cli-and-tooling.md#freestanding-wasm32-verification)).
   - **Opt-in `--allow-priv-isa` OS Boot, Hardware ISR, MMU, and FPU/XSAVE Intrinsics:**
     - **x86-64 (`--target x86-64-none --allow-priv-isa`):** `(x64-sti)`, `(x64-cli)`, `(x64-clac)`,
@@ -896,7 +933,7 @@ build/alien --lean --alien-s --standalone-leaves --import-prelude \
 
 ### Current Capabilities and Limits
 
-Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers in pure `.aln`, keeping C reserved for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
+Typed Alien-S is designed so that host runtime, driver, GPU-plan, and mobile-bridge C/C++ helpers can migrate into pure `.aln`, reserving C strictly for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
 
 - **Module-level state:** `static-buf` / `static-data` / `static-i64` / `static-u32` storage with exclusive
   static atomics, Local-Exec `:tls` on hosted ELF64 Linux/Android, Wasm32 `wasm-heap-base` /
@@ -920,9 +957,8 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   `--verify-elf-mir`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes
   `alien-ir-verify --strict-unpriv` internally on native targets and `--verify-wasm-fs` on `wasm32-none`),
   and direct `alien-lean --alien-s` Lean 4 extraction.
+- **Wave S3-1 stack & FFI extensions:** scoped `alloca-fixed` (`:align 1..64`), `slot-addr`, `:borrowed`, `alloca-ptr-table`/`ptr-table-set!`, `ptr-addr<`/`ptr-addr<=`/`ptr-addr-diff`/`ptr-diff`, `(leaf-addr f)`, unified FP `(call-fn-ptr ...)`, and 4-byte `wasm32-none` FFI.
 - **Not yet supported in `--alien-s`:**
-  - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
-  - The address of a leaf as a callback (`leaf-addr`) for `pthread_create`, `sigaction`, or `rt_sigaction`.
   - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or `static-buf` as a system-call argument. A C caller must supply both.
   - An exported `main`, and CPUID on hosted targets (`x64-cpuid` needs `--allow-priv-isa`, which only `x86-64-none` accepts).
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.

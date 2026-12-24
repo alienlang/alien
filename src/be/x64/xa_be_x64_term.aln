@@ -195,13 +195,16 @@
         t
         (xa-be-x64-blks-has-ext-raw-p blks (fx+ i 1) n)))))
 
+;; Return true when air-fn contains any `call.ext.raw` instruction (prevents tail-jmp folding to external C symbols).
+(def xa-be-x64-fn-has-ext-raw-p (air-fn)
+  (let ((blks (xa-air-fn-blocks air-fn)))
+    (xa-be-x64-blks-has-ext-raw-p blks 0 (xa-air-v-nblks blks))))
+
 ;; Return true when air-fn executes on host gs: without an Alien TC (suppresses gs:[224] MV clear on ret).
 (def xa-be-x64-fn-no-tc-p (air-fn)
   (let ((attrs (xa-air-fn-attrs air-fn)))
     (or (xa-air-v-has-attr-p attrs "no-tc")
-        (and (xa-air-v-has-attr-p attrs "noguard")
-             (let ((blks (xa-air-fn-blocks air-fn)))
-               (xa-be-x64-blks-has-ext-raw-p blks 0 (xa-air-v-nblks blks)))))))
+        (and (xa-air-v-has-attr-p attrs "noguard") (xa-be-x64-fn-has-ext-raw-p air-fn)))))
 
 ;; Emit a function `ret` terminator, placing scalar/FP return values in ABI registers and spilling multi-value
 ;; returns >4 into thread-context `mv-roots` (gs:[232..256]).
@@ -2982,13 +2985,3 @@
         ((fx= op 0) (if (equal (nth 1 ins) target-lbl) t (xa-be-x64-peep-leading-lbl-p (cdr xs) target-lbl)))
         ((or (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-peep-leading-lbl-p (cdr xs) target-lbl))
         (t nil)))))
-
-;; Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
-(def xa-be-x64-peep-single-gpr-def-p (op)
-  (if (fx<= op 78)
-    (case op
-      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78) t)
-      (else nil))
-    (case op
-      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391 392 396 397 405) t)
-      (else nil))))

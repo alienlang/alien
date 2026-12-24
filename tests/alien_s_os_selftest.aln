@@ -1710,7 +1710,7 @@
   (xa-os-s-assert-reject "dup-field"
     '((struct-layout S (a u64) (a u32))) "duplicate struct field")
   (xa-os-s-assert-reject "bad-field-ty"
-    '((struct-layout S (a f64))) "field type must be")
+    '((struct-layout S (a string))) "invalid struct-layout field type")
   (xa-os-s-assert-reject "eager-if-literal-range"
     '((def f ((x i64)) -> i64 (return (if (< x 0) 9223372036854775808 0)))) "i64 literal out of range")
   (xa-os-s-assert-reject "eager-return-literal-range"

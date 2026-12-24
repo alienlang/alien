@@ -9,7 +9,7 @@
         "air/xa_air_verify.aln" "air/xa_air_verify_term.aln" "air/xa_air_verify_b.aln" "air/xa_air_lower.aln" "air/xa_air_lower_plan.aln"
         "air/xa_air_lower_expr.aln" "air/xa_air_lower_mod.aln" "air/xa_air_lower_dual.aln" "air/xa_air_lower_h2l.aln" "air/xa_air_lower_h2l_ops.aln"
         "air/xa_air_lower_h2l_flow.aln" "air/xa_air_lower_tvec.aln" "comp/xa_ffi_abi.aln" "air/rt/xa_air_rt.aln" "air/rt/xa_air_rt_expand.aln"
-        "air/rt/xa_air_rt_core.aln" "air/rt/xa_air_rt_core_str.aln" "air/rt/xa_air_rt_link.aln" "air/rt/xa_air_rt_link_b.aln" "air/rt/xa_air_rt_pal.aln"
+        "air/rt/xa_air_rt_core.aln" "air/rt/xa_air_rt_core_str.aln" "air/rt/xa_air_rt_link.aln" "air/rt/xa_air_rt_link_b.aln" "comp/xa_fs_s3_ffi.aln" "air/rt/xa_air_rt_pal.aln"
         "air/rt/xa_air_rt_pal_ffi.aln" "xa_air_rt_pal_lib.aln" "xa_air_rt_pal_win.aln" "xa_air_rt_w1_num.aln" "air/rt/xa_air_rt_w1_num_big.aln"
         "air/rt/xa_air_rt_w1_data.aln" "xa_air_rt_w1_data_hamt_a.aln" "air/rt/xa_air_rt_w1_data_hamt_b.aln" "air/rt/xa_air_rt_w1_data_str.aln" "xa_air_rt_w1_data_pvec.aln"
         "air/rt/xa_air_rt_w1_data_bytes.aln" "air/rt/xa_air_rt_w1_data_poly.aln" "air/rt/xa_air_rt_w1_data_aead.aln" "air/rt/xa_air_rt_w1_data_blake2b.aln" "air/rt/xa_air_rt_w1_data_sha1.aln"

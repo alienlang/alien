@@ -160,3 +160,76 @@
     (if (xa-air-int-call-raw-mv-p ins)
       (xa-be-x64-emit-recv-raw-mv-pub rdsts loc-map vmap fr st1)
       (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))))
+
+;;; src/be/x64/xa_be_x64_p3.aln -- Typed Alien-S Phase 3 x86-64 Backend Helpers
+;;;
+;;; Sibling module of src/xa_be_x64*.aln for over-aligned stack frames (32/64B),
+;;; A - 16 stack-clash probing, aligned alloca addressing, and leaf-addr emission.
+
+;; Return the dynamic stack alignment requirement (`32` or `64`) recorded in `fr`'s alloca map, or `0` if standard 16B.
+(def xa-be-x64-p3-alloca-align (fr)
+  (let* ((am (xa-be-x64-fr-alloca-map fr))
+         (al (if (mapp am) (get am 'align) nil)))
+    (if (and (numberp al) (fx> al 16)) al 0)))
+
+;; Emit x86-64 prologue dynamic stack realignment `(31 4 -A)` (`and rsp, -A`) when `fr` requires >16B alignment.
+(def xa-be-x64-p3-emit-realign (fr st)
+  (let ((al (xa-be-x64-p3-alloca-align fr)))
+    (if (fx> al 16)
+      (xa-be-x64-emit (list 31 4 (fx- 0 al)) st)
+      st)))
+
+;; Materialize `l.alloca` offset `aoff` directly into GPR `r-d` (rematerialization helper for spilled `l.alloca` vregs).
+(def xa-be-x64-p3-load-alloca-reg (r-d aoff fr st)
+  (let ((al (xa-be-x64-p3-alloca-align fr)))
+    (if (fx> al 16)
+      (let* ((t2o (if (fx> (vec-len fr) 27) (vec-ref fr 27) 0))
+             (t2a (if (fx> t2o 0) (xa-air-ra-align-up t2o al) 0))
+             (eff-off (fx+ t2a aoff)))
+        (if (fx= eff-off 0)
+          (xa-be-x64-emit (list 1 r-d 4) st)
+          (xa-be-x64-emit (list 14 r-d 4 eff-off) st)))
+      (xa-be-x64-load-alloca-gpr r-d (+ (xa-be-x64-fr-alloca-base fr) aoff) st))))
+
+;; Return `aoff` when AIR var `vname` is a rematerializable Alien-S `l.alloca` in `fr` assigned to a spill slot, else `nil`.
+(def xa-be-x64-p3-spilled-alloca-off (vname sloc fr)
+  (if (and (pairp sloc) (eq (car sloc) 'mem))
+    (let ((am (xa-be-x64-fr-alloca-map fr)))
+      (if (and (mapp am) (get am 's3-remat)) (get am (str vname)) nil))
+    nil))
+
+;; Materialize an `l.alloca` address on x86-64: uses `lea r-d, [rsp + eff-off]` when dynamically realigned (>16B),
+;; keeping aligned slot base anchored to aligned `rsp` separately from unaligned `rbp`.
+(def xa-be-x64-p3-emit-alloca (d0-xloc aoff fr st)
+  (let* ((dg (xa-be-x64-op-gpr-id d0-xloc))
+         (r-d (if (fx>= dg 0) dg 11)))
+    (xa-be-x64-store-gpr d0-xloc r-d (xa-be-x64-p3-load-alloca-reg r-d aoff fr st))))
+
+;; Build descending 4 KiB x86-64 probes strictly within `[rbp - fixed-tot, rbp)` plus final `[rsp]` touch.
+(def- xa-be-x64-p3-probe-insts (off fixed-tot acc)
+  (if (fx< off (fx- 0 fixed-tot))
+    (reverse (cons '(142 4 0 0) acc))
+    (xa-be-x64-p3-probe-insts (fx- off 4096) fixed-tot (cons (list 142 5 off 0) acc))))
+
+;; Insert 4 KiB stack-clash probes on x86-64 frames where `fixed-tot + align-pad > 4096` (charging exact `A - 16`).
+(def xa-be-x64-p3-probe-scan (xs phase fixed-tot pad acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (fx= phase 0) (fx= op 0)) (xa-be-x64-p3-probe-scan r1 0 0 0 (cons ins acc)))
+        ((and (fx= phase 0) (equal ins '(18 5))) (xa-be-x64-p3-probe-scan r1 1 0 0 (cons ins acc)))
+        ((and (fx= phase 1) (equal ins '(1 5 4))) (xa-be-x64-p3-probe-scan r1 2 0 0 (cons ins acc)))
+        ((and (fx= phase 2) (or (fx= op 20) (fx= op 18)))
+         (xa-be-x64-p3-probe-scan r1 2 (fx+ fixed-tot 8) pad (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)))
+         (xa-be-x64-p3-probe-scan r1 2 (fx+ fixed-tot (nth 2 ins)) pad (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 31) (fx= (nth 1 ins) 4)
+              (or (equal (nth 2 ins) -32) (equal (nth 2 ins) -64)))
+         (let ((p (fx- (fx- 0 (nth 2 ins)) 16)))
+           (xa-be-x64-p3-probe-scan r1 2 fixed-tot (if (fx> p pad) p pad) (cons ins acc))))
+        ((and (fx= phase 2) (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (xa-be-x64-p3-probe-scan r1 2 fixed-tot pad (cons ins acc)))
+        ((and (fx= phase 2) (fx> (fx+ fixed-tot pad) 4096))
+         (xa-append-fast (reverse acc) (xa-append-fast (xa-be-x64-p3-probe-insts -4096 fixed-tot nil) xs)))
+        (t (xa-append-fast (reverse acc) xs))))))

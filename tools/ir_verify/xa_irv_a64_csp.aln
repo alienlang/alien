@@ -50,7 +50,7 @@
     ((equal (xav-a64-csp-head (car secs)) "csp-v1")
      (if (null found) (xav-a64-csp-find-sec (cdr secs) (car secs)) "duplicate (csp-v1 ...) evidence section"))
     ((let ((h (xav-a64-csp-head (car secs))))
-       (or (equal h "tier2-v1") (equal h "air-fn") (equal h "rodata")))
+       (or (equal h "tier2-v1") (equal h "air-fn") (equal h "rodata") (equal h "ext-cb-ret")))
      (xav-a64-csp-find-sec (cdr secs) found))
     (t (cat "unknown evidence section: " (xav-a64-csp-head (car secs))))))
 
@@ -2959,18 +2959,6 @@
           (put om0 640 (fxor (if sc8 1024 0) (fxor (fxshl ri 5) (fx- lv 10))))
           om0))
       om0)))
-
-;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
-(def xav-a64-gc-fxv-bcond ((st vec) (cc str) (taken-p bool)) -> vec
-  (let ((om (at st 15)))
-    (if (not (has om 640))
-      st
-      (let* ((p (get om 640)) (sc8 (not (fx= (fxand p 1024) 0))) (ri (fxand (fxshr p 5) 31)) (rv (fxand p 31))
-             (om0 (del om 640))
-             (ok (if taken-p
-                   (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
-                   (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
-        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
 
 ;; Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
 (def xav-a64-nzcv-cc-eval ((cc str) (nzcv i64)) -> i64

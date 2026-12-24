@@ -91,9 +91,9 @@
 ;; Validate return type `rty` against visibility (`is-priv`), target (`is-wasm`), `isr-p`, and `allow-fp`.
 (def xa-fs-p3-check-ret-policy (fn-nm rty is-priv is-wasm isr-p allow-fp)
   (cond
-    ((not (xa-fs-p3-ret-ty-p rty))
+    ((not (or (xa-fs-p3-ret-ty-p rty) (not (null (xa-air-rt-s-parse-val-ty rty)))))
      (error (cat "Alien-S: unsupported return type in "
-              (cat fn-nm (cat " (expected (values T0 T1) or i64|u64|f32|f64|usize|isize|c-ptr, got "
+              (cat fn-nm (cat " (expected (values T0 T1) or i64|u64|f32|f64|usize|isize|c-ptr|(ptr ...)|(c-fn ...), got "
                               (cat (format-sexp rty) ")"))))))
     ((and (xa-fs-p3-ret-has-fp-p rty) (or (not allow-fp) isr-p))
      (error (cat "Alien-S: FP return type requires --allow-fp-simd and non-(attrs isr) leaf in " fn-nm)))
@@ -234,23 +234,26 @@
 ;; Expand one return expression `e` for declared lane type `ty`, accepting typed `(ptr T [mut])` variables cleanly
 ;; when `ty` is a compatible `(ptr T [mut])` or `c-ptr`, and normalizing narrow/Wasm32 return lanes.
 (def- xa-fs-p3-expand-ret-val (e ty env fs is-wasm)
-  (let* ((pi (xa-air-rt-s-ptr-ty-info ty))
-         (b (if (and (symbolp e) (not (null e)) (not (eq e t)) (or (not (null pi)) (eq ty 'c-ptr)))
-              (let ((en (xa-sb-get (symbol-to-string e) env)))
-                (if (null en) nil (cdr en)))
-              nil)))
-    (if (and (pairp b) (eq (car b) 'ptr))
-      (let ((_ok
-              (cond
-                ((null pi) t)
-                ((not (eq (nth 4 b) (car pi)))
-                 (error (cat "Alien-S: return pointer element mismatch (expected "
-                             (cat (format-sexp ty) (cat ", got (ptr " (cat (symbol-to-string (nth 4 b)) ")"))))))
-                ((and (cdr pi) (not (nth 2 b)))
-                 (error (cat "Alien-S: cannot return read-only pointer as " (format-sexp ty))))
-                (t t))))
-        (xa-fs-p3-norm-scalar-expr ty (nth 3 b) is-wasm))
-      (xa-fs-p3-norm-scalar-expr ty (xa-air-rt-s-expr e (xa-fs-p3-v2-scalar-ty ty) env fs) is-wasm))))
+  (if (or (xa-air-rt-s-cfn-ty-p ty)
+          (and (xa-air-rt-s-ptr-ast-p ty) (fx>= (xa-list-len ty) 3) (or (null (nth 2 ty)) (eq (nth 2 ty) t))))
+    (xa-fs-p3-norm-scalar-expr 'c-ptr (xa-air-rt-s-expr-val e ty env fs) is-wasm)
+    (let* ((pi (xa-air-rt-s-ptr-ty-info ty))
+           (b (if (and (symbolp e) (not (null e)) (not (eq e t)) (or (not (null pi)) (eq ty 'c-ptr)))
+                (let ((en (xa-sb-get (symbol-to-string e) env)))
+                  (if (null en) nil (cdr en)))
+                nil)))
+      (if (and (pairp b) (eq (car b) 'ptr))
+        (let ((_ok
+                (cond
+                  ((null pi) t)
+                  ((not (eq (nth 4 b) (car pi)))
+                   (error (cat "Alien-S: return pointer element mismatch (expected "
+                               (cat (format-sexp ty) (cat ", got (ptr " (cat (symbol-to-string (nth 4 b)) ")"))))))
+                  ((and (cdr pi) (not (nth 2 b)))
+                   (error (cat "Alien-S: cannot return read-only pointer as " (format-sexp ty))))
+                  (t t))))
+          (xa-fs-p3-norm-scalar-expr ty (nth 3 b) is-wasm))
+        (xa-fs-p3-norm-scalar-expr ty (xa-air-rt-s-expr e (xa-fs-p3-v2-scalar-ty ty) env fs) is-wasm)))))
 
 ;; Expand `(return ...)` for a Typed Alien-S leaf supporting both scalar returns and `(values T0 T1)`.
 (def xa-fs-p3-expand-return (x env fs brk)
@@ -679,7 +682,10 @@
     ((or (eq ty 'u16) (eq ty 'i16)) (cons 2 2))
     ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'f32)) (cons 4 4))
     ((or (eq ty 'u64) (eq ty 'i64) (eq ty 'f64)) (cons 8 8))
-    ((or (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)) (cons ptr-bytes ptr-bytes))
+    ((or (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)
+         (not (null (xa-air-rt-s-ptr-ty-info-ex ty)))
+         (and (pairp ty) (eq (car ty) 'c-fn)))
+     (cons ptr-bytes ptr-bytes))
     ((symbolp ty)
      (let* ((nm (symbol-to-string ty))
             (e (if (mapp stbl) (xa-sb-get nm stbl) nil)))
@@ -1719,14 +1725,18 @@
            (hw-p (or (eq ak 'hw-isr) (eq ak 'hw-isr-err)))
            (pstr (if hw-p "" (xa-fs-hdr-params-pub ps emit all-fn-m size-t-p)))
            (mv-p (and (not hw-p) (xa-fs-p3-values-ty-p rty)))
+           (cfn-p (and (not hw-p) (pairp rty) (eq (car rty) 'c-fn)))
            (mr (if mv-p (xa-fs-p3-hdr-mv-ret rty emit macro-m (put glob-m uk t)) nil))
-           (rtype (if mv-p (nth 0 mr) (xa-fs-hdr-ret-ctype rty)))
+           (rtype (cond (mv-p (nth 0 mr)) (cfn-p "") (t (xa-fs-hdr-ret-ctype rty))))
            (tdef (if mv-p (nth 1 mr) ""))
-           (gm1 (if mv-p (nth 2 mr) (put glob-m uk t))))
+           (gm1 (if mv-p (nth 2 mr) (put glob-m uk t)))
+           (proto (if cfn-p
+                    (cat (xa-fs-hdr-cfn-decl-pub (cat emit (cat "(" (cat pstr ")"))) (nth 1 rty) (nth 2 rty)) ";\n")
+                    (bytes-concat (list tdef rtype emit "(" pstr ");\n")))))
       (xa-fs-p3-hdr-protos (cdr leaves) macro-m all-fn-m gm1 size-t-p
         (cons (if hw-p
                 (bytes-concat (list "extern const uint8_t " emit "[]; /* hardware ISR entry (iretq; do not call from C) */\n"))
-                (bytes-concat (list tdef rtype emit "(" pstr ");\n")))
+                proto)
           lines-acc)))))
 
 ;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
@@ -1744,6 +1754,7 @@
                        (cons (xa-fs-p3-hdr-sa-prelude)
                              (xa-append-fast (reverse (cdr sdef-r)) (list "#undef ALIEN_S_STATIC_ASSERT\n\n")))
                        nil))
+         (fwd-lines (if emit-sdefs-p nil (xa-fs-hdr-fwd-decls-pub pub (map) nil)))
          (all-fn-m (xa-fs-hdr-fn-set-pub pub macro-m))
          (vis-push (if hidden-p
                      (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
@@ -1760,9 +1771,10 @@
               (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
         (xa-append-fast macro-lines
           (xa-append-fast sdef-lines
-            (xa-append-fast vis-push
-              (xa-append-fast proto-lines
-                (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n")))))))))
+            (xa-append-fast fwd-lines
+              (xa-append-fast vis-push
+                (xa-append-fast proto-lines
+                  (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))))))))))
 
 ;; Compute total non-alloca stack spill/frame bytes across `lfuncs` + compiled `prepped` (proxy for actual RA spills).
 (def- xa-fs-p3-non-alloca-spill-bytes (lfuncs prepped is-x64 acc)
@@ -1778,29 +1790,29 @@
 
 ;; Run freestanding `-Os` cost-gated small `def-` inlining + verification/audit + backend compilation
 ;; (with exact byte-size AND RA-spill-increase abort guards). Returns `(list lmod' leaves' compiled-res)`.
-(def xa-fs-p3-compile-with-inline (lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p)
+(def xa-fs-p3-compile-with-inline (lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p ext-recs ext-cfg)
   (let* ((allow-br (vec-ref cfg 35))
          (tsan-p (and (fx> (vec-len cfg) 42) (vec-ref cfg 42)))
          (allow-fp-w (if (and (fx> (vec-len cfg) 43) (vec-ref cfg 43)) (cons allow-fp t) allow-fp))
-         (inl (if opt-size (xa-air-opt-l-inline-fs-mod lmod0 leaves0 addr-set opt-size is-wasm) (list lmod0 leaves0 nil)))
+         (inl (if (and opt-size (not (car ext-cfg))) (xa-air-opt-l-inline-fs-mod lmod0 leaves0 addr-set opt-size is-wasm) (list lmod0 leaves0 nil)))
          (lmod1 (nth 0 inl)) (leaves1 (nth 1 inl)) (did-inl (nth 2 inl)))
     (if (not did-inl)
       (list lmod0 leaves0
         (if is-wasm
-          (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-          (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack)))
+          (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+          (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-recs ext-cfg)))
       (let* ((lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) is-wasm))
              (vr1 (xa-air-verify-mod-driver-opts lmod1-opt t nil (cdr (vec-ref cfg 27))))
              (_v1 (if (car vr1) t (error (cat "freestanding post-inline AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr1) "")))))
              (priv1 (xa-fs-audit-lmod-pub lmod1-opt (vec-ref cfg 1) (xa-fs-tsan-seed-set (xa-air-sroa-defs-dsts leaves1 (map)) tsan-p)
                       (nth 3 ro-pack) (xa-fs-s3-hw-isr-set leaves1 (map)) (vec-ref cfg 16) allow-fp
-                      (vec-ref cfg 27) (vec-ref cfg 31) (xa-tgt-apple-p (vec-ref cfg 0))))
+                      (vec-ref cfg 27) (vec (car ext-cfg) (cdr ext-cfg) (vec-ref cfg 31)) (xa-tgt-apple-p (vec-ref cfg 0))))
              (r1 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ex lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-                   (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack)))
+                   (xa-fs-wasm-compile-mod-ext lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+                   (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack ext-recs ext-cfg)))
              (r0 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br)
-                   (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack)))
+                   (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+                   (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-recs ext-cfg)))
              (sz1 (if is-wasm (len (nth 1 r1)) (len (nth 0 (nth 3 r1)))))
              (sz0 (if is-wasm (len (nth 1 r0)) (len (nth 0 (nth 3 r0)))))
              (sp-bad (if is-wasm nil
