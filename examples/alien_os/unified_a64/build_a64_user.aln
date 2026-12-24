@@ -250,24 +250,24 @@
     (t 2)))
 
 ;; Builds and audits all 4 freestanding EL0 services into out-dir via Pure-Alien a64_el0_emit.aln.
-(def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
+(def- build-el0-services ((out-dir str) (svcs (list str)) (exit-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (if (null svcs) 0
-    (let* ((_ clang)
-           (svc (car svcs))
+    (let* ((svc (car svcs))
            (obj (cat out-dir "/user_a64_" svc ".aln.o"))
            (elf (cat out-dir "/cap_" svc "_a64.elf"))
            (_emit (el0/emit-el0-svc-obj (el0-svc-id svc) obj))
            (r-ld (sh/exec-timeout 60 nil
                    (list "./build/alien-run" "--lib-dir" "lib"
                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
-                         "--mode" "el0" "-o" elf start-o obj uleaf-o) "")))
+                         "--mode" "el0" "-o" elf (cat out-dir "/user_a64_start.S.o") obj exit-o uleaf-o) "")))
       (if (not (fx= (at r-ld 0) 0))
         (progn (print-err (cat "FAIL link cap_" svc "_a64.elf:\n" (at r-ld 2))) 1)
         (let ((rc-a (audit-el0-elf elf (cat "cap_" svc "_a64.elf"))))
           (if (or (not (fx= rc-a 0))
+                  (not (fx= (audit-linked-leaf-rx elf exit-o (cat svc " SYS_EXIT")) 0))
                   (not (fx= (audit-linked-leaf-rx elf uleaf-o (cat "cap_" svc "_a64.elf")) 0)))
             1
-            (build-el0-services clang out-dir (cdr svcs) start-o uleaf-o)))))))
+            (build-el0-services out-dir (cdr svcs) exit-o uleaf-o)))))))
 
 ;; Audits the Pure-Alien a64_elf_linker.aln-linked EM_AARCH64 unit ELF (strict W^X, [0x400000,0x500000),
 ;; <= 64 pages, PF_X entry) and verifies 0 FP/SIMD instructions in user_a64_unit_shim.c.o.
@@ -563,12 +563,18 @@
        (run-el0-unit-test clang out-dir pq-dir disk ""))
       (t
        (let* ((_ (sh/mkdir-p out-dir))
-              (start-o (cat out-dir "/user_a64_start.S.o"))
-              (rc-s (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S" start-o nil))
+              (exit-o (cat out-dir "/user_a64_exit.o"))
+              (r (sh/exec-timeout 60 nil
+                   (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-syscall" "--verify-ir"
+                         "--file" "examples/alien_os/unified_a64/user_a64_exit.aln" "--out-obj" exit-o) ""))
+              (rc-s (if (fx= (at r 0) 0)
+                      (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S"
+                                       (cat out-dir "/user_a64_start.S.o") nil)
+                      (progn (print-err (cat "FAIL SYS_EXIT: " (at r 1) (at r 2))) 1)))
               (uleaf-o (if (fx= rc-s 0) (ensure-user-leaves-obj out-dir) "")))
          (if (or (not (fx= rc-s 0)) (equal uleaf-o ""))
            1
-           (let ((rc-b (build-el0-services clang out-dir (list "init" "blk" "files" "nic") start-o uleaf-o)))
+           (let ((rc-b (build-el0-services out-dir (list "init" "blk" "files" "nic") exit-o uleaf-o)))
              (if (or (not (fx= rc-b 0)) (not do-unit))
                rc-b
                (run-el0-unit-test clang out-dir pq-dir disk uleaf-o)))))))))

@@ -1,5 +1,5 @@
 ;;; Pure-Alien CAPSTONE-A64-V1 Tier-2 host unit test harness (Tests 1..21):
-;;; Exercises kernel_a64.c, mmu_a64.c, virtio_mmio_a64.c, gicv3_a64.c, user_a64_files.c,
+;;; Exercises the same Typed Alien-S Stage-1, MMU, VirtIO and GIC dispatchers as EL1 via
 ;;; x64_leaves.o, x64_hal_leaves.o, and mldsa65-leaf.x64.o against a real signed disk image.
 
 (import host_test_a64_abi :as a)

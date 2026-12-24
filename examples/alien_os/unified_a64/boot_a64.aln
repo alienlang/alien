@@ -1,0 +1,90 @@
+;;; Single-CPU EL1 bootstrap. Before translation, PC-relative static references and
+;;; linker symbols denote physical addresses. No FP/SIMD, allocation or external calls.
+
+;; One contiguous allocation: kernel L0, L1, MMIO/RAM L2, eight RAM L3, boot-info L3,
+;; then the temporary identity L0/L1/L2. Assembly supplies its PA (no static-to-int cast).
+(static-buf g_boot_pt 65536 :align 4096 :section ".bss.boot_pt" :export)
+
+;; Map only the aligned kernel sections in the 16 MiB window. Both linkers place
+;; text at 0x40000000, then contiguous rodata and RW (including the EL1 stacks).
+(def- boot_kernel_pages ((text_end i64) (ro_end i64) (rw_end i64)) -> i64
+  (let ((pa i64 0x40000000) (off i64 0x4000))
+    (while (< pa rw_end)
+      ;; Normal WB, inner shareable, AF, EL1 only, UXN. Only read-only text clears PXN.
+      (let ((flags i64 (cond ((< pa text_end) 0x0040000000000783)
+                             ((< pa ro_end) 0x0060000000000783)
+                             (else 0x0060000000000703))))
+        (put-u64! g_boot_pt off (bit-or pa flags)))
+      (set! off (+ off 8))
+      (set! pa (+ pa 4096))))
+  (return 0))
+
+;; Clear the complete linker BSS before publishing any descriptors. The live EL1 stack
+;; is outside this slice. Reject invalid section boundaries before touching memory.
+(def- boot_build_tables ((pt i64) (text_end i64) (ro_end i64) (rw_end i64) (bss (slice u8 mut))) -> i64
+  (if (or (!= (bit-and (bit-or (bit-or pt text_end) (bit-or ro_end rw_end)) 4095) 0)
+          (<= text_end 0x40000000) (> text_end ro_end) (> ro_end pt)
+          (> pt 0x41000000) (< rw_end (+ pt 0x20000)) (> rw_end 0x41000000)
+          (< (len bss) (len g_boot_pt)) (> (len bss) (- (- rw_end ro_end) 65536)))
+    (return -1))
+  (slice-memset! bss 0 0 (len bss))
+  ;; Kernel L0[0] -> L1[0..1] -> MMIO and RAM. Unspecified entries stay invalid.
+  (put-u64! g_boot_pt 0 (+ pt 0x1003))
+  (put-u64! g_boot_pt 0x1000 (+ pt 0x2003))
+  (put-u64! g_boot_pt 0x1008 (+ pt 0x3003))
+  ;; MMIO L2[64..95]: Device-nGnRnE, EL1 RW, PXN and UXN, 2 MiB blocks.
+  (let ((i i64 64))
+    (while (< i 96)
+      (put-u64! g_boot_pt (+ 0x2000 (* i 8)) (bit-or (shl i 21) 0x0060000000000405))
+      (set! i (+ i 1))))
+  ;; RAM L2[0..7] -> eight consecutive 4 KiB tables.
+  (let ((i i64 0))
+    (while (< i 8)
+      (put-u64! g_boot_pt (+ 0x3000 (* i 8)) (+ (+ pt 0x4003) (shl i 12)))
+      (set! i (+ i 1))))
+  (call-leaf boot_kernel_pages text_end ro_end rw_end)
+  ;; RAM L2[31] -> boot-info L3[511] only (EL1 RO/NX); [32..33] Normal NC DMA, OS, RW/NX.
+  (put-u64! g_boot_pt 0x30f8 (+ pt 0xc003))
+  (put-u64! g_boot_pt 0xcff8 0x0060000043fff783)
+  (put-u64! g_boot_pt 0x3100 0x0060000044000609)
+  (put-u64! g_boot_pt 0x3108 0x0060000044200609)
+  ;; TTBR0: L0[0] -> L1[1] -> L2[0]. Exactly one EL1 RX block, never a writable stack.
+  (put-u64! g_boot_pt 0xd000 (+ pt 0xe003))
+  (put-u64! g_boot_pt 0xe008 (+ pt 0xf003))
+  (put-u64! g_boot_pt 0xf000 0x0040000040000781)
+  (return 0))
+
+;; Return SCTLR with M, C, I, WXN set and SPAN clear, or zero on layout failure.
+;; The actual enable must follow the last physical stack access in entry_a64.S.
+(def a64_boot_prepare ((pt i64) (text_end i64) (ro_end i64) (rw_end i64) (bss (slice u8 mut))) -> i64
+  (if (!= (call-leaf boot_build_tables pt text_end ro_end rw_end bss) 0) (return 0))
+  (a64-dsb-sy)
+  (a64-msr! MAIR_EL1 0x4400ff)
+  (a64-msr! TCR_EL1 0xb5103510)
+  (a64-msr! TTBR1_EL1 pt)
+  (a64-msr! TTBR0_EL1 (+ pt 0xd000))
+  (a64-isb)
+  (a64-tlbi-vmalle1is)
+  (a64-dsb-ish)
+  (a64-isb)
+  (return (bit-or (bit-and (a64-mrs SCTLR_EL1) (bit-not 0x800000)) 0x81005)))
+
+;; First high-half call: replace the trampoline with the idle zero page and disable walks.
+(def a64_boot_drop_identity ((idle_va i64)) -> i64
+  (a64-msr! TTBR0_EL1 (bit-and idle_va 0x0000ffffffffffff))
+  (a64-msr! TCR_EL1 (bit-or (a64-mrs TCR_EL1) 0x80))
+  (a64-isb)
+  (a64-tlbi-vmalle1is)
+  (a64-dsb-ish)
+  (a64-isb)
+  (return 0))
+
+;; Terminal wait for callers with a valid EL1 stack. A wakeup never resumes the caller.
+(def a64_el1_wfe_halt () -> i64
+  (while (= 1 1) (a64-wfe))
+  (return 0))
+
+;; PSCI 0.2 SYSTEM_OFF over HVC. Firmware unexpectedly returning is also terminal.
+(def a64_el1_psci_system_off () -> i64
+  (let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 0x84000008 0 0 0)
+    (return (call-leaf a64_el1_wfe_halt))))

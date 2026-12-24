@@ -1,0 +1,88 @@
+;;; Shared gates for the two AArch64 links. A call-leaf BL is resolved inside its
+;;; module, so the old C relocation checks must now inspect the encoded targets.
+(module a64_dispatch_checks
+  (export check-abi check-calls check-boot compile-boot)
+  (import sh :as sh)
+  (import str :as s)
+  (import os_test_util :only (rd-u32))
+  (import os_test_io :only (find-qemu-user run-ok))
+
+  ;; A dispatcher may forward a register slice but never access or alias it, even via a
+  ;; normal load. Restrict device arguments to their declaration, length and HAL calls.
+  (def- safe-forms (x) -> bool
+    (cond
+      ((pairp x)
+       (cond
+         ((or (eq (car x) 'regs) (eq (car x) 'slot)) (equal (cdr x) '((slice u8 mut))))
+         ((eq (car x) 'call-leaf)
+          (and (or (s/starts-with (str (nth 1 x)) "hal_a64_") (safe-forms (cdr (cdr x))))
+               (safe-args (cdr (cdr x)))))
+         ((eq (car x) 'len) (symbolp (nth 1 x)))
+         (t (and (safe-forms (car x)) (safe-forms (cdr x))))))
+      ((symbolp x)
+       (not (or (eq x 'regs) (eq x 'slot) (s/starts-with (str x) "mmio-")
+                (s/starts-with (str x) "a64-") (s/starts-with (str x) "ptr-")
+                (member x '(asm __asm __asm__ volatile at-unchecked)))))
+      (t t)))
+
+  ;; Only a direct pass through to a HAL call may name a device parameter.
+  (def- safe-args (xs) -> bool
+    (or (null xs) (and (or (eq (car xs) 'regs) (eq (car xs) 'slot) (safe-forms (car xs)))
+                       (safe-args (cdr xs)))))
+
+  ;; Run the ABI locks against production sources and require the high-half GICv4 anchor.
+  (def check-abi () -> i64 (!fs-ro !fs !exec !io)
+    (let* ((dir "examples/alien_os/unified_a64/")
+           (r (sh/exec-timeout 60 nil (list "./build/alien-run" "--lib-dir" "lib" (cat dir "a64_abi.aln")) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "kernel-va=-281473902968832 GICR=4x262144=1048576")
+               (safe-forms (parse-lisp (read-file (cat dir "a64_hal_dispatch.aln"))))
+               (safe-forms (parse-lisp (read-file (cat dir "a64_cap_dispatch.aln"))))
+               (not (safe-forms '(load-u32 regs 0))) (not (safe-forms '(mmio-put-u32! slot 0 0)))
+               (not (safe-forms '(call-leaf hal_a64_gic_spi_enable regs (load-u32 regs 0)))))
+        (progn (print (s/trim (at r 1))) 0)
+        (progn (print-err (cat "FAIL dispatch MMIO confinement / ABI: " (at r 1) (at r 2))) 1))))
+
+  ;; Resolve signed 26-bit word displacements from the actual call PC, not PC+4.
+  (def- targets ((b str) (pos i64) (end i64) (pc i64) (seen (map i64 bool))) -> (map i64 bool)
+    (if (fx>= pos end) seen
+      (let* ((w (rd-u32 b pos)) (imm (fxand w 67108863))
+             (delta (fx* 4 (if (fx>= imm 33554432) (fx- imm 67108864) imm))))
+        (targets b (fx+ pos 4) end (+ pc 4)
+          (if (fx= (fxand w 4227858432) 2483027968) (put seen (+ pc delta) t) seen)))))
+
+  ;; Require every named target to be a defined, nonempty global text function.
+  (def- covers ((names (list str)) (syms (map str (list i64))) (idx i64) (hits (map i64 bool))) -> bool
+    (if (null names) t
+      (let ((e (get-or syms (car names) nil)))
+        (and (not (null e)) (fx= (nth 0 e) 1) (fx= (nth 1 e) 2) (fx= (nth 2 e) idx)
+             (fx> (nth 4 e) 0) (has hits (nth 3 e)) (covers (cdr names) syms idx hits)))))
+
+  ;; Check within this function only. Unrelated calls in kcore cannot satisfy the gate.
+  (def check-calls ((b str) (text (list i64)) (syms (map str (list i64))) (fn str) (want (list str))) -> bool !io
+    (let* ((f (get-or syms fn nil)) (idx (nth 0 text))
+           (off (if (null f) -1 (- (nth 3 f) (nth 1 text)))) (sz (if (null f) 0 (nth 4 f)))
+           (start (fx+ (nth 2 text) off)))
+      (if (and (fx>= off 0) (fx> sz 0) (fx= (fxand (fxor off sz) 3) 0) (fx<= sz (fx- (nth 3 text) off))
+               (fx= (nth 0 f) 1) (fx= (nth 1 f) 2) (fx= (nth 2 f) idx)
+               (covers want syms idx (targets b start (fx+ start sz) (nth 3 f) (map))))
+        (progn (print (cat "PASS " fn " direct BL targets: " (str (len want)))) t)
+        (progn (print-err (cat "FAIL " fn " missing expected BL targets: " (str want))) nil))))
+
+  ;; Only the production boot module gets EL1 and mutable-static authority. No syscall flag.
+  (def compile-boot ((obj str)) -> bool (!fs-ro !exec !io)
+    (run-ok (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-priv-isa" "--allow-static-mut"
+                  "--verify-ir" "--file" "examples/alien_os/unified_a64/boot_a64.aln" "--out-obj" obj) 60))
+
+  ;; Link a test-only entry to inspect all descriptors without executing privileged instructions.
+  (def check-boot ((work str) (ld (list str))) -> bool (!fs-ro !fs !exec !io)
+    (let* ((q (find-qemu-user)) (dir "examples/alien_os/unified_a64/")
+           (src (cat work "/check-boot.aln")) (obj (cat work "/check-boot.o")) (exe (cat work "/check-boot")))
+      (if (or (null q) (null ld))
+        (progn (print "[SKIP] boot descriptor execution: qemu-aarch64 or AArch64 linker missing") t)
+        (progn
+          (write-file src (cat (read-file (cat dir "boot_a64.aln")) "\n" (read-file (cat dir "boot_a64_test.aln"))))
+          (and (run-ok (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-priv-isa" "--allow-static-mut"
+                             "--allow-syscall" "--verify-ir" "--file" src "--out-obj" obj) 60)
+               (run-ok (list (car ld) "-static" "-e" "boot_test" obj "-o" exe) 30)
+               (run-ok (list (car q) exe) 30)
+               (progn (print "PASS qemu-aarch64 boot table builder: W^X, holes, DMA, identity, invalid layouts") t)))))))
