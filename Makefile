@@ -2430,10 +2430,18 @@ check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
 MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
+# Runtime archive supports Linux (x86_64/aarch64) and Apple Silicon macOS (DARWIN_HOST=Darwin-arm64);
+# Intel macOS (Darwin-x86_64) is explicitly rejected fail-closed in the libampk.a recipe below.
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
 MLM_FP_LEAVES := math sample scalar vision
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
+MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
+define MLM_WT_BUILD
+	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$(1)_native.aln \
+		--quoted-def xa-mlm-$(1)-e9-src --out-obj $(MLM_BUILD)/$(1)_native.o
+endef
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
 MLM_ISA_I8MM :=
@@ -2494,8 +2502,10 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
 	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
 	$(MLM_FP_LEAVES:%=lib/ml_mobile_%_native.aln) \
+	lib/ml_mobile_tok_native.aln lib/ml_mobile_whisper_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ "$(MLM_FS_TARGET)" = unsupported ]; then echo "ERROR: ml-mobile-runtime unsupported host arch: $(HOST_ARCH)" >&2; exit 1; fi
+	@if [ "$(HOST_OS)" = Darwin ] && [ -z "$(DARWIN_HOST)" ]; then echo "ERROR: ml-mobile-runtime does not support Intel macOS (Darwin-$(HOST_ARCH)); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
@@ -2521,12 +2531,15 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$${u}_native.aln \
 			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
 	done
+	$(call MLM_WT_BUILD,tok)
+	$(call MLM_WT_BUILD,whisper)
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o \
-		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o)
+		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o) \
+		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/whisper_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

@@ -1,0 +1,526 @@
+;;; Differential request stream for the original C and shipping C-ABI implementations.
+(module mlm_wt_cases
+  (import str :as s)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ref_tok :as rt)
+  (export Probe cases encode compare-replies bridge)
+
+  ;; Keep the label and expected return code out of the transport. -1 means compare to the oracle only.
+  (struct Probe (label str) (want i64) (wire str))
+
+  ;; A frame has a byte count, eight little-endian argument words and an optional byte span.
+  (def- probe ((label str) (want i64) (args (list i64)) (data str)) -> Probe
+    (let ((hdr (ad/enc-u32s args)))
+      (if (or (fx> (len hdr) 32) (fx> (len data) 1048576)) (error "oversized ABI probe")
+        (make-probe label want (cat (bytes-u32 (fx+ 32 (len data))) hdr (zeros (fx- 32 (len hdr))) data)))))
+
+  ;; Zero-filled padding for raw little-endian model fields.
+  (def- zeros ((n i64)) -> str (s/repeat (bytes-byte 0) n))
+
+  ;; Serialize once so both implementations and all backends see exactly the same requests.
+  (def encode ((ps (list Probe))) -> str (encode-loop ps nil))
+
+  ;; Accumulate spans rather than copying a growing binary string.
+  (def- encode-loop ((ps (list Probe)) (acc (list str))) -> str
+    (if (null ps) (bytes-concat (reverse acc)) (encode-loop (cdr ps) (cons (probe-wire (car ps)) acc))))
+
+  ;; Locate the first divergent byte of a failed call for reproducible mutation diagnostics.
+  (def- mismatch ((a str) (b str) (i i64)) -> i64
+    (if (or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i
+      (mismatch a b (fx+ i 1))))
+
+  ;; Replies include rc, error code and message, plus the complete mask, state, index, trie or token buffer.
+  (def compare-replies ((ps (list Probe)) (a str) (b str) (i i64) (n i64)) -> i64 (!io)
+    (cond
+      ((null ps) (if (and (fx> n 0) (fx= i (len a)) (fx= i (len b))) n (error "extra or empty ABI stream")))
+      ((or (fx> (fx+ i 16) (len a)) (fx> (fx+ i 16) (len b))) (error "short ABI reply"))
+      (t (let* ((p (car ps)) (size (ad/u32 a i)) (j (fx+ i size)) (rc (ad/u32 a (fx+ i 4)))
+                (want (probe-want p)) (label (cat "#" (str n) " " (probe-label p))))
+           (cond
+             ((or (fx< size 16) (fx> j (len a))) (error (cat "bad oracle reply " label)))
+             ((and (fx>= want 0) (not (fx= want rc)))
+              (error (cat "oracle " label " rc=" (str rc) " want=" (str want))))
+             ((or (fx> j (len b)) (not (equal (sub a i j) (sub b i j))))
+              (progn (print-err (cat "[FAIL] ABI mismatch " label " byte=" (str (fx- (mismatch a b i) i))
+                                     " rc=" (str rc) "/" (str (ad/u32 b (fx+ i 4))))) 0))
+             (t (compare-replies (cdr ps) a b j (fx+ n 1))))))))
+
+  ;; Patch exactly one little-endian word without changing the containing section length.
+  (def- patch ((b str) (i i64) (v i64)) -> str (cat (sub b 0 i) (bytes-u32 v) (sub b (fx+ i 4) (len b))))
+
+  ;; Supply the real META prefix offsets consumed by ampk_validate_tokenizer, independently of pointer width.
+  (def- model-raw ((label str) (want i64) (kind i64) (arch i64) (v i64) (m i64) (sp i64) (sec str) (tr i64)) -> Probe
+    (let ((meta (cat (ad/enc-u32s (list kind arch)) (zeros 56) (bytes-u32 v) (zeros 96)
+                     (bytes-u32 m) (bytes-u32 sp) (zeros 340))))
+      (probe label want (list 1 tr) (cat meta sec))))
+
+  ;; Standard model probe deriving kind and arch from tokenizer family (1..4).
+  (def- model ((label str) (want i64) (fam i64) (v i64) (m i64) (sp i64) (sec str) (tr i64)) -> Probe
+    (model-raw label want (if (fx= fam 4) 2 1) (if (fx>= fam 3) (fx+ fam 1) fam) v m sp sec tr))
+
+  ;; Walk every valid and invalid ID in Alien. The shim returns relative offsets, not process addresses.
+  (def- spans ((i i64) (v i64) (acc (list Probe))) -> (list Probe)
+    (if (fx> i v) (reverse acc)
+      (spans (fx+ i 1) v (cons (probe (cat "span " (str i)) (if (or (fx< i 0) (fx= i v)) 1 0)
+                                     (list 2 (fxand i 4294967295)) "") acc))))
+
+  ;; Mode 1 passes a null pointer and mode 2 aliases input and output.
+  (def- tokenize ((label str) (rc i64) (text str) (flags i64) (cap i64) (mode i64)) -> Probe
+    (probe label rc (list 3 flags (fxand cap 4294967295) mode) text))
+
+  ;; Preserve mixed runs and recovery into a later valid scalar alongside the isolated boundary probes.
+  (def- mixed () -> (list (pair str str))
+    (list (cons "multilingual" (raw '(195 169 226 130 172 228 184 173 240 159 152 128 244 143 191 191)))
+          (cons "malformed" (raw '(128 191 192 175 193 191 224 128 175 224 159 191 237 160 128 237 191 191)))
+          (cons "out of range" (raw '(240 128 128 128 240 143 191 191 244 144 128 128 245 128 128 128 255 194)))
+          (cons "contractions" (cat "I'S '" (raw '(197 191)) " 'RE 've 'LL\r\n  9876"))
+          (cons "recovery" (raw '(226 130 0 240 159 152 32 97 98 99 9 10)))))
+
+  ;; Decode the existing tokenizer suite's case records, keeping its independent expected return codes.
+  (def- read-cases ((b str) (p i64) (n i64) (acc (list Probe))) -> (pair i64 (list Probe))
+    (if (fx= n 0) (cons p (reverse acc))
+      (let* ((start (fx+ p 20)) (end (fx+ start (ad/u32 b (fx+ p 4))))
+             (next (fx+ end (fx* 4 (ad/u32 b (fx+ p 16)))))
+             (q (tokenize (cat "tok_cases@" (str p)) (ad/u32 b (fx+ p 12)) (sub b start end)
+                          (ad/u32 b p) (ad/u32 b (fx+ p 8)) 0)))
+        (read-cases b next (fx- n 1) (cons q acc)))))
+
+  ;; Keep the 64 KiB heap, capacity, null, overlap and unknown-flag paths in the differential.
+  (def- edge-calls () -> (list Probe)
+    (list (tokenize "empty" 0 "" 0 0 1) (tokenize "empty special" 0 "" 1 8 0)
+          (tokenize "flags" 1 "text" 2 16 0) (tokenize "null" 1 "text" 0 16 1)
+          (tokenize "cap" 1 "text" 0 -1 0) (tokenize "overlap" 1 "text" 0 4 2)
+          (tokenize "64K+1" 1 (s/repeat "a" 65537) 0 65536 0)
+          (tokenize "64K" 0 (s/repeat "a" 65536) 0 65536 0)
+          (tokenize "64K alternating" 0 (s/repeat "ab" 32768) 0 65536 0)))
+
+  ;; Replay all original model sections, including those whose validation must fail.
+  (def- models ((b str) (p i64) (n i64)) -> (list Probe)
+    (if (fx= n 0) (if (fx= p (len b)) nil (error "trailing tokenizer fixture"))
+      (let* ((v (ad/u32 b (fx+ p 4))) (start (fx+ p 24)) (end (fx+ start (ad/u32 b (fx+ p 16))))
+             (nc (ad/u32 b (fx+ p 20))) (bad (fx= nc 4294967295))
+             (q (model (cat "model@" (str p)) (if bad 2 0) (ad/u32 b p) v (ad/u32 b (fx+ p 8))
+                       (ad/u32 b (fx+ p 12)) (sub b start end) 1048576))
+             (cs (read-cases b end (if bad 0 nc) nil)))
+        (cons q (append (if bad nil (spans -1 v nil)) (cdr cs) (if (fx= p 8) (edge-calls) nil)
+                        (if (fx< (fx- (ad/u32 b 4) n) 3) (calls (mixed) (ad/u32 b p) 0 nil) nil)
+                        (models b (car cs) (fx- n 1)))))))
+
+  ;; Byte IDs are their own values, so a merge can distinguish a piece boundary at any byte.
+  (def- alphabet ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (fx= i 256) (reverse acc) (alphabet (fx+ i 1) (cons (cons (bytes-byte i) nil) acc))))
+
+  ;; Synthetic Unicode categories: U+FFFD is numeric, unlike valid boundary scalars. Invalid input
+  ;; consumes one raw byte per replacement; an erroneous multi-byte decode exposes a new merge.
+  (def- ranges () -> str
+    (ad/enc-u32s (list 9 13 3 32 32 3 48 57 2 65 90 1 97 122 1 128 55295 1 65533 65533 2 65536 1114111 1)))
+
+  ;; Compact literal byte strings, including malformed and truncated input, without reader transcoding.
+  (def- raw ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (raw (cdr xs)))))
+
+  ;; Pair each lead boundary with the nearest legal sequence and make adjacent letter joins observable.
+  (def- samples () -> (list (pair str str))
+    (list (cons "C1 BF" (raw '(193 191 97))) (cons "C2 80" (raw '(194 128 97)))
+          (cons "E0 80 AF" (raw '(224 128 175 97))) (cons "E0 9F BF" (raw '(224 159 191 97)))
+          (cons "E0 A0 80" (raw '(224 160 128 97))) (cons "ED 9F BF" (raw '(237 159 191 97)))
+          (cons "ED A0 80 a" (raw '(237 160 128 97))) (cons "ED BF BF" (raw '(237 191 191 97)))
+          (cons "F0 80 80 8A" (raw '(240 128 128 138 97))) (cons "F0 80 81 81" (raw '(240 128 129 129 97)))
+          (cons "F0 8F BF BF" (raw '(240 143 191 191 97))) (cons "F0 90 80 80" (raw '(240 144 128 128 97)))
+          (cons "F4 8F BF BF" (raw '(244 143 191 191 97))) (cons "F4 90 80 80" (raw '(244 144 128 128 97)))
+          (cons "F5" (raw '(245 128 128 128 97))) (cons "replacement" (raw '(239 191 189 239 191 189)))
+          (cons "short2" (raw '(97 194))) (cons "short3" (raw '(97 226 130)))
+          (cons "short4" (raw '(97 240 159 152))) (cons "NUL" (raw '(97 0 97)))
+          (cons "bad second" (raw '(194 127 97))) (cons "bad third" (raw '(226 130 192 97)))
+          (cons "bad fourth" (raw '(240 159 152 127 97))) (cons "long s" (raw '(39 197 191 97)))
+          (cons "upper" "'REa") (cons "CRLF" "!\r\na") (cons "CR" "!\ra") (cons "LF" "!\na")
+          (cons "sp punct" " !") (cons "CR letter" "\ra") (cons "LF ws letter" "\n  a")
+          (cons "ws number" "  9") (cons "ws letter" "  a") (cons "ws end" "  ")
+          (cons "ws newline" " \n  a") (cons "ws tab" "\ta") (cons "digits" "1234")
+          (cons "'ll" "'lla") (cons "'ve" "'vea") (cons "'d" "'da")))
+
+  ;; Intern every prefix AND suffix substring of each short probe. All binary splits get a merge, so
+  ;; regardless of heap order each complete piece reduces to one ID, but no merge can cross pieces.
+  (def- pieces ((xs (list (pair str str))) (i i64) (j i64) (ids (map str i64)) (acc (list str)))
+    -> (pair (map str i64) (list str))
+    (if (null xs) (cons ids (reverse acc))
+      (let ((text (cdr (car xs))))
+        (cond
+          ((fx>= i (len text)) (pieces (cdr xs) 0 2 ids acc))
+          ((fx> j (len text)) (pieces xs (fx+ i 1) (fx+ i 3) ids acc))
+          (t (let ((w (sub text i j)))
+               (if (has ids w) (pieces xs i (fx+ j 1) ids acc)
+                 (pieces xs i (fx+ j 1) (put ids w (fx+ 256 (len ids))) (cons w acc)))))))))
+
+  ;; Mark all the ID-ordered pieces as ordinary tokens.
+  (def- vocab ((xs (list str))) -> (list (pair str bool))
+    (if (null xs) nil (cons (cons (car xs) nil) (vocab (cdr xs)))))
+
+  ;; Resolve byte and multi-byte IDs uniformly.
+  (def- tid ((ids (map str i64)) (w str)) -> i64 (if (fx= (len w) 1) (byte w 0) (get ids w)))
+
+  ;; All ranks are distinct; the section builder sorts the resulting records by (left,right).
+  (def- merges ((ids (map str i64)) (xs (list str)) (i i64) (rank i64) (acc (list (list i64))))
+    -> (list (list i64))
+    (cond
+      ((null xs) acc)
+      ((fx>= i (len (car xs))) (merges ids (cdr xs) 1 rank acc))
+      (t (let* ((w (car xs)) (l (tid ids (sub w 0 i))) (r (tid ids (sub w i (len w)))))
+           (merges ids xs (fx+ i 1) (fx+ rank 1) (cons (list l r (get ids w) rank) acc))))))
+
+  ;; Check both parse modes at full, empty, single-ID and partial capacities.
+  (def- calls ((xs (list (pair str str))) (fam i64) (k i64) (acc (list Probe))) -> (list Probe)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= k 8) (calls (cdr xs) fam 0 acc))
+      (t (let* ((x (car xs)) (cap (nth (fxand k 3) '(64 0 1 3))) (fl (fxshr k 2))
+                (q (tokenize (cat "F" (str fam) " " (car x)) (if (fx= cap 64) 0 -1) (cdr x) fl cap 0)))
+           (calls xs fam (fx+ k 1) (cons q acc))))))
+
+  ;; Isolate duplicate rank from duplicate pair, bad concatenation and range errors.
+  (def- family ((f i64) (vs (list (pair str bool))) (ms (list (list i64)))) -> (list Probe)
+    (let* ((sec (car (rt/build-tok-section f vs ms (ranges) 8))) (v (len vs)) (n (len ms))
+           (p (fx+ 44 (fx* 12 v))) (bad (patch sec (fx+ p 16) (ad/u32 sec p))))
+      (cons (model "duplicate merge rank" 2 f v n 0 bad 0)
+        (cons (model "boundary model" 0 f v n 0 sec 0) (calls (samples) f 0 nil)))))
+
+  ;; A single unshared special saturates exactly 1+length nodes, including the root.
+  (def- limit ((n i64)) -> (list Probe)
+    (let* ((w (s/repeat "q" n)) (vs (append (alphabet 0 nil) (list (cons w t))))
+           (sec (car (rt/build-tok-section 1 vs nil (ranges) 8))) (tr (fx* 16 (fx+ n 1))))
+      (if (fx> n 256) (list (model "257-byte token" 2 1 257 0 n sec tr))
+        (list (model "trie one byte short" 2 1 257 0 n sec (fx- tr 1))
+              (model "exact trie" 0 1 257 0 n sec tr) (tokenize (cat "special " (str n)) 0 w 1 1 0)))))
+
+  ;; Distinct two-byte paths straddle the 1024-special header limit without exceeding the trie arena.
+  (def- specials ((n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (fx= n 0) acc (specials (fx- n 1) (cons (cons (ad/le16 n) t) acc))))
+
+  ;; Exercise breadth as well as depth. Size by the uncompressed node bound, even for shared prefixes.
+  (def- broad ((n i64)) -> Probe
+    (let* ((vs (append (alphabet 0 nil) (specials n nil))) (sp (fx* 2 n))
+           (sec (car (rt/build-tok-section 1 vs nil (ranges) 8))))
+      (model (cat "special count " (str n)) (if (fx= n 1024) 0 2) 1 (len vs) 0 sp sec (fx* (fx+ sp 1) 16))))
+
+  ;; Retain the hostile header, truncation, Whisper-range and forbidden-kind probes.
+  (def- hostile () -> (list Probe)
+    (list (model "truncated" 2 1 0 0 0 (zeros 16) 0)
+          (model "family" 2 1 0 0 0 (patch (zeros 32) 0 2) 0)
+          (model "Whisper merges" 2 4 0 1 0 (patch (patch (zeros 32) 0 4) 8 1) 0)
+          (model "Whisper ranges" 2 4 0 0 0 (ad/enc-u32s '(4 0 0 1 0 0 0 0 9 13 3)) 0)
+          (model-raw "forbidden kind 3" 2 3 0 0 0 0 (ad/enc-u32s '(4 0 0 0 0 0 0 0)) 0)
+          (model "extra bytes" 2 1 0 0 0 (patch (zeros 36) 0 1) 0)
+          (model "bad header" 2 1 1 0 0 (zeros 32) 0)))
+
+  ;; Small valid Family 1 model (ab, abc, 256-byte q-run, <x>, <y>, 2 merges) patched one word at a time
+  ;; to isolate every validator predicate and exercise 256-byte whole-word vocab lookup.
+  (def- validator-patches () -> (list Probe)
+    (let* ((q256 (s/repeat "q" 256))
+           (vs (append (alphabet 0 nil)
+                       (list (cons "ab" nil) (cons "abc" nil) (cons q256 nil) (cons "<x>" t) (cons "<y>" t))))
+           (ms '((97 98 256 0) (256 99 257 1)))
+           (sec (car (rt/build-tok-section 1 vs ms (ranges) 8)))
+           (sp-off (fx+ 32 (fx* 12 261))) (m-off (fx+ sp-off 8)) (r-off (fx+ m-off 32))
+           (t259-fl (fx+ 32 (fx+ (fx* 12 259) 8)))
+           (dup-pair (patch (patch (patch sec (fx+ m-off 16) 97) (fx+ m-off 20) 98) (fx+ m-off 24) 256)))
+      (list (model "small F1 valid" 0 1 261 2 6 sec 1024)
+            (tokenize "F1 256-byte whole-word" 0 q256 0 4 0)
+            (model "dup merge pair" 2 1 261 2 6 dup-pair 1024)
+            (model "merge rank == merges" 2 1 261 2 6 (patch sec (fx+ m-off 28) 2) 1024)
+            (model "merge len mismatch" 2 1 261 2 6 (patch sec (fx+ m-off 8) 257) 1024)
+            (model "merge concat left" 2 1 261 2 6 (patch sec m-off 96) 1024)
+            (model "merge concat right" 2 1 261 2 6 (patch sec (fx+ m-off 4) 99) 1024)
+            (model "reserved nonzero" 2 1 261 2 6 (patch sec 28 1) 1024)
+            (model "header merges mismatch" 2 1 261 1 6 sec 1024)
+            (model "header sp_bytes mismatch" 2 1 261 2 5 sec 1024)
+            (model "sp_bytes sum" 2 1 261 2 7 (patch sec 24 7) 1024)
+            (model "empty special" 2 1 261 2 6 (patch sec (fx- t259-fl 4) 0) 1024)
+            (model "token past blob" 2 1 261 2 6 (patch sec (fx+ 32 (fx* 12 256)) (ad/u32 sec 16)) 1024)
+            (model "byte 255 missing" 2 1 261 2 6 (patch sec (fx+ 36 (fx* 12 255)) 0) 1024)
+            (model "F3 space missing" 2 3 261 2 6 (patch (patch sec 0 3) (fx+ 36 (fx* 12 32)) 0) 1024)
+            (model "token flag 3" 2 1 261 2 6 (patch sec t259-fl 3) 1024)
+            (model "sp_idx oob" 2 1 261 2 6 (patch sec (fx+ sp-off 4) 261) 1024)
+            (model "sp_idx non-special" 2 1 261 2 6 (patch sec (fx+ sp-off 4) 256) 1024)
+            (model "sp_idx duplicate" 2 1 261 2 6 (patch sec (fx+ sp-off 4) 259) 1024)
+            (model "range cat 0" 2 1 261 2 6 (patch sec (fx+ r-off 8) 0) 1024)
+            (model "range cat 4" 2 1 261 2 6 (patch sec (fx+ r-off 8) 4) 1024)
+            (model "range cp 0x110000" 2 1 261 2 6 (patch sec (fx+ r-off 88) 1114112) 1024)
+            (model "range touching eq" 2 1 261 2 6 (patch sec (fx+ r-off 12) 13) 1024)
+            (model "range adjacent +1" 0 1 261 2 6 (patch sec (fx+ r-off 12) 14) 1024)
+            (model "range inverted" 2 1 261 2 6 (patch sec r-off 14) 1024))))
+
+  ;; Generate one deterministic 400-byte 'a'/'b' string for BPE indexed-heap ordering coverage.
+  (def- ab-str ((n i64) (seed i64) (acc (list str))) -> (pair str i64)
+    (if (fx= n 0) (cons (bytes-concat (reverse acc)) seed)
+      (let ((s1 (next-seed seed)))
+        (ab-str (fx- n 1) s1 (cons (if (fx= (fxand (fxshr s1 16) 1) 0) "a" "b") acc)))))
+
+  ;; Emit 40 pseudo-random 400-byte 'a'/'b' tokenize calls against 10 overlapping merges with scrambled ranks.
+  (def- heap-runs ((i i64) (seed i64) (acc (list Probe))) -> (list Probe)
+    (if (fx= i 40) (reverse acc)
+      (let ((st (ab-str 400 seed nil)))
+        (heap-runs (fx+ i 1) (cdr st) (cons (tokenize (cat "heap ab " (str i)) 0 (car st) 0 400 0) acc)))))
+
+  ;; Replay the 'a'/'b' strings against one merge table; its n rows must carry unique ranks 0..n-1.
+  (def- heap-model ((label str) (ms (list (list i64)))) -> (list Probe)
+    (let* ((extra '("aa" "ab" "ba" "bb" "aab" "abb" "baa" "bba" "aba" "bab" "aaab" "abab"))
+           (vs (append (alphabet 0 nil) (vocab extra))) (sec (car (rt/build-tok-section 1 vs ms (ranges) 8))))
+      (cons (model label 0 1 268 (len ms) 0 sec 0) (heap-runs 0 424242 nil))))
+
+  ;; Left-composite merges cover sift-up and right-child sift-down in tok_heap_fix. Right-composite merges
+  ;; re-rank a queued predecessor when its right neighbor merges, covering the rekey path in tok_bpe_refresh.
+  (def- heap-models () -> (list Probe)
+    (append (heap-model "heap scrambled"
+              '((97 97 256 5) (97 98 257 2) (98 97 258 7) (98 98 259 1) (256 98 260 0)
+                (257 98 261 8) (258 97 262 3) (259 97 263 9) (257 97 264 4) (258 98 265 6)))
+            (heap-model "heap rekey"
+              '((97 97 256 5) (97 98 257 8) (98 97 258 12) (98 98 259 13) (256 98 260 10)
+                (257 98 261 4) (258 97 262 3) (259 97 263 0) (257 97 264 15) (258 98 265 14)
+                (97 257 260 2) (97 258 264 16) (97 259 261 6) (98 256 262 11) (98 257 265 1)
+                (256 257 266 9) (257 257 267 7)))))
+
+  ;; Preserve the full independent fixture corpus before exercising piece-sensitive synthetic vocabularies.
+  (def- tokenizer ((b str)) -> (list Probe)
+    (let* ((parts (pieces (samples) 0 2 (map) nil)) (ids (car parts)) (ws (cdr parts))
+           (vs (append (alphabet 0 nil) (vocab ws))) (ms (merges ids ws 1 0 nil)))
+      (if (or (not (fx= (ad/u32 b 0) 1414482737)) (fx< (ad/u32 b 4) 17)) (error "missing tokenizer models")
+        (append (models b 8 (ad/u32 b 4)) (hostile) (validator-patches) (heap-models)
+                (limit 255) (limit 256) (limit 257)
+                (list (broad 1024) (broad 1025)) (family 1 vs ms) (family 2 vs ms) (family 3 vs ms)))))
+
+  ;; META spans are relative to the first count word. Keep the directory and value bytes separate.
+  (def- tail-loop ((xs (list (pair i64 str))) (pos i64) (dirs (list str)) (data (list str))) -> str
+    (if (null xs) (cat (bytes-concat (reverse dirs)) (bytes-concat (reverse data)))
+      (let* ((kv (car xs)) (v (cdr kv)) (row (ad/enc-u32s (list (car kv) pos (len v)))))
+        (tail-loop (cdr xs) (fx+ pos (len v)) (cons row dirs) (cons v data)))))
+
+  ;; Count entries, including unknown keys and intentional duplicates.
+  (def- tail-bytes ((xs (list (pair i64 str)))) -> str
+    (tail-loop xs (fx+ 4 (fx* 12 (len xs))) (list (bytes-u32 (len xs))) nil))
+
+  ;; Generate disjoint language and suppression ranges up to and just past the 128-entry limits.
+  (def- ids-from ((first i64) (n i64)) -> str
+    (if (fx= n 0) "" (cat (bytes-u32 first) (ids-from (fx+ first 1) (fx- n 1)))))
+
+  ;; A negative count omits a field; zero is a present but empty span.
+  (def- records ((langs i64) (sup i64) (solm bool) (blank i64) (opts (list i64))) -> (list (pair i64 str))
+    (append (list (cons 5 (bytes-u32 100)) (cons 6 (bytes-u32 101)) (cons 7 (bytes-u32 102))
+                  (cons 8 (bytes-u32 103)) (cons 9 (bytes-u32 blank)) (cons 10 (bytes-u32 400)))
+            (if (fx< langs 0) nil (list (cons 12 (bytes-u32 104)) (cons 13 (bytes-u32 105))
+                                        (cons 14 (ids-from 110 langs))))
+            (if solm (list (cons 15 (bytes-u32 106))) nil)
+            (if (fx< sup 0) nil (list (cons 11 (ids-from 250 sup)))) (list (cons 16 (ad/enc-u32s opts)))))
+
+  ;; Fill the directory up to the record-count cliff without introducing a second malformed condition.
+  (def- extra ((n i64)) -> (list (pair i64 str))
+    (if (fx= n 0) nil (cons (cons (fx+ 1000 n) "") (extra (fx- n 1)))))
+
+  ;; Ordinary call to the parser. No expectation for mutations beyond exact agreement with the reference.
+  (def- meta ((label str) (rc i64) (b str)) -> Probe (probe label rc '(4 4 0) b))
+
+  ;; Deterministic 32-bit PRNG, shared across all replay paths.
+  (def- next-seed ((seed i64)) -> i64 (fxand (fx+ (fx* 1664525 seed) 1013904223) 4294967295))
+
+  ;; Flip one byte; independently truncate or pad one in eleven sections.
+  (def- mutations ((i i64) (seed i64) (acc (list Probe))) -> (list Probe)
+    (if (fx= i 200) (reverse acc)
+      (let* ((b (tail-bytes (records (if (fx= (fxand i 1) 0) -1 4) 4 (fx= (fxand i 2) 2) 50 '(1 0 10))))
+             (s1 (next-seed seed)) (s2 (next-seed s1)) (s3 (next-seed s2)) (p (fxmod (fxshr s1 8) (len b)))
+             (v (fxxor (byte b p) (fx+ 1 (fxand (fxshr s2 12) 254))))
+             (mut (cat (sub b 0 p) (bytes-byte v) (sub b (fx+ p 1) (len b)) (zeros 8)))
+             (n (if (fx= (fxmod i 11) 0) (fxmod s3 (len mut)) (len b))))
+        (mutations (fx+ i 1) s3 (cons (meta (cat "META mutation " (str i)) -1 (sub mut 0 n)) acc)))))
+
+  ;; Use the actual tokenizer lookup, not a stub: token 50 is a single ASCII space, token 51 is not.
+  (def- metadata () -> (list Probe)
+    (let* ((vs (append (alphabet 0 nil) (alphabet 0 nil))) (sec (car (rt/build-tok-section 4 vs nil "" 0)))
+           (space (cat (sub sec 0 (fx+ 32 (fx* 12 50))) (bytes-u32 32) (sub sec (fx+ 36 (fx* 12 50)) (len sec))))
+           (en (records -1 -1 nil 50 '(1 0 20))) (mu (records 4 2 t 50 '(1 0 20))) (b (tail-bytes mu))
+           (end (len b)) (start (ad/u32 b 8)))
+      (append
+        (list (model "Whisper byte model" 0 4 512 0 0 space 0)
+              (probe "null model" 1 '(4 4 1) b) (probe "wrong family" 2 '(4 1 0) b)
+              (probe "missing tail" 2 '(4 4 2) "") (meta "short count" 2 (zeros 3))
+              (meta "empty" 2 (zeros 4)) (meta "English" 0 (tail-bytes en))
+              (meta "duplicate META key" 2 (tail-bytes (cons (car en) en)))
+              (meta "blank == eot" 2 (tail-bytes (records -1 -1 nil 100 '(1 0 20))))
+              (meta "eot == first_ts" 2 (patch (tail-bytes en) 108 100))
+              (meta "first_ts == vocab" 2 (patch (tail-bytes en) 108 512))
+              (meta "not space" 2 (tail-bytes (records -1 -1 nil 51 '(1 0 20))))
+              (meta "partial multilingual" 2 (tail-bytes (cons (cons 12 (bytes-u32 104)) en)))
+              (meta "64 records" 0 (tail-bytes (append en (extra 57))))
+              (meta "65 records" 2 (tail-bytes (append en (extra 58))))
+              (meta "short directory" 2 (sub b 0 (fx- start 1))) (meta "short value" 2 (sub b 0 (fx- end 1)))
+              (meta "directory overlap" 2 (patch b 8 (fx- start 1))) (meta "past end" 2 (patch b 8 end))
+              (meta "offset wrap" 2 (patch b 8 4294967295)) (meta "odd field" 2 (patch b 12 3))
+              (meta "64 KiB" 0 (cat b (zeros (fx- 65536 end))))
+              (meta "max lists" 0 (tail-bytes (records 128 128 t 50 '(1 0 111))))
+              (meta "languages empty" 2 (tail-bytes (records 0 2 nil 50 '(1 0 20))))
+              (meta "languages overflow" 2 (tail-bytes (records 129 2 nil 50 '(1 0 20))))
+              (meta "suppress overflow" 2 (tail-bytes (records 4 129 nil 50 '(1 0 20))))
+              (meta "suppress max dup" 2
+                    (tail-bytes (append en (list (cons 11 (ad/enc-u32s '(399 399)))))))
+              (meta "suppress == eot" 2
+                    (tail-bytes (append en (list (cons 11 (ad/enc-u32s '(100)))))))
+              (meta "suppress overlap" 2 (patch b (fx- end 16) 110))
+              (meta "suppress nst" 2 (tail-bytes (records 4 2 nil 50 '(1 1 10))))
+              (meta "suppress blank" 2 (tail-bytes (records 4 2 nil 50 '(2 0 10))))
+              (meta "timestamp cap" 2 (tail-bytes (records 4 2 nil 50 '(1 0 112)))))
+        (mutations 0 179 nil)
+        (list (meta "mono alias model" 0 (tail-bytes en))
+              (probe "grammar step mono alias sot" -1 '(5 0 101 3 7 1 0) "")
+              (probe "grammar step mono alias nots" -1 '(5 4 103 3 1 1 0) "")
+              (probe "grammar step mono alias noop" -1 '(5 0 102 3 7 1 0) "")
+              (meta "grammar model" 0 b)
+              (probe "grammar step multi alias task" -1 '(5 3 104 3 7 1 0) "")))))
+
+  ;; Explore every grammar state, including invalid states and signed token boundaries.
+  (def- steps ((st i64) (tokens (list i64)) (acc (list Probe))) -> (list Probe)
+    (cond
+      ((fx= st 8) (reverse acc))
+      ((null tokens)
+       (steps (fx+ st 1) '(4294967295 2147483648 0 50 99 100 101 102 103 104 105 110 399 400 511 512) acc))
+      (t (let ((q (probe "grammar step" -1 (list 5 st (car tokens) 3 7) "")))
+           (steps st (cdr tokens) (cons q acc))))))
+
+  ;; State and acceptance at every split of the same complete multilingual history.
+  (def- splits ((n i64)) -> (list Probe)
+    (if (fx> n 10) nil
+      (cons (probe "grammar split" -1 (list 6 n) (ad/enc-u32s '(102 10 405 101 110 104 400 20 410 100)))
+            (splits (fx+ n 1)))))
+
+  ;; Upload a span of f32 bits; isolated lane updates avoid copying a 200 KiB input for every tail.
+  (def- logits ((pos i64) (bits str)) -> Probe (probe "logits" 0 (list 7 pos) bits))
+
+  ;; Cache state 0 selects the real grammar scan. The remaining fields specify per-call model overrides.
+  (def- mask ((label str) (rc i64) (hist (list i64)) (v i64) (fts i64) (eot i64) (blank i64)
+              (cache i64) (last i64) (mode i64)) -> Probe
+    (probe label rc (list 8 v fts eot blank cache last mode) (ad/enc-u32s hist)))
+
+  ;; Exercise equality at the last and penultimate timestamp and during the reverse last_ts search.
+  (def- timestamps ((xs (list (list i64)))) -> (list Probe)
+    (if (null xs) nil
+      (cons (mask (cat "timestamps " (str (car xs))) 0 (append '(101 110 104) (car xs)) 512 400 100 50 0 0 0)
+            (timestamps (cdr xs)))))
+
+  ;; Signed zeros, subnormals and random finite binary32 values.
+  (def- row ((it i64) (i i64) (seed i64) (acc (list i64))) -> str
+    (if (fx= i 512) (ad/enc-u32s (reverse acc))
+      (let* ((s1 (next-seed seed))
+             (x (cond ((fx= it 0) 2147483648) ((fx= it 1) (fxshl (fxand i 1) 31))
+                      ((fx= it 2) (fx+ 1 (fxand i 7))) ((and (fx= it 3) (fx= i 0)) 2143289344)
+                      ((and (fx= it 4) (fx= i 511)) 4286578688) ((and (fx= it 5) (fx= i 255)) 2139095040)
+                      ((or (fx= it 10) (fx= it 11)) (f64->f32-bits (if (fx< i 403) -5.0 5.0)))
+                      (t (f64->f32-bits (f64* (f64 (fx- (fxmod s1 2001) 1000)) 0.01))))))
+        (row it (fx+ i 1) s1 (cons x acc)))))
+
+  ;; Vary the alignment of the mask boundaries and force a cached timestamp-dominant path.
+  (def- random-masks ((i i64) (acc (list Probe))) -> (list Probe)
+    (if (fx= i 220) (reverse acc)
+      (let* ((unaligned (or (fx= i 10) (fx= i 11))) (cached (fx= i 11))
+             (suffix (nth (fxmod i 7) '((103) () (405) (12 405) (405 408) (405 25) (999))))
+             (hist (if unaligned (if cached '(101 110 104 12) '(101 110 104)) (append '(101 110 104) suffix)))
+             (rc (if (and (fx>= i 3) (fx<= i 5)) 5 0)) (d (if unaligned 3 0))
+             (q (mask (cat "mask " (str i)) rc hist 512 (fx+ 400 d) (fx+ 100 d) (fx+ 50 d) (if cached 5 0) 0 0)))
+        (random-masks (fx+ i 1) (cons q (cons (logits 0 (row i 0 (fx+ 99 i) nil)) acc))))))
+
+  ;; Keep non-uniform signed scores in the large-vocabulary lanes, restoring each after perturbation.
+  (def- pattern ((i i64)) -> str (bytes-u32 (f64->f32-bits (f64* (f64 (fx- (fxand i 127) 64)) 0.05))))
+
+  ;; Repeat a 128-element period for the large logit row.
+  (def- period ((i i64)) -> str (if (fx= i 128) "" (cat (pattern i) (period (fx+ i 1)))))
+
+  ;; Replay every SIMD tail residue, including each of the last sixteen positions as NaN or infinity.
+  (def- tails ((v i64) (lane i64) (acc (list Probe))) -> (list Probe)
+    (cond
+      ((fx> v 51880) (reverse acc))
+      ((fx= lane 16) (tails (fx+ v 1) -1 acc))
+      (t (let* ((ok (fx< lane 0)) (pos (fx+ (fx- v 16) lane))
+                (bad (nth (fxmod (fx+ v lane) 3) '(2139095040 4286578688 2143289344)))
+                (q (mask "SIMD tail" (if ok 0 5) '(101 110 104) v 50364 50257 220 4 0 0)))
+           (tails v (fx+ lane 1) (if ok (cons q acc)
+                                   (cons (logits pos (pattern pos))
+                                         (cons q (cons (logits pos (bytes-u32 bad)) acc)))))))))
+
+  ;; Check every mask byte, including partial final bytes and failure paths, on all three backends.
+  (def- speech () -> (list Probe)
+    (append (metadata) (steps -1 nil nil) (splits 0) (random-masks 0 nil)
+            (list (logits 0 (cat (s/repeat (bytes-u32 (f64->f32-bits 10.0)) 100) (zeros 1648))))
+            (timestamps '(() (400) (400 405) (12 400) (405 400 12) (401 12) (511 12) (405 400) (12 405) (400 12)))
+            (list (mask "cached equality" 0 '(101 110 104 400 12) 512 400 100 50 5 400 0)
+                  (mask "cached monotonic" 0 '(101 110 104 405 12) 512 400 100 50 5 405 0)
+                  (mask "nst" 2 '(101 110 104) 512 400 100 50 0 0 1)
+                  (mask "null mask" 8 '(101 110 104) 512 400 100 50 0 0 2)
+                  (mask "invalid meta" 4 '(101 110 104) 512 400 100 50 0 0 3)
+                  (logits 0 (zeros 2048))
+                  (logits 100 (bytes-u32 (f64->f32-bits 20.0)))
+                  (mask "open-ts dom EOT" 0 '(101 110 104 12 405) 512 400 100 50 0 0 0)
+                  (logits 0 (s/repeat (bytes-u32 (f64->f32-bits 20.0)) 100))
+                  (logits 100 (bytes-u32 (f64->f32-bits -10.0)))
+                  (mask "open-ts low EOT" 0 '(101 110 104 12 405) 512 400 100 50 0 0 0)
+                  (logits 0 (cat (s/repeat (bytes-u32 (f64->f32-bits 3.5)) 101) (zeros 1644)))
+                  (mask "masked-ts not summed" 0 '(101 110 104 495 12) 512 400 100 50 0 0 0)
+                  (mask "same-byte ts set" 0 '(101 110 104) 406 402 100 50 0 0 0)
+                  (mask "same-byte ts clr" 0 '(101 110 104 405 12) 406 402 100 50 0 0 0)
+                  (mask "stale last_ts ignored" 0 '(101 110 104 12) 512 400 100 50 0 450 0)
+                  (logits 0 (zeros 2048))
+                  (mask "timestamp tie keeps text" 0 '(101 110 104 511 12) 512 400 100 50 0 0 0)
+                  (logits 0 (cat (zeros 1600) (s/repeat (bytes-u32 (f64->f32-bits 9.0)) 112)))
+                  (mask "same-byte eot/first_ts" 0 '(101 110 104) 512 103 100 50 0 0 0)
+                  (logits 0 (s/repeat (period 0) 406))) (tails 51864 -1 nil)))
+
+  ;; Build the test program entirely in Alien. Neither C implementation sees the other's output.
+  (def cases ((b str)) -> (list Probe) (append (tokenizer b) (speech)))
+
+  ;; C boundary only: translate a single request into public structs/pointers and marshal its raw result.
+  ;; No fixture generation, traversal, oracle selection or comparisons here. Frames are from encode above.
+  (def bridge () -> str
+    (cat
+      "#include \"ampk_rt_internal.h\"\n"
+      "static ampk_model m; static uint8_t meta[512],sec[1048576],rb[65536],mask[32768];\n"
+      "static ampk_trie_node tr[65536]; static uint32_t vi[262144]; static float scores[262144];\n"
+      "static _Alignas(16) uint8_t scratch[AMPK_TOKENIZER_SCRATCH_BYTES]; static int32_t ids[65536];\n"
+      "static uint32_t in[262152],out[530000]; static uint32_t used;\n"
+      "uint32_t *request(void){return in;} uint32_t *reply(void){return out;}\n"
+      "static void emit(const void *p,uint32_t n){if(n)AMPK_MEMCPY((uint8_t*)out+used,p,n);used+=n;}\n"
+      "uint32_t invoke(uint32_t n){\n"
+      " uint8_t *p=(uint8_t*)(in+8); uint32_t a=in[1],b=in[2],c=in[3],h=in[4];\n"
+      " ampk_err e={0,0}; int nt=0; int32_t *hist=(int32_t*)(void*)p; used=16; n-=32; out[1]=0;\n"
+      " switch(in[0]){\n"
+      " case 1:{ampk_tok_info *t=&m.tok; AMPK_MEMSET(&m,0,sizeof m); m.pi.meta=meta;\n"
+      "  if(n<512||a>sizeof tr)return 0; AMPK_MEMCPY(meta,p,512); AMPK_MEMCPY(sec,p+512,n-512);\n"
+      "  m.role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH]=scratch; m.role_size[AMPK_ROLE_TOKENIZER_SCRATCH]=sizeof scratch;\n"
+      "  out[1]=ampk_validate_tokenizer(&m.pi,sec,n-512,rb,sizeof rb,(uint8_t*)tr,a,t,&e);\n"
+      "  if(!out[1]){m.has_tok=1; ampk_tok_build_vocab_idx(t,(uint8_t*)vi,sizeof vi);\n"
+      "   if(t->trie_nodes>65536||t->vocab_idx_len>262144)return 0;\n"
+      "   emit(&t->has_user_defined,4); emit(t->byte_tok,sizeof t->byte_tok); emit(&t->trie_nodes,4);\n"
+      "   emit(tr,16*t->trie_nodes); emit(&t->vocab_idx_len,4); emit(vi,4*t->vocab_idx_len);} break;}\n"
+      " case 2:{const uint8_t *ptr=0; size_t len=999; out[1]=ampk_token_bytes(&m,(int32_t)a,&ptr,&len);\n"
+      "  uint32_t span[]={ptr?(uint32_t)(ptr-sec):UINT32_MAX,(uint32_t)len}; emit(span,8); break;}\n"
+      " case 3:{int32_t count=-777,cap=(int32_t)b; uint32_t bytes=cap>0?4*b:16;\n"
+      "  if(cap>65536)return 0; AMPK_MEMSET(ids,0x55,bytes);\n"
+      "  out[1]=ampk_tokenize(&m,c==1?NULL:c==2?(uint8_t*)ids:p,n,a,cap>0?ids:NULL,cap,&count,&e);\n"
+      "  emit(&count,4); emit(ids,bytes); break;}\n"
+      " case 4:m.tok.family=a; out[1]=ampk_whisper_parse_meta(b==1?NULL:&m,b==2?NULL:p,n,&e);\n"
+      "  emit(&m.wm,sizeof m.wm); break;\n"
+      " case 5:{if(in[5]==1){union{uint32_t u;int i;}al={h};\n"
+      "   out[1]=ampk_whisper_grammar_step(&m.wm,a,(int32_t)b,c,&al.u,&al.i); emit(&al.u,4); emit(&al.i,4);}\n"
+      "  else{nt=(int)in[6]; out[1]=ampk_whisper_grammar_step(&m.wm,a,(int32_t)b,c,&h,&nt); emit(&h,4); emit(&nt,4);}\n"
+      "  break;}\n"
+      " case 6:{if(a>n/4)return 0; out[1]=ampk_whisper_grammar_state(&m.wm,hist,a,&h,&nt); emit(&h,4); emit(&nt,4);\n"
+      "  int r=ampk_whisper_grammar_accept(&m.wm,hist,a,hist+a,n/4-a); emit(&r,4); break;}\n"
+      " case 7:if(a>(sizeof scores-n)/4)return 0; AMPK_MEMCPY(scores+a,p,n); break;\n"
+      " case 8:{uint32_t mode=in[7],bytes=(a+7)/8; if(a>262144)return 0; AMPK_MEMCPY(meta+AMPK_M_VOCAB,&a,4);\n"
+      "  m.wm.vocab=a; m.wm.first_ts=b; m.wm.eot=c; m.wm.blank=h; m.wm.suppress_nst=mode==1; m.wm.valid=mode!=3;\n"
+      "  m.wpg_tent=(ampk_wpg_cache){n/4,in[5],3,in[6],0,in[5]!=0};\n"
+      "  m.role_ptr[AMPK_ROLE_TOKEN_HISTORY]=p; m.role_ptr[AMPK_ROLE_LOGITS_OUT]=(uint8_t*)scores;\n"
+      "  m.role_ptr[AMPK_ROLE_LOGIT_MASK]=mode==2?NULL:mask; AMPK_MEMSET(mask,0xcc,bytes);\n"
+      "  out[1]=ampk_exec_logit_rules(&m,n/4); emit(mask,bytes); break;}\n"
+      " default:return 0;}\n"
+      " out[2]=e.code; out[3]=used;\n"
+      " if(e.message){const char *s=e.message; while(*s)++s; emit(e.message,s-e.message);}\n"
+      " return out[0]=used;}\n"
+      "#ifndef __wasm__\n#include <stdio.h>\n"
+      "int main(int argc,char **argv){if(argc!=3)return 1; FILE *f=fopen(argv[1],\"rb\"),*g=fopen(argv[2],\"wb\");\n"
+      " if(!f||!g)return 2; uint32_t n; while(fread(&n,4,1,f)){\n"
+      "  if(n<32||n>sizeof in||fread(in,1,n,f)!=n)return 3; uint32_t k=invoke(n);\n"
+      "  if(!k||fwrite(out,1,k,g)!=k)return 4;} return ferror(f)||fclose(f)||fclose(g);}\n#endif\n")))

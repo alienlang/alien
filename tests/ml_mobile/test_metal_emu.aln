@@ -169,6 +169,7 @@
          (b (if (and (car co) (fx= (at (car e10r) 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
                                                    "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj
+                                                   (tc/wt-obj "tok" (tc/host-alien-target) dir)
                                                    (tc/view-obj (tc/host-alien-target) dir)
                                                    (tc/layout-obj (input-of "open-native")
                                                                   (tc/host-alien-target) dir))

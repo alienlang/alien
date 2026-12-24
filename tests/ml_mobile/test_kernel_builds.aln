@@ -18,6 +18,7 @@
 (import test_fp_symbols :as fp)
 (import str :as s)
 (import mlm_test_common :as tc)
+(import mlm_wt :as wt)
 
 ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
 (def- units () -> (list (pair str str))
@@ -59,6 +60,7 @@
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))
+        (cons "tok-fixtures" (list "tests/ml_mobile/test_tokenizer.aln"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
@@ -1211,8 +1213,7 @@
       (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
       (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
              (objs (wasm-objs (units) dir))
-             (leaves (list (tc/view-obj "wasm32-none" dir)
-                           (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
+             (leaves (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir t))
              (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
              (c0 (wasm-compile-var cl flags nil nil (units) objs))
              (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
@@ -1598,11 +1599,11 @@
              1))))
 
 ;; Compile freestanding AArch64 units (-fPIC), link 5 stripped shared libraries with ld.lld, and gate sizes.
-;; Charge all portable Alien-S objects (open, metal, host and PLAN geometry) strictly to core.
+;; Whisper is speech-only. Text and vision use all other portable leaves.
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((fdir (cat dir "/fp_fs")) (_mk (sh/mkdir-p fdir))
          (fsr (tc/build-fs-core-pair (input-of "open-native") (input-of "metal-native") "aarch64-linux" fdir))
-         (fsobjs (tc/fs-core-objs fdir))
+         (fsobjs (tc/fs-core-objs fdir)) (base (tc/text-native-objs fdir))
          (e10r (if (fx= (at fsr 0) 0) (tc/build-e10-leaves "aarch64-none" "shipping" fdir) (cons fsr nil)))
          (e10 (cdr e10r)) (fus (fp-units (units)))
          (objs (fp-objs cl fus dir)) (tobjs (fp-objs cl (text-units fus) dir))
@@ -1613,9 +1614,9 @@
     (if (or (not (fx= (at (car e10r) 0) 0)) (null objs) (null tobjs) (null sobjs) (null vobjs) (null kobjs))
       (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
       (let ((l (tc/fp-link-a64 lld so fsobjs e10 "full" objs))
-            (tl (tc/fp-link-a64 lld tso fsobjs e10 "text" tobjs))
+            (tl (tc/fp-link-a64 lld tso base e10 "text" tobjs))
             (sl (tc/fp-link-a64 lld sso fsobjs e10 "speech" sobjs))
-            (vl (tc/fp-link-a64 lld vso fsobjs e10 "vision" vobjs))
+            (vl (tc/fp-link-a64 lld vso base e10 "vision" vobjs))
             (kl (tc/fp-link-a64 lld kso nil e10 "kernels" kobjs)))
         (if (and (fx= (at l 0) 0) (fx= (at tl 0) 0) (fx= (at sl 0) 0) (fx= (at vl 0) 0) (fx= (at kl 0) 0))
           (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes tso) (file-bytes sso)
@@ -1860,17 +1861,18 @@
          (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag
              "-kernels-stripped.wasm"))))
          (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"
-                      (tc/view-obj "wasm32-none" dir) (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
+         (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"))
+         (wbase (append flags (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
+         (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
          (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (units))
          (vo (wasm-objs-tag (vision-units us) dir tag)) (to (wasm-objs-tag (text-units us) dir tag))
          (so (wasm-objs-tag (speech-units us) dir tag)) (ko (wasm-objs-tag (kernel-units us) dir tag))
          (vls (tc/fp-link-wasm wbase (append (wasm-vision-exports) tier-exps) vws vo e10 "vision"))
-         (ls (tc/fp-link-wasm wbase (append (wasm-exports) tier-exps) ws (wasm-objs-tag us dir tag) e10 "full"))
+         (ls (tc/fp-link-wasm wspeech (append (wasm-exports) tier-exps) ws (wasm-objs-tag us dir tag) e10 "full"))
          (tls (tc/fp-link-wasm wbase (append (wasm-text-exports) tier-exps) tws to e10 "text"))
-         (sls (tc/fp-link-wasm wbase (append (wasm-speech-exports) tier-exps) sws so e10 "speech"))
+         (sls (tc/fp-link-wasm wspeech (append (wasm-speech-exports) tier-exps) sws so e10 "speech"))
          (kex (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps)))
-         (kls (tc/fp-link-wasm wbase kex kws ko e10 "kernels")))
+         (kls (tc/fp-link-wasm flags kex kws ko e10 "kernels")))
     (if (and (fx= (at ls 0) 0) (fx= (at tls 0) 0) (fx= (at sls 0) 0) (fx= (at vls 0) 0) (fx= (at kls 0) 0))
       (gate-footprint label (file-bytes kws) (file-bytes tws) (file-bytes sws) (file-bytes vws) (file-bytes ws))
       (progn (print-err (cat "[FAIL] footprint " (cat label (cat " link: " (cat (at ls 2) (cat (at tls 2) (cat (at sls
@@ -1956,7 +1958,7 @@
                           (fx+ (run-a64-audit opts dir) (run-x64-audit opts dir)))
                      (fx+ (fx+ (run-wasm dir) (run-footprint dir))
                           (fx+ (fx+ (run-fenv-native dir) (run-a64-tests dir))
-                               (fp/audit dir)))))
+                               (fx+ (fp/audit dir) (wt/run dir full (input-of "tok-fixtures")))))))
          (fails (fails-of total))
          (skips (skips-of total)))
     (cond

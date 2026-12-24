@@ -416,9 +416,8 @@
              (ws (cat dir "/ampk_text_simd128.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
-             (lbase (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                          (tc/view-obj "wasm32-none" dir)
-                          (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
+             (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
+                            (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
              (e10r (let ((ce (cdr c-w)))
                      (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
              (e10w (cdr e10r))

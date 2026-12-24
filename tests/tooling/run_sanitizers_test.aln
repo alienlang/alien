@@ -142,9 +142,10 @@
   (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/vision_harness.c")))
 
 ;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
-(def- mlm-tok-srcs () -> (list str)
+(def- mlm-tok-srcs ((wd str)) -> (list str)
   (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_bridge.c"
-      "tests/ml_mobile/harness_hosted.c"))
+        "tests/ml_mobile/harness_hosted.c" (sh/path-join wd "mlm_ampk_view_s.o")
+        (sh/path-join wd "mlm_tok_native.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
 (def- dbm-host-target () -> str !exec
@@ -765,15 +766,17 @@
 (def- run-phase ((specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
   (report (sh/run-parallel (san-jobs (cdr (sys-argv))) specs) (no-wants specs nil) 0))
 
-;; Bound both compilation and execution on shared hosts without increasing the existing default.
-(def- san-jobs ((args (list str))) -> i64
+;; Bound both compilation and execution on shared hosts via --jobs or SANITIZER_JOBS without increasing the default.
+(def- san-jobs ((args (list str))) -> i64 !exec
   (cond
-    ((null args) 16)
+    ((null args)
+     (let ((n (s/parse-pos-int (sh/getenv-or "SANITIZER_JOBS" "16"))))
+       (if (or (null n) (fx> n 16)) 16 n)))
     ((not (equal (car args) "--jobs")) (san-jobs (cdr args)))
     (t (let ((n (if (null (cdr args)) nil (s/parse-pos-int (cadr args)))))
          (cond ((null n) (error "--jobs needs a positive integer")) ((fx> n 16) 16) (t n))))))
 
-;; Link each runtime harness with the core and FP/SIMD leaves shared across sanitizer tiers,
+;; Link each runtime harness with the core, WT, and FP/SIMD leaves shared across sanitizer tiers,
 ;; mlm_<stem>.o and the tier's FP-environment, DotProd and I8MM objects.
 (def- mlm-native-link-job ((wd str) (t0 Tier) (stem str) (defs (list str)) (srcs (list str))) -> any (!io !exec)
   (vec (cat (tier-name t0) " ml_mobile " stem " build")
@@ -787,6 +790,8 @@
                                                      (sh/path-join wd "mlm_metal_meta_native.o")
                                                      (sh/path-join wd "mlm_metal_e3_native.o")
                                                      (sh/path-join wd "mlm_host_e3_native.o")
+                                                     (sh/path-join wd "mlm_tok_native.o")
+                                                     (sh/path-join wd "mlm_whisper_native.o")
                                                      (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
                                                      (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                                      "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
@@ -822,10 +827,9 @@
                                     "-pthread" "-lm" "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
-                              (append (tier-base t0) (mlm-flags) (mlm-isa "") (mlm-tok-srcs)
-                                      (list (sh/path-join wd "mlm_rt_tok_harness.o")
-                                            (sh/path-join wd "mlm_ampk_view_s.o")
-                                            "-pthread" "-lm" "-o" (art wd t0 "ampk_tok_harness")))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs wd)
+                                  (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
+                                  "ampk_tok_harness"))))))
                               nil nil 300)
                    (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1"
                        "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
@@ -894,12 +898,18 @@
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_view_s.o build"
                                                        "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src"
                                                        "mlm_ampk_view_s.o")
+                               (cons (mlm-fs-leaf-spec wd "ml_mobile tok_native.o build"
+                                                       "lib/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src"
+                                                       "mlm_tok_native.o")
+                               (cons (mlm-fs-leaf-spec wd "ml_mobile whisper_native.o build"
+                                                       "lib/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
+                                                       "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
                                (append (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

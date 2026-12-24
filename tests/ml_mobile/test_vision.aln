@@ -1154,20 +1154,18 @@
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
-                    "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+                            "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-                                "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+                            "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-                                "ext/ml_mobile/ampk_run.c"
-                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c"
-                                (input-of "a64-bridge") (input-of "nolibc")))
+                            "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                            "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r)
-                                          (list alno (tc/view-obj "aarch64-linux" dir)
-                                                (tc/layout-obj (input-of "open-native") "aarch64-linux" dir)
-                                                dp i8 fenv "-o" bin))))
+                                          (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
+                                          (list alno dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-DAMPK_SPEECH_STRONG=1"
                                                                         "-DAMPK_VISION_STRONG=1"
@@ -1277,12 +1275,13 @@
                  (tc/build-e10-leaves-pfx "wasm32-none" "shipping" dir "viw32_"))))
     (if (or (null os) (not (fx= (at (car e10r) 0) 0)))
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
-      (let* ((e10 (cdr e10r)) (view (tc/view-obj "wasm32-none" dir))
-             (e-t (cons (tc/layout-obj (input-of "open-native") "wasm32-none" dir) (tc/e10-prof-objs e10 "text")))
+      (let* ((e10 (cdr e10r))
+             (leaves (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))
+             (e-t (tc/e10-prof-objs e10 "text"))
              (e-vi (list (nth 3 e10)))
-             (bo (cons view (append (at-l os 0) e-t))) (ro (cons view (append (at-l os 1) e-t)))
+             (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
-             (ao (at-l os 4)) (so (at-l os 5))
+             (ao (at-l os 4)) (so (cons (tc/wt-obj "whisper" "wasm32-none" dir) (at-l os 5)))
              (vo (append (at-l os 6) e-vi)) (wo (at-l os 7))
              (full (append bo (append ao (append so vo))))
              (rel-full (append ro (append ao (append so vo))))
