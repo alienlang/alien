@@ -146,12 +146,24 @@
     (if (fx>= i n) out
       (windowed0 (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))) x w (fx+ i 1) n)))
 
-  ;; Branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing for validated PCM samples |x[i]| < 2^51 (zero fixnum
-  ;; boxing/imul/jo, out at param #0 for zero PWF checks, single-exit for #505 BCE).
-  (def- windowed-pcm! ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Scalar tail for branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing (|x[i]| < 2^51, zero bare u64).
+  (def- windowed-pcm-tail! ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((v (f64- (bits->f64 (u64+ (u64 (i64-vec-ref x i)) 4843621399236968448)) 6755399441055744.0)))
-        (windowed-pcm! (f64-vec-set out i (f64* v (f64-vec-ref w i))) x w (fx+ i 1) n))))
+      (let ((v (f64- (bits->f64 (u64+ (i64-vec-ref x i) 4843621399236968448)) 6755399441055744.0)))
+        (windowed-pcm-tail! (f64-vec-set out i (f64* v (f64-vec-ref w i))) x w (fx+ i 1) n))))
+
+  ;; 4x-unrolled branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing for validated PCM samples |x[i]| < 2^51
+  ;; (out at param #0 for zero PWF checks, single-exit stride-4 for #505 BCE, zero bare u64).
+  (def- windowed-pcm! ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n4 i64)) -> !f64-vec
+    (if (fx>= i n4) out
+      (let* ((v0 (f64- (bits->f64 (u64+ (i64-vec-ref x i) 4843621399236968448)) 6755399441055744.0))
+             (v1 (f64- (bits->f64 (u64+ (i64-vec-ref x (fx+ i 1)) 4843621399236968448)) 6755399441055744.0))
+             (v2 (f64- (bits->f64 (u64+ (i64-vec-ref x (fx+ i 2)) 4843621399236968448)) 6755399441055744.0))
+             (v3 (f64- (bits->f64 (u64+ (i64-vec-ref x (fx+ i 3)) 4843621399236968448)) 6755399441055744.0))
+             ((o0 !f64-vec) (f64-vec-set out i (f64* v0 (f64-vec-ref w i))))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 1) (f64* v1 (f64-vec-ref w (fx+ i 1)))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 2) (f64* v2 (f64-vec-ref w (fx+ i 2))))))
+        (windowed-pcm! (f64-vec-set o2 (fx+ i 3) (f64* v3 (f64-vec-ref w (fx+ i 3)))) x w (fx+ i 4) n4))))
 
   ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills, out at param #0).
   (def- windowed ((out !f64-vec) (x &i64-vec) (off i64) (w f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -227,7 +239,9 @@
   (def window-into-pcm ((x &i64-vec) (w f64-vec) (y !f64-vec) (n i64)) -> !f64-vec
     (if (or (fx<= n 0) (fx> n (len x)) (fx> n (len w)) (fx> n (len y)))
       y
-      (windowed-pcm! y x w 0 n)))
+      (let* ((n4 (fxand n -4))
+             ((y1 !f64-vec) (windowed-pcm! y x w 0 n4)))
+        (windowed-pcm-tail! y1 x w n4 n))))
 
   ;; Copies the first ord entries of es into dst[0 .. ord) when Levinson-Durbin exits before max order.
   (def- f64-prefix ((es &f64-vec) (i i64) (ord i64) (dst !f64-vec)) -> f64-vec

@@ -47,10 +47,10 @@
             (__r1 (u64-xor __c (u64-and (u64-xor __lo __c) __mhi))))
        (u64-xor __r1 (u64-and (u64-xor __hi __r1) __mlo))))
 
-  ;; Unboxed 64-bit 4-lane 16-bit SWAR libpng signed-magnitude byte cost min(d, 256-d) for lanes d in [0..255].
-  (defmacro swar-abs4-u64 (d)
+  ;; Unboxed 64-bit 4-lane 16-bit SWAR libpng signed-magnitude byte cost min(d, 256-d) given hoisted s80 = 0x0080008000800080.
+  (defmacro swar-abs4-u64 (d s80)
     `(let* ((__d ,d)
-            (__s (u64-and __d 36029346783166592))
+            (__s (u64-and __d ,s80))
             (__s7 (u64-shr __s 7))
             (__sm (u64- (u64-shl __s 1) __s7)))
        (u64+ (u64-xor __d __sm) __s7)))
@@ -127,38 +127,34 @@
              (c (if (fx<= d 128) d (fx- 256 d))))
         (cost-prefix cb (fx+ i 1) n (fx+ acc c)))))
 
-  ;; Unified 8-param leaf 8-byte SWAR Paeth into L1 scratch cb[0..rb) for ALL bpp in 1..8 (single SWAR expansion for compact Wasm32).
-  ;; When rem < 0 runs fixed-filter mode (no cost/abort); when rem >= 0 computes fused cost with early abort and sets cb[rb] = 4/0.
-  (def- paeth-swar8-go ((cb !u8-vec) (cur u8-vec) (prev u8-vec) (i i64) (rb i64)
-                        (coff i64) (pb i64) (rem i64)) -> !u8-vec
-    (let ((poff (fxshr pb 4))
-          (bpp (fxand pb 15)))
+  ;; 6-param zero-TLS-spill leaf 8-byte SWAR Paeth with fused cost & early abort for flat storage (cur == prev == bytes,
+  ;; poff == coff - rb; single SWAR expansion keeps Wasm32 compact; writes cb[rb] = 4 on win, else 0).
+  (def- paeth-swar8-flat ((cb !u8-vec) (bytes u8-vec) (i i64) (rb i64) (cbpp i64) (rem i64)) -> !u8-vec
+    (let ((coff (fxshr cbpp 4))
+          (bpp (fxand cbpp 15)))
       (if (fx> (fx+ i 8) rb)
-        (if (fx< rem 0)
-          (paeth-gen-cb cb cur coff prev poff i rb bpp)
-          (paeth-gen-cost cb cur coff prev poff i rb bpp rem))
+        (paeth-gen-cost cb bytes coff bytes (fx- coff rb) i rb bpp rem)
         (let* ((ci (fx+ coff i))
-               (pi (fx+ poff i))
-               (a8 (u8-vec-u64-at cur (fx- ci bpp)))
-               (b8 (u8-vec-u64-at prev pi))
-               (c8 (u8-vec-u64-at prev (fx- pi bpp)))
+               (pi (fx- ci rb))
+               (a8 (u8-vec-u64-at bytes (fx- ci bpp)))
+               (b8 (u8-vec-u64-at bytes pi))
+               (c8 (u8-vec-u64-at bytes (fx- pi bpp)))
                (m8 71777214294589695)
                (b256 72058693566333184)
                (ms (u64-shl b256 7))
                (pe (swar-paeth4-u64 (u64-and a8 m8) (u64-and b8 m8) (u64-and c8 m8) ms))
                (po (swar-paeth4-u64 (u64-and (u64-shr a8 8) m8) (u64-and (u64-shr b8 8) m8) (u64-and (u64-shr c8 8) m8) ms))
-               (x8 (u8-vec-u64-at cur ci))
+               (x8 (u8-vec-u64-at bytes ci))
                (de (u64-and (u64- (u64-or (u64-and x8 m8) b256) pe) m8))
                (do (u64-and (u64- (u64-or (u64-and (u64-shr x8 8) m8) b256) po) m8))
-               ((c1 !u8-vec) (u8-vec-set-u64 cb i (u64-or de (u64-shl do 8)))))
-          (if (fx< rem 0)
-            (paeth-swar8-go c1 cur prev (fx+ i 8) rb coff pb -1)
-            (let* ((csum (u64+ (swar-abs4-u64 de) (swar-abs4-u64 do)))
-                   (step (u64-fx (u64-shr (u64* csum 281479271743489) 48) 2047))
-                   (rem1 (fx- rem step)))
-              (if (fx<= rem1 0)
-                (u8-vec-set c1 rb 0)
-                (paeth-swar8-go c1 cur prev (fx+ i 8) rb coff pb rem1))))))))
+               ((c1 !u8-vec) (u8-vec-set-u64 cb i (u64-or de (u64-shl do 8))))
+               (s80 (u64-shr b256 1))
+               (csum (u64+ (swar-abs4-u64 de s80) (swar-abs4-u64 do s80)))
+               (step (u64-fx (u64-shr (u64* csum 281479271743489) 48) 2047))
+               (rem1 (fx- rem step)))
+          (if (fx<= rem1 0)
+            (u8-vec-set c1 rb 0)
+            (paeth-swar8-flat c1 bytes (fx+ i 8) rb cbpp rem1))))))
 
   ;; Writes filter 4 (Paeth) scalar tail [i, n) into cb[i..] for any bpp (has-prev = t).
   (def- paeth-gen-cb ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
@@ -172,16 +168,14 @@
              (d (fxand (fx- x (paeth-inl a b c)) 255)))
         (paeth-gen-cb (u8-vec-set cb i d) cur coff prev poff (fx+ i 1) n bpp))))
 
-  ;; Dispatches fixed filter 4 (Paeth) into L1 scratch cb[0..rb) via leaf 8-byte SWAR + scalar tail.
+  ;; Dispatches fixed filter 4 (Paeth) into L1 scratch cb[0..rb) (flat uses 6-param leaf, else scalar).
   (def- fill-paeth-cb ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
                        (rb i64) (bpp i64)) -> !u8-vec
     (let* ((lim (if (fx< bpp rb) bpp rb))
            ((c1 !u8-vec) (paeth-prefix cb cur coff prev poff 0 lim)))
-      (cond
-        ((fx>= lim rb) c1)
-        ((and (fx>= (fx- rb lim) 8) (fx<= bpp 15))
-         (paeth-swar8-go c1 cur prev lim rb coff (fxor (fxshl poff 4) bpp) -1))
-        (t (paeth-gen-cb c1 cur coff prev poff lim rb bpp)))))
+      (if (fx>= lim rb)
+        c1
+        (paeth-gen-cb c1 cur coff prev poff lim rb bpp))))
 
   ;; Writes filter 4 (Paeth) scalar tail [i, rb) into cb with fused cost; writes cb[rb] = 4 on win (rem > 0), else 0.
   (def- paeth-gen-cost ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
@@ -199,15 +193,15 @@
 
   ;; Dispatches filter 4 (Paeth) into cb[0..rb) with fused cost and early abort against budget bc; sets cb[rb] = 4 on win.
   (def- fill-paeth-cost ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
-                         (rb i64) (bpp i64) (bc i64)) -> !u8-vec
+                         (rb i64) (bpp i64) (bc i64) (flat? bool)) -> !u8-vec
     (let* ((lim (if (fx< bpp rb) bpp rb))
            ((c1 !u8-vec) (paeth-prefix cb cur coff prev poff 0 lim))
            (r1 (fx- bc (cost-prefix c1 0 lim 0))))
       (cond
         ((fx<= r1 0) (u8-vec-set c1 rb 0))
         ((fx>= lim rb) (u8-vec-set c1 rb 4))
-        ((and (fx>= (fx- rb lim) 8) (fx<= bpp 15))
-         (paeth-swar8-go c1 cur prev lim rb coff (fxor (fxshl poff 4) bpp) r1))
+        ((and flat? (fx>= (fx- rb lim) 8) (fx<= bpp 15))
+         (paeth-swar8-flat c1 cur lim rb (fxor (fxshl coff 4) bpp) r1))
         (t (paeth-gen-cost c1 cur coff prev poff lim rb bpp r1)))))
 
   ;; Copies n bytes from borrowed src[off..off+n) into affine strbuf sb via 4x8-byte u64 transfers with 8/4/1 tail.
@@ -292,7 +286,7 @@
                          ((s2 !strbuf) (if (fx= bft 0) (push-u8-row s1 cur coff 0 rb) (push-u8-row s1 bb 0 0 rb))))
                     (filter-adaptive-rows s2 bytes chunks crows rb bpp bb cb3 sc3 zero (fx+ y 1) h 0 0 0))))))
           (t
-           (let (((cb4 !u8-vec) (fill-paeth-cost cb cur coff prev poff rb bpp bc)))
+           (let (((cb4 !u8-vec) (fill-paeth-cost cb cur coff prev poff rb bpp bc (fx= crows 0))))
              (if (fx= (u8-vec-ref cb4 rb) 4)
                (filter-adaptive-rows (push-u8-row (strbuf-push-byte! sb 4) cb4 0 0 rb)
                                      bytes chunks crows rb bpp cb4 bb sc zero (fx+ y 1) h 0 0 0)
