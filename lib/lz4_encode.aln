@@ -1,6 +1,6 @@
 ;;; Fast greedy LZ4 block encoder with 0-copy-freeze !u8-vec output, single-container L1-resident
 ;;; 4096-entry 12-bit 5-byte u16 hash table (exact liblz4 LZ4_hash5 ratio), 100% inlined into
-;;; enter-scan-fast! for full uiv2 unboxing and inline 0..32B literals & 4..31B forward matches.
+;;; enter-scan-fast! for full uiv2 unboxing and inline 0..32B literals & 4..63B forward matches.
 (module lz4_encode
   (export encode)
   (import result :as res)
@@ -88,8 +88,8 @@
            ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx- tb 8) op)))
       (u8-vec-set-u32 b3 (fx- tb 4) d)))
 
-  ;; Inline 32-byte XOR+CTZ forward match extension reusing already-computed x0 = s[ref..+8) ^ s[ip..+8).
-  (defmacro ext-in32 (s ref ip x0)
+  ;; Inline 64-byte XOR+CTZ forward match extension reusing already-computed x0 = s[ref..+8) ^ s[ip..+8).
+  (defmacro ext-in64 (s ref ip x0)
     `(if (not (u64= ,x0 0))
        (fx- (ctz-byte ,x0) 4)
        (let ((x1# (u64-xor (bytes-u64-at ,s (fx+ ,ref 8)) (bytes-u64-at ,s (fx+ ,ip 8)))))
@@ -99,10 +99,22 @@
              (if (not (u64= x2# 0))
                (fx+ 12 (ctz-byte x2#))
                (let ((x3# (u64-xor (bytes-u64-at ,s (fx+ ,ref 24)) (bytes-u64-at ,s (fx+ ,ip 24)))))
-                 (if (not (u64= x3# 0)) (fx+ 20 (ctz-byte x3#)) -1))))))))
+                 (if (not (u64= x3# 0))
+                   (fx+ 20 (ctz-byte x3#))
+                   (let ((x4# (u64-xor (bytes-u64-at ,s (fx+ ,ref 32)) (bytes-u64-at ,s (fx+ ,ip 32)))))
+                     (if (not (u64= x4# 0))
+                       (fx+ 28 (ctz-byte x4#))
+                       (let ((x5# (u64-xor (bytes-u64-at ,s (fx+ ,ref 40)) (bytes-u64-at ,s (fx+ ,ip 40)))))
+                         (if (not (u64= x5# 0))
+                           (fx+ 36 (ctz-byte x5#))
+                           (let ((x6# (u64-xor (bytes-u64-at ,s (fx+ ,ref 48)) (bytes-u64-at ,s (fx+ ,ip 48)))))
+                             (if (not (u64= x6# 0))
+                               (fx+ 44 (ctz-byte x6#))
+                               (let ((x7# (u64-xor (bytes-u64-at ,s (fx+ ,ref 56)) (bytes-u64-at ,s (fx+ ,ip 56)))))
+                                 (if (not (u64= x7# 0)) (fx+ 52 (ctz-byte x7#)) -1))))))))))))))))
 
   ;; Leaf call-free PWF-hoisted greedy LZ4 encoder over single unified !u8-vec buf (100% inlined into enter-scan-fast! -> full uiv2!).
-  ;; 8 KiB (4096-entry 12-bit LZ4_hash5) u16 hash table at [tbase..tbase+8192), inline 0..32B lits & 4..31B forward matches!
+  ;; 8 KiB (4096-entry 12-bit LZ4_hash5) u16 hash table at [tbase..tbase+8192), inline 0..32B lits & 4..63B forward matches!
   (def- scan-fast! ((s str) (ip i64) (anchor i64) (snb i64) (flim i64) (tbase i64) (op i64) (buf !u8-vec)) -> !u8-vec
     (if (or (fx< ip 0) (fx> ip flim))
       (exit-enc! buf ip anchor op 0)
@@ -121,7 +133,7 @@
                               (back s (fx- ip 1) (fx- ref 1) anchor)
                               ip))
                      (lits (fx- start anchor))
-                     (raw-ex (ext-in32 s ref ip x0))
+                     (raw-ex (ext-in64 s ref ip x0))
                      (extra (fx+ raw-ex (fx- ip start)))
                      (olim (fx- tbase 128)))
                 (if (or (fx< raw-ex 0) (fx>= extra 270) (fx> lits 32) (fx< op 0) (fx> op olim) (fx< anchor 0) (fx> anchor flim))
@@ -152,17 +164,17 @@
                              ((b5 !u8-vec) (u8-vec-set-u16 b4 toff2 (fxand hp 65535))))
                         (scan-fast! s mend mend 64 flim tbase op-n b5))))))))))))
 
-  ;; Non-recursive entry wrapper proving full ipa-ub & f60 bounds on s (flim <= len-37) and buf (tbase <= len-8192).
+  ;; Non-recursive entry wrapper proving full ipa-ub & f60 bounds on s (flim <= len-69) and buf (tbase <= len-8192).
   (def- enter-scan-fast! ((s str) (ip i64) (anchor i64) (flim i64) (tbase i64) (op i64) (buf !u8-vec)) -> !u8-vec
     (let ((sn (len s)) (un (u8-vec-len buf)))
-      (if (and (fx>= sn 37) (fx>= un 8320)
-               (fx>= flim 0) (fx< flim 268435456) (fx<= flim (fx- sn 37))
+      (if (and (fx>= sn 69) (fx>= un 8320)
+               (fx>= flim 0) (fx< flim 268435456) (fx<= flim (fx- sn 69))
                (fx>= tbase 128) (fx< tbase 268435456) (fx<= tbase (fx- un 8192))
                (fx>= ip 0) (fx<= ip flim) (fx>= anchor 0) (fx<= anchor flim) (fx>= op 0) (fx<= op (fx- tbase 128)))
         (scan-fast! s ip anchor 64 flim tbase op buf)
         (exit-enc! buf ip anchor op 0))))
 
-  ;; Non-recursive cold-match emitter (lits > 32, extra >= 270, forward match >= 32 B, or tail): stores (mend, tot) in
+  ;; Non-recursive cold-match emitter (lits > 32, extra >= 270, forward match >= 64 B, or tail): stores (mend, tot) in
   ;; buf[tb2-16..tb2-8) or returns empty !u8-vec on 64 MiB limit so scan-outer stays strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- emit-cold-step! ((s str) (ip i64) (ref i64) (d i64) (anchor i64) (mlim i64) (slim i64)
                          (op i64) (buf !u8-vec)) -> !u8-vec
@@ -250,4 +262,4 @@
          (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 8)))
                         (b/min-size 16777216 (fx+ 64 (fx+ (fxshr n 1) (fxshr n 3))))))
                 ((buf0 !u8-vec) (u8-vec-make (fx+ init 8320) 0)))
-           (scan-outer s 1 0 (fx- n 5) (fx- n 12) (fx- n 37) 0 buf0)))))))
+           (scan-outer s 1 0 (fx- n 5) (fx- n 12) (fx- n 69) 0 buf0)))))))
