@@ -684,7 +684,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   written since `sub rsp` allocated them, by any load, `pop` or `lock xadd`/`xchg`/`cmpxchg` and on any
   path, load through a SIB or unknown-offset frame address, or load its caller's frame above the return
   address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is the
-  integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2516), whose
+  integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2514), whose
   8-byte load of a high lane runs past the end of the staged 16-byte vector: its next instruction must be a
   `shl` that discards every such byte, and an ALU instruction must rewrite the flags (whose `CF`, and the
   `OF` a multi-bit shift leaves undefined, may hold such a bit) before anything reads them or control leaves

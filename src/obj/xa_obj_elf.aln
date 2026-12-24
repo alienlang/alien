@@ -612,7 +612,7 @@
          16)
         ((or (and (fx>= n 5) (string-eq-at nm 0 "xstr_"))
              (and (fx>= n 8) (or (string-eq-at nm 0 "xbx_dfk_") (string-eq-at nm 0 "xba_dfk_") (string-eq-at nm 0 "m4b_msg_")))
-             (and (fx>= n 9) (or (string-eq-at nm 0 "xbx_df64_") (string-eq-at nm 0 "xba_df64_") (string-eq-at nm 0 "xbx_vb16_")))
+             (and (fx>= n 9) (or (string-eq-at nm 0 "xbx_df64_") (string-eq-at nm 0 "xba_df64_") (string-eq-at nm 0 "xbx_vb16_") (string-eq-at nm 0 "xbx_f32k_")))
              (and (fx>= n 10) (string-eq-at nm 0 "a64_d_msg_"))
              (equal nm "rt_str_empty")) 8)
         ((and (fx>= n 7) (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_"))) 2)
@@ -719,6 +719,9 @@
                  ((and (fx= b2 137) (or (fx= b3 72) (fx= b3 76))) -8)
                  ((and (fx= b2 111) (fx= b3 15) (fx>= off 4)
                        (or (fx= (byte ts (fx- off 4)) 243) (and (fx>= off 5) (fx= (byte ts (fx- off 4)) 68) (fx= (byte ts (fx- off 5)) 243)))) 16)
+                 ((and (or (fx= b2 24) (fx= b2 25)) (fx= b3 125) (fx>= off 5)
+                       (let ((b4 (byte ts (fx- off 4)))) (or (fx= b4 98) (fx= b4 226))) (fx= (byte ts (fx- off 5)) 196))
+                  (if (fx= b2 24) 4 8))
                  (t 0)))))
       ((fx= d 1) 1)
       (t (let ((w (if (fx= d 9) 1 d)))
@@ -2542,7 +2545,7 @@
       161 162 164 165 166 167 171 172 173 174 175 176 212 213 214 215 216 225 226
       249 250 251 252 253 254 255 256 257 258 259 260 264 265 268 269 270 271 272 273 274 275 276 277 278
       289 290 321 322 323 324 325 358 359 360 366 367 368 369 370 387
-      393 394 395 398 399 400 401 402 403 404 406 407 408 409 419) t)
+      393 394 395 398 399 400 401 402 403 404 406 407 408 409 419 420) t)
     (else nil)))
 
 ;; True when MIR opcode `op` is a pure non-XMM GPR/control/padding/debug op safe inside an AVX-128 block.
@@ -2560,7 +2563,7 @@
     (cond
       ((xa-avx-non-xmm-op-p op) 0)
       ((fx= op 105) 0)
-      ((case op ((81 95 97 106 111 114 121 126 127 134 171 259 401 402) t) (else nil))
+      ((case op ((81 95 97 106 111 114 121 126 127 134 171 259 401 402 420) t) (else nil))
        (fxshl 1 (fx+ 16 (nth 1 ins))))
       ((case op ((96 98 107 115 122 128 151) t) (else nil)) (fxshl 1 (nth 3 ins)))
       ((case op ((133 152 164 165 166 167 173 209 214 225 226 253 254 255 256 265 274 275 320 323 360) t) (else nil))

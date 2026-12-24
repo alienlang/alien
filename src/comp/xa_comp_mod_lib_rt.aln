@@ -1022,7 +1022,7 @@
 ;; Collect undefined external symbols referenced by x86-64 code instructions.
 (def- xa-lrt-x64-exts-code (insts def-m seen acc)
   (if (null insts) (cons seen acc) (let* ((ins (car insts)) (op (if (pairp ins) (car ins) -1)) (lbl (cond
-                  ((or (fx= op 7) (fx= op 9) (fx= op 17)) (nth 1 ins)) ((or (fx= op 15) (fx= op 16) (fx= op 180)) (nth 2 ins))
+                  ((or (fx= op 7) (fx= op 9) (fx= op 17)) (nth 1 ins)) ((or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (nth 2 ins))
                   (t nil)))) (if (and (stringp lbl) (null (get def-m lbl)) (null (get seen lbl)))
         (xa-lrt-x64-exts-code (cdr insts) def-m (put seen lbl t) (cons lbl acc)) (xa-lrt-x64-exts-code (cdr insts) def-m seen acc)))))
 

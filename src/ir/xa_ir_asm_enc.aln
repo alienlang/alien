@@ -76,7 +76,7 @@
     (191 (xa-align-op-pad ins pos 31))
     (267 (xa-align-op-pad ins pos 63))
     ((59 60) (fx+ 2 (xa-reg-hi (nth 1 ins))))
-    ((70 71) 9)
+    ((70 71 420) 9)
     ((72 74) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     ((146 147) (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) 4 3) (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     (73 (fx+ 3 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
@@ -367,7 +367,7 @@
     (177 (xa-enc-gsbase-raw 1 (nth 1 ins) acc))
     (178 (xa-enc-gsbase-raw 3 (nth 1 ins) acc))
     (180 (xa-enc-movdqu-xrip-raw (nth 1 ins) (nth 2 ins) vaddr lbls acc))
-    (419 (xa-enc-vex-ym-op-raw ins acc))
+    (419 (xa-enc-vex-ym-op-raw ins acc)) (420 (xa-enc-vbcast-yrip-raw ins vaddr lbls acc))
     ;; minsd / maxsd xmm, xmm (F2 [REX] 0F 5D / 5F /r): dst = (dst < src) ? dst : src (resp. >), the AIR-L l.fmin / l.fmax.
     (184 (xa-enc-xx-raw 242 93 (nth 1 ins) (nth 2 ins) acc))
     (185 (xa-enc-xx-raw 242 95 (nth 1 ins) (nth 2 ins) acc))
@@ -1827,6 +1827,7 @@
     (16 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 139 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
     (17 (let ((lbl (nth 1 ins))) (xa-stream-enc-ripop 137 (nth 2 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
     (180 (let ((lbl (nth 2 ins))) (xa-stream-enc-movdqu-xrip (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (420 (xa-stream-enc-vbcast-yrip ins vaddr (if (numberp (nth 2 ins)) ltbl gtbl) acc))
     (6 (let ((lbl (nth 2 ins))) (xa-enc-jccs-raw (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
     (8 (let ((lbl (nth 1 ins))) (xa-enc-jmps-raw-to lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
     (47 (let ((lbl (nth 1 ins))) (xa-enc-inst-raw ins vaddr (if (numberp lbl) ltbl gtbl) acc)))
@@ -2641,8 +2642,9 @@
                 (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
                 (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code-gc (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr tc-r15-p win64-p roots-v)))
-        (180 ;; movdqu-xrip -> x64-pc32
-         (let ((res (xa-obj-x64-enc-movdqu-xrip ins pos sz text-m data-m bss-m ext-m roots-v bytes-acc rels-acc)))
+        ((180 420) ;; movdqu-xrip / vbroadcast-yrip -> x64-pc32
+         (let ((res (if (fx= op 180) (xa-obj-x64-enc-movdqu-xrip ins pos sz text-m data-m bss-m ext-m roots-v bytes-acc rels-acc)
+                      (xa-obj-x64-enc-vbcast-yrip ins pos sz text-m data-m bss-m ext-m roots-v bytes-acc rels-acc))))
            (xa-obj-x64-pass2-code-gc (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m (car res) (cdr res) tc-r15-p win64-p roots-v)))
         (47 (error (cat "xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else

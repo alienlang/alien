@@ -1295,18 +1295,18 @@
               (xav-t2-air-tok-body (cdr forms) bnm (fx+ si 1)
                 (if (stringp tok) (put acc vid tok) acc) ccnt f64v1 hc1 pc1 us pool1))))))))
 
-;; Parse `(rodata (LBL BITS) ...)` rows into a `lbl -> str(bits)` map.
+;; Parse `(rodata (LBL BITS) ...)` rows into a `lbl -> bits` numeric map.
 (def- xav-t2-parse-rodata-rows (rows acc)
   (if (not (pairp rows))
     acc
     (let ((r (car rows)))
       (xav-t2-parse-rodata-rows (cdr rows)
         (if (and (pairp r) (fx= (xav-list-len r) 2) (stringp (nth 0 r)) (numberp (nth 1 r)))
-          (put acc (nth 0 r) (str (nth 1 r)))
+          (put acc (nth 0 r) (nth 1 r))
           acc)))))
 
-;; Extract optional `lbl -> str(bits)` rodata constant pool map from `(ev 1 ... (rodata ...) ...)`.
-(def- xav-t2-rodata-map (ev)
+;; Extract optional `lbl -> bits` rodata constant pool map from `(ev 1 ... (rodata ...) ...)`.
+(def xav-t2-rodata-map (ev)
   (let ((ro (xav-t2-find-ev-sec ev "rodata")))
     (if (pairp ro) (xav-t2-parse-rodata-rows (cdr ro) (map)) (map))))
 
@@ -1444,7 +1444,7 @@
 
 ;; Advance value-token map `tmap` across one x86-64 MIR instruction `ins` at `idx` using exact opcode semantics from
 ;; `xa_irv_mir.aln` / `xa_irv_dataflow.aln`, rodata map `rmap`, proven frame `pro-sp`, `lbl-to-air`, and interner `pool`.
-(def- xav-t2-step-tok-x64 (ins (idx i64) rmap pro-sp lbl-to-air tmap (pool vec))
+(def xav-t2-step-tok-x64 (ins (idx i64) rmap pro-sp lbl-to-air tmap (pool vec))
   (if (not (pairp ins))
     (values tmap pool)
     (let ((op (car ins)))
@@ -1524,11 +1524,9 @@
     ;; vpxor/vpxord/vpxorq ymm/zmm (113/334/351 dst s s) -> imm:0
     ((and (or (equal op 113) (equal op 334) (equal op 351)) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (equal (nth 2 ins) (nth 3 ins)))
      (put tmap (cat "f:" (str (nth 1 ins))) "imm:0"))
-    ;; movdqu xmm, [rip+lbl] (180 dst lbl): resolve via exact `rmap`, else fail-closed `rodata:lbl`
-    ((and (equal op 180) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)))
-     (let ((lbl (xav-t2-lbl-str (nth 2 ins))))
-       (put tmap (cat "f:" (str (nth 1 ins)))
-         (if (has rmap lbl) (cat "imm:" (get rmap lbl)) (cat "rodata:" lbl)))))
+    ;; movdqu-xrip (180) / vbroadcast-yrip (420): resolve via `rmap` (op 420 kind=0 replicates low 32-bit dword).
+    ((and (or (equal op 180) (equal op 420)) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)))
+     (put tmap (cat "f:" (str (nth 1 ins))) (xav-t2-x64-ro-tok op ins rmap)))
     ;; lea r, [base+disp] (14 dst base disp): propagate fp: offsets and TC catch-stack pointers
     ((and (equal op 14) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))
      (let* ((boff (xav-t2-x64-base-fp-off (nth 2 ins) tmap))
@@ -1754,7 +1752,7 @@
                   (values (put tmap dk (cond ((has tmap tk) (get tmap tk)) ((fx= off 208) "tc:catch") (t (cat "inst:" (str idx))))) pool)))
                ((and (fx= (nth 3 ins) 0) (stringp bt) (fx> (len bt) 7) (string-eq-at bt 0 "rodata:"))
                 (let ((lbl (sub bt 7 (len bt))))
-                  (values (put tmap dk (if (has rmap lbl) (cat "imm:" (get rmap lbl)) bt)) pool)))
+                  (values (put tmap dk (if (has rmap lbl) (cat "imm:" (str (get rmap lbl))) bt)) pool)))
                ((and (xav-t2-heap-base-tok-p bt)
                      (or (has tmap "hclean") (and (fx= (nth 3 ins) 3) (has tmap "f64clean")) (has tmap (cat "pc:" bt))))
                 (bind (lt p1) (xav-t2-intern-load pool bt (str (nth 3 ins)))

@@ -1204,13 +1204,14 @@
           (let ((km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off -1 const-m nil))))
             (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m km1 last-flags back-m edge-cm (cons ins acc))))
          (t (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm (cons ins acc))))))
-    (17
-     ;; Far-JIT rewrites RIP-relative store `(17 lbl reg)` via `movabs r11, addr`, clobbering `r11` (11).
+    ((17 420)
+     ;; Far-JIT rewrites RIP-relative store `(17 lbl reg)` or broadcast `(420 ymm lbl k)` via `movabs r11, addr`, clobbering `r11` (11).
      (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy 11 copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and 11 and-m nil)))
             (sm1 (xa-be-x64-peep-al-xfer-slot-reg 11 copy-m slot-m))
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off 11 const-m nil)))
-            (lf1 (xa-be-x64-peep-flags-on-def last-flags 11)))
+            (lf0 (xa-be-x64-peep-flags-on-def last-flags 11))
+            (lf1 (if (and (fx= op 420) (not (null lf0))) (xa-be-x64-peep-no-ucom lf0) lf0)))
        (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
     ((79 94 95 97 114 168 196 197 210 419)
      (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m
@@ -1611,7 +1612,7 @@
            ((m1 !map) (cond
                         ((or (fx= op 5) (fx= op 6)) (put m (nth 2 ins) t))
                         ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47)) (put m (nth 1 ins) t))
-                        ((or (fx= op 15) (fx= op 16) (fx= op 180)) (put m (nth 2 ins) t))
+                        ((or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (put m (nth 2 ins) t))
                         ((fx= op 17) (put m (nth 1 ins) t))
                         (t m))))
       (xa-be-x64-pp-ref-lbls (cdr xs) m1))))
@@ -1620,7 +1621,7 @@
 ;; reference (15/16/17/180), or debug location anchor (50).
 (def xa-be-x64-pp-has-indirect-lbl-p (xs)
   (cond ((null xs) nil)
-        ((let ((op (car (car xs)))) (or (fx= op 47) (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 180) (fx= op 50))) t)
+        ((let ((op (car (car xs)))) (or (fx= op 47) (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 180) (fx= op 420) (fx= op 50))) t)
         (t (xa-be-x64-pp-has-indirect-lbl-p (cdr xs)))))
 
 (def- xa-be-x64-pp-skip-unref (xs ref-m)
@@ -1673,7 +1674,7 @@
         (47
          (let ((ll (if (xa-be-x64-peep-local-lbl-p (nth 1 ins)) 1024 0)))
            (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk t (fxor fl ll))))
-        ((17 50 180) (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk t fl))
+        ((17 50 180 420) (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk t fl))
         (60 (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk ind-p (fxor fl 128)))
         (76 (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk ind-p (fxor fl 2)))
         (263 (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk ind-p (fxor fl 4)))
@@ -2490,7 +2491,7 @@
     (let* ((ins (car xs)) (op (car ins))
            ((m1 !map) (cond
                         ((or (fx= op 47) (fx= op 17)) (put m (nth 1 ins) t))
-                        ((or (fx= op 15) (fx= op 16) (fx= op 180)) (put m (nth 2 ins) t))
+                        ((or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (put m (nth 2 ins) t))
                         (t m))))
       (xa-be-x64-hb-ind-lbls (cdr xs) m1))))
 

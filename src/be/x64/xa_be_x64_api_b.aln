@@ -1988,9 +1988,9 @@
   (if (null insts)
     need
     (let* ((ins (car insts)) (op (car ins)))
-      (if (or (fx< op 5) (and (fx> op 17) (not (fx= op 47)) (not (fx= op 180))))
+      (if (or (fx< op 5) (and (fx> op 17) (not (fx= op 47)) (not (fx= op 180)) (not (fx= op 420))))
         (xa-be-x64-jit-need-lbls (cdr insts) local-lbls need)
-        (let ((lbl (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180) (nth 2 ins)) (else nil))))
+        (let ((lbl (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180 420) (nth 2 ins)) (else nil))))
           (xa-be-x64-jit-need-lbls (cdr insts) local-lbls
             (if (and (stringp lbl) (not (has local-lbls lbl)) (not (has need lbl))) (put need lbl t) need)))))))
 ;; Collect the external labels referenced by every normalized function IR in `irs`.
@@ -2047,7 +2047,7 @@
 ;; Rewrite one normalized instruction against the JIT link context `jc` = (local-lbls ext-tbl jitvbase), returning
 ;; (acc next-id ven-map ven-rev): far `lea-rip`/`mov-rrip` become `movabs` (+ load), far `mov-ripr` stores go
 ;; through r11, and external `quad-label` words become absolute quads.
-(def- xa-be-x64-jit-rw-ins (ins jc next-id ven-map ven-rev acc)
+(def- xa-be-x64-jit-rw-ins (ins r11-dead-p jc next-id ven-map ven-rev acc)
   (let* ((op (car ins)) (local-lbls (nth 0 jc)) (ext-tbl (nth 1 jc)) (jitvbase (nth 2 jc)))
     (cond
       ((or (fx= op 7) (fx= op 8) (fx= op 9))
@@ -2078,14 +2078,10 @@
                ((xa-be-x64-jit-rel32-safe-p addr jitvbase) (list (cons ins acc) next-id ven-map ven-rev))
                ((fx= reg 11) (error "x86-64 JIT far mov-ripr from r11 unsupported"))
                (t (list (cons (list 3 11 0 reg) (cons (list 4 11 addr) acc)) next-id ven-map ven-rev)))))))
-      ((fx= op 180)
+      ((or (fx= op 180) (fx= op 420))
        (let ((ext (xa-be-x64-jit-ext-target (nth 2 ins) local-lbls)))
-         (if (null ext)
-           (list (cons ins acc) next-id ven-map ven-rev)
-           (let ((addr (xa-be-x64-jit-lookup-ext ext ext-tbl)) (reg (nth 1 ins)))
-             (if (xa-be-x64-jit-rel32-safe-p addr jitvbase)
-               (list (cons ins acc) next-id ven-map ven-rev)
-               (list (cons (list 81 reg 11 0) (cons (list 4 11 addr) acc)) next-id ven-map ven-rev))))))
+         (if (null ext) (list (cons ins acc) next-id ven-map ven-rev)
+           (xa-be-x64-jit-rw-rip-simd ins r11-dead-p (xa-be-x64-jit-lookup-ext ext ext-tbl) jitvbase next-id ven-map ven-rev acc))))
       ((fx= op 47)
        (if (pairp (cdr (cdr ins)))
          (error "xa-be-x64-jit-rw-ins: compact 4B data op 47 unsupported in JIT")
@@ -2094,16 +2090,18 @@
              (list (cons ins acc) next-id ven-map ven-rev)
              (list (cons (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl)) acc) next-id ven-map ven-rev)))))
       (t (list (cons ins acc) next-id ven-map ven-rev)))))
-;; Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
-(def xa-be-x64-jit-rw-loop (insts jc next-id ven-map ven-rev acc)
-  (if (null insts)
-    (list (reverse acc) next-id ven-map ven-rev)
-    (let ((ins (car insts)))
+;; Tail loop rewriting normalized function IR with O(N) precomputed `r11`-dead flags for far op 420.
+(def- xa-be-x64-jit-rw-walk (insts dflags jc next-id ven-map ven-rev acc)
+  (if (null insts) (list (reverse acc) next-id ven-map ven-rev)
+    (let ((ins (car insts)) (df1 (if (pairp dflags) (cdr dflags) nil)))
       (case (car ins)
-        ((5 6 7 8 9 15 16 17 47 180)
-         (let ((r (xa-be-x64-jit-rw-ins ins jc next-id ven-map ven-rev acc)))
-           (xa-be-x64-jit-rw-loop (cdr insts) jc (nth 1 r) (nth 2 r) (nth 3 r) (nth 0 r))))
-        (else (xa-be-x64-jit-rw-loop (cdr insts) jc next-id ven-map ven-rev (cons ins acc)))))))
+        ((5 6 7 8 9 15 16 17 47 180 420)
+         (let ((r (xa-be-x64-jit-rw-ins ins (and (pairp dflags) (car dflags)) jc next-id ven-map ven-rev acc)))
+           (xa-be-x64-jit-rw-walk (cdr insts) df1 jc (nth 1 r) (nth 2 r) (nth 3 r) (nth 0 r))))
+        (else (xa-be-x64-jit-rw-walk (cdr insts) df1 jc next-id ven-map ven-rev (cons ins acc)))))))
+;; Rewrite normalized function IR, precomputing O(N) `r11`-dead flags once iff op 420 is present.
+(def xa-be-x64-jit-rw-loop (insts jc next-id ven-map ven-rev acc)
+  (xa-be-x64-jit-rw-walk insts (xa-be-x64-jit-r11-dead-flags insts (nth 0 jc)) jc next-id ven-map ven-rev acc))
 ;; Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute).
 (def xa-be-x64-jit-rewrite-data (dforms local-lbls ext-tbl acc)
   (if (null dforms)
@@ -2843,7 +2841,7 @@
          ((and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) t)
          ((fx= op 59) (xa-be-x64-pp-local-ctl-p (cdr xs) t la))
          ((or (fx= op 47)
-              (and (or (fx= op 15) (fx= op 16) (fx= op 180)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+              (and (or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
               (and (fx= op 17) (xa-be-x64-peep-local-lbl-p (nth 1 ins))))
           (xa-be-x64-pp-local-ctl-p (cdr xs) c59 t))
          (t (xa-be-x64-pp-local-ctl-p (cdr xs) c59 la)))))))
