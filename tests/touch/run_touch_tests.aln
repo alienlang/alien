@@ -800,6 +800,7 @@
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
+      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln"
       "tests/touch/c11/ios_smoke_abi_emit.aln"
       "tests/touch/c11/test_ios_smoke.aln"
       "tests/touch/leaf_s/test_jni_leaf_s.aln"
@@ -1904,11 +1905,19 @@
         (cons seen acc)
         (collect-skips-lines (s/split-lines txt) seen acc)))))
 
-;; Spawn one shard redirecting output to log-path under a 360s timeout guard with 10s SIGKILL escalation (zero pipe blocking).
+;; Bound each shard to 360s, or 1800s with ALIEN_TOUCH_SLOW_HOST=1 for contended builds of the mutant suites.
 (def- spawn-shard ((bin str) (k str) (root str) (log-path str)) -> i64 (!io !exec)
-  (proc-spawn (list "/bin/sh" "-c"
-                    "if command -v timeout >/dev/null 2>&1; then exec timeout -k 10 360 \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; else exec \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; fi"
-                    "_" bin k root log-path)))
+  (let ((limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") "1800" "360")))
+    (proc-spawn (list "/bin/sh" "-c"
+                      (cat "exec > \"$4\" 2>&1 || exit 1; "
+                           "if command -v timeout >/dev/null 2>&1; then "
+                           "exec timeout -k 10 \"$5\" \"$1\" --shard \"$2\" \"$3\"; "
+                           "elif [ \"$5\" = 1800 ]; then "
+                           "command -v gtimeout >/dev/null 2>&1 || "
+                           "{ echo '[FAIL] ALIEN_TOUCH_SLOW_HOST requires timeout or gtimeout'; exit 1; }; "
+                           "exec gtimeout -k 10 \"$5\" \"$1\" --shard \"$2\" \"$3\"; "
+                           "else exec \"$1\" --shard \"$2\" \"$3\"; fi")
+                      "_" bin k root log-path limit))))
 
 ;; Parse bounded job count 1..4 from --jobs N or ALIEN_TOUCH_TEST_JOBS (default 4).
 (def- parse-jobs ((s str)) -> i64

@@ -764,8 +764,12 @@ int am_ios_host_varlist_set_height_anchored(AmIosHost *h, uint32_t idx, int32_t 
   int rc = varlist_ready(h); return rc != AM_OK ? rc : am_varlist_set_height_anchored(&h->varlist, idx, nh, ai, os, vh, od, ons);
 }
 int am_ios_host_varlist_window(const AmIosHost *h, int64_t sy, int64_t vh, uint32_t ov, AmVarListWindow *out) {
+  int rc = owner_status(h);
+  if (rc != AM_OK) return rc;
   if (!out) return AM_ERR_INVALID;
-  *out = (AmVarListWindow){0}; int rc = varlist_ready(h); return rc != AM_OK ? rc : am_varlist_window_checked(&h->varlist, sy, vh, ov, out);
+  *out = (AmVarListWindow){0};
+  if (!h->varlist_inited) return AM_ERR_INVALID;
+  return am_varlist_window_checked(&h->varlist, sy, vh, ov, out);
 }
 int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t sy, AmPrimPinned *out) {
   if (!out) return AM_ERR_INVALID;
@@ -827,9 +831,11 @@ int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) { return step
 /* Unified dev hot-reload & tape-replay turn runner: kind 0=reload, 1=diff, 2=auth, 3=live, 4=tape_replay. */
 static int run_dev_reload(AmIosHost *h, int kind, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn,
                           AmReloadAuth *a, uint8_t mac[32], uint32_t fl, void *rep) {
+  int rc = owner_status(h);
+  if (rc != AM_OK) return rc;
   if (kind == 2 && mac) am_memset(mac, 0, 32);
   if (kind == 4 && rep) { am_memset(rep, 0, sizeof(AmTapeReplayReport)); ((AmTapeReplayReport *)rep)->failed_turn_idx = -1; }
-  int rc = host_ready_guard(h, kind == 2 ? (a && b) : (kind == 4 ? (b && n) : (b != NULL)));
+  rc = host_ready_guard(h, kind == 2 ? (a && b) : (kind == 4 ? (b && n) : (b != NULL)));
   if (rc != AM_OK) return rc;
   if (kind == 3 && rep) am_memset(rep, 0, sizeof(AmLiveReloadReport));
   if (kind == 4 && (!h->dev_tape || !h->dev_tape->has_ckpt)) return AM_ERR_INVALID;
