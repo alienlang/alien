@@ -485,8 +485,8 @@
                              (or (fx= (len want-sub) 0) (has-sub-p vout want-sub)))))))
     (check name passed (cat "rc=" (str (nth 0 vr)) " out=" vout " err=" (nth 2 vr)) fails)))
 
-;; Execute positive and negative AIR CFG LIFO scope-token + callee-derived capability verifier tests.
-(def- test-air-verifier ((fails i64)) -> i64 (!io !exec)
+;; Positive AIR CFG LIFO scope-token + SYNC_OP verifier cases.
+(def- test-air-verifier-pos ((fails i64)) -> i64 (!io !exec)
   (let* (
          ;; Positive 1: 4-mode with-span CFG (commit on one branch, skip on other, join, span_end, ret)
          (pos-4mode
@@ -539,7 +539,16 @@
                (= (r0 val) (call.rt (sym rt_otel_ring_drain_op) tk (i 8)))
                (call.rt (sym rt_otel_ack_export_op) tk (i 0))
                (call.rt (sym rt_otel_sync_op_exit) tk)
-               (ret r0))))")
+               (ret r0))))"))
+    (->> fails
+      (check-air-case "air-pos-4mode-cfg" pos-4mode t "")
+      (check-air-case "air-pos-loop-reset" pos-loop t "")
+      (check-air-case "air-pos-catch-checkpoint" pos-catch t "")
+      (check-air-case "air-pos-sync-op-tok" pos-sync t ""))))
+
+;; Negative AIR CFG LIFO scope-token + callee-derived capability verifier cases.
+(def- test-air-verifier-neg ((fails i64)) -> i64 (!io !exec)
+  (let* (
          ;; Negative 1: same-depth catch replacement (popping outer t0 inside catch and pushing t1)
          (neg-catch-repl
            "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
@@ -552,7 +561,7 @@
                (call.rt (sym rt_otel_span_end) t1)
                (= (v val) (h.const (i 0)))
                (ret v))
-             (block hdl ((ev val))
+             (block hdl ((ev val)) (attrs handler)
                (call.rt (sym rt_otel_span_end) t0)
                (ret ev))))")
          ;; Negative 2: outer checkpoint commit inside h.catch.enter
@@ -566,7 +575,7 @@
                (call.rt (sym rt_otel_span_end) t0)
                (= (v val) (h.const (i 0)))
                (ret v))
-             (block hdl ((ev val))
+             (block hdl ((ev val)) (attrs handler)
                (call.rt (sym rt_otel_span_end) t0)
                (ret ev))))")
          ;; Negative 3: scope-transition tailcall.rt unconditionally rejected
@@ -614,39 +623,18 @@
                (= (v val) (call.rt (sym rt_otel_ring_drain_op) fake (i 8)))
                (ret v))))"))
     (->> fails
-      (check-air-case "air-pos-4mode-cfg" pos-4mode t "")
-      (check-air-case "air-pos-loop-reset" pos-loop t "")
-      (check-air-case "air-pos-catch-checkpoint" pos-catch t "")
-      (check-air-case "air-pos-sync-op-tok" pos-sync t "")
-      (check-air-case "air-neg-same-depth-catch-repl"
-        neg-catch-repl
-        nil
-        "checkpoint")
-      (check-air-case "air-neg-outer-checkpoint-commit"
-        neg-catch-commit
-        nil
-        "checkpoint")
-      (check-air-case "air-neg-scope-tailcall-rt"
-        neg-tailcall
-        nil
-        "tailcall.rt is forbidden")
-      (check-air-case "air-neg-bparam-double-commit"
-        neg-bparam-dcom
-        nil
-        "double-commit")
-      (check-air-case "air-neg-callee-cap-call-rt"
-        neg-cap-call
-        nil
-        "Capability violation")
-      (check-air-case "air-neg-callee-cap-tailcall-rt"
-        neg-cap-tail
-        nil
-        "Capability violation")
-      (check-air-case "air-neg-priv-internal-otel-rt"
-        neg-priv
-        nil
-        "Privileged OTel")
+      (check-air-case "air-neg-same-depth-catch-repl" neg-catch-repl nil "checkpoint")
+      (check-air-case "air-neg-outer-checkpoint-commit" neg-catch-commit nil "checkpoint")
+      (check-air-case "air-neg-scope-tailcall-rt" neg-tailcall nil "tailcall.rt is forbidden")
+      (check-air-case "air-neg-bparam-double-commit" neg-bparam-dcom nil "double-commit")
+      (check-air-case "air-neg-callee-cap-call-rt" neg-cap-call nil "Capability violation")
+      (check-air-case "air-neg-callee-cap-tailcall-rt" neg-cap-tail nil "Capability violation")
+      (check-air-case "air-neg-priv-internal-otel-rt" neg-priv nil "Privileged OTel")
       (check-air-case "air-neg-forged-op-bound-tok" neg-op-tok nil "SYNC_OP"))))
+
+;; Execute positive and negative AIR CFG LIFO scope-token + capability verifier tests.
+(def- test-air-verifier ((fails i64)) -> i64 (!io !exec)
+  (test-air-verifier-neg (test-air-verifier-pos fails)))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. CAP_SOURCE_DEP, 3-Object A -> B -> B.helper -> C Purity, COMDAT & Mixed OTel
@@ -2123,6 +2111,8 @@
 ;; slot-trie merge), and 2-span slot-trie loop identity reuse.
 (def- test-air-budget-and-nesting-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((bmsg "OTel scope verification budget exceeded")
+         (cmsg "Arg count mismatch for h.catch.enter")
+         (amsg "Block-param arity mismatch on edge to block hd")
          (cj-p (cat dir "/air_catchjunk_1m.air"))
          (cjv-p (cat dir "/air_catchjunk_vpad.air"))
          (ap-p (cat dir "/air_arity_pad.air"))
@@ -2162,9 +2152,9 @@
                 " (block H ((p0 i64) (p1 i64)) (br c (B t1) (E)))"
                 " (block B ((q i64)) (jump (H p0 p1)))"
                 " (block E () (call.rt (sym rt_otel_span_end) t1) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
-         (cj-res (bench-air-file-min-ms cj-p 2 nil bmsg -1 t))
-         (cjv-res (bench-air-file-min-ms cjv-p 2 nil bmsg -1 t))
-         (ap-res (bench-air-file-min-ms ap-p 2 nil bmsg -1 t))
+         (cj-res (bench-air-file-min-ms cj-p 2 nil cmsg -1 t))
+         (cjv-res (bench-air-file-min-ms cjv-p 2 nil cmsg -1 t))
+         (ap-res (bench-air-file-min-ms ap-p 2 nil amsg -1 t))
          (dd-res (bench-air-file-min-ms dd-p 2 t "" -1 t))
          (dl-res (bench-air-file-min-ms dl-p 2 t "" -1 t))
          (rf-res (bench-air-file-min-ms rf-p 2 nil bmsg -1 t))
