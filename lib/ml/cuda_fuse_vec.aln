@@ -138,19 +138,18 @@
 
   ;; (l<j> (slice ty global)) leaf params.
   (def- leaf-params ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
-    (if (null dts) (reverse acc)
+    (if (null dts) acc
       (leaf-params (cdr dts) (fx+ j 1) (cons (list (kv "l" j "") (list 'slice (store-ty (car dts)) 'global)) acc))))
 
   ;; (out<k> (slice ty global mut)) stored-output params.
   (def- stored-params ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms) (reverse acc)
+    (if (null sms) acc
       (stored-params (cdr sms) (fx+ k 1)
                      (cons (list (kv "out" k "") (list 'slice (store-ty (ten/tensor-dtype (cdr (car sms)))) 'global 'mut)) acc))))
 
   ;; (d<k> ity) params for coordinate dims kmin..rank-1 (dim 0 never needs its extent).
-  (def- dim-params ((rank i64) (kmin i64) (k i64) (ity sym) (acc (list any))) -> (list any)
-    (if (fx>= k rank) (reverse acc)
-      (dim-params rank kmin (fx+ k 1) ity (if (and (fx>= k kmin) (fx> k 0)) (cons (list (kv "d" k "") ity) acc) acc))))
+  (def- dim-params ((rank i64) (k i64) (ity sym) (acc (list any))) -> (list any)
+    (if (fx>= k rank) acc (dim-params rank (fx+ k 1) ity (cons (list (kv "d" k "") ity) acc))))
 
   ;; s<j>_<k> params for the 'p stride codes of leaf j.
   (def- stride-params ((codes (list sym)) (j i64) (k i64) (ity sym) (acc (list any))) -> (list any)
@@ -160,7 +159,7 @@
 
   ;; Stride and offset params of strided / scalar leaves.
   (def- val-params ((modes (list any)) (j i64) (ity sym) (acc (list any))) -> (list any)
-    (if (null modes) (reverse acc)
+    (if (null modes) acc
       (let ((m (car modes)))
         (val-params (cdr modes) (fx+ j 1) ity
                     (cond
@@ -173,15 +172,13 @@
     (if (null cs) (reverse acc)
       (const-params (cdr cs) (fx+ q 1) (cons (list (kv "k" q "") (bf/bf16-wide-dt (car (car cs)))) acc))))
 
-  ;; Complete parameter list.
+  ;; Pass a single reversed parameter list to the constant builder for the final reversal.
   (def- params ((out-dt sym) (stored (list any)) (leaf-dts (list sym)) (modes (list any))
                 (rank i64) (kmin i64) (ity sym) (consts (list any))) -> (list any)
-    (append (leaf-params leaf-dts 0 nil)
-            (cons (list 'out (list 'slice (store-ty out-dt) 'global 'mut))
-                  (append (stored-params stored 1 nil)
-                          (cons '(n i64)
-                                (append (if (fx>= kmin rank) nil (dim-params rank kmin 0 ity nil))
-                                        (append (val-params modes 0 ity nil) (const-params consts 0 nil))))))))
+    (let* ((lps (leaf-params leaf-dts 0 nil)) (out (list 'out (list 'slice (store-ty out-dt) 'global 'mut)))
+           (ops (cons '(n i64) (stored-params stored 1 (cons out lps))))
+           (dps (dim-params rank (if (fx> kmin 0) kmin 1) ity ops)))
+      (const-params consts 0 (val-params modes 0 ity dps))))
 
   ;; ---------------------------------------------------------------------------
   ;; Per-quad coordinates, leaf loads and members
@@ -191,15 +188,15 @@
   (def- coord-chain ((k i64) (kmin i64) (ity sym) (q sym) (sfx str) (acc (list any))) -> (list any)
     (let ((ck (kv "c" k sfx)) (dk (kv "d" k "")) (qn (kv "q" k sfx)))
       (cond
-        ((fx= k 0) (reverse (cons (list ck ity q) acc)))
-        ((fx= k kmin) (reverse (cons (list ck ity (list '% q dk)) acc)))
+        ((fx= k 0) (cons (list ck ity q) acc))
+        ((fx= k kmin) (cons (list ck ity (list '% q dk)) acc))
         (t (coord-chain (fx- k 1) kmin ity qn sfx (cons (list qn ity (list '/ q dk)) (cons (list ck ity (list '% q dk)) acc)))))))
 
-  ;; Coordinate bindings of quad j's first element e<j> (only when some leaf is strided).
-  (def- coord-binds ((rank i64) (kmin i64) (ity sym) (j i64)) -> (list any)
-    (if (fx>= kmin rank) nil
+  ;; Emit strided coordinates directly into the reversed load bindings.
+  (def- coord-binds ((rank i64) (kmin i64) (ity sym) (j i64) (acc (list any))) -> (list any)
+    (if (fx>= kmin rank) acc
       (let* ((sfx (cat "_" (str j))) (qt (kv "qt" j "")) (e (kv "e" j "")))
-        (cons (list qt ity (if (eq ity 'i32) (list 'cast 'i32 e) e)) (coord-chain (fx- rank 1) kmin ity qt sfx nil)))))
+        (coord-chain (fx- rank 1) kmin ity qt sfx (cons (list qt ity (if (eq ity 'i32) (list 'cast 'i32 e) e)) acc)))))
 
   ;; o<j> + sum_k c<k>_<q> * s<j>_<k> over 'p codes.
   (def- strided-index ((codes (list sym)) (j i64) (k i64) (sfx str) (acc any)) -> any
@@ -221,31 +218,28 @@
 
   ;; Binds a<j>_<q>_<i> for lanes 0..3 of quad q of one leaf (prepending to acc in reverse order).
   (def- leaf-quad ((dt sym) (m any) (cls sym) (j i64) (q i64) (rank i64) (ity sym) (acc (list any))) -> (list any)
-    (let* ((l (kv "l" j "")) (b (kv "b" j (cat "_" (str q)))) (w (kv "w" j (cat "_" (str q))))
-           (half (bf/bf16-half-dt-p dt)) (rty (bf/bf16-wide-dt dt))
-           (a0 (kv "a" j (lsfx q 0))) (a1 (kv "a" j (lsfx q 1))) (a2 (kv "a" j (lsfx q 2))) (a3 (kv "a" j (lsfx q 3)))
+    (let* ((l (kv "l" j "")) (sfx (cat "_" (str q))) (b (kv "b" j sfx))
            (acc0 (cons (list b 'i64 (base-index m j q ity)) acc)))
       (cond
-        ((and half (eq cls 'vq))
-         (append (list (list a3 'f32 (widen dt (lane-bits w 3))) (list a2 'f32 (widen dt (lane-bits w 2)))
-                       (list a1 'f32 (widen dt (lane-bits w 1))) (list a0 'f32 (widen dt (lane-bits w 0)))
-                       (list w 'u64 (list 'at l (list 'shr b 2))))
-                 acc0))
+        ((and (bf/bf16-half-dt-p dt) (eq cls 'vq))
+         (let ((w (kv "w" j sfx)))
+           (lane-loads dt w b 'packed ity j q 0 (cons (list w 'u64 (list 'at l (list 'shr b 2))) acc0))))
         ((eq cls 'bc)
-         (append (list (list a3 rty a0) (list a2 rty a0) (list a1 rty a0)
-                       (list a0 rty (if half (half-elem dt l b) (list 'at l b))))
-                 acc0))
+         (let* ((a0 (kv "a" j (lsfx q 0))) (x (if (bf/bf16-half-dt-p dt) (half-elem dt l b) (list 'at l b))))
+           (lane-loads dt a0 b 'bc ity j q 1 (cons (list a0 (bf/bf16-wide-dt dt) x) acc0))))
         (t (lane-loads dt l b (if (eq cls 'vq) nil (last-stride j rank)) ity j q 0 acc0)))))
 
-  ;; Prepends lane loads a<j>_<q>_<i> = buf[b + i * stride] (stride nil = 1) for lanes i..3.
-  (def- lane-loads ((dt sym) (l sym) (b sym) (st any) (ity sym) (j i64) (q i64) (i i64) (acc (list any))) -> (list any)
+  ;; Reuse a packed word or a broadcast scalar; otherwise load at b + i * stride (nil means unit stride).
+  ;; @opt-hot
+  (def- lane-loads ((dt sym) (src sym) (b sym) (st any) (ity sym) (j i64) (q i64) (i i64) (acc (list any))) -> (list any)
     (if (fx>= i 4) acc
-      (let* ((off (cond ((fx= i 0) nil) ((null st) i) ((eq ity 'i32) (list '* i (list 'cast 'i64 st))) (t (list '* i st))))
-             (e (if (null off) b (list '+ b off))))
-        (lane-loads dt l b st ity j q (fx+ i 1)
-                    (cons (list (kv "a" j (lsfx q i)) (bf/bf16-wide-dt dt)
-                                (if (bf/bf16-half-dt-p dt) (half-elem dt l e) (list 'at l e)))
-                          acc)))))
+      (let ((x (cond ((eq st 'bc) src)
+                     ((eq st 'packed) (widen dt (lane-bits src i)))
+                     (t (let* ((off (cond ((fx= i 0) nil) ((null st) i) ((eq ity 'i32) (list '* i (list 'cast 'i64 st)))
+                                          (t (list '* i st))))
+                               (e (if (null off) b (list '+ b off))))
+                          (if (bf/bf16-half-dt-p dt) (half-elem dt src e) (list 'at src e)))))))
+        (lane-loads dt src b st ity j q (fx+ i 1) (cons (list (kv "a" j (lsfx q i)) (bf/bf16-wide-dt dt) x) acc)))))
 
   ;; Leaf bindings of quad q for every leaf.
   (def- leaf-binds ((dts (list sym)) (modes (list any)) (cls (list sym)) (j i64) (q i64) (rank i64) (ity sym)
@@ -278,42 +272,39 @@
       (member-binds (cdr ms) (fx+ mi 1) sfx
                     (cons (list (kv "v" mi sfx) (bf/bf16-wide-dt (car (cdr (car ms)))) (vec-member-expr (car ms) sfx)) acc))))
 
-  ;; Store statements of one output buffer for quad q from member mi.
-  (def- out-puts ((o sym) (dt sym) (mi i64) (q i64)) -> (list any)
-    (let ((v0 (kv "v" mi (lsfx q 0))) (v1 (kv "v" mi (lsfx q 1))) (v2 (kv "v" mi (lsfx q 2))) (v3 (kv "v" mi (lsfx q 3)))
-          (e (kv "e" q "")))
+  ;; Prepend stores in reverse lane order without allocating a per-output list.
+  (def- out-puts ((o sym) (dt sym) (mi i64) (q i64) (acc (list any))) -> (list any)
+    (let ((v0 (kv "v" mi (lsfx q 0))) (v1 (kv "v" mi (lsfx q 1))) (v2 (kv "v" mi (lsfx q 2))) (v3 (kv "v" mi (lsfx q 3))))
       (if (bf/bf16-half-dt-p dt)
-        (list (list 'put! o (kv "qd" q "") (pack4 dt v0 v1 v2 v3)))
-        (list (list 'put! o e v0) (list 'put! o (list '+ e 1) v1) (list 'put! o (list '+ e 2) v2) (list 'put! o (list '+ e 3) v3)))))
+        (cons (list 'put! o (kv "qd" q "") (pack4 dt v0 v1 v2 v3)) acc)
+        (let ((e (kv "e" q "")))
+          (cons (list 'put! o (list '+ e 3) v3) (cons (list 'put! o (list '+ e 2) v2)
+            (cons (list 'put! o (list '+ e 1) v1) (cons (list 'put! o e v0) acc))))))))
 
-  ;; Stores of the primary and every stored output for quad q.
-  (def- quad-puts ((out-dt sym) (last-i i64) (stored (list any)) (q i64)) -> (list any)
-    (append (out-puts 'out out-dt last-i q) (stored-puts stored 1 q nil)))
-
-  ;; Stores of stored extra outputs for quad q.
+  ;; Accumulate all extra outputs on the same spine as the primary output.
+  ;; @opt-hot
   (def- stored-puts ((sms (list any)) (k i64) (q i64) (acc (list any))) -> (list any)
     (if (null sms) acc
-      (stored-puts (cdr sms) (fx+ k 1) q
-                   (append acc (out-puts (kv "out" k "") (ten/tensor-dtype (cdr (car sms))) (car (car sms)) q)))))
+      (let ((sm (car sms)))
+        (stored-puts (cdr sms) (fx+ k 1) q (out-puts (kv "out" k "") (ten/tensor-dtype (cdr sm)) (car sm) q acc)))))
 
   ;; Coordinate and leaf-load bindings of quads [q, q1) (reversed accumulator). Every load of the thread
   ;; precedes all member arithmetic: activations branch, and loads are never hoisted across a branch.
   (def- load-binds ((g any) (q i64) (q1 i64) (acc (list any))) -> (list any)
     (if (fx>= q q1) acc
       (let* ((rank (at g 0)) (kmin (at g 1)) (ity (at g 2))
-             (a1 (append (reverse (coord-binds rank kmin ity q)) acc)))
+             (a1 (coord-binds rank kmin ity q acc)))
         (load-binds g (fx+ q 1) q1 (leaf-binds (at g 3) (at g 4) (at g 5) 0 q rank ity a1)))))
 
   ;; Member bindings of the four lanes of quads [q, q1) (reversed accumulator).
-  (def- lane-binds ((ms (list any)) (q i64) (q1 i64) (acc (list any))) -> (list any)
-    (if (fx>= q q1) acc
-      (lane-binds ms (fx+ q 1) q1
-                  (member-binds ms 0 (lsfx q 3) (member-binds ms 0 (lsfx q 2) (member-binds ms 0 (lsfx q 1)
-                                                                                 (member-binds ms 0 (lsfx q 0) acc)))))))
+  (def- lane-binds ((ms (list any)) (q i64) (q1 i64) (lane i64) (acc (list any))) -> (list any)
+    (cond ((fx>= q q1) acc)
+          ((fx= lane 4) (lane-binds ms (fx+ q 1) q1 0 acc))
+          (t (lane-binds ms q q1 (fx+ lane 1) (member-binds ms 0 (lsfx q lane) acc)))))
 
   ;; All bindings of quads [q, q1) in dependency order (reversed accumulator).
   (def- quad-binds ((g any) (q i64) (q1 i64) (acc (list any))) -> (list any)
-    (lane-binds (at g 6) q q1 (load-binds g q q1 acc)))
+    (lane-binds (at g 6) q q1 0 (load-binds g q q1 acc)))
 
   ;; Index bindings qd<q> (quad index) and e<q> (element index) of every quad of this thread.
   (def- index-binds ((q i64) (nq i64) (acc (list any))) -> (list any)
@@ -325,7 +316,7 @@
   ;; Guarded per-quad tail: quad q runs when in range, then the next quad (indices increase with q).
   (def- tail-stmt ((g any) (q i64) (nq i64)) -> any
     (let* ((binds (reverse (quad-binds g q (fx+ q 1) nil)))
-           (puts (quad-puts (at g 7) (at g 8) (at g 9) q))
+           (puts (concat-puts (at g 7) (at g 8) (at g 9) q (fx+ q 1) nil))
            (body (append puts (if (fx>= (fx+ q 1) nq) nil (list (tail-stmt g (fx+ q 1) nq))))))
       (list 'if (list '< (kv "qd" q "") 'nquads) (cons 'let* (cons binds body)))))
 
@@ -333,10 +324,10 @@
   (def vec-kernel-ast ((name str) (nq i64) (out-dt sym) (ity sym) (rank i64) (kmin i64) (leaf-dts (list sym))
                        (leaf-modes (list any)) (classes (list sym)) (stored (list any)) (consts (list any))
                        (members (list any))) -> any
-    (let* (
-           (g (list rank kmin ity leaf-dts leaf-modes classes members out-dt (fx- (length members) 1) stored))
+    (let* ((last-i (fx- (length members) 1))
+           (g (list rank kmin ity leaf-dts leaf-modes classes members out-dt last-i stored))
            (full-binds (reverse (quad-binds g 0 nq nil)))
-           (full-puts (concat-puts out-dt (fx- (length members) 1) stored 0 nq nil)))
+           (full-puts (concat-puts out-dt last-i stored 0 nq nil)))
       (list 'def-kernel (sym name)
             (params out-dt stored leaf-dts leaf-modes rank kmin ity consts)
             (list ':block (list (vec-block) 1 1))
@@ -349,7 +340,8 @@
                                     (cons 'let* (cons full-binds full-puts))
                                     (tail-stmt g 0 nq))))))))
 
-  ;; Stores of quads [q, nq) in order.
+  ;; Restore quad, output and lane order with one reversal for the whole store sequence.
+  ;; @opt-hot
   (def- concat-puts ((out-dt sym) (last-i i64) (stored (list any)) (q i64) (nq i64) (acc (list any))) -> (list any)
-    (if (fx>= q nq) acc
-      (concat-puts out-dt last-i stored (fx+ q 1) nq (append acc (quad-puts out-dt last-i stored q))))))
+    (if (fx>= q nq) (reverse acc)
+      (concat-puts out-dt last-i stored (fx+ q 1) nq (stored-puts stored 1 q (out-puts 'out out-dt last-i q acc))))))
