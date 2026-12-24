@@ -4,7 +4,8 @@
 (module xa_run_tests_lib
   (import sh :as sh)
   (import str :as s)
-  (export XrtLibJobSpec xrt-entry-kind xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
+  (export XrtLibJobSpec xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
+          xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
           xrt-wave1-lib-jobs xrt-compression-manifest)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
@@ -363,4 +364,25 @@
   (def xrt-compression-manifest () -> (list XrtLibJobSpec)
     (list
       (pkg-job "lib-zstd-test" (list "zstd"))
-      (pkg-job "lib-lz4-test" (list "lz4")))))
+      (pkg-job "lib-lz4-test" (list "lz4"))))
+
+  ;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
+  (def xrt-lstat-kind-p (p want) (!fs-ro !try)
+    (let ((st (xa-try (lambda () (sys-lstat p)))))
+      (and (eq (at st 0) 'ok) (pairp (at st 1)) (fx= (fxand (nth 2 (at st 1)) 61440) want))))
+
+  ;; Resolve unique regular non-symlink regression fixture `fname` under `repo/tests/regress`.
+  (def xrt-resolve-regress-fixture (repo fname) (!io !fs-ro !exec !try)
+    (let* ((tdir (sh/path-join repo "tests")) (rdir (sh/path-join tdir "regress"))
+           (darg (if (or (s/starts-with rdir "/") (s/starts-with rdir "./")) rdir (cat "./" rdir))))
+      (if (not (and (xrt-lstat-kind-p tdir 16384) (xrt-lstat-kind-p rdir 16384)))
+        (cons nil (cat "regress dir missing/symlink: " rdir))
+        (let ((fr (sh/exec-cmd (list "find" "-P" darg "-mindepth" "1" "-name" fname "-print0") "")))
+          (if (not (fx= (at fr 0) 0)) (cons nil (cat "failed to scan " rdir " for " fname))
+            (let* ((out (at fr 1)) (n (len out)) (z1 (bytes-find-byte out 0 0)))
+              (cond
+                ((or (fx= n 0) (fx< z1 0)) (cons nil (cat "missing regress fixture: " fname)))
+                ((fx< (fx+ z1 1) n) (cons nil (cat "ambiguous regress fixture (" fname "): multiple matches")))
+                (t (let* ((hit (sub out 0 z1))
+                          (rel (if (s/starts-with hit (cat darg "/")) (cat "tests/regress/" (sub hit (fx+ (len darg) 1) (len hit))) hit)))
+                     (if (xrt-lstat-kind-p hit 32768) (cons t rel) (cons nil (cat "non-regular/symlink regress fixture: " rel)))))))))))))

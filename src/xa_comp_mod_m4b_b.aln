@@ -2946,3 +2946,33 @@
              (old-v (xa-air-list-to-vec (reverse src-rev)))
              (ap (xa-qs-apply-order ord old-v (i64-vec-make nsrcs 0) 0 nil)))
         (cons (car ap) (xa-qs-emit-cells cells-fwd (cdr ap) 0 nil))))))
+
+;; Collect block-index successor list from terminator operands `args` (`blk-ref` and `sw-arm` targets).
+(def xa-air-m4b-term-succs (args blkidx acc)
+  (if (null args) acc
+    (let* ((a (car args)) (tg (xa-air-v-op-tag a))
+           (bref (cond ((eq tg 'blk-ref) a) ((eq tg 'sw-arm) (nth 2 a)) (t nil)))
+           (tid (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (xa-air-v-op-arg1 bref)) nil)))
+      (xa-air-m4b-term-succs (cdr args) blkidx (if (numberp tid) (cons tid acc) acc)))))
+
+;; True when any instruction in `insts[i..n)` is `h.case` or references a block (`blk-ref`) via an abnormal edge.
+(def xa-air-m4b-insts-abn-p ((insts vec) (i i64) (n i64))
+  (if (fx>= i n) nil
+    (let* ((op0 (xa-air-inst-op (vec-ref insts i))) (op (if (stringp op0) op0 (str op0))))
+      (if (and (fx>= (len op) 6) (fx= (byte op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter"))) t
+        (xa-air-m4b-insts-abn-p insts (fx+ i 1) n)))))
+
+;; `!map` twin of `xa-air-m4b-dfs-cycle` (missing color = white) for `nb` above the mutable flat-table cap.
+(def xa-air-m4b-dfs-cycle-m (stk (color !map) (blocks vec) blkidx)
+  (if (null stk) nil
+    (let* ((top (car stk)) (u (car top)) (ss (cdr top)))
+      (if (null ss) (xa-air-m4b-dfs-cycle-m (cdr stk) (put color u 2) blocks blkidx)
+        (let* ((v (car ss)) (rem (cdr ss)) (cv0 (get color v)) (cv (if (null cv0) 0 cv0)))
+          (cond
+            ((fx= cv 1) t) ((fx= cv 2) (xa-air-m4b-dfs-cycle-m (cons (cons u rem) (cdr stk)) color blocks blkidx))
+            (t
+             (let* ((vblk (vec-ref blocks v)) (viv (xa-air-blk-insts vblk)))
+               (if (xa-air-m4b-insts-abn-p viv 0 (vec-len viv)) t
+                 (let* ((vtm (xa-air-blk-term vblk))
+                        (vss (if (null vtm) nil (xa-air-m4b-term-succs (xa-air-term-args vtm) blkidx nil))))
+                   (xa-air-m4b-dfs-cycle-m (cons (cons v vss) (cons (cons u rem) (cdr stk))) (put color v 1) blocks blkidx)))))))))))

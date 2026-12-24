@@ -112,7 +112,7 @@
         ins (xa-air-sbce-find-ms vn (cdr rev-is))))))
 
 ;; Extract singleton fixnum `k` from `(range k k)` fact list, or nil.
-(def- xa-air-sbce-range-eq (fs)
+(def xa-air-sbce-range-eq (fs)
   (cond
     ((null fs) nil)
     ((and (pairp (car fs)) (equal (str (car (car fs))) "range") (pairp (cdr (car fs)))
@@ -329,7 +329,7 @@
 ;;; ============================================================================
 
 ;; Build single-def instruction `!map` `vname -> ins` over `blocks[b..nb)`.
-(def- xa-air-sbce-def-map ((blocks vec) (b i64) (nb i64) (m !map)) -> !map
+(def xa-air-sbce-def-map ((blocks vec) (b i64) (nb i64) (m !map)) -> !map
   (if (fx>= b nb) m
     (let ((iv (vec-ref (vec-ref blocks b) 4)))
       (xa-air-sbce-def-map blocks (fx+ b 1) nb (xa-air-sbce-def-iv iv 0 (vec-len iv) m)))))
@@ -417,7 +417,7 @@
     (xa-air-sbce-ub-iv iv (fx+ i 1) n b (xa-air-sbce-ub-ops (vec-ref (vec-ref iv i) 3) nil b um))))
 
 ;; Build O(N) def -> use-block summary `!map` over `blocks[b..nb)` (instructions + terminators).
-(def- xa-air-sbce-use-blks ((blocks vec) (b i64) (nb i64) (um !map)) -> !map
+(def xa-air-sbce-use-blks ((blocks vec) (b i64) (nb i64) (um !map)) -> !map
   (if (fx>= b nb) um
     (let* ((blk (vec-ref blocks b)) (iv (vec-ref blk 4)) (tm (vec-ref blk 5))
            ((u1 !map) (xa-air-sbce-ub-iv iv 0 (vec-len iv) b um))
@@ -728,7 +728,7 @@
     (t nil)))
 
 ;; Single-pass O(V + I) inductive check that no instruction/terminator in `blocks[b..nb)` can forge or overwrite a length header.
-(def- xa-air-sbce-fn-no-forge-p ((blocks vec) (b i64) (nb i64) preds-m valtbl site-m ffi-p) -> bool
+(def xa-air-sbce-fn-no-forge-p ((blocks vec) (b i64) (nb i64) preds-m valtbl site-m ffi-p) -> bool
   (if (fx>= b nb) t
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
            (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
@@ -775,7 +775,7 @@
        (let ((info (xa-air-op-info op)))
          (and (not (null info))
               (fx= (fxand (nth 5 info) 1544) 0)
-              (or (fx= (fxand (nth 4 info) 2) 0)
+              (or (fx= (fxand (xa-air-opt-inst-eff-with-info ins info) 2) 0)
                   (xa-air-sbce-oh-store-disjoint-p ins b body blocks preds-m valtbl site-m no-forge-p ps))))))))
 
 ;; True when every instruction in `iv[i..n)` passes `xa-air-sbce-oh-vl-inst-ok-p`.
@@ -786,8 +786,8 @@
      (xa-air-sbce-oh-vl-iv-ok-p iv (fx+ i 1) n b body blocks preds-m valtbl site-m ffi-p no-forge-p ps))
     (t nil)))
 
-;; True when loop blocks `bids` contain no calls or memory-writing ops not proven disjoint from length header word.
-(def- xa-air-sbce-oh-vl-ok-p (bids bm body blocks preds-m valtbl site-m ffi-p no-forge-p ps) -> bool
+;; True when every block in `bids` satisfies the read-only/disjoint invariant required for outer-loop `vec-len` hoisting.
+(def xa-air-sbce-oh-vl-ok-p (bids bm body blocks preds-m valtbl site-m ffi-p no-forge-p ps) -> bool
   (if (null bids) t
     (let* ((b (car bids)) (iv (get bm b)) (tm (xa-air-blk-term (vec-ref blocks b)))
            (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
@@ -796,13 +796,14 @@
       (if (and tok (xa-air-sbce-oh-vl-iv-ok-p iv 0 (vec-len iv) b body blocks preds-m valtbl site-m ffi-p no-forge-p ps))
         (xa-air-sbce-oh-vl-ok-p (cdr bids) bm body blocks preds-m valtbl site-m ffi-p no-forge-p ps) nil))))
 
-;; Check whether `ins` is an outer-hoistable `vec-len` or `eff_lim` chain op (`l.sub`/`l.uge`/`l.select`).
-(def- xa-air-sbce-oh-cand (ins body ovr ps merged valtbl site-m sel vl-ok)
+;; Check whether `ins` is an outer-hoistable `vec-len`, `eff_lim` chain op (`l.sub`/`l.uge`/`l.select`), or 128-bit `v.broadcast`.
+(def- xa-air-sbce-oh-cand (ins body ovr ps merged valtbl site-m sel vl-ok vb-ok)
   (let* ((ds (xa-air-inst-dsts ins)) (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
          (dty (if (null d0) "" (str (xa-air-v-param-type d0))))
          (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
          (kind (cond
                  ((xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile") nil)
+                 ((and vb-ok (xa-air-sbce-wl-inst-pure-p ins) (xa-air-opt-licm-vbcast16-p ins)) 'vb16)
                  ((and vl-ok (equal op "l.load") (equal dty "i64") (fx= (xa-list-len as) 3)
                        (equal (nth 2 as) (xa-air-iop 3)) (xa-air-opt-licm-var-p (nth 1 as))) 'vlen)
                  ((and (or (equal op "l.sub") (equal op "l.uge")) (fx= (xa-list-len as) 2)
@@ -834,23 +835,23 @@
              (xa-air-opt-licm-vec-len-args-p (xa-air-inst-args ins) valtbl))))))
 
 ;; Select outer-hoistable candidates across one block `iv[i..n)`, threading `(cands-rev . sel)`.
-(def- xa-air-sbce-oh-sel-iv ((iv vec) (i i64) (n i64) body ovr ps merged valtbl site-m vl-ok st)
+(def- xa-air-sbce-oh-sel-iv ((iv vec) (i i64) (n i64) body ovr ps merged valtbl site-m vl-ok vb-ok st)
   (if (fx>= i n) st
     (let* ((ins (vec-ref iv i))
-           (c (xa-air-sbce-oh-cand ins body ovr ps merged valtbl site-m (cdr st) vl-ok)))
-      (xa-air-sbce-oh-sel-iv iv (fx+ i 1) n body ovr ps merged valtbl site-m vl-ok
+           (c (xa-air-sbce-oh-cand ins body ovr ps merged valtbl site-m (cdr st) vl-ok vb-ok)))
+      (xa-air-sbce-oh-sel-iv iv (fx+ i 1) n body ovr ps merged valtbl site-m vl-ok vb-ok
         (if (null c) st
           (cons (cons c (car st)) (put (cdr st) (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t)))))))
 
 ;; Select outer-hoistable candidates across non-cold body blocks `bids` in RPO.
-(def- xa-air-sbce-oh-sel-blks (bids bm body ovr ps merged blocks valtbl site-m vl-ok st)
+(def- xa-air-sbce-oh-sel-blks (bids bm body ovr ps merged blocks valtbl site-m vl-ok vb-ok st)
   (if (null bids) st
     (let* ((b (car bids)) (at (xa-air-blk-attrs (vec-ref blocks b)))
            (skip (or (xa-air-opt-licm-tag-p at "cold") (xa-air-opt-licm-tag-p at "no-licm"))))
-      (xa-air-sbce-oh-sel-blks (cdr bids) bm body ovr ps merged blocks valtbl site-m vl-ok
+      (xa-air-sbce-oh-sel-blks (cdr bids) bm body ovr ps merged blocks valtbl site-m vl-ok vb-ok
         (if skip st
           (let ((iv (get bm b)))
-            (xa-air-sbce-oh-sel-iv iv 0 (vec-len iv) body ovr ps merged valtbl site-m vl-ok st)))))))
+            (xa-air-sbce-oh-sel-iv iv 0 (vec-len iv) body ovr ps merged valtbl site-m vl-ok vb-ok st)))))))
 
 ;; Keep only valid hoisted ops in reverse order: `lim-step` (`b1` `l.uge` or `l.sub`) stays only if consumed by a kept `lim-sel`.
 (def- xa-air-sbce-oh-keep (cands-rev need acc)
@@ -941,16 +942,17 @@
 (def- xa-air-sbce-oh-ovr (ks pre ovr)
   (if (null ks) ovr (xa-air-sbce-oh-ovr (cdr ks) pre (put ovr (car ks) pre))))
 
-;; True when instruction vector `iv[i..n)` contains any outer-hoistable seed (`l.load` offset 3 or `l.select`).
-(def- xa-air-sbce-oh-iv-cand-p ((iv vec) (i i64) (n i64)) -> bool
+;; True when instruction vector `iv[i..n)` contains any outer-hoistable seed (`l.load` offset 3, `l.select`, or when `vb-allow` 128-bit `v.broadcast`).
+(def- xa-air-sbce-oh-iv-cand-p ((iv vec) (i i64) (n i64) vb-allow) -> bool
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
       (if (and (not (xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile"))
                (or (equal op "l.select")
+                   (and vb-allow (xa-air-sbce-wl-inst-pure-p ins) (xa-air-opt-licm-vbcast16-p ins))
                    (and (equal op "l.load") (fx= (xa-list-len (xa-air-inst-args ins)) 3)
                         (equal (xa-air-opt-loop-imm (nth 2 (xa-air-inst-args ins))) 3))))
         t
-        (xa-air-sbce-oh-iv-cand-p iv (fx+ i 1) n)))))
+        (xa-air-sbce-oh-iv-cand-p iv (fx+ i 1) n vb-allow)))))
 
 ;; Mark `b` and its `idom` ancestors in `cdom`, stopping at the first already-marked node (O(B) amortized across function).
 (def- xa-air-sbce-oh-mark-anc ((b i64) idom cdom)
@@ -959,11 +961,11 @@
       (xa-air-sbce-oh-mark-anc (if (and (numberp id) (fx>= id 0) (not (fx= id b))) id -1) idom (put cdom b t)))))
 
 ;; Precompute set of blocks dominating any outer-hoistable candidate block in O(B + I).
-(def- xa-air-sbce-oh-cand-dom ((blocks vec) (b i64) (nb i64) idom cdom)
+(def- xa-air-sbce-oh-cand-dom ((blocks vec) (b i64) (nb i64) idom vb-allow cdom)
   (if (fx>= b nb) cdom
     (let* ((iv (xa-air-blk-insts (vec-ref blocks b)))
-           (cd1 (if (xa-air-sbce-oh-iv-cand-p iv 0 (vec-len iv)) (xa-air-sbce-oh-mark-anc b idom cdom) cdom)))
-      (xa-air-sbce-oh-cand-dom blocks (fx+ b 1) nb idom cd1))))
+           (cd1 (if (xa-air-sbce-oh-iv-cand-p iv 0 (vec-len iv) vb-allow) (xa-air-sbce-oh-mark-anc b idom cdom) cdom)))
+      (xa-air-sbce-oh-cand-dom blocks (fx+ b 1) nb idom vb-allow cd1))))
 
 ;; Seed reachable predecessors `ps` of `b` into worklist `wl`, charging 1 work unit per edge scanned (`(cons wl1 work1)` or `'over`).
 (def- xa-air-sbce-oh-seed-edges (ps rn wl (work i64) (wlim i64))
@@ -984,7 +986,7 @@
       (xa-air-sbce-oh-fn-work blocks preds-m (fx+ b 1) nb (fx+ acc w)))))
 
 ;; Bounded backward BFS collecting `(list body bords work)` charging blocks + pred edges + live `bm[b]` insts against `(lim, wlim)` (strict O(V+E+I)).
-(def- xa-air-sbce-oh-body-wl (wl body bords (cnt i64) (work i64) (lim i64) (wlim i64) preds-m bm rn)
+(def xa-air-sbce-oh-body-wl (wl body bords (cnt i64) (work i64) (lim i64) (wlim i64) preds-m bm rn)
   (cond
     ((null wl) (list body bords work))
     ((has body (car wl)) (xa-air-sbce-oh-body-wl (cdr wl) body bords cnt work lim wlim preds-m bm rn))
@@ -1019,8 +1021,8 @@
     ((null (cdr runs)) (cons (car runs) acc))
     (t (xa-air-sbce-rn-mpass (cdr (cdr runs)) (cons (xa-air-sbce-rn-merge (car runs) (car (cdr runs)) nil) acc)))))
 
-;; Tail-recursive bottom-up merge-sort driver collapsing `runs` into one sorted `(rpo-num . bid)` list.
-(def- xa-air-sbce-rn-msort (runs)
+;; Tail-recursive bottom-up merge-sort driver collapsing `runs` into one sorted `(key . payload)` list.
+(def xa-air-sbce-rn-msort (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
@@ -1031,24 +1033,24 @@
   (if (null ps) (reverse acc) (xa-air-sbce-rn-unpair (cdr ps) (cons (cdr (car ps)) acc))))
 
 ;; Sort loop-body block IDs `bords` into ascending RPO order via O(|body| log |body|) bottom-up merge sort.
-(def- xa-air-sbce-rn-sort (bords rn)
+(def xa-air-sbce-rn-sort (bords rn)
   (if (or (null bords) (null (cdr bords))) bords
     (xa-air-sbce-rn-unpair (xa-air-sbce-rn-msort (xa-air-sbce-rn-runs bords rn nil)) nil)))
 
 ;; True when preheader `pre` is `'entry`, `"jump"`, or `"br"` (rejects `switch` fan-out; `br` speculation is safe because only immutable vec-len reads hoist).
-(def- xa-air-sbce-oh-pre-ok-p (pre (blocks vec)) -> bool
+(def xa-air-sbce-oh-pre-ok-p (pre (blocks vec)) -> bool
   (if (eq pre 'entry) t
     (let* ((term (xa-air-blk-term (vec-ref blocks pre)))
            (top (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term)))))
       (or (equal top "jump") (equal top "br")))))
 
 ;; Advance each edge-arg list in `ls` by 1 element in O(|ls|) (lockstep walk avoiding O(P^2) `nth`).
-(def- xa-air-sbce-oh-cdrs (ls acc)
+(def xa-air-sbce-oh-cdrs (ls acc)
   (if (null ls) (reverse acc)
     (xa-air-sbce-oh-cdrs (cdr ls) (cons (if (pairp (car ls)) (cdr (car ls)) nil) acc))))
 
 ;; True when head of every edge-arg list in `ls` equals `x` in O(|ls|).
-(def- xa-air-sbce-oh-all-hd-p (ls x) -> bool
+(def xa-air-sbce-oh-all-hd-p (ls x) -> bool
   (cond
     ((null ls) t)
     ((and (pairp (car ls)) (equal (car (car ls)) x)) (xa-air-sbce-oh-all-hd-p (cdr ls) x))
@@ -1077,7 +1079,7 @@
         (if ok (put ps pn x) ps)))))
 
 ;; Process one natural loop header `h` for outer-loop hoisting; state `gs = #(bm ovr entry-h cnt merged rem work)`.
-(def- xa-air-sbce-oh-one (h hm preds-m rn idom cdom blocks blkidx valtbl site-m raw-call-p no-forge-p (cap i64) gs)
+(def- xa-air-sbce-oh-one (h hm preds-m rn idom cdom blocks blkidx valtbl site-m raw-call-p no-forge-p vb-allow (cap i64) gs)
   (let ((rem (vec-ref gs 5)) (vis (vec-ref gs 6)))
     (if (or (fx<= rem 0) (not (has cdom h))) gs
       (let* ((bm (vec-ref gs 0)) (ovr (vec-ref gs 1)) (merged (vec-ref gs 4))
@@ -1103,7 +1105,9 @@
                 (if (fx< rem1p 0) gs-b
                   (let* ((ps (xa-air-sbce-oh-inv-params hps l-args p-args entry-p pre blocks blkidx preds-m idom valtbl (map)))
                          (vl-ok (xa-air-sbce-oh-vl-ok-p bids bm body blocks preds-m valtbl site-m raw-call-p no-forge-p ps))
-                         (st (xa-air-sbce-oh-sel-blks bids bm body ovr ps merged blocks valtbl site-m vl-ok (cons nil (map))))
+                         (lsum (if (and vb-allow vl-ok) (xa-air-opt-licm-summary bids bm blocks (list nil nil nil nil nil)) nil))
+                         (vb-ok (and vb-allow vl-ok (not (nth 0 lsum)) (not (nth 3 lsum))))
+                         (st (xa-air-sbce-oh-sel-blks bids bm body ovr ps merged blocks valtbl site-m vl-ok vb-ok (cons nil (map))))
                          (kept0 (xa-air-sbce-oh-keep (car st) (map) nil)))
                     (if (null kept0) gs-p
                       (let* ((dd (xa-air-sbce-oh-dedupe kept0 (map) (map) nil nil))
@@ -1143,13 +1147,13 @@
   (if (null ks) merged (xa-air-sbce-oh-merge-sub (cdr ks) sub (put merged (car ks) (get sub (car ks))))))
 
 ;; Sweep natural loop headers inner-to-outer within strict O(V+E+I) total work budget (`rem <= 4*(V+E+I)`).
-(def- xa-air-sbce-oh-loops (hdrs hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf (cap i64) gs)
+(def- xa-air-sbce-oh-loops (hdrs hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf vb-allow (cap i64) gs)
   (if (or (null hdrs) (fx<= (vec-ref gs 5) 0)) gs
-    (xa-air-sbce-oh-loops (cdr hdrs) hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf cap
-      (xa-air-sbce-oh-one (car hdrs) hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf cap gs))))
+    (xa-air-sbce-oh-loops (cdr hdrs) hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf vb-allow cap
+      (xa-air-sbce-oh-one (car hdrs) hm preds-m rn idom cdom blocks blkidx valtbl site-m rc nf vb-allow cap gs))))
 
 ;; Match `v` as `eff_lim(len, span)` in `def-m`: `(l.select (l.uge|l.ge len K) (l.sub len K) 0)` or swapped `(l.ult|l.lt len K) 0 (l.sub len K)`.
-(def- xa-air-sbce-lim-info (v def-m len-m)
+(def xa-air-sbce-lim-info (v def-m len-m)
   (cond
     ((has len-m v) (cons v 0))
     (t
@@ -1215,13 +1219,88 @@
       (xa-air-sbce-dom-facts blocks (fx+ b 1) nb blkidx pred-cnt def-m len-m bfm1))))
 
 ;; Build dominator-tree child adjacency map `p -> list of child bids` from `idom` (`i64-vec` or map) in O(nb).
-(def- xa-air-sbce-dom-kids (idom (k i64) (nb i64) km)
+(def xa-air-sbce-dom-kids (idom (k i64) (nb i64) km)
   (if (fx>= k nb) km
     (let ((p (if (i64-vecp idom) (i64-vec-ref idom k) (xa-sb-get-val k idom))))
       (xa-air-sbce-dom-kids idom (fx+ k 1) nb
         (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k)))
           (put km p (cons k (get km p)))
           km)))))
+
+;; Iterative O(|body|) Euler tour on dominator tree `kids` from root `h`, returning `(list tin tout pre-ord)`.
+(def xa-air-sbce-dom-tour (stk kids body (clk i64) tin tout ord)
+  (if (null stk) (list tin tout (reverse ord))
+    (let* ((fr (car stk)) (b (car fr)) (ex (cdr fr)))
+      (if ex
+        (xa-air-sbce-dom-tour (cdr stk) kids body (fx+ clk 1) tin (put tout b clk) ord)
+        (let ((stk1 (xa-air-sbce-dom-tour-push (get kids b) body (cons (cons b t) (cdr stk)))))
+          (xa-air-sbce-dom-tour stk1 kids body (fx+ clk 1) (put tin b clk) tout (cons b ord)))))))
+
+;; Push in-`body` dominator children `cs` onto `xa-air-sbce-dom-tour` DFS stack `stk`.
+(def- xa-air-sbce-dom-tour-push (cs body stk)
+  (if (null cs) stk
+    (let ((c (car cs)))
+      (xa-air-sbce-dom-tour-push (cdr cs) body (if (has body c) (cons (cons c nil) stk) stk)))))
+
+;; O(1) dominance test (`u` dominates `v` within `body`) using precomputed `(list tin tout pre-ord)` Euler tour.
+(def xa-air-sbce-dom-p ((u i64) (v i64) dt) -> bool
+  (let* ((tin (nth 0 dt)) (tout (nth 1 dt))
+         (tiu (get tin u)) (tiv (get tin v)) (tou (get tout u)) (tov (get tout v)))
+    (and (numberp tiu) (numberp tiv) (numberp tou) (numberp tov) (fx<= tiu tiv) (fx<= tov tou))))
+
+;; Convert list of edge arg lists `refs` into list of arg vectors for O(1) `pidx` lookup.
+(def- xa-air-sbce-wl-refs-to-vecs (refs acc)
+  (if (null refs) (reverse acc)
+    (xa-air-sbce-wl-refs-to-vecs (cdr refs) (cons (xa-air-list-to-vec (car refs)) acc))))
+
+;; Precompute `(cons lb (list arg-vec ...))` across `latches` once per header, or `'bad` if any latch lacks edges.
+(def xa-air-sbce-wl-latch-vecs (latches (blocks vec) hnm acc)
+  (if (null latches) (reverse acc)
+    (let* ((lb (car latches)) (tm (xa-air-blk-term (vec-ref blocks lb)))
+           (refs (if (null tm) nil (xa-air-opt-licm-refs-to (xa-air-term-args tm) hnm nil))))
+      (if (null refs) 'bad
+        (xa-air-sbce-wl-latch-vecs (cdr latches) blocks hnm
+          (cons (cons lb (xa-air-sbce-wl-refs-to-vecs refs nil)) acc))))))
+
+;; Collect all blocks in dominator subtree of `h` via explicit DFS stack, returning `(list dset blist ninsts)` or nil if too large.
+(def xa-air-sbce-wl-dom-sub (stk (blocks vec) kids dset blist (nb i64) (ni i64))
+  (cond
+    ((or (fx> nb 64) (fx> ni 420)) nil)
+    ((null stk) (list dset (reverse blist) ni))
+    (t
+     (let* ((b (car stk)) (cnt (vec-len (xa-air-blk-insts (vec-ref blocks b)))))
+       (xa-air-sbce-wl-dom-sub (xa-append-fast (get kids b) (cdr stk)) blocks kids
+         (put dset b t) (cons b blist) (fx+ nb 1) (fx+ ni cnt))))))
+
+;; Prepend parameter/destination names from `ps` onto `acc`.
+(def- xa-air-sbce-wl-pnames (ps acc)
+  (if (null ps) acc (xa-air-sbce-wl-pnames (cdr ps) (cons (nth 0 (car ps)) acc))))
+
+;; Collect all destination variable names defined across `iv[i..n)` into `acc`.
+(def- xa-air-sbce-wl-iv-dnames ((iv vec) (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (let ((ds (xa-air-inst-dsts (vec-ref iv i))))
+      (xa-air-sbce-wl-iv-dnames iv (fx+ i 1) n (xa-air-sbce-wl-pnames ds acc)))))
+
+;; Collect all def names and block names inside `blist` into `(cons def-ks bset-n)`.
+(def xa-air-sbce-wl-dom-defs (blist (blocks vec) dks bset)
+  (if (null blist) (cons dks bset)
+    (let* ((blk (vec-ref blocks (car blist)))
+           (d1 (xa-air-sbce-wl-pnames (xa-air-blk-params blk) dks))
+           (iv (xa-air-blk-insts blk))
+           (d2 (xa-air-sbce-wl-iv-dnames iv 0 (vec-len iv) d1)))
+      (xa-air-sbce-wl-dom-defs (cdr blist) blocks d2 (put bset (str (xa-air-blk-name blk)) t)))))
+
+;; Redirect `blk-ref` targets matching `old-nm` in `ops` to `new-nm` (preserving args).
+(def xa-air-sbce-wl-redir-ops (ops old-nm new-nm acc)
+  (if (null ops) (reverse acc)
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o))
+           (no (cond
+                 ((and (eq tg 'blk-ref) (equal (nth 1 o) old-nm)) (list 'blk-ref new-nm (nth 2 o)))
+                 ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (nth 2 o)) 'blk-ref) (equal (nth 1 (nth 2 o)) old-nm))
+                  (list 'sw-arm (nth 1 o) (list 'blk-ref new-nm (nth 2 (nth 2 o)))))
+                 (t o))))
+      (xa-air-sbce-wl-redir-ops (cdr ops) old-nm new-nm (cons no acc)))))
 
 ;; Record `span` under `key` in `lim-m` iff `span` strictly improves the existing dominating max span.
 (def- xa-air-sbce-lim-put (lim-m key (span i64))
@@ -1325,7 +1404,7 @@
         (if ok (put acc (xa-air-v-dst-name (car ds)) t) acc)))))
 
 ;; Single-pass O(V + I) scan collecting non-volatile packed-vector/string length defs across `blocks[b..nb)` (zero `map-keys` sort).
-(def- xa-air-sbce-safe-len-blks ((blocks vec) (b i64) (nb i64) vt acc)
+(def xa-air-sbce-safe-len-blks ((blocks vec) (b i64) (nb i64) vt acc)
   (if (fx>= b nb) acc
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sbce-safe-len-blks blocks (fx+ b 1) nb vt (xa-air-sbce-safe-len-iv iv 0 (vec-len iv) vt acc)))))
@@ -1370,13 +1449,14 @@
           (let* ((pv (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
             (if (fx= (map-len hm) 0) (cons fn 0)
-              (let ((cdom (xa-air-sbce-oh-cand-dom blocks 0 nb idom (map))))
+              (let* ((at (xa-air-fn-attrs fn))
+                     (vb-allow (not (xa-air-v-has-attr-p at "wasm-compact-mod")))
+                     (cdom (xa-air-sbce-oh-cand-dom blocks 0 nb idom vb-allow (map))))
                 (if (fx= (map-len cdom) 0) (cons fn 0)
                   (let* ((preds-m (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))
                          (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
                          (vt (xa-air-fn-valtbl fn))
                          (site-m (xa-air-sbce-site-map blocks 0 nb (map)))
-                         (at (xa-air-fn-attrs fn))
                          (cap (cond ((xa-air-v-has-attr-p at "tgt-wasm") 24)
                                     ((xa-air-v-has-attr-p at "tgt-a64") 10)
                                     (t 6)))
@@ -1386,7 +1466,7 @@
                          (nf (xa-air-sbce-fn-no-forge-p blocks 0 nb preds-m vt site-m rc))
                          (gs0 (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) budget 0))
                          (gs (xa-air-sbce-oh-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn idom cdom
-                               blocks blkidx vt site-m rc nf cap gs0))
+                               blocks blkidx vt site-m rc nf vb-allow cap gs0))
                          (vis (vec-ref gs 6)))
                     (if (fx= (vec-ref gs 3) 0) (cons fn (cons vis fnw))
                       (let* ((blks1 (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
@@ -1413,15 +1493,24 @@
 ;;; 4. Pillar C2 (x86-64 MIR & Wasm32 ISel): Zero-Privilege Base-Address Reuse
 ;;; ============================================================================
 
-;; Parse single-function AIR-L module string `src`, run `fold`, `hoist`, or `sl`, and format the resulting function.
+;; Parse single-function AIR-L module string `src`, run the selected `xa-air-sbce-*` pass (`mode`), and format the resulting function.
 (def xa-air-sbce-run-air-str ((mode str) (src str)) -> str
   (let* ((pr (xa-air-parse-str src))
          (fn (if (and (pairp pr) (car pr)) (car (xa-air-mod-funcs (cdr pr))) nil)))
-    (if (null fn) "ERR"
-      (xa-air-print-fn
-        (cond ((equal mode "fold") (xa-air-sbce-fold-dom-slab-fn fn))
-              ((equal mode "sl") (xa-air-sbce-sl-fn fn))
-              (t (xa-air-sbce-outer-hoist-fn fn)))))))
+    (cond
+      ((null fn) "ERR")
+      ((equal mode "wide-eff")
+       (let ((f1 (xa-air-sbce-wide-scan-fn fn)))
+         (cat "EFF=" (str (xa-air-fn-effects f1)) "\n" (xa-air-print-fn f1))))
+      (t
+       (xa-air-print-fn
+         (cond ((equal mode "fold") (xa-air-sbce-fold-dom-slab-fn fn))
+               ((equal mode "sl") (xa-air-sbce-sl-fn fn))
+               ((equal mode "vmask") (xa-air-sbce-vmask-fold-fn fn))
+               ((equal mode "win") (xa-air-sbce-win-loop-fn fn nil))
+               ((equal mode "wide") (xa-air-sbce-wide-scan-fn fn))
+               ((equal mode "licm") (xa-air-opt-licm-fn-on fn nil))
+               (t (xa-air-sbce-outer-hoist-fn fn))))))))
 
 ;; Return exact total x86-64 encoded byte length of MIR instruction list `xs` (via `xa-inst-size`).
 (def xa-air-sbce-x64-ir-bytes (xs (acc i64)) -> i64

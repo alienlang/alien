@@ -1095,16 +1095,28 @@
 ;; Public AIR-L module optimizer entry point (`'auto` profile for legacy callers without profile metadata).
 (def xa-air-opt-l-mod (lmod) (xa-air-opt-l-mod-prof lmod 'auto))
 
+;; Ensure every function in `fns` carries `"wasm-compact-mod"` when module-level `"wasm-compact"` is set.
+(def- xa-air-sbce-tag-wc-mod-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((f (car fns)) (at (xa-air-fn-attrs f))
+           (f1 (if (xa-air-v-has-attr-p at "wasm-compact-mod") f
+                 (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
+                   (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f)
+                   (xa-air-fn-blkidx f) (cons "wasm-compact-mod" at)))))
+      (xa-air-sbce-tag-wc-mod-fns (cdr fns) (cons f1 acc)))))
+
 ;; AIR-L module optimizer with explicit optimization profile `o2-opt` (`'o1`/`'os` skip `-O2`-only PTW).
 (def xa-air-opt-l-mod-prof (lmod o2-opt)
   (if (not (eq (xa-air-v-op-tag lmod) 'air-mod))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fs-p (equal (str (xa-air-mod-name lmod)) "freestanding"))
-           (fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs (if (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding") (xa-air-opt-no-sb2-mod lmod) lmod)) (xa-air-mod-data lmod)))
+           (wc-mod-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "wasm-compact"))
+           (fns0a0 (xa-air-mod-funcs (if (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding") (xa-air-opt-no-sb2-mod lmod) lmod)))
+           (fns0 (xa-air-opt-kd-mod-pass (if wc-mod-p (xa-air-sbce-tag-wc-mod-fns fns0a0 nil) fns0a0) (xa-air-mod-data lmod)))
            (cp-idx (if fs-p nil (xa-air-opt-r8-constprop-index fns0)))
            (fns0p (if fs-p (xa-air-opt-l-fns-pre-loop-ex fns0 nil nil) (xa-air-opt-l-fns-pre-loop fns0 nil)))
            (fns0a (if fs-p fns0p (xa-air-opt-r8-constprop-mod fns0p cp-idx)))
-           (fns0m (if (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "wasm-compact") (xa-air-ptw-wc-mask-f16 fns0a nil) fns0a))
+           (fns0m (if wc-mod-p (xa-air-ptw-wc-mask-f16 fns0a nil) fns0a))
            (fns0b (if (or (eq o2-opt 'o1) (eq o2-opt 'os)) fns0m (xa-air-ptw-mod-pass-safe fns0m (xa-air-mod-data lmod))))
            (fns1 (xa-air-ptw-post-fns-data fns0b (xa-air-mod-data lmod)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))

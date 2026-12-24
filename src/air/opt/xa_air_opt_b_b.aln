@@ -704,10 +704,31 @@
   (let ((sl (xa-air-opt-kb-attr-int (xa-air-inst-attrs ins) "slen")))
     (and (not (null sl)) (fx>= sl 128))))
 
+;; True when `fn` is strictly non-compact `-O2` (neither `-Os`, `"wasm-compact"`, nor module-wide `"wasm-compact-mod"`).
+(def xa-air-sbce-o2-noncompact-p (fn) -> bool
+  (let ((at (xa-air-fn-attrs fn)))
+    (and (xa-air-o2-only-fn-p fn)
+         (not (xa-air-v-has-attr-p at "wasm-compact-mod")))))
+
+;; True when `ty` is a 128-bit (16-byte) SIMD vector type `(vec ety lanes)`.
+(def xa-air-opt-licm-vbcast16-ty-p (ty) -> bool
+  (and (pairp ty) (eq (car ty) 'vec) (pairp (cdr ty)) (pairp (cddr ty))
+       (let ((eb (xa-air-scalar-type-bytes (str (nth 1 ty)))) (n (nth 2 ty)))
+         (and (fx> eb 0) (numberp n) (fx= (fx* eb n) 16)))))
+
+;; True when `ins` is a 128-bit `(v.broadcast (type vty) src)` eligible for `-O2` LICM under FP pressure budget.
+(def xa-air-opt-licm-vbcast16-p (ins) -> bool
+  (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+    (and (pairp ds) (null (cdr ds)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "v.broadcast")
+         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
+         (xa-air-opt-licm-vbcast16-ty-p (nth 1 (car ds)))
+         (equal (xa-air-v-op-arg1 (nth 0 as)) (nth 1 (car ds))))))
+
 ;; True when candidate `c` in a non-cold block is worth hoisting on its own under the register-pressure budget.
 (def xa-air-opt-licm-want-p (c skip-p (cx vec))
   (and (not (null c)) (not skip-p)
-       (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10)) (xa-air-opt-licm-fconst-p c))
+       (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10))
+                (or (xa-air-opt-licm-fconst-p c) (xa-air-opt-licm-vbcast16-p c)))
            (and (xa-air-opt-licm-dconst-p c)
                 (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10)))
                     (xa-air-opt-licm-lut-str-p c))))))
