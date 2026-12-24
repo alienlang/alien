@@ -416,19 +416,20 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     `AOSWL1 v2` **38.73** vs `38.97 / 54.67 ns`, plus a **47.6 KiB** gz9 zero-import Wasm32 lab and
     **203 public / 238 total** Lean 4.36.0 proofs.
   - AlienNet v3 ([`bench/os_net/results.json`](../bench/os_net/results.json), fail-closed 3-round median
-    pinned runs): **8.99M / 8.00M seg/s** (**9,303.4 MiB/s**) userspace IPv4/TCP ring on pre-accepted
-    `WireRing` slot with live authority refresh, **48.72M msg/s** (**56,681.0 MiB/s**, **1.06x** C11
-    `45.92M`, **1.07x** Rust `45.40M`, **#1**) 1,220 B and **82.81M msg/s** 64 B (**1.24x** Rust `66.71M`,
-    `0.90x` vs C11 `92.08M`, `Active WIP (optimization in progress)`) in-broker loopback (`20,000` ops =
-    2,000 x 10 batched), **417.6k ops/s** HTTP/1.1 12-header codec (**3.47x** faster than Go `net/http`,
-    **#1**), **3.80M ops/s** HTTP/1.1 zero-alloc response span parse (**1.29x** faster than C11 `llhttp`,
-    **#1**), **350.1k ops/s** (**5,470.9 MiB/s**) matched HTTP/2 HPACK Huffman + 16K (**1.18x** faster than
-    C11 `nghttp2`, **#1**), **13,757.8 MiB/s** 16 KiB TLS 1.3 record seal (**1.57x** faster than OpenSSL
-    3.5.9 BIO, **#1**), **7,111.2 MiB/s** 16 KiB TLS 1.3 record seal + open (**1.61x** faster than OpenSSL
-    3.5.9 BIO, **#1**), **2.09M ops/s** (**2,393.3 MiB/s**) live QUIC v1 1-RTT 1,200 B (**1.14x** faster
-    than OpenSSL 3.5.9 EVP with exact-token full-packet SHA-256 parity PASS, **#1**), plus **139.0-149.0
-    KiB** gz `T3-Wasm` + JS bridge bundles (`T2-quic-h3` `5.32 MiB`); standalone HTTP/3 + static non-Huffman
-    QPACK `460.7k ops/s` (`7,198.5 MiB/s`, unranked vs `ls-qpack` Huffman+history `406.0k`).
+    pinned runs): **10.02M / 10.09M seg/s** (**11,744.7 MiB/s**) userspace IPv4/TCP ring on pre-accepted
+    `WireRing` slot with live authority refresh, **51.47M msg/s** (**59,879.8 MiB/s**, **1.10x** C11
+    `46.85M`, **1.12x** Rust `45.85M`, **#1**) 1,220 B and **94.81M msg/s** 64 B (**1.42x** Rust `66.87M`,
+    `0.98x` vs C11 `96.91M`, about `0.91x` with the C11 step inlined,
+    `Active WIP (optimization in progress)`) in-broker loopback (`20,000` ops =
+    2,000 x 10 batched), **1.37M ops/s** HTTP/1.1 12-header codec (**11.37x** faster than Go `net/http`,
+    **#1**), **3.92M ops/s** HTTP/1.1 zero-alloc response span parse (**1.33x** faster than C11 `llhttp`,
+    **#1**), **394.3k ops/s** (**6,160.9 MiB/s**) matched HTTP/2 HPACK Huffman + 16K (**1.36x** faster than
+    C11 `nghttp2`, **#1**), **13,938.7 MiB/s** 16 KiB TLS 1.3 record seal (**1.59x** faster than OpenSSL
+    3.5.10 BIO, **#1**), **7,067.2 MiB/s** 16 KiB TLS 1.3 record seal + open (**1.58x** faster than OpenSSL
+    3.5.10 BIO, **#1**), **2.07M ops/s** (**2,365.6 MiB/s**) live QUIC v1 1-RTT 1,200 B (**1.12x** faster
+    than OpenSSL 3.5.10 EVP with exact-token full-packet SHA-256 parity PASS, **#1**), plus **136.5-144.1
+    KiB** gz `T3-Wasm` + JS bridge bundles (`T2-quic-h3` `5.53 MiB`); standalone HTTP/3 + static non-Huffman
+    QPACK `705.0k ops/s` (`11,015.2 MiB/s`, unranked vs `ls-qpack` Huffman+history `399.2k`).
   - Desktop (Native x86-64 **#1** vs matched-source C11 `-O3` on full-frame compose p50/p99 and 1-row L1
     strip p50-only; pinned idle physical core; Wasm32 reports 500-op batch-mean p50 alongside V8 JS per-op
     p50): 100% full-frame composition **88.78 us** native p50 (`103.36 us` p99; **1.48x** faster p50 and
@@ -1195,16 +1196,17 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     `SAE-H2E G20 PT` **148.89** vs `203.84 us` (**1.37x**).
   - **Resolved (AlienNet v3 HTTP/1.1 span parse, HTTP/2 HPACK Huffman, TLS 1.3 16K seal / seal + open, QUIC
     v1 1-RTT, 1,220 B loopback & 9/9 `#1` AlienNet broker/S2 suite):** Flipped HTTP/1.1 span parse to **#1**
-    (**3.80M ops/s**, **1.29x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**350.1k ops/s** /
-    **5,470.9 MiB/s**, **1.18x** `nghttp2`), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,757.8
-    / 7,111.2 MiB/s**, **1.57x / 1.61x** OpenSSL 3.5.9 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.09M
-    ops/s** / **2,393.3 MiB/s**, **1.14x** OpenSSL 3.5.9 EVP with exact SHA-256 parity), 1,220 B in-broker
-    loopback to **#1** (**48.72M msg/s** / **56,681.0 MiB/s** vs C11 `45.92M` [**1.06x**] and Rust `45.40M`
-    [**1.07x**]), and `net_broker_admit_s0_s1`
+    (**3.92M ops/s**, **1.33x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**394.3k ops/s** /
+    **6,160.9 MiB/s**, **1.36x** `nghttp2`), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,938.7
+    / 7,067.2 MiB/s**, **1.59x / 1.58x** OpenSSL 3.5.10 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.07M
+    ops/s** / **2,365.6 MiB/s**, **1.12x** OpenSSL 3.5.10 EVP with exact SHA-256 parity), 1,220 B in-broker
+    loopback to **#1** (**51.47M msg/s** / **59,879.8 MiB/s** vs C11 `46.85M` [**1.10x**] and Rust `45.85M`
+    [**1.12x**]), and `net_broker_admit_s0_s1`
     ([`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json)) to **#1** (**440.27
     ns** vs C11 `620.64 ns` [**1.41x**] and Rust `984.48 ns` [**2.24x**], completing **9/9 `#1` vs C11 and
     9/9 `#1` vs Rust**). Remaining **WIP (optimization in progress)**: AlienNet 20,000-op batched 64 B
-    loopback (`82.81M msg/s` = **1.24x** Rust `66.71M`, `0.90x` vs C11 `92.08M`), AlienFS hosted native ELF
+    loopback (`94.81M msg/s` = **1.42x** Rust `66.87M`, `0.98x` vs C11 `96.91M`, about
+    `0.91x` with the C11 step inlined), AlienFS hosted native ELF
     `.text` footprint targets (`footprint.{t0,t1,t1_enc}.{target_met,target_text_met}: false`) and Wasm32
     `T0` gz9 footprint target (`footprint.t0.target_gz_met: false` at `+12.37 KiB` vs `12 KiB`, while `t1` and
     `t1_enc` pass for `2/3` met), and Capstone quiet-window re-capture
