@@ -175,8 +175,11 @@
 (def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
 ;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
 (def- cuda-ext-p ((p str)) -> bool (ends-with-any-p (ascii-lower p) (list ".cu" ".cuh")))
+;; Distribution entrypoints and metadata must remain text, regular files and panel-reviewed, even when exempt from the language freeze.
+(def- release-path-p ((p str)) -> bool
+  (or (equal p "install.sh") (equal p "install.ps1") (s/starts-with p "packaging/")))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
-(def- text-source-p ((p str)) -> bool (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean")))
+(def- text-source-p ((p str)) -> bool (or (release-path-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
 (def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
@@ -192,7 +195,7 @@
 ;; 1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts)
 ;; 2. Mechanical docs/rendered/ language views
 ;; 3. .githooks/ shell hooks
-;; 4. Exact fixed bootstrap/setup scripts: tests/node_auth_check.sh, tools/bootstrap/stage0_vm.c, tools/scripts/setup-deps.sh, tools/scripts/git-merge-derived.sh
+;; 4. Exact fixed bootstrap/setup scripts, including pre-toolchain installers and the npm bin adapter only.
 ;; All ext/*, examples/*, lib/, tools/, src/, and remaining tests/* non-.aln files (including tests/ml/*_ref.py) are frozen.
 (def- exempt-non-aln-p ((p str)) -> bool
   (let ((lo (ascii-lower p)))
@@ -200,7 +203,8 @@
         (s/starts-with p "docs/rendered/")
         (s/starts-with p ".githooks/")
         (equal-any-p p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c"
-                             "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh")))))
+                             "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh"
+                             "install.sh" "install.ps1" "packaging/npm/cli/bin/alien.js")))))
 ;; True when non-.aln path p is inside the repo-wide frozen convertible non-.aln scope.
 (def- frozen-convertible-non-aln-p ((p str)) -> bool (and (non-aln-code-p p) (not (exempt-non-aln-p p))))
 ;; True when non-extension-matched path p (across ALL non-exempt trees including src/, bench/perf_guard/, root, .aln/.ALN) requires line-1 `#!` shebang inspection on regular blobs (100644 & 100755).
@@ -220,7 +224,7 @@
     ((s/starts-with p "tools/") "tools/") ((s/starts-with p "src/") "src/") ((s/starts-with p "lib/") "lib/")
     ((s/starts-with p "bench/") "bench/") (t "other")))
 ;; True when path p requires full 3-Frontier-LLM designated-panel review: compiler, ext, Lean proofs, security/crypto/vault/access/sig/TPM/entropy/TLS/auth/session/OIDC/MW/keystore/ACR, gate/verifier/perf-guard/doc-hygiene scripts, hooks/CI, and Makefile.
-(def- three-llm-path-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (starts-with-any-p p
+(def- three-llm-path-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (release-path-p p) (starts-with-any-p p
           (list "src/" "ext/" "bench/verify/" "lib/crypto" "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr" "lib/db_mobile/seal_key" "lib/dw/aql_session"
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
@@ -520,7 +524,10 @@
 (def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((nl (bytes-find-byte-in s i n 10))) (if (fx< nl 0) (fx+ acc 1)
         (count-lines-loop s (fx+ nl 1) n (fx+ acc 1))))))
 ;; Returns the per-file LOC cap for path p under active template layout ('flat/'nested/'none), or 0 if uncapped.
-(def- file-loc-cap ((p str) (layout sym)) -> i64 (cond ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
+(def- file-loc-cap ((p str) (layout sym)) -> i64 (cond
+    ((equal p "packaging/npm/cli/bin/alien.js") 64)
+    ((or (equal p "install.sh") (equal p "install.ps1")) 200)
+    ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; True when string s consists of >=1 ASCII digits.
 (def- digits-nonempty-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) (fx> n 0))
@@ -861,7 +868,7 @@
 ;; True when git diff-tree --raw modes (old-mode, new-mode) represent a plain non-executable regular file (`100644` added/modified/deleted) with zero symlink (`120000`), executable (`100755`), or gitlink (`160000`) changes.
 (def- regular-data-mode-p ((old-m str) (new-m str)) -> bool (and (or (equal old-m "000000") (equal old-m "100644"))
        (or (equal new-m "000000") (equal new-m "100644"))))
-;; Parses NUL-delimited `git diff-tree --ignore-submodules=none --raw --no-abbrev --no-renames -r -z` pairs into `#(live-paths any-code need-3 bench-pairs gitlinks symlinks)` while rejecting any non-100644 mode change from the bench data/doc exemption, recording mode `160000` gitlinks AND forbidden mode `120000` symlinks per commit, and collecting `(path . new-sha)` pairs for full-blob NUL verification on every exempt bench data/doc artifact.
+;; Parses NUL-delimited `git diff-tree --ignore-submodules=none --raw --no-abbrev --no-renames -r -z` pairs into `#(live-paths any-code need-3 bench-pairs gitlinks symlinks)` while rejecting any non-100644 mode change from the bench data/doc exemption, recording mode `160000` gitlinks AND forbidden mode `120000` symlinks per commit, and collecting `(path . new-sha)` pairs for full-blob text verification on exempt bench data and distribution files.
 (def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool)
                           (bpairs (list any)) (gls (list str)) (syms (list str))) -> (vec any)
   (cond ((or (null recs) (null (cdr recs))) (vec (reverse live) any-c need-3 (reverse bpairs) (reverse gls) (reverse syms))) (t
@@ -871,7 +878,8 @@
             (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m))) (is-bd (bench-data-doc-p p)) (p-code (or (code-path-p p) (and (not mode-ok) is-bd)))
             (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1)) (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
             (new-sha (if (and (fx> sp4 (fx+ sp3 1)) (not is-del)) (sub meta (fx+ sp3 1) sp4) ""))
-            (bp1 (if (and is-bd (not is-del) (equal new-m "100644")) (cons (cons p new-sha) bpairs) bpairs))
+            (bp1 (if (or (and is-bd (equal new-m "100644")) (and (release-path-p p) (reg-mode-p new-m)))
+                   (cons (cons p new-sha) bpairs) bpairs))
             (gls1 (if (equal new-m "160000") (cons p gls) gls))
             (syms1 (if (and (equal new-m "120000") (symlink-forbidden-p p)) (cons p syms) syms)))
        (parse-raw-commit-z rest (if is-del live (cons p live)) (or any-c p-code) (or need-3 (three-llm-path-p p)) bp1 gls1 syms1)))))
@@ -924,7 +932,7 @@
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
                       (or (fx> (file-loc-cap p layout) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p layout)))
-                          (bench-data-doc-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
+                          (bench-data-doc-p p) (release-path-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
@@ -932,7 +940,7 @@
       (if (fx= (at r 0) 0) (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map)) (map)))))
 ;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
 (def- symlink-forbidden-p ((p str)) -> bool (let ((lo (ascii-lower p)))
-    (or (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
+    (or (release-path-p lo) (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
         (s/ends-with lo ".aln") (s/ends-with lo ".lean") (s/ends-with lo ".md")
         (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
@@ -997,8 +1005,8 @@
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3)) e3))
            (dmsg (doc-root-violation-msg p))
            (e4b (if (fx> (len dmsg) 0) (cons dmsg e4) e4))
-           (e5 (if (and (bench-data-doc-p p) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
-                     (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4b) e4b)
+           (e5 (if (and (or (bench-data-doc-p p) (release-path-p p)) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
+                     (cons (cat "binary/non-UTF-8/control byte forbidden in distribution or benchmark text: " p) e4b) e4b)
                    (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
       (check-blob-paths-loop head-sha (cdr paths) modes blobs layout e5))))
 ;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`) at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
@@ -1075,10 +1083,10 @@
                    (e1 (if (and is-bin (or (text-source-p path) (bench-data-doc-p path) (frozen-convertible-non-aln-p path)))
                          (cons (cat "binary-classified diff in outgoing commit " sha " on text/data path: " path) errs)
                          errs))) (check-commit-binary-z sha (cdr recs) e1))))))))
-;; Verifies EVERY exempt bench data/doc blob in `pairs` (`(path . sha)`) from preloaded `blobs` map is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8 across the entire blob), failing closed.
+;; Verifies EVERY distribution or exempt bench data/doc blob in `pairs` (`(path . sha)`) from preloaded `blobs` map is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8 across the entire blob), failing closed.
 (def- check-blobs-nul-loop ((ctx str) (pairs (list any)) (blobs any) (errs (list str))) -> (list str) (if (null pairs)
     errs (let* ((p (car (car pairs))) (e1 (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
-                   (cons (cat "binary/non-UTF-8/control byte in " ctx " on exempt bench data/doc blob: " p) errs)
+                   (cons (cat "binary/non-UTF-8/control byte in " ctx " on distribution or benchmark text: " p) errs)
                    errs) (cons (cat "cannot read git blob in " ctx " for text/UTF-8 check: " p) errs)))) (check-blobs-nul-loop ctx (cdr pairs) blobs e1))))
 ;; Reverses every value list inside a trailer map `(map str (list str))` in O(total trailers).
 (def- rev-tmap-vals ((acc (map str (list str)))) -> (map str (list str))
@@ -2294,6 +2302,14 @@
                       (not (frozen-convertible-non-aln-p ".githooks/helper.sh")) (not (frozen-convertible-non-aln-p "tests/node_auth_check.sh"))
                       (not (frozen-convertible-non-aln-p "tools/bootstrap/stage0_vm.c")) (not (frozen-convertible-non-aln-p "tools/scripts/setup-deps.sh"))
                       (not (frozen-convertible-non-aln-p "tools/scripts/git-merge-derived.sh"))
+                      (not (frozen-convertible-non-aln-p "install.sh")) (not (frozen-convertible-non-aln-p "install.ps1"))
+                      (not (frozen-convertible-non-aln-p "packaging/npm/cli/bin/alien.js"))
+                      (frozen-convertible-non-aln-p "tools/install.sh") (frozen-convertible-non-aln-p "reinstall.ps1")
+                      (frozen-convertible-non-aln-p "packaging/npm/cli/bin/stage.js") (frozen-convertible-non-aln-p "Install.sh")
+                      (frozen-convertible-non-aln-p "packaging/npm/cli/bin/Alien.js") (frozen-convertible-non-aln-p "packaging/npm/cli/postinstall.js")
+                      (nas/frozen-vendor-build-path-p "packaging/npm/cli/node_modules/x/package.json") (nas/frozen-vendor-build-path-p "packaging/build/log")
+                      (release-guarded-p "install.sh") (release-guarded-p "install.ps1") (release-guarded-p "packaging/npm/cli/bin/alien.js")
+                      (release-guarded-p "packaging/npm/cli/package.json") (release-guarded-p "packaging/test.aln")
                       (not (frozen-convertible-non-aln-p "ext/touch/core.aln")) (not (frozen-convertible-non-aln-p "examples/app/style.css"))))
          (bkt-ok (and (equal (frozen-bucket "ext/touch/core/am.c") "ext/touch/") (equal (frozen-bucket "ext/touch_kit/web/ui.mjs") "ext/touch_kit/")
                       (equal (frozen-bucket "ext/audio_rt/native/a.c") "ext/audio_rt/") (equal (frozen-bucket "ext/game/web/g.mjs") "ext/game/")
@@ -2302,6 +2318,17 @@
                       (equal (frozen-bucket "tests/touch/a.c") "tests/touch/") (equal (frozen-bucket "tests/ml/helpers/not_a_parity_ref.py") "tests/ml/"))))
     (st-chk-non-aln-hardening (st-chk (and cls-ok bkt-ok)
       "93-ext zero-alloc shared non-.aln classifier closes ext/*/examples/*/tests/* & .htm/.inc/.s/.html/.cxx loopholes with per-subdir buckets" fails))))
+;; Assert that no distribution language exemption also exempts an entrypoint from review or file integrity checks.
+(def- release-guarded-p ((p str)) -> bool
+  (let* ((raw (parse-raw-commit-z (list ":000000 100755 0000 1111 A" p) nil nil nil nil nil nil))
+         (sym-change (parse-raw-commit-z (list ":100644 120000 1111 2222 T" p) nil nil nil nil nil nil))
+         (code (at raw 1)) (panel (at raw 2)))
+    (and code panel (equal (at sym-change 5) (list p)) (text-source-p p)
+         (pairp (check-commit-binary-z "abc" (list (cat "-\t-\t" p)) nil))
+         (pairp (check-blobs-nul-loop "abc" (at raw 3) (map p (s/hex-to-bytes "00")) nil))
+         (fx> (len (check-review-trailer "abc" "" code panel)) 0)
+         (fx> (len (check-review-trailer "abc" "Reviewed-By: gemini-4-neon (0C/0H/0M)" code panel)) 0)
+         (equal (check-review-trailer "abc" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" code panel) ""))))
 ;; Unit tests for bulletproof env shebang parser, universal 100644/100755 coverage (incl. src/, bench/perf_guard/, root, .ALN/.aln), & in-place Pure-Alien neutral 0-credit.
 (def- st-chk-shebang-hardening ((fails i64)) -> i64 !io
   (let* ((z40 "0000000000000000000000000000000000000000") (o1 "1111111111111111111111111111111111111111")
