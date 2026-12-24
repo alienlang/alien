@@ -1,0 +1,914 @@
+;;; tests/multi_target/fixtures/leaf_cabi/host_win64_pal.aln
+;;; Runs a Win64 COFF program on Linux against an emulated kernel32 file, path, and argv API.
+;;; Usage: host_win64_pal <obj> <command line> <cwd> [<PAL fixture directory> | MODE]
+;;; MODE `check`, `alloc`, and `utf8` make the UTF-16 check of the command line, the argv block
+;;; allocation, or the argv conversion fail, and `badfree` passes memory that VirtualAlloc did
+;;; not return to VirtualFree. A check that fails inside an emulated Win32 call ends the
+;;; process with code 77.
+;;;
+;;; Every Win32 entry point is a machine-code thunk that spills its ms_abi arguments and calls
+;;; `win32` with an API number and a pointer to them. File operations act on real Linux files.
+;;; int, BOOL, and DWORD results carry garbage in their upper 32 bits, as Win64 permits.
+;;; Command line and path arguments are UTF-8, except that a three-byte encoded surrogate
+;;; becomes an unpaired UTF-16 surrogate.
+
+(import str :as s)
+(import win64_coff_loader :as w)
+
+(extern-c c-extra "w64_register_extra" ((name c-ptr) (fn c-ptr)) -> void)
+(extern-c c-import "w64_lookup_import" ((name c-ptr)) -> c-ptr)
+(extern-c c-rwx "w64_mmap_rwx" ((sz u64)) -> c-ptr)
+(extern-c c-protect "w64_mprotect" ((p c-ptr) (sz u64) (prot i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-statx "statx"
+  ((dirfd i32) (path c-ptr) (flags i32) (mask u32) (buf c-ptr)) -> i32)
+(extern-c c-open "open" ((path c-ptr) (flags i32) (mode i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-ptr) (mode u32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-ptr)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-ptr)) -> i32)
+(extern-c c-rename "rename" ((src c-ptr) (dst c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+
+;; ---- UTF-8 and UTF-16 ----
+
+;; Read or write the WCHAR at index i of w.
+(def- wc-at ((w int) (i i64)) -> i64 !ffi
+  (fx+ (ffi-read-u8 w (fx* i 2)) (fx* 256 (ffi-read-u8 w (fx+ (fx* i 2) 1)))))
+(def- wc-put! ((w int) (i i64) (c i64)) -> i64 !ffi
+  (progn
+    (ffi-write-u8 w (fx* i 2) (fxand c 255))
+    (ffi-write-u8 w (fx+ (fx* i 2) 1) (fxshr c 8))
+    0))
+
+;; WCHAR count of w before its NUL.
+(def- wc-len ((w int) (i i64)) -> i64 !ffi
+  (if (fx= (wc-at w i) 0) i (wc-len w (fx+ i 1))))
+
+;; Fold n continuation bytes at p+i into acc; -1 when one is not a continuation byte.
+(def- u8-tail ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx= n 0)
+    acc
+    (let ((b (ffi-read-u8 p i)))
+      (if (fx= (fxand b 192) 128)
+        (u8-tail p (fx+ i 1) (fx- n 1) (fx+ (fx* acc 64) (fxand b 63)))
+        -1))))
+
+;; Byte length of the UTF-8 sequence that starts with b (0 when b cannot start one).
+(def- u8-width ((b i64)) -> i64
+  (cond ((fx< b 128) 1) ((fx< b 194) 0) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 245) 4) (t 0)))
+
+;; Decode the code point at p+i, or -1 when malformed. Surrogates pass only with `wtf`.
+(def- u8-cp ((p int) (i i64) (wtf bool)) -> i64 !ffi
+  (let* ((b (ffi-read-u8 p i))
+         (n (u8-width b))
+         (c (cond ((fx= n 0) -1) ((fx= n 1) b)
+                  (t (u8-tail p (fx+ i 1) (fx- n 1) (fxand b (fx- (fxshl 1 (fx- 7 n)) 1)))))))
+    (cond
+      ((and (fx= n 3) (fx< c 2048)) -1)
+      ((and (fx= n 4) (or (fx< c 65536) (fx> c 1114111))) -1)
+      ((and (not wtf) (fx>= c 55296) (fx<= c 57343)) -1)
+      (t c))))
+
+;; Decode C string p from byte i into w[o..cap) through its NUL; returns the WCHAR count
+;; needed, or -1 when malformed.
+(def- u8->w ((p int) (i i64) (w int) (o i64) (cap i64) (wtf bool)) -> i64 !ffi
+  (let* ((c (u8-cp p i wtf))
+         (units (if (fx>= c 65536) 2 1)))
+    (cond
+      ((fx< c 0) -1)
+      (t
+       (if (fx<= (fx+ o units) cap)
+         (if (fx= units 1)
+           (wc-put! w o c)
+           (progn
+             (wc-put! w o (fx+ 55296 (fxshr (fx- c 65536) 10)))
+             (wc-put! w (fx+ o 1) (fx+ 56320 (fxand (fx- c 65536) 1023)))))
+         0)
+       (if (fx= c 0)
+         (fx+ o 1)
+         (u8->w p (fx+ i (u8-width (ffi-read-u8 p i))) w (fx+ o units) cap wtf))))))
+
+;; Write the UTF-8 encoding of code point c at p+o when it fits below cap; returns its length.
+(def- u8-put! ((p int) (o i64) (cap i64) (c i64)) -> i64 !ffi
+  (let ((n (cond ((fx< c 128) 1) ((fx< c 2048) 2) ((fx< c 65536) 3) (t 4))))
+    (if (fx<= (fx+ o n) cap)
+      (if (fx= n 1)
+        (ffi-write-u8 p o c)
+        (progn
+          (ffi-write-u8 p o
+            (fx+ (fxand 255 (fxshl 255 (fx- 8 n))) (fxshr c (fx* 6 (fx- n 1)))))
+          (u8-put-tail! p (fx+ o 1) c (fx- n 2)))))
+    n))
+(def- u8-put-tail! ((p int) (o i64) (c i64) (k i64)) -> i64 !ffi
+  (if (fx< k 0)
+    0
+    (progn
+      (ffi-write-u8 p o (fx+ 128 (fxand 63 (fxshr c (fx* 6 k)))))
+      (u8-put-tail! p (fx+ o 1) c (fx- k 1)))))
+
+;; Encode w[i..n) as UTF-8 into p[o..cap), or through the NUL when n is -1. Returns the byte
+;; count needed, or -1 for an unpaired surrogate.
+(def- w->u8 ((w int) (i i64) (n i64) (p int) (o i64) (cap i64)) -> i64 !ffi
+  (if (fx= i n)
+    o
+    (let* ((c (wc-at w i))
+           (hi (and (fx>= c 55296) (fx< c 56320) (not (fx= (fx+ i 1) n))))
+           (c2 (if hi (wc-at w (fx+ i 1)) 0))
+           (pair-p (and hi (fx>= c2 56320) (fx< c2 57344)))
+           (cp (if pair-p (fx+ 65536 (fx+ (fx* 1024 (fx- c 55296)) (fx- c2 56320))) c)))
+      (cond
+        ((and (fx>= cp 55296) (fx< cp 57344)) -1)
+        ((and (fx= c 0) (fx= n -1)) (fx+ o (u8-put! p o cap 0)))
+        (t (w->u8 w (fx+ i (if pair-p 2 1)) n p (fx+ o (u8-put! p o cap cp)) cap))))))
+
+;; Allocate a NUL-terminated UTF-16 copy of s that ends at an unreadable page.
+(def- new-wide ((s str)) -> int !ffi
+  (let* ((p (w/w64-alloc-str s))
+         (n (fx* 2 (u8->w p 0 0 0 0 t)))
+         (room (fxand (fx+ n 4095) -4096))
+         (base (c-rwx (fx+ room 4096)))
+         (w (+ base (fx- room n))))
+    (w/w64-chk (fx> n 0) "test text is encodable")
+    (c-protect (+ base room) 4096 0)
+    (u8->w p 0 w 0 n t)
+    w))
+
+;; ---- Emulated kernel32 ----
+
+;; Context slots: 0 open handles, 8 live VirtualAlloc blocks, 16 blocks ever allocated,
+;; 24 command line, 32 cwd, 40 real VirtualAlloc, 48 real VirtualFree, 56 pointer result,
+;; 64/72/80 fuses of VirtualAlloc, MultiByteToWideChar, and WideCharToMultiByte, 88 exe path,
+;; 96/104 access and disposition of the last CreateFileW, 112 open search handles, 120 result
+;; of the current API call, 128 flags of the last CreateFileW, 1024.. live (address, size)
+;; pairs.
+(def- slot ((c int) (o i64)) -> i64 !ffi (ffi-read-i64 c o))
+(def- bump! ((c int) (o i64) (d i64)) -> i64 !ffi
+  (progn (ffi-write-i64 c o (fx+ (slot c o) d)) 0))
+
+;; Burn one call of the fuse at o; true when this is the call that must fail.
+(def- blown ((c int) (o i64)) -> bool !ffi
+  (let ((n (slot c o)))
+    (if (fx> n 0) (ffi-write-i64 c o (fx- n 1)) 0)
+    (fx= n 1)))
+
+;; Check that n bytes at p end exactly where the live block that holds p ends, when there is
+;; one.
+(def- chk-room ((c int) (p int) (n i64) (o i64)) -> bool !ffi
+  (if (fx>= o 4096)
+    t
+    (let ((d (- p (ffi-read-ptr c o))) (size (ffi-read-ptr c (fx+ o 8))))
+      (if (and (>= d 0) (< d size) (> (ffi-read-ptr c o) 0))
+        (w/w64-chk (= (+ d n) size) "output buffer ends with its block")
+        (chk-room c p n (fx+ o 16))))))
+
+;; Pointer p as the i64 result of an API call.
+(def- ret-ptr ((c int) (p int)) -> i64 !ffi (progn (ffi-write-ptr c 56 p) (slot c 56)))
+
+;; Argument i of an API call.
+(def- arg ((a int) (i i64)) -> int !ffi (w/w64-rd-u64-le a (fx* i 8)))
+(def- arg32 ((a int) (i i64)) -> i64 !ffi (ffi-read-u32 a (fx* i 8)))
+
+;; A 32-bit result with garbage upper bits, optionally after setting LastError.
+(def- ret32 ((v i64)) -> i64 (fx- v (fx* 1311768467 4294967296)))
+(def- fail32 ((e i64)) -> i64 !ffi (progn (w/w64-set-last-err e) (ret32 0)))
+
+;; Win32 error for the current Linux errno.
+(def- win-errno () -> i64 !ffi
+  (let ((e (ffi-read-i32 (c-errno) 0)))
+    (cond ((fx= e 2) 2) ((fx= e 20) 3) ((fx= e 13) 5) ((fx= e 21) 5) ((fx= e 17) 183)
+          ((fx= e 36) 206) ((fx= e 39) 145) (t 31))))
+(def- bool32 ((rc i64)) -> i64 !ffi (if (fx= rc 0) (ret32 1) (fail32 (win-errno))))
+
+;; Linux path of WCHAR path w, as a C string in a fresh 8 KiB buffer. Paths past the Linux
+;; limit name a missing file.
+(def- path-of ((w int)) -> int !ffi
+  (let* ((p (ffi-alloc-buf 8192)) (n (w->u8 w 0 -1 p 0 8192)))
+    (w/w64-chk (fx< (wc-len w 0) 32768) "Win32 paths stay below 32768 WCHARs")
+    (w/w64-chk (fx> n 0) "Win32 path is valid UTF-16")
+    (if (fx> n 4096) (ffi-write-u8 p 0 0) 0)
+    p))
+
+;; True when C string path p contains needle.
+(def- named ((p int) (needle str)) -> bool !ffi (w/w64-cstr-has p needle))
+
+;; Fill 52-byte BY_HANDLE_FILE_INFORMATION d (reparse tag at d+52) from path p; Linux rc. File
+;; index and volume serial get high bits that a truncation or sign extension would corrupt. A
+;; file or directory without owner write permission is read-only. `notag` files fail tag
+;; queries, as on file systems without them, and `noinfo` files fail every query.
+(def- file-info! ((p int) (nofollow bool) (d int)) -> i64 !ffi
+  (let* ((sx (ffi-alloc-buf 256))
+         (rc (c-statx -100 p 0 2047 sx))
+         (dir-p (and (fx= rc 0) (fx= (fxand (ffi-read-u32 sx 28) 61440) 16384)))
+         (rc2 (if nofollow (c-statx -100 p 256 2047 sx) rc))
+         (link-p (fx= (fxand (ffi-read-u32 sx 28) 61440) 40960))
+         (cloud (or (named p "dedup") (named p "notag.reparse")))
+         (size (if (or dir-p link-p) 0 (ffi-read-i64 sx 40)))
+         (ro (if (fx= (fxand (ffi-read-u32 sx 28) 128) 0) 1 0))
+         (ft (fx+ 116444736000000000
+               (fx+ (fx* (ffi-read-i64 sx 112) 10000000) (fx/ (ffi-read-u32 sx 120) 100)))))
+    (ffi-memset d 0 56)
+    (put32 d 0 (fx+ (if dir-p 16 32) (fx+ ro (if (or link-p cloud) 1024 0))))
+    (put32 d 20 (fxand ft 4294967295))
+    (put32 d 24 (fxshr ft 32))
+    (put32 d 28 2596069104)
+    (put32 d 32 (fxshr size 32))
+    (put32 d 36 (fxand size 4294967295))
+    (put32 d 44 (fx+ 2147483648 (fxshr (ffi-read-i64 sx 32) 32)))
+    (put32 d 48 (fxand (ffi-read-i64 sx 32) 4294967295))
+    (put32 d 52 (cond ((named p "notag") 1) ((named p "noinfo") 2)
+                      ((and link-p (named p "junction")) 2684354563)
+                      (link-p 2684354572) (cloud 2147483667) (t 0)))
+    (ffi-free-buf sx 256)
+    rc2))
+(def- put32 ((p int) (o i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p o (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0))
+
+;; True for the access masks and flags that the PAL passes to CreateFileW.
+(def- known-open ((access i64) (flags i64)) -> bool
+  (if (fx= flags 128)
+    (or (fx= access 2147483648) (fx= access 1073741824) (fx= access 3221225472)
+        (fx= access 1048580) (fx= access 2148532228))
+    (and (or (fx= access 128) (fx< access 36))
+         (or (fx= flags 33554432) (fx= flags 35651584)))))
+
+;; Linux open flags for Win32 access and disposition.
+(def- open-flags ((access i64) (disp i64)) -> i64
+  (let ((wr (not (fx= (fxand access 1073741830) 0)))
+        (rd (not (fx= (fxand access 2147483648) 0))))
+    (fx+ (cond ((and rd wr) 2) (wr 1) (t 0))
+      (fx+ (if (fx= (fxand access 1073741828) 4) 1024 0)
+        (cond ((fx= disp 1) 192) ((fx= disp 2) 576) ((fx= disp 4) 64) ((fx= disp 5) 512)
+              (t 0))))))
+
+;; True when C string path p has a wildcard.
+(def- wild ((p int)) -> bool !ffi (or (named p "*") (named p "?")))
+
+;; CreateFileW. A handle is a 72-byte object: +0 Linux fd or -1, +8 file information and tag.
+;; Names containing `denied` or `locked` refuse every open; wildcards are not file names.
+(def- create-file ((c int) (a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0)))
+         (access (arg32 a 1))
+         (disp (arg32 a 4))
+         (flags (arg32 a 5))
+         (h (ffi-alloc-buf 72))
+         (rc (file-info! p (not (fx= (fxand flags 2097152) 0)) (+ h 8)))
+         (e (cond
+              ((wild p) 123)
+              ((named p "denied") 5)
+              ((named p "locked") 32)
+              ((and (not (fx= rc 0)) (or (fx= disp 3) (fx= disp 5))) (win-errno))
+              ((and (fx= rc 0) (fx= disp 1)) 80)
+              ((and (fx= rc 0) (not (fx= (fxand (ffi-read-u32 h 8) 16) 0))
+                    (fx= (fxand flags 33554432) 0)) 5)
+              ((and (fx= (fxand access 32) 32) (not (fx= (c-access p 1) 0))) 5)
+              (t 0)))
+         (meta (or (fx= access 128) (fx< access 36)))
+         (fd (if (or meta (not (fx= e 0))) -1 (c-open p (open-flags access disp) 420)))
+         (e2 (if (and (fx= e 0) (not meta) (fx< fd 0)) (win-errno) e)))
+    (w/w64-chk (and (fx= (arg32 a 2) 7) (= (arg a 3) 0) (= (arg a 6) 0)
+                    (known-open access flags) (or (not meta) (fx= disp 3)))
+      "CreateFileW arguments")
+    (ffi-write-i64 c 96 access)
+    (ffi-write-i64 c 104 disp)
+    (ffi-write-i64 c 128 flags)
+    (ffi-free-buf p 8192)
+    (ffi-write-i64 h 0 fd)
+    (if (fx= e2 0)
+      (progn (bump! c 0 1) (ret-ptr c h))
+      (progn (ffi-free-buf h 72) (w/w64-set-last-err e2) -1))))
+
+;; Result of a conversion that needs n units (-1: malformed) and has room for cap (0: measure).
+(def- converted ((n i64) (cap i64)) -> i64 !ffi
+  (cond ((fx< n 0) (fail32 1113))
+        ((and (fx> cap 0) (fx> n cap)) (fail32 122))
+        (t (ret32 n))))
+
+;; MultiByteToWideChar and WideCharToMultiByte for CP_UTF8.
+(def- to-wide ((c int) (a int)) -> i64 !ffi
+  (let* ((cap (arg32 a 5))
+         (_ (chk-room c (arg a 4) (fx* 2 cap) 1024))
+         (n (if (blown c 72) -1 (u8->w (arg a 2) 0 (arg a 4) 0 cap nil))))
+    (w/w64-chk (and (fx= (arg32 a 0) 65001) (fx= (arg32 a 1) 8) (fx= (arg32 a 3) 4294967295)
+                    (if (fx= cap 0) (= (arg a 4) 0) t))
+      "MultiByteToWideChar is strict CP_UTF8 on a C string")
+    (if (and (fx< n 0) (fx> cap 0) (fx> (valid-units (arg a 2) 0 0) cap))
+      (fail32 122)
+      (converted n cap))))
+
+;; WCHARs of C string p from byte i before its NUL or first malformed byte, which Win32 does
+;; not reach when the buffer fills up first.
+(def- valid-units ((p int) (i i64) (n i64)) -> i64 !ffi
+  (let ((c (u8-cp p i nil)))
+    (if (fx<= c 0)
+      n
+      (valid-units p (fx+ i (u8-width (ffi-read-u8 p i))) (fx+ n (if (fx>= c 65536) 2 1))))))
+(def- to-utf8 ((c int) (a int)) -> i64 !ffi
+  (let* ((cap (arg32 a 5))
+         (n0 (arg32 a 3))
+         (_ (chk-room c (arg a 4) cap 1024))
+         (n (if (blown c 80) -1
+              (w->u8 (arg a 2) 0 (if (fx= n0 4294967295) -1 n0) (arg a 4) 0 cap))))
+    (w/w64-chk (and (fx= (arg32 a 0) 65001) (fx= (arg32 a 1) 128) (= (arg a 6) 0)
+                    (= (arg a 7) 0) (fx< cap 2147483648) (if (fx= cap 0) (= (arg a 4) 0) t))
+      "WideCharToMultiByte is strict CP_UTF8 without default characters")
+    (converted n cap)))
+
+;; GetCurrentDirectoryW and GetModuleFileNameW, each with its own truncation protocol. An empty
+;; cwd is one that access checks refuse.
+(def- cwd-w ((c int) (cap i64) (buf int)) -> i64 !ffi
+  (let ((n (wc-len (slot c 32) 0)))
+    (chk-room c buf (fx* 2 cap) 1024)
+    (if (fx< n cap) (copy-wide! (slot c 32) buf 0 (fx+ n 1)) 0)
+    (if (fx= n 0) (fail32 5) (ret32 (if (fx< n cap) n (fx+ n 1))))))
+(def- exe-w ((c int) (module int) (buf int) (cap i64)) -> i64 !ffi
+  (let ((n (wc-len (slot c 88) 0)))
+    (w/w64-chk (= module 0) "GetModuleFileNameW queries the program")
+    (chk-room c buf (fx* 2 cap) 1024)
+    (copy-wide! (slot c 88) buf 0 (if (fx< n cap) (fx+ n 1) (fx- cap 1)))
+    (if (fx< n cap)
+      (ret32 n)
+      (progn (wc-put! buf (fx- cap 1) 0) (w/w64-set-last-err 122) (ret32 cap)))))
+(def- copy-wide! ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (wc-put! dst i (wc-at src i)) (copy-wide! src dst (fx+ i 1) n))))
+
+;; Offset of the live-block entry for address p (0 finds a free one).
+(def- block-slot ((c int) (p int) (o i64)) -> i64 !ffi
+  (progn
+    (w/w64-chk (fx< o 4096) "VirtualFree releases a live block")
+    (if (= (ffi-read-ptr c o) p) o (block-slot c p (fx+ o 16)))))
+
+;; VirtualAlloc and VirtualFree, tracking plain commit blocks so that leaks, double frees, and
+;; uses after free are caught.
+(def- v-alloc ((c int) (a int)) -> i64 !ffi
+  (let* ((plain (and (fx= (arg32 a 2) 12288) (= (arg a 0) 0)))
+         (p (if (and plain (blown c 64))
+              (progn (w/w64-set-last-err 8) 0)
+              (w/w64-call4 (ffi-read-ptr c 40) (arg a 0) (arg a 1) (arg a 2) (arg a 3)))))
+    (if (and plain (not (= p 0)))
+      (let ((o (block-slot c 0 1024)))
+        (ffi-write-ptr c o p)
+        (ffi-write-ptr c (fx+ o 8) (arg a 1))
+        (bump! c 8 1)
+        (bump! c 16 1))
+      0)
+    (ret-ptr c p)))
+(def- v-free ((c int) (a int)) -> i64 !ffi
+  (if (fx= (arg32 a 2) 32768)
+    (let ((o (block-slot c (arg a 0) 1024)))
+      (w/w64-chk (= (arg a 1) 0) "MEM_RELEASE takes size 0")
+      (c-protect (arg a 0) (ffi-read-ptr c (fx+ o 8)) 0)
+      (ffi-write-ptr c o 0)
+      (bump! c 8 -1)
+      (ret32 1))
+    (ret-ptr c (w/w64-call4 (ffi-read-ptr c 48) (arg a 0) (arg a 1) (arg a 2) 0))))
+
+;; The Linux descriptor behind a HANDLE; the bridge numbers its standard handles 1 and 2.
+(def- fd-of ((h int)) -> i64 !ffi (cond ((= h 1) 1) ((= h 2) 2) (t (ffi-read-i64 h 0))))
+
+;; Finish a ReadFile or WriteFile of n bytes.
+(def- io-done ((a int) (n i64)) -> i64 !ffi
+  (if (fx< n 0) (fail32 (win-errno)) (progn (put32 (arg a 3) 0 n) (ret32 1))))
+
+;; Path operation f on argument 0.
+(def- unlink-w ((a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0))) (r (bool32 (c-unlink p)))) (ffi-free-buf p 8192) r))
+(def- mkdir-w ((a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0))) (r (bool32 (c-mkdir p 493))))
+    (w/w64-chk (= (arg a 1) 0) "CreateDirectoryW default security")
+    (ffi-free-buf p 8192)
+    r))
+(def- move-w ((a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0))) (q (path-of (arg a 1))) (r (bool32 (c-rename p q))))
+    (w/w64-chk (fx= (arg32 a 2) 1) "MoveFileExW replaces the target")
+    (ffi-free-buf p 8192)
+    (ffi-free-buf q 8192)
+    r))
+;; FindFirstFileW on one name: fills the 592-byte WIN32_FIND_DATAW with garbage, then its
+;; attributes, times, and size, and dwReserved0 only for a reparse point. A search handle is a
+;; block that starts with -2.
+(def- find-first ((c int) (a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0)))
+         (d (ffi-alloc-buf 56))
+         (rc (file-info! p t d))
+         (o (arg a 1))
+         (gap (- (arg a 0) o))
+         (h (ffi-alloc-buf 8)))
+    (w/w64-chk (not (wild p)) "FindFirstFileW gets no wildcard")
+    (w/w64-chk (or (>= gap 592) (<= gap -1040)) "search data misses the path scratch")
+    (ffi-memset o 170 592)
+    (ffi-write-i64 h 0 -2)
+    (if (fx= rc 0)
+      (progn
+        (copy-bytes! d o 0 28)
+        (copy-bytes! (+ d 32) (+ o 28) 0 8)
+        (if (fx= (fxand (ffi-read-u32 d 0) 1024) 0) 0 (copy-bytes! (+ d 52) (+ o 36) 0 4))
+        (bump! c 112 1)
+        (ret-ptr c h))
+      (progn (w/w64-set-last-err (win-errno)) -1))))
+(def- find-close ((c int) (h int)) -> i64 !ffi
+  (progn
+    (w/w64-chk (and (>= h 4096) (< h 9223372036854775808) (fx> (slot c 112) 0)
+                    (fx= (slot h 0) -2)) "FindClose gets an open search handle")
+    (ffi-write-i64 h 0 0)
+    (bump! c 112 -1)
+    (ret32 1)))
+(def- copy-bytes! ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-bytes! src dst (fx+ i 1) n))))
+(def- close-h ((c int) (h int)) -> i64 !ffi
+  (progn
+    (w/w64-chk (and (>= h 4096) (fx> (slot c 0) 0) (fx>= (fd-of h) -1))
+      "CloseHandle gets an open HANDLE")
+    (if (fx>= (fd-of h) 0) (c-close (fd-of h)) 0)
+    (ffi-free-buf h 72)
+    (bump! c 0 -1)
+    (ret32 1)))
+(def- tag-info ((a int)) -> i64 !ffi
+  (progn
+    (w/w64-chk (and (fx= (arg32 a 1) 9) (fx= (arg32 a 3) 8)) "FileAttributeTagInfo")
+    (if (fx= (ffi-read-u32 (arg a 0) 60) 1)
+      (fail32 87)
+      (progn
+        (copy-bytes! (+ (arg a 0) 8) (arg a 2) 0 4)
+        (copy-bytes! (+ (arg a 0) 60) (+ (arg a 2) 4) 0 4)
+        (ret32 1)))))
+
+;; Dispatch API number k with arguments at a and context c.
+(def- api-call ((k i64) (a int) (c int)) -> i64 !ffi
+  (cond
+    ((fx= k 0) (slot c 24))
+    ((fx= k 1) (to-wide c a))
+    ((fx= k 2) (to-utf8 c a))
+    ((fx= k 3) (create-file c a))
+    ((fx= k 4) (close-h c (arg a 0)))
+    ((fx= k 5) (io-done a (c-read (fd-of (arg a 0)) (arg a 1) (arg32 a 2))))
+    ((fx= k 6) (io-done a (c-write (fd-of (arg a 0)) (arg a 1) (arg32 a 2))))
+    ((fx= k 7) (ret32 (cond ((>= (arg a 0) 4096) 1) ((= (arg a 0) 256) 3) (t 2))))
+    ((fx= k 8)
+     (if (fx= (ffi-read-u32 (arg a 0) 60) 2)
+       (fail32 1)
+       (progn (copy-bytes! (+ (arg a 0) 8) (arg a 1) 0 52) (ret32 1))))
+    ((fx= k 9) (tag-info a))
+    ((fx= k 10) (find-first c a))
+    ((fx= k 11) (mkdir-w a))
+    ((fx= k 12) (unlink-w a))
+    ((fx= k 13) (move-w a))
+    ((fx= k 14) (cwd-w c (arg32 a 0) (arg a 1)))
+    ((fx= k 15) (exe-w c (arg a 0) (arg a 1) (arg32 a 2)))
+    ((fx= k 16) (v-alloc c a))
+    ((fx= k 17) (v-free c a))
+    (t (find-close c (arg a 0)))))
+
+;; FFI callback behind every thunk. An error that crossed the callback boundary would only make
+;; the API return 0, so any error ends the process here.
+(def- win32 ((k i64) (a int) (c int)) -> i64 (!io !ffi !try)
+  (let ((r (xa-try (lambda () (ffi-write-i64 c 120 (api-call k a c))))))
+    (if (eq (at r 0) (quote ok))
+      (slot c 120)
+      (progn (print-err (at r 1)) (c-exit 77) 0))))
+(def- api-names () -> (list str)
+  (list "GetCommandLineW" "MultiByteToWideChar" "WideCharToMultiByte" "CreateFileW"
+        "CloseHandle" "ReadFile" "WriteFile" "GetFileType" "GetFileInformationByHandle"
+        "GetFileInformationByHandleEx" "FindFirstFileW" "CreateDirectoryW" "DeleteFileW"
+        "MoveFileExW" "GetCurrentDirectoryW" "GetModuleFileNameW" "VirtualAlloc"
+        "VirtualFree" "FindClose"))
+
+;; ---- Machine-code thunks ----
+
+;; Emit bytes at p+o; returns the next offset.
+(def- emit ((p int) (o i64) (bs (list i64))) -> i64 !ffi
+  (if (null bs) o (progn (ffi-write-u8 p o (car bs)) (emit p (fx+ o 1) (cdr bs)))))
+(def- emit64 ((p int) (o i64) (v int)) -> i64 !ffi
+  (progn (w/w64-wr-u64-le p o v) (fx+ o 8)))
+
+;; Save (op 17) or restore (op 16) the ms_abi callee-saved xmm6..xmm15 at [rsp + 16*(n-6)].
+(def- emit-xmm ((p int) (o i64) (op i64) (n i64)) -> i64 !ffi
+  (if (fx> n 15)
+    o
+    (emit-xmm p
+      (emit p (if (fx>= n 8) (emit p o (list 68)) o)
+        (list 15 op (fx+ 132 (fx* 8 (fxand n 7))) 36 (fx* 16 (fx- n 6)) 0 0 0))
+      op (fx+ n 1))))
+
+;; ms_abi entry for API k: home rcx/rdx/r8/r9, then call SysV cb(k, &args, ctx).
+(def- api-thunk! ((p int) (k i64) (ctx int) (cb int)) -> int !ffi
+  (let* ((o1 (emit p 0 (list 72 137 76 36 8 72 137 84 36 16 76 137 68 36 24 76 137 76 36 32
+                             72 141 68 36 8 87 86 72 129 236 168 0 0 0)))
+         (o2 (emit p (emit-xmm p o1 17 6) (list 191 k 0 0 0 72 137 198 72 186)))
+         (o3 (emit p (emit64 p o2 ctx) (list 72 184)))
+         (o4 (emit p (emit64 p o3 cb) (list 255 208))))
+    (emit p (emit-xmm p o4 16 6) (list 72 129 196 168 0 0 0 94 95 195))
+    p))
+
+;; ms_abi entry for runtime routine fn(rdi, rsi, rdx, rcx, r8, r9) with r15 = tc.
+(def- rt-thunk! ((p int) (fn int) (tc int)) -> int !ffi
+  (let* ((o1 (emit p 0 (list 83 85 87 86 65 84 65 85 65 86 65 87 72 129 236 168 0 0 0)))
+         (o2 (emit p (emit-xmm p o1 17 6)
+               (list 72 137 207 72 137 214 76 137 194 76 137 201 76 139 132 36 16 1 0 0
+                     76 139 140 36 24 1 0 0 73 191)))
+         (o3 (emit p (emit64 p o2 tc) (list 72 184)))
+         (o4 (emit p (emit64 p o3 fn) (list 255 208))))
+    (emit p (emit-xmm p o4 16 6)
+      (list 72 129 196 168 0 0 0 65 95 65 94 65 93 65 92 94 95 93 91 195))
+    p))
+
+;; Register every emulated API with the COFF loader.
+(def- install! ((names (list str)) (k i64) (code int) (ctx int) (cb int)) -> i64 !ffi
+  (if (null names)
+    k
+    (progn
+      (c-extra (w/w64-alloc-str (car names)) (api-thunk! (+ code (fx* k 512)) k ctx cb))
+      (install! (cdr names) (fx+ k 1) code ctx cb))))
+
+;; ---- Direct PAL checks ----
+
+;; Argument i of as as an unsigned word, 0 past the end.
+(def- u64-arg ((as (list int)) (i i64)) -> int
+  (if (fx< i (len as)) (w/w64-s64->u64 (nth i as)) 0))
+
+;; Call runtime routine nm; returns a signed i64. e is (image, thunk page, zeroed context,
+;; emulated kernel32 context).
+(def- rt ((e any) (nm str) (as (list int))) -> int !ffi
+  (let* ((f (rt-thunk! (nth 1 e) (w/coff-find-any (nth 0 e) nm) (nth 2 e)))
+         (r (w/w64-call6 f (u64-arg as 0) (u64-arg as 1) (u64-arg as 2) (u64-arg as 3)
+              (u64-arg as 4) (u64-arg as 5))))
+    (if (>= r 9223372036854775808) (- r 18446744073709551616) r)))
+
+;; Check that `nm` with C string path arguments ps and integers xs returns want.
+(def- chk-rt ((e any) (nm str) (ps (list str)) (xs (list int)) (want int)) -> bool (!io !ffi)
+  (w/w64-chk-eq (rt e nm (cstrs ps xs)) want
+    (cat nm " " (if (null ps) "" (car ps)) " " (str xs))))
+(def- cstrs ((ps (list str)) (xs (list int))) -> (list int) !ffi
+  (push-cstrs (reverse ps) xs))
+(def- push-cstrs ((ps (list str)) (xs (list int))) -> (list int) !ffi
+  (if (null ps) xs (push-cstrs (cdr ps) (cons (w/w64-alloc-str (car ps)) xs))))
+
+;; A stat buffer whose bytes, including those past byte 48, are all 170.
+(def- new-out () -> int !ffi
+  (let ((o (ffi-alloc-buf 56))) (ffi-memset o 170 56) o))
+
+;; Check the 48-byte PAL stat struct at o against (mode size sec nsec ino dev).
+(def- chk-struct ((o int) (want (list int)) (msg str)) -> bool (!io !ffi)
+  (progn
+    (w/w64-chk-eq (ffi-read-u8 o 48) 170 (cat msg " stays in bounds"))
+    (w/w64-chk-eq (ffi-read-u32 o 0) (nth 0 want) (cat msg " mode"))
+    (w/w64-chk-eq (ffi-read-u32 o 4) 0 (cat msg " pad"))
+    (w/w64-chk-eq (ffi-read-i64 o 8) (nth 1 want) (cat msg " size"))
+    (w/w64-chk-eq (ffi-read-i64 o 16) (nth 2 want) (cat msg " mtime_sec"))
+    (w/w64-chk-eq (ffi-read-i64 o 24) (nth 3 want) (cat msg " mtime_nsec"))
+    (w/w64-chk-eq (ffi-read-u64 o 32) (nth 4 want) (cat msg " ino"))
+    (w/w64-chk-eq (ffi-read-u64 o 40) (nth 5 want) (cat msg " dev"))))
+
+;; Expected stat fields of p from Linux; `ids` nil zeroes ino and dev (attribute fallback).
+(def- linux-stat ((p str) (nofollow bool) (mode i64) (ids bool)) -> (list int) !ffi
+  (let* ((sx (ffi-alloc-buf 256))
+         (rc (c-statx -100 (w/w64-alloc-str p) (if nofollow 256 0) 2047 sx)))
+    (w/w64-chk (fx= rc 0) (cat "fixture exists: " p))
+    (list mode
+          (if (fx= (fxand (ffi-read-u32 sx 28) 61440) 32768) (ffi-read-i64 sx 40) 0)
+          (ffi-read-i64 sx 112)
+          (fx* 100 (fx/ (ffi-read-u32 sx 120) 100))
+          (if ids (+ (ffi-read-u64 sx 32) 9223372036854775808) 0)
+          (if ids 2596069104 0))))
+
+;; Check rt_pal_stat on fixture dir/name, and the (mode size sec ino dev) form of it. Both open
+;; the file with exactly FILE_READ_ATTRIBUTES (128).
+(def- chk-stat ((e any) (d str) (nm str) (nofollow i64) (mode i64) (ids bool)) -> bool
+  (!io !ffi)
+  (let* ((o (new-out)) (o2 (new-out)) (p (cat d "/" nm))
+         (want (linux-stat p (fx= nofollow 1) mode ids)))
+    (chk-rt e "rt_pal_stat" (list p) (list nofollow o) 0)
+    (chk-struct o want (cat "stat " nm))
+    (chk-meta e nm)
+    (chk-rt e "rt_w1s_stat_path" (list p) (list nofollow o2) 0)
+    (chk-meta e nm)
+    (chk-out o2 want (cat "stat_path " nm))))
+(def- chk-meta ((e any) (nm str)) -> bool (!io !ffi)
+  (progn
+    (w/w64-chk-eq (slot (nth 3 e) 96) 128 (cat "stat access for " nm))
+    (ffi-write-i64 (nth 3 e) 96 0)
+    t))
+
+;; Check that both path stat routines report `want` for dir/name.
+(def- chk-no-stat ((e any) (d str) (nm str) (nofollow i64) (want i64)) -> bool (!io !ffi)
+  (let ((o (new-out)) (p (cat d "/" nm)))
+    (chk-rt e "rt_pal_stat" (list p) (list nofollow o) want)
+    (chk-rt e "rt_w1s_stat_path" (list p) (list nofollow o) want)))
+
+;; Check the 40-byte runtime stat struct at o against (mode size sec nsec ino dev).
+(def- chk-out ((o int) (want (list int)) (msg str)) -> bool (!io !ffi)
+  (progn
+    (w/w64-chk-eq (ffi-read-u64 o 0) (nth 0 want) (cat msg " mode"))
+    (w/w64-chk-eq (ffi-read-i64 o 8) (nth 1 want) (cat msg " size"))
+    (w/w64-chk-eq (ffi-read-i64 o 16) (nth 2 want) (cat msg " mtime"))
+    (w/w64-chk-eq (ffi-read-u64 o 24) (nth 4 want) (cat msg " ino"))
+    (w/w64-chk-eq (ffi-read-u64 o 32) (nth 5 want) (cat msg " dev"))))
+
+;; Check rt_pal_fstat on a file opened through rt_pal_open, then close it.
+(def- chk-fstat ((e any) (p str) (mode i64)) -> bool (!io !ffi)
+  (let ((o (new-out)) (o2 (new-out)) (fd (rt e "rt_pal_open" (cstrs (list p) (list 0 0)))))
+    (w/w64-chk (>= fd 3) "open for fstat")
+    (chk-rt e "rt_pal_fstat" nil (list fd o) 0)
+    (chk-struct o (linux-stat p nil mode t) "fstat")
+    (chk-rt e "rt_w1s_stat_fd" nil (list fd o2) 0)
+    (chk-out o2 (linux-stat p nil mode t) "stat_fd")
+    (chk-rt e "rt_pal_close" nil (list fd) 0)
+    (chk-rt e "rt_pal_fstat" nil (list fd o) -9)))
+
+;; Check rt_pal_fstat on a descriptor without file metadata: `mode` and zeros elsewhere.
+(def- chk-fstat-plain ((e any) (fd int) (mode i64)) -> bool (!io !ffi)
+  (let ((o (new-out)))
+    (chk-rt e "rt_pal_fstat" nil (list fd o) 0)
+    (chk-struct o (list mode 0 0 0 0 0) (cat "fstat fd " (str fd)))))
+
+;; Check FILETIME conversion over the whole unsigned range with exact integers.
+(def- chk-times ((e any) (fts (list int))) -> bool (!io !ffi)
+  (if (null fts)
+    t
+    (let* ((d (ffi-alloc-buf 56)) (o (new-out)) (ft (car fts)))
+      (ffi-memset d 0 56)
+      (w/w64-wr-u64-le d 20 ft)
+      (chk-rt e "rt_win_stat_put" nil (list d 0 77 88 99 o) 0)
+      (chk-struct o (list 33188 77 (- (/ (- ft (mod ft 10000000)) 10000000) 11644473600)
+                          (* 100 (mod ft 10000000)) 88 99) (cat "filetime " (str ft)))
+      (chk-times e (cdr fts)))))
+
+;; Check nm (rt_pal_getcwd, or rt_win_query_path after its kind argument pre) against want at
+;; an exact fit, one byte short, and with no buffer. Lengths include the NUL.
+(def- chk-query ((e any) (nm str) (pre (list int)) (want str)) -> bool (!io !ffi)
+  (let* ((n (fx+ (len want) 1)) (b (ffi-alloc-buf (fx+ n 1))))
+    (ffi-memset b 170 (fx+ n 1))
+    (chk-rt e nm nil (append pre (list b n)) n)
+    (w/w64-chk (equal (ffi-read-cstr b n) want) (cat nm " text"))
+    (w/w64-chk-eq (ffi-read-u8 b n) 170 (cat nm " stays in bounds"))
+    (chk-rt e nm nil (append pre (list b (fx- n 1))) -34)
+    (chk-rt e nm nil (append pre (list b 0)) -34)))
+
+;; Check Win32 error code mapping pairs.
+(def- chk-errs ((e any) (ps (list (list i64)))) -> bool (!io !ffi)
+  (if (null ps)
+    t
+    (progn
+      (chk-rt e "rt_pal_map_os_errno" nil (list (nth 0 (car ps))) (nth 1 (car ps)))
+      (chk-errs e (cdr ps)))))
+
+;; Check rt_pal_open flags against the CreateFileW access and disposition and the fd kind
+;; (3 appends by seeking), as (flags access disposition kind) rows.
+(def- chk-opens ((e any) (c int) (p str) (rows (list (list i64)))) -> bool (!io !ffi)
+  (if (null rows)
+    t
+    (let* ((r (car rows)) (fd (rt e "rt_pal_open" (cstrs (list p) (list (nth 0 r) 420)))))
+      (w/w64-chk (>= fd 3) (cat "open flags " (str (nth 0 r))))
+      (w/w64-chk-eq (slot c 96) (nth 1 r) (cat "access for open flags " (str (nth 0 r))))
+      (w/w64-chk-eq (slot c 104) (nth 2 r) (cat "disposition for open flags " (str (nth 0 r))))
+      (chk-rt e "rt_win_fd_kind" nil (list fd) (nth 3 r))
+      (chk-rt e "rt_pal_close" nil (list fd) 0)
+      (chk-opens e c p (cdr rows)))))
+
+;; Check the CreateFileW access that faccessat2 requests for modes m..7 on executable p.
+(def- chk-access ((e any) (c int) (p str) (m i64)) -> bool (!io !ffi)
+  (if (fx> m 7)
+    t
+    (progn
+      (chk-rt e "rt_pal_sys_faccessat2" nil (list -100 (w/w64-alloc-str p) m 512) 0)
+      (w/w64-chk-eq (slot c 96)
+        (fx+ (if (fx= (fxand m 1) 0) 0 32)
+             (fx+ (if (fx= (fxand m 4) 0) 0 1) (fxand m 2))) (cat "access mode " (str m)))
+      (w/w64-chk-eq (slot c 128) 33554432 "access checks follow links")
+      (chk-access e c p (fx+ m 1)))))
+
+;; Fill the PAL fd table, then check that a failed rt_pal_open closes its HANDLE.
+(def- chk-fd-full ((e any) (p str)) -> bool (!io !ffi)
+  (if (>= (rt e "rt_win_fd_alloc" (list 5555 1)) 0)
+    (chk-fd-full e p)
+    (chk-rt e "rt_pal_open" (list p) (list 0 0) -24)))
+
+;; Check want for nm when the fuse at slot o fails its k-th call.
+(def- chk-fuse ((e any) (c int) (o i64) (k i64) (nm str) (ps (list str)) (xs (list int))
+                (want int)) -> bool (!io !ffi)
+  (let ((live (slot c 8)))
+    (ffi-write-i64 c o k)
+    (chk-rt e nm ps xs want)
+    (w/w64-chk-eq (slot c o) 0 (cat nm " reaches the failure"))
+    (w/w64-chk-eq (slot c 8) live (cat nm " frees on failure"))))
+
+;; Path in directory d of exactly n characters, padded with "./".
+(def- path-n ((d str) (n i64)) -> str
+  (let ((k (fx- n (fx+ (len d) 2))))
+    (cat d "/" (s/repeat "./" (fxshr k 1)) (if (fx= (fxand k 1) 0) "x" "xx"))))
+
+;; Every path routine must report want for path p.
+(def- chk-paths ((e any) (p str) (want i64)) -> bool (!io !ffi)
+  (progn
+    (chk-rt e "rt_pal_open" (list p) (list 0 0) want)
+    (chk-rt e "rt_pal_stat" (list p) (list 0 (ffi-alloc-buf 48)) want)
+    (chk-rt e "rt_pal_stat" (list p) (list 1 (ffi-alloc-buf 48)) want)
+    (chk-rt e "rt_pal_unlink" (list p) nil want)
+    (chk-rt e "rt_pal_rename" (list p "never") nil want)
+    (chk-rt e "rt_pal_sys_faccessat2" nil (list -100 (w/w64-alloc-str p) 1 512) want)))
+
+;; k plus the doublings of a cap-WCHAR buffer until n WCHARs and a NUL fit.
+(def- growths ((n i64) (cap i64) (k i64)) -> i64
+  (if (fx< n cap) k (growths n (fx* 2 cap) (fx+ k 1))))
+
+;; Check rt_pal_stat and rt_pal_fstat on every kind of file in fixture directory d.
+(def- run-stats ((e any) (d str)) -> bool (!io !ffi)
+  (let ((o (new-out)) (far (cat d "/" (s/repeat "./" 600) "file.txt")))
+    (chk-stat e d "file.txt" 0 33188 t)
+    (chk-stat e d "file.txt" 1 33188 t)
+    (chk-stat e d "old.txt" 0 33188 t)
+    (chk-stat e d "big.bin" 0 33188 t)
+    (chk-stat e d "sub" 0 16877 t)
+    (chk-stat e d "sub" 1 16877 t)
+    (chk-stat e d "link" 0 33188 t)
+    (chk-stat e d "link" 1 41471 t)
+    (chk-stat e d "junction" 0 16877 t)
+    (chk-stat e d "junction" 1 41471 t)
+    (chk-stat e d "dedup.txt" 0 33188 t)
+    (chk-stat e d "dedup.txt" 1 33188 t)
+    (chk-stat e d "dangling" 1 41471 t)
+    (chk-no-stat e d "dangling" 0 -2)
+    (chk-stat e d "ro.txt" 0 33060 t)
+    (chk-stat e d "ro.txt" 1 33060 t)
+    (chk-stat e d "ro.dir" 0 16877 t)
+    (chk-stat e d "denied.ro" 0 33060 nil)
+    (chk-stat e d "locked.ro" 1 33060 nil)
+    (chk-stat e d "denied.dedup" 1 33188 nil)
+    (chk-stat e d "locked.dedup" 1 33188 nil)
+    (chk-no-stat e d "denied.dedup" 0 -13)
+    (chk-no-stat e d "locked.dedup" 0 -13)
+    (chk-stat e d "denied.junction" 1 41471 nil)
+    (chk-no-stat e d "denied.junction" 0 -13)
+    (chk-stat e d "denied.dangling" 1 41471 nil)
+    (chk-no-stat e d "denied.dangling" 0 -13)
+    (chk-stat e d "denied.txt" 0 33188 nil)
+    (chk-stat e d "denied.txt" 1 33188 nil)
+    (chk-stat e d "denied.dir" 0 16877 nil)
+    (chk-stat e d "denied.lnk" 1 41471 nil)
+    (chk-stat e d "locked.txt" 0 33188 nil)
+    (chk-stat e d (cat (s/repeat "./" 600) "denied.txt") 0 33188 nil)
+    (chk-no-stat e d "denied.lnk" 0 -13)
+    (chk-no-stat e d "denied.none" 0 -13)
+    (chk-no-stat e d "denied.none" 1 -13)
+    (chk-no-stat e d "denied*" 0 -2)
+    (chk-no-stat e d "denied*" 1 -2)
+    (chk-stat e d "denied.big" 0 33188 nil)
+    (chk-stat e d "notag.txt" 1 33188 t)
+    (chk-stat e d "notag.ro" 1 33060 t)
+    (chk-no-stat e d "noinfo.txt" 0 -5)
+    (chk-no-stat e d "noinfo.txt" 1 -5)
+    (chk-stat e d "notag.reparse" 0 33188 t)
+    (chk-no-stat e d "notag.reparse" 1 -22)
+    (chk-fstat e (cat d "/notag.reparse") 33188)
+    (chk-fstat e (cat d "/ro.txt") 33060)
+    (chk-fstat e far 33188)
+    (chk-fstat-plain e 0 4534)
+    (chk-fstat-plain e 1 8630)
+    (chk-fstat-plain e (rt e "rt_win_fd_alloc" (list 5555 2)) 49663)
+    (chk-rt e "rt_pal_fstat" nil (list 4095 o) -9)
+    (chk-times e (list 0 1 9999999 116444735999999999 116444736000000000 116444736000000001
+                       133801632001234567 9223372036854775807 9223372036854775808
+                       18446744073709551615))))
+
+;; Check path conversion, error codes, long paths, and open modes in fixture directory d.
+(def- run-paths ((e any) (c int) (d str)) -> bool (!io !ffi)
+  (let* ((made0 (slot c 16))
+         (far (cat d "/" (s/repeat "./" 600) "file.txt"))
+         (far-denied (cat d "/" (s/repeat "./" 600) "denied.txt"))
+         (made (cat d "/" (s/repeat "./" 600) "made.txt"))
+         (bad (cat d "/" (bytes-byte 192) (bytes-byte 175))))
+    (chk-paths e (cat d "/missing") -2)
+    (chk-paths e (cat d "/file.txt/x") -2)
+    (chk-paths e bad -22)
+    (chk-paths e (cat (s/repeat "./" 600) bad) -22)
+    (chk-paths e (cat (s/repeat "./" 600) (s/repeat "x" 5000)) -2)
+    (chk-paths e (s/repeat "x" 32767) -2)
+    (chk-paths e (s/repeat "x" 32768) -36)
+    (chk-paths e (cat (s/repeat "x" 32768) (bytes-byte 255)) -22)
+    (w/w64-chk-eq (fx- (slot c 16) made0) 12 "long paths before the scratch boundary")
+    (chk-rt e "rt_pal_unlink" (list (path-n d 519)) nil -2)
+    (w/w64-chk-eq (fx- (slot c 16) made0) 12 "519 WCHARs and a NUL fit the stack scratch")
+    (chk-rt e "rt_pal_unlink" (list (path-n d 520)) nil -2)
+    (w/w64-chk-eq (fx- (slot c 16) made0) 13 "520 WCHARs and a NUL do not")
+    (chk-fuse e c 64 1 "rt_pal_unlink" (list far) nil -12)
+    (chk-fuse e c 72 3 "rt_pal_unlink" (list far) nil -22)
+    (chk-fuse e c 72 2 "rt_pal_unlink" (list far) nil -22)
+    (chk-fuse e c 64 1 "rt_pal_stat" (list far) (list 0 (ffi-alloc-buf 48)) -12)
+    (chk-fuse e c 64 2 "rt_pal_stat" (list far-denied) (list 0 (ffi-alloc-buf 48)) -12)
+    (chk-opens e c made
+      '((5 1073741824 4 1) (0 2147483648 3 1) (1 1073741824 3 1) (2 3221225472 3 1)
+        (9 1073741824 5 1) (13 1073741824 2 1) (17 1048580 3 1) (18 2148532228 3 1)
+        (21 1048580 4 1) (25 1073741824 5 3) (29 1073741824 2 3)))
+    (chk-access e c (cat d "/run.sh") 0)
+    (chk-paths e "" -2)
+    (chk-rt e "rt_pal_mkdir" (list bad) (list 0) -22)
+    (chk-rt e "rt_pal_mkdir" (list (cat d "/sub")) (list 0) -17)
+    (chk-rt e "rt_pal_mkdir" (list (cat d "/" (s/repeat "./" 600) "new")) (list 0) 0)
+    (chk-rt e "rt_pal_rename" (list far bad) nil -22)
+    (chk-rt e "rt_pal_rename" (list made (path-n d 518)) nil 0)
+    (chk-rt e "rt_pal_rename" (list (path-n d 518) (path-n d 519)) nil 0)
+    (chk-rt e "rt_pal_rename" (list (path-n d 519) made) nil 0)
+    (chk-rt e "rt_pal_rename" (list made (cat d "/new/" (s/repeat "./" 600) "moved")) nil 0)
+    (chk-rt e "rt_pal_unlink" (list (cat d "/new/" (s/repeat "./" 600) "moved")) nil 0)
+    (w/w64-chk (fx= (c-rmdir (w/w64-alloc-str (cat d "/new"))) 0) "new is an empty directory")
+    (chk-rt e "rt_pal_unlink" (list (cat d "/sub")) nil -13)
+    (chk-rt e "rt_pal_sys_faccessat2" nil
+      (list -100 (w/w64-alloc-str (cat d "/run.sh")) 1 512) 0)
+    (chk-rt e "rt_pal_sys_faccessat2" nil (list -100 (w/w64-alloc-str (cat d "/sub")) 1 512) 0)
+    (chk-rt e "rt_pal_sys_faccessat2" nil
+      (list -100 (w/w64-alloc-str (cat d "/dedup.txt")) 1 512) -13)))
+
+;; Check rt_pal_getcwd and the executable path for cwd, which may be empty (refused), past the
+;; buffer limit, or not encodable as UTF-8.
+(def- run-query ((e any) (c int) (cwd str)) -> bool (!io !ffi)
+  (let ((made0 (slot c 16)) (b (ffi-alloc-buf 4096)) (few (new-wide "abc")))
+    (chk-rt e "rt_win_put_utf8" nil (list few b 2147483647) 4)
+    (ffi-memset b 170 4096)
+    (chk-rt e "rt_win_put_utf8" nil (list few b 2147483648) 4)
+    (w/w64-chk (equal (ffi-read-cstr b 4) "abc") "rt_win_put_utf8 text")
+    (chk-rt e "rt_win_put_utf8" nil (list (new-wide "") b 1) 1)
+    (if (fx> (len cwd) 1000) (chk-fuse e c 64 1 "rt_pal_getcwd" nil (list b 48) -12) t)
+    (cond
+      ((equal cwd "")
+       (chk-rt e "rt_pal_getcwd" nil (list b 1) -13)
+       (chk-rt e "rt_pal_getcwd" nil (list b 4096) -13))
+      ((fx> (len cwd) 66560)
+       (chk-rt e "rt_pal_getcwd" nil (list b 4096) -36)
+       (chk-rt e "rt_win_query_path" nil (list 1 b 4096) -36))
+      ((fx< (u8->w (w/w64-alloc-str cwd) 0 0 0 0 nil) 0)
+       (chk-rt e "rt_pal_getcwd" nil (list b 4096) -22)
+       (chk-rt e "rt_win_query_path" nil (list 1 b 4096) -22))
+      (t
+       (chk-query e "rt_pal_getcwd" nil cwd)
+       (chk-query e "rt_win_query_path" (list 1) (cat "exe" cwd))
+       (w/w64-chk-eq (fx- (slot c 16) made0)
+         (fx* 2 (fx+ (growths (wc-len (slot c 32) 0) 520 0)
+                     (growths (wc-len (slot c 88) 0) 520 0)))
+         "one VirtualAlloc block per UTF-16 buffer growth")))))
+
+;; Run every direct check on fixture directory d. The first open allocates the PAL fd table, so
+;; it precedes the leak baseline.
+(def- run-pal ((e any) (c int) (d str) (cwd str)) -> i64 (!io !ffi)
+  (let* ((_warm (chk-fstat e (cat d "/file.txt") 33188))
+         (live0 (slot c 8)))
+    (chk-errs e '((0 0) (1 5) (2 2) (3 2) (4 24) (5 13)
+                  (6 9) (8 12) (14 12) (32 13) (80 17) (87 22)
+                  (109 32) (112 28) (122 34) (123 2) (145 39) (183 17)
+                  (206 36) (232 32) (258 110) (267 20) (1113 22) (1460 110)
+                  (10004 4) (10009 9) (10013 13) (10014 14) (10022 22) (10024 24)
+                  (10035 11) (10036 115) (10037 114) (10038 88) (10040 90) (10042 92)
+                  (10047 97) (10048 98) (10049 99) (10051 101) (10053 103) (10054 104)
+                  (10055 105) (10056 106) (10057 107) (10058 32) (10060 110) (10061 111)
+                  (10065 113) (99999 5)))
+    (run-stats e d)
+    (run-paths e c d)
+    (run-query e c cwd)
+    (chk-fd-full e (cat d "/file.txt"))
+    (w/w64-chk-eq (slot c 0) 0 "no HANDLE leaks")
+    (w/w64-chk-eq (slot c 112) 0 "no search handle leaks")
+    (w/w64-chk-eq (slot c 8) live0 "no VirtualAlloc leaks")
+    (print "WIN64_PAL_DIRECT_OK")
+    0))
+
+;; Load the program, run its C `main` with an ANSI argv that it must replace, then the direct
+;; checks.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((av (sys-argv))
+         (cwd (nth 3 av))
+         (extra (if (fx= (len av) 5) (nth 4 av) ""))
+         (c (ffi-alloc-buf 4096))
+         (code (c-rwx 16384))
+         (tc (ffi-alloc-buf 131072))
+         (ansi (ffi-alloc-buf 24)))
+    (ffi-memset c 0 4096)
+    (ffi-memset tc 0 131072)
+    (ffi-write-ptr c 24 (new-wide (nth 2 av)))
+    (ffi-write-ptr c 32 (new-wide cwd))
+    (ffi-write-ptr c 40 (c-import (w/w64-alloc-str "VirtualAlloc")))
+    (ffi-write-ptr c 48 (c-import (w/w64-alloc-str "VirtualFree")))
+    (ffi-write-i64 c 64 (if (equal extra "alloc") 3 0))
+    (ffi-write-i64 c 80 (cond ((equal extra "check") 1) ((equal extra "utf8") 2) (t 0)))
+    (ffi-write-ptr c 88 (new-wide (cat "exe" cwd)))
+    (install! (api-names) 0 code c
+      (ffi-callback win32 ((k i64) (a c-ptr) (c c-ptr)) -> i64))
+    (ffi-write-ptr ansi 0 (w/w64-alloc-str "ansi.exe"))
+    (ffi-write-ptr ansi 8 (w/w64-alloc-str (cat "ansi-" (bytes-byte 229))))
+    (ffi-write-ptr ansi 16 0)
+    (if (equal extra "badfree")
+      (w/w64-call4 (+ code (fx* 17 512)) ansi 0 32768 0)
+      0)
+    (let* ((img (w/coff-load (nth 1 av)))
+           (_r (w/w64-chk-eq (w/w64-call2 (w/coff-find img "main") 2 ansi) 0 "exit code"))
+           (argc (ffi-read-i64 (w/coff-find-any img "rt_cli_argc") 0))
+           (argv (ffi-read-ptr (w/coff-find-any img "rt_cli_argv") 0)))
+      (w/w64-chk-eq (ffi-read-ptr argv (fx* 8 argc)) 0 "argv ends with NULL")
+      (w/w64-chk-eq (slot c 0) 0 "program closes its files")
+      (w/w64-chk-eq (slot c 112) 0 "program closes its searches")
+      (if (member extra (list "" "check" "alloc" "utf8"))
+        0
+        (run-pal (list img (+ code 12288) tc c) c extra cwd)))))
