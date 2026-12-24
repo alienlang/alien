@@ -527,13 +527,17 @@
               (__in (u64-and (u64+ __cw ,c54) (u64-not (u64+ __cw ,c44)))))
          (u64-and (u64-or __cw (u64-not (u64-or __ia (u64-or __sp __in)))) ,c80))))
 
-  ;; 8B SWAR + LUT scanner for simple ASCII URLs stopping at ')' or ' ', returning offset or -1.
+  ;; 16B->8B SWAR + LUT scanner for simple ASCII URLs stopping at ')' or ' ', returning offset or -1 (single hit site, zero boxing).
   (def- scan-simple-url-lut ((s str) (i i64) (end i64) (lut str)) -> i64
     (cond
       ((fx<= (fx+ i 8) end)
-       (let ((m (md-swar8-url (bytes-u64-at s i))))
-         (if (u64= m 0) (scan-simple-url-lut s (fx+ i 8) end lut)
-           (let* ((j (fx+ i (fxshr (i64-ctz m) 3))) (c (byte lut (byte s j))))
+       (let ((m0 (md-swar8-url (bytes-u64-at s i))))
+         (if (u64= m0 0)
+           (let ((i1 (fx+ i 8)))
+             (if (and (fx<= (fx+ i1 8) end) (u64= (md-swar8-url (bytes-u64-at s i1)) 0))
+               (scan-simple-url-lut s (fx+ i 16) end lut)
+               (scan-simple-url-lut s i1 end lut)))
+           (let* ((j (fx+ i (fxshr (i64-ctz m0) 3))) (c (byte lut (byte s j))))
              (cond ((fx= c 0) (scan-simple-url-lut s (fx+ j 1) end lut)) ((fx= c 1) j) (t -1))))))
       ((fx>= i end) -1)
       (t (let ((c (byte lut (byte s i))))
@@ -808,21 +812,33 @@
     (let ((ln (fx- hi lo)))
       (cond ((fx<= ln 0) sb) ((fx= ln 1) (strbuf-push-byte! sb (byte s lo))) (t (strbuf-push-slice! sb s lo hi)))))
 
-  ;; 8B SWAR + LUT clean-text scanner (advances 8 ASCII words/step, exact ctz jump to first non-clean byte).
+  ;; 16B->8B SWAR + LUT clean-text scanner (single hit site, zero boxing, compact Wasm32).
   (def- scan-clean-lut ((s str) (i i64) (hi i64) (lut str)) -> i64
     (cond
       ((fx<= (fx+ i 8) hi)
-       (let ((m (md-swar8-clean (bytes-u64-at s i))))
-         (if (u64= m 0) (scan-clean-lut s (fx+ i 8) hi lut)
-           (let ((j (fx+ i (fxshr (i64-ctz m) 3))))
+       (let ((m0 (md-swar8-clean (bytes-u64-at s i))))
+         (if (u64= m0 0)
+           (let ((i1 (fx+ i 8)))
+             (if (and (fx<= (fx+ i1 8) hi) (u64= (md-swar8-clean (bytes-u64-at s i1)) 0))
+               (scan-clean-lut s (fx+ i 16) hi lut)
+               (scan-clean-lut s i1 hi lut)))
+           (let ((j (fx+ i (fxshr (i64-ctz m0) 3))))
              (if (fx= (byte lut (byte s j)) 0) (scan-clean-lut s (fx+ j 1) hi lut) j)))))
       ((and (fx< i hi) (fx= (byte lut (byte s i)) 0)) (scan-clean-lut s (fx+ i 1) hi lut))
       (t i)))
 
-  ;; 32-byte (4x u64) single-branch XOR-OR unrolled + overlapping 8-byte tail span comparator over s[a..a+m) vs s[b..b+m).
-  ;; Groups a-loads and b-loads separately so [bw] coalesces BOTH base windows (zero per-load bounds checks).
+  ;; 64B->32B->16B->8B overlapping single-branch XOR-OR span comparator over s[a..a+m) vs s[b..b+m).
+  ;; Groups a-loads and b-loads separately in each 32B half so [bw] coalesces BOTH base windows (zero spills, 0 opt fallbacks).
   (def- span-eq? ((s str) (a i64) (b i64) (m i64)) -> bool
     (cond
+      ((fx>= m 64)
+       (let ((a0 (bytes-u64-at s a)) (a1 (bytes-u64-at s (fx+ a 8))) (a2 (bytes-u64-at s (fx+ a 16))) (a3 (bytes-u64-at s (fx+ a 24)))
+             (b0 (bytes-u64-at s b)) (b1 (bytes-u64-at s (fx+ b 8))) (b2 (bytes-u64-at s (fx+ b 16))) (b3 (bytes-u64-at s (fx+ b 24))))
+         (and (u64= (u64-or (u64-or (u64-xor a0 b0) (u64-xor a1 b1)) (u64-or (u64-xor a2 b2) (u64-xor a3 b3))) 0)
+              (let ((a4 (bytes-u64-at s (fx+ a 32))) (a5 (bytes-u64-at s (fx+ a 40))) (a6 (bytes-u64-at s (fx+ a 48))) (a7 (bytes-u64-at s (fx+ a 56)))
+                    (b4 (bytes-u64-at s (fx+ b 32))) (b5 (bytes-u64-at s (fx+ b 40))) (b6 (bytes-u64-at s (fx+ b 48))) (b7 (bytes-u64-at s (fx+ b 56))))
+                (and (u64= (u64-or (u64-or (u64-xor a4 b4) (u64-xor a5 b5)) (u64-or (u64-xor a6 b6) (u64-xor a7 b7))) 0)
+                     (span-eq? s (fx+ a 64) (fx+ b 64) (fx- m 64)))))))
       ((fx>= m 32)
        (let ((a0 (bytes-u64-at s a)) (a1 (bytes-u64-at s (fx+ a 8))) (a2 (bytes-u64-at s (fx+ a 16))) (a3 (bytes-u64-at s (fx+ a 24)))
              (b0 (bytes-u64-at s b)) (b1 (bytes-u64-at s (fx+ b 8))) (b2 (bytes-u64-at s (fx+ b 16))) (b3 (bytes-u64-at s (fx+ b 24))))
@@ -855,16 +871,27 @@
     (let ((b (fx* h 6)) (rem (fx- (at bc 391) 1)))
       (put (put (put (put (put (put (put bc b lo) (fx+ b 1) ln) (fx+ b 2) mtag) (fx+ b 3) off) (fx+ b 4) olen) (fx+ b 5) extra) 391 rem)))
 
-  ;; Single-pass code-span closing-backtick scanner returning (q | (clean<<27)) or -1 if no '`' in s[i..hi).
+  ;; Single-pass 8B SWAR code-span closing-backtick scanner returning (q | (clean<<27)) or -1 if no '`' in s[i..hi).
   ;; clean = 1 proves no HTML-escapable byte (& < > " ') occurs inside s[i..q), skipping HTML escaping completely.
   (def- scan-code-end ((s str) (i i64) (hi i64) (clean i64)) -> i64
-    (if (fx>= i hi) -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 96) (fxor i (fxshl clean 27)))
-          ((fx> c 62) (scan-code-end s (fx+ i 1) hi clean))
-          ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39)) (scan-code-end s (fx+ i 1) hi 0))
-          (t (scan-code-end s (fx+ i 1) hi clean))))))
+    (cond
+      ((fx<= (fx+ i 8) hi)
+       (let* ((w (bytes-u64-at s i))
+              (qb (u64-xor w 6944656592455360608))
+              (mb (u64-and (u64-and (u64- qb 72340172838076673) (u64-not qb)) 9259542123273814144))
+              (mh (if (fx= clean 1) (md-swar8-html w) 0)))
+         (cond
+           ((u64= (u64-or mb mh) 0) (scan-code-end s (fx+ i 8) hi clean))
+           ((and (not (u64= mb 0)) (or (u64= mh 0) (fx< (i64-ctz mb) (i64-ctz mh))))
+            (fxor (fx+ i (fxshr (i64-ctz mb) 3)) (fxshl clean 27)))
+           (t (scan-code-end s (fx+ (fx+ i (fxshr (i64-ctz mh) 3)) 1) hi 0)))))
+      ((fx>= i hi) -1)
+      (t (let ((c (byte s i)))
+           (cond
+             ((fx= c 96) (fxor i (fxshl clean 27)))
+             ((fx> c 62) (scan-code-end s (fx+ i 1) hi clean))
+             ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39)) (scan-code-end s (fx+ i 1) hi 0))
+             (t (scan-code-end s (fx+ i 1) hi clean)))))))
 
   ;; Advances cached next HTML-special offset nh (in [0..n]) to >= pos via AVX2 bytes-find-html-special (strict <=2n total scans).
   (def- next-html-hit ((s str) (pos i64) (n i64) (nh i64)) -> i64
@@ -891,16 +918,20 @@
                      (push-esc-code-simd! (strbuf-push-byte! s2 c1) s n2 hi n2)
                      (push-esc-code-simd! s2 s n1 hi (bytes-find-html-special s n1)))))))))))
 
-  ;; Carry-free 14-op 8-byte SWAR mask for all 5 HTML-special bytes {34 '"', 38 '&', 39 '\'', 60 '<', 62 '>'} (0..255 UTF-8 exact).
-  (defmacro md-swar8-html (w)
+  ;; Exact HASZERO unmasked 8-byte SWAR mask for the 5 HTML-special bytes {34 '"', 38 '&', 39 '\'', 60 '<', 62 '>'} (0..255 exact).
+  ;; When masked with c80: zero iff no byte is HTML-special; i64-ctz gives exact lowest matching byte offset.
+  (defmacro md-swar8-html-raw (w)
     (let ((c01 72340172838076673) (c02 (* 2 72340172838076673))
-          (c22 (* 34 72340172838076673)) (c27 (* 39 72340172838076673))
-          (c3e (* 62 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
-      `(let* ((__hw ,w) (__lo (u64-and __hw ,c7f))
-              (__t0 (u64+ (u64-xor __lo ,c22) ,c7f))
-              (__t1 (u64+ (u64-xor (u64-or __lo ,c01) ,c27) ,c7f))
-              (__t2 (u64+ (u64-xor (u64-or __lo ,c02) ,c3e) ,c7f)))
-         (u64-and (u64-and (u64-not (u64-and __t0 (u64-and __t1 __t2))) (u64-not __hw)) ,c80))))
+          (c22 (* 34 72340172838076673)) (c27 (* 39 72340172838076673)) (c3e (* 62 72340172838076673)))
+      `(let* ((__hw ,w) (__q0 (u64-xor __hw ,c22))
+              (__q1 (u64-xor (u64-or __hw ,c01) ,c27))
+              (__q2 (u64-xor (u64-or __hw ,c02) ,c3e)))
+         (u64-or (u64-and (u64- __q0 ,c01) (u64-not __q0))
+                 (u64-or (u64-and (u64- __q1 ,c01) (u64-not __q1))
+                         (u64-and (u64- __q2 ,c01) (u64-not __q2)))))))
+  (defmacro md-swar8-html (w)
+    (let ((c80 (* 128 72340172838076673)))
+      `(u64-and (md-swar8-html-raw ,w) ,c80)))
 
   ;; Pure-fixnum k-byte (1..7) push from s[i..i+k) into !strbuf (zero rt_w1d_u64_to_val, preserves PWF writable proof!).
   (defmacro md-push-k-fx! (sb s i k)
@@ -912,14 +943,20 @@
               (__mi2 (if (fx>= __mk1 2) (fx+ __mi1 2) __mi1)))
          (if (fx= (fxand __mk1 1) 1) (strbuf-push-byte! __s2 (byte ,s __mi2)) __s2))))
 
-  ;; PWF param-0 8-byte SWAR HTML escaper for s[i..hi) into sb (pure-fixnum prefix push, 0 u64->val, compact Wasm32).
+  ;; PWF param-0 16B->8B HASZERO SWAR HTML escaper for s[i..hi) into sb (single hit site, 0 u64->val, compact Wasm32).
   (def- push-esc-pwf! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 8) hi)
-       (let* ((w (bytes-u64-at s i)) (m (md-swar8-html w)))
-         (if (u64= m 0)
-           (push-esc-pwf! (strbuf-push-u64! sb w) s (fx+ i 8) hi)
-           (let* ((k (fxshr (i64-ctz m) 3)) (c (byte s (fx+ i k)))
+       (let* ((w0 (bytes-u64-at s i)) (m0 (md-swar8-html w0)))
+         (if (u64= m0 0)
+           (let (((s1 !strbuf) (strbuf-push-u64! sb w0)) (i1 (fx+ i 8)))
+             (if (fx<= (fx+ i1 8) hi)
+               (let ((w1 (bytes-u64-at s i1)))
+                 (if (u64= (md-swar8-html w1) 0)
+                   (push-esc-pwf! (strbuf-push-u64! s1 w1) s (fx+ i 16) hi)
+                   (push-esc-pwf! s1 s i1 hi)))
+               (push-esc-pwf! s1 s i1 hi)))
+           (let* ((k (fxshr (i64-ctz m0) 3)) (c (byte s (fx+ i k)))
                   ((s1 !strbuf) (if (fx> k 0) (md-push-k-fx! sb s i k) sb))
                   ((s2 !strbuf) (cond ((fx= c 60) (push-lit! s1 "&lt;")) ((fx= c 62) (push-lit! s1 "&gt;"))
                                       ((fx= c 38) (push-lit! s1 "&amp;")) ((fx= c 34) (push-lit! s1 "&quot;"))
@@ -1439,14 +1476,27 @@
       (let ((c (byte s i)))
         (if (or (alnum-p c) (fx= c 45) (fx= c 95)) (clean-lang-tag? s (fx+ i 1) eol) nil))))
 
-  ;; Finds ': ' within first 36 HTML-clean bytes of s[i..lim), returning the space offset (for context-independent suffix caching) or -1.
+  ;; 8B SWAR + LUT finder for ': ' within first 36 HTML-clean bytes of s[i..lim), returning space offset or -1 (zero boxing).
   (def- find-colon-sp-clean ((s str) (i i64) (lim i64) (lut str)) -> i64
-    (if (fx>= i lim) -1
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 58) (fx= (byte s (fx+ i 1)) 32)) (fx+ i 1))
-          ((fx= (byte lut c) 0) (find-colon-sp-clean s (fx+ i 1) lim lut))
-          (t -1)))))
+    (cond
+      ((fx<= (fx+ i 8) lim)
+       (let* ((w (bytes-u64-at s i))
+              (qc (u64-xor w 4195730024608447034))
+              (mc (u64-and (u64-and (u64- qc 72340172838076673) (u64-not qc)) 9259542123273814144))
+              (m (u64-or (md-swar8-clean w) mc)))
+         (if (u64= m 0)
+           (find-colon-sp-clean s (fx+ i 8) lim lut)
+           (let* ((j (fx+ i (fxshr (i64-ctz m) 3))) (c (byte s j)))
+             (cond
+               ((and (fx= c 58) (fx= (byte s (fx+ j 1)) 32)) (fx+ j 1))
+               ((fx= (byte lut c) 0) (find-colon-sp-clean s (fx+ j 1) lim lut))
+               (t -1))))))
+      ((fx>= i lim) -1)
+      (t (let ((c (byte s i)))
+           (cond
+             ((and (fx= c 58) (fx= (byte s (fx+ i 1)) 32)) (fx+ i 1))
+             ((fx= (byte lut c) 0) (find-colon-sp-clean s (fx+ i 1) lim lut))
+             (t -1))))))
 
   ;; Bounded AVX2 search for " [" inside s[i-1..hi), returning the '[' index or -1 (strict O(hi - i)).
   (def- find-sp-lbrk ((s str) (i i64) (hi i64)) -> i64
@@ -1526,7 +1576,7 @@
               (if (fx<= (strbuf-len sc) 3) sc (strbuf-push-str! sc "</p>\n"))))))))
 
   ;; Macro emitting a heading (tag=1, d=0, mtag=6) or blockquote (tag=5, d=1, mtag=7) via out-of-line emit-suffix-bc!.
-  (defmacro sbl-emit-suffix! (s lo hi d mtag tag tc nxt tcells seen-refs sb rem bc cfg cap)
+  (defmacro sbl-emit-suffix! (s lo hi d mtag tag tc nxt n tcells seen-refs sb rem bc cfg cap)
     `(let* ((_bon (fx> (at ,bc 391) 0))
             (_sp0 (if _bon (find-colon-sp-clean ,s ,lo (if (fx< (fx+ ,lo 36) (fx- ,hi 1)) (fx+ ,lo 36) (fx- ,hi 1)) (flat-clean-lut)) -1))
             (_use (and (fx>= _sp0 0) (fx>= (fx- ,hi _sp0) 16))) (_sp (if _use _sp0 ,lo))
@@ -1536,11 +1586,12 @@
             ((_s2 !strbuf) (emit-suffix-bc! ,sb ,s ,lo _sp ,hi ,d ,tag ,tc _hit ,rem _bc0 ,cfg ,cap))
             (_s2l (strbuf-len _s2)))
        (if (fx<= _s2l 3) _s2
-         (let (((_bc1 !i64-vec)
+         (let ((_nx (if (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10)) (fx+ ,nxt 1) ,nxt))
+               ((_bc1 !i64-vec)
                 (cond ((fx>= _hit 0) _bc0)
                       (_use (bc-put-if! _bc0 ,s _sp ,hi ,mtag _o0 (fx- (fx- _s2l (if (fx= ,tag 1) 6 19)) _o0) 0))
                       (t (bc-put-if! _bc0 ,s _sp ,hi ,mtag _o0 0 0)))))
-           (stream-blocks-loop _s2 ,s ,nxt ,tcells ,seen-refs (fx- ,cap _s2l) 0 _bc1 ,cfg)))))
+           (stream-blocks-loop _s2 ,s _nx ,tcells ,seen-refs (fx- ,cap _s2l) 0 _bc1 ,cfg)))))
 
   ;; Macro emitting a standalone paragraph via open-ended bcache clause probe + single plain fallback.
   (defmacro sbl-para-fast! (s pos p eol nxt n tcells seen-refs sb rem bc cfg)
@@ -1558,7 +1609,8 @@
          (_hit
           (let* (((_sc !strbuf) (emit-para-clause-bc! ,sb ,s ,p _j _p2 _hbrk _phi _cln _hb ,rem _bc0 ,cfg)) (_scl (strbuf-len _sc)))
             (if (fx<= _scl 3) _sc
-              (stream-blocks-loop _sc ,s ,nxt ,tcells ,seen-refs (fx- _cap _scl) 0 _bc0 ,cfg))))
+              (let ((_nx (if (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10)) (fx+ ,nxt 1) ,nxt)))
+                (stream-blocks-loop _sc ,s _nx ,tcells ,seen-refs (fx- _cap _scl) 0 _bc0 ,cfg)))))
          ((fx>= _brk 0)
           (let* ((_pnd (fx+ (fx* (fx- _phi ,p) (directcfg-factor ,cfg)) 48))
                  (_pr0 (if (fx>= ,rem _pnd) ,rem (fx- _cap (strbuf-len ,sb)))))
@@ -1659,7 +1711,9 @@
                      (let* (((_s2 !strbuf) (bc-copy! _s1 (at _bc0 (fx+ _hb 3)) (at _bc0 (fx+ _hb 4)) ,cap))
                             (_o1 (strbuf-len _s2)))
                        (if (fx<= _o1 3) _s2
-                         (stream-blocks-loop _s2 ,s (fx+ _tlo (at _bc0 (fx+ _hb 1))) ,tcells ,seen-refs (fx- ,cap _o1) 0 _bc0 ,cfg)))))
+                         (let* ((_nx0 (fx+ _tlo (at _bc0 (fx+ _hb 1))))
+                                (_nx (if (and (fx< _nx0 ,n) (fx= (byte ,s _nx0) 10)) (fx+ _nx0 1) _nx0)))
+                           (stream-blocks-loop _s2 ,s _nx ,tcells ,seen-refs (fx- ,cap _o1) 0 _bc0 ,cfg))))))
                  (bind (_chi _aff) (find-close-fence-fast ,s ,nxt ,nxt ,n ,ch _fl)
                    (if (fx< _chi 0) (sb-bail3 ,sb)
                      (let* ((_tlo1 (if (fx< _tlo _chi) _tlo _chi))
@@ -1808,10 +1862,11 @@
                     (fx- (fx- cap cur) olen) 0 bc cfg))))
              ((and (fx= b0 45) (fx<= (fx+ pos 3) n) (fx= (byte s (fx+ pos 1)) 45) (fx= (byte s (fx+ pos 2)) 45)
                    (or (fx= (fx+ pos 3) n) (fx= (byte s (fx+ pos 3)) 10)))
-              (let ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb))))
-                    (nxt3 (if (fx< (fx+ pos 3) n) (fx+ pos 4) n)))
+              (let* ((r0 (if (fx>= rem 8) rem (fx- cap (strbuf-len sb))))
+                     (nxt3 (if (fx< (fx+ pos 3) n) (fx+ pos 4) n))
+                     (nxt4 (if (and (fx< nxt3 n) (fx= (byte s nxt3) 10)) (fx+ nxt3 1) nxt3)))
                 (if (fx< r0 8) (sb-bail3 sb)
-                  (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt3 tcells seen-refs (fx- r0 8) 0 bc cfg))))
+                  (stream-blocks-loop (push-lit! sb "<hr />\n") s nxt4 tcells seen-refs (fx- r0 8) 0 bc cfg))))
              (t
               (let* ((eol (d-eol s pos n)) (nxt (if (fx< eol n) (fx+ eol 1) n))
                      (p (if (fx= b0 32) (d-skip-sp s (fx+ pos 1) eol) pos)) (ind (fx- p pos)))
@@ -1833,7 +1888,7 @@
                             (cond
                               ((fx= ok 0) (sb-bail3 sb))
                               ((fx= ok 2) (stream-blocks-loop sb s pos tcells seen-refs rem (fx+ 65536 eol) bc cfg))
-                              (t (sbl-emit-suffix! s lo hi d mtag tag tc nxt tcells seen-refs sb rem bc cfg cap)))))
+                              (t (sbl-emit-suffix! s lo hi d mtag tag tc nxt n tcells seen-refs sb rem bc cfg cap)))))
                          ((or (fx= ch 96) (fx= ch 126))
                           (sbl-fence! s pos p eol nxt n ind ch tcells seen-refs sb rem bc cfg cap))
                          ((or (fx= ch 45) (fx= ch 42) (fx= ch 95) (fx= ch 43) (digit-p ch))
