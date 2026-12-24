@@ -34,11 +34,12 @@
   ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
   (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
 
+  ;; Write legacy URL escapes directly into the array buffer.
   (def- json-str-list-go ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
     (if (null xs) sb
       (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
              ((s2 !strbuf) (strbuf-push-byte! s1 34))
-             ((s3 !strbuf) (strbuf-push-str! s2 (wmc/web-json-escape (car xs))))
+             ((s3 !strbuf) (wms/web-json-append! s2 (car xs) nil t))
              ((s4 !strbuf) (strbuf-push-byte! s3 34)))
         (json-str-list-go (cdr xs) nil s4))))
 
@@ -53,11 +54,11 @@
 
   ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
   (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
-    (let* ((pr (web-extract-subresources base-url raw-html max-css max-imgs))
+    (let* ((pr (wms/web-extract-all-subresources base-url raw-html max-css max-imgs 0))
            ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"stylesheets\":["))
-           ((s1 !strbuf) (json-str-list-go (car pr) t s0))
+           ((s1 !strbuf) (json-str-list-go (at pr 0) t s0))
            ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
-           ((s3 !strbuf) (json-str-list-go (cdr pr) t s2))
+           ((s3 !strbuf) (json-str-list-go (at pr 1) t s2))
            ((s4 !strbuf) (strbuf-push-str! s3 "]}")))
       (strbuf-to-str s4)))
 

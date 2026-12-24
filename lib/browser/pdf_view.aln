@@ -31,23 +31,20 @@
   ;; Split extracted page text into bounded lines of at most `max-cols` chars (max `max-lines` lines; CRLF-aware).
   (def- split-pdf-lines ((s str) (pos i64) (n i64) (max-cols i64) (max-lines i64)
                           (acc (list str))) -> (list str)
-    (if (or (fx>= pos n) (fx>= (len acc) max-lines))
+    (if (or (fx>= pos n) (fx<= max-lines 0))
       (reverse acc)
-      (let* ((lim-end (let ((e (fx+ pos max-cols))) (if (fx< e n) e n)))
-             (nl (_cu/find-sse-eol s pos lim-end)))
-        (if (fx>= nl 0)
-          (let ((nxt (if (and (fx= (byte s nl) 13) (fx< (fx+ nl 1) n) (fx= (byte s (fx+ nl 1)) 10))
-                       (fx+ nl 2) (fx+ nl 1))))
-            (split-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
-          ;; Consume a single line break immediately after an exact `max-cols` line so it never emits a phantom blank line.
-          (let ((nxt (cond
-                       ((and (fx< lim-end n) (fx= (byte s lim-end) 13)
-                             (fx< (fx+ lim-end 1) n) (fx= (byte s (fx+ lim-end 1)) 10))
-                        (fx+ lim-end 2))
-                       ((and (fx< lim-end n) (or (fx= (byte s lim-end) 10) (fx= (byte s lim-end) 13)))
-                        (fx+ lim-end 1))
-                       (t lim-end))))
-            (split-pdf-lines s nxt n max-cols max-lines (cons (sub s pos lim-end) acc)))))))
+      ;; Include the boundary byte in the EOL scan to consume exactly one break after a full line.
+      (let* ((edge (fx+ pos max-cols))
+             (nl (_cu/find-sse-eol s pos (if (fx< edge n) (fx+ edge 1) n)))
+             (end
+               (cond
+                 ((fx>= nl 0) nl)
+                 ((fx< edge n) edge)
+                 (t n)))
+             (nxt (cond ((fx< nl 0) end)
+                        ((and (fx= (byte s nl) 13) (fx< (fx+ nl 1) n) (fx= (byte s (fx+ nl 1)) 10)) (fx+ nl 2))
+                        (t (fx+ nl 1)))))
+        (split-pdf-lines s nxt n max-cols (fx- max-lines 1) (cons (sub s pos end) acc)))))
 
   ;; Maximum URI length retained by the sandboxed PDF viewer; longer URIs are rejected and clipped before retention.
   (def- PDF-MAX-URI-BYTES () -> i64 8192)
@@ -61,7 +58,7 @@
   (def- filter-pdf-links ((ls (list str)) (upol u/UrlPolicy) (ok (list str)) (bad (list str)))
       -> (pair (list str) (list str))
     (if (null ls)
-      (cons (reverse ok) (reverse bad))
+      (cons ok bad)
       (let ((raw (car ls)))
         (if (fx> (len raw) (PDF-MAX-URI-BYTES))
           (filter-pdf-links (cdr ls) upol ok (cons (clip-blocked-uri raw) bad))
@@ -93,9 +90,10 @@
              (links-raw (prd/linkuriscan-uris sc))
              (next-visited (let ((r (fx- visited-rem (prd/linkuriscan-used sc)))) (if (fx< r 0) 0 r)))
              (next-links (let ((r (fx- links-rem (length links-raw)))) (if (fx< r 0) 0 r)))
-             (flt (if (null links-raw) (cons nil nil) (filter-pdf-links links-raw upol nil nil))))
+             ;; Accumulate in reverse document order, reversing just once at the end.
+             (flt (filter-pdf-links links-raw upol ok-ls bad-ls)))
         (extract-pages doc ps (fx+ idx 1) limit upol next-visited next-links sc (cons ptxt-cap txts)
-          (append (reverse (car flt)) ok-ls) (append (reverse (cdr flt)) bad-ls)))))
+          (car flt) (cdr flt)))))
 
   ;; Open untrusted `.pdf` bytes strictly under `BrowserLimits` and extract bounded sanitized pages & safe links.
   (def pdf-open-and-lower ((raw-bytes str) (upol u/UrlPolicy) (limits lim/BrowserLimits))
@@ -104,7 +102,7 @@
       (cond
         ((fx< (len raw-bytes) 8) (res/Err "ERR_PDF: truncated PDF bytes"))
         ((fx> (len raw-bytes) (lim/browserlimits-max-doc-bytes l)) (res/Err "ERR_LIMIT: PDF exceeds max_doc_bytes"))
-        ((not (equal (sub raw-bytes 0 5) "%PDF-")) (res/Err "ERR_PDF: invalid PDF magic header"))
+        ((not (string-eq-at raw-bytes 0 "%PDF-")) (res/Err "ERR_PDF: invalid PDF magic header"))
         ;; Cap per-page Flate/decode budget to min(max-response-bytes, max(65536, max-response-bytes / 32)).
         (t
          (let* ((mr (lim/browserlimits-max-response-bytes l))
@@ -159,7 +157,7 @@
              (hdr (list (pt/DFillRect vp (ga/themepalette-bg pal))
                         (pt/DFillRect (lay/make-rectq4 0 0 (fxshl w-px 4) 640) (ga/themepalette-surface pal))
                         (pt/DDrawText 256 448 288 (ga/themepalette-fg pal)
-                          (cat (cat (cat (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc)) " (") (str (pdfviewdoc-page-count pdoc))) "p)"))))
+                          (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc) " (" (str (pdfviewdoc-page-count pdoc)) "p)"))))
              (body (reverse (emit-pdf-pages (pdfviewdoc-page-texts pdoc) 0 832 (fxshl w-px 4) pal nil)))
              (cmds (append hdr body)))
         (pt/compositor-validate-display-list "tab-pdf" 1 1 vp cmds (map) 0 limits))))

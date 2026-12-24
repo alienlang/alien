@@ -18,16 +18,19 @@
     (truncated bool))
   (struct ReaderSummary (title str) (word-count i64) (est-read-sec i64) (heading-count i64) (para-count i64) (aml-src str))
   (def- ascii-lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-  (def- word-byte? ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
-  (def- match-at? ((hay str) (pos i64) (q str) (qlen i64) (cs? bool) (i i64)) -> bool (if (fx>= i qlen) t
-      (let ((a (lim/lim-b-at hay (fx+ pos i))) (b (lim/lim-b-at q i)))
-        (if (fx= (if cs? a (ascii-lower a)) (if cs? b (ascii-lower b))) (match-at? hay pos q qlen cs? (fx+ i 1)) nil))))
+  ;; ASCII letters differ only in bit 5. Summary tokens exclude underscores, unlike find-in-page.
+  (def- alnum? ((c i64)) -> bool
+    (let ((lc (fxor c 32))) (or (and (fx>= lc 97) (fx<= lc 122)) (and (fx>= c 48) (fx<= c 57)))))
+  (def- word-byte? ((c i64)) -> bool (or (alnum? c) (fx= c 95)))
+  ;; The caller folds the query once and checks the full span before comparing.
+  (def- match-ci? ((hay str) (pos i64) (q str) (qlen i64) (i i64)) -> bool
+    (or (fx>= i qlen) (and (fx= (ascii-lower (lim/lim-b-at hay (fx+ pos i))) (lim/lim-b-at q i))
+                           (match-ci? hay pos q qlen (fx+ i 1)))))
   (def- whole-word-ok? ((hay str) (hlen i64) (pos i64) (qlen i64)) -> bool
     (let ((left-ok (or (fx= pos 0) (not (word-byte? (lim/lim-b-at hay (fx- pos 1))))))
           (right-ok (or (fx>= (fx+ pos qlen) hlen) (not (word-byte? (lim/lim-b-at hay (fx+ pos qlen)))))))
       (and left-ok right-ok)))
-  (struct FindScanSt (matches-rev (list FindMatch)) (count i64) (truncated bool) (next-nid i64) (rem-ops i64))
+  (struct FindScanSt (matches-rev (list FindMatch)) (count i64) (truncated bool) (rem-ops i64))
   ;; UTF-8 character boundary helpers so Find-in-Page snippets never split multi-byte codepoints.
   (def- utf8-cont? ((c i64)) -> bool (fx= (fxand c 192) 128))
   (def- utf8-align-lo ((s str) (i i64)) -> i64
@@ -36,31 +39,25 @@
     (if (and (fx< i n) (utf8-cont? (lim/lim-b-at s i))) (utf8-align-hi s (fx+ i 1) n) i))
   ;; Scan one LayoutBox text line for all non-overlapping occurrences of `q` within `max-m` & `rem-ops` work caps.
   (def- scan-line-matches ((txt str) (pos i64) (hlen i64) (q str) (qlen i64) (cs? bool) (ww? bool)
-                           (nid i64) (lx i64) (ly i64) (fs i64) (max-m i64) (st FindScanSt)) -> FindScanSt (cond
-      ((fx> (fx+ pos qlen) hlen) st) ((fx<= (findscanst-rem-ops st) 0)
-       (make-findscanst (findscanst-matches-rev st) (findscanst-count st) t (findscanst-next-nid st) 0))
-      ((fx>= (findscanst-count st) max-m)
-       (make-findscanst (findscanst-matches-rev st) (findscanst-count st) t (findscanst-next-nid st) (findscanst-rem-ops st)))
-      ((and (match-at? txt pos q qlen cs? 0) (or (not ww?) (whole-word-ok? txt hlen pos qlen)))
+                           (nid i64) (lx i64) (ly i64) (fs i64) (max-m i64) (ms (list FindMatch)) (cnt i64) (rem i64)) -> FindScanSt
+    (cond
+      ((fx> (fx+ pos qlen) hlen) (make-findscanst ms cnt nil rem))
+      ((or (fx<= rem 0) (fx>= cnt max-m)) (make-findscanst ms cnt t (if (fx< rem 0) 0 rem)))
+      ((and (if cs? (string-eq-at txt pos q) (match-ci? txt pos q qlen 0)) (or (not ww?) (whole-word-ok? txt hlen pos qlen)))
        (let* ((fsp (fxshr (fx+ fs 15) 4)) (s0 (fx/ fsp 6)) (sc (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
               (cw-q4 (fxshl (fx* sc 4) 4)) (ch-q4 (fxshl (fx* sc 6) 4)) (mx (fx+ lx (fx* pos cw-q4))) (my (fx- ly ch-q4))
               (mw (fx* qlen cw-q4)) (snip-lo (utf8-align-lo txt (let ((v (fx- pos 12))) (if (fx< v 0) 0 v))))
               (snip-hi (utf8-align-hi txt (let ((v (fx+ (fx+ pos qlen) 12))) (if (fx> v hlen) hlen v)) hlen))
-              (fm (make-findmatch (findscanst-count st) nid pos qlen
-                    (lay/make-rectq4 mx my mw ch-q4) (sub txt snip-lo snip-hi)))
-              (st1 (make-findscanst (cons fm (findscanst-matches-rev st))
-                     (fx+ (findscanst-count st) 1) (findscanst-truncated st) (findscanst-next-nid st)
-                     (fx- (findscanst-rem-ops st) qlen))))
-         (scan-line-matches txt (fx+ pos qlen) hlen q qlen cs? ww? nid lx ly fs max-m st1))) (t
-       (let ((st1 (make-findscanst (findscanst-matches-rev st) (findscanst-count st)
-                    (findscanst-truncated st) (findscanst-next-nid st) (fx- (findscanst-rem-ops st) qlen))))
-         (scan-line-matches txt (fx+ pos 1) hlen q qlen cs? ww? nid lx ly fs max-m st1)))))
+              (fm (make-findmatch cnt nid pos qlen (lay/make-rectq4 mx my mw ch-q4) (sub txt snip-lo snip-hi))))
+         (scan-line-matches txt (fx+ pos qlen) hlen q qlen cs? ww? nid lx ly fs max-m (cons fm ms) (fx+ cnt 1) (fx- rem qlen))))
+      (t (scan-line-matches txt (fx+ pos 1) hlen q qlen cs? ww? nid lx ly fs max-m ms cnt (fx- rem qlen)))))
   ;; Scan the wrapped lines of one box; line `i` has its baseline at `by + fs + i * lh`, exactly where the
   ;; compositor's DisplayList draws it (paint.aln emit-text-lines), so highlight rects sit on the matched glyphs.
   (def- scan-lines ((ls (list str)) (line-idx i64) (q str) (qlen i64) (cs? bool) (ww? bool)
                     (nid i64) (bx i64) (by i64) (fs i64) (lh i64) (max-m i64) (st FindScanSt)) -> FindScanSt
     (if (or (null ls) (findscanst-truncated st)) st (let* ((txt (car ls)) (ly (fx+ (fx+ by fs) (fx* line-idx lh)))
-             (st1 (scan-line-matches txt 0 (len txt) q qlen cs? ww? nid bx ly fs max-m st)))
+             (st1 (scan-line-matches txt 0 (len txt) q qlen cs? ww? nid bx ly fs max-m
+                    (findscanst-matches-rev st) (findscanst-count st) (findscanst-rem-ops st))))
         (scan-lines (cdr ls) (fx+ line-idx 1) q qlen cs? ww? nid bx by fs lh max-m st1))))
   ;; Prepend reversed LayoutBox children with depth onto worklist (O(1) stack on Wasm32).
   (def- push-box-kids ((rev-cs (list lay/LayoutBox)) (d i64) (work (list (pair lay/LayoutBox i64))))
@@ -86,7 +83,8 @@
   (def find-in-page ((lbox lay/LayoutBox) (query str) (case-sensitive bool) (whole-word bool) (max-matches i64)) -> FindResult
     (let* ((qlen (len query)) (cap (cond ((fx< max-matches 1) 1) ((fx> max-matches 512) 512) (t max-matches))))
       (if (or (fx= qlen 0) (fx> qlen 256)) (make-findresult query case-sensitive whole-word (vec) -1 nil)
-        (let* ((st (scan-box lbox query qlen case-sensitive whole-word 0 128 cap (make-findscanst nil 0 nil 0 262144)))
+        (let* ((q (if case-sensitive query (bytes-ascii-downcase query)))
+               (st (scan-box lbox q qlen case-sensitive whole-word 0 128 cap (make-findscanst nil 0 nil 262144)))
                (ms (apply vec (reverse (findscanst-matches-rev st)))))
           (make-findresult query case-sensitive whole-word ms (if (fx> (len ms) 0) 0 -1) (findscanst-truncated st))))))
   (def find-next ((fr FindResult)) -> FindResult (let ((n (len (findresult-matches fr))) (cur (findresult-active-idx fr)))
@@ -204,18 +202,16 @@
   (def- tf-add-sent ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64))) -> (map str i64) (if (fx>= i n)
       (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
         (let ((w (bytes-ascii-downcase (sub s wstart n)))) (put tf w (fx+ (get-or tf w 0) 1))) tf)
-      (let* ((c (lim/lim-b-at s i))
-             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))))) (cond
-          (alnum (tf-add-sent s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf)) ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
+      (let ((c (lim/lim-b-at s i))) (cond
+          ((alnum? c) (tf-add-sent s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf)) ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
            (let ((w (bytes-ascii-downcase (sub s wstart i))))
              (tf-add-sent s (fx+ i 1) n -1 (put tf w (fx+ (get-or tf w 0) 1))))) (t (tf-add-sent s (fx+ i 1) n -1 tf))))))
   (def- tf-build ((ss (list str)) (tf (map str i64))) -> (map str i64)
     (if (null ss) tf (tf-build (cdr ss) (tf-add-sent (car ss) 0 (len (car ss)) -1 tf))))
   (def- score-sent-go ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64)) (acc i64)) -> i64 (if (fx>= i n)
       (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4)) (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart n)) 0)) acc)
-      (let* ((c (lim/lim-b-at s i))
-             (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))))) (cond
-          (alnum (score-sent-go s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf acc))
+      (let ((c (lim/lim-b-at s i))) (cond
+          ((alnum? c) (score-sent-go s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf acc))
           ((and (fx>= wstart 0) (fx>= (fx- i wstart) 4))
            (score-sent-go s (fx+ i 1) n -1 tf (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart i)) 0))))
           (t (score-sent-go s (fx+ i 1) n -1 tf acc))))))

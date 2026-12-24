@@ -1,0 +1,83 @@
+;;; Exact wire bytes and boundary cases across the lazy media and image paths.
+(import result :as res)
+(import browser.web_audio_rt :as rt)
+(import browser.web_audio_dsp :as dsp)
+(import browser.web_imgdec_core :as img)
+(import browser.bitmap_types :as bm)
+(import browser.web_media :as media)
+(import browser.web_media_scan :as scan)
+(import browser.omnibox_search :as omni)
+(import browser.pdf_view :as pdf)
+(import browser.paint :as pt)
+(import browser.limits :as lim)
+
+;; Deliberately exceed a small Wasm call stack with clean and escaped spans.
+(def- repeat-text ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str sb)
+    (repeat-text s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Legacy URLs and inline payloads have different, byte-stable escaping conventions.
+(def- media-ok? () -> bool
+  (let* ((controls (bytes-u32 520883208))
+         (long (repeat-text (cat "plain" (bytes-u32 2164195327)) 12000 (strbuf-new 108000)))
+         (mixed (cat long controls long)))
+    (and (equal (media/web-json-escape mixed) (cat long "\\u0008\\u000c\\u000c\\u001f" long))
+         (equal (scan/web-json-escape mixed) (cat long "\\b\\f\\f\\u001F" long))
+         (equal (media/web-subresources-json "https://example.org/" "<img src='a.png'><img src='a.png'>" 1 2)
+           "{\"stylesheets\":[],\"images\":[\"https://example.org/a.png\"]}"))))
+
+;; Check frame arithmetic at the last chunk, including extreme inputs before addition.
+(def- audio-ok? () -> bool
+  (and (rt/audio-rt-stream-frame-ok? 3774464 65536 3840000)
+       (not (rt/audio-rt-stream-frame-ok? 3774465 65536 3840000))
+       (not (rt/audio-rt-stream-frame-ok? 1152921504606846975 1 3840000))
+       (not (rt/audio-rt-stream-frame-ok? 0 0 -1))
+       (equal (rt/audio-rt-validate-json 100 48000 2 3840000 128 128)
+         "{\"ok\":true,\"rate\":48000,\"channels\":2,\"frames\":3840000,\"block_pow2\":128,\"ring_cap\":128,\"pcm_bytes\":15360000,\"aligned_zero\":true}")
+       (dsp/iir-schur-cohn-stable-p (list 2.0 -1.0 0.0 0.0) 0.01)
+       (not (dsp/iir-schur-cohn-stable-p (list 2.0 -1.99 0.0) 0.01))))
+
+;; Match the exact failure classification, not just an empty image.
+(def- uri-error? ((payload str) (expected str)) -> bool
+  (match (img/web-decode-data-uri-image (cat "data:image/png;base64," payload) (lim/browser-default-limits))
+    ((res/Ok _) nil)
+    ((res/Err e) (equal e expected))))
+
+;; Test u32 dimensions above 255, truncated RGBA, and both base64 padding positions.
+(def- image-ok? () -> bool
+  (let* ((buf (u8-vec-make 1024 77))
+         (packed (img/web-pack-bitmap-rgba (bm/make-bitmapasset 1 "web" 1 256 1 buf))))
+    (and (fx= (len packed) 1032) (fx= (bytes-u32-at packed 0) 256) (fx= (bytes-u32-at packed 4) 1)
+         (fx= (byte packed 1031) 77)
+         (equal (img/web-pack-bitmap-rgba (bm/make-bitmapasset 1 "web" 1 257 1 buf)) "")
+         (uri-error? "YQ=A" "ERR_BASE64: malformed padding")
+         (uri-error? "YQ==AAAA" "ERR_BASE64: trailing bytes after padding")
+         (uri-error? "YWI=AAAA" "ERR_BASE64: trailing bytes after padding")
+         (uri-error? "Y Q ==" "ERR_DECODE: unsupported image format")
+         (uri-error? "YWI=" "ERR_DECODE: unsupported image format")
+         (uri-error? "YQ!=" "ERR_BASE64: invalid base64 character")
+         (uri-error? (repeat-text "QUJD" 8192 (strbuf-new 32768)) "ERR_DECODE: unsupported image format"))))
+
+;; Preserve CRLF at exactly 72 columns, a real blank line, and the 28-line limit.
+(def- page-ok? ((text str) (lines i64)) -> bool
+  (let ((d (pdf/make-pdfviewdoc "X" 1 1 (list text) nil nil)))
+    (match (pdf/pdf-render-frame d 640 480 t (lim/browser-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok f) (fx= (len (pt/validatedframe-cmds f)) (fx+ 6 lines))))))
+
+;; A quoted title with a C0 byte must survive search and use lowercase JSON hex.
+(def- search-ok? () -> bool
+  (let ((doc (omni/make-omniboxdoc 1 "tab" "https://example.org/" (cat "Alien \"X\"" (sub (bytes-u32 7967) 0 2)) 4)))
+    (match (omni/omnibox-index-build (list doc))
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (match (omni/omnibox-search-json idx "ali" 1)
+         ((res/Err _) nil)
+         ((res/Ok pr) (fx>= (string-find (car pr) "Alien \\\"X\\\"\\u001f\\u001f" 0) 0)))))))
+
+;; Each nonzero result identifies the failing group in native and Wasm runs.
+(def main () -> i64
+  (cond ((not (media-ok?)) 1) ((not (audio-ok?)) 2) ((not (image-ok?)) 3)
+        ((not (page-ok? (cat (repeat-text "A" 72 (strbuf-new 72)) "\r\n\nB") 3)) 4)
+        ((not (page-ok? (repeat-text "X\r" 100 (strbuf-new 200)) 28)) 5)
+        ((not (search-ok?)) 6) (t 0)))

@@ -8,7 +8,7 @@
     OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS OMNIBOX-MAX-QUERY-BYTES OmniboxDoc make-omniboxdoc omniboxdoc-id OmniboxHit omniboxhit-doc omniboxhit-score OmniboxIndex omniboxindex-doc-count omniboxindex-cache-hit omniboxindex-last-prefix omnibox-index-add omnibox-index-remove omnibox-index-build omnibox-search omnibox-search-json)
 
   (import result :as res)
-  (import common_util :as _cu)
+  (import browser.web_media_scan :as scan)
   (import db.types :as dbt)
   (import db_mobile.search :as sr)
   (import browser.limits :as lim)
@@ -54,7 +54,7 @@
     (let* ((f0 (sr/make-fieldspec 0 3.0))
            (f1 (sr/make-fieldspec 1 2.0))
            (f2 (sr/make-fieldspec 2 0.5))
-           (fs (vec-set (vec-set (vec-set (vec-make 3 f0) 0 f0) 1 f1) 2 f2))
+           (fs (vec f0 f1 f2))
            (rk (sr/make-staticrankspec t 3 t)))
       (sr/make-searchdef 1 1 fs rk)))
 
@@ -80,14 +80,8 @@
 
   ;; Build a 4-column DbVal vector [title, url, kind, visits] for db_mobile.search/search-put.
   (def- doc-to-row ((doc OmniboxDoc)) -> (vec dbt/DbVal)
-    (let ((v0 (vec-make 4 (dbt/DbNull))))
-      (vec-set
-        (vec-set
-          (vec-set
-            (vec-set v0 0 (dbt/DbText (omniboxdoc-title doc)))
-            1 (dbt/DbText (omniboxdoc-url doc)))
-          2 (dbt/DbText (omniboxdoc-kind doc)))
-        3 (dbt/DbInt (omniboxdoc-visits doc)))))
+    (vec (dbt/DbText (omniboxdoc-title doc)) (dbt/DbText (omniboxdoc-url doc))
+         (dbt/DbText (omniboxdoc-kind doc)) (dbt/DbInt (omniboxdoc-visits doc))))
 
   ;; Insert or replace one OmniboxDoc in idx, enforcing document count and field size budgets.
   (def omnibox-index-add ((idx OmniboxIndex) (doc OmniboxDoc)) -> (res/Result OmniboxIndex str)
@@ -96,8 +90,7 @@
            (url (omniboxdoc-url doc))
            (title (omniboxdoc-title doc))
            (visits (omniboxdoc-visits doc))
-           (docs (omniboxindex-docs idx))
-           (is-new (not (has docs id))))
+           (docs (omniboxindex-docs idx)))
       (cond
         ((fx< id 1)
          (res/Err "ERR_OMNIBOX_ARG: document id must be >= 1"))
@@ -109,7 +102,7 @@
          (res/Err "ERR_OMNIBOX_LIMIT: url exceeds 2048 bytes"))
         ((not (lim/budget-allow-add? 0 (len title) (OMNIBOX-MAX-TITLE-BYTES)))
          (res/Err "ERR_OMNIBOX_LIMIT: title exceeds 512 bytes"))
-        ((and is-new (not (lim/budget-allow-add? (len docs) 1 (OMNIBOX-MAX-DOCS))))
+        ((and (not (lim/budget-allow-add? (len docs) 1 (OMNIBOX-MAX-DOCS))) (not (has docs id)))
          (res/Err "ERR_OMNIBOX_LIMIT: document count exceeds OMNIBOX-MAX-DOCS"))
         (t
          (match (sr/search-put (omniboxindex-sidx idx) id (doc-to-row doc) t)
@@ -147,10 +140,8 @@
     (if (null hs)
       (reverse acc)
       (let* ((h (car hs))
-             (pk (sr/searchhit-pk h)))
-        (if (has docs pk)
-          (resolve-hits-loop (cdr hs) docs (cons (make-omniboxhit (get docs pk) (sr/searchhit-score h)) acc))
-          (resolve-hits-loop (cdr hs) docs acc)))))
+             (doc (get-or docs (sr/searchhit-pk h) nil)))
+        (resolve-hits-loop (cdr hs) docs (if (null doc) acc (cons (make-omniboxhit doc (sr/searchhit-score h)) acc))))))
 
   ;; Execute an instant prefix/BM25 search query returning hits and updated index with keystroke SearchCache.
   (def omnibox-search ((idx OmniboxIndex) (query str) (limit i64))
@@ -172,29 +163,9 @@
                                            (sr/searchqueryresult-cache-hit qr))))
              (res/Ok (cons hits idx1))))))))
 
-  ;; Push a safely JSON-escaped string (wrapped in quotes) into sb (100% tail-recursive).
-  (def- push-json-str-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      (strbuf-push-byte! sb 34)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (push-json-str-loop (strbuf-push-str! sb "\\\"") s (fx+ i 1) n))
-          ((fx= b 92) (push-json-str-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
-          ((fx= b 8) (push-json-str-loop (strbuf-push-str! sb "\\b") s (fx+ i 1) n))
-          ((fx= b 9) (push-json-str-loop (strbuf-push-str! sb "\\t") s (fx+ i 1) n))
-          ((fx= b 10) (push-json-str-loop (strbuf-push-str! sb "\\n") s (fx+ i 1) n))
-          ((fx= b 12) (push-json-str-loop (strbuf-push-str! sb "\\f") s (fx+ i 1) n))
-          ((fx= b 13) (push-json-str-loop (strbuf-push-str! sb "\\r") s (fx+ i 1) n))
-          ((fx< b 32)
-           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
-                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (_cu/hex-nib (fxshr b 4))))
-                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (_cu/hex-nib (fxand b 15)))))
-             (push-json-str-loop sb3 s (fx+ i 1) n)))
-          (t (push-json-str-loop (strbuf-push-byte! sb b) s (fx+ i 1) n))))))
-
-  ;; Push a JSON-escaped string literal into sb.
+  ;; Quote using the omnibox wire format (short escapes, lowercase hex).
   (def- push-json-str! ((sb !strbuf) (s str)) -> !strbuf
-    (push-json-str-loop (strbuf-push-byte! sb 34) s 0 (len s)))
+    (strbuf-push-byte! (scan/web-json-append! (strbuf-push-byte! sb 34) s t t) 34))
 
   ;; Push a non-negative finite BM25 score formatted to 3 decimal places without float-printer bloat.
   (def- push-score-3dp! ((sb !strbuf) (sc f64)) -> !strbuf
@@ -210,7 +181,7 @@
            (r1 (fx- frac (fx* d1 100)))
            (d2 (fx/ r1 10))
            (d3 (fx- r1 (fx* d2 10)))
-           ((sb1 !strbuf) (strbuf-push-str! sb (str whole)))
+           ((sb1 !strbuf) (strbuf-push-i64! sb whole))
            ((sb2 !strbuf) (strbuf-push-byte! sb1 46))
            ((sb3 !strbuf) (strbuf-push-byte! sb2 (fx+ 48 d1)))
            ((sb4 !strbuf) (strbuf-push-byte! sb3 (fx+ 48 d2))))
@@ -220,7 +191,7 @@
   (def- push-hit-json! ((sb !strbuf) (hit OmniboxHit)) -> !strbuf
     (let* ((doc (omniboxhit-doc hit))
            ((sb1 !strbuf) (strbuf-push-str! sb "{\"id\":"))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 (str (omniboxdoc-id doc))))
+           ((sb2 !strbuf) (strbuf-push-i64! sb1 (omniboxdoc-id doc)))
            ((sb3 !strbuf) (strbuf-push-str! sb2 ",\"kind\":"))
            ((sb4 !strbuf) (push-json-str! sb3 (omniboxdoc-kind doc)))
            ((sb5 !strbuf) (strbuf-push-str! sb4 ",\"url\":"))

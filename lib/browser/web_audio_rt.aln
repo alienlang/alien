@@ -69,13 +69,11 @@
   ;; Streaming cumulative frame cap rejecting underdeclared containers whose actual frames exceed declared or ceiling.
   (def audio-rt-stream-frame-ok? ((decoded-so-far i64) (chunk-frames i64) (declared-frames i64)) -> bool
     (and (fx>= decoded-so-far 0)
-         (fx<= decoded-so-far (AUDIO-RT-MAX-FRAMES))
+         (fx<= decoded-so-far declared-frames)
+         (fx<= declared-frames (AUDIO-RT-MAX-FRAMES))
          (fx>= chunk-frames 0)
          (fx<= chunk-frames (AUDIO-RT-CHUNK-FRAMES))
-         (fx>= declared-frames 0)
-         (fx<= declared-frames (AUDIO-RT-MAX-FRAMES))
-         (let ((tot (fx+ decoded-so-far chunk-frames)))
-           (and (fx<= tot declared-frames) (fx<= tot (AUDIO-RT-MAX-FRAMES))))))
+         (fx<= chunk-frames (fx- declared-frames decoded-so-far))))
 
   ;; True iff x is a positive power of two in [128, 65536].
   (def- pow2-ring-ok? ((x i64)) -> bool
@@ -85,10 +83,9 @@
   (def audio-rt-ring-aligned-ok? ((sp AudioRtSpec) (write-pos i64)) -> bool
     (let ((cap (audiortspec-ring-cap sp))
           (blk (audiortspec-block-pow2 sp)))
+      ;; A power-of-two block divides every power-of-two cap at least as large.
       (and (pow2-ring-ok? cap) (pow2-ring-ok? blk) (fx<= blk cap) (fx>= write-pos 0)
-           (let ((off (fxand write-pos (fx- cap 1))))
-             (and (fx= (fxand write-pos (fx- blk 1)) 0)
-                  (fx<= (fx+ off blk) cap))))))
+           (fx= (fxand write-pos (fx- blk 1)) 0))))
 
   ;; Compute deterministic two-part split lengths `(first-part . wrap-part)` for any ring write of `n` frames.
   (def audio-rt-ring-split-write ((sp AudioRtSpec) (write-pos i64) (n i64)) -> (pair i64 i64)
@@ -110,6 +107,13 @@
   (def audio-rt-validate-json ((encoded-bytes i64) (rate i64) (channels i64) (frames i64)
                                (block-pow2 i64) (ring-cap i64)) -> str
     (match (audio-rt-validate-header encoded-bytes rate channels frames block-pow2 ring-cap t)
-      ((res/Err e) (cat (cat "{\"ok\":false,\"error\":\"" e) "\"}"))
+      ((res/Err e) (cat "{\"ok\":false,\"error\":\"" e "\"}"))
       ((res/Ok sp)
-       (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"rate\":" (str (audiortspec-rate sp))) ",\"channels\":") (str (audiortspec-channels sp))) ",\"frames\":") (str (audiortspec-frames sp))) ",\"block_pow2\":") (str (audiortspec-block-pow2 sp))) ",\"ring_cap\":") (str (audiortspec-ring-cap sp))) ",\"pcm_bytes\":") (str (audiortspec-pcm-bytes sp))) ",\"aligned_zero\":") (if (audio-rt-ring-aligned-ok? sp 0) "true" "false")) "}")))))
+       ;; The verified header guarantees a power-of-two block <= ring, so offset zero is aligned.
+       (let* (((b0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 160) "{\"ok\":true,\"rate\":") rate))
+              ((b1 !strbuf) (strbuf-push-i64! (strbuf-push-str! b0 ",\"channels\":") channels))
+              ((b2 !strbuf) (strbuf-push-i64! (strbuf-push-str! b1 ",\"frames\":") frames))
+              ((b3 !strbuf) (strbuf-push-i64! (strbuf-push-str! b2 ",\"block_pow2\":") block-pow2))
+              ((b4 !strbuf) (strbuf-push-i64! (strbuf-push-str! b3 ",\"ring_cap\":") ring-cap))
+              ((b5 !strbuf) (strbuf-push-i64! (strbuf-push-str! b4 ",\"pcm_bytes\":") (audiortspec-pcm-bytes sp))))
+         (strbuf-to-str (strbuf-push-str! b5 ",\"aligned_zero\":true}")))))))

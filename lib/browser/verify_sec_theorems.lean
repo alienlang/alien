@@ -193,8 +193,7 @@ theorem aml_stack_step_bounds (depth pops pushes maxStack nxt : Int)
 
 /-- Every AMLV1 execution step strictly decreases remaining fuel, guaranteeing finite termination. -/
 theorem aml_fuel_strict_decrease (fuel cost : Nat) (hcost : 0 < cost) (hrem : cost ≤ fuel) :
-    fuel - cost < fuel := by
-  omega
+    fuel - cost < fuel := by omega
 
 /-- Pure AMLV1 view-expression opcode filter (rejects STORE_FIELD=5, LOAD_ARG=6, EMIT_EFFECT=24). -/
 def amlOpAllowed (op : Nat) (allowMut : Bool) : Bool :=
@@ -214,8 +213,7 @@ def amlCommit (origState nextState : Int) (stagedEffects : List Int) (ok : Bool)
 
 /-- Any fault during handler execution rolls back both state and staged effects atomically. -/
 theorem aml_rollback_atomicity (origState nextState : Int) (stagedEffects : List Int) :
-    amlCommit origState nextState stagedEffects false = (origState, []) := by
-  rfl
+    amlCommit origState nextState stagedEffects false = (origState, []) := by rfl
 
 /-- Cumulative tab fuel update checked against `maxTabCumFuel`. -/
 def amlCumFuelAdd (cum stepFuel maxTabCumFuel : Nat) : Option Nat :=
@@ -237,8 +235,7 @@ def amlClampBudget (docBudget browserMax : Nat) : Nat :=
 /-- No document can inflate its VM fuel or work budget above the browser's ceiling. -/
 theorem aml_budget_clamp_upper (docBudget browserMax : Nat) :
     amlClampBudget docBudget browserMax ≤ browserMax := by
-  unfold amlClampBudget
-  split <;> omega
+  unfold amlClampBudget; split <;> omega
 
 /-- 59-bit signed AMLV1 operand range stays strictly within Alien's 61-bit signed fixnum bounds. -/
 theorem aml_i59_signed_range_safe (v : Int)
@@ -251,8 +248,7 @@ theorem aml_i59_signed_range_safe (v : Int)
 /-- Strict BFS parent-before-child ordering (`childStart > nodeIdx`) forbids self-loops and back-edges. -/
 theorem amlb_tree_partition_acyclic (nodeIdx childStart childIdx : Nat)
     (hbfs : nodeIdx < childStart) (hin : childStart ≤ childIdx) :
-    nodeIdx < childIdx := by
-  omega
+    nodeIdx < childIdx := by omega
 
 /-- Contiguous BFS child partitions (`start(i+1) = start(i) + cnt(i)`) are pairwise disjoint (no DAG bombs). -/
 theorem amlb_tree_partition_disjoint (s1 c1 s2 c2 k : Nat)
@@ -263,8 +259,7 @@ theorem amlb_tree_partition_disjoint (s1 c1 s2 c2 k : Nat)
 /-- Exact tree partition conservation: `1 + sumChildren = nodeCount` accounts for every non-root node once. -/
 theorem amlb_tree_partition_count_exact (sumChildren nodeCount : Nat)
     (hroot : 0 < nodeCount) (heq : 1 + sumChildren = nodeCount) :
-    sumChildren = nodeCount - 1 := by
-  omega
+    sumChildren = nodeCount - 1 := by omega
 
 /-- Contiguous property-table slices are pairwise disjoint (zero overlapping property aliases). -/
 theorem amlb_prop_partition_disjoint (p1 n1 p2 n2 idx : Nat)
@@ -505,16 +500,14 @@ def subresourceSchemeOk (pageIsHttps subIsHttps active : Bool) : Bool :=
   !(pageIsHttps && !subIsHttps && active)
 
 theorem subresource_https_blocks_http_active :
-    subresourceSchemeOk true false true = false := by
-  decide
+    subresourceSchemeOk true false true = false := by decide
 
 /-- Bounded subresource admission accumulator never exceeds `maxSub`. -/
 def admitSubCount (cur maxSub : Nat) : Nat := if cur < maxSub then cur + 1 else cur
 
 theorem subresource_count_bounded (cur maxSub : Nat) (h : cur ≤ maxSub) :
     admitSubCount cur maxSub ≤ maxSub := by
-  unfold admitSubCount
-  split <;> omega
+  unfold admitSubCount; split <;> omega
 
 /-- PDF link scheme sanitizer: accepts only HTTPS (1) or HTTP (2) schemes, dropping javascript:/file:/data:/aml:. -/
 def pdfLinkSchemeOk (schemeId : Nat) : Bool :=
@@ -531,8 +524,7 @@ def pdfPagesRendered (pc : Nat) : Nat := if pc > 32 then 32 else pc
 
 theorem pdf_pages_bounded (pc : Nat) :
     pdfPagesRendered pc ≤ 32 ∧ pdfPagesRendered pc ≤ pc := by
-  unfold pdfPagesRendered
-  split <;> omega
+  unfold pdfPagesRendered; split <;> omega
 
 /-- Nested `overflow: scroll` clamping in `lib/browser/widgets.aln`. -/
 def clampScroll (cur delta maxScroll : Int) : Int :=
@@ -566,8 +558,7 @@ def inputLenAfterChar (curLen maxLen : Nat) : Nat :=
 
 theorem widget_input_length_bounded (curLen maxLen : Nat) (h : curLen ≤ maxLen) :
     inputLenAfterChar curLen maxLen ≤ maxLen := by
-  unfold inputLenAfterChar
-  split <;> omega
+  unfold inputLenAfterChar; split <;> omega
 
 /-! ## Section 13: JBC Flat-Register Bytecode & Linear-Time Verifier Soundness (Tracks A & E) -/
 
@@ -584,8 +575,7 @@ def jbcInstrOk (ins : JbcInstr) (nRegs nIns : Nat) : Prop :=
 
 /-- Every verified JBC step strictly decrements fuel when `fuel > 0`. -/
 theorem jbc_verified_step_decrements_fuel (fuel : Nat) (h : fuel > 0) :
-    fuel - 1 < fuel := by
-  omega
+    fuel - 1 < fuel := by omega
 
 /-- Verified JBC instruction guarantees in-bounds register slots and jump target. -/
 theorem jbc_verified_bounds_safe (ins : JbcInstr) (nRegs nIns : Nat) (h : jbcInstrOk ins nRegs nIns) :
@@ -744,8 +734,7 @@ def runTabBTrace (s : BrowserTraceState) (evs : List BrowserEvent) : BrowserTrac
     ANY arbitrary sequence of events on Tab B (including commits, clicks, Wasm applets, or `DRAIN_SLOT` recycles)
     leaves Tab A's committed origin, generation, effective capabilities, and isolation state 100% unchanged! -/
 theorem trace_preserves_tab_noninterference (s : BrowserTraceState) (evs : List BrowserEvent) :
-    (runTabBTrace s evs).tabA = s.tabA := by
-  rfl
+    (runTabBTrace s evs).tabA = s.tabA := by rfl
 
 /-- END-TO-END TRACE THEOREM 3 (First-Party Cookie Partition Invariant):
     Starting from zero third-party cookies, NO trace of events ever admits a third-party cookie. -/
@@ -932,8 +921,7 @@ theorem pool_h3_requires_https_and_32b_pin (isHttps : Bool) (pinLen : Nat)
 def h2DirectAllowed (isHttps : Bool) : Bool := !isHttps
 
 theorem pool_h2_direct_blocks_plaintext_https :
-    h2DirectAllowed true = false := by
-  rfl
+    h2DirectAllowed true = false := by rfl
 
 /-- Multi-step site-partitioned pool map keyed by `(topSiteId, hostId)` mirroring `net_live.aln/SitePool`. -/
 def poolMapStep (m : Nat × Nat → Nat) (k : PoolKey) : Nat × Nat → Nat :=
@@ -1047,8 +1035,7 @@ def svgGateOk (hasExtRef : Bool) (xmlBytes maxBytes : Nat) : Bool :=
   (!hasExtRef) && (xmlBytes ≤ maxBytes)
 
 theorem svg_ext_ref_blocked_before_raster (xmlBytes maxBytes : Nat) :
-    svgGateOk true xmlBytes maxBytes = false := by
-  rfl
+    svgGateOk true xmlBytes maxBytes = false := by rfl
 
 /-- Theorem 85: `canvas2d-render-to-bitmap` rejects any command list exceeding 2048 commands or viewport pixel cap. -/
 def canvas2dGateOk (ncmds w h maxPx : Nat) : Bool :=
@@ -1238,8 +1225,7 @@ termination_by n
 /-- Theorem 95: Top cap rows `[y0..y0+ncap)`, interior body `[y0+ncap..y1-ncap)`, and bottom cap
     rows `[y1-ncap..y1)` form an exact disjoint partition of `[y0..y1)` whenever `2 * ncap ≤ y1 - y0`. -/
 theorem band_cap_body_vertical_partition (y0 y1 ncap : Nat) (h : y0 + 2 * ncap ≤ y1) :
-    ncap + ((y1 - ncap) - (y0 + ncap)) + ncap = y1 - y0 := by
-  omega
+    ncap + ((y1 - ncap) - (y0 + ncap)) + ncap = y1 - y0 := by omega
 
 /-- Exact structural BandKey mirroring all 8 fields checked by `paint_band.aln/band-template-matches?`. -/
 structure BandKey where
@@ -1542,8 +1528,7 @@ theorem csp_intersect_monotonic_right (a b : Option (List Nat)) (s : Nat)
 
 /-- Theorem 105: `'none'` is left-absorbing under CSP policy intersection. -/
 theorem csp_none_absorbing_left (b : Option (List Nat)) :
-    cspDirIntersect none b = none := by
-  rfl
+    cspDirIntersect none b = none := by rfl
 
 /-- Theorem 106: `'none'` is right-absorbing under CSP policy intersection. -/
 theorem csp_none_absorbing_right (a : Option (List Nat)) :
@@ -1553,8 +1538,7 @@ theorem csp_none_absorbing_right (a : Option (List Nat)) :
 /-- Theorem 107 (Clickjacking Impossibility): When `frame-ancestors` is `'none'`, framing is
     strictly blocked (`false`) for EVERY ancestor origin `anc`! -/
 theorem csp_frame_ancestors_none_blocks_all (anc : Nat) :
-    cspDirAllows none anc = false := by
-  rfl
+    cspDirAllows none anc = false := by rfl
 
 /-- Abstract CSP token filter mirroring `csp.aln/parse-csp-source` (codes 1=unsafe-inline, 2=unsafe-eval, 3=wildcard). -/
 def parseCspToken (tokCode : Nat) : Option Nat :=
@@ -1704,14 +1688,12 @@ def focusShiftTabPrev (cur n : Nat) (hasCur : Bool) : Nat :=
 /-- Theorem 115: For any non-empty focus order (`n > 0`), `Tab` ALWAYS produces a valid index `< n`. -/
 theorem a11y_focus_tab_in_bounds (cur n : Nat) (hasCur : Bool) (hn : n > 0) :
     focusTabNext cur n hasCur < n := by
-  unfold focusTabNext
-  split <;> omega
+  unfold focusTabNext; split <;> omega
 
 /-- Theorem 116: For any non-empty focus order (`n > 0`), `Shift+Tab` ALWAYS produces a valid index `< n`. -/
 theorem a11y_focus_shift_tab_in_bounds (cur n : Nat) (hasCur : Bool) (hn : n > 0) :
     focusShiftTabPrev cur n hasCur < n := by
-  unfold focusShiftTabPrev
-  split <;> omega
+  unfold focusShiftTabPrev; split <;> omega
 
 /-- Complete keyboard focus state machine mirroring `a11y.aln/a11y-focus-step`. -/
 inductive FocusKey where
@@ -2455,8 +2437,7 @@ def caretClampBound (pos n : Nat) : Nat :=
 /-- Theorem 147 (Grapheme Caret Bounds Safety): `caretClampBound pos n` ALWAYS satisfies `≤ n`. -/
 theorem caret_clamp_in_bounds (pos n : Nat) :
     caretClampBound pos n ≤ n := by
-  unfold caretClampBound
-  split <;> omega
+  unfold caretClampBound; split <;> omega
 
 /-- Grapheme left step mirroring `text_engine.aln/prev-bound-go`. -/
 def prevBound (bs : List Nat) (pos prev : Nat) : Nat :=
@@ -2573,8 +2554,7 @@ def stickyY (y0 mt : Int) : Int :=
 /-- Theorem 153 (Sticky Positioning Viewport Floor): `stickyY y0 mt ≥ 0` regardless of scroll depth! -/
 theorem sticky_y_never_negative (y0 mt : Int) :
     stickyY y0 mt ≥ 0 := by
-  unfold stickyY
-  split <;> omega
+  unfold stickyY; split <;> omega
 
 /-- Legacy form scheme admission mirroring `legacy_html.aln/legacy-form-build-request`. -/
 def formSchemeAllowed (sid : Nat) : Bool :=
@@ -2965,8 +2945,7 @@ theorem pool_tls_scheme_matches_protocol :
     poolTlsSchemeMatchesProto 2 "https" = false ∧
     poolTlsSchemeMatchesProto 2 "h2" = false ∧
     poolTlsSchemeMatchesProto 1 "http" = false ∧
-    poolTlsSchemeMatchesProto 1 "h2c" = false := by
-  decide
+    poolTlsSchemeMatchesProto 1 "h2c" = false := by decide
 
 /-- Pool partition admission mirroring `net_cache.aln/pool-partition-key`. -/
 def poolPartitionAllowed (topOpaque : Bool) (proto : String) : Bool :=
@@ -4366,16 +4345,14 @@ theorem http_allowlist_exact_membership (host : String) (allowlist : List String
 /-- Theorem 265 (Empty HTTP Allowlist Denies All Hosts): when no HTTP fallback host is configured,
     no host is ever allowed over plaintext HTTP. -/
 theorem http_allowlist_empty_denies_all (host : String) :
-    httpFallbackAllowed host [] = false := by
-  rfl
+    httpFallbackAllowed host [] = false := by rfl
 
 /-- Theorem 266 (HTTP Allowlist Subdomain and Suffix Spoof Rejection): an allowlist containing
     `"info.cern.ch"` rejects `"evil-info.cern.ch"`, `"sub.info.cern.ch"`, and `"info.cern.ch.evil.com"`. -/
 theorem http_allowlist_rejects_subdomain_spoof :
     httpFallbackAllowed "evil-info.cern.ch" ["info.cern.ch"] = false ∧
     httpFallbackAllowed "sub.info.cern.ch" ["info.cern.ch"] = false ∧
-    httpFallbackAllowed "info.cern.ch.evil.com" ["info.cern.ch"] = false := by
-  decide
+    httpFallbackAllowed "info.cern.ch.evil.com" ["info.cern.ch"] = false := by decide
 
 /-- Theorem 267 (Origin Lock Prevents Arbitrary HTTP Downgrade): for any host absent from the exact
     HTTP fallback allowlist, plaintext HTTP is rejected regardless of prior HTTPS state. -/
@@ -4438,8 +4415,7 @@ theorem css_var_budget_step_strict_decrease (rem rem' : Nat)
 /-- Theorem 269 (CSS `var()` Zero Budget Halts Immediately): when the shared budget reaches 0,
     no further `var()` substitution is permitted. -/
 theorem css_var_budget_zero_halts :
-    cssVarStep 0 = none := by
-  rfl
+    cssVarStep 0 = none := by rfl
 
 mutual
   /-- Mutual conservation invariant (tree): `used + remAfter = rem`. -/
@@ -4505,8 +4481,7 @@ theorem hidpi_strip_r0_le_exposed (ph dr u : Nat)
 /-- Theorem 274 (Downward Strip-Scroll Exposed Partition Identity): for `dr < ph`, `e = ph - dr`
     satisfies `e + dr = ph`. -/
 theorem hidpi_strip_exposed_plus_dr_eq_ph (ph dr : Nat) (hlt : dr < ph) :
-    (ph - dr) + dr = ph := by
-  omega
+    (ph - dr) + dr = ph := by omega
 
 /-- Theorem 275 (`u`-Aligned Downward Strip-Scroll Repaint Range Safety): for `0 < dr < ph` and
     `u >= 1`, the repaint range `[r0, ph)` lies strictly inside `[0, ph]` with non-empty height
@@ -4561,15 +4536,13 @@ theorem jbc_scalar_dom_fuel_exact_boundary_halts (k : Nat) :
     consume less fuel than smaller iteration counts. -/
 theorem jbc_scalar_dom_fuel_monotone_k (k1 k2 : Nat) (hle : k1 ≤ k2) :
     jbcScalarDomFuelUsed k1 ≤ jbcScalarDomFuelUsed k2 := by
-  unfold jbcScalarDomFuelUsed
-  omega
+  unfold jbcScalarDomFuelUsed; omega
 
 /-- Theorem 281 (JBC `try-scalar-dom` Per-Iteration Fuel Step): each additional loop iteration
     consumes exactly 4 fuel ticks. -/
 theorem jbc_scalar_dom_fuel_step_equiv (k : Nat) :
     jbcScalarDomFuelUsed (k + 1) = jbcScalarDomFuelUsed k + 4 := by
-  unfold jbcScalarDomFuelUsed
-  omega
+  unfold jbcScalarDomFuelUsed; omega
 
 /-- Theorem 282 (JBC `try-scalar-dom` Zero-Iteration Prologue/Epilogue Cost): zero iterations
     consume exactly 7 ticks, and `rem >= 8` succeeds with `rem - 7 >= 1`. -/
@@ -4660,8 +4633,7 @@ theorem amlv1_rollback_on_error {α : Type} (stateBefore stateAfter : α) (statu
 /-- Theorem 289 (`AMLV1` Transactional Commit on Success): when `status = 0`, the committed state
     equals `stateAfter` identically. -/
 theorem amlv1_commit_on_ok {α : Type} (stateBefore stateAfter : α) :
-    amlv1Commit stateBefore stateAfter 0 = stateAfter := by
-  rfl
+    amlv1Commit stateBefore stateAfter 0 = stateAfter := by rfl
 
 /-- Theorem 290 (`AMLV1` Rollback on Fuel Exhaustion): mid-handler fuel exhaustion (`status = -1`)
     leaves committed state identical to `stateBefore`. -/
@@ -4702,9 +4674,7 @@ def brotliBudgetOk (rawLen outLen maxOut winBits : Int) : Bool :=
 theorem brotli_window_exceeds_4mib_rejected (rawLen outLen maxOut winBits : Int)
     (hwin : winBits > 22) :
     brotliBudgetOk rawLen outLen maxOut winBits = false := by
-  unfold brotliBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [brotliBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 294 (Brotli Bomb Ratio Rejection): outputs exceeding both 256 KiB and 20x raw length
     are unconditionally rejected. -/
@@ -4713,8 +4683,7 @@ theorem brotli_bomb_ratio_rejected (rawLen outLen maxOut winBits : Int)
     brotliBudgetOk rawLen outLen maxOut winBits = false := by
   unfold brotliBudgetOk
   dsimp only
-  simp only [decide_eq_false_iff_not]
-  split <;> omega
+  simp only [decide_eq_false_iff_not]; split <;> omega
 
 /-- Theorem 295 (Brotli Output Monotonicity): shrinking a valid non-negative output length stays
     within the Brotli budget. -/
@@ -4744,17 +4713,13 @@ def subresourceCssOk (count totalBytes addBytes : Int) : Bool :=
 /-- Theorem 297 (External CSS Count Cap): once 8 stylesheets are loaded, further loads fail closed. -/
 theorem subresource_css_cap_at_8_rejected (count totalBytes addBytes : Int) (h : count ≥ 8) :
     subresourceCssOk count totalBytes addBytes = false := by
-  unfold subresourceCssOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [subresourceCssOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 298 (External CSS 512 KiB Cap): any stylesheet pushing total bytes over 524,288 fails closed. -/
 theorem subresource_css_exceeds_512kib_rejected (count totalBytes addBytes : Int)
     (h : totalBytes + addBytes > 524288) :
     subresourceCssOk count totalBytes addBytes = false := by
-  unfold subresourceCssOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [subresourceCssOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 299 (External CSS Monotonicity): a smaller non-negative stylesheet payload is also admitted. -/
 theorem subresource_css_monotone_add (count totalBytes add1 add2 : Int)
@@ -4762,17 +4727,14 @@ theorem subresource_css_monotone_add (count totalBytes add1 add2 : Int)
     (hok : subresourceCssOk count totalBytes add2 = true) :
     subresourceCssOk count totalBytes add1 = true := by
   unfold subresourceCssOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 300 (External CSS Step Invariant): admitting a stylesheet keeps count `<= 8` and
     cumulative bytes `<= 512 KiB`. -/
 theorem subresource_css_step_preserves_ceiling (count totalBytes addBytes : Int)
     (hok : subresourceCssOk count totalBytes addBytes = true) :
     count + 1 ≤ 8 ∧ totalBytes + addBytes ≤ 524288 := by
-  unfold subresourceCssOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [subresourceCssOk, decide_eq_true_eq] at hok; omega
 
 /-- Decoded image subresource admission predicate matching `sec-subresource-img-ok`. -/
 def subresourceImgOk (count totalPx addPx : Int) : Bool :=
@@ -4781,18 +4743,14 @@ def subresourceImgOk (count totalPx addPx : Int) : Bool :=
 /-- Theorem 301 (Image Count Cap): once 24 images are loaded, further images fail closed. -/
 theorem subresource_img_cap_at_24_rejected (count totalPx addPx : Int) (h : count ≥ 24) :
     subresourceImgOk count totalPx addPx = false := by
-  unfold subresourceImgOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [subresourceImgOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 302 (Image 16 MiB RGBA Ceiling): any admitted image keeps total decoded RGBA bytes
     `(totalPx + addPx) * 4 <= 16777216` and image count `<= 24`. -/
 theorem subresource_img_rgba_16mib_ceiling (count totalPx addPx : Int)
     (hok : subresourceImgOk count totalPx addPx = true) :
     (totalPx + addPx) * 4 ≤ 16777216 ∧ count + 1 ≤ 24 := by
-  unfold subresourceImgOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [subresourceImgOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 303 (Image Budget Monotonicity): lower cumulative pixel usage preserves admission. -/
 theorem subresource_img_monotone_total (count total1 total2 addPx : Int)
@@ -4800,16 +4758,13 @@ theorem subresource_img_monotone_total (count total1 total2 addPx : Int)
     (hok : subresourceImgOk count total2 addPx = true) :
     subresourceImgOk count total1 addPx = true := by
   unfold subresourceImgOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 304 (Image Budget Fail-Closed on Negative Inputs): negative counts or pixel sizes are rejected. -/
 theorem subresource_img_negative_rejected (count totalPx addPx : Int)
     (hneg : count < 0 ∨ totalPx < 0 ∨ addPx < 0) :
     subresourceImgOk count totalPx addPx = false := by
-  unfold subresourceImgOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [subresourceImgOk, decide_eq_false_iff_not]; omega
 
 /-- Image dimension and decoded RGBA pixel ceiling predicate matching `sec-img-dim-clamp`. -/
 def imgDimClampOk (w h maxDim : Int) : Bool :=
@@ -4832,9 +4787,7 @@ theorem img_dim_clamp_rgba_overflow_free (w h maxDim : Int)
 theorem img_dim_clamp_zero_or_neg_rejected (w h maxDim : Int)
     (hbad : w ≤ 0 ∨ h ≤ 0 ∨ maxDim ≤ 0 ∨ maxDim > 4096) :
     imgDimClampOk w h maxDim = false := by
-  unfold imgDimClampOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [imgDimClampOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 307 (Image Dimension Exact Pixel Boundary): 4096x4096 (64 MiB RGBA) is rejected while
     2048x2048 (16 MiB RGBA) is admitted. -/
@@ -4870,17 +4823,13 @@ def formUrlOk (schemeCode urlLen : Int) : Bool :=
 theorem form_url_blocks_non_http_schemes (schemeCode urlLen : Int)
     (h1 : schemeCode ≠ 1) (h2 : schemeCode ≠ 2) :
     formUrlOk schemeCode urlLen = false := by
-  unfold formUrlOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [formUrlOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 310 (Form URL Length Bounds): empty (`<= 0`) or oversized (`> 4096`) URLs fail closed. -/
 theorem form_url_blocks_empty_and_oversized (schemeCode urlLen : Int)
     (hlen : urlLen ≤ 0 ∨ urlLen > 4096) :
     formUrlOk schemeCode urlLen = false := by
-  unfold formUrlOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [formUrlOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 311 (Form URL Exact Boundary Admission): both HTTP and HTTPS at lengths 1 and 4096
     are admitted. -/
@@ -4895,8 +4844,7 @@ theorem form_url_monotone_shorter (schemeCode len1 len2 : Int)
     (hok : formUrlOk schemeCode len2 = true) :
     formUrlOk schemeCode len1 = true := by
   unfold formUrlOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Bounded multi-tab slot predicate matching `sec-tab-slot-ok`. -/
 def tabSlotOk (tabCount slot : Int) : Bool :=
@@ -4906,18 +4854,14 @@ def tabSlotOk (tabCount slot : Int) : Bool :=
 theorem tab_slot_implies_in_bounds (tabCount slot : Int)
     (hok : tabSlotOk tabCount slot = true) :
     0 ≤ slot ∧ slot < tabCount ∧ slot < 16 ∧ tabCount ≤ 16 := by
-  unfold tabSlotOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [tabSlotOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 314 (Multi-Tab Slot OOB Rejection): out-of-range slots or tab counts outside `[1, 16]`
     fail closed. -/
 theorem tab_slot_oob_rejected (tabCount slot : Int)
     (hbad : slot < 0 ∨ slot ≥ tabCount ∨ tabCount ≤ 0 ∨ tabCount > 16) :
     tabSlotOk tabCount slot = false := by
-  unfold tabSlotOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [tabSlotOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 315 (Multi-Tab Open Preserves Existing Slots): adding a tab below the 16-tab cap
     preserves validity of every existing slot. -/
@@ -4925,8 +4869,7 @@ theorem tab_slot_add_tab_preserves_existing (tabCount slot : Int)
     (hcap : tabCount < 16) (hok : tabSlotOk tabCount slot = true) :
     tabSlotOk (tabCount + 1) slot = true := by
   unfold tabSlotOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 316 (Multi-Tab Close Active-Slot Clamp): closing a tab when `2 <= tabCount <= 16`
     keeps `min slot (tabCount - 2)` valid for the remaining `tabCount - 1` tabs. -/
@@ -4934,8 +4877,7 @@ theorem tab_slot_close_clamp_valid (tabCount slot : Int)
     (hcnt : 2 ≤ tabCount ∧ tabCount ≤ 16) (hslot : 0 ≤ slot) :
     tabSlotOk (tabCount - 1) (if slot ≤ tabCount - 2 then slot else tabCount - 2) = true := by
   unfold tabSlotOk
-  simp only [decide_eq_true_eq]
-  split <;> omega
+  simp only [decide_eq_true_eq]; split <;> omega
 
 /-! ### Part 17: V10 OS-Integrated Security Kernels (Zstd, AOSN1, AOSD1, Audio PCM, PDF, localStorage) -/
 
@@ -4964,8 +4906,7 @@ theorem zstd_bomb_ratio_and_oversize_rejected (rawLen outLen winBytes seqCnt : I
     zstdBudgetOk rawLen outLen winBytes seqCnt = false := by
   unfold zstdBudgetOk
   dsimp only
-  simp only [decide_eq_false_iff_not]
-  split <;> omega
+  simp only [decide_eq_false_iff_not]; split <;> omega
 
 /-- Theorem 319 (Zstd Window & Sequence Cap Rejection): windows above 8 MiB or sequence counts above
     2,000,000 (or negative values) fail closed. -/
@@ -4974,8 +4915,7 @@ theorem zstd_window_and_seq_cap_rejected (rawLen outLen winBytes seqCnt : Int)
     zstdBudgetOk rawLen outLen winBytes seqCnt = false := by
   unfold zstdBudgetOk
   dsimp only
-  simp only [decide_eq_false_iff_not]
-  split <;> omega
+  simp only [decide_eq_false_iff_not]; split <;> omega
 
 /-- Theorem 320 (Zstd Budget Monotonicity): shrinking valid non-negative output, window, and sequence
     counts preserves admission. -/
@@ -5013,27 +4953,21 @@ def aosn1ZoneOk (zone allowLan isLoopback isMeta : Int) : Bool :=
 theorem aosn1_metadata_unconditionally_denied (zone allowLan isLoopback isMeta : Int)
     (hmeta : isMeta ≠ 0) :
     aosn1ZoneOk zone allowLan isLoopback isMeta = false := by
-  unfold aosn1ZoneOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [aosn1ZoneOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 323 (AOSN1 Reserved & Negative Zone Denial): negative zones or reserved zones (`>= 3`)
     unconditionally fail closed. -/
 theorem aosn1_reserved_and_negative_zone_denied (zone allowLan isLoopback isMeta : Int)
     (hbad : zone < 0 ∨ zone ≥ 3) :
     aosn1ZoneOk zone allowLan isLoopback isMeta = false := by
-  unfold aosn1ZoneOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [aosn1ZoneOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 324 (AOSN1 Default-Policy Non-Escalation): with `allowLan = 0` and `isLoopback = 0`,
     only public internet destinations (`zone = 0`) can ever be admitted. -/
 theorem aosn1_lan_and_loopback_non_escalation (zone isMeta : Int)
     (hok : aosn1ZoneOk zone 0 0 isMeta = true) :
     zone = 0 ∧ isMeta = 0 := by
-  unfold aosn1ZoneOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [aosn1ZoneOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 325 (AOSN1 Policy Monotonicity): tightening binary LAN/loopback permissions never admits
     a destination that the looser policy rejected. -/
@@ -5043,8 +4977,7 @@ theorem aosn1_zone_monotone_policy (zone lan1 lan2 lb1 lb2 isMeta : Int)
     (hok : aosn1ZoneOk zone lan1 lb1 isMeta = true) :
     aosn1ZoneOk zone lan2 lb2 isMeta = true := by
   unfold aosn1ZoneOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 326 (AOSN1 + Form URL Composition): an admitted AOSN1 zone paired with an admitted form
     URL guarantees non-metadata routing, bounded zone (`0 <= zone <= 2`), HTTP/HTTPS scheme, and
@@ -5077,26 +5010,20 @@ theorem aosd1_tab_sub_sound_confinement (kind inMask holder quarantined : Int)
 theorem aosd1_tab_sub_nonzero_input_mask_denied (kind inMask holder quarantined : Int)
     (hmask : inMask ≠ 0) :
     aosd1TabSubOk kind inMask holder quarantined = false := by
-  unfold aosd1TabSubOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [aosd1TabSubOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 329 (AOSD1 Fail-Closed Boundary): non-subsurface kinds, unauthorized holders, or
     quarantined surfaces unconditionally fail closed. -/
 theorem aosd1_tab_sub_quarantined_or_bad_kind_denied (kind inMask holder quarantined : Int)
     (hbad : kind ≠ 1 ∨ (holder ≠ 3 ∧ holder ≠ 4) ∨ quarantined ≠ 0) :
     aosd1TabSubOk kind inMask holder quarantined = false := by
-  unfold aosd1TabSubOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [aosd1TabSubOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 330 (AOSD1 Quarantine Monotonicity): setting `quarantined = 1` unconditionally revokes
     sub-surface admission regardless of kind, input mask, or holder. -/
 theorem aosd1_tab_sub_quarantine_monotone (kind inMask holder : Int) :
     aosd1TabSubOk kind inMask holder 1 = false := by
-  unfold aosd1TabSubOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [aosd1TabSubOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 331 (AOSD1 + Frame Quarantine Composition): a quarantined tab surface cannot be admitted
     by AOSD1 and its quarantined frame (state 6) cannot be received (`op = 3`) by the compositor. -/
@@ -5127,18 +5054,14 @@ theorem audio_pcm_sound_sample_and_byte_ceiling (rate channels frames maxFrames 
 theorem audio_pcm_bad_rate_or_channels_rejected (rate channels frames maxFrames : Int)
     (hbad : rate < 8000 ∨ rate > 96000 ∨ channels < 1 ∨ channels > 2) :
     audioPcmOk rate channels frames maxFrames = false := by
-  unfold audioPcmOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [audioPcmOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 334 (Audio PCM Frame Overflow & Negative Rejection): negative frame counts, frames
     exceeding `maxFrames`, or `maxFrames > 4,800,000` fail closed. -/
 theorem audio_pcm_frame_overflow_and_negative_rejected (rate channels frames maxFrames : Int)
     (hbad : frames < 0 ∨ frames > maxFrames ∨ maxFrames < 0 ∨ maxFrames > 4800000) :
     audioPcmOk rate channels frames maxFrames = false := by
-  unfold audioPcmOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [audioPcmOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 335 (Audio PCM Monotonicity): shrinking non-negative frame count or widening `maxFrames`
     within `4,800,000` preserves admission. -/
@@ -5147,8 +5070,7 @@ theorem audio_pcm_monotone_frames_and_max (rate channels f1 f2 m1 m2 : Int)
     (hok : audioPcmOk rate channels f2 m1 = true) :
     audioPcmOk rate channels f1 m2 = true := by
   unfold audioPcmOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 336 (Audio PCM Downmix Non-Escalation): downmixing stereo (`channels = 2`) to mono
     (`channels = 1`) preserves admission and never increases sample count. -/
@@ -5156,8 +5078,7 @@ theorem audio_pcm_channel_downmix_non_escalation (rate frames maxFrames : Int)
     (hok : audioPcmOk rate 2 frames maxFrames = true) :
     audioPcmOk rate 1 frames maxFrames = true ∧ frames * 1 ≤ frames * 2 := by
   unfold audioPcmOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- PDF page and byte budget predicate matching `sec-pdf-page-budget-ok`. -/
 def pdfPageBudgetOk (pages bytes maxPages maxBytes : Int) : Bool :=
@@ -5169,9 +5090,7 @@ def pdfPageBudgetOk (pages bytes maxPages maxBytes : Int) : Bool :=
 theorem pdf_page_budget_sound_ceiling (pages bytes maxPages maxBytes : Int)
     (hok : pdfPageBudgetOk pages bytes maxPages maxBytes = true) :
     1 ≤ pages ∧ pages ≤ 32 ∧ 0 ≤ bytes ∧ bytes ≤ 4194304 := by
-  unfold pdfPageBudgetOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [pdfPageBudgetOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 338 (PDF Overflow & Zero Rejection): zero/negative pages, pages above `maxPages`,
     negative bytes, bytes above `maxBytes`, or caps above `(32, 4 MiB)` fail closed. -/
@@ -5179,9 +5098,7 @@ theorem pdf_page_budget_overflow_and_zero_rejected (pages bytes maxPages maxByte
     (hbad : pages ≤ 0 ∨ pages > maxPages ∨ maxPages ≤ 0 ∨ maxPages > 32 ∨
             bytes < 0 ∨ bytes > maxBytes ∨ maxBytes ≤ 0 ∨ maxBytes > 4194304) :
     pdfPageBudgetOk pages bytes maxPages maxBytes = false := by
-  unfold pdfPageBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [pdfPageBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 339 (PDF Budget Monotonicity): fewer pages (`>= 1`) and fewer bytes (`>= 0`) preserve
     PDF admission. -/
@@ -5190,17 +5107,14 @@ theorem pdf_page_budget_monotone_bytes_and_pages (p1 p2 b1 b2 maxPages maxBytes 
     (hok : pdfPageBudgetOk p2 b2 maxPages maxBytes = true) :
     pdfPageBudgetOk p1 b1 maxPages maxBytes = true := by
   unfold pdfPageBudgetOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 340 (PDF Ceiling Non-Escalation): attempting to raise `maxPages > 32` or
     `maxBytes > 4194304` cannot escalate the PDF budget and always fails closed. -/
 theorem pdf_page_budget_ceiling_non_escalation (pages bytes maxPages maxBytes : Int)
     (hesc : maxPages > 32 ∨ maxBytes > 4194304) :
     pdfPageBudgetOk pages bytes maxPages maxBytes = false := by
-  unfold pdfPageBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [pdfPageBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 341 (PDF + Embedded Image RGBA Composition): an admitted PDF combined with an admitted
     embedded image keeps total raw PDF + decoded RGBA allocation `<= 20 MiB` (`20,971,520` bytes). -/
@@ -5222,9 +5136,7 @@ def storageOriginOk (sameOrigin curKeys curBytes addBytes : Int) : Bool :=
 theorem storage_origin_cross_origin_denied (sameOrigin curKeys curBytes addBytes : Int)
     (hcross : sameOrigin ≠ 1) :
     storageOriginOk sameOrigin curKeys curBytes addBytes = false := by
-  unfold storageOriginOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [storageOriginOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 343 (localStorage Quota & Negative Fail-Closed): key count `>= 64`, value `> 4 KiB`,
     cumulative bytes `> 64 KiB`, or any negative argument fails closed. -/
@@ -5232,18 +5144,14 @@ theorem storage_origin_quota_and_negative_rejected (sameOrigin curKeys curBytes 
     (hbad : curKeys < 0 ∨ curKeys ≥ 64 ∨ curBytes < 0 ∨ addBytes < 0 ∨
             addBytes > 4096 ∨ curBytes + addBytes > 65536) :
     storageOriginOk sameOrigin curKeys curBytes addBytes = false := by
-  unfold storageOriginOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [storageOriginOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 344 (localStorage Step Preserves Quota Ceiling): every admitted write preserves
     `curKeys + 1 <= 64`, `addBytes <= 4096`, and `curBytes + addBytes <= 65536`. -/
 theorem storage_origin_step_preserves_ceiling (sameOrigin curKeys curBytes addBytes : Int)
     (hok : storageOriginOk sameOrigin curKeys curBytes addBytes = true) :
     sameOrigin = 1 ∧ curKeys + 1 ≤ 64 ∧ addBytes ≤ 4096 ∧ curBytes + addBytes ≤ 65536 := by
-  unfold storageOriginOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [storageOriginOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 345 (localStorage Usage Monotonicity): lower non-negative key count, current usage,
     or write size preserves admission. -/
@@ -5254,8 +5162,7 @@ theorem storage_origin_monotone_usage (sameOrigin k1 k2 b1 b2 a1 a2 : Int)
     (hok : storageOriginOk sameOrigin k2 b2 a2 = true) :
     storageOriginOk sameOrigin k1 b1 a1 = true := by
   unfold storageOriginOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 346 (localStorage + Tab Slot Composition): an admitted storage write from a valid
     multi-tab slot guarantees same-origin confinement, slot `< 16`, and post-write total `<= 64 KiB`. -/
@@ -5277,18 +5184,14 @@ def walBudgetOk (walBytes frameCnt maxWal maxFrames : Int) : Bool :=
 theorem wal_budget_oversize_denied (walBytes frameCnt maxWal maxFrames : Int)
     (hbad : walBytes < 0 ∨ walBytes > maxWal ∨ maxWal < 0 ∨ maxWal > 2097152) :
     walBudgetOk walBytes frameCnt maxWal maxFrames = false := by
-  unfold walBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [walBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 348 (ADML WAL Frame-Flood Denial): any frame count above `maxFrames`,
     `maxFrames > 4096`, or negative frame limit fails closed. -/
 theorem wal_budget_frame_flood_denied (walBytes frameCnt maxWal maxFrames : Int)
     (hbad : frameCnt < 0 ∨ frameCnt > maxFrames ∨ maxFrames < 0 ∨ maxFrames > 4096) :
     walBudgetOk walBytes frameCnt maxWal maxFrames = false := by
-  unfold walBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [walBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 349 (ADML WAL Monotonic Crash-Truncation Safety): shrinking WAL bytes and frame count
     (such as truncating a torn tail on crash recovery) preserves WAL budget admission. -/
@@ -5298,8 +5201,7 @@ theorem wal_budget_monotone_shrink (w1 w2 f1 f2 maxWal maxFrames : Int)
     (hok : walBudgetOk w2 f2 maxWal maxFrames = true) :
     walBudgetOk w1 f1 maxWal maxFrames = true := by
   unfold walBudgetOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 350 (ADML WAL Zero-Frame Empty Validity): an empty WAL (`0` bytes, `0` frames) is
     always admitted under any valid non-negative ceiling within `(2 MiB, 4096)`. -/
@@ -5307,9 +5209,7 @@ theorem wal_budget_zero_frame_empty_valid (maxWal maxFrames : Int)
     (hw0 : 0 ≤ maxWal) (hwcap : maxWal ≤ 2097152)
     (hf0 : 0 ≤ maxFrames) (hfcap : maxFrames ≤ 4096) :
     walBudgetOk 0 0 maxWal maxFrames = true := by
-  unfold walBudgetOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [walBudgetOk, decide_eq_true_eq]; omega
 
 /-- Theorem 351 (ADML WAL Exact Boundary Admission & +1 Rejection): the exact hard ceiling
     `(2097152, 4096)` is admitted, while exceeding either bytes or frames by 1 fails closed. -/
@@ -5328,36 +5228,28 @@ def cssVarDepthOk (depth maxDepth visitedHit : Int) : Bool :=
     is unconditionally rejected at every recursion depth. -/
 theorem css_var_self_cycle_denied (depth maxDepth : Int) :
     cssVarDepthOk depth maxDepth 1 = false := by
-  unfold cssVarDepthOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [cssVarDepthOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 353 (CSS `var()` Mutual-Cycle Denial): any non-zero `visitedHit` (including mutual
     `--a -> --b -> --a` cycles) fails closed regardless of remaining depth budget. -/
 theorem css_var_mutual_cycle_denied (depth maxDepth visitedHit : Int)
     (hcyc : visitedHit ≠ 0) :
     cssVarDepthOk depth maxDepth visitedHit = false := by
-  unfold cssVarDepthOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [cssVarDepthOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 354 (CSS `var()` Depth Overflow Denial): recursion depth above `16`, above `maxDepth`,
     negative depth, or `maxDepth > 16` fails closed. -/
 theorem css_var_depth_overflow_denied (depth maxDepth visitedHit : Int)
     (hbad : depth < 0 ∨ depth > 16 ∨ depth > maxDepth ∨ maxDepth < 0 ∨ maxDepth > 16) :
     cssVarDepthOk depth maxDepth visitedHit = false := by
-  unfold cssVarDepthOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [cssVarDepthOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 355 (CSS `var()` Strict Termination Measure): every admitted recursive `var()` step
     at `depth + 1` strictly decreases the non-negative remaining budget `maxDepth - depth <= 16`. -/
 theorem css_var_depth_termination_measure (depth maxDepth : Int)
     (hok : cssVarDepthOk (depth + 1) maxDepth 0 = true) :
     0 ≤ maxDepth - (depth + 1) ∧ maxDepth - (depth + 1) < maxDepth - depth ∧ maxDepth ≤ 16 := by
-  unfold cssVarDepthOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [cssVarDepthOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 356 (CSS `var()` Monotonic Depth Limit): raising `maxDepth` within `16` or lowering
     non-negative `depth` preserves `cssVarDepthOk` admission. -/
@@ -5366,8 +5258,7 @@ theorem css_var_depth_monotone_limit (d1 d2 m1 m2 visitedHit : Int)
     (hok : cssVarDepthOk d2 m1 visitedHit = true) :
     cssVarDepthOk d1 m2 visitedHit = true := by
   unfold cssVarDepthOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Bounded JS `setTimeout` timer queue predicate matching `sec-timer-queue-ok`. -/
 def timerQueueOk (pending maxPending delayMs fuelLeft : Int) : Bool :=
@@ -5379,27 +5270,21 @@ def timerQueueOk (pending maxPending delayMs fuelLeft : Int) : Bool :=
 theorem timer_queue_full_at_32_denied (pending maxPending delayMs fuelLeft : Int)
     (hfull : pending < 0 ∨ pending ≥ 32 ∨ pending ≥ maxPending ∨ maxPending > 32) :
     timerQueueOk pending maxPending delayMs fuelLeft = false := by
-  unfold timerQueueOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [timerQueueOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 358 (Timer Queue Zero-Fuel Denial): when JS execution fuel is exhausted
     (`fuelLeft <= 0`), scheduling any timer fails closed. -/
 theorem timer_queue_zero_fuel_denied (pending maxPending delayMs fuelLeft : Int)
     (hfuel : fuelLeft ≤ 0) :
     timerQueueOk pending maxPending delayMs fuelLeft = false := by
-  unfold timerQueueOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [timerQueueOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 359 (Timer Queue Negative or Excess Delay Denial): delays below `0 ms` or above
     `60,000 ms` fail closed. -/
 theorem timer_queue_bad_delay_denied (pending maxPending delayMs fuelLeft : Int)
     (hdelay : delayMs < 0 ∨ delayMs > 60000) :
     timerQueueOk pending maxPending delayMs fuelLeft = false := by
-  unfold timerQueueOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [timerQueueOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 360 (Timer Queue Bounded Total Work): every admitted timer enqueue preserves
     `pending + 1 <= 32`, positive fuel, and bounded aggregate delay `(pending + 1) * 60000 <= 1920000`. -/
@@ -5407,9 +5292,7 @@ theorem timer_queue_bounded_total_work (pending maxPending delayMs fuelLeft : In
     (hok : timerQueueOk pending maxPending delayMs fuelLeft = true) :
     pending + 1 ≤ 32 ∧ 0 ≤ delayMs ∧ delayMs ≤ 60000 ∧
     1 ≤ fuelLeft ∧ (pending + 1) * 60000 ≤ 1920000 := by
-  unfold timerQueueOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [timerQueueOk, decide_eq_true_eq] at hok; omega
 
 /-- Read-only sandboxed `fetch()` confinement predicate matching `sec-fetch-cap-ok`. -/
 def fetchCapOk (scheme zone methodIsGet corsOk : Int) : Bool :=
@@ -5420,27 +5303,21 @@ def fetchCapOk (scheme zone methodIsGet corsOk : Int) : Bool :=
 theorem fetch_cap_non_https_scheme_denied (scheme zone methodIsGet corsOk : Int)
     (hscheme : scheme ≠ 1) :
     fetchCapOk scheme zone methodIsGet corsOk = false := by
-  unfold fetchCapOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [fetchCapOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 362 (Sandboxed `fetch()` Non-Public / SSRF / Metadata Zone Denial): any non-public
     IP zone (`zone != 1`, including loopback, LAN, and cloud metadata) fails closed. -/
 theorem fetch_cap_non_public_zone_denied (scheme zone methodIsGet corsOk : Int)
     (hzone : zone ≠ 1) :
     fetchCapOk scheme zone methodIsGet corsOk = false := by
-  unfold fetchCapOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [fetchCapOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 363 (Sandboxed `fetch()` Non-GET Method Denial): POST, PUT, DELETE, PATCH, or any
     non-GET request (`methodIsGet != 1`) fails closed. -/
 theorem fetch_cap_non_get_method_denied (scheme zone methodIsGet corsOk : Int)
     (hmethod : methodIsGet ≠ 1) :
     fetchCapOk scheme zone methodIsGet corsOk = false := by
-  unfold fetchCapOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [fetchCapOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 364 (Sandboxed `fetch()` CORS Fail-Closed & Exact Soundness): denied CORS (`corsOk != 1`)
     fails closed, and admission holds iff HTTPS + public IP + GET + CORS all hold simultaneously. -/
@@ -5478,35 +5355,27 @@ theorem media_scroll_soundness (vw vh scrollX scrollY maxX maxY : Int)
     1 ≤ vw ∧ vw ≤ 8192 ∧ 1 ≤ vh ∧ vh ≤ 8192 ∧
     0 ≤ scrollX ∧ scrollX ≤ maxX ∧ maxX ≤ 65536 ∧
     0 ≤ scrollY ∧ scrollY ≤ maxY ∧ maxY ≤ 65536 := by
-  unfold mediaScrollOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [mediaScrollOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 366 (Zero Negative Scroll Denial): any negative scroll offset or negative scroll
     maximum fails closed. -/
 theorem media_scroll_negative_denied (vw vh scrollX scrollY maxX maxY : Int)
     (hneg : scrollX < 0 ∨ scrollY < 0 ∨ maxX < 0 ∨ maxY < 0) :
     mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
-  unfold mediaScrollOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [mediaScrollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 367 (Viewport Range Denial): zero, negative, or `> 8192` viewport dimensions fail closed. -/
 theorem media_scroll_viewport_out_of_range_denied (vw vh scrollX scrollY maxX maxY : Int)
     (hvp : vw < 1 ∨ vw > 8192 ∨ vh < 1 ∨ vh > 8192) :
     mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
-  unfold mediaScrollOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [mediaScrollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 368 (Scroll Overflow Denial): scroll offset exceeding `maxX`/`maxY` or scroll maximum
     exceeding `65536` fails closed. -/
 theorem media_scroll_overflow_denied (vw vh scrollX scrollY maxX maxY : Int)
     (hovf : scrollX > maxX ∨ scrollY > maxY ∨ maxX > 65536 ∨ maxY > 65536) :
     mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
-  unfold mediaScrollOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [mediaScrollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 369 (Media/Scroll Monotonicity): lowering non-negative scroll offsets or raising
     scroll ceilings within `65536` preserves `mediaScrollOk` admission. -/
@@ -5517,8 +5386,7 @@ theorem media_scroll_monotone_bounds (vw vh sx1 sx2 sy1 sy2 mx1 mx2 my1 my2 : In
     (hok : mediaScrollOk vw vh sx2 sy2 mx1 my1 = true) :
     mediaScrollOk vw vh sx1 sy1 mx2 my2 = true := by
   unfold mediaScrollOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 370 (Scroll Clamping Bounds Preservation): clamping arbitrary untrusted scroll offsets
     into valid `[0, maxX]` and `[0, maxY]` ranges always satisfies `mediaScrollOk`. -/
@@ -5563,26 +5431,20 @@ def findBudgetOk (qlen matchCnt scanned : Int) : Bool :=
 theorem find_budget_empty_query_denied (qlen matchCnt scanned : Int)
     (hempty : qlen ≤ 0) :
     findBudgetOk qlen matchCnt scanned = false := by
-  unfold findBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [findBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 374 (Find-in-Page Oversize Query Denial): queries exceeding `256` bytes fail closed. -/
 theorem find_budget_oversize_query_denied (qlen matchCnt scanned : Int)
     (hbig : qlen > 256) :
     findBudgetOk qlen matchCnt scanned = false := by
-  unfold findBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [findBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 375 (Find-in-Page Match & Scan Ceiling Denial): negative counts, `matchCnt > 256`,
     or `scanned > 8192` fail closed. -/
 theorem find_budget_match_or_scan_overflow_denied (qlen matchCnt scanned : Int)
     (hbad : matchCnt < 0 ∨ matchCnt > 256 ∨ scanned < 0 ∨ scanned > 8192) :
     findBudgetOk qlen matchCnt scanned = false := by
-  unfold findBudgetOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [findBudgetOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 376 (Find-in-Page Truncation Monotonicity): truncating match count or stopping box
     scan earlier preserves `findBudgetOk` admission. -/
@@ -5591,17 +5453,14 @@ theorem find_budget_truncation_monotone (qlen m1 m2 s1 s2 : Int)
     (hok : findBudgetOk qlen m2 s2 = true) :
     findBudgetOk qlen m1 s1 = true := by
   unfold findBudgetOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 377 (Find-in-Page Anti-DoS Termination Measure): each admitted box scan step
     `scanned + 1` strictly decreases the non-negative remaining budget `8192 - scanned`. -/
 theorem find_budget_termination_measure (qlen matchCnt scanned : Int)
     (hok : findBudgetOk qlen matchCnt (scanned + 1) = true) :
     0 ≤ 8192 - (scanned + 1) ∧ 8192 - (scanned + 1) < 8192 - scanned ∧ matchCnt ≤ 256 := by
-  unfold findBudgetOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [findBudgetOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 378 (Find-in-Page Exact Boundary Admission & +1 Rejection): exact lower/upper
     ceilings are admitted while off-by-one violations fail closed. -/
@@ -5630,9 +5489,7 @@ def webstorageOriginScopedOk (originA originB keys bytes keyLen valLen isPrivate
 theorem webstorage_private_mode_non_persistent (keys bytes keyLen valLen isPrivate : Int)
     (hpriv : isPrivate ≠ 0) :
     webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
-  unfold webstorageQuotaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [webstorageQuotaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 380 (WebStorage Byte-Budget Conservation): every admitted write keeps total origin
     storage `bytes + keyLen + valLen` within `[0, 262144]` and keys within `[0, 128]`. -/
@@ -5640,35 +5497,27 @@ theorem webstorage_byte_budget_conservation (keys bytes keyLen valLen isPrivate 
     (hok : webstorageQuotaOk keys bytes keyLen valLen isPrivate = true) :
     isPrivate = 0 ∧ 0 ≤ keys ∧ keys ≤ 128 ∧
     0 ≤ bytes + keyLen + valLen ∧ bytes + keyLen + valLen ≤ 262144 := by
-  unfold webstorageQuotaOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [webstorageQuotaOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 381 (WebStorage Key-Count Cap Denial): negative keys or `keys > 128` fail closed. -/
 theorem webstorage_key_count_overflow_denied (keys bytes keyLen valLen isPrivate : Int)
     (hkeys : keys < 0 ∨ keys > 128) :
     webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
-  unfold webstorageQuotaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [webstorageQuotaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 382 (WebStorage Entry Size Cap Denial): negative or oversized keys (`> 256 B`)
     or values (`> 16 KiB`) fail closed. -/
 theorem webstorage_entry_oversize_denied (keys bytes keyLen valLen isPrivate : Int)
     (hkv : keyLen < 0 ∨ keyLen > 256 ∨ valLen < 0 ∨ valLen > 16384) :
     webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
-  unfold webstorageQuotaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [webstorageQuotaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 383 (WebStorage Total Byte Overflow Denial): negative byte count or post-write
     total exceeding `262144` bytes fails closed. -/
 theorem webstorage_total_byte_overflow_denied (keys bytes keyLen valLen isPrivate : Int)
     (hbytes : bytes < 0 ∨ bytes + keyLen + valLen > 262144) :
     webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
-  unfold webstorageQuotaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [webstorageQuotaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 384 (WebStorage Monotonic Shrink): deleting keys or reducing key/value/total bytes
     preserves `webstorageQuotaOk` admission. -/
@@ -5680,8 +5529,7 @@ theorem webstorage_monotone_shrink (k1 k2 b1 b2 kl1 kl2 vl1 vl2 isPrivate : Int)
     (hok : webstorageQuotaOk k2 b2 kl2 vl2 isPrivate = true) :
     webstorageQuotaOk k1 b1 kl1 vl1 isPrivate = true := by
   unfold webstorageQuotaOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 385 (WebStorage Cross-Origin Isolation): distinct origins (`originA != originB`)
     are strictly isolated and can never read or write each other's partition. -/
@@ -5731,27 +5579,21 @@ def anetBrokerFetchOk (redirectLimit hdrClass scheme zone : Int) : Bool :=
 theorem sync_replica_unconfirmed_denied (peers rows msgBytes isConfirmed : Int)
     (hunc : isConfirmed ≠ 1) :
     syncReplicaOk peers rows msgBytes isConfirmed = false := by
-  unfold syncReplicaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [syncReplicaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 388 (Merkle Sync 4-Peer Ceiling Denial): negative peer counts or `peers > 4`
     fail closed. -/
 theorem sync_replica_peer_cap_4_denied (peers rows msgBytes isConfirmed : Int)
     (hpeers : peers < 0 ∨ peers > 4) :
     syncReplicaOk peers rows msgBytes isConfirmed = false := by
-  unfold syncReplicaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [syncReplicaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 389 (Merkle Sync Row & Message Ceiling Denial): negative counts, `rows > 4096`,
     or `msgBytes > 262144` fail closed. -/
 theorem sync_replica_row_or_msg_overflow_denied (peers rows msgBytes isConfirmed : Int)
     (hbad : rows < 0 ∨ rows > 4096 ∨ msgBytes < 0 ∨ msgBytes > 262144) :
     syncReplicaOk peers rows msgBytes isConfirmed = false := by
-  unfold syncReplicaOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [syncReplicaOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 390 (Merkle Sync Monotonic Delta Subset): syncing a smaller subset of peers,
     bookmark rows, or delta bytes preserves `syncReplicaOk` admission. -/
@@ -5762,8 +5604,7 @@ theorem sync_replica_monotone_subset (p1 p2 r1 r2 m1 m2 isConfirmed : Int)
     (hok : syncReplicaOk p2 r2 m2 isConfirmed = true) :
     syncReplicaOk p1 r1 m1 isConfirmed = true := by
   unfold syncReplicaOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 391 (Merkle Sync Exact Boundary Admission & +1 Rejection): exact `(4, 4096, 262144, 1)`
     is admitted, while exceeding any dimension by 1 or clearing confirmation fails closed. -/
@@ -5781,18 +5622,14 @@ theorem sync_replica_exact_boundary :
 theorem bm25_topk_cap_soundness (k maxK docCount : Int)
     (hok : bm25TopKOk k maxK docCount = true) :
     0 ≤ k ∧ k ≤ 12 ∧ k ≤ docCount ∧ docCount ≤ 4096 := by
-  unfold bm25TopKOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [bm25TopKOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 393 (BM25 Omnibox Top-K Overflow Denial, model-level): requesting `k > 12`,
     `k > maxK`, `k > docCount`, `maxK > 12`, `docCount > 4096`, or negative `k` fails closed. -/
 theorem bm25_topk_overflow_denied (k maxK docCount : Int)
     (hbad : k < 0 ∨ k > 12 ∨ k > maxK ∨ k > docCount ∨ maxK > 12 ∨ docCount > 4096) :
     bm25TopKOk k maxK docCount = false := by
-  unfold bm25TopKOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [bm25TopKOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 394 (`anet-5` Broker Header Strip Idempotence): header stripping is idempotent on
     all inputs and strictly zeroes broker-owned smuggled headers (`Host`, `Transfer-Encoding`,
@@ -5810,9 +5647,7 @@ theorem anet_broker_header_strip_idempotent (h : Int) :
 theorem anet_broker_redirect_limit_zero_enforced (redirectLimit hdrClass scheme zone : Int)
     (hred : redirectLimit ≠ 0) :
     anetBrokerFetchOk redirectLimit hdrClass scheme zone = false := by
-  unfold anetBrokerFetchOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [anetBrokerFetchOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 396 (V12 End-to-End Browser Confinement): when all five V12 security gates pass
     simultaneously, viewport/scroll stay within `[1..8192] x [0..65536]`, Find-in-Page stays
@@ -5873,9 +5708,7 @@ theorem zindex_stack_soundness (zIndex layerCount absDepth : Int)
     -100000 ≤ zIndex ∧ zIndex ≤ 100000 ∧
     0 ≤ layerCount ∧ layerCount ≤ 4096 ∧
     0 ≤ absDepth ∧ absDepth ≤ 32 := by
-  unfold zindexStackOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [zindexStackOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 398 (Z-Index Stacking Completeness): any configuration within bounds is admitted. -/
 theorem zindex_stack_completeness (zIndex layerCount absDepth : Int)
@@ -5883,26 +5716,20 @@ theorem zindex_stack_completeness (zIndex layerCount absDepth : Int)
     (hl1 : 0 ≤ layerCount) (hl2 : layerCount ≤ 4096)
     (hd1 : 0 ≤ absDepth) (hd2 : absDepth ≤ 32) :
     zindexStackOk zIndex layerCount absDepth = true := by
-  unfold zindexStackOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [zindexStackOk, decide_eq_true_eq]; omega
 
 /-- Theorem 399 (Z-Index Out-of-Range Denial): `zIndex < -100000` or `zIndex > 100000` fails closed. -/
 theorem zindex_out_of_range_denied (zIndex layerCount absDepth : Int)
     (hbad : zIndex < -100000 ∨ zIndex > 100000) :
     zindexStackOk zIndex layerCount absDepth = false := by
-  unfold zindexStackOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [zindexStackOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 400 (Z-Index Layer & Absolute Depth Overflow Denial): negative counts, `layerCount > 4096`,
     or `absDepth > 32` fail closed. -/
 theorem zindex_layer_or_depth_overflow_denied (zIndex layerCount absDepth : Int)
     (hbad : layerCount < 0 ∨ layerCount > 4096 ∨ absDepth < 0 ∨ absDepth > 32) :
     zindexStackOk zIndex layerCount absDepth = false := by
-  unfold zindexStackOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [zindexStackOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 401 (Z-Index Stacking Monotonicity): reducing non-negative layer count or absolute
     nesting depth preserves `zindexStackOk` admission. -/
@@ -5912,8 +5739,7 @@ theorem zindex_stack_monotone_subset (zIndex l1 l2 d1 d2 : Int)
     (hok : zindexStackOk zIndex l2 d2 = true) :
     zindexStackOk zIndex l1 d1 = true := by
   unfold zindexStackOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 402 (Z-Index Stacking Exact Boundary Admission & Off-By-1 Rejection): exact extreme
     boundaries are admitted, while exceeding any bound by 1 fails closed. -/
@@ -5947,9 +5773,7 @@ theorem clamp_zindex_always_admitted (z layerCount absDepth : Int)
     (hd1 : 0 ≤ absDepth) (hd2 : absDepth ≤ 32) :
     zindexStackOk (clampZIndex100k z) layerCount absDepth = true := by
   have hc := clamp_zindex_idempotent z
-  unfold zindexStackOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [zindexStackOk, decide_eq_true_eq]; omega
 
 /-- ADMC v1 symmetric wire frame guard matching `sec-admc-wire-ok`. -/
 def admcWireOk (frameBytes rowCount fpCount hasMagic : Int) : Bool :=
@@ -5964,9 +5788,7 @@ theorem admc_wire_soundness (frameBytes rowCount fpCount hasMagic : Int)
     (hok : admcWireOk frameBytes rowCount fpCount hasMagic = true) :
     hasMagic = 1 ∧ 64 ≤ frameBytes ∧ frameBytes ≤ 262144 ∧
     0 ≤ rowCount ∧ rowCount ≤ 4096 ∧ 0 ≤ fpCount ∧ fpCount ≤ 4096 := by
-  unfold admcWireOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [admcWireOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 406 (ADMC v1 Wire Frame Completeness): any frame satisfying magic and all bounds is admitted. -/
 theorem admc_wire_completeness (frameBytes rowCount fpCount hasMagic : Int)
@@ -5975,36 +5797,28 @@ theorem admc_wire_completeness (frameBytes rowCount fpCount hasMagic : Int)
     (hr1 : 0 ≤ rowCount) (hr2 : rowCount ≤ 4096)
     (hf1 : 0 ≤ fpCount) (hf2 : fpCount ≤ 4096) :
     admcWireOk frameBytes rowCount fpCount hasMagic = true := by
-  unfold admcWireOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [admcWireOk, decide_eq_true_eq]; omega
 
 /-- Theorem 407 (ADMC v1 Magic Prefix Fail-Closed Rejection): any frame with `hasMagic != 1`
     fails closed regardless of byte size or row counts. -/
 theorem admc_wire_missing_magic_denied (frameBytes rowCount fpCount hasMagic : Int)
     (hnomagic : hasMagic ≠ 1) :
     admcWireOk frameBytes rowCount fpCount hasMagic = false := by
-  unfold admcWireOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [admcWireOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 408 (ADMC v1 Wire Frame Size Bounds Denial): truncated frames (`< 64` bytes) or
     oversized frames (`> 262144` bytes) fail closed. -/
 theorem admc_wire_frame_size_out_of_range_denied (frameBytes rowCount fpCount hasMagic : Int)
     (hbad : frameBytes < 64 ∨ frameBytes > 262144) :
     admcWireOk frameBytes rowCount fpCount hasMagic = false := by
-  unfold admcWireOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [admcWireOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 409 (ADMC v1 Row & Fingerprint Ceiling Denial): negative counts, `rowCount > 4096`,
     or `fpCount > 4096` fail closed. -/
 theorem admc_wire_row_or_fp_overflow_denied (frameBytes rowCount fpCount hasMagic : Int)
     (hbad : rowCount < 0 ∨ rowCount > 4096 ∨ fpCount < 0 ∨ fpCount > 4096) :
     admcWireOk frameBytes rowCount fpCount hasMagic = false := by
-  unfold admcWireOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [admcWireOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 410 (ADMC v1 Symmetric Wire Monotonicity & Exact Boundaries): shrinking a valid
     frame down to the 64-byte header floor preserves admission, and exact off-by-1 boundary checks hold. -/
@@ -6024,8 +5838,7 @@ theorem admc_wire_monotone_and_boundary (b1 b2 r1 r2 f1 f2 hasMagic : Int)
   unfold admcWireOk at *
   simp only [decide_eq_true_eq] at hok
   refine ⟨?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [decide_eq_true_eq]; omega
 
 /-- Deterministic JS async timer/microtask/fetch guard matching `sec-js-async-fetch-ok`. -/
 def jsAsyncFetchOk (timers microtasks pendingFetches cspOk : Int) : Bool :=
@@ -6045,9 +5858,7 @@ theorem js_async_fetch_soundness (timers microtasks pendingFetches cspOk : Int)
     cspOk = 1 ∧ 0 ≤ timers ∧ timers ≤ 32 ∧
     0 ≤ microtasks ∧ microtasks ≤ 64 ∧
     0 ≤ pendingFetches ∧ pendingFetches ≤ 8 := by
-  unfold jsAsyncFetchOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [jsAsyncFetchOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 412 (JS Async/Fetch Completeness): any state with `cspOk = 1` and queues within
     bounds is admitted. -/
@@ -6057,18 +5868,14 @@ theorem js_async_fetch_completeness (timers microtasks pendingFetches cspOk : In
     (hm1 : 0 ≤ microtasks) (hm2 : microtasks ≤ 64)
     (hf1 : 0 ≤ pendingFetches) (hf2 : pendingFetches ≤ 8) :
     jsAsyncFetchOk timers microtasks pendingFetches cspOk = true := by
-  unfold jsAsyncFetchOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [jsAsyncFetchOk, decide_eq_true_eq]; omega
 
 /-- Theorem 413 (JS Async/Fetch CSP Fail-Closed Denial): whenever `cspOk != 1`, async fetch
     admission fails closed. -/
 theorem js_async_fetch_csp_denied (timers microtasks pendingFetches cspOk : Int)
     (hnocsp : cspOk ≠ 1) :
     jsAsyncFetchOk timers microtasks pendingFetches cspOk = false := by
-  unfold jsAsyncFetchOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [jsAsyncFetchOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 414 (JS Async/Fetch Queue Overflow Denial): negative counts or exceeding `32` timers,
     `64` microtasks, or `8` pending fetches fails closed. -/
@@ -6076,9 +5883,7 @@ theorem js_async_fetch_queue_overflow_denied (timers microtasks pendingFetches c
     (hbad : timers < 0 ∨ timers > 32 ∨ microtasks < 0 ∨ microtasks > 64 ∨
             pendingFetches < 0 ∨ pendingFetches > 8) :
     jsAsyncFetchOk timers microtasks pendingFetches cspOk = false := by
-  unfold jsAsyncFetchOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [jsAsyncFetchOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 415 (JS Async/Fetch Monotonic Queue Drain): draining timers, microtasks, or pending
     fetches while remaining non-negative preserves `jsAsyncFetchOk`. -/
@@ -6089,8 +5894,7 @@ theorem js_async_fetch_monotone_subset (t1 t2 m1 m2 f1 f2 cspOk : Int)
     (hok : jsAsyncFetchOk t2 m2 f2 cspOk = true) :
     jsAsyncFetchOk t1 m1 f1 cspOk = true := by
   unfold jsAsyncFetchOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 416 (JS Async/Fetch Exact Boundary Admission & +1 Rejection): exact `(32, 64, 8, 1)`
     is admitted, while exceeding any ceiling by 1 or clearing CSP fails closed. -/
@@ -6157,9 +5961,7 @@ theorem css_sel_pseudo_soundness (selTokens compoundCnt pseudoLen pseudoDepth : 
     0 ≤ compoundCnt ∧ compoundCnt ≤ 64 ∧
     0 ≤ pseudoLen ∧ pseudoLen ≤ 256 ∧
     0 ≤ pseudoDepth ∧ pseudoDepth ≤ 1 := by
-  unfold cssSelPseudoOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [cssSelPseudoOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 420 (CSS Selector & Pseudo-Element Completeness): any selector within all four
     anti-DoS ceilings is admitted. -/
@@ -6169,9 +5971,7 @@ theorem css_sel_pseudo_completeness (selTokens compoundCnt pseudoLen pseudoDepth
     (hl1 : 0 ≤ pseudoLen) (hl2 : pseudoLen ≤ 256)
     (hd1 : 0 ≤ pseudoDepth) (hd2 : pseudoDepth ≤ 1) :
     cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true := by
-  unfold cssSelPseudoOk
-  simp only [decide_eq_true_eq]
-  omega
+  simp only [cssSelPseudoOk, decide_eq_true_eq]; omega
 
 /-- Theorem 421 (CSS Selector Token/Compound/Content Overflow Denial): negative counts or
     exceeding `128` tokens, `64` compounds, or `256` content bytes fails closed. -/
@@ -6179,9 +5979,7 @@ theorem css_sel_pseudo_overflow_denied (selTokens compoundCnt pseudoLen pseudoDe
     (hbad : selTokens < 0 ∨ selTokens > 128 ∨ compoundCnt < 0 ∨ compoundCnt > 64 ∨
             pseudoLen < 0 ∨ pseudoLen > 256) :
     cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = false := by
-  unfold cssSelPseudoOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [cssSelPseudoOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 422 (CSS Pseudo-Element Recursion Impossible): any nested pseudo-element expansion
     from `baseDepth >= 1` (such as `::before::before` at depth `2`) fails closed unconditionally. -/
@@ -6189,8 +5987,7 @@ theorem css_sel_pseudo_nested_expansion_impossible (selTokens compoundCnt pseudo
     (hbase : 1 ≤ baseDepth) :
     cssSelPseudoOk selTokens compoundCnt pseudoLen (cssPseudoExpandDepth baseDepth) = false := by
   unfold cssSelPseudoOk cssPseudoExpandDepth
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [decide_eq_false_iff_not]; omega
 
 /-- Theorem 423 (CSS Selector & Pseudo-Element Monotonicity): simplifying a selector (fewer
     tokens, compounds, pseudo content bytes, or pseudo depth) preserves admission. -/
@@ -6202,8 +5999,7 @@ theorem css_sel_pseudo_monotone_subset (t1 t2 c1 c2 l1 l2 d1 d2 : Int)
     (hok : cssSelPseudoOk t2 c2 l2 d2 = true) :
     cssSelPseudoOk t1 c1 l1 d1 = true := by
   unfold cssSelPseudoOk at *
-  simp only [decide_eq_true_eq] at *
-  omega
+  simp only [decide_eq_true_eq] at *; omega
 
 /-- Theorem 424 (CSS Selector & Pseudo-Element Exact Boundary Admission & +1 Rejection):
     exact `(128, 64, 256, 1)` is admitted, while exceeding any bound by 1 fails closed. -/
@@ -6243,18 +6039,14 @@ def wasmTierIsolationOk (tier jsImports mediaImports ambientHostImports : Int) :
 theorem wasm_tier_web_cold_zero_js_media (jsImports mediaImports ambientHostImports : Int)
     (hok : wasmTierIsolationOk 0 jsImports mediaImports ambientHostImports = true) :
     jsImports = 0 ∧ mediaImports = 0 ∧ ambientHostImports = 0 := by
-  unfold wasmTierIsolationOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [wasmTierIsolationOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 427 (Wasm32 Lazy `js` Profile Isolation): any admitted `js` (`tier = 1`) module has
     strictly zero raster/media imports and zero ambient host imports. -/
 theorem wasm_tier_js_zero_media (jsImports mediaImports ambientHostImports : Int)
     (hok : wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = true) :
     mediaImports = 0 ∧ ambientHostImports = 0 := by
-  unfold wasmTierIsolationOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [wasmTierIsolationOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 428 (Wasm32 Zero Ambient Host Imports): every admitted profile has zero ambient host
     imports, and any non-zero ambient host import fails closed across all tiers. -/
@@ -6277,18 +6069,14 @@ theorem wasm_tier_all_zero_ambient_host (tier jsImports mediaImports ambientHost
 theorem wasm_tier_web_rejects_js_or_media (jsImports mediaImports ambientHostImports : Int)
     (hbad : jsImports > 0 ∨ mediaImports > 0) :
     wasmTierIsolationOk 0 jsImports mediaImports ambientHostImports = false := by
-  unfold wasmTierIsolationOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [wasmTierIsolationOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 430 (Wasm32 `js` Profile Rejects Media): importing any raster/media capability into
     the `js` (`tier = 1`) bundle fails closed. -/
 theorem wasm_tier_js_rejects_media (jsImports mediaImports ambientHostImports : Int)
     (hbad : mediaImports > 0) :
     wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = false := by
-  unfold wasmTierIsolationOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [wasmTierIsolationOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 431 (Wasm32 Tier Lattice Monotonicity & Unknown Tier Denial): any module valid at
     `tier = 0` is valid at `tier = 1`, any module valid at `tier = 1` is valid at `tier = 2`,
@@ -6326,9 +6114,7 @@ theorem v13_admc_sync_composition (msgBytes rows fpCount hasMagic peers isConfir
     0 ≤ fpCount ∧ fpCount ≤ 4096 ∧
     0 ≤ peers ∧ peers ≤ 4 := by
   have h1 := admc_wire_soundness msgBytes rows fpCount hasMagic ha
-  unfold syncReplicaOk at hs
-  simp only [decide_eq_true_eq] at hs
-  omega
+  simp only [syncReplicaOk, decide_eq_true_eq] at hs; omega
 
 /-- Theorem 433 (V13 Layout Z-Index + CSS Pseudo-Element Abstract Model Composition): abstract
     model-composition theorem over the `zindexStackOk` and `cssSelPseudoOk` Lean decision models.
@@ -6382,9 +6168,7 @@ theorem v13_end_to_end_confinement
 theorem admc_wire_header_floor_prevents_truncation (frameBytes : Int)
     (hshort : frameBytes < 64) :
     admcWireOk frameBytes 0 0 1 = false := by
-  unfold admcWireOk
-  simp only [decide_eq_false_iff_not]
-  omega
+  simp only [admcWireOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 436 (JS Event-Loop Zero-Tick & Idle-Queue Zero Fuel): with zero remaining ticks or
     empty timer/microtask queues, total event-loop dispatch fuel is identically zero. -/
@@ -6412,9 +6196,7 @@ theorem wasm_tier_isolation_partition (tier jsImports mediaImports ambientHostIm
     (tier = 0 ∧ jsImports = 0 ∧ mediaImports = 0 ∧ ambientHostImports = 0) ∨
     (tier = 1 ∧ 0 ≤ jsImports ∧ mediaImports = 0 ∧ ambientHostImports = 0) ∨
     (tier = 2 ∧ 0 ≤ jsImports ∧ 0 ≤ mediaImports ∧ ambientHostImports = 0) := by
-  unfold wasmTierIsolationOk at hok
-  simp only [decide_eq_true_eq] at hok
-  omega
+  simp only [wasmTierIsolationOk, decide_eq_true_eq] at hok; omega
 
 -- ============================================================================
 -- Section 44: AlienBrowser V14 Formal Security Invariants (Theorems 439..486)
@@ -6475,38 +6257,37 @@ def anetV2ManifestOk (domains objs caps : Int) : Bool :=
 theorem css_var_calc_soundness (vd cd ct eb : Int)
     (hok : cssVarCalcOk vd cd ct eb = true) :
     0 ≤ vd ∧ vd ≤ 8 ∧ 0 ≤ cd ∧ cd ≤ 16 ∧ 0 ≤ ct ∧ ct ≤ 64 ∧ 0 ≤ eb ∧ eb ≤ 512 := by
-  unfold cssVarCalcOk at hok; simp only [decide_eq_true_eq] at hok; omega
+  simp only [cssVarCalcOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 440 (CSS var() Cycle-Depth Rejection > 8). -/
 theorem css_var_depth_over_cap_rejected (vd cd ct eb : Int) (hov : vd > 8) :
     cssVarCalcOk vd cd ct eb = false := by
-  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssVarCalcOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 441 (CSS calc() Nesting-Depth Rejection > 16). -/
 theorem css_calc_depth_over_cap_rejected (vd cd ct eb : Int) (hov : cd > 16) :
     cssVarCalcOk vd cd ct eb = false := by
-  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssVarCalcOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 442 (CSS calc() Token-Count Rejection > 64). -/
 theorem css_calc_tokens_over_cap_rejected (vd cd ct eb : Int) (hov : ct > 64) :
     cssVarCalcOk vd cd ct eb = false := by
-  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssVarCalcOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 443 (CSS var() Expansion-Bomb Rejection > 512 B). -/
 theorem css_var_expansion_over_cap_rejected (vd cd ct eb : Int) (hov : eb > 512) :
     cssVarCalcOk vd cd ct eb = false := by
-  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssVarCalcOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 444 (CSS var()/calc() Negative Counters Fail Closed). -/
 theorem css_var_calc_negative_rejected (vd cd ct eb : Int)
     (hneg : vd < 0 ∨ cd < 0 ∨ ct < 0 ∨ eb < 0) :
     cssVarCalcOk vd cd ct eb = false := by
-  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssVarCalcOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 445 (CSS var()/calc() Zero-Work Admission). -/
 theorem css_var_calc_zero_admitted :
-    cssVarCalcOk 0 0 0 0 = true := by
-  decide
+    cssVarCalcOk 0 0 0 0 = true := by decide
 
 /-- Theorem 446 (CSS var()/calc() Downward Monotonicity). -/
 theorem css_var_calc_monotone (vd1 vd2 cd1 cd2 ct1 ct2 eb1 eb2 : Int)
@@ -6521,32 +6302,31 @@ theorem transform_sticky_soundness (tx ty sc sd : Int)
     (hok : transformStickyOk tx ty sc sd = true) :
     -4096 ≤ tx ∧ tx ≤ 4096 ∧ -4096 ≤ ty ∧ ty ≤ 4096 ∧
     25 ≤ sc ∧ sc ≤ 400 ∧ 0 ≤ sd ∧ sd ≤ 64 := by
-  unfold transformStickyOk at hok; simp only [decide_eq_true_eq] at hok; omega
+  simp only [transformStickyOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 448 (Transform Identity Admitted). -/
 theorem transform_identity_admitted :
-    transformStickyOk 0 0 100 0 = true := by
-  decide
+    transformStickyOk 0 0 100 0 = true := by decide
 
 /-- Theorem 449 (Transform Translation Overflow Rejected). -/
 theorem transform_tx_overflow_rejected (tx ty sc sd : Int) (hov : tx < -4096 ∨ tx > 4096) :
     transformStickyOk tx ty sc sd = false := by
-  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [transformStickyOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 450 (Transform Vertical Overflow Rejected). -/
 theorem transform_ty_overflow_rejected (tx ty sc sd : Int) (hov : ty < -4096 ∨ ty > 4096) :
     transformStickyOk tx ty sc sd = false := by
-  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [transformStickyOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 451 (Transform Degenerate Scale Rejected). -/
 theorem transform_scale_out_of_range_rejected (tx ty sc sd : Int) (hov : sc < 25 ∨ sc > 400) :
     transformStickyOk tx ty sc sd = false := by
-  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [transformStickyOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 452 (Sticky Nesting Depth Cap Rejected > 64). -/
 theorem sticky_depth_over_cap_rejected (tx ty sc sd : Int) (hov : sd < 0 ∨ sd > 64) :
     transformStickyOk tx ty sc sd = false := by
-  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [transformStickyOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 453 (Container-Bounded Sticky Lower Bound: never escapes above origY). -/
 theorem clamp_sticky_y_ge_orig (origY topPx h scrollY parentY1 pageH : Int) :
@@ -6569,38 +6349,37 @@ theorem clamp_sticky_y_scroll_monotone (origY topPx h s1 s2 parentY1 pageH : Int
 theorem js_dom_mut_v14_soundness (cn td sp tb : Int)
     (hok : jsDomMutV14Ok cn td sp tb = true) :
     0 ≤ cn ∧ cn ≤ 256 ∧ 0 ≤ td ∧ td ≤ 32 ∧ 0 ≤ sp ∧ sp ≤ 64 ∧ 0 ≤ tb ∧ tb ≤ 8192 := by
-  unfold jsDomMutV14Ok at hok; simp only [decide_eq_true_eq] at hok; omega
+  simp only [jsDomMutV14Ok, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 457 (JS-DOM V14 Created-Node Cap Rejected > 256). -/
 theorem js_dom_mut_v14_nodes_over_cap (cn td sp tb : Int) (hov : cn > 256) :
     jsDomMutV14Ok cn td sp tb = false := by
-  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsDomMutV14Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 458 (JS-DOM V14 insertBefore Tree-Depth Cap Rejected > 32). -/
 theorem js_dom_mut_v14_depth_over_cap (cn td sp tb : Int) (hov : td > 32) :
     jsDomMutV14Ok cn td sp tb = false := by
-  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsDomMutV14Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 459 (JS-DOM V14 Style-Property Cap Rejected > 64). -/
 theorem js_dom_mut_v14_style_over_cap (cn td sp tb : Int) (hov : sp > 64) :
     jsDomMutV14Ok cn td sp tb = false := by
-  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsDomMutV14Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 460 (JS-DOM V14 Text-Payload Cap Rejected > 8192 B). -/
 theorem js_dom_mut_v14_text_over_cap (cn td sp tb : Int) (hov : tb > 8192) :
     jsDomMutV14Ok cn td sp tb = false := by
-  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsDomMutV14Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 461 (JS-DOM V14 Negative Counters Fail Closed). -/
 theorem js_dom_mut_v14_negative_rejected (cn td sp tb : Int)
     (hneg : cn < 0 ∨ td < 0 ∨ sp < 0 ∨ tb < 0) :
     jsDomMutV14Ok cn td sp tb = false := by
-  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsDomMutV14Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 462 (JS-DOM V14 Zero Mutation Baseline Admitted). -/
 theorem js_dom_mut_v14_zero_admitted :
-    jsDomMutV14Ok 0 0 0 0 = true := by
-  decide
+    jsDomMutV14Ok 0 0 0 0 = true := by decide
 
 /-- Theorem 463 (JS-DOM V14 Downward Monotonicity). -/
 theorem js_dom_mut_v14_monotone (cn1 cn2 td1 td2 sp1 sp2 tb1 tb2 : Int)
@@ -6614,27 +6393,27 @@ theorem js_dom_mut_v14_monotone (cn1 cn2 td1 td2 sp1 sp2 tb1 tb2 : Int)
 theorem promise_coll_soundness (pr mt ce tk : Int)
     (hok : promiseCollOk pr mt ce tk = true) :
     0 ≤ pr ∧ pr ≤ 64 ∧ 0 ≤ mt ∧ mt ≤ 64 ∧ 0 ≤ ce ∧ ce ≤ 256 ∧ 0 ≤ tk ∧ tk ≤ 8 := by
-  unfold promiseCollOk at hok; simp only [decide_eq_true_eq] at hok; omega
+  simp only [promiseCollOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 465 (Promise Allocation Cap Rejected > 64). -/
 theorem promise_cap_rejected (pr mt ce tk : Int) (hov : pr > 64) :
     promiseCollOk pr mt ce tk = false := by
-  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [promiseCollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 466 (Microtask Queue Cap Rejected > 64). -/
 theorem promise_microtask_cap_rejected (pr mt ce tk : Int) (hov : mt > 64) :
     promiseCollOk pr mt ce tk = false := by
-  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [promiseCollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 467 (Map/Set Collection Capacity Cap Rejected > 256). -/
 theorem map_set_cap_rejected (pr mt ce tk : Int) (hov : ce > 256) :
     promiseCollOk pr mt ce tk = false := by
-  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [promiseCollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 468 (Promise Drain Tick Cap Rejected > 8). -/
 theorem promise_tick_cap_rejected (pr mt ce tk : Int) (hov : tk > 8) :
     promiseCollOk pr mt ce tk = false := by
-  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [promiseCollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 469 (Promise & Microtask Deterministic Termination Fuel Upper Bound <= 1024). -/
 theorem promise_step_fuel_bounded (pr mt ce tk : Int)
@@ -6658,48 +6437,47 @@ theorem promise_zero_ticks_zero_fuel (pr mt : Int) :
 theorem promise_coll_negative_rejected (pr mt ce tk : Int)
     (hneg : pr < 0 ∨ mt < 0 ∨ ce < 0 ∨ tk < 0) :
     promiseCollOk pr mt ce tk = false := by
-  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [promiseCollOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 472 (AlienFS AOSOPFS1 Persistence Quota & Integrity Soundness). -/
 theorem alienfs_persist_soundness (hm hc ob tb : Int)
     (hok : alienfsPersistOk hm hc ob tb = true) :
     hm = 1 ∧ hc = 1 ∧ 32 ≤ ob ∧ ob ≤ 262144 ∧ 32 ≤ tb ∧ tb ≤ 4194304 ∧ ob ≤ tb := by
-  unfold alienfsPersistOk at hok; simp only [decide_eq_true_eq] at hok; omega
+  simp only [alienfsPersistOk, decide_eq_true_eq] at hok; omega
 
 /-- Theorem 473 (AlienFS Invalid Magic Rejected Fail-Closed). -/
 theorem alienfs_bad_magic_rejected (hc ob tb : Int) :
     alienfsPersistOk 0 hc ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 474 (AlienFS Castagnoli CRC-32C Mismatch Rejected Fail-Closed). -/
 theorem alienfs_bad_crc_rejected (hm ob tb : Int) :
     alienfsPersistOk hm 0 ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 475 (AlienFS Truncated Frame < 32 B Overhead Rejected). -/
 theorem alienfs_truncated_frame_rejected (hm hc ob tb : Int) (ht : ob < 32) :
     alienfsPersistOk hm hc ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 476 (AlienFS Per-Origin 256 KiB Cap Enforced). -/
 theorem alienfs_origin_over_256k_rejected (hm hc ob tb : Int) (hov : ob > 262144) :
     alienfsPersistOk hm hc ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 477 (AlienFS Total 4 MiB Quota Enforced). -/
 theorem alienfs_total_over_4m_rejected (hm hc ob tb : Int) (hov : tb > 4194304) :
     alienfsPersistOk hm hc ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 478 (AlienFS Origin Bytes Never Exceed Total Bytes). -/
 theorem alienfs_origin_gt_total_rejected (hm hc ob tb : Int) (hgt : ob > tb) :
     alienfsPersistOk hm hc ob tb = false := by
-  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [alienfsPersistOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 479 (AlienFS Minimal Valid Empty Frame Admitted). -/
 theorem alienfs_min_frame_admitted :
-    alienfsPersistOk 1 1 32 32 = true := by
-  decide
+    alienfsPersistOk 1 1 32 32 = true := by decide
 
 /-- Theorem 480 (AlienFS A/B Dual-Slot Recovery Survives Torn Slot B). -/
 theorem alienfs_ab_survives_torn_b (genA genB : Int) :
@@ -6729,7 +6507,7 @@ theorem anet_v2_manifest_fits_os_ref :
 /-- Theorem 485 (ANET-v2 Manifest Object Ceiling > 64 Rejected). -/
 theorem anet_v2_manifest_objs_over_64_rejected (d o c : Int) (hov : o > 64) :
     anetV2ManifestOk d o c = false := by
-  unfold anetV2ManifestOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [anetV2ManifestOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 486 (V14 End-to-End Composition: CSS var/calc, Transform/Sticky, JS-DOM V14,
     Promise/Map/Set Fuel, AlienFS OPFS A/B, and 60-Object ANET-v2 Manifest Hold Simultaneously). -/
@@ -6753,8 +6531,7 @@ theorem v14_end_to_end_security_composition
   have h4 := promise_coll_soundness pr mt ce tk hpr
   have h5 := promise_step_fuel_bounded pr mt ce tk hpr
   have h6 := alienfs_persist_soundness hm hc ob totb hfs
-  unfold anetV2ManifestOk at hman; simp only [decide_eq_true_eq] at hman
-  omega
+  simp only [anetV2ManifestOk, decide_eq_true_eq] at hman; omega
 
 -- ===========================================================================
 -- Section 19: AlienBrowser V15 Formal Security, Complexity & Arithmetic Proofs
@@ -6780,22 +6557,22 @@ theorem pike_compile_soundness (pl st dp qm sf : Int) (h : regexCompileOk pl st 
 /-- Theorem 488 (Pike VM Rejects Backreferences & Lookarounds). -/
 theorem pike_compile_rejects_backref_lookaround (pl st dp qm : Int) :
     regexCompileOk pl st dp qm 0 = false := by
-  unfold regexCompileOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexCompileOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 489 (Pike VM Rejects Patterns > 256 Bytes). -/
 theorem pike_compile_rejects_oversized_pat (pl st dp qm sf : Int) (h : pl > 256) :
     regexCompileOk pl st dp qm sf = false := by
-  unfold regexCompileOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexCompileOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 490 (Pike VM Rejects NFA States > 128). -/
 theorem pike_compile_rejects_oversized_states (pl st dp qm sf : Int) (h : st > 128) :
     regexCompileOk pl st dp qm sf = false := by
-  unfold regexCompileOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexCompileOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 491 (Pike VM Rejects Quantifiers > 64). -/
 theorem pike_compile_rejects_oversized_quant (pl st dp qm sf : Int) (h : qm > 64) :
     regexCompileOk pl st dp qm sf = false := by
-  unfold regexCompileOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexCompileOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 492 (Pike VM Per-Code-Point Deduplicated Frontier Bound: `<= 2 * S <= 256`). -/
 theorem pike_per_byte_frontier_bounded (states : Int) (h1 : 1 ≤ states) (h2 : states ≤ 128) :
@@ -6814,12 +6591,12 @@ theorem pike_single_search_linear_bound (states n : Int)
 /-- Theorem 494 (Pike VM Shared `/g` Step Budget Soundness). -/
 theorem pike_global_step_cap_terminates (st n steps gs : Int) (h : regexStepOk st n steps gs = true) :
     0 ≤ gs ∧ gs ≤ 1048576 ∧ 0 ≤ steps ∧ steps ≤ 16777472 := by
-  unfold regexStepOk at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [regexStepOk, decide_eq_true_eq] at h; omega
 
 /-- Theorem 495 (Pike VM Shared `/g` Step Cap Rejects Excess Transitions). -/
 theorem pike_global_step_cap_rejects_over (st n steps gs : Int) (hov : gs > 1048576) :
     regexStepOk st n steps gs = false := by
-  unfold regexStepOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexStepOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 496 (Zero-Length Nonterminal `/g` Match Strictly Advances Position). -/
 theorem pike_zero_len_nonterminal_advances (pos cpWidth n : Int)
@@ -6829,8 +6606,7 @@ theorem pike_zero_len_nonterminal_advances (pos cpWidth n : Int)
 
 /-- Theorem 497 (Zero-Length Terminal EOF `/g` Match Emits Once and Terminates). -/
 theorem pike_zero_len_eof_emits_once (pos n : Int) (heof : pos = n) :
-    pos + 1 > n := by
-  omega
+    pos + 1 > n := by omega
 
 /-- Theorem 498 (Pike VM Capture Slot Index Bound for `0..8` Groups). -/
 theorem pike_capture_slot_bounds (g : Int) (h0 : 0 ≤ g) (h8 : g ≤ 8) :
@@ -6851,7 +6627,7 @@ theorem pike_utf8_cp_width_bounds (pos w n : Int) (hw1 : 1 ≤ w) (hw4 : w ≤ 4
 /-- Theorem 501 (Pike VM Step Guard Rejects Input > 65,536 Bytes). -/
 theorem pike_step_guard_rejects_oversize_input (st n steps gs : Int) (hov : n > 65536) :
     regexStepOk st n steps gs = false := by
-  unfold regexStepOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [regexStepOk, decide_eq_false_iff_not]; omega
 
 /-- V15 mediated `fetch()` scalar confinement guard mirroring `sec-js-fetch-v15-ok`. -/
 def fetchV15Ok (mcode urlLen reqBody respBody tabFetches polOk : Int) : Bool :=
@@ -6865,38 +6641,38 @@ def headroomRemIds (nextTurn : Int) : Int := 1073741823 - nextTurn + 1
 /-- Theorem 502 (V15 Fetch Guard Soundness). -/
 theorem fetch_v15_soundness (mc ul rb rsb tf po : Int) (h : fetchV15Ok mc ul rb rsb tf po = true) :
     1 ≤ mc ∧ mc ≤ 3 ∧ 1 ≤ ul ∧ ul ≤ 2048 ∧ rb ≤ 65536 ∧ rsb ≤ 262144 ∧ tf ≤ 32 ∧ po = 1 := by
-  unfold fetchV15Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [fetchV15Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 503 (V15 Fetch Blanket Opaque-Origin / Bad-Policy Denial). -/
 theorem fetch_v15_rejects_opaque_and_bad_policy (mc ul rb rsb tf : Int) :
     fetchV15Ok mc ul rb rsb tf 0 = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 504 (V15 Fetch Rejects Non-Empty Body on GET or HEAD). -/
 theorem fetch_v15_rejects_get_head_body (mc ul rb rsb tf po : Int)
     (hgh : mc = 1 ∨ mc = 2) (hb : rb ≠ 0) :
     fetchV15Ok mc ul rb rsb tf po = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 505 (V15 Fetch Rejects Disallowed Methods Outside GET/HEAD/POST). -/
 theorem fetch_v15_rejects_disallowed_method (mc ul rb rsb tf po : Int) (hbad : mc < 1 ∨ mc > 3) :
     fetchV15Ok mc ul rb rsb tf po = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 506 (V15 Fetch Rejects Request Body > 64 KiB). -/
 theorem fetch_v15_rejects_oversize_req_body (mc ul rb rsb tf po : Int) (hov : rb > 65536) :
     fetchV15Ok mc ul rb rsb tf po = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 507 (V15 Fetch Rejects Response Body > 256 KiB; No Silent Truncation). -/
 theorem fetch_v15_rejects_oversize_resp_body (mc ul rb rsb tf po : Int) (hov : rsb > 262144) :
     fetchV15Ok mc ul rb rsb tf po = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 508 (V15 Fetch Enforces Cumulative 32-Per-Navigation Cap). -/
 theorem fetch_v15_rejects_tab_quota_over_32 (mc ul rb rsb tf po : Int) (hov : tf > 32) :
     fetchV15Ok mc ul rb rsb tf po = false := by
-  unfold fetchV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [fetchV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 509 (Settlement Headroom Preserved on Non-Settlement Turn Entry). -/
 theorem fetch_v15_headroom_enter_preserves_invariant (nextTurn inFlight : Int)
@@ -6952,8 +6728,7 @@ def blendChV15 (src dst a : Nat) : Nat :=
 /-- Theorem 517 (Exact Division-by-255 Identity for All Valid 8-Bit Products `0 <= x <= 65025`). -/
 theorem v15_div255_exact_identity (x : Nat) (hx : x ≤ 65025) :
     div255Exact x = (x + 127) / 255 := by
-  unfold div255Exact
-  omega
+  unfold div255Exact; omega
 
 /-- Theorem 518 (Exact Straight-Alpha Opaque Identity `a = 255 -> src`). -/
 theorem v15_blend_opaque_identity (src dst : Nat) :
@@ -6988,12 +6763,12 @@ def cssGradV15Ok (kind stops mono degOk : Int) : Bool :=
 /-- Theorem 521 (CSS V15 Gradient Guard Soundness). -/
 theorem v15_css_gradient_soundness (k st m d : Int) (h : cssGradV15Ok k st m d = true) :
     (k = 1 ∨ k = 2) ∧ 2 ≤ st ∧ st ≤ 8 ∧ m = 1 ∧ d = 1 := by
-  unfold cssGradV15Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssGradV15Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 522 (CSS V15 Gradient Rejects < 2 or > 8 Stops). -/
 theorem v15_css_gradient_rejects_bad_stops (k st m d : Int) (hbad : st < 2 ∨ st > 8) :
     cssGradV15Ok k st m d = false := by
-  unfold cssGradV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssGradV15Ok, decide_eq_false_iff_not]; omega
 
 /-- CSS V15 box-shadow guard mirroring `verify_sec.aln/sec-css-shadow-ok`. -/
 def cssShadowV15Ok (cnt blur spread offAbs boxCnt : Int) : Bool :=
@@ -7003,12 +6778,12 @@ def cssShadowV15Ok (cnt blur spread offAbs boxCnt : Int) : Bool :=
 /-- Theorem 523 (CSS V15 Box-Shadow Guard Soundness). -/
 theorem v15_css_shadow_soundness (c b sp oa bc : Int) (h : cssShadowV15Ok c b sp oa bc = true) :
     c ≤ 4 ∧ 0 ≤ b ∧ b ≤ 16 ∧ -64 ≤ sp ∧ sp ≤ 64 ∧ oa ≤ 128 ∧ bc ≤ 64 := by
-  unfold cssShadowV15Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssShadowV15Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 524 (CSS V15 Box-Shadow Rejects Negative Blur). -/
 theorem v15_css_shadow_rejects_neg_blur (c b sp oa bc : Int) (hneg : b < 0) :
     cssShadowV15Ok c b sp oa bc = false := by
-  unfold cssShadowV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssShadowV15Ok, decide_eq_false_iff_not]; omega
 
 /-- CSS V15 `::before`/`::after` guard mirroring `verify_sec.aln/sec-pseudo-content-ok`. -/
 def pseudoContentV15Ok (depth textLen safeFlags cnt : Int) : Bool :=
@@ -7017,7 +6792,7 @@ def pseudoContentV15Ok (depth textLen safeFlags cnt : Int) : Bool :=
 /-- Theorem 525 (Generated Pseudo-Element Depth <= 1, Text <= 256 B, Zero URL/Interactive). -/
 theorem v15_pseudo_content_depth1_no_url (d tl sf c : Int) (h : pseudoContentV15Ok d tl sf c = true) :
     d ≤ 1 ∧ tl ≤ 256 ∧ sf = 1 ∧ c ≤ 256 := by
-  unfold pseudoContentV15Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [pseudoContentV15Ok, decide_eq_true_eq] at h; omega
 
 /-- `:nth-child(An+B)` total predicate with mandatory 1-based `idx >= 1`. -/
 def nthChildMatch (a b idx : Int) : Bool :=
@@ -7079,7 +6854,7 @@ def audioRtPcmOk (rate ch frames blk rcap fin : Int) : Bool :=
 /-- Theorem 532 (AlienAudio PCM Metadata Guard Soundness). -/
 theorem audio_rt_pcm_soundness (r c f b rc fin : Int) (h : audioRtPcmOk r c f b rc fin = true) :
     8000 ≤ r ∧ r ≤ 96000 ∧ 1 ≤ c ∧ c ≤ 2 ∧ 1 ≤ f ∧ f ≤ 3840000 ∧ b ≤ rc ∧ fin = 1 := by
-  unfold audioRtPcmOk at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [audioRtPcmOk, decide_eq_true_eq] at h; omega
 
 /-- Theorem 533 (AlienAudio Decoded Packed i16 PCM Fits Strictly Below 16 MiB Without Overflow). -/
 theorem audio_rt_pcm_bytes_no_overflow (r c f b rc fin : Int) (h : audioRtPcmOk r c f b rc fin = true) :
@@ -7091,17 +6866,17 @@ theorem audio_rt_pcm_bytes_no_overflow (r c f b rc fin : Int) (h : audioRtPcmOk 
 /-- Theorem 534 (AlienAudio Rejects Non-Finite Sample Flag). -/
 theorem audio_rt_pcm_rejects_non_finite (r c f b rc : Int) :
     audioRtPcmOk r c f b rc 0 = false := by
-  unfold audioRtPcmOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [audioRtPcmOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 535 (AlienAudio Rejects Non-Power-of-Two Block Size). -/
 theorem audio_rt_pcm_rejects_non_pow2_block (r c f rc fin : Int) :
     audioRtPcmOk r c f 129 rc fin = false := by
-  unfold audioRtPcmOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [audioRtPcmOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 536 (AlienAudio Rejects Ring Capacity Smaller Than Block Size). -/
 theorem audio_rt_pcm_rejects_ring_lt_block (r c f b rc fin : Int) (hlt : rc < b) :
     audioRtPcmOk r c f b rc fin = false := by
-  unfold audioRtPcmOk; simp only [decide_eq_false_iff_not]; omega
+  simp only [audioRtPcmOk, decide_eq_false_iff_not]; omega
 
 /-- Theorem 537 (Aligned Power-of-Two Ring Block Write Never Straddles Circular Wrap Boundary). -/
 theorem audio_rt_ring_aligned_no_wrap_straddle (pos blk cap : Nat)
@@ -7161,8 +6936,7 @@ theorem admc_v2_schema_mismatch_distinct (fp1 fp2 : Int) (hne : fp1 ≠ fp2) :
 
 /-- Theorem 542 (ADMC Peer-Group Gate Rejects Authenticated Non-Member Regardless of Schema Match). -/
 theorem admc_v2_nonmember_rejected (schemaOk : Bool) :
-    (false && schemaOk) = false := by
-  rfl
+    (false && schemaOk) = false := by rfl
 
 /-- Theorem 543 (ADMC Atomic Capacity Rollback Preserves `<= 4096` Row Cap on Both Push and Pull). -/
 theorem admc_v2_capacity_rollback_preserves_cap (curRows batchRows : Int)
@@ -7177,12 +6951,12 @@ def eventBubbleV15Ok (depth reentry visOk stopped : Int) : Bool :=
 /-- Theorem 544 (DOM Event Bubbling Guard Soundness). -/
 theorem event_bubble_v15_soundness (d r v s : Int) (h : eventBubbleV15Ok d r v s = true) :
     0 ≤ d ∧ d ≤ 32 ∧ 0 ≤ r ∧ r ≤ 4 ∧ v = 1 ∧ (s = 0 ∨ s = 1) := by
-  unfold eventBubbleV15Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [eventBubbleV15Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 545 (DOM Event Bubbling Rejects Cycles & Excess Depth). -/
 theorem event_bubble_v15_rejects_cycle_and_depth (d r v s : Int) (hbad : v ≠ 1 ∨ d > 32) :
     eventBubbleV15Ok d r v s = false := by
-  unfold eventBubbleV15Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [eventBubbleV15Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 546 (AlienBrowser V15 End-to-End Composition: Pike VM RegExp, Mediated `fetch()`,
     CSS V15 Gradients/Shadows/Pseudo-Content, AlienAudio PCM Ring, and DOM Bubbling Hold Simultaneously). -/
@@ -7246,7 +7020,7 @@ theorem v16_grid_placement_in_bounds (c r rn cs csp rs rsp g d : Int)
 theorem v16_grid_rejects_overflow_and_depth (c r rn cs csp rs rsp g d : Int)
     (hbad : c * r > 2048 ∨ d > 4 ∨ c < 1) :
     cssGridV16Ok c r rn cs csp rs rsp g d = false := by
-  unfold cssGridV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssGridV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 550 (Grid auto-fit/auto-fill Positive Denominator and Track Count Clamping). -/
 theorem v16_grid_autofit_track_count_bounded (avail gap minPx : Int)
@@ -7280,7 +7054,7 @@ theorem v16_scroll_container_bounds (cnt cw ch ctw cth sx sy : Int)
 theorem v16_scroll_container_rejects_excess (cnt cw ch ctw cth sx sy : Int)
     (hbad : cnt > 64 ∨ sx < 0 ∨ sy < 0 ∨ cth > 65536) :
     scrollContainerV16Ok cnt cw ch ctw cth sx sy = false := by
-  unfold scrollContainerV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [scrollContainerV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 554 (Scroll Preflight Retry Idempotency: Undersized out_cap Leaves Offsets Unchanged). -/
 theorem v16_scroll_retry_idempotent (sx sy dx dy outCap needed : Int)
@@ -7457,17 +7231,16 @@ theorem v16_mat_inv_exact_no_i64_overflow (d b dx dy : Int)
 theorem v16_transform_nonzero_det (ops a b c d tx ty : Int)
     (h : cssTransformV16Ok ops a b c d tx ty = true) :
     a * d - b * c ≠ 0 := by
-  unfold cssTransformV16Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssTransformV16Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 565 (Intermediate Below-Threshold Scale Product Admitted When Final Det Reaches Threshold). -/
 theorem v16_transform_admits_intermediate_scale_recovery :
-    cssTransformV16Ok 2 4096 0 0 4096 0 0 = true := by
-  decide
+    cssTransformV16Ok 2 4096 0 0 4096 0 0 = true := by decide
 
 /-- Theorem 566 (Singular scale(0) Rejected Fail-Closed by #68). -/
 theorem v16_transform_rejects_scale_zero (ops tx ty : Int) :
     cssTransformV16Ok ops 0 0 0 65536 tx ty = false := by
-  unfold cssTransformV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [cssTransformV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 567 (Full Layout Domain 65,536 px Under Max scale(8) Fits Within plus-minus 524,288 px Q16 Bound). -/
 theorem v16_transform_layout_domain_covers_scale8_scroll (boxH scrollY : Int)
@@ -7505,7 +7278,7 @@ def cssFilterV16Ok (ops blurR grayP brightP contP lpx fpx : Int) : Bool :=
 theorem v16_filter_budget_bounds (ops br gp bp cp lpx fpx : Int)
     (h : cssFilterV16Ok ops br gp bp cp lpx fpx = true) :
     ops ≤ 4 ∧ br ≤ 8 ∧ lpx ≤ 524288 ∧ fpx ≤ 2097152 := by
-  unfold cssFilterV16Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssFilterV16Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 572 (Isolated Transparent Offscreen Filter Layer Preserves Backdrop Unchanged). -/
 theorem v16_isolated_transparent_filter_preserves_backdrop (dst : Int) (hd : 0 ≤ dst ∧ dst ≤ 255) :
@@ -7548,7 +7321,7 @@ def jsPromiseV16Ok (live pend turnP reacts waves qlen arity raf : Int) : Bool :=
 theorem v16_promise_table_bounds (l p tp r w q a rf : Int)
     (h : jsPromiseV16Ok l p tp r w q a rf = true) :
     l ≤ 128 ∧ p ≤ 64 ∧ w ≤ 16 ∧ q ≤ 64 ∧ a ≤ 32 ∧ rf ≤ 8 := by
-  unfold jsPromiseV16Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [jsPromiseV16Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 578 (Transitive Graph-Tracing Sweep Preserves Every Reachable PID Including Outcome-Held PIDs). -/
 theorem v16_promise_sweep_preserves_reachable (inSlots reachable : Bool)
@@ -7599,12 +7372,12 @@ def jsJsonV16Ok (depth inB outB nodes : Int) : Bool :=
 /-- Theorem 587 (Hardened JSON Enforces Depth <= 32, In/Out <= 256 KiB, Nodes <= 8,192). -/
 theorem v16_json_bounds_sound (d ib ob n : Int) (h : jsJsonV16Ok d ib ob n = true) :
     d ≤ 32 ∧ ib ≤ 262144 ∧ ob ≤ 262144 ∧ n ≤ 8192 := by
-  unfold jsJsonV16Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [jsJsonV16Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 588 (Hardened JSON Rejects Excess Depth or Oversized Output). -/
 theorem v16_json_rejects_depth_and_size (d ib ob n : Int) (hbad : d > 32 ∨ ob > 262144 ∨ n > 8192) :
     jsJsonV16Ok d ib ob n = false := by
-  unfold jsJsonV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [jsJsonV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 589 (VM Flat-Map Prototype Immutability: Writing Any Key Leaves Dispatch Tag Unchanged). -/
 theorem v16_flat_map_proto_immutable (tagBefore : Int) :
@@ -7622,18 +7395,18 @@ def domMutateV16Ok (tot pd sh muts tid attrs isUrl sch isAnc : Int) : Bool :=
 theorem v16_dom_mutate_bounds (tot pd sh muts tid attrs isUrl sch isAnc : Int)
     (h : domMutateV16Ok tot pd sh muts tid attrs isUrl sch isAnc = true) :
     tot ≤ 4096 ∧ pd + 1 + sh ≤ 64 ∧ 1 ≤ tid ∧ tid ≤ 41 ∧ isAnc = 0 := by
-  unfold domMutateV16Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [domMutateV16Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 591 (DOM Mutation Rejects Disallowed Tag tid == 0, Cycles isAnc == 1, or Deep Subtree > 64). -/
 theorem v16_dom_mutate_rejects_unsafe (tot pd sh muts tid attrs isUrl sch isAnc : Int)
     (hbad : tid < 1 ∨ tid > 41 ∨ isAnc ≠ 0 ∨ pd + 1 + sh > 64) :
     domMutateV16Ok tot pd sh muts tid attrs isUrl sch isAnc = false := by
-  unfold domMutateV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [domMutateV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 592 (Conditional URL-Scheme Gate Rejects Disallowed Scheme 0 on URL Attributes). -/
 theorem v16_dom_url_scheme_rejects_zero (tot pd sh muts tid attrs : Int) :
     domMutateV16Ok tot pd sh muts tid attrs 1 0 0 = false := by
-  unfold domMutateV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [domMutateV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 593 (Canonical 5-Point Non-Pointer Eligibility Requires >= 4 Distinct Unoccluded Pixels). -/
 theorem v16_five_point_blocks_single_pixel_peeking (distinctPass : Int) (h : distinctPass ≤ 1) :
@@ -7677,7 +7450,7 @@ theorem v16_canvas_single_buffer_bound (cnt w h tpx ops rpx segs sd lw isRd tain
 theorem v16_canvas_total_memory_bound (cnt w h tpx ops rpx segs sd lw isRd taint : Int)
     (hOk : canvas2dV16Ok cnt w h tpx ops rpx segs sd lw isRd taint = true) :
     tpx * 4 ≤ 8388608 ∧ rpx ≤ 4194304 ∧ segs ≤ 4096 := by
-  unfold canvas2dV16Ok at hOk; simp only [decide_eq_true_eq] at hOk; omega
+  simp only [canvas2dV16Ok, decide_eq_true_eq] at hOk; omega
 
 /-- Theorem 599 (getImageData Checked Pre-Multiply Arithmetic Bounds: sw * sh * 4 <= 262,144 B). -/
 theorem v16_canvas_getimagedata_no_overflow (sx sy sw sh : Int)
@@ -7690,12 +7463,11 @@ theorem v16_canvas_getimagedata_no_overflow (sx sy sw sh : Int)
 /-- Theorem 600 (Tainted Canvas Unconditionally Denies Pixel Readback getImageData / toDataURL). -/
 theorem v16_canvas_tainted_readback_denied (cnt w h tpx ops rpx segs sd lw : Int) :
     canvas2dV16Ok cnt w h tpx ops rpx segs sd lw 1 1 = false := by
-  unfold canvas2dV16Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [canvas2dV16Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 601 (Tainted Canvas Still Permits Drawing Ops While Denying Readback). -/
 theorem v16_canvas_tainted_draw_permitted :
-    canvas2dV16Ok 1 256 256 65536 10 65536 64 2 16 0 1 = true := by
-  decide
+    canvas2dV16Ok 1 256 256 65536 10 65536 64 2 16 0 1 = true := by decide
 
 /-- Theorem 602 (Coupled-Snapshot Monotone Transitive Canvas Taint Rule). -/
 theorem v16_canvas_taint_monotone (dstTaint srcTaint crossOrig isOpaque : Bool)
@@ -7903,25 +7675,25 @@ def gifShowcaseV17Ok (w h frames delayCs tbytes : Int) : Bool :=
 theorem v17_calc_budget_caps (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
     (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
     1 ≤ inB ∧ inB ≤ 512 ∧ 0 ≤ depth ∧ depth ≤ 8 ∧ 0 ≤ ops ∧ ops ≤ 32 := by
-  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssCalcV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 612 (CSS Math Output Always Bounded Within [minPx, maxPx] ⊆ [-65536, 65536]). -/
 theorem v17_calc_output_bounded (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
     (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
     -65536 ≤ minPx ∧ minPx ≤ outPx ∧ outPx ≤ maxPx ∧ maxPx ≤ 65536 := by
-  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssCalcV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 613 (CSS Math Root Resolution Requires Length Dimension odim = 1). -/
 theorem v17_calc_root_requires_length_dim (inB depth ops opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
     (h : cssCalcV17Ok inB depth ops 1 opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
     odim = 1 := by
-  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssCalcV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 614 (CSS Math Root font-size Resolution Enforces Exact [6, 96] px Range). -/
 theorem v17_calc_root_fontsize_range (inB depth ops opk ldim rdim lhs rhs resQ16 odim minPx maxPx outPx : Int)
     (h : cssCalcV17Ok inB depth ops 1 opk ldim rdim lhs rhs resQ16 odim 1 minPx maxPx outPx = true) :
     minPx = 6 ∧ maxPx = 96 ∧ 6 ≤ outPx ∧ outPx ≤ 96 := by
-  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [cssCalcV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 615 (CSS Math Unary Single-Term Identity: ops = 0 Implies resQ16 = lhs and odim = ldim). -/
 theorem v17_calc_unary_identity (inB depth isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
@@ -7998,13 +7770,13 @@ theorem v17_calc_res_dim_bounds (inB depth ops isRoot opk ldim rdim lhs rhs resQ
 theorem v17_object_fit_src_in_bounds (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
     (h : objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
     0 ≤ sx ∧ 0 ≤ sy ∧ 1 ≤ sw ∧ 1 ≤ sh ∧ sx + sw ≤ sw0 ∧ sy + sh ≤ sh0 := by
-  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [objectFitV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 624 (object-fit Destination Blit Strictly Contained Within [0, dw0] x [0, dh0]). -/
 theorem v17_object_fit_dst_in_bounds (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
     (h : objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
     0 ≤ dx ∧ 0 ≤ dy ∧ 1 ≤ dw ∧ 1 ≤ dh ∧ dx + dw ≤ dw0 ∧ dy + dh ≤ dh0 := by
-  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [objectFitV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 625 (object-fit fill Mode Maps Full Source Directly to Full Destination). -/
 theorem v17_object_fit_fill_exact (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
@@ -8067,7 +7839,7 @@ theorem v17_object_fit_cross_product_safe (a b : Int)
 theorem v17_object_fit_bad_mode_rejected (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
     (hbad : mode < 0 ∨ mode > 4) :
     objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = false := by
-  unfold objectFitV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [objectFitV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 632 (aspect-ratio Derived Dimension Strictly Within [1, 16384] and Equals Exact Clamped Quotient). -/
 theorem v17_aspect_ratio_bounds (axis num den known derived : Int)
@@ -8107,75 +7879,75 @@ theorem v17_aspect_ratio_product_safe (known factor : Int)
 theorem v17_chrome_z_plane_separation (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
     cz ≤ 1000000 ∧ cz < chz ∧ chz < mz ∧ chz = 2000000 ∧ mz = 3000000 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 636 (Content Vertical Span Strictly Clipped Within [chrome_h, chrome_h + viewport_h]). -/
 theorem v17_chrome_content_clipped (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
     0 ≤ ch ∧ ch ≤ cy0 ∧ cy0 ≤ cy1 ∧ cy1 ≤ ch + vh := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 637 (Vertical Partition Disjointness: Chrome [0, ch) Never Overlaps Clipped Content [cy0, cy1)). -/
 theorem v17_chrome_vertical_disjoint (ch vh cz chz mz cy0 cy1 py mact cinp y : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true)
     (hyc : 0 ≤ y ∧ y < ch) :
     ¬ (cy0 ≤ y ∧ y < cy1) := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 638 (Modal Active Unconditionally Preempts Content Pointer/Keyboard Input). -/
 theorem v17_chrome_modal_preempts_input (ch vh cz chz mz cy0 cy1 py cinp : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py 1 cinp = true) :
     cinp = 0 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 639 (Pointer Above Viewport Boundary py < chrome_h Never Dispatches to Content). -/
 theorem v17_chrome_pointer_above_blocked (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (habove : py < ch)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
     cinp = 0 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 640 (Pointer At or Below Exclusive Bottom py >= chrome_h + viewport_h Never Dispatches to Content). -/
 theorem v17_chrome_pointer_below_blocked (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (hbelow : py ≥ ch + vh)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
     cinp = 0 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 641 (Admitted Content Input Requires Half-Open Viewport Membership AND Modal Inactive). -/
 theorem v17_chrome_input_admitted_sound (ch vh cz chz mz cy0 cy1 py mact : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact 1 = true) :
     ch ≤ py ∧ py < ch + vh ∧ mact = 0 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 642 (Excessive Chrome Height > 512 px Rejected Fail-Closed). -/
 theorem v17_chrome_height_cap_enforced (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (hhi : ch > 512) :
     chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
-  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 643 (Content Z-Index Escalation Above 1,000,000 Rejected Fail-Closed). -/
 theorem v17_chrome_z_escalation_rejected (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (hhi : cz > 1000000) :
     chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
-  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 644 (Modal Active + Content Input Allowed Combination Is Unconditionally Rejected). -/
 theorem v17_chrome_modal_and_input_false (ch vh cz chz mz cy0 cy1 py : Int) :
     chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py 1 1 = false := by
-  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 645 (Content Span Overlapping Chrome Region cy0 < ch Rejected Fail-Closed). -/
 theorem v17_chrome_overlap_rejected (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (hov : cy0 < ch) :
     chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
-  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 646 (Viewport Height Strictly Positive and Bounded <= 8192 px). -/
 theorem v17_chrome_viewport_bounds (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
     (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
     1 ≤ vh ∧ vh ≤ 8192 ∧ ch + vh ≤ 8704 := by
-  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [chromeNonOccludeV17Ok, decide_eq_true_eq] at h; omega
 
 -- --- Group D: Contracts #78 & #79 Form/Password/Autofill & Find Isolation (Theorems 647..658) ---
 
@@ -8186,7 +7958,7 @@ theorem v17_form_utf8_bounds (ibytes clen cur s0 s1 isPwd cpyOk afReq
          rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
     0 ≤ ibytes ∧ ibytes ≤ 8192 ∧ 0 ≤ clen ∧ clen ≤ ibytes ∧
     0 ≤ cur ∧ cur ≤ clen ∧ 0 ≤ s0 ∧ s0 ≤ s1 ∧ s1 ≤ clen := by
-  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [formInputIsoV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 648 (Password Fields Unconditionally Forbid Clipboard Copy: isPwd = 1 => cpyOk = 0). -/
 theorem v17_form_password_forbids_copy (ibytes clen cur s0 s1 cpyOk afReq
@@ -8194,14 +7966,14 @@ theorem v17_form_password_forbids_copy (ibytes clen cur s0 s1 cpyOk afReq
     (h : formInputIsoV17Ok ibytes clen cur s0 s1 1 cpyOk afReq
          rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
     cpyOk = 0 := by
-  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [formInputIsoV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 649 (Password Copy Attempt isPwd = 1, cpyOk = 1 Always Rejected). -/
 theorem v17_form_password_copy_false (ibytes clen cur s0 s1 afReq
     rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int) :
     formInputIsoV17Ok ibytes clen cur s0 s1 1 1 afReq
       rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = false := by
-  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [formInputIsoV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 650 (One-Shot Autofill Requires Exact 11-Field Form/Action/Method/Origin Tuple Equality). -/
 theorem v17_form_autofill_tuple_exact (ibytes clen cur s0 s1 isPwd cpyOk
@@ -8210,7 +7982,7 @@ theorem v17_form_autofill_tuple_exact (ibytes clen cur s0 s1 isPwd cpyOk
          rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
     rgen > 0 ∧ rgen = lgen ∧ rcid = lcid ∧ rck = lck ∧ rfid = lfid ∧
     rah = lah ∧ rm = lm ∧ rts > 0 ∧ ro > 0 ∧ rts = dts ∧ ro = do0 ∧ ao = do0 := by
-  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [formInputIsoV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 651 (One-Shot Autofill Requires Direct HTTPS Provenance, HTTPS Action, Visibility, and User Activation). -/
 theorem v17_form_autofill_https_vis_act (ibytes clen cur s0 s1 isPwd cpyOk
@@ -8218,7 +7990,7 @@ theorem v17_form_autofill_https_vis_act (ibytes clen cur s0 s1 isPwd cpyOk
     (h : formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
          rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
     ddh = 1 ∧ ih = 1 ∧ tv = 1 ∧ ua = 1 := by
-  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [formInputIsoV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 652 (Cross-Origin Form Action ao != do0 Always Rejected for Autofill). -/
 theorem v17_form_autofill_cross_origin_rejected (ibytes clen cur s0 s1 isPwd cpyOk
@@ -8226,46 +7998,46 @@ theorem v17_form_autofill_cross_origin_rejected (ibytes clen cur s0 s1 isPwd cpy
     (hne : ao ≠ do0) :
     formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
       rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = false := by
-  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [formInputIsoV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 653 (Proxy/Relay or Non-Direct HTTPS Document ddh = 0 Always Rejected for Autofill). -/
 theorem v17_form_autofill_relay_rejected (ibytes clen cur s0 s1 isPwd cpyOk
     rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ih tv ua : Int) :
     formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
       rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao 0 ih tv ua = false := by
-  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [formInputIsoV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 654 (Find-in-Page Query <= 128 B, Scan <= 1 MiB, Matches <= 1,024, Password-Excluded & Non-Occluding). -/
 theorem v17_find_caps_and_isolation (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
     (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
     1 ≤ qbytes ∧ qbytes ≤ 128 ∧ 0 ≤ sbytes ∧ sbytes ≤ 1048576 ∧
     0 ≤ matchesCnt ∧ matchesCnt ≤ 1024 ∧ pwdEx = 1 ∧ nonOcc = 1 := by
-  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [findHighlightV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 655 (Find-in-Page Stream-Revision Lock: qrev = frev = crev). -/
 theorem v17_find_revision_lock (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
     (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
     qrev = frev ∧ frev = crev ∧ qrev = crev := by
-  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [findHighlightV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 656 (Find-in-Page Zero Matches Fixes Active Index to -1). -/
 theorem v17_find_zero_matches_active (qbytes sbytes aidx pwdEx nonOcc qrev frev crev : Int)
     (h : findHighlightV17Ok qbytes sbytes 0 aidx pwdEx nonOcc qrev frev crev = true) :
     aidx = -1 := by
-  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [findHighlightV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 657 (Find-in-Page Positive Matches Guarantees Active Index in [0, matches - 1]). -/
 theorem v17_find_positive_matches_active (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
     (hm : matchesCnt > 0)
     (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
     0 ≤ aidx ∧ aidx < matchesCnt ∧ aidx ≠ -1 := by
-  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [findHighlightV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 658 (Find-in-Page Rejects Over-Cap Query > 128 B and Stale Revisions). -/
 theorem v17_find_overcap_or_stale_rejected (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
     (hbad : qbytes > 128 ∨ qrev ≠ crev) :
     findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = false := by
-  unfold findHighlightV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [findHighlightV17Ok, decide_eq_false_iff_not]; omega
 
 -- --- Group E: Contracts #80 & #81 Live FX Budget, PresentedFrame, Viewport-Desc & Rule 14 GIF (Theorems 659..670) ---
 
@@ -8274,24 +8046,24 @@ theorem v17_live_fx_budget_bounds (gcols grows scnt atrf aflt fpx cblits rbud rp
     (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint = true) :
     gcols ≤ 64 ∧ grows ≤ 256 ∧ scnt ≤ 64 ∧ atrf ≤ 256 ∧ aflt ≤ 32 ∧
     fpx ≤ 2097152 ∧ cblits ≤ 8 ∧ rbud ≤ 141557760 ∧ rpx ≤ rbud ∧ sops ≤ 65536 := by
-  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [liveV16FxBudgetV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 660 (Incomplete Frame Unconditionally Disables Interaction: fcomp = 0 => fint = 0). -/
 theorem v17_live_fx_incomplete_non_interactive (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fint : Int)
     (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops 0 fint = true) :
     fint = 0 := by
-  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [liveV16FxBudgetV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 661 (Interactive Incomplete Frame fcomp = 0, fint = 1 Always Rejected). -/
 theorem v17_live_fx_incomplete_interactive_false (gcols grows scnt atrf aflt fpx cblits rbud rpx sops : Int) :
     liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops 0 1 = false := by
-  unfold liveV16FxBudgetV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [liveV16FxBudgetV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 662 (Raster Pixel Spend Transitivity: rpx <= rbud <= 141,557,760 for DPR-3 720p Budget). -/
 theorem v17_live_fx_raster_cap (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint : Int)
     (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint = true) :
     0 ≤ rpx ∧ rpx ≤ 141557760 := by
-  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [liveV16FxBudgetV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 663 (Unified viewport-desc Backing Ceil Formula Strictly Positive for w >= 1, eff_dpr_q4 >= 8). -/
 theorem v17_viewport_desc_backing_pos (w dq : Int) (hw : 1 ≤ w) (hd : 8 ≤ dq) :
@@ -8321,19 +8093,19 @@ theorem v17_gif_showcase_bounds (w h frames delayCs tbytes : Int)
     640 ≤ w ∧ w ≤ 800 ∧ 360 ≤ h ∧ h ≤ 500 ∧
     20 ≤ frames ∧ frames ≤ 256 ∧ 2 ≤ delayCs ∧ delayCs ≤ 300 ∧
     32 ≤ tbytes ∧ tbytes ≤ 1572864 := by
-  unfold gifShowcaseV17Ok at hg; simp only [decide_eq_true_eq] at hg; omega
+  simp only [gifShowcaseV17Ok, decide_eq_true_eq] at hg; omega
 
 /-- Theorem 667 (Rule 14 Showcase GIF Rejects Too Few Frames < 20 or Oversized File > 1.5 MiB). -/
 theorem v17_gif_underframe_or_oversize_rejected (w h frames delayCs tbytes : Int)
     (hbad : frames < 20 ∨ tbytes > 1572864) :
     gifShowcaseV17Ok w h frames delayCs tbytes = false := by
-  unfold gifShowcaseV17Ok; simp only [decide_eq_false_iff_not]; omega
+  simp only [gifShowcaseV17Ok, decide_eq_false_iff_not]; omega
 
 /-- Theorem 668 (Rule 14 Showcase GIF Delay Millisecond Conversion Strictly Within [20 ms, 3,000 ms]). -/
 theorem v17_gif_delay_ms_bounds (w h frames delayCs tbytes : Int)
     (h : gifShowcaseV17Ok w h frames delayCs tbytes = true) :
     20 ≤ delayCs * 10 ∧ delayCs * 10 ≤ 3000 := by
-  unfold gifShowcaseV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [gifShowcaseV17Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 669 (Rule 14 Side-by-Side Lead Gate: >= 3 Frames at >= 20 ms/frame Implies >= 60 ms Visible Lead). -/
 theorem v17_gif_side_by_side_lead_sound (leadFrames frameDelayMs : Int)
@@ -8417,7 +8189,7 @@ theorem v18_webauthn_rp_id_exact (a1 a2 a3 a4 a5 a6 a7 rpExact rpNotIp rpMin2
     (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 rpExact rpNotIp rpMin2
       a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
     rpExact = 1 ∧ rpNotIp = 1 ∧ rpMin2 = 1 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 672 (WebAuthn V18 Requires Top-Level Direct HTTPS & Undrained Live Tab). -/
 theorem v18_webauthn_direct_https_live (topLevel ddh isHttps navMatch genMatch realmMatch origMatch
@@ -8425,7 +8197,7 @@ theorem v18_webauthn_direct_https_live (topLevel ddh isHttps navMatch genMatch r
     (h : webauthnV18Ok topLevel ddh isHttps navMatch genMatch realmMatch origMatch
       a8 a9 a10 a11 a12 a13 tabDrn a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
     topLevel = 1 ∧ ddh = 1 ∧ isHttps = 1 ∧ navMatch = 1 ∧ genMatch = 1 ∧ realmMatch = 1 ∧ origMatch = 1 ∧ tabDrn = 0 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 673 (WebAuthn V18 Chrome-Built Byte-Equal clientDataJSON & Ceremony Correlation). -/
 theorem v18_webauthn_cdj_correlation (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
@@ -8433,7 +8205,7 @@ theorem v18_webauthn_cdj_correlation (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
     (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
       cdChrome cdjEq reqMatch scopeOnce userAct chalMatch resFresh a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
     cdChrome = 1 ∧ cdjEq = 1 ∧ reqMatch = 1 ∧ scopeOnce = 1 ∧ userAct = 1 ∧ chalMatch = 1 ∧ resFresh = 1 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 674 (WebAuthn V18 Rejects UV=required When Authenticator Emits UV=0). -/
 theorem v18_webauthn_uv_req_rejects_uv0 (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
@@ -8455,7 +8227,7 @@ theorem v18_webauthn_uv1_dom19_split_cut (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12
     (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
       a15 a16 a17 a18 a19 a20 a21 authUp authUv 1 isAgent op2048Ok dom19Rdy casAck postCasOk vCdom uvCdom a32 a33 = true) :
     authUp = 1 ∧ authUv = 1 ∧ isAgent = 0 ∧ dom19Rdy = 1 ∧ casAck = 1 ∧ postCasOk = 1 ∧ vCdom = 19 ∧ uvCdom = 19 ∧ op2048Ok = 1 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 677 (WebAuthn V18 Challenge Byte Length & Positive Ceremony ID Bounds). -/
 theorem v18_webauthn_challenge_and_cid_bounds (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
@@ -8463,7 +8235,7 @@ theorem v18_webauthn_challenge_and_cid_bounds (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a1
     (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
       a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 chalBytes cid = true) :
     16 ≤ chalBytes ∧ chalBytes ≤ 128 ∧ 1 ≤ cid ∧ cid ≤ 2147483647 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 678 (WebAuthn V18 Full Release Recheck Enforces allowCredentials, Not-Cancelled & Deadline). -/
 theorem v18_webauthn_release_authority (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 credOk notCanc inDdl a14
@@ -8471,17 +8243,15 @@ theorem v18_webauthn_release_authority (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 credOk no
     (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 credOk notCanc inDdl a14
       a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
     credOk = 1 ∧ notCanc = 1 ∧ inDdl = 1 := by
-  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [webauthnV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 679 (WebAuthn V18 Positive Reachability Witness: Path A UV=0 Blind Lease Ceremony). -/
 theorem v18_webauthn_path_a_reachable :
-    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 0 0 0 0 5 5 32 1 = true := by
-  decide
+    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 0 0 0 0 5 5 32 1 = true := by decide
 
 /-- Theorem 680 (WebAuthn V18 Positive Reachability Witness: Path B Two-Domain dom=19 UV=1 Hardware Ceremony). -/
 theorem v18_webauthn_path_b_reachable :
-    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 19 19 32 7 = true := by
-  decide
+    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 19 19 32 7 = true := by decide
 
 /-!
 ## Section 47: AlienBrowser V18 5-Op Storage Transition & Outcome-Specific Hold Release (#83) — Theorems 681–690
@@ -8594,14 +8364,12 @@ theorem v18_storage_conflict_waits_for_reload (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a1
 /-- Theorem 689 (Storage V18 Worker-Local Promotion Alone Does Not Imply Host Acceptance). -/
 theorem v18_storage_worker_promoted_distinct_from_host_accept :
     storageIsoV18Ok 1 0 10 10 20 20 4 1 4 4 4 4 1 1 16 0 1 1 1 1 1048576 16 16
-      1 1 0 0 0 0 0 0 1 1 1 0 0 = true := by
-  decide
+      1 1 0 0 0 0 0 0 1 1 1 0 0 = true := by decide
 
 /-- Theorem 690 (Storage V18 Positive Reachability Witness: Committed INSERT With Framing & New Partition). -/
 theorem v18_storage_insert_commit_reachable :
     storageIsoV18Ok 1 0 10 10 20 20 0 0 4 4 0 12 0 1 0 24 0 1 0 1 1048576 0 0
-      1 1 0 0 1 1 1 0 1 1 1 1 1 = true := by
-  decide
+      1 1 0 0 1 1 1 0 1 1 1 1 1 = true := by decide
 
 /-!
 ## Section 48: AlienBrowser V18 Unified 20M Scheduler & Monotonic Remainder (#84) — Theorems 691–700
@@ -8710,8 +8478,7 @@ theorem v18_sched_queue_and_heap_caps (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a1
 theorem v18_sched_admitted_turn_reachable :
     eventLoopV18Ok 20000000 19999900 500000 100 100 70 40 25 75 19999975
       10 11 11 4 2 12 2 16 1024 6 4 65536
-      0 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 = true := by
-  decide
+      0 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 = true := by decide
 
 /-!
 ## Section 49: AlienBrowser V18 CSS 61-Bit Fixnum Gradients, Floor Border-Radius & Clip Stack (#85) — Theorems 701–710
@@ -8830,8 +8597,7 @@ theorem v18_css_normalized_radii_in_box (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 
 
 /-- Theorem 710 (CSS V18 Positive Reachability Witness: Gradient + Multi-Shadow + Rounded Clip + Animation). -/
 theorem v18_css_v18_fx_reachable :
-    cssV18FxOk 4 100 0 50 0 10000 5000 0 2 8 2 16 0 400 200 12 12 12 12 3 0 0 255 4 2 65536 32768 2 300 = true := by
-  decide
+    cssV18FxOk 4 100 0 50 0 10000 5000 0 2 8 2 16 0 400 200 12 12 12 12 3 0 0 255 4 2 65536 32768 2 300 = true := by decide
 
 /-!
 ## Section 50: AlienBrowser V18 Executable BiDi Stack, Overflow Counters, L2 Reversal & Chrome Strip (#86) — Theorems 711–720
@@ -9000,18 +8766,17 @@ theorem v18_bidi_controls_complete_examples :
 theorem v18_bidi_contract_chrome_and_end (dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC : Int)
     (h : bidiRtlV18Ok dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC = true) :
     (isChr = 1 → chrC = 0) ∧ (elEnd = 1 → dAft = dBef ∧ aEov = pEov ∧ aIov = pIov) := by
-  unfold bidiRtlV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [bidiRtlV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 719 (BiDi Contract #86 Enforces Empty vs Non-Empty Visual Run Index Totality). -/
 theorem v18_bidi_contract_run_index (dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC : Int)
     (h : bidiRtlV18Ok dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC = true) :
     (runs = 0 → vIdx = -1) ∧ (runs > 0 → 0 ≤ vIdx ∧ vIdx < runs) := by
-  unfold bidiRtlV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [bidiRtlV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 720 (BiDi Contract #86 Positive Reachability Witness). -/
 theorem v18_bidi_contract_reachable :
-    bidiRtlV18Ok 3 3 1 3 2 1 2 1 1 1 64 4 2 0 = true := by
-  decide
+    bidiRtlV18Ok 3 3 1 3 2 1 2 1 1 1 64 4 2 0 = true := by decide
 
 /-!
 ## Section 51: AlienBrowser V18 Streaming wss:// & SSE Dual-Scrub Contract (#87) — Theorems 721–730
@@ -9045,7 +8810,7 @@ theorem v18_ws_sse_http_policy_required (a1 a2 a3 hDoc pHttp a7 a8 a9 a10 a11 a1
     (h : wsSseV18Ok a1 a2 a3 hDoc 0 pHttp a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
       a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 = true) :
     hDoc = 0 ∧ pHttp = 1 := by
-  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [wsSseV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 723 (WS/SSE V18 Debit Release On Close Requires Transport Settlement + Dual TX & RX Scrub). -/
 theorem v18_ws_sse_dual_scrub_gates_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
@@ -9053,7 +8818,7 @@ theorem v18_ws_sse_dual_scrub_gates_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a1
     (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
       1 trSet txScr rxScr 1 a22 a23 a24 a25 a26 = true) :
     trSet = 1 ∧ txScr = 1 ∧ rxScr = 1 := by
-  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [wsSseV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 724 (WS/SSE V18 Unscrubbed TX Handle Blocks Debit Release). -/
 theorem v18_ws_sse_unscrubbed_tx_blocks_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
@@ -9076,7 +8841,7 @@ theorem v18_ws_sse_policy_completeness (capP cspOk alwOk a4 a5 a6 sniOk ipPin or
       corsOk acacOk hdrOk a15 a16 a17 a18 a19 a20 a21 navAct a23 a24 a25 a26 = true) :
     capP = 1 ∧ cspOk = 1 ∧ alwOk = 1 ∧ sniOk = 1 ∧ ipPin = 1 ∧ origOk = 1 ∧
     ck1p = 1 ∧ upOk = 1 ∧ corsOk = 1 ∧ acacOk = 1 ∧ hdrOk = 1 ∧ navAct = 1 := by
-  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [wsSseV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 727 (WS/SSE V18 Pre-Buffer Line, Frame, Event & Inflight Ceilings). -/
 theorem v18_ws_sse_buffer_ceilings (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
@@ -9084,7 +8849,7 @@ theorem v18_ws_sse_buffer_ceilings (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a
     (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
       a17 a18 a19 a20 a21 a22 lBuf fByt sByt infl = true) :
     0 ≤ lBuf ∧ lBuf ≤ 65536 ∧ 0 ≤ fByt ∧ fByt ≤ 65536 ∧ 0 ≤ sByt ∧ sByt ≤ 131072 ∧ 0 ≤ infl ∧ infl ≤ 32 := by
-  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [wsSseV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 728 (WS/SSE V18 Full Queue Mandates Backpressure Drop or Close). -/
 theorem v18_ws_sse_backpressure_close (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 drpCl
@@ -9092,17 +8857,15 @@ theorem v18_ws_sse_backpressure_close (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a1
     (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 1 drpCl
       a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 = true) :
     drpCl = 1 := by
-  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [wsSseV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 729 (WS/SSE V18 Positive Reachability Witness: Active Secure WSS Session). -/
 theorem v18_ws_sse_active_reachable :
-    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 256 1024 0 4 = true := by
-  decide
+    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 256 1024 0 4 = true := by decide
 
 /-- Theorem 730 (WS/SSE V18 Positive Reachability Witness: Closed Session With Transport Settlement & Dual Scrub). -/
 theorem v18_ws_sse_closed_dual_scrub_reachable :
-    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 0 0 = true := by
-  decide
+    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 0 0 = true := by decide
 
 /-!
 ## Section 52: AlienBrowser V18 AlienOS Desktop V2 Adapter (#88) — Theorems 731–740
@@ -9130,7 +8893,7 @@ theorem v18_desktop_domain_disjointness (chrDom tabDom domHwm a4 a5 a6 a7 a8 a9 
     (h : osDesktopV18Ok chrDom tabDom domHwm a4 a5 a6 a7 a8 a9 a10
       a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
     chrDom < domHwm ∧ domHwm < tabDom ∧ chrDom ≠ tabDom := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 732 (Desktop V2 V18 Supervised Tabs Remain Strictly Commit-Only & Network-Isolated). -/
 theorem v18_desktop_tab_commit_only (a1 a2 a3 tabNr tabIm a6 a7 a8 a9 a10
@@ -9138,7 +8901,7 @@ theorem v18_desktop_tab_commit_only (a1 a2 a3 tabNr tabIm a6 a7 a8 a9 a10
     (h : osDesktopV18Ok a1 a2 a3 tabNr tabIm a6 a7 a8 a9 a10
       a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
     tabNr = 0 ∧ tabIm = 0 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 733 (Desktop V2 V18 No Vacuous Clipboard Approval When clip_req = 0). -/
 theorem v18_desktop_no_vacuous_clip (a1 a2 a3 a4 a5 a6 a8 a9 a10
@@ -9146,7 +8909,7 @@ theorem v18_desktop_no_vacuous_clip (a1 a2 a3 a4 a5 a6 a8 a9 a10
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 0 a8 a9 a10
       a11 a12 a13 a14 a15 cOk a17 a18 a19 a20 a21 a22 a23 a24 = true) :
     cOk = 0 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 734 (Desktop V2 V18 Clipboard Strictly Blocks Password Sources & Guest Page JS readText). -/
 theorem v18_desktop_clip_blocks_pwd_and_page_js (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9154,7 +8917,7 @@ theorem v18_desktop_clip_blocks_pwd_and_page_js (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       a11 a12 a13 pwdS pjsR 1 a17 a18 a19 a20 a21 cCal a23 a24 = true) :
     cCal = 5 ∧ pwdS = 0 ∧ pjsR = 0 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 735 (Desktop V2 V18 LOCAL Clipboard Mode Forbids Foreign Payloads & Requires Incarnation Match). -/
 theorem v18_desktop_clip_local_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
@@ -9162,7 +8925,7 @@ theorem v18_desktop_clip_local_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 0 fPay dInc
       a11 a12 a13 a14 a15 1 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
     fPay = 0 ∧ dInc = 1 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 736 (Desktop V2 V18 GRANT Clipboard Mode Requires Unused Focus-Bound Grant With Zero Fallback to LOCAL). -/
 theorem v18_desktop_clip_grant_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
@@ -9170,7 +8933,7 @@ theorem v18_desktop_clip_grant_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 1 fPay dInc
       cgOk cgUnu cfOk a14 a15 1 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
     cgOk = 1 ∧ cgUnu = 1 ∧ cfOk = 1 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 737 (Desktop V2 V18 DRAIN_SLOT Unconditionally Blocks Tile Commit). -/
 theorem v18_desktop_drain_blocks_commit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9178,7 +8941,7 @@ theorem v18_desktop_drain_blocks_commit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       a11 a12 a13 a14 a15 a16 1 a18 a19 a20 comOk a22 a23 a24 = true) :
     comOk = 0 := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 738 (Desktop V2 V18 Admitted Tile Commit Enforces Live Surface Cap, Complete Frame & Monotonic Frame ID). -/
 theorem v18_desktop_commit_monotonic (a1 a2 a3 a4 a5 scapOk a7 a8 a9 a10
@@ -9186,17 +8949,15 @@ theorem v18_desktop_commit_monotonic (a1 a2 a3 a4 a5 scapOk a7 a8 a9 a10
     (h : osDesktopV18Ok a1 a2 a3 a4 a5 scapOk a7 a8 a9 a10
       a11 a12 a13 a14 a15 a16 tDrn fComp nMat gMat 1 a22 pFid fid = true) :
     scapOk = 1 ∧ tDrn = 0 ∧ fComp = 1 ∧ nMat = 1 ∧ gMat = 1 ∧ fid > pFid := by
-  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [osDesktopV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 739 (Desktop V2 V18 Positive Reachability Witness: LOCAL Clipboard + Monotonic Commit). -/
 theorem v18_desktop_local_clip_reachable :
-    osDesktopV18Ok 5 100 64 0 0 1 1 0 0 1 0 0 0 0 0 1 0 1 1 1 1 5 10 11 = true := by
-  decide
+    osDesktopV18Ok 5 100 64 0 0 1 1 0 0 1 0 0 0 0 0 1 0 1 1 1 1 5 10 11 = true := by decide
 
 /-- Theorem 740 (Desktop V2 V18 Positive Reachability Witness: Focus-Bound GRANT Clipboard + Commit). -/
 theorem v18_desktop_grant_clip_reachable :
-    osDesktopV18Ok 5 103 99 0 0 1 1 1 1 0 1 1 1 0 0 1 0 1 1 1 1 5 41 42 = true := by
-  decide
+    osDesktopV18Ok 5 103 99 0 0 1 1 1 1 0 1 1 1 0 0 1 0 1 1 1 1 5 41 42 = true := by decide
 
 /-!
 ## Section 53: AlienBrowser V18 Off-Heap Tile Cache & Scroll-Shift Model (#89) — Theorems 741–750
@@ -9226,7 +8987,7 @@ theorem v18_tile_count_le_70 (tw th bw bh dprQ4 tx ty tcnt a9 a10
     (h : tileCacheV18Ok tw th bw bh dprQ4 tx ty tcnt a9 a10
       a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 = true) :
     tw = 256 ∧ th = 256 ∧ 1 ≤ tcnt ∧ tcnt ≤ 70 ∧ tx * 256 ≥ bw ∧ ty * 256 ≥ bh := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 742 (Tile Cache V18 Scroll-Shift Mode & Same-Coordinate Tile-Skip Mode Are Strictly Disjoint). -/
 theorem v18_tile_scroll_shift_disjoint_from_skip (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9241,7 +9002,7 @@ theorem v18_tile_scroll_shift_invariants (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       a11 1 intR idepOk wbFull noOv ovB a18 a19 a20 a21 a22 skipT = true) :
     intR = 1 ∧ idepOk = 1 ∧ wbFull = 1 ∧ noOv = 1 ∧ ovB = 1 ∧ skipT = 0 := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 744 (Tile Cache V18 Any Invalidation Forces Cache Clear, Full Buffer Zero-Scrub & Zero Reuse). -/
 theorem v18_tile_invalidation_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9249,7 +9010,7 @@ theorem v18_tile_invalidation_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       a11 sSh a13 a14 a15 a16 a17 a18 a19 1 cClr bScr skipT = true) :
     cClr = 1 ∧ bScr = 1 ∧ skipT = 0 ∧ sSh = 0 := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 745 (Tile Cache V18 Host Buffer Identity Mismatch Forces Cache Clear & Full Scrub). -/
 theorem v18_tile_buf_mismatch_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9257,7 +9018,7 @@ theorem v18_tile_buf_mismatch_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       0 sSh a13 a14 a15 a16 a17 a18 a19 a20 cClr bScr skipT = true) :
     cClr = 1 ∧ bScr = 1 ∧ skipT = 0 ∧ sSh = 0 := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 746 (Tile Cache V18 Tile Skip Requires Exact Scroll-Key & Transitive Dependency Equality). -/
 theorem v18_tile_skip_requires_exact_dep (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
@@ -9265,7 +9026,7 @@ theorem v18_tile_skip_requires_exact_dep (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
       a11 sSh a13 a14 a15 a16 a17 skOk depEq anyInv cClr a22 1 = true) :
     sSh = 0 ∧ anyInv = 0 ∧ cClr = 0 ∧ skOk = 1 ∧ depEq = 1 := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 747 (Tile Cache V18 Filter Input Padding Always Covers Composed Reach <= 96 Device px). -/
 theorem v18_tile_input_pad_covers_reach (a1 a2 a3 a4 a5 a6 a7 a8 cReach inPad
@@ -9273,7 +9034,7 @@ theorem v18_tile_input_pad_covers_reach (a1 a2 a3 a4 a5 a6 a7 a8 cReach inPad
     (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 cReach inPad
       a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 = true) :
     0 ≤ cReach ∧ cReach ≤ 96 ∧ cReach ≤ inPad := by
-  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+  simp only [tileCacheV18Ok, decide_eq_true_eq] at h; omega
 
 /-- Theorem 748 (Tile Cache V18 Edge-Width Clamping Produces Exact Non-Empty Width <= 256). -/
 theorem v18_tile_edge_row_width_safe (bw tx : Int) (_hbw : 1 ≤ bw) (_htx0 : 0 ≤ tx) (htx : tx < bw) :
@@ -9283,13 +9044,11 @@ theorem v18_tile_edge_row_width_safe (bw tx : Int) (_hbw : 1 ≤ bw) (_htx0 : 0 
 
 /-- Theorem 749 (Tile Cache V18 Positive Reachability Witness: Same-Coordinate Exact Tile Skip). -/
 theorem v18_tile_skip_reachable :
-    tileCacheV18Ok 256 256 1280 720 16 5 3 15 24 24 1 0 0 0 0 1 1 1 1 0 0 0 1 = true := by
-  decide
+    tileCacheV18Ok 256 256 1280 720 16 5 3 15 24 24 1 0 0 0 0 1 1 1 1 0 0 0 1 = true := by decide
 
 /-- Theorem 750 (Tile Cache V18 Positive Reachability Witness: Dependency-Checked Integral Scroll Shift). -/
 theorem v18_tile_scroll_shift_reachable :
-    tileCacheV18Ok 256 256 1366 768 16 6 3 18 16 16 1 1 1 1 1 1 1 0 0 0 0 0 0 = true := by
-  decide
+    tileCacheV18Ok 256 256 1366 768 16 6 3 18 16 16 1 1 1 1 1 1 1 0 0 0 0 0 0 = true := by decide
 
 /-!
 ## Section 54: AlienBrowser V18 Context-Aware Atomic PresentedFrame Cut (#90) & V18 Grand Unified Master — Theorems 751–760
@@ -9351,8 +9110,7 @@ theorem v18_present_failed_finalize_retires_renderer (a1 a2 a3 a4 a5 a6 a7 a8 a9
 
 /-- Theorem 755 (Presentation V18 Pre-Finalize Blit Abort Does Not Force Renderer Retirement). -/
 theorem v18_present_pre_finalize_abort_no_forced_retire :
-    animPresentV18Ok 10 11 100 116 1 1 1 1 1 0 0 0 0 1 1 0 0 0 0 1 0 0 1 0 0 0 0 0 = true := by
-  decide
+    animPresentV18Ok 10 11 100 116 1 1 1 1 1 0 0 0 0 1 1 0 0 0 0 1 0 0 1 0 0 0 0 0 = true := by decide
 
 /-- Theorem 756 (Presentation V18 Pending Form Replay Must Succeed Pre-Paint Before Publishing Interactive). -/
 theorem v18_present_pending_restore_must_succeed (a1 a2 a3 a4 a5 a6 a7 a8 a9 rOk
@@ -9380,8 +9138,7 @@ theorem v18_present_hidden_canvas_blocks_all (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
 
 /-- Theorem 759 (Presentation V18 Positive Reachability Witness: Atomic Commit With Pre-Paint Restore). -/
 theorem v18_present_atomic_commit_reachable :
-    animPresentV18Ok 10 11 100 116 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 1 0 0 1 1 1 = true := by
-  decide
+    animPresentV18Ok 10 11 100 116 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 1 0 0 1 1 1 = true := by decide
 
 /-- Theorem 760 (AlienBrowser V18 Grand Unified Security & Architecture Master Theorem Composing Contracts #82–#90). -/
 theorem v18_grand_unified_master
