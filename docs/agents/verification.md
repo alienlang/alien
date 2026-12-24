@@ -13,19 +13,27 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 - **100% `#print axioms` & Wiring Gate:** Every proof file MUST pass [`bench/verify/run_verify.aln`](../../bench/verify/run_verify.aln) `--verify-acr-file` (auditing `#print axioms` on every public theorem) and be wired into both a dedicated `Makefile` `verify-*` target and top-level `make verify`. Never double-list overlapping proof targets in `verify:` (for example, `verify-crypto` already executes all crypto Lean proofs).
 - **Accurate Public vs Total Counts:** Always state whether a theorem count is **public (non-private)** or **total (incl. private helpers)** and explain `0 sorry` accurately as *zero skipped proof steps inside Lean* (never implying hand-written models verify emitted machine code). Sync [`docs/verification-and-security.md`](../verification-and-security.md) and run `./tools/scripts/sync-doc-links.aln --check` (`[LEAN-INVENTORY]`, `[VERIFY-TARGET-DOC]`).
 
-## 2. Three-Tier Lean Proof Provenance & Extraction Ratchet
+## 2. Lean Proof Provenance & Extraction Ratchet
 
-Every Lean proof file must fit one of three provenance tiers (preferring Tier 1 whenever pure `.aln` or Typed Alien-S extraction applies; see [`docs/verification-and-security.md`](../verification-and-security.md)):
+Apply the [proof authoring rules](proof-authoring.md) first. Only Tier A (fresh production extraction, including
+inline blocks, with per-claim semantic kills), Tier B-TV (checked certificates bound to actual compiler artifacts)
+and Tier B-DIFF (pins **and** live comparison of the proved evaluator with production) qualify. Only Tier A
+can enter production theorem totals. Tier A-QUARANTINED awaits kills. Support must be reachable from a qualifying
+claim. Debt includes uncoupled models and dead lemmas; allow no additions and drive it to zero. The three
+[provenance headers](../verification-and-security.md) below are metadata, not evidence grades.
 
-- **Tier 1 (`extracted`, `@alien-proof: extracted`):** Mechanically extracted straight from the live `.aln`
+- **`extracted` (`@alien-proof: extracted`):** Mechanically extracted straight from the live `.aln`
   or Typed Alien-S source via `build/alien-lean` / `alien --lean`, guarded by `make check-lean-extraction`
   ([`bench/verify/check-lean-extraction.aln`](../../bench/verify/check-lean-extraction.aln)) and
   `make verify-provenance` alongside per-suite freshness checks (`check-*-extraction.aln`,
   `make verify-alien-s-extract`, `make verify-os-extract`, `make verify-os-unified-extract`,
   `make verify-codec`, `make verify-*-checked`) so any drift between production `.aln` code and checked
   `.lean` fails CI immediately.
-- **Tier 2 (`pinned-model`):** Hand-written Lean 4 model paired with a whole-prefix SHA-256 `.pins` manifest (for example [`bench/verify/web/AlienWebWave7Safety.pins`](../../bench/verify/web/AlienWebWave7Safety.pins), [`bench/verify/web/AlienWebWave8Safety.pins`](../../bench/verify/web/AlienWebWave8Safety.pins), or static GPU VRAM arena pins) PLUS executable differential vectors and negative/mutant tests proving lockstep parity with the runtime implementation.
-- **Tier 3 (`design-spec`):** Abstract protocol, concurrency, or state-machine model explicitly labeled as proving design-level safety invariants rather than directly extracted executable code.
+- **`pinned-model`:** Check the live contract against its `.pins` manifest (for example,
+  [web pins](../../bench/verify/web/AlienWebWave7Safety.pins)). Require executable differential vectors and
+  semantic mutants. Agreement on those vectors is not a proof of equivalence on other inputs.
+- **`design-spec`:** Legacy inventory only. Do not add uncoupled files or claims. Never count these
+  models as production proofs.
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
