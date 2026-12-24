@@ -181,7 +181,7 @@
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
-               (if (equal qdef "xa-mlm-view-src") (list "--optimize-size") nil))
+               (if (or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size") nil))
        nil nil 300))
 
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
@@ -795,6 +795,7 @@
                                                      (sh/path-join wd "mlm_host_e3_native.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
                                                      (sh/path-join wd "mlm_whisper_native.o")
+                                                     (sh/path-join wd "mlm_xxh64_native.o")
                                                      (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
                                                      (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                                      "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
@@ -908,7 +909,10 @@
                                                        "lib/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (append (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
+                               (append (list (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
+                                               "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
+                                               "mlm_xxh64_native.o"))
+                                       (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)

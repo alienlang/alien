@@ -168,11 +168,8 @@
          (dump-bin (cat dir "/emu_dump"))
          (b (if (and (car co) (fx= (at (car e10r) 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
-                                                   "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj
-                                                   (tc/wt-obj "tok" (tc/host-alien-target) dir)
-                                                   (tc/view-obj (tc/host-alien-target) dir)
-                                                   (tc/layout-obj (input-of "open-native")
-                                                                  (tc/host-alien-target) dir))
+                                                   "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj)
+                                             (tc/runtime-leaves (input-of "open-native") (tc/host-alien-target) dir nil)
                                              (append (cdr e10r) (append (cdr co) (list "-o" dump-bin))))) "")
               (vec 1 "" (at (car e10r) 2)))))
     (if (not (fx= (at b 0) 0))

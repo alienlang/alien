@@ -2466,7 +2466,7 @@ MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 define MLM_WT_BUILD
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$(1)_native.aln \
-		--quoted-def xa-mlm-$(1)-e9-src --out-obj $(MLM_BUILD)/$(1)_native.o
+		--quoted-def xa-mlm-$(1)-$(2)-src --out-obj $(MLM_BUILD)/$(1)_native.o
 endef
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
@@ -2531,7 +2531,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
 	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
 	$(MLM_FP_LEAVES:%=lib/ml_mobile_%_native.aln) \
-	lib/ml_mobile_tok_native.aln lib/ml_mobile_whisper_native.aln \
+	lib/ml_mobile_tok_native.aln lib/ml_mobile_whisper_native.aln lib/ml_mobile_xxh64_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2559,15 +2559,16 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$${u}_native.aln \
 			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
 	done
-	$(call MLM_WT_BUILD,tok)
-	$(call MLM_WT_BUILD,whisper)
+	$(call MLM_WT_BUILD,tok,e9)
+	$(call MLM_WT_BUILD,whisper,e9)
+	$(call MLM_WT_BUILD,xxh64,e11)
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o \
 		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o) \
-		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/whisper_native.o
+		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/whisper_native.o $(MLM_BUILD)/xxh64_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

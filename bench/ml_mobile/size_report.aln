@@ -165,16 +165,20 @@
   (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" out) objs)) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
-;; Compile both integer leaves once per platform. Only speech and full profiles link Whisper.
+;; Compile the three integer leaves once per platform. Only speech and full profiles link Whisper.
 (def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) !exec
-  (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "whisper")))
+  (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "xxh64")
+        (build-wt-one dir tag target minos "whisper")))
+
+;; Every runtime profile verifies package hashes. Only speech adds Whisper.
+(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt)))
 
 ;; Use the shipping size mode and require successful IR verification before any measurement.
 (def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str !exec
   (let* ((out (cat dir "/" name "_" tag ".o"))
          (args (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir"
                      "--file" (cat "lib/ml_mobile_" name "_native.aln")
-                     "--quoted-def" (cat "xa-mlm-" name "-e9-src") "--out-obj" out))
+                     "--quoted-def" (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")) "--out-obj" out))
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
 
@@ -187,9 +191,9 @@
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
 (def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
-  (cond ((equal name "core-validators-state") core)
+  (cond ((equal name "core-validators-state") (cons (cadr wt) core))
         ((equal name "sampler-tok-decode") (list piece (car wt)))
-        ((equal name "speech-ops-whisper") (cdr wt))
+        ((equal name "speech-ops-whisper") (cddr wt))
         (t nil)))
 
 ;; Link the same leaves as the corresponding shipping components (core + piece + WT + E10).
@@ -529,7 +533,7 @@
     (reverse acc)
     (let* ((sp (car specs)) (name (wspec-name sp))
            (speech (or (s/contains name "speech") (s/contains name "full")))
-           (leaves (append (wasm-leaves dir) (if speech wt (list (car wt)))))
+           (leaves (append (wasm-leaves dir) (if speech wt (runtime-int wt))))
            (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) dir (wspec-idx sp) leaves))
            (all-o (if (null objs) nil (append objs (e10-prof-objs e10 (wspec-prof sp)))))
            (wimp (if (s/starts-with name "wasi_") 2 0))
@@ -567,8 +571,8 @@
                       (cons cmtl nil)))
               (op-ok (and (fx= (at cmtl 0) 0) (fx= (at (car e10b) 0) 0)))
               (wt (build-wt dir "a64" "aarch64-none" ""))
-              (op-objs (append (cdr fsb) (list (car wt))))
-              (sp-objs (append op-objs (cdr wt)))
+              (op-objs (append (cdr fsb) (runtime-int wt)))
+              (sp-objs (append (cdr fsb) wt))
               (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)))
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
@@ -590,7 +594,7 @@
               (hosted-res (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000)))
               (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
-                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view+tok+whisper): "
+                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view+tok+xxh64+whisper): "
                                (cat (str op-so-sz) " bytes (stripped .so)")))
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))
@@ -743,8 +747,8 @@
          (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag t))
          (cop (car fsb))
          (wt (build-wt dir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min))
-         (op-objs (append (cdr fsb) (list (car wt))))
-         (sp-objs (append op-objs (cdr wt)))
+         (op-objs (append (cdr fsb) (runtime-int wt)))
+         (sp-objs (append (cdr fsb) wt))
          (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
          (cap (if (fx= (at cop 0) 0)
                 (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
@@ -938,8 +942,8 @@
                        (build-fs-leaf-obj "lib/ml_mobile/jni_native.aln" "xa-mlm-jni-src" "aarch64-none"
                                           "elf64" "macos" "14.0" jni-native) (car fsb)))
                 (wt (build-wt dir "android" "aarch64-none" ""))
-                (op-objs (append (cdr fsb) (list (car wt) jni-native)))
-                (sp-objs (append op-objs (cdr wt)))
+                (op-objs (append (cdr fsb) (append (runtime-int wt) (list jni-native))))
+                (sp-objs (append (cdr fsb) (append wt (list jni-native))))
                 (e10b (if (fx= (at cop 0) 0)
                         (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "and" nil)
                         (cons cop nil)))

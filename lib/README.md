@@ -1399,6 +1399,7 @@ floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!f
   [`ml_mobile_host_native`](ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
   packing, unified hex codec, handle-table ABA, admission-ledger/options/slab-align/pool-init helpers, sysfs path
   formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),
+  [`ml_mobile_xxh64_native`](ml_mobile_xxh64_native.aln) (`xxh64_native.o`: streaming package and KV hashes),
   [`ml_mobile_tok_native`](ml_mobile_tok_native.aln) (`tok_native.o`: tokenizer validation, trie and BPE),
   [`ml_mobile_whisper_native`](ml_mobile_whisper_native.aln) (`whisper_native.o`: META, grammar and timestamp masks),
   and [`ml_mobile_metal_native`](ml_mobile_metal_native.aln) (`metal_e3_native.o` portable stats/footprint/argmax and

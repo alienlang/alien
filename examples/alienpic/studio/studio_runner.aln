@@ -151,9 +151,14 @@
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
                             "--file" "lib/ml_mobile_tok_native.aln" "--quoted-def" "xa-mlm-tok-e9-src"
                             "--out-obj" tok)))
-                (lrc (if (= (+ vr lr tr (car r1) (car r2) r3) 0)
+                (xxh (cat odir "/xxh64_native.o"))
+                (xr (run "Build Wasm32 streaming XXH64"
+                      (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
+                            "--file" "lib/ml_mobile_xxh64_native.aln" "--quoted-def" "xa-mlm-xxh64-e11-src"
+                            "--out-obj" xxh)))
+                (lrc (if (= (+ vr lr tr xr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
-                         (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760" view layout tok
+                         (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760" view layout tok xxh
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                                        "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                                        "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
@@ -472,6 +477,7 @@
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (view (cat dir "/ampk_view_s.o"))
              (e10-sc (cat dir "/mlm_e10_scalar.o")) (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (tok (cat dir "/tok_native.o"))
+             (xxh (cat dir "/xxh64_native.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/emit_bytecode.aln"
@@ -483,7 +489,8 @@
                                   (list "metal_e3.o" "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
                                   (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
                                   (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view)
-                                  (list "tok_native.o" "lib/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok))
+                                  (list "tok_native.o" "lib/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
+                                  (list "xxh64_native.o" "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)
                             (list (list "scalar.o" "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" e10-sc)
@@ -499,7 +506,7 @@
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                          "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
-                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 view tok
+                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 view tok xxh
                                          e10-sc e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))

@@ -199,7 +199,7 @@
   (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln"
         "lib/ml_mobile_math_native.aln" "lib/ml_mobile_sample_native.aln"
         "lib/ml_mobile_scalar_native.aln" "lib/ml_mobile_vision_native.aln"
-        "lib/ml_mobile_whisper_native.aln" "lib/ml_mobile_tok_native.aln"))
+        "lib/ml_mobile_whisper_native.aln" "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_xxh64_native.aln"))
 
 ;; The pure suite: every lib/ml_mobile module, flat freestanding leaves, and bench/ml_mobile/bench_*.aln.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
@@ -233,7 +233,8 @@
            (is-mtl (equal m "lib/ml_mobile/metal_native.aln"))
            (is-h3 (equal m "lib/ml_mobile_host_native.aln"))
            (is-m3 (equal m "lib/ml_mobile_metal_native.aln"))
-           (wt (cond ((equal m "lib/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
+           (wt (cond ((equal m "lib/ml_mobile_xxh64_native.aln") "xa-mlm-xxh64-e11-src")
+                     ((equal m "lib/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
                      ((equal m "lib/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
            (fp (cond ((equal m "lib/ml_mobile_math_native.aln") "xa-mlm-math-e10-src")
                      ((equal m "lib/ml_mobile_sample_native.aln") "xa-mlm-sample-e10-src")
