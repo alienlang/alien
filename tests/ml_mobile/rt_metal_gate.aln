@@ -2,7 +2,8 @@
 ;;;
 ;;; Every expectation comes from an abstract scenario in unbounded integers, never from the bytes under test:
 ;;;   - ampk_mtl_plan_gate against an op cost table, with exact-size heap buffers for Valgrind;
-;;;   - ampk_open_layout against independent region extents and native budget arithmetic;
+;;;   - ampk_open_layout against independent region extents and native and Wasm budget arithmetic;
+;;;   - program indexing and staged Wasm reads against concrete byte ranges;
 ;;;   - ampk_open_admit and ampk_open_ledger_set against a map of claimed slots;
 ;;;   - ampk_mtl_str_op against string equality and prefix tests, over all short strings;
 ;;;   - ml_mobile.metal_qual against a search for a device name that two rows both match.
@@ -16,6 +17,9 @@
    (eff i64) (s0 i64) (sc i64) (r4 u64) (r5 u64) (w u64)) -> i64)
 (extern-c c-layout "ampk_open_layout"
   ((l c-ptr) (ll i64) (s c-ptr) (sl i64) (m c-ptr) (ml i64) (o c-ptr) (ol i64) (b c-ptr) (bl i64)) -> i64)
+(extern-c c-programs "ampk_open_programs" ((p c-ptr) (n i64) (idx c-ptr) (size i64) (kind i64)) -> i64)
+(extern-c c-reads "ampk_open_reads"
+  ((s c-ptr) (n i64) (l c-ptr) (ll i64) (r c-ptr) (rl i64) (dst c-ptr) (dl i64)) -> i64)
 (extern-c c-admit "ampk_open_admit"
   ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
 (extern-c c-set "ampk_open_ledger_set"
@@ -83,13 +87,15 @@
          (r4o (+ r3o (rounded r3 64))) (pool (* nt scratch)) (vo (if (= kind 4) (rounded pool 64) 0))
          (ioff (if ingress (+ vo (rounded ws 64)) 0))
          (r4 (cond (ingress (+ ioff image)) ((= kind 4) (+ vo ws)) (t pool)))
-         (r5o (rounded (+ r4o r4) 65536)) (slab (+ r5o copy)) (owned (+ slab 65536 (* (- nt 1) stack)))
-         (meas (+ 131072 (* nt 16384) (/ (rounded (+ slab mapped) 512) 512))) (total (+ owned meas))
+         (r5o (rounded (+ r4o r4) 65536)) (slab (+ r5o copy)) (init (* wasm 8388608))
+         (owned (if (= wasm 1) (+ slab init) (+ slab 65536 (* (- nt 1) stack))))
+         (meas (if (= wasm 1) 0 (+ 131072 (* nt 16384) (/ (rounded (+ slab mapped) 512) 512))))
+         (total (+ owned meas))
          (cg (+ total mapped)) (mg (larger margin (larger 33554432 (/ total 20))))
          (eff (+ ctx (* 4294967296 nt))) (bad (and ingress (> side 4096))))
     (ffi-memset l 0 296)
     (ffi-memset b 255 88)
-    (sizes-put s 0 (list meta ten w plan mp tok base scratch work idx ws wasm stack))
+    (sizes-put s 0 (list meta ten w plan mp tok base scratch work idx ws init stack))
     (put32 m 0 (list (cons 0 kind) (cons 36 layers) (cons 56 heads) (cons 60 hd) (cons 68 max-c) (cons 76 fmt)
                      (cons 164 merges) (cons 168 special) (cons 172 max-t)))
     (ffi-write-u64 m 8 static)
@@ -97,11 +103,13 @@
     (ffi-write-u64 o 24 margin)
     (let ((rc (c-layout l 296 s 104 m 176 o 44 b 88)))
       (cond (bad (= rc 3))
+            ((and (= wasm 1) (> total 4294901760)) (and (= rc 6) (= (ffi-read-u64 b 0) 18446744073709551615)))
             ((>= cg 281474976710656) (and (= rc 5) (= (ffi-read-u64 b 0) 18446744073709551615)))
             (t (and (= rc 0)
                     (words-match l 0 (list 0 r0 gpu r0 r1 r2o static r3o r3 r4o r4 r5o copy slab scratch row head kv
                                            (* 2 kv) wo work ro rank tr trie vi idx 0 to po mo ko ioff image vo ws eff))
-                    (words-match b 0 (list total owned meas cg mg slab stack mapped eff 0 0))))))))
+                    (words-match b 0 (list total owned meas cg mg slab (if (= wasm 1) 0 stack) mapped eff init
+                                           (* wasm stack)))))))))
 
 ;; Walk the fixture space in constant stack and reuse five disjoint blocks.
 (def- layouts ((i i64) (l int) (s int) (m int) (o int) (b int)) -> bool !ffi
@@ -121,7 +129,10 @@
        (= (c-layout l 296 s 104 m 176 o 44 b 87) 5)
        (progn (ffi-write-u64 s 96 281474976710656) (= (c-layout l 296 s 104 m 176 o 44 b 88) 5))
        (= (c-layout l 296 s 104 m 176 o 44 0 0) 0)
-       (progn (ffi-write-u64 s 16 281474976579584) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))
+       (progn (ffi-write-u64 s 96 65536) (ffi-write-u64 s 88 4294770688) (= (c-layout l 296 s 104 m 176 o 44 b 88) 0))
+       (= (ffi-read-u64 b 0) 4294901760)
+       (progn (ffi-write-u64 s 88 18446744073709551615) (= (c-layout l 296 s 104 m 176 o 44 b 88) 6))
+       (progn (ffi-write-u64 s 88 0) (ffi-write-u64 s 16 281474976579584) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))
        (progn (ffi-write-u64 s 16 281474976579583) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))
        (progn (ffi-write-u64 s 16 281474976514048) (= (c-layout l 296 s 104 m 176 o 44 0 0) 0))
        (progn (ffi-write-u64 s 0 18446744073709551615) (= (c-layout l 296 s 104 m 176 o 44 0 0) 4))))
@@ -135,6 +146,53 @@
     (fc/xfree m)
     (fc/xfree o)
     (fc/xfree b)
+    ok))
+
+;; Unordered programs, duplicate STEP (last wins), zero and unknown ids, then missing required counts.
+(def- programs-ok ((p int) (idx int)) -> bool !ffi
+  (sizes-put p 0 (list 7 0 0 31 4 41 2 21 1 11 5 51 3 31 1 12))
+  (put32 p 0 (list (cons 36 40) (cons 52 20) (cons 84 50) (cons 100 30) (cons 116 10)))
+  (and (= (c-programs p 15 idx 32 1) 0) (= (c-programs p 128 idx 31 1) 0) (= (c-programs p 127 idx 32 1) 0)
+       (= (c-programs p 128 idx 32 2) 1)
+       (words-match idx 0 (list 51539607562 90194313236 133143986206 176093659176))
+       (progn (ffi-write-i32 p 0 3) (= (c-programs p 128 idx 32 2) 0))
+       (words-match idx 0 (list 0 90194313236 0 176093659176))
+       (= (c-programs p 128 idx 32 1) 0) (= (c-programs p 128 idx 32 3) 0) (= (c-programs p 128 idx 32 4) 1)
+       (= (c-programs p 128 idx 32 5) 1)
+       (progn (ffi-write-i32 p 0 4) (ffi-write-i32 p 56 0) (= (c-programs p 128 idx 32 2) 0))
+       (= (c-programs p 128 idx 32 1) 1)))
+
+;; Compare public id/stage, file offset and length separately from the private slab destination.
+(def- read-ok ((r int) (d int) (id i64) (stage i64) (pos int) (n int) (dst int)) -> bool !ffi
+  (and (words-match r (fx+ 8 (fx* 24 id)) (list (+ id (* stage 4294967296)) pos n))
+       (= (ffi-read-u64 d (fx* id 8)) dst)))
+
+;; Include a zero-length optional section, both gap sizes, all destinations and a split weight span.
+(def- reads-ok ((s int) (l int) (r int) (d int)) -> bool !ffi
+  (sizes-put s 0 (list 1 640 520 0 2 1200 16 0 4 1216 32 0 5 1248 48 0 6 1296 64 0
+                       99 1360 16 0 100 1376 0 0 3 65536 67174400 0))
+  (ffi-write-u64 l 24 8192)
+  (ffi-write-u64 l 88 131072)
+  (sizes-put l 216 (list 0 512 768 1024 2048))
+  (and (= (c-reads s 513 l 256 r 3080 d 1024) 0) (= (c-reads s 256 l 255 r 3080 d 1024) 0)
+       (= (c-reads s 256 l 256 r 3079 d 1024) 0) (= (c-reads s 256 l 256 r 3080 d 1023) 0)
+       (= (c-reads s 256 l 256 r 3080 d 1024) 1) (= (ffi-read-u64 r 0) 21474836490)
+       (read-ok r d 0 1 1152 8 8704) (read-ok r d 1 2 1160 40 0) (read-ok r d 2 1 1200 16 8704)
+       (read-ok r d 3 1 1216 32 8960) (read-ok r d 4 1 1248 48 9216) (read-ok r d 5 1 1296 64 10240)
+       (read-ok r d 6 3 1360 16 0) (read-ok r d 7 2 1376 64160 0)
+       (read-ok r d 8 4 65536 67108864 131072) (read-ok r d 9 4 67174400 65536 67239936)
+       (progn (sizes-put s 0 (list 2 1152 8589934592 0)) (= (c-reads s 32 l 256 r 3080 d 1024) 1))
+       (read-ok r d 127 1 8522826880 67108864 8522834432)
+       (progn (ffi-write-u64 s 16 8589934593) (= (c-reads s 32 l 256 r 3080 d 1024) 0))))
+
+;; Reuse the section and layout scratch blocks for a separate program index probe.
+(def- open-cases () -> bool !ffi
+  (let* ((s (fc/xalloc 512)) (l (fc/xalloc 256)) (r (fc/xalloc 3080)) (d (fc/xalloc 1024))
+         (ok (and (> s 0) (> l 0) (> r 0) (> d 0) (reads-ok s l r d) (programs-ok s l))))
+    (fc/xfree s)
+    (fc/xfree l)
+    (fc/xfree r)
+    (fc/xfree d)
     ok))
 
 ;; One plan op: opcode, flags, two operand views, and two integer operands.
@@ -543,6 +601,7 @@
 ;; Name the first oracle that disagrees.
 (def- first-bad () -> str !ffi
   (cond
+    ((not (open-cases)) "open")
     ((not (layout-cases)) "layout")
     ((not (str-cases)) "string match") ((not (gate-count-limit)) "op count") ((not (gate-cases 40000 1)) "plan gate")
     ((not (ledger-cases)) "ledger") ((not (qual-cases 20000 1)) "table") (t "")))

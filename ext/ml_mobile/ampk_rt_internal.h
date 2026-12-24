@@ -15,6 +15,18 @@
 #include "ampk_validate.h"
 #include "ampk_vision_abi.h"
 enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMPK_STATE_POISONED = 3 };
+#if defined(__GNUC__) || defined(__clang__)
+#define AMPK_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define AMPK_NOINLINE static __attribute__((noinline))
+#else
+#define AMPK_ALWAYS_INLINE static inline
+#define AMPK_NOINLINE static
+#endif
+#if defined(__has_include)
+#define AMPK_HAS_HEADER(h) __has_include(h)
+#else
+#define AMPK_HAS_HEADER(h) (__STDC_HOSTED__ == 1)
+#endif
 #define AMPK_BOUNCE_BYTES 65536u
 #define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)
 #define AMPK_MIN_WORKER_STACK 65536u
@@ -53,7 +65,7 @@ struct ampk_model {
     int (*metal_exec_step)(struct ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
     int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
-typedef struct { uint64_t v1, v2, v3, v4, total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
+typedef struct { uint64_t v[4], total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
 void ampk_xxh64_init(ampk_xxh64_state *s);
 void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);
 uint64_t ampk_xxh64_final(const ampk_xxh64_state *s);
@@ -65,13 +77,18 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
 #if !defined(__cplusplus) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile Typed Alien-S assumes little-endian");
 #endif
-AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes, uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
+AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes, uint64_t stack_or_retained, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
 AMPK_INTERNAL int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size, uint8_t *rank_bmp, uint64_t rank_bmp_size, uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
 static inline uint64_t ampk_tok_vocab_idx_bytes(uint32_t arch, uint32_t vocab, uint32_t merges) {
     return (arch == AMPK_ARCH_LLAMA && merges != 0u && vocab != 0u && vocab <= 262144u) ? 4ull * (uint64_t)vocab : 0u;
 }
 AMPK_INTERNAL void ampk_tok_build_vocab_idx(ampk_tok_info *tok, uint8_t *buf, uint64_t buf_sz);
 AMPK_INTERNAL int ampk_init_roles(ampk_model *m, ampk_err *e);
+static inline int ampk_read_once(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n, size_t *got) {
+    *got = 0;
+    return r->read_at ? r->read_at(r->ctx, off, dst, n, got) : r->read_seq(r->ctx, dst, n, got);
+}
+AMPK_INTERNAL int ampk_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n);
 #if defined(__wasm__)
 AMPK_INTERNAL int ampk_wasm_is_open_model(const ampk_model *m);
 #endif

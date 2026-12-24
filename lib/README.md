@@ -1384,8 +1384,10 @@ Opt-in full-stack machine learning extension under `lib/ml/` (with optional nati
 - Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
 - Native FFI bindings & freestanding Typed Alien-S leaves (5): [`ml_mobile.rt`](ml_mobile/rt.aln)
   (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`),
-  [`ml_mobile.open_native`](ml_mobile/open_native.aln) (freestanding Typed Alien-S `--strict-unpriv` Step 4
-  admission fit and Linux `/proc` parsers linked into `libampk.a` as `open_native_fits.o` + `open_native_proc.o`),
+  [`ml_mobile.open_native`](ml_mobile/open_native.aln) (freestanding Typed Alien-S `--strict-unpriv` six-region
+  slab layout, native and Wasm memory budgets, program indexing and staged Wasm read planning. Native builds
+  link the shared leaves, admission ledger and Linux `/proc` parsers into `libampk.a` as `open_native_fits.o`
+  and `open_native_proc.o`),
   [`ml_mobile.metal_native`](ml_mobile/metal_native.aln) (`metal_meta_native.o`),
   [`ml_mobile_host_native`](ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
   packing, unified hex codec, handle-table ABA, admission-ledger/options/slab-align/pool-init helpers, sysfs path

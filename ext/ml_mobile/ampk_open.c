@@ -7,16 +7,7 @@
 #if defined(__clang__) && !defined(__wasm__)
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #endif
-#if !defined(__wasm__)
-#if defined(__has_include)
-#if __has_include(<pthread.h>) && __has_include(<sys/mman.h>)
-#define AMPK_POSIX_OPEN 1
-#endif
-#elif defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1
-#define AMPK_POSIX_OPEN 1
-#endif
-#endif
-#if defined(AMPK_POSIX_OPEN)
+#if !defined(__wasm__) && AMPK_HAS_HEADER(<pthread.h>) && AMPK_HAS_HEADER(<sys/mman.h>)
 #include "ampk_meta_tail.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -29,14 +20,13 @@
 #include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !(defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
 #define AMPK_PHYSICAL_IOS 1
 #include <os/proc.h>
 extern int ampk_apple_is_ios_on_mac(void); /* strong ref so ld64 extracts ampk_apple.m (Section 7.3) */
 static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac(); }
-#endif
-#endif
-#if !defined(AMPK_PHYSICAL_IOS)
+#else
 #define AMPK_PHYSICAL_IOS 0
 #define is_ios_app_on_mac() 0
 #endif
@@ -50,18 +40,6 @@ static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac(); }
 #define AMPK_BASE_STACK (512ull * 1024ull)
 #else
 #define AMPK_BASE_STACK AMPK_MIN_WORKER_STACK
-#endif
-#ifdef PTHREAD_STACK_MIN
-#define AMPK_PTHREAD_MIN ((uint64_t)PTHREAD_STACK_MIN)
-#else
-#define AMPK_PTHREAD_MIN 0ull
-#endif
-#if defined(__GNUC__) || defined(__clang__)
-#define AMPK_ALWAYS_INLINE static inline __attribute__((always_inline))
-#define AMPK_NOINLINE static __attribute__((noinline))
-#else
-#define AMPK_ALWAYS_INLINE static inline
-#define AMPK_NOINLINE static
 #endif
 AMPK_NOINLINE int open_err(ampk_err *e, int code, const char *msg) { return ampk_set_err(e, code, msg); }
 #define open_fmt(e, m) open_err((e), AMPK_ERR_FORMAT, (m))
@@ -208,11 +186,10 @@ typedef struct { int fd; uint64_t size; } fd_reader_ctx;
 static int fd_read_at(void *c, uint64_t o, uint8_t *d, size_t n, size_t *on) { ssize_t r; do { r = pread(((fd_reader_ctx *)c)->fd, d, n, (off_t)o); } while (r < 0 && errno == EINTR); if (r < 0) return -1; *on = (size_t)r; return 0; }
 static int fd_size_fn(void *c, uint64_t *o) { *o = ((fd_reader_ctx *)c)->size; return 0; }
 typedef struct { const ampk_reader *r; uint64_t pos; uint8_t *bounce; } stream_cursor;
-AMPK_ALWAYS_INLINE int reader_read_chunk(const ampk_reader *r, uint64_t p, uint8_t *d, size_t n, size_t *g) { return r->read_at ? r->read_at(r->ctx, p, d, n, g) : r->read_seq(r->ctx, d, n, g); }
 static int cursor_read(stream_cursor *c, uint8_t *dst, uint64_t n) {
     for (uint64_t done = 0u; done < n;) {
         size_t ch = n - done > AMPK_BOUNCE_BYTES ? AMPK_BOUNCE_BYTES : (size_t)(n - done), got = 0u;
-        if (reader_read_chunk(c->r, c->pos, dst + done, ch, &got) || !got || got > ch) return 0;
+        if (ampk_read_once(c->r, c->pos, dst + done, ch, &got) || !got || got > ch) return 0;
         c->pos += got; done += got;
     } return 1;
 }
@@ -234,7 +211,10 @@ static int open_prepare_prefix(stream_cursor *cur, const ampk_open_opts *o, uint
     if (cur->r->size(cur->r->ctx, &p->fsize) || p->fsize < AMPK_PREFIX_BYTES || p->fsize >= (1ull << 40)) return open_fmt(e, is_budget ? "invalid package size" : "invalid package file size");
     if (!cursor_read(cur, prefix, AMPK_PREFIX_BYTES)) return open_fmt(e, "short prefix read");
     ampk_diag diag; if (ampk_validate_prefix(prefix, p->fsize, 0, &p->pi, &diag) != AMPK_OK) return open_fmt(e, "prefix validation failed");
-    long pm = (long)AMPK_PTHREAD_MIN;
+    long pm = 0;
+#ifdef PTHREAD_STACK_MIN
+    pm = (long)PTHREAD_STACK_MIN;
+#endif
     p->sz[0] = ampk_meta32(&p->pi, AMPK_M_MAX_THREADS); p->sz[1] = o ? o->threads : 0u;
     if (!ampk_open_e8_prep_sizing(pm > 0 ? (int64_t)pm : 0, (int64_t)AMPK_BASE_STACK, (int64_t)sizeof(ampk_model), (int64_t)ampk_pool_struct_bytes(2u), p->sz, 16))
         return open_err(e, AMPK_ERR_MEMORY, "invalid host stack or region sizing");
@@ -297,7 +277,7 @@ static int open_load_weights_and_eof(ampk_model *m, stream_cursor *cur, int map_
     }
     if ((zrc = cursor_skip_zero_to(cur, fsize, "non-zero end gap", e)) != AMPK_OK) return zrc;
     uint8_t eb = 0u; size_t en = 0u;
-    if (reader_read_chunk(cur->r, fsize, &eb, 1u, &en) || en) return open_fmt(e, "trailing bytes past file size");
+    if (ampk_read_once(cur->r, fsize, &eb, 1u, &en) || en) return open_fmt(e, "trailing bytes past file size");
     return (map_fd >= 0 && !fd_size_matches(map_fd, fsize)) ? open_fmt(e, "file size changed during open") : AMPK_OK;
 }
 static inline int open_step9_metal(ampk_model *m, int adm, int req, uint32_t s4r, const ampk_metal_qual_entry *qe, const ampk_budget_info *cbi, const ampk_budget_info *mbi, ampk_err *e) {

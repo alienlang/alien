@@ -272,6 +272,76 @@
          (print-err (cat "[FAIL] wasm protocol + E2E under " (cat name (cat ": " msg))))
          1)))))
 
+;; Rebuild just the host adapter and reuse the exact production SIMD link for each protocol fault.
+(def- open-faults () -> (list (pair str str))
+  (list (cons "WASM_MODEL_BYTES, ampk_wasm_retained_bytes(), &lay, out"
+              "4294901760ull, ampk_wasm_retained_bytes(), &lay, out")
+        (cons "ampk_wasm_retained_bytes(), &lay, out" "0, &lay, out")
+        (cons "b.total_bytes > o->memory_ceiling" "b.total_bytes < o->memory_ceiling")
+        (cons "pi.count * sizeof(ampk_section)" "0")
+        (cons "sizeof(g_pending.dst)" "1023")
+        (cons "*out_reads = g_pending.reads;" "out_reads->count = 0;")
+        (cons "g_pending.dst[request]" "g_pending.slab_bytes")
+        (cons "*cursor += len;" "*cursor += len - 1;")
+        (cons "if (gen == g_pending.gen)" "if (gen != g_pending.gen)")))
+
+;; Keep the unmutated objects in their original order.
+(def- replace-host ((objs (list str)) (obj str)) -> (list str)
+  (cond ((null objs) (error "missing wasm host object"))
+        ((s/ends-with (car objs) "/s_ampk_wasm.c.o") (cons obj (cdr objs)))
+        (t (cons (car objs) (replace-host (cdr objs) obj)))))
+
+;; Link one ampk_wasm.c mutant into the production SIMD objects and run it in a child; a build error is returned as is.
+(def- open-run ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (shim str)
+                (m (pair str str))) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/fault.c")) (ws (cat dir "/fault.wasm"))
+         (text (tc/mutate-source (read-file "ext/ml_mobile/ampk_wasm.c") (car m) (cdr m)))
+         (_ (write-file src (or text (error (cat "wasm mutation drift: " (car m))))))
+         (fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
+         (cs (compile-spec cl (list (cons src "-Oz")) fl nil dir "mut" nil))
+         (link (or (cdr cs) (sh/exec-cmd (cons ld (append base (append (list "-o" ws)
+                                                     (replace-host objs (car (car cs)))))) ""))))
+    (if (fx= (at link 0) 0) (sh/exec-cmd (append (list (car (sys-argv)) "--protocol" shim ws) args) "") link)))
+
+;; A kill needs a clean engine and a protocol mismatch (child exit 1). Link errors, faults and traps never count.
+(def- open-killed-p ((r (vec any))) -> bool
+  (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] wasm_protocol:") (not (s/contains (at r 2) "RuntimeError"))))
+
+;; Require every caller mutant to be killed under the real driver.
+(def- kill-open ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str))
+                 (ms (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms) (progn (print (cat "[PASS] wasm open: " (str (len (open-faults))) " caller mutants killed")) 0)
+    (let* ((m (car ms)) (r (open-run cl ld dir base objs args (input-of "driver") m)))
+      (if (open-killed-p r)
+        (kill-open cl ld dir base objs args (cdr ms))
+        (progn (print-err (cat "[FAIL] wasm mutant not killed: " (car m) "\n" (at r 2) (at r 1))) 1)))))
+
+;; Byte-identical mutant under each engine, as (label, child exit, script; nil is the real driver). Only exit 1 kills.
+(def- gate-canaries () -> (list (vec any))
+  (let ((bad "process.stdin.once('data',()=>process.stdout.write('[7,0]\\n'));"))
+    (list (vec "unmutated module" 0 nil)
+          (vec "engine exit 73" 3 "process.exit(73);")
+          (vec "mismatch then exit 73" 3 (cat bad "process.stdin.on('end',()=>{process.exitCode=73});"))
+          (vec "mismatch, clean exit (control)" 1 bad)
+          (vec "EOF, exit 0" 3 "process.stdin.once('data',()=>process.exit(0));")
+          (vec "malformed reply" 3 "process.stdin.once('data',()=>process.stdout.write('[0\\n'));")
+          (vec "broken pipe" 3 (cat "const fs=require('fs');fs.readSync(0,Buffer.alloc(4096));fs.closeSync(0);"
+                                    "fs.writeSync(1,'[0,null]\\n');")))))
+
+;; The gate must classify every canary exactly, and the unmutated build must equal the shipping module.
+(def- check-canaries ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (ws str)
+                      (cs (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs)
+    (progn (print (cat "[PASS] wasm open: " (str (len (gate-canaries))) " kill-gate canaries")) 0)
+    (let* ((c (car cs)) (want (at c 1)) (js (cat dir "/canary.cjs"))
+           (_ (if (null (at c 2)) t (write-file js (at c 2))))
+           (same (cons "if (gen == g_pending.gen)" "if (gen == g_pending.gen)"))
+           (r (open-run cl ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
+      (if (and (fx= (at r 0) want) (equal (open-killed-p r) (fx= want 1))
+               (equal (read-file (cat dir "/fault.wasm")) (read-file ws)))
+        (check-canaries cl ld dir base objs args ws (cdr cs))
+        (progn (print-err (cat "[FAIL] wasm kill-gate canary " (at c 0) ": exit " (str (at r 0)) "\n" (at r 2))) 1)))))
+
 ;; Verify browser loader and timing page exist and contain required Wave 3 symbols.
 (def- check-artifacts () -> i64 (!io !fs-ro)
   (let* ((ld (read-file (input-of "loader")))
@@ -284,10 +354,22 @@
       (progn (print "[PASS] wasm artifacts: ampk_wasm_loader.js and examples/ml_mobile/web/timing.html verified") 0)
       (progn (print-err "[FAIL] wasm artifacts missing required Wave 3 loader/timing markers") 1))))
 
-;; Entry point.
+;; One driver and module set in a child: exit 0 pass, 1 protocol mismatch, 3 engine or transport fault.
+(def- protocol-child ((a (list str))) -> i64 (!io !fs-ro !exec !try)
+  (let ((res (wpt/run-wasm-protocol (or (sh/which "node") "node") (nth 0 a) (input-of "loader") (nth 1 a)
+                                    (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a))))
+    (if (or (fx= (car res) 0) (fx= (car res) 2)) 0 (progn (print-err (cdr res)) (car res)))))
+
+;; Run the protocol in a child process for exact-exit mutation checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
-         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx= (len args) 9) (equal (car args) "--protocol"))
+      (protocol-child (cdr args))
+      (suite args))))
+
+;; Build the three tiers and check the unmodified protocol before running caller mutations.
+(def- suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-wasm" (car rest)))
          (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_mk (sh/mkdir-p dir))
@@ -354,7 +436,13 @@
                                  (progn (print-err (cat "[FAIL] wasm loader _writeOpts order: " (at r 2))) 1)))))
                      (f-nd (run-js-engine "node" nd ws wr ww (cdr l-res) (cdr nh) vp ep))
                      (f-bn (run-js-engine "bun" (sh/which "bun") ws wr ww (cdr l-res) (cdr nh) vp ep))
-                     (tot (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn))))
+                     (mut (if (or (null nd) (not (fx= (tc/fails-of f-nd) 0)))
+                            (tc/skip "wasm caller mutants: passing Node protocol required")
+                            (let* ((base (append lbase (wasm-exports)))
+                                   (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
+                                   (gate (check-canaries cl ld dir base s-objs margs ws (gate-canaries))))
+                              (if (fx= gate 0) (kill-open cl ld dir base s-objs margs (open-faults)) gate))))
+                     (tot (fx+ mut (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
                      (fails (tc/fails-of tot))
                      (skips (tc/skips-of tot)))
                 (cond

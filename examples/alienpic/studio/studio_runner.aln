@@ -122,7 +122,7 @@
                 (layout (cat odir "/layout.o"))
                 (lr (run "Build Wasm32 slab layout"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile/open_native.aln" "--quoted-def" "xa-mlm-layout-src"
+                            "--file" "lib/ml_mobile/open_native.aln" "--quoted-def" "xa-mlm-wasm-src"
                             "--out-obj" layout)))
                 (lrc (if (= (+ vr lr (car r1) (car r2)) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"

@@ -468,7 +468,8 @@
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
     (let* ((obj (cat dir "/layout-" tgt ".o"))
            (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "-Os" "--target" tgt
-                                 "--file" src "--quoted-def" "xa-mlm-layout-src"
+                                 "--file" src "--quoted-def"
+                                 (if (equal tgt "wasm32-none") "xa-mlm-wasm-src" "xa-mlm-layout-src")
                                  "--out-obj" obj) "")))
       (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
