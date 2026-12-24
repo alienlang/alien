@@ -327,13 +327,15 @@
   (rem(- cap off)chunk(if(> rem 262144)262144 rem)rc(sys read fd(+ m off)chunk))(if(== rc -4)(continue))($x11(
   < rc 0)(set! err 1)(break))(if(== rc 0)(break))($x23 off rc)))($x11(!= err 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m cap)(sys-void close fd)(if(== err 2)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_rf_toolarge\"))(if(== err 3)(call-void\"rt_sandbox_mem_err\")(call-void\"rt_w1s_io_err\")))(ret(nil)))($x45(+ tc 65520)0 0)(sys-void close fd)(let((s val(call\"rt_w1s_str_from_buf\"m off)))($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap m cap)(ret s))))))")))
 
-;; Builds the shared Apple PAL stat copy block for `rt_w1s_stat_fd` and `rt_w1s_stat_path`.
-(def- xa-air-rt-w1s-apple-stat-arm (call-expr)
-  (xa-air-rt-tmpl-s1 '(apple
+;; Builds the `(impl ...)` arm for `os` (`apple` or `windows`) that unpacks the 48-byte PAL
+;; stat struct written by `call-expr` into the 40-byte out buffer of the two `rt_w1s_stat_*`
+;; routines.
+(def- xa-air-rt-w1s-pal-stat-arm (os call-expr)
+  (xa-air-rt-tmpl-s2 '($__1
                   (let* ((ps ptr (alloca 48)) (rc i64 $__0)) (if (!= rc 0) (ret rc))
                     (store i64 out 0 (zext i64 (load i32 ps 0))) (store i64 out 8 (load i64 ps 8))
                     (store i64 out 16 (load i64 ps 16)) (store i64 out 24 (load i64 ps 32))
-                    (store i64 out 32 (load i64 ps 40)) (ret 0))) '$__0 call-expr))
+                    (store i64 out 32 (load i64 ps 40)) (ret 0))) '($__0 $__1) call-expr os))
 
 ;; Builds `rt_b_write_file` / `rt_b_append_file` from `(list rname oflags-binds)`.
 (def- xa-air-rt-w1s-write-file-routine (spec)
@@ -414,17 +416,23 @@
                             (and (zext i64 (load i32 buf 16)) 4294967295))))
           (store i64 out 0 mode) (store i64 out 8 (load i64 buf 48)) (store i64 out 16 (load i64 buf 88))
           (store i64 out 24 (load i64 buf 8)) (store i64 out 32 (or (shl maj 32) min)) (ret 0))))
-    (xa-air-rt-tmpl-s1 '(routine "rt_w1s_stat_fd" ((fd i64) (out ptr)) -> (i64) (attrs noguard)
-                  (impl $__0
+    (xa-air-rt-tmpl-s2 '(routine "rt_w1s_stat_fd" ((fd i64) (out ptr)) -> (i64) (attrs noguard)
+                  (impl $__0 $__1
          (portable
            (let ((emp_c i64 (+ (- (val->i64 (data "rt_d_empty")) 2) 16)))
-             (tailcall "rt_w1s_stat_at" fd emp_c 4096 4096 out))))) '$__0 (xa-air-rt-w1s-apple-stat-arm '(call "rt_pal_fstat" fd (ptr->i64 ps))))
-    (xa-air-rt-tmpl-s1 '(routine "rt_w1s_stat_path" ((cpath i64) (nofollow i64) (out ptr)) -> (i64) (attrs noguard)
-                  (impl $__0
+             (tailcall "rt_w1s_stat_at" fd emp_c 4096 4096 out))))) '($__0 $__1)
+      (xa-air-rt-w1s-pal-stat-arm 'apple '(call "rt_pal_fstat" fd (ptr->i64 ps)))
+      (xa-air-rt-w1s-pal-stat-arm 'windows '(call "rt_pal_fstat" fd (ptr->i64 ps))))
+    (xa-air-rt-tmpl-s2 '(routine "rt_w1s_stat_path" ((cpath i64) (nofollow i64) (out ptr))
+                  -> (i64) (attrs noguard)
+                  (impl $__0 $__1
          (portable
            (let ((stx_fl i64 (if (!= nofollow 0) 2304 2048))
                  (fstat_fl i64 (if (!= nofollow 0) 256 0)))
-             (tailcall "rt_w1s_stat_at" -100 cpath stx_fl fstat_fl out))))) '$__0 (xa-air-rt-w1s-apple-stat-arm '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps))))))
+             (tailcall "rt_w1s_stat_at" -100 cpath stx_fl fstat_fl out))))) '($__0 $__1)
+      (xa-air-rt-w1s-pal-stat-arm 'apple '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps)))
+      (xa-air-rt-w1s-pal-stat-arm 'windows
+        '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps))))))
 
 ;; Part 4 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-04 ()
@@ -668,7 +676,11 @@
          (ret (call "rt_w1s_str_from_buf" buf_i rc))))
     '(routine "rt_b_sys_getcwd" () -> (val) (call-void "rt_w1s_chk_cap" 2)
       (let* ((buf ptr (alloca 4096)) (buf_i i64 (ptr->i64 buf)) (rc i64 (sys getcwd buf_i 4096)))
-         (if (or (< rc 2) (!= (zext i64 (load i8 buf 0)) 47)) (progn (call-void "rt_w1s_io_err") (ret (nil))))
+         ;; Linux reports a detached directory as "(unreachable)..."; Windows paths start with
+         ;; a drive.
+         (impl (windows (if (< rc 2) (progn (call-void "rt_w1s_io_err") (ret (nil)))))
+           (portable (if (or (< rc 2) (!= (zext i64 (load i8 buf 0)) 47))
+               (progn (call-void "rt_w1s_io_err") (ret (nil))))))
          (ret (call "rt_w1s_str_from_buf" buf_i (- rc 1)))))
     '(routine "rt_b_write_stdout" ((s val)) -> (val) (call-void "rt_w1s_chk_cap" 1)
       (let ((ws i64 (val->i64 s))) (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
