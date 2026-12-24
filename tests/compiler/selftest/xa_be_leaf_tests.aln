@@ -1516,13 +1516,13 @@
                "nofix" (list "nofix" "val" (list (list 'range 0 0)) 0 -1))
                "i64v" (list "i64v" "i64" (list "fix" (list 'range 0 0)) 0 -1))
                "bigv" (list "bigv" "val" (list "fix" (list 'range 2000000000000000000 2000000000000000000)) 0 -1)))
-         (_u1 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "z0") vt) 0) "const-fix 0"))
-         (_u2 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "n42") vt) -42) "const-fix -42"))
-         (_u3 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "rng2") vt)) "const-fix non-singleton"))
-         (_u4 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "nofix") vt)) "const-fix missing fix"))
-         (_u5 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "i64v") vt)) "const-fix i64 rejected"))
-         (_u6 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "bigv") vt)) "const-fix out-of-fixnum"))
-         (_u7 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(imm-i 0) vt)) "const-fix non-var"))
+         (_u1 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "z0") nil vt) 0) "const-fix 0"))
+         (_u2 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "n42") nil vt) -42) "const-fix -42"))
+         (_u3 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "rng2") nil vt)) "const-fix non-singleton"))
+         (_u4 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "nofix") nil vt)) "const-fix missing fix"))
+         (_u5 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "i64v") nil vt)) "const-fix i64 rejected"))
+         (_u6 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "bigv") nil vt)) "const-fix out-of-fixnum"))
+         (_u7 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(imm-i 0) nil vt)) "const-fix non-var"))
          ;; 1-block self-loop must be classified cyclic and keep loop-carried f64 l.select unfolded
          (sl-src (cat "(air-module m_sl1\n"
                       "  (func f ((x f64) (lo f64) (k i64)) -> (f64) (attrs (effects) loop-opt)\n"

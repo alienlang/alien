@@ -1771,58 +1771,66 @@
                 (eq (xa-air-r18rf-ult-fold cas rm0 (map) def-m) 'b1-false))
               (t nil))))))))
 
-;; Fused instruction-vector use counter gated by inline 32-bit register mask `wbm` + 512-bit Bloom `bf`; checks `cnt[nw]` only on saturation.
+;; Fused instruction-vector use counter (operands + facts) gated by inline `wbm` + 512-bit Bloom `bf`.
 (def xa-air-opt-cbr-count-insts-bf ((insts vec) (i i64) (n i64) want (wbm i64) (bf i64-vec) (nw i64) (cnt !i64-vec)) -> !i64-vec
   (if (fx>= i n) cnt
-    (let ((args (vec-ref (vec-ref insts i) 3)))
-      (if (not (pairp args)) (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw cnt)
-        (let* ((a0 (car args)) (t1 (cdr args)) (tg0 (if (pairp a0) (car a0) nil)))
-          (if (or (eq tg0 'blk-ref) (eq tg0 'sw-arm))
-            (let (((c0 !i64-vec) (xa-air-opt-cbr-count-ops-bf args want wbm bf nw cnt)))
-              (if (fx<= (i64-vec-ref c0 nw) 0) c0 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c0)))
-            (let (((c1 !i64-vec)
-                   (if (eq tg0 'var)
-                     (let* ((nm (cadr a0))
-                            (k (if (stringp nm)
-                                 (let ((nl (len nm)))
-                                   (if (and (not (fx= wbm -1)) (fx>= nl 2)
-                                            (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
-                                     nil
-                                     (let ((h (if (fx<= nl 0) 0 (fxand (fxxor (fx+ (byte nm (fx- nl 1)) (fxshl (if (fx>= nl 2) (byte nm (fx- nl 2)) 0) 3)) (fx+ (fxshl (byte nm 0) 5) nl)) 511))))
-                                       (if (fx= (fxand (i64-vec-ref bf (fxshr h 5)) (fxshl 1 (fxand h 31))) 0) nil (get want nm)))))
-                                 (get want nm))))
-                       (if (null k) cnt
-                         (let ((old (i64-vec-ref cnt k)))
-                           (cond ((fx>= old 2) cnt)
-                                 ((fx= old 1) (let ((rn (fx- (i64-vec-ref cnt nw) 1))) (i64-vec-set (i64-vec-set cnt k 2) nw rn)))
-                                 (t (i64-vec-set cnt k 1)))))) cnt)))
-              (cond
-                ((null t1) (if (fx<= (i64-vec-ref c1 nw) 0) c1 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c1)))
-                (t
-                 (let* ((a1 (car t1)) (t2 (cdr t1)) (tg1 (if (pairp a1) (car a1) nil)))
-                   (if (or (eq tg1 'blk-ref) (eq tg1 'sw-arm))
-                     (let (((c2 !i64-vec) (xa-air-opt-cbr-count-ops-bf t1 want wbm bf nw c1)))
-                       (if (fx<= (i64-vec-ref c2 nw) 0) c2 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c2)))
-                     (let (((c2 !i64-vec)
-                            (if (eq tg1 'var)
-                              (let* ((nm (cadr a1))
-                                     (k (if (stringp nm)
-                                          (let ((nl (len nm)))
-                                            (if (and (not (fx= wbm -1)) (fx>= nl 2)
-                                                     (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
-                                              nil
-                                              (let ((h (if (fx<= nl 0) 0 (fxand (fxxor (fx+ (byte nm (fx- nl 1)) (fxshl (if (fx>= nl 2) (byte nm (fx- nl 2)) 0) 3)) (fx+ (fxshl (byte nm 0) 5) nl)) 511))))
-                                                (if (fx= (fxand (i64-vec-ref bf (fxshr h 5)) (fxshl 1 (fxand h 31))) 0) nil (get want nm)))))
-                                          (get want nm))))
-                                (if (null k) c1
-                                  (let ((old (i64-vec-ref c1 k)))
-                                    (cond ((fx>= old 2) c1)
-                                          ((fx= old 1) (let ((rn (fx- (i64-vec-ref c1 nw) 1))) (i64-vec-set (i64-vec-set c1 k 2) nw rn)))
-                                          (t (i64-vec-set c1 k 1)))))) c1)))
-                       (if (null t2)
-                         (if (fx<= (i64-vec-ref c2 nw) 0) c2 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c2))
-                         (let (((c3 !i64-vec) (xa-air-opt-cbr-count-ops-bf t2 want wbm bf nw c2)))
-                           (if (fx<= (i64-vec-ref c3 nw) 0) c3 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c3))))))))))))))))
+    (let* ((ins (vec-ref insts i)) (fs (vec-ref ins 4))
+           ((cf !i64-vec)
+            (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) cnt
+              (let ((fwl (xa-air-opt-l-cbr-facts-wl fs nil)))
+                (if (null fwl) cnt (xa-air-opt-cbr-count-ops-bf fwl want wbm bf nw cnt)))))
+           (args (vec-ref ins 3)))
+      (cond
+        ((fx<= (i64-vec-ref cf nw) 0) cf)
+        ((not (pairp args)) (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw cf))
+        (t
+         (let* ((a0 (car args)) (t1 (cdr args)) (tg0 (if (pairp a0) (car a0) nil)))
+           (if (or (eq tg0 'blk-ref) (eq tg0 'sw-arm) (eq tg0 'imm-fact))
+             (let (((c0 !i64-vec) (xa-air-opt-cbr-count-ops-bf args want wbm bf nw cf)))
+               (if (fx<= (i64-vec-ref c0 nw) 0) c0 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c0)))
+             (let (((c1 !i64-vec)
+                    (if (eq tg0 'var)
+                      (let* ((nm (cadr a0))
+                             (k (if (stringp nm)
+                                  (let ((nl (len nm)))
+                                    (if (and (not (fx= wbm -1)) (fx>= nl 2)
+                                             (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
+                                      nil
+                                      (let ((h (if (fx<= nl 0) 0 (fxand (fxxor (fx+ (byte nm (fx- nl 1)) (fxshl (if (fx>= nl 2) (byte nm (fx- nl 2)) 0) 3)) (fx+ (fxshl (byte nm 0) 5) nl)) 511))))
+                                        (if (fx= (fxand (i64-vec-ref bf (fxshr h 5)) (fxshl 1 (fxand h 31))) 0) nil (get want nm)))))
+                                  (get want nm))))
+                        (if (null k) cf
+                          (let ((old (i64-vec-ref cf k)))
+                            (cond ((fx>= old 2) cf)
+                                  ((fx= old 1) (let ((rn (fx- (i64-vec-ref cf nw) 1))) (i64-vec-set (i64-vec-set cf k 2) nw rn)))
+                                  (t (i64-vec-set cf k 1)))))) cf)))
+               (cond
+                 ((null t1) (if (fx<= (i64-vec-ref c1 nw) 0) c1 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c1)))
+                 (t
+                  (let* ((a1 (car t1)) (t2 (cdr t1)) (tg1 (if (pairp a1) (car a1) nil)))
+                    (if (or (eq tg1 'blk-ref) (eq tg1 'sw-arm) (eq tg1 'imm-fact))
+                      (let (((c2 !i64-vec) (xa-air-opt-cbr-count-ops-bf t1 want wbm bf nw c1)))
+                        (if (fx<= (i64-vec-ref c2 nw) 0) c2 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c2)))
+                      (let (((c2 !i64-vec)
+                             (if (eq tg1 'var)
+                               (let* ((nm (cadr a1))
+                                      (k (if (stringp nm)
+                                           (let ((nl (len nm)))
+                                             (if (and (not (fx= wbm -1)) (fx>= nl 2)
+                                                      (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
+                                               nil
+                                               (let ((h (if (fx<= nl 0) 0 (fxand (fxxor (fx+ (byte nm (fx- nl 1)) (fxshl (if (fx>= nl 2) (byte nm (fx- nl 2)) 0) 3)) (fx+ (fxshl (byte nm 0) 5) nl)) 511))))
+                                                 (if (fx= (fxand (i64-vec-ref bf (fxshr h 5)) (fxshl 1 (fxand h 31))) 0) nil (get want nm)))))
+                                           (get want nm))))
+                                 (if (null k) c1
+                                   (let ((old (i64-vec-ref c1 k)))
+                                     (cond ((fx>= old 2) c1)
+                                           ((fx= old 1) (let ((rn (fx- (i64-vec-ref c1 nw) 1))) (i64-vec-set (i64-vec-set c1 k 2) nw rn)))
+                                           (t (i64-vec-set c1 k 1)))))) c1)))
+                        (if (null t2)
+                          (if (fx<= (i64-vec-ref c2 nw) 0) c2 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c2))
+                          (let (((c3 !i64-vec) (xa-air-opt-cbr-count-ops-bf t2 want wbm bf nw c2)))
+                            (if (fx<= (i64-vec-ref c3 nw) 0) c3 (xa-air-opt-cbr-count-insts-bf insts (fx+ i 1) n want wbm bf nw c3)))))))))))))))))
 
 ;; Emits the vector body for an `i32t` postorder op list: returns `(list res nil nil ms)`.
 (def xa-air-opt-lv-i32t-body (ops mdst msrcs ramp vscs xv iv off vty ms env iv-v last fx)

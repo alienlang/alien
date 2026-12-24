@@ -1903,10 +1903,11 @@
          not-b1-m def-m (put subst d0 (list 'imm-i both-res)) (list (put fit61-m d0 t) alloc-m fstore1)
          tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t))
       ((not (null add0-op))
-       (let ((cr (xa-air-opt-l-copy-to-op d0 add0-op "i64" valtbl tag0-m ci64-m def-m fit61-m subst)))
+       (let* ((cr (xa-air-opt-l-copy-to-op d0 add0-op "i64" valtbl tag0-m ci64-m def-m fit61-m subst))
+              (cc (or chg (xa-air-opt-l-sr-cp-chg-p insts i ins cr subst))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
            (nth 1 cr) (nth 2 cr) (put cb1-m d1 'false) not-b1-m (nth 3 cr) (nth 0 cr)
-           (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
+           (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg cc) cc)))
       (t
        (let* ((t0-a (xa-air-opt-l-op-tag0-p a0 tag0-m))
               (t0-b (xa-air-opt-l-op-tag0-p a1 tag0-m))
@@ -1964,8 +1965,7 @@
 (def xa-air-opt-l-hconst-fix (opnd valtbl blocks)
   (if (not (and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks))))
     nil
-    (let* ((site (xa-air-opt-licm-site (xa-air-v-op-arg1 opnd) valtbl blocks))
-           (dins (if (null site) nil (nth 1 site))))
+    (let ((dins (xa-air-opt-def-inst0 (xa-air-v-op-arg1 opnd) blocks valtbl)))
       (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "h.const"))
         (let ((da (xa-air-inst-args dins)))
           (if (and (pairp da) (eq (xa-air-v-op-tag (car da)) 'imm-i)
@@ -1999,7 +1999,7 @@
                  ((not (null kv0)) kv0)
                  ((and (eq (xa-air-v-op-tag eop) 'var)
                        (xa-air-opt-l-val-has-fix-p eop (vec-ref fx 2) (vec-ref fx 0)))
-                  (xa-air-opt-l-range-singleton (xa-air-v-val-facts (xa-air-v-op-arg1 eop) (vec-ref fx 2))))
+                  (xa-air-opt-l-range-singleton (xa-air-opt-val-owned-facts (xa-air-v-op-arg1 eop) (vec-ref fx 0) (vec-ref fx 2))))
                  (t nil))))
         (if (null kv) nil (* kv 8))))))
 ;; Find the `idx`-th argument on the first `blk-ref` in `ops` targeting `hnm`, else nil.

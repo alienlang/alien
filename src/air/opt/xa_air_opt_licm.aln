@@ -2184,9 +2184,8 @@
                                                        (eq (xa-air-v-op-tag (nth 1 as1)) 'blk-ref)
                                                        (equal (xa-air-v-op-arg1 (nth 1 as1)) jnm))))))))))))))
       (if ok t (xa-air-ni-has-cand-br-p blocks (fx+ b 1) nb blkidx)))))
-;; Fast CFG + constant-branch cleanup between rounds of multi-round passes (`r3wg`, `r5ua`):
-;; runs `l-sr` -> `jump-thread` -> `simp-cfg` -> `sc-sr-cascade` -> `prune-unreachable` -> `!map` `dce` -> `coalesce`,
-;; deferring heavy `kb`/`kd`/`dom-prop`/`gvn` to one final `xa-air-opt-l-fn-core` after the round loop converges.
+;; Fast CFG + constant-branch cleanup between rounds of multi-round passes (`r3wg`, `r5ua`), deferring the heavy
+;; `kb`/`kd`/`dom-prop`/`gvn` passes to one final `xa-air-opt-l-fn-core` after the round loop converges.
 (def xa-air-opt-l-fn-fast-cfg (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn)) (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
          (nb (vec-len blocks0))
@@ -2208,7 +2207,7 @@
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (if (or sr-chg (cdr tr) sc-chg (nth 2 pr) (cdr dr) (cdr cr))
-      (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
+      (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr)))
       fn)))
 ;; Lightweight cleanup for `r3wg-once` inter-round CFG+GVN folding (`dom-prop` + `sr` + `jt` + `simp-cfg` + `gvn` +
 ;; `fuse-diamonds` + `prune` + `!map` `dce` + `post-dce-cascade` + `coalesce`), skipping `kb-f64`/`kb`/`kd`/`sb-pos`/2nd `dom-prop`; non-nil `tk` returns `(list out pk-blks pk-insts)`.
@@ -2245,7 +2244,7 @@
          (pk0 (if tk (xa-air-twin-pk-fold (list fn0 (nth 2 dpt) (nth 3 dpt) fn sr-blks (car tr) (nth 0 sc0) sc-blks (nth 4 gv) (car gv) (car tr1) (car fd) (nth 0 pr) (car dr) (nth 3 pc) (nth 0 pc) (car cr)) (if (eq sc sc0) nil (nth 5 sc))) nil)))
     (xa-air-twin-tk-ret tk pk0 (cond
       ((or sr-chg (cdr tr) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
-       (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc)))
+       (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
       ((cdr cr)
        (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
          (xa-air-fn-effects fn) (xa-air-fn-caps fn) (car cr) valtbl0 (xa-air-fn-valord fn) blkidx0 (xa-air-fn-attrs fn)))

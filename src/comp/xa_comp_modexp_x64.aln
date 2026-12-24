@@ -1641,10 +1641,10 @@
   (if (null eds) t
     (let ((a (cdr (car eds))))
       (and (eq (xa-air-v-op-tag a) 'var)
-           (let* ((v (xa-air-v-op-arg1 a)) (e (xa-air-v-val-entry v valtbl)))
-             (and v (or (equal v q) (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e)))
+           (let ((v (xa-air-v-op-arg1 a)))
+             (and v (or (equal v q) (xa-air-opt-sf-rf60-p (xa-air-uiv2-range v blocks valtbl))
                         (xa-air-opt-sf-vfix60-def-p
-                          (xa-air-opt-licm-def-inst v valtbl blocks) blocks valtbl))
+                          (xa-air-opt-def-inst0 v blocks valtbl) blocks valtbl))
                   (xa-air-opt-sf-vfix60-eds-ok (cdr eds) q blocks valtbl)))))))
 
 ;; Index parameter names and replace each transposed edge list with its proof once.
@@ -1693,8 +1693,8 @@
 ;; Return fit60 and the updated join cache (valid only for the original blocks).
 (def- xa-air-opt-sf-vfix60-p (q blocks valtbl inst-tgts inc-m jc)
   (let ((e (xa-air-v-val-entry q valtbl)))
-    (if (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e))) (cons t jc)
-      (let ((ins (xa-air-opt-licm-def-inst q valtbl blocks)))
+    (if (xa-air-opt-sf-rf60-p (xa-air-uiv2-range q blocks valtbl)) (cons t jc)
+      (let ((ins (xa-air-opt-def-inst0 q blocks valtbl)))
         (if ins (cons (xa-air-opt-sf-vfix60-def-p ins blocks valtbl) jc)
           (xa-air-opt-sf-vfix60-join q e blocks valtbl inst-tgts inc-m jc))))))
 

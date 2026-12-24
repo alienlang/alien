@@ -1270,7 +1270,7 @@
 ;;; ============================================================================
 
 ;; True when `i64` instruction `(op args)` produces a provably non-negative (`>= 0`) signed 64-bit result.
-(def xa-air-opt-sf-inst-ge0-p (op args valtbl ge0-m fit60-m) -> bool
+(def xa-air-opt-sf-inst-ge0-p (op args blocks valtbl ge0-m fit60-m) -> bool
   (cond
     ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")) t)
     ((and (equal op "l.zext") (pairp args))
@@ -1291,7 +1291,7 @@
           (eq (get ge0-m (xa-air-v-op-arg1 (nth 0 args))) t) (eq (get ge0-m (xa-air-v-op-arg1 (nth 1 args))) t)
           (has fit60-m (xa-air-v-op-arg1 (nth 0 args))) (has fit60-m (xa-air-v-op-arg1 (nth 1 args))))
      t)
-    ((and (equal op "l.load") (xa-air-opt-licm-vec-len-args-p args valtbl)) t)
+    ((and (equal op "l.load") (xa-air-opt-l-len-load-owned-p args blocks valtbl)) t)
     (t nil)))
 
 ;; Mark `av` as `'lo58` (`>= -2^58`) on `(l.ge av bv)` / `(l.le bv av)` when `bv` is in `f60` (safe for `av - 1..64` -> `fit61`).
@@ -1309,14 +1309,12 @@
 ;; True when `d0` is a non-negative `len` load or validated clamping `select(uge len K, sub len K, 0)` upper bound.
 (def xa-air-opt-sf-is-len-p (op args blocks valtbl len-m) -> bool
   (cond
-    ((and (equal op "l.load") (xa-air-opt-licm-vec-len-args-p args valtbl)) t)
+    ((and (equal op "l.load") (xa-air-opt-l-len-load-owned-p args blocks valtbl)) t)
     ((and (equal op "l.select") (fx= (xa-list-len args) 3)
           (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
           (equal (nth 2 args) '(imm-i 0)))
-     (let* ((sc (xa-air-opt-licm-site (xa-air-v-op-arg1 (nth 0 args)) valtbl blocks))
-            (ci (if (pairp sc) (nth 1 sc) nil))
-            (sd (xa-air-opt-licm-site (xa-air-v-op-arg1 (nth 1 args)) valtbl blocks))
-            (di (if (pairp sd) (nth 1 sd) nil)))
+     (let ((ci (xa-air-opt-def-inst0 (xa-air-v-op-arg1 (nth 0 args)) blocks valtbl))
+           (di (xa-air-opt-def-inst0 (xa-air-v-op-arg1 (nth 1 args)) blocks valtbl)))
        (and (not (null ci)) (not (null di))
             (equal (xa-air-opt-licm-opstr (xa-air-inst-op ci)) "l.uge")
             (equal (xa-air-opt-licm-opstr (xa-air-inst-op di)) "l.sub")

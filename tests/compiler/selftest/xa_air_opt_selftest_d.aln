@@ -749,11 +749,488 @@
 (def- xa-air-rt61-st-verify (m (tag str))
   (let ((r (xa-air-verify-mod m))) (if (car r) nil (cat tag ": " (str (car (nth 1 r)))))))
 
-;; Range-proven fixnum round-trip folding (`xa-air-opt-rt61-fn`) on the fixtures of `xa-air-rt61-st-fx-a` to
-;; `xa-air-rt61-st-fx-d`, one module that must verify before the rewrite (checked first: an invalid input fails at once,
-;; before the pass runs on it) and after it, plus the dead cast of a fold being dropped.
+;; Exercise the same variable on both sides of the sum, including mismatches and truncated intermediates.
+(def- xa-air-rt61-st-pair (nm fold c r l ty sum)
+  (list nm fold "" "" "(l.sub ln (i 8))" "" (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil)
+    (cat "      (= (d i64) (l.sub (i " (str c) ") x))\n"
+         "      (= (a " ty ") (l.sar d (i " (str r) ")))\n"
+         "      (= (b i64) (l.shl a (i " (str l) ")))\n" (xa-air-rt61-st-q sum)) "i64"))
+
+;; A shift by 61 can cover the whole fixnum range exactly. One more bit or one past either endpoint must not fold.
+(def- xa-air-rt61-st-pairs ()
+  (let ((ab "(l.add x b)") (hi 1152921504606846975))
+    (list (xa-air-rt61-st-pair "align" t 61 3 3 "i64" ab)
+          (xa-air-rt61-st-pair "align_rev" t 18446744073709551615 3 3 "i64" "(l.add b x)")
+          (xa-air-rt61-st-pair "align_full" t hi 61 61 "i64" ab)
+          (xa-air-rt61-st-pair "align_wide" nil hi 62 62 "i64" ab)
+          (xa-air-rt61-st-pair "align_hi" nil (+ hi 1) 3 3 "i64" ab)
+          (xa-air-rt61-st-pair "align_lo" nil (- hi 1) 61 61 "i64" ab)
+          (xa-air-rt61-st-pair "align_other" nil 61 3 3 "i64" "(l.add y b)")
+          (xa-air-rt61-st-pair "align_mismatch" nil 61 3 4 "i64" ab)
+          (xa-air-rt61-st-pair "align_narrow" nil 61 3 3 "i32" ab)
+          (xa-air-rt61-st-pair "align_invalid" nil 61 64 64 "i64" ab)
+          (xa-air-rt61-st-pair "align_not_word" nil 18446744073709551616 3 3 "i64" ab))))
+
+;; Check the wrapped machine result against exact Euclidean residues, even when C-x crosses a signed endpoint.
+(def- xa-air-rt61-st-residue (xs c (s i64) iv) -> bool
+  (if (null xs) t
+    (let* ((x (car xs)) (d (xa-air-opt-kb-wrap (- c x))) (p (xa-air-opt-kb-pow2 s))
+           (actual (xa-air-opt-kb-wrap (+ x (xa-air-opt-kb-shl (xa-air-dp-sar-exact d s) s))))
+           (expect (- c (mod (+ (mod (- c x) p) p) p))))
+      (and (= actual (xa-air-opt-kb-wrap expect)) (or (null iv) (and (>= actual (car iv)) (<= actual (cdr iv))))
+           (xa-air-rt61-st-residue (cdr xs) c s iv)))))
+
+;; Query the real matcher at every legal shift, including an interval whose lower bound would underflow i64.
+(def- xa-air-rt61-st-shifts ((s i64) cs) -> bool
+  (cond ((null cs) t)
+        ((fx> s 63) (xa-air-rt61-st-shifts 0 (cdr cs)))
+        (t (let* ((c (car cs)) (f (xa-air-rt61-st-pair "sample" nil c s s "i64" "(l.add x b)"))
+                  (pm (xa-air-parse-str (cat "(air-module probe\n" (xa-air-rt61-st-src (list f) nil) ")\n")))
+                  (fn (car (xa-air-mod-funcs (cdr pm)))) (vt (xa-air-fn-valtbl fn)) (bs (xa-air-fn-blocks fn))
+                  (iv (xa-air-rt61-align-iv '(var "x") '(var "b") vt bs)) (lo (- c (- (xa-air-opt-kb-pow2 s) 1)))
+                  (xs (list -9223372036854775808 -1152921504606846976 -9 0 61 62 1152921504606846975 9223372036854775807)))
+             (and (equal iv (if (< lo -9223372036854775808) nil (cons lo c))) (xa-air-rt61-st-residue xs c s iv)
+                  (xa-air-rt61-st-shifts (fx+ s 1) cs))))))
+
+;; Ensure entry facts describe result zero only, profile gates disable paired shifts, and l.fix.word entries check bounds.
+(def- xa-air-rt61-st-seed-p () -> bool
+  (let* ((src (xa-air-rt61-st-fn "seed" "" "" "(l.sub ln (i 8))"
+                (cat "      (= ((v val) (w val)) (call (sym pairfn)) (facts fix (range 0 100)))\n"
+                     "      (= (eb i64) (l.and ln (i 63)))\n"
+                     "      (= (ev val) (l.fix.word eb))\n"
+                     "      (= (ev_bad val) (l.fix.word ln))\n")
+                (xa-air-rt61-st-g1 "l.lt" "(i 0)" nil)
+                (cat (nth 7 (xa-air-rt61-st-pair "body" nil 488 6 6 "i64" "(l.add x b)"))
+                     "      (= (z val) (l.fix.word q))\n      (= (bad val) (l.fix.word x))\n") "i64" 0))
+         (pm (xa-air-parse-str (cat "(air-module probe\n" src ")\n"))) (fn (car (xa-air-mod-funcs (cdr pm))))
+         (bs (xa-air-fn-blocks fn)) (vt (xa-air-fn-valtbl fn)) (body (put (map) 2 t)) (r (cons nil nil))
+         (es '((0 var "v") (2 var "z")))
+         (mk-at (lambda (a) (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                              (xa-air-fn-effects fn) (xa-air-fn-caps fn) bs vt (xa-air-fn-valord fn)
+                              (xa-air-fn-blkidx fn) (cons a (xa-air-fn-attrs fn)))))
+         (fn-os (funcall mk-at "opt-size")) (fn-wc (funcall mk-at "wasm-compact")) (fn-wcm (funcall mk-at "wasm-compact-mod")))
+    (and (pairp (xa-air-uiv2-range "v" bs vt)) (null (xa-air-uiv2-range "w" bs vt))
+         (xa-air-uiv2-pairs-p fn) (not (xa-air-uiv2-pairs-p fn-os))
+         (not (xa-air-uiv2-pairs-p fn-wc)) (not (xa-air-uiv2-pairs-p fn-wcm))
+         (eq (car (xa-air-uiv2-align-seed r es body bs vt fn)) 'f30)
+         (null (car (xa-air-uiv2-align-seed r es body bs vt fn-os)))
+         (null (car (xa-air-uiv2-align-seed r es body bs vt fn-wc)))
+         (null (car (xa-air-uiv2-align-seed r es body bs vt fn-wcm)))
+         (eq (car (xa-air-uiv2-align-seed r '((0 var "ev") (2 var "z")) body bs vt fn)) 'f30)
+         (null (car (xa-air-uiv2-align-seed r '((0 var "ev") (2 var "z")) body bs vt fn-os)))
+         (null (car (xa-air-uiv2-align-seed r '((0 var "ev_bad") (2 var "z")) body bs vt fn)))
+         (null (car (xa-air-uiv2-align-seed r (cons '(0 var "w") es) body bs vt fn)))
+         (null (car (xa-air-uiv2-align-seed r (cons '(2 var "bad") es) body bs vt fn))))))
+
+;; A retained fact naming the cast must not acquire a nominal peer from rt61, shift-factoring, or strength reduction.
+(def- xa-air-rt61-st-peer-p () -> bool
+  (let* ((pm (xa-air-parse-str (cat "(air-module peer (func f ((x i64)) -> (i64) (attrs (effects div) loop-opt)"
+                 " (block entry ((x i64)) (jump hdr x)) (block hdr ((p i64)) (attrs loop-header)"
+                 " (= (nt:a i64) (l.and p (i 15))) (= (s i64) (l.shl nt:a (i 3))) (= (u i64) (l.sar s (i 3)))"
+                 " (= (z i64) (l.add p (i 1)) (facts (len-of u))) (= (tst b1) (l.lt z x)) (br tst (hdr u) ex))"
+                 " (block ex () (ret z))))")))
+         (fn (car (xa-air-mod-funcs (cdr pm))))
+         (pm2 (xa-air-parse-str (cat "(air-module peer2 (func f ((p i64)) -> (i64) (attrs loop-opt)"
+                  " (block entry ((p i64)) (= (nt:a i64) (l.and p (i 15))) (= (u i64) (l.add nt:a (i 0)))"
+                  " (= (z i64) (l.add u (i 1)) (facts (len-of u))) (ret z))))")))
+         (fn2 (car (xa-air-mod-funcs (cdr pm2)))) (sr2 (xa-air-opt-l-sr fn2))
+         (z2 (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks sr2) 0)) 2)))
+    (and (car (xa-air-verify-mod (cdr pm))) (car (xa-air-verify-mod (cdr pm2)))
+         (car (xa-air-verify-mod (xa-air-mk-mod "peer2" nil (list sr2) nil)))
+         (eq fn (xa-air-opt-rt61-fn fn)) (eq fn (xa-air-opt-l-shl-factor-core fn))
+         (eq fn (xa-air-opt-l-sr fn)) (equal (xa-air-inst-facts z2) '(("len-of" "u"))))))
+
+;; Verify multi-result `(range 0 0)` owns dst 0 only in shift-factoring, strength reduction, and w60 range queries.
+(def- xa-air-rt61-st-dst0-p () -> bool
+  (let* ((pm (xa-air-parse-str (cat "(air-module dst0"
+                 " (func p2 () -> (i64 i64) (block e () (ret (i 0) (i 0))))"
+                 " (func fq () -> (i64) (attrs (effects read trap div) loop-opt) (block e ()"
+                 " (= ((a i64) (q i64)) (call (sym p2)) (facts (range 0 0)))"
+                 " (= (s i64) (l.shl q (i 3))) (= (u i64) (l.sar s (i 3))) (ret u)))"
+                 " (func fa () -> (i64) (attrs (effects read trap div) loop-opt) (block e ()"
+                 " (= ((a i64) (q i64)) (call (sym p2)) (facts (range 0 0)))"
+                 " (= (s i64) (l.shl a (i 3))) (= (u i64) (l.sar s (i 3))) (ret u)))"
+                 " (func pv () -> (val val) (block e () (= (z val) (h.const (i 0))) (ret z z)))"
+                 " (func fv () -> (val) (attrs (effects read trap div) loop-opt) (block e ()"
+                 " (= ((v val) (w val)) (call (sym pv)) (facts fix (range 0 100))) (ret v))))")))
+         (fs (xa-air-mod-funcs (cdr pm))) (fq (nth 1 fs)) (fa (nth 2 fs)) (fv (nth 4 fs))
+         (fq-sf (xa-air-opt-l-shl-factor-core fq)) (fq-sr (xa-air-opt-dce-fn (xa-air-opt-l-sr fq)))
+         (fa-sf (xa-air-opt-l-shl-factor-core fa)) (fa-sr (xa-air-opt-dce-fn (xa-air-opt-l-sr fa)))
+         (fbs (xa-air-fn-blocks fv)) (fvt (xa-air-fn-valtbl fv)))
+    (and (car (xa-air-verify-mod (cdr pm)))
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks fq-sf) 0 1 "e" "l.sar") 1)
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks fq-sr) 0 1 "e" "l.sar") 1)
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks fa-sf) 0 1 "e" "l.sar") 0)
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks fa-sr) 0 1 "e" "l.sar") 0)
+         (xa-air-opt-sf-w60-extra-p "l.val.bits" '((var "v")) fbs fvt 4)
+         (not (xa-air-opt-sf-w60-extra-p "l.val.bits" '((var "w")) fbs fvt 4)))))
+
+;; Entry and signature parameter facts must stay synchronized after `u -> q` substitution in shift-factoring and rt61.
+(def- xa-air-rt61-st-sig-sync-p () -> bool
+  (let* ((pm (xa-air-parse-str (cat "(air-module sigsync"
+                 " (func sf ((p i64 ((len-of u))) (q i64 ((range 0 100)))) -> (i64) (attrs loop-opt)"
+                 " (block entry ((p i64 ((len-of u))) (q i64 ((range 0 100))))"
+                 " (= (s i64) (l.shl q (i 3))) (= (u i64) (l.sar s (i 3))) (= (r i64) (l.add p u)) (ret r)))"
+                 " (func rt ((p i64 ((len-of u))) (q i64 ((range 0 100))) (n i64)) -> (i64) (attrs (effects div) loop-opt)"
+                 " (block entry ((p i64 ((len-of u))) (q i64 ((range 0 100))) (n i64)) (jump hdr q))"
+                 " (block hdr ((x i64)) (attrs loop-header) (= (s i64) (l.shl q (i 3))) (= (u i64) (l.sar s (i 3)))"
+                 " (= (c b1) (l.lt x n)) (br c (hdr u) ex)) (block ex () (= (r i64) (l.add p x)) (ret r))))")))
+         (fs (xa-air-mod-funcs (cdr pm)))
+         (osf (xa-air-opt-l-shl-factor-core (nth 0 fs))) (ort (xa-air-opt-rt61-fn (nth 1 fs)))
+         (om (xa-air-mk-mod "sigsync" nil (list osf ort) nil)))
+    (and (car (xa-air-verify-mod (cdr pm))) (car (xa-air-verify-mod om))
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks osf) 0 1 "entry" "l.sar") 0)
+         (fx= (xa-air-uiv2-st-blk-ops (xa-air-fn-blocks ort) 0 3 "hdr" "l.sar") 0)
+         (equal (xa-air-v-param-facts (car (xa-air-fn-params osf))) '(("len-of" "q")))
+         (equal (xa-air-v-param-facts (car (xa-air-fn-params ort))) '(("len-of" "q"))))))
+
+;; Identity forwarders whose params are referenced in retained facts (`len-of`/`len-lin`/`imm-fact`) must not be elided.
+(def- xa-air-rt61-st-fwd-fact-p () -> bool
+  (let* ((pm1 (xa-air-parse-str (cat "(air-module fwd1 (func f ((c b1) (a i64) (b i64)) -> (i64) (attrs loop-opt)"
+                  " (block entry ((c b1) (a i64) (b i64)) (br c (fwd a) (tgt b)))"
+                  " (block fwd ((p i64)) (jump tgt p))"
+                  " (block tgt ((x i64)) (= (z i64) (l.add x (i 1)) (facts (len-of p))) (ret z))))")))
+         (f1 (xa-air-opt-l-cfg-dce (car (xa-air-mod-funcs (cdr pm1)))))
+         (pm2 (xa-air-parse-str (cat "(air-module fwd2 (func f ((c b1) (a i64) (b i64)) -> (i64) (attrs loop-opt)"
+                  " (block entry ((c b1) (a i64) (b i64)) (br c (fwd1 a) (fwd2 b)))"
+                  " (block fwd1 ((p1 i64)) (jump tgt p1)) (block fwd2 ((p2 i64)) (jump tgt p2))"
+                  " (block tgt ((x i64)) (= (z i64) (l.add x (i 1)) (facts (len-of p1))) (ret z))))")))
+         (f2 (xa-air-opt-l-cfg-dce (car (xa-air-mod-funcs (cdr pm2)))))
+         (pm3 (xa-air-parse-str (cat "(air-module fwd3 (func f ((c b1) (a i64) (b i64) (v val)) -> (i64) (attrs loop-opt)"
+                  " (block entry ((c b1) (a i64) (b i64) (v val)) (br c (fwd3 a) (tgt b)))"
+                  " (block fwd3 ((p3 i64)) (jump tgt p3))"
+                  " (block tgt ((x i64)) (= (rv val) (h.refine v (fact (len-of p3)))) (= (z i64) (l.add x (i 1))) (ret z))))")))
+         (f3 (xa-air-opt-l-cfg-dce (car (xa-air-mod-funcs (cdr pm3))))))
+    (and (car (xa-air-verify-mod (cdr pm1))) (car (xa-air-verify-mod (xa-air-mk-mod "fwd1" nil (list f1) nil)))
+         (has (xa-air-fn-blkidx f1) "fwd")
+         (car (xa-air-verify-mod (cdr pm2))) (car (xa-air-verify-mod (xa-air-mk-mod "fwd2" nil (list f2) nil)))
+         (has (xa-air-fn-blkidx f2) "fwd1") (not (has (xa-air-fn-blkidx f2) "fwd2"))
+         (car (xa-air-verify-mod (cdr pm3))) (car (xa-air-verify-mod (xa-air-mk-mod "fwd3" nil (list f3) nil)))
+         (has (xa-air-fn-blkidx f3) "fwd3"))))
+
+;; True when shift factoring left the refill header one untagged scale: no raw bits, one `l.sar`, one `l.shl`.
+(def- xa-air-r3st-split-p (fn) -> bool
+  (let* ((bs (xa-air-fn-blocks fn)) (cnt (lambda (op) (xa-air-uiv2-st-blk-ops bs 0 (vec-len bs) "hdr" op))))
+    (and (fx= (funcall cnt "l.val.bits") 0) (fx= (funcall cnt "l.sar") 1) (fx= (funcall cnt "l.shl") 1))))
+
+;; Rescale gates: m61 source, missing pair flag, shift mismatch, second use and width > 57 each block a split that
+;; happens once that single condition is flipped back.
+(def- xa-air-rt61-st-rescale-neg-p () -> bool
+  (let* ((ak0 (put (map) 'sf-pairs t)) (f60 (put (map) "d" 'f30))
+         (ak1 (xa-air-sf-rescale ak0 "a" '(var "d") 6 f60))
+         (ak-m61 (xa-air-sf-rescale (put ak0 "m61:d" t) "a" '(var "d") 6 f60))
+         (ak-w58 (xa-air-sf-rescale ak0 "a" '(var "d") 6 (put (map) "d" 'f57)))
+         (ak-w51 (xa-air-sf-rescale ak0 "a" '(var "d") 6 (put (map) "d" 'f50)))
+         (mk-rf (lambda (shb use2)
+                  (cat "(air-module rneg (func f ((x val (fix (range 0 64))) (n i64)) -> (i64)"
+                       " (attrs (effects div) loop-opt) (block entry ((x val (fix (range 0 64))) (n i64)) (jump hdr x (i 0)))"
+                       " (block hdr ((p val (fix)) (i i64)) (attrs loop-header) (= (v i64) (l.val.bits p))"
+                       " (= (d i64) (l.sub (i 488) v)) (= (a i64) (l.sar d (i 6))) (= (b i64) (l.shl a (i " shb ")))"
+                       " (= (q i64) (l.add v b)) (= (r i64) (l.sub q (i 32))) (= (z val) (l.fix.word r) (attr tag0 t))"
+                       " (= (j i64) (l.add i " use2 ")) (= (c b1) (l.lt j n)) (br c (hdr z j) ex))"
+                       " (block ex () (= (k i64) (l.sar r (i 3))) (ret k))))")))
+         (pm-k (xa-air-parse-str (funcall mk-rf "5" "a"))) (ok-k (xa-air-opt-l-shl-factor-fn (car (xa-air-mod-funcs (cdr pm-k)))))
+         (pm-u (xa-air-parse-str (funcall mk-rf "6" "b"))) (ok-u (xa-air-opt-l-shl-factor-fn (car (xa-air-mod-funcs (cdr pm-u)))))
+         (pm-p (xa-air-parse-str (funcall mk-rf "6" "a"))) (ok-p (xa-air-opt-l-shl-factor-fn (car (xa-air-mod-funcs (cdr pm-p))))))
+    (and (equal (xa-air-sf-split-width ak1 "a" 6 '(0 . 1) 1) 31)
+         (equal (get ak1 '(sf-rescale . "a")) '(6 . 31)) (equal (get ak-w51 '(sf-rescale . "a")) '(6 . 51))
+         (null (get (xa-air-sf-rescale (map) "a" '(var "d") 6 f60) '(sf-rescale . "a")))
+         (null (xa-air-sf-split-width (del ak1 'sf-pairs) "a" 6 '(0 . 1) 1))
+         (null (get ak-m61 '(sf-rescale . "a")))
+         (null (get ak-w58 '(sf-rescale . "a")))
+         (null (xa-air-sf-split-width ak1 "a" 5 '(0 . 1) 1))
+         (null (xa-air-sf-split-width ak1 "a" 7 '(0 . 1) 1))
+         (null (xa-air-sf-split-width ak1 "a" 6 '(0 . 1) 2))
+         (car (xa-air-verify-mod (xa-air-mk-mod "rneg" nil (list ok-k) nil)))
+         (car (xa-air-verify-mod (xa-air-mk-mod "rneg" nil (list ok-u) nil)))
+         (xa-air-r3st-split-p ok-p) (not (xa-air-r3st-split-p ok-k)) (not (xa-air-r3st-split-p ok-u)))))
+
+;; Parse `(air-module nm funcs)`, returning its functions only when the module verifies, else nil.
+(def- xa-air-r3st-fns ((nm str) (funcs str))
+  (let ((pm (xa-air-parse-str (cat "(air-module " nm funcs ")"))))
+    (cond
+      ((xa-air-err-p pm) nil)
+      ((car (xa-air-verify-mod (cdr pm))) (xa-air-mod-funcs (cdr pm)))
+      (t nil))))
+
+;; True when `fs` still verifies as one module after a pass.
+(def- xa-air-r3st-ok-p (fs) -> bool
+  (if (car (xa-air-verify-mod (xa-air-mk-mod "out" nil fs nil))) t nil))
+
+;; Total count of `op` across every block of `fn`.
+(def- xa-air-r3st-ops (fn (op str)) -> i64
+  (xa-air-r3st-ops-wl (xa-air-fn-blocks fn) 0 op 0))
+
+;; Accumulating block walk behind `xa-air-r3st-ops`.
+(def- xa-air-r3st-ops-wl ((bs vec) (b i64) (op str) (acc i64)) -> i64
+  (if (fx>= b (vec-len bs)) acc
+    (let ((iv (xa-air-blk-insts (vec-ref bs b))))
+      (xa-air-r3st-ops-wl bs (fx+ b 1) op (xa-air-uiv2-st-count-op iv 0 (vec-len iv) op acc)))))
+
+;; Two-way branch on `(op (zext flag) k)`: strength reduction must leave the entry branch equal to `(cond true false)`.
+(def- xa-air-r3st-zb-p ((flag str) (op str) (k str) want) -> bool
+  (let* ((fs (xa-air-r3st-fns "zb" (cat " (func f ((x i64) (n i64)) -> (i64) (attrs loop-opt) (block entry ((x i64) (n i64))"
+                " (= (" flag " b1) (l.lt x n)) (= (z i64) (l.zext (type i64) " flag ")) (= (c b1) (" op " z (i " k ")))"
+                " (br c yes no)) (block yes () (ret (i 1))) (block no () (ret (i 0))))")))
+         (f0 (if (null fs) nil (car fs))) (f1 (if (null f0) nil (xa-air-opt-l-sr f0))))
+    (and (not (null f1)) (xa-air-r3st-ok-p (list f1)) (or (equal flag "fl") (eq (xa-air-opt-l-sr f1) f1))
+         (equal (xa-air-term-args (xa-air-blk-term (vec-ref (xa-air-fn-blocks f1) 0)))
+           (list (list 'var (nth 0 want)) (list 'blk-ref (nth 1 want) nil) (list 'blk-ref (nth 2 want) nil))))))
+
+;; A positive nominal flag keeps its compare and target order; a negated one swaps; an ordinary flag folds both ways.
+(def- xa-air-rt61-st-zext-b1-p () -> bool
+  (let ((keep '("c" "yes" "no")) (swap '("nt:flag" "no" "yes")) (pos '("fl" "yes" "no")) (neg '("fl" "no" "yes")))
+    (and (xa-air-r3st-zb-p "nt:flag" "l.eq" "1" keep) (xa-air-r3st-zb-p "nt:flag" "l.ne" "0" keep)
+         (xa-air-r3st-zb-p "nt:flag" "l.eq" "0" swap) (xa-air-r3st-zb-p "nt:flag" "l.ne" "1" swap)
+         (xa-air-r3st-zb-p "fl" "l.eq" "1" pos) (xa-air-r3st-zb-p "fl" "l.ne" "0" pos)
+         (xa-air-r3st-zb-p "fl" "l.eq" "0" neg) (xa-air-r3st-zb-p "fl" "l.ne" "1" neg))))
+
+;; Callee returning distinct `a = 0` and `q = 7`, plus a caller `f` using `v` under facts that describe `a` only.
+(def- xa-air-r3st-pair-fn ((ats str) (facts str) (v str) (body str))
+  (let* ((call (cat " (= ((a val) (q val)) (call (sym pairfn)) (facts " facts "))"))
+         (fs (xa-air-r3st-fns "pair" (cat
+               " (func pairfn () -> (val val) (block e () (= (z val) (h.const (i 0))) (= (s val) (h.const (i 7))) (ret z s)))"
+               " (func f ((n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt" ats ") (block entry ((n i64))" call
+               (cat " (= (s0 i64) (l.val.bits " v "))" body ")")))))
+    (if (null fs) nil (nth 1 fs))))
+
+;; Boxed facts belong to `a`: only `a` may fold its bits, cancel a re-box, or bound a word in SR, SF and UIV2 queries.
+(def- xa-air-rt61-st-boxed-dst0-p () -> bool
+  (let* ((mk (lambda (fs v b) (xa-air-r3st-pair-fn "" fs v b))) (z0 "fix (range 0 0)") (z9 "fix (range 0 100)")
+         (box " (= (w val) (l.fix.word s0)) (= (r i64) (l.val.bits w)) (ret r))")
+         (bq (xa-air-opt-l-sr (funcall mk z0 "q" " (ret s0))"))) (ba (xa-air-opt-l-sr (funcall mk z0 "a" " (ret s0))")))
+         (xq (xa-air-opt-l-sr (funcall mk z9 "q" box))) (xa (xa-air-opt-dce-fn (xa-air-opt-l-sr (funcall mk z9 "a" box))))
+         (f (funcall mk z0 "q" " (ret s0))")) (bs (xa-air-fn-blocks f)) (vt (xa-air-fn-valtbl f)) (av '((var "a"))) (qv '((var "q"))))
+    (and (not (null f)) (xa-air-r3st-ok-p (list bq)) (xa-air-r3st-ok-p (list ba)) (xa-air-r3st-ok-p (list xq)) (xa-air-r3st-ok-p (list xa))
+         (fx= (xa-air-r3st-ops bq "l.val.bits") 1) (fx= (xa-air-r3st-ops ba "l.val.bits") 0)
+         (fx= (xa-air-r3st-ops xq "l.fix.word") 1) (fx= (xa-air-r3st-ops xa "l.fix.word") 0)
+         (xa-air-opt-l-val-has-fix-p (car av) vt bs) (not (xa-air-opt-l-val-has-fix-p (car qv) vt bs))
+         (equal (xa-air-uiv2-const-fix (car av) bs vt) 0) (null (xa-air-uiv2-const-fix (car qv) bs vt))
+         (xa-air-uiv2-join-var-fix-p "a" 0 bs vt (map) (map) 2) (not (xa-air-uiv2-join-var-fix-p "q" 0 bs vt (map) (map) 2))
+         (xa-air-opt-sf-ge0-extra-p "l.val.bits" av bs vt (map)) (not (xa-air-opt-sf-ge0-extra-p "l.val.bits" qv bs vt (map)))
+         (xa-air-opt-sf-w60-extra-p "l.val.bits" av bs vt 4) (not (xa-air-opt-sf-w60-extra-p "l.val.bits" qv bs vt 4)))))
+
+;; Length loads: `(kind i64-vec)` on a two-result call proves the 61-bit length of `a` only, in SR and shift factoring.
+(def- xa-air-rt61-st-len-dst0-p () -> bool
+  (let* ((mk (lambda (v) (xa-air-r3st-pair-fn "" "(kind i64-vec)" "a"
+                (cat " (= (ln i64) (l.load (type i64) " v " (i 3))) (= (s i64) (l.shl ln (i 3)))"
+                     " (= (u i64) (l.sar s (i 3))) (ret u))"))))
+         (fq (funcall mk "q")) (fa (funcall mk "a")) (sar (lambda (g) (xa-air-r3st-ops (xa-air-opt-dce-fn g) "l.sar"))))
+    (and (not (null fq)) (not (null fa))
+         (fx= (funcall sar (xa-air-opt-l-sr fq)) 1) (fx= (funcall sar (xa-air-opt-l-sr fa)) 0)
+         (fx= (funcall sar (xa-air-opt-l-shl-factor-core fq)) 1) (fx= (funcall sar (xa-air-opt-l-shl-factor-core fa)) 0))))
+
+;; `w59` worklist, incoming-edge `vfix60` and select-of-bits proofs accept destination 0 and reject destination 1.
+(def- xa-air-rt61-st-sf-dst0-p () -> bool
+  (let* ((lp (lambda (v) (xa-air-r3st-pair-fn "" "fix (range 0 100)" v
+                (cat " (= (u0 i64) (l.sar s0 (i 3))) (jump hdr u0 (i 0))) (block hdr ((u i64) (i i64)) (attrs loop-header)"
+                     " (= (w i64) (l.add u (i 1))) (= (s i64) (l.shl w (i 3))) (= (r i64) (l.sar s (i 3)))"
+                     " (= (j i64) (l.add i r)) (= (c b1) (l.lt j n)) (br c (hdr u j) ex)) (block ex () (ret j))"))))
+         (sv (lambda (v) (xa-air-r3st-pair-fn "" "fix (range 0 100)" "a"
+                (cat " (= (c b1) (l.lt n (i 0))) (= (m val) (l.select c " v " " v ")) (= (b i64) (l.val.bits m)) (jump ex))"
+                     " (block ex () (ret b))"))))
+         (w (xa-air-r3st-pair-fn "" "fix (range 0 100)" "a" " (= (s1 i64) (l.val.bits q)) (ret s1))"))
+         (bs (xa-air-fn-blocks w)) (vt (xa-air-fn-valtbl w)) (or-p (lambda (x y) (xa-air-opt-sf-w60-extra-p "l.or" (list (list 'var x) (list 'var y)) bs vt 4)))
+         (sf (lambda (v) (xa-air-r3st-ops (xa-air-opt-dce-fn (xa-air-opt-l-shl-factor-core (funcall lp v))) "l.shl"))))
+    (and (funcall or-p "s0" "s0") (not (funcall or-p "s0" "s1")) (not (funcall or-p "s1" "s0"))
+         (fx= (funcall sf "a") 0) (fx= (funcall sf "q") 1)
+         (let ((g (funcall sv "q"))) (and (not (null g)) (eq (xa-air-opt-sf-sel-vbits-fn g) g)))
+         (equal (xa-air-inst-dsts (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (xa-air-opt-sf-sel-vbits-fn (funcall sv "a"))) 0)) 3)) '(("b" "i64"))))))
+
+;; Two more shift-factoring reads: a fixnum join fed by `v`, and a compare on raw bits rewritten to the untagged count.
+(def- xa-air-rt61-st-sf-edge-p () -> bool
+  (let* ((jn (lambda (v) (xa-air-r3st-pair-fn "" "fix (range 0 100)" "a"
+                (cat " (= (c0 b1) (l.lt n (i 0))) (br c0 l r)) (block l () (jump jb " v ")) (block r () (jump jb a))"
+                     " (block jb ((jv val (fix))) (= (jw i64) (l.val.bits jv)) (= (u0 i64) (l.sar jw (i 3))) (jump hdr u0 (i 0)))"
+                     (cat " (block hdr ((u i64) (i i64)) (attrs loop-header) (= (w i64) (l.add u (i 1))) (= (s i64) (l.shl w (i 3)))"
+                          " (= (m i64) (l.sar s (i 3))) (= (j i64) (l.add i m)) (= (c b1) (l.lt j n)) (br c (hdr u j) ex)) (block ex () (ret j))")))))
+         (cp (lambda (v) (xa-air-r3st-pair-fn "" "fix (range 0 100)" v
+                (cat " (= (u i64) (l.sar s0 (i 3))) (= (c b1) (l.lt s0 (i 800))) (br c yes no))"
+                     " (block yes () (= (y i64) (l.shl u (i 3))) (= (m i64) (l.sar y (i 3))) (ret m)) (block no () (ret n))"))))
+         (shl (lambda (f) (if (null f) -1 (xa-air-r3st-ops (xa-air-opt-dce-fn (xa-air-opt-l-shl-factor-core f)) "l.shl"))))
+         (cmp (lambda (f) (if (null f) nil (xa-air-inst-args (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (xa-air-opt-l-shl-factor-core f)) 0)) 3))))))
+    (and (fx= (funcall shl (funcall jn "a")) 0) (fx= (funcall shl (funcall jn "q")) 1)
+         (equal (funcall cmp (funcall cp "a")) '((var "u") (imm-i 100))) (equal (funcall cmp (funcall cp "q")) '((var "s0") (imm-i 800))))))
+
+;; Unboxing loop `p` entered from `v`: entry-block argument passed to the unboxed header for the `opt-size` profile.
+(def- xa-air-r3st-uiv2-entry ((v str) (hdr str))
+  (let ((f (xa-air-r3st-pair-fn " opt-size" "fix (range 0 0)" "a"
+             (cat " (jump hdr " v ")) (block hdr ((p val (fix))) (attrs loop-header) (= (v i64) (l.val.bits p))" hdr
+                  " (= (u i64) (l.sar v (i 3))) (= (c b1) (l.lt u n)) (br c body ex)) (block body () (= (w i64) (l.add v (i 8)))"
+                  " (= (z val) (l.fix.word w) (attr tag0 t)) (jump hdr z)) (block ex () (ret u))"))))
+    (if (null f) nil (let ((g (car (xa-air-opt-uiv2-fn-ex f)))) (if (eq g f) nil g)))))
+
+;; UIV2 folds a constant entry edge and hoists invariant fixnum bits for `a = 0`, never for `q = 7` under `a`'s facts.
+(def- xa-air-rt61-st-uiv2-dst0-p () -> bool
+  (let* ((arg (lambda (g) (car (nth 2 (car (xa-air-term-args (xa-air-blk-term (vec-ref (xa-air-fn-blocks g) 0))))))))
+         (hb (lambda (v) (cat " (= (hb i64) (l.val.bits " v ")) (= (h2 i64) (l.add hb v))")))
+         (ga (xa-air-r3st-uiv2-entry "a" "")) (gq (xa-air-r3st-uiv2-entry "q" ""))
+         (ha (xa-air-r3st-uiv2-entry "a" (funcall hb "a"))) (hq (xa-air-r3st-uiv2-entry "a" (funcall hb "q")))
+         (in-hdr (lambda (g) (let ((bs (xa-air-fn-blocks g))) (xa-air-uiv2-st-blk-ops bs 0 (vec-len bs) "hdr" "l.val.bits")))))
+    (and (not (null ga)) (not (null gq)) (not (null ha)) (not (null hq)) (xa-air-r3st-ok-p (list ga)) (xa-air-r3st-ok-p (list hq))
+         (equal (funcall arg ga) '(imm-i 0)) (eq (car (funcall arg gq)) 'var)
+         (fx= (funcall in-hdr ha) 0) (fx= (funcall in-hdr hq) 1))))
+
+;; `l.trunc` of a narrow `zext` folds to its source unless the source is nominal and could become a fact peer (C-N1).
+(def- xa-air-rt61-st-trunc-p () -> bool
+  (let* ((mk (lambda (w) (xa-air-r3st-fns "tr" (cat " (func f ((x i64)) -> (i64) (attrs loop-opt) (block entry ((x i64))"
+                " (= (" w " i32) (l.trunc (type i32) x)) (= (z i64) (l.zext (type i64) " w ")) (= (nw i32) (l.trunc (type i32) z))"
+                " (= (r i64) (l.add z (i 1)) (facts (len-of nw))) (ret r)))"))))
+         (nf (funcall mk "nt:w")) (wf (funcall mk "w")))
+    (and (not (null nf)) (not (null wf))
+         (let* ((n1 (xa-air-opt-l-sr (car nf))) (w1 (xa-air-opt-l-sr (car wf))) (wi (xa-air-blk-insts (vec-ref (xa-air-fn-blocks w1) 0))))
+           (and (eq n1 (car nf)) (xa-air-r3st-ok-p (list n1)) (xa-air-r3st-ok-p (list w1))
+                (fx= (xa-air-r3st-ops n1 "l.trunc") 2) (fx= (xa-air-r3st-ops w1 "l.trunc") 1)
+                (equal (xa-air-inst-facts (vec-ref wi 2)) '(("len-of" "w"))))))))
+
+;; A copy blocked by a nominal source is no change: SR reports the same function on every identity form.
+(def- xa-air-rt61-st-idem-p () -> bool
+  (let* ((one (lambda (e) (let ((fs (xa-air-r3st-fns "id" (cat " (func f ((p i64)) -> (i64) (attrs loop-opt) (block entry ((p i64))"
+                 " (= (nt:a i64) (l.and p (i 15))) (= (u i64) " e ") (= (r i64) (l.add u p)) (ret r)))"))))
+                 (and (not (null fs)) (eq (xa-air-opt-l-sr (car fs)) (car fs)))))))
+    (and (funcall one "(l.add nt:a (i 0))") (funcall one "(l.add (i 0) nt:a)") (funcall one "(l.mul nt:a (i 1))")
+         (funcall one "(l.and nt:a nt:a)") (funcall one "(l.shl nt:a (i 0))") (funcall one "(l.or nt:a (i 0))")
+         (not (funcall one "(l.add p (i 0))")))))
+
+;; True when entry and signature params of `fn` agree, name `ref` in the first fact, and `fn` verifies.
+(def- xa-air-r3st-sig-p (fn ref) -> bool
+  (let ((want (list (list "len-of" ref))) (ep (car (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) 0)))))
+    (and (equal (xa-air-fn-params fn) (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) 0)))
+         (equal (xa-air-v-param-facts ep) want) (xa-air-r3st-ok-p (list fn)))))
+
+;; Eliminated `l.trunc` results must leave no dangling signature, entry or join-parameter fact on any fused SR boundary.
+(def- xa-air-rt61-st-sr-sig-p () -> bool
+  (let* ((mk (lambda (dead) (xa-air-r3st-fns "sg" (cat " (func f ((p i64 ((len-of nw))) (w i32)) -> (i64) (attrs loop-opt)"
+                " (block entry ((p i64 ((len-of nw))) (w i32)) (= (z i64) (l.zext (type i64) w)) (= (nw i32) (l.trunc (type i32) z))"
+                " (= (c b1) (l.lt z p)) (br c (j z) (j p))) (block j ((x i64 ((len-of nw)))) (= (r i64) (l.add x p)) (ret r))" dead ")"))))
+         (live (funcall mk "")) (dead (funcall mk " (block dead ((y i64)) (jump j y))"))
+         (ok (lambda (g) (xa-air-r3st-sig-p g "w"))))
+    (and (not (null live)) (not (null dead))
+         (let* ((f (car live)) (g (xa-air-opt-l-sr f)) (jb (vec-ref (xa-air-fn-blocks g) 1)))
+           (and (funcall ok g) (equal (xa-air-v-param-facts (car (xa-air-blk-params jb))) '(("len-of" "w")))
+                (fx= (xa-air-r3st-ops g "l.trunc") 0) (funcall ok (xa-air-opt-l-sr (car dead)))
+                (funcall ok (xa-air-opt-l-fn-fast-cfg f)) (funcall ok (xa-air-opt-l-fn-core-tk f nil))
+                (funcall ok (xa-air-opt-l-fn-core-light-tk f nil)))))))
+
+;; An instruction fact may name a narrow copy defined after it: eliminating that copy must rename the earlier fact too.
+(def- xa-air-rt61-st-late-fact-p () -> bool
+  (let* ((fs (xa-air-r3st-fns "lf" (cat " (func f ((x i64) (w i32)) -> (i64) (attrs loop-opt) (block entry ((x i64) (w i32))"
+                " (= (r i64) (l.add x (i 1)) (facts (len-of nw))) (= (z i64) (l.zext (type i64) w))"
+                " (= (nw i32) (l.trunc (type i32) z)) (= (s i64) (l.add r z)) (ret s)))")))
+         (g (if (null fs) nil (xa-air-opt-l-sr (car fs)))))
+    (and (not (null g)) (xa-air-r3st-ok-p (list g)) (fx= (xa-air-r3st-ops g "l.trunc") 0)
+         (equal (xa-air-inst-facts (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks g) 0)) 0)) '(("len-of" "w"))))))
+
+;; UIV2 replaces the header's raw bits `v`; entry and signature facts naming `v` must follow the replacement.
+(def- xa-air-rt61-st-uiv2-sig-p () -> bool
+  (let* ((fs (xa-air-r3st-fns "us" (cat " (func f ((m i64 ((len-of v))) (n i64) (k val (fix))) -> (i64) (attrs (effects div) loop-opt)"
+                " (block entry ((m i64 ((len-of v))) (n i64) (k val (fix))) (jump hdr k)) (block hdr ((p val (fix))) (attrs loop-header)"
+                " (= (v i64) (l.val.bits p)) (= (u i64) (l.sar v (i 3))) (= (c b1) (l.lt u n)) (br c body ex))"
+                " (block body () (= (w i64) (l.add v (i 8))) (= (z val) (l.fix.word w) (attr tag0 t)) (jump hdr z))"
+                " (block ex () (= (r i64) (l.add u m)) (ret r)))")))
+         (g (if (null fs) nil (car (xa-air-opt-uiv2-fn-ex (car fs))))))
+    (and (not (null g)) (not (eq g (car fs))) (xa-air-r3st-sig-p g "uiv2s_p"))))
+
+;; Identity forwarders `fwd1` (and `fwd2` when `two`) into `tgt`: true when only `fwd1`, named by `pf` or `body`, survives.
+(def- xa-air-r3st-fwd-p ((two bool) (vfy bool) (pf str) (body str)) -> bool
+  (let* ((pm (xa-air-parse-str (cat "(air-module fw (func f ((c b1) (a i64) (b i64) (v val)) -> (i64) (attrs loop-opt)"
+                " (block entry ((c b1) (a i64) (b i64) (v val)) (br c (fwd1 a) " (if two "(fwd2 b)" "(tgt b)") "))"
+                " (block fwd1 ((p1 i64)) (jump tgt p1))" (if two " (block fwd2 ((p2 i64)) (jump tgt p2))" "")
+                (cat " (block tgt ((x i64" pf "))" body " (ret z))))"))))
+         (f (if (xa-air-err-p pm) nil (car (xa-air-mod-funcs (cdr pm))))) (g (if (null f) nil (xa-air-opt-l-cfg-dce f))))
+    (and (not (null g)) (or (not vfy) (and (xa-air-r3st-ok-p (list f)) (xa-air-r3st-ok-p (list g)))) (not (has (xa-air-fn-blkidx g) "fwd2")) (has (xa-air-fn-blkidx g) "fwd1"))))
+
+;; Every fact form pins its forwarder on the one-name and Bloom counters. Off-entry `len-lin` claims parse but never
+;; verify (C-F1), so those rows check the counters only.
+(def- xa-air-rt61-st-fwd-forms-p ((two bool)) -> bool
+  (let ((add " (= (z i64) (l.add x (i 1))"))
+    (and (xa-air-r3st-fwd-p two t "" (cat add " (facts (len-of p1)))"))
+         (xa-air-r3st-fwd-p two nil "" (cat add " (facts (len-lin 0 (1 p1))))"))
+         (xa-air-r3st-fwd-p two t " ((len-of p1))" (cat add ")"))
+         (xa-air-r3st-fwd-p two nil " ((len-lin 0 (1 p1)))" (cat add ")"))
+         (xa-air-r3st-fwd-p two t "" (cat " (= (rv val) (h.refine v (fact (len-of p1))))" add ")"))
+         (xa-air-r3st-fwd-p two nil "" (cat " (= (rv val) (h.refine v (fact (len-lin 0 (1 p1)))))" add ")"))
+         (not (xa-air-r3st-fwd-p two t "" (cat add ")"))))))
+
+;; Exercise the full cost guard on a tagged refill. Its quotient and new count must share one untagged scale.
+(def- xa-air-rt61-st-refill-p () -> bool
+  (let* ((pm (xa-air-parse-str (cat "(air-module refill (func f ((x val (fix (range 0 64))) (n i64)) -> (i64)"
+                 " (attrs (effects div) loop-opt) (block entry ((x val (fix (range 0 64))) (n i64)) (jump hdr x (i 0)))"
+                 " (block hdr ((p val (fix)) (i i64)) (attrs loop-header) (= (v i64) (l.val.bits p))"
+                 " (= (d i64) (l.sub (i 488) v)) (= (a i64) (l.sar d (i 6))) (= (b i64) (l.shl a (i 6)))"
+                 " (= (q i64) (l.add v b)) (= (r i64) (l.sub q (i 32))) (= (z val) (l.fix.word r) (attr tag0 t))"
+                 " (= (j i64) (l.add i a)) (= (c b1) (l.lt j n)) (br c (hdr z j) ex))"
+                 " (block ex () (= (k i64) (l.sar r (i 3))) (ret k))))")))
+         (m (cdr pm)) (fn (car (xa-air-mod-funcs m))) (out (xa-air-opt-l-shl-factor-fn fn)) (bs (xa-air-fn-blocks out)))
+    (and (car (xa-air-verify-mod m)) (car (xa-air-verify-mod (xa-air-mk-mod "refill" nil (list out) nil)))
+         (fx= (xa-air-uiv2-st-blk-ops bs 0 (vec-len bs) "hdr" "l.val.bits") 0)
+         (fx= (xa-air-uiv2-st-blk-ops bs 0 (vec-len bs) "hdr" "l.sar") 1)
+         (fx= (xa-air-uiv2-st-blk-ops bs 0 (vec-len bs) "hdr" "l.shl") 1))))
+
+;; Raw `ptr` with `(kind u8-vec)` is not a `val`: SF must keep `shl 3; sar 3`, while the `val` control cancels it.
+(def- xa-air-rt61-st-len-rawptr-p () -> bool
+  (let* ((fs (xa-air-r3st-fns "rawptr" (cat
+               " (func fp ((u8 val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)"
+               " (block e ((u8 val ((kind u8-vec)))) (= (pa ptr) (l.addr u8) (facts (kind u8-vec)))"
+               " (= (pl i64) (l.load (type i64) pa (i 3))) (= (s i64) (l.shl pl (i 3))) (= (u i64) (l.sar s (i 3))) (ret u)))"
+               " (func fv ((u8 val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)"
+               " (block e ((u8 val ((kind u8-vec)))) (= (vl i64) (l.load (type i64) u8 (i 3)))"
+               " (= (s i64) (l.shl vl (i 3))) (= (u i64) (l.sar s (i 3))) (ret u)))")))
+         (fp (if (null fs) nil (nth 0 fs))) (fv (if (null fs) nil (nth 1 fs)))
+         (fp1 (if (null fp) nil (xa-air-opt-dce-fn (xa-air-opt-l-shl-factor-core fp))))
+         (fv1 (if (null fv) nil (xa-air-opt-dce-fn (xa-air-opt-l-shl-factor-core fv))))
+         (ldp (if (null fp) nil (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fp) 0)) 1)))
+         (ldv (if (null fv) nil (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fv) 0)) 0))))
+    (and (not (null fp1)) (not (null fv1)) (xa-air-r3st-ok-p (list fp1 fv1))
+         (not (xa-air-opt-l-len-load-owned-p (xa-air-inst-args ldp) (xa-air-fn-blocks fp) (xa-air-fn-valtbl fp)))
+         (xa-air-opt-l-len-load-owned-p (xa-air-inst-args ldv) (xa-air-fn-blocks fv) (xa-air-fn-valtbl fv))
+         (fx= (xa-air-r3st-ops fp1 "l.shl") 1) (fx= (xa-air-r3st-ops fp1 "l.sar") 1)
+         (fx= (xa-air-r3st-ops fv1 "l.shl") 0) (fx= (xa-air-r3st-ops fv1 "l.sar") 0))))
+
+;; Verify `xa-air-opt-val-owned-facts` and `xa-air-opt-def-inst0` reject sentinel, out-of-range, float, and BigInt coords.
+(def- xa-air-rt61-st-owned-sentinel-p () -> bool
+  (let* ((fs (xa-air-r3st-fns "osent" " (func f ((x i64)) -> (i64) (block e ((x i64)) (ret x)))"))
+         (bs (if (null fs) nil (xa-air-fn-blocks (car fs))))
+         (fs0 '(("fix")))
+         (vt (put (put (put (put (put (put (put (put (put (put (map)
+               "ok" (list 0 "val" fs0 0 -1 "param"))
+               "neg2" (list 1 "val" fs0 0 -2 "param"))
+               "oob" (list 2 "val" fs0 1 -1 "param"))
+               "negb" (list 3 "val" fs0 -1 -1 "param"))
+               "fltb" (list 4 "val" fs0 0.5 -1 "param"))
+               "flti" (list 5 "val" fs0 0 -1.0 "param"))
+               "bigb" (list 6 "val" fs0 1152921504606846976 0 "inst"))
+               "bigi" (list 7 "val" fs0 0 1152921504606846976 "inst"))
+               "dfltb" (list 8 "val" fs0 0.5 0 "inst"))
+               "dflti" (list 9 "val" fs0 0 0.5 "inst"))))
+    (and (not (null bs))
+         (equal (xa-air-opt-val-owned-facts "ok" bs vt) fs0)
+         (equal (xa-air-opt-val-owned-facts "ok" nil vt) fs0)
+         (null (xa-air-opt-val-owned-facts "neg2" bs vt))
+         (null (xa-air-opt-val-owned-facts "neg2" nil vt))
+         (null (xa-air-opt-val-owned-facts "oob" bs vt))
+         (null (xa-air-opt-val-owned-facts "negb" bs vt))
+         (null (xa-air-opt-val-owned-facts "negb" nil vt))
+         (null (xa-air-opt-val-owned-facts "fltb" bs vt))
+         (null (xa-air-opt-val-owned-facts "flti" bs vt))
+         (null (xa-air-opt-def-inst0 "bigb" bs vt)) (null (xa-air-opt-def-inst0 "bigi" bs vt))
+         (null (xa-air-opt-def-inst0 "dfltb" bs vt)) (null (xa-air-opt-def-inst0 "dflti" bs vt)))))
+
+;; Renaming `uiv2_* -> uivm_*` in `xa-air-opt-sf-relax-m61-fn` must keep entry and signature parameter facts synced.
+(def- xa-air-rt61-st-m61-sig-p () -> bool
+  (let* ((fs (xa-air-r3st-fns "m61s" (cat
+               " (func f ((m i64 ((len-of uiv2_x))) (n i64)) -> (i64) (attrs (effects div) loop-opt)"
+               " (block e ((m i64 ((len-of uiv2_x))) (n i64)) (jump hdr (i 0)))"
+               " (block hdr ((uiv2_x i64)) (attrs loop-header) (= (a i64) (l.add uiv2_x (i 1)))"
+               " (= (s i64) (l.shl a (i 3))) (= (u i64) (l.sar s (i 3))) (= (c b1) (l.lt n (i 0)))"
+               " (br c (hdr u) ex)) (block ex () (= (k i64) (l.sar uiv2_x (i 1))) (= (r i64) (l.and k (i 255))) (ret r)))")))
+         (g (if (null fs) nil (xa-air-opt-sf-relax-m61-fn (car fs)))))
+    (and (not (null g)) (not (eq g (car fs))) (xa-air-r3st-sig-p g "uivm_x"))))
+
+;; Verify the fixture module before and after range folding, including removal of the dead cast.
 (def xa-air-rt61-selftest ()
-  (let* ((fx (append (xa-air-rt61-st-fx-a) (append (xa-air-rt61-st-fx-b) (append (xa-air-rt61-st-fx-c) (xa-air-rt61-st-fx-d)))))
+  (let* ((old (append (xa-air-rt61-st-fx-a) (append (xa-air-rt61-st-fx-b) (append (xa-air-rt61-st-fx-c) (xa-air-rt61-st-fx-d)))))
+         (fx (append old (xa-air-rt61-st-pairs)))
          (pm (xa-air-parse-str (cat "(air-module st_rt61\n" (xa-air-rt61-st-src fx nil) ")\n")))
          (v0 (if (xa-air-err-p pm) nil (xa-air-rt61-st-verify (cdr pm) "rt61-in-verify"))))
     (cond
@@ -767,6 +1244,30 @@
            (append
              (list
                (xa-air-rt61-st-verify m1 "rt61-out-verify")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-shifts 0 '(61 -9 -9223372036854775808 9223372036854775807)) "rt61-residue")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-seed-p) "rt61-seed")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-peer-p) "rt61-peer")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-dst0-p) "rt61-dst0")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-sig-sync-p) "rt61-sig-sync")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-fwd-fact-p) "rt61-fwd-fact")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-rescale-neg-p) "rt61-rescale-neg")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-refill-p) "rt61-refill")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-zext-b1-p) "rt61-zext-b1")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-boxed-dst0-p) "rt61-boxed-dst0")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-len-dst0-p) "rt61-len-dst0")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-sf-dst0-p) "rt61-sf-dst0")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-sf-edge-p) "rt61-sf-edge")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-uiv2-dst0-p) "rt61-uiv2-dst0")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-trunc-p) "rt61-trunc")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-idem-p) "rt61-idem")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-sr-sig-p) "rt61-sr-sig")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-late-fact-p) "rt61-late-fact")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-uiv2-sig-p) "rt61-uiv2-sig")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-len-rawptr-p) "rt61-len-rawptr")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-owned-sentinel-p) "rt61-owned-sentinel")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-m61-sig-p) "rt61-m61-sig")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-fwd-forms-p nil) "rt61-fwd-one")
+               (xa-air-opt-licm-st-check (xa-air-rt61-st-fwd-forms-p t) "rt61-fwd-bloom")
                (xa-air-opt-licm-st-check (fx= (xa-air-uiv2-st-blk-ops b0 0 (vec-len b0) "bd" "l.sar") 1) "rt61-folded-cast-dropped")
                (xa-air-opt-licm-st-check (fx= (xa-list-len rs) (xa-list-len fx)) "rt61-count"))
              (xa-air-rt61-st-expect fx fs rs nil))

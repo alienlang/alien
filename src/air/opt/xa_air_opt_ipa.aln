@@ -1730,8 +1730,8 @@
          t
          (xa-air-opt-sr-kind-match-p (cdr facts) want-str))))
     (t (xa-air-opt-sr-kind-match-p (cdr facts) want-str))))
-;; True when an `l.load` reads a `val`-typed string byte length (offset 6) or packed-vec/strbuf length (offset 3), proving fit61.
-(def xa-air-opt-l-sr-len-load-fit61-p (args valtbl)
+;; True when an `l.load` reads a `val`-typed string (offset 6) or packed-vec/strbuf (offset 3) length by its owned `kind`.
+(def xa-air-opt-l-sr-len-load-fit61-p (args blocks valtbl)
   (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
        (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
        (let ((off (xa-air-v-op-arg1 (nth 2 args))))
@@ -1741,7 +1741,7 @@
               (xa-air-v-type-is-p (xa-air-v-op-arg1 (car args)) "i64")
               (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 (cadr args)) valtbl)))
                 (and (not (null ve)) (xa-air-v-type-is-p (nth 1 ve) "val")
-                     (xa-air-opt-sr-kind-match-p (nth 2 ve) (equal off 6))))))))
+                     (xa-air-opt-sr-kind-match-p (xa-air-opt-val-owned-facts (xa-air-v-op-arg1 (cadr args)) blocks valtbl) (equal off 6))))))))
 ;; True when comparison `attrs` contains only nil or `(k0/k1 ...)` hint pairs (excluding CT-taint or special attrs).
 (def xa-air-opt-l-sr-cmp-attrs-ok-p (attrs)
   (cond
@@ -1908,11 +1908,11 @@
 ;; Exact mathematical `floor(c / 8)` for any 64-bit signed integer `c`, independent of `/` truncation direction.
 (def- xa-air-opt-floor-div8 (c) (let ((q (/ c 8))) (if (> (* q 8) c) (- q 1) q)))
 ;; Evaluates `(l.cmp (l.shl x 3) C)` or `(l.cmp (l.shl x 3) (l.shl y 3))` once `bad` is resolved.
-(def- xa-air-opt-l-sr-cmp-shl3-eval (opstr c0 c1 ca cb fit61-m valtbl bad)
+(def- xa-air-opt-l-sr-cmp-shl3-eval (opstr c0 c1 ca cb fit61-m valtbl blocks bad)
   (let ((s0 (if (and (not (null c0)) (xa-air-opt-shl3-ok-p bad (car c0)))
-              (cons (cadr c0) (xa-air-opt-l-op-fit61-p (cadr c0) fit61-m valtbl)) nil))
+              (cons (cadr c0) (xa-air-opt-l-op-fit61-blks-p (cadr c0) fit61-m valtbl blocks)) nil))
         (s1 (if (and (not (null c1)) (xa-air-opt-shl3-ok-p bad (car c1)))
-              (cons (cadr c1) (xa-air-opt-l-op-fit61-p (cadr c1) fit61-m valtbl)) nil)))
+              (cons (cadr c1) (xa-air-opt-l-op-fit61-blks-p (cadr c1) fit61-m valtbl blocks)) nil)))
     (cond
       ((and (not (null s0)) (not (null cb)) (numberp (cdr cb)) (not (f64p (cdr cb)))
             (xa-air-opt-kb-word-p (cdr cb)))
@@ -1961,14 +1961,14 @@
                (may-hit
                  (or (not (null bad0))
                      (and (not (null c0)) (not (null cb)) (numberp (cdr cb)) (not (f64p (cdr cb))) (xa-air-opt-kb-word-p (cdr cb))
-                          (or (and eqne (not (= (mod (cdr cb) 8) 0))) (xa-air-opt-l-op-fit61-p (cadr c0) fit61-m valtbl)))
+                          (or (and eqne (not (= (mod (cdr cb) 8) 0))) (xa-air-opt-l-op-fit61-blks-p (cadr c0) fit61-m valtbl blocks)))
                      (and (not (null c1)) (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca))) (xa-air-opt-kb-word-p (cdr ca))
-                          (or (and eqne (not (= (mod (cdr ca) 8) 0))) (xa-air-opt-l-op-fit61-p (cadr c1) fit61-m valtbl)))
-                     (and (not (null c0)) (not (null c1)) (xa-air-opt-l-op-fit61-p (cadr c0) fit61-m valtbl) (xa-air-opt-l-op-fit61-p (cadr c1) fit61-m valtbl)))))
+                          (or (and eqne (not (= (mod (cdr ca) 8) 0))) (xa-air-opt-l-op-fit61-blks-p (cadr c1) fit61-m valtbl blocks)))
+                     (and (not (null c0)) (not (null c1)) (xa-air-opt-l-op-fit61-blks-p (cadr c0) fit61-m valtbl blocks) (xa-air-opt-l-op-fit61-blks-p (cadr c1) fit61-m valtbl blocks)))))
           (if (not may-hit) nil
             (let* ((bad (if (null bad0) (xa-air-opt-shl3-build-bad blocks) bad0))
                    (ndef (if (and (null bad0) (not (null bad))) (put def-m "!shl3!" bad) def-m))
-                   (res (if (null bad) nil (xa-air-opt-l-sr-cmp-shl3-eval opstr c0 c1 ca cb fit61-m valtbl bad))))
+                   (res (if (null bad) nil (xa-air-opt-l-sr-cmp-shl3-eval opstr c0 c1 ca cb fit61-m valtbl blocks bad))))
               (if (and (null res) (eq ndef def-m)) nil (cons ndef res)))))))))
 ;; Collapses a `br` terminator whose true and false `blk-ref` targets are identical into `(jump target)`.
 (def xa-air-opt-collapse-same-br (term)
@@ -2015,7 +2015,7 @@
                      (t nil))))
           (cons bad rw))))))
 ;; Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`.
-(def xa-air-opt-dp-track-i64 (d0 op args valtbl ptr-m vptr-m srng)
+(def xa-air-opt-dp-track-i64 (d0 op args blocks valtbl ptr-m vptr-m srng)
   (let ((c2 (if (fx>= (len op) 3) (byte op 2) 0)))
     (case c2
       (108
@@ -2038,9 +2038,9 @@
                    (if (or (and (fx> (map-len ptr-m) 0)
                                 (let ((rv (xa-air-opt-dp-ref-get v ptr-m)))
                                   (or (has ptr-m (cat "s104:" v)) (has ptr-m (cat "s104:" rv)))))
-                           (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
+                           (xa-air-opt-l-sr-len-load-fit61-p args blocks valtbl))
                      (list ptr-m vptr-m (put srng d0 (cons 0 1152921504606846975))) nil))
-                  ((xa-air-opt-l-sr-len-load-fit61-p args valtbl)
+                  ((xa-air-opt-l-sr-len-load-fit61-p args blocks valtbl)
                    (list ptr-m vptr-m (put srng d0 (cons 0 1152921504606846975))))
                   (t nil)))
               nil))

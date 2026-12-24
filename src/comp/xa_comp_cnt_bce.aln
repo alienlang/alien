@@ -35,9 +35,9 @@
 (def- xa-air-uiv2-var-hi-wl (stk blocks valtbl (fuel i64)) -> bool
   (if (or (null stk) (fx<= fuel 0)) nil
     (let* ((it (car stk)) (rest (cdr stk)) (v (car it)) (lim (cdr it))
-           (rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts v valtbl))))
+           (rg (xa-air-uiv2-range v blocks valtbl)))
       (if (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) lim)) t
-        (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil))
+        (let* ((ins (xa-air-opt-def-inst0 v blocks valtbl))
                (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
                (as (if (null ins) nil (xa-air-inst-args ins))))
           (cond
@@ -48,7 +48,7 @@
             ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
                   (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m lim)))) t)
             ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (equal (cadr as) '(imm-i 3)))
-             (let* ((s2 (xa-air-opt-licm-site (xa-air-v-op-arg1 (car as)) valtbl blocks)) (i2 (if (pairp s2) (nth 1 s2) nil))
+             (let* ((i2 (xa-air-opt-def-inst0 (xa-air-v-op-arg1 (car as)) blocks valtbl))
                     (a2 (if (null i2) nil (xa-air-inst-args i2))) (lim8 (if (fx> lim 134217727) 1073741823 (fxshl lim 3)))
                     (r1 (if (and (not (null i2)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op i2)) "l.val.bits")
                                  (pairp a2) (null (cdr a2)) (eq (xa-air-v-op-tag (car a2)) 'var))

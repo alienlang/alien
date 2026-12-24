@@ -1161,10 +1161,8 @@
 ;; computed there (xa-air-opt-bw-pick-pfx); `cx0` is the context of `fn` when a recheck already computed it, else nil.
 ;; Bounds-check window coalescing rounds & public entry (relocated single core `xa-air-opt-bw-fn-on` lives in `src/comp/xa_opt_notes.aln`).
 (def xa-air-opt-bw-fn (fn) (xa-air-opt-bw-fn-on fn nil))
-;; Cleanup of a versioned function: xa-air-opt-l-fn-core without its known-bits, dominator-propagation and guard
-;; positioning passes, which already ran on the code the copies came from. Strength reduction, jump threading,
-;; block-parameter elimination with jump merging, GVN, diamond fusion, pruning, DCE and allocation coalescing merge
-;; each hot copy's straight-line blocks and share the guard's index words with it.
+;; Cleanup of a versioned function: `xa-air-opt-l-fn-core` without the known-bits, dominator-propagation and guard
+;; passes that already ran on the copied code; merges each hot copy's straight-line blocks and shares guard words.
 (def- xa-air-opt-bw-tidy (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn))
          (valtbl0 (xa-air-fn-valtbl fn))
@@ -1181,7 +1179,7 @@
          (pr (xa-air-opt-prune-unreachable-with-rpo (car fd) (nth 1 sc) (if (or (cdr tr1) (cdr fd)) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-after-prune pr hc))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
-    (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))))
+    (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr)))))
 ;; True when instructions `insts` below index `i` define `cn` by an `l.ult`.
 (def- xa-air-opt-bw-ult-def-p ((insts vec) (i i64) cn)
   (let ((ds (if (fx< i 0) nil (xa-air-inst-dsts (vec-ref insts i)))))
