@@ -16,7 +16,7 @@
           (blk str) (sppm str) (lppm str) (uppm str) (ev-cnt i64) (evs (list (vec i64)))
           (binfo (vec i64)) (extra (vec str)))
 
-  ;; Print CLI usage line to stderr matching desktop_hw_vmm.c.
+  ;; Print CLI usage line to stderr.
   (def print-usage () -> bool !io
     (print-err
       (cat "Usage: desktop_hw_vmm --kernel ELF [--scenario a|b|c|d|e|f|g|h] "

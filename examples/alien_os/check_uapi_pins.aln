@@ -1,0 +1,115 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/check_uapi_pins.aln -- Compile-time Linux KVM/POSIX/libtpms ABI pins for the Pure-Alien
+;;; KVM VMMs, whose sources spell UAPI struct offsets and constants as literals. Every build path (desktop_hw
+;;; builder, Stage 1 KVM test, and BPK bench) runs this against the host C headers before linking a VMM.
+;;; Usage: check_uapi_pins.aln <stage1|desktop> [cc-flag ...]
+
+(import sh :as sh)
+
+;; KVM ioctl numbers, exit reasons, and struct layouts shared by both VMMs.
+(def- kvm-pins () -> (list str)
+  (list "KVM_CREATE_VM==44545ul" "KVM_GET_VCPU_MMAP_SIZE==44548ul" "KVM_CREATE_VCPU==44609ul"
+        "KVM_SET_USER_MEMORY_REGION==1075883590ul" "KVM_RUN==44672ul" "KVM_SET_REGS==1083223682ul"
+        "KVM_GET_SREGS==2167975555ul" "KVM_SET_SREGS==1094233732ul" "KVM_SET_SIGNAL_MASK==1074048651ul"
+        "KVM_EXIT_IO==2" "KVM_EXIT_HLT==5" "KVM_EXIT_MMIO==6" "KVM_EXIT_INTR==10"
+        "KVM_EXIT_IO_IN==0" "KVM_EXIT_IO_OUT==1"
+        "sizeof(struct kvm_userspace_memory_region)==32" "sizeof(struct kvm_segment)==24"
+        "sizeof(struct kvm_sregs)==312" "offsetof(struct kvm_sregs,cs)==0" "offsetof(struct kvm_sregs,ds)==24"
+        "offsetof(struct kvm_sregs,ss)==120" "offsetof(struct kvm_sregs,cr0)==224"
+        "offsetof(struct kvm_sregs,cr3)==240" "offsetof(struct kvm_sregs,cr4)==248"
+        "offsetof(struct kvm_sregs,efer)==264" "sizeof(struct kvm_regs)==144"
+        "offsetof(struct kvm_regs,rsp)==48" "offsetof(struct kvm_regs,rip)==128"
+        "offsetof(struct kvm_regs,rflags)==136" "offsetof(struct kvm_signal_mask,sigset)==4"
+        "offsetof(struct kvm_run,immediate_exit)==1" "offsetof(struct kvm_run,exit_reason)==8"
+        "offsetof(struct kvm_run,io.direction)==32" "offsetof(struct kvm_run,io.size)==33"
+        "offsetof(struct kvm_run,io.port)==34" "offsetof(struct kvm_run,io.count)==36"
+        "offsetof(struct kvm_run,io.data_offset)==40" "offsetof(struct kvm_run,mmio.phys_addr)==32"
+        "offsetof(struct kvm_run,mmio.data)==40" "offsetof(struct kvm_run,mmio.len)==48"
+        "offsetof(struct kvm_run,mmio.is_write)==52"
+        "sizeof(struct itimerval)==32" "ITIMER_REAL==0" "sizeof(struct timespec)==16" "CLOCK_MONOTONIC==1"
+        "(PROT_READ|PROT_WRITE)==3" "(MAP_PRIVATE|MAP_ANONYMOUS)==34" "MAP_SHARED==1"
+        "(O_RDWR|O_CLOEXEC)==524290" "ENOENT==2" "EINTR==4" "EAGAIN==11" "EINVAL==22" "SIGALRM==14"
+        "SIG_BLOCK==0" "SIG_SETMASK==2" "AT_FDCWD==-100"))
+
+;; Syscall numbers and libtpms callback-table layout and signatures used by stage1_kvm_vmm_{sys,tpm,main}.aln.
+(def- stage1-pins () -> (list str)
+  (append (kvm-pins)
+    (list "SYS_ioctl==16" "SYS_openat==257" "SYS_rt_sigprocmask==14" "SYS_rt_sigtimedwait==128"
+          "(O_RDONLY|O_CLOEXEC)==524288" "(O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC)==524865"
+          "(O_RDONLY|O_DIRECTORY|O_CLOEXEC)==589824" "SEEK_SET==0" "SEEK_END==2"
+          "sizeof(struct libtpms_callbacks)==64" "offsetof(struct libtpms_callbacks,sizeOfStruct)==0"
+          "offsetof(struct libtpms_callbacks,tpm_nvram_init)==8"
+          "offsetof(struct libtpms_callbacks,tpm_nvram_loaddata)==16"
+          "offsetof(struct libtpms_callbacks,tpm_nvram_storedata)==24"
+          "offsetof(struct libtpms_callbacks,tpm_nvram_deletename)==32"
+          "sizeof(TPM_BOOL)==1" "sizeof(TPM_RESULT)==4" "TPM_SUCCESS==0" "TPM_FAIL==9" "TPM_RETRY==2048"
+          "TPMLIB_TPM_VERSION_2==1"
+          "__builtin_types_compatible_p(__typeof__(((struct libtpms_callbacks*)0)->tpm_nvram_init),TPM_RESULT(*)(void))"
+          (cat "__builtin_types_compatible_p(__typeof__(((struct libtpms_callbacks*)0)->tpm_nvram_loaddata),"
+               "TPM_RESULT(*)(unsigned char**,uint32_t*,uint32_t,const char*))")
+          (cat "__builtin_types_compatible_p(__typeof__(((struct libtpms_callbacks*)0)->tpm_nvram_storedata),"
+               "TPM_RESULT(*)(const unsigned char*,uint32_t,uint32_t,const char*))")
+          (cat "__builtin_types_compatible_p(__typeof__(((struct libtpms_callbacks*)0)->tpm_nvram_deletename),"
+               "TPM_RESULT(*)(uint32_t,const char*,TPM_BOOL))"))))
+
+;; CPUID, signal, socket, stat, and pthread layouts used by desktop_hw_vmm_{kvm,posix,snap}.aln
+;; (SnapState embeds pthread_t at 144, pthread_mutex_t at 152, and pthread_cond_t at 192 of 240 B).
+(def- desktop-pins () -> (list str)
+  (append (kvm-pins)
+    (list "KVM_API_VERSION==12" "KVM_GET_API_VERSION==44544ul" "KVM_CHECK_EXTENSION==44547ul"
+          "KVM_CAP_IMMEDIATE_EXIT==136" "KVM_GET_SUPPORTED_CPUID==3221794309ul" "KVM_CREATE_IRQCHIP==44640ul"
+          "KVM_SET_CPUID2==1074310800ul" "sizeof(struct kvm_run)==2352" "sizeof(struct kvm_cpuid2)==8"
+          "sizeof(struct kvm_cpuid_entry2)==40" "offsetof(struct kvm_cpuid_entry2,index)==4"
+          "offsetof(struct kvm_cpuid_entry2,ebx)==16" "offsetof(struct kvm_cpuid_entry2,ecx)==20"
+          "sizeof(sigset_t)==128" "SIGPIPE==13" "sizeof(struct sigaction)==152"
+          "offsetof(struct sigaction,sa_handler)==0" "offsetof(struct sigaction,sa_mask)==8"
+          "offsetof(struct timespec,tv_sec)==0" "offsetof(struct timespec,tv_nsec)==8" "CLOCK_REALTIME==0"
+          "sizeof(struct pollfd)==8" "offsetof(struct pollfd,fd)==0" "offsetof(struct pollfd,events)==4"
+          "offsetof(struct pollfd,revents)==6" "POLLIN==1" "POLLOUT==4" "POLLERR==8" "POLLHUP==16" "POLLNVAL==32"
+          "sizeof(struct sockaddr_un)==110" "offsetof(struct sockaddr_un,sun_family)==0"
+          "offsetof(struct sockaddr_un,sun_path)==2" "AF_UNIX==1" "SOCK_STREAM==1" "SOCK_NONBLOCK==2048"
+          "SOCK_CLOEXEC==524288" "sizeof(struct ucred)==12" "offsetof(struct ucred,uid)==4" "SOL_SOCKET==1"
+          "SO_PEERCRED==17" "MSG_NOSIGNAL==16384" "EWOULDBLOCK==11" "EEXIST==17" "ETIMEDOUT==110"
+          "(O_RDONLY|O_NOFOLLOW|O_CLOEXEC)==655360" "(O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)==657410"
+          "(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)==720896"
+          "(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)==655553"
+          "(O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC)==655937"
+          "sizeof(struct stat)==144" "offsetof(struct stat,st_mode)==24" "offsetof(struct stat,st_uid)==28"
+          "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFREG==32768" "S_IFDIR==16384"
+          "sizeof(pthread_t)==8" "sizeof(pthread_mutex_t)==40" "sizeof(pthread_cond_t)==48")))
+
+;; Render `#include` lines.
+(def- inc-lines ((hs (list str)) (acc (list str))) -> str
+  (if (null hs)
+    (bytes-concat (reverse acc))
+    (inc-lines (cdr hs) (cons (cat "#include <" (car hs) ">\n") acc))))
+
+;; Render one `_Static_assert` line per pin, using the pin text as its diagnostic.
+(def- pin-lines ((pins (list str)) (acc (list str))) -> str
+  (if (null pins)
+    (bytes-concat (reverse acc))
+    (pin-lines (cdr pins) (cons (cat "_Static_assert(" (car pins) ",\"" (car pins) "\");\n") acc))))
+
+;; Check pins against host headers with `cc -fsyntax-only`; prints diagnostics and returns 1 on any mismatch.
+(def- check-pins ((pins (list str)) (headers (list str)) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((cc (or (sh/which "cc") ""))
+         (incs (append (list "errno.h" "fcntl.h" "linux/kvm.h" "poll.h" "pthread.h" "signal.h" "stddef.h"
+                             "stdint.h" "sys/ioctl.h" "sys/mman.h" "sys/socket.h" "sys/stat.h" "sys/syscall.h"
+                             "sys/time.h" "sys/un.h" "time.h" "unistd.h")
+                       headers))
+         (src (cat "#define _GNU_SOURCE\n" (inc-lines incs nil)
+                   (pin-lines pins nil)))
+         (r (sh/exec-timeout 30 nil (append (list cc "-std=c11" "-fsyntax-only") flags (list "-x" "c" "-")) src)))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat "[PASS] check_uapi_pins: " (str (length pins)) " pins")) 0)
+      (progn (print-err (cat "[FAIL] check_uapi_pins: " (at r 1) (at r 2))) 1))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (vmm (if (null args) "" (car args))))
+    (cond
+      ((equal vmm "stage1")
+       (check-pins (stage1-pins) (list "libtpms/tpm_library.h" "libtpms/tpm_error.h" "libtpms/tpm_types.h") (cdr args)))
+      ((equal vmm "desktop") (check-pins (desktop-pins) nil (cdr args)))
+      (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop> [cc-flag ...]") 2)))))

@@ -487,7 +487,19 @@
 
 ;; Guest staging, policy orchestration, and M5c K8/K9 self-test leaves.
 (def xa-bpk-s1-guest-boot-src ()
-  '(;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
+  '(;; 128-byte AOSC mirror record, held as 16 packed words.
+    (struct-layout S1Aosc
+      (w0 u64) (w1 u64) (w2 u64) (w3 u64) (w4 u64) (w5 u64) (w6 u64) (w7 u64)
+      (w8 u64) (w9 u64) (w10 u64) (w11 u64) (w12 u64) (w13 u64) (w14 u64) (w15 u64))
+
+    ;; Boot media header (560 B) written by the VMM at 0x200000 and snapshotted into private Stage-1 RAM.
+    (struct-layout :packed S1BootMedia
+      (mirror_a S1Aosc) (mirror_b S1Aosc)
+      (admit_args S1Aosc) (admit_arg16 i64) (admit_arg17 i64)
+      (boot_count u64) (mode u32) (force_recovery u32) (tamper_handoff u32) (tamper_dup_secret u32)
+      (m5_test_mode u32) (m5_reimage_b S1Aosc) (reserved u32))
+
+    ;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
     (def s1_m5_k8_mut_neg ((win (slice u8)) (mut (slice u8 mut)) (kind i64)) -> i64
       (if (or (< (len win) 128) (< (len mut) 128)) (return 0))
       (let ((i i64 0))
@@ -505,7 +517,7 @@
     ;; Returns 0=none, 1=k8_ok, 2=k9_ok, or negative error (-1=k9_neg, -2=k9_cut, -3=k9_done, -4=k8_fail).
     (def s1_guest_m5_dispatch ((bm (slice u8)) (win (slice u8)) (mut (slice u8 mut))) -> i64
       (if (or (< (len bm) 556) (< (len win) 128) (< (len mut) 128)) (return -4))
-      (let ((mode i64 (load-u32 bm 424)))
+      (let ((mode i64 (field-get S1BootMedia m5_test_mode bm 0)))
         (if (= mode 0) (return 0))
         (if (= mode 2)
           (let ((k9 i64 (call-leaf s1_guest_m5_k9_check)))
@@ -517,7 +529,7 @@
             (set! k (+ k 1))))
         (let ((i i64 0))
           (while (< i 128)
-            (put! mut i (at bm (+ 428 i)))
+            (put! mut i (at bm (+ (offsetof S1BootMedia m5_reimage_b) i)))
             (set! i (+ i 1))))
         (if (or (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 0) 1)
                 (!= (call-leaf s1_m5_recovery_bcb_reset_ok mut 3 1) 1)
@@ -671,7 +683,7 @@
     ;; Initializes Stage-1 workspace (stack guard paint + arena staging + CRC) and snapshots BootMedia
     ;; from media[0..560) into private Stage-1 RAM arena[83328..83888) (no TOCTOU); stack limit in arena[83912].
     (def s1_guest_init_and_snap ((arena (slice u8 mut)) (stk (slice u8 mut)) (media (slice u8))) -> i64
-      (if (or (< (len arena) 83968) (< (len media) 560)) (return -1))
+      (if (or (< (len arena) 83968) (< (len media) (sizeof S1BootMedia))) (return -1))
       (let* ((lim i64 (load-u64 arena 83912))
              (pk i64 (call-leaf s1_guest_init_workspace arena stk lim)))
         (if (< pk 0) (return pk))
@@ -688,7 +700,7 @@
       (if (or (< (len crb) 4096) (< (len arena) 1200) (< (len bm) 428)) (return -1))
       (let* ((mirror i64 (load-u64 arena 1136))
              (woff i64 (if (= mirror 1) 0 128)))
-        (put-u64! arena 0 (load-u32 bm 412))
+        (put-u64! arena 0 (field-get S1BootMedia force_recovery bm 0))
         (put-u64! arena 8 (at bm (+ woff 24)))
         (put-u64! arena 16 (at bm (+ woff 25)))
         (put-u64! arena 24 (at bm (+ woff 26)))
@@ -709,7 +721,7 @@
             (let ((nv_floor i64 (load-u64 arena 1128)) (i i64 0))
               (if (< nv_floor 0) (return -1))
               (while (< i 144)
-                (put-u64! arena i (load-u64 bm (+ 256 i)))
+                (put-u64! arena i (load-u64 bm (+ (offsetof S1BootMedia admit_args) i)))
                 (set! i (+ i 8)))
               (put-u64! arena 80 nv_floor)
               (if (!= (call-leaf s1_ba_release_admit arena) 1)
@@ -941,7 +953,7 @@
                  (return (call-leaf s1_set_desc arena 480640 560
                            (if (= (load-u64 arena 1136) 1) 480640 480768) 128)))))
            (if (= st 4)
-             (let ((m5m i64 (load-u32 arena 83752))
+             (let ((m5m i64 (load-u32 arena (+ 83328 (offsetof S1BootMedia m5_test_mode))))
                    (ch i64 (load-u64 arena 1144)))
                (if (or (< prev_rc 0) (and (= m5m 1) (!= ch 2)))
                  (let* ((c i64 (if (and (>= prev_rc -3) (<= prev_rc -1)) (- 10 prev_rc) 14))
@@ -959,14 +971,14 @@
                       (c i64 (if (and (>= idx 1) (<= idx 17)) idx 1))
                       (n i64 (call-leaf s1_fmt_fail arena c)))
                  (return (- 0 n)))
-               (let* ((mode i64 (load-u32 arena 83736))
-                      (tho i64 (if (!= (load-u32 arena 83744) 0) 1 0))
-                      (tdup i64 (if (!= (load-u32 arena 83748) 0) 1 0))
+               (let* ((mode i64 (load-u32 arena (+ 83328 (offsetof S1BootMedia mode))))
+                      (tho i64 (if (!= (load-u32 arena (+ 83328 (offsetof S1BootMedia tamper_handoff))) 0) 1 0))
+                      (tdup i64 (if (!= (load-u32 arena (+ 83328 (offsetof S1BootMedia tamper_dup_secret))) 0) 1 0))
                       (mword i64 (bit-or mode (bit-or (shl tho 32) (shl tdup 33)))))
                  (put-u64! arena 1168 (load-u64 arena 83920))
-                 (put-u64! arena 1176 (load-u64 arena 83728))
+                 (put-u64! arena 1176 (load-u64 arena (+ 83328 (offsetof S1BootMedia boot_count))))
                  (put-u64! arena 1184 mword)
-                 (put-u64! arena 1192 (load-u32 arena 83752))
+                 (put-u64! arena 1192 (load-u32 arena (+ 83328 (offsetof S1BootMedia m5_test_mode))))
                  (put-u64! arena 83904 6)
                  (put-u64! arena 83984 397312)
                  (put-u64! arena 83992 131072)

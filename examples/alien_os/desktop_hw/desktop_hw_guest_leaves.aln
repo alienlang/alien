@@ -969,34 +969,6 @@
           (if (!= diff2 0) (return 2) (return 0))))
       (return -1))))
 
-;; Format one Typed Alien-S parameter into a C99 prototype argument fragment.
-(def xa-dhw-c-param (p)
-  (let* ((nm (str (car p)))
-         (ty (cadr p)))
-    (cond
-      ((and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (pairp (cddr ty)) (eq (nth 2 ty) 'mut))
-       (cat "uint8_t *" nm "_base, int64_t " nm "_len"))
-      ((and (pairp ty) (eq (car ty) 'slice))
-       (cat "const uint8_t *" nm "_base, int64_t " nm "_len"))
-      (t (cat "int64_t " nm)))))
-
-;; Join formatted C99 parameter list into a comma-separated string.
-(def xa-dhw-c-params (ps acc)
-  (cond
-    ((null ps) (if (= (len acc) 0) "void" acc))
-    ((= (len acc) 0) (xa-dhw-c-params (cdr ps) (xa-dhw-c-param (car ps))))
-    (t (xa-dhw-c-params (cdr ps) (cat acc ", " (xa-dhw-c-param (car ps)))))))
-
-;; Render C99 extern prototypes for every leaf definition in forms.
-(def xa-dhw-emit-c-header-lines (forms acc)
-  (if (null forms)
-    (cat "#ifndef DESKTOP_HW_GUEST_LEAVES_H\n#define DESKTOP_HW_GUEST_LEAVES_H\n#include <stdint.h>\n" acc "#endif\n")
-    (let* ((f (car forms))
-           (line (if (and (pairp f) (eq (car f) 'def))
-                   (cat "extern int64_t " (str (cadr f)) "(" (xa-dhw-c-params (nth 2 f) "") ");\n")
-                   "")))
-      (xa-dhw-emit-c-header-lines (cdr forms) (cat acc line)))))
-
 ;; Combined freestanding desktop_hw guest auxiliary leaf source list.
 (def xa-dhw-guest-leaves-src ()
   (append (xa-dhw-guest-sha-k-src)
@@ -1020,8 +992,7 @@
 
 ;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw guest auxiliary leaves.
 (def xa-dhw-guest-leaves-emit (raw wrapper dump) !fs-rw
-  (let* ((src-forms (xa-dhw-guest-leaves-src))
-         (routines (xa-air-rt-s-expand-mod src-forms))
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-dhw-guest-leaves-src)))
          (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
@@ -1035,7 +1006,6 @@
     (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "desktop_hw guest leaves need no constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
     (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
-    (write-file (cat raw ".h") (xa-dhw-emit-c-header-lines (append (xa-dhw-leaves-src) src-forms) ""))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
     (write-file wrapper
       (xa-dhw-asm-symbols (xa-dhw-leaf-names routines nil) "dhw_alien_guest_leaves" tbl base size

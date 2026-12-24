@@ -148,7 +148,21 @@
 
 ;; Freestanding --strict-unpriv Typed Alien-S Ring-0 custody, DOM0 canary, bootinfo, and fault/syscall leaves.
 (def xa-dhw-hal-r0-src ()
-  '(;; Read residual DOM0 surface/stack words via volatile MMIO, then poison both with 0xCAFEBABE.
+  '(;; Ring-3 domain context g_r3_ctx (184 B). Offsets 0..79 are also spelled as CTX_* in desktop_hw_entry.S.
+    (struct-layout DhwRing3Ctx
+      (r0_rsp u64) (r0_rbp u64) (r0_rbx u64) (r0_r12 u64) (r0_r13 u64) (r0_r14 u64) (r0_r15 u64) (r0_rflags u64)
+      (kernel_cr3 u64) (app_cr3 u64) (app_surf_gpa u64) (app_stack_gpa u64)
+      (clip_x u32) (clip_y u32) (clip_w u32) (clip_h u32)
+      (commit_blocked u32) (active_dom u32) (active_slot u32) (exited_clean u32) (faulted u32) (fault_vec u32)
+      (fault_cr2 u64) (fault_err u64) (fault_rip u64)
+      (commit_count u32) (commit_rejects u32) (app_exit_code u32) (r0_df_nonzero u32) (frame_seq u64))
+
+    ;; INT 0x80 trap frame (160 B): 15 GPRs pushed by isr_syscall_stub, then the 5-qword CPU frame.
+    (struct-layout DhwTrapFrame
+      (r15 u64) (r14 u64) (r13 u64) (r12 u64) (r11 u64) (r10 u64) (r9 u64) (r8 u64) (rbp u64) (rdi u64)
+      (rsi u64) (rdx u64) (rcx u64) (rbx u64) (rax u64) (rip u64) (cs u64) (rflags u64) (rsp u64) (ss u64))
+
+    ;; Read residual DOM0 surface/stack words via volatile MMIO, then poison both with 0xCAFEBABE.
     (def dhw_hal_dom0_canary_rw ((surf (slice u8 mut)) (stk (slice u8 mut))) -> i64
       (if (or (< (len surf) 4) (< (len stk) 4)) (return -1))
       (let* ((rem i64 (bit-or (mmio-load-u32 surf 0) (mmio-load-u32 stk 0))))
@@ -197,14 +211,14 @@
     ;; Record Ring-0/Ring-3 fault into DhwRing3Ctx and pack serial telemetry vals[0..40).
     ;; args[0..48): u64 {vec, cr2, err, rip, cs, rflags}. Returns 1=kernel panic (4 vals), 2=user fault (5 vals).
     (def dhw_hal_record_fault ((ctx (slice u8 mut)) (args (slice u8)) (vals (slice u8 mut))) -> i64
-      (if (or (< (len ctx) 184) (< (len args) 48) (< (len vals) 40)) (return 0))
+      (if (or (< (len ctx) (sizeof DhwRing3Ctx)) (< (len args) 48) (< (len vals) 40)) (return 0))
       (let* ((vec i64 (load-u64 args 0))
              (cr2 i64 (load-u64 args 8))
              (err i64 (load-u64 args 16))
              (rip i64 (load-u64 args 24))
              (cs i64 (load-u64 args 32))
              (rflags i64 (load-u64 args 40)))
-        (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
+        (if (!= (bit-and rflags 1024) 0) (field-put! DhwRing3Ctx r0_df_nonzero ctx 0 1))
         (if (!= (bit-and cs 3) 3)
           (progn
             (put-u64! vals 0 vec)
@@ -212,12 +226,12 @@
             (put-u64! vals 16 err)
             (put-u64! vals 24 (bit-and rip 4294967295))
             (return 1)))
-        (put-u32! ctx 128 1)
-        (put-u32! ctx 132 (bit-and vec 4294967295))
-        (put-u64! ctx 136 cr2)
-        (put-u64! ctx 144 err)
-        (put-u64! ctx 152 rip)
-        (put-u64! vals 0 (load-u32 ctx 116))
+        (field-put! DhwRing3Ctx faulted ctx 0 1)
+        (field-put! DhwRing3Ctx fault_vec ctx 0 (bit-and vec 4294967295))
+        (field-put! DhwRing3Ctx fault_cr2 ctx 0 cr2)
+        (field-put! DhwRing3Ctx fault_err ctx 0 err)
+        (field-put! DhwRing3Ctx fault_rip ctx 0 rip)
+        (put-u64! vals 0 (field-get DhwRing3Ctx active_dom ctx 0))
         (put-u64! vals 8 vec)
         (put-u64! vals 16 (bit-and cr2 4294967295))
         (put-u64! vals 24 err)
@@ -226,37 +240,37 @@
 
     ;; Record DF=1 violation if RFLAGS bit 10 is set upon Ring-3 return or syscall entry.
     (def dhw_hal_check_df ((ctx (slice u8 mut)) (rflags i64)) -> i64
-      (if (< (len ctx) 184) (return -1))
-      (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
+      (if (< (len ctx) (sizeof DhwRing3Ctx)) (return -1))
+      (if (!= (bit-and rflags 1024) 0) (field-put! DhwRing3Ctx r0_df_nonzero ctx 0 1))
       (return 0))
 
     ;; Finalize INT 0x80 SYS_UI_COMMIT result (ok=1 -> set frame_seq, inc commit_count, rax=0; else reject).
     (def dhw_hal_commit_post ((ctx (slice u8 mut)) (tf (slice u8 mut)) (ok i64) (next_seq i64)) -> i64
-      (if (or (< (len ctx) 184) (< (len tf) 160)) (return -1))
+      (if (or (< (len ctx) (sizeof DhwRing3Ctx)) (< (len tf) (sizeof DhwTrapFrame))) (return -1))
       (if (= ok 1)
         (progn
-          (put-u64! ctx 176 next_seq)
-          (put-u32! ctx 160 (bit-and (+ (load-u32 ctx 160) 1) 4294967295))
-          (put-u64! tf 112 0)
+          (field-put! DhwRing3Ctx frame_seq ctx 0 next_seq)
+          (field-put! DhwRing3Ctx commit_count ctx 0 (bit-and (+ (field-get DhwRing3Ctx commit_count ctx 0) 1) 4294967295))
+          (field-put! DhwTrapFrame rax tf 0 0)
           (return 0)))
-      (put-u32! ctx 164 (bit-and (+ (load-u32 ctx 164) 1) 4294967295))
-      (put-u64! tf 112 -1)
+      (field-put! DhwRing3Ctx commit_rejects ctx 0 (bit-and (+ (field-get DhwRing3Ctx commit_rejects ctx 0) 1) 4294967295))
+      (field-put! DhwTrapFrame rax tf 0 -1)
       (return -1))
 
     ;; Validate INT 0x80 entry: record DF=1, check CPL=3, handle SYS_APP_EXIT(2), return 1 for SYS_UI_COMMIT else 0.
     (def dhw_hal_syscall_prep ((ctx (slice u8 mut)) (tf (slice u8 mut)) (rflags i64)) -> i64
-      (if (or (< (len ctx) 184) (< (len tf) 160)) (return 0))
-      (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
-      (if (!= (bit-and (load-u64 tf 128) 3) 3)
-        (progn (put-u64! tf 112 -1) (return 0)))
-      (let* ((num i64 (load-u64 tf 112)))
+      (if (or (< (len ctx) (sizeof DhwRing3Ctx)) (< (len tf) (sizeof DhwTrapFrame))) (return 0))
+      (if (!= (bit-and rflags 1024) 0) (field-put! DhwRing3Ctx r0_df_nonzero ctx 0 1))
+      (if (!= (bit-and (field-get DhwTrapFrame cs tf 0) 3) 3)
+        (progn (field-put! DhwTrapFrame rax tf 0 -1) (return 0)))
+      (let* ((num i64 (field-get DhwTrapFrame rax tf 0)))
         (if (= num 1) (return 1))
         (if (= num 2)
           (progn
-            (put-u32! ctx 124 1)
-            (put-u32! ctx 168 (bit-and (load-u64 tf 72) 4294967295))
+            (field-put! DhwRing3Ctx exited_clean ctx 0 1)
+            (field-put! DhwRing3Ctx app_exit_code ctx 0 (bit-and (field-get DhwTrapFrame rdi tf 0) 4294967295))
             (return 2)))
-        (put-u64! tf 112 -1)
+        (field-put! DhwTrapFrame rax tf 0 -1)
         (return 0)))
 
     ;; Secure-zero Ring-3 stack and surface and install SysV exit trampoline at top of stack.

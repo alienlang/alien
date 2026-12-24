@@ -1,11 +1,12 @@
 ;;; examples/alien_os/desktop_hw/desktop_hw_isa_leaves.aln -- Privileged x86-64 ISA HAL leaves
-;;; for the bare-metal 1280x800 KVM desktop guest (COM1 port I/O, ACPI shutdown/halt).
+;;; for the bare-metal 1280x800 KVM desktop guest (COM1 port I/O, ACPI shutdown/halt, GDT/IDT/TR/CR3
+;;; loads, and the LAPIC spurious-interrupt hardware ISR).
 ;;;
 ;;; Compiled strictly separately via `build/alien --target x86-64-none --allow-priv-isa` and
 ;;; dual-gated in build_desktop_hw.aln: PASS under `--allow-priv-isa` and REJECT under
 ;;; `--strict-unpriv` without `--allow-priv-isa`, with 0 SSE/AVX/x87 in desktop_hw_guest.elf.
 
-;; Privileged x86-64 ISA leaf module source (2 leaves: COM1 port I/O, ACPI shutdown/halt).
+;; Privileged x86-64 ISA leaf module source (5 leaves: COM1, ACPI shutdown, LGDT, LTR+LIDT, CR3).
 (def xa-dhw-isa-leaves-src ()
   '(;; Write up to n bytes from buf[0..n) to COM1 serial port 0x3F8 (1016).
     (def dhw_isa_com1_write ((buf (slice u8)) (n i64)) -> i64
@@ -23,4 +24,27 @@
       (x64-out16! 1540 8192)
       (while (= 1 1)
         (x64-hlt))
+      (return 0))
+
+    ;; Load GDTR from the 10-byte descriptor desc (the caller reloads CS/SS/DS/ES via dhw_reload_segs next).
+    (def dhw_isa_lgdt ((desc (slice u8))) -> i64
+      (x64-lgdt! desc)
+      (return 0))
+
+    ;; Load TR with the TSS selector, then IDTR from the 10-byte descriptor desc.
+    (def dhw_isa_ltr_lidt ((desc (slice u8)) (tss_sel i64)) -> i64
+      (x64-ltr! tss_sel)
+      (x64-lidt! desc)
+      (return 0))
+
+    ;; Install page-table root cr3 (full non-global TLB flush).
+    (def dhw_isa_wrcr3 ((cr3 i64)) -> i64
+      (x64-wrcr3! cr3)
+      (return 0))))
+
+;; Hardware ISR module source (1 leaf), kept apart so the ISA reject gate above still reaches a privileged opcode.
+(def xa-dhw-isr-leaves-src ()
+  '(;; LAPIC spurious interrupt (vector 0xFF, DPL=0): no EOI is due, so resume the interrupted context.
+    (def isr_spurious_stub ((frame (ptr u64))) -> i64
+      (attrs hw-isr)
       (return 0))))

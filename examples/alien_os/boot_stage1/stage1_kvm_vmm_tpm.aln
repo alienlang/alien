@@ -1,20 +1,20 @@
 ;;; Pure-Alien TPM 2.0 wire command builders, response validators, and CTR-BOOT provisioning
-;;; over the thin libtpms C-ABI shim (s1_tpm_*) for stage1_kvm_vmm.
+;;; and libtpms NVRAM callbacks (direct `ffi-callback` trampolines, zero C shim) for stage1_kvm_vmm.
 
 (module stage1_kvm_vmm_tpm
   (export tpm-init-instance tpm-terminate tpm-set-power-cut tpm-reset-cuts tpm-get-cuts
           tpm-startup-clear tpm-shutdown-clear tpm-nv-counter-define tpm-nv-counter-inc
           tpm-nv-counter-read-public tpm-nv-counter-read tpm-provision-ctr-boot
-          tpm-process-raw nvram-load nvram-store nvram-delete)
+          tpm-process-raw)
 
-  (extern-c c-tpm-reg-cbs "s1_tpm_reg_cbs" () -> i32)
+  (extern-c c-tpm-reg-cbs "TPMLIB_RegisterCallbacks" ((cbs c-ptr)) -> u32)
   (extern-c c-tpm-choose-ver "TPMLIB_ChooseTPMVersion" ((ver i32)) -> u32)
   (extern-c c-tpm-main-init "TPMLIB_MainInit" () -> u32)
   (extern-c c-tpm-term "TPMLIB_Terminate" () -> void)
   (extern-c c-tpm-process "TPMLIB_Process"
     ((rsp-out c-ptr) (rlen-out c-ptr) (rbuf-out c-ptr) (cmd c-ptr) (clen u32)) -> u32)
   (extern-c c-tpm-free "TPM_Free" ((buf c-ptr)) -> void)
-  (extern-c c-open-nv "s1_open_nv" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-sys-open "s1_sys_open" ((path c-str) (flags i64) (mode i64)) -> i64)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -74,7 +74,7 @@
           (t nil)))))
 
   ;; Pure-Alien libtpms nvram_loaddata callback over Pure-Alien NvState.
-  (def nvram-load ((data-out int) (len-out int) (name-ptr int)) -> i64 !ffi
+  (def- nvram-load ((data-out int) (len-out int) (tpm-num i64) (name-ptr int)) -> i64 !ffi
     (let* ((st (get-nv-state))
            (disk (nvstate-disk st)))
       (if (not disk)
@@ -94,9 +94,9 @@
         (let ((path (nv-blob-path name-ptr nil)))
           (if (null path)
             9
-            (let ((fd (as-fx (c-open-nv path 524288 0))))
+            (let ((fd (as-fx (c-sys-open path 524288 0))))
               (if (fx< fd 0)
-                (if (fx= (get-errno) 2) 2048 9)
+                (if (fx= fd -2) 2048 9)
                 (let ((sz (as-fx (c-lseek fd 0 2))))
                   (if (or (fx<= sz 0) (fx> sz 4194304) (not (fx= (as-fx (c-lseek fd 0 0)) 0)))
                     (progn (c-close fd) 9)
@@ -113,7 +113,7 @@
                               0))))))))))))))
 
   ;; Pure-Alien libtpms nvram_storedata callback with atomic rename+fsync and mid-write power-cut injection.
-  (def nvram-store ((data-ptr int) (length i64) (name-ptr int)) -> i64 !ffi
+  (def- nvram-store ((data-ptr int) (length i64) (tpm-num i64) (name-ptr int)) -> i64 !ffi
     (if (or (= data-ptr 0) (fx<= length 0))
       9
       (let* ((st (get-nv-state))
@@ -134,7 +134,7 @@
                 (tmp (nv-blob-path name-ptr t)))
             (if (or (null path) (null tmp))
               9
-              (let ((fd (as-fx (c-open-nv tmp 524865 384))))
+              (let ((fd (as-fx (c-sys-open tmp 524865 384))))
                 (if (fx< fd 0)
                   9
                   (let* ((cut (nvstate-cut st))
@@ -153,7 +153,7 @@
                              (cok (and (fx= (as-fx (c-close fd)) 0) fok)))
                         (if (or (not cok) (not (fx= (as-fx (c-rename tmp path)) 0)))
                           (progn (c-unlink tmp) 9)
-                          (let ((dfd (as-fx (c-open-nv "." 589824 0))))
+                          (let ((dfd (as-fx (c-sys-open "." 589824 0))))
                             (if (fx< dfd 0)
                               9
                               (let* ((dfok (fx= (as-fx (c-fsync dfd)) 0))
@@ -161,7 +161,7 @@
                                 (if (and dfok dcok) 0 9))))))))))))))))
 
   ;; Pure-Alien libtpms nvram_deletename callback.
-  (def nvram-delete ((name-ptr int) (must-exist bool)) -> i64 !ffi
+  (def- nvram-delete ((tpm-num i64) (name-ptr int) (must-exist bool)) -> i64 !ffi
     (let ((st (get-nv-state)))
       (if (not (nvstate-disk st))
         0
@@ -172,6 +172,29 @@
                  (and (not must-exist) (fx= (get-errno) 2)))
              0)
             (t 9))))))
+
+  ;; Pure-Alien libtpms nvram_init callback (state is created lazily by get-nv-state).
+  (def- nvram-init () -> i64 0)
+
+  ;; Register the four NVRAM callbacks through a 64-byte struct libtpms_callbacks (sizeOfStruct at 0,
+  ;; init/load/store/delete at 8/16/24/32, optional I/O hooks at 40/48/56 left NULL). libtpms copies it.
+  (def- register-callbacks () -> bool !ffi
+    (let ((cbs (ffi-alloc-buf 64)))
+      (if (= cbs 0)
+        nil
+        (progn
+          (ffi-memset cbs 0 64)
+          (ffi-write-i32 cbs 0 64)
+          (ffi-write-ptr cbs 8 (ffi-callback nvram-init () -> u32))
+          (ffi-write-ptr cbs 16 (ffi-callback nvram-load
+                                  ((data c-ptr) (length c-ptr) (tpm-num u32) (name c-ptr)) -> u32))
+          (ffi-write-ptr cbs 24 (ffi-callback nvram-store
+                                  ((data c-ptr) (length u32) (tpm-num u32) (name c-ptr)) -> u32))
+          (ffi-write-ptr cbs 32 (ffi-callback nvram-delete
+                                  ((tpm-num u32) (name c-ptr) (must-exist bool)) -> u32))
+          (let ((rc (as-fx (c-tpm-reg-cbs cbs))))
+            (ffi-free-buf cbs 64)
+            (fx= rc 0))))))
 
   ;; Forward raw CRB command buffer to TPMLIB_Process; returns response byte count or -1.
   (def tpm-process-raw ((cmd int) (clen i64) (rsp int) (rcap i64)) -> i64 !ffi
@@ -264,7 +287,7 @@
         (ffi-state-set (make-NvState t (nvstate-cut st) (nvstate-cuts st)
                          (nvstate-mem-ptr st) (nvstate-mem-len st))))
       (cond
-        ((or (not (fx= (as-fx (c-tpm-reg-cbs)) 0))
+        ((or (not (register-callbacks))
              (not (fx= (as-fx (c-tpm-choose-ver 1)) 0)))
          nil)
         ((not (fx= (as-fx (c-tpm-main-init)) 0))
