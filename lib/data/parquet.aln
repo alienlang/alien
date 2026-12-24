@@ -13,6 +13,7 @@
   (import data.parquet_bytes :as by)
   (import compress.snappy :as snappy)
   (import zstd :as zstd)
+  (import zstd_wksp :as zw)
   (import data.arrow_ipc_lz4 :as z4)
   (export File Leaf Node Chunk Stats Limits make-limits default-limits limits-footer limits-nodes limits-bytes limits-pages limits-values
           open open-limited schema leaves leaf-names row-count group-count group-rows chunk-of created-by key-values
@@ -713,49 +714,10 @@
         ((r/Ok seg)
          (if (page-bounds-ok? (by/seg-offsets seg) spans 0) (vec seg) nil)))))
 
-  ;; Walks 3-byte RFC 8878 block headers of one standard Zstandard frame; true iff the frame ends exactly at e.
-  (def- zstd-single-frame-blks? ((s str) (p i64) (e i64) (chk i64)) -> bool
-    (if (fx> (fx+ p 3) e) nil
-      (let* ((bh (fxor (byte s p) (fxor (fxshl (byte s (fx+ p 1)) 8) (fxshl (byte s (fx+ p 2)) 16))))
-             (btype (fxand (fxshr bh 1) 3))
-             (cbytes (if (fx= btype 1) 1 (fxshr bh 3)))
-             (nxt (fx+ (fx+ p 3) cbytes)))
-        (cond
-          ((or (fx= btype 3) (fx> nxt e)) nil)
-          ((fx= (fxand bh 1) 1) (fx= (fx+ nxt chk) e))
-          (t (zstd-single-frame-blks? s nxt e chk))))))
-
-  ;; Zero-alloc O(blocks) guard verifying s[q..e) is a single standard RFC 8878 Zstandard frame (no skippable or
-  ;; concatenated frames) so decompress-range-into-u8! runs in O(1) stack on Wasm32 --wasm-compact --wasm-no-tail-call.
-  (def- zstd-single-frame? ((s str) (q i64) (e i64)) -> bool
-    (if (or (fx< (fx- e q) 8) (not (fx= (bytes-u32-at s q) 4247762216))) nil
-      (let* ((flags (byte s (fx+ q 4)))
-             (one (not (fx= (fxand flags 32) 0)))
-             (chk (if (not (fx= (fxand flags 4) 0)) 4 0))
-             (idc (fxand flags 3))
-             (ids (if (fx= idc 3) 4 idc))
-             (szc (fxshr flags 6))
-             (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
-             (p (fx+ (fx+ (fx+ q 5) (if one 0 1)) (fx+ ids fs))))
-        (and (fx= (fxand flags 8) 0) (fx<= p e) (zstd-single-frame-blks? s p e chk)))))
-
-  ;; True when every compressed span in xs is a single standard RFC 8878 Zstandard frame (so decompress-range-into-u8!
-  ;; stays O(1)-stack on Wasm32 --wasm-compact --wasm-no-tail-call; multi-frame chunks fall back to zstd/decompress-range).
-  (def- all-zstd-single-frame? ((s str) (xs (list p/PlainSpan))) -> bool
-    (or (null xs)
-        (let ((sp (car xs)))
-          (and (or (not (p/plainspan-comp sp)) (zstd-single-frame? s (p/plainspan-q sp) (p/plainspan-e sp)))
-               (all-zstd-single-frame? s (cdr xs))))))
-
-  ;; Decompresses one compressed page payload s[q..e) into reusable scratch !u8-vec across ZSTD (6), Snappy (1),
-  ;; and LZ4_RAW (7), returning empty !u8-vec on any decode error or length mismatch.
+  ;; Decompresses one compressed page payload s[q..e) into reusable scratch !u8-vec across Snappy (1) and LZ4_RAW (7),
+  ;; returning empty !u8-vec on any decode error or length mismatch (ZSTD uses zstd_wksp via stream-zstd-col / read-zstd-sc).
   (def- decompress-page-into ((s str) (codec i64) (q i64) (e i64) (raw i64) (sc !u8-vec)) -> !u8-vec
-    (cond
-      ((fx= codec 6)
-       (let (((sc1 !u8-vec) (zstd/decompress-range-into-u8! sc s q e raw 134217728)))
-         (if (fx= (zstd/dctx-decoded-len sc1) raw) sc1 (u8-vec-make 0 0))))
-      ((fx= codec 1) (snappy/decompress-into-u8! s q e raw sc))
-      (t (z4/block-decompress-into-u8! s q e raw sc))))
+    (if (fx= codec 1) (snappy/decompress-into-u8! s q e raw sc) (z4/block-decompress-into-u8! s q e raw sc)))
 
   ;; Streams required PLAIN INT64 pages directly into chunk-wide !i64-vec out using ONE reusable scratch !u8-vec.
   ;; Returns empty i64-vec on any decode mismatch.
@@ -798,34 +760,66 @@
               (let (((o2 !f64-vec) (v/u8-to-f64-into! sc1 out base pn)))
                 (stream-plain-doubles s codec (cdr xs) (fx+ base pn) sc1 o2))))))))
 
-  ;; Inflates compressed BYTE_ARRAY pages into per-page Segs (for typical <1 MiB input pages this avoids chunk-wide
-  ;; large-object worker_slab mmap contention under 8-core pmap-vec): Snappy/LZ4_RAW use zero-copy decompress-range,
-  ;; while ZSTD reuses one scratch !u8-vec across pages.
+  ;; Self-tail-recursive single-chunk ZSTD workspace decoder (reuses one ftab/fscr/htab/htab2 across all pages in c;
+  ;; used by read-column and read-parallel, eliminating duplicate dctx-decode-in! bytecode on Wasm32).
+  (def- stream-zstd-col ((s str) (c m/Chunk) (g i64) (rows i64) (tab f64-vec)
+                         (mode i64) (n i64) (rtot i64) (all-spans (list p/PlainSpan))
+                         (xs (list p/PlainSpan)) (base i64) (dc zstd/Dictionary)
+                         (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec) (bout !u8-vec)
+                         (dst !u8-vec) (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
+                         (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (? Column)
+    (if (null xs)
+      (let ((leaf (m/chunk-leaf c)) (empty (i64-vec-make 0 0)) (stats (m/chunk-stats c)))
+        (cond
+          ((fx= mode 1) (make-column leaf g n empty empty (v/Ints iout) stats rows tab))
+          ((fx= mode 4) (make-column leaf g n empty empty (v/I32s i32out) stats rows tab))
+          ((fx= mode 2)
+           (let ((sum (f64-vec-sum fout)))
+             (if (not (f64= sum sum)) nil (make-column leaf g n empty empty (v/Floats fout (map)) stats rows tab))))
+          (t
+           (let* ((pg (bytes-from-tvec bout 0 rtot))
+                  (segs (coalesced-bytes-seg pg all-spans n rtot empty)))
+             (if (null segs) nil (make-column leaf g n empty empty (v/Bytes segs) stats rows tab))))))
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
+        (if (and (not (zw/wksp-active? fscr)) (not (p/plainspan-comp sp)))
+          (stream-zstd-col s c g rows tab mode n rtot all-spans (cdr xs) (fx+ base pn) dc
+                           (if (fx= mode 1) (v/str-to-i64-into! s q iout base pn) iout)
+                           (if (fx= mode 2) (v/str-to-f64-into! s q fout base pn) fout)
+                           (if (fx= mode 4) (v/str-to-i32v-into! s q i32out base pn) i32out)
+                           (if (fx= mode 5) (u8-vec-copy-str bout (p/plainspan-boff sp) (sub s q e)) bout)
+                           dst ftab fscr htab htab2)
+          (let (((fs0 (!i32-vec 320)) (if (zw/wksp-active? fscr) fscr
+                                        (zw/wksp-open-dict-range! fscr s q e dc raw 134217728))))
+            (zw/zctx-wksp-step! (s dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+              (if (zw/wksp-active? fs1)
+                (stream-zstd-col s c g rows tab mode n rtot all-spans xs base dc iout fout i32out bout d1 ft1 fs1 ht1 ht21)
+                (if (not (and (fx= (i32-vec-ref fs1 288) -1) (fx= (i32-vec-ref fs1 315) 0) (fx= (i32-vec-ref fs1 291) raw))) nil
+                  (stream-zstd-col s c g rows tab mode n rtot all-spans (cdr xs) (fx+ base pn) dc
+                                   (if (fx= mode 1) (v/u8-to-i64-into! d1 iout base pn) iout)
+                                   (if (fx= mode 2) (v/u8-to-f64-into! d1 fout base pn) fout)
+                                   (if (fx= mode 4) (v/u8-to-i32v-into! d1 i32out base pn) i32out)
+                                   (if (fx= mode 5) (u8-vec-copy bout (p/plainspan-boff sp) d1 0 raw) bout)
+                                   d1 ft1 fs1 ht1 ht21)))))))))
+
+  ;; Inflates compressed BYTE_ARRAY pages into per-page Segs (Snappy/LZ4_RAW use zero-copy decompress-range;
+  ;; ZSTD chunks use stream-zstd-col / read-zstd-sc).
   (def- stream-bytes-segs ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64) (empty i64-vec)
                            (sc !u8-vec) (acc (list by/Seg))) -> (list by/Seg)
     (if (null xs) (reverse acc)
       (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
              (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
-        (cond
-          ((not (p/plainspan-comp sp))
-           (match (by/plain-seg s q e base pn empty 0 t)
-             ((r/Err _e) nil)
-             ((r/Ok seg) (stream-bytes-segs s codec (cdr xs) (fx+ base pn) empty sc (cons seg acc)))))
-          ((fx= codec 6)
-           (let (((sc1 !u8-vec) (decompress-page-into s 6 q e raw sc)))
-             (if (fx= (u8-vec-len sc1) 0) nil
-               (let ((pg (bytes-from-tvec (u8-vec-copy (u8-vec-make raw 0) 0 sc1 0 raw) 0 raw)))
-                 (match (by/plain-seg pg 0 raw base pn empty 0 t)
-                   ((r/Err _e) nil)
-                   ((r/Ok seg) (stream-bytes-segs s codec (cdr xs) (fx+ base pn) empty sc1 (cons seg acc))))))))
-          (t
-           (let ((pg (if (fx= codec 1)
-                       (match (snappy/decompress-range s q e raw) ((r/Ok x) x) (_ ""))
-                       (match (z4/block-decompress-range s q e raw) ((r/Ok x) x) (_ "")))))
-             (if (not (fx= (len pg) raw)) nil
-               (match (by/plain-seg pg 0 raw base pn empty 0 t)
-                 ((r/Err _e) nil)
-                 ((r/Ok seg) (stream-bytes-segs s codec (cdr xs) (fx+ base pn) empty sc (cons seg acc)))))))))))
+        (if (not (p/plainspan-comp sp))
+          (match (by/plain-seg s q e base pn empty 0 t)
+            ((r/Err _e) nil)
+            ((r/Ok seg) (stream-bytes-segs s codec (cdr xs) (fx+ base pn) empty sc (cons seg acc))))
+          (let ((pg (if (fx= codec 1)
+                      (match (snappy/decompress-range s q e raw) ((r/Ok x) x) (_ ""))
+                      (match (z4/block-decompress-range s q e raw) ((r/Ok x) x) (_ "")))))
+            (if (not (fx= (len pg) raw)) nil
+              (match (by/plain-seg pg 0 raw base pn empty 0 t)
+                ((r/Err _e) nil)
+                ((r/Ok seg) (stream-bytes-segs s codec (cdr xs) (fx+ base pn) empty sc (cons seg acc))))))))))
 
   ;; Ensures reusable page-decompression scratch holds enough room for codec (ZSTD needs literal workspace + 640 B;
   ;; Snappy needs +16 B and LZ4_RAW needs +48 B -> +64 B avoids wasting 128 KiB ZSTD workspace per Snappy/LZ4 chunk).
@@ -846,19 +840,34 @@
         nil
         (let* ((tw (cond ((fx= ty 1) 4) ((fx= ty 6) 0) (t 8)))
                (pl (p/scan-plain-plan s c bg tw)))
-          (if (or (null pl)
-                  (and (fx= codec 7) (fx> (p/plainplan-max-raw pl) 16777216))
-                  (and (fx= codec 6) (not (all-zstd-single-frame? s (p/plainplan-spans pl)))))
+          (if (or (null pl) (and (fx= codec 7) (fx> (p/plainplan-max-raw pl) 16777216)))
             nil pl)))))
 
   ;; Unified zero-Thrift-AST fast path for single-chunk callers (read-column, read-parallel) across codecs 0/1/6/7.
   (def- try-fast-plain-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (? Step)
     (let ((pl (fast-plain-plan s c bg)))
-      (if (null pl) nil
-        (let* ((leaf (m/chunk-leaf c)) (ty (m/leaf-type leaf)) (codec (m/chunk-codec c))
-               (spans (p/plainplan-spans pl)) (n (p/plainplan-entries pl))
-               (mx (p/plainplan-max-raw pl)) (nbg (p/plainplan-budget pl)) (empty (i64-vec-make 0 0)))
+      (if (null pl)
+        nil
+        (let* ((leaf (m/chunk-leaf c))
+               (ty (m/leaf-type leaf))
+               (codec (m/chunk-codec c))
+               (spans (p/plainplan-spans pl))
+               (n (p/plainplan-entries pl))
+               (mx (p/plainplan-max-raw pl))
+               (nbg (p/plainplan-budget pl))
+               (empty (i64-vec-make 0 0)))
           (cond
+            ((fx= codec 6)
+             (let* ((mode (cond ((fx= ty 1) 4) ((fx= ty 2) 1) ((fx= ty 5) 2) (t 5)))
+                    (rtot (p/plainplan-raw-tot pl))
+                    (col (stream-zstd-col s c g rows tab mode n rtot spans spans 0 (zstd/empty-dictionary)
+                           (if (fx= mode 1) (i64-vec-make n 0) (i64-vec-make 0 0))
+                           (if (fx= mode 2) (f64-vec-make n 0.0) (f64-vec-make 0 0.0))
+                           (if (fx= mode 4) (i32-vec-make n 0) (i32-vec-make 0 0))
+                           (if (fx= mode 5) (u8-vec-make rtot 0) (u8-vec-make 0 0))
+                           (zstd/make-dctx mx) (zstd/make-zctx-ftab) (zstd/make-zctx-fscr)
+                           (zstd/make-zctx-htab) (zstd/make-zctx-htab))))
+               (if (null col) nil (make-step col nbg))))
             ((fx= ty 1)
              (let ((iv
                      (if (and (fx= codec 0) (pairp spans) (null (cdr spans)) (fx<= n 16777216))
@@ -889,7 +898,7 @@
                    (if (not (f64= sum sum)) nil
                      (make-step (make-column leaf g n empty empty (v/Floats fv (map)) (m/chunk-stats c) rows tab) nbg))))))
             (t
-             (let* (((sc !u8-vec) (if (fx= codec 6) (ensure-page-scratch-for (u8-vec-make 0 0) 6 mx) (u8-vec-make 0 0)))
+             (let* (((sc !u8-vec) (u8-vec-make 0 0))
                     (segs (stream-bytes-segs s codec spans 0 empty sc nil)))
                (if (null segs) nil
                  (make-step (make-column leaf g n empty empty (v/Bytes (apply vec segs)) (m/chunk-stats c) rows tab) nbg)))))))))
@@ -1084,12 +1093,137 @@
         (t (let-result ((want (if (null paths) (r/Ok (vec-make nl t)) (projection (m/file-leaves f) paths (vec-make nl nil)))))
              (r/Ok (cons want (if (null groups) (all-groups (fx- n 1) nil) groups))))))))
 
+  ;; True when any projected chunk in group g uses ZSTD compression (codec 6).
+  (def- group-has-zstd? ((cs (vec m/Chunk)) (want (vec bool)) (i i64) (nc i64)) -> bool
+    (cond ((fx>= i nc) nil)
+          ((and (at want i) (fx= (m/chunk-codec (at cs i)) 6)) t)
+          (t (group-has-zstd? cs want (fx+ i 1) nc))))
+
+  ;; True when any selected row group has a projected ZSTD chunk (zero-cost bypass for plain/snappy/lz4 files).
+  (def- has-zstd-chunks? ((f m/File) (gs (list i64)) (want (vec bool))) -> bool
+    (if (null gs) nil
+      (let ((cs (m/group-chunks (at (m/file-groups f) (car gs)))))
+        (or (group-has-zstd? cs want 0 (len cs)) (has-zstd-chunks? f (cdr gs) want)))))
+
+  ;; True when every PlainSpan in xs is compressed (all pages of a ZSTD chunk are ZSTD-compressed).
+  (def- all-comp-spans? ((xs (list p/PlainSpan))) -> bool
+    (or (null xs) (and (p/plainspan-comp (car xs)) (all-comp-spans? (cdr xs)))))
+
+  ;; Next active ZSTD streaming chunk or final completion result returned by zstd-next-chunk.
+  (struct ZNext (done bool) (res (r/Result (list Batch) str)) (gs (list i64)) (idx i64)
+    (bg p/Budget) (cols (list Column)) (out (list Batch)) (mode i64) (st (? SpanState)) (mx i64))
+
+  ;; Advances through groups/chunks until the next ZSTD fast-plain chunk is queued or all groups finish;
+  ;; handles non-ZSTD or fallback chunks directly via decode-step-slow without allocating new Zstd tables.
+  (def- zstd-next-chunk ((f m/File) (gs (list i64)) (want (vec bool)) (i i64) (bg p/Budget)
+                         (cols (list Column)) (out (list Batch)) (slow-cur bool)) -> ZNext
+    (if (null gs) (make-znext t (r/Ok (reverse out)) nil 0 bg nil nil 0 nil 0)
+      (let* ((g (car gs)) (grp (at (m/file-groups f) g)) (cs (m/group-chunks grp)))
+        (cond
+          (slow-cur
+           (let ((c (at cs i)))
+             (match (decode-step-slow (m/file-bytes f) c g (m/group-count grp) bg (m/file-pow2 f))
+               ((r/Err er) (make-znext t (r/Err er) nil 0 bg nil nil 0 nil 0))
+               ((r/Ok x) (zstd-next-chunk f gs want (fx+ i 1) (step-budget x) (cons (step-column x) cols) out nil)))))
+          ((fx= i (len cs))
+           (zstd-next-chunk f (cdr gs) want 0 bg nil (cons (make-batch g (group-rows f g) (apply vec (reverse cols))) out) nil))
+          ((not (at want i))
+           (zstd-next-chunk f gs want (fx+ i 1) bg cols out nil))
+          (t
+           (let* ((s (m/file-bytes f)) (c (at cs i)) (pl (fast-plain-plan s c bg)))
+             (if (and (not (null pl)) (fx= (m/chunk-codec c) 6) (all-comp-spans? (p/plainplan-spans pl)))
+               (let* ((ty (m/leaf-type (m/chunk-leaf c)))
+                      (mode (cond ((fx= ty 6) 5) ((fx= ty 5) 2) ((fx= ty 1) 4) (t 1)))
+                      (spans (p/plainplan-spans pl))
+                      (st0 (make-spanstate c (p/plainplan-entries pl) (p/plainplan-raw-tot pl)
+                                           (p/plainplan-budget pl) spans spans 0)))
+                 (make-znext nil (r/Ok nil) gs i bg cols out mode st0 (p/plainplan-max-raw pl)))
+               (match (decode-step-slow s c g (m/group-count grp) bg (m/file-pow2 f))
+                 ((r/Err er) (make-znext t (r/Err er) nil 0 bg nil nil 0 nil 0))
+                 ((r/Ok x) (zstd-next-chunk f gs want (fx+ i 1) (step-budget x) (cons (step-column x) cols) out nil))))))))))
+
+  ;; Finalizes a completed ZSTD fast-plain column into a Column (returns nil on DOUBLE NaN or unaligned BYTE_ARRAY).
+  (def- zstd-build-col ((f m/File) (g i64) (mode i64) (st SpanState)
+                        (iout i64-vec) (fout f64-vec) (i32out i32-vec) (bout !u8-vec)) -> (? Column)
+    (let* ((c (spanstate-chunk st)) (leaf (m/chunk-leaf c)) (n (spanstate-entries st))
+           (empty (i64-vec-make 0 0)) (stats (m/chunk-stats c)) (rows (group-rows f g)) (p2 (m/file-pow2 f)))
+      (cond
+        ((fx= mode 1) (make-column leaf g n empty empty (v/Ints iout) stats rows p2))
+        ((fx= mode 4) (make-column leaf g n empty empty (v/I32s i32out) stats rows p2))
+        ((fx= mode 2)
+         (let ((sum (f64-vec-sum fout)))
+           (if (not (f64= sum sum)) nil (make-column leaf g n empty empty (v/Floats fout (map)) stats rows p2))))
+        (t
+         (let* ((pg (bytes-from-tvec bout 0 (spanstate-raw-tot st)))
+                (segs (coalesced-bytes-seg pg (spanstate-all-spans st) n (spanstate-raw-tot st) empty)))
+           (if (null segs) nil (make-column leaf g n empty empty (v/Bytes segs) stats rows p2)))))))
+
+  ;; Immutable file/projection/dictionary context carried through read-zstd-sc.
+  (struct ZCtxEnv (file m/File) (want (vec bool)) (dc zstd/Dictionary))
+
+  ;; Single-copy 100% self-tail-recursive ZSTD workspace reader: reuses ONE (dst, ftab, fscr, htab, htab2) across
+  ;; all row groups, columns, and pages (0.00 B/frame Zstd tables, coalesced 1-Seg BYTE_ARRAY, O(1) Wasm32 stack).
+  (def- read-zstd-sc ((env ZCtxEnv) (gs (list i64)) (i i64) (bg p/Budget)
+                      (cols (list Column)) (out (list Batch)) (mode i64) (st SpanState)
+                      (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec) (bout !u8-vec)
+                      (dst !u8-vec) (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
+                      (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (r/Result (list Batch) str)
+    (let* ((f (zctxenv-file env)) (want (zctxenv-want env)) (dc (zctxenv-dc env)) (s (m/file-bytes f))
+           (xs (spanstate-spans st)) (sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+           (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (base (spanstate-base st)) (rest (cdr xs))
+           ((fs0 (!i32-vec 320)) (if (zw/wksp-active? fscr) fscr
+                                   (zw/wksp-open-dict-range! fscr s q e dc raw 134217728))))
+      (zw/zctx-wksp-step! (s dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+        (if (zw/wksp-active? fs1)
+          (read-zstd-sc env gs i bg cols out mode st iout fout i32out bout d1 ft1 fs1 ht1 ht21)
+          (let ((ok-len (and (fx= (i32-vec-ref fs1 288) -1) (fx= (i32-vec-ref fs1 315) 0) (fx= (i32-vec-ref fs1 291) raw))))
+            (if (and ok-len (pairp rest))
+              (let (((io1 !i64-vec) (if (fx= mode 1) (v/u8-to-i64-into! d1 iout base pn) iout))
+                    ((fo1 !f64-vec) (if (fx= mode 2) (v/u8-to-f64-into! d1 fout base pn) fout))
+                    ((i31 !i32-vec) (if (fx= mode 4) (v/u8-to-i32v-into! d1 i32out base pn) i32out))
+                    ((bo1 !u8-vec) (if (fx= mode 5) (u8-vec-copy bout (p/plainspan-boff sp) d1 0 raw) bout))
+                    (st1 (make-spanstate (spanstate-chunk st) (spanstate-entries st) (spanstate-raw-tot st)
+                                         (spanstate-nbg st) (spanstate-all-spans st) rest (fx+ base pn))))
+                (read-zstd-sc env gs i bg cols out mode st1 io1 fo1 i31 bo1 d1 ft1 fs1 ht1 ht21))
+              (let* ((col (if (not ok-len) nil
+                            (let (((io1 !i64-vec) (if (fx= mode 1) (v/u8-to-i64-into! d1 iout base pn) iout))
+                                  ((fo1 !f64-vec) (if (fx= mode 2) (v/u8-to-f64-into! d1 fout base pn) fout))
+                                  ((i31 !i32-vec) (if (fx= mode 4) (v/u8-to-i32v-into! d1 i32out base pn) i32out))
+                                  ((bo1 !u8-vec) (if (fx= mode 5) (u8-vec-copy bout (p/plainspan-boff sp) d1 0 raw) bout)))
+                              (zstd-build-col f (car gs) mode st io1 fo1 i31 bo1))))
+                     (nx (if (null col)
+                           (zstd-next-chunk f gs want i bg cols out t)
+                           (zstd-next-chunk f gs want (fx+ i 1) (spanstate-nbg st) (cons col cols) out nil)))
+                     (st2 (znext-st nx)))
+                (if (or (znext-done nx) (null st2)) (znext-res nx)
+                  (let ((m2 (znext-mode nx)) (n2 (spanstate-entries st2)))
+                    (read-zstd-sc env (znext-gs nx) (znext-idx nx) (znext-bg nx) (znext-cols nx) (znext-out nx) m2 st2
+                                  (if (fx= m2 1) (i64-vec-make n2 0) (i64-vec-make 0 0))
+                                  (if (fx= m2 2) (f64-vec-make n2 0.0) (f64-vec-make 0 0.0))
+                                  (if (fx= m2 4) (i32-vec-make n2 0) (i32-vec-make 0 0))
+                                  (if (fx= m2 5) (u8-vec-make (spanstate-raw-tot st2) 0) (u8-vec-make 0 0))
+                                  (ensure-page-scratch-for d1 6 (znext-mx nx)) ft1 fs1 ht1 ht21))))))))))
+
   ;; Reads the projected leaves (exact path component lists) of the selected row groups under explicit limits;
   ;; empty projection and group lists select everything.
   (def read-limited ((f m/File) (paths (list (list str))) (groups (list i64)) (lim Limits)) -> (r/Result (list Batch) str)
     (let-result ((sel (selection f paths groups lim)))
-      (read-all-sc f (cdr sel) (car sel) 0 (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim))
-                   nil nil (u8-vec-make 0 0) 0 nil (i64-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (u8-vec-make 0 0))))
+      (let ((want (car sel)) (gs (cdr sel))
+            (bg (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim))))
+        (if (has-zstd-chunks? f gs want)
+          (let* ((nx (zstd-next-chunk f gs want 0 bg nil nil nil)) (st2 (znext-st nx)))
+            (if (or (znext-done nx) (null st2)) (znext-res nx)
+              (let ((m2 (znext-mode nx)) (n2 (spanstate-entries st2))
+                    (env (make-zctxenv f want (zstd/empty-dictionary))))
+                (read-zstd-sc env (znext-gs nx) (znext-idx nx) (znext-bg nx) (znext-cols nx) (znext-out nx) m2 st2
+                              (if (fx= m2 1) (i64-vec-make n2 0) (i64-vec-make 0 0))
+                              (if (fx= m2 2) (f64-vec-make n2 0.0) (f64-vec-make 0 0.0))
+                              (if (fx= m2 4) (i32-vec-make n2 0) (i32-vec-make 0 0))
+                              (if (fx= m2 5) (u8-vec-make (spanstate-raw-tot st2) 0) (u8-vec-make 0 0))
+                              (ensure-page-scratch-for (u8-vec-make 0 0) 6 (znext-mx nx))
+                              (zstd/make-zctx-ftab) (zstd/make-zctx-fscr) (zstd/make-zctx-htab) (zstd/make-zctx-htab)))))
+          (read-all-sc f gs want 0 bg nil nil (u8-vec-make 0 0) 0 nil
+                       (i64-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (u8-vec-make 0 0))))))
 
   ;; Reads selected leaves and row groups under the default limits.
   (def read-selected ((f m/File) (paths (list (list str))) (groups (list i64))) -> (r/Result (list Batch) str)
