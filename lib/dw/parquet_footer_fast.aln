@@ -650,6 +650,7 @@
               ((r/Ok out2) (if (fx= (len out2) raw) (cons out2 0) nil))
               ((r/Err _) nil)))))))
 
+  ;; Inflate page payload bytes at `s[q..e)` for codec `cod` (0=UNCOMPRESSED, 1=SNAPPY, 6=ZSTD) with exact length `raw`.
   (def- inflate-page-fast ((s str) (q i64) (e i64) (raw i64) (cod i64)) -> (? (pair str i64))
     (cond
       ((fx= cod 0) (if (fx= (fx- e q) raw) (cons s q) nil))
