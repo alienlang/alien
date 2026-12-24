@@ -395,7 +395,7 @@
 ;; ---- Kernel-elaborated obligation-closure runner (Lean.Elab.runFrontend on UNEDITED snapshot) ----
 
 ;; Lean 4.36.0 metaprogram run via `lean --run` on a snapshot file:
-;;   1. Besides Init, allow only AlienPrelude for [E] or the paired contract for [M], before loading imports.
+;;   1. Besides Init, allow only the two verified preludes for [E] or the paired contract for [M], before loading imports.
 ;;   2. Elaborates the exact snapshot bytes with deterministic module name `modName`.
 ;;   3. For each required theorem `tStr`, asserts it is a `.thmInfo`, checks via `Lean.collectAxioms`
 ;;      that its axioms are strictly within `{propext, Classical.choice, Quot.sound}` (rejecting `sorryAx`
@@ -432,12 +432,14 @@
       "    let input <- IO.FS.readFile snapPath"
       "    let (imports, _, _) <- Elab.parseImports input"
       "    for imp in imports do"
-      "      if imp.module != `Init && imp.module != Name.mkSimple allowed then"
+      "      let typed := allowed == \"AlienPrelude\" && imp.module == `AlienTypedPrelude"
+      "      if imp.module != `Init && imp.module != Name.mkSimple allowed && !typed then"
       "        throw (IO.userError s!\"forbidden import for {modName}: {imp.module}\")"
       "    let opts : Options := {}"
       "    let some env <- Elab.runFrontend input opts modName (Name.mkSimple modName)"
       "      | throw (IO.userError s!\"elaboration failed for {modName}\")"
       "    let model := env.getModuleIdx? `AlienPrelude"
+      "    let typedModel := env.getModuleIdx? `AlienTypedPrelude"
       "    let paired := if allowed == \"Init\" then none else env.getModuleIdx? (Name.mkSimple allowed)"
       "    let ppOpts := ((((opts.setBool `pp.all true).set `pp.maxSteps (100000000 : Nat)).setBool `pp.deepTerms true).setBool `pp.rawOnError true).set `maxRecDepth (100000 : Nat)"
       "    let mut idx := 0"
@@ -461,7 +463,7 @@
       "        if seen.contains n then continue"
       "        seen := seen.insert n"
       "        let owner := env.getModuleIdxFor? n"
-      "        if owner.isNone || owner == model || owner == paired then"
+      "        if owner.isNone || owner == model || owner == typedModel || owner == paired then"
       "          if let some c := env.find? n then"
       "            locals := n :: locals"
       "            let mut used := c.type.getUsedConstants"
@@ -565,13 +567,22 @@
        (cons nil "AlienPrelude.lean differs from alien-lean --emit-prelude"))
       (t (cons t dir)))))
 
+;; Compile both imports from source, including for the deliberately mutated AValModel fixture.
+(def- compile-preludes ((lean str) (dir str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let* ((scan (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                  "--scan-lean-file" (cat dir "/AlienTypedPrelude.lean")) ""))
+         (base (if (fx= (at scan 0) 0) (compile-snapshot lean dir "AlienPrelude")
+                 (cons nil (cat "typed prelude scan failed: " (at scan 1) (at scan 2))))))
+    (if (car base) (compile-snapshot lean dir "AlienTypedPrelude") base)))
+
 (def- prepare-prelude ((lean str) (dir str) (source-dir str) (need-olean bool)) -> (pair bool str) (!fs !fs-ro !exec)
-  (let ((src (cat source-dir "/AlienPrelude.lean")))
-    (if (not (sh/file-p src))
-      (cons nil "missing AlienPrelude.lean source snapshot")
+  (let ((src (cat source-dir "/AlienPrelude.lean")) (typed (cat source-dir "/AlienTypedPrelude.lean")))
+    (if (not (and (sh/file-p src) (sh/file-p typed)))
+      (cons nil "missing AlienPrelude.lean or AlienTypedPrelude.lean source snapshot")
       (let* ((_ (write-file (cat dir "/AlienPrelude.lean") (read-file src)))
+             (_t (write-file (cat dir "/AlienTypedPrelude.lean") (read-file typed)))
              (fresh (check-prelude dir)))
-        (if (and (car fresh) need-olean) (compile-snapshot lean dir "AlienPrelude") fresh)))))
+        (if (and (car fresh) need-olean) (compile-preludes lean dir) fresh)))))
 
 ;; [M] files currently need only Init. If one imports its pair, stage the fresh extraction, not a caller's olean.
 ;; The text check only avoids unnecessary builds; Lean's parsed header enforces the actual allowlist.
@@ -580,7 +591,7 @@
     ((null pairs) (cons nil "unknown paired contract"))
     ((not (equal allowed (at (car pairs) 2))) (stage-pair lean dir allowed (cdr pairs)))
     (t (let* ((path (cat dir "/" allowed ".lean"))
-              (cmd (list "build/alien-lean" "--file" (car (car pairs)) "--module" allowed "--import-prelude" "--out" path))
+              (cmd (list "build/alien-lean" "--file" (car (car pairs)) "--module" allowed "--typed" "--import-prelude" "--out" path))
               (r (sh/exec-cmd cmd "")))
          (if (fx= (at r 0) 0) (compile-snapshot lean dir allowed)
            (cons nil (cat "paired extraction failed: " (at r 1) (at r 2))))))))
@@ -789,7 +800,7 @@
            (mod (car (cdr (cdr pr))))
            (snap (get-or snaps committed ""))
            (out (cat dir (cat "/ext_" (cat mod ".lean"))))
-           (r (sh/exec-cmd (list "build/alien-lean" "--file" src "--module" mod "--import-prelude" "--out" out) "")))
+           (r (sh/exec-cmd (list "build/alien-lean" "--file" src "--module" mod "--typed" "--import-prelude" "--out" out) "")))
       (cond
         ((fx= (len snap) 0)
          (print-err (cat "[FAIL] extraction drift: missing snapshot for " committed))
@@ -887,7 +898,8 @@
          (bad (s/replace-all src "class AValModel where\n" "class AValModel where\n  extra : Bool\n"))
          (_w (write-file (cat mut "/AlienPrelude.lean") bad))
          (drift (expect-reject "mutant prelude" (check-prelude mut) "differs from alien-lean --emit-prelude"))
-         (built (compile-snapshot lean mut "AlienPrelude"))
+         (_t (write-file (cat mut "/AlienTypedPrelude.lean") (read-file (cat dir "/AlienTypedPrelude.lean"))))
+         (built (compile-preludes lean mut))
          (q (cadr (car (contract-pairs))))
          (rs (reqs-for-file q reqs))
          (sp (get-or snaps q "")))
@@ -969,7 +981,7 @@
          (q-aln (cat dir "/weak_quant.aln"))
          (q-lean (cat dir "/WeakQuant.lean"))
          (_wq1 (write-file q-aln q-weak))
-         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantContracts" "--import-prelude" "--out" q-lean) ""))
+         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantContracts" "--typed" "--import-prelude" "--out" q-lean) ""))
          (q-req (reqs-for-file "bench/verify/ml_mobile/MlMobileQuantContracts.lean" reqs))
          (f10 (if (or (equal q-src q-weak) (not (fx= (at q-ext 0) 0)))
                 (progn (print-err "[FAIL] self-test 10 setup: alien-lean failed on weakened ensures fixture") 1)

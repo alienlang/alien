@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace MlMobilePlanContracts
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -167,5 +169,39 @@ theorem ml_mobile_verify_plan_encoder_kv_index_bound_spec (__xal_var_layer : Int
     | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]));
        all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]))
 #print axioms ml_mobile_verify_plan_encoder_kv_index_bound_spec
+
+namespace AlienNative
+
+def ml_mobile_verify_plan_bounds_check_no_overflow (__xal_var_off : _root_.Int64) (__xal_var_size : _root_.Int64) (__xal_var_limit : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((__xal_var_off).toInt) + ((__xal_var_size).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_bounds_check_no_overflow outside total auto-bridge fragment]
+
+def ml_mobile_verify_plan_align_up_correct (__xal_var_v : _root_.Int64) (__xal_var_a : _root_.Int64) (__xal_var_m : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((__xal_var_v).toInt) + ((((__xal_var_a).toInt) - ((1 : _root_.Int)))))) - ((_root_.Int.fmod ((((__xal_var_v).toInt) + ((((__xal_var_a).toInt) - ((1 : _root_.Int)))))) ((__xal_var_a).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_align_up_correct outside total auto-bridge fragment]
+
+def ml_mobile_verify_plan_regions_fit (__xal_var_kind : _root_.Int64) (__xal_var_eff_45_ctx : _root_.Int64) (__xal_var_t_45_max : _root_.Int64) (__xal_var_eff_45_threads : _root_.Int64) (__xal_var_max_45_threads : _root_.Int64) (__xal_var_max_45_input : _root_.Int64) (__xal_var_s0 : _root_.Int64) (__xal_var_s1 : _root_.Int64) (__xal_var_s2 : _root_.Int64) (__xal_var_kv_45_per_45_tok : _root_.Int64) (__xal_var_per_45_thread : _root_.Int64) (__xal_var_s5 : _root_.Int64) (__xal_var_pad0 : _root_.Int64) (__xal_var_pad1 : _root_.Int64) (__xal_var_pad2 : _root_.Int64) (__xal_var_pad3 : _root_.Int64) (__xal_var_pad4 : _root_.Int64) (__xal_var_pad5 : _root_.Int64) (__xal_var_s3_45_eff : _root_.Int64) (__xal_var_s3_45_max : _root_.Int64) (__xal_var_s4_45_scr_45_eff : _root_.Int64) (__xal_var_s4_45_scr_45_max : _root_.Int64) (__xal_var_s4_45_ingress : _root_.Int64) (__xal_var_s4_45_vis_45_ws : _root_.Int64) (__xal_var_pad_45_vis : _root_.Int64) (__xal_var_pad_45_ing : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((((((__xal_var_s0).toInt) + ((__xal_var_pad0).toInt))) + ((((__xal_var_s1).toInt) + ((__xal_var_pad1).toInt))))) + ((((__xal_var_s2).toInt) + ((__xal_var_pad2).toInt))))) + ((((__xal_var_s3_45_max).toInt) + ((__xal_var_pad3).toInt))))) + ((((((((((__xal_var_s4_45_scr_45_max).toInt) + ((__xal_var_pad_45_vis).toInt))) + ((((__xal_var_s4_45_vis_45_ws).toInt) + ((__xal_var_pad_45_ing).toInt))))) + ((__xal_var_s4_45_ingress).toInt))) + ((__xal_var_pad4).toInt))))) + ((((__xal_var_s5).toInt) + ((__xal_var_pad5).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_regions_fit outside total auto-bridge fragment]
+
+def ml_mobile_verify_plan_context_guard (__xal_var_pos : _root_.Int64) (__xal_var_n : _root_.Int64) (__xal_var_tok : _root_.Int64) (__xal_var_eff_45_ctx : _root_.Int64) (__xal_var_p_45_cap : _root_.Int64) (__xal_var_kv_45_row_45_bytes : _root_.Int64) (__xal_var_kv_45_head_45_stride : _root_.Int64) (__xal_var_base_45_off : _root_.Int64) (__xal_var_region3_45_bytes : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((__xal_var_base_45_off).toInt) + ((((((__xal_var_pos).toInt) + ((__xal_var_tok).toInt))) * ((__xal_var_kv_45_row_45_bytes).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_context_guard outside total auto-bridge fragment]
+
+def ml_mobile_verify_plan_scratch_fits (__xal_var_kind : _root_.Int64) (__xal_var_qpk : _root_.Int64) (__xal_var_head_45_dim : _root_.Int64) (__xal_var_attn : _root_.Int64) (__xal_var_emb : _root_.Int64) (__xal_var_fft_45_bins : _root_.Int64) (__xal_var_mel_45_bins : _root_.Int64) (__xal_var_vad_45_stft : _root_.Int64) (__xal_var_vad_45_ch0 : _root_.Int64) (__xal_var_vad_45_kw0 : _root_.Int64) (__xal_var_vad_45_c0 : _root_.Int64) (__xal_var_vad_45_ch1 : _root_.Int64) (__xal_var_vad_45_kw1 : _root_.Int64) (__xal_var_vad_45_c1 : _root_.Int64) (__xal_var_vad_45_ch2 : _root_.Int64) (__xal_var_vad_45_kw2 : _root_.Int64) (__xal_var_vad_45_c2 : _root_.Int64) (__xal_var_vad_45_ch3 : _root_.Int64) (__xal_var_vad_45_kw3 : _root_.Int64) (__xal_var_vad_45_c3 : _root_.Int64) (__xal_var_patch_45_size : _root_.Int64) (__xal_var_pe_45_scr : _root_.Int64) (__xal_var_need : _root_.Int64) (__xal_var_op_45_scratch : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((__xal_var_need).toInt) + ((63 : _root_.Int)))) - ((_root_.Int.fmod ((((__xal_var_need).toInt) + ((63 : _root_.Int)))) ((64 : _root_.Int)))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_scratch_fits outside total auto-bridge fragment]
+
+def ml_mobile_verify_plan_encoder_kv_index_bound (__xal_var_layer : _root_.Int64) (__xal_var_kv_45_side : _root_.Int64) (__xal_var_kv_45_head : _root_.Int64) (__xal_var_src_45_pos : _root_.Int64) (__xal_var_n_45_layers : _root_.Int64) (__xal_var_n_45_kv : _root_.Int64) (__xal_var_t_45_src : _root_.Int64) (__xal_var_eff_45_ctx : _root_.Int64) (__xal_var_kv_45_row_45_bytes : _root_.Int64) (__xal_var_kv_45_head_45_stride : _root_.Int64) (__xal_var_side_45_stride : _root_.Int64) (__xal_var_layer_45_stride : _root_.Int64) (__xal_var_role_45_bytes : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((((__xal_var_layer).toInt) * ((__xal_var_layer_45_stride).toInt))) + ((((__xal_var_kv_45_side).toInt) * ((__xal_var_side_45_stride).toInt))))) + ((((__xal_var_kv_45_head).toInt) * ((__xal_var_kv_45_head_45_stride).toInt))))) + ((((__xal_var_src_45_pos).toInt) * ((__xal_var_kv_45_row_45_bytes).toInt))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_plan_encoder_kv_index_bound outside total auto-bridge fragment]
+
+end AlienNative
 
 end MlMobilePlanContracts

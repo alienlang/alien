@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace MlMobileLayoutContracts
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -35,5 +37,14 @@ theorem ml_mobile_verify_layout_scale_index_bound_spec (__xal_var_rg : Int) (__x
     | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]));
        all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]))
 #print axioms ml_mobile_verify_layout_scale_index_bound_spec
+
+namespace AlienNative
+
+def ml_mobile_verify_layout_scale_index_bound (__xal_var_rg : _root_.Int64) (__xal_var_lane : _root_.Int64) (__xal_var_b : _root_.Int64) (__xal_var_n_45_rg : _root_.Int64) (__xal_var_r_45_pack : _root_.Int64) (__xal_var_nb : _root_.Int64) (__xal_var_group_45_stride : _root_.Int64) (__xal_var_total_45_scales : _root_.Int64) (__xal_var_scale_45_bytes : _root_.Int64) : _root_.Int64 :=
+  (_root_.Int64.ofInt ((((((((__xal_var_rg).toInt) * ((__xal_var_group_45_stride).toInt))) + ((((__xal_var_b).toInt) * ((__xal_var_r_45_pack).toInt))))) + ((__xal_var_lane).toInt))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_mobile_verify_layout_scale_index_bound outside total auto-bridge fragment]
+
+end AlienNative
 
 end MlMobileLayoutContracts

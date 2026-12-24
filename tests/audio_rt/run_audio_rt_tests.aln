@@ -443,7 +443,7 @@
                               ""))
              (r2 (if (fx= (at r1 0) 0)
                    (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp-p
-                                      "--roots" roots "--module" "AdspHelpers" "--import-prelude"
+                                      "--roots" roots "--module" "AdspHelpers" "--typed" "--import-prelude"
                                       "--out" lean-p)
                                 "")
                    (vec 1 "" "")))

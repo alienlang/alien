@@ -47,6 +47,7 @@
                           (list "--import-prelude" "--out" out)))
             (res (sh/exec-cmd args "")))
        (cond
+         ((not typed-check-p) (cons nil (cat committed " must import AlienTypedPrelude")))
          ((not (s/starts-with snap (generated-banner typed-check-p)))
           (cons nil (cat committed " missing alien-lean generated banner")))
          ((not (fx= (at res 0) 0))
