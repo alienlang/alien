@@ -358,9 +358,8 @@
         (rrect-cap-rows-clip! (frc! buf w h (fx+ x0 ins) (fx+ y0 k) (fx- x1 ins) (fx+ (fx+ y0 k) 1) rgba clip)
                               w h x0 y0 x1 hh rad rgba (fx+ k 1) kend clip))))
 
-  ;; Normalize uniform corner radius `r` for box `(w x h)` per CSS Backgrounds 3 §5.5.
-  (def- norm-rad ((w i64) (h i64) (r i64)) -> i64
-    (p18/paintrrectv18-tl (p18/v18-norm-radii-p 0 0 w h r r r r)))
+  ;; Normalize uniform corner radius `r` for box `(w x h)` per CSS Backgrounds 3 sec. 4.5.
+  (def- norm-rad ((w i64) (h i64) (r i64)) -> i64 (p18/v18-norm-rad-u w h r))
 
   ;; True when framebuffer or rectangle coordinates are degenerate or exceed `lim`.
   (def- rect-oob? ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (lim i64)) -> bool

@@ -1,4 +1,4 @@
-;;; lib/browser/web_v18_rrect.aln -- Core CSS Backgrounds 3 sec. 5.5 circular per-corner rounded-rect
+;;; lib/browser/web_v18_rrect.aln -- Core CSS Backgrounds 3 sec. 4.5 circular per-corner rounded-rect
 ;;; normalizer, zero-shift Q16 SDF coverage, and integral-row scroll-shift planner.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Re-exported by browser.web_v18_paint.
 
@@ -7,7 +7,7 @@
           scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1
           PaintRRectV18 make-paintrrectv18 paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h
           paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl
-          v18-scroll-shift-plan v18-norm-radii-p v18-point-in-rrect-p-q16? v18-shift-rows-down!)
+          v18-scroll-shift-plan v18-norm-radii-p v18-point-in-rrect-p-q16? v18-norm-rad-u v18-point-in-rrect-u? v18-shift-rows-down!)
 
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -25,88 +25,106 @@
   ;; `(delta-css * dpr-q4) mod 16 == 0` with `0 < |dy-px| < bh`. Otherwise forces full-frame repaint.
   (def v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
-    (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
-            (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0) (fx> bh 1600)
-            (fx> (_cu/iabs old-sy) 1073741824) (fx> (_cu/iabs new-sy) 1073741824))
-      (make-scrollplanv18 nil 0 0 0 0 (_cu/imax 0 bh))
-      (let* ((dcss (fx- new-sy old-sy))
-             (adcss (_cu/iabs dcss)))
-        (if (or (fx<= adcss 0) (fx>= adcss bh))
-          (make-scrollplanv18 nil 0 0 0 0 bh)
-          (let* ((num (fx* dcss dpr-q4))
-                 (rem (fxand num 15))
-                 (dy (lim/lim-fxd num 16))
-                 (ady (_cu/iabs dy)))
-            (if (or (not (fx= rem 0)) (fx<= ady 0) (fx>= ady bh))
-              (make-scrollplanv18 nil 0 0 0 0 bh)
-              (let ((ch (fx- bh ady)))
-                (if (fx> dy 0)
-                  (make-scrollplanv18 t dy 0 ch ch bh)
-                  (make-scrollplanv18 t 0 ady ch 0 ady)))))))))
+    (let* ((dy (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
+                       (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0) (fx> bh 1600)
+                       (fx> (_cu/imax (_cu/iabs old-sy) (_cu/iabs new-sy)) 1073741824))
+                 0
+                 (let ((num (fx* (fx- new-sy old-sy) dpr-q4)))
+                   (if (fx= (fxand num 15) 0) (fxshr num 4) 0))))
+           (ady (_cu/iabs dy)))
+      (if (or (fx<= ady 0) (fx>= ady bh))
+        (make-scrollplanv18 nil 0 0 0 0 (_cu/imax 0 bh))
+        (let ((ch (fx- bh ady)))
+          (if (fx> dy 0) (make-scrollplanv18 t dy 0 ch ch bh) (make-scrollplanv18 t 0 ady ch 0 ady))))))
 
-  ;; Floor-scale corner radius `r` by Q16 factor `f-q16` (`65536` == 1.0).
-  (def- scale-floor-q16 ((r i64) (f-q16 i64)) -> i64
-    (if (fx>= f-q16 65536) r (fxshr (fx* r f-q16) 16)))
-
-  ;; CSS Backgrounds 3 sec. 5.5 pairwise corner-radius reduction factor in Q16.
-  (def- pair-factor-q16 ((dim i64) (a i64) (b i64)) -> i64
-    (let ((sum (fx+ a b)))
-      (cond ((fx<= dim 0) 0) ((fx<= sum dim) 65536) (t (lim/lim-fxd (fxshl dim 16) sum)))))
+  ;; Exact overflow-free `a * b <= c * d` for non-negative 60-bit fixnums via continued-fraction descent.
+  (def- mul-le? ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (cond
+      ((or (fx<= a 0) (fx<= b 0)) t)
+      ((or (fx<= c 0) (fx<= d 0)) nil)
+      (t (let ((q1 (lim/lim-fxd a d)) (q2 (lim/lim-fxd c b)))
+           (if (fx= q1 q2)
+             (mul-le? b (fx- a (fx* q1 d)) d (fx- c (fx* q2 b)))
+             (fx< q1 q2))))))
 
   ;; Clamp signed integer `v` into `[0, 1000000000]`.
   (def- cl1g ((v i64)) -> i64 (_cu/clampi v 0 1000000000))
 
-  ;; Normalize four per-corner circular radii against `(bw, bh)` into a `PaintRRectV18`.
-  (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
-    (let* ((w (cl1g bw)) (h (cl1g bh))
-           (rtl (cl1g tl)) (rtr (cl1g tr))
-           (rbr (cl1g br)) (rbl (cl1g bl))
-           (f (_cu/imin (_cu/imin (pair-factor-q16 w rtl rtr) (pair-factor-q16 w rbl rbr))
-                    (_cu/imin (pair-factor-q16 h rtl rbl) (pair-factor-q16 h rtr rbr)))))
-      (make-paintrrectv18 (_cu/clampi x -1000000000 1000000000) (_cu/clampi y -1000000000 1000000000) w h
-                          (scale-floor-q16 rtl f) (scale-floor-q16 rtr f)
-                          (scale-floor-q16 rbr f) (scale-floor-q16 rbl f))))
+  ;; Clamp signed coordinate `v` into `[-1000000000, 1000000000]`.
+  (def- clxy ((v i64)) -> i64 (_cu/clampi v -1000000000 1000000000))
 
-  ;; Exact Q16 quarter-circle membership test `dx^2 + dy^2 <= r^2`.
-  (def- in-corner-q16? ((dx i64) (dy i64) (r i64)) -> bool
-    (let ((lim (fxshl 8192 16)))
-      (if (or (fx< dx 0) (fx< dy 0) (fx<= r 0) (fx> r lim) (fx> dx r) (fx> dy r))
-        nil
-        (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))))
+  ;; Clamp corner radius into `[0, 2^59 - 1]` so pairwise sums never overflow 61-bit i64.
+  (def- cl-rad ((v i64)) -> i64 (_cu/clampi v 0 576460752303423487))
+
+  ;; Exact binary search for largest `q in [lo, hi]` with `q * fd <= r * fn`.
+  (def- sc-bs ((r i64) (fn i64) (fd i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (mul-le? mid fd r fn) (sc-bs r fn fd mid hi) (sc-bs r fn fd lo (fx- mid 1))))))
+
+  ;; Exact overflow-safe `floor(r * fn / fd)` for `0 <= r <= fd`, `0 < fn < fd` (`fn <= 10^9`).
+  (def- scale-r ((r i64) (fn i64) (fd i64)) -> i64
+    (if (fx<= r 1073741823) (lim/lim-fxd (fx* r fn) fd) (sc-bs r fn fd 0 fn)))
+
+  ;; Normalize four per-corner circular radii per CSS Backgrounds 3 sec. 4.5 `f = min(L / S)` into a `PaintRRectV18`.
+  (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
+    (let* ((cx (clxy x)) (cy (clxy y)) (w (cl1g bw)) (h (cl1g bh))
+           (rtl (cl-rad tl)) (rtr (cl-rad tr)) (rbr (cl-rad br)) (rbl (cl-rad bl))
+           (sw (_cu/imax (fx+ rtl rtr) (fx+ rbl rbr))) (sh (_cu/imax (fx+ rtl rbl) (fx+ rtr rbr))))
+      (cond
+        ((fx<= (_cu/imin w h) 0) (make-paintrrectv18 cx cy w h 0 0 0 0))
+        ((and (fx<= sw w) (fx<= sh h)) (make-paintrrectv18 cx cy w h rtl rtr rbr rbl))
+        (t (let* ((uh (not (mul-le? w sh h sw))) (fn (if uh h w)) (fd (if uh sh sw)))
+             (make-paintrrectv18 cx cy w h
+               (scale-r rtl fn fd) (scale-r rtr fn fd) (scale-r rbr fn fd) (scale-r rbl fn fd)))))))
+
+  ;; Exact Q16 corner-circle test: true when `(ax, ay)` lies outside the corner box or inside `dx^2 + dy^2 <= r^2`.
+  (def- corner-ok? ((ax i64) (ay i64) (r0 i64)) -> bool
+    (let ((r (fxshl (cl1g r0) 16)))
+      (or (fx>= ax r) (fx>= ay r)
+          (let ((dx (fx- r ax)) (dy (fx- r ay)))
+            (if (fx<= r 536870912)
+              (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r))
+              (mul-le? dx dx (fx- r dy) (fx+ r dy)))))))
 
   ;; Exact zero-shift Q16 point-in-rounded-rect predicate for `PaintRRectV18`.
   (def v18-point-in-rrect-p-q16? ((rr PaintRRectV18) (px-q16 i64) (py-q16 i64)) -> bool
-    (let ((rx (paintrrectv18-x rr)) (ry (paintrrectv18-y rr)) (rw0 (paintrrectv18-w rr)) (rh0 (paintrrectv18-h rr)))
-      (if (or (fx<= rw0 0) (fx<= rh0 0) (fx> (_cu/iabs rx) 1000000000) (fx> (_cu/iabs ry) 1000000000)
-              (fx> rw0 1000000000) (fx> rh0 1000000000))
-        nil
-        (let* ((x0 (fxshl rx 16)) (y0 (fxshl ry 16))
-               (x1 (fxshl (fx+ rx rw0) 16)) (y1 (fxshl (fx+ ry rh0) 16)))
-          (if (or (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
-            nil
-            (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
-                   (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
-                   (tl (fxshl (cl1g (paintrrectv18-tl rr)) 16))
-                   (tr (fxshl (cl1g (paintrrectv18-tr rr)) 16))
-                   (br (fxshl (cl1g (paintrrectv18-br rr)) 16))
-                   (bl (fxshl (cl1g (paintrrectv18-bl rr)) 16)))
-              (cond
-                ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
-                ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
-                ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
-                ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
-                (t t))))))))
+    (match rr
+      ((PaintRRectV18 rx ry rw0 rh0 tl tr br bl)
+       (if (or (fx<= (_cu/imin rw0 rh0) 0)
+               (fx> (_cu/imax (_cu/imax (_cu/iabs rx) (_cu/iabs ry)) (_cu/imax rw0 rh0)) 1000000000))
+         nil
+         (let* ((lx (fx- px-q16 (fxshl rx 16))) (ly (fx- py-q16 (fxshl ry 16)))
+                (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
+                (rx2 (fx- rw lx)) (ry2 (fx- rh ly)))
+           (and (fx>= lx 0) (fx< lx rw) (fx>= ly 0) (fx< ly rh)
+                (corner-ok? lx ly tl) (corner-ok? rx2 ly tr)
+                (corner-ok? rx2 ry2 br) (corner-ok? lx ry2 bl)))))))
+
+  ;; Zero-alloc CSS Backgrounds 3 sec. 4.5 uniform circular corner radius normalizer matching `v18-norm-radii-p`.
+  (def v18-norm-rad-u ((bw i64) (bh i64) (r i64)) -> i64
+    (let ((w (cl1g bw)) (h (cl1g bh)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx<= r 0)) 0 (_cu/imin r (fxshr (_cu/imin w h) 1)))))
+
+  ;; Zero-alloc uniform-radius discrete rounded-rect membership test matching `v15-rrect-row-inset` and `fill-rrect!` bit-for-bit.
+  (def v18-point-in-rrect-u? ((bx i64) (by i64) (bw i64) (bh i64) (r i64) (x i64) (y i64)) -> bool
+    (let ((w (cl1g bw)) (h (cl1g bh)) (lx (fx- x (clxy bx))) (ly (fx- y (clxy by))))
+      (and (fx> w 0) (fx> h 0) (fx>= lx 0) (fx< lx w) (fx>= ly 0) (fx< ly h)
+           (let ((rad (v18-norm-rad-u w h r)))
+             (or (fx<= rad 1)
+                 (corner-ok? (fxshl (_cu/imin lx (fx- (fx- w 1) lx)) 16)
+                             (fxshl (_cu/imin ly (fx- (fx- h 1) ly)) 16) rad))))))
 
   ;; Unchecked inner loop for `v18-shift-rows-down!` after entry bounds validation.
   (def- shift-rows-down-go! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0) buf
       (let* ((k (fx- rem 1))
-             ((b1 !u8-vec) (u8-vec-blit-2d buf (fx* (fx+ dy k) stride) stride buf (fx* (fx+ sy k) stride) stride stride 1)))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx* (fx+ dy k) stride) buf (fx* (fx+ sy k) stride) stride)))
         (shift-rows-down-go! b1 stride sy dy k))))
 
   ;; Overlap-safe reverse row shift (dst-y > src-y) for upward scroll-shift pixel reuse (bounds-checked at entry).
   (def v18-shift-rows-down! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
-    (if (or (fx<= rem 0) (fx<= stride 0) (fx< sy 0) (fx< dy 0))
+    (if (or (fx<= rem 0) (fx<= stride 0) (fx< sy 0) (fx< dy 0) (fx= sy dy))
       buf
       (let ((max-rows (lim/lim-fxd (u8-vec-len buf) stride)))
         (if (or (fx> rem max-rows) (fx> sy (fx- max-rows rem)) (fx> dy (fx- max-rows rem)))

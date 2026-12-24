@@ -138,8 +138,8 @@
         (count-fx-boxes bs (fx+ i 1) n (if x? (fx+ xf 1) xf) (if (presentedboxv17-filtered b) (fx+ fl 1) fl)))))
 
   ;; Normalized uniform corner radius for box `(x0, y0, w, h)` with requested radius `r0`.
-  (def- box-norm-rad ((x0 i64) (y0 i64) (w i64) (h i64) (r0 i64)) -> i64
-    (p18/paintrrectv18-tl (p18/v18-norm-radii-p x0 y0 w h r0 r0 r0 r0)))
+  (def- box-norm-rad ((_x0 i64) (_y0 i64) (w i64) (h i64) (r0 i64)) -> i64
+    (p18/v18-norm-rad-u w h r0))
 
   ;; True when `b`'s matrix is a pure identity translation to its CSS `(x, y)` (matches `paint-box-fields!` device-pixel rasterizer).
   (def- box-axis-aligned? ((b PresentedBoxV17)) -> bool
@@ -158,6 +158,12 @@
       (values x0 y0 (_cu/imax (fx+ x0 1) (dq-px (fx+ x (presentedboxv17data-w b)) dq))
               (_cu/imax (fx+ y0 1) (dq-px (fx+ y (presentedboxv17data-h b)) dq)))))
 
+  ;; Exact overflow-safe `floor((num / den) * dq / 16)` for `den > 0`, `dq in [1..64]`.
+  (def- inv-dev-px ((num i64) (den i64) (dq i64)) -> i64
+    (let* ((q (w16fx/v16-div-floor num den)) (r (fx- num (fx* q den)))
+           (qd (fx* q dq)) (d0 (w16fx/v16-div-floor qd 16)) (rem16 (fx- qd (fxshl d0 4))))
+      (fx+ d0 (lim/lim-fxd (fx+ (fx* rem16 den) (fx* r dq)) (fxshl den 4)))))
+
   ;; Check whether device pixel (ix, iy) lies inside PresentedBoxV17, matching `fill-rrect-clip!` & `v15-paint-gradient-rrect!` bit-for-bit.
   (def box-hit-dev? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
     (let ((dq (w17/viewportdesc-eff-dpr-q4 vp)))
@@ -173,17 +179,28 @@
         (let* ((sp (w16fx/v16-dev-sample-q16 ix iy dq))
                (vx-q16 (car sp)) (vy-q16 (cdr sp))
                (cx (lim/lim-fxd vx-q16 65536)) (cy (lim/lim-fxd vy-q16 65536)))
-          (if (or (fx< cx (presentedboxv17data-clip-x0 b)) (fx>= cx (presentedboxv17data-clip-x1 b))
+          (if (or (fx<= dq 0)
+                  (fx< cx (presentedboxv17data-clip-x0 b)) (fx>= cx (presentedboxv17data-clip-x1 b))
                   (fx< cy (presentedboxv17data-clip-y0 b)) (fx>= cy (presentedboxv17data-clip-y1 b))) nil
             (let* ((m (presentedboxv17data-mat b))
-                   (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
-              (if (fx< (_cu/iabs det) 16777216) nil
-                (let* ((lp (w16fx/v16-mat-inv-exact m vx-q16 vy-q16)) (lx (car lp)) (ly (cdr lp))
-                       (bw (presentedboxv17data-w b)) (bh (presentedboxv17data-h b)) (r (pbox-rad b)))
-                  (and (fx>= lx 0) (fx< lx bw) (fx>= ly 0) (fx< ly bh)
-                       (if (fx<= r 1) t
-                         (p18/v18-point-in-rrect-p-q16? (p18/v18-norm-radii-p 0 0 bw bh r r r r)
-                                                        (fx+ (fxshl lx 16) 32768) (fx+ (fxshl ly 16) 32768))))))))))))
+                   (a (w16fx/mat2d-a m)) (b0 (w16fx/mat2d-b m)) (c0 (w16fx/mat2d-c m)) (d (w16fx/mat2d-d m))
+                   (det0 (fx- (fx* a d) (fx* b0 c0)))
+                   (bw (presentedboxv17data-w b)) (bh (presentedboxv17data-h b)))
+              (if (or (fx< (_cu/iabs det0) 16777216) (fx<= bw 0) (fx<= bh 0)) nil
+                (let* ((dx (fx- vx-q16 (w16fx/mat2d-tx m))) (dy (fx- vy-q16 (w16fx/mat2d-ty m)))
+                       (nx0 (fx- (fx* d dx) (fx* b0 dy))) (ny0 (fx- (fx* a dy) (fx* c0 dx)))
+                       (neg (fx< det0 0)) (den (if neg (fx- 0 det0) det0))
+                       (nx (if neg (fx- 0 nx0) nx0)) (ny (if neg (fx- 0 ny0) ny0))
+                       (lx (lim/lim-fxd nx den)) (ly (lim/lim-fxd ny den)))
+                  (if (or (fx< lx 0) (fx>= lx bw) (fx< ly 0) (fx>= ly bh)) nil
+                    (let ((rad (pbox-rad b)))
+                      (if (fx<= rad 0) t
+                        (let* ((dq1 (_cu/clampi dq 1 64)) (r (dq-px rad dq1)))
+                          (if (fx<= r 1) t
+                            (let ((dw (_cu/imax 1 (dq-px bw dq1))) (dh (_cu/imax 1 (dq-px bh dq1))))
+                              (p18/v18-point-in-rrect-u? 0 0 dw dh r
+                                (_cu/clampi (inv-dev-px nx den dq1) 0 (fx- dw 1))
+                                (_cu/clampi (inv-dev-px ny den dq1) 0 (fx- dh 1)))))))))))))))))
 
   ;; True when device pixel `(ix, iy)` (already confirmed inside `b`'s outer mask) lands on `b`'s opaque painted border ring (`rrect-ring-rows!`).
   (def- box-border-hit? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
