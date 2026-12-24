@@ -1,8 +1,4 @@
-/**
- * AlienDB Mobile main-thread zero-dependency Web ESM SDK (Design sections 2, 5.4, 5.6; Storage Design section 7.1).
- * Thin browser API shim: feature-floor probe, `navigator.storage.persist()`, Dedicated Worker /
- * MessagePort RPC transport, `AbortSignal` cancellation forwarding, and `AsyncIterable` live queries.
- */
+// AlienDB Mobile page and Worker RPC. Only the dedicated worker can prove sync access via checkCapabilities.
 import * as C from './admp_codec.mjs';
 export {
   ADMP_WASM_TOTAL_CAP, AlienDBError, DUR_CLASS_NONE, DUR_CLASS_POWER, DUR_CLASS_TERM, DUR_MODE_FULL, DUR_MODE_NONE,
@@ -15,17 +11,17 @@ const WASM_TAIL_CALL_PROBE = new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11,
 ]);
 export function checkPlatformSupport(env = globalThis, { allowInsecureTestHost = false } = {}) {
-  const secureContext = allowInsecureTestHost ? true : env.isSecureContext === true, nav = env.navigator;
+  const secureContext = !!allowInsecureTestHost || env.isSecureContext === true, nav = env.navigator;
   let wasmTailCalls = false;
   try { wasmTailCalls = env.WebAssembly?.validate?.(WASM_TAIL_CALL_PROBE) === true; } catch {}
-  const opfs = typeof nav?.storage?.getDirectory === 'function' && C.hasSyncAccessHandle(env);
+  const opfs = typeof nav?.storage?.getDirectory === 'function' && (env.window != null || C.hasSyncAccessHandle(env));
   const webLocks = typeof nav?.locks?.request === 'function';
-  const details = { secureContext, wasmTailCalls, opfs, webLocks };
+  const worker = env.window == null || typeof env.Worker === 'function';
   const missing = [
     !secureContext && 'secure-context', !wasmTailCalls && 'wasm-tail-calls',
-    !opfs && 'opfs-sync-access-handle', !webLocks && 'web-locks',
+    !opfs && 'opfs-sync-access-handle', !webLocks && 'web-locks', !worker && 'worker',
   ].filter(Boolean);
-  return { supported: !missing.length, missing, details };
+  return { supported: !missing.length, missing, details: { secureContext, wasmTailCalls, opfs, webLocks, worker } };
 }
 async function requestPersist(env = globalThis) {
   try { return (await env.navigator?.storage?.persist?.()) === true; } catch { return false; }
@@ -66,9 +62,9 @@ class WorkerTransport {
     });
     if (!host) {
       if (!port) {
-        const Ctor = WorkerCtor ?? globalThis.Worker;
-        if (typeof Ctor !== 'function') throw dbErr('unsupported-platform', 'Worker unavailable');
-        this._port = this._worker = new Ctor(workerUrl ?? new URL('./worker.mjs', import.meta.url), { type: 'module' });
+        if (typeof WorkerCtor !== 'function') throw dbErr('unsupported-platform', 'Worker unavailable');
+        const url = workerUrl ?? new URL('./worker.mjs', import.meta.url);
+        this._port = this._worker = new WorkerCtor(url, { type: 'module' });
       }
       this._bindPort(this._port);
     }
@@ -145,10 +141,10 @@ function getTransport(options = {}) {
   const env = o.env ?? globalThis;
   const sup = checkPlatformSupport(env, { allowInsecureTestHost: Boolean(o.allowInsecureTestHost) });
   if (!sup.supported) throw dbErr('unsupported-platform', `missing: ${sup.missing.join(', ')}`, 0, sup);
-  const wUrl = o.workerUrl ?? null, key = wUrl ? String(wUrl) : 'default', Ctor = env.Worker ?? globalThis.Worker;
+  const wUrl = o.workerUrl ?? null, key = wUrl ? String(wUrl) : 'default';
   const share = !o.dedicatedWorker && (!sharedWorkerState || sharedWorkerState.workerUrlKey === key);
   if (share && sharedWorkerState) return sharedWorkerState.transport;
-  const transport = new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor, transient: !share });
+  const transport = new WorkerTransport({ workerUrl: wUrl, WorkerCtor: env.Worker, transient: !share });
   if (share && !transport.terminated) sharedWorkerState = { transport, workerUrlKey: key };
   return transport;
 }
