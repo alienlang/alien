@@ -296,16 +296,18 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     recursive loops (12 extracted `*_spec` + 6 fast-path universal termination proofs) from concrete
     witnesses for all 13 error codes `-1..-13`, RFC 7468 labels/flags, multi-PEM chain stepping, streaming
     byte recovery, full encode/validate/decode round-trips, and SWAR+LUT fast-path edge cases;
-    83/83 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln) (125 roots,
-    38 public / 71 total theorems separating universal proofs for DER length, universal-tag (forbidding
-    X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), &
+    83/83 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln)
+    (129 roots, 39 public / 72 total theorems separating universal proofs for DER length,
+    universal tags (rejecting reserved `0x0F`, constructed `0x2C`/`0x25` and primitive
+    `0x08`/`0x0B`/`0x10`/`0x11`/`0x1D`), and
     schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED
     `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString `0x12`,
     X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with diacritic+base pairing rejecting
     unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible strings, BMPString `0x1E` non-NUL/non-surrogate
     UTF-16BE scalars, and UniversalString `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`;
-    schema-dependent open-type `SET OF` order inside opaque `0x31` and fractional time syntax require schema
-    knowledge and are outside schema-less checking), `flags` `0..7` bounds, undersized-meta &
+    legacy string NUL rejection, DER UTCTime and GeneralizedTime including canonical fractions;
+    schema-dependent `SET OF` order inside opaque `0x31` is not checked), `flags` bounds,
+    undersized-meta rejection &
     reused-metadata overwrite independence, explicit v1 `[0] 0` & `FLAG-REQUIRE-V3` gating `-6`, byte-exact
     `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`, strict `O(n)` DER
     `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering + strict RFC 3629 UTF-8 / Subject
@@ -313,16 +315,21 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension & unique-ID version gating `-8`, strict
     positive `<= 20`-octet DER serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year &
     `notBefore <= notAfter` enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence `-12`,
-    canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence
-    `-13`, fail-closed critical extensions validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`,
+    canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8`, `keyCertSign` requiring
+    critical CA `BasicConstraints` and `pathLen` requiring `keyCertSign` (`-13`), preservation
+    of CA state and BC criticality, and rejection of critical extensions outside
+    `{BasicConstraints, KeyUsage, SAN, EKU}` (`-14`). Unknown non-critical extensions require
+    one outer canonical DER TLV (short tag or 1..4 base-128 high-tag octets). Constructed
+    contents are opaque. Truncation returns `-2`, non-canonical length `-3`, invalid tags,
+    trailing bytes or invalid checked primitives `-12`. Other proofs cover
     deep DER `GeneralName` validation (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via
     `validate-name`, `otherName` OID+`[0]` with schema-less primitive checks, `ediPartyName` optional
     `[0]`+mandatory `[1]`, bounded-depth `x400Address` incl. depth-first empty constructed rejection,
     printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` IP
     lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation from concrete
     witnesses for all 15 error codes `-1..-15`, valid v1/v3 CA & leaf certificates across all 16 metadata
-    slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 102/102 non-equivalent
-    mutants killed).
+    slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 147/147
+    non-equivalent mutants killed).
   - `verify-cose-checked` and `verify-multipart-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/cose_checked.aln`](../lib/cose_checked.aln) (107 roots, 40 public / 46 total theorems separating

@@ -93,6 +93,9 @@
 (def- openssl-pk-tag ((out str)) -> str
   (cond
     ((s/contains out "Public Key Algorithm: ED25519") "ED25519")
+    ((s/contains out "Public Key Algorithm: ML-DSA-44\n") "ML-DSA-44")
+    ((s/contains out "Public Key Algorithm: ML-DSA-65\n") "ML-DSA-65")
+    ((s/contains out "Public Key Algorithm: ML-DSA-87\n") "ML-DSA-87")
     ((s/contains out "ASN1 OID: prime256v1") "EC:prime256v1")
     ((s/contains out "ASN1 OID: secp384r1") "EC:secp384r1")
     ((s/contains out "ASN1 OID: secp521r1") "EC:secp521r1")

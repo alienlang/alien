@@ -205,4 +205,101 @@
       "(def- t61-diacritic? ((b i64)) -> bool (and (>= b 193) (<= b 207)))"
       "(def- t61-diacritic? ((b i64)) -> bool (and (>= b 250) (<= b 207)))")
     ("X102_prim_rel_oid_skip_check" "x509_san_nul_cve_2009_2408_and_ip_universal"
-      "(def- der-oid-tag? ((tag i64)) -> bool (or (= tag 6) (= tag 13)))" "(def- der-oid-tag? ((tag i64)) -> bool (= tag 6))"))))
+      "(def- der-oid-tag? ((tag i64)) -> bool (or (= tag 6) (= tag 13)))" "(def- der-oid-tag? ((tag i64)) -> bool (= tag 6))")
+    ("X103_tag_allow_prim_ext_08" "x509_name_and_alg_id_strict_universal"
+      "(not (= tag 8))" "(not (= tag 999))")
+    ("X104_tag_allow_prim_epdv_0b" "x509_name_and_alg_id_strict_universal"
+      "(not (= tag 11))" "(not (= tag 999))")
+    ("X105_tag_allow_prim_cstr_1d" "x509_name_and_alg_id_strict_universal"
+      "(not (= tag 29))" "(not (= tag 999))")
+    ("X106_str_drop_tag_07" "x509_name_and_alg_id_strict_universal"
+      "(or (= tag 7) (= tag 18)" "(or (= tag 999) (= tag 18)")
+    ("X107_str_drop_tag_21" "x509_name_and_alg_id_strict_universal"
+      "(= tag 19) (= tag 21)" "(= tag 19) (= tag 999)")
+    ("X108_str_drop_tag_25" "x509_name_and_alg_id_strict_universal"
+      "(= tag 22) (= tag 25)" "(= tag 22) (= tag 999)")
+    ("X109_str_drop_tag_27" "x509_name_and_alg_id_strict_universal"
+      "(= tag 26) (= tag 27)))" "(= tag 26) (= tag 999)))")
+    ("X110_str_byte_24_drop_digit" "x509_name_and_alg_id_strict_universal"
+      "((= tag 24) (ascii-digit? b))" "((= tag 24) t)")
+    ("X111_gentime_drop_z" "x509_name_and_alg_id_strict_universal"
+      "(not (= (get-u8 buf (- (+ pos n) 1)) 90)))" "nil)")
+    ("X112_gentime_drop_calendar" "x509_name_and_alg_id_strict_universal"
+      "(< (pack-timestamp (+ (* cc 100) yy) mo da hh mi ss) 0))" "nil)")
+    ("X113_gentime_allow_n16" "x509_name_and_alg_id_strict_universal"
+      "((< n 17) nil)" "((< n 16) nil)")
+    ("X114_gentime_allow_comma" "x509_name_and_alg_id_strict_universal"
+      "(not (= (get-u8 buf (+ pos 14)) 46))" "nil")
+    ("X115_gentime_allow_trail0" "x509_name_and_alg_id_strict_universal"
+      "(= (get-u8 buf (- (+ pos n) 2)) 48))" "nil)")
+    ("X116_gentime_skip_frac_digits" "x509_name_and_alg_id_strict_universal"
+      "(str-bytes-ok-loop buf 24 (+ pos 15) (- (+ pos n) 1) (- n 16))" "t")
+    ("X117_prim_utc_skip" "x509_name_and_alg_id_strict_universal"
+      "((= tag 23) (>= (x509-parse-time-utc buf vp vl) 0))" "((= tag 23) t)")
+    ("X118_prim_gen_skip" "x509_name_and_alg_id_strict_universal"
+      "((= tag 24) (der-gentime-valid? buf vp vl))" "((= tag 24) t)")
+    ("X119_ext_unk_allow_empty" "x509_unknown_critical_ext_universal"
+      "(if (or (< pos 0) (>= pos end) (> end (u8-vec-len buf)))"
+      "(if (or (< pos 0) (> pos end) (> end (u8-vec-len buf)))")
+    ("X120_ext_unk_allow_bad_tag" "x509_unknown_critical_ext_universal"
+      "(if (der-tag-valid? b0) (+ pos 1) -12)" "(+ pos 1)")
+    ("X121_ext_unk_allow_bad_len" "x509_unknown_critical_ext_universal"
+      "(if (< ivp 0)\n              ivp" "(if (< ivp 0)\n              0")
+    ("X122_ext_unk_allow_trail" "x509_unknown_critical_ext_universal"
+      "((not (= (+ ivp ivl) end)) -12)" "(nil -12)")
+    ("X123_ext_unk_allow_bad_prim" "x509_unknown_critical_ext_universal"
+      "((der-prim-val-ok? buf itag ivp ivl) 0)" "(t 0)")
+    ("X124_bc_drop_noncrit_kcs" "x509_key_cert_sign_without_ca_universal"
+      "((and key-cert-sign (not bc-crit)) -13)" "((and key-cert-sign nil) -13)")
+    ("X125_bc_force_crit_true" "x509_key_cert_sign_without_ca_universal"
+      "(pack-ext-step bcr ku-bits san-crit (or bc-crit crit))))"
+      "(pack-ext-step bcr ku-bits san-crit t)))")
+    ("X126_ext_unk_skip_der" "x509_unknown_critical_ext_universal"
+      "(let ((ur (validate-ext-der-tlv buf vvp ve)))\n         (if (< ur 0)\n           ur"
+      "(let ((ur 0))\n         (if (< ur 0)\n           ur")
+    ("X127_exts_loop_drop_nbc" "x509_key_cert_sign_without_ca_universal"
+      "((nbc (= (/ pr 16777216) 1))" "((nbc t)")
+    ("X128_ext_tag_drop_high_form" "x509_unknown_critical_ext_universal"
+      "((not (= (mod b0 32) 31))" "(t")
+    ("X129_ext_tag_allow_0x3f" "x509_unknown_critical_ext_universal"
+      "((= b0 63) -12)" "((= b0 999) -12)")
+    ("X130_ext_tag_drop_trunc1" "x509_unknown_critical_ext_universal"
+      "((>= (+ pos 1) end) -2)" "((>= (+ pos 1) (+ end 1)) -2)")
+    ("X131_ext_tag_allow_b1_lt31" "x509_unknown_critical_ext_universal"
+      "((or (< b1 31) (= b1 128)) -12)" "((or (< b1 30) (= b1 128)) -12)")
+    ("X132_ext_tag_allow_b1_128" "x509_unknown_critical_ext_universal"
+      "((or (< b1 31) (= b1 128)) -12)" "((or (< b1 31) (= b1 999)) -12)")
+    ("X133_ext_tag_drop_trunc2" "x509_unknown_critical_ext_universal"
+      "((>= (+ pos 2) end) -2)" "((>= (+ pos 2) (+ end 1)) -2)")
+    ("X134_ext_tag_drop_trunc3" "x509_unknown_critical_ext_universal"
+      "((>= (+ pos 3) end) -2)" "((>= (+ pos 3) (+ end 1)) -2)")
+    ("X135_ext_tag_drop_trunc4" "x509_unknown_critical_ext_universal"
+      "((>= (+ pos 4) end) -2)" "((>= (+ pos 4) (+ end 1)) -2)")
+    ("X136_ext_tag_allow_overlong" "x509_unknown_critical_ext_universal"
+      "((< (get-u8 buf (+ pos 4)) 128) (+ pos 5))\n             (t -12)"
+      "((< (get-u8 buf (+ pos 4)) 128) (+ pos 5))\n             (t (+ pos 5))")
+    ("X137_ext_tlv_ignore_lpos_err" "x509_unknown_critical_ext_universal"
+      "(if (< lpos 0)\n          lpos" "(if (< lpos 0)\n          0")
+    ("X138_tag_reject_end1" "x509_unknown_critical_ext_universal"
+      "((< b1 128) (+ pos 2))" "((< b1 127) (+ pos 2))")
+    ("X139_tag_reject_end2" "x509_unknown_critical_ext_universal"
+      "((< (get-u8 buf (+ pos 2)) 128)" "((< (get-u8 buf (+ pos 2)) 127)")
+    ("X140_tag_reject_end3" "x509_unknown_critical_ext_universal"
+      "((< (get-u8 buf (+ pos 3)) 128)" "((< (get-u8 buf (+ pos 3)) 127)")
+    ("X141_tag_reject_end4" "x509_unknown_critical_ext_universal"
+      "((< (get-u8 buf (+ pos 4)) 128)" "((< (get-u8 buf (+ pos 4)) 127)")
+    ("X142_san_force_ca" "x509_key_cert_sign_without_ca_universal"
+      "(pack-ext-step (ca-state-code ca-state) ku-bits (or san-crit crit)"
+      "(pack-ext-step 100 ku-bits (or san-crit crit)")
+    ("X143_eku_force_ca" "x509_key_cert_sign_without_ca_universal"
+      "er\n           (pack-ext-step (ca-state-code ca-state) ku-bits"
+      "er\n           (pack-ext-step 100 ku-bits")
+    ("X144_unk_force_ca" "x509_key_cert_sign_without_ca_universal"
+      "ur\n           (pack-ext-step (ca-state-code ca-state) ku-bits"
+      "ur\n           (pack-ext-step 100 ku-bits")
+    ("X145_seed_force_ca" "x509_key_cert_sign_without_ca_universal"
+      "-1 0 nil nil (+ max-exts 1)" "100 0 nil nil (+ max-exts 1)")
+    ("X146_unk_san_as_bc" "x509_key_cert_sign_without_ca_universal"
+      "ku-bits san-crit bc-crit))))))" "ku-bits san-crit (or bc-crit san-crit)))))))")
+    ("X147_ku_san_as_bc" "x509_key_cert_sign_without_ca_universal"
+      "kur san-crit bc-crit)" "kur san-crit (or bc-crit san-crit))"))))
