@@ -163,14 +163,13 @@ extern W7I w7rt_fmt_blob_paths(W7W, W7W, W7R, W7I);
 extern W7I w7rt_fmt_session_paths(W7W, W7W, W7W, W7R, W7I, W7I, W7I);
 extern W7I w7rt_parse_cli_scan(W7R, W7R, W7I, W7W);
 extern W7I w7rt_cli_finalize(W7R, W7I, W7I, W7R, W7W);
-/* Compute leaves (9). */
+/* Compute leaves (8). */
 extern W7I w7rt_compute_verb_id(W7R);
 extern W7I w7rt_parse_ref(W7R, W7I, W7R, W7I, W7W);
 extern W7I w7rt_parse_kernel_arg_hdr(W7R, W7W);
 extern W7I w7rt_parse_compute_op(W7R, W7R, W7R, W7W, W7I, W7I, W7I, W7I);
 extern W7I w7rt_validate_cuda_gemm_bmm(W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7W);
 extern W7I w7rt_cuda_fill_plan(W7I, W7I, W7R, W7I, W7I, W7I, W7I, W7I, W7I);
-extern W7I w7rt_fill_rand_u32_buf(W7W, W7I, W7I);
 extern W7I w7rt_cuda_fill_pack_chunk(W7I, W7R, W7W, W7W, W7I);
 extern W7I w7rt_vk_gemm_eligible(W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I);
 /* Batch & multi-tensor leaves (21). */
@@ -1720,6 +1719,22 @@ static bool rt_exec_cuda_gemm_or_bmm(RtState *st, bool is_bmm, RtSlot *sa, RtSlo
     return true;
 }
 
+/* CPU FILL_RAND: counter-based fmix32 uniform [-scale, scale], one pure bulk loop per dtype, out of line so that
+ * the dispatch code around it never keeps the u32 / f32 loops from auto-vectorizing (AVX2 / AVX-512). */
+static inline uint32_t rt_fill_rand_mix(int64_t i, uint32_t s1, uint32_t s2) {
+    uint32_t x = ((uint32_t)i + s1) * 0x9E3779B1u;
+    x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+    x = ((x ^ (x >> 13)) ^ s2) * 0xC2B2AE35u;
+    return x ^ (x >> 16);
+}
+RT_NOINLINE static void rt_fill_rand_cpu(void *hp, RtDtype dt, int64_t n, uint32_t seed, float sc) {
+    float sc2 = sc * 4.656612873077393e-10f;
+    uint32_t s1 = seed * 0x9E3779B9u, s2 = seed * 0xC2B2AE35u;
+    if (dt == DT_U32) for (int64_t i = 0; i < n; ++i) ((uint32_t *)hp)[i] = rt_fill_rand_mix(i, s1, s2);
+    else if (dt == DT_F32) for (int64_t i = 0; i < n; ++i) ((float *)hp)[i] = (float)(int32_t)rt_fill_rand_mix(i, s1, s2) * sc2;
+    else for (int64_t i = 0; i < n; ++i) ((uint16_t *)hp)[i] = rt_f32_to_bf16((float)(int32_t)rt_fill_rand_mix(i, s1, s2) * sc2);
+}
+
 static bool rt_exec_fill_rand(RtState *st, RtDtype dt, int64_t numel, int64_t seed64, float sc,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     uint32_t seed = (uint32_t)(uint64_t)seed64;
@@ -1753,26 +1768,7 @@ static bool rt_exec_fill_rand(RtState *st, RtDtype dt, int64_t numel, int64_t se
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
-    if (dt == DT_U32) {
-        if (w7rt_fill_rand_u32_buf((uint8_t *)st->slots[slot].host_ptr,
-                                   (int64_t)st->slots[slot].nbytes, numel, seed64) < 0) {
-            rt_free_slot_idx(st, slot);
-            *out_h = 0;
-            return rt_op_err(errcode, errbuf, errsz, "ERR_INTERNAL", "FILL_RAND u32 fill failed");
-        }
-        return true;
-    }
-    float sc2 = sc * 4.656612873077393e-10f;
-    uint32_t s1 = seed * 0x9E3779B9u;
-    uint32_t s2 = seed * 0xC2B2AE35u;
-    for (int64_t i = 0; i < numel; ++i) {
-        uint32_t x = ((uint32_t)i + s1) * 0x9E3779B1u;
-        x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
-        x = ((x ^ (x >> 13)) ^ s2) * 0xC2B2AE35u;
-        x = x ^ (x >> 16);
-        if (dt == DT_F32) ((float *)st->slots[slot].host_ptr)[i] = (float)(int32_t)x * sc2;
-        else ((uint16_t *)st->slots[slot].host_ptr)[i] = rt_f32_to_bf16((float)(int32_t)x * sc2);
-    }
+    rt_fill_rand_cpu(st->slots[slot].host_ptr, dt, numel, seed, sc);
     return true;
 }
 

@@ -7,7 +7,7 @@
   (import sh :as sh)
   (import san_probe :as sp)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
 
   ;; Filters directory entries to either *.aln (aln-p=t) or *.{c,h,m} (aln-p=nil).
   (def- filter-ext-files ((entries (list str)) (aln-p bool) (acc (list str))) -> (list str)
@@ -80,8 +80,9 @@
     (let ((e (if (stringp p) (hash-file-entry k (str p)) nil)))
       (if (stringp e) (cons (str e) acc) acc)))
 
-  ;; Hashes resolved real leaf toolchain binaries (alien-run, alien, sibling/PATH/verifier-sibling compiler, verifier).
-  (def- leaf-tool-entries ((repo-root str)) -> (list str) (!fs-ro !exec)
+  ;; Resolves the real leaf toolchain of repo-root ONCE (symlinks followed, parent dirs canonicalized) as
+  ;; #(alien-run alien verifier compiler), each (? str), so a cache key hashes exactly the binaries a leaf build executes.
+  (def- leaf-toolchain ((repo-root str)) -> any (!fs-ro !exec)
     (let* ((ar (find-alien-run repo-root)) (rar (if (stringp ar) (resolve-real-file (str ar) 32) nil))
            (al (find-leaf-tool repo-root "alien")) (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
            (rvf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))) (cns (list "alien-compiler" "xa_stage2"))
@@ -89,8 +90,12 @@
                  (or (resolve-leaf-bin ral repo-root cns)
                      (if (stringp rvf) (probe-bin-names (sh/dirname (str rvf)) cns) nil))
                  nil)))
-      (cons-tool-entry "tool:alien-run" rar
-        (cons-tool-entry "tool:alien" ral (cons-tool-entry "tool:compiler" rc (cons-tool-entry "tool:verifier" rvf nil))))))
+      (vec rar ral rvf rc)))
+
+  ;; Hashes the resolved leaf toolchain tc (alien-run, alien, sibling/PATH/verifier-sibling compiler, verifier).
+  (def- leaf-tool-entries ((tc any)) -> (list str) !fs-ro
+    (cons-tool-entry "tool:alien-run" (at tc 0)
+      (cons-tool-entry "tool:alien" (at tc 1) (cons-tool-entry "tool:compiler" (at tc 3) (cons-tool-entry "tool:verifier" (at tc 2) nil)))))
 
   ;; True when environment variable k is set to "1".
   (def- env-opt-out-p ((k str)) -> bool (!fs-ro !exec) (equal (sh/getenv-or k "") "1"))
@@ -160,7 +165,7 @@
                         (append (hash-rt-sources-loop src-dir "" c-h-files nil)
                                 (hash-rt-sources-loop kdir "kernels/" k-files nil)
                                 (hash-rt-sources-loop repo-root "" lib-deps nil)
-                                (leaf-tool-entries repo-root)))))
+                                (leaf-tool-entries (leaf-toolchain repo-root))))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Sanitizer flags of an ASan build (UBSan reports fatal), shared by the daemon and rt_metal_ops.m.
@@ -349,11 +354,20 @@
     (let* ((d-ptx (if (or (equal only "vulkan-spirv") (equal only "metal-msl") (equal only "shaders"))
                     nil (list "-DALIEN_ML_HAVE_GENERATED_PTX")))
            (d-spv (if (stringp spv-o) (list "-DALIEN_ML_HAVE_GENERATED_SPIRV") nil))
-           (d-msl (if (or (equal only "metal-msl") (equal only "ptx-msl") (equal only "shaders")
-                          (equal only "all") (fx= (len only) 0))
-                    (list "-DALIEN_ML_HAVE_GENERATED_MSL") nil))
+           (d-msl (if (msl-selector-p only) (list "-DALIEN_ML_HAVE_GENERATED_MSL") nil))
            (o-spv (if (stringp spv-o) (list (str spv-o)) nil)))
       (append d-ptx d-spv d-msl (list (cat "-I" ptx-dir)) o-spv w2-flags)))
+
+  ;; True iff overlay selector only emits the generated Metal MSL header.
+  (def- msl-selector-p ((only str)) -> bool
+    (or (equal only "metal-msl") (equal only "ptx-msl") (equal only "shaders") (equal only "all") (fx= (len only) 0)))
+
+  ;; On Darwin a generated-MSL overlay also carries the C1 Metal leaves that ext/ml/rt_metal_ops.m links against.
+  (def- with-metal-leaves ((repo-root str) (only str) (r (pair sym any))) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (and (eq (car r) 'ok) (msl-selector-p only) (darwin-host-p))
+      (let ((m (c1-leaf-flags-in repo-root)))
+        (if (eq (car m) 'ok) (cons 'ok (append (cdr r) (cdr m))) m))
+      r))
 
   ;; Splits newline-delimited stdout into non-empty lines without splitting spaces inside paths.
   (def- split-nonempty-lines ((ls (list str)) (acc (list str))) -> (list str)
@@ -409,8 +423,152 @@
                                         (list "--src" (sh/path-join repo-root "ext/ml/kernels/vulkan_spirv_leaves.aln")
                                               "--quoted-def" "xa-vulkan-spirv-leaves-src" "--out" spv-o)
                                         "vulkan_spirv_leaves.o")))
-                             (if (eq (car lo) 'ok) (cons 'ok (overlay-flags only ptx-dir spv-o lflags)) lo)))
-                          (t (cons 'ok (overlay-flags only ptx-dir nil lflags))))))))))))))))
+                             (if (eq (car lo) 'ok) (with-metal-leaves repo-root only (cons 'ok (overlay-flags only ptx-dir spv-o lflags))) lo)))
+                          (t (with-metal-leaves repo-root only (cons 'ok (overlay-flags only ptx-dir nil lflags)))))))))))))))))
+
+  ;; True iff path is an existing regular non-symlink file.
+  (def- regular-file-nosym-p ((path str)) -> bool !fs-ro
+    (let ((ls (sys-lstat path)))
+      (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+
+  ;; True iff path is an existing real directory (lstat: a symlink to a directory is NOT one).
+  (def- dir-nosym-p ((path str)) -> bool !fs-ro
+    (let ((ls (sys-lstat path)))
+      (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384))))
+
+  ;; The C1 Metal leaf sources (relative to ext/ml/kernels) in cache-key order.
+  (def- c1-leaf-source-names () -> (list str) (list "build_fs_leaf_obj.aln" "rt_vk_metal_leaves.aln"))
+
+  ;; True iff repo-root carries the C1 Metal leaf source at all (any lstat entry, so a planted symlink or FIFO is still
+  ;; "present" and gets refused later). A pre-C1 checkout has none and needs no C1 leaves.
+  (def- c1-repo-p ((repo-root str)) -> bool !fs-ro
+    (not (null (sys-lstat (sh/path-join repo-root "ext/ml/kernels/rt_vk_metal_leaves.aln")))))
+
+  ;; True iff ext/ml/kernels is a real directory and every C1 leaf input is a regular non-symlink file.
+  (def- c1-leaf-sources-safe-p ((repo-root str)) -> bool !fs-ro
+    (let ((kdir (sh/path-join repo-root "ext/ml/kernels")))
+      (and (dir-nosym-p kdir) (regular-file-nosym-p (sh/path-join kdir "build_fs_leaf_obj.aln"))
+           (regular-file-nosym-p (sh/path-join kdir "rt_vk_metal_leaves.aln")))))
+
+  ;; Builds the C1 Metal leaf object (STV_HIDDEN, 0 UND) into ptx-dir with exactly the resolved toolchain tc that a C1
+  ;; cache key hashed (alien-run, alien, its native compiler and alien-ir-verify), refusing a non-regular destination.
+  (def- build-c1-leaf-objs-with ((repo-root str) (tc any) (lib-dir str) (ptx-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((ar (at tc 0)) (al (at tc 1)) (vf (at tc 2)) (comp (at tc 3))
+           (vk-o (sh/path-join ptx-dir "rt_vk_metal_leaves.o"))
+           (ls (sys-lstat vk-o)))
+      (cond
+        ((not (c1-leaf-sources-safe-p repo-root))
+         (cons 'err "build-c1-leaf-objs: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
+        ((or (null ar) (null al) (null vf) (null comp))
+         (cons 'err "build-c1-leaf-objs: alien-run, alien, alien-compiler and alien-ir-verify required for the C1 Metal leaves"))
+        ((and (pairp ls) (not (fx= (fxand (nth 2 ls) 61440) 32768)))
+         (cons 'err (cat "build-c1-leaf-objs: refused existing non-regular destination: " vk-o)))
+        (t
+         (let ((r (sh/exec-env (list (cons "TMPDIR" ptx-dir))
+                    (list (str ar) "--lib-dir" lib-dir (sh/path-join repo-root "ext/ml/kernels/build_fs_leaf_obj.aln")
+                          "--src" (sh/path-join repo-root "ext/ml/kernels/rt_vk_metal_leaves.aln") "--quoted-def" "auto"
+                          "--visibility" "hidden" "--out" vk-o "--alien" (str al) "--compiler" (str comp) "--verifier" (str vf)) "")))
+           (if (fx= (at r 0) 0)
+             (cons 'ok (list "-DALIEN_ML_HAVE_C1_METAL_LEAVES" vk-o))
+             (cons 'err (cat "build-c1-leaf-objs: C1 Metal leaf build failed: " (at r 2)))))))))
+
+  ;; Builds the C1 Metal leaf object into out-dir: (ok . ("-DALIEN_ML_HAVE_C1_METAL_LEAVES" rt_vk_metal_leaves.o)).
+  (def build-c1-leaf-objs ((repo-root str) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (build-c1-leaf-objs-in repo-root (leaf-toolchain repo-root) out-dir))
+
+  ;; build-c1-leaf-objs with an already resolved toolchain tc.
+  (def- build-c1-leaf-objs-in ((repo-root str) (tc any) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((ptx-dir (canon-dir-posix out-dir)))
+      (if (null ptx-dir)
+        (cons 'err (cat "build-c1-leaf-objs: out-dir missing, symlinked, or invalid: " out-dir))
+        (build-c1-leaf-objs-with repo-root tc (sh/path-join repo-root "lib") ptx-dir))))
+
+  ;; True iff path is a regular non-symlink object of a plausible size (> 64 B) that starts with the ELF (7f 45 4c 46)
+  ;; or Mach-O 64 little-endian (cf fa ed fe) magic, so a truncated or zero-byte cached object is never served.
+  (def- leaf-object-valid-p ((path str)) -> bool !fs-ro
+    (and (regular-file-nosym-p path)
+         (let ((c (read-file path)))
+           (and (fx> (len c) 64)
+                (or (and (fx= (byte c 0) 127) (fx= (byte c 1) 69) (fx= (byte c 2) 76) (fx= (byte c 3) 70))
+                    (and (fx= (byte c 0) 207) (fx= (byte c 1) 250) (fx= (byte c 2) 237) (fx= (byte c 3) 254)))))))
+
+  ;; True iff dir is a real directory holding a valid C1 Metal leaf object whose SHA-256 still matches the SHA256SUMS
+  ;; sidecar recorded when the directory was published.
+  (def- c1-leaf-cache-valid-p ((dir str)) -> bool !fs-ro
+    (let ((o (sh/path-join dir "rt_vk_metal_leaves.o")) (sums (sh/path-join dir "SHA256SUMS")))
+      (and (dir-nosym-p dir) (leaf-object-valid-p o) (regular-file-nosym-p sums)
+           (equal (s/trim (read-file sums)) (file-sha256-hex o)))))
+
+  ;; "<name>:<sha256>" manifest entries for the files names under dir.
+  (def- file-digest-entries ((dir str) (names (list str))) -> (list str) !fs-ro
+    (if (null names) nil
+      (cons (cat (car names) ":" (file-sha256-hex (sh/path-join dir (car names)))) (file-digest-entries dir (cdr names)))))
+
+  ;; Content-addressed cache key: the leaf sources, the resolved leaf toolchain tc (alien-run, alien, native compiler and
+  ;; alien-ir-verify digests: the exact binaries build-c1-leaf-objs-with runs), and the host OS/arch of the object.
+  (def- c1-leaf-cache-key ((repo-root str) (tc any)) -> str (!fs-ro !exec)
+    (let* ((host (sh/exec-cmd (list "uname" "-sm") ""))
+           (parts (cons "c1-metal-leaf-cache-v1"
+                        (cons (s/trim (at host 1))
+                              (append (file-digest-entries (sh/path-join repo-root "ext/ml/kernels") (c1-leaf-source-names))
+                                      (leaf-tool-entries tc))))))
+      (s/bytes-to-hex (sha256 (string-join parts "\n")))))
+
+  ;; Publishes a fully built private staging directory as the cache directory dir (digest sidecar included) by one atomic
+  ;; rename. A corrupt or stale entry already at dir is replaced; a symlink or other non-directory is refused.
+  (def- c1-leaf-publish ((stage str) (dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((_ds (write-file (sh/path-join stage "SHA256SUMS") (cat (file-sha256-hex (sh/path-join stage "rt_vk_metal_leaves.o")) "\n")))
+          (ls (sys-lstat dir)))
+      (cond
+        ((and (pairp ls) (not (fx= (fxand (nth 2 ls) 61440) 16384)))
+         (sh/rm-rf stage)
+         (cons 'err (cat "c1-leaf-flags: refused symlinked or non-directory cache entry: " dir)))
+        (t
+         (let ((_rm (if (and (pairp ls) (not (c1-leaf-cache-valid-p dir))) (sh/rm-rf dir) nil)))
+           (cond
+             ((sys-rename stage dir) (cons 'ok dir))
+             ((c1-leaf-cache-valid-p dir) (sh/rm-rf stage) (cons 'ok dir))
+             (t (sh/rm-rf stage) (cons 'err "c1-leaf-flags: cannot publish the leaf cache directory"))))))))
+
+  ;; Returns (ok . ("-DALIEN_ML_HAVE_C1_METAL_LEAVES" rt_vk_metal_leaves.o)) for repo-root, (ok . nil) for a pre-C1
+  ;; checkout, or (err . msg). The object is built once into a content-addressed cache directory
+  ;; (repo-root/ext/ml/build/.c1-leaves-<key>, keyed by the leaf sources and the toolchain digests) and reused only while
+  ;; the directory is real and the object is a valid ELF/Mach-O file matching the published digest; staging is private
+  ;; and published by one atomic directory rename. The returned path is absolute so any cwd can link it.
+  (def- c1-leaf-flags-in ((repo-root str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (not (c1-repo-p repo-root))
+      (cons 'ok nil)
+      (let ((root (sh/path-join repo-root "ext/ml/build")))
+        (cond
+          ((not (c1-leaf-sources-safe-p repo-root))
+           (cons 'err "c1-leaf-flags: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
+          ((not (sh/mkdir-p root)) (cons 'err "c1-leaf-flags: cannot create ext/ml/build"))
+          ((not (dir-nosym-p root)) (cons 'err "c1-leaf-flags: ext/ml/build is symlinked or not a directory"))
+          (t
+           (let* ((tc (leaf-toolchain repo-root))
+                  (name (cat ".c1-leaves-" (sub (c1-leaf-cache-key repo-root tc) 0 16)))
+                  (dir (sh/path-join root name))
+                  (flags (list "-DALIEN_ML_HAVE_C1_METAL_LEAVES" (sh/path-join (sh/path-join (sh/abs-path root) name) "rt_vk_metal_leaves.o")))
+                  (ls (sys-lstat dir)))
+             (cond
+               ((and (pairp ls) (not (fx= (fxand (nth 2 ls) 61440) 16384)))
+                (cons 'err (cat "c1-leaf-flags: refused symlinked or non-directory cache entry: " dir)))
+               ((c1-leaf-cache-valid-p dir) (cons 'ok flags))
+               (t
+                (let ((stage (cat root "/.c1-leaves-stage-" (s/bytes-to-hex (sys-random-bytes 8)))))
+                  (if (not (sh/mkdir-p stage))
+                    (cons 'err "c1-leaf-flags: cannot create staging directory")
+                    (let ((r (build-c1-leaf-objs-in repo-root tc stage)))
+                      (if (not (eq (car r) 'ok))
+                        (progn (sh/rm-rf stage) (cons 'err (cat "c1-leaf-flags: " (str (cdr r)))))
+                        (let ((p (c1-leaf-publish stage dir)))
+                          (if (eq (car p) 'ok) (cons 'ok flags) p))))))))))))))
+
+  ;; The compile/link arguments ("-DALIEN_ML_HAVE_C1_METAL_LEAVES" rt_vk_metal_leaves.o) a generated-MSL Darwin build of
+  ;; ext/ml/rt_metal_ops.m needs, or nil for a pre-C1 repo. Raises on any failure.
+  (def c1-leaf-flags ((repo-root str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((r (c1-leaf-flags-in repo-root)))
+      (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
 
   ;; Builds all Wave 2 + Wave 5A freestanding Typed Alien-S leaf objects into out-dir and returns their compile/link flags, followed by the
   ;; flags of the cached freestanding W1C rt_ops CPU leaves, so one splice wires every leaf.
@@ -507,7 +665,7 @@
   ;; the content (never size or mtime) of the resolved alien, alien-compiler, alien-run and alien-ir-verify binaries and the
   ;; leaf sources.
   (def cpu-leaf-cache-key ((repo-root str) (tgt str)) -> str (!fs-ro !exec)
-    (cpu-leaf-key-of repo-root tgt (leaf-tool-entries repo-root)))
+    (cpu-leaf-key-of repo-root tgt (leaf-tool-entries (leaf-toolchain repo-root))))
 
   ;; Compiles each leaf stem with the resolved compiler al for tgt into out-dir; returns (ok . nil) or (err . msg).
   (def- build-plain-leaves-loop ((al str) (tgt str) (kdir str) (out-dir str) (names (list str)))
@@ -571,7 +729,7 @@
   (def cpu-leaf-link-flags-at ((repo-root str) (cache-root str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((_mk (if (pairp (sys-lstat cache-root)) nil (sh/mkdir-p cache-root)))
            (tgt (host-leaf-target))
-           (tools (leaf-tool-entries repo-root))
+           (tools (leaf-tool-entries (leaf-toolchain repo-root)))
            (final (sh/path-join cache-root (cpu-leaf-key-of repo-root tgt tools))))
       (cond
         ((not (real-dir-p cache-root)) (cons 'err (cat "cpu-leaf-link-flags: cache root is not a real directory: " cache-root)))
