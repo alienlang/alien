@@ -17,15 +17,41 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/tsdb/results.json`, CPU 43 / 43,44,45,48,55,56,78,92, 9 Rounds x 5 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, `clang 23.1.3` ASan+UBSan+LSan CLEAN)
+## Latest Verified Results
 
-All 18 single-core arms have `med/min <= 1.118` (max Alien 1c `1.045`; 8-core `alien-par` `1.274` disclosed), **`1.29x`** (`1.285x`) equal-suite geomean vs best native:
+Each process reports its best kernel time from five repetitions. The [results](results.json) give the median of those best times over nine rounds. Single-core runs use CPU 4. The one-minute load average fell from 33.29 to 32.51. The parallel query uses CPUs `4,7,12,13,37,46,68,86`. The C sanitizer check passed with Clang 23.1.3.
 
-- **`decompress` (`#1` overall):** Alien **`7.44 ms`** (`2,149 MB/s`, 55 MiB RSS; **`1.24x`** faster than C `9.23 ms`, **`1.26x`** Rust `9.37 ms`, **`1.36x`** Go `10.13 ms`, **`5.28x`** Node `39.26 ms`, **`114.81x`** Python `854.16 ms`).
-- **`query`:** Alien 8-core (`alien-par`) **`2.23 ms` (`#1` overall, `2.28x` faster than C 1-core `5.09 ms`, `2.86x` Rust `6.38 ms`, `3.81x` Go `8.49 ms`)**; Alien 1-core **`8.27 ms`** (beats Go `8.49 ms` [`1.03x`], Node `28.90 ms`, and Python `761.20 ms`; Active WIP vs C `5.09 ms` and Rust `6.38 ms`).
-- **`compress`:** Alien **`7.06 ms`** (`2,265 MB/s`, 42 MiB RSS; beats Rust `8.15 ms` [`1.15x`], Go `10.81 ms` [`1.53x`], Node `46.31 ms`, Python `457.05 ms`; Active WIP vs C `5.30 ms`).
+Alien leads the single-core kernel comparisons for compression and decompression. Query is **Active WIP (optimization in progress)** on one core. The eight-core query has no matched eight-core rival here. Kernel timings exclude process overhead; the full process wall times tell a different story:
+
+- Decompression: Alien takes 49.73 ms vs 47.25 ms for C (Active WIP).
+- Query: even the eight-core Alien process takes 39.38 ms vs 27.75 ms for single-core C (Active WIP).
+
+**Kernel medians** (one core unless noted):
+
+- **`compress`** (lowest median):
+  - Alien: 4.752 ms
+  - C: 5.143 ms
+  - Rust: 7.262 ms
+  - Go: 10.197 ms
+  - Node: 42.437 ms
+  - Python: 399.902 ms
+- **`decompress`** (lowest median):
+  - Alien: 7.110 ms
+  - C: 8.277 ms
+  - Rust: 9.205 ms
+  - Go: 9.923 ms
+  - Node: 37.701 ms
+  - Python: 784.581 ms
+- **`query`** (single-core Active WIP vs C and Rust):
+  - Alien: 7.445 ms
+  - Alien (8 cores): 1.336 ms
+  - C: 4.965 ms
+  - Rust: 6.193 ms
+  - Go: 7.833 ms
+  - Node: 27.065 ms
+  - Python: 730.258 ms
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Reusable large-object (`>= 1 MiB`) slab cache & `strbuf` writable hoisting (`decompress`, `compress`):** Profiling shows ~4.0 ms of `decompress` (35%) is spent in kernel `mmap`/`clear_page_erms` page faults when `i64-vec-make` and `f64-vec-make` allocate fresh 8 MiB LOS buffers on every rep (actual Gorilla decode + summary is ~7.7 ms vs C 9.3 ms). On `compress`, `strbuf-push-u56!` still performs per-flush capacity/writable checks and tagged fixnum shifts (`shl/sar $3`) because Alien lacks unboxed `u64` function parameters.
-- **Zero-copy chunk decoding & multi-return scalar unboxing (`query` 1c):** Eliminating intermediate chunk copy in `concat-parts` and unboxed `f64`/`i64` multi-value returns in `tsdb_query` remain Active WIP.
+- Profile allocation and page faults separately from the decompression loop to explain the wall-time gap.
+- Check intermediate copies in `concat-parts` and scalar returns in `tsdb_query` against the single-core query baseline.

@@ -21,10 +21,25 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 - Before timing, the runner writes every arm's DOM serialization, query results (match counts and document-order element indices) and sanitized output, and aborts unless all five SHA-256 digests agree for each workload. The C arm is also built with `-fsanitize=address,undefined` and run on all three workloads with leak detection (`[SKIP]` when no compiler links a sanitizer build).
 - Each round runs every arm pinned to one CPU with `taskset`, rotating the arm order; each arm reports milliseconds per operation after a warmup (5 repetitions for parse and sanitize, 3 for query; Python runs fewer). The table reports the median over rounds, and the runner prints the load average at the start and end.
 
-## Verified Sweep (`results.json`, CPU 162, 9 Interleaved Rounds, 3/3 `#1`)
+## Measured results
 
-Pinned CPU 162 medians (9 interleaved rounds, GCC 15.2.1 `-O3`, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan PASS on 3/3 workloads [`c_sanitizers: "pass"`], all 15 arms `med/min <= 1.126`, exact 5/5 SHA-256 parity, `1.81x` [`1.805x`] equal-suite geomean vs best native):
+[Median times](results.json) over nine interleaved rounds on CPU 1. The C sanitizer check passed. The one-minute host load rose from 74.89 to 80.83, so confirm the ranking on a quieter host. Alien leads on query and sanitize; parsing remains **Active WIP (optimization in progress)** against C.
 
-- **Parse 2 MiB HTML5 document (`#1`):** Alien `-O2` **`6.044 ms`** (min `5.798 ms`) beats C `-O3` (`6.294 ms`, min `6.123 ms`, **1.04x**), Go (`15.195 ms`, **2.51x**), Node V8 (`55.670 ms`, **9.21x**), and Python 3 (`550.589 ms`, **91.10x**).
-- **200 `querySelectorAll` queries (`#1`):** Alien `-O2` **`41.316 ms`** beats C `-O3` (`93.468 ms`, **2.26x**), Go (`196.524 ms`, **4.76x**), Node V8 (`269.258 ms`, **6.52x**), and Python 3 (`5,227.520 ms`, **126.53x**).
-- **Allowlist sanitize + serialize (`#1`):** Alien `-O2` **`5.711 ms`** beats C `-O3` (`14.252 ms`, **2.50x**), Go (`22.775 ms`, **3.99x**), Node V8 (`115.738 ms`, **20.27x**), and Python 3 (`685.251 ms`, **119.99x**).
+- **`parse`**:
+  - Alien: 5.612 ms
+  - C: 4.822 ms
+  - Go: 13.101 ms
+  - Node: 52.032 ms
+  - Python: 604.255 ms
+- **`query`**:
+  - Alien: 32.815 ms
+  - C: 82.051 ms
+  - Go: 151.026 ms
+  - Node: 242.123 ms
+  - Python: 4,953.130 ms
+- **`sanitize`**:
+  - Alien: 4.911 ms
+  - C: 10.860 ms
+  - Go: 19.184 ms
+  - Node: 103.207 ms
+  - Python: 734.426 ms
