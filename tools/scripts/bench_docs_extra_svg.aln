@@ -330,7 +330,9 @@
                     nil))
            (p1-note (cat (if (not (null alien-ext-ms)) (cat (fmt-ms alien-ext-ms 1) " ms ") "")
                          "AST extraction"
-                         (if (pos-int-p alien-ext-loc) (cat " (" (s/fmt-commas alien-ext-loc) " LOC)") "")))
+                         (if (pos-int-p alien-ext-loc) (cat ": " (s/fmt-commas alien-ext-loc) " LOC") "")
+                         (if (pos-int-p (valid-nonneg-int (jget-raw alien-l "prelude_lean_loc")))
+                           " (+ shared prelude)" "")))
            (p1-badge (if (and (pos-int-p alien-proof-loc) (pos-int-p c-proof-loc) (< alien-proof-loc c-proof-loc))
                        (cat (fmt-pct-better (f64 alien-proof-loc) (f64 c-proof-loc)) " less handwritten Lean")
                        nil))
