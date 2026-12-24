@@ -1341,9 +1341,8 @@
                (s2 (if isdef s1 (cons (list (car cl) 'cond nil kenv tenv) s1))))
           (xa-o2-f64abi-push-cond (cdr cls) dem tail kenv tenv s2 (or hasdef (and isdef (null (cdr cls))))))))))
 
-;; Classifies parallel `let` bindings into `f64` vs `gpr` register classes and queues their RHSs for `$f64`
-;; ABI checking.
-(def- xa-o2-f64abi-bind-let (bnds okv otenv ckv ctenv stk ftypes stypes funs fn curset)
+;; Classifies `let` (`seq-p = nil`) or `let*` (`seq-p = t`) bindings into `f64` vs `gpr` register classes and queues RHSs.
+(def- xa-o2-f64abi-bind-loop (bnds okv otenv ckv ctenv stk ftypes stypes funs fn curset seq-p)
   (if (null bnds)
     (list ckv ctenv stk)
     (let ((b (car bnds)))
@@ -1352,47 +1351,13 @@
         (let ((vnm (str (car b))))
           (if (or (equal vnm "nil") (equal vnm "t"))
             nil
-            (let* ((rhs (nth 1 b))
-                   (isf (xa-o2-f64abi-is-f64-expr-p rhs okv otenv ftypes stypes funs fn curset))
+            (let* ((ekv (if seq-p ckv okv)) (etenv (if seq-p ctenv otenv))
+                   (rhs (nth 1 b))
+                   (isf (xa-o2-f64abi-is-f64-expr-p rhs ekv etenv ftypes stypes funs fn curset))
                    (rdem (if isf 'f64 'gpr))
-                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs otenv ftypes stypes funs fn))))
-              (xa-o2-f64abi-bind-let
-                (cdr bnds)
-                okv
-                otenv
-                (xa-avl-put vnm rdem ckv)
-                (xa-avl-put vnm rt ctenv)
-                (cons (list rhs rdem nil okv otenv) stk)
-                ftypes
-                stypes
-                funs
-                fn
-                curset))))))))
-
-;; Sequentially classifies `let*` bindings into `f64` vs `gpr` register classes and queues their RHSs.
-(def- xa-o2-f64abi-bind-letstar (bnds ckv ctenv stk ftypes stypes funs fn curset)
-  (if (null bnds)
-    (list ckv ctenv stk)
-    (let ((b (car bnds)))
-      (if (or (null (pairp b)) (null (symbolp (car b))) (null (pairp (cdr b))) (not (null (cdr (cdr b)))))
-        nil
-        (let ((vnm (str (car b))))
-          (if (or (equal vnm "nil") (equal vnm "t"))
-            nil
-            (let* ((rhs (nth 1 b))
-                   (isf (xa-o2-f64abi-is-f64-expr-p rhs ckv ctenv ftypes stypes funs fn curset))
-                   (rdem (if isf 'f64 'gpr))
-                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs ctenv ftypes stypes funs fn))))
-              (xa-o2-f64abi-bind-letstar
-                (cdr bnds)
-                (xa-avl-put vnm rdem ckv)
-                (xa-avl-put vnm rt ctenv)
-                (cons (list rhs rdem nil ckv ctenv) stk)
-                ftypes
-                stypes
-                funs
-                fn
-                curset))))))))
+                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs etenv ftypes stypes funs fn))))
+              (xa-o2-f64abi-bind-loop (cdr bnds) okv otenv (xa-avl-put vnm rdem ckv) (xa-avl-put vnm rt ctenv)
+                (cons (list rhs rdem nil ekv etenv) stk) ftypes stypes funs fn curset seq-p))))))))
 
 ;; Validates and queues arguments to a `$f64` ABI callee, demanding `f64` or type-checked `gpr` per parameter.
 (def- xa-o2-f64abi-push-call-args (args ptypes kenv tenv stk ftypes stypes funs fn)
@@ -1537,15 +1502,10 @@
              ((equal hn "cond")
               (let ((cr (xa-o2-f64abi-push-cond args dem tail kenv tenv rem nil)))
                 (if (null cr) nil (xa-o2-f64abi-body-loop (cdr cr) fn arity ftypes stypes funs curset hasraw))))
-             ((equal hn "let")
+             ((or (equal hn "let") (equal hn "let*"))
               (if (or (null (pairp args)) (null (pairp (cdr args))))
                 nil
-                (let ((lr (xa-o2-f64abi-bind-let (car args) kenv tenv kenv tenv rem ftypes stypes funs fn curset)))
-                  (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
-             ((equal hn "let*")
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                nil
-                (let ((lr (xa-o2-f64abi-bind-letstar (car args) kenv tenv rem ftypes stypes funs fn curset)))
+                (let ((lr (xa-o2-f64abi-bind-loop (car args) kenv tenv kenv tenv rem ftypes stypes funs fn curset (equal hn "let*"))))
                   (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
              ((not (null (xa-sb-has-p hn kenv))) nil)
              (t
@@ -1631,7 +1591,7 @@
 ;; Computes the `$f64` dual-entry ABI table (when whole-program `-O2`, untraced, non-sandbox, no
 ;; contracts/retguard) and stores it in `lintbl` slot 7.
 (def xa-o2-attach-f64abi (mod)
-  (if (or (null (xa-cmod-o2-p mod))
+  (if (or (not (xa-cmod-o2-strict-p mod))
         (not (equal (len (xa-cmod-xcmobjpfx mod)) 0))
         (not (null (xa-cmod-xcmprof mod)))
         (xa-cmod-sandbox-p mod)

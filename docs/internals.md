@@ -455,7 +455,7 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
     rounds ([`xa-typ-infer-round`](../src/comp/xa_comp_types.aln#L958)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/xa_comp_types_chk.aln#L1434), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
-    ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1633)); it also turns off closed-world
+    ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
     `def-` guard elision and the unboxed `f64` internal calling convention (dual entries included), while
     keeping syntax, arity, `!T` uniqueness, `--caps`, and all runtime guards enabled.
   - `--strict-types` ([`xa-cmod-strict-types-p`](../src/xa_comp_mod.aln#L245)) enables `xa-strict-check-mod` (forbidding unannotated user defs, explicit `any`/`t`, bare containers/generics/`fn`/`future`/`tuple`/`pid`, and unconstrained untyped lambdas). Only the compiler-tagged, capability-free scratch compile for macro expansion drops the strict flag. Strict checking still runs on the resulting program after expansion, including macro-generated definitions.
@@ -697,7 +697,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   operand is a proven struct parameter, typed call result or checked field, or carries a dominating
   lowering-time shape proof (an earlier inlined accessor of the same value, the non-nil edge of a nil test
   on a `(? S)` call result or field, or the synthesized `(or (null p) S)` guard of an exported `(? S)`
-  parameter; [`xa-air-opt-kb-sp-call`](../src/air/opt/xa_air_opt_kb.aln#L2178), checked by a bounded
+  parameter; [`xa-air-opt-kb-sp-call`](../src/air/opt/xa_air_opt_kb.aln#L2160), checked by a bounded
   backward walk over the finished blocks), and otherwise run inline with a cold call to the accessor on
   failure, so every error is the accessor's own
   ([`xa-air-l-emit-sacc-inline`](../src/air/xa_air_lower_plan.aln#L1146)).

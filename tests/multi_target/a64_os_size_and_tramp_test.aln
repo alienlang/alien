@@ -1172,6 +1172,205 @@
                (equal out-o2 out-os))))
       (progn (print "  [SKIP] a64 r5 jpeg -O2/-Os live parity: qemu-aarch64 not found") t))))
 
+;; Parse `GC_COLLECTIONS=<n>` from `--gc-stats` stderr, returning `<n>` or `-1` if absent.
+(def- os-gc-collections ((txt str)) -> i64
+  (let ((i (string-find txt "GC_COLLECTIONS=" 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((rest (sub txt (fx+ i 15) (len txt)))
+             (j0 (string-find rest " " 0))
+             (j1 (string-find rest "\n" 0))
+             (j (cond ((and (fx>= j0 0) (fx>= j1 0)) (if (fx< j0 j1) j0 j1)) ((fx>= j0 0) j0) (t j1)))
+             (tok (s/trim (if (fx< j 0) rest (sub rest 0 j))))
+             (v (int tok)))
+        (if (numberp v) v -1)))))
+
+;; Verify 100%-list-backed AIR fixture `lb` lowers identically to all-vector `vb` via `xa-be-x64-compile-fn-legalized`
+;; under the given `fast-ra` mode (`"nil"` = full RA, `"t"` = fast RA).
+(def- os-chk-lb-x64-mode ((lbl str) (comp str) (cmod0 str) (tgt str) (lb str) (vb str) (fast-ra str)) -> bool (!io !exec !try)
+  (let ((lo (s/trim (os-run (list comp "--call" "xa-be-x64-compile-fn-legalized" "--args"
+                              (cat "(" lb " nil nil " cmod0 " " fast-ra " t " tgt " nil nil nil nil nil)")))))
+        (vo (s/trim (os-run (list comp "--call" "xa-be-x64-compile-fn-legalized" "--args"
+                              (cat "(" vb " nil nil " cmod0 " " fast-ra " t " tgt " nil nil nil nil nil)"))))))
+    (os-chk lbl (and (s/starts-with lo "(t ") (equal lo vo)))))
+
+;; Full-RA wrapper around `os-chk-lb-x64-mode`.
+(def- os-chk-lb-x64 ((lbl str) (comp str) (cmod0 str) (tgt str) (lb str) (vb str)) -> bool (!io !exec !try)
+  (os-chk-lb-x64-mode lbl comp cmod0 tgt lb vb "nil"))
+
+;; Build one 16-live-value spill-pressure AIR-L block (16 independent `l.add` + 15 reduction `l.add`s) in list (`lp=t`),
+;; vector-containers-list-records (`lp='rec`), or all-vector (`lp=nil`) representation.
+(def- os-mk-spill-air-fn (lp) -> str
+  (let* ((ir (if (null lp) "#(" "(")) (ic (if (eq lp t) "(" "#("))
+         (iv (cat
+               ir "air-inst ((\"v1\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 1)) () () ()) "
+               ir "air-inst ((\"v2\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 2)) () () ()) "
+               ir "air-inst ((\"v3\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 3)) () () ()) "
+               ir "air-inst ((\"v4\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 4)) () () ()) "
+               ir "air-inst ((\"v5\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 5)) () () ()) "
+               ir "air-inst ((\"v6\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 6)) () () ()) "
+               ir "air-inst ((\"v7\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 7)) () () ()) "
+               ir "air-inst ((\"v8\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 8)) () () ()) "
+               ir "air-inst ((\"v9\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 9)) () () ()) "
+               ir "air-inst ((\"v10\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 10)) () () ()) "
+               ir "air-inst ((\"v11\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 11)) () () ()) "
+               ir "air-inst ((\"v12\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 12)) () () ()) "
+               ir "air-inst ((\"v13\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 13)) () () ()) "
+               ir "air-inst ((\"v14\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 14)) () () ()) "
+               ir "air-inst ((\"v15\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 15)) () () ()) "
+               ir "air-inst ((\"v16\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 16)) () () ()) "
+               ir "air-inst ((\"s1\" \"i64\")) \"l.add\" ((var \"v1\") (var \"v2\")) () () ()) "
+               ir "air-inst ((\"s2\" \"i64\")) \"l.add\" ((var \"s1\") (var \"v3\")) () () ()) "
+               ir "air-inst ((\"s3\" \"i64\")) \"l.add\" ((var \"s2\") (var \"v4\")) () () ()) "
+               ir "air-inst ((\"s4\" \"i64\")) \"l.add\" ((var \"s3\") (var \"v5\")) () () ()) "
+               ir "air-inst ((\"s5\" \"i64\")) \"l.add\" ((var \"s4\") (var \"v6\")) () () ()) "
+               ir "air-inst ((\"s6\" \"i64\")) \"l.add\" ((var \"s5\") (var \"v7\")) () () ()) "
+               ir "air-inst ((\"s7\" \"i64\")) \"l.add\" ((var \"s6\") (var \"v8\")) () () ()) "
+               ir "air-inst ((\"s8\" \"i64\")) \"l.add\" ((var \"s7\") (var \"v9\")) () () ()) "
+               ir "air-inst ((\"s9\" \"i64\")) \"l.add\" ((var \"s8\") (var \"v10\")) () () ()) "
+               ir "air-inst ((\"s10\" \"i64\")) \"l.add\" ((var \"s9\") (var \"v11\")) () () ()) "
+               ir "air-inst ((\"s11\" \"i64\")) \"l.add\" ((var \"s10\") (var \"v12\")) () () ()) "
+               ir "air-inst ((\"s12\" \"i64\")) \"l.add\" ((var \"s11\") (var \"v13\")) () () ()) "
+               ir "air-inst ((\"s13\" \"i64\")) \"l.add\" ((var \"s12\") (var \"v14\")) () () ()) "
+               ir "air-inst ((\"s14\" \"i64\")) \"l.add\" ((var \"s13\") (var \"v15\")) () () ()) "
+               ir "air-inst ((\"s15\" \"i64\")) \"l.add\" ((var \"s14\") (var \"v16\")) () () ())"))
+         (vo "(\"x\" \"v1\" \"v2\" \"v3\" \"v4\" \"v5\" \"v6\" \"v7\" \"v8\" \"v9\" \"v10\" \"v11\" \"v12\" \"v13\" \"v14\" \"v15\" \"v16\" \"s1\" \"s2\" \"s3\" \"s4\" \"s5\" \"s6\" \"s7\" \"s8\" \"s9\" \"s10\" \"s11\" \"s12\" \"s13\" \"s14\" \"s15\")"))
+    (cat "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 " ic ir "air-blk 0 \"b0\" () " ic iv ") "
+         ir "air-term \"ret\" ((var \"s15\")) () ()) ())) () " vo " () ())")))
+
+;; Pin MIR real-def parity & x86-64 lowering parity across all 5 list-backed AIR shapes (`br`, `sarmul`, `mul_tag0`, `val_bits`, `spill16`).
+(def- os-check-list-air-x64-parity ((comp str)) -> bool (!io !exec !try)
+  (let* ((tgt (s/trim (os-run (list comp "--call" "xa-air-ra-target-x64" "--args" "()"))))
+         (cmod0 (s/trim (os-run (list comp "--call" "xa-cmod-new" "--args" "()"))))
+         (lb-all "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 ((air-blk 0 \"b0\" () ((air-inst ((\"v1\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 1)) () () ()) (air-inst ((\"c1\" \"b1\")) \"l.eq\" ((var \"v1\") (imm-i 0)) () () ())) (air-term \"br\" ((var \"c1\") (blk-ref \"b1\" ()) (blk-ref \"b2\" ())) () ()) ()) (air-blk 1 \"b1\" () () (air-term \"ret\" ((var \"v1\")) () ()) ()) (air-blk 2 \"b2\" () () (air-term \"ret\" ((var \"x\")) () ()) ())) () (\"x\" \"v1\" \"c1\") () ())")
+         (lb-rec "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 #((air-blk 0 \"b0\" () #((air-inst ((\"v1\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 1)) () () ()) (air-inst ((\"c1\" \"b1\")) \"l.eq\" ((var \"v1\") (imm-i 0)) () () ())) (air-term \"br\" ((var \"c1\") (blk-ref \"b1\" ()) (blk-ref \"b2\" ())) () ()) ()) (air-blk 1 \"b1\" () #() (air-term \"ret\" ((var \"v1\")) () ()) ()) (air-blk 2 \"b2\" () #() (air-term \"ret\" ((var \"x\")) () ()) ())) () (\"x\" \"v1\" \"c1\") () ())")
+         (vb-all "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 #(#(air-blk 0 \"b0\" () #(#(air-inst ((\"v1\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 1)) () () ()) #(air-inst ((\"c1\" \"b1\")) \"l.eq\" ((var \"v1\") (imm-i 0)) () () ())) #(air-term \"br\" ((var \"c1\") (blk-ref \"b1\" ()) (blk-ref \"b2\" ())) () ()) ()) #(air-blk 1 \"b1\" () #() #(air-term \"ret\" ((var \"v1\")) () ()) ()) #(air-blk 2 \"b2\" () #() #(air-term \"ret\" ((var \"x\")) () ()) ())) () (\"x\" \"v1\" \"c1\") () ())")
+         (lb-sm "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 ((air-blk 0 \"b0\" () ((air-inst ((\"sr\" \"i64\")) \"l.sar\" ((var \"x\") (imm-i 3)) () () ()) (air-inst ((\"m\" \"i64\")) \"l.mul\" ((var \"sr\") (imm-i 8)) () () ())) (air-term \"ret\" ((var \"m\")) () ()) ())) () (\"x\" \"sr\" \"m\") () ())")
+         (vb-sm "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 #(#(air-blk 0 \"b0\" () #(#(air-inst ((\"sr\" \"i64\")) \"l.sar\" ((var \"x\") (imm-i 3)) () () ()) #(air-inst ((\"m\" \"i64\")) \"l.mul\" ((var \"sr\") (imm-i 8)) () () ())) #(air-term \"ret\" ((var \"m\")) () ()) ())) () (\"x\" \"sr\" \"m\") () ())")
+         (lb-mt "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"val\") 0 0 ((air-blk 0 \"b0\" () ((air-inst ((\"m\" \"i64\")) \"l.mul\" ((var \"x\") (imm-i 8)) () () ()) (air-inst ((\"w\" \"val\")) \"l.fix.word\" ((var \"m\")) () () (\"tag0\"))) (air-term \"ret\" ((var \"w\")) () ()) ())) () (\"x\" \"m\" \"w\") () ())")
+         (vb-mt "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"val\") 0 0 #(#(air-blk 0 \"b0\" () #(#(air-inst ((\"m\" \"i64\")) \"l.mul\" ((var \"x\") (imm-i 8)) () () ()) #(air-inst ((\"w\" \"val\")) \"l.fix.word\" ((var \"m\")) () () (\"tag0\"))) #(air-term \"ret\" ((var \"w\")) () ()) ())) () (\"x\" \"m\" \"w\") () ())")
+         (lb-vb "(air-fn \"f\" ((\"x\" \"val\" ())) (\"i64\") 0 0 ((air-blk 0 \"b0\" () ((air-inst ((\"b\" \"i64\")) \"l.val.bits\" ((var \"x\")) () () ())) (air-term \"ret\" ((var \"b\")) () ()) ())) () (\"x\" \"b\") () ())")
+         (vb-vb "(air-fn \"f\" ((\"x\" \"val\" ())) (\"i64\") 0 0 #(#(air-blk 0 \"b0\" () #(#(air-inst ((\"b\" \"i64\")) \"l.val.bits\" ((var \"x\")) () () ())) #(air-term \"ret\" ((var \"b\")) () ()) ())) () (\"x\" \"b\") () ())")
+         (lb-cmp "(air-fn \"f\" ((\"x\" \"i64\" ())) (\"i64\") 0 0 ((air-blk 0 \"b0\" () ((air-inst ((\"v1\" \"i64\")) \"l.add\" ((var \"x\") (imm-i 1))) (air-inst ((\"c1\" \"b1\")) \"l.eq\" ((var \"v1\") (imm-i 0)))) (air-term \"br\" ((var \"c1\") (blk-ref \"b1\" ()) (blk-ref \"b2\" ())))) (air-blk 1 \"b1\" () () (air-term \"ret\" ((var \"v1\")))) (air-blk 2 \"b2\" () () (air-term \"ret\" ((var \"x\"))))) () (\"x\" \"v1\" \"c1\") () ())")
+         (lb-tc "(air-fn \"f\" ((\"x\" \"val\" ())) (\"val\") 0 0 ((air-blk 0 \"b0\" () () (air-term \"tailcall.rt\" ((imm-sym \"rt_add2\") (var \"x\") (imm-i 1))))) () (\"x\") () ())")
+         (vb-tc "(air-fn \"f\" ((\"x\" \"val\" ())) (\"val\") 0 0 #(#(air-blk 0 \"b0\" () #() #(air-term \"tailcall.rt\" ((imm-sym \"rt_add2\") (var \"x\") (imm-i 1)) () ()) ())) () (\"x\") () ())")
+         (lb-sp (os-mk-spill-air-fn t)) (lr-sp (os-mk-spill-air-fn 'rec)) (vb-sp (os-mk-spill-air-fn nil))
+         (lb-mir (s/trim (os-run (list comp "--call" "xa-be-x64-build-mir" "--args" (cat "(" lb-all " " tgt ")")))))
+         (vb-mir (s/trim (os-run (list comp "--call" "xa-be-x64-build-mir" "--args" (cat "(" vb-all " " tgt ")"))))))
+    (and
+      (os-chk "list-backed l.add+l.eq+br+ret MIR (real def) parity vs vector AIR"
+        (and (s/contains lb-mir "(def 1 ") (equal lb-mir vb-mir)))
+      (os-chk-lb-x64 "list-backed l.add+l.eq+br+ret x64 compile parity (lb-all == vb-all)" comp cmod0 tgt lb-all vb-all)
+      (os-chk-lb-x64 "list-backed l.add+l.eq+br+ret x64 compile parity (lb-rec == vb-all)" comp cmod0 tgt lb-rec vb-all)
+      (os-chk-lb-x64 "list-backed compact 4/3/6-cell br x64 compile parity (full RA)" comp cmod0 tgt lb-cmp vb-all)
+      (os-chk-lb-x64-mode "list-backed compact 4/3/6-cell br x64 compile parity (fast RA)" comp cmod0 tgt lb-cmp vb-all "t")
+      (os-chk-lb-x64 "list-backed compact 3/6-cell tailcall.rt x64 compile parity (full RA)" comp cmod0 tgt lb-tc vb-tc)
+      (os-chk-lb-x64-mode "list-backed compact 3/6-cell tailcall.rt x64 compile parity (fast RA)" comp cmod0 tgt lb-tc vb-tc "t")
+      (os-chk-lb-x64 "list-backed R1W sarmul x64 compile parity (lb-all == vb-all)" comp cmod0 tgt lb-sm vb-sm)
+      (os-chk-lb-x64 "list-backed R1W mul+fix.word(tag0) x64 compile parity (lb-all == vb-all)" comp cmod0 tgt lb-mt vb-mt)
+      (os-chk-lb-x64 "list-backed post-RA R1W val+l.val.bits x64 compile parity (lb-all == vb-all)" comp cmod0 tgt lb-vb vb-vb)
+      (os-chk-lb-x64 "list-backed 16-live spill-remat x64 compile parity (lb-all == vb-all)" comp cmod0 tgt lb-sp vb-sp)
+      (os-chk-lb-x64 "list-backed 16-live spill-remat x64 compile parity (lb-rec == vb-all)" comp cmod0 tgt lr-sp vb-sp))))
+
+;; Section 9: `-O0`/`-O1`/`-O2`/`-Os`/`-O2+GC64K`/`-Os+GC64K` exact live parity (asserting `GC_COLLECTIONS >= 1`
+;; on both GC64K legs) + AArch64/Wasm32 `-Os` pin across BigInt `(u64-and x 7)` mask safety, checked ADT
+;; wrong-variant trapping, refined-alias `match` after `quote` symbol, typed `f64` `l.fmin`/`l.fmax`, list-backed
+;; AIR backend helpers, plus Wasm32 and x86-64 `-Os < -O2` size checks.
+(def- os-check-opt-size-and-o1-fastpaths ((dir str) (alien str) (comp str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/opt_size_o1_pin.aln"))
+         (b-o0 (cat dir "/pin_o0")) (b-o1 (cat dir "/pin_o1")) (b-o2 (cat dir "/pin_o2"))
+         (b-os (cat dir "/pin_os")) (b-gc2 (cat dir "/pin_gc_o2")) (b-gcs (cat dir "/pin_gc_os"))
+         (b-a64 (cat dir "/pin_a64_os"))
+         (o-o2 (cat dir "/pin_o2.o")) (o-os (cat dir "/pin_os.o"))
+         (w-o2 (cat dir "/pin_o2.wasm")) (w-os (cat dir "/pin_os.wasm")))
+    (write-file src
+      (cat
+        "(type Pos (i64 v (> v 0)))\n"
+        "(data rec (mk5 a b c d e) (empty))\n"
+        "(def- helper-big (x y)\n"
+        "  (let* ((t1 (+ x y)) (t2 (* t1 3)) (t3 (+ t2 x)) (t4 (- t3 y))\n"
+        "         (t5 (+ t4 t1)) (t6 (+ t5 7)) (t7 (- t6 x)) (t8 (+ t7 y)))\n"
+        "    (if (> t8 1000) (- t8 13) (+ t8 5))))\n"
+        "(def- loop-work (n acc)\n"
+        "  (if (<= n 0) acc\n"
+        "    (let ((r (if (= (mod n 2) 0) (mk5 n (+ n 1) (+ n 2) (+ n 3) (+ n 4)) (mk5 (+ n 1) n (+ n 3) (+ n 2) (+ n 5)))))\n"
+        "      (loop-work (- n 1) (+ acc (if (mk5-p r) (+ (mk5-a r) (mk5-b r) (mk5-c r) (mk5-d r) (mk5-e r) (helper-big n acc)) 0))))))\n"
+        "(def- gc-list ((n i64) acc)\n"
+        "  (if (<= n 0) acc\n"
+        "    (gc-list (- n 1) (cons (mk5 n (+ n 1) (+ n 2) (+ n 3) (+ n 4)) (if (= (mod n 64) 0) nil acc)))))\n"
+        "(def- big-mask (x) (if (= (u64-and x 7) 0) 1 0))\n"
+        "(def- fmm ((a f64) (b f64)) -> f64 (f64+ (if (f64> a b) a b) (if (f64< a b) a b)))\n"
+        "(def- take-pos ((x Pos)) -> i64 x)\n"
+        "(def- match-union ((x (or i64 str))) -> i64 (match x ((: n i64) n) ((: s str) (len s))))\n"
+        "(def main () (!io !try)\n"
+        "  (let* ((s (loop-work 40 0))\n"
+        "         (gc (len (gc-list 3000 nil)))\n"
+        "         (b0 (* 1000000000000 1000000000))\n"
+        "         (b1 (big-mask b0))\n"
+        "         (b2 (big-mask (+ b0 3)))\n"
+        "         (err-ok (if (eq (at (xa-try (lambda () (mk5-a (empty)))) 0) 'err) 77 0))\n"
+        "         (fm (fmm 3.5 9.25))\n"
+        "         (rp (take-pos 5))\n"
+        "         (mu1 (match-union 42))\n"
+        "         (mu2 (match-union \"abc\")))\n"
+        "    (print (cat (str s) \":\" (str gc) \":\" (str b1) \":\" (str b2) \":\" (str err-ok) \":\" (str fm)\n"
+        "                \":\" (str rp) \":\" (str mu1) \":\" (str mu2))) 0))\n"))
+    (os-run (list alien "-O0" "--file" src "--out-elf" b-o0))
+    (os-run (list alien "-O1" "--verify-ir" "--file" src "--out-elf" b-o1))
+    (os-run (list alien "-O2" "--verify-ir" "--file" src "--out-elf" b-o2))
+    (os-run (list alien "-Os" "--verify-ir" "--file" src "--out-elf" b-os))
+    (os-run (list alien "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--out-elf" b-gc2))
+    (os-run (list alien "-Os" "--gc-size" "65536" "--verify-ir" "--file" src "--out-elf" b-gcs))
+    (os-run (list alien "-Os" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" b-a64))
+    (os-run (list alien "-O2" "--verify-ir" "--file" src "--out-obj" o-o2))
+    (os-run (list alien "-Os" "--verify-ir" "--file" src "--out-obj" o-os))
+    (os-run (list alien "-O2" "--verify-ir" "--target" "wasm32-unknown-unknown" "--file" src "--out-obj" w-o2))
+    (os-run (list alien "-Os" "--verify-ir" "--target" "wasm32-unknown-unknown" "--file" src "--out-obj" w-os))
+    (let* ((want "855645036305456111828486124674:64:1:0:77:12.75:5:42:3\n0")
+           (rej-src (cat dir "/opt_size_ref_match_rej.aln"))
+           (_ (write-file rej-src
+                (cat "(type Pos (i64 v (> v 0)))\n"
+                     "(def f ((x (or i64 str))) -> i64 (match x ((: n Pos) n) ((: s str) 0)))\n"
+                     "(def main () -> i64 (f -42))\n")))
+           (rej-res (sh/exec-cmd (list alien "-O1" "--file" rej-src "--out-elf" (cat dir "/pin_rej")) ""))
+           (o0 (s/trim (os-run (list b-o0 "--call" "main"))))
+           (o1 (s/trim (os-run (list b-o1 "--call" "main"))))
+           (o2 (s/trim (os-run (list b-o2 "--call" "main"))))
+           (os (s/trim (os-run (list b-os "--call" "main"))))
+           (gc2-r (sh/exec-cmd (list b-gc2 "--gc-stats" "--call" "main") ""))
+           (gcs-r (sh/exec-cmd (list b-gcs "--gc-stats" "--call" "main") ""))
+           (og2 (s/trim (at gc2-r 1))) (ogs (s/trim (at gcs-r 1)))
+           (n2 (os-gc-collections (at gc2-r 2))) (ns (os-gc-collections (at gcs-r 2)))
+           (air (os-run (list alien "-O2" "--emit-air-l" "--file" src)))
+           (mrm (s/trim (os-run (list comp "--call" "xa-ref-desugar" "--args"
+                                  "(((type Pos (i64 v (> v 0))) (progn quote (match x ((: y Pos) y) (_ -1)))))"))))
+           (qemu (os-tool '("qemu-aarch64") '("/usr/bin/qemu-aarch64" "/usr/local/bin/qemu-aarch64")))
+           (ws2 (len (read-file w-o2)))
+           (wss (len (read-file w-os))))
+      (os-chk (cat "O0/O1/O2/Os/GC64K(-O2&-Os) exact live parity (GC_O2=" (str n2) ", GC_Os=" (str ns) "): " o2)
+        (and (equal o0 want) (equal o1 want) (equal o2 want) (equal os want)
+             (fx= (at gc2-r 0) 0) (fx= (at gcs-r 0) 0) (equal og2 want) (equal ogs want)
+             (fx>= n2 1) (fx>= ns 1)))
+      (os-chk "typed f64 min/max emits l.fmin and l.fmax in -O2 AIR"
+        (and (s/contains air "l.fmin") (s/contains air "l.fmax")))
+      (os-chk "refined alias (: n Pos) in match is rejected at -O1"
+        (not (fx= (at rej-res 0) 0)))
+      (os-chk (cat "xa-ref-desugar marks refined match after bare quote symbol: " mrm)
+        (s/contains mrm "__xa_refined"))
+      (os-check-list-air-x64-parity comp)
+      (if (not (null qemu))
+        (let ((oa (s/trim (os-run (list qemu b-a64 "--call" "main")))))
+          (os-chk (cat "AArch64 -Os live qemu-aarch64 exact parity: " oa) (equal oa want)))
+        (progn (print "  [SKIP] AArch64 -Os live qemu-aarch64 parity: qemu-aarch64 not found") t))
+      (os-chk (cat "Wasm32 -Os shrinks checked-ADT + loop-helper module vs -O2 (" (str ws2) " -> " (str wss) " B)")
+        (and (fx> ws2 0) (fx< wss ws2)))
+      (if (not (null nm))
+        (let ((u2 (os-user-xfn-bytes (os-run (list nm "--print-size" o-o2))))
+              (us (os-user-xfn-bytes (os-run (list nm "--print-size" o-os)))))
+          (os-chk (cat "x86-64 -Os shrinks user xfn_* bytes vs -O2 (" (str u2) " -> " (str us) " B)")
+            (and (fx> u2 0) (fx< us u2))))
+        (progn (print "  [SKIP] x86-64 -Os user xfn_* size check: nm not found") t)))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
          (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
@@ -1191,6 +1390,7 @@
     (os-check-wave-b2-a64-body dir alien comp)
     (os-check-r1c-leaf-os dir alien nm)
     (os-check-a64-r5-jpeg-os-gate dir alien nm)
+    (os-check-opt-size-and-o1-fastpaths dir alien comp nm)
     (sh/rm-rf dir)
     (print "=== a64_os_size_and_tramp_test: ALL PASSED ===")
     0))

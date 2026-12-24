@@ -363,12 +363,12 @@
            (opstr (if (stringp op) op (str op)))
            (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil)))
       (cond
-        ((and (fx= (len opstr) 4) (fx= (char-code-at opstr 0) 99) (equal opstr "call"))
+        ((and (fx= (len opstr) 4) (fx= (byte opstr 0) 99) (equal opstr "call"))
          (let* ((fm0 (if (and (stringp d0) (not (null facts0))) (xa-air-opt-fmap-add-list fm d0 facts0) fm))
                 (nfm (if (and (not (null mv-m)) (pairp dsts) (pairp (cdr dsts))) (xa-air-opt-h-mv-seed-fm opstr dsts args attrs mv-m fm0) fm0)))
            (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst sbm pre-fm pre-chk has-ce
              (cond (chg (cons ins0 acc)) (sub-chg (cons ins0 (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil)) (or chg sub-chg) mv-m)))
-        ((and (fx= (len opstr) 7) (fx= (char-code-at opstr 2) 99) (equal opstr "h.const")
+        ((and (fx= (len opstr) 7) (fx= (byte opstr 2) 99) (equal opstr "h.const")
               (pairp dsts) (null (cdr dsts)) (pairp args))
          (let* ((a0 (car args)) (tg (xa-air-v-op-tag a0))
                 (v0 (if (eq tg 'imm-i) (xa-air-v-op-arg1 a0) nil))
@@ -1885,35 +1885,8 @@
 ;; Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 (def xa-air-opt-h-inline-clone-blks-rpo (crpo cblocks bname-map post-bname call-src
                                          used-names cur-vt cnt inl-subst next-bid extra-blks-m)
-  (if (null crpo)
-    (list used-names cur-vt cnt inl-subst next-bid extra-blks-m)
-    (let* ((cb (car crpo))
-           (cblk (vec-ref cblocks cb))
-           (new-bn (get bname-map (xa-air-blk-name cblk)))
-           (pr (if (fx= cb 0)
-                 (list nil used-names cur-vt cnt inl-subst)
-                 (xa-air-opt-h-inline-rename-bparams (xa-air-blk-params cblk) used-names cur-vt cnt inl-subst nil)))
-           (nbparams (nth 0 pr))
-           (cinsts (xa-air-blk-insts cblk))
-           (cl (xa-air-opt-h-inline-clone-insts cinsts 0 (vec-len cinsts) call-src
-                 (nth 1 pr) (nth 2 pr) (nth 3 pr) (nth 4 pr) bname-map nil))
-           (ninsts (xa-air-list-to-vec (reverse (nth 4 cl))))
-           (nterm (xa-air-opt-h-inline-clone-term (xa-air-blk-term cblk) post-bname call-src (nth 3 cl) bname-map))
-           (ba0 (xa-air-blk-attrs cblk))
-           (battrs (if (pairp ba0) (xa-air-opt-h-inline-remap-battrs ba0 bname-map nil) nil)))
-      (->> battrs
-        (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm)
-        (put extra-blks-m next-bid)
-        (xa-air-opt-h-inline-clone-blks-rpo (cdr crpo)
-          cblocks
-          bname-map
-          post-bname
-          call-src
-          (nth 0 cl)
-          (nth 1 cl)
-          (nth 2 cl)
-          (nth 3 cl)
-          (fx+ next-bid 1))))))
+  (xa-air-opt-h-inline-clone-blks-rpo-tc crpo cblocks bname-map post-bname call-src 'no-tc nil nil
+    used-names cur-vt cnt inl-subst next-bid extra-blks-m))
 
 ;; True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
 ;; cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
@@ -1935,9 +1908,7 @@
     ((xa-air-opt-h-inline-blk-tc-targets-p (vec-ref blocks b) caller-name) nil)
     (t (xa-air-opt-h-inline-callee-tc-safe-p blocks (fx+ b 1) nb caller-name))))
 
-;; Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
-;; `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
-;; so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+;; RPO callee block cloner (with `callee-frets = 'no-tc` for plain `clone-term`, else tailcall-aware `clone-term-tc`).
 (def- xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets mv-exact-p cold-tc-p
                                             used-names cur-vt cnt inl-subst next-bid extra-blks-m)
   (if (null crpo)
@@ -1952,13 +1923,15 @@
            (cinsts (xa-air-blk-insts cblk))
            (cl (xa-air-opt-h-inline-clone-insts cinsts 0 (vec-len cinsts) call-src
                  (nth 1 pr) (nth 2 pr) (nth 3 pr) (nth 4 pr) bname-map nil))
-           (tr (xa-air-opt-h-inline-clone-term-tc (xa-air-blk-term cblk) post-bname call-src
-                 (nth 3 cl) bname-map callee-frets mv-exact-p (nth 0 cl) (nth 1 cl) (nth 2 cl)))
-           (nterm (nth 0 tr))
-           (tc-extra (nth 1 tr))
-           (u2 (nth 2 tr))
-           (vt2 (nth 3 tr))
-           (cnt2 (nth 4 tr))
+           (no-tc (eq callee-frets 'no-tc))
+           (tr (if no-tc nil
+                 (xa-air-opt-h-inline-clone-term-tc (xa-air-blk-term cblk) post-bname call-src
+                   (nth 3 cl) bname-map callee-frets mv-exact-p (nth 0 cl) (nth 1 cl) (nth 2 cl))))
+           (nterm (if no-tc (xa-air-opt-h-inline-clone-term (xa-air-blk-term cblk) post-bname call-src (nth 3 cl) bname-map) (nth 0 tr)))
+           (tc-extra (if no-tc nil (nth 1 tr)))
+           (u2 (if no-tc (nth 0 cl) (nth 2 tr)))
+           (vt2 (if no-tc (nth 1 cl) (nth 3 tr)))
+           (cnt2 (if no-tc (nth 2 cl) (nth 4 tr)))
            (ninsts (xa-air-list-to-vec (reverse (if (null tc-extra) (nth 4 cl) (cons (car tc-extra) (nth 4 cl))))))
            (ba0 (xa-air-blk-attrs cblk))
            (battrs0 (if (pairp ba0) (xa-air-opt-h-inline-remap-battrs ba0 bname-map nil) nil))
