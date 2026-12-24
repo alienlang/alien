@@ -353,72 +353,74 @@
         (cat ver "-" tid "-" pid "-" (otel-byte-to-hex2 fl))
         "")))
 
-  ;; Decode 26-byte OtelCtx via hi4/lo4 SWAR-LUT into sb with 3x u64 + 1x u16 pushes and incremental tor folding.
+  ;; Compile-time 64-bit hex nibble & error bit masks for fused 8-byte tp-decode-lut (zero bare 1-arg (u64)).
+  (defmacro u64-hex-nibs () (+ 1085102592571150095 0))
+  (defmacro u64-hex-err () (+ 4629771061636907072 0))
+
+  ;; Decode 26-byte OtelCtx via hi4/lo4 SWAR-LUT fused into 64-bit limbs q0..q2, validated before strbuf-new 26.
   (def- tp-decode-lut ((hdr str) (remote bool)) -> str
     (if (fx< (len hdr) 55)
       ""
       (let* ((hlut (HEX-DEC-LUT))
-             ((sb0 !strbuf) (strbuf-new 26))
              (h0 (fxor (fxor (fxor (byte hlut (byte hdr 3)) (fxshl (byte hlut (byte hdr 5)) 8))
                              (fxshl (byte hlut (byte hdr 7)) 16))
                        (fxshl (byte hlut (byte hdr 9)) 24)))
              (l0 (fxor (fxor (fxor (byte hlut (byte hdr 4)) (fxshl (byte hlut (byte hdr 6)) 8))
                              (fxshl (byte hlut (byte hdr 8)) 16))
                        (fxshl (byte hlut (byte hdr 10)) 24)))
-             (e0 (fxor h0 l0))
-             (w0 (fxor (fxshl (fxand h0 252645135) 4) (fxand l0 252645135)))
              (h1 (fxor (fxor (fxor (byte hlut (byte hdr 11)) (fxshl (byte hlut (byte hdr 13)) 8))
                              (fxshl (byte hlut (byte hdr 15)) 16))
                        (fxshl (byte hlut (byte hdr 17)) 24)))
              (l1 (fxor (fxor (fxor (byte hlut (byte hdr 12)) (fxshl (byte hlut (byte hdr 14)) 8))
                              (fxshl (byte hlut (byte hdr 16)) 16))
                        (fxshl (byte hlut (byte hdr 18)) 24)))
-             (e1 (fxor e0 (fxor h1 l1)))
-             (w1 (fxor (fxshl (fxand h1 252645135) 4) (fxand l1 252645135)))
-             ((sb1 !strbuf) (strbuf-push-u64! sb0 (u64-or w0 (u64-shl w1 32))))
-             (tor1 (fxor w0 w1))
+             (h01 (u64-or h0 (u64-shl h1 32)))
+             (l01 (u64-or l0 (u64-shl l1 32)))
+             (e01 (u64-or h01 l01))
+             (q0 (u64-or (u64-shl (u64-and h01 (u64-hex-nibs)) 4) (u64-and l01 (u64-hex-nibs))))
              (h2 (fxor (fxor (fxor (byte hlut (byte hdr 19)) (fxshl (byte hlut (byte hdr 21)) 8))
                              (fxshl (byte hlut (byte hdr 23)) 16))
                        (fxshl (byte hlut (byte hdr 25)) 24)))
              (l2 (fxor (fxor (fxor (byte hlut (byte hdr 20)) (fxshl (byte hlut (byte hdr 22)) 8))
                              (fxshl (byte hlut (byte hdr 24)) 16))
                        (fxshl (byte hlut (byte hdr 26)) 24)))
-             (e2 (fxor e1 (fxor h2 l2)))
-             (w2 (fxor (fxshl (fxand h2 252645135) 4) (fxand l2 252645135)))
              (h3 (fxor (fxor (fxor (byte hlut (byte hdr 27)) (fxshl (byte hlut (byte hdr 29)) 8))
                              (fxshl (byte hlut (byte hdr 31)) 16))
                        (fxshl (byte hlut (byte hdr 33)) 24)))
              (l3 (fxor (fxor (fxor (byte hlut (byte hdr 28)) (fxshl (byte hlut (byte hdr 30)) 8))
                              (fxshl (byte hlut (byte hdr 32)) 16))
                        (fxshl (byte hlut (byte hdr 34)) 24)))
-             (e3 (fxor e2 (fxor h3 l3)))
-             (w3 (fxor (fxshl (fxand h3 252645135) 4) (fxand l3 252645135)))
-             ((sb2 !strbuf) (strbuf-push-u64! sb1 (u64-or w2 (u64-shl w3 32))))
-             (tor (fxor tor1 (fxor w2 w3)))
+             (h23 (u64-or h2 (u64-shl h3 32)))
+             (l23 (u64-or l2 (u64-shl l3 32)))
+             (e23 (u64-or e01 (u64-or h23 l23)))
+             (q1 (u64-or (u64-shl (u64-and h23 (u64-hex-nibs)) 4) (u64-and l23 (u64-hex-nibs))))
              (h4 (fxor (fxor (fxor (byte hlut (byte hdr 36)) (fxshl (byte hlut (byte hdr 38)) 8))
                              (fxshl (byte hlut (byte hdr 40)) 16))
                        (fxshl (byte hlut (byte hdr 42)) 24)))
              (l4 (fxor (fxor (fxor (byte hlut (byte hdr 37)) (fxshl (byte hlut (byte hdr 39)) 8))
                              (fxshl (byte hlut (byte hdr 41)) 16))
                        (fxshl (byte hlut (byte hdr 43)) 24)))
-             (e4 (fxor e3 (fxor h4 l4)))
-             (s0 (fxor (fxshl (fxand h4 252645135) 4) (fxand l4 252645135)))
              (h5 (fxor (fxor (fxor (byte hlut (byte hdr 44)) (fxshl (byte hlut (byte hdr 46)) 8))
                              (fxshl (byte hlut (byte hdr 48)) 16))
                        (fxshl (byte hlut (byte hdr 50)) 24)))
              (l5 (fxor (fxor (fxor (byte hlut (byte hdr 45)) (fxshl (byte hlut (byte hdr 47)) 8))
                              (fxshl (byte hlut (byte hdr 49)) 16))
                        (fxshl (byte hlut (byte hdr 51)) 24)))
+             (h45 (u64-or h4 (u64-shl h5 32)))
+             (l45 (u64-or l4 (u64-shl l5 32)))
              (fc0 (byte hlut (byte hdr 53)))
              (fc1 (byte hlut (byte hdr 54)))
-             (err (fxor e4 (fxor h5 (fxor l5 (fxor fc0 fc1)))))
-             (s1 (fxor (fxshl (fxand h5 252645135) 4) (fxand l5 252645135)))
-             ((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or s0 (u64-shl s1 32))))
-             (fl (fxor (fxshl (fxand fc0 15) 4) (fxand fc1 15)))
-             ((sb4 !strbuf) (strbuf-push-u16! sb3 (fxor fl (if remote 256 0)))))
-        (if (or (not (fx= (fxand err 1077952576) 0)) (fx= tor 0) (fx= (fxor s0 s1) 0))
+             (err (u64-or e23 (u64-or h45 (u64-or l45 (fxor fc0 fc1)))))
+             (q2 (u64-or (u64-shl (u64-and h45 (u64-hex-nibs)) 4) (u64-and l45 (u64-hex-nibs)))))
+        (if (or (not (u64= (u64-and err (u64-hex-err)) 0)) (u64= (u64-or q0 q1) 0) (u64= q2 0))
           ""
-          (strbuf-to-str sb4)))))
+          (let* ((fl (fxor (fxshl (fxand fc0 15) 4) (fxand fc1 15)))
+                 ((sb0 !strbuf) (strbuf-new 26))
+                 ((sb1 !strbuf) (strbuf-push-u64! sb0 q0))
+                 ((sb2 !strbuf) (strbuf-push-u64! sb1 q1))
+                 ((sb3 !strbuf) (strbuf-push-u64! sb2 q2))
+                 ((sb4 !strbuf) (strbuf-push-u16! sb3 (fxor fl (if remote 256 0)))))
+            (strbuf-to-str sb4))))))
 
   ;; Fast direct traceparent -> 26-byte binary OtelCtx decoder returning "" on invalid header (zero Result alloc).
   (def- tp-to-ctx-raw ((hdr str) (remote bool)) -> str
@@ -459,7 +461,7 @@
              remote))))))
 
   ;; Fast direct 26-byte binary OtelCtx -> 55-byte canonical version-00 W3C traceparent formatter returning "" on error.
-  ;; Inline u64/u56 pushes using HEX2-LUT (8 stores, zero byte splits, zero movabs, 1 write-barrier check).
+  ;; 7 pushes (6x u64 + 1x u56 into strbuf-new 56 so final u56 fits in cap without realloc) via HEX2-LUT.
   (def- ctx-to-tp-raw ((ctx str)) -> str
     (cond
       ((not (fx= (len ctx) 26)) "")
@@ -469,51 +471,58 @@
        "")
       (t
        (let* ((hex2 (HEX2-LUT))
-              ((sb0 !strbuf) (strbuf-new 55))
+              ((sb0 !strbuf) (strbuf-new 56))
+              (x2 (bytes-u16-at hex2 (fxshl (byte ctx 2) 1)))
               ((sb1 !strbuf)
-               (strbuf-push-u56! sb0
-                 (fxor 2961456
-                   (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 0) 1)) 24)
-                         (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 1) 1)) 40)))))
+               (strbuf-push-u64! sb0
+                 (u64-or (fxor 2961456
+                           (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 0) 1)) 24)
+                                 (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 1) 1)) 40)))
+                         (u64-shl (fxand x2 255) 56))))
+              (x6 (bytes-u16-at hex2 (fxshl (byte ctx 6) 1)))
               ((sb2 !strbuf)
                (strbuf-push-u64! sb1
-                 (u64-or (bytes-u16-at hex2 (fxshl (byte ctx 2) 1))
-                   (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 3) 1)) 16)
-                     (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 4) 1)) 32)
-                             (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 5) 1)) 48))))))
+                 (u64-or (fxor (fxshr x2 8)
+                           (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 3) 1)) 8)
+                             (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 4) 1)) 24)
+                                   (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 5) 1)) 40))))
+                         (u64-shl (fxand x6 255) 56))))
+              (x10 (bytes-u16-at hex2 (fxshl (byte ctx 10) 1)))
               ((sb3 !strbuf)
                (strbuf-push-u64! sb2
-                 (u64-or (bytes-u16-at hex2 (fxshl (byte ctx 6) 1))
-                   (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 7) 1)) 16)
-                     (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 8) 1)) 32)
-                             (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 9) 1)) 48))))))
+                 (u64-or (fxor (fxshr x6 8)
+                           (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 7) 1)) 8)
+                             (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 8) 1)) 24)
+                                   (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 9) 1)) 40))))
+                         (u64-shl (fxand x10 255) 56))))
+              (x14 (bytes-u16-at hex2 (fxshl (byte ctx 14) 1)))
               ((sb4 !strbuf)
                (strbuf-push-u64! sb3
-                 (u64-or (bytes-u16-at hex2 (fxshl (byte ctx 10) 1))
-                   (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 11) 1)) 16)
-                     (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 12) 1)) 32)
-                             (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 13) 1)) 48))))))
+                 (u64-or (fxor (fxshr x10 8)
+                           (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 11) 1)) 8)
+                             (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 12) 1)) 24)
+                                   (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 13) 1)) 40))))
+                         (u64-shl (fxand x14 255) 56))))
               ((sb5 !strbuf)
-               (strbuf-push-u56! sb4
-                 (fxor (bytes-u16-at hex2 (fxshl (byte ctx 14) 1))
-                   (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 15) 1)) 16)
-                     (fxor 193273528320
-                           (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 16) 1)) 40))))))
+               (strbuf-push-u64! sb4
+                 (u64-or (fxor (fxshr x14 8)
+                           (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 15) 1)) 8)
+                             (fxor 754974720
+                                   (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 16) 1)) 32))))
+                         (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 17) 1)) 48))))
               ((sb6 !strbuf)
                (strbuf-push-u64! sb5
-                 (u64-or (bytes-u16-at hex2 (fxshl (byte ctx 17) 1))
-                   (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 18) 1)) 16)
-                     (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 19) 1)) 32)
-                             (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 20) 1)) 48))))))
+                 (u64-or (bytes-u16-at hex2 (fxshl (byte ctx 18) 1))
+                   (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 19) 1)) 16)
+                     (u64-or (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 20) 1)) 32)
+                             (u64-shl (bytes-u16-at hex2 (fxshl (byte ctx 21) 1)) 48))))))
               ((sb7 !strbuf)
                (strbuf-push-u56! sb6
-                 (fxor (bytes-u16-at hex2 (fxshl (byte ctx 21) 1))
-                   (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 22) 1)) 16)
-                     (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 23) 1)) 32)
-                           12666373951979520)))))
-              ((sb8 !strbuf)
-               (strbuf-push-u16! sb7 (bytes-u16-at hex2 (fxshl (byte ctx 24) 1)))))
-         (strbuf-to-str sb8)))))
+                 (fxor (bytes-u16-at hex2 (fxshl (byte ctx 22) 1))
+                   (fxor (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 23) 1)) 16)
+                     (fxor 193273528320
+                           (fxshl (bytes-u16-at hex2 (fxshl (byte ctx 24) 1)) 40)))))))
+         (strbuf-to-str sb7)))))
 
   ;; Format a valid 26-byte binary OtelCtx as a canonical version-00 W3C traceparent header.
   (def otel-ctx-to-traceparent ((ctx str)) -> (res/Result str str)
@@ -945,7 +954,8 @@
          (let ((a1 (fxand (fxshr p01 30) 1023))
                (e1 (fxand (fxshr p01 40) 1023))
                (b1 (fxand (fxshr p01 50) 1023)))
-           (if (slice-eq-p s a0 e0 a1 e1)
+           (if (and (fx= (fx- e0 a0) (fx- e1 a1)) (fx= (byte s (fx- e0 1)) (byte s (fx- e1 1)))
+                    (slice-eq-p s a0 e0 a1 e1))
              ""
              (let* (((s0 !strbuf) (strbuf-new (len s)))
                     ((s1 !strbuf) (strbuf-push-slice! s0 s a0 b0))
@@ -959,7 +969,9 @@
                (a2 (fxand p2 1023))
                (e2 (fxand (fxshr p2 10) 1023))
                (b2 (fxand (fxshr p2 20) 1023)))
-           (if (or (slice-eq-p s a0 e0 a1 e1) (slice-eq-p s a0 e0 a2 e2) (slice-eq-p s a1 e1 a2 e2))
+           (if (or (and (fx= (fx- e0 a0) (fx- e1 a1)) (slice-eq-p s a0 e0 a1 e1))
+                   (and (fx= (fx- e0 a0) (fx- e2 a2)) (slice-eq-p s a0 e0 a2 e2))
+                   (and (fx= (fx- e1 a1) (fx- e2 a2)) (slice-eq-p s a1 e1 a2 e2)))
              ""
              (let* (((s0 !strbuf) (strbuf-new (len s)))
                     ((s1 !strbuf) (strbuf-push-slice! s0 s a0 b0))
@@ -1693,7 +1705,7 @@
            (fx= (byte s (fx- b1 1)) (byte s (fx- b2 1)))
            (slice-eq-p s a1 b1 a2 b2))))
 
-  ;; Slow dedup + emit path for 7-bit packed bag-parse-finish (keeps canonical bag-parse-finish 100% frameless).
+  ;; Slow dedup + emit path for 7-bit packed bag-parse-finish (keeps canonical bag-parse-finish compact).
   (def- bag-parse-finish-slow ((s str) (cur i64) (p01 i64) (last-pk i64)) -> str
     (let ((cnt (fxand (fxshr cur 28) 3))
           (dirty (not (fx= (fxand cur 1073741824) 0))))
@@ -1721,25 +1733,26 @@
                     ((sb3 !strbuf) (bag-emit7-one s last-pk (and (not keep0) (not keep1)) sb2)))
                (strbuf-to-str sb3))))))))
 
-  ;; Frameless 4-param canonical fast-path finalizer for 1..3 7-bit packed baggage spans (zero spills, zero GC frame).
+  ;; Frameless 2-pair length+last-byte collision check on two 7-bit packed baggage spans (0 spills).
+  (def- bag-pk7-maybe-dup-p ((s str) (p1 i64) (p2 i64)) -> bool
+    (let ((b1 (fxand (fxshr p1 7) 127)) (b2 (fxand (fxshr p2 7) 127)))
+      (and (fx= (fx- b1 (fxand p1 127)) (fx- b2 (fxand p2 127)))
+           (fx> b1 (fxand p1 127))
+           (fx= (byte s (fx- b1 1)) (byte s (fx- b2 1))))))
+
+  ;; Frameless 4-param canonical fast-path finalizer for 1..3 7-bit packed baggage spans (sequential checks, 0 movabs).
   (def- bag-parse-finish ((s str) (cur i64) (p01 i64) (last-pk i64)) -> str
-    (cond
-      ((not (fx= (fxand cur 1073741824) 0)) (bag-parse-finish-slow s cur p01 last-pk))
-      ((fx= (fxand (fxshr cur 28) 3) 0) s)
-      ((fx= (fxand (fxshr cur 28) 3) 1)
-       (let ((a0 (fxand p01 127)) (b0 (fxand (fxshr p01 7) 127))
-             (a1 (fxand last-pk 127)) (b1 (fxand (fxshr last-pk 7) 127)))
-         (if (and (fx= (fx- b0 a0) (fx- b1 a1)) (fx> b0 a0) (fx= (byte s (fx- b0 1)) (byte s (fx- b1 1))))
-           (bag-parse-finish-slow s cur p01 last-pk) s)))
-      (t
-       (let* ((p1 (fxshr p01 28))
-              (a0 (fxand p01 127)) (b0 (fxand (fxshr p01 7) 127)) (l0 (fx- b0 a0))
-              (a1 (fxand p1 127)) (b1 (fxand (fxshr p1 7) 127)) (l1 (fx- b1 a1))
-              (a2 (fxand last-pk 127)) (b2 (fxand (fxshr last-pk 7) 127)) (l2 (fx- b2 a2)))
-         (if (or (and (fx= l0 l1) (fx> l0 0) (fx= (byte s (fx- b0 1)) (byte s (fx- b1 1))))
-                 (and (fx= l0 l2) (fx> l0 0) (fx= (byte s (fx- b0 1)) (byte s (fx- b2 1))))
-                 (and (fx= l1 l2) (fx> l1 0) (fx= (byte s (fx- b1 1)) (byte s (fx- b2 1)))))
-           (bag-parse-finish-slow s cur p01 last-pk) s)))))
+    (let ((cnt (fxand (fxshr cur 28) 3)))
+      (cond
+        ((not (fx= (fxand cur 1073741824) 0)) (bag-parse-finish-slow s cur p01 last-pk))
+        ((fx= cnt 0) s)
+        ((fx= cnt 1)
+         (if (bag-pk7-maybe-dup-p s p01 last-pk) (bag-parse-finish-slow s cur p01 last-pk) s))
+        ((or (bag-pk7-maybe-dup-p s p01 (fxshr p01 28))
+             (bag-pk7-maybe-dup-p s p01 last-pk)
+             (bag-pk7-maybe-dup-p s (fxshr p01 28) last-pk))
+         (bag-parse-finish-slow s cur p01 last-pk))
+        (t s))))
 
   ;; Delimiter transition for 4-param 7-bit bag-parse-key (" = " fast path; rare cases fall back to bundle-parse-slow).
   (def- bag-parse-key-brk ((s str) (i i64) (b i64) (cur i64) (p01 i64)) -> str
@@ -1811,7 +1824,7 @@
   ;; Frameless 4-param unboxed-index hot value scanner for 1..3 W3C Baggage members (<= 127 B, zero spills, 6 insns/byte).
   (def- bag-parse-val ((s str) (i i64) (cur i64) (p01 i64)) -> str
     (if (fx>= i (len s))
-      (if (and (fx= (fxand (fxshr cur 28) 3) 0) (fx= (fxand cur 1073741824) 0))
+      (if (fx= (fxand cur 1879048192) 0)
         s
         (bag-parse-finish s cur p01 (fxor (fxand cur 2097151) (fxshl i 21))))
       (let ((b (byte s i)))
@@ -1849,7 +1862,7 @@
                                    ((and (fx> tr 0) (canon-dups-ok-p ts-hdr tr)) ts-hdr)
                                    ((and (fx= tr -2) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
                                    (t (propagate-tracestate-noncanon ts-hdr)))))
-                              ((and (fx<= tn 512) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
+                              ((and (fx> tn 256) (fx<= tn 512) (ts-canonical-fast-loop ts-hdr 0 tn 0 0)) ts-hdr)
                               (t (propagate-tracestate-noncanon ts-hdr)))))
               (res/Ok (make-otelpropbundle ctx norm-ts fast-bag)))
             (bundle-parse-slow tp-hdr ts-hdr bag-hdr remote (equal fast-bag bag-hdr))))

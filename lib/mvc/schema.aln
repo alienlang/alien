@@ -175,11 +175,11 @@
   (def- DEC-PAIRS () -> str
     "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849505152535455565758596061626364656667686970717273747576777879808182838485868788899091929394959697989900000000000000000000000000000000000000000000000000000000")
 
-  ;; Pack 4 decimal digits (0..9999) into one little-endian u32 word via 256-byte DEC-PAIRS.
-  (defmacro dec4-u32 (v tbl)
-    `(let* ((__v ,v) (__hi (fxshr (fx* __v 5243) 19)) (__lo (fx- __v (fx* __hi 100))))
-       (fxor (bytes-u16-at ,tbl (fxand (fxshl __hi 1) 254))
-             (fxshl (bytes-u16-at ,tbl (fxand (fxshl __lo 1) 254)) 16))))
+  ;; Compact cold helper packing 4 decimal digits (0..9999) into LE u32 via 256-byte DEC-PAIRS (zero hot-path cost).
+  (def- dec4-u32-cold ((v i64)) -> i64
+    (if (fx< v 0) (dec4-u32-cold 0)
+      (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+        (fxor (bytes-u16-at tbl (fxand (fxshl hi 1) 254)) (fxshl (bytes-u16-at tbl (fxand (fxshl lo 1) 254)) 16)))))
 
   ;; Out-of-line decimal i64 emitter for values outside 10^8..10^10-1 (keeps mvc__jv-i64-val! compact for Unix timestamps).
   (def- jv-i64-other! ((sb !strbuf) (v i64)) -> !strbuf
@@ -192,27 +192,26 @@
          ((fx< v 1000)
           (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
             (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl lo 1) 254)))))
-         (t (let ((tbl (DEC-PAIRS))) (strbuf-push-u32! sb (dec4-u32 v tbl))))))
+         (t (strbuf-push-u32! sb (dec4-u32-cold v)))))
       ((fx< v 100000000)
-       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
+       (let* ((hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
          (cond
-           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32 lo tbl)))
-           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxand (fxshl hi 1) 254))) (dec4-u32 lo tbl)))
+           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32-cold lo)))
+           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl hi 1) 254))) (dec4-u32-cold lo)))
            ((fx< hi 1000)
             (let* ((h1 (fxshr (fx* hi 5243) 19)) (h2 (fx- hi (fx* h1 100))))
-              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxand (fxshl h2 1) 254))) (dec4-u32 lo tbl))))
-           (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi tbl) (u64-shl (dec4-u32 lo tbl) 32)))))))
+              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl h2 1) 254))) (dec4-u32-cold lo))))
+           (t (strbuf-push-u64! sb (u64-or (dec4-u32-cold hi) (u64-shl (dec4-u32-cold lo) 32)))))))
       (t (strbuf-push-i64! sb v))))
 
   ;; Internal defschema macro-expansion helper ONLY: compact 9..10-digit decimal emitter (Unix timestamps), tail-calling jv-i64-other!.
   (def mvc__jv-i64-val! ((sb !strbuf) (v i64)) -> !strbuf
     (if (and (fx>= v 100000000) (fx< v 10000000000))
-      (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
+      (let* ((hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
              (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
-             ((sb1 !strbuf) (if (fx< hi 10)
-                              (strbuf-push-byte! sb (fx+ 48 hi))
-                              (strbuf-push-u16! sb (bytes-u16-at tbl (fxand (fxshl hi 1) 254))))))
-        (strbuf-push-u64! sb1 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32))))
+             ((sb1 !strbuf) (if (fx< hi 10) (strbuf-push-byte! sb (fx+ 48 hi))
+                              (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl hi 1) 254))))))
+        (strbuf-push-u64! sb1 (u64-or (dec4-u32-cold mid) (u64-shl (dec4-u32-cold lo) 32))))
       (jv-i64-other! sb v)))
 
   ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
@@ -1063,12 +1062,13 @@
          (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym row-close-pfx
            (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
 
-  ;; Macro-time helper: 2-digit (0..99) ASCII encoder via DEC-PAIRS (4-cycle L1d hit, zero serial multiply chain).
-  (def- emit-dec2-expr (e)
-    `(bytes-u16-at ,(DEC-PAIRS) (fxand (fxshl ,e 1) 254)))
+  ;; Macro-time helper: 2-digit (0..99) and 4-digit (0..9999) ASCII encoders via DEC-PAIRS (4-cycle L1d hit, zero idiv).
+  (def- emit-dec2-expr (e) `(bytes-u16-at ,(DEC-PAIRS) (fxand (fxshl ,e 1) 254)))
+  (def- emit-dec4-expr (v tbl)
+    `(let* ((mvc_d4h (fxshr (fx* ,v 5243) 19)) (mvc_d4l (fx- ,v (fx* mvc_d4h 100))))
+       (fxor (bytes-u16-at ,tbl (fxand (fxshl mvc_d4h 1) 254)) (fxshl (bytes-u16-at ,tbl (fxand (fxshl mvc_d4l 1) 254)) 16))))
 
-  ;; Macro-time helper: fuse a static prefix s (length L) with a 1-2 digit i64 value when L mod 8 in {3, 6},
-  ;; keeping 10-digit timestamps in the compact pure-ALU mvc__jv-i64-val! helper for tight L1i / 4K-page footprint.
+  ;; Macro-time helper: fuse a static prefix s (length L) with 1-2 digit i64 (L mod 8 in {3,6}) or 10-digit i64 (L mod 8 = 6).
   (def- emit-push-i64-fused (sb s iv-expr)
     (let* ((sl (len s)) (r (mod sl 8)))
       (cond
@@ -1076,26 +1076,26 @@
          (let ((head-end (- sl 6)) (t6 (emit-push-lit-le s (- sl 6) 6)))
            `(let ((mvc_iv ,iv-expr) ((mvc_sbh !strbuf) ,(emit-push-const-str sb s 0 head-end)))
               (cond
-                ((and (fx>= mvc_iv 0) (fx< mvc_iv 10))
-                 (strbuf-push-u56! mvc_sbh (fxor ,t6 (fxshl (fx+ 48 mvc_iv) 48))))
-                ((and (fx>= mvc_iv 10) (fx< mvc_iv 100))
-                 (strbuf-push-u64! mvc_sbh (u64-or ,t6 (u64-shl ,(emit-dec2-expr 'mvc_iv) 48))))
+                ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-u56! mvc_sbh (fxor ,t6 (fxshl (fx+ 48 mvc_iv) 48))))
+                ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u64! mvc_sbh (u64-or ,t6 (u64-shl ,(emit-dec2-expr 'mvc_iv) 48))))
+                ((and (fx>= mvc_iv 1000000000) (fx< mvc_iv 10000000000))
+                 (let* ((mvc_dt ,(DEC-PAIRS)) (mvc_hi (fxshr (fx* (fxshr mvc_iv 8) 90071993) 45)) (mvc_r1 (fx- mvc_iv (fx* mvc_hi 100000000)))
+                        (mvc_md (fxshr (fx* mvc_r1 109951163) 40)) (mvc_lo (fx- mvc_r1 (fx* mvc_md 10000)))
+                        ((mvc_sb1 !strbuf) (strbuf-push-u64! mvc_sbh (u64-or ,t6 (u64-shl (bytes-u16-at mvc_dt (fxand (fxshl mvc_hi 1) 254)) 48)))))
+                   (strbuf-push-u64! mvc_sb1 (u64-or ,(emit-dec4-expr 'mvc_md 'mvc_dt) (u64-shl ,(emit-dec4-expr 'mvc_lo 'mvc_dt) 32)))))
                 (t (mvc.schema/mvc__jv-i64-val! ,(emit-push-const-str 'mvc_sbh s head-end sl) mvc_iv))))))
         ((= r 3)
          (let ((head-end (- sl 3)) (t3 (emit-push-lit-le s (- sl 3) 3)))
            `(let ((mvc_iv ,iv-expr) ((mvc_sbh !strbuf) ,(emit-push-const-str sb s 0 head-end)))
-              (if (and (fx>= mvc_iv 0) (fx< mvc_iv 10))
-                (strbuf-push-u32! mvc_sbh (fxor ,t3 (fxshl (fx+ 48 mvc_iv) 24)))
+              (if (and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-u32! mvc_sbh (fxor ,t3 (fxshl (fx+ 48 mvc_iv) 24)))
                 (let (((mvc_sbp !strbuf) ,(emit-push-const-str 'mvc_sbh s head-end sl)))
-                  (if (and (fx>= mvc_iv 10) (fx< mvc_iv 100))
-                    (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv))
+                  (if (and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv))
                     (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv)))))))
         (t
          `(let ((mvc_iv ,iv-expr) ((mvc_sbp !strbuf) ,(emit-push-const-str sb s 0 sl)))
-            (cond
-              ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
-              ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv)))
-              (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv))))))))
+            (cond ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
+                  ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv)))
+                  (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv))))))))
 
   ;; Determine whether the last exposed column in cols has type str (used to fuse prev-row close into next-row prefix).
   (def- last-exposed-is-str (cols cur)
