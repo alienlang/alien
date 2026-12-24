@@ -20,7 +20,7 @@
 ;;;  15. Live `--acr` loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E (`examples/alien_browser/https_cors_sri_demo.aln`)
 ;;;  16. Live `--acr` loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E (`examples/alien_browser/v8_e2e_demo.aln`)
 ;;;  17. AlienBrowser V15 AlienNet `anet-5` Mock Bridge + ADMC v1/v2 + BM25 Omnibox (`tests/browser/test_browser_anet5_mock.aln`, >= 53 checks) + Wave 21C `a11y-lint --strict` & Demo (`examples/alien_browser/touch_browser_demo.aln`)
-;;;  18. AlienBrowser V17 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v17.c` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
+;;;  18. AlienBrowser V17 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v17.aln` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
 ;;;  19. AlienBrowser V15 Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
 ;;;  20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E Gate
 ;;; Every build artifact goes to a private per-run sh/with-temp-dir directory, so concurrent runs never collide.
@@ -398,48 +398,13 @@
        "for(const k of [0n,1n,2n,3n])for(const h of [2000n,16000n,32000n]){const n=Number(pe.png_tall_encode(4n,h,k));a(n>57,\"tall wasm png failed k=\"+k+\" h=\"+h+\" n=\"+n);}"
        "})();'"))
 
-;; Build shell command for Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation, and smoke_v17.c AOT-only + shared web_v17 AOT engine + AMBC audits.
-(def- gate18-hygiene-cmd ((tmp str)) -> str
+;; Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation and both native modes.
+(def- gate18-hygiene-cmd () -> str
   (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17|web_media_core|webauthn_v18|os_browser_v18|net_ws_sse)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_engine_core.aln lib/browser/web_media_cold.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "for f in lib/browser/*.aln; do n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       "if command -v cc >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then "
-       "./build/alien -O2 --lib --caps none --strict-types --lib-dir lib --file examples/alien_browser/mobile/mobile_v17_engine.aln --out-obj "
-       tmp "/mobile_v17_engine.o && "
-       "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
-       tmp "/smoke17 --release --aot-only --a11y-strict && "
-       "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target ambc --out "
-       tmp "/smoke17_ambc --release --a11y-strict && "
-       "t=$(case \"$(uname -s):$(uname -m)\" in Linux:x86_64) echo x86-64-linux;; Linux:aarch64|Linux:arm64) echo aarch64-linux;; Darwin:arm64|Darwin:aarch64) echo aarch64-apple-darwin;; *) echo \"FAIL: unsupported host $(uname -s)/$(uname -m)\" >&2; exit 1;; esac) && "
-       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir --file lib/touch/am_ios_leaf_s.aln --out-obj " tmp "/smoke17/am_ios_leaf_s.o && "
-       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir --file lib/touch/am_core_leaf_s.aln --out-obj " tmp "/smoke17/am_core_leaf_s.o && "
-       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir --file lib/touch/am_core_aot_leaf_s.aln --out-obj " tmp "/smoke17/am_core_aot_leaf_s.o && "
-       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir --file lib/touch/am_core_reload_leaf_s.aln --out-obj " tmp "/smoke17/am_core_reload_leaf_s.o && "
-       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir "
-       "--file ext/touch/core/am_layout_leaf_s.aln --out-obj " tmp "/smoke17/am_layout_leaf_s.o && "
-       "./build/alien --alien-s --hidden --target \"$t\" -Os --verify-ir "
-       "--file ext/touch/core/am_reload_leaf_s.aln --out-obj " tmp "/smoke17/am_reload_leaf_s.o && "
-       "cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1 -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable "
-       "-Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c " tmp "/smoke17/app.c " tmp "/mobile_v17_engine.o "
-       "ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c ext/touch/core/am_layout_v2.c "
-       "ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c "
-       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c "
-       tmp "/smoke17/am_ios_leaf_s.o " tmp "/smoke17/am_core_leaf_s.o " tmp "/smoke17/am_core_aot_leaf_s.o "
-       tmp "/smoke17/am_layout_leaf_s.o -lm -lpthread -o " tmp "/smoke17/smoke_v17_aot_only && "
-       "syms=$(nm -g " tmp "/smoke17/smoke_v17_aot_only) && "
-       "(printf '%s\\n' \"$syms\" | grep -qE 'am_vm_|am_reload_|am_dev_tape_|am_app_hot_reload'; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       tmp "/smoke17/smoke_v17_aot_only && "
-       "cc -std=c11 -O2 -Wall -Wextra -Werror -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable "
-       "-Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c " tmp "/smoke17/app.c " tmp "/mobile_v17_engine.o "
-       "ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c ext/touch/core/am_layout_v2.c "
-       "ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c ext/touch/core/am_runtime.c ext/touch/core/am_reload.c ext/touch/core/am_vm.c "
-       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c "
-       tmp "/smoke17/am_ios_leaf_s.o " tmp "/smoke17/am_core_leaf_s.o " tmp "/smoke17/am_core_aot_leaf_s.o "
-       tmp "/smoke17/am_core_reload_leaf_s.o " tmp "/smoke17/am_layout_leaf_s.o " tmp
-       "/smoke17/am_reload_leaf_s.o -lm -lpthread -o " tmp "/smoke17/smoke_v17_ambc && "
-       tmp "/smoke17/smoke_v17_ambc " tmp "/smoke17_ambc/app.ambc; "
-       "else echo '[SKIP] 18. smoke_v17.c C11 AOT-only & AMBC audit: cc or nm not found'; fi"))
+       "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v17"))
 
 ;; Build shell command for Gate 19: V15 web shell minifier, Wave 21C mobile Wasm32 ratchet, and AlienOS Desktop Shell non-regression.
 (def- gate19-v14-consolidation-cmd ((tmp str)) -> str
@@ -622,7 +587,7 @@
 ;;   - Dedicated 64 MiB `--wasm-max-pages 1024 --wasm-no-eh` `ab_imgdec.wasm` build + memory-limit + SVG->RGBA decode proof
 ;;   - Cold `browser_web_bidi_strip` verification
 ;;   - Wave R0 `--caps none --strict-types` check across all pure V18 modules (incl. `webauthn_v18_autofill.aln`)
-;;   - Native Mobile V18 C AOT `smoke_v18` build & execution (`16/16 checks`, explicit `[SKIP]` if `cc` absent)
+;;   - The native V18 smoke runs separately below so it does not depend on Node.
 (def- gate23-v18-e2e-cmd ((tmp str)) -> str
   (cat "gz9=$(gzip -9 -n -c " tmp "/ab_web.wasm | wc -c) && test -n \"$gz9\" && test \"$gz9\" -gt 0 && test \"$gz9\" -le 450560 && "
        "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj "
@@ -667,12 +632,7 @@
        "for f in lib/browser/web_media_cold.aln lib/browser/web_imgdec_core.aln lib/browser/web_wasm_bridge.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_es6_desugar.aln lib/browser/js_dom_v18.aln lib/browser/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
        "./build/alien --check-only --caps none --strict-types --lib-dir lib --file \"$f\" >/dev/null || exit 1; done && "
        "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
-       "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null && "
-       "if command -v cc >/dev/null 2>&1; then "
-       "./build/alien -O2 --lib --caps none --strict-types --lib-dir lib --file examples/alien_browser/mobile/mobile_v18_engine.aln --out-obj "
-       tmp "/mobile_v18_engine.o && "
-       "cc -O2 -Wall -Wextra examples/alien_browser/mobile/smoke_v18.c " tmp "/mobile_v18_engine.o -lm -lpthread -ldl -o " tmp "/smoke_v18 && "
-       tmp "/smoke_v18; else echo '[SKIP] 23. smoke_v18.c native AOT check: cc not found'; fi"))
+       "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null"))
 
 ;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
@@ -787,8 +747,8 @@
                      "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
                      tmp "/touch_aot --release --aot-only --a11y-strict && "
                      "./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln")))
-         (r17 (run-cmd "18. AlienBrowser V17 Hygiene & Consolidation (0 banned cold imports, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v17.c AOT-only + shared web_v17 AOT engine + 0 VM symbols + AMBC)"
-                (gate18-hygiene-cmd tmp)))
+         (r17 (run-cmd "18. AlienBrowser V17 Hygiene & Consolidation (0 banned cold imports, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v17.aln AOT-only + shared web_v17 AOT engine + 0 VM symbols + AMBC)"
+                (gate18-hygiene-cmd)))
          (r18 (run-cmd "19. AlienBrowser V17 Web Minifier, Mobile Wasm32 Ratchet, Rule 14 GIF --check & AlienOS Desktop Shell Non-Regression"
                 (gate19-v14-consolidation-cmd tmp)))
          (r19 (if (has-bin? "node")
@@ -803,10 +763,13 @@
                 (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/54 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
                   (gate22-v17-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
-         (r22 (if (has-bin? "node")
-                (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types & Mobile V18 AOT smoke_v18 E2E"
-                  (gate23-v18-e2e-cmd tmp))
-                (progn (print "[SKIP] 23. V18 ImgDec/Mobile AOT E2E (node not on PATH)\n") (cons 0 1))))
+         (r22 (add-res
+                (run-cmd "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)"
+                  "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18")
+                (if (has-bin? "node")
+                  (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types"
+                    (gate23-v18-e2e-cmd tmp))
+                  (progn (print "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n") (cons 0 1)))))
          (r23 (run-cmd "24. AlienBrowser Formal Extraction Zero-Drift SHA-256 Manifest, 0-Sorry/Axiom/Mathlib Audit & 9/9 V18 Production Caller Pinning"
                 "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln"))
          (r24 (run-cmd "25. Industry-Standard Spec Conformance & Monotonic Layout Ratchet (69 Official WPT CSS Reftests across 14 suites + 24 html5lib-tests + Acid2 smoke + 191 Layout-Tree Box-Dump Snapshots & Invariants, -O2 + -O1 --check-contracts)"

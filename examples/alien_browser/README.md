@@ -52,7 +52,7 @@ Two additional stripped zero-import Wasm32 profiles are also provided (7 profile
 - **Slim AML+Paint (`browser_wasm_slim.aln`):** `356.1 KiB` raw (`144.9 KiB` gz9).
 - **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `180.7 KiB` raw (`73.2 KiB` gz9, `14.4x` gz / `15.1x` raw smaller than Full).
 
-Native mobile AOT (`examples/alien_browser/mobile/`, `--release --aot-only --a11y-strict`, `lint-a11y = 0`, shared `web_v17` AOT engine in `smoke_v17.c`): direct iOS `arm64` Mach-O `ios-arm64.o` `37,454 B` (`14,390 B` gz9, `-19.4%` raw / `-21.9%` gz9 vs `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` `android-arm64.o` `43,320 B` (`14,913 B` gz9), Wasm32 AOT `app.aot.wasm` `14,386 B` (`6,306 B` gz9), `app.ambc` `11,659 B` (`5,740 B` gz9), `app.c` `179,571 B` (`17,750 B` gz9).
+Native mobile AOT (`examples/alien_browser/mobile/`, `--release --aot-only --a11y-strict`, `lint-a11y = 0`, shared `web_v17` AOT engine in [`smoke_v17.aln`](mobile/smoke_v17.aln)): direct iOS `arm64` Mach-O `ios-arm64.o` `37,454 B` (`14,390 B` gz9, `-19.4%` raw / `-21.9%` gz9 vs `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` `android-arm64.o` `43,320 B` (`14,913 B` gz9), Wasm32 AOT `app.aot.wasm` `14,386 B` (`6,306 B` gz9), `app.ambc` `11,659 B` (`5,740 B` gz9), `app.c` `179,571 B` (`17,750 B` gz9).
 
 ## 1. Native CLI (`browser_cli.aln`)
 

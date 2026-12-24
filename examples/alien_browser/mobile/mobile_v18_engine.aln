@@ -1,6 +1,6 @@
 ;;; examples/alien_browser/mobile/mobile_v18_engine.aln -- Shared native AOT bridge over
 ;;; AlienBrowser V18 pure modules (`web_v18`, `web_v18_paint`, `web_v18_bidi`, `web_v17`, `webauthn_v18`)
-;;; for Native Mobile V18 (`smoke_v18.c`). Compiled via `--lib --out-obj --caps none --strict-types`.
+;;; for Native Mobile V18 (`smoke_v18.aln`). Compiled via `--lib --out-obj --caps none --strict-types`.
 
 (import browser.web_v17 :as w17)
 (import browser.web_v18 :as w18)

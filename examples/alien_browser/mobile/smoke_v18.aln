@@ -1,0 +1,41 @@
+;;; Gate 23: exercise the separately linked --lib exports, including lazy initialization
+;;; on the first call and the eight-argument rounded-rectangle C ABI.
+(extern-c rrect "ab_mobile_v18_rrect_hit"
+  ((w i64) (h i64) (tl i64) (tr i64) (br i64) (bl i64) (x i64) (y i64)) -> i64)
+(extern-c clip "ab_mobile_v18_clip_depth_hit" ((depth i64)) -> i64)
+(extern-c reach "ab_mobile_v18_composed_reach"
+  ((blur i64) (spread i64) (ox i64) (oy i64) (dpr i64)) -> i64)
+(extern-c reuse "ab_mobile_v18_scroll_reuse"
+  ((old i64) (new i64) (dpr i64) (height i64) (overlay i64)) -> i64)
+(extern-c bidi-len "ab_mobile_v18_bidi_strip_len" () -> i64)
+(extern-c rp-ok "ab_mobile_v18_rp_ok" ((mode i64)) -> i64)
+(extern-c calc "ab_mobile_v18_eval_calc" ((vw i64) (vh i64) (ref-px i64)) -> i64)
+
+;; Keep running after mismatches so the failure log includes every failing export.
+(def- check ((name str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want)
+    (progn (print (cat "[PASS] " name " (" (str got) ")\n")) t)
+    (progn (print-err (cat "[FAIL] " name ": got=" (str got) " want=" (str want) "\n")) nil)))
+
+;; Run every native engine check, including fail-closed clipping, DPR and RP cases.
+(def main () -> i64 (!io !ffi)
+  (let ((checks (list
+          (check "rrect_center_inside" (rrect 100 100 24 24 24 24 50 50) 1)
+          (check "rrect_corner_clipped" (rrect 100 100 24 24 24 24 1 1) 0)
+          (check "clip_depth_8_ok" (clip 8) 1)
+          (check "clip_depth_9_clipped_out" (clip 9) 0)
+          (check "reach_2x_legal" (reach 8 4 2 0 32) 60)
+          (check "reach_3x_overflow" (reach 12 4 4 0 48) -1)
+          (check "scroll_reuse_2x_integral" (reuse 0 10 32 800 0) 780)
+          (check "scroll_reuse_1_5x_nonintegral" (reuse 0 1 24 800 0) 0)
+          (check "scroll_reuse_overlay_blocked" (reuse 0 10 32 800 1) 0)
+          (check "chrome_bidi_strip_len" (bidi-len) 15)
+          (check "webauthn_rp_exact_ok" (rp-ok 0) 1)
+          (check "webauthn_rp_github_io_denied" (rp-ok 1) 0)
+          (check "webauthn_rp_http_denied" (rp-ok 2) 0)
+          (check "webauthn_rp_ip_denied" (rp-ok 3) 0)
+          (check "webauthn_rp_iframe_denied" (rp-ok 4) 0)
+          (check "v17_calc_parity" (calc 390 844 390) 358))))
+    (if (and (fx= (len checks) 16) (null (member nil checks)))
+      (progn (print "smoke_v18 PASS (16/16 checks)\n") 0)
+      (error "smoke_v18 FAILED"))))

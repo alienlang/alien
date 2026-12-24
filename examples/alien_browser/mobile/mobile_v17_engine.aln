@@ -1,5 +1,5 @@
 ;;; examples/alien_browser/mobile/mobile_v17_engine.aln -- Shared native AOT bridge over
-;;; browser.web_v17 for Native Mobile V17 (`smoke_v17.c`), exercising CSS calc/clamp,
+;;; browser.web_v17 for Native Mobile V17 (`smoke_v17.aln`), exercising CSS calc/clamp,
 ;;; object-fit, aspect-ratio, and chrome/modal isolation directly inside the native binary.
 ;;; Compiled via `--lib --out-obj --caps none --strict-types` (zero WebView, zero ambient caps).
 

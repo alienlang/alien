@@ -105,7 +105,7 @@ The HTTP/3, Apple, Android, and native mobile AOT results below are historical s
   - **Slim AML+Paint (`alien_browser_slim.wasm`):** `330,659 B` (`322.9 KiB`) raw, `137,571 B` (`134.3 KiB`) gz9.
   - **Ultra-Slim Binary AML & Security Core (`alien_browser_core.wasm`):** `164,847 B` (`161.0 KiB`) raw, `70,151 B` (`68.5 KiB`) gz9.
   - **Earlier device checks:** The iOS 26.5 iPhone 17 Pro Simulator verified `?v=18.1` cold boot with no ImgDec, JS, Media, AI or Full fetches, plus lazy JS execution on the HTML demo. AlienBrowser on the M4 Pro won 72/72 cold and 72/72 warm trials against `WKWebView` across six pages. The physical Galaxy S23 rendered those pages in `0.369-0.930 ms` (per-page medians). See the device-specific protocols and build sizes in [results.json](results.json).
-- **Lean Native Mobile (`examples/alien_browser/mobile/`, AlienTouch `--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols, shared `web_v17` AOT runtime in `smoke_v17.c`):**
+- **Lean Native Mobile (`examples/alien_browser/mobile/`, AlienTouch `--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols, shared `web_v17` AOT runtime in [`smoke_v17.aln`](../../examples/alien_browser/mobile/smoke_v17.aln)):**
   - `app.ambc`: `11,659 B` raw | `5,740 B` gz9.
   - `app.c` (`--aot-only`): `179,571 B` raw | `17,750 B` gz9 (`46,464 B` / `18,417 B` gz9 compiled with Apple Clang `-O2`).
   - Direct Native iOS `arm64` Mach-O (`ios-arm64.o`): **`37,454 B`** raw | **`14,390 B`** gz9 (**`-19.4%` raw / `-21.9%` gz9 smaller than Apple Clang `-O2`**).
