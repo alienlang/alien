@@ -45,6 +45,13 @@
     ENG_H_FSM_BOUND ENG_MODEL_DIR ENG_FSM_TRIE ENG_SLOT_NLOG0 ENG_SLOT_NLOG1 ENG_H_VSCRATCH
     ENG_H_INVFREQ ENG_TIE_EMBED ENG_ROPE_L3
     ENG_TMAP_X ENG_TMAP_W ENG_KARGS ENG_KPTRS ENG_SCR ENG_SCR_GUARD ENG_SCR_MEM
+    ENG_RANK1 ENG_COMM_STREAM ENG_EV_RDY0 ENG_EV_RDY1 ENG_EV_DONE0 ENG_EV_DONE1 ENG_EV_JOIN
+    ENG_DPROJ_O ENG_DPROJ_D ENG_DDMA_O ENG_DDMA_D ENG_DLOGITS_FULL
+    ENG_H_ABORT ENG_H_ARGMAX ENG_H_ARGMAX_FL ENG_H_SAMP_SH ENG_H_SAMP_FL
+    ENG_H_DMA_STAGE ENG_H_HOST_STAGE ENG_H_HOST_FLAGS ENG_GRAPH_TAB ENG_FUSED_PTRS
+    ENG_SM90A_FEAT ENG_TP_RANK ENG_TP_VOFF ENG_TP_VLOC ENG_TP_PEER_DEV ENG_TP_P2P_OK
+    ENG_TP_MB2_MASK ENG_TP_TIMEOUT_MS ENG_TP_PEER_CTX ENG_TP_GEN
+    ENG_TP_METABUF0 ENG_TP_METABUF1 ENG_DTP_META1 ENG_TP_PARENT ENG_TP_SLOT_GEN0 ENG_TP_SLOT_GEN1
     VS_DELTA_BITS VS_TOK_BITS VS_SEEN VS_EFF VS_BYTES
     c-calloc c-aligned-alloc64 c-free c-memcpy c-memset c-time c-now-ms c-strlen c-read-cstr
     c-read-buf-str c-strdup
@@ -58,12 +65,13 @@
     cu-ctx-get cu-ctx-set cu-ctx-dev cu-mem-info cu-addr-range cu-host-alloc cu-host-free
     c-cancel-off c-cancel-on c-mu-lock c-mu-unlock reg-mu reg-buf
     ctx-enter ctx-leave ctx-leave-f64 narrow-i32
-    cu-alloc cu-free cu-memset-async cu-htod-async cu-dtoh-async cu-htod-sync cu-dtoh-sync
-    cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev
+    cu-alloc cu-free cu-memset-async cu-htod-async cu-dtoh-async cu-htod-sync cu-dtoh-sync fence-upload!
+    cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev tp-timeout-ms deadline arm-poll! pending! wait-until! wait-stream!
     cu-ev-new cu-ev-del cu-ev-rec cu-ev-query cu-ev-sync cu-tmap-encode
     cu-stream-begin-capture cu-stream-end-capture cu-graph-instantiate cu-graph-launch
     cu-graph-exec-destroy cu-graph-destroy cu-ctx-get-limit cu-ctx-set-limit cu-ctx-reset-l2
     cu-stream-set-l2-window cu-stream-reset-l2-window
+    cu-dev-can-peer cu-ctx-enable-peer cu-dtod-async cu-peer-async
     as-drv-pin-mod as-drv-launch
     karg-u64 karg-i32 karg-f32 karg-ptr-ref karg-slice klaunch
     eng-i32 eng-u64 eng-set-i32 eng-set-u64 eng-set-sized! eng-sized eng-park! eng-poison! eng-quarantine! quarantined? info-i32 info-u64 info-f32
@@ -178,31 +186,31 @@
   ;; Returns per-layer record byte offset LYR_KV.
   (def LYR_KV () -> i64 224)
 
-  ;; AsEngine internal byte layout (strictly 64B-aligned via posix_memalign, 6400 B total): the 4096 B record below, the
-  ;; exact byte size of the device allocation behind every pointer slot at [ENG_SZ + slot offset) (slots < 1408),
-  ;; ENG_PARK: 4 x (pointer, bytes) temporaries whose stream drain failed (freed by destroy after a confirmed drain),
-  ;; L2 persistence metadata, ENG_GRAPH_CACHE (16 x 24 B LRU entries), ENG_GRAPH_WARM (16 x 8 B), and ENG_GRAPH_BAD (16 x 8 B).
-  (def ENG_BYTES () -> i64 6400)
-  ;; Byte distance from an AsEngine pointer slot (offset < 1408) to the exact byte size of the allocation it owns.
-  (def ENG_SZ () -> i64 4096)
-  ;; Offset of the 4 parked (pointer, bytes) temporary slots.
-  (def ENG_PARK () -> i64 5504)
+  ;; AsEngine internal byte layout (strictly 64B-aligned via posix_memalign, 7744 B total): the 4736 B record below, the
+  ;; exact byte size of the device allocation behind every pointer slot at [ENG_SZ + slot offset) (slots < 2048), and
+  ;; ENG_PARK: 8 x (pointer, bytes) temporaries whose stream drain failed (freed by destroy after a confirmed drain).
+  ;; L2 and graph state follows the parked slots at 7040; the bad-key ring ends at 7744.
+  (def ENG_BYTES () -> i64 7744)
+  ;; Byte distance from an AsEngine pointer slot (offset < 2048) to the exact byte size of the allocation it owns.
+  (def ENG_SZ () -> i64 4864)
+  ;; Offset of the 8 parked (pointer, bytes) temporary slots.
+  (def ENG_PARK () -> i64 6912)
   ;; Configured persisting L2 cache window size in bytes (0 when inactive, disabled, or failed).
-  (def ENG_L2_PERSIST_BYTES () -> i64 5568)
+  (def ENG_L2_PERSIST_BYTES () -> i64 7040)
   ;; Monotonic u64 LRU clock for CUDA Graph cache hits and insertions.
-  (def ENG_GRAPH_CLOCK () -> i64 5576)
+  (def ENG_GRAPH_CLOCK () -> i64 7048)
   ;; Ring cursor for warmed-up graph shape keys (ENG_GRAPH_WARM).
-  (def ENG_GRAPH_WARM_NEXT () -> i64 5584)
+  (def ENG_GRAPH_WARM_NEXT () -> i64 7056)
   ;; Ring cursor for capture-failed blocklisted graph shape keys (ENG_GRAPH_BAD).
-  (def ENG_GRAPH_BAD_NEXT () -> i64 5592)
+  (def ENG_GRAPH_BAD_NEXT () -> i64 7064)
   ;; Fixed capacity of the per-engine CUDA Graph cache, warm table, and bad-key blocklist.
   (def ENG_GRAPH_CAP () -> i64 16)
   ;; Offset of the 16 x 24 B LRU CUDA Graph cache (+0 key u64, +8 CUgraphExec u64, +16 last_used u64; 384 B total).
-  (def ENG_GRAPH_CACHE () -> i64 5632)
+  (def ENG_GRAPH_CACHE () -> i64 7104)
   ;; Offset of the 16 x 8 B warmed-up pure-decode shape key table (128 B total).
-  (def ENG_GRAPH_WARM () -> i64 6016)
+  (def ENG_GRAPH_WARM () -> i64 7488)
   ;; Offset of the 16 x 8 B capture-failed blocklisted shape key table (128 B total).
-  (def ENG_GRAPH_BAD () -> i64 6144)
+  (def ENG_GRAPH_BAD () -> i64 7616)
   ;; CUDA Driver API constant CU_LIMIT_PERSISTING_L2_CACHE_SIZE.
   (def CU_LIMIT_PERSISTING_L2_CACHE_SIZE () -> i64 6)
   ;; CUDA Driver API device attribute CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE.
@@ -399,6 +407,82 @@
   (def ENG_ROPE_L3 () -> i64 1396)
   ;; Device logits buffer of pipeline slot 1 (slot 0 uses ENG_DLOGITS): the two slots NEVER clobber each other.
   (def ENG_DLOGITS1 () -> i64 1400)
+  ;; Multi-GPU TP=2, PeerDMA CUDA Graph, and per-rank sm_90a probe slots (1408..2048; pointer sizes mirrored at ENG_SZ + off).
+  (def ENG_RANK1 () -> i64 1408)
+  ;; Per-rank communication stream for PeerDMA / HostDMA overlap.
+  (def ENG_COMM_STREAM () -> i64 1416)
+  ;; Per-rank PeerDMA synchronization events.
+  (def ENG_EV_RDY0 () -> i64 1424)
+  ;; Per-rank PeerDMA ready event 1.
+  (def ENG_EV_RDY1 () -> i64 1432)
+  ;; Per-rank PeerDMA source-done event 0.
+  (def ENG_EV_DONE0 () -> i64 1440)
+  ;; Per-rank PeerDMA source-done event 1.
+  (def ENG_EV_DONE1 () -> i64 1448)
+  ;; Per-rank comm-to-compute join event.
+  (def ENG_EV_JOIN () -> i64 1456)
+  ;; TP=2 local O-proj output buffer.
+  (def ENG_DPROJ_O () -> i64 1464)
+  ;; TP=2 local Down-proj output buffer.
+  (def ENG_DPROJ_D () -> i64 1472)
+  ;; TP=2 peer-received O-proj buffer.
+  (def ENG_DDMA_O () -> i64 1480)
+  ;; TP=2 peer-received Down-proj buffer.
+  (def ENG_DDMA_D () -> i64 1488)
+  ;; Rank-0 full [AS_MAX_BATCH, V] logits gather buffer for TP=2 stochastic sampling & copy_logits.
+  (def ENG_DLOGITS_FULL () -> i64 1496)
+  ;; Pinned host abort word shared across TP=2 ranks.
+  (def ENG_H_ABORT () -> i64 1504)
+  ;; Pinned host argmax candidate table shared across TP=2 ranks.
+  (def ENG_H_ARGMAX () -> i64 1512)
+  ;; Pinned host argmax release-flag table shared across TP=2 ranks.
+  (def ENG_H_ARGMAX_FL () -> i64 1520)
+  ;; Pinned host sampled-token broadcast buffer shared across TP=2 ranks.
+  (def ENG_H_SAMP_SH () -> i64 1528)
+  ;; Pinned host sampled-token release flag shared across TP=2 ranks.
+  (def ENG_H_SAMP_FL () -> i64 1536)
+  ;; Pinned host HostDMA staging buffer (allocated when HOST transport or fallback active).
+  (def ENG_H_DMA_STAGE () -> i64 1544)
+  ;; Pinned host HostFused staging buffer (allocated when HOST transport or fallback active).
+  (def ENG_H_HOST_STAGE () -> i64 1552)
+  ;; Pinned host HostFused flag buffer (allocated when HOST transport or fallback active).
+  (def ENG_H_HOST_FLAGS () -> i64 1560)
+  ;; Per-rank CUDA Graph exec cache table (56 slots x 16 B = 896 B: 14 buckets x 2 slots x 2 cascade modes).
+  (def ENG_GRAPH_TAB () -> i64 1568)
+  ;; By-value 128 B AsTpFusedPtrs struct buffer (8 stage ptrs + 8 flag ptrs) for k_tp_ar_add_rmsnorm.
+  (def ENG_FUSED_PTRS () -> i64 1576)
+  ;; Per-rank k_probe_sm90a_feat result (1 iff real sm_90a verified; 0 falls back to sm_80).
+  (def ENG_SM90A_FEAT () -> i64 1704)
+  ;; Rank ordinal (0 or 1).
+  (def ENG_TP_RANK () -> i64 1708)
+  ;; Vocab shard start offset for this rank.
+  (def ENG_TP_VOFF () -> i64 1712)
+  ;; Vocab shard local width for this rank.
+  (def ENG_TP_VLOC () -> i64 1716)
+  ;; Peer device ordinal (-1 when TP=1).
+  (def ENG_TP_PEER_DEV () -> i64 1720)
+  ;; 1 iff bidirectional P2P peer access is active.
+  (def ENG_TP_P2P_OK () -> i64 1724)
+  ;; Bitmask of mb=2 microbatch-overlap eligible decode buckets.
+  (def ENG_TP_MB2_MASK () -> i64 1728)
+  ;; Collective timeout in milliseconds (default 5000).
+  (def ENG_TP_TIMEOUT_MS () -> i64 1732)
+  ;; Peer rank primary CUcontext handle.
+  (def ENG_TP_PEER_CTX () -> i64 1736)
+  ;; Monotonic TP step generation counter.
+  (def ENG_TP_GEN () -> i64 1744)
+  ;; Pinned host 64 B AsTpStepMeta staging for slot 0.
+  (def ENG_TP_METABUF0 () -> i64 1752)
+  ;; Pinned host 64 B AsTpStepMeta staging for slot 1.
+  (def ENG_TP_METABUF1 () -> i64 1760)
+  ;; Device 64 B AsTpStepMeta buffer for slot 1 (slot 0 uses ENG_DTP_META).
+  (def ENG_DTP_META1 () -> i64 1768)
+  ;; Back-pointer from Rank-1 sub-engine to Rank-0 parent engine (0 on Rank 0).
+  (def ENG_TP_PARENT () -> i64 1776)
+  ;; Last generation enqueued for publication in sample slot 0 (before aligned TMAP_X at 2048).
+  (def ENG_TP_SLOT_GEN0 () -> i64 1784)
+  ;; Independent generation for sample slot 1; launches need not alternate.
+  (def ENG_TP_SLOT_GEN1 () -> i64 1792)
   ;; Validation scratch layout: 81920 B (seq_slot, logical_block) delta bitmap | 512 B token bitmap |
   ;; 32 B seq-slot bitmap | 256 B effective FSM-bound table | 32 B duplicate-logits-slot bitmap.
   (def VS_DELTA_BITS () -> i64 0)
@@ -411,15 +495,15 @@
   ;; Returns total byte size of the validation scratch.
   (def VS_BYTES () -> i64 82752)
   ;; Returns AsEngine struct byte offset ENG_TMAP_X.
-  (def ENG_TMAP_X () -> i64 1408) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
+  (def ENG_TMAP_X () -> i64 2048) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
   ;; Returns AsEngine struct byte offset ENG_TMAP_W.
-  (def ENG_TMAP_W () -> i64 1536) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
+  (def ENG_TMAP_W () -> i64 2176) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
   ;; Returns AsEngine struct byte offset ENG_KARGS.
-  (def ENG_KARGS () -> i64 1664) ;; 64 x 8 B kernel arg storage (512 B)
+  (def ENG_KARGS () -> i64 2304) ;; 64 x 8 B kernel arg storage (512 B)
   ;; Returns AsEngine struct byte offset ENG_KPTRS.
-  (def ENG_KPTRS () -> i64 2176) ;; 64 x 8 B void* arg table (512 B)
+  (def ENG_KPTRS () -> i64 2816) ;; 64 x 8 B void* arg table (512 B)
   ;; Returns AsEngine struct byte offset ENG_SCR.
-  (def ENG_SCR () -> i64 2688) ;; 1408 B scratch for cu* out-params & clock_gettime
+  (def ENG_SCR () -> i64 3328) ;; 1408 B scratch for cu* out-params & clock_gettime
   ;; Returns offset (relative to ENG_SCR) of the 8-byte context-guard slot.
   (def ENG_SCR_GUARD () -> i64 1344)
   ;; Returns offset (relative to ENG_SCR) of the 16-byte cuMemGetInfo out slot.
@@ -432,6 +516,7 @@
   (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
   (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
   (extern-c x-time "time" ((t c-ptr)) -> i64)
+  (extern-c x-getenv "getenv" ((name c-str)) -> c-ptr)
   (extern-c x-clk "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
   (extern-c x-strlen "strlen" ((s c-ptr)) -> u64)
   (extern-c x-fopen "fopen" ((p c-str) (m c-str)) -> c-ptr)
@@ -510,6 +595,7 @@
   (extern-c x-cu-dtoh-s "cuMemcpyDtoH_v2" ((d c-ptr) (s u64) (n u64)) -> i32)
   (extern-c x-cu-st-new "cuStreamCreate" ((out c-ptr) (f u32)) -> i32)
   (extern-c x-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-query "cuStreamQuery" ((st c-ptr)) -> i32)
   (extern-c x-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
   (extern-c x-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (f u32)) -> i32)
   (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (f u32)) -> i32)
@@ -517,6 +603,10 @@
   (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
   (extern-c x-cu-ev-qry "cuEventQuery" ((ev c-ptr)) -> i32)
   (extern-c x-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-can-peer "cuDeviceCanAccessPeer" ((out c-ptr) (dev i32) (peer i32)) -> i32)
+  (extern-c x-cu-en-peer "cuCtxEnablePeerAccess" ((peer-ctx c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-dtod "cuMemcpyDtoDAsync_v2" ((d u64) (s u64) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-peer "cuMemcpyPeerAsync" ((d u64) (dc c-ptr) (s u64) (sc c-ptr) (n u64) (st c-ptr)) -> i32)
   (extern-c x-cu-tmap "cuTensorMapEncodeTiled"
     ((tm c-ptr) (dt i32) (rk u32) (gp c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32) (oob i32)) -> i32)
   (extern-c x-cu-st-cap-beg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
@@ -532,11 +622,15 @@
 
   ;; Process-level registry storage (zeroed, 8 KiB) and its mutex; both live as long as the DSO.
   (def reg-mu () -> int !ffi (x-reg-mu))
+  ;; Locate the shared driver quarantine registry.
   (def reg-buf () -> int !ffi (x-reg-buf))
   ;; Masks pthread cancellation (returns the old state) BEFORE the registry mutex is taken; c-cancel-on restores it AFTER unlock.
   (def c-cancel-off () -> i64 !ffi (x-cancel-off))
+  ;; Restore the caller's cancellation state after registry access.
   (def c-cancel-on ((old i64)) -> i64 !ffi (x-cancel-on old) 0)
+  ;; Serialize updates to shared driver state.
   (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
+  ;; Release the driver mutex before restoring cancellation.
   (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
 
   ;; Allocates zeroed memory via calloc.
@@ -764,9 +858,9 @@
     (ffi-write-u64 e off p) (ffi-write-i64 e (fx+ off (ENG_SZ)) sz) 0)
   ;; Exact byte size recorded for the allocation behind AsEngine pointer slot off (0 when none).
   (def eng-sized ((e int) (off i64)) -> i64 !ffi (ffi-read-i64-fx e (fx+ off (ENG_SZ))))
-  ;; First free slot of the 4 park slots from i, or -1.
+  ;; First free slot of the 8 park slots from i, or -1.
   (def- park-slot ((e int) (i i64)) -> i64 !ffi
-    (cond ((fx>= i 4) -1)
+    (cond ((fx>= i 8) -1)
           ((= (ffi-read-u64 e (fx+ (ENG_PARK) (fx* i 16))) 0) i)
           (t (park-slot e (fx+ i 1)))))
   ;; Parks the temporary device allocation (p, sz) whose stream drain FAILED (a kernel may still touch it, so it is not freed
@@ -780,18 +874,37 @@
           (ffi-write-i64 e (fx+ (fx+ (ENG_PARK) (fx* slot 16)) 8) sz)
           (ffi-write-u64 e (ENG_REAL_GPU_BYTES) (+ (ffi-read-u64 e (ENG_REAL_GPU_BYTES)) sz))
           1))))
-  ;; Poisons eng (AsTpInfo.poisoned = 1 + the engine flag) so every later launch/wait/diagnostic fails closed; returns err.
+  ;; Poisons eng (AsTpInfo.poisoned = 1 + the engine flag + shared TP abort flag + sibling rank) so every later
+  ;; launch/wait/diagnostic fails closed and spinning TP collectives abort immediately; returns err.
   ;; A quarantine mark (ENG_POISONED == 2, see eng-quarantine!) is never downgraded to 1.
   (def eng-poison! ((e int) (err i64)) -> i64 !ffi
-    (if (fx= (ffi-read-i32 e (ENG_POISONED)) 2) nil (ffi-write-i32 e (ENG_POISONED) 1))
-    (tp-store! e 36 1)
-    err)
+    (let ((par (ffi-read-u64 e (ENG_TP_PARENT)))
+          (r1 (ffi-read-u64 e (ENG_RANK1)))
+          (hab (ffi-read-u64 e (ENG_H_ABORT))))
+      (if (fx= (ffi-read-i32 e (ENG_POISONED)) 2) nil (ffi-write-i32 e (ENG_POISONED) 1))
+      (tp-store! e 36 1)
+      (if (and (not (= hab 0)) (fx= (ffi-read-i32 hab 0) 0)) (ffi-write-i32 hab 0 1) nil)
+      (if (not (= par 0))
+        (progn
+          (if (fx= (ffi-read-i32 par (ENG_POISONED)) 2) nil (ffi-write-i32 par (ENG_POISONED) 1))
+          (tp-store! par 36 1))
+        nil)
+      (if (not (= r1 0))
+        (if (fx= (ffi-read-i32 r1 (ENG_POISONED)) 2) nil (ffi-write-i32 r1 (ENG_POISONED) 1))
+        nil)
+      err))
   ;; Poisons eng like eng-poison! AND marks it QUARANTINED (ENG_POISONED == 2): a legacy-stream copy whose NULL-stream
   ;; fence failed may still be in flight against some buffer it owns, so teardown frees NOTHING it owns. Returns err.
   (def eng-quarantine! ((e int) (err i64)) -> i64 !ffi
-    (ffi-write-i32 e (ENG_POISONED) 2)
-    (tp-store! e 36 1)
-    err)
+    (let ((par (ffi-read-u64 e (ENG_TP_PARENT)))
+          (r1 (ffi-read-u64 e (ENG_RANK1)))
+          (hab (ffi-read-u64 e (ENG_H_ABORT))))
+      (ffi-write-i32 e (ENG_POISONED) 2)
+      (tp-store! e 36 1)
+      (if (and (not (= hab 0)) (fx= (ffi-read-i32 hab 0) 0)) (ffi-write-i32 hab 0 1) nil)
+      (if (not (= par 0)) (progn (ffi-write-i32 par (ENG_POISONED) 2) (tp-store! par 36 1)) nil)
+      (if (not (= r1 0)) (ffi-write-i32 r1 (ENG_POISONED) 2) nil)
+      err))
   ;; AsTpInfo is read lock-free (as_engine_get_tp_info / as_ffi_get_tp_info) while the owner thread runs steps, poisons the
   ;; engine or compiles schemas: every write of a published engine's AsTpInfo field at byte offset off is a RELEASE store
   ;; (tp-store! for the i32 fields, tp-store-u64! for total_gpu_mem_bytes at 48) and every lock-free read an ACQUIRE load
@@ -903,13 +1016,14 @@
   ;; fence AFTER a successful copy leaves the legacy-stream DMA possibly PENDING, so the destination must never reach
   ;; cuMemFree and the owner (the engine / diagnostic record that owns it) is QUARANTINED.
 
-  ;; Synchronous cuMemcpyHtoD_v2 then cuStreamSynchronize(NULL) for a destination owned by own: returns 0, the copy
-  ;; rc (> 0, nothing in flight), or -24 after quarantining own because the fence failed (see the fence rule).
+  ;; A failed NULL-stream fence quarantines the owner even on timeout. Preserve the TP deadline status.
+  (def fence-upload! ((own int) (until i64)) -> i64 !ffi
+    (let ((rc (wait-until! own 0 nil until nil)))
+      (if (fx= rc 0) 0 (eng-quarantine! own (if (fx= rc -505) -505 -24)))))
+  ;; A rejected copy has no outstanding DMA. Only fence an accepted transfer.
   (def cu-htod-sync ((own int) (d int) (s int) (n i64)) -> i64 !ffi
     (let ((rc (x-cu-htod-s d s n)))
-      (cond ((not (fx= rc 0)) rc)
-            ((fx= (cu-stream-sync 0) 0) 0)
-            (t (eng-quarantine! own -24)))))
+      (if (fx= rc 0) (fence-upload! own (deadline own)) rc)))
   ;; Synchronous cuMemcpyDtoH_v2: the destination is fully written (or untouched) when this returns.
   (def cu-dtoh-sync ((d int) (s int) (n i64)) -> i64 !ffi (x-cu-dtoh-s d s n))
   ;; Thin CUDA Driver API wrapper for cu-stream-new.
@@ -919,6 +1033,65 @@
   (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-del st)))
   ;; Thin CUDA Driver API wrapper for cu-stream-sync.
   (def cu-stream-sync ((st int)) -> i64 !ffi (x-cu-st-sync st))
+  ;; Accept only positive decimal milliseconds, capped at the ABI maximum.
+  (def- env-ms ((p int) (i i64) (v i64)) -> i64 !ffi
+    (if (or (= p 0) (fx> i 9) (fx> v 600000)) 5000
+      (let ((c (ffi-read-u8 p i)))
+        (cond ((and (fx= c 0) (fx> v 0)) v)
+              ((or (fx< c 48) (fx> c 57)) 5000)
+              (t (env-ms p (fx+ i 1) (fx+ (fx* v 10) (fx- c 48))))))))
+
+  ;; Explicit configuration overrides the environment for both device and host waits.
+  (def tp-timeout-ms ((ms i64)) -> i64 !ffi
+    (if (fx> ms 0) ms (env-ms (x-getenv "ALIEN_SERVE_TP_TIMEOUT_MS") 0 0)))
+
+  ;; The final timespec in ENG_SCR is disjoint from context guards and driver out-parameters.
+  (def- monotonic-ns ((e int)) -> i64 !ffi
+    (let ((ts (+ e (fx+ (ENG_SCR) 1392))))
+      (if (fx= (x-clk 1 ts) 0)
+        (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8)) -1)))
+
+  ;; A negative deadline selects the original single-device path. Clock failure expires immediately.
+  (def deadline ((e int)) -> i64 !ffi
+    (if (fx= (eng-i32 e (ENG_USE_TP)) 0) -1
+      (let ((now (monotonic-ns e)) (ms (eng-i32 e (ENG_TP_TIMEOUT_MS))))
+        (if (fx< now 0) 0 (fx+ now (fx* (if (fx> ms 0) ms 5000) 1000000))))))
+
+  ;; A driver query may stay pending indefinitely even after a peer dies without writing h_abort.
+  (def- check-pending! ((e int) (hab int) (until i64)) -> i64 !ffi
+    (let ((now (monotonic-ns e)))
+      (if (and (fx>= now 0) (fx< now until)) 0
+        (progn (if (= hab 0) nil (ffi-write-i32 hab 0 2)) (eng-poison! e -505)))))
+
+  ;; Keep separate poll deadlines directly after the slot generation pair in the engine record.
+  (def- poll-offset ((slot i64)) -> i64 (fx+ (ENG_TP_SLOT_GEN1) (fx+ 8 (fx* 8 slot))))
+
+  ;; Repeated nonblocking polls must not renew the deadline for an in-flight slot.
+  (def arm-poll! ((e int) (slot i64)) -> i64 !ffi
+    (ffi-write-i64 e (poll-offset slot) (deadline e)) 0)
+
+  ;; A completed event still wins if the caller polled late. Time out only a pending TP event.
+  (def pending! ((e int) (slot i64)) -> i64 !ffi
+    (if (fx= (eng-i32 e (ENG_USE_TP)) 0) 0
+      (check-pending! e (eng-u64 e (ENG_H_ABORT)) (ffi-read-i64-fx e (poll-offset slot)))))
+
+  ;; Teardown signals abort itself and must still prove completion before releasing either rank's memory.
+  (def- poll-until! ((e int) (obj int) (event bool) (until i64) (drain bool) (hab int)) -> i64 !ffi
+    (let ((rc (if event (x-cu-ev-qry obj) (x-cu-st-query obj))))
+      (cond
+        ((and (not drain) (not (= hab 0)) (not (fx= (ffi-read-i32 hab 0) 0))) (eng-poison! e -505))
+        ((not (fx= rc 600)) rc)
+        ((not (fx= (check-pending! e hab until) 0)) -505)
+        (t (poll-until! e obj event until drain hab)))))
+
+  ;; Share one deadline across the events and final copy of a wait, or across both teardown drains.
+  (def wait-until! ((e int) (obj int) (event bool) (until i64) (drain bool)) -> i64 !ffi
+    (if (fx< until 0) (if event (x-cu-ev-sync obj) (cu-stream-sync obj))
+      (poll-until! e obj event until drain (eng-u64 e (ENG_H_ABORT)))))
+
+  ;; Bound independent staging and diagnostic fences on either TP rank.
+  (def wait-stream! ((e int) (st int)) -> i64 !ffi (wait-until! e st nil (deadline e) nil))
+
   ;; Thin CUDA Driver API wrapper for cu-stream-wait-ev.
   (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-st-wait st ev 0))
   ;; Thin CUDA Driver API wrapper for cu-ev-new.
@@ -932,6 +1105,17 @@
   (def cu-ev-query ((ev int)) -> i64 !ffi (x-cu-ev-qry ev))
   ;; Thin CUDA Driver API wrapper for cu-ev-sync.
   (def cu-ev-sync ((ev int)) -> i64 !ffi (x-cu-ev-sync ev))
+  ;; Thin CUDA Driver API wrapper for cuDeviceCanAccessPeer returning (rc . can_access).
+  (def cu-dev-can-peer ((scr int) (dev i64) (peer i64)) -> (pair i64 i64) !ffi
+    (ffi-write-i32 scr 0 0)
+    (let ((rc (x-cu-can-peer scr dev peer))) (cons rc (ffi-read-i32 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cuCtxEnablePeerAccess (CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704 counts as 0).
+  (def cu-ctx-enable-peer ((peer-ctx int)) -> i64 !ffi
+    (let ((rc (x-cu-en-peer peer-ctx 0))) (if (fx= rc 704) 0 rc)))
+  ;; Thin CUDA Driver API wrapper for cuMemcpyDtoDAsync_v2.
+  (def cu-dtod-async ((d int) (s int) (n i64) (st int)) -> i64 !ffi (x-cu-dtod d s n st))
+  ;; Thin CUDA Driver API wrapper for cuMemcpyPeerAsync.
+  (def cu-peer-async ((d int) (dc int) (s int) (sc int) (n i64) (st int)) -> i64 !ffi (x-cu-peer d dc s sc n st))
 
   ;; Encodes a 2D Hopper TMA tensor map into 64B-aligned tm with explicit CUDA dtype dt
   ;; (dt=6 FLOAT16, dt=9 BFLOAT16, dt=0 UINT8; never 7 FLOAT32) and SWIZZLE_128B.

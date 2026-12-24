@@ -142,7 +142,7 @@
     (let ((l2 (progn
                 (cu/karg-u64 tmp 0 dpbf) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
                 (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 h) (cu/karg-i32 tmp 5 sk)
-                (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv h 256) m 1 256 1 1 0 st))))
+                (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv h 1024) m 1 256 1 1 0 st))))
       (if (not (fx= l2 0)) l2
         (progn
           (cu/karg-u64 tmp 0 o-bf) (cu/karg-u64 tmp 1 o-f16) (cu/karg-u64 tmp 2 dr)
@@ -187,7 +187,7 @@
                      (progn
                        (cu/karg-u64 tmp 0 dgu) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
                        (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 ffn2) (cu/karg-i32 tmp 5 sk)
-                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv ffn2 256) m 1 256 1 1 0 st))
+                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv ffn2 1024) m 1 256 1 1 0 st))
                      l1))
                (l3 (if (fx= l2 0)
                      (progn
@@ -226,7 +226,7 @@
                      (progn
                        (cu/karg-u64 tmp 0 qkv) (cu/karg-u64 tmp 1 dp) (cu/karg-u64 tmp 2 dd)
                        (cu/karg-i32 tmp 3 m) (cu/karg-i32 tmp 4 qkv-w) (cu/karg-i32 tmp 5 sk)
-                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv qkv-w 256) m 1 256 1 1 0 st))
+                       (cu/klaunch tmp mc "k_marlin_splitk_reduce" (cdiv qkv-w 1024) m 1 256 1 1 0 st))
                      l1))
                (l3 (if (fx= l2 0)
                      (progn

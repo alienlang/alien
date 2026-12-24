@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; ext/ml/serve/emit_serve_ptx.aln -- Build-time CLI emitting & statically verifying all
-;;; 92 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
+;;; 99 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
 ;;; plus optional ptxas -O3 --verbose zero-spill/zero-stack/zero-warning gate when ptxas is present.
 
 (import as_ptx_setup :as setup)
@@ -62,12 +62,12 @@
     ((equal mode "setup_tp") 18)
     ((equal mode "norms_sample") 16)
     ((equal mode "gemv") 13)
-    ((equal mode "awq") 18)
+    ((equal mode "awq") 24)
     ((equal mode "attn") 8)
     ((equal mode "fq4") 4)
     ((equal mode "nvfp4") 4)
     ((equal mode "hybrid_gqa") 8)
-    ((equal mode "hopper") 3)
+    ((equal mode "hopper") 4)
     (t 0)))
 
 ;; Emits and statically verifies one named AlienServe PTX module for arch, optionally writing out.
@@ -229,7 +229,7 @@
               (r90 (if (fx= r80 0) (verify-arch-mods "sm_90a" has-ptxas) r80))
               (rh (if (fx= r90 0) (emit-mod "hopper" "sm_90a" "" has-ptxas) r90)))
          (if (fx= rh 0)
-           (progn (print "PASS: all 92 AlienServe kernels verified on sm_80 (89) + sm_90a (89 C-ABI + 3 Hopper WGMMA/TMA)") 0)
+           (progn (print "PASS: all 99 AlienServe kernels verified on sm_80 (95) + sm_90a (95 C-ABI + 4 Hopper WGMMA/TMA)") 0)
            rh)))
       ((and (fx= (len args) 4) (equal (at args 1) "--emit-exports-map"))
        (emit-exports-map (at args 2) (at args 3)))
