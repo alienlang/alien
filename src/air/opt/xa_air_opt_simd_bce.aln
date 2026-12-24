@@ -2421,3 +2421,190 @@
              (numberp k) (not (f64p k)) (or (fx= k 0) (fx= k 1)))
       (xa-lean-push-br 420 (nth 2 ins) (+ va 9) tbl (xa-lean-push-regreg 420 (nth 1 ins) (nth 1 ins) acc))
       (xa-lean-push-invalid 420 acc))))
+
+;; Scale `v` by `2^p` via exact binary-exponent squaring (used for Stage-0-safe IEEE-754 `f64` bit decoding).
+(def- xa-lvf-ldexp-pos ((v f64) (p i64) (b f64)) -> f64
+  (if (fx<= p 0) v
+    (xa-lvf-ldexp-pos (if (fx= (fxand p 1) 1) (f64* v b) v) (fxshr p 1) (f64* b b))))
+
+;; Convert exact finite IEEE-754 `f32`-representable `f64` bit pattern `cbits` into a round-trip-verified `(imm-f s)`.
+(def xa-lvf-f32-bits-to-immf (cbits)
+  (if (or (null cbits) (not (numberp cbits)) (f64p cbits)
+          (< cbits -9223372036854775808) (>= cbits 18446744073709551616))
+    nil
+    (let* ((u (if (< cbits 0) (+ cbits 18446744073709551616) cbits))
+           (s (/ u 9223372036854775808))
+           (r (- u (* s 9223372036854775808)))
+           (e (/ r 4503599627370496))
+           (m (mod r 4503599627370496)))
+      (cond
+        ((and (= e 0) (= m 0)) (list 'imm-f (if (= s 1) "-0.0" "0.0")))
+        ((and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))
+         (let* ((sig (f64 (+ 8388608 (/ m 536870912))))
+                (p (- e 1046))
+                (mag (if (>= p 0) (xa-lvf-ldexp-pos sig p 2.0) (xa-lvf-ldexp-pos sig (- 0 p) 0.5)))
+                (fv (if (= s 1) (f64- 0.0 mag) mag))
+                (fs (f64->str fv))
+                (b2 (if (xa-std-fl-lit-p fs) (xa-be-a64-f64-to-bits (f64 fs)) nil))
+                (u2
+                  (cond
+                    ((null b2) -1)
+                    ((< b2 0) (+ b2 18446744073709551616))
+                    (t b2))))
+           (if (= u2 u) (list 'imm-f fs) nil)))
+        (t nil)))))
+
+;; True when every `(bm, bv)` pair in `bms`/`bbases` shares the same non-nil shift base `(tag0 . bv0)`.
+(def- xa-lvf-uni-bbase-loop (bms bbases tag0 bv0) -> bool
+  (cond
+    ((null bms) t)
+    ((and (eq (nth 2 (car bms)) tag0) (equal (car bbases) bv0))
+     (xa-lvf-uni-bbase-loop (cdr bms) (cdr bbases) tag0 bv0))
+    (t nil)))
+
+;; Return `(tag0 . bv0)` if all bitmasks in `bms` share one non-nil loop-invariant shift base, else nil.
+(def xa-lvf-uni-bbase (bms bbases)
+  (if (or (null bms) (null bbases) (null (car bbases))) nil
+    (let ((tag0 (nth 2 (car bms))) (bv0 (car bbases)))
+      (if (xa-lvf-uni-bbase-loop (cdr bms) (cdr bbases) tag0 bv0) (cons tag0 bv0) nil))))
+
+;; Replace duplicate occurrences of broadcast key `k` in `insts[i..n)` with its first dst `first-dn`, returning `(vb . env)`.
+(def- xa-lvf-cse-one-bc ((insts vec) (i i64) (n i64) bckeys k first-dn env acc)
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse acc)) env)
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (nth 0 (car ds)) ""))
+           (hit (and (not (equal dn "")) (equal (get bckeys dn) k))))
+      (cond
+        ((and hit (null first-dn))
+         (xa-lvf-cse-one-bc insts (fx+ i 1) n bckeys k dn env (cons (xa-air-opt-subst-inst ins env) acc)))
+        (hit
+         (xa-lvf-cse-one-bc insts (fx+ i 1) n bckeys k first-dn (put env dn (xa-air-vop first-dn)) acc))
+        (t
+         (xa-lvf-cse-one-bc insts (fx+ i 1) n bckeys k first-dn env (cons (xa-air-opt-subst-inst ins env) acc)))))))
+
+;; Greedily CSE up to `cap` duplicate unhoisted `v.broadcast` candidates in `vb` while keeping `peak_vec <= rem-bgt`.
+(def xa-lvf-cse-body-bc (ks (vb vec) vdefs bckeys cnt fst hkeys (cap i64) (rem-bgt i64) env)
+  (if (or (null ks) (fx<= cap 0) (fx<= rem-bgt 0)) (cons vb env)
+    (let ((k (car ks)))
+      (if (or (has hkeys k) (fx< (get cnt k) 2) (pairp (get fst k)))
+        (xa-lvf-cse-body-bc (cdr ks) vb vdefs bckeys cnt fst hkeys cap rem-bgt env)
+        (let* ((r (xa-lvf-cse-one-bc vb 0 (vec-len vb) bckeys k nil env nil))
+               (cand (car r))
+               (pk (car (xa-lvf-peak-vec cand (vec-len cand) vdefs bckeys hkeys rem-bgt (map) (map) 0 (map)))))
+          (if (fx<= pk rem-bgt)
+            (xa-lvf-cse-body-bc (cdr ks) cand vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt (cdr r))
+            (xa-lvf-cse-body-bc (cdr ks) vb vdefs bckeys cnt fst hkeys (fx- cap 1) rem-bgt env)))))))
+
+;; True when `ins` is an untagged 64-bit variable shift (`l.shl`/`l.shr`/`l.sar`) eligible for BMI2 `(bmi2 t)` lowering.
+(def- xa-be-x64-lvbm-vsh-p (ins) -> bool
+  (let ((op (str (xa-air-inst-op ins))))
+    (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
+         (not (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "bmi2"))
+         (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+           (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (cadr as)) 'var))))))
+
+;; True when `iv[i..n)` defines `vn` via `(l.cpu.has (sym avx2-fma))`.
+(def- xa-be-x64-lvbm-has-avx2-p ((iv vec) (i i64) (n i64) vn) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "l.cpu.has") (pairp ds) (null (cdr ds))
+               (equal (xa-air-v-dst-name (car ds)) vn) (pairp as)
+               (equal (str (xa-air-v-op-arg1 (car as))) "avx2-fma"))
+        t (xa-be-x64-lvbm-has-avx2-p iv (fx+ i 1) n vn)))))
+
+;; Tag every untagged 64-bit variable shift in `iv[i..n)` with `(bmi2 t)`, returning `(new-iv . changed)`.
+(def- xa-be-x64-lvbm-tag-iv ((iv vec) (i i64) (n i64) acc chg)
+  (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) iv) chg)
+    (let* ((ins (vec-ref iv i)) (hit (xa-be-x64-lvbm-vsh-p ins))
+           (ni (if hit (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins)
+                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (cons (list 'bmi2 t) (xa-air-inst-attrs ins))) ins)))
+      (xa-be-x64-lvbm-tag-iv iv (fx+ i 1) n (cons ni acc) (or chg hit)))))
+
+;; Match a strictly dominated 4-block `lv-avx2` loop `(S -> lp -> hdr -> body)` whose `body` has untagged variable shifts.
+(def- xa-be-x64-lvbm-match (blk (b i64) (blks vec) bi pc)
+  (let* ((at (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk)))
+    (if (or (not (xa-air-v-has-attr-p at "lv-avx2")) (xa-air-v-has-attr-p at "lv-avx2-sl")
+            (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
+      nil
+      (let* ((as (xa-air-term-args tm))
+             (ok (and (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                      (eq (xa-air-v-op-tag (nth 1 as)) 'blk-ref) (null (nth 2 (nth 1 as)))
+                      (eq (xa-air-v-op-tag (nth 2 as)) 'blk-ref)
+                      (xa-be-x64-lvbm-has-avx2-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) (xa-air-v-op-arg1 (nth 0 as)))))
+             (fnm (if ok (str (xa-air-v-op-arg1 (nth 1 as))) nil))
+             (fid (if ok (get bi fnm) nil)))
+        (if (or (not ok) (not (numberp fid)) (fx= fid 0) (fx= fid b) (not (fx= (xa-air-opt-dp-pc-at pc fid) 1))) nil
+          (let* ((fblk (vec-ref blks fid)) (ftm (xa-air-blk-term fblk)) (fas (if (null ftm) nil (xa-air-term-args ftm)))
+                 (hnm (if (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs fblk) "handler"))
+                               (not (null ftm)) (equal (str (xa-air-term-op ftm)) "jump") (pairp fas) (null (cdr fas))
+                               (eq (xa-air-v-op-tag (car fas)) 'blk-ref)) (str (xa-air-v-op-arg1 (car fas))) nil))
+                 (hid (if (null hnm) nil (get bi hnm))))
+            (if (or (not (numberp hid)) (fx= hid 0) (fx= hid fid) (fx= hid b) (not (fx= (xa-air-opt-dp-pc-at pc hid) 2))) nil
+              (let* ((hblk (vec-ref blks hid)) (hat (xa-air-blk-attrs hblk))
+                     (htm (xa-air-blk-term hblk)) (has (if (null htm) nil (xa-air-term-args htm)))
+                     (bnm (if (and (xa-air-v-has-attr-p hat "loop-header") (not (xa-air-v-has-attr-p hat "handler"))
+                                   (not (null htm)) (equal (str (xa-air-term-op htm)) "br") (fx= (xa-list-len has) 3)
+                                   (eq (xa-air-v-op-tag (nth 1 has)) 'blk-ref) (null (nth 2 (nth 1 has))))
+                            (str (xa-air-v-op-arg1 (nth 1 has))) nil))
+                     (bid (if (null bnm) nil (get bi bnm))))
+                (if (or (not (numberp bid)) (fx= bid 0) (fx= bid hid) (fx= bid fid) (fx= bid b) (not (fx= (xa-air-opt-dp-pc-at pc bid) 1))) nil
+                  (let* ((bblk (vec-ref blks bid)) (btm (xa-air-blk-term bblk)) (bas (if (null btm) nil (xa-air-term-args btm))))
+                    (if (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs bblk) "handler")) (not (null btm))
+                             (equal (str (xa-air-term-op btm)) "jump") (pairp bas) (null (cdr bas))
+                             (eq (xa-air-v-op-tag (car bas)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (car bas))) hnm)
+                             (let ((snm (str (xa-air-v-op-arg1 (nth 2 as)))))
+                               (and (not (equal snm fnm)) (not (equal snm hnm)) (not (equal snm bnm)))))
+                      (let ((tr (xa-be-x64-lvbm-tag-iv (xa-air-blk-insts bblk) 0 (vec-len (xa-air-blk-insts bblk)) nil nil)))
+                        (if (cdr tr) (list (nth 0 as) fnm (nth 2 as) bid (car tr)) nil))
+                      nil)))))))))))
+
+;; Scan `blks[b..nb)` recording updated selector/body blocks in `bmap` and inline BMI2 guards after `S` in `gmap`.
+(def- xa-be-x64-lvbm-scan ((blks vec) (b i64) (nb i64) bi vt pc (kg i64) (kh i64) bmap gmap)
+  (if (fx>= b nb) (cons bmap gmap)
+    (let ((m (xa-be-x64-lvbm-match (vec-ref blks b) b blks bi pc)))
+      (if (null m)
+        (xa-be-x64-lvbm-scan blks (fx+ b 1) nb bi vt pc kg kh bmap gmap)
+        (let* ((gr (xa-air-opt-licm-fresh-k "_lvbm2_" "" kg bi (map))) (gnm (cdr gr))
+               (hr (xa-air-opt-licm-fresh-k "_lvbm2_h" "" kh vt (map))) (hnm (cdr hr))
+               (sblk (vec-ref blks b)) (stm (xa-air-blk-term sblk)) (bid (nth 3 m)) (bblk (vec-ref blks bid))
+               (ns (xa-air-mk-blk b (xa-air-blk-name sblk) (xa-air-blk-params sblk) (xa-air-blk-insts sblk)
+                     (xa-air-mk-term "br" (list (nth 0 m) (list 'blk-ref gnm nil) (nth 2 m))
+                       (xa-air-term-src stm) (xa-air-term-attrs stm)) (xa-air-blk-attrs sblk)))
+               (nbk (xa-air-mk-blk bid (xa-air-blk-name bblk) (xa-air-blk-params bblk) (nth 4 m)
+                      (xa-air-blk-term bblk) (xa-air-blk-attrs bblk)))
+               (gb (xa-air-mk-blk -1 gnm nil
+                     (vec (xa-air-mk-inst (list (list hnm "b1")) "l.cpu.has" (list (list 'imm-sym "bmi2")) nil nil nil))
+                     (xa-air-mk-term "br" (list (xa-air-vop hnm) (list 'blk-ref (nth 1 m) nil) (nth 2 m)) nil nil) nil)))
+          (xa-be-x64-lvbm-scan blks (fx+ b 1) nb (put bi gnm -1) (put vt hnm t) pc (car gr) (car hr)
+            (put (put bmap b ns) bid nbk) (put gmap b gb)))))))
+
+;; Rebuild block vector inserting each BMI2 guard block inline right after its `lv-avx2` selector for zero-jump fallthrough.
+(def- xa-be-x64-lvbm-build ((blks vec) (b i64) (nb i64) bmap gmap acc)
+  (if (fx>= b nb) (xa-be-x64-lvbm-renum (reverse acc) 0 nil)
+    (let* ((bk (if (has bmap b) (get bmap b) (vec-ref blks b)))
+           (a1 (cons bk acc)))
+      (xa-be-x64-lvbm-build blks (fx+ b 1) nb bmap gmap (if (has gmap b) (cons (get gmap b) a1) a1)))))
+
+;; Renumber block ids sequentially `0..n-1` into a dense block vector.
+(def- xa-be-x64-lvbm-renum (bs (id i64) acc)
+  (if (null bs) (xa-air-list-to-vec (reverse acc))
+    (let ((b (car bs)))
+      (xa-be-x64-lvbm-renum (cdr bs) (fx+ id 1)
+        (cons (xa-air-mk-blk id (xa-air-blk-name b) (xa-air-blk-params b) (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
+
+;; Guard eligible `lv-avx2` loops with variable shifts behind inline `(l.cpu.has bmi2)` without cloning the whole function.
+(def xa-be-x64-lv-avx2-bmi2-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0))
+         (at (xa-air-fn-attrs fn)) (bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)))
+    (if (or (fx< nb 4) (not (xa-air-opt-loop-enabled-p fn))
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "no-tc")
+            (xa-air-v-has-attr-p at "isr") (xa-air-v-has-attr-p at "leaf-nojt")
+            (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "no-rt")
+            (xa-air-v-has-attr-p at "ptw-wrap")
+            (has bi "_bmi2_disp") (has vt "_has_bmi2")
+            (not (xa-air-opt-loop-attr-any-p blks 0 nb "lv-avx2")))
+      fn
+      (let* ((pc (xa-air-opt-l-dp-pred-counts-v blks nb bi t))
+             (r (xa-be-x64-lvbm-scan blks 0 nb bi vt pc 0 0 (map) (map))))
+        (if (fx= (map-len (cdr r)) 0) fn (xa-air-opt-rebuild-fn fn (xa-be-x64-lvbm-build blks 0 nb (car r) (cdr r) nil)))))))

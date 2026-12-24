@@ -1504,13 +1504,16 @@
        (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
            (fx- rem 1) fn-pgo))))))
-;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
-;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
-;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
+;; Dispatch x86-64 BMI2 versioning in order: whole-fn `ver-fn-ex` -> `ver-ext-fn-ex`, then inline `lv-avx2` fallback if unchanged.
+(def xa-be-x64-bmi2-ver-dispatch-fn (fn target allow-wc)
+  (let* ((fn1 (xa-be-x64-bmi2-ver-fn-ex fn allow-wc))
+         (fn2 (xa-be-x64-bmi2-ver-ext-fn-ex fn1 target allow-wc)))
+    (if (eq fn2 fn) (xa-be-x64-lv-avx2-bmi2-fn fn) fn2)))
+;; Core x86-64 pre-RA lowering, BMI2 dispatch, vsib/R1 legalization, RA/remat, and post-RA R1 fixpoint without AVX2 retry.
 (def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
   (let* ((bmi2-ok (and (not fast-ra-p) (xa-air-opt-loop-enabled-p air-fn00) (xa-be-x64-bmi2-enabled-p fn-lbl-map)))
          (allow-wc (not (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc))))
-         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-ext-fn-ex (xa-be-x64-bmi2-ver-fn-ex air-fn00 allow-wc) target allow-wc) air-fn00))
+         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-dispatch-fn air-fn00 target allow-wc) air-fn00))
          (air-fn00b (if fast-ra-p air-fn00a (xa-be-x64-r1w-hoist-extra-fix-fn air-fn00a)))
          (air-fn0a (xa-be-x64-vsib-fold-fn air-fn00b))
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))

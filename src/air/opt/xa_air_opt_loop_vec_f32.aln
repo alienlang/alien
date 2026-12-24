@@ -885,12 +885,13 @@
              (cons w (put (cdr ry) mkey w))))))
       (t nil))))
 
-;; True when operand `a` is literal `+0.0` (`(l.bitcast f64 0)`).
+;; True when operand `a` is literal `+0.0` (`(l.bitcast (type f64|f32) (i 0))`).
 (def xa-lvf-zero-f64-p (a (fx vec) phi-m)
   (let ((r (xa-lvf-res a phi-m 0)))
     (and (xa-air-opt-licm-var-p r) (equal (xa-air-opt-loop-def-op r fx) "l.bitcast")
          (let ((as (xa-air-opt-loop-def-args r fx)))
-           (and (fx= (xa-list-len as) 2) (equal (xa-air-opt-loop-imm (nth 1 as)) 0))))))
+           (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'imm-type)
+                (equal (xa-air-opt-loop-imm (nth 1 as)) 0))))))
 
 ;; Return `bits` when `(not need-f32)` or `bits` is bit-exact in binary32, else nil.
 (def- xa-lvf-const-f64-fin (bits need-f32)
@@ -2895,14 +2896,10 @@
         ((eq (car nd) 'mnot) (nth 1 nd))
         (t nil)))
 
-;; Emit `-0.0` scalar constant once per `ety` (moved to preheader by `xa-lvf-hoist-splats`) and local `v.broadcast`.
+;; Emit local `-0.0` `v.broadcast` directly from an `imm-f` literal (no runtime `f64->f32` conversion or stack spill).
 (def xa-lvf-get-nz (ety (w i64) ms fx)
-  (let* ((sk (cat "__nzs:" ety)) (vty (list 'vec ety w))
-         (sf (if (has (vec-ref ms 2) sk) (cons (get (vec-ref ms 2) sk) ms)
-               (let* ((z0 (xa-air-opt-le2 ms "lvf_n0" "f64" "l.bitcast" (xa-air-top "f64") (xa-air-iop -9223372036854775808) fx))
-                      (r1 (if (equal ety "f32") (xa-air-opt-le1 (cdr z0) "lvf_nf" "f32" "l.cvt.f32.f64" (car z0) fx) z0)))
-                 (cons (car r1) (vec (vec-ref (cdr r1) 0) (vec-ref (cdr r1) 1) (put (vec-ref (cdr r1) 2) sk (car r1))))))))
-    (xa-air-opt-le2 (cdr sf) "lvf_nz" vty "v.broadcast" (xa-air-top vty) (car sf) fx)))
+  (let ((vty (list 'vec ety w)))
+    (xa-air-opt-le2 ms "lvf_nz" vty "v.broadcast" (xa-air-top vty) (list 'imm-f "-0.0") fx)))
 
 ;; Emit an all-1s vector constant of type `(vec ety w)` via `v.cmpeq zero zero` (kept local to avoid YMM live-range pressure).
 (def xa-lvf-get-all1 (ety (w i64) ms fx)
