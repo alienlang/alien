@@ -110,27 +110,21 @@
   ;; Packed i64->i64 Dual-Arena Shard Engine (Fast Mode + TTL Mode + Auto-Shrink)
   ;; ---------------------------------------------------------------------------
 
-  ;; Count how many keys in ks are currently present in tab.
-  (def- i64-count-hits ((tab &i64-vec) (ks i64-vec) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (i64-count-hits tab ks (fx+ i 1) n (if (core/i64t-has tab (i64-vec-ref ks i)) (fx+ acc 1) acc))))
-
-  ;; Fill found-keys vector from present keys in ks.
-  (def- i64-fill-fkeys ((tab &i64-vec) (ks i64-vec) (i i64) (n i64) (dst !i64-vec) (j i64)) -> i64-vec
-    (if (fx>= i n)
-      dst
-      (let ((k (i64-vec-ref ks i)))
-        (if (core/i64t-has tab k)
-          (i64-fill-fkeys tab ks (fx+ i 1) n (i64-vec-set dst j k) (fx+ j 1))
-          (i64-fill-fkeys tab ks (fx+ i 1) n dst j)))))
-
-  ;; Fill found-vals vector matching found-keys.
-  (def- i64-fill-fvals ((tab &i64-vec) (fks i64-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
-    (if (fx>= i n)
-      dst
-      (let ((v (core/i64t-get tab (i64-vec-ref fks i))))
-        (i64-fill-fvals tab fks (fx+ i 1) n (i64-vec-set dst i (if (null v) 0 v))))))
+  ;; Single-pass get-many over ks: probes each key once into (fks, fvs) and sends exact-sized reply (3x fewer probes!).
+  (def- i64-send-get-many ((tab &i64-vec) (ks i64-vec) (i i64) (kn i64)
+                           (fks !i64-vec) (fvs !i64-vec) (j i64)
+                           (from (pid EtsI64Reply)) (ref i64)) -> bool !actors
+    (if (fx>= i kn)
+      (progn
+        (if (fx= j kn)
+          (send from (EtsI64ReplyMany ref fks fvs))
+          (send from (EtsI64ReplyMany ref (vec-sub fks 0 j) (vec-sub fvs 0 j))))
+        t)
+      (let* ((k (fx+ (i64-vec-ref ks i) 0))
+             (v (core/i64t-get tab k)))
+        (if (null v)
+          (i64-send-get-many tab ks (fx+ i 1) kn fks fvs j from ref)
+          (i64-send-get-many tab ks (fx+ i 1) kn (i64-vec-set fks j k) (i64-vec-set fvs j v) (fx+ j 1) from ref)))))
 
   ;; True iff inserting key into tab can succeed without exceeding the 8,388,608-slot shard cap.
   (def- i64-can-insert-p ((tab &i64-vec) (key i64)) -> bool
@@ -200,11 +194,8 @@
       ((EtsI64CmdGetMany ks from ref dl)
        (if (i64-expired-p dl)
          nil
-         (let* ((kn (i64-vec-len ks))
-                (hits (i64-count-hits tab ks 0 kn 0))
-                (fks (i64-fill-fkeys tab ks 0 kn (i64-vec-make hits 0) 0))
-                (fvs (i64-fill-fvals tab fks 0 hits (i64-vec-make hits 0))))
-           (send from (EtsI64ReplyMany ref fks fvs))))
+         (let ((kn (i64-vec-len ks)))
+           (i64-send-get-many tab ks 0 kn (i64-vec-make kn 0) (i64-vec-make kn 0) 0 from ref)))
        (i64-shard-loop-fast tab))
       ((EtsI64CmdSize from ref dl)
        (if (i64-expired-p dl) nil (send from (EtsI64ReplyInt ref (core/i64t-size tab))))
@@ -463,11 +454,8 @@
       ((EtsI64CmdGetMany ks from ref dl)
        (if (i64-expired-with-p dl now-ns)
          nil
-         (let* ((kn (i64-vec-len ks))
-                (hits (i64-count-hits tab ks 0 kn 0))
-                (fks (i64-fill-fkeys tab ks 0 kn (i64-vec-make hits 0) 0))
-                (fvs (i64-fill-fvals tab fks 0 hits (i64-vec-make hits 0))))
-           (send from (EtsI64ReplyMany ref fks fvs))))
+         (let ((kn (i64-vec-len ks)))
+           (i64-send-get-many tab ks 0 kn (i64-vec-make kn 0) (i64-vec-make kn 0) 0 from ref)))
        (i64-shard-loop-ttl tab tn w))
       (_ (i64-shard-loop-ttl tab tn w))))
 

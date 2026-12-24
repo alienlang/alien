@@ -630,25 +630,28 @@
                (cons rt1 t)))
             (_ (cons rt0 nil)))))))
 
-  ;; Scan current-term entries downward from start-idx for the highest majority-replicated index over vs.
-  (def- find-figure8-commit-voters ((st RaftNodeState) (vs (list i64)) (cur-term i64)
-                                    (cur-commit i64) (idx i64)) -> i64
-    (cond
-      ((fx<= idx cur-commit) cur-commit)
-      ((not (fx= (raft-term-at st idx) cur-term)) cur-commit)
-      ((raft-majority
-         (rw/count-replicated-voters vs idx (raftnodestate-id st)
-           (raftnodestate-last-index st) (raftnodestate-match-index st) 0)
-         (len vs))
-       idx)
-      (t (find-figure8-commit-voters st vs cur-term cur-commit (fx- idx 1)))))
+  ;; Monotonic binary search over (lo..hi] for highest majority-replicated index in O(V log G).
+  (def- find-quorum-bsearch ((id i64) (last i64) (mi (map i64 i64)) (vs (list i64)) (nv i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (raft-majority (rw/count-replicated-voters vs mid id last mi 0) nv)
+          (find-quorum-bsearch id last mi vs nv mid hi)
+          (find-quorum-bsearch id last mi vs nv lo (fx- mid 1))))))
+
+  ;; Highest majority-replicated current-term index in (cur-commit..idx] over vs in O(V) common / O(V log G) worst case.
+  (def- find-figure8-commit-voters ((st RaftNodeState) (mi (map i64 i64)) (vs (list i64)) (cur-term i64) (cur-commit i64) (idx i64)) -> i64
+    (if (or (fx<= idx cur-commit) (not (fx= (raft-term-at st idx) cur-term))) cur-commit
+      (let* ((id (raftnodestate-id st)) (last (raftnodestate-last-index st)) (nv (len vs))
+             (q (if (raft-majority (rw/count-replicated-voters vs idx id last mi 0) nv)
+                  idx (find-quorum-bsearch id last mi vs nv cur-commit (fx- idx 1)))))
+        (if (and (fx> q cur-commit) (fx= (raft-term-at st q) cur-term)) q cur-commit))))
 
   ;; Raise a leader's commit-index under Figure 8 using dynamic voter set vs.
   (def- advance-commit-voters ((st RaftNodeState) (vs (list i64)) (start-idx i64)) -> RaftNodeState
     (let ((cur-commit (raftnodestate-commit-index st)))
       (if (or (not (eq (raftnodestate-role st) 'leader)) (fx<= start-idx cur-commit))
         st
-        (let ((best (find-figure8-commit-voters st vs (raftnodestate-term st) cur-commit start-idx)))
+        (let ((best (find-figure8-commit-voters st (raftnodestate-match-index st) vs (raftnodestate-term st) cur-commit start-idx)))
           (if (fx> best cur-commit) (raftnodestate-with-commit-index st best) st)))))
 
   ;; Promote candidate to leader over dynamic voter set vs and append current-term no-op.
@@ -683,7 +686,7 @@
                     (if (and (fx= nv 3) (not (fx= peer id)) (fx= (raft-term-at st capped) cur-t)
                              (rs/voters-has vs id) (rs/voters-has vs peer))
                       capped
-                      (find-figure8-commit-voters (raftnodestate-with-match-index st mi1) vs cur-t cur-c capped)))
+                      (find-figure8-commit-voters st mi1 vs cur-t cur-c capped)))
                   cur-c)))
          (make-raftnodestate (raftnodestate-id st) (raftnodestate-term st) (raftnodestate-role st)
            (raftnodestate-voted-for st) (raftnodestate-log st) last (raftnodestate-last-term st)
@@ -1106,12 +1109,10 @@
       (raftnodestate-snapshot-kv st) kv (raftnodestate-next-index st)
       (raftnodestate-match-index st) (raftnodestate-alive st)))
 
-  ;; Handle one flat single-entry 'put AppendEntries on a follower, fusing append + single apply on the common path.
-  (def- node-handle-put-append ((rt RaftNodeRt) (fpa rw/FastPutAppend)) -> RaftNodeRt !actors
-    (let* ((a (rw/fastputappend-a fpa)) (b (rw/fastputappend-b fpa)) (c (rw/fastputappend-c fpa))
-           (from (rw/fpa-from a)) (term (rw/fpa-term a)) (prev (rw/fpa-prev b)) (round (rw/fpa-round b))
+  ;; Handle one flat single-entry 'put AppendEntries on a follower directly from unpacked fields (zero struct re-alloc!).
+  (def- node-handle-put-append ((rt RaftNodeRt) (a i64) (b i64) (c i64) (key str) (val str)) -> RaftNodeRt !actors
+    (let* ((from (rw/fpa-from a)) (term (rw/fpa-term a)) (prev (rw/fpa-prev b)) (round (rw/fpa-round b))
            (lc (rw/fpa-commit c)) (prev-term (rw/fpa-prev-term c))
-           (key (rw/fastputappend-key fpa)) (val (rw/fastputappend-val fpa))
            (idx (fx+ prev 1)) (st (raftnodert-st rt))
            (entry (make-raftlogentry term idx (vec 'put key val ""))))
       (if (and (null (raftnodert-store rt)) (eq (raftnodestate-role st) 'follower)
@@ -1126,7 +1127,10 @@
                       ((fx= new-c (fx+ la 1))
                        (let* ((pe (get log1 new-c))
                               (kv1 (if (null pe) (raftnodestate-kv st)
-                                     (car (rw/apply-command-res (raftnodestate-kv st) (raftlogentry-cmd pe))))))
+                                     (let ((cmd (raftlogentry-cmd pe)))
+                                       (if (eq (at cmd 0) 'put)
+                                         (put (raftnodestate-kv st) (at cmd 1) (at cmd 2))
+                                         (car (rw/apply-command-res (raftnodestate-kv st) cmd)))))))
                          (st-follower-append st log1 idx term new-c new-c kv1)))
                       (t (raft-apply-committed (st-follower-append st log1 idx term new-c la (raftnodestate-kv st))))))
                (rt1 (raftnodert-with-st rt st1)))
@@ -1144,9 +1148,9 @@
         (raftnodert-store rt) (raftnodert-store-seq rt))
       (raftnodert-with-pend-w (raftnodert-with-st rt st1) (put (raftnodert-pend-w rt) idx pw))))
 
-  ;; Handle a flat client 'put on the leader without ClientWrite / RaftCommand wrapper overhead.
-  (def- node-handle-put ((rt RaftNodeRt) (fp FastPut)) -> RaftNodeRt !actors
-    (let ((st (raftnodert-st rt)) (reply-to (fastput-reply-to fp)) (ref (fastput-ref fp)))
+  ;; Handle a flat client 'put on the leader directly from unpacked fields without FastPut re-allocation.
+  (def- node-handle-put ((rt RaftNodeRt) (reply-to (pid RaftReplyMsg)) (ref i64) (key str) (val str)) -> RaftNodeRt !actors
+    (let ((st (raftnodert-st rt)))
       (cond
         ((not (eq (raftnodestate-role st) 'leader))
          (send reply-to (RaftReply ref (ResNotLeader (raftnodert-leader-hint rt)))) rt)
@@ -1155,7 +1159,6 @@
         (t
          (let* ((prev (raftnodestate-last-index st)) (prev-term (raftnodestate-last-term st))
                 (idx (fx+ prev 1)) (term (raftnodestate-term st))
-                (key (fastput-key fp)) (val (fastput-val fp))
                 (entry (make-raftlogentry term idx (vec 'put key val "")))
                 (st1 (st-leader-append st entry))
                 (rt0 (record-pend-write rt st1 idx (make-raftpendwrite term reply-to ref))))
@@ -1456,10 +1459,10 @@
            (node-loop rt)))
         ((rw/FastPutAppend a b c k v)
          (if (fx= (rw/fpa-to a) (raftnodestate-id old))
-           (node-loop (node-progress old (node-handle-put-append rt (rw/make-fastputappend a b c k v))))
+           (node-loop (node-progress old (node-handle-put-append rt a b c k v)))
            (node-loop rt)))
         ((FastPut r ref tgt k v)
-         (node-loop (node-progress old (node-handle-put rt (make-fastput r ref tgt k v)))))
+         (node-loop (node-progress old (node-handle-put rt r ref k v))))
         ((NodeRpc from rpc) (node-loop (node-progress old (node-handle-rpc rt from rpc))))
         ((NodeClient reply-to ref req) (node-loop (node-progress old (node-handle-client rt reply-to ref req))))
         ((NodeInspect reply-to ref) (send reply-to (RaftReply ref (ResState (raftnodert-st rt)))) (node-loop rt))
@@ -1657,35 +1660,38 @@
           (at nv to) nil))
       nil))
 
-  ;; Transport router loop: zero-allocation fast paths for FastPut, FastPutAppend and PackedAppend.
+  ;; Transport router loop: zero-allocation pass-through forwarding for PackedAppend, FastPutAppend and FastPut.
   (def- router-loop ((rs RaftRouterSt) (fwd i64)) -> sym !actors
-    (recv-match
-      ((cons a b)
-       (if (and (fixnump a) (fixnump b))
-         (let* ((from (rw/packed-from a)) (to (rw/packed-to a)) (p (router-fast-dest rs from to)))
+    (let ((msg (recv)))
+      (cond
+        ((pairp msg)
+         (let ((a (car msg)) (b (cdr msg)))
+           (if (and (fixnump a) (fixnump b))
+             (let* ((from (rw/packed-from a)) (to (rw/packed-to a)) (p (router-fast-dest rs from to)))
+               (if (not (null p))
+                 (progn (send p msg) (router-loop rs (fx+ fwd 1)))
+                 (let ((rs1 (router-forward (raftrouterst-with-stat-fwd rs fwd) from to (TransportPacked msg))))
+                   (router-loop rs1 (raftrouterst-stat-fwd rs1)))))
+             (router-loop rs fwd))))
+        ((rw/fastputappend-p msg)
+         (let* ((a (rw/fastputappend-a msg)) (from (rw/fpa-from a)) (to (rw/fpa-to a))
+                (p (router-fast-dest rs from to)))
            (if (not (null p))
-             (progn (send p (cons a b)) (router-loop rs (fx+ fwd 1)))
-             (let ((rs1 (router-forward (raftrouterst-with-stat-fwd rs fwd) from to (TransportPacked (cons a b)))))
-               (router-loop rs1 (raftrouterst-stat-fwd rs1)))))
-         (router-loop rs fwd)))
-      ((rw/FastPutAppend a b c k v)
-       (let* ((from (rw/fpa-from a)) (to (rw/fpa-to a)) (p (router-fast-dest rs from to))
-              (fpa (rw/make-fastputappend a b c k v)))
-         (if (not (null p))
-           (progn (send p fpa) (router-loop rs (fx+ fwd 1)))
-           (let ((rs1 (router-forward (raftrouterst-with-stat-fwd rs fwd) from to (TransportPut fpa))))
-             (router-loop rs1 (raftrouterst-stat-fwd rs1))))))
-      ((FastPut reply-to ref target k v)
-       (let ((fp (make-fastput reply-to ref target k v))
-             (lp (raftrouterst-leader-pid rs)))
-         (cond
-           ((and (fx< target 0) (not (null lp))) (send lp fp))
-           ((fx>= target 0)
-            (if (router-alive-p rs target)
-              (router-to-node rs target fp reply-to ref (ResNotLeader -1))
-              (progn (send reply-to (RaftReply ref (ResNotLeader -1))) t)))
-           (t (send reply-to (RaftReply ref (ResNotLeader -1))) t))
-         (router-loop rs fwd)))
+             (progn (send p msg) (router-loop rs (fx+ fwd 1)))
+             (let ((rs1 (router-forward (raftrouterst-with-stat-fwd rs fwd) from to (TransportPut msg))))
+               (router-loop rs1 (raftrouterst-stat-fwd rs1))))))
+        ((fastput-p msg)
+         (let ((target (fastput-target msg)) (lp (raftrouterst-leader-pid rs)))
+           (cond
+             ((and (fx< target 0) (not (null lp))) (send lp msg))
+             ((fx>= target 0)
+              (if (router-alive-p rs target)
+                (router-to-node rs target msg (fastput-reply-to msg) (fastput-ref msg) (ResNotLeader -1))
+                (progn (send (fastput-reply-to msg) (RaftReply (fastput-ref msg) (ResNotLeader -1))) t)))
+             (t (send (fastput-reply-to msg) (RaftReply (fastput-ref msg) (ResNotLeader -1))) t))
+           (router-loop rs fwd)))
+        (t
+         (match msg
       ((RouterRpc from to rpc)
        (let ((p (router-fast-dest rs from to)))
          (if (not (null p))
@@ -1755,7 +1761,8 @@
       ((RouterStop reply-to ref)
        (stop-nodes (map-keys (raftrouterst-nodes rs)) (raftrouterst-nodes rs))
        (sleep-ms 25) (shutdown-store (raftrouterst-store rs))
-       (send reply-to (RaftReply ref (ResBool t))) 'stopped)))
+       (send reply-to (RaftReply ref (ResBool t))) 'stopped)
+      (_ (router-loop rs fwd)))))))
 
   ;; Build the initial router state with every node alive in one component.
   (def- initial-router-st ((n i64) (store (? (pid rs/RaftStoreMsg)))) -> RaftRouterSt

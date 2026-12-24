@@ -33,9 +33,12 @@
            (else "wasm: malformed: unexpected end"))
          " (" what " at offset " (str p) ")"))
 
-  ;; Unsigned LEB128 u32 at p (at most 5 bytes, unused high bits zero).
+  ;; Unsigned LEB128 u32 at p (1-byte inline fast path, at most 5 bytes, unused high bits zero).
   (def rd-u32 ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (rd-u32-loop s p end 0 0))
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128) (values b (fx+ p 1)) (rd-u32-loop s (fx+ p 1) end 7 (fxand b 127))))))
 
   ;; One byte of an unsigned LEB128 u32 at bit offset shift.
   (def- rd-u32-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64)
@@ -49,9 +52,14 @@
           ((fx< b 128) (values acc2 (fx+ p 1)))
           (t (rd-u32-loop s (fx+ p 1) end (fx+ shift 7) acc2))))))
 
-  ;; Signed LEB128 s32 at p, returned as its u32 two's-complement pattern.
+  ;; Signed LEB128 s32 at p, returned as its u32 two's-complement pattern (1-byte inline fast path).
   (def rd-s32 ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (rd-s32-loop s p end 0 0))
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128)
+          (values (if (fx< b 64) b (fxand (fx- b 128) 4294967295)) (fx+ p 1))
+          (rd-s32-loop s (fx+ p 1) end 7 (fxand b 127))))))
 
   ;; One byte of a signed LEB128 s32 (the fifth byte may only carry sign copies above bit 31).
   (def- rd-s32-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64)
@@ -68,9 +76,14 @@
            (values (if (fx= (fxand b 64) 0) acc2 (fxand (fx- acc2 (fxshl 1 (fx+ shift 7))) 4294967295)) (fx+ p 1)))
           (t (rd-s32-loop s (fx+ p 1) end (fx+ shift 7) acc2))))))
 
-  ;; Signed LEB128 s33 at p (block types), returned as a signed integer.
+  ;; Signed LEB128 s33 at p (block types), returned as a signed integer (1-byte inline fast path).
   (def rd-s33 ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (rd-s33-loop s p end 0 0))
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128)
+          (values (if (fx< b 64) b (fx- b 128)) (fx+ p 1))
+          (rd-s33-loop s (fx+ p 1) end 7 (fxand b 127))))))
 
   ;; One byte of a signed LEB128 s33.
   (def- rd-s33-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64)

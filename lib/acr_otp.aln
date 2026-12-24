@@ -630,7 +630,7 @@
           (busy (tpstate-busy st)))
       (recv-match
         ((TpSubmit ref caller arg dl)
-         (let ((now (sys-time-ns)))
+         (let ((now (if (or (fx> dl 0) (fx>= (tpstate-npend st) (tpstate-max-pend st))) (sys-time-ns) 0)))
            (cond
              ((and (fx> dl 0) (fx> now dl))
               (tp-pool-loop pool-self worker-fn st))
@@ -650,12 +650,12 @@
                       (:back (cons (make-tppending ref caller arg dl) (tpstate-back st1)))
                       (:npend (fx+ (tpstate-npend st1) 1))))))))))
         ((TpDone ref caller result worker-pid)
-         (if (and (has busy worker-pid)
-                  (fx= (tpinflight-ref (get busy worker-pid)) ref)
-                  (equal (tpinflight-caller (get busy worker-pid)) caller))
-           (progn
-             (send caller (TpResult ref result))
-             (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid)))
+         (if-some (inf (get busy worker-pid))
+           (if (and (fx= (tpinflight-ref inf) ref) (equal (tpinflight-caller inf) caller))
+             (progn
+               (send caller (TpResult ref result))
+               (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid)))
+             (tp-pool-loop pool-self worker-fn st))
            (tp-pool-loop pool-self worker-fn st)))
         ((list 'exit dead-w _)
          (if (and (pidp dead-w) (tp-member (tpstate-all st) dead-w))
@@ -806,24 +806,9 @@
     (PsPublish (topic sym) (payload q))
     (PsStop (ref i64) (reply-to (pid PubSubReply))))
 
-  ;; Remove a subscriber pid from all topics in the topic map.
-  (def- (ps-evict-from-all p) ((topics (map sym (map p bool)))
-                               (ks (list sym))
-                               (dead p)) -> (map sym (map p bool))
-    (if (null ks)
-      topics
-      (let* ((k (car ks))
-             (subs (get topics k))
-             (subs1 (if (has subs dead) (del subs dead) subs))
-             (topics1 (if (fx= (len subs1) 0) (del topics k) (put topics k subs1))))
-        (ps-evict-from-all topics1 (cdr ks) dead))))
-
-  ;; True when pid is still subscribed to any topic.
-  (def- (ps-subscribed-p p) ((topics (map sym (map p bool))) (ks (list sym)) (who p)) -> bool
-    (cond
-      ((null ks) nil)
-      ((has (get topics (car ks)) who) t)
-      (t (ps-subscribed-p topics (cdr ks) who))))
+  ;; Collect topic keys from a subscriber's topic set in O(K) without sorting.
+  (def- ps-topic-keys ((ts (map sym bool))) -> (list sym)
+    (map-fold (lambda ((acc (list sym)) (k sym) (_v bool)) -> (list sym) (cons k acc)) nil ts))
 
   ;; Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
   ;; (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
@@ -831,21 +816,20 @@
     (let ((r (xa-try (lambda () -> bool (progn (send sub msg) t)))))
       (and (vecp r) (eq (at r 0) 'ok))))
 
-  ;; Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
-  (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (topic sym) (payload q)) -> bool (!actors !try)
+  ;; Send a pre-allocated PsEvent to each subscriber pid in ks (single PsEvent allocation for all K subscribers).
+  (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (ev (PubSubSubMsg q))) -> bool (!actors !try)
     (if (null ks)
       t
       (progn
-        (ps-try-send (car ks) (PsEvent topic payload))
-        (ps-fanout (cdr ks) topic payload))))
+        (ps-try-send (car ks) ev)
+        (ps-fanout (cdr ks) ev))))
 
-  ;; Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
-  ;; cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
-  ;; instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
-  (def- (ps-prune q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
+  ;; Cancel and forget the remote monitor of a subscriber that left its last topic in O(1) via reverse sub-topics.
+  ;; A local monitor (ref 0) cannot be cancelled, so its entry stays until 'down and re-subscribe reuses it.
+  (def- (ps-prune q) ((sub-topics (map (pid (PubSubSubMsg q)) (map sym bool)))
                       (monitored (map (pid (PubSubSubMsg q)) i64))
                       (who (pid (PubSubSubMsg q)))) -> (map (pid (PubSubSubMsg q)) i64) !actors
-    (if (and (has monitored who) (fx> (get monitored who) 0) (not (ps-subscribed-p topics (map-keys topics) who)))
+    (if (and (has monitored who) (fx> (get monitored who) 0) (not (has sub-topics who)))
       (progn
         (otp-demonitor (get monitored who))
         (del monitored who))
@@ -860,67 +844,103 @@
         (t (recv-match ((:after 10) (ps-ack-stop to reply (fx- retries 1))))))))
 
   ;; Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
-  ;; monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
-  ;; per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+  ;; monitored set after leaving its last topic, and a subscriber still in another topic keeps its local or remote entry.
   (def acr-otp-self-check () -> bool !actors
     (let* (((who (pid (PubSubSubMsg str))) (self))
-           (topics (put (map) 'other (put (map) who t)))
+           (sub-topics (put (map) who (put (map) 'other t)))
            (local (put (map) who 0))
            (remote (put (map) who 7)))
       (and (has (ps-prune (map) local who) who)
-           (has (ps-prune topics local who) who)
-           (has (ps-prune topics remote who) who))))
+           (has (ps-prune sub-topics local who) who)
+           (has (ps-prune sub-topics remote who) who))))
 
-  ;; Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
-  ;; watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
-  ;; (kept until its 'down, since the runtime cannot cancel it).
-  ;;   Runtime monitor delivery is best effort when the broker mailbox fills;
-  ;;   an explicit unsubscribe does not depend on a monitor notice.
+  ;; Evict dead-pid only from its own subscribed topics and invalidate only those entries in tlists (O(|topics(dead-pid)|)).
+  (def- (ps-evict-targeted q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
+                               (tlists (map sym (list (pid (PubSubSubMsg q)))))
+                               (tks (list sym))
+                               (dead-pid (pid (PubSubSubMsg q))))
+                              -> (values (map sym (map (pid (PubSubSubMsg q)) bool)) (map sym (list (pid (PubSubSubMsg q)))))
+    (if (null tks)
+      (values topics tlists)
+      (let* ((tk (car tks))
+             (tl1 (if (has tlists tk) (del tlists tk) tlists)))
+        (if-some (subs (get topics tk))
+          (let* ((subs1 (if (has subs dead-pid) (del subs dead-pid) subs))
+                 (topics1 (if (fx= (len subs1) 0) (del topics tk) (put topics tk subs1))))
+            (ps-evict-targeted topics1 tl1 (cdr tks) dead-pid))
+          (ps-evict-targeted topics tl1 (cdr tks) dead-pid)))))
+
+  ;; Pub-sub actor main recv-match TCO loop managing topics, lazily cached per-topic subscriber lists,
+  ;; reverse subscriber-to-topics membership (O(1) subscribe/unsubscribe, O(|topics(dead)|) targeted down eviction), and monitors.
   (def- (ps-loop q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
+                     (tlists (map sym (list (pid (PubSubSubMsg q)))))
+                     (sub-topics (map (pid (PubSubSubMsg q)) (map sym bool)))
                      (monitored (map (pid (PubSubSubMsg q)) i64))) -> sym (!actors !try)
     (recv-match
       ((PsSubscribe topic subscriber)
-       (let* ((subs (if (has topics topic) (get topics topic) (map)))
+       (let* ((subs (if-some (s (get topics topic)) s (map)))
               (subs1 (put subs subscriber t))
               (topics1 (put topics topic subs1))
+              (tlists1 (if (has tlists topic) (del tlists topic) tlists))
+              (st0 (if-some (ts (get sub-topics subscriber)) ts (map)))
+              (sub-topics1 (put sub-topics subscriber (put st0 topic t)))
               (monitored1 (if (has monitored subscriber)
                             monitored
                             (let ((mr (monitor subscriber)))
                               (put monitored subscriber (if (numberp mr) (fx+ mr 0) 0))))))
-         (ps-loop topics1 monitored1)))
+         (ps-loop topics1 tlists1 sub-topics1 monitored1)))
       ((PsUnsubscribe topic subscriber)
-       (if (has topics topic)
-         (let* ((subs (get topics topic))
-                (subs1 (if (has subs subscriber) (del subs subscriber) subs))
-                (topics1 (if (fx= (len subs1) 0) (del topics topic) (put topics topic subs1))))
-           (ps-loop topics1 (ps-prune topics1 monitored subscriber)))
-         (ps-loop topics monitored)))
+        (if-some (subs (get topics topic))
+          (let* ((subs1 (if (has subs subscriber) (del subs subscriber) subs))
+                 (empty (fx= (len subs1) 0))
+                 (topics1 (if empty (del topics topic) (put topics topic subs1)))
+                 (tlists1 (if (has tlists topic) (del tlists topic) tlists))
+                 (st1
+                   (if-some (ts (get sub-topics subscriber))
+                     (if (has ts topic) (del ts topic) ts)
+                     (map)))
+                 (sub-topics1 (if (fx= (len st1) 0) (if (has sub-topics subscriber) (del sub-topics subscriber) sub-topics)
+                                (put sub-topics subscriber st1))))
+            (ps-loop topics1 tlists1 sub-topics1 (ps-prune sub-topics1 monitored subscriber)))
+          (ps-loop topics tlists sub-topics monitored)))
       ((PsPublish topic payload)
-       (if (has topics topic)
-         (let ((subs (get topics topic)))
-           (ps-fanout (map-keys subs) topic payload)
-           (ps-loop topics monitored))
-         (ps-loop topics monitored)))
+       (if-some (ks (get tlists topic))
+         (progn
+           (ps-fanout ks (PsEvent topic payload))
+           (ps-loop topics tlists sub-topics monitored))
+         (if-some (subs (get topics topic))
+           (let ((ks (map-keys subs)))
+             (ps-fanout ks (PsEvent topic payload))
+             (ps-loop topics (put tlists topic ks) sub-topics monitored))
+           (ps-loop topics tlists sub-topics monitored))))
       ((list 'down dead-pid _)
        (if (and (pidp dead-pid) (has monitored dead-pid))
-         (ps-loop (ps-evict-from-all topics (map-keys topics) dead-pid)
-                  (del monitored dead-pid))
-         (ps-loop topics monitored)))
+         (if-some (ts (get sub-topics dead-pid))
+           (bind ((t1 (map sym (map (pid (PubSubSubMsg q)) bool)))
+                  (tl1 (map sym (list (pid (PubSubSubMsg q))))))
+                 (ps-evict-targeted topics tlists (ps-topic-keys ts) dead-pid)
+             (ps-loop t1 tl1 (del sub-topics dead-pid) (del monitored dead-pid)))
+           (ps-loop topics tlists sub-topics (del monitored dead-pid)))
+         (ps-loop topics tlists sub-topics monitored)))
       ((list ':DOWN mr dead-pid _)
        (if (and (pidp dead-pid) (has monitored dead-pid) (equal (get monitored dead-pid) mr))
-         (ps-loop (ps-evict-from-all topics (map-keys topics) dead-pid)
-                  (del monitored dead-pid))
-         (ps-loop topics monitored)))
+         (if-some (ts (get sub-topics dead-pid))
+           (bind ((t1 (map sym (map (pid (PubSubSubMsg q)) bool)))
+                  (tl1 (map sym (list (pid (PubSubSubMsg q))))))
+                 (ps-evict-targeted topics tlists (ps-topic-keys ts) dead-pid)
+             (ps-loop t1 tl1 (del sub-topics dead-pid) (del monitored dead-pid)))
+           (ps-loop topics tlists sub-topics (del monitored dead-pid)))
+         (ps-loop topics tlists sub-topics monitored)))
       ((PsStop ref from)
        (ps-ack-stop from (PubSubStopped ref) 50)
        'stopped)
       (_
-       (ps-loop topics monitored))))
+       (ps-loop topics tlists sub-topics monitored))))
 
   ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
   ;; !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
   (def (pubsub-start q) () -> (pid (PubSubCmd q)) (!actors !try)
-    (spawn (lambda () (ps-loop (map) (map))) nil))
+    (spawn (lambda () (ps-loop (map) (map) (map) (map))) nil))
 
   ;; Subscribe a pid to a topic on the pub-sub actor.
   (def (pubsub-subscribe q) ((ps (pid (PubSubCmd q))) (topic sym) (subscriber (pid (PubSubSubMsg q)))) -> bool !actors

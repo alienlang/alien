@@ -126,43 +126,23 @@
     (let ((nl (fx+ (fxxor lo 4294967295) 1)))
       (values (fxand nl 4294967295) (fxand (fx+ (fxxor hi 4294967295) (fxshr nl 32)) 4294967295))))
 
-  ;; 64-bit product modulo 2^64.
+  ;; 64-bit product modulo 2^64 via unboxed hardware u64*.
   (def mul64 ((al i64) (ah i64) (bl i64) (bh i64)) -> (values i64 i64)
-    (let* ((a0 (fxand al 65535))
-           (a1 (fxshr al 16))
-           (b0 (fxand bl 65535))
-           (b1 (fxshr bl 16))
-           (mid (fx+ (fx* a0 b1) (fx* a1 b0)))
-           (low (fx+ (fx* a0 b0) (fxshl (fxand mid 65535) 16)))
-           (hi0 (fx+ (fx+ (fx* a1 b1) (fxshr mid 16)) (fxshr low 32))))
-      (values (fxand low 4294967295) (fxand (fx+ hi0 (fx+ (mul32 ah bl) (mul32 al bh))) 4294967295))))
+    (let* ((u (u64* (u64-or al (u64-shl ah 32)) (u64-or bl (u64-shl bh 32))))
+           (lo (u64-and u 4294967295))
+           (hi (u64-shr u 32)))
+      (values (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))))
 
-  ;; Unsigned 64-bit quotient and remainder (divisor nonzero): q lo, q hi, r lo, r hi.
+  ;; Unsigned 64-bit quotient and remainder (divisor nonzero) via hardware u64-div/u64-rem.
   (def divrem-u64 ((al i64) (ah i64) (bl i64) (bh i64)) -> (values i64 i64 i64 i64)
-    (if (and (fx< ah 268435456) (fx< bh 268435456))
-      (let* ((a (fx+ (fxshl ah 32) al))
-             (b (fx+ (fxshl bh 32) bl))
-             (q (fx/ a b))
-             (r (fx- a (fx* q b))))
-        (values (fxand q 4294967295) (fxshr q 32) (fxand r 4294967295) (fxshr r 32)))
-      (divrem-slow al ah bl bh 63 0 0 0 0)))
-
-  ;; Restoring binary long division from bit i down (r < divisor; a shifted-out bit forces a subtraction).
-  (def- divrem-slow ((al i64) (ah i64) (bl i64) (bh i64) (i i64) (ql i64) (qh i64) (rl i64) (rh i64))
-    -> (values i64 i64 i64 i64)
-    (if (fx< i 0)
-      (values ql qh rl rh)
-      (let* ((bit (if (fx>= i 32) (fxand (fxshr ah (fx- i 32)) 1) (fxand (fxshr al i) 1)))
-             (ov (fxshr rh 31))
-             (nrh (fxand (fxor (fxshl rh 1) (fxshr rl 31)) 4294967295))
-             (nrl (fxand (fxor (fxshl rl 1) bit) 4294967295)))
-        (if (or (fx= ov 1) (fx> nrh bh) (and (fx= nrh bh) (fx>= nrl bl)))
-          (let* ((dl (fx- nrl bl))
-                 (sl (fxand dl 4294967295))
-                 (sh (fxand (fx- (fx- nrh bh) (if (fx< dl 0) 1 0)) 4294967295)))
-            (divrem-slow al ah bl bh (fx- i 1) (if (fx< i 32) (fxor ql (fxshl 1 i)) ql)
-              (if (fx>= i 32) (fxor qh (fxshl 1 (fx- i 32))) qh) sl sh))
-          (divrem-slow al ah bl bh (fx- i 1) ql qh nrl nrh)))))
+    (let* ((a (u64-or al (u64-shl ah 32)))
+           (b (u64-or bl (u64-shl bh 32)))
+           (q (u64-div a b))
+           (r (u64-rem a b))
+           (ql (u64-and q 4294967295)) (qh (u64-shr q 32))
+           (rl (u64-and r 4294967295)) (rh (u64-shr r 32)))
+      (values (if (fixnump ql) ql 0) (if (fixnump qh) qh 0)
+              (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
 
   ;; Signed 64-bit quotient (op 0) or remainder (op 1); the caller rules out zero divisors and overflow.
   (def divrem-s64 ((al i64) (ah i64) (bl i64) (bh i64) (op i64)) -> (values i64 i64)
@@ -176,37 +156,29 @@
               (na (neg64 rl rh))
               (t (values rl rh))))))))
 
-  ;; 64-bit shift left by k (0..63).
+  ;; 64-bit shift left by k (0..63) via hardware u64-shl.
   (def shl64 ((lo i64) (hi i64) (k i64)) -> (values i64 i64)
-    (cond
-      ((fx= k 0) (values lo hi))
-      ((fx< k 32)
-       (values (fxand (fxshl lo k) 4294967295) (fxand (fxor (fxshl hi k) (fxshr lo (fx- 32 k))) 4294967295)))
-      (t (values 0 (fxand (fxshl lo (fx- k 32)) 4294967295)))))
+    (let* ((u (u64-shl (u64-or lo (u64-shl hi 32)) k))
+           (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
+      (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
 
-  ;; 64-bit logical shift right by k (0..63).
+  ;; 64-bit logical shift right by k (0..63) via hardware u64-shr.
   (def shr-u64 ((lo i64) (hi i64) (k i64)) -> (values i64 i64)
-    (cond
-      ((fx= k 0) (values lo hi))
-      ((fx< k 32) (values (fxand (fxor (fxshr lo k) (fxshl hi (fx- 32 k))) 4294967295) (fxshr hi k)))
-      (t (values (fxshr hi (fx- k 32)) 0))))
+    (let* ((u (u64-shr (u64-or lo (u64-shl hi 32)) k))
+           (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
+      (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
 
-  ;; 64-bit arithmetic shift right by k (0..63).
+  ;; 64-bit arithmetic shift right by k (0..63) via hardware u64-sar.
   (def shr-s64 ((lo i64) (hi i64) (k i64)) -> (values i64 i64)
-    (cond
-      ((fx= k 0) (values lo hi))
-      ((fx< k 32)
-       (values (fxand (fxor (fxshr lo k) (fxshl hi (fx- 32 k))) 4294967295) (fxand (fxshr (s32 hi) k) 4294967295)))
-      (t (values (fxand (fxshr (s32 hi) (fx- k 32)) 4294967295) (if (fx>= hi 2147483648) 4294967295 0)))))
+    (let* ((u (u64-sar (u64-or lo (u64-shl hi 32)) k))
+           (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
+      (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
 
-  ;; 64-bit rotate left by k (masked to 0..63).
+  ;; 64-bit rotate left by k (masked to 0..63) via hardware u64-rotl.
   (def rotl64 ((lo i64) (hi i64) (k0 i64)) -> (values i64 i64)
-    (let ((k (fxand k0 63)))
-      (if (fx= k 0)
-        (values lo hi)
-        (bind ((al i64) (ah i64)) (shl64 lo hi k)
-          (bind ((bl i64) (bh i64)) (shr-u64 lo hi (fx- 64 k))
-            (values (fxor al bl) (fxor ah bh)))))))
+    (let* ((u (u64-rotl (u64-or lo (u64-shl hi 32)) k0))
+           (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
+      (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
 
   ;; True when the unsigned pair (al, ah) is below (bl, bh).
   (def ltu64 ((al i64) (ah i64) (bl i64) (bh i64)) -> bool

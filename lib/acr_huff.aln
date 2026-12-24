@@ -144,7 +144,7 @@
 
   ;; Pass 2: upgrade 1-symbol LUT entries into 2-symbol entries (sym1 | (sym2<<8) | ((l1+l2)<<16) | (2<<20) | (l1<<22)).
   ;; Keeping l1 in bits 22..25 allows exact 1-symbol drain on short 1..2-byte tails without falling back to the 1-bit trie.
-  (def- huff-lut-pass2 ((codes &i64-vec) (lens (vec i64)) (s1 i64) (s2 i64) (dst !i32-vec)) -> i32-vec
+  (def- huff-lut-pass2 ((codes &i64-vec) (lens (vec i64)) (s1 i64) (s2 i64) (dst !i32-vec)) -> !i32-vec
     (cond
       ((fx>= s1 256) dst)
       ((fx>= s2 256) (huff-lut-pass2 codes lens (fx+ s1 1) 0 dst))
@@ -161,6 +161,22 @@
                       (val (fxor s1 (fxor (fxshl s2 8) (fxor (fxshl tl 16) (fxor 2097152 (fxshl l1 22)))))))
                  (huff-lut-pass2 codes lens s1 (fx+ s2 1)
                    (huff-lut-fill-range dst lo (fx- (fx+ lo (fxshl 1 sh)) 1) val))))))))))
+
+  ;; Prefix sums of counts[13..30] into lbase[13..30] starting at offset 4096 inside the extended LUT.
+  (def- huff-long-bases ((counts &i64-vec) (bl i64) (off i64) (dst !i64-vec)) -> i64-vec
+    (if (fx> bl 30) dst
+      (huff-long-bases counts (fx+ bl 1) (fx+ off (i64-vec-ref counts bl)) (i64-vec-set dst bl off))))
+
+  ;; Pass 3: populate lut[4096..4268] with all 173 canonical >=13-bit symbols as sym | (bl << 8) for O(1) long decode.
+  (def- huff-lut-pass3 ((codes &i64-vec) (lens (vec i64)) (first-c &i64-vec) (lbase &i64-vec) (s i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= s 257)
+      dst
+      (let ((bl (at lens s)))
+        (if (fx< bl 13)
+          (huff-lut-pass3 codes lens first-c lbase (fx+ s 1) dst)
+          (let ((idx (fx+ (i64-vec-ref lbase bl) (fx- (i64-vec-ref codes s) (i64-vec-ref first-c bl)))))
+            (huff-lut-pass3 codes lens first-c lbase (fx+ s 1)
+              (i32-vec-set dst idx (fxor s (fxshl bl 8)))))))))
 
   ;; Populate 2048-byte str encode table: enc[8*b..8*b+7] = code | (len << 32) (1 bytes-u64-at load/byte, 0 new RT helpers!).
   (def- huff-pack-enc64 ((codes &i64-vec) (lens (vec i64)) (s i64) (sb !strbuf)) -> str
@@ -185,14 +201,19 @@
               0 0 (fx+ (i64-vec-ref codes 0) 0) (fx- (at lens 0) 1) 1 256)
         (HuffTab codes lens left right syms (i32-vec-make 0 0) ""))))
 
-  ;; Build the complete RFC 7541 Appendix B Huffman table (canonical codes + 520-node trie + 12-bit 2-sym LUT + packed u64 enc).
+  ;; Build the complete RFC 7541 Appendix B Huffman table (codes + 520-node trie + 4269-entry 12-bit/canonical LUT + enc).
   (def acr-huff-build-table () -> HuffTable
-    (bind ((codes i64-vec) (lens (vec i64))) (huff-build-codes)
+    (let* ((lens (huff-bitlens-vec))
+           (counts (huff-count-lens lens 0 (i64-vec-make 32 0)))
+           (first-c (huff-next-codes counts 1 0 (i64-vec-make 32 0)))
+           (codes (huff-assign-codes lens (huff-next-codes counts 1 0 (i64-vec-make 32 0)) 0 (i64-vec-make 257 0)))
+           (lbase (huff-long-bases counts 13 4096 (i64-vec-make 32 0))))
       (bind ((left i64-vec) (right i64-vec) (syms i64-vec))
             (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1)
               0 0 (fx+ (i64-vec-ref codes 0) 0) (fx- (at lens 0) 1) 1 256)
-        (let* (((lut0 !i32-vec) (huff-lut-pass1 codes lens 0 (i32-vec-make 4096 0)))
-               (lut (huff-lut-pass2 codes lens 0 0 lut0))
+        (let* (((lut0 !i32-vec) (huff-lut-pass1 codes lens 0 (i32-vec-make 4269 0)))
+               ((lut1 !i32-vec) (huff-lut-pass2 codes lens 0 0 lut0))
+               (lut (huff-lut-pass3 codes lens first-c lbase 0 lut1))
                (enc (huff-pack-enc64 codes lens 0 (strbuf-new 2048))))
           (HuffTab codes lens left right syms lut enc)))))
 
@@ -310,25 +331,46 @@
     (bind ((codes i64-vec) (lens (vec i64))) (huff-build-codes)
       (huff-encode-loop s 0 (len s) codes lens 0 0 (strbuf-new (len s)))))
 
-  ;; Decode one rare >= 13-bit symbol bit-by-bit in the binary trie, returning packed (np << 11) | (nb << 8) | sym on valid
-  ;; byte symbol 0..255, or -1 on EOF/EOS/invalid codeword so caller hands off to huff-decode-tail for exact error/padding.
-  (def- huff-trie-1sym ((s str) (pos i64) (boff i64) (end i64) (node i64)
-                        (left i64-vec) (right i64-vec) (syms i64-vec) (tlen i64)) -> i64
-    (if (fx>= pos end)
+  ;; O(1) 4-comparison canonical RFC 7541 decode for any >=13-bit symbol directly from top 30 bits of w0 in register!
+  ;; Returns packed sym | (bitlen << 8) for valid byte symbols 0..255, or -1 on EOS (0x3fffffff) / out-of-range.
+  (def- huff-decode-long ((c30 i64) (lut i32-vec)) -> i64
+    (if (or (fx< c30 1072693248) (fx>= c30 1073741823))
       -1
-      (let* ((b (fxand (fxshr (byte s pos) (fx- 7 boff)) 1))
-             (nx (fx+ (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node)) 0))
-             (np (if (fx= boff 7) (fx+ pos 1) pos))
-             (nb (if (fx= boff 7) 0 (fx+ boff 1))))
-        (if (or (fx< nx 0) (fx>= nx tlen))
-          -1
-          (let ((sym (fx+ (i64-vec-ref syms nx) 0)))
-            (cond
-              ((fx< sym 0) (huff-trie-1sym s np nb end nx left right syms tlen))
-              ((fx<= sym 255) (fxor (fxshl np 11) (fxor (fxshl nb 8) sym)))
-              (t -1)))))))
+      (let ((idx
+              (cond
+                ((fx< c30 1073736704)
+                 (cond
+                   ((fx< c30 1073709056)
+                    (cond
+                      ((fx< c30 1073479680)
+                       (fx+ 4096 (fxshr (fx- c30 1072693248) 17)))
+                      ((fx< c30 1073610752)
+                       (fx+ 4102 (fxshr (fx- c30 1073479680) 16)))
+                      (t (fx+ 4104 (fxshr (fx- c30 1073610752) 15)))))
+                   ((fx< c30 1073723392)
+                    (if (fx< c30 1073715200)
+                      (fx+ 4107 (fxshr (fx- c30 1073709056) 11))
+                      (fx+ 4110 (fxshr (fx- c30 1073715200) 10))))
+                   ((fx< c30 1073730048)
+                    (fx+ 4118 (fxshr (fx- c30 1073723392) 9)))
+                   (t (fx+ 4131 (fxshr (fx- c30 1073730048) 8)))))
+                ((fx< c30 1073741312)
+                 (cond
+                   ((fx< c30 1073740416)
+                    (fx+ 4157 (fxshr (fx- c30 1073736704) 7)))
+                   ((fx< c30 1073741184)
+                    (fx+ 4186 (fxshr (fx- c30 1073740416) 6)))
+                   (t (fx+ 4198 (fxshr (fx- c30 1073741184) 5)))))
+                ((fx< c30 1073741704)
+                 (if (fx< c30 1073741552)
+                   (fx+ 4202 (fxshr (fx- c30 1073741312) 4))
+                   (fx+ 4217 (fxshr (fx- c30 1073741552) 3))))
+                ((fx< c30 1073741820)
+                 (fx+ 4236 (fxshr (fx- c30 1073741704) 2)))
+                (t (fx+ 4265 (fx- c30 1073741820))))))
+        (i32-vec-ref lut idx))))
 
-  ;; Hand off from packed pboff=(pos<<3)|boff to exact 1-bit trie decoder using ht (keeps hot LUT loop to 7 params!).
+  ;; Hand off from packed pboff=(pos<<3)|boff to exact 1-bit trie decoder using ht (keeps hot LUT loop to 6 params!).
   (def- huff-decode-tail-ht ((sb !strbuf) (s str) (pboff i64) (end i64) (ht HuffTable) (rem i64)) -> (res/Result str str)
     (match ht
       ((HuffTab _ _ left right syms _ _)
@@ -339,13 +381,6 @@
   ;; Zero-copy in-place strbuf freeze wrapper (isolates sb from fallback calls so xa-air-sbf-fn keeps rt_fbip_strbuf_to_str!).
   (def- huff-finish-ok ((sb !strbuf)) -> (res/Result str str)
     (res/Ok (strbuf-to-str sb)))
-
-  ;; Unpack ht and decode one rare >= 13-bit symbol via huff-trie-1sym, returning packed (np<<11)|(nb<<8)|sym or -1.
-  ;; Keeps match ht out of huff-decode-lut12 without mutual tail recursion so Wasm32 --wasm-no-tail-call stays O(1) stack!
-  (def- huff-trie-1sym-ht ((ht HuffTable) (s str) (pos i64) (boff i64) (end i64)) -> i64
-    (match ht
-      ((HuffTab _ _ left right syms _ _)
-       (huff-trie-1sym s pos boff end 0 left right syms (i64-vec-len left)))))
 
   ;; Drain final 0..7 bytes (including 1..2-byte tails and exact RFC 7541 all-1s EOS padding) using the 12-bit LUT;
   ;; falls back to huff-decode-tail-ht only on >=13-bit tail symbols, EOS, invalid padding, or budget exhaustion.
@@ -418,10 +453,11 @@
                (huff-decode-lut12 (huff-push-4to7! sb p3 d3) s
                  (fx+ pboff (fx+ (fx+ c0 c1) (fx+ c2 c3))) (fx- endrem (fxshl d3 29)) lut ht)))
             ((fx= e0 0)
-             (let ((pk (huff-trie-1sym-ht ht s pos (fxand pboff 7) end)))
-               (if (fx< pk 0)
+             (let* ((c30 (u64->i64 (u64-and (u64-shr w0 34) 1073741823)))
+                    (el (huff-decode-long (if (fixnump c30) c30 0) lut)))
+               (if (fx< el 0)
                  (huff-decode-tail-ht sb s pboff end ht (fxshr endrem 29))
-                 (huff-decode-lut12 (strbuf-push-byte! sb (fxand pk 255)) s (fxshr pk 8)
+                 (huff-decode-lut12 (strbuf-push-byte! sb (fxand el 255)) s (fx+ pboff (fxshr el 8))
                    (fx- endrem 536870912) lut ht))))
             (t
              (let ((n0 (fxand (fxshr e0 20) 3)))
@@ -473,7 +509,7 @@
                    (raw-len (fx- end start))
                    (est-cap (fx+ raw-len (fxshr raw-len 1)))
                    (init-cap (if (fx< est-cap eff-lim) est-cap eff-lim)))
-              (if (and (fx= (i32-vec-len lut) 4096) (fx<= end 536870911))
+              (if (and (fx= (i32-vec-len lut) 4269) (fx<= end 536870911))
                 (huff-decode-lut12 (strbuf-new init-cap) s (fxshl start 3) (fxor end (fxshl eff-lim 29)) lut ht)
                 (huff-decode-loop s start end 0 -1 0 0 t left right syms tlen
                   (strbuf-new (if (fx< raw-len eff-lim) raw-len eff-lim)) 0 eff-lim)))))))))

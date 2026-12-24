@@ -236,7 +236,7 @@
   (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister
     (make-lwwregister val ts replica))
 
-  ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically.
+  ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically (single scan on equal replica!).
   (def- lww-lt ((a LWWRegister) (b LWWRegister)) -> bool
     (let ((ta (lwwregister-ts a))
           (tb (lwwregister-ts b)))
@@ -246,10 +246,9 @@
         (t
          (let ((ra (lwwregister-replica a))
                (rb (lwwregister-replica b)))
-           (cond
-             ((str-lt ra rb) t)
-             ((str-lt rb ra) nil)
-             (t (str-lt (lwwregister-val a) (lwwregister-val b)))))))))
+           (if (or (eq ra rb) (equal ra rb))
+             (str-lt (lwwregister-val a) (lwwregister-val b))
+             (str-lt ra rb)))))))
 
   ;; Semilattice join of two LWW-Registers using deterministic (ts, replica, val) ordering.
   (def lww-merge ((a LWWRegister) (b LWWRegister)) -> LWWRegister
@@ -528,30 +527,66 @@
           (dedup-sorted-prep (cdr xs) prev-key acc)
           (dedup-sorted-prep (cdr xs) k (cons p acc))))))
 
-  ;; Canonical MV entry set: zero-sort 2-entry fast path, else precompute keys/summaries once, sort, dedup, and filter maximal.
+  ;; Count positive (> 0) components in vector clock vc once (treats absent and explicit 0 identically).
+  (def- vc-pos-count ((vc (map str i64))) -> i64
+    (map-fold (lambda ((c i64) (_k str) (v i64)) -> i64 (if (fx> v 0) (fx+ c 1) c)) 0 vc))
+
+  ;; Zero-alloc direct vector-clock strict dominance check a < b given precomputed bpos = vc-pos-count(b) (single fold over a!).
+  ;; Packs (apos << 2) | strict_bit in accumulator st (-1 on any v > b[k]); if a <= b then P(a) subset P(b) so strict iff strict_bit==1 or apos < bpos.
+  (def- vc-strictly-lt-cnt ((a (map str i64)) (b (map str i64)) (bpos i64)) -> bool
+    (let ((st (map-fold
+                (lambda ((s i64) (k str) (v i64)) -> i64
+                  (if (or (fx< s 0) (fx<= v 0))
+                    s
+                    (let ((bv (get-or b k 0)))
+                      (cond ((fx> v bv) -1) ((fx< v bv) (fxor (fx+ s 4) 1)) (t (fx+ s 4))))))
+                0 a)))
+      (and (fx>= st 0) (or (fx= (fxand st 1) 1) (fx< (fxshr st 2) bpos)))))
+
+  ;; True iff every MVEntry in xs is strictly causally dominated by target clock b (bpos computed once: O(|b| + sum |xs_i|)!).
+  (def- all-vc-lt-loop ((xs (list MVEntry)) (b (map str i64)) (bpos i64)) -> bool
+    (if (null xs)
+      t
+      (and (vc-strictly-lt-cnt (mventry-vc (car xs)) b bpos) (all-vc-lt-loop (cdr xs) b bpos))))
+
+  ;; Check whether every MVEntry in xs is strictly causally dominated by hi, counting hi's positive components once.
+  (def- all-vc-lt-entry ((xs (list MVEntry)) (hi MVEntry)) -> bool
+    (let ((b (mventry-vc hi)))
+      (all-vc-lt-loop xs b (vc-pos-count b))))
+
+  ;; Canonical MV entry set: zero-alloc causal-dominance check before canonical-key prep on 2-entry sets, else sort+dedup+max.
   (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
       ((null (cddr xs))
-       (let* ((p0 (prep-mventry (car xs)))
-              (p1 (prep-mventry (cadr xs)))
-              (k0 (mvprep-key p0))
-              (k1 (mvprep-key p1)))
+       (let* ((e0 (car xs)) (e1 (cadr xs)) (vc0 (mventry-vc e0)) (vc1 (mventry-vc e1)))
          (cond
-           ((equal k0 k1) (list (mvprep-entry p0)))
-           ((prep-vc-lt p0 p1) (list (mvprep-entry p1)))
-           ((prep-vc-lt p1 p0) (list (mvprep-entry p0)))
-           ((str-lt k1 k0) (list (mvprep-entry p1) (mvprep-entry p0)))
-           (t (list (mvprep-entry p0) (mvprep-entry p1))))))
+           ((vc-strictly-lt-cnt vc0 vc1 (vc-pos-count vc1)) (list e1))
+           ((vc-strictly-lt-cnt vc1 vc0 (vc-pos-count vc0)) (list e0))
+           (t
+            (let* ((p0 (prep-mventry e0))
+                   (p1 (prep-mventry e1))
+                   (k0 (mvprep-key p0))
+                   (k1 (mvprep-key p1)))
+              (cond
+                ((equal k0 k1) (list e0))
+                ((str-lt k1 k0) (list e1 e0))
+                (t (list e0 e1))))))))
       (t
        (let* ((sorted (msort-prep-all (msort-prep-init xs nil)))
               (uniq (dedup-sorted-prep sorted nil nil))
               (maxed (filter-maximal-prep uniq uniq nil)))
          (rev-append-mv maxed nil)))))
 
-  ;; Semilattice join of two MV-Registers: maximal undominated (vc, val) entries, sorted and deduplicated.
+  ;; Semilattice join of two MV-Registers: empty/eq/singleton causal-overwrite fast paths, else canonical maximal antichain.
   (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister
-    (make-mvregister (mv-normalize (append-mventries (mvregister-entries a) (mvregister-entries b)))))
+    (let ((ea (mvregister-entries a)) (eb (mvregister-entries b)))
+      (cond
+        ((or (eq a b) (null eb)) a)
+        ((null ea) b)
+        ((and (null (cdr eb)) (all-vc-lt-entry ea (car eb))) b)
+        ((and (null (cdr ea)) (all-vc-lt-entry eb (car ea))) a)
+        (t (make-mvregister (mv-normalize (append-mventries ea eb)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Pure Wire Serialization & Deserialization (Single-!strbuf & Zero-Box)

@@ -1588,7 +1588,7 @@
            (wn (string-length w))
            (p (common-prefix-len chunk w 0 (if (fx< cn wn) cn wn)))
            (s (common-suffix-len w wn chunk cn 0 (fx- (if (fx< cn wn) cn wn) p)))
-           (rl-end (string-find w "\r\n" 0))
+           (rl-end (bytes-find-byte w 0 13))
            (pos (field-line-start w (fx+ rl-end 2) p))
            (eol (bytes-find-byte w pos 13))
            (colon (if (fx> eol pos) (bytes-find-byte-in w pos eol 58) -1))
@@ -1611,7 +1611,7 @@
                        (nhdrs (map-put hdrs k val))
                        (nreq (map-put req ':headers (if (fx= 0 1) (get req ':headers) nhdrs)))
                        (pre (sub chunk 0 pre-end))
-                       (suf (sub chunk nel cn))
+                       (suf (sub w eol wn))
                        (nmemo (vec pre suf pre-end (fx- cn nel) k)))
                   (values 2 nreq nhdrs nmemo)))))))))
 
