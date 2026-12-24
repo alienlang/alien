@@ -5,19 +5,22 @@
 
 (module db.jsonb
   (export
-    Jsonb make-jsonb jsonb-p jsonb-raw f64-i64-integral? int-f64-bytes
-    jsonb-parse jsonb-to-json jsonb-type
-    jsonb-to-u8-vec jsonb-from-u8-vec jsonb-from-raw
-    jsonb-get jsonb-get-idx jsonb-get-text jsonb-get-path jsonb-get-path-text
-    jsonb-contains? jsonb-has-key? jsonb-has-any-key? jsonb-has-all-keys?
-    jsonb-set jsonb-delete-key jsonb-delete-path
-    JsonbExprIdx jsonb-expr-idx-build jsonb-expr-idx-put jsonb-expr-idx-del
+    Jsonb make-jsonb jsonb-p jsonb-raw f64-i64-integral? int-f64-bytes jsonb-parse jsonb-to-json jsonb-type
+    jsonb-to-u8-vec jsonb-from-u8-vec jsonb-from-raw jsonb-get jsonb-get-idx jsonb-get-text jsonb-get-path
+    jsonb-get-path-text jsonb-contains? jsonb-has-key? jsonb-has-any-key? jsonb-has-all-keys? jsonb-set
+    jsonb-delete-key jsonb-delete-path JsonbExprIdx jsonb-expr-idx-build jsonb-expr-idx-put jsonb-expr-idx-del
     jsonb-expr-idx-lookup jsonb-expr-idx-range)
 
   (import result :as res)
   (import db.types :as dbt)
   (import db.btree :as bt)
   (import internal_util :as _iu)
+
+  ;; Sequence Result bindings, returning the first Err unchanged.
+  (defmacro try-ok (bs body)
+    (if (null bs) body
+      `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
+
 
   ;; == 0. Constants, Binary Helpers & Utility Functions ==
 
@@ -140,9 +143,8 @@
         ((or (not (fx= (byte s 5) 0)) (not (fx= (byte s 6) 0)) (not (fx= (byte s 7) 0)))
          (res/Err (dbt/DbErrCorruptCkpt "ajnb: non-zero reserved header bytes")))
         (t
-         (match (validate-node s (AJNB-ROOT) n 0)
-           ((res/Err e) (res/Err e))
-           ((res/Ok end) (if (fx= end n) (res/Ok (make-jsonb s)) (res/Err (dbt/DbErrCorruptCkpt "ajnb: trailing bytes")))))))))
+         (try-ok ((end (validate-node s (AJNB-ROOT) n 0)))
+           (if (fx= end n) (res/Ok (make-jsonb s)) (res/Err (dbt/DbErrCorruptCkpt "ajnb: trailing bytes"))))))))
 
   ;; True when byte b is a UTF-8 continuation byte (0x80..0xBF).
   (def- utf8-cont? ((b i64)) -> bool (fx= (fxand b 192) 128))
@@ -191,8 +193,7 @@
              (cond
                ((fx> klen (fx- en kbody)) (res/Err (dbt/DbErrCorruptCkpt "ajnb: object key truncated")))
                ((not (valid-utf8? s kbody kend)) (res/Err (dbt/DbErrCorruptCkpt "ajnb: invalid utf8 object key")))
-               ((and (fx> j 0)
-                     (not (fx< (str-cmp-loop s prev-ko (fx+ prev-ko prev-kl) s kbody kend) 0)))
+               ((and (fx> j 0) (not (fx< (str-cmp-loop s prev-ko (fx+ prev-ko prev-kl) s kbody kend) 0)))
                 (res/Err (dbt/DbErrCorruptCkpt "ajnb: object keys not strictly sorted")))
                (t (validate-obj-keys s off kend en (fx+ j 1) cnt kbody klen)))))))))
 
@@ -254,11 +255,9 @@
                 (cond
                   ((or (fx< tlen 9) (fx> tlen (fx- lim cur))) (res/Err (dbt/DbErrCorruptCkpt "ajnb: bad object length")))
                   ((fx> cnt (fxshr (fx- tlen 9) 3)) (res/Err (dbt/DbErrCorruptCkpt "ajnb: object count exceeds payload")))
-                  (t (match (validate-obj-keys s cur (fx+ cur (fx+ 9 (fxshl cnt 3))) (fx+ cur tlen) 0 cnt 0 0)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok vals-start)
-                        (validate-loop s 1 vals-start lim depth
-                          (cons (make-valframe t cur (fx+ cur tlen) 0 cnt depth) ks)))))))))
+                  (t (try-ok ((vals-start (validate-obj-keys s cur (fx+ cur (fx+ 9 (fxshl cnt 3))) (fx+ cur tlen) 0 cnt 0 0)))
+                       (validate-loop s 1 vals-start lim depth
+                          (cons (make-valframe t cur (fx+ cur tlen) 0 cnt depth) ks))))))))
            (t (res/Err (dbt/DbErrCorruptCkpt "ajnb: invalid tag"))))))))
 
   ;; Validate an AJNB node at offset off within [off, lim) in O(1) stack, returning end offset.
@@ -500,9 +499,7 @@
                       (cond
                         ((fx< cp 0) (res/Err (dbt/DbErrSql "jsonb: invalid \\u escape")))
                         ((and (fx>= cp 55296) (fx<= cp 56319))
-                         (if (and (fx<= (fx+ j 11) n)
-                                  (fx= (byte s (fx+ j 5)) 92)
-                                  (fx= (byte s (fx+ j 6)) 117))
+                         (if (and (fx<= (fx+ j 11) n) (fx= (byte s (fx+ j 5)) 92) (fx= (byte s (fx+ j 6)) 117))
                            (let ((lo (parse-hex4 s (fx+ j 7) n)))
                              (if (and (fx>= lo 56320) (fx<= lo 57343))
                                (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
@@ -528,12 +525,10 @@
              (res/Err (dbt/DbErrSql "jsonb: invalid UTF-8 in string")))))
         ((fx= en -1) (res/Err (dbt/DbErrSql "jsonb: unterminated string")))
         (t
-         (match (parse-str-esc s st n (strbuf-new 32))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (if (valid-utf8? (car pr) 0 (len (car pr)))
+         (try-ok ((pr (parse-str-esc s st n (strbuf-new 32))))
+           (if (valid-utf8? (car pr) 0 (len (car pr)))
               (res/Ok pr)
-              (res/Err (dbt/DbErrSql "jsonb: invalid UTF-8 in string")))))))))
+              (res/Err (dbt/DbErrSql "jsonb: invalid UTF-8 in string"))))))))
 
   ;; True when byte b is an ASCII decimal digit ('0'..'9').
   (def- ascii-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
@@ -594,17 +589,15 @@
   ;; Parse a JSON number starting at i; returns Ok(encoded-node . next-pos). Integers keep their exact value
   ;; over the whole signed 64-bit range; only fractions, exponents and wider integers become f64.
   (def- parse-json-num ((s str) (i i64) (n i64)) -> (res/Result (pair str i64) dbt/DbErr)
-    (match (scan-num-strict s i n)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (let* ((en (car pr)) (is-flt? (cdr pr)) (tok (sub s i en)))
+    (try-ok ((pr (scan-num-strict s i n)))
+      (let* ((en (car pr)) (is-flt? (cdr pr)) (tok (sub s i en)))
          (cond
            (is-flt? (f64-num-node tok en))
            ((fx> (fx- en i) 17)
             (let ((wide (wide-int-node tok))) (if (fx> (len wide) 0) (res/Ok (cons wide en)) (f64-num-node tok en))))
            (t
             (let* ((neg? (fx= (byte s i) 45)) (dstart (if neg? (fx+ i 1) i)) (mag (parse-i64-digits s dstart en 0)))
-              (res/Ok (cons (enc-i64 (if neg? (fx- 0 mag) mag)) en)))))))))
+              (res/Ok (cons (enc-i64 (if neg? (fx- 0 mag) mag)) en))))))))
 
   ;; Continuation frames for O(1)-stack JSON parsing on Wasm32 --wasm-no-tail-call.
   (data ParseK (PKArr (depth i64) (acc (list str))) (PKObj (depth i64) (key str) (acc (list (pair str str)))))
@@ -615,13 +608,11 @@
       ((fx>= p n) (res/Err (dbt/DbErrSql "jsonb: unterminated object")))
       ((not (fx= (byte s p) 34)) (res/Err (dbt/DbErrSql "jsonb: expected string key")))
       (t
-       (match (parse-json-str s p n)
-         ((res/Err e) (res/Err e))
-         ((res/Ok kpr)
-          (let ((c (skip-ws s (cdr kpr) n)))
+       (try-ok ((kpr (parse-json-str s p n)))
+         (let ((c (skip-ws s (cdr kpr) n)))
             (if (or (fx>= c n) (not (fx= (byte s c) 58)))
               (res/Err (dbt/DbErrSql "jsonb: expected ':'"))
-              (res/Ok (cons (car kpr) (fx+ c 1))))))))))
+              (res/Ok (cons (car kpr) (fx+ c 1)))))))))
 
   ;; Strictly self-tail-recursive JSON parser (mode 0=parse value at i, mode 1=deliver val at i to ks).
   (def- parse-json-loop ((s str) (n i64) (mode i64) (i i64) (depth i64) (val str) (ks (list ParseK))) -> (res/Result (pair str i64) dbt/DbErr)
@@ -647,10 +638,8 @@
                   ((fx>= q n) (res/Err (dbt/DbErrSql "jsonb: unterminated object")))
                   ((fx= (byte s q) 125) (parse-json-loop s n 1 (fx+ q 1) d0 (enc-object (reverse acc1)) rest))
                   ((fx= (byte s q) 44)
-                   (match (parse-obj-key-colon s (skip-ws s (fx+ q 1) n) n)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok kpr)
-                      (parse-json-loop s n 0 (cdr kpr) (fx+ d0 1) "" (cons (PKObj d0 (car kpr) acc1) rest)))))
+                   (try-ok ((kpr (parse-obj-key-colon s (skip-ws s (fx+ q 1) n) n)))
+                     (parse-json-loop s n 0 (cdr kpr) (fx+ d0 1) "" (cons (PKObj d0 (car kpr) acc1) rest))))
                   (t (res/Err (dbt/DbErrSql "jsonb: expected ',' or '}'")))))) ))))
       ((fx> depth 128) (res/Err (dbt/DbErrSql "jsonb: nesting depth exceeded")))
       (t
@@ -664,10 +653,8 @@
                   (cond
                     ((fx>= p2 n) (res/Err (dbt/DbErrSql "jsonb: unterminated object")))
                     ((fx= (byte s p2) 125) (parse-json-loop s n 1 (fx+ p2 1) depth (enc-object nil) ks))
-                    (t (match (parse-obj-key-colon s p2 n)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok kpr)
-                          (parse-json-loop s n 0 (cdr kpr) (fx+ depth 1) "" (cons (PKObj depth (car kpr) nil) ks))))))))
+                    (t (try-ok ((kpr (parse-obj-key-colon s p2 n)))
+                         (parse-json-loop s n 0 (cdr kpr) (fx+ depth 1) "" (cons (PKObj depth (car kpr) nil) ks)))))))
                ((fx= b 91)
                 (let ((p2 (skip-ws s (fx+ p 1) n)))
                   (cond
@@ -675,17 +662,13 @@
                     ((fx= (byte s p2) 93) (parse-json-loop s n 1 (fx+ p2 1) depth (enc-array nil) ks))
                     (t (parse-json-loop s n 0 p2 (fx+ depth 1) "" (cons (PKArr depth nil) ks))))))
                ((fx= b 34)
-                (match (parse-json-str s p n)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok pr) (parse-json-loop s n 1 (cdr pr) depth (enc-str (car pr)) ks))))
+                (try-ok ((pr (parse-json-str s p n))) (parse-json-loop s n 1 (cdr pr) depth (enc-str (car pr)) ks)))
                ((and (fx= b 110) (string-eq-at s p "null")) (parse-json-loop s n 1 (fx+ p 4) depth (enc-null) ks))
                ((and (fx= b 116) (string-eq-at s p "true")) (parse-json-loop s n 1 (fx+ p 4) depth (enc-bool t) ks))
                ((and (fx= b 102) (string-eq-at s p "false"))
                 (parse-json-loop s n 1 (fx+ p 5) depth (enc-bool nil) ks))
                ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
-                (match (parse-json-num s p n)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok pr) (parse-json-loop s n 1 (cdr pr) depth (car pr) ks))))
+                (try-ok ((pr (parse-json-num s p n))) (parse-json-loop s n 1 (cdr pr) depth (car pr) ks)))
                (t (res/Err (dbt/DbErrSql "jsonb: unexpected token"))))))))))
 
   ;; Parse one JSON value at offset i in O(1) stack; returns Ok(encoded-node . next-pos).
@@ -697,13 +680,9 @@
     (let ((n (len text)))
       (if (not (valid-utf8? text 0 n))
         (res/Err (dbt/DbErrSql "jsonb: invalid utf8 input"))
-        (match (parse-json-val text 0 n 0)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr)
-           (let ((end (skip-ws text (cdr pr) n)))
-             (if (fx= end n)
-               (res/Ok (wrap-node (car pr)))
-               (res/Err (dbt/DbErrSql "jsonb: trailing characters")))))))))
+        (try-ok ((pr (parse-json-val text 0 n 0)))
+          (let ((end (skip-ws text (cdr pr) n)))
+             (if (fx= end n) (res/Ok (wrap-node (car pr))) (res/Err (dbt/DbErrSql "jsonb: trailing characters"))))))))
 
   ;; == 3. Canonical JSON Renderer ==
 
@@ -1274,9 +1253,7 @@
         (let ((new-node (sub ns (AJNB-ROOT) (len ns))))
           (if (fx> (fx+ (len path) (node-depth ns (AJNB-ROOT))) 128)
             (res/Err (dbt/DbErrSql "jsonb-set: nesting depth exceeded"))
-            (match (set-path-loop js (AJNB-ROOT) path new-node nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok updated) (res/Ok (wrap-node updated)))))))))
+            (try-ok ((updated (set-path-loop js (AJNB-ROOT) path new-node nil))) (res/Ok (wrap-node updated))))))))
 
   ;; Immutably delete top-level key from object j (no-op if not an object, key absent, or forged root).
   (def jsonb-delete-key ((j Jsonb) (key str)) -> Jsonb

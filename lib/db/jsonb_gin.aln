@@ -238,8 +238,7 @@
 
   ;; GIN-style inverted path index over a vector of jb/Jsonb documents.
   (struct JsonbGinIdx
-    (n-docs i64)
-    (docs (vec jb/Jsonb))
+    (n-docs i64) (docs (vec jb/Jsonb))
     (ht-hash i64-vec)
     (ht-kid i32-vec)
     (ht-mask i64)
@@ -916,9 +915,8 @@
              (gin-probe-exact gin h (fxand (fx+ slot 1) (jsonbginidx-ht-mask gin)) raw pk12 pmore voff))))
         (t (gin-probe-exact gin h (fxand (fx+ slot 1) (jsonbginidx-ht-mask gin)) raw pk12 pmore voff)))))
 
-  ;; Fold one resolved kid into the bit-packed driver state (bkl, k12, more).
-  ;; bkl = (best-kid + 1) | (min(best-len, 2^28-1) << 28); -1 means miss, 0 means empty.
-  ;; k12 = (k1 + 1) | ((k2 + 1) << 28) | (has-array << 56).
+  ;; Fold one resolved kid into the bit-packed driver state (bkl, k12, more). bkl = (best-kid + 1) | (min(best-len,
+  ;; 2^28-1) << 28); -1 means miss, 0 means empty. k12 = (k1 + 1) | ((k2 + 1) << 28) | (has-array << 56).
   (def- probe-fold-kid ((poff i32-vec) (kid i64) (bkl i64) (k12 i64) (more (list i64)))
       -> (values i64 i64 (list i64))
     (if (fx< kid 0)
@@ -1121,8 +1119,7 @@
 
   ;; General collision- and edit-safe containment path using hash-based posting slices and exact doc recheck.
   (def- gin-contains-general ((gin JsonbGinIdx) (needle jb/Jsonb) (raw str)) -> (list i64)
-    (let* ((hp (extract-hashes-loop raw t (HWNode (AJNB-ROOT) 2166136261 t) nil nil nil))
-           (hs0 (cdr hp))
+    (let* ((hp (extract-hashes-loop raw t (HWNode (AJNB-ROOT) 2166136261 t) nil nil nil)) (hs0 (cdr hp))
            (hs (if (and (car hp) (fx> (len hs0) 16)) (dedup-i64s hs0 (make-map) nil) hs0))
            (first (if (null hs) nil (gin-slice gin (car hs))))
            (slices (if first (resolve-gin-slices gin (cdr hs) first nil) nil)))

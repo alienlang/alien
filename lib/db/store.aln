@@ -5,29 +5,23 @@
 
 (module db.store
   (export
-    ColSegment make-colsegment colsegment-p colsegment-db-uuid colsegment-table-id
-    colsegment-snap-tx colsegment-col-idx colsegment-pks colsegment-i64s colsegment-valid
-    TableData make-tabledata tabledata-p tabledata-schema tabledata-rows tabledata-hash-idxs
-    tabledata-ord-idxs tabledata-pk-ord tabledata-col-segs
-    DbSnap make-dbsnap dbsnap-p dbsnap-db-uuid dbsnap-tx-id dbsnap-lsn dbsnap-tables dbsnap-name-to-id
-    TxnOp TxnPut TxnDel TxnSchemaReg
-    DbTxn make-dbtxn dbtxn-p dbtxn-base-snap dbtxn-staging-snap dbtxn-ops dbtxn-touched-keys
-    dbtxn-touched-tables dbtxn-lease-id dbtxn-lease-deadline
-    CommitHistEntry make-commithistentry commithistentry-tx-id commithistentry-keys
-    SnapLease make-snaplease snaplease-snap-tx snaplease-deadline-ms
-    DbEngine make-dbengine dbengine-p dbengine-snap dbengine-history dbengine-min-retained-tx
-    dbengine-leases dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows
-    db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
-    db-snap-get db-snap-put db-snap-put-direct db-snap-bulk-put-rows db-load-sorted-checkpoint-rows
-    db-snap-del db-snap-count db-snap-all-rows db-snap-all-vals
+    ColSegment make-colsegment colsegment-p colsegment-db-uuid colsegment-table-id colsegment-snap-tx
+    colsegment-col-idx colsegment-pks colsegment-i64s colsegment-valid TableData make-tabledata tabledata-p
+    tabledata-schema tabledata-rows tabledata-hash-idxs tabledata-ord-idxs tabledata-pk-ord tabledata-col-segs
+    DbSnap make-dbsnap dbsnap-p dbsnap-db-uuid dbsnap-tx-id dbsnap-lsn dbsnap-tables dbsnap-name-to-id TxnOp TxnPut
+    TxnDel TxnSchemaReg DbTxn make-dbtxn dbtxn-p dbtxn-base-snap dbtxn-staging-snap dbtxn-ops dbtxn-touched-keys
+    dbtxn-touched-tables dbtxn-lease-id dbtxn-lease-deadline CommitHistEntry make-commithistentry
+    commithistentry-tx-id commithistentry-keys SnapLease make-snaplease snaplease-snap-tx snaplease-deadline-ms
+    DbEngine make-dbengine dbengine-p dbengine-snap dbengine-history dbengine-min-retained-tx dbengine-leases
+    dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows db-empty-snap db-empty-engine db-create-table
+    db-table-by-id db-table-by-name db-snap-get db-snap-get-vals-opt db-snap-put db-snap-put-direct
+    db-snap-bulk-put-rows db-load-sorted-checkpoint-rows db-snap-del db-snap-count db-snap-all-rows db-snap-all-vals
     db-index-eq db-index-range db-index-range-after db-index-range-desc db-pk-range db-ordered-index-from-ints
-    db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
-    db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch
-    db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
-    db-snap-take-rows db-snap-batch-get db-snap-preload-fk db-snap-resolve-fk-idx
-    db-apply-txn-ops db-apply-delta-to-snap
-    db-unindexed-table-p db-schema-pk-col-idx db-txn-stage-unindexed-auto-puts
-    single-overwrite-p total-snap-rows)
+    db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge db-txn-begin db-txn-create-table
+    db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch db-exec-txn db-begin-si db-commit-si db-release-lease
+    db-prune-history db-prune-expired db-snap-take-rows db-snap-batch-get db-snap-preload-fk db-snap-resolve-fk-idx
+    db-apply-txn-ops db-apply-delta-to-snap db-unindexed-table-p db-schema-pk-col-idx
+    db-txn-stage-unindexed-auto-puts single-overwrite-p total-snap-rows)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -37,18 +31,11 @@
 
   ;; Immutable snapshot-keyed columnar projection for SIMD i64 scans and aggregations.
   (struct ColSegment
-    (db-uuid str)
-    (table-id i64)
-    (snap-tx i64)
-    (col-idx i64)
-    (pks i64-vec)
-    (i64s i64-vec)
-    (valid i64-vec))
+    (db-uuid str) (table-id i64) (snap-tx i64) (col-idx i64) (pks i64-vec) (i64s i64-vec) (valid i64-vec))
 
   ;; Persistent table state holding PK HAMT, secondary hash/ordered indexes, precomputed col positions, and ColSegments.
   (struct TableData
-    (schema dbt/TableSchema)
-    (rows (map i64 dbt/DbRow))
+    (schema dbt/TableSchema) (rows (map i64 dbt/DbRow))
     (hash-idxs (map str (map str (map i64 bool))))
     (ord-idxs (map str bt/OrdTree))
     (pk-ord bt/OrdTree)
@@ -67,9 +54,7 @@
 
   ;; Pure immutable transaction staging handle passed into deftxn bodies.
   (struct DbTxn
-    (base-snap DbSnap)
-    (staging-snap DbSnap)
-    (ops (list TxnOp))
+    (base-snap DbSnap) (staging-snap DbSnap) (ops (list TxnOp))
     (touched-keys (? (map str bool)))
     (touched-tables (? (map i64 i64)))
     (lease-id i64)
@@ -83,8 +68,7 @@
 
   ;; Complete pure database engine state tracking committed snap, SI history, leases, and fencing.
   (struct DbEngine
-    (snap DbSnap)
-    (history (list CommitHistEntry))
+    (snap DbSnap) (history (list CommitHistEntry))
     (min-retained-tx i64)
     (leases (map i64 SnapLease))
     (next-lease-id i64)
@@ -245,6 +229,11 @@
       (if (null td)
         (err-no-tbl tid)
         (let ((row (get (tabledata-rows td) pk))) (if (null row) (err-no-pk pk) (res/Ok row))))))
+
+  ;; Zero-Result-allocation primary-key lookup returning the row's value vector directly, or nil.
+  (def db-snap-get-vals-opt ((snap DbSnap) (tid i64) (pk i64)) -> (? (vec dbt/DbVal))
+    (let ((td (table-by-id-opt snap tid)))
+      (if (null td) nil (let ((row (get (tabledata-rows td) pk))) (if (null row) nil (dbt/dbrow-vals row))))))
 
   ;; Fast DbVal equality avoiding cross-module call on the common DbInt case.
   (def- fast-dbval-eq ((a dbt/DbVal) (b dbt/DbVal)) -> bool
