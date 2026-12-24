@@ -36,6 +36,17 @@
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
 
+  ;; Forward the error payload (the success type can change across a step), evaluate expr once
+  ;; and keep body in tail position.
+  (defmacro with-ok (name expr body)
+    `(match ,expr
+       ((res/Err e#) (res/Err e#))
+       ((res/Ok ,name) ,body)))
+
+  ;; Pair a record or plan error with the filesystem in effect before the attempted write.
+  (defmacro with-record (name fs expr body)
+    `(match ,expr ((res/Err e#) (res/Err (cons ,fs e#))) ((res/Ok ,name) ,body)))
+
   ;; Adapter binary record format version (storage design section 3.2).
   (def STORE-REC-VERSION () -> i64 1)
 
@@ -939,9 +950,8 @@
     (cond
       ((null files) (res/Ok fs))
       ((equal (car files) keep-fn) (sim-unlink-except-step fs nm ed (cdr files) keep-fn))
-      (t (match (sim-unlink-step fs nm ed (car files))
-           ((res/Err pr) (res/Err pr))
-           ((res/Ok f1) (sim-unlink-except-step f1 nm ed (cdr files) keep-fn))))))
+      (t (with-ok f1 (sim-unlink-step fs nm ed (car files))
+           (sim-unlink-except-step f1 nm ed (cdr files) keep-fn)))))
 
   ;; Promote pending keys matching `pref` (excluding keys in `lost`) into durable (100% tail-recursive).
   (def- flush-copy-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (lost (map str bool))
@@ -1129,10 +1139,9 @@
            (let ((clean-r (if (null ng)
                             (res/Ok (remove-garbage-eds fs nm garb))
                             (sim-destroy-name fs nm))))
-             (match clean-r
-               ((res/Err pr) (res/Err pr))
-               ((res/Ok f-cl) (sim-create-fresh f-cl nm ed mode cls heap-budget genesis-bytes log1-bytes
-                                                slot0-bytes)))))))))
+             (with-ok f-cl clean-r
+               (sim-create-fresh f-cl nm ed mode cls heap-budget genesis-bytes log1-bytes
+                                                slot0-bytes))))))))
 
   ;; Steps 4-6 of creation after name-level preflight and cleanup succeeded.
   (def- sim-create-fresh ((fs SimFs) (nm str) (ed str) (mode i64) (cls i64) (heap-budget i64)
@@ -1141,39 +1150,22 @@
     (let* ((cre (make-creationrec mode cls heap-budget ed nm))
            (mk-r (admk-encode cre))
            (mt-r (admt-encode cre)))
-      (match mk-r
-        ((res/Err e) (res/Err (cons fs e)))
-        ((res/Ok mk-b)
-         (match mt-r
-           ((res/Err e) (res/Err (cons fs e)))
-           ((res/Ok mt-b)
-            (let ((f0 (if (fx= mode (sg/DUR-MODE-NONE)) fs (sim-inc-probe fs))))
-              (match (sim-write f0 nm ed "genesis.adms" genesis-bytes)
-                ((res/Err pr) (res/Err pr))
-                ((res/Ok f1)
-                 (match (sim-write f1 nm ed "log-1.adml" log1-bytes)
-                   ((res/Err pr) (res/Err pr))
-                   ((res/Ok f2)
-                    (match (sim-write f2 nm ed "manifest.0" slot0-bytes)
-                      ((res/Err pr) (res/Err pr))
-                      ((res/Ok f3)
-                       (match (sim-flush-data f3 nm ed mode)
-                         ((res/Err pr) (res/Err pr))
-                         ((res/Ok f4)
-                          ;; Step 5: write .created + creation barrier BEFORE .stable.
-                          (match (sim-write f4 nm ed ".created" mk-b)
-                            ((res/Err pr) (res/Err pr))
-                            ((res/Ok f5)
-                             (match (sim-flush-data f5 nm ed mode)
-                               ((res/Err pr) (res/Err pr))
-                               ((res/Ok f6)
-                                ;; Step 6: write .stable (any failure after .created reports persist-failed) + flush.
-                                (match (sim-write f6 nm ed ".stable" mt-b)
-                                  ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
-                                  ((res/Ok f7)
-                                   (match (sim-flush-data f7 nm ed mode)
-                                     ((res/Err pr) (res/Err pr))
-                                     ((res/Ok f8) (res/Ok f8))))))))))))))))))))))))
+      (with-record mk-b fs mk-r
+        (with-record mt-b fs mt-r
+          (let ((f0 (if (fx= mode (sg/DUR-MODE-NONE)) fs (sim-inc-probe fs))))
+            (with-ok f1 (sim-write f0 nm ed "genesis.adms" genesis-bytes)
+              (with-ok f2 (sim-write f1 nm ed "log-1.adml" log1-bytes)
+                (with-ok f3 (sim-write f2 nm ed "manifest.0" slot0-bytes)
+                  (with-ok f4 (sim-flush-data f3 nm ed mode)
+                    ;; Step 5: write .created + creation barrier BEFORE .stable.
+                    (with-ok f5 (sim-write f4 nm ed ".created" mk-b)
+                      (with-ok f6 (sim-flush-data f5 nm ed mode)
+                        ;; Step 6: write .stable (any failure after .created reports persist-failed) + flush.
+                        (match (sim-write f6 nm ed ".stable" mt-b)
+                          ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
+                          ((res/Ok f7)
+                           (with-ok f8 (sim-flush-data f7 nm ed mode)
+                             (res/Ok f8)))))))))))))))
 
   ;; Run real `sg/admn-select` on manifest.0 and manifest.1 and verify mode, class, and heap-budget agree with rec
   ;; (storage design section 5.2 step 3).
@@ -1231,9 +1223,8 @@
                        (res/Err (cons (sim-inc-probe fs) (StoreDurabilityUnavailable))))
                       (read-only-req
                        (res/Err (cons (if is-none fs (sim-inc-probe fs)) (StoreDurabilityUnavailable))))
-                      (t (match (sim-destroy-name fs nm)
-                           ((res/Err pr) (res/Err pr))
-                           ((res/Ok f-cl) (res/Err (cons f-cl (StoreNotFound)))))))))
+                      (t (with-ok f-cl (sim-destroy-name fs nm)
+                           (res/Err (cons f-cl (StoreNotFound))))))))
                  ((EdStable rec) (sim-open-live fs nm ed rec t garb read-only-req require-writable))
                  ((EdUnstable rec) (sim-open-live fs nm ed rec nil garb read-only-req require-writable)))))))))
 
@@ -1290,25 +1281,18 @@
            (stb-rv (sim-read f1 nm ed ".stable"))
            (unlink-r (match stb-rv
                        ((ReadOk _)
-                        (match (sim-unlink-step f1 nm ed ".stable")
-                          ((res/Err pr) (res/Err pr))
-                          ((res/Ok fu) (sim-flush-data fu nm ed mode))))
+                        (with-ok fu (sim-unlink-step f1 nm ed ".stable")
+                          (sim-flush-data fu nm ed mode)))
                        (_ (res/Ok f1)))))
-      (match unlink-r
-        ((res/Err pr) (res/Err pr))
-        ((res/Ok f2)
-         (match (admt-encode rec)
-           ((res/Err e) (res/Err (cons f2 e)))
-           ((res/Ok mt-b)
-            (match (sim-write f2 nm ed ".stable" mt-b)
-              ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
-              ((res/Ok f3)
-               (match (sim-flush-data f3 nm ed mode)
-                 ((res/Err pr) (res/Err pr))
-                 ((res/Ok f4)
-                  (let* ((f5 (match wf-rv ((ReadAbsent) f4) (_ (sim-unlink f4 nm ed ".write-failed"))))
-                         (f6 (remove-garbage-eds f5 nm garb)))
-                    (res/Ok (make-simopenres f6 t nil ed)))))))))))))
+      (with-ok f2 unlink-r
+        (with-record mt-b f2 (admt-encode rec)
+          (match (sim-write f2 nm ed ".stable" mt-b)
+            ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
+            ((res/Ok f3)
+             (with-ok f4 (sim-flush-data f3 nm ed mode)
+               (let* ((f5 (match wf-rv ((ReadAbsent) f4) (_ (sim-unlink f4 nm ed ".write-failed"))))
+                      (f6 (remove-garbage-eds f5 nm garb)))
+                 (res/Ok (make-simopenres f6 t nil ed))))))))))
 
   ;; Preflight record for one non-garbage edition during name-level destruction (section 5.3 step 2).
   (struct DestPlan (ed str) (already-dest bool) (gate GateSpec))
@@ -1383,38 +1367,30 @@
           (let* ((drv (sim-read fs nm ed ".destroying"))
                  (ul-r (match drv
                          ((ReadOk _)
-                          (match (sim-unlink-step fs nm ed ".destroying")
-                            ((res/Err pr) (res/Err pr))
-                            ((res/Ok fu) (sim-flush-ed fu nm ed gm))))
+                          (with-ok fu (sim-unlink-step fs nm ed ".destroying")
+                            (sim-flush-ed fu nm ed gm)))
                          (_ (res/Ok fs)))))
-            (match ul-r
-              ((res/Err pr) (res/Err pr))
-              ((res/Ok f1)
-               (match (admd-encode (make-destroyrec gm gc ed nm))
-                 ((res/Err e) (res/Err (cons f1 e)))
-                 ((res/Ok md-b)
-                  (match (sim-write f1 nm ed ".destroying" md-b)
+            (with-ok f1 ul-r
+              (with-record md-b f1 (admd-encode (make-destroyrec gm gc ed nm))
+                (with-ok f2 (sim-write f1 nm ed ".destroying" md-b)
+                  (match (if (and (not (fx= gm (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op f2) 1))
+                           (res/Err (cons (sim-set-crash-after f2 0) (StorePersistFailed)))
+                           (match (sim-flush-ed f2 nm ed gm)
+                             ((res/Ok f3) (res/Ok f3))
+                             ((res/Err pr)
+                              (if (simfs-is-web (car pr))
+                                (res/Err (cons (sim-clear-ff (sim-unlink (car pr) nm ed ".destroying")) (cdr pr)))
+                                (res/Err (cons (sim-record-intent-quar (car pr) nm ed) (cdr pr)))))))
                     ((res/Err pr) (res/Err pr))
-                    ((res/Ok f2)
-                     (match (if (and (not (fx= gm (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op f2) 1))
-                              (res/Err (cons (sim-set-crash-after f2 0) (StorePersistFailed)))
-                              (match (sim-flush-ed f2 nm ed gm)
-                                ((res/Ok f3) (res/Ok f3))
-                                ((res/Err pr)
-                                 (if (simfs-is-web (car pr))
-                                   (res/Err (cons (sim-clear-ff (sim-unlink (car pr) nm ed ".destroying")) (cdr pr)))
-                                   (res/Err (cons (sim-record-intent-quar (car pr) nm ed) (cdr pr)))))))
-                       ((res/Err pr) (res/Err pr))
-                       ((res/Ok f3) (plans-write-intents f3 nm (cdr ps)))))))))))))))
+                    ((res/Ok f3) (plans-write-intents f3 nm (cdr ps))))))))))))
 
   ;; Crash-steppable unlink of `.created` first (when present), followed by all other entries except `.destroying`
   ;; (storage design section 5: `.created` is deleted first while `.destroying` stands).
   (def- unlink-dest-files-step ((fs SimFs) (nm str) (ed str) (files (list str)))
       -> (res/Result SimFs (pair SimFs StoreErr))
     (if (list-mem-p files ".created")
-      (match (sim-unlink-step fs nm ed ".created")
-        ((res/Err pr) (res/Err pr))
-        ((res/Ok f1) (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying")))
+      (with-ok f1 (sim-unlink-step fs nm ed ".created")
+        (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying"))
       (sim-unlink-except-step fs nm ed files ".destroying")))
 
   ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of
@@ -1429,24 +1405,15 @@
              (bar-r (if (destplan-already-dest p)
                       (sim-flush-intent fs nm ed gm)
                       (res/Ok fs))))
-        (match bar-r
-          ((res/Err pr) (res/Err pr))
-          ((res/Ok f3)
-           (match (sim-list f3 nm ed)
-             ((ListUnreadable) (res/Err (cons f3 (StorePersistFailed))))
-             ((ListOk fls)
-              (match (unlink-dest-files-step f3 nm ed fls)
-                ((res/Err pr) (res/Err pr))
-                ((res/Ok f4)
-                 (match (sim-flush-intent f4 nm ed gm)
-                   ((res/Err pr) (res/Err pr))
-                   ((res/Ok f5)
-                    (match (sim-unlink-step f5 nm ed ".destroying")
-                      ((res/Err pr) (res/Err pr))
-                      ((res/Ok f6)
-                       (match (sim-flush-ed f6 nm ed gm)
-                         ((res/Err pr) (res/Err pr))
-                         ((res/Ok f7) (plans-finish-dest f7 nm (cdr ps)))))))))))))))))
+        (with-ok f3 bar-r
+          (match (sim-list f3 nm ed)
+            ((ListUnreadable) (res/Err (cons f3 (StorePersistFailed))))
+            ((ListOk fls)
+             (with-ok f4 (unlink-dest-files-step f3 nm ed fls)
+               (with-ok f5 (sim-flush-intent f4 nm ed gm)
+                 (with-ok f6 (sim-unlink-step f5 nm ed ".destroying")
+                   (with-ok f7 (sim-flush-ed f6 nm ed gm)
+                     (plans-finish-dest f7 nm (cdr ps))))))))))))
 
   ;; Execute the name-level multi-edition destruction protocol (storage design section 5.3):
   ;; - `.write-failed` NEVER blocks destroy;
@@ -1463,23 +1430,18 @@
              (garb (cdr part)))
         (if (null ng)
           (res/Ok (remove-garbage-eds fs nm garb))
-          (match (build-dest-plans fs nm ng nil nil)
-            ((res/Err e) (res/Err (cons fs e)))
-            ((res/Ok pr-p)
-             (let* ((plans (car pr-p))
-                    (had-unr (cdr pr-p))
-                    (fp (if (plans-need-probe-p plans) (sim-inc-probe fs) fs))
-                    (cls-err (plans-check-class fp plans)))
-               (cond
-                 ((not (null cls-err)) (res/Err (cons fp cls-err)))
-                 (had-unr (res/Err (cons fp (StorePersistFailed))))
-                 (t (let ((iq-err (plans-check-intent-quar fp nm plans)))
-                      (if (not (null iq-err))
-                        (res/Err (cons fp iq-err))
-                        (match (plans-write-intents fp nm plans)
-                          ((res/Err pr) (res/Err pr))
-                          ((res/Ok f-int)
-                           (match (plans-finish-dest f-int nm plans)
-                             ((res/Err pr) (res/Err pr))
-                             ((res/Ok f-done) (res/Ok (remove-garbage-eds f-done nm garb)))))))))))))))))
+          (with-record pr-p fs (build-dest-plans fs nm ng nil nil)
+            (let* ((plans (car pr-p))
+                   (had-unr (cdr pr-p))
+                   (fp (if (plans-need-probe-p plans) (sim-inc-probe fs) fs))
+                   (cls-err (plans-check-class fp plans)))
+              (cond
+                ((not (null cls-err)) (res/Err (cons fp cls-err)))
+                (had-unr (res/Err (cons fp (StorePersistFailed))))
+                (t (let ((iq-err (plans-check-intent-quar fp nm plans)))
+                     (if (not (null iq-err))
+                       (res/Err (cons fp iq-err))
+                       (with-ok f-int (plans-write-intents fp nm plans)
+                         (with-ok f-done (plans-finish-dest f-int nm plans)
+                           (res/Ok (remove-garbage-eds f-done nm garb))))))))))))))
 )
