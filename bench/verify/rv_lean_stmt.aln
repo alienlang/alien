@@ -1,0 +1,394 @@
+;;; bench/verify/rv_lean_stmt.aln -- What a Lean statement says once it is reduced
+;;; Reads statements with their section variables bound and their local definitions unfolded (rv_lean_defs), reduces them
+;;; (rv_lean_red) and answers three questions from the same proposition: is it trivial or vacuous, which names does it
+;;; depend on, and does a changed statement still say what the old one said.
+;;; This is a syntactic floor, not a prover. A statement that needs real reasoning to be recognized as trivial passes,
+;;; and anything the parser cannot read earns nothing.
+(module rv_lean_stmt
+  (import str :as s)
+  (import rv_lean_scan :as ls)
+  (import rv_lean_term :as lt)
+  (import rv_lean_red :as rd)
+  (import rv_lean_defs :as df)
+  (export weak-statement-p
+          weak-as-written-p
+          hidden-premise-p
+          local-classes
+          statement-links-p
+          keeps-obligation-p)
+
+  ;; ---- Names ----
+
+  ;; Free names among keys. core also keeps core names.
+  (def- free-names ((ks (list str)) (core bool) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((or (lt/bound-p (car ks)) (equal (car ks) "_") (and (not core) (rd/core-p (car ks)))) (free-names (cdr ks) core acc))
+      (t (free-names (cdr ks) core (cons (car ks) acc)))))
+
+  ;; ---- Entry points ----
+
+  ;; Statement term of tokens with local definitions unfolded as keep says, reduced; nil when it cannot be read.
+  (def- reduced ((sm (vec any)) (f (vec any)) (keep any) (trusted any)) -> any
+    (let ((x (lt/parse-statement (at sm 0))))
+      (if (null x) nil (rd/red (if (null keep) x (df/inline x (vec (at f 1) (at f 0) (at sm 2) (at sm 1) keep trusted))) 400))))
+
+  ;; True iff a theorem statement carries no content: no type, unreadable, trivially true, a fact about constants only, or
+  ;; vacuous because a hypothesis is absurd, also through local predicates. Computing with constants inside a local
+  ;; predicate that uses its arguments is content: `inRange 7` is a fact about `inRange`. strict also rejects a conclusion
+  ;; that only repeats a hypothesis, which is what the extractor writes for a postcondition its function leaves alone.
+  (def weak-statement-p ((sm (vec any)) (f (vec any)) (strict bool)) -> bool
+    (or (weak-as-written-p sm f strict)
+        (and (not (null (map-keys (at f 1))))
+             (or (rd/empty-p (rd/truth (reduced sm f 'dead nil) nil (rd/judge strict)))
+                 (rd/empty-p (rd/truth (reduced sm f 'core nil) nil (rd/logic-only)))))))
+
+  ;; The same without unfolding any local definition. A statement that names a model only beside a free choice of a witness,
+  ;; such as `exists n, n + n = 4 \/ p`, has no content either.
+  (def weak-as-written-p ((sm (vec any)) (f (vec any)) (strict bool)) -> bool
+    (let ((x (reduced sm f nil nil))) (or (null x) (rd/empty-p (rd/truth x nil (rd/judge strict))) (rd/hollow-p (rd/simp x)))))
+
+  ;; ---- Section variables ----
+
+  ;; True iff a command puts a hypothesis into later statements without changing their text: a `variable` whose type is
+  ;; a proposition, in a command or in a `variable ... in` prefix, or an `include`. A premise belongs in the statement,
+  ;; where it can be judged. fr holds the variables in force before the command and f is the file, from `file-of`.
+  (def hidden-premise-p ((c str) (cmd any) (fr (vec any)) (f (vec any))) -> bool
+    (let ((pre (ls/prefix-toks c cmd)) (k (ls/cmd-kind cmd)))
+      (or (equal k "include") (not (null (member "include" pre)))
+          (and (equal k "variable") (assumes-p (ls/cmd-toks c cmd) (at fr 1) f))
+          (prefix-assumes-p pre (at fr 1) f))))
+
+  ;; True iff some `variable ... in` prefix in ts assumes something.
+  (def- prefix-assumes-p ((ts (list str)) (vars (list any)) (f (vec any))) -> bool
+    (let ((v (ls/split-at ts '("variable") 0 nil))) (and v (or (assumes-p (cddr v) vars f) (prefix-assumes-p (cddr v) vars f)))))
+
+  ;; True iff some binder in toks has a proposition as its type, or is an instance outside the allowlist.
+  (def- assumes-p ((toks (list str)) (vars (list any)) (f (vec any))) -> bool
+    (let* ((c (ls/split-at toks '("in") 0 nil)) (ts (if (null c) toks (car c))))
+      (or (odd-instance-p ts (type-parameters (df/push-variables ts vars) (map)) f) (premise-in-p (rd/red (lt/parse-context ts (list "Goal")) 400)))))
+
+  ;; True iff ts has an instance binder other than `[AValModel]` and `[JoinSemilattice x]`, where both classes come from
+  ;; their canonical modules and x is one of the type variables types. Lean adds instances to every statement below by
+  ;; itself, so an instance of a class this file declares, or of a class at a fixed type, could hold anything.
+  (def- odd-instance-p ((ts (list str)) (types (map str bool)) (f (vec any))) -> bool
+    (cond
+      ((null ts) nil)
+      ((not (ls/open-tok-p (car ts))) (odd-instance-p (cdr ts) types f))
+      (t
+       (let* ((g (ls/take-group ts 0 nil)) (x (car g)))
+         (or (and (equal (car ts) "[")
+                  (not (and (equal x (list "AValModel")) (canonical-class-p "AValModel" f)))
+                  (not (and (fx= (len x) 2) (equal (car x) "JoinSemilattice") (has types (cadr x)) (canonical-class-p "JoinSemilattice" f))))
+             (odd-instance-p (cdr g) types f))))))
+
+  ;; True iff the class nm of file f can only be the shared one: f imports a module that provides it and declares nothing
+  ;; of that name itself, or f declares the prelude's own AValModel word for word. Extracted modules re-export the
+  ;; prelude they are generated against.
+  (def- canonical-class-p ((nm str) (f (vec any))) -> bool
+    (if (has (at f 0) (cat "*" nm)) (and (equal nm "AValModel") (at f 5)) (provides-p nm (at f 4))))
+
+  ;; True iff some module in ms provides the class nm.
+  (def- provides-p ((nm str) (ms (list str))) -> bool
+    (and (pairp ms)
+         (or (let ((m (lt/last-part (car ms))))
+               (if (equal nm "JoinSemilattice")
+                 (equal m "CrdtSec")
+                 (or (not (null (member m '("AlienPrelude" "AlienTypedPrelude" "AlienSimp" "alien_extracted")))) (s/ends-with m "Extracted"))))
+             (provides-p nm (cdr ms)))))
+
+  ;; Names that the binder groups vars declare with the type `Type` or `Type u`.
+  (def- type-parameters ((vars (list any)) (m (map str bool))) -> (map str bool)
+    (if (null vars)
+      m
+      (let* ((c (ls/split-at (cdr (car vars)) '(":") 0 nil)) (ty (if (null c) nil (cddr c))))
+        (type-parameters (cdr vars) (if (and (pairp ty) (equal (car ty) "Type")) (rd/union (df/group-names (car vars)) m) m)))))
+
+  ;; Digests of the classes a structural instance could name that the file itself declares, when they state something: an
+  ;; edit of such a class changes what every statement below its `variable` assumes.
+  (def local-classes ((code str) (cmds (list any)) (acc str)) -> str
+    (if (null cmds)
+      acc
+      (let ((c (car cmds)))
+        (local-classes code (cdr cmds)
+          (if (and (not (null (member (lt/last-part (ls/cmd-name c)) '("AValModel" "JoinSemilattice")))) (df/states-p (ls/cmd-toks code c)))
+            (cat acc (ls/code-digest code (ls/cmd-start c) (ls/cmd-end c)))
+            acc)))))
+
+  ;; True iff a binder chain holds a premise, or cannot be read.
+  (def- premise-in-p ((x any)) -> bool
+    (cond
+      ((eq (rd/kind x) 'by) t)
+      ((not (eq (rd/kind x) 'all)) nil)
+      (t (or (rd/relation-p (nth 2 x)) (eq (rd/truth (nth 2 x) nil (rd/judge nil)) 'no) (wraps-relation-p (cdr (rd/assume (nth 2 x) nil)))
+             (premise-in-p (nth 3 x))))))
+
+  ;; True iff something a hypothesis hands over is a relation.
+  (def- wraps-relation-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (rd/relation-p (car xs)) (wraps-relation-p (cdr xs)))))
+
+  ;; ---- Links ----
+
+  ;; True iff the proposition of a statement depends on at least one definition in defs by a name that is not shadowed,
+  ;; after everything that reduces away or is settled by syntax is gone. The statement has to show the name both as
+  ;; written and with every local definition unfolded.
+  (def statement-links-p ((sm (vec any)) (f (vec any)) (defs (map str any))) -> bool
+    (and (term-links-p (reduced sm f nil nil) sm f defs) (or (null (map-keys (at f 0))) (term-links-p (reduced sm f (map) nil) sm f defs))))
+
+  ;; True iff the reduced proposition x has content and depends on a definition in defs. One about every value of a local type
+  ;; that states something, or that may have no value, can hold for that reason alone.
+  (def- term-links-p ((x any) (sm (vec any)) (f (vec any)) (defs (map str any))) -> bool
+    (let ((y (if (null x) nil (rd/simp x))))
+      (and y (not (rd/empty-p (rd/truth y nil (rd/judge t)))) (not (unread-premise-p y))
+           (not (df/carries-any-p (map-keys (df/quantified-types y (map))) f))
+           (let ((dead (vouch-links (map-keys (rd/live y (map) nil)) (field-names y nil) sm f defs (at f 2))))
+             (any-link-p (uncarried (free-names (map-keys (rd/live (rd/free-choice y (put dead "?*" t)) dead t)) t nil) (df/carried-names y (at f 1) (map) (map)) nil) (at sm 2) (at sm 1) defs (at f 0) dead)))))
+
+  ;; ---- Credit ----
+  ;; rd/live passes on what a call mentions only when its head is a listed core function or the caller vouches for it.
+
+  ;; Field names in x: the ones projections spell and the ones behind the first component of a dotted variable.
+  (def- field-names ((x any) (acc (list str))) -> (list str)
+    (cond
+      ((stringp x) (if (lt/bound-p x) (append (cdr (s/split-char x 46)) acc) acc))
+      ((not (pairp x)) acc)
+      ((eq (car x) 'proj) (field-names (cadr x) (cons (nth 2 x) acc)))
+      (t (field-names (cdr x) (field-names (car x) acc)))))
+
+  ;; Vouch for definitions in defs and for local ones that `inline` could read among the names ns of a proposition, and
+  ;; bar the fields fs that a local declaration it could not read defines.
+  (def- vouch-links ((ns (list str)) (fs (list str)) (sm (vec any)) (f (vec any)) (defs (map str any)) (dead (map str bool))) -> (map str bool)
+    (if (null ns)
+      (bar-fields fs (at f 0) dead)
+      (let* ((nm (car ns)) (h (if (s/starts-with nm ".") (sub nm 1 (len nm)) nm)) (path (at sm 2)))
+        (vouch-links (cdr ns) fs sm f defs
+          (if (or (rd/library-p nm) (lt/bound-p nm) (and (not (df/readable-p nm path (at sm 1) (at f 0) (at f 1))) (not (names-def-p h path (at sm 1) defs (at f 0) (map)))))
+            dead
+            (put dead (cat "+" nm) t))))))
+
+  ;; Bar every field in fs that shares its name with a local declaration.
+  (def- bar-fields ((fs (list str)) (local (map str any)) (dead (map str bool))) -> (map str bool)
+    (cond
+      ((null fs) dead)
+      ((has local (cat "*" (car fs))) (bar-fields (cdr fs) local (put dead (cat "!" (car fs)) t)))
+      (t (bar-fields (cdr fs) local dead))))
+
+  ;; Vouch for the names ns of a new proposition that an old one with the readings olds already named.
+  (def- vouch-names ((ns (list str)) (path str) (file any) (olds (map str bool)) (dead (map str bool))) -> (map str bool)
+    (cond
+      ((null ns) dead)
+      ((or (rd/library-p (car ns)) (not (rd/any-key-p (readings (car ns) path file nil) olds))) (vouch-names (cdr ns) path file olds dead))
+      (t (vouch-names (cdr ns) path file olds (put dead (cat "+" (car ns)) t)))))
+
+  ;; Vouch for the fields fs, which the old proposition already read.
+  (def- vouch-fields ((fs (list str)) (dead (map str bool))) -> (map str bool)
+    (if (null fs) dead (vouch-fields (cdr fs) (put dead (cat "." (car fs)) t))))
+
+  ;; What a strict reading of the changed proposition b may trust because the old one a relied on it already: the names and
+  ;; fields a mentions, and every part of a that earns nothing by itself when it comes back unchanged.
+  (def- vouch-old ((a any) (b any) (old-path str) (new-path str) (ofile any) (nfile any) (dead (map str bool))) -> (map str bool)
+    (let ((olds (all-readings (outside-names a) old-path ofile (map))))
+      (rd/accept-names a
+        (rd/accept-choices a
+          (rd/accept-branches a
+            (vouch-fields (field-names a nil) (vouch-names (outside-names b) new-path nfile olds (bar-fields (field-names b nil) (at nfile 1) dead))))))))
+
+  ;; Names whose last component is not in m. The key `!` in m stands for every name.
+  (def- uncarried ((ns (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+    (cond ((or (null ns) (has m "!")) acc) ((has m (lt/last-part (car ns))) (uncarried (cdr ns) m acc)) (t (uncarried (cdr ns) m (cons (car ns) acc)))))
+
+  ;; True iff some name refers to an imported definition. dead tells which fields of one count.
+  (def- any-link-p ((ns (list str)) (path str) (opens (list str)) (defs (map str any)) (local (map str any)) (dead (map str bool))) -> bool
+    (and (pairp ns) (or (names-def-p (car ns) path opens defs local dead) (any-link-p (cdr ns) path opens defs local dead))))
+
+  ;; True iff nm resolves to a definition in defs through one of the opened namespaces.
+  (def- via-opens-p ((defs (map str any)) (opens (list str)) (path str) (nm str)) -> bool
+    (and (pairp opens)
+         (or (not (null (ls/name-in-scope defs path (df/open-name (car opens) nm)))) (via-opens-p defs (cdr opens) path nm))))
+
+  ;; True iff nm, or a dotted prefix of it (field access), names an imported definition not shadowed locally.
+  (def- names-def-p ((nm str) (path str) (opens (list str)) (defs (map str any)) (local (map str any)) (dead (map str bool))) -> bool
+    (cond
+      ((ls/name-in-scope local path nm) nil)
+      ((or (ls/name-in-scope defs path nm) (via-opens-p defs opens path nm)) t)
+      (t (let ((d (s/last-index-of nm ".")))
+           (if (or (fx<= d 0) (not (rd/field-credits-p (sub nm (fx+ d 1) (len nm)) dead))) nil (names-def-p (sub nm 0 d) path opens defs local dead))))))
+
+  ;; ---- Changed statements ----
+
+  ;; Conclusion of a proposition below its binders and premises.
+  (def- conclusion ((x any)) -> any (if (eq (rd/kind x) 'all) (conclusion (nth 3 x)) x))
+
+  ;; True iff a value of type ty may be assumed without a word: ty is known to have one, or is a class that only computes.
+  ;; Any other type, such as a structure or a class this checker has not read, may be empty and then prove everything.
+  (def- harmless-type-p ((ty any)) -> bool
+    (or (rd/inhabited-p ty) (equal ty "_") (equal ty "AValModel")
+        (and (eq (rd/kind ty) 'app) (not (null (member (cadr ty) '("DecidableEq" "Decidable" "BEq" "LawfulBEq" "Hashable" "Ord" "Repr" "ToString" "Type" "Sort")))))))
+
+  ;; True iff x has a premise that nothing after it uses and whose type may be empty.
+  (def- unread-premise-p ((x any)) -> bool
+    (and (eq (rd/kind x) 'all) (or (and (idle-premise-p x) (not (rd/relation-p (nth 2 x)))) (unread-premise-p (nth 3 x)))))
+
+  ;; True iff the first premise of x shares nothing with what follows it and asks for more than a value everybody has.
+  (def- idle-premise-p ((x any)) -> bool
+    (let ((ty (nth 2 x)) (b (nth 3 x)))
+      (and (or (rd/relation-p ty) (not (harmless-type-p ty))) (not (rd/binder-in-p (cadr x) b))
+           (not (rd/meets-p (bound-names (map-keys (rd/live ty (map) nil)) nil) (rd/live b (map) nil))))))
+
+  ;; Premises that share nothing with what follows them: each one can only weaken the statement.
+  (def- idle-premises ((x any) (acc (list str))) -> (list str)
+    (if (eq (rd/kind x) 'all) (idle-premises (nth 3 x) (if (idle-premise-p x) (cons (lt/untagged (nth 2 x)) acc) acc)) acc))
+
+  ;; Bound variables among names.
+  (def- bound-names ((ks (list str)) (acc (list str))) -> (list str)
+    (cond ((null ks) acc) ((lt/bound-p (car ks)) (bound-names (cdr ks) (cons (car ks) acc))) (t (bound-names (cdr ks) acc))))
+
+  ;; Declarations of file that nm can refer to from namespace path: the innermost one around it, or one per opened
+  ;; namespace that has it.
+  (def- local-names ((nm str) (path str) (file any)) -> (list str)
+    (let ((q (ls/name-in-scope (at file 1) path nm)))
+      (if (null q) (local-opened nm path (at file 0) (at file 1) nil) (list q))))
+
+  ;; Local declarations of nm in each opened namespace.
+  (def- local-opened ((nm str) (path str) (opens (list str)) (local (map str any)) (acc (list str))) -> (list str)
+    (if (null opens)
+      acc
+      (let ((q (ls/name-in-scope local path (df/open-name (car opens) nm))))
+        (local-opened nm path (cdr opens) local (if (null q) acc (cons q acc))))))
+
+  ;; Every full name that nm can stand for. A local declaration reads `=name`. old also lists its plain name, because an
+  ;; imported definition may take the place of a local one, but a new local one may never take the place of an import.
+  (def- readings ((nm str) (path str) (file any) (old bool)) -> (list str)
+    (let ((qs (local-names nm path file)))
+      (if (null qs) (add-opens nm (at file 0) (list (ls/qualify path nm) nm)) (mark-local qs old nil))))
+
+  ;; Readings of local declarations.
+  (def- mark-local ((qs (list str)) (old bool) (acc (list str))) -> (list str)
+    (if (null qs) acc (mark-local (cdr qs) old (cons (cat "=" (car qs)) (if old (cons (car qs) acc) acc)))))
+
+  ;; nm qualified by each namespace.
+  (def- add-opens ((nm str) (opens (list str)) (acc (list str))) -> (list str)
+    (if (null opens) acc (add-opens nm (cdr opens) (let ((q (df/open-name (car opens) nm))) (if (equal q "") acc (cons q acc))))))
+
+  ;; Set of all readings of names in file, which is #(opened-namespaces local-declarations).
+  (def- all-readings ((ns (list str)) (path str) (file any) (m (map str bool))) -> (map str bool)
+    (if (null ns) m (all-readings (cdr ns) path file (rd/union (readings (car ns) path file nil) m))))
+
+  ;; True iff every name in ns has a reading in new.
+  (def- kept-p ((ns (list str)) (path str) (file any) (new (map str bool))) -> bool
+    (or (null ns) (and (rd/any-key-p (readings (car ns) path file t) new) (kept-p (cdr ns) path file new))))
+
+  ;; True iff every key of ks is in old.
+  (def- subset-p ((ks (list str)) (old (list str))) -> bool
+    (or (null ks) (and (not (null (member (car ks) old))) (subset-p (cdr ks) old))))
+
+  ;; True iff a local declaration that old-file did not offer now captures a name of the unchanged tokens toks.
+  (def- captured-p ((toks (list str)) (old-path str) (new-path str) (old-file any) (new-file any)) -> bool
+    (and (pairp toks)
+         (or (and (ls/ident-tok-p (car toks))
+                  (let ((qs (local-names (car toks) new-path new-file)))
+                    (and (pairp qs) (not (subset-p qs (local-names (car toks) old-path old-file))))))
+             (captured-p (cdr toks) old-path new-path old-file new-file))))
+
+  ;; True iff xs is a subsequence of ys.
+  (def- subsequence-p ((xs (list str)) (ys (list str))) -> bool
+    (cond ((null xs) t) ((null ys) nil) ((equal (car xs) (car ys)) (subsequence-p (cdr xs) (cdr ys))) (t (subsequence-p xs (cdr ys)))))
+
+  ;; Full names of local declarations that the identifiers in ts refer to, added to m.
+  (def- local-mentions ((ts (list str)) (path str) (file any) (m (map str bool))) -> (map str bool)
+    (cond ((null ts) m) ((ls/ident-tok-p (car ts)) (local-mentions (cdr ts) path file (rd/union (local-names (car ts) path file) m))) (t (local-mentions (cdr ts) path file m))))
+
+  ;; Binders of a proposition as printed `name : type` entries.
+  (def- binder-texts ((x any) (acc (list str))) -> (list str)
+    (if (eq (rd/kind x) 'all) (binder-texts (nth 3 x) (cons (lt/untagged (list (cadr x) (nth 2 x))) acc)) acc))
+
+  ;; Printed conjuncts of x.
+  (def- conjunct-texts ((x any) (acc (list str))) -> (list str)
+    (if (and (eq (rd/kind x) 'op) (equal (cadr x) "/\\")) (conjunct-texts (nth 2 x) (conjunct-texts (nth 3 x) acc)) (cons (lt/untagged x) acc)))
+
+  ;; True iff b proves every conjunct of a under no binder that a does not have.
+  (def- extends-p ((a any) (b any)) -> bool
+    (and (subset-p (conjunct-texts (conclusion a) nil) (conjunct-texts (conclusion b) nil)) (subset-p (binder-texts b nil) (binder-texts a nil))))
+
+  ;; Proposition x of file f without its `[AValModel]` binders, which may come from the statement or from a section
+  ;; variable. A class that f declares under that name stays a premise.
+  (def- no-structural ((x any) (f (vec any))) -> any
+    (cond
+      ((or (not (eq (rd/kind x) 'all)) (has (at f 0) "*AValModel")) x)
+      ((and (equal (cadr x) "_") (equal (nth 2 x) "AValModel")) (no-structural (nth 3 x) f))
+      (t (list 'all (cadr x) (nth 2 x) (no-structural (nth 3 x) f)))))
+
+  ;; True iff no local predicate among qs means less than it did.
+  (def- no-shrunk-p ((qs (list str)) (of (vec any)) (nf (vec any))) -> bool
+    (or (null qs) (and (not (df/shrunk-p (car qs) of nf)) (no-shrunk-p (cdr qs) of nf))))
+
+  ;; True iff the changed statement new still says what old said. A respelling that reduces to the same proposition does,
+  ;; and so does one with more conjuncts or fewer premises. Otherwise it must stay readable and nontrivial, keep every
+  ;; model name old mentioned where no undecided branch can drop it, unless old had the same branch, keep the names of
+  ;; old's conclusion in its own conclusion, and add no idle premise and no variable of a new local type, whose fields may
+  ;; hold a proof or have no value at all. No local predicate it names may lose outside names,
+  ;; and no name may change its source unseen. When old named nothing outside Lean's core, no name can tie the two
+  ;; together, so new may only extend old's text. Local definitions that old does not mention are unfolded, so a new
+  ;; wrapper cannot hide anything. old and new come from `statement`, of and nf from `file-of`.
+  (def keeps-obligation-p ((old (vec any)) (new (vec any)) (of (vec any)) (nf (vec any))) -> bool
+    (let ((ofile (vec (at old 1) (at of 0))) (nfile (vec (at new 1) (at nf 0))) (how (moved old new of nf)))
+      (if (and (equal (at old 0) (at new 0)) (eq how 'same) (not (captured-p (at old 0) (at old 2) (at new 2) ofile nfile)))
+        (no-shrunk-p (map-keys (local-mentions (at old 0) (at old 2) ofile (map))) of nf)
+        (let* ((keep (local-mentions (at old 0) (at old 2) ofile (map)))
+               (x (reduced old of keep (list keep))) (y (reduced new nf keep (list keep))))
+          (if (or (null x) (null y))
+            nil
+            (let* ((a (no-structural (rd/simp x) of)) (b (no-structural (rd/simp y) nf))
+                   (grows (or (rd/empty-p (rd/truth x nil (rd/judge t))) (subsequence-p (at old 0) (at new 0)))))
+              (and (no-shrunk-p (map-keys keep) of nf)
+                   (or (eq how 'same) (not (redirected-p (outside-names a) (outside-names b) how (at old 2) ofile)))
+                   (or (equal (lt/untagged a) (lt/untagged b))
+                       (and (or (rd/empty-p (rd/truth a nil (rd/judge t))) (not (rd/empty-p (rd/truth b nil (rd/judge t)))))
+                            (not (df/brings-type-p (map-keys (df/quantified-types b (map))) (df/quantified-types a (map)) of nf))
+                            (or (extends-p a b) (names-kept-p a b grows (at old 2) (at new 2) ofile nfile (vouch-old a b (at old 2) (at new 2) ofile nfile (at nf 2)) (df/carried-names b (at nf 1) keep (map)))))))))))))
+
+  ;; True iff every string of xs is in ys.
+  (def- all-in-p ((xs (list str)) (ys (list str))) -> bool
+    (or (null xs) (and (not (null (member (car xs) ys))) (all-in-p (cdr xs) ys))))
+
+  ;; Modules of shared definitions that generated proofs import. Moving between them is routine.
+  (def- foundation-p ((m str)) -> bool
+    (or (equal m "all") (equal m "Init") (equal m "AlienPrelude") (equal m "AlienTypedPrelude") (equal m "AlienSimp") (s/starts-with m "Std.")))
+
+  ;; True iff every module that ns adds to os is a foundation module.
+  (def- only-foundation-p ((ns (list str)) (os (list str))) -> bool
+    (or (null ns) (and (or (foundation-p (car ns)) (not (null (member (car ns) os)))) (only-foundation-p (cdr ns) os))))
+
+  ;; How the sources of outside names changed: 'module when a module replaced another, 'open when an `open` in force
+  ;; around the statement is gone, else 'same.
+  (def- moved ((old (vec any)) (new (vec any)) (of (vec any)) (nf (vec any))) -> sym
+    (cond
+      ((and (not (all-in-p (at of 4) (at nf 4))) (not (only-foundation-p (at nf 4) (at of 4)))) 'module)
+      ((not (all-in-p (at old 1) (at new 1))) 'open)
+      (t 'same)))
+
+  ;; True iff a and b share an outside name whose source is no longer the same. A name that spells its namespace out does
+  ;; not depend on `open`.
+  (def- redirected-p ((ns (list str)) (new (list str)) (how sym) (path str) (file any)) -> bool
+    (and (pairp ns)
+         (or (and (not (null (member (car ns) new))) (null (local-names (car ns) path file))
+                  (or (eq how 'module) (not (spelled-out-p (car ns) (at file 0)))))
+             (redirected-p (cdr ns) new how path file))))
+
+  ;; Free names of x outside Lean's core.
+  (def- outside-names ((x any)) -> (list str) (free-names (map-keys (rd/live x (map) nil)) nil nil))
+
+  ;; True iff nm starts with the name of an opened namespace.
+  (def- spelled-out-p ((nm str) (opens (list str))) -> bool
+    (and (pairp opens) (or (s/starts-with nm (cat (car (s/split-char (car opens) 124)) ".")) (spelled-out-p nm (cdr opens)))))
+
+  ;; True iff the changed proposition b keeps the names of a, as `keeps-obligation-p` describes. grows accepts a statement
+  ;; without any model name, and dead lists methods of the new file that ignore their receiver, and
+  ;; carried names that a new local structure may prove things about.
+  (def- names-kept-p ((a any) (b any) (grows bool) (old-path str) (new-path str) (ofile any) (nfile any) (dead (map str bool)) (carried (map str bool))) -> bool
+    (let ((names (outside-names a))
+          (says (lambda ((p any)) (all-readings (uncarried (free-names (map-keys (rd/live (rd/free-choice p dead) dead t)) nil nil) carried nil) new-path nfile (map)))))
+      (and (kept-p names old-path ofile (says b))
+           (kept-p (outside-names (conclusion a)) old-path ofile (says (conclusion b)))
+           (or grows (pairp names))
+           (subset-p (idle-premises b nil) (idle-premises a nil))))))

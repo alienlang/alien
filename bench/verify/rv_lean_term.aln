@@ -1,0 +1,549 @@
+;;; bench/verify/rv_lean_term.aln -- Terms of Lean statements, parsed far enough to reduce them
+;;; Turns the statement tokens of rv_lean_scan into a small syntax tree with Lean 4.36 precedences. Every bound variable
+;;; gets a name of its own (`n~17`), so shadowing is settled here and later passes can substitute without capture.
+;;; Text this parser cannot read becomes the opaque node `(by)`, which never counts as evidence for anything.
+;;;
+;;; Nodes: a string is a name, literal or symbol; (app f x ...), (op tok a b), (not a), (neg a), (all v type body),
+;;; (ex v type body), (lam v type body), (let v value body), (ite c a b), (match (x ...) (((pattern ...) vars body) ...)),
+;;; (fn arms), (tup x ...), (anon x ...) for an anonymous constructor, whose type decides what its fields are, (list x ...),
+;;; (struct base (named field x) ...), (proj x field), (the x type), (named arg x), (explicit f), (raw x ...) and (by).
+;;; A binder v is a unique name, `_`, or (pat pattern var ...) for a parameter that takes its argument apart.
+(module rv_lean_term
+  (import str :as s)
+  (import rv_lean_scan :as ls)
+  (export parse-statement
+          parse-context
+          parse-definition
+          base-of
+          bound-p
+          head-of
+          last-part
+          last-of
+          untagged)
+
+  ;; ---- Tokens ----
+
+  ;; Tokens that end a term, whatever is open around it.
+  (def- stop-p ((tk str)) -> bool
+    (or (ls/close-tok-p tk)
+        (not (null (member tk '("," ";" "then" "else" "with" "from" "in" "at" "|" ":" ":=" "=>" "//" "." ".." "where" "?layout"))))))
+
+  ;; Reserved words of terms. They never name a variable or a definition.
+  (def- keyword-p ((tk str)) -> bool
+    (or (ls/let-tok-p tk)
+        (not (null (member tk '("fun" "forall" "exists" "Not" "if" "bif" "then" "else" "match" "matches" "with" "from" "in" "at" "show" "by" "do"
+                                "calc" "suffices" "open" "set_option" "where"))))))
+
+  ;; ASCII spelling of the operators later passes interpret. None starts with a letter, or `name-p` would take it for a name.
+  (def- ascii-op ((tk str)) -> str
+    (cond
+      ((or (fx< (len tk) 2) (fx< (byte tk 0) 194)) tk)
+      ((equal tk (s/hex-to-bytes "e289a4")) "<=")
+      ((equal tk (s/hex-to-bytes "e289a5")) ">=")
+      ((equal tk (s/hex-to-bytes "e289a0")) "/=")
+      ((equal tk (s/hex-to-bytes "e2898d")) "=")
+      ((equal tk (s/hex-to-bytes "e288a3")) "|dvd")
+      ((equal tk (s/hex-to-bytes "e28a86")) "|sub")
+      ((equal tk (s/hex-to-bytes "e28898")) "|o")
+      ((equal tk (s/hex-to-bytes "c397")) "><")
+      ((or (equal tk (s/hex-to-bytes "e28691")) (equal tk (s/hex-to-bytes "e28791"))) "|up")
+      (t tk)))
+
+  ;; Join the operator pieces the scanner leaves apart, drop universe arguments `.{u}` and normalize spellings.
+  (def- fuse ((ts (list str)) (prev str) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let* ((a (car ts)) (r (cdr ts))
+             (b (if (pairp r) (car r) ""))
+             (c (if (and (pairp r) (pairp (cdr r))) (cadr r) "")))
+        (cond
+          ((and (equal a ".") (equal b "{")) (fuse (cdr (ls/take-group r 0 nil)) prev acc))
+          ((not (null (member (cat a b c) '("<<<" ">>>" "&&&" "^^^" "~~~" "<$>" "<*>" ">>="))))
+           (fuse (cddr r) c (cons (cat a b c) acc)))
+          ((and (not (null (member (cat a b) '("&&" "++" "<=" ">=" "==" "//" "!=" ">>" "<<"))))
+                (not (and (equal a "!") (equal prev "]"))))
+           (fuse (cdr r) b (cons (cat a b) acc)))
+          (t (fuse r a (cons (ascii-op a) acc)))))))
+
+  ;; Tag every name with its position, so that the token of a binder is also its unique name.
+  (def- tag ((ts (list str)) (i i64) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let* ((tk (car ts)) (nm (if (s/starts-with tk "_root_.") (sub tk 7 (len tk)) tk)))
+        (tag (cdr ts) (fx+ i 1) (cons (if (name-p nm) (cat nm "~" (str i)) nm) acc)))))
+
+  ;; True iff tk is a name rather than a reserved word, literal or symbol.
+  (def- name-p ((tk str)) -> bool
+    (and (ls/ident-tok-p tk) (not (keyword-p tk))))
+
+  ;; Text of a tagged name before its tag.
+  (def base-of ((tk str)) -> str
+    (let ((i (bytes-find-byte tk 0 126))) (if (fx< i 0) tk (sub tk 0 i))))
+
+  ;; Leading component of a dotted name.
+  (def head-of ((nm str)) -> str
+    (let ((d (bytes-find-byte nm 1 46))) (if (fx< d 0) nm (sub nm 0 d))))
+
+  ;; Last component of a dotted name.
+  (def last-part ((nm str)) -> str
+    (let ((d (s/last-index-of nm "."))) (if (fx< d 0) nm (sub nm (fx+ d 1) (len nm)))))
+
+  ;; Last element of a non-empty list.
+  (def last-of ((xs any)) -> any (if (pairp (cdr xs)) (last-of (cdr xs)) (car xs)))
+
+  ;; True iff nm is a bound variable, or a field of one.
+  (def bound-p ((nm str)) -> bool
+    (and (ls/ident-tok-p nm) (fx>= (bytes-find-byte nm 0 126) 0)))
+
+  ;; Meaning of a tagged name in scope env: the unique name of its binder with any field path, or the free name.
+  (def- resolve ((tk str) (env (map str str))) -> str
+    (let* ((nm (base-of tk)) (h (head-of nm)))
+      (if (has env h) (cat (get env h) (sub nm (len h) (len nm))) nm)))
+
+  ;; Unique name for the binder token tk: `_` binds nothing.
+  (def- binder-of ((tk str)) -> str (if (equal (base-of tk) "_") "_" tk))
+
+  ;; Scope env extended by binder tokens.
+  (def- bind-all ((tks (list str)) (env (map str str))) -> (map str str)
+    (if (null tks) env (bind-all (cdr tks) (put env (base-of (car tks)) (car tks)))))
+
+  ;; Printed term without the position tags of its variables, so an edit elsewhere in the statement does not change it.
+  (def untagged ((x any)) -> str
+    (let ((parts (s/split-char (str x) 126))) (string-join (cons (car parts) (drop-tags (cdr parts) nil)) "~")))
+
+  ;; Remove the digits each piece starts with.
+  (def- drop-tags ((ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (drop-tags (cdr ps) (cons (sub (car ps) (digits-end (car ps) 0) (len (car ps))) acc))))
+
+  ;; End of the run of digits at i.
+  (def- digits-end ((x str) (i i64)) -> i64
+    (if (and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (digits-end x (fx+ i 1)) i))
+
+  ;; ---- Operators ----
+
+  ;; Binding powers of an infix token as left * 1000 + right, or 0 when tk continues no term.
+  (def- power ((tk str)) -> i64
+    (cond
+      ((equal tk "matches") 50051)
+      ((or (stop-p tk) (starts-unit-p tk) (keyword-p tk) (equal tk "!") (equal tk "?") (equal tk "'")) 0)
+      ((or (equal tk "<|") (equal tk "$")) 10010)
+      ((equal tk "|>") 10011)
+      ((equal tk "<->") 20021)
+      ((equal tk "->") 25025)
+      ((equal tk "\\/") 30030)
+      ((equal tk "||") 30031)
+      ((or (equal tk "/\\") (equal tk "><")) 35035)
+      ((equal tk "&&") 35036)
+      ((equal tk "|||") 55056)
+      ((equal tk "^^^") 58059)
+      ((equal tk "&&&") 60061)
+      ((or (equal tk "+") (equal tk "-") (equal tk "++")) 65066)
+      ((equal tk "::") 67067)
+      ((or (equal tk "*") (equal tk "/") (equal tk "%")) 70071)
+      ((or (equal tk "<<<") (equal tk ">>>")) 75076)
+      ((equal tk "^") 75075)
+      ((equal tk "|o") 90090)
+      (t 50051)))
+
+  ;; True iff tk can start an argument by itself.
+  (def- starts-unit-p ((tk str)) -> bool
+    (let ((c (byte tk 0)))
+      (or (name-p tk) (ls/open-tok-p tk) (and (fx>= c 48) (fx<= c 57)) (fx= c 34)
+          (equal tk "@") (equal tk "|up") (equal tk "Not") (equal tk "#") (equal tk (cdot)))))
+
+  ;; True iff the tokens ts continue an application with one more argument. `.name` is a constructor argument.
+  (def- arg-next-p ((ts (list str))) -> bool
+    (and (pairp ts)
+         (or (starts-unit-p (car ts))
+             (and (equal (car ts) ".") (pairp (cdr ts)) (name-p (cadr ts))))))
+
+  ;; ---- Terms: every parser returns (node . remaining tokens) ----
+
+  ;; Unreadable text up to the end of the current group.
+  (def- opaque () -> any (cons (list 'by) nil))
+
+  ;; Term whose operators bind at least as tightly as floor.
+  (def- p-expr ((ts (list str)) (env (map str str)) (floor i64)) -> any
+    (let ((l (p-prefix ts env))) (p-infix (car l) (cdr l) env floor)))
+
+  ;; Extend the left operand while operators bind tightly enough. `f <| x`, `f $ x` and `x |> f` are applications.
+  (def- p-infix ((l any) (ts (list str)) (env (map str str)) (floor i64)) -> any
+    (let* ((tk (if (null ts) "," (car ts))) (pw (power tk)))
+      (cond
+        ((or (fx= pw 0) (fx< (fx/ pw 1000) floor)) (cons l ts))
+        ((and (equal tk "|>") (pairp (cdr ts)) (equal (cadr ts) "."))
+         (let* ((r (p-spine (cddr ts) env)) (x (car r)) (app (and (pairp x) (eq (car x) 'app))) (f (if app (cadr x) x)))
+           (if (stringp f)
+             (p-infix (if app (cons 'app (cons (list 'proj l f) (cddr x))) (list 'proj l f)) (cdr r) env floor)
+             (opaque))))
+        (t
+         (let* ((r (p-expr (cdr ts) env (fxmod pw 1000))) (x (car r)))
+           (p-infix
+             (cond
+               ((or (equal tk "<|") (equal tk "$")) (list 'app l x))
+               ((equal tk "|>") (list 'app x l))
+               ((equal tk "->") (list 'all "_" l x))
+               ((equal tk "matches") (list 'match (list l) (list (list (list x) nil "true") (list (list "_") nil "false"))))
+               (t (list 'op tk l x)))
+             (cdr r) env floor))))))
+
+  ;; Wrap the node of a parse result.
+  (def- wrap ((h sym) (r any)) -> any (cons (list h (car r)) (cdr r)))
+
+  ;; Term that starts here: a keyword form, a prefix operator or an application.
+  (def- p-prefix ((ts (list str)) (env (map str str))) -> any
+    (if (null ts)
+      (opaque)
+      (let ((tk (car ts)) (r (cdr ts)))
+        (cond
+          ((and (or (equal tk "Not") (equal tk "!")) (pairp r) (fx= (power (car r)) 0) (not (stop-p (car r))))
+           (wrap 'not (p-expr r env 40)))
+          ((equal tk "-") (wrap 'neg (p-expr r env 75)))
+          ((equal tk "fun") (p-fun r env))
+          ((equal tk (s/hex-to-bytes "cea3")) (p-quant 'ex (if (and (pairp r) (equal (car r) "'")) (cdr r) r) env))
+          ((or (equal tk "forall") (equal tk "exists")) (p-quant (if (equal tk "forall") 'all 'ex) r env))
+          ((ls/let-tok-p tk) (p-let r env))
+          ((or (equal tk "if") (equal tk "bif")) (p-if r env))
+          ((equal tk "match") (p-match r env))
+          ((equal tk "show")
+           (let ((ty (p-expr r env 0)))
+             (if (and (pairp (cdr ty)) (equal (cadr ty) "from")) (let ((r2 (p-expr (cddr ty) env 0))) (cons (typed (car r2) (car ty)) (cdr r2))) (opaque))))
+          ((or (equal tk "open") (equal tk "set_option"))
+           (let ((c (ls/split-at r '("in") 0 nil))) (if (null c) (opaque) (p-expr (cddr c) env 0))))
+          ((and (keyword-p tk) (not (equal tk "Not"))) (opaque))
+          (t (p-spine ts env))))))
+
+  ;; Application: a head and its arguments. A trailing `fun` or `by` is the last argument.
+  (def- p-spine ((ts (list str)) (env (map str str))) -> any
+    (let ((u (p-unit ts env))) (p-args (car u) (cdr u) env nil)))
+
+  ;; Collect arguments of f.
+  (def- p-args ((f any) (ts (list str)) (env (map str str)) (acc (list any))) -> any
+    (cond
+      ((arg-next-p ts) (let ((u (p-unit ts env))) (p-args f (cdr u) env (cons (car u) acc))))
+      ((and (pairp ts) (not (null (member (car ts) '("fun" "by" "do")))))
+       (let ((l (p-expr ts env 0))) (cons (cons 'app (cons f (reverse (cons (car l) acc)))) (cdr l))))
+      ((null acc) (cons f ts))
+      (t (cons (cons 'app (cons f (reverse acc))) ts))))
+
+  ;; One argument: an atom, or the bit vector literal `n#w`, which is `BitVec.ofNat w n`.
+  (def- p-unit ((ts (list str)) (env (map str str))) -> any
+    (let* ((u (p-atom ts env)) (r (cdr u)))
+      (if (and (pairp r) (equal (car r) "#") (pairp (cdr r)) (not (equal (cadr r) "[")))
+        (let ((w (p-atom (cdr r) env))) (cons (list 'app "BitVec.ofNat" (car w) (car u)) (cdr w)))
+        u)))
+
+  ;; One name, literal, symbol or bracket group with its field accesses.
+  (def- p-atom ((ts (list str)) (env (map str str))) -> any
+    (if (null ts)
+      (opaque)
+      (let ((tk (car ts)) (r (cdr ts)))
+        (cond
+          ((ls/open-tok-p tk)
+           (let ((g (ls/take-group ts 0 nil))) (p-fields (p-group tk (car g) env) (cdr g) t)))
+          ((and (equal tk "@") (pairp r)) (wrap 'explicit (p-unit r env)))
+          ((and (equal tk "|up") (pairp r)) (p-unit r env))
+          ((and (equal tk "#") (pairp r) (equal (car r) "[")) (p-unit r env))
+          ((and (equal tk ".") (pairp r)) (cons (cat "." (base-of (car r))) (cdr r)))
+          ((name-p tk) (p-fields (resolve tk env) r nil))
+          (t (cons tk r))))))
+
+  ;; Field accesses after node: `x.1`, and `(x).f` when grp marks a bracket group. `a[i]!`, `a[i]?` and `a[i]'h` keep
+  ;; their operands and lose the mark.
+  (def- p-fields ((node any) (ts (list str)) (grp bool)) -> any
+    (let ((a (if (pairp ts) (car ts) "")) (b (if (and (pairp ts) (pairp (cdr ts))) (cadr ts) "")))
+      (cond
+        ((and (equal a ".") (fx> (len b) 0) (or (and (fx>= (byte b 0) 48) (fx<= (byte b 0) 57)) (and grp (name-p b))))
+         (p-fields (list 'proj node (base-of b)) (cddr ts) t))
+        ((and grp (or (equal a "!") (equal a "?") (equal a "'"))) (p-fields node (cdr ts) t))
+        (t (cons node ts)))))
+
+  ;; Term that must use all of ts. Leftover text is kept beside it, so nothing it mentions is lost.
+  (def- p-full ((ts (list str)) (env (map str str))) -> any
+    (let ((r (p-expr ts env 0)))
+      (if (null (cdr r)) (car r) (cons 'raw (cons (car r) (p-items (cddr r) env nil))))))
+
+  ;; Terms separated by commas or by any other token that ends a term.
+  (def- p-items ((ts (list str)) (env (map str str)) (acc (list any))) -> (list any)
+    (if (null ts)
+      (reverse acc)
+      (let ((r (p-expr ts env 0)))
+        (if (null (cdr r))
+          (reverse (cons (car r) acc))
+          (p-items (cddr r) env (cons (car r) acc))))))
+
+  ;; Contents of a bracket group: grouping, ascription, named argument, tuple, list, subtype or structure.
+  (def- p-group ((open str) (ts (list str)) (env (map str str))) -> any
+    (cond
+      ((equal open "<(") (let ((xs (p-items ts env nil))) (cons 'anon xs)))
+      ((equal open "[") (cons 'list (p-items ts env nil)))
+      ((equal open "{")
+       (if (and (pairp ts) (pairp (cdr ts)) (name-p (car ts)) (not (null (member (cadr ts) '(":" "//" "|")))))
+         (p-subtype (car ts) (cdr ts) env)
+         (p-struct ts env)))
+      ((null ts) "()")
+      ((cdot-p ts 0) (let ((c (name-cdots ts 0 (len ts) nil nil))) (nest 'lam (flush (car c) "_" "(" nil) (p-group open (cdr c) (bind-all (car c) env)))))
+      ((and (name-p (car ts)) (pairp (cdr ts)) (equal (cadr ts) ":=")) (list 'named (base-of (car ts)) (p-full (cddr ts) env)))
+      (t
+       (let ((r (p-expr ts env 0)))
+         (cond
+           ((null (cdr r)) (car r))
+           ((equal (cadr r) ":") (let ((ty (p-full (cddr r) env))) (if (equal ty "Prop") (car r) (list 'the (car r) ty))))
+           ((equal (cadr r) ",") (cons 'tup (cons (car r) (p-items (cddr r) env nil))))
+           (t (cons 'raw (cons (car r) (p-items (cddr r) env nil)))))))))
+
+  ;; The argument slot of `(. + 1)`, written with a centered dot.
+  (def- cdot () -> str (s/hex-to-bytes "c2b7"))
+
+  ;; True iff ts has an argument slot that belongs to this parenthesis and not to an inner one.
+  (def- cdot-p ((ts (list str)) (d i64)) -> bool
+    (cond
+      ((null ts) nil)
+      ((equal (car ts) "(") (cdot-p (cdr ts) (fx+ d 1)))
+      ((equal (car ts) ")") (cdot-p (cdr ts) (fx- d 1)))
+      (t (or (and (fx= d 0) (equal (car ts) (cdot))) (cdot-p (cdr ts) d)))))
+
+  ;; Give every argument slot of this parenthesis a name: (names . tokens).
+  (def- name-cdots ((ts (list str)) (d i64) (k i64) (vs (list str)) (acc (list str))) -> any
+    (cond
+      ((null ts) (cons (reverse vs) (reverse acc)))
+      ((and (fx= d 0) (equal (car ts) (cdot)))
+       (let ((v (cat "slot" (str (len vs)) "~0" (str k)))) (name-cdots (cdr ts) d k (cons v vs) (cons v acc))))
+      (t (name-cdots (cdr ts) (cond ((equal (car ts) "(") (fx+ d 1)) ((equal (car ts) ")") (fx- d 1)) (t d)) k vs (cons (car ts) acc)))))
+
+  ;; x with its type ty when x is an anonymous constructor or a structure literal: what a field of one means depends on
+  ;; the type. Any other term is left as it is.
+  (def- typed ((x any) (ty any)) -> any
+    (if (and (pairp x) (not (null ty)) (or (eq (car x) 'anon) (eq (car x) 'struct))) (list 'the x ty) x))
+
+  ;; Structure literal `{f := x, ...}` or `{s with f := x, ...}`, with an optional `: T` at the end. Any other text
+  ;; between braces is kept as raw terms.
+  (def- p-struct ((ts (list str)) (env (map str str))) -> any
+    (let* ((w (ls/split-at ts '("with") 0 nil)) (fs (p-struct-fields (if (null w) ts (cddr w)) env nil)))
+      (if (null fs)
+        (cons 'raw (p-items ts env nil))
+        (typed (cons 'struct (cons (if (null w) nil (p-full (car w) env)) (car fs))) (if (pairp (cdr fs)) (cadr fs) nil)))))
+
+  ;; Fields of a structure literal and its type, if it names one, in a list, or nil when the text is something else.
+  (def- p-struct-fields ((ts (list str)) (env (map str str)) (acc (list any))) -> any
+    (cond
+      ((null ts) (list (reverse acc)))
+      ((equal (car ts) ":") (list (reverse acc) (p-full (cdr ts) env)))
+      ((not (name-p (car ts))) nil)
+      ((or (null (cdr ts)) (equal (cadr ts) ","))
+       (p-struct-fields (if (null (cdr ts)) nil (cddr ts)) env (cons (list 'named (base-of (car ts)) (resolve (car ts) env)) acc)))
+      ((equal (cadr ts) ":=")
+       (let* ((r (p-expr (cddr ts) env 0)) (fs (cons (list 'named (base-of (car ts)) (car r)) acc)))
+         (cond
+           ((or (null (cdr r)) (equal (cadr r) ":")) (p-struct-fields (cdr r) env fs))
+           ((equal (cadr r) ",") (p-struct-fields (cddr r) env fs))
+           (t nil))))
+      (t nil)))
+
+  ;; `{x : T // P}`, `{x // P}` or `{x | P}`.
+  (def- p-subtype ((v str) (ts (list str)) (env (map str str))) -> any
+    (let* ((ty (if (equal (car ts) ":") (p-expr (cdr ts) env 0) (cons "_" ts)))
+           (p (if (pairp (cdr ty)) (p-full (cddr ty) (bind-all (list v) env)) (list 'by))))
+      (list 'app "Subtype" (list 'lam (binder-of v) (car ty) p))))
+
+  ;; ---- Binders ----
+
+  ;; Names among tokens.
+  (def- names-in ((ts (list str)) (acc (list str))) -> (list str)
+    (cond ((null ts) (reverse acc)) ((name-p (car ts)) (names-in (cdr ts) (cons (car ts) acc))) (t (names-in (cdr ts) acc))))
+
+  ;; Push one (variable type kind) entry per pending name, keeping the newest entry first. kind is `(`, `{` or `[`.
+  (def- flush ((vs (list str)) (ty any) (kd str) (acc (list any))) -> (list any)
+    (if (null vs) acc (flush (cdr vs) ty kd (cons (list (binder-of (car vs)) ty kd) acc))))
+
+  ;; Entries of one binder group: #(entries scope). A group without a colon is an instance, implicit names or a pattern.
+  ;; Default values are dropped: the proposition does not depend on them.
+  (def- group-binders ((open str) (ts (list str)) (env (map str str)) (acc (list any))) -> (vec any)
+    (let ((c (ls/split-at ts '(":") 0 nil)))
+      (cond
+        (c
+         (let* ((pat (and (pairp (car c)) (ls/open-tok-p (caar c)))) (vs (if pat (pattern-vars (car c) nil) (names-in (car c) nil)))
+                (r (p-expr (cddr c) env 0)) (ty (if (or (null (cdr r)) (equal (cadr r) ":=")) (car r) (p-full (cddr c) env))))
+           (vec (if pat (cons (list (cons 'pat (cons (p-pattern (car c) vs) vs)) ty open) acc) (flush vs ty open acc)) (bind-all vs env))))
+        ((equal open "[") (vec (cons (list "_" (p-full ts env) open) acc) env))
+        ((equal open "{") (let ((vs (names-in ts nil))) (vec (flush vs "_" open acc) (bind-all vs env))))
+        (t (let ((vs (pattern-vars ts nil)))
+             (vec (cons (list (if (and (equal open "(") (pairp ts) (null (cdr ts)) (name-p (car ts)))
+                                (binder-of (car ts))
+                                (cons 'pat (cons (p-pattern (cons open (append ts (list (if (equal open "(") ")" ")>")))) vs) vs)))
+                              "_" "(") acc)
+                  (bind-all vs env)))))))
+
+  ;; Binder list up to `,` or `=>`: #(entries newest-first, scope, remaining tokens). pend holds names whose type is still
+  ;; to come. `x < e` and `x in e` binders add the bound as a hypothesis.
+  (def- p-binders ((ts (list str)) (env (map str str)) (pend (list str)) (acc (list any))) -> (vec any)
+    (let ((tk (if (null ts) "," (car ts))))
+      (cond
+        ((or (equal tk ",") (equal tk "=>")) (vec (flush (reverse pend) "_" "(" acc) env ts))
+        ((ls/open-tok-p tk)
+         (let* ((g (ls/take-group ts 0 nil)) (b (group-binders tk (car g) env (flush (reverse pend) "_" "(" acc))))
+           (p-binders (cdr g) (at b 1) nil (at b 0))))
+        ((equal tk ":")
+         (let ((ty (p-expr (cdr ts) env 0))) (p-binders (cdr ty) env nil (flush (reverse pend) (car ty) "(" acc))))
+        ((name-p tk) (p-binders (cdr ts) (bind-all (list tk) env) (cons tk pend) acc))
+        ((or (null pend) (fx= (power tk) 0)) (vec (flush (reverse pend) "_" "(" acc) env nil))
+        (t
+         (let ((r (p-expr (cdr ts) env 51)))
+           (p-binders (cdr r) env nil
+             (cons (list "_" (list 'op tk (car pend) (car r)) "(") (flush (reverse pend) "_" "(" acc))))))))
+
+  ;; Nest body under binder entries, newest first.
+  (def- nest ((h sym) (bs (list any)) (body any)) -> any
+    (if (null bs) body (nest h (cdr bs) (list h (caar bs) (cadr (car bs)) body))))
+
+  ;; Quantified term after its keyword.
+  (def- p-quant ((h sym) (ts (list str)) (env (map str str))) -> any
+    (let ((b (p-binders ts env nil nil)))
+      (if (null (at b 2))
+        (opaque)
+        (let ((r (p-expr (cdr (at b 2)) (at b 1) 0))) (cons (nest h (at b 0) (car r)) (cdr r))))))
+
+  ;; Function after `fun`.
+  (def- p-fun ((ts (list str)) (env (map str str))) -> any
+    (if (and (pairp ts) (equal (car ts) "|"))
+      (let ((a (p-arms ts env nil))) (cons (list 'fn (car a)) (cdr a)))
+      (p-quant 'lam ts env)))
+
+  ;; ---- Local definitions and branches ----
+
+  ;; `let` after its keyword: a variable, a function with parameters, a pattern, or an anonymous `have`.
+  (def- p-let ((ts0 (list str)) (env (map str str))) -> any
+    (let* ((ts (if (and (pairp ts0) (not (null (member (base-of (car ts0)) '("rec" "mut"))))) (cdr ts0) ts0))
+           (tk (if (null ts) "" (car ts))))
+      (cond
+        ((name-p tk) (p-let-value (binder-of tk) (cdr ts) env))
+        ((or (equal tk ":") (equal tk ":=")) (p-let-value (cat "this~0" (str (len ts))) ts env))
+        ((and (fx> (len tk) 0) (ls/open-tok-p tk))
+         (let* ((c (ls/split-at ts '(":" ":=") 0 nil))
+                (e
+                  (cond
+                    ((null c) nil)
+                    ((equal (cadr c) ":=") c)
+                    (t (ls/split-at (cddr c) '(":=") 0 nil))))
+                (vs (if (null c) nil (pattern-vars (car c) nil)))
+                (v (if (null e) nil (p-expr (cddr e) env 0))))
+           (if (and v (pairp (cdr v)) (equal (cadr v) ";"))
+             (let ((b (p-expr (cddr v) (bind-all vs env) 0)))
+               (cons (list 'match (list (car v)) (list (list (list (p-pattern (car c) vs)) vs (car b)))) (cdr b)))
+             (opaque))))
+        (t (opaque)))))
+
+  ;; Parameters, type and value of the local definition v, then the body it scopes over. The parameters are in scope in
+  ;; the value only, and v in the body only.
+  (def- p-let-value ((v str) (ts (list str)) (env (map str str))) -> any
+    (let ((c (ls/split-at ts '(":" ":=") 0 nil)))
+      (if (null c)
+        (opaque)
+        (let* ((ps (p-binders (append (car c) (list ",")) env nil nil))
+               (e (if (equal (cadr c) ":=") c (ls/split-at (cddr c) '(":=") 0 nil)))
+               (x (if (or (null e) (null (at ps 2))) nil (p-expr (cddr e) (at ps 1) 0))))
+          (if (and x (pairp (cdr x)) (equal (cadr x) ";"))
+            (let ((b (p-expr (cddr x) (if (equal v "_") env (bind-all (list v) env)) 0)) (ty (if (equal (cadr c) ":") (p-full (car e) (at ps 1)) nil)))
+              (cons (list 'let v (nest 'lam (at ps 0) (typed (car x) ty)) (car b)) (cdr b)))
+            (opaque))))))
+
+  ;; `if c then a else b`, with an optional name for the condition, or `if let p := e then a else b`.
+  (def- p-if ((ts (list str)) (env (map str str))) -> any
+    (cond
+      ((and (pairp ts) (equal (car ts) "let"))
+       (let* ((c (ls/split-at (cdr ts) '(":=") 0 nil)) (vs (if (null c) nil (pattern-vars (car c) nil)))
+              (x (if (null c) (opaque) (p-expr (cddr c) env 0))) (b (p-branches (cdr x) (bind-all vs env))))
+         (if (null b)
+           (opaque)
+           (cons (list 'match (list (car x)) (list (list (list (p-pattern (car c) vs)) vs (at b 0)) (list (list "_") nil (at b 1)))) (at b 2)))))
+      ((and (pairp ts) (name-p (car ts)) (pairp (cdr ts)) (equal (cadr ts) ":")) (p-if (cddr ts) (bind-all (list (car ts)) env)))
+      (t
+       (let* ((c (p-expr ts env 0)) (b (p-branches (cdr c) env)))
+         (if (null b) (opaque) (cons (list 'ite (car c) (at b 0) (at b 1)) (at b 2)))))))
+
+  ;; `then a else b` as #(a b remaining), or nil.
+  (def- p-branches ((ts (list str)) (env (map str str))) -> any
+    (if (not (and (pairp ts) (equal (car ts) "then")))
+      nil
+      (let ((a (p-expr (cdr ts) env 0)))
+        (if (not (and (pairp (cdr a)) (equal (cadr a) "else")))
+          nil
+          (let ((b (p-expr (cddr a) env 0))) (vec (car a) (car b) (cdr b)))))))
+
+  ;; `match x, y with | p, q => body ...`.
+  (def- p-match ((ts (list str)) (env (map str str))) -> any
+    (let ((w (ls/split-at ts '("with") 0 nil)))
+      (if (null w)
+        (opaque)
+        (let* ((h0 (car w)) (h (if (and (pairp h0) (pairp (cdr h0)) (equal (car h0) "(") (equal (base-of (cadr h0)) "motive")) (cdr (ls/take-group h0 0 nil)) h0))
+               (named (and (pairp h) (name-p (car h)) (pairp (cdr h)) (equal (cadr h) ":")))
+               (a (p-arms (cddr w) (if named (bind-all (list (car h)) env) env) nil)))
+          (cons (list 'match (p-items (if named (cddr h) h) env nil) (car a)) (cdr a))))))
+
+  ;; Arms `| p, q => body` as (patterns vars body) lists, then the remaining tokens. `| p | q => body` gives two arms.
+  (def- p-arms ((ts (list str)) (env (map str str)) (acc (list any))) -> any
+    (let ((c (if (and (pairp ts) (equal (car ts) "|")) (ls/split-at (cdr ts) '("=>") 0 nil) nil)))
+      (if (null c)
+        (cons (reverse acc) ts)
+        (let ((a (p-alternatives (car c) (cddr c) env acc))) (p-arms (cdr a) env (car a))))))
+
+  ;; One arm per alternative of the pattern tokens ps, sharing the body at ts: (arms . rest after the body).
+  (def- p-alternatives ((ps (list str)) (ts (list str)) (env (map str str)) (acc (list any))) -> any
+    (let* ((c (ls/split-at ps '("|") 0 nil)) (p (if (null c) ps (car c))) (vs (pattern-vars p nil))
+           (b (p-expr ts (bind-all vs env) 0)) (arms (cons (list (p-patterns p vs nil) vs (car b)) acc)))
+      (if (null c) (cons arms (cdr b)) (p-alternatives (cddr c) ts env arms))))
+
+  ;; Comma-separated patterns.
+  (def- p-patterns ((ts (list str)) (vs (list str)) (acc (list any))) -> (list any)
+    (let ((c (ls/split-at ts '(",") 0 nil)))
+      (if (null c) (reverse (cons (p-pattern ts vs) acc)) (p-patterns (cddr c) vs (cons (p-pattern (car c) vs) acc)))))
+
+  ;; Pattern as a term over its own variables vs. A `_` slot stays in place, and names of the outer scope are not visible.
+  (def- p-pattern ((ts (list str)) (vs (list str))) -> any (p-full ts (bind-all vs (map))))
+
+  ;; True iff a pattern name binds a variable: dotted names and the usual constructors do not.
+  (def- pattern-var-p ((nm str)) -> bool
+    (and (fx< (bytes-find-byte nm 0 46) 0)
+         (null (member nm '("_" "true" "false" "none" "some" "nil" "cons" "zero" "succ" "rfl" "True" "False")))))
+
+  ;; Variables of a pattern.
+  (def- pattern-vars ((ts (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ts) (reverse acc))
+      ((and (name-p (car ts)) (pattern-var-p (base-of (car ts)))) (pattern-vars (cdr ts) (cons (car ts) acc)))
+      (t (pattern-vars (cdr ts) acc))))
+
+  ;; ---- Entry points ----
+
+  ;; Proposition of statement tokens `binders : type` as one closed term, or nil when there is no type or the layout is
+  ;; undecided.
+  (def parse-statement ((toks (list str))) -> any
+    (let ((c (ls/split-at toks '(":") 0 nil)))
+      (if (or (null c) (null (cddr c)) (not (null (member "?layout" toks))))
+        nil
+        (parse-context (car c) (cddr c)))))
+
+  ;; Term `forall binders, type`.
+  (def parse-context ((binders (list str)) (type (list str))) -> any
+    (let* ((bt (fuse binders "" nil)) (tt (tag (fuse type "" nil) (fx+ (len bt) 1) nil))
+           (b (p-binders (append (tag bt 0 nil) (list ",")) (map) nil nil)))
+      (if (null (at b 2)) (list 'by) (nest 'all (at b 0) (p-full tt (at b 1))))))
+
+  ;; Kinds and base names of parameters, oldest first, from entries newest first.
+  (def- param-list ((bs (list any)) (acc (list any))) -> (list any)
+    (if (null bs) acc (param-list (cdr bs) (cons (cons (nth 2 (car bs)) (if (stringp (caar bs)) (base-of (caar bs)) "_")) acc))))
+
+  ;; Definition with header tokens `binders : type` and body tokens that start with `:=` or `|`:
+  ;; #(parameters function type), where parameters lists (bracket . name) and function binds them with `lam`. The type is
+  ;; `_` when the source leaves it out, and the body is unreadable when it is neither a term nor a list of equations.
+  (def parse-definition ((head (list str)) (body (list str))) -> (vec any)
+    (let* ((c (ls/split-at head '(":") 0 nil)) (hs (tag (fuse (if (null c) head (car c)) "" nil) 0 nil)) (n (len hs))
+           (ts (tag (fuse (if (null c) nil (cddr c)) "" nil) (fx+ n 1) nil)) (m (fx+ (fx+ n 1) (len ts)))
+           (b (p-binders (append hs (list ",")) (map) nil nil))
+           (eqs (and (pairp body) (equal (car body) "|")))
+           (bs (tag (fuse (if (or eqs (null body)) body (cdr body)) "" nil) m nil))
+           (a (if eqs (p-arms bs (at b 1) nil) nil))
+           (x (cond ((or (null body) (null (at b 2)) (equal (car body) "where")) (list 'by))
+                    (eqs (if (null (cdr a)) (list 'fn (car a)) (list 'by)))
+                    (t (p-full bs (at b 1))))))
+      (vec (param-list (at b 0) nil) (nest 'lam (at b 0) x) (if (null ts) "_" (p-full ts (at b 1)))))))

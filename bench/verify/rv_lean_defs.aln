@@ -1,0 +1,575 @@
+;;; bench/verify/rv_lean_defs.aln -- Scopes and local definitions of a Lean file
+;;; Gives every command the namespaces and section variables in force around it, and every local definition its meaning,
+;;; so that a statement can be read with its variables bound and its local wrappers unfolded. Definitions are read in
+;;; source order: each one is reduced once with the earlier ones already unfolded, so nesting has no depth limit, and a
+;;; recursive or unreadable one stays closed.
+(module rv_lean_defs
+  (import str :as s)
+  (import rv_lean_scan :as ls)
+  (import rv_lean_term :as lt)
+  (import rv_lean_red :as rd)
+  (export scopes
+          statement
+          with-variables
+          file-of
+          carried-names
+          open-name
+          resolve
+          readable-p
+          push-variables
+          group-names
+          states-p
+          inline
+          shrunk-p
+          carries-any-p
+          brings-type-p
+          quantified-types)
+
+  ;; ---- Scopes ----
+  ;; A frame is #(opens variables). opens lists `open` entries, newest first: `N`, or `N|only|x|y` for `open N (x y)`,
+  ;; `N|hiding|x|y`, and `N|as|x|y` for `open N renaming x -> y`. variables lists binder groups, newest first.
+
+  ;; Full name that the short name nm gets through the `open` entry e, or "" when e does not offer it.
+  (def open-name ((e str) (nm str)) -> str
+    (if (fx< (bytes-find-byte e 0 124) 0)
+      (cat e "." nm)
+      (let* ((ps (s/split-char e 124)) (h (lt/head-of nm)) (rest (sub nm (len h) (len nm))) (in (not (null (member h (cddr ps))))))
+        (cond
+          ((equal (cadr ps) "only") (if in (cat (car ps) "." nm) ""))
+          ((equal (cadr ps) "hiding") (if in "" (cat (car ps) "." nm)))
+          ((equal (nth 3 ps) h) (cat (car ps) "." (nth 2 ps) rest))
+          (t "")))))
+
+  ;; Identifiers at the head of ts: (names . rest).
+  (def- take-names ((ts (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (if (and (pairp ts) (ls/ident-tok-p (car ts)) (not (equal (car ts) "in"))) (take-names (cdr ts) (cons (car ts) acc)) (cons (reverse acc) ts)))
+
+  ;; Entries `N|as|old|new` of a renaming list.
+  (def- renamings ((ns str) (ts (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((or (null ts) (null (cdr ts)) (null (cddr ts)) (not (equal (cadr ts) "->"))) acc)
+      (t (renamings ns (let ((r (cdr (cddr ts)))) (if (and (pairp r) (equal (car r) ",")) (cdr r) r)) (cons (cat ns "|as|" (car ts) "|" (nth 2 ts)) acc)))))
+
+  ;; Push the entries of an `open` command with argument tokens ts.
+  (def- push-open ((ts0 (list str)) (opens (list str))) -> (list str)
+    (let* ((ts (if (and (pairp ts0) (equal (car ts0) "scoped")) nil ts0)) (n (take-names ts nil)) (ns (car n)) (r (cdr n))
+           (sel (or (selector "hiding" ns nil) (selector "renaming" ns nil))))
+      (cond
+        ((null ns) opens)
+        ((and sel (equal (cadr sel) "hiding")) (cons (string-join (append (list (car sel) "hiding") (cddr sel)) "|") opens))
+        (sel (renamings (car sel) (append (cddr sel) r) opens))
+        ((and (pairp r) (equal (car r) "(")) (cons (string-join (append (list (car ns) "only") (car (take-names (cdr r) nil))) "|") opens))
+        (t (append (reverse ns) opens)))))
+
+  ;; `A hiding x y` as (A "hiding" x y), or nil when word is not among the names ns.
+  (def- selector ((word str) (ns (list str)) (acc (list str))) -> any
+    (cond ((null ns) nil) ((and (equal (car ns) word) (pairp acc)) (cons (car acc) (cons word (cdr ns)))) (t (selector word (cdr ns) (cons (car ns) acc)))))
+
+  ;; Push the binder groups at the head of ts, brackets included.
+  (def push-variables ((ts (list str)) (vars (list any))) -> (list any)
+    (if (or (null ts) (not (ls/open-tok-p (car ts))))
+      vars
+      (let ((g (ls/take-group ts 0 nil)))
+        (push-variables (cdr g)
+          (cons (cons (car ts) (append (car g) (list (cond ((equal (car ts) "(") ")") ((equal (car ts) "{") "}") (t "]"))))) vars)))))
+
+  ;; Frame fr extended by the `open ... in` and `variable ... in` prefixes among ts.
+  (def- with-prefix ((fr (vec any)) (ts (list str))) -> (vec any)
+    (cond
+      ((null ts) fr)
+      ((equal (car ts) "open") (with-prefix (vec (push-open (cdr ts) (at fr 0)) (at fr 1)) (cdr ts)))
+      ((equal (car ts) "variable") (with-prefix (vec (at fr 0) (push-variables (cdr ts) (at fr 1))) (cdr ts)))
+      (t (with-prefix fr (cdr ts)))))
+
+  ;; Push k copies of the innermost frame, or drop -k frames. The outermost frame stays.
+  (def- shift ((k i64) (stk (list any))) -> (list any)
+    (cond ((fx> k 0) (shift (fx- k 1) (cons (car stk) stk))) ((and (fx< k 0) (pairp (cdr stk))) (shift (fx+ k 1) (cdr stk))) (t stk)))
+
+  ;; One frame per command, each with the prefixes of its own command applied.
+  (def scopes ((code str) (cmds (list any))) -> (list any)
+    (scan-scopes code cmds (list (vec nil nil)) nil))
+
+  ;; Walk commands with a stack of frames.
+  (def- scan-scopes ((code str) (cmds (list any)) (stk (list any)) (acc (list any))) -> (list any)
+    (if (null cmds)
+      (reverse acc)
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)) (fr (car stk))
+             (n (if (equal (ls/cmd-name c) "") 1 (len (s/split-char (ls/cmd-name c) 46))))
+             (own (if (fx< (ls/cmd-start c) (ls/cmd-kw c)) (with-prefix fr (ls/prefix-toks code c)) fr))
+             (nxt (cond
+                    ((or (equal k "namespace") (equal k "section") (equal k "mutual")) (shift n stk))
+                    ((equal k "end") (shift (fx- 0 n) stk))
+                    ((equal k "export") (open-everywhere (ls/cmd-toks code c) stk))
+                    ((equal k "open") (cons (vec (push-open (ls/cmd-toks code c) (at fr 0)) (at fr 1)) (cdr stk)))
+                    ((equal k "variable") (cons (vec (at fr 0) (push-variables (ls/cmd-toks code c) (at fr 1))) (cdr stk)))
+                    (t stk))))
+        (scan-scopes code (cdr cmds) nxt (cons own acc)))))
+
+  ;; Every frame of stk with the names of an `export` command, which outlive their section.
+  (def- open-everywhere ((ts (list str)) (stk (list any))) -> (list any)
+    (if (null stk) nil (cons (vec (push-open ts (at (car stk) 0)) (at (car stk) 1)) (open-everywhere ts (cdr stk)))))
+
+  ;; Leading components of the identifiers in ts, as a set.
+  (def- mentions ((ts (list str)) (m (map str bool))) -> (map str bool)
+    (cond ((null ts) m) ((ls/ident-tok-p (car ts)) (mentions (cdr ts) (put m (lt/head-of (car ts)) t))) (t (mentions (cdr ts) m))))
+
+  ;; Names a binder group declares, or nil for an instance.
+  (def group-names ((g (list str))) -> (list str)
+    (if (equal (car g) "[")
+      nil
+      (let ((c (ls/split-at (cdr g) '(":") 0 nil))) (car (take-names (if (null c) (cdr g) (car c)) nil)))))
+
+  ;; Binder tokens of the section variables that ts mentions, directly or through the type of another one. Lean adds the
+  ;; same ones to the statement. Instances are left out: `hidden-premise-p` admits only structural ones.
+  (def with-variables ((ts (list str)) (vars (list any))) -> (list str)
+    (if (null vars) ts (append (pick-variables vars (mentions ts (map)) nil) ts)))
+
+  ;; Tokens of the needed groups among vars, newest first.
+  (def- pick-variables ((vars (list any)) (need (map str bool)) (acc (list str))) -> (list str)
+    (if (null vars)
+      acc
+      (let* ((g (car vars)) (ns (group-names g)) (typed (not (null (ls/split-at (cdr g) '(":") 0 nil)))))
+        (if (and (rd/any-key-p ns need) (or typed (not (declared-p ns (cdr vars)))))
+          (pick-variables (cdr vars) (mentions g (drop-keys ns need)) (append g acc))
+          (pick-variables (cdr vars) need acc)))))
+
+  ;; True iff an older typed group declares one of ns: then an untyped group only changes how it is passed.
+  (def- declared-p ((ns (list str)) (vars (list any))) -> bool
+    (and (pairp vars)
+         (or (and (not (null (ls/split-at (cdr (car vars)) '(":") 0 nil))) (rd/any-key-p ns (rd/union (group-names (car vars)) (map)))) (declared-p ns (cdr vars)))))
+
+  ;; Remove keys.
+  (def- drop-keys ((ks (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ks) m (drop-keys (cdr ks) (del m (car ks)))))
+
+  ;; Statement of a theorem command in frame fr: #(tokens opens namespace own-tokens).
+  (def statement ((code str) (c any) (fr (vec any))) -> (vec any)
+    (let ((ts (ls/header-toks code c))) (vec (with-variables ts (at fr 1)) (at fr 0) (ls/cmd-path c) ts)))
+
+  ;; ---- Local definitions ----
+  ;; An entry is #(status parameters function prop dead text carried type). status is 'fnd for a definition call sites can unfold,
+  ;; 'opq for a proposition that stays closed, and 'atom for any other name. dead marks one that ignores an argument or
+  ;; is settled by itself, and text is the printed meaning of one that unfolds. For structures and inductive
+  ;; types carried holds the last components of the names their fields mention, because a hypothesis of such a type can
+  ;; carry a proof about them, and `!` when the type may have no value and prove anything; it is nil for other definitions.
+  ;; type is true for structures, classes and inductive types.
+
+  ;; True iff the predicate q means less in the new file nf than in the old one of: its text changed, and a name from
+  ;; outside the file that it mentioned is gone. Transition relations and structures are models, whose edits are reviewed,
+  ;; but a type that lost its last value makes every statement about it empty.
+  (def shrunk-p ((q str) (of (vec any)) (nf (vec any))) -> bool
+    (let* ((old (at of 1)) (new (at nf 1)) (a (if (has old q) (get old q) nil)) (b (if (has new q) (get new q) nil)))
+      (or (and b (hollow-p b) (not (and a (hollow-p a))))
+          (and a b (at a 3) (eq (at a 0) 'fnd) (eq (at b 0) 'fnd) (not (equal (at a 5) (at b 5)))
+               (not (all-keys-p (outside-names a (at of 0)) (rd/union (outside-names b (map)) (map))))))))
+
+  ;; True iff the entry e is a type that may have no value.
+  (def- hollow-p ((e (vec any))) -> bool (and (at e 6) (has (at e 6) "!")))
+
+  ;; True iff some local type among qs may not be assumed to have a value in the file f, whose statement is judged alone: its
+  ;; fields state something, it may be empty, or it comes from a definition that could not be read.
+  (def carries-any-p ((qs (list str)) (f (vec any))) -> bool
+    (and (pairp qs)
+         (or (let* ((head (s/starts-with (car qs) "^")) (q (if head (sub (car qs) 1 (len (car qs))) (car qs))) (e (if (has (at f 1) q) (get (at f 1) q) nil)))
+               (cond ((null e) nil) (head (and (eq (at e 0) 'atom) (not (at e 7)) (not (at e 3)))) (t (and (at e 7) (at e 6) (pairp (map-keys (at e 6)))))))
+             (carries-any-p (cdr qs) f))))
+
+  ;; True iff some local type among qs, which the changed statement of file nf quantifies over, is new there or may be empty.
+  ;; olds holds the ones the old statement of file of quantified over. A new definition that heads such a type and could not
+  ;; be read, like one by recursion, counts as well.
+  (def brings-type-p ((qs (list str)) (olds (map str bool)) (of (vec any)) (nf (vec any))) -> bool
+    (and (pairp qs)
+         (or (and (s/starts-with (car qs) "^") (not (has olds (car qs))) (not (has (at of 0) (sub (car qs) 1 (len (car qs))))))
+             (let ((e (if (has (at nf 1) (car qs)) (get (at nf 1) (car qs)) nil)))
+               (and e (at e 7) (not (has olds (car qs))) (or (hollow-p e) (not (has (at of 0) (car qs))))))
+             (brings-type-p (cdr qs) olds of nf))))
+
+  ;; Local names in the types that x quantifies over, at any depth, added to m, and `^name` for the one that heads a type.
+  (def quantified-types ((x any) (m (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp x)) m)
+      ((eq (car x) 'all)
+       (let* ((ty (nth 2 x)) (h (if (eq (rd/kind ty) 'app) (cadr ty) ty)) (m1 (closed-names ty m)))
+         (quantified-types (nth 3 x) (quantified-types ty (if (or (eq (rd/kind h) 'loc) (eq (rd/kind h) 'opq)) (put m1 (cat "^" (cadr h)) t) m1)))))
+      (t (quantified-types (cdr x) (quantified-types (car x) m)))))
+
+  ;; Local names that x keeps closed, added to m.
+  (def- closed-names ((x any) (m (map str bool))) -> (map str bool)
+    (cond ((not (pairp x)) m) ((or (eq (car x) 'loc) (eq (car x) 'opq)) (put m (cadr x) t)) (t (closed-names (cdr x) (closed-names (car x) m)))))
+
+  ;; Last components of the names an unfolded definition mentions, except Lean's core and those declared in locals.
+  (def- outside-names ((e any) (locals (map str any))) -> (list str)
+    (outside-parts (map-keys (rd/live (at e 2) (map) nil)) locals nil))
+
+  ;; Last components of free names outside Lean's core and locals.
+  (def- outside-parts ((ks (list str)) (locals (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((or (lt/bound-p (car ks)) (rd/core-p (car ks)) (has locals (cat "*" (lt/last-part (car ks))))) (outside-parts (cdr ks) locals acc))
+      (t (outside-parts (cdr ks) locals (cons (lt/last-part (car ks)) acc)))))
+
+  ;; Declared name that nm refers to from namespace path under opens, or nil when there is none. When several opened
+  ;; namespaces offer one, Lean picks by type, so the answer is `*ambiguous`.
+  (def resolve ((nm str) (path str) (opens (list str)) (names (map str any))) -> (? str)
+    (let ((q (ls/name-in-scope names path nm)))
+      (if (null q) (let ((qs (opened nm path opens names nil))) (cond ((null qs) nil) ((null (cdr qs)) (car qs)) (t "*ambiguous"))) q)))
+
+  ;; True iff nm names a local definition whose meaning is in table, so `inline` can replace every call of it.
+  (def readable-p ((nm str) (path str) (opens (list str)) (locals (map str any)) (table (map str any))) -> bool
+    (let ((q (if (has locals (cat "*" (lt/last-part nm))) (resolve nm path opens locals) nil)))
+      (and q (has table q) (eq (at (get table q) 0) 'fnd))))
+
+  ;; Distinct declared names of nm through each `open` entry.
+  (def- opened ((nm str) (path str) (opens (list str)) (names (map str any)) (acc (list str))) -> (list str)
+    (if (null opens)
+      acc
+      (let* ((x (open-name (car opens) nm)) (q (if (equal x "") nil (ls/name-in-scope names path x))))
+        (opened nm path (cdr opens) names (if (or (null q) (member q acc)) acc (cons q acc))))))
+
+  ;; Result of a type below its binders.
+  (def- result-type ((x any)) -> any (if (eq (rd/kind x) 'all) (result-type (nth 3 x)) x))
+
+  ;; Body of a function below its parameters.
+  (def- body-of ((x any)) -> any (if (eq (rd/kind x) 'lam) (body-of (nth 3 x)) x))
+
+  ;; True iff some parameter bound by the function x is not live in its body m. Instances, implicit parameters and proofs
+  ;; do not count.
+  (def- ignores-p ((ps (list any)) (x any) (m (map str bool))) -> bool
+    (and (pairp ps) (eq (rd/kind x) 'lam)
+         (or (and (equal (caar ps) "(") (not (rd/relation-p (nth 2 x))) (if (stringp (cadr x)) (not (has m (cadr x))) (not (all-keys-p (cddr (cadr x)) m))))
+             (ignores-p (cdr ps) (nth 3 x) m))))
+
+  ;; True iff every key is in m.
+  (def- all-keys-p ((ks (list str)) (m (map str bool))) -> bool
+    (or (null ks) (and (has m (car ks)) (all-keys-p (cdr ks) m))))
+
+  ;; True iff the free name full or one that resolves to it occurs in x.
+  (def- mentions-self-p ((x any) (full str) (last str) (path str) (opens (list str)) (self (map str any))) -> bool
+    (cond
+      ((stringp x) (and (s/ends-with x last) (ls/ident-tok-p x) (not (lt/bound-p x)) (not (null (resolve x path opens self)))))
+      ((pairp x) (or (mentions-self-p (car x) full last path opens self) (mentions-self-p (cdr x) full last path opens self)))
+      (t nil)))
+
+  ;; Entry of the definition command c in frame fr, given the table of earlier definitions.
+  (def- entry-of ((code str) (c any) (fr (vec any)) (table (map str any)) (locals (map str any))) -> (vec any)
+    (let* ((k (ls/cmd-kind c)) (nm (ls/cmd-name c)) (path (ls/cmd-path c)))
+      (if (not (or (equal k "def") (equal k "abbrev")))
+        (type-entry k (ls/header-toks code c) (ls/cmd-toks code c) (vec table locals path (at fr 0) (map) nil))
+        (let* ((d (ls/def-toks code c)) (bad (or (not (null (member "?layout" (car d)))) (not (null (member "?layout" (cdr d)))) (fx> (len (cdr d)) 4000)))
+               (vs (if (null (at fr 1)) nil (pick-variables (at fr 1) (mentions (cdr d) (mentions (car d) (map))) nil)))
+               (p (lt/parse-definition (append vs (car d)) (if bad nil (cdr d)))) (ty (result-type (at p 2)))
+               (rec (mentions-self-p (at p 1) nm (lt/last-part nm) path (at fr 0) (put (map) nm t)))
+               (x (if (or bad rec) (list 'by) (rd/red (inline (at p 1) (vec table locals path (at fr 0) 'core nil)) 200)))
+               (b (body-of x)) (prop (or (equal ty "Prop") (and (equal ty "_") (or bad rec (eq (rd/kind b) 'by)))))
+               (dead (or (ignores-p (at p 0) x (rd/live (rd/simp b) (map) nil)) (and prop (not (null (member (rd/truth b nil (rd/judge nil)) '(yes no shut type))))))))
+          (cond
+            ((or bad rec (not (rd/small-p x 3000))) (vec (if (or prop (and dead (not bad) (not rec))) 'opq 'atom) nil nil prop (and (not bad) (not rec) dead) "" nil nil))
+            (t (vec 'fnd (at p 0) x prop dead (lt/untagged x) nil nil)))))))
+
+  ;; Entry of a structure, class, inductive or opaque declaration of kind k with header tokens h and all its tokens ts. cx is
+  ;; the context that unfolds every earlier definition.
+  (def- type-entry ((k str) (h (list str)) (ts (list str)) (cx (vec any))) -> (vec any)
+    (let* ((prop (and (pairp h) (equal (lt/last-of h) "Prop"))) (x (ls/split-at ts '("where" "|" ":=") 0 nil)) (fs (if (null x) nil (cdr x)))
+           (up (let ((e (ls/split-at (if (null x) ts (car x)) '("extends") 0 nil))) (if (null e) nil (cddr e)))) (all (append up fs))
+           (type (not (equal k "opaque"))) (arms (if (equal k "inductive") (arms-of fs nil nil) nil)) (terms (if (null arms) (field-terms (split-fields fs nil nil nil) nil) nil))
+           (m (carried all (at cx 2) (at cx 3) (at cx 0) (at cx 1) (map)))
+           (void (and type (or (any-impossible-p terms cx) (any-recursive-p terms cx) (any-impossible-arm-p arms cx) (and (pairp arms) (all-recursive-p arms cx))))))
+      (if (and (equal k "inductive") (null (member "|" ts)) (null (member "(" ts)))
+        (vec 'fnd nil "Empty" prop t "" nil type)
+        (vec (if (or prop (phantom-p h (mentions fs (map)))) 'opq 'atom) nil nil prop nil ""
+             (cond (void (put m "!" t)) ((or prop (states-p fs) (holds-proof-p all cx)) m) ((has m "!") (put (map) "!" t)) (t nil))
+             type))))
+
+  ;; ---- Types without values ----
+
+  ;; Constructors of an inductive type from its body tokens, each as the term `forall fields, result`.
+  (def- arms-of ((ts (list str)) (cur any) (acc (list any))) -> (list any)
+    (let ((done (if (pairp cur) (cons (arm-term (reverse cur)) acc) acc)))
+      (cond
+        ((or (null ts) (equal (car ts) "deriving")) (reverse done))
+        ((equal (car ts) "|") (arms-of (cdr ts) nil done))
+        ((ls/open-tok-p (car ts))
+         (let ((g (ls/take-group ts 0 nil))) (arms-of (cdr g) (cons (closer (car ts)) (append (reverse (car g)) (cons (car ts) cur))) acc)))
+        ((equal (car ts) "where") (arms-of (cdr ts) nil acc))
+        (t (arms-of (cdr ts) (cons (car ts) cur) acc)))))
+
+  ;; Bracket that closes the opening bracket tk.
+  (def- closer ((tk str)) -> str (cond ((equal tk "(") ")") ((equal tk "{") "}") ((equal tk "[") "]") (t ")>")))
+
+  ;; Constructor `name binders : type` as a term.
+  (def- arm-term ((ts (list str))) -> any
+    (let ((c (ls/split-at (cdr ts) '(":") 0 nil))) (lt/parse-context (if (null c) (cdr ts) (car c)) (if (null c) (list "Goal") (cddr c)))))
+
+  ;; Body tokens of a structure cut at every colon that follows a field name. A colon after `forall n` belongs to its
+  ;; quantifier. Each piece but the first starts with the type of one field and ends with the names of the next.
+  (def- split-fields ((ts (list str)) (cur (list str)) (quant bool) (acc (list any))) -> (list any)
+    (cond
+      ((or (null ts) (equal (car ts) "deriving")) (reverse (cons (reverse cur) acc)))
+      ((ls/open-tok-p (car ts))
+       (let ((g (ls/take-group ts 0 nil))) (split-fields (cdr g) (cons (closer (car ts)) (append (reverse (car g)) (cons (car ts) cur))) quant acc)))
+      ((and (equal (car ts) ":") (not quant)) (split-fields (cdr ts) nil nil (cons (reverse cur) acc)))
+      (t (split-fields (cdr ts) (cons (car ts) cur)
+           (if (not (null (member (car ts) '("forall" "exists" "fun")))) t (and quant (null (member (car ts) '("," "=>" ":"))))) acc))))
+
+  ;; Every reading of the field types in the pieces ps, as terms, and the types of fields written as `(name : type)`. Tokens do
+  ;; not show where a line ends, so a type may stop before any of the names at the end of its piece.
+  (def- field-terms ((ps (list any)) (acc (list any))) -> (list any)
+    (if (null ps)
+      acc
+      (let* ((p (car ps)) (bs (last-groups p nil)) (nxt (if (pairp (cdr ps)) (cadr ps) nil)) (d (ls/split-at nxt '(":=") 0 nil)) (ty (if (null d) nxt (car d))))
+        (field-terms (cdr ps) (group-terms p (if (null nxt) acc (readings bs ty (if (or d (null (cddr ps))) (list ty) (cuts ty nil nil)) acc)))))))
+
+  ;; Terms `forall bs, t` for every t in tys, before acc. ty is only read when tys is empty.
+  (def- readings ((bs (list str)) (ty (list str)) (tys (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null tys) acc)
+      ((null (car tys)) (readings bs ty (cdr tys) acc))
+      (t (readings bs ty (cdr tys) (cons (lt/parse-context bs (car tys)) acc)))))
+
+  ;; Prefixes of ts that end before one of the names or brackets at its end.
+  (def- cuts ((ts (list str)) (seen (list str)) (acc (list any))) -> (list any)
+    (cond
+      ((null ts) acc)
+      ((ls/open-tok-p (car ts))
+       (let ((g (ls/take-group ts 0 nil))) (cuts (cdr g) (cons (closer (car ts)) (append (reverse (car g)) (cons (car ts) seen))) acc)))
+      ((ls/ident-tok-p (car ts)) (cuts (cdr ts) (cons (car ts) seen) (cons (reverse seen) acc)))
+      (t (cuts (cdr ts) (cons (car ts) seen) nil))))
+
+  ;; Bracket groups after the last other token of ts.
+  (def- last-groups ((ts (list str)) (cur (list str))) -> (list str)
+    (cond
+      ((null ts) (reverse cur))
+      ((ls/open-tok-p (car ts))
+       (let ((g (ls/take-group ts 0 nil))) (last-groups (cdr g) (cons (closer (car ts)) (append (reverse (car g)) (cons (car ts) cur))))))
+      (t (last-groups (cdr ts) nil))))
+
+  ;; Types of the groups `(name : type)` in ts, before acc.
+  (def- group-terms ((ts (list str)) (acc (list any))) -> (list any)
+    (cond
+      ((null ts) acc)
+      ((ls/open-tok-p (car ts))
+       (let* ((g (ls/take-group ts 0 nil)) (c (ls/split-at (car g) '(":") 0 nil)) (d (if (null c) nil (ls/split-at (cddr c) '(":=") 0 nil))))
+         (group-terms (cdr g) (if (null c) acc (cons (lt/parse-context nil (if (null d) (cddr c) (car d))) acc)))))
+      (t (group-terms (cdr ts) acc))))
+
+  ;; True iff the type x has no value by syntax, with every earlier definition unfolded.
+  (def- impossible-p ((x any) (cx (vec any))) -> bool
+    (eq (rd/truth (rd/red (inline x cx) 200) nil (rd/judge t)) 'no))
+
+  ;; True iff some type in xs is impossible.
+  (def- any-impossible-p ((xs (list any)) (cx (vec any))) -> bool
+    (and (pairp xs) (or (impossible-p (car xs) cx) (any-impossible-p (cdr xs) cx))))
+
+  ;; True iff a constructor in arms asks for an impossible field.
+  (def- any-impossible-arm-p ((arms (list any)) (cx (vec any))) -> bool
+    (and (pairp arms) (or (any-impossible-p (premises (car arms) nil) cx) (any-impossible-arm-p (cdr arms) cx))))
+
+  ;; Types x asks for before its result.
+  (def- premises ((x any) (acc (list any))) -> (list any) (if (eq (rd/kind x) 'all) (premises (nth 3 x) (cons (nth 2 x) acc)) acc))
+
+  ;; True iff every constructor needs a value of the type itself, or of a type declared later, so there is no first one.
+  (def- all-recursive-p ((arms (list any)) (cx (vec any))) -> bool
+    (or (null arms) (and (any-recursive-p (premises (car arms) nil) cx) (all-recursive-p (cdr arms) cx))))
+
+  ;; True iff some type in xs needs a value of a local type that is not defined yet. A list of them may be empty.
+  (def- any-recursive-p ((xs (list any)) (cx (vec any))) -> bool
+    (and (pairp xs) (or (and (not (rd/inhabited-p (car xs))) (pending-p (car xs) cx)) (any-recursive-p (cdr xs) cx))))
+
+  ;; True iff x mentions a local type that has no entry yet.
+  (def- pending-p ((x any) (cx (vec any))) -> bool
+    (cond
+      ((stringp x)
+       (let ((q (if (and (ls/ident-tok-p x) (not (lt/bound-p x)) (has (at cx 1) (cat "*" (lt/last-part x)))) (resolve x (at cx 2) (at cx 3) (at cx 1)) nil))) (and q (has (at cx 1) (cat ":" q)) (not (has (at cx 0) q)))))
+      ((pairp x) (or (pending-p (car x) cx) (pending-p (cdr x) cx)))
+      (t nil)))
+
+  ;; True iff a name in ts is a local proposition or a local type that carries proofs itself.
+  (def- holds-proof-p ((ts (list str)) (cx (vec any))) -> bool
+    (and (pairp ts)
+         (or (let* ((q (if (and (ls/ident-tok-p (car ts)) (has (at cx 1) (cat "*" (lt/last-part (car ts))))) (resolve (car ts) (at cx 2) (at cx 3) (at cx 1)) nil)) (e (if (and q (has (at cx 0) q)) (get (at cx 0) q) nil)))
+               (and e (or (at e 3) (and (at e 6) (pairp (map-keys (at e 6)))))))
+             (holds-proof-p (cdr ts) cx))))
+
+  ;; True iff some explicit parameter among the header tokens h of a type is not in used, the names its body mentions.
+  (def- phantom-p ((h (list str)) (used (map str bool))) -> bool
+    (and (pairp h) (ls/open-tok-p (car h))
+         (let ((g (ls/take-group h 0 nil)))
+           (or (and (equal (car h) "(") (not (all-keys-p (group-names (cons "(" (car g))) used))) (phantom-p (cdr g) used)))))
+
+  ;; True iff ts contains a relation, a connective or an empty type.
+  (def states-p ((ts (list str))) -> bool
+    (and (pairp ts)
+         (or (empty-type-p (car ts)) (not (null (member (car ts) '("=" "<" ">" "/\\" "\\/" "<->" "Not" "forall" "exists")))) (equal (car ts) (s/hex-to-bytes "e289a4"))
+             (equal (car ts) (s/hex-to-bytes "e289a5")) (equal (car ts) (s/hex-to-bytes "e289a0")) (states-p (cdr ts)))))
+
+  ;; True iff tk names a type without values.
+  (def- empty-type-p ((tk str)) -> bool (not (null (member tk '("False" "Empty" "PEmpty")))))
+
+  ;; Last components of the names in ts, and of those behind the local definitions among them, added to m.
+  (def- carried ((ts (list str)) (path str) (opens (list str)) (table (map str any)) (locals (map str any)) (m (map str bool))) -> (map str bool)
+    (if (null ts)
+      m
+      (let* ((q (if (and (ls/ident-tok-p (car ts)) (has locals (cat "*" (lt/last-part (car ts))))) (resolve (car ts) path opens locals) nil)) (e (if (and q (has table q)) (get table q) nil))
+             (m1 (cond ((empty-type-p (car ts)) (put m "!" t)) ((ls/ident-tok-p (car ts)) (put m (lt/last-part (car ts)) t)) (t m)))
+             (m2 (cond ((null e) m1) ((eq (at e 0) 'fnd) (rd/union (last-parts (map-keys (rd/live (at e 2) (map) nil)) nil) m1)) ((at e 6) (rd/union (map-keys (at e 6)) m1)) (t m1))))
+        (carried (cdr ts) path opens table locals m2))))
+
+  ;; Last component of every name.
+  (def- last-parts ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc (last-parts (cdr ks) (cons (lt/last-part (car ks)) acc))))
+
+  ;; Last components of the names that hypotheses of local structure types in the proposition x can carry proofs about.
+  ;; keep lists structures that do not count.
+  (def carried-names ((x any) (table (map str any)) (keep (map str bool)) (m (map str bool))) -> (map str bool)
+    (if (eq (rd/kind x) 'all) (carried-names (nth 3 x) table keep (type-carries (nth 2 x) table keep m)) m))
+
+  ;; Names carried by the local types inside x.
+  (def- type-carries ((x any) (table (map str any)) (keep (map str bool)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp x)) m)
+      ((or (eq (car x) 'loc) (eq (car x) 'opq))
+       (let ((e (if (and (has table (cadr x)) (not (has keep (cadr x)))) (get table (cadr x)) nil))) (if (and e (at e 6)) (rd/union (map-keys (at e 6)) m) m)))
+      (t (type-carries (cdr x) table keep (type-carries (car x) table keep m)))))
+
+  ;; Table of every definition by full name, in source order.
+  (def- build-table ((code str) (cmds (list any)) (frs (list any)) (locals (map str any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let ((c (car cmds)))
+        (build-table code (cdr cmds) (cdr frs) locals
+          (if (and (ls/def-kind-p (ls/cmd-kind c)) (not (equal (ls/cmd-name c) ""))) (put m (ls/cmd-name c) (entry-of code c (car frs) m locals)) m)))))
+
+  ;; Last name components of definitions that ignore an argument or cannot be judged: `x.f` may call them.
+  (def- dead-methods ((ks (list str)) (table (map str any)) (m (map str bool))) -> (map str bool)
+    (if (null ks)
+      m
+      (let ((e (get table (car ks))))
+        (dead-methods (cdr ks) table (if (and (s/contains (car ks) ".") (or (at e 4) (eq (at e 0) 'opq))) (put m (lt/last-part (car ks)) t) m)))))
+
+  ;; True iff some command is a theorem or example.
+  (def- any-statement-p ((cmds (list any))) -> bool
+    (and (pairp cmds) (or (ls/theorem-kind-p (ls/cmd-kind (car cmds))) (equal (ls/cmd-kind (car cmds)) "example") (s/starts-with (ls/cmd-kind (car cmds)) "#")
+                          (any-statement-p (cdr cmds)))))
+
+  ;; True iff every class AValModel among cmds is the one alien-lean writes into self-contained modules, word for word. It
+  ;; holds only functions that exist for any AVal, so an instance of it assumes nothing, unless names gives Bool a new
+  ;; meaning.
+  (def- prelude-class-p ((code str) (cmds (list any)) (names (map str any))) -> bool
+    (if (null cmds)
+      (not (has names "*Bool"))
+      (and (or (not (equal (lt/last-part (ls/cmd-name (car cmds))) "AValModel"))
+               (and (equal (ls/cmd-kind (car cmds)) "class")
+                    (equal (string-join (ls/cmd-toks code (car cmds)) " ")
+                           "AValModel where unmodelled : String -> AVal -> AVal isPid : AVal -> Bool isUnmodelledTag : String -> AVal -> Bool")))
+           (prelude-class-p code (cdr cmds) names))))
+
+  ;; What statements of a file can refer to: #(local-declarations definitions dead-methods scopes imports prelude-class). See
+  ;; `inline` for the first one and `prelude-class-p` for the last.
+  (def file-of ((code str) (cmds (list any)) (names (map str any))) -> (vec any)
+    (let* ((locals (with-types cmds (with-lasts (map-keys names) names))) (frs (scopes code cmds)) (table (if (any-statement-p cmds) (build-table code cmds frs locals (map)) (map))))
+      (vec locals table (dead-methods (map-keys table) table (map)) frs (import-args code cmds nil) (prelude-class-p code cmds locals))))
+
+  ;; Modules named by `import` commands.
+  (def- import-args ((code str) (cmds (list any)) (acc (list str))) -> (list str)
+    (cond ((null cmds) acc) ((equal (ls/cmd-kind (car cmds)) "import") (import-args code (cdr cmds) (append (ls/cmd-toks code (car cmds)) acc))) (t (import-args code (cdr cmds) acc))))
+
+  ;; Declared names m with a key `:name` for every structure, class and inductive type.
+  (def- with-types ((cmds (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (with-types (cdr cmds) (if (not (null (member (ls/cmd-kind (car cmds)) '("structure" "class" "inductive")))) (put m (cat ":" (ls/cmd-name (car cmds))) t) m))))
+
+  ;; Declared names with the `*name` keys of their last components.
+  (def- with-lasts ((ks (list str)) (m (map str any))) -> (map str any)
+    (if (null ks) m (with-lasts (cdr ks) (put m (cat "*" (lt/last-part (car ks))) t))))
+
+  ;; ---- Unfolding ----
+  ;; Context #(table locals namespace opens keep trusted). locals maps every declared name to anything, and the last
+  ;; component of each to t under the key `*name`, so most names are ruled out by one lookup; `:name` marks a type. trusted is nil or a
+  ;; one-element list with a set of closed propositions whose arguments still count. keep is 'core to unfold only
+  ;; propositions and definitions that ignore an argument, which leaves models and constants closed, and 'dead for the
+  ;; propositions that ignore one. Otherwise it is the set of full names to leave alone unless they ignore an argument,
+  ;; and everything else is unfolded all the way down.
+
+  ;; Term x with local definitions replaced by their meaning.
+  (def inline ((x any) (cx (vec any))) -> any
+    (if (null (map-keys (at cx 1)))
+      x
+      (let ((r (inl x cx 0))) (if (symbolp (at cx 4)) (car r) (car (open-locals (car r) cx 6 (cdr r)))))))
+
+  ;; True iff call sites may replace the name q of entry e in context cx.
+  (def- unfolds-p ((q str) (e any) (cx (vec any))) -> bool
+    (and (eq (at e 0) 'fnd)
+         (cond ((eq (at cx 4) 'dead) (and (at e 3) (at e 4))) ((eq (at cx 4) 'core) (or (at e 3) (at e 4))) (t (or (at e 4) (not (has (at cx 4) q)))))))
+
+  ;; Function x of the definition q that calls q again, marked so that it stays closed, and passes `_`
+  ;; for every argument outside the live set m.
+  (def- skeleton ((q str) (x any) (m (map str bool)) (acc (list any))) -> any
+    (cond
+      ((not (eq (rd/kind x) 'lam)) (cons 'app (cons (list 'loc q 'kept) (reverse acc))))
+      (t (list 'lam (cadr x) (nth 2 x) (skeleton q (nth 3 x) m (cons (if (and (stringp (cadr x)) (has m (cadr x))) (cadr x) "_") acc))))))
+
+  ;; Copy k of the function of entry e of the definition q, with its parameters unless it has none. A function on the
+  ;; keep list that ignores an argument is not opened: only that argument goes.
+  (def- instance-of ((q str) (e any) (cx (vec any)) (k i64)) -> any
+    (let ((f (retag (if (and (not (symbolp (at cx 4))) (has (at cx 4) q) (not (at e 3))) (skeleton q (at e 2) (rd/live (body-of (at e 2)) (map) nil) nil) (at e 2)) (cat "~" (str k))))) (if (null (at e 1)) f (list 'fnd (at e 1) f))))
+
+  ;; Unfold the local names left in x by up to d levels, numbering from k: (term . next-number).
+  (def- open-locals ((x any) (cx (vec any)) (d i64) (k i64)) -> (pair any i64)
+    (cond
+      ((not (pairp x)) (cons x k))
+      ((eq (car x) 'loc)
+       (let ((e (if (has (at cx 0) (cadr x)) (get (at cx 0) (cadr x)) nil)))
+         (cond
+           ((or (null e) (pairp (cddr x)) (not (unfolds-p (cadr x) e cx))) (cons x k))
+           ((or (fx<= d 0) (fx> k 200)) (cons (list 'opq (cadr x)) k))
+           (t (open-locals (instance-of (cadr x) e cx k) cx (fx- d 1) (fx+ k 1))))))
+      (t (let* ((a (open-locals (car x) cx d k)) (b (open-locals (cdr x) cx d (cdr a)))) (cons (cons (car a) (car b)) (cdr b))))))
+
+  ;; Unfold in x, numbering each unfolding from k: (term . next-number).
+  (def- inl ((x any) (cx (vec any)) (k i64)) -> (pair any i64)
+    (let ((h (rd/kind x)))
+      (cond
+        ((stringp x) (let ((r (inl-name x cx k))) (if (eq (rd/kind (car r)) 'fnd) (cons (list 'app (car r)) (cdr r)) r)))
+        ((null h) (cons x k))
+        ((or (eq h 'by) (eq h 'fnd) (eq h 'loc) (eq h 'opq)) (cons x k))
+        ((and (eq h 'app) (stringp (cadr x)))
+         (let* ((f (inl-name (cadr x) cx k)) (r (inl-list (cddr x) cx (cdr f) nil))) (cons (cons 'app (cons (car f) (car r))) (cdr r))))
+        ((and (eq h 'explicit) (stringp (cadr x))) (let ((f (inl-name (cadr x) cx k))) (cons (list 'explicit (car f)) (cdr f))))
+        ((or (eq h 'all) (eq h 'ex) (eq h 'lam) (eq h 'let) (eq h 'named) (eq h 'op))
+         (let ((r (inl-list (cddr x) cx k nil))) (cons (cons h (cons (cadr x) (car r))) (cdr r))))
+        ((eq h 'proj) (let ((r (inl (cadr x) cx k))) (cons (list 'proj (car r) (nth 2 x)) (cdr r))))
+        ((eq h 'match) (let* ((d (inl-list (cadr x) cx k nil)) (a (inl-arms (nth 2 x) cx (cdr d) nil))) (cons (list 'match (car d) (car a)) (cdr a))))
+        ((eq h 'fn) (let ((a (inl-arms (cadr x) cx k nil))) (cons (list 'fn (car a)) (cdr a))))
+        (t (let ((r (inl-list (cdr x) cx k nil))) (cons (cons h (car r)) (cdr r)))))))
+
+  ;; Unfold in every element.
+  (def- inl-list ((xs (list any)) (cx (vec any)) (k i64) (acc (list any))) -> (pair any i64)
+    (if (null xs) (cons (reverse acc) k) (let ((r (inl (car xs) cx k))) (inl-list (cdr xs) cx (cdr r) (cons (car r) acc)))))
+
+  ;; Unfold in the bodies of match arms.
+  (def- inl-arms ((arms (list any)) (cx (vec any)) (k i64) (acc (list any))) -> (pair any i64)
+    (if (null arms)
+      (cons (reverse acc) k)
+      (let ((r (inl (nth 2 (car arms)) cx k))) (inl-arms (cdr arms) cx (cdr r) (cons (list (caar arms) (cadr (car arms)) (car r)) acc)))))
+
+  ;; Meaning of the free name nm at a call site. `x.f` is a field of x when only x is a definition that unfolds
+  ;; here. More than 400 unfoldings in one term close every further one.
+  (def- inl-name ((nm str) (cx (vec any)) (k i64)) -> (pair any i64)
+    (let* ((free (and (ls/ident-tok-p nm) (not (lt/bound-p nm)))) (q (if (and free (has (at cx 1) (cat "*" (lt/last-part nm)))) (resolve nm (at cx 2) (at cx 3) (at cx 1)) nil))
+           (e (if (and q (has (at cx 0) q)) (get (at cx 0) q) nil)) (d (if (and free (null q)) (s/last-index-of nm ".") -1)))
+      (cond
+        ((fx> d 0)
+         (let ((r (inl-name (sub nm 0 d) cx k))) (if (or (stringp (car r)) (not (null (member (rd/kind (car r)) '(loc opq))))) (cons nm k) (cons (list 'proj (car r) (sub nm (fx+ d 1) (len nm))) (cdr r)))))
+        ((null q) (cons nm k))
+        ((equal q "*ambiguous") (cons (list 'opq nm) k))
+        ((or (null e) (and (not (eq (at e 0) 'opq)) (not (unfolds-p q e cx)))) (cons (list 'loc q) k))
+        ((or (eq (at e 0) 'opq) (fx> k 400)) (cons (if (and (pairp (at cx 5)) (has (car (at cx 5)) q)) (list 'loc q) (list 'opq q)) k))
+        (t (cons (instance-of q e cx k) (fx+ k 1))))))
+
+  ;; Copy of x whose bound variables get the extra tag tg, so two copies never share a variable.
+  (def- retag ((x any) (tg str)) -> any
+    (cond
+      ((stringp x) (if (lt/bound-p x) (let ((h (lt/head-of x))) (cat h tg (sub x (len h) (len x)))) x))
+      ((pairp x) (cons (retag (car x) tg) (retag (cdr x) tg)))
+      (t x))))

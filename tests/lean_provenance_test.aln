@@ -1,0 +1,10 @@
+#!/usr/bin/env -S build/alien-run --lib-dir lib
+;;; Compatibility entry point. Keep the only suite in tests/tooling.
+(import sh :as sh)
+
+;; Forward both output streams and the original failure status.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/tooling/lean_provenance_test.aln") "")))
+    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+    (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+    (at r 0)))

@@ -1,0 +1,11 @@
+#!/usr/bin/env -S build/alien-run --lib-dir lib
+;;; Fast structural reconciliation, not a substitute for fresh extraction or kernel replay.
+(import rv_proof_value :as pv)
+
+;; --records emits sorted path, category, role, closure digest, override count and obligation IDs as TSV.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args (list "--self-test")) (pv/self-test))
+      ((or (null args) (equal args (list "--records"))) (pv/audit "." (pairp args)))
+      (t (progn (print-err "usage: audit_proof_value.aln [--records | --self-test]") 2)))))

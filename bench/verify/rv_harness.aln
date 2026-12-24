@@ -1,0 +1,927 @@
+;;; bench/verify/rv_harness.aln -- Static liveness check for Alien differential harnesses
+;;; A harness earns credit for a proof file only when code reachable from its CLI entry point uses the proof path, reads
+;;; a file or runs a program, and compares something. A path in a comment, an uncalled helper, an unused binding, a
+;;; constant-false branch, a discarded expression or a closure nobody calls earns nothing. Building a closure runs none
+;;; of its body: a `lambda` counts only where it is applied, bound to a name that is called, or passed to a function
+;;; known to call that argument. Names follow lexical scope, and a branch whose condition is a constant is dead. Calls
+;;; that pass a constant or a function are read in place, so the constant reaches the tests of the callee, and nothing runs
+;;; after code that always exits, returns early or fails. Whatever cannot be followed withholds credit.
+;;; This is a floor, not a proof that the comparison is the right one: reviewers judge that.
+(module rv_harness
+  (import str :as s)
+  (export harness-live-p)
+
+  ;; Part of a possibly qualified symbol after its last `/`. A name that ends with `/`, such as `fx/`, is whole.
+  (def- base-name ((nm str)) -> str
+    (let ((i (s/last-index-of nm "/")))
+      (if (or (fx< i 0) (fx= i (fx- (len nm) 1))) nm (sub nm (fx+ i 1) (len nm)))))
+
+  ;; Operations that observe the outside world: file reads and program runs.
+  (def- observes-p ((nm str)) -> bool
+    (let ((b (base-name nm)))
+      (or (s/starts-with b "exec-") (s/starts-with b "read-file") (s/starts-with b "sys-exec"))))
+
+  ;; Operations that compare two values.
+  (def- compares-p ((nm str)) -> bool
+    (not (null (member (base-name nm) '("equal" "eq" "fx=" "=" "f64=" "u64=" "string-eq-at")))))
+
+  ;; ---- Context ----
+  ;; #(functions fuel constants assigned ids globals exits). functions maps every function in scope to its record, fuel
+  ;; bounds how deep calls are read in place, constants maps local names to (value), or to nil when the value is unknown,
+  ;; assigned holds every name the program changes with `setq` and `(m` for every macro m it defines, ids numbers the
+  ;; binding of each local name, globals holds the top-level functions, and exits tells how each of them always leaves its
+  ;; caller. A record is #(parameters body scope tag): scope is the context of a local closure and nil for a top-level one.
+
+  ;; Context cx with functions fs, constants cs and ids is.
+  (def- with-scope ((cx any) (fs any) (cs any) (is any)) -> any
+    (vec fs (at cx 1) cs (at cx 3) is (at cx 5) (at cx 6)))
+
+  ;; Context cx with fuel n.
+  (def- with-fuel ((cx any) (n i64)) -> any
+    (vec (at cx 0) n (at cx 2) (at cx 3) (at cx 4) (at cx 5) (at cx 6)))
+
+  ;; Context in which the body of record r runs when it is called from cx, with one unit less fuel.
+  (def- body-scope ((cx any) (r any)) -> any
+    (with-fuel (if (null (at r 2)) (with-scope cx (at cx 5) (map) (map)) (at r 2)) (fx- (at cx 1) 1)))
+
+  ;; Context in which every name in ns is bound to something unknown by binding number id.
+  (def- hide ((cx any) (ns (list str)) (id i64)) -> any
+    (if (null ns)
+      cx
+      (hide (with-scope cx (del (at cx 0) (car ns)) (put (at cx 2) (car ns) nil) (put (at cx 4) (car ns) id)) (cdr ns) id)))
+
+  ;; Context cx with nm bound to init, whose value is read in context vx: a closure or the name of a function becomes
+  ;; callable, and a constant keeps its value. A name that is ever assigned stays unknown.
+  (def- bind-name ((cx any) (vx any) (nm str) (init any) (id i64)) -> any
+    (let ((h (hide cx (list nm) id)))
+      (cond
+        ((has (at cx 3) nm) h)
+        ((and (lambda-p init) (pairp (cdr init)))
+         (with-scope h (put (at h 0) nm (vec (cadr init) (cddr init) vx (cat nm "#" (str id)))) (at h 2) (at h 4)))
+        ((and (symbolp init) (not (null init)) (has (at vx 0) (str init)))
+         (with-scope h (put (at h 0) nm (get (at vx 0) (str init))) (at h 2) (at h 4)))
+        (t (let ((c (const-of vx init))) (if c (with-scope h (at h 0) (put (at h 2) nm c) (at h 4)) h))))))
+
+  ;; Context cx with every (name value) of bs bound. seq marks `let`, where a value sees the bindings before it; values of
+  ;; parameters are read in context out.
+  (def- bind-each ((cx any) (out any) (bs (list any)) (seq bool) (id i64)) -> any
+    (if (null bs) cx (bind-each (bind-name cx (if seq cx out) (car (car bs)) (cadr (car bs)) id) out (cdr bs) seq id)))
+
+  ;; ---- Constants ----
+
+  ;; Operators whose value on constants is computed here.
+  (def- const-op-p ((nm str)) -> bool
+    (not (null (member nm '("not" "null" "equal" "eq" "eql" "fx=" "=" "string=" "fx<" "<" "fx>" ">" "fx<=" "<=" "fx>=" ">=" "fx+" "+" "fx-" "-"
+                            "fx*" "*" "fx/" "/" "fxmod" "mod" "fxand" "fxor" "fxxor" "min" "max" "fxmin" "fxmax" "list" "cons" "vec" "pairp" "listp" "len" "stringp"
+                            "numberp" "symbolp" "vecp" "mapp" "cat" "str" "car" "cdr" "cadr" "cddr" "caar" "nth" "at" "reverse" "append" "member" "sub" "byte" "map" "put"
+                            "get" "has" "del" "map-keys" "starts-with" "ends-with" "contains" "trim" "last-index-of" "empty-p" "identity")))))
+
+  ;; Value of x as a one-element list when x is constant, else nil. Bodies of functions are read too.
+  (def- const-of ((cx any) (x any)) -> any (const-node cx (unthread x)))
+
+  ;; Value of x, which is no threading form.
+  (def- const-node ((cx any) (x any)) -> any
+    (cond
+      ((null x) (list nil))
+      ((and (symbolp x) (has (at cx 2) (str x))) (get (at cx 2) (str x)))
+      ((or (eq x t) (eq x 't) (eq x 'true)) (list t))
+      ((eq x 'false) (list nil))
+      ((or (stringp x) (numberp x)) (list x))
+      ((symbolp x) nil)
+      ((not (pairp x)) nil)
+      ((lambda-p (car x))
+       (let ((z (if (pairp (cdr (car x))) (zip-params (cadr (car x)) (cdr x) nil) nil)))
+         (if z (const-of (bind-each cx cx (car z) nil 0) (last-of (cddr (car x)))) nil)))
+      ((or (not (symbolp (car x))) (null (car x))) nil)
+      ((has (at cx 0) (str (car x))) (const-call cx (get (at cx 0) (str (car x))) (cdr x)))
+      ((or (has (at cx 2) (str (car x))) (has (at cx 3) (cat "(" (str (car x))))) nil)
+      ((eq (car x) 'quote) (if (pairp (cdr x)) (list (cadr x)) nil))
+      ((eq (car x) 'progn) (const-of cx (last-of (cdr x))))
+      ((and (eq (car x) 'if) (pairp (cdr x)) (pairp (cddr x)))
+       (let ((c (const-of cx (cadr x))))
+         (cond ((null c) (same-const (const-of cx (nth 2 x)) (if (pairp (cdr (cddr x))) (const-of cx (nth 3 x)) (list nil))))
+               ((car c) (const-of cx (nth 2 x))) ((pairp (cdr (cddr x))) (const-of cx (nth 3 x))) (t (list nil)))))
+      (t (const-form cx (base-name (str (car x))) (cdr x)))))
+
+  ;; The constant both a and b stand for, or nil: a branch nobody can predict does not matter when all of them agree.
+  (def- same-const ((a any) (b any)) -> any (if (and a b (equal a b)) a nil))
+
+  ;; Value of the `match` or `case` clauses cs on a value c, which is constant or nil. A clause that may or may not take
+  ;; the value has to agree with what follows it. data marks `case`.
+  (def- const-clauses ((cx any) (c any) (cs any) (data bool)) -> any
+    (if (not (and (pairp cs) (pairp (car cs))))
+      nil
+      (let* ((p (caar cs)) (k (clause-takes p c data)))
+        (if (eq k 'no)
+          (const-clauses cx c (cdr cs) data)
+          (let* ((named (and c (not data) (symbolp p) (not (null p)) (not (eq p t)) (not (eq p '_)))) (hx (hide cx (if data nil (pattern-names p nil)) 0))
+                 (v (const-of (if named (with-scope hx (at hx 0) (put (at hx 2) (str p) c) (at hx 4)) hx) (last-of (cdr (car cs))))))
+            (if (eq k 'yes) v (same-const v (const-clauses cx c (cdr cs) data))))))))
+
+  ;; Whether the clause pattern p takes the constant c, or a value nobody knows when c is nil.
+  (def- clause-takes ((p any) (c any) (data bool)) -> sym
+    (cond
+      (c (takes p (car c) data))
+      ((or (eq p t) (eq p 't) (eq p '_) (eq p 'else) (and (not data) (symbolp p) (not (null p)))) 'yes)
+      (t 'unknown)))
+
+  ;; Value of the body xs of `catch-return`. A `return-val` in plain sight ends it; one deeper inside leaves it unknown.
+  (def- const-catch ((cx any) (xs any)) -> any
+    (cond
+      ((not (pairp xs)) (list nil))
+      ((and (pairp (car xs)) (eq (car (car xs)) 'return-val) (pairp (cdr (car xs)))) (const-of cx (cadr (car xs))))
+      ((or (has (mentioned-in (car xs) (map)) "return-val") (fx> (leaves cx (car xs)) 0)) nil)
+      ((pairp (cdr xs)) (const-catch cx (cdr xs)))
+      (t (const-of cx (car xs)))))
+
+  ;; Value of the form or operator h on the operands xs.
+  (def- const-form ((cx any) (h str) (xs any)) -> any
+    (cond
+      ((or (equal h "and") (equal h "or")) (const-logic cx xs (equal h "or") (list (equal h "and"))))
+      ((and (pairp xs) (or (equal h "let") (equal h "let*") (equal h "par-let"))) (const-of (bind-each cx cx (let-pairs (car xs) nil) t 0) (last-of (cdr xs))))
+      ((equal h "cond") (const-cond cx xs))
+      ((and (pairp xs) (or (equal h "when") (equal h "unless")))
+       (let ((c (const-of cx (car xs)))) (cond ((null c) nil) ((eq (null (car c)) (equal h "unless")) (const-of cx (last-of (cdr xs)))) (t (list nil)))))
+      ((and (equal h "funcall") (pairp xs)) (const-of cx xs))
+      ((and (pairp xs) (or (equal h "match") (equal h "case"))) (const-clauses cx (const-of cx (car xs)) (cdr xs) (equal h "case")))
+      ((equal h "catch-return") (const-catch cx xs))
+      ((and (pairp xs) (pairp (car xs)) (or (equal h "if-let") (equal h "when-let"))) (const-if-let cx (car xs) (cdr xs) (equal h "if-let")))
+      ((const-op-p h) (let ((vs (const-args cx xs nil))) (if (or (null vs) (and (member 'xa-truthy (car vs)) (not (equal h "not")) (not (equal h "null")))) nil (const-apply h (car vs)))))
+      (t nil)))
+
+  ;; Value of `if-let` or `when-let` with binding b.
+  (def- const-if-let ((cx any) (b any) (body any) (two bool)) -> any
+    (let ((c (const-of cx (last-of b))))
+      (cond
+        ((null c) nil)
+        ((car c) (const-of (bind-name cx cx (var-name b) (last-of b) 0) (if two (car body) (last-of body))))
+        ((and two (pairp (cdr body))) (const-of cx (cadr body)))
+        (t (list nil)))))
+
+  ;; Value of a call of record r.
+  (def- const-call ((cx any) (r any) (xs any)) -> any
+    (let ((z (if (fx> (at cx 1) 3) (zip-params (at r 0) xs nil) nil)))
+      (if z (const-of (with-fuel (bind-each (body-scope cx r) cx (car z) nil 0) (fx- (at cx 1) 2)) (last-of (at r 1))) nil)))
+
+  ;; Value of `cond` clauses.
+  (def- const-cond ((cx any) (cs any)) -> any
+    (if (not (and (pairp cs) (pairp (car cs))))
+      (list nil)
+      (let ((c (const-of cx (caar cs))))
+        (cond ((null c) nil) ((null (car c)) (const-cond cx (cdr cs))) ((null (cdr (car cs))) c) (t (const-of cx (last-of (cdr (car cs)))))))))
+
+  ;; Last element of xs.
+  (def- last-of ((xs any)) -> any (cond ((not (pairp xs)) nil) ((pairp (cdr xs)) (last-of (cdr xs))) (t (car xs))))
+
+  ;; Value of `and` or `or`. A constant that decides it wins even beside unknown operands; an `or` is then only known to be
+  ;; true, which the value `xa-truthy` stands for.
+  (def- const-logic ((cx any) (xs any) (any-true bool) (acc any)) -> any
+    (if (not (pairp xs))
+      acc
+      (let ((c (const-of cx (car xs))))
+        (cond
+          ((null c) (let ((r (const-logic cx (cdr xs) any-true acc))) (if (and r (decides-p r any-true)) (if any-true (list 'xa-truthy) r) nil)))
+          ((decides-p c any-true) c)
+          (t (const-logic cx (cdr xs) any-true c))))))
+
+  ;; True iff the constant c settles an `or` (any-true) or an `and`.
+  (def- decides-p ((c any) (any-true bool)) -> bool (if any-true (not (null (car c))) (null (car c))))
+
+  ;; Values of constant arguments wrapped in a list, or nil when some argument is unknown.
+  (def- const-args ((cx any) (xs any) (acc (list any))) -> any
+    (if (not (pairp xs))
+      (list (reverse acc))
+      (let ((c (const-of cx (car xs)))) (if (null c) nil (const-args cx (cdr xs) (cons (car c) acc))))))
+
+  ;; Fold a two-argument operator over at least two numbers.
+  (def- fold-numbers ((op str) (acc any) (vs (list any))) -> any
+    (cond
+      ((null vs) (list acc))
+      ((not (and (numberp acc) (numberp (car vs)))) nil)
+      (t (fold-numbers op (cond ((equal op "+") (+ acc (car vs))) ((equal op "*") (* acc (car vs))) ((equal op "min") (if (< (car vs) acc) (car vs) acc)) (t (if (> (car vs) acc) (car vs) acc))) (cdr vs)))))
+
+  ;; True iff every element is a string.
+  (def- all-strings-p ((vs (list any))) -> bool (or (null vs) (and (stringp (car vs)) (all-strings-p (cdr vs)))))
+
+  ;; Operator name without the `fx` of machine integers.
+  (def- plain-op ((op str)) -> str (if (and (s/starts-with op "fx") (fx> (len op) 2)) (sub op 2 (len op)) op))
+
+  ;; Apply a constant operator to values: a one-element list, or nil when it does not apply to them.
+  (def- const-apply ((op0 str) (vs (list any))) -> any
+    (let* ((op (plain-op op0)) (n (len vs)) (a (if (pairp vs) (car vs) nil)) (b (if (fx> n 1) (cadr vs) nil)))
+      (cond
+        ((equal op "list") (list vs))
+        ((equal op "vec") (list (apply vec vs)))
+        ((and (equal op "map") (fx= n 0)) (list (map)))
+        ((and (fx= n 3) (equal op "put") (mapp a)) (list (put a b (nth 2 vs))))
+        ((and (equal op "cat") (all-strings-p vs)) (list (string-join vs "")))
+        ((and (fx> n 1) (not (null (member op '("+" "*" "min" "max"))))) (fold-numbers op a (cdr vs)))
+        ((fx= n 1) (const-one op a))
+        ((fx= n 2) (const-two op a b))
+        ((and (fx= n 3) (equal op "sub") (stringp a) (fixnum-p b) (fixnum-p (nth 2 vs)) (fx>= b 0) (fx<= b (nth 2 vs)) (fx<= (nth 2 vs) (len a)))
+         (list (sub a b (nth 2 vs))))
+        (t nil))))
+
+  ;; True iff x is a small integer.
+  (def- fixnum-p ((x any)) -> bool (and (numberp x) (equal (str x) (str (floor-of x))) (< x 1000000000) (> x -1000000000)))
+
+  ;; x when it prints as an integer, else 0.
+  (def- floor-of ((x any)) -> any (if (fx>= (bytes-find-byte (str x) 0 46) 0) 0 x))
+
+  ;; Apply an operator to one value.
+  (def- const-one ((op str) (a any)) -> any
+    (cond
+      ((or (equal op "not") (equal op "null")) (list (null a)))
+      ((equal op "identity") (list a))
+      ((equal op "pairp") (list (pairp a)))
+      ((equal op "listp") (list (or (null a) (pairp a))))
+      ((equal op "stringp") (list (stringp a)))
+      ((equal op "numberp") (list (numberp a)))
+      ((equal op "symbolp") (list (symbolp a)))
+      ((equal op "vecp") (list (vecp a)))
+      ((equal op "mapp") (list (mapp a)))
+      ((equal op "map-keys") (if (mapp a) (list (map-keys a)) nil))
+      ((equal op "str") (if (or (stringp a) (numberp a)) (list (str a)) nil))
+      ((equal op "trim") (if (stringp a) (list (s/trim a)) nil))
+      ((equal op "len") (if (or (stringp a) (pairp a) (null a) (vecp a)) (list (len a)) nil))
+      ((equal op "empty-p") (if (or (stringp a) (pairp a) (null a)) (list (or (null a) (and (stringp a) (fx= (len a) 0)))) nil))
+      ((and (null a) (not (null (member op '("car" "cdr" "cadr" "cddr" "caar" "reverse" "append"))))) (list nil))
+      ((not (pairp a)) nil)
+      ((equal op "car") (list (car a)))
+      ((equal op "cdr") (list (cdr a)))
+      ((equal op "reverse") (list (reverse a)))
+      ((equal op "cadr") (list (if (pairp (cdr a)) (cadr a) nil)))
+      ((equal op "cddr") (list (if (pairp (cdr a)) (cddr a) nil)))
+      ((and (equal op "caar") (pairp (car a))) (list (caar a)))
+      (t nil)))
+
+  ;; Apply an operator to two values.
+  (def- const-two ((op str) (a any) (b any)) -> any
+    (cond
+      ((equal op "cons") (list (cons a b)))
+      ((not (null (member op '("equal" "eq" "eql" "=" "string=")))) (list (equal a b)))
+      ((and (equal op "member") (or (null b) (pairp b))) (list (member a b)))
+      ((and (equal op "append") (or (null a) (pairp a)) (or (null b) (pairp b))) (list (append a b)))
+      ((and (equal op "nth") (fixnum-p a) (fx>= a 0) (pairp b) (fx< a (len b))) (list (nth a b)))
+      ((and (equal op "at") (vecp a) (fixnum-p b) (fx>= b 0) (fx< b (len a))) (list (at a b)))
+      ((and (equal op "byte") (stringp a) (fixnum-p b) (fx>= b 0) (fx< b (len a))) (list (byte a b)))
+      ((mapp a) (cond ((equal op "has") (list (has a b))) ((equal op "get") (list (if (has a b) (get a b) nil))) ((equal op "del") (list (del a b))) (t nil)))
+      ((and (stringp a) (stringp b))
+       (cond ((equal op "starts-with") (list (s/starts-with a b))) ((equal op "ends-with") (list (s/ends-with a b)))
+             ((equal op "contains") (list (s/contains a b))) ((equal op "last-index-of") (list (s/last-index-of a b))) (t nil)))
+      ((not (and (numberp a) (numberp b))) nil)
+      ((equal op "<") (list (< a b)))
+      ((equal op ">") (list (> a b)))
+      ((equal op "<=") (list (<= a b)))
+      ((equal op ">=") (list (>= a b)))
+      ((equal op "-") (list (- a b)))
+      ((not (and (fixnum-p a) (fixnum-p b))) nil)
+      ((equal op "and") (list (fxand a b)))
+      ((equal op "or") (list (fxor a b)))
+      ((or (< a 0) (<= b 0)) nil)
+      ((equal op "/") (list (fx/ a b)))
+      ((equal op "mod") (list (fxmod a b)))
+      (t nil)))
+
+  ;; Constant truth of a test: 'yes, 'no or 'unknown.
+  (def- truth ((cx any) (x any)) -> sym
+    (let ((c (const-of cx x))) (cond ((null c) 'unknown) ((car c) 'yes) (t 'no))))
+
+  ;; ---- State ----
+
+  ;; State is #(symbols strings notes). A symbol key `x` means x is mentioned and `(x` means x is called. notes holds the
+  ;; next binding number under `#` and one entry per call read in place.
+  (def- no-state () -> any (vec (map) (map) (map)))
+
+  ;; Record a mention.
+  (def- leaf ((x any) (st any)) -> any
+    (cond
+      ((stringp x) (vec (at st 0) (put (at st 1) x t) (at st 2)))
+      ((and (symbolp x) (not (null x))) (vec (put (at st 0) (str x) t) (at st 1) (at st 2)))
+      (t st)))
+
+  ;; Record a call of the function named by symbol h.
+  (def- call-leaf ((h sym) (st any)) -> any
+    (vec (put (put (at st 0) (str h) t) (cat "(" (str h)) t) (at st 1) (at st 2)))
+
+  ;; State st with symbols ss.
+  (def- with-symbols ((st any) (ss any)) -> any (vec ss (at st 1) (at st 2)))
+
+  ;; State st with note k set to v.
+  (def- note ((st any) (k str) (v any)) -> any (vec (at st 0) (at st 1) (put (at st 2) k v)))
+
+  ;; Number of the next binding.
+  (def- next-id ((st any)) -> i64 (if (has (at st 2) "#") (get (at st 2) "#") 1))
+
+  ;; Library functions and builtins that call every function argument they receive. `xa-try` is not one of them: its second
+  ;; function runs only after an error, so it proves nothing about a run that succeeds.
+  (def- calls-all-args-p ((nm str)) -> bool
+    (not (null (member (base-name nm)
+                       '("map-list" "map-vec" "map-fold" "filter-list" "foldl" "foldr" "fold" "reduce" "each"
+                         "for-each" "pmap" "pmap-vec" "pfold" "with-temp-dir" "future" "unwind-protect")))))
+
+  ;; Library functions that call their function arguments once per element of a collection.
+  (def- per-element-p ((nm str)) -> bool
+    (not (null (member (base-name nm) '("map-list" "map-vec" "map-fold" "filter-list" "foldl" "foldr" "fold" "reduce" "each" "for-each" "pmap" "pmap-vec" "pfold")))))
+
+  ;; True iff some argument of a per-element function is an empty collection: the only constant argument of a call with two,
+  ;; or the last one that is not a function.
+  (def- empty-input-p ((cx any) (xs any) (last any) (n i64) (some bool)) -> bool
+    (if (not (pairp xs))
+      (or (empty-const-p last) (and (fx= n 2) some))
+      (let ((c (if (lambda-p (car xs)) nil (const-of cx (car xs))))) (empty-input-p cx (cdr xs) (if (lambda-p (car xs)) last c) (fx+ n 1) (or some (empty-const-p c))))))
+
+  ;; True iff the constant c is an empty collection.
+  (def- empty-const-p ((c any)) -> bool
+    (and (pairp c) (or (null (car c)) (equal (car c) "") (equal (str (car c)) (str (map))) (equal (str (car c)) (str (vec))))))
+
+  ;; Builtins that call only their first argument.
+  (def- calls-first-arg-p ((nm str)) -> bool
+    (or (equal nm "funcall") (equal nm "apply") (equal nm "spawn") (equal (base-name nm) "xa-try")))
+
+  ;; Walk every element in order, up to one that never returns.
+  (def- walk-all ((cx any) (xs any) (st any)) -> any
+    (cond
+      ((not (pairp xs)) st)
+      ((fx> (leaves cx (car xs)) 0) (walk cx (car xs) st))
+      (t (walk-all cx (cdr xs) (walk cx (car xs) st)))))
+
+  ;; Walk the body of a lambda that is known to run. Its parameters hide outer names inside the body only.
+  (def- walk-lambda ((cx any) (f any) (st any)) -> any
+    (if (pairp (cdr f)) (walk-scoped cx (param-names (cadr f) nil) (cddr f) st) st))
+
+  ;; Walk body with the names ns bound to unknown values, and give those names their outer state back afterwards.
+  (def- walk-scoped ((cx any) (ns (list str)) (body any) (st any)) -> any
+    (let ((id (next-id st))) (restore-all ns st (walk-body (hide cx ns id) body (note (forget ns st) "#" (fx+ id 1))))))
+
+  ;; Names of a parameter list.
+  (def- param-names ((ps any) (acc (list str))) -> (list str)
+    (cond
+      ((pairp ps) (param-names (cdr ps) (cons (var-name ps) acc)))
+      ((and (symbolp ps) (not (null ps))) (cons (str ps) acc))
+      (t acc)))
+
+  ;; State without any mention or call of the names ns.
+  (def- forget ((ns (list str)) (st any)) -> any
+    (if (null ns) st (forget (cdr ns) (restore (cat "(" (car ns)) nil (restore (car ns) nil st)))))
+
+  ;; State st in which the names ns are as they were in before.
+  (def- restore-all ((ns (list str)) (before any) (st any)) -> any
+    (if (null ns)
+      st
+      (restore-all (cdr ns) before
+        (restore (cat "(" (car ns)) (has (at before 0) (cat "(" (car ns))) (restore (car ns) (has (at before 0) (car ns)) st)))))
+
+  ;; Walk `((lambda (p ...) body ...) x ...)` as a binding of each parameter to its argument.
+  (def- walk-applied ((cx any) (f any) (xs any) (st any)) -> any
+    (let ((z (if (pairp (cdr f)) (zip-params (cadr f) xs nil) nil)))
+      (if (null z)
+        (walk-lambda cx f (walk-all cx xs st))
+        (walk-bound cx cx (car z) (cddr f) st nil))))
+
+  ;; ((name value) ...) in a list for a parameter list and the arguments it takes, or nil when they do not fit. A `&rest`
+  ;; parameter gets the list of what is left, and an `&optional` one may get nil.
+  (def- zip-params ((ps any) (xs any) (acc (list any))) -> any
+    (cond
+      ((and (null ps) (null xs)) (list (reverse acc)))
+      ((not (pairp ps)) nil)
+      ((and (equal (var-name ps) "&rest") (pairp (cdr ps))) (list (reverse (cons (list (var-name (cdr ps)) (cons 'list xs)) acc))))
+      ((equal (var-name ps) "&optional") (zip-optional (cdr ps) xs acc))
+      ((or (not (pairp xs)) (s/starts-with (var-name ps) "&")) nil)
+      (t (zip-params (cdr ps) (cdr xs) (cons (list (var-name ps) (car xs)) acc)))))
+
+  ;; The same for parameters after `&optional`.
+  (def- zip-optional ((ps any) (xs any) (acc (list any))) -> any
+    (cond
+      ((or (null ps) (s/starts-with (var-name ps) "&")) (zip-params ps xs acc))
+      (t (zip-optional (cdr ps) (if (pairp xs) (cdr xs) nil) (cons (list (var-name ps) (if (pairp xs) (car xs) nil)) acc)))))
+
+  ;; `(-> x (f a) ...)` or `(->> x (f a) ...)` with each step applied to the one before it, or x when it is neither. Binding
+  ;; forms get one spelling, see `plain-form`.
+  (def- unthread ((x any)) -> any
+    (let ((h (if (and (pairp x) (symbolp (car x)) (not (null (car x))) (pairp (cdr x))) (base-name (str (car x))) "")))
+      (plain-form (if (or (equal h "->") (equal h "->>")) (thread-steps (cadr x) (cddr x) (equal h "->>")) x))))
+
+  ;; x with `bind`, `if-some`, `when-some`, `if-match` and `when-match` written as the `mv-let`, `if-let`, `when-let` or
+  ;; `match` that does the same. Their first operand is a pattern, which runs nothing even when it looks like a call.
+  (def- plain-form ((x any)) -> any
+    (let* ((h (if (and (pairp x) (symbolp (car x)) (not (null (car x)))) (str (car x)) "")) (full (and (pairp x) (pairp (cdr x)) (pairp (cddr x))))
+           (body (if full (cdr (cddr x)) nil)))
+      (cond
+        ((equal h "bind") (cons 'mv-let (cdr x)))
+        ((equal h "if-some") (cons 'if-let (cdr x)))
+        ((equal h "when-some") (cons 'when-let (cdr x)))
+        ((and full (equal h "when-match")) (list 'match (nth 2 x) (cons (cadr x) body) (list '_ nil)))
+        ((and full (equal h "if-match"))
+         (list 'match (nth 2 x) (list (cadr x) (if (pairp body) (car body) nil)) (list '_ (if (and (pairp body) (pairp (cdr body))) (cadr body) nil))))
+        (t x))))
+
+  ;; Apply steps to x, as the last argument or as the first.
+  (def- thread-steps ((x any) (steps any) (last bool)) -> any
+    (if (not (pairp steps))
+      x
+      (let ((f (car steps)))
+        (thread-steps (cond ((not (pairp f)) (list f x)) (last (append f (list x))) (t (cons (car f) (cons x (cdr f))))) (cdr steps) last))))
+
+  ;; Walk the arguments of a library function. all marks one that calls every function argument, first one that calls only
+  ;; the next. The caller has checked that every argument returns.
+  (def- walk-args ((cx any) (xs any) (all bool) (first bool) (st any)) -> any
+    (if (not (pairp xs))
+      st
+      (let ((x (car xs)))
+        (walk-args cx (cdr xs) all nil
+          (cond
+            ((not (or all first)) (walk cx x st))
+            ((lambda-p x) (walk-lambda cx x st))
+            ((and (symbolp x) (not (null x))) (call-leaf x st))
+            (t (walk cx x st)))))))
+
+  ;; True iff x is a lambda form.
+  (def- lambda-p ((x any)) -> bool (and (pairp x) (eq (car x) 'lambda)))
+
+  ;; What is known about an argument: `=value` for a constant, `@tag` for a function, or "" for anything else.
+  (def- arg-key ((cx any) (x any) (id i64)) -> str
+    (cond
+      ((lambda-p x) (cat "@" (str id)))
+      ((and (symbolp x) (not (null x)) (has (at cx 0) (str x))) (cat "@" (at (get (at cx 0) (str x)) 3)))
+      (t (let ((c (const-of cx x))) (if c (cat "=" (str c)) "")))))
+
+  ;; Keys of all arguments.
+  (def- arg-keys ((cx any) (xs any) (id i64) (acc (list str))) -> (list str)
+    (if (pairp xs) (arg-keys cx (cdr xs) (fx+ id 1) (cons (arg-key cx (car xs) (fx+ (fx* id 100) (len acc))) acc)) (reverse acc)))
+
+  ;; True iff some key is not empty.
+  (def- any-known-p ((ks (list str))) -> bool (and (pairp ks) (or (not (equal (car ks) "")) (any-known-p (cdr ks)))))
+
+  ;; Walk a call of the symbol h. A local closure, or a function that gets a constant or a function, is read in place with
+  ;; its parameters bound, so a branch the arguments rule out stays dead. Any other top-level function is recorded and
+  ;; `reach` reads it once.
+  (def- walk-call ((cx any) (h sym) (xs any) (st any)) -> any
+    (let ((nm (str h)))
+      (cond
+        ((fx> (any-arg-leaves cx xs) 0) (walk-all cx xs st))
+        ((has (at cx 3) (cat "(" nm)) (if (get (at cx 3) (cat "(" nm)) (walk-args cx xs nil nil st) st))
+        ((has (at cx 0) nm)
+         (let* ((r (get (at cx 0) nm)) (ks (arg-keys cx xs (next-id st) nil)))
+           (if (or (at r 2) (any-known-p ks))
+             (enter cx r xs (cat "!" (at r 3) "(" (string-join ks ",")) (leaf h st))
+             (let ((z (zip-params (at r 0) xs nil)))
+               (if z (walk-values cx (car z) (mentioned-in (at r 1) (map)) (call-leaf h st)) (walk-args cx xs nil nil (call-leaf h st)))))))
+        ((has (at cx 2) nm) (walk-args cx xs nil nil (call-leaf h st)))
+        ((and (equal nm "funcall") (pairp xs)) (walk cx xs st))
+        ((and (per-element-p nm) (empty-input-p cx xs nil 0 nil)) st)
+        (t (walk-args cx xs (calls-all-args-p nm) (calls-first-arg-p nm) (call-leaf h st))))))
+
+  ;; Every symbol in x.
+  (def- mentioned-in ((x any) (m (map str any))) -> (map str any)
+    (cond ((pairp x) (mentioned-in (cdr x) (mentioned-in (car x) m))) ((and (symbolp x) (not (null x))) (put m (str x) t)) (t m)))
+
+  ;; Walk the value of each (name value) whose name the callee uses. calls and mentions are keys `(x` and `x` of m.
+  (def- walk-values ((cx any) (bs (list any)) (m (map str any)) (st any)) -> any
+    (if (null bs)
+      st
+      (let ((nm (car (car bs)))) (walk-values cx (cdr bs) m (walk-init cx nm (cadr (car bs)) (has m (cat "(" nm)) (has m nm) st)))))
+
+  ;; Read the call of record r in place. The same call with the same known arguments is read once, and a call that is still
+  ;; being read, runs out of fuel or passes the wrong number of arguments earns nothing.
+  (def- enter ((cx any) (r any) (xs any) (key str) (st any)) -> any
+    (let ((z (zip-params (at r 0) xs nil)) (known (has (at st 2) key)))
+      (cond
+        ((or (fx<= (at cx 1) 0) (null z)) st)
+        ((and known (eq (get (at st 2) key) 'busy)) st)
+        (known (walk-values cx (car z) (get (at st 2) key) st))
+        (t
+         (let* ((id (next-id st)) (bx (body-scope cx r)) (ns (param-names (at r 0) nil))
+                (in (walk-body (bind-each bx cx (car z) nil id) (at r 1) (vec (map) (at st 1) (put (put (at st 2) "#" (fx+ id 1)) key 'busy))))
+                (out (visible (map-keys (at (forget ns in) 0)) bx cx (at st 0))))
+           (walk-values cx (car z) (at in 0) (note (vec out (at in 1) (at in 2)) key (at in 0))))))))
+
+  ;; Symbols ks seen in a body of scope bx, added to m when they mean the same thing in the calling scope cx.
+  (def- visible ((ks (list str)) (bx any) (cx any) (m any)) -> any
+    (if (null ks)
+      m
+      (let* ((k (car ks)) (nm (if (s/starts-with k "(") (sub k 1 (len k)) k)) (a (has (at bx 4) nm)) (b (has (at cx 4) nm)))
+        (visible (cdr ks) bx cx (if (if (and a b) (equal (get (at bx 4) nm) (get (at cx 4) nm)) (and (not a) (not b))) (put m k t) m)))))
+
+  ;; Collect only strings from quoted data.
+  (def- walk-data ((x any) (st any))
+    (cond
+      ((pairp x) (walk-data (cdr x) (walk-data (car x) st)))
+      ((stringp x) (leaf x st))
+      (t st)))
+
+  ;; Forms that only compute a value from their operands.
+  (def- pure-head-p ((h any)) -> bool
+    (and (symbolp h)
+         (or (compares-p (str h)) (s/starts-with (base-name (str h)) "read-file")
+             (not (null (member (str h) '("if" "and" "or" "not" "cond" "when" "unless" "null" "list" "cons" "vec" "cat" "len")))))))
+
+  ;; True iff dropping the value of x drops everything x does: atoms, closures, and pure forms over those.
+  (def- inert-p ((x any)) -> bool
+    (or (not (pairp x)) (eq (car x) 'quote) (lambda-p x)
+        (and (or (pairp (car x)) (pure-head-p (car x)) (eq (car x) t)) (all-inert-p x))))
+
+  ;; True iff every element of xs is inert.
+  (def- all-inert-p ((xs any)) -> bool
+    (or (not (pairp xs)) (and (inert-p (car xs)) (all-inert-p (cdr xs)))))
+
+  ;; ---- Early exits ----
+  ;; How code always leaves what surrounds it, as a sum of 1 for the end of the program, 2 for `return-val` and 4 for an
+  ;; error; 0 when it can finish normally.
+
+  ;; Kind of the library function nm.
+  (def- exit-kind ((nm str)) -> i64
+    (let ((b (base-name nm)))
+      (cond
+        ((not (null (member b '("exit" "sys-exit" "os-exit" "die" "halt")))) 1)
+        ((equal b "return-val") 2)
+        ((not (null (member b '("error" "throw" "raise" "panic" "abort" "xa-error")))) 4)
+        (t 0))))
+
+  ;; How evaluating x always leaves the code around it.
+  (def- leaves ((cx any) (x any)) -> i64 (node-leaves cx (unthread x)))
+
+  ;; The same for a node that is no threading form.
+  (def- node-leaves ((cx any) (x any)) -> i64
+    (cond
+      ((or (not (pairp x)) (null (car x))) 0)
+      ((lambda-p (car x))
+       (let ((a (any-arg-leaves cx (cdr x))) (z (if (pairp (cdr (car x))) (zip-params (cadr (car x)) (cdr x) nil) nil)))
+         (cond ((fx> a 0) a) ((null z) 0) (t (body-leaves (bind-each cx cx (car z) nil 0) (cddr (car x)))))))
+      ((not (symbolp (car x))) 0)
+      ((has (at cx 0) (str (car x)))
+       (let ((a (any-arg-leaves cx (cdr x)))) (if (fx> a 0) a (call-leaves cx (get (at cx 0) (str (car x))) (cdr x)))))
+      ((has (at cx 2) (str (car x))) (any-arg-leaves cx (cdr x)))
+      (t (form-leaves cx (base-name (str (car x))) (cdr x)))))
+
+  ;; First operand that leaves decides.
+  (def- any-arg-leaves ((cx any) (xs any)) -> i64
+    (if (pairp xs) (let ((a (leaves cx (car xs)))) (if (fx> a 0) a (any-arg-leaves cx (cdr xs)))) 0))
+
+  ;; How a call of record r leaves. A top-level function that always does is known from `exit-table`; a closure or a call
+  ;; with a constant is read in place.
+  (def- call-leaves ((cx any) (r any) (xs any)) -> i64
+    (let ((k (if (and (null (at r 2)) (has (at cx 6) (at r 3))) (get (at cx 6) (at r 3)) 0)))
+      (cond
+        ((fx> k 0) k)
+        ((or (fx<= (at cx 1) 4) (and (null (at r 2)) (not (any-known-p (arg-keys cx xs 0 nil))))) 0)
+        (t
+         (let ((z (zip-params (at r 0) xs nil)))
+           (if z (body-leaves (with-fuel (bind-each (body-scope cx r) cx (car z) nil 0) (fx- (at cx 1) 2)) (at r 1)) 0))))))
+
+  ;; How a body leaves: like the first of its forms that does.
+  (def- body-leaves ((cx any) (xs any)) -> i64 (any-arg-leaves cx xs))
+
+  ;; Two alternatives leave only when both do.
+  (def- either ((a i64) (b i64)) -> i64 (if (or (fx= a 0) (fx= b 0)) 0 (fxor a b)))
+
+  ;; How the form or library call h with operands xs leaves.
+  (def- form-leaves ((cx any) (h str) (xs any)) -> i64
+    (let ((a (if (and (pairp xs) (null (member h '("cond" "if-let" "when-let" "mv-let" "multiple-value-bind")))) (leaves cx (car xs)) 0)))
+      (cond
+        ((not (null (member h '("quote" "lambda" "future" "spawn" "defer")))) 0)
+        ((equal h "progn") (body-leaves cx xs))
+        ((and (pairp xs) (or (equal h "let") (equal h "let*") (equal h "par-let"))) (let-leaves cx (let-pairs (car xs) nil) (cdr xs)))
+        ((equal h "cond") (cond-leaves cx xs))
+        ((and (equal h "xa-try") (pairp xs)) (if (fx= (thunk-leaves cx (car xs)) 1) 1 0))
+        ((equal h "catch-return") (let ((m (body-leaves cx xs))) (if (fx= (fxand m 2) 0) m 0)))
+        ((and (pairp xs) (pairp (car xs)) (or (equal h "if-let") (equal h "when-let"))) (if-let-leaves cx (car xs) (cdr xs) (equal h "if-let")))
+        ((and (pairp xs) (pairp (cdr xs)) (or (equal h "mv-let") (equal h "multiple-value-bind")))
+         (let ((m (leaves cx (cadr xs)))) (if (fx> m 0) m (body-leaves (hide cx (pattern-names (car xs) nil) 0) (cddr xs)))))
+        ((and (fx> a 0) (not (equal h "unwind-protect"))) a)
+        ((and (equal h "if") (pairp xs) (pairp (cdr xs)))
+         (let ((k (truth cx (car xs))))
+           (cond ((eq k 'yes) (leaves cx (cadr xs))) ((eq k 'no) (body-leaves cx (cddr xs))) (t (either (leaves cx (cadr xs)) (body-leaves cx (cddr xs)))))))
+        ((and (pairp xs) (or (equal h "when") (equal h "unless")))
+         (if (eq (truth cx (car xs)) (if (equal h "when") 'yes 'no)) (body-leaves cx (cdr xs)) 0))
+        ((and (pairp xs) (or (equal h "and") (equal h "or")))
+         (let ((k (truth cx (car xs)))) (if (eq k (if (equal h "and") 'yes 'no)) (form-leaves cx h (cdr xs)) 0)))
+        ((and (pairp xs) (or (equal h "match") (equal h "case"))) (clauses-leave cx (const-of cx (car xs)) (cdr xs) (equal h "case") (equal h "match") -1))
+        ((not (null (member h '("while" "recv-match")))) 0)
+        (t (let ((m (any-arg-leaves cx xs))) (if (fx> m 0) m (exit-kind h)))))))
+
+  ;; How `if-let` or `when-let` with binding b leaves: with its value, or with the branches that can follow.
+  (def- if-let-leaves ((cx any) (b any) (body any) (two bool)) -> i64
+    (let* ((m (leaves cx (last-of b))) (k (truth cx (last-of b))) (hx (hide cx (pattern-names (car b) nil) 0))
+           (yes (if two (if (pairp body) (leaves hx (car body)) 0) (body-leaves hx body))) (no (if (and two (pairp body)) (body-leaves cx (cdr body)) 0)))
+      (cond ((fx> m 0) m) ((eq k 'yes) yes) ((eq k 'no) no) (t (either yes no)))))
+
+  ;; How a thunk given to `xa-try` leaves. `return-val` cannot cross `xa-try`: it fails there, and the failure is caught.
+  (def- thunk-leaves ((cx any) (f any)) -> i64
+    (cond
+      ((and (lambda-p f) (pairp (cdr f))) (body-leaves cx (cddr f)))
+      ((and (symbolp f) (not (null f)) (has (at cx 0) (str f))) (call-leaves cx (get (at cx 0) (str f)) nil))
+      (t 0)))
+
+  ;; How `let` bindings bs around body leave.
+  (def- let-leaves ((cx any) (bs (list any)) (body any)) -> i64
+    (if (null bs)
+      (body-leaves cx body)
+      (let ((a (leaves cx (cadr (car bs))))) (if (fx> a 0) a (let-leaves (bind-name cx cx (car (car bs)) (cadr (car bs)) 0) (cdr bs) body)))))
+
+  ;; How `cond` clauses leave.
+  (def- cond-leaves ((cx any) (cs any)) -> i64
+    (if (not (and (pairp cs) (pairp (car cs))))
+      0
+      (let ((a (leaves cx (caar cs))) (k (truth cx (caar cs))))
+        (cond
+          ((fx> a 0) a)
+          ((eq k 'yes) (body-leaves cx (cdr (car cs))))
+          ((eq k 'no) (cond-leaves cx (cdr cs)))
+          (t (either (body-leaves cx (cdr (car cs))) (cond-leaves cx (cdr cs))))))))
+
+  ;; How all `match` or `case` (data) clauses that can take the value c leave; c is nil when it is unknown. closed marks
+  ;; that a value no clause takes is an error.
+  (def- clauses-leave ((cx any) (c any) (cs any) (data bool) (closed bool) (m i64)) -> i64
+    (if (not (and (pairp cs) (pairp (car cs))))
+      (if (or (fx< m 0) (not closed)) 0 m)
+      (let ((k (clause-takes (caar cs) c data)))
+        (if (eq k 'no)
+          (clauses-leave cx c (cdr cs) data closed m)
+          (let* ((a (body-leaves (hide cx (if data nil (pattern-names (caar cs) nil)) 0) (cdr (car cs)))) (j (if (fx< m 0) a (fxor a m))))
+            (cond ((fx= a 0) 0) ((eq k 'yes) j) (t (clauses-leave cx c (cdr cs) data closed j))))))))
+
+  ;; Exit kinds of the top-level functions names that always leave, starting from tb. Each round follows one more call.
+  (def- exit-table ((names (list str)) (cx any) (tb (map str any)) (round i64)) -> (map str any)
+    (let* ((c (vec (at cx 0) (at cx 1) (at cx 2) (at cx 3) (at cx 4) (at cx 5) tb)) (nxt (exit-round names c tb)))
+      (if (or (fx= round 0) (equal (len (map-keys nxt)) (len (map-keys tb)))) nxt (exit-table names cx nxt (fx- round 1)))))
+
+  ;; One round of `exit-table`.
+  (def- exit-round ((names (list str)) (cx any) (tb (map str any))) -> (map str any)
+    (if (null names)
+      tb
+      (let* ((r (get (at cx 0) (car names))) (k (if (has tb (car names)) 0 (body-leaves (hide (with-fuel cx 0) (param-names (at r 0) nil) 0) (at r 1)))))
+        (exit-round (cdr names) cx (if (fx> k 0) (put tb (car names) k) tb)))))
+
+  ;; Walk a body: an inert form whose value is dropped does nothing at run time, and nothing runs after a form that leaves.
+  (def- walk-body ((cx any) (xs any) (st any))
+    (cond
+      ((not (pairp xs)) st)
+      ((or (null (cdr xs)) (fx> (leaves cx (car xs)) 0)) (walk cx (car xs) st))
+      ((inert-p (car xs)) (walk-body cx (cdr xs) st))
+      (t (walk-body cx (cdr xs) (walk cx (car xs) st)))))
+
+  ;; Walk `cond` clauses, skipping constant-false tests and everything after a constant-true one.
+  (def- walk-cond ((cx any) (cs any) (st any))
+    (if (not (and (pairp cs) (pairp (car cs))))
+      st
+      (let ((k (truth cx (caar cs))))
+        (cond
+          ((eq k 'no) (walk-cond cx (cdr cs) (walk-effect cx (caar cs) st)))
+          ((fx> (leaves cx (caar cs)) 0) (walk cx (caar cs) st))
+          ((eq k 'yes) (walk-body cx (cdr (car cs)) (walk-effect cx (caar cs) st)))
+          (t (walk-cond cx (cdr cs) (walk-body cx (cdr (car cs)) (walk cx (caar cs) st))))))))
+
+  ;; Walk x for what evaluating it does besides giving its value, because the value is a constant or nobody uses it.
+  (def- walk-effect ((cx any) (x0 any) (st any)) -> any
+    (let* ((x (unthread x0)) (h (if (and (pairp x) (symbolp (car x)) (not (null (car x)))) (base-name (str (car x))) "")) (args (and (pairp x) (pairp (cdr x)))))
+      (cond
+        ((inert-p x) st)
+        ((has (at cx 0) h) (walk cx x st))
+        ((or (equal h "and") (equal h "or")) (walk-effects cx (cdr x) (if (equal h "and") 'no 'yes) st))
+        ((or (equal h "progn") (equal h "catch-return")) (walk-body cx (append (cdr x) (list nil)) st))
+        ((and args (or (equal h "let") (equal h "let*") (equal h "par-let"))) (walk-let cx (cadr x) (append (cddr x) (list nil)) st))
+        ((and args (equal h "if") (pairp (cddr x)))
+         (if (and (inert-p (nth 2 x)) (all-inert-p (cdr (cddr x))))
+           (walk-effect cx (cadr x) st)
+           (walk-if cx (cadr x) (list 'progn (nth 2 x) nil) (if (pairp (cdr (cddr x))) (list (list 'progn (nth 3 x) nil)) nil) st)))
+        (t (walk cx x st)))))
+
+  ;; Walk operands of `and` or `or` for their effects, up to the first constant that decides the result.
+  (def- walk-effects ((cx any) (xs any) (stop sym) (st any)) -> any
+    (cond
+      ((not (pairp xs)) st)
+      ((or (eq (truth cx (car xs)) stop) (fx> (leaves cx (car xs)) 0)) (walk-effect cx (car xs) st))
+      (t (walk-effects cx (cdr xs) stop (walk-effect cx (car xs) st)))))
+
+  ;; Walk `and`/`or` operands up to the first constant that decides the result.
+  (def- walk-logic ((cx any) (xs any) (stop sym) (st any))
+    (cond
+      ((not (pairp xs)) st)
+      ((eq (truth cx (car xs)) stop) (walk-effect cx (car xs) st))
+      ((fx> (leaves cx (car xs)) 0) (walk cx (car xs) st))
+      (t (walk-logic cx (cdr xs) stop (walk cx (car xs) st)))))
+
+  ;; Name of a `let` variable or parameter at the head of b, written `x` or `(x type)`.
+  (def- var-name ((b any)) -> str
+    (let ((v (if (pairp b) (car b) b)))
+      (cond ((and (pairp v) (symbolp (car v))) (str (car v))) ((symbolp v) (str v)) (t ""))))
+
+  ;; Put key k back into the symbols of st iff had, else remove it.
+  (def- restore ((k str) (had bool) (st any))
+    (with-symbols st (if had (put (at st 0) k t) (del (at st 0) k))))
+
+  ;; Walk one initializer given whether the code after it calls or uses its name. A closure runs only if it is called. Any
+  ;; other value counts if it is used, or if it is bound to an ignored `_name` for its effect.
+  (def- walk-init ((cx any) (nm str) (init any) (called bool) (used bool) (st any))
+    (cond
+      ((lambda-p init) (if (and called (not (has (at cx 3) nm))) (walk-lambda cx init st) st))
+      ((and called (symbolp init) (not (null init))) (call-leaf init st))
+      ((not (pairp init)) (if used (walk cx init st) st))
+      ((const-of cx init) (walk-effect cx init st))
+      ((or used (and (s/starts-with nm "_") (not (inert-p init)))) (walk cx init st))
+      (t st)))
+
+  ;; Symbols of a pattern.
+  (def- pattern-names ((p any) (acc (list str))) -> (list str)
+    (cond
+      ((pairp p) (if (eq (car p) 'quote) acc (pattern-names (cdr p) (pattern-names (car p) acc))))
+      ((and (symbolp p) (not (null p)) (not (eq p t))) (cons (str p) acc))
+      (t acc)))
+
+  ;; Whether pattern or key p takes the constant v: 'yes, 'no or 'unknown. A `case` key is data, and so is a quoted symbol.
+  (def- takes ((p any) (v any) (data bool)) -> sym
+    (cond
+      ((or (eq p t) (eq p 't) (eq p '_) (eq p 'else)) 'yes)
+      ((and data (pairp p)) (if (member v p) 'yes 'no))
+      ((or data (null p) (stringp p) (numberp p)) (if (equal p v) 'yes 'no))
+      ((symbolp p) 'yes)
+      ((and (pairp p) (eq (car p) 'quote) (pairp (cdr p))) (if (equal (cadr p) v) 'yes 'no))
+      ((and (pairp p) (or (null v) (stringp v) (numberp v))) (if (and (eq (car p) 'list) (null (cdr p)) (null v)) 'yes 'no))
+      (t 'unknown)))
+
+  ;; Walk `match` (data nil) or `case` (data t) clauses of value x. When x is constant only a clause that takes it can run.
+  (def- walk-choice ((cx any) (c any) (cs any) (data bool) (st any)) -> any
+    (if (not (and (pairp cs) (pairp (car cs))))
+      st
+      (let* ((k (if (null c) 'unknown (takes (caar cs) (car c) data)))
+             (st1 (if (eq k 'no) st (walk-scoped cx (if data nil (pattern-names (caar cs) nil)) (cdr (car cs)) st))))
+        (if (eq k 'yes) st1 (walk-choice cx c (cdr cs) data st1)))))
+
+  ;; Walk `if-let` or `when-let` with binding b. The body is dead when the value is nil, the other branch when it is not, and
+  ;; both when the value never arrives.
+  (def- walk-if-let ((cx any) (b any) (body any) (two bool) (st any)) -> any
+    (let* ((k (truth cx (last-of b))) (st1 (walk cx (last-of b) st)) (yes (if two (list (car body)) body))
+           (dead (fx> (leaves cx (last-of b)) 0)) (st2 (if (or dead (eq k 'no)) st1 (walk-scoped cx (pattern-names (car b) nil) yes st1))))
+      (if (and two (not dead) (not (eq k 'yes))) (walk-all cx (cdr body) st2) st2)))
+
+  ;; Walk an `if` with test c, first branch a and the remaining branch in a list.
+  (def- walk-if ((cx any) (c any) (a any) (b any) (st any))
+    (let ((k (truth cx c)))
+      (cond
+        ((fx> (leaves cx c) 0) (walk cx c st))
+        ((eq k 'yes) (walk cx a (walk-effect cx c st)))
+        ((eq k 'no) (walk-all cx b (walk-effect cx c st)))
+        (t (walk-branches cx (cons a b) (walk cx c st))))))
+
+  ;; Walk alternatives, each of which can run.
+  (def- walk-branches ((cx any) (xs any) (st any)) -> any
+    (if (pairp xs) (walk-branches cx (cdr xs) (walk cx (car xs) st)) st))
+
+  ;; Walk `when` or `while` (run-on 'yes) or `unless` (run-on 'no): the body is dead when the test is the other constant.
+  (def- walk-guard ((cx any) (c any) (body any) (run-on sym) (st any))
+    (let ((k (truth cx c)))
+      (cond
+        ((fx> (leaves cx c) 0) (walk cx c st))
+        ((eq k run-on) (walk-body cx body (walk-effect cx c st)))
+        ((eq k 'unknown) (walk cx c (walk-body cx body st)))
+        (t (walk-effect cx c st)))))
+
+  ;; Walk `let` bindings.
+  (def- walk-let ((cx any) (bs any) (body any) (st any))
+    (walk-bound cx cx (let-pairs bs nil) body st t))
+
+  ;; `let` bindings as ((name value) ...).
+  (def- let-pairs ((bs any) (acc (list any))) -> (list any)
+    (if (not (pairp bs))
+      (reverse acc)
+      (let ((b (car bs))) (let-pairs (cdr bs) (cons (list (var-name b) (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)) acc)))))
+
+  ;; Walk ((name value) ...) from the last binding to the first around body, which runs in context cx. seq marks `let`,
+  ;; where a value sees the bindings before it. Values of parameters are read in the caller's context out.
+  (def- walk-bound ((out any) (cx any) (bs (list any)) (body any) (st any) (seq bool))
+    (if (null bs)
+      (walk-body cx body st)
+      (let* ((nm (car (car bs))) (init (cadr (car bs))) (vx (if seq cx out)) (ns (list nm)) (id (next-id st)))
+        (if (fx> (leaves vx init) 0)
+          (walk vx init st)
+          (let* ((in (walk-bound out (bind-name cx vx nm init id) (cdr bs) body (note (forget ns st) "#" (fx+ id 1)) seq))
+                 (called (has (at in 0) (cat "(" nm))) (used (has (at in 0) nm)))
+            ;; The value is outside the scope of its own name.
+            (walk-init vx nm init called used (restore-all ns st in)))))))
+
+  ;; Walk `match` or `case` on value x: its clauses run only if x returns.
+  (def- walk-value ((cx any) (x any) (cs any) (data bool) (st any)) -> any
+    (if (fx> (leaves cx x) 0) (walk cx x st) (walk cx x (walk-choice cx (const-of cx x) cs data st))))
+
+  ;; Collect the symbols and strings that live code in node can evaluate.
+  (def- walk ((cx any) (node any) (st any)) -> any (walk-node cx (unthread node) st))
+
+  ;; The same for a node that is no threading form.
+  (def- walk-node ((cx any) (node any) (st any)) -> any
+    (if (not (pairp node))
+      (leaf node st)
+      (let* ((h (car node)) (hn (if (and (symbolp h) (not (null h))) (base-name (str h)) "")) (args (pairp (cdr node))))
+        (cond
+          ((eq h 'quote) (walk-data (cdr node) st))
+          ((and (eq h 'if) args (pairp (cddr node))) (walk-if cx (cadr node) (nth 2 node) (cdr (cddr node)) st))
+          ((and args (or (equal hn "when") (equal hn "while"))) (walk-guard cx (cadr node) (cddr node) 'yes st))
+          ((and args (equal hn "unless")) (walk-guard cx (cadr node) (cddr node) 'no st))
+          ((and args (or (equal hn "match") (equal hn "recv-match"))) (walk-value cx (cadr node) (cddr node) nil st))
+          ((and args (equal hn "case")) (walk-value cx (cadr node) (cddr node) t st))
+          ((and args (pairp (cddr node)) (or (equal hn "mv-let") (equal hn "multiple-value-bind")))
+           (if (fx> (leaves cx (nth 2 node)) 0)
+             (walk cx (nth 2 node) st)
+             (walk cx (nth 2 node) (walk-scoped cx (pattern-names (cadr node) nil) (cdr (cddr node)) st))))
+          ((and args (or (equal hn "if-let") (equal hn "when-let")) (pairp (cadr node)))
+           (walk-if-let cx (cadr node) (cddr node) (equal hn "if-let") st))
+          ((eq h 'cond) (walk-cond cx (cdr node) st))
+          ((or (eq h 'and) (eq h 'or))
+           (if (const-of cx node) (walk-effect cx node st) (walk-logic cx (cdr node) (if (eq h 'and) 'no 'yes) st)))
+          ((and args (or (eq h 'let) (eq h 'let*) (eq h 'par-let))) (walk-let cx (cadr node) (cddr node) st))
+          ((or (eq h 'progn) (eq h 'catch-return)) (walk-body cx (cdr node) st))
+          ((eq h 'lambda) st)
+          ((lambda-p h) (walk-applied cx h (cdr node) st))
+          ((fx> (len hn) 0) (walk-call cx h (cdr node) st))
+          (t (walk-all cx node st))))))
+
+  ;; Drop a return type and an effect row from the front of a definition body.
+  (def- strip-sig ((xs any))
+    (cond
+      ((not (pairp xs)) xs)
+      ((and (eq (car xs) '->) (pairp (cdr xs))) (strip-sig (cddr xs)))
+      ((and (pairp (cdr xs)) (symbolp (car xs)) (s/starts-with (str (car xs)) "!")) (strip-sig (cdr xs)))
+      ((and (pairp (cdr xs)) (pairp (car xs)) (symbolp (caar xs)) (s/starts-with (str (caar xs)) "!")) (strip-sig (cdr xs)))
+      (t xs)))
+
+  ;; Index top-level and module-level definitions by name as records.
+  (def- index-defs ((forms any) (m (map str any))) -> (map str any)
+    (if (not (pairp forms))
+      m
+      (let ((f (car forms)))
+        (index-defs (cdr forms)
+          (cond
+            ((not (and (pairp f) (pairp (cdr f)))) m)
+            ((eq (car f) 'module) (index-defs (cddr f) m))
+            ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (pairp (cddr f)))
+             (put m (var-name (cdr f)) (vec (car (cddr f)) (strip-sig (cdr (cddr f))) nil (var-name (cdr f)))))
+            (t m))))))
+
+  ;; Names called by live code, from the `(name` keys.
+  (def- called-names ((ks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((s/starts-with (car ks) "(") (called-names (cdr ks) (cons (sub (car ks) 1 (len (car ks))) acc)))
+      (t (called-names (cdr ks) acc))))
+
+  ;; Push unvisited definitions that live code calls.
+  (def- push-calls ((ks (list str)) (defs (map str any)) (seen (map str bool)) (wl (list str)))
+    (cond
+      ((null ks) (cons seen wl))
+      ((and (has defs (car ks)) (not (has seen (car ks))))
+       (push-calls (cdr ks) defs (put seen (car ks) t) (cons (car ks) wl)))
+      (t (push-calls (cdr ks) defs seen wl))))
+
+  ;; True iff some string satisfies want.
+  (def- any-string-p ((ks (list str)) (want any)) -> bool
+    (cond ((null ks) nil) ((funcall want (car ks)) t) (t (any-string-p (cdr ks) want))))
+
+  ;; True iff some called name is an operation accepted by which. A program that defines the name itself does not count.
+  (def- any-op-p ((ks (list str)) (which sym) (defs (map str any))) -> bool
+    (cond
+      ((null ks) nil)
+      ((and (not (has defs (car ks))) (if (eq which 'observe) (observes-p (car ks)) (compares-p (car ks)))) t)
+      (t (any-op-p (cdr ks) which defs))))
+
+  ;; Names assigned by `setq` anywhere in x, and `(m` for every macro m defined there, true iff its
+  ;; body mentions each parameter. Only then do the operands of a call count.
+  (def- assigned-names ((x any) (m (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp x)) m)
+      ((and (eq (car x) 'setq) (pairp (cdr x)) (symbolp (cadr x))) (assigned-names (cdr x) (put m (str (cadr x)) t)))
+      ((and (eq (car x) 'defmacro) (pairp (cdr x))) (assigned-names (cddr x) (put m (cat "(" (var-name (cdr x))) (uses-all-p (cddr x)))))
+      (t (assigned-names (cdr x) (assigned-names (car x) m)))))
+
+  ;; True iff the macro body after the parameter list at the head of x mentions every parameter.
+  (def- uses-all-p ((x any)) -> bool
+    (and (pairp x) (all-mentioned-p (param-names (car x) nil) (mentioned-in (cdr x) (map)))))
+
+  ;; True iff every name except `&rest` markers is in m.
+  (def- all-mentioned-p ((ns (list str)) (m (map str any))) -> bool
+    (or (null ns) (and (or (s/starts-with (car ns) "&") (has m (car ns))) (all-mentioned-p (cdr ns) m))))
+
+  ;; Visit each reachable definition once and stop as soon as all three facts are established.
+  (def- reach ((wl (list str)) (defs (map str any)) (cx any) (seen (map str bool)) (want any) (path bool) (obs bool) (cmp bool)) -> bool
+    (cond
+      ((and path obs cmp) t)
+      ((null wl) nil)
+      (t
+       (let* ((d (get defs (car wl)))
+              (st (walk-scoped cx (param-names (at d 0) nil) (at d 1) (no-state)))
+              (syms (called-names (map-keys (at st 0)) nil))
+              (nx (push-calls syms defs seen (cdr wl))))
+         (reach (cdr nx) defs cx (car nx) want
+           (or path (any-string-p (map-keys (at st 1)) want))
+           (or obs (any-op-p syms 'observe defs))
+           (or cmp (any-op-p syms 'compare defs)))))))
+
+  ;; True iff raw is an Alien program whose live code uses a string accepted by want, observes something and compares.
+  (def harness-live-p ((raw str) (want any)) -> bool
+    (let ((pr (try-parse-lisp raw)))
+      (if (not (eq (at pr 0) 'ok))
+        nil
+        (let ((defs (index-defs (at pr 1) (map))))
+          (if (not (has defs "xa-cli-main"))
+            nil
+            (let ((cx (vec defs 8 (map) (assigned-names (at pr 1) (map)) (map) defs (map))))
+              (reach (list "xa-cli-main") defs (vec defs 8 (map) (at cx 3) (map) defs (exit-table (map-keys defs) cx (map) 12)) (put (map) "xa-cli-main" t) want nil nil nil))))))))

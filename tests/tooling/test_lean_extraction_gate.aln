@@ -7,6 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import crypto :as crypto)
 
 ;; Walk up from dir until bench/verify/run_verify.aln is located, or return nil.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -340,6 +341,27 @@
 (def- add-registration ((src str) (entry str)) -> str
   (let ((anchor "    (rv-entry \"alien-prelude\"")) (replace-once src anchor (cat "    " entry "\n" anchor))))
 
+;; Lines without the proof_value.lock row of path p, before acc.
+(def- drop-lock-row ((lines (list str)) (p str) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((or (equal (car lines) "") (s/starts-with (car lines) (cat p " "))) (drop-lock-row (cdr lines) p acc))
+        (t (drop-lock-row (cdr lines) p (cons (car lines) acc)))))
+
+;; Rewrite the lockfile of wt without the row of path p, and with one that binds the generated file at p when bind.
+(def- relock ((wt str) (p str) (bind bool)) -> any (!io !fs !fs-ro)
+  (let* ((lk (sh/path-join wt "bench/verify/proof_value.lock"))
+         (rows (drop-lock-row (s/split-lines (read-file lk)) p nil))
+         (row (if bind (cat p " support:generated @surface " (crypto/sha256-hex (read-file (sh/path-join wt p)))) "")))
+    (write-file lk (cat (string-join (if bind (s/sort-strings (cons row rows)) rows) "\n") "\n"))))
+
+;; Register the generated file at p as the extracted module nm of run_verify.aln in wt, and bind it in the lockfile. A new
+;; Lean file needs both: the proof ratchet rejects one that only a comment mentions.
+(def- wire-module ((wt str) (nm str) (p str)) -> any (!io !fs !fs-ro)
+  (let* ((rv (sh/path-join wt "bench/verify/run_verify.aln")) (anchor "    (vec \"WireCheckedExtracted\" 'extracted ")
+         (_rv (write-file rv (replace-once (read-file rv) anchor
+                (cat "    (vec \"" nm "\" 'extracted \"" p "\" \"lib/hpack_checked.aln\" nil)\n" anchor)))))
+    (relock wt p t)))
+
 ;; Round-4 hardening tests (part 1): candidate run_verify + removed domain [TRUST-DEFER], local Lean dep scan,
 ;; and unguarded tools/check-fake-extraction.aln rejection.
 (def- run-round4-hardening-checks ((wt str) (base-sha str) (runner str)
@@ -360,13 +382,20 @@
          (r-cmt (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f0 (chk (not (fx= (at r-cmt 0) 0))
                "check_pre_push --staged rejects comment-only manifest mention under One-Reader AST parity" fails))
-         ;; 1b. A reachable registration in the candidate manifest + run_verify -> [TRUST-DEFER], rc=0
+         ;; 1b. A manifest entry and a lockfile row for a module that run_verify.aln only names in a comment stay rejected
          (_wmf (write-file ext-sc (add-registration mf-orig (cat "(rv-entry \"demo\" \"NewDemoExtracted\" \"" nd-rel "\" nil nil \"\")"))))
-         (_s1 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln")))
+         (_lk1 (relock wt nd-rel t))
+         (_s1b (git-in wt (list "add" "bench/verify/check-lean-extraction.aln" "bench/verify/proof_value.lock")))
+         (r-cv (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
+         (f0b (chk (rejected-with-p r-cv (cat "new support:generated file is not wired support: " nd-rel))
+                "check_pre_push --staged rejects a new module that run_verify only names in a comment" f0))
+         ;; 1c. A reachable registration in the candidate manifest + run_verify -> [TRUST-DEFER], rc=0
+         (_wm1 (wire-module wt "NewDemoExtracted" nd-rel))
+         (_s1 (git-in wt (list "add" "bench/verify/run_verify.aln" "bench/verify/proof_value.lock")))
          (r-nd (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (nd-out (combined-out r-nd))
          (f1 (chk (and (fx= (at r-nd 0) 0) (s/contains nd-out "[TRUST-DEFER]"))
-               "check_pre_push --staged defers newly registered run_verify + AST manifest domain with [TRUST-DEFER] (rc=0)" f0))
+               "check_pre_push --staged defers newly registered run_verify + AST manifest domain with [TRUST-DEFER] (rc=0)" f0b))
          ;; 2. Removed domain in candidate manifest (consistent with wire_roots.txt) -> [TRUST-DEFER], rc=0
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (wc-rel "bench/verify/wire_checked/WireCheckedExtracted.lean")
@@ -378,7 +407,8 @@
          (wr-p (sh/path-join wt wr-rel))
          (_wwr2 (write-file wr-p (s/replace-all (sh/read-file-or wr-p "") wc-rel
                                    "bench/verify/wire_checked/RenamedWire.lean")))
-         (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln" wr-rel)))
+         (_lk2 (relock wt wc-rel nil))
+         (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln" "bench/verify/proof_value.lock" wr-rel)))
          (r-del (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (del-out (combined-out r-del))
          (f2 (chk (and (fx= (at r-del 0) 0) (s/contains del-out "[TRUST-DEFER]"))
@@ -479,8 +509,15 @@
          (_d3 (write-file (sh/path-join wt "docs/cli-and-tooling.md")
                 (cat (sh/read-file-or (sh/path-join wt "docs/cli-and-tooling.md") "") "\n")))
          (r-lt1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--staged")))
+         ;; The pre-push gate also runs the proof ratchet, which takes a new file only as a registered module
+         (_wlt2 (write-file (sh/path-join wt lit-rel) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (mf10 (sh/read-file-or ext-sc ""))
+         (_wmf10 (write-file ext-sc (add-registration mf10 (cat "(rv-entry \"demo\" \"LiteralNameExtracted\" \"" lit-rel "\" nil nil \"\")"))))
+         (_wm10 (wire-module wt "LiteralNameExtracted" lit-rel))
+         (_slt2 (git-in wt (list "--literal-pathspecs" "add" "--force" "--" lit-rel "bench/verify/check-lean-extraction.aln"
+                                 "bench/verify/run_verify.aln" "bench/verify/proof_value.lock")))
          (r-lt2 (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
-         (f6 (chk (and (fx= (at r-lt1 0) 0) (fx= (at r-lt2 0) 0))
+         (f6 (chk (and (fx= (at r-lt1 0) 0) (fx= (at r-lt2 0) 0) (s/contains (combined-out r-lt2) (cat "[OK] added " lit-rel)))
                "staged leading-colon :LiteralName.lean with dirty tree passes both standalone --staged and check_pre_push --staged (--literal-pathspecs)" f5)))
     f6))
 
@@ -1889,6 +1926,7 @@
                 (list "--suite" "extra" "--update")))
          (f0 (chk (and (fx= (at gen 0) 0) (sh/file-p (sh/path-join wt out))) "generate new candidate suite" fails))
          (f0a (suite-defer-boundaries root wt env spec row (unused-suite-checks root wt env sc src entry f0)))
+         (_wire0 (wire-module wt "ExtraExtracted" out))
          (f1 (suite-commit-check wt base env "add registered suite" "" f0a))
          (added (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
          (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify")))
@@ -2245,7 +2283,8 @@
         nil)
       (collect-group-results (cdr res) (if (fx= rc 0) fails (fx+ fails 1))))))
 
-;; Build sh/run-parallel JobSpecs for each fixture group name in grps inside parent-owned base-td (600s timeout).
+;; Build sh/run-parallel JobSpecs for each fixture group name in grps inside parent-owned base-td. The 1200s timeout only
+;; stops a hang: each pre-push gate here also runs the proof ratchet, which is slow on a loaded host.
 (def- build-group-specs ((grps (list str)) (runner str) (lib-dir str) (self-sc str) (base-td str)
                          (envp (list (pair str str))) (root str) (acc (list any))) -> (list any)
   (if (null grps)
@@ -2253,7 +2292,7 @@
     (let ((g (car grps)))
       (build-group-specs (cdr grps) runner lib-dir self-sc base-td envp root
         (cons (vec g (list runner "--lib-dir" lib-dir self-sc "--group" g "--td" (sh/path-join base-td g))
-                   envp root 600) acc)))))
+                   envp root 1200) acc)))))
 
 ;; Run independent fixture groups with at most three workers, honoring tighter pool caps.
 (def- run-tamper-checks ((root str) (runner str) (no-lean-path str) (fails i64))
