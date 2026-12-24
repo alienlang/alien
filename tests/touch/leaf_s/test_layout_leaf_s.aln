@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/leaf_s/test_layout_leaf_s.aln -- `ext/touch/core/am_layout_leaf_s.aln`: differential parity against
-;;; the embedded C11 flex / line-placement code it replaced (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
+;;; embedded C11 flex, wrapping and geometry oracles (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
 ;;; Wasm32 via Node), exact-exit mutants, and an 8-target object audit with --emit-header parity against
 ;;; `am_layout.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
 
@@ -250,7 +250,7 @@
     "    AT(201, place_same(sizes, n, avail, gap, (uint8_t)(k % 7), (uint8_t)((k / 7) % 3)));\n"
     "  }\n"
     "  return 0;\n}\n"
-    (drv-resolve-corpus)
+    (drv-resolve-corpus) (drv-geometry) (drv-boundaries) (drv-geometry-corpus)
     "int run(void) {\n"
     "  int rc = guards();\n"
     "  if (rc == 0) rc = goldens();\n"
@@ -258,6 +258,8 @@
     "  if (rc == 0) rc = corpora();\n"
     "  if (rc == 0) rc = resolve_guards();\n"
     "  if (rc == 0) rc = resolve_corpus();\n"
+    "  if (rc == 0) rc = boundaries();\n"
+    "  if (rc == 0) rc = geometry_corpus();\n"
     "  return rc;\n}\n"))
 
 ;; C11 reference arithmetic from the previous flex resolver.
@@ -493,6 +495,131 @@
     "  return 0;\n"
     "}\n"))
 
+;; Independent scalar C11 geometry. Check every node word, including neighbors on failed writes.
+(def- drv-geometry () -> str
+  (cat
+    "#define QMAX 536870911\n#define QMIN (-536870912)\n"
+    "typedef struct { int32_t w,h,minw,maxw,minh,maxh,top,right,bottom,left; uint32_t rest[5]; } Style;\n"
+    "static int size_same(const Style *s, int height, int64_t content, int64_t inner, int align) {\n"
+    "  int64_t v = height ? s->h : s->w, mn = height ? s->minh : s->minw, mx = height ? s->maxh : s->maxw;\n"
+    "  if (v < 0) {\n"
+    "    if (inner < 0) v = height ? content + s->top + s->bottom : content + s->left + s->right;\n"
+    "    else v = align == 3 || inner < content ? inner : content;\n"
+    "  }\n"
+    "  if (mx < mn) mx = mn;\n"
+    "  int64_t clamped = ref_clamp(v, mn, mx);\n"
+    "  int64_t got = am_layout_s_size((const uint32_t *)(const void *)s, height, content, inner, align);\n"
+    "  if (inner >= 0) return got == clamped;\n"
+    "  if (v < 0 || v > QMAX) return got == -2;\n"
+    "  return got >= 0 && (got >> 32) == v && (uint32_t)got == (uint32_t)clamped;\n}\n"
+    "static int64_t ref_shift(int align, int64_t d) {\n"
+    "  if (align == 1) return d / 2 - (d < 0 && d % 2 != 0);\n"
+    "  return align == 2 ? d : 0;\n}\n"
+    "static int position_same(int align, int64_t x, int64_t y, int64_t dx, int64_t dy) {\n"
+    "  uint32_t node[36];\n"
+    "  for (unsigned i = 0; i < 36; ++i) node[i] = 9000 + i;\n"
+    "  int64_t rc = am_layout_s_position(node, align, x, y, dx, dy);\n"
+    "  x += ref_shift(align, dx); y += ref_shift(align, dy);\n"
+    "  bool ok = x >= QMIN && x <= QMAX && y >= QMIN && y <= QMAX;\n"
+    "  if (rc != (ok ? 0 : -2)) return 0;\n"
+    "  for (unsigned i = 0; i < 36; ++i) {\n"
+    "    uint32_t want = ok && i == 11 ? (uint32_t)x : ok && i == 12 ? (uint32_t)y : 9000 + i;\n"
+    "    if (node[i] != want) return 0;\n"
+    "  }\n  return 1;\n}\n"
+    "static int mirror_same(int32_t width, int32_t x, int32_t w) {\n"
+    "  uint32_t a[5*36], b[5*36];\n"
+    "  for (unsigned i = 0; i < 5*36; ++i) a[i] = b[i] = 1000 + i;\n"
+    "  for (int k = 1; k <= 3; ++k) {\n"
+    "    int32_t cx = k == 1 ? x : k == 2 ? QMIN : QMAX;\n"
+    "    a[36*k+11] = (uint32_t)cx;\n"
+    "    a[36*k+13] = b[36*k+13] = (uint32_t)w;\n"
+    "    b[36*k+11] = (uint32_t)ref_clamp((int64_t)width - cx - w, 0, QMAX);\n"
+    "  }\n"
+    "  if (am_layout_s_mirror(a + 36, 3, width) != 0) return 0;\n"
+    "  for (unsigned i = 0; i < 5*36; ++i) if (a[i] != b[i]) return 0;\n"
+    "  return 1;\n}\n"
+    "static int scroll_same(int64_t top, int64_t bot, int64_t extent, int64_t scale) {\n"
+    "  int64_t pads = top + bot, content = extent + bot > pads ? extent + bot : pads;\n"
+    "  if (content < 0 || content > QMAX || content * scale > INT64_C(4194304) * 256) content = -2;\n"
+    "  return am_layout_s_scroll(top, bot, extent, scale) == content;\n}\n"
+    "static int line_same(const FlexRef *items, uint32_t n, int inner, int gap) {\n"
+    "  int64_t used = 0; uint32_t i = 0;\n"
+    "  for (; i < n; ++i) {\n"
+    "    int64_t b = fx_clamp(&items[i], items[i].base);\n"
+    "    if (i && used + gap + b > inner) break;\n"
+    "    used += (i ? gap : 0) + b;\n"
+    "  }\n"
+    "  return am_layout_s_line((const int64_t *)(const void *)items, n, inner, gap) == i;\n}\n"))
+
+;; One-unit witnesses for both sides of each bound, and distinct field values for ABI drift.
+(def- drv-boundaries () -> str
+  (cat
+    "static int boundaries(void) {\n"
+    "  Style s = {-1,-1,6,40,9,60,2,3,5,7,{0}};\n"
+    "  AT(100, size_same(&s, 0, 8, -1, 0));\n"
+    "  AT(101, size_same(&s, 1, 8, -1, 0));\n"
+    "  AT(102, size_same(&s, 0, QMAX - 10, -1, 0));\n"
+    "  AT(103, size_same(&s, 0, QMAX - 9, -1, 0));\n"
+    "  AT(104, size_same(&s, 1, -8, -1, 0));\n"
+    "  AT(105, size_same(&s, 0, 12, 24, 3));\n"
+    "  AT(106, size_same(&s, 1, 12, 24, 2));\n"
+    "  AT(107, size_same(&s, 1, 24, 12, 1));\n"
+    "  AT(108, size_same(&s, 0, 2, 20, 0));\n"
+    "  AT(109, size_same(&s, 1, 2, 20, 0));\n"
+    "  s.w = 0; s.h = 11; s.maxw = 2;\n"
+    "  AT(110, size_same(&s, 0, 13, -1, 0));\n"
+    "  AT(111, size_same(&s, 1, 13, 5, 3));\n"
+    "  AT(112, position_same(1, 10, 20, -3, 7));\n"
+    "  AT(113, position_same(2, 1, -1, 7, -8));\n"
+    "  AT(114, position_same(3, 2, 3, 8, 9));\n"
+    "  AT(115, position_same(0, QMAX, QMIN, 0, 0));\n"
+    "  AT(116, position_same(0, QMIN, QMAX, 0, 0));\n"
+    "  AT(117, position_same(2, QMAX, 0, 1, 0));\n"
+    "  AT(118, position_same(1, QMIN, 0, -1, 0));\n"
+    "  AT(119, position_same(2, 0, QMAX, 0, 1));\n"
+    "  AT(120, position_same(1, 0, QMIN, 0, -1));\n"
+    "  AT(121, position_same(0, INT64_MIN, INT64_MAX, 0, 0));\n"
+    "  AT(122, mirror_same(70, -4, 13));\n"
+    "  AT(123, am_layout_s_mirror(NULL, 1, 12) == -1);\n"
+    "  AT(124, am_layout_s_mirror((uint32_t *)WILD, -1, 12) == -1);\n"
+    "  AT(125, am_layout_s_mirror((uint32_t *)WILD, INT64_C(0x100000000), 12) == -1);\n"
+    "  AT(126, am_layout_s_mirror((uint32_t *)WILD, 0, 12) == 0);\n"
+    "  AT(127, scroll_same(7, 5, 0, 16));\n"
+    "  AT(128, scroll_same(7, 5, 12, 16));\n"
+    "  AT(129, scroll_same(1, 1, QMAX-1, 1));\n"
+    "  AT(130, scroll_same(1, 1, QMAX, 1));\n"
+    "  AT(131, scroll_same(0, 1, 67108863, 16));\n"
+    "  AT(132, scroll_same(0, 1, 67108864, 16));\n"
+    "  AT(133, scroll_same(0, -1, 0, 16));\n"
+    "  const FlexRef it[] = {{4,6,3,0,0},{9,0,7,0,0},{1,0,9,0,0}};\n"
+    "  AT(134, line_same(it, 3, 15, 2));\n"
+    "  AT(135, line_same(it, 3, 14, 2));\n"
+    "  AT(136, line_same(it, 3, 0, 0));\n"
+    "  AT(137, line_same(it, 3, 18, 2));\n"
+    "  AT(138, am_layout_s_line(WILD, 0, 10, 0) == 0);\n"
+    "  AT(139, am_layout_s_line(NULL, 1, 10, 0) == 0);\n"
+    "  AT(140, am_layout_s_line(WILD, INT64_C(0x100000000), 10, 0) == 0);\n"
+    "  return 0;\n}\n"))
+
+;; Preserve the existing RNG stream for every earlier resolver mutant by running geometry last.
+(def- drv-geometry-corpus () -> str
+  (cat
+    "static int geometry_corpus(void) {\n"
+    "  for (int k = 0; k < 4000; ++k) {\n"
+    "    int32_t a = draw() % 100, b = draw() % 100, c = draw() % 100;\n"
+    "    Style s = {k & 1 ? a : -1, k & 2 ? b : -1, b,c,c,a,1,a,3,b,{0}};\n"
+    "    AT(203, size_same(&s, (k >> 2) & 1, c, k & 8 ? -1 : b, (k >> 4) & 3));\n"
+    "    AT(204, position_same(k % 4, k & 8 ? QMIN + a : b, QMAX - c, a - b, b - c));\n"
+    "    AT(205, mirror_same(a, b - c, c));\n"
+    "    AT(206, scroll_same(a, b, draw() % 100000000, 1 + c));\n"
+    "    FlexRef it[5];\n"
+    "    for (int i = 0; i < 5; ++i) {\n"
+    "      it[i].base = draw() % 100; it[i].min = draw() % 50; it[i].max = draw() % 100;\n"
+    "      it[i].grow = it[i].shrink = 0;\n"
+    "    }\n"
+    "    AT(207, line_same(it, 1 + k % 5, 3 * a, b / 4));\n"
+    "  }\n  return 0;\n}\n"))
+
 ;; The freestanding-capable differential driver shared by native, AArch64 and Wasm32 legs.
 (def- driver () -> str
   (cat (drv-ref) (drv-guards) (drv-diff) (drv-rows) (drv-resolve-helpers)
@@ -636,8 +763,77 @@
         (mu 202 "(while (and (< iter n) (> un 0))" "(while (and (< iter 1) (> un 0))")
         (mu 202 "(if (or (= free 0) (<= (call-leaf flex-factor" "(if (or (= free 1) (<= (call-leaf flex-factor")))
 
+;; Loosen either side of size/position bounds or perturb axis-specific inputs and rounding.
+(def- geometry-mutants () -> (list (tuple i64 str str))
+  (list (mu 100 "(!= (shr base 31) 0)" "(< base 0)")
+        (mu 102 "(top i64 (if (< base mx) base mx))" "(top i64 base)")
+        (mu 108 "(size i64 (if (> top mn) top mn))" "(size i64 top)")
+        ;; Reversing the bound order lets a lower maximum beat the minimum.
+        (mu 110 "(top i64 (if (< base mx) base mx))\n           (size i64 (if (> top mn) top mn))"
+                "(top i64 (if (> base mn) base mn))\n           (size i64 (if (< top mx) top mx))")
+        (mu 100 "(ptr-load-u32 style 9)" "(ptr-load-u32 style 6)")
+        (mu 100 "(ptr-load-u32 style 7)" "(ptr-load-u32 style 8)")
+        (mu 101 "(ptr-load-u32 style 6)" "(ptr-load-u32 style 7)")
+        (mu 101 "(ptr-load-u32 style 8)" "(ptr-load-u32 style 9)")
+        (mu 102 "(ptr-load-u32 style 3)" "(ptr-load-u32 style 5)")
+        (mu 102 "(u> base 536870911)" "(u>= base 536870911)")
+        (mu 103 "(u> base 536870911)" "(u> base 536870912)")
+        (mu 104 "(u> base 536870911)" "(> base 536870911)")
+        (mu 105 "(= align 3) (< inner content)" "(= align 2) (< inner content)")
+        (mu 106 "(= align 3) (< inner content)" "(>= align 2) (< inner content)")
+        (mu 107 "(< inner content)" "(< inner 0)")
+        (mu 108 "(ptr-load-u32 style 2)" "(ptr-load-u32 style 4)")
+        (mu 109 "(ptr-load-u32 style 4)" "(ptr-load-u32 style 2)")
+        (mu 110 "(!= (shr base 31) 0)" "(or (= base 0) (!= (shr base 31) 0))")
+        (mu 110 "(ptr-load-u32 style 0)" "(ptr-load-u32 style 1)")
+        (mu 111 "(ptr-load-u32 style 1)" "(ptr-load-u32 style 0)")
+        (mu 112 "(sar slack 1)" "(sar (+ slack 1) 1)")
+        (mu 113 "((= align 2) slack)" "((= align 2) 0)")
+        (mu 114 "((= align 2) slack)" "((>= align 2) slack)")
+        (mu 112 "cross-shift align dx" "cross-shift align dy")
+        (mu 112 "cross-shift align dy" "cross-shift align dx")
+        (mu 115 "(u> (+ px 536870912) 1073741823)" "(u>= (+ px 536870912) 1073741823)")
+        (mu 116 "(u> (+ py 536870912) 1073741823)" "(u>= (+ py 536870912) 1073741823)")
+        (mu 117 "(u> (+ px 536870912) 1073741823)" "(u> (+ px 536870912) 1073741824)")
+        (mu 118 "(u> (+ px 536870912) 1073741823)" "(> (+ px 536870912) 1073741823)")
+        (mu 119 "(u> (+ py 536870912) 1073741823)" "(u> (+ py 536870912) 1073741824)")
+        (mu 120 "(u> (+ py 536870912) 1073741823)" "(> (+ py 536870912) 1073741823)")
+        (mu 112 "(ptr-put-u32! node 11" "(ptr-put-u32! node 10")
+        (mu 112 "(ptr-put-u32! node 12" "(ptr-put-u32! node 13")
+        (mu 116 "(bit-and px 0xffffffff)" "px")
+        (mu 113 "(bit-and py 0xffffffff)" "py")))
+
+;; Probe neighbor writes, signed clipping, both scroll limits and exact-fit wrap decisions.
+(def- placement-mutants () -> (list (tuple i64 str str))
+  (list (mu 122 "(i i64 11)" "(i i64 12)")
+        (mu 122 "(end i64 (* n 36))" "(end i64 (* n 24))")
+        (mu 122 "(set! i (+ i 36))" "(set! i (+ i 35))")
+        (mu 122 "(ptr-load-u32 nodes (+ i 2))" "(ptr-load-u32 nodes (+ i 1))")
+        (mu 122 "(sar (shl word 32) 32)" "word")
+        (mu 122 "(- (- width x) w)" "(- width w)")
+        (mu 122 "w) 0 536870911" "w) -1 536870911")
+        (mu 122 "w) 0 536870911" "w) 0 536870912")
+        (mu 123 "(ptr-null? nodes)" "(= n 0)")
+        (mu 124 "(u> n 0xffffffff) (ptr-null? nodes)" "(> n 0xffffffff) (ptr-null? nodes)")
+        (mu 125 "(u> n 0xffffffff) (ptr-null? nodes)" "(u> n 0x100000000) (ptr-null? nodes)")
+        (mu 127 "(if (> extent top) extent top)" "extent")
+        (mu 128 "(if (> extent top) extent top)" "top")
+        (mu 129 "(u> h 536870911)" "(u>= h 536870911)")
+        (mu 130 "(u> h 536870911)" "(u> h 536870912)")
+        (mu 131 "(> (* h scale) 1073741824)" "(>= (* h scale) 1073741824)")
+        (mu 132 "(> (* h scale) 1073741824)" "(> (* h scale) 1073741840)")
+        (mu 133 "(u> h 536870911)" "(> h 536870911)")
+        (mu 134 "(if (> used inner) (break))" "(if (>= used inner) (break))")
+        (mu 135 "(if (> used inner) (break))" "(if (> used (+ inner 1)) (break))")
+        (mu 134 "(+ used gap) (call-leaf flex-basis" "used (call-leaf flex-basis")
+        (mu 135 "(used i64 (call-leaf flex-basis items 0))" "(used i64 (ptr-load-i64 items 0))")
+        (mu 134 "(+ used gap) (call-leaf flex-basis items" "(+ used gap) (ptr-load-i64 items")
+        (mu 138 "(u>= (- n 1) 0xffffffff)" "(u> n 0xffffffff)")
+        (mu 139 "(ptr-null? items)) (return 0)" "(= n 0)) (return 0)")
+        (mu 140 "(u>= (- n 1) 0xffffffff)" "(u> (- n 1) 0xffffffff)")))
+
 ;; Build each bad leaf at unique paths indexed by `done`, then demand the corresponding check's exact status.
-;; `dir` holds native.c and the production layout.h.
+;; Reuse only the immutable C oracle compiled against the production header.
 (def- run-mutants ((cases (list (tuple i64 str str))) (cc str) (target str) (dir str) (src str) (done i64))
   -> i64 (!io !exec !fs !fs-ro)
   (if (null cases) done
@@ -645,15 +841,21 @@
            (stem (cat dir "/mutant-" (str done)))
            (bad (cat stem ".aln")) (obj (cat stem ".o")) (hdr (cat stem ".h")) (bin (cat stem ".bin")))
       (if (not (= (len (s/split-str src old)) 2)) (error (cat "non-unique mutant anchor: " old)))
-      (oa/need-absent (list bad bin))
+      (oa/need-absent (list bad))
       (write-file bad (s/replace-all src old (at m 2)))
+      (need-written (list bad))
       (compile-leaf bad target "-O2" obj hdr)
-      (need-run (append (c-flags cc "-O1") (list (cat dir "/native.c") obj "-o" bin)) 0)
-      (need-written (list bin))
+      (build-output (list cc (cat dir "/oracle.o") obj) bin)
       (let ((r (sh/exec-cmd (list bin) "")))
         (if (not (= (at r 0) code))
           (error (cat "layout mutant " old ": expected exit " (str code) ", got " (str (at r 0)) "\n" (at r 2)))))
       (run-mutants (cdr cases) cc target dir src (+ done 1)))))
+
+;; Apply the same freshness checks to compile-only C objects, links and shared libraries.
+(def- build-output ((argv (list str)) (path str)) -> bool (!io !exec !fs-ro)
+  (oa/need-absent (list path))
+  (need-run (append argv (list "-o" path)) 0)
+  (need-written (list path)))
 
 ;; One optimization level natively: production C link, differential run, ASan+UBSan and Valgrind.
 (def- native-opt ((dir str) (cc str) (target str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -662,14 +864,15 @@
          (san (cat od "/san")) (hdr (cat od "/layout.h")) (vg (oa/find-tool "valgrind")))
     (write-file c (cat (driver) (host-main)))
     (compile-leaf (source) target opt obj hdr)
-    (need-run (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c"
-                                           "-o" (cat od "/layout.o"))) 0)
-    (need-run (append (c-flags cc opt) (list c obj "-o" bin)) 0)
+    (build-output (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c"))
+                  (cat od "/layout.o"))
+    (build-output (append (c-flags cc opt) (list "-c" c)) (cat od "/oracle.o"))
+    (build-output (list cc (cat od "/oracle.o") obj) bin)
     (need-run (list bin) 0)
-    (need-run (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                           c obj "-o" san)) 0)
+    (build-output (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined"
+                                                "-fno-sanitize-recover=all" c obj)) san)
     (need-run (list san) 0)
-    (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 40,000 oracle cases"))
+    (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 60,000 oracle checks"))
     (if vg
       (progn (need-run (list vg "--quiet" "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin) 0)
              (print (cat "[PASS] layout leaf Valgrind " opt)))
@@ -679,7 +882,10 @@
 ;; Check x86-64/AArch64 (Linux) or arm64 (Darwin) natively at both shipped levels, then kill every mutant.
 (def- native ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants)
-                       (resolve-guard-mutants) (resolve-math-mutants) (resolve-state-mutants))))
+                       (resolve-guard-mutants) (resolve-math-mutants) (resolve-state-mutants)
+                       (geometry-mutants) (placement-mutants))))
+    ;; The floor is the exact inventory, so removing any mutant fails here.
+    (if (< (len cases) 141) (error "layout mutation coverage dropped"))
     (native-opt dir cc target "-O2")
     (native-opt dir cc target "-Os")
     (let ((kills (run-mutants cases cc target (opt-dir dir "-Os") (read-file (source)) 0)))
@@ -707,11 +913,11 @@
                           "  __builtin_unreachable();\n"
                           "}\n"))
         (compile-leaf (source) "aarch64-linux" "-Os" obj (cat od "/layout.h"))
-        (need-run (append (c-flags cc "-O2")
-                    (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
-                          (cat "--ld-path=" lld) "-Wl,-e,_start" c obj "-o" bin)) 0)
+        (build-output (append (c-flags cc "-O2")
+                        (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
+                              (cat "--ld-path=" lld) "-Wl,-e,_start" c obj)) bin)
         (need-run (list qemu bin) 0)
-        (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 40,000 oracle cases"))
+        (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 60,000 oracle checks"))
       (print "[SKIP] layout leaf AArch64: qemu-aarch64 or ld.lld not found")))
   0)
 
@@ -724,36 +930,50 @@
              (abi (cat od "/wasm-c.o")) (bin (cat od "/layout.wasm")))
         (write-file c (driver))
         (compile-leaf (source) "wasm32-none" "-Os" obj (cat od "/layout.h"))
-        (need-run (append (c-flags cc "-O2") (list "--target=wasm32" "-ffreestanding" "-fno-builtin"
-                                                 "-c" c "-o" abi)) 0)
-        (need-run (list ld "--no-entry" "--export=run" obj abi "-o" bin) 0)
+        ;; Keep aggregate initializers freestanding: lower copies to memory.copy, not imported memcpy.
+        (build-output (append (c-flags cc "-O2")
+                        (list "--target=wasm32" "-mbulk-memory" "-ffreestanding" "-fno-builtin" "-c" c)) abi)
+        (build-output (list ld "--no-entry" "--export=run" obj abi) bin)
         (need-run (list node "-e"
                     (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
                          "process.exit(new WebAssembly.Instance(m,{}).exports.run());") bin) 0)
-        (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 40,000 oracle cases"))
+        (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 60,000 oracle checks"))
       (print "[SKIP] layout leaf Wasm32: node or wasm-ld not found")))
   0)
+
+;; Keep one required symbol inventory for object, header and shared-link audits.
+(def- leaves () -> (list str)
+  (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_line" "am_layout_s_size"
+        "am_layout_s_position" "am_layout_s_mirror" "am_layout_s_scroll" "am_layout_s_flex_resolve"))
 
 ;; Compile job for the shared 8-target audit at level `opt`.
 (def- job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
   (vec (source) "am_layout_leaf_s"
-       (vec "am_layout_s_"
-            (list "am_layout_s_flex_positions" "am_layout_s_flex_resolve" "am_layout_s_place_lines"))
+       (vec "am_layout_s_" (leaves))
        (list opt)))
 
-;; 8 targets at `opt`: 0 UND, three hidden leaves, headers == am_layout.c, no AArch64 x18/x28 (scanned per opt).
+;; Count unique target triples, so a repeated spec cannot stand in for a missing one.
+(def- distinct-targets ((specs (list (tuple str (list str) i64 i64))) (seen (list str))) -> i64
+  (cond ((null specs) (len seen))
+        ((member (at (car specs) 0) seen) (distinct-targets (cdr specs) seen))
+        (t (distinct-targets (cdr specs) (cons (at (car specs) 0) seen)))))
+
+;; Audit the exact leaf set, prototypes and reserved AArch64 registers at both levels.
 (def- audit-opt ((dir str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((od (opt-dir dir opt))
          (specs (oa/target-specs))
          (bad (oa/run-targets "build/alien" (job opt) od specs 0))
          (want (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c")))
     (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
-    (if (not (= (len want) 3)) (error "am_layout.c leaf prototype count drift"))
+    (if (not (and (= (len specs) 8) (= (distinct-targets specs nil) 8)))
+      (error "layout leaf audit needs 8 distinct targets"))
+    (if (or (null want) (not (= (len want) 8)) (not (= (len want) (len (leaves)))))
+      (error "am_layout.c leaf prototype count drift"))
     (let ((drift (oa/header-drift (job opt) od specs want)))
       (if (not (null drift)) (error (cat "--emit-header drift at " opt " on " (at drift 0)))))
     (if (not (= (oa/check-a64-regs od "am_layout_leaf_s") 0))
       (error (cat "layout leaf AArch64 reserved-register audit did not pass at " opt)))
-    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 3 hidden leaves, --emit-header == am_layout.c"))
+    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 8 hidden leaves, --emit-header == am_layout.c"))
     0))
 
 ;; The verifier must accept the Wasm32 object with no shadow stack at all.
@@ -769,7 +989,7 @@
 ;; Every hidden kernel must survive the shared link.
 (def- need-symbols ((table str) (names (list str))) -> bool
   (cond ((null names) t)
-        ((not (s/contains table (car names))) (error (cat ".so lost the layout leaf " (car names))))
+        ((not (s/contains table (cat " " (car names) "\n"))) (error (cat ".so lost the layout leaf " (car names))))
         (t (need-symbols table (cdr names)))))
 
 ;; A real shared link of am_layout.c + leaf must neither export nor relocate (PLT/GOT) the private kernels.
@@ -779,10 +999,9 @@
       (progn (print "[SKIP] layout leaf .so audit: readelf not found") 0)
       (progn
         (compile-leaf (source) "x86-64-linux" "-O2" obj (cat dir "/so.h"))
-        (need-run (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
-                        "ext/touch/core/am_layout.c" obj "-o" so) 0)
-        (need-symbols (need-run (list re "-sW" so) 0)
-                      (list "am_layout_s_flex_positions" "am_layout_s_flex_resolve" "am_layout_s_place_lines"))
+        (build-output (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
+                            "ext/touch/core/am_layout.c" obj) so)
+        (need-symbols (need-run (list re "-sW" so) 0) (leaves))
         (if (or (s/contains (need-run (list re "-rW" so) 0) "am_layout_s_")
                 (s/contains (need-run (list re "--dyn-syms" "-W" so) 0) "am_layout_s_"))
           (error ".so exports or relocates am_layout_s_*"))
