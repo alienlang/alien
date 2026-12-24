@@ -816,7 +816,7 @@
       (list "w4a2-sp-call-to-tailcall-post-code-kept" (and (pairp u-ct) (xa-be-leaf-st-has-op-p (nth 1 u-ct) "l.add" nil)) t)
       (list "w4a2-sp-two-calls-and-join-name-tier1" (xa-be-leaf-st-sum u-2c) (list '("raw-i64-61") '("i64") 0))
       (list "w4a2-sp-call-u-f64-tier1" (xa-be-leaf-st-sum u-cu) (list '("raw-f64") '("f64") 0))
-      (list "w4a2-sp-self-loop-entry-tier1" (xa-be-leaf-st-sum u-lp) (list '("raw-i32") '("i64") 0))
+      (list "w4a2-sp-self-loop-entry-tier1" (xa-be-leaf-st-sum u-lp) (list '("raw-i32-u") '("i64") 0))
       (list "w4a2-sp-zero-ret-pruned-tier2" (xa-be-leaf-st-sum u-zr) (list '("raw-i64-61") '("i64") 1))
       (list "w4a2-sp-direct-rec-declines" (xa-be-leaf-stc-mod-splice s-rec "w") nil)
       (list "w4a2-sp-mutual-rec-declines" (xa-be-leaf-stc-mod-splice s-mut "w") nil)

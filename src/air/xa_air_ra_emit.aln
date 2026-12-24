@@ -696,11 +696,20 @@
     ((and (equal (nth 0 (car ents)) loc) (eq (nth 2 (car ents)) rk)) t)
     (t (xa-air-ra-chk-plan-has-p (cdr ents) loc rk))))
 
+;; Effective cold-safepoint save kind for a caller-saved register vreg `vid` saved/reloaded around a cold safepoint
+;; in the independent post-RA checker (mirrors `xa-air-ra-csp-save-rk`; callee-saved raw regs / raw spills stay untraced).
+(def- xa-air-ra-chk-csp-rk (vid vrep-m ccm)
+  (let ((rk (xa-air-ra-rep-kind (get vrep-m vid))))
+    (if (and (eq rk 'raw-int) (not (null ccm)))
+      (let* ((r (get ccm vid)) (crep (if (null r) nil (get vrep-m r))))
+        (if (and (not (null crep)) (eq (xa-air-ra-rep-kind crep) 'val)) 'val rk))
+      rk)))
+
 ;; Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
 ;; across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
 ;; cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
 ;; may hold them.
-(def xa-air-ra-chk-precise-vids (live defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos errs)
+(def- xa-air-ra-chk-precise-vids-cc (live defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos ccm errs)
   (if (or (null live) (fx= (map-len live) 0))
     errs
     (map-fold
@@ -722,12 +731,16 @@
              (cons (cat "live-across clobber of vreg "
                      (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
                    es))
-            ((and csave-p (or (eq rk 'simd) (not (xa-air-ra-chk-plan-has-p ents loc rk))))
+            ((and csave-p (or (eq rk 'simd) (not (xa-air-ra-chk-plan-has-p ents loc (xa-air-ra-chk-csp-rk vid vrep-m ccm)))))
              (cons (cat "cold-safepoint save missing for vreg "
                      (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
                    es))
             (t es))))
       errs live)))
+
+;; Compatibility wrapper preserving the 13-arg signature for direct selftest callers.
+(def xa-air-ra-chk-precise-vids (live defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos errs)
+  (xa-air-ra-chk-precise-vids-cc live defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos nil errs))
 
 ;; Removes the vregs of `opnds` from the live set map.
 (def xa-air-ra-chk-live-kill (opnds live)
@@ -939,7 +952,7 @@
 
 ;; Checks one cold safepoint's save entries `((reg save-loc rk) ...)`: each register saved once and holding exactly one
 ;; vreg live across the instruction (live after, not defined by it), of kind `rk`, so no save slot gets a stale value.
-(def- xa-air-ra-chk-plan-ents (ents dset live occ vrep-m seen ipos errs)
+(def- xa-air-ra-chk-plan-ents (ents dset live occ vrep-m ccm seen ipos errs)
   (if (null ents)
     errs
     (let* ((reg (nth 0 (car ents)))
@@ -950,9 +963,9 @@
                   ((has seen reg) "register saved twice")
                   ((or (null w) (not (null (cdr ws))) (not (has live w)) (has dset w))
                    "saved register holds no single live-across vreg")
-                  ((not (eq (xa-air-ra-rep-kind (get vrep-m w)) rk)) "save kind differs from the live vreg's")
+                  ((not (eq (xa-air-ra-chk-csp-rk w vrep-m ccm) rk)) "save kind differs from the live vreg's")
                   (t nil))))
-      (xa-air-ra-chk-plan-ents (cdr ents) dset live occ vrep-m (put seen reg t) ipos
+      (xa-air-ra-chk-plan-ents (cdr ents) dset live occ vrep-m ccm (put seen reg t) ipos
         (if (null bad)
           errs
           (cons (cat "cold-safepoint plan: " (cat bad (cat " (" (cat (str reg) (cat ") at pos " (str ipos)))))) errs))))))
@@ -997,13 +1010,13 @@
            (coloc-p (and hm (or sp-p csp-p (not (fx= (fxand fl 32) 0)))))
            (errs1a (if (not special-p)
                      errs
-                     (xa-air-ra-chk-precise-vids live dset
-                       sp-p call-p csp-p clobs (if csp-p (get plan-m ipos) nil) loc-map vrep-m target counted-p ipos errs)))
+                     (xa-air-ra-chk-precise-vids-cc live dset
+                       sp-p call-p csp-p clobs (if csp-p (get plan-m ipos) nil) loc-map vrep-m target counted-p ipos ccm errs)))
            (errs1 (if (not coloc-p) errs1a (xa-air-ra-chk-coloc live live1 occ loc-map ipos errs1a)))
            (errs2 (if (null defs) errs1
                     (xa-air-ra-chk-early-interf defs uses loc-map ipos
                       (xa-air-ra-chk-def-interf defs dset live occ loc-map ccm (if (null (cdr defs)) nil (map)) ipos errs1))))
-           (errs3 (if csp-p (xa-air-ra-chk-plan-ents (get plan-m ipos) dset live occ vrep-m (map) ipos errs2) errs2))
+           (errs3 (if csp-p (xa-air-ra-chk-plan-ents (get plan-m ipos) dset live occ vrep-m ccm (map) ipos errs2) errs2))
            (ae-m1 (if (fx= (fxand fl 32) 0)
                     ae-m
                     (put ae-m ipos
@@ -2965,33 +2978,3 @@
               (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
                 (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
                 (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))))
-
-;; True when every vreg `vregs[i]` in `[i, n)` carries `vid == i` so dense interval zipping needs no restart check.
-(def xa-air-ra-vregs-id-eq-idx-p ((vregs vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (fx= (vec-ref (vec-ref vregs i) 0) i)) nil) (t (xa-air-ra-vregs-id-eq-idx-p vregs (fx+ i 1) n))))
-
-;; Increments dense def-count `!i64-vec` `dcnt` for every operand in `opnds`.
-(def xa-air-ra-dcnt-add-opnds (opnds (dcnt !i64-vec)) -> !i64-vec
-  (if (null opnds) dcnt
-    (let ((v (vec-ref (car opnds) 1)))
-      (xa-air-ra-dcnt-add-opnds (cdr opnds) (i64-vec-set dcnt v (fx+ (i64-vec-ref dcnt v) 1))))))
-
-;; Increments dense def-count `!i64-vec` `dcnt` for every vreg ID in `vids`.
-(def xa-air-ra-dcnt-add-vids (vids (dcnt !i64-vec)) -> !i64-vec
-  (if (null vids) dcnt
-    (let ((v (car vids)))
-      (xa-air-ra-dcnt-add-vids (cdr vids) (i64-vec-set dcnt v (fx+ (i64-vec-ref dcnt v) 1))))))
-
-;; Converts newest-first `(d . u)` candidate-copy pairs into `(cand-map . cand-defs)` for sparse `cc-roots`.
-(def xa-air-ra-ccp-to-map (cps (m !map) ds)
-  (if (null cps) (cons m ds)
-    (let* ((p (car cps)) (d (car p)))
-      (xa-air-ra-ccp-to-map (cdr cps) (if (has m d) m (put m d (cdr p))) (cons d ds)))))
-
-;; Fast <=8-element list membership scan for dense edge-copy dedup: 1 found, 0 absent with len < 8, -1 len >= 8.
-(def xa-air-ra-ec-chk ((x i64) xs (k i64)) -> i64
-  (cond ((null xs) 0) ((fx= (car xs) x) 1) ((fx>= k 7) -1) (t (xa-air-ra-ec-chk x (cdr xs) (fx+ k 1)))))
-
-;; Backfills existing partner list `xs` of vreg `d` into `!map` `seen` under packed `(d << 16) | partner` keys.
-(def xa-air-ra-ec-bf ((d i64) xs (seen !map)) -> !map
-  (if (null xs) seen (xa-air-ra-ec-bf d (cdr xs) (put seen (fxor (fxshl d 16) (car xs)) t))))

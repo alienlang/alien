@@ -215,7 +215,7 @@
     acc
     (let* ((ty (cdr (car ps)))
            (fp-p (member ty '("f64" "f32")))
-           (vec-p (equal ty "vec"))
+           (vec-p (or (equal ty "vec") (xav-str-starts-with-p ty "vec:")))
            (slot (cond (vec-p -1) (fp-p (cond ((fx< f 8) (fx+ 32 f)) ((fx< f 16) (fx+ 40 f)) (t -1)))
                        (t (if (fx< g 8) g -1))))
            (kind (if (and (fx>= slot 0) (fx< slot 8) (not (fx= (fxand epfix (xav-bit slot)) 0))) 'f0 'v)))
@@ -224,23 +224,25 @@
         eqv epfix))))
 
 ;; Thread-context and Tier-2 stack words `(key . token)` of the overflow parameters `ps`: GPR parameters past the eighth
-;; travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix`); `f64`/`f32` past 16 on caller stack.
-(def- xav-a64-csp-param-tc ((ps list) (g i64) (f i64) (e i64) (acc list) (eqv map) (expfix i64)) -> list
+;; travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix` and no prior FP/SIMD TC overflow);
+;; `f64`/`f32` past 16 on caller stack.
+(def- xav-a64-csp-param-tc ((ps list) (g i64) (f i64) (e i64) (vsp bool) (acc list) (eqv map) (expfix i64)) -> list
   (if (null ps)
     acc
     (let* ((ty (cdr (car ps)))
            (fp-p (member ty '("f64" "f32")))
-           (vec-p (equal ty "vec"))
+           (vec-p (or (equal ty "vec") (xav-str-starts-with-p ty "vec:")))
            (fpv (or fp-p vec-p))
+           (vsp1 (or vsp (and fpv (fx>= f 8))))
            (over-tc (cond (fp-p nil) (vec-p (fx>= f 8)) (t (fx>= g 8))))
-           (kind (if (and over-tc (not vec-p) (fx< e 52) (not (fx= (fxand expfix (xav-bit e)) 0))) 'f0 'v))
+           (kind (if (and over-tc (not vec-p) (not vsp1) (fx< e 52) (not (fx= (fxand expfix (xav-bit e)) 0))) 'f0 'v))
            (tk (cons kind (xav-a64-csp-root eqv (car (car ps)) 16)))
            (acc1 (cond
                    ((and fp-p (fx>= f 16)) (cons (cons (fx+ 16 (fx* 8 (fx- f 16))) tk) acc))
                    ((and over-tc (not vec-p)) (cons (cons (xav-a64-csp-tc-key (fx+ 512 (fx* 8 e))) tk) acc))
                    (t acc))))
       (xav-a64-csp-param-tc (cdr ps) (if fpv g (fx+ g 1)) (if fpv (fx+ f 1) f)
-        (if over-tc (fx+ e (if vec-p 2 1)) e) acc1 eqv expfix))))
+        (if over-tc (fx+ e (if vec-p 2 1)) e) vsp1 acc1 eqv expfix))))
 
 ;; The thread-context and caller incoming stack-argument words of frame map `fm` (a frame push or pop starts a new frame,
 ;; while the thread context and caller Tier-2 stack-argument window `[x29 + 16 ..)` stay).
@@ -1469,17 +1471,18 @@
          (eqv (xav-a64-csp-eqv af al))
          (fvs (if (fx>= (vec-len prep) 9) (at prep 8) (map)))
          (rpfix (if (fx> (vec-len prep) 7) (at prep 7) (map)))
-         (gcs (xav-a64-csp-gc-names eqv af fvs v cm rpfix))
-         (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
-         (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
-         (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
-         (smap (if (vecp af) (xav-a64-csp-lsel-map af eqv gcs consts) (map)))
          (apfix (if (fx>= (vec-len prep) 10) (at prep 9) (map)))
          (clofix (if (fx>= (vec-len prep) 11) (at prep 10) (map)))
          (ape (if (stringp (nth 0 fent)) (get-or apfix (nth 0 fent) nil) nil))
          (clom (if (stringp (nth 0 fent)) (get-or clofix (nth 0 fent) 0) 0))
          (epg (if (pairp ape) (car ape) 0))
          (epe (if (pairp ape) (cdr ape) 0))
+         (epe1 (if (and (vecp af) (xav-t2-conv-has-p (at af 5) "fs-stack")) 0 epe))
+         (gcs (xav-a64-csp-gc-names eqv af fvs v cfg ov cm rpfix epg epe1 dm))
+         (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
+         (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
+         (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
+         (smap (if (vecp af) (xav-a64-csp-lsel-map af eqv gcs consts) (map)))
          (s-mode-p (and (fx>= (vec-len prep) 12) (not (null (at prep 11)))))
          (cx0 (vec cdm facts (if (vecp af) (at af 3) nil) nn (map)
                    (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap rpfix clom
@@ -1487,7 +1490,7 @@
          (li (if (vecp af) (xav-a64-csp-live-in af) nil))
          (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
                   (get-or dm -2 (map))
-                  (cond ((vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe))
+                  (cond ((vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil nil eqv epe1))
                         ((and (fx>= (vec-len prep) 12) (at prep 11)) (xav-raw-s-csp-param-slots fent (eq (at prep 11) 'fp)))
                         (t nil))
                   gcs consts li (if s-mode-p (xav-a64-precompute-zinit v (at cfg 0) (at cfg 1) nil) nil)))
@@ -1562,7 +1565,9 @@
       (t nil))))
 
 ;; Bounded least-fixpoint set of syntactically 8-byte-aligned SSA roots in `af` (for `fix-vecs` `sc == 1` `l.loadx`).
-(def- xav-a64-csp-fv-align8-loop ((af vec) (eqv map) (inc map) (a8 map) (rem i64)) -> map
+;; `prv` maps each entry parameter root to 1 when MIR-proven fixnum at entry, else 0: a looping entry block needs
+;; both that entry proof AND every incoming back-edge argument proven 8-byte aligned.
+(def- xav-a64-csp-fv-align8-loop ((af vec) (eqv map) (inc map) (prv map) (a8 map) (rem i64)) -> map
   (if (fx<= rem 0)
     a8
     (let* ((a1 (xav-list-fold
@@ -1580,31 +1585,13 @@
              (map-fold
                (lambda ((m map) (pr str) (es list)) -> map
                  (cond
-                   ((or (has m pr) (null es)) m)
+                   ((or (has m pr) (null es) (fx= (get-or prv pr 1) 0)) m)
                    ((xav-list-fold (lambda ((ok bool) op) -> bool (and ok (xav-a64-csp-fv-op-a8-p op eqv m))) t es)
                     (put m pr t))
                    (t m)))
                a1
                inc)))
-      (if (fx= (map-len a2) (map-len a8)) a2 (xav-a64-csp-fv-align8-loop af eqv inc a2 (fx- rem 1))))))
-
-;; Collect incoming jump argument lists per block-parameter SSA root (`param-root -> list of arg exprs`) for `af`.
-(def- xav-a64-csp-fv-bp-inc ((af vec) (eqv map)) -> map
-  (let ((bps (xav-list-fold (lambda ((m map) b) -> map (put m (at b 0) (at b 2))) (map) (at af 1))))
-    (xav-list-fold
-      (lambda ((acc map) b) -> map
-        (xav-list-fold
-          (lambda ((m map) e) -> map
-            (xav-a64-csp-fv-zip-inc (get-or bps (car e) nil) (cdr e) eqv m))
-          acc (at (at af 7) (at b 0))))
-      (map) (at af 1))))
-
-;; Zip block parameters `ps` with edge arguments `as`, appending each arg onto `m[root(p)]`.
-(def- xav-a64-csp-fv-zip-inc ((ps list) (as list) (eqv map) (m map)) -> map
-  (if (or (null ps) (null as))
-    m
-    (let ((pr (xav-a64-csp-root eqv (car (car ps)) 16)))
-      (xav-a64-csp-fv-zip-inc (cdr ps) (cdr as) eqv (put m pr (cons (car as) (get-or m pr nil)))))))
+      (if (fx= (map-len a2) (map-len a8)) a2 (xav-a64-csp-fv-align8-loop af eqv inc prv a2 (fx- rem 1))))))
 
 ;; Extract `(i K)` immediate integer from AIR operand `op`, or `-1` when not a non-negative `(i K)`.
 (def- xav-a64-csp-fv-imm (op) -> i64
@@ -1639,25 +1626,9 @@
             (if (has fv-vars vr) (list vr lhs-r (if sh3 1 8)) nil))
           nil)))))
 
-;; Seed 8-byte-aligned SSA roots from single-result direct AIR `call` sites whose MIR target is proven in `rpfix` (bit 0).
-(def- xav-a64-csp-fv-rpfix-a8 ((af vec) (eqv map) (v vec) (cm map) (rpfix map)) -> map
-  (map-fold
-    (lambda ((acc map) (j i64) r) -> map
-      (let ((ins (at v j)) (tag (nth 1 r)))
-        (if (and (eq (car ins) 'bl) (stringp (xav-i1 ins))
-                 (not (fx= (fxand (get-or rpfix (xav-i1 ins) 0) 1) 0))
-                 (pairp tag) (eq (car tag) 'air))
-          (let* ((pi (xav-a64-csp-air-ins af (nth 1 tag) (nth 2 tag)))
-                 (ds (if (pairp pi) (nth 0 pi) nil)))
-            (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))
-                     (equal (nth 1 pi) "call") (equal (cdr (car ds)) "val"))
-              (put acc (xav-a64-csp-root eqv (car (car ds)) 16) t) acc))
-          acc)))
-    (map) cm))
-
 ;; Mark proven elements of immutable all-fixnum `(data NAME vec #(...))` literals (`rt_b_vec_ref`, in-bounds `l.load`,
-;; and unique-pred `l.ult`-guarded 8-byte-aligned `l.loadx`) as `tag0` in `m`.
-(def- xav-a64-csp-fv-tag0 ((af vec) (eqv map) (fix-vecs map) (v vec) (cm map) (rpfix map) (m map)) -> map
+;; and unique-pred `l.ult`-guarded / masked `l.loadx` verified against pure-MIR `a8` index alignment) as `tag0` in `m`.
+(def- xav-a64-csp-fv-tag0 ((af vec) (eqv map) (fix-vecs map) (v vec) (cfg vec) (ov vec) (cm map) (rpfix map) (epg i64) (epe i64) (dm map) (m map)) -> map
   (if (fx= (map-len fix-vecs) 0)
     m
     (let ((fv-vars
@@ -1671,91 +1642,111 @@
                                (pairp (car args)) (equal (xav-a64-csp-head (car args)) "data")
                                (fx= (xav-list-len (car args)) 2))
                         (let ((dn (xav-a64-csp-atom (nth 1 (car args)))))
-                          (if (has fix-vecs dn) (put m2 (xav-a64-csp-root eqv (car (car ds)) 16) (get fix-vecs dn)) m2))
+                          (if (has fix-vecs dn) (put m2 (xav-a64-csp-root eqv (car (car ds)) 16) (cons dn (get fix-vecs dn))) m2))
                         m2)))
                   acc (at b 3)))
               (map) (at af 1))))
       (if (fx= (map-len fv-vars) 0)
         m
-        (let* ((defs (xav-list-fold
-                       (lambda ((acc map) b) -> map
-                         (xav-list-fold
-                           (lambda ((m2 map) (pi list)) -> map
-                             (let ((ds (nth 0 pi)))
-                               (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))
-                                        (equal (xav-a64-csp-root eqv (car (car ds)) 16) (car (car ds))))
-                                 (put m2 (car (car ds)) pi) m2)))
-                           acc (at b 3)))
-                       (map) (at af 1)))
+        (let* ((dp (xav-list-fold
+                     (lambda ((acc pair) b) -> pair
+                       (car (xav-list-fold
+                              (lambda ((st pair) (pi list)) -> pair
+                                (let ((ds (nth 0 pi)) (i (cdr st)) (d0 (car (car st))) (p0 (cdr (car st))))
+                                  (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))
+                                           (equal (xav-a64-csp-root eqv (car (car ds)) 16) (car (car ds))))
+                                    (cons (cons (put d0 (car (car ds)) pi) (put p0 (car (car ds)) (cons (at b 0) i))) (fx+ i 1))
+                                    (cons (car st) (fx+ i 1)))))
+                              (cons acc 0) (at b 3))))
+                     (cons (map) (map)) (at af 1)))
+               (defs (car dp)) (dpos (cdr dp))
                (pcnt (xav-list-fold
                        (lambda ((acc map) b) -> map
                          (xav-list-fold
                            (lambda ((m2 map) e) -> map (put m2 (car e) (fx+ (get-or m2 (car e) 0) 1)))
                            acc (at (at af 7) (at b 0))))
                        (map) (at af 1)))
-               (a8 (xav-a64-csp-fv-align8-loop af eqv (xav-a64-csp-fv-bp-inc af eqv)
-                     (xav-a64-csp-fv-rpfix-a8 af eqv v cm rpfix) 12))
+               (inc (xav-a64-csp-fv-bp-inc af eqv))
+               (epe1 (if (xav-t2-conv-has-p (at af 5) "fs-stack") 0 epe))
+               (prv0 (xav-a64-csp-fv-apfix-a8 (at af 4) 0 0 0 nil epg epe1 eqv (map)))
+               (b0ps (if (pairp (at af 1)) (at (car (at af 1)) 2) nil))
+               (prv1 (xav-list-fold (lambda ((m2 map) p) -> map (let ((r (xav-a64-csp-root eqv (car p) 16))) (put m2 r (if (has prv0 r) 1 0)))) (map) (at af 4)))
+               (prv (xav-list-fold (lambda ((m2 map) p) -> map (let ((r (xav-a64-csp-root eqv (car p) 16))) (put m2 r (if (has prv0 r) 1 0)))) prv1 b0ps))
+               (rp0 (xav-a64-csp-fv-rpfix-a8 af eqv v cm rpfix))
+               (a8-0 (if (fx= (get-or pcnt 0 0) 0)
+                       (map-fold (lambda ((m2 map) (k str) _v) -> map (put m2 k t)) rp0 prv0)
+                       rp0))
+               (a8 (xav-a64-csp-fv-align8-loop af eqv inc prv a8-0 12))
                (tbr (xav-list-fold
                       (lambda ((acc map) b) -> map
                         (let ((term (at b 4)) (es (at (at af 7) (at b 0))))
                           (if (and (pairp term) (equal (nth 1 term) "br") (fx= (xav-list-len es) 2)
                                    (pairp (nth 2 term)) (symbolp (nth 0 (nth 2 term)))
                                    (not (fx= (car (nth 0 es)) (car (nth 1 es)))))
-                            (put acc (car (nth 0 es)) (xav-a64-csp-root eqv (str (nth 0 (nth 2 term))) 16))
+                            (put acc (car (nth 0 es)) (cons (at b 0) (xav-a64-csp-root eqv (str (nth 0 (nth 2 term))) 16)))
                             acc)))
-                      (map) (at af 1))))
-          (xav-list-fold
-            (lambda ((acc map) b) -> map
-              (let* ((bid (at b 0))
-                     (gd (if (and (fx> bid 0) (fx= (get-or pcnt bid 0) 1) (has tbr bid))
-                           (xav-a64-csp-fv-guard (get tbr bid) eqv defs fv-vars) nil)))
-                (xav-list-fold
-                  (lambda ((m2 map) (pi list)) -> map
-                    (let ((ds (nth 0 pi)) (op (nth 1 pi)) (args (nth 2 pi)))
-                      (if (not (and (pairp ds) (null (cdr ds)) (pairp (car ds)) (equal (cdr (car ds)) "val")))
-                        m2
-                        (let ((dr (xav-a64-csp-root eqv (car (car ds)) 16)))
-                          (cond
-                            ((and (equal op "call.rt") (equal (xav-a64-csp-callee args) "rt_b_vec_ref")
-                                  (fx= (xav-list-len args) 3) (symbolp (nth 1 args))
-                                  (has fv-vars (xav-a64-csp-root eqv (str (nth 1 args)) 16)))
-                             (put m2 dr 'tag0))
-                            ((and (equal op "l.load") (fx= (xav-list-len args) 3) (equal (nth 0 args) '(type val))
-                                  (symbolp (nth 1 args)))
-                             (let* ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16))
-                                    (off (xav-a64-csp-fv-imm (nth 2 args))))
-                               (if (and (has fv-vars vr) (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0)
-                                        (fx< (fxshr (fx- off 11) 3) (get fv-vars vr)))
-                                 (put m2 dr 'tag0) m2)))
-                            ((and (equal op "l.loadx") (fx= (xav-list-len args) 5)
-                                  (equal (nth 0 args) '(type val)) (symbolp (nth 1 args)) (symbolp (nth 2 args)))
-                             (let* ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16))
-                                    (ir (xav-a64-csp-root eqv (str (nth 2 args)) 16))
-                                    (sc (xav-a64-csp-fv-imm (nth 3 args)))
-                                    (off (xav-a64-csp-fv-imm (nth 4 args)))
-                                    (dlt (if (fx= sc 1) (fx- off 11) (fxshr (fx- off 11) 3)))
-                                    (vlen (get-or fv-vars vr 0))
-                                    (k0 (fxshr (fx- off 11) 3))
-                                    (ok-gd (and (pairp gd) (equal vr (nth 0 gd)) (fx= sc (nth 2 gd))
-                                                (or (fx= sc 8) (has a8 ir))
-                                                (xav-a64-csp-fv-idx-match-p (nth 1 gd) ir dlt eqv defs)))
-                                    (ok-mk (and (fx> vlen 0) (fx< k0 vlen)
-                                                (xav-a64-csp-fv-mask-ok-p ir sc (fx- vlen k0) defs))))
-                               (if (and (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0) (or ok-gd ok-mk))
-                                 (put m2 dr 'tag0) m2)))
-                            (t m2))))))
-                  acc (at b 3))))
-            m (at af 1)))))))
+                      (map) (at af 1)))
+               (res
+                 (xav-list-fold
+                   (lambda ((acc pair) b) -> pair
+                     (let* ((bid (at b 0))
+                            (te (if (and (fx> bid 0) (fx= (get-or pcnt bid 0) 1) (has tbr bid)) (get tbr bid) nil))
+                            (gd (if (pairp te) (xav-a64-csp-fv-guard (cdr te) eqv defs fv-vars) nil)))
+                       (car
+                         (xav-list-fold
+                           (lambda ((st pair) (pi list)) -> pair
+                             (let* ((m2 (car (car st))) (cs (cdr (car st))) (i (cdr st))
+                                    (ds (nth 0 pi)) (op (nth 1 pi)) (args (nth 2 pi)))
+                               (if (not (and (pairp ds) (null (cdr ds)) (pairp (car ds)) (equal (cdr (car ds)) "val")))
+                                 (cons (cons m2 cs) (fx+ i 1))
+                                 (let ((dr (xav-a64-csp-root eqv (car (car ds)) 16)))
+                                   (cond
+                                     ((and (equal op "call.rt") (equal (xav-a64-csp-callee args) "rt_b_vec_ref")
+                                           (fx= (xav-list-len args) 3) (symbolp (nth 1 args))
+                                           (has fv-vars (xav-a64-csp-root eqv (str (nth 1 args)) 16)))
+                                      (cons (cons (put m2 dr 'tag0) cs) (fx+ i 1)))
+                                     ((and (equal op "l.load") (fx= (xav-list-len args) 3) (equal (nth 0 args) '(type val))
+                                           (symbolp (nth 1 args)))
+                                      (let* ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16))
+                                             (off (xav-a64-csp-fv-imm (nth 2 args))))
+                                        (cons (cons (if (and (has fv-vars vr) (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0)
+                                                             (fx< (fxshr (fx- off 11) 3) (cdr (get fv-vars vr))))
+                                                      (put m2 dr 'tag0) m2) cs) (fx+ i 1))))
+                                     ((and (equal op "l.loadx") (fx= (xav-list-len args) 5)
+                                           (equal (nth 0 args) '(type val)) (symbolp (nth 1 args)) (symbolp (nth 2 args)))
+                                      (let* ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16))
+                                             (ir (xav-a64-csp-root eqv (str (nth 2 args)) 16))
+                                             (sc (xav-a64-csp-fv-imm (nth 3 args)))
+                                             (off (xav-a64-csp-fv-imm (nth 4 args)))
+                                             (dlt (if (fx= sc 1) (fx- off 11) (fxshr (fx- off 11) 3)))
+                                             (fve (get-or fv-vars vr nil))
+                                             (dn (if (pairp fve) (car fve) ""))
+                                             (vlen (if (pairp fve) (cdr fve) 0)) (k0 (fxshr (fx- off 11) 3))
+                                             (ok-gd (and (pairp gd) (equal vr (nth 0 gd)) (fx= sc (nth 2 gd))
+                                                         (or (fx= sc 8) (has a8 ir))
+                                                         (xav-a64-csp-fv-idx-match-p (nth 1 gd) ir dlt eqv defs)))
+                                             (ok-mk (and (fx> vlen 0) (fx< k0 vlen)
+                                                         (xav-a64-csp-fv-mask-ok-p ir sc (fx- vlen k0) defs)))
+                                             (cs1 (if (and (pairp fve) (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0) (or ok-gd ok-mk))
+                                                    (cons (list dr bid i sc off dn vlen ok-gd ok-mk (if (pairp te) (car te) -1)
+                                                            (if (pairp te) (get-or dpos (cdr te) nil) nil)) cs) cs)))
+                                        (cons (cons m2 cs1) (fx+ i 1))))
+                                     (t (cons (cons m2 cs) (fx+ i 1))))))))
+                           (cons acc 0) (at b 3)))))
+                   (cons m nil) (at af 1))))
+          (if (null (cdr res))
+            (car res)
+            (xav-a64-csp-fv-mir-bind-all v cfg ov af fix-vecs dm eqv epg epe1 rpfix (car res) (cdr res))))))))
 
 ;; GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
-;; value (mapped to `b1`), and proven elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`).
-;; General tag-000 provenance is never granted from unverified AIR syntax: only MIR instructions, MIR branch guards,
-;; and MIR-GFP interprocedural fixnum facts produce `'tag0` / `(f0 . names)` tokens.
-(def- xav-a64-csp-gc-names ((eqv map) af (fix-vecs map) (v vec) (cm map) (rpfix map)) -> map
+;; value (mapped to `b1`), and elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`: `rt_b_vec_ref`
+;; / constant-offset `l.load`, plus MIR-bound `l.loadx` via `xav-a64-csp-fv-mir-bind-all`). Outside `fix-vecs`, general
+;; tag-000 provenance comes only from MIR instructions, MIR branch guards, and MIR-GFP interprocedural fixnum facts.
+(def- xav-a64-csp-gc-names ((eqv map) af (fix-vecs map) (v vec) (cfg vec) (ov vec) (cm map) (rpfix map) (epg i64) (epe i64) (dm map)) -> map
   (if (vecp af)
     (let ((m0 (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m))
                 (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))))
-      (xav-a64-csp-fv-tag0 af eqv fix-vecs v cm rpfix m0))
+      (xav-a64-csp-fv-tag0 af eqv fix-vecs v cfg ov cm rpfix epg epe dm m0))
     (map)))
 
 ;; True when token `x` is a provably non-pointer integer (`tag0`, `fxk`, `(k . C)`, `(f0 . _)`, `'ni`/`(ni . _)`,

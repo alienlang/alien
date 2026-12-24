@@ -1076,8 +1076,9 @@
 ;; `xa-be-leaf-ub-finish-pick`, and the loop-raw variant (R11p, R14 raw loop carriers, R12g generalized distribution,
 ;; R13), carried past R14 only when R14 applied and completed only when its live cost could still win. The loop-raw
 ;; completion is kept only when it passes every completion check with no more bailout blocks and a loop-weighted
-;; instruction cost (`xa-be-leaf-ub-cost`) lower by at least 8 (half a loop instruction); otherwise the base result
-;; stands, so code the new rules cannot clearly improve is unchanged. A kept loop-raw state carries the base state rb as
+;; instruction cost (`xa-be-leaf-ub-cost`) lower by at least 8 (half a loop instruction), or at least 1 when R14 unlocks
+;; an additional R11p raw entry carrier over rb (saving a c-sym entry shift omitted from `ub-cost`); otherwise the base
+;; result stands, so code the new rules cannot clearly improve is unchanged. A kept loop-raw state carries the base state rb as
 ;; a fifth element, the base-variant result the drivers compare it against at machine level.
 (def- xa-be-leaf-ub-finish-loopraw (s2 f used-nc)
   (let* ((r0 (nth 0 s2)) (had-u (mapp (get r0 "usm")))
@@ -1131,16 +1132,27 @@
         (t (xa-be-leaf-ub-back-edge-ns ref (cdr ns) pos))))
 (def- xa-be-leaf-ub-back-rs (rs k pos)
   (cond ((null rs) nil) ((and (has pos (nth 1 (car rs))) (fx<= (get pos (nth 1 (car rs))) k)) t) (t (xa-be-leaf-ub-back-rs (cdr rs) k pos))))
+;; Count entry parameters promoted to raw-untagged carriers by `R11p` (each eliminates a c-sym entry shift omitted from `ub-cost`).
+(def- xa-be-leaf-ub-r11p-cnt (ref) -> i64
+  (map-fold (lambda ((n i64) _k v) -> i64
+              (if (or (equal v "raw-ptr56") (equal v "raw-i32-u") (equal v "raw-u32-u")
+                      (equal v "raw-i64-61") (equal v "raw-60u"))
+                (fx+ n 1) n))
+    0 (get ref "tags")))
+
 ;; Both untagging variants after the shared R11p state s1p (see `xa-be-leaf-ub-finish-loopraw`).
+;; When `R14` unlocks an additional `R11p` raw entry carrier over `rb` (saving a c-sym entry shift not counted in
+;; `ub-cost`), any strict fast-body cost reduction (`m = 1`) suffices to pass `ra` to `xa-be-leaf-pick-loopraw`.
 (def- xa-be-leaf-ub-finish-variants (s2 s1p f used-nc)
   (let* ((rb (xa-be-leaf-ub-finish-pick s2 (xa-be-leaf-ub-untag-rest s1p s2 f nil) f used-nc))
-         (sa (xa-be-leaf-ub-untag-rest s1p s2 f t)))
+         (sa (xa-be-leaf-ub-untag-rest s1p s2 f t))
+         (m (if (fx> (xa-be-leaf-ub-r11p-cnt (nth 0 sa)) (xa-be-leaf-ub-r11p-cnt (nth 0 rb))) 1 8)))
     (if (or (not (xa-be-leaf-ub-rule-in-p (nth 1 sa) 'R14))
-            (fx> (fx+ (xa-be-leaf-ub-cost-go (xa-be-leaf-ub-ensure-cycm (nth 0 sa)) (get (nth 0 sa) "order") t 0) 8) (xa-be-leaf-ub-cost (nth 0 rb))))
+            (fx> (fx+ (xa-be-leaf-ub-cost-go (xa-be-leaf-ub-ensure-cycm (nth 0 sa)) (get (nth 0 sa) "order") t 0) m) (xa-be-leaf-ub-cost (nth 0 rb))))
       rb
       (let ((ra (xa-be-leaf-ub-finish-tail sa f))) (if (and (xa-be-leaf-ub-finish-ok-p ra used-nc)
                  (fx<= (xa-be-leaf-ub-count-bails (nth 0 ra) (get (nth 0 ra) "order") 0) (xa-be-leaf-ub-count-bails (nth 0 rb) (get (nth 0 rb) "order") 0))
-                 (fx<= (fx+ (xa-be-leaf-ub-cost (nth 0 ra)) 8) (xa-be-leaf-ub-cost (nth 0 rb))))
+                 (fx<= (fx+ (xa-be-leaf-ub-cost (nth 0 ra)) m) (xa-be-leaf-ub-cost (nth 0 rb))))
           (list (nth 0 ra) (nth 1 ra) (nth 2 ra) (nth 3 ra) rb) rb)))))
 
 ;; Loop-weighted static instruction cost of ref (cyclic blocks weighted 16x; `cost-go` with `live-p` t skips dead pure defs).

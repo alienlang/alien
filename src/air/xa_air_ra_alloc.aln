@@ -2079,29 +2079,6 @@
           (put loc-map vid (list 'gc-slot (fx+ k (nth 1 loc)))))
         (xa-air-ra-offset-gc-loc-only vregs (fx+ i 1) n k loc-map)))))
 
-;; Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging (1-byte prefix screen).
-(def xa-air-ra-build-simd-vrep-map ((vregs vec) (i i64) (n i64) (m !map)) -> !map
-  (if (fx>= i n)
-    m
-    (let* ((vr (vec-ref vregs i)) (rep (vec-ref vr 2)))
-      (if (and (stringp rep) (fx= (len rep) 4) (fx= (byte rep 0) 115) (equal rep "simd"))
-        (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n (put m (vec-ref vr 0) rep))
-        (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n m)))))
-
-;; Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-(def xa-air-ra-has-any-ecs-p (ord blks)
-  (cond
-    ((null ord) nil)
-    ((not (null (vec-ref (vec-ref blks (car ord)) 6))) t)
-    (t (xa-air-ra-has-any-ecs-p (cdr ord) blks))))
-
-;; Indexes each vreg ID to its normalized rep string for SIMD slot tagging during edge-copy resolution.
-(def xa-air-ra-build-vrep-map (vregs i n (m !map)) -> !map
-  (if (fx>= i n)
-    m
-    (let ((vr (vec-ref vregs i)))
-      (xa-air-ra-build-vrep-map vregs (fx+ i 1) n (put m (vec-ref vr 0) (vec-ref vr 2))))))
-
 ;; ---------------------------------------------------------------------------
 ;; Cold-safepoint save plan. A cold safepoint (MIR flag 256, e.g. x86-64 `l.alloc`) clobbers only its declared
 ;; fast-path registers; its out-of-line slow path (the GC-capable runtime call) stores every caller-saved register
@@ -2129,8 +2106,30 @@
      (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent m (put (if (null pa-u) (map) pa-u) (car ps) (cons ent (if (null pa-u) nil (get pa-u (car ps)))))))
     (t (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent (put m (car ps) (cons ent (get m (car ps)))) pa-u))))
 
+;; Linear fallback for `xa-air-ra-vid-rep` when a hand-built test `mfn` uses sparse non-identity vreg IDs.
+(def- xa-air-ra-vid-rep-scan ((vregs vec) (i i64) (n i64) vid)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (vec-ref (vec-ref vregs i) 0) vid) (vec-ref (vec-ref vregs i) 2))
+    (t (xa-air-ra-vid-rep-scan vregs (fx+ i 1) n vid))))
+
+;; Effective cold-safepoint save kind for a caller-saved register interval `iv`: a `raw-int` vreg in a `val`-rooted
+;; pure-copy class (e.g. `l.val.bits` of a `val`) carries a tagged `val` bit-pattern, so when saved/reloaded around a
+;; GC-capable cold safepoint by `xa-air-ra-save-group` it uses a counted GC root slot (`'val`) so moving GC updates it
+;; and `[A-CSP]` never marks it stale. Scoped to caller-saved cold-safepoint saves (callee-saved raw regs / raw spills
+;; remain untraced); unboxed non-`val` integers stay `'raw-int`.
+(def- xa-air-ra-csp-save-rk (iv vregs)
+  (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
+    (if (eq rk 'raw-int)
+      (let* ((r (xa-air-ra-iv-croot iv))
+             (crep (if (null r) nil
+                     (let ((c0 (xa-air-ra-vid-rep vregs r)))
+                       (if (null c0) (xa-air-ra-vid-rep-scan vregs 0 (vec-len vregs) r) c0)))))
+        (if (and (not (null crep)) (eq (xa-air-ra-rep-kind crep) 'val)) 'val rk))
+      rk)))
+
 ;; Groups caller-saved register intervals by crossed cold-safepoint positions -> `(cons (pos -> ((vid loc rk) ...)) pa-u)`.
-(def- xa-air-ra-save-group (ivs csps csp-m csp-v pa-m loc-map target m pa-u)
+(def- xa-air-ra-save-group (ivs csps csp-m csp-v pa-m loc-map target vregs m pa-u)
   (if (null ivs) (cons m pa-u)
     (let* ((iv (car ivs)) (xp0 (xa-air-ra-iv-xp iv)) (xp (if (eq xp0 'crossed) nil xp0))
            (vid (vec-ref iv 0)) (loc (if (null xp) nil (get loc-map vid))))
@@ -2143,9 +2142,9 @@
                        (cond ((eq xp 'span) (xa-air-ra-span-csps csp-v (vec-ref iv 2) (vec-ref iv 3)))
                              ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil)) (t xp))
                        (xa-air-ra-iv-ranges iv) nil)
-                     (if list-p cm nil) pa-m x012 (list vid loc (xa-air-ra-rep-kind (vec-ref iv 1))) m pa-u)))
-          (xa-air-ra-save-group (cdr ivs) csps cm csp-v pa-m loc-map target (car sr) (cdr sr)))
-        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v pa-m loc-map target m pa-u)))))
+                     (if list-p cm nil) pa-m x012 (list vid loc (xa-air-ra-csp-save-rk iv vregs)) m pa-u)))
+          (xa-air-ra-save-group (cdr ivs) csps cm csp-v pa-m loc-map target vregs (car sr) (cdr sr)))
+        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v pa-m loc-map target vregs m pa-u)))))
 
 ;; The positions of ascending `ps` lying strictly inside some range of `rs`, in order.
 (def xa-air-ra-ranges-keep-across (ps rs acc)
@@ -2186,9 +2185,9 @@
 
 ;; Save plan of a finished allocation (`(plan k-gc k-raw pa-used)`, all empty without cold safepoints); `gc-base` is the
 ;; first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-(def- xa-air-ra-build-save-plan (csps pa-m ivs loc-map target counted-p gc-base raw-base)
+(def- xa-air-ra-build-save-plan (csps pa-m ivs loc-map target vregs counted-p gc-base raw-base)
   (if (null csps) (list nil 0 0 nil)
-    (let* ((gr (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) pa-m loc-map target (map) nil))
+    (let* ((gr (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) pa-m loc-map target vregs (map) nil))
            (fg (xa-air-ra-save-filter-pa (car gr) (cdr gr))) (grp (car fg)) (pa-u (cdr fg)))
       (if (fx= (map-len grp) 0) (list nil 0 0 pa-u)
         (let ((sp (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))
@@ -2244,7 +2243,7 @@
          (k-shift (if counted-p k-roots 0))
          (csps (xa-air-ra-ivinfo-csps ivinfo))
          (pa-m (if (null csps) nil (xa-air-ra-csp-pa-map mfn order (xa-air-ra-ivinfo-blk-spans ivinfo))))
-         (splan (xa-air-ra-build-save-plan csps pa-m ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
+         (splan (xa-air-ra-build-save-plan csps pa-m ivs loc-map target vregs counted-p (fx+ k-shift gc-next) raw-next))
          (_splan-ok (if (and (not counted-p) (fx> (nth 1 splan) 0))
                       (error "air-ra: cold-safepoint GC save slots need a counted frame")
                       nil))

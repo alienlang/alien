@@ -627,3 +627,448 @@
 (def xav-sd-pow2-pub ((k i64)) -> any (xav-sdo-pow2 k 1))
 ;; Multiply `acc` by two `k` times.
 (def- xav-sdo-pow2 ((k i64) acc) -> any (if (fx<= k 0) acc (xav-sdo-pow2 (fx- k 1) (* acc 2))))
+
+;;; ---- Pure-MIR A-CSP provenance transfer, O(N) snapshot & exact `l.loadx`/guard binding ----
+
+;; Key-value intersection of two maps `a` and `b` using structural `equal`.
+(def xav-a64-csp-mir-map-eq-join ((a map) (b map)) -> map
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map)
+    (map-fold (lambda ((m map) (k i64) v) -> map (if (and (has b k) (equal (get b k) v)) (put m k v) m)) (map) a)))
+
+;; Exclusive upper-bound join (`max` over common positive keys, capped at `2147483647`).
+(def xav-a64-csp-mir-ub-join ((a map) (b map)) -> map
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map)
+    (map-fold (lambda ((m map) (k i64) (va i64)) -> map
+                (let ((vb (get-or b k 0)))
+                  (if (and (fx> va 0) (fx> vb 0)) (put m k (if (fx> va vb) va vb)) m)))
+      (map) a)))
+
+;; Structural equality on `i64 -> any` maps.
+(def xav-a64-csp-mir-map-eq-p ((a map) (b map)) -> bool
+  (and (fx= (map-len a) (map-len b))
+       (map-fold (lambda ((ok bool) (k i64) v) -> bool (and ok (has b k) (equal (get b k) v))) t a)))
+
+;; Drop frame (`< 0`) and/or TC (`>= 1000000`) keys from MIR slot map `fm` (preserving `0..30` GPR keys).
+(def xav-a64-csp-mir-a8-fm-drop ((fm map) (neg-p bool) (tc-p bool)) -> map
+  (if (or (fx= (map-len fm) 0) (and (not neg-p) (not tc-p))) fm
+    (map-fold (lambda ((m map) (k i64) v) -> map
+                (if (or (and neg-p (fx< k 0)) (and tc-p (fx>= k 1000000))) m (put m k v)))
+      (map) fm)))
+
+;; Drop every frame (`tc-p` nil) or TC (`tc-p` t) 8-byte slot in `fm` overlapping `[lo, hi)` (preserving GPR keys).
+(def xav-a64-csp-mir-a8-fm-kill ((fm map) (lo i64) (hi i64) (tc-p bool)) -> map
+  (if (fx= (map-len fm) 0) fm
+    (map-fold (lambda ((m map) (k i64) v) -> map
+                (let ((hit (if tc-p
+                             (and (fx>= k 1000000) (let ((o (fx- k 1000000))) (and (fx< o hi) (fx> (fx+ o 8) lo))))
+                             (and (fx< k 0) (fx< k hi) (fx> (fx+ k 8) lo)))))
+                  (if hit m (put m k v))))
+      (map) fm)))
+
+;; Drop GPR keys `0..30` whose bit is set in write-mask `wm` from `m` (leaving frame/TC slot keys intact).
+(def- xav-a64-csp-mir-map-kill-regs ((m map) (wm i64)) -> map
+  (if (or (fx= wm 0) (fx= (map-len m) 0)) m
+    (map-fold (lambda ((acc map) (k i64) v) -> map
+                (if (and (fx>= k 0) (fx< k 31) (not (fx= (fxand wm (xav-bit k)) 0))) acc (put acc k v)))
+      (map) m)))
+
+;; Base register of any indexed, narrow, release, exclusive, pair-pre/post, or LSE atomic store, or `-1`.
+(def xav-a64-csp-mir-dyn-st-base ((ins list)) -> i64
+  (case (car ins)
+    ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) (xav-i2 ins))
+    ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b stp-pre stp-post
+      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+      swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w) (xav-i3 ins))
+    (else -1)))
+
+;; True when address register `r` may alias frame (`fam0`) or `sp` (`31`) (`tc-p` nil) or TC (`tam0` / `28`) (`tc-p` t).
+(def- xav-a64-csp-mir-reg-may-alias-p (r (am i64) (tc-p bool)) -> bool
+  (or (if tc-p (equal r 28) (equal r 31))
+      (and (fixnump r) (fx>= r 0) (fx< r 31) (not (fx= (fxand am (xav-bit r)) 0)))))
+
+;; `(drop-frame . drop-tc)` for non-x29/x28 immediate stores and all indexed/atomic stores (`dyn-b >= 0`).
+(def xav-a64-csp-mir-st-drop-pair ((ins list) ss (dyn-b i64) (glob-st bool) (fp1 bool) (tc1 bool) (fam0 i64) (tam0 i64)) -> pair
+  (cond
+    ((pairp ss)
+     (let ((b (car ss)))
+       (if (or (and (equal b 29) fp1) (and (equal b 28) tc1)) (cons nil nil)
+         (cons (xav-a64-csp-mir-reg-may-alias-p b fam0 nil) (xav-a64-csp-mir-reg-may-alias-p b tam0 t)))))
+    ((fx>= dyn-b 0)
+     (let ((di (xav-a64-dyn-index ins)))
+       (cons (or (xav-a64-csp-mir-reg-may-alias-p dyn-b fam0 nil) (xav-a64-csp-mir-reg-may-alias-p di fam0 nil))
+             (or (xav-a64-csp-mir-reg-may-alias-p dyn-b tam0 t) (xav-a64-csp-mir-reg-may-alias-p di tam0 t)))))
+    (t (cons nil nil))))
+
+;; Drop frame/TC slots and kill overlapping store spans + written GPRs on one auxiliary map `m0`.
+(def- xav-a64-csp-mir-aux-prep ((m0 map) (wm i64) (drop-f bool) (drop-t bool) ss (fp1 bool) (tc1 bool) (pro-p bool) (epi-p bool) (call-p bool)) -> map
+  (let* ((m1 (xav-a64-csp-mir-map-kill-regs (xav-a64-csp-mir-a8-fm-drop m0 drop-f drop-t) wm)))
+    (cond
+      ((or pro-p epi-p call-p (not (pairp ss))) m1)
+      ((and (equal (car ss) 29) fp1) (xav-a64-csp-mir-a8-fm-kill m1 (car (cdr ss)) (cdr (cdr ss)) nil))
+      ((and (equal (car ss) 28) tc1) (xav-a64-csp-mir-a8-fm-kill m1 (car (cdr ss)) (cdr (cdr ss)) t))
+      (t m1))))
+
+;; Propagate frame 8-byte xstore (`stur-x`/`str-x`/`stp-off` into `[x29 + lo]`, `lo < 0`) from `m0` into `m1`.
+(def- xav-a64-csp-mir-aux-fstore ((m0 map) (m1 map) (ins list) ss (fp1 bool)) -> map
+  (let ((op (car ins)))
+    (if (and (pairp ss) (equal (car ss) 29) fp1 (xav-a64-csp-xstore-p op))
+      (let ((lo (car (cdr ss))))
+        (if (and (fx< lo 0) (fx= (fxand lo 7) 0))
+          (let* ((r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+                 (m2 (if (and (fixnump r1) (has m0 r1)) (put m1 lo (get m0 r1)) m1)))
+            (if (and (eq op 'stp-off) (fx< (fx+ lo 8) 0) (fixnump r2) (has m0 r2)) (put m2 (fx+ lo 8) (get m0 r2)) m2))
+          m1))
+      m1)))
+
+;; Step `fvm` (`'fv`/`'len`/`'len8` provenance for verified fix-vecs) across one MIR instruction `ins` at `j`.
+(def- xav-a64-csp-mir-step-fvm ((fvm0 map) (fvm1 map) (ins list) (j i64) (fp1 bool) ss ls (fvj map)) -> map
+  (let* ((op (car ins)) (d (xav-i1 ins)) (fvm2 (xav-a64-csp-mir-aux-fstore fvm0 fvm1 ins ss fp1)))
+    (cond
+      ((and (eq op 'adr-ldr-x) (has fvj j) (fixnump d) (fx>= d 0) (fx< d 31))
+       (put fvm2 d (cons 'fv (get fvj j))))
+      ((and (eq op 'mov-rr) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (has fvm0 (xav-i2 ins)))
+       (put fvm2 d (get fvm0 (xav-i2 ins))))
+      ((and (pairp ls) (member op '(ldur-x ldr-x)) (fx= (cdr (cdr ls)) 8) (fixnump d) (fx>= d 0) (fx< d 31))
+       (let ((b (car ls)) (lo (car (cdr ls))))
+         (cond
+           ((and (fx= lo 3) (fixnump b) (has fvm0 b) (eq (car (get fvm0 b)) 'fv))
+            (put fvm2 d (cons 'len (cdr (get fvm0 b)))))
+           ((and (equal b 29) fp1 (fx< lo 0) (has fvm0 lo)) (put fvm2 d (get fvm0 lo)))
+           (t fvm2))))
+      ((and (pairp ls) (eq op 'ldp-off) (fx= (cdr (cdr ls)) 16) (equal (car ls) 29) fp1)
+       (let* ((lo (car (cdr ls))) (d1 (xav-i1 ins)) (d2 (xav-i2 ins))
+              (m1 (if (and (fx< lo 0) (has fvm0 lo) (fixnump d1) (fx>= d1 0) (fx< d1 31)) (put fvm2 d1 (get fvm0 lo)) fvm2)))
+         (if (and (fx< (fx+ lo 8) 0) (has fvm0 (fx+ lo 8)) (fixnump d2) (fx>= d2 0) (fx< d2 31)) (put m1 d2 (get fvm0 (fx+ lo 8))) m1)))
+      ((and (eq op 'ubfm) (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60) (fixnump d) (fx>= d 0) (fx< d 31)
+            (fixnump (xav-i2 ins)) (has fvm0 (xav-i2 ins)) (eq (car (get fvm0 (xav-i2 ins))) 'len))
+       (put fvm2 d (cons 'len8 (cdr (get fvm0 (xav-i2 ins))))))
+      (t fvm2))))
+
+;; Step `vm` (exact value identity `(id . delta)` for guard-vs-load index matching) across one MIR instruction `ins` at `j`.
+(def- xav-a64-csp-mir-step-vm ((vm0 map) (vm1 map) (ins list) (j i64) (wm i64) (fp1 bool) ss ls (call-p bool)) -> map
+  (let* ((op (car ins)) (d (xav-i1 ins)) (vm2 (xav-a64-csp-mir-aux-fstore vm0 vm1 ins ss fp1)))
+    (cond
+      (call-p (put vm2 0 (cons j 0)))
+      ((eq op 'lbl) vm2)
+      ((and (eq op 'mov-rr) (fixnump d) (fx>= d 0) (fx< d 31))
+       (let ((s (xav-i2 ins)))
+         (put vm2 d (if (and (fixnump s) (fx>= s 0) (fx< s 31) (has vm0 s)) (get vm0 s) (cons j 0)))))
+      ((and (eq op 'add-i) (fixnump d) (fx>= d 0) (fx< d 31))
+       (let ((s (xav-i2 ins)) (k (xav-i3 ins)))
+         (put vm2 d (if (and (fixnump s) (fx>= s 0) (fx< s 31) (fixnump k) (fx>= k 0) (has vm0 s))
+                      (let ((p (get vm0 s))) (cons (car p) (fx+ (cdr p) k))) (cons j 0)))))
+      ((and (pairp ls) (member op '(ldur-x ldr-x)) (fx= (cdr (cdr ls)) 8) (fixnump d) (fx>= d 0) (fx< d 31))
+       (let ((b (car ls)) (lo (car (cdr ls))))
+         (put vm2 d (if (and (equal b 29) fp1 (fx< lo 0) (has vm0 lo)) (get vm0 lo) (cons j 0)))))
+      ((and (pairp ls) (eq op 'ldp-off) (fx= (cdr (cdr ls)) 16))
+       (let* ((b (car ls)) (lo (car (cdr ls))) (d1 (xav-i1 ins)) (d2 (xav-i2 ins))
+              (m1 (if (and (fixnump d1) (fx>= d1 0) (fx< d1 31))
+                    (put vm2 d1 (if (and (equal b 29) fp1 (fx< lo 0) (has vm0 lo)) (get vm0 lo) (cons (fx+ 100000000 (fx* j 2)) 0))) vm2)))
+         (if (and (fixnump d2) (fx>= d2 0) (fx< d2 31))
+           (put m1 d2 (if (and (equal b 29) fp1 (fx< (fx+ lo 8) 0) (has vm0 (fx+ lo 8))) (get vm0 (fx+ lo 8)) (cons (fx+ 100000001 (fx* j 2)) 0))) m1)))
+      ((and (fixnump d) (fx>= d 0) (fx< d 31) (not (fx= (fxand wm (xav-bit d)) 0)))
+       (put vm2 d (cons j 0)))
+      (t vm2))))
+
+;; Step `ub` (exclusive positive upper bound for masked/`u8` fix-vec `l.loadx`) across one MIR instruction `ins`.
+(def- xav-a64-csp-mir-step-ub ((ub0 map) (ub1 map) (ins list) (fp1 bool) ss ls) -> map
+  (let* ((op (car ins)) (d (xav-i1 ins)) (ub2 (xav-a64-csp-mir-aux-fstore ub0 ub1 ins ss fp1)))
+    (cond
+      ((not (and (fixnump d) (fx>= d 0) (fx< d 31))) ub2)
+      ((and (eq op 'movz) (equal (xav-i3 ins) 0) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 2147483646))
+       (put ub2 d (fx+ (xav-i2 ins) 1)))
+      ((and (eq op 'mov-rr) (fixnump (xav-i2 ins)) (has ub0 (xav-i2 ins))) (put ub2 d (get ub0 (xav-i2 ins))))
+      ((member op '(ldur-b ldr-b ldr-rb)) (put ub2 d 256))
+      ((member op '(ldur-h ldr-h ldr-rh)) (put ub2 d 65536))
+      ((member op '(and-bm ubfm sbfm))
+       (let* ((s (xav-i2 ins)) (sub (if (and (fixnump s) (fx>= s 0) (fx< s 31)) (get-or ub0 s 0) 0))
+              (u (fxand (xav-a64-ubnd-alu-val op ins sub) 2147483647)))
+         (if (fx> u 0) (put ub2 d u) ub2)))
+      ((eq op 'and-r)
+       (let* ((a (xav-i2 ins)) (b (xav-i3 ins))
+              (ua (cond ((equal a 31) 1) ((and (fixnump a) (fx>= a 0) (fx< a 31)) (get-or ub0 a 0)) (t 0)))
+              (ubv (cond ((equal b 31) 1) ((and (fixnump b) (fx>= b 0) (fx< b 31)) (get-or ub0 b 0)) (t 0)))
+              (u (cond ((and (fx> ua 0) (fx> ubv 0)) (if (fx< ua ubv) ua ubv)) ((fx> ua 0) ua) (t ubv))))
+         (if (fx> u 0) (put ub2 d u) ub2)))
+      ((and (pairp ls) (member op '(ldur-x ldr-x)) (fx= (cdr (cdr ls)) 8) (equal (car ls) 29) fp1 (fx< (car (cdr ls)) 0) (has ub0 (car (cdr ls))))
+       (put ub2 d (get ub0 (car (cdr ls)))))
+      ((and (pairp ls) (eq op 'ldp-off) (fx= (cdr (cdr ls)) 16) (equal (car ls) 29) fp1)
+       (let* ((lo (car (cdr ls))) (d2 (xav-i2 ins))
+              (m1 (if (and (fx< lo 0) (has ub0 lo)) (put ub2 d (get ub0 lo)) ub2)))
+         (if (and (fx< (fx+ lo 8) 0) (has ub0 (fx+ lo 8)) (fixnump d2) (fx>= d2 0) (fx< d2 31)) (put m1 d2 (get ub0 (fx+ lo 8))) m1)))
+      (t ub2))))
+
+;; Combined `(vec fvm' vm' ub')` auxiliary transfer called by `xav-a64-csp-mir-a8-step`.
+(def xav-a64-csp-mir-a8-step-aux ((st vec) (ins list) (j i64) (wm i64) (fp1 bool) (tc1 bool) ss ls
+                                  (call-p bool) (pro-p bool) (epi-p bool) (drop-f bool) (drop-t bool) (fvj map)) -> vec
+  (let* ((fvm0 (at st 6)) (vm0 (at st 7)) (ub0 (at st 8))
+         (fvm1 (xav-a64-csp-mir-aux-prep fvm0 wm drop-f drop-t ss fp1 tc1 pro-p epi-p call-p))
+         (vm1 (xav-a64-csp-mir-aux-prep vm0 wm drop-f drop-t ss fp1 tc1 pro-p epi-p call-p))
+         (ub1 (xav-a64-csp-mir-aux-prep ub0 wm drop-f drop-t ss fp1 tc1 pro-p epi-p call-p)))
+    (vec (xav-a64-csp-mir-step-fvm fvm0 fvm1 ins j fp1 ss ls fvj)
+         (xav-a64-csp-mir-step-vm vm0 vm1 ins j wm fp1 ss ls call-p)
+         (xav-a64-csp-mir-step-ub ub0 ub1 ins fp1 ss ls))))
+
+;; Build `j -> dn` for every `(adr-ldr-x d "xq_*")` owned by AIR `(h.const (data dn))` with `dn` in `fix-vecs`.
+(def- xav-a64-csp-fv-jmap ((v vec) (ov vec) (af vec) (fix-vecs map) (j i64) (n i64) (acc map)) -> map
+  (if (fx>= j n) acc
+    (let ((ins (at v j)))
+      (xav-a64-csp-fv-jmap v ov af fix-vecs (fx+ j 1) n
+        (if (and (eq (car ins) 'adr-ldr-x) (stringp (xav-i2 ins)) (xav-amir-user-ns-p (xav-i2 ins) "xq_"))
+          (let ((ow (at ov j)))
+            (if (and (vecp ow) (fx>= (at ow 0) 0) (fx>= (at ow 1) 0))
+              (let ((pi (xav-a64-csp-air-ins af (at ow 0) (at ow 1))))
+                (if (and (pairp pi) (equal (nth 1 pi) "h.const") (fx= (xav-list-len (nth 2 pi)) 1)
+                         (pairp (car (nth 2 pi))) (equal (xav-a64-csp-head (car (nth 2 pi))) "data")
+                         (fx= (xav-list-len (car (nth 2 pi))) 2))
+                  (let ((dn (xav-a64-csp-atom (nth 1 (car (nth 2 pi))))))
+                    (if (has fix-vecs dn) (put acc j dn) acc))
+                  acc))
+              acc))
+          acc)))))
+
+;; Build `label-atom -> MIR block ID` over `v[j..n)` in O(N).
+(def- xav-a64-csp-fv-lbl-blk ((v vec) (bo vec) (j i64) (n i64) (acc map)) -> map
+  (if (fx>= j n) acc
+    (let ((ins (at v j)))
+      (xav-a64-csp-fv-lbl-blk v bo (fx+ j 1) n
+        (if (eq (car ins) 'lbl) (put acc (xav-i1 ins) (at bo j)) acc)))))
+
+;; Build `dr -> list of (j . slot)` def anchors from `dm` for candidate `dr`s in `cset`.
+(def- xav-a64-csp-fv-dr-ancs ((dm map) (eqv map) (cset map)) -> map
+  (map-fold
+    (lambda ((acc map) (j i64) ws) -> map
+      (if (or (fx< j 0) (not (pairp ws))) acc
+        (xav-list-fold
+          (lambda ((m map) w) -> map
+            (let ((rt (xav-a64-csp-root eqv (nth 0 w) 16)))
+              (if (has cset rt) (put m rt (cons (cons j (nth 1 w)) (get-or m rt nil))) m)))
+          acc ws)))
+    (map) dm))
+
+;; Single linear O(|blk|) pass snapshotting pre-states into `acc[j]` for every `j` in `need` within `[j..e)`.
+(def- xav-a64-csp-fv-snap-blk ((v vec) (j i64) (e i64) (st vec) (need map) (rpfix map) (fvj map) (acc map)) -> map
+  (if (fx>= j e) acc
+    (let ((acc1 (if (has need j) (put acc j st) acc)))
+      (xav-a64-csp-fv-snap-blk v (fx+ j 1) e (xav-a64-csp-mir-a8-step st (at v j) j rpfix fvj) need rpfix fvj acc1))))
+
+;; Split ascending instruction indices `js` into contiguous per-MIR-block ascending sublists.
+(def- xav-a64-csp-fv-split-blks ((js list) (bo vec) (cur-b i64) (cur list) (acc list)) -> list
+  (if (null js)
+    (reverse (if (null cur) acc (cons (reverse cur) acc)))
+    (let* ((j (car js)) (b (at bo j)))
+      (if (or (fx< cur-b 0) (and (fx= b cur-b) (fx= j (fx+ (car cur) 1))))
+        (xav-a64-csp-fv-split-blks (cdr js) bo b (cons j cur) acc)
+        (xav-a64-csp-fv-split-blks (cdr js) bo b (list j) (cons (reverse cur) acc))))))
+
+;; Return the known `(id . delta)` value ID for index GPR `rx` (synthetic constant for XZR=31), or `nil` when unknown.
+(def- xav-a64-csp-fv-idx-vid ((vm map) rx) -> any
+  (cond ((equal rx 31) (cons -999999 0))
+        ((and (fixnump rx) (fx>= rx 0) (fx< rx 31)) (get-or vm rx nil))
+        (t nil)))
+
+;; Strictly verify one MIR basic-block group `grp` implementing `(l.loadx (type val) fv idx sc off)` with ZERO
+;; unrecognized-opcode fallbacks, exact single load, proven `fv(dn)` base + `off`, matching `sbit`, and `a8` (`sc=1`).
+;; Fails closed whenever any non-XZR index operand lacks a known value ID (`vm[r] == nil`), preventing double-indexing.
+;; Returns `(vec ld-j ld-dst idx-val idx-ub)` on success, or `nil`.
+(def- xav-a64-csp-fv-check-loadx-grp ((v vec) (smap map) (grp list) (dn str) (sc i64) (off i64)) -> any
+  (let ((r (xav-list-fold
+             (lambda (acc (j i64)) -> any
+               (if (null acc) nil
+                 (let ((st (get-or smap j nil)) (ins (at v j)))
+                   (if (null st) nil
+                     (let* ((op (car ins)) (gm (at st 0)) (fvm (at st 6)) (vm (at st 7)) (ub (at st 8))
+                            (ph (at acc 0)) (ar (at acc 1)) (ao (at acc 2)) (iv (at acc 3))
+                            (iu (at acc 4)) (lj (at acc 5)) (ld (at acc 6)))
+                       (cond
+                         ((fx= ph 1)
+                          (if (or (member op '(cbz cbnz))
+                                  (and (member op '(stur-x str-x)) (equal (xav-i1 ins) ld) (equal (xav-i2 ins) 29)))
+                            acc nil))
+                         ((and (eq op 'lbl) (fx< ar 0)) acc)
+                         ((and (member op '(ldur-x ldr-x)) (fx< ar 0) (equal (xav-i2 ins) 29) (member (xav-i1 ins) '(16 17))) acc)
+                         ((member op '(add-i add-i12))
+                          (let* ((rd (xav-i1 ins)) (rb (xav-i2 ins)) (k0 (xav-i3 ins))
+                                 (k (if (and (fixnump k0) (fx>= k0 0)) (if (eq op 'add-i12) (fxshl k0 12) k0) -1)))
+                            (cond
+                              ((or (not (fixnump rd)) (fx< rd 0) (fx>= rd 31) (fx< k 0)) nil)
+                              ((and (fx< ar 0) (fixnump rb) (equal (get-or fvm rb nil) (cons 'fv dn)))
+                               (vec 0 rd k nil 0 -1 -1))
+                              ((and (fx>= ar 0) (equal rb ar)) (vec 0 rd (fx+ ao k) iv iu -1 -1))
+                              (t nil))))
+                         ((and (eq op 'add-r) (fx= sc 1) (fx< ar 0))
+                          (let ((rd (xav-i1 ins)) (ra (xav-i2 ins)) (rb (xav-i3 ins)))
+                            (cond
+                              ((or (not (fixnump rd)) (fx< rd 0) (fx>= rd 31)) nil)
+                              ((and (fixnump ra) (equal (get-or fvm ra nil) (cons 'fv dn)) (xav-a64-csp-mir-a8-xzr-p gm rb))
+                               (let ((iv1 (xav-a64-csp-fv-idx-vid vm rb)))
+                                 (if (pairp iv1) (vec 0 rd 0 iv1 (if (equal rb 31) 1 (get-or ub rb 0)) -1 -1) nil)))
+                              ((and (fixnump rb) (equal (get-or fvm rb nil) (cons 'fv dn)) (xav-a64-csp-mir-a8-xzr-p gm ra))
+                               (let ((iv1 (xav-a64-csp-fv-idx-vid vm ra)))
+                                 (if (pairp iv1) (vec 0 rd 0 iv1 (if (equal ra 31) 1 (get-or ub ra 0)) -1 -1) nil)))
+                              (t nil))))
+                         ((and (eq op 'add-r-lsl) (fx= sc 8) (equal (xav-i4 ins) 3) (fx< ar 0))
+                          (let ((rd (xav-i1 ins)) (ra (xav-i2 ins)) (rb (xav-i3 ins)))
+                            (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31) (fixnump ra) (equal (get-or fvm ra nil) (cons 'fv dn)))
+                              (let ((iv1 (xav-a64-csp-fv-idx-vid vm rb)))
+                                (if (pairp iv1) (vec 0 rd 0 iv1 (if (equal rb 31) 1 (get-or ub rb 0)) -1 -1) nil))
+                              nil)))
+                         ((eq op 'ldr-rx)
+                          (let ((rd (xav-i1 ins)) (rb (xav-i2 ins)) (ri (xav-i3 ins)) (sb (xav-i4 ins)))
+                            (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31) (equal rb ar) (fx= ao off) (null iv)
+                                     (if (fx= sc 1) (and (equal sb 0) (xav-a64-csp-mir-a8-xzr-p gm ri)) (and (fx= sc 8) (equal sb 1))))
+                              (let ((iv1 (xav-a64-csp-fv-idx-vid vm ri)))
+                                (if (pairp iv1) (vec 1 ar ao iv1 (if (equal ri 31) 1 (get-or ub ri 0)) j rd) nil))
+                              nil)))
+                         ((and (member op '(ldur-x ldr-x)) (fx>= ar 0) (not (null iv)))
+                          (let ((rd (xav-i1 ins)) (rb (xav-i2 ins)) (k (xav-i3 ins)))
+                            (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31) (equal rb ar) (fixnump k) (fx= (fx+ ao k) off))
+                              (vec 1 ar ao iv iu j rd) nil)))
+                         (t nil)))))))
+             (vec 0 -1 0 nil 0 -1 -1) grp)))
+    (if (and (vecp r) (fx= (at r 0) 1)) (vec (at r 5) (at r 6) (at r 3) (at r 4)) nil)))
+
+;; True when non-entry `b-ld` (`b-ld > 0`) is reached with sole MIR predecessor `b-br` along the exact in-bounds edge of `(bcond cc tgt)` at `br-j`.
+(def- xav-a64-csp-fv-br-edge-ok-p ((v vec) (cfg vec) (lbl-blk map) (br-j i64) (cc str) tgt (b-ld i64)) -> bool
+  (let* ((n (vec-len v)) (bo (at cfg 2)) (preds (at cfg 4)) (b-br (at bo br-j))
+         (tgt-b (get-or lbl-blk tgt -1))
+         (ft-b (if (fx< (fx+ br-j 1) n) (at bo (fx+ br-j 1)) -1))
+         (pld (at preds b-ld))
+         (sole-p (lambda ((ps list) (p i64)) -> bool (and (pairp ps) (null (cdr ps)) (fx= (car ps) p)))))
+    (cond
+      ((fx<= b-ld 0) nil)
+      ((or (equal cc "cs") (equal cc "hs"))
+       (and (not (fx= tgt-b b-ld))
+            (or (and (fx= ft-b b-ld) (funcall sole-p pld b-br))
+                (and (fx>= ft-b 0) (fx= (at (at cfg 1) ft-b) (fx+ (at (at cfg 0) ft-b) 1))
+                     (eq (car (at v (at (at cfg 0) ft-b))) 'b)
+                     (fx= (get-or lbl-blk (xav-i1 (at v (at (at cfg 0) ft-b))) -1) b-ld)
+                     (funcall sole-p (at preds ft-b) b-br) (funcall sole-p pld ft-b)))))
+      ((or (equal cc "cc") (equal cc "lo"))
+       (and (fx= tgt-b b-ld) (not (fx= ft-b b-ld)) (funcall sole-p pld b-br)))
+      (t nil))))
+
+;; Strictly verify guard MIR `gjs` (`l.ult` + `br`) with ZERO unrecognized-opcode fallbacks, exact single compare
+;; against proven `len(dn)`/`len8(dn)`, exact immediately-following `bcond` polarity + sole-pred CFG edge, and exact
+;; index value-ID match against every verified load group in `lrs`.
+(def- xav-a64-csp-fv-check-guard ((v vec) (cfg vec) (smap map) (lbl-blk map) (gjs list) (dn str) (sc i64) (off i64) (lrs list)) -> bool
+  (let ((g (xav-list-fold
+             (lambda (acc (j i64)) -> any
+               (if (null acc) nil
+                 (let ((st (get-or smap j nil)) (ins (at v j)))
+                   (if (null st) nil
+                     (let* ((op (car ins)) (gm (at st 0)) (fvm (at st 6)) (vm (at st 7)) (ph (at acc 0)))
+                       (cond
+                         ((fx= ph 0)
+                          (cond
+                            ((eq op 'lbl) acc)
+                            ((and (member op '(ldur-x ldr-x)) (equal (xav-i2 ins) 29) (member (xav-i1 ins) '(16 17))) acc)
+                            ((and (eq op 'cmp-r-lsl) (fx= sc 1) (equal (xav-i3 ins) 3))
+                             (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)))
+                               (if (and (xav-a64-csp-mir-a8-xzr-p gm r1) (fixnump r2) (equal (get-or fvm r2 nil) (cons 'len dn)))
+                                 (vec 1 j (if (equal r1 31) (cons -999999 0) (get-or vm r1 nil)) -1 "" nil) nil)))
+                            ((eq op 'cmp-r)
+                             (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+                                   (want (if (fx= sc 1) (cons 'len8 dn) (cons 'len dn))))
+                               (if (and (or (fx= sc 8) (xav-a64-csp-mir-a8-xzr-p gm r1)) (fixnump r2) (equal (get-or fvm r2 nil) want))
+                                 (vec 1 j (if (equal r1 31) (cons -999999 0) (get-or vm r1 nil)) -1 "" nil) nil)))
+                            (t nil)))
+                         ((fx= ph 1)
+                          (if (and (eq op 'bcond) (fx= j (fx+ (at acc 1) 1))
+                                   (stringp (xav-i1 ins)) (member (xav-i1 ins) '("cs" "hs" "cc" "lo")))
+                            (vec 2 (at acc 1) (at acc 2) j (xav-i1 ins) (xav-i2 ins)) nil))
+                         ((and (fx= ph 2) (eq op 'b) (fx= j (fx+ (at acc 3) 1)))
+                          (vec 3 (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5)))
+                         (t nil)))))))
+             (vec 0 -1 nil -1 "" nil) gjs)))
+    (if (not (and (vecp g) (fx>= (at g 0) 2)))
+      nil
+      (let ((dlt (if (fx= sc 1) (fx- off 11) (fxshr (fx- off 11) 3)))
+            (civ (at g 2)) (br-j (at g 3)) (cc (at g 4)) (tgt (at g 5)) (bo (at cfg 2)))
+        (and (pairp civ)
+             (xav-list-fold
+               (lambda ((ok bool) (lr vec)) -> bool
+                 (and ok
+                      (let ((liv (at lr 2)))
+                        (and (pairp liv) (fx= (car civ) (car liv)) (fx= (cdr civ) (fx+ (cdr liv) dlt))
+                             (xav-a64-csp-fv-br-edge-ok-p v cfg lbl-blk br-j cc tgt (at bo (at lr 0)))))))
+               t lrs))))))
+
+;; True when every def anchor `(aj . aslot)` of `dr` in `ancs` matches a verified load `(ld-j . ld-dst)` in `lrs`.
+(def- xav-a64-csp-fv-ancs-ok-p ((ancs list) (lrs list)) -> bool
+  (and (pairp ancs)
+       (xav-list-fold
+         (lambda ((ok bool) (a pair)) -> bool
+           (and ok (xav-list-fold (lambda ((hit bool) (lr vec)) -> bool
+                                    (or hit (and (fx= (car a) (at lr 0)) (fx= (cdr a) (at lr 1))))) nil lrs)))
+         t ancs)))
+
+;; Collect guard MIR instruction indices for candidate `c = (dr bid idx sc off dn vlen ok-gd ok-mk pred-bid ult-pos)`.
+(def- xav-a64-csp-fv-cand-gjs ((c list) (own map) (af vec)) -> list
+  (if (not (nth 7 c)) nil
+    (let* ((pb (nth 9 c)) (up (nth 10 c))
+           (tidx (vec-len (at (at (at af 10) pb) 6))))
+      (append (if (pairp up) (get-or own (xav-a64-csp-pk (car up) (cdr up)) nil) nil)
+              (get-or own (xav-a64-csp-pk pb tidx) nil)))))
+
+;; Verify one `l.loadx` candidate against pre-snapshotted O(1) pure-MIR states `smap`.
+(def- xav-a64-csp-fv-cand-ok-p ((v vec) (cfg vec) (smap map) (own map) (lbl-blk map) (dr-ancs map) (af vec) (c list)) -> bool
+  (let* ((dr (nth 0 c)) (bid (nth 1 c)) (idx (nth 2 c)) (sc (nth 3 c)) (off (nth 4 c))
+         (dn (nth 5 c)) (vlen (nth 6 c)) (ok-gd (nth 7 c)) (ok-mk (nth 8 c))
+         (ljs (get-or own (xav-a64-csp-pk bid idx) nil)))
+    (if (null ljs) nil
+      (let* ((grps (xav-a64-csp-fv-split-blks ljs (at cfg 2) -1 nil nil))
+             (lp (xav-list-fold
+                   (lambda ((acc pair) grp) -> pair
+                     (if (not (car acc)) acc
+                       (let ((r (xav-a64-csp-fv-check-loadx-grp v smap grp dn sc off)))
+                         (if (null r) (cons nil nil) (cons t (cons r (cdr acc)))))))
+                   (cons t nil) grps))
+             (lrs (if (car lp) (cdr lp) nil)))
+        (cond
+          ((null lrs) nil)
+          ((not (xav-a64-csp-fv-ancs-ok-p (get-or dr-ancs dr nil) lrs)) nil)
+          ((and ok-gd (xav-a64-csp-fv-check-guard v cfg smap lbl-blk (xav-a64-csp-fv-cand-gjs c own af) dn sc off lrs)) t)
+          (ok-mk
+           (let* ((k0 (fxshr (fx- off 11) 3))
+                  (mx (if (fx= sc 1) (fx* (fx- vlen k0) 8) (fx- vlen k0))))
+             (xav-list-fold (lambda ((ok bool) (lr vec)) -> bool (and ok (fx> (at lr 3) 0) (fx<= (at lr 3) mx))) t lrs)))
+          (t nil))))))
+
+;; Verify all `fix-vecs` `l.loadx` candidates `cands` in O(N) via one pure-MIR fixpoint + one single-pass snapshot
+;; over blocks containing candidates, marking verified destinations `'tag0` in `m0`.
+(def xav-a64-csp-fv-mir-bind-all ((v vec) (cfg vec) (ov vec) (af vec) (fix-vecs map) (dm map) (eqv map)
+                                  (epg i64) (epe i64) (rpfix map) (m0 map) (cands list)) -> map
+  ;; Unwinding to a local handler can bypass the guard or mask without adding a CFG predecessor.
+  (if (xav-a64-bcs-has-ataken-p v 0 (vec-len v) (xav-a64-csp-build-l2b v (at cfg 0) 0 (vec-len (at cfg 0)) (map))) m0
+  (let* ((n (vec-len v))
+         (fvj (xav-a64-csp-fv-jmap v ov af fix-vecs 0 n (map)))
+         (a8v (xav-a64-csp-mir-a8-fix v cfg epg epe rpfix fvj)))
+    (if (not (vecp a8v))
+      m0
+      (let* ((own (xav-a64-csp-fv-own-map ov (fx- n 1) (map)))
+             (lbl-blk (xav-a64-csp-fv-lbl-blk v (at cfg 2) 0 n (map)))
+             (cset (xav-list-fold (lambda ((m map) (c list)) -> map (put m (nth 0 c) t)) (map) cands))
+             (dr-ancs (xav-a64-csp-fv-dr-ancs dm eqv cset))
+             (bo (at cfg 2))
+             (nb-pair (xav-list-fold
+                        (lambda ((acc pair) (c list)) -> pair
+                          (let ((js (append (get-or own (xav-a64-csp-pk (nth 1 c) (nth 2 c)) nil)
+                                            (xav-a64-csp-fv-cand-gjs c own af))))
+                            (xav-list-fold
+                              (lambda ((p pair) (j i64)) -> pair
+                                (cons (put (car p) j t) (put (cdr p) (at bo j) t)))
+                              acc js)))
+                        (cons (map) (map)) cands))
+             (need (car nb-pair)) (nblks (cdr nb-pair))
+             (sv (at cfg 0)) (ev (at cfg 1))
+             (smap (map-fold
+                     (lambda ((acc map) (b i64) _v) -> map
+                       (let ((s0 (at a8v b)))
+                         (if (null s0) acc
+                           (xav-a64-csp-fv-snap-blk v (at sv b) (at ev b) s0 need rpfix fvj acc))))
+                     (map) nblks)))
+        (xav-list-fold
+          (lambda ((m2 map) (c list)) -> map
+            (if (xav-a64-csp-fv-cand-ok-p v cfg smap own lbl-blk dr-ancs af c) (put m2 (nth 0 c) 'tag0) m2))
+          m0 cands))))))

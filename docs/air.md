@@ -919,7 +919,7 @@ Instruction selection runs **before** register allocation and produces target MI
   excluding fact-pinned values and sources simultaneously selected for splitting). Operands of an
   adjacent `l.mul` + `l.umulh`/`l.mulh` pair are never split, so the pair still fuses into one `mul`.
   The sandbox `O(N)` allocator does neither.
-- A post-RA checker ([`xa-air-ra-check-result`](../src/air/xa_air_ra_emit.aln#L1132)) independently re-verifies hole-aware crossing and interference over every block.
+- A post-RA checker ([`xa-air-ra-check-result`](../src/air/xa_air_ra_emit.aln#L1145)) independently re-verifies hole-aware crossing and interference over every block.
 
 ### 7.4 Runtime ABI descriptors
 

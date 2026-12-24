@@ -999,8 +999,8 @@
          (ep '((ldur-x 0 29 -32) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
          (body (cond
                  ((fx< u8-sh 0)
-                  '((adr-ldr-x 2 "xq_fvm") (and-bm 3 1 61 1) (add-i 16 2 11) (ldr-rx 0 16 3 0)
-                    (stur-x 0 29 -32) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")))
+                  (list '(adr-ldr-x 2 "xq_fvm") (if (fx= sc 8) '(and-bm 3 1 0 1) '(and-bm 3 1 61 1)) (list 'add-i 16 2 off)
+                    (list 'ldr-rx 0 16 3 (if (fx= sc 8) 1 0)) '(stur-x 0 29 -32) '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons")))
                  ((fx= u8-sh 0)
                   '((adr-ldr-x 2 "xq_fvm") (ldur-b 4 29 -24) (and-bm 3 4 0 1) (add-i 16 2 11) (ldr-rx 0 16 3 1)
                     (stur-x 0 29 -32) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")))
@@ -1080,14 +1080,10 @@
       (xav-a64-fxv-rx-dump "xfn_frx_p4" 4 '((ldur-x 3 0 35) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
     (list "a64-pos-fxv-rx-cmp-sc8" t
       (xav-a64-fxv-rx-dump "xfn_frx_p5" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
-    (list "a64-csp-pos-fixvec-masked-loadx" nil
-      (xav-a64-csp-fv-mask-dump "xfn_fvm_p1" 4 1 11 24 -1))
-    (list "a64-csp-pos-fixvec-masked-loadx-sc8" nil
-      (xav-a64-csp-fv-mask-dump "xfn_fvm_p2" 4 8 11 3 -1))
-    (list "a64-csp-pos-fixvec-u8-sc8-256" nil
-      (xav-a64-csp-fv-mask-dump "xfn_fvm_p3" 256 8 11 0 0))
-    (list "a64-csp-pos-fixvec-u8-sc1-256" nil
-      (xav-a64-csp-fv-mask-dump "xfn_fvm_p4" 256 1 11 0 3))))
+    (list "a64-csp-pos-fixvec-masked-loadx" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_p1" 4 1 11 24 -1))
+    (list "a64-csp-pos-fixvec-masked-loadx-sc8" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_p2" 4 8 11 3 -1))
+    (list "a64-csp-pos-fixvec-u8-sc8-256" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_p3" 256 8 11 0 0))
+    (list "a64-csp-pos-fixvec-u8-sc1-256" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_p4" 256 1 11 0 3))))
 
 ;; Negative AArch64 fixvec invalidation and A-CSP boundary pins (vector re-pointing, index clobber, kill rules, u8/mask bounds).
 (def- xav-a64-fxv-rx-neg-kill-cases ((er str) (ec str)) -> list
