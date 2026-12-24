@@ -1,0 +1,374 @@
+;;; ext/ml/kernels/rt_w10a_plan_p2_leaves_b.aln -- Wave 10A freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_plan.h Pass-2 burn-down (Module B: async join/mark, CG pointer collection,
+;;; CPU/CUDA arena packing and commit, klaunch auditing,
+;;; PLAN_INFO formatting, capture input prep, warm-up init and detach prep; prefix w10a_b_*).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Private byte-copy and decimal-formatting helpers.
+(def xa-w10a-b-priv-src ()
+  '(
+    ;; Appends literal bytes packed in w0/w1/w2 (length n) into buf[pos..cap), returning new pos.
+    (def- w10a_b_put_lit ((buf (slice u8 mut)) (pos i64) (cap i64) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (let ((i i64 0) (p i64 pos))
+        (while (and (< i n) (< p cap))
+          (let* ((word i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (sh i64 (shl (bit-and i 7) 3)))
+            (put! buf p (bit-and (shr word sh) 255))
+            (set! p (+ p 1))
+            (set! i (+ i 1))))
+        (return p)))
+
+    ;; Appends unsigned 64-bit decimal value v into buf[pos..cap), returning new pos.
+    (def- w10a_b_put_u64 ((buf (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
+      (if (>= pos cap) (return pos))
+      (if (= v 0) (progn (put! buf pos 48) (return (+ pos 1))))
+      (let ((div i64 1) (t10 i64 1844674407370955161))
+        (while (and (u<= div t10) (u<= (* div 10) v))
+          (set! div (* div 10)))
+        (let ((rem i64 v) (p i64 pos))
+          (while (and (!= div 0) (< p cap))
+            (let ((q i64 0))
+              (while (u>= rem div)
+                (set! rem (- rem div))
+                (set! q (+ q 1)))
+              (put! buf p (+ 48 q))
+              (set! p (+ p 1)))
+            (if (= div 1) (set! div 0)
+              (let ((hi i64 (umulh div -3689348814741910323)))
+                (set! div (shr hi 3)))))
+          (return p))))
+
+    ;; Appends signed 32-bit decimal value (sign-extended from u32) into buf[pos..cap).
+    (def- w10a_b_put_i32 ((buf (slice u8 mut)) (pos i64) (cap i64) (u32v i64)) -> i64
+      (let ((sv i64 (sar (shl u32v 32) 32)) (p i64 pos))
+        (if (< sv 0)
+          (progn
+            (if (< p cap) (progn (put! buf p 45) (set! p (+ p 1))))
+            (return (call-leaf w10a_b_put_u64 buf p cap (- 0 sv)))))
+        (return (call-leaf w10a_b_put_u64 buf p cap sv))))
+
+    ;; Appends key literal + u64 decimal into buf[pos..cap).
+    (def- w10a_b_kv_u64 ((buf (slice u8 mut)) (pos i64) (cap i64)
+                         (n i64) (w0 i64) (w1 i64) (w2 i64) (v i64)) -> i64
+      (let ((p1 i64 (call-leaf w10a_b_put_lit buf pos cap n w0 w1 w2)))
+        (return (call-leaf w10a_b_put_u64 buf p1 cap v))))
+
+    ;; Appends key literal + signed i32 decimal into buf[pos..cap).
+    (def- w10a_b_kv_i32 ((buf (slice u8 mut)) (pos i64) (cap i64)
+                         (n i64) (w0 i64) (w1 i64) (w2 i64) (v i64)) -> i64
+      (let ((p1 i64 (call-leaf w10a_b_put_lit buf pos cap n w0 w1 w2)))
+        (return (call-leaf w10a_b_put_i32 buf p1 cap v))))))
+
+;; Async join/mark and chunked CG buffer pointer collector.
+(def xa-w10a-b-async-cg-src ()
+  '(
+    ;; Decides rt_plan_async_join action for RtCompiledPlan pl (905736 B).
+    (def w10a_b_async_join_plan ((pl (slice u8 mut)) (flags_in i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736)) (return -2))
+      (if (= (at pl 121) 0) (return 0))
+      (if (!= (bit-and flags_in 1) 0) (return 0))
+      (let ((ok i64 (if (and (= (bit-and flags_in 2) 0)
+                             (!= (bit-and flags_in 4) 0)
+                             (!= (bit-and flags_in 8) 0)) 1 0))
+            (fast_ok i64 (if (and (= (bit-and flags_in 32) 0)
+                                  (= (bit-and flags_in 64) 0)
+                                  (= (bit-and flags_in 128) 0)
+                                  (!= (bit-and flags_in 512) 0)) 1 0)))
+        (if (= ok 0) (return -1))
+        (if (and (!= (at pl 120) 0) (!= (load-u64 pl 112) 0) (!= (bit-and flags_in 16) 0))
+          (if (and (!= fast_ok 0) (!= (bit-and flags_in 256) 0))
+            (progn (put! pl 121 0) (put-u64! pl 104 0) (put! pl 120 0) (put-u64! pl 96 0) (return 1))
+            (return 2)))
+        (if (!= (bit-and flags_in 256) 0)
+          (if (!= fast_ok 0)
+            (progn (put! pl 121 0) (put-u64! pl 104 0) (put! pl 120 0) (put-u64! pl 96 0) (return 1))
+            (return 3)))
+        (if (!= (bit-and flags_in 1024) 0) (return 4))
+        (return 5)))
+
+    ;; mode=0: clears cg_async_* after join. mode=1: marks async replay.
+    (def w10a_b_async_finish ((pl (slice u8 mut)) (mode i64) (ep i64) (stream_ptr i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736)) (return -1))
+      (if (= mode 0)
+        (progn
+          (put! pl 121 0) (put-u64! pl 104 0) (put! pl 120 0) (put-u64! pl 96 0)
+          (return 1)))
+      (if (= mode 1)
+        (progn
+          (put-u64! pl 96 ep) (put-u64! pl 104 stream_ptr) (put! pl 120 0) (put! pl 121 1)
+          (return (if (or (!= (at pl 122) 0) (!= (at pl 64) 0)) 1 0))))
+      (return -1))
+
+    ;; Chunked zero-malloc collector of owned CUDA pointers in RtCompiledPlan (905736 B).
+    (def w10a_b_cg_collect_ptrs ((pl (slice u8 mut)) (out_ptrs (slice u8 mut))
+                                 (cursor_io (slice u8 mut)) (mode i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736)
+              (slice-null? out_ptrs) (< (len out_ptrs) 8)
+              (slice-null? cursor_io) (< (len cursor_io) 16)
+              (and (!= mode 0) (!= mode 1)))
+        (return -1))
+      (let* ((cap i64 (shr (len out_ptrs) 3))
+             (cur i64 (load-u64 cursor_io 0))
+             (n_in i64 (sar (shl (load-u32 pl 168) 32) 32))
+             (n_out i64 (sar (shl (load-u32 pl 147632) 32) 32))
+             (n_scr i64 (sar (shl (load-u32 pl 295096) 32) 32)))
+        (if (or (< cur 0) (< n_in 0) (> n_in 4096) (< n_out 0) (> n_out 4096) (< n_scr 0) (> n_scr 20480))
+          (return -1))
+        (let ((tot i64 (+ 3 (+ n_in (+ n_out n_scr)))) (cnt i64 0))
+          (while (and (< cur tot) (< cnt cap))
+            (let ((p i64 0))
+              (if (= cur 0)
+                (if (= mode 0) (set! p (load-u64 pl 160)))
+                (if (= cur 1)
+                  (if (= mode 0) (set! p (load-u64 pl 112)))
+                  (let ((k i64 (- cur 2)))
+                    (if (< k n_in)
+                      (set! p (load-u64 pl (+ 176 (shl k 4))))
+                      (let ((k2 i64 (- k n_in)))
+                        (if (< k2 n_out)
+                          (let ((oo i64 (+ 147640 (shl k2 4))))
+                            (if (!= (load-u64 pl (+ oo 8)) 0) (set! p (load-u64 pl oo))))
+                          (let ((k3 i64 (- k2 n_out)))
+                            (if (< k3 n_scr)
+                              (set! p (load-u64 pl (+ 295104 (shl k3 4))))
+                              (set! p (load-u64 pl 905664))))))))))
+              (if (!= p 0) (progn (put-u64! out_ptrs (shl cnt 3) p) (set! cnt (+ cnt 1)))))
+            (set! cur (+ cur 1)))
+          (put-u64! cursor_io 0 cur)
+          (put-u64! cursor_io 8 cnt)
+          (if (>= cur tot)
+            (progn
+              (put-u64! pl 905664 0) (put-u64! pl 905672 0)
+              (put-u64! pl 905680 0) (put-u32! pl 905688 0)
+              (if (= mode 1) (progn (put! pl 121 0) (put-u64! pl 104 0) (put! pl 120 0) (put-u64! pl 96 0)))
+              (return 1)))
+          (return 0))))))
+
+;; CPU and CUDA arena packing and commit leaves.
+(def xa-w10a-b-arena-src ()
+  '(
+    ;; Packs rec_nbytes[n], last_use[n], is_out[n] into nbs_out (8*n) and in_b_out (13*n).
+    (def w10a_b_cpu_arena_pack_in ((rec_nb (slice u8)) (last_use (slice u8)) (is_out (slice u8))
+                                   (n i64) (nbs_out (slice u8 mut)) (in_b_out (slice u8 mut))) -> i64
+      (if (or (< n 0) (> n 16384)
+              (and (slice-null? rec_nb) (!= (len rec_nb) 0)) (< (len rec_nb) (shl n 3))
+              (and (slice-null? last_use) (!= (len last_use) 0)) (< (len last_use) (shl n 2))
+              (and (slice-null? is_out) (!= (len is_out) 0)) (< (len is_out) n)
+              (and (slice-null? nbs_out) (!= (len nbs_out) 0)) (< (len nbs_out) (shl n 3))
+              (and (slice-null? in_b_out) (!= (len in_b_out) 0)) (< (len in_b_out) (* n 13)))
+        (return 0))
+      (let ((i i64 0) (o_lu i64 (shl n 3)) (o_io i64 (* n 12)))
+        (while (< i n)
+          (let ((nb i64 (load-u64 rec_nb (shl i 3))))
+            (put-u64! nbs_out (shl i 3) nb)
+            (put-u64! in_b_out (shl i 3) nb)
+            (put-u32! in_b_out (+ o_lu (shl i 2)) (load-u32 last_use (shl i 2)))
+            (put! in_b_out (+ o_io i) (at is_out i)))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Packs W5aArenaItem[n] (32 B each) into work_out (n*64 B) for w5a_cp_arena_pack.
+    (def w10a_b_cuda_arena_items ((last_use (slice u8)) (rec_nb (slice u8)) (rec_nu (slice u8))
+                                  (rec_dt (slice u8)) (elig (slice u8)) (n i64) (work_out (slice u8 mut))) -> i64
+      (if (or (< n 0) (> n 16384)
+              (and (slice-null? last_use) (!= (len last_use) 0)) (< (len last_use) (shl n 2))
+              (and (slice-null? rec_nb) (!= (len rec_nb) 0)) (< (len rec_nb) (shl n 3))
+              (and (slice-null? rec_nu) (!= (len rec_nu) 0)) (< (len rec_nu) (shl n 3))
+              (and (slice-null? rec_dt) (!= (len rec_dt) 0)) (< (len rec_dt) (shl n 2))
+              (and (slice-null? elig) (!= (len elig) 0)) (< (len elig) n)
+              (and (slice-null? work_out) (!= (len work_out) 0)) (< (len work_out) (shl n 5)))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((wo i64 (shl i 5)) (lu i64 (sar (shl (load-u32 last_use (shl i 2)) 32) 32))
+                (dt i64 (load-u32 rec_dt (shl i 2))) (el i64 (if (!= (at elig i) 0) 1 0)))
+            (put-u64! work_out wo lu) (put-u64! work_out (+ wo 8) (load-u64 rec_nb (shl i 3)))
+            (put-u64! work_out (+ wo 16) (load-u64 rec_nu (shl i 3)))
+            (put-u64! work_out (+ wo 24) (bit-or el (shl dt 8))))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Populates nbs_out[n] and dts_out[n] where offs[i] != SIZE_MAX (-1) and commits cg_arena metadata into pl.
+    (def w10a_b_cuda_arena_commit ((pl (slice u8 mut)) (offs (slice u8)) (rec_nb (slice u8)) (rec_dt (slice u8))
+                                   (nbs_out (slice u8 mut)) (dts_out (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? meta) (< (len meta) 40)) (return 0))
+      (let ((n i64 (load-u64 meta 0)))
+        (if (or (< n 0) (> n 16384)
+                (and (slice-null? offs) (!= (len offs) 0)) (< (len offs) (shl n 3))
+                (and (slice-null? rec_nb) (!= (len rec_nb) 0)) (< (len rec_nb) (shl n 3))
+                (and (slice-null? rec_dt) (!= (len rec_dt) 0)) (< (len rec_dt) (shl n 2))
+                (and (slice-null? nbs_out) (!= (len nbs_out) 0)) (< (len nbs_out) (shl n 3))
+                (and (slice-null? dts_out) (!= (len dts_out) 0)) (< (len dts_out) (shl n 2)))
+          (return 0))
+        (let ((i i64 0))
+          (while (< i n)
+            (if (!= (load-u64 offs (shl i 3)) -1)
+              (progn
+                (put-u64! nbs_out (shl i 3) (load-u64 rec_nb (shl i 3)))
+                (put-u32! dts_out (shl i 2) (load-u32 rec_dt (shl i 2)))))
+            (set! i (+ i 1))))
+        (put-u64! pl 905664 (load-u64 meta 8)) (put-u64! pl 905672 (load-u64 meta 16))
+        (put-u64! pl 905680 (load-u64 meta 24)) (put-u32! pl 905688 (load-u64 meta 32))
+        (return 1)))))
+
+;; Kernel launch safety auditing. Multi-op writes are streamed directly
+;; into the shared W6 alias batch in rt_plan.h, without a per-op slot-index buffer.
+(def xa-w10a-b-audit1-src ()
+  '(
+    ;; Modes 0=cgraph_safe, 1=mutates_ext, 3=extract_scalars. Keep the ABI; replay checks handles inline.
+    (def w10a_b_klaunch_audit ((kl (slice u8)) (out (slice u8 mut)) (mode i64) (reserved i64)) -> i64
+      (if (or (slice-null? kl) (< (len kl) 3112)) (return -1))
+      (let ((nargs i64 (sar (shl (load-u32 kl 36) 32) 32)))
+        (if (or (< nargs 0) (> nargs 48)) (return -1))
+        (if (= mode 0)
+          (progn
+            (if (!= (at kl 32) 0) (return 0))
+            (let ((a i64 0))
+              (while (< a nargs)
+                (if (!= (at kl (+ 40 (+ (shl a 6) 56))) 0) (return 0))
+                (set! a (+ a 1))))
+            (return 1)))
+        (if (= mode 1)
+          (let ((a i64 0))
+            (while (< a nargs)
+              (if (!= (at kl (+ 40 (+ (shl a 6) 56))) 0) (return 1))
+              (set! a (+ a 1)))
+            (return 0)))
+        (if (= mode 3)
+          (progn
+            (if (or (slice-null? out) (< (len out) 384)) (return -1))
+            (let ((a i64 0) (cnt i64 0))
+              (while (< a nargs)
+                (let ((ao i64 (+ 40 (shl a 6))))
+                  (if (= (at kl ao) 3)
+                    (let ((v i64 (load-u64 kl (+ ao 48))))
+                      (if (u>= v 4294967296)
+                        (progn (put-u64! out (shl cnt 3) v) (set! cnt (+ cnt 1)))))))
+                (set! a (+ a 1)))
+              (return cnt))))
+        (return -1)))))
+
+;; PLAN_INFO formatting.
+(def xa-w10a-b-fmt-patch-src ()
+  '(
+    ;; Formats complete PLAN_INFO diagnostic payload directly from RtCompiledPlan (905736 B).
+    (def w10a_b_format_plan_info ((pl (slice u8)) (patch_opaque i64) (patch_sets i64)
+                                  (buf (slice u8 mut))) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? buf) (< (len buf) 1)) (return -1))
+      (let ((cap i64 (- (len buf) 1)) (p i64 0))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 4 1030975599 0 0 (load-u32 pl 12)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 8 4424910197725029152 0 0 (if (!= (at pl 88) 0) 1 0)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 9 8320788904913760800 61 0 (load-u64 pl 136)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 10 7310034288137823008 15731 0 (load-u64 pl 128)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 13 7088491465280741664 263929033849 0 (load-u64 pl 741720)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 12 8241412969887588640 1030975093 0 (load-u64 pl 823672)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 14 7088491465280741664 67565815359861 0 (load-u64 pl 823680)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 24 7809067405660021024 8391173024790115169 4427992188846891359 (load-u64 pl 823688)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 9 7236837522459288352 61 0 (if (!= (at pl 716992) 0) 1 0)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 10 7236837522459288352 15731 0 (load-u64 pl 717000)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 12 7593753372090917664 1030972526 0 (load-u64 pl 717008)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 14 7160563331393610528 67565831942255 0 (load-u64 pl 717016)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 15 8313484836000457504 17280360420239723 0 (load-u64 pl 717024)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 17 8750616548573930272 8315167063373079135 61 (load-u64 pl 733432)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 18 7236837522459288352 7310034288137823071 15731 (load-u64 pl 717032)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 8 4423772276104586016 0 0 (load-u64 pl 144)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 10 7166460042318144288 15720 0 (if (!= (at pl 733448) 0) 1 0)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 15 7166460042318144288 17281532828606312 0 (if (!= (load-u64 pl 733440) 0) 1 0)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 13 7166460042318144288 263845404520 0 (load-u32 pl 741644)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 14 7166460042318144288 67570395733864 0 (load-u32 pl 741648)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 17 7166460042318144288 7310874233417981800 61 patch_opaque))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 15 7166460042318144288 17296917401198440 0 (load-u64 pl 741656)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 20 7166460042318144288 7017290382143020904 1030974307 (load-u64 pl 741664)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 20 6873674337952949024 7022061193228745058 1029989750 (load-u64 pl 741672)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 15 7166460042318144288 17296917334810472 0 patch_sets))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 19 7166460042318144288 8314037903335513960 4023397 (load-u64 pl 741680)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 10 7954890079357854496 15713 0 (if (!= (at pl 905656) 0) 1 0)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 16 7954890079357854496 4427994409562431329 0 (load-u64 pl 905672)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 20 7954890079357854496 8746658392647556961 1030972788 (load-u64 pl 905680)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 16 7954890079357854496 4428010880545021793 0 (load-u32 pl 905688)))
+        (set! p (call-leaf w10a_b_kv_i32 buf p cap 12 7021784116197024544 1030251380 0 (load-u32 pl 295096)))
+        (set! p (call-leaf w10a_b_kv_u64 buf p cap 20 7954890079357854496 7017290382143020897 1030974307 (load-u64 pl 905728)))
+        (put! buf p 0)
+        (return p)))))
+
+;; Capture input prep, warm-up scratch init + POP_VIEW tainting, and capture detach buffer prep/unpack.
+(def xa-w10a-b-cg-prep-src ()
+  '(
+    ;; Capture-time input metadata prep & bind eligibility on RtCompiledPlan (905736 B) and RtSlot (224 B).
+    (def w10a_b_cg_prepare_in_meta ((pl (slice u8 mut)) (i i64) (in_slot (slice u8))) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? in_slot) (< (len in_slot) 224)
+              (< i 0) (>= i 4096))
+        (return -1))
+      (let ((nb i64 (load-u64 in_slot 32)) (nu i64 (load-u64 in_slot 24))
+            (dt i64 (load-u32 in_slot 20)) (dp i64 (load-u64 in_slot 104)))
+        (put-u64! pl (+ 65712 (shl i 3)) nb) (put-u64! pl (+ 98480 (shl i 3)) nu)
+        (put-u32! pl (+ 131248 (shl i 2)) dt) (put-u32! pl 168 (+ i 1))
+        (if (and (!= (at pl 716992) 0) (!= (at pl (+ 659648 i)) 0) (= (at pl (+ 663744 i)) 0)
+                 (!= dp 0) (= dp (load-u64 pl (+ 667840 (shl i 3))))
+                 (u>= (load-u32 pl (+ 700608 (shl i 2))) 16))
+          (progn (put! pl (+ 655552 i) 1) (put-u64! pl (+ 622784 (shl i 3)) dp) (return 1)))
+        (return 0)))
+
+    ;; Initializes RtPlanCaptureScratch (1724416 B) warm-up arrays for n_ops and (when use_arena!=0)
+    ;; runs backward POP_VIEW output-source tainting pass into cs->view_out_src. Returns 1 ok, 0 bad.
+    (def w10a_b_cg_warm_init ((ops (slice u8)) (is_out (slice u8)) (cs (slice u8 mut))
+                              (n_ops i64) (use_arena i64)) -> i64
+      (if (or (< n_ops 0) (> n_ops 16384) (slice-null? cs) (< (len cs) 1724416)
+              (and (slice-null? ops) (!= (len ops) 0)) (< (len ops) (* n_ops 552))
+              (and (slice-null? is_out) (!= (len is_out) 0)) (< (len is_out) n_ops))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i n_ops)
+          (put-u64! cs (+ 950272 (shl i 3)) 0)
+          (if (!= use_arena 0)
+            (progn
+              (put-u64! cs (+ 1081344 (shl i 3)) 0)
+              (put-u64! cs (+ 1212416 (shl i 3)) 0)
+              (put-u32! cs (+ 1343488 (shl i 2)) 0)
+              (put! cs (+ 1409024 i) 0)
+              (put! cs (+ 1425408 i) 0)))
+          (set! i (+ i 1))))
+      (if (!= use_arena 0)
+        (let ((r i64 (- n_ops 1)))
+          (while (>= r 0)
+            (let ((oo i64 (* r 552)))
+              (if (and (= (load-u32 ops oo) 53) (= (at ops (+ oo 32)) 1)
+                       (or (!= (at is_out r) 0) (!= (at cs (+ 1425408 r)) 0)))
+                (let ((src_i i64 (sar (shl (load-u32 ops (+ oo 36)) 32) 32)))
+                  (if (and (>= src_i 0) (< src_i n_ops)) (put! cs (+ 1425408 src_i) 1)))))
+            (set! r (- r 1)))))
+      (return 1))
+
+    ;; Prepares (mode=0) or unpacks (mode=1) the detach work buffer dw for w6e_pl_cg_apply_detach.
+    ;; mode=0: writes dw header, out_regs[0..no), reg_h[0..n_ops) from ps->run_reg_h; returns 1 ok.
+    ;; mode=1: copies updated reg_h back into ps->run_reg_h, copies free_hs into ps->run_free_regs,
+    ;;         returns (n_free << 1) | overflow_bit (or -1 on bad bounds).
+    (def w10a_b_cg_detach_io ((out_regs (slice u8)) (ps (slice u8 mut)) (dw (slice u8 mut))
+                              (n_ops_out i64) (mode i64)) -> i64
+      (let* ((n_ops i64 (shr n_ops_out 32)) (n_out i64 (bit-and n_ops_out 4294967295))
+             (o_rh i64 (bit-and (+ (+ 32 (shl n_out 2)) 7) -8))
+             (o_fh i64 (+ o_rh (shl n_ops 3)))
+             (need i64 (+ o_fh (+ (* n_ops 13) 16))))
+        (if (or (< n_ops 0) (> n_ops 16384) (< n_out 0) (> n_out 4096)
+                (slice-null? ps) (< (len ps) 958944) (slice-null? dw) (< (len dw) need)
+                (and (slice-null? out_regs) (!= (len out_regs) 0)) (< (len out_regs) (shl n_out 2)))
+          (return -1))
+        (if (= mode 0)
+          (progn
+            (put-u64! dw 0 n_ops) (put-u64! dw 8 n_out) (put-u64! dw 16 0) (put-u64! dw 24 0)
+            (let ((i i64 0))
+              (while (< i n_out) (put-u32! dw (+ 32 (shl i 2)) (load-u32 out_regs (shl i 2))) (set! i (+ i 1))))
+            (let ((j i64 0))
+              (while (< j n_ops) (put-u64! dw (+ o_rh (shl j 3)) (load-u64 ps (+ 565728 (shl j 3)))) (set! j (+ j 1))))
+            (return 1)))
+        (if (= mode 1)
+          (let ((nf i64 (load-u64 dw 16)) (ov i64 (if (!= (load-u64 dw 24) 0) 1 0)))
+            (if (or (< nf 0) (> nf n_ops)) (return -1))
+            (let ((j i64 0))
+              (while (< j n_ops) (put-u64! ps (+ 565728 (shl j 3)) (load-u64 dw (+ o_rh (shl j 3)))) (set! j (+ j 1))))
+            (let ((k i64 0))
+              (while (< k nf) (put-u64! ps (+ 696800 (shl k 3)) (load-u64 dw (+ o_fh (shl k 3)))) (set! k (+ k 1))))
+            (return (bit-or (shl nf 1) ov))))
+        (return -1)))))

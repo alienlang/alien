@@ -1,0 +1,224 @@
+;;; ext/ml/kernels/rt_w10a_plan_p2_leaves_c.aln -- Wave 10A freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_plan.h Pass-2 burn-down (Module C: paged-append validation and handle_plan_run warm-up, post-capture, eager-finish and rollback bookkeeping; prefix
+;;; w10a_c_*). Pure integer: the CPU FP and memcpy compute loops stay in C.
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Private CUDA-arena op eligibility predicate.
+(def xa-w10a-c-priv-src ()
+  '(
+    ;; Returns 1 iff RtPlanOp at ops[oi*552..] is eligible for CUDA Graph scratch arena.
+    (def- w10a_c_cuda_arena_op_ok ((ops (slice u8)) (oi i64)) -> i64
+      (let* ((oo i64 (* oi 552)) (k i64 (load-u32 ops oo)))
+        (if (= k 40) (return (if (!= (load-u64 ops (+ oo 200)) 2) 1 0)))
+        (if (and (>= k 0) (< k 64) (!= (bit-and (shr 8800387997434 k) 1) 0)) (return 1))
+        (return 0)))))
+
+;; Execution helper: paged-append check.
+(def xa-w10a-c-exec-src ()
+  '(
+    ;; Validates the POP_PAGED_ATTN_APPEND block table and builds one RtPlanKvUndo (48 B).
+    ;; table: int32 page ids. pio: the W6v paged io (>= 112 B; [64] ctx, [72] page bound, [88] head
+    ;; bytes, [96] head stride, [104] byte offset). kv_meta: k base, v base, save cursor, slot, heads.
+    ;; Returns 1 ok, 0 bad context/bounds or a wrapping address, -1 slot mismatch, -2 page outside pool.
+    (def w10a_c_paged_append_check ((table (slice u8)) (pio (slice u8)) (kv_meta (slice u8))
+                                    (out_undo (slice u8 mut))) -> i64
+      (if (or (slice-null? table) (< (len table) 4) (slice-null? pio) (< (len pio) 112)
+              (slice-null? kv_meta) (< (len kv_meta) 40) (slice-null? out_undo) (< (len out_undo) 48))
+        (return 0))
+      (let ((ctx_p i64 (load-u64 pio 64)) (max_p i64 (load-u64 pio 72)) (slot0 i64 (load-u64 kv_meta 24)))
+        (if (or (< ctx_p 0) (< max_p 0) (>= ctx_p (shr (len table) 2))) (return 0))
+        (if (!= (sar (shl (load-u32 table (shl ctx_p 2)) 32) 32) slot0) (return -1))
+        (let ((ti i64 0))
+          (while (<= ti ctx_p)
+            (let ((pg i64 (sar (shl (load-u32 table (shl ti 2)) 32) 32)))
+              (if (or (< pg 0) (>= pg max_p)) (return -2)))
+            (set! ti (+ ti 1))))
+        (let ((off i64 (load-u64 pio 104)) (kb i64 (load-u64 kv_meta 0)) (vb i64 (load-u64 kv_meta 8)))
+          ;; base + off must not wrap u64: off <= UINT64_MAX - base == ~base.
+          (if (or (u> off (bit-xor kb -1)) (u> off (bit-xor vb -1))) (return 0))
+          (put-u64! out_undo 0 (+ kb off))
+          (put-u64! out_undo 8 (+ vb off))
+          (put-u64! out_undo 16 (load-u64 kv_meta 16))
+          (put-u64! out_undo 24 (load-u64 kv_meta 32))
+          (put-u64! out_undo 32 (load-u64 pio 88))
+          (put-u64! out_undo 40 (load-u64 pio 96)))
+        (return 1)))))
+
+;; handle_plan_run warm-up step and warm-up finish.
+(def xa-w10a-c-run1-src ()
+  '(
+    ;; Per-op warm-up arena step operating directly on RtPlanCaptureScratch cs (1724416 B).
+    (def w10a_c_cg_warm_step ((ops (slice u8)) (is_out (slice u8)) (slots (slice u8 mut))
+                              (exp_head (slice u8)) (exp_next (slice u8)) (cs (slice u8 mut))
+                              (free_out (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (slice-null? meta) (< (len meta) 40) (slice-null? slots) (< (len slots) 7340032)
+              (slice-null? cs) (< (len cs) 1724416))
+        (return -1))
+      (let* ((i i64 (load-u64 meta 0)) (n i64 (load-u64 meta 8)) (woh i64 (load-u64 meta 16))
+             (ad i64 (load-u64 meta 24)) (ep i64 (load-u64 meta 32)))
+        (if (or (< n 1) (> n 16384) (< i 0) (>= i n)
+                (slice-null? ops) (< (len ops) (* n 552)) (slice-null? is_out) (< (len is_out) n)
+                (slice-null? exp_head) (< (len exp_head) (shl n 2)) (slice-null? exp_next) (< (len exp_next) (shl n 2))
+                (slice-null? free_out) (< (len free_out) (shl n 3)))
+          (return -1))
+        (put-u64! cs (+ 950272 (shl i 3)) woh)
+        (if (= woh 0) (return 0))
+        (let* ((sl i64 (bit-and woh 32767)) (gen i64 (shr woh 15))
+               (live i64 (if (and (> sl 0) (< sl 32768) (!= gen 0)
+                                  (!= (at slots (* sl 224)) 0) (= (load-u64 slots (+ (* sl 224) 8)) gen)) 1 0))
+               (so i64 (* sl 224)) (elig i64 0))
+          (if (!= live 0)
+            (progn
+              (if (!= (at slots (+ so 48)) 0) (put-u64! slots (+ so 160) ep))
+              (if (and (= (at slots (+ so 56)) 0) (= (at is_out i) 0) (= (at cs (+ 1425408 i)) 0)
+                       (= (call-leaf w10a_c_cuda_arena_op_ok ops i) 1) (= ad 1)
+                       (!= (at slots (+ so 48)) 0) (= (at slots (+ so 128)) 0)
+                       (!= (load-u64 slots (+ so 104)) 0) (!= (load-u64 slots (+ so 32)) 0))
+                (set! elig 1))))
+          (put! cs (+ 1409024 i) elig)
+          (if (!= elig 0)
+            (progn
+              (put-u64! cs (+ 1081344 (shl i 3)) (load-u64 slots (+ so 32)))
+              (put-u64! cs (+ 1212416 (shl i 3)) (load-u64 slots (+ so 24)))
+              (put-u32! cs (+ 1343488 (shl i 2)) (load-u32 slots (+ so 20)))))
+          (let ((j i64 (sar (shl (load-u32 exp_head (shl i 2)) 32) 32)) (nf i64 0) (steps i64 0))
+            (while (and (>= j 0) (< j n) (< steps n))
+              (let ((wh i64 (load-u64 cs (+ 950272 (shl j 3)))))
+                (if (and (!= wh 0) (!= (at cs (+ 1409024 j)) 0))
+                  (progn
+                    (put-u64! free_out (shl nf 3) wh)
+                    (put-u64! cs (+ 950272 (shl j 3)) 0)
+                    (set! nf (+ nf 1)))))
+              (set! j (sar (shl (load-u32 exp_next (shl j 2)) 32) 32))
+              (set! steps (+ steps 1)))
+            (return nf)))))
+
+    ;; Post-warmup finish over RtPlanCaptureScratch cs: moves every live warm-up handle into free_out
+    ;; and decides whether the CUDA arena replaces a warm-up buffer. meta_in: n_ops, use_arena,
+    ;; warm_ok, poisoned (u64 each). out_info: [0]=arena_go, [8]=handle count. Returns 1 ok, 0 bad.
+    (def w10a_c_cg_warm_finish ((cs (slice u8 mut)) (meta_in (slice u8))
+                                (out_info (slice u8 mut)) (free_out (slice u8 mut))) -> i64
+      (if (or (slice-null? cs) (< (len cs) 1724416)
+              (slice-null? meta_in) (< (len meta_in) 32) (slice-null? out_info) (< (len out_info) 16))
+        (return 0))
+      (let* ((n i64 (load-u64 meta_in 0)) (use_a i64 (load-u64 meta_in 8))
+             (wok i64 (load-u64 meta_in 16)) (pois i64 (load-u64 meta_in 24)))
+        (if (or (< n 0) (> n 16384)
+                (and (slice-null? free_out) (!= (len free_out) 0)) (< (len free_out) (shl n 3)))
+          (return 0))
+        (let ((n_elig i64 0) (n_rem i64 0) (i i64 0))
+          (while (< i n)
+            (if (and (!= use_a 0) (!= (at cs (+ 1409024 i)) 0)) (set! n_elig (+ n_elig 1)))
+            (let ((wh i64 (load-u64 cs (+ 950272 (shl i 3)))))
+              (if (!= wh 0)
+                (progn
+                  (put-u64! free_out (shl n_rem 3) wh)
+                  (put-u64! cs (+ 950272 (shl i 3)) 0)
+                  (set! n_rem (+ n_rem 1)))))
+            (set! i (+ i 1)))
+          (put-u64! out_info 0 (if (and (!= use_a 0) (> n_elig 0) (!= wok 0) (= pois 0)) 1 0))
+          (put-u64! out_info 8 n_rem)
+          (return 1))))))
+
+;; handle_plan_run post-capture bind, eager view clone scan, eager CUDA expire, and rollback collector.
+(def xa-w10a-c-run2-src ()
+  '(
+    ;; Updates cg_binds, cg_bind_captures, and clears cg_bind_pending after capture succeeds.
+    (def w10a_c_cg_post_capture_bind ((pl (slice u8 mut)) (cg_bind_capture i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736)) (return 0))
+      (let ((ni i64 (sar (shl (load-u32 pl 168) 32) 32)) (any_b i64 0) (i i64 0))
+        (if (or (< ni 0) (> ni 4096)) (return 0))
+        (while (< i ni)
+          (if (!= (at pl (+ 655552 i)) 0) (set! any_b 1))
+          (set! i (+ i 1)))
+        (if (!= any_b 0) (put-u64! pl 717000 (+ (load-u64 pl 717000) 1)))
+        (if (!= cg_bind_capture 0) (put-u64! pl 717032 (+ (load-u64 pl 717032) 1)))
+        (put! pl 716993 0)
+        (return 1)))
+
+    ;; Scans out_regs[0..n_out): stamps every live output slot (as rt_lookup_handle does) and writes
+    ;; the op index of each external POP_VIEW output into out_ris. Returns the count, -1 bad bounds.
+    (def w10a_c_eager_view_clones ((ops (slice u8)) (out_regs (slice u8)) (reg_h (slice u8))
+                                   (slots (slice u8 mut)) (out_ris (slice u8 mut))
+                                   (n_ops_out i64) (ep i64)) -> i64
+      (let ((n_ops i64 (shr n_ops_out 32)) (n_out i64 (bit-and n_ops_out 4294967295)))
+        (if (or (< n_ops 0) (> n_ops 16384) (< n_out 0) (> n_out 4096)
+                (and (slice-null? ops) (!= (len ops) 0)) (< (len ops) (* n_ops 552))
+                (and (slice-null? out_regs) (!= (len out_regs) 0)) (< (len out_regs) (shl n_out 2))
+                (and (slice-null? reg_h) (!= (len reg_h) 0)) (< (len reg_h) (shl n_ops 3))
+                (slice-null? slots) (< (len slots) 7340032)
+                (and (slice-null? out_ris) (!= (len out_ris) 0)) (< (len out_ris) (shl n_out 2)))
+          (return -1))
+        (let ((oi i64 0) (nc i64 0))
+          (while (< oi n_out)
+            (let ((ri i64 (sar (shl (load-u32 out_regs (shl oi 2)) 32) 32)))
+              (if (or (< ri 0) (>= ri n_ops)) (return -1))
+              (let ((rh i64 (load-u64 reg_h (shl ri 3))))
+                (let* ((sl i64 (bit-and rh 32767)) (gen i64 (shr rh 15)) (so i64 (* sl 224)))
+                  (if (and (> sl 0) (!= gen 0)
+                           (!= (at slots so) 0) (= (load-u64 slots (+ so 8)) gen))
+                    (progn
+                      (if (!= (at slots (+ so 48)) 0) (put-u64! slots (+ so 160) ep))
+                      (if (and (= (at slots (+ so 56)) 0) (!= (at slots (+ so 128)) 0)
+                               (= (load-u32 ops (* ri 552)) 53))
+                        (progn (put-u32! out_ris (shl nc 2) ri) (set! nc (+ nc 1)))))))))
+            (set! oi (+ oi 1)))
+          (return nc))))
+
+    ;; Eager post-exec CUDA expiry & output handle copy directly on RtPlanScratch ps (958944 B).
+    (def w10a_c_eager_cuda_expire ((exp_head (slice u8)) (exp_next (slice u8)) (out_regs (slice u8))
+                                   (ps (slice u8 mut)) (n_ops_out i64) (is_cuda i64)) -> i64
+      (let ((n_ops i64 (shr n_ops_out 32)) (n_out i64 (bit-and n_ops_out 4294967295)))
+        (if (or (< n_ops 0) (> n_ops 16384) (< n_out 0) (> n_out 4096)
+                (slice-null? ps) (< (len ps) 958944)
+                (and (slice-null? out_regs) (!= (len out_regs) 0)) (< (len out_regs) (shl n_out 2))
+                (and (!= is_cuda 0)
+                     (or (and (slice-null? exp_head) (!= (len exp_head) 0)) (< (len exp_head) (shl n_ops 2))
+                         (and (slice-null? exp_next) (!= (len exp_next) 0)) (< (len exp_next) (shl n_ops 2)))))
+          (return -1))
+        ;; Validate every output register before moving any handle, so a reject leaves ps intact.
+        (let ((oc i64 0))
+          (while (< oc n_out)
+            (let ((ri i64 (sar (shl (load-u32 out_regs (shl oc 2)) 32) 32)))
+              (if (or (< ri 0) (>= ri n_ops)) (return -1)))
+            (set! oc (+ oc 1))))
+        (let ((nf i64 0))
+          (if (!= is_cuda 0)
+            (let ((i i64 0))
+              (while (< i n_ops)
+                (let ((j i64 (sar (shl (load-u32 exp_head (shl i 2)) 32) 32)) (st i64 0))
+                  (while (and (>= j 0) (< j n_ops) (< st n_ops))
+                    (let ((rh i64 (load-u64 ps (+ 565728 (shl j 3)))))
+                      (if (!= rh 0)
+                        (progn
+                          (put-u64! ps (+ 696800 (shl nf 3)) rh)
+                          (put-u64! ps (+ 565728 (shl j 3)) 0)
+                          (set! nf (+ nf 1)))))
+                    (set! j (sar (shl (load-u32 exp_next (shl j 2)) 32) 32))
+                    (set! st (+ st 1))))
+                (set! i (+ i 1)))))
+          (let ((oi i64 0))
+            (while (< oi n_out)
+              (let ((ri i64 (sar (shl (load-u32 out_regs (shl oi 2)) 32) 32)))
+                (put-u64! ps (+ 516576 (shl oi 3)) (load-u64 ps (+ 565728 (shl ri 3)))))
+              (set! oi (+ oi 1))))
+          (return nf))))
+
+    ;; Rollback collector directly on RtPlanScratch ps (958944 B): collects non-zero run_reg_h[0..n_written)
+    ;; into run_free_regs, zeroes run_reg_h, and returns (count << 4) | action_bits.
+    (def w10a_c_rollback_collect ((ps (slice u8 mut)) (n_written i64) (flags_in i64)) -> i64
+      (if (or (slice-null? ps) (< (len ps) 958944) (< n_written 0) (> n_written 16384)) (return -1))
+      (let ((nf i64 0) (j i64 0))
+        (while (< j n_written)
+          (let ((h i64 (load-u64 ps (+ 565728 (shl j 3)))))
+            (if (!= h 0)
+              (progn
+                (put-u64! ps (+ 696800 (shl nf 3)) h)
+                (put-u64! ps (+ 565728 (shl j 3)) 0)
+                (set! nf (+ nf 1)))))
+          (set! j (+ j 1)))
+        (let* ((retry i64 (if (and (!= (bit-and flags_in 1) 0) (= (bit-and flags_in 30) 0)) 1 0))
+               (pois i64 (if (!= (bit-and flags_in 6) 0) 2 0)))
+          (return (bit-or (shl nf 4) (bit-or retry pois))))))))
