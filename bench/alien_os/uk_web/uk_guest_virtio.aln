@@ -311,6 +311,37 @@
         (cnt+! q K-S-TXB (- n 12))
         (return 0)))
 
+    ;; Non-blocking early TX publish for dedicated busy-polling vhost (K-H-KICKMODE 2): marks newly queued TX
+    ;; descriptors in K-TXINFL, publishes K-TXA.idx with a release fence (zero fence-seq, zero cross-core K-TXU
+    ;; read, zero MMIO exit), and arms K-H-TXDEFER if idle so a sleeping vhost still receives a deferred kick.
+    (def tx_publish_early ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((txp i64 (load-u64 q K-H-TXPUB)))
+        (if (or (= txp 0) (!= (load-u64 q K-H-KICKMODE) 2)) (return 0))
+        (let ((av i64 (load-u64 q K-H-TXPUBAV))
+              (end i64 (load-u64 q K-H-TXAV)))
+          (while (!= av end)
+            (let* ((id i64 (load-u16 q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1))))
+                   (oo i64 (+ K-TXINFL (shl (shr id 6) 3)))
+                   (ow i64 (load-u64 q oo))
+                   (ob i64 (shl 1 (bit-and id 63))))
+              (if (or (>= id K-Q) (!= (bit-and ow ob) 0)) (return (at q -1)))
+              (put-u64! q oo (bit-xor ow ob)))
+            (set! av (bit-and (+ av 1) 65535)))
+          (put-u64! q K-H-TXPUBAV end)
+          (fence-rel)
+          (put-u16! q (+ K-TXA 2) (bit-and end 65535))
+          (put-u64! q K-H-TXPUB 0)
+          ;; If no deferred deadline is armed, mark -1 so end-of-batch ring_flush runs
+          ;; fence-seq + TXU check once. When a deadline is already armed, run fence-seq
+          ;; here so subsequent poll loads of TXU.flags cannot bypass this TXA.idx store
+          ;; (VirtIO 1.1 Sec. 2.7.7.2 Dekker ordering).
+          (let ((td i64 (load-u64 q K-H-TXDEFER)))
+            (if (= td 0)
+              (put-u64! q K-H-TXDEFER -1)
+              (if (!= td -1) (fence-seq))))
+          (return txp))))
+
     ;; Publishes queued TX entries and reposted RX buffers, then kicks each queue the device did not mute (the device
     ;; clears VIRTQ_USED_F_NO_NOTIFY once it waits for buffers, so any RX repost must kick then, however small).
     ;; Shared-core halt coalescing (K-H-KICKMODE 1, set by the VMM only for a 1-queue vCPU sharing its vhost core
@@ -321,8 +352,10 @@
       (if (< (len q) K-QLEN) (return (at q -1)))
       (let ((kicked i64 0)
             (rxp i64 (load-u64 q K-H-RXPUB))
-            (txp i64 (load-u64 q K-H-TXPUB)))
-        (if (and (= rxp 0) (= txp 0)) (return 0))
+            (txp i64 (load-u64 q K-H-TXPUB))
+            (ep i64 (if (= (load-u64 q K-H-TXDEFER) -1) 1 0)))
+        (if (and (= rxp 0) (= txp 0) (= ep 0)) (return 0))
+        (if (!= ep 0) (put-u64! q K-H-TXDEFER 0))
         (if (> txp 0)
           (let ((av i64 (load-u64 q K-H-TXPUBAV))
                 (end i64 (load-u64 q K-H-TXAV)))
@@ -335,7 +368,7 @@
                 (put-u64! q oo (bit-xor ow ob)))
               (set! av (bit-and (+ av 1) 65535)))
             (put-u64! q K-H-TXPUBAV end)))
-        (fence-rel)
+        (if (or (> rxp 0) (> txp 0)) (fence-rel))
         (if (> rxp 0)
           (progn
             (put-u16! q (+ K-RXA 2) (bit-and (load-u64 q K-H-RXAV) 65535))
@@ -352,12 +385,12 @@
         (fence-seq)
         (if (and (> rxp 0) (= (bit-and (load-u16 q K-RXU) 1) 0))
           (progn (mmio-put-u32! mmio K-M-NOTIFY 0) (cnt! q K-S-KICK) (set! kicked (+ kicked 1))))
-        (if (> txp 0)
+        (if (or (> txp 0) (!= ep 0))
           (if (= (bit-and (load-u16 q K-TXU) 1) 0)
             (if (and (= (load-u64 q K-H-KICKMODE) 2) (!= (load-u64 q K-H-ZC) 0)
                      (> (load-u64 q K-S-RX) 0) (>= (load-u64 q K-H-TXNFREE) 64))
               ;; Non-blocking dedicated-poll deferral (uk_os.o): record TSC and let the vCPU serve other queues
-              ;; while busy-polling vhost picks up TXA.idx; aos_net_poll_dev kicks via MMIO if still unconsumed at 8000 cyc.
+              ;; while busy-polling vhost picks up TXA.idx; aos_net_poll_dev kicks via MMIO if still unconsumed at 100000 cyc.
               (let ((td i64 (load-u64 q K-H-TXDEFER))
                     (end16 i64 (bit-and (load-u64 q K-H-TXAV) 65535)))
                 (if (= (load-u16 q (+ K-TXU 2)) end16)
@@ -366,8 +399,8 @@
                     (cnt! q K-S-KSKIP))
                   (let ((now i64 (x64-rdtsc)))
                     (if (= td 0)
-                      (put-u64! q K-H-TXDEFER (if (= now 0) 1 now))
-                      (if (>= (- now td) 8000)
+                      (put-u64! q K-H-TXDEFER (if (or (= now 0) (= now -1)) 1 now))
+                      (if (>= (- now td) 100000)
                         (progn
                           (put-u64! q K-H-TXDEFER 0)
                           (mmio-put-u32! mmio K-M-NOTIFY 1)
