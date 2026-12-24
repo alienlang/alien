@@ -215,6 +215,12 @@
     ((s/starts-with (sh/basename (car paths)) "bench_") (cons (car paths) (keep-bench-pure (cdr paths))))
     (t (keep-bench-pure (cdr paths)))))
 
+;; Exercise the checked JNI leaves on both ELF architectures and the native Mach-O emitter.
+(def- verify-jni-targets ((m str) (out str) (targets (list str))) -> (vec any) (!exec)
+  (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" (car targets) "--hidden" "-Os"
+                              "--verify-ir" "--file" m "--quoted-def" "xa-mlm-jni-src" "--out-obj" out) "")))
+    (if (and (fx= (at r 0) 0) (pairp (cdr targets))) (verify-jni-targets m out (cdr targets)) r)))
+
 ;; Strictly compile each module as a library object (--caps none for pure modules; --caps fs,fs-ro for
 ;; lib/ml_mobile/gguf_pack_io.aln per Section 4.3; --caps ffi for lib/ml_mobile/rt.aln per Section 7.10;
 ;; freestanding Typed Alien-S --strict-unpriv --verify-ir for open_native.aln and metal_native.aln).
@@ -222,6 +228,7 @@
   (if (null mods)
     fails
     (let* ((m (car mods))
+           (is-jni (equal m "lib/ml_mobile/jni_native.aln"))
            (is-open (equal m "lib/ml_mobile/open_native.aln"))
            (is-mtl (equal m "lib/ml_mobile/metal_native.aln"))
            (is-h3 (equal m "lib/ml_mobile_host_native.aln"))
@@ -233,7 +240,7 @@
                      ((equal m "lib/ml_mobile_scalar_native.aln") "xa-mlm-scalar-e10-src")
                      ((equal m "lib/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src") (t nil)))
            (caps (cond
-                   ((or is-open is-mtl is-h3 is-m3 wt fp) "strict-unpriv")
+                   ((or is-jni is-open is-mtl is-h3 is-m3 wt fp) "strict-unpriv")
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")
                    ((or (equal m "lib/ml_mobile/pack_io_common.aln")
                         (equal m "lib/ml_mobile/gguf_pack_io.aln")
@@ -246,6 +253,7 @@
                 (fp (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" "x86-64-none"
                                        "--hidden" "-Os" "--verify-ir" "--file" m "--quoted-def" fp
                                        "--out-obj" out) ""))
+                (is-jni (verify-jni-targets m out (list "x86-64-none" "aarch64-none" "aarch64-apple-none")))
                 (is-open
                  (let ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                               "--src" m "--quoted-def" "xa-mlm-open-fits-src"
