@@ -440,6 +440,7 @@
          (check-vmm-uapi-static-asserts work)
          (check-vmm-sys-unit work)
          (check-vmm-stateful-unit work)
+         (check-vmm-main-unit work)
          (check-w7l-halt-fast-recheck-unit work)
          (check-unit "w7/overload-abort-room-and-spsc-credit"
            (host-unit-app work "uk_overload_unit" (read-file "tests/os/uk_overload_unit.aln") (list (cat work "/uk_os.o")))))))
@@ -3346,7 +3347,7 @@
 
 ;; Wave 7E/7H: Verify uk_vmm_leaves.o (--alien-s --allow-syscall --allow-static-mut) has ZERO undefined symbols,
 ;; passes independent alien-ir-verify --strict-unpriv --allow-syscall --allow-static-mut --obj-file, and
-;; uk_vmm imports ONLY the strict allowlist of 10 irreducible strong glibc symbols (+ standard weak CRT hooks).
+;; uk_vmm imports ONLY the 3 strong glibc symbols its C boundary needs (+ standard weak CRT hooks).
 (def- str-in-list ((s str) (xs (list str))) -> bool
   (and (not (null xs)) (or (equal s (car xs)) (str-in-list s (cdr xs)))))
 
@@ -3374,12 +3375,12 @@
          (bin (cat work "/uk_vmm"))
          (nm-obj (sh/exec-timeout 30 nil (list "nm" "-u" obj) nil))
          (nm-bin (sh/exec-timeout 30 nil (list "nm" "-u" bin) nil))
+         (c-loc (len (s/split-lines (s/trim (read-file "bench/alien_os/uk_web/uk_vmm.c")))))
          (irv (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-syscall"
                                              "--allow-static-mut" "--target" "x86-64-linux"
                                              "--air-file" mir "--obj-file" obj) nil))
          (bad-sys (nm-disallowed-sym (s/split-lines (at nm-bin 1))
-                    '("__cxa_atexit" "exit" "fprintf" "__libc_start_main" "pthread_create" "pthread_join"
-                      "pthread_kill" "sigaction" "strerror" "strlen")
+                    '("__libc_start_main" "pthread_create" "sigaction")
                     '("__gmon_start__" "_ITM_deregisterTMCloneTable" "_ITM_registerTMCloneTable"
                       "__cxa_finalize"))))
     (and (check "w7e/vmm-sys-zero-undef-syms"
@@ -3391,10 +3392,14 @@
                 (cat (at irv 1) (at irv 2)))
          (check "w7e/vmm-zero-libc-syscalls"
                 (and (= (at nm-bin 0) 0) (= (len bad-sys) 0))
-                (cat "uk_vmm imports non-allowlisted libc symbol: " bad-sys)))))
+                (cat "uk_vmm imports non-allowlisted libc symbol: " bad-sys))
+         ;; Everything Typed Alien-S can express stays out of uk_vmm.c. Shrink the cap when a compiler gap closes.
+         (check "w7n/vmm-c-boundary-loc"
+                (<= c-loc 45)
+                (cat "uk_vmm.c has " (str c-loc) " lines (cap 45)")))))
 
 ;; Wave 7H: Compile-time Linux UAPI struct layout, syscall, ioctl, futex, and errno _Static_assert pin gate
-;; (moved out of production uk_vmm.c so production C carries only minimal POSIX thread/signal headers).
+;; (kept out of production uk_vmm.c, which carries only the thread, signal and CPUID headers).
 (def- check-vmm-uapi-static-asserts ((work str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((cfile (cat work "/w7h_uapi_pins.c"))
          (_w (write-file cfile
@@ -3431,6 +3436,9 @@
                     "               SYS_rt_sigprocmask == 14 && SYS_rt_sigtimedwait == 128 &&\n"
                     "               SIG_BLOCK == 0 && SIG_UNBLOCK == 1 && SIGINT == 2 && SIGUSR1 == 10 && SIGTERM == 15 &&\n"
                     "               SYS_sched_setaffinity == 203 && SYS_sched_getaffinity == 204 && SYS_clock_gettime == 228 &&\n"
+                    "               SYS_getpid == 39 && SYS_gettid == 186 && SYS_exit_group == 231 && SYS_tgkill == 234 &&\n"
+                    "               PROT_READ == 1 && PROT_WRITE == 2 && MAP_PRIVATE == 2 && MAP_ANONYMOUS == 32 &&\n"
+                    "               offsetof(struct kvm_run, immediate_exit) == 1 &&\n"
                     "               SYS_openat == 257 && SYS_eventfd2 == 290 && SYS_getrandom == 318 && SYS_bpf == 321 &&\n"
                     "               KVM_API_VERSION == 12 && KVM_GET_API_VERSION == 0xae00 && KVM_CREATE_VM == 0xae01 &&\n"
                     "               KVM_CHECK_EXTENSION == 0xae03 && KVM_GET_VCPU_MMAP_SIZE == 0xae04 && KVM_CREATE_VCPU == 0xae41 &&\n"
@@ -3502,20 +3510,13 @@
                     "  return NULL;\n"
                     "}\n"
                     "int main(void) {\n"
-                    "  /* 1) Bounds/null rejection on vmm_g_init, vmm_g_lock, vmm_g_barrier, vmm_g_info, vmm_g_mmap_anon */\n"
+                    "  /* 1) Bounds/null rejection on vmm_g_init, vmm_g_lock, vmm_g_barrier, vmm_g_info */\n"
                     "  if (vmm_g_init(io0, 100, (int64_t)(uintptr_t)io0) >= 0) return 1;\n"
                     "  if (vmm_g_init(io0, (int64_t)sizeof(io0), 0) >= 0) return 2;\n"
                     "  if (vmm_g_init(IO0) != 0) return 3;\n"
                     "  if (vmm_g_lock(IO0, 0) >= 0 || vmm_g_lock(IO0, 12) >= 0) return 4;\n"
                     "  if (vmm_g_barrier(IO0, -1, 2) >= 0 || vmm_g_barrier(IO0, 4, 2) >= 0 || vmm_g_barrier(IO0, 0, 0) >= 0) return 5;\n"
                     "  if (vmm_g_info(99) != -22 || vmm_g_info(9) != -22) return 6;\n"
-                    "  if (vmm_g_mmap_anon(0) >= 0 || vmm_g_munmap(0, 4096) >= 0) return 7;\n"
-                    "  /* 2) Anon mmap/munmap live write/read round-trip */\n"
-                    "  int64_t ma = vmm_g_mmap_anon(8192);\n"
-                    "  if (ma <= 0) return 8;\n"
-                    "  ((volatile uint64_t *)(uintptr_t)ma)[1023] = 0x123456789abcdef0ULL;\n"
-                    "  if (((volatile uint64_t *)(uintptr_t)ma)[1023] != 0x123456789abcdef0ULL) return 9;\n"
-                    "  if (vmm_g_munmap(ma, 8192) != 0) return 10;\n"
                     "  /* 3) vmm_g_fmt_cal exact half-up 0.1 ns rounding */\n"
                     "  char cb[64];\n"
                     "  int64_t n0 = vmm_g_fmt_cal((uint8_t *)cb, 64, 0);\n"
@@ -3573,6 +3574,120 @@
                                            "-I" work cfile (cat work "/uk_vmm_leaves.o") "-o" bin) nil))
          (rr (if (= (at cc 0) 0) (sh/exec-timeout 60 nil (list bin) nil) (list 1 "" "cc failed"))))
     (check "w7h/vmm-stateful-and-futex-unit"
+           (and (= (at cc 0) 0) (= (at rr 0) 0))
+           (cat "cc=" (str (at cc 0)) " run=" (str (at rr 0)) " " (at cc 2) (at rr 2)))))
+
+;; Wave 7N: host-linked unit test of the uk_vmm_main.aln leaves: errno texts against glibc strerror, error lines,
+;; /proc/self/cmdline argument parsing, spawn order, completion words, memory windows, and the exit step (message, exit
+;; code, single winner among racing threads).
+(def- check-vmm-main-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((cfile (cat work "/w7n_main_test.c"))
+         (bin (cat work "/w7n_main_test"))
+         (_w (write-file cfile
+               (cat "#define _GNU_SOURCE\n"
+                    "#include <pthread.h>\n#include <stdint.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+                    "#include \"uk_vmm_leaves.h\"\n"
+                    "static struct { _Alignas(64) uint8_t a[454656], b[450560], c[16384], d[4096]; } io;\n"
+                    "#define A0 (int64_t)(uintptr_t)&io\n"
+                    "#define IO0 io.a, (int64_t)sizeof(io.a), A0\n"
+                    "static int64_t step(__typeof__(vmm_x_enter) *f, int64_t id, int64_t r) {\n"
+                    "  return f(io.a, sizeof(io.a), io.b, sizeof(io.b), io.c, sizeof(io.c), io.d, sizeof(io.d), A0, 0, 0, 0, 0, id, r);\n"
+                    "}\n"
+                    "static int64_t cli(const char *s, int64_t n) {\n"
+                    "  if (vmm_g_init(IO0) != 0) return -99;\n"
+                    "  return vmm_x_cli((const uint8_t *)s, n, (int64_t)(uintptr_t)s);\n"
+                    "}\n"
+                    "#define CLI(s) cli(s, (int64_t)sizeof(s))\n"
+                    "static int line_is(int64_t r, int64_t k, const char *want) {\n"
+                    "  char b[256] = {0};\n"
+                    "  int64_t n = vmm_x_fmt_err((uint8_t *)b, 256, r, k);\n"
+                    "  return n == (int64_t)strlen(want) && memcmp(b, want, (size_t)n) == 0;\n"
+                    "}\n"
+                    "static volatile int g_seen;\n"
+                    "static void *waiter(void *arg) {\n"
+                    "  (void)arg;\n"
+                    "  if (vmm_x_join(IO0, 16) == 0 && g_seen == 1) __atomic_fetch_add(&g_seen, 1, __ATOMIC_SEQ_CST);\n"
+                    "  return NULL;\n"
+                    "}\n"
+                    "static void *quitter(void *arg) { (void)step(vmm_x_exit, (intptr_t)arg, -281474976710656 - 40 - (intptr_t)arg); return NULL; }\n"
+                    "/* Exit status and stderr text of step 2 in a child. */\n"
+                    "static int exit_case(int64_t id, int64_t r, int racers, char *msg, size_t cap) {\n"
+                    "  int p[2], st = 0;\n"
+                    "  if (pipe(p) != 0) return -1;\n"
+                    "  pid_t c = fork();\n"
+                    "  if (c == 0) {\n"
+                    "    dup2(p[1], 2); close(p[0]); close(p[1]);\n"
+                    "    pthread_t th[4];\n"
+                    "    for (int i = 0; i < racers; i++) pthread_create(&th[i], NULL, quitter, (void *)(intptr_t)i);\n"
+                    "    if (racers) for (;;) pause();\n"
+                    "    (void)step(vmm_x_exit, id, r);\n"
+                    "    _exit(99);\n"
+                    "  }\n"
+                    "  close(p[1]);\n"
+                    "  size_t n = 0; ssize_t g;\n"
+                    "  while (n + 1 < cap && (g = read(p[0], msg + n, cap - 1 - n)) > 0) n += (size_t)g;\n"
+                    "  msg[n] = 0; close(p[0]);\n"
+                    "  waitpid(c, &st, 0);\n"
+                    "  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;\n"
+                    "}\n"
+                    "int main(void) {\n"
+                    "  char b[256];\n"
+                    "  /* 1) errno texts equal strerror, including the gaps and values past the table */\n"
+                    "  for (int e = 0; e < 200; e++) {\n"
+                    "    memset(b, 0, sizeof(b));\n"
+                    "    int64_t n = vmm_put_strerror((uint8_t *)b, 256, 3, e);\n"
+                    "    if (n != 3 + (int64_t)strlen(strerror(e)) || strcmp(b + 3, strerror(e)) != 0) return 1;\n"
+                    "  }\n"
+                    "  /* 2) error lines: with errno, without, vhost plan error, already reported */\n"
+                    "  if (vmm_g_init(IO0) != 0) return 9;\n"
+                    "  if (!line_is(-((1LL << 12) | 2), -1, \"uk_vmm: open kernel: No such file or directory\\n\")) return 2;\n"
+                    "  if (!line_is(-(9LL << 12), -1, \"uk_vmm: KVM API version mismatch\\n\")) return 3;\n"
+                    "  if (!line_is(-22, 0, \"uk_vmm: vmm_plan failed: Invalid argument\\n\")) return 4;\n"
+                    "  if (!line_is(-2, -1, \"\")) return 5;\n"
+                    "  if (!line_is(-((78LL << 12) | 11), -1, \"uk_vmm: pthread_create vcpu: Resource temporarily unavailable\\n\")) return 6;\n"
+                    "  /* 3) command lines (sizeof includes the final NUL, as in /proc/self/cmdline) */\n"
+                    "  if (cli(\"\", 0) != 0 || CLI(\"vmm\") != 0) return 10;\n"
+                    "  if (CLI(\"vmm\\0--cpus\\0\" \"3\\0--queues\\0\" \"2\") != 0 || vmm_g_info(0) != 3 || vmm_g_info(1) != 2) return 11;\n"
+                    "  if (CLI(\"vmm\\0--cpus\") != -1 || CLI(\"vmm\\0--cpus\\0\" \"3\\0--queues\") != -1) return 12;\n"
+                    "  if (CLI(\"vmm\\0--cpus\\0\") != -1 || CLI(\"vmm\\0\\0\") != -1 || CLI(\"vmm\\0--bogus\\0\" \"1\") != -1) return 13;\n"
+                    "  if (CLI(\"\\0--cpus\\0\" \"4\") != 0 || vmm_g_info(0) != 4) return 14;\n"
+                    "  static const char s[] = \"vmm\\0--cpus\\0\" \"3\";\n"
+                    "  if (cli(s, sizeof(s) - 1) != -1) return 15;\n"
+                    "  /* 4) spawn order */\n"
+                    "  static const int8_t want[] = {16, 17, 8, 9, 10, -1};\n"
+                    "  int64_t last = -1;\n"
+                    "  for (int i = 0; i < 6; i++) if ((last = vmm_x_next_role(last, 3, 2)) != want[i]) return 20;\n"
+                    "  if (vmm_x_next_role(0, 3, 2) != 1 || vmm_x_next_role(1, 3, 2) != -2 || vmm_x_next_role(15, 8, 8) != -1) return 21;\n"
+                    "  static const int8_t first[] = {10, 10, 10, 10, 10, 10, 10, 10, 20, 20, 20, 20, 20, 20, 20, 20, 14, 16, 3};\n"
+                    "  for (int i = 0; i < 19; i++) if (step(vmm_x_enter, i, 0) != first[i]) return 22;\n"
+                    "  /* 5) completion words: join blocks until done, then any number of joins return */\n"
+                    "  if (vmm_g_init(IO0) != 0) return 30;\n"
+                    "  pthread_t th[4];\n"
+                    "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, waiter, NULL) != 0) return 31;\n"
+                    "  usleep(20000);\n"
+                    "  if (g_seen != 0) return 32;\n"
+                    "  g_seen = 1;\n"
+                    "  if (vmm_x_done(IO0, 16) != 0 || vmm_x_done(IO0, 19) >= 0 || vmm_x_join(IO0, -1) >= 0) return 33;\n"
+                    "  for (int i = 0; i < 4; i++) if (pthread_join(th[i], NULL) != 0) return 34;\n"
+                    "  if (g_seen < 2 || vmm_x_join(IO0, 16) != 0) return 35;\n"
+                    "  /* 6) windows are empty until their owner published them; the signal handler tolerates that */\n"
+                    "  for (int i = 0; i < 20; i++) for (int w = 0; w < 4; w++) if (vmm_x_win(i, w) != 0) return 40;\n"
+                    "  uint8_t run[64] = {0};\n"
+                    "  if (vmm_x_signal(15, NULL, 0) != 0 || vmm_x_signal(10, run, 64) != 0 || run[1] != 0) return 41;\n"
+                    "  if (vmm_x_signal(2, run, 64) != 0 || run[1] != 1 || run[0] != 0 || run[2] != 0) return 42;\n"
+                    "  /* 7) exit step: message and code, silent exits, plan errors of a queue, one winner among threads */\n"
+                    "  if (exit_case(18, -((1LL << 12) | 13), 0, b, 256) != 1 || strcmp(b, \"uk_vmm: open kernel: Permission denied\\n\") != 0) return 50;\n"
+                    "  if (exit_case(18, -281474976710656 - 77, 0, b, 256) != 77 || b[0] != 0) return 51;\n"
+                    "  if (exit_case(18, -281474976710656, 0, b, 256) != 0 || b[0] != 0) return 52;\n"
+                    "  if (exit_case(9, -22 - (2LL << 32), 0, b, 256) != 1 || strstr(b, \": Invalid argument\\n\") == NULL) return 53;\n"
+                    "  if (exit_case(17, -2, 0, b, 256) != 1 || b[0] != 0) return 54;\n"
+                    "  int rc = exit_case(0, 0, 4, b, 256);\n"
+                    "  return rc >= 40 && rc < 44 && b[0] == 0 ? 0 : 55;\n"
+                    "}\n")))
+         (cc (sh/exec-timeout 60 nil (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread"
+                                           "-I" work cfile (cat work "/uk_vmm_leaves.o") "-o" bin) nil))
+         (rr (if (= (at cc 0) 0) (sh/exec-timeout 60 nil (list bin) nil) (list 1 "" "cc failed"))))
+    (check "w7n/vmm-main-unit"
            (and (= (at cc 0) 0) (= (at rr 0) 0))
            (cat "cc=" (str (at cc 0)) " run=" (str (at rr 0)) " " (at cc 2) (at rr 2)))))
 
@@ -4866,7 +4981,7 @@
 ;; Wave 7H live KVM regression gate:
 ;; (1) TAP restore_link on failed multi-queue boot: UP 2-queue TAP is taken DOWN by tap_th before a 22-byte flat
 ;;     guest triggers 32-bit OUT to K-EVPORT (0xea) with K-EV-FATAL (0x200 -> rc=3, "guest fatal event 0x200")
-;;     after a ~30 ms pause loop; atexit(restore_link) MUST restore tap0 back to UP.
+;;     after a ~30 ms pause loop; the exit step (vmm_x_exit) MUST restore tap0 back to UP.
 ;; (2) >16 KiB ELF tail mmap fallback (work/w7e_bigtail.elf) + clean multi-vCPU SIGINT exit 0 + per-vCPU UK_STATS.
 (def- w7h-live-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
@@ -4984,6 +5099,29 @@
                                              (cat "--cpu-mask=" (car ms)) "/bin/true") nil)))
         (and (not (= (at r 0) 0)) (s/contains (at r 2) "invalid --cpu-mask") (lg-rejects-all work (cdr ms))))))
 
+;; Invalid input must fail before opening a packet socket, even without a TAP or CAP_NET_RAW.
+(def- check-wire-arg ((bin str) (name str) (ifn str) (ip str) (port str) (rc i64)) -> bool (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 10 nil (list bin ifn ip port) nil))
+         (msg (if (= rc 1) "no such network interface" "bad guest address or port")))
+    (check (cat "w7n/wire-" name)
+           (and (= (at r 0) rc) (equal (s/trim (at r 2)) (cat "uk_wire_probe: " msg)))
+           (cat "rc=" (str (at r 0)) " " (at r 2)))))
+
+(def- check-wire-probe ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((bin (cat work "/uk_wire_probe"))
+         (obj (cat bin ".o"))
+         (po (sh/exec-timeout 600 nil (list "build/alien" "--strict-types" "--target" "x86-64-linux" "-O2" "--verify-ir"
+                                            "--lib-dir" "lib" "--file" "bench/alien_os/uk_web/uk_wire_probe.aln"
+                                            "--out-obj" obj) nil))
+         (p (if (= (at po 0) 0)
+              (sh/exec-timeout 60 nil (list (sh/which "gcc") obj "-lpthread" "-lm" "-o" bin) nil) po))
+         (huge (s/repeat "9" 20)))
+    (and (check "build/wire-probe" (= (at p 0) 0) (at p 2))
+         (check-wire-arg bin "empty-ifname" "" "10.0.0.22" "18080" 1)
+         (check-wire-arg bin "long-ifname" (s/repeat "x" 120000) "10.0.0.22" "18080" 1)
+         (check-wire-arg bin "huge-port" "lo" "10.0.0.22" huge 2)
+         (check-wire-arg bin "huge-ip" "lo" (cat "10.0.0." huge) "18080" 2))))
+
 (def- run-all ((work str)) -> bool (!fs-ro !fs !exec !io !actors !try)
   (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work) nil))
          (_cp (write-file (cat work "/app/uk_http_probe.aln") (read-file "bench/alien_os/uk_web/uk_http_probe.aln")))
@@ -4993,8 +5131,6 @@
          (ba (sh/exec-timeout 600 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
                                             "--file" "bench/web/bench_web_alien.aln"
                                             "--out-elf" (cat work "/bench_web_alien")) nil))
-         (p (sh/exec-timeout 600 nil (list (sh/which "go") "build" "-o" (cat work "/uk_wire_probe")
-                                           "bench/alien_os/uk_web/uk_wire_probe.go") nil))
          (img (if (sh/file-p (cat work "/uk_guest.bin")) (sh/file-size (cat work "/uk_guest.bin")) 0))
          (v (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target"
                                            "x86-64-none" "--air-file" (cat work "/uk_guest.mir")) nil))
@@ -5002,7 +5138,7 @@
     (and (check "build/guest-elf-vmm-loadgen" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
          (check "build/http-probe" (= (at hp 0) 0) (cat (at hp 1) (at hp 2)))
          (check "build/linux-alienweb" (= (at ba 0) 0) (cat (at ba 1) (at ba 2)))
-         (check "build/wire-probe" (= (at p 0) 0) (at p 2))
+         (check-wire-probe work)
          (check "build/image-under-64KiB" (and (> img 0) (< img 65536)) (str img))
          (check "build/no-c-in-guest" (not (s/contains (read-file (cat work "/uk_guest.aln")) "#include")) "C in guest")
          (check "build/strict-mir" (and (= (at v 0) 0) (s/starts-with (at v 1) "IR-VERIFY PASS (")
@@ -5045,7 +5181,7 @@
                                                      (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
                                                      (cat work "/uk_http_probe") (cat work "/w7-overload"))
                                  nil nil 300)))
-                (rs (sh/run-parallel 11 jobs)))
+                (rs (sh/run-parallel 4 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
                 (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs))
                 (check-w4-burst (nth 8 rs))
@@ -5247,6 +5383,7 @@
          (check-elf-linker work)
          (check-uk-h1-fast)
          (check-gen-readme work)
+         (check-wire-probe work)
          (check-cpu-mask-converter))))
 
 ;; Prints the verdict of a finished run.

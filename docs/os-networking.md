@@ -19,7 +19,7 @@ AlienOS networking is a capability-enforced, zero-ambient-authority stack spanni
 - **SMP + VirtIO-Net `/dev/kvm` Guests:**
   - Multi-vCPU x86-64 guests ([`examples/alien_os/smp_net_x64/`](../examples/alien_os/smp_net_x64/README.md)) run a virtio-mmio v2 driver with Ethernet, ARP, IPv4, UDP echo, HTTP/1.0, and framed RPC.
   - The [KVM web benchmark](../bench/alien_os/uk_web/README.md) runs GC-managed AlienWeb on AlienOS (`aw-*`) over `vhost-net`. The standalone [Typed Alien-S](alien-s.md) HTTP server (`uk-*`) remains a separate reference.
-    - The [VMM system-call layer](../bench/alien_os/uk_web/uk_vmm_sys.aln) uses freestanding Typed Alien-S with `--allow-syscall`. The [C shim](../bench/alien_os/uk_web/uk_vmm.c) coordinates threads and checks ABI layouts.
+    - The [VMM system-call layer](../bench/alien_os/uk_web/uk_vmm_sys.aln) uses freestanding Typed Alien-S with `--allow-syscall`. The [control flow](../bench/alien_os/uk_web/uk_vmm_main.aln) is Typed Alien-S too. The [C boundary](../bench/alien_os/uk_web/uk_vmm.c) starts threads, installs the signal handler, and reads CPUID.
 
 ## Verification & Quickstart
 

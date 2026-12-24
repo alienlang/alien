@@ -905,5 +905,9 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   and direct `alien-lean --alien-s` Lean 4 extraction.
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
+  - The address of a leaf as a callback (`leaf-addr`) for `pthread_create`, `sigaction`, or `rt_sigaction`.
+  - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or `static-buf` as a system-call argument. A C caller must supply both.
+  - An exported `main`, and CPUID on hosted targets (`x64-cpuid` needs `--allow-priv-isa`, which only `x86-64-none` accepts).
+  - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
   - Cross-module Typed Alien-S imports (`extern-leaf`).

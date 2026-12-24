@@ -1,0 +1,837 @@
+;;; bench/alien_os/uk_web/uk_wire_probe.aln -- Raw-frame wire conformance probe for the pure Typed Alien-S web
+;;; unikernel.
+;;;
+;;; Runs inside the benchmark's private network namespace, writes hand-built Ethernet frames into the TAP device with an
+;;; AF_PACKET socket (they arrive on the guest's virtio RX ring through vhost-net), and checks every frame the guest
+;;; transmits back: ARP, IPv4/TCP header and checksum validation (malformed or corrupted frames must be dropped
+;;; silently), RST rules, the three-way handshake (MSS option), in-order reassembly of split requests, out-of-order and
+;;; duplicate segments, pipelining, HTTP/1.1 replies (404/405/HEAD), RST and challenge ACKs, RTO retransmission, zero
+;;; windows, idle and TIME-WAIT timers, FIN in both directions and connection: close. The probe impersonates a host
+;;; (10.0.0.99, 02:00:00:00:00:99) that the namespace's own IP stack does not own, so Linux never answers for it.
+;;;
+;;; Offloads: the socket uses PACKET_VNET_HDR, so every frame carries a virtio_net_hdr. Frames the probe injects carry
+;;; an all-zero header (no checksum flags, no GSO), so the guest must verify their checksums in software even when it
+;;; negotiated GUEST_CSUM. A guest frame with NEEDS_CSUM (the guest asked the device to complete the checksum) must have
+;;; csum_start 34, csum_offset 16 and exactly the folded pseudo-header sum in the TCP checksum field; a TSO segment must
+;;; be TCPv4 GSO with gso_size equal to the MSS the probe offered (the original hdr_len is not visible: the kernel
+;;; rebuilds the header from the socket buffer). With offload=0 every guest frame must carry a complete checksum and fit
+;;; one 1514-byte frame; with offload=1 (the VMM default) a W4 page must arrive as TSO segments. uk_http_probe.aln
+;;; compares the W4 page body byte for byte.
+;;;
+;;; Build: build/alien --strict-types --target x86-64-linux -O2 --verify-ir --lib-dir lib --file THIS --out-obj P.o, then
+;;; gcc P.o -lpthread -lm -o P (libc supplies the packet socket calls).
+;;; Usage: uk_wire_probe <ifname> <guest-ip> <guest-port> [offload=0|1]; prints one PASS/FAIL line per check and a
+;;; "WIRE-PROBE pass=N fail=M" summary (exit 1 on any failure).
+
+(extern-c c-socket "socket" ((dom i32) (ty i32) (proto i32)) -> i32)
+(extern-c c-bind "bind" ((fd i32) (sa i64) (sl u32)) -> i32)
+(extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val i64) (vl u32)) -> i32)
+(extern-c c-sendto "sendto" ((fd i32) (buf i64) (n u64) (fl i32) (sa i64) (sl u32)) -> i64)
+(extern-c c-recvfrom "recvfrom" ((fd i32) (buf i64) (n u64) (fl i32) (sa i64) (sl i64)) -> i64)
+(extern-c c-poll "poll" ((fds i64) (n u64) (ms i32)) -> i32)
+(extern-c c-ifindex "if_nametoindex" ((name i64)) -> u32)
+(extern-c c-clock "clock_gettime" ((clk i32) (ts i64)) -> i32)
+
+;; Probe context. `mem` is one C buffer: counters pass @0 / fail @8 / last used source port @16, timespec @24, pollfd
+;; @40, receive sockaddr_ll @48 (its length @72), send sockaddr_ll @80, option value @104, then frames from @128.
+(struct Env (fd i64) (port i64) (offload bool) (gip str) (gmac str) (mem i64))
+
+;; One TCP segment from the guest. ok: IPv4 and TCP checksums are right (a checksum left to the device must have exact
+;; metadata and seed); partial: NEEDS_CSUM; flen: Ethernet frame length; gso / gsz: virtio_net_hdr gso_type / gso_size.
+(struct Rx (seq i64) (ack i64) (flags i64) (opts str) (data str) (ok bool)
+           (partial bool) (flen i64) (gso i64) (gsz i64))
+
+;; Probe side of one TCP connection, and what `collect` read from it.
+(struct Conn (sport i64) (snd i64) (rcv i64))
+(struct Got (out str) (segs (list Rx)) (conn Conn))
+
+;; TCP flags: FIN 1, SYN 2, RST 4, PSH 8, ACK 16. A window of -1 means the default 64240 (0 on a RST).
+(def- frame-max () -> i64 65600)
+(def- our-mac () -> str (bytes-concat (list (bytes-byte 2) (be32 0) (bytes-byte 153))))
+(def- our-ip () -> str (be32 167772259))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Bytes and checksums.
+
+(def- be16 ((v i64)) -> str (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+(def- be32 ((v i64)) -> str (cat (be16 (fxand (fxshr v 16) 65535)) (be16 (fxand v 65535))))
+(def- get16 ((b str) (i i64)) -> i64 (fx+ (fx* 256 (byte b i)) (byte b (fx+ i 1))))
+(def- get32 ((b str) (i i64)) -> i64 (fx+ (fx* 65536 (get16 b i)) (get16 b (fx+ i 2))))
+(def- le16 ((b str) (i i64)) -> i64 (fx+ (byte b i) (fx* 256 (byte b (fx+ i 1)))))
+(def- u32 ((v i64)) -> i64 (fxand v 4294967295))
+
+;; b with the bytes at `off` replaced by x.
+(def- patch ((b str) (off i64) (x str)) -> str
+  (bytes-concat (list (sub b 0 off) x (sub b (fx+ off (len x)) (len b)))))
+
+(def- sum16 ((b str) (i i64) (acc i64)) -> i64
+  (let ((left (fx- (len b) i)))
+    (cond
+      ((fx<= left 0) acc)
+      ((fx= left 1) (fx+ acc (fx* 256 (byte b i))))
+      (t (sum16 b (fx+ i 2) (fx+ acc (get16 b i)))))))
+
+(def- fold16 ((acc i64)) -> i64
+  (if (fx> acc 65535) (fold16 (fx+ (fxand acc 65535) (fxshr acc 16))) acc))
+
+;; Internet checksum of b on top of the partial sum acc.
+(def- csum ((b str) (acc i64)) -> i64 (fx- 65535 (fold16 (sum16 b 0 acc))))
+
+;; Partial sum of the TCP pseudo header for a TCP length of n.
+(def- pseudo ((src str) (dst str) (n i64)) -> i64 (fx+ (sum16 src 0 (sum16 dst 0 0)) (fx+ 6 n)))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Clock, counters and results.
+
+(def- now-ms ((e Env)) -> i64 !ffi
+  (let* ((ts (fx+ (env-mem e) 24)) (_c (c-clock 1 ts)))
+    (fx+ (fx* 1000 (ffi-read-i64 ts 0)) (fx/ (ffi-read-i64 ts 8) 1000000))))
+
+(def- sleep-ms ((ms i64)) -> i64 !ffi (c-poll 0 0 ms))
+
+;; Adds 1 to the counter at offset off and returns its new value.
+(def- bump ((e Env) (off i64)) -> i64 !ffi
+  (let ((v (fx+ (ffi-read-i64 (env-mem e) off) 1)))
+    (ffi-write-i64 (env-mem e) off v)
+    v))
+
+(def- check ((e Env) (name str) (ok bool) (why str)) -> bool (!io !ffi)
+  (bump e (if ok 0 8))
+  (print (if ok (cat "PASS " name) (cat "FAIL " name ": " why)))
+  ok)
+
+(def- yn ((x bool)) -> str (if x "yes" "no"))
+
+;; One-line description of a segment (or nil) for failure messages.
+(def- show ((r (? Rx))) -> str
+  (if (null r) "no segment"
+    (cat "seq=" (str (rx-seq r)) " ack=" (str (rx-ack r)) " flags=" (str (rx-flags r)) " len=" (str (len (rx-data r)))
+         " ok=" (yn (rx-ok r)))))
+
+(def- new-port ((e Env)) -> i64 !ffi (bump e 16))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Frames.
+
+;; Ethernet frame of one TCP segment. `fault` names the single defect to build in, or 'none.
+(def- frame-bad ((e Env) (sport i64) (dport i64) (seq i64) (ack i64) (flags i64) (win i64) (opts str) (data str)
+                 (fault sym)) -> str
+  (let* ((thl (fx+ 20 (len opts)))
+         (doff (if (eq fault 'doff) 15 (fx/ thl 4)))
+         (w (cond ((fx>= win 0) win) ((fx= (fxand flags 4) 0) 64240) (t 0)))
+         (head (bytes-concat (list (be16 sport) (be16 dport) (be32 (u32 seq)) (be32 (u32 ack))
+                               (bytes-byte (fx* doff 16))
+                               (bytes-byte flags) (be16 w) (be32 0) opts data)))
+         (tsum (csum head (pseudo (our-ip) (env-gip e) (len head))))
+         (tcp (patch head 16 (be16 (if (eq fault 'tcp-sum) (fxxor tsum 23130) tsum))))
+         (ip0 (bytes-concat (list (be16 (case fault (ver6 25856) (ihl4 17408) (t 17664)))
+                              (be16 (if (eq fault 'length) 1400 (fx+ 20 (len tcp)))) (be16 4660)
+                              (be16 (if (eq fault 'fragment) 8192 16384)) (bytes-byte 64)
+                              (bytes-byte (if (eq fault 'udp) 17 6)) (be16 0) (our-ip)
+                              (if (eq fault 'dst-ip) (cat (sub (env-gip e) 0 3) (bytes-byte 23)) (env-gip e)))))
+         (isum (csum (sub ip0 0 (if (eq fault 'ihl4) 16 20)) 0))
+         (ip (patch ip0 10 (be16 (if (eq fault 'ip-sum) (fxxor isum 257) isum)))))
+    (bytes-concat (list (if (eq fault 'dst-mac) (cat (bytes-byte 2) (be32 16909060) (bytes-byte 5)) (env-gmac e))
+                    (our-mac) (be16 2048) ip tcp))))
+
+;; Injects frame b behind a virtio_net_hdr with `flags` and the checksum start / offset (no GSO).
+(def- send-vh ((e Env) (b str) (flags i64) (start i64) (off i64)) -> bool (!io !ffi)
+  (let* ((m (env-mem e)) (buf (fx+ m 128)) (n (fx+ 10 (len b))))
+    (ffi-write-bytes buf 10 (bytes-concat (list (bytes-byte flags) (bytes-byte 0) (be32 0) (bytes-byte start)
+                                            (bytes-byte 0)
+                                            (bytes-byte off) (bytes-byte 0))))
+    (ffi-write-bytes (fx+ buf 10) (len b) b)
+    (if (fx= (c-sendto (env-fd e) buf n 0 (fx+ m 80) 20) n) t (error "uk_wire_probe: sendto failed"))))
+
+(def- send ((e Env) (b str)) -> bool (!io !ffi) (send-vh e b 0 0 0))
+
+;; Sends one well-formed segment to the server port.
+(def- seg ((e Env) (sport i64) (seq i64) (ack i64) (flags i64) (win i64) (data str)) -> bool (!io !ffi)
+  (send e (frame-bad e sport (env-port e) seq ack flags win "" data 'none)))
+
+;; Same on connection c with its current sequence numbers.
+(def- cseg ((e Env) (c Conn) (flags i64) (data str)) -> bool (!io !ffi)
+  (seg e (conn-sport c) (conn-snd c) (conn-rcv c) flags -1 data))
+
+(def- syn ((e Env) (sport i64) (dport i64) (seq i64) (mss i64)) -> bool (!io !ffi)
+  (send e (frame-bad e sport dport seq 0 2 -1 (cat (be16 516) (be16 mss)) "" 'none)))
+
+;; Next frame the guest sent to our MAC before `deadline`, with its 10-byte virtio_net_hdr in front, or nil.
+(def- recv-until ((e Env) (deadline i64)) -> (? str) (!io !ffi)
+  (let* ((m (env-mem e)) (left (fx- deadline (now-ms e))))
+    (if (fx<= left 0) nil
+      (progn
+        ;; struct pollfd {fd, events = POLLIN, revents = 0}
+        (ffi-write-i64 m 40 (fx+ (env-fd e) 4294967296))
+        (if (fx<= (c-poll (fx+ m 40) 1 left) 0) (recv-until e deadline)
+          (progn
+            (ffi-write-i64 m 72 20)
+            ;; MSG_TRUNC | MSG_DONTWAIT: the result is the real length even when the buffer is too short.
+            (let ((n (c-recvfrom (env-fd e) (fx+ m 128) (frame-max) 96 (fx+ m 48) (fx+ m 72))))
+              (cond
+                ((fx> n (frame-max)) (error (cat "uk_wire_probe: frame truncated (" (str n) " bytes)")))
+                ;; sll_pkttype PACKET_OUTGOING: our own frames.
+                ((or (fx< n 24) (fx= (ffi-read-u8 m 58) 4)) (recv-until e deadline))
+                (t (let ((f (ffi-read-str (fx+ m 128) n)))
+                     (if (equal (sub f 10 16) (our-mac)) f (recv-until e deadline))))))))))))
+
+(def- recv-frame ((e Env) (ms i64)) -> (? str) (!io !ffi) (recv-until e (fx+ (now-ms e) ms)))
+
+;; Parses frame f (behind its virtio_net_hdr) as a TCP segment to port sport, or nil.
+(def- parse-tcp ((e Env) (sport i64) (f str)) -> (? Rx)
+  (let ((n (len f)))
+    (if (or (fx< n 64) (not (fx= (get16 f 22) 2048)) (not (fx= (byte f 33) 6))) nil
+      (let* ((ihl (fx* 4 (fxand (byte f 24) 15))) (tot (get16 f 26)))
+        (if (or (fx> tot (fx- n 24)) (fx< ihl 20) (fx< tot (fx+ ihl 20))) nil
+          (let* ((ip (sub f 24 (fx+ 24 ihl)))
+                 (tcp (sub f (fx+ 24 ihl) (fx+ 24 tot)))
+                 (doff (fx* 4 (fxshr (byte tcp 12) 4)))
+                 (ps (pseudo (env-gip e) (our-ip) (len tcp)))
+                 (part (not (fx= (fxand (byte f 0) 1) 0))))
+            (if (or (fx< doff 20) (fx> doff (len tcp)) (not (fx= (get16 tcp 2) sport))) nil
+              (make-rx (get32 tcp 4) (get32 tcp 8) (byte tcp 13) (sub tcp 20 doff) (sub tcp doff (len tcp))
+                (and (fx= (csum ip 0) 0)
+                     (if part
+                       (and (env-offload e) (fx= (le16 f 6) (fx+ 14 ihl)) (fx= (le16 f 8) 16)
+                            (fx= (get16 tcp 16) (fold16 ps)))
+                       (fx= (csum tcp ps) 0)))
+                part (fx- n 10) (byte f 1) (le16 f 4)))))))))
+
+(def- recv-tcp-until ((e Env) (sport i64) (deadline i64)) -> (? Rx) (!io !ffi)
+  (let ((f (recv-until e deadline)))
+    (if (null f) nil
+      (let ((r (parse-tcp e sport f)))
+        (if (null r) (recv-tcp-until e sport deadline) r)))))
+
+;; Next TCP segment from the guest to sport within ms, or nil.
+(def- recv ((e Env) (sport i64) (ms i64)) -> (? Rx) (!io !ffi) (recv-tcp-until e sport (fx+ (now-ms e) ms)))
+
+(def- drain ((e Env) (ms i64)) -> bool (!io !ffi) (or (null (recv-frame e ms)) (drain e ms)))
+
+;; Folds `step` over the segments to sport until `done` holds for the state or `ms` passed.
+(type RxPair (pair (? Rx) (? Rx)))
+(type ProbeState (pair (? Rx) bool))
+
+(def- (watch a) ((e Env) (sport i64) (ms i64) (st a) (step (fn (a Rx) a)) (done (fn (a) bool))) -> a (!io !ffi)
+  (watch-until e sport (fx+ (now-ms e) ms) st step done))
+
+(def- (watch-until a) ((e Env) (sport i64) (deadline i64) (st a) (step (fn (a Rx) a)) (done (fn (a) bool))) -> a
+  (!io !ffi)
+  (if (or (funcall done st) (fx>= (now-ms e) deadline)) st
+    (let ((r (recv e sport 1000)))
+      (watch-until e sport deadline (if (null r) st (funcall step st r)) step done))))
+
+;; Predicates on a possibly missing segment.
+(def- flags-are ((r (? Rx)) (f i64)) -> bool (and (not (null r)) (fx= (rx-flags r) f)))
+(def- has-flag ((r (? Rx)) (f i64)) -> bool (and (not (null r)) (not (fx= (fxand (rx-flags r) f) 0))))
+(def- pure-ack ((r (? Rx)) (ack i64)) -> bool (and (not (null r)) (flags-are r 16) (fx= (rx-ack r) (u32 ack))))
+(def- seq-end ((r Rx)) -> i64 (u32 (fx+ (rx-seq r) (len (rx-data r)))))
+;; Keep-alive or window probe: one byte before the next expected one, without data.
+(def- probe-p ((r Rx) (next i64)) -> bool (and (fx= (rx-seq r) (u32 (fx- next 1))) (fx= (len (rx-data r)) 0)))
+
+(def- all-ok ((xs (list Rx))) -> bool (or (null xs) (and (rx-ok (car xs)) (all-ok (cdr xs)))))
+(def- last-fin ((xs (list Rx)) (best (? Rx))) -> (? Rx)
+  (if (null xs) best (last-fin (cdr xs) (if (has-flag (car xs) 1) (car xs) best))))
+(def- has-fin ((xs (list Rx))) -> bool (not (null (last-fin xs nil))))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Connections and HTTP.
+
+(def- advance ((c Conn) (n i64)) -> Conn (make-conn (conn-sport c) (u32 (fx+ (conn-snd c) n)) (conn-rcv c)))
+
+;; Opens a connection offering `mss`; nil (and a failed check) without a valid SYN-ACK.
+(def- open-mss ((e Env) (name str) (mss i64)) -> (? Conn) (!io !ffi)
+  (let* ((p (new-port e)) (_s (syn e p (env-port e) 1000000 mss)) (r (recv e p 1000)))
+    (if (and (not (null r)) (flags-are r 18) (fx= (rx-ack r) 1000001) (rx-ok r))
+      (let ((c (make-conn p 1000001 (u32 (fx+ (rx-seq r) 1)))))
+        (cseg e c 16 "")
+        c)
+      (progn (check e (cat name "/handshake") nil (cat "bad SYN-ACK: " (show r))) nil))))
+
+(def- open ((e Env) (name str)) -> (? Conn) (!io !ffi) (open-mss e name 1000))
+
+(def- collect-loop ((e Env) (c Conn) (ack bool) (quiet i64) (out (list str)) (segs (list Rx))) -> Got (!io !ffi)
+  (let ((r (recv e (conn-sport c) quiet)))
+    (if (null r) (make-got (string-join (reverse out) "") (reverse segs) c)
+      (let* ((n (len (rx-data r)))
+             (take (and (fx> n 0) (fx= (rx-seq r) (conn-rcv c))))
+             (rcv1 (if take (seq-end r) (conn-rcv c)))
+             (fin (has-flag r 1))
+             (rcv2 (if (and fin (fx= (seq-end r) rcv1)) (u32 (fx+ rcv1 1)) rcv1))
+             (c2 (make-conn (conn-sport c) (conn-snd c) rcv2)))
+        (if (and ack (or (fx> n 0) fin)) (cseg e c2 16 ""))
+        (collect-loop e c2 ack quiet (if take (cons (rx-data r) out) out) (cons r segs))))))
+
+;; Reads c until `quiet` ms pass without a segment, acknowledging data and FIN when `ack`.
+(def- collect ((e Env) (c Conn) (ack bool) (quiet i64)) -> Got (!io !ffi) (collect-loop e c ack quiet nil nil))
+
+;; Sends `data` with `flags` on c and returns c past it (a FIN occupies one more number).
+(def- push ((e Env) (c Conn) (flags i64) (data str)) -> Conn (!io !ffi)
+  (cseg e c flags data)
+  (advance c (fx+ (len data) (fxand flags 1))))
+
+(def- request ((e Env) (c Conn) (data str)) -> Got (!io !ffi) (collect e (push e c 24 data) t 300))
+
+(def- reset ((e Env) (c Conn)) -> bool (!io !ffi) (cseg e c 4 ""))
+
+(def- req ((e Env) (path str)) -> str
+  (cat "GET " path " HTTP/1.1\r\nHost: 10.0.0.22:" (str (env-port e)) "\r\n\r\n"))
+
+(def- body ((resp str)) -> str
+  (let ((i (string-find resp "\r\n\r\n" 0))) (if (fx< i 0) "" (sub resp (fx+ i 4) (len resp)))))
+
+(def- count-of ((hay str) (needle str) (from i64) (n i64)) -> i64
+  (let ((i (string-find hay needle from)))
+    (if (fx< i 0) n (count-of hay needle (fx+ i (len needle)) (fx+ n 1)))))
+
+(def- count-200 ((resp str)) -> i64 (count-of resp "HTTP/1.1 200 OK" 0 0))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Checks.
+
+(def- arp-request ((ip str)) -> str
+  (bytes-concat (list (be32 4294967295) (be16 65535) (our-mac) (be16 2054) (be32 67584) (be32 100925441) (our-mac)
+                  (our-ip)
+                  (be32 0) (be16 0) ip)))
+
+(def- arp-reply ((e Env) (deadline i64)) -> (? str) (!io !ffi)
+  (let ((f (recv-until e deadline)))
+    (if (or (null f) (fx= (get16 f 22) 2054)) f (arp-reply e deadline))))
+
+;; Resolves the guest MAC; returns the context that has it, or nil.
+(def- test-arp ((e Env)) -> (? Env) (!io !ffi)
+  (send e (arp-request (env-gip e)))
+  (let* ((f (arp-reply e (fx+ (now-ms e) 1000)))
+         (ok (and (not (null f)) (fx>= (len f) 52) (fx= (byte f 31) 2) (equal (sub f 38 42) (env-gip e))
+                  (equal (sub f 42 48) (our-mac)) (equal (sub f 48 52) (our-ip)))))
+    (check e "arp/request-for-guest-ip" ok "no valid ARP reply")
+    (send e (arp-request (be32 167772237)))
+    (check e "arp/request-for-other-ip-ignored" (null (recv-frame e 200)) "guest answered an ARP for another address")
+    (if (and ok (not (null f))) (make-env (env-fd e) (env-port e) (env-offload e) (env-gip e) (sub f 32 38) (env-mem e)) nil)))
+
+;; Sends a SYN with one defect each and expects no reply.
+(def- test-malformed ((e Env) (cases (list (pair str sym)))) -> bool (!io !ffi)
+  (if (null cases)
+    (let ((p (new-port e)))
+      (seg e p 9 0 3 -1 "")
+      (check e "tcp/syn-fin-dropped" (null (recv e p 250)) "guest answered SYN+FIN"))
+    (let ((p (new-port e)))
+      (send e (frame-bad e p (env-port e) 7 0 2 -1 "" "" (cdr (car cases))))
+      (let ((r (recv e p 250)))
+        (check e (car (car cases)) (null r) (show r)))
+      (test-malformed e (cdr cases)))))
+
+(def- malformed-cases () -> (list (pair str sym))
+  (list (cons "ipv4/bad-header-checksum-dropped" 'ip-sum) (cons "tcp/bad-checksum-dropped" 'tcp-sum)
+        (cons "ipv4/fragment-dropped" 'fragment) (cons "ipv4/version-6-dropped" 'ver6) (cons "ipv4/ihl-4-dropped" 'ihl4)
+        (cons "ipv4/total-length-overrun-dropped" 'length) (cons "ipv4/wrong-destination-dropped" 'dst-ip)
+        (cons "ipv4/protocol-udp-dropped" 'udp) (cons "eth/wrong-destination-mac-dropped" 'dst-mac)
+        (cons "tcp/data-offset-too-large-dropped" 'doff)))
+
+(def- test-rst ((e Env)) -> bool (!io !ffi)
+  (let* ((p1 (new-port e))
+         (_1 (send e (frame-bad e p1 (fx+ (env-port e) 1) 500 0 2 -1 "" "" 'none)))
+         (r1 (recv e p1 1000))
+         (_2 (check e "tcp/syn-to-closed-port-rst"
+               (and (not (null r1)) (flags-are r1 20) (fx= (rx-ack r1) 501) (fx= (rx-seq r1) 0) (rx-ok r1)) (show r1)))
+         (p2 (new-port e))
+         (_3 (seg e p2 600 3735928559 16 -1 ""))
+         (r2 (recv e p2 1000))
+         (_4 (check e "tcp/ack-without-connection-rst"
+               (and (not (null r2)) (flags-are r2 4) (fx= (rx-seq r2) 3735928559) (rx-ok r2)) (show r2)))
+         (p3 (new-port e)))
+    (seg e p3 700 0 4 -1 "")
+    (check e "tcp/rst-without-connection-ignored" (null (recv e p3 250)) "guest answered a RST")))
+
+(def- test-syn-ack ((e Env)) -> bool (!io !ffi)
+  (let* ((p (new-port e)) (_s (syn e p (env-port e) 41 1000)) (r (recv e p 1000)))
+    (check e "tcp/syn-ack-mss-option-and-checksums"
+      (and (not (null r)) (flags-are r 18) (fx= (rx-ack r) 42) (equal (rx-opts r) (be32 33818036)) (rx-ok r)) (show r))
+    (if (null r) nil
+      (let* ((_s2 (syn e p (env-port e) 41 1000)) (r2 (recv e p 1000)))
+        (check e "tcp/retransmitted-syn-gets-same-syn-ack"
+          (and (not (null r2)) (flags-are r2 18) (fx= (rx-seq r2) (rx-seq r))) (show r2))
+        (seg e p 42 (rx-seq r) 16 -1 "")
+        (let ((bad (recv e p 1000)))
+          (check e "tcp/bad-handshake-ack-rst" (has-flag bad 4) (show bad)))))))
+
+;; Requests, reassembly and challenge ACKs on one keep-alive connection.
+(def- test-http ((e Env)) -> bool (!io !ffi)
+  (let ((c0 (open e "w8")))
+    (if (null c0) nil
+      (let* ((g1 (request e c0 (req e "/kv/42")))
+             (_1 (check e "http/kv-body-exact"
+                   (equal (body (got-out g1)) "{\"k\":42,\"v\":\"val-42-tier2\"}") (got-out g1)))
+             (_2 (check e "http/reply-checksums" (and (all-ok (got-segs g1)) (pairp (got-segs g1)))
+                   "bad checksum in reply"))
+             (_3 (check e "http/content-length-header" (contains (got-out g1) "content-length: 27\r\n") (got-out g1)))
+             (w1 (req e (cat "/u" "sers/7/posts/item3?fmt=short")))
+             (g2 (collect e (push e (got-conn g1) 16 (sub w1 0 20)) t 200))
+             (_4 (check e "tcp/partial-request-no-response" (equal (got-out g2) "") (got-out g2)))
+             (g3 (request e (got-conn g2) (sub w1 20 (len w1))))
+             (_5 (check e "tcp/split-request-reassembled"
+                   (equal (body (got-out g3)) "{\"id\":7,\"slug\":\"item3\",\"fmt\":\"short\",\"ok\":true}")
+                   (got-out g3)))
+             (g4 (request e (got-conn g3) (cat (req e "/kv/1") (req e "/kv/2"))))
+             (_6 (check e "http/pipelined-two-responses"
+                   (and (fx= (count-200 (got-out g4)) 2) (contains (got-out g4) "\"val-1-tier1\"")
+                        (contains (got-out g4) "\"val-2-tier2\"")) (got-out g4)))
+             (c4 (got-conn g4))
+             (ooo (req e "/kv/3"))
+             (_7 (cseg e (advance c4 1000) 16 ooo))
+             (r5 (recv e (conn-sport c4) 300))
+             (_8 (check e "tcp/out-of-order-dup-ack-no-data"
+                   (and (not (null r5)) (pure-ack r5 (conn-snd c4)) (equal (rx-data r5) "")) (show r5)))
+             (g6 (request e c4 ooo))
+             (_9 (check e "tcp/in-order-after-ooo-served" (contains (got-out g6) "\"val-3-tier3\"") (got-out g6)))
+             (dup (req e "/kv/4"))
+             (g7 (request e (got-conn g6) dup))
+             (c7 (got-conn g7))
+             (_10 (cseg e (advance c7 (fx- 0 (len dup))) 16 dup))
+             (g8 (collect e c7 t 300)))
+        (check e "tcp/duplicate-segment-acked-not-reserved"
+          (and (contains (got-out g7) "val-4") (equal (got-out g8) "") (fx= (length (got-segs g8)) 1)
+               (fx= (rx-ack (car (got-segs g8))) (conn-snd c7)))
+          (cat (str (length (got-segs g8))) " segs, " (got-out g8)))
+        (test-challenge e (got-conn g8))))))
+
+;; Challenge ACKs, HEAD / 404 / 405, and a reset that closes connection c.
+(def- test-challenge ((e Env) (c Conn)) -> bool (!io !ffi)
+  (let* ((p (conn-sport c))
+         (_1 (cseg e c 2 ""))
+         (r1 (recv e p 300))
+         (_2 (check e "tcp/syn-in-established-challenge-ack" (pure-ack r1 (conn-snd c)) (show r1)))
+         (_3 (cseg e (advance c 10) 4 ""))
+         (r2 (recv e p 300))
+         (_4 (check e "tcp/in-window-rst-challenge-ack" (pure-ack r2 (conn-snd c)) (show r2)))
+         (g1 (request e c "HEAD /kv/5 HTTP/1.1\r\nHost: x\r\n\r\n"))
+         (_5 (check e "http/head-headers-only"
+               (and (starts-with (got-out g1) "HTTP/1.1 200 OK") (equal (body (got-out g1)) "")
+                    (contains (got-out g1) "content-length: 25\r\n")) (got-out g1)))
+         (g2 (request e (got-conn g1) (req e "/nope")))
+         (_6 (check e "http/unknown-route-404" (starts-with (got-out g2) "HTTP/1.1 404 Not Found") (got-out g2)))
+         (g3 (request e (got-conn g2) "POST /kv/1 HTTP/1.1\r\nHost: x\r\n\r\n"))
+         (_7 (check e "http/post-405" (starts-with (got-out g3) "HTTP/1.1 405 Method Not Allowed") (got-out g3)))
+         (_8 (reset e (got-conn g3)))
+         (_9 (sleep-ms 20))
+         (_10 (cseg e (got-conn g3) 16 ""))
+         (r3 (recv e p 300)))
+    (check e "tcp/exact-rst-closes-connection" (flags-are r3 4) (show r3))))
+
+(def- close-req ((path str)) -> str (cat path " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+
+(def- test-close ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "close")))
+    (if (null c) nil
+      (let ((g (request e c (close-req "GET /kv/9"))))
+        (check e "http/connection-close-response-then-fin"
+          (and (contains (got-out g) "connection: close\r\n") (has-fin (got-segs g))) (got-out g)))))
+  (let ((c (open e "fin")))
+    (if (null c) nil
+      (let* ((c1 (push e c 17 "")) (g (collect e c1 nil 300)) (fin (last-fin (got-segs g) nil)))
+        (check e "tcp/peer-fin-acked-and-fin-sent" (and (not (null fin)) (fx= (rx-ack fin) (conn-snd c1)))
+          (cat (str (length (got-segs g))) " segs"))
+        (if (null fin) nil
+          (let ((c2 (make-conn (conn-sport c) (conn-snd c1) (u32 (fx+ (rx-seq fin) 1)))))
+            (cseg e c2 16 "")
+            (sleep-ms 20)
+            (cseg e c2 16 "")
+            (let ((r (recv e (conn-sport c) 300)))
+              (check e "tcp/last-ack-closes-connection" (flags-are r 4) (show r))))))))
+  (let ((c (open e "req-fin")))
+    (if (null c) nil
+      (let ((g (collect e (push e c 25 (req e "/kv/12")) t 300)))
+        (check e "tcp/request-with-fin-served-then-fin"
+          (and (contains (got-out g) "\"val-12-tier4\"") (has-fin (got-segs g))) (got-out g)))))
+  (let ((c (open e "rto")))
+    (if (null c) nil
+      (let* ((c1 (push e c 24 (req e "/kv/11")))
+             (r1 (recv e (conn-sport c) 300))
+             (t0 (now-ms e))
+             (r2 (recv e (conn-sport c) 2000))
+             (dt (fx- (now-ms e) t0)))
+        (check e "tcp/rto-retransmits-unacked-response"
+          (and (not (null r1)) (not (null r2)) (fx= (rx-seq r1) (rx-seq r2)) (equal (rx-data r1) (rx-data r2))
+               (fx> (len (rx-data r1)) 0) (fx> dt 100))
+          (cat "r1: " (show r1) " r2: " (show r2) " dt=" (str dt)))
+        (reset e c1)))))
+
+;; RFC 5961 acceptability: an out-of-window segment must not acknowledge the response, so the guest answers it with an
+;; immediate pure ACK and later retransmits the response, which is still outstanding.
+(def- test-oow-ack ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "oow-ack")))
+    (if (null c) nil
+      (let* ((c1 (push e c 24 (req e "/kv/13")))
+             (p (conn-sport c))
+             (r1 (recv e p 300))
+             (st (if (null r1) (cons nil nil)
+                   (progn
+                     (seg e p (fx+ (conn-snd c1) 50000) (seq-end r1) 16 -1 "")
+                     (watch e p 2000 (cons nil nil)
+                       (lambda ((st RxPair) (r Rx)) -> RxPair
+                         (cons (if (and (null (car st)) (pure-ack r (conn-snd c1)) (equal (rx-data r) "")
+                                        (fx= (rx-seq r) (seq-end r1))) r (car st))
+                               (if (and (fx= (rx-seq r) (rx-seq r1)) (fx> (len (rx-data r)) 0)) r (cdr st))))
+                       (lambda ((st RxPair)) -> bool (not (null (cdr st))))))))
+             (retx (cdr st)))
+        (check e "tcp/out-of-window-ack-ignored"
+          (and (not (null r1)) (not (null (car st))) (not (null retx)) (equal (rx-data retx) (rx-data r1)))
+          (cat "r1: " (show r1) " ack: " (show (car st)) " retx: " (show retx)))
+        (reset e c1)))))
+
+;; A zero window holds the response and is probed; reopening it releases the data.
+(def- test-persist ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "persist")))
+    (if (null c) nil
+      (let* ((d (req e "/kv/14"))
+             (p (conn-sport c))
+             (_s (seg e p (conn-snd c) (conn-rcv c) 24 0 d))
+             (c1 (advance c (len d)))
+             (st (watch e p 3000 (cons nil nil)
+                   (lambda ((st ProbeState) (r Rx)) -> ProbeState
+                     (cons (if (probe-p r (conn-rcv c)) r (car st)) (or (cdr st) (fx> (len (rx-data r)) 0))))
+                   (lambda ((st ProbeState)) -> bool (not (null (car st)))))))
+        (check e "tcp/zero-window-holds-data-and-probes" (and (not (null (car st))) (null (cdr st)))
+          (cat "probe: " (show (car st)) " early data: " (yn (cdr st))))
+        (cseg e c1 16 "")
+        (let ((g (collect e c1 t 500)))
+          (check e "tcp/window-reopen-resumes-data" (contains (got-out g) "\"val-14-tier6\"") (got-out g))
+          (reset e (got-conn g)))))))
+
+;; The guest's own FIN waits behind a zero window too.
+(def- test-fin-zero-window ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "fin-zero-window")))
+    (if (null c) nil
+      (let* ((p (conn-sport c))
+             (_s (seg e p (conn-snd c) (conn-rcv c) 17 0 ""))
+             (c1 (advance c 1))
+             (st (watch e p 2500 (cons nil nil)
+                   (lambda ((st (pair bool bool)) (r Rx)) -> (pair bool bool)
+                     (cons (or (car st) (and (probe-p r (conn-rcv c)) (not (has-flag r 1))))
+                           (or (cdr st) (has-flag r 1))))
+                   (lambda ((st (pair bool bool))) -> bool (car st)))))
+        (check e "tcp/pending-fin-held-by-zero-window-probes" (and (car st) (not (cdr st)))
+          (cat "probe=" (yn (car st)) " fin=" (yn (cdr st))))
+        (cseg e c1 16 "")
+        (let ((g (collect e c1 t 500)))
+          (check e "tcp/window-reopen-releases-fin" (has-fin (got-segs g))
+            (cat (str (length (got-segs g))) " segs")))))))
+
+;; Silent peers: one with a zero window is reset after the idle period, an idle keep-alive connection gets a FIN and
+;; then (unacknowledged) a FIN retransmission after the RTO, not an immediate reset.
+(def- test-silent-peers ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "zero-window-silent")))
+    (if (null c) nil
+      (let* ((p (conn-sport c))
+             (_s (seg e p (conn-snd c) (conn-rcv c) 24 0 (req e "/kv/15")))
+             (rst (watch e p 8000 nil (lambda ((st bool) (r Rx)) -> bool (has-flag r 4))
+                    (lambda ((st bool)) -> bool st))))
+        (check e "tcp/silent-zero-window-peer-reclaimed" rst "no RST after the idle period"))))
+  (let ((c (open e "idle-close")))
+    (if (null c) nil
+      (let* ((st (watch e (conn-sport c) 6000 (cons nil nil)
+                   (lambda ((st RxPair) (r Rx)) -> RxPair
+                     (cond ((not (null (car st))) (cons (car st) r)) ((has-flag r 1) (cons r nil)) (t st)))
+                   (lambda ((st RxPair)) -> bool (not (null (cdr st))))))
+             (fin (car st)) (next (cdr st)))
+        (check e "tcp/idle-close-fin-retransmitted-not-reset"
+          (and (not (null fin)) (not (null next)) (has-flag next 1) (not (has-flag next 4)) (fx= (rx-seq next) (rx-seq fin)))
+          (cat "fin: " (show fin) " next: " (show next)))
+        (reset e c)))))
+
+(def- test-time-wait ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "time-wait")))
+    (if (null c) nil
+      (let* ((g (request e c (close-req "GET /kv/16"))) (c1 (got-conn g)) (p (conn-sport c)))
+        (if (not (and (has-fin (got-segs g)) (fx> (len (got-out g)) 0)))
+          (check e "tcp/time-wait-setup" nil (got-out g))
+          (let* ((c2 (push e c1 17 ""))
+                 (_1 (recv e p 200))
+                 (_2 (sleep-ms 500))
+                 (_3 (cseg e c1 17 ""))
+                 (r1 (recv e p 200))
+                 (_4 (check e "tcp/time-wait-reacks-retransmitted-fin" (pure-ack r1 (conn-snd c2)) (show r1)))
+                 (_5 (sleep-ms 650))
+                 (_6 (cseg e c2 16 ""))
+                 (r2 (recv e p 200))
+                 (_7 (check e "tcp/time-wait-timer-restarted-by-fin" (null r2) (show r2)))
+                 (_8 (sleep-ms 900))
+                 (_9 (cseg e c2 16 ""))
+                 (r3 (recv e p 300)))
+            (check e "tcp/time-wait-expires" (has-flag r3 4) (show r3))))))))
+
+;; Error-response framing, and pipelining under backpressure with a FIN.
+(def- test-framing ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "head404")))
+    (if (null c) nil
+      (let* ((g1 (request e c "HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n"))
+             (_1 (check e "http/head-404-has-no-body"
+                   (and (starts-with (got-out g1) "HTTP/1.1 404") (equal (body (got-out g1)) "")
+                        (contains (got-out g1) "content-length: 9\r\n")) (got-out g1)))
+             (g2 (request e (got-conn g1) (close-req "POST /kv/1"))))
+        (check e "http/405-honors-connection-close"
+          (and (starts-with (got-out g2) "HTTP/1.1 405") (contains (got-out g2) "connection: close\r\n")
+               (has-fin (got-segs g2))) (got-out g2)))))
+  (let ((c (open e "pipe-fin")))
+    (if (null c) nil
+      (let ((g (collect e (push e c 25 (cat (req e "/table/1") (req e "/table/2"))) t 800)))
+        (check e "http/pipelined-backpressure-then-fin"
+          (and (fx= (count-200 (got-out g)) 2) (contains (got-out g) "<title>Page 2</title>") (has-fin (got-segs g)))
+          (cat (str (len (got-out g))) " bytes"))))))
+
+;; The peer shrinks its window to zero while a response is outstanding: the guest must probe (RFC 9293 3.8.6.1) rather
+;; than time the connection out, then retransmit once the window reopens.
+(def- test-shrink ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "shrink")))
+    (if (null c) nil
+      (let* ((c1 (push e c 24 (req e "/kv/19")))
+             (p (conn-sport c))
+             (r1 (recv e p 300))
+             (st (if (null r1) (cons nil nil)
+                   (progn
+                     (seg e p (conn-snd c1) (conn-rcv c1) 16 0 "")
+                     (let ((x (watch e p 2500 (cons nil nil)
+                                (lambda ((st RxPair) (r Rx)) -> RxPair
+                                  (cond
+                                    ((has-flag r 4) (cons (car st) r))
+                                    ((probe-p r (rx-seq r1)) (cons r (cdr st)))
+                                    (t st)))
+                                (lambda ((st RxPair)) -> bool (or (not (null (car st))) (not (null (cdr st))))))))
+                       (cseg e c1 16 "")
+                       x))))
+             (r2 (recv e p 1000)))
+        (check e "tcp/window-shrunk-to-zero-probes-then-resumes"
+          (and (not (null r1)) (not (null (car st))) (null (cdr st)) (not (null r2)) (fx= (rx-seq r2) (rx-seq r1))
+               (equal (rx-data r2) (rx-data r1)))
+          (cat "probe: " (show (car st)) " rst: " (show (cdr st)) " r2: " (show r2)))
+        (reset e c1)))))
+
+;; After a timeout, the backed-off RTO is kept for the next flight until a fresh RTT sample exists.
+(def- test-karn ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "karn")))
+    (if (null c) nil
+      (let* ((c1 (push e c 24 (req e "/kv/17"))) (p (conn-sport c)) (r1 (recv e p 300)) (r2 (recv e p 1000)))
+        (if (or (null r1) (null r2) (not (fx= (rx-seq r1) (rx-seq r2))))
+          (progn (check e "tcp/karn-backoff-kept-for-next-flight" nil "no first retransmission") (reset e c1))
+          (let* ((c2 (push e (make-conn p (conn-snd c1) (seq-end r1)) 24 (req e "/kv/18")))
+                 (r3 (recv e p 300))
+                 (t0 (now-ms e))
+                 (r4 (recv e p 2000))
+                 (dt (fx- (now-ms e) t0)))
+            (check e "tcp/karn-backoff-kept-for-next-flight"
+              (and (not (null r3)) (not (null r4)) (fx= (rx-seq r3) (rx-seq r4)) (fx> dt 300)) (cat "dt=" (str dt)))
+            (reset e c2)))))))
+
+;; Data frame on c whose TCP checksum field holds only the pseudo-header sum, xored with `seed`.
+(def- partial-frame ((e Env) (c Conn) (flags i64) (data str) (seed i64)) -> str
+  (let ((f (frame-bad e (conn-sport c) (env-port e) (conn-snd c) (conn-rcv c) flags -1 "" data 'none)))
+    (patch f 50 (be16 (fxxor seed (fold16 (pseudo (our-ip) (env-gip e) (fx- (len f) 34))))))))
+
+;; Cases (name seed-xor csum-start csum-offset trailer) the guest must drop.
+(def- partial-bad ((e Env) (c Conn) (data str) (cases (list (tuple str i64 i64 i64 str)))) -> bool (!io !ffi)
+  (if (null cases) t
+    (let ((x (car cases)))
+      (send-vh e (cat (partial-frame e c 24 data (at x 1)) (at x 4)) 1 (at x 2) (at x 3))
+      (let ((r (recv e (conn-sport c) 250)))
+        (check e (cat "rx/partial-checksum-" (at x 0) "-dropped") (null r) (show r)))
+      (partial-bad e c data (cdr cases)))))
+
+(def- last-acking ((e Env) (sport i64) (ack i64) (ms i64) (best (? Rx))) -> (? Rx) (!io !ffi)
+  (let ((r (recv e sport ms)))
+    (if (null r) best (last-acking e sport ack 100 (if (fx= (rx-ack r) ack) r best)))))
+
+;; Injects requests whose virtio_net_hdr says NEEDS_CSUM with the TCP checksum field holding only the pseudo-header sum
+;; (as a local Linux sender's frames do). With the TAP offload on they reach the guest as NEEDS_CSUM frames; without it
+;; the kernel completes the checksum at the given start and offset first. Either way the guest must serve a request
+;; whose metadata and seed are right, and drop without any TCP segment in reply one whose seed is wrong, whose
+;; csum_start is not the TCP header, whose csum_offset is not the TCP checksum (the urgent pointer instead), or that
+;; carries nonzero trailing bytes after the IPv4 packet (which the partial checksum would cover); zero padding up to the
+;; 60-byte Ethernet minimum is accepted.
+(def- test-rx-partial ((e Env)) -> bool (!io !ffi)
+  (let ((c (open e "rx-partial")))
+    (if (null c) nil
+      (let* ((d (req e "/kv/21"))
+             (_1 (partial-bad e c d (list (vec "bad-seed" 257 34 16 "") (vec "bad-start" 0 36 14 "")
+                                          (vec "bad-offset" 0 34 18 "") (vec "trailer" 0 34 16 (be32 1520767266)))))
+             (_2 (send-vh e (partial-frame e c 24 d 0) 1 34 16))
+             (g (collect e (advance c (len d)) t 300))
+             (_3 (check e "rx/partial-checksum-valid-served"
+                   (equal (body (got-out g)) "{\"k\":21,\"v\":\"val-21-tier5\"}")
+                   (got-out g)))
+             (c1 (got-conn g))
+             ;; A 54-byte FIN zero-padded to 60 bytes, with a valid seed.
+             (_4 (send-vh e (cat (partial-frame e c1 17 "" 0) (be32 0) (be16 0)) 1 34 16))
+             (r (last-acking e (conn-sport c) (u32 (fx+ (conn-snd c1) 1)) 300 nil)))
+        (check e "rx/partial-checksum-zero-padded-fin-accepted" (not (null r)) "no ACK of the padded FIN")
+        (reset e c1)))))
+
+;; Tallies segments for the W4 offload checks: #(tso partial big max-payload bad-gso data-segs seen-seqs). Shape counts
+;; use first transmissions only (a late ACK may legitimately cause an RTO retransmission). A TSO segment is a TCPv4 GSO
+;; segment longer than the offered MSS with gso_size equal to it; every other segment has no GSO and at most one MSS.
+(type Tally (tuple i64 i64 i64 i64 i64 i64 (map i64 bool)))
+(def- w4-tally ((xs (list Rx)) (mss i64) (st Tally)) -> Tally
+  (if (null xs) st
+    (let* ((r (car xs))
+           (n (len (rx-data r)))
+           (first (and (fx> n 0) (not (has (at st 6) (rx-seq r)))))
+           (gso (fx= (rx-gso r) 1))
+           (bad (if gso (or (not (fx= (rx-gsz r) mss)) (fx<= n mss)) (or (not (fx= (rx-gso r) 0)) (fx> n mss)))))
+      (w4-tally (cdr xs) mss
+        (vec (fx+ (at st 0) (if (and first gso) 1 0)) (fx+ (at st 1) (if (rx-partial r) 1 0))
+             (fx+ (at st 2) (if (fx> (rx-flen r) 1514) 1 0)) (if (fx> n (at st 3)) n (at st 3))
+             (fx+ (at st 4) (if bad 1 0)) (fx+ (at st 5) (if first 1 0))
+             (if first (put (at st 6) (rx-seq r) t) (at st 6)))))))
+
+(def- contains ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+(def- starts-with ((s str) (prefix str)) -> bool (string-eq-at s 0 prefix))
+(def- ends-with ((s str) (suffix str)) -> bool
+  (and (fx>= (len s) (len suffix)) (string-eq-at s (fx- (len s) (len suffix)) suffix)))
+
+;; HTTP optional whitespace is SP or HTAB, not arbitrary whitespace inside a number.
+(def- ows ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+(def- trim-ows ((s str) (lo i64) (hi i64)) -> str
+  (cond
+    ((fx>= lo hi) "")
+    ((ows (byte s lo)) (trim-ows s (fx+ lo 1) hi))
+    ((ows (byte s (fx- hi 1))) (trim-ows s lo (fx- hi 1)))
+    (t (sub s lo hi))))
+
+;; Ten decimal digits fit in a fixnum throughout. Reject longer fields before doing arithmetic.
+(def- parse-u64-bounded ((s str)) -> i64
+  (if (or (fx= (len s) 0) (fx> (len s) 10)) -1 (parse-digits s 0 0)))
+
+(def- parse-digits ((s str) (i i64) (acc i64)) -> i64
+  (if (fx= i (len s)) acc
+    (let ((d (fx- (byte s i) 48)))
+      (if (or (fx< d 0) (fx> d 9)) -1 (parse-digits s (fx+ i 1) (fx+ (fx* acc 10) d))))))
+
+;; Value of the content-length header, or -1.
+(def- content-length ((resp str)) -> i64
+  (let* ((h (string-downcase (sub resp 0 (fx- (len resp) (len (body resp))))))
+         (i (string-find h "\r\ncontent-length:" 0))
+         (j (if (fx< i 0) -1 (string-find h "\r\n" (fx+ i 17)))))
+    (if (fx< j 0) -1 (parse-u64-bounded (trim-ows h (fx+ i 17) j)))))
+
+;; Fetches W4 page pg (rendered straight into the response stream behind a fixed-length header) and checks its shape,
+;; the content-length value and the offload contract of every segment: offload=1 needs exactly ntso data segments, all
+;; TSO, at most 16 KiB each, every checksum left for the device; offload=0 needs complete checksums, no GSO, small
+;; frames.
+(def- test-w4 ((e Env) (pg i64) (mss i64) (ntso i64)) -> bool (!io !ffi)
+  (let ((c (open-mss e "w4" mss)) (nm (cat "w4/page-" (str pg))))
+    (if (null c) nil
+      (let* ((g (request e c (req e (cat "/table/" (str pg)))))
+             (b (body (got-out g)))
+             (segs (got-segs g))
+             (n (length segs))
+             (a (w4-tally segs mss (vec 0 0 0 0 0 0 (map)))))
+        (check e (cat nm "-html-shape")
+          (and (fx> (len b) 13000)
+               (starts-with b (cat "<!doctype html><html><head><title>Page " (str pg) "</title></head>"))
+               (ends-with b "</tbody></table></body></html>")) (cat "got " (str (len b)) " bytes"))
+        (check e (cat nm "-content-length") (fx= (content-length (got-out g)) (len b))
+          (cat "content-length " (str (content-length (got-out g))) ", body " (str (len b))))
+        (if (env-offload e)
+          (check e (cat nm "-tso-segments")
+            (and (fx= (at a 0) ntso) (fx= (at a 5) ntso) (fx= (at a 4) 0) (fx<= (at a 3) 16384))
+            (cat (str (at a 0)) " TSO of " (str (at a 5)) " data segments (want " (str ntso) "), " (str (at a 4))
+                 " bad GSO headers or sizes, max payload " (str (at a 3))))
+          (check e (cat nm "-mss-frames-only")
+            (and (fx= (at a 2) 0) (fx= (at a 0) 0) (fx= (at a 4) 0) (fx<= (at a 3) mss))
+            (cat (str (at a 2)) " large frames, " (str (at a 0)) " GSO segments, " (str (at a 4)) " bad, max payload "
+                 (str (at a 3)))))
+        (check e (cat nm (if (env-offload e) "-device-checksums" "-software-checksums"))
+          (and (all-ok segs) (fx> n 0) (fx= (at a 1) (if (env-offload e) n 0)))
+          (cat (str (at a 1)) " of " (str n) " segments offloaded"))
+        (reset e (got-conn g))))))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Entry.
+
+;; Packed address of a dotted quad, or nil.
+(def- parse-ip ((x str)) -> (? str)
+  (if (fx> (len x) 43) nil (ip-bytes x 0 4 0)))
+
+;; Split at most four fields, each bounded to ten digits, separated by three dots.
+(def- ip-bytes ((x str) (pos i64) (left i64) (acc i64)) -> (? str)
+  (let* ((dot (bytes-find-byte x pos 46))
+         (v (parse-u64-bounded (sub x pos (if (fx< dot 0) (len x) dot)))))
+    (cond
+      ((or (fx< v 0) (fx> v 255)) nil)
+      ((fx= left 1) (if (fx< dot 0) (be32 (fx+ (fx* acc 256) v)) nil))
+      ((fx< dot 0) nil)
+      (t (ip-bytes x (fx+ dot 1) (fx- left 1) (fx+ (fx* acc 256) v))))))
+
+;; Linux IFNAMSIZ includes the terminating NUL.
+(def- valid-ifname ((ifn str)) -> bool
+  (and (fx> (len ifn) 0) (fx< (len ifn) 16) (fx< (bytes-find-byte ifn 0 0) 0)))
+
+;; Opens the packet socket on interface ifn. Returns the context, or nil after printing the failure.
+(def- setup ((ifn str) (ip str) (port i64) (offload bool)) -> (? Env) (!io !ffi)
+  (let* ((m (ffi-alloc-buf (fx+ 128 (frame-max))))
+         (_n (ffi-write-bytes (fx+ m 128) 16 (cat ifn (bytes-byte 0))))
+         (ifx (c-ifindex (fx+ m 128)))
+         (fd (if (fx= ifx 0) -1 (c-socket 17 3 768))))
+    (ffi-write-i64 m 0 0)
+    (ffi-write-i64 m 8 0)
+    (ffi-write-i64 m 16 40000)
+    ;; sockaddr_ll: family AF_PACKET, protocol ETH_P_ALL (big endian), interface index, zero address.
+    (ffi-write-i64 m 80 (fx+ 50331665 (fx* ifx 4294967296)))
+    (ffi-write-i64 m 88 0)
+    (ffi-write-i64 m 96 0)
+    (ffi-write-i64 m 104 1)
+    (cond
+      ((fx= ifx 0) (print-err "uk_wire_probe: no such network interface") nil)
+      ((fx< fd 0) (print-err "uk_wire_probe: AF_PACKET socket failed (needs CAP_NET_RAW in the namespace)") nil)
+      ((fx< (c-bind fd (fx+ m 80) 20) 0) (print-err "uk_wire_probe: bind failed") nil)
+      ;; SOL_PACKET, PACKET_VNET_HDR
+      ((fx< (c-setsockopt fd 263 15 (fx+ m 104) 4) 0) (print-err "uk_wire_probe: PACKET_VNET_HDR failed") nil)
+      (t (make-env fd port offload ip "" m)))))
+
+(def- run-all ((e Env)) -> i64 (!io !ffi)
+  (test-malformed e (malformed-cases))
+  (test-rst e)
+  (test-syn-ack e)
+  (test-http e)
+  (test-close e)
+  (test-oow-ack e)
+  (test-persist e)
+  (test-fin-zero-window e)
+  (test-silent-peers e)
+  (test-time-wait e)
+  (test-framing e)
+  (test-shrink e)
+  (test-karn e)
+  (test-rx-partial e)
+  ;; Page 7 (14,075 bytes with headers) fits a fresh connection's 10-MSS initial window at MSS 1460, so with offloads it
+  ;; must arrive as exactly one data segment; page 99999 (15,227 bytes) at MSS 1000 exceeds the 10,000-byte initial
+  ;; window and must arrive as exactly two (10,000 bytes, then the rest after the ACK).
+  (test-w4 e 7 1460 1)
+  (test-w4 e 99999 1000 2)
+  (summary e 0))
+
+;; Prints the summary with `extra` more failures; returns the exit code.
+(def- summary ((e Env) (extra i64)) -> i64 (!io !ffi)
+  (let ((bad (fx+ (ffi-read-i64 (env-mem e) 8) extra)))
+    (print (cat "WIRE-PROBE pass=" (str (ffi-read-i64 (env-mem e) 0)) " fail=" (str bad)))
+    (if (fx= bad 0) 0 1)))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (n (length args))
+         (ip (if (fx>= n 3) (parse-ip (nth 1 args)) nil))
+         (port (if (fx>= n 3) (parse-u64-bounded (nth 2 args)) -1))
+         (off (if (fx= n 4) (nth 3 args) "offload=1")))
+    (cond
+      ((or (fx< n 3) (fx> n 4))
+       (print-err "Usage: uk_wire_probe <ifname> <guest-ip> <guest-port> [offload=0|1]") 2)
+      ((not (or (equal off "offload=1") (equal off "offload=0"))) (print-err "uk_wire_probe: bad offload argument") 2)
+      ((or (null ip) (fx<= port 0) (fx> port 65535))
+       (print-err "uk_wire_probe: bad guest address or port") 2)
+      ((not (valid-ifname (car args))) (print-err "uk_wire_probe: no such network interface") 1)
+      (t
+       (let ((e (setup (nth 0 args) ip port (equal off "offload=1"))))
+         (if (null e) 1
+           (progn
+             (drain e 100)
+             (let ((e2 (test-arp e)))
+               (if (null e2) (summary e 1) (run-all e2))))))))))

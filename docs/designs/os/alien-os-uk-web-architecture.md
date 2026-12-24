@@ -73,14 +73,15 @@ EL1/EL0 AArch64 capstone design see
 
 ## 2. Pure-`.aln` VMM Boundary & VirtIO Data-Plane Invariants
 
-- **Razor-thin C shim (`<= 870` LOC) + 109 `--strict-unpriv` Alien-S functions:**
-  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) (`864` LOC, `0` lines over 120 cols,
-  `gcc` and `clang -std=gnu11 -O2 -Wall -Wextra -Werror` clean) retains only KVM, `vhost-net`, TAP,
-  rtnetlink, pthread, and signal syscalls, guarded by `_Static_assert` ABI checks (`kvm_regs`,
-  `kvm_msrs`, `kvm_msr_entry`, `bpf_attr`, `sockaddr_un`, `vhost_vring_addr`, ioctl codes, and
-  prefault errno values). All pure VMM logic lives in `109` `--strict-unpriv` Typed Alien-S functions
-  (`105` exported leaves) in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
-  (`2,416` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
+- **C boundary (at most `45` lines) + `--strict-unpriv` Alien-S functions:**
+  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) runs the step leaves of
+  [`uk_vmm_main.aln`](../../../bench/alien_os/uk_web/uk_vmm_main.aln) and performs their requests:
+  `pthread_create`, `sigaction`, CPUID, and slices over mapped memory. Those are the only operations
+  Typed Alien-S cannot express yet. The step leaves own argument parsing, boot order, thread roles,
+  shutdown, and error exits. Linux system calls live in
+  [`uk_vmm_sys.aln`](../../../bench/alien_os/uk_web/uk_vmm_sys.aln), and the test suite pins their
+  structure layouts and constants with `_Static_assert`. All pure VMM logic lives in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
+  (`2,439` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
   supporting ELF SPSC worker layouts), linear-time ELF64 validation (the full-read fallback copies
   `PT_LOAD` bytes from the already-validated image buffer so post-validation file swaps cannot reach
   guest RAM), 4-level W^X page tables, `vmm_plan_vhost_prepare`/`vmm_plan_vhost_start` ioctl plans,
@@ -91,12 +92,12 @@ EL1/EL0 AArch64 capstone design see
   `UK_READY`/`UK_BOOT` formatting (`-1.0` overflow sentinel on wrapping ns phases; `0.0` guest boot
   phases for zero-queue SPSC helpers without reading queue 0; multi-queue `K-T-VNET` max across all
   owned queues; direct pre-`KVM_RUN` guest TSC `first_kvm_run_to_entry_us`).
-- **Always-on async TAP bring-up & `link_lock`/`restore_link` safety:** `setup_tap_queues` always
+- **Always-on async TAP bring-up & `link_lock`/`restore_link` safety:** the TAP role always
   runs asynchronously overlapping kernel validation and VM creation (returning `77` on missing
-  `/dev/kvm` before spawning `tap_th`). Under `link_lock`, `g.link_held` and `atexit(restore_link)`
-  are armed only when `uk_vmm` itself brings an originally-`IFF_UP` multi-queue TAP down during
+  `/dev/kvm` before starting the TAP role). Under `link_lock`, the held-link flag that `vmm_x_exit` checks
+  is armed only when `uk_vmm` itself brings an originally-`IFF_UP` multi-queue TAP down during
   attach, so rejected kernels restore an originally-UP link without ever mutating an initially-DOWN
-  link to UP; final activation runs in `vhost_start` once all queues are live.
+  link to UP; final activation runs in `vmm_x_vhost` once all queues are live.
 - **BCFG v1 batched bring-up:** when offered via `K-BC-OFFER`, `vnet_init_batch` writes negotiated
   driver features and RX/TX split-queue layouts into `bp[3584..3680)` and commits them with one write
   of BCFG magic (`1195787074`) to vendor register `0xf0`. `vmm_mmio_batch` replays the standard
@@ -173,9 +174,9 @@ EL1/EL0 AArch64 capstone design see
     parallel (covering both I/O vCPUs and SPSC helpers), pre-completing `vmm_lazy_bounds`
     (`start == end`, one initial `0xf4` probe replying `done=2`, zero steady-state bulk backfill
     exits).
-  - **Async TAP bring-up:** `setup_tap_queues` and per-queue `vhost_prepare` threads run
-    asynchronously across all topologies, overlapping kernel validation, `vcpu_init`, and boot
-    prefault.
+  - **Async TAP bring-up:** the TAP role (`vmm_x_tap_open`, `vmm_x_tap_finish`) and per-queue
+    `vmm_x_prepare` threads run asynchronously across all topologies, overlapping kernel validation,
+    vCPU setup, and boot prefault.
   - **Mode-gated zero-copy KV init:** router setup and `build-kv-table-pure` (run only when
     `K-BP-APPMODE == 1`, so W1/W4 pay `0` KV init) complete before `aos-ready` (reported as
     `guest_app_init_us` in `UK_BOOT`, while `guest_net_us` in both `UK_READY` and `UK_BOOT` ends at

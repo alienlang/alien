@@ -1,5 +1,5 @@
-;;; Freestanding Typed Alien-S Linux syscall and VMM runtime helpers for bench/alien_os/uk_web/uk_vmm.c.
-;;; Concatenated with uk_vmm_leaves.aln by uk_web_build.aln and compiled with:
+;;; Freestanding Typed Alien-S Linux syscall and runtime helpers of the AlienOS KVM VMM (driven by uk_vmm_main.aln).
+;;; Concatenated with uk_vmm_leaves.aln and uk_vmm_main.aln by uk_web_build.aln and compiled with:
 ;;;   build/alien --alien-s --target x86-64-linux --allow-syscall --allow-static-mut -O2 --verify-ir
 ;;; Verified independently with:
 ;;;   build/alien-ir-verify --strict-unpriv --allow-syscall --allow-static-mut --target x86-64-linux --obj-file ...
@@ -76,27 +76,38 @@ KVM_SET_CPUID2
 KVM_SET_SREGS
 KVM_SET_FPU
 KVM_SET_USER_MEMORY_REGION
-atexit / RTM_NEWLINK (TAP link down)
+RTM_NEWLINK (TAP link down)
 RTM_NEWLINK (TAP link up)
 guest reset a live device (unsupported)
-malformed guest virtqueue")
+malformed guest virtqueue
+read /proc/self/cmdline
+mmap kernel file buffer
+pthread_create TAP
+pthread_create ELF
+pthread_create prepare
+pthread_create vcpu
+sigaction failed")
 
 ;; Encodes error id (>= 1) and positive errno (0..4095, 0 = no strerror) as a negative return code.
 (def- vmm_err ((id i64) (e i64)) -> i64
   (return (- 0 (bit-or (shl id 12) (bit-and e 4095)))))
 
-;; Copies line id of VMM_SYS_ERRS into out[0..len(out)) and returns byte count.
-(def vmm_sys_err_msg ((id i64) (out (slice u8 mut))) -> i64
+;; Copies line id (from 0) of text tbl into out[0..len(out)) and returns its byte count (0 past the last line).
+(def- vmm_copy_line ((out (slice u8 mut)) (tbl (slice u8)) (id i64)) -> i64
   (if (or (< id 0) (<= (len out) 0)) (return 0))
-  (let ((i i64 0) (line i64 0) (w i64 0) (n i64 (len VMM_SYS_ERRS)) (lim i64 (len out)))
+  (let ((i i64 0) (line i64 0) (w i64 0) (n i64 (len tbl)) (lim i64 (len out)))
     (while (and (< i n) (<= line id))
-      (let ((c i64 (at VMM_SYS_ERRS i)))
+      (let ((c i64 (at tbl i)))
         (if (= c 10)
           (set! line (+ line 1))
           (if (and (= line id) (< w lim))
             (progn (put! out w c) (set! w (+ w 1))))))
       (set! i (+ i 1)))
     (return w)))
+
+;; Copies line id of VMM_SYS_ERRS into out[0..len(out)) and returns byte count.
+(def vmm_sys_err_msg ((id i64) (out (slice u8 mut))) -> i64
+  (return (call-leaf vmm_copy_line out VMM_SYS_ERRS id)))
 
 ;; Reads Linux clock clk into 16-byte timespec ts (sec@0, nsec@8) via SYS_clock_gettime (228).
 ;; Returns nanoseconds (>= 0) on success, or negative -errno on failure.
@@ -1497,7 +1508,7 @@ unexpected exit
           (call-leaf vmm_sys_write_all 2 msg (+ scr_addr 152) mlen)))
       (return (+ 200 rc)))))
 
-;; Runs KVM_RUN loop until g_flags.stop != 0 or an exit requiring C-side lock/reporting occurs.
+;; Runs KVM_RUN loop until g_flags.stop != 0 or an exit the caller (vmm_x_vrun) must lock or report occurs.
 ;; vinfo: vfd | (idx << 32) | (is_elf << 40). vstate[0..96): ctr[7]@0, lazy[3]@56, run_addr@80, scr_addr@88; if longer,
 ;; vstate[96..184) is the inline backend state (vmm_sys_inline_start), whose RX queue size is nonzero once live.
 ;; g_flags[0..24): stop(u32)@0, can_prefault(u32)@4, q_gpa(u64)@8, mem_addr(u64)@16.
@@ -1740,7 +1751,7 @@ unexpected exit
         (let ((_w i64 (linux-syscall 202 (+ io0_addr (+ off 4)) 128 gen 0 0 0))) (set! _w 0))))
     (return 0)))
 
-;; Public futex lock/unlock for C-side join_prepared() serialization around tap_lock (slot 1) or dev_lock (4..11).
+;; Public futex lock/unlock: tap_lock (slot 1) serializes vhost starts around the preparation joins; dev_lock is 4..11.
 (def vmm_g_lock ((io0 (slice u8 mut)) (io0_addr i64) (slot i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656) (< slot 1) (>= slot 12)) (return -22))
   (return (call-leaf vmm_fx_lock io0 io0_addr (+ 452608 (shl slot 6)))))
@@ -1915,7 +1926,7 @@ unexpected exit
     (put! out (if (> n 0) n 0) 0)
     (return e)))
 
-;; Queries global VMM configuration/runtime fields for the thin C thread harness:
+;; Queries global VMM configuration/runtime fields:
 ;;   0:ncpu 1:nqueues 2:is_elf 3:mem_addr 4:mem_size 5:run_size 6:kvm_open_err 7:prefault
 ;;   10..17: vcpu_run_addr[which - 10]
 (def vmm_g_info ((which i64)) -> i64
@@ -1951,15 +1962,6 @@ unexpected exit
   (atomic-store-rel-u32! io0 452608 1)
   (let ((_w i64 (linux-syscall 202 (+ io0_addr 452608) 129 2147483647 0 0 0))) (set! _w 0))
   (return 0))
-
-;; Anonymous RW mmap/munmap helpers for rare >16 KiB ELF tail fallback (avoids libc malloc/free).
-(def vmm_g_mmap_anon ((sz i64)) -> i64
-  (if (<= sz 0) (return -22))
-  (return (linux-syscall 9 0 sz 3 34 -1 0)))
-
-(def vmm_g_munmap ((addr i64) (sz i64)) -> i64
-  (if (or (= addr 0) (<= sz 0)) (return -22))
-  (return (linux-syscall 11 addr sz)))
 
 ;; Opens /dev/kvm, creates VM, stores kvm/vm/run_size/can_prefault. Returns 0, -77 (errno in info(6)), or vmm_err.
 (def vmm_g_kvm_open ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
@@ -2004,7 +2006,7 @@ unexpected exit
         (call-leaf vmm_g_mem_ready_broadcast io0 io0_addr)
         (return 0)))))
 
-;; Phase 1 of elf_load_main: opens kernel, mmaps guest RAM, stores mem_addr/mem_size/q_gpa/is_elf.
+;; vmm_x_image_open: opens kernel, mmaps guest RAM, stores mem_addr/mem_size/q_gpa/is_elf.
 (def vmm_g_elf_open ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut)) (io1_addr i64)
                      (hdr (slice u8 mut)) (hdr_addr i64)) -> i64
   (if (or (= io0_addr 0) (= io1_addr 0) (= hdr_addr 0) (< (len io0) 454656) (< (len io1) 450560)
@@ -2029,7 +2031,7 @@ unexpected exit
       (put-u64! g_elf_info 24 (+ io1_addr 168080))
       (return 0))))
 
-;; Phase 2 of elf_load_main: loads image body into mem. Returns 0 when done, >0 (fallback size ksz), or vmm_err.
+;; vmm_x_image_load: loads image body into mem. Returns 0 when done, >0 (fallback size ksz), or vmm_err.
 (def vmm_g_elf_body ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut))
                      (hdr (slice u8)) (perms (slice u8 mut)) (meta (slice u8 mut))
                      (mem (slice u8 mut))) -> i64
@@ -2096,8 +2098,8 @@ unexpected exit
       (call-leaf vmm_fx_unlock io0 io0_addr 452736)
       (return rc))))
 
-;; Restores TAP link UP from atexit handler if link_held != 0. Intentionally holds link_lock (slot 3)
-;; through _exit() so a racing tap_th cannot acquire link_lock and take the TAP DOWN after restore_link ran.
+;; Restores TAP link UP on process exit (vmm_x_exit) if link_held != 0. Intentionally holds link_lock (slot 3)
+;; through exit_group so a racing tap_th cannot acquire link_lock and take the TAP DOWN after restore_link ran.
 (def vmm_g_restore_link ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656)) (return -1))
   (call-leaf vmm_fx_lock io0 io0_addr 452800)
@@ -2105,50 +2107,18 @@ unexpected exit
     (if (!= (load-u64 g_scalars 120) 0) (set! rc (call-leaf vmm_g_tap_link_locked io0 io0_addr 1)))
     (return rc)))
 
-;; Phase 1 of setup_tap_queues: opens netlink, claims TAP, attaches queues; returns link plan (0/1/2) or err.
-(def vmm_g_tap_open ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut))
-                     (seq_cp (slice u8 mut)) (tfds (slice u8 mut)) (li (slice u8 mut))
-                     (out (slice u8 mut))) -> i64
-  (if (or (= io0_addr 0) (< (len io0) 454656) (< (len io1) 450560)
-          (< (len seq_cp) 4) (< (len tfds) 32) (< (len li) 48) (< (len out) 32))
-    (return (call-leaf vmm_err 63 22)))
-  (let ((tlen i64 (load-u64 g_scalars 144))
-        (nq i64 (load-u64 g_cli 32)))
-    (if (or (<= tlen 0) (>= tlen 128) (< nq 1) (> nq 8)) (return (call-leaf vmm_err 63 22)))
-    (let ((j i64 0))
-      (while (< j 128) (put-u64! io1 (+ 185088 j) (load-u64 g_tap_name j)) (set! j (+ j 8))))
-    (slice-sub tap io1 185088 tlen)
-    (slice-sub rscr io0 168192 16800)
-    (put-u32! seq_cp 0 (load-u32 g_rtnl_seq 0))
-    (let ((i i64 0))
-      (while (< i 8) (put-u32! tfds (shl i 2) 0xffffffff) (set! i (+ i 1))))
-    (put-u64! out 0 0)
-    (put-u64! out 8 0)
-    (put-u64! out 16 0)
-    (put-u64! out 24 (+ io0_addr 167952))
-    (let ((link i64 (call-leaf vmm_sys_tap_open_and_attach tap nq seq_cp tfds li
-                               rscr (+ io0_addr 168192) out)))
-      (put-u32! g_rtnl_seq 0 (load-u32 seq_cp 0))
-      (if (< link 0) (return link))
-      (put-u64! g_scalars 88 (load-u64 out 0))
-      (put-u64! g_scalars 96 (load-u64 out 8))
-      (put-u64! g_scalars 104 (load-u64 out 16))
-      (return link))))
-
-;; Phase 2 of setup_tap_queues: applies link-down (if link==2), publishes TAP FDs, drains & installs steering.
+;; vmm_x_tap_finish: applies link-down (if link==2), publishes TAP FDs, drains & installs steering.
 (def vmm_g_tap_finish ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut)) (io1_addr i64)
-                       (tfds (slice u8 mut)) (link i64) (atexit_bad i64)) -> i64
+                       (tfds (slice u8 mut)) (link i64)) -> i64
   (if (or (= io0_addr 0) (= io1_addr 0) (< (len io0) 454656) (< (len io1) 450560) (< (len tfds) 32))
     (return (call-leaf vmm_err 63 22)))
   (let ((nq i64 (load-u64 g_cli 32)) (bad i64 0))
     (if (or (< nq 1) (> nq 8)) (return (call-leaf vmm_err 63 22)))
     (call-leaf vmm_fx_lock io0 io0_addr 452800)
     (if (= link 2)
-      (if (!= atexit_bad 0)
-        (set! bad 1)
-        (progn
-          (put-u64! g_scalars 120 1)
-          (if (!= (call-leaf vmm_g_tap_link_locked io0 io0_addr 0) 0) (set! bad 1)))))
+      (progn
+        (put-u64! g_scalars 120 1)
+        (if (!= (call-leaf vmm_g_tap_link_locked io0 io0_addr 0) 0) (set! bad 1))))
     (put-u64! g_scalars 128 (if (!= link 0) 1 0))
     (call-leaf vmm_fx_unlock io0 io0_addr 452800)
     (if (!= bad 0)
@@ -2204,7 +2174,7 @@ unexpected exit
           (set! i (+ i 1))))
       (return i))))
 
-;; vhost_start step 0 (before tap_lock): records tj0; step 1 (under tap_lock after join_prepared): records
+;; vmm_x_vhost step 0 (before tap_lock): records tj0; step 1 (under tap_lock after vmm_x_join_range): records
 ;; t_vhost_join_ns[k] and computes start plan (returns n >= 0, -2 reject, or vmm_err).
 (def vmm_g_vhost_start_plan ((io0 (slice u8 mut)) (io0_addr i64) (k i64) (step i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656) (< k 0) (>= k 8)) (return (call-leaf vmm_err 63 22)))
@@ -2295,61 +2265,6 @@ unexpected exit
           (put-u64! g_vcpu_meta (+ mo 24) (- t1 t0))
           (return 0))))))
 
-;; Full post-bar_mem vCPU setup: boot_regs -> bar_pf -> prefault -> bar_pf -> sample_tsc -> [bar_setup -> bar_run].
-;; When multi != 0 runs the multi-vCPU barriers (1, 2, 3); when multi == 0 runs single-vCPU inline.
-(def vmm_g_vcpu_setup ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut)) (io1_addr i64)
-                       (idx i64) (mem (slice u8 mut)) (multi i64)) -> i64
-  (if (or (= io0_addr 0) (= io1_addr 0) (< (len io0) 454656) (< (len io1) 450560) (< idx 0) (>= idx 8))
-    (return (call-leaf vmm_err 63 22)))
-  (let* ((vi i64 (bit-and idx 7))
-         (b0 i64 (+ 280576 (shl vi 12)))
-         (b1 i64 (+ 186240 (shl vi 7)))
-         (mo i64 (shl vi 6))
-         (vfd i64 (load-u64 g_vcpu_meta mo))
-         (ncpu i64 (load-u64 g_cli 24))
-         (t0 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
-    (if (< t0 0) (return t0))
-    (slice-sub reg io0 (+ b0 2176) 144)
-    (slice-sub seed io1 b1 64)
-    (slice-sub lazy g_vstate (+ (shl vi 8) 56) 24)
-    (put-u64! reg 0 (+ io0_addr (+ b0 2176)))
-    (put-u64! reg 8 (+ io1_addr b1))
-    (let* ((vkhz i64 (bit-or vi (shl (load-u64 g_tsc (shl vi 5)) 8)))
-           (r i64 (call-leaf vmm_sys_vcpu_boot_regs vfd vkhz mem g_cli g_lay g_elf_meta lazy reg seed)))
-      (if (< r 0) (return r)))
-    (let ((t1 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
-      (if (< t1 0) (return t1))
-      (put-u64! g_vcpu_meta (+ mo 24) (+ (load-u64 g_vcpu_meta (+ mo 24)) (- t1 t0)))
-      (put-u64! g_vcpu_meta (+ mo 16) t1))
-    (if (!= multi 0) (call-leaf vmm_g_barrier io0 io0_addr 1 ncpu))
-    (if (!= (load-u64 g_cli 136) 0)
-      (progn
-        (if (= vi 0)
-          (let ((pt0 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
-            (if (< pt0 0) (return pt0))
-            (put-u64! g_scalars 168 pt0)))
-        (slice-sub pscr io0 b0 2176)
-        (slice-sub can_pf g_fl 4 4)
-        (let ((pr i64 (call-leaf vmm_sys_prefault_boot vfd vi mem (load-u64 g_fl 16) g_elf_meta g_lay
-                                 g_pf_boot can_pf pscr (+ io0_addr b0))))
-          (if (< pr 0) (return pr)))))
-    (if (!= multi 0) (call-leaf vmm_g_barrier io0 io0_addr 1 ncpu))
-    (if (and (= vi 0) (!= (load-u64 g_cli 136) 0))
-      (let ((pt1 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
-        (if (< pt1 0) (return pt1))
-        (put-u64! g_scalars 80 (- pt1 (load-u64 g_scalars 168)))))
-    (if (!= (load-u64 g_scalars 16) 0)
-      (progn
-        (slice-sub ts g_tsc (shl vi 5) 32)
-        (slice-sub scr io0 b0 88)
-        (let ((sr i64 (call-leaf vmm_sys_sample_vcpu_tsc vfd vi ts g_wall_boot scr (+ io0_addr b0))))
-          (if (< sr 0) (return sr)))))
-    (if (!= multi 0)
-      (progn
-        (call-leaf vmm_g_barrier io0 io0_addr 2 (+ ncpu 1))
-        (call-leaf vmm_g_barrier io0 io0_addr 3 (+ ncpu 1))))
-    (return 0)))
-
 ;; Records IA32_TSC right before entering KVM_RUN and initializes vstate[10..12).
 (def vmm_g_vcpu_enter ((io0 (slice u8 mut)) (io0_addr i64) (idx i64)) -> i64
   (if (or (= io0_addr 0) (< (len io0) 454656) (< idx 0) (>= idx 8)) (return (call-leaf vmm_err 63 22)))
@@ -2383,68 +2298,6 @@ unexpected exit
     (call-leaf vmm_fx_unlock io0 io0_addr dlock)
     (return 0)))
 
-;; Runs vCPU idx until stop (0), vhost_start needed for device k (100+k, with dev_lock[k] HELD),
-;; fatal exit (>=200), or vmm_err (<0). Handles UK_READY/UK_BOOT and non-start MMIO exits internally!
-(def vmm_g_vcpu_step ((io0 (slice u8 mut)) (io0_addr i64) (idx i64)
-                      (mem (slice u8 mut)) (run (slice u8 mut))
-                      (sb (slice u8 mut)) (vals (slice u8 mut))) -> i64
-  (if (or (= io0_addr 0) (< (len io0) 454656) (< idx 0) (>= idx 8) (< (len sb) 224) (< (len vals) 88))
-    (return (call-leaf vmm_err 63 22)))
-  (let* ((vi i64 (bit-and idx 7))
-         (b0 i64 (+ 280576 (shl vi 12)))
-         (mo i64 (shl vi 6))
-         (vo i64 (shl vi 8))
-         (vfd i64 (load-u64 g_vcpu_meta mo))
-         (vinfo i64 (bit-or (bit-and vfd 0xffffffff)
-                            (bit-or (shl vi 32) (shl (bit-and (load-u64 g_scalars 16) 1) 40)))))
-    (slice-sub vs g_vstate vo 184)
-    (slice-sub rscr io0 (+ b0 2400) 384)
-    (slice-sub line io0 (+ b0 2784) 1024)
-    (while (= 1 1)
-      (let ((rc i64 (call-leaf vmm_sys_vcpu_run_until vinfo run mem g_cli g_dev_meta vs g_fl rscr)))
-        (cond
-          ((or (= rc 2) (= rc 3))
-           (let ((now i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
-             (if (< now 0) (return now))
-             (put-u64! sb 0 vi)
-             (put-u64! sb 8 now)
-             (put-u64! sb 16 (load-u64 g_scalars 56))
-             (put-u64! sb 24 (load-u64 g_vcpu_meta (+ mo 16)))
-             (put-u64! sb 32 (load-u64 g_scalars 64))
-             (put-u64! sb 40 (load-u64 g_scalars 72))
-             (put-u64! sb 48 (load-u64 g_vcpu_meta (+ mo 24)))
-             (put-u64! sb 56 (load-u64 g_vcpu_meta (+ mo 32)))
-             (put-u64! sb 64 (load-u64 g_pf_boot 0))
-             (put-u64! sb 72 (load-u64 g_pf_boot 8))
-             (put-u64! sb 80 (load-u64 g_scalars 80))
-             (put-u64! sb 88 (load-u64 g_tsc (shl vi 5)))
-             (let ((j i64 0))
-               (while (< j 64)
-                 (put-u64! sb (+ 96 j) (load-u64 g_t_vhost j))
-                 (put-u64! sb (+ 160 j) (load-u64 g_t_vjoin j))
-                 (set! j (+ j 8))))
-             (slice-sub ssub sb 0 96)
-             (slice-sub vhsub sb 96 64)
-             (slice-sub vjsub sb 160 64)
-             (let ((er i64 (call-leaf vmm_sys_emit_boot_report line (+ io0_addr (+ b0 2784)) g_cli mem
-                                      (bit-or (load-u64 g_fl 8) (if (= rc 3) 1 0))
-                                      ssub vhsub vjsub vals)))
-               (if (< er 0) (return er)))))
-          ((and (>= rc 100) (< rc 108))
-           (let* ((kk i64 (bit-and (- rc 100) 7))
-                  (dlock i64 (+ 452864 (shl kk 6)))
-                  (bp_off i64 (+ (load-u64 g_fl 8) (shl kk 23))))
-             (if (u> (+ bp_off 4096) (len mem)) (return (call-leaf vmm_err 63 22)))
-             (call-leaf vmm_fx_lock io0 io0_addr dlock)
-             (slice-sub vr g_dev_regs (shl kk 7) 96)
-             (slice-sub bp mem bp_off 4096)
-             (slice-sub mdata run 40 8)
-             (let ((act i64 (call-leaf vmm_mmio_exit vr bp mdata (load-u64 run 32) (at run 52) g_cli -1)))
-               (if (= act 1) (return rc))
-               (call-leaf vmm_fx_unlock io0 io0_addr dlock)
-               (if (< act 0) (return (call-leaf vmm_err 71 0))))))
-          (t (return rc)))))))
-
 ;; Helper copying static g_cli/g_lay/g_vstate into fb (cli@0[608], lay@608[56], ctrs@664[448]).
 (def- vmm_g_copy_finish_state ((fb (slice u8 mut)) (ncpu i64)) -> i64
   (if (< (len fb) 1152) (return -22))
@@ -2477,27 +2330,3 @@ unexpected exit
 (def- vmm_g_finish_teardown ((io0 (slice u8 mut)) (io0_addr i64) (nq i64)) -> i64
   (slice-sub td io0 346368 8)
   (return (call-leaf vmm_sys_vhost_teardown_all g_dev_meta nq td (+ io0_addr 346368))))
-
-;; Post-join shutdown: formats and prints UK_STATS/UK_MEM/UK_HEAP/UK_SPSC_STATS and tears down all vhosts.
-(def vmm_g_finish ((io0 (slice u8 mut)) (io0_addr i64) (io1 (slice u8 mut)) (io1_addr i64)
-                   (pbuf (slice u8 mut)) (pbuf_addr i64) (sc (slice u8 mut)) (fb (slice u8 mut))
-                   (mem (slice u8))) -> i64
-  (if (or (= io0_addr 0) (= io1_addr 0) (= pbuf_addr 0) (< (len io0) 454656) (< (len io1) 450560)
-          (< (len pbuf) 16384) (< (len sc) 392) (< (len fb) 1152))
-    (return (call-leaf vmm_err 63 22)))
-  (let ((ncpu i64 (call-leaf vmm_g_info 0))
-        (nq i64 (call-leaf vmm_g_info 1))
-        (mem_addr i64 (call-leaf vmm_g_info 3)))
-    (if (or (< ncpu 1) (> ncpu 8) (< nq 1) (> nq 8)) (return (call-leaf vmm_err 63 22)))
-    (call-leaf vmm_zero_buf sc)
-    (call-leaf vmm_zero_buf fb)
-    (call-leaf vmm_g_copy_finish_state fb ncpu)
-    (put-u64! sc 0 (+ io0_addr 313344))
-    (put-u64! sc 8 pbuf_addr)
-    (put-u64! sc 16 (+ io0_addr 167984))
-    (put-u64! sc 24 (+ io0_addr 168016))
-    (put-u64! sc 32 mem_addr)
-    (put-u64! sc 40 (+ io1_addr 187264))
-    (let ((pr i64 (call-leaf vmm_g_finish_stats io0 io1 pbuf sc fb mem)))
-      (call-leaf vmm_g_finish_teardown io0 io0_addr nq)
-      (return pr))))

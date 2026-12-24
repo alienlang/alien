@@ -209,15 +209,16 @@
                        "--entry" "uk_main" "--out" elf-out os-obj app-obj)
                  300))))
 
-;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` (`--allow-syscall --allow-static-mut`, strict unpriv MIR + ELF
-;; object verified) and link `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
+;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` + `uk_vmm_main.aln` (`--allow-syscall --allow-static-mut`, strict
+;; unpriv MIR + ELF object verified) and link the boundary shim `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
 (def- build-vmm ((out str) (alien str) (irv str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((leaves-src (cat out "/uk_vmm_leaves_all.aln"))
          (leaves-obj (cat out "/uk_vmm_leaves.o"))
          (leaves-mir (cat out "/uk_vmm_leaves.mir"))
          (leaves-hdr (cat out "/uk_vmm_leaves.h"))
          (_w (write-file leaves-src (cat (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln") "\n"
-                                         (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln")))))
+                                         (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln") "\n"
+                                         (read-file "bench/alien_os/uk_web/uk_vmm_main.aln")))))
     (and (run-ok (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut"
                        "-O2" "--verify-ir" "--file" leaves-src "--out-obj" leaves-obj
                        "--emit-header" leaves-hdr "--emit-mir" leaves-mir)
