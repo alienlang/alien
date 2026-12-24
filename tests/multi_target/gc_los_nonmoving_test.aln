@@ -1643,6 +1643,511 @@
       (print "PASS native (map-keys outer) retains rt_w1s_rem_compact and completes cleanly under GC64K"))
     t))
 
+;; Pure-.aln fixture verifying >= 2 MiB strbuf (old-gen first-2MiB THP), >= 2 MiB LOS major-GC
+;; promotion THP (MAJOR >= 1, PEAK_LOS >= 2 MiB), expanded nursery (>= 2 MiB) THP, and zero byte
+;; corruption across page boundaries.
+(def- src-thp-large-nursery () -> str
+  (cat
+    "(def- mk-chunk ((seed str) (n i64)) -> str\n"
+    "  (if (fx>= (len seed) n) (sub seed 0 n) (mk-chunk (cat seed seed) n)))\n"
+    "(def- fill-sb ((sb !strbuf) (chunk str) (k i64)) -> !strbuf\n"
+    "  (if (fx<= k 0) sb (fill-sb (strbuf-push-str! sb chunk) chunk (fx- k 1))))\n"
+    "(def- stamp-u8 ((v !u8-vec) (i i64) (n i64) (tag i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (stamp-u8 (u8-vec-set v i (fxand (fx+ tag (fxshr i 12)) 255)) (fx+ i 4096) n tag)))\n"
+    "(def- chk-u8 ((v &u8-vec) (i i64) (n i64) (tag i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (u8-vec-ref v i) (fxand (fx+ tag (fxshr i 12)) 255)) (chk-u8 v (fx+ i 4096) n tag) nil)))\n"
+    "(def- chk-sb ((s str) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (byte s i) (fx+ 65 (fxand i 3))) (chk-sb s (fx+ i 4096) n) nil)))\n"
+    "(def- churn-expand ((k i64) (keep (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (fx<= k 0) keep\n"
+    "    (let ((v (stamp-u8 (u8-vec-make 1048576 0) 0 1048576 k)))\n"
+    "      (churn-expand (fx- k 1) (cons v keep)))))\n"
+    "(def- mk-pairs ((n i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx<= n 0) acc (mk-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+    "(def- churn-major ((waves i64) (acc i64)) -> i64\n"
+    "  (if (fx<= waves 0) acc\n"
+    "    (let* ((tmp (u8-vec-make 1572864 (fxand waves 255)))\n"
+    "           (ps (mk-pairs 4000 nil))\n"
+    "           (b (fx+ (u8-vec-ref tmp 1572863) (int (car (car ps))))))\n"
+    "      (churn-major (fx- waves 1) (fx+ acc b)))))\n"
+    "(def- chk-kept ((xs (list u8-vec)) (k i64)) -> bool\n"
+    "  (if (null xs) t (and (chk-u8 (car xs) 0 1048576 k) (chk-kept (cdr xs) (fx+ k 1)))))\n"
+    "(def- smaps-has-hg-p ((s str)) -> bool\n"
+    "  (or (fx>= (string-find s \" hg \" 0) 0) (fx>= (string-find s \" hg\\n\" 0) 0)))\n"
+    "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+    "  (let* ((chunk (mk-chunk \"ABCD\" 4096))\n"
+    "         ((sb !strbuf) (fill-sb (strbuf-new 16777216) chunk 4096))\n"
+    "         (s (strbuf-to-str sb))\n"
+    "         (v4 (stamp-u8 (u8-vec-make 4194304 0) 0 4194304 37))\n"
+    "         (kept (churn-expand 10 nil))\n"
+    "         (ch (churn-major 56 0))\n"
+    "         (hg (smaps-has-hg-p (read-file \"/proc/self/smaps\")))\n"
+    "         (ok (and (fx> ch 0) (fx= (len s) 16777216) (chk-sb s 0 16777216)\n"
+    "                  (chk-u8 v4 0 4194304 37) (chk-kept kept 1))))\n"
+    "    (print (cat (if ok \"THP-OK\" \"THP-FAIL\") \" hg=\" (if hg \"1\" \"0\")))\n"
+    "    (if ok 0 1)))\n"))
+
+;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI demands fail-closed errors instead of skips.
+(def- thp-no-skip-p () -> bool !exec
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Read integer counter k from map m, returning 0 when absent.
+(def- thp-map-i64 ((m map) (k str)) -> i64
+  (let ((v (map-get-or m k 0)))
+    (if (numberp v) (int v) 0)))
+
+;; Increment integer counter k in map m by 1.
+(def- thp-map-inc ((m map) (k str)) -> map
+  (map-put m k (fx+ (thp-map-i64 m k) 1)))
+
+;; Read string value k from map m, returning "" when absent.
+(def- thp-map-str ((m map) (k str)) -> str
+  (let ((v (map-get-or m k "")))
+    (if (stringp v) v "")))
+
+;; Extract the leading PID prefix before `madvise(` or `<... ` on a `strace -f` line (or "" when absent).
+(def- thp-line-pid ((line str)) -> str
+  (let* ((p0 (string-find line "madvise(" 0))
+         (p1 (if (fx>= p0 0) p0 (string-find line "<... " 0))))
+    (if (fx> p1 0) (s/trim (sub line 0 p1)) "")))
+
+;; Reassemble `strace -f` `<unfinished ...>` / `<... madvise resumed>` line pairs per PID in O(N).
+(def- thp-reassemble-loop ((lines (list str)) (pend map) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((ln (car lines))
+           (uf (string-find ln "<unfinished ...>" 0)))
+      (if (fx>= uf 0)
+        (let* ((pid (thp-line-pid ln))
+               (cut (if (and (fx> uf 0) (fx= (byte ln (fx- uf 1)) 32)) (fx- uf 1) uf)))
+          (thp-reassemble-loop (cdr lines) (map-put pend pid (sub ln 0 cut)) acc))
+        (let* ((rtag "<... madvise resumed>")
+               (rs (string-find ln rtag 0)))
+          (if (fx>= rs 0)
+            (let* ((pid (thp-line-pid ln))
+                   (pre (thp-map-str pend pid))
+                   (full (cat pre (sub ln (fx+ rs (len rtag)) (len ln)))))
+              (thp-reassemble-loop (cdr lines) (map-put pend pid "") (cons full acc)))
+            (thp-reassemble-loop (cdr lines) pend (cons ln acc))))))))
+
+;; Split strace text into lines and reassemble any split madvise syscalls in O(N).
+(def- thp-reassemble-lines ((txt str)) -> (list str)
+  (thp-reassemble-loop (s/split-lines txt) (make-map) nil))
+
+;; True when a complete strace line carries `madvise(..., sz-tok, adv-name|adv-num)` returning `= 0`.
+(def- thp-line-adv-ok-p ((line str) (sz-tok str) (adv-name str) (adv-num str)) -> bool
+  (let ((p0 (string-find line "madvise(" 0)))
+    (if (fx< p0 0) nil
+      (let* ((k1 (cat ", " sz-tok ", " adv-name ")"))
+             (k2 (cat ", " sz-tok ", " adv-num ")"))
+             (p1 (string-find line k1 p0))
+             (p2 (if (fx>= p1 0) -1 (string-find line k2 p0)))
+             (rp (cond ((fx>= p1 0) (fx+ p1 (fx- (len k1) 1)))
+                       ((fx>= p2 0) (fx+ p2 (fx- (len k2) 1)))
+                       (t -1))))
+        (and (fx>= rp 0) (equal (s/trim (sub line (fx+ rp 1) (len line))) "= 0"))))))
+
+;; True when any reassembled strace line matches `thp-line-adv-ok-p`.
+(def- thp-lines-have-adv-p ((lines (list str)) (sz-tok str) (adv-name str) (adv-num str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((thp-line-adv-ok-p (car lines) sz-tok adv-name adv-num) t)
+    (t (thp-lines-have-adv-p (cdr lines) sz-tok adv-name adv-num))))
+
+;; True when strace text carries a successful (`= 0`) MADV_HUGEPAGE (14) madvise syscall with size sz-tok.
+(def- line-has-thp-p ((txt str) (sz-tok str)) -> bool
+  (thp-lines-have-adv-p (thp-reassemble-lines txt) sz-tok "MADV_HUGEPAGE" "14"))
+
+;; True when strace text carries a successful (`= 0`) MADV_NOHUGEPAGE (15) madvise syscall with size sz-tok.
+(def- line-has-nohg-p ((txt str) (sz-tok str)) -> bool
+  (thp-lines-have-adv-p (thp-reassemble-lines txt) sz-tok "MADV_NOHUGEPAGE" "15"))
+
+;; Return index of `, MADV_HUGEPAGE)` or `, 14)` after `madvise(` on line, or -1 if not a THP line.
+(def- thp-line-adv-start ((line str)) -> i64
+  (let ((p0 (string-find line "madvise(" 0)))
+    (if (fx< p0 0) -1
+      (let ((p1 (string-find line ", MADV_HUGEPAGE)" p0)))
+        (if (fx>= p1 0) p1 (string-find line ", 14)" p0))))))
+
+;; True when a MADV_HUGEPAGE strace line returned `= 0` (not EINVAL/-1).
+(def- thp-line-ok-p ((line str) (en i64)) -> bool
+  (let ((rp (string-find line ")" en)))
+    (and (fx>= rp 0) (equal (s/trim (sub line (fx+ rp 1) (len line))) "= 0"))))
+
+;; Extract the size token from an `"addr, len"` span, or "" when malformed.
+(def- thp-span-sz ((sp str)) -> str
+  (let ((c (string-find sp ", " 0)))
+    (if (fx>= c 0) (s/trim (sub sp (fx+ c 2) (len sp))) "")))
+
+;; O(N) map-backed scan of reassembled strace lines collecting exact per-PID, per-size,
+;; duplicate-span, and success/failure counts for MADV_HUGEPAGE (14) syscalls.
+(def- thp-scan-loop ((lines (list str)) (main-pid str) (pids map) (spans map) (st map)) -> map
+  (if (null lines)
+    (map-put st "pids" (map-len pids))
+    (let* ((ln (car lines))
+           (en (thp-line-adv-start ln)))
+      (if (fx< en 0)
+        (thp-scan-loop (cdr lines) main-pid pids spans st)
+        (let* ((p0 (string-find ln "madvise(" 0))
+               (sp (sub ln (fx+ p0 8) en))
+               (sz (thp-span-sz sp))
+               (pid (thp-line-pid ln))
+               (mpid (if (fx> (len main-pid) 0) main-pid pid))
+               (ok (thp-line-ok-p ln en))
+               (is-dup (and (fx> (len sp) 0) (map-has spans sp)))
+               (spans2 (if (or (fx= (len sp) 0) is-dup) spans (map-put spans sp 1)))
+               (st0 (if is-dup (thp-map-inc st "dups") st)))
+          (if (not ok)
+            (thp-scan-loop (cdr lines) mpid pids spans2 (thp-map-inc st0 "fail"))
+            (let* ((pids2 (if (fx= (len pid) 0) pids (map-put pids pid 1)))
+                   (st1 (thp-map-inc st0 "ok"))
+                   (st2 (if (fx> (len sz) 0) (thp-map-inc st1 (cat "sz:" sz)) st1))
+                   (is-main (or (fx= (len mpid) 0) (equal pid mpid)))
+                   (st3 (if is-main (thp-map-inc st2 "main") st2))
+                   (st4 (if (and is-main (fx> (len sz) 0)) (thp-map-inc st3 (cat "msz:" sz)) st3)))
+              (thp-scan-loop (cdr lines) mpid pids2 spans2 st4))))))))
+
+;; Scan strace text in O(N) time and return a map of MADV_HUGEPAGE counts ("ok", "fail",
+;; "main", "pids", "dups", "sz:<bytes>", "msz:<bytes>").
+(def- thp-scan-log ((txt str)) -> map
+  (thp-scan-loop (thp-reassemble-lines txt) "" (make-map) (make-map) (make-map)))
+
+;; True when a 2-worker pmap-order trace has exact 1 successful (= 0) MADV_HUGEPAGE hint per
+;; eligible mapping: 6 main-thread calls (1 main nursery + 1 62MiB main old-gen + 2 16MiB pool
+;; nurseries + 2 6MiB perm/L0-scratch old-gen) + 1 worker 6MiB old-gen = 7 total, 0 failures, 0 dups.
+(def- thp-pmap-order-ok-p ((s map)) -> bool
+  (let ((ok (thp-map-i64 s "ok"))
+        (fail (thp-map-i64 s "fail"))
+        (main (thp-map-i64 s "main"))
+        (pids (thp-map-i64 s "pids"))
+        (dups (thp-map-i64 s "dups"))
+        (m-nur (fx+ (thp-map-i64 s "msz:266338304")
+                    (fx+ (thp-map-i64 s "msz:132120576") (thp-map-i64 s "msz:31457280"))))
+        (m-old (thp-map-i64 s "msz:65011712"))
+        (m-pwn (fx+ (thp-map-i64 s "msz:16777216") (thp-map-i64 s "msz:14680064")))
+        (m-6m (thp-map-i64 s "msz:6291456"))
+        (a-6m (thp-map-i64 s "sz:6291456")))
+    (and (fx= fail 0) (fx= dups 0) (fx= ok 7) (fx= main 6) (fx= pids 2)
+         (fx= m-nur 1) (fx= m-old 1) (fx= m-pwn 2) (fx= m-6m 2) (fx= a-6m 3))))
+
+;; Pure-.aln 50-iteration temporary 5 MiB u8-vec loop pinning 0 repeated MADV_HUGEPAGE calls.
+(def- src-thp-temp-loop () -> str
+  (cat
+    "(def- loop50 ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* (((v !u8-vec) (u8-vec-make 5242880 (fxand n 255)))\n"
+    "           (b (u8-vec-ref v 5242879)))\n"
+    "      (loop50 (fx- n 1) (fx+ acc b)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (str (loop50 50 0)))\n"
+    "  0)\n"))
+
+;; Pure-.aln 64-task pmap with 4 MiB strbuf per task pinning 0 worker-thread MADV_HUGEPAGE calls
+;; while witnessing real multi-worker OS thread participation via /proc/self/task/*/schedstat.
+(def- src-thp-pmap-64 () -> str
+  (cat
+    "(def- mk-chunk ((seed str) (n i64)) -> str\n"
+    "  (if (fx>= (len seed) n) (sub seed 0 n) (mk-chunk (cat seed seed) n)))\n"
+    "(def- fill-sb ((sb !strbuf) (chunk str) (k i64)) -> !strbuf\n"
+    "  (if (fx<= k 0) sb (fill-sb (strbuf-push-str! sb chunk) chunk (fx- k 1))))\n"
+    "(def- mk-tasks ((n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= n 0) acc (mk-tasks (fx- n 1) (cons n acc))))\n"
+    "(def- sum-list ((xs (list i64)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))\n"
+    "(def- scan-threads ((names (list str)) (thr i64) (busy i64) (rd i64)) -> (list i64) !fs-ro\n"
+    "  (if (null names) (list thr busy rd)\n"
+    "    (let ((nm (car names)))\n"
+    "      (if (or (equal nm \".\") (equal nm \"..\"))\n"
+    "        (scan-threads (cdr names) thr busy rd)\n"
+    "        (let* ((p (cat \"/proc/self/task/\" nm \"/schedstat\"))\n"
+    "               (s (if (null (sys-stat p)) \"\" (read-file p)))\n"
+    "               (sp (string-find s \" \" 0))\n"
+    "               (ns (if (fx> sp 0) (int (sub s 0 sp)) 0)))\n"
+    "          (scan-threads (cdr names) (fx+ thr 1)\n"
+    "                        (if (fx> ns 250000) (fx+ busy 1) busy)\n"
+    "                        (if (fx> sp 0) (fx+ rd 1) rd)))))))\n"
+    "(def xa-cli-main () -> i64 (!io !actors !fs-ro)\n"
+    "  (let* ((chunk (mk-chunk \"ABCD\" 4096))\n"
+    "         (tasks (mk-tasks 64 nil))\n"
+    "         (res (pmap (lambda ((i i64)) -> i64\n"
+    "                      (let* (((sb !strbuf) (fill-sb (strbuf-new 4194304) chunk 1024))\n"
+    "                             (s (strbuf-to-str sb)))\n"
+    "                        (fx+ i (len s))))\n"
+    "                    tasks))\n"
+    "         (tb (scan-threads (sys-readdir \"/proc/self/task\") 0 0 0))\n"
+    "         (tot (sum-list res 0))\n"
+    "         (want (fx+ 2080 (fx* 64 4194304))))\n"
+    "    (print (cat \"PMAP64 len=\" (str (len res)) \" threads=\" (str (nth 0 tb))\n"
+    "                \" busy=\" (str (nth 1 tb)) \" rd=\" (str (nth 2 tb))))\n"
+    "    (if (and (fx= (len res) 64) (fx= tot want)) 0 1)))\n"))
+
+;; Pure-.aln Case A (pmap before main GC) / Case B (main GC before pmap) map-time THP witness.
+(def- src-thp-pmap-order () -> str
+  (cat
+    "(def- mk-list ((n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+    "(def- churn ((k i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx<= k 0) acc (churn (fx- k 1) (cons (u8-vec-make 65536 (fxand k 255)) acc))))\n"
+    "(def- smaps-62m-hg-p ((s str)) -> bool\n"
+    "  (let ((p (string-find s \"Size:              63488 kB\" 0)))\n"
+    "    (if (fx< p 0) nil\n"
+    "      (let* ((vm (string-find s \"VmFlags:\" p))\n"
+    "             (nl (if (fx>= vm 0) (string-find s \"\\n\" vm) -1)))\n"
+    "        (and (fx>= vm 0) (fx> nl vm) (fx>= (string-find (sub s vm nl) \" hg\" 0) 0))))))\n"
+    "(def xa-cli-main () -> i64 (!io !actors !fs-ro)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (mode (if (null args) \"a\" (car args))))\n"
+    "    (if (equal mode \"a\")\n"
+    "      (let* ((r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil)))\n"
+    "             (kept (churn 40 nil))\n"
+    "             (hg (smaps-62m-hg-p (read-file \"/proc/self/smaps\"))))\n"
+    "        (print (cat \"CASE-A \" (str (len r)) \" \" (str (len kept)) \" hg62m=\" (if hg \"1\" \"0\")))\n"
+    "        (if (and (fx= (len r) 8) (fx= (len kept) 40) hg) 0 1))\n"
+    "      (let* ((kept (churn 40 nil))\n"
+    "             (r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil))))\n"
+    "        (print (cat \"CASE-B \" (str (len kept)) \" \" (str (len r))))\n"
+    "        (if (and (fx= (len kept) 40) (fx= (len r) 8)) 0 1)))))\n"))
+
+;; Verify map-time old-gen THP hints across both pmap-before-GC (Case A) and GC-before-pmap (Case B)
+;; requiring exact 1 successful (= 0) MADV_HUGEPAGE hint per eligible mapping (6 main + 1 worker = 7,
+;; all 3 6MiB mappings hinted, 0 failures, 0 dups) and /proc/self/smaps hg on main's 62 MiB VMA.
+(def- run-thp-pmap-order-check ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "thp_pmap_ord.aln"))
+         (bin (sh/path-join td "thp_pmap_ord"))
+         (la (sh/path-join td "thp_case_a.log"))
+         (lb (sh/path-join td "thp_case_b.log")))
+    (write-file src (src-thp-pmap-order))
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,actors,fs-ro" "--file" src "--bin" bin)
+            "compile thp_pmap_order")
+    (let* ((ra (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2"
+                                st "-f" "-e" "trace=madvise" "-o" la bin "--" "a")))
+           (ta (if (fx= (nth 0 ra) 0) (read-file la) ""))
+           (sa (thp-scan-log ta))
+           (rb (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2"
+                                st "-f" "-e" "trace=madvise" "-o" lb bin "--" "b")))
+           (tb (if (fx= (nth 0 rb) 0) (read-file lb) ""))
+           (sb (thp-scan-log tb)))
+      (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "CASE-A 8 40 hg62m=1")
+                    (thp-pmap-order-ok-p sa)))
+        (error (cat "thp_pmap_order Case A regression: rc=" (str (nth 0 ra))
+                    " out=" (first-line (nth 1 ra)) " ok=" (str (thp-map-i64 sa "ok"))
+                    " fail=" (str (thp-map-i64 sa "fail")) " main=" (str (thp-map-i64 sa "main"))
+                    " pids=" (str (thp-map-i64 sa "pids")) " dups=" (str (thp-map-i64 sa "dups"))
+                    " sz6m=" (str (thp-map-i64 sa "sz:6291456"))
+                    " msz6m=" (str (thp-map-i64 sa "msz:6291456")) "\n" ta)) t)
+      (if (not (and (fx= (nth 0 rb) 0) (equal (first-line (nth 1 rb)) "CASE-B 40 8")
+                    (thp-pmap-order-ok-p sb)))
+        (error (cat "thp_pmap_order Case B regression: rc=" (str (nth 0 rb))
+                    " out=" (first-line (nth 1 rb)) " ok=" (str (thp-map-i64 sb "ok"))
+                    " fail=" (str (thp-map-i64 sb "fail")) " main=" (str (thp-map-i64 sb "main"))
+                    " pids=" (str (thp-map-i64 sb "pids")) " dups=" (str (thp-map-i64 sb "dups"))
+                    " sz6m=" (str (thp-map-i64 sb "sz:6291456"))
+                    " msz6m=" (str (thp-map-i64 sb "msz:6291456")) "\n" tb)) t)
+      (print "PASS thp_pmap_order (Case A + Case B: exact 6 main + 1 worker = 7 ok, 3x6MiB, fail=0, dups=0, hg62m=1)")))
+  t)
+
+;; Build a compact fixture with ~1.54 MiB init prefix (60 x 3200-elem quoted vecs) to pin rt_w2s_thp_advise.
+(def- thp-nohg-defs ((i i64) (vlit str) (acc (list str))) -> str
+  (if (fx<= i 0) (s/join-nonempty (reverse acc) "\n")
+    (thp-nohg-defs (fx- i 1) vlit (cons (cat "(def- q" (str i) " () -> any " vlit ")") acc))))
+
+;; Build sum calls across q1..qN so tree-shaker retains every quoted vector in xa_init_program.
+(def- thp-nohg-calls ((i i64) (acc (list str))) -> str
+  (if (fx<= i 0) (s/join-nonempty (reverse acc) " ")
+    (thp-nohg-calls (fx- i 1) (cons (cat "(vec-len (q" (str i) "))") acc))))
+
+;; Compact pins covering rt_w2s_thp_advise (MADV_NOHUGEPAGE), rt_w1s_read_stream (>= 2 MiB pipe THP),
+;; and rt_w1s_map_nursery plain-mmap fallback (31457280 B under tight RLIMIT_AS with valid stdin).
+(def- run-thp-edge-pins ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((nsrc (sh/path-join td "thp_nohg.aln"))
+         (nbin (sh/path-join td "thp_nohg"))
+         (nlog (sh/path-join td "thp_nohg.log"))
+         (ssrc (sh/path-join td "thp_stream.aln"))
+         (sbin (sh/path-join td "thp_stream"))
+         (sdat (sh/path-join td "thp_stream.dat"))
+         (slog (sh/path-join td "thp_stream.log"))
+         (mlog (sh/path-join td "thp_map_fb.log"))
+         (vlit (cat "#(" (s/repeat "1 " 3200) ")")))
+    (write-file nsrc
+      (cat (thp-nohg-defs 60 vlit nil) "\n"
+           "(def- churn ((k i64) (acc i64)) -> i64\n"
+           "  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-make 65536 1) 0)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (fx+ (+ 0 " (thp-nohg-calls 60 nil) ") (churn 30 0)))) 0)\n"))
+    (write-file ssrc
+      (cat "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (let ((s (read-file \"/dev/stdin\")))\n"
+           "    (print (str (len s))) (if (fx= (len s) 2621440) 0 1)))\n"))
+    (write-file sdat (s/repeat "A" 2621440))
+    (run-ok (list "./build/alien" "-O1" "--file" nsrc "--bin" nbin) "compile thp_nohg")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,fs-ro" "--file" ssrc "--bin" sbin) "compile thp_stream")
+    (let* ((rn (exec-argv (list st "-e" "trace=madvise" "-o" nlog nbin)))
+           (nt (if (fx= (nth 0 rn) 0) (read-file nlog) ""))
+           (rs (exec-argv (list "/bin/sh" "-c" "cat \"$1\" | \"$2\" -e trace=madvise -o \"$3\" \"$4\""
+                                "_" sdat st slog sbin)))
+           (stx (if (fx= (nth 0 rs) 0) (read-file slog) ""))
+           (rm (exec-argv (list "/bin/sh" "-c" "ulimit -v 1048576 && \"$1\" -e trace=madvise -o \"$2\" \"$3\" < \"$4\""
+                                "_" st mlog sbin sdat)))
+           (mt (if (fx= (nth 0 rm) 0) (read-file mlog) "")))
+      (if (not (and (fx= (nth 0 rn) 0) (equal (first-line (nth 1 rn)) "192030")
+                    (line-has-nohg-p nt "2097152")))
+        (error (cat "thp_nohg rt_w2s_thp_advise MADV_NOHUGEPAGE regression: rc=" (str (nth 0 rn))
+                    " out=" (first-line (nth 1 rn)) "\n" nt)) t)
+      (if (not (and (fx= (nth 0 rs) 0) (equal (first-line (nth 1 rs)) "2621440")
+                    (line-has-thp-p stx "2097152") (line-has-thp-p stx "4194304")))
+        (error (cat "thp_stream rt_w1s_read_stream MADV_HUGEPAGE regression: rc=" (str (nth 0 rs))
+                    " out=" (first-line (nth 1 rs)) "\n" stx)) t)
+      (if (not (and (fx= (nth 0 rm) 0) (equal (nth 1 rm) "2621440\n")
+                    (line-has-thp-p mt "31457280")))
+        (error (cat "thp_map_nursery plain-mmap fallback (31457280) regression: rc=" (str (nth 0 rm))
+                    " out=" (nth 1 rm) "\n" mt)) t)
+      (print "PASS thp_edge_pins (rt_w2s_thp_advise MADV_NOHUGEPAGE + rt_w1s_read_stream 2/4MiB + map_nursery 30MiB rc=0)")))
+  t)
+
+;; Negative/scaling strace checks pinning 0 redundant MADV_HUGEPAGE calls across repeated
+;; temporary 5 MiB lifts and 64 parallel pool tasks at explicit 4 workers (zero worker contention).
+(def- run-thp-scaling-check ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((lsrc (sh/path-join td "thp_temp50.aln"))
+         (lbin (sh/path-join td "thp_temp50"))
+         (llog (sh/path-join td "thp_temp50.log"))
+         (psrc (sh/path-join td "thp_pmap64.aln"))
+         (pbin (sh/path-join td "thp_pmap64"))
+         (plog (sh/path-join td "thp_pmap64.log")))
+    (write-file lsrc (src-thp-temp-loop))
+    (write-file psrc (src-thp-pmap-64))
+    (run-ok (list "./build/alien" "-O2" "--file" lsrc "--bin" lbin) "compile thp_temp50")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,actors,fs-ro" "--file" psrc "--bin" pbin) "compile thp_pmap64")
+    (let* ((rl (exec-argv (list st "-f" "-e" "trace=madvise" "-o" llog lbin)))
+           (lt (if (fx= (nth 0 rl) 0) (read-file llog) ""))
+           (ls (thp-scan-log lt))
+           (lcnt (thp-map-i64 ls "ok")) (lfail (thp-map-i64 ls "fail")) (ldup (thp-map-i64 ls "dups")))
+      (if (not (and (fx= (nth 0 rl) 0) (equal (first-line (nth 1 rl)) "1275")
+                    (fx= lfail 0) (fx>= lcnt 1) (fx<= lcnt 4) (fx= ldup 0)))
+        (error (cat "thp_temp50 redundant MADV_HUGEPAGE regression: rc=" (str (nth 0 rl))
+                    " out=" (first-line (nth 1 rl)) " ok=" (str lcnt) " fail=" (str lfail)
+                    " dups=" (str ldup) "\n" lt)) t)
+      (let* ((rp (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                  st "-f" "-e" "trace=madvise" "-o" plog pbin)))
+             (pout (first-line (nth 1 rp)))
+             (plen (parse-kv-int pout "len="))
+             (pthr (parse-kv-int pout "threads="))
+             (pbusy (parse-kv-int pout "busy="))
+             (prd (parse-kv-int pout "rd="))
+             (pt (if (fx= (nth 0 rp) 0) (read-file plog) ""))
+             (ps (thp-scan-log pt))
+             (pcnt (thp-map-i64 ps "ok")) (pfail (thp-map-i64 ps "fail"))
+             (ppids (thp-map-i64 ps "pids")) (pdup (thp-map-i64 ps "dups")))
+        (if (not (and (fx= (nth 0 rp) 0) (fx= plen 64)
+                      (fx>= pthr 2) (or (and (not (thp-no-skip-p)) (fx= prd 0)) (and (fx>= prd 2) (fx>= pbusy 2)))
+                      (fx= pfail 0) (fx>= pcnt 4) (fx<= pcnt 24) (fx= ppids 1) (fx= pdup 0)))
+          (error (cat "thp_pmap64 worker MADV_HUGEPAGE contention regression: rc=" (str (nth 0 rp))
+                      " out=" pout " ok=" (str pcnt) " fail=" (str pfail)
+                      " pids=" (str ppids) " dups=" (str pdup) "\n" pt)) t)
+        (print (cat "PASS thp_scaling (50x5MiB MADV_HUGEPAGE=" (str lcnt) " dups=0; 64-task pmap threads="
+                    (str pthr) " busy=" (str pbusy) " rd=" (str prd) " MADV_HUGEPAGE=" (str pcnt)
+                    " pids=" (str ppids) " dups=0)")))))
+  t)
+
+;; Read a single numeric counter from /proc/vmstat (returns -1 when unavailable).
+(def- read-vmstat-u64 ((key str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/vmstat")))))
+    (if (not (eq (at r 0) 'ok)) -1
+      (let* ((s (at r 1))
+             (pat (cat key " "))
+             (p (string-find s pat 0)))
+        (if (fx< p 0) -1
+          (let* ((st (fx+ p (len pat)))
+                 (nl (string-find s "\n" st))
+                 (en (if (fx< nl 0) (len s) nl))
+                 (v (s/parse-uint (s/trim (sub s st en)))))
+            (if (numberp v) v -1)))))))
+
+;; Verify >= 2 MiB large allocations and expanded nurseries: x64 -O1/-O2/GC64K, AArch64 QEMU,
+;; MAJOR >= 1 & PEAK_LOS >= 2 MiB, mutant-killing whole old-gen (pfree + rt_old_alloc) & promoted LOS
+;; MADV_HUGEPAGE syscalls, pmap Case A/B order, edge pins, scaling, fail-closed ALIEN_NO_SKIP=1, and ru_minflt.
+(def- run-thp-large-nursery-check ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((tsrc (sh/path-join td "thp_large_nur.aln"))
+         (bo1 (sh/path-join td "thp_o1"))
+         (bo2 (sh/path-join td "thp_o2"))
+         (ba64 (sh/path-join td "thp_a64"))
+         (slog (sh/path-join td "thp_strace.log"))
+         (glog (sh/path-join td "thp_gc64k_strace.log"))
+         (strict (thp-no-skip-p))
+         (qemu (or (sh/find-qemu-aarch64) (sh/which "qemu-aarch64")))
+         (st (sh/which "strace"))
+         (tm (if (sh/exec-p "/usr/bin/time") "/usr/bin/time" nil)))
+    (write-file tsrc (src-thp-large-nursery))
+    (run-ok (list "./build/alien" "-O1" "--caps" "io,fs-ro" "--verify-ir" "--file" tsrc "--bin" bo1)
+            "compile thp_large_nursery -O1")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,fs-ro" "--verify-ir" "--file" tsrc "--bin" bo2)
+            "compile thp_large_nursery -O2")
+    (run-ok (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" "io,fs-ro" "--file" tsrc "--bin" ba64)
+            "compile thp_large_nursery aarch64-linux")
+    (let* ((r1 (run-ok (list bo1) "run thp_large_nursery -O1"))
+           (r2 (run-ok (list bo2) "run thp_large_nursery -O2"))
+           (rg (run-ok (list bo2 "--gc-size" "65536") "run thp_large_nursery GC64K")))
+      (if (not (and (equal (first-line r1) "THP-OK hg=1")
+                    (equal (first-line r2) "THP-OK hg=1")
+                    (equal (first-line rg) "THP-OK hg=1")))
+        (error (cat "thp_large_nursery output mismatch: o1=" (first-line r1)
+                    " o2=" (first-line r2) " gc64k=" (first-line rg))) t))
+    (if (null qemu)
+      (if strict (error "thp_large_nursery: qemu-aarch64 missing under ALIEN_NO_SKIP=1")
+        (print "[SKIP] thp_large_nursery aarch64 QEMU: qemu-aarch64 not found"))
+      (let ((ra (run-ok (list qemu ba64) "run thp_large_nursery aarch64 QEMU")))
+        (if (not (s/starts-with (first-line ra) "THP-OK"))
+          (error (cat "thp_large_nursery aarch64 mismatch: " (first-line ra))) t)))
+    (if (null st)
+      (if strict (error "thp_large_nursery: strace missing under ALIEN_NO_SKIP=1")
+        (print "[SKIP] thp_large_nursery strace: strace not found"))
+      (let* ((rs (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" st "-e" "trace=madvise" "-o" slog bo2)))
+             (gtxt (cat (nth 1 rs) "\n" (nth 2 rs)))
+             (maj (parse-kv-int gtxt "MAJOR="))
+             (plos (parse-kv-int gtxt "PEAK_LOS="))
+             (log (if (fx= (nth 0 rs) 0) (read-file slog) ""))
+             (rgs (exec-argv (list st "-e" "trace=madvise" "-o" glog bo2 "--gc-size" "65536")))
+             (glog-t (if (fx= (nth 0 rgs) 0) (read-file glog) "")))
+        (if (not (and (fx= (nth 0 rs) 0) (fx>= maj 1) (fx>= plos 2097152)))
+          (error (cat "thp_large_nursery failed to exercise LOS promotion: rc=" (str (nth 0 rs))
+                      " MAJOR=" (str maj) " PEAK_LOS=" (str plos) "\n" gtxt)) t)
+        (if (not (line-has-thp-p log "67108864"))
+          (error (cat "thp_large_nursery missing full 64MiB old-gen MADV_HUGEPAGE (67108864):\n" log)) t)
+        (if (not (line-has-thp-p log "4194304"))
+          (error (cat "thp_large_nursery missing promoted 4MiB LOS MADV_HUGEPAGE (4194304):\n" log)) t)
+        (if (not (and (fx= (nth 0 rgs) 0) (line-has-thp-p glog-t "16781312")))
+          (error (cat "thp_large_nursery GC64K missing full rt_old_alloc MADV_HUGEPAGE (16781312):\n" glog-t)) t)
+        (print (cat "PASS thp_strace (MAJOR=" (str maj) " PEAK_LOS=" (str plos)
+                    "B, pfree 64MiB + rt_old_alloc 16MiB + LOS 4MiB MADV_HUGEPAGE verified)"))
+        (run-thp-scaling-check td st)
+        (run-thp-pmap-order-check td st)
+        (run-thp-edge-pins td st)))
+    (let* ((en-r (xa-try (lambda () (read-file "/sys/kernel/mm/transparent_hugepage/enabled"))))
+           (st-r (xa-try (lambda () (read-file "/proc/self/status"))))
+           (en (if (eq (at en-r 0) 'ok) (at en-r 1) ""))
+           (ps (if (eq (at st-r 0) 'ok) (at st-r 1) ""))
+           (thp-on (and (fx< (string-find en "[never]" 0) 0)
+                        (fx>= (string-find ps "THP_enabled:\t1" 0) 0))))
+      (if (and thp-on (not (null tm)))
+        (let* ((fb0 (read-vmstat-u64 "thp_fault_fallback"))
+               (rt (exec-argv (list tm "-f" "%R" bo2)))
+               (fb1 (read-vmstat-u64 "thp_fault_fallback"))
+               (mfo (s/parse-uint (s/trim (nth 2 rt))))
+               (mf (if (numberp mfo) mfo -1)))
+          (if (not (and (fx= (nth 0 rt) 0) (fx> mf 0)))
+            (error (cat "thp_large_nursery time probe failed: mf=" (str mf))) t)
+          (if (and (fx>= fb0 0) (fx= fb0 fb1) (fx>= mf 2500))
+            (error (cat "thp_large_nursery ru_minflt too high with 0 kernel THP fallbacks: " (str mf))) t)
+          (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE, active THP ru_minflt="
+                      (str mf) " fb_delta=" (str (if (fx>= fb0 0) (fx- fb1 fb0) -1)) ")")))
+        (print "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE + smaps hg=1 verified; host THP inactive in subshell)")))
+    t))
+
 ;; Entry point running the full non-moving LOS and ACR sizing multi-target torture suite.
 (def xa-cli-main () (!io !fs !exec !try)
   (sh/with-temp-dir "gc-los-nonmoving"
@@ -1656,5 +2161,6 @@
           (run-lib-slab-teardown td)
           (run-arena-los-writable-budget td)
           (run-wasm-lib-oom-and-mapkeys-check td)
+          (run-thp-large-nursery-check td)
           (print "PASS gc_los_nonmoving_test (all targets)")
           0)))))

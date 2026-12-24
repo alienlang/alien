@@ -406,25 +406,35 @@
           (if (or (!= (sys prlimit64 0 res 0 (ptr->i64 rl)) 0) (u< (load i64 rl 0) need)) (ret 0))
           (set! res (if (== res 9) 2 0)))
         (ret 1)))
-    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE, 14) on [base + skip, base + sz) when skip >= 0, or on Linux
-    ;; x86-64 commit pages in one batched syscall via MADV_POPULATE_WRITE (23) on [base, base + sz) when skip < 0. Skips
-    ;; non-Linux targets, Tier-1 sandboxes (sandbox == 2), ACR green-actor/main TCs (TC+122888/123000 != 0), and
-    ;; --sandbox-worker processes (rt_opt_sbworker != 0).
+    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE, 14) on [base + skip, base + sz) when skip >= 0, commit pages
+    ;; via MADV_POPULATE_WRITE (23) on Linux x86-64 when skip == -1, or issue madvise(..., -skip) on [base, base + sz)
+    ;; when skip < -1 (e.g. -15 -> MADV_NOHUGEPAGE). Skips non-Linux targets, Tier-1 sandboxes (sandbox == 2),
+    ;; ACR green-actor/main TCs (TC+122888/123000 != 0), and --sandbox-worker processes (rt_opt_sbworker != 0).
     (routine "rt_w1s_thp_hint" ((base i64) (sz i64) (skip i64)) -> ()
       (attrs noguard)
       (impl
         (linux-kernel
-          (let* ((ta ptr (i64->ptr (+ (tc-load base) 122880)))
-                 (pop b1 (< skip 0))
-                 (sk i64 (select pop 0 skip)))
-            (impl
-              (x86-64 (progn))
-              (portable (if pop (ret))))
-            (if (and (u> sz sk) (or (not pop) (u<= sz 71307264)) (!= (tc-load sandbox) 2)
-                     (== (or (load i64 ta 8)
-                             (or (load i64 ta 120)
-                                 (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
-              (sys-void madvise (+ base sk) (- sz sk) (select pop 23 14)))))
+          (impl
+            (x86-64
+              (let* ((ta ptr (i64->ptr (+ (tc-load base) 122880)))
+                     (neg b1 (< skip 0))
+                     (sk i64 (select neg 0 skip))
+                     (adv i64 (select neg (- 0 skip) 14)))
+                (if (and (u> sz sk) (or (!= skip -1) (u<= sz 71307264)) (!= (tc-load sandbox) 2)
+                         (== (or (load i64 ta 8)
+                                 (or (load i64 ta 120)
+                                     (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
+                  (sys-void madvise (+ base sk) (- sz sk) (select (== skip -1) 23 adv)))))
+            (portable
+              (if (!= skip -1)
+                (let ((adv i64 14))
+                  (if (< skip 0) (progn (set! adv (- 0 skip)) (set! skip 0)))
+                  (if (and (u> sz skip) (!= (tc-load sandbox) 2))
+                    (let ((ta ptr (i64->ptr (+ (tc-load base) 122880))))
+                      (if (== (or (load i64 ta 8)
+                                  (or (load i64 ta 120)
+                                      (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0)
+                        (sys-void madvise (+ base skip) (- sz skip) adv)))))))))
         (portable (ret))))
     ;; Demand-driven 2 MiB virgin old-gen write-populate step on main thread (returns next watermark or -1 at `oe`).
     (routine "rt_w1s_old_pf_step" ((tp i64) (oe i64)) -> (i64)
@@ -443,32 +453,38 @@
                   (ret (if (u>= nxt oe) -1 nxt)))))
             (portable (ret -1))))
         (portable (ret -1))))
-    ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + sz) that collections fill front to back (an
-    ;; old generation or a major GC to-space): a worker thread's region from 16 MiB up is hinted whole (pool scratch
-    ;; heaps refill from their base on every job), any other only past its first 2 MiB, so a small promotion (a short
-    ;; program, an actor) keeps small pages and its footprint.
+    ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + (sz & -4)) that collections fill front to
+    ;; back (an old generation or a major GC to-space): bit 1 of sz (set by rt_w1s_old_try_init for >= 2 MiB large
+    ;; allocs) or a worker thread's region from 16 MiB up hints whole (skip = 0); any other skips its first 2 MiB.
     (routine "rt_w1s_thp_hint_heap" ((base i64) (sz i64)) -> ()
       (attrs noguard)
-      (tailcall "rt_w1s_thp_hint" base sz (if (and (u>= sz 16777216) (!= (tc-load non-main) 0)) 0 2097152)))
+      (impl
+        (linux-kernel
+          (let ((sk i64 (if (or (!= (and sz 2) 0) (and (u>= sz 16777216) (!= (tc-load non-main) 0))) 0 2097152)))
+            (tailcall "rt_w1s_thp_hint" base (and sz -4) sk)))
+        (portable (ret))))
     ;; Map the main-thread nursery of sz bytes (from rt_w1s_init_heap, before any allocation); returns its base or a
     ;; negative errno. It is placed at the base of an 8*sz (or 4*sz fallback) MAP_NORESERVE reservation recorded in
     ;; rt_nur_rsv_base/end when RLIMIT_AS (9) and RLIMIT_DATA (2) are unlimited or at least 16*rsz (e.g. >= 4 GiB for
     ;; 256 MiB, >= 2 GiB for 128 MiB; tight caps and --sandbox-worker keep just the nursery, with no growth).
     (routine "rt_w1s_map_nursery" ((sz i64)) -> (i64)
       (attrs noguard)
-      (if (and (> sz 0) (u<= sz 1073741824) (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
-        (let ((rsz i64 (shl sz 3)))
-          (while (> rsz (shl sz 1))
-            (if (!= (call "rt_w1s_rlim_ge2" (shl rsz 4)) 0)
-              (let ((m i64 (sys mmap 0 rsz 3 16418 -1 0)))
-                (if (> m 0)
-                  (progn
-                    ;; The first 2 MiB stay on small pages, so tiny programs fault in no more than they touch.
-                    (call-void "rt_w1s_thp_hint" m rsz 2097152) (store i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0 m)
-                    (store i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0 (+ m rsz))
-                    (ret m)))))
-            (set! rsz (shr rsz 1)))))
-      (ret (sys mmap 0 sz 3 34 -1 0)))
+      (let ((m i64 0) (hsz i64 sz))
+        (if (and (> sz 0) (u<= sz 1073741824) (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+          (let ((rsz i64 (shl sz 3)))
+            (while (> rsz (shl sz 1))
+              (if (!= (call "rt_w1s_rlim_ge2" (shl rsz 4)) 0)
+                (let ((rm i64 (sys mmap 0 rsz 3 16418 -1 0)))
+                  (if (> rm 0)
+                    (progn
+                      (store i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0 rm)
+                      (store i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0 (+ rm rsz))
+                      (set! m rm) (set! hsz rsz) (break)))))
+              (set! rsz (shr rsz 1)))))
+        (if (== m 0) (set! m (sys mmap 0 sz 3 34 -1 0)))
+        ;; The first 2 MiB stay on small pages, so tiny programs fault in no more than they touch.
+        (impl (linux-kernel (if (> m 0) (call-void "rt_w1s_thp_hint" m hsz 2097152))) (portable (progn)))
+        (ret m)))
     ;; Main-thread heap setup for _start (before the stack limit is set and before any allocation or interning): seeds
     ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 65536-bucket symbol table plus its
     ;; 8 KiB young-symbol bitmap (demand-zero, its address in rt_sym_buckets), then maps the nursery of sz bytes
@@ -615,20 +631,30 @@
 ;; Part 4 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-04 ()
   '(
+    ;; Map and install an initial old-gen of (isz & -4) bytes (draining rt_slab_pool on Linux ENOMEM) and apply the
+    ;; heap THP hint once at map time. Bit 1 (2): hint whole region (skip = 0) for >= 2 MiB large allocs.
+    ;; Bit 0 (1): called from rt_gc_run init-old (clamp sz to mcap; preserve any staged nursery in old-alt).
+    ;; Returns the mapped base (> 0) on success, or 0 on failure.
     (routine "rt_w1s_old_try_init" ((isz i64)) i64
-      (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) (if (and (> mcap 0) (u> isz mcap)) (ret 0)))
-      ($x8 (alt_s (tc-load old-alt-start) alt_e (tc-load old-alt-end))
-        (impl (apple (store i64 (i64->ptr (+ (tc-load base) 73792)) 0 0)))
-        (if (!= (and alt_s 1) 0) (call-void "rt_w1s_ring_leave" 0 0)
-          (if (and (!= alt_s 0) (u> alt_e alt_s))
-            (progn (sys-void munmap alt_s (- alt_e alt_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0)))))
-      (let ((m i64 0))
-        (impl (linux-kernel (set! m (call "rt_w1s_mmap_or_drain" isz)))
-          (portable (set! m (sys mmap 0 isz 3 34 -1 0))))
-        (if (<= m 0) (ret 0))
-        (call-void "rt_w1s_thp_hint" m isz 2097152) (tc-store old-start m) (tc-store old-bump m)
-        (tc-store old-end (+ m isz)) (store i64 (i64->ptr (+ (tc-load base) 184)) 0 0)
-        (if (== (tc-load semi-size) 0) (tc-store semi-size isz)) (ret 1)))
+      (let* ((sz i64 (and isz -4))
+             (mcap i64 (call "rt_w1s_max_heap_cap")))
+        (if (and (> mcap 0) (u> sz mcap))
+          (progn (if (== (and isz 1) 0) (ret 0)) (set! sz mcap)))
+        (if (== (and isz 1) 0)
+          ($x8 (alt_s (tc-load old-alt-start) alt_e (tc-load old-alt-end))
+            (impl (apple (store i64 (i64->ptr (+ (tc-load base) 73792)) 0 0)))
+            (if (!= (and alt_s 1) 0) (call-void "rt_w1s_ring_leave" 0 0)
+              (if (and (!= alt_s 0) (u> alt_e alt_s))
+                (progn (sys-void munmap alt_s (- alt_e alt_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0))))))
+        (let ((m i64 0))
+          (impl (linux-kernel (set! m (call "rt_w1s_mmap_or_drain" sz)))
+            (portable (set! m (sys mmap 0 sz 3 34 -1 0))))
+          (if (<= m 0) (ret 0))
+          (tc-store old-start m) (tc-store old-bump m) (tc-store old-end (+ m sz))
+          (store i64 (i64->ptr (+ (tc-load base) 184)) 0 0)
+          (if (== (tc-load semi-size) 0) (tc-store semi-size sz))
+          (impl (linux-kernel (call-void "rt_w1s_thp_hint_heap" m (or sz (and isz 2)))) (portable (progn)))
+          (ret (tc-load old-start)))))
     (routine "rt_w1s_gc_entry_nosb" ((req i64)) -> () (attrs noguard) (tc-store is-major req)
       (tailcall "rt_gc_entry"))
     (routine "rt_w1s_sb_charge_evac" (($x7 tc evac_bytes)) -> () (attrs noguard)
@@ -664,7 +690,8 @@
         (if (== os 0)
           (let
             ((isz i64 (call "rt_w1s_old_init_sz" sz (tc-load nursery-size))))
-            (if (== (call "rt_w1s_old_try_init" isz) 0) (progn (call-void "rt_gc_oom") (ret 0)))))
+            (if (== (call "rt_w1s_old_try_init" (if (u>= sz 2097152) (or isz 2) isz)) 0)
+              (progn (call-void "rt_gc_oom") (ret 0)))))
         ($x8
           (ob (tc-load old-bump) oe (tc-load old-end) soft_oe
             (call "rt_w1s_old_soft_oe" (tc-load base) (tc-load old-start) oe ob sz))
@@ -1131,13 +1158,13 @@
        (attrs noguard no-tc)
        (impl
          (linux-kernel
-           (let ((m i64 0) (did i64 0))
+           (let ((did i64 0))
              (while (== 1 1)
-               (set! m (sys mmap 0 sz 3 34 -1 0))
-               (if (or (!= m -12) (!= (shr (- sz 1) 33) 0) (!= did 0) (== (call "rt_w1s_slab_pool_op" 2 0 0) 0))
-                 (break))
-               (set! did 1))
-             (ret m)))
+               (let ((m i64 (sys mmap 0 sz 3 34 -1 0)))
+                 (if (or (!= m -12) (!= (shr (- sz 1) 33) 0) (!= did 0)) (ret m))
+                 (if (== (call "rt_w1s_slab_pool_op" 2 0 0) 0) (break))
+                 (set! did 1)))
+             (ret -12)))
          (portable (ret (sys mmap 0 sz 3 34 -1 0)))))
      ;; Keep future finalization separate from the shared slab table.
      )))
@@ -1385,14 +1412,21 @@
 (def- xa-air-rt-w1s-los-routines ()
   (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'totb nil)
    '(
-     ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64; 2 MiB on Linux x86-64 above the 8 MiB +
-     ;; 16 KiB power-of-2 bucket cap so the kernel aligns the VMA to 2 MiB for THP faulting); rt_w2p_xf_leaf_valid
+     ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64; 2 MiB on Linux x86-64/AArch64 above the
+     ;; 8 MiB + 16 KiB power-of-2 bucket cap so the kernel aligns the VMA to 2 MiB for THP faulting); rt_w2p_xf_leaf_valid
      ;; accepts both exact page size and rt_w1s_slab_leaf_bytes (which tail-calls here above 8 MiB + 16 KiB).
      (routine "rt_w1s_los_map_bytes" ((need i64)) -> (i64) (attrs noguard no-tc)
        (impl
-         (linux-kernel (impl (x86-64 (if (u> need 8404992) (ret (and (+ need 2097151) -2097152)))) (portable (progn))))
-         (portable (progn)))
-       (impl (aarch64 (ret (and (+ need 16383) -16384))) (portable (ret (and (+ need 4095) -4096)))))
+         (linux-kernel
+           (impl
+             (aarch64
+               (let ((m i64 (select (u> need 8404992) 2097151 16383)))
+                 (ret (and (+ need m) (xor m -1)))))
+             (portable
+               (if (u> need 8404992) (ret (and (+ need 2097151) -2097152)))
+               (ret (and (+ need 4095) -4096)))))
+         (portable
+           (impl (aarch64 (ret (and (+ need 16383) -16384))) (portable (ret (and (+ need 4095) -4096)))))))
      ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC (is_maj=1), unmarked during
      ;; minor GC (is_maj=0 or is_maj=2, charging actual object bytes to TC+69704/69712). When `is_maj == 2` (arena slab
      ;; ownership transfer): if m is already registered, release the redundant arena hold without unmapping; on table
@@ -1439,11 +1473,22 @@
                          (u>= (- sb 1) 2) (== (load i64 ta 24) 0)
                          (or (== (load i64 ta 8) 0) (and (!= sub 56) (!= sub 136)))
                          (or (and (== tg 2) (== sub 16))
-                             (and (== tg 5) (or (== sub 56) (== sub 88) (== sub 136) (== sub 184) (== sub 248)))))
+                             (and (== tg 5) (!= (and (shr 2156005504 (shr sub 3)) 1) 0))))
                   (let* ((bytes i64 (call "rt_w1s_los_map_bytes" (+ totb 56)))
-                         (m i64 (call "rt_w1s_slab_pool_op" 0 bytes 1)))
+                         (raw i64 0)
+                         (m i64 0))
+                    (impl
+                      (linux-kernel
+                        (set! raw (call "rt_w1s_slab_pool_op" 0 bytes 2))
+                        (set! m (and raw -2)))
+                      (portable
+                        (set! m (call "rt_w1s_slab_pool_op" 0 bytes 1))))
                     (if (!= m 0)
                       (progn
+                        (impl (linux-kernel
+                                (if (!= (and raw 1) 0)
+                                  (call-void "rt_w1s_thp_hint" m (and bytes -2097152) 0)))
+                          (portable (progn)))
                         (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1 32 0 40 0))
                         (if (!= (call "rt_w1s_los_reg" tc m totb 1) 0)
                           (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
