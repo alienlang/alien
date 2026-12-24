@@ -108,13 +108,7 @@
 
   ;; Emits non-overlap check between byte ranges [a, a+na) and [b, b+nb), OR-ing into %p28.
   (def- emit-no-alias ((a str) (na str) (b str) (nb str)) -> (list str)
-    (mr/map-ins
-      (list (cat "add.u64 %rd34, " a ", " na)
-            (cat "add.u64 %rd35, " b ", " nb)
-            (cat "setp.lt.u64 %p29, " a ", %rd35")
-            (cat "setp.lt.u64 %p30, " b ", %rd34")
-            "and.pred %p29, %p29, %p30"
-            "or.pred %p28, %p28, %p29")))
+    (list (cat "  add.u64 %rd34, " a ", " na ";\n  add.u64 %rd35, " b ", " nb ";\n  setp.lt.u64 %p29, " a ", %rd35;\n  setp.lt.u64 %p30, " b ", %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;")))
 
   ;; Stage A (scalar/grid/block/sigma/scale traps BEFORE any 64-bit mul.wide.u32 product)
   ;; + Stage B (64-bit mul.wide.u32 slice lengths, element alignments, and non-aliasing checks).
@@ -124,35 +118,16 @@
            (stage-a
              (mr/cat-lines
                (list
-                 (mr/map-ins
-                   (list "mov.u32 %r92, %ntid.x" "setp.ne.u32 %p28, %r92, 256"
-                         "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                         "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                         "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                         "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                         "setp.eq.u32 %p29, %r80, 0" "or.pred %p28, %p28, %p29"
-                         "setp.gt.u32 %p29, %r80, 65535" "or.pred %p28, %p28, %p29"
-                         "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, %r80" "or.pred %p28, %p28, %p29"
-                         "setp.eq.u32 %p29, %r81, 0" "or.pred %p28, %p28, %p29"
-                         (cat "setp.gt.u32 %p29, %r81, " (str max-l)) "or.pred %p28, %p28, %p29"
-                         (cat "setp.ge.u32 %p29, " scale-reg ", 2139095040") "or.pred %p28, %p28, %p29"))
+                 (list "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, 256;\n  mov.u32 %r92, %ntid.y;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %ntid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %nctaid.y;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %nctaid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r80, 0;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r80, 65535;"
+                         (cat "  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %nctaid.x;\n  setp.ne.u32 %p29, %r92, %r80;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r81, 0;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r81, " (str max-l) ";\n  or.pred %p28, %p28, %p29;\n  setp.ge.u32 %p29, " scale-reg ", 2139095040;\n  or.pred %p28, %p28, %p29;"))
                  (if has-sigma
-                   (mr/map-ins
-                     (list "setp.eq.u32 %p29, %r82, 0" "or.pred %p28, %p28, %p29"
-                           "setp.ge.u32 %p29, %r82, 2139095040" "or.pred %p28, %p28, %p29"))
+                   (list "  setp.eq.u32 %p29, %r82, 0;\n  or.pred %p28, %p28, %p29;\n  setp.ge.u32 %p29, %r82, 2139095040;\n  or.pred %p28, %p28, %p29;")
                    nil)
                  (list (mr/ins "@%p28 trap")))))
            (stage-b
              (mr/cat-lines
                (list
-                 (mr/map-ins
-                   (list "mul.wide.u32 %rd28, %r80, %r81"
-                         "cvt.u64.u32 %rd29, %r80"
-                         "setp.lt.u64 %p28, %rd20, %rd28"
-                         "setp.lt.u64 %p29, %rd21, %rd28" "or.pred %p28, %p28, %p29"
-                         "setp.lt.u64 %p29, %rd22, %rd29" "or.pred %p28, %p28, %p29"
-                         "setp.lt.u64 %p29, %rd23, %rd29" "or.pred %p28, %p28, %p29"
-                         "setp.lt.u64 %p29, %rd24, %rd28" "or.pred %p28, %p28, %p29"))
+                 (list "  mul.wide.u32 %rd28, %r80, %r81;\n  cvt.u64.u32 %rd29, %r80;\n  setp.lt.u64 %p28, %rd20, %rd28;\n  setp.lt.u64 %p29, %rd21, %rd28;\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, %rd22, %rd29;\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, %rd23, %rd29;\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, %rd24, %rd28;\n  or.pred %p28, %p28, %p29;")
                  (mr/extra-lines
                    (list (mr/elem-align-check (list "%rd1" "%rd5") (_cu/elem-mask dt))
                          (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3)))
@@ -176,30 +151,11 @@
     (let ((l-step (cat "L_" tag "_STEP")) (l-sync (cat "L_" tag "_SYNC")))
       (mr/cat-lines
         (list
-          (mr/map-ins (list "shl.b32 %r20, %r3, 2"
-                            "add.u32 %r21, %r94, %r20"
-                            "add.u32 %r22, %r21, 1024"
-                            "st.shared.f32 [%r21], %f20"
-                            "st.shared.f32 [%r22], %f21"
-                            "bar.sync 0"
-                            "mov.u32 %r23, 128"))
+          (list "  shl.b32 %r20, %r3, 2;\n  add.u32 %r21, %r94, %r20;\n  add.u32 %r22, %r21, 1024;\n  st.shared.f32 [%r21], %f20;\n  st.shared.f32 [%r22], %f21;\n  bar.sync 0;\n  mov.u32 %r23, 128;")
           (list (cat l-step ":"))
-          (mr/map-ins (list "setp.lt.u32 %p12, %r3, %r23"
-                            (cat "@!%p12 bra " l-sync)
-                            "add.u32 %r24, %r3, %r23"
-                            "shl.b32 %r24, %r24, 2"
-                            "add.u32 %r24, %r94, %r24"
-                            "ld.shared.f32 %f28, [%r24]"
-                            "ld.shared.f32 %f29, [%r24+1024]"
-                            (cat op-a " %f20, %f20, %f28")
-                            "add.rn.f32 %f21, %f21, %f29"
-                            "st.shared.f32 [%r21], %f20"
-                            "st.shared.f32 [%r22], %f21"))
+          (list (cat "  setp.lt.u32 %p12, %r3, %r23;\n  @!%p12 bra " l-sync ";\n  add.u32 %r24, %r3, %r23;\n  shl.b32 %r24, %r24, 2;\n  add.u32 %r24, %r94, %r24;\n  ld.shared.f32 %f28, [%r24];\n  ld.shared.f32 %f29, [%r24+1024];\n  " op-a " %f20, %f20, %f28;\n  add.rn.f32 %f21, %f21, %f29;\n  st.shared.f32 [%r21], %f20;\n  st.shared.f32 [%r22], %f21;"))
           (list (cat l-sync ":"))
-          (mr/map-ins (list "bar.sync 0"
-                            "shr.u32 %r23, %r23, 1"
-                            "setp.gt.u32 %p13, %r23, 0"
-                            (cat "@%p13 bra " l-step)))))))
+          (list (cat "  bar.sync 0;\n  shr.u32 %r23, %r23, 1;\n  setp.gt.u32 %p13, %r23, 0;\n  @%p13 bra " l-step ";"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1: alien_listnet_ce_fwd_bwd_{f32,bf16,f16}
@@ -230,74 +186,43 @@
               (mr/load-params ps 1 80)
               (lw-guard dt 4096 nil)
               ;; %r2 = b = ctaid.x, %r3 = tid.x, %r4 = b*L, %r1 = slate_lens[b]
-              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
-                                "mov.u32 %r3, %tid.x"
-                                "mov.b32 %f16, %r82"
-                                "mul.lo.u32 %r4, %r2, %r81"))
+              (list "  mov.u32 %r2, %ctaid.x;\n  mov.u32 %r3, %tid.x;\n  mov.b32 %f16, %r82;\n  mul.lo.u32 %r4, %r2, %r81;")
               (mr/addr "%rd32" "%rd3" "%r2" 4)
-              (mr/map-ins (list "ld.global.nc.u32 %r1, [%rd32]"
-                                "setp.gt.u32 %p28, %r1, %r81"
-                                "@%p28 trap"
-                                "setp.eq.u32 %p1, %r1, 0"
-                                "@%p1 bra L_LN_ZERO_ALL"
+              (list "  ld.global.nc.u32 %r1, [%rd32];\n  setp.gt.u32 %p28, %r1, %r81;\n  @%p28 trap;\n  setp.eq.u32 %p1, %r1, 0;\n  @%p1 bra L_LN_ZERO_ALL;"
                                 ;; Pass 1: m = max s_i, sum_y = sum y_i over [0, len)
-                                "mov.f32 %f20, 0fFF800000"
-                                "mov.f32 %f21, 0f00000000"
-                                "mov.u32 %r5, %r3"))
+                                "  mov.f32 %f20, 0fFF800000;\n  mov.f32 %f21, 0f00000000;\n  mov.u32 %r5, %r3;")
               (list "L_LN_P1:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r1" "@%p2 bra L_LN_P1_RED"
-                                "add.u32 %r6, %r4, %r5"))
+              (list "  setp.ge.u32 %p2, %r5, %r1;\n  @%p2 bra L_LN_P1_RED;\n  add.u32 %r6, %r4, %r5;")
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
-              (mr/map-ins (list "max.NaN.f32 %f20, %f20, %f0"
-                                "add.rn.f32 %f21, %f21, %f1"
-                                "add.u32 %r5, %r5, 256" "bra L_LN_P1"))
+              (list "  max.NaN.f32 %f20, %f20, %f0;\n  add.rn.f32 %f21, %f21, %f1;\n  add.u32 %r5, %r5, 256;\n  bra L_LN_P1;")
               (list "L_LN_P1_RED:")
               (emit-smem-red2 "P1" "max.NaN.f32")
-              (mr/map-ins (list "ld.shared.f32 %f18, [%r94]"      ;; m
-                                "ld.shared.f32 %f19, [%r94+1024]" ;; sum_y
-                                "bar.sync 0"
-                                "setp.le.f32 %p3, %f19, 0f00000000"
-                                "@%p3 bra L_LN_ZERO_ALL"
+              (list "  ld.shared.f32 %f18, [%r94];"      ;; m
+                                "  ld.shared.f32 %f19, [%r94+1024];" ;; sum_y
+                                "  bar.sync 0;\n  setp.le.f32 %p3, %f19, 0f00000000;\n  @%p3 bra L_LN_ZERO_ALL;"
                                 ;; Pass 2: Z = sum exp(s_i - m), dot = sum y_i * (s_i - m)
-                                "mov.f32 %f20, 0f00000000"
-                                "mov.f32 %f21, 0f00000000"
-                                "mov.u32 %r5, %r3"))
+                                "  mov.f32 %f20, 0f00000000;\n  mov.f32 %f21, 0f00000000;\n  mov.u32 %r5, %r3;")
               (list "L_LN_P2:")
-              (mr/map-ins (list "setp.ge.u32 %p4, %r5, %r1" "@%p4 bra L_LN_P2_RED"
-                                "add.u32 %r6, %r4, %r5"))
+              (list "  setp.ge.u32 %p4, %r5, %r1;\n  @%p4 bra L_LN_P2_RED;\n  add.u32 %r6, %r4, %r5;")
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
               (list
                 "  sub.rn.f32 %f2, %f0, %f18;\n  mul.rn.f32 %f3, %f2, 0f3FB8AA3B;\n  ex2.approx.f32 %f3, %f3;\n  add.rn.f32 %f20, %f20, %f3;\n  setp.neu.f32 %p10, %f1, 0f00000000;\n  @%p10 fma.rn.f32 %f21, %f1, %f2, %f21;\n  add.u32 %r5, %r5, 256;\n  bra L_LN_P2;")
               (list "L_LN_P2_RED:")
               (emit-smem-red2 "P2" "add.rn.f32")
-              (mr/map-ins (list "setp.ne.u32 %p5, %r3, 0" "@%p5 bra L_LN_BCAST_Z"
-                                "lg2.approx.f32 %f4, %f20"
-                                "mul.rn.f32 %f4, %f4, 0f3F317218"
-                                "mul.rn.f32 %f5, %f19, %f4"
-                                "sub.rn.f32 %f5, %f5, %f21"))
+              (list "  setp.ne.u32 %p5, %r3, 0;\n  @%p5 bra L_LN_BCAST_Z;\n  lg2.approx.f32 %f4, %f20;\n  mul.rn.f32 %f4, %f4, 0f3F317218;\n  mul.rn.f32 %f5, %f19, %f4;\n  sub.rn.f32 %f5, %f5, %f21;")
               (mr/st-elem 'f32 "%rd4" "%r2" "%f5")
-              (mr/map-ins (list "div.rn.f32 %f6, 0f3F800000, %f20"
-                                "st.shared.f32 [%r94], %f6"))
+              (list "  div.rn.f32 %f6, 0f3F800000, %f20;\n  st.shared.f32 [%r94], %f6;")
               (list "L_LN_BCAST_Z:")
-              (mr/map-ins (list "bar.sync 0"
-                                "ld.shared.f32 %f24, [%r94]" ;; inv_Z
+              (list "  bar.sync 0;\n  ld.shared.f32 %f24, [%r94];" ;; inv_Z
                                 ;; Pass 3: d_scores[b, i] = (p_i * sum_y - y_i) * scale for i < len, else 0.0
-                                "mov.u32 %r5, %r3"))
+                                "  mov.u32 %r5, %r3;")
               (list "L_LN_P3:")
-              (mr/map-ins (list "setp.ge.u32 %p6, %r5, %r81" "@%p6 bra L_LN_DONE"
-                                "add.u32 %r6, %r4, %r5"
-                                "setp.ge.u32 %p7, %r5, %r1" "@%p7 bra L_LN_P3_Z"))
+              (list "  setp.ge.u32 %p6, %r5, %r81;\n  @%p6 bra L_LN_DONE;\n  add.u32 %r6, %r4, %r5;\n  setp.ge.u32 %p7, %r5, %r1;\n  @%p7 bra L_LN_P3_Z;")
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
-              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
-                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
-                                "ex2.approx.f32 %f3, %f3"
-                                "mul.rn.f32 %f3, %f3, %f24"
-                                "mul.rn.f32 %f3, %f3, %f19"
-                                "sub.rn.f32 %f3, %f3, %f1"
-                                "mul.rn.f32 %f3, %f3, %f16"))
+              (list "  sub.rn.f32 %f2, %f0, %f18;\n  mul.rn.f32 %f3, %f2, 0f3FB8AA3B;\n  ex2.approx.f32 %f3, %f3;\n  mul.rn.f32 %f3, %f3, %f24;\n  mul.rn.f32 %f3, %f3, %f19;\n  sub.rn.f32 %f3, %f3, %f1;\n  mul.rn.f32 %f3, %f3, %f16;")
               (mr/st-elem dt "%rd5" "%r6" "%f3")
               (mr/map-ins (list "bra L_LN_P3_NEXT"))
               (list "L_LN_P3_Z:")
@@ -306,14 +231,12 @@
               (list "L_LN_P3_NEXT:")
               (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_LN_P3"))
               (list "L_LN_ZERO_ALL:")
-              (mr/map-ins (list "mov.f32 %f3, 0f00000000"
-                                "setp.ne.u32 %p8, %r3, 0" "@%p8 bra L_LN_ZA_LOOP"))
+              (list "  mov.f32 %f3, 0f00000000;\n  setp.ne.u32 %p8, %r3, 0;\n  @%p8 bra L_LN_ZA_LOOP;")
               (mr/st-elem 'f32 "%rd4" "%r2" "%f3")
               (list "L_LN_ZA_LOOP:")
               (mr/map-ins (list "mov.u32 %r5, %r3"))
               (list "L_LN_ZA_I:")
-              (mr/map-ins (list "setp.ge.u32 %p9, %r5, %r81" "@%p9 bra L_LN_DONE"
-                                "add.u32 %r6, %r4, %r5"))
+              (list "  setp.ge.u32 %p9, %r5, %r81;\n  @%p9 bra L_LN_DONE;\n  add.u32 %r6, %r4, %r5;")
               (mr/st-elem dt "%rd5" "%r6" "%f3")
               (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_LN_ZA_I"))
               (list "L_LN_DONE:" (mr/ins "ret") "}")))))
@@ -343,25 +266,11 @@
   (def- emit-lr-loss-reduce () -> (list str)
     (mr/cat-lines
       (list
-        (mr/map-ins (list "shl.b32 %r20, %r3, 2"
-                          "add.u32 %r21, %r94, 2048"
-                          "add.u32 %r21, %r21, %r20"
-                          "st.shared.f32 [%r21], %f20"
-                          "bar.sync 0"
-                          "mov.u32 %r23, 128"))
+        (list "  shl.b32 %r20, %r3, 2;\n  add.u32 %r21, %r94, 2048;\n  add.u32 %r21, %r21, %r20;\n  st.shared.f32 [%r21], %f20;\n  bar.sync 0;\n  mov.u32 %r23, 128;")
         (list "L_LR_RED_STEP:")
-        (mr/map-ins (list "setp.lt.u32 %p12, %r3, %r23" "@!%p12 bra L_LR_RED_SYNC"
-                          "add.u32 %r24, %r3, %r23"
-                          "shl.b32 %r24, %r24, 2"
-                          "add.u32 %r24, %r94, %r24"
-                          "ld.shared.f32 %f28, [%r24+2048]"
-                          "add.rn.f32 %f20, %f20, %f28"
-                          "st.shared.f32 [%r21], %f20"))
+        (list "  setp.lt.u32 %p12, %r3, %r23;\n  @!%p12 bra L_LR_RED_SYNC;\n  add.u32 %r24, %r3, %r23;\n  shl.b32 %r24, %r24, 2;\n  add.u32 %r24, %r94, %r24;\n  ld.shared.f32 %f28, [%r24+2048];\n  add.rn.f32 %f20, %f20, %f28;\n  st.shared.f32 [%r21], %f20;")
         (list "L_LR_RED_SYNC:")
-        (mr/map-ins (list "bar.sync 0"
-                          "shr.u32 %r23, %r23, 1"
-                          "setp.gt.u32 %p13, %r23, 0" "@%p13 bra L_LR_RED_STEP"
-                          "setp.ne.u32 %p14, %r3, 0" "@%p14 bra L_LR_DONE"))
+        (list "  bar.sync 0;\n  shr.u32 %r23, %r23, 1;\n  setp.gt.u32 %p13, %r23, 0;\n  @%p13 bra L_LR_RED_STEP;\n  setp.ne.u32 %p14, %r3, 0;\n  @%p14 bra L_LR_DONE;")
         (mr/st-elem 'f32 "%rd4" "%r2" "%f20"))))
 
   ;; Emits complete PTX entry for fused pairwise LambdaRank/RankNet forward + backward.
@@ -375,29 +284,16 @@
               (mr/load-params ps 1 80)
               (lw-guard dt 256 t)
               ;; %r2 = b, %r3 = tid.x, %r4 = b*L, %r1 = slate_lens[b], %f15 = sigma, %f16 = scale
-              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
-                                "mov.u32 %r3, %tid.x"
-                                "mov.b32 %f15, %r82"
-                                "mov.b32 %f16, %r83"
-                                "mul.lo.u32 %r4, %r2, %r81"))
+              (list "  mov.u32 %r2, %ctaid.x;\n  mov.u32 %r3, %tid.x;\n  mov.b32 %f15, %r82;\n  mov.b32 %f16, %r83;\n  mul.lo.u32 %r4, %r2, %r81;")
               (mr/addr "%rd32" "%rd3" "%r2" 4)
-              (mr/map-ins (list "ld.global.nc.u32 %r1, [%rd32]"
-                                "setp.gt.u32 %p28, %r1, %r81"
-                                "@%p28 trap"
-                                "mov.f32 %f20, 0f00000000" ;; loss_i
-                                "mov.f32 %f21, 0f00000000" ;; grad_i
-                                "setp.ge.u32 %p1, %r3, %r1" "@%p1 bra L_LR_SYNC"
-                                "add.u32 %r6, %r4, %r3"
-                                "shl.b32 %r7, %r3, 2"
-                                "add.u32 %r8, %r94, %r7"))
+              (list "  ld.global.nc.u32 %r1, [%rd32];\n  setp.gt.u32 %p28, %r1, %r81;\n  @%p28 trap;\n  mov.f32 %f20, 0f00000000;" ;; loss_i
+                                "  mov.f32 %f21, 0f00000000;" ;; grad_i
+                                "  setp.ge.u32 %p1, %r3, %r1;\n  @%p1 bra L_LR_SYNC;\n  add.u32 %r6, %r4, %r3;\n  shl.b32 %r7, %r3, 2;\n  add.u32 %r8, %r94, %r7;")
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
-              (mr/map-ins (list "st.shared.f32 [%r8], %f0"
-                                "st.shared.f32 [%r8+1024], %f1"))
+              (list "  st.shared.f32 [%r8], %f0;\n  st.shared.f32 [%r8+1024], %f1;")
               (list "L_LR_SYNC:")
-              (mr/map-ins (list "bar.sync 0"
-                                "setp.ge.u32 %p2, %r3, %r1" "@%p2 bra L_LR_STORE_PAD"
-                                "mov.u32 %r9, 0"))
+              (list "  bar.sync 0;\n  setp.ge.u32 %p2, %r3, %r1;\n  @%p2 bra L_LR_STORE_PAD;\n  mov.u32 %r9, 0;")
               ;; Branchless pairwise loop over j in [0, len)
               (list "L_LR_J:")
               (list
@@ -407,9 +303,7 @@
               (mr/st-elem dt "%rd5" "%r6" "%f21")
               (mr/map-ins (list "bra L_LR_RED"))
               (list "L_LR_STORE_PAD:")
-              (mr/map-ins (list "setp.ge.u32 %p7, %r3, %r81" "@%p7 bra L_LR_RED"
-                                "add.u32 %r6, %r4, %r3"
-                                "mov.f32 %f21, 0f00000000"))
+              (list "  setp.ge.u32 %p7, %r3, %r81;\n  @%p7 bra L_LR_RED;\n  add.u32 %r6, %r4, %r3;\n  mov.f32 %f21, 0f00000000;")
               (mr/st-elem dt "%rd5" "%r6" "%f21")
               (list "L_LR_RED:")
               (emit-lr-loss-reduce)

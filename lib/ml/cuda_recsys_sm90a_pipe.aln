@@ -296,38 +296,21 @@
 
   ;; Emits base SW128 GMMA descriptor construction for smem[base-off] (stage 0; add stage*2 for stage s).
   (def- emit-sw128-base-desc ((dst str) (base-off i64)) -> (list str)
-    (list (cat "  add.u32 %u32_t, %smem_base, " (str base-off) ";")
-          "  shr.u32 %u32_t, %u32_t, 4;" "  and.b32 %u32_t, %u32_t, 16383;"
-          (cat "  cvt.u64.u32 " dst ", %u32_t;") (cat "  or.b64 " dst ", " dst ", 0x4000004000010000;")))
+    (list (cat "  add.u32 %u32_t, %smem_base, " (str base-off) ";\n  shr.u32 %u32_t, %u32_t, 4;\n  and.b32 %u32_t, %u32_t, 16383;\n  cvt.u64.u32 " dst ", %u32_t;\n  or.b64 " dst ", " dst ", 0x4000004000010000;")))
 
   ;; Emits stage-indexed SW128 descriptor: dst = base_desc + (stg << 1).
   (def- emit-sw128-stage-desc ((dst str) (base-desc str)) -> (list str)
-    (list "  shl.b32 %u32_t, %stg, 1;" "  cvt.u64.u32 %g_tmp, %u32_t;"
-          (cat "  add.u64 " dst ", " base-desc ", %g_tmp;")))
+    (list (cat "  shl.b32 %u32_t, %stg, 1;\n  cvt.u64.u32 %g_tmp, %u32_t;\n  add.u64 " dst ", " base-desc ", %g_tmp;")))
 
   ;; Emits 128-thread 0-bank-conflict SW128 16B load (bulk=nil) or cp.async.bulk copy (bulk=t) into smem[base-off].
   (def- emit-sw128-tile-xfer ((bulk bool) (base-off i64) (ptr str) (stride-bytes str)
                               (dim-base str) (k-off str)) -> (list str)
     (cat-lists
       (list
-        (list "  shr.u32 %t_rg, %r_tid, 4;" "  and.b32 %t_rin, %r_tid, 7;"
-              "  shr.u32 %t_c, %r_tid, 3;" "  and.b32 %t_c, %t_c, 1;"
-              "  shl.b32 %t_r, %t_rg, 3;" "  or.b32 %t_r, %t_r, %t_rin;"
-              (cat "  add.u32 %t_gr, " dim-base ", %t_r;")
-              (cat "  mul.wide.u32 %g_off, %t_gr, " stride-bytes ";")
-              (cat "  cvt.u64.u32 %g_tmp, " k-off ";") "  add.u64 %g_off, %g_off, %g_tmp;"
-              "  shl.b32 %u32_t, %t_c, 4;" "  cvt.u64.u32 %g_tmp, %u32_t;"
-              "  add.u64 %g_off, %g_off, %g_tmp;" (cat "  add.u64 %g_addr, " ptr ", %g_off;"))
+        (list (cat "  shr.u32 %t_rg, %r_tid, 4;\n  and.b32 %t_rin, %r_tid, 7;\n  shr.u32 %t_c, %r_tid, 3;\n  and.b32 %t_c, %t_c, 1;\n  shl.b32 %t_r, %t_rg, 3;\n  or.b32 %t_r, %t_r, %t_rin;\n  add.u32 %t_gr, " dim-base ", %t_r;\n  mul.wide.u32 %g_off, %t_gr, " stride-bytes ";\n  cvt.u64.u32 %g_tmp, " k-off ";\n  add.u64 %g_off, %g_off, %g_tmp;\n  shl.b32 %u32_t, %t_c, 4;\n  cvt.u64.u32 %g_tmp, %u32_t;\n  add.u64 %g_off, %g_off, %g_tmp;\n  add.u64 %g_addr, " ptr ", %g_off;"))
         (if bulk nil '("  ld.global.v4.u32 {%v0,%v1,%v2,%v3}, [%g_addr];"))
-        (list "  shl.b32 %u32_t, %stg, 1;" "  add.u32 %u32_t, %u32_t, %t_c;"
-              "  xor.b32 %u32_t, %u32_t, %t_rin;" "  shl.b32 %u32_t, %u32_t, 4;"
-              "  shl.b32 %s_off, %t_rg, 10;" "  shl.b32 %s_addr, %t_rin, 7;"
-              "  add.u32 %s_off, %s_off, %s_addr;" "  add.u32 %s_off, %s_off, %u32_t;"
-              (cat "  add.u32 %s_off, %s_off, " (str base-off) ";")
-              "  add.u32 %s_addr, %smem_base, %s_off;"
-              (if bulk
-                "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];"
-                "  st.shared.v4.u32 [%s_addr], {%v0,%v1,%v2,%v3};")))
+        (list (cat "  shl.b32 %u32_t, %stg, 1;\n  add.u32 %u32_t, %u32_t, %t_c;\n  xor.b32 %u32_t, %u32_t, %t_rin;\n  shl.b32 %u32_t, %u32_t, 4;\n  shl.b32 %s_off, %t_rg, 10;\n  shl.b32 %s_addr, %t_rin, 7;\n  add.u32 %s_off, %s_off, %s_addr;\n  add.u32 %s_off, %s_off, %u32_t;\n  add.u32 %s_off, %s_off, " (str base-off) ";\n  add.u32 %s_addr, %smem_base, %s_off;")
+              (if bulk "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];" "  st.shared.v4.u32 [%s_addr], {%v0,%v1,%v2,%v3};")))
       nil))
 
   ;; Emits all 32 WGMMA accumulator epilogue stores (8 col-pairs x 2 rows x 2 cols) via elem-fn.
@@ -343,11 +326,7 @@
 
   ;; Emits EPI lane coordinate decoding (e_r0, e_r1, c_base) from thread-id register tid-reg.
   (def- emit-epi-coords ((tid-reg str)) -> (list str)
-    (list (cat "  shr.u32 %warp_id, " tid-reg ", 5; and.b32 %lane, " tid-reg ", 31;")
-          "  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;"
-          "  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;"
-          "  add.u32 %e_r0, %row_base, %e_r0; add.u32 %e_r1, %e_r0, 8;"
-          "  shl.b32 %c_base, %tig, 1; add.u32 %c_base, %col_base, %c_base;"))
+    (list (cat "  shr.u32 %warp_id, " tid-reg ", 5; and.b32 %lane, " tid-reg ", 31;\n  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;\n  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;\n  add.u32 %e_r0, %row_base, %e_r0; add.u32 %e_r1, %e_r0, 8;\n  shl.b32 %c_base, %tig, 1; add.u32 %c_base, %col_base, %c_base;")))
 
   ;; Emits shared 64x64 scalar fallback tile loop for DCN-V2 and MoE GEMM.
   (def- emit-scalar-tile ((prec sym) (pfx str) (row-lim str) (px str) (pw1 str) (ntid i64)
@@ -357,27 +336,15 @@
           (nx (cat pfx "_SC_NEXT")) (kl (cat pfx "_SC_K")) (st (cat pfx "_SC_STORE")))
       (cat-lists
         (list
-          (list (cat sc ":") "  mov.u32 %s_idx, %r_tid;" (cat lp ":")
-                (cat "  setp.ge.u32 %p_ok, %s_idx, 4096; @%p_ok bra " dn ";")
-                "  shr.u32 %s_lr, %s_idx, 6; and.b32 %s_lc, %s_idx, 63;"
-                "  add.u32 %e_r0, %row_base, %s_lr; add.u32 %e_c, %col_base, %s_lc;"
-                (cat "  setp.ge.u32 %p_ok, %e_r0, " row-lim "; @%p_ok bra " nx ";")
-                (cat "  setp.ge.u32 %p_ok, %e_c, %u_n; @%p_ok bra " nx ";")
-                init-acc (cat kl ":") (cat "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra " st ";")
-                "  mul.wide.u32 %g_off, %e_r0, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
-                (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
-                (cat "  add.u64 %g_addr, " px ", %g_off;"))
+          (list (cat sc ":\n  mov.u32 %s_idx, %r_tid;\n" lp ":\n  setp.ge.u32 %p_ok, %s_idx, 4096; @%p_ok bra " dn ";\n  shr.u32 %s_lr, %s_idx, 6; and.b32 %s_lc, %s_idx, 63;\n  add.u32 %e_r0, %row_base, %s_lr; add.u32 %e_c, %col_base, %s_lc;\n  setp.ge.u32 %p_ok, %e_r0, " row-lim "; @%p_ok bra " nx ";\n  setp.ge.u32 %p_ok, %e_c, %u_n; @%p_ok bra " nx ";\n" init-acc "\n" kl ":\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra " st ";\n  mul.wide.u32 %g_off, %e_r0, %u_k; cvt.u64.u32 %g_tmp, %k_it;")
+                (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";\n  add.u64 %g_addr, " px ", %g_off;"))
           (emit-load-f32 prec "%g_addr" "%f_xv")
-          (list "  mul.wide.u32 %g_off, %e_c, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
-                (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
-                (cat "  add.u64 %g_addr, " pw1 ", %g_off;"))
+          (list (cat "  mul.wide.u32 %g_off, %e_c, %u_k; cvt.u64.u32 %g_tmp, %k_it;\n  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";\n  add.u64 %g_addr, " pw1 ", %g_off;"))
           (emit-load-f32 prec "%g_addr" "%f_wv")
           k-acc
           (list (cat st ":"))
           store-lines
-          (list (cat nx ":")
-                (if (equal pfx "DCN") (cat "  add.u32 %s_idx, %s_idx, " (str ntid) ";")
-                  (cat "  add.u32 %s_idx, %s_idx, " (str ntid) "; bra " lp ";")))
+          (list (cat nx ":\n" (if (equal pfx "DCN") (cat "  add.u32 %s_idx, %s_idx, " (str ntid) ";") (cat "  add.u32 %s_idx, %s_idx, " (str ntid) "; bra " lp ";"))))
           (if (equal pfx "DCN") (list (cat "  bra " lp ";")) nil))
         nil)))
 
@@ -390,52 +357,21 @@
     (let ((eb (elem-bytes prec)) (fp8 (eq prec 'fp8_e4m3)))
       (cat-lists
         (list
-          (list "  mov.u32 %u32_t, %ntid.x;"
-                (cat "  setp.ne.u32 %p_bad, %u32_t, " (str ntid) ";") "  @%p_bad trap;"
-                "  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
-                "  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
-                "  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
-                "  setp.eq.u32 %p_bad, %u_m, 0; @%p_bad trap;"
-                "  setp.gt.u32 %p_bad, %u_m, 1073741823; @%p_bad trap;"
-                "  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap;"
-                "  setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;"
-                "  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap;"
-                "  setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;"
-                "  setp.ne.u32 %p_bad, %u_n, %u_k; @%p_bad trap;"
-                "  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;"
-                "  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
-                "  add.u32 %u32_t, %u_m, 63; shr.u32 %u32_t, %u32_t, 6;"
-                "  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
-                "  mul.wide.u32 %g_need, %u_m, %u_n;"
-                "  setp.lt.u64 %p_bad, %l_x0, %g_need; @%p_bad trap;"
-                "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;"
-                "  mul.wide.u32 %g_need, %u_m, %u_k;"
-                "  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;"
-                "  mul.wide.u32 %g_need, %u_n, %u_k;"
-                "  setp.lt.u64 %p_bad, %l_w, %g_need; @%p_bad trap;"
-                "  cvt.u64.u32 %g_need, %u_n;"
-                "  setp.lt.u64 %p_bad, %l_b, %g_need; @%p_bad trap;"
-                "  or.b64 %g_tmp, %p_b, %p_out; and.b64 %g_tmp, %g_tmp, 3;"
+          (list (cat "  mov.u32 %u32_t, %ntid.x;\n  setp.ne.u32 %p_bad, %u32_t, " (str ntid) ";\n  @%p_bad trap;\n  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;\n  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;\n  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_m, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %u_m, 1073741823; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap;")
+                "  setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;\n  setp.ne.u32 %p_bad, %u_n, %u_k; @%p_bad trap;\n  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;\n  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;\n  add.u32 %u32_t, %u_m, 63; shr.u32 %u32_t, %u32_t, 6;\n  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+                "  mul.wide.u32 %g_need, %u_m, %u_n;\n  setp.lt.u64 %p_bad, %l_x0, %g_need; @%p_bad trap;\n  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;\n  mul.wide.u32 %g_need, %u_m, %u_k;\n  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;\n  mul.wide.u32 %g_need, %u_n, %u_k;\n  setp.lt.u64 %p_bad, %l_w, %g_need; @%p_bad trap;\n  cvt.u64.u32 %g_need, %u_n;\n  setp.lt.u64 %p_bad, %l_b, %g_need; @%p_bad trap;\n  or.b64 %g_tmp, %p_b, %p_out; and.b64 %g_tmp, %g_tmp, 3;"
                 "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
           (if fp8
-            '("  cvt.u64.u32 %g_need, %u_m;"
-              "  setp.lt.u64 %p_bad, %l_sx0, %g_need; @%p_bad trap;"
-              "  setp.lt.u64 %p_bad, %l_sx, %g_need; @%p_bad trap;"
-              "  or.b64 %g_tmp, %p_sx0, %p_sx; and.b64 %g_tmp, %g_tmp, 3;"
-              "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+            '("  cvt.u64.u32 %g_need, %u_m;\n  setp.lt.u64 %p_bad, %l_sx0, %g_need; @%p_bad trap;\n  setp.lt.u64 %p_bad, %l_sx, %g_need; @%p_bad trap;\n  or.b64 %g_tmp, %p_sx0, %p_sx; and.b64 %g_tmp, %g_tmp, 3;\n  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
             nil)
           (if (fx= eb 2)
-            '("  or.b64 %g_tmp, %p_x0, %p_x; or.b64 %g_tmp, %g_tmp, %p_w;"
-              "  and.b64 %g_tmp, %g_tmp, 1; setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+            '("  or.b64 %g_tmp, %p_x0, %p_x; or.b64 %g_tmp, %g_tmp, %p_w;\n  and.b64 %g_tmp, %g_tmp, 1; setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
             nil))
         nil)))
 
   ;; Emits per-row FP8 DCN scale load for one row register.
   (def- emit-dcn-row-fp8-scale ((r-reg str) (sx0 str) (sx str) (sc str)) -> (list str)
-    (list (cat "  mul.wide.u32 %g_off, " r-reg ", 4;")
-          (cat "  add.u64 %g_addr, %p_sx0, %g_off; ld.global.f32 " sx0 ", [%g_addr];")
-          (cat "  add.u64 %g_addr, %p_sx, %g_off; ld.global.f32 " sx ", [%g_addr];")
-          (cat "  mul.rn.f32 " sc ", " sx ", %f_sw;")))
+    (list (cat "  mul.wide.u32 %g_off, " r-reg ", 4;\n  add.u64 %g_addr, %p_sx0, %g_off; ld.global.f32 " sx0 ", [%g_addr];\n  add.u64 %g_addr, %p_sx, %g_off; ld.global.f32 " sx ", [%g_addr];\n  mul.rn.f32 " sc ", " sx ", %f_sw;")))
 
   ;; Emits DCN-V2 epilogue body + scalar fallback shared by pipe (128t) and ws (256t).
   (def- emit-dcn-epi-and-scalar ((prec sym) (ntid i64) (tid-reg str)) -> (list str)
@@ -475,17 +411,13 @@
             (cat-lists
               (list
                 (if fp8 (emit-dcn-row-fp8-scale "%e_r0" "%f_sx0_r0" "%f_sx_r0" "%f_sc0") nil)
-                (list "  mul.wide.u32 %g_off, %e_c, 4; add.u64 %g_addr, %p_b, %g_off; ld.global.f32 %f_b, [%g_addr];"
-                      (if fp8 "  fma.rn.f32 %f_acc, %f_acc, %f_sc0, %f_b;" "  fma.rn.f32 %f_acc, %f_acc, %f_scale, %f_b;")
-                      "  mul.wide.u32 %g_off, %e_r0, %u_n; cvt.u64.u32 %g_tmp, %e_c; add.u64 %g_off, %g_off, %g_tmp;"
-                      (cat "  mul.lo.u64 %g_tmp, %g_off, " (str eb) "; add.u64 %g_addr, %p_x0, %g_tmp;"))
+                (list (cat "  mul.wide.u32 %g_off, %e_c, 4; add.u64 %g_addr, %p_b, %g_off; ld.global.f32 %f_b, [%g_addr];\n" (if fp8 "  fma.rn.f32 %f_acc, %f_acc, %f_sc0, %f_b;" "  fma.rn.f32 %f_acc, %f_acc, %f_scale, %f_b;") "\n  mul.wide.u32 %g_off, %e_r0, %u_n; cvt.u64.u32 %g_tmp, %e_c; add.u64 %g_off, %g_off, %g_tmp;\n  mul.lo.u64 %g_tmp, %g_off, " (str eb) "; add.u64 %g_addr, %p_x0, %g_tmp;"))
                 (emit-load-f32 prec "%g_addr" "%f_x0")
                 (if fp8 '("  mul.rn.f32 %f_x0, %f_x0, %f_sx0_r0;") nil)
                 '("  add.u64 %g_addr, %p_x, %g_tmp;")
                 (emit-load-f32 prec "%g_addr" "%f_xv")
                 (if fp8 '("  mul.rn.f32 %f_xv, %f_xv, %f_sx_r0;") nil)
-                '("  fma.rn.f32 %f_out, %f_x0, %f_acc, %f_xv;"
-                  "  shl.b64 %g_tmp, %g_off, 2; add.u64 %g_addr, %p_out, %g_tmp; st.global.f32 [%g_addr], %f_out;"))
+                '("  fma.rn.f32 %f_out, %f_x0, %f_acc, %f_xv;\n  shl.b64 %g_tmp, %g_off, 2; add.u64 %g_addr, %p_out, %g_tmp; st.global.f32 [%g_addr], %f_out;"))
               nil))
           '("DCN_DONE:" "  ret;" "}"))
         nil)))
@@ -499,57 +431,21 @@
     (let ((fp8 (eq prec 'fp8_e4m3)) (bk (wgmma-bk prec)) (ntid (if ws 256 128)))
       (cat-lists
         (list
-          (list ".version 8.5" ".target sm_90a" ".address_size 64" "" (cat ".visible .entry " nm "(")
-                "  .param .u64 p_x0, .param .u64 p_x0_len," "  .param .u64 p_x,  .param .u64 p_x_len,"
-                "  .param .u64 p_w,  .param .u64 p_w_len," "  .param .u64 p_b,  .param .u64 p_b_len,"
-                "  .param .u64 p_out, .param .u64 p_out_len,"
-                (if fp8
-                  "  .param .u64 p_sx0, .param .u64 p_sx0_len,\n  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw,"
-                  "  .param .f32 p_sx, .param .f32 p_sw,")
-                "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k" ") {"
-                "  .shared .align 1024 .b8 smem[16384];")
+          (list (cat ".version 8.5\n.target sm_90a\n.address_size 64\n\n.visible .entry " nm "(\n  .param .u64 p_x0, .param .u64 p_x0_len,\n  .param .u64 p_x,  .param .u64 p_x_len,\n  .param .u64 p_w,  .param .u64 p_w_len,\n  .param .u64 p_b,  .param .u64 p_b_len,\n  .param .u64 p_out, .param .u64 p_out_len,\n" (if fp8 "  .param .u64 p_sx0, .param .u64 p_sx0_len,\n  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw," "  .param .f32 p_sx, .param .f32 p_sw,"))
+                "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k\n) {\n  .shared .align 1024 .b8 smem[16384];")
           (if ws
-            '("  .shared .align 8 .b64 mbar_empty[3];" "  .shared .align 8 .b64 mbar_full[3];"
-              "  .reg .pred %p_bad, %p_ok, %p_sc, %p_wrap, %p_wg, %p_rdy;")
+            '("  .shared .align 8 .b64 mbar_empty[3];\n  .shared .align 8 .b64 mbar_full[3];\n  .reg .pred %p_bad, %p_ok, %p_sc, %p_wrap, %p_wg, %p_rdy;")
             '("  .reg .pred %p_bad, %p_ok, %p_sc;"))
-          (list (if fp8
-                  "  .reg .f32 %d<32>, %f_sw, %f_sx0_r0, %f_sx_r0, %f_sx0_r1, %f_sx_r1, %f_sc0, %f_sc1, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;"
-                  "  .reg .f32 %d<32>, %f_sx, %f_sw, %f_scale, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;")
-                "  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;"
-                "  .reg .u32 %r_tid, %u_m, %u_n, %u_k, %u32_t, %smem_base, %stg;"
-                "  .reg .u32 %row_base, %col_base, %k_it, %k_bytes, %stride_b;"
-                "  .reg .u32 %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr, %v0, %v1, %v2, %v3;"
-                "  .reg .u32 %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;"
-                "  .reg .u32 %s_idx, %s_lr, %s_lc, %r_end, %c_end;")
+          (list (cat (if fp8 "  .reg .f32 %d<32>, %f_sw, %f_sx0_r0, %f_sx_r0, %f_sx0_r1, %f_sx_r1, %f_sc0, %f_sc1, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;" "  .reg .f32 %d<32>, %f_sx, %f_sw, %f_scale, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;") "\n  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;\n  .reg .u32 %r_tid, %u_m, %u_n, %u_k, %u32_t, %smem_base, %stg;\n  .reg .u32 %row_base, %col_base, %k_it, %k_bytes, %stride_b;")
+                "  .reg .u32 %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr, %v0, %v1, %v2, %v3;\n  .reg .u32 %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;\n  .reg .u32 %s_idx, %s_lr, %s_lc, %r_end, %c_end;")
           (if ws
-            '("  .reg .u32 %r_wtid, %iter, %phase, %mbar_em_base, %mbar_fl_base, %mbar_em_a, %mbar_full_a;"
-              "  .reg .u64 %tok;")
+            '("  .reg .u32 %r_wtid, %iter, %phase, %mbar_em_base, %mbar_fl_base, %mbar_em_a, %mbar_full_a;\n  .reg .u64 %tok;")
             nil)
-          (list (if fp8
-                  "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out, %p_sx0, %l_sx0, %p_sx, %l_sx;"
-                  "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out;")
-                "  .reg .u64 %g_need, %g_off, %g_tmp, %g_addr, %da, %db, %da_s, %db_s;"
-                "  ld.param.u64 %p_x0, [p_x0]; ld.param.u64 %l_x0, [p_x0_len];"
-                "  ld.param.u64 %p_x,  [p_x];  ld.param.u64 %l_x,  [p_x_len];"
-                "  ld.param.u64 %p_w,  [p_w];  ld.param.u64 %l_w,  [p_w_len];"
-                "  ld.param.u64 %p_b,  [p_b];  ld.param.u64 %l_b,  [p_b_len];"
-                "  ld.param.u64 %p_out,[p_out];ld.param.u64 %l_out,[p_out_len];"
-                (if fp8
-                  "  ld.param.u64 %p_sx0, [p_sx0]; ld.param.u64 %l_sx0, [p_sx0_len];\n  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];"
-                  "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];")
-                "  ld.param.u32 %u_m, [p_m]; ld.param.u32 %u_n, [p_n]; ld.param.u32 %u_k, [p_k];"
-                (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;"))
+          (list (cat (if fp8 "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out, %p_sx0, %l_sx0, %p_sx, %l_sx;" "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out;") "\n  .reg .u64 %g_need, %g_off, %g_tmp, %g_addr, %da, %db, %da_s, %db_s;\n  ld.param.u64 %p_x0, [p_x0]; ld.param.u64 %l_x0, [p_x0_len];\n  ld.param.u64 %p_x,  [p_x];  ld.param.u64 %l_x,  [p_x_len];\n  ld.param.u64 %p_w,  [p_w];  ld.param.u64 %l_w,  [p_w_len];")
+                (cat "  ld.param.u64 %p_b,  [p_b];  ld.param.u64 %l_b,  [p_b_len];\n  ld.param.u64 %p_out,[p_out];ld.param.u64 %l_out,[p_out_len];\n" (if fp8 "  ld.param.u64 %p_sx0, [p_sx0]; ld.param.u64 %l_sx0, [p_sx0_len];\n  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];" "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];") "\n  ld.param.u32 %u_m, [p_m]; ld.param.u32 %u_n, [p_n]; ld.param.u32 %u_k, [p_k];\n" (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;")))
           (emit-dcn-guards prec ntid)
-          (list "  mov.u32 %r_tid, %tid.x;"
-                "  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;"
-                "  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;"
-                "  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;"
-                "  setp.gt.u32 %p_sc, %r_end, %u_m; @%p_sc bra DCN_SCALAR;"
-                "  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra DCN_SCALAR;"
-                (cat "  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra DCN_SCALAR;")
-                "  or.b64 %g_tmp, %p_x, %p_w; and.b64 %g_tmp, %g_tmp, 15;"
-                "  setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra DCN_SCALAR;"
-                "  mov.u32 %smem_base, smem;"))
+          (list (cat "  mov.u32 %r_tid, %tid.x;\n  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;\n  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;\n  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;\n  setp.gt.u32 %p_sc, %r_end, %u_m; @%p_sc bra DCN_SCALAR;\n  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra DCN_SCALAR;\n  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra DCN_SCALAR;")
+                "  or.b64 %g_tmp, %p_x, %p_w; and.b64 %g_tmp, %g_tmp, 15;\n  setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra DCN_SCALAR;\n  mov.u32 %smem_base, smem;"))
         nil)))
 
   ;; Emits 4-stage SW128 pipelined Hopper sm_90a WGMMA DCN-V2 cross layer PTX.
@@ -561,18 +457,12 @@
             (emit-dcn-prologue nm prec nil)
             (list (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
             (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 0 nil)
-            (list "  mov.u32 %k_it, 0;" "  mov.u32 %stg, 0;" "DCN_PIPE_LOOP:"
-                  "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_PIPE_DRAIN;"
-                  (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+            (list (cat "  mov.u32 %k_it, 0;\n  mov.u32 %stg, 0;\nDCN_PIPE_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_PIPE_DRAIN;\n  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
             (emit-sw128-tile-xfer nil 0 "%p_x" "%stride_b" "%row_base" "%k_bytes")
             (emit-sw128-tile-xfer nil 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
             '("  fence.proxy.async.shared::cta;" "  bar.sync 0;")
             (emit-sw128-stage-desc "%da_s" "%da") (emit-sw128-stage-desc "%db_s" "%db")
-            (list "  wgmma.fence.sync.aligned;" (emit-wgmma prec "d" "%da_s" "%db_s")
-                  "  wgmma.commit_group.sync.aligned;" "  wgmma.wait_group.sync.aligned 2;"
-                  (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
-                  "  add.u32 %stg, %stg, 1;" "  and.b32 %stg, %stg, 3;"
-                  "  bra DCN_PIPE_LOOP;" "DCN_PIPE_DRAIN:" "  wgmma.wait_group.sync.aligned 0;")
+            (list (cat "  wgmma.fence.sync.aligned;\n" (emit-wgmma prec "d" "%da_s" "%db_s") "\n  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 2;\n  add.u32 %k_it, %k_it, " (str bk) ";\n  add.u32 %stg, %stg, 1;\n  and.b32 %stg, %stg, 3;\n  bra DCN_PIPE_LOOP;\nDCN_PIPE_DRAIN:\n  wgmma.wait_group.sync.aligned 0;"))
             (emit-dcn-epi-and-scalar prec 128 "%r_tid"))
           nil))))
 
@@ -582,70 +472,39 @@
 
   ;; Emits 64-bit overflow-checked mul.lo (%g_need = %g_tmp * dim) + 60-bit cap trap.
   (def- emit-moe-mul60 ((dim str)) -> (list str)
-    (list (cat "  cvt.u64.u32 %g_need, " dim ";")
-          "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
-          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
-          "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"))
+    (list (cat "  cvt.u64.u32 %g_need, " dim ";\n  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;\n  mul.lo.u64 %g_need, %g_tmp, %g_need;\n  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;")))
 
   ;; Emits 719 guards + CTA-uniform count-skip for pipelined MoE GEMM.
   (def- emit-moe-guards-skip ((prec sym) (two-w bool)) -> (list str)
     (let ((eb (elem-bytes prec)) (fp8 (eq prec 'fp8_e4m3)))
       (cat-lists
         (list
-          '("  mov.u32 %u32_t, %ntid.x; setp.ne.u32 %p_bad, %u32_t, 128; @%p_bad trap;"
-            "  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
-            "  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
-            "  setp.eq.u32 %p_bad, %u_e, 0; @%p_bad trap;" "  setp.gt.u32 %p_bad, %u_e, 64; @%p_bad trap;"
-            "  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, %u_e; @%p_bad trap;"
-            "  setp.eq.u32 %p_bad, %u_t, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_t, 1073741823; @%p_bad trap;"
-            "  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;"
-            "  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;"
-            "  setp.gt.u32 %p_bad, %u_cap, %u_t; @%p_bad trap;"
-            "  cvt.u64.u32 %g_need, %u_e; setp.lt.u64 %p_bad, %l_cnt, %g_need; @%p_bad trap;"
-            "  selp.u32 %u_slot, %u_cap, %u_t, %p_cap_nz;"
-            "  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;"
-            "  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
-            "  add.u32 %u32_t, %u_slot, 63; shr.u32 %u32_t, %u32_t, 6;"
-            "  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
-            "  mul.wide.u32 %g_tmp, %u_e, %u_slot;")
+          '("  mov.u32 %u32_t, %ntid.x; setp.ne.u32 %p_bad, %u32_t, 128; @%p_bad trap;\n  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;\n  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_e, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %u_e, 64; @%p_bad trap;\n  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, %u_e; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_t, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_t, 1073741823; @%p_bad trap;"
+            "  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;\n  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;\n  setp.gt.u32 %p_bad, %u_cap, %u_t; @%p_bad trap;\n  cvt.u64.u32 %g_need, %u_e; setp.lt.u64 %p_bad, %l_cnt, %g_need; @%p_bad trap;\n  selp.u32 %u_slot, %u_cap, %u_t, %p_cap_nz;\n  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;"
+            "  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;\n  add.u32 %u32_t, %u_slot, 63; shr.u32 %u32_t, %u32_t, 6;\n  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;\n  mul.wide.u32 %g_tmp, %u_e, %u_slot;")
           (emit-moe-mul60 "%u_k") '("  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;")
           (emit-moe-mul60 "%u_n") '("  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;")
           (if fp8
-            '("  setp.lt.u64 %p_bad, %l_sx, %g_tmp; @%p_bad trap;"
-              "  and.b64 %g_need, %p_sx, 3; setp.ne.u64 %p_bad, %g_need, 0; @%p_bad trap;")
+            '("  setp.lt.u64 %p_bad, %l_sx, %g_tmp; @%p_bad trap;\n  and.b64 %g_need, %p_sx, 3; setp.ne.u64 %p_bad, %g_need, 0; @%p_bad trap;")
             nil)
-          '("  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_need, %u_e;"
-            "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
-            "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
-            "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
-            "  setp.lt.u64 %p_bad, %l_w1, %g_need; @%p_bad trap;")
+          '("  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_need, %u_e;\n  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;\n  mul.lo.u64 %g_need, %g_tmp, %g_need;\n  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;\n  setp.lt.u64 %p_bad, %l_w1, %g_need; @%p_bad trap;")
           (if two-w '("  setp.lt.u64 %p_bad, %l_w2, %g_need; @%p_bad trap;") nil)
-          '("  or.b64 %g_tmp, %p_cnt, %p_out; and.b64 %g_tmp, %g_tmp, 3;"
-            "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+          '("  or.b64 %g_tmp, %p_cnt, %p_out; and.b64 %g_tmp, %g_tmp, 3;\n  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
           (if (fx= eb 2)
             (cat-lists (list '("  or.b64 %g_tmp, %p_x, %p_w1;")
                              (if two-w '("  or.b64 %g_tmp, %g_tmp, %p_w2;") nil)
                              '("  and.b64 %g_tmp, %g_tmp, 1; setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")) nil)
             nil)
-          '("  mov.u32 %u_eid, %ctaid.z; mul.wide.u32 %g_off, %u_eid, 4;"
-            "  add.u64 %g_addr, %p_cnt, %g_off; ld.global.u32 %u_cnt, [%g_addr];"
-            "  min.u32 %u_cnt, %u_cnt, %u_slot;"
-            "  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;"
-            "  setp.ge.u32 %p_skip, %row_base, %u_cnt; @%p_skip ret;"))
+          '("  mov.u32 %u_eid, %ctaid.z; mul.wide.u32 %g_off, %u_eid, 4;\n  add.u64 %g_addr, %p_cnt, %g_off; ld.global.u32 %u_cnt, [%g_addr];\n  min.u32 %u_cnt, %u_cnt, %u_slot;\n  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;\n  setp.ge.u32 %p_skip, %row_base, %u_cnt; @%p_skip ret;"))
         nil)))
 
   ;; Emits expert-slice base pointer calculations for pipelined MoE GEMM.
   (def- emit-moe-ptrs ((eb i64) (two-w bool) (fp8 bool)) -> (list str)
     (cat-lists
       (list
-        (list "  mul.wide.u32 %g_tmp, %u_eid, %u_slot;"
-              "  cvt.u64.u32 %g_off, %u_k; mul.lo.u64 %g_off, %g_tmp, %g_off;"
-              (cat "  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_x_e, %p_x, %g_off;")
-              "  cvt.u64.u32 %g_off, %u_n; mul.lo.u64 %g_off, %g_tmp, %g_off;"
-              "  shl.b64 %g_off, %g_off, 2; add.u64 %p_out_e, %p_out, %g_off;")
+        (list (cat "  mul.wide.u32 %g_tmp, %u_eid, %u_slot;\n  cvt.u64.u32 %g_off, %u_k; mul.lo.u64 %g_off, %g_tmp, %g_off;\n  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_x_e, %p_x, %g_off;\n  cvt.u64.u32 %g_off, %u_n; mul.lo.u64 %g_off, %g_tmp, %g_off;\n  shl.b64 %g_off, %g_off, 2; add.u64 %p_out_e, %p_out, %g_off;"))
         (if fp8 '("  shl.b64 %g_off, %g_tmp, 2; add.u64 %p_sx_e, %p_sx, %g_off;") nil)
-        (list "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_off, %u_eid; mul.lo.u64 %g_off, %g_tmp, %g_off;"
-              (cat "  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_w1_e, %p_w1, %g_off;"))
+        (list (cat "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_off, %u_eid; mul.lo.u64 %g_off, %g_tmp, %g_off;\n  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_w1_e, %p_w1, %g_off;"))
         (if two-w '("  add.u64 %p_w2_e, %p_w2, %g_off;") nil))
       nil))
 
@@ -654,64 +513,24 @@
     (append
       (cond
         ((eq mode 'swiglu)
-         (list (cat "  mul.rn.f32 %f_u, " u-reg ", " sc-reg ";")
-               "  mul.rn.f32 %f_t, %f_g, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;"
-               "  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;"
-               "  mul.rn.f32 %f_out, %f_g, %f_t; mul.rn.f32 %f_out, %f_out, %f_u;"))
+         (list (cat "  mul.rn.f32 %f_u, " u-reg ", " sc-reg ";\n  mul.rn.f32 %f_t, %f_g, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 %f_out, %f_g, %f_t; mul.rn.f32 %f_out, %f_out, %f_u;")))
         ((eq mode 'relu) '("  max.NaN.f32 %f_out, %f_g, 0f00000000;"))
         (t '("  mov.f32 %f_out, %f_g;")))
-      (list (cat "  mul.wide.u32 %g_off, " r-reg ", %u_n; cvt.u64.u32 %g_tmp, %e_c;")
-            "  add.u64 %g_off, %g_off, %g_tmp; shl.b64 %g_off, %g_off, 2;"
-            "  add.u64 %g_addr, %p_out_e, %g_off; st.global.f32 [%g_addr], %f_out;")))
+      (list (cat "  mul.wide.u32 %g_off, " r-reg ", %u_n; cvt.u64.u32 %g_tmp, %e_c;\n  add.u64 %g_off, %g_off, %g_tmp; shl.b64 %g_off, %g_off, 2;\n  add.u64 %g_addr, %p_out_e, %g_off; st.global.f32 [%g_addr], %f_out;"))))
 
   ;; Emits PTX header, params, and declarations for pipelined MoE GEMM.
   (def- emit-moe-header ((nm str) (mode sym) (fp8 bool)) -> (list str)
     (let ((swi (eq mode 'swiglu)) (dn (eq mode 'down)))
       (list
-        ".version 8.5" ".target sm_90a" ".address_size 64" "" (cat ".visible .entry " nm "(")
-        (if dn
-          "  .param .u64 p_a, .param .u64 p_a_len,\n  .param .u64 p_wd, .param .u64 p_wd_len,"
-          "  .param .u64 p_x, .param .u64 p_x_len,\n  .param .u64 p_wg, .param .u64 p_wg_len,\n  .param .u64 p_wu, .param .u64 p_wu_len,")
-        "  .param .u64 p_counts, .param .u64 p_counts_len," "  .param .u64 p_out, .param .u64 p_out_len,"
-        (cond ((and dn fp8) "  .param .u64 p_sa, .param .u64 p_sa_len, .param .f32 p_sw,")
-              (dn "  .param .f32 p_sa, .param .f32 p_sw,")
-              (fp8 "  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw,")
-              (t "  .param .f32 p_sx, .param .f32 p_sw,"))
-        (if dn
-          "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_h, .param .u32 p_d"
-          "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_d, .param .u32 p_h")
-        ") {"
-        (if swi "  .shared .align 1024 .b8 smem[24576];" "  .shared .align 1024 .b8 smem[16384];")
-        "  .reg .pred %p_bad, %p_ok, %p_sc, %p_skip, %p_cap_nz;"
-        (cond ((and swi fp8) "  .reg .f32 %g<32>, %u<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;")
-              (swi "  .reg .f32 %g<32>, %u<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;")
-              (fp8 "  .reg .f32 %g<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_xv, %f_wv, %f_out;")
-              (t "  .reg .f32 %g<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_xv, %f_wv, %f_out;"))
-        "  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;"
-        "  .reg .u32 %r_tid, %u_e, %u_cap, %u_t, %u_k, %u_n, %u_slot, %u_eid, %u_cnt;"
-        "  .reg .u32 %u32_t, %smem_base, %stg, %row_base, %col_base, %r_end, %c_end;"
-        "  .reg .u32 %k_it, %k_bytes, %stride_b, %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr;"
-        "  .reg .u32 %v0, %v1, %v2, %v3, %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;"
-        "  .reg .u32 %s_idx, %s_lr, %s_lc;"
-        (cat "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1," (if swi " %p_w2, %l_w2," "")
-             " %p_cnt, %l_cnt, %p_out, %l_out" (if fp8 ", %p_sx, %l_sx, %p_sx_e;" ";"))
-        (if swi
-          "  .reg .u64 %p_x_e, %p_w1_e, %p_w2_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %db2, %da_s, %db1_s, %db2_s;"
-          "  .reg .u64 %p_x_e, %p_w1_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %da_s, %db1_s;")
-        (cond (dn "  ld.param.u64 %p_x, [p_a]; ld.param.u64 %l_x, [p_a_len];\n  ld.param.u64 %p_w1, [p_wd]; ld.param.u64 %l_w1, [p_wd_len];")
-              (swi "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];\n  ld.param.u64 %p_w2, [p_wu]; ld.param.u64 %l_w2, [p_wu_len];")
-              (t "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];"))
-        "  ld.param.u64 %p_cnt, [p_counts]; ld.param.u64 %l_cnt, [p_counts_len];"
-        "  ld.param.u64 %p_out, [p_out]; ld.param.u64 %l_out, [p_out_len];"
-        (cond ((and dn fp8) "  ld.param.u64 %p_sx, [p_sa]; ld.param.u64 %l_sx, [p_sa_len]; ld.param.f32 %f_sw, [p_sw];")
-              (dn "  ld.param.f32 %f_sx, [p_sa]; ld.param.f32 %f_sw, [p_sw];")
-              (fp8 "  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];")
-              (t "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];"))
-        (if dn
-          "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_h]; ld.param.u32 %u_n, [p_d];"
-          "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_d]; ld.param.u32 %u_n, [p_h];")
-        (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;")
-        "  setp.ne.u32 %p_cap_nz, %u_cap, 0;")))
+        (cat ".version 8.5\n.target sm_90a\n.address_size 64\n\n.visible .entry " nm "(\n" (if dn "  .param .u64 p_a, .param .u64 p_a_len,\n  .param .u64 p_wd, .param .u64 p_wd_len," "  .param .u64 p_x, .param .u64 p_x_len,\n  .param .u64 p_wg, .param .u64 p_wg_len,\n  .param .u64 p_wu, .param .u64 p_wu_len,") "\n  .param .u64 p_counts, .param .u64 p_counts_len,\n  .param .u64 p_out, .param .u64 p_out_len,")
+        (cat (cond ((and dn fp8) "  .param .u64 p_sa, .param .u64 p_sa_len, .param .f32 p_sw,") (dn "  .param .f32 p_sa, .param .f32 p_sw,") (fp8 "  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw,") (t "  .param .f32 p_sx, .param .f32 p_sw,")) "\n" (if dn "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_h, .param .u32 p_d" "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_d, .param .u32 p_h") "\n) {")
+        (cat (if swi "  .shared .align 1024 .b8 smem[24576];" "  .shared .align 1024 .b8 smem[16384];") "\n  .reg .pred %p_bad, %p_ok, %p_sc, %p_skip, %p_cap_nz;")
+        (cat (cond ((and swi fp8) "  .reg .f32 %g<32>, %u<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;") (swi "  .reg .f32 %g<32>, %u<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;") (fp8 "  .reg .f32 %g<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_xv, %f_wv, %f_out;") (t "  .reg .f32 %g<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_xv, %f_wv, %f_out;")) "\n  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;")
+        "  .reg .u32 %r_tid, %u_e, %u_cap, %u_t, %u_k, %u_n, %u_slot, %u_eid, %u_cnt;\n  .reg .u32 %u32_t, %smem_base, %stg, %row_base, %col_base, %r_end, %c_end;\n  .reg .u32 %k_it, %k_bytes, %stride_b, %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr;\n  .reg .u32 %v0, %v1, %v2, %v3, %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;\n  .reg .u32 %s_idx, %s_lr, %s_lc;"
+        (cat "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1," (if swi " %p_w2, %l_w2," "") " %p_cnt, %l_cnt, %p_out, %l_out" (if fp8 ", %p_sx, %l_sx, %p_sx_e;" ";") "\n" (if swi "  .reg .u64 %p_x_e, %p_w1_e, %p_w2_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %db2, %da_s, %db1_s, %db2_s;" "  .reg .u64 %p_x_e, %p_w1_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %da_s, %db1_s;"))
+        (cond (dn "  ld.param.u64 %p_x, [p_a]; ld.param.u64 %l_x, [p_a_len];\n  ld.param.u64 %p_w1, [p_wd]; ld.param.u64 %l_w1, [p_wd_len];") (swi "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];\n  ld.param.u64 %p_w2, [p_wu]; ld.param.u64 %l_w2, [p_wu_len];") (t "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];"))
+        (cat "  ld.param.u64 %p_cnt, [p_counts]; ld.param.u64 %l_cnt, [p_counts_len];\n  ld.param.u64 %p_out, [p_out]; ld.param.u64 %l_out, [p_out_len];\n" (cond ((and dn fp8) "  ld.param.u64 %p_sx, [p_sa]; ld.param.u64 %l_sx, [p_sa_len]; ld.param.f32 %f_sw, [p_sw];") (dn "  ld.param.f32 %f_sx, [p_sa]; ld.param.f32 %f_sw, [p_sw];") (fp8 "  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];") (t "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];")))
+        (cat (if dn "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_h]; ld.param.u32 %u_n, [p_d];" "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_d]; ld.param.u32 %u_n, [p_h];") "\n" (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;") "\n  setp.ne.u32 %p_cap_nz, %u_cap, 0;"))))
 
   ;; Emits 4-stage SW128 pipelined Hopper sm_90a count-skipping MoE GEMM PTX ('swiglu, 'relu, or 'down).
   (def moe-sm90a-pipe-gemm-ptx ((prec sym) (mode sym)) -> str
@@ -722,22 +541,12 @@
         (cat-lists
           (list
             (emit-moe-header nm mode fp8) (emit-moe-guards-skip prec swi) (emit-moe-ptrs eb swi fp8)
-            (list "  mov.u32 %r_tid, %tid.x;"
-                  "  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;"
-                  "  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;"
-                  "  setp.gt.u32 %p_sc, %r_end, %u_cnt; @%p_sc bra MOE_SCALAR;"
-                  "  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra MOE_SCALAR;"
-                  (cat "  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra MOE_SCALAR;")
-                  (if swi "  or.b64 %g_tmp, %p_x_e, %p_w1_e; or.b64 %g_tmp, %g_tmp, %p_w2_e;"
-                    "  or.b64 %g_tmp, %p_x_e, %p_w1_e;")
-                  "  and.b64 %g_tmp, %g_tmp, 15; setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra MOE_SCALAR;"
-                  "  mov.u32 %smem_base, smem;" (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
+            (list (cat "  mov.u32 %r_tid, %tid.x;\n  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;\n  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;\n  setp.gt.u32 %p_sc, %r_end, %u_cnt; @%p_sc bra MOE_SCALAR;\n  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra MOE_SCALAR;\n  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra MOE_SCALAR;\n" (if swi "  or.b64 %g_tmp, %p_x_e, %p_w1_e; or.b64 %g_tmp, %g_tmp, %p_w2_e;" "  or.b64 %g_tmp, %p_x_e, %p_w1_e;"))
+                  (cat "  and.b64 %g_tmp, %g_tmp, 15; setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra MOE_SCALAR;\n  mov.u32 %smem_base, smem;\n  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
             (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db1" 8192)
             (if swi (emit-sw128-base-desc "%db2" 16384) nil)
             (zero-acc "g" 0 nil) (if swi (zero-acc "u" 0 nil) nil)
-            (list "  mov.u32 %k_it, 0; mov.u32 %stg, 0;" "MOE_PIPE_LOOP:"
-                  "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra MOE_PIPE_DRAIN;"
-                  (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+            (list (cat "  mov.u32 %k_it, 0; mov.u32 %stg, 0;\nMOE_PIPE_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra MOE_PIPE_DRAIN;\n  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
             (emit-sw128-tile-xfer nil 0 "%p_x_e" "%stride_b" "%row_base" "%k_bytes")
             (emit-sw128-tile-xfer nil 8192 "%p_w1_e" "%stride_b" "%col_base" "%k_bytes")
             (if swi (emit-sw128-tile-xfer nil 16384 "%p_w2_e" "%stride_b" "%col_base" "%k_bytes") nil)
@@ -746,21 +555,14 @@
             (if swi (emit-sw128-stage-desc "%db2_s" "%db2") nil)
             (list "  wgmma.fence.sync.aligned;" (emit-wgmma prec "g" "%da_s" "%db1_s"))
             (if swi (list (emit-wgmma prec "u" "%da_s" "%db2_s")) nil)
-            (list "  wgmma.commit_group.sync.aligned;" "  wgmma.wait_group.sync.aligned 2;"
-                  (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
-                  "  add.u32 %stg, %stg, 1; and.b32 %stg, %stg, 3;"
-                  "  bra MOE_PIPE_LOOP;" "MOE_PIPE_DRAIN:" "  wgmma.wait_group.sync.aligned 0;")
+            (list (cat "  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 2;\n  add.u32 %k_it, %k_it, " (str bk) ";\n  add.u32 %stg, %stg, 1; and.b32 %stg, %stg, 3;\n  bra MOE_PIPE_LOOP;\nMOE_PIPE_DRAIN:\n  wgmma.wait_group.sync.aligned 0;"))
             (emit-epi-coords "%r_tid")
             (if fp8
-              '("  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
-                "  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;"
-                "  mul.wide.u32 %g_off, %e_r1, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
-                "  ld.global.f32 %f_sc1, [%g_addr]; mul.rn.f32 %f_sc1, %f_sc1, %f_sw;")
+              '("  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;\n  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;\n  mul.wide.u32 %g_off, %e_r1, 4; add.u64 %g_addr, %p_sx_e, %g_off;\n  ld.global.f32 %f_sc1, [%g_addr]; mul.rn.f32 %f_sc1, %f_sc1, %f_sw;")
               nil)
             (emit-epi-loop prec 0
               (lambda ((rr str) (co i64) (idx i64) (sc str))
-                (append (list (cat "  add.u32 %e_c, %c_base, " (str co) ";")
-                              (cat "  mul.rn.f32 %f_g, %g" (str idx) ", " sc ";"))
+                (append (list (cat "  add.u32 %e_c, %c_base, " (str co) ";\n  mul.rn.f32 %f_g, %g" (str idx) ", " sc ";"))
                         (emit-moe-act-store mode rr (cat "%u" (str idx)) sc)))
               nil)
             '("  bra MOE_DONE;")
@@ -777,9 +579,7 @@
                 nil)
               (cat-lists
                 (list (if fp8
-                        '("  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
-                          "  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;"
-                          "  mul.rn.f32 %f_g, %f_g, %f_sc0;")
+                        '("  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;\n  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;\n  mul.rn.f32 %f_g, %f_g, %f_sc0;")
                         '("  mul.rn.f32 %f_g, %f_g, %f_scale;"))
                       (emit-moe-act-store mode "%e_r0" "%f_u" sc-r))
                 nil))
@@ -794,10 +594,7 @@
   (def- emit-ws-stage-step ((bk i64) (extra (list str)) (loop-lbl str)) -> (list str)
     (append (list (cat "  add.u32 %k_it, %k_it, " (str bk) ";"))
             extra
-            (list "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;"
-                  "  selp.u32 %stg, 0, %stg, %p_wrap;"
-                  "  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;"
-                  (cat "  bra " loop-lbl ";"))))
+            (list (cat "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;\n  selp.u32 %stg, 0, %stg, %p_wrap;\n  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;\n  bra " loop-lbl ";"))))
 
   ;; Emits 2-warpgroup (256-thread) warp-specialized cp.async.bulk + mbarrier DCN-V2 PTX.
   (def dcn-sm90a-ws-fwd-ptx ((prec sym)) -> str
@@ -806,43 +603,17 @@
         (cat-lists
           (list
             (emit-dcn-prologue nm prec t)
-            (list "  mov.u32 %mbar_em_base, mbar_empty;" "  mov.u32 %mbar_fl_base, mbar_full;"
-                  (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";")
-                  "  setp.eq.u32 %p_ok, %r_tid, 0; @!%p_ok bra WS_INIT_DONE;"
-                  "  mbarrier.init.shared::cta.b64 [%mbar_em_base], 128;"
-                  "  add.u32 %u32_t, %mbar_em_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
-                  "  add.u32 %u32_t, %mbar_em_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
-                  "  mbarrier.init.shared::cta.b64 [%mbar_fl_base], 128;"
-                  "  add.u32 %u32_t, %mbar_fl_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
-                  "  add.u32 %u32_t, %mbar_fl_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
-                  "WS_INIT_DONE:" "  fence.mbarrier_init.release.cluster;" "  bar.sync 0;"
-                  "  setp.lt.u32 %p_wg, %r_tid, 128; @!%p_wg bra WS_CONSUMER;"
-                  "  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %iter, 0; mov.u32 %phase, 1;"
-                  "WS_PROD_LOOP:" "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_DONE;"
-                  "  shl.b32 %u32_t, %stg, 3;"
-                  "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;"
-                  "  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;"
-                  "  setp.lt.u32 %p_ok, %iter, 3; @%p_ok bra WS_PROD_LOAD;"
-                  "WS_PROD_WAIT:" "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_em_a], %phase;"
-                  "  @!%p_rdy bra WS_PROD_WAIT;"
-                  "WS_PROD_LOAD:" "  mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 %tok, [%mbar_full_a], 32;"
-                  (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+            (list (cat "  mov.u32 %mbar_em_base, mbar_empty;\n  mov.u32 %mbar_fl_base, mbar_full;\n  mul.lo.u32 %stride_b, %u_k, " (str eb) ";\n  setp.eq.u32 %p_ok, %r_tid, 0; @!%p_ok bra WS_INIT_DONE;\n  mbarrier.init.shared::cta.b64 [%mbar_em_base], 128;\n  add.u32 %u32_t, %mbar_em_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;\n  add.u32 %u32_t, %mbar_em_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;\n  mbarrier.init.shared::cta.b64 [%mbar_fl_base], 128;")
+                  "  add.u32 %u32_t, %mbar_fl_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;\n  add.u32 %u32_t, %mbar_fl_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;\nWS_INIT_DONE:\n  fence.mbarrier_init.release.cluster;\n  bar.sync 0;\n  setp.lt.u32 %p_wg, %r_tid, 128; @!%p_wg bra WS_CONSUMER;\n  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %iter, 0; mov.u32 %phase, 1;\nWS_PROD_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_DONE;\n  shl.b32 %u32_t, %stg, 3;"
+                  (cat "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;\n  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;\n  setp.lt.u32 %p_ok, %iter, 3; @%p_ok bra WS_PROD_LOAD;\nWS_PROD_WAIT:\n  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_em_a], %phase;\n  @!%p_rdy bra WS_PROD_WAIT;\nWS_PROD_LOAD:\n  mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 %tok, [%mbar_full_a], 32;\n  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
             (emit-sw128-tile-xfer t 0 "%p_x" "%stride_b" "%row_base" "%k_bytes")
             (emit-sw128-tile-xfer t 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
             (emit-ws-stage-step bk '("  add.u32 %iter, %iter, 1;") "WS_PROD_LOOP")
             '("WS_CONSUMER:" "  sub.u32 %r_wtid, %r_tid, 128;")
             (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 0 nil)
-            '("  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %phase, 0;"
-              "WS_CONS_LOOP:" "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra WS_CONS_EPI;"
-              "  shl.b32 %u32_t, %stg, 3;"
-              "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;"
-              "  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;"
-              "WS_CONS_WAIT:" "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;"
-              "  @!%p_rdy bra WS_CONS_WAIT;")
+            '("  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %phase, 0;\nWS_CONS_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra WS_CONS_EPI;\n  shl.b32 %u32_t, %stg, 3;\n  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;\n  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;\nWS_CONS_WAIT:\n  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;\n  @!%p_rdy bra WS_CONS_WAIT;")
             (emit-sw128-stage-desc "%da_s" "%da") (emit-sw128-stage-desc "%db_s" "%db")
-            (list "  wgmma.fence.sync.aligned;" (emit-wgmma prec "d" "%da_s" "%db_s")
-                  "  wgmma.commit_group.sync.aligned;" "  wgmma.wait_group.sync.aligned 0;"
-                  "  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];")
+            (list (cat "  wgmma.fence.sync.aligned;\n" (emit-wgmma prec "d" "%da_s" "%db_s") "\n  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 0;\n  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];"))
             (emit-ws-stage-step bk nil "WS_CONS_LOOP")
             '("WS_CONS_EPI:")
             (emit-dcn-epi-and-scalar prec 256 "%r_wtid"))

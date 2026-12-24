@@ -128,13 +128,11 @@
 
   ;; Exact gridDim.x == ceil_div(r0, 8) check (64-bit safe).
   (def- gridx-ceil8-1 ((r0 str)) -> (list str)
-    (list (cat "cvt.u64.u32 %rd30, " r0) "add.u64 %rd30, %rd30, 7" "shr.u64 %rd30, %rd30, 3"
-          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30"))
+    (list (cat "cvt.u64.u32 %rd30, " r0 ";\n  add.u64 %rd30, %rd30, 7;\n  shr.u64 %rd30, %rd30, 3;\n  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n  setp.ne.u64 %p29, %rd31, %rd30")))
 
   ;; Exact gridDim.x == ceil_div(r0 * r1, 8) check (64-bit safe).
   (def- gridx-ceil8-2 ((r0 str) (r1 str)) -> (list str)
-    (list (cat "mul.wide.u32 %rd30, " r0 ", " r1) "add.u64 %rd30, %rd30, 7" "shr.u64 %rd30, %rd30, 3"
-          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30"))
+    (list (cat "mul.wide.u32 %rd30, " r0 ", " r1 ";\n  add.u64 %rd30, %rd30, 7;\n  shr.u64 %rd30, %rd30, 3;\n  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n  setp.ne.u64 %p29, %rd31, %rd30")))
 
   ;; Shared CTA/grid prologue lines for fail-closed launch guards.
   (def- guard-cta-prefix () -> (list str)
@@ -217,8 +215,7 @@
             '("setp.eq.u32 %p29, %r82, 0") (list (cat "setp.gt.u32 %p29, %r82, " max-t))
             '("setp.eq.u32 %p29, %r83, 0")
             (if has-et
-              '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
-                "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
+              '("cvt.u64.u32 %rd30, %r83;\n  cvt.u64.u32 %rd31, %r84;\n  add.u64 %rd30, %rd30, %rd31;\n  setp.gt.u64 %p29, %rd30, 32")
               '("setp.gt.u32 %p29, %r83, 32"))
             gx-chk
             '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1"))
@@ -238,41 +235,32 @@
   (def- st-vec128-base ((dt sym) (cs bool) (fbase i64) (pbase i64)) -> (list str)
     (let ((pfx (if cs "st.global.cs.v4." "st.global.v4.")))
       (if (eq dt 'f32)
-        (list (ins (cat pfx "f32 [%rd33], {" (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", "
-                        (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}")))
+        (list (cat "  " pfx "f32 [%rd33], {" (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", " (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "};"))
         (cat-lines
           (list (for-n 4 (lambda ((i i64))
                            (pack2 dt (rg "r" (fx+ pbase i))
                                   (rg "f" (fx+ fbase (fx* 2 i))) (rg "f" (fx+ fbase (fx+ (fx* 2 i) 1))))))
-                (list (ins (cat pfx "b32 [%rd33], {" (rg "r" pbase) ", " (rg "r" (fx+ pbase 1)) ", "
-                                (rg "r" (fx+ pbase 2)) ", " (rg "r" (fx+ pbase 3)) "}"))))))))
+                (list (cat "  " pfx "b32 [%rd33], {" (rg "r" pbase) ", " (rg "r" (fx+ pbase 1)) ", " (rg "r" (fx+ pbase 2)) ", " (rg "r" (fx+ pbase 3)) "};")))))))
 
   ;; Shared 128-bit ReLU-dot step into %f0 (relu-a=t: ReLU on %rd32 with L1::no_allocate; nil: ReLU on %rd34).
   (def- vec-relu-dot-step ((dt sym) (relu-a bool) (r-a i64) (r-b i64)) -> (list str)
     (let ((lda (if relu-a "ld.global.nc.L1::no_allocate.v4." "ld.global.nc.v4.")))
       (if (eq dt 'f32)
         (append
-          (list (ins (cat lda "f32 {%f1, %f2, %f3, %f4}, [%rd32]"))
-                (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]"))
+          (list (cat "  " lda "f32 {%f1, %f2, %f3, %f4}, [%rd32];\n  ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34];"))
           (for-n 4 (lambda ((i i64))
                      (let ((fa (rg "f" (fx+ 1 i))) (fb (rg "f" (fx+ 5 i))))
-                       (list (ins (cat "max.NaN.f32 " (if relu-a fa fb) ", " (if relu-a fa fb) ", 0f00000000"))
-                             (ins (cat "fma.rn.f32 %f0, " fa ", " fb ", %f0")))))))
+                       (list (cat "  max.NaN.f32 " (if relu-a fa fb) ", " (if relu-a fa fb) ", 0f00000000;\n  fma.rn.f32 %f0, " fa ", " fb ", %f0;"))))))
         (cat-lines
           (list
-            (list (ins (cat lda "b32 {" (rg "r" r-a) ", " (rg "r" (fx+ r-a 1)) ", "
-                            (rg "r" (fx+ r-a 2)) ", " (rg "r" (fx+ r-a 3)) "}, [%rd32]"))
-                  (ins (cat "ld.global.nc.v4.b32 {" (rg "r" r-b) ", " (rg "r" (fx+ r-b 1)) ", "
-                            (rg "r" (fx+ r-b 2)) ", " (rg "r" (fx+ r-b 3)) "}, [%rd34]")))
+            (list (cat "  " lda "b32 {" (rg "r" r-a) ", " (rg "r" (fx+ r-a 1)) ", " (rg "r" (fx+ r-a 2)) ", " (rg "r" (fx+ r-a 3)) "}, [%rd32];\n  ld.global.nc.v4.b32 {" (rg "r" r-b) ", " (rg "r" (fx+ r-b 1)) ", " (rg "r" (fx+ r-b 2)) ", " (rg "r" (fx+ r-b 3)) "}, [%rd34];"))
             (for-n 4 (lambda ((i i64))
                        (cat-lines
                          (list (unpack2 dt "%f1" "%f2" (rg "r" (fx+ r-a i)))
                                (unpack2 dt "%f3" "%f4" (rg "r" (fx+ r-b i)))
                                (if relu-a
-                                 (list (ins "max.NaN.f32 %f1, %f1, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
-                                       (ins "max.NaN.f32 %f2, %f2, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f4, %f0"))
-                                 (list (ins "max.NaN.f32 %f3, %f3, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
-                                       (ins "max.NaN.f32 %f4, %f4, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f4, %f0"))))))))))))
+                                 (list "  max.NaN.f32 %f1, %f1, 0f00000000;\n  fma.rn.f32 %f0, %f1, %f3, %f0;\n  max.NaN.f32 %f2, %f2, 0f00000000;\n  fma.rn.f32 %f0, %f2, %f4, %f0;")
+                                 (list "  max.NaN.f32 %f3, %f3, 0f00000000;\n  fma.rn.f32 %f0, %f1, %f3, %f0;\n  max.NaN.f32 %f4, %f4, 0f00000000;\n  fma.rn.f32 %f0, %f2, %f4, %f0;")))))))))))
 
   ;; Emits unpack+ReLU+4-task FMA accumulation for vw elements (4 or dt-vec-w) of expert (%r16 + eoff).
   (def- m4-acc1 ((dt sym) (vw i64) (ftmp i64) (eoff i64) (rbase i64) (fbase i64)) -> (list str)
@@ -302,18 +290,14 @@
       (cat-lines
         (list
           (for-n (fx* 4 vw) (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
-          (list (ins "mov.u32 %r16, 0") (ins "mul.lo.u32 %r22, %r1, %r86")
-                (ins "mad.lo.u32 %r22, %r22, %r81, %r15") (ins (cat "mul.wide.u32 %rd34, %r81, " (str esz))))
+          (list (cat "  mov.u32 %r16, 0;\n  mul.lo.u32 %r22, %r1, %r86;\n  mad.lo.u32 %r22, %r22, %r81, %r15;\n  mul.wide.u32 %rd34, %r81, " (str esz) ";"))
           (addr "%rd32" "%rd2" "%r22" esz)
           (list "Lgcp_m4e2:\n  add.u32 %r19, %r16, 1;\n  setp.ge.u32 %p10, %r19, %r85;\n  @%p10 bra Lgcp_m4e1;\n  add.u64 %rd33, %rd32, %rd34;")
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]")
-                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f46, %f47, %f48, %f49}, [%rd33]"))
-            (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")
-                  (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r34, %r35, %r36, %r37}, [%rd33]")))
+            (list "  ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32];\n  ld.global.nc.L1::no_allocate.v4.f32 {%f46, %f47, %f48, %f49}, [%rd33];")
+            (list "  ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32];\n  ld.global.nc.L1::no_allocate.v4.b32 {%r34, %r35, %r36, %r37}, [%rd33];"))
           (m4-acc1 dt vw 42 0 30 42) (m4-acc1 dt vw 42 1 34 46)
-          (list (ins "add.u32 %r16, %r16, 2") (ins "add.u64 %rd32, %rd33, %rd34") (ins "bra Lgcp_m4e2")
-                "Lgcp_m4e1:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgcp_m4d"))
+          (list "  add.u32 %r16, %r16, 2;\n  add.u64 %rd32, %rd33, %rd34;\n  bra Lgcp_m4e2;\nLgcp_m4e1:\n  setp.ge.u32 %p10, %r16, %r85;\n  @%p10 bra Lgcp_m4d;")
           (if (eq dt 'f32)
             (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]"))
             (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")))
@@ -428,8 +412,7 @@
           (guard-fixed needs extra)
           (nonnull-params ps)
           (list (cat "  mov.u32 %r3, %tid.x;\n  shr.u32 %r4, %r3, 5;\n  and.b32 %r5, %r3, 31;\n  mov.u32 %r1, %ctaid.x;\n  mov.u32 %r2, %ctaid.y;\n  mad.lo.u32 %r6, %r1, 8, %r4;\n  setp.ge.u32 %p0, %r6, %r81;\n  @%p0 bra Lt1f_end;\n  mad.lo.u32 %r7, %r2, %r81, %r6;\n  mul.lo.u32 %r8, %r7, %r82;\n  mul.lo.u32 %r9, %r2, %r82;\n  mov.f32 %f0, 0f00000000;\n  and.b32 %r10, %r82, " (str vmask) ";\n  setp.ne.u32 %p1, %r10, 0;\n  @%p1 bra Lt1f_sc;\n  or.b64 %rd30, %rd1, %rd2;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p1, %rd30, 0;\n  @%p1 bra Lt1f_sc;\n  mul.lo.u32 %r11, %r5, " (str vw) ";"))
-          (list "Lt1f_vl:" (ins "setp.ge.u32 %p2, %r11, %r82") (ins "@%p2 bra Lt1f_red")
-                (ins "add.u32 %r12, %r8, %r11") (ins "add.u32 %r13, %r9, %r11"))
+          (list "Lt1f_vl:\n  setp.ge.u32 %p2, %r11, %r82;\n  @%p2 bra Lt1f_red;\n  add.u32 %r12, %r8, %r11;\n  add.u32 %r13, %r9, %r11;")
           (addr "%rd32" "%rd1" "%r12" esz) (addr "%rd34" "%rd2" "%r13" esz)
           (t1-fwd-vec-step dt)
           (list (cat "  add.u32 %r11, %r11, " (str vstep) ";\n  bra Lt1f_vl;\nLt1f_sc:\n  mov.u32 %r11, %r5;\nLt1f_sl:\n  setp.ge.u32 %p2, %r11, %r82;\n  @%p2 bra Lt1f_red;\n  add.u32 %r12, %r8, %r11;\n  add.u32 %r13, %r9, %r11;"))
@@ -467,16 +450,14 @@
     (if (eq dt 'f32)
       (cat-lines
         (list
-          (list (ins "ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32]")
-                (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]"))
+          (list "  ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32];\n  ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34];")
           (for-n 4 (lambda ((i i64))
                      (let ((wi (rg "f" (fx+ 1 i))) (yi (rg "f" (fx+ 5 i))) (di (rg "f" (fx+ 9 i))))
                        (list (cat "  mul.rn.f32 " di ", %f0, " wi ";\n  setp.gt.f32 %p10, " yi ", 0f00000000;\n  selp.f32 " di ", " di ", 0f00000000, %p10;")))))
           (list (ins "st.global.v4.f32 [%rd33], {%f9, %f10, %f11, %f12}"))))
       (cat-lines
         (list
-          (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]")
-                (ins "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]"))
+          (list "  ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32];\n  ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34];")
           (for-n 4 (lambda ((i i64))
                      (let ((wr (rg "r" (fx+ 20 i))) (yr (rg "r" (fx+ 24 i))) (dr (rg "r" (fx+ 28 i))))
                        (cat-lines (list (unpack2 dt "%f1" "%f2" wr)
@@ -504,8 +485,7 @@
           (list "  mov.u32 %r3, %tid.x;\n  shr.u32 %r4, %r3, 5;\n  and.b32 %r5, %r3, 31;\n  mov.u32 %r1, %ctaid.x;\n  mov.u32 %r2, %ctaid.y;\n  mad.lo.u32 %r6, %r1, 8, %r4;\n  setp.ge.u32 %p0, %r6, %r81;\n  @%p0 bra Lt1b_end;\n  mad.lo.u32 %r7, %r2, %r81, %r6;\n  mul.lo.u32 %r8, %r7, %r82;\n  mul.lo.u32 %r9, %r2, %r82;")
           (ld-elem dt "%f0" "%rd1" "%r7")
           (list (cat "  and.b32 %r10, %r82, " (str vmask) ";\n  setp.ne.u32 %p1, %r10, 0;\n  @%p1 bra Lt1b_sc;\n  or.b64 %rd30, %rd2, %rd3;\n  or.b64 %rd30, %rd30, %rd4;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p1, %rd30, 0;\n  @%p1 bra Lt1b_sc;\n  mul.lo.u32 %r11, %r5, " (str vw) ";"))
-          (list "Lt1b_vl:" (ins "setp.ge.u32 %p2, %r11, %r82") (ins "@%p2 bra Lt1b_end")
-                (ins "add.u32 %r12, %r9, %r11") (ins "add.u32 %r13, %r8, %r11"))
+          (list "Lt1b_vl:\n  setp.ge.u32 %p2, %r11, %r82;\n  @%p2 bra Lt1b_end;\n  add.u32 %r12, %r9, %r11;\n  add.u32 %r13, %r8, %r11;")
           (addr "%rd32" "%rd2" "%r12" esz) (addr "%rd34" "%rd3" "%r13" esz)
           (addr "%rd33" "%rd4" "%r13" esz)
           (t1-bwd-vec-step dt)
@@ -549,9 +529,7 @@
           (list "  ld.global.nc.f32 %f20, [%rd32];\n  mad.lo.u32 %r18, %r16, %r80, %r4;\n  mad.lo.u32 %r18, %r18, %r81, %r15;")
           (addr "%rd32" "%rd1" "%r18" esz)
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]")
-                  (ins "fma.rn.f32 %f10, %f20, %f21, %f10") (ins "fma.rn.f32 %f11, %f20, %f22, %f11")
-                  (ins "fma.rn.f32 %f12, %f20, %f23, %f12") (ins "fma.rn.f32 %f13, %f20, %f24, %f13"))
+            (list "  ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32];\n  fma.rn.f32 %f10, %f20, %f21, %f10;\n  fma.rn.f32 %f11, %f20, %f22, %f11;\n  fma.rn.f32 %f12, %f20, %f23, %f12;\n  fma.rn.f32 %f13, %f20, %f24, %f13;")
             (cat-lines
               (list
                 (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
@@ -563,8 +541,7 @@
                                      (list (cat "  fma.rn.f32 " a0 ", %f20, %f21, " a0 ";\n  fma.rn.f32 " a1 ", %f20, %f22, " a1 ";")))))))))
           (list "  add.u32 %r16, %r16, 1;\n  bra Lber_vt;\nLber_vsp:\n  sub.u32 %r19, %r5, %r83;\n  div.u32 %r20, %r19, %r84;\n  rem.u32 %r21, %r19, %r84;\n  add.u32 %r21, %r21, %r83;\n  mad.lo.u32 %r17, %r4, %r82, %r20;\n  mad.lo.u32 %r17, %r17, %r85, %r21;")
           (addr "%rd32" "%rd2" "%r17" 4)
-          (list (ins "ld.global.nc.f32 %f20, [%rd32]")
-                (ins "mad.lo.u32 %r18, %r20, %r80, %r4") (ins "mad.lo.u32 %r18, %r18, %r81, %r15"))
+          (list "  ld.global.nc.f32 %f20, [%rd32];\n  mad.lo.u32 %r18, %r20, %r80, %r4;\n  mad.lo.u32 %r18, %r18, %r81, %r15;")
           (addr "%rd32" "%rd1" "%r18" esz)
           (if (eq dt 'f32)
             (list "  ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32];\n  mul.rn.f32 %f10, %f20, %f21;\n  mul.rn.f32 %f11, %f20, %f22;\n  mul.rn.f32 %f12, %f20, %f23;\n  mul.rn.f32 %f13, %f20, %f24;")
@@ -605,13 +582,11 @@
       (list
         (list "  mov.f32 %f10, 0f00000000;\n  setp.ge.u32 %p2, %r5, %r83;\n  @%p2 bra Lber_ssp;\n  mov.u32 %r16, 0;\nLber_st:\n  setp.ge.u32 %p3, %r16, %r82;\n  @%p3 bra Lber_sst;\n  mad.lo.u32 %r17, %r4, %r82, %r16;\n  mad.lo.u32 %r17, %r17, %r85, %r5;")
         (addr "%rd32" "%rd2" "%r17" 4)
-        (list (ins "ld.global.nc.f32 %f20, [%rd32]")
-              (ins "mad.lo.u32 %r18, %r16, %r80, %r4") (ins "mad.lo.u32 %r18, %r18, %r81, %r24"))
+        (list "  ld.global.nc.f32 %f20, [%rd32];\n  mad.lo.u32 %r18, %r16, %r80, %r4;\n  mad.lo.u32 %r18, %r18, %r81, %r24;")
         (ld-elem dt "%f21" "%rd1" "%r18")
         (list "  fma.rn.f32 %f10, %f20, %f21, %f10;\n  add.u32 %r16, %r16, 1;\n  bra Lber_st;\nLber_ssp:\n  sub.u32 %r19, %r5, %r83;\n  div.u32 %r20, %r19, %r84;\n  rem.u32 %r21, %r19, %r84;\n  add.u32 %r21, %r21, %r83;\n  mad.lo.u32 %r17, %r4, %r82, %r20;\n  mad.lo.u32 %r17, %r17, %r85, %r21;")
         (addr "%rd32" "%rd2" "%r17" 4)
-        (list (ins "ld.global.nc.f32 %f20, [%rd32]")
-              (ins "mad.lo.u32 %r18, %r20, %r80, %r4") (ins "mad.lo.u32 %r18, %r18, %r81, %r24"))
+        (list "  ld.global.nc.f32 %f20, [%rd32];\n  mad.lo.u32 %r18, %r20, %r80, %r4;\n  mad.lo.u32 %r18, %r18, %r81, %r24;")
         (ld-elem dt "%f21" "%rd1" "%r18")
         (list "  mul.rn.f32 %f10, %f20, %f21;\nLber_sst:\n  mad.lo.u32 %r22, %r1, %r81, %r24;")
         (ld-elem dt "%f22" "%rd3" "%r22")
@@ -640,9 +615,7 @@
           (list (cat "  mov.u32 %r3, %tid.x;\n  shr.u32 %r6, %r3, 5;\n  and.b32 %r7, %r3, 31;\n  mov.u32 %r2, %ctaid.x;\n  mad.lo.u32 %r1, %r2, 8, %r6;\n  mul.lo.u32 %r8, %r80, %r86;\n  setp.ge.u32 %p0, %r1, %r8;\n  @%p0 bra Lber_end;\n  div.u32 %r4, %r1, %r86;\n  rem.u32 %r5, %r1, %r86;\n  and.b32 %r14, %r81, " (str vmask) ";\n  setp.ne.u32 %p7, %r14, 0;\n  @%p7 bra Lber_sc;\n  or.b64 %rd30, %rd1, %rd3;\n  or.b64 %rd30, %rd30, %rd4;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p7, %rd30, 0;\n  @%p7 bra Lber_sc;\n  mul.lo.u32 %r15, %r7, " (str vw) ";"))
           (list "Lber_vd:" (ins "setp.ge.u32 %p8, %r15, %r81") (ins "@%p8 bra Lber_end"))
           (bwd-er-vec-body dt)
-          (list (ins (cat "add.u32 %r15, %r15, " (str vstep))) (ins "bra Lber_vd")
-                "Lber_sc:" (ins "mov.u32 %r24, %r7")
-                "Lber_sd:" (ins "setp.ge.u32 %p8, %r24, %r81") (ins "@%p8 bra Lber_end"))
+          (list (cat "  add.u32 %r15, %r15, " (str vstep) ";\n  bra Lber_vd;\nLber_sc:\n  mov.u32 %r24, %r7;\nLber_sd:\n  setp.ge.u32 %p8, %r24, %r81;\n  @%p8 bra Lber_end;"))
           (bwd-er-scalar-body dt)
           (list "  add.u32 %r24, %r24, 32;\n  bra Lber_sd;\nLber_end:\n  ret;\n}")))))
 
@@ -748,9 +721,7 @@
   (def- ld-vec128-f ((dt sym) (base str) (idx str) (fbase i64)) -> (list str)
     (append (addr "%rd32" base idx (dt-esz dt))
             (if (eq dt 'f32)
-              (list (ins (cat "ld.global.nc.v4.f32 {"
-                              (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", "
-                              (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}, [%rd32]")))
+              (list (cat "  ld.global.nc.v4.f32 {" (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", " (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}, [%rd32];"))
               (cat-lines
                 (list (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
                       (for-n 4 (lambda ((i i64))
@@ -777,10 +748,8 @@
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 2147483647")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 2147483647")
                         '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 64")
-                        '("cvt.u64.u32 %rd30, %r82" "add.u64 %rd30, %rd30, 255" "shr.u64 %rd30, %rd30, 8"
-                          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
-                        '("mul.wide.u32 %rd30, %r80, %r83" "mov.u32 %r91, %nctaid.y"
-                          "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        '("cvt.u64.u32 %rd30, %r82;\n  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;\n  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n  setp.ne.u64 %p29, %rd31, %rd30")
+                        '("mul.wide.u32 %rd30, %r80, %r83;\n  mov.u32 %r91, %nctaid.y;\n  cvt.u64.u32 %rd31, %r91;\n  setp.ne.u64 %p29, %rd31, %rd30")
                         (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
                         (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" amask)
                         (ptr-align-chk "%rd5" 3))))
@@ -790,21 +759,10 @@
           (load-params ps 1 80)
           (guard-fixed needs extra)
           (nonnull-params ps)
-          (map-ins (list "mov.u32 %r0, %ctaid.x" "shl.b32 %r0, %r0, 8"
-                         "mov.u32 %r1, %tid.x" "mov.u32 %r3, %ctaid.y"
-                         "div.u32 %r4, %r3, %r83" "rem.u32 %r5, %r3, %r83"
-                         "add.u32 %r6, %r81, %r83" "sub.u32 %r6, %r6, 1" "div.u32 %r6, %r6, %r83"
-                         "mul.lo.u32 %r7, %r5, %r6" "add.u32 %r8, %r7, %r6" "min.u32 %r8, %r8, %r81"
-                         "mul.lo.u32 %r10, %r4, %r81"
-                         (cat "and.b32 %r16, %r82, " (str vmask))
-                         "setp.ne.u32 %p7, %r16, 0" "@%p7 bra Lt1f_sc"
-                         "or.b64 %rd30, %rd2, %rd3" "or.b64 %rd30, %rd30, %rd4"
-                         "and.b64 %rd30, %rd30, 15" "setp.ne.u64 %p7, %rd30, 0" "@%p7 bra Lt1f_sc"
+          (list (cat "  mov.u32 %r0, %ctaid.x;\n  shl.b32 %r0, %r0, 8;\n  mov.u32 %r1, %tid.x;\n  mov.u32 %r3, %ctaid.y;\n  div.u32 %r4, %r3, %r83;\n  rem.u32 %r5, %r3, %r83;\n  add.u32 %r6, %r81, %r83;\n  sub.u32 %r6, %r6, 1;\n  div.u32 %r6, %r6, %r83;\n  mul.lo.u32 %r7, %r5, %r6;\n  add.u32 %r8, %r7, %r6;\n  min.u32 %r8, %r8, %r81;\n  mul.lo.u32 %r10, %r4, %r81;\n  and.b32 %r16, %r82, " (str vmask) ";\n  setp.ne.u32 %p7, %r16, 0;\n  @%p7 bra Lt1f_sc;\n  or.b64 %rd30, %rd2, %rd3;")
+                         "  or.b64 %rd30, %rd30, %rd4;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p7, %rd30, 0;\n  @%p7 bra Lt1f_sc;"
                          ;; Vectorized 128-bit path: row_lane=%r17 (0..vw-1), col_vec=%r18 (0..nv-1)
-                         (cat "shr.u32 %r17, %r1, " (str nvsh))
-                         (cat "and.b32 %r18, %r1, " (str nvmask))
-                         (cat "shl.b32 %r19, %r18, " (str vsh))
-                         "add.u32 %r2, %r0, %r19"))
+                         (cat "  shr.u32 %r17, %r1, " (str nvsh) ";\n  and.b32 %r18, %r1, " (str nvmask) ";\n  shl.b32 %r19, %r18, " (str vsh) ";\n  add.u32 %r2, %r0, %r19;"))
           (for-n vw (lambda ((k i64)) (list (ins (cat "mov.f32 " (rg "f" k) ", 0f00000000")))))
           (list "  setp.ge.u32 %p0, %r2, %r82;\n  @%p0 bra Lt1f_vsync;\n  mad.lo.u32 %r9, %r4, %r82, %r2;")
           (ld-vec128-f dt "%rd2" "%r9" 10)
@@ -819,22 +777,9 @@
           (st-vec128-f dt "%rd4" "%r12" 30)
           (list (cat "  add.u32 %r13, %r13, " (str vw) ";\n  add.u32 %r12, %r12, %r20;\n  bra Lt1f_vlp;\nLt1f_vsync:\n  shl.b32 %r21, %r1, " (str (fx+ vsh 2)) ";\n  add.u32 %r21, %r94, %r21;\n  st.shared.v4.f32 [%r21], {%f0, %f1, %f2, %f3};"))
           (if (fx= vw 8) (list (ins "st.shared.v4.f32 [%r21+16], {%f4, %f5, %f6, %f7}")) nil)
-          (list (ins "bar.sync 0")
-                (ins "add.u32 %r2, %r0, %r1")
-                (ins "setp.ge.u32 %p0, %r2, %r82") (ins "@%p0 bra Lt1f_end")
-                (ins "shl.b32 %r22, %r1, 2") (ins "add.u32 %r22, %r94, %r22")
-                (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r23, 0")
-                "Lt1f_vr:"
-                (ins (cat "setp.ge.u32 %p1, %r23, " (str vw))) (ins "@%p1 bra Lt1f_wb")
-                (ins "ld.shared.f32 %f41, [%r22]")
-                (ins "add.rn.f32 %f0, %f0, %f41")
-                (ins "add.u32 %r22, %r22, 1024")
-                (ins "add.u32 %r23, %r23, 1") (ins "bra Lt1f_vr")
+          (list (cat "  bar.sync 0;\n  add.u32 %r2, %r0, %r1;\n  setp.ge.u32 %p0, %r2, %r82;\n  @%p0 bra Lt1f_end;\n  shl.b32 %r22, %r1, 2;\n  add.u32 %r22, %r94, %r22;\n  mov.f32 %f0, 0f00000000;\n  mov.u32 %r23, 0;\nLt1f_vr:\n  setp.ge.u32 %p1, %r23, " (str vw) ";\n  @%p1 bra Lt1f_wb;\n  ld.shared.f32 %f41, [%r22];\n  add.rn.f32 %f0, %f0, %f41;\n  add.u32 %r22, %r22, 1024;\n  add.u32 %r23, %r23, 1;\n  bra Lt1f_vr;")
                 ;; Scalar fallback (odd TW or element-aligned DLPack slices)
-                "Lt1f_sc:"
-                (ins "add.u32 %r2, %r0, %r1")
-                (ins "setp.ge.u32 %p0, %r2, %r82") (ins "@%p0 bra Lt1f_end")
-                (ins "mad.lo.u32 %r9, %r4, %r82, %r2"))
+                "Lt1f_sc:\n  add.u32 %r2, %r0, %r1;\n  setp.ge.u32 %p0, %r2, %r82;\n  @%p0 bra Lt1f_end;\n  mad.lo.u32 %r9, %r4, %r82, %r2;")
           (ld-elem dt "%f1" "%rd2" "%r9")
           (list "  mov.f32 %f0, 0f00000000;\n  mad.lo.u32 %r11, %r10, %r82, %r2;\n  mad.lo.u32 %r12, %r7, %r82, %r11;\n  mov.u32 %r13, %r7;")
           (list "Lt1f_lp:\n  setp.ge.u32 %p1, %r13, %r8;\n  @%p1 bra Lt1f_wb;\n  add.u32 %r14, %r10, %r13;")
@@ -864,8 +809,7 @@
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 64")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 2147483647")
-                        '("cvt.u64.u32 %rd30, %r82" "add.u64 %rd30, %rd30, 255" "shr.u64 %rd30, %rd30, 8"
-                          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        '("cvt.u64.u32 %rd30, %r82;\n  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;\n  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n  setp.ne.u64 %p29, %rd31, %rd30")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
                         (ptr-align-chk "%rd1" 3) (ptr-align-chk "%rd2" amask))))
       (cat-lines
@@ -922,13 +866,9 @@
                 (addr "%rd32" "%rd1" "%r17" esz)
                 (if (eq dt 'f32)
                   (let ((fb (fx+ 20 (fx* ti 4))))
-                    (list (ins (cat "ld.global.nc.L1::no_allocate.v4.f32 {"
-                                    (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", "
-                                    (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}, [%rd32]"))))
+                    (list (cat "  ld.global.nc.L1::no_allocate.v4.f32 {" (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", " (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}, [%rd32];")))
                   (let ((rb (fx+ 40 (fx* ti 4))))
-                    (list (ins (cat "ld.global.nc.L1::no_allocate.v4.b32 {"
-                                    (rg "r" rb) ", " (rg "r" (fx+ rb 1)) ", "
-                                    (rg "r" (fx+ rb 2)) ", " (rg "r" (fx+ rb 3)) "}, [%rd32]")))))
+                    (list (cat "  ld.global.nc.L1::no_allocate.v4.b32 {" (rg "r" rb) ", " (rg "r" (fx+ rb 1)) ", " (rg "r" (fx+ rb 2)) ", " (rg "r" (fx+ rb 3)) "}, [%rd32];"))))
                 (list (cat sk ":")))))))))
 
   ;; Emits one task ti's FMA accumulation into d_exp (%f0..vw-1) and dot_t into dr.
@@ -952,9 +892,7 @@
 
   ;; Emits 2-way interleaved warp butterfly reduction of %f52, %f53 + lane-0 smem_dot update for tasks t0, t0+1.
   (def- bwd-fused-shfl2-step ((off i64)) -> (list str)
-    (list (ins (cat "shfl.sync.bfly.b32 %f56, %f52, " (str off) ", 31, 0xffffffff"))
-          (ins (cat "shfl.sync.bfly.b32 %f57, %f53, " (str off) ", 31, 0xffffffff"))
-          (ins "add.rn.f32 %f52, %f52, %f56") (ins "add.rn.f32 %f53, %f53, %f57")))
+    (list (cat "  shfl.sync.bfly.b32 %f56, %f52, " (str off) ", 31, 0xffffffff;\n  shfl.sync.bfly.b32 %f57, %f53, " (str off) ", 31, 0xffffffff;\n  add.rn.f32 %f52, %f52, %f56;\n  add.rn.f32 %f53, %f53, %f57;")))
 
   ;; Reduces %f52 (task t0) and %f53 (task t0+1) across the warp and updates smem_dot for expert %r16.
   (def- bwd-fused-shfl2 ((t0 i64) (lbl str)) -> (list str)
@@ -966,11 +904,7 @@
           (list (ins "setp.ne.u32 %p7, %r5, 0") (ins (cat "@%p7 bra " sk0)))
           (for-n 2 (lambda ((di i64))
                      (let ((ti (fx+ t0 di)) (dr (rg "f" (fx+ 52 di))) (skt (cat "Lbf_" lbl "st" (str di))))
-                       (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti))) (ins (cat "@%p9 bra " skt))
-                             (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r83, %r16"))
-                             (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
-                             (ins "ld.shared.f32 %f56, [%r18+512]") (ins (cat "add.rn.f32 %f56, %f56, " dr))
-                             (ins "st.shared.f32 [%r18+512], %f56") (cat skt ":")))))
+                       (list (cat "  setp.le.u32 %p9, %r82, " (str ti) ";\n  @%p9 bra " skt ";\n  mad.lo.u32 %r17, " (str ti) ", %r83, %r16;\n  shl.b32 %r18, %r17, 2;\n  add.u32 %r18, %r95, %r18;\n  ld.shared.f32 %f56, [%r18+512];\n  add.rn.f32 %f56, %f56, " dr ";\n  st.shared.f32 [%r18+512], %f56;\n" skt ":")))))
           (list (cat sk0 ":"))))))
 
   ;; Emits 128-bit vectorized inner loop over e=0..E_s-1 (48-reg 5-CTA/SM 1-wave, 0 spills).
@@ -982,9 +916,7 @@
           (list "  mov.u32 %r16, 0;\nLbf_ve2:\n  setp.ge.u32 %p10, %r16, %r83;\n  @%p10 bra Lbf_ved;\n  mad.lo.u32 %r22, %r1, %r83, %r16;\n  mad.lo.u32 %r22, %r22, %r81, %r15;")
           (addr "%rd32" "%rd2" "%r22" esz)
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32]")
-                  (ins "max.NaN.f32 %f10, %f10, 0f00000000") (ins "max.NaN.f32 %f11, %f11, 0f00000000")
-                  (ins "max.NaN.f32 %f12, %f12, 0f00000000") (ins "max.NaN.f32 %f13, %f13, 0f00000000"))
+            (list "  ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32];\n  max.NaN.f32 %f10, %f10, 0f00000000;\n  max.NaN.f32 %f11, %f11, 0f00000000;\n  max.NaN.f32 %f12, %f12, 0f00000000;\n  max.NaN.f32 %f13, %f13, 0f00000000;")
             (cat-lines
               (list (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
                     (for-n 4 (lambda ((i i64))
@@ -1101,9 +1033,7 @@
           (addr "%rd32" "%rd1" "%r5" 4)
           (list "  mov.u32 %r6, 0;\nLsk_vl:\n  setp.ge.u32 %p1, %r6, %r81;\n  @%p1 bra Lsk_vd;")
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32]")
-                  (ins "add.rn.f32 %f0, %f0, %f10") (ins "add.rn.f32 %f1, %f1, %f11")
-                  (ins "add.rn.f32 %f2, %f2, %f12") (ins "add.rn.f32 %f3, %f3, %f13"))
+            (list "  ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32];\n  add.rn.f32 %f0, %f0, %f10;\n  add.rn.f32 %f1, %f1, %f11;\n  add.rn.f32 %f2, %f2, %f12;\n  add.rn.f32 %f3, %f3, %f13;")
             (list "  ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32];\n  ld.global.nc.L1::no_allocate.v4.f32 {%f14, %f15, %f16, %f17}, [%rd32+16];\n  add.rn.f32 %f0, %f0, %f10;\n  add.rn.f32 %f1, %f1, %f11;\n  add.rn.f32 %f2, %f2, %f12;\n  add.rn.f32 %f3, %f3, %f13;\n  add.rn.f32 %f4, %f4, %f14;\n  add.rn.f32 %f5, %f5, %f15;\n  add.rn.f32 %f6, %f6, %f16;\n  add.rn.f32 %f7, %f7, %f17;"))
           (list "  add.u64 %rd32, %rd32, %rd34;\n  add.u32 %r6, %r6, 1;\n  bra Lsk_vl;\nLsk_vd:\n  mad.lo.u32 %r7, %r1, %r82, %r4;")
           (addr "%rd33" "%rd2" "%r7" esz)
@@ -1179,17 +1109,10 @@
           (addr "%rd32" "%rd2" "%r22" esz)
           (list "Lgm4_e4:\n  add.u32 %r19, %r16, 3;\n  setp.ge.u32 %p10, %r19, %r85;\n  @%p10 bra Lgm4_e1;\n  add.u64 %rd33, %rd32, %rd34;\n  add.u64 %rd35, %rd33, %rd34;\n  add.u64 %rd36, %rd35, %rd34;")
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f30, %f31, %f32, %f33}, [%rd32]")
-                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f34, %f35, %f36, %f37}, [%rd33]")
-                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f38, %f39, %f40, %f41}, [%rd35]")
-                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd36]"))
-            (list (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r30, %r31}, [%rd32]")
-                  (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r32, %r33}, [%rd33]")
-                  (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r34, %r35}, [%rd35]")
-                  (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r36, %r37}, [%rd36]")))
+            (list "  ld.global.nc.L1::no_allocate.v4.f32 {%f30, %f31, %f32, %f33}, [%rd32];\n  ld.global.nc.L1::no_allocate.v4.f32 {%f34, %f35, %f36, %f37}, [%rd33];\n  ld.global.nc.L1::no_allocate.v4.f32 {%f38, %f39, %f40, %f41}, [%rd35];\n  ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd36];")
+            (list "  ld.global.nc.L1::no_allocate.v2.b32 {%r30, %r31}, [%rd32];\n  ld.global.nc.L1::no_allocate.v2.b32 {%r32, %r33}, [%rd33];\n  ld.global.nc.L1::no_allocate.v2.b32 {%r34, %r35}, [%rd35];\n  ld.global.nc.L1::no_allocate.v2.b32 {%r36, %r37}, [%rd36];"))
           (m4-acc1 dt 4 30 0 30 30) (m4-acc1 dt 4 30 1 32 34) (m4-acc1 dt 4 30 2 34 38) (m4-acc1 dt 4 30 3 36 42)
-          (list (ins "add.u32 %r16, %r16, 4") (ins "add.u64 %rd32, %rd36, %rd34") (ins "bra Lgm4_e4")
-                "Lgm4_e1:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgm4_ed"))
+          (list "  add.u32 %r16, %r16, 4;\n  add.u64 %rd32, %rd36, %rd34;\n  bra Lgm4_e4;\nLgm4_e1:\n  setp.ge.u32 %p10, %r16, %r85;\n  @%p10 bra Lgm4_ed;")
           (if (eq dt 'f32)
             (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f30, %f31, %f32, %f33}, [%rd32]"))
             (list (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r30, %r31}, [%rd32]")))
@@ -1201,9 +1124,7 @@
                          (list (list (cat "  setp.le.u32 %p9, %r82, " (str ti) ";\n  @%p9 bra " sk ";\n  mad.lo.u32 %r23, " (str ti) ", %r80, %r1;\n  mad.lo.u32 %r23, %r23, %r81, %r15;"))
                                (addr "%rd33" "%rd3" "%r23" esz)
                                (if (eq dt 'f32)
-                                 (list (ins (cat "st.global.cs.v4.f32 [%rd33], {"
-                                                 (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", "
-                                                 (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}")))
+                                 (list (cat "  st.global.cs.v4.f32 [%rd33], {" (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", " (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "};"))
                                  (append (pack2 dt "%r34" (rg "f" fb) (rg "f" (fx+ fb 1)))
                                          (pack2 dt "%r35" (rg "f" (fx+ fb 2)) (rg "f" (fx+ fb 3)))
                                          (list (ins "st.global.cs.v2.b32 [%rd33], {%r34, %r35}"))))

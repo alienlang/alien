@@ -106,11 +106,8 @@
   ;; Emit one v4 or scalar SGD arm for hstu-unpack-4dw-sgd-ptx.
   (def- u4-sgd-arm ((v4 bool) (wreg str) (nwreg str) (tail str)) -> str
     (if v4
-      (cat "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, " wreg ", %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n"
-           "  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n"
-           "  add.u64 %rd29, " nwreg ", %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3};" tail "\n")
-      (cat "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, " wreg ", %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n"
-           "  add.u64 %rd29, " nwreg ", %rd27; st.global.f32 [%rd29], %f0;" tail "\n")))
+      (cat "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, " wreg ", %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n  add.u64 %rd29, " nwreg ", %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3};" tail "\n")
+      (cat "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, " wreg ", %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n  add.u64 %rd29, " nwreg ", %rd27; st.global.f32 [%rd29], %f0;" tail "\n")))
 
   ;; Full PTX module unpacking dW4 [R, 4*C] and applying fused SGD to 4 [R, C] weights with v4.f32 + scalar fallback.
   (def hstu-unpack-4dw-sgd-ptx () -> str
