@@ -81,7 +81,7 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 57 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 60 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -96,48 +96,40 @@
         "am_uikit_s_z_place" "am_uikit_s_text_state" "am_uikit_s_photo_next"
         "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
         "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"
-        "am_uikit_s_prop_write" "am_uikit_s_focus"
+        "am_uikit_s_prop_write" "am_uikit_s_focus" "am_uikit_s_bind" "am_uikit_s_bound_fire" "am_uikit_s_feedback"
         "am_uikit_s_prop_route" "am_uikit_s_node_index" "am_uikit_s_tint_step" "am_uikit_s_delta_cap"
         "am_uikit_s_map_cap" "am_uikit_s_deep_route" "am_uikit_s_sort_samples" "am_uikit_s_visible_step"))
 
-;; Map `nm` to its index in `names`, or -1 if unexpected.
-(def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
+;; Build once per target family. Each object consumes a persistent copy, with no fixnum-width leaf limit.
+(def- leaf-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
   (cond
-    ((null names) -1)
-    ((equal nm (car names)) idx)
-    (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
-
-;; Mark `nm` in the `seen` bit mask over `names`; returns -1 on unexpected or duplicate leaf symbol.
-(def- mark-leaf-sym ((nm str) (seen i64) (names (list str))) -> i64
-  (let ((b (leaf-bit nm names 0)))
-    (if (fx< b 0)
-      -1
-      (let ((bit (fxshl 1 b)))
-        (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
+    ((null xs) acc)
+    ((has acc (car xs)) (map))
+    (t (leaf-set (cdr xs) (put acc (car xs) t)))))
 
 ;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and every `_<pfx>*` leaf is N_PEXT|N_EXT|N_SECT.
-(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)
-                       (pfx str) (names (list str))) -> i64
+(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64)
+                       (pfx str) (names (map str bool))) -> i64
   (if (fx>= i nsyms)
-    seen
+    (len names)
     (let* ((e (fx+ symoff (fx* i 16)))
            (n-strx (rd-u32 bs e))
            (n-type (byte bs (fx+ e 4)))
            (is-stab (not (fx= (fxand n-type 224) 0)))
            (kind (fxand n-type 14)))
       (cond
-        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen pfx names))
+        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx names))
         ((fx= kind 0) -1)
         (t (let ((nm (cstr-at bs (fx+ stroff n-strx) strend)))
-             (if (s/starts-with nm (cat "_" pfx))
-               (let ((nseen (if (and (fx= kind 14) (fx= (fxand n-type 17) 17))
-                              (mark-leaf-sym (sub nm 1 (len nm)) seen names)
-                              -1)))
-                 (if (fx< nseen 0) -1 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) nseen pfx names)))
-               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen pfx names))))))))
+             (if (s/starts-with nm pfx)
+               (let ((key (sub nm 1 (len nm))))
+                 (if (and (fx= kind 14) (fx= (fxand n-type 17) 17) (has names key))
+                   (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx (del names key))
+                   -1))
+               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) pfx names))))))))
 
 ;; Walk Mach-O64 load commands looking for LC_SYMTAB (cmd=2) and audit its symbol table.
-(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64) (pfx str) (names (list str))) -> i64
+(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64) (pfx str) (names (map str bool))) -> i64
   (cond
     ((fx<= left 0) -1)
     ((fx> (fx+ pos 8) cmd-end) -1)
@@ -159,17 +151,15 @@
                      (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
                      (fx> stroff blen) (fx> strsz (fx- blen stroff)))
                  -1)
-                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0 pfx names)
-                      (fx- (fxshl 1 (len names)) 1))
-                 0)
+                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 (cat "_" pfx) names) 0) 0)
                 (t -1)))))
          (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1) pfx names)))))))
 
 ;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and every `<pfx>*` leaf is STB_GLOBAL+STV_HIDDEN.
-(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)
-                     (pfx str) (names (list str))) -> i64
+(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64)
+                     (pfx str) (names (map str bool))) -> i64
   (if (fx>= i nsyms)
-    seen
+    (len names)
     (let* ((e (fx+ symoff (fx* i entsz)))
            (st-name (rd-u32 bs e))
            (st-bind (fxshr (byte bs (fx+ e 4)) 4))
@@ -179,14 +169,13 @@
         -1
         (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
           (if (s/starts-with nm pfx)
-            (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
-                           (mark-leaf-sym nm seen names)
-                           -1)))
-              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen pfx names)))
-            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen pfx names)))))))
+            (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2) (has names nm))
+              (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) pfx (del names nm))
+              -1)
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) pfx names)))))))
 
 ;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exactly `names` STB_GLOBAL+STV_HIDDEN leaves.
-(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (pfx str) (names (list str))) -> i64
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (pfx str) (names (map str bool))) -> i64
   (if (fx>= i shnum)
     -1
     (let* ((sh (fx+ shoff (fx* i shent)))
@@ -206,16 +195,15 @@
                    (strsz (rd-u64 bs (fx+ str-sh 32))))
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
-                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0 pfx names)
-                      (fx- (fxshl 1 (len names)) 1))
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 pfx names) 0)
                  0)
                 (t -1)))))))))
 
 ;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exactly `names` hidden (STV_HIDDEN/N_PEXT) leaves.
-(def- verify-obj ((obj str) (fmt i64) (want-mach i64) (pfx str) (names (list str))) -> i64 (!fs-ro)
+(def- verify-obj ((obj str) (fmt i64) (want-mach i64) (pfx str) (names (map str bool))) -> i64 (!fs-ro)
   (let* ((bs (read-file obj)) (blen (len bs)))
     (cond
-      ((fx< blen 64) -1)
+      ((or (fx< blen 64) (fx= (len names) 0)) -1)
       ((fx= fmt 1)
        (let ((ncmds (rd-u32 bs 16)) (szcmds (rd-u32 bs 20)))
          (if (or (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1)))
@@ -232,7 +220,7 @@
 
 ;; Compile and verify each target spec `(tgt extra fmt arch)` with `--hidden`; returns -1 on fail, else 0.
 (def- run-target-specs ((alien str) (src str) (wd str) (hdr str)
-                        (xs (list (vec any))) (emit-h bool)) -> i64 (!io !fs-ro !exec)
+                        (xs (list (vec any))) (emit-h bool) (names (map str bool))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
     (let* ((sp (car xs))
@@ -242,13 +230,13 @@
            (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach "am_ios_s_" (expected-leaf-names)) -1)))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach "am_ios_s_" names) -1)))
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] test_ios_leaf_s target " tgt " (rc=" (str (at rc 0)) "):\n" (at rc 1) (at rc 2)))
                -1)
         (progn
           (print (cat "[OK] test_ios_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 23 hidden)"))
-          (run-target-specs alien src wd hdr (cdr xs) nil))))))
+          (run-target-specs alien src wd hdr (cdr xs) nil names))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -929,14 +917,14 @@
         (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))
 
 ;; Regression check: setting bit 61 (0x20 = ASCII space at e_shoff+7, byte 47) on an ELF64 .o must fail closed.
-(def- check-elf-hi-bit-reject ((wd str)) -> i64 (!io !fs !fs-ro)
+(def- check-elf-hi-bit-reject ((wd str) (names (map str bool))) -> i64 (!io !fs !fs-ro)
   (let* ((good-o (sh/path-join wd "am_ios_leaf_s_x86-64-linux.o"))
          (bs (read-file good-o))
          (bad-o (sh/path-join wd "am_ios_leaf_s_hi61_bad.o"))
          (mut (cat (sub bs 0 47) " " (sub bs 48 (len bs)))))
     (write-file bad-o mut)
     (if (and (fx= (byte bs 47) 0) (fx= (byte mut 47) 32)
-             (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62 "am_ios_s_" (expected-leaf-names)) 0)))
+             (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62 "am_ios_s_" names) 0)))
       (progn (print "[OK] test_ios_leaf_s (ELF64 bit-61 e_shoff corruption rejected fail-closed)") 0)
       (progn (print-err "[FAIL] test_ios_leaf_s: bit-61 corrupted ELF64 e_shoff was not rejected") -1))))
 
@@ -1519,13 +1507,14 @@
     "  if (r == 0) r = t_w13n(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w13t(BYTE_ITERS);\n"
     "  if (r == 0) r = t_write_plan();\n"
+    "  if (r == 0) r = t_controls();\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (57 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (60 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1604,17 +1593,31 @@
      (uikit-proto-lines (cdr xs) (cons (car xs) acc)))
     (t (uikit-proto-lines (cdr xs) acc))))
 
-;; Whitespace-collapsed C text with the AM_IOS_LEAF_HIDDEN visibility macro dropped (wrap-insensitive parity).
+;; Collapse whitespace so line wraps in the checked-in header do not affect a declaration's key.
 (def- norm-c ((text str)) -> str
-  (s/join-nonempty (s/split-ws (s/replace-all text "AM_IOS_LEAF_HIDDEN " "")) " "))
+  (s/join-nonempty (s/split-ws text) " "))
 
-;; Count emitted prototypes whose normalized text is missing from the normalized checked-in header.
-(def- missing-norm-protos ((protos (list str)) (hdr-norm str) (miss i64)) -> i64
-  (if (null protos) miss
-    (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
+;; Index complete declarations, not substrings of the whole header. Only column-zero prototypes count.
+(def- proto-index ((parts (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null parts) acc
+    (let* ((part (car parts))
+           (pos (s/last-index-of part "\nint64_t am_uikit_s_"))
+           (i (if (fx>= pos 0) pos (s/last-index-of part "\ndouble am_uikit_s_"))))
+      (if (fx< i 0) (proto-index (cdr parts) acc)
+        (let ((key (cat (norm-c (sub part (fx+ i 1) (len part))) ";")))
+          (if (has acc key) (map) (proto-index (cdr parts) (put acc key t))))))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 57 hidden.
-(def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+;; O(1) expected membership per emitted prototype. Consume entries to reject duplicates on either side.
+(def- missing-norm-protos ((protos (list str)) (index (map str bool)) (miss i64)) -> i64
+  (if (null protos) (fx+ miss (len index))
+    (let ((key (norm-c (car protos))))
+      (if (has index key)
+        (missing-norm-protos (cdr protos) (del index key) miss)
+        (missing-norm-protos (cdr protos) index (fx+ miss 1))))))
+
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 60 hidden.
+(def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any))) (names (map str bool)))
+  -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
     (let* ((sp (car xs))
@@ -1624,7 +1627,7 @@
            (cmd (append (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir")
                         (append (at sp 1) (list "--emit-header" hdr "--file" src "--out-obj" obj))))
            (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) "am_uikit_s_" (expected-uikit-names)) -1))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) "am_uikit_s_" names) -1))
            (ref-h (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
            (same-h (and (fx= vr 0)
                         (equal (s/join-nonempty (uikit-proto-lines (s/split-lines (read-file hdr)) nil) "\n")
@@ -1635,15 +1638,17 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 57 hidden, header parity)"))
-           (uikit-target-loop alien src wd (cdr xs))))))))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 60 hidden, header parity)"))
+           (uikit-target-loop alien src wd (cdr xs) names)))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
 (def- uikit-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((ios-dir (sh/path-join root "ext/touch/ios"))
          (hdr (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
          (protos (uikit-proto-lines (s/split-lines (read-file hdr)) nil))
-         (miss (missing-norm-protos protos (norm-c (read-file (sh/path-join ios-dir "am_ios_leaf_s.h"))) 0))
+         (checked (read-file (sh/path-join ios-dir "am_ios_leaf_s.h")))
+         (index (proto-index (s/split-char checked ";") (map)))
+         (miss (missing-norm-protos protos index 0))
          (tu (sh/path-join wd "uikit_hdr_tu.c"))
          (_w (write-file tu (cat "#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n#include \"" hdr "\"\n"
                                  "double (*g_u0)(double, double, double, double, double) = am_uikit_s_kb_inset;\n"
@@ -1657,13 +1662,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 57))
-       (progn (print-err (cat "[FAIL] uikit header: expected 57 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 60))
+       (progn (print-err (cat "[FAIL] uikit header: expected 60 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
-       (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
+       (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (57 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (60 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
@@ -1676,7 +1681,7 @@
        (ufx/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
        (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
        (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
-       (ufxc/uikit-write-checks)
+       (ufxc/uikit-write-checks) (ufxc/uikit-control-checks)
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
        (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12) (ufx/uikit-drv-chk-13) (ufx/uikit-drv-chk-14)
@@ -2055,8 +2060,8 @@
          (w13e-pins-ok ios drv (ufxb/uikit-w13e-pins))
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-25) (ufxb/uikit-w13j-pins))
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-26) (ufxb/uikit-w13n-pins))
-         (s/contains m (cat "am_ios_host_send_gesture(_alienHost, (uint8_t)ev, nid, hd, "
-                            "viewEpoch(self), q, 0);"))
+         (s/contains m (cat "am_ios_host_send_gesture(_alienHost, (uint8_t)ev, n.nodeId, "
+                            "(uint32_t)(ev >> 24), viewEpoch(self), q, 0);"))
          (s/contains h (cat "  if (cf >= 3) {\n    n.blurView.layer.cornerRadius = io[4];\n"
                             "    n.blurView.clipsToBounds = YES;\n  }\n"))
          (s/contains h "    int64_t cls = restore || (nf & 2) ? 0 : [sub isKindOfClass:UIButton.class] ? 1\n")
@@ -2069,8 +2074,8 @@
          (s/contains h "  else if (oldBits & AMC_TINTED)\n    restoreTintedChromeSubtree(vc, n);\n")
          (s/contains p (cat "    stopNativeScroll(s);\n    if (size && !CGSizeEqualToSize(s.contentSize, *size))\n"
                             "      s.contentSize = *size;\n"))
-         (s/contains p "  snapScroll(vc, n, s, y, NULL);\n") (s/contains m "  } else if (gb > 0) {")
-         (s/contains m "    } else if (!hd && n.refreshControl) {\n")
+         (s/contains p "  snapScroll(vc, n, s, y, NULL);\n") (s/contains m "  } else if (gb > 255) {")
+         (s/contains m "  else if (gb == 6) {\n")
          (not (s/contains (cat m h p) "tintIOSDescendants")) (not (s/contains (cat m h p) "restoreIOSDescendantColors"))
          (not (s/contains (cat m p) "physicalOffset")) (not (s/contains m "((gb >> 8) & 15) >= 1")))))
 
@@ -2112,7 +2117,8 @@
                       (vec "aarch64-apple-darwin" nil 1 16777228)
                       (vec "aarch64-apple-ios" ios 1 16777228)
                       (vec "aarch64-apple-ios-sim" ios 1 16777228)))
-         (s1 (if (fx< s0 0) -1 (uikit-target-loop alien src wd specs)))
+         (names (leaf-set (expected-uikit-names) (map)))
+         (s1 (if (or (fx< s0 0) (not (fx= (len names) 60))) -1 (uikit-target-loop alien src wd specs names)))
          (d1 (if (fx< s1 0)
                -1
                (audit-a64-disasm (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") "am_uikit_leaf_s")))
@@ -2151,8 +2157,9 @@
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_ios_leaf_s_emit.h"))
-               (s1 (run-target-specs alien src wd hdr specs t))
-               (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd) -1))
+               (names (leaf-set (expected-leaf-names) (map)))
+               (s1 (if (fx= (len names) 23) (run-target-specs alien src wd hdr specs t names) -1))
+               (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)
                      (audit-a64-disasm (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "am_ios_leaf_s")
                      -1))
@@ -2163,7 +2170,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 57 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 60 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
