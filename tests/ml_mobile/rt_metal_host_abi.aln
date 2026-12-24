@@ -15,11 +15,11 @@
     leaf-str-op leaf-str-copy leaf-entry-valid leaf-lookup-op
     leaf-prefix-budget leaf-plan-gate leaf-init-check-bufs
     e3-fp-over e3-fill-stats e3-argmax-f32 e3-ftz-probe e3-c2-mul e3-prep-am
-    e3-prims-probe e3-buf-view e3-ten-view e3-op-p1 e3-op-p2 e3-logits-args e3-fill-probe
+    e3-prims-probe e3-buf-view e3-op-p1 e3-op-p2 e3-fill-probe
     e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     e5-encode-argmax e5-post-step e5-prep-op-meta
     e6-prep-logits e6-span-slice e6-plan-slice e6-fill-probe-common
-    e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf
+    e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf e11-ftz-p5 e11-ftz-vectors e11-ftz-kv-row
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -81,9 +81,9 @@
             ((t c-ptr) (tl i64) (l c-ptr) (ll i64) (r5 i64) (mb i64)) -> i64)
   (extern-c c-e3-fp-over "ampk_mtl_e3_fp_over_limit" ((al i64) (mw i64) (fb i64) (fa i64)) -> i64)
   (extern-c c-e3-fill-stats "ampk_mtl_e3_fill_stats_hdr"
-            ((st c-ptr) (sl i64) (qe c-ptr) (ql i64) (io c-ptr) (il i64)) -> i64)
+            ((st c-ptr) (sl i64) (qe c-ptr) (ql i64) (a i64) (r i64) (o i64) (res i64)) -> i64)
   (extern-c c-e3-argmax-f32 "ampk_mtl_e3_argmax_f32_bits"
-            ((lg c-ptr) (ll i64) (o c-ptr) (ol i64) (v i64)) -> i64)
+            ((lg c-ptr) (ll i64) (v i64)) -> u64)
   (extern-c c-e3-ftz-probe "ampk_mtl_e3_verify_ftz_probe" ((qe c-ptr) (ql i64) (ou c-ptr) (ol i64)) -> i64)
   (extern-c c-e3-c2-mul "ampk_mtl_e3_verify_class2_mul" ((qe c-ptr) (ql i64) (gb i64)) -> i64)
   (extern-c c-e3-prep-am "ampk_mtl_e3_prep_argmax_probe"
@@ -91,13 +91,10 @@
   (extern-c c-e3-prims-probe "ampk_mtl_e3_verify_prims_probe" ((ib c-ptr) (il i64) (ou c-ptr) (ol i64)) -> i64)
   (extern-c c-e3-buf-view "ampk_mtl_e3_resolve_buf_view"
             ((v c-ptr) (vl i64) (m c-ptr) (ml i64) (io c-ptr) (il i64)) -> i64)
-  (extern-c c-e3-ten-view "ampk_mtl_e3_resolve_ten_view"
-            ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (io c-ptr) (il i64)) -> i64)
   (extern-c c-e3-op-p1 "ampk_mtl_e3_op_pass1"
             ((v c-ptr) (vl i64) (m c-ptr) (ml i64) (d c-ptr) (dl i64)) -> i64)
   (extern-c c-e3-op-p2 "ampk_mtl_e3_op_pass2"
             ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (d c-ptr) (dl i64)) -> i64)
-  (extern-c c-e3-logits-args "ampk_mtl_e3_build_logits_args" ((in c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)
   (extern-c c-e3-fill-probe "ampk_mtl_e3_fill_probe_buf" ((wb c-ptr) (wl i64) (m i64)) -> i64)
   (extern-c c-e4-fill-math "ampk_mtl_e4_fill_math_probe" ((in c-ptr) (il i64) (m i64)) -> i64)
   (extern-c c-e4-verify-math "ampk_mtl_e4_verify_math_probe" ((ou c-ptr) (ol i64) (m i64)) -> i64)
@@ -121,6 +118,12 @@
             ((sb c-ptr) (sl i64) (wb c-ptr) (wl i64) (st i64)) -> i64)
   (extern-c c-e7-verify-c2-kv "ampk_mtl_e7_verify_class2_kv" ((sb c-ptr) (sl i64)) -> i64)
   (extern-c c-e7-fill-mm-xf "ampk_mtl_e7_fill_matmul_xf" ((xf c-ptr) (xl i64) (r i64)) -> i64)
+  (extern-c c-e11-ftz-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
+  (extern-c c-e11-ftz-vectors "ampk_mtl_e11_ftz_vectors"
+            ((x c-ptr) (xl i64) (y c-ptr) (yl i64) (w c-ptr) (wl i64) (b c-ptr) (bl i64)
+             (wq c-ptr) (ql i64) (ct c-ptr) (cl i64) (st c-ptr) (sl i64)) -> i64)
+  (extern-c c-e11-ftz-kv-row "ampk_mtl_e11_ftz_kv_row"
+            ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -270,18 +273,16 @@
   (def leaf-init-check-bufs ((t int) (tl i64) (l int) (ll i64) (r5 int) (mb int)) -> i64 (!ffi)
     (c-leaf-init-check-bufs t tl l ll r5 mb))
   (def e3-fp-over ((al int) (mw int) (fb int) (fa int)) -> i64 (!ffi) (c-e3-fp-over al mw fb fa))
-  (def e3-fill-stats ((st int) (sl i64) (qe int) (ql i64) (io int) (il i64)) -> i64 (!ffi)
-    (c-e3-fill-stats st sl qe ql io il))
-  (def e3-argmax-f32 ((lg int) (ll i64) (o int) (ol i64) (v i64)) -> i64 (!ffi) (c-e3-argmax-f32 lg ll o ol v))
+  (def e3-fill-stats ((st int) (sl i64) (qe int) (ql i64) (a i64) (r i64) (o i64) (res i64)) -> i64 (!ffi)
+    (c-e3-fill-stats st sl qe ql a r o res))
+  (def e3-argmax-f32 ((lg int) (ll i64) (v i64)) -> int (!ffi) (c-e3-argmax-f32 lg ll v))
   (def e3-ftz-probe ((qe int) (ql i64) (ou int) (ol i64)) -> i64 (!ffi) (c-e3-ftz-probe qe ql ou ol))
   (def e3-c2-mul ((qe int) (ql i64) (gb i64)) -> i64 (!ffi) (c-e3-c2-mul qe ql gb))
   (def e3-prep-am ((lg int) (ll i64) (o int) (ol i64) (c i64) (m i64)) -> i64 (!ffi) (c-e3-prep-am lg ll o ol c m))
   (def e3-prims-probe ((ib int) (il i64) (ou int) (ol i64)) -> i64 (!ffi) (c-e3-prims-probe ib il ou ol))
   (def e3-buf-view ((v int) (vl i64) (m int) (ml i64) (io int) (il i64)) -> i64 (!ffi) (c-e3-buf-view v vl m ml io il))
-  (def e3-ten-view ((v int) (vl i64) (t int) (tl i64) (io int) (il i64)) -> i64 (!ffi) (c-e3-ten-view v vl t tl io il))
   (def e3-op-p1 ((v int) (vl i64) (m int) (ml i64) (d int) (dl i64)) -> i64 (!ffi) (c-e3-op-p1 v vl m ml d dl))
   (def e3-op-p2 ((v int) (vl i64) (t int) (tl i64) (d int) (dl i64)) -> i64 (!ffi) (c-e3-op-p2 v vl t tl d dl))
-  (def e3-logits-args ((in int) (il i64) (o int) (ol i64)) -> i64 (!ffi) (c-e3-logits-args in il o ol))
   (def e3-fill-probe ((wb int) (wl i64) (m i64)) -> i64 (!ffi) (c-e3-fill-probe wb wl m))
   (def e4-fill-math ((in int) (il i64) (m i64)) -> i64 (!ffi) (c-e4-fill-math in il m))
   (def e4-verify-math ((ou int) (ol i64) (m i64)) -> i64 (!ffi) (c-e4-verify-math ou ol m))
@@ -316,6 +317,12 @@
   (def e7-verify-c2-kv ((sb int) (sl i64)) -> i64 (!ffi) (c-e7-verify-c2-kv sb sl))
   ;; Wave E7 Apple host leaf: fill exact dyadic binary32 matmul probe vector xf.
   (def e7-fill-mm-xf ((xf int) (xl i64) (r i64)) -> i64 (!ffi) (c-e7-fill-mm-xf xf xl r))
+  ;; Wave E11 FTZ probe leaves: exact five-tuple, trace-normal vectors, and KV row binary32 bits.
+  (def e11-ftz-p5 ((o int) (ol i64)) -> i64 (!ffi) (c-e11-ftz-p5 o ol))
+  (def e11-ftz-vectors ((x int) (xl i64) (y int) (w int) (b int) (wq int) (ql i64) (ct int) (st int)) -> i64 (!ffi)
+    (c-e11-ftz-vectors x xl y 128 w 128 b 128 wq ql ct 64 st 64))
+  (def e11-ftz-kv-row ((pos i64) (q8 i64) (kv int) (vv int)) -> i64 (!ffi)
+    (c-e11-ftz-kv-row pos q8 kv 128 vv 128))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Read the C string whose pointer is at row e + off, in full like the C matcher. The scan stops at the first

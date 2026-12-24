@@ -75,16 +75,6 @@ _Static_assert(sizeof(void *) == 8u && sizeof(ampk_budget_info) == 88u && P(ampk
                AMPK_SEC_PLAN == 4u && AMPK_SEC_MEMPLAN == 5u && AMPK_SEC_TOKENIZER == 6u && AMPK_MARGIN_FLOOR == 33554432ull && AMPK_PREFIX_BYTES == 1152u &&
                AMPK_FILE_LIMIT == (1ull << 40) && sizeof(uint32_t[4]) == 16u && sizeof(uint64_t[4]) == 32u, "open_native & host_native LP64 ABI pin");
 #undef P
-AMPK_INTERNAL int64_t
-    ampk_open_admit(void *, int64_t, const void *, int64_t, const void *, int64_t, int64_t, int64_t, int64_t),
-    ampk_open_ledger_set(void *, int64_t, int64_t, int64_t, int64_t, int64_t),
-    ampk_open_parse_cg2_mount(const char *, int64_t, char *, int64_t, char *, int64_t),
-    ampk_open_e6_scan_line(const void *, int64_t, void *, int64_t, void *, int64_t), ampk_open_e7_cg_parent(const void *, int64_t, int64_t, int64_t),
-    ampk_open_e8_prep_sizing(int64_t, int64_t, int64_t, int64_t, void *, int64_t);
-#if defined(__linux__)
-AMPK_INTERNAL int64_t ampk_open_parse_meminfo(const char *, int64_t, uint64_t *, int64_t), ampk_open_find_cg0(const char *, int64_t),
-    ampk_open_build_cg_dir(const char *, int64_t, char *, int64_t, const char *, int64_t);
-#endif
 static pthread_mutex_t g_ledger_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_ledger[2 + 3 * 64]; /* reserved, reserved_cg, then the slots of open_native.aln */
 static struct { ampk_avail_hook_fn fn; void *ctx; } g_hooks[2]; /* 0=avail, 1=cgroup */
@@ -266,7 +256,9 @@ int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info 
 }
 static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r1, int verify_skip, ampk_err *e) {
     int w_slot = m->pi.idx[AMPK_SEC_WEIGHTS]; if (w_slot < 0) return open_fmt(e, "missing WEIGHTS section");
-    uint8_t *meta_dst = (uint8_t *)m->meta_sec, *sec_dst[7] = {NULL, NULL, (uint8_t *)m->tensors_sec, NULL, (uint8_t *)m->plan_sec, (uint8_t *)m->memplan_sec, r1 + m->lay.tok_off};
+    uint8_t *meta_dst = (uint8_t *)(uintptr_t)m->meta_sec, *sec_dst[7] = {NULL, NULL,
+        (uint8_t *)(uintptr_t)m->tensors_sec, NULL, (uint8_t *)(uintptr_t)m->plan_sec,
+        (uint8_t *)(uintptr_t)m->memplan_sec, r1 + m->lay.tok_off};
     uint64_t meta_end = m->pi.sec[0].offset + m->pi.sec[0].size;
     if (meta_end > AMPK_PREFIX_BYTES) {
         uint64_t tl = meta_end - AMPK_PREFIX_BYTES; if (!cursor_read(cur, meta_dst + AMPK_META_PREFIX_BYTES, tl)) return open_fmt(e, "short read of META tail");
