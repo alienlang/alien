@@ -101,22 +101,22 @@
       (sub s 3 (len s))
       s))
 
-  ;; Advances past valid UTF-8 via SIMD bytes-find-non-ascii while keeping O(1) inline handling on dense invalid runs.
+  ;; Advances past valid UTF-8 via SIMD bytes-find-non-ascii with inline 2-byte UTF-8 fast check.
+  ;; Falls back to scan/utf8-len for 3-byte and 4-byte UTF-8 sequences.
   (def- utf8-scan-valid ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx>= (byte s i) 128)
-       (let ((k (scan/utf8-len s i n)))
-         (if (fx> k 0) (utf8-scan-valid s (fx+ i k) n) i)))
-      ((and (fx< (fx+ i 1) n) (fx>= (byte s (fx+ i 1)) 128))
-       (let ((k (scan/utf8-len s (fx+ i 1) n)))
-         (if (fx> k 0) (utf8-scan-valid s (fx+ i (fx+ 1 k)) n) (fx+ i 1))))
-      (t
-       (let ((p (bytes-find-non-ascii s (fx+ i 1))))
-         (if (fx>= p n)
-           n
-           (let ((k (scan/utf8-len s p n)))
-             (if (fx> k 0) (utf8-scan-valid s (fx+ p k) n) p)))))))
+    (if (fx>= i n)
+      n
+      (let ((p (if (fx>= (byte s i) 128) i (bytes-find-non-ascii s (fx+ i 1)))))
+        (if (fx>= p n)
+          n
+          (let ((b0 (byte s p)))
+            (if (and (fx>= b0 194)
+                     (fx<= b0 223)
+                     (fx< (fx+ p 1) n)
+                     (fx= (fxand (byte s (fx+ p 1)) 192) 128))
+              (utf8-scan-valid s (fx+ p 2) n)
+              (let ((k (scan/utf8-len s p n)))
+                (if (fx> k 0) (utf8-scan-valid s (fx+ p k) n) p))))))))
 
   ;; Checks whether trailing bytes s[j..n) form a valid incomplete UTF-8 prefix that a subsequent chunk can complete.
   (def- utf8-incomplete-prefix-p ((s str) (j i64) (n i64)) -> bool
@@ -1052,15 +1052,17 @@
                ((34 92 47 98 102 110 114 116) (oa-scan-str s (fx+ j 2) end t))
                (else (values -1 nil)))))))))
 
+  ;; Decodes one validated 1-char JSON escape byte ('"', '\\', '/', 'b', 'f', 'n', 'r', 't').
+  (def- oa-esc-byte ((c i64)) -> i64
+    (case c (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (else 9)))
+
   ;; Appends s[i..end) into out, decoding valid 1-char JSON escapes (already verified by oa-scan-str).
   (def- push-unescaped-into! ((out !strbuf) (s str) (i i64) (end i64)) -> !strbuf
     (let ((j (if (fx< i end) (bytes-find-byte-in s i end 92) -1)))
       (if (fx< j 0)
         (if (fx> end i) (strbuf-push-slice! out s i end) out)
-        (let* (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out))
-               (ch (case (byte s (fx+ j 1))
-                     (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (else 9))))
-          (push-unescaped-into! (strbuf-push-byte! o1 ch) s (fx+ j 2) end)))))
+        (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
+          (push-unescaped-into! (strbuf-push-byte! o1 (oa-esc-byte (byte s (fx+ j 1)))) s (fx+ j 2) end)))))
 
   ;; Scans ASCII decimal digits inside s[i..lim-end) with inline 4-digit u32 SWAR fast step, returning next index or -1.
   (def- oa-scan-digits ((s str) (i i64) (lim-end i64) (end i64)) -> i64
@@ -1310,64 +1312,72 @@
                       9259542123273814144)
              0)))
 
-  ;; Call-free plain-ASCII JSON string scanner using 8B u64 SWAR + overlapping end-8 tail (returns pos after '"' or -1).
-  (def- oa-scan-plain-str ((s str) (p i64) (end i64)) -> i64
-    (if (fx<= (fx+ p 8) end)
-      (let* ((w (bytes-u64-at s p))
-             (m (oa-swar-bad-u64 w)))
-        (if (u64= m 0)
-          (oa-scan-plain-str s (fx+ p 8) end)
-          (let ((k (fxshr (i64-ctz m) 3)))
-            (if (u64= (u64-and (u64-shr w (fxshl k 3)) 255) 34) (fx+ (fx+ p k) 1) -1))))
-      (let ((rem (fx- end p)))
-        (if (and (fx> rem 0) (fx>= end 8))
-          (let* ((w (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 8 rem) 3)))
-                 (k (fxshr (i64-ctz (oa-swar-bad-u64 w)) 3)))
-            (if (and (fx< k rem) (u64= (u64-and (u64-shr w (fxshl k 3)) 255) 34)) (fx+ (fx+ p k) 1) -1))
-          -1))))
+  ;; Inline 16-byte SWAR plain-ASCII JSON string scanner after opening '"' (expanded once in oa-scan-top-fast).
+  (defmacro oa-scan-pstr16 (s-e p-e end-e)
+    `(let ((sp--s ,s-e) (sp--p ,p-e) (sp--e ,end-e))
+       (if (fx<= (fx+ sp--p 16) sp--e)
+         (let* ((sp--w0 (bytes-u64-at sp--s sp--p))
+                (sp--m0 (oa-swar-bad-u64 sp--w0)))
+           (if (not (u64= sp--m0 0))
+             (let ((sp--k0 (fxshr (i64-ctz sp--m0) 3)))
+               (if (u64= (u64-and (u64-shr sp--w0 (fxshl sp--k0 3)) 255) 34) (fx+ (fx+ sp--p sp--k0) 1) -1))
+             (let* ((sp--w1 (bytes-u64-at sp--s (fx+ sp--p 8)))
+                    (sp--m1 (oa-swar-bad-u64 sp--w1)))
+               (if (not (u64= sp--m1 0))
+                 (let ((sp--k1 (fxshr (i64-ctz sp--m1) 3)))
+                   (if (u64= (u64-and (u64-shr sp--w1 (fxshl sp--k1 3)) 255) 34) (fx+ (fx+ sp--p sp--k1) 9) -1))
+                 (oa-scan-plain-str sp--s (fx+ sp--p 16) sp--e)))))
+         (oa-scan-plain-str sp--s sp--p sp--e))))
 
-  ;; Compact 6-arg fast loop for flat top-level metadata fields (plain <= 7B keys with ASCII string or 10-digit int
-  ;; or bool/null values); delegates choices/error/whitespace/escape/nested members one-way to oa-scan-top.
-  (def- oa-scan-top-fast ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64)) -> (values i64 i64 i64 bool)
+  ;; Fallback bridge for oa-scan-top-fast: aborts cleanly in open-lf or tool-call mode (flags bits >= 3), else calls oa-scan-top.
+  (def- oa-top-fast-fb ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64)) -> (values i64 i64 i64 bool i64)
+    (if (not (fx= (fxand flags -8) 0))
+      (values 0 -1 -1 nil 0)
+      (bind ((st i64) (rcs i64) (rce i64) (resc bool)) (oa-scan-top s i end (fxand flags 7) cs ce)
+        (values st rcs rce resc end))))
+
+  ;; Compact 6-arg strictly self-tail-recursive loop for standard OpenAI top-level metadata fields (flags: b0=choices,
+  ;; b1=error, b2=cesc, b3=open-lf, b4..=tc-idx+1 when > 0); any non-standard key falls back cleanly to oa-scan-top.
+  (def- oa-scan-top-fast ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64)) -> (values i64 i64 i64 bool i64)
     (if (and (fx<= (fx+ i 10) end) (fx= (byte s i) 34))
-      (let* ((ks (fx+ i 1))
-             (kw (bytes-u64-at s ks))
-             (km (oa-swar-bad-u64 kw)))
-        (if (u64= km 0)
-          (oa-scan-top s i end flags cs ce)
-          (let* ((k (fxshr (i64-ctz km) 3))
-                 (ke (fx+ ks k))
-                 (vp (fx+ ke 2)))
-            (if (and (fx< vp end)
-                     (if (fx< k 7)
-                       (u64= (u64-and (u64-shr kw (fxshl k 3)) 65535) 14882)
-                       (fx= (bytes-u16-at s ke) 14882)))
-              (if (or (u64= kw 2482439297256351843)
-                      (u64= (u64-and kw 281474976710655) 37874891387493))
-                (oa-scan-top s i end flags cs ce)
-                (let* ((vb (byte s vp))
-                       (nx (cond
-                             ((fx= vb 34) (oa-scan-plain-str s (fx+ vp 1) end))
-                             ((and (fx>= vb 49) (fx<= vb 57))
-                              (if (and (fx<= (fx+ vp 11) end) (oa-all-digits8-u64 (bytes-u64-at s vp)))
-                                (let ((d8 (byte s (fx+ vp 8))) (d9 (byte s (fx+ vp 9))))
-                                  (if (and (fx>= d8 48) (fx<= d8 57) (fx>= d9 48) (fx<= d9 57)) (fx+ vp 10) -1))
-                                -1))
-                             ((and (fx= vb 110) (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278)) (fx+ vp 4))
-                             ((and (fx= vb 116) (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1702195828)) (fx+ vp 4))
-                             ((and (fx= vb 102) (fx<= (fx+ vp 5) end) (fx= (bytes-u32-at s vp) 1936482662)
-                                   (fx= (byte s (fx+ vp 4)) 101)) (fx+ vp 5))
-                             (t -1))))
-                  (if (and (fx>= nx 0) (fx< nx end))
-                    (let ((nb (byte s nx)))
-                      (cond
-                        ((fx= nb 44) (oa-scan-top-fast s (fx+ nx 1) end flags cs ce))
-                        ((and (fx= nb 125) (fx= (fx+ nx 1) end))
-                         (values (if (fx>= cs 0) 2 1) cs ce (not (fx= (fxand flags 4) 0))))
-                        (t (oa-scan-top s i end flags cs ce))))
-                    (oa-scan-top s i end flags cs ce))))
-              (oa-scan-top s i end flags cs ce)))))
-      (oa-scan-top s i end flags cs ce)))
+      (let* ((b1 (byte s (fx+ i 1)))
+             (ps (cond
+                   ((and (fx= b1 105) (fx= (bytes-u16-at s (fx+ i 4)) 8762) (fx= (bytes-u32-at s i) 577005858)) (fx+ i 6))
+                   ((and (fx= b1 109) (fx= (byte s (fx+ i 8)) 34) (u64= (bytes-u64-at s i) 4189029786140503330)) (fx+ i 9))
+                   (t -1)))
+             (nx (cond
+                   ((fx>= ps 0) (oa-scan-pstr16 s ps end))
+                   ((and (fx= b1 111) (fx<= (fx+ i 32) end)
+                         (u64= (bytes-u64-at s (fx+ i 24)) 2480197470339149422)
+                         (u64= (bytes-u64-at s (fx+ i 16)) 8028075789724446063)
+                         (u64= (bytes-u64-at s (fx+ i 8)) 7146777620395532858)
+                         (u64= (bytes-u64-at s i) 2482718581815668514))
+                    (fx+ i 32))
+                   ((and (fx= b1 99) (fx<= (fx+ i 20) end)
+                         (fx= (bytes-u16-at s (fx+ i 8)) 14882)
+                         (u64= (bytes-u64-at s i) 7234316338103214882)
+                         (let ((d0 (byte s (fx+ i 10))) (d8 (byte s (fx+ i 18))) (d9 (byte s (fx+ i 19))))
+                           (and (fx>= d0 49) (fx<= d0 57) (fx>= d8 48) (fx<= d8 57) (fx>= d9 48) (fx<= d9 57)
+                                (oa-all-digits8-u64 (bytes-u64-at s (fx+ i 10))))))
+                    (fx+ i 20))
+                   (t -1))))
+        (if (and (fx>= nx 0) (fx< nx end))
+          (let ((nb (byte s nx)))
+            (cond
+              ((fx= nb 44) (oa-scan-top-fast s (fx+ nx 1) end flags cs ce))
+              ((fx= nb 125)
+               (let* ((open-lf (not (fx= (fxand flags 8) 0)))
+                      (ok-end (if open-lf
+                                (and (fx<= (fx+ nx 3) end) (fx= (bytes-u16-at s (fx+ nx 1)) 2570))
+                                (fx= (fx+ nx 1) end))))
+                 (if ok-end
+                   (let ((tc (fxshr flags 4)))
+                     (values (cond ((fx> tc 0) (fx+ 3 tc)) ((fx>= cs 0) 2) (t 1))
+                             cs ce (not (fx= (fxand flags 4) 0)) (if open-lf (fx+ nx 3) end)))
+                   (oa-top-fast-fb s i end flags cs ce))))
+              (t (oa-top-fast-fb s i end flags cs ce))))
+          (oa-top-fast-fb s i end flags cs ce)))
+      (oa-top-fast-fb s i end flags cs ce)))
 
   ;; 6-arg zero-spill top-level OpenAI chunk scanner (flags: bit 0=choices, bit 1=error, bit 2=cesc).
   (def- oa-scan-top ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64)) -> (values i64 i64 i64 bool)
@@ -1431,27 +1441,6 @@
                      (let ((nx (oa-skip-top-val s vp end)))
                        (if (fx< nx 0) (values 0 -1 -1 nil) (oa-top-step nx flags cs ce)))))))))))))
 
-  ;; Evaluates one OpenAI SSE data slice ds[d0..d1) without calling back into parse-openai-scan.
-  ;; Returns (values tag cs ce cesc added next-tc emsg): tag 0=[DONE], 1=empty, 2=fast-slice, 3=slow-added, -1=err.
-  (def- (stream-eval-data v) ((ds str) (d0 i64) (d1 i64) (tc-map (map i64 (SseMap v))))
-    -> (values i64 i64 i64 bool str (map i64 (SseMap v)) str)
-    (if (and (not (and (fx< d0 d1) (fx= (byte ds d0) 123))) (done-range-p ds d0 d1))
-      (values 0 0 0 nil "" tc-map "")
-      (bind ((st i64) (cs i64) (ce i64) (cesc bool)) (oa-fast-chunk ds d0 d1)
-        (cond
-          ((fx= st 1) (values 1 0 0 nil "" tc-map ""))
-          ((fx= st 2) (values 2 cs ce cesc "" tc-map ""))
-          (t
-           (bind ((ok bool) (added str) (tc1 (map i64 (SseMap v))) (emsg str)) (stream-handle-slow ds d0 d1 tc-map)
-             (if (not ok)
-               (values -1 0 0 nil "" tc-map emsg)
-               (values 3 0 0 nil added tc1 ""))))))))
-
-  ;; Finalizes a completed OpenAI SSE stream on [DONE] without duplicating finalizer code across dispatch sites.
-  (def- (finish-openai-stream v r) ((content-sb !strbuf) (tc-map (map i64 (SseMap v)))) -> (pair bool r)
-    (cons t (sse-node (list (sse-node (strbuf-to-str content-sb))
-                            (sse-node (finalize-tool-calls-loop tc-map (sort-int-keys (map-keys tc-map)) nil))))))
-
   ;; Inline dispatch macro for parse-openai-scan so the outer scan loop stays strictly self-tail-recursive (O(1) Wasm32 stack).
   (defmacro scan-dispatch-step (ds-e d0-e d1-e dsb-e)
     `(let ((ds# ,ds-e) (d0# ,d0-e) (d1# ,d1-e))
@@ -1462,68 +1451,79 @@
            ((fx< tag# 0) (cons nil (sse-node emsg#)))
            ((fx= tag# 1) (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e content-sb tc1#))
            ((fx= tag# 2)
-            (let (((csb1# !strbuf) (cond
-                                     ((fx>= cs# ce#) content-sb)
-                                     (cesc# (push-unescaped-into! content-sb ds# cs# ce#))
-                                     (t (strbuf-push-slice! content-sb ds# cs# ce#)))))
+            (let (((csb1# !strbuf) (push-oa-content! content-sb ds# cs# ce# cesc#)))
               (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e csb1# tc1#)))
            (t
             (let (((csb1# !strbuf) (if (fx> (len added#) 0) (strbuf-push-str! content-sb added#) content-sb)))
               (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e csb1# tc1#)))))))
 
   ;; Fused O(N) SSE + OpenAI stream loop: skips event maps, event:/id:/retry: allocations, and single-line data copies.
+  ;; On LF-only streams (next-cr < 0), scans standard single-line "data: {...}\n\n" chunks directly without bytes-find-byte.
   (def- (parse-openai-scan v r) ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
                                  (lines i64) (d0 i64) (d1 i64) (data-sb !strbuf)
                                  (content-sb !strbuf) (tc-map (map i64 (SseMap v)))) -> (pair bool r)
     (if (fx>= pos n)
       (cons nil (sse-node "premature SSE stream: missing [DONE] sentinel"))
-      (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
-            (cr (if (and (fx>= next-cr 0) (fx< next-cr pos)) (bytes-find-byte s pos 13) next-cr)))
-        (if (and (fx< lf 0) (fx< cr 0))
-          (cons nil (sse-node "premature SSE stream: missing [DONE] sentinel"))
-          (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
-                 (eol (if use-cr cr lf))
-                 (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1))))
-            (cond
-              ((fx= eol pos)
-               (if (fx= lines 0)
-                 (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb content-sb tc-map)
-                 (let* ((multi
-                          (cond
-                            ((fx= lines 1) s)
-                            ((fx> (strbuf-len data-sb) (max-str-bytes))
-                             (str-limit-error))
-                            (t (strbuf-to-str data-sb))))
-                        (a0 (if (fx= lines 1) d0 0))
-                        (a1 (if (fx= lines 1) d1 (len multi)))
-                        ((dsb !strbuf) (if (fx= lines 1) data-sb (strbuf-clear! data-sb))))
-                   (scan-dispatch-step multi a0 a1 dsb))))
-              ((and (fx<= (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
-               (let ((end (fx+ pos 4)))
+      (bind ((ft i64) (fcs i64) (fce i64) (fesc bool) (fnx i64))
+            (if (and (fx< next-cr 0) (fx= lines 0) (fx<= (fx+ pos 77) n)
+                     (fx= (bytes-u16-at s (fx+ pos 4)) 8250) (fx= (bytes-u32-at s pos) 1635017060)
+                     (fx= (byte s (fx+ pos 6)) 123))
+              (oa-fast-chunk s (fx+ pos 6) n t)
+              (values 0 -1 -1 nil 0))
+        (cond
+          ((fx= ft 2)
+           (let (((csb1 !strbuf) (push-oa-content! content-sb s fcs fce fesc)))
+             (parse-openai-scan s fnx n (fx- fnx 1) -1 0 0 0 data-sb csb1 tc-map)))
+          ((fx>= ft 4)
+           (parse-openai-scan s fnx n (fx- fnx 1) -1 0 0 0 data-sb content-sb
+                              (merge-tc-args-fast tc-map (fx- ft 4) s fcs fce fesc)))
+          ((fx= ft 1)
+           (parse-openai-scan s fnx n (fx- fnx 1) -1 0 0 0 data-sb content-sb tc-map))
+          (t
+           (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
+                 (cr (if (and (fx>= next-cr 0) (fx< next-cr pos)) (bytes-find-byte s pos 13) next-cr)))
+             (if (and (fx< lf 0) (fx< cr 0))
+               (cons nil (sse-node "premature SSE stream: missing [DONE] sentinel"))
+               (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
+                      (eol (if use-cr cr lf))
+                      (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1))))
                  (cond
-                   ((and (fx< end eol) (fx= (byte s end) 58))
-                    (let* ((v0 (fx+ end 1))
-                           (start (if (and (fx< v0 eol) (fx= (byte s v0) 32)) (fx+ v0 1) v0)))
-                      (if (fx= lines 0)
-                        (if (and (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
-                          (let ((next-pos (fx+ next-pos 1)) (lf next-pos))
-                            (scan-dispatch-step s start eol data-sb))
-                          (parse-openai-scan s next-pos n lf cr 1 start eol data-sb content-sb tc-map))
-                        (let* (((sb0 !strbuf) (if (fx= lines 1)
-                                                (strbuf-push-byte! (strbuf-push-slice! data-sb s d0 d1) 10)
-                                                (strbuf-push-byte! data-sb 10)))
-                               ((sb1 !strbuf) (strbuf-push-slice! sb0 s start eol)))
-                          (parse-openai-scan s next-pos n lf cr 2 0 0 sb1 content-sb tc-map)))))
-                   ((fx= end eol)
+                   ((fx= eol pos)
                     (if (fx= lines 0)
-                      (parse-openai-scan s next-pos n lf cr 1 eol eol data-sb content-sb tc-map)
-                      (let (((sb0 !strbuf) (if (fx= lines 1)
-                                             (strbuf-push-byte! (strbuf-push-slice! data-sb s d0 d1) 10)
-                                             (strbuf-push-byte! data-sb 10))))
-                        (parse-openai-scan s next-pos n lf cr 2 0 0 sb0 content-sb tc-map))))
-                   (t (parse-openai-scan s next-pos n lf cr lines d0 d1 data-sb content-sb tc-map)))))
-              (t
-               (parse-openai-scan s next-pos n lf cr lines d0 d1 data-sb content-sb tc-map))))))))
+                      (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb content-sb tc-map)
+                      (let* ((multi
+                               (cond
+                                 ((fx= lines 1) s)
+                                 ((fx> (strbuf-len data-sb) (max-str-bytes))
+                                  (str-limit-error))
+                                 (t (strbuf-to-str data-sb))))
+                             (a0 (if (fx= lines 1) d0 0))
+                             (a1 (if (fx= lines 1) d1 (len multi)))
+                             ((dsb !strbuf) (if (fx= lines 1) data-sb (strbuf-clear! data-sb))))
+                        (scan-dispatch-step multi a0 a1 dsb))))
+                   ((and (fx<= (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
+                    (let ((end (fx+ pos 4)))
+                      (cond
+                        ((and (fx< end eol) (fx= (byte s end) 58))
+                         (let* ((v0 (fx+ end 1))
+                                (start (if (and (fx< v0 eol) (fx= (byte s v0) 32)) (fx+ v0 1) v0)))
+                           (if (fx= lines 0)
+                             (parse-openai-scan s next-pos n lf cr 1 start eol data-sb content-sb tc-map)
+                             (let* (((sb0 !strbuf) (if (fx= lines 1)
+                                                     (strbuf-push-byte! (strbuf-push-slice! data-sb s d0 d1) 10)
+                                                     (strbuf-push-byte! data-sb 10)))
+                                    ((sb1 !strbuf) (strbuf-push-slice! sb0 s start eol)))
+                               (parse-openai-scan s next-pos n lf cr 2 0 0 sb1 content-sb tc-map)))))
+                        ((fx= end eol)
+                         (if (fx= lines 0)
+                           (parse-openai-scan s next-pos n lf cr 1 eol eol data-sb content-sb tc-map)
+                           (let (((sb0 !strbuf) (if (fx= lines 1)
+                                                  (strbuf-push-byte! (strbuf-push-slice! data-sb s d0 d1) 10)
+                                                  (strbuf-push-byte! data-sb 10))))
+                             (parse-openai-scan s next-pos n lf cr 2 0 0 sb0 content-sb tc-map))))
+                        (t (parse-openai-scan s next-pos n lf cr lines d0 d1 data-sb content-sb tc-map)))))
+                   (t
+                    (parse-openai-scan s next-pos n lf cr lines d0 d1 data-sb content-sb tc-map)))))))))))
 
   ;; Parses a complete OpenAI SSE stream into (cons t (list content tool-calls)) or (cons nil err-msg).
   ;; Rejects malformed JSON, in-stream errors, and premature streams missing the [DONE] sentinel.
@@ -1541,6 +1541,69 @@
                                (bytes-find-byte clean 0 10)
                                (bytes-find-byte clean 0 13)
                                0 0 0 (strbuf-new 64) (strbuf-new cap0) (make-map)))))))
+
+  ;; Merges one fast-scanned choice-0 tool_call arguments delta into tc-map (exact parity with merge-one-tool-call).
+  (def- (merge-tc-args-fast v) ((tc-map (map i64 (SseMap v))) (idx i64) (ds str) (cs i64) (ce i64) (cesc bool))
+    -> (map i64 (SseMap v))
+    (let* ((existing (get tc-map idx))
+           ((slot (SseMap v)) (if (not (null existing))
+                                existing
+                                (map "id" (sse-node "") "type" (sse-node "function")
+                                     "name-parts" (sse-node nil) "args-parts" (sse-node nil)))))
+      (if (fx>= cs ce)
+        (if (not (null existing)) tc-map (put tc-map idx slot))
+        (let* ((chunk (if cesc
+                        (strbuf-to-str (push-unescaped-into! (strbuf-new (fx- ce cs)) ds cs ce))
+                        (sub ds cs ce)))
+               (ap1 (sse-node (cons chunk (sse-node (get slot "args-parts"))))))
+          (put tc-map idx (put slot "args-parts" ap1))))))
+
+  ;; Appends a fast-scanned content delta ds[cs..ce) into content-sb (inline 1-escape fast path for \n and \t).
+  (def- push-oa-content! ((sb !strbuf) (ds str) (cs i64) (ce i64) (cesc bool)) -> !strbuf
+    (cond
+      ((fx>= cs ce) sb)
+      ((not cesc) (strbuf-push-slice! sb ds cs ce))
+      ((and (fx= (fx- ce cs) 2) (fx= (byte ds cs) 92))
+       (strbuf-push-byte! sb (oa-esc-byte (byte ds (fx+ cs 1)))))
+      (t (push-unescaped-into! sb ds cs ce))))
+
+  ;; Evaluates one OpenAI SSE data slice ds[d0..d1) without calling back into parse-openai-scan.
+  ;; Returns (values tag cs ce cesc added next-tc emsg): tag 0=[DONE], 1=empty, 2=fast-slice, 3=slow-added, -1=err.
+  (def- (stream-eval-data v) ((ds str) (d0 i64) (d1 i64) (tc-map (map i64 (SseMap v))))
+    -> (values i64 i64 i64 bool str (map i64 (SseMap v)) str)
+    (if (and (not (and (fx< d0 d1) (fx= (byte ds d0) 123))) (done-range-p ds d0 d1))
+      (values 0 0 0 nil "" tc-map "")
+      (bind ((st i64) (cs i64) (ce i64) (cesc bool) (_nx i64)) (oa-fast-chunk ds d0 d1 nil)
+        (cond
+          ((fx= st 1) (values 1 0 0 nil "" tc-map ""))
+          ((fx= st 2) (values 2 cs ce cesc "" tc-map ""))
+          ((fx>= st 4) (values 1 0 0 nil "" (merge-tc-args-fast tc-map (fx- st 4) ds cs ce cesc) ""))
+          (t
+           (bind ((ok bool) (added str) (tc1 (map i64 (SseMap v))) (emsg str)) (stream-handle-slow ds d0 d1 tc-map)
+             (if (not ok)
+               (values -1 0 0 nil "" tc-map emsg)
+               (values 3 0 0 nil added tc1 ""))))))))
+
+  ;; Finalizes a completed OpenAI SSE stream on [DONE] without duplicating finalizer code across dispatch sites.
+  (def- (finish-openai-stream v r) ((content-sb !strbuf) (tc-map (map i64 (SseMap v)))) -> (pair bool r)
+    (cons t (sse-node (list (sse-node (strbuf-to-str content-sb))
+                            (sse-node (finalize-tool-calls-loop tc-map (sort-int-keys (map-keys tc-map)) nil))))))
+
+  ;; Call-free plain-ASCII JSON string scanner using 8B u64 SWAR + overlapping end-8 tail (returns pos after '"' or -1).
+  (def- oa-scan-plain-str ((s str) (p i64) (end i64)) -> i64
+    (if (fx<= (fx+ p 8) end)
+      (let* ((w (bytes-u64-at s p))
+             (m (oa-swar-bad-u64 w)))
+        (if (u64= m 0)
+          (oa-scan-plain-str s (fx+ p 8) end)
+          (let ((k (fxshr (i64-ctz m) 3)))
+            (if (u64= (u64-and (u64-shr w (fxshl k 3)) 255) 34) (fx+ (fx+ p k) 1) -1))))
+      (let ((rem (fx- end p)))
+        (if (and (fx> rem 0) (fx>= end 8))
+          (let* ((w (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 8 rem) 3)))
+                 (k (fxshr (i64-ctz (oa-swar-bad-u64 w)) 3)))
+            (if (and (fx< k rem) (u64= (u64-and (u64-shr w (fxshl k 3)) 255) 34)) (fx+ (fx+ p k) 1) -1))
+          -1))))
 
   ;; Slow-path choice validation and choice-0 accumulation on a decoded choices vector for parse-openai-stream.
   ;; Preserves exact OpenAI SSE delta content ordering and tool-call merging across non-fast chunks.
@@ -1600,42 +1663,83 @@
           ((and (fx>= b 49) (fx<= b 57)) (oa-scan-num s vp end))
           (t (oa-skip-val s vp end 1))))))
 
-  ;; Entry point for zero-allocation OpenAI chunk scanning over s[pos..end), with inline u64 canonical choice-0 fast path.
-  (def- oa-fast-chunk ((s str) (pos i64) (end i64)) -> (values i64 i64 i64 bool)
-    (if (and (fx<= (fx+ pos 69) end)
-             (u64= (bytes-u64-at s pos) 7305798947738690171)
-             (u64= (bytes-u64-at s (fx+ pos 8)) 7306002408708645491)
-             (u64= (bytes-u64-at s (fx+ pos 16)) 7143407448578159724)
-             (u64= (bytes-u64-at s (fx+ pos 24)) 4189038620905336431)
-             (fx= (byte s (fx+ pos 32)) 34))
-      (let* ((cs (fx+ pos 33))
-             (w0 (bytes-u64-at s cs))
-             (m0 (oa-swar-bad-u64 w0))
-             (k0 (if (u64= m0 0) -1 (fxshr (i64-ctz m0) 3))))
-        (bind ((nx i64) (esc bool))
-              (if (and (fx>= k0 0) (u64= (u64-and (u64-shr w0 (fxshl k0 3)) 255) 34))
-                (values (fx+ (fx+ cs k0) 1) nil)
-                (oa-scan-str s cs end nil))
-          (if (and (fx> nx 0) (fx<= (fx+ nx 35) end)
-                   (u64= (bytes-u64-at s nx) 8316299585880468605)
-                   (u64= (bytes-u64-at s (fx+ nx 8)) 7957705928737972072)
-                   (u64= (bytes-u64-at s (fx+ nx 16)) 2462462309347244578)
-                   (u64= (bytes-u64-at s (fx+ nx 24)) 3475127962962259561)
-                   (fx= (bytes-u16-at s (fx+ nx 32)) 23933))
-            (let ((q (fx+ nx 34)))
-              (cond
-                ((and (fx= (fx+ q 1) end) (fx= (byte s q) 125)) (values 2 cs (fx- nx 1) esc))
-                ((and (fx< (fx+ q 1) end) (fx= (byte s q) 44))
-                 (oa-scan-top-fast s (fx+ q 1) end (if esc 5 1) cs (fx- nx 1)))
-                (t (oa-scan-top s (skip-ws s (fx+ pos 1) end) end 0 -1 -1))))
-            (oa-scan-top s (skip-ws s (fx+ pos 1) end) end 0 -1 -1))))
-      (let ((p (skip-ws s pos end)))
-        (if (or (fx>= p end) (not (fx= (byte s p) 123)))
-          (values 0 -1 -1 nil)
-          (let ((p1 (skip-ws s (fx+ p 1) end)))
-            (if (and (fx< p1 end) (fx= (byte s p1) 125))
-              (if (fx= (skip-ws s (fx+ p1 1) end) end) (values 1 -1 -1 nil) (values 0 -1 -1 nil))
-              (oa-scan-top s p1 end 0 -1 -1)))))))
+  ;; Zero-JSON-DOM compact fast scanner for canonical choice-0 tool_calls argument-delta chunks (index 0..9).
+  (def- oa-fast-tc-tail ((s str) (pos i64) (end i64) (open-lf bool)) -> (values i64 i64 i64 bool i64)
+    (if (and (fx<= (fx+ pos 110) end)
+             (string-eq-at s (fx+ pos 23) "tool_calls\":[{\"function\":{\"arguments\":\""))
+      (let ((as (fx+ pos 62)))
+        (bind ((nx i64) (esc bool)) (oa-scan-str s as end nil)
+          (if (and (fx> nx 0) (fx<= (fx+ nx 48) end) (string-eq-at s nx "},\"index\":"))
+            (let* ((b0 (byte s (fx+ nx 10))) (ie (fx+ nx 11)))
+              (if (and (fx>= b0 48) (fx<= b0 57) (fx<= (fx+ ie 37) end)
+                       (string-eq-at s ie "}]},\"finish_reason\":null,\"index\":0}]"))
+                (let ((q (fx+ ie 36))
+                      (tidx (fx- b0 48))
+                      (fl0 (fxor (fxshl (fx- b0 47) 4) (fxor (if open-lf 9 1) (if esc 4 0)))))
+                  (if (fx= (byte s q) 44)
+                    (oa-scan-top-fast s (fx+ q 1) end fl0 as (fx- nx 1))
+                    (values 0 -1 -1 nil 0)))
+                (values 0 -1 -1 nil 0)))
+            (values 0 -1 -1 nil 0))))
+      (values 0 -1 -1 nil 0)))
+
+  ;; Entry point for zero-allocation OpenAI chunk scanning over s[pos..end), with inline u64 canonical choice-0 fast paths.
+  (def- oa-fast-chunk ((s str) (pos i64) (end i64) (open-lf bool)) -> (values i64 i64 i64 bool i64)
+    (cond
+      ((and (fx<= (fx+ pos 69) end)
+            (u64= (bytes-u64-at s pos) 7305798947738690171)
+            (u64= (bytes-u64-at s (fx+ pos 8)) 7306002408708645491))
+       (cond
+         ((and (fx= (byte s (fx+ pos 32)) 34)
+               (u64= (bytes-u64-at s (fx+ pos 24)) 4189038620905336431)
+               (u64= (bytes-u64-at s (fx+ pos 16)) 7143407448578159724))
+          (let* ((cs (fx+ pos 33))
+                 (w0 (bytes-u64-at s cs))
+                 (m0 (oa-swar-bad-u64 w0)))
+            (bind ((nx i64) (esc bool))
+              (if (u64= m0 0)
+                (oa-scan-str s (fx+ cs 8) end nil)
+                (let* ((k0 (fxshr (i64-ctz m0) 3))
+                       (ch0 (u64-and (u64-shr w0 (fxshl k0 3)) 255)))
+                  (cond
+                    ((u64= ch0 34) (values (fx+ (fx+ cs k0) 1) nil))
+                    ((and (fx= k0 0) (u64= ch0 92) (u64= (u64-and (u64-shr w0 16) 255) 34)
+                          (let ((e1 (u64-and (u64-shr w0 8) 255))) (or (u64= e1 110) (u64= e1 116))))
+                     (values (fx+ cs 3) t))
+                    (t (oa-scan-str s (fx+ cs k0) end nil)))))
+              (if (and (fx> nx 0) (fx<= (fx+ nx 35) end)
+                       (fx= (bytes-u16-at s (fx+ nx 32)) 23933)
+                       (u64= (bytes-u64-at s (fx+ nx 24)) 3475127962962259561)
+                       (u64= (bytes-u64-at s (fx+ nx 16)) 2462462309347244578)
+                       (u64= (bytes-u64-at s (fx+ nx 8)) 7957705928737972072)
+                       (u64= (bytes-u64-at s nx) 8316299585880468605))
+                (let ((q (fx+ nx 34)))
+                  (cond
+                    ((and (fx< (fx+ q 1) end) (fx= (byte s q) 44))
+                     (oa-scan-top-fast s (fx+ q 1) end (fxor (if open-lf 9 1) (if esc 4 0)) cs (fx- nx 1)))
+                    ((fx= (byte s q) 125)
+                     (cond
+                       (open-lf
+                        (if (and (fx<= (fx+ q 3) end) (fx= (bytes-u16-at s (fx+ q 1)) 2570))
+                          (values 2 cs (fx- nx 1) esc (fx+ q 3))
+                          (values 0 -1 -1 nil 0)))
+                       ((fx= (fx+ q 1) end) (values 2 cs (fx- nx 1) esc end))
+                       (t
+                        (oa-top-fast-fb s (skip-ws s (fx+ pos 1) end) end 0 -1 -1))))
+                    (t (oa-top-fast-fb s (skip-ws s (fx+ pos 1) end) end (if open-lf 8 0) -1 -1))))
+                (oa-top-fast-fb s (skip-ws s (fx+ pos 1) end) end (if open-lf 8 0) -1 -1)))))
+         ((and (fx= (byte s (fx+ pos 23)) 116) (fx= (bytes-u56-at s (fx+ pos 16)) 9705638823294060))
+          (oa-fast-tc-tail s pos end open-lf))
+         (t (oa-top-fast-fb s (skip-ws s (fx+ pos 1) end) end (if open-lf 8 0) -1 -1))))
+      (open-lf (values 0 -1 -1 nil 0))
+      (t
+       (let ((p (skip-ws s pos end)))
+         (if (or (fx>= p end) (not (fx= (byte s p) 123)))
+           (values 0 -1 -1 nil 0)
+           (let ((p1 (skip-ws s (fx+ p 1) end)))
+             (if (and (fx< p1 end) (fx= (byte s p1) 125))
+               (if (fx= (skip-ws s (fx+ p1 1) end) end) (values 1 -1 -1 nil end) (values 0 -1 -1 nil 0))
+               (oa-top-fast-fb s p1 end 0 -1 -1))))))))
 
   ;; Slow-path JSON decode and validation for one OpenAI SSE data slice s[pos..end).
   ;; Returns (values ok added-content next-tc-map err-msg).

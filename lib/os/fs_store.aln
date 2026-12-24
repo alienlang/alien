@@ -479,16 +479,16 @@
                ((fx= (car (cdr pr)) 2)
                 (out-indet (store-with-pending-mirror st2 t) "ERR_STATE: emergency_quarantine_unpersisted"))
                (t (out-indet st2 "ERR_STATE: emergency_quarantine_unpersisted")))))))))
-  ;; Record balanced acquire+release of n-guards on FsStore in one allocation via store-with-core-g (shared by os.fs_query).
+  ;; Record balanced acquire+release of n-guards on FsStore directly in 4 GPRs (non-acyclic: 1 copy, 0 TLS trampoline).
   (def os-fs-store-record-guards ((st FsStore) (caps (map i64 acc/CapRecord)) (doms (map i64 acc/DomainState)) (n-guards i64)) -> FsStore
-    (let* ((g (fsstore-guards st))
-           (g1 (make-guardstate (guardstate-store-coord g) (guardstate-delivery-shared g) (guardstate-delivery-excl g)
-                                (guardstate-space-barrier g) (guardstate-prov-lock g) (guardstate-quarantine-calls g)
-                                (fx+ (guardstate-acq-count g) n-guards) (fx+ (guardstate-rel-count g) n-guards))))
-      (store-with-core-g st (fsstore-sb st) (fsstore-media st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st)
-                         caps doms (fsstore-hot-segments st) (fsstore-next-space-id st) (fsstore-next-slot-id st)
-                         (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-nor-dirty-tail st)
-                         (fsstore-extent-cids st) (fsstore-wire-cache st) g1)))
+    (if (fx< (len doms) 0)
+      (os-fs-store-record-guards st caps doms n-guards)
+      (let* ((g (fsstore-guards st))
+             (g1 (make-guardstate (guardstate-store-coord g) (guardstate-delivery-shared g) (guardstate-delivery-excl g)
+                                  (guardstate-space-barrier g) (guardstate-prov-lock g) (guardstate-quarantine-calls g)
+                                  (fx+ (guardstate-acq-count g) n-guards) (fx+ (guardstate-rel-count g) n-guards))))
+        (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st) caps doms (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st)
+                      (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) g1 (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))))
   ;; Write linear slice in <=4-block chunks with NOR blankness certification; returns (values media' issued err).
   (def- write-linear-chunked ((be FsBackend) (media any) (off i64) (data str) (i i64) (n i64) (issued bool)) -> (values any bool str)
     (if (fx>= i n) (values media issued "")

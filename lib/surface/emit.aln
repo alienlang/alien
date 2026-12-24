@@ -20,34 +20,52 @@
   (def- max-i64 ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
 
-  ;; Returns the cached O(1) S-expression nesting depth of an EmitNode (inline vec-len, zero rt_b_len).
-  (def emit-node-depth ((node any)) -> i64
+  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21].
+  (def- emit-node-meta ((node any)) -> i64
     (if (fx> (vec-len node) 10) (vec-ref node 10) 1))
 
-  ;; Tail-recursively computes the maximum emit-node-depth across a list of child EmitNodes.
-  (def- max-emit-depth ((items (list any)) (acc i64)) -> i64
+  ;; Returns the cached O(1) S-expression nesting depth of an EmitNode (masks out metadata flag bits).
+  (def emit-node-depth ((node any)) -> i64
+    (fxand (emit-node-meta node) 1048575))
+
+  ;; Tail-recursively computes packed (max-depth[0..19] | or-has-cmt[21]) across a list of child EmitNodes.
+  (def- max-emit-meta ((items (list any)) (md i64) (cf i64)) -> i64
     (if (null items)
-      acc
-      (max-emit-depth (cdr items) (max-i64 acc (emit-node-depth (car items))))))
+      (fxor md cf)
+      (let ((m (emit-node-meta (car items))))
+        (max-emit-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor cf (fxand m 2097152))))))
 
-  ;; Computes exact S-expr nesting depth for a new EmitNode in O(direct children).
-  (def- compute-emit-depth ((kind any) (payload any)) -> i64
-    (cond
-      ((or (eq kind 'atom) (eq kind 'raw) (eq kind 'cmt)) 1)
-      ((eq kind 'quote) (fx+ 1 (emit-node-depth payload)))
-      ((or (eq kind 'list) (eq kind 'vec)) (fx+ 1 (max-emit-depth payload 0)))
-      ((eq kind 'dotted) (fx+ 1 (max-i64 (max-emit-depth (car payload) 0) (emit-node-depth (cdr payload)))))
-      (t 1)))
+  ;; Computes exact packed depth | has-cmt metadata word for a new EmitNode in O(direct children).
+  (def- compute-emit-meta ((kind any) (payload any) (lead any) (trail any)) -> i64
+    (let ((self-cmt (if (or (eq kind 'cmt) (not (null lead)) (not (null trail))) 2097152 0)))
+      (cond
+        ((or (eq kind 'atom) (eq kind 'raw) (eq kind 'cmt)) (fxor 1 self-cmt))
+        ((eq kind 'quote)
+         (let ((m (emit-node-meta payload)))
+           (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2097152)))))
+        ((or (eq kind 'list) (eq kind 'vec))
+         (let ((m (max-emit-meta payload 0 0)))
+           (fxor (fx+ 1 (fxand m 1048575)) (fxor self-cmt (fxand m 2097152)))))
+        ((eq kind 'dotted)
+         (let ((m1 (max-emit-meta (car payload) 0 0))
+               (m2 (emit-node-meta (cdr payload))))
+           (fxor (fx+ 1 (max-i64 (fxand m1 1048575) (fxand m2 1048575)))
+                 (fxor self-cmt (fxor (fxand m1 2097152) (fxand m2 2097152))))))
+        (t (fxor 1 self-cmt)))))
 
-  ;; Constructs an EmitNode vector: (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail depth).
+  ;; Constructs an EmitNode vector: (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail meta).
   (def mk-emit-node ((kind any) (payload any) (al-l0 i64) (al-c0 i64) (al-l1 i64) (al-c1 i64)
                      (map-kind str) (map-sym str) (lead any) (trail any)) -> any
-    (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail (compute-emit-depth kind payload)))
+    (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail
+         (compute-emit-meta kind payload lead trail)))
 
-  ;; Constructs an EmitNode with an explicit precomputed S-expr nesting depth (for raw sexp(...) fragments).
+  ;; Constructs an EmitNode with an explicit precomputed depth/meta word (preserving/updating has-cmt bit 21).
   (def mk-emit-node-depth ((kind any) (payload any) (al-l0 i64) (al-c0 i64) (al-l1 i64) (al-c1 i64)
                            (map-kind str) (map-sym str) (lead any) (trail any) (depth i64)) -> any
-    (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail depth))
+    (let ((meta (if (or (eq kind 'cmt) (not (null lead)) (not (null trail)))
+                  (fxor depth 2097152)
+                  depth)))
+      (vec kind payload al-l0 al-c0 al-l1 al-c1 map-kind map-sym lead trail meta)))
 
   ;; ---- Comment rendering & pragma-safe inline neutralization ----
 
@@ -856,29 +874,31 @@
              (acc2 (if (null tr) acc1 (push-nonblank-cmts tr acc1))))
         (collect-tok-cmts toks (fx+ i 1) n acc2))))
 
-  ;; Iteratively records all emitted comment keys across sibling lists without per-child cons copying (O(depth) stack).
+  ;; Iteratively records emitted comment keys across sibling lists, skipping comment-free subtrees in O(1) via bit 21.
   (def- collect-emitted-keys-loop ((xs list) (stk list) (seen any)) -> any
     (if (null xs)
       (if (null stk) seen (collect-emitted-keys-loop (car stk) (cdr stk) seen))
       (let* ((nd (car xs))
-             (rem (cdr xs))
-             (k (vec-ref nd 0))
-             (p (vec-ref nd 1))
-             (ld (vec-ref nd 8))
-             (tr (vec-ref nd 9))
-             (s1 (if (null ld) seen (record-cmt-keys ld seen)))
-             (s2 (if (null tr) s1 (record-cmt-keys tr s1))))
-        (cond
-          ((or (eq k 'list) (eq k 'vec))
-           (if (null p)
-             (collect-emitted-keys-loop rem stk s2)
-             (collect-emitted-keys-loop p (if (null rem) stk (cons rem stk)) s2)))
-          ((eq k 'atom) (collect-emitted-keys-loop rem stk s2))
-          ((eq k 'cmt) (collect-emitted-keys-loop rem stk (record-cmt-keys p s2)))
-          ((eq k 'quote) (collect-emitted-keys-loop (cons p rem) stk s2))
-          ((eq k 'dotted)
-           (collect-emitted-keys-loop (car p) (cons (cons (cdr p) rem) stk) s2))
-          (t (collect-emitted-keys-loop rem stk s2))))))
+             (rem (cdr xs)))
+        (if (fx= (fxand (emit-node-meta nd) 2097152) 0)
+          (collect-emitted-keys-loop rem stk seen)
+          (let* ((k (vec-ref nd 0))
+                 (p (vec-ref nd 1))
+                 (ld (vec-ref nd 8))
+                 (tr (vec-ref nd 9))
+                 (s1 (if (null ld) seen (record-cmt-keys ld seen)))
+                 (s2 (if (null tr) s1 (record-cmt-keys tr s1))))
+            (cond
+              ((or (eq k 'list) (eq k 'vec))
+               (if (null p)
+                 (collect-emitted-keys-loop rem stk s2)
+                 (collect-emitted-keys-loop p (if (null rem) stk (cons rem stk)) s2)))
+              ((eq k 'atom) (collect-emitted-keys-loop rem stk s2))
+              ((eq k 'cmt) (collect-emitted-keys-loop rem stk (record-cmt-keys p s2)))
+              ((eq k 'quote) (collect-emitted-keys-loop (cons p rem) stk s2))
+              ((eq k 'dotted)
+               (collect-emitted-keys-loop (car p) (cons (cons (cdr p) rem) stk) s2))
+              (t (collect-emitted-keys-loop rem stk s2))))))))
 
   ;; Pushes node list xs onto stack stk in O(len xs).
   (def- rev-prepend-nodes ((xs list) (stk list)) -> list
@@ -909,7 +929,7 @@
       nd
       (let ((nl (rev-prepend-nodes (reverse extra) (at nd 8))))
         (vec (at nd 0) (at nd 1) (at nd 2) (at nd 3) (at nd 4) (at nd 5)
-             (at nd 6) (at nd 7) nl (at nd 9) (at nd 10)))))
+             (at nd 6) (at nd 7) nl (at nd 9) (fxor (emit-node-meta nd) 2097152)))))
 
   ;; Two-pointer O(N + M) sweep hoisting missing interior comments onto their enclosing top-level/module decls.
   (def- hoist-node-list ((nodes list) (miss list) (acc list)) -> any
@@ -935,7 +955,7 @@
                                                    (list (mk-emit-node 'cmt (at tail 0) l1 c1 l1 c1 "" "" nil nil)))))
                   (nd1 (vec (at nd 0) (cons (car el) (cons (cadr el) m-children))
                             (at nd 2) (at nd 3) l1 c1 (at nd 6) (at nd 7)
-                            (at (node-prepend-lead nd (at pre 0)) 8) (at nd 9) (at nd 10))))
+                            (at (node-prepend-lead nd (at pre 0)) 8) (at nd 9) (fxor (emit-node-meta nd) 2097152))))
              (hoist-node-list (cdr nodes) (at tail 1) (cons nd1 acc)))
            (let* ((tk (take-cmts-le miss l1 c1 nil))
                   (nd1 (node-prepend-lead nd (at tk 0))))

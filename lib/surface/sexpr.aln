@@ -3,7 +3,7 @@
 ;;; bit-exact ast-exact-eq (f64->bits), ASCII-folded bar-escaper, and !strbuf .aln emitter.
 
 (module surface.sexpr
-  (export parse-file parse-fragment ast-exact-eq
+  (export parse-file parse-fragment valid-sexpr-p ast-exact-eq
           sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-str encode-aln-str
           node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p
           snode-depth collect-snode-syms
@@ -726,6 +726,84 @@
             (vec 'ok (vec sheb nil nil))))
         (parse-loop src 0 n 1 1 nil nil nil 0 nil nil 0 0))))
 
+  ;; Zero-alloc end-scanner for "..." or |...| literals matching read-delimited; returns next index or -1 on EOF.
+  (def- scan-delim-end ((s str) (idx i64) (n i64) (term i64)) -> i64
+    (let ((e (scan-delim-run s idx n term)))
+      (cond
+        ((fx>= e n) -1)
+        ((fx= (byte s e) term) (fx+ e 1))
+        ((fx>= (fx+ e 1) n) -1)
+        (t (scan-delim-end s (fx+ e 2) n term)))))
+
+  ;; Updates packed frame word fst for one completed datum (dot-bit = 2 for unquoted bare '.', else 0).
+  (def- valid-frame-bump ((fst i64) (dot-bit i64)) -> i64
+    (let* ((cnt (fxand (fxshr fst 3) 3))
+           (ncnt (if (fx< cnt 3) (fx+ cnt 1) 3))
+           (nprev (fxor dot-bit (fxand (fxshl (fxand fst 2) 1) 4))))
+      (fxor (fxand fst -31) (fxor nprev (fxshl ncnt 3)))))
+
+  ;; Zero-alloc tail-recursive One-Reader syntax validator matching parse-file (parens, quotes, escapes, #(...) dots, depth <= 512).
+  (def- valid-sexpr-loop ((s str) (idx i64) (n i64) (top i64) (fdepth i64) (pdepth i64) (st !i32-vec)) -> bool
+    (if (fx>= idx n)
+      (and (fx= top 0) (fx= pdepth 0))
+      (let ((cc (byte s idx))
+            (next (fx+ idx 1)))
+        (cond
+          ((or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))
+           (valid-sexpr-loop s next n top fdepth pdepth st))
+          ((fx= cc 59)
+           (let ((nl (bytes-find-byte s next 10)))
+             (valid-sexpr-loop s (if (fx< nl 0) n (fx+ nl 1)) n top fdepth pdepth st)))
+          ((fx= cc 40)
+           (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
+             (if (fx> nd 512)
+               nil
+               (let ((ntop (fx+ top 1)))
+                 (valid-sexpr-loop s next n ntop nd 0 (i32-vec-set st ntop (fxshl fdepth 5)))))))
+          ((fx= cc 41)
+           (if (or (fx= top 0) (fx> pdepth 0))
+             nil
+             (let ((fst (i32-vec-ref st top)))
+               (if (fx= (fxand fst 29) 29)
+                 nil
+                 (let ((ptop (fx- top 1)))
+                   (valid-sexpr-loop s next n ptop (fxshr fst 5) 0
+                                     (i32-vec-set st ptop (valid-frame-bump (i32-vec-ref st ptop) 0))))))))
+          ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
+           (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
+             (if (fx> nd 512)
+               nil
+               (let ((ntop (fx+ top 1)))
+                 (valid-sexpr-loop s (fx+ next 1) n ntop nd 0 (i32-vec-set st ntop (fxor 1 (fxshl fdepth 5))))))))
+          ((or (fx= cc 39) (fx= cc 96))
+           (let ((np (fx+ pdepth 1)))
+             (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop s next n top fdepth np st))))
+          ((fx= cc 44)
+           (let ((np (fx+ pdepth 1)))
+             (if (fx> (fx+ fdepth np) 512)
+               nil
+               (valid-sexpr-loop s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
+                                 n top fdepth np st))))
+          ((or (fx= cc 34) (fx= cc 124))
+           (let ((end (scan-delim-end s next n cc)))
+             (if (fx< end 0)
+               nil
+               (valid-sexpr-loop s end n top fdepth 0
+                                 (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))))))
+          (t
+           (let* ((end (fxand (scan-atom-pk s next n 0) 1099511627775))
+                  (db (if (and (fx= end next) (fx= cc 46) (fx= pdepth 0)) 2 0)))
+             (valid-sexpr-loop s end n top fdepth 0
+                               (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) db)))))))))
+
+  ;; Returns t iff src passes parse-file syntax checks (zero SNode/comment/slice allocations, O(1) stack).
+  (def valid-sexpr-p ((src str)) -> bool
+    (let* ((n (len src))
+           (start (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
+                    (let ((nl (bytes-find-byte src 2 10))) (if (fx< nl 0) n (fx+ nl 1)))
+                    0)))
+      (valid-sexpr-loop src start n 0 0 0 (i32-vec-make 516 0))))
+
   ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
   (def parse-fragment ((src str)) -> (tuple sym any)
     (let ((res (parse-loop src 0 (len src) 1 1 nil nil nil 0 nil nil 0 0)))
@@ -745,40 +823,48 @@
       stk
       (push-vec-pairs a b (fx+ i 1) n (cons (cons (at a i) (at b i)) stk))))
 
-  ;; Tail-recursive heap-stack comparator checking f64->bits equality and symbolp vs null distinction.
-  (def- ast-eq-loop ((stk list)) -> bool
-    (if (null stk)
-      t
-      (let* ((top (car stk))
-             (rem (cdr stk))
-             (a (car top))
-             (b (cdr top)))
-        (cond
-          ((null a) (if (null b) (ast-eq-loop rem) nil))
-          ((null b) nil)
-          ((f64p a) (if (and (f64p b) (= (f64->bits a) (f64->bits b))) (ast-eq-loop rem) nil))
-          ((f64p b) nil)
-          ((numberp a) (if (and (numberp b) (equal a b)) (ast-eq-loop rem) nil))
-          ((numberp b) nil)
-          ((symbolp a) (if (and (symbolp b) (eq a b)) (ast-eq-loop rem) nil))
-          ((symbolp b) nil)
-          ((stringp a) (if (and (stringp b) (equal a b)) (ast-eq-loop rem) nil))
-          ((stringp b) nil)
-          ((pairp a)
-           (if (pairp b)
-             (ast-eq-loop (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem)))
-             nil))
-          ((pairp b) nil)
-          ((vecp a)
-           (if (and (vecp b) (fx= (len a) (len b)))
-             (ast-eq-loop (push-vec-pairs a b 0 (len a) rem))
-             nil))
-          ((vecp b) nil)
-          (t (if (equal a b) (ast-eq-loop rem) nil))))))
+  ;; Tail-recursive zero-cons fast-path structural comparator checking f64->bits equality and symbolp vs null distinction.
+  (def- ast-eq-cur ((a any) (b any) (stk list)) -> bool
+    (cond
+      ((eq a b) (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))))
+      ((null a) nil)
+      ((null b) nil)
+      ((pairp a)
+       (if (pairp b)
+         (let ((ca (car a)) (cb (car b)) (da (cdr a)) (db (cdr b)))
+           (cond
+             ((eq ca cb) (ast-eq-cur da db stk))
+             ((and (null da) (null db)) (ast-eq-cur ca cb stk))
+             (t (ast-eq-cur ca cb (cons (cons da db) stk)))))
+         nil))
+      ((pairp b) nil)
+      ((symbolp a) nil)
+      ((symbolp b) nil)
+      ((f64p a) (if (and (f64p b) (= (f64->bits a) (f64->bits b)))
+                  (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
+                  nil))
+      ((f64p b) nil)
+      ((numberp a) (if (and (numberp b) (equal a b))
+                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
+                     nil))
+      ((numberp b) nil)
+      ((stringp a) (if (and (stringp b) (equal a b))
+                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
+                     nil))
+      ((stringp b) nil)
+      ((vecp a)
+       (if (and (vecp b) (fx= (len a) (len b)))
+         (let ((nstk (push-vec-pairs a b 0 (len a) stk)))
+           (if (null nstk) t (let ((top (car nstk))) (ast-eq-cur (car top) (cdr top) (cdr nstk)))))
+         nil))
+      ((vecp b) nil)
+      (t (if (equal a b)
+           (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
+           nil))))
 
   ;; Compares two parse-lisp values for bit-exact structural equality without recursion-depth limits.
   (def ast-exact-eq ((a any) (b any)) -> bool
-    (ast-eq-loop (list (cons a b))))
+    (ast-eq-cur a b nil))
 
   ;; ---- Iterative !strbuf .aln emitter ----
 
