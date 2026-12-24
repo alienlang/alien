@@ -1083,13 +1083,238 @@
           (and (fx>= dub 0) (fx>= lba dub)))))))
 
 ;; ============================================================================
+;; Shared Known-Zero Bit-Width & Mask Helpers (`xa-air-bof-*`)
+;; ============================================================================
+;; Shared by `xa-air-opt-bitop-fold-fn`, `xa-air-opt-r2-and-zext-fn`, and x64 `xa-be-x64-bzhi-drop-masks`.
+
+;; Canonical signed 64-bit value of exact integer `c` (nil if non-integer or f64).
+(def xa-air-bof-s64 (c)
+  (if (and (numberp c) (not (f64p c))) (xa-air-opt-kb-wrap c) nil))
+
+;; Return smallest bit-width `w in [0, cap]` with `0 <= m < 2^w`, else `64`.
+(def xa-air-bof-bitlen ((m i64) (w i64) (cap i64)) -> i64
+  (cond ((fx<= m 0) w) ((fx>= w cap) 64) (t (xa-air-bof-bitlen (fxshr m 1) (fx+ w 1) cap))))
+
+;; True iff integer constant `m` (wrapped mod 2^64) has all bits `0..(w - 1)` set for `0 <= w <= 60`.
+(def xa-air-bof-mask-covers-p (m (w i64)) -> bool
+  (cond
+    ((or (fx< w 0) (fx> w 60)) nil)
+    ((fx= w 0) t)
+    (t (let ((wm (xa-air-bof-s64 m)))
+         (cond
+           ((null wm) nil)
+           ((= wm -1) t)
+           ((and (xa-air-s3-fixnum-p wm) (fx<= w 59))
+            (let ((am (fx- (fxshl 1 w) 1))) (fx= (fxand wm am) am)))
+           ((and (xa-air-s3-fixnum-p wm) (fx= w 60)) (fx= wm 1152921504606846975))
+           (t (let ((am (if (fx<= w 59) (fx- (fxshl 1 w) 1) 1152921504606846975)))
+                (= (xa-air-opt-kb-and wm am) am))))))))
+
+;; Match 2-arg `l.and` `(var, imm-i)` in either order; returns `(cons var-op imm)` or nil.
+(def xa-air-bof-and-pair (as)
+  (if (not (and (pairp as) (pairp (cdr as)) (null (cddr as)))) nil
+    (let ((a0 (car as)) (a1 (cadr as)))
+      (cond
+        ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)) (cons a0 (xa-air-v-op-arg1 a1)))
+        ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)) (cons a1 (xa-air-v-op-arg1 a0)))
+        (t nil)))))
+
+;; Known-zero bit width `1/8/16/32` (or `64`) of an `l.zext` instruction from its source type in `vt`.
+(def xa-air-bof-zext-bw (as vt) -> i64
+  (if (not (pairp as)) 64
+    (let* ((s (if (eq (xa-air-v-op-tag (car as)) 'imm-type) (if (pairp (cdr as)) (cadr as) nil) (car as)))
+           (st0 (if (null s) "" (str (xa-air-v-op-type s vt)))))
+      (cond ((equal st0 "b1") 1) ((equal st0 "i8") 8) ((equal st0 "i16") 16) ((equal st0 "i32") 32) (t 64)))))
+
+;; Lookup known-zero bit width `0..cap` (or `64`) for operand `opnd` in `bwm`.
+(def xa-air-bof-op-bw-cap (opnd bwm (cap i64)) -> i64
+  (cond
+    ((eq (xa-air-v-op-tag opnd) 'imm-i)
+     (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 opnd))) (bc (if (fx< cap 60) cap 60)))
+       (if (and (not (null c)) (xa-air-s3-fixnum-p c) (fx>= c 0)) (xa-air-bof-bitlen c 0 bc) 64)))
+    ((eq (xa-air-v-op-tag opnd) 'var)
+     (let ((w (get bwm (xa-air-v-op-arg1 opnd)))) (if (and (numberp w) (fx<= w cap)) w 64)))
+    (t 64)))
+
+;; Core known-zero bit-width transfer (`0..63` or `64`) shared by `r2-and-zext` (`cap=57`) and `bitop-fold` (`cap=60`).
+(def xa-air-bof-core-bw (op as vt bwm sub1 (cap i64)) -> i64
+  (let ((two (and (pairp as) (pairp (cdr as)) (null (cddr as)))))
+    (cond
+      ((equal op "l.zext") (xa-air-bof-zext-bw as vt))
+      ((and two (equal op "l.and"))
+       (let* ((a0 (car as)) (a1 (cadr as))
+              (w0a (xa-air-bof-op-bw-cap a0 bwm 63)) (w1a (xa-air-bof-op-bw-cap a1 bwm 63))
+              (s0 (if (eq (xa-air-v-op-tag a0) 'var) (let ((v (get sub1 (xa-air-v-op-arg1 a0)))) (if (and (numberp v) (fx<= v cap)) v 64)) 64))
+              (s1 (if (eq (xa-air-v-op-tag a1) 'var) (let ((v (get sub1 (xa-air-v-op-arg1 a1)))) (if (and (numberp v) (fx<= v cap)) v 64)) 64))
+              (w0 (if (fx< s0 w0a) s0 w0a)) (w1 (if (fx< s1 w1a) s1 w1a)))
+         (if (fx< w0 w1) w0 w1)))
+      ((and two (or (equal op "l.shr") (equal op "l.sar")) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
+       (let ((k (xa-air-v-op-arg1 (cadr as))) (w0 (xa-air-bof-op-bw-cap (car as) bwm 63)))
+         (if (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 63) (or (equal op "l.shr") (fx<= w0 63)))
+           (let ((r (fx- w0 k))) (if (fx< r 0) 0 r)) 64)))
+      (t 64))))
+
+;; C-N1 forbids the `nt:` prefix in facts, even when the same name is legal as a plain SSA operand.
+(def xa-air-bof-nt-op-p (op) -> bool (string-eq-at (str (xa-air-v-op-arg1 op)) 0 "nt:"))
+
+;; Add peer-variable uses from fact list `fs` (`len-of`/`len-lin`) into `!map` `uses-m`.
+(def xa-air-opt-cuf-facts (fs (uses-m !map)) -> !map
+  (if (null fs) uses-m
+    (let ((wl (xa-air-opt-fact-peers-wl (car fs) nil)))
+      (xa-air-opt-cuf-facts (cdr fs) (if (null wl) uses-m (xa-air-opt-count-uses-ops-u wl uses-m))))))
+
+;; Add peer-variable uses from block-parameter facts `ps` (`len-of`/`len-lin`) into `!map` `uses-m`.
+(def xa-air-opt-cuf-pfacts (ps (uses-m !map)) -> !map
+  (if (null ps) uses-m
+    (let ((fs (xa-air-v-param-facts (car ps))))
+      (xa-air-opt-cuf-pfacts (cdr ps) (if (null fs) uses-m (xa-air-opt-cuf-facts fs uses-m))))))
+
+;; Count all SSA uses for DCE, or only fact peers for substitutions that could introduce reserved names.
+(def- xa-air-opt-cuf-blks-u ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) peers-only (uses-m !map)) -> !map
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref iv i)) (fs (xa-air-inst-facts ins))
+            (as (xa-air-inst-args ins))
+            ((u1 !map) (if peers-only (xa-air-bof-add-op-facts as uses-m) (xa-air-opt-count-uses-ops-u as uses-m))))
+       (xa-air-opt-cuf-blks-u blks b nb iv (fx+ i 1) ni peers-only (if (null fs) u1 (xa-air-opt-cuf-facts fs u1)))))
+    ((fx>= b nb) uses-m)
+    (t (let* ((blk (vec-ref blks b)) (ps (xa-air-blk-params blk)) (niv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+              ((u0 !map) (if (null ps) uses-m (xa-air-opt-cuf-pfacts ps uses-m)))
+              ((u1 !map) (cond ((null tm) u0) (peers-only (xa-air-bof-add-op-facts (xa-air-term-args tm) u0))
+                               (t (xa-air-opt-count-uses-ops-u (xa-air-term-args tm) u0)))))
+         (xa-air-opt-cuf-blks-u blks (fx+ b 1) nb niv 0 (vec-len niv) peers-only u1)))))
+
+;; Count SSA variable uses across `blks[b..nb)` including `imm-fact`, attached inst facts, and block-param facts.
+(def xa-air-opt-count-uses-facts-blks ((blks vec) (b i64) (nb i64)) -> !map
+  (xa-air-opt-cuf-blks-u blks b nb (vec) 0 0 nil (map)))
+
+;; Index signature, parameter, instruction and operand fact peers only on the first reserved-name candidate.
+(def xa-air-bof-fact-refs (ps (blks vec)) -> !map
+  (xa-air-opt-cuf-blks-u blks 0 (vec-len blks) (vec) 0 0 t (xa-air-opt-cuf-pfacts ps (map))))
+
+;; Rebuild SSA metadata once. When a substitution changes entry facts, use the same parameters in the signature.
+(def xa-air-bof-rebuild-fn (fn (blks vec))
+  (let* ((f (xa-air-opt-rebuild-fn fn blks)) (ps (xa-air-blk-params (vec-ref blks 0))))
+    (if (eq ps (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) 0))) f
+      (xa-air-mk-fn (xa-air-fn-name f) ps (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f)
+        (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (xa-air-fn-attrs f)))))
+
+;; CFG-preserving, Stage-0-safe reverse-RPO SSA DCE using precomputed `rpo` and fact-aware use map `uses`.
+(def- xa-air-bof-cfg-pres-dce-u ((blks vec) (nb i64) rpo (uses xa-air-opt-use-map)) -> vec
+  (let* ((rev-rpo (if (fx= nb 1) rpo (reverse rpo)))
+         (res (xa-air-opt-dce-rev-rpo-blks rev-rpo blks uses (map) nil)))
+    (if (null (nth 2 res)) blks (xa-air-opt-h-merge-blks blks 0 nb (nth 0 res) nil))))
+
+;; CFG-preserving, Stage-0-safe reverse-RPO SSA DCE using precomputed `rpo` (no jump threading, block pruning, or `vec-set`).
+(def xa-air-bof-cfg-pres-dce ((blks vec) (nb i64) rpo) -> vec
+  (xa-air-bof-cfg-pres-dce-u blks nb rpo (xa-air-opt-count-uses-facts-blks blks 0 nb)))
+
+;; True when any parameter or destination entry in `xs` has a positive count in fact-aware use map `uses`.
+(def- xa-be-x64-bmi2-names-used-p (xs uses) -> bool
+  (if (null xs) nil
+    (let* ((n (xa-air-v-dst-name (car xs))) (c (if (stringp n) (get uses n) nil)))
+      (if (and (numberp c) (fx> c 0)) t (xa-be-x64-bmi2-names-used-p (cdr xs) uses)))))
+
+;; True when any pruned block (`(not (has pbi name))`) defines a param or inst dest still referenced in `uses`.
+(def- xa-be-x64-bmi2-pruned-used-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) pbi uses) -> bool
+  (cond
+    ((fx< i ni)
+     (if (xa-be-x64-bmi2-names-used-p (xa-air-inst-dsts (vec-ref iv i)) uses) t
+       (xa-be-x64-bmi2-pruned-used-p blks b nb iv (fx+ i 1) ni pbi uses)))
+    ((fx>= b nb) nil)
+    (t
+     (let ((blk (vec-ref blks b)))
+       (cond
+         ((has pbi (xa-air-blk-name blk))
+          (xa-be-x64-bmi2-pruned-used-p blks (fx+ b 1) nb iv 0 0 pbi uses))
+         ((xa-be-x64-bmi2-names-used-p (xa-air-blk-params blk) uses) t)
+         (t
+          (let ((niv (xa-air-blk-insts blk)))
+            (xa-be-x64-bmi2-pruned-used-p blks (fx+ b 1) nb niv 0 (vec-len niv) pbi uses))))))))
+
+;; Fact-preserving SSE4.1 post-versioning cleanup: prunes unreachable blocks and runs DCE, or returns nil if facts cite a pruned def.
+(def xa-be-x64-bmi2-s41-clean (fn)
+  (let* ((blks (xa-air-fn-blocks fn))
+         (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (fx<= nb 0)
+      fn
+      (let* ((bi (xa-air-fn-blkidx fn))
+             (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blks 0 nb)))
+             (rr0 (if (fx<= nb 1) nil (xa-air-opt-blks-rpo-opt blks bi has-hnd)))
+             (pr (xa-air-opt-prune-unreachable-with-rpo blks bi rr0)))
+        (if (null (nth 2 pr))
+          (let* ((rpo0 (if (pairp (nth 3 pr)) (nth 3 pr) (list 0)))
+                 (dblks (xa-air-bof-cfg-pres-dce blks nb rpo0)))
+            (if (eq dblks blks) fn (xa-air-opt-rebuild-fn-bi fn dblks bi)))
+          (let* ((pblks (nth 0 pr))
+                 (pnb (vec-len pblks))
+                 (pbi (nth 1 pr))
+                 (uses1 (xa-air-opt-cuf-pfacts (xa-air-fn-params fn)
+                          (xa-air-opt-count-uses-facts-blks pblks 0 pnb))))
+            (if (xa-be-x64-bmi2-pruned-used-p blks 0 nb (vec) 0 0 pbi uses1)
+              nil
+              (let* ((prpo (if (pairp (nth 3 pr)) (nth 3 pr) (list 0)))
+                     (dblks (xa-air-bof-cfg-pres-dce-u pblks pnb prpo uses1)))
+                (xa-air-opt-rebuild-fn-bi fn dblks pbi)))))))))
+
+;; Track portable `(l.sub/add (l.shl 1 n) 1/-1)` mask widths `0..cap`, returning `(cons sh1' sub1')`.
+(def xa-air-bof-pmask-step (d0 op as umax (cap i64) sh1 sub1)
+  (if (not (and (pairp as) (pairp (cdr as)) (null (cddr as)))) (cons sh1 sub1)
+    (let ((a0 (car as)) (a1 (cadr as)))
+      (cond
+        ((and (equal op "l.shl") (equal a0 '(imm-i 1)) (eq (xa-air-v-op-tag a1) 'var))
+         (let ((mx (get umax (xa-air-v-op-arg1 a1))))
+           (cons (if (and (numberp mx) (fx>= mx 0) (fx<= mx cap)) (put sh1 d0 mx) sh1) sub1)))
+        ((and (equal op "l.sub") (eq (xa-air-v-op-tag a0) 'var) (equal a1 '(imm-i 1)))
+         (let ((mx (get sh1 (xa-air-v-op-arg1 a0)))) (cons sh1 (if (numberp mx) (put sub1 d0 mx) sub1))))
+        ((and (equal op "l.add")
+              (or (and (eq (xa-air-v-op-tag a0) 'var) (equal a1 '(imm-i -1)))
+                  (and (equal a0 '(imm-i -1)) (eq (xa-air-v-op-tag a1) 'var))))
+         (let* ((v (xa-air-v-op-arg1 (if (eq (xa-air-v-op-tag a0) 'var) a0 a1))) (mx (get sh1 v)))
+           (cons sh1 (if (numberp mx) (put sub1 d0 mx) sub1))))
+        (t (cons sh1 sub1))))))
+
+;; ============================================================================
 ;; Post-BMI2 Redundant Mask Elision After `l.bzhi` (`xa-be-x64-bzhi-drop-mask`)
 ;; ============================================================================
 
-;; Eliminate `(l.and bzhi_dst M)` -> `bzhi_dst` in `iv[i..n)` when `bzhi_dst = (l.bzhi x n)` with `0 <= n <= K <= 57`
-;; and `M` has all low `K` bits set (`(M & ((1 << K) - 1)) == ((1 << K) - 1)`).
+;; Seed `u63` (`{var -> max 0..63}`) from `(range lo hi)` facts (`0 <= lo <= hi <= 63`) on param list `ps`.
+(def- xa-be-x64-u63-seed-ps (ps u63)
+  (if (null ps) u63
+    (let* ((p (car ps))
+           (rg (if (equal (str (xa-air-v-param-type p)) "i64") (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)) nil))
+           (ok (and (pairp rg) (numberp (car rg)) (not (f64p (car rg))) (>= (car rg) 0)
+                    (numberp (cdr rg)) (not (f64p (cdr rg))) (<= (cdr rg) 63))))
+      (xa-be-x64-u63-seed-ps (cdr ps) (if ok (put u63 (xa-air-v-param-name p) (cdr rg)) u63)))))
+
+;; Seed `u63` across all block parameters in `blks[b..nb)` from `(range lo hi)` facts.
+(def xa-be-x64-u63-seed-blks ((blks vec) (b i64) (nb i64) u63)
+  (if (fx>= b nb) u63
+    (xa-be-x64-u63-seed-blks blks (fx+ b 1) nb (xa-be-x64-u63-seed-ps (xa-air-blk-params (vec-ref blks b)) u63))))
+
+;; Collect `{bzhi-dst -> max-n}` (`0 <= max-n <= 60`) across instruction vector `iv[i..n)` using `ub`.
+(def- xa-be-x64-bzhi-collect-iv ((iv vec) (i i64) (n i64) ub bzm)
+  (if (fx>= i n) bzm
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (ok (and (equal (str (xa-air-inst-op ins)) "l.bzhi") (pairp ds) (null (cdr ds))
+                    (equal (str (xa-air-v-param-type (car ds))) "i64")
+                    (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'var)))
+           (mx (if ok (get ub (xa-air-v-op-arg1 (cadr as))) nil)))
+      (xa-be-x64-bzhi-collect-iv iv (fx+ i 1) n ub
+        (if (and (numberp mx) (fx>= mx 0) (fx<= mx 60)) (put bzm (xa-air-v-dst-name (car ds)) mx) bzm)))))
+
+;; Collect `{bzhi-dst -> max-n}` across all cloned blocks `blks[b..nb)` for intra- and cross-block mask elision.
+(def- xa-be-x64-bzhi-collect-blks ((blks vec) (b i64) (nb i64) u63 em bzm)
+  (if (fx>= b nb) bzm
+    (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv))
+           (u0 (let ((eu (get em b))) (if (null eu) u63 eu)))
+           (ub (xa-be-x64-bmi2-u63-iv-mx iv 0 ni u0)))
+      (xa-be-x64-bzhi-collect-blks blks (fx+ b 1) nb u63 em (xa-be-x64-bzhi-collect-iv iv 0 ni ub bzm)))))
+
+;; Eliminate `(l.and bzhi_dst M)` -> `bzhi_dst` in `iv[i..n)` when `bzhi_dst = (l.bzhi x n)` with `0 <= n <= K <= 60`
+;; and `M` has all low `K` bits set (or `M == -1`).
 (def- xa-be-x64-bzhi-drop-iv ((iv vec) (i i64) (n i64) u63 bzm subst acc chg)
-  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) subst chg)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) bzm subst chg)
     (let* ((orig (vec-ref iv i))
            (ins (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
            (schg (or chg (not (eq ins orig))))
@@ -1099,18 +1324,14 @@
       (cond
         ((and one (equal op "l.bzhi") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'var))
          (let* ((mx (get u63 (xa-air-v-op-arg1 (cadr as))))
-                (b1 (if (and (numberp mx) (fx>= mx 0) (fx<= mx 57)) (put bzm dnm mx) bzm)))
+                (b1 (if (and (numberp mx) (fx>= mx 0) (fx<= mx 60)) (put bzm dnm mx) bzm)))
            (xa-be-x64-bzhi-drop-iv iv (fx+ i 1) n u63 b1 subst
              (cond (chg (cons ins acc)) (schg (cons ins (xa-air-opt-gvn-prefix iv 0 i nil))) (t acc)) schg)))
-        ((and one (equal op "l.and") (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))
-              (fx= (xa-list-len as) 2))
-         (let* ((a0 (car as)) (a1 (cadr as))
-                (pr (cond ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)) (cons a0 (xa-air-v-op-arg1 a1)))
-                          ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)) (cons a1 (xa-air-v-op-arg1 a0)))
-                          (t nil)))
+        ((and one (equal op "l.and") (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins)))
+         (let* ((pr (xa-air-bof-and-pair as))
                 (k (if (pairp pr) (get bzm (xa-air-v-op-arg1 (car pr))) nil))
-                (red (and (numberp k) (fx>= k 0) (fx<= k 57) (xa-air-s3-fixnum-p (cdr pr)) (fx>= (cdr pr) 0)
-                          (let ((am (if (fx= k 0) 0 (fx- (fxshl 1 k) 1)))) (fx= (fxand (cdr pr) am) am)))))
+                (red (and (numberp k) (fx>= k 0) (fx<= k 60) (xa-air-bof-mask-covers-p (cdr pr) k)
+                          (not (xa-air-bof-nt-op-p (car pr))))))
            (if red
              (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))))
                (xa-be-x64-bzhi-drop-iv iv (fx+ i 1) n u63 (put bzm dnm k) (put subst dnm (car pr)) acc0 t))
@@ -1120,17 +1341,17 @@
              (cond (chg (cons ins acc)) (schg (cons ins (xa-air-opt-gvn-prefix iv 0 i nil))) (t acc)) schg))))))
 
 ;; Apply `xa-be-x64-bzhi-drop-iv` across BMI2-cloned blocks `blks[b..nb)`, returning `(cons new-blks final-subst)`.
-(def- xa-be-x64-bzhi-drop-blks ((blks vec) (b i64) (nb i64) u63 em subst acc)
+(def- xa-be-x64-bzhi-drop-blks ((blks vec) (b i64) (nb i64) u63 em bzm subst acc)
   (if (fx>= b nb) (cons (reverse acc) subst)
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
            (u0 (let ((eu (get em b))) (if (null eu) u63 eu)))
            (ub (xa-be-x64-bmi2-u63-iv-mx iv 0 ni u0))
-           (r (xa-be-x64-bzhi-drop-iv iv 0 ni ub (map) subst nil nil))
-           (s1 (nth 1 r)) (tm0 (xa-air-blk-term blk))
+           (r (xa-be-x64-bzhi-drop-iv iv 0 ni ub bzm subst nil nil))
+           (s1 (nth 2 r)) (tm0 (xa-air-blk-term blk))
            (tm1 (if (or (null tm0) (fx= (map-len s1) 0)) tm0 (xa-air-opt-subst-term tm0 s1)))
-           (nblk (if (or (nth 2 r) (not (eq tm1 tm0)))
+           (nblk (if (or (nth 3 r) (not (eq tm1 tm0)))
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) tm1 (xa-air-blk-attrs blk)) blk)))
-      (xa-be-x64-bzhi-drop-blks blks (fx+ b 1) nb u63 em s1 (cons nblk acc)))))
+      (xa-be-x64-bzhi-drop-blks blks (fx+ b 1) nb u63 em (nth 1 r) s1 (cons nblk acc)))))
 
 ;; Apply finalized substitution `subst` across all blocks `xs` (handles non-RPO block ordering safely).
 (def- xa-be-x64-bzhi-apply-sub (xs subst acc)
@@ -1142,11 +1363,13 @@
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) ps1 iv1 tm1 (xa-air-blk-attrs blk)))))
       (xa-be-x64-bzhi-apply-sub (cdr xs) subst (cons nblk acc)))))
 
-;; Public post-BMI2 hook dropping redundant masks immediately after `l.bzhi` on cloned block list `cln`.
+;; Public post-BMI2 hook dropping redundant masks after `l.bzhi` across cloned block list `cln`.
 (def xa-be-x64-bzhi-drop-masks (cln u63 em)
-  (let* ((bv (xa-air-list-to-vec cln))
-         (r (xa-be-x64-bzhi-drop-blks bv 0 (vec-len bv) u63 em (map) nil)))
-    (if (fx= (map-len (cdr r)) 0) (car r) (xa-be-x64-bzhi-apply-sub (car r) (cdr r) nil))))
+  (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv))
+         (bzm0 (xa-be-x64-bzhi-collect-blks bv 0 nb u63 em (map))))
+    (if (fx= (map-len bzm0) 0) cln
+      (let ((r (xa-be-x64-bzhi-drop-blks bv 0 nb u63 em bzm0 (map) nil)))
+        (if (fx= (map-len (cdr r)) 0) (car r) (xa-be-x64-bzhi-apply-sub (car r) (cdr r) nil))))))
 
 ;; ============================================================================
 ;; General-Purpose Loop-Invariant Header Guard Hoisting with Exit-Region Params
