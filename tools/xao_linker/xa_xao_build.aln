@@ -1303,7 +1303,8 @@
       ((and (fx>= n 26) (string-eq-at name (fx- n 8) ".xme.mac")) (xal-legacy-hex16-before-p name (fx- n 8)))
       (t nil))))
 
-;; Scan sys-readdir entries of a cache directory to decide whether stale-.tmp_ or legacy-format reaping is needed.
+;; Scan the entry names of a cache directory to decide whether stale-.tmp_ or legacy-format
+;; reaping is needed.
 (def xal-scan-reap-needs-loop (ents need-tmp need-old)
   (if (or (null ents) (and need-tmp need-old))
     (values need-tmp need-old)
@@ -1312,30 +1313,86 @@
            (no (or need-old (xal-may-be-legacy-entry-p nm))))
       (xal-scan-reap-needs-loop (cdr ents) nt no))))
 
-;; Inspect a directory natively with sys-readdir to skip unnecessary reap find subprocesses on clean caches.
-(def xal-cache-reap-needs (dir) (!fs-ro !try)
-  (let ((rd (xa-try (lambda () (sys-readdir dir)))))
-    (if (eq (at rd 0) 'ok)
-      (xal-scan-reap-needs-loop (at rd 1) nil nil) (values t t))))
+;; Entry names of directory `dir` (nil when empty), or `'bad-cache` on any open or read error:
+;; plain sys-readdir and shell globs both report a failed getdents64 as an empty directory.
+(def xal-cache-names ((dir str)) -> any !fs-ro
+  (let ((r (sys-readdir-result dir)))
+    (if (or (null r) (pairp r)) r 'bad-cache)))
 
-;; POSIX shell snippet verifying every direct child of $directory is a regular, user-owned, non-group/world-writable, nlink==1 file
-;; using one batched stat call (<=200 entries) with automatic /usr/bin/find fallback for large directories or concurrent races.
-(def xal-check-cache-entries-script ()
-  (cat
-    "_ce_find() { if xp_bsd; then for _ce in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do "
-    "[ -e \"$_ce\" ] || [ -L \"$_ce\" ] || continue; _cs=$(st '%u %a %h %F' \"$_ce\") || return 1; _ce_check || return 1; done; return 0; fi; "
-    "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 \\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; "
-    "_ce_check() ( _nl=$(printf '\\n_'); _nl=${_nl%_}; "
-    ;; One pass over the lines (split on newlines, globbing off): a prefix/suffix-stripped line queue was quadratic.
-    "set -f; IFS=$_nl; for _ln in $_cs; do "
-    "_eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; "
-    "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && "
-    "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; "
-    "done; ); "
-    "set --; _cnt=0; _over=0; for _e in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do "
-    "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; _cnt=$((_cnt+1)); if [ \"$_cnt\" -gt 200 ]; then _over=1; break; fi; "
-    "set -- \"$@\" \"$_e\"; done; if [ \"$_over\" -eq 1 ]; then _ce_find; elif [ $# -gt 0 ]; then "
-    "if _cs=$(st '%u %a %h %F' \"$@\" 2>/dev/null); then _ce_check; else _ce_find; fi; fi; "))
+;; True when no name of `now` is in the set `gone`.
+(def- xal-names-disjoint-p ((now xal-StrList) (gone xal-StrSet)) -> bool
+  (cond ((null now) t) ((has gone (car now)) nil) (t (xal-names-disjoint-p (cdr now) gone))))
+
+;; Add every name of `xs` to the set `acc`.
+(def- xal-name-set ((xs xal-StrList) (acc xal-StrSet)) -> xal-StrSet
+  (if (null xs) acc (xal-name-set (cdr xs) (put acc (car xs) t))))
+
+;; Whether every name in `names` is gone from `dir`, proved by a second checked listing: a
+;; failed lstat (even ENOENT) of an entry that is still listed is not a disappearance.
+(def- xal-names-gone-p ((dir str) (names xal-StrList)) -> bool !fs-ro
+  (or (null names)
+      (let ((now (xal-cache-names dir)))
+        (and (not (eq now 'bad-cache))
+             (xal-names-disjoint-p now (xal-name-set names (map)))))))
+
+;; Walk the stat output `out` from `i` (one `%u|%a|%h||%F<dir>/<name>` line per entry stat
+;; could read, in argument order) beside `names`; returns the names with no line or a bad
+;; entry's line, consed onto `acc`. Without a line left `sl` is -1, which matches nothing.
+(def- xal-vet-lines ((out str) (i i64) (dir str) (me str) (names xal-StrList)
+                     (acc xal-StrList)) -> xal-StrList
+  (if (null names)
+    acc
+    (let* ((p (xal-path-join dir (car names))) (sl (bytes-find-byte out i 47))
+           (e (fx+ sl (len p)))
+           (hit (and (string-eq-at out sl p) (string-eq-at out e "\n"))))
+      (xal-vet-lines out (if hit (fx+ e 1) i) dir me (cdr names)
+        (if (and hit (eq (xal-pf-check-entries (list (sub out i sl)) me) 'ok))
+          acc
+          (cons (car names) acc))))))
+
+;; stat `names` in `dir` directly (no shell, no glob) with `sbin` (BSD flags when `bsd`; C
+;; locale: %F is translated), at most 256 KiB of arguments (NAME_MAX 255) per call; returns
+;; the names not proved good.
+(def- xal-vet-names ((sbin str) (bsd bool) (dir str) (me str) (names xal-StrList)
+                     (acc xal-StrList)) -> xal-StrList !exec
+  (if (null names)
+    acc
+    (let* ((sp (xal-take-batch names (fx/ 262144 (fx+ (len dir) 265)) nil))
+           (fmt (if bsd (list "-f" "%u|%Lp|%l||%HT%N" "--") (list "-c" "%u|%a|%h||%F%n" "--")))
+           (r (sys-exec (append (list "/usr/bin/env" "LC_ALL=C" sbin)
+                                (append fmt (xal-join-dir-entries dir (car sp) nil)))
+                        "")))
+      (xal-vet-names sbin bsd dir me (cdr sp)
+        (xal-vet-lines (cadr r) 0 dir me (car sp) acc)))))
+
+;; Vet every entry of cache directory `dir`, then reap stale temps and old-format files:
+;; each name of a checked listing must be a regular, `me`-owned, non-group/world-writable,
+;; nlink==1 file, or be gone from a second checked listing (concurrent links rename and
+;; unlink `.tmp_*` entries at any time). Owner read is not required: an unreadable entry is a
+;; cache miss that the next write replaces. Reaping is best effort.
+(def- xal-vet-and-reap-p ((sbin str) (bsd bool) (dir str) (me str)) -> bool (!fs-ro !exec)
+  (let ((names (xal-cache-names dir)))
+    (and (not (eq names 'bad-cache))
+         (xal-names-gone-p dir (xal-vet-names sbin bsd dir me names nil))
+         (bind (need-tmp need-old) (xal-scan-reap-needs-loop names nil nil)
+           (progn
+             (if (or need-tmp need-old)
+               (sys-exec
+                 (list "/bin/sh" "-c"
+                       (cat "umask 077; LC_ALL=C; export LC_ALL; directory=$1; me=$2; "
+                            (xal-bsd-host-script)
+                            (if need-tmp (xal-reap-stale-tmps-script) "")
+                            (if need-old (xal-reap-old-format-script) ""))
+                       "_" dir me)
+                 "")
+               nil)
+             t)))))
+
+;; Split the directory check's report (`B` on a BSD host or `L`, the effective uid, then the
+;; absolute directory) into `#(bsd uid dir)`; nil when the check failed (`rc`) or is malformed.
+(def- xal-parse-dir-report ((rc i64) (out str)) -> any
+  (let ((sl (if (fx= rc 0) (bytes-find-byte out 0 47) -1)))
+    (if (fx> sl 1) (vec (fx= (at out 0) 66) (sub out 1 sl) (sub out sl (len out))) nil)))
 
 ;; Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL).
 (def xal-has-bad-ctrl-loop (s i n)
@@ -1521,23 +1578,28 @@
            (lst (xal-lstat-or-err cpath)))
       (if (or (eq lst 'err) (and lst (fx= (fxand (nth 2 lst) 61440) 40960)))
         nil
-        (bind (need-tmp need-old) (if (and lst (nth 3 lst)) (xal-cache-reap-needs cpath) (values nil nil))
-          ;; Every ancestor must resist directory-entry replacement by other users.
-          (let* ((check (cat
-                          ;; C locale: byte-wise path patterns and the untranslated stat %F names compared below.
-                          "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
-                          (xal-bsd-host-script) (xal-bsd-stat-script) (xal-bsd-realpath-script) (xal-chk-pfx-script)
-                          "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx \"$directory\"; "
-                          (xal-sh-me-script) (xal-check-ancestors-script)
-                          "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
-                          "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; { [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; "
-                          (xal-check-cache-entries-script)
-                          ;; only a directory that passed every check above is ever modified
-                          (if need-tmp (xal-reap-stale-tmps-script) "")
-                          (if need-old (xal-reap-old-format-script) "")
-                          "printf %s \"$directory\""))
-                 (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) "")))
-            (if (fx= (car res) 0) (cadr res) nil)))))))
+        ;; Every ancestor must resist directory-entry replacement by other users. The script
+        ;; prints the xal-parse-dir-report line; only then are the entries vetted, and only a
+        ;; fully vetted directory is ever modified.
+        (let* ((check (cat
+                        ;; C locale: byte-wise path patterns.
+                        "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
+                        (xal-bsd-host-script) (xal-bsd-stat-script) (xal-bsd-realpath-script)
+                        (xal-chk-pfx-script)
+                        "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx "
+                        "\"$directory\"; "
+                        (xal-sh-me-script) (xal-check-ancestors-script)
+                        "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx "
+                        "\"$directory\"; [ ! -L \"$directory\" ]; "
+                        "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; "
+                        "{ [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; "
+                        "_os=L; if xp_bsd; then _os=B; fi; "
+                        "printf '%s%s%s' \"$_os\" \"$me\" \"$directory\""))
+               (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) ""))
+               (rep (xal-parse-dir-report (car res) (cadr res))))
+          (if (and rep (xal-vet-and-reap-p "/usr/bin/stat" (at rep 0) (at rep 2) (at rep 1)))
+            (at rep 2)
+            nil))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native POSIX Path Canonicalization & Zero-Fork Alias Verification
