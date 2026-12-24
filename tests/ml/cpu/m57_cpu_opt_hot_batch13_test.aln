@@ -1,0 +1,371 @@
+;;; CPU-only ordering, validation and optimizer checks for batch 13. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.cuda_dcn_quant :as dq)
+(import ml.optim_guard :as og)
+(import ml.cuda_optim_guard_fused :as ogf)
+(import ml.cuda_quant_mlp :as q)
+(import ml.cuda_wukong_fm_fused :as wk)
+(import ml.cuda_ple_multilevel :as ple)
+(import ml.plan_recsys_wire :as prw)
+(import ml.recsys_overlap_sched :as ov)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M57: " label))))
+
+;; Errors must keep their exact public message, not merely fail.
+(def- fails ((label str) (f (fn () any !try)) (msg str)) -> bool !try
+  (let ((r (xa-try f))) (check label (and (not (eq (at r 0) 'ok)) (equal (at r 1) msg)))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("cuda_dcn_quant" "emit-stack-go" "stack-keys-go")
+    ("optim_guard" "adagrad-checks" "adagrad-lines" "adam-checks" "adamw-lines")
+    ("cuda_optim_guard_fused" "check-gparams" "check-lines-go" "chunks" "dense-inplace-go"
+     "sparse-inplace-go" "update-lines-go")
+    ("cuda_quant_mlp" "chain-emit-go" "chain-keys-go")
+    ("cuda_wukong_fm_fused" "append-layer-names" "layer-keys-acc")
+    ("cuda_ple_multilevel" "level-weight-keys" "range-keys")
+    ("plan_recsys_wire" "groups-of" "int-toks" "map-buckets-to-alist" "slice-toks")
+    ("recsys_overlap_sched" "count-pos-i64" "shard-splits-loop" "take-i64")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Layer refs shared by the DCN plan cases.
+(def- refs ((i i64) (acc (map str str))) -> (map str str)
+  (if (fx<= i 0) acc
+    (let* ((j (fx- i 1)) (s (str j)))
+      (refs j (put (put (put acc (cat "w_q_" s) "h:5") (cat "qparams_" s) "h:6") (cat "bias_" s) "h:7")))))
+
+;; Key builders count down, so singleton, bias and maximum-layer order all matter.
+(def- keys () -> bool !try
+  (check "dcn one" (equal (dq/dcn-quant-stack-input-keys (dq/make-dcnquantcfg 8 'bf16 t 8 64 1))
+                          '("x0" "w_q_0" "qparams_0" "bias_0")))
+  (let ((ks (dq/dcn-quant-stack-input-keys (dq/make-dcnquantcfg 4 'f32 nil 1 1 32))))
+    (check "dcn max" (and (fx= (length ks) 65) (equal (nth 1 ks) "w_q_0") (equal (nth 63 ks) "w_q_31")
+                          (equal (nth 64 ks) "qparams_31"))))
+  (fails "dcn zero" (lambda () (dq/dcn-quant-stack-input-keys (dq/make-dcnquantcfg 8 'bf16 t 8 64 0)))
+         "dcn-quant-stack-input-keys: dcn-quant-cfg-validate: layers must be in [1, 32]")
+  (check "quant mix"
+         (equal (q/quant-mlp-chain-input-keys
+                  (list (q/make-quantmlpcfg 8 'bf16 'silu t nil 4 64 64)
+                        (q/make-quantmlpcfg 4 'f32 'relu nil t 4 32 64)
+                        (q/make-quantmlpcfg 8 'f16 'none t t 4 16 32)))
+                '("x" "w_q_0" "qparams_0" "bias_0" "w_q_1" "qparams_1" "res_1"
+                  "w_q_2" "qparams_2" "bias_2" "res_2")))
+  (fails "quant empty" (lambda () (q/quant-mlp-chain-input-keys nil))
+         "quant-mlp-chain-input-keys: empty layer list")
+  (let ((c (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1e-5)))
+    (check "wukong one"
+           (and (equal (wk/wukong-train-input-keys c)
+                       '("x" "l0_w_y" "l0_w_c" "l0_w_proj" "l0_w_fmb" "l0_b_fmb" "l0_w_out" "l0_b_out" "dx_out"))
+                (equal (wk/wukong-train-output-keys c)
+                       '("x_out" "dx" "l0_dw_y" "l0_dw_c" "l0_dw_proj" "l0_dw_fmb" "l0_db_fmb" "l0_dw_out" "l0_db_out")))))
+  (let* ((c (wk/make-wukongcfg 'bf16 'relu 5 7 13 3 4 3 64 1e-5)) (ins (wk/wukong-train-input-keys c)))
+    (check "wukong max" (and (fx= (length ins) 450) (equal (nth 442 ins) "l63_w_y")
+                             (equal (nth 449 ins) "dx_out") (fx= (length (wk/wukong-train-output-keys c)) 450))))
+  (fails "wukong zero" (lambda () (wk/wukong-train-input-keys (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 0 1e-5)))
+         "wukong-fwd-input-keys: invalid WukongCfg dt=f32 act=silu B=5 N=7 D=13 K=3 Nfmb=4 Nlcb=3 L=0")
+  (let ((c (ple/make-plemlcfg 'f32 8 64 32 1 1 2 2)))
+    (check "ple one" (and (equal (ple/ple-ml-train-input-keys c) '("x" "w_exp_0" "w_gate_0_0" "d_out_0"))
+                          (equal (ple/ple-ml-train-output-keys c) '("out_0" "d_x" "d_w_exp_0" "d_w_gate_0_0")))))
+  (let* ((c (ple/make-plemlcfg 'f32 8 64 32 4 8 2 2)) (ins (ple/ple-ml-train-input-keys c))
+         (outs (ple/ple-ml-train-output-keys c)))
+    (check "ple max" (and (fx= (length ins) 72) (equal (nth 10 ins) "w_sgate_0") (equal (nth 11 ins) "w_exp_t_1_0")
+                          (equal (nth 63 ins) "w_gate_3_7") (equal (nth 71 ins) "d_out_7")
+                          (fx= (length outs) 72) (equal (nth 8 outs) "d_x") (equal (nth 71 outs) "d_w_gate_3_7"))))
+  (fails "ple zero" (lambda () (ple/ple-ml-train-input-keys (ple/make-plemlcfg 'f32 8 64 32 0 1 2 2)))
+         "ple-ml-train-input-keys: invalid PleMlCfg"))
+
+;; Ping-pong registers prove every layer reaches the right buffer.
+(def- dcn-plan () -> bool !try
+  (let* ((c (dq/make-dcnquantcfg 8 'bf16 t 8 64 3)) (kd (map (dq/dcn-quant-kernel-name 8 'bf16) 3))
+         (p (dq/dcn-quant-stack-plan-build c (put (refs 3 (map)) "x0" "h:1") kd)))
+    (check "dcn plan"
+           (equal (list (dq/dcnquantplan-lines p) (dq/dcnquantplan-out-regs p) (dq/dcnquantplan-input-keys p))
+                  '(("ALLOC bf16 512 UNINIT" "ALLOC bf16 512 UNINIT"
+                     "KERNEL_LAUNCH 3 8 8 1 128 1 1 0 9 r:bf16:h:1 r:bf16:h:1 r:u8:h:5 r:f32:h:6 r:bf16:h:7 w:bf16:r:0 s:u32:8 s:u32:64 s:u32:1"
+                     "KERNEL_LAUNCH 3 8 8 1 128 1 1 0 9 r:bf16:h:1 r:bf16:r:0 r:u8:h:5 r:f32:h:6 r:bf16:h:7 w:bf16:r:1 s:u32:8 s:u32:64 s:u32:1"
+                     "KERNEL_LAUNCH 3 8 8 1 128 1 1 0 9 r:bf16:h:1 r:bf16:r:1 r:u8:h:5 r:f32:h:6 r:bf16:h:7 w:bf16:r:0 s:u32:8 s:u32:64 s:u32:1")
+                    (0) ("x0" "w_q_0" "qparams_0" "bias_0" "w_q_1" "qparams_1" "bias_1" "w_q_2" "qparams_2" "bias_2"))))
+    (let ((z (dq/dcn-quant-stack-plan-build (dq/make-dcnquantcfg 8 'bf16 nil 8 64 1)
+                                            (put (refs 1 (map)) "x0" "h:1") kd)))
+      (check "dcn no bias"
+             (equal (list (dq/dcnquantplan-lines z) (dq/dcnquantplan-out-regs z) (dq/dcnquantplan-input-keys z))
+                    '(("ALLOC bf16 512 UNINIT"
+                       "KERNEL_LAUNCH 3 8 8 1 128 1 1 0 9 r:bf16:h:1 r:bf16:h:1 r:u8:h:5 r:f32:h:6 r:bf16:h:1 w:bf16:r:0 s:u32:8 s:u32:64 s:u32:0")
+                      (0) ("x0" "w_q_0" "qparams_0")))))
+    (fails "dcn missing ref" (lambda () (dq/dcn-quant-stack-plan-build c (map "x0" "h:1") kd))
+           "dcn-quant-stack: missing input ref for w_q_0")))
+
+;; AdamW tensors in index order.
+(def- aps ((i i64) (acc (list og/AdamParam))) -> (list og/AdamParam)
+  (if (fx<= i 0) acc
+    (let* ((j (fx- i 1)) (s (str j)))
+      (aps j (cons (og/make-adamparam (cat "h:" s) (cat "r:" s) "h:9" "h:8") acc)))))
+
+;; Adagrad tables in index order.
+(def- gps ((i i64) (acc (list og/AdagradParam))) -> (list og/AdagradParam)
+  (if (fx<= i 0) acc
+    (let* ((j (fx- i 1)) (s (str j)))
+      (gps j (cons (og/make-adagradparam (cat "e:" s) (cat "p:" s) "h:7" 64 16) acc)))))
+
+;; A guarded step as plain data for exact comparison.
+(def- gs (g) (list (og/guardstep-lines g) (og/guardstep-out-regs g) (og/guardstep-verdict-reg g)))
+
+;; Empty, singleton and no-advance steps pin section order and verdict registers.
+(def- guarded () -> bool
+  (let ((ac (og/make-adamcfg 0.001 0.9 0.999 1.0e-8 0.01)) (gc (og/make-adagradcfg 0.05 0.0 1.0e-8)))
+    (check "guard empty" (equal (gs (og/guarded-step-lines nil "h:1" "h:2" "" ac nil gc nil nil))
+                                 '(("GRAD_FINITE_INIT h:1") (0) 0)))
+    (check "guard one"
+           (equal (gs (og/guarded-step-lines '("PRE") "h:1" "h:2" "" ac (aps 1 nil) gc nil '(7)))
+                  '(("PRE" "GRAD_FINITE_INIT h:1" "GRAD_FINITE_CHECK r:0 h:1"
+                     "ADAMW_STEP_GUARDED h:0 r:0 h:9 h:8 h:1 0.001 0.9 0.999 1.0e-8 0.01 h:2"
+                     "GRAD_GUARD_STEP_ADVANCE h:1 h:2 0.9 0.999") (4 7) 4)))
+    (let ((g (og/guarded-step-lines nil "h:1" "5" "h:3" ac (aps 3 nil) gc (gps 2 nil) nil)))
+      (check "guard sections"
+             (and (fx= (og/guardstep-verdict-reg g) 10)
+                  (equal (nth 5 (og/guardstep-lines g)) "GRAD_FINITE_CHECK p:1 h:1")
+                  (equal (nth 6 (og/guardstep-lines g))
+                         "ADAMW_STEP_GUARDED h:0 r:0 h:9 h:8 h:1 0.001 0.9 0.999 1.0e-8 0.01 5 h:3")
+                  (equal (nth 10 (og/guardstep-lines g))
+                         "ROWWISE_ADAGRAD_GUARDED e:1 p:1 h:7 h:1 64 16 0.05 0.0 1.0e-8 h:3"))))))
+
+;; Dense fused tensors with distinct resident handles.
+(def- ds ((i i64) (acc (list ogf/OgfDense))) -> (list ogf/OgfDense)
+  (if (fx<= i 0) acc
+    (let* ((j (fx- i 1)) (b (fx+ 100 (fx* j 4))))
+      (ds j (cons (ogf/make-ogfdense (cat "h:" (str b)) (cat "r:" (str j)) (cat "h:" (str (fx+ b 1)))
+                                     (cat "h:" (str (fx+ b 2))) 'f32 'f32 4096) acc)))))
+
+;; Sparse fused tables with distinct resident handles.
+(def- ss ((i i64) (acc (list ogf/OgfSparse))) -> (list ogf/OgfSparse)
+  (if (fx<= i 0) acc
+    (let* ((j (fx- i 1)) (b (fx+ 100000 (fx* j 4))))
+      (ss j (cons (ogf/make-ogfsparse (cat "h:" (str b)) (cat "p:" (str j)) (cat "h:" (str (fx+ b 1)))
+                                      64 16 'f32 'f32) acc)))))
+
+;; A valid fused spec with n dense and m sparse tensors.
+(def- spec ((n i64) (m i64)) -> ogf/OgfSpec
+  (ogf/make-ogfspec (ogf/make-ogfguard "h:1" "h:2" "h:3" "h:4" "")
+                    (ogf/make-ogfhyper 0.001 0.9 0.999 1.0e-8 0.01 0.05 0.0 1.0e-8) (ds n nil) (ss m nil)))
+
+;; Kernel ids in deduplicated kernel order.
+(def- kids ((ks (list ogf/OgfKernel)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (kids (cdr ks) (fx+ i 1) (put acc (ogf/ogfkernel-name (car ks)) i))))
+
+;; Kernel names in order.
+(def- knames ((ks (list ogf/OgfKernel))) -> (list str)
+  (if (null ks) nil (cons (ogf/ogfkernel-name (car ks)) (knames (cdr ks)))))
+
+;; One dense and one sparse tensor, with each in-place handle named by the caller.
+(def- hspec ((st str) (inv str) (mm str) (v str) (w str) (sum str)) -> ogf/OgfSpec
+  (ogf/make-ogfspec (ogf/make-ogfguard "h:1" st "h:3" "h:4" inv)
+                    (ogf/make-ogfhyper 0.001 0.9 0.999 1.0e-8 0.01 0.05 0.0 1.0e-8)
+                    (list (ogf/make-ogfdense "h:100" "r:0" mm v 'f32 'f32 4096))
+                    (list (ogf/make-ogfsparse w "p:0" sum 64 16 'f32 'f32))))
+
+;; A long kind list, built tail-recursively like the name builder walks it.
+(def- kinds ((i i64) (acc (list sym))) -> (list sym) (if (fx<= i 0) acc (kinds (fx- i 1) (cons 'f32 acc))))
+
+;; Chunk boundaries, duplicate handles and launch order for the fused guard.
+(def- fused () -> bool !try
+  (check "fused ok" (and (ogf/ogf-spec-ok (spec 9 7)) (ogf/ogf-spec-ok (spec 0 3))))
+  (fails "fused duplicate"
+         (lambda () (ogf/ogf-spec-ok (ogf/make-ogfspec (ogf/make-ogfguard "h:1" "h:2" "h:3" "h:4" "")
+                                                       (ogf/make-ogfhyper 0.001 0.9 0.999 1.0e-8 0.01 0.05 0.0 1.0e-8)
+                                                       (append (ds 3 nil) (ds 1 nil)) nil)))
+         "ogf-spec: in-place tensors (flag / ctr / tick / state / params / moments / tables / sums) must be distinct")
+  (let ((dup "ogf-spec: in-place tensors (flag / ctr / tick / state / params / moments / tables / sums) must be distinct")
+        (alias "ogf-spec: a gradient or unscale ref aliases an in-place tensor"))
+    (check "fused handles ok" (ogf/ogf-spec-ok (hspec "h:2" "" "h:101" "h:102" "h:200" "h:201")))
+    (fails "fused dup m" (lambda () (ogf/ogf-spec-ok (hspec "h:2" "" "h:100" "h:102" "h:200" "h:201"))) dup)
+    (fails "fused dup v" (lambda () (ogf/ogf-spec-ok (hspec "h:2" "" "h:101" "h:101" "h:200" "h:201"))) dup)
+    (fails "fused dup weight" (lambda () (ogf/ogf-spec-ok (hspec "h:2" "" "h:101" "h:102" "h:100" "h:201"))) dup)
+    (fails "fused dup sum" (lambda () (ogf/ogf-spec-ok (hspec "h:2" "" "h:101" "h:102" "h:200" "h:200"))) dup)
+    (fails "fused dup state" (lambda () (ogf/ogf-spec-ok (hspec "h:1" "" "h:101" "h:102" "h:200" "h:201"))) dup)
+    (fails "fused alias inv" (lambda () (ogf/ogf-spec-ok (hspec "h:2" "h:100" "h:101" "h:102" "h:200" "h:201"))) alias))
+  (check "fused params"
+         (equal (car (ogf/ogf-check-ptx '(f32 bf16 f16) t t))
+                ".visible .entry alien_ogf_check_fbh_ks(.param .u64 p_g0, .param .u64 p_g0_len, .param .u64 p_g1, .param .u64 p_g1_len, .param .u64 p_g2, .param .u64 p_g2_len, .param .u64 p_flag, .param .u64 p_flag_len, .param .u64 p_ctr, .param .u64 p_ctr_len, .param .u64 p_tick, .param .u64 p_tick_len, .param .u64 p_st, .param .u64 p_st_len, .param .f64 p_b1, .param .f64 p_b2)"))
+  (let ((alias "ogf-spec: a gradient or unscale ref aliases an in-place tensor")
+        (dup "ogf-spec: in-place tensors (flag / ctr / tick / state / params / moments / tables / sums) must be distinct")
+        (hy (ogf/make-ogfhyper 0.001 0.9 0.999 1.0e-8 0.01 0.05 0.0 1.0e-8))
+        (gd (ogf/make-ogfguard "h:1" "h:2" "h:3" "h:4" "")))
+    (fails "fused grad is m" (lambda () (ogf/ogf-spec-ok (ogf/make-ogfspec gd hy (list (ogf/make-ogfdense "h:100" "h:101" "h:101" "h:102" 'f32 'f32 4096)) nil))) alias)
+    (fails "fused grad is sum" (lambda () (ogf/ogf-spec-ok (ogf/make-ogfspec gd hy nil (list (ogf/make-ogfsparse "h:200" "h:201" "h:201" 64 16 'f32 'f32))))) alias)
+    (fails "fused flag is param" (lambda () (ogf/ogf-spec-ok (ogf/make-ogfspec (ogf/make-ogfguard "h:100" "h:2" "h:3" "h:4" "") hy (list (ogf/make-ogfdense "h:100" "r:0" "h:101" "h:102" 'f32 'f32 4096)) nil))) dup)
+    (check "fused bf16 kernel" (equal (ogf/ogfkernel-name (car (ogf/ogf-spec-kernels
+             (ogf/make-ogfspec gd hy (list (ogf/make-ogfdense "h:100" "r:0" "h:101" "h:102" 'f32 'bf16 4096)) nil))))
+             "alien_ogf_check_b_ks")))
+  (check "fused update params"
+         (equal (car (ogf/ogf-update-ptx 'f32 'f32 'f32 'f32 t t t t))
+                ".visible .entry alien_ogf_upd_af32f32_rf32f32vw_i_f(.param .u64 p_flag, .param .u64 p_flag_len, .param .u64 p_ctr, .param .u64 p_ctr_len, .param .u64 p_tick, .param .u64 p_tick_len, .param .u64 p_st, .param .u64 p_st_len, .param .u64 p_w, .param .u64 p_w_len, .param .u64 p_g, .param .u64 p_g_len, .param .u64 p_m, .param .u64 p_m_len, .param .u64 p_v, .param .u64 p_v_len, .param .u64 p_e, .param .u64 p_e_len, .param .u64 p_gs, .param .u64 p_gs_len, .param .u64 p_sum, .param .u64 p_sum_len, .param .u64 p_inv, .param .u64 p_inv_len, .param .u32 p_nblk, .param .f64 p_lr, .param .f32 p_b1, .param .f32 p_omb1, .param .f32 p_b2, .param .f32 p_omb2, .param .f32 p_eps, .param .f32 p_decay, .param .u32 p_rows, .param .u32 p_dim, .param .f32 p_slr, .param .f32 p_swd, .param .f32 p_seps, .param .f32 p_df)"))
+  (let ((nm (ogf/ogf-check-name (kinds 200000 nil) t t)))
+    (check "fused huge name" (and (fx= (len nm) 200019) (equal (sub nm 0 18) "alien_ogf_check_ff")
+                                  (equal (sub nm 200013 200019) "fff_ks"))))
+  (check "fused kernels" (equal (knames (ogf/ogf-spec-kernels (spec 9 7)))
+                                 '("alien_ogf_check_ffff" "alien_ogf_check_ffff_ks"
+                                   "alien_ogf_upd_af32f32_rf32f32v" "alien_ogf_upd_af32f32"
+                                   "alien_ogf_upd_af32f32_f")))
+  (let* ((sp (spec 1 0)) (p (ogf/ogf-plan-lines sp nil (kids (ogf/ogf-spec-kernels sp) 1 (map)))))
+    (check "fused plan one"
+           (equal (list (ogf/ogfplan-lines p) (ogf/ogfplan-status-reg p) (ogf/ogfplan-n-launches p))
+                  '(("GRAD_GUARD_STEP_ADVANCE h:3 h:4 0.5 0.5"
+                     "KERNEL_LAUNCH 1 2 1 1 256 1 1 0 7 r:f32:r:0 r:i32:h:1 r:i32:h:3 r:f64:h:4 r:f64:h:2 s:f64:0.9 s:f64:0.999"
+                     "KERNEL_LAUNCH 2 2 1 1 256 1 1 0 15 r:i32:h:1 r:i32:h:3 r:f64:h:4 r:f64:h:2 r:f32:h:100 r:f32:r:0 r:f32:h:101 r:f32:h:102 s:f64:0.001 s:f32:0x3f666666 s:f32:0x3dcccccd s:f32:0x3f7fbe77 s:f32:0x3a83126f s:f32:0x322bcc77 s:f32:0x3f7fff58")
+                    2 2))))
+  (let* ((sp (spec 9 7)) (p (ogf/ogf-plan-lines sp '("PRE" "PRE2") (kids (ogf/ogf-spec-kernels sp) 1 (map)))))
+    (check "fused plan chunks" (and (fx= (ogf/ogfplan-n-launches p) 13) (fx= (ogf/ogfplan-status-reg p) 15)
+                                    (equal (nth 2 (ogf/ogfplan-lines p)) "GRAD_GUARD_STEP_ADVANCE h:3 h:4 0.5 0.5")))
+    (fails "fused missing kernel" (lambda () (ogf/ogf-plan-lines sp nil (map)))
+           "ogf-plan-lines: kernel not loaded: alien_ogf_check_ffff")))
+
+;; Launch tokens and split groups, including a gap that must refuse its bucket.
+(def- wire () -> bool
+  (let* ((a (ten/tensor-from-rt-handle 1 'bf16 '(8 12))) (b (ten/tensor-from-rt-handle 2 'bf16 '(8 4)))
+         (c (ten/tensor-from-rt-handle 3 'bf16 '(8 6)))
+         (sp (prw/cat-spec (ops/t-concat (list a b) 1))) (sp2 (prw/cat-spec (ops/t-concat (list a c) 1))))
+    (check "wire args"
+           (and (not (null sp)) (not (null sp2))
+                (equal (prw/sc-args t sp '("p:0" "p:1") '("r:0"))
+                       '("r:bf16:p:0" "r:bf16:p:1" "w:bf16:r:0" "s:i64:8" "s:i64:4" "s:i64:3" "s:i64:1"))
+                (equal (prw/sc-off-args nil sp 64 8 nil '("r:0" "r:1"))
+                       '("w:bf16:r:0" "w:bf16:r:1" "s:i64:8" "s:i64:16" "s:i64:2" "s:i64:4" "s:i64:3" "s:i64:1"))
+                (equal (prw/sc-off-args nil sp 64 8 '("p:0" "p:1") '("r:0"))
+                       '("r:bf16:p:0" "r:bf16:p:1" "w:bf16:r:0" "s:i64:8" "s:i64:16" "s:i64:2" "s:i64:4" "s:i64:3" "s:i64:1"))
+                (equal (prw/sc-scalars sp) '("s:i64:8" "s:i64:4" "s:i64:3" "s:i64:1"))
+                (equal (prw/sc-scalars sp2) '("s:i64:8" "s:i64:18" "s:i64:12" "s:i64:6"))
+                (equal (prw/sc-off-scalars sp2 64 8) '("s:i64:8" "s:i64:64" "s:i64:8" "s:i64:18" "s:i64:12" "s:i64:6")))))
+  (let* ((b1 (ten/tensor-from-rt-handle 11 'f32 '(6 10))) (b2 (ten/tensor-from-rt-handle 12 'bf16 '(4 8)))
+         (b3 (ten/tensor-from-rt-handle 13 'f32 '(3 5)))
+         (g (prw/split-groups (list (ten/t-slice b1 1 0 4) (ten/t-slice b2 1 0 3) (ten/t-slice b1 1 4 10)
+                                    (ten/t-slice b3 1 0 2) (ten/t-slice b2 1 3 8) (ten/t-slice b3 1 3 5)) (map))))
+    (check "wire groups"
+           (and (fx= (length g) 2) (equal (ten/tensor-id (prw/splitgroup-base (car g))) (ten/tensor-id b2))
+                (equal (prw/scspec-dims (prw/splitgroup-spec (car g))) '(3 5))
+                (equal (ten/tensor-id (prw/splitgroup-base (cadr g))) (ten/tensor-id b1))
+                (equal (prw/scspec-dims (prw/splitgroup-spec (cadr g))) '(4 6))))
+    (check "wire reshape"
+           (let ((r (prw/split-groups (list (ten/t-reshape (ten/t-slice b1 0 0 2) '(20)) (ten/t-slice b1 0 2 6)) (map))))
+             (and (fx= (length r) 1) (equal (prw/scspec-dims (prw/splitgroup-spec (car r))) '(20 40)))))
+    (check "wire empty" (null (prw/split-groups nil (map))))
+    (let* ((s1 (ten/t-slice b1 1 0 4)) (s2 (ten/t-slice b1 1 4 10))
+           (g1 (prw/split-groups (list s1 s2 (ten/t-slice b2 1 0 3) (ten/t-slice b2 1 3 8))
+                                 (map (ten/tensor-id s1) t))))
+      (check "wire memo" (and (fx= (length g1) 1) (equal (ten/tensor-id (prw/splitgroup-base (car g1))) (ten/tensor-id b2))
+                              (equal (prw/scspec-dims (prw/splitgroup-spec (car g1))) '(3 5)))))))
+
+;; Dotted and malformed table lists, kept untyped on purpose.
+(def- imp0 () -> any (cons 0 7))
+;; A positive head with a dotted tail must still fail in the walk.
+(def- imp1 () -> any (cons 1 2))
+;; A negative second element stops the walk before the dotted tail.
+(def- imp2 () -> any (cons 1 (cons -1 2)))
+;; A string element is only reached once arch and world are valid.
+(def- imp3 () -> any (list "x"))
+
+;; Shard splits at both world sizes, plus every validation error in precedence order.
+(def- overlap () -> bool !try
+  (check "overlap one" (equal (ov/overlap-table-shard-splits '(5) 1) '(ok (5))))
+  (check "overlap split" (equal (ov/overlap-table-shard-splits '(1 2 3 4 5 6 7 8) 4) '(ok (1 2) (3 4) (5 6) (7 8))))
+  (check "overlap big" (equal (ov/overlap-table-shard-splits (list 1152921504606846975 1) 2)
+                               '(ok (1152921504606846975) (1))))
+  (check "overlap errors"
+         (equal (list (ov/overlap-table-shard-splits '(1) 0) (ov/overlap-table-shard-splits nil 4)
+                      (ov/overlap-table-shard-splits '(4 8 0 2) 4) (ov/overlap-table-shard-splits '(4 8 2) 4)
+                      (ov/overlap-table-shard-splits '(-1) 0))
+                '((err . "overlap-table-shard-splits: world-size must be in 1..64")
+                  (err . "overlap-table-shard-splits: table-sizes must be non-empty positive integers")
+                  (err . "overlap-table-shard-splits: table-sizes must be non-empty positive integers")
+                  (err . "overlap-table-shard-splits: table count must be divisible by world-size")
+                  (err . "overlap-table-shard-splits: world-size must be in 1..64"))))
+  (check "overlap validate"
+         (equal (list (ov/overlap-spec-validate (ov/make-overlapspec 'dlrm-v2 4 1024 '(8 8 8 8) 16 '(1000) 10000 'f32 t nil))
+                      (ov/overlap-spec-validate (ov/make-overlapspec 'dlrm-v2 4 1024 '(8 0 8 8) 16 '(1000) 10000 'f32 t nil))
+                      (ov/overlap-spec-validate (ov/make-overlapspec 'dlrm-v2 4 1024 '(8 8 8) 16 '(1000) 10000 'f32 t nil)))
+                '("" "overlap-spec: table-sizes must be non-empty positive integers"
+                  "overlap-spec: table count must be divisible by world-size")))
+  (let ((a (imp0)) (b (imp1)) (c (imp2)) (d (imp3))
+        (bad "overlap-table-shard-splits: table-sizes must be non-empty positive integers")
+        (ws "overlap-table-shard-splits: world-size must be in 1..64"))
+    (check "overlap dotted"
+           (equal (list (ov/overlap-table-shard-splits a 1) (ov/overlap-table-shard-splits a 0)
+                        (ov/overlap-table-shard-splits c 1) (ov/overlap-table-shard-splits d 0)
+                        (ov/overlap-spec-validate (ov/make-overlapspec 'bad 4 1024 a 16 '(1000) 10000 'f32 t nil))
+                        (ov/overlap-spec-validate (ov/make-overlapspec 'dlrm-v2 0 1024 d 16 '(1000) 10000 'f32 t nil)))
+                  (list (cons 'err bad) (cons 'err ws) (cons 'err bad) (cons 'err ws)
+                        "overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu"
+                        "overlap-spec: world-size must be in 1..64")))
+    (fails "overlap dotted positive" (lambda () (ov/overlap-table-shard-splits b 1)) "Runtime type error\n")
+    (fails "overlap string" (lambda () (ov/overlap-table-shard-splits d 1)) "Expected integer\n")))
+
+;; PLE kernel ids and refs for a real train plan.
+(def- ple-kids ((ks (list ple/PleMlKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (ple-kids (cdr ks) (fx+ i 1) (put acc (ple/plemlkspec-name (car ks)) i))))
+
+;; Plan input refs in key order.
+(def- ple-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (ple-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Output registers must follow the shared gradient tail, in name order.
+(def- ple-plan () -> bool
+  (let* ((c (ple/make-plemlcfg 'f32 2 4 4 2 2 1 2))
+         (p (ple/ple-multilevel-train-plan-build c (ple-kids (ple/ple-ml-train-kernels c) 1 (map))
+                                                 (ple-refs (ple/ple-ml-train-input-keys c) 0 (map))))
+         (pi (ple/ple-multilevel-infer-plan-build c (ple-kids (ple/ple-ml-infer-kernels c) 1 (map))
+                                                  (ple-refs (ple/ple-ml-infer-input-keys c) 0 (map)))))
+    (check "ple regs"
+           (equal (list (ple/plemlplan-out-regs p) (ple/plemlplan-out-names p) (length (ple/plemlplan-lines p))
+                        (ple/plemlplan-out-regs pi) (ple/plemlplan-out-names pi))
+                  '((25 29 80 74 66 70 62 45 51 57 35 39)
+                    ("out_0" "out_1" "d_x" "d_w_exp_0" "d_w_gate_0_0" "d_w_gate_0_1" "d_w_sgate_0"
+                     "d_w_exp_t_1_0" "d_w_exp_t_1_1" "d_w_exp_s_1" "d_w_gate_1_0" "d_w_gate_1_1")
+                    82 (25 29) ("out_0" "out_1"))))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (keys)
+  (dcn-plan)
+  (guarded)
+  (fused)
+  (wire)
+  (overlap)
+  (ple-plan)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M57_CPU_OPT_HOT_BATCH13_OK")
+  0)
