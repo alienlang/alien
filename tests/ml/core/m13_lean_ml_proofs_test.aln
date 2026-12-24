@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/core/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
-;;; Audits every bench/verify/ml/*.lean module (including the extracted RecSys and OCP MXFP/CDNA4 pairs; an unlisted file fails
+;;; Audits every bench/verify/ml/*.lean module (including the extracted RecSys, DCN and OCP MXFP/CDNA4 pairs; an unlisted file fails
 ;;; the directory-completeness check below) and
 ;;; bench/verify/serve_scale/{TpShardArenaProofs,TpCollectiveProtocolProofs}.lean with the canonical Lean 4 proof gate
 ;;; bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
@@ -9,7 +9,7 @@
 ;;; scan, then `lean -DwarningAsError=true` on a private snapshot with a synthetic `#print axioms` for every public
 ;;; theorem, standard axioms only), requiring the gate's audited count to equal this driver's own theorem count.
 ;;; Local checks: zero em dashes, >= 42 theorems per bench/verify/ml/ module, >= 20 per bench/verify/serve_scale/
-;;; module, and >= 777 in total, every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
+;;; module, and >= 854 public in total (798 ML + 56 serve-scale), every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
 ;;; static scan, and with `lean` each must also compile silently (exit 0, no output), so the rejection is the gate's
 ;;; doing. Every gate and plain `lean` run executes in one `sh/run-parallel` batch (`--jobs N`, default 8).
 ;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`. The gate runs with this driver's lean (`--lean`,
@@ -31,13 +31,15 @@
         "bench/verify/ml/RecSysServingKernelProofs.lean"
         "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
         "bench/verify/ml/OcpMxfpCdna4Proofs.lean"
+        "bench/verify/ml/DcnLaunchExtracted.lean"
+        "bench/verify/ml/DcnLaunchProofs.lean"
         "bench/verify/ml/PureAlnGpuProofs.lean"
         "bench/verify/ml/PureAlnGpuSm90aProofs.lean"
         "bench/verify/serve_scale/TpShardArenaProofs.lean"
         "bench/verify/serve_scale/TpCollectiveProtocolProofs.lean"))
 
 ;; Minimum number of theorems across the proof modules.
-(def- min-total-theorems () -> i64 777)
+(def- min-total-theorems () -> i64 854)
 
 ;; Minimum number of theorems per module, so no module is a stub:
 ;; strict floor 42 for bench/verify/ml/ proof modules, 20 for bench/verify/serve_scale/ modules, and
@@ -47,6 +49,8 @@
   (cond
     ((equal path "bench/verify/ml/RecSysServingKernelExtracted.lean") 9)
     ((equal path "bench/verify/ml/OcpMxfpCdna4Extracted.lean") 13)
+    ((equal path "bench/verify/ml/DcnLaunchExtracted.lean") 3)
+    ((equal path "bench/verify/ml/DcnLaunchProofs.lean") 74)
     ((s/starts-with path "bench/verify/serve_scale/") 20)
     (t 42)))
 
@@ -56,7 +60,9 @@
   (or (equal path "bench/verify/ml/RecSysServingKernelExtracted.lean")
       (equal path "bench/verify/ml/RecSysServingKernelProofs.lean")
       (equal path "bench/verify/ml/OcpMxfpCdna4Extracted.lean")
-      (equal path "bench/verify/ml/OcpMxfpCdna4Proofs.lean")))
+      (equal path "bench/verify/ml/OcpMxfpCdna4Proofs.lean")
+      (equal path "bench/verify/ml/DcnLaunchExtracted.lean")
+      (equal path "bench/verify/ml/DcnLaunchProofs.lean")))
 
 ;; Per-module `lean` time limit in seconds.
 (def- lean-timeout-secs () -> i64 900)
@@ -349,8 +355,9 @@
                       (fx= (len hits) 0) hits tally))
            (t2 (check (cat path " has 0 em dashes") (fx= dashes 0) (str dashes) t1))
            (floor (min-file-theorems-for path))
-           (t3 (check (cat path " declares >= " (str floor) " public theorems")
-                      (fx>= n-thm floor) (str n-thm) t2))
+           (exact-p (or (equal path "bench/verify/ml/DcnLaunchExtracted.lean") (equal path "bench/verify/ml/DcnLaunchProofs.lean")))
+           (t3 (check (cat path (if exact-p " declares exactly " " declares >= ") (str floor) " public theorems")
+                      (if exact-p (fx= n-thm floor) (fx>= n-thm floor)) (str n-thm) t2))
            (t4 (check (cat path " names every theorem / lemma declaration")
                       (fx= (len names) n-kw) (cat (str (len names)) " named vs " (str n-kw) " keywords") t3)))
       (cons t4 n-thm))))
