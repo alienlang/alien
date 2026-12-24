@@ -1,9 +1,14 @@
 /* am_jni_v2_prim.h -- 120 Hz physics, AMBS streaming, AmVarList, sticky headers & gesture primitives JNI exports.
  * Internal implementation fragment included only by am_jni_bridge.c. */
 
+/* V2 needs only the validated index, never the app pointer. Share one checked acquisition across all primitives. */
+__attribute__((noinline)) static int claim_index(jlong handle) {
+  int rc = slot_lifecycle_op(handle, AM_SLOT_OP_ACQUIRE);
+  return rc == AM_OK ? (int)(uint32_t)handle : rc;
+}
 static bool jni_write_long_pair(JNIEnv *env, jlongArray out, jlong a, jlong b) {
   if (jni_arr_len(env, out) < 2) return false;
-  jlong pair[2] = {a, b}; (*env)->SetLongArrayRegion(env, out, 0, 2, pair); return !(*env)->ExceptionCheck(env);
+  jlong pair[2] = {a, b}; (*env)->SetLongArrayRegion(env, out, 0, 2, pair); return !jni_pending(env);
 }
 static AmAnimEngine *jni_ensure_anim(uint32_t idx) {
   if (!g_slots[idx].anim) {
@@ -19,7 +24,7 @@ static inline AmAnimHandle jni_unpack_anim(jlong packed) {
 }
 
 JNI_FN_T(jlong, nativeAnimStartSpring)(JNIEnv *e, jclass c, jlong h, jint nid, jint pk, jint vf, jdouble pos, jdouble vel, jdouble tgt, jdouble k, jdouble d) {
-  (void)e; (void)c; AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return -1;
+  (void)e; (void)c; int idx = claim_index(h); if (idx < 0) return -1;
   AmAnimEngine *eng = jni_ensure_anim(idx); jlong out = -1;
   if (eng && am_jni_s_anim_op(2, nid, pk, vf)) {
     AmSpringConfig cfg = {k, d, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
@@ -29,7 +34,7 @@ JNI_FN_T(jlong, nativeAnimStartSpring)(JNIEnv *e, jclass c, jlong h, jint nid, j
   slot_release(idx); return out;
 }
 static jint jni_anim_simple(jlong h, int op, jlong ah, jdouble nt) {
-  AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return 0;
+  int idx = claim_index(h); if (idx < 0) return 0;
   AmAnimEngine *eng = g_slots[idx].anim;
   jint r = !eng ? 0 : (op == 0 ? (am_anim_spring_retarget(eng, jni_unpack_anim(ah), nt) ? 1 : 0)
                       : (op == 1 ? (am_anim_cancel(eng, jni_unpack_anim(ah)) ? 1 : 0) : (jint)am_anim_active_count(eng)));
@@ -39,14 +44,14 @@ JNI_FN_T(jboolean, nativeAnimRetargetSpring)(JNIEnv *e, jclass c, jlong h, jlong
 JNI_FN_T(jboolean, nativeAnimCancel)(JNIEnv *e, jclass c, jlong h, jlong ah) { (void)e; (void)c; return jni_anim_simple(h, 1, ah, 0.0) ? JNI_TRUE : JNI_FALSE; }
 JNI_FN(nativeAnimActiveCount)(JNIEnv *e, jclass c, jlong h) { (void)e; (void)c; return jni_anim_simple(h, 2, 0, 0.0); }
 JNI_FN(nativeAnimTick)(JNIEnv *env, jclass c, jlong h, jint dt, jintArray out_r) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return 0;
+  (void)c; int idx = claim_index(h); if (idx < 0) return 0;
   jint w = 0; jsize al = (g_slots[idx].anim && dt > 0) ? jni_arr_len(env, out_r) : -1;
   int64_t cap = am_jni_s_anim_op(3, dt, al, 0);
   if (cap > 0) {
     AmAnimOut outs[AM_ANIM_MAX_SLOTS]; jint pk[AM_ANIM_MAX_SLOTS * 4];
     uint32_t n = am_anim_tick(g_slots[idx].anim, (uint32_t)dt, outs, (uint32_t)cap);
     int64_t ni = n ? am_jni_s_pack_v2((uint8_t *)pk, (int64_t)sizeof(pk), (const uint8_t *)outs, (int64_t)sizeof(outs), n) : 0;
-    if (ni > 0) { (*env)->SetIntArrayRegion(env, out_r, 0, (jsize)ni, pk); if (!(*env)->ExceptionCheck(env)) w = (jint)n; }
+    if (ni > 0) { (*env)->SetIntArrayRegion(env, out_r, 0, (jsize)ni, pk); if (!jni_pending(env)) w = (jint)n; }
   }
   slot_release(idx); return w;
 }
@@ -65,11 +70,11 @@ static AmAmbsHostGate *jni_ensure_ambs_gate(uint32_t idx, bool need_buf) {
   return g_slots[idx].ambs_gate;
 }
 JNI_FN(nativeAmbsAdmitDirect)(JNIEnv *env, jclass c, jlong h, jbyteArray ambp, jlongArray oes) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
+  (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
   jsize len = jni_arr_len(env, ambp); jbyte hb[AM_AMBP_HDR_SIZE];
   if (len < (jsize)AM_AMBP_HDR_SIZE) { slot_release(idx); return (jint)AM_ERR_INVALID; }
   (*env)->GetByteArrayRegion(env, ambp, 0, (jsize)AM_AMBP_HDR_SIZE, hb);
-  if ((*env)->ExceptionCheck(env)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
+  if (jni_pending(env)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
   AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, false); uint32_t ep = 0U, sq = 0U;
   rc = g ? am_ambs_gate_admit_direct(g, (const uint8_t *)hb, (size_t)len, &ep, &sq) : AM_ERR_OOM;
   if (rc == AM_OK && oes && !jni_write_long_pair(env, oes, ep, sq)) rc = AM_ERR_INVALID;
@@ -77,7 +82,7 @@ JNI_FN(nativeAmbsAdmitDirect)(JNIEnv *env, jclass c, jlong h, jbyteArray ambp, j
 }
 static jint jni_ambs_commit_common(jlong h, jlong ep, jlong sq, bool is_ambs) {
   if (!am_jni_s_check_args(2, ep, sq, 0, 0)) return (jint)AM_ERR_INVALID;
-  AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
+  int rc, idx = claim_index(h); if (idx < 0) return idx;
   AmAmbsHostGate *g = is_ambs ? g_slots[idx].ambs_gate : jni_ensure_ambs_gate(idx, false);
   rc = is_ambs ? (g ? am_ambs_gate_commit_ambs(g, (uint32_t)ep, (uint32_t)sq) : AM_ERR_INVALID)
                : (g ? am_ambs_gate_commit_direct(g, (uint32_t)ep, (uint32_t)sq) : AM_ERR_OOM);
@@ -86,7 +91,7 @@ static jint jni_ambs_commit_common(jlong h, jlong ep, jlong sq, bool is_ambs) {
 JNI_FN(nativeAmbsCommitDirect)(JNIEnv *e, jclass c, jlong h, jlong ep, jlong sq) { (void)e; (void)c; return jni_ambs_commit_common(h, ep, sq, false); }
 JNI_FN(nativeAmbsCommitCompleted)(JNIEnv *e, jclass c, jlong h, jlong ep, jlong sq) { (void)e; (void)c; return jni_ambs_commit_common(h, ep, sq, true); }
 JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlongArray oes) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
+  (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
   uint8_t *tmp = NULL; size_t len = 0U;
   rc = copy_in_bytes_slice(env, ch, 0, AM_COPY_CHUNK, 65536U + AM_AMBS_HDR_SIZE, NULL, 0U, &tmp, &len);
   if (rc == AM_OK) {
@@ -97,20 +102,20 @@ JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlong
   free(tmp); slot_release(idx); return (jint)rc;
 }
 JNI_FN_T(jbyteArray, nativeAmbsTakeCompleted)(JNIEnv *env, jclass c, jlong h) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return NULL;
+  (void)c; int idx = claim_index(h); if (idx < 0) return NULL;
   AmAmbsHostGate *g = g_slots[idx].ambs_gate;
   jbyteArray out = g && am_ambs_reader_is_complete(&g->reader)
       ? copy_out_bytes(env, g->dst, g->reader.dst_used, 65536U, NULL, NULL) : NULL;
   slot_release(idx); return out;
 }
 JNI_FN_T(void, nativeAmbsAbortInflight)(JNIEnv *e, jclass c, jlong h) {
-  (void)e; (void)c; AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return;
+  (void)e; (void)c; int idx = claim_index(h); if (idx < 0) return;
   if (g_slots[idx].ambs_gate) am_ambs_gate_abort_inflight(g_slots[idx].ambs_gate);
   slot_release(idx);
 }
 
 JNI_FN(nativeVarListInit)(JNIEnv *e, jclass c, jlong h, jint count, jint dh) {
-  (void)e; (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
+  (void)e; (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
   if (!am_jni_s_check_args(3, 1, (int64_t)count - 1, (int64_t)AM_VARLIST_MAX_ITEMS - count, 0)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
   uint32_t n = (uint32_t)count;
   int32_t *nh = (int32_t *)calloc(n, sizeof(int32_t));
@@ -122,23 +127,32 @@ JNI_FN(nativeVarListInit)(JNIEnv *e, jclass c, jlong h, jint count, jint dh) {
   slot_release(idx); return (jint)rc;
 }
 JNI_FN(nativeVarListSetHeightAnchored)(JNIEnv *env, jclass c, jlong h, jint ii, jint nh, jint ai, jlong os, jlong vh, jlongArray ods) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
-  if (!am_jni_s_check_args(3, g_slots[idx].varlist_inited, ii, ai, (int64_t)jni_arr_len(env, ods) - 2)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
+  (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
+  if (!am_jni_s_check_args(3, g_slots[idx].varlist_inited, ii, ai, (int64_t)jni_arr_len(env, ods) - 2)) {
+    slot_release(idx); return AM_ERR_INVALID;
+  }
   int64_t d = 0, ns = 0;
   rc = am_varlist_set_height_anchored(&g_slots[idx].varlist, (uint32_t)ii, nh, (uint32_t)ai, os, vh, &d, &ns);
   if (rc == AM_OK && !jni_write_long_pair(env, ods, d, ns)) rc = AM_ERR_INVALID;
   slot_release(idx); return (jint)rc;
 }
 JNI_FN(nativeVarListWindow)(JNIEnv *env, jclass c, jlong h, jlong sy, jlong vh, jint ov, jlongArray ow) {
-  (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
-  if (!am_jni_s_check_args(3, g_slots[idx].varlist_inited, ov, 0, (int64_t)jni_arr_len(env, ow) - 6)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
+  (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
+  if (!am_jni_s_check_args(3, g_slots[idx].varlist_inited, ov, 0, (int64_t)jni_arr_len(env, ow) - 6)) {
+    slot_release(idx); return AM_ERR_INVALID;
+  }
   AmVarListWindow win = {0}; jlong vals[6];
   rc = am_varlist_window_checked(&g_slots[idx].varlist, sy, vh, (uint32_t)ov, &win);
   (void)am_jni_s_pack_v2((uint8_t *)vals, (int64_t)sizeof(vals), (const uint8_t *)&win, (int64_t)sizeof(win), 0);
-  (*env)->SetLongArrayRegion(env, ow, 0, 6, vals); if ((*env)->ExceptionCheck(env)) rc = AM_ERR_INVALID;
+  (*env)->SetLongArrayRegion(env, ow, 0, 6, vals); if (jni_pending(env)) rc = AM_ERR_INVALID;
   slot_release(idx); return (jint)rc;
 }
-JNI_FN(nativeStickyHeader)(JNIEnv *env, jclass c, jlongArray ids, jlongArray tops, jlongArray heights, jlong sy, jlongArray op) {
+__attribute__((noinline)) static bool read_chunk(JNIEnv *env, jlongArray a, jsize start, jsize n, jlong *dst) {
+  (*env)->GetLongArrayRegion(env, a, start, n, dst);
+  return !jni_pending(env);
+}
+JNI_FN(nativeStickyHeader)(JNIEnv *env, jclass c, jlongArray ids, jlongArray tops, jlongArray heights,
+                            jlong sy, jlongArray op) {
   (void)c;
   jsize ol = jni_arr_len(env, op), n = (ol >= 2) ? jni_arr_len(env, ids) : -1;
   jsize tn = (n >= 0) ? jni_arr_len(env, tops) : -1, hn = (tn == n && n >= 0) ? jni_arr_len(env, heights) : -1;
@@ -151,9 +165,8 @@ JNI_FN(nativeStickyHeader)(JNIEnv *env, jclass c, jlongArray ids, jlongArray top
   int64_t sbytes = (int64_t)n * (int64_t)sizeof(AmPrimSection);
   for (jsize b = 0; b < n && ok; b += 128) {
     jsize cnt = (n - b < 128) ? (n - b) : 128;
-    (*env)->GetLongArrayRegion(env, ids, b, cnt, ic); if ((*env)->ExceptionCheck(env)) { ok = false; break; }
-    (*env)->GetLongArrayRegion(env, tops, b, cnt, tc); if ((*env)->ExceptionCheck(env)) { ok = false; break; }
-    (*env)->GetLongArrayRegion(env, heights, b, cnt, hc); if ((*env)->ExceptionCheck(env)) { ok = false; break; }
+    ok = read_chunk(env, ids, b, cnt, ic) && read_chunk(env, tops, b, cnt, tc) && read_chunk(env, heights, b, cnt, hc);
+    if (!ok) break;
     cm[0] = b; cm[1] = cnt;
     ok = am_jni_s_sticky_op((uint8_t *)secs, sbytes, (const int64_t *)ic, (const int64_t *)tc, (const int64_t *)hc, cm) != 0;
   }

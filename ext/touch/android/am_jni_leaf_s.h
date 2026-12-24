@@ -83,6 +83,8 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_check_args(int64_t mode, int64_t a, int64_t 
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_staged_meta(uint8_t *meta_base, int64_t meta_len, const uint8_t *env_buf_base, int64_t env_buf_len, int64_t rc, int64_t epochs);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_receipts(uint32_t *dst, int64_t cap, const uint8_t *env_base, int64_t env_len,
                                                  const uint32_t *events, const uint32_t *revs, const uint32_t *acks);
+AM_JNI_LEAF_HIDDEN int64_t am_jni_s_protocol(int64_t op, int64_t kind, int64_t a, int64_t b, int64_t c,
+                                            int64_t d, int64_t e);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_anim_op(int64_t mode, int64_t a, int64_t b, int64_t c);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_v2(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t n);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_len, const int64_t *ids, const int64_t *tops, const int64_t *heights, int64_t *meta);
@@ -98,6 +100,14 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_l
 #include "am_primitives.h"
 #include "am_ambp_stream.h"
 #include "am_layout_v2.h"
+_Static_assert(AM_BP_SET_PROP_I32 == 8 && AM_BP_BIND_EVENT == 11 && AM_BP_SET_FRAME == 12 && AM_BP_LIST_WINDOW == 13 &&
+    AM_BP_SCROLL_TO == 14 && AM_BP_SCROLL_RESTORE == 15 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
+    AM_VIEW_SPACER == 11 && AM_VIEW_NATIVE == 12 && AM_VIEW_KIND_COUNT == 12 && AM_VIEW_KIND_COUNT_UI == 13 &&
+    AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_EV_TAP == 2 &&
+    AM_EV_LONG_PRESS == 3 && AM_EV_SCROLL == 6 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 && AM_EV_PINCH == 15 &&
+    AM_EV_DOUBLE_TAP == 17 && AM_EV_NATIVE_EVENT == 18, "AMBP plan ABI drift");
+_Static_assert(_Generic(&am_jni_s_protocol, int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    int64_t): 1, default: 0), "am_jni_s_protocol ABI drift");
 #ifdef ALIEN_TOUCH_RELEASE
 #define AM_JNI_REL_FLAG JNI_TRUE
 #else

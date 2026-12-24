@@ -358,10 +358,9 @@ public final class AlienViewReconciler {
         /** Reserve a field id even on a repeat assignment, without copying an unchanged shadow node. */
         private void stageField(ShadowNode n, long id, long fid) {
             long owner = overlayIdOwner(isFullReset, stagedFieldIds, committedFieldIdToNode, fid);
-            if (fid == 0L || (n.fieldId != 0L && n.fieldId != fid) || (owner > 0L && owner != id)) {
-                throw new PatchValidationException("OP_SET_PROP_I32: invalid TEXT_FIELD field_id " + fid);
-            }
-            if (n.fieldId != fid) nodeMut(id, PROP_OPS[0]).fieldId = fid;
+            int plan = AmProtocol.plan(AmProtocol.OP_SET_PROP_I32, n.kind, id, fid, n.fieldId, owner, 0);
+            if (plan == 0) throw new PatchValidationException("OP_SET_PROP_I32: invalid TEXT_FIELD field_id " + fid);
+            if (plan == 2) nodeMut(id, PROP_OPS[0]).fieldId = fid;
             if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
             stagedFieldIds.put(fid, id);
         }
@@ -610,11 +609,10 @@ public final class AlienViewReconciler {
             long nodeId = node(), handlerId = next();
             int evKind = small();
             ShadowNode node = nodeMut(nodeId, "OP_BIND_EVENT");
-            boolean bindOk = isWave3 ? AmProtocol.isWave3EventBindable(node.kind, evKind)
-                                     : AmProtocol.isProfileEventBindable(profile, node.kind, evKind);
-            if (!bindOk) throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
+            int plan = AmProtocol.plan(AmProtocol.OP_BIND_EVENT, node.kind, profile, evKind, 0, 0, 0);
+            if (plan == 0) throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
             node.setBinding(evKind, handlerId);
-            if (isWave3 && evKind == AmProtocol.EV_REFRESH) wave3CheckIds = mark(wave3CheckIds, nodeId, 8);
+            if (plan == 2) wave3CheckIds = mark(wave3CheckIds, nodeId, 8);
             op.reset(AmProtocol.OP_BIND_EVENT); op.a = nodeId; op.b = handlerId; op.i0 = evKind;
         }
 
@@ -622,10 +620,11 @@ public final class AlienViewReconciler {
             long nodeId = node(), xy = next(), wh = next();
             int xQ4 = (int) xy, yQ4 = (int) (xy >>> 32), wQ4 = (int) wh, hQ4 = (int) (wh >>> 32);
             ShadowNode node = nodeRo(nodeId, "OP_SET_FRAME");
-            if (!node.hasFrame || node.xQ4 != xQ4 || node.yQ4 != yQ4 || node.wQ4 != wQ4 || node.hQ4 != hQ4) {
-                if (node.kind == AmProtocol.VIEW_LAZY_LIST && node.hasFrame && node.hQ4 != hQ4) {
-                    listFrameHChanged = mark(listFrameHChanged, nodeId, 4);
-                }
+            int plan = AmProtocol.plan(AmProtocol.OP_SET_FRAME, node.kind, node.hasFrame ? 1 : 0,
+                (node.xQ4 & 0xffffffffL) | ((long) node.yQ4 << 32), (node.wQ4 & 0xffffffffL) | ((long) node.hQ4 << 32),
+                xy, wh);
+            if (plan != 1) {
+                if (plan == 3) listFrameHChanged = mark(listFrameHChanged, nodeId, 4);
                 node = nodeMut(nodeId, "OP_SET_FRAME");
                 node.xQ4 = xQ4; node.yQ4 = yQ4; node.wQ4 = wQ4; node.hQ4 = hQ4; node.hasFrame = true;
             }
@@ -642,8 +641,8 @@ public final class AlienViewReconciler {
             long firstIdx = firstEnd & 0xFFFFFFFFL, endIdx = firstEnd >>> 32, logicalBaseYQ4 = next();
             ShadowNode node = nodeMut(nodeId, "OP_LIST_WINDOW");
             long existingOwner = overlayIdOwner(isFullReset, stagedListIds, committedListIdToNode, listId);
-            if (node.kind != AmProtocol.VIEW_LAZY_LIST || (node.listId != 0L && node.listId != listId)
-                    || (existingOwner > 0L && existingOwner != nodeId)) {
+            if (AmProtocol.plan(AmProtocol.OP_LIST_WINDOW, node.kind, nodeId, listId, node.listId,
+                    existingOwner, 0) == 0) {
                 throw new PatchValidationException("OP_LIST_WINDOW: invalid window on node " + nodeId);
             }
             if (!node.hasWindow || node.logicalBaseYQ4 != logicalBaseYQ4 || node.windowOriginYQ4 != windowOriginYQ4) {
@@ -667,12 +666,10 @@ public final class AlienViewReconciler {
             /* target >= 0 and SCROLL_RESTORE-only-on-FULL_RESET were checked by am_and_s_ambp. */
             long nodeId = node(), targetYQ4 = next(), jumpSeq = next();
             ShadowNode node = nodeMut(nodeId, "OP_SCROLL");
-            boolean kindOk = (opcode == AmProtocol.OP_SCROLL_RESTORE)
-                ? (node.kind == AmProtocol.VIEW_SCROLL_VIEW)
-                : (node.kind == AmProtocol.VIEW_LAZY_LIST || node.kind == AmProtocol.VIEW_SCROLL_VIEW);
-            if (!kindOk) throw new PatchValidationException("OP_SCROLL: invalid target/kind");
+            int plan = AmProtocol.plan(opcode, node.kind, 0, 0, 0, 0, 0);
+            if (plan == 0) throw new PatchValidationException("OP_SCROLL: invalid target/kind");
             node.committedScrollYQ4 = targetYQ4;
-            if (opcode == AmProtocol.OP_SCROLL_TO) {
+            if (plan == 2) {
                 if (scrollToTargets == null) scrollToTargets = new AmProtocol.LongObjMap<long[]>(4);
                 scrollToTargets.put(nodeId, new long[]{targetYQ4, jumpSeq});
             }

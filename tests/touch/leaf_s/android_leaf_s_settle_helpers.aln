@@ -1082,12 +1082,13 @@
 
   ;; Fresh -Xcheck:jni JVM run of SettleProbe (sources written and compiled into cls by the caller) against
   ;; wd/jvm-settle: the generated wrappers + host leaf + settle-fake-c; returns 0 ok, -1 failure.
-  (def check-settle-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+  (def check-settle-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
+      -> i64
                           (!io !fs !exec)
     (let* ((dir (sh/path-join wd "jvm-settle"))
            (fc (sh/path-join wd "settle_fake.c"))
            (_ (write-file fc (settle-fake-c)))
-           (b (alh/build-leaf-so cc jh root jc obj dir (list "-O2" (settle-ren) fc)))
+           (b (alh/build-leaf-so cc jh root jc obj dir htgt (list "-O2" (settle-ren) fc)))
            (r (if (= (at b 0) 0)
                 (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                                    "com.alien.touch.SettleProbe") "")

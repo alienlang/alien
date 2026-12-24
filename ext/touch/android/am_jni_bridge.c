@@ -6,6 +6,14 @@
 #define AM_JNI_BRIDGE_ABI
 #include "am_jni_leaf_s.h"
 
+JNIEXPORT jint JNICALL Java_com_alien_touch_AmProtocol_plan(JNIEnv *env, jclass cls, jint op, jint kind,
+    jlong a, jlong b, jlong c, jlong d, jlong e) {
+  (void)env; (void)cls;
+  return (jint)am_jni_s_protocol(op, kind, a, b, c, d, e);
+}
+
+#ifndef AM_JNI_PROTOCOL_ONLY /* Leaf-only JVM harnesses have no AmApp runtime. */
+
 #if defined(ALIEN_TOUCH_ANDROID_SHIM)
 void *malloc(size_t);
 void *calloc(size_t, size_t);
@@ -73,15 +81,17 @@ __attribute__((noinline)) static void slot_release(uint32_t idx) {
   (void)slot_lifecycle_op(idx, AM_SLOT_OP_RELEASE);
 }
 
+/* Share the indirect JNI table lookup across every region and exception path. */
+__attribute__((noinline)) static jboolean jni_pending(JNIEnv *env) { return (*env)->ExceptionCheck(env); }
 __attribute__((noinline)) static jsize jni_arr_len(JNIEnv *env, void *arr) {
   if (!arr) return -1;
   jsize n = (*env)->GetArrayLength(env, arr);
-  return (*env)->ExceptionCheck(env) ? -1 : n;
+  return jni_pending(env) ? -1 : n;
 }
 static void throw_java_exception(JNIEnv *env, const char *cls_name, const char *msg) {
-  if ((*env)->ExceptionCheck(env)) return;
+  if (jni_pending(env)) return;
   jclass cls = (*env)->FindClass(env, cls_name);
-  if (cls) { if (!(*env)->ExceptionCheck(env)) (*env)->ThrowNew(env, cls, msg); (*env)->DeleteLocalRef(env, cls); }
+  if (cls) { if (!jni_pending(env)) (*env)->ThrowNew(env, cls, msg); (*env)->DeleteLocalRef(env, cls); }
 }
 /* Keep the JNI allocation and exception paths shared across all copy sites, including constant-sized ones. */
 __attribute__((noinline))
@@ -93,7 +103,7 @@ static int copy_in_bytes_slice(JNIEnv *env, jbyteArray arr, int64_t req_len, int
   uint8_t *buf = (sbuf && (size_t)len <= scap) ? sbuf : (uint8_t *)malloc((size_t)len);
   if (!buf) return AM_ERR_OOM;
   (*env)->GetByteArrayRegion(env, arr, 0, (jsize)len, (jbyte *)buf);
-  if ((*env)->ExceptionCheck(env)) { if (buf != sbuf) free(buf); return AM_ERR_INVALID; }
+  if (jni_pending(env)) { if (buf != sbuf) free(buf); return AM_ERR_INVALID; }
   *out_buf = buf; *out_len = (size_t)len; return AM_OK;
 }
 static inline void free_copied_bytes(uint8_t *buf, uint8_t *sbuf) { if (buf && buf != sbuf) free(buf); }
@@ -112,7 +122,7 @@ static bool write_receipts(JNIEnv *env, jintArray out_r, const AmPatchEnvelope *
   bool ok = pack_receipts(p, buf, tw) == tw;
   if (ok) (*env)->SetIntArrayRegion(env, out_r, 0, tw, buf);
   if (buf != sb) free(buf);
-  return ok && !(*env)->ExceptionCheck(env);
+  return ok && !jni_pending(env);
 }
 /* Return the actual destination on success. Only a fresh local reference belongs to this frame. */
 __attribute__((noinline))
@@ -122,10 +132,10 @@ static jbyteArray copy_out_bytes(JNIEnv *env, const uint8_t *src, uint32_t len, 
   if (!plan) return NULL;
   jbyteArray out = plan == 2 ? buf : (*env)->NewByteArray(env, (jsize)len);
   if (!out) return NULL;
-  if (len && (plan == 2 || !(*env)->ExceptionCheck(env)))
+  if (len && (plan == 2 || !jni_pending(env)))
     (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)src);
-  if (out_len && !(*env)->ExceptionCheck(env)) (*env)->SetIntArrayRegion(env, out_len, 0, 1, &(jint){len});
-  if (!(*env)->ExceptionCheck(env)) return out;
+  if (out_len && !jni_pending(env)) (*env)->SetIntArrayRegion(env, out_len, 0, 1, &(jint){len});
+  if (!jni_pending(env)) return out;
   if (plan == 1) (*env)->DeleteLocalRef(env, out);
   return NULL;
 }
@@ -138,11 +148,11 @@ static jbyteArray finish_staged_core(JNIEnv *env, AmApp *app, int rc, const AmPa
   uint64_t eps = app && (patch || rc == AM_STATUS_MEASURE_PENDING)
       ? am_app_committed_view_epoch(app) | ((uint64_t)am_app_committed_code_epoch(app) << 32) : 0;
   int64_t st = am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), ep, patch ? sizeof(*p) : sizeof(*m), rc, eps);
-  if (!st && (*env)->ExceptionCheck(env)) return NULL;
+  if (!st && jni_pending(env)) return NULL;
   jsize n = (jsize)am_jni_s_check_len(5, jni_arr_len(env, om), into, st);
   if (n) (*env)->SetLongArrayRegion(env, om, 0, n, meta);
   if (!st) return NULL;
-  bool mok = n && !(*env)->ExceptionCheck(env);
+  bool mok = n && !jni_pending(env);
   bool rok = mok && (!patch || write_receipts(env, or_, p));
   int64_t ek = am_jni_s_check_args(5, rc, st, mok, rok);
   if (!ek) {
@@ -198,9 +208,12 @@ JNI_FN(nativeRegisterAot)(JNIEnv *env, jclass c, jlong h, jstring mod) {
   char nb[AM_JNI_AOT_NAME_MAX] = {0};
   if (mod) {
     jsize cl = (*env)->GetStringLength(env, mod);
-    jsize ul = (!(*env)->ExceptionCheck(env) && cl >= 0 && (size_t)cl < sizeof(nb)) ? (*env)->GetStringUTFLength(env, mod) : -1;
-    if ((*env)->ExceptionCheck(env) || !am_jni_s_check_args(4, cl, ul, 0, 0)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
-    if (cl > 0) { (*env)->GetStringUTFRegion(env, mod, 0, cl, nb); if ((*env)->ExceptionCheck(env)) { slot_release(idx); return (jint)AM_ERR_INVALID; } }
+    jsize ul = (!jni_pending(env) && cl >= 0 && (size_t)cl < sizeof(nb)) ? (*env)->GetStringUTFLength(env, mod) : -1;
+    if (jni_pending(env) || !am_jni_s_check_args(4, cl, ul, 0, 0)) { slot_release(idx); return AM_ERR_INVALID; }
+    if (cl > 0) {
+      (*env)->GetStringUTFRegion(env, mod, 0, cl, nb);
+      if (jni_pending(env)) { slot_release(idx); return AM_ERR_INVALID; }
+    }
     nb[ul] = '\0';
   }
   const AmAotVTable *vt = (const AmAotVTable *)lookup_aot_vtable(nb, AM_JNI_EMBED, false);
@@ -242,10 +255,10 @@ __attribute__((noinline)) static jint jni_slot_int_op(jlong h, int op, jlong a0,
 }
 JNI_FN(nativeBindEmbeddedAot)(JNIEnv *e, jclass c, jlong h) { (void)e; (void)c; return jni_slot_int_op(h, 0, 0, 0); }
 
-/* Unified staged-turn dispatcher: kind 0=step, 1=measures, 2=recovery, 3=reload, 4=reload_diff, 5=reload_live, 6=tape_replay. */
-static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jlong tok, jbyteArray a0, jbyteArray a1,
-                                  jsize req_len, bool full, jint flags, jlongArray om, jintArray or_, jbyteArray op, bool into) {
-  (void)a1; (void)flags;
+/* The staged entry points below pass a measure token or signed reload flags. Only Into consumes a slice. */
+static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jbyteArray a0, jlongArray om, jintArray or_,
+                                  jlong scalar, jbyteArray a1, jsize req_len, jbyteArray op, bool into) {
+  (void)a1;
   AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx);
   if (rc != AM_OK) return finish_staged_core(env, NULL, rc, NULL, NULL, om, or_, op, into);
   AmPatchEnvelope p = {0}; AmMeasureEnvelope m = {0};
@@ -260,9 +273,9 @@ static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jlong tok, jby
   if (cap == AM_INPUT_RESET) rc = am_app_emit_recovery_reset(app, &p);
   else if (cap < 0) rc = AM_ERR_INVALID;
   else if (cap) {
-    int mode = full ? AM_COPY_FULL : AM_COPY_SLICE;
+    int mode = into ? AM_COPY_SLICE : AM_COPY_FULL;
     rc = copy_in_bytes_slice(env, a0, req_len, mode, cap, sb, kind ? sizeof(sb) : AM_JNI_STACK_COPY_BYTES, &b, &n);
-    if (rc == AM_OK && kind == 1) rc = am_app_provide_measures(app, tok, b, n, &p, &m);
+    if (rc == AM_OK && kind == 1) rc = am_app_provide_measures(app, scalar, b, n, &p, &m);
     else if (rc == AM_OK) {
       rc = am_app_step(app, b, n, &p, &m);
 #ifdef AM_JNI_HAS_DEV_TAPE
@@ -280,10 +293,10 @@ static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jlong tok, jby
       rc = copy_in_bytes_slice(env, a1, 0, AM_COPY_FULL, AM_EVENT_BUF_MAX_BYTES, sb, AM_JNI_STACK_COPY_BYTES, &vp, &vn);
     if (rc == AM_OK && kind == 3) rc = am_app_hot_reload(app, b, n, vp, vn, &p, &m);
     else if (rc == AM_OK && kind == 4) rc = am_app_hot_reload_diff(app, b, n, vp, vn, &p, &m);
-    else if (rc == AM_OK && kind == 5) rc = am_app_hot_reload_live(app, b, n, vp, vn, flags, &p, &m, NULL);
+    else if (rc == AM_OK && kind == 5) rc = am_app_hot_reload_live(app, b, n, vp, vn, (jint)scalar, &p, &m, NULL);
     else if (rc == AM_OK) {
       t->staged.pending_len = 0;
-      rc = am_dev_tape_replay_reload(app, &t->tape, b, n, flags, &p, &m, NULL);
+      rc = am_dev_tape_replay_reload(app, &t->tape, b, n, (jint)scalar, &p, &m, NULL);
     }
     free_copied_bytes(vp, sb);
 #endif
@@ -293,11 +306,20 @@ static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jlong tok, jby
   slot_release(idx); return res;
 }
 
+#define STAGE(name, ...) JNI_FN_T(jbyteArray, name)(JNIEnv *e, jclass c, jlong h, __VA_ARGS__)
+#define TURN(k, a, t, vp) { (void)c; return jni_staged_call(e, k, h, a, om, or_, t, vp, 0, NULL, false); }
+#define INTO(k, t) { (void)c; return jni_staged_call(e, k, h, a, om, or_, t, NULL, n, op, true); }
+#define META jlongArray om, jintArray or_
+STAGE(nativeStep, jbyteArray a, META) TURN(0, a, 0, NULL)
+STAGE(nativeStepInto, jbyteArray a, jint n, META, jbyteArray op) INTO(0, 0)
+STAGE(nativeProvideMeasures, jlong tok, jbyteArray a, META) TURN(1, a, tok, NULL)
+STAGE(nativeProvideMeasuresInto, jlong tok, jbyteArray a, jint n, META, jbyteArray op) INTO(1, tok)
+STAGE(nativeEmitRecoveryReset, META) TURN(2, NULL, 0, NULL)
 #ifdef AM_JNI_HAS_DEV_TAPE
-JNI_FN_T(jbyteArray, nativeHotReload)(JNIEnv *e, jclass c, jlong h, jbyteArray bc, jbyteArray vp, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 3, h, 0, bc, vp, 0, true, 0, om, or_, NULL, false); }
-JNI_FN_T(jbyteArray, nativeHotReloadDiff)(JNIEnv *e, jclass c, jlong h, jbyteArray bc, jbyteArray vp, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 4, h, 0, bc, vp, 0, true, 0, om, or_, NULL, false); }
-JNI_FN_T(jbyteArray, nativeHotReloadLive)(JNIEnv *e, jclass c, jlong h, jbyteArray bc, jbyteArray vp, jint fl, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 5, h, 0, bc, vp, 0, true, fl, om, or_, NULL, false); }
-JNI_FN_T(jbyteArray, nativeTapeReplayReload)(JNIEnv *e, jclass c, jlong h, jbyteArray bc, jint fl, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 6, h, 0, bc, NULL, 0, true, fl, om, or_, NULL, false); }
+STAGE(nativeHotReload, jbyteArray bc, jbyteArray vp, META) TURN(3, bc, 0, vp)
+STAGE(nativeHotReloadDiff, jbyteArray bc, jbyteArray vp, META) TURN(4, bc, 0, vp)
+STAGE(nativeHotReloadLive, jbyteArray bc, jbyteArray vp, jint fl, META) TURN(5, bc, fl, vp)
+STAGE(nativeTapeReplayReload, jbyteArray bc, jint fl, META) TURN(6, bc, fl, NULL)
 
 JNI_FN_T(jbyteArray, nativeApplyDeltaAmdp)(JNIEnv *env, jclass c, jbyteArray base, jbyteArray amdp) {
   (void)c; if (!base || !amdp) return NULL;
@@ -330,18 +352,17 @@ JNI_FN(nativeTapeStop)(JNIEnv *e, jclass c, jlong h) { (void)e; (void)c; return 
 JNI_FN(nativeTapeCount)(JNIEnv *e, jclass c, jlong h) { (void)e; (void)c; return jni_slot_int_op(h, 5, 0, 0); }
 #endif
 
-JNI_FN_T(jbyteArray, nativeStep)(JNIEnv *e, jclass c, jlong h, jbyteArray ev, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 0, h, 0, ev, NULL, 0, true, 0, om, or_, NULL, false); }
-JNI_FN_T(jbyteArray, nativeStepInto)(JNIEnv *e, jclass c, jlong h, jbyteArray ev, jint n, jlongArray om, jintArray or_, jbyteArray op) { (void)c; return jni_staged_call(e, 0, h, 0, ev, NULL, (jsize)n, false, 0, om, or_, op, true); }
-JNI_FN_T(jbyteArray, nativeProvideMeasures)(JNIEnv *e, jclass c, jlong h, jlong tok, jbyteArray mr, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 1, h, tok, mr, NULL, 0, true, 0, om, or_, NULL, false); }
-JNI_FN_T(jbyteArray, nativeProvideMeasuresInto)(JNIEnv *e, jclass c, jlong h, jlong tok, jbyteArray mr, jint n, jlongArray om, jintArray or_, jbyteArray op) { (void)c; return jni_staged_call(e, 1, h, tok, mr, NULL, (jsize)n, false, 0, om, or_, op, true); }
-JNI_FN_T(jbyteArray, nativeEmitRecoveryReset)(JNIEnv *e, jclass c, jlong h, jlongArray om, jintArray or_) { (void)c; return jni_staged_call(e, 2, h, 0, NULL, NULL, 0, true, 0, om, or_, NULL, false); }
+#undef META
+#undef INTO
+#undef TURN
+#undef STAGE
 JNI_FN(nativeCommit)(JNIEnv *e, jclass c, jlong h, jlong tok) { (void)e; (void)c; return jni_slot_int_op(h, 1, tok, 0); }
 JNI_FN(nativeAckEffects)(JNIEnv *e, jclass c, jlong h) { (void)e; (void)c; return jni_slot_int_op(h, 2, 0, 0); }
 JNI_FN(nativeAbort)(JNIEnv *e, jclass c, jlong h, jlong tok, jint reason) { (void)e; (void)c; return jni_slot_int_op(h, 3, tok, reason); }
 static jbyteArray jni_read_effects_common(JNIEnv *env, jlong h, jbyteArray ob, jintArray ol, bool into) {
   if (into) {
     if (jni_arr_len(env, ol) < 1) { throw_java_exception(env, "java/lang/IllegalArgumentException", "outLen must be a non-null int[1+]"); return NULL; }
-    jint z = 0; (*env)->SetIntArrayRegion(env, ol, 0, 1, &z); if ((*env)->ExceptionCheck(env)) return NULL;
+    jint z = 0; (*env)->SetIntArrayRegion(env, ol, 0, 1, &z); if (jni_pending(env)) return NULL;
   }
   AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return NULL;
   const uint8_t *buf = NULL; uint32_t len = 0U; jbyteArray out = NULL;
@@ -358,9 +379,7 @@ JNI_FN(nativeSetApplyInProgress)(JNIEnv *e, jclass c, jlong h, jboolean ip) {
   (void)e; (void)c; return slot_lifecycle_op(h, (ip == JNI_TRUE) ? AM_SLOT_OP_SET_APPLY_ON : AM_SLOT_OP_SET_APPLY_OFF);
 }
 JNI_FN(nativeFinishApplyAndCommit)(JNIEnv *e, jclass c, jlong h, jlong tok) {
-  (void)e;
-  (void)c;
-  return jni_slot_int_op(h, 1, tok, 1);
+  (void)e; (void)c; return jni_slot_int_op(h, 1, tok, 1);
 }
 
 __attribute__((noinline)) static jlong jni_query_u32(jlong h, uint32_t (*fn)(const AmApp *)) {
@@ -379,3 +398,4 @@ JNI_FN_T(jboolean, nativeHasEmbeddedAot)(JNIEnv *e, jclass c) { (void)e; (void)c
 /* Prebuilt objects may lack --hidden; cover the leaves unused in release or AOT-only links too. */
 __asm__(".hidden am_jni_s_tape_turn\n.hidden am_jni_s_registry\n.hidden am_jni_s_key_eq\n");
 #endif
+#endif /* !AM_JNI_PROTOCOL_ONLY */

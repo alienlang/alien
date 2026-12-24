@@ -30,15 +30,19 @@
                                                                          1)))))))
       (if (and (not (equal jh "")) (sh/file-p (sh/path-join jh "include/jni.h"))) jh "")))
 
-  ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name).
-  (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (extra (list str)))
+  ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
+  ;; plan leaf is compiled for host target htgt.
+  (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (htgt str) (extra (list str)))
                      -> (tuple i64 str str) (!fs !exec)
-    (progn
-      (sh/mkdir-p dir)
-      (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
-                                 (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
-                                 (cat "-I" (sh/path-join root "ext/touch/core")))
-                           (append extra (list jc obj "-o" (sh/path-join dir "libalien_touch_jni.so")))) "")))
+    (let* ((_ (sh/mkdir-p dir)) (plan (cat dir "/jni-plan.o"))
+           (r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
+                                 "--file" (cat root "/lib/touch/am_jni_leaf_s.aln") "--out-obj" plan) "")))
+      (if (not (= (at r 0) 0)) r
+        (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
+                                   (cat "-I" jh "/include") (cat "-I" jh "/include/linux") "-DAM_JNI_PROTOCOL_ONLY"
+                                   (cat "-I" (sh/path-join root "ext/touch/core")))
+                             (append extra (list jc obj (cat root "/ext/touch/android/am_jni_bridge.c") plan
+                                                 "-o" (sh/path-join dir "libalien_touch_jni.so")))) ""))))
 
   ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
   (def jni-clean ((ls (list str))) -> bool
@@ -742,12 +746,13 @@
 
   ;; Fresh -Xcheck:jni JVM run of HostProbe (compiled into cls) against wd/jvm-host: the generated wrappers + host
   ;; leaf + host-fake-c, every wrapper leaf call counted through probe_and_s_call; returns 0 ok, -1 failure.
-  (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+  (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
+      -> i64
                         (!io !fs !exec)
     (let* ((dir (sh/path-join wd "jvm-host"))
            (fc (sh/path-join wd "host_fake.c"))
            (_ (write-file fc (host-fake-c)))
-           (b (build-leaf-so cc jh root jc obj dir (list "-O2" "-Dam_and_s_call=probe_and_s_call" fc)))
+           (b (build-leaf-so cc jh root jc obj dir htgt (list "-O2" "-Dam_and_s_call=probe_and_s_call" fc)))
            (r (if (= (at b 0) 0)
                 (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                                    "com.alien.touch.HostProbe") "")
@@ -1615,13 +1620,14 @@
 
   ;; Fresh -Xcheck:jni JVM run of TurnProbe (sources written and compiled into cls by the caller) against wd/jvm-turn:
   ;; the generated wrappers + host leaf + turn-fake-c; returns 0 ok, -1 failure.
-  (def check-turn-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+  (def check-turn-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
+      -> i64
                         (!io !fs !exec)
     (let* ((dir (sh/path-join wd "jvm-turn"))
            (fc (sh/path-join wd "turn_fake.c"))
            (_ (write-file fc (cat (turn-fake-c) (turn-fake-c-2))))
            (ren "-DJava_com_alien_touch_AlienJniBridge_nativeLeafCall=turn_real_leaf_call")
-           (b (build-leaf-so cc jh root jc obj dir (list "-O2" ren fc)))
+           (b (build-leaf-so cc jh root jc obj dir htgt (list "-O2" ren fc)))
            (r (if (= (at b 0) 0)
                 (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                                    "com.alien.touch.TurnProbe") "")
@@ -2176,12 +2182,13 @@
 
   ;; Fresh -Xcheck:jni JVM run of CommitProbe (sources written and compiled into cls by the caller) against
   ;; wd/jvm-commit: the generated wrappers + host leaf + commit-fake-c; returns 0 ok, -1 failure.
-  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
+      -> i64
                           (!io !fs !exec)
     (let* ((dir (sh/path-join wd "jvm-commit"))
            (fc (sh/path-join wd "commit_fake.c"))
            (_ (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
-           (b (build-leaf-so cc jh root jc obj dir (list "-O2" (commit-ren) fc)))
+           (b (build-leaf-so cc jh root jc obj dir htgt (list "-O2" (commit-ren) fc)))
            (r (if (= (at b 0) 0)
                 (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                                    "com.alien.touch.CommitProbe") "")
@@ -2423,7 +2430,9 @@
            (_f (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
            (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2"
                                  "--file" sa "--out-obj" so) ""))
-           (b (if (= (at c 0) 0) (build-leaf-so (at tl 0) (at tl 1) root jc so dir (list "-O2" (commit-ren) fc)) c)))
+           (b (if (= (at c 0) 0)
+                (build-leaf-so (at tl 0) (at tl 1) root jc so dir (at tl 4) (list "-O2" (commit-ren) fc))
+                c)))
       (if (= (at b 0) 0)
         (sh/exec-cmd (list (at tl 2) "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                            "com.alien.touch.StaleProbe") "")
