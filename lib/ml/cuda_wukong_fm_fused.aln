@@ -150,8 +150,7 @@
   ;; Applies act ('silu or 'relu) to f32 register dst in-place (clobbers %f44, %p24; NaN-preserving, -Inf safe).
   (def- apply-act ((act sym) (dst str)) -> (list str)
     (if (eq act 'silu)
-      (u/il (cat "neg.f32 %f44, " dst "|mul.rn.f32 %f44, %f44, 0f3FB8AA3B|ex2.approx.f32 %f44, %f44|"
-                 "add.rn.f32 %f44, %f44, 0f3F800000|rcp.rn.f32 %f44, %f44|mul.rn.f32 %f44, " dst ", %f44|setp.lt.f32 %p24, " dst ", 0fC2B00000|selp.f32 " dst ", 0f00000000, %f44, %p24"))
+      (u/il (cat "neg.f32 %f44, " dst "|mul.rn.f32 %f44, %f44, 0f3FB8AA3B|ex2.approx.f32 %f44, %f44|add.rn.f32 %f44, %f44, 0f3F800000|rcp.rn.f32 %f44, %f44|mul.rn.f32 %f44, " dst ", %f44|setp.lt.f32 %p24, " dst ", 0fC2B00000|selp.f32 " dst ", 0f00000000, %f44, %p24"))
       (list (_cu/ins (cat "max.NaN.f32 " dst ", " dst ", 0f00000000")))))
 
   ;; Entry name of wukong-fmb-ln-act.
@@ -171,28 +170,22 @@
            ;; %rd1=z, %rd2=w, %rd3=b, %rd4=out, %rd5=mean, %rd6=rstd; %r80=B, %r81=NK; %f40=eps
            (am (fx- (_cu/dt-esz dt) 1))
            (needs (u/nds "%rd20:%r80,%r81|%rd21:%r81|%rd22:%r81|%rd23:%r80,%r81|%rd24:%r80|%rd25:%r80"))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|"
-                                       "setp.leu.f32 %p29, %f40, 0f00000000|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r80"))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.leu.f32 %p29, %f40, 0f00000000|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r80"))
                           (list (align-chk "%rd1" am) (align-chk "%rd2" 3) (align-chk "%rd3" 3) (align-chk "%rd4" am) (align-chk "%rd5" 3) (align-chk "%rd6" 3)))))
       (cat-lines
         (list
           (head (wukong-fmb-ln-act-name dt act) (decl-params ps) 256 64)
           (load-params ps 1 80 40)
           (guard needs extra)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mul.lo.u32 %r3, %r1, %r81|cvt.rn.f32.u32 %f10, %r81|rcp.rn.f32 %f11, %f10|"
-                     "setp.gt.u32 %p20, %r81, 512|@%p20 bra Lfmb_wide|"
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mul.lo.u32 %r3, %r1, %r81|cvt.rn.f32.u32 %f10, %r81|rcp.rn.f32 %f11, %f10|setp.gt.u32 %p20, %r81, 512|@%p20 bra Lfmb_wide|"
                      ;; Single-pass register fast path for NK <= 512 (1 global read of z instead of 3).
-                     "add.u32 %r6, %r2, 256|setp.lt.u32 %p2, %r2, %r81|setp.lt.u32 %p3, %r6, %r81|"
-                     "mov.f32 %f0, 0f00000000|mov.f32 %f20, 0f00000000|mov.f32 %f21, 0f00000000|"
-                     "@!%p2 bra Lfmb_fl1|add.u32 %r5, %r3, %r2"))
+                     "add.u32 %r6, %r2, 256|setp.lt.u32 %p2, %r2, %r81|setp.lt.u32 %p3, %r6, %r81|mov.f32 %f0, 0f00000000|mov.f32 %f20, 0f00000000|mov.f32 %f21, 0f00000000|@!%p2 bra Lfmb_fl1|add.u32 %r5, %r3, %r2"))
           (ld-elem dt "%f20" "%rd1" "%r5")
           (u/il "add.rn.f32 %f0, %f0, %f20|Lfmb_fl1:|@!%p3 bra Lfmb_fl2|add.u32 %r5, %r3, %r6")
           (ld-elem dt "%f21" "%rd1" "%r5")
           (u/il "add.rn.f32 %f0, %f0, %f21|Lfmb_fl2:")
           (block-sum256 "%f0" "Lfmb_fm")
-          (u/il (cat "mul.rn.f32 %f12, %f0, %f11|mov.f32 %f2, 0f00000000|"
-                     "@!%p2 bra Lfmb_fv1|sub.rn.f32 %f3, %f20, %f12|fma.rn.f32 %f2, %f3, %f3, %f2|"
-                     "Lfmb_fv1:|@!%p3 bra Lfmb_fv2|sub.rn.f32 %f3, %f21, %f12|fma.rn.f32 %f2, %f3, %f3, %f2|Lfmb_fv2:"))
+          (u/il (cat "mul.rn.f32 %f12, %f0, %f11|mov.f32 %f2, 0f00000000|@!%p2 bra Lfmb_fv1|sub.rn.f32 %f3, %f20, %f12|fma.rn.f32 %f2, %f3, %f3, %f2|Lfmb_fv1:|@!%p3 bra Lfmb_fv2|sub.rn.f32 %f3, %f21, %f12|fma.rn.f32 %f2, %f3, %f3, %f2|Lfmb_fv2:"))
           (block-sum256 "%f2" "Lfmb_fv")
           (u/il "fma.rn.f32 %f13, %f2, %f11, %f40|rsqrt.approx.f32 %f14, %f13|setp.ne.u32 %p1, %r2, 0|@%p1 bra Lfmb_fp3")
           (addr "%rd32" "%rd5" "%r1" 4)
@@ -209,26 +202,22 @@
           (u/il "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f21, %f12|mul.rn.f32 %f3, %f3, %f14|fma.rn.f32 %f6, %f3, %f4, %f5")
           (apply-act act "%f6")
           (st-elem dt "%rd4" "%r5" "%f6")
-          (u/il (cat "bra Lfmb_end|Lfmb_wide:|"
-                     "mov.f32 %f0, 0f00000000|mov.u32 %r4, %r2|Lfmb_s1:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_s1d|add.u32 %r5, %r3, %r4"))
+          (u/il (cat "bra Lfmb_end|Lfmb_wide:|mov.f32 %f0, 0f00000000|mov.u32 %r4, %r2|Lfmb_s1:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_s1d|add.u32 %r5, %r3, %r4"))
           (ld-elem dt "%f1" "%rd1" "%r5")
           (u/il "add.rn.f32 %f0, %f0, %f1|add.u32 %r4, %r4, 256|bra Lfmb_s1|Lfmb_s1d:")
           (block-sum256 "%f0" "Lfmb_m")
-          (u/il (cat "mul.rn.f32 %f12, %f0, %f11|mov.f32 %f2, 0f00000000|mov.u32 %r4, %r2|Lfmb_s2:|"
-                     "setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_s2d|add.u32 %r5, %r3, %r4"))
+          (u/il (cat "mul.rn.f32 %f12, %f0, %f11|mov.f32 %f2, 0f00000000|mov.u32 %r4, %r2|Lfmb_s2:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_s2d|add.u32 %r5, %r3, %r4"))
           (ld-elem dt "%f1" "%rd1" "%r5")
           (u/il "sub.rn.f32 %f3, %f1, %f12|fma.rn.f32 %f2, %f3, %f3, %f2|add.u32 %r4, %r4, 256|bra Lfmb_s2|Lfmb_s2d:")
           (block-sum256 "%f2" "Lfmb_v")
           (u/il "fma.rn.f32 %f13, %f2, %f11, %f40|rsqrt.approx.f32 %f14, %f13|setp.ne.u32 %p1, %r2, 0|@%p1 bra Lfmb_p3")
           (addr "%rd32" "%rd5" "%r1" 4)
           (addr "%rd33" "%rd6" "%r1" 4)
-          (u/il (cat "st.global.f32 [%rd32], %f12|st.global.f32 [%rd33], %f14|Lfmb_p3:|mov.u32 %r4, %r2|"
-                     "Lfmb_s3:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_end|add.u32 %r5, %r3, %r4"))
+          (u/il (cat "st.global.f32 [%rd32], %f12|st.global.f32 [%rd33], %f14|Lfmb_p3:|mov.u32 %r4, %r2|Lfmb_s3:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfmb_end|add.u32 %r5, %r3, %r4"))
           (ld-elem dt "%f1" "%rd1" "%r5")
           (addr "%rd32" "%rd2" "%r4" 4)
           (addr "%rd33" "%rd3" "%r4" 4)
-          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f1, %f12|"
-                     "mul.rn.f32 %f3, %f3, %f14|fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f1, %f12|mul.rn.f32 %f3, %f3, %f14|fma.rn.f32 %f6, %f3, %f4, %f5"))
           (apply-act act "%f6")
           (st-elem dt "%rd4" "%r5" "%f6")
           (u/il "add.u32 %r4, %r4, 256|bra Lfmb_s3|Lfmb_end:|ret|}")))))
@@ -254,8 +243,7 @@
   ;; Emits dpre = dh * act'(pre) into dst (inputs: dh, pre; clobbers %f44, %f45, %p24; NaN-preserving, +-Inf safe).
   (def- apply-act-bwd ((act sym) (dst str) (dh str) (pre str)) -> (list str)
     (if (eq act 'silu)
-      (u/il (cat "neg.f32 %f44, " pre "|mul.rn.f32 %f44, %f44, 0f3FB8AA3B|ex2.approx.f32 %f44, %f44|"
-                 "add.rn.f32 %f44, %f44, 0f3F800000|rcp.rn.f32 %f44, %f44|sub.rn.f32 %f45, 0f3F800000, %f44|fma.rn.f32 %f45, " pre ", %f45, 0f3F800000|mul.rn.f32 %f44, %f44, %f45|setp.lt.f32 %p24, "
+      (u/il (cat "neg.f32 %f44, " pre "|mul.rn.f32 %f44, %f44, 0f3FB8AA3B|ex2.approx.f32 %f44, %f44|add.rn.f32 %f44, %f44, 0f3F800000|rcp.rn.f32 %f44, %f44|sub.rn.f32 %f45, 0f3F800000, %f44|fma.rn.f32 %f45, " pre ", %f45, 0f3F800000|mul.rn.f32 %f44, %f44, %f45|setp.lt.f32 %p24, "
                  pre ", 0fC2B00000|selp.f32 %f44, 0f00000000, %f44, %p24|setp.gt.f32 %p24, " pre
                  ", 0f42B00000|selp.f32 %f44, 0f3F800000, %f44, %p24|mul.rn.f32 " dst ", " dh ", %f44"))
       (u/il (cat "setp.gt.f32 %p24, " pre ", 0f00000000|selp.f32 " dst ", " dh ", 0f00000000, %p24|setp.nan.f32 %p24, " pre ", " pre "|selp.f32 " dst ", " pre ", " dst ", %p24"))))
@@ -267,10 +255,8 @@
            ;; %rd1=dh %rd2=z %rd3=w %rd4=b %rd5=mean %rd6=rstd %rd7=dz %rd8=pdw %rd9=pdb
            ;; %r80=B %r81=NK %r82=S
            (am (fx- (_cu/dt-esz dt) 1))
-           (needs (u/nds (cat "%rd20:%r80,%r81|%rd21:%r80,%r81|%rd22:%r81|%rd23:%r81|%rd24:%r80|%rd25:%r80|%rd26:%r80,%r81|"
-                              "%rd27:%r82,%r81|%rd28:%r82,%r81")))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|"
-                                       "setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, %r80|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r82"))
+           (needs (u/nds (cat "%rd20:%r80,%r81|%rd21:%r80,%r81|%rd22:%r81|%rd23:%r81|%rd24:%r80|%rd25:%r80|%rd26:%r80,%r81|%rd27:%r82,%r81|%rd28:%r82,%r81")))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, %r80|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r82"))
                           (list (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" 3) (align-chk "%rd4" 3) (align-chk "%rd5" 3) (align-chk "%rd6" 3) (align-chk "%rd7" am) (align-chk "%rd8" 3) (align-chk "%rd9" 3)))))
       (cat-lines
         (list
@@ -281,17 +267,13 @@
           (split-range-u64 "%r80" "%r82")
           (u/il (cat "setp.gt.u32 %p20, %r81, 512|@%p20 bra Lfb_wide|"
                      ;; Single-pass register-accumulated fast path for NK <= 512 (0 per-row global RMWs, 1 global read).
-                     "add.u32 %r6, %r2, 256|setp.lt.u32 %p2, %r2, %r81|setp.lt.u32 %p3, %r6, %r81|"
-                     "mov.f32 %f28, 0f00000000|mov.f32 %f29, 0f00000000|mov.f32 %f30, 0f00000000|mov.f32 %f31, 0f00000000|"
-                     "mov.f32 %f32, 0f00000000|mov.f32 %f33, 0f00000000|mov.f32 %f34, 0f00000000|mov.f32 %f35, 0f00000000|"
-                     "@!%p2 bra Lfb_fw1"))
+                     "add.u32 %r6, %r2, 256|setp.lt.u32 %p2, %r2, %r81|setp.lt.u32 %p3, %r6, %r81|mov.f32 %f28, 0f00000000|mov.f32 %f29, 0f00000000|mov.f32 %f30, 0f00000000|mov.f32 %f31, 0f00000000|mov.f32 %f32, 0f00000000|mov.f32 %f33, 0f00000000|mov.f32 %f34, 0f00000000|mov.f32 %f35, 0f00000000|@!%p2 bra Lfb_fw1"))
           (addr "%rd32" "%rd3" "%r2" 4)
           (addr "%rd33" "%rd4" "%r2" 4)
           (u/il "ld.global.nc.f32 %f28, [%rd32]|ld.global.nc.f32 %f29, [%rd33]|Lfb_fw1:|@!%p3 bra Lfb_frlp")
           (addr "%rd32" "%rd3" "%r6" 4)
           (addr "%rd33" "%rd4" "%r6" 4)
-          (u/il (cat "ld.global.nc.f32 %f30, [%rd32]|ld.global.nc.f32 %f31, [%rd33]|"
-                     "Lfb_frlp:|setp.ge.u32 %p0, %r7, %r8|@%p0 bra Lfb_fepi|mul.lo.u32 %r9, %r7, %r81"))
+          (u/il (cat "ld.global.nc.f32 %f30, [%rd32]|ld.global.nc.f32 %f31, [%rd33]|Lfb_frlp:|setp.ge.u32 %p0, %r7, %r8|@%p0 bra Lfb_fepi|mul.lo.u32 %r9, %r7, %r81"))
           (addr "%rd32" "%rd5" "%r7" 4)
           (addr "%rd33" "%rd6" "%r7" 4)
           (u/il "ld.global.nc.f32 %f12, [%rd32]|ld.global.nc.f32 %f13, [%rd33]|mov.f32 %f0, 0f00000000|mov.f32 %f1, 0f00000000|@!%p2 bra Lfb_fp1b|add.u32 %r10, %r9, %r2")
@@ -299,22 +281,17 @@
           (ld-elem dt "%f3" "%rd2" "%r10")
           (u/il "sub.rn.f32 %f20, %f3, %f12|mul.rn.f32 %f20, %f20, %f13|fma.rn.f32 %f6, %f20, %f28, %f29")
           (apply-act-bwd act "%f21" "%f2" "%f6")
-          (u/il (cat "mul.rn.f32 %f8, %f21, %f28|add.rn.f32 %f0, %f0, %f8|fma.rn.f32 %f1, %f8, %f20, %f1|"
-                     "fma.rn.f32 %f32, %f21, %f20, %f32|add.rn.f32 %f33, %f33, %f21|"
-                     "Lfb_fp1b:|@!%p3 bra Lfb_fp1d|add.u32 %r10, %r9, %r6"))
+          (u/il (cat "mul.rn.f32 %f8, %f21, %f28|add.rn.f32 %f0, %f0, %f8|fma.rn.f32 %f1, %f8, %f20, %f1|fma.rn.f32 %f32, %f21, %f20, %f32|add.rn.f32 %f33, %f33, %f21|Lfb_fp1b:|@!%p3 bra Lfb_fp1d|add.u32 %r10, %r9, %r6"))
           (ld-elem dt "%f2" "%rd1" "%r10")
           (ld-elem dt "%f3" "%rd2" "%r10")
           (u/il "sub.rn.f32 %f22, %f3, %f12|mul.rn.f32 %f22, %f22, %f13|fma.rn.f32 %f6, %f22, %f30, %f31")
           (apply-act-bwd act "%f23" "%f2" "%f6")
-          (u/il (cat "mul.rn.f32 %f8, %f23, %f30|add.rn.f32 %f0, %f0, %f8|fma.rn.f32 %f1, %f8, %f22, %f1|"
-                     "fma.rn.f32 %f34, %f23, %f22, %f34|add.rn.f32 %f35, %f35, %f23|Lfb_fp1d:"))
+          (u/il (cat "mul.rn.f32 %f8, %f23, %f30|add.rn.f32 %f0, %f0, %f8|fma.rn.f32 %f1, %f8, %f22, %f1|fma.rn.f32 %f34, %f23, %f22, %f34|add.rn.f32 %f35, %f35, %f23|Lfb_fp1d:"))
           (block-sum256 "%f0" "Lfb_fds")
           (block-sum256 "%f1" "Lfb_fdb")
-          (u/il (cat "@!%p2 bra Lfb_fp2b|add.u32 %r10, %r9, %r2|mul.rn.f32 %f8, %f21, %f28|"
-                     "fma.rn.f32 %f9, %f20, %f1, %f0|mul.rn.f32 %f9, %f9, %f11|sub.rn.f32 %f8, %f8, %f9|mul.rn.f32 %f8, %f8, %f13"))
+          (u/il (cat "@!%p2 bra Lfb_fp2b|add.u32 %r10, %r9, %r2|mul.rn.f32 %f8, %f21, %f28|fma.rn.f32 %f9, %f20, %f1, %f0|mul.rn.f32 %f9, %f9, %f11|sub.rn.f32 %f8, %f8, %f9|mul.rn.f32 %f8, %f8, %f13"))
           (st-elem dt "%rd7" "%r10" "%f8")
-          (u/il (cat "Lfb_fp2b:|@!%p3 bra Lfb_fnxt|add.u32 %r10, %r9, %r6|mul.rn.f32 %f8, %f23, %f30|"
-                     "fma.rn.f32 %f9, %f22, %f1, %f0|mul.rn.f32 %f9, %f9, %f11|sub.rn.f32 %f8, %f8, %f9|mul.rn.f32 %f8, %f8, %f13"))
+          (u/il (cat "Lfb_fp2b:|@!%p3 bra Lfb_fnxt|add.u32 %r10, %r9, %r6|mul.rn.f32 %f8, %f23, %f30|fma.rn.f32 %f9, %f22, %f1, %f0|mul.rn.f32 %f9, %f9, %f11|sub.rn.f32 %f8, %f8, %f9|mul.rn.f32 %f8, %f8, %f13"))
           (st-elem dt "%rd7" "%r10" "%f8")
           (u/il "Lfb_fnxt:|add.u32 %r7, %r7, 1|bra Lfb_frlp|Lfb_fepi:|@!%p2 bra Lfb_fepi2|add.u32 %r11, %r3, %r2")
           (addr "%rd32" "%rd8" "%r11" 4)
@@ -322,22 +299,19 @@
           (u/il "st.global.f32 [%rd32], %f32|st.global.f32 [%rd33], %f33|Lfb_fepi2:|@!%p3 bra Lfb_end|add.u32 %r11, %r3, %r6")
           (addr "%rd32" "%rd8" "%r11" 4)
           (addr "%rd33" "%rd9" "%r11" 4)
-          (u/il (cat "st.global.f32 [%rd32], %f34|st.global.f32 [%rd33], %f35|bra Lfb_end|"
-                     "Lfb_wide:|mov.u32 %r4, %r2|Lfb_z:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfb_zd|add.u32 %r5, %r3, %r4"))
+          (u/il (cat "st.global.f32 [%rd32], %f34|st.global.f32 [%rd33], %f35|bra Lfb_end|Lfb_wide:|mov.u32 %r4, %r2|Lfb_z:|setp.ge.u32 %p0, %r4, %r81|@%p0 bra Lfb_zd|add.u32 %r5, %r3, %r4"))
           (addr "%rd32" "%rd8" "%r5" 4)
           (addr "%rd33" "%rd9" "%r5" 4)
           (u/il "st.global.f32 [%rd32], 0f00000000|st.global.f32 [%rd33], 0f00000000|add.u32 %r4, %r4, 256|bra Lfb_z|Lfb_zd:")
           (u/il "Lfb_rlp:|setp.ge.u32 %p0, %r7, %r8|@%p0 bra Lfb_end|mul.lo.u32 %r9, %r7, %r81")
           (addr "%rd32" "%rd5" "%r7" 4)
           (addr "%rd33" "%rd6" "%r7" 4)
-          (u/il (cat "ld.global.nc.f32 %f12, [%rd32]|ld.global.nc.f32 %f13, [%rd33]|mov.f32 %f0, 0f00000000|mov.f32 %f1, 0f00000000|mov.u32 %r4, %r2|"
-                     "Lfb_p1:|setp.ge.u32 %p1, %r4, %r81|@%p1 bra Lfb_p1d|add.u32 %r10, %r9, %r4"))
+          (u/il (cat "ld.global.nc.f32 %f12, [%rd32]|ld.global.nc.f32 %f13, [%rd33]|mov.f32 %f0, 0f00000000|mov.f32 %f1, 0f00000000|mov.u32 %r4, %r2|Lfb_p1:|setp.ge.u32 %p1, %r4, %r81|@%p1 bra Lfb_p1d|add.u32 %r10, %r9, %r4"))
           (ld-elem dt "%f2" "%rd1" "%r10")
           (ld-elem dt "%f3" "%rd2" "%r10")
           (addr "%rd32" "%rd3" "%r4" 4)
           (addr "%rd33" "%rd4" "%r4" 4)
-          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f3, %f12|"
-                     "mul.rn.f32 %f3, %f3, %f13|fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f3, %f12|mul.rn.f32 %f3, %f3, %f13|fma.rn.f32 %f6, %f3, %f4, %f5"))
           (apply-act-bwd act "%f7" "%f2" "%f6")
           (u/il "mul.rn.f32 %f8, %f7, %f4|add.rn.f32 %f0, %f0, %f8|fma.rn.f32 %f1, %f8, %f3, %f1|add.u32 %r4, %r4, 256|bra Lfb_p1|Lfb_p1d:")
           (block-sum256 "%f0" "Lfb_ds")
@@ -347,16 +321,13 @@
           (ld-elem dt "%f3" "%rd2" "%r10")
           (addr "%rd32" "%rd3" "%r4" 4)
           (addr "%rd33" "%rd4" "%r4" 4)
-          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f3, %f12|"
-                     "mul.rn.f32 %f3, %f3, %f13|fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (u/il (cat "ld.global.nc.f32 %f4, [%rd32]|ld.global.nc.f32 %f5, [%rd33]|sub.rn.f32 %f3, %f3, %f12|mul.rn.f32 %f3, %f3, %f13|fma.rn.f32 %f6, %f3, %f4, %f5"))
           (apply-act-bwd act "%f7" "%f2" "%f6")
           (u/il "mul.rn.f32 %f8, %f7, %f4|fma.rn.f32 %f9, %f3, %f1, %f0|mul.rn.f32 %f9, %f9, %f11|sub.rn.f32 %f8, %f8, %f9|mul.rn.f32 %f8, %f8, %f13")
           (st-elem dt "%rd7" "%r10" "%f8")
           (addr "%rd32" "%rd8" "%r11" 4)
           (addr "%rd33" "%rd9" "%r11" 4)
-          (u/il (cat "ld.global.f32 %f14, [%rd32]|ld.global.f32 %f15, [%rd33]|fma.rn.f32 %f14, %f7, %f3, %f14|"
-                     "add.rn.f32 %f15, %f15, %f7|st.global.f32 [%rd32], %f14|st.global.f32 [%rd33], %f15|add.u32 %r4, %r4, 256|"
-                     "bra Lfb_p2|Lfb_rnxt:|bar.sync 0|add.u32 %r7, %r7, 1|bra Lfb_rlp|Lfb_end:|ret|}"))))))
+          (u/il (cat "ld.global.f32 %f14, [%rd32]|ld.global.f32 %f15, [%rd33]|fma.rn.f32 %f14, %f7, %f3, %f14|add.rn.f32 %f15, %f15, %f7|st.global.f32 [%rd32], %f14|st.global.f32 [%rd33], %f15|add.u32 %r4, %r4, 256|bra Lfb_p2|Lfb_rnxt:|bar.sync 0|add.u32 %r7, %r7, 1|bra Lfb_rlp|Lfb_end:|ret|}"))))))
 
   ;; Full PTX module for wukong-fmb-ln-act-bwd targeting arch ("sm_80" or "sm_90").
   (def wukong-fmb-ln-act-bwd-ptx-for ((arch str) (dt sym) (act sym)) -> str

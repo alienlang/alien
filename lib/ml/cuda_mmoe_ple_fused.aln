@@ -159,10 +159,7 @@
     (cat-lines
       (list
         (shfl-sum32 "%f0")
-        (u/il (cat "shr.u32 %r11, %r3, 5|and.b32 %r12, %r3, 31|setp.ne.u32 %p4, %r12, 0|@%p4 bra " lbl "_w0|shl.b32 %r13, %r11, 2|"
-                   "add.u32 %r13, %r94, %r13|st.shared.f32 [%r13], %f0|" lbl "_w0:|bar.sync 0|mov.f32 %f5, 0f00000000|"
-                   "setp.ne.u32 %p5, %r11, 0|@%p5 bra " lbl "_rd|setp.ge.u32 %p6, %r12, 8|@%p6 bra " lbl "_wr|"
-                   "shl.b32 %r13, %r12, 2|add.u32 %r13, %r94, %r13|ld.shared.f32 %f5, [%r13]|" lbl "_wr:"))
+        (u/il (cat "shr.u32 %r11, %r3, 5|and.b32 %r12, %r3, 31|setp.ne.u32 %p4, %r12, 0|@%p4 bra " lbl "_w0|shl.b32 %r13, %r11, 2|add.u32 %r13, %r94, %r13|st.shared.f32 [%r13], %f0|" lbl "_w0:|bar.sync 0|mov.f32 %f5, 0f00000000|setp.ne.u32 %p5, %r11, 0|@%p5 bra " lbl "_rd|setp.ge.u32 %p6, %r12, 8|@%p6 bra " lbl "_wr|shl.b32 %r13, %r12, 2|add.u32 %r13, %r94, %r13|ld.shared.f32 %f5, [%r13]|" lbl "_wr:"))
         (shfl-sum8 "%f5")
         (list (cat lbl "_rd:")))))
 
@@ -199,18 +196,13 @@
   (def- gc-softmax-stage ((dt sym)) -> (list str)
     (cat-lines
       (list
-        (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|shr.u32 %r4, %r3, 5|and.b32 %r5, %r3, 31|"
-                   "mov.u32 %r6, %r4|Lgc_tlp:|setp.ge.u32 %p0, %r6, %r82|@%p0 bra Lgc_tdone|mov.f32 %f1, 0fFF800000|"
-                   "setp.ge.u32 %p1, %r5, %r85|@%p1 bra Lgc_smax|mad.lo.u32 %r7, %r1, %r82, %r6|mad.lo.u32 %r8, %r7, %r85, %r5"))
+        (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|shr.u32 %r4, %r3, 5|and.b32 %r5, %r3, 31|mov.u32 %r6, %r4|Lgc_tlp:|setp.ge.u32 %p0, %r6, %r82|@%p0 bra Lgc_tdone|mov.f32 %f1, 0fFF800000|setp.ge.u32 %p1, %r5, %r85|@%p1 bra Lgc_smax|mad.lo.u32 %r7, %r1, %r82, %r6|mad.lo.u32 %r8, %r7, %r85, %r5"))
         (ld-elem dt "%f1" "%rd1" "%r8")
         (u/il "setp.nan.f32 %p2, %f1, %f1|selp.f32 %f1, 0fFF800000, %f1, %p2|Lgc_smax:|mov.f32 %f2, %f1")
         (shfl-max32 "%f2")
-        (u/il (cat "mov.f32 %f3, 0f00000000|setp.eq.f32 %p3, %f2, 0fFF800000|@%p1 bra Lgc_ssum|@%p3 bra Lgc_ssum|"
-                   "setp.eq.f32 %p4, %f1, %f2|sub.rn.f32 %f4, %f1, %f2|selp.f32 %f4, 0f00000000, %f4, %p4|"
-                   "mul.rn.f32 %f4, %f4, 0f3FB8AA3B|ex2.approx.f32 %f3, %f4|Lgc_ssum:|mov.f32 %f6, %f3"))
+        (u/il (cat "mov.f32 %f3, 0f00000000|setp.eq.f32 %p3, %f2, 0fFF800000|@%p1 bra Lgc_ssum|@%p3 bra Lgc_ssum|setp.eq.f32 %p4, %f1, %f2|sub.rn.f32 %f4, %f1, %f2|selp.f32 %f4, 0f00000000, %f4, %p4|mul.rn.f32 %f4, %f4, 0f3FB8AA3B|ex2.approx.f32 %f3, %f4|Lgc_ssum:|mov.f32 %f6, %f3"))
         (shfl-sum32 "%f6")
-        (u/il (cat "@%p1 bra Lgc_tnext|setp.le.f32 %p5, %f6, 0f00000000|or.pred %p5, %p3, %p5|cvt.rn.f32.u32 %f7, %r85|div.rn.f32 %f8, 0f3F800000, %f7|"
-                   "div.rn.f32 %f9, %f3, %f6|selp.f32 %f9, %f8, %f9, %p5|mad.lo.u32 %r9, %r6, %r85, %r5|shl.b32 %r10, %r9, 2|add.u32 %r10, %r94, %r10|"
+        (u/il (cat "@%p1 bra Lgc_tnext|setp.le.f32 %p5, %f6, 0f00000000|or.pred %p5, %p3, %p5|cvt.rn.f32.u32 %f7, %r85|div.rn.f32 %f8, 0f3F800000, %f7|div.rn.f32 %f9, %f3, %f6|selp.f32 %f9, %f8, %f9, %p5|mad.lo.u32 %r9, %r6, %r85, %r5|shl.b32 %r10, %r9, 2|add.u32 %r10, %r94, %r10|"
                    "st.shared.f32 [%r10], %f9|setp.ne.u32 %p6, %r2, 0|@%p6 bra Lgc_tnext|mad.lo.u32 %r7, %r1, %r82, %r6|mad.lo.u32 %r8, %r7, %r85, %r5"))
         (addr "%rd33" "%rd4" "%r8" 4)
         (u/il "st.global.f32 [%rd33], %f9|Lgc_tnext:|add.u32 %r6, %r6, 8|bra Lgc_tlp|Lgc_tdone:|bar.sync 0"))))
@@ -222,14 +214,11 @@
       (cat-lines
         (list
           (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
-          (u/il (cat "mov.u32 %r16, 0|Lgc_velp:|setp.ge.u32 %p10, %r16, %r85|@%p10 bra Lgc_vedone|mad.lo.u32 %r17, %r12, %r85, %r16|"
-                     "shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|ld.shared.f32 %f20, [%r18]|setp.lt.u32 %p11, %r16, %r83|sub.u32 %r19, %r16, %r83|"
-                     "mad.lo.u32 %r20, %r12, %r84, %r83|add.u32 %r20, %r20, %r19|selp.u32 %r21, %r16, %r20, %p11|mad.lo.u32 %r22, %r1, %r86, %r21|"
-                     "mad.lo.u32 %r22, %r22, %r81, %r15"))
+          (u/il (cat "mov.u32 %r16, 0|Lgc_velp:|setp.ge.u32 %p10, %r16, %r85|@%p10 bra Lgc_vedone|mad.lo.u32 %r17, %r12, %r85, %r16|shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|ld.shared.f32 %f20, [%r18]|setp.lt.u32 %p11, %r16, %r83|sub.u32 %r19, %r16, %r83|"
+                     "mad.lo.u32 %r20, %r12, %r84, %r83|add.u32 %r20, %r20, %r19|selp.u32 %r21, %r16, %r20, %p11|mad.lo.u32 %r22, %r1, %r86, %r21|mad.lo.u32 %r22, %r22, %r81, %r15"))
           (addr "%rd32" "%rd2" "%r22" esz)
           (if (eq dt 'f32)
-            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|fma.rn.f32 %f10, %f20, %f21, %f10|"
-                       "fma.rn.f32 %f11, %f20, %f22, %f11|fma.rn.f32 %f12, %f20, %f23, %f12|fma.rn.f32 %f13, %f20, %f24, %f13"))
+            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|fma.rn.f32 %f10, %f20, %f21, %f10|fma.rn.f32 %f11, %f20, %f22, %f11|fma.rn.f32 %f12, %f20, %f23, %f12|fma.rn.f32 %f13, %f20, %f24, %f13"))
             (cat-lines
               (list
                 (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
@@ -254,13 +243,9 @@
   (def- gc-scalar-loop ((dt sym) (lbl str)) -> (list str)
     (cat-lines
       (list
-        (u/il (cat "mov.u32 %r12, 0|" lbl "_t:|setp.ge.u32 %p9, %r12, %r82|@%p9 bra " lbl "_td|mov.f32 %f10, 0f00000000|mov.u32 %r16, 0|" lbl "_e:|setp.ge.u32 %p10, %r16, %r85|@%p10 bra " lbl "_ed|mad.lo.u32 %r17, %r12, %r85, %r16|"
-                   "shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|ld.shared.f32 %f20, [%r18]|setp.lt.u32 %p11, %r16, %r83|"
-                   "sub.u32 %r19, %r16, %r83|mad.lo.u32 %r20, %r12, %r84, %r83|add.u32 %r20, %r20, %r19|"
-                   "selp.u32 %r21, %r16, %r20, %p11|mad.lo.u32 %r22, %r1, %r86, %r21|mad.lo.u32 %r22, %r22, %r81, %r24"))
+        (u/il (cat "mov.u32 %r12, 0|" lbl "_t:|setp.ge.u32 %p9, %r12, %r82|@%p9 bra " lbl "_td|mov.f32 %f10, 0f00000000|mov.u32 %r16, 0|" lbl "_e:|setp.ge.u32 %p10, %r16, %r85|@%p10 bra " lbl "_ed|mad.lo.u32 %r17, %r12, %r85, %r16|shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|ld.shared.f32 %f20, [%r18]|setp.lt.u32 %p11, %r16, %r83|sub.u32 %r19, %r16, %r83|mad.lo.u32 %r20, %r12, %r84, %r83|add.u32 %r20, %r20, %r19|selp.u32 %r21, %r16, %r20, %p11|mad.lo.u32 %r22, %r1, %r86, %r21|mad.lo.u32 %r22, %r22, %r81, %r24"))
         (ld-elem dt "%f21" "%rd2" "%r22")
-        (u/il (cat "fma.rn.f32 %f10, %f20, %f21, %f10|add.u32 %r16, %r16, 1|bra " lbl "_e|" lbl "_ed:|"
-                   "mad.lo.u32 %r23, %r12, %r80, %r1|mad.lo.u32 %r23, %r23, %r81, %r24"))
+        (u/il (cat "fma.rn.f32 %f10, %f20, %f21, %f10|add.u32 %r16, %r16, 1|bra " lbl "_e|" lbl "_ed:|mad.lo.u32 %r23, %r12, %r80, %r1|mad.lo.u32 %r23, %r23, %r81, %r24"))
         (st-elem dt "%rd3" "%r23" "%f10")
         (u/il (cat "add.u32 %r12, %r12, 1|bra " lbl "_t|" lbl "_td:")))))
 
@@ -273,10 +258,7 @@
            ;; %rd1=gate_logits, %rd2=expert_out, %rd3=y_out, %rd4=probs_out
            ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; derived: %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r80,%r82,%r85|%rd21:%r80,%r86,%r81|%rd22:%r82,%r80,%r81|%rd23:%r80,%r82,%r85"))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|"
-                                       "setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|"
-                                       "cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|"
-                                       "mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r80"))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r80"))
                           (list (gridy-exact-chk "%r81" vw) (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask) (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3)))))
       (cat-lines
         (list
@@ -286,9 +268,7 @@
           (guard needs extra)
           (nonnull-params ps)
           (gc-softmax-stage dt)
-          (u/il (cat "mad.lo.u32 %r14, %r2, 256, %r3|and.b32 %r15, %r81, " (str vmask) "|setp.ne.u32 %p7, %r15, 0|@%p7 bra Lgc_sc1|mul.lo.u32 %r15, %r14, " (str vw) "|setp.ge.u32 %p8, %r15, %r81|@%p8 bra Lgc_end|"
-                     "or.b64 %rd30, %rd2, %rd3|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p8, %rd30, 0|@%p8 bra Lgc_un|"
-                     "mov.u32 %r12, 0|Lgc_vt:|setp.ge.u32 %p9, %r12, %r82|@%p9 bra Lgc_end"))
+          (u/il (cat "mad.lo.u32 %r14, %r2, 256, %r3|and.b32 %r15, %r81, " (str vmask) "|setp.ne.u32 %p7, %r15, 0|@%p7 bra Lgc_sc1|mul.lo.u32 %r15, %r14, " (str vw) "|setp.ge.u32 %p8, %r15, %r81|@%p8 bra Lgc_end|or.b64 %rd30, %rd2, %rd3|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p8, %rd30, 0|@%p8 bra Lgc_un|mov.u32 %r12, 0|Lgc_vt:|setp.ge.u32 %p9, %r12, %r82|@%p9 bra Lgc_end"))
           (gc-vec-task-body dt)
           (u/il (cat "add.u32 %r12, %r12, 1|bra Lgc_vt|Lgc_un:|mov.u32 %r25, 0|Lgc_unlp:|setp.ge.u32 %p12, %r25, " (str vw) "|@%p12 bra Lgc_end|add.u32 %r24, %r15, %r25"))
           (gc-scalar-loop dt "Lgc_u")
@@ -317,11 +297,8 @@
   ;; BCE handles finite logits up to +-1e4 without overflow; +-Inf logits produce NaN in max(x,0)-x*y.
   (def- mt-loss-elem-body ((lk sym)) -> (list str)
     (if (eq lk 'bce)
-      (u/il (cat "abs.f32 %f8, %f1|neg.f32 %f8, %f8|mul.rn.f32 %f8, %f8, 0f3FB8AA3B|ex2.approx.f32 %f8, %f8|add.rn.f32 %f9, %f8, 0f3F800000|"
-                 "lg2.approx.f32 %f9, %f9|mul.rn.f32 %f9, %f9, 0f3F317218|max.f32 %f10, %f1, 0f00000000|mul.rn.f32 %f11, %f1, %f2|"
-                 "sub.rn.f32 %f10, %f10, %f11|add.rn.f32 %f3, %f10, %f9|mul.rn.f32 %f3, %f3, %f7|add.rn.f32 %f12, %f8, 0f3F800000|"
-                 "rcp.rn.f32 %f12, %f12|mul.rn.f32 %f13, %f8, %f12|setp.ge.f32 %p2, %f1, 0f00000000|selp.f32 %f12, %f12, %f13, %p2|"
-                 "sub.rn.f32 %f4, %f12, %f2|mul.rn.f32 %f4, %f4, %f7"))
+      (u/il (cat "abs.f32 %f8, %f1|neg.f32 %f8, %f8|mul.rn.f32 %f8, %f8, 0f3FB8AA3B|ex2.approx.f32 %f8, %f8|add.rn.f32 %f9, %f8, 0f3F800000|lg2.approx.f32 %f9, %f9|mul.rn.f32 %f9, %f9, 0f3F317218|max.f32 %f10, %f1, 0f00000000|mul.rn.f32 %f11, %f1, %f2|sub.rn.f32 %f10, %f10, %f11|add.rn.f32 %f3, %f10, %f9|mul.rn.f32 %f3, %f3, %f7|add.rn.f32 %f12, %f8, 0f3F800000|"
+                 "rcp.rn.f32 %f12, %f12|mul.rn.f32 %f13, %f8, %f12|setp.ge.f32 %p2, %f1, 0f00000000|selp.f32 %f12, %f12, %f13, %p2|sub.rn.f32 %f4, %f12, %f2|mul.rn.f32 %f4, %f4, %f7"))
       (u/il "sub.rn.f32 %f8, %f1, %f2|mul.rn.f32 %f3, %f8, %f8|mul.rn.f32 %f3, %f3, %f7|mul.rn.f32 %f4, %f8, 0f40000000|mul.rn.f32 %f4, %f4, %f7")))
 
   ;; Emits the PTX entry lines for mmoe-mt-loss-bwd.
@@ -332,9 +309,7 @@
            (ps (u/ps "s:logits|s:targets|s:task_w|s:dlogit|s:partials|u32:T|u32:B"))
            ;; %rd1=logits, %rd2=targets, %rd3=task_w, %rd4=dlogit, %rd5=partials; %r80=T, %r81=B
            (needs (u/nds "%rd20:%r80,%r81|%rd21:%r80,%r81|%rd22:%r80|%rd23:%r80,%r81"))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 16|setp.eq.u32 %p29, %r81, 0|"
-                                       "mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1|"
-                                       "mul.wide.u32 %rd30, %r80, %r81;add.u64 %rd30, %rd30, 255;shr.u64 %rd30, %rd30, 8;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30|"
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 16|setp.eq.u32 %p29, %r81, 0|mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1|mul.wide.u32 %rd30, %r80, %r81;add.u64 %rd30, %rd30, 255;shr.u64 %rd30, %rd30, 8;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30|"
                                        "mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd30, %r91;setp.lt.u64 %p29, %rd24, %rd30"))
                           (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" 3) (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask) (ptr-align-chk "%rd5" 3)))))
       (cat-lines
@@ -343,8 +318,7 @@
           (load-params ps 1 80)
           (guard needs extra)
           (nonnull-params ps)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|mad.lo.u32 %r4, %r1, 256, %r3|mul.lo.u32 %r5, %r80, %r81|"
-                     "mov.f32 %f0, 0f00000000|setp.ge.u32 %p0, %r4, %r5|@%p0 bra Lml_red|div.u32 %r6, %r4, %r81"))
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|mad.lo.u32 %r4, %r1, 256, %r3|mul.lo.u32 %r5, %r80, %r81|mov.f32 %f0, 0f00000000|setp.ge.u32 %p0, %r4, %r5|@%p0 bra Lml_red|div.u32 %r6, %r4, %r81"))
           (ld-elem dt "%f1" "%rd1" "%r4")
           (addr "%rd32" "%rd2" "%r4" 4)
           (addr "%rd33" "%rd3" "%r6" 4)
@@ -378,8 +352,7 @@
     (let* ((ps (list '(s . "partials") '(s . "loss_out") '(u32 . "N")))
            ;; %rd1=partials, %rd2=loss_out; %r80=N
            (needs (list '("%rd20" "%r80") '("%rd21" "1")))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 4294967040|"
-                                       "mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, 1|mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1"))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 4294967040|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, 1|mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1"))
                           (list (ptr-align-chk "%rd1" 3) (ptr-align-chk "%rd2" 3)))))
       (cat-lines
         (list
@@ -416,14 +389,12 @@
       (cat-lines
         (list
           (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
-          (u/il (cat "setp.ge.u32 %p2, %r5, %r83|@%p2 bra Lbe_vspec|mov.u32 %r16, 0|Lbe_vtlp:|setp.ge.u32 %p3, %r16, %r82|"
-                     "@%p3 bra Lbe_vst|mad.lo.u32 %r17, %r4, %r82, %r16|mad.lo.u32 %r17, %r17, %r85, %r5"))
+          (u/il (cat "setp.ge.u32 %p2, %r5, %r83|@%p2 bra Lbe_vspec|mov.u32 %r16, 0|Lbe_vtlp:|setp.ge.u32 %p3, %r16, %r82|@%p3 bra Lbe_vst|mad.lo.u32 %r17, %r4, %r82, %r16|mad.lo.u32 %r17, %r17, %r85, %r5"))
           (addr "%rd32" "%rd2" "%r17" 4)
           (u/il "ld.global.nc.f32 %f20, [%rd32]|mad.lo.u32 %r18, %r16, %r80, %r4|mad.lo.u32 %r18, %r18, %r81, %r15")
           (addr "%rd32" "%rd1" "%r18" esz)
           (if (eq dt 'f32)
-            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|fma.rn.f32 %f10, %f20, %f21, %f10|"
-                       "fma.rn.f32 %f11, %f20, %f22, %f11|fma.rn.f32 %f12, %f20, %f23, %f12|fma.rn.f32 %f13, %f20, %f24, %f13"))
+            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|fma.rn.f32 %f10, %f20, %f21, %f10|fma.rn.f32 %f11, %f20, %f22, %f11|fma.rn.f32 %f12, %f20, %f23, %f12|fma.rn.f32 %f13, %f20, %f24, %f13"))
             (cat-lines
               (list
                 (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
@@ -433,14 +404,12 @@
                                  (a1 (rg "f" (fx+ 11 (fx* 2 i)))))
                              (append (unpack2 dt "%f21" "%f22" br)
                                      (u/il (cat "fma.rn.f32 " a0 ", %f20, %f21, " a0 "|fma.rn.f32 " a1 ", %f20, %f22, " a1)))))))))
-          (u/il (cat "add.u32 %r16, %r16, 1|bra Lbe_vtlp|Lbe_vspec:|sub.u32 %r19, %r5, %r83|div.u32 %r20, %r19, %r84|rem.u32 %r21, %r19, %r84|"
-                     "add.u32 %r21, %r21, %r83|mad.lo.u32 %r17, %r4, %r82, %r20|mad.lo.u32 %r17, %r17, %r85, %r21"))
+          (u/il (cat "add.u32 %r16, %r16, 1|bra Lbe_vtlp|Lbe_vspec:|sub.u32 %r19, %r5, %r83|div.u32 %r20, %r19, %r84|rem.u32 %r21, %r19, %r84|add.u32 %r21, %r21, %r83|mad.lo.u32 %r17, %r4, %r82, %r20|mad.lo.u32 %r17, %r17, %r85, %r21"))
           (addr "%rd32" "%rd2" "%r17" 4)
           (u/il "ld.global.nc.f32 %f20, [%rd32]|mad.lo.u32 %r18, %r20, %r80, %r4|mad.lo.u32 %r18, %r18, %r81, %r15")
           (addr "%rd32" "%rd1" "%r18" esz)
           (if (eq dt 'f32)
-            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|mul.rn.f32 %f10, %f20, %f21|"
-                       "mul.rn.f32 %f11, %f20, %f22|mul.rn.f32 %f12, %f20, %f23|mul.rn.f32 %f13, %f20, %f24"))
+            (u/il (cat "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]|mul.rn.f32 %f10, %f20, %f21|mul.rn.f32 %f11, %f20, %f22|mul.rn.f32 %f12, %f20, %f23|mul.rn.f32 %f13, %f20, %f24"))
             (cat-lines
               (list
                 (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
@@ -469,8 +438,7 @@
         (addr "%rd32" "%rd2" "%r17" 4)
         (u/il "ld.global.nc.f32 %f20, [%rd32]|mad.lo.u32 %r18, %r16, %r80, %r4|mad.lo.u32 %r18, %r18, %r81, %r24")
         (ld-elem dt "%f21" "%rd1" "%r18")
-        (u/il (cat "fma.rn.f32 %f10, %f20, %f21, %f10|add.u32 %r16, %r16, 1|bra " lbl "_t|" lbl "_sp:|sub.u32 %r19, %r5, %r83|div.u32 %r20, %r19, %r84|"
-                   "rem.u32 %r21, %r19, %r84|add.u32 %r21, %r21, %r83|mad.lo.u32 %r17, %r4, %r82, %r20|mad.lo.u32 %r17, %r17, %r85, %r21"))
+        (u/il (cat "fma.rn.f32 %f10, %f20, %f21, %f10|add.u32 %r16, %r16, 1|bra " lbl "_t|" lbl "_sp:|sub.u32 %r19, %r5, %r83|div.u32 %r20, %r19, %r84|rem.u32 %r21, %r19, %r84|add.u32 %r21, %r21, %r83|mad.lo.u32 %r17, %r4, %r82, %r20|mad.lo.u32 %r17, %r17, %r85, %r21"))
         (addr "%rd32" "%rd2" "%r17" 4)
         (u/il "ld.global.nc.f32 %f20, [%rd32]|mad.lo.u32 %r18, %r20, %r80, %r4|mad.lo.u32 %r18, %r18, %r81, %r24")
         (ld-elem dt "%f21" "%rd1" "%r18")
@@ -485,10 +453,7 @@
            ;; %rd1=dy, %rd2=probs, %rd3=d_expert_out
            ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r82,%r80,%r81|%rd21:%r80,%r82,%r85|%rd22:%r80,%r86,%r81"))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|"
-                                       "setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|"
-                                       "cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|"
-                                       "mul.wide.u32 %rd30, %r80, %r86;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30"))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|mul.wide.u32 %rd30, %r80, %r86;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30"))
                           (list (gridy-exact-chk "%r81" vw) (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" 3) (ptr-align-chk "%rd3" amask)))))
       (cat-lines
         (list
@@ -497,9 +462,7 @@
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
           (nonnull-params ps)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|div.u32 %r4, %r1, %r86|rem.u32 %r5, %r1, %r86|"
-                     "mad.lo.u32 %r14, %r2, 256, %r3|and.b32 %r15, %r81, " (str vmask) "|setp.ne.u32 %p7, %r15, 0|@%p7 bra Lbe_sc1|mul.lo.u32 %r15, %r14, " (str vw) "|setp.ge.u32 %p8, %r15, %r81|@%p8 bra Lbe_end|or.b64 %rd30, %rd1, %rd3|"
-                     "and.b64 %rd30, %rd30, 15|setp.ne.u64 %p8, %rd30, 0|@%p8 bra Lbe_un"))
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|div.u32 %r4, %r1, %r86|rem.u32 %r5, %r1, %r86|mad.lo.u32 %r14, %r2, 256, %r3|and.b32 %r15, %r81, " (str vmask) "|setp.ne.u32 %p7, %r15, 0|@%p7 bra Lbe_sc1|mul.lo.u32 %r15, %r14, " (str vw) "|setp.ge.u32 %p8, %r15, %r81|@%p8 bra Lbe_end|or.b64 %rd30, %rd1, %rd3|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p8, %rd30, 0|@%p8 bra Lbe_un"))
           (bwd-exp-vec-body dt)
           (u/il (cat "bra Lbe_end|Lbe_un:|mov.u32 %r25, 0|Lbe_unlp:|setp.ge.u32 %p12, %r25, " (str vw) "|@%p12 bra Lbe_end|add.u32 %r24, %r15, %r25"))
           (bwd-exp-scalar-body dt "Lbe_u")
@@ -531,11 +494,8 @@
            ;; %rd1=dy, %rd2=expert_out, %rd3=probs, %rd4=d_gate_logits
            ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r82,%r80,%r81|%rd21:%r80,%r86,%r81|%rd22:%r80,%r82,%r85|%rd23:%r80,%r82,%r85"))
-           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|"
-                                       "setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|"
-                                       "cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|"
-                                       "mul.wide.u32 %rd30, %r80, %r82;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30|"
-                                       "mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1"))
+           (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|"
+                                       "mul.wide.u32 %rd30, %r80, %r82;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30|mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1"))
                           (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask) (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask)))))
       (cat-lines
         (list
@@ -544,22 +504,16 @@
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
           (nonnull-params ps)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|div.u32 %r4, %r1, %r82|rem.u32 %r5, %r1, %r82|mad.lo.u32 %r6, %r5, %r80, %r4|"
-                     "mul.lo.u32 %r6, %r6, %r81|mov.u32 %r16, 0|Lbg_elp:|setp.ge.u32 %p0, %r16, %r85|@%p0 bra Lbg_edone|setp.lt.u32 %p1, %r16, %r83|"
-                     "sub.u32 %r17, %r16, %r83|mad.lo.u32 %r18, %r5, %r84, %r83|add.u32 %r18, %r18, %r17|selp.u32 %r19, %r16, %r18, %p1|"
-                     "mad.lo.u32 %r20, %r4, %r86, %r19|mul.lo.u32 %r20, %r20, %r81|mov.f32 %f0, 0f00000000|mov.u32 %r21, %r3|Lbg_dlp:|"
-                     "setp.ge.u32 %p2, %r21, %r81|@%p2 bra Lbg_ddone|add.u32 %r22, %r6, %r21|add.u32 %r23, %r20, %r21"))
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|div.u32 %r4, %r1, %r82|rem.u32 %r5, %r1, %r82|mad.lo.u32 %r6, %r5, %r80, %r4|mul.lo.u32 %r6, %r6, %r81|mov.u32 %r16, 0|Lbg_elp:|setp.ge.u32 %p0, %r16, %r85|@%p0 bra Lbg_edone|setp.lt.u32 %p1, %r16, %r83|"
+                     "sub.u32 %r17, %r16, %r83|mad.lo.u32 %r18, %r5, %r84, %r83|add.u32 %r18, %r18, %r17|selp.u32 %r19, %r16, %r18, %p1|mad.lo.u32 %r20, %r4, %r86, %r19|mul.lo.u32 %r20, %r20, %r81|mov.f32 %f0, 0f00000000|mov.u32 %r21, %r3|Lbg_dlp:|setp.ge.u32 %p2, %r21, %r81|@%p2 bra Lbg_ddone|add.u32 %r22, %r6, %r21|add.u32 %r23, %r20, %r21"))
           (ld-elem dt "%f1" "%rd1" "%r22")
           (ld-elem dt "%f2" "%rd2" "%r23")
           (u/il "fma.rn.f32 %f0, %f1, %f2, %f0|add.u32 %r21, %r21, 256|bra Lbg_dlp|Lbg_ddone:")
           (block-sum256 "Lbg")
-          (u/il (cat "setp.ne.u32 %p7, %r3, 0|@%p7 bra Lbg_enext|shl.b32 %r24, %r16, 2|add.u32 %r24, %r94, %r24|"
-                     "st.shared.f32 [%r24+32], %f5|Lbg_enext:|bar.sync 0|add.u32 %r16, %r16, 1|bra Lbg_elp|Lbg_edone:|"
-                     "setp.ge.u32 %p8, %r3, 32|@%p8 bra Lbg_end|mov.f32 %f6, 0f00000000|mov.f32 %f7, 0f00000000|"
+          (u/il (cat "setp.ne.u32 %p7, %r3, 0|@%p7 bra Lbg_enext|shl.b32 %r24, %r16, 2|add.u32 %r24, %r94, %r24|st.shared.f32 [%r24+32], %f5|Lbg_enext:|bar.sync 0|add.u32 %r16, %r16, 1|bra Lbg_elp|Lbg_edone:|setp.ge.u32 %p8, %r3, 32|@%p8 bra Lbg_end|mov.f32 %f6, 0f00000000|mov.f32 %f7, 0f00000000|"
                      "mov.f32 %f8, 0f00000000|setp.ge.u32 %p9, %r3, %r85|@%p9 bra Lbg_jred|mad.lo.u32 %r25, %r1, %r85, %r3"))
           (addr "%rd32" "%rd3" "%r25" 4)
-          (u/il (cat "ld.global.nc.f32 %f7, [%rd32]|shl.b32 %r24, %r3, 2|add.u32 %r24, %r94, %r24|"
-                     "ld.shared.f32 %f8, [%r24+32]|mul.rn.f32 %f6, %f7, %f8|Lbg_jred:"))
+          (u/il (cat "ld.global.nc.f32 %f7, [%rd32]|shl.b32 %r24, %r3, 2|add.u32 %r24, %r94, %r24|ld.shared.f32 %f8, [%r24+32]|mul.rn.f32 %f6, %f7, %f8|Lbg_jred:"))
           (shfl-sum32 "%f6")
           (u/il "@%p9 bra Lbg_end|sub.rn.f32 %f9, %f8, %f6|mul.rn.f32 %f9, %f7, %f9")
           (st-elem dt "%rd4" "%r25" "%f9")
@@ -645,9 +599,7 @@
           (load-params ps 1 80)
           (guard needs extra)
           (nonnull-params ps)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|and.b32 %r4, %r80, " (str vmask) "|setp.ne.u32 %p0, %r4, 0|@%p0 bra Lrb_sc1|mul.lo.u32 %r5, %r3, " (str vw) "|setp.ge.u32 %p1, %r5, %r80|"
-                     "@%p1 bra Lrb_end|or.b64 %rd30, %rd1, %rd2|or.b64 %rd30, %rd30, %rd3|and.b64 %rd30, %rd30, 15|"
-                     "setp.ne.u64 %p2, %rd30, 0|@%p2 bra Lrb_un"))
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|and.b32 %r4, %r80, " (str vmask) "|setp.ne.u32 %p0, %r4, 0|@%p0 bra Lrb_sc1|mul.lo.u32 %r5, %r3, " (str vw) "|setp.ge.u32 %p1, %r5, %r80|@%p1 bra Lrb_end|or.b64 %rd30, %rd1, %rd2|or.b64 %rd30, %rd30, %rd3|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p2, %rd30, 0|@%p2 bra Lrb_un"))
           (addr "%rd32" "%rd1" "%r5" esz)
           (addr "%rd34" "%rd2" "%r5" esz)
           (addr "%rd33" "%rd3" "%r5" esz)

@@ -117,8 +117,7 @@
   ;; Emit fail-closed 1D blockDim check (bx, 1, 1) initializing %p1.
   (def- chk-ntid-1d ((bx i64)) -> (list str)
     (list (cat "  mov.u32 %r0, %ntid.x;\n  setp.ne.u32 %p1, %r0, " (str bx)
-               ";\n  mov.u32 %r0, %ntid.y;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;\n"
-               "  mov.u32 %r0, %ntid.z;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;")))
+               ";\n  mov.u32 %r0, %ntid.y;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;\n  mov.u32 %r0, %ntid.z;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;")))
 
   ;; Emit non-null and alignment checks for a list of (preg . mask) pairs folded into %p1 in one strbuf pass.
   (def- push-ptrs-al! ((sb !strbuf) (ps (list (pair str i64))) (tmp-rd str) (first bool)) -> !strbuf
@@ -168,71 +167,34 @@
   ;; Prologue guards and target-leaf resolution for alien_gbdt_lw_hist_leaf_u8.
   (def- hist-leaf-prologue () -> (list str)
     (append
-      (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd11, [p_qmat_len]|ld.param.u64 %rd2, [p_gh]|"
-                 "cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd12, [p_gh_len]|ld.param.u64 %rd3, [p_lid]|cvta.to.global.u64 %rd3, %rd3|"
-                 "ld.param.u64 %rd13, [p_lid_len]|ld.param.u64 %rd4, [p_tlb]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd14, [p_tlb_len]|"
-                 "ld.param.u64 %rd5, [p_hist]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd15, [p_hist_len]|ld.param.u64 %rd6, [p_cm]|"
-                 "cvta.to.global.u64 %rd6, %rd6|ld.param.u64 %rd16, [p_cm_len]|ld.param.u32 %r10, [p_nr]|ld.param.u32 %r11, [p_nw]|"
-                 "ld.param.u32 %r12, [p_nf]|ld.param.u32 %r13, [p_nb]|ld.param.u32 %r14, [p_nt]|ld.param.u32 %r15, [p_mode]"))
+      (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd11, [p_qmat_len]|ld.param.u64 %rd2, [p_gh]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd12, [p_gh_len]|ld.param.u64 %rd3, [p_lid]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd13, [p_lid_len]|ld.param.u64 %rd4, [p_tlb]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd14, [p_tlb_len]|ld.param.u64 %rd5, [p_hist]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd15, [p_hist_len]|ld.param.u64 %rd6, [p_cm]|"
+                 "cvta.to.global.u64 %rd6, %rd6|ld.param.u64 %rd16, [p_cm_len]|ld.param.u32 %r10, [p_nr]|ld.param.u32 %r11, [p_nw]|ld.param.u32 %r12, [p_nf]|ld.param.u32 %r13, [p_nb]|ld.param.u32 %r14, [p_nt]|ld.param.u32 %r15, [p_mode]"))
       (chk-ntid-1d 256)
-      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|"
-                 "shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r12, 0|or.pred %p1, %p1, %p2|"
-                 "setp.gt.u32 %p2, %r12, 65535|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r13, 2|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 128|"
-                 "or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r14, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r14, 4096|or.pred %p1, %p1, %p2|"
-                 "setp.gt.u32 %p2, %r15, 163|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.x|setp.ne.u32 %p2, %r0, %r12|or.pred %p1, %p1, %p2|"
-                 "mov.u32 %r0, %nctaid.y|setp.ne.u32 %p2, %r0, %r14|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|"
-                 "or.pred %p1, %p1, %p2|mul.wide.u32 %rd20, %r12, %r11|setp.lt.u64 %p2, %rd11, %rd20|or.pred %p1, %p1, %p2|mul.wide.u32 %rd20, %r10, 2|"
-                 "setp.lt.u64 %p2, %rd12, %rd20|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd20, %r10|setp.lt.u64 %p2, %rd13, %rd20|or.pred %p1, %p1, %p2|"
-                 "setp.lt.u64 %p2, %rd14, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd20, %r12|setp.lt.u64 %p2, %rd16, %rd20|or.pred %p1, %p1, %p2|"
-                 "mul.wide.u32 %rd20, %r12, %r13|shl.b64 %rd20, %rd20, 2|setp.lt.u64 %p2, %rd15, %rd20|or.pred %p1, %p1, %p2"))
+      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r12, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r12, 65535|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r13, 2|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 128|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r14, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r14, 4096|or.pred %p1, %p1, %p2|"
+                 "setp.gt.u32 %p2, %r15, 163|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.x|setp.ne.u32 %p2, %r0, %r12|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.y|setp.ne.u32 %p2, %r0, %r14|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mul.wide.u32 %rd20, %r12, %r11|setp.lt.u64 %p2, %rd11, %rd20|or.pred %p1, %p1, %p2|mul.wide.u32 %rd20, %r10, 2|setp.lt.u64 %p2, %rd12, %rd20|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd20, %r10|setp.lt.u64 %p2, %rd13, %rd20|or.pred %p1, %p1, %p2|"
+                 "setp.lt.u64 %p2, %rd14, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd20, %r12|setp.lt.u64 %p2, %rd16, %rd20|or.pred %p1, %p1, %p2|mul.wide.u32 %rd20, %r12, %r13|shl.b64 %rd20, %rd20, 2|setp.lt.u64 %p2, %rd15, %rd20|or.pred %p1, %p1, %p2"))
       (chk-ptrs-al (list (cons "%rd1" 3) (cons "%rd2" 7) (cons "%rd3" 3)
                          (cons "%rd4" 3) (cons "%rd5" 7) (cons "%rd6" 3)) "%rd20")
-      (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|mov.u32 %r16, 0|setp.eq.u32 %p2, %r15, 0|@%p2 bra L_HL_MOK|"
-                 "ld.global.nc.u32 %r34, [%rd4]|setp.ge.u32 %p3, %r34, 64|@%p3 bra L_HL_RET|setp.ge.u32 %p2, %r15, 100|sub.u32 %r33, %r15, 100|"
-                 "selp.u32 %r16, %r33, %r34, %p2|setp.ge.u32 %p3, %r16, 64|@%p3 bra L_HL_RET|L_HL_MOK:|add.u32 %r0, %r16, 1|mul.lo.u32 %r0, %r0, %r12|"
-                 "mul.wide.u32 %rd20, %r0, %r13|shl.b64 %rd20, %rd20, 2|setp.lt.u64 %p1, %rd15, %rd20|@%p1 trap|mul.wide.u32 %rd21, %r1, 4|"
-                 "add.u64 %rd21, %rd6, %rd21|ld.global.nc.u32 %r4, [%rd21]|setp.eq.u32 %p1, %r4, 0|@%p1 bra L_HL_RET|and.b64 %rd20, %rd3, 15|"
-                 "setp.eq.u64 %p7, %rd20, 0"))))
+      (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|mov.u32 %r16, 0|setp.eq.u32 %p2, %r15, 0|@%p2 bra L_HL_MOK|ld.global.nc.u32 %r34, [%rd4]|setp.ge.u32 %p3, %r34, 64|@%p3 bra L_HL_RET|setp.ge.u32 %p2, %r15, 100|sub.u32 %r33, %r15, 100|selp.u32 %r16, %r33, %r34, %p2|setp.ge.u32 %p3, %r16, 64|@%p3 bra L_HL_RET|L_HL_MOK:|add.u32 %r0, %r16, 1|mul.lo.u32 %r0, %r0, %r12|"
+                 "mul.wide.u32 %rd20, %r0, %r13|shl.b64 %rd20, %rd20, 2|setp.lt.u64 %p1, %rd15, %rd20|@%p1 trap|mul.wide.u32 %rd21, %r1, 4|add.u64 %rd21, %rd6, %rd21|ld.global.nc.u32 %r4, [%rd21]|setp.eq.u32 %p1, %r4, 0|@%p1 bra L_HL_RET|and.b64 %rd20, %rd3, 15|setp.eq.u64 %p7, %rd20, 0"))))
 
   (def gbdt-lw-hist-leaf-ptx-for ((arch str)) -> str
     (let ((_ (check-arch! "gbdt-lw-hist-leaf-ptx-for" arch)))
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-hist-leaf-name) "(")
-                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_gh, .param .u64 p_gh_len,|"
-                           "  .param .u64 p_lid, .param .u64 p_lid_len,|  .param .u64 p_tlb, .param .u64 p_tlb_len,|"
-                           "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_cm, .param .u64 p_cm_len,|"
-                           "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_nf,|  .param .u32 p_nb, .param .u32 p_nt, .param .u32 p_mode)|"
-                           ".maxntid 256, 1, 1|{|  .reg .pred %p<16>;|  .reg .b32 %r<48>;|  .reg .b64 %rd<36>;|  .shared .align 16 .b8 smem_h[32768];")))
+                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_gh, .param .u64 p_gh_len,|  .param .u64 p_lid, .param .u64 p_lid_len,|  .param .u64 p_tlb, .param .u64 p_tlb_len,|  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_cm, .param .u64 p_cm_len,|  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_nf,|  .param .u32 p_nb, .param .u32 p_nt, .param .u32 p_mode)|.maxntid 256, 1, 1|{|  .reg .pred %p<16>;|  .reg .b32 %r<48>;|  .reg .b64 %rd<36>;|  .shared .align 16 .b8 smem_h[32768];")))
           (hist-leaf-prologue)
-          (u/il (cat "shl.b32 %r5, %r13, 3|setp.le.u32 %p1, %r5, 2048|shl.b32 %r6, %r13, 2|setp.le.u32 %p2, %r6, 2048|selp.u32 %r7, 4, 2, %p2|"
-                     "selp.u32 %r7, 8, %r7, %p1|shr.u32 %r8, %r3, 5|sub.u32 %r9, %r7, 1|and.b32 %r17, %r8, %r9|mul.lo.u32 %r40, %r7, %r13|"
-                     "sub.u32 %r18, %r13, 1|mov.u64 %rd20, smem_h|mov.u32 %r35, %r3|L_HL_Z:|setp.ge.u32 %p1, %r35, %r40|@%p1 bra L_HL_ZDONE|"
-                     "shl.b32 %r36, %r35, 4|cvt.u64.u32 %rd22, %r36|add.u64 %rd22, %rd20, %rd22|st.shared.u64 [%rd22], 0|st.shared.u64 [%rd22+8], 0|"
-                     "add.u32 %r35, %r35, 256|bra L_HL_Z|L_HL_ZDONE:|bar.sync 0|add.u32 %r36, %r11, %r14|sub.u32 %r36, %r36, 1|"
-                     "div.u32 %r36, %r36, %r14|mul.lo.u32 %r37, %r2, %r36|add.u32 %r38, %r37, %r36|min.u32 %r38, %r38, %r11|"
-                     "mul.wide.u32 %rd23, %r1, %r11|shl.b64 %rd23, %rd23, 2|add.u64 %rd23, %rd1, %rd23|add.u32 %r39, %r37, %r3|L_HL_W:|"
-                     "setp.ge.u32 %p1, %r39, %r38|@%p1 bra L_HL_WDONE|shl.b32 %r19, %r39, 2|setp.eq.u32 %p1, %r15, 0|@%p1 bra L_HL_LOADQ|"
-                     "mov.u32 %r20, 99|mov.u32 %r21, 99|mov.u32 %r22, 99|mov.u32 %r23, 99|mul.wide.u32 %rd24, %r19, 4|add.u64 %rd24, %rd3, %rd24|"
-                     "add.u32 %r28, %r19, 4|setp.le.u32 %p2, %r28, %r10|and.pred %p2, %p2, %p7|@!%p2 bra L_HL_TAIL_LID|"
-                     "ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd24]|bra L_HL_CHK_LID|L_HL_TAIL_LID:|setp.lt.u32 %p3, %r19, %r10|"
-                     "@%p3 ld.global.nc.u32 %r20, [%rd24]|add.u32 %r28, %r19, 1|setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r21, [%rd24+4]|"
-                     "add.u32 %r28, %r19, 2|setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r22, [%rd24+8]|add.u32 %r28, %r19, 3|"
-                     "setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r23, [%rd24+12]|L_HL_CHK_LID:|setp.eq.u32 %p4, %r20, %r16|"
-                     "setp.eq.u32 %p5, %r21, %r16|or.pred %p4, %p4, %p5|setp.eq.u32 %p5, %r22, %r16|or.pred %p4, %p4, %p5|setp.eq.u32 %p5, %r23, %r16|"
-                     "or.pred %p4, %p4, %p5|@!%p4 bra L_HL_WNEXT|L_HL_LOADQ:|mul.wide.u32 %rd24, %r39, 4|add.u64 %rd24, %rd23, %rd24|"
-                     "ld.global.nc.u32 %r24, [%rd24]"))
+          (u/il (cat "shl.b32 %r5, %r13, 3|setp.le.u32 %p1, %r5, 2048|shl.b32 %r6, %r13, 2|setp.le.u32 %p2, %r6, 2048|selp.u32 %r7, 4, 2, %p2|selp.u32 %r7, 8, %r7, %p1|shr.u32 %r8, %r3, 5|sub.u32 %r9, %r7, 1|and.b32 %r17, %r8, %r9|mul.lo.u32 %r40, %r7, %r13|sub.u32 %r18, %r13, 1|mov.u64 %rd20, smem_h|mov.u32 %r35, %r3|L_HL_Z:|setp.ge.u32 %p1, %r35, %r40|@%p1 bra L_HL_ZDONE|shl.b32 %r36, %r35, 4|cvt.u64.u32 %rd22, %r36|add.u64 %rd22, %rd20, %rd22|st.shared.u64 [%rd22], 0|st.shared.u64 [%rd22+8], 0|"
+                     "add.u32 %r35, %r35, 256|bra L_HL_Z|L_HL_ZDONE:|bar.sync 0|add.u32 %r36, %r11, %r14|sub.u32 %r36, %r36, 1|div.u32 %r36, %r36, %r14|mul.lo.u32 %r37, %r2, %r36|add.u32 %r38, %r37, %r36|min.u32 %r38, %r38, %r11|mul.wide.u32 %rd23, %r1, %r11|shl.b64 %rd23, %rd23, 2|add.u64 %rd23, %rd1, %rd23|add.u32 %r39, %r37, %r3|L_HL_W:|setp.ge.u32 %p1, %r39, %r38|@%p1 bra L_HL_WDONE|shl.b32 %r19, %r39, 2|setp.eq.u32 %p1, %r15, 0|@%p1 bra L_HL_LOADQ|"
+                     "mov.u32 %r20, 99|mov.u32 %r21, 99|mov.u32 %r22, 99|mov.u32 %r23, 99|mul.wide.u32 %rd24, %r19, 4|add.u64 %rd24, %rd3, %rd24|add.u32 %r28, %r19, 4|setp.le.u32 %p2, %r28, %r10|and.pred %p2, %p2, %p7|@!%p2 bra L_HL_TAIL_LID|ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd24]|bra L_HL_CHK_LID|L_HL_TAIL_LID:|setp.lt.u32 %p3, %r19, %r10|@%p3 ld.global.nc.u32 %r20, [%rd24]|add.u32 %r28, %r19, 1|setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r21, [%rd24+4]|"
+                     "add.u32 %r28, %r19, 2|setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r22, [%rd24+8]|add.u32 %r28, %r19, 3|setp.lt.u32 %p3, %r28, %r10|@%p3 ld.global.nc.u32 %r23, [%rd24+12]|L_HL_CHK_LID:|setp.eq.u32 %p4, %r20, %r16|setp.eq.u32 %p5, %r21, %r16|or.pred %p4, %p4, %p5|setp.eq.u32 %p5, %r22, %r16|or.pred %p4, %p4, %p5|setp.eq.u32 %p5, %r23, %r16|or.pred %p4, %p4, %p5|@!%p4 bra L_HL_WNEXT|L_HL_LOADQ:|mul.wide.u32 %rd24, %r39, 4|add.u64 %rd24, %rd23, %rd24|ld.global.nc.u32 %r24, [%rd24]"))
           (hist-leaf-accum-lane 0)
           (hist-leaf-accum-lane 1)
           (hist-leaf-accum-lane 2)
           (hist-leaf-accum-lane 3)
-          (u/il (cat "L_HL_WNEXT:|add.u32 %r39, %r39, 256|bra L_HL_W|L_HL_WDONE:|bar.sync 0|mad.lo.u32 %r41, %r16, %r12, %r1|"
-                     "mul.wide.u32 %rd28, %r41, %r13|shl.b64 %rd28, %rd28, 4|add.u64 %rd28, %rd5, %rd28|setp.ge.u32 %p1, %r3, %r13|@%p1 bra L_HL_RET|"
-                     "mov.u64 %rd29, 0|mov.u64 %rd30, 0|mov.u32 %r42, 0|L_HL_RED:|setp.ge.u32 %p2, %r42, %r7|@%p2 bra L_HL_FLUSH|"
-                     "mad.lo.u32 %r43, %r42, %r13, %r3|shl.b32 %r43, %r43, 4|cvt.u64.u32 %rd22, %r43|add.u64 %rd22, %rd20, %rd22|"
-                     "ld.shared.u64 %rd31, [%rd22]|ld.shared.u64 %rd32, [%rd22+8]|add.u64 %rd29, %rd29, %rd31|add.u64 %rd30, %rd30, %rd32|"
-                     "add.u32 %r42, %r42, 1|bra L_HL_RED|L_HL_FLUSH:|mul.wide.u32 %rd22, %r3, 16|add.u64 %rd22, %rd28, %rd22|"
-                     "red.global.add.u64 [%rd22], %rd29|red.global.add.u64 [%rd22+8], %rd30|L_HL_RET:|ret|}"))))))
+          (u/il (cat "L_HL_WNEXT:|add.u32 %r39, %r39, 256|bra L_HL_W|L_HL_WDONE:|bar.sync 0|mad.lo.u32 %r41, %r16, %r12, %r1|mul.wide.u32 %rd28, %r41, %r13|shl.b64 %rd28, %rd28, 4|add.u64 %rd28, %rd5, %rd28|setp.ge.u32 %p1, %r3, %r13|@%p1 bra L_HL_RET|mov.u64 %rd29, 0|mov.u64 %rd30, 0|mov.u32 %r42, 0|L_HL_RED:|setp.ge.u32 %p2, %r42, %r7|@%p2 bra L_HL_FLUSH|mad.lo.u32 %r43, %r42, %r13, %r3|shl.b32 %r43, %r43, 4|cvt.u64.u32 %rd22, %r43|add.u64 %rd22, %rd20, %rd22|"
+                     "ld.shared.u64 %rd31, [%rd22]|ld.shared.u64 %rd32, [%rd22+8]|add.u64 %rd29, %rd29, %rd31|add.u64 %rd30, %rd30, %rd32|add.u32 %r42, %r42, 1|bra L_HL_RED|L_HL_FLUSH:|mul.wide.u32 %rd22, %r3, 16|add.u64 %rd22, %rd28, %rd22|red.global.add.u64 [%rd22], %rd29|red.global.add.u64 [%rd22+8], %rd30|L_HL_RET:|ret|}"))))))
   (def gbdt-lw-hist-leaf-ptx () -> str (gbdt-lw-hist-leaf-ptx-for "sm_80"))
 
   (def gbdt-lw-hist-sub-ptx-for ((arch str)) -> str
@@ -240,108 +202,55 @@
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-hist-sub-name) "(")
-                (u/ls (cat "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|"
-                           "  .param .u32 p_right, .param .u32 p_stride)|.maxntid 256, 1, 1|{|  .reg .pred %p<8>;|"
-                           "  .reg .b32 %r<16>;|  .reg .b64 %rd<16>;")))
-          (u/il (cat "ld.param.u64 %rd1, [p_hist]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd11, [p_hist_len]|ld.param.u64 %rd2, [p_blb]|"
-                     "cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd12, [p_blb_len]|ld.param.u32 %r1, [p_right]|ld.param.u32 %r2, [p_stride]"))
+                (u/ls (cat "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u32 p_right, .param .u32 p_stride)|.maxntid 256, 1, 1|{|  .reg .pred %p<8>;|  .reg .b32 %r<16>;|  .reg .b64 %rd<16>;")))
+          (u/il (cat "ld.param.u64 %rd1, [p_hist]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd11, [p_hist_len]|ld.param.u64 %rd2, [p_blb]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd12, [p_blb_len]|ld.param.u32 %r1, [p_right]|ld.param.u32 %r2, [p_stride]"))
           (chk-ntid-1d 256)
-          (u/il (cat "setp.eq.u32 %p2, %r2, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r2, 16777216|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r1, 64|"
-                     "or.pred %p1, %p1, %p2|add.u32 %r0, %r2, 255|shr.u32 %r0, %r0, 8|mov.u32 %r4, %nctaid.x|setp.ne.u32 %p2, %r4, %r0|"
-                     "or.pred %p1, %p1, %p2|mov.u32 %r4, %nctaid.y|setp.ne.u32 %p2, %r4, 1|or.pred %p1, %p1, %p2|mov.u32 %r4, %nctaid.z|"
-                     "setp.ne.u32 %p2, %r4, 1|or.pred %p1, %p1, %p2|setp.lt.u64 %p2, %rd12, 1|or.pred %p1, %p1, %p2|add.u32 %r0, %r1, 1|"
+          (u/il (cat "setp.eq.u32 %p2, %r2, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r2, 16777216|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r1, 64|or.pred %p1, %p1, %p2|add.u32 %r0, %r2, 255|shr.u32 %r0, %r0, 8|mov.u32 %r4, %nctaid.x|setp.ne.u32 %p2, %r4, %r0|or.pred %p1, %p1, %p2|mov.u32 %r4, %nctaid.y|setp.ne.u32 %p2, %r4, 1|or.pred %p1, %p1, %p2|mov.u32 %r4, %nctaid.z|setp.ne.u32 %p2, %r4, 1|or.pred %p1, %p1, %p2|setp.lt.u64 %p2, %rd12, 1|or.pred %p1, %p1, %p2|add.u32 %r0, %r1, 1|"
                      "mul.wide.u32 %rd13, %r0, %r2|shl.b64 %rd13, %rd13, 1|setp.lt.u64 %p2, %rd11, %rd13|or.pred %p1, %p1, %p2"))
           (chk-ptrs-al (list (cons "%rd1" 7) (cons "%rd2" 3)) "%rd13")
-          (u/il (cat "@%p1 trap|ld.global.nc.u32 %r3, [%rd2]|setp.ge.u32 %p1, %r3, 64|@%p1 bra L_HS_RET|setp.eq.u32 %p2, %r3, %r1|@%p2 bra L_HS_RET|"
-                     "add.u32 %r0, %r3, 1|mul.wide.u32 %rd13, %r0, %r2|shl.b64 %rd13, %rd13, 1|ld.param.u64 %rd12, [p_hist_len]|"
-                     "setp.lt.u64 %p1, %rd12, %rd13|@%p1 trap|mov.u32 %r4, %ctaid.x|mov.u32 %r5, %tid.x|mad.lo.u32 %r6, %r4, 256, %r5|"
-                     "setp.ge.u32 %p3, %r6, %r2|@%p3 bra L_HS_RET|mul.wide.u32 %rd3, %r3, %r2|cvt.u64.u32 %rd5, %r6|add.u64 %rd3, %rd3, %rd5|"
-                     "shl.b64 %rd3, %rd3, 3|mul.wide.u32 %rd4, %r1, %r2|add.u64 %rd4, %rd4, %rd5|shl.b64 %rd4, %rd4, 3|add.u64 %rd3, %rd1, %rd3|"
-                     "add.u64 %rd4, %rd1, %rd4|ld.global.u64 %rd6, [%rd3]|ld.global.nc.u64 %rd7, [%rd4]|sub.u64 %rd6, %rd6, %rd7|"
-                     "st.global.u64 [%rd3], %rd6|L_HS_RET:|ret|}"))))))
+          (u/il (cat "@%p1 trap|ld.global.nc.u32 %r3, [%rd2]|setp.ge.u32 %p1, %r3, 64|@%p1 bra L_HS_RET|setp.eq.u32 %p2, %r3, %r1|@%p2 bra L_HS_RET|add.u32 %r0, %r3, 1|mul.wide.u32 %rd13, %r0, %r2|shl.b64 %rd13, %rd13, 1|ld.param.u64 %rd12, [p_hist_len]|setp.lt.u64 %p1, %rd12, %rd13|@%p1 trap|mov.u32 %r4, %ctaid.x|mov.u32 %r5, %tid.x|mad.lo.u32 %r6, %r4, 256, %r5|setp.ge.u32 %p3, %r6, %r2|@%p3 bra L_HS_RET|mul.wide.u32 %rd3, %r3, %r2|cvt.u64.u32 %rd5, %r6|add.u64 %rd3, %rd3, %rd5|"
+                     "shl.b64 %rd3, %rd3, 3|mul.wide.u32 %rd4, %r1, %r2|add.u64 %rd4, %rd4, %rd5|shl.b64 %rd4, %rd4, 3|add.u64 %rd3, %rd1, %rd3|add.u64 %rd4, %rd1, %rd4|ld.global.u64 %rd6, [%rd3]|ld.global.nc.u64 %rd7, [%rd4]|sub.u64 %rd6, %rd6, %rd7|st.global.u64 [%rd3], %rd6|L_HS_RET:|ret|}"))))))
   (def gbdt-lw-hist-sub-ptx () -> str (gbdt-lw-hist-sub-ptx-for "sm_80"))
   (def- hs-scan-step ((stride i64)) -> (list str)
     (let ((s (str stride)))
-      (u/il (cat "setp.ge.u32 %p2, %r3, " s "|sub.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 4|cvt.u64.u32 %rd22, %r21|"
-                 "add.u64 %rd22, %rd20, %rd22|mov.f64 %fd4, 0d0000000000000000|mov.f64 %fd5, 0d0000000000000000|"
-                 "@%p2 ld.shared.f64 %fd4, [%rd22]|@%p2 ld.shared.f64 %fd5, [%rd22+8]|add.rn.f64 %fd0, %fd0, %fd4|"
-                 "add.rn.f64 %fd1, %fd1, %fd5|bar.sync 0|st.shared.f64 [%rd21], %fd0|st.shared.f64 [%rd21+8], %fd1|bar.sync 0"))))
+      (u/il (cat "setp.ge.u32 %p2, %r3, " s "|sub.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 4|cvt.u64.u32 %rd22, %r21|add.u64 %rd22, %rd20, %rd22|mov.f64 %fd4, 0d0000000000000000|mov.f64 %fd5, 0d0000000000000000|@%p2 ld.shared.f64 %fd4, [%rd22]|@%p2 ld.shared.f64 %fd5, [%rd22+8]|add.rn.f64 %fd0, %fd0, %fd4|add.rn.f64 %fd1, %fd1, %fd5|bar.sync 0|st.shared.f64 [%rd21], %fd0|st.shared.f64 [%rd21+8], %fd1|bar.sync 0"))))
 
   (def- max-red-step ((stride i64)) -> (list str)
     (let ((s (str stride))
           (lbl (cat "L_FS_R" (str stride))))
       (append
-        (u/il (cat "setp.lt.u32 %p2, %r3, " s "|@!%p2 bra " lbl "|add.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 3|cvt.u64.u32 %rd22, %r21|"
-                   "add.u64 %rd22, %rd24, %rd22|shl.b32 %r22, %r20, 2|cvt.u64.u32 %rd23, %r22|add.u64 %rd23, %rd25, %rd23|ld.shared.f64 %fd10, [%rd22]|"
-                   "ld.shared.u32 %r23, [%rd23]|setp.gt.f64 %p3, %fd10, %fd6|setp.eq.f64 %p4, %fd10, %fd6|setp.lt.u32 %p5, %r23, %r25|"
-                   "and.pred %p4, %p4, %p5|or.pred %p3, %p3, %p4|selp.f64 %fd6, %fd10, %fd6, %p3|selp.u32 %r25, %r23, %r25, %p3|"
-                   "st.shared.f64 [%rd26], %fd6|st.shared.u32 [%rd27], %r25|" lbl ":|bar.sync 0")))))
+        (u/il (cat "setp.lt.u32 %p2, %r3, " s "|@!%p2 bra " lbl "|add.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 3|cvt.u64.u32 %rd22, %r21|add.u64 %rd22, %rd24, %rd22|shl.b32 %r22, %r20, 2|cvt.u64.u32 %rd23, %r22|add.u64 %rd23, %rd25, %rd23|ld.shared.f64 %fd10, [%rd22]|ld.shared.u32 %r23, [%rd23]|setp.gt.f64 %p3, %fd10, %fd6|setp.eq.f64 %p4, %fd10, %fd6|setp.lt.u32 %p5, %r23, %r25|and.pred %p4, %p4, %p5|or.pred %p3, %p3, %p4|selp.f64 %fd6, %fd10, %fd6, %p3|selp.u32 %r25, %r23, %r25, %p3|st.shared.f64 [%rd26], %fd6|st.shared.u32 [%rd27], %r25|" lbl ":|bar.sync 0")))))
 
   ;; Prologue guards and leaf resolution for alien_gbdt_lw_find_split.
   (def- find-split-prologue () -> (list str)
     (append
-      (u/il (cat "ld.param.u64 %rd1, [p_hist]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_blb]|cvta.to.global.u64 %rd2, %rd2|"
-                 "ld.param.u64 %rd3, [p_cm]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_fgain]|cvta.to.global.u64 %rd4, %rd4|"
-                 "ld.param.u64 %rd5, [p_fbin]|cvta.to.global.u64 %rd5, %rd5|ld.param.u32 %r10, [p_nf]|ld.param.u32 %r11, [p_nb]|"
-                 "ld.param.u32 %r12, [p_right]|ld.param.u32 %r13, [p_mode]|ld.param.u32 %r14, [p_inv_bits]|ld.param.u32 %r15, [p_l2_bits]|"
-                 "ld.param.u32 %r16, [p_mh_bits]"))
+      (u/il (cat "ld.param.u64 %rd1, [p_hist]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_blb]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_cm]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_fgain]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd5, [p_fbin]|cvta.to.global.u64 %rd5, %rd5|ld.param.u32 %r10, [p_nf]|ld.param.u32 %r11, [p_nb]|ld.param.u32 %r12, [p_right]|ld.param.u32 %r13, [p_mode]|ld.param.u32 %r14, [p_inv_bits]|ld.param.u32 %r15, [p_l2_bits]|ld.param.u32 %r16, [p_mh_bits]"))
       (chk-ntid-1d 128)
-      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 65535|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r11, 2|"
-                 "or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r11, 128|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 1|or.pred %p1, %p1, %p2|"
-                 "setp.ne.u32 %p2, %r13, 0|setp.ge.u32 %p3, %r12, 64|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.x|"
-                 "setp.ne.u32 %p2, %r0, %r10|or.pred %p1, %p1, %p2|add.u32 %r0, %r13, 1|mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, %r0|"
-                 "or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r14, 0|"
-                 "or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r14, 2139095040|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r15, 2139095040|"
-                 "setp.ne.u32 %p3, %r15, 2147483648|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r16, 2139095040|"
-                 "setp.ne.u32 %p3, %r16, 2147483648|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|ld.param.u64 %rd20, [p_blb_len]|"
-                 "setp.lt.u64 %p2, %rd20, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd21, %r10|ld.param.u64 %rd20, [p_cm_len]|setp.lt.u64 %p2, %rd20, %rd21|"
-                 "or.pred %p1, %p1, %p2"))
+      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 65535|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r11, 2|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r11, 128|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 1|or.pred %p1, %p1, %p2|setp.ne.u32 %p2, %r13, 0|setp.ge.u32 %p3, %r12, 64|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.x|setp.ne.u32 %p2, %r0, %r10|or.pred %p1, %p1, %p2|add.u32 %r0, %r13, 1|mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, %r0|"
+                 "or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r14, 0|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r14, 2139095040|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r15, 2139095040|setp.ne.u32 %p3, %r15, 2147483648|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r16, 2139095040|setp.ne.u32 %p3, %r16, 2147483648|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|ld.param.u64 %rd20, [p_blb_len]|"
+                 "setp.lt.u64 %p2, %rd20, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd21, %r10|ld.param.u64 %rd20, [p_cm_len]|setp.lt.u64 %p2, %rd20, %rd21|or.pred %p1, %p1, %p2"))
       (chk-ptrs-al (list (cons "%rd1" 7) (cons "%rd2" 3) (cons "%rd3" 3)
                          (cons "%rd4" 7) (cons "%rd5" 3)) "%rd20")
-      (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|mov.u32 %r17, 0|setp.ne.u32 %p1, %r13, 0|"
-                 "@!%p1 bra L_FS_LF_OK|ld.global.nc.u32 %r17, [%rd2]|setp.ge.u32 %p2, %r17, 64|@%p2 bra L_FS_RET|setp.ne.u32 %p3, %r2, 0|"
-                 "selp.u32 %r17, %r12, %r17, %p3|L_FS_LF_OK:|add.u32 %r0, %r17, 1|mul.wide.u32 %rd20, %r0, %r10|ld.param.u64 %rd21, [p_fgain_len]|"
-                 "setp.lt.u64 %p1, %rd21, %rd20|ld.param.u64 %rd21, [p_fbin_len]|setp.lt.u64 %p2, %rd21, %rd20|or.pred %p1, %p1, %p2|"
-                 "cvt.u64.u32 %rd21, %r11|mul.lo.u64 %rd20, %rd20, %rd21|shl.b64 %rd20, %rd20, 2|ld.param.u64 %rd21, [p_hist_len]|"
-                 "setp.lt.u64 %p2, %rd21, %rd20|or.pred %p1, %p1, %p2|@%p1 trap"))))
+      (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|mov.u32 %r17, 0|setp.ne.u32 %p1, %r13, 0|@!%p1 bra L_FS_LF_OK|ld.global.nc.u32 %r17, [%rd2]|setp.ge.u32 %p2, %r17, 64|@%p2 bra L_FS_RET|setp.ne.u32 %p3, %r2, 0|selp.u32 %r17, %r12, %r17, %p3|L_FS_LF_OK:|add.u32 %r0, %r17, 1|mul.wide.u32 %rd20, %r0, %r10|ld.param.u64 %rd21, [p_fgain_len]|setp.lt.u64 %p1, %rd21, %rd20|ld.param.u64 %rd21, [p_fbin_len]|setp.lt.u64 %p2, %rd21, %rd20|or.pred %p1, %p1, %p2|"
+                 "cvt.u64.u32 %rd21, %r11|mul.lo.u64 %rd20, %rd20, %rd21|shl.b64 %rd20, %rd20, 2|ld.param.u64 %rd21, [p_hist_len]|setp.lt.u64 %p2, %rd21, %rd20|or.pred %p1, %p1, %p2|@%p1 trap"))))
 
   (def gbdt-lw-find-split-ptx-for ((arch str)) -> str
     (let ((_ (check-arch! "gbdt-lw-find-split-ptx-for" arch)))
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-find-split-name) "(")
-                (u/ls (cat "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|"
-                           "  .param .u64 p_cm, .param .u64 p_cm_len,|  .param .u64 p_fgain, .param .u64 p_fgain_len,|"
-                           "  .param .u64 p_fbin, .param .u64 p_fbin_len,|"
-                           "  .param .u32 p_nf, .param .u32 p_nb, .param .u32 p_right, .param .u32 p_mode,|"
-                           "  .param .u32 p_inv_bits, .param .u32 p_l2_bits, .param .u32 p_mh_bits)|.maxntid 128, 1, 1|{|  .reg .pred %p<12>;|"
+                (u/ls (cat "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u64 p_cm, .param .u64 p_cm_len,|  .param .u64 p_fgain, .param .u64 p_fgain_len,|  .param .u64 p_fbin, .param .u64 p_fbin_len,|  .param .u32 p_nf, .param .u32 p_nb, .param .u32 p_right, .param .u32 p_mode,|  .param .u32 p_inv_bits, .param .u32 p_l2_bits, .param .u32 p_mh_bits)|.maxntid 128, 1, 1|{|  .reg .pred %p<12>;|"
                            "  .reg .b32 %r<32>;|  .reg .f32 %f<8>;|  .reg .f64 %fd<16>;|  .reg .b64 %rd<32>;|  .shared .align 16 .b8 smem_s[3584];")))
           (find-split-prologue)
-          (u/il (cat "mad.lo.u32 %r18, %r17, %r10, %r1|mul.wide.u32 %rd28, %r18, 8|add.u64 %rd28, %rd4, %rd28|mul.wide.u32 %rd29, %r18, 4|"
-                     "add.u64 %rd29, %rd5, %rd29|mul.wide.u32 %rd20, %r1, 4|add.u64 %rd20, %rd3, %rd20|ld.global.nc.u32 %r4, [%rd20]|"
-                     "setp.eq.u32 %p1, %r4, 0|@!%p1 bra L_FS_ACTIVE|setp.eq.u32 %p2, %r3, 0|@%p2 st.global.f64 [%rd28], 0d0000000000000000|"
-                     "@%p2 st.global.u32 [%rd29], 0|bra L_FS_RET|L_FS_ACTIVE:|mov.b32 %f0, %r14|cvt.f64.f32 %fd7, %f0|mov.b32 %f1, %r15|"
-                     "cvt.f64.f32 %fd8, %f1|mov.b32 %f2, %r16|cvt.f64.f32 %fd9, %f2|mul.wide.u32 %rd22, %r18, %r11|shl.b64 %rd22, %rd22, 4|"
-                     "add.u64 %rd22, %rd1, %rd22|setp.lt.u32 %p1, %r3, %r11|mov.s64 %rd23, 0|mov.s64 %rd24, 0|mul.wide.u32 %rd25, %r3, 16|"
-                     "add.u64 %rd25, %rd22, %rd25|@%p1 ld.global.nc.s64 %rd23, [%rd25]|@%p1 ld.global.nc.s64 %rd24, [%rd25+8]|"
-                     "cvt.rn.f64.s64 %fd0, %rd23|mul.rn.f64 %fd0, %fd0, %fd7|cvt.rn.f64.s64 %fd1, %rd24|mul.rn.f64 %fd1, %fd1, %fd7|"
-                     "mov.u64 %rd20, smem_s|shl.b32 %r20, %r3, 4|cvt.u64.u32 %rd21, %r20|add.u64 %rd21, %rd20, %rd21|st.shared.f64 [%rd21], %fd0|"
-                     "st.shared.f64 [%rd21+8], %fd1|bar.sync 0"))
+          (u/il (cat "mad.lo.u32 %r18, %r17, %r10, %r1|mul.wide.u32 %rd28, %r18, 8|add.u64 %rd28, %rd4, %rd28|mul.wide.u32 %rd29, %r18, 4|add.u64 %rd29, %rd5, %rd29|mul.wide.u32 %rd20, %r1, 4|add.u64 %rd20, %rd3, %rd20|ld.global.nc.u32 %r4, [%rd20]|setp.eq.u32 %p1, %r4, 0|@!%p1 bra L_FS_ACTIVE|setp.eq.u32 %p2, %r3, 0|@%p2 st.global.f64 [%rd28], 0d0000000000000000|@%p2 st.global.u32 [%rd29], 0|bra L_FS_RET|L_FS_ACTIVE:|mov.b32 %f0, %r14|cvt.f64.f32 %fd7, %f0|mov.b32 %f1, %r15|"
+                     "cvt.f64.f32 %fd8, %f1|mov.b32 %f2, %r16|cvt.f64.f32 %fd9, %f2|mul.wide.u32 %rd22, %r18, %r11|shl.b64 %rd22, %rd22, 4|add.u64 %rd22, %rd1, %rd22|setp.lt.u32 %p1, %r3, %r11|mov.s64 %rd23, 0|mov.s64 %rd24, 0|mul.wide.u32 %rd25, %r3, 16|add.u64 %rd25, %rd22, %rd25|@%p1 ld.global.nc.s64 %rd23, [%rd25]|@%p1 ld.global.nc.s64 %rd24, [%rd25+8]|cvt.rn.f64.s64 %fd0, %rd23|mul.rn.f64 %fd0, %fd0, %fd7|cvt.rn.f64.s64 %fd1, %rd24|mul.rn.f64 %fd1, %fd1, %fd7|"
+                     "mov.u64 %rd20, smem_s|shl.b32 %r20, %r3, 4|cvt.u64.u32 %rd21, %r20|add.u64 %rd21, %rd20, %rd21|st.shared.f64 [%rd21], %fd0|st.shared.f64 [%rd21+8], %fd1|bar.sync 0"))
           ;; 7-step Hillis-Steele inclusive prefix scan over 128 bins
           (hs-scan-step 1) (hs-scan-step 2) (hs-scan-step 4) (hs-scan-step 8)
           (hs-scan-step 16) (hs-scan-step 32) (hs-scan-step 64)
-          (u/il (cat "sub.u32 %r20, %r11, 1|shl.b32 %r21, %r20, 4|cvt.u64.u32 %rd22, %r21|add.u64 %rd22, %rd20, %rd22|ld.shared.f64 %fd2, [%rd22]|"
-                     "ld.shared.f64 %fd3, [%rd22+8]|sub.rn.f64 %fd4, %fd2, %fd0|sub.rn.f64 %fd5, %fd3, %fd1|setp.lt.u32 %p1, %r3, %r20|"
-                     "setp.ge.f64 %p2, %fd1, %fd9|and.pred %p1, %p1, %p2|setp.ge.f64 %p2, %fd5, %fd9|and.pred %p1, %p1, %p2|"
-                     "add.rn.f64 %fd11, %fd1, %fd8|setp.gt.f64 %p2, %fd11, 0d0000000000000000|and.pred %p1, %p1, %p2|mul.rn.f64 %fd10, %fd0, %fd0|"
-                     "div.rn.f64 %fd10, %fd10, %fd11|add.rn.f64 %fd13, %fd5, %fd8|setp.gt.f64 %p2, %fd13, 0d0000000000000000|and.pred %p1, %p1, %p2|"
-                     "mul.rn.f64 %fd12, %fd4, %fd4|div.rn.f64 %fd12, %fd12, %fd13|add.rn.f64 %fd15, %fd3, %fd8|"
-                     "setp.gt.f64 %p2, %fd15, 0d0000000000000000|and.pred %p1, %p1, %p2|mul.rn.f64 %fd14, %fd2, %fd2|div.rn.f64 %fd14, %fd14, %fd15|"
-                     "add.rn.f64 %fd6, %fd10, %fd12|sub.rn.f64 %fd6, %fd6, %fd14|mul.rn.f64 %fd6, %fd6, 0d3FE0000000000000|"
-                     "setp.gt.f64 %p2, %fd6, 0d0000000000000000|and.pred %p1, %p1, %p2|setp.lt.f64 %p2, %fd6, 0d7FF0000000000000|"
-                     "and.pred %p1, %p1, %p2|selp.f64 %fd6, %fd6, 0d0000000000000000, %p1|mov.u32 %r25, %r3|add.u64 %rd24, %rd20, 2048|"
-                     "add.u64 %rd25, %rd20, 3072|shl.b32 %r21, %r3, 3|cvt.u64.u32 %rd26, %r21|add.u64 %rd26, %rd24, %rd26|shl.b32 %r22, %r3, 2|"
-                     "cvt.u64.u32 %rd27, %r22|add.u64 %rd27, %rd25, %rd27|st.shared.f64 [%rd26], %fd6|st.shared.u32 [%rd27], %r25|bar.sync 0"))
+          (u/il (cat "sub.u32 %r20, %r11, 1|shl.b32 %r21, %r20, 4|cvt.u64.u32 %rd22, %r21|add.u64 %rd22, %rd20, %rd22|ld.shared.f64 %fd2, [%rd22]|ld.shared.f64 %fd3, [%rd22+8]|sub.rn.f64 %fd4, %fd2, %fd0|sub.rn.f64 %fd5, %fd3, %fd1|setp.lt.u32 %p1, %r3, %r20|setp.ge.f64 %p2, %fd1, %fd9|and.pred %p1, %p1, %p2|setp.ge.f64 %p2, %fd5, %fd9|and.pred %p1, %p1, %p2|add.rn.f64 %fd11, %fd1, %fd8|setp.gt.f64 %p2, %fd11, 0d0000000000000000|and.pred %p1, %p1, %p2|mul.rn.f64 %fd10, %fd0, %fd0|"
+                     "div.rn.f64 %fd10, %fd10, %fd11|add.rn.f64 %fd13, %fd5, %fd8|setp.gt.f64 %p2, %fd13, 0d0000000000000000|and.pred %p1, %p1, %p2|mul.rn.f64 %fd12, %fd4, %fd4|div.rn.f64 %fd12, %fd12, %fd13|add.rn.f64 %fd15, %fd3, %fd8|setp.gt.f64 %p2, %fd15, 0d0000000000000000|and.pred %p1, %p1, %p2|mul.rn.f64 %fd14, %fd2, %fd2|div.rn.f64 %fd14, %fd14, %fd15|add.rn.f64 %fd6, %fd10, %fd12|sub.rn.f64 %fd6, %fd6, %fd14|mul.rn.f64 %fd6, %fd6, 0d3FE0000000000000|"
+                     "setp.gt.f64 %p2, %fd6, 0d0000000000000000|and.pred %p1, %p1, %p2|setp.lt.f64 %p2, %fd6, 0d7FF0000000000000|and.pred %p1, %p1, %p2|selp.f64 %fd6, %fd6, 0d0000000000000000, %p1|mov.u32 %r25, %r3|add.u64 %rd24, %rd20, 2048|add.u64 %rd25, %rd20, 3072|shl.b32 %r21, %r3, 3|cvt.u64.u32 %rd26, %r21|add.u64 %rd26, %rd24, %rd26|shl.b32 %r22, %r3, 2|cvt.u64.u32 %rd27, %r22|add.u64 %rd27, %rd25, %rd27|st.shared.f64 [%rd26], %fd6|st.shared.u32 [%rd27], %r25|bar.sync 0"))
           (max-red-step 64) (max-red-step 32) (max-red-step 16)
           (max-red-step 8) (max-red-step 4) (max-red-step 2) (max-red-step 1)
           (u/il "setp.eq.u32 %p1, %r3, 0|@%p1 st.global.f64 [%rd28], %fd6|@%p1 st.global.u32 [%rd29], %r25|L_FS_RET:|ret|}")))))
@@ -350,78 +259,39 @@
   (def- pf-red-step ((stride i64)) -> (list str)
     (let ((s (str stride)) (lbl (cat "L_PF_R" (str stride))))
       (append
-        (u/il (cat "setp.lt.u32 %p2, %r3, " s "|@!%p2 bra " lbl "|add.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 3|cvt.u64.u32 %rd22, %r21|"
-                   "add.u64 %rd22, %rd20, %rd22|shl.b32 %r22, %r20, 2|cvt.u64.u32 %rd23, %r22|add.u64 %rd24, %rd21, %rd23|add.u64 %rd25, %rd26, %rd23|"
-                   "ld.shared.f64 %fd2, [%rd22]|ld.shared.u32 %r23, [%rd24]|ld.shared.u32 %r24, [%rd25]|setp.gt.f64 %p3, %fd2, %fd0|"
-                   "setp.eq.f64 %p4, %fd2, %fd0|setp.lt.u32 %p5, %r23, %r25|and.pred %p4, %p4, %p5|or.pred %p3, %p3, %p4|"
-                   "selp.f64 %fd0, %fd2, %fd0, %p3|selp.u32 %r25, %r23, %r25, %p3|selp.u32 %r26, %r24, %r26, %p3|st.shared.f64 [%rd27], %fd0|"
-                   "st.shared.u32 [%rd28], %r25|st.shared.u32 [%rd29], %r26|" lbl ":|bar.sync 0")))))
+        (u/il (cat "setp.lt.u32 %p2, %r3, " s "|@!%p2 bra " lbl "|add.u32 %r20, %r3, " s "|shl.b32 %r21, %r20, 3|cvt.u64.u32 %rd22, %r21|add.u64 %rd22, %rd20, %rd22|shl.b32 %r22, %r20, 2|cvt.u64.u32 %rd23, %r22|add.u64 %rd24, %rd21, %rd23|add.u64 %rd25, %rd26, %rd23|ld.shared.f64 %fd2, [%rd22]|ld.shared.u32 %r23, [%rd24]|ld.shared.u32 %r24, [%rd25]|setp.gt.f64 %p3, %fd2, %fd0|setp.eq.f64 %p4, %fd2, %fd0|setp.lt.u32 %p5, %r23, %r25|and.pred %p4, %p4, %p5|or.pred %p3, %p3, %p4|"
+                   "selp.f64 %fd0, %fd2, %fd0, %p3|selp.u32 %r25, %r23, %r25, %p3|selp.u32 %r26, %r24, %r26, %p3|st.shared.f64 [%rd27], %fd0|st.shared.u32 [%rd28], %r25|st.shared.u32 [%rd29], %r26|" lbl ":|bar.sync 0")))))
 
   (def gbdt-lw-pick-feat-ptx-for ((arch str)) -> str
     (let ((_ (check-arch! "gbdt-lw-pick-feat-ptx-for" arch)))
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-pick-feat-name) "(")
-                (u/ls (cat "  .param .u64 p_fgain, .param .u64 p_fgain_len,|  .param .u64 p_fbin, .param .u64 p_fbin_len,|"
-                           "  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u64 p_lgain, .param .u64 p_lgain_len,|"
-                           "  .param .u64 p_lfeat, .param .u64 p_lfeat_len,|  .param .u64 p_lbin, .param .u64 p_lbin_len,|"
-                           "  .param .u32 p_nf, .param .u32 p_right, .param .u32 p_mode)|.maxntid 256, 1, 1|.maxnreg 26|{|  .reg .pred %p<8>;|"
-                           "  .reg .b32 %r<32>;|  .reg .f64 %fd<8>;|  .reg .b64 %rd<32>;|  .shared .align 16 .b8 smem_p[4096];")))
-          (u/il (cat "ld.param.u64 %rd1, [p_fgain]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_fbin]|cvta.to.global.u64 %rd2, %rd2|"
-                     "ld.param.u64 %rd3, [p_blb]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_lgain]|cvta.to.global.u64 %rd4, %rd4|"
-                     "ld.param.u64 %rd5, [p_lfeat]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_lbin]|cvta.to.global.u64 %rd6, %rd6|"
-                     "ld.param.u32 %r10, [p_nf]|ld.param.u32 %r11, [p_right]|ld.param.u32 %r12, [p_mode]"))
+                (u/ls (cat "  .param .u64 p_fgain, .param .u64 p_fgain_len,|  .param .u64 p_fbin, .param .u64 p_fbin_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u64 p_lgain, .param .u64 p_lgain_len,|  .param .u64 p_lfeat, .param .u64 p_lfeat_len,|  .param .u64 p_lbin, .param .u64 p_lbin_len,|  .param .u32 p_nf, .param .u32 p_right, .param .u32 p_mode)|.maxntid 256, 1, 1|.maxnreg 26|{|  .reg .pred %p<8>;|  .reg .b32 %r<32>;|  .reg .f64 %fd<8>;|  .reg .b64 %rd<32>;|  .shared .align 16 .b8 smem_p[4096];")))
+          (u/il (cat "ld.param.u64 %rd1, [p_fgain]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_fbin]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_blb]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_lgain]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd5, [p_lfeat]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_lbin]|cvta.to.global.u64 %rd6, %rd6|ld.param.u32 %r10, [p_nf]|ld.param.u32 %r11, [p_right]|ld.param.u32 %r12, [p_mode]"))
           (chk-ntid-1d 256)
-          (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 65535|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r12, 1|"
-                     "or.pred %p1, %p1, %p2|setp.ne.u32 %p2, %r12, 0|setp.ge.u32 %p3, %r11, 64|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|"
-                     "add.u32 %r0, %r12, 1|mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.y|"
-                     "setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|"
+          (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 65535|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r12, 1|or.pred %p1, %p1, %p2|setp.ne.u32 %p2, %r12, 0|setp.ge.u32 %p3, %r11, 64|and.pred %p2, %p2, %p3|or.pred %p1, %p1, %p2|add.u32 %r0, %r12, 1|mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.y|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|"
                      "ld.param.u64 %rd20, [p_blb_len]|setp.lt.u64 %p2, %rd20, 1|or.pred %p1, %p1, %p2"))
           (chk-ptrs-al (list (cons "%rd1" 7) (cons "%rd2" 3) (cons "%rd3" 3)
                              (cons "%rd4" 7) (cons "%rd5" 3) (cons "%rd6" 3)) "%rd20")
-          (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|mov.u32 %r17, 0|setp.ne.u32 %p1, %r12, 0|@!%p1 bra L_PF_LF_OK|"
-                     "ld.global.nc.u32 %r17, [%rd3]|setp.ge.u32 %p2, %r17, 64|@%p2 bra L_PF_RET|setp.ne.u32 %p3, %r1, 0|selp.u32 %r17, %r11, %r17, %p3|"
-                     "L_PF_LF_OK:|add.u32 %r0, %r17, 1|cvt.u64.u32 %rd21, %r0|mul.wide.u32 %rd22, %r0, %r10|ld.param.u64 %rd20, [p_fgain_len]|"
-                     "setp.lt.u64 %p1, %rd20, %rd22|ld.param.u64 %rd20, [p_fbin_len]|setp.lt.u64 %p2, %rd20, %rd22|or.pred %p1, %p1, %p2|"
-                     "shl.b64 %rd22, %rd21, 1|ld.param.u64 %rd20, [p_lgain_len]|setp.lt.u64 %p2, %rd20, %rd22|or.pred %p1, %p1, %p2|"
-                     "ld.param.u64 %rd20, [p_lfeat_len]|setp.lt.u64 %p2, %rd20, %rd21|or.pred %p1, %p1, %p2|ld.param.u64 %rd20, [p_lbin_len]|"
-                     "setp.lt.u64 %p2, %rd20, %rd21|or.pred %p1, %p1, %p2|@%p1 trap|mul.wide.u32 %rd11, %r17, %r10|shl.b64 %rd12, %rd11, 3|"
-                     "add.u64 %rd12, %rd1, %rd12|shl.b64 %rd13, %rd11, 2|add.u64 %rd13, %rd2, %rd13|mov.f64 %fd0, 0d0000000000000000|mov.u32 %r25, 0|"
-                     "mov.u32 %r26, 0|mov.u32 %r4, %r3|L_PF_LP:|setp.ge.u32 %p1, %r4, %r10|@%p1 bra L_PF_LDONE|mul.wide.u32 %rd14, %r4, 8|"
-                     "add.u64 %rd14, %rd12, %rd14|mul.wide.u32 %rd15, %r4, 4|add.u64 %rd15, %rd13, %rd15|ld.global.nc.f64 %fd1, [%rd14]|"
-                     "ld.global.nc.u32 %r5, [%rd15]|setp.gt.f64 %p2, %fd1, %fd0|setp.eq.f64 %p3, %fd1, %fd0|setp.lt.u32 %p4, %r4, %r25|"
-                     "and.pred %p3, %p3, %p4|or.pred %p2, %p2, %p3|selp.f64 %fd0, %fd1, %fd0, %p2|selp.u32 %r25, %r4, %r25, %p2|"
-                     "selp.u32 %r26, %r5, %r26, %p2|add.u32 %r4, %r4, 256|bra L_PF_LP|L_PF_LDONE:|mov.u64 %rd20, smem_p|add.u64 %rd21, %rd20, 2048|"
-                     "add.u64 %rd26, %rd20, 3072|shl.b32 %r20, %r3, 3|cvt.u64.u32 %rd27, %r20|add.u64 %rd27, %rd20, %rd27|shl.b32 %r21, %r3, 2|"
-                     "cvt.u64.u32 %rd28, %r21|add.u64 %rd28, %rd21, %rd28|cvt.u64.u32 %rd29, %r21|add.u64 %rd29, %rd26, %rd29|"
-                     "st.shared.f64 [%rd27], %fd0|st.shared.u32 [%rd28], %r25|st.shared.u32 [%rd29], %r26|bar.sync 0"))
+          (u/il (cat "@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r3, %tid.x|mov.u32 %r17, 0|setp.ne.u32 %p1, %r12, 0|@!%p1 bra L_PF_LF_OK|ld.global.nc.u32 %r17, [%rd3]|setp.ge.u32 %p2, %r17, 64|@%p2 bra L_PF_RET|setp.ne.u32 %p3, %r1, 0|selp.u32 %r17, %r11, %r17, %p3|L_PF_LF_OK:|add.u32 %r0, %r17, 1|cvt.u64.u32 %rd21, %r0|mul.wide.u32 %rd22, %r0, %r10|ld.param.u64 %rd20, [p_fgain_len]|setp.lt.u64 %p1, %rd20, %rd22|ld.param.u64 %rd20, [p_fbin_len]|setp.lt.u64 %p2, %rd20, %rd22|or.pred %p1, %p1, %p2|"
+                     "shl.b64 %rd22, %rd21, 1|ld.param.u64 %rd20, [p_lgain_len]|setp.lt.u64 %p2, %rd20, %rd22|or.pred %p1, %p1, %p2|ld.param.u64 %rd20, [p_lfeat_len]|setp.lt.u64 %p2, %rd20, %rd21|or.pred %p1, %p1, %p2|ld.param.u64 %rd20, [p_lbin_len]|setp.lt.u64 %p2, %rd20, %rd21|or.pred %p1, %p1, %p2|@%p1 trap|mul.wide.u32 %rd11, %r17, %r10|shl.b64 %rd12, %rd11, 3|add.u64 %rd12, %rd1, %rd12|shl.b64 %rd13, %rd11, 2|add.u64 %rd13, %rd2, %rd13|mov.f64 %fd0, 0d0000000000000000|mov.u32 %r25, 0|"
+                     "mov.u32 %r26, 0|mov.u32 %r4, %r3|L_PF_LP:|setp.ge.u32 %p1, %r4, %r10|@%p1 bra L_PF_LDONE|mul.wide.u32 %rd14, %r4, 8|add.u64 %rd14, %rd12, %rd14|mul.wide.u32 %rd15, %r4, 4|add.u64 %rd15, %rd13, %rd15|ld.global.nc.f64 %fd1, [%rd14]|ld.global.nc.u32 %r5, [%rd15]|setp.gt.f64 %p2, %fd1, %fd0|setp.eq.f64 %p3, %fd1, %fd0|setp.lt.u32 %p4, %r4, %r25|and.pred %p3, %p3, %p4|or.pred %p2, %p2, %p3|selp.f64 %fd0, %fd1, %fd0, %p2|selp.u32 %r25, %r4, %r25, %p2|"
+                     "selp.u32 %r26, %r5, %r26, %p2|add.u32 %r4, %r4, 256|bra L_PF_LP|L_PF_LDONE:|mov.u64 %rd20, smem_p|add.u64 %rd21, %rd20, 2048|add.u64 %rd26, %rd20, 3072|shl.b32 %r20, %r3, 3|cvt.u64.u32 %rd27, %r20|add.u64 %rd27, %rd20, %rd27|shl.b32 %r21, %r3, 2|cvt.u64.u32 %rd28, %r21|add.u64 %rd28, %rd21, %rd28|cvt.u64.u32 %rd29, %r21|add.u64 %rd29, %rd26, %rd29|st.shared.f64 [%rd27], %fd0|st.shared.u32 [%rd28], %r25|st.shared.u32 [%rd29], %r26|bar.sync 0"))
           (pf-red-step 128) (pf-red-step 64) (pf-red-step 32) (pf-red-step 16)
           (pf-red-step 8) (pf-red-step 4) (pf-red-step 2) (pf-red-step 1)
-          (u/il (cat "setp.eq.u32 %p1, %r3, 0|@!%p1 bra L_PF_RET|mul.wide.u32 %rd14, %r17, 8|add.u64 %rd14, %rd4, %rd14|"
-                     "mul.wide.u32 %rd15, %r17, 4|add.u64 %rd16, %rd5, %rd15|add.u64 %rd17, %rd6, %rd15|"
-                     "st.global.f64 [%rd14], %fd0|st.global.u32 [%rd16], %r25|st.global.u32 [%rd17], %r26|L_PF_RET:|ret|}"))))))
+          (u/il (cat "setp.eq.u32 %p1, %r3, 0|@!%p1 bra L_PF_RET|mul.wide.u32 %rd14, %r17, 8|add.u64 %rd14, %rd4, %rd14|mul.wide.u32 %rd15, %r17, 4|add.u64 %rd16, %rd5, %rd15|add.u64 %rd17, %rd6, %rd15|st.global.f64 [%rd14], %fd0|st.global.u32 [%rd16], %r25|st.global.u32 [%rd17], %r26|L_PF_RET:|ret|}"))))))
   (def gbdt-lw-pick-feat-ptx () -> str (gbdt-lw-pick-feat-ptx-for "sm_80"))
 
   ;; Prologue guards for alien_gbdt_lw_pick_leaf.
   (def- pick-leaf-prologue () -> (list str)
     (append
-      (u/il (cat "ld.param.u64 %rd1, [p_lgain]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_lfeat]|cvta.to.global.u64 %rd2, %rd2|"
-                 "ld.param.u64 %rd3, [p_lbin]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_lmeta]|cvta.to.global.u64 %rd4, %rd4|"
-                 "ld.param.u64 %rd5, [p_blb]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_nfeat]|cvta.to.global.u64 %rd6, %rd6|"
-                 "ld.param.u64 %rd7, [p_nbin]|cvta.to.global.u64 %rd7, %rd7|ld.param.u64 %rd8, [p_nleft]|cvta.to.global.u64 %rd8, %rd8|"
+      (u/il (cat "ld.param.u64 %rd1, [p_lgain]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_lfeat]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_lbin]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_lmeta]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd5, [p_blb]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_nfeat]|cvta.to.global.u64 %rd6, %rd6|ld.param.u64 %rd7, [p_nbin]|cvta.to.global.u64 %rd7, %rd7|ld.param.u64 %rd8, [p_nleft]|cvta.to.global.u64 %rd8, %rd8|"
                  "ld.param.u64 %rd9, [p_nright]|cvta.to.global.u64 %rd9, %rd9|ld.param.u32 %r10, [p_step]|ld.param.u32 %r11, [p_max_depth]"))
       (chk-ntid-1d 32)
-      (u/il (cat "mov.u32 %r0, %nctaid.x|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.y|setp.ne.u32 %p2, %r0, 1|"
-                 "or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r10, 63|"
-                 "or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r11, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r11, 12|or.pred %p1, %p1, %p2|"
-                 "add.u32 %r0, %r10, 1|cvt.u64.u32 %rd12, %r0|add.u32 %r0, %r10, 2|cvt.u64.u32 %rd13, %r0|shl.b64 %rd13, %rd13, 1|"
-                 "ld.param.u64 %rd11, [p_lgain_len]|setp.lt.u64 %p2, %rd11, %rd13|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lfeat_len]|"
-                 "setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lbin_len]|setp.lt.u64 %p2, %rd11, %rd12|"
-                 "or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lmeta_len]|setp.lt.u64 %p2, %rd11, 192|or.pred %p1, %p1, %p2|"
-                 "ld.param.u64 %rd11, [p_blb_len]|setp.lt.u64 %p2, %rd11, 3|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nfeat_len]|"
-                 "setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nbin_len]|setp.lt.u64 %p2, %rd11, %rd12|"
-                 "or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nleft_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|"
-                 "ld.param.u64 %rd11, [p_nright_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2"))
+      (u/il (cat "mov.u32 %r0, %nctaid.x|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.y|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|mov.u32 %r0, %nctaid.z|setp.ne.u32 %p2, %r0, 1|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r10, 63|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r11, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r11, 12|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 1|cvt.u64.u32 %rd12, %r0|add.u32 %r0, %r10, 2|cvt.u64.u32 %rd13, %r0|shl.b64 %rd13, %rd13, 1|"
+                 "ld.param.u64 %rd11, [p_lgain_len]|setp.lt.u64 %p2, %rd11, %rd13|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lfeat_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lbin_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_lmeta_len]|setp.lt.u64 %p2, %rd11, 192|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_blb_len]|setp.lt.u64 %p2, %rd11, 3|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nfeat_len]|"
+                 "setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nbin_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nleft_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nright_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2"))
       (chk-ptrs-al (list (cons "%rd1" 7) (cons "%rd2" 3) (cons "%rd3" 3)
                          (cons "%rd4" 3) (cons "%rd5" 3) (cons "%rd6" 3)
                          (cons "%rd7" 3) (cons "%rd8" 3) (cons "%rd9" 3)) "%rd11")
@@ -432,37 +302,15 @@
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-pick-leaf-name) "(")
-                (u/ls (cat "  .param .u64 p_lgain, .param .u64 p_lgain_len,|  .param .u64 p_lfeat, .param .u64 p_lfeat_len,|"
-                           "  .param .u64 p_lbin, .param .u64 p_lbin_len,|  .param .u64 p_lmeta, .param .u64 p_lmeta_len,|"
-                           "  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u64 p_nfeat, .param .u64 p_nfeat_len,|"
-                           "  .param .u64 p_nbin, .param .u64 p_nbin_len,|  .param .u64 p_nleft, .param .u64 p_nleft_len,|"
-                           "  .param .u64 p_nright, .param .u64 p_nright_len,|  .param .u32 p_step, .param .u32 p_max_depth)|"
+                (u/ls (cat "  .param .u64 p_lgain, .param .u64 p_lgain_len,|  .param .u64 p_lfeat, .param .u64 p_lfeat_len,|  .param .u64 p_lbin, .param .u64 p_lbin_len,|  .param .u64 p_lmeta, .param .u64 p_lmeta_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u64 p_nfeat, .param .u64 p_nfeat_len,|  .param .u64 p_nbin, .param .u64 p_nbin_len,|  .param .u64 p_nleft, .param .u64 p_nleft_len,|  .param .u64 p_nright, .param .u64 p_nright_len,|  .param .u32 p_step, .param .u32 p_max_depth)|"
                            ".maxntid 32, 1, 1|{|  .reg .pred %p<8>;|  .reg .b32 %r<32>;|  .reg .f64 %fd<8>;|  .reg .b64 %rd<24>;")))
           (pick-leaf-prologue)
-          (u/il (cat "mov.u32 %r1, %tid.x|setp.ne.u32 %p1, %r1, 0|@%p1 bra L_PL_RET|mov.f64 %fd0, 0d0000000000000000|mov.u32 %r2, 4294967295|"
-                     "mov.u32 %r3, 0|add.u32 %r4, %r10, 1|L_PL_LP:|setp.ge.u32 %p1, %r3, %r4|@%p1 bra L_PL_DONE|mul.wide.u32 %rd11, %r3, 4|"
-                     "add.u64 %rd11, %rd4, %rd11|ld.global.u32 %r5, [%rd11]|setp.ge.u32 %p2, %r5, %r11|@%p2 bra L_PL_NEXT|mul.wide.u32 %rd12, %r3, 8|"
-                     "add.u64 %rd12, %rd1, %rd12|ld.global.f64 %fd1, [%rd12]|setp.gt.f64 %p3, %fd1, %fd0|@%p3 mov.f64 %fd0, %fd1|@%p3 mov.u32 %r2, %r3|"
-                     "L_PL_NEXT:|add.u32 %r3, %r3, 1|bra L_PL_LP|L_PL_DONE:|st.global.u32 [%rd5], %r2|mul.wide.u32 %rd14, %r10, 4|"
-                     "add.u64 %rd15, %rd6, %rd14|add.u64 %rd16, %rd7, %rd14|add.u64 %rd17, %rd8, %rd14|add.u64 %rd18, %rd9, %rd14|"
-                     "setp.ge.u32 %p1, %r2, 64|@!%p1 bra L_PL_APPLY|mul.wide.u32 %rd13, %r4, 4|add.u64 %rd13, %rd4, %rd13|st.global.u32 [%rd13], %r11|"
-                     "st.global.u32 [%rd5+4], 0|st.global.u32 [%rd5+8], 0|st.global.s32 [%rd15], -1|st.global.s32 [%rd16], 0|st.global.s32 [%rd17], -1|"
-                     "st.global.s32 [%rd18], -1|bra L_PL_RET|L_PL_APPLY:|mul.wide.u32 %rd11, %r2, 4|add.u64 %rd12, %rd2, %rd11|"
-                     "ld.global.u32 %r6, [%rd12]|add.u64 %rd13, %rd3, %rd11|ld.global.u32 %r7, [%rd13]|st.global.u32 [%rd5+4], %r6|"
-                     "st.global.u32 [%rd5+8], %r7|setp.eq.u32 %p2, %r10, 0|@%p2 bra L_PL_NOPATCH|add.u32 %r20, %r2, 64|mul.wide.u32 %rd12, %r20, 4|"
-                     "add.u64 %rd12, %rd4, %rd12|ld.global.u32 %r8, [%rd12]|setp.ge.u32 %p3, %r8, %r10|@%p3 trap|add.u32 %r21, %r2, 128|"
-                     "mul.wide.u32 %rd13, %r21, 4|add.u64 %rd13, %rd4, %rd13|ld.global.u32 %r9, [%rd13]|mul.wide.u32 %rd19, %r8, 4|"
-                     "add.u64 %rd20, %rd8, %rd19|add.u64 %rd21, %rd9, %rd19|setp.eq.u32 %p3, %r9, 0|@%p3 st.global.s32 [%rd20], %r10|"
-                     "@!%p3 st.global.s32 [%rd21], %r10|L_PL_NOPATCH:|st.global.s32 [%rd15], %r6|st.global.s32 [%rd16], %r7|add.u32 %r22, %r2, 1|"
-                     "neg.s32 %r22, %r22|st.global.s32 [%rd17], %r22|add.u32 %r23, %r4, 1|neg.s32 %r23, %r23|st.global.s32 [%rd18], %r23|"
-                     "add.u64 %rd12, %rd4, %rd11|ld.global.u32 %r24, [%rd12]|add.u32 %r24, %r24, 1|st.global.u32 [%rd12], %r24|"
-                     "mul.wide.u32 %rd13, %r4, 4|add.u64 %rd13, %rd4, %rd13|st.global.u32 [%rd13], %r24|add.u32 %r20, %r2, 64|"
-                     "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], %r10|add.u32 %r20, %r4, 64|"
-                     "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], %r10|add.u32 %r20, %r2, 128|"
-                     "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 0|add.u32 %r20, %r4, 128|"
-                     "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 1|mul.wide.u32 %rd12, %r2, 8|"
-                     "add.u64 %rd12, %rd1, %rd12|st.global.f64 [%rd12], 0d0000000000000000|mul.wide.u32 %rd13, %r4, 8|add.u64 %rd13, %rd1, %rd13|"
-                     "st.global.f64 [%rd13], 0d0000000000000000|L_PL_RET:|ret|}"))))))
+          (u/il (cat "mov.u32 %r1, %tid.x|setp.ne.u32 %p1, %r1, 0|@%p1 bra L_PL_RET|mov.f64 %fd0, 0d0000000000000000|mov.u32 %r2, 4294967295|mov.u32 %r3, 0|add.u32 %r4, %r10, 1|L_PL_LP:|setp.ge.u32 %p1, %r3, %r4|@%p1 bra L_PL_DONE|mul.wide.u32 %rd11, %r3, 4|add.u64 %rd11, %rd4, %rd11|ld.global.u32 %r5, [%rd11]|setp.ge.u32 %p2, %r5, %r11|@%p2 bra L_PL_NEXT|mul.wide.u32 %rd12, %r3, 8|add.u64 %rd12, %rd1, %rd12|ld.global.f64 %fd1, [%rd12]|setp.gt.f64 %p3, %fd1, %fd0|@%p3 mov.f64 %fd0, %fd1|@%p3 mov.u32 %r2, %r3|"
+                     "L_PL_NEXT:|add.u32 %r3, %r3, 1|bra L_PL_LP|L_PL_DONE:|st.global.u32 [%rd5], %r2|mul.wide.u32 %rd14, %r10, 4|add.u64 %rd15, %rd6, %rd14|add.u64 %rd16, %rd7, %rd14|add.u64 %rd17, %rd8, %rd14|add.u64 %rd18, %rd9, %rd14|setp.ge.u32 %p1, %r2, 64|@!%p1 bra L_PL_APPLY|mul.wide.u32 %rd13, %r4, 4|add.u64 %rd13, %rd4, %rd13|st.global.u32 [%rd13], %r11|st.global.u32 [%rd5+4], 0|st.global.u32 [%rd5+8], 0|st.global.s32 [%rd15], -1|st.global.s32 [%rd16], 0|st.global.s32 [%rd17], -1|"
+                     "st.global.s32 [%rd18], -1|bra L_PL_RET|L_PL_APPLY:|mul.wide.u32 %rd11, %r2, 4|add.u64 %rd12, %rd2, %rd11|ld.global.u32 %r6, [%rd12]|add.u64 %rd13, %rd3, %rd11|ld.global.u32 %r7, [%rd13]|st.global.u32 [%rd5+4], %r6|st.global.u32 [%rd5+8], %r7|setp.eq.u32 %p2, %r10, 0|@%p2 bra L_PL_NOPATCH|add.u32 %r20, %r2, 64|mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|ld.global.u32 %r8, [%rd12]|setp.ge.u32 %p3, %r8, %r10|@%p3 trap|add.u32 %r21, %r2, 128|"
+                     "mul.wide.u32 %rd13, %r21, 4|add.u64 %rd13, %rd4, %rd13|ld.global.u32 %r9, [%rd13]|mul.wide.u32 %rd19, %r8, 4|add.u64 %rd20, %rd8, %rd19|add.u64 %rd21, %rd9, %rd19|setp.eq.u32 %p3, %r9, 0|@%p3 st.global.s32 [%rd20], %r10|@!%p3 st.global.s32 [%rd21], %r10|L_PL_NOPATCH:|st.global.s32 [%rd15], %r6|st.global.s32 [%rd16], %r7|add.u32 %r22, %r2, 1|neg.s32 %r22, %r22|st.global.s32 [%rd17], %r22|add.u32 %r23, %r4, 1|neg.s32 %r23, %r23|st.global.s32 [%rd18], %r23|"
+                     "add.u64 %rd12, %rd4, %rd11|ld.global.u32 %r24, [%rd12]|add.u32 %r24, %r24, 1|st.global.u32 [%rd12], %r24|mul.wide.u32 %rd13, %r4, 4|add.u64 %rd13, %rd4, %rd13|st.global.u32 [%rd13], %r24|add.u32 %r20, %r2, 64|mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], %r10|add.u32 %r20, %r4, 64|mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], %r10|add.u32 %r20, %r2, 128|"
+                     "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 0|add.u32 %r20, %r4, 128|mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 1|mul.wide.u32 %rd12, %r2, 8|add.u64 %rd12, %rd1, %rd12|st.global.f64 [%rd12], 0d0000000000000000|mul.wide.u32 %rd13, %r4, 8|add.u64 %rd13, %rd1, %rd13|st.global.f64 [%rd13], 0d0000000000000000|L_PL_RET:|ret|}"))))))
   (def gbdt-lw-pick-leaf-ptx () -> str (gbdt-lw-pick-leaf-ptx-for "sm_80"))
 
   (def- split-row-lane ((k i64)) -> (list str)
@@ -484,27 +332,14 @@
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-split-rows-name) "(")
-                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_lid, .param .u64 p_lid_len,|"
-                           "  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_right)|.maxntid 256, 1, 1|"
-                           "{|  .reg .pred %p<8>;|  .reg .b32 %r<24>;|  .reg .b64 %rd<16>;")))
-          (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_lid]|"
-                     "cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_blb]|cvta.to.global.u64 %rd3, %rd3|"
-                     "ld.param.u32 %r10, [p_nr]|ld.param.u32 %r11, [p_nw]|ld.param.u32 %r12, [p_right]"))
+                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_lid, .param .u64 p_lid_len,|  .param .u64 p_blb, .param .u64 p_blb_len,|  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_right)|.maxntid 256, 1, 1|{|  .reg .pred %p<8>;|  .reg .b32 %r<24>;|  .reg .b64 %rd<16>;")))
+          (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_lid]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_blb]|cvta.to.global.u64 %rd3, %rd3|ld.param.u32 %r10, [p_nr]|ld.param.u32 %r11, [p_nw]|ld.param.u32 %r12, [p_right]"))
           (chk-ntid-1d 256)
-          (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|"
-                     "shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r12, 64|or.pred %p1, %p1, %p2|"
-                     "add.u32 %r0, %r11, 255|shr.u32 %r0, %r0, 8|mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|"
-                     "mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, 1|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.z|setp.ne.u32 %p2, %r1, 1|"
-                     "or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r11|ld.param.u64 %rd11, [p_qmat_len]|setp.lt.u64 %p2, %rd11, %rd12|"
-                     "or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r10|ld.param.u64 %rd11, [p_lid_len]|setp.lt.u64 %p2, %rd11, %rd12|"
-                     "or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_blb_len]|setp.lt.u64 %p2, %rd11, 3|or.pred %p1, %p1, %p2"))
+          (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.ge.u32 %p2, %r12, 64|or.pred %p1, %p1, %p2|add.u32 %r0, %r11, 255|shr.u32 %r0, %r0, 8|mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, 1|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.z|setp.ne.u32 %p2, %r1, 1|"
+                     "or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r11|ld.param.u64 %rd11, [p_qmat_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r10|ld.param.u64 %rd11, [p_lid_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_blb_len]|setp.lt.u64 %p2, %rd11, 3|or.pred %p1, %p1, %p2"))
           (chk-ptrs-al (list (cons "%rd1" 3) (cons "%rd2" 3) (cons "%rd3" 3)) "%rd11")
-          (u/il (cat "@%p1 trap|ld.global.nc.u32 %r13, [%rd3]|setp.ge.u32 %p1, %r13, 64|@%p1 bra L_SR_RET|ld.global.nc.u32 %r14, [%rd3+4]|"
-                     "ld.global.nc.u32 %r15, [%rd3+8]|cvt.u64.u32 %rd11, %r14|add.u64 %rd11, %rd11, 1|cvt.u64.u32 %rd12, %r11|"
-                     "mul.lo.u64 %rd11, %rd11, %rd12|ld.param.u64 %rd12, [p_qmat_len]|setp.lt.u64 %p1, %rd12, %rd11|@%p1 trap|mov.u32 %r1, %ctaid.x|"
-                     "mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|setp.ge.u32 %p1, %r3, %r11|@%p1 bra L_SR_RET|mul.wide.u32 %rd11, %r14, %r11|"
-                     "cvt.u64.u32 %rd13, %r3|add.u64 %rd11, %rd11, %rd13|shl.b64 %rd11, %rd11, 2|add.u64 %rd11, %rd1, %rd11|"
-                     "ld.global.nc.u32 %r16, [%rd11]|shl.b32 %r17, %r3, 2|mul.wide.u32 %rd12, %r17, 4|add.u64 %rd12, %rd2, %rd12"))
+          (u/il (cat "@%p1 trap|ld.global.nc.u32 %r13, [%rd3]|setp.ge.u32 %p1, %r13, 64|@%p1 bra L_SR_RET|ld.global.nc.u32 %r14, [%rd3+4]|ld.global.nc.u32 %r15, [%rd3+8]|cvt.u64.u32 %rd11, %r14|add.u64 %rd11, %rd11, 1|cvt.u64.u32 %rd12, %r11|mul.lo.u64 %rd11, %rd11, %rd12|ld.param.u64 %rd12, [p_qmat_len]|setp.lt.u64 %p1, %rd12, %rd11|@%p1 trap|mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|setp.ge.u32 %p1, %r3, %r11|@%p1 bra L_SR_RET|mul.wide.u32 %rd11, %r14, %r11|"
+                     "cvt.u64.u32 %rd13, %r3|add.u64 %rd11, %rd11, %rd13|shl.b64 %rd11, %rd11, 2|add.u64 %rd11, %rd1, %rd11|ld.global.nc.u32 %r16, [%rd11]|shl.b32 %r17, %r3, 2|mul.wide.u32 %rd12, %r17, 4|add.u64 %rd12, %rd2, %rd12"))
           (split-row-lane 0) (split-row-lane 1) (split-row-lane 2) (split-row-lane 3)
           (list "L_SR_RET:" "  ret;" "}")))))
   (def gbdt-lw-split-rows-ptx () -> str (gbdt-lw-split-rows-ptx-for "sm_80"))
@@ -512,24 +347,12 @@
   ;; Prologue guards for alien_gbdt_lw_infer_u8.
   (def- infer-prologue () -> (list str)
     (append
-      (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_nf_arr]|cvta.to.global.u64 %rd2, %rd2|"
-                 "ld.param.u64 %rd3, [p_nb_arr]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_nl_arr]|cvta.to.global.u64 %rd4, %rd4|"
-                 "ld.param.u64 %rd5, [p_nr_arr]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_lvals]|cvta.to.global.u64 %rd6, %rd6|"
-                 "ld.param.u64 %rd7, [p_out]|cvta.to.global.u64 %rd7, %rd7|ld.param.u32 %r10, [p_nrows]|ld.param.u32 %r11, [p_nw]|"
+      (u/il (cat "ld.param.u64 %rd1, [p_qmat]|cvta.to.global.u64 %rd1, %rd1|ld.param.u64 %rd2, [p_nf_arr]|cvta.to.global.u64 %rd2, %rd2|ld.param.u64 %rd3, [p_nb_arr]|cvta.to.global.u64 %rd3, %rd3|ld.param.u64 %rd4, [p_nl_arr]|cvta.to.global.u64 %rd4, %rd4|ld.param.u64 %rd5, [p_nr_arr]|cvta.to.global.u64 %rd5, %rd5|ld.param.u64 %rd6, [p_lvals]|cvta.to.global.u64 %rd6, %rd6|ld.param.u64 %rd7, [p_out]|cvta.to.global.u64 %rd7, %rd7|ld.param.u32 %r10, [p_nrows]|ld.param.u32 %r11, [p_nw]|"
                  "ld.param.u32 %r12, [p_ntrees]|ld.param.u32 %r13, [p_nnodes]|ld.param.u32 %r14, [p_nleaves]|ld.param.u32 %r15, [p_base_bits]"))
       (chk-ntid-1d 256)
-      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|"
-                 "shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r12, 65535|or.pred %p1, %p1, %p2|"
-                 "setp.eq.u32 %p2, %r13, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 64|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r14, 2|"
-                 "or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r14, 64|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 255|shr.u32 %r0, %r0, 8|"
-                 "mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, 1|"
-                 "or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.z|setp.ne.u32 %p2, %r1, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r11|"
-                 "ld.param.u64 %rd11, [p_qmat_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r10|"
-                 "ld.param.u64 %rd11, [p_out_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|mul.wide.u32 %rd12, %r12, %r13|"
-                 "ld.param.u64 %rd11, [p_nf_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nb_arr_len]|"
-                 "setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nl_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|"
-                 "or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nr_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|"
-                 "mul.wide.u32 %rd12, %r12, %r14|ld.param.u64 %rd11, [p_lvals_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2"))
+      (u/il (cat "setp.eq.u32 %p2, %r10, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r10, 268435455|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 3|shr.u32 %r0, %r0, 2|setp.ne.u32 %p2, %r11, %r0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r12, 65535|or.pred %p1, %p1, %p2|setp.eq.u32 %p2, %r13, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r13, 64|or.pred %p1, %p1, %p2|setp.lt.u32 %p2, %r14, 2|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r14, 64|or.pred %p1, %p1, %p2|add.u32 %r0, %r10, 255|shr.u32 %r0, %r0, 8|"
+                 "mov.u32 %r1, %nctaid.x|setp.ne.u32 %p2, %r1, %r0|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.y|setp.ne.u32 %p2, %r1, 1|or.pred %p1, %p1, %p2|mov.u32 %r1, %nctaid.z|setp.ne.u32 %p2, %r1, 1|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r11|ld.param.u64 %rd11, [p_qmat_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|cvt.u64.u32 %rd12, %r10|ld.param.u64 %rd11, [p_out_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|mul.wide.u32 %rd12, %r12, %r13|"
+                 "ld.param.u64 %rd11, [p_nf_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nb_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nl_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|ld.param.u64 %rd11, [p_nr_arr_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2|mul.wide.u32 %rd12, %r12, %r14|ld.param.u64 %rd11, [p_lvals_len]|setp.lt.u64 %p2, %rd11, %rd12|or.pred %p1, %p1, %p2"))
       (chk-ptrs-al (list (cons "%rd1" 3) (cons "%rd2" 3) (cons "%rd3" 3) (cons "%rd4" 3)
                          (cons "%rd5" 3) (cons "%rd6" 3) (cons "%rd7" 3)) "%rd11")
       (map-ins (list "@%p1 trap"))))
@@ -539,27 +362,13 @@
       (ptx-mod arch
         (append
           (cons (cat ".visible .entry " (gbdt-lw-infer-name) "(")
-                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_nf_arr, .param .u64 p_nf_arr_len,|"
-                           "  .param .u64 p_nb_arr, .param .u64 p_nb_arr_len,|  .param .u64 p_nl_arr, .param .u64 p_nl_arr_len,|"
-                           "  .param .u64 p_nr_arr, .param .u64 p_nr_arr_len,|  .param .u64 p_lvals, .param .u64 p_lvals_len,|"
-                           "  .param .u64 p_out, .param .u64 p_out_len,|  .param .u32 p_nrows, .param .u32 p_nw, .param .u32 p_ntrees,|"
-                           "  .param .u32 p_nnodes, .param .u32 p_nleaves, .param .u32 p_base_bits)|.maxntid 256, 1, 1|{|  .reg .pred %p<8>;|"
-                           "  .reg .b32 %r<32>;|  .reg .f32 %f<8>;|  .reg .b64 %rd<24>;")))
+                (u/ls (cat "  .param .u64 p_qmat, .param .u64 p_qmat_len,|  .param .u64 p_nf_arr, .param .u64 p_nf_arr_len,|  .param .u64 p_nb_arr, .param .u64 p_nb_arr_len,|  .param .u64 p_nl_arr, .param .u64 p_nl_arr_len,|  .param .u64 p_nr_arr, .param .u64 p_nr_arr_len,|  .param .u64 p_lvals, .param .u64 p_lvals_len,|  .param .u64 p_out, .param .u64 p_out_len,|  .param .u32 p_nrows, .param .u32 p_nw, .param .u32 p_ntrees,|"
+                           "  .param .u32 p_nnodes, .param .u32 p_nleaves, .param .u32 p_base_bits)|.maxntid 256, 1, 1|{|  .reg .pred %p<8>;|  .reg .b32 %r<32>;|  .reg .f32 %f<8>;|  .reg .b64 %rd<24>;")))
           (infer-prologue)
-          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|setp.ge.u32 %p1, %r3, %r10|@%p1 bra L_INF_RET|"
-                     "shr.u32 %r4, %r3, 2|and.b32 %r5, %r3, 3|shl.b32 %r5, %r5, 3|mov.b32 %f0, %r15|mov.u32 %r6, 0|L_INF_T:|setp.ge.u32 %p1, %r6, %r12|"
-                     "@%p1 bra L_INF_STORE|mul.lo.u32 %r7, %r6, %r13|mov.s32 %r8, 0|mov.u32 %r20, 0|L_INF_WALK:|setp.lt.s32 %p2, %r8, 0|"
-                     "@%p2 bra L_INF_LEAF|setp.ge.u32 %p2, %r20, %r13|@%p2 trap|setp.ge.u32 %p2, %r8, %r13|@%p2 trap|add.u32 %r20, %r20, 1|"
-                     "add.u32 %r9, %r7, %r8|mul.wide.u32 %rd11, %r9, 4|add.u64 %rd12, %rd2, %rd11|ld.global.nc.s32 %r16, [%rd12]|"
-                     "setp.lt.s32 %p3, %r16, 0|@!%p3 bra L_INF_STEP|mov.s32 %r8, -1|bra L_INF_LEAF|L_INF_STEP:|add.u64 %rd13, %rd3, %rd11|"
-                     "ld.global.nc.u32 %r17, [%rd13]|mul.wide.u32 %rd14, %r16, %r11|cvt.u64.u32 %rd15, %r4|add.u64 %rd14, %rd14, %rd15|"
-                     "ld.param.u64 %rd15, [p_qmat_len]|setp.ge.u64 %p4, %rd14, %rd15|@%p4 trap|shl.b64 %rd14, %rd14, 2|add.u64 %rd14, %rd1, %rd14|"
-                     "ld.global.nc.u32 %r18, [%rd14]|shr.u32 %r18, %r18, %r5|and.b32 %r18, %r18, 255|setp.gt.u32 %p4, %r18, %r17|"
-                     "add.u64 %rd16, %rd4, %rd11|add.u64 %rd17, %rd5, %rd11|selp.u64 %rd18, %rd17, %rd16, %p4|ld.global.nc.s32 %r8, [%rd18]|"
-                     "bra L_INF_WALK|L_INF_LEAF:|setp.eq.s32 %p2, %r8, -2147483648|@%p2 trap|neg.s32 %r8, %r8|sub.u32 %r8, %r8, 1|"
-                     "setp.ge.u32 %p2, %r8, %r14|@%p2 trap|mad.lo.u32 %r19, %r6, %r14, %r8|mul.wide.u32 %rd11, %r19, 4|add.u64 %rd11, %rd6, %rd11|"
-                     "ld.global.nc.f32 %f1, [%rd11]|add.rn.f32 %f0, %f0, %f1|add.u32 %r6, %r6, 1|bra L_INF_T|L_INF_STORE:|mul.wide.u32 %rd11, %r3, 4|"
-                     "add.u64 %rd11, %rd7, %rd11|st.global.f32 [%rd11], %f0|L_INF_RET:|ret|}"))))))
+          (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|setp.ge.u32 %p1, %r3, %r10|@%p1 bra L_INF_RET|shr.u32 %r4, %r3, 2|and.b32 %r5, %r3, 3|shl.b32 %r5, %r5, 3|mov.b32 %f0, %r15|mov.u32 %r6, 0|L_INF_T:|setp.ge.u32 %p1, %r6, %r12|@%p1 bra L_INF_STORE|mul.lo.u32 %r7, %r6, %r13|mov.s32 %r8, 0|mov.u32 %r20, 0|L_INF_WALK:|setp.lt.s32 %p2, %r8, 0|@%p2 bra L_INF_LEAF|setp.ge.u32 %p2, %r20, %r13|@%p2 trap|setp.ge.u32 %p2, %r8, %r13|@%p2 trap|add.u32 %r20, %r20, 1|"
+                     "add.u32 %r9, %r7, %r8|mul.wide.u32 %rd11, %r9, 4|add.u64 %rd12, %rd2, %rd11|ld.global.nc.s32 %r16, [%rd12]|setp.lt.s32 %p3, %r16, 0|@!%p3 bra L_INF_STEP|mov.s32 %r8, -1|bra L_INF_LEAF|L_INF_STEP:|add.u64 %rd13, %rd3, %rd11|ld.global.nc.u32 %r17, [%rd13]|mul.wide.u32 %rd14, %r16, %r11|cvt.u64.u32 %rd15, %r4|add.u64 %rd14, %rd14, %rd15|ld.param.u64 %rd15, [p_qmat_len]|setp.ge.u64 %p4, %rd14, %rd15|@%p4 trap|shl.b64 %rd14, %rd14, 2|add.u64 %rd14, %rd1, %rd14|"
+                     "ld.global.nc.u32 %r18, [%rd14]|shr.u32 %r18, %r18, %r5|and.b32 %r18, %r18, 255|setp.gt.u32 %p4, %r18, %r17|add.u64 %rd16, %rd4, %rd11|add.u64 %rd17, %rd5, %rd11|selp.u64 %rd18, %rd17, %rd16, %p4|ld.global.nc.s32 %r8, [%rd18]|bra L_INF_WALK|L_INF_LEAF:|setp.eq.s32 %p2, %r8, -2147483648|@%p2 trap|neg.s32 %r8, %r8|sub.u32 %r8, %r8, 1|setp.ge.u32 %p2, %r8, %r14|@%p2 trap|mad.lo.u32 %r19, %r6, %r14, %r8|mul.wide.u32 %rd11, %r19, 4|add.u64 %rd11, %rd6, %rd11|"
+                     "ld.global.nc.f32 %f1, [%rd11]|add.rn.f32 %f0, %f0, %f1|add.u32 %r6, %r6, 1|bra L_INF_T|L_INF_STORE:|mul.wide.u32 %rd11, %r3, 4|add.u64 %rd11, %rd7, %rd11|st.global.f32 [%rd11], %f0|L_INF_RET:|ret|}"))))))
   (def gbdt-lw-infer-ptx () -> str (gbdt-lw-infer-ptx-for "sm_80"))
 
   (def gbdt-lw-all-kernels-for ((arch str)) -> (list GbdtLwKSpec)
