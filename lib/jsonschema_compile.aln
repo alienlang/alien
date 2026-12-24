@@ -1053,7 +1053,7 @@
 
   ;; Compiled specialized validation plan for one node (tag selects the direct kernel in jsonschema):
   ;; 0=false, 1=true, 2=type-only, 3=str-leaf, 4=const-str, 5=enum-str, 6=num-leaf, 7=obj-fast, 8=arr-fast,
-  ;; 9=oneOf, 10=allOf, 11=anyOf, 12=acyclic-ref, 13=generic, 14=disc-oneOf/anyOf, 15=swar2, 16=swar3.
+  ;; 9=oneOf, 10=allOf, 11=anyOf, 12=acyclic-ref, 13=generic, 14=disc-oneOf/anyOf, 15=swar2, 16=swar3, 17=strlen.
   (struct FPlan (tag i64) (id i64) (mask i64) (a i64) (b i64) (c i64) (d i64) (e i64)
     (fvec f64-vec) (ivec i64-vec) (s0 str) (pat (? pd/Pat)) (smap (map str bool))
     (names (vec str)) (kids (vec FPlan)) (props (map str i64)))
@@ -1290,21 +1290,25 @@
       (let ((done dst)) done)
       (copy-enum-strs vals (fx+ i 1) n (put dst i (match (at vals i) ((jp/JStr s) s) (_ ""))))))
 
-  ;; Compiles string-only checks (KLen and at most one KPattern) into tag 15 (SWAR2), 16 (SWAR3), or 3.
-  ;; Tags 15/16 are only emitted when mask allows JStr, so JStr leaves skip the mask check at runtime.
+  ;; Compiles string-only checks (KLen and at most one KPattern) into tag 15 (SWAR2), 16 (SWAR3), 17 (len-only), or 3.
+  ;; Tags 15/16/17 are only emitted when mask allows JStr, so JStr leaves skip the mask check at runtime.
   (def- try-str-plan ((id i64) (mask i64) (strs (vec Check)) (i i64) (minl i64) (maxl i64) (pat (? pd/Pat))) -> (? FPlan)
     (if (fx>= i (len strs))
-      (if (and (not (null pat)) (fx< minl 0) (fx< maxl 0) (or (fx= mask 0) (not (fx= (fxand mask 16) 0))))
-        (match pat
-          ((pd/PFSwar2 flen w o1 l0 c0 l1 c1)
-           (make-fplan 15 id mask (fxor flen (fxor (fxshl w 8) (fxshl o1 16))) l0 c0 l1 c1
-                       (efv) (eiv) "" nil (map) (vec) (vec) (map)))
-          ((pd/PFSwar3 flen o2 l0 c0 l1 c1 l2 c2)
-           (let ((iv (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 l2) 1 c2)))
-             (make-fplan 16 id mask (fxor flen (fxshl o2 8)) l0 c0 l1 c1
-                         (efv) iv "" nil (map) (vec) (vec) (map))))
-          (_ (make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map))))
-        (make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map)))
+      (let ((ok-s (or (fx= mask 0) (not (fx= (fxand mask 16) 0)))))
+        (cond
+          ((and (null pat) ok-s)
+           (make-fplan 17 id mask minl maxl 0 0 0 (efv) (eiv) "" nil (map) (vec) (vec) (map)))
+          ((and (not (null pat)) (fx< minl 0) (fx< maxl 0) ok-s)
+           (match pat
+             ((pd/PFSwar2 flen w o1 l0 c0 l1 c1)
+              (make-fplan 15 id mask (fxor flen (fxor (fxshl w 8) (fxshl o1 16))) l0 c0 l1 c1
+                          (efv) (eiv) "" nil (map) (vec) (vec) (map)))
+             ((pd/PFSwar3 flen o2 l0 c0 l1 c1 l2 c2)
+              (let ((iv (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 l2) 1 c2)))
+                (make-fplan 16 id mask (fxor flen (fxshl o2 8)) l0 c0 l1 c1
+                            (efv) iv "" nil (map) (vec) (vec) (map))))
+             (_ (make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map)))))
+          (t (make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map)))))
       (match (at strs i)
         ((KLen op n)
           (cond
@@ -1440,15 +1444,15 @@
       ((not (plan-acyclic? (at ks i))) nil)
       (t (plans-acyclic? ks (fx+ i 1) n))))
 
-  ;; Evaluation cost rank of a child plan (0 cheapest const/bool/type, 1 enum/num/swar2, 2 swar3/str, 3 compound).
+  ;; Evaluation cost rank of a child plan (0 cheapest const/bool/type, 1 enum/num/swar2, 2 str/strlen/swar3, 3 compound).
   (def- plan-rank ((p FPlan)) -> i64
     (case (fplan-tag p)
       ((0 1 2 4) 0)
       ((5 6 15) 1)
-      ((3 16) 2)
+      ((3 16 17) 2)
       (else 3)))
 
-  ;; Counts required (req? = t) entries of rank rk in names/kids.
+  ;; Counts required entries of rank rk in names/kids.
   (def- count-bucket ((names (vec str)) (kids (vec FPlan)) (rs (map str bool)) (i i64) (nn i64) (rk i64) (acc i64)) -> i64
     (if (fx>= i nn)
       acc
@@ -1697,7 +1701,7 @@
                                ((and (fx> ns 0) (fx= nn 0) (fx= na 0) (fx= no 0))
                                 (try-str-plan id mask strs 0 -1 -1 nil))
                                ((and (fx> nn 0) (fx= ns 0) (fx= na 0) (fx= no 0))
-                                (try-num-plan id mask nums 0 0 0.0 0.0 0 0 0 0 0.0 0.0))
+                                (try-num-plan id mask nums 0 0 0.0 0.0 (fx- 0 (fxshl 1 60)) (fx- (fxshl 1 60) 1) 0 0 0.0 0.0))
                                ((and (fx> no 0) (fx= nn 0) (fx= ns 0) (fx= na 0))
                                 (try-obj-plan nodes id mask objs depth))
                                ((and (fx> na 0) (fx= nn 0) (fx= ns 0) (fx= no 0))
