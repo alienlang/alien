@@ -628,7 +628,7 @@ final class AndroidViewTypes {
 
     /** True when rec holds a tinted chrome role (its id lives in state[NS_CHROME_ROLE], 0 = none). */
     static boolean isTintedChrome(NodeRecord rec) {
-        return rec != null && rec.chromeRoleId() != 0 && (TextMeasureCache.chromeFlags(rec.chromeRoleId()) & 16) != 0;
+        return rec != null && rec.chromeRoleId() != 0 && AndroidViewChromeStyle.walkPlan(0, rec.chromeRoleId()) == 1;
     }
 
     /** Bounded per-backend pools whose slot/capacity/trim arithmetic runs in Typed Alien-S. */
@@ -739,7 +739,7 @@ final class AndroidViewTypes {
                 ((AlienLayoutViewGroup) v).resetSurfaceBoundsForPool();
             } else if (v instanceof ImageView) {
                 ImageView iv = (ImageView) v;
-                /* Always clear tint & filter: tintM3Children may tint a child without its DIRTY_IMAGE_TINT. */
+                /* Always clear tint & filter: walkChrome may tint a child without its DIRTY_IMAGE_TINT. */
                 if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
                     iv.setImageTintList(null);
                 }
