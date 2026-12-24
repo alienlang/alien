@@ -27,6 +27,7 @@
   (import ml.dist_4gpu :as d4)
   (import ml.llm_pretrain_4gpu :as pt)
   (import ml.ring_attn_8gpu :as ra)
+  (import ml.recsys_serving_contracts :as rsk)
   (export cp-init-mesh! cp-destroy-mesh! cp-make-tokens-local
           CpEngine cpengine-p cpengine-sess cpengine-rank cpengine-world cpengine-model cpengine-opts
           cp-engine-new! cp-engine-free!
@@ -46,7 +47,7 @@
   (def- round-up ((n i64) (q i64)) -> i64 (fx* (fx/ (fx+ n (fx- q 1)) q) q))
 
   ;; 128-element tensor alignment inside a flat parameter buffer.
-  (def- pad128 ((n i64)) -> i64 (round-up n 128))
+  (def- pad128 ((n i64)) -> i64 (rsk/rsk-pad128 n))
 
   ;; Token for element off of slot handle h.
   (def- at ((h i64) (off i64)) -> str (xf/xf-at h off))

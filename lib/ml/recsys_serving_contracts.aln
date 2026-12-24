@@ -1,0 +1,82 @@
+;;; lib/ml/recsys_serving_contracts.aln -- Scalar host-side serving and kernel-launch contracts.
+;;;
+;;; The RecSys serving pool, jagged attention planner, reload coordinator, sparse request
+;;; validator, quantizer, and double-buffered dataloader all make the same small decisions:
+;;; whether a size product overflows, where a row or tile ends, and whether a reload or a
+;;; buffer reuse is fenced. They live here as pure scalars, so the callers keep their error
+;;; messages and state threading while `bench/verify/ml` can extract the decisions themselves.
+
+(module ml.recsys_serving_contracts
+  (export rsk-safe-mul-p rsk-offset-step-ok-p rsk-row-index
+          rsk-tile-count rsk-seq-step-code
+          rsk-serve-cfg-ok-p rsk-reload-start-ok-p rsk-reload-commit-ok-p
+          rsk-sparse-id-code rsk-bag-len-ok-p
+          rsk-mx-shape-ok-p rsk-pad128
+          rsk-ring-slot-ok-p rsk-ring-next-slot rsk-ring-wait-p)
+
+  ;; True when a * b fits safely below 2^31 for packed vector lengths.
+  (def rsk-safe-mul-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0) (or (fx= b 0) (fx<= a (fx/ 2147483647 b)))))
+
+  ;; One adjacent CSR offset step does not go backwards.
+  (def rsk-offset-step-ok-p ((prev i64) (cur i64)) -> bool (fx<= prev cur))
+
+  ;; Element `off` of row `row` in a row-major buffer with the given stride.
+  (def rsk-row-index ((row i64) (stride i64) (off i64)) -> i64 (fx+ (fx* row stride) off))
+
+  ;; Tiles of width `bm` needed to cover `len` rows, for positive inputs.
+  (def rsk-tile-count ((len i64) (bm i64)) -> i64 (fx/ (fx+ len (fx- bm 1)) bm))
+
+  ;; Sequence-length step verdict: 0 accepts, 1 is negative, 2 exceeds the compiled maximum,
+  ;; and 3 runs past the compiled total. The subtraction form is the parent's, so a total at
+  ;; the fixnum ceiling behaves exactly as it did inline.
+  (def rsk-seq-step-code ((acc i64) (len i64) (total i64) (ms i64)) -> i64
+    (cond
+      ((fx< len 0) 1)
+      ((fx> len ms) 2)
+      ((fx> len (fx- total acc)) 3)
+      (t 0)))
+
+  ;; Serving feature and batch counts a request validator can work with.
+  (def rsk-serve-cfg-ok-p ((num-dense i64) (num-sparse i64) (max-items i64)) -> bool
+    (and (fx> num-dense 0) (fx>= num-sparse 0) (fx> max-items 0)))
+
+  ;; A queued reload may start only after admitted work drains: no live transaction, pending
+  ;; or ready batches, in-flight inference, or control workers may remain.
+  (def rsk-reload-start-ok-p ((queued i64) (txn i64) (pending i64) (ready i64)
+                              (inflight i64) (control i64)) -> bool
+    (and (fx> queued 0) (fx= txn 0) (fx= pending 0) (fx= ready 0)
+         (fx= inflight 0) (fx= control 0)))
+
+  ;; Commit needs the draining phase, no recorded failure, and at least one expected worker.
+  (def rsk-reload-commit-ok-p ((draining bool) (failed-len i64) (expected i64)) -> bool
+    (and draining (fx= failed-len 0) (fx> expected 0)))
+
+  ;; Sparse-ID verdict: 0 accepts, 1 is negative, and 2 is at or past a known vocabulary.
+  (def rsk-sparse-id-code ((el i64) (vocab i64)) -> i64
+    (cond ((fx< el 0) 1) ((and (fx> vocab 0) (fx>= el vocab)) 2) (t 0)))
+
+  ;; One sparse bag stays within the request limit.
+  (def rsk-bag-len-ok-p ((n i64)) -> bool (fx<= n 4096))
+
+  ;; MXFP4 shape one daemon verb accepts: signed-32-bit RPC dimensions, whole 32-wide scale
+  ;; blocks, a division-checked element count, and that verb's own grid inside 2^31 - 1 blocks
+  ;; (quantize launches per scale block; dequantize launches per 256 packed bytes).
+  (def rsk-mx-shape-ok-p ((n i64) (k i64) (quant-p bool)) -> bool
+    (and (fx>= n 1) (fx<= n 2147483647) (fx>= k 32) (fx<= k 2147483647)
+         (fx= (fxmod k 32) 0) (fx<= n (fx/ 1152921504606846975 k))
+         (if quant-p (fx<= (fx/ (fx+ (fx* n (fx/ k 32)) 7) 8) 2147483647)
+           (fx<= (fx/ (fx+ (fx* n (fx/ k 2)) 255) 256) 2147483647))))
+
+  ;; Rounds `n` up to the 128-element tensor alignment.
+  (def rsk-pad128 ((n i64)) -> i64 (fx* (fx/ (fx+ n 127) 128) 128))
+
+  ;; A ping-pong buffer has exactly slots 0 and 1.
+  (def rsk-ring-slot-ok-p ((s i64)) -> bool (or (fx= s 0) (fx= s 1)))
+
+  ;; The slot after `s`, so consecutive batches never share a buffer.
+  (def rsk-ring-next-slot ((s i64)) -> i64 (fx- 1 s))
+
+  ;; An upload must wait when both streams exist and the slot's compute-done event is armed.
+  (def rsk-ring-wait-p ((h2d i64) (cev i64) (used bool)) -> bool
+    (and (fx> h2d 0) (fx> cev 0) used)))

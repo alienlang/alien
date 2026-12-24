@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/core/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
-;;; Audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs,ServingSafetyProofs,RecSysProofs,PureAlnGpuProofs}.lean and
+;;; Audits every bench/verify/ml/*.lean module (including RecSysServingKernelProofs; an unlisted file fails
+;;; the directory-completeness check below) and
 ;;; bench/verify/serve_scale/{TpShardArenaProofs,TpCollectiveProtocolProofs}.lean with the canonical Lean 4 proof gate
 ;;; bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
 ;;; escape hatches, guillemet names, `{` in strings, exact comment/char/raw-string lexing, the import, attribute and
@@ -8,7 +9,7 @@
 ;;; scan, then `lean -DwarningAsError=true` on a private snapshot with a synthetic `#print axioms` for every public
 ;;; theorem, standard axioms only), requiring the gate's audited count to equal this driver's own theorem count.
 ;;; Local checks: zero em dashes, >= 42 theorems per bench/verify/ml/ module, >= 20 per bench/verify/serve_scale/
-;;; module, and >= 514 in total, every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
+;;; module, and >= 707 in total, every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
 ;;; static scan, and with `lean` each must also compile silently (exit 0, no output), so the rejection is the gate's
 ;;; doing. Every gate and plain `lean` run executes in one `sh/run-parallel` batch (`--jobs N`, default 8).
 ;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`. The gate runs with this driver's lean (`--lean`,
@@ -26,18 +27,31 @@
         "bench/verify/ml/QuantBoundProofs.lean"
         "bench/verify/ml/ServingSafetyProofs.lean"
         "bench/verify/ml/RecSysProofs.lean"
+        "bench/verify/ml/RecSysServingKernelExtracted.lean"
+        "bench/verify/ml/RecSysServingKernelProofs.lean"
         "bench/verify/ml/PureAlnGpuProofs.lean"
         "bench/verify/ml/PureAlnGpuSm90aProofs.lean"
         "bench/verify/serve_scale/TpShardArenaProofs.lean"
         "bench/verify/serve_scale/TpCollectiveProtocolProofs.lean"))
 
 ;; Minimum number of theorems across the proof modules.
-(def- min-total-theorems () -> i64 611)
+(def- min-total-theorems () -> i64 707)
 
 ;; Minimum number of theorems per module, so no module is a stub:
-;; strict floor 42 for bench/verify/ml/ modules and 20 for bench/verify/serve_scale/ modules.
+;; strict floor 42 for bench/verify/ml/ proof modules, 20 for bench/verify/serve_scale/ modules, and
+;; 9 generated AVal bridges for the one mechanically extracted support module (its hand-written
+;; proof module carries the 42 floor; the extraction gate, not this count, pins the generated file).
 (def- min-file-theorems-for ((path str)) -> i64
-  (if (s/starts-with path "bench/verify/serve_scale/") 20 42))
+  (cond
+    ((equal path "bench/verify/ml/RecSysServingKernelExtracted.lean") 9)
+    ((s/starts-with path "bench/verify/serve_scale/") 20)
+    (t 42)))
+
+;; Only the extracted RecSys pair may import, and the proof gate still applies its exact
+;; per-module allowlist (Init, the preludes, AlienSimp, and the extracted module) to both.
+(def- import-allowed-p ((path str)) -> bool
+  (or (equal path "bench/verify/ml/RecSysServingKernelExtracted.lean")
+      (equal path "bench/verify/ml/RecSysServingKernelProofs.lean")))
 
 ;; Per-module `lean` time limit in seconds.
 (def- lean-timeout-secs () -> i64 900)
@@ -150,6 +164,20 @@
 ;; Names of every `theorem` / `lemma` declared in comment-stripped code, in source order.
 (def- theorem-names ((code str)) -> (list str)
   (names-of-tokens (s/split-ws code) nil))
+
+;; Public theorem names only: a `private` token right before the keyword marks support, which
+;; the proof gate doesn't count or axiom-audit as a public claim.
+(def- public-names-of-tokens ((toks (list str)) (prev str) (acc (list str))) -> (list str)
+  (cond
+    ((null toks) (reverse acc))
+    ((and (or (equal (car toks) "theorem") (equal (car toks) "lemma")) (pairp (cdr toks)))
+     (public-names-of-tokens (cdr (cdr toks)) (car (cdr toks))
+                             (if (equal prev "private") acc (cons (car (cdr toks)) acc))))
+    (t (public-names-of-tokens (cdr toks) (car toks) acc))))
+
+;; Public `theorem` / `lemma` names in comment-stripped code.
+(def- public-theorem-names ((code str)) -> (list str)
+  (public-names-of-tokens (s/split-ws code) "" nil))
 
 ;; Whole-word `theorem` + `lemma` keyword count: `theorem-names` must return exactly this many names, so a parse gap
 ;; fails the audit instead of silently shrinking its coverage.
@@ -305,20 +333,21 @@
     (let* ((src (read-file path))
            (code (strip-lean src))
            (names (theorem-names code))
-           (n-thm (len names))
+           (n-thm (len (public-theorem-names code)))
            (n-kw (decl-keyword-count code))
-           (bad-words (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "unsafe" "partial"
-                            "implemented_by" "extern" "ofReduceBool" "trustCompiler" "import"))
+           (bad-words (append (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "unsafe" "partial"
+                                    "implemented_by" "extern" "ofReduceBool" "trustCompiler")
+                              (if (import-allowed-p path) nil (list "import"))))
            (hits (forbidden-hits code bad-words ""))
            (dashes (count-em-dash src 0 0))
-           (t1 (check (cat path " has 0 sorry/admit/axiom/native_decide/unsafe/import in code")
+           (t1 (check (cat path " has 0 escape hatches in code (imports only in the extracted pair)")
                       (fx= (len hits) 0) hits tally))
            (t2 (check (cat path " has 0 em dashes") (fx= dashes 0) (str dashes) t1))
            (floor (min-file-theorems-for path))
-           (t3 (check (cat path " declares >= " (str floor) " theorems")
+           (t3 (check (cat path " declares >= " (str floor) " public theorems")
                       (fx>= n-thm floor) (str n-thm) t2))
            (t4 (check (cat path " names every theorem / lemma declaration")
-                      (fx= n-thm n-kw) (cat (str n-thm) " named vs " (str n-kw) " keywords") t3)))
+                      (fx= (len names) n-kw) (cat (str (len names)) " named vs " (str n-kw) " keywords") t3)))
       (cons t4 n-thm))))
 
 ;; Static-audit every module, accumulating the tally and total theorem count.
@@ -422,7 +451,7 @@
     tally
     (let* ((p (car paths))
            (label (sh/basename p))
-           (n (len (theorem-names (strip-lean (read-file p)))))
+           (n (len (public-theorem-names (strip-lean (read-file p)))))
            (r (res m (cat "acr:" p)))
            (want (cat "[OK] " label ": " (str n) " public theorem(s), " (str n) " axiom report(s) verified")))
       (check-modules m (cdr paths)

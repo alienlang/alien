@@ -15,6 +15,7 @@
   (import ml.serve_pool :as sp)
   (import ml.serve_quant :as sq)
   (import ml.recsys_serve_cli :as rsc)
+  (import ml.recsys_serving_contracts :as rsk)
   (export
     CoordState make-coordstate coord-loop health-timer-loop
     make-router handle-predict handle-reload handle-healthz
@@ -746,8 +747,12 @@
     (let* ((st (coordrun-st cr))
            (q (coordstate-reload-queue st)))
       (if (or (null q) (not (null (coordstate-reload-txn st)))
-              (not (null (coordstate-pending st))) (not (rq-empty-p cr))
-              (fx> (sp/pool-total-inflight (coordstate-pool st)) 0) (not (null (coordstate-control-wids st))))
+              (fx> (coordstate-pending-reqs st) 0) (not (rq-empty-p cr))
+              (not (null (coordstate-control-wids st)))
+              (not (rsk/rsk-reload-start-ok-p (if (null q) 0 1) (if (null (coordstate-reload-txn st)) 0 1)
+                                               (coordstate-pending-reqs st) (if (rq-empty-p cr) 0 1)
+                                               (sp/pool-total-inflight (coordstate-pool st))
+                                               (if (null (coordstate-control-wids st)) 0 1))))
         cr
         (let* ((job (car q))
                (st1 (coordstate-with-reload-queue st (cdr q)))

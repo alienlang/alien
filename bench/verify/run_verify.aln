@@ -3613,6 +3613,8 @@
     (vec "MlMobileQuantContracts" 'extracted "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "lib/ml_mobile/verify_quant.aln" nil)
     (vec "MlMobileLayoutContracts" 'extracted "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "lib/ml_mobile/verify_layout.aln" nil)
     (vec "MlMobilePlanContracts" 'extracted "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
+    (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
+         "lib/ml/recsys_serving_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
     (vec "AlienSimp" 'tactic-pack "bench/verify/AlienSimp.lean" nil nil)
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
@@ -11463,6 +11465,15 @@
        (if (not (null bad))
          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienSimp Init-only allowlist"))
          (cons 'ok nil))))
+    ((equal label "RecSysServingKernelProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "RecSysServingKernelExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict RecSys serving Init-only allowlist")))
+         ((null (member "RecSysServingKernelExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import RecSysServingKernelExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "MediaProofs.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "MediaExtracted"))))
