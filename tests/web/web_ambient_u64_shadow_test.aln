@@ -1,0 +1,53 @@
+;;; tests/web/web_ambient_u64_shadow_test.aln -- lib/web builds and keeps its other stores
+;;; under a program's own strbuf-push-u64!. Top-level definitions of a program are ambient:
+;;; they shadow builtins inside imported modules. This program defines a strbuf-push-u64! that
+;;; pushes one "?". Being an ordinary function it consumes its builder argument, so a call that
+;;; also reads the builder in its word argument does not compile. The bytes around the 8-byte
+;;; words of the response head, the framing tail, "#blocked-url" and a table row must stay
+;;; intact.
+;;; Companions: web_ambient_{str,u32,fxadd,store}_shadow_test.aln, web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_u64_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.h1 :as h1)
+
+;; App-local 8-byte store: one "?" whatever the word.
+(def strbuf-push-u64! ((sb !strbuf) (v int)) -> !strbuf (strbuf-push-byte! sb 63))
+
+;; Abort unless got equals want, with the label and got.
+(def- chk ((label str) (got str) (want str)) -> bool
+  (if (equal got want) t (error (cat "FAIL web_ambient_u64_shadow_test: " label ": " got))))
+
+;; Response head prefix of status st with "content-length: ".
+(def- head-of ((st i64)) -> str
+  (strbuf-to-str (h1/push-head-prefix! st nil nil (strbuf-new 64))))
+
+;; Framing tail of body length 5.
+(def- tail-of ((ka bool)) -> str
+  (strbuf-to-str (h1/append-framing-tail! nil 5 ka (strbuf-new 64))))
+
+;; Emitted URL attribute value.
+(def- url-of ((u str)) -> str (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u)))
+
+;; Each output is its spec with every 8-byte word replaced by one "?".
+(def main () -> str
+  (let ((nosniff "x-content-type-options: nosniff\r\n")
+        (page (wh/safehtml-bytes
+                (wh/html-render-table-page-safe "T" 7 1 (lambda ((i i64)) -> str "A&B")
+                  (lambda ((i i64)) -> str "/x") "go"))))
+    (chk "own strbuf-push-u64!" (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) 0)) "?")
+    (chk "head 200" (head-of 200) (cat "??\n" nosniff "??"))
+    (chk "head 404" (head-of 404) (cat "HTTP/1.1 404 Not Found\r\n" nosniff "??"))
+    (chk "ka tail" (tail-of t) "5???\r\n\r\n")
+    (chk "close tail" (tail-of nil) "5\r\nconnection: close\r\n\r\n")
+    (chk "blocked empty" (url-of "") "?-url")
+    (chk "blocked scheme" (url-of "javascript:alert(1)") "?-url")
+    (chk "url" (url-of "https://e.x/?a&b") "https://e.x/?a&amp;b")
+    (chk "table page" page
+         (cat "<!doctype html><html><head><title>T</title></head><body><table><tbody><tr><td>7"
+              "?>A&amp;B??=\"/x\">go</a></td></tr></tbody></table></body></html>"))
+    "PASS web_ambient_u64_shadow_test"))

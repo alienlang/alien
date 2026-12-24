@@ -107,35 +107,24 @@
 
   ;; True iff tag is an HTML void element that MUST serialize without children or closing tag.
   (def html-void-tag-p ((tag sym)) -> bool
-    (case tag
-      ((meta link input img br hr) t)
-      (else nil)))
-
+    (case tag ((meta link input img br hr) t) (else nil)))
   ;; True iff tag is an RCDATA element (<title>, <textarea>) whose children MUST be escaped plain text only.
   (def html-rcdata-tag-p ((tag sym)) -> bool
-    (case tag
-      ((title textarea) t)
-      (else nil)))
+    (case tag ((title textarea) t) (else nil)))
 
   ;; True iff non-URL attribute name is in the closed allowlist (forbids on*, style, srcdoc, srcset, http-equiv, xmlns*).
   (def html-attr-allowed-p ((name sym)) -> bool
     (case name
       ((class id role title alt type name value placeholder colspan rowspan scope
         target rel method autocomplete for min max step maxlength rows cols
-        width height loading charset content lang) t)
-      (else nil)))
-
+        width height loading charset content lang) t) (else nil)))
   ;; True iff attr is a URL-bearing attribute routed exclusively through html-safe-url.
   (def html-url-attr-p ((name sym)) -> bool
-    (case name
-      ((href src action formaction cite poster) t)
-      (else nil)))
-
+    (case name ((href src action formaction cite poster) t) (else nil)))
   ;; True iff attr is an allowlisted HTML boolean attribute.
   (def html-bool-attr-p ((name sym)) -> bool
     (case name
-      ((disabled checked selected readonly required multiple autofocus open) t)
-      (else nil)))
+      ((disabled checked selected readonly required multiple autofocus open) t) (else nil)))
 
   ;; True iff suffix is valid for data-<suffix> or aria-<suffix> (1..64 lowercase [a-z0-9-]).
   (def html-safe-suffix-p ((s str)) -> bool (esc/html-safe-suffix-p s))
@@ -150,71 +139,111 @@
   ;; 2b. Static Tag & Attribute Literal Tables (Builder Program Codes)
   ;; ---------------------------------------------------------------------------
 
-  ;; Macro-time list of every allowlisted tag (html-tag-allowed-p), most frequent first so symbol dispatch chains
-  ;; stay short. A tag's position is its builder-program code: append new tags, never reorder.
-  (def- tag-table ()
-    '(div span p a li ul strong em td tr th table tbody thead h1 h2 h3 label input button form section article
-      header footer nav main aside img br hr ol dl dt dd code pre small time blockquote figure figcaption h4 h5 h6
-      select option textarea fieldset legend tfoot html head body title meta link))
-
-  ;; Macro-time list of every allowlisted plain (html-attr-allowed-p) and URL (html-url-attr-p) attribute name, most
-  ;; frequent first. Its position is its builder-program code: append new names, never reorder.
-  (def- attr-table ()
-    '(class id href type name value for action method src alt title role placeholder rel target autocomplete
-      colspan rowspan scope min max step maxlength rows cols width height loading charset content lang
-      formaction cite poster))
-
-  ;; Macro-time list of the allowlisted boolean attributes (html-bool-attr-p).
-  (def- bool-table ()
-    '(disabled checked selected readonly required multiple autofocus open))
-
-  ;; Macro-time case clauses for one table: each name mapped to its literal markup (open, close, lead and bare
-  ;; kinds), to its code (code kind) or, keyed by code, back to the quoted symbol (sym kind).
-  (def- table-clauses (xs i kind)
-    (if (null xs) nil
-      (let ((nm (str (car xs))))
-        (cons (case kind
-                (open (list (car xs) (cat "<" nm)))
-                (open-code (list i (cat "<" nm)))
-                (close (list (car xs) (cat "</" nm ">")))
-                (lead (list (car xs) (cat " " nm "=\"")))
-                (bare (list (car xs) (cat " " nm)))
-                (code (list (car xs) i))
-                (else (list i (list 'quote (car xs)))))
-              (table-clauses (cdr xs) (+ i 1) kind)))))
+  ;; Macro-time case clauses of one table, quoted whole per kind: name to markup (open, close,
+  ;; lead, bare) or builder-program code (code), and code to markup (open-code) or name (sym).
+  ;; Quoted, since list walks and arithmetic would call a program's own car, cdr or +.
+  ;; Most frequent name first (short dispatch chains). Append to every kind, never reorder.
+  (def- table-clauses (table kind)
+    (case table
+      (tags (case kind (open '((div "<div") (span "<span") (p "<p") (a "<a") (li "<li")
+          (ul "<ul") (strong "<strong") (em "<em") (td "<td") (tr "<tr") (th "<th")
+          (table "<table") (tbody "<tbody") (thead "<thead") (h1 "<h1") (h2 "<h2") (h3 "<h3")
+          (label "<label") (input "<input") (button "<button") (form "<form")
+          (section "<section") (article "<article") (header "<header") (footer "<footer")
+          (nav "<nav") (main "<main") (aside "<aside") (img "<img") (br "<br") (hr "<hr")
+          (ol "<ol") (dl "<dl") (dt "<dt") (dd "<dd") (code "<code") (pre "<pre")
+          (small "<small") (time "<time") (blockquote "<blockquote") (figure "<figure")
+          (figcaption "<figcaption") (h4 "<h4") (h5 "<h5") (h6 "<h6") (select "<select")
+          (option "<option") (textarea "<textarea") (fieldset "<fieldset") (legend "<legend")
+          (tfoot "<tfoot") (html "<html") (head "<head") (body "<body") (title "<title")
+          (meta "<meta") (link "<link")))
+        (open-code '((0 "<div") (1 "<span") (2 "<p") (3 "<a") (4 "<li") (5 "<ul") (6 "<strong")
+          (7 "<em") (8 "<td") (9 "<tr") (10 "<th") (11 "<table") (12 "<tbody") (13 "<thead")
+          (14 "<h1") (15 "<h2") (16 "<h3") (17 "<label") (18 "<input") (19 "<button")
+          (20 "<form") (21 "<section") (22 "<article") (23 "<header") (24 "<footer")
+          (25 "<nav") (26 "<main") (27 "<aside") (28 "<img") (29 "<br") (30 "<hr") (31 "<ol")
+          (32 "<dl") (33 "<dt") (34 "<dd") (35 "<code") (36 "<pre") (37 "<small") (38 "<time")
+          (39 "<blockquote") (40 "<figure") (41 "<figcaption") (42 "<h4") (43 "<h5") (44 "<h6")
+          (45 "<select") (46 "<option") (47 "<textarea") (48 "<fieldset") (49 "<legend")
+          (50 "<tfoot") (51 "<html") (52 "<head") (53 "<body") (54 "<title") (55 "<meta")
+          (56 "<link")))
+        (close '((div "</div>") (span "</span>") (p "</p>") (a "</a>") (li "</li>")
+          (ul "</ul>") (strong "</strong>") (em "</em>") (td "</td>") (tr "</tr>") (th "</th>")
+          (table "</table>") (tbody "</tbody>") (thead "</thead>") (h1 "</h1>") (h2 "</h2>")
+          (h3 "</h3>") (label "</label>") (input "</input>") (button "</button>")
+          (form "</form>") (section "</section>") (article "</article>") (header "</header>")
+          (footer "</footer>") (nav "</nav>") (main "</main>") (aside "</aside>")
+          (img "</img>") (br "</br>") (hr "</hr>") (ol "</ol>") (dl "</dl>") (dt "</dt>")
+          (dd "</dd>") (code "</code>") (pre "</pre>") (small "</small>") (time "</time>")
+          (blockquote "</blockquote>") (figure "</figure>") (figcaption "</figcaption>")
+          (h4 "</h4>") (h5 "</h5>") (h6 "</h6>") (select "</select>") (option "</option>")
+          (textarea "</textarea>") (fieldset "</fieldset>") (legend "</legend>")
+          (tfoot "</tfoot>") (html "</html>") (head "</head>") (body "</body>")
+          (title "</title>") (meta "</meta>") (link "</link>")))
+        (code '((div 0) (span 1) (p 2) (a 3) (li 4) (ul 5) (strong 6) (em 7) (td 8) (tr 9)
+          (th 10) (table 11) (tbody 12) (thead 13) (h1 14) (h2 15) (h3 16) (label 17)
+          (input 18) (button 19) (form 20) (section 21) (article 22) (header 23) (footer 24)
+          (nav 25) (main 26) (aside 27) (img 28) (br 29) (hr 30) (ol 31) (dl 32) (dt 33)
+          (dd 34) (code 35) (pre 36) (small 37) (time 38) (blockquote 39) (figure 40)
+          (figcaption 41) (h4 42) (h5 43) (h6 44) (select 45) (option 46) (textarea 47)
+          (fieldset 48) (legend 49) (tfoot 50) (html 51) (head 52) (body 53) (title 54)
+          (meta 55) (link 56)))
+        (else '((0 'div) (1 'span) (2 'p) (3 'a) (4 'li) (5 'ul) (6 'strong) (7 'em) (8 'td)
+          (9 'tr) (10 'th) (11 'table) (12 'tbody) (13 'thead) (14 'h1) (15 'h2) (16 'h3)
+          (17 'label) (18 'input) (19 'button) (20 'form) (21 'section) (22 'article)
+          (23 'header) (24 'footer) (25 'nav) (26 'main) (27 'aside) (28 'img) (29 'br)
+          (30 'hr) (31 'ol) (32 'dl) (33 'dt) (34 'dd) (35 'code) (36 'pre) (37 'small)
+          (38 'time) (39 'blockquote) (40 'figure) (41 'figcaption) (42 'h4) (43 'h5) (44 'h6)
+          (45 'select) (46 'option) (47 'textarea) (48 'fieldset) (49 'legend) (50 'tfoot)
+          (51 'html) (52 'head) (53 'body) (54 'title) (55 'meta) (56 'link)))))
+      (attrs (case kind (lead '((class " class=\"") (id " id=\"") (href " href=\"")
+          (type " type=\"") (name " name=\"") (value " value=\"") (for " for=\"")
+          (action " action=\"") (method " method=\"") (src " src=\"") (alt " alt=\"")
+          (title " title=\"") (role " role=\"") (placeholder " placeholder=\"") (rel " rel=\"")
+          (target " target=\"") (autocomplete " autocomplete=\"") (colspan " colspan=\"")
+          (rowspan " rowspan=\"") (scope " scope=\"") (min " min=\"") (max " max=\"")
+          (step " step=\"") (maxlength " maxlength=\"") (rows " rows=\"") (cols " cols=\"")
+          (width " width=\"") (height " height=\"") (loading " loading=\"")
+          (charset " charset=\"") (content " content=\"") (lang " lang=\"")
+          (formaction " formaction=\"") (cite " cite=\"") (poster " poster=\"")))
+        (code '((class 0) (id 1) (href 2) (type 3) (name 4) (value 5) (for 6) (action 7)
+          (method 8) (src 9) (alt 10) (title 11) (role 12) (placeholder 13) (rel 14)
+          (target 15) (autocomplete 16) (colspan 17) (rowspan 18) (scope 19) (min 20) (max 21)
+          (step 22) (maxlength 23) (rows 24) (cols 25) (width 26) (height 27) (loading 28)
+          (charset 29) (content 30) (lang 31) (formaction 32) (cite 33) (poster 34)))
+        (else '((0 'class) (1 'id) (2 'href) (3 'type) (4 'name) (5 'value) (6 'for)
+          (7 'action) (8 'method) (9 'src) (10 'alt) (11 'title) (12 'role) (13 'placeholder)
+          (14 'rel) (15 'target) (16 'autocomplete) (17 'colspan) (18 'rowspan) (19 'scope)
+          (20 'min) (21 'max) (22 'step) (23 'maxlength) (24 'rows) (25 'cols) (26 'width)
+          (27 'height) (28 'loading) (29 'charset) (30 'content) (31 'lang) (32 'formaction)
+          (33 'cite) (34 'poster)))))
+      (else '((disabled " disabled") (checked " checked") (selected " selected")
+        (readonly " readonly") (required " required") (multiple " multiple")
+        (autofocus " autofocus") (open " open")))))
 
   ;; Expand a constant case dispatch over a literal table, so every lookup returns a preallocated literal.
   (defmacro table-case (x table kind dflt)
-    `(case ,x ,@(table-clauses (case table (tags (tag-table)) (attrs (attr-table)) (else (bool-table))) 0 kind)
-       (else ,dflt)))
+    `(case ,x ,@(table-clauses table kind) (else ,dflt)))
 
   ;; "<tag" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
   (def- tag-open-lit ((tag sym)) -> str
     (if (eq tag '___never-tag) (tag-open-lit 'x) (table-case tag tags open "")))
-
   ;; "<tag" for the tag with program code c ("" otherwise), by constant-time dispatch on the code.
   (def- tag-open-lit-code ((c i64)) -> str (table-case c tags open-code ""))
-
   ;; "</tag>" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
   (def- tag-close-lit ((tag sym)) -> str
     (if (eq tag '___never-tag) (tag-close-lit 'x) (table-case tag tags close "")))
-
   ;; " name=\"" for an allowlisted plain or URL attribute; any other name is spelled out at run time (one copy).
   (def- attr-lead ((nm sym)) -> str
     (if (eq nm '___never-attr) (attr-lead 'x) (table-case nm attrs lead (cat " " (str nm) "=\""))))
-
   ;; " name" for an allowlisted boolean attribute; any other name is spelled out at run time.
   (def- bool-lit ((nm sym)) -> str (table-case nm bools bare (cat " " (str nm))))
-
   ;; Tag with program code c, or nil when c is not a tag code.
   (def- tag-of-code ((c i64)) -> (? sym) (table-case c tags sym nil))
-
   ;; Attribute with program code c, or nil when c is not an attribute code.
   (def- attr-of-code ((c i64)) -> (? sym) (table-case c attrs sym nil))
-
   ;; Program code of an allowlisted tag, or -1 (used by builder-program compilers such as defview).
   (def html-prog-tag-code ((tag sym)) -> i64 (table-case tag tags code -1))
-
   ;; Program code of an allowlisted plain or URL attribute, or -1.
   (def html-prog-attr-code ((nm sym)) -> i64 (table-case nm attrs code -1))
 
@@ -1791,9 +1820,12 @@
       (let* ((uid (fx+ base i)) (nm (funcall name-fn uid)) (u (funcall url-fn uid))
              ((sb1 !strbuf) (esc/strbuf-push-i64-fast! sb uid))
              ((sb5 !strbuf) (if (or (fx<= (fx* 6 (fx+ (fx+ (string-length nm) (string-length u)) 2)) room) (esc/html-escaped-fit-p u nm room))
-               (let* (((sb3 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62) nm))
-                      ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765)))
-                 (esc/strbuf-push-safe-url! sb4 u))
+               (let* (((sb2 !strbuf)
+                       (strbuf-push-byte! (esc/push-lit64! sb1 7238476739762204476) 62))
+                      ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 nm))
+                      ((sb4 !strbuf) (esc/push-lit64! sb3 7238476739762204476))
+                      ((sb5 !strbuf) (esc/push-lit64! sb4 7378429356061834302)))
+                 (esc/strbuf-push-safe-url! (strbuf-push-u16! sb5 8765) u))
                (strbuf-push-str! sb1 "</td><td></td><td><a href=\"#blocked-url"))))
         (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last room
           (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))))

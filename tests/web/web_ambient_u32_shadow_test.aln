@@ -1,0 +1,60 @@
+;;; tests/web/web_ambient_u32_shadow_test.aln -- A program's own strbuf-push-u32! does not
+;;; reach the words that lib/web writes with other stores. Top-level definitions of a program
+;;; are ambient: they shadow builtins inside imported modules. This program defines a
+;;; strbuf-push-u32! that pushes one "?", then checks the 8-byte words of the keep-alive
+;;; framing tail and of "#blocked-url" (both end in one u32 word), the status-200 head and a
+;;; table row.
+;;; Companions: web_ambient_{str,u64,fxadd,store}_shadow_test.aln, web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_u32_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import result :as res)
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.types :as wt)
+(import web.h1 :as h1)
+
+;; App-local 4-byte store: one "?" whatever the word.
+(def strbuf-push-u32! ((sb !strbuf) (v int)) -> !strbuf (strbuf-push-byte! sb 63))
+
+;; Abort on the first failing check with its label and output.
+(def- chk ((label str) (got str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_u32_shadow_test: " label ": " got))))
+
+;; s contains part.
+(def- has-p ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+
+;; A rejected URL still starts with the 8-byte word "#blocked".
+(def- blocked-check ((u str)) -> bool
+  (let ((got (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u))))
+    (chk "blocked url" got (string-eq-at got 0 "#blocked"))))
+
+;; Keep-alive framing tail of body length n, up to its last 4 bytes.
+(def- tail-check ((n i64)) -> bool
+  (let ((got (strbuf-to-str (h1/append-framing-tail! nil n t (strbuf-new 64)))))
+    (chk "ka tail" got (string-eq-at got 0 (cat (str n) "\r\nconnection: keep-alive")))))
+
+;; Word-store markup of the head, the framing tail, a whole response, URLs and a table row.
+(def main () -> str
+  (let* ((lf (bytes-byte 10))
+         (h (strbuf-to-str (h1/push-head-prefix! 200 nil nil (strbuf-new 64))))
+         (pg (wh/safehtml-bytes
+               (wh/html-render-table-page-safe "T" 7 1 (lambda ((i i64)) -> str "ab")
+                 (lambda ((i i64)) -> str "") "go"))))
+    (chk "own strbuf-push-u32!" ""
+         (equal (strbuf-to-str (strbuf-push-u32! (strbuf-new 8) 1094795585)) "?"))
+    (chk "head 200" h
+         (equal h "HTTP/1.1 200 OK\r\nx-content-type-options: nosniff\r\ncontent-length: "))
+    (tail-check 5)
+    (tail-check 1234567)
+    (match (h1/web-serialize-h1-response (wt/resp-text 200 "hello") nil t)
+      ((res/Err e) (chk "response" e nil))
+      ((res/Ok w) (chk "response" w (has-p w "content-length: 5\r\nconnection: keep-alive"))))
+    (blocked-check "")
+    (blocked-check "javascript:alert(1)")
+    (blocked-check (cat "https://e.x/a" lf))
+    (blocked-check (cat "/a" lf))
+    (chk "table row" pg (has-p pg "7</td><td>ab</td><td><a href=\"#blocked"))
+    "PASS web_ambient_u32_shadow_test"))
