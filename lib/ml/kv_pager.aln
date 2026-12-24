@@ -158,19 +158,15 @@
       ((null (cdr xs)) (car xs))
       (t (last-int (cdr xs)))))
 
-  ;; Replace the element at index idx in an integer list with val.
-  (def- set-nth-int-loop ((xs (list i64)) (idx i64) (val i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (rev-ints acc))
-      ((fx= idx 0) (rev-ints-into acc (cons val (cdr xs))))
-      (t (set-nth-int-loop (cdr xs) (fx- idx 1) val (cons (car xs) acc)))))
+  ;; Tail-recursive helper replacing the final element of a non-empty integer list in one pass.
+  (def- replace-last-int-loop ((xs (list i64)) (val i64) (acc (list i64))) -> (list i64)
+    (if (null (cdr xs))
+      (rev-ints-into acc (list val))
+      (replace-last-int-loop (cdr xs) val (cons (car xs) acc))))
 
-  ;; Replace the final element of a non-empty integer list with val.
+  ;; Replace the final element of an integer list with val in one pass.
   (def- replace-last-int ((xs (list i64)) (val i64)) -> (list i64)
-    (let ((n (length xs)))
-      (if (fx<= n 0)
-        '()
-        (set-nth-int-loop xs (fx- n 1) val '()))))
+    (if (null xs) '() (replace-last-int-loop xs val '())))
 
   ;; Remove all occurrences of target from an integer list preserving order.
   (def- remove-int-loop ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
@@ -204,11 +200,24 @@
       acc
       (rev-write-slots-loop (cdr xs) (cons (car xs) acc))))
 
-  ;; Mix exactly n token IDs; callers pass a known full block or a complete stored key.
-  (def- hash120-mix-ints ((h (pair i64 i64)) (toks (list i64)) (n i64)) -> (pair i64 i64)
+  ;; Unboxed 60-bit SplitMix avalanche matching ml.num/mix60 bit-for-bit.
+  (def- mix60-u ((x i64) (c1 i64) (c2 i64)) -> i64
+    (let* ((x1 (fxand (fx* (fxxor x (fxshr x 30)) c1) 1152921504606846975))
+           (x2 (fxand (fx* (fxxor x1 (fxshr x1 27)) c2) 1152921504606846975)))
+      (fxand (fxxor x2 (fxshr x2 31)) 1152921504606846975)))
+
+  ;; Mix exactly n token IDs using unboxed 60-bit limbs (zero per-token pair allocation).
+  ;; @opt-hot
+  (def- hash120-mix-ints-ab ((a i64) (b i64) (toks (list i64)) (n i64)) -> (pair i64 i64)
     (if (fx= n 0)
-      h
-      (hash120-mix-ints (num/hash120-mix-int h (car toks)) (cdr toks) (fx- n 1))))
+      (cons a b)
+      (let* ((v (car toks))
+             (v0 (fxand v 1152921504606846975))
+             (sgn (if (fx< v 0) 2654435769 1013904223))
+             (a1 (mix60-u (fxxor a v0) 484763065 321982955))
+             (b1 (mix60-u (fxxor (fxxor b (fxxor (fxshr v0 1) sgn)) a1) 321982955 484763065))
+             (a2 (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975)))
+        (hash120-mix-ints-ab a2 b1 (cdr toks) (fx- n 1)))))
 
   ;; Hash namespace fields once for a walk. In collision mode no hash work is needed.
   (def- radix-ns-seed ((override (? str)) (ns CacheNamespace)) -> (pair i64 i64)
@@ -226,7 +235,7 @@
     (if (null override)
       (let* ((h1 (num/hash120-mix-int seed parent-id))
              (h2 (num/hash120-mix-int h1 n))
-             (h3 (hash120-mix-ints h2 toks n)))
+             (h3 (hash120-mix-ints-ab (car h2) (cdr h2) toks n)))
         (cat (str (car h3)) ":" (str (cdr h3))))
       override))
 
@@ -235,6 +244,7 @@
     (radix-key-for-segment override (radix-ns-seed override ns) parent-id toks (length toks)))
 
   ;; Compare the stored full token list against the next n prompt tokens without allocating.
+  ;; @opt-hot
   (def- same-segment-p ((stored (list i64)) (incoming (list i64)) (n i64)) -> bool
     (cond
       ((fx= n 0) (null stored))
@@ -343,6 +353,7 @@
         (lru-heap-fill (cdr xs) h1 (fx+ i 1)))))
 
   ;; Sifts node i down in packed min-heap h[0..2*sz) ordered by (last-tick, entry-id).
+  ;; @opt-hot
   (def- lru-heap-sift-down ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l sz)
@@ -373,6 +384,7 @@
               (lru-heap-sift-down h2 sz m2)))))))
 
   ;; Builds packed min-heap h[0..2*sz) bottom-up in O(sz) time.
+  ;; @opt-hot
   (def- lru-heap-build ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
     (if (fx< i 0)
       h
@@ -661,12 +673,13 @@
          (cons 'ok st1)))))
 
   ;; Emit the contiguous offsets of one block in reverse plan order.
+  ;; @opt-hot
   (def- emit-slot-run ((phys i64) (off i64) (end i64) (acc (list WriteSlotOp))) -> (list WriteSlotOp)
     (if (fx>= off end)
       acc
       (emit-slot-run phys (fx+ off 1) end (cons (make-writeslotop phys off) acc))))
 
-  ;; Finalize the sequence's table once after appending all fresh blocks.
+  ;; Finalize the sequence's table once after appending fresh blocks (O(num-blocks) list append at block boundaries).
   (def- finish-seq-prepare ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
                             (blks (list i64)) (new-blks (list i64)) (replaced bool)) -> KvPagerState
     (if (and (null new-blks) (not replaced))
@@ -812,9 +825,7 @@
                 (tick (next-counter (kvpagerstate-tick st)))
                 (ent (make-radixentry eid pid (radixentry-child-count existing) (radixentry-ns existing)
                                       (radixentry-exact-tokens existing) canonical tick)))
-           (vec (make-kvpagerstate (kvpagerstate-cfg st) free1 refs1 rref (kvpagerstate-seq-tables st)
-                                    rnodes (put rby eid ent) (kvpagerstate-next-entry-id st) tick
-                                    (kvpagerstate-seq-rev-tokens st) (kvpagerstate-pending-writes st) override)
+           (vec (pager-state-with st ((free-list free1) (seq-refs refs1) (radix-by-id (put rby eid ent)) (tick tick)))
                 eid canonical)))
         ((get rref phys) (vec st -1 phys))
         (t
@@ -829,9 +840,8 @@
                                                      (next-counter (radixentry-child-count parent))
                                                      (radixentry-ns parent) (radixentry-exact-tokens parent)
                                                      (radixentry-phys-block parent) (radixentry-last-tick parent))))))
-           (vec (make-kvpagerstate (kvpagerstate-cfg st) free refs (put rref phys t) (kvpagerstate-seq-tables st)
-                                    (radix-bucket-add rnodes hkey eid) rby2 (next-counter eid) tick
-                                    (kvpagerstate-seq-rev-tokens st) (kvpagerstate-pending-writes st) override)
+           (vec (pager-state-with st ((radix-ref (put rref phys t)) (radix-nodes (radix-bucket-add rnodes hkey eid))
+                                      (radix-by-id rby2) (next-entry-id (next-counter eid)) (tick tick)))
                 eid phys))))))
 
   ;; Walk newly full blocks once, keeping canonical IDs and replacements in reverse order.
@@ -855,7 +865,7 @@
                                     eid (cons eid rev-eids) (cons phys1 rev-phys)
                                     (or replaced (not (fx= phys phys1))))))))
 
-  ;; Publish the sequence's updated ancestry and any canonicalized physical block IDs once.
+  ;; Publish the sequence's updated ancestry and canonicalized block IDs once per full-block boundary (O(num-blocks)).
   (def- register-full-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
                               (old-full i64) (new-full i64) (toks (list i64)) (bsz i64)) -> KvPagerState
     (let* ((eids (seqkventry-block-entry-ids seq))
@@ -970,19 +980,12 @@
                                        (kvpagerstate-seq-refs st)
                                        (kvpagerstate-radix-ref st)
                                        (kvpagerstate-free-list st))))
-        (make-kvpagerstate
-          (kvpagerstate-cfg st)
-          (cdr rel)
-          (car rel)
-          (kvpagerstate-radix-ref st)
-          (del (kvpagerstate-seq-tables st) seq-id)
-          (kvpagerstate-radix-nodes st)
-          (kvpagerstate-radix-by-id st)
-          (kvpagerstate-next-entry-id st)
-          (kvpagerstate-tick st)
-          (del (kvpagerstate-seq-rev-tokens st) seq-id)
-          (del (kvpagerstate-pending-writes st) seq-id)
-          (kvpagerstate-hash-override-key st)))))
+        (pager-state-with st
+          ((free-list (cdr rel))
+           (seq-refs (car rel))
+           (seq-tables (del (kvpagerstate-seq-tables st) seq-id))
+           (seq-rev-tokens (del (kvpagerstate-seq-rev-tokens st) seq-id))
+           (pending-writes (del (kvpagerstate-pending-writes st) seq-id)))))))
 
   ;; Collect initial Radix entry IDs matching ns-pred into a set.
   (def- (collect-matching-radix-loop !e) ((eids (list i64)) (rby (map i64 RadixEntry))
@@ -1164,7 +1167,7 @@
       ((null xs) (rev-ints-into rev (repeat-int-loop left -1 nil)))
       (t (block-table-loop (cdr xs) (fx- left 1) (cons (car xs) rev)))))
 
-  ;; Return seq-id's physical block table padded with -1 to exact length max-blocks.
+  ;; Return seq-id's physical block table padded with -1 to exact length max-blocks (O(max-blocks) per step).
   (def pager-seq-block-table ((st KvPagerState) (seq-id i64) (max-blocks i64)) -> (list i64)
     (if (fx<= max-blocks 0)
       nil
