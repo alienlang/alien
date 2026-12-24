@@ -42,27 +42,30 @@ export const dbErr = (c, m, s = 0, d = undefined) => new AlienDBError(c, m, s, d
 const raise = (e) => { throw e; };
 export const need = (v, c, m) => v ?? raise(dbErr(c, m));
 // Read-only accessors for the corresponding _name fields.
+const defProp = Object.defineProperty;
 export const roProps = (cls, names, configurable = false) => {
   for (const k of names.split(' '))
-    Object.defineProperty(cls.prototype, k, { configurable, get() { return this[`_${k}`]; } });
+    defProp(cls.prototype, k, { configurable, get() { return this[`_${k}`]; } });
 };
 export const te = new TextEncoder(), tdFatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const dataView = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
-// DataView checks the span and rejects detached or array-like backing stores before Uint8Array can copy them.
-function boundView(x, n, st = {}) {
+// Cached intrinsic getters: shadowed or patched accessors never change or reject the bytes read.
+const descs = Object.getOwnPropertyDescriptors, ta = descs(Object.getPrototypeOf(Uint8Array.prototype));
+const spans = [ta, descs(DataView.prototype)].map((d) => [d.buffer.get, d.byteOffset.get, d.byteLength.get]);
+const bufs = [ArrayBuffer, globalThis.SharedArrayBuffer].map((T) => T && descs(T.prototype).byteLength.get);
+const tagOf = ta[Symbol.toStringTag].get, [bufOf, offOf, taLen] = spans[0];
+const dataView = (b) => b === _serPool ? poolView : new DataView(bufOf.call(b), offOf.call(b), taLen.call(b));
+// Uncopied byte view; rejects non-binary, detached or shrunk input.
+function boundView(x, st = {}) {
   try {
-    const b = x.buffer, o = x.byteOffset, len = n ?? x.byteLength;
-    if (Number.isSafeInteger(o) && Number.isSafeInteger(len))
-      return new Uint8Array(new DataView(b, o, len).buffer, o, len);
+    if (!ArrayBuffer.isView(x)) { try { bufs[0].call(x); } catch { bufs[1].call(x); } return new Uint8Array(x); }
+    const typed = tagOf.call(x); // A shrunk typed array reports 0; only copyWithin() still throws once JIT-compiled.
+    if (typed) ta.copyWithin.value.call(x, 0, 0, 0);
+    return new Uint8Array(...spans[typed ? 0 : 1].map((g) => g.call(x)));
   } catch {}
-  throw st.e = dbErr('bad-argument', 'buffer bounds');
+  throw st.e = dbErr('bad-argument', ArrayBuffer.isView(x) ? 'buffer bounds' : 'expected binary buffer');
 }
-export function toOwnedBytes(raw) {
-  if (ArrayBuffer.isView(raw)) return boundView(raw).slice();
-  if (raw instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && raw instanceof SharedArrayBuffer))
-    return new Uint8Array(raw).slice();
-  throw dbErr('bad-argument', 'expected binary buffer');
-}
+export const toOwnedBytes = (raw) => boundView(raw).slice();
+defProp(toOwnedBytes, 'view', { value: (x) => boundView(x) });
 export const wipeSealCfg = (s) => {
   if (!s || typeof s !== 'object') return;
   for (const k of ['dbId', 'dekAtRest', 'dekSync']) if (s[k] instanceof Uint8Array) s[k].fill(0);
@@ -144,13 +147,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 8): older or trapping codecs fail closed here, never at first use.
+  // Op 0 ABI probe ([] -> MvU32 9): older or trapping codecs fail closed here, never at first use.
   let r = -1, ok = false;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = r === 5 ? wcU8(w, outPtr, 5) : null;
-    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 8;
+    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 9;
   } catch { ok = false; }
   if (!ok) { teardownWc(w); throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`); }
   return w;
@@ -195,11 +198,12 @@ const wcCall = (fn, wIo = 0, wOut = 0) => wcRun(requireWc(), fn, wIo, wOut);
 function allocDyn(w, cap, spans, tag) {
   const ptr = Number(w.e.alien_wasm_alloc(cap)) >>> 0;
   if (!ptr) throw dbErr('capacity-exceeded', 'wasm alloc');
-  let err = null;
-  for (const [p, s] of spans) {
-    try { assertDisjointPair(w.e, ptr, cap, p, s, tag); } catch (e) { if (!err) err = e; }
+  try { for (const [p, s] of spans) assertDisjointPair(w.e, ptr, cap, p, s, tag); }
+  catch (err) {
+    for (const [, , st] of spans) if (st) st.aliased = true;
+    _wc = null;
+    throw err;
   }
-  if (err) { for (const [, , st] of spans) if (st) st.aliased = true; _wc = null; throw err; }
   return ptr;
 }
 function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
@@ -208,7 +212,7 @@ function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
   try { return fn(ptr, n, inSt); }
   finally { if (!inSt.aliased) { zeroSpan(w.e, ptr, n, n); safeFree(w.e, ptr, n); } }
 }
-function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut) {
+function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, dst) {
   const dynOut = needOut > w.outCap, outCap = dynOut ? needOut : w.outCap, scP = w.ioPtr + WC_CTL_IN_CAP;
   const outP = !dynOut ? w.outPtr : allocDyn(w, outCap, [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]]
     .concat(inP === w.ioPtr ? [] : [[inP, inCap, inSt]]), 'ctlOut');
@@ -216,35 +220,50 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut) {
   let r = -1, ok = false;
   try {
     r = w.e.adm_web_ctl(op, inP, bLen, scP, outP, outCap);
-    if (r > outCap) throw dbErr('protocol-error', 'ctl output overflow');
+    const cap = op >= 40 && op <= 47 ? [545, 13, 101, 73, outCap, 57, 77, 29][op - 40] ?? outCap : outCap;
+    if (!Number.isInteger(r) || r > cap) throw dbErr('protocol-error', 'ctl output overflow');
     if (r <= 0) return r < 0 ? undefined : null;
-    const { val, next } = decodeTrustedMv(wcU8(w, outP, r), 0, r, 0, copies);
+    const raw = wcU8(w, outP, r);
+    if (dst) {
+      const n = r - 5, at = { 40: 24, 42: 28, 43: 0 }[op]; // Count offset.
+      if (raw[0] !== 6 || readU32LE(raw, 1) !== n
+          || (at === undefined ? r !== cap : readU32LE(raw, at + 5) * (op === 40 ? 32 : 1) !== n - at - 4))
+        throw dbErr('protocol-error', 'seal prefix');
+      ok = true; // Dst errors keep the codec.
+      const body = raw.slice(5); // Owned first: dst() may reenter the codec.
+      try {
+        const to = dst(); // set() checks the intrinsic length.
+        try { if (to instanceof Uint8Array) return Uint8Array.prototype.set.call(to, body), n; } catch {}
+        throw dbErr('capacity-exceeded', 'seal dst');
+      } finally { body.fill(0); }
+    }
+    const { val, next } = decodeTrustedMv(raw, 0, r, 0, copies);
     if (next !== r) throw dbErr('protocol-error', 'mv trailing bytes');
     ok = true;
     return val;
   } catch (err) {
     for (const b of copies) b.fill(0);
-    _wc = null;
+    if (!ok) _wc = null;
     throw err;
   } finally {
-    // Ctl ABI v8 wipes the scratch each op wrote (op 20 stays in this fixed 192 KiB span); JS wipes it all on failure.
+    // Ctl ABI v9 wipes the scratch each op wrote (op 20 stays in this fixed 192 KiB span); JS wipes it all on failure.
     if (!ok) zeroSpan(w.e, scP, WC_SC_CAP);
     zeroSpan(w.e, outP, outCap, ok ? r : outCap);
     if (dynOut) safeFree(w.e, outP, outCap);
   }
 }
-export function wcCtl(op, args, lim = ADMQ_MAX_BYTES - 20) {
+export function wcCtl(op, args, lim = ADMQ_MAX_BYTES - 20, dst = null) {
   const max = ADMQ_MAX_BYTES - 20, end = Number.isFinite(lim) && lim > 0 ? Math.min(lim, max) : max;
   return withWire(args, end, false, (w, p, n, cap, st) => {
     // Op 20 writes <= 61 B per >= 95 B edition, op 30 adds <= 27 B per >= 31 B column.
     const size = [17, 20, 30, 32].includes(op) ? Math.min(ADMQ_MAX_BYTES, n * (op === 30 ? 2 : 1) + 2048) : 0;
-    return wcCtlExec(w, op, p, cap, st, n, size);
+    return wcCtlExec(w, op, p, cap, st, n, size, dst);
   });
 }
 // wcCtl over caller SDK values: serializer input rejects yield null (callers raise their own code); Wasm checks types.
 // Inputs cap at 64 KiB (schema 30 / query 32) or 4 KiB, so oversized values fail in O(1) and never grow Wasm memory.
-export function wcCtlIn(op, args) {
-  try { return wcCtl(op, args, op === 30 || op === 32 ? 65536 : 4096); } catch (e) {
+export function wcCtlIn(op, args, dst = null) {
+  try { return wcCtl(op, args, op === 30 || op === 32 ? 65536 : 4096, dst); } catch (e) {
     if (e?.code === 'bad-argument' || (e?.code === 'protocol-error' && e.status)) return null;
     throw e;
   }
@@ -331,8 +350,8 @@ function utf8LenWithin(s, maxB) {
   }
   return n;
 }
+const _serPool = new Uint8Array(65536), poolView = new DataView(_serPool.buffer);
 const walkState = (end, buf = null) => ({ buf, view: buf && dataView(buf), pos: 0, end, e: null });
-const _serPool = new Uint8Array(65536);
 let _serBusy = false;
 function serFree(s) {
   s.buf.fill(0, 0, s.pos);
@@ -378,10 +397,9 @@ function mvWalk(s, x, d, rsv) {
 function mvSpan(s, x, d, rsv, snap, room) {
   const str = typeof x === 'string';
   if (str || x instanceof Uint8Array) {
-    const n = str ? utf8LenWithin(x, room - 5) : x.byteLength;
-    if (str ? n < 0 : !isIntIn(n, 0, room - 5)) serFail(s, str && n === -2 ? 11 : 1);
-    if (snap && !str && !ArrayBuffer.isView(x)) serFail(s, 0, 'expected binary buffer');
-    const bytes = str ? null : boundView(x, n, s), p = s.pos + 5;
+    const bytes = str ? null : boundView(x, s), n = str ? utf8LenWithin(x, room - 5) : taLen.call(bytes);
+    if (str ? n < 0 : n > room - 5) serFail(s, str && n === -2 ? 11 : 1);
+    const p = s.pos + 5;
     if (!snap) writeTag(s, str ? 5 : 6, 5 + n, n);
     s.pos = p + n;
     if (snap) return str ? x : new Uint8Array(bytes);
@@ -400,7 +418,7 @@ function mvSpan(s, x, d, rsv, snap, room) {
   s.pos += 5;
   for (let i = 0; i < len; i++) {
     if (s.end - s.pos < rsv + len - i) serFail(s, 1);
-    if (!Object.prototype.hasOwnProperty.call(x, i)) serFail(s, 16, 'admp: sparse array');
+    if (!Object.hasOwn(x, i)) serFail(s, 16, 'admp: sparse array');
     if (snap) out[i] = mvWalk(s, x[i], d + 1, 0);
     else mvWalk(s, x[i], d + 1, rsv + len - i - 1);
   }
@@ -469,12 +487,12 @@ export function snapshotArgs(v) {
   catch (e) { throw e && e === st.e ? e : dbErr('bad-arg', 'invalid args'); }
 }
 // Heap budget left after x at depth d (negative when over budget or unencodable). A byte array costs O(1) from its
-// byteLength alone, and a list pays for all its slots before the first item getter runs.
+// intrinsic byteLength alone, and a list pays for all its slots before the first item getter runs.
 function heapLeft(x, d, left) {
   if (x === null || typeof x === 'boolean') return left;
   if (typeof x === 'bigint' || typeof x === 'number') return isI61(x) || Number.isFinite(x) ? left : -1;
   if (typeof x === 'string' || x instanceof Uint8Array) {
-    const n = typeof x === 'string' ? utf8LenWithin(x, left) : x.byteLength;
+    const n = typeof x === 'string' ? utf8LenWithin(x, left) : tagOf.call(x) ? taLen.call(x) : -1;
     return isIntIn(n, 0, left) ? left - ((n + 8) & ~7) : -1;
   }
   const len = Array.isArray(x) ? x.length : -1;

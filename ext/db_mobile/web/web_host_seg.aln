@@ -12,12 +12,6 @@
     (wc/write-u32-le! out-req 4 need)
     rc)
 
-  ;; Zero 128-byte verifier state struct at st.
-  (def- zero-state ((st int) (i i64)) -> i64 !ffi
-    (if (fx>= i 128)
-      0
-      (progn (ffi-write-u8 st i 0) (zero-state st (fx+ i 1)))))
-
   ;; Request next ADRS directory entry, or finish with EOF check (or immediate OK for adrs-only).
   (def- next-adrs-tbl ((st int) (out-req int)) -> i64 !ffi
     (let ((tbl (ffi-read-u32 st 48))
@@ -231,7 +225,7 @@
     (if (or (ffi-ptr-null? st) (ffi-ptr-null? out-req))
       -1
       (progn
-        (zero-state st 0)
+        (ffi-zeroize! st 128)
         (wc/write-u32-le! st 4 exp-len)
         (wc/write-u32-le! st 8 exp-crc)
         (wc/write-u32-le! st 12 exp-kind)
