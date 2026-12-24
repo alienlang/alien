@@ -161,95 +161,76 @@
   ;; ===========================================================================
   ;; 2. Canonical AMLP1 Binary Decoder (Non-Overlong LEB128 + UTF-8 + CRC-32)
   ;; ===========================================================================
-  (def- dec-uvarint-go ((s str) (pos i64) (end i64) (shift i64) (acc i64)) -> (res/Result (pair i64 i64) str) (cond
-      ((or (fx>= pos end) (fx> shift 49)) (res/Err "ERR_PATCH_BIN:")) (t (let* ((b (byte s pos)) (lo (fxand b 127))
-              (more (fx> (fxand b 128) 0))) (cond ((and (not more) (fx> shift 0) (fx= lo 0)) (res/Err "ERR_PATCH_BIN:"))
-           ((and (fx= shift 49) (or more (fx> lo 1))) (res/Err "ERR_PATCH_BIN:")) (t (let ((v (fxor acc (fxshl lo shift))))
-              (if more (dec-uvarint-go s (fx+ pos 1) end (fx+ shift 7) v) (res/Ok (cons v (fx+ pos 1)))))))))))
-  (def- dec-uvarint ((s str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str) (dec-uvarint-go s pos end 0 0))
-  (def- dec-lstr ((s str) (pos i64) (end i64) (cap i64)) -> (res/Result (pair str i64) str) (match (dec-uvarint s pos end)
-      ((res/Err e) (res/Err e)) ((res/Ok lp) (let ((n (car lp)) (p1 (cdr lp)))
-         (if (or (fx< n 0) (fx> n cap) (fx> (fx+ p1 n) end)) (res/Err "ERR_PATCH_BIN:") (let ((out (sub s p1 (fx+ p1 n))))
-             (if (or (str-has-nul? out 0 n) (not (utf8-ok? out))) (res/Err "ERR_PATCH_UTF8:")
-               (res/Ok (cons out (fx+ p1 n))))))))))
-  (def- dec-path-go ((s str) (pos i64) (end i64) (rem i64) (acc (list i64))) -> (res/Result (pair (list i64) i64) str)
-    (if (fx<= rem 0) (res/Ok (cons (reverse acc) pos)) (match (dec-uvarint s pos end) ((res/Err e) (res/Err e)) ((res/Ok vp)
-         (dec-path-go s (cdr vp) end (fx- rem 1) (cons (car vp) acc))))))
-  (def- dec-path ((s str) (pos i64) (end i64)) -> (res/Result (pair (list i64) i64) str) (match (dec-uvarint s pos end)
-      ((res/Err e) (res/Err e)) ((res/Ok dp) (if (fx> (car dp) (MAX-PATH-DEPTH)) (res/Err "ERR_PATCH_BIN:")
-         (dec-path-go s (cdr dp) end (car dp) nil)))))
-  ;; Pending parent node frame for O(1)-stack AmlNode binary decoding.
-  (struct DecNodeFrame (kind i64) (flags i64) (sid i64) (txt str) (rem i64) (acc (list ast/AmlNode)))
-  ;; Strictly self-tail-recursive AmlNode binary decoder (mode 0 = read node header, mode 1 = deliver child).
-  (def- dec-node-work ((s str) (pos i64) (end i64) (depth i64) (budget i64) (mode i64)
-                       (cur (? ast/AmlNode)) (frames (list DecNodeFrame))) -> (res/Result (tuple ast/AmlNode i64 i64) str)
-    (cond ((fx= mode 0) (if (or (fx> depth 64) (fx<= budget 0)) (res/Err "ERR_PATCH_BIN:") (match (dec-uvarint s pos end)
-           ((res/Err e) (res/Err e)) ((res/Ok kp) (match (dec-uvarint s (cdr kp) end) ((res/Err e) (res/Err e)) ((res/Ok fp)
-               (match (dec-uvarint s (cdr fp) end) ((res/Err e) (res/Err e)) ((res/Ok sp)
-                  (match (dec-lstr s (cdr sp) end 65536) ((res/Err e) (res/Err e)) ((res/Ok tp)
-                     (match (dec-uvarint s (cdr tp) end) ((res/Err e) (res/Err e)) ((res/Ok ccp)
-                        (let ((k (car kp)) (fl (car fp)) (sid (car sp)) (txt (car tp)) (cc (car ccp)) (p1 (cdr ccp))) (cond
-                            ((or (fx>= k (ast/NK-COUNT)) (fx> fl 7) (fx> cc (MAX-SUBTREE-NODES))) (res/Err "ERR_PATCH_BIN:"))
-                            ((fx= cc 0) (let ((leaf (ast/make-amlnode k fl sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil)))
-                               (dec-node-work s p1 end depth (fx- budget 1) 1 leaf frames))) (t
-                             (dec-node-work s p1 end (fx+ depth 1) (fx- budget 1) 0 nil
-                                            (cons (make-decnodeframe k fl sid txt cc nil) frames)))))))))))))))))
-      ((null frames) (if (null cur) (res/Err "ERR_PATCH_BIN:") (res/Ok (vec cur pos budget)))) (t (let* ((fr (car frames))
-              (rest (cdr frames)) (acc1 (if (null cur) (decnodeframe-acc fr) (cons cur (decnodeframe-acc fr))))
-              (rem1 (fx- (decnodeframe-rem fr) 1))) (if (fx<= rem1 0)
-           (let ((built (ast/make-amlnode (decnodeframe-kind fr) (decnodeframe-flags fr)
-                                          (decnodeframe-sid fr) (ast/SENTINEL-ACTION-NONE)
-                                          (decnodeframe-txt fr) 0 0 nil (reverse acc1))))
-             (dec-node-work s pos end (fx- depth 1) budget 1 built rest)) (dec-node-work s pos end depth budget 0 nil
-                          (cons (make-decnodeframe (decnodeframe-kind fr) (decnodeframe-flags fr)
-                                                   (decnodeframe-sid fr) (decnodeframe-txt fr) rem1 acc1) rest)))))))
-  ;; Decode one AmlNode subtree from s[pos..end) under depth 64 and node budget in O(1) Wasm32 stack.
-  (def- dec-node ((s str) (pos i64) (end i64) (depth i64) (budget i64)) -> (res/Result (tuple ast/AmlNode i64 i64) str)
-    (dec-node-work s pos end depth budget 0 nil nil))
-  ;; Decode a path-bearing patch op (`tag` in 1..7, `tag != 4`) given already-decoded `(path . p2)`.
-  (def- dec-path-op ((tag i64) (path (list i64)) (s str) (p2 i64) (end i64)) -> (res/Result (pair AmlPatchOp i64) str) (cond
-      ((fx= tag (POP-SET-TEXT)) (match (dec-lstr s p2 end 65536) ((res/Err e) (res/Err e))
-         ((res/Ok tp) (res/Ok (cons (PSetText path (car tp)) (cdr tp))))))
-      ((or (fx= tag (POP-SET-STYLE)) (fx= tag (POP-SET-FLAG)) (fx= tag (POP-REMOVE-CHILD))) (match (dec-uvarint s p2 end)
-         ((res/Err e) (res/Err e)) ((res/Ok vp) (let ((v (car vp)))
-            (res/Ok (cons (cond ((fx= tag (POP-SET-STYLE)) (PSetStyle path v)) ((fx= tag (POP-SET-FLAG)) (PSetFlag path v))
-                                (t (PRemoveChild path v))) (cdr vp))))))) ((fx= tag (POP-INSERT-CHILD))
-       (match (dec-uvarint s p2 end) ((res/Err e) (res/Err e)) ((res/Ok ip)
-          (match (dec-node s (cdr ip) end 1 (MAX-SUBTREE-NODES)) ((res/Err e) (res/Err e))
-            ((res/Ok nr) (res/Ok (cons (PInsertChild path (car ip) (vec-ref nr 0)) (vec-ref nr 1))))))))
-      ((fx= tag (POP-REPLACE-SUBTREE)) (match (dec-node s p2 end 1 (MAX-SUBTREE-NODES)) ((res/Err e) (res/Err e))
-         ((res/Ok nr) (res/Ok (cons (PReplaceSubtree path (vec-ref nr 0)) (vec-ref nr 1)))))) (t (res/Err "ERR_PATCH_BIN:"))))
-  (def- dec-op ((s str) (pos i64) (end i64)) -> (res/Result (pair AmlPatchOp i64) str) (if (fx>= pos end)
-      (res/Err "ERR_PATCH_BIN:") (let ((tag (byte s pos)) (p1 (fx+ pos 1))) (cond ((fx= tag (POP-SET-STATE))
-           (match (dec-uvarint s p1 end) ((res/Err e) (res/Err e)) ((res/Ok fip) (let ((vp (cdr fip))) (if (fx>= vp end)
-                  (res/Err "ERR_PATCH_BIN:") (let ((vt (byte s vp)) (p2 (fx+ vp 1))) (cond ((fx= vt 0)
-                       (match (dec-uvarint s p2 end) ((res/Err e) (res/Err e)) ((res/Ok zp) (let* ((zz (car zp))
-                                 (sv (if (fx= (fxand zz 1) 0) (fxshr zz 1) (fx- 0 (fxshr (fx+ zz 1) 1)))))
-                            (res/Ok (cons (PSetState (car fip) (vm/VI64 sv)) (cdr zp))))))) ((fx= vt 1) (if (fx>= p2 end)
-                         (res/Err "ERR_PATCH_BIN:") (let ((bv (byte s p2))) (if (or (fx= bv 0) (fx= bv 1))
-                             (res/Ok (cons (PSetState (car fip) (vm/VBool (fx= bv 1))) (fx+ p2 1)))
-                             (res/Err "ERR_PATCH_BIN:"))))) ((fx= vt 2) (match (dec-lstr s p2 end 65536)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok sp) (res/Ok (cons (PSetState (car fip) (vm/VStr (car sp))) (cdr sp))))))
-                      (t (res/Err "ERR_PATCH_BIN:"))))))))) ((or (fx< tag 1) (fx> tag 7)) (res/Err "ERR_PATCH_BIN:")) (t
-           (match (dec-path s p1 end) ((res/Err e) (res/Err e)) ((res/Ok pp) (dec-path-op tag (car pp) s (cdr pp) end))))))))
-  (def- dec-ops-loop ((s str) (pos i64) (end i64) (rem i64) (acc (list AmlPatchOp)))
-      -> (res/Result (pair (list AmlPatchOp) i64) str) (if (fx<= rem 0) (res/Ok (cons (reverse acc) pos))
-      (match (dec-op s pos end) ((res/Err e) (res/Err e))
-        ((res/Ok op) (dec-ops-loop s (cdr op) end (fx- rem 1) (cons (car op) acc))))))
+  ;; Decoders return `(values item next-pos)`; a negative next-pos is an error (-2 = invalid text, else malformed bytes), and
+  ;; every decoder passes a negative pos straight through, so a chain of reads is checked once at its end.
+  (def- dec-err ((pos i64)) -> str (if (fx= pos -2) "ERR_PATCH_UTF8:" "ERR_PATCH_BIN:"))
+  (def- dec-uvarint-go ((s str) (pos i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64) (cond
+      ((fx< pos 0) (values 0 pos)) ((or (fx>= pos end) (fx> shift 49)) (values 0 -1)) (t (let* ((b (byte s pos)) (lo (fxand b 127)))
+         (if (or (and (fx= b 0) (fx> shift 0)) (and (fx= shift 49) (fx> b 1))) (values 0 -1)
+           (let ((v (fxor acc (fxshl lo shift))))
+             (if (fx> b 127) (dec-uvarint-go s (fx+ pos 1) end (fx+ shift 7) v) (values v (fx+ pos 1)))))))))
+  (def- dec-uvarint ((s str) (pos i64) (end i64)) -> (values i64 i64) (dec-uvarint-go s pos end 0 0))
+  (def- dec-lstr ((s str) (pos i64) (end i64)) -> (values str i64) (bind (n p1) (dec-uvarint s pos end) (cond
+      ((fx< p1 0) (values "" p1)) ((or (fx> n 65536) (fx> (fx+ p1 n) end)) (values "" -1)) (t (let ((out (sub s p1 (fx+ p1 n))))
+         (values out (if (or (str-has-nul? out 0 n) (not (utf8-ok? out))) -2 (fx+ p1 n))))))))
+  (def- dec-path-go ((s str) (pos i64) (end i64) (rem i64) (acc (list i64))) -> (values (list i64) i64)
+    (if (or (fx<= rem 0) (fx< pos 0)) (values (reverse acc) pos)
+      (bind (v p1) (dec-uvarint s pos end) (dec-path-go s p1 end (fx- rem 1) (cons v acc)))))
+  (def- dec-path ((s str) (pos i64) (end i64)) -> (values (list i64) i64) (bind (n p1) (dec-uvarint s pos end)
+      (dec-path-go s (if (fx> n (MAX-PATH-DEPTH)) -1 p1) end n nil)))
+  ;; Pending parent of the node being decoded: its childless node, children still to read, and reversed decoded children.
+  (struct DecNodeFrame (nd ast/AmlNode) (rem i64) (acc (list ast/AmlNode)))
+  ;; Strictly self-tail-recursive AmlNode binary decoder (reads a header when `cur` is nil, else delivers finished node `cur`).
+  (def- dec-node-work ((s str) (pos i64) (end i64) (depth i64) (budget i64) (cur (? ast/AmlNode)) (frames (list DecNodeFrame)))
+      -> (values (? ast/AmlNode) i64)
+    (cond ((null cur) (if (or (fx> depth 64) (fx<= budget 0)) (values nil -1)
+         (bind (k p1) (dec-uvarint s pos end) (bind (fl p2) (dec-uvarint s p1 end) (bind (sid p3) (dec-uvarint s p2 end)
+           (bind (txt p4) (dec-lstr s p3 end) (bind (cc p5) (dec-uvarint s p4 end) (cond
+             ((fx< p5 0) (values nil p5))
+             ((or (fx>= k (ast/NK-COUNT)) (fx> fl 7) (fx> cc (MAX-SUBTREE-NODES))) (values nil -1))
+             (t (let ((nd (ast/make-amlnode k fl sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil)))
+                  (if (fx= cc 0) (dec-node-work s p5 end depth (fx- budget 1) nd frames)
+                    (dec-node-work s p5 end (fx+ depth 1) (fx- budget 1) nil (cons (make-decnodeframe nd cc nil) frames))))))))))))
+      ) ((null frames) (values cur pos)) (t (let* ((fr (car frames)) (acc1 (cons cur (decnodeframe-acc fr))) (rem1 (fx- (decnodeframe-rem fr) 1)))
+         (if (fx<= rem1 0) (dec-node-work s pos end (fx- depth 1) budget (node-with-children (decnodeframe-nd fr) (reverse acc1)) (cdr frames))
+           (dec-node-work s pos end depth budget nil (cons (make-decnodeframe (decnodeframe-nd fr) rem1 acc1) (cdr frames))))))))
+  ;; Decode one AmlNode subtree from s[pos..end) under depth 64 and the subtree node budget in O(1) Wasm32 stack.
+  (def- dec-node ((s str) (pos i64) (end i64)) -> (values (? ast/AmlNode) i64)
+    (if (fx< pos 0) (values nil pos) (dec-node-work s pos end 1 (MAX-SUBTREE-NODES) nil nil)))
+  ;; Decode a path-bearing patch op (`tag` in 1..7, `tag != 4`) whose path ended at p2.
+  (def- dec-path-op ((tag i64) (path (list i64)) (s str) (p2 i64) (end i64)) -> (values (? AmlPatchOp) i64) (cond
+      ((fx= tag (POP-SET-TEXT)) (bind (txt p3) (dec-lstr s p2 end) (values (PSetText path txt) p3)))
+      ((fx= tag (POP-REPLACE-SUBTREE)) (bind (nd p3) (dec-node s p2 end) (values (if (null nd) nil (PReplaceSubtree path nd)) p3)))
+      (t (bind (v p3) (dec-uvarint s p2 end) (cond
+         ((fx= tag (POP-INSERT-CHILD)) (bind (nd p4) (dec-node s p3 end) (values (if (null nd) nil (PInsertChild path v nd)) p4)))
+         ((fx= tag (POP-SET-STYLE)) (values (PSetStyle path v) p3)) ((fx= tag (POP-SET-FLAG)) (values (PSetFlag path v) p3))
+         (t (values (PRemoveChild path v) p3)))))))
+  ;; Decode a typed state value (tag 0 = zigzag integer, 1 = canonical boolean byte, 2 = string).
+  (def- dec-state-op ((s str) (pos i64) (end i64)) -> (values (? AmlPatchOp) i64) (bind (fi vp) (dec-uvarint s pos end)
+      (if (or (fx< vp 0) (fx>= vp end)) (values nil -1) (let ((vt (byte s vp)) (p2 (fx+ vp 1))) (cond
+          ((fx= vt 0) (bind (zz p3) (dec-uvarint s p2 end)
+             (values (PSetState fi (vm/VI64 (if (fx= (fxand zz 1) 0) (fxshr zz 1) (fx- 0 (fxshr (fx+ zz 1) 1))))) p3)))
+          ((fx= vt 1) (if (or (fx>= p2 end) (fx> (byte s p2) 1)) (values nil -1)
+             (values (PSetState fi (vm/VBool (fx= (byte s p2) 1))) (fx+ p2 1))))
+          ((fx= vt 2) (bind (sv p3) (dec-lstr s p2 end) (values (PSetState fi (vm/VStr sv)) p3))) (t (values nil -1)))))))
+  (def- dec-ops-loop ((s str) (pos i64) (end i64) (rem i64) (acc (list AmlPatchOp))) -> (values (list AmlPatchOp) i64)
+    (cond
+      ((or (fx<= rem 0) (fx< pos 0)) (values (reverse acc) pos))
+      ((fx>= pos end) (values nil -1))
+      (t
+       (let ((tag (byte s pos)) (p1 (fx+ pos 1))) (bind (op p2) (cond ((fx= tag (POP-SET-STATE)) (dec-state-op s p1 end))
+             ((or (fx< tag 1) (fx> tag 7)) (values nil -1)) (t (bind (path pp) (dec-path s p1 end) (dec-path-op tag path s pp end))))
+           (if (or (null op) (fx< p2 0)) (values nil p2) (dec-ops-loop s p2 end (fx- rem 1) (cons op acc))))))))
   ;; Decode and CRC-verify canonical AMLP1 binary patch payload.
-  (def aml-patch-decode ((raw str)) -> (res/Result AmlPatch str) (let ((n (len raw))) (cond
-        ((or (fx< n 12) (fx> n (MAX-PATCH-BYTES))) (res/Err "ERR_PATCH_BIN:")) ((not (equal (sub raw 0 4) "AMLP"))
-         (res/Err "ERR_PATCH_BIN:")) ((not (fx= (byte raw 4) 1)) (res/Err "ERR_PATCH_BIN:")) (t (let* ((end (fx- n 4))
-                (want-crc (enc/aml-u32-le-str raw end)) (got-crc (patch-crc32 raw end))) (if (not (fx= want-crc got-crc))
-             (res/Err "ERR_PATCH_BIN:") (match (dec-uvarint raw 5 end) ((res/Err e) (res/Err e)) ((res/Ok bgp)
-                (match (dec-uvarint raw (cdr bgp) end) ((res/Err e) (res/Err e)) ((res/Ok ngp)
-                   (if (or (fx<= (car ngp) (car bgp)) (fx> (car ngp) (MAX-SAFE-UVAR))) (res/Err "ERR_PATCH_GEN:")
-                     (match (dec-uvarint raw (cdr ngp) end) ((res/Err e) (res/Err e)) ((res/Ok ocp)
-                        (if (fx> (car ocp) (MAX-PATCH-OPS)) (res/Err "ERR_PATCH_LIMIT:")
-                          (match (dec-ops-loop raw (cdr ocp) end (car ocp) nil) ((res/Err e) (res/Err e)) ((res/Ok ores)
-                             (if (not (fx= (cdr ores) end)) (res/Err "ERR_PATCH_BIN:")
-                               (res/Ok (make-amlpatch (car bgp) (car ngp) (car ores))))))))))))))))))))
+  (def aml-patch-decode ((raw str)) -> (res/Result AmlPatch str) (let* ((n (len raw)) (end (fx- n 4)))
+      (if (or (fx< n 12) (fx> n (MAX-PATCH-BYTES)) (not (string-eq-at raw 0 "AMLP")) (not (fx= (byte raw 4) 1))
+              (not (fx= (enc/aml-u32-le-str raw end) (patch-crc32 raw end)))) (res/Err "ERR_PATCH_BIN:")
+        (bind (bg p1) (dec-uvarint raw 5 end) (bind (ng p2) (dec-uvarint raw p1 end) (cond ((fx< p2 0) (res/Err "ERR_PATCH_BIN:"))
+            ((or (fx<= ng bg) (fx> ng (MAX-SAFE-UVAR))) (res/Err "ERR_PATCH_GEN:")) (t (bind (oc p3) (dec-uvarint raw p2 end) (cond
+               ((fx< p3 0) (res/Err "ERR_PATCH_BIN:")) ((fx> oc (MAX-PATCH-OPS)) (res/Err "ERR_PATCH_LIMIT:")) (t
+                (bind (ops p4) (dec-ops-loop raw p3 end oc nil) (if (fx= p4 end) (res/Ok (make-amlpatch bg ng ops))
+                    (res/Err (dec-err p4)))))))))))))
+      )
 
   ;; ===========================================================================
   ;; 3. Atomic, Capability-Non-Escalating Patch Applicator (O(N) Node Tracking)
@@ -322,22 +303,19 @@
       (t (remove-child-at-go (cdr cs) (fx- idx 1) (cons (car cs) rev)))))
   (def- remove-child-at ((cs (list ast/AmlNode)) (idx i64)) -> (res/Result (list ast/AmlNode) str)
     (remove-child-at-go cs idx nil))
-  (def- node-with-children ((nd ast/AmlNode) (cs (list ast/AmlNode))) -> ast/AmlNode
-    (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd) (ast/amlnode-style-id nd)
-      (ast/amlnode-action-id nd) (ast/amlnode-text nd) (ast/amlnode-aux-a nd)
+  ;; Copy a node with new flags, style id, text, and children.
+  (def- node-with ((nd ast/AmlNode) (flg i64) (sid i64) (txt str) (cs (list ast/AmlNode))) -> ast/AmlNode
+    (ast/make-amlnode (ast/amlnode-kind nd) flg sid (ast/amlnode-action-id nd) txt (ast/amlnode-aux-a nd)
       (ast/amlnode-aux-b nd) (ast/amlnode-props nd) cs))
+  (def- node-with-children ((nd ast/AmlNode) (cs (list ast/AmlNode))) -> ast/AmlNode
+    (node-with nd (ast/amlnode-flags nd) (ast/amlnode-style-id nd) (ast/amlnode-text nd) cs))
   ;; First-order leaf transform for DOM patch ops (zero closures, zero !dyn).
   (def- apply-leaf-op ((nd ast/AmlNode) (op AmlPatchOp) (ctx PatchCtx)) -> (res/Result ast/AmlNode str) (match op
       ((PSetText _ txt) (match (validate-node-payload (ast/amlnode-kind nd) txt ctx) ((res/Err e) (res/Err e)) ((res/Ok _)
-          (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd)
-                    (ast/amlnode-style-id nd) (ast/amlnode-action-id nd) txt (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                    (ast/amlnode-props nd) (ast/amlnode-children nd)))))) ((PSetStyle _ sid)
-       (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd) sid
-                 (ast/amlnode-action-id nd) (ast/amlnode-text nd) (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                 (ast/amlnode-props nd) (ast/amlnode-children nd)))) ((PSetFlag _ flg)
-       (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) flg (ast/amlnode-style-id nd)
-                 (ast/amlnode-action-id nd) (ast/amlnode-text nd) (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                 (ast/amlnode-props nd) (ast/amlnode-children nd)))) ((PInsertChild _ idx ins)
+          (res/Ok (node-with nd (ast/amlnode-flags nd) (ast/amlnode-style-id nd) txt (ast/amlnode-children nd))))))
+      ((PSetStyle _ sid) (res/Ok (node-with nd (ast/amlnode-flags nd) sid (ast/amlnode-text nd) (ast/amlnode-children nd))))
+      ((PSetFlag _ flg) (res/Ok (node-with nd flg (ast/amlnode-style-id nd) (ast/amlnode-text nd) (ast/amlnode-children nd))))
+      ((PInsertChild _ idx ins)
        (match (insert-child-at (ast/amlnode-children nd) idx ins) ((res/Err e) (res/Err e))
          ((res/Ok cs1) (res/Ok (node-with-children nd cs1))))) ((PRemoveChild _ idx)
        (match (remove-child-at (ast/amlnode-children nd) idx) ((res/Err e) (res/Err e))
@@ -346,10 +324,10 @@
   ;; Tail-recursive sibling descent at idx (O(1) stack on Wasm32 --wasm-no-tail-call, zero closures).
   ;; Zipper step recording a parent node and split sibling lists around the descended child.
   (struct PathZipFrame (parent ast/AmlNode) (left-rev (list ast/AmlNode)) (right (list ast/AmlNode)))
-  ;; Split cs at 0-based index idx into (left-rev, target, right) in O(idx) time and O(1) stack.
+  ;; Split cs at 0-based index idx into `(values left-rev target right)` in O(idx) time and O(1) stack (nil target = no such child).
   (def- split-child-at ((cs (list ast/AmlNode)) (idx i64) (rev (list ast/AmlNode)))
-      -> (res/Result (tuple (list ast/AmlNode) ast/AmlNode (list ast/AmlNode)) str) (cond
-      ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH:")) ((fx= idx 0) (res/Ok (vec rev (car cs) (cdr cs))))
+      -> (values (list ast/AmlNode) (? ast/AmlNode) (list ast/AmlNode)) (cond
+      ((or (null cs) (fx< idx 0)) (values nil nil nil)) ((fx= idx 0) (values rev (car cs) (cdr cs)))
       (t (split-child-at (cdr cs) (fx- idx 1) (cons (car cs) rev)))))
   ;; Rebuild the ancestor chain from a transformed leaf up through zip frames in O(1) stack.
   (def- zip-up-path ((cur ast/AmlNode) (zips (list PathZipFrame))) -> ast/AmlNode (if (null zips) cur (let ((fr (car zips)))
@@ -359,8 +337,8 @@
   (def- update-at-path-go ((nd ast/AmlNode) (path (list i64)) (op AmlPatchOp) (ctx PatchCtx)
                            (zips (list PathZipFrame))) -> (res/Result ast/AmlNode str) (if (null path)
       (match (apply-leaf-op nd op ctx) ((res/Err e) (res/Err e)) ((res/Ok n1) (res/Ok (zip-up-path n1 zips))))
-      (match (split-child-at (ast/amlnode-children nd) (car path) nil) ((res/Err e) (res/Err e)) ((res/Ok sp)
-         (update-at-path-go (at sp 1) (cdr path) op ctx (cons (make-pathzipframe nd (at sp 0) (at sp 2)) zips))))))
+      (bind (left c right) (split-child-at (ast/amlnode-children nd) (car path) nil) (if (null c) (res/Err "ERR_PATCH_PATH:")
+         (update-at-path-go c (cdr path) op ctx (cons (make-pathzipframe nd left right) zips))))))
   ;; Apply one DOM patch op at path in O(1) Wasm32 stack.
   (def- update-at-path ((nd ast/AmlNode) (path (list i64)) (op AmlPatchOp) (ctx PatchCtx)) -> (res/Result ast/AmlNode str)
     (update-at-path-go nd path op ctx nil))

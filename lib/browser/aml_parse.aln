@@ -11,57 +11,42 @@
   (import browser.aml_sexp :as sx)
   (import browser.aml_style :as st)
   (import browser.aml_vm :as vm)
-  ;; Mutable-style threaded compiler state for building AMLV1 bytecode, strings, styles, and expr_table.
+  ;; Growing AMLV1 output: expr_table, bytecode, and string pool (lists stored reversed, reversed at finalization).
+  (struct Emit (exprs (list ast/AmlExpr)) (expr-count i64) (code (list i64)) (code-len i64) (strs (list str)) (str-count i64))
+  ;; View compiler state: theme, deduplicated styles, name tables, emitted bytecode, and document budgets.
   (struct CompCtx (env st/StyleEnv) (styles (list ast/ComputedStyle)) (style-count i64) (def-style ast/ComputedStyle)
-    (def-style-id i64) (field-ids (map str i64)) (action-ids (map str i64)) (exprs (list ast/AmlExpr)) (expr-count i64)
-    (code-bytes (list i64)) (code-len i64) (str-pool (list str)) (str-count i64) (embed-cap-count i64) (node-count i64)
-    (limits lim/BrowserLimits))
-  ;; Result pairing a parsed value with updated CompCtx.
-  (struct CNodeRes (node ast/AmlNode) (ctx CompCtx))
-  (struct CChildrenRes (nodes (list ast/AmlNode)) (ctx CompCtx))
+    (def-style-id i64) (field-ids (map str i64)) (action-ids (map str i64)) (em Emit) (embed-cap-count i64)
+    (max-styles i64) (max-nodes i64) (max-depth i64))
+  ;; Parsed leading `:key value` pairs of a node plus its remaining child forms.
   (struct CPropsRes (style ast/ComputedStyle) (flags i64) (action-id i64) (text str)
-                    (aux-a i64) (aux-b i64) (props (list ast/AmlProp)) (rest (list sx/SxVal)) (ctx CompCtx))
-  ;; Push bytes into CompCtx code list (stored reversed for O(1) cons, reversed at finalization).
-  (def- ctx-emit-u8 ((c CompCtx) (b i64)) -> CompCtx (make-compctx (compctx-env c) (compctx-styles c) (compctx-style-count c)
-      (compctx-def-style c) (compctx-def-style-id c)
-      (compctx-field-ids c) (compctx-action-ids c) (compctx-exprs c) (compctx-expr-count c)
-      (cons (fxand b 255) (compctx-code-bytes c)) (fx+ (compctx-code-len c) 1)
-      (compctx-str-pool c) (compctx-str-count c) (compctx-embed-cap-count c) (compctx-node-count c) (compctx-limits c)))
-  (def- ctx-emit-u16 ((c CompCtx) (v i64)) -> CompCtx (ctx-emit-u8 (ctx-emit-u8 c (fxand v 255)) (fxand (fxshr v 8) 255)))
-  (def- ctx-emit-u32 ((c CompCtx) (v i64)) -> CompCtx
-    (ctx-emit-u16 (ctx-emit-u16 c (fxand v 65535)) (fxand (fxshr v 16) 65535)))
-  (def- ctx-emit-i64 ((c CompCtx) (v i64)) -> CompCtx (let* ((c1 (ctx-emit-u32 c (fxand v 4294967295)))
-           (b4 (fxand (fxshr v 32) 255)) (b5 (fxand (fxshr v 40) 255)) (b6 (fxand (fxshr v 48) 255))
-           (b7 (if (fx< v 0) (fxor (fxand (fxshr v 56) 127) 128) (fxand (fxshr v 56) 127))))
-      (ctx-emit-u8 (ctx-emit-u8 (ctx-emit-u8 (ctx-emit-u8 c1 b4) b5) b6) b7)))
-  ;; Intern a string into CompCtx's local AMLV1 str-pool (zero global symbol interning).
-  (def- ctx-add-str ((c CompCtx) (s str)) -> (pair i64 CompCtx) (let ((id (compctx-str-count c))) (cons id
-            (make-compctx (compctx-env c) (compctx-styles c) (compctx-style-count c)
-              (compctx-def-style c) (compctx-def-style-id c)
-              (compctx-field-ids c) (compctx-action-ids c) (compctx-exprs c) (compctx-expr-count c)
-              (compctx-code-bytes c) (compctx-code-len c) (cons s (compctx-str-pool c)) (fx+ id 1) (compctx-embed-cap-count c)
-              (compctx-node-count c) (compctx-limits c)))))
+                    (aux-a i64) (aux-b i64) (props (list ast/AmlProp)) (rest (list sx/SxVal)))
+  ;; Append `n` little-endian bytes of v to the reversed code list.
+  (def- push-le ((bs (list i64)) (v i64) (n i64)) -> (list i64)
+    (if (fx<= n 0) bs (push-le (cons (fxand v 255) bs) (fxshr v 8) (fx- n 1))))
+  ;; Emit opcode `op` followed by `n` little-endian operand bytes of v.
+  (def- emit-op ((e Emit) (op i64) (v i64) (n i64)) -> Emit
+    (make-emit (emit-exprs e) (emit-expr-count e) (push-le (cons op (emit-code e)) v n) (fx+ (emit-code-len e) (fx+ n 1))
+      (emit-strs e) (emit-str-count e)))
+  ;; Emit a string constant, interning it into the local AMLV1 str-pool (zero global symbol interning).
+  (def- emit-str ((e Emit) (s str)) -> Emit (let ((id (emit-str-count e)))
+      (emit-op (make-emit (emit-exprs e) (emit-expr-count e) (emit-code e) (emit-code-len e) (cons s (emit-strs e)) (fx+ id 1))
+        (ast/OP-CONST-STR) id 4)))
+  ;; Rebuild a CompCtx with new styles, default-style id, action table, and emitted code.
+  (def- ctx-with ((c CompCtx) (ss (list ast/ComputedStyle)) (cnt i64) (def-id i64) (aids (map str i64)) (em Emit)) -> CompCtx
+    (make-compctx (compctx-env c) ss cnt (compctx-def-style c) def-id (compctx-field-ids c) aids em
+      (compctx-embed-cap-count c) (compctx-max-styles c) (compctx-max-nodes c) (compctx-max-depth c)))
   ;; Find existing equal ComputedStyle in reversed styles list: O(1) pointer `eq` fast path before structural `equal`.
   (def- find-style-rev ((xs (list ast/ComputedStyle)) (idx i64) (target ast/ComputedStyle)) -> i64 (cond ((null xs) -1)
       ((or (eq (car xs) target) (equal (car xs) target)) idx) (t (find-style-rev (cdr xs) (fx- idx 1) target))))
-  (def- ctx-add-style ((c CompCtx) (s ast/ComputedStyle)) -> (res/Result (pair i64 CompCtx) str)
-    (let* ((def-st (compctx-def-style c)) (def-id (compctx-def-style-id c))) (if (and (eq s def-st) (fx>= def-id 0))
-        (res/Ok (cons def-id c)) (let* ((cnt (compctx-style-count c))
-               (found (find-style-rev (compctx-styles c) (fx- cnt 1) s))) (cond ((fx>= found 0) (res/Ok (cons found c)))
-            ((fx>= cnt (lim/browserlimits-max-styles (compctx-limits c))) (res/Err "ERR_LIMIT:")) (t
-             (let ((new-def-id (if (and (fx< def-id 0) (or (eq s def-st) (equal s def-st))) cnt def-id))) (res/Ok (cons cnt
-                             (make-compctx (compctx-env c) (cons s (compctx-styles c)) (fx+ cnt 1) def-st new-def-id
-                               (compctx-field-ids c) (compctx-action-ids c) (compctx-exprs c) (compctx-expr-count c)
-                               (compctx-code-bytes c) (compctx-code-len c) (compctx-str-pool c) (compctx-str-count c)
-                               (compctx-embed-cap-count c) (compctx-node-count c) (compctx-limits c)))))))))))
-  ;; Increment node counter inside CompCtx.
-  (def- ctx-inc-node ((c CompCtx)) -> (res/Result CompCtx str) (let ((n1 (fx+ (compctx-node-count c) 1)))
-      (if (fx> n1 (lim/browserlimits-max-nodes (compctx-limits c))) (res/Err "ERR_LIMIT:")
-        (res/Ok (make-compctx (compctx-env c) (compctx-styles c) (compctx-style-count c)
-                  (compctx-def-style c) (compctx-def-style-id c)
-                  (compctx-field-ids c) (compctx-action-ids c) (compctx-exprs c) (compctx-expr-count c)
-                  (compctx-code-bytes c) (compctx-code-len c) (compctx-str-pool c) (compctx-str-count c)
-                  (compctx-embed-cap-count c) n1 (compctx-limits c))))))
+  ;; Style id of `s`, or -1 when the style table has not seen it yet.
+  (def- style-id-of ((c CompCtx) (s ast/ComputedStyle)) -> i64
+    (if (and (eq s (compctx-def-style c)) (fx>= (compctx-def-style-id c) 0)) (compctx-def-style-id c)
+      (find-style-rev (compctx-styles c) (fx- (compctx-style-count c) 1) s)))
+  ;; Append a style that `style-id-of` reported missing (its id is the previous style count).
+  (def- ctx-add-style ((c CompCtx) (s ast/ComputedStyle)) -> CompCtx
+    (let* ((cnt (compctx-style-count c)) (def-id (compctx-def-style-id c)) (def-st (compctx-def-style c)))
+      (ctx-with c (cons s (compctx-styles c)) (fx+ cnt 1)
+        (if (and (fx< def-id 0) (or (eq s def-st) (equal s def-st))) cnt def-id) (compctx-action-ids c) (compctx-em c))))
   ;; Parse origin list items inside a (net ...), (img ...), or (embed ...) capability clause.
   (def- parse-cap-origins ((xs (list sx/SxVal)) (acc (list str))) -> (res/Result (list str) str) (if (null xs)
       (res/Ok (reverse acc)) (let ((v (car xs))) (cond ((and (sx/sx-is-atom? v) (equal (sx/sx-atom-str v) ":same-origin"))
@@ -146,46 +131,42 @@
       ((equal op "<") (ast/OP-LT)) ((equal op "<=") (ast/OP-LE)) ((equal op "and") (ast/OP-AND)) ((equal op "or") (ast/OP-OR))
       ((equal op "cat") (ast/OP-STR-CAT)) (t -1)))
   ;; Iterative post-order expression compiler (work items: (cons expr -1) to compile, (cons nil op) to emit).
-  (def- compile-expr-work ((work (list (pair (? sx/SxVal) i64))) (arg-name str) (c CompCtx)) -> (res/Result CompCtx str)
-    (if (null work) (res/Ok c) (let* ((it (car work)) (e (car it)) (oc (cdr it)) (rest (cdr work))) (if (null e)
-          (compile-expr-work rest arg-name (ctx-emit-u8 c oc)) (match e
-            ((sx/SxInt v) (compile-expr-work rest arg-name (ctx-emit-i64 (ctx-emit-u8 c (ast/OP-CONST-I64)) v))) ((sx/SxStr s)
-             (let ((pr (ctx-add-str c s)))
-               (compile-expr-work rest arg-name (ctx-emit-u32 (ctx-emit-u8 (cdr pr) (ast/OP-CONST-STR)) (car pr)))))
-            ((sx/SxAtom a) (cond
-               ((equal a "true") (compile-expr-work rest arg-name (ctx-emit-u8 (ctx-emit-u8 c (ast/OP-CONST-BOOL)) 1)))
-               ((equal a "false") (compile-expr-work rest arg-name (ctx-emit-u8 (ctx-emit-u8 c (ast/OP-CONST-BOOL)) 0)))
+  (def- compile-expr-work ((work (list (pair (? sx/SxVal) i64))) (arg-name str) (fids (map str i64)) (c Emit)) -> (res/Result Emit str)
+    (if (null work) (res/Ok c) (let* ((it (car work)) (e (car it)) (rest (cdr work))) (if (null e)
+          (compile-expr-work rest arg-name fids (emit-op c (cdr it) 0 0)) (match e
+            ((sx/SxInt v) (compile-expr-work rest arg-name fids (emit-op c (ast/OP-CONST-I64) v 8)))
+            ((sx/SxStr s) (compile-expr-work rest arg-name fids (emit-str c s)))
+            ((sx/SxAtom a) (let ((b (cond ((equal a "true") 1) ((equal a "false") 0) (t -1))) (fid (get-or fids a -1))) (cond
+               ((fx>= b 0) (compile-expr-work rest arg-name fids (emit-op c (ast/OP-CONST-BOOL) b 1)))
                ((and (fx> (len arg-name) 0) (equal a arg-name))
-                (compile-expr-work rest arg-name (ctx-emit-u8 (ctx-emit-u8 c (ast/OP-LOAD-ARG)) 0)))
-               ((has (compctx-field-ids c) a)
-                (compile-expr-work rest arg-name (ctx-emit-u16 (ctx-emit-u8 c (ast/OP-LOAD-FIELD)) (get (compctx-field-ids c) a))))
-               (t (res/Err (cat "ERR_SYNTAX: " a))))) ((sx/SxList xs) (if (null xs) (res/Err "ERR_SYNTAX:")
-               (let ((op (sx/sx-atom-str (car xs))) (args (cdr xs))) (cond
-                   ((and (fx= (len args) 1) (or (equal op "not") (equal op "int->str")))
-                    (let ((uop (if (equal op "not") (ast/OP-NOT) (ast/OP-INT-TO-STR))))
-                      (compile-expr-work (cons (cons (car args) -1) (cons (cons nil uop) rest)) arg-name c)))
-                   ((and (fx= (len args) 2) (fx>= (expr-bin-op op) 0)) (let ((bop (expr-bin-op op))) (compile-expr-work
-                        (cons (cons (car args) -1) (cons (cons (car (cdr args)) -1) (cons (cons nil bop) rest))) arg-name c)))
-                   (t (res/Err (cat "ERR_SYNTAX: " op))))))))))))
+                (compile-expr-work rest arg-name fids (emit-op c (ast/OP-LOAD-ARG) 0 1)))
+               ((fx>= fid 0) (compile-expr-work rest arg-name fids (emit-op c (ast/OP-LOAD-FIELD) fid 2)))
+               (t (res/Err (cat "ERR_SYNTAX: " a)))))) ((sx/SxList xs) (if (null xs) (res/Err "ERR_SYNTAX:")
+               (let* ((op (sx/sx-atom-str (car xs))) (args (cdr xs)) (na (len args))
+                      (oc (cond ((fx= na 2) (expr-bin-op op)) ((not (fx= na 1)) -1) ((equal op "not") (ast/OP-NOT))
+                            ((equal op "int->str") (ast/OP-INT-TO-STR)) (t -1)))
+                      (work1 (cons (cons nil oc) rest)))
+                 (if (fx< oc 0) (res/Err (cat "ERR_SYNTAX: " op))
+                   (compile-expr-work (cons (cons (car args) -1) (if (fx= na 2) (cons (cons (car (cdr args)) -1) work1) work1))
+                     arg-name fids c))))))))))
   ;; Compile a pure expression (literal, field ref, arg ref, +, -, *, /, mod, =, <, <=, and, or, not, cat, int->str).
-  (def- compile-expr ((e sx/SxVal) (arg-name str) (c CompCtx)) -> (res/Result CompCtx str)
-    (compile-expr-work (list (cons e -1)) arg-name c))
+  (def- compile-expr ((e sx/SxVal) (arg-name str) (fids (map str i64)) (c Emit)) -> (res/Result Emit str)
+    (compile-expr-work (list (cons e -1)) arg-name fids c))
   ;; Compile handler statements ((set field expr), (emit-net url), (emit-storage-put k v)).
-  (def- compile-stmts ((stmts (list sx/SxVal)) (arg-name str) (c CompCtx)) -> (res/Result CompCtx str) (if (null stmts)
-      (res/Ok (ctx-emit-u8 c (ast/OP-HALT))) (let ((xs (sx/sx-list-vals (car stmts)))) (if (fx< (len xs) 2)
+  (def- compile-stmts ((stmts (list sx/SxVal)) (arg-name str) (fids (map str i64)) (c Emit)) -> (res/Result Emit str) (if (null stmts)
+      (res/Ok (emit-op c (ast/OP-HALT) 0 0)) (let ((xs (sx/sx-list-vals (car stmts)))) (if (fx< (len xs) 2)
           (res/Err "ERR_SYNTAX:") (let ((k (sx/sx-atom-str (car xs))) (args (cdr xs))) (cond
-              ((and (equal k "set") (fx= (len args) 2)) (let ((fnm (sx/sx-atom-str (car args))))
-                 (if (not (has (compctx-field-ids c) fnm)) (res/Err (cat "ERR_SYNTAX: " fnm))
-                   (match (compile-expr (car (cdr args)) arg-name c) ((res/Err e) (res/Err e)) ((res/Ok c1)
-                      (compile-stmts (cdr stmts) arg-name
-                        (ctx-emit-u16 (ctx-emit-u8 c1 (ast/OP-STORE-FIELD)) (get (compctx-field-ids c) fnm))))))))
-              ((and (equal k "emit-net") (fx= (len args) 1)) (match (compile-expr (car args) arg-name c)
-                 ((res/Err e) (res/Err e)) ((res/Ok c1) (compile-stmts (cdr stmts) arg-name
-                    (ctx-emit-u8 (ctx-emit-u8 (ctx-emit-u8 c1 (ast/OP-EMIT-EFFECT)) (ast/EFF-NET-GET)) 1)))))
-              ((and (equal k "emit-storage-put") (fx= (len args) 2)) (match (compile-expr (car args) arg-name c)
-                 ((res/Err e) (res/Err e)) ((res/Ok c1) (match (compile-expr (car (cdr args)) arg-name c1)
-                    ((res/Err e) (res/Err e)) ((res/Ok c2) (compile-stmts (cdr stmts) arg-name
-                       (ctx-emit-u8 (ctx-emit-u8 (ctx-emit-u8 c2 (ast/OP-EMIT-EFFECT)) (ast/EFF-STORAGE-PUT)) 2)))))))
+              ((and (equal k "set") (fx= (len args) 2)) (let* ((fnm (sx/sx-atom-str (car args))) (fid (get-or fids fnm -1)))
+                 (if (fx< fid 0) (res/Err (cat "ERR_SYNTAX: " fnm))
+                   (match (compile-expr (car (cdr args)) arg-name fids c) ((res/Err e) (res/Err e)) ((res/Ok c1)
+                      (compile-stmts (cdr stmts) arg-name fids (emit-op c1 (ast/OP-STORE-FIELD) fid 2)))))))
+              ((and (equal k "emit-net") (fx= (len args) 1)) (match (compile-expr (car args) arg-name fids c)
+                 ((res/Err e) (res/Err e)) ((res/Ok c1) (compile-stmts (cdr stmts) arg-name fids
+                    (emit-op c1 (ast/OP-EMIT-EFFECT) (fx+ (ast/EFF-NET-GET) 256) 2)))))
+              ((and (equal k "emit-storage-put") (fx= (len args) 2)) (match (compile-expr (car args) arg-name fids c)
+                 ((res/Err e) (res/Err e)) ((res/Ok c1) (match (compile-expr (car (cdr args)) arg-name fids c1)
+                    ((res/Err e) (res/Err e)) ((res/Ok c2) (compile-stmts (cdr stmts) arg-name fids
+                       (emit-op c2 (ast/OP-EMIT-EFFECT) (fx+ (ast/EFF-STORAGE-PUT) 512) 2)))))))
               (t (res/Err (cat "ERR_SYNTAX: " k)))))))))
   ;; Compile (update (on (ActName [arg]) stmt...) ...) handlers.
   (def- compile-handlers ((hs (list sx/SxVal)) (aid i64) (c CompCtx) (acc (list ast/AmlHandler)))
@@ -193,15 +174,11 @@
       (let ((xs (sx/sx-list-vals (car hs)))) (if (or (fx< (len xs) 3) (not (equal (sx/sx-atom-str (car xs)) "on")))
           (res/Err "ERR_SYNTAX:") (let ((sig (sx/sx-list-vals (car (cdr xs))))) (if (or (fx= (len sig) 0) (fx> (len sig) 2))
               (res/Err "ERR_SYNTAX:") (let* ((aname (sx/sx-atom-str (car sig)))
-                     (argn (if (fx= (len sig) 2) (sx/sx-atom-str (car (cdr sig))) "")) (epc (compctx-code-len c))
-                     (c0 (make-compctx (compctx-env c) (compctx-styles c) (compctx-style-count c)
-                           (compctx-def-style c) (compctx-def-style-id c)
-                           (compctx-field-ids c) (put (compctx-action-ids c) aname aid)
-                           (compctx-exprs c) (compctx-expr-count c) (compctx-code-bytes c) (compctx-code-len c)
-                           (compctx-str-pool c) (compctx-str-count c) (compctx-embed-cap-count c)
-                           (compctx-node-count c) (compctx-limits c)))) (match (compile-stmts (cdr (cdr xs)) argn c0)
-                  ((res/Err e) (res/Err e)) ((res/Ok c1) (compile-handlers (cdr hs) (fx+ aid 1) c1
-                     (cons (ast/make-amlhandler aid (if (fx= (len argn) 0) 0 (ast/FT-STR)) epc) acc)))))))))))
+                     (argn (if (fx= (len sig) 2) (sx/sx-atom-str (car (cdr sig))) "")) (em (compctx-em c)))
+                (match (compile-stmts (cdr (cdr xs)) argn (compctx-field-ids c) em)
+                  ((res/Err e) (res/Err e)) ((res/Ok em1) (compile-handlers (cdr hs) (fx+ aid 1)
+                     (ctx-with c nil 0 -1 (put (compctx-action-ids c) aname aid) em1)
+                     (cons (ast/make-amlhandler aid (if (fx= (len argn) 0) 0 (ast/FT-STR)) (emit-code-len em)) acc)))))))))))
   ;; Sort AmlProp list by strictly increasing key-id (insertion sort; tiny per-node lists) rejecting duplicates.
   (def- insert-prop-sorted ((p ast/AmlProp) (xs (list ast/AmlProp))) -> (res/Result (list ast/AmlProp) str) (if (null xs)
       (res/Ok (list p)) (let ((k1 (ast/amlprop-key-id p)) (k2 (ast/amlprop-key-id (car xs)))) (cond
@@ -212,121 +189,113 @@
                             (cur-st ast/ComputedStyle) (flags i64) (aid i64)
                             (txt str) (aux-a i64) (aux-b i64) (props (list ast/AmlProp)) (c CompCtx))
       -> (res/Result CPropsRes str) (if (equal raw-kw ":style")
-      (let* ((snm (sx/sx-atom-str val)) (smap (st/styleenv-styles (compctx-env c)))) (if (not (has smap snm))
-          (res/Err (cat "ERR_STYLE: " snm)) (res/Ok (make-cpropsres (get smap snm) flags aid txt aux-a aux-b props rst c))))
+      (let* ((snm (sx/sx-atom-str val)) (nst (get-or (st/styleenv-styles (compctx-env c)) snm nil))) (if (null nst)
+          (res/Err (cat "ERR_STYLE: " snm)) (res/Ok (make-cpropsres nst flags aid txt aux-a aux-b props rst))))
       (let* ((kw (sub raw-kw 1 (len raw-kw))) (img-svg? (or (fx= kind (ast/NK-IMG)) (fx= kind (ast/NK-SVG)))) (kc (lim/tbl-u8
                    ";to=00;src=00;placeholder=00;on-tap=01;on-input=01;on-toggle=01;on-submit=01;alt=02;media-min-w=03;media-max-w=04;embed-policy=05;item-h=06;total-items=07;"
                    kw))) (cond ((fx= kc 0) (if (not (sx/sx-is-str? val))
              (res/Err (cat (cat "ERR_SYNTAX:" kw) " requires static string literal"))
-             (res/Ok (make-cpropsres cur-st flags aid (sx/sx-str-val val) aux-a aux-b props rst c)))) ((fx= kc 1)
+             (res/Ok (make-cpropsres cur-st flags aid (sx/sx-str-val val) aux-a aux-b props rst)))) ((fx= kc 1)
            (let ((sig (sx/sx-list-vals val))) (if (or (null sig) (not (ast/node-kind-is-interactive? kind)))
                (res/Err "ERR_SYNTAX:") (let ((anm (sx/sx-atom-str (car sig)))) (if (not (has (compctx-action-ids c) anm))
                    (res/Err (cat "ERR_SYNTAX: " anm))
-                   (res/Ok (make-cpropsres cur-st flags (get (compctx-action-ids c) anm) txt aux-a aux-b props rst c)))))))
+                   (res/Ok (make-cpropsres cur-st flags (get (compctx-action-ids c) anm) txt aux-a aux-b props rst)))))))
           ((fx= kc 2) (match (insert-prop-sorted (ast/make-amlprop (ast/PK-ALT) (ast/VK-STR-ID) 0 (sx/sx-str-val val)) props)
-             ((res/Err e) (res/Err e)) ((res/Ok p2) (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b p2 rst c)))))
+             ((res/Err e) (res/Err e)) ((res/Ok p2) (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b p2 rst)))))
           ((or (fx= kc 3) (fx= kc 4)) (match (st/parse-px-q4 val) ((res/Err e) (res/Err e)) ((res/Ok q)
               (let ((pk (if (fx= kc 3) (ast/PK-MEDIA-MIN-W) (ast/PK-MEDIA-MAX-W))))
                 (match (insert-prop-sorted (ast/make-amlprop pk (ast/VK-I64-Q4) q "") props) ((res/Err e) (res/Err e))
-                  ((res/Ok p2) (res/Ok (make-cpropsres cur-st (fxor flags (ast/NFLAG-MEDIA-COND)) aid txt aux-a aux-b p2 rst c))))))))
+                  ((res/Ok p2) (res/Ok (make-cpropsres cur-st (fxor flags (ast/NFLAG-MEDIA-COND)) aid txt aux-a aux-b p2 rst))))))))
           ((fx= kc 5) (if (not (and (fx= kind (ast/NK-EMBED)) (sx/sx-is-int? val))) (res/Err "ERR_SYNTAX:")
              (let ((idx (sx/sx-int-val val))) (if (or (fx< idx 0) (fx>= idx (compctx-embed-cap-count c)))
-                 (res/Err "ERR_SYNTAX:") (res/Ok (make-cpropsres cur-st flags aid txt idx aux-b props rst c))))))
+                 (res/Err "ERR_SYNTAX:") (res/Ok (make-cpropsres cur-st flags aid txt idx aux-b props rst))))))
           ((or (fx= kc 6) (and img-svg? (or (equal kw "w") (equal kw "h")))) (match (st/parse-px-q4 val)
              ((res/Err e) (res/Err e)) ((res/Ok q) (cond
-                ((fx= kc 6) (res/Ok (make-cpropsres cur-st flags aid txt q aux-b props rst c)))
-                ((equal kw "w") (res/Ok (make-cpropsres (st/style-with-w cur-st q) flags aid txt q aux-b props rst c)))
-                (t (res/Ok (make-cpropsres (st/style-with-h cur-st q) flags aid txt aux-a q props rst c))))))) ((fx= kc 7)
-           (if (sx/sx-is-int? val) (res/Ok (make-cpropsres cur-st flags aid txt aux-a (sx/sx-int-val val) props rst c))
+                ((fx= kc 6) (res/Ok (make-cpropsres cur-st flags aid txt q aux-b props rst)))
+                ((equal kw "w") (res/Ok (make-cpropsres (st/style-with-w cur-st q) flags aid txt q aux-b props rst)))
+                (t (res/Ok (make-cpropsres (st/style-with-h cur-st q) flags aid txt aux-a q props rst))))))) ((fx= kc 7)
+           (if (sx/sx-is-int? val) (res/Ok (make-cpropsres cur-st flags aid txt aux-a (sx/sx-int-val val) props rst))
              (res/Err "ERR_SYNTAX:"))) (t (match (st/apply-style-kv-pair cur-st kw val (compctx-env c))
-             ((res/Err e) (res/Err e)) ((res/Ok s2) (res/Ok (make-cpropsres s2 flags aid txt aux-a aux-b props rst c)))))))))
+             ((res/Err e) (res/Err e)) ((res/Ok s2) (res/Ok (make-cpropsres s2 flags aid txt aux-a aux-b props rst)))))))))
   ;; Parse leading :keyword value pairs on a node.
   (def- parse-node-kv ((xs (list sx/SxVal)) (kind i64) (cur-st ast/ComputedStyle) (flags i64) (aid i64)
                        (txt str) (aux-a i64) (aux-b i64) (props (list ast/AmlProp)) (c CompCtx)) -> (res/Result CPropsRes str)
-    (if (null xs) (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b props xs c)) (let ((h (car xs))) (cond
-          ((not (and (sx/sx-is-atom? h) (fx> (len (sx/sx-atom-str h)) 1) (fx= (byte (sx/sx-atom-str h) 0) 58)))
-           (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b props xs c))) ((null (cdr xs))
-           (res/Err (cat "ERR_SYNTAX: " (sx/sx-atom-str h)))) ((equal (sx/sx-atom-str h) ":style")
-           (let* ((snm (sx/sx-atom-str (car (cdr xs)))) (smap (st/styleenv-styles (compctx-env c)))) (if (not (has smap snm))
-               (res/Err (cat "ERR_STYLE: " snm))
-               (parse-node-kv (cdr (cdr xs)) kind (get smap snm) flags aid txt aux-a aux-b props c)))) (t
-           (match (parse-one-node-kv (sx/sx-atom-str h) (car (cdr xs)) (cdr (cdr xs)) kind cur-st flags aid txt aux-a aux-b props c)
+    (let ((k (if (null xs) "" (sx/sx-atom-str (car xs))))) (cond
+        ((or (fx<= (len k) 1) (not (fx= (byte k 0) 58)))
+         (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b props xs)))
+        ((null (cdr xs)) (res/Err (cat "ERR_SYNTAX: " k)))
+        (t (match (parse-one-node-kv k (car (cdr xs)) (cdr (cdr xs)) kind cur-st flags aid txt aux-a aux-b props c)
              ((res/Err e) (res/Err e)) ((res/Ok r)
               (parse-node-kv (cpropsres-rest r) kind (cpropsres-style r) (cpropsres-flags r) (cpropsres-action-id r)
-                             (cpropsres-text r) (cpropsres-aux-a r) (cpropsres-aux-b r) (cpropsres-props r) (cpropsres-ctx r)))))))))
-  ;; Explicit parent frame for O(1)-stack iterative view compilation under Wasm32 --wasm-no-tail-call.
-  (struct CVFrame (kind i64) (flags i64) (sid i64) (aid i64) (txt str) (aa i64) (ab i64)
-                  (props (list ast/AmlProp)) (rem (list sx/SxVal)) (acc (list ast/AmlNode)) (depth i64))
-  ;; Step outcome for one view S-expression: either a finished leaf node or a parent frame with pending children.
-  (data CVStep (CVLeaf (nd ast/AmlNode) (ctx CompCtx)) (CVPush (fr CVFrame) (ctx CompCtx)))
-  ;; Compile one view node header (non-recursive: returns CVLeaf for leaves or CVPush for containers with children).
-  (def- compile-view-head ((v sx/SxVal) (depth i64) (c0 CompCtx)) -> (res/Result CVStep str)
-    (if (fx> depth (lim/browserlimits-max-depth (compctx-limits c0))) (res/Err "ERR_LIMIT:") (match (ctx-inc-node c0)
-        ((res/Err e) (res/Err e)) ((res/Ok c1) (match v ((sx/SxStr s) (match (ctx-add-style c1 (compctx-def-style c1))
-              ((res/Err e) (res/Err e)) ((res/Ok sp)
-               (res/Ok (CVLeaf (ast/make-amlnode (ast/NK-TEXT) 0 (car sp) (ast/SENTINEL-ACTION-NONE) s 0 0 nil nil) (cdr sp))))))
-           ((sx/SxList xs) (if (null xs) (res/Err "ERR_SYNTAX:")
-              (let* ((tname (sx/sx-atom-str (car xs))) (kind (ast/node-kind-from-name tname))) (cond
-                  ((fx< kind 0) (res/Err (cat "ERR_SYNTAX: " tname))) ((fx= kind (ast/NK-BIND-TEXT))
-                   (if (not (fx= (len xs) 2)) (res/Err "ERR_SYNTAX:")
-                     (let ((epc (compctx-code-len c1)) (eid (compctx-expr-count c1)))
-                       (match (compile-expr (car (cdr xs)) "" c1) ((res/Err e) (res/Err e)) ((res/Ok c2)
-                          (let* ((c3 (ctx-emit-u8 c2 (ast/OP-HALT)))
-                                 (c4 (make-compctx (compctx-env c3) (compctx-styles c3) (compctx-style-count c3)
-                                       (compctx-def-style c3) (compctx-def-style-id c3)
-                                       (compctx-field-ids c3) (compctx-action-ids c3)
-                                       (cons (ast/make-amlexpr eid (ast/FT-STR) epc) (compctx-exprs c3))
-                                       (fx+ eid 1) (compctx-code-bytes c3) (compctx-code-len c3)
-                                       (compctx-str-pool c3) (compctx-str-count c3) (compctx-embed-cap-count c3)
-                                       (compctx-node-count c3) (compctx-limits c3))))
-                            (match (ctx-add-style c4 (compctx-def-style c4)) ((res/Err e) (res/Err e)) ((res/Ok sp)
-                               (res/Ok (CVLeaf (ast/make-amlnode kind 0 (car sp) (ast/SENTINEL-ACTION-NONE) "" eid 0 nil nil) (cdr sp)))))))))))
-                  (t (let ((tail (cdr xs))) (if (and (not (null tail)) (null (cdr tail)) (sx/sx-is-str? (car tail))
-                              (not (fx= kind (ast/NK-BTN))) (not (fx= kind (ast/NK-SVG)))) (match (ctx-inc-node c1)
-                         ((res/Err e) (res/Err e)) ((res/Ok c2)
-                          (if (fx> (fx+ depth 1) (lim/browserlimits-max-depth (compctx-limits c2))) (res/Err "ERR_LIMIT:")
-                            (match (ctx-add-style c2 (compctx-def-style c2)) ((res/Err e) (res/Err e)) ((res/Ok sp)
-                               (let* ((sid (car sp)) (c3 (cdr sp))
-                                      (tnd (ast/make-amlnode (ast/NK-TEXT) 0 sid (ast/SENTINEL-ACTION-NONE)
-                                                             (sx/sx-str-val (car tail)) 0 0 nil nil)))
-                                 (res/Ok (CVLeaf (ast/make-amlnode kind 0 sid (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list tnd)) c3))))))))
-                       (match (parse-node-kv tail kind (compctx-def-style c1) 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil c1)
-                         ((res/Err e) (res/Err e)) ((res/Ok pr) (let* ((rest (cpropsres-rest pr)) (txt0 (cpropsres-text pr))
-                                 (take-inline (and (or (fx= kind (ast/NK-BTN)) (fx= kind (ast/NK-SVG)))
-                                                   (fx= (len txt0) 0) (fx= (len rest) 1) (sx/sx-is-str? (car rest))))
-                                 (txt1 (if take-inline (sx/sx-str-val (car rest)) txt0)) (ch-sx (if take-inline nil rest)))
-                            (match (ctx-add-style (cpropsres-ctx pr) (cpropsres-style pr)) ((res/Err e) (res/Err e))
-                              ((res/Ok sp) (if (null ch-sx)
-                                 (res/Ok (CVLeaf (ast/make-amlnode kind (cpropsres-flags pr) (car sp) (cpropsres-action-id pr)
-                                                   txt1 (cpropsres-aux-a pr) (cpropsres-aux-b pr) (cpropsres-props pr) nil)
-                                                 (cdr sp)))
-                                 (res/Ok (CVPush (make-cvframe kind (cpropsres-flags pr) (car sp) (cpropsres-action-id pr)
-                                                   txt1 (cpropsres-aux-a pr) (cpropsres-aux-b pr) (cpropsres-props pr)
-                                                   ch-sx nil (fx+ depth 1)) (cdr sp))))))))))))))))
-           (_ (res/Err "ERR_SYNTAX:")))))))
-  ;; Single-function self-tail-recursive view tree compiler (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- compile-view-loop ((cur (? ast/AmlNode)) (stk (list CVFrame)) (c CompCtx)) -> (res/Result CNodeRes str)
-    (if (not (null cur)) (if (null stk) (res/Ok (make-cnoderes cur c))
-        (let* ((fr (car stk)) (acc1 (cons cur (cvframe-acc fr))) (rem (cvframe-rem fr))) (if (null rem)
-            (let ((done (ast/make-amlnode (cvframe-kind fr) (cvframe-flags fr) (cvframe-sid fr) (cvframe-aid fr)
-                          (cvframe-txt fr) (cvframe-aa fr) (cvframe-ab fr) (cvframe-props fr) (reverse acc1))))
-              (compile-view-loop done (cdr stk) c))
-            (let ((fr1 (make-cvframe (cvframe-kind fr) (cvframe-flags fr) (cvframe-sid fr) (cvframe-aid fr)
-                         (cvframe-txt fr) (cvframe-aa fr) (cvframe-ab fr) (cvframe-props fr)
-                         (cdr rem) acc1 (cvframe-depth fr)))) (match (compile-view-head (car rem) (cvframe-depth fr) c)
-                ((res/Err e) (res/Err e)) ((res/Ok stp) (match stp
-                   ((CVLeaf nd c1) (compile-view-loop nd (cons fr1 (cdr stk)) c1))
-                   ((CVPush nfr c1) (compile-view-loop nil (cons nfr (cons fr1 (cdr stk))) c1)))))))))
-      (let* ((fr (car stk)) (rem (cvframe-rem fr))
-             (fr1 (make-cvframe (cvframe-kind fr) (cvframe-flags fr) (cvframe-sid fr) (cvframe-aid fr)
-                    (cvframe-txt fr) (cvframe-aa fr) (cvframe-ab fr) (cvframe-props fr)
-                    (cdr rem) (cvframe-acc fr) (cvframe-depth fr)))) (match (compile-view-head (car rem) (cvframe-depth fr) c)
-          ((res/Err e) (res/Err e)) ((res/Ok stp) (match stp ((CVLeaf nd c1) (compile-view-loop nd (cons fr1 (cdr stk)) c1))
-             ((CVPush nfr c1) (compile-view-loop nil (cons nfr (cons fr1 (cdr stk))) c1))))))))
-  ;; Compile a single view S-expression into AmlNode + updated CompCtx.
-  (def- compile-view-node ((v sx/SxVal) (depth i64) (c0 CompCtx)) -> (res/Result CNodeRes str)
-    (match (compile-view-head v depth c0) ((res/Err e) (res/Err e)) ((res/Ok stp) (match stp
-         ((CVLeaf nd c1) (res/Ok (make-cnoderes nd c1))) ((CVPush fr c1) (compile-view-loop nil (list fr) c1))))))
+                             (cpropsres-text r) (cpropsres-aux-a r) (cpropsres-aux-b r) (cpropsres-props r) c)))))))
+  ;; Saved ancestor of the open container: its childless node, pending child forms, and reversed compiled children.
+  (struct CVCell (nd ast/AmlNode) (rem (list sx/SxVal)) (acc (list ast/AmlNode)))
+  ;; Failed view step: no node, error text carried in the pending-form slot.
+  (def- view-err ((e str) (c CompCtx)) -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (values nil (list (sx/SxStr e)) c 0))
+  ;; Finish a view node header: resolve its style id and return `(values node pending-children ctx node-count)`.
+  (def- view-node ((kind i64) (r CPropsRes) (txt str) (ch (list sx/SxVal)) (c CompCtx) (nc i64))
+      -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (let* ((s (cpropsres-style r)) (sid0 (style-id-of c s)) (cnt (compctx-style-count c)))
+      (if (and (fx< sid0 0) (fx>= cnt (compctx-max-styles c))) (view-err "ERR_LIMIT:" c)
+        (values (ast/make-amlnode kind (cpropsres-flags r) (if (fx< sid0 0) cnt sid0) (cpropsres-action-id r) txt
+                  (cpropsres-aux-a r) (cpropsres-aux-b r) (cpropsres-props r) nil)
+          ch (if (fx< sid0 0) (ctx-add-style c s) c) nc))))
+  ;; Compile one `(bind-text expr)` node, appending its expression program to the emitted bytecode.
+  (def- compile-bind-text ((xs (list sx/SxVal)) (c CompCtx) (nc i64)) -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (if (not (fx= (len xs) 2)) (view-err "ERR_SYNTAX:" c)
+      (let* ((e0 (compctx-em c)) (eid (emit-expr-count e0)))
+        (match (compile-expr (car (cdr xs)) "" (compctx-field-ids c) e0) ((res/Err e) (view-err e c)) ((res/Ok e1)
+          (let ((e2 (make-emit (cons (ast/make-amlexpr eid (ast/FT-STR) (emit-code-len e0)) (emit-exprs e1)) (fx+ eid 1)
+                      (cons (ast/OP-HALT) (emit-code e1)) (fx+ (emit-code-len e1) 1) (emit-strs e1) (emit-str-count e1))))
+            (view-node (ast/NK-BIND-TEXT) (make-cpropsres (compctx-def-style c) 0 (ast/SENTINEL-ACTION-NONE) "" eid 0 nil nil) "" nil
+              (ctx-with c (compctx-styles c) (compctx-style-count c) (compctx-def-style-id c) (compctx-action-ids c) e2) nc)))))))
+  ;; Compile one element form with `:key value` pairs, a reactive binding, or pending children (`nc` already counts it).
+  (def- compile-element ((xs (list sx/SxVal)) (kind i64) (c CompCtx) (nc i64)) -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (if (fx= kind (ast/NK-BIND-TEXT)) (compile-bind-text xs c nc)
+      (match (parse-node-kv (cdr xs) kind (compctx-def-style c) 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil c)
+        ((res/Err e) (view-err e c)) ((res/Ok pr)
+          (let* ((rest (cpropsres-rest pr)) (txt (cpropsres-text pr)))
+            (if (and (or (fx= kind (ast/NK-BTN)) (fx= kind (ast/NK-SVG))) (fx= (len txt) 0)
+                     (not (null rest)) (null (cdr rest)) (sx/sx-is-str? (car rest)))
+              (view-node kind pr (sx/sx-str-val (car rest)) nil c nc)
+              (view-node kind pr txt rest c nc)))))))
+  ;; Compile one view form without recursion, returning `(values node pending-children ctx node-count)`.
+  ;; Text leaves and `(tag "text")` elements reuse the known default style id and allocate only their nodes.
+  (def- compile-view-head ((v sx/SxVal) (depth i64) (c CompCtx) (nc0 i64)) -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (let ((nc (fx+ nc0 1)) (dsid (compctx-def-style-id c)))
+      (if (or (fx> depth (compctx-max-depth c)) (fx> nc (compctx-max-nodes c))) (view-err "ERR_LIMIT:" c)
+        (match v
+          ((sx/SxStr s)
+           (if (fx>= dsid 0) (values (ast/make-amlnode (ast/NK-TEXT) 0 dsid 65535 s 0 0 nil nil) nil c nc)
+             (view-node (ast/NK-TEXT) (make-cpropsres (compctx-def-style c) 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil nil) s nil c nc)))
+          ((sx/SxList xs)
+           (if (null xs) (view-err "ERR_SYNTAX:" c)
+             (let* ((tname (sx/sx-atom-str (car xs))) (kind (ast/node-kind-from-name tname)) (tail (cdr xs)))
+               (cond
+                 ((fx< kind 0) (view-err (cat "ERR_SYNTAX: " tname) c))
+                 ((and (fx>= dsid 0) (not (null tail)) (null (cdr tail)) (fx< depth (compctx-max-depth c)) (fx< nc (compctx-max-nodes c))
+                       (not (fx= kind (ast/NK-BTN))) (not (fx= kind (ast/NK-SVG))) (not (fx= kind (ast/NK-BIND-TEXT))))
+                  (match (car tail)
+                    ((sx/SxStr s)
+                     (values (ast/make-amlnode kind 0 dsid 65535 "" 0 0 nil
+                               (list (ast/make-amlnode (ast/NK-TEXT) 0 dsid 65535 s 0 0 nil nil))) nil c (fx+ nc 1)))
+                    (_ (compile-element xs kind c nc))))
+                 (t (compile-element xs kind c nc))))))
+          (_ (view-err "ERR_SYNTAX:" c))))))
+  ;; Single-function self-tail-recursive view tree compiler (O(1) stack on Wasm32 --wasm-no-tail-call): `cur` is the last
+  ;; finished child of open container `fr`, whose pending forms are `rem` and reversed compiled children are `acc`.
+  (def- compile-view-loop ((cur (? ast/AmlNode)) (fr ast/AmlNode) (rem (list sx/SxVal)) (acc (list ast/AmlNode))
+                           (stk (list CVCell)) (depth i64) (c CompCtx) (nc i64)) -> (values (? ast/AmlNode) (list sx/SxVal) CompCtx i64)
+    (let ((acc1 (if (null cur) acc (cons cur acc)))) (if (null rem)
+        (let ((done (ast/make-amlnode (ast/amlnode-kind fr) (ast/amlnode-flags fr) (ast/amlnode-style-id fr) (ast/amlnode-action-id fr)
+                      (ast/amlnode-text fr) (ast/amlnode-aux-a fr) (ast/amlnode-aux-b fr) (ast/amlnode-props fr) (reverse acc1))))
+          (if (null stk) (values done nil c nc)
+            (let ((up (car stk))) (compile-view-loop done (cvcell-nd up) (cvcell-rem up) (cvcell-acc up) (cdr stk) (fx- depth 1) c nc))))
+        (bind (nd ch c1 nc1) (compile-view-head (car rem) depth c nc) (cond
+            ((null nd) (values nil ch c1 0))
+            ((null ch) (compile-view-loop nd fr (cdr rem) acc1 stk depth c1 nc1))
+            (t (compile-view-loop nil nd ch nil (cons (make-cvcell fr (cdr rem) acc1) stk) (fx+ depth 1) c1 nc1)))))))
   ;; Convert reversed byte list into u8-vec.
   (def- bytes-list-to-u8vec ((rev-bs (list i64))) -> u8-vec
     (let* ((bs (reverse rev-bs)) (n (len bs)) ((v !u8-vec) (u8-vec-make n 0))) (fill-u8vec v bs 0)))
@@ -359,21 +328,22 @@
                                             (res/Ok (cons nil (map))) (parse-state-fields st-sx 0 (map) nil)))) (match st-res
                                ((res/Err e) (res/Err e)) ((res/Ok sf)
                                  (let* ((c0 (make-compctx (headres-env hr) nil 0 (ast/default-computed-style) -1
-                                              (cdr sf) (map) nil 0 nil 0 nil 0
-                                              (len (ast/capmanifest-embed-policies (headres-caps hr))) 0 lims))
+                                              (cdr sf) (map) (make-emit nil 0 nil 0 nil 0)
+                                              (len (ast/capmanifest-embed-policies (headres-caps hr))) (lim/browserlimits-max-styles lims)
+                                              (lim/browserlimits-max-nodes lims) (lim/browserlimits-max-depth lims)))
                                         (h-res (if (null up-sx) (res/Ok (cons nil c0)) (compile-handlers up-sx 0 c0 nil))))
                                    (match h-res ((res/Err e) (res/Err e)) ((res/Ok hc)
-                                      (match (compile-view-node vw 1 (cdr hc)) ((res/Err e) (res/Err e)) ((res/Ok vr)
-                                         (let* ((cf (cnoderes-ctx vr))
-                                                (has-actn (or (not (null (car sf))) (not (null (car hc)))
-                                                              (fx> (compctx-expr-count cf) 0))) (actn (if (not has-actn) nil
-                                                        (ast/make-amlactn (car sf) (car hc) (reverse (compctx-exprs cf))
-                                                          (bytes-list-to-u8vec (compctx-code-bytes cf))
-                                                          (apply vec (reverse (compctx-str-pool cf)))
-                                                          (lim/browserlimits-max-vm-fuel lims)
-                                                          (lim/browserlimits-max-vm-work lims))))
-                                                (st-vec (apply vec (reverse (compctx-styles cf)))))
-                                           (res/Ok (ast/make-amldoc 1 (headres-meta hr) (headres-caps hr)
-                                                     st-vec (cnoderes-node vr) actn -1))))))))))))))))))))))))
+                                      (bind (nd0 ch c1 nc) (compile-view-head vw 1 (cdr hc) 0)
+                                        (bind (nd ch1 cf _n) (if (or (null nd0) (null ch)) (values nd0 ch c1 nc)
+                                                               (compile-view-loop nil nd0 ch nil nil 2 c1 nc))
+                                          (if (null nd) (res/Err (sx/sx-str-val (car ch1)))
+                                            (let* ((em (compctx-em cf))
+                                                   (has-actn (or (not (null (car sf))) (not (null (car hc))) (fx> (emit-expr-count em) 0)))
+                                                   (actn (if (not has-actn) nil
+                                                           (ast/make-amlactn (car sf) (car hc) (reverse (emit-exprs em))
+                                                             (bytes-list-to-u8vec (emit-code em)) (apply vec (reverse (emit-strs em)))
+                                                             (lim/browserlimits-max-vm-fuel lims) (lim/browserlimits-max-vm-work lims)))))
+                                              (res/Ok (ast/make-amldoc 1 (headres-meta hr) (headres-caps hr)
+                                                        (apply vec (reverse (compctx-styles cf))) nd actn -1)))))))))))))))))))))))))
   ;; Parse an .aml v1 document string with default BrowserLimits.
   (def aml-parse ((src str)) -> (res/Result ast/AmlDoc str) (aml-parse-opts src (lim/browser-default-limits))))
