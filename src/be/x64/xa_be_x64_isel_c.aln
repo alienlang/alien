@@ -403,7 +403,10 @@
             (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
             (s1 (cond
                   ((and to-f32 (eq (xa-air-v-op-tag a0) 'imm-f))
-                   (->> s0 (xa-be-x64-emit-f32-bits-xmm (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 a0))) tx) (xa-be-x64-store-xmm d0-xloc tx fr)))
+                   (let* ((bits (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 a0))))
+                          (pool (and (xa-cmod-o2-strict-p (nth 2 st)) (xa-air-o2-only-fn-p air-fn)
+                                     (not (xa-be-x64-fs-no-rodata-p data-map)))))
+                     (xa-be-x64-store-xmm d0-xloc tx fr (xa-be-x64-emit-f64-bits-xmm bits tx (not pool) s0))))
                   ((fx>= sx 0) (->> s0 (xa-be-x64-emit (list opc tx sx)) (xa-be-x64-store-xmm d0-xloc tx fr)))
                   (t (->> s0 (xa-be-x64-load-op-xmm a0 tx loc-map vmap fr data-map) (xa-be-x64-emit (list opc tx tx)) (xa-be-x64-store-xmm d0-xloc tx fr))))))
        (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s1) s1)))

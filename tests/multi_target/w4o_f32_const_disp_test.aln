@@ -52,14 +52,35 @@
     4291117857 1065353216 3226468352 2139095039))
 (def- neg-ids () -> i32-vec
   (i32-vec-set (i32-vec-set (i32-vec-set (fill-ids (i32-vec-make 64 0) 0 64) 0 -5264) 9 -1040) 40 -5201))
+;; Keep a repeated signed-zero add live across dependent arithmetic, a different constant and two stores.
+(def- paired ((v !f32-vec) (src &f32-vec) (i i64) (n i64) (k f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((x (f32-vec-ref src i)) (y (f32-vec-ref src (fx+ i 64)))
+           (a (f32-fma (f64+ -0.0 x) k 1.0)) (b (f32-fma (f64+ -0.0 y) k -1.0))
+           ((w !f32-vec) (f32-vec-set v i (f64+ a b))))
+      (paired (f32-vec-set w (fx+ i 64) (f64- b a)) src (fx+ i 1) n k))))
+;; Carry tagged and arithmetic uses over calls, alternating live values so stale slot forwarding changes the result.
+(def- mix ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((a (fxand h 63)) (b (fxand (fxshr h 6) 63)) (c (fxand (fx+ a b) 63))
+           (x (hash v a (fx+ a 3) h)) (y (hash v b (fx+ b 2) x)) (z (hash v c (fx+ c 4) y)))
+      (mix v (fx+ i 1) n (fxxor (fx+ z (fx* a b)) (if (fx< a b) b c))))))
+;; Hash both complete halves (0..63 and 64..127) of `paired` output alongside `mix`.
+(def- paired-sig ((p &f32-vec) (n i64) (h i64)) -> str
+  (cat (str (hash p 0 64 0)) \":\" (str (hash p 64 128 0)) \":\" (str (mix p 0 n h))))
+;; Exercise full vector iterations, short inputs, scalar remainders and both branch outcomes.
 (def run-all () -> str
   (let* ((rp (source (special))) (ids (fill-ids (i32-vec-make 64 0) 0 64)) (g (gather (f32-vec-make 5264 0.0) rp ids 0 64))
          (gn (gather (f32-vec-make 5264 0.0) rp (neg-ids) 0 64)) (sh (shift (f32-vec-make 5264 0.0) rp 0 64 5200))
          (sn (shift (f32-vec-make 5264 0.0) rp -5264 -5200 64)) (pz (plus-zero (f32-vec-make 64 1.0) rp 0 64))
-         (sc (scale (f32-vec-make 64 0.0) (source (list 0 2147483648 1 2155872255 1065353216 3226468352 2130706432)) 0 64)))
+         (fin (source (list 0 2147483648 1 2155872255 1065353216 3226468352 2130706432)))
+         (sc (scale (f32-vec-make 64 0.0) fin 0 64)))
     (string-join (list (bits rp 0 16 nil) (bits pz 0 16 nil) (bits rp 5200 5216 nil) (bits sh 0 16 nil) (bits sh 5200 5216 nil)
       (bits (consts (f32-vec-make 12 0.0) 0 12) 0 12 nil) (bits sc 0 16 nil) (bits gn 0 16 nil)
-      (str (hash g 0 5264 0)) (str (hash gn 0 5264 0)) (str (hash sh 0 5264 0)) (str (hash sn 0 5264 0))) \"\\n\")))
+      (str (hash g 0 5264 0)) (str (hash gn 0 5264 0)) (str (hash sh 0 5264 0)) (str (hash sn 0 5264 0))
+      (paired-sig (paired (f32-vec-make 128 0.0) fin 0 0 0.5) 5 7)
+      (paired-sig (paired (f32-vec-make 128 0.0) fin 0 3 0.5) 9 1)
+      (paired-sig (paired (f32-vec-make 128 0.0) (source (list 0 2147483648 1065353216 3226468352)) 0 61 0.5) 23 19)) \"\\n\")))
 (def- trap-case ((c i64)) -> f32-vec
   (let* ((rp (source (special))) ((z !f32-vec) (f32-vec-make 5264 0.0)) ((ids !i32-vec) (fill-ids (i32-vec-make 65 0) 0 65)))
     (case c
@@ -223,6 +244,189 @@
         (fx+ (ck (and (car r) (equal (s/trim (cdr r)) want)) "Wasm32 -O2 output" (cdr r))
              (ck (fx= bad 0) "Wasm32 -O2 traps" (cat (str bad) " of 8 cases did not trap")))))))
 
+;; Open two-box f32 SIMD kernel triggering -O2 YMM15 broadcast CSE on repeated -0.0 copy splats,
+;; with heterogeneous lanes hitting all four (hit0, hit1) outcomes, distinct load/consumer source lines,
+;; and full hashing of both output halves (all lower and upper SIMD lanes).
+(def- bc-cse-src () -> str
+  "(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+(def- bc-hoist ((i i64) (n i64) (tk !f32-vec) (kf0 f64) (kf1 f64)
+                (x0 f64) (x1 f64) (y0 f64) (y1 f64) (z0 f64) (z1 f64)
+                (u0 f64) (u1 f64) (v0 f64) (v1 f64) (w0 f64) (w1 f64)) -> !f32-vec
+  (if (fx>= i n) tk
+    (let* ((vx (f32-vec-ref tk i)) (nx (f32-vec-ref tk (fx+ i 192)))
+           (vy (f32-vec-ref tk (fx+ i 64))) (ny (f32-vec-ref tk (fx+ i 256)))
+           (vz (f32-vec-ref tk (fx+ i 128))) (nz (f32-vec-ref tk (fx+ i 320)))
+           (tx0 (f32-fma x0 vx nx)) (ty0 (f32-fma y0 vy ny)) (tz0 (f32-fma z0 vz nz))
+           (t0 (fmax (fmax tx0 ty0) tz0))
+           (te0 (fmin (fmin (f32-fma x1 vx nx) (f32-fma y1 vy ny)) (f32-fma z1 vz nz)))
+           (old (f32-vec-ref tk (fx+ i 384)))
+           (hit0 (f64< (fmax t0 0.0) (fmin te0 old)))
+           (bt1 (if hit0 t0 old))
+           (ux0 (f32-fma u0 vx nx)) (uy0 (f32-fma v0 vy ny)) (uz0 (f32-fma w0 vz nz))
+           (t1 (fmax (fmax ux0 uy0) uz0))
+           (te1 (fmin (fmin (f32-fma u1 vx nx) (f32-fma v1 vy ny)) (f32-fma w1 vz nz)))
+           (hit1 (f64< (fmax t1 0.0) (fmin te1 bt1)))
+           (ohk (f32-vec-ref tk (fx+ i 448)))
+           (ohk0 (f64+ -0.0 ohk))
+           (fc0 (if (f64= tx0 t0) 0.0 (if (f64= ty0 t0) 1.0 2.0)))
+           (fc1 (if (f64= ux0 t1) 0.0 (if (f64= uy0 t1) 1.0 2.0)))
+           (hk1 (if hit0 (f32-fma 1.0 kf0 fc0) ohk0))
+           ((p1 !f32-vec) (f32-vec-set tk (fx+ i 384) (if hit1 t1 bt1))))
+      (bc-hoist (fx+ i 1) n (f32-vec-set p1 (fx+ i 448) (if hit1 (f32-fma 1.0 kf1 fc1) hk1))
+        kf0 kf1 x0 x1 y0 y1 z0 z1 u0 u1 v0 v1 w0 w1))))
+(def- fill-tk ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((m (fxand i 3)) (g (f64 (fxshr i 3)))
+           (vx (f64+ 1.0 (f64* 0.02 (f64 (fxand i 7)))))
+           (vy (f64+ 1.0 (f64* 0.015 g)))
+           (vz (f64+ 1.0 (f64* 0.01 (f64 (fxand (fx+ i 3) 7)))))
+           (nx (cond ((fx= m 0) -0.35) ((fx= m 1) -0.25) (t 0.0)))
+           (old (cond ((fx= m 0) 2.0) ((fx= m 1) 0.25) ((fx= m 2) 2.0) (t 0.05)))
+           (ohk (if (fx= (fxand i 1) 0) -0.0 (f64+ 10.0 (f64 i))))
+           ((a !f32-vec) (f32-vec-set v i vx))
+           ((b !f32-vec) (f32-vec-set a (fx+ i 64) vy))
+           ((c !f32-vec) (f32-vec-set b (fx+ i 128) vz))
+           ((d !f32-vec) (f32-vec-set c (fx+ i 192) nx))
+           ((e !f32-vec) (f32-vec-set d (fx+ i 256) 0.0))
+           ((f !f32-vec) (f32-vec-set e (fx+ i 320) 0.0))
+           ((h !f32-vec) (f32-vec-set f (fx+ i 384) old)))
+      (fill-tk (f32-vec-set h (fx+ i 448) ohk) (fx+ i 1) n))))
+(def- hash-range ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-range v (fx+ i 1) n (fxand (fx+ (fx* h 31) (f64->f32-bits (f32-vec-ref v i))) 1099511627775))))
+(def- count-diff ((a &f32-vec) (b &f32-vec) (i i64) (n i64) (c i64)) -> i64
+  (if (fx>= i n) c
+    (count-diff a b (fx+ i 1) n (if (fx= (f64->f32-bits (f32-vec-ref a i)) (f64->f32-bits (f32-vec-ref b i))) c (fx+ c 1)))))
+(def xa-cli-main () -> i64 !io
+  (let* ((ref (fill-tk (f32-vec-make 512 0.0) 0 64))
+         ((tk !f32-vec) (fill-tk (f32-vec-make 512 0.0) 0 64))
+         (out (bc-hoist 0 64 tk 3.0 4.0 0.2 0.8 0.25 0.75 0.3 0.7 0.4 0.9 0.15 0.85 0.2 0.8))
+         (h0 (hash-range out 384 448 0)) (h1 (hash-range out 448 512 0))
+         (d0 (count-diff ref out 384 448 0)) (d1 (count-diff ref out 448 512 0))
+         (s (cat (str h0) \":\" (str h1) \":\" (str d0) \":\" (str d1))))
+    (print (cat s \" \" (str (string-find s \":\" 0)))) 0))
+")
+
+;; Constant-heavy f32 loop triggering -O2 literal f32 spill remat and frame shrinkage.
+(def- spill-remat-src () -> str
+  "(def- bc-many ((v !f32-vec) (s &f32-vec) (i i64) (n i64) (k f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((a (f32-vec-ref s i)) (b (f32-vec-ref s (fx+ i 64)))
+           (c (f32-vec-ref s (fx+ i 128))) (d (f32-vec-ref s (fx+ i 192)))
+           (x0 (f32-fma a k 1.0)) (x1 (f32-fma b 0.5 2.0))
+           (x2 (f32-fma c 0.25 3.0)) (x3 (f32-fma d 0.125 4.0))
+           (y0 (f32-fma x0 0.75 5.0)) (y1 (f32-fma x1 0.375 6.0))
+           (y2 (f32-fma (f64+ -0.0 x2) 0.1875 7.0)) (y3 (f32-fma (f64+ -0.0 x3) 0.0625 8.0))
+           ((w0 !f32-vec) (f32-vec-set v i (f64+ y0 y1)))
+           ((w1 !f32-vec) (f32-vec-set w0 (fx+ i 64) (f64- y1 y2)))
+           ((w2 !f32-vec) (f32-vec-set w1 (fx+ i 128) (f64+ y2 y3))))
+      (bc-many (f32-vec-set w2 (fx+ i 192) (f64- y3 y0)) s (fx+ i 1) n k))))
+(def xa-cli-main () -> i64 !io
+  (let* ((s (f32-vec-make 256 0.5)) (r (bc-many (f32-vec-make 256 0.0) s 0 64 0.5)))
+    (print (cat (str (f64->f32-bits (f32-vec-ref r 0))) \" \" (str (f64->f32-bits (f32-vec-ref r 192))))) 0))
+")
+
+;; Extract the disassembly slice for symbol `sym` from `objdump -d` output `d`.
+(def- sym-dis ((d str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:")) (p (string-find d hdr 0)))
+    (if (fx< p 0) ""
+      (let ((e (string-find d "\n\n" p)))
+        (if (fx< e 0) (sub d p (len d)) (sub d p e))))))
+
+;; Parse unsigned hexadecimal digits in `s[i..end)` into `i64`, or `-1` on empty/non-hex input.
+(def- parse-hex ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (let* ((c (at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex s (fx+ i 1) end (fx+ (fx* acc 16) d))))))
+
+;; Parse the prologue `sub $0xNN,%rsp` frame size in bytes from function disassembly lines `ls`, or `-1` if absent.
+(def- parse-rsp-sub-lines ((ls (list str))) -> i64
+  (if (null ls)
+    -1
+    (let* ((ln (car ls))
+           (p0 (string-find ln "\tsub " 0))
+           (ps (if (fx>= p0 0) p0 (string-find ln " sub " 0)))
+           (px (if (fx>= ps 0) (string-find ln "$0x" ps) -1))
+           (r0 (if (fx>= px 0) (string-find ln ",%rsp" px) -1))
+           (pr
+             (cond
+               ((fx>= r0 0) r0)
+               ((fx>= px 0) (string-find ln ", %rsp" px))
+               (t -1))))
+      (if (and (fx>= ps 0) (fx>= px 0) (fx> pr (fx+ px 3)))
+        (parse-hex ln (fx+ px 3) pr 0)
+        (parse-rsp-sub-lines (cdr ls))))))
+
+;; True when stripped disassembly line `code` is an AVX arithmetic instruction reading `%ymm15` as a source operand.
+(def- avx-arith-reads-ymm15-p ((code str)) -> bool
+  (and (s/contains code "%ymm15,")
+       (or (s/contains code "vaddps ") (s/contains code "vsubps ") (s/contains code "vmulps ")
+           (s/contains code "vdivps ") (s/contains code "vminps ") (s/contains code "vmaxps ")
+           (s/contains code "vaddpd ") (s/contains code "vsubpd ") (s/contains code "vmulpd ")
+           (s/contains code "vdivpd ") (s/contains code "vminpd ") (s/contains code "vmaxpd "))))
+
+;; Scan `bc-hoist` disassembly lines for `(bcasts ymm15-bcast-defs subsequent-ymm15-arith-uses)`.
+(def- scan-bc-hoist-dis ((ls (list str)) (seen-def bool) (bcasts i64) (defs i64) (uses i64)) -> (list i64)
+  (if (null ls) (list bcasts defs uses)
+    (let* ((ln (car ls)) (hc (string-find ln "#" 0))
+           (code (s/trim (if (fx>= hc 0) (sub ln 0 hc) ln)))
+           (is-bc (s/contains code "vbroadcastss "))
+           (is-def (and is-bc (fx>= (len code) 7) (equal (sub code (fx- (len code) 7) (len code)) ",%ymm15")))
+           (is-use (and seen-def (not is-bc) (avx-arith-reads-ymm15-p code))))
+      (scan-bc-hoist-dis (cdr ls) (or seen-def is-def)
+        (if is-bc (fx+ bcasts 1) bcasts)
+        (if is-def (fx+ defs 1) defs)
+        (if is-use (fx+ uses 1) uses)))))
+
+;; Verify end-to-end x86-64 -O2 broadcast CSE, -O2/-O2 -g .text identity + DWARF lines, and spill remat.
+(def- check-w4pb-disasm ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((objd (sh/which "objdump")) (objc (sh/which "objcopy")) (relf (sh/which "readelf")))
+    (if (or (null objd) (null objc) (null relf))
+      (progn (print "[SKIP] w4pb disassembly: objdump/objcopy/readelf not found") 0)
+      (let* ((bsrc (join-path work "bc_hoist.aln")) (ssrc (join-path work "sp_many.aln"))
+             (_1 (write-file bsrc (bc-cse-src))) (_2 (write-file ssrc (spill-remat-src)))
+             (bo2 (join-path work "bc_o2.o")) (bo2g (join-path work "bc_o2g.o")) (so2 (join-path work "sp_o2.o"))
+             (bt1 (join-path work "bc_o2.txt")) (bt2 (join-path work "bc_o2g.txt"))
+             (bb1 (run-cmd (list alien "--file" bsrc "-O1" "--bin" (join-path work "bc1"))))
+             (bb2 (run-cmd (list alien "--file" bsrc "-O2" "--bin" (join-path work "bc2"))))
+             (br1 (if (car bb1) (run-cmd (list (join-path work "bc1"))) bb1))
+             (br2 (if (car bb2) (run-cmd (list (join-path work "bc2"))) bb2))
+             (sb1 (run-cmd (list alien "--file" ssrc "-O1" "--bin" (join-path work "sp1"))))
+             (sb2 (run-cmd (list alien "--file" ssrc "-O2" "--bin" (join-path work "sp2"))))
+             (sr1 (if (car sb1) (run-cmd (list (join-path work "sp1"))) sb1))
+             (sr2 (if (car sb2) (run-cmd (list (join-path work "sp2"))) sb2))
+             (c1 (run-cmd (list alien "--file" bsrc "-O2" "--out-obj" bo2)))
+             (c2 (run-cmd (list alien "--file" bsrc "-O2" "-g" "--out-obj" bo2g)))
+             (c3 (run-cmd (list alien "--file" ssrc "-O2" "--out-obj" so2)))
+             (bdg (if (car c2) (cdr (run-cmd (list objd "-d" "--no-show-raw-insn" bo2g))) ""))
+             (bh0 (sym-dis bdg "bc-hoist.lambda0"))
+             (bhd (if (fx> (len bh0) 0) bh0 (sym-dis bdg "bc-hoist")))
+             (bm (scan-bc-hoist-dis (s/split-lines bhd) nil 0 0 0))
+             (nb (nth 0 bm)) (n15d (nth 1 bm)) (n15u (nth 2 bm))
+             (sd (if (car c3) (sym-dis (cdr (run-cmd (list objd "-d" "--no-show-raw-insn" so2))) "xfn_1") ""))
+             (fb (parse-rsp-sub-lines (s/split-lines sd)))
+             (_t1 (if (car c1) (run-cmd (list objc "-O" "binary" "--only-section=.text" bo2 bt1)) (cons nil "")))
+             (_t2 (if (car c2) (run-cmd (list objc "-O" "binary" "--only-section=.text" bo2g bt2)) (cons nil "")))
+             (dl (if (car c2) (cdr (run-cmd (list relf "--debug-dump=decodedline" bo2g))) ""))
+             (nrbp (count-of sd "%rbp)" 0 0)))
+        (+ (ck (and (car br1) (car br2) (equal (cdr br1) (cdr br2)) (s/contains (cdr br2) ":48:48 "))
+             "bc-hoist -O1/-O2 parity across mixed hit/miss lanes and both output halves" (cdr br2))
+           (ck (and (car sr1) (car sr2) (equal (cdr sr1) (cdr sr2))) "bc-many -O1/-O2 parity" (cdr sr2))
+           (ck (and (fx> (len bhd) 0) (fx>= nb 1) (fx< nb 18) (fx>= n15d 1) (fx>= n15u 2))
+             "x86-64 -O2 broadcast CSE in bc-hoist drops vbroadcastss and hoists into ymm15"
+             (cat (str nb) " bcasts, " (str n15d) " vbroadcastss->ymm15, " (str n15u) " ymm15 arith uses"))
+           (ck (and (car _t1) (car _t2) (car (run-cmd (list "cmp" "-s" bt1 bt2))))
+             "x86-64 -O2 vs -O2 -g .text is 0-byte identical across broadcast CSE" "text differs")
+           (ck (and (s/contains dl " 10 ") (s/contains dl " 12 ") (s/contains dl " 20 ") (s/contains dl " 25 "))
+             "x86-64 -O2 -g preserves DWARF line rows before and after broadcast CSE fold" dl)
+           (ck (and (fx>= fb 0) (fx<= fb 80) (fx< nrbp 200))
+             "x86-64 -O2 literal f32 spill remat shrinks frame (<= 0x50) and spill moves"
+             (cat "frame=" (str fb) " B, " (str nrbp) " rbp refs")))))))
+
 ;; Compare every engine and level with the -O1 report, after checking its rows against the expected bits.
 (def- run-suite ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((src (join-path work "w4o.aln")) (_ (write-file src (fixture-src))) (o1 (join-path work "ref"))
@@ -238,7 +442,7 @@
        (native "x86-64 -O1" "o1" (list "-O1") nil) (native "x86-64 -O2" "o2" (list "-O2") nil)
        (native "x86-64 -Os" "os" (list "-Os") nil) (native "x86-64 -O2 without AVX2" "o2" (list "-O2") (list "env" "ALIEN_NO_AVX2=1"))
        (ck (and (car ev) (equal (s/trim (cdr ev)) want)) "alien-eval output" (cdr ev)) (ck (car iv) "alien-ir-verify" (cdr iv))
-       (check-disasm alien work) (check-policy alien work) (check-wasm alien work want)
+       (check-disasm alien work) (check-w4pb-disasm alien work) (check-policy alien work) (check-wasm alien work want)
        (if (null qemu) (progn (print "[SKIP] AArch64: qemu-aarch64 not found") 0)
          (+ (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
             (native "AArch64 -O2" "a2" (list "-O2" "--target" "aarch64-linux") (list qemu)))))))

@@ -512,6 +512,30 @@
     st
     (xa-dws-x64-ckpt-at insts n st)))
 
+;; Find the matching replacement cons cell in `new` for `target` within the rebuilt prefix before `old` and `new` rejoin.
+(def- xa-dws-x64-find-cell (old new target)
+  (cond
+    ((or (eq old new) (not (pairp old)) (not (pairp new))) nil)
+    ((eq old target) (cons old new))
+    (t (xa-dws-x64-find-cell (cdr old) (cdr new) target))))
+
+;; Rebase hot-list checkpoint pointers in `ks` from rebuilt prefix `old` onto `new`, sharing the unchanged tail.
+(def- xa-dws-x64-rebase-ks (ks old new acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((k (car ks)) (m (xa-dws-x64-find-cell old new (nth 0 k))))
+      (if (null m)
+        (xa-rev-prepend acc ks)
+        (xa-dws-x64-rebase-ks (cdr ks) (car m) (cdr m)
+          (cons (list (cdr m) (nth 1 k) (nth 2 k) (nth 3 k)) acc))))))
+
+;; Update `-g` hot checkpoints in `cmod` after a same-length prefix rewrite from `old` to `new` (no-op when `-g` is off).
+(def xa-dws-x64-rebase-ckpts (old new cmod)
+  (let ((d (xa-cmod-xcmdbg cmod)))
+    (if (or (eq old new) (not (vecp d)) (null (at d 2)))
+      cmod
+      (xa-cmod-upd cmod :dbg (xa-dws-dbg-with-ckpts d (xa-dws-x64-rebase-ks (at d 2) old new nil))))))
+
 ;; `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 ;; first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
 ;; Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.

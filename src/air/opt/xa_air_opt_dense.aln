@@ -2072,6 +2072,66 @@
                        (xa-air-opt-apply-subst-blks (xa-air-f32c-drop-blks (car r) 0 nb (cdr sr) nil) 0 nb (car sr) nil))))
             (xa-air-opt-rebuild-fn-bi f (car (xa-air-opt-dce-with-rpo b1 bi nil)) bi)))))))
 
+;; A tag-zero fixnum is already represented by its raw word. Keep that word live and box only at uses.
+;; Never reference a definition which can itself disappear during this simultaneous rematerialization.
+(def- xa-air-ra-spill-copy-p (ins spills defs vt blocks)
+  (let* ((args (xa-air-inst-args ins)) (a (car args))
+         (x (if (and (pairp a) (eq (car a) 'var)) (cadr a) nil)))
+    (and (equal (str (xa-air-inst-op ins)) "l.fix.word") (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "tag0")
+         x (null (cdr args)) (equal (get spills x) "i64") (not (has defs x)) (not (string-eq-at x 0 "nt:"))
+         (let ((src (xa-air-opt-licm-def-inst x vt blocks)))
+           (and src (not (equal (str (xa-air-inst-op src)) "l.val.bits")))))))
+
+;; Only literal narrowings already lowered by bit pattern are safe to clone without moving FP exceptions.
+(def- xa-air-ra-spill-lit-p (ins)
+  (let ((args (xa-air-inst-args ins)))
+    (and (equal (str (xa-air-inst-op ins)) "l.cvt.f32.f64") (null (xa-air-inst-attrs ins))
+         (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'imm-f))))
+
+;; Reuse the x64 retry's cross-block use counts, clone limit, arena exclusion and frame comparison.
+(def- xa-air-ra-spill-pick (ks spills vt blocks defs bad acc)
+  (if (null ks) acc
+    (let* ((k (car ks)) (rep (get spills k))
+           (ins (if (or (has bad k) (has defs k) (not (or (equal rep "val") (equal rep "f64")))) nil
+                  (xa-air-opt-licm-def-inst k vt blocks)))
+           (ok (and ins (not (string-eq-at k 0 "nt:")) (null (xa-air-inst-facts ins)) (null (cdr (xa-air-inst-dsts ins)))
+                    (if (equal rep "val") (xa-air-ra-spill-copy-p ins spills defs vt blocks) (xa-air-ra-spill-lit-p ins)))))
+      (xa-air-ra-spill-pick (cdr ks) spills vt blocks defs bad
+        (if ok (put acc k (cons (nth 3 (get vt k)) ins)) acc)))))
+
+;; Find redundant spilled aliases and constants, excluding values pinned by distant facts.
+(def xa-air-ra-spill-candidates (fn m defs bad)
+  (let* ((bs (xa-air-fn-blocks fn))
+         (cs (xa-air-ra-spill-pick (map-keys m) m (xa-air-fn-valtbl fn) bs defs bad (map))))
+    (if (fx= (map-len cs) 0) cs
+      (xa-air-ra-spill-unpin (map-keys cs) cs
+        (xa-air-f32k-pins (vec) 0 0 bs 0 (vec-len bs) (xa-air-f32k-pin-ps (xa-air-fn-params fn) (map)))))))
+
+;; Keep pinned values in their original SSA locations.
+(def- xa-air-ra-spill-unpin (ks cs pins)
+  (if (null ks) cs (xa-air-ra-spill-unpin (cdr ks) (if (has pins (car ks)) (del cs (car ks)) cs) pins)))
+
+;; True when no variable in `vns` belongs to the combined simultaneously-selected split `defs` map.
+(def- xa-air-ra-spill-vars-ok-p (vns all-defs)
+  (cond ((null vns) t) ((has all-defs (car vns)) nil) (t (xa-air-ra-spill-vars-ok-p (cdr vns) all-defs))))
+
+;; Mark every picked candidate key in `all-defs` for simultaneous-split source rejection.
+(def- xa-air-ra-spill-mark-defs (ks vbd all-defs)
+  (if (null ks) all-defs
+    (let ((k (car ks))) (xa-air-ra-spill-mark-defs (cdr ks) vbd (put all-defs k (cdr (get vbd k)))))))
+
+;; Install picked candidates into `(defs . split)`, rejecting any whose source SSA variable is in `all-defs`.
+(def- xa-air-ra-spill-put-safe (ks vbd all-defs defs split)
+  (if (null ks) (cons defs split)
+    (let* ((k (car ks)) (ins (cdr (get vbd k)))
+           (ok (xa-air-ra-spill-vars-ok-p (xa-air-ra-remat-all-vars (xa-air-inst-args ins) nil) all-defs)))
+      (xa-air-ra-spill-put-safe (cdr ks) vbd all-defs
+        (if ok (put defs k ins) defs) (if ok (put split k t) split)))))
+
+;; Install picked remat candidates into `(defs . split)` after defense-in-depth source-conflict filtering.
+(def xa-air-ra-spill-install (ks vbd defs split)
+  (xa-air-ra-spill-put-safe ks vbd (xa-air-ra-spill-mark-defs ks vbd defs) defs split))
+
 ;; Apply `xa-air-opt-l-f32k-fn` to a small module in order. Return `orig` itself if no function changes.
 (def- xa-air-f32k-fns (orig fs closed acc changed)
   (if (null fs) (if changed (reverse acc) orig)
