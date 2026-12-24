@@ -33,6 +33,7 @@
           silu
           softmax-row-f32v
           softmax-inplace-f32v
+          softmax-inplace-off-f32v
           silu-f32v-into
           silu-f64v-into
           unary-f32v-into
@@ -1128,7 +1129,7 @@
       (let ((idx (fx+ base j)))
         (sm-div-f32v base denom (fx+ j 1) d (f32-vec-set dst idx (f64/ (f32-vec-ref dst idx) denom))))))
 
-  ;; 2x-unrolled inline exp(x - mx) loop writing dst[base+j] and tail-calling 16-wide AVX-512 sm-div-f32v.
+  ;; 2x-unrolled inline exp(x - mx) loop writing dst[base+j] and tail-calling 16-wide AVX-512 sm-div-f32v (0 ULP exact order).
   (def- sm-exp-f32v-go ((xv f32-vec) (base i64) (mx f64) (j i64) (d i64)
                         (acc f64) (dst !f32-vec)) -> !f32-vec
     (cond
@@ -1151,35 +1152,74 @@
   (def softmax-row-f32v ((xv f32-vec) (base i64) (mx f64) (d i64) (dst !f32-vec)) -> !f32-vec
     (sm-exp-f32v-go xv base mx 0 d 0.0 dst))
 
-  ;; 2x-unrolled inline in-place exp(sc[j] - mx) loop tail-calling 16-wide AVX-512 sm-div-f32v.
-  (def- sm-exp-inplace-go ((sc !f32-vec) (mx f64) (j i64) (lim i64) (acc f64)) -> !f32-vec
+  ;; 2x-unrolled inline in-place exp(sc[base+j] - mx) loop tail-calling 16-wide AVX-512 sm-div-f32v (0 ULP exact order).
+  (def- sm-exp-inplace-off-go ((sc !f32-vec) (base i64) (mx f64) (j i64) (lim i64) (acc f64)) -> !f32-vec
     (cond
       ((fx<= (fx+ j 2) lim)
-       (let* ((x0 (f32-round (f64- (f32-vec-ref sc j) mx)))
-              (x1 (f32-round (f64- (f32-vec-ref sc (fx+ j 1)) mx)))
+       (let* ((s0 (fx+ base j))
+              (x0 (f32-round (f64- (f32-vec-ref sc s0) mx)))
+              (x1 (f32-round (f64- (f32-vec-ref sc (fx+ s0 1)) mx)))
               (e0 (f32-round (exp-inline-const x0)))
               (e1 (f32-round (exp-inline-const x1)))
-              ((s1 !f32-vec) (f32-vec-set sc j e0))
-              ((s2 !f32-vec) (f32-vec-set s1 (fx+ j 1) e1)))
-         (sm-exp-inplace-go s2 mx (fx+ j 2) lim (f64+ (f64+ acc e0) e1))))
+              ((s1 !f32-vec) (f32-vec-set sc s0 e0))
+              ((s2 !f32-vec) (f32-vec-set s1 (fx+ s0 1) e1)))
+         (sm-exp-inplace-off-go s2 base mx (fx+ j 2) lim (f64+ (f64+ acc e0) e1))))
       ((fx< j lim)
-       (let ((e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc j) mx))))))
-         (sm-exp-inplace-go (f32-vec-set sc j e0) mx (fx+ j 1) lim (f64+ acc e0))))
-      (t (sm-div-f32v 0 (f32-round acc) 0 lim sc))))
+       (let* ((s0 (fx+ base j))
+              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc s0) mx))))))
+         (sm-exp-inplace-off-go (f32-vec-set sc s0 e0) base mx (fx+ j 1) lim (f64+ acc e0))))
+      (t (sm-div-f32v base (f32-round acc) 0 lim sc))))
+
+  ;; Evaluates bit-exact binary32 softmax in place over sc[base..base+lim) (inline exp-fast-from, zero alloc).
+  (def softmax-inplace-off-f32v ((sc !f32-vec) (base i64) (mx f64) (lim i64)) -> !f32-vec
+    (sm-exp-inplace-off-go sc base mx 0 lim 0.0))
 
   ;; Evaluates bit-exact binary32 softmax in place over sc[0..lim) (inline exp-fast-from, zero alloc).
   (def softmax-inplace-f32v ((sc !f32-vec) (mx f64) (lim i64)) -> !f32-vec
-    (sm-exp-inplace-go sc mx 0 lim 0.0))
+    (sm-exp-inplace-off-go sc 0 mx 0 lim 0.0))
 
-  ;; 2x-unrolled SiLU over flat f32-vec src[0..n) directly into dst (skips silu-k wrapper on (-45, 45), 0 ULP).
+  ;; Inline zero-FMA binary32 sigmoid fast path (exhaustively verified 0-ULP vs sigmoid-k for all 2^32 f32 values).
+  (defmacro sig-f32-inline (x)
+    `(let* ((xv# ,x) (x2# (f64* xv# xv#)))
+       (if (and (f64> x2# 0.00006103515625) (f64< x2# 2025.0))
+         (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 xv#) none)))
+         (sigmoid-k xv#))))
+
+  ;; Inline zero-FMA binary32 SiLU fast path (exhaustively verified 0-ULP vs silu-k for all 2^32 f32 values).
+  (defmacro silu-f32-inline (x)
+    `(let* ((xv# ,x) (x2# (f64* xv# xv#)))
+       (if (and (f64> x2# 0.00006103515625) (f64< x2# 2025.0))
+         (f64* xv# (f64/ 1.0 (f64+ 1.0 (exp-fast (f64- 0.0 xv#) none))))
+         (silu-k xv#))))
+
+  ;; Inline zero-FMA binary32 tanh fast path (exhaustively verified 0-ULP vs tanh-k for all 2^32 f32 values).
+  (defmacro tanh-f32-inline (x)
+    `(let* ((xv# ,x) (z# (f64* xv# xv#)))
+       (cond
+         ((f64< z# 0.0625)
+          (if (f64< z# 5.551115123125783e-17)
+            xv#
+            (let ((p# (horner-f64 p z# 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
+                        -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022
+                        -0.3333333333333333)))
+              (f64+ xv# (f64* (f64* xv# z#) p#)))))
+         ((f64< z# 380.25)
+          (let* ((bx# (f64->bits xv#))
+                 (ax# (bits->f64 (u64-and bx# 9223372036854775807)))
+                 (sgn# (u64-and bx# 9223372036854775808))
+                 (e# (exp-fast (f64* -2.0 ax#) none))
+                 (r# (f64/ (f64- 1.0 e#) (f64+ 1.0 e#))))
+            (bits->f64 (u64-or (f64->bits r#) sgn#))))
+         (t (tanh-k xv#)))))
+
+  ;; 2x-unrolled inline SiLU over flat f32-vec src[0..n) directly into dst (zero FMA, 0-ULP exact).
   (def- silu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1)))
-              (y0 (if (f64< (f64* x0 x0) 2025.0) (f64* x0 (sigmoid-k x0)) (silu-k x0)))
-              (y1 (if (f64< (f64* x1 x1) 2025.0) (f64* x1 (sigmoid-k x1)) (silu-k x1))))
+       (let* ((y0 (silu-f32-inline (f32-vec-ref src i)))
+              (y1 (silu-f32-inline (f32-vec-ref src (fx+ i 1)))))
          (silu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (silu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (silu-k (f32-vec-ref src i)))))
+      ((fx< i n) (silu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (silu-f32-inline (f32-vec-ref src i)))))
       (t dst)))
 
   ;; Computes exact SiLU over flat f32-vec src[0..n) returning a flat f32-vec (bit-exact to round(silu(x))).
@@ -1231,9 +1271,21 @@
   (def- log-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (log-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (log-k (f32-vec-ref src i))))))
   (def- tanh-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= i n) dst (tanh-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (tanh-k (f32-vec-ref src i))))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((y0 (tanh-f32-inline (f32-vec-ref src i)))
+              (y1 (tanh-f32-inline (f32-vec-ref src (fx+ i 1)))))
+         (tanh-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
+      ((fx< i n) (tanh-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (tanh-f32-inline (f32-vec-ref src i)))))
+      (t dst)))
   (def- sigmoid-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= i n) dst (sigmoid-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (sigmoid-k (f32-vec-ref src i))))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((y0 (sig-f32-inline (f32-vec-ref src i)))
+              (y1 (sig-f32-inline (f32-vec-ref src (fx+ i 1)))))
+         (sigmoid-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
+      ((fx< i n) (sigmoid-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (sig-f32-inline (f32-vec-ref src i)))))
+      (t dst)))
   (def- gelu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)

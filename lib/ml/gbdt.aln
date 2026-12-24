@@ -99,17 +99,18 @@
       (let ((r (let ((r0 (fx+ l 8))) (if (fx< r0 n) r0 n))))
         (isort-blocks8 (isort-range cur l (fx+ l 1) r) r n))))
 
-  ;; Merges two adjacent sorted runs src[i..m) and src[j..r) into dst[k..r).
+  ;; Copies remaining tail src[s..end) into dst[k..).
+  (def- merge-copy-tail ((src &f64-vec) (dst !f64-vec) (s i64) (end i64) (k i64)) -> !f64-vec
+    (if (fx>= s end) dst (merge-copy-tail src (f64-vec-set dst k (f64-vec-ref src s)) (fx+ s 1) end (fx+ k 1))))
+
+  ;; Merges two adjacent sorted runs src[i..m) and src[j..r) into dst[k..r) with single combined loop guard.
   (def- merge-run ((src &f64-vec) (dst !f64-vec) (m i64) (r i64) (i i64) (j i64) (k i64)) -> !f64-vec
-    (cond
-      ((fx>= k r) dst)
-      ((fx>= i m) (merge-run src (f64-vec-set dst k (f64-vec-ref src j)) m r i (fx+ j 1) (fx+ k 1)))
-      ((fx>= j r) (merge-run src (f64-vec-set dst k (f64-vec-ref src i)) m r (fx+ i 1) j (fx+ k 1)))
-      (t
-       (let ((vi (f64-vec-ref src i)) (vj (f64-vec-ref src j)))
-         (if (f64-le vi vj)
-           (merge-run src (f64-vec-set dst k vi) m r (fx+ i 1) j (fx+ k 1))
-           (merge-run src (f64-vec-set dst k vj) m r i (fx+ j 1) (fx+ k 1)))))))
+    (if (or (fx>= i m) (fx>= j r))
+      (if (fx< i m) (merge-copy-tail src dst i m k) (merge-copy-tail src dst j r k))
+      (let ((vi (f64-vec-ref src i)) (vj (f64-vec-ref src j)))
+        (if (f64-le vi vj)
+          (merge-run src (f64-vec-set dst k vi) m r (fx+ i 1) j (fx+ k 1))
+          (merge-run src (f64-vec-set dst k vj) m r i (fx+ j 1) (fx+ k 1))))))
 
   ;; Performs one bottom-up merge pass of run width over src[0..n) into dst.
   (def- merge-pass ((src &f64-vec) (dst !f64-vec) (n i64) (width i64) (l i64)) -> !f64-vec
@@ -219,12 +220,41 @@
                               (quant-col-rows x cuts out d n-cuts (fx* col n-cuts) col ob (fx+ ob n)))))
         (quant-cols-loop x cuts o2 n d n-cuts (fx+ col 1)))))
 
-  ;; Quantizes column col over rows [0..n) into compact 1-byte !u8-vec (8x smaller L1d footprint for training).
+  ;; Quantizes column col over rows [0..n) into compact 1-byte !u8-vec (4-row lockstep interleaved bsearch-63 hides latency).
   (def- quant-col-rows-u8-63 ((x f64-vec) (cuts f64-vec) (out !u8-vec)
                               (d i64) (cbase i64) (xoff i64) (ooff i64) (oend i64)) -> !u8-vec
-    (if (fx>= ooff oend) out
-      (quant-col-rows-u8-63 x cuts (u8-vec-set out ooff (bsearch-bin-63 cuts cbase (f64-vec-ref x xoff)))
-        d cbase (fx+ xoff d) (fx+ ooff 1) oend)))
+    (cond
+      ((fx<= (fx+ ooff 4) oend)
+       (let* ((x1 (fx+ xoff d)) (x2 (fx+ x1 d)) (x3 (fx+ x2 d))
+              (v0 (f64-vec-ref x xoff)) (v1 (f64-vec-ref x x1)) (v2 (f64-vec-ref x x2)) (v3 (f64-vec-ref x x3))
+              (c31 (f64-vec-ref cuts (fx+ cbase 31)))
+              (a0 (if (f64> v0 c31) 32 0)) (b0 (if (f64> v1 c31) 32 0))
+              (c0 (if (f64> v2 c31) 32 0)) (d0 (if (f64> v3 c31) 32 0))
+              (a1 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase (fx+ a0 15)))) (fx+ a0 16) a0))
+              (b1 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase (fx+ b0 15)))) (fx+ b0 16) b0))
+              (c1 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase (fx+ c0 15)))) (fx+ c0 16) c0))
+              (d1 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase (fx+ d0 15)))) (fx+ d0 16) d0))
+              (a2 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase (fx+ a1 7)))) (fx+ a1 8) a1))
+              (b2 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase (fx+ b1 7)))) (fx+ b1 8) b1))
+              (c2 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase (fx+ c1 7)))) (fx+ c1 8) c1))
+              (d2 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase (fx+ d1 7)))) (fx+ d1 8) d1))
+              (a3 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase (fx+ a2 3)))) (fx+ a2 4) a2))
+              (b3 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase (fx+ b2 3)))) (fx+ b2 4) b2))
+              (c3 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase (fx+ c2 3)))) (fx+ c2 4) c2))
+              (d3 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase (fx+ d2 3)))) (fx+ d2 4) d2))
+              (a4 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase (fx+ a3 1)))) (fx+ a3 2) a3))
+              (b4 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase (fx+ b3 1)))) (fx+ b3 2) b3))
+              (c4 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase (fx+ c3 1)))) (fx+ c3 2) c3))
+              (d4 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase (fx+ d3 1)))) (fx+ d3 2) d3))
+              (a5 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase a4))) (fx+ a4 1) a4))
+              (b5 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase b4))) (fx+ b4 1) b4))
+              (c5 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase c4))) (fx+ c4 1) c4))
+              (d5 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase d4))) (fx+ d4 1) d4))
+              ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out ooff a5) (fx+ ooff 1) b5) (fx+ ooff 2) c5) (fx+ ooff 3) d5)))
+         (quant-col-rows-u8-63 x cuts o1 d cbase (fx+ x3 d) (fx+ ooff 4) oend)))
+      ((fx< ooff oend)
+       (quant-col-rows-u8-63 x cuts (u8-vec-set out ooff (bsearch-bin-63 cuts cbase (f64-vec-ref x xoff))) d cbase (fx+ xoff d) (fx+ ooff 1) oend))
+      (t out)))
 
   ;; Quantizes rows [r..n) of column col into compact 1-byte u8-vec out.
   (def- quant-col-rows-u8 ((x f64-vec) (cuts f64-vec) (out !u8-vec)
@@ -421,14 +451,23 @@
     (if (fx>= i n) dst
       (precomp-lfoff lid nb2 (fx+ i 1) n (i64-vec-set dst i (fx* (i64-vec-ref lid i) nb2)))))
 
-  ;; Accumulates root-level (n-leaves == 1) interleaved (g, h) histogram into gh[2*b..2*b+1] over 1-byte u8-vec qmat.
-  (def- build-col-hist-root ((qmat u8-vec) (g f64-vec) (h f64-vec) (gh !f64-vec)
-                             (qi i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) gh
-      (let* ((p (fxshl (u8-vec-ref qmat qi) 1))
-             (vg (f64+ (f64-vec-ref gh p) (f64-vec-ref g i)))
-             (vh (f64+ (f64-vec-ref gh (fx+ p 1)) (f64-vec-ref h i))))
-        (build-col-hist-root qmat g h (f64-vec-set (f64-vec-set gh p vg) (fx+ p 1) vh) (fx+ qi 1) (fx+ i 1) n))))
+  ;; Accumulates root-level (n-leaves == 1) interleaved (g, h) histogram into gh[2*b..2*b+1] (4x unrolled, exact row order).
+  (def- build-col-hist-root ((qmat u8-vec) (g f64-vec) (h f64-vec) (gh !f64-vec) (qi i64) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p0 (fxshl (u8-vec-ref qmat qi) 1)) (vg0 (f64+ (f64-vec-ref gh p0) (f64-vec-ref g i))) (vh0 (f64+ (f64-vec-ref gh (fx+ p0 1)) (f64-vec-ref h i)))
+              ((g1 !f64-vec) (f64-vec-set (f64-vec-set gh p0 vg0) (fx+ p0 1) vh0))
+              (p1 (fxshl (u8-vec-ref qmat (fx+ qi 1)) 1)) (vg1 (f64+ (f64-vec-ref g1 p1) (f64-vec-ref g (fx+ i 1)))) (vh1 (f64+ (f64-vec-ref g1 (fx+ p1 1)) (f64-vec-ref h (fx+ i 1))))
+              ((g2 !f64-vec) (f64-vec-set (f64-vec-set g1 p1 vg1) (fx+ p1 1) vh1))
+              (p2 (fxshl (u8-vec-ref qmat (fx+ qi 2)) 1)) (vg2 (f64+ (f64-vec-ref g2 p2) (f64-vec-ref g (fx+ i 2)))) (vh2 (f64+ (f64-vec-ref g2 (fx+ p2 1)) (f64-vec-ref h (fx+ i 2))))
+              ((g3 !f64-vec) (f64-vec-set (f64-vec-set g2 p2 vg2) (fx+ p2 1) vh2))
+              (p3 (fxshl (u8-vec-ref qmat (fx+ qi 3)) 1)) (vg3 (f64+ (f64-vec-ref g3 p3) (f64-vec-ref g (fx+ i 3)))) (vh3 (f64+ (f64-vec-ref g3 (fx+ p3 1)) (f64-vec-ref h (fx+ i 3))))
+              ((g4 !f64-vec) (f64-vec-set (f64-vec-set g3 p3 vg3) (fx+ p3 1) vh3)))
+         (build-col-hist-root qmat g h g4 (fx+ qi 4) (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((p (fxshl (u8-vec-ref qmat qi) 1)) (vg (f64+ (f64-vec-ref gh p) (f64-vec-ref g i))) (vh (f64+ (f64-vec-ref gh (fx+ p 1)) (f64-vec-ref h i))))
+         (build-col-hist-root qmat g h (f64-vec-set (f64-vec-set gh p vg) (fx+ p 1) vh) (fx+ qi 1) (fx+ i 1) n)))
+      (t gh)))
 
   ;; Accumulates column col's interleaved (g, h) histogram into reusable !f64-vec gh using precomputed lfoff (4x unrolled, exact row order).
   (def- build-col-hist-into ((qmat u8-vec) (lfoff i64-vec) (g f64-vec) (h f64-vec)
@@ -1211,15 +1250,25 @@
   ;; Sums g and h directly over flat rows [i..n) without rows[] allocation or indirection.
   (def- lw-sum-root ((g f64-vec) (h f64-vec) (i i64) (n i64) (gs f64) (hs f64)) -> (values f64 f64)
     (if (fx>= i n) (values gs hs) (lw-sum-root g h (fx+ i 1) n (f64+ gs (f64-vec-ref g i)) (f64+ hs (f64-vec-ref h i)))))
-  ;; Accumulates interleaved bin histogram gh[2*b..2*b+1] ONLY over row slice rows[p..e) using 1-byte u8-vec qmat.
-  (def- lw-build-node-hist ((qmat u8-vec) (rows &i64-vec) (g f64-vec) (h f64-vec)
-                            (gh !f64-vec) (col-off i64) (p i64) (e i64)) -> !f64-vec
-    (if (fx>= p e) gh
-      (let* ((r (i64-vec-ref rows p))
-             (b2 (fxshl (u8-vec-ref qmat (fx+ col-off r)) 1))
-             (vg (f64+ (f64-vec-ref gh b2) (f64-vec-ref g r)))
-             (vh (f64+ (f64-vec-ref gh (fx+ b2 1)) (f64-vec-ref h r))))
-        (lw-build-node-hist qmat rows g h (f64-vec-set (f64-vec-set gh b2 vg) (fx+ b2 1) vh) col-off (fx+ p 1) e))))
+  ;; Accumulates interleaved bin histogram gh[2*b..2*b+1] over row slice rows[p..e) (4x unrolled, exact row order).
+  (def- lw-build-node-hist ((qmat u8-vec) (rows &i64-vec) (g f64-vec) (h f64-vec) (gh !f64-vec) (col-off i64) (p i64) (e i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ p 4) e)
+       (let* ((r0 (i64-vec-ref rows p)) (r1 (i64-vec-ref rows (fx+ p 1))) (r2 (i64-vec-ref rows (fx+ p 2))) (r3 (i64-vec-ref rows (fx+ p 3)))
+              (b0 (fxshl (u8-vec-ref qmat (fx+ col-off r0)) 1)) (vg0 (f64+ (f64-vec-ref gh b0) (f64-vec-ref g r0))) (vh0 (f64+ (f64-vec-ref gh (fx+ b0 1)) (f64-vec-ref h r0)))
+              ((g1 !f64-vec) (f64-vec-set (f64-vec-set gh b0 vg0) (fx+ b0 1) vh0))
+              (b1 (fxshl (u8-vec-ref qmat (fx+ col-off r1)) 1)) (vg1 (f64+ (f64-vec-ref g1 b1) (f64-vec-ref g r1))) (vh1 (f64+ (f64-vec-ref g1 (fx+ b1 1)) (f64-vec-ref h r1)))
+              ((g2 !f64-vec) (f64-vec-set (f64-vec-set g1 b1 vg1) (fx+ b1 1) vh1))
+              (b2 (fxshl (u8-vec-ref qmat (fx+ col-off r2)) 1)) (vg2 (f64+ (f64-vec-ref g2 b2) (f64-vec-ref g r2))) (vh2 (f64+ (f64-vec-ref g2 (fx+ b2 1)) (f64-vec-ref h r2)))
+              ((g3 !f64-vec) (f64-vec-set (f64-vec-set g2 b2 vg2) (fx+ b2 1) vh2))
+              (b3 (fxshl (u8-vec-ref qmat (fx+ col-off r3)) 1)) (vg3 (f64+ (f64-vec-ref g3 b3) (f64-vec-ref g r3))) (vh3 (f64+ (f64-vec-ref g3 (fx+ b3 1)) (f64-vec-ref h r3)))
+              ((g4 !f64-vec) (f64-vec-set (f64-vec-set g3 b3 vg3) (fx+ b3 1) vh3)))
+         (lw-build-node-hist qmat rows g h g4 col-off (fx+ p 4) e)))
+      ((fx< p e)
+       (let* ((r (i64-vec-ref rows p)) (b2 (fxshl (u8-vec-ref qmat (fx+ col-off r)) 1))
+              (vg (f64+ (f64-vec-ref gh b2) (f64-vec-ref g r))) (vh (f64+ (f64-vec-ref gh (fx+ b2 1)) (f64-vec-ref h r))))
+         (lw-build-node-hist qmat rows g h (f64-vec-set (f64-vec-set gh b2 vg) (fx+ b2 1) vh) col-off (fx+ p 1) e)))
+      (t gh)))
 
   ;; Compares two positive leaf-wise gains where ovf=0 stores linear gain and ovf=1 stores log(gain).
   (def- lw-gain-gt? ((ovf1 i64) (g1 f64) (ovf2 i64) (g2 f64)) -> bool
@@ -1825,16 +1874,97 @@
         (pred-leaftree-raw-go x feat thr left right val d (f64-vec-set out i (f64+ (f64-vec-ref out i) dv))
           (fx+ i 1) (fx+ base d) n))))
 
-  ;; Accumulates predictions across leaf-wise trees [t-idx..nt) in direct raw-float mode (0 ULP exact).
+  ;; Sums total node count across all LeafTrees in trees[i..nt).
+  (def- lw-total-nodes ((trees (vec LeafTree)) (i i64) (nt i64) (acc i64)) -> i64
+    (if (fx>= i nt) acc (lw-total-nodes trees (fx+ i 1) nt (fx+ acc (leaftree-n-nodes (at trees i))))))
+
+  ;; Packs all nt LeafTrees into flat arrays: internal pk = f|(l<<20)|(r<<40) (>=0); leaf pk = -2^60|(g<<20)|(g<<40) (<0, self-loop!).
+  (def- lw-pack-all ((trees (vec LeafTree)) (cuts f64-vec) (n-cuts i64) (t-idx i64) (nt i64) (off i64) (i i64)
+                     (roots !i64-vec) (pnodes !i64-vec) (pthr !f64-vec) (pval !f64-vec)) -> vec
+    (if (fx>= t-idx nt) (vec roots pnodes pthr pval)
+      (let* ((tr (at trees t-idx)) (nn (leaftree-n-nodes tr)))
+        (if (fx>= i nn)
+          (lw-pack-all trees cuts n-cuts (fx+ t-idx 1) nt (fx+ off nn) 0 (i64-vec-set roots t-idx off) pnodes pthr pval)
+          (let ((f (i64-vec-ref (leaftree-feat tr) i)) (g (fx+ off i)))
+            (if (fx< f 0)
+              (let ((lpk (fxor -1152921504606846976 (fxor (fxshl g 20) (fxshl g 40)))))
+                (lw-pack-all trees cuts n-cuts t-idx nt off (fx+ i 1) roots (i64-vec-set pnodes g lpk) pthr
+                  (f64-vec-set pval g (f64-vec-ref (leaftree-val tr) i))))
+              (let ((pk (fxor f (fxor (fxshl (fx+ off (i64-vec-ref (leaftree-left tr) i)) 20)
+                                      (fxshl (fx+ off (i64-vec-ref (leaftree-right tr) i)) 40)))))
+                (lw-pack-all trees cuts n-cuts t-idx nt off (fx+ i 1) roots (i64-vec-set pnodes g pk)
+                  (f64-vec-set pthr g (f64-vec-ref cuts (fx+ (fx* f n-cuts) (i64-vec-ref (leaftree-bin tr) i))))
+                  pval))))))))
+
+  ;; 4-row lockstep branchless LeafTree evaluator over tile [i..r1) using self-looping leaves (0 per-row calls, 14 params, 0 ULP).
+  (def- lw-pred-tree-4 ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec) (d i64) (rt i64)
+                        (out !f64-vec) (i i64) (base i64) (r1 i64) (n0 i64) (n1 i64) (n2 i64) (n3 i64)) -> !f64-vec
+    (let ((p0 (i64-vec-ref pnodes n0)) (p1 (i64-vec-ref pnodes n1)) (p2 (i64-vec-ref pnodes n2)) (p3 (i64-vec-ref pnodes n3)))
+      (if (fx< (fxand (fxand p0 p1) (fxand p2 p3)) 0)
+        (let* (((o1 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref pval n0))))
+               ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 1) (f64+ (f64-vec-ref o1 (fx+ i 1)) (f64-vec-ref pval n1))))
+               ((o3 !f64-vec) (f64-vec-set o2 (fx+ i 2) (f64+ (f64-vec-ref o2 (fx+ i 2)) (f64-vec-ref pval n2))))
+               ((o4 !f64-vec) (f64-vec-set o3 (fx+ i 3) (f64+ (f64-vec-ref o3 (fx+ i 3)) (f64-vec-ref pval n3))))
+               (ni (fx+ i 4)) (nb (fx+ base (fxshl d 2))))
+          (if (fx<= (fx+ ni 4) r1)
+            (lw-pred-tree-4 x pnodes pthr pval d rt o4 ni nb r1 rt rt rt rt)
+            (lw-pred-tree-1 x pnodes pthr pval d rt o4 ni nb r1)))
+        (let* ((b1 (fx+ base d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d)))
+          (lw-pred-tree-4 x pnodes pthr pval d rt out i base r1
+            (if (f64> (f64-vec-ref x (fx+ base (fxand p0 1048575))) (f64-vec-ref pthr n0)) (fxand (fxshr p0 40) 1048575) (fxand (fxshr p0 20) 1048575))
+            (if (f64> (f64-vec-ref x (fx+ b1 (fxand p1 1048575))) (f64-vec-ref pthr n1)) (fxand (fxshr p1 40) 1048575) (fxand (fxshr p1 20) 1048575))
+            (if (f64> (f64-vec-ref x (fx+ b2 (fxand p2 1048575))) (f64-vec-ref pthr n2)) (fxand (fxshr p2 40) 1048575) (fxand (fxshr p2 20) 1048575))
+            (if (f64> (f64-vec-ref x (fx+ b3 (fxand p3 1048575))) (f64-vec-ref pthr n3)) (fxand (fxshr p3 40) 1048575) (fxand (fxshr p3 20) 1048575)))))))
+
+  ;; Single-row branchless LeafTree tail router for < 4 remaining rows in a tile.
+  (def- lw-route1-pk ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (base i64) (nd i64)) -> i64
+    (let ((pk (i64-vec-ref pnodes nd)))
+      (if (fx< pk 0) nd
+        (lw-route1-pk x pnodes pthr base
+          (if (f64> (f64-vec-ref x (fx+ base (fxand pk 1048575))) (f64-vec-ref pthr nd)) (fxand (fxshr pk 40) 1048575) (fxand (fxshr pk 20) 1048575))))))
+
+  ;; Finishes < 4 tail rows [i..r1) for one packed LeafTree.
+  (def- lw-pred-tree-1 ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec)
+                        (d i64) (rt i64) (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
+    (if (fx>= i r1) out
+      (let ((dv (f64-vec-ref pval (lw-route1-pk x pnodes pthr base rt))))
+        (lw-pred-tree-1 x pnodes pthr pval d rt (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) (fx+ i 1) (fx+ base d) r1))))
+
+  ;; Evaluates all nt packed LeafTrees in exact ascending order over L1d/L2 row tile [r0..r1).
+  (def- lw-pred-tile-trees ((x f64-vec) (roots i64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec)
+                            (d i64) (out !f64-vec) (t-idx i64) (nt i64) (r0 i64) (r1 i64)) -> !f64-vec
+    (if (fx>= t-idx nt) out
+      (let* ((rt (i64-vec-ref roots t-idx)) (b0 (fx* r0 d))
+             ((o1 !f64-vec) (if (fx<= (fx+ r0 4) r1)
+                              (lw-pred-tree-4 x pnodes pthr pval d rt out r0 b0 r1 rt rt rt rt)
+                              (lw-pred-tree-1 x pnodes pthr pval d rt out r0 b0 r1))))
+        (lw-pred-tile-trees x roots pnodes pthr pval d o1 (fx+ t-idx 1) nt r0 r1))))
+
+  ;; Row-tiled (br=256) L1d/L2-resident prediction across all packed LeafTrees (streams x once instead of nt times).
+  (def- lw-pred-pk-tiles ((x f64-vec) (roots i64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec)
+                          (d i64) (out !f64-vec) (r0 i64) (n i64) (nt i64)) -> f64-vec
+    (if (fx>= r0 n) out
+      (let ((r1 (let ((nr (fx+ r0 256))) (if (fx< nr n) nr n))))
+        (lw-pred-pk-tiles x roots pnodes pthr pval d
+          (lw-pred-tile-trees x roots pnodes pthr pval d out 0 nt r0 r1) r1 n nt))))
+
+  ;; Accumulates predictions across leaf-wise trees [t-idx..nt) using packed single-load L1d fast path (0 ULP exact).
   (def- pred-leaftrees-raw-loop ((x f64-vec) (cuts f64-vec) (d i64) (n-cuts i64) (trees (vec LeafTree))
                                  (out !f64-vec) (t-idx i64) (nt i64) (n i64)) -> f64-vec
-    (if (fx>= t-idx nt) out
-      (let* ((tr (at trees t-idx)) (nn (leaftree-n-nodes tr))
-             (thr (build-lw-thrs (leaftree-feat tr) (leaftree-bin tr) cuts n-cuts 0 nn (f64-vec-make nn 0.0))))
-        (pred-leaftrees-raw-loop x cuts d n-cuts trees
-          (pred-leaftree-raw-go x (leaftree-feat tr) thr (leaftree-left tr) (leaftree-right tr)
-            (leaftree-val tr) d out 0 0 n)
-          (fx+ t-idx 1) nt n))))
+    (let ((tot (if (fx= t-idx 0) (lw-total-nodes trees 0 nt 0) 0)))
+      (cond
+        ((and (fx= t-idx 0) (fx> nt 0) (fx< d 1048576) (fx< tot 1048576))
+         (let ((pk (lw-pack-all trees cuts n-cuts 0 nt 0 0 (i64-vec-make nt 0) (i64-vec-make tot -1)
+                     (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
+           (lw-pred-pk-tiles x (at pk 0) (at pk 1) (at pk 2) (at pk 3) d out 0 n nt)))
+        ((fx>= t-idx nt) out)
+        (t
+         (let* ((tr (at trees t-idx)) (nn (leaftree-n-nodes tr))
+                (thr (build-lw-thrs (leaftree-feat tr) (leaftree-bin tr) cuts n-cuts 0 nn (f64-vec-make nn 0.0))))
+           (pred-leaftrees-raw-loop x cuts d n-cuts trees
+             (pred-leaftree-raw-go x (leaftree-feat tr) thr (leaftree-left tr) (leaftree-right tr)
+               (leaftree-val tr) d out 0 0 n)
+             (fx+ t-idx 1) nt n))))))
 
   ;; Predict raw scores from a LeafGbdtModel starting from per-row base-margin.
   (def gbdt-predict-leafwise-margin ((model LeafGbdtModel) (x f64-vec) (n i64) (base-margin f64-vec)) -> f64-vec
