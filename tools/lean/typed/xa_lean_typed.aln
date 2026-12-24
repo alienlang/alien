@@ -616,11 +616,10 @@
 (def xal-int-arith-kind (ks)
   (if (null (member 'int ks)) (cons 'utd 'int) 'int))
 
-;; Left fold of the model-dependent aUtdInt over translated operands (runtime evaluation order).
+;; Left fold of the model-dependent aUtdInt over translated operands (runtime evaluation
+;; order), built in linear time by `xal-fold-left` as `(aUtdInt "<aop>" acc item)` per operand.
 (def xal-utd-arith-fold (aop items acc)
-  (if (null items)
-    acc
-    (xal-utd-arith-fold aop (cdr items) (cat "(aUtdInt " (xal-lean-str aop) " " acc " " (car items) ")"))))
+  (xal-fold-left (cat "aUtdInt " (xal-lean-str aop)) items acc))
 
 ;; Lean term of an int arithmetic op over translated operands `rs` of kinds `ks`: exact Int arithmetic when any
 ;; operand is a validated int (a non-int operand traps there), else (F1) the model-dependent aUtdInt fold, since float op float

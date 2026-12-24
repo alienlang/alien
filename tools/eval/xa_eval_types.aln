@@ -1003,6 +1003,13 @@
     tail
     (xae-rev-append (cdr rxs) (cons (car rxs) tail))))
 
+;; Source-order concatenation of the reversed list of lists `rchunks` onto `tail` in linear
+;; time: each chunk is copied once (callers cons chunks instead of `(append acc x)` re-copies).
+(def (xae-cat-rchunks a) ((rchunks (list (list a))) (tail (list a))) -> (list a)
+  (if (null rchunks)
+    tail
+    (xae-cat-rchunks (cdr rchunks) (append (car rchunks) tail))))
+
 ;; Peels leading (requires ...), (ensures ...), and (decreases ...) clauses off a function body.
 (def xae-split-contracts-loop (forms reqs-rev ens-rev decs-rev)
   (if (and (pairp forms) (pairp (cdr forms)) (pairp (car forms)) (symbolp (car (car forms))))

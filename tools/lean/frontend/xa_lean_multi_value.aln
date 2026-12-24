@@ -133,6 +133,11 @@
 (def- xal-mv-hit (acc x)
   (let ((k (xal-mv-nm x))) (put acc k (fx+ 1 (get-or acc k 0)))))
 
+;; `xal-mv-hit` of a boxed tail call to x, also listing x under the key 0 (names are strings,
+;; and `||` has the name "") as a tail callee of the definition being walked.
+(def- xal-mv-tail-hit (acc x)
+  (let ((h (xal-mv-hit acc x))) (put h 0 (cons (xal-mv-nm x) (get-or h 0 nil)))))
+
 ;; Walks a list of forms in non-tail position.
 (def- xal-mv-walk-all (es s own acc)
   (if (not (pairp es)) acc (xal-mv-walk-all (cdr es) s own (xal-mv-walk (car es) s own nil acc))))
@@ -196,23 +201,31 @@
         ((eq h 'cond) (xal-mv-walk-cond (cdr e) s own tail acc))
         ((eq h 'progn) (xal-mv-walk-body (cdr e) s own tail acc))
         ((and tail (not (null own)) (xal-mv-mem s h) (equal (get s (xal-mv-nm h)) own))
-         (xal-mv-walk-all (cdr e) s own (xal-mv-hit acc h)))
+         (xal-mv-walk-all (cdr e) s own (xal-mv-tail-hit acc h)))
         ((symbolp h) (xal-mv-walk-all (cdr e) s own acc))
         (t (xal-mv-walk-all e s own acc))))))
 
-;; Counts recognized uses across all top-level definitions; the walk only enters the body of a definition.
-(def- xal-mv-walk-forms (forms s acc)
+;; Counts recognized uses across all top-level definitions (of a boxed one, in its body only).
+;; Returns `(hits . adj)`, `adj` linking each boxed definition with its boxed tail callees in
+;; both directions.
+(def- xal-mv-walk-forms (forms s acc adj)
   (if (null forms)
-    acc
+    (cons acc adj)
     (let* ((f (car forms))
            (c (xal-mv-candidate f))
-           (own (if (and (not (null c)) (xal-mv-mem s (car c))) (cdr c) nil))
-           (acc2 (if (and (pairp f) (xal-proper-list-p f) (not (null (xal-roots-def-name f))))
-                   (if (null own)
-                     (xal-mv-walk-all (cddr f) s nil acc)
-                     (xal-mv-walk (nth 5 f) s own t acc))
-                   (xal-mv-walk-all (list f) s nil acc))))
-      (xal-mv-walk-forms (cdr forms) s acc2))))
+           (own (if (and (not (null c)) (xal-mv-mem s (car c))) (cdr c) nil)))
+      (if (null own)
+        (xal-mv-walk-forms (cdr forms) s (xal-mv-walk f s nil nil acc) adj)
+        (let ((acc2 (xal-mv-walk (nth 5 f) s own t acc)))
+          (xal-mv-walk-forms (cdr forms) s (del acc2 0)
+            (xal-mv-link (xal-mv-nm (car c)) (get-or acc2 0 nil) adj)))))))
+
+;; Links definition name `k` with each tail callee in `cs`, both ways.
+(def- xal-mv-link (k cs adj)
+  (if (null cs)
+    adj
+    (let ((adj1 (put adj k (cons (car cs) (get-or adj k nil)))))
+      (xal-mv-link k (cdr cs) (put adj1 (car cs) (cons k (get-or adj1 (car cs) nil)))))))
 
 ;; Members whose body is tail-ok and whose every occurrence (beyond the defining name) is a recognized use.
 (def- xal-mv-keep (forms s counts hits acc)
@@ -225,10 +238,32 @@
                     (fx= (get-or counts k 0) (fx+ 1 (get-or hits k 0))))))
       (xal-mv-keep (cdr forms) s counts hits (if ok (put acc k (cdr c)) acc)))))
 
-;; Shrinks the candidate set to its greatest fixed point.
+;; Greatest fixed point of `xal-mv-keep` in linear time. Only tail calls between members couple
+;; them: dropping a definition breaks the tail position of each of its tail callers, and turns
+;; its own tail calls into unrecognized uses of its callees. So the fixed point is the members
+;; that pass one check, minus everything linked (`adj`) to a dropped name.
 (def- xal-mv-fix (forms s counts)
-  (let ((s2 (xal-mv-keep forms s counts (xal-mv-walk-forms forms s (map)) (map))))
-    (if (fx= (len (map-keys s2)) (len (map-keys s))) s (xal-mv-fix forms s2 counts))))
+  (let* ((ha (xal-mv-walk-forms forms s (map) (map)))
+         (ok (xal-mv-keep forms s counts (car ha) (map))))
+    (xal-mv-spread (xal-mv-dropped (map-keys s) ok nil) ok (cdr ha))))
+
+;; Names of `ks` missing from `ok`.
+(def- xal-mv-dropped (ks ok acc)
+  (cond
+    ((null ks) acc)
+    ((has ok (car ks)) (xal-mv-dropped (cdr ks) ok acc))
+    (t (xal-mv-dropped (cdr ks) ok (cons (car ks) acc)))))
+
+;; Drops from `s` every name linked, directly or not, to a dropped name of the worklist `stk`.
+(def- xal-mv-spread (stk s adj)
+  (if (null stk) s (xal-mv-spread-adj (get-or adj (car stk) nil) (cdr stk) s adj)))
+
+;; Drops the members among the linked names `ns`, queuing each on `stk`.
+(def- xal-mv-spread-adj (ns stk s adj)
+  (cond
+    ((null ns) (xal-mv-spread stk s adj))
+    ((has s (car ns)) (xal-mv-spread-adj (cdr ns) (cons (car ns) stk) (del s (car ns)) adj))
+    (t (xal-mv-spread-adj (cdr ns) stk s adj))))
 
 ;; Assigns one struct index per distinct component type list in source order: list of (types . index).
 (def- xal-mv-structs (forms s acc)
@@ -352,8 +387,10 @@
           (xal-mv-any-reserved (list forms)))
     forms
     (let* ((s0 (xal-mv-candidates forms (xal-mv-def-counts forms (map)) (map)))
-           (s (if (null (map-keys s0)) s0 (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
-      (if (null (map-keys s))
+           (s (if (fx= (map-len s0) 0)
+                s0
+                (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
+      (if (fx= (map-len s) 0)
         forms
         (let ((tab (xal-mv-structs forms s nil)))
           (append (xal-mv-struct-forms tab nil) (xal-list-map (lambda (f) (xal-mv-rw-form f s tab)) forms)))))))
@@ -364,12 +401,18 @@
          (tailer '(def- limb-copy ((x i64)) -> (values i64 i64) (limb-pair x)))
          (consumer '(def limb-sum ((x i64)) -> i64 (bind ((a i64) (b i64)) (limb-copy x) (fx+ a b))))
          (ok (list producer tailer consumer))
+         (one (list producer
+                    '(def limb-one ((x i64)) -> i64 (bind ((a i64) (b i64)) (limb-pair x) b))))
          (scalar (list producer '(def limb-first ((x i64)) -> i64 (limb-pair x))))
          (shadow (list producer '(def limb-shadow ((limb-pair i64)) -> i64 limb-pair))))
     (bind (yes code _n _lines) (xal-translate-program-roots ok "BoxedLimbPair" nil nil)
       (bind (bad _msg _n2 _lines2) (xal-translate-program-roots scalar "UnboxedLimbPair" nil nil)
-        (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
-                         (equal (xal-mv-box-forms shadow) shadow))))
-          (progn
-            (print (cat (if pass "[PASS]" "[FAIL]") " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing"))
-            pass))))))
+        (bind (yes1 code1 _n1 _lines1) (xal-translate-program-roots one "OneLimbPair" nil nil)
+          (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
+                           yes1 (xal-str-contains-p code1 "structure Xalmv1 where")
+                           (equal (xal-mv-box-forms shadow) shadow))))
+            (progn
+              (print (cat (if pass "[PASS]" "[FAIL]")
+                          " fixnum product boxing: tail call, bind, single candidate,"
+                          " scalar-use rejection and shadowing"))
+              pass)))))))

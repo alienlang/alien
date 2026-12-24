@@ -1322,11 +1322,10 @@
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
 
-;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step to preserve Lisp precedence.
+;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step
+;; to preserve Lisp precedence (built in linear time).
 (def xar-erl-fold-bin (op vals acc)
-  (if (null vals)
-    acc
-    (xar-erl-fold-bin op (cdr vals) (cat "(" acc " " op " " (car vals) ")"))))
+  (xar-fold-left-wrap "(" (cat " " op " ") ")" acc vals))
 
 ;; Expand 2+ comparison operands into pairwise Erlang `andalso`-chained comparisons.
 (def xar-erl-fold-cmp (op vals acc)
