@@ -2224,7 +2224,7 @@ class AlienDB private constructor(
         }
     }
 
-    /** Emit a validated touch.bridge.db.v1 hint through JNI adm_bridge_emit_hint, coalescing non-decreasing generations. */
+    /** Validate a touch.bridge.db.v1 hint in JNI, then deliver it in Kotlin, coalescing non-decreasing generations. */
     suspend fun emitLiveHint(storeId: String, queryTag: String, generation: Long) =
         runOnDbThread {
             if (generation < 0L) {
