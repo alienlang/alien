@@ -2905,8 +2905,8 @@
          (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil))))))))
 
 ;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`) or
-;; per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones). `--compiler-host` adds no diet of its own
-;; (compiler self-compile speed outranks compiler `.text`, matching `xa-be-x64-pack-nil-mode`).
+;; per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones). On AArch64, `--compiler-host` adds no post-diet
+;; of its own (unlike x86-64 `'o1-host`, which applies a linear `>= 512`-inst post-emit MIR diet).
 (def xa-be-a64-post-diet-p (cmod1 air-l-fn)
   (let ((at (xa-air-fn-attrs air-l-fn)))
     (or (xa-cmod-o2-p cmod1)
