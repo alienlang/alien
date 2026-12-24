@@ -382,10 +382,8 @@
   ;; Construct an empty PaintReg register cache.
   (def paintreg-empty () -> PaintReg (make-paintreg -1 "" -1 (vec) -1 "" "" "" -1 -1 (vec) 0 0 0 0 0))
   ;; Clear tracked interior solid-bg rect while preserving cached spans and patterns.
-  (def paintreg-clear-bg ((pr PaintReg)) -> PaintReg (if (fx= (paintreg-brgba pr) 0) pr
-      (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-        (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-        (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr) 0 0 0 0 0)))
+  (def paintreg-clear-bg ((pr PaintReg)) -> PaintReg
+    (if (fx= (paintreg-brgba pr) 0) pr (paintreg-set-bg pr 0 0 0 0 0)))
   ;; Record interior solid-bg rect [x0..x1) x [y0..y1) with opaque color rgba.
   (def paintreg-set-bg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> PaintReg
     (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
@@ -419,11 +417,10 @@
   (def prep-stroke-reg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                         (cx0 i64) (cx1 i64) (bwp i64) (rgba i64)) -> (pair str PaintReg)
     (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1)) (aw (fx- ax1 ax0))
-           (sp-pair (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255) (fx>= aw 2)) (lookup-span-reg pr rgba aw) (cons "" pr)))
-           (pr0 (cdr sp-pair)) (outer-rim? (and (not (fx= (paintreg-brgba pr0) 0)) (fx<= (fx+ x0 bwp) (paintreg-bx0 pr0))
-                            (fx>= (fx- x1 bwp) (paintreg-bx1 pr0)) (fx<= (fx+ y0 bwp) (paintreg-by0 pr0))
-                            (fx>= (fx- y1 bwp) (paintreg-by1 pr0)))) (pr1 (if outer-rim? pr0 (paintreg-clear-bg pr0))))
-      (cons (car sp-pair) pr1)))
+           (outer-rim? (and (fx<= (fx+ x0 bwp) (paintreg-bx0 pr)) (fx>= (fx- x1 bwp) (paintreg-bx1 pr))
+                            (fx<= (fx+ y0 bwp) (paintreg-by0 pr)) (fx>= (fx- y1 bwp) (paintreg-by1 pr))))
+           (pr1 (if outer-rim? pr (paintreg-clear-bg pr))))
+      (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255) (fx>= aw 2)) (lookup-span-reg pr1 rgba aw) (cons "" pr1))))
   ;; Pure register-cache update for PAT8 solid-bg sc=2 text advancing by0 past next-by0.
   (def prep-pat8-reg ((pr PaintReg) (rgba i64) (bg i64) (next-by0 i64)) -> PaintReg
     (let* ((hit? (and (fx= rgba (paintreg-p8fg pr)) (fx= bg (paintreg-p8bg pr))))
@@ -432,17 +429,17 @@
       (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
         (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
         rgba bg p8 (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) bg)))
-  ;; Pure register-cache update for general 3x5 text spans advancing by0 past drawn band.
-  (def prep-text-spans-reg ((pr PaintReg) (s1 i64) (rgba i64) (next-by0 i64)) -> PaintReg (let* ((nk (fxor (fxshl rgba 4) s1))
-           (nby0 (if (fx> next-by0 (paintreg-by0 pr)) next-by0 (paintreg-by0 pr)))) (if (fx= nk (paintreg-tk pr))
-        (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-          (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-          (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
-          (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr))
-        (let ((sps (if (fx= (fxand rgba 255) 255) (ga/make-text-spans s1 rgba) (vec "" "" ""))))
-          (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-            nk (at sps 0) (at sps 1) (at sps 2) (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
-            (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr))))))
+  ;; Reuse both the spans and the register on a hit that does not advance the background boundary.
+  (def prep-text-spans-reg ((pr PaintReg) (s1 i64) (rgba i64) (next-by0 i64)) -> PaintReg
+    (let* ((nk (fxor (fxshl rgba 4) s1)) (hit? (fx= nk (paintreg-tk pr))) (y (paintreg-by0 pr)))
+      (if (and hit? (fx<= next-by0 y)) pr
+        (let ((sps (if (or hit? (not (fx= (fxand rgba 255) 255))) nil (ga/make-text-spans s1 rgba))))
+          (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr) nk
+            (cond (hit? (paintreg-tsp1 pr)) ((null sps) "") (t (at sps 0)))
+            (cond (hit? (paintreg-tsp2 pr)) ((null sps) "") (t (at sps 1)))
+            (cond (hit? (paintreg-tsp3 pr)) ((null sps) "") (t (at sps 2)))
+            (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
+            (paintreg-bx0 pr) (if (fx> next-by0 y) next-by0 y) (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr))))))
 
   ;; ============================================================================
   ;; Pure Visual Effects: Alpha Rect, Linear Gradient, Box Shadow, AA Rounded Rect
