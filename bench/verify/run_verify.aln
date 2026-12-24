@@ -6491,8 +6491,25 @@
          (rv-ir-val-items-ok-p (cdr toks) t))
         (t nil)))))
 
+;; Return t iff tail is empty or exact `; static-audit N/N` with positive N (no leading zero, numerator == denominator).
+(def rv-ir-static-audit-tail-ok-p (tail)
+  (let ((n (len tail)))
+    (cond
+      ((fx= n 0) t)
+      ((not (s/starts-with tail "; static-audit ")) nil)
+      (t
+       (let ((e1 (rv-scan-digits tail 15 n)))
+         (if (not (and (fx> e1 15) (not (fx= (byte tail 15) 48))
+                       (fx< e1 n) (fx= (byte tail e1) 47)))
+           nil
+           (let* ((s2 (fx+ e1 1))
+                  (e2 (rv-scan-digits tail s2 n)))
+             (and (fx= e2 n) (fx> e2 s2) (not (fx= (byte tail s2) 48))
+                  (equal (sub tail 15 e1) (sub tail s2 e2))))))))))
+
 ;; Strictly validate the optional `; validators PASS: <item> + <item> ...` suffix on an IR-VERIFY PASS line.
-;; The live verifier may append one final `; N wasm-fs cases` with a positive count. No other clauses.
+;; The live verifier may append `; M wasm-fs cases` (positive M), optionally followed by `; static-audit N/N` (positive N).
+;; No other trailing clauses are accepted.
 (def rv-ir-validators-suffix-ok-p (sfx)
   (if (not (s/starts-with sfx "; validators PASS: "))
     nil
@@ -6505,7 +6522,9 @@
                (and (string-eq-at sfx sep "; ")
                     (let* ((start (fx+ sep 2)) (stop (rv-scan-digits sfx start end)))
                       (and (fx> stop start) (not (fx= (byte sfx start) 48))
-                           (equal (sub sfx stop end) " wasm-fs cases")))))
+                           (fx<= (fx+ stop 14) end)
+                           (string-eq-at sfx stop " wasm-fs cases")
+                           (rv-ir-static-audit-tail-ok-p (sub sfx (fx+ stop 14) end))))))
            (not (s/contains low "fail"))
            (not (s/contains low "error"))
            (not (s/contains low "skip"))
@@ -7258,10 +7277,17 @@
          (wasm-head (cat ir-base "; validators PASS: alloc-cases=20; "))
          (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat wasm-head "217 wasm-fs cases"))))
                           "live wasm-fs case count must parse"))
+         (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 232/232"))))
+                          "live wasm-fs + static-audit N/N suffix must parse"))
          (ok (rv-st-check ok (and (null (rv-parse-ir-verify-line (cat wasm-head "0 wasm-fs cases")))
                                   (null (rv-parse-ir-verify-line (cat wasm-head "17x wasm-fs cases")))
-                                  (null (rv-parse-ir-verify-line (cat wasm-head "217 wasm-fs cases; FAIL"))))
-                          "malformed or contradictory wasm-fs suffix accepted"))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "217 wasm-fs cases; FAIL")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 0/0")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 01/01")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 231/232")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 232/232; FAIL")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "295 wasm-fs cases; static-audit 232"))))
+                          "malformed or contradictory wasm-fs/static-audit suffix accepted"))
          (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20; validators FAIL: boom")))
                "IR verifier line with chained validators FAIL clause must be rejected"))
          (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20 + scaling(x)=FAIL")))
