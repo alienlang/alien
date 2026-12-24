@@ -1441,6 +1441,7 @@
                             (tc/view-obj "wasm32-none" dir)
                             (tc/layout-obj (input-of "open-native") "wasm32-none" dir)
                             (tc/wt-obj "tok" "wasm32-none" dir) (tc/wt-obj "whisper" "wasm32-none" dir)
+                            (tc/wt-obj "xxh64" "wasm32-none" dir)
                             "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                             "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                             "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"

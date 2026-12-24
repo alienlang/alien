@@ -473,7 +473,7 @@
         (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                           "--src" src "--quoted-def" qdef "--target" (nth 0 sp) "--format" (nth 1 sp)
                           "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
-          (sh/exec-cmd (if (equal qdef "xa-mlm-view-src") (append args (list "--optimize-size")) args) "")))))
+          (sh/exec-cmd (if (or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-xxh64-e11-src")) (append args (list "--optimize-size")) args) "")))))
 
   ;; Compile the same size-optimized validator as the shipping Wasm open; native also emits verified MIR.
   (def view-obj ((tgt str) (dir str)) -> str !exec
@@ -507,7 +507,7 @@
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o"
-                  "tok_native.o" "whisper_native.o")
+                  "tok_native.o" "whisper_native.o" "xxh64_native.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -581,7 +581,7 @@
 
   ;; Match the archive flags, including the ELF wrapper for Intel macOS.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((src (cat "lib/ml_mobile_" name "_native.aln")) (q (cat "xa-mlm-" name "-e9-src"))
+    (let* ((src (cat "lib/ml_mobile_" name "_native.aln")) (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
            (spec (open-leaf-spec tgt))
            (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
            (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
@@ -597,7 +597,7 @@
 
   ;; Keep the speech-only leaf out of standalone text and vision profiles.
   (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
-    (let ((base (list (view-obj tgt dir) (layout-obj src tgt dir) (wt-obj "tok" tgt dir))))
+    (let ((base (list (view-obj tgt dir) (layout-obj src tgt dir) (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
   ;; Return the eight core portable integer freestanding native object paths in dir (with Whisper last).
@@ -608,7 +608,7 @@
   (def text-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
           (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")
-          (cat dir "/tok_native.o")))
+          (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
@@ -638,8 +638,9 @@
            (r6 (if (fx= (at r5 0) 0)
                  (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
                  r5))
-           (r7 (if (fx= (at r6 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) r6)))
-      (if (fx= (at r7 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r7)))
+           (r7 (if (fx= (at r6 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) r6))
+           (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7)))
+      (if (fx= (at r8 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r8)))
 
   ;; Compile twelve freestanding objects (8 core + 4 FP/SIMD) into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)

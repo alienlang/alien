@@ -1,4 +1,4 @@
-;;; Shipping Whisper and tokenizer object audits and C-ABI differential probes.
+;;; Shipping integer leaf object audits and Whisper/tokenizer C-ABI differential probes.
 (module mlm_wt
   (import sh :as sh)
   (import str :as s)
@@ -138,10 +138,11 @@
       (if (fx= (at r 0) 0) (at r 1)
         (error (cat (string-join args " ") ": " (at r 1) (at r 2))))))
 
-  ;; Compile both adapters with warnings as errors, including their SIMD implementations.
+  ;; Compile all three adapters with warnings as errors. Only the first two need the SIMD link probe.
   (def- wrappers ((cc str) (flags (list str)) (prefix str)) -> (list str) (!io !exec)
     (let* ((cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-c") flags))
            (tok (cat prefix "-tok.o")) (wh (cat prefix "-whisper.o")))
+      (checked (append cmd (list "ext/ml_mobile/ampk_run.c" "-o" (cat prefix "-run.o"))))
       (checked (append cmd (list "ext/ml_mobile/ampk_tok.c" "-o" tok)))
       (checked (append cmd (list "ext/ml_mobile/ampk_whisper.c" "-o" wh)))
       (list tok wh)))
@@ -207,10 +208,11 @@
 
   ;; llvm-nm sorts by name; compare the entire sequence, including multiplicity and the Mach-O ABI prefix.
   (def- exports ((tag str) (apple bool)) -> (list str)
-    (let ((p (cat (if apple "_" "") "ampk_" tag "_e9_")))
-      (if (equal tag "tok")
-        (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate"))
-        (list (cat p "grammar_run") (cat p "logit_prep") (cat p "meta_phase1") (cat p "meta_phase2")))))
+    (let ((p (cat (if apple "_" "") "ampk_" tag (if (equal tag "xxh64") "_e11_" "_e9_"))))
+      (cond
+        ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
+        ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
+        (t (list (cat p "grammar_run") (cat p "logit_prep") (cat p "meta_phase1") (cat p "meta_phase2"))))))
 
   ;; -g counts hidden globals too: visibility alone does not prevent a static link collision.
   (def- check-names ((nm str) (obj str) (tag str) (apple bool)) -> bool (!io !exec)
@@ -284,12 +286,13 @@
           (checked (list cc "-std=c11" "-Iext/ml_mobile" src lib "-o" exe))
           (checked (list exe))
           (if (and (pairp lines) (archive-lines lines (archive-sym-prefix os))
+                   (check-names nm (cat dir "/xxh64_native.o") "xxh64" apple)
                    (check-names nm (cat dir "/tok_native.o") "tok" apple)
                    (check-names nm (cat dir "/whisper_native.o") "whisper" apple))
             (pass "Whisper + tokenizer: libampk.a namespace and tok_emit static link")
             (fail "unexpected shipped globals"))))))
 
-  ;; Accept only internal calls emitted by the two leaf builders.
+  ;; Accept only internal calls emitted by the integer leaf builders.
   (def- relocs-ok ((ls (list str)) (tgt str)) -> bool
     (if (null ls) t
       (let ((ln (s/trim (car ls))))
@@ -329,7 +332,7 @@
     (let* ((dump (checked (list od "-d" obj)))
            (res (audit-wasm-dis-lines (s/split-lines dump) (wasm-int-allowlist) "" "" "" 0 0 0)))
       (if (equal (car res) "")
-        (pass (cat tag " wasm32: 4 globals, integer only, unreachable addr_guards=" (str (car (cdr res)))
+        (pass (cat tag " wasm32: " (str (len (exports tag nil))) " globals, integer only, unreachable addr_guards=" (str (car (cdr res)))
                    " cfg_fallback=" (str (cdr (cdr res)))))
         (fail (cat obj ": " (car res))))))
 
@@ -347,13 +350,13 @@
         ((and (or (not apple) x) (not (tc/obj-symtab-hidden-ok-p (read-file obj) apple x)))
          (fail (cat "bad symbol bindings: " obj)))
         ((not (scalar-ok od obj x (llvm-text-bytes sz obj))) (fail (cat "non-scalar or incomplete: " obj)))
-        (t (pass (cat tag " " tgt ": 4 globals, scalar integer only, no native traps"))))))
+        (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, no native traps"))))))
 
   ;; ELF, Mach-O (both architectures) and freestanding Wasm32.
   (def- targets ((nm str) (od str) (ro str) (sz str) (dir str) (ts (list str))) -> i64 (!io !exec !fs-ro)
     (if (null ts) 0
       (let* ((a (audit nm od ro sz dir "tok" (car ts))) (b (audit nm od ro sz dir "whisper" (car ts))))
-        (fx+ (fx+ a b) (targets nm od ro sz dir (cdr ts))))))
+        (fx+ (fx+ a b) (fx+ (audit nm od ro sz dir "xxh64" (car ts)) (targets nm od ro sz dir (cdr ts)))))))
 
   ;; Link each object separately and inspect the live function exports (linear memory is not a function).
   (def- wasm-link ((ld str) (node str) (dir str) (tag str)) -> i64 (!io !fs-ro !exec)
@@ -364,7 +367,7 @@
       (checked (append (list ld "--no-entry" "--gc-sections" "--strip-all") flags
                        (list (cat dir "/" tag "-wasm32-none.o") "-o" out)))
       (wasm-check node out js (string-join names ","))
-      (pass (cat tag " Wasm32: 4 exports, no imports or memory.grow"))))
+      (pass (cat tag " Wasm32: " (str (len names)) " exports, no imports or memory.grow"))))
 
   ;; Only the memory transport depends on Node. The same request/reply ABI is used by native stdio.
   (def- wasm-io () -> str
@@ -474,11 +477,12 @@
           (wrappers cc nil (cat dir "/host"))
           (wrappers cc (list "--target=aarch64-none-elf" "-ffreestanding") (cat dir "/a64"))
           (wrappers cc (list "--target=wasm32" "-ffreestanding" "-msimd128") (cat dir "/wasm"))
-          (let* ((g (if gcc (progn (wrappers gcc nil (cat dir "/gcc")) (pass "Whisper + tokenizer C11 matrix"))
+          (let* ((g (if gcc (progn (wrappers gcc nil (cat dir "/gcc")) (pass "Whisper + tokenizer + XXH64 C11 matrix"))
                       (skip "Whisper + tokenizer: gcc not found")))
                  (m (if mac (fx+ (macho cc mac nm dir "arm64") (macho cc mac nm dir "x86_64"))
                       (skip "Whisper + tokenizer Mach-O: ld64.lld not found")))
-                 (w (if (and ld node) (fx+ (wasm-link ld node dir "tok") (wasm-link ld node dir "whisper"))
+                 (w (if (and ld node) (fx+ (wasm-link ld node dir "xxh64")
+                                           (fx+ (wasm-link ld node dir "tok") (wasm-link ld node dir "whisper")))
                       (skip "Whisper + tokenizer Wasm32 link: wasm-ld or node not found")))
                  (d (if full
                       (progn

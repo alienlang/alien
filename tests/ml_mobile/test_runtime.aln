@@ -28,6 +28,7 @@
 (import ml_mobile.ref_speech :as rsp)
 (import ml_mobile.tok_unicode :as tu)
 (import mlm_test_common :as tc)
+(import mlm_xxh64 :as xh)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -1615,13 +1616,14 @@
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                      0))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
+             (fxh (xh/runtime dir (input-of "nolibc")))
              (base-fails
                (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
                     (count-failed-runs
                       (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
-             (tot-f (fx+ (fx+ base-fails f-tail)
+             (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of fxh)))
                          (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
-             (tot-s (fx+ (fx+ (tc/skips-of fw2) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
+             (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 fxh)) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
                          (fx+ (tc/skips-of f-hot-skip)
                               (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
         (if (fx= tot-f 0)

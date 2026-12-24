@@ -12,6 +12,7 @@
 (import ml_mobile.gguf_pack_io :as pio)
 (import mlm_fixture_lib :as fl)
 (import mlm_test_common :as tc)
+(import mlm_xxh64 :as xh)
 (import wasm_protocol_test :as wpt)
 (import w7_wasm_audit :as wwa)
 
@@ -480,7 +481,7 @@
                                    (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
                                    (gate (check-canaries cl ld dir base s-objs margs ws (gate-canaries))))
                               (if (fx= gate 0) (kill-open cl ld dir base s-objs margs (open-faults)) gate))))
-                     (tot (fx+ mut (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
+                     (tot (fx+ (fx+ mut (xh/wasm dir cl ld)) (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
                      (fails (tc/fails-of tot))
                      (skips (tc/skips-of tot)))
                 (cond

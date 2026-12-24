@@ -1,0 +1,98 @@
+;;; Exercise the shipping C ABI against the immutable pre-port implementation.
+(module mlm_xxh64
+  (import mlm_test_common :as tc)
+  (import mlm_fixture_lib :as fx)
+  (import san_probe :as sp)
+  (import str :as s)
+  (import sh :as sh)
+  (export native runtime wasm)
+
+  ;; Use the exact ampk_run.c blob from the parent, not a reimplementation or a moving branch.
+  (def- reference () -> (? str) (!io !fs-ro !exec)
+    (let* ((git (sh/which "git")) (blob "71530307ef119e265df7bcd874f99ace0fd86872")
+           (r (if git (sh/exec-cmd (list git "cat-file" "blob" blob) "") (vec 1 "" ""))))
+      (if (not (fx= (at r 0) 0)) nil
+        (let* ((src (at r 1)) (a (s/index-of src "#define XXH64_P1")) (b (s/index-of src "int ampk_read_exact(")))
+          (if (or (fx< a 0) (fx<= b a)) (error "invalid pinned XXH64 reference")
+            (s/replace-all (sub src a b) "ampk_xxh64_" "base_xxh64_"))))))
+
+  ;; Sparse C initializer for a real packer fixture, including the independently computed file digest.
+  (def- nonzero ((p str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len p)) (string-join acc ",")
+      (let ((b (byte p i)))
+        (nonzero p (fx+ i 1) (if (fx= b 0) acc (cons (cat "[" (str i) "]=" (str b)) acc))))))
+
+  ;; The C-ABI probe compares all non-padding state bytes after each update, including a null empty
+  ;; update. Repeated finalization and continuation catch accidental writes during the tail mix.
+  (def- bridge ((ref str) (pkg str)) -> str
+    (bytes-concat
+      (list "#include \"ampk_rt_internal.h\"\ntypedef ampk_xxh64_state base_xxh64_state;\n" ref
+            "static uint8_t pkg[" (str (len pkg)) "]={" (nonzero pkg 0 nil) "};\n"
+            "static int size_cb(void *p,uint64_t *n){(void)p; *n=sizeof(pkg); return 0;}\n"
+            "static int read_cb(void *p,uint64_t off,uint8_t *d,size_t n,size_t *got){(void)p;\n"
+            " if(off>=sizeof(pkg)){*got=0;return 0;} if(n>sizeof(pkg)-off)return 1; *got=n>13?13:n;\n"
+            " AMPK_MEMCPY(d,pkg+off,*got);return 0;}\n"
+            "static int feed(ampk_xxh64_state *a,ampk_xxh64_state *b,const uint8_t *p,size_t n){\n"
+            " base_xxh64_update(a,p,n); ampk_xxh64_update(b,p,n);\n"
+            " uint64_t h=base_xxh64_final(a); if(ampk_xxh64_final(b)!=h||ampk_xxh64_final(b)!=h)return 1;\n"
+            " for(unsigned i=0;i<76;i++)if(((uint8_t*)a)[i]!=((uint8_t*)b)[i])return 2; return 0;}\n"
+            "int probe(void){static uint8_t buf[65536+98]; ampk_xxh64_state a,b;\n"
+            " for(unsigned i=0;i<sizeof(buf);i++)buf[i]=(uint8_t)(i*197+(i>>5)+11);\n"
+            " for(unsigned n=0;n<=97;n++)for(unsigned k=0;k<=n;k++){\n"
+            "  base_xxh64_init(&a);ampk_xxh64_init(&b);\n"
+            "  if(feed(&a,&b,buf+1,k)||feed(&a,&b,0,0)||feed(&a,&b,buf+1+k,n-k))return 1;}\n"
+            " const unsigned steps[]={1,3,7,13,31,32,33,65536};\n"
+            " for(unsigned j=0;j<sizeof(steps)/sizeof(*steps);j++){base_xxh64_init(&a);ampk_xxh64_init(&b);\n"
+            "  for(unsigned i=1;i<sizeof(buf);i+=steps[j]){size_t n=sizeof(buf)-i;\n"
+            "   if(feed(&a,&b,buf+i,n<steps[j]?n:steps[j]))return 2;}}\n"
+            " ampk_reader r={.read_at=read_cb,.size=size_cb};ampk_err e;\n"
+            " if(ampk_verify_hash(&r,&e)!=AMPK_OK)return 3; pkg[sizeof(pkg)-1]^=1;\n"
+            " return ampk_verify_hash(&r,&e)==AMPK_ERR_FORMAT?0:4;}\n"
+            "#ifndef __wasm__\nint main(void){return probe();}\n#endif\n")))
+
+  ;; Link the actual wrappers and validator. Section GC discards unrelated model operations.
+  (def- replay ((dir str) (label str) (tgt str) (cc str) (flags (list str)) (runner (list str)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((ref (reference)))
+      (if (not ref) (tc/skip "XXH64 differential: pinned ampk_run.c blob unavailable")
+        (let* ((bin (cat dir "/xxh-" label)) (src (cat bin ".c"))
+               (_ (write-file src (bridge ref (fx/base-package))))
+               (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+               (cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-O2" "-ffunction-sections" "-fdata-sections" gc)
+                            flags (list src "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_validate.c"
+                                        (tc/view-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) "-o" bin)))
+               (c (sh/exec-cmd cmd ""))
+               (r (if (fx= 0 (at c 0)) (sh/exec-cmd (append runner (list bin)) "") c)))
+          (if (fx= 0 (at r 0))
+            (progn (print (cat "[PASS] XXH64 " label ": C11 state + digest, every split 0..97, 8 chunk sizes, verify_hash + tamper")) 0)
+            (progn (print-err (cat "[FAIL] XXH64 " label ": " (str (at r 0)) " " (at r 1) (at r 2))) 1))))))
+
+  ;; Check the host ABI even on machines lacking sanitizer runtimes.
+  (def native ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (sh/which "clang")) (tgt (tc/host-alien-target)))
+      (if (and cc (not (equal tgt ""))) (replay dir "native" tgt cc nil nil)
+        (tc/skip "XXH64 native: clang or host target unavailable"))))
+
+  ;; The same fixture crosses the sanitizer and freestanding AArch64 boundaries.
+  (def runtime ((dir str) (start str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (host (tc/host-alien-target))
+          (cl (sh/which "clang")) (ld (tc/find-lld)) (q (sh/find-qemu-aarch64)))
+      (fx+ (if (and (equal (car san) 'ok) (not (equal host "")))
+             (replay dir "ASan-UBSan" host (cdr san) (sp/sanitizer-flags 'asan-ubsan) nil)
+             (tc/skip "XXH64 sanitizer: no supported compiler or host"))
+           (if (and cl ld q)
+             (replay dir "aarch64" "aarch64-linux" cl
+                     (list "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-static" "-fno-stack-protector"
+                           (cat "--ld-path=" ld) start) (list q))
+             (tc/skip "XXH64 AArch64: clang, ld.lld or qemu-aarch64 unavailable")))))
+
+  ;; Node supplies only the Wasm transport. A nonzero probe result fails the suite.
+  (def wasm ((dir str) (cl str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((node (sh/which "node")))
+      (if node
+        (replay dir "wasm32" "wasm32-none" cl
+                (list "--target=wasm32" "-ffreestanding" "-nostdlib" "-mbulk-memory" (cat "-fuse-ld=" ld)
+                      "-Wl,--no-entry,--export=probe,-z,stack-size=131072")
+                (list node "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                                    "process.exit(new WebAssembly.Instance(m).exports.probe())")))
+        (tc/skip "XXH64 wasm32: node unavailable")))))

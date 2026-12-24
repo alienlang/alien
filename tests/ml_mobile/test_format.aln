@@ -22,6 +22,7 @@
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_check :as ac)
 (import mlm_test_common :as tc)
+(import mlm_xxh64 :as xh)
 (import mlm_fixture_lib :as fx)
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
@@ -728,7 +729,7 @@
              (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
              (hosted (inputs-of "format-hosted"))
              (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
-             (total (fx+ (fx+ (fx+ expect-fails (check-constants)) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
+             (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
                          (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
                               (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
                                    (fx+ (fx+ (fx/run-aarch64 "format" (inputs-of "format-nolibc") fix want dir)

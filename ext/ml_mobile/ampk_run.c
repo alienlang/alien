@@ -9,42 +9,21 @@
 RUN_COLD int run_err(ampk_err *e, int code, const char *msg) { return ampk_set_err(e, code, msg); }
 #define run_fmt(e, m) run_err((e), AMPK_ERR_FORMAT, (m))
 #define run_arg(e, m) run_err((e), AMPK_ERR_ARG, (m))
-#define XXH64_P1 11400714785074694791ull
-#define XXH64_P2 14029467366897019727ull
-#define XXH64_P3 1609587929392839161ull
-#define XXH64_P4 9650029242287828579ull
-#define XXH64_P5 2870177450012600261ull
-static inline uint64_t xxh_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-static inline uint64_t xxh_round(uint64_t acc, uint64_t in) { return xxh_rotl(acc + in * XXH64_P2, 31) * XXH64_P1; }
-static inline uint64_t xxh_merge(uint64_t acc, uint64_t v) { return (acc ^ xxh_round(0u, v)) * XXH64_P1 + XXH64_P4; }
-static inline void xxh_stripe(ampk_xxh64_state *s, const uint8_t *p) {
-    s->v[0] = xxh_round(s->v[0], ampk_le64(p));
-    s->v[1] = xxh_round(s->v[1], ampk_le64(p + 8));
-    s->v[2] = xxh_round(s->v[2], ampk_le64(p + 16));
-    s->v[3] = xxh_round(s->v[3], ampk_le64(p + 24));
-}
+/* Pointer-free LP64 and Wasm32 layout shared with ml_mobile_xxh64_native.aln. */
+_Static_assert(sizeof(ampk_xxh64_state) == 80 && offsetof(ampk_xxh64_state, v) == 0 &&
+    offsetof(ampk_xxh64_state, total) == 32 && offsetof(ampk_xxh64_state, memsize) == 40 &&
+    offsetof(ampk_xxh64_state, mem) == 44, "ampk_xxh64_state ABI");
+AMPK_INTERNAL int64_t ampk_xxh64_e11_init(uint8_t *, int64_t);
+AMPK_INTERNAL int64_t ampk_xxh64_e11_update(uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t);
+AMPK_INTERNAL int64_t ampk_xxh64_e11_final(const uint8_t *, int64_t);
 void ampk_xxh64_init(ampk_xxh64_state *s) {
-    *s = (ampk_xxh64_state){.v = {XXH64_P1 + XXH64_P2, XXH64_P2, 0, 0u - XXH64_P1}};
+    ampk_xxh64_e11_init((uint8_t *)s, sizeof(*s));
 }
 void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
-    if (len == 0u) return;
-    s->total += len; const uint8_t *p = data; size_t rem = len;
-    if (s->memsize + rem < 32u) { AMPK_MEMCPY(s->mem + s->memsize, p, rem); s->memsize += (uint32_t)rem; return; }
-    if (s->memsize > 0u) { size_t fill = 32u - s->memsize; AMPK_MEMCPY(s->mem + s->memsize, p, fill); xxh_stripe(s, s->mem); p += fill; rem -= fill; s->memsize = 0u; }
-    for (; rem >= 32u; p += 32u, rem -= 32u) xxh_stripe(s, p);
-    if (rem > 0u) { s->memsize = (uint32_t)rem; AMPK_MEMCPY(s->mem, p, rem); }
+    if (len) ampk_xxh64_e11_update((uint8_t *)s, sizeof(s->v), (uint8_t *)s + sizeof(s->v), 44, data, (int64_t)len);
 }
 uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) {
-    uint64_t h = XXH64_P5;
-    if (s->total >= 32u) {
-        h = xxh_rotl(s->v[0], 1) + xxh_rotl(s->v[1], 7) + xxh_rotl(s->v[2], 12) + xxh_rotl(s->v[3], 18);
-        for (unsigned i = 0; i < 4; i++) h = xxh_merge(h, s->v[i]);
-    }
-    h += s->total; const uint8_t *p = s->mem; size_t rem = s->memsize;
-    for (; rem >= 8u; p += 8u, rem -= 8u) h = xxh_rotl(h ^ xxh_round(0u, ampk_le64(p)), 27) * XXH64_P1 + XXH64_P4;
-    if (rem >= 4u) { h = xxh_rotl(h ^ ((uint64_t)ampk_le32(p) * XXH64_P1), 23) * XXH64_P2 + XXH64_P3; p += 4u; rem -= 4u; }
-    for (; rem > 0u; p++, rem--) h = xxh_rotl(h ^ ((uint64_t)(*p) * XXH64_P5), 11) * XXH64_P1;
-    h ^= h >> 33; h *= XXH64_P2; h ^= h >> 29; h *= XXH64_P3; return h ^ (h >> 32);
+    return (uint64_t)ampk_xxh64_e11_final((const uint8_t *)s, sizeof(*s));
 }
 int ampk_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n) {
     for (size_t done = 0u, got; done < n; done += got)
