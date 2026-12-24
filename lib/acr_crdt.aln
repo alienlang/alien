@@ -403,14 +403,13 @@
       (values (strbuf-to-str sb) pairs cnt sum pk pv)
       (let* ((k (car ks))
              (v (get-or vc k 0))
-             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb (len k)) 58))
-             ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 k) 61))
-             ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb2 v) 59)))
+             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (sb-enc-uint-delim! sb (len k) 58) k) 61))
+             ((sb2 !strbuf) (sb-enc-uint-delim! sb1 v 59)))
         (if (fx> v 0)
           (let ((better (fx> v pv)))
-            (prep-vc-loop (cdr ks) vc sb3 (cons (cons k v) pairs) (fx+ cnt 1)
+            (prep-vc-loop (cdr ks) vc sb2 (cons (cons k v) pairs) (fx+ cnt 1)
               (sat-add sum v) (if better k pk) (if better v pv)))
-          (prep-vc-loop (cdr ks) vc sb3 pairs cnt sum pk pv)))))
+          (prep-vc-loop (cdr ks) vc sb2 pairs cnt sum pk pv)))))
 
   ;; Single-entry map-fold key extractors (zero map-keys vector/list allocation on 1-entry CRDT maps).
   (def- pick-i64-key ((_ str) (k str) (_v i64)) -> str k)
@@ -418,14 +417,15 @@
   (def- pick-bool-key ((_ str) (k str) (_v bool)) -> str k)
 
   ;; Precompute canonical key and vector-clock summary for one MVEntry once before sorting and filtering.
+  ;; Uses zero-div sb-enc-uint-delim! and zero-map-keys path for 1-entry vector clocks.
   (def- prep-mventry ((e MVEntry)) -> MVPrep
-    (let* ((vc (mventry-vc e))
-           (v (mventry-val e)))
+    (let* ((vc (mventry-vc e)) (v (mventry-val e)) (nvc (len vc))
+           (ks (if (fx= nvc 1) (list (map-fold pick-i64-key "" vc)) (map-keys vc))))
       (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
-            (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl (len vc) 4) 16)) nil 0 0 "" 0)
+            (prep-vc-loop ks vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
         (let* (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24))))
-               ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len cks)) 58) cks))
-               ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb1 (len v)) 58) v)))
+               ((sb1 !strbuf) (strbuf-push-str! (sb-enc-uint-delim! sb (len cks) 58) cks))
+               ((sb2 !strbuf) (strbuf-push-str! (sb-enc-uint-delim! sb1 (len v) 58) v)))
           (make-mvprep (strbuf-to-str sb2) e vc pairs cnt sum pk pv)))))
 
   ;; Return t iff every positive (k . v) pair in ps has v <= b[k] (zero map-keys allocation).
@@ -511,14 +511,26 @@
           (dedup-sorted-prep (cdr xs) prev-key acc)
           (dedup-sorted-prep (cdr xs) k (cons p acc))))))
 
-  ;; Canonical MV entry set: precompute keys/summaries once, sort, deduplicate, and keep maximal entries.
+  ;; Canonical MV entry set: zero-sort 2-entry fast path, else precompute keys/summaries once, sort, dedup, and filter maximal.
   (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let* ((sorted (msort-prep-all (msort-prep-init xs nil)))
-             (uniq (dedup-sorted-prep sorted nil nil))
-             (maxed (filter-maximal-prep uniq uniq nil)))
-        (rev-append-mv maxed nil))))
+    (cond
+      ((or (null xs) (null (cdr xs))) xs)
+      ((null (cddr xs))
+       (let* ((p0 (prep-mventry (car xs)))
+              (p1 (prep-mventry (cadr xs)))
+              (k0 (mvprep-key p0))
+              (k1 (mvprep-key p1)))
+         (cond
+           ((equal k0 k1) (list (mvprep-entry p0)))
+           ((prep-vc-lt p0 p1) (list (mvprep-entry p1)))
+           ((prep-vc-lt p1 p0) (list (mvprep-entry p0)))
+           ((str-lt k1 k0) (list (mvprep-entry p1) (mvprep-entry p0)))
+           (t (list (mvprep-entry p0) (mvprep-entry p1))))))
+      (t
+       (let* ((sorted (msort-prep-all (msort-prep-init xs nil)))
+              (uniq (dedup-sorted-prep sorted nil nil))
+              (maxed (filter-maximal-prep uniq uniq nil)))
+         (rev-append-mv maxed nil)))))
 
   ;; Semilattice join of two MV-Registers: maximal undominated (vc, val) entries, sorted and deduplicated.
   (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister
@@ -672,7 +684,7 @@
   ;; Encode a GCounter to a canonical wire string in a single !strbuf.
   (def gcounter-encode ((gc GCounter)) -> str
     (let* ((m (gcounter-counts gc))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fxshl (len m) 4) 16)) "GC1;")))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (fxshl (len m) 4) 16)) 993084231)))
       (strbuf-to-str (sb-enc-i64-map! sb m))))
 
   ;; Decode a GCounter from a wire string, returning nil on malformed or non-canonical input.
@@ -687,7 +699,7 @@
   (def pncounter-encode ((pn PNCounter)) -> str
     (let* ((pm (gcounter-counts (pncounter-pos pn)))
            (nm (gcounter-counts (pncounter-neg pn)))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fxshl (fx+ (len pm) (len nm)) 4) 24)) "PN1;")))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (fxshl (fx+ (len pm) (len nm)) 4) 24)) 993087056)))
       (strbuf-to-str (sb-enc-i64-map! (sb-enc-i64-map! sb pm) nm))))
 
   ;; Decode a PNCounter from a wire string, returning nil on malformed or non-canonical input.
@@ -705,7 +717,7 @@
   (def lww-encode ((reg LWWRegister)) -> str
     (let* ((v (lwwregister-val reg))
            (r (lwwregister-replica reg))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len v) (fx+ (len r) 32))) "LW1;")))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (len v) (fx+ (len r) 32))) 993089356)))
       (strbuf-to-str (sb-enc-str! (sb-enc-i64! (sb-enc-str! sb v) (lwwregister-ts reg)) r))))
 
   ;; Decode an LWWRegister from a wire string, returning nil on malformed or out-of-range input.
@@ -736,7 +748,7 @@
            (clocks (orset-clocks os))
            (ks (map-keys adds))
            (est (fx+ (fxshl (fx+ (len adds) (fx+ (len tombs) (len clocks))) 5) 32))
-           ((sb0 !strbuf) (sb-enc-i64! (strbuf-push-str! (strbuf-new est) "OR1;") (len adds)))
+           ((sb0 !strbuf) (sb-enc-i64! (strbuf-push-u32! (strbuf-new est) 993088079) (len adds)))
            ((sb1 !strbuf) (sb-enc-orset-adds-loop! ks adds sb0))
            ((sb2 !strbuf) (sb-enc-bool-map! sb1 tombs)))
       (strbuf-to-str (sb-enc-i64-map! sb2 clocks))))
@@ -754,7 +766,8 @@
   ;; Threads all four affine !maps (dm, acc, seen, need) in-place with O(1) len-delta duplicate check (1 seen traversal/dot).
   (def- dec-orset-adds-loop ((s str) (pos i64) (n i64) (rem i64) (prev-k (? str)) (cur-k str)
                              (drem i64) (prev-d (? str)) (dm (!map str bool))
-                             (acc (!map str (map str bool))) (seen (!map str bool)) (need (!map str i64))) -> (values i64 (map str (map str bool)) (map str bool) (map str i64))
+                             (acc (!map str (map str bool))) (seen (!map str bool)) (need (!map str i64)))
+      -> (values i64 (map str (map str bool)) (map str bool) (map str i64))
     (cond
       ((fx> drem 0)
        (bind ((p1 i64) (d str)) (dec-str s pos n)
@@ -830,7 +843,7 @@
   (def mvreg-encode ((mv MVRegister)) -> str
     (let* ((xs (mvregister-entries mv))
            (n (len xs))
-           ((sb !strbuf) (sb-enc-i64! (strbuf-push-str! (strbuf-new (fx+ (fxshl n 6) 32)) "MV1;") n)))
+           ((sb !strbuf) (sb-enc-i64! (strbuf-push-u32! (strbuf-new (fx+ (fxshl n 6) 32)) 993089101) n)))
       (strbuf-to-str (sb-enc-mv-entries-loop! xs sb))))
 
   ;; Decode rem MVEntry items (each with a non-empty positive vector clock) under total vc-budget starting at pos.
@@ -920,15 +933,12 @@
 
   ;; Decode any tagged CrdtVal from a self-describing wire string, returning nil on failure.
   (def crdt-decode ((s str)) -> (? CrdtVal)
-    (cond
-      ((has-magic s "GC1;")
-       (let ((r (gcounter-decode s))) (if (null r) nil (CrdtGCounter r))))
-      ((has-magic s "PN1;")
-       (let ((r (pncounter-decode s))) (if (null r) nil (CrdtPNCounter r))))
-      ((has-magic s "LW1;")
-       (let ((r (lww-decode s))) (if (null r) nil (CrdtLWW r))))
-      ((has-magic s "OR1;")
-       (let ((r (orset-decode s))) (if (null r) nil (CrdtORSet r))))
-      ((has-magic s "MV1;")
-       (let ((r (mvreg-decode s))) (if (null r) nil (CrdtMVReg r))))
-      (t nil))))
+    (if (fx< (len s) 4)
+      nil
+      (case (byte s 0)
+        (71 (let ((r (gcounter-decode s))) (if (null r) nil (CrdtGCounter r))))
+        (80 (let ((r (pncounter-decode s))) (if (null r) nil (CrdtPNCounter r))))
+        (76 (let ((r (lww-decode s))) (if (null r) nil (CrdtLWW r))))
+        (79 (let ((r (orset-decode s))) (if (null r) nil (CrdtORSet r))))
+        (77 (let ((r (mvreg-decode s))) (if (null r) nil (CrdtMVReg r))))
+        (else nil)))))
