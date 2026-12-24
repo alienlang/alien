@@ -8,7 +8,7 @@
           web-rec-encode web-rec-decode web-admn-slot-header web-admn-is-sealed web-admn-find-seg-meta
           web-verify-adms-hdr web-verify-admb-footer web-verify-adrs-hdr web-verify-adrs-dir
           web-verify-adrs-pks-batch web-verify-adrs-offs-batch
-          web-admp-heap-charge web-check-inner-adms-v1 web-ckpt-plan web-seal-parse-select)
+          web-check-inner-adms-v1 web-ckpt-plan web-seal-parse-select)
   (import result :as res)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
@@ -241,13 +241,11 @@
       ((fx= kind 3) (if (sg/durability-valid-p a b) 1 0))
       (t -1)))
 
-  ;; Validate small SDK scalar options: 0=openVerify, 1=segFormat, 2=disallowedMaintainAct, 3=syncRole, 4=durMode, 5=profile.
+  ;; Validate small SDK scalar options: 0=openVerify, 1=segFormat (0..2 or -1), 2=disallowed maintain act (1 or 0).
   (def web-parse-opt ((kind i64) (val i64)) -> i64
     (cond
-      ((or (fx= kind 0) (fx= kind 1) (fx= kind 4)) (if (and (fx>= val 0) (fx<= val 2)) val -1))
+      ((or (fx= kind 0) (fx= kind 1)) (if (and (fx>= val 0) (fx<= val 2)) val -1))
       ((fx= kind 2) (if (or (fx= val 1) (fx= val 2) (fx= val 30)) 1 0))
-      ((fx= kind 3) (if (or (fx= val 0) (fx= val 1)) val -1))
-      ((fx= kind 5) (if (and (fx>= val 0) (fx<= val 3)) val -1))
       (t -1)))
 
   ;; Zero-alloc validate raw ADMQ (is-req != 0) or ADMR (is-req == 0) in ptr[0..n); returns 0 or -proto_err_code.
@@ -592,51 +590,6 @@
       ((fx= count 0) (progn (write-u32-le! out 0 prev-o) 0))
       ((or (ffi-ptr-null? buf) (fx< buf-len (fx* count 4))) -1)
       (t (offs-batch-loop buf 0 count (not (fx= is-first 0)) data-start prev-o end-off out))))
-
-  ;; Walk count shape-descriptor list items at ptr[off..end); packs (next << 26) | left or -1.
-  (def- hc-list ((ptr int) (end i64) (off i64) (depth i64) (left i64) (rem i64)) -> i64 !ffi
-    (if (fx<= rem 0)
-      (fxor (fxshl off 26) left)
-      (let ((st (hc-val ptr end off depth left)))
-        (if (fx< st 0) -1 (hc-list ptr end (fxshr st 26) depth (fxand st 67108863) (fx- rem 1))))))
-
-  ;; Compute remaining heap budget over one ADMP shape descriptor at ptr[off..end); packs (next << 26) | left or -1.
-  (def- hc-val ((ptr int) (end i64) (off i64) (depth i64) (left i64)) -> i64 !ffi
-    (if (or (fx>= off end) (fx> depth 8))
-      -1
-      (let ((tag (ffi-read-u8 ptr off)) (p (fx+ off 1)))
-        (cond
-          ((fx= tag 0) (fxor (fxshl p 26) left))
-          ((or (fx= tag 5) (fx= tag 6))
-           (if (fx> (fx+ p 4) end)
-             -1
-             (let ((blen (ffi-read-u32 ptr p)))
-               (if (fx>= blen left)
-                 -1
-                 (let ((bc (fxand (fx+ blen 8) -8)))
-                   (if (fx> bc left) -1 (fxor (fxshl (fx+ p 4) 26) (fx- left bc))))))))
-          ((fx= tag 7)
-           (if (fx> (fx+ p 4) end)
-             -1
-             (let* ((cnt (ffi-read-u32 ptr p)) (s (fx+ p 4))
-                    (nd (fx+ 32 (fx* cnt 64))))
-               (cond
-                 ((or (fx> cnt (pr/ADMP-MAX-LIST-ITEMS)) (fx> nd left)) -1)
-                 ((fx= cnt 0) (fxor (fxshl s 26) (fx- left nd)))
-                 ((fx>= depth 8) -1)
-                 (t (hc-list ptr end s (fx+ depth 1) (fx- left nd) cnt))))))
-          (t -1)))))
-
-  ;; Compute exact ADMP heap charge from compact shape descriptor ptr[0..n) within cap; returns charge or -1.
-  (def web-admp-heap-charge ((ptr int) (n i64) (cap i64)) -> i64 !ffi
-    (cond
-      ((fx< cap 0) (pr/ADMP-VALUE-CHARGE))
-      ((or (ffi-ptr-null? ptr) (fx<= n 0)) -1)
-      (t (let ((eff (if (fx< cap (pr/ADMP-MAX-HEAP-BYTES)) cap (pr/ADMP-MAX-HEAP-BYTES))))
-           (if (fx< eff (pr/ADMP-VALUE-CHARGE))
-             -1
-             (let ((st (hc-val ptr n 0 1 (fx- eff (pr/ADMP-VALUE-CHARGE)))))
-               (if (or (fx< st 0) (not (fx= (fxshr st 26) n))) -1 (fx- eff (fxand st 67108863)))))))))
 
   ;; Return 1 iff ptr[0..n) is a valid unsealed inner ADMS v1 envelope header and byte length.
   (def web-check-inner-adms-v1 ((ptr int) (n i64)) -> i64 !ffi
