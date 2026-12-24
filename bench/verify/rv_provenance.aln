@@ -2370,8 +2370,20 @@
            (f18 (fx+ f17 (assert-r14-mk tmp "mutant-targets negative: conditional MUTANT_SUITES rejected"
                            (cat hdr "ifdef FOO\nMUTANT_SUITES := asn1\nendif\n" rec) nil)))
            (f19 (fx+ f18 (assert-r14-mk tmp "mutant-targets negative: MUTANT_SUITE_TARGETS eager before MUTANT_SUITES rejected"
-                           (cat hdr "MUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\nMUTANT_SUITES := asn1\n" rec) nil))))
-      f19))
+                           (cat hdr "MUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\nMUTANT_SUITES := asn1\n" rec) nil)))
+           (f20 (fx+ f19 (assert-r14-mk tmp "lean-files positive: BROWSER_RENDER_LEAN_FILES prereq accepted"
+                           (cat hdr "BROWSER_RENDER_LEAN_FILES := bench/verify/demo/GoodExt.lean\nverify-ok: $(BROWSER_RENDER_LEAN_FILES)\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") t)))
+           (f21 (fx+ f20 (assert-r14-mk tmp "lean-files negative: non-.lean path in CUSTOM_LEAN_FILES rejected"
+                           (cat hdr "CUSTOM_LEAN_FILES := bench/verify/demo/r14_ctrl.aln\nverify-ok: $(CUSTOM_LEAN_FILES)\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f22 (fx+ f21 (assert-r14-mk tmp "lean-files negative: empty CUSTOM_LEAN_FILES rejected"
+                           (cat hdr "CUSTOM_LEAN_FILES :=\nverify-ok: $(CUSTOM_LEAN_FILES)\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f23 (fx+ f22 (assert-r14-mk tmp "lean-files negative: parent traversal in CUSTOM_LEAN_FILES rejected"
+                           (cat hdr "CUSTOM_LEAN_FILES := ../escape.lean\nverify-ok: $(CUSTOM_LEAN_FILES)\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f24 (fx+ f23 (assert-r14-mk tmp "lean-files negative: define C_LEAN_FILES prereq with literal # rejected"
+                           (cat hdr "define C_LEAN_FILES\np/A.lean # ; @echo INJECTED\nendef\nverify-ok: $(C_LEAN_FILES)\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f25 (fx+ f24 (assert-r14-mk tmp "lean-files negative: define ZSTD_LEAN_FILES recipe # comment bypass rejected"
+                           (cat hdr "define ZSTD_LEAN_FILES\np/A.lean #\nendef\nverify-ok:\n\t@echo $(ZSTD_LEAN_FILES) && build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil))))
+      f25))
 
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
@@ -2518,5 +2530,5 @@
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
                (_rm (sh/rm-rf tmp)))
           (if (fx= f25 0)
-            (progn (print "[PASS] provenance-selftest: 220/220 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 226/226 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))
