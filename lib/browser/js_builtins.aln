@@ -8,7 +8,7 @@
   ;; Out-of-line non-inlined string slice helper (deduplicates Wasm32 -O1 bounds traps).
   (def- ss ((s str) (a i64) (b i64)) -> str (if (fx< (len s) 0) (ss s a b) (sub s a b)))
 
-  (export JTok jtok-kind jtok-val jtok-nl js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num parse-js-num-lit dom-attr-allowed? tok-sym tok-name jws? skip-jws str-to-num dom-class-has? class-tok-valid? class-update listener-key total-listeners-go jarr-slice-go jarr-to-list array-mutator? array-mutate toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok? skip-optional-tail restore-bindings bind-args params-work join-displays list-wrap member-dot? member-args function-end fg-dig? fg-ws? fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid? StringResult Text Texts Count Flag ScanFlag Oversize string-method relative-index bounded-index)
+  (export JTok jtok-kind jtok-val jtok-nl js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num parse-js-num-lit dom-attr-allowed? tok-sym tok-name jws? jalpha? jdigit? scan-ident skip-line skip-jws str-to-num dom-class-has? class-tok-valid? class-update listener-key total-listeners-go jarr-slice-go jarr-to-list array-mutator? array-mutate toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok? skip-optional-tail restore-bindings bind-args params-work join-displays list-wrap member-dot? member-args function-end fg-dig? fg-ws? fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid? StringResult Text Texts Count Flag ScanFlag Oversize string-method relative-index bounded-index)
   ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
   ;; f64->int refuses NaN, infinities and values past the 64-bit range, which a 20-digit literal or 1e300 * 10 reach.
   (def js-small? ((x f64)) -> bool
@@ -114,12 +114,12 @@
   ;; Test for ASCII script whitespace.
   (def jws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
   ;; Test the first byte of an ASCII script identifier.
-  (def- jalpha? ((b i64)) -> bool
+  (def jalpha? ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
   ;; Test for an ASCII decimal digit.
-  (def- jdigit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  (def jdigit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; Find the first byte outside the identifier.
-  (def- scan-ident ((s str) (i i64) (n i64)) -> i64
+  (def scan-ident ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (or (jalpha? (lim/lim-b-at s i)) (jdigit? (lim/lim-b-at s i)))) (scan-ident s (fx+ i 1) n) i))
   ;; Byte width of an ECMA-262 LineTerminatorSequence at s[i, n) (LF, CRLF, CR, U+2028, U+2029), or 0.
   (def- line-term-len ((s str) (i i64) (n i64)) -> i64
@@ -251,14 +251,15 @@
                     (t (decode-esc-str s (fx+ j 1) end tpl? cap (strbuf-push-byte! sb (esc-byte nx))))))))))))
   ;; Decode an ECMA-262 JS string literal body; nil on invalid escape.
   (def- unescape-js-str ((s str) (i i64) (end i64) (sb !strbuf)) -> (? str) (decode-esc-str s i end nil 0 sb))
-  ;; Length of the multi-byte operator at i (3, 2) or 1 for single punctuation.
-  (def- op-len ((s str) (i i64) (n i64)) -> i64
+  ;; Reuse lexer lookahead instead of allocating two substrings per punctuation token.
+  ;; A missing second byte is 0. Optional chaining cannot precede a decimal digit.
+  (def- op-len ((s str) (j i64) (n i64) (b i64) (b2 i64)) -> i64
     (cond
-      ((and (fx<= (fx+ i 3) n) (lim/tbl-has? ";===;!==;" (ss s i (fx+ i 3)))) 3)
-      ((and (fx<= (fx+ i 2) n)
-            (let ((w (ss s i (fx+ i 2))))
-              (or (lim/tbl-has? ";==;!=;<=;>=;&&;||;+=;-=;*=;/=;++;--;=>;??;" w)
-                  (and (lim/lim-se? w "?.") (not (and (fx< (fx+ i 2) n) (jdigit? (lim/lim-b-at s (fx+ i 2))))))))) 2)
+      ((and (fx= b2 61) (fx>= (bytes-find-byte "=!<>+-*/" 0 b) 0))
+       (if (and (or (fx= b 61) (fx= b 33)) (fx< j n) (fx= (lim/lim-b-at s j) 61)) 3 2))
+      ((and (fx= b b2) (fx>= (bytes-find-byte "&|+-?" 0 b) 0)) 2)
+      ((and (fx= b 61) (fx= b2 62)) 2)
+      ((and (fx= b 63) (fx= b2 46) (not (and (fx< j n) (jdigit? (lim/lim-b-at s j))))) 2)
       (t 1)))
   ;; Index just past the `*/` closing a block comment opened before i (or n when unterminated), plus whether a line break appeared.
   (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
@@ -360,10 +361,10 @@
             (let ((end (scan-num-strict s i n)))
               (if (fx< end 0) (res/Err "SyntaxError: invalid numeric literal")
                 (lex-loop s end n (fx+ cnt 1) max-toks (cons (make-jtok "num" (ss s i end) nl) acc) nil))))
-           (t (let ((k (op-len s i n)))
+           (t (let ((k (op-len s (fx+ i 2) n b b2)))
                 (lex-loop s (fx+ i k) n (fx+ cnt 1) max-toks (cons (make-jtok (if (fx= k 1) "punc" "op") (ss s i (fx+ i k)) nl) acc) nil))))))))
   ;; Find the newline ending a line comment.
-  (def- skip-line ((s str) (i i64) (n i64)) -> i64
+  (def skip-line ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (fx= (lim/lim-b-at s i) 10)) i (skip-line s (fx+ i 1) n)))
   ;; End index of the run of decimal digits of s starting at i.
   (def- digits-end ((s str) (i i64) (n i64)) -> i64
@@ -933,9 +934,10 @@
       -> (? StringResult)
     (let ((n (len s))
           (c (lim/tbl-u8
-               ";trim=00;trimStart=01;trimEnd=02;toLowerCase=03;toUpperCase=04;includes=05;indexOf=06;startsWith=07;endsWith=08;slice=09;substring=10;charAt=11;charCodeAt=12;split=13;replace=14;replaceAll=15;repeat=16;padStart=17;padEnd=18;toString=19;"
+               ";trim=00;trimStart=01;trimEnd=02;toLowerCase=03;toUpperCase=04;includes=05;indexOf=06;startsWith=07;endsWith=08;slice=09;substring=10;charAt=11;charCodeAt=12;split=13;replace=14;replaceAll=15;repeat=16;padStart=17;padEnd=18;toString=19;valueOf=19;trimLeft=01;trimRight=02;"
                m)))
       (cond
+        ((fx< c 0) nil)
         ((fx<= c 2) (let ((a (if (fx= c 2) 0 (js-skip-ws s 0 n)))) (Text (ss s a (if (fx= c 1) n (js-trim-r s n a))))))
         ((fx<= c 4) (Text (if (fx= c 3) (bytes-ascii-downcase s) (bytes-ascii-upcase s))))
         ((fx<= c 6)
@@ -951,7 +953,7 @@
                (b (if (fx= c 9) (relative-index x1 n n) (bounded-index x1 n 0 n))))
            (Text (cond ((fx< a b) (ss s a b)) ((fx= c 9) "") (t (ss s b a))))))
         ((fx<= c 12)
-         (let ((i (bounded-index x0 0 -1 n)) (ok (and (fx>= (bounded-index x0 0 -1 n) 0) (fx< (bounded-index x0 0 -1 n) n))))
+         (let* ((i (bounded-index x0 0 -1 n)) (ok (and (fx>= i 0) (fx< i n))))
            (if (fx= c 11) (Text (if ok (ss s i (fx+ i 1)) "")) (Count (if ok (lim/lim-b-at s i) -1)))))
         ((fx= c 13)
          (let ((limit (split-limit x1)))
@@ -960,8 +962,9 @@
         ((fx= c 16)
          (cond ((not (repeat-count-valid? x0)) nil)
                ((or (fx= n 0) (null x0) (not (f64= x0 x0)) (f64< x0 1.0)) (Text ""))
-               ((or (fx> n 65536) (not (js-small? x0)) (f64> x0 65536.0) (fx= (vs/sec-js-str-cap-ok n (int x0) 65536) 0)) (Oversize))
-               (t (Text (rep-str s (int x0))))))
+               ;; ToIntegerOrInfinity truncates before checking the output cap.
+               ((or (fx> n 65536) (not (f64< x0 65537.0))) (Oversize))
+               (t (let ((k (int x0))) (if (fx= (vs/sec-js-str-cap-ok n k 65536) 0) (Oversize) (Text (rep-str s k)))))))
         ((fx<= c 18)
          (let ((p (if missing1 " " a1)))
            (cond ((or (fx= (len p) 0) (null x0) (not (f64= x0 x0)) (f64< x0 (f64 (fx+ n 1)))) (Text s))
