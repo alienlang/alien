@@ -1032,21 +1032,8 @@
 
   ;; Emits common 256-thread 1-CTA-per-row grid/block + dimension upper-bound prologue.
   (def- ptx-dim-guards () -> (list str)
-    (list "  mov.u32 %u0, %ntid.x; setp.ne.u32 %p_bad, %u0, 256; @%p_bad trap;"
-          "  mov.u32 %u0, %ntid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-          "  mov.u32 %u0, %ntid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-          "  mov.u32 %u0, %nctaid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-          "  mov.u32 %u0, %nctaid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-          "  ld.param.u32 %M, [p_M];"
-          "  ld.param.u32 %cslots, [p_cache_slots];"
-          "  ld.param.u32 %D, [p_D];"
-          "  setp.eq.u32 %p_bad, %M, 0; @%p_bad trap;"
-          "  setp.gt.u32 %p_bad, %M, 16777216; @%p_bad trap;"
-          "  setp.eq.u32 %p_bad, %cslots, 0; @%p_bad trap;"
-          "  setp.gt.u32 %p_bad, %cslots, 16777216; @%p_bad trap;"
-          "  setp.eq.u32 %p_bad, %D, 0; @%p_bad trap;"
-          "  setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;"
-          "  mov.u32 %u0, %nctaid.x; setp.ne.u32 %p_bad, %u0, %M; @%p_bad trap;"))
+    (list "  mov.u32 %u0, %ntid.x; setp.ne.u32 %p_bad, %u0, 256; @%p_bad trap;\n  mov.u32 %u0, %ntid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  mov.u32 %u0, %ntid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  mov.u32 %u0, %nctaid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  mov.u32 %u0, %nctaid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  ld.param.u32 %M, [p_M];\n  ld.param.u32 %cslots, [p_cache_slots];\n  ld.param.u32 %D, [p_D];\n  setp.eq.u32 %p_bad, %M, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %M, 16777216; @%p_bad trap;\n  setp.eq.u32 %p_bad, %cslots, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %cslots, 16777216; @%p_bad trap;\n  setp.eq.u32 %p_bad, %D, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;\n  mov.u32 %u0, %nctaid.x; setp.ne.u32 %p_bad, %u0, %M; @%p_bad trap;"))
 
   ;; Emits vectorized 128-bit + scalar copy body for scatter (`is-scatter=t`) or gather (`nil`).
   (def- ptx-copy-body ((dt sym) (is-scatter bool)) -> (list str)
@@ -1074,36 +1061,22 @@
           (cat "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
           (cat "  and.b64 %tmp64, " ptr-src ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
           (cat "  and.b64 %tmp64, " ptr-dst ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
-          "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
-          "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_s, %slots, %tmp64;"
-          "  ld.global.nc.u32 %slot, [%p_s];"
-          "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
+          "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;\n  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_s, %slots, %tmp64;\n  ld.global.nc.u32 %slot, [%p_s];\n  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
           (cat "  mul.wide.u32 %tmp64, " src-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_srow, " ptr-src ", %tmp64;")
           (cat "  mul.wide.u32 %tmp64, " dst-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_drow, " ptr-dst ", %tmp64;")
           (cat "  and.b32 %u0, %D, " d-mask "; setp.eq.u32 %p_fast, %u0, 0;")
-          "  and.b64 %tmp64, %p_srow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-          "  and.b64 %tmp64, %p_drow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-          "  @!%p_fast bra L_SCALAR;"
+          "  and.b64 %tmp64, %p_srow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;\n  and.b64 %tmp64, %p_drow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;\n  @!%p_fast bra L_SCALAR;"
           (cat "  mul.lo.u32 %col, %t, " v-elems ";")
-          "L_VEC:"
-          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          "L_VEC:\n  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
           (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
-          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
-          "  ld.global.nc.v4.u32 {%r0, %r1, %r2, %r3}, [%p_s];"
-          "  st.global.v4.u32 [%p_d], {%r0, %r1, %r2, %r3};"
+          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;\n  ld.global.nc.v4.u32 {%r0, %r1, %r2, %r3}, [%p_s];\n  st.global.v4.u32 [%p_d], {%r0, %r1, %r2, %r3};"
           (cat "  add.u32 %col, %col, " v-step "; bra L_VEC;")
-          "L_SCALAR:"
-          "  mov.u32 %col, %t;"
-          "L_SC_LOOP:"
-          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          "L_SCALAR:\n  mov.u32 %col, %t;\nL_SC_LOOP:\n  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
           (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
           "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
           (cat "  " ld-s)
           (cat "  " st-s)
-          "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
-          "L_EXIT:"
-          "  ret;"
-          "}"))))
+          "  add.u32 %col, %col, 256; bra L_SC_LOOP;\nL_EXIT:\n  ret;\n}"))))
 
   ;; Emits fused HBM cache scatter-insert PTX for `arch` and `dt` ('f32/'bf16/'f16).
   (def emb-cache-scatter-ptx-for ((arch str) (dt sym)) -> str
@@ -1113,25 +1086,10 @@
         (append
           (list (_cu/ptx-version arch) (cat ".target " arch) ".address_size 64" ""
                 (cat ".visible .entry " (emb-cache-scatter-name dt) "(")
-                "  .param .u64 p_src," "  .param .u64 p_src_len,"
-                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
-                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
-                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D"
-                ") {"
-                "  .reg .pred %p_bad, %p_fast, %p_done;"
-                "  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;"
-                "  .reg .u64 %src, %slots, %cache, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
+                "  .param .u64 p_src,\n  .param .u64 p_src_len,\n  .param .u64 p_slots,\n  .param .u64 p_slots_len,\n  .param .u64 p_cache,\n  .param .u64 p_cache_len,\n  .param .u32 p_M,\n  .param .u32 p_cache_slots,\n  .param .u32 p_D\n) {\n  .reg .pred %p_bad, %p_fast, %p_done;\n  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;\n  .reg .u64 %src, %slots, %cache, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
           (if (eq dt 'f32) nil (list "  .reg .u16 %h0;"))
           (ptx-dim-guards)
-          (list "  ld.param.u64 %src, [p_src];"
-                "  ld.param.u64 %slots, [p_slots];"
-                "  ld.param.u64 %cache, [p_cache];"
-                "  ld.param.u64 %len, [p_src_len]; mul.wide.u32 %tmp64, %M, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
+          (list "  ld.param.u64 %src, [p_src];\n  ld.param.u64 %slots, [p_slots];\n  ld.param.u64 %cache, [p_cache];\n  ld.param.u64 %len, [p_src_len]; mul.wide.u32 %tmp64, %M, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
           (ptx-copy-body dt t)))))
 
   ;; Emits fused HBM cache scatter-insert PTX targeting sm_80.
@@ -1145,25 +1103,10 @@
         (append
           (list (_cu/ptx-version arch) (cat ".target " arch) ".address_size 64" ""
                 (cat ".visible .entry " (emb-cache-gather-name dt) "(")
-                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
-                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
-                "  .param .u64 p_dst," "  .param .u64 p_dst_len,"
-                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D"
-                ") {"
-                "  .reg .pred %p_bad, %p_fast, %p_done;"
-                "  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;"
-                "  .reg .u64 %cache, %slots, %dst, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
+                "  .param .u64 p_cache,\n  .param .u64 p_cache_len,\n  .param .u64 p_slots,\n  .param .u64 p_slots_len,\n  .param .u64 p_dst,\n  .param .u64 p_dst_len,\n  .param .u32 p_M,\n  .param .u32 p_cache_slots,\n  .param .u32 p_D\n) {\n  .reg .pred %p_bad, %p_fast, %p_done;\n  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;\n  .reg .u64 %cache, %slots, %dst, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
           (if (eq dt 'f32) nil (list "  .reg .u16 %h0;"))
           (ptx-dim-guards)
-          (list "  ld.param.u64 %cache, [p_cache];"
-                "  ld.param.u64 %slots, [p_slots];"
-                "  ld.param.u64 %dst, [p_dst];"
-                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_dst_len]; mul.wide.u32 %tmp64, %M, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
+          (list "  ld.param.u64 %cache, [p_cache];\n  ld.param.u64 %slots, [p_slots];\n  ld.param.u64 %dst, [p_dst];\n  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_dst_len]; mul.wide.u32 %tmp64, %M, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
           (ptx-copy-body dt nil)))))
 
   ;; Emits fused HBM cache evict-gather PTX targeting sm_80.
@@ -1188,100 +1131,23 @@
         (append
           (list (_cu/ptx-version arch) (cat ".target " arch) ".address_size 64" ""
                 (cat ".visible .entry " (emb-cache-adagrad-name) "(")
-                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
-                "  .param .u64 p_grads," "  .param .u64 p_grads_len,"
-                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
-                "  .param .u64 p_state," "  .param .u64 p_state_len,"
-                "  .param .u64 p_dirty," "  .param .u64 p_dirty_len,"
-                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D,"
-                "  .param .u32 p_lr_bits," "  .param .u32 p_eps_bits"
-                ") {"
-                "  .reg .pred %p_bad, %p_fast, %p_done, %p_t0;"
-                "  .reg .u32 %u0, %u1, %M, %cslots, %D, %r, %t, %slot, %col;"
-                "  .reg .u64 %slots, %grads, %cache, %state, %dirty, %len, %tmp64;"
-                "  .reg .u64 %p_grow, %p_crow, %p_strow, %p_g, %p_c, %p_st;"
-                "  .reg .f32 %lr, %eps, %dn, %step;"
-                "  .reg .f32 %g0, %g1, %g2, %g3, %m0, %m1, %m2, %m3, %w0, %w1, %w2, %w3;")
+                "  .param .u64 p_slots,\n  .param .u64 p_slots_len,\n  .param .u64 p_grads,\n  .param .u64 p_grads_len,\n  .param .u64 p_cache,\n  .param .u64 p_cache_len,\n  .param .u64 p_state,\n  .param .u64 p_state_len,\n  .param .u64 p_dirty,\n  .param .u64 p_dirty_len,\n  .param .u32 p_M,\n  .param .u32 p_cache_slots,\n  .param .u32 p_D,\n  .param .u32 p_lr_bits,\n  .param .u32 p_eps_bits\n) {\n  .reg .pred %p_bad, %p_fast, %p_done, %p_t0;\n  .reg .u32 %u0, %u1, %M, %cslots, %D, %r, %t, %slot, %col;"
+                "  .reg .u64 %slots, %grads, %cache, %state, %dirty, %len, %tmp64;\n  .reg .u64 %p_grow, %p_crow, %p_strow, %p_g, %p_c, %p_st;\n  .reg .f32 %lr, %eps, %dn, %step;\n  .reg .f32 %g0, %g1, %g2, %g3, %m0, %m1, %m2, %m3, %w0, %w1, %w2, %w3;")
           (ptx-dim-guards)
-          (list "  ld.param.u64 %slots, [p_slots];"
-                "  ld.param.u64 %grads, [p_grads];"
-                "  ld.param.u64 %cache, [p_cache];"
-                "  ld.param.u64 %state, [p_state];"
-                "  ld.param.u64 %dirty, [p_dirty];"
-                "  ld.param.u32 %u0, [p_lr_bits]; mov.b32 %lr, %u0;"
-                "  ld.param.u32 %u1, [p_eps_bits]; mov.b32 %eps, %u1;"
-                "  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;"
-                "  setp.ltu.f32 %p_bad, %lr, 0f00000000; @%p_bad trap;"
-                "  setp.gtu.f32 %p_bad, %lr, 0f7f7fffff; @%p_bad trap;"
-                "  setp.leu.f32 %p_bad, %eps, 0f00000000; @%p_bad trap;"
-                "  setp.gtu.f32 %p_bad, %eps, 0f7f7fffff; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_grads_len]; mul.wide.u32 %tmp64, %M, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_state_len]; mul.wide.u32 %tmp64, %cslots, %D;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  ld.param.u64 %len, [p_dirty_len]; cvt.u64.u32 %tmp64, %cslots;"
-                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
-                "  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;"
-                "  setp.eq.u64 %p_bad, %grads, 0; @%p_bad trap;"
-                "  setp.eq.u64 %p_bad, %cache, 0; @%p_bad trap;"
-                "  setp.eq.u64 %p_bad, %state, 0; @%p_bad trap;"
-                "  setp.eq.u64 %p_bad, %dirty, 0; @%p_bad trap;"
-                "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
-                "  and.b64 %tmp64, %grads, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
-                "  and.b64 %tmp64, %cache, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
-                "  and.b64 %tmp64, %state, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
-                "  and.b64 %tmp64, %dirty, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
-                "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
-                "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_g, %slots, %tmp64;"
-                "  ld.global.nc.u32 %slot, [%p_g];"
-                "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
-                "  setp.eq.u32 %p_t0, %t, 0; @!%p_t0 bra L_AFTER_DIRTY;"
-                "  mul.wide.u32 %tmp64, %slot, 4; add.u64 %p_g, %dirty, %tmp64;"
-                "  mov.u32 %u0, 1; st.global.u32 [%p_g], %u0;"
-                "L_AFTER_DIRTY:"
-                "  mul.wide.u32 %tmp64, %r, %D; shl.b64 %tmp64, %tmp64, 2; add.u64 %p_grow, %grads, %tmp64;"
-                "  mul.wide.u32 %tmp64, %slot, %D; shl.b64 %tmp64, %tmp64, 2;"
-                "  add.u64 %p_crow, %cache, %tmp64; add.u64 %p_strow, %state, %tmp64;"
-                "  and.b32 %u0, %D, 3; setp.eq.u32 %p_fast, %u0, 0;"
-                "  and.b64 %tmp64, %p_grow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-                "  and.b64 %tmp64, %p_crow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-                "  and.b64 %tmp64, %p_strow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-                "  @!%p_fast bra L_SCALAR;"
-                "  mul.lo.u32 %col, %t, 4;"
-                "L_VEC:"
-                "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
-                "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;"
-                "  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;"
-                "  ld.global.nc.v4.f32 {%g0, %g1, %g2, %g3}, [%p_g];"
-                "  ld.global.v4.f32 {%m0, %m1, %m2, %m3}, [%p_st];"
-                "  ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%p_c];")
+          (list "  ld.param.u64 %slots, [p_slots];\n  ld.param.u64 %grads, [p_grads];\n  ld.param.u64 %cache, [p_cache];\n  ld.param.u64 %state, [p_state];\n  ld.param.u64 %dirty, [p_dirty];\n  ld.param.u32 %u0, [p_lr_bits]; mov.b32 %lr, %u0;\n  ld.param.u32 %u1, [p_eps_bits]; mov.b32 %eps, %u1;\n  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;\n  setp.ltu.f32 %p_bad, %lr, 0f00000000; @%p_bad trap;\n  setp.gtu.f32 %p_bad, %lr, 0f7f7fffff; @%p_bad trap;\n  setp.leu.f32 %p_bad, %eps, 0f00000000; @%p_bad trap;"
+                "  setp.gtu.f32 %p_bad, %eps, 0f7f7fffff; @%p_bad trap;\n  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_grads_len]; mul.wide.u32 %tmp64, %M, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_state_len]; mul.wide.u32 %tmp64, %cslots, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  ld.param.u64 %len, [p_dirty_len]; cvt.u64.u32 %tmp64, %cslots;\n  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;\n  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %grads, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %cache, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %state, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %dirty, 0; @%p_bad trap;\n  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %grads, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;\n  and.b64 %tmp64, %cache, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;\n  and.b64 %tmp64, %state, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;\n  and.b64 %tmp64, %dirty, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;\n  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;\n  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_g, %slots, %tmp64;\n  ld.global.nc.u32 %slot, [%p_g];\n  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
+                "  setp.eq.u32 %p_t0, %t, 0; @!%p_t0 bra L_AFTER_DIRTY;\n  mul.wide.u32 %tmp64, %slot, 4; add.u64 %p_g, %dirty, %tmp64;\n  mov.u32 %u0, 1; st.global.u32 [%p_g], %u0;\nL_AFTER_DIRTY:\n  mul.wide.u32 %tmp64, %r, %D; shl.b64 %tmp64, %tmp64, 2; add.u64 %p_grow, %grads, %tmp64;\n  mul.wide.u32 %tmp64, %slot, %D; shl.b64 %tmp64, %tmp64, 2;\n  add.u64 %p_crow, %cache, %tmp64; add.u64 %p_strow, %state, %tmp64;\n  and.b32 %u0, %D, 3; setp.eq.u32 %p_fast, %u0, 0;"
+                "  and.b64 %tmp64, %p_grow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;\n  and.b64 %tmp64, %p_crow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;\n  and.b64 %tmp64, %p_strow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;\n  @!%p_fast bra L_SCALAR;\n  mul.lo.u32 %col, %t, 4;\nL_VEC:\n  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;\n  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;\n  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;"
+                "  ld.global.nc.v4.f32 {%g0, %g1, %g2, %g3}, [%p_g];\n  ld.global.v4.f32 {%m0, %m1, %m2, %m3}, [%p_st];\n  ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%p_c];")
           (ptx-ada-elem "%g0" "%m0" "%w0")
           (ptx-ada-elem "%g1" "%m1" "%w1")
           (ptx-ada-elem "%g2" "%m2" "%w2")
           (ptx-ada-elem "%g3" "%m3" "%w3")
-          (list "  st.global.v4.f32 [%p_st], {%m0, %m1, %m2, %m3};"
-                "  st.global.v4.f32 [%p_c], {%w0, %w1, %w2, %w3};"
-                "  add.u32 %col, %col, 1024; bra L_VEC;"
-                "L_SCALAR:"
-                "  mov.u32 %col, %t;"
-                "L_SC_LOOP:"
-                "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
-                "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;"
-                "  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;"
-                "  ld.global.nc.f32 %g0, [%p_g];"
-                "  ld.global.f32 %m0, [%p_st];"
-                "  ld.global.f32 %w0, [%p_c];")
+          (list "  st.global.v4.f32 [%p_st], {%m0, %m1, %m2, %m3};\n  st.global.v4.f32 [%p_c], {%w0, %w1, %w2, %w3};\n  add.u32 %col, %col, 1024; bra L_VEC;\nL_SCALAR:\n  mov.u32 %col, %t;\nL_SC_LOOP:\n  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;\n  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;\n  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;\n  ld.global.nc.f32 %g0, [%p_g];\n  ld.global.f32 %m0, [%p_st];\n  ld.global.f32 %w0, [%p_c];")
           (ptx-ada-elem "%g0" "%m0" "%w0")
-          (list "  st.global.f32 [%p_st], %m0;"
-                "  st.global.f32 [%p_c], %w0;"
-                "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
-                "L_EXIT:"
-                "  ret;"
-                "}")))))
+          (list "  st.global.f32 [%p_st], %m0;\n  st.global.f32 [%p_c], %w0;\n  add.u32 %col, %col, 256; bra L_SC_LOOP;\nL_EXIT:\n  ret;\n}")))))
 
   ;; Emits fused in-HBM sparse rowwise Adagrad update PTX targeting sm_80.
   (def emb-cache-adagrad-ptx () -> str (emb-cache-adagrad-ptx-for "sm_80"))

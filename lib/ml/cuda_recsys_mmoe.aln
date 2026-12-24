@@ -145,20 +145,8 @@
   ;; Emit 128-bit load with element-aligned scalar fallback for global pointers.
   (def- ld-vec-global ((dt sym) (ptr str) (r0 str) (r1 str) (r2 str) (r3 str) (tag str)) -> (list str)
     (if (eq dt 'f32)
-      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_LD_SC_" tag ";\n"
-                 "  ld.global.nc.v4.f32 {" r0 ", " r1 ", " r2 ", " r3 "}, [" ptr "]; bra L_LD_DN_" tag ";\n"
-                 "L_LD_SC_" tag ":\n"
-                 "  ld.global.nc.f32 " r0 ", [" ptr "]; ld.global.nc.f32 " r1 ", [" ptr "+4];\n"
-                 "  ld.global.nc.f32 " r2 ", [" ptr "+8]; ld.global.nc.f32 " r3 ", [" ptr "+12];\n"
-                 "L_LD_DN_" tag ":"))
-      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_LD_SC_" tag ";\n"
-                 "  ld.global.nc.v4.b32 {" r0 ", " r1 ", " r2 ", " r3 "}, [" ptr "]; bra L_LD_DN_" tag ";\n"
-                 "L_LD_SC_" tag ":\n"
-                 "  ld.global.nc.b16 %h0, [" ptr "]; ld.global.nc.b16 %h1, [" ptr "+2]; mov.b32 " r0 ", {%h0, %h1};\n"
-                 "  ld.global.nc.b16 %h0, [" ptr "+4]; ld.global.nc.b16 %h1, [" ptr "+6]; mov.b32 " r1 ", {%h0, %h1};\n"
-                 "  ld.global.nc.b16 %h0, [" ptr "+8]; ld.global.nc.b16 %h1, [" ptr "+10]; mov.b32 " r2 ", {%h0, %h1};\n"
-                 "  ld.global.nc.b16 %h0, [" ptr "+12]; ld.global.nc.b16 %h1, [" ptr "+14]; mov.b32 " r3 ", {%h0, %h1};\n"
-                 "L_LD_DN_" tag ":"))))
+      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_LD_SC_" tag ";\n  ld.global.nc.v4.f32 {" r0 ", " r1 ", " r2 ", " r3 "}, [" ptr "]; bra L_LD_DN_" tag ";\nL_LD_SC_" tag ":\n  ld.global.nc.f32 " r0 ", [" ptr "]; ld.global.nc.f32 " r1 ", [" ptr "+4];\n  ld.global.nc.f32 " r2 ", [" ptr "+8]; ld.global.nc.f32 " r3 ", [" ptr "+12];\nL_LD_DN_" tag ":"))
+      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_LD_SC_" tag ";\n  ld.global.nc.v4.b32 {" r0 ", " r1 ", " r2 ", " r3 "}, [" ptr "]; bra L_LD_DN_" tag ";\nL_LD_SC_" tag ":\n  ld.global.nc.b16 %h0, [" ptr "]; ld.global.nc.b16 %h1, [" ptr "+2]; mov.b32 " r0 ", {%h0, %h1};\n  ld.global.nc.b16 %h0, [" ptr "+4]; ld.global.nc.b16 %h1, [" ptr "+6]; mov.b32 " r1 ", {%h0, %h1};\n  ld.global.nc.b16 %h0, [" ptr "+8]; ld.global.nc.b16 %h1, [" ptr "+10]; mov.b32 " r2 ", {%h0, %h1};\n  ld.global.nc.b16 %h0, [" ptr "+12]; ld.global.nc.b16 %h1, [" ptr "+14]; mov.b32 " r3 ", {%h0, %h1};\nL_LD_DN_" tag ":"))))
 
   (def- ld-scalar-dt ((dt sym) (dst str) (ptr str)) -> (list str)
     (cond
@@ -174,14 +162,8 @@
 
   (def- unpack-8 ((dt sym) (p str)) -> (list str)
     (if (eq dt 'bf16)
-      (list (cat "  shl.b32 " p "0, %b0, 16;\n  and.b32 " p "1, %b0, 0xffff0000;\n"
-                 "  shl.b32 " p "2, %b1, 16;\n  and.b32 " p "3, %b1, 0xffff0000;\n"
-                 "  shl.b32 " p "4, %b2, 16;\n  and.b32 " p "5, %b2, 0xffff0000;\n"
-                 "  shl.b32 " p "6, %b3, 16;\n  and.b32 " p "7, %b3, 0xffff0000;"))
-      (list (cat "  mov.b32 {%h0, %h1}, %b0;\n  cvt.f32.f16 " p "0, %h0;\n  cvt.f32.f16 " p "1, %h1;\n"
-                 "  mov.b32 {%h0, %h1}, %b1;\n  cvt.f32.f16 " p "2, %h0;\n  cvt.f32.f16 " p "3, %h1;\n"
-                 "  mov.b32 {%h0, %h1}, %b2;\n  cvt.f32.f16 " p "4, %h0;\n  cvt.f32.f16 " p "5, %h1;\n"
-                 "  mov.b32 {%h0, %h1}, %b3;\n  cvt.f32.f16 " p "6, %h0;\n  cvt.f32.f16 " p "7, %h1;"))))
+      (list (cat "  shl.b32 " p "0, %b0, 16;\n  and.b32 " p "1, %b0, 0xffff0000;\n  shl.b32 " p "2, %b1, 16;\n  and.b32 " p "3, %b1, 0xffff0000;\n  shl.b32 " p "4, %b2, 16;\n  and.b32 " p "5, %b2, 0xffff0000;\n  shl.b32 " p "6, %b3, 16;\n  and.b32 " p "7, %b3, 0xffff0000;"))
+      (list (cat "  mov.b32 {%h0, %h1}, %b0;\n  cvt.f32.f16 " p "0, %h0;\n  cvt.f32.f16 " p "1, %h1;\n  mov.b32 {%h0, %h1}, %b1;\n  cvt.f32.f16 " p "2, %h0;\n  cvt.f32.f16 " p "3, %h1;\n  mov.b32 {%h0, %h1}, %b2;\n  cvt.f32.f16 " p "4, %h0;\n  cvt.f32.f16 " p "5, %h1;\n  mov.b32 {%h0, %h1}, %b3;\n  cvt.f32.f16 " p "6, %h0;\n  cvt.f32.f16 " p "7, %h1;"))))
 
   (def- pack-8 ((dt sym)) -> (list str)
     (if (eq dt 'bf16)
@@ -224,21 +206,9 @@
 
   (def- store-vec ((dt sym) (ptr str)) -> (list str)
     (if (eq dt 'f32)
-      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_SV_SC;\n"
-                 "  st.global.v4.f32 [" ptr "], {%a0, %a1, %a2, %a3}; bra L_SV_DN;\n"
-                 "L_SV_SC:\n"
-                 "  st.global.f32 [" ptr "], %a0; st.global.f32 [" ptr "+4], %a1;\n"
-                 "  st.global.f32 [" ptr "+8], %a2; st.global.f32 [" ptr "+12], %a3;\n"
-                 "L_SV_DN:"))
+      (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_SV_SC;\n  st.global.v4.f32 [" ptr "], {%a0, %a1, %a2, %a3}; bra L_SV_DN;\nL_SV_SC:\n  st.global.f32 [" ptr "], %a0; st.global.f32 [" ptr "+4], %a1;\n  st.global.f32 [" ptr "+8], %a2; st.global.f32 [" ptr "+12], %a3;\nL_SV_DN:"))
       (append (pack-8 dt)
-              (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_SV_SC;\n"
-                         "  st.global.v4.b32 [" ptr "], {%b0, %b1, %b2, %b3}; bra L_SV_DN;\n"
-                         "L_SV_SC:\n"
-                         "  mov.b32 {%h0, %h1}, %b0; st.global.b16 [" ptr "], %h0; st.global.b16 [" ptr "+2], %h1;\n"
-                         "  mov.b32 {%h0, %h1}, %b1; st.global.b16 [" ptr "+4], %h0; st.global.b16 [" ptr "+6], %h1;\n"
-                         "  mov.b32 {%h0, %h1}, %b2; st.global.b16 [" ptr "+8], %h0; st.global.b16 [" ptr "+10], %h1;\n"
-                         "  mov.b32 {%h0, %h1}, %b3; st.global.b16 [" ptr "+12], %h0; st.global.b16 [" ptr "+14], %h1;\n"
-                         "L_SV_DN:")))))
+              (list (cat "  and.b64 %tmp64, " ptr ", 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_SV_SC;\n  st.global.v4.b32 [" ptr "], {%b0, %b1, %b2, %b3}; bra L_SV_DN;\nL_SV_SC:\n  mov.b32 {%h0, %h1}, %b0; st.global.b16 [" ptr "], %h0; st.global.b16 [" ptr "+2], %h1;\n  mov.b32 {%h0, %h1}, %b1; st.global.b16 [" ptr "+4], %h0; st.global.b16 [" ptr "+6], %h1;\n  mov.b32 {%h0, %h1}, %b2; st.global.b16 [" ptr "+8], %h0; st.global.b16 [" ptr "+10], %h1;\n  mov.b32 {%h0, %h1}, %b3; st.global.b16 [" ptr "+12], %h0; st.global.b16 [" ptr "+14], %h1;\nL_SV_DN:")))))
 
   (def- dot-vec-exp ((dt sym) (space str) (ptr str)) -> (list str)
     (let ((ld
@@ -284,36 +254,11 @@
            (regs1 (if is-f32 (list (car regs)) regs))
            (g1 (list "  ld.param.u64 %exp, [p_exp];\n  ld.param.u64 %gate, [p_gate];\n  ld.param.u64 %out, [p_out];\n  ld.param.u64 %wout, [p_wout];\n  ld.param.u32 %bb, [p_b];\n  ld.param.u32 %tt, [p_t];\n  ld.param.u32 %ee, [p_e];\n  ld.param.u32 %hh, [p_h];"))
            (g2 (list "  mov.u32 %u32t, %nctaid.x; setp.lt.u32 %p_bad, %u32t, %bb; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;"))
-           (g3 (list (cat "  mul.lo.u32 %te, %tt, %ee; mul.wide.u32 %tmp64, %bb, %te;\n"
-                          "  ld.param.u64 %p_cur, [p_gate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                          "  ld.param.u64 %p_cur, [p_wout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
-                          "  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
-                          "  ld.param.u64 %p_cur, [p_out_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                          "  mov.u64 %sw_base, smem_w; mov.u64 %sexp_base, smem_exp;\n"
-                          "  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x;\n"
-                          "  setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n"
-                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n"
-                          "  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64;\n"
-                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n"
-                          "  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_out, %out, %tmp64;\n"
-                          "  mul.wide.u32 %tmp64, %b, %te;\n"
-                          "  mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_gate, %gate, %p_cur;\n"
-                          "  shl.b64 %p_cur, %tmp64, 2; add.u64 %b_wout, %wout, %p_cur;\n"
-                          "  shr.b32 %nvec, %hh, " (if is-f32 "2" "3") ";\n"
-                          "  mul.lo.u32 %envec, %ee, %nvec; mul.wide.u32 %row_b, %nvec, 16;")))
+           (g3 (list (cat "  mul.lo.u32 %te, %tt, %ee; mul.wide.u32 %tmp64, %bb, %te;\n  ld.param.u64 %p_cur, [p_gate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  ld.param.u64 %p_cur, [p_wout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
+                          "  ld.param.u64 %p_cur, [p_out_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mov.u64 %sw_base, smem_w; mov.u64 %sexp_base, smem_exp;\n  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x;\n  setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64;\n  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_out, %out, %tmp64;\n  mul.wide.u32 %tmp64, %b, %te;\n  mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_gate, %gate, %p_cur;\n  shl.b64 %p_cur, %tmp64, 2; add.u64 %b_wout, %wout, %p_cur;\n  shr.b32 %nvec, %hh, " (if is-f32 "2" "3") ";\n  mul.lo.u32 %envec, %ee, %nvec; mul.wide.u32 %row_b, %nvec, 16;")))
            (lds (ld-scalar-dt dt "%gf" "%p_cur"))
-           (s1 (list (cat "  setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_POST_SMX;\n"
-                          "  mov.f32 %mx, 0fFF800000; mov.u32 %e, 0;\nL_MX:\n"
-                          "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_MX_DONE;\n"
-                          "  mad.lo.u32 %u32t, %tidx, %ee, %e;\n"
-                          "  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;")))
-           (s2 (list (cat "  max.NaN.f32 %mx, %mx, %gf; add.u32 %e, %e, 1; bra L_MX;\nL_MX_DONE:\n"
-                          "  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_EXP:\n"
-                          "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXP_DONE;\n"
-                          "  mad.lo.u32 %u32t, %tidx, %ee, %e;\n"
-                          "  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;")))
+           (s1 (list (cat "  setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_POST_SMX;\n  mov.f32 %mx, 0fFF800000; mov.u32 %e, 0;\nL_MX:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_MX_DONE;\n  mad.lo.u32 %u32t, %tidx, %ee, %e;\n  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;")))
+           (s2 (list (cat "  max.NaN.f32 %mx, %mx, %gf; add.u32 %e, %e, 1; bra L_MX;\nL_MX_DONE:\n  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_EXP:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXP_DONE;\n  mad.lo.u32 %u32t, %tidx, %ee, %e;\n  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;")))
            (s3 (list "  sub.f32 %gf, %gf, %mx; mul.f32 %gf, %gf, 0f3FB8AA3B;\n  ex2.approx.f32 %gf, %gf; add.f32 %sm, %sm, %gf;\n  shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64;\n  st.shared.f32 [%sp], %gf; add.u32 %e, %e, 1; bra L_EXP;\nL_EXP_DONE:\n  rcp.rn.f32 %inv, %sm; mov.u32 %e, 0;\nL_NORM:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_POST_SMX;\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2;\n  cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64;\n  ld.shared.f32 %gf, [%sp]; mul.f32 %gf, %gf, %inv; st.shared.f32 [%sp], %gf;\n  add.u64 %p_w, %b_wout, %tmp64; st.global.f32 [%p_w], %gf;\n  add.u32 %e, %e, 1; bra L_NORM;\nL_POST_SMX:\n  bar.sync 0;"))
            (za (list (if is-f32
                        "  mov.f32 %a0, 0.0; mov.f32 %a1, 0.0; mov.f32 %a2, 0.0; mov.f32 %a3, 0.0;"
@@ -338,30 +283,8 @@
             (car (guard-common-dims ve))
             "  mov.u32 %u32t, %nctaid.x; setp.lt.u32 %p_bad, %u32t, %bb; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;"
             (car (guard-ptrs-bwd eb))
-            (cat "  mul.lo.u32 %te, %tt, %ee; mul.wide.u32 %tmp64, %bb, %te;\n"
-                 "  ld.param.u64 %p_cur, [p_w_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                 "  ld.param.u64 %p_cur, [p_dgate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                 "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
-                 "  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                 "  ld.param.u64 %p_cur, [p_dexp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                 "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
-                 "  ld.param.u64 %p_cur, [p_dout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
-                 "  mov.u64 %sw_base, smem_w; mov.u64 %sdw_base, smem_dw; mov.u64 %sexp_base, smem_exp;\n"
-                 "  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x;\n"
-                 "  setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n"
-                 "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n"
-                 "  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_do, %dout, %tmp64;\n"
-                 "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n"
-                 "  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64; add.u64 %b_dexp, %dexp, %tmp64;\n"
-                 "  mul.wide.u32 %tmp64, %b, %te; shl.b64 %p_cur, %tmp64, 2; add.u64 %b_w, %w, %p_cur;\n"
-                 "  mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_dg, %dgate, %p_cur;\n"
-                 "  shr.b32 %nvec, %hh, " (if is-f32 "2" "3") ";\n"
-                 "  mul.lo.u32 %envec, %ee, %nvec; mul.wide.u32 %row_b, %nvec, 16; mov.u32 %idx, %tidx;\n"
-                 "L_LDW:\n  setp.ge.u32 %p_done, %idx, %te; @%p_done bra L_LDW_DONE;\n"
-                 "  shl.b32 %soff, %idx, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %p_cur, %b_w, %tmp64;\n"
-                 "  ld.global.nc.f32 %wv, [%p_cur]; add.u64 %sp, %sw_base, %tmp64; st.shared.f32 [%sp], %wv;\n"
-                 "  add.u64 %sp, %sdw_base, %tmp64; mov.f32 %wv, 0.0; st.shared.f32 [%sp], %wv;\n"
-                 "  add.u32 %idx, %idx, 256; bra L_LDW;\nL_LDW_DONE:")
+            (cat "  mul.lo.u32 %te, %tt, %ee; mul.wide.u32 %tmp64, %bb, %te;\n  ld.param.u64 %p_cur, [p_w_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  ld.param.u64 %p_cur, [p_dgate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  ld.param.u64 %p_cur, [p_dexp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                 "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n  ld.param.u64 %p_cur, [p_dout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mov.u64 %sw_base, smem_w; mov.u64 %sdw_base, smem_dw; mov.u64 %sexp_base, smem_exp;\n  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x;\n  setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_do, %dout, %tmp64;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t;\n  mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64; add.u64 %b_dexp, %dexp, %tmp64;\n  mul.wide.u32 %tmp64, %b, %te; shl.b64 %p_cur, %tmp64, 2; add.u64 %b_w, %w, %p_cur;\n  mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_dg, %dgate, %p_cur;\n  shr.b32 %nvec, %hh, " (if is-f32 "2" "3") ";\n  mul.lo.u32 %envec, %ee, %nvec; mul.wide.u32 %row_b, %nvec, 16; mov.u32 %idx, %tidx;\nL_LDW:\n  setp.ge.u32 %p_done, %idx, %te; @%p_done bra L_LDW_DONE;\n  shl.b32 %soff, %idx, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %p_cur, %b_w, %tmp64;\n  ld.global.nc.f32 %wv, [%p_cur]; add.u64 %sp, %sw_base, %tmp64; st.shared.f32 [%sp], %wv;\n  add.u64 %sp, %sdw_base, %tmp64; mov.f32 %wv, 0.0; st.shared.f32 [%sp], %wv;\n  add.u32 %idx, %idx, 256; bra L_LDW;\nL_LDW_DONE:")
             (car (stage-smem-exp dt))
             "  bar.sync 0; shr.b32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31;")))
 
@@ -387,18 +310,8 @@
            (b2 (list "L_DO_SKIP:\n  mov.u32 %e, 0; mul.wide.u32 %tmp64, %hv, 16; @%p_smem bra L_BS_SET;\n  add.u64 %p_exp, %b_exp, %tmp64;\nL_BG:\n  setp.ge.u32 %p_inner, %e, %ee; @%p_inner bra L_BHV_NXT;\n  mov.f32 %dot, 0.0; @!%p_in bra L_BG_SHF;"))
            (b3 (list "L_BG_SHF:\n  shfl.sync.bfly.b32 %shf, %dot, 16, 31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 8,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 4,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 2,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 1,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  setp.eq.u32 %p_l0, %lane, 0; @!%p_l0 bra L_BG_NXT;\n  add.u32 %u32t, %tbase, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp]; add.f32 %dwv, %dwv, %dot; st.shared.f32 [%sp], %dwv;\nL_BG_NXT:\n  add.u64 %p_exp, %p_exp, %row_b; add.u32 %e, %e, 1; bra L_BG;\nL_BS_SET:\n  add.u64 %p_exp, %sexp_base, %tmp64;\nL_BS:\n  setp.ge.u32 %p_inner, %e, %ee; @%p_inner bra L_BHV_NXT;\n  mov.f32 %dot, 0.0; @!%p_in bra L_BS_SHF;"))
            (b4 (list "L_BS_SHF:\n  shfl.sync.bfly.b32 %shf, %dot, 16, 31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 8,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 4,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 2,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  shfl.sync.bfly.b32 %shf, %dot, 1,  31, 0xffffffff; add.f32 %dot, %dot, %shf;\n  setp.eq.u32 %p_l0, %lane, 0; @!%p_l0 bra L_BS_NXT;\n  add.u32 %u32t, %tbase, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp]; add.f32 %dwv, %dwv, %dot; st.shared.f32 [%sp], %dwv;\nL_BS_NXT:\n  add.u64 %p_exp, %p_exp, %row_b; add.u32 %e, %e, 1; bra L_BS;\nL_BHV_NXT:\n  add.u32 %hv_base, %hv_base, 32; bra L_BHV;\nL_BT_NXT:\n  add.u32 %t, %t, 8; bra L_BT;"))
-           (c1 (list (cat "L_STEP_C:\n  bar.sync 0; setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_EXIT;\n"
-                          "  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_SM:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_SM_DONE;\n"
-                          "  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n"
-                          "  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n"
-                          "  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n"
-                          "  fma.rn.f32 %sm, %wv, %dwv, %sm; add.u32 %e, %e, 1; bra L_SM;\nL_SM_DONE:\n  mov.u32 %e, 0;\n"
-                          "L_WRDG:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXIT;\n"
-                          "  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n"
-                          "  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n"
-                          "  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n"
-                          "  sub.f32 %dgv, %dwv, %sm; mul.f32 %dgv, %wv, %dgv;\n"
-                          "  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_dg, %tmp64;")))
+           (c1 (list (cat "L_STEP_C:\n  bar.sync 0; setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_EXIT;\n  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_SM:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_SM_DONE;\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n  fma.rn.f32 %sm, %wv, %dwv, %sm; add.u32 %e, %e, 1; bra L_SM;\nL_SM_DONE:\n  mov.u32 %e, 0;\n"
+                          "L_WRDG:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXIT;\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n  sub.f32 %dgv, %dwv, %sm; mul.f32 %dgv, %wv, %dgv;\n  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_dg, %tmp64;")))
            (c2 (list "  add.u32 %e, %e, 1; bra L_WRDG;\nL_EXIT:\n  ret;\n}")))
       (join-chunks (list hdr regs (bwd-guards dt eb ve is-f32)
                          a1 za a2 (fma-vec dt "global.nc" "%p_do") a3 (store-vec dt "%p_out") a4
@@ -420,30 +333,16 @@
       (list (cat "  cvt.rn.f16.f32 %h0, " r0 ";\n  cvt.rn.f16.f32 %h1, " r1 ";\n  mov.b32 " dst ", {%h0, %h1};"))))
 
   (def- tc-ld-exp-pair ((dt sym) (dst str) (e0 str) (e1 str)) -> (list str)
-    (list (cat "  mov.b16 %h0, 0; mov.b16 %h1, 0;\n"
-               "  setp.lt.u32 %p_in, " e0 ", %ee; @!%p_in bra L_TC_SK0_" dst ";\n"
-               "  shl.b32 %u32t, " e0 ", 8; add.u32 %u32t, %u32t, %lcol; mul.wide.u32 %tmp64, %u32t, 2;\n"
-               "  add.u64 %sp, %se_base, %tmp64; ld.shared.b16 %h0, [%sp];\n"
-               "L_TC_SK0_" dst ":\n"
-               "  setp.lt.u32 %p_in, " e1 ", %ee; @!%p_in bra L_TC_SK1_" dst ";\n"
-               "  shl.b32 %u32t, " e1 ", 8; add.u32 %u32t, %u32t, %lcol; mul.wide.u32 %tmp64, %u32t, 2;\n"
-               "  add.u64 %sp, %se_base, %tmp64; ld.shared.b16 %h1, [%sp];\n"
-               "L_TC_SK1_" dst ":\n"
-               "  mov.b32 %" dst ", {%h0, %h1};")))
+    (list (cat "  mov.b16 %h0, 0; mov.b16 %h1, 0;\n  setp.lt.u32 %p_in, " e0 ", %ee; @!%p_in bra L_TC_SK0_" dst ";\n  shl.b32 %u32t, " e0 ", 8; add.u32 %u32t, %u32t, %lcol; mul.wide.u32 %tmp64, %u32t, 2;\n  add.u64 %sp, %se_base, %tmp64; ld.shared.b16 %h0, [%sp];\nL_TC_SK0_" dst ":\n  setp.lt.u32 %p_in, " e1 ", %ee; @!%p_in bra L_TC_SK1_" dst ";\n  shl.b32 %u32t, " e1 ", 8; add.u32 %u32t, %u32t, %lcol; mul.wide.u32 %tmp64, %u32t, 2;\n  add.u64 %sp, %se_base, %tmp64; ld.shared.b16 %h1, [%sp];\nL_TC_SK1_" dst ":\n  mov.b32 %" dst ", {%h0, %h1};")))
 
   (def- tc-mma-tile ((dt sym) (ntile i64)) -> (list str)
     (let* ((tag (str ntile))
            (off (str (fx* ntile 8)))
            (dts (if (eq dt 'bf16) "bf16" "f16")))
-      (list (cat "  add.u32 %hcol, %hw_base, " off ";\n  add.u32 %hcol, %hcol, %gid; sub.u32 %lcol, %hcol, %hb;\n"
-                 "  setp.ge.u32 %p_oob, %hcol, %hh; @%p_oob bra L_TC_Z_" tag ";")
+      (list (cat "  add.u32 %hcol, %hw_base, " off ";\n  add.u32 %hcol, %hcol, %gid; sub.u32 %lcol, %hcol, %hb;\n  setp.ge.u32 %p_oob, %hcol, %hh; @%p_oob bra L_TC_Z_" tag ";")
             (car (tc-ld-exp-pair dt (cat "b0_" tag) "%k0" "%k1"))
             (car (tc-ld-exp-pair dt (cat "b1_" tag) "%k8" "%k9"))
-            (cat "  mov.b32 %b0, %b0_" tag "; mov.b32 %b1, %b1_" tag "; bra L_TC_M_" tag ";\n"
-                 "L_TC_Z_" tag ": mov.b32 %b0, 0; mov.b32 %b1, 0;\n"
-                 "L_TC_M_" tag ": mov.f32 %c0, 0.0; mov.f32 %c1, 0.0; mov.f32 %c2, 0.0; mov.f32 %c3, 0.0;\n"
-                 "  mma.sync.aligned.m16n8k16.row.col.f32." dts "." dts ".f32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0, %c1, %c2, %c3};\n"
-                 "  shl.b32 %lcol, %wid, 5; add.u32 %lcol, %lcol, " off ";\n  mad.lo.u32 %lcol, %t4, 2, %lcol;")
+            (cat "  mov.b32 %b0, %b0_" tag "; mov.b32 %b1, %b1_" tag "; bra L_TC_M_" tag ";\nL_TC_Z_" tag ": mov.b32 %b0, 0; mov.b32 %b1, 0;\nL_TC_M_" tag ": mov.f32 %c0, 0.0; mov.f32 %c1, 0.0; mov.f32 %c2, 0.0; mov.f32 %c3, 0.0;\n  mma.sync.aligned.m16n8k16.row.col.f32." dts "." dts ".f32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0, %c1, %c2, %c3};\n  shl.b32 %lcol, %wid, 5; add.u32 %lcol, %lcol, " off ";\n  mad.lo.u32 %lcol, %t4, 2, %lcol;")
             (car (tc-pack2 dt "%p0" "%c0" "%c1"))
             (car (tc-pack2 dt "%p1" "%c2" "%c3"))
             "  shl.b32 %u32t, %gid, 8; add.u32 %u32t, %u32t, %lcol; mul.wide.u32 %tmp64, %u32t, 2;\n  add.u64 %sp, %so_base, %tmp64; st.shared.b32 [%sp], %p0; st.shared.b32 [%sp+4096], %p1;")))
@@ -467,13 +366,7 @@
            (lds (ld-scalar-dt dt "%gf" "%p_cur"))
            (s1 (list "  max.NaN.f32 %mx, %mx, %gf; add.u32 %e, %e, 1; bra L_TMX;\nL_TMX_D: mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_TEXP:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_TEXP_D;\n  mad.lo.u32 %u32t, %tcur, %ee, %e; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_gate, %tmp64;"))
            (s2 (list "  sub.f32 %gf, %gf, %mx; mul.f32 %gf, %gf, 0f3FB8AA3B; ex2.approx.f32 %gf, %gf;\n  add.f32 %sm, %sm, %gf; add.u32 %e, %e, 1; bra L_TEXP;\nL_TEXP_D: rcp.rn.f32 %inv, %sm; mov.u32 %e, 0;\nL_TNRM:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_POST_SMX;\n  mad.lo.u32 %u32t, %tcur, %ee, %e; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_gate, %tmp64;"))
-           (s3 (list (cat "  sub.f32 %gf, %gf, %mx; mul.f32 %gf, %gf, 0f3FB8AA3B; ex2.approx.f32 %gf, %gf; mul.f32 %gf, %gf, %inv;\n"
-                          "  @!%p_z0 bra L_NW_SK;\n"
-                          "  mul.wide.u32 %tmp64, %u32t, 4; add.u64 %p_cur, %b_wout, %tmp64; st.global.f32 [%p_cur], %gf;\n"
-                          "L_NW_SK:\n  cvt.rn." (if (eq dt 'bf16) "bf16" "f16") ".f32 %h0, %gf;\n"
-                          "  shl.b32 %soff, %tidx, 4; add.u32 %soff, %soff, %e; shl.b32 %soff, %soff, 1;\n"
-                          "  cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64; st.shared.b16 [%sp], %h0;\n"
-                          "  add.u32 %e, %e, 1; bra L_TNRM;\nL_POST_SMX: bar.sync 0;")))
+           (s3 (list (cat "  sub.f32 %gf, %gf, %mx; mul.f32 %gf, %gf, 0f3FB8AA3B; ex2.approx.f32 %gf, %gf; mul.f32 %gf, %gf, %inv;\n  @!%p_z0 bra L_NW_SK;\n  mul.wide.u32 %tmp64, %u32t, 4; add.u64 %p_cur, %b_wout, %tmp64; st.global.f32 [%p_cur], %gf;\nL_NW_SK:\n  cvt.rn." (if (eq dt 'bf16) "bf16" "f16") ".f32 %h0, %gf;\n  shl.b32 %soff, %tidx, 4; add.u32 %soff, %soff, %e; shl.b32 %soff, %soff, 1;\n  cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64; st.shared.b16 [%sp], %h0;\n  add.u32 %e, %e, 1; bra L_TNRM;\nL_POST_SMX: bar.sync 0;")))
            (a-frag (list "  shr.b32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31;\n  shr.b32 %gid, %lane, 2; and.b32 %t4, %lane, 3;\n  shl.b32 %k0, %t4, 1; add.u32 %k1, %k0, 1; add.u32 %k8, %k0, 8; add.u32 %k9, %k0, 9;\n  add.u32 %tr0, %tb, %gid; add.u32 %tr1, %tr0, 8;\n  mad.lo.u32 %hw_base, %wid, 32, %hb;\n  shl.b32 %soff, %gid, 4; add.u32 %soff, %soff, %k0; shl.b32 %soff, %soff, 1;\n  cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64;\n  ld.shared.b32 %a0, [%sp]; ld.shared.b32 %a2, [%sp+16];\n  ld.shared.b32 %a1, [%sp+256]; ld.shared.b32 %a3, [%sp+272];"))
            (fl (list "  bar.sync 0;\n  mov.u32 %idx, %tidx;\nL_TC_FL:\n  setp.ge.u32 %p_done, %idx, 512; @%p_done bra L_EXIT;\n  shr.b32 %srow, %idx, 5; and.b32 %shv, %idx, 31;\n  add.u32 %tcur, %tb, %srow; setp.ge.u32 %p_oob, %tcur, %tt; @%p_oob bra L_TC_FLN;\n  shl.b32 %ehv, %shv, 3; add.u32 %ehv, %ehv, %hb; setp.ge.u32 %p_oob, %ehv, %hh; @%p_oob bra L_TC_FLN;\n  mul.wide.u32 %tmp64, %idx, 16; add.u64 %sp, %so_base, %tmp64;\n  mad.lo.u32 %u32t, %tcur, %hh, %ehv; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_out, %tmp64;\n  and.b64 %tmp64, %p_cur, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad bra L_TC_FL_SC;\n  ld.shared.v4.b32 {%s0, %s1, %s2, %s3}, [%sp];\n  st.global.v4.b32 [%p_cur], {%s0, %s1, %s2, %s3}; bra L_TC_FLN;\nL_TC_FL_SC: mov.u32 %e, 0;\nL_TC_FL_LP:\n  .pragma \"nounroll\";\n  setp.ge.u32 %p_done, %e, 8; @%p_done bra L_TC_FLN;\n  ld.shared.b16 %h0, [%sp]; st.global.b16 [%p_cur], %h0;\n  add.u64 %sp, %sp, 2; add.u64 %p_cur, %p_cur, 2; add.u32 %e, %e, 1; bra L_TC_FL_LP;\nL_TC_FLN:\n  add.u32 %idx, %idx, 256; bra L_TC_FL;\nL_EXIT:\n  ret;\n}")))
       (join-chunks (list hdr regs (tc-guards-stage) lds s1 lds s2 lds s3 a-frag

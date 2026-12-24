@@ -160,142 +160,55 @@
 
   ;; PTX kernel: gathers last token cu[b+1]-1 of each jagged sequence into out[b, d] (0.0 if empty).
   (def sharded-jagged-pool-last-ptx () -> str (ptx-mod (list
-        ".visible .entry alien_sharded_jagged_pool_last_f32(" "  .param .u64 p_inp, .param .u64 p_inp_len,"
-        "  .param .u64 p_cu, .param .u64 p_cu_len," "  .param .u64 p_out, .param .u64 p_out_len,"
-        "  .param .u32 p_B, .param .u32 p_D" ") {"
-        "  .reg .pred %p<6>; .reg .u32 %r<10>; .reg .s32 %rs<4>; .reg .u64 %rd<12>; .reg .f32 %f0;"
-        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;"
-        "  ld.param.u64 %rd0, [p_inp]; ld.param.u64 %rd1, [p_inp_len]; cvta.to.global.u64 %rd0, %rd0;"
-        "  ld.param.u64 %rd2, [p_cu]; ld.param.u64 %rd3, [p_cu_len]; cvta.to.global.u64 %rd2, %rd2;"
-        "  ld.param.u64 %rd4, [p_out]; ld.param.u64 %rd5, [p_out_len]; cvta.to.global.u64 %rd4, %rd4;"
-        "  ld.param.u32 %r1, [p_B]; ld.param.u32 %r2, [p_D];" "  setp.eq.u32 %p0, %r2, 0; @%p0 trap;"
-        "  cvt.u64.u32 %rd6, %r1; add.u64 %rd7, %rd6, 1; setp.lt.u64 %p0, %rd3, %rd7; @%p0 trap;"
-        "  mul.wide.u32 %rd7, %r1, %r2; setp.lt.u64 %p0, %rd5, %rd7; @%p0 trap;"
-        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, %r0, %r4;"
-        "  cvt.u64.u32 %rd8, %r5; setp.ge.u64 %p0, %rd8, %rd7; @%p0 bra L_END;"
-        "  div.u32 %r6, %r5, %r2; rem.u32 %r7, %r5, %r2;"
-        "  cvt.u64.u32 %rd9, %r6; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd2, %rd9;"
-        "  ld.global.s32 %rs0, [%rd9]; ld.global.s32 %rs1, [%rd9 + 4];" "  mov.f32 %f0, 0f00000000;"
-        "  setp.le.s32 %p1, %rs1, %rs0; @%p1 bra L_STORE;"
-        "  sub.s32 %rs2, %rs1, 1; setp.lt.s32 %p2, %rs2, 0; @%p2 bra L_STORE;"
-        "  cvt.u64.u32 %rd10, %rs2; cvt.u64.u32 %rd11, %r2;"
-        "  mul.lo.u64 %rd10, %rd10, %rd11; cvt.u64.u32 %rd11, %r7; add.u64 %rd10, %rd10, %rd11;"
-        "  setp.ge.u64 %p3, %rd10, %rd1; @%p3 bra L_STORE;"
-        "  shl.b64 %rd10, %rd10, 2; add.u64 %rd10, %rd0, %rd10; ld.global.f32 %f0, [%rd10];" "L_STORE:"
-        "  shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd4, %rd8; st.global.f32 [%rd8], %f0;" "L_END: ret;" "}")))
+        ".visible .entry alien_sharded_jagged_pool_last_f32(\n  .param .u64 p_inp, .param .u64 p_inp_len,\n  .param .u64 p_cu, .param .u64 p_cu_len,\n  .param .u64 p_out, .param .u64 p_out_len,\n  .param .u32 p_B, .param .u32 p_D\n) {\n  .reg .pred %p<6>; .reg .u32 %r<10>; .reg .s32 %rs<4>; .reg .u64 %rd<12>; .reg .f32 %f0;\n  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;\n  ld.param.u64 %rd0, [p_inp]; ld.param.u64 %rd1, [p_inp_len]; cvta.to.global.u64 %rd0, %rd0;"
+        "  ld.param.u64 %rd2, [p_cu]; ld.param.u64 %rd3, [p_cu_len]; cvta.to.global.u64 %rd2, %rd2;\n  ld.param.u64 %rd4, [p_out]; ld.param.u64 %rd5, [p_out_len]; cvta.to.global.u64 %rd4, %rd4;\n  ld.param.u32 %r1, [p_B]; ld.param.u32 %r2, [p_D];\n  setp.eq.u32 %p0, %r2, 0; @%p0 trap;\n  cvt.u64.u32 %rd6, %r1; add.u64 %rd7, %rd6, 1; setp.lt.u64 %p0, %rd3, %rd7; @%p0 trap;\n  mul.wide.u32 %rd7, %r1, %r2; setp.lt.u64 %p0, %rd5, %rd7; @%p0 trap;"
+        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, %r0, %r4;\n  cvt.u64.u32 %rd8, %r5; setp.ge.u64 %p0, %rd8, %rd7; @%p0 bra L_END;\n  div.u32 %r6, %r5, %r2; rem.u32 %r7, %r5, %r2;\n  cvt.u64.u32 %rd9, %r6; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd2, %rd9;\n  ld.global.s32 %rs0, [%rd9]; ld.global.s32 %rs1, [%rd9 + 4];\n  mov.f32 %f0, 0f00000000;\n  setp.le.s32 %p1, %rs1, %rs0; @%p1 bra L_STORE;\n  sub.s32 %rs2, %rs1, 1; setp.lt.s32 %p2, %rs2, 0; @%p2 bra L_STORE;"
+        "  cvt.u64.u32 %rd10, %rs2; cvt.u64.u32 %rd11, %r2;\n  mul.lo.u64 %rd10, %rd10, %rd11; cvt.u64.u32 %rd11, %r7; add.u64 %rd10, %rd10, %rd11;\n  setp.ge.u64 %p3, %rd10, %rd1; @%p3 bra L_STORE;\n  shl.b64 %rd10, %rd10, 2; add.u64 %rd10, %rd0, %rd10; ld.global.f32 %f0, [%rd10];\nL_STORE:\n  shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd4, %rd8; st.global.f32 [%rd8], %f0;\nL_END: ret;\n}")))
 
   ;; PTX kernel: scatters d_out[b, d] into last token cu[b+1]-1 of pre-zeroed d_inp[tot_tok, d].
   (def sharded-jagged-unpool-last-ptx () -> str (ptx-mod (list
-        ".visible .entry alien_sharded_jagged_unpool_last_f32(" "  .param .u64 p_dout, .param .u64 p_dout_len,"
-        "  .param .u64 p_cu, .param .u64 p_cu_len," "  .param .u64 p_dinp, .param .u64 p_dinp_len,"
-        "  .param .u32 p_B, .param .u32 p_D" ") {"
-        "  .reg .pred %p<6>; .reg .u32 %r<10>; .reg .s32 %rs<4>; .reg .u64 %rd<12>; .reg .f32 %f0;"
-        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;"
-        "  ld.param.u64 %rd0, [p_dout]; ld.param.u64 %rd1, [p_dout_len]; cvta.to.global.u64 %rd0, %rd0;"
-        "  ld.param.u64 %rd2, [p_cu]; ld.param.u64 %rd3, [p_cu_len]; cvta.to.global.u64 %rd2, %rd2;"
-        "  ld.param.u64 %rd4, [p_dinp]; ld.param.u64 %rd5, [p_dinp_len]; cvta.to.global.u64 %rd4, %rd4;"
-        "  ld.param.u32 %r1, [p_B]; ld.param.u32 %r2, [p_D];" "  setp.eq.u32 %p0, %r2, 0; @%p0 trap;"
-        "  cvt.u64.u32 %rd6, %r1; add.u64 %rd7, %rd6, 1; setp.lt.u64 %p0, %rd3, %rd7; @%p0 trap;"
-        "  mul.wide.u32 %rd7, %r1, %r2; setp.lt.u64 %p0, %rd1, %rd7; @%p0 trap;"
-        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, %r0, %r4;"
-        "  cvt.u64.u32 %rd8, %r5; setp.ge.u64 %p0, %rd8, %rd7; @%p0 bra L_END;"
-        "  div.u32 %r6, %r5, %r2; rem.u32 %r7, %r5, %r2;"
-        "  cvt.u64.u32 %rd9, %r6; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd2, %rd9;"
-        "  ld.global.s32 %rs0, [%rd9]; ld.global.s32 %rs1, [%rd9 + 4];"
-        "  setp.le.s32 %p1, %rs1, %rs0; @%p1 bra L_END;"
-        "  sub.s32 %rs2, %rs1, 1; setp.lt.s32 %p2, %rs2, 0; @%p2 bra L_END;"
-        "  cvt.u64.u32 %rd10, %rs2; cvt.u64.u32 %rd11, %r2;"
-        "  mul.lo.u64 %rd10, %rd10, %rd11; cvt.u64.u32 %rd11, %r7; add.u64 %rd10, %rd10, %rd11;"
-        "  setp.ge.u64 %p3, %rd10, %rd5; @%p3 bra L_END;"
-        "  shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd0, %rd8; ld.global.f32 %f0, [%rd8];"
-        "  shl.b64 %rd10, %rd10, 2; add.u64 %rd10, %rd4, %rd10; st.global.f32 [%rd10], %f0;" "L_END: ret;" "}")))
+        ".visible .entry alien_sharded_jagged_unpool_last_f32(\n  .param .u64 p_dout, .param .u64 p_dout_len,\n  .param .u64 p_cu, .param .u64 p_cu_len,\n  .param .u64 p_dinp, .param .u64 p_dinp_len,\n  .param .u32 p_B, .param .u32 p_D\n) {\n  .reg .pred %p<6>; .reg .u32 %r<10>; .reg .s32 %rs<4>; .reg .u64 %rd<12>; .reg .f32 %f0;\n  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;\n  ld.param.u64 %rd0, [p_dout]; ld.param.u64 %rd1, [p_dout_len]; cvta.to.global.u64 %rd0, %rd0;"
+        "  ld.param.u64 %rd2, [p_cu]; ld.param.u64 %rd3, [p_cu_len]; cvta.to.global.u64 %rd2, %rd2;\n  ld.param.u64 %rd4, [p_dinp]; ld.param.u64 %rd5, [p_dinp_len]; cvta.to.global.u64 %rd4, %rd4;\n  ld.param.u32 %r1, [p_B]; ld.param.u32 %r2, [p_D];\n  setp.eq.u32 %p0, %r2, 0; @%p0 trap;\n  cvt.u64.u32 %rd6, %r1; add.u64 %rd7, %rd6, 1; setp.lt.u64 %p0, %rd3, %rd7; @%p0 trap;\n  mul.wide.u32 %rd7, %r1, %r2; setp.lt.u64 %p0, %rd1, %rd7; @%p0 trap;"
+        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, %r0, %r4;\n  cvt.u64.u32 %rd8, %r5; setp.ge.u64 %p0, %rd8, %rd7; @%p0 bra L_END;\n  div.u32 %r6, %r5, %r2; rem.u32 %r7, %r5, %r2;\n  cvt.u64.u32 %rd9, %r6; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd2, %rd9;\n  ld.global.s32 %rs0, [%rd9]; ld.global.s32 %rs1, [%rd9 + 4];\n  setp.le.s32 %p1, %rs1, %rs0; @%p1 bra L_END;\n  sub.s32 %rs2, %rs1, 1; setp.lt.s32 %p2, %rs2, 0; @%p2 bra L_END;\n  cvt.u64.u32 %rd10, %rs2; cvt.u64.u32 %rd11, %r2;"
+        "  mul.lo.u64 %rd10, %rd10, %rd11; cvt.u64.u32 %rd11, %r7; add.u64 %rd10, %rd10, %rd11;\n  setp.ge.u64 %p3, %rd10, %rd5; @%p3 bra L_END;\n  shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd0, %rd8; ld.global.f32 %f0, [%rd8];\n  shl.b64 %rd10, %rd10, 2; add.u64 %rd10, %rd4, %rd10; st.global.f32 [%rd10], %f0;\nL_END: ret;\n}")))
 
   ;; PTX kernel: resets device verdict flag[0] = 0 before gradient finite checks.
   (def sharded-guard-reset-ptx () -> str (ptx-mod (list
-        ".visible .entry alien_sharded_guard_reset(" "  .param .u64 p_flag, .param .u64 p_flag_len" ") {"
-        "  .reg .pred %p0; .reg .u32 %r0; .reg .u64 %rd<2>;"
-        "  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;"
-        "  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;" "  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;"
-        "  st.global.u32 [%rd0], 0;" "L_END: ret;" "}")))
+        ".visible .entry alien_sharded_guard_reset(\n  .param .u64 p_flag, .param .u64 p_flag_len\n) {\n  .reg .pred %p0; .reg .u32 %r0; .reg .u64 %rd<2>;\n  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;\n  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;\n  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;\n  st.global.u32 [%rd0], 0;\nL_END: ret;\n}")))
 
   ;; PTX kernel: scans an f32 or bf16 gradient buffer and atomically sets flag[0] |= 1 on NaN/Inf.
   (def sharded-guard-check-ptx ((use-bf16 bool)) -> str
     (let ((nm (if use-bf16 "alien_sharded_guard_check_bf16" "alien_sharded_guard_check_f32")))
       (ptx-mod
         (append
-          (list (cat ".visible .entry " nm "(") "  .param .u64 p_grad, .param .u64 p_grad_len,"
-            "  .param .u64 p_flag, .param .u64 p_flag_len" ") {"
-            "  .reg .pred %p<3>; .reg .u32 %r<8>; .reg .u16 %h0; .reg .u64 %rd<10>;"
-            "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;"
-            "  ld.param.u64 %rd0, [p_grad]; ld.param.u64 %rd1, [p_grad_len]; cvta.to.global.u64 %rd0, %rd0;"
-            "  ld.param.u64 %rd2, [p_flag]; ld.param.u64 %rd3, [p_flag_len]; cvta.to.global.u64 %rd2, %rd2;"
-            "  setp.lt.u64 %p0, %rd3, 1; @%p0 trap;"
-            "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;"
-            "  cvt.u64.u32 %rd4, %r2; mad.wide.u32 %rd4, %r1, %r0, %rd4; mul.wide.u32 %rd5, %r3, %r0;"
-            "  mov.u32 %r4, 0;" "L_LOOP:" "  setp.ge.u64 %p0, %rd4, %rd1; @%p0 bra L_DONE;")
+          (list (cat ".visible .entry " nm "(") "  .param .u64 p_grad, .param .u64 p_grad_len,\n  .param .u64 p_flag, .param .u64 p_flag_len\n) {\n  .reg .pred %p<3>; .reg .u32 %r<8>; .reg .u16 %h0; .reg .u64 %rd<10>;\n  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;\n  ld.param.u64 %rd0, [p_grad]; ld.param.u64 %rd1, [p_grad_len]; cvta.to.global.u64 %rd0, %rd0;\n  ld.param.u64 %rd2, [p_flag]; ld.param.u64 %rd3, [p_flag_len]; cvta.to.global.u64 %rd2, %rd2;\n  setp.lt.u64 %p0, %rd3, 1; @%p0 trap;"
+            "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n  cvt.u64.u32 %rd4, %r2; mad.wide.u32 %rd4, %r1, %r0, %rd4; mul.wide.u32 %rd5, %r3, %r0;\n  mov.u32 %r4, 0;\nL_LOOP:\n  setp.ge.u64 %p0, %rd4, %rd1; @%p0 bra L_DONE;")
           (if use-bf16
-            (list "  shl.b64 %rd6, %rd4, 1; add.u64 %rd6, %rd0, %rd6; ld.global.u16 %h0, [%rd6];"
-              "  cvt.u32.u16 %r5, %h0; and.b32 %r5, %r5, 0x7fff; setp.ge.u32 %p1, %r5, 0x7f80;"
-              "  selp.u32 %r6, 1, 0, %p1; or.b32 %r4, %r4, %r6;")
-            (list "  shl.b64 %rd6, %rd4, 2; add.u64 %rd6, %rd0, %rd6; ld.global.u32 %r5, [%rd6];"
-              "  and.b32 %r5, %r5, 0x7fffffff; setp.ge.u32 %p1, %r5, 0x7f800000;"
-              "  selp.u32 %r6, 1, 0, %p1; or.b32 %r4, %r4, %r6;"))
-          (list "  add.u64 %rd4, %rd4, %rd5; bra L_LOOP;" "L_DONE:" "  setp.eq.u32 %p2, %r4, 0; @%p2 bra L_END;"
-            "  atom.global.or.b32 %r7, [%rd2], 1;" "L_END: ret;" "}")))))
+            (list "  shl.b64 %rd6, %rd4, 1; add.u64 %rd6, %rd0, %rd6; ld.global.u16 %h0, [%rd6];\n  cvt.u32.u16 %r5, %h0; and.b32 %r5, %r5, 0x7fff; setp.ge.u32 %p1, %r5, 0x7f80;\n  selp.u32 %r6, 1, 0, %p1; or.b32 %r4, %r4, %r6;")
+            (list "  shl.b64 %rd6, %rd4, 2; add.u64 %rd6, %rd0, %rd6; ld.global.u32 %r5, [%rd6];\n  and.b32 %r5, %r5, 0x7fffffff; setp.ge.u32 %p1, %r5, 0x7f800000;\n  selp.u32 %r6, 1, 0, %p1; or.b32 %r4, %r4, %r6;"))
+          (list "  add.u64 %rd4, %rd4, %rd5; bra L_LOOP;\nL_DONE:\n  setp.eq.u32 %p2, %r4, 0; @%p2 bra L_END;\n  atom.global.or.b32 %r7, [%rd2], 1;\nL_END: ret;\n}")))))
 
   ;; PTX kernel: writes quiet NaN to buf[0] iff flag[0] != 0 so dense AllReduce propagates sparse NaN/Inf across ranks.
   (def sharded-guard-poison-ptx ((use-bf16 bool)) -> str
     (let ((nm (if use-bf16 "alien_sharded_guard_poison_bf16" "alien_sharded_guard_poison_f32")))
       (ptx-mod
-        (list (cat ".visible .entry " nm "(") "  .param .u64 p_flag, .param .u64 p_flag_len,"
-          "  .param .u64 p_buf, .param .u64 p_buf_len" ") {"
-          "  .reg .pred %p<2>; .reg .u32 %r<2>; .reg .u64 %rd<4>;"
-          "  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;"
-          "  ld.param.u64 %rd2, [p_buf]; ld.param.u64 %rd3, [p_buf_len]; cvta.to.global.u64 %rd2, %rd2;"
-          "  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;" "  setp.lt.u64 %p0, %rd3, 1; @%p0 trap;"
-          "  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;"
-          "  mov.u32 %r0, %ctaid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;"
-          "  ld.global.u32 %r1, [%rd0]; setp.eq.u32 %p1, %r1, 0; @%p1 bra L_END;"
-          (if use-bf16 "  st.global.u16 [%rd2], 0x7fc0;" "  st.global.u32 [%rd2], 0x7fc00000;") "L_END: ret;"
-          "}"))))
+        (list (cat ".visible .entry " nm "(") "  .param .u64 p_flag, .param .u64 p_flag_len,\n  .param .u64 p_buf, .param .u64 p_buf_len\n) {\n  .reg .pred %p<2>; .reg .u32 %r<2>; .reg .u64 %rd<4>;\n  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;\n  ld.param.u64 %rd2, [p_buf]; ld.param.u64 %rd3, [p_buf_len]; cvta.to.global.u64 %rd2, %rd2;\n  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;\n  setp.lt.u64 %p0, %rd3, 1; @%p0 trap;\n  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;"
+          "  mov.u32 %r0, %ctaid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;\n  ld.global.u32 %r1, [%rd0]; setp.eq.u32 %p1, %r1, 0; @%p1 bra L_END;"
+          (if use-bf16 "  st.global.u16 [%rd2], 0x7fc0;" "  st.global.u32 [%rd2], 0x7fc00000;") "L_END: ret;\n}"))))
 
   ;; PTX kernel: updates applied/skipped counters and advances Adam step_buf only when flag[0] == 0.
   (def sharded-guard-finalize-ptx () -> str (ptx-mod (list
-        ".visible .entry alien_sharded_guard_finalize(" "  .param .u64 p_flag, .param .u64 p_flag_len,"
-        "  .param .u64 p_ctr, .param .u64 p_ctr_len," "  .param .u64 p_step, .param .u64 p_step_len,"
-        "  .param .f32 p_beta1, .param .f32 p_beta2" ") {"
-        "  .reg .pred %p<2>; .reg .u32 %r<3>; .reg .u64 %rd<6>; .reg .f32 %f<6>;"
-        "  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;"
-        "  ld.param.u64 %rd2, [p_ctr]; ld.param.u64 %rd3, [p_ctr_len]; cvta.to.global.u64 %rd2, %rd2;"
-        "  ld.param.u64 %rd4, [p_step]; ld.param.u64 %rd5, [p_step_len]; cvta.to.global.u64 %rd4, %rd4;"
-        "  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;" "  setp.lt.u64 %p0, %rd3, 4; @%p0 trap;"
-        "  setp.lt.u64 %p0, %rd5, 4; @%p0 trap;" "  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;"
-        "  ld.global.u32 %r1, [%rd0]; setp.ne.u32 %p1, %r1, 0; @%p1 bra L_SKIP;"
-        "  ld.global.u32 %r2, [%rd2 + 8]; add.u32 %r2, %r2, 1; st.global.u32 [%rd2 + 8], %r2;"
-        "  ld.param.f32 %f0, [p_beta1]; ld.param.f32 %f1, [p_beta2];"
-        "  ld.global.f32 %f2, [%rd4 + 8]; ld.global.f32 %f3, [%rd4 + 12];"
-        "  mul.ftz.f32 %f2, %f2, %f0; mul.ftz.f32 %f3, %f3, %f1;" "  sub.f32 %f4, 1.0, %f2; sub.f32 %f5, 1.0, %f3;"
-        "  st.global.f32 [%rd4], %f4; st.global.f32 [%rd4 + 4], %f5;"
-        "  st.global.f32 [%rd4 + 8], %f2; st.global.f32 [%rd4 + 12], %f3; bra L_END;" "L_SKIP:"
-        "  ld.global.u32 %r2, [%rd2 + 12]; add.u32 %r2, %r2, 1; st.global.u32 [%rd2 + 12], %r2;" "L_END: ret;"
-        "}")))
+        ".visible .entry alien_sharded_guard_finalize(\n  .param .u64 p_flag, .param .u64 p_flag_len,\n  .param .u64 p_ctr, .param .u64 p_ctr_len,\n  .param .u64 p_step, .param .u64 p_step_len,\n  .param .f32 p_beta1, .param .f32 p_beta2\n) {\n  .reg .pred %p<2>; .reg .u32 %r<3>; .reg .u64 %rd<6>; .reg .f32 %f<6>;\n  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;\n  ld.param.u64 %rd2, [p_ctr]; ld.param.u64 %rd3, [p_ctr_len]; cvta.to.global.u64 %rd2, %rd2;"
+        "  ld.param.u64 %rd4, [p_step]; ld.param.u64 %rd5, [p_step_len]; cvta.to.global.u64 %rd4, %rd4;\n  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;\n  setp.lt.u64 %p0, %rd3, 4; @%p0 trap;\n  setp.lt.u64 %p0, %rd5, 4; @%p0 trap;\n  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_END;\n  ld.global.u32 %r1, [%rd0]; setp.ne.u32 %p1, %r1, 0; @%p1 bra L_SKIP;\n  ld.global.u32 %r2, [%rd2 + 8]; add.u32 %r2, %r2, 1; st.global.u32 [%rd2 + 8], %r2;\n  ld.param.f32 %f0, [p_beta1]; ld.param.f32 %f1, [p_beta2];"
+        "  ld.global.f32 %f2, [%rd4 + 8]; ld.global.f32 %f3, [%rd4 + 12];\n  mul.ftz.f32 %f2, %f2, %f0; mul.ftz.f32 %f3, %f3, %f1;\n  sub.f32 %f4, 1.0, %f2; sub.f32 %f5, 1.0, %f3;\n  st.global.f32 [%rd4], %f4; st.global.f32 [%rd4 + 4], %f5;\n  st.global.f32 [%rd4 + 8], %f2; st.global.f32 [%rd4 + 12], %f3; bra L_END;\nL_SKIP:\n  ld.global.u32 %r2, [%rd2 + 12]; add.u32 %r2, %r2, 1; st.global.u32 [%rd2 + 12], %r2;\nL_END: ret;\n}")))
 
   ;; PTX kernel: zeroes a sparse gradient buffer (f32 or bf16) iff flag[0] != 0 so tbe_bwd is a no-op.
   (def sharded-guard-zero-ptx ((use-bf16 bool)) -> str
     (let ((nm (if use-bf16 "alien_sharded_guard_zero_bf16" "alien_sharded_guard_zero_f32")))
       (ptx-mod
         (append
-          (list (cat ".visible .entry " nm "(") "  .param .u64 p_flag, .param .u64 p_flag_len,"
-            "  .param .u64 p_buf, .param .u64 p_buf_len" ") {"
-            "  .reg .pred %p<2>; .reg .u32 %r<5>; .reg .u64 %rd<8>;"
-            "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;"
-            "  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;"
-            "  ld.param.u64 %rd2, [p_buf]; ld.param.u64 %rd3, [p_buf_len]; cvta.to.global.u64 %rd2, %rd2;"
-            "  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;"
-            "  ld.global.u32 %r4, [%rd0]; setp.eq.u32 %p0, %r4, 0; @%p0 bra L_END;"
-            "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;"
-            "  cvt.u64.u32 %rd4, %r2; mad.wide.u32 %rd4, %r1, %r0, %rd4; mul.wide.u32 %rd5, %r3, %r0;" "L_LOOP:"
-            "  setp.ge.u64 %p0, %rd4, %rd3; @%p0 bra L_END;")
+          (list (cat ".visible .entry " nm "(") "  .param .u64 p_flag, .param .u64 p_flag_len,\n  .param .u64 p_buf, .param .u64 p_buf_len\n) {\n  .reg .pred %p<2>; .reg .u32 %r<5>; .reg .u64 %rd<8>;\n  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;\n  ld.param.u64 %rd0, [p_flag]; ld.param.u64 %rd1, [p_flag_len]; cvta.to.global.u64 %rd0, %rd0;\n  ld.param.u64 %rd2, [p_buf]; ld.param.u64 %rd3, [p_buf_len]; cvta.to.global.u64 %rd2, %rd2;\n  setp.lt.u64 %p0, %rd1, 1; @%p0 trap;"
+            "  ld.global.u32 %r4, [%rd0]; setp.eq.u32 %p0, %r4, 0; @%p0 bra L_END;\n  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n  cvt.u64.u32 %rd4, %r2; mad.wide.u32 %rd4, %r1, %r0, %rd4; mul.wide.u32 %rd5, %r3, %r0;\nL_LOOP:\n  setp.ge.u64 %p0, %rd4, %rd3; @%p0 bra L_END;")
           (if use-bf16 (list "  shl.b64 %rd6, %rd4, 1; add.u64 %rd6, %rd2, %rd6; st.global.u16 [%rd6], 0;")
             (list "  shl.b64 %rd6, %rd4, 2; add.u64 %rd6, %rd2, %rd6; st.global.u32 [%rd6], 0;"))
           (list "  add.u64 %rd4, %rd4, %rd5; bra L_LOOP;" "L_END: ret;" "}")))))
@@ -303,23 +216,9 @@
   ;; PTX kernel: guarded coupled-L2 Adam step (f32 or bf16 with fused bf16 mirror writeback).
   ;; Shared Adam math body for guarded f32 and bf16 update kernels.
   (def- guard-adam-math-lines () -> (list str) (list
-      "  add.u64 %rd10, %rd2, %rd7; ld.global.f32 %f9, [%rd10];"
-      "  add.u64 %rd11, %rd3, %rd7; ld.global.f32 %f10, [%rd11];" "  fma.rn.f32 %f8, %f4, %f7, %f8;"
-      "  neg.f32 %f12, %f1; fma.rn.f32 %f12, %f12, %f8, %f8; fma.rn.f32 %f9, %f1, %f9, %f12;"
-      "  mul.f32 %f14, %f8, %f8; setp.eq.f32 %p2, %f14, 0f7f800000; @%p2 bra L_SCALE_SQ;"
-      "  neg.f32 %f13, %f2; fma.rn.f32 %f13, %f13, %f14, %f14; bra L_ADD_VAR;" "L_SCALE_SQ:"
-      "  sub.f32 %f13, 1.0, %f2; mul.f32 %f13, %f13, %f8; mul.f32 %f13, %f13, %f8;" "L_ADD_VAR:"
-      "  fma.rn.f32 %f10, %f2, %f10, %f13;" "  st.global.f32 [%rd10], %f9; st.global.f32 [%rd11], %f10;"
-      "  div.rn.f32 %f15, %f0, %f5; mul.f32 %f15, %f15, %f9;"
-      "  sqrt.rn.f32 %f16, %f10; div.rn.f32 %f16, %f16, %f6; add.f32 %f16, %f16, %f3;"
-      "  abs.f32 %f14, %f15; setp.ge.f32 %p0, %f14, 0f00800000;"
-      "  setp.lt.and.f32 %p0, %f14, 0f7f800000, %p0; setp.eq.f32 %p1, %f9, 0.0; setp.eq.f32 %p2, %f0, 0.0;"
-      "  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @!%p0 bra L_WIDE;"
-      "  div.rn.f32 %f17, %f15, %f16; sub.f32 %f7, %f7, %f17; bra L_STORE;" "L_WIDE:"
-      "  cvt.f64.f32 %d0, %f0; cvt.f64.f32 %d1, %f5; cvt.f64.f32 %d2, %f9; cvt.f64.f32 %d3, %f16;"
-      "  mul.f64 %d0, %d0, %d2; mul.f64 %d1, %d1, %d3; div.rn.f64 %d0, %d0, %d1;"
-      "  cvt.f64.f32 %d3, %f7; sub.f64 %d3, %d3, %d0; cvt.rn.f32.f64 %f7, %d3;" "L_STORE:"
-      "  st.global.f32 [%rd8], %f7;"))
+      "  add.u64 %rd10, %rd2, %rd7; ld.global.f32 %f9, [%rd10];\n  add.u64 %rd11, %rd3, %rd7; ld.global.f32 %f10, [%rd11];\n  fma.rn.f32 %f8, %f4, %f7, %f8;\n  neg.f32 %f12, %f1; fma.rn.f32 %f12, %f12, %f8, %f8; fma.rn.f32 %f9, %f1, %f9, %f12;\n  mul.f32 %f14, %f8, %f8; setp.eq.f32 %p2, %f14, 0f7f800000; @%p2 bra L_SCALE_SQ;\n  neg.f32 %f13, %f2; fma.rn.f32 %f13, %f13, %f14, %f14; bra L_ADD_VAR;\nL_SCALE_SQ:\n  sub.f32 %f13, 1.0, %f2; mul.f32 %f13, %f13, %f8; mul.f32 %f13, %f13, %f8;\nL_ADD_VAR:"
+      "  fma.rn.f32 %f10, %f2, %f10, %f13;\n  st.global.f32 [%rd10], %f9; st.global.f32 [%rd11], %f10;\n  div.rn.f32 %f15, %f0, %f5; mul.f32 %f15, %f15, %f9;\n  sqrt.rn.f32 %f16, %f10; div.rn.f32 %f16, %f16, %f6; add.f32 %f16, %f16, %f3;\n  abs.f32 %f14, %f15; setp.ge.f32 %p0, %f14, 0f00800000;\n  setp.lt.and.f32 %p0, %f14, 0f7f800000, %p0; setp.eq.f32 %p1, %f9, 0.0; setp.eq.f32 %p2, %f0, 0.0;\n  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @!%p0 bra L_WIDE;"
+      "  div.rn.f32 %f17, %f15, %f16; sub.f32 %f7, %f7, %f17; bra L_STORE;\nL_WIDE:\n  cvt.f64.f32 %d0, %f0; cvt.f64.f32 %d1, %f5; cvt.f64.f32 %d2, %f9; cvt.f64.f32 %d3, %f16;\n  mul.f64 %d0, %d0, %d2; mul.f64 %d1, %d1, %d3; div.rn.f64 %d0, %d0, %d1;\n  cvt.f64.f32 %d3, %f7; sub.f64 %d3, %d3, %d0; cvt.rn.f32.f64 %f7, %d3;\nL_STORE:\n  st.global.f32 [%rd8], %f7;"))
 
   ;; Returns PTX for guarded fused AdamW (bf16 shadow or pure f32) skipping update when flag != 0.
   (def sharded-guard-adam-ptx ((use-bf16 bool)) -> str
