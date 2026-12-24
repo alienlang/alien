@@ -61,20 +61,16 @@
              (eq ty 'bool))))
 
   ;; Returns t iff ty is a signed integer scalar type symbol.
-  (def signed-int-ty-p ((ty sym)) -> bool
-    (or (eq ty 'i32) (eq ty 'i64)))
+  (def signed-int-ty-p ((ty sym)) -> bool (or (eq ty 'i32) (eq ty 'i64)))
 
   ;; Returns t iff ty is an unsigned integer scalar type symbol.
-  (def unsigned-int-ty-p ((ty sym)) -> bool
-    (or (eq ty 'u32) (eq ty 'u64)))
+  (def unsigned-int-ty-p ((ty sym)) -> bool (or (eq ty 'u32) (eq ty 'u64)))
 
   ;; Returns t iff ty is an integer scalar type symbol (signed or unsigned).
-  (def int-ty-p ((ty sym)) -> bool
-    (or (signed-int-ty-p ty) (unsigned-int-ty-p ty)))
+  (def int-ty-p ((ty sym)) -> bool (or (signed-int-ty-p ty) (unsigned-int-ty-p ty)))
 
   ;; Returns t iff ty is a floating-point scalar type symbol.
-  (def float-ty-p ((ty sym)) -> bool
-    (or (eq ty 'f32) (eq ty 'f64)))
+  (def float-ty-p ((ty sym)) -> bool (or (eq ty 'f32) (eq ty 'f64)))
 
   ;; Returns t iff ty is a valid GIR v2 scalar, packed, MMA, FP8, or bit type symbol.
   (def v2-ty-p ((ty any)) -> bool
@@ -142,37 +138,25 @@
   ;; Kernel parameter, shared memory, and kernel IR structs
   ;; ---------------------------------------------------------------------------
 
-  (struct GirParam
-    (name str)
-    (kind sym)
-    (elem-ty sym))
+  ;; Named scalar or slice argument and its element type.
+  (struct GirParam (name str) (kind sym) (elem-ty sym))
 
-  (struct GirSmem
-    (name str)
-    (elem-ty sym)
-    (count i64))
+  ;; Statically sized shared array, counted in elements.
+  (struct GirSmem (name str) (elem-ty sym) (count i64))
 
-  (struct GirKernel
-    (name str)
-    (params (list any))
-    (bx i64)
-    (by i64)
-    (bz i64)
-    (smem (list any))
-    (aliases (list (pair str str)))
-    (checked bool)
-    (body (list any)))
+  ;; Kernel signature, launch dimensions, storage, alias contracts and statements.
+  (struct GirKernel (name str) (params (list any)) (bx i64) (by i64) (bz i64) (smem (list any))
+                    (aliases (list (pair str str))) (checked bool) (body (list any)))
 
   ;; Returns the total number of threads per block (bx * by * bz) for kernel k.
-  (def gir-block-size ((k GirKernel)) -> i64
-    (fx* (fx* (girkernel-bx k) (girkernel-by k)) (girkernel-bz k)))
+  (def gir-block-size ((k GirKernel)) -> i64 (fx* (fx* (girkernel-bx k) (girkernel-by k)) (girkernel-bz k)))
 
   ;; Rounds a shared memory byte offset up to the 8-byte boundary every emitted
   ;; `.shared .align 8` array starts at, matching the ptxas layout.
-  (def smem-align8 ((off i64)) -> i64
-    (fxand (fx+ off 7) -8))
+  (def smem-align8 ((off i64)) -> i64 (fxand (fx+ off 7) -8))
 
   ;; Accumulates the padded shared memory end offset, or -1 for an invalid layout.
+  ;; @opt-hot
   (def- smem-bytes-loop ((xs (list any)) (acc i64)) -> i64
     (if (null xs)
       acc
@@ -187,8 +171,7 @@
               (smem-bytes-loop (cdr xs) end)))))))
 
   ;; Returns the aligned `.shared` layout size, or -1 for invalid counts or overflow.
-  (def gir-smem-bytes ((k GirKernel)) -> i64
-    (smem-bytes-loop (girkernel-smem k) 0))
+  (def gir-smem-bytes ((k GirKernel)) -> i64 (smem-bytes-loop (girkernel-smem k) 0))
 
   ;; Searches a parameter list for a GirParam matching name, returning it or nil.
   (def- find-param-loop ((ps (list any)) (name str)) -> any
@@ -200,8 +183,7 @@
           (find-param-loop (cdr ps) name)))))
 
   ;; Returns the GirParam named name in kernel k, or nil if not found.
-  (def gir-find-param ((k GirKernel) (name str)) -> any
-    (find-param-loop (girkernel-params k) name))
+  (def gir-find-param ((k GirKernel) (name str)) -> any (find-param-loop (girkernel-params k) name))
 
   ;; Searches a shared memory list for a GirSmem matching name, returning it or nil.
   (def- find-smem-loop ((ss (list any)) (name str)) -> any
@@ -213,68 +195,53 @@
           (find-smem-loop (cdr ss) name)))))
 
   ;; Returns the GirSmem named name in kernel k, or nil if not found.
-  (def gir-find-smem ((k GirKernel) (name str)) -> any
-    (find-smem-loop (girkernel-smem k) name))
+  (def gir-find-smem ((k GirKernel) (name str)) -> any (find-smem-loop (girkernel-smem k) name))
 
   ;; Returns a copy of kernel k with its body replaced by new-body.
-  (def gir-with-body ((k GirKernel) (new-body (list any))) -> GirKernel
-    (girkernel-with-body k new-body))
+  (def gir-with-body ((k GirKernel) (new-body (list any))) -> GirKernel (girkernel-with-body k new-body))
 
   ;; Returns a copy of kernel k with its checked flag replaced by checked.
-  (def gir-with-checked ((k GirKernel) (checked bool)) -> GirKernel
-    (girkernel-with-checked k checked))
+  (def gir-with-checked ((k GirKernel) (checked bool)) -> GirKernel (girkernel-with-checked k checked))
 
   ;; ---------------------------------------------------------------------------
   ;; Expression constructors and accessors
   ;; ---------------------------------------------------------------------------
 
   ;; Constructs a typed scalar literal expression node.
-  (def e-lit ((ty sym) (val any)) -> (list any)
-    (list 'e-lit ty val))
+  (def e-lit ((ty sym) (val any)) -> (list any) (list 'e-lit ty val))
 
   ;; Constructs a typed variable reference expression node.
-  (def e-var ((ty sym) (name str)) -> (list any)
-    (list 'e-var ty name))
+  (def e-var ((ty sym) (name str)) -> (list any) (list 'e-var ty name))
 
   ;; Constructs an i32 SIMT coordinate expression node.
-  (def e-coord ((which sym)) -> (list any)
-    (list 'e-coord 'i32 which))
+  (def e-coord ((which sym)) -> (list any) (list 'e-coord 'i32 which))
 
   ;; Constructs an i64 global slice length expression node.
-  (def e-slice-len ((sname str)) -> (list any)
-    (list 'e-slice-len 'i64 sname))
+  (def e-slice-len ((sname str)) -> (list any) (list 'e-slice-len 'i64 sname))
 
   ;; Constructs a typed unary operator expression node.
-  (def e-unop ((ty sym) (op sym) (a any)) -> (list any)
-    (list 'e-unop ty op a))
+  (def e-unop ((ty sym) (op sym) (a any)) -> (list any) (list 'e-unop ty op a))
 
   ;; Constructs a typed binary operator expression node.
-  (def e-binop ((ty sym) (op sym) (a any) (b any)) -> (list any)
-    (list 'e-binop ty op a b))
+  (def e-binop ((ty sym) (op sym) (a any) (b any)) -> (list any) (list 'e-binop ty op a b))
 
   ;; Constructs a typed fused multiply-add expression node (a * b + c).
-  (def e-fma ((ty sym) (a any) (b any) (c any)) -> (list any)
-    (list 'e-fma ty a b c))
+  (def e-fma ((ty sym) (a any) (b any) (c any)) -> (list any) (list 'e-fma ty a b c))
 
   ;; Constructs a typed scalar cast expression node from src-ty to ty.
-  (def e-cast ((ty sym) (src-ty sym) (a any)) -> (list any)
-    (list 'e-cast ty src-ty a))
+  (def e-cast ((ty sym) (src-ty sym) (a any)) -> (list any) (list 'e-cast ty src-ty a))
 
   ;; Constructs a typed branchless select expression node.
-  (def e-select ((ty sym) (cond-e any) (t-e any) (f-e any)) -> (list any)
-    (list 'e-select ty cond-e t-e f-e))
+  (def e-select ((ty sym) (cond-e any) (t-e any) (f-e any)) -> (list any) (list 'e-select ty cond-e t-e f-e))
 
   ;; Constructs a typed global slice pointer-alignment check expression node (align in {4, 8, 16}).
-  (def e-slice-aligned ((sname str) (align i64)) -> (list any)
-    (list 'e-slice-aligned 'bool sname align))
+  (def e-slice-aligned ((sname str) (align i64)) -> (list any) (list 'e-slice-aligned 'bool sname align))
 
   ;; Returns t iff align is a valid power-of-two byte alignment for e-slice-aligned.
-  (def vec-align-ok-p ((align any)) -> bool
-    (and (fixnump align) (or (fx= align 4) (fx= align 8) (fx= align 16))))
+  (def vec-align-ok-p ((align any)) -> bool (and (fixnump align) (or (fx= align 4) (fx= align 8) (fx= align 16))))
 
   ;; Returns t iff w is a valid vector width (2 or 4 32-bit words) for global vector load/store.
-  (def vec-width-ok-p ((w any)) -> bool
-    (and (fixnump w) (or (fx= w 2) (fx= w 4))))
+  (def vec-width-ok-p ((w any)) -> bool (and (fixnump w) (or (fx= w 2) (fx= w 4))))
 
   ;; Returns t iff (slice elem-ty, register val-ty) is legal for global vector load/store.
   (def vec-slice-ty-ok-p ((elem-ty sym) (val-ty sym)) -> bool
@@ -284,52 +251,41 @@
         (and (eq elem-ty 'i32) (eq val-ty 'i32))))
 
   ;; Constructs a typed global slice load expression node.
-  (def e-load-global ((ty sym) (sname str) (idx-e any)) -> (list any)
-    (list 'e-load-global ty sname idx-e))
+  (def e-load-global ((ty sym) (sname str) (idx-e any)) -> (list any) (list 'e-load-global ty sname idx-e))
 
   ;; Constructs a typed shared memory load expression node.
-  (def e-load-shared ((ty sym) (aname str) (idx-e any)) -> (list any)
-    (list 'e-load-shared ty aname idx-e))
+  (def e-load-shared ((ty sym) (aname str) (idx-e any)) -> (list any) (list 'e-load-shared ty aname idx-e))
 
   ;; Constructs a typed warp shuffle-down expression node.
-  (def e-shfl-down ((ty sym) (val-e any) (delta-e any)) -> (list any)
-    (list 'e-shfl-down ty val-e delta-e))
+  (def e-shfl-down ((ty sym) (val-e any) (delta-e any)) -> (list any) (list 'e-shfl-down ty val-e delta-e))
 
   ;; Constructs a typed warp shuffle-xor expression node.
-  (def e-shfl-xor ((ty sym) (val-e any) (mask-e any)) -> (list any)
-    (list 'e-shfl-xor ty val-e mask-e))
+  (def e-shfl-xor ((ty sym) (val-e any) (mask-e any)) -> (list any) (list 'e-shfl-xor ty val-e mask-e))
 
   ;; Constructs a typed global atomic-add expression node returning the old value.
-  (def e-atomic-add ((ty sym) (sname str) (idx-e any) (val-e any)) -> (list any)
-    (list 'e-atomic-add ty sname idx-e val-e))
+  (def e-atomic-add ((ty sym) (sname str) (idx-e any) (val-e any)) -> (list any) (list 'e-atomic-add ty sname idx-e val-e))
 
   ;; Constructs a GIR v2 warp-synchronized shuffle expression node.
   (def e-shfl-sync ((ty sym) (mode sym) (mask-e any) (val-e any) (offset-e any) (clamp-e any)) -> (list any)
     (list 'e-shfl-sync ty mode mask-e val-e offset-e clamp-e))
 
   ;; Constructs a GIR v2 warp-synchronized predicate vote expression node.
-  (def e-vote-sync ((ty sym) (mode sym) (mask-e any) (pred-e any)) -> (list any)
-    (list 'e-vote-sync ty mode mask-e pred-e))
+  (def e-vote-sync ((ty sym) (mode sym) (mask-e any) (pred-e any)) -> (list any) (list 'e-vote-sync ty mode mask-e pred-e))
 
   ;; Constructs a GIR v2 warp-synchronized reduction expression node.
-  (def e-redux-sync ((ty sym) (op sym) (mask-e any) (val-e any)) -> (list any)
-    (list 'e-redux-sync ty op mask-e val-e))
+  (def e-redux-sync ((ty sym) (op sym) (mask-e any) (val-e any)) -> (list any) (list 'e-redux-sync ty op mask-e val-e))
 
   ;; Constructs a constant-indexed read from an unrolled register array.
-  (def e-reg-array-get ((ty sym) (name str) (idx-e any)) -> (list any)
-    (list 'e-reg-array-get ty name idx-e))
+  (def e-reg-array-get ((ty sym) (name str) (idx-e any)) -> (list any) (list 'e-reg-array-get ty name idx-e))
 
   ;; Constructs a packed sm_89+ FP8 pair conversion expression node.
-  (def e-cvt-fp8x2 ((ty sym) (op sym) (a-e any) (b-e any)) -> (list any)
-    (list 'e-cvt-fp8x2 ty op a-e b-e))
+  (def e-cvt-fp8x2 ((ty sym) (op sym) (a-e any) (b-e any)) -> (list any) (list 'e-cvt-fp8x2 ty op a-e b-e))
 
   ;; Constructs the legacy FP4 decode expression, whose single result is lane zero.
-  (def e-e2m1-decode4 ((ty sym) (packed-u32-e any)) -> (list any)
-    (list 'e-e2m1-decode4 ty packed-u32-e))
+  (def e-e2m1-decode4 ((ty sym) (packed-u32-e any)) -> (list any) (list 'e-e2m1-decode4 ty packed-u32-e))
 
   ;; Extracts one of four FP4 E2M1 nibbles as f32, starting from the least significant nibble.
-  (def e-e2m1-decode4-lane ((packed any) (lane i64)) -> any
-    (list 'e-e2m1-decode4-lane 'f32 packed lane))
+  (def e-e2m1-decode4-lane ((packed any) (lane i64)) -> any (list 'e-e2m1-decode4-lane 'f32 packed lane))
 
   ;; Constructs a scoped/ordered global memory load expression node.
   (def e-ld-mem ((ty sym) (order sym) (scope sym) (slice-name str) (idx-e any)) -> (list any)
@@ -344,8 +300,7 @@
     (list 'e-wgmma-desc 'u64 smem-name byte-off-e lbo sbo swizzle))
 
   ;; Constructs a Hopper elect.sync predicate expression electing one active lane in mask-e.
-  (def e-elect-sync ((mask-e any)) -> (list any)
-    (list 'e-elect-sync 'bool mask-e))
+  (def e-elect-sync ((mask-e any)) -> (list any) (list 'e-elect-sync 'bool mask-e))
 
   ;; Constructs a Hopper mapa.shared::cluster.u32 expression mapping a declared CTA smem symbol+byte-offset to a peer CTA rank.
   (def e-mapa-cluster ((smem-name str) (off-e any) (cta-rank-e any)) -> (list any)
@@ -356,12 +311,10 @@
     (or (eq tag 'e-wgmma-desc) (eq tag 'e-elect-sync) (eq tag 'e-mapa-cluster)))
 
   ;; Returns the leading tag symbol of an IR expression node.
-  (def expr-tag ((e any)) -> sym
-    (car e))
+  (def expr-tag ((e any)) -> sym (car e))
 
   ;; Returns the result scalar type symbol of an IR expression node.
-  (def expr-ty ((e any)) -> sym
-    (cadr e))
+  (def expr-ty ((e any)) -> sym (cadr e))
 
   ;; Returns t iff expr e is pure and non-trapping (no loads, atomics, div/rem/div-ceil, float->int casts, or warp shuffles).
   (def expr-pure-non-trapping-p ((e any)) -> bool
@@ -401,12 +354,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Constructs a local variable binding statement node.
-  (def s-let ((name str) (ty sym) (init-e any)) -> (list any)
-    (list 's-let name ty init-e))
+  (def s-let ((name str) (ty sym) (init-e any)) -> (list any) (list 's-let name ty init-e))
 
   ;; Constructs a local variable assignment statement node.
-  (def s-set ((name str) (ty sym) (val-e any)) -> (list any)
-    (list 's-set name ty val-e))
+  (def s-set ((name str) (ty sym) (val-e any)) -> (list any) (list 's-set name ty val-e))
 
   ;; Constructs a global slice store statement node.
   (def s-store-global ((sname str) (ty sym) (idx-e any) (val-e any)) -> (list any)
@@ -433,20 +384,17 @@
     (list 's-cp-async smem-name ty smem-idx-e gmem-name gmem-idx-e))
 
   ;; Constructs a cp.async.commit_group statement node.
-  (def s-cp-async-commit () -> (list any)
-    (list 's-cp-async-commit))
+  (def s-cp-async-commit () -> (list any) (list 's-cp-async-commit))
 
   ;; Constructs a cp.async.wait_group statement node with pending group count n.
-  (def s-cp-async-wait ((n i64)) -> (list any)
-    (list 's-cp-async-wait n))
+  (def s-cp-async-wait ((n i64)) -> (list any) (list 's-cp-async-wait n))
 
   ;; Constructs a warp-level Tensor Core MMA m16n8k16 bf16->f32 statement node.
   (def s-mma-m16n8k16 ((a-es (list any)) (b-es (list any)) (c-es (list any)) (d-vars (list str))) -> (list any)
     (list 's-mma-m16n8k16 a-es b-es c-es d-vars))
 
   ;; Decodes one packed FP4 word into four existing f32 locals in low-to-high nibble order.
-  (def s-e2m1-decode4 ((d0 str) (d1 str) (d2 str) (d3 str) (packed any)) -> any
-    (list 's-e2m1-decode4 d0 d1 d2 d3 packed))
+  (def s-e2m1-decode4 ((d0 str) (d1 str) (d2 str) (d3 str) (packed any)) -> any (list 's-e2m1-decode4 d0 d1 d2 d3 packed))
 
   ;; Identifies statements that require the Hopper sm_90a code generation path.
   (def gir-sm90a-stmt-tag-p ((tag sym)) -> bool
@@ -567,32 +515,27 @@
     (list 's-cp-async-v2 cache-op byte-width smem-name smem-idx-e gmem-name gmem-idx-e))
 
   ;; Constructs a cp.async.wait_all statement node draining all committed async copy groups.
-  (def s-cp-async-wait-all () -> (list any)
-    (list 's-cp-async-wait-all))
+  (def s-cp-async-wait-all () -> (list any) (list 's-cp-async-wait-all))
 
   ;; Declares an unrolled scalar register array (zero .local backing).
-  (def s-reg-array ((name str) (elem-ty sym) (count i64)) -> (list any)
-    (list 's-reg-array name elem-ty count))
+  (def s-reg-array ((name str) (elem-ty sym) (count i64)) -> (list any) (list 's-reg-array name elem-ty count))
 
   ;; Constructs a constant-indexed write to an unrolled register array.
   (def s-reg-array-set ((name str) (ty sym) (idx-e any) (val-e any)) -> (list any)
     (list 's-reg-array-set name ty idx-e val-e))
 
   ;; Declares an aligned dynamic external shared-memory buffer (.extern .shared .align).
-  (def s-extern-smem ((align i64) (name str)) -> (list any)
-    (list 's-extern-smem align name))
+  (def s-extern-smem ((align i64) (name str)) -> (list any) (list 's-extern-smem align name))
 
   ;; Constructs a scoped/ordered global memory store statement node.
   (def s-st-mem ((order sym) (scope sym) (ty sym) (slice-name str) (idx-e any) (val-e any)) -> (list any)
     (list 's-st-mem order scope ty slice-name idx-e val-e))
 
   ;; Constructs a scoped memory ordering fence statement node.
-  (def s-fence-mem ((order sym) (scope sym)) -> (list any)
-    (list 's-fence-mem order scope))
+  (def s-fence-mem ((order sym) (scope sym)) -> (list any) (list 's-fence-mem order scope))
 
   ;; Constructs a block-level barrier synchronization statement node.
-  (def s-sync () -> (list any)
-    (list 's-sync))
+  (def s-sync () -> (list any) (list 's-sync))
 
   ;; Constructs a conditional branch statement node with uniformity annotation.
   (def s-if ((cond-e any) (then-stmts (list any)) (else-stmts (list any)) (uniform-p bool)) -> (list any)
@@ -603,12 +546,10 @@
     (list 's-while cond-e body-stmts uniform-p))
 
   ;; Constructs an early kernel return statement node.
-  (def s-return () -> (list any)
-    (list 's-return))
+  (def s-return () -> (list any) (list 's-return))
 
   ;; Returns the leading tag symbol of an IR statement node.
-  (def stmt-tag ((s any)) -> sym
-    (car s))
+  (def stmt-tag ((s any)) -> sym (car s))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical S-expression printer
@@ -696,19 +637,20 @@
             (cat "(atomic-add:" (str ty) " " (nth 2 e) " " (fmt-expr (nth 3 e)) " " (fmt-expr (nth 4 e)) ")"))
           (t (fmt-expr-v2 tag ty e))))))
 
-  ;; Builds an indentation string of n spaces.
-  (def- make-indent ((n i64) (acc str)) -> str
-    (let ((pad64 "                                                                "))
-      (cond
-        ((fx<= n 0) acc)
-        ((fx<= n 64) (if (fx= (len acc) 0) (sub pad64 0 n) (cat acc (sub pad64 0 n))))
-        (t (make-indent (fx- n 64) (cat acc pad64))))))
-
-  ;; Formats a list of IR statements joined by newlines at the given indentation depth.
-  (def- fmt-stmts ((ss (list any)) (indent i64) (acc (list str))) -> str
-    (if (null ss)
-      (string-join (reverse acc) "\n")
-      (fmt-stmts (cdr ss) indent (cons (fmt-stmt (car ss) indent) acc))))
+  ;; Accumulate reversed chunks across nested blocks. Share the newline and indentation
+  ;; prefix between siblings and close each control node without recopying its body.
+  ;; @opt-hot
+  (def- fmt-stmts ((ss (list any)) (pad str) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (let* ((s (car ss)) (tag (stmt-tag s)) (branch (eq tag 's-if)))
+        (if (or branch (eq tag 's-while))
+          (let* ((child (cat pad "  ")) (alt (if branch (nth 3 s) nil))
+                 (unif (if (nth (if branch 4 3) s) ":uniform" ":divergent"))
+                 (hdr (cat pad (if branch "(if " "(while ") unif " " (fmt-expr (nth 1 s))))
+                 (body (fmt-stmts (nth 2 s) child (cons hdr acc)))
+                 (both (if (null alt) body (fmt-stmts alt child (cons (cat child ":else") body)))))
+            (fmt-stmts (cdr ss) pad (cons ")" both)))
+          (fmt-stmts (cdr ss) pad (cons (fmt-stmt tag s pad) acc))))))
 
   ;; Formats a list of IR expressions separated by spaces.
   (def- fmt-expr-list ((es (list any)) (acc (list str))) -> str
@@ -792,11 +734,9 @@
       ((eq tag 's-sm90a-hints) (cat pad "(sm90a-hints " (str (nth 1 s)) " " (str (nth 2 s)) ")"))
       (t (fmt-stmt-v2 tag s pad))))
 
-  ;; Formats a single IR statement node at the given indentation depth.
-  (def- fmt-stmt ((s any) (indent i64)) -> str
-    (let ((pad (make-indent indent ""))
-          (tag (stmt-tag s)))
-      (cond
+  ;; Formats a non-control statement using its block's shared line prefix.
+  (def- fmt-stmt ((tag sym) (s any) (pad str)) -> str
+    (cond
         ((eq tag 's-let)
           (cat pad "(let " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) ")"))
         ((eq tag 's-set)
@@ -829,21 +769,7 @@
           (cat pad "(sync)"))
         ((eq tag 's-return)
           (cat pad "(return)"))
-        ((eq tag 's-if)
-          (let* ((cond-s (fmt-expr (nth 1 s)))
-                 (t-ss (nth 2 s))
-                 (e-ss (nth 3 s))
-                 (unif (if (nth 4 s) ":uniform" ":divergent"))
-                 (t-body (if (null t-ss) "" (cat "\n" (fmt-stmts t-ss (fx+ indent 2) nil))))
-                 (e-part (if (null e-ss) "" (cat "\n" pad "  :else\n" (fmt-stmts e-ss (fx+ indent 2) nil)))))
-            (cat pad "(if " unif " " cond-s t-body e-part ")")))
-        ((eq tag 's-while)
-          (let* ((cond-s (fmt-expr (nth 1 s)))
-                 (b-ss (nth 2 s))
-                 (unif (if (nth 3 s) ":uniform" ":divergent"))
-                 (body-s (if (null b-ss) "" (cat "\n" (fmt-stmts b-ss (fx+ indent 2) nil)))))
-            (cat pad "(while " unif " " cond-s body-s ")")))
-        (t (fmt-stmt-sm90a tag s pad)))))
+        (t (fmt-stmt-sm90a tag s pad))))
 
   ;; Formats a list of GirParam declarations into canonical S-expression text.
   (def- fmt-params ((ps (list any)) (acc (list str))) -> str
@@ -877,6 +803,5 @@
                      "\n  :smem " (fmt-smems (girkernel-smem k) nil)
                      "\n  :aliases " (fmt-aliases (girkernel-aliases k) nil)
                      "\n  :checked " (if (girkernel-checked k) "t" "nil")))
-           (b (girkernel-body k))
-           (body-s (if (null b) "" (cat "\n" (fmt-stmts b 2 nil)))))
-      (cat hdr body-s ")"))))
+           (chunks (fmt-stmts (girkernel-body k) "\n  " (list hdr))))
+      (string-join (reverse (cons ")" chunks)) ""))))

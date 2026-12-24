@@ -22,32 +22,15 @@
   ;; Internal verification context, analysis state, and result helpers
   ;; ---------------------------------------------------------------------------
 
-  (struct VerifyCtx
-    (block-size i64)
-    (pmap any)
-    (smap any)
-    (aliased-ro any)
-    (aliased-mut any)
-    (alias-comp any)
-    (checked bool))
+  ;; Immutable declaration tables and launch invariants shared across the walk.
+  (struct VerifyCtx (block-size i64) (pmap any) (smap any) (aliased-ro any) (aliased-mut any)
+                    (alias-comp any) (checked bool))
 
-  (struct VerifyState
-    (var-types any)
-    (local-vars any)
-    (div-vars any)
-    (dirty-smem any)
-    (in-div-ctrl bool)
-    (saw-div-return bool)
-    (var-ver any)
-    (alias-idxs any)
-    (ver-cnt i64)
-    (loop-mut-vars any)
-    (cp-async-pending bool)
-    (cp-async-uncommitted bool)
-    (cp-async-smem any)
-    (in-loop bool)
-    (in-lmut-ctrl bool)
-    (cp-async-gsrc any))
+  ;; Flow-sensitive facts, including a representative index or conflict per alias.
+  (struct VerifyState (var-types any) (local-vars any) (div-vars any) (dirty-smem any) (in-div-ctrl bool)
+                      (saw-div-return bool) (var-ver any) (alias-idxs any) (ver-cnt i64) (loop-mut-vars any)
+                      (cp-async-pending bool) (cp-async-uncommitted bool) (cp-async-smem any) (in-loop bool)
+                      (in-lmut-ctrl bool) (cp-async-gsrc any))
 
   ;; Wraps a value in an ok result pair.
   (def- ok ((v any)) -> (pair sym any)
@@ -80,12 +63,12 @@
   (def- ok-p ((r (pair sym any))) -> bool
     (eq (car r) 'ok))
 
+  ;; Length of a proper nil-terminated list, or -1 when x is improper.
+  (def- plist-len ((x any) (n i64)) -> i64 (cond ((null x) n) ((pairp x) (plist-len (cdr x) (fx+ n 1))) (t -1)))
   ;; Returns t iff x is a proper nil-terminated list.
-  (def- proper-list-p ((x any)) -> bool
-    (cond
-      ((null x) t)
-      ((pairp x) (proper-list-p (cdr x)))
-      (t nil)))
+  (def- proper-list-p ((x any)) -> bool (fx>= (plist-len x 0) 0))
+  ;; Arity of a symbol-headed node in one walk, or -1 when it is malformed or empty.
+  (def- node-len ((e any)) -> i64 (if (and (pairp e) (symbolp (car e))) (plist-len e 0) -1))
 
   ;; Returns t iff ty is a numeric scalar type (integer or float).
   (def- numeric-ty-p ((ty sym)) -> bool
@@ -184,10 +167,9 @@
 
   ;; Collects all variable names assigned by s-set inside statement s into acc.
   (def- collect-written-vars-stmt ((s any) (acc any)) -> any
-    (if (or (not (proper-list-p s)) (null s) (not (symbolp (car s))))
-      acc
-      (let ((tag (car s))
-            (n (length s)))
+    (let ((n (node-len s)))
+      (if (fx< n 0) acc
+      (let ((tag (car s)))
         (cond
           ((and (eq tag 's-set) (fx= n 4) (stringp (nth 1 s)))
            (put acc (nth 1 s) t))
@@ -200,7 +182,7 @@
              (if (proper-list-p (nth 3 s)) (collect-written-vars (nth 3 s) acc1) acc1)))
           ((and (eq tag 's-while) (fx= n 4))
            (if (proper-list-p (nth 2 s)) (collect-written-vars (nth 2 s) acc) acc))
-          (t acc)))))
+          (t acc))))))
 
   ;; Returns t iff expression e references any variable present in map-set vset.
   (def- expr-uses-any-var-p ((e any) (vset any)) -> bool
@@ -257,6 +239,7 @@
           (alias-dfs-push (cdr nbrs) rep (put comp v rep) (cons v stk))))))
 
   ;; Traverses one :alias connected component via explicit worklist stack, visiting each node and edge once.
+  ;; @opt-hot
   (def- alias-dfs-loop ((adj any) (rep str) (comp any) (stk (list str))) -> any
     (if (null stk)
       comp
@@ -281,7 +264,7 @@
 
   ;; Returns the canonical :alias component key for slice sname (or sname itself if unaliased).
   (def- alias-comp-id ((acomp any) (sname str)) -> str
-    (if (has acomp sname) (get acomp sname) sname))
+    (get-or acomp sname sname))
 
   ;; Adds cp.async source slice sname's :alias connected component to pending source set gs in O(1).
   (def- add-cp-async-src ((gs any) (sname str) (acomp any)) -> any
@@ -299,10 +282,13 @@
       (err (cat what " to " sname " races with a pending cp-async that reads it; issue cp-async-commit and cp-async-wait 0 first"))
       (ok t)))
 
-  ;; Appends a versioned index expression to slice-name's list in alias-idxs.
+  ;; Keep one versioned expression per slice, or a sticky conflict. Do not report it
+  ;; until after statement verification: body errors and alias declaration order win.
   (def- record-alias-idx ((alias-idxs any) (sname str) (vexpr any)) -> any
-    (let ((prev (if (has alias-idxs sname) (get alias-idxs sname) nil)))
-      (put alias-idxs sname (cons vexpr prev))))
+    (let ((prev (get-or alias-idxs sname nil)))
+      (cond ((null prev) (put alias-idxs sname vexpr))
+            ((or (eq prev 'conflict) (equal prev vexpr)) alias-idxs)
+            (t (put alias-idxs sname 'conflict)))))
 
   ;; Validates and records an index expression for an aliased slice access.
   (def- check-and-record-alias-idx ((st VerifyState) (sname str) (idx-e any)) -> (pair sym any)
@@ -324,7 +310,7 @@
       (cond
         ((eq tag 'e-var)
          (let* ((name (nth 2 e))
-                (v (if (has var-ver name) (get var-ver name) 0)))
+                (v (get-or var-ver name 0)))
            (list 'e-var (nth 1 e) name v)))
         ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len))
          e)
@@ -417,6 +403,7 @@
       (if (fx= rem 0) n (fx+ n (fx- 8 rem)))))
 
   ;; Rule 2: validates shared memory declarations and enforces <= 49152 aligned bytes (.align 8).
+  ;; @opt-hot
   (def- check-smem-loop ((ss (list ir/GirSmem)) (pmap any) (smap any) (total i64)) -> (pair sym any)
     (if (null ss)
       (ok smap)
@@ -779,10 +766,9 @@
 
   ;; Typechecks an IR expression and returns (ok (list ty uniform-p next-state)) or (err msg).
   (def- verify-expr ((ctx VerifyCtx) (st VerifyState) (e any)) -> (pair sym any)
-    (if (or (not (proper-list-p e)) (null e) (not (symbolp (car e))))
-      (err "malformed expression node")
-      (let ((tag (car e))
-            (n (length e)))
+    (let ((n (node-len e)))
+      (if (fx< n 0) (err "malformed expression node")
+      (let ((tag (car e)))
         (cond
           ((eq tag 'e-lit)
            (verify-arity n 3 "e-lit"
@@ -857,7 +843,7 @@
           ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
            (verify-shfl ctx st tag e))
           ((eq tag 'e-atomic-add) (verify-expr-atomic-add ctx st n e))
-          (t (err (cat "unknown expression tag: " (str tag))))))))
+          (t (err (cat "unknown expression tag: " (str tag)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Statement verification with control/data uniformity and while fixed-point
@@ -1331,9 +1317,9 @@
 
   ;; Verifies a single IR statement and returns (ok (cons verified-stmt next-state)) or (err msg).
   (def- verify-stmt ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
-    (if (or (not (proper-list-p s)) (null s) (not (symbolp (car s))))
-      (err "malformed statement node")
-      (let ((tag (car s)) (n (length s)))
+    (let ((n (node-len s)))
+      (if (fx< n 0) (err "malformed statement node")
+      (let ((tag (car s)))
         (cond
           ((eq tag 's-let) (verify-stmt-let ctx st n s))
           ((eq tag 's-set) (verify-stmt-set ctx st n s))
@@ -1375,9 +1361,10 @@
              (t (ok (cons s st)))))
           ((eq tag 's-if) (verify-if ctx st s))
           ((eq tag 's-while) (verify-while ctx st s))
-          (t (err (cat "unknown statement tag: " (str tag))))))))
+          (t (err (cat "unknown statement tag: " (str tag)))))))))
 
   ;; Verifies a sequence of IR statements left-to-right, threading analysis state.
+  ;; @opt-hot
   (def- verify-stmts ((ctx VerifyCtx) (st VerifyState) (ss (list any)) (acc (list any))) -> (pair sym any)
     (if (null ss)
       (ok (cons (reverse acc) st))
@@ -1390,24 +1377,16 @@
   ;; Rule 6: :alias same-index RMW verification
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks that every versioned index expression in xs matches ref structurally.
-  (def- all-idxs-equal-p ((ref any) (xs (list any))) -> bool
-    (cond
-      ((null xs) t)
-      ((not (equal ref (car xs))) nil)
-      (t (all-idxs-equal-p ref (cdr xs)))))
-
-  ;; Rule 6: verifies every (ro . mut) alias pair uses one identical index expression.
+  ;; Rule 6: compare only the two representatives per edge, even on high-fanout slices.
+  ;; @opt-hot
   (def- check-alias-rmw-loop ((as (list (pair str str))) (alias-idxs any)) -> (pair sym any)
     (if (null as)
       (ok t)
       (let* ((pair (car as))
              (ro (car pair))
              (mut (cdr pair))
-             (ro-idxs (if (has alias-idxs ro) (get alias-idxs ro) nil))
-             (mut-idxs (if (has alias-idxs mut) (get alias-idxs mut) nil))
-             (all-idxs (append ro-idxs mut-idxs)))
-        (if (or (null all-idxs) (all-idxs-equal-p (car all-idxs) (cdr all-idxs)))
+             (a (get-or alias-idxs ro nil)) (b (get-or alias-idxs mut nil)))
+        (if (and (not (eq a 'conflict)) (not (eq b 'conflict)) (or (null a) (null b) (equal a b)))
           (check-alias-rmw-loop (cdr as) alias-idxs)
           (err (cat "alias same-index RMW violation for (" ro " " mut
                     "): loads and stores must use identical index expressions"))))))
