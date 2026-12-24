@@ -11,6 +11,10 @@
   } \
 } while (0)
 
+static BOOL windowAt(AMUIKitOps ops, void *ctx, AmIosListWindow *w, UIScrollView *s, CGFloat y) {
+  return ops.list_window(ctx, 1, w) == AM_OK && s.contentOffset.y == y;
+}
+
 static BOOL checkList(AMUIKitViewController *vc, AMUIKitOps ops) {
   void *ctx = (__bridge void *)vc;
   CHECK(ops.create_view(ctx, 1, AM_VIEW_LAZY_LIST) == AM_OK);
@@ -25,35 +29,35 @@ static BOOL checkList(AMUIKitViewController *vc, AMUIKitOps ops) {
       .restore_scroll_y_q4 = y, .bind_incarnation = 1};
   w.end_idx = w.first_idx + 16;
   CHECK(ops.set_frame(ctx, 1, 0, 0, 3200, 1600) == AM_OK);
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 400);
+  CHECK(windowAt(ops, ctx, &w, scroll, 400));
 
   w.restore_scroll_y_q4 = y + 640;
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 400);
+  CHECK(windowAt(ops, ctx, &w, scroll, 400));
   w.first_idx += 2;
   w.end_idx += 2;
   w.window_origin_y_q4 += 1280;
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 440);
+  CHECK(windowAt(ops, ctx, &w, scroll, 440));
 
   // BIND_EVENT can already carry the new provenance when LIST_WINDOW arrives.
   w.jump_seq = 1;
   w.bind_incarnation = 2;
   w.restore_scroll_y_q4 = y + 1280;
   CHECK(ops.bind_event(ctx, 1, AM_EV_SCROLL, 0, 1, 2, 0, 1) == AM_OK);
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 480);
+  CHECK(windowAt(ops, ctx, &w, scroll, 480));
 
   CHECK(ops.set_frame(ctx, 1, 0, 0, 3200, 0) == AM_OK);
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 0);
+  CHECK(windowAt(ops, ctx, &w, scroll, 0));
   w.jump_seq = 2;
   w.bind_incarnation = 3;
   w.logical_base_y_q4 += 640;
   w.restore_scroll_y_q4 = y + 1920;
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 0);
+  CHECK(windowAt(ops, ctx, &w, scroll, 0));
   CHECK(ops.scroll_to(ctx, 1, w.restore_scroll_y_q4, 2, 3, false) == AM_OK);
   CHECK(scroll.contentOffset.y == 0);
   CHECK(ops.set_frame(ctx, 1, 0, 0, 3200, 1600) == AM_OK);
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 480);
+  CHECK(windowAt(ops, ctx, &w, scroll, 480));
   w.logical_base_y_q4 -= 640;
-  CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 520);
+  CHECK(windowAt(ops, ctx, &w, scroll, 520));
   return YES;
 }
 
@@ -148,8 +152,14 @@ static BOOL checkVisibility(void) {
   feed.alpha = 0;
   CHECK(!am_uikit_smoke_view_is_visible(feed, window));
   feed.alpha = 1;
-  feed.frame = CGRectOffset(feed.frame, 200, 0);
-  CHECK(!am_uikit_smoke_view_is_visible(feed, window));
+  parent.clipsToBounds = YES;
+  parent.frame = CGRectMake(-10, 0, 80, 100);
+  for (CGFloat x = 79.875; x <= 80.125; x += 0.125) { /* sliver, edge contact, disjoint */
+    feed.transform = CGAffineTransformMakeTranslation(x, 0);
+    CGRect r = CGRectIntersection([feed convertRect:feed.bounds toView:window], parent.frame);
+    BOOL visible = !CGRectIsEmpty(CGRectIntersection(r, window.bounds));
+    CHECK(visible == (x < 80) && am_uikit_smoke_view_is_visible(feed, window) == visible);
+  }
   return YES;
 }
 
