@@ -1283,7 +1283,8 @@
 ;; Returns Wave 9A (ext/ml/rt_cpu_bf16.h) freestanding Typed Alien-S leaf specs matching sel (zero prelude).
 (def- w9a-leaf-specs ((sel str)) -> (list (list str))
   (if (w9a-selected-p sel)
-    (list (list "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln" "auto" "rt_cpu_bf16_ffi_leaves.o"))
+    (list (list "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln" "auto" "rt_cpu_bf16_ffi_leaves.o")
+          (list "ext/ml/kernels/rt_cpu_bf16_leaves.aln" "auto" "rt_cpu_bf16_leaves.o" "" "fp-simd"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave C7C (Vulkan ops + dispatch) freestanding Typed Alien-S leaves.

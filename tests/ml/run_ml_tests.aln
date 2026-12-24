@@ -2628,6 +2628,7 @@
              (list "Wave 7C CPU PR #1 freestanding Typed Alien-S leaves (m18_w7c_cpu_pr1_fs_test)" '("tests/ml/m18_w7c_cpu_pr1_fs_test.aln") "M18_W7C_CPU_PR1_FS_OK")
              (list "Wave 9B CUDA KV quant + xfer freestanding Typed Alien-S leaves (m18_w9b)" '("tests/ml/ffi/m18_w9b_cuda_kv_fs_test.aln") "M18_W9B_CUDA_KV_FS_OK")
              (list "Wave 9A CPU BF16 + FFI freestanding Typed Alien-S leaves (m18_w9a)" '("tests/ml/ffi/m18_w9a_cpu_bf16_fs_test.aln") "M18_W9A_CPU_BF16_FS_OK")
+             (list "CPU BF16 conversion, packing and HSTU freestanding leaves (m18_rt_cpu_bf16)" '("tests/ml/ffi/m18_rt_cpu_bf16_fs_test.aln") "M18_RT_CPU_BF16_FS_OK")
              (list "Wave C7C Vulkan ops + dispatch freestanding Typed Alien-S leaves (m18_c7c)" '("tests/ml/ffi/m18_c7c_vulkan_ops_fs_test.aln") "M18_C7C_VULKAN_OPS_FS_OK")
              (list "Wave W6-Plan freestanding Typed Alien-S leaves (m18_w6_rt_plan_fs_test)" '("tests/ml/m18_w6_rt_plan_fs_test.aln") "M18_W6_RT_PLAN_FS_OK")
              (list "Wave 7-CPU-Fused freestanding Typed Alien-S leaves (m18_w7_cpu_fused_fs_test)" '("tests/ml/m18_w7_cpu_fused_fs_test.aln") "M18_W7_CPU_FUSED_FS_OK")
