@@ -2151,8 +2151,10 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
     c->tried = true;
     return true;
 fail:
-    if (scratch) (void)st->cu.cuMemFree_v2(scratch);
-    free(stage);
+    if (!st->poisoned) { /* Otherwise queued work can still use both. */
+        if (scratch) (void)st->cu.cuMemFree_v2(scratch);
+        free(stage);
+    }
     rt_dma_cap_free(st, pg->pg_id);
 mark_failed:
     c->state = RT_DMA_FAILED;

@@ -4237,8 +4237,8 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                     if (!dist_nccl_preflight(st, pg, &npf, true, NULL, E_BUF)) return R_ERR(errcode[0] ? errcode : "ERR_DIST_NCCL", errbuf);
                     if (dr.a1 > 0 && g_nccl.ncclAllReduce((const void *)(uintptr_t)ip, (void *)(uintptr_t)op,
                                                           (size_t)dr.a1, ndt, nop, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
-                        rt_nccl_abort_comm(pg);
-                        return R_ERR("ERR_DIST_NCCL", "DIST_ALLREDUCE_SLICE ncclAllReduce failed");
+                        rt_nccl_abort_drain_ex(st, pg, st->is_cuda);
+                        return R_ERR(dist_poison_code(st, "ERR_DIST_NCCL"), "DIST_ALLREDUCE_SLICE ncclAllReduce failed");
                     }
                     if (!dist_nccl_wait(st, pg, "ncclAllReduce", E_BUF)) return R_ERR(errcode[0] ? errcode : "ERR_DIST_NCCL", errbuf);
                 }

@@ -466,7 +466,8 @@ static void rt_dist_free_host_buf(void **ptr, bool cuda_ok, bool cap_blocked) {
     *ptr = NULL;
 }
 
-/* Shared bounded NCCL all-gather of a setup record (staged_err: one-shot ERR_CUDA+poison vs HR/DMA ERR_DIST_NCCL). */
+/* Shared bounded NCCL all-gather of a setup record (staged_err: one-shot ERR_CUDA vs HR/DMA ERR_DIST_NCCL).
+ * After a failed launch or readback, st is drained or poisoned. Once poisoned, never free scratch or stage. */
 static bool rt_dist_nccl_ag_rec(RtState *st, RtDistGroup *pg, CUdeviceptr scratch, void *stage,
                                 size_t send_off, size_t recv_off, size_t rec_sz, const void *rec,
                                 bool staged_err, const char *what, char *errcode, char *errbuf, size_t errsz) {
@@ -474,28 +475,20 @@ static bool rt_dist_nccl_ag_rec(RtState *st, RtDistGroup *pg, CUdeviceptr scratc
     size_t W = (size_t)pg->world_size;
     memcpy(h + send_off, rec, rec_sz);
     CUstream s = st->cu.stream;
-    if (!staged_err) rt_nccl_mark_launch(st);
     if (st->cu.cuMemcpyHtoDAsync_v2(scratch, h + send_off, rec_sz, s) != CUDA_SUCCESS) {
         rt_nccl_abort_comm(pg);
-        rt_dist_abort_group(pg);
         return rt_dist_errf(errcode, errbuf, errsz, staged_err ? "ERR_CUDA" : "ERR_DIST_NCCL", "%s %s", what,
                             staged_err ? "staging copy failed" : "all-gather failed");
     }
-    if (staged_err) rt_nccl_mark_launch(st);
-    if (g_nccl.ncclAllGather((const void *)(uintptr_t)scratch, (void *)(uintptr_t)(scratch + rec_sz),
-                             rec_sz, ncclUint8, pg->nccl_comm, s) != ncclSuccess) {
-        rt_nccl_abort_comm(pg);
-        rt_dist_abort_group(pg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s all-gather failed", what);
-    }
-    if (st->cu.cuMemcpyDtoHAsync_v2(h + recv_off, scratch + rec_sz, rec_sz * W, s) != CUDA_SUCCESS) {
-        rt_nccl_abort_comm(pg);
-        rt_dist_abort_group(pg);
-        if (staged_err && !st->poisoned && rt_cuda_sync(st) != CUDA_SUCCESS) st->poisoned = true;
-        return rt_dist_errf(errcode, errbuf, errsz, staged_err ? "ERR_CUDA" : "ERR_DIST_NCCL", "%s %s", what,
-                            staged_err ? "readback enqueue failed; communicator aborted" : "all-gather failed");
-    }
-    return rt_nccl_wait(st, pg, what, errcode, errbuf, errsz);
+    rt_nccl_mark_launch(st);
+    bool gathered = g_nccl.ncclAllGather((const void *)(uintptr_t)scratch, (void *)(uintptr_t)(scratch + rec_sz),
+                                         rec_sz, ncclUint8, pg->nccl_comm, s) == ncclSuccess;
+    if (gathered && st->cu.cuMemcpyDtoHAsync_v2(h + recv_off, scratch + rec_sz, rec_sz * W, s) == CUDA_SUCCESS)
+        return rt_nccl_wait(st, pg, what, errcode, errbuf, errsz);
+    rt_nccl_abort_drain_ex(st, pg, true);
+    staged_err = staged_err && gathered;
+    return rt_dist_errf(errcode, errbuf, errsz, dist_poison_code(st, staged_err ? "ERR_CUDA" : "ERR_DIST_NCCL"), "%s %s",
+                        what, staged_err ? "readback enqueue failed; communicator aborted" : "all-gather failed");
 }
 
 static void rt_os_resolve(RtState *st) {

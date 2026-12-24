@@ -10,6 +10,8 @@
 (import m18_w8d_captured_replay_helpers :only (c-probe-captured))
 (import m18_w8d_teardown_helpers :only (c-probe-ownership run-dma-wait-fault-ptx-test!))
 (import m18_w8d_event_helpers :only (c-probe-shared-tail))
+(import m18_w8d_gap_helpers :only (c-probe-gap-regressions))
+(import m18_w8d_slice_helpers :only (c-probe-slice-regressions))
 
 ;; Fails closed with label when ok is false.
 (def- check! ((label str) (ok bool)) -> bool !io
@@ -29,6 +31,17 @@
        "/* Only RPC cases use virtual time. The original wall-clock probes still use libc. */\n"
        "static int64_t rpc_ms;\n"
        "static void (*rpc_tick)(void);\n"
+       "static void (*probe_on_calloc)(void *, size_t, size_t);\n"
+       "static void (*probe_on_free)(void *);\n"
+       "static void *probe_calloc(size_t a, size_t b){\n"
+       "  void *p = calloc(a, b);\n"
+       "  if(probe_on_calloc) probe_on_calloc(p, a, b);\n"
+       "  return p;\n"
+       "}\n"
+       "static void probe_free(void *p){\n"
+       "  if(probe_on_free) probe_on_free(p);\n"
+       "  free(p);\n"
+       "}\n"
        "static int probe_clock(clockid_t id, struct timespec *ts){\n"
        "  if(!rpc_ms || id != CLOCK_MONOTONIC) return clock_gettime(id, ts);\n"
        "  *ts = (struct timespec){rpc_ms / 1000, (rpc_ms % 1000) * 1000000};\n"
@@ -40,11 +53,15 @@
        "  if(rpc_tick) rpc_tick();\n"
        "  return 0;\n"
        "}\n"
+       "#define calloc(a, b) probe_calloc((a), (b))\n"
+       "#define free(p) probe_free(p)\n"
        "#define clock_gettime probe_clock\n"
        "#define nanosleep probe_sleep\n"
        "#define main alien_ml_rt_orig_main\n"
        "#include \"ext/ml/alien_ml_rt.c\"\n"
        "#undef main\n"
+       "#undef calloc\n"
+       "#undef free\n"
        "#include <assert.h>\n"
        "/* Host-preemption allowance on wall-clock upper bounds; 0 keeps the native UBSan run strict. */\n"
        "#ifndef W8D_STALL_MS\n"
@@ -1118,19 +1135,41 @@
        "  test_r8_teardown_no_destroy_matrix();\n"
        "  test_h4_m1_teardown_rpc();\n"
        "  test_shared_tail_events();\n"
+       "  test_ev_gap_regressions();\n"
+       "  test_ev_slice_regressions();\n"
        "  printf(\"W8D_TEARDOWN_PROBES_OK\\n\");\n"
        "  return 0;\n"
        "}\n"))
+
+;; Resolves the Alien compiler binary used to compile Typed Alien-S test policy objects.
+(def- find-alien-bin () -> str (!fs-ro !exec)
+  (let ((env-al (sh/getenv "ALIEN_BIN"))
+        (w-al (sh/which "alien")))
+    (cond
+      ((and (stringp env-al) (sh/exec-p (str env-al))) (str env-al))
+      ((sh/exec-p "build/alien") "build/alien")
+      ((not (null w-al)) (str w-al))
+      (t "alien"))))
+
+;; Compiles one freestanding Typed Alien-S policy module from tests/ml into dir and returns its object path.
+(def- compile-policy! ((dir str) (name str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join dir (cat name ".o")))
+         (r (sh/exec-cmd (list (find-alien-bin) "--alien-s" "--hidden" "-O2" "--verify-ir"
+                               "--file" (cat "tests/ml/" name ".aln") "--out-obj" obj) "")))
+    (check! (cat "compile " name ".aln failed: " (at r 2)) (fx= (at r 0) 0))
+    obj))
 
 ;; Compiles and runs the teardown probe harness under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck.
 ;; The UBSan run enforces the strict timing bounds. The Memcheck binary checks memory safety, so it tolerates
 ;; W8D_STALL_MS of host preemption (a loaded host can stall it past a 50 ms margin).
 (def- run-teardown-probes! ((cc str) (dir str) (defs (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join dir "w8d_teardown_probes.c"))
+  (let* ((objs (append objs (list (compile-policy! dir "m18_w8d_gap_policy_s") (compile-policy! dir "m18_w8d_slice_policy_s"))))
+         (csrc (sh/path-join dir "w8d_teardown_probes.c"))
          (_w (write-file csrc (cat (c-probe-stubs) (c-probe-bounded-wait) (c-probe-r6-deadline) (c-probe-rpc-stubs) (c-probe-rpc)
                                     (c-rpc-launches) (c-rpc-session) (c-rpc-regressions) (c-rpc-lifetimes)
                                     (c-probe-h3-stubs) (c-probe-h3-channels) (c-probe-ownership) (c-probe-captured)
-                                    (c-probe-shared-tail) (c-probe-r8-matrix))))
+                                    (c-probe-shared-tail) (c-probe-gap-regressions) (c-probe-slice-regressions)
+                                    (c-probe-r8-matrix))))
          (clang (sh/which "clang"))
          (ub-cc (if (not (null clang)) (str clang) cc))
          (vg (sh/which "valgrind"))

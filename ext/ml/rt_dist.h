@@ -1162,24 +1162,22 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     RtSlot *s = &st->slots[slot];
     uint8_t *base = dist_slot_data(s), *mine = base + (size_t)pg->rank * rec;
     DistPreflight all[RT_DIST_MAX_WORLD];
-    const char *ferr = NULL, *fmsg = NULL;
+    const char *ferr = "ERR_CUDA", *fmsg = NULL;
     if (s->is_cuda ? (st->cu.cuMemcpyHtoD_v2((CUdeviceptr)(uintptr_t)mine, local, rec) != CUDA_SUCCESS)
                    : (memcpy(mine, local, rec), false)) {
-        ferr = "ERR_CUDA";
         fmsg = "cuMemcpyHtoD_v2 failed for NCCL preflight";
     } else if (g_nccl.ncclAllGather(mine, base, rec, ncclUint8, pg->nccl_comm, st->is_cuda ? st->cu.stream : NULL) != ncclSuccess) {
-        ferr = "ERR_DIST_NCCL";
+        rt_nccl_abort_drain_ex(st, pg, st->is_cuda);
+        ferr = dist_poison_code(st, "ERR_DIST_NCCL");
         fmsg = "NCCL preflight all-gather failed";
     } else if (!dist_nccl_wait(st, pg, "NCCL preflight", errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, slot);
-        return false;
-    } else if (s->is_cuda ? (st->cu.cuMemcpyDtoH_v2(all, s->dev_ptr, rec * (size_t)W) != CUDA_SUCCESS)
-                          : (memcpy(all, base, rec * (size_t)W), false)) {
-        ferr = "ERR_CUDA";
+        return dist_fail_slot(st, slot, NULL, NULL);
+    } else if (s->is_cuda ? (st->cu.cuMemcpyDtoH_v2(all, s->dev_ptr, s->nbytes) != CUDA_SUCCESS)
+                          : (memcpy(all, base, s->nbytes), false)) {
         fmsg = "cuMemcpyDtoH_v2 failed for NCCL preflight";
     }
     rt_free_slot_idx(st, slot);
-    if (ferr) {
+    if (fmsg) {
         rt_nccl_abort_comm(pg);
         return rt_dist_errf(errcode, errbuf, errsz, ferr, "%s", fmsg);
     }
@@ -1613,24 +1611,18 @@ static inline ncclResult_t dist_nccl_launch(RtDistGroup *pg, int op, const void 
     return ncclSuccess;
 }
 
-/* Shared NCCL collective execution (preflight + launch + bounded wait + out_slot cleanup on failure). */
+/* Shared NCCL collective: preflight, launch, bounded wait. Failure drains, then frees out_slot. */
 static bool dist_nccl_exec_coll(RtState *st, RtDistGroup *pg, int op, const DistPreflight *pf, bool do_pf,
                                 const void *sb, void *rb, size_t count, ncclDataType_t ndt, ncclRedOp_t nop,
                                 int root, int out_slot, const char *what, const DistErr *err) {
-    if (do_pf && !dist_nccl_preflight(st, pg, pf, true, NULL, err->code, err->buf, err->sz)) {
+    if (do_pf && !dist_nccl_preflight(st, pg, pf, true, NULL, err->code, err->buf, err->sz))
         return dist_fail_slot(st, out_slot, NULL, err->code);
-    }
-    CUstream s = (st && st->is_cuda) ? st->cu.stream : NULL;
-    if (dist_nccl_launch(pg, op, sb, rb, count, ndt, nop, root, s) != ncclSuccess) {
-        rt_nccl_abort_comm(pg);
+    if (dist_nccl_launch(pg, op, sb, rb, count, ndt, nop, root, st->is_cuda ? st->cu.stream : NULL) != ncclSuccess) {
+        rt_nccl_abort_drain_ex(st, pg, st->is_cuda);
         rt_free_slot_idx(st, out_slot);
         return dist_err_fmt(err, dist_poison_code(st, "ERR_DIST_NCCL"), "%s failed", what);
     }
-    if (!dist_nccl_wait(st, pg, what, err->code, err->buf, err->sz)) {
-        rt_free_slot_idx(st, out_slot);
-        return false;
-    }
-    return true;
+    return dist_nccl_wait(st, pg, what, err->code, err->buf, err->sz) || dist_fail_slot(st, out_slot, NULL, NULL);
 }
 
 static bool dist_tcp_reduce(RtState *st, const DistCollective *coll, int red_op, bool gather, int64_t start, const DistErr *err) {
@@ -2238,20 +2230,19 @@ static bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_
                                               (uint8_t *)ops, (int64_t)sizeof(ops));
         const uint8_t *sb = dist_slot_data(in);
         uint8_t *rb = dist_slot_data(out);
-        CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+        CUstream stream = st->is_cuda ? st->cu.stream : NULL;
         ncclResult_t nr = (nops < 0) ? (ncclResult_t)4 : g_nccl.ncclGroupStart();
         if (nr == ncclSuccess) {
-            ncclResult_t fe = ncclSuccess;
-            for (int64_t i = 0; i < nops && fe == ncclSuccess; ++i) {
-                fe = ops[i].is_recv
+            for (int64_t i = 0; i < nops && nr == ncclSuccess; ++i) {
+                nr = ops[i].is_recv
                     ? g_nccl.ncclRecv(rb + (size_t)ops[i].byte_off, (size_t)ops[i].count, ndt, (int)ops[i].peer, pg->nccl_comm, stream)
                     : g_nccl.ncclSend(sb + (size_t)ops[i].byte_off, (size_t)ops[i].count, ndt, (int)ops[i].peer, pg->nccl_comm, stream);
             }
             ncclResult_t ee = g_nccl.ncclGroupEnd();
-            nr = (fe != ncclSuccess) ? fe : ee;
+            nr = (nr != ncclSuccess) ? nr : ee;
         }
         if (nr != ncclSuccess) {
-            rt_nccl_abort_comm(pg);
+            rt_nccl_abort_drain_ex(st, pg, st->is_cuda); /* CPU: no stream. */
             dist_fail_slot(st, out_slot, out_h, NULL);
             return dist_err_fmt(err, dist_poison_code(st, "ERR_DIST_NCCL"), "NCCL all_to_all_v failed");
         }
