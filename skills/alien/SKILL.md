@@ -47,17 +47,6 @@ build/alien --acr --strict-types -O2 --lib-dir lib \
 build/alien --render alien-h --lib-dir lib --file path/to/file.aln
 build/alien --render rust --lib-dir lib --file path/to/file.aln
 build/alien-surface from-aln path/to/file.aln --verify
-
-# 8. Interactive hot-reload dev studio for Touch UI, AlienGame 2D, and AlienBrowser
-#    Prefer persistent serve-mcp / serve-stdio or `batch` (avoids per-verb CLI loops);
-#    use --diff-only / --diff-against / --filmstrip to save context tokens, and export-test
-#    directly as the regression scaffold instead of rewriting test harnesses by hand.
-make alien-dev
-build/alien-dev start --app path/to/app.aln --mode touch --viewport 390x844 --http-port 0
-build/alien-dev batch '[{"cmd":"reload"},{"cmd":"inspect","diff_only":true},{"cmd":"capture_png"}]'
-build/alien-dev capture --diff-against base --png /tmp/diff.png
-build/alien-dev replay tape.json --filmstrip --frames 6 --overlays --png /tmp/sheet.png
-build/alien-dev export-test --out regression_test.aln
 ```
 
 ---
