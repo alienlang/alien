@@ -1,0 +1,379 @@
+;;; tests/acr/acr_fixture_registry.aln -- Checked-in ACR fixture registry and strict source resolution (not a fixture)
+;;; run-acr-tests.aln schedules the x64-* lists below; run-acr-a64-tests.aln and run-acr-darwin-tests.aln resolve only
+;;; registered names; tools/scripts/check-test-hygiene.aln validates these list definitions (each defined exactly once
+;;; as a literal list of distinct strings) and checks literal Linux runner and hook stems. Every registered source
+;;; must be a regular, non-symlink file in exactly one of tests/acr/ and tests/acr/net/, and tests/acr/net/ may hold
+;;; nothing else. Helper modules (acr_*_helpers.aln) stay in tests/acr/; the runners pass --lib-dir lib --lib-dir
+;;; tests/acr so the fixtures in tests/acr/net/ can import them. Not fixtures (and out of scope): the runners, this
+;;; module, the helpers, the scheduler model, t_perf_acr_compile.aln (run directly by make test-acr) and
+;;; tests/acr/testdata/.
+
+(module acr_fixture_registry
+  (import str :as s)
+  (export x64-core-fixtures x64-parity-fixtures x64-neg-fixtures x64-lib-fixtures x64-strict-fixtures
+          x64-direct-fixtures FixtureIndex preflight fixture-src-in)
+
+  (type StrList (list str))
+
+  ;; Built once per runner invocation by preflight: the set of registered stems that resolved (membership only;
+  ;; fixture-src-in re-derives the path from a fresh lstat of both candidates at each use).
+  (type FixtureIndex (map str bool))
+
+  ;; Stage 3 x86-64 core matrix (packed compile entries), in schedule order.
+  (def x64-core-fixtures () -> StrList
+    (list "t01_basic_ping_pong"
+          "t02_cpu_hog_fairness"
+          "t03_forced_budget1_stress"
+          "t04_recv_match_timers"
+          "t05_monitor_crash_isolation"
+          "t06_first_class_bclos"
+          "t07_multicore_mn_scale"
+          "t09_work_stealing"
+          "t10_pool_fsgsbase_churn"
+          "t11_dirty_io_nonblocking"
+          "t_w12a_dio_flock_mir"
+          "t31_acr_shm_ring_dio"
+          "t15_small_stack_deep_equal"
+          "t16_guard_headroom"
+          "t27_large_frame_stack_guard"
+          "t_r13_acr_switch_par"))
+
+  ;; Stage 5 stock air-m4b parity subset of the core matrix.
+  (def x64-parity-fixtures () -> StrList
+    (list "t01_basic_ping_pong"
+          "t03_forced_budget1_stress"
+          "t04_recv_match_timers"
+          "t05_monitor_crash_isolation"
+          "t06_first_class_bclos"
+          "t15_small_stack_deep_equal"))
+
+  ;; Stage 6 negative fixtures that acr-pass must reject at compile time.
+  (def x64-neg-fixtures () -> StrList
+    (list "t08_reject_mmap_file"
+          "t08_reject_jit"))
+
+  ;; Module-importing fixtures built via build/alien --acr --lib-dir lib --lib-dir tests/acr, in shard order.
+  (def x64-lib-fixtures () -> StrList
+    (list "t12_links_supervisor"
+          "t13_tcp_epoll_reactor"
+          "t13_lifecycle"
+          "t14_kill_during_io"
+          "t15_acr_par_future"
+          "t_pmap_adopted_capture"
+          "t16_acr_http"
+          "t17_acr_net_udp_dns_v6"
+          "t18_acr_proc_readline"
+          "t51_acr_churn_fastpath"
+          "t52_acr_timers_mbox_scale"
+          "t58_acr_http_crown"
+          "t_perf_acr_http_home_rr"
+          "t_r16_acr_tcp_rbuf"
+          "t59_acr_ring_handoff"
+          "t61_acr_darwin_kqueue"
+          "t54_acr_dio_hol_isolation"
+          "t56_acr_io_uring_reactor"
+          "t_r16_iouring_shutwr_udp_rebind"
+          "t_r47_acr_uring_close_release"
+          "t60_acr_uring_pbuf"
+          "t65_acr_oldgen_pool_inline_poll"
+          "t66_acr_uring_p2"
+          "t67_acr_msg_mag_uring_send"
+          "t68_acr_keepalive_nursery_pid_alive"
+          "t69_acr_medium_strbuf_nursery"
+          "t70_acr_tcp_pin_close_stress"
+          "t71_acr_fanout_glane_stress"
+          "t72_acr_chaselev_steal_stress"
+          "t73_acr_scale_500k_256w"
+          "t74_acr_uring_rtt_slab_hyst"
+          "t75_acr_mbox_lifecycle_signals"
+          "t76_acr_wave2_lifecycle"
+          "t78_acr_ets_failure_isolation"
+          "t_w11c_uring_p3_udp_sendzc"
+          "t19_acr_bugs_regress"
+          "t_bug_m4_acr_concurrency"
+          "t20_acr_hardening_regress"
+          "t20_acr_dist_nodes"
+          "t21_tc_lifetime_stress"
+          "t24_acr_kill_handles_http_regress"
+          "t25_reactor_dio_handoff"
+          "t26_acr_dist_hook_audit"
+          "t49_acr_reactor_inline_timers"
+          "t_huntlib_http"
+          "t_hunta64_guard_frame"
+          "t_hunt2a_kill_io_hang"
+          "t_hunt2a_kill_read_hang"
+          "t_hunt3a_refcount_cap"
+          "t_hunt3a_ws_close_code"
+          "t_hunt3b_kill_proc_read"
+          "t_hunt14_kill_proc_line"
+          "t_hunt14_proc_pgrp"
+          "t29_acr_kind_guard_fold"
+          "t31_acr_slab_sim"
+          "t50_acr_fanout_stack_detach"
+          "t_r12_acr_kill_handoff"
+          "t_r14_acr_fanout_churn"
+          "t_r15_acr_timer_handoff_race"
+          "t_r15_acr_http_churn_rss"
+          "t_w12b_http_varied_rss"
+          "t_r15_acr_conc_lazy_timers"
+          "t_r15_acr_conc_send_pin"
+          "t_r28_acr_idle_reclaim"
+          "t_r16_acr_madvise_inward"
+          "t_w9d_cblk_msg_leak"
+          "t_w11b_scale_wake_n4"
+          "t_w12d_scale_footprint"
+          "t_w13d_linux_scale"
+          "t_w9b_runtime_perf"
+          "t_w9a_sched_chain"
+          "t_r48_acr_pfold_tree_spawn_args"
+          "t_r105_dw_lakehouse_cas_http"
+          "t_r107_dw_lakehouse_nonce_http"
+          "t_r52_acr_fut_reclaim"
+          "t_hunt_acr_rt"))
+
+  ;; Fixtures built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, ACR lib regressions.
+  (def x64-strict-fixtures () -> StrList
+    (list "t21_acr_tls_https"
+          "t22_acr_wave_t7_types"
+          "t26_acr_strict_libs"
+          "t27_recv_match_tco"
+          "t27_curve_square_vectors"
+          "t28_acr_tls_ca_p256"
+          "t29_acr_ws_https"
+          "t30_acr_dist_v2"
+          "t_huntlib_supervisor"
+          "t_huntlib_net_dns"
+          "t_huntlib_tls"
+          "t_hunt2b_http_te_token"
+          "t_hunt2b_tls_empty_ca"
+          "t_hunt2b_tls_sni_crlf"
+          "t_hunt2b_tls_san_ipv6_dns"
+          "t_hunt2b_tls_chain_time"
+          "t_hunt4c_x509_usage"
+          "t32_acr_sharded_epoll"
+          "t33_acr_otp_ets_wss"
+          "t34_acr_tls_mtls_aesgcm"
+          "t35_acr_raft_kv"
+          "t36_acr_h2"
+          "t37_acr_observer"
+          "t_w8g_obs_dns_rebind"
+          "t_w8g_obs_engine_cascade"
+          "t_w8h_obs_engine_restart"
+          "t38_acr_quic_h3"
+          "t63_acr_quic_rfc9001"
+          "t64_acr_quic_pq_hw_aead"
+          "t_w8_acr_ffi_hoist_poll"
+          "t_acr_o2_ffi_ptr_loop"
+          "t_w11d_quic_gso_qpack_ku"
+          "t_r79_quic_reasm_dos"
+          "t_r82_quic_ack_dos"
+          "t_r76_h3_conn_budget"
+          "t39_acr_chaos"
+          "t40_acr_crdt_swim"
+          "t41_acr_wire_drivers"
+          "t42_acr_sessions"
+          "t43_acr_uring_sendfile"
+          "t44_acr_linear_send"
+          "t45_acr_hot_reload"
+          "t47_acr_grpc_h2_tls"
+          "t_r16_acr_grpc_handler_isolation"
+          "t48_acr_http_fastpath"
+          "t_w13a_http_fast"
+          "t53_acr_tls_crypto_perf"
+          "t62_acr_hw_aead_tls_psk"
+          "t63_acr_tls_aes256_mldsa_pq"
+          "t55_acr_proto_hotpath"
+          "t57_acr_wire_raft_perf"
+          "t_hunt_acr_w3"
+          "t_r15_acr_h2_tls_https_sec"
+          "t56_acr_https_security"
+          "t_r42_acr_https_linger_close"
+          "t_r42_acr_https_gate_stress"
+          "t_r45_acr_https_tiny_records"
+          "t_w9e_tls_perf"
+          "t_m4_tls_hardening"
+          "t_r15_acr_readfile_pipe_fifo"
+          "t_r16_acr_remset_detach_and_w4g"
+          "t_hunt_acr_cluster"
+          "t_hunt_acr_libs_w2"
+          "t_r23_wss_ping_flood"
+          "t_r72_ws_fragment_flood"
+          "t_r72_ws_handshake_deadline"
+          "t_w8f_ws_hardening"
+          "t_w8f_h2_ping_leak"
+          "t_w9c_h2_coalesce"
+          "t_w9f_h2_reuse_pool"
+          "t_r66_h2_pool_big_body"
+          "t_r23_pubsub_monitor_churn"
+          "t_r12_acr_perf_ws"
+          "t_r12_acr_net_sup_cluster"
+          "t_w11e_grpc_bidi_health"
+          "t_w11e_http_pool_psk"
+          "t_w13e_browser_pool"
+          "t_w14a_rss_scale"
+          "t_w12e_grpc_h3_psk"
+          "t_w13h_h3_browser_echo"
+          "t_w14b_quic_tx_chunked"
+          "t_w11e_raft_wal_membership"
+          "t_w12c_raft_perf"
+          "t_r98_acr_jtbl_restore"
+          "t_w65_peer_signal"
+          "t74_acr_ets_packed"
+          "t77_acr_kill_blocking_waits"))
+
+  ;; Sources a runner names directly: CLI, CFG, jump-table, fairness, QoS, scale, hook-stub rejections and the
+  ;; alien-run fixture scripts.
+  (def x64-direct-fixtures () -> StrList
+    (list "t01_basic_ping_pong"
+          "t02_cpu_hog_fairness"
+          "t46_acr_rt_qos"
+          "t_r98_acr_jtbl_restore"
+          "t_w11a_cfg_http_tls"
+          "t08_reject_hook_wrong_arity"
+          "t08_reject_hook_f64"
+          "t08_reject_hook_nocap"
+          "t08_reject_hook_first_class"
+          "t73_acr_scale_500k_256w"
+          "t64_acr_dwarf_caps"
+          "t_w13b_tree_shake"))
+
+  ;; Add the stems of xs that m does not hold yet to m and to acc.
+  (def- collect-stems ((xs StrList) (m FixtureIndex) (acc StrList)) -> (tuple FixtureIndex StrList)
+    (cond
+      ((null xs) (vec m acc))
+      ((has m (car xs)) (collect-stems (cdr xs) m acc))
+      (t (collect-stems (cdr xs) (put m (car xs) t) (cons (car xs) acc)))))
+
+  ;; Deduplicate the six lists in O(R). Linux schedules come from stage lists and steps, not this set's order.
+  (def- registered-stems () -> StrList
+    (let* ((c1 (collect-stems (x64-core-fixtures) (make-map) nil))
+           (c2 (collect-stems (x64-parity-fixtures) (at c1 0) (at c1 1)))
+           (c3 (collect-stems (x64-neg-fixtures) (at c2 0) (at c2 1)))
+           (c4 (collect-stems (x64-lib-fixtures) (at c3 0) (at c3 1)))
+           (c5 (collect-stems (x64-strict-fixtures) (at c4 0) (at c4 1)))
+           (c6 (collect-stems (x64-direct-fixtures) (at c5 0) (at c5 1))))
+      (at c6 1)))
+
+  ;; Drop adjacent duplicates from sorted xs.
+  (def- dedup-sorted ((xs StrList) (acc StrList)) -> StrList
+    (cond
+      ((null xs) (reverse acc))
+      ((and (not (null acc)) (equal (car xs) (car acc))) (dedup-sorted (cdr xs) acc))
+      (t (dedup-sorted (cdr xs) (cons (car xs) acc)))))
+
+  ;; S_IFMT bits of path without following a final symlink, or -1 when absent. An lstat error (ELOOP, EACCES, ...)
+  ;; raises, which fails the caller closed.
+  (def- lstat-fmt ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path)))
+      (if (null st) -1 (fxand (nth 2 st) 61440))))
+
+  ;; Like lstat-fmt, but an lstat error yields -2 instead of raising (for preflight reports).
+  (def- try-lstat-fmt ((path str)) -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> i64 (lstat-fmt path)))))
+      (if (eq (at r 0) 'ok) (at r 1) -2)))
+
+  ;; Explain why fixture name does not resolve, given the S_IFMT bits (or -1/-2) of its top and net candidates, or "".
+  ;; Any entry type counts toward a collision; only a regular, non-symlink file (S_IFREG) counts as a source.
+  (def- fixture-problem-of ((name str) (kt i64) (kn i64)) -> str
+    (let ((top (cat "tests/acr/" name ".aln"))
+          (net (cat "tests/acr/net/" name ".aln")))
+      (cond
+        ((or (fx= kt -2) (fx= kn -2)) (cat name ": cannot lstat " top " or " net))
+        ((and (fx>= kt 0) (fx>= kn 0)) (cat name ": present in both " top " and " net))
+        ((and (fx>= kt 0) (not (fx= kt 32768))) (cat top ": not a regular non-symlink file"))
+        ((and (fx>= kn 0) (not (fx= kn 32768))) (cat net ": not a regular non-symlink file"))
+        ((and (fx< kt 0) (fx< kn 0)) (cat name ": missing (neither " top " nor " net " exists)"))
+        (t ""))))
+
+  ;; Stems become both input and scratch filenames. Reject paths before even probing the filesystem.
+  (def- safe-stem-p ((name str)) -> bool
+    (and (fx> (len name) 0) (not (equal name ".")) (not (s/contains name ".."))
+         (not (s/contains name "/")) (not (s/contains name "\\")) (fx< (bytes-find-byte name 0 0) 0)))
+
+  ;; Return the one canonical source of fixture name, looked up in O(1) in the index preflight built. Fails closed with
+  ;; an error, never a guess, for a name the registry does not list, a name present in both directories, a symlink,
+  ;; directory or other non-regular entry, or a name in neither (rechecked with lstat at use).
+  (def fixture-src-in ((idx FixtureIndex) (name str)) -> str !fs-ro
+    (if (not (and (safe-stem-p name) (has idx name)))
+      (error (cat "acr-fixture-src: " name " is not registered in tests/acr/acr_fixture_registry.aln"))
+      (let* ((kt (lstat-fmt (cat "tests/acr/" name ".aln")))
+             (kn (lstat-fmt (cat "tests/acr/net/" name ".aln")))
+             (p (fixture-problem-of name kt kn)))
+        (cond
+          ((not (equal p "")) (error (cat "acr-fixture-src: " p)))
+          ((fx= kt 32768) (cat "tests/acr/" name ".aln"))
+          (t (cat "tests/acr/net/" name ".aln"))))))
+
+  ;; "" when dir is a real directory (S_IFDIR, not a symlink), else the problem.
+  (def- root-problem ((dir str)) -> str (!fs-ro !try)
+    (let ((k (try-lstat-fmt dir)))
+      (cond
+        ((fx= k 16384) "")
+        ((fx= k -1) (cat dir ": missing directory"))
+        ((fx= k -2) (cat dir ": cannot lstat"))
+        (t (cat dir ": not a real directory (symlink or other entry type)")))))
+
+  ;; #(ok entries problem) for dir via sys-readdir-result, which reports a failed open or read (EACCES, ENOTDIR, EIO,
+  ;; ...) as a negative errno instead of an empty or partial listing.
+  (def- list-dir ((dir str)) -> (tuple bool StrList str) !fs-ro
+    (let ((r (sys-readdir-result dir)))
+      (if (numberp r)
+        (vec nil nil (cat dir ": cannot list directory (errno " (str (- 0 r)) ")"))
+        (vec t r ""))))
+
+  ;; Problems for entries of tests/acr/net/: each must be a regular .aln file whose name is absent from tests/acr/.
+  (def- net-entry-problems ((names StrList) (acc StrList)) -> StrList (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((nm (car names))
+             (net (cat "tests/acr/net/" nm))
+             (p (cond
+                  ((or (equal nm ".") (equal nm "..")) "")
+                  ((not (s/ends-with nm ".aln")) (cat net ": not an .aln fixture"))
+                  ((not (fx= (try-lstat-fmt (cat "tests/acr/" nm)) -1))
+                   (cat nm ": present in both tests/acr/ and tests/acr/net/"))
+                  ((not (fx= (try-lstat-fmt net) 32768)) (cat net ": not a regular non-symlink file"))
+                  (t ""))))
+        (net-entry-problems (cdr names) (if (equal p "") acc (cons p acc))))))
+
+  ;; Problems for .aln entries of tests/acr/: each must be a regular, non-symlink file.
+  (def- top-entry-problems ((names StrList) (acc StrList)) -> StrList (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((nm (car names))
+             (top (cat "tests/acr/" nm))
+             (bad (and (s/ends-with nm ".aln") (not (fx= (try-lstat-fmt top) 32768)))))
+        (top-entry-problems (cdr names) (if bad (cons (cat top ": not a regular non-symlink file") acc) acc)))))
+
+  ;; Resolve every stem once: #(index problems), with index holding each stem that resolved.
+  (def- resolve-stems ((stems StrList) (idx FixtureIndex) (acc StrList)) -> (tuple FixtureIndex StrList) (!fs-ro !try)
+    (if (null stems)
+      (vec idx acc)
+      (let* ((nm (car stems))
+             (p (if (safe-stem-p nm)
+                  (fixture-problem-of nm (try-lstat-fmt (cat "tests/acr/" nm ".aln"))
+                                         (try-lstat-fmt (cat "tests/acr/net/" nm ".aln")))
+                  (cat "unsafe ACR fixture stem: " nm))))
+        (if (equal p "")
+          (resolve-stems (cdr stems) (put idx nm t) acc)
+          (resolve-stems (cdr stems) idx (cons p acc))))))
+
+  ;; Validate both fixture roots, both directory listings, every entry and every registered fixture once, before a
+  ;; runner does any work. Returns #(problems index stems top-entries net-entries): problems is nil when all is well
+  ;; (else sorted and deduplicated), index holds every registered stem that resolved, stems are unordered, and the
+  ;; listings are the validated directory entries. O(entries + registrations) on success; sort only diagnostics.
+  (def preflight () -> (tuple StrList FixtureIndex StrList StrList StrList) (!fs-ro !try)
+    (let* ((roots (append (let ((p (root-problem "tests/acr"))) (if (equal p "") nil (list p)))
+                          (let ((p (root-problem "tests/acr/net"))) (if (equal p "") nil (list p)))))
+           (top (if (null roots) (list-dir "tests/acr") (vec nil nil "")))
+           (net (if (null roots) (list-dir "tests/acr/net") (vec nil nil "")))
+           (stems (registered-stems))
+           (res (resolve-stems stems (make-map) nil))
+           (listing (append (if (or (not (null roots)) (at top 0)) nil (list (at top 2)))
+                            (if (or (not (null roots)) (at net 0)) nil (list (at net 2)))))
+           (problems (cond
+                       ((not (null roots)) roots)
+                       ((not (null listing)) listing)
+                       (t (let ((bad (net-entry-problems (at net 1) (top-entry-problems (at top 1) (at res 1)))))
+                            (if (null bad) nil (dedup-sorted (s/sort-strings bad) nil)))))))
+      (vec problems (at res 0) stems (at top 1) (at net 1)))))

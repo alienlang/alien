@@ -9,12 +9,17 @@
 (import sh :as sh)
 (import cli :as cli)
 (import testkit :as tk)
+(import acr_fixture_registry :as reg)
 (import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskips shard-own-p shard-next
                                   parse-shard-spec resolve-tool head-diag timed-exec script-args hook-negative-cases
-                                  hook-negative-one))
+                                  hook-negative-one fixture-lib-dirs))
 
 (type StrList (list str))
-(type Tally (vec i64))
+(type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
+
+;; Resolve fixture name through the index carried by tly (fails closed; see reg/fixture-src-in).
+(def- fixture-src ((tly Tally) (name str)) -> str !fs-ro
+  (reg/fixture-src-in (at tly 7) name))
 
 ;; Resolve qemu-aarch64: an explicit --qemu path wins, then $QEMU_AARCH64 (the variable make test-acr-a64 and the other
 ;; AArch64 tests honor), then /usr/bin, /bin and /usr/local/bin, then PATH (apt's qemu-user installs
@@ -47,7 +52,7 @@
   (if (not (shard-own-p tly))
     (shard-next tly)
     (let* ((tly (shard-next tly))
-           (src (sh/path-join "tests/acr" (cat name ".aln")))
+           (src (fixture-src tly name))
            (bin (sh/path-join work-dir (cat name "_" tier "_a64")))
            (label (cat name " [aarch64 " tier "]"))
            (cr (compile-a64-fixture acr-comp entry src bin)))
@@ -72,7 +77,7 @@
   (if (not (shard-own-p tly))
     (shard-next tly)
     (let* ((tly (shard-next tly))
-           (src "tests/acr/t02_cpu_hog_fairness.aln")
+           (src (fixture-src tly "t02_cpu_hog_fairness"))
            (bin-pre (sh/path-join work-dir "t02_cpu_hog_fairness_ablation_pre_a64"))
            (bin-coop (sh/path-join work-dir "t02_cpu_hog_fairness_coop_a64"))
            (cp (compile-a64-fixture acr-comp "xa-acr-compile-a64-elf-packed" src bin-pre))
@@ -130,16 +135,17 @@
     (t
      (let* ((tly (shard-next tly))
             (c (car cases))
-            (e1 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-packed" "O1" t))
+            (src (fixture-src tly (car c)))
+            (e1 (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-packed" "O1" t))
             (e2 (if (equal e1 "")
-                  (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2" t)
+                  (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2" t)
                   e1))
             (tly2 (if (equal e2 "")
                     (record-pass tly (cat "hook reject: " (car c) " [aarch64 O1+O2] (\"" (cdr c) "\", no ELF)"))
                     (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
        (run-a64-hook-negatives tly2 acr-comp work-dir (cdr cases))))))
 
-;; Compile and run one module-importing AArch64 ACR fixture through build/alien --acr --target aarch64-linux --lib-dir lib
+;; Build and run a module-importing ACR fixture via --target aarch64-linux --lib-dir lib --lib-dir tests/acr
 ;; with extra flags, environment overrides, label suffix tag-extra and argv prefix pre (e.g. an unshare wrapper) in front
 ;; of build/alien. The child also gets QEMU_AARCH64=qemu, the emulator a fixture re-execs itself under without binfmt_misc
 ;; (Neon 63a205d4). Check PASS before [SKIP] so an informational sub-skip (e.g. optional taskset) never masks a full PASS.
@@ -149,13 +155,13 @@
   (if (not (shard-own-p tly))
     (shard-next tly)
     (let* ((tly (shard-next tly))
-           (src (sh/path-join "tests/acr" (cat name ".aln")))
+           (src (fixture-src tly name))
            (o2 (member "-O2" flags))
            (label (cat name (if o2 " [aarch64 O2" " [aarch64 O1") " via alien --acr"
-                       (if (member "--strict-types" flags) " --strict-types" "") tag-extra " --lib-dir lib]"))
+                       (if (member "--strict-types" flags) " --strict-types" "") tag-extra " --lib-dir lib --lib-dir tests/acr]"))
            (rr (timed-exec tsecs (cons (cons "QEMU_AARCH64" qemu) env)
                  (append pre (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp) flags
-                         (list "--lib-dir" "lib" "--acr-workers" workers "--file" src))))
+                         (fixture-lib-dirs) (list "--acr-workers" workers "--file" src))))
            (rc (at rr 0))
            (out (at rr 1))
            (err (at rr 2))
@@ -203,7 +209,7 @@
         (record-skip tly "t64_acr_dwarf_caps [aarch64]: build/alien-run or build/alien not found")
         (let* ((res (sh/exec-timeout 900 nil
                       (list alien-run "--no-cache" "--compiler" acr-comp "--cli" alien-cli "--lib-dir" "lib"
-                            "tests/acr/t64_acr_dwarf_caps.aln" "--" "--a64-only" "--alien" alien-cli "--compiler" acr-comp
+                            (fixture-src tly "t64_acr_dwarf_caps") "--" "--a64-only" "--alien" alien-cli "--compiler" acr-comp
                             "--qemu" qemu)
                       ""))
                (out (at res 1)))
@@ -223,7 +229,7 @@
         (record-skip tly (cat name ": alien-run or build/alien not found"))
         (let* ((r (sh/exec-timeout 900 nil
                     (list runner "--compiler" compiler "--cli" alien "--lib-dir" "lib"
-                      "tests/acr/t_w13b_tree_shake.aln" "--" "aarch64-linux" alien compiler qemu) ""))
+                      (fixture-src tly "t_w13b_tree_shake") "--" "aarch64-linux" alien compiler qemu) ""))
                (out (at r 1)))
           (cond
             ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
@@ -240,7 +246,7 @@
            (bin (sh/path-join work-dir "t73_acr_scale_500k_256w_o2_a64"))
            (cc (sh/exec-timeout 180 nil
                  (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp
-                       "--lib-dir" "lib" "--file" "tests/acr/t73_acr_scale_500k_256w.aln" "--bin" bin) "")))
+                       "--lib-dir" "lib" "--file" (fixture-src tly "t73_acr_scale_500k_256w") "--bin" bin) "")))
       (if (not (fx= (at cc 0) 0))
         (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
           (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
@@ -285,6 +291,10 @@
           (cons "ALIEN_ACR_URING_PBUF" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
           (cons "ALIEN_ACR_REACTORS" "") (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0"))
     (cat " " mode " W=" w " GC64K") nocli))
+
+;; A lib fixture step re-run without a binfmt_misc qemu-aarch64 entry (see run-a64-lib-case-nobinfmt).
+(def- nobinfmt-step ((name str) (tsecs i64)) -> (list any)
+  (list 'nobinfmt name tsecs))
 
 ;; Suite steps 1 of 3: the selftest, the single-file core fixtures and the t02 ablation, then the first lib fixtures
 ;; (all silent without build/alien except t_pmap_adopted_capture).
@@ -412,7 +422,7 @@
       (list (lib-step "t_r47_acr_uring_close_release" "4" 180 nil uring " io_uring=1" skip))
       (lib-steps "4" 180 nil (list "t_r16_acr_madvise_inward") skip)
       ;; Self re-exec on a host without binfmt_misc: env exits 126, not 127, and the fixture must try qemu.
-      (list (list 'nobinfmt "t_r16_acr_madvise_inward" 180) (list 'nobinfmt "t_r28_acr_idle_reclaim" 180))
+      (list (nobinfmt-step "t_r16_acr_madvise_inward" 180) (nobinfmt-step "t_r28_acr_idle_reclaim" 180))
       ;; t_r16_acr_tcp_rbuf: per-worker TCP receive scratch regions across workers, parks, host threads and sizes.
       (lib-steps "4" 180 nil (list "t_w9d_cblk_msg_leak" "t_w9b_runtime_perf" "t_r16_acr_tcp_rbuf") skip)
       (lib-steps "4" 240 st (list "t_w9e_tls_perf") skip)
@@ -599,7 +609,7 @@
       acr-comp alien-cli qemu work-dir verbose (cdr steps))))
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
-(def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
+(def- run-suite ((opts (map str any)) (work-dir str) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
   (let* ((qemu (resolve-qemu (get opts "qemu")))
          (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
          (alien-cli (resolve-tool (get opts "cli") "alien"))
@@ -621,8 +631,8 @@
                          nil))
               ;; build/alien runs every lib fixture below: without it they would silently drop out of the summary.
               (t0 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                    (mk-tally si sn)
-                    (record-fail (mk-tally si sn) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
+                    (mk-tally si sn idx)
+                    (record-fail (mk-tally si sn idx) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
                                  "the lib fixtures need build/alien and are not run")))
               (final (run-a64-steps t0 acr-comp alien-cli qemu work-dir (get opts "verbose")
                        (append (a64-steps-core) (a64-steps-mid) (a64-steps-waves)))))
@@ -632,7 +642,7 @@
          (if (and (fx= (at final 1) 0) (fx> (at final 0) 0)) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite (on shard 0).
-(def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
+(def- run-a64-cfg-regression ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs-ro !exec)
   (let* ((sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1))))
     (if (not (fx= (car sh-pair) 0))
       0
@@ -644,11 +654,34 @@
         (if (or (null qemu) (not (sh/exec-p qemu)) (null cli) (not (sh/exec-p cli))
                 (null compiler) (not (sh/exec-p compiler)))
           (progn (print (cat "[SKIP] " name " [aarch64]: qemu-aarch64 or compiler/CLI not found")) 0)
-          (let* ((o1 (run-a64-lib-case (mk-tally 0 1) compiler cli qemu name "4" 180 verbose
+          (let* ((o1 (run-a64-lib-case (mk-tally 0 1 idx) compiler cli qemu name "4" 180 verbose
                        (list "--strict-types") nil "" nil))
                  (o2 (run-a64-lib-case o1 compiler cli qemu name "4" 180 verbose
                        (list "--strict-types" "-O2") nil "" nil)))
             (if (fx= (at o2 1) 0) 0 1)))))))
+
+;; Run the CFG regression and the suite in the --work-dir or an auto-created scratch directory, removing an auto-created
+;; one (unless --keep-tmp) even when the suite raises, so no failure leaks a scratch directory.
+(def- run-in-work-dir ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
+  (let* ((explicit-wd (get opts "work-dir"))
+         (auto-wd (or (null explicit-wd) (fx= (len explicit-wd) 0)))
+         (work-dir (if auto-wd (sh/mktemp-dir "alien-acr-a64-tests") explicit-wd)))
+    (if (or (null work-dir) (not (sh/mkdir-p work-dir)))
+      (progn
+        (print-err "ERROR: failed to create scratch work directory")
+        1)
+      (let ((r (xa-try (lambda () -> i64
+                         (let* ((cfg-rc (run-a64-cfg-regression opts idx))
+                                (rc (run-suite opts work-dir idx)))
+                           (if (fx= cfg-rc 0) rc cfg-rc))))))
+        (if (and auto-wd (not (get opts "keep-tmp")))
+          (sh/rm-rf work-dir)
+          (print (cat "[INFO] scratch outputs kept in: " work-dir)))
+        (if (eq (at r 0) 'ok)
+          (at r 1)
+          (progn
+            (print-err (cat "run-acr-a64-tests: suite aborted: " (str (at r 1))))
+            1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
@@ -684,17 +717,12 @@
                        (str (get (cdr parsed) "shard"))))
        2)
       (t
-       (let* ((opts (cdr parsed))
-              (explicit-wd (get opts "work-dir"))
-              (auto-wd (or (null explicit-wd) (fx= (len explicit-wd) 0)))
-              (work-dir (if auto-wd (sh/mktemp-dir "alien-acr-a64-tests") explicit-wd)))
-         (if (or (null work-dir) (not (sh/mkdir-p work-dir)))
+       (let ((pf (reg/preflight)))
+         (if (not (null (at pf 0)))
            (progn
-             (print-err "ERROR: failed to create scratch work directory")
-             1)
-           (let* ((cfg-rc (run-a64-cfg-regression opts))
-                  (rc (run-suite opts work-dir)))
-             (if (and auto-wd (not (get opts "keep-tmp")))
-               (sh/rm-rf work-dir)
-               (print (cat "[INFO] scratch outputs kept in: " work-dir)))
-             (if (fx= cfg-rc 0) rc cfg-rc))))))))
+             (print-err (cat "run-acr-a64-tests: fixture preflight failed:\n  " (string-join (at pf 0) "\n  ")))
+             2)
+           (progn
+             (print (cat "[INFO] Preflight: " (str (len (at pf 2)))
+                         " ACR fixture sources resolved in tests/acr/ or tests/acr/net/"))
+             (run-in-work-dir (cdr parsed) (at pf 1)))))))))

@@ -83,7 +83,7 @@
     (check-case ctx pid-src "no-peer" (list "rt_acr_deliver_rmon_down") (append nodes reactor) nil)
     (check-case ctx "tests/acr/t13_tcp_epoll_reactor.aln" "t13_tcp_epoll_reactor"
       (list "rt_acr_tcp_listen" "rt_acr_reactor_poll_shard") nodes nil)
-    (check-case ctx "tests/acr/t30_acr_dist_v2.aln" "t30_acr_dist_v2"
+    (check-case ctx "tests/acr/net/t30_acr_dist_v2.aln" "t30_acr_dist_v2"
       (list "rt_acr_node_send_remote" "rt_acr_node_send_mon_req" "rt_w2p_peer_lookup" "rt_w2p_enc_val")
       nil (list "--strict-types"))
     (check-case ctx dio-src "dio" (list "rt_acr_io_sys_exec" "rt_acr_dio_submit_and_wait")

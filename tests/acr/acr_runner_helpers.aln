@@ -1,13 +1,17 @@
 ;;; tests/acr/acr_runner_helpers.aln -- Shared tally, sharding, tool lookup and diagnostics for the ACR suite runners
 ;;; Imported by run-acr-tests.aln (x86-64) and run-acr-a64-tests.aln (AArch64 under QEMU); not a fixture itself.
-;;; A tally is #(pass fail skip sub-skip seq shard-i shard-n): skip counts skipped stages/fixtures, sub-skip optional
-;;; host-tool sub-checks, and seq the next sequential step index that index-sharded runners test with shard-own-p.
+;;; A tally is #(pass fail skip sub-skip seq shard-i shard-n index): skip counts skipped stages/fixtures, sub-skip
+;;; optional host-tool sub-checks, seq the next sequential step index that index-sharded runners test with shard-own-p,
+;;; and index the fixture index the runner's preflight built once, carried so every stage resolves sources in O(1).
 
 (module acr_runner_helpers
   (import sh :as sh)
   (export mk-tally record-pass record-fail record-skip record-subskip record-subskips shard-own-p shard-next
           parse-shard-spec shard-filter resolve-tool short-diag head-diag timed-exec script-args hook-negative-cases
-          hook-negative-one)
+          hook-negative-one fixture-lib-dirs Tally)
+
+  ;; #(pass fail skip sub-skip seq shard-i shard-n index); index is the (map str bool) reg/preflight returns.
+  (type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
 
   ;; True for an ASCII whitespace byte (TAB, LF, VT, FF, CR or space), the set str/trim strips.
   (def- ws-p ((b i64)) -> bool
@@ -61,54 +65,56 @@
         (neg (fx- 0 v))
         (t v))))
 
-  ;; Increment tally slot k.
-  (def- bump ((tly (vec i64)) (k i64)) -> (vec i64)
-    (put tly k (fx+ (at tly k) 1)))
+  ;; Return a zeroed tally for shard si/sn (0/1 when unsharded) that carries the fixture index idx.
+  (def mk-tally ((si i64) (sn i64) (idx (map str bool))) -> Tally
+    (vec 0 0 0 0 0 si sn idx))
 
-  ;; Return a zeroed tally for shard si/sn (0/1 when unsharded).
-  (def mk-tally ((si i64) (sn i64)) -> (vec i64)
-    (vec 0 0 0 0 0 si sn))
+  ;; The trusted import roots for fixture builds: lib/, then tests/acr/ so the fixtures in tests/acr/net/ can import the
+  ;; shared acr_*_helpers modules (the compiler searches the fixture's own directory first).
+  (def fixture-lib-dirs () -> (list str)
+    (list "--lib-dir" "lib" "--lib-dir" "tests/acr"))
 
   ;; Increment the pass counter in tally and print a [PASS] status line.
-  (def record-pass ((tly (vec i64)) (msg str)) -> (vec i64) !io
+  (def record-pass ((tly Tally) (msg str)) -> Tally !io
     (print (cat "[PASS] " msg))
-    (bump tly 0))
+    (put tly 0 (fx+ (at tly 0) 1)))
 
   ;; Increment the fail counter in tally and print a [FAIL] line plus an indented detail line when detail is non-empty.
-  (def record-fail ((tly (vec i64)) (msg str) (detail str)) -> (vec i64) !io
+  (def record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
     (print (cat "[FAIL] " msg))
     (if (fx> (len detail) 0)
       (print (cat "       " detail))
       nil)
-    (bump tly 1))
+    (put tly 1 (fx+ (at tly 1) 1)))
 
   ;; Increment the stage/fixture skip counter in tally and print a [SKIP] status line.
-  (def record-skip ((tly (vec i64)) (msg str)) -> (vec i64) !io
+  (def record-skip ((tly Tally) (msg str)) -> Tally !io
     (print (cat "[SKIP] " msg))
-    (bump tly 2))
+    (put tly 2 (fx+ (at tly 2) 1)))
 
   ;; Increment the optional-tool sub-check skip counter in tally and print a [SKIP] status line.
-  (def record-subskip ((tly (vec i64)) (msg str)) -> (vec i64) !io
+  (def record-subskip ((tly Tally) (msg str)) -> Tally !io
     (print (cat "[SKIP] " msg))
-    (bump tly 3))
+    (put tly 3 (fx+ (at tly 3) 1)))
 
   ;; Record each distinct `[SKIP]` line of a passing fixture's output (from tk/skip-scan) as a skip of tag in slot k (2 or
   ;; 3), so a skipped sub-check is counted (and fails --strict) instead of vanishing behind the fixture's PASS.
-  (def record-subskips ((tly (vec i64)) (tag str) (lines (list str)) (k i64)) -> (vec i64) !io
+  (def record-subskips ((tly Tally) (tag str) (lines (list str)) (k i64)) -> Tally !io
     (if (null lines)
       tly
       (let* ((ln (car lines))
              (why (if (and (fx>= (len ln) 7) (string-eq-at ln 0 "[SKIP] ")) (sub ln 7 (len ln)) ln)))
         (print (cat "[SKIP] " tag ": " why))
-        (record-subskips (bump tly k) tag (cdr lines) k))))
+        (record-subskips (if (fx= k 2) (put tly 2 (fx+ (at tly 2) 1)) (put tly 3 (fx+ (at tly 3) 1)))
+          tag (cdr lines) k))))
 
   ;; True when the next sequential step index belongs to this shard.
-  (def shard-own-p ((tly (vec i64))) -> bool
+  (def shard-own-p ((tly Tally)) -> bool
     (fx= (fxmod (at tly 4) (at tly 6)) (at tly 5)))
 
   ;; Advance the sequential step index by 1 while preserving the counters and shard config.
-  (def shard-next ((tly (vec i64))) -> (vec i64)
-    (bump tly 4))
+  (def shard-next ((tly Tally)) -> Tally
+    (put tly 4 (fx+ (at tly 4) 1)))
 
   ;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
   (def parse-shard-spec ((spec (? str))) -> (? (pair i64 i64))
@@ -181,12 +187,11 @@
           (cons "t08_reject_hook_nocap" "must declare !io")
           (cons "t08_reject_hook_first_class" "first-class value")))
 
-  ;; Compile hook fixture name with ACR entry at tier (O1/O2) and return "" when acr-pass rejects it with needle and
-  ;; leaves no ELF, else the failure detail (in the AArch64 runner's ELF naming and head-diag policy when a64).
-  (def hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str) (a64 bool))
+  ;; Compile hook fixture name from source src with ACR entry at tier (O1/O2) and return "" when acr-pass rejects it with
+  ;; needle and leaves no ELF, else the failure detail (in the AArch64 runner's ELF naming and head-diag policy when a64).
+  (def hook-negative-one ((acr-comp str) (work-dir str) (name str) (src str) (needle str) (entry str) (tier str) (a64 bool))
     -> str (!io !fs !exec)
-    (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-           (out-elf (sh/path-join work-dir (cat name "_" tier (if a64 "_a64" "") "_should_not_exist")))
+    (let* ((out-elf (sh/path-join work-dir (cat name "_" tier (if a64 "_a64" "") "_should_not_exist")))
            (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
            (res (timed-exec 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf)))
            (rc (at res 0))
