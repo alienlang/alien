@@ -165,27 +165,25 @@
   (def- bsearch-bin ((cuts f64-vec) (base i64) (val f64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi)
       lo
-      (let ((mid (fx/ (fx+ lo hi) 2)))
+      (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (f64-le val (f64-vec-ref cuts (fx+ base mid)))
           (bsearch-bin cuts base val lo mid)
           (bsearch-bin cuts base val (fx+ mid 1) hi)))))
 
+  ;; Quantizes column col over rows [0..n) with running x-offset and output offset (zero per-row multiply).
   (def- quant-col-rows ((x f64-vec) (cuts f64-vec) (out !i64-vec)
-                        (n i64) (d i64) (n-cuts i64) (col i64) (cbase i64)
-                        (obase i64) (i i64)) -> !i64-vec
-    (if (fx>= i n)
+                        (d i64) (n-cuts i64) (cbase i64) (xoff i64) (ooff i64) (oend i64)) -> !i64-vec
+    (if (fx>= ooff oend)
       out
-      (let* ((v (f64-vec-ref x (fx+ (fx* i d) col)))
-             (bin (bsearch-bin cuts cbase v 0 n-cuts)))
-        (quant-col-rows x cuts (i64-vec-set out (fx+ obase i) bin)
-          n d n-cuts col cbase obase (fx+ i 1)))))
+      (let ((bin (bsearch-bin cuts cbase (f64-vec-ref x xoff) 0 n-cuts)))
+        (quant-col-rows x cuts (i64-vec-set out ooff bin) d n-cuts cbase (fx+ xoff d) (fx+ ooff 1) oend))))
 
   (def- quant-cols-loop ((x f64-vec) (cuts f64-vec) (out !i64-vec)
                          (n i64) (d i64) (n-cuts i64) (col i64)) -> i64-vec
     (if (fx>= col d)
       out
-      (let (((o2 !i64-vec) (quant-col-rows x cuts out n d n-cuts col
-                             (fx* col n-cuts) (fx* col n) 0)))
+      (let* ((ob (fx* col n))
+             ((o2 !i64-vec) (quant-col-rows x cuts out d n-cuts (fx* col n-cuts) col ob (fx+ ob n))))
         (quant-cols-loop x cuts o2 n d n-cuts (fx+ col 1)))))
 
   ;; Quantize row-major matrix x [n * d] into column-major bin indices [d * n].
@@ -351,19 +349,29 @@
           (f64-vec-set lh lf (f64+ (f64-vec-ref lh lf) (f64-vec-ref h i)))
           (fx+ i 1) n))))
 
-  ;; Accumulates column col's bin gradient and Hessian histograms into reusable !f64-vec buffers hg and hh.
+  ;; Zeroes !f64-vec v[i..n) in place (8-wide AVX-512 / 4-wide AVX2; eliminates per-column heap allocations).
+  (def- zero-f64v ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (zero-f64v (f64-vec-set v i 0.0) (fx+ i 1) n)))
+
+  ;; Accumulates root-level (n-leaves == 1) interleaved (g, h) histogram into gh[2*b..2*b+1] (0 leaf-id loads).
+  (def- build-col-hist-root ((qmat i64-vec) (g f64-vec) (h f64-vec) (gh !f64-vec)
+                             (qi i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) gh
+      (let* ((p (fxshl (i64-vec-ref qmat qi) 1))
+             (vg (f64+ (f64-vec-ref gh p) (f64-vec-ref g i)))
+             (vh (f64+ (f64-vec-ref gh (fx+ p 1)) (f64-vec-ref h i))))
+        (build-col-hist-root qmat g h (f64-vec-set (f64-vec-set gh p vg) (fx+ p 1) vh) (fx+ qi 1) (fx+ i 1) n))))
+
+  ;; Accumulates column col's interleaved (g, h) histogram into reusable !f64-vec gh[2*(lf*nb+b)..+1] (1 cache line/row).
   (def- build-col-hist-into ((qmat i64-vec) (leaf-id i64-vec) (g f64-vec) (h f64-vec)
-                             (hg !f64-vec) (hh !f64-vec) (col-off i64) (nb i64)
-                             (i i64) (n i64)) -> vec
-    (if (fx>= i n)
-      (vec hg hh)
-      (let* ((b (i64-vec-ref qmat (fx+ col-off i)))
+                             (gh !f64-vec) (qi i64) (nb i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) gh
+      (let* ((b (i64-vec-ref qmat qi))
              (lf (i64-vec-ref leaf-id i))
-             (slot (fx+ (fx* lf nb) b)))
-        (build-col-hist-into qmat leaf-id g h
-          (f64-vec-set hg slot (f64+ (f64-vec-ref hg slot) (f64-vec-ref g i)))
-          (f64-vec-set hh slot (f64+ (f64-vec-ref hh slot) (f64-vec-ref h i)))
-          col-off nb (fx+ i 1) n))))
+             (p (fxshl (fx+ (fx* lf nb) b) 1))
+             (vg (f64+ (f64-vec-ref gh p) (f64-vec-ref g i)))
+             (vh (f64+ (f64-vec-ref gh (fx+ p 1)) (f64-vec-ref h i))))
+        (build-col-hist-into qmat leaf-id g h (f64-vec-set (f64-vec-set gh p vg) (fx+ p 1) vh) (fx+ qi 1) nb (fx+ i 1) n))))
 
   ;; Converts a finite scalar into signed-log representation (sign in {-1,0,1}, log|g|).
   (def- f64->slog ((g f64)) -> (values i64 f64)
@@ -456,67 +464,67 @@
   (def- direct-gain ((gl f64) (hl f64) (gr f64) (hr f64) (l2 f64) (base-s f64)) -> f64
     (f64- (f64+ (leaf-score-pos gl hl l2) (leaf-score-pos gr hr l2)) base-s))
 
-  (def- scan-bins-for-leaf ((hg f64-vec) (hh f64-vec) (lg f64) (lh f64) (base-s f64)
-                            (gains !f64-vec) (slot-base i64) (nb i64)
+  (def- scan-bins-for-leaf ((gh &f64-vec) (lg f64) (lh f64) (base-s f64)
+                            (gains !f64-vec) (p2 i64) (nbm1 i64)
                             (l2 f64) (min-h f64) (b i64) (gl f64) (hl f64)) -> !f64-vec
-    (if (fx>= b (fx- nb 1))
+    (if (fx>= b nbm1)
       gains
-      (let* ((gl1 (f64+ gl (f64-vec-ref hg (fx+ slot-base b))))
-             (hl1 (f64+ hl (f64-vec-ref hh (fx+ slot-base b))))
+      (let* ((gl1 (f64+ gl (f64-vec-ref gh p2)))
+             (hl1 (f64+ hl (f64-vec-ref gh (fx+ p2 1))))
              (gr1 (f64- lg gl1))
              (hr1 (f64- lh hl1)))
         (if (and (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
           (let ((dg (direct-gain gl1 hl1 gr1 hr1 l2 base-s)))
-            (scan-bins-for-leaf hg hh lg lh base-s
+            (scan-bins-for-leaf gh lg lh base-s
               (f64-vec-set gains b (f64+ (f64-vec-ref gains b) dg))
-              slot-base nb l2 min-h (fx+ b 1) gl1 hl1))
-          (scan-bins-for-leaf hg hh lg lh base-s gains slot-base nb l2 min-h (fx+ b 1) gl1 hl1)))))
+              (fx+ p2 2) nbm1 l2 min-h (fx+ b 1) gl1 hl1))
+          (scan-bins-for-leaf gh lg lh base-s gains (fx+ p2 2) nbm1 l2 min-h (fx+ b 1) gl1 hl1)))))
 
-  (def- eval-col-leaves ((hg f64-vec) (hh f64-vec) (lg f64-vec) (lh f64-vec)
+  (def- eval-col-leaves ((gh &f64-vec) (lg f64-vec) (lh f64-vec)
                          (gains !f64-vec) (nb i64) (l2 f64) (min-h f64)
-                         (lf i64) (n-leaves i64)) -> f64-vec
+                         (lf i64) (n-leaves i64)) -> !f64-vec
     (if (fx>= lf n-leaves)
       gains
       (let* ((lgi (f64-vec-ref lg lf))
              (lhi (f64-vec-ref lh lf))
              (bs (leaf-score lgi lhi l2))
-             ((g2 !f64-vec) (scan-bins-for-leaf hg hh lgi lhi bs gains
-                              (fx* lf nb) nb l2 min-h 0 0.0 0.0)))
-        (eval-col-leaves hg hh lg lh g2 nb l2 min-h (fx+ lf 1) n-leaves))))
+             ((g2 !f64-vec) (scan-bins-for-leaf gh lgi lhi bs gains
+                              (fxshl (fx* lf nb) 1) (fx- nb 1) l2 min-h 0 0.0 0.0)))
+        (eval-col-leaves gh lg lh g2 nb l2 min-h (fx+ lf 1) n-leaves))))
 
   ;; Writes signed-log pair (ns, nlm) into gpair[p2..p2+1] cleanly without PWF proof kill across multi-value calls.
   (def- set-gpair-slot ((gpair !f64-vec) (p2 i64) (ns i64) (nlm f64)) -> !f64-vec
     (f64-vec-set (f64-vec-set gpair p2 (f64 ns)) (fx+ p2 1) nlm))
 
   ;; Accumulates one leaf's exact signed-log split gains into packed gpair[2*b]=sign, gpair[2*b+1]=log|gain|.
-  (def- scan-bins-for-leaf-log ((hg f64-vec) (hh f64-vec) (lg f64) (lh f64)
-                                (gpair !f64-vec) (slot-base i64) (nb i64)
+  (def- scan-bins-for-leaf-log ((gh &f64-vec) (lg f64) (lh f64)
+                                (gpair !f64-vec) (p2 i64) (nbm1 i64)
                                 (l2 f64) (min-h f64) (b i64) (gl f64) (hl f64)) -> !f64-vec
-    (if (fx>= b (fx- nb 1))
+    (if (fx>= b nbm1)
       gpair
-      (let* ((gl1 (f64+ gl (f64-vec-ref hg (fx+ slot-base b))))
-             (hl1 (f64+ hl (f64-vec-ref hh (fx+ slot-base b))))
+      (let* ((gl1 (f64+ gl (f64-vec-ref gh p2)))
+             (hl1 (f64+ hl (f64-vec-ref gh (fx+ p2 1))))
              (gr1 (f64- lg gl1))
              (hr1 (f64- lh hl1)))
         (if (and (f64> hl1 0.0) (f64> hr1 0.0) (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
-          (let* ((p2 (fxshl b 1))
-                 (cs (f64->int (f64-vec-ref gpair p2)))
-                 (clm (f64-vec-ref gpair (fx+ p2 1))))
+          (let* ((gp2 (fxshl b 1))
+                 (cs (f64->int (f64-vec-ref gpair gp2)))
+                 (clm (f64-vec-ref gpair (fx+ gp2 1))))
             (bind ((ds i64) (dlm f64)) (split-gain-slog gl1 hl1 gr1 hr1 l2)
               (bind ((ns i64) (nlm f64)) (slog-add cs clm ds dlm)
-                (scan-bins-for-leaf-log hg hh lg lh (set-gpair-slot gpair p2 ns nlm)
-                  slot-base nb l2 min-h (fx+ b 1) gl1 hl1))))
-          (scan-bins-for-leaf-log hg hh lg lh gpair slot-base nb l2 min-h (fx+ b 1) gl1 hl1)))))
+                (scan-bins-for-leaf-log gh lg lh (set-gpair-slot gpair gp2 ns nlm)
+                  (fx+ p2 2) nbm1 l2 min-h (fx+ b 1) gl1 hl1))))
+          (scan-bins-for-leaf-log gh lg lh gpair (fx+ p2 2) nbm1 l2 min-h (fx+ b 1) gl1 hl1)))))
 
   ;; Evaluates every leaf's contribution across all bins in exact signed-log domain when direct gain overflows.
-  (def- eval-col-leaves-log ((hg f64-vec) (hh f64-vec) (lg f64-vec) (lh f64-vec)
+  (def- eval-col-leaves-log ((gh &f64-vec) (lg f64-vec) (lh f64-vec)
                              (gpair !f64-vec) (nb i64) (l2 f64) (min-h f64)
                              (lf i64) (n-leaves i64)) -> f64-vec
     (if (fx>= lf n-leaves)
       gpair
-      (let (((g2 !f64-vec) (scan-bins-for-leaf-log hg hh (f64-vec-ref lg lf) (f64-vec-ref lh lf)
-                             gpair (fx* lf nb) nb l2 min-h 0 0.0 0.0)))
-        (eval-col-leaves-log hg hh lg lh g2 nb l2 min-h (fx+ lf 1) n-leaves))))
+      (let (((g2 !f64-vec) (scan-bins-for-leaf-log gh (f64-vec-ref lg lf) (f64-vec-ref lh lf)
+                             gpair (fxshl (fx* lf nb) 1) (fx- nb 1) l2 min-h 0 0.0 0.0)))
+        (eval-col-leaves-log gh lg lh g2 nb l2 min-h (fx+ lf 1) n-leaves))))
 
   ;; Finds the bin with maximum signed-log gain in packed gpair (threshold -1.0 matches argmax-f64).
   (def- argmax-slog ((gpair f64-vec) (i i64) (n i64) (best-i i64) (best-s i64) (best-lm f64)) -> (values i64 i64 f64)
@@ -529,30 +537,23 @@
           (argmax-slog gpair (fx+ i 1) n i si lmi)
           (argmax-slog gpair (fx+ i 1) n best-i best-s best-lm)))))
 
-  (def- argmax-f64 ((v f64-vec) (i i64) (n i64) (best-i i64) (best-v f64)) -> vec
+  ;; Unboxed argmax over borrowed &f64-vec gains[i..n), returning (values best-i best-v) with zero allocation.
+  (def- argmax-f64 ((v &f64-vec) (i i64) (n i64) (best-i i64) (best-v f64)) -> (values i64 f64)
     (if (fx>= i n)
-      (vec best-i best-v)
+      (values best-i best-v)
       (let ((vi (f64-vec-ref v i)))
         (if (f64> vi best-v)
           (argmax-f64 v (fx+ i 1) n i vi)
           (argmax-f64 v (fx+ i 1) n best-i best-v)))))
 
-  ;; Evaluates one candidate column in direct domain, falling back to signed-log domain on any non-finite gain.
-  (def- eval-col-best ((hg f64-vec) (hh f64-vec) (lg f64-vec) (lh f64-vec)
-                       (nb i64) (n-leaves i64) (l2 f64) (min-h f64)) -> (values i64 i64 f64)
-    (let* ((nbm1 (fx- nb 1))
-           ((gb0 !f64-vec) (f64-vec-make nbm1 0.0))
-           (gains (eval-col-leaves hg hh lg lh gb0 nb l2 min-h 0 n-leaves)))
-      (if (all-finite-f64? gains 0 nbm1)
-        (let ((bm (argmax-f64 gains 0 nbm1 0 -1.0)))
-          (values (at bm 0) 2 (at bm 1)))
-        (let* (((gp0 !f64-vec) (f64-vec-make (fx* nbm1 2) 0.0))
-               (gpair (eval-col-leaves-log hg hh lg lh gp0 nb l2 min-h 0 n-leaves)))
-          (argmax-slog gpair 0 nbm1 0 -1 0.0)))))
+  ;; Returns true iff every lane in borrowed &f64-vec v[i..n) is finite.
+  (def- all-finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (all-finite-b? v (fx+ i 1) n))))
 
-  ;; Selects the best feature and bin across all leaves; best-s=2 tracks finite fast-path gain, else signed-log (s, lm).
+  ;; Selects the best feature and bin across all leaves reusing affine gh and gains buffers (zero per-col alloc).
   (def- pick-best-split ((qmat i64-vec) (leaf-id i64-vec) (g f64-vec) (h f64-vec)
-                         (lg f64-vec) (lh f64-vec) (n i64) (d i64) (nb i64) (n-leaves i64)
+                         (lg f64-vec) (lh f64-vec) (gh !f64-vec) (gains !f64-vec)
+                         (n i64) (d i64) (nb i64) (n-leaves i64)
                          (l2 f64) (min-h f64) (col-sub f64) (rng i64)
                          (col i64) (best-f i64) (best-b i64) (best-s i64) (best-g f64)) -> vec
     (if (fx>= col d)
@@ -560,25 +561,32 @@
       (let* ((rng1 (_cu/lcg-next rng))
              (u (f64/ (f64 rng1) 2147483647.0)))
         (if (and (f64< col-sub 0.999999) (f64> u col-sub))
-          (pick-best-split qmat leaf-id g h lg lh n d nb n-leaves l2 min-h col-sub
+          (pick-best-split qmat leaf-id g h lg lh gh gains n d nb n-leaves l2 min-h col-sub
             rng1 (fx+ col 1) best-f best-b best-s best-g)
-          (let* (((hg0 !f64-vec) (f64-vec-make (fx* n-leaves nb) 0.0))
-                 ((hh0 !f64-vec) (f64-vec-make (fx* n-leaves nb) 0.0))
-                 (hist (build-col-hist-into qmat leaf-id g h hg0 hh0 (fx* col n) nb 0 n)))
+          (let* ((gh-sz (fxshl (fx* n-leaves nb) 1))
+                 (nbm1 (fx- nb 1))
+                 ((gh0 !f64-vec) (zero-f64v gh 0 gh-sz))
+                 ((gh1 !f64-vec) (if (fx= n-leaves 1)
+                                   (build-col-hist-root qmat g h gh0 (fx* col n) 0 n)
+                                   (build-col-hist-into qmat leaf-id g h gh0 (fx* col n) nb 0 n)))
+                 ((gn1 !f64-vec) (eval-col-leaves gh1 lg lh (zero-f64v gains 0 nbm1) nb l2 min-h 0 n-leaves)))
             (bind ((cb i64) (cs i64) (cg f64))
-                  (eval-col-best (at hist 0) (at hist 1) lg lh nb n-leaves l2 min-h)
+                  (if (all-finite-b? gn1 0 nbm1)
+                    (bind ((bi i64) (bv f64)) (argmax-f64 gn1 0 nbm1 0 -1.0) (values bi 2 bv))
+                    (let ((gpair (eval-col-leaves-log gh1 lg lh (f64-vec-make (fxshl nbm1 1) 0.0) nb l2 min-h 0 n-leaves)))
+                      (argmax-slog gpair 0 nbm1 0 -1 0.0)))
               (if (and (fx= best-s 2) (fx= cs 2))
                 (if (f64> cg best-g)
-                  (pick-best-split qmat leaf-id g h lg lh n d nb n-leaves l2 min-h col-sub
+                  (pick-best-split qmat leaf-id g h lg lh gh1 gn1 n d nb n-leaves l2 min-h col-sub
                     rng1 (fx+ col 1) col cb 2 cg)
-                  (pick-best-split qmat leaf-id g h lg lh n d nb n-leaves l2 min-h col-sub
+                  (pick-best-split qmat leaf-id g h lg lh gh1 gn1 n d nb n-leaves l2 min-h col-sub
                     rng1 (fx+ col 1) best-f best-b 2 best-g))
                 (bind ((bs0 i64) (blm0 f64)) (if (fx= best-s 2) (f64->slog best-g) (values best-s best-g))
                   (bind ((cs0 i64) (clm0 f64)) (if (fx= cs 2) (f64->slog cg) (values cs cg))
                     (if (slog-gt? cs0 clm0 bs0 blm0)
-                      (pick-best-split qmat leaf-id g h lg lh n d nb n-leaves l2 min-h col-sub
+                      (pick-best-split qmat leaf-id g h lg lh gh1 gn1 n d nb n-leaves l2 min-h col-sub
                         rng1 (fx+ col 1) col cb cs0 clm0)
-                      (pick-best-split qmat leaf-id g h lg lh n d nb n-leaves l2 min-h col-sub
+                      (pick-best-split qmat leaf-id g h lg lh gh1 gn1 n d nb n-leaves l2 min-h col-sub
                         rng1 (fx+ col 1) best-f best-b bs0 blm0)))))))))))
 
   (def- advance-leaf-ids ((qmat i64-vec) (src i64-vec) (dst !i64-vec) (col-off i64) (cut i64)
@@ -634,8 +642,9 @@
     (if (fx>= lvl depth)
       (vec leaf-id (i64-vec-from-list (reverse facc)) (i64-vec-from-list (reverse bacc)) rng)
       (let* ((lt (accum-leaf-totals leaf-id g h (f64-vec-make n-leaves 0.0) (f64-vec-make n-leaves 0.0) 0 n))
-             (sp (pick-best-split qmat leaf-id g h (at lt 0) (at lt 1) n d nb n-leaves
-                   l2 min-h col-sub rng 0 0 0 2 -1.0))
+             (sp (pick-best-split qmat leaf-id g h (at lt 0) (at lt 1)
+                   (f64-vec-make (fxshl (fx* n-leaves nb) 1) 0.0) (f64-vec-make (fx- nb 1) 0.0)
+                   n d nb n-leaves l2 min-h col-sub rng 0 0 0 2 -1.0))
              (bf (at sp 0))
              (bb (at sp 1))
              (rng2 (at sp 3))
@@ -784,20 +793,67 @@
   ;; Prediction
   ;; ---------------------------------------------------------------------------
 
-  ;; Routes one quantized row through an ObliviousTree to its leaf index.
-  (def- route-tree-row ((qmat i64-vec) (feats i64-vec) (bins i64-vec)
-                        (n i64) (row i64) (lvl i64) (depth i64) (lf i64)) -> i64
-    (if (fx>= lvl depth) lf
-      (let* ((f (i64-vec-ref feats lvl)) (b (i64-vec-ref bins lvl))
-             (bit (if (fx> (i64-vec-ref qmat (fx+ (fx* f n) row)) b) 1 0)))
-        (route-tree-row qmat feats bins n row (fx+ lvl 1) depth (fx+ (fxshl lf 1) bit)))))
+  ;; Precomputes column offsets feats[lvl] * n once per oblivious tree (eliminates depth*n multiplies per tree).
+  (def- build-foffs ((feats i64-vec) (n i64) (i i64) (d i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i d) dst (build-foffs feats n (fx+ i 1) d (i64-vec-set dst i (fx* (i64-vec-ref feats i) n)))))
 
-  ;; Accumulates predictions from one ObliviousTree for rows i..n-1 into out.
-  (def- pred-tree-rows ((qmat i64-vec) (tree ObliviousTree) (out !f64-vec) (n i64) (i i64)) -> !f64-vec
+  ;; Routes one quantized row through an ObliviousTree using precomputed column offsets foffs[0..depth).
+  (def- route-tree-row ((qmat i64-vec) (foffs i64-vec) (bins i64-vec) (row i64) (lvl i64) (depth i64) (lf i64)) -> i64
+    (if (fx>= lvl depth) lf
+      (let ((bit (if (fx> (i64-vec-ref qmat (fx+ (i64-vec-ref foffs lvl) row)) (i64-vec-ref bins lvl)) 1 0)))
+        (route-tree-row qmat foffs bins row (fx+ lvl 1) depth (fx+ (fxshl lf 1) bit)))))
+
+  ;; Register-held depth-5 oblivious tree row prediction loop (0 inner loop, 0 per-row mul, 0 struct loads).
+  (def- pred-tree-d5 ((qmat i64-vec) (leaves f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64)
+                      (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let* ((lf (route-tree-row qmat (oblivioustree-feats tree) (oblivioustree-bins tree) n i 0 (oblivioustree-depth tree) 0))
-             (dv (f64-vec-ref (oblivioustree-leaves tree) lf)))
-        (pred-tree-rows qmat tree (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) n (fx+ i 1)))))
+      (let* ((l0 (if (fx> (i64-vec-ref qmat (fx+ o0 i)) b0) 1 0))
+             (l1 (fx+ (fxshl l0 1) (if (fx> (i64-vec-ref qmat (fx+ o1 i)) b1) 1 0)))
+             (l2 (fx+ (fxshl l1 1) (if (fx> (i64-vec-ref qmat (fx+ o2 i)) b2) 1 0)))
+             (l3 (fx+ (fxshl l2 1) (if (fx> (i64-vec-ref qmat (fx+ o3 i)) b3) 1 0)))
+             (lf (fx+ (fxshl l3 1) (if (fx> (i64-vec-ref qmat (fx+ o4 i)) b4) 1 0))))
+        (pred-tree-d5 qmat leaves o0 o1 o2 o3 o4 b0 b1 b2 b3 b4
+          (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf))) (fx+ i 1) n))))
+
+  ;; Register-held depth-6 oblivious tree row prediction loop (0 inner loop, 0 per-row mul, 0 struct loads).
+  (def- pred-tree-d6 ((qmat i64-vec) (leaves f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) (o5 i64)
+                      (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((l0 (if (fx> (i64-vec-ref qmat (fx+ o0 i)) b0) 1 0))
+             (l1 (fx+ (fxshl l0 1) (if (fx> (i64-vec-ref qmat (fx+ o1 i)) b1) 1 0)))
+             (l2 (fx+ (fxshl l1 1) (if (fx> (i64-vec-ref qmat (fx+ o2 i)) b2) 1 0)))
+             (l3 (fx+ (fxshl l2 1) (if (fx> (i64-vec-ref qmat (fx+ o3 i)) b3) 1 0)))
+             (l4 (fx+ (fxshl l3 1) (if (fx> (i64-vec-ref qmat (fx+ o4 i)) b4) 1 0)))
+             (lf (fx+ (fxshl l4 1) (if (fx> (i64-vec-ref qmat (fx+ o5 i)) b5) 1 0))))
+        (pred-tree-d6 qmat leaves o0 o1 o2 o3 o4 o5 b0 b1 b2 b3 b4 b5
+          (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref leaves lf))) (fx+ i 1) n))))
+
+  ;; General hoisted oblivious tree row prediction loop for depths != 5, 6.
+  (def- pred-tree-gen ((qmat i64-vec) (foffs i64-vec) (bins i64-vec) (leaves f64-vec)
+                       (depth i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((dv (f64-vec-ref leaves (route-tree-row qmat foffs bins i 0 depth 0))))
+        (pred-tree-gen qmat foffs bins leaves depth (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) (fx+ i 1) n))))
+
+  ;; Accumulates predictions from one ObliviousTree for rows 0..n-1 into out with hoisted offsets.
+  (def- pred-tree-rows ((qmat i64-vec) (tree ObliviousTree) (out !f64-vec) (n i64) (_i i64)) -> !f64-vec
+    (let ((feats (oblivioustree-feats tree)) (bins (oblivioustree-bins tree))
+          (leaves (oblivioustree-leaves tree)) (depth (oblivioustree-depth tree)))
+      (cond
+        ((fx= depth 5)
+         (pred-tree-d5 qmat leaves
+           (fx* (i64-vec-ref feats 0) n) (fx* (i64-vec-ref feats 1) n) (fx* (i64-vec-ref feats 2) n)
+           (fx* (i64-vec-ref feats 3) n) (fx* (i64-vec-ref feats 4) n)
+           (i64-vec-ref bins 0) (i64-vec-ref bins 1) (i64-vec-ref bins 2) (i64-vec-ref bins 3) (i64-vec-ref bins 4)
+           out 0 n))
+        ((fx= depth 6)
+         (pred-tree-d6 qmat leaves
+           (fx* (i64-vec-ref feats 0) n) (fx* (i64-vec-ref feats 1) n) (fx* (i64-vec-ref feats 2) n)
+           (fx* (i64-vec-ref feats 3) n) (fx* (i64-vec-ref feats 4) n) (fx* (i64-vec-ref feats 5) n)
+           (i64-vec-ref bins 0) (i64-vec-ref bins 1) (i64-vec-ref bins 2) (i64-vec-ref bins 3) (i64-vec-ref bins 4)
+           (i64-vec-ref bins 5) out 0 n))
+        (t
+         (pred-tree-gen qmat (build-foffs feats n 0 depth (i64-vec-make depth 0)) bins leaves depth out 0 n)))))
 
   ;; Accumulates predictions across ObliviousTrees t-idx..nt-1 into out.
   (def- pred-trees-loop ((qmat i64-vec) (trees (vec ObliviousTree)) (out !f64-vec) (t-idx i64) (nt i64) (n i64)) -> f64-vec
@@ -878,24 +934,23 @@
   ;; Sums g and h directly over flat rows [i..n) without rows[] allocation or indirection.
   (def- lw-sum-root ((g f64-vec) (h f64-vec) (i i64) (n i64) (gs f64) (hs f64)) -> (values f64 f64)
     (if (fx>= i n) (values gs hs) (lw-sum-root g h (fx+ i 1) n (f64+ gs (f64-vec-ref g i)) (f64+ hs (f64-vec-ref h i)))))
-  ;; Builds root bin histogram directly over flat rows [i..n) without rows[] indirection.
-  (def- lw-build-root-hist ((qmat i64-vec) (g f64-vec) (h f64-vec) (hg !f64-vec) (hh !f64-vec)
-                            (col-off i64) (i i64) (n i64)) -> vec
-    (if (fx>= i n) (vec hg hh)
-      (let ((b (i64-vec-ref qmat (fx+ col-off i))))
-        (lw-build-root-hist qmat g h
-          (f64-vec-set hg b (f64+ (f64-vec-ref hg b) (f64-vec-ref g i)))
-          (f64-vec-set hh b (f64+ (f64-vec-ref hh b) (f64-vec-ref h i)))
-          col-off (fx+ i 1) n))))
-  ;; Accumulates bin histogram ONLY over row slice rows[p..e) (strictly ascending, O(|leaf|) instead of O(n)).
+  ;; Builds interleaved root bin histogram gh[2*b..2*b+1] directly over flat rows [i..n) (1 cache line/row).
+  (def- lw-build-root-hist ((qmat i64-vec) (g f64-vec) (h f64-vec) (gh !f64-vec)
+                            (qi i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) gh
+      (let* ((p (fxshl (i64-vec-ref qmat qi) 1))
+             (vg (f64+ (f64-vec-ref gh p) (f64-vec-ref g i)))
+             (vh (f64+ (f64-vec-ref gh (fx+ p 1)) (f64-vec-ref h i))))
+        (lw-build-root-hist qmat g h (f64-vec-set (f64-vec-set gh p vg) (fx+ p 1) vh) (fx+ qi 1) (fx+ i 1) n))))
+  ;; Accumulates interleaved bin histogram gh[2*b..2*b+1] ONLY over row slice rows[p..e) (strictly ascending).
   (def- lw-build-node-hist ((qmat i64-vec) (rows &i64-vec) (g f64-vec) (h f64-vec)
-                            (hg !f64-vec) (hh !f64-vec) (col-off i64) (p i64) (e i64)) -> vec
-    (if (fx>= p e) (vec hg hh)
-      (let* ((r (i64-vec-ref rows p)) (b (i64-vec-ref qmat (fx+ col-off r))))
-        (lw-build-node-hist qmat rows g h
-          (f64-vec-set hg b (f64+ (f64-vec-ref hg b) (f64-vec-ref g r)))
-          (f64-vec-set hh b (f64+ (f64-vec-ref hh b) (f64-vec-ref h r)))
-          col-off (fx+ p 1) e))))
+                            (gh !f64-vec) (col-off i64) (p i64) (e i64)) -> !f64-vec
+    (if (fx>= p e) gh
+      (let* ((r (i64-vec-ref rows p))
+             (b2 (fxshl (i64-vec-ref qmat (fx+ col-off r)) 1))
+             (vg (f64+ (f64-vec-ref gh b2) (f64-vec-ref g r)))
+             (vh (f64+ (f64-vec-ref gh (fx+ b2 1)) (f64-vec-ref h r))))
+        (lw-build-node-hist qmat rows g h (f64-vec-set (f64-vec-set gh b2 vg) (fx+ b2 1) vh) col-off (fx+ p 1) e))))
 
   ;; Compares two positive leaf-wise gains where ovf=0 stores linear gain and ovf=1 stores log(gain).
   (def- lw-gain-gt? ((ovf1 i64) (g1 f64) (ovf2 i64) (g2 f64)) -> bool
@@ -911,47 +966,46 @@
         (values t (f64+ -27.631021115928547 (f64- (f64* 2.0 (mp/log ag)) (mp/log dp))))
         (values nil 0.0))))
 
-  ;; Scans one feature's bins in exact log-domain, returning #(best-bin best-log-gain) or #(-1 0.0).
-  (def- lw-scan-bins-log ((hg f64-vec) (hh f64-vec) (gtot f64) (htot f64) (nb i64) (l2 f64) (min-h f64)
-                          (b i64) (gl f64) (hl f64) (best-b i64) (has-min bool) (best-lm f64)) -> vec
-    (if (fx>= b (fx- nb 1)) (vec best-b best-lm)
-      (let* ((gl1 (f64+ gl (f64-vec-ref hg b))) (hl1 (f64+ hl (f64-vec-ref hh b)))
+  ;; Scans one feature's bins in exact log-domain, returning unboxed (values best-bin best-log-gain).
+  (def- lw-scan-bins-log ((gh &f64-vec) (gtot f64) (htot f64) (nbm1 i64) (l2 f64) (min-h f64)
+                          (b i64) (gl f64) (hl f64) (best-b i64) (has-min bool) (best-lm f64)) -> (values i64 f64)
+    (if (fx>= b nbm1) (values best-b best-lm)
+      (let* ((b2 (fxshl b 1))
+             (gl1 (f64+ gl (f64-vec-ref gh b2))) (hl1 (f64+ hl (f64-vec-ref gh (fx+ b2 1))))
              (gr1 (f64- gtot gl1)) (hr1 (f64- htot hl1)))
         (if (and (f64> hl1 0.0) (f64> hr1 0.0) (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
           (bind ((ds i64) (dlm f64)) (split-gain-slog gl1 hl1 gr1 hr1 l2)
             (if (and (fx= ds 1) (or (not has-min) (f64> dlm best-lm)))
-              (lw-scan-bins-log hg hh gtot htot nb l2 min-h (fx+ b 1) gl1 hl1 b t dlm)
-              (lw-scan-bins-log hg hh gtot htot nb l2 min-h (fx+ b 1) gl1 hl1 best-b has-min best-lm)))
-          (lw-scan-bins-log hg hh gtot htot nb l2 min-h (fx+ b 1) gl1 hl1 best-b has-min best-lm)))))
+              (lw-scan-bins-log gh gtot htot nbm1 l2 min-h (fx+ b 1) gl1 hl1 b t dlm)
+              (lw-scan-bins-log gh gtot htot nbm1 l2 min-h (fx+ b 1) gl1 hl1 best-b has-min best-lm)))
+          (lw-scan-bins-log gh gtot htot nbm1 l2 min-h (fx+ b 1) gl1 hl1 best-b has-min best-lm)))))
 
-  ;; Fast linear bin scan; returns #(-2 0.0) sentinel on any non-finite gain so caller switches to log-domain.
-  (def- lw-scan-bins ((hg f64-vec) (hh f64-vec) (gtot f64) (htot f64) (base-s f64) (nb i64) (l2 f64) (min-h f64)
-                      (b i64) (gl f64) (hl f64) (best-b i64) (best-g f64)) -> vec
-    (if (fx>= b (fx- nb 1)) (vec best-b best-g)
-      (let* ((gl1 (f64+ gl (f64-vec-ref hg b))) (hl1 (f64+ hl (f64-vec-ref hh b)))
+  ;; Fast linear bin scan; returns unboxed (values -2 0.0) sentinel on non-finite gain (zero heap alloc).
+  (def- lw-scan-bins ((gh &f64-vec) (gtot f64) (htot f64) (base-s f64) (nbm1 i64) (l2 f64) (min-h f64)
+                      (b i64) (gl f64) (hl f64) (best-b i64) (best-g f64)) -> (values i64 f64)
+    (if (fx>= b nbm1) (values best-b best-g)
+      (let* ((b2 (fxshl b 1))
+             (gl1 (f64+ gl (f64-vec-ref gh b2))) (hl1 (f64+ hl (f64-vec-ref gh (fx+ b2 1))))
              (gr1 (f64- gtot gl1)) (hr1 (f64- htot hl1)))
         (if (and (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
           (let ((dg (direct-gain gl1 hl1 gr1 hr1 l2 base-s)))
             (cond
-              ((not (f64= (f64- dg dg) 0.0)) (vec -2 0.0))
-              ((f64> dg best-g) (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 b dg))
-              (t (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 best-b best-g))))
-          (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 best-b best-g)))))
+              ((not (f64= (f64- dg dg) 0.0)) (values -2 0.0))
+              ((f64> dg best-g) (lw-scan-bins gh gtot htot base-s nbm1 l2 min-h (fx+ b 1) gl1 hl1 b dg))
+              (t (lw-scan-bins gh gtot htot base-s nbm1 l2 min-h (fx+ b 1) gl1 hl1 best-b best-g))))
+          (lw-scan-bins gh gtot htot base-s nbm1 l2 min-h (fx+ b 1) gl1 hl1 best-b best-g)))))
 
-  ;; Returns true iff every lane in v[i..n) is finite.
-  (def- all-finite-f64? ((v f64-vec) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (all-finite-f64? v (fx+ i 1) n))))
-
-  ;; Evaluates one leaf-wise feature histogram with exact log-domain fallback when base-s or bin gain overflows.
-  (def- lw-eval-col-node ((hg f64-vec) (hh f64-vec) (gtot f64) (htot f64) (base-s f64) (min-gain f64)
+  ;; Evaluates one leaf-wise interleaved feature histogram with exact log-domain fallback (zero heap alloc).
+  (def- lw-eval-col-node ((gh &f64-vec) (gtot f64) (htot f64) (base-s f64) (min-gain f64)
                           (bs-ovf bool) (nb i64) (l2 f64) (min-h f64)) -> (values i64 i64 f64)
-    (let* ((sp (if bs-ovf (vec -2 0.0) (lw-scan-bins hg hh gtot htot base-s nb l2 min-h 0 0.0 0.0 -1 min-gain)))
-           (cb (at sp 0)))
-      (if (fx= cb -2)
-        (bind ((hm bool) (ml f64)) (lw-node-min-log gtot htot l2)
-          (let ((sp2 (lw-scan-bins-log hg hh gtot htot nb l2 min-h 0 0.0 0.0 -1 hm ml)))
-            (values (at sp2 0) 1 (at sp2 1))))
-        (values cb 0 (at sp 1)))))
+    (let ((nbm1 (fx- nb 1)))
+      (bind ((cb i64) (cg f64))
+            (if bs-ovf (values -2 0.0) (lw-scan-bins gh gtot htot base-s nbm1 l2 min-h 0 0.0 0.0 -1 min-gain))
+        (if (fx= cb -2)
+          (bind ((hm bool) (ml f64)) (lw-node-min-log gtot htot l2)
+            (bind ((cb2 i64) (cg2 f64)) (lw-scan-bins-log gh gtot htot nbm1 l2 min-h 0 0.0 0.0 -1 hm ml)
+              (values cb2 1 cg2)))
+          (values cb 0 cg)))))
 
   ;; Exact integer threshold T in [-1, 2147483647] such that (rng1 > T) iff ((f64 rng1) / 2147483647.0 > col-sub).
   (def- lw-col-sub-thr ((col-sub f64)) -> i64
@@ -961,29 +1015,30 @@
              (k1 (if (and (fx< k0 2147483647) (not (f64> (f64/ (f64 (fx+ k0 1)) 2147483647.0) col-sub))) (fx+ k0 1) k0)))
         (if (and (fx>= k1 0) (f64> (f64/ (f64 k1) 2147483647.0) col-sub)) (fx- k1 1) k1))))
 
-  ;; Evaluates all subsampled features for one leaf node (flat 0..n-1 when flat-p, else rows[rs..re)), returning #(bf bb b-ovf bg rng).
-  (def- lw-best-split-for-node ((ctx LwCtx) (rows &i64-vec) (flat-p bool) (rs i64) (re i64)
+  ;; Evaluates all subsampled features for one leaf node reusing affine gh buffer (zero per-col heap alloc).
+  (def- lw-best-split-for-node ((ctx LwCtx) (rows &i64-vec) (gh !f64-vec) (flat-p bool) (rs i64) (re i64)
                                 (gtot f64) (htot f64) (base-s f64) (min-gain f64) (bs-ovf bool)
                                 (rng i64) (col i64) (bf i64) (bb i64) (b-ovf i64) (bg f64)) -> vec
     (if (fx>= col (lwctx-d ctx)) (vec bf bb b-ovf bg rng)
       (let ((rng1 (_cu/lcg-next rng)))
         (if (fx> rng1 (lwctx-rng-thr ctx))
-          (lw-best-split-for-node ctx rows flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) bf bb b-ovf bg)
+          (lw-best-split-for-node ctx rows gh flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) bf bb b-ovf bg)
           (let* ((nb (lwctx-nb ctx)) (n (lwctx-n ctx)) (qm (lwctx-qmat ctx)) (g (lwctx-g ctx)) (h (lwctx-h ctx))
-                 (hist (if flat-p
-                         (lw-build-root-hist qm g h (f64-vec-make nb 0.0) (f64-vec-make nb 0.0) (fx* col n) 0 n)
-                         (lw-build-node-hist qm rows g h (f64-vec-make nb 0.0) (f64-vec-make nb 0.0) (fx* col n) rs re))))
+                 ((gh0 !f64-vec) (zero-f64v gh 0 (fxshl nb 1)))
+                 ((gh1 !f64-vec) (if flat-p
+                                   (lw-build-root-hist qm g h gh0 (fx* col n) 0 n)
+                                   (lw-build-node-hist qm rows g h gh0 (fx* col n) rs re))))
             (bind ((cb i64) (covf i64) (cg f64))
-                  (lw-eval-col-node (at hist 0) (at hist 1) gtot htot base-s min-gain bs-ovf nb (lwctx-l2 ctx) (lwctx-min-h ctx))
+                  (lw-eval-col-node gh1 gtot htot base-s min-gain bs-ovf nb (lwctx-l2 ctx) (lwctx-min-h ctx))
               (if (and (fx>= cb 0) (or (fx< bf 0) (lw-gain-gt? covf cg b-ovf bg)))
-                (lw-best-split-for-node ctx rows flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) col cb covf cg)
-                (lw-best-split-for-node ctx rows flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) bf bb b-ovf bg))))))))
+                (lw-best-split-for-node ctx rows gh1 flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) col cb covf cg)
+                (lw-best-split-for-node ctx rows gh1 flat-p rs re gtot htot base-s min-gain bs-ovf rng1 (fx+ col 1) bf bb b-ovf bg))))))))
 
   ;; Evaluates the best split for one leaf node nd, returning #(cf cb covf cg rng2).
   (def- lw-eval-one-leaf ((ctx LwCtx) (rows &i64-vec) (flat-p bool) (rs i64) (re i64) (gt f64) (ht f64) (rng i64)) -> vec
     (if (or (not (f64> ht 0.0)) (f64< ht (f64* 2.0 (lwctx-min-h ctx)))) (vec -1 -1 0 0.0 rng)
       (let* ((bs (leaf-score gt ht (lwctx-l2 ctx))) (bs-ovf (not (f64-finite-p bs))) (min-gain (if bs-ovf 0.0 (f64* 1e-12 bs))))
-        (lw-best-split-for-node ctx rows flat-p rs re gt ht bs min-gain bs-ovf rng 0 -1 -1 0 min-gain))))
+        (lw-best-split-for-node ctx rows (f64-vec-make (fxshl (lwctx-nb ctx) 1) 0.0) flat-p rs re gt ht bs min-gain bs-ovf rng 0 -1 -1 0 min-gain))))
   ;; Scans active leaves 0..n-nodes-1 when col-sub < 1.0 uncached (each row visited once per feature -> O(d * n) per split).
   (def- lw-find-best-leaf ((ctx LwCtx) (rows &i64-vec) (feat &i64-vec) (nstart &i64-vec) (nend &i64-vec)
                            (ng &f64-vec) (nh &f64-vec) (nd i64) (n-nodes i64) (rng i64)
@@ -1019,9 +1074,9 @@
   (def- lw-eval-one-col ((ctx LwCtx) (rows &i64-vec) (rs i64) (re i64) (gt f64) (ht f64) (col i64)) -> (values i64 i64 f64)
     (let* ((l2 (lwctx-l2 ctx)) (nb (lwctx-nb ctx)) (bs (leaf-score gt ht l2))
            (bs-ovf (not (f64-finite-p bs))) (min-gain (if bs-ovf 0.0 (f64* 1e-12 bs)))
-           (hist (lw-build-node-hist (lwctx-qmat ctx) rows (lwctx-g ctx) (lwctx-h ctx)
-                   (f64-vec-make nb 0.0) (f64-vec-make nb 0.0) (fx* col (lwctx-n ctx)) rs re)))
-      (lw-eval-col-node (at hist 0) (at hist 1) gt ht bs min-gain bs-ovf nb l2 (lwctx-min-h ctx))))
+           ((gh !f64-vec) (lw-build-node-hist (lwctx-qmat ctx) rows (lwctx-g ctx) (lwctx-h ctx)
+                            (f64-vec-make (fxshl nb 1) 0.0) (fx* col (lwctx-n ctx)) rs re)))
+      (lw-eval-col-node gh gt ht bs min-gain bs-ovf nb l2 (lwctx-min-h ctx))))
   ;; Fast read-only scan over generation-tagged cached columns [col..d); returns at col=d or on first miss.
   (def- lw-try-cached-cols ((ci &i64-vec) (cg &f64-vec) (base-off i64) (col i64) (d i64) (rng-thr i64)
                             (tag i64) (rng i64) (lf i64) (lpk i64) (lg f64)) -> (values i64 i64 i64 i64 f64)
@@ -1352,21 +1407,33 @@
     (let* ((sc (validate-fit-inputs y w n d cfg nil)) (_ (validate-margin-vec "gbdt-fit-leafwise-margin" base-margin n)))
       (gbdt-fit-lw-core x y w n d base-margin 0.0 max-leaves (at sc 1) cfg)))
 
-  ;; Routes one quantized row through a LeafTree to its terminal leaf node index.
-  (def- route-leaftree-row ((qmat i64-vec) (feat i64-vec) (bin i64-vec)
-                            (left i64-vec) (right i64-vec) (n i64) (row i64) (nd i64)) -> i64
-    (let ((f (i64-vec-ref feat nd)))
-      (if (fx< f 0) nd
-        (route-leaftree-row qmat feat bin left right n row
-          (if (fx> (i64-vec-ref qmat (fx+ (fx* f n) row)) (i64-vec-ref bin nd))
+  ;; Precomputes node column offsets feat[nd]*n (-1 for leaves) once per LeafTree (0 per-row multiplies).
+  (def- build-lw-foffs ((feat i64-vec) (n i64) (i i64) (nn i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i nn) dst
+      (let ((f (i64-vec-ref feat i)))
+        (build-lw-foffs feat n (fx+ i 1) nn (i64-vec-set dst i (if (fx< f 0) -1 (fx* f n)))))))
+
+  ;; Routes one quantized row through a LeafTree using precomputed node column offsets foff.
+  (def- route-leaftree-row ((qmat i64-vec) (foff i64-vec) (bin i64-vec)
+                            (left i64-vec) (right i64-vec) (row i64) (nd i64)) -> i64
+    (let ((fo (i64-vec-ref foff nd)))
+      (if (fx< fo 0) nd
+        (route-leaftree-row qmat foff bin left right row
+          (if (fx> (i64-vec-ref qmat (fx+ fo row)) (i64-vec-ref bin nd))
             (i64-vec-ref right nd) (i64-vec-ref left nd))))))
 
-  ;; Accumulates predictions from one LeafTree for rows i..n-1 into out.
-  (def- pred-leaftree-rows ((qmat i64-vec) (tree LeafTree) (out !f64-vec) (n i64) (i i64)) -> !f64-vec
+  ;; Inner row loop for LeafTree prediction with all tree vectors hoisted out of the loop.
+  (def- pred-leaftree-go ((qmat i64-vec) (foff i64-vec) (bin i64-vec) (left i64-vec)
+                          (right i64-vec) (val f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let* ((nd (route-leaftree-row qmat (leaftree-feat tree) (leaftree-bin tree) (leaftree-left tree) (leaftree-right tree) n i 0))
-             (dv (f64-vec-ref (leaftree-val tree) nd)))
-        (pred-leaftree-rows qmat tree (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) n (fx+ i 1)))))
+      (let ((dv (f64-vec-ref val (route-leaftree-row qmat foff bin left right i 0))))
+        (pred-leaftree-go qmat foff bin left right val (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) (fx+ i 1) n))))
+
+  ;; Accumulates predictions from one LeafTree for rows 0..n-1 into out with hoisted offsets.
+  (def- pred-leaftree-rows ((qmat i64-vec) (tree LeafTree) (out !f64-vec) (n i64) (_i i64)) -> !f64-vec
+    (let* ((nn (leaftree-n-nodes tree))
+           (foff (build-lw-foffs (leaftree-feat tree) n 0 nn (i64-vec-make nn -1))))
+      (pred-leaftree-go qmat foff (leaftree-bin tree) (leaftree-left tree) (leaftree-right tree) (leaftree-val tree) out 0 n)))
 
   ;; Accumulates predictions across LeafTrees t-idx..nt-1 into out.
   (def- pred-leaftrees-loop ((qmat i64-vec) (trees (vec LeafTree)) (out !f64-vec) (t-idx i64) (nt i64) (n i64)) -> f64-vec

@@ -701,22 +701,6 @@
         (if (not (car hr)) (cons nil nil)
           (full-heads-f32v qv qbase kv vv kstr (fx+ qh 1) heads qpk hd scale t-src (rev-onto-f (cdr hr) acc))))))
 
-  ;; Accumulate ot[d] += ej * vp[d] over d in [0, hd) (retained for cross-attn).
-  (def- accum-v-row ((ot (pvec f64)) (vp (list f64)) (ej f64) (d i64) (hd i64)) -> (pvec f64)
-    (if (or (fx>= d hd) (null vp)) ot
-      (accum-v-row (pvec-set ot d (rn/r32-add (pvec-ref ot d) (rn/r32-mul ej (rn/r32 (car vp))))) (cdr vp) ej (fx+ d 1) hd)))
-
-  ;; Merge tile output ot into running O with weights a and b (retained for cross-attn).
-  (def- merge-o-vec ((o (pvec f64)) (ot (pvec f64)) (a f64) (b f64) (d i64) (hd i64)) -> (pvec f64)
-    (if (fx>= d hd) o
-      (merge-o-vec (pvec-set o d (rn/r32-add (rn/r32-mul (pvec-ref o d) a) (rn/r32-mul (pvec-ref ot d) b))) ot a b (fx+ d 1) hd)))
-
-  ;; Divide final O[0..hd-1] by L (retained for cross-attn).
-  (def- div-o-list ((o (pvec f64)) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
-    (if (fx>= d hd) (reverse acc)
-      (let ((q (rn/r32-div (pvec-ref o d) lv)))
-        (if (finite32-p q) (div-o-list o lv (fx+ d 1) hd (cons q acc)) nil))))
-
   ;; Convert 2D list of f64 into pvec of pvec of f64.
   (def- mat->pvec ((rows (list (list f64))) (acc (pvec (pvec f64)))) -> (pvec (pvec f64))
     (if (null rows) acc (mat->pvec (cdr rows) (pvec-push acc (list->pvec-f (car rows) (pvec-empty))))))
@@ -849,121 +833,86 @@
                    (cons (car vr) (cons nil nil))
                    (cons (rn/err-ok) (cons (cdr kr) (cdr vr)))))))))))
 
-  ;; Decode an F16 KV byte list (2*hd bytes) into binary32 floats.
-  (def- decode-f16-bytes ((bs (list i64)) (acc (list f64))) -> (list f64)
-    (if (null bs)
-      (reverse acc)
-      (let ((h (fxor (car bs) (fxshl (cadr bs) 8))))
-        (decode-f16-bytes (cdr (cdr bs)) (cons (rn/f16-bits-to-f32 h) acc)))))
-
-  ;; Dequantizes up to n signed bytes of one Q8_0 block onto reversed acc, returning (cons acc rest-bs).
-  (def- deq-q8-blk-onto ((bs (list i64)) (n i64) (dv f64) (acc (list f64))) -> (pair (list f64) (list i64))
-    (if (or (fx<= n 0) (null bs))
-      (cons acc bs)
+  ;; Decodes up to rem F16 values or nb Q8_0 blocks per KV head row into flat !f32-vec dst (safe on padded rows).
+  (def- dec-f16-into ((bs (list i64)) (rem i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (or (fx<= rem 0) (null bs)) dst
+      (dec-f16-into (cdr (cdr bs)) (fx- rem 1) (fx+ off 1)
+                    (f32-vec-set dst off (rn/f16-bits-to-f32 (fxor (car bs) (fxshl (cadr bs) 8)))))))
+  (def- dec-q8-blk-into ((bs (list i64)) (n i64) (dv f64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (or (fx<= n 0) (null bs)) dst
       (let* ((b (car bs)) (s (if (fx>= b 128) (fx- b 256) b)))
-        (deq-q8-blk-onto (cdr bs) (fx- n 1) dv (cons (rn/r32-mul dv (rn/r32 (f64 s))) acc)))))
+        (dec-q8-blk-into (cdr bs) (fx- n 1) dv (fx+ off 1) (f32-vec-set dst off (rn/r32-mul dv (rn/r32 (f64 s))))))))
+  (def- dec-q8-into ((bs (list i64)) (nb i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (or (fx<= nb 0) (null bs)) dst
+      (let* ((t1 (cdr bs)) (dv (rn/f16-bits-to-f32 (fxor (car bs) (fxshl (car t1) 8)))))
+        (dec-q8-into (drop-i (cdr t1) 32) (fx- nb 1) (fx+ off 32) (dec-q8-blk-into (cdr t1) 32 dv off dst)))))
+  (def- dec-head-into ((rs (list (list i64))) (hd i64) (kv-fmt i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (null rs) dst
+      (dec-head-into (cdr rs) hd kv-fmt (fx+ off hd)
+                     (if (fx= kv-fmt 1) (dec-f16-into (car rs) hd off dst) (dec-q8-into (car rs) (fx/ hd 32) off dst)))))
+  (def- dec-cache-f32v ((cs (list (list (list i64)))) (hd i64) (hstr i64) (kv-fmt i64) (off i64) (dst !f32-vec)) -> f32-vec
+    (if (null cs) dst
+      (dec-cache-f32v (cdr cs) hd hstr kv-fmt (fx+ off hstr) (dec-head-into (car cs) hd kv-fmt off dst))))
 
-  ;; Decode a Q8_0 KV byte list (34*nb bytes) into binary32 floats (dv * (float)(int8_t)q) in O(N).
-  (def- decode-q8-bytes ((bs (list i64)) (acc (list f64))) -> (list f64)
-    (if (null bs)
-      (reverse acc)
-      (let* ((b0 (car bs))
-             (t1 (cdr bs))
-             (dv (rn/f16-bits-to-f32 (fxor b0 (fxshl (car t1) 8))))
-             (dr (deq-q8-blk-onto (cdr t1) 32 dv acc)))
-        (decode-q8-bytes (cdr dr) (car dr)))))
+  ;; Computes Q8_0 scores sc[0..tlen) for one tile of CROSS_ATTN into !f32-vec sc, returning (mt . sc).
+  (def- cross-q8-scores ((qa8 (list i64)) (khead (pvec (list i64))) (nb i64) (scale f64) (t0 i64)
+                         (j i64) (tlen i64) (mt f64) (sc !f32-vec)) -> (pair f64 f32-vec)
+    (if (fx>= j tlen) (cons mt sc)
+      (let ((sj (rn/r32-mul (rn/dot-q8-0-a8-32 (pvec-ref khead (fx+ t0 j)) qa8 nb) scale)))
+        (if (not (finite32-p sj)) (cons (qnan32) sc)
+          (cross-q8-scores qa8 khead nb scale t0 (fx+ j 1) tlen
+                           (if (fx= j 0) sj (rn/fmax32 mt sj)) (f32-vec-set sc j sj))))))
 
-  ;; Compute scores for one 64-position tile of CROSS_ATTN reading ENCODER_KV (F16 or Q8_0).
-  (def- cross-tile-scores ((qp (list f64)) (qa8 (list i64)) (khead (pvec (list i64)))
-                           (hd i64) (kv-fmt i64) (scale f64) (t0 i64) (j i64) (tlen i64)
-                           (mt f64) (acc (pvec f64))) -> (pair bool (pair f64 (pvec f64)))
-    (if (fx>= j tlen)
-      (cons t (cons mt acc))
-      (let* ((kp (pvec-ref khead (fx+ t0 j)))
-             (dot (if (fx= kv-fmt 1)
-                    (rn/dot-f32 (decode-f16-bytes kp nil) qp)
-                    (rn/dot-q8-0-a8-32 kp qa8 (fx/ hd 32))))
-             (sj (rn/r32-mul dot scale)))
-        (if (not (finite32-p sj))
-          (cons nil (cons mt acc))
-          (let ((nm (if (fx= j 0) sj (rn/fmax32 mt sj))))
-            (cross-tile-scores qp qa8 khead hd kv-fmt scale t0 (fx+ j 1) tlen nm (pvec-push acc sj)))))))
-
-  ;; Accumulate V values for one 64-position tile of CROSS_ATTN.
-  (def- cross-tile-accum ((sc (pvec f64)) (vhead (pvec (list i64))) (hd i64) (kv-fmt i64)
-                          (t0 i64) (j i64) (tlen i64) (mt f64) (ep (pvec f64)) (ot (pvec f64)))
-    -> (pair f64 (pvec f64))
-    (if (fx>= j tlen)
-      (cons (reduce8 ep) ot)
-      (let* ((ej (expdiff32 (pvec-ref sc j) mt))
-             (lane (fxand j 7))
-             (ep1 (pvec-set ep lane (rn/r32-add (pvec-ref ep lane) ej)))
-             (vp-b (pvec-ref vhead (fx+ t0 j)))
-             (vp (if (fx= kv-fmt 1) (decode-f16-bytes vp-b nil) (decode-q8-bytes vp-b nil)))
-             (ot1 (accum-v-row ot vp ej 0 hd)))
-        (cross-tile-accum sc vhead hd kv-fmt t0 (fx+ j 1) tlen mt ep1 ot1))))
-
-  ;; Tile loop for one query head of CROSS_ATTN.
-  (def- cross-attn-tiles ((qp (list f64)) (qa8 (list i64)) (khead (pvec (list i64))) (vhead (pvec (list i64)))
-                          (hd i64) (kv-fmt i64) (scale f64) (t0 i64) (t-src i64)
-                          (mv f64) (lv f64) (ov (pvec f64))) -> (pair bool (list f64))
+  ;; Tile loop for Q8_0 CROSS_ATTN reading raw Q8_0 K and pre-decoded flat f32-vec V (zero pvec/per-query decode!).
+  (def- cross-q8-tiles ((qa8 (list i64)) (khead (pvec (list i64))) (vv f32-vec) (voff i64)
+                        (hd i64) (scale f64) (t0 i64) (t-src i64) (mv f64) (lv f64) (ov !f32-vec)) -> (pair bool (list f64))
     (if (fx>= t0 t-src)
-      (let ((ol (div-o-list ov lv 0 hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
-      (let* ((rem (fx- t-src t0))
-             (tlen (if (fx< rem 64) rem 64))
-             (sr (cross-tile-scores qp qa8 khead hd kv-fmt scale t0 0 tlen 0.0 (pvec-empty))))
-        (if (not (car sr))
-          (cons nil nil)
-          (let* ((mt (car (cdr sr))) (sc (cdr (cdr sr)))
-                 (ar (cross-tile-accum sc vhead hd kv-fmt t0 0 tlen mt
-                                       (zero-pvec-f 8 (pvec-empty)) (zero-pvec-f hd (pvec-empty))))
+      (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
+      (let* ((rem (fx- t-src t0)) (tlen (if (fx< rem 64) rem 64))
+             (sr (cross-q8-scores qa8 khead (fx/ hd 32) scale t0 0 tlen 0.0 (f32-vec-make tlen 0.0))))
+        (if (not (finite32-p (car sr))) (cons nil nil)
+          (let* ((mt (car sr)) (sc (cdr sr))
+                 (ar (full-accum-f32v sc vv (fx+ voff (fx* t0 hd)) hd hd 0 tlen mt
+                                      (f32-vec-make 8 0.0) (f32-vec-make hd 0.0)))
                  (lt (car ar)) (ot (cdr ar)))
             (if (fx= t0 0)
-              (cross-attn-tiles qp qa8 khead vhead hd kv-fmt scale (fx+ t0 64) t-src mt lt ot)
-              (let* ((mnew (rn/fmax32 mv mt))
-                     (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
-                     (lnew (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)))
-                     (onew (merge-o-vec ov ot a b 0 hd)))
-                (cross-attn-tiles qp qa8 khead vhead hd kv-fmt scale (fx+ t0 64) t-src mnew lnew onew))))))))
+              (cross-q8-tiles qa8 khead vv voff hd scale (fx+ t0 64) t-src mt lt (copy-f32v ot 0 hd ov))
+              (let* ((mnew (rn/fmax32 mv mt)) (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew)))
+                (cross-q8-tiles qa8 khead vv voff hd scale (fx+ t0 64) t-src mnew
+                                (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)) (merge-o-f32v ot a b 0 hd ov)))))))))
 
-  ;; Convert cache list[kvh][t_src] of byte lists into pvec[kvh] of pvec[t_src] of byte lists.
-  (def- cache->pvec ((c (list (list (list i64)))) (acc (pvec (pvec (list i64)))))
-    -> (pvec (pvec (list i64)))
-    (if (null c) acc (cache->pvec (cdr c) (pvec-push acc (brows->pvec (car c) (pvec-empty))))))
-
-  ;; Convert list of byte-lists to pvec.
+  ;; Convert cache list[kvh][t_src] of byte lists into pvec[kvh] of pvec[t_src] of byte lists (used by Q8_0 K).
   (def- brows->pvec ((rs (list (list i64))) (acc (pvec (list i64)))) -> (pvec (list i64))
     (if (null rs) acc (brows->pvec (cdr rs) (pvec-push acc (car rs)))))
+  (def- cache->pvec ((c (list (list (list i64)))) (acc (pvec (pvec (list i64))))) -> (pvec (pvec (list i64)))
+    (if (null c) acc (cache->pvec (cdr c) (pvec-push acc (brows->pvec (car c) (pvec-empty))))))
+  (def- f32v->list ((v f32-vec) (i i64) (lo i64) (acc (list f64))) -> (list f64)
+    (if (fx< i lo) acc (f32v->list v (fx- i 1) lo (cons (f32-vec-ref v i) acc))))
 
-  ;; Compute all query heads of one row in CROSS_ATTN in O(heads * hd).
-  (def- cross-attn-heads ((qrow (pvec f64)) (kc (pvec (pvec (list i64)))) (vc (pvec (pvec (list i64))))
-                          (qh i64) (heads i64) (qpk i64) (hd i64) (kv-fmt i64) (scale f64) (t-src i64)
+  ;; Compute all query heads of one row in flat f32-vec CROSS_ATTN (F16 reuses full-tiles-f32v!).
+  (def- cross-attn-heads ((qv f32-vec) (rbase i64) (kv (? f32-vec)) (kc (pvec (pvec (list i64)))) (vv f32-vec)
+                          (qh i64) (heads i64) (qpk i64) (hd i64) (hstr i64) (scale f64) (t-src i64)
                           (acc (list f64))) -> (pair i64 (list f64))
-    (if (fx>= qh heads)
-      (cons (rn/err-ok) (reverse acc))
-      (let* ((kh (fx/ qh qpk))
-             (qp (slice-head qrow qh hd))
-             (qr (if (fx= kv-fmt 8) (rn/quant-a8-32 qp) (cons (rn/err-ok) nil))))
-        (if (not (fx= (car qr) (rn/err-ok)))
-          (cons (car qr) nil)
-          (let ((hr (cross-attn-tiles qp (cdr qr) (pvec-ref kc kh) (pvec-ref vc kh)
-                                      hd kv-fmt scale 0 t-src 0.0 0.0 (zero-pvec-f hd (pvec-empty)))))
-            (if (not (car hr))
-              (cons (rn/err-nonfinite) nil)
-              (cross-attn-heads qrow kc vc (fx+ qh 1) heads qpk hd kv-fmt scale t-src (rev-onto-f (cdr hr) acc))))))))
+    (if (fx>= qh heads) (cons (rn/err-ok) (reverse acc))
+      (let* ((kh (fx/ qh qpk)) (qo (fx+ rbase (fx* qh hd))) (koff (fx* kh hstr))
+             (qr (if (null kv) (rn/quant-a8-32 (f32v->list qv (fx- (fx+ qo hd) 1) qo nil)) (cons (rn/err-ok) nil))))
+        (if (not (fx= (car qr) (rn/err-ok))) (cons (car qr) nil)
+          (let ((hr (if (not (null kv))
+                      (full-tiles-f32v qv qo kv vv koff hd hd scale 0 t-src 0.0 0.0 (f32-vec-make hd 0.0))
+                      (cross-q8-tiles (cdr qr) (pvec-ref kc kh) vv koff hd scale 0 t-src 0.0 0.0 (f32-vec-make hd 0.0)))))
+            (if (not (car hr)) (cons (rn/err-nonfinite) nil)
+              (cross-attn-heads qv rbase kv kc vv (fx+ qh 1) heads qpk hd hstr scale t-src (rev-onto-f (cdr hr) acc))))))))
 
-  ;; Row loop for ref-cross-attn.
-  (def- cross-attn-rows ((qv (pvec (pvec f64))) (kc (pvec (pvec (list i64)))) (vc (pvec (pvec (list i64))))
-                         (r i64) (nq i64) (tsrc i64) (heads i64) (qpk i64) (hd i64) (kv-fmt i64) (scale f64)
+  ;; Row loop for flat f32-vec ref-cross-attn.
+  (def- cross-attn-rows ((qv f32-vec) (kv (? f32-vec)) (kc (pvec (pvec (list i64)))) (vv f32-vec)
+                         (r i64) (nq i64) (tsrc i64) (heads i64) (qpk i64) (hd i64) (qstr i64) (hstr i64) (scale f64)
                          (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx>= r nq)
-      (cons (rn/err-ok) (reverse acc))
-      (let ((hr (cross-attn-heads (pvec-ref qv r) kc vc 0 heads qpk hd kv-fmt scale tsrc nil)))
-        (if (not (fx= (car hr) (rn/err-ok)))
-          (cons (car hr) nil)
-          (cross-attn-rows qv kc vc (fx+ r 1) nq tsrc heads qpk hd kv-fmt scale (cons (cdr hr) acc))))))
+    (if (fx>= r nq) (cons (rn/err-ok) (reverse acc))
+      (let ((hr (cross-attn-heads qv (fx* r qstr) kv kc vv 0 heads qpk hd hstr scale tsrc nil)))
+        (if (not (fx= (car hr) (rn/err-ok))) (cons (car hr) nil)
+          (cross-attn-rows qv kv kc vv (fx+ r 1) nq tsrc heads qpk hd qstr hstr scale (cons (cdr hr) acc))))))
 
-  ;; Bit-exact CROSS_ATTN reading ENCODER_KV (F16 or Q8_0) in 64-position tiles (AMPK_OP_CROSS_ATTN).
+  ;; Bit-exact CROSS_ATTN reading ENCODER_KV (F16 or Q8_0) in 64-position tiles via flat f32-vec (q holds binary32 values in f64).
   (def ref-cross-attn ((q (list (list f64))) (k-cache (list (list (list i64)))) (v-cache (list (list (list i64))))
                        (heads i64) (kvh i64) (hd i64) (kv-fmt i64) (scale f64)) -> (pair i64 (list (list f64)))
     (let ((nq (len q)) (sc (rn/r32 scale)))
@@ -976,12 +925,15 @@
              (not (finite32-p sc)) (not (f64> sc 0.0))
              (not (mat-rows-min-len? q (fx* heads hd))))
          (cons (rn/err-arg) nil))
-        (t (let ((tsrc (len (car k-cache)))
-                 (row-b (if (fx= kv-fmt 1) (fx* 2 hd) (fx* 34 (fx/ hd 32)))))
+        (t (let ((tsrc (len (car k-cache))) (row-b (if (fx= kv-fmt 1) (fx* 2 hd) (fx* 34 (fx/ hd 32)))))
              (if (or (fx< tsrc 1) (not (kv-cache-ok? k-cache tsrc row-b)) (not (kv-cache-ok? v-cache tsrc row-b)))
                (cons (rn/err-arg) nil)
-               (cross-attn-rows (mat->pvec q (pvec-empty)) (cache->pvec k-cache (pvec-empty))
-                                (cache->pvec v-cache (pvec-empty)) 0 nq tsrc heads (fx/ heads kvh) hd kv-fmt sc nil)))))))
+               (let* ((qstr (fx* heads hd)) (hstr (fx* tsrc hd)) (tot (fx* kvh hstr))
+                      (qv (rn/mat->f32v q qstr 0 (f32-vec-make (fx* nq qstr) 0.0)))
+                      (vv (dec-cache-f32v v-cache hd hstr kv-fmt 0 (f32-vec-make tot 0.0)))
+                      (kv (if (fx= kv-fmt 1) (dec-cache-f32v k-cache hd hstr 1 0 (f32-vec-make tot 0.0)) nil))
+                      (kc (if (fx= kv-fmt 1) (pvec-empty) (cache->pvec k-cache (pvec-empty)))))
+                 (cross-attn-rows qv kv kc vv 0 nq tsrc heads (fx/ heads kvh) hd qstr hstr sc nil))))))))
 
   ;; ---- Whisper prompt grammar automaton (Section 7.2) and LOGIT_RULES (Section 9.2) ----
 

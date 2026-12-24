@@ -442,9 +442,40 @@
       (tb-ip-step1 tb t0 cnt q0 (fx+ k 1)
                    (f32-vec-set acc k (f64+ (f32-vec-ref acc k) (f32-round (f64* q0 (f32-vec-ref tb (fx+ t0 k)))))))))
 
+  ;; Initializes acc[k..cnt) with 8 exact binary32 L2 dimensions in 8-wide AVX2 (1 pass instead of 2 for d >= 8).
+  (def- tb-l2-init8 ((tb &f32-vec) (cnt i64) (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                     (q4 f64) (q5 f64) (q6 f64) (q7 f64) (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 cnt) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt)) (t4 (fx+ t3 cnt))
+             (t5 (fx+ t4 cnt)) (t6 (fx+ t5 cnt)) (t7 (fx+ t6 cnt))
+             (d0 (f32-round (f64- q0 (f32-vec-ref tb k))))
+             (d1 (f32-round (f64- q1 (f32-vec-ref tb (fx+ t1 k)))))
+             (d2 (f32-round (f64- q2 (f32-vec-ref tb (fx+ t2 k)))))
+             (d3 (f32-round (f64- q3 (f32-vec-ref tb (fx+ t3 k)))))
+             (d4 (f32-round (f64- q4 (f32-vec-ref tb (fx+ t4 k)))))
+             (d5 (f32-round (f64- q5 (f32-vec-ref tb (fx+ t5 k)))))
+             (d6 (f32-round (f64- q6 (f32-vec-ref tb (fx+ t6 k)))))
+             (d7 (f32-round (f64- q7 (f32-vec-ref tb (fx+ t7 k)))))
+             (s0 (f32-round (f64* d0 d0)))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* d1 d1)))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* d2 d2)))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* d3 d3)))))
+             (s4 (f32-round (f64+ s3 (f32-round (f64* d4 d4)))))
+             (s5 (f32-round (f64+ s4 (f32-round (f64* d5 d5)))))
+             (s6 (f32-round (f64+ s5 (f32-round (f64* d6 d6)))))
+             (s7 (f32-round (f64+ s6 (f32-round (f64* d7 d7))))))
+        (tb-l2-init8 tb cnt q0 q1 q2 q3 q4 q5 q6 q7 (fx+ k 1) (f32-vec-set acc k s7)))))
+
   ;; Scores query q[qo..qo+d) (d >= 4) against cnt transposed rows in tb[0..d*cnt), writing exact binary32 raw distances into acc.
   (def- tb-score-loop ((tb &f32-vec) (q f32-vec) (qo i64) (j i64) (d i64) (cnt i64) (l2-p bool) (acc !f32-vec)) -> !f32-vec
     (cond
+      ((and (fx= j 0) l2-p (fx>= d 8))
+       (let* ((q0 (f32-vec-ref q qo)) (q1 (f32-vec-ref q (fx+ qo 1)))
+              (q2 (f32-vec-ref q (fx+ qo 2))) (q3 (f32-vec-ref q (fx+ qo 3)))
+              (q4 (f32-vec-ref q (fx+ qo 4))) (q5 (f32-vec-ref q (fx+ qo 5)))
+              (q6 (f32-vec-ref q (fx+ qo 6))) (q7 (f32-vec-ref q (fx+ qo 7)))
+              ((a1 !f32-vec) (tb-l2-init8 tb cnt q0 q1 q2 q3 q4 q5 q6 q7 0 acc)))
+         (tb-score-loop tb q qo 8 d cnt l2-p a1)))
       ((fx= j 0)
        (let* ((q0 (f32-vec-ref q qo)) (q1 (f32-vec-ref q (fx+ qo 1)))
               (q2 (f32-vec-ref q (fx+ qo 2))) (q3 (f32-vec-ref q (fx+ qo 3)))
@@ -478,16 +509,39 @@
          (tb-score-loop tb q qo (fx+ j 1) d cnt l2-p a1)))
       (t acc)))
 
+  ;; 4x-unrolled L2 argmin over acc[k..cnt) (since r<bs is false for NaN, skips 4 lanes at once when all >= bs).
+  (def- tb-argmin-l2 ((acc &f32-vec) (k i64) (cnt i64) (best i64) (bs f64)) -> i64
+    (cond
+      ((fx<= (fx+ k 4) cnt)
+       (let ((r0 (f32-vec-ref acc k)) (r1 (f32-vec-ref acc (fx+ k 1)))
+             (r2 (f32-vec-ref acc (fx+ k 2))) (r3 (f32-vec-ref acc (fx+ k 3))))
+         (if (or (f64< r0 bs) (f64< r1 bs) (f64< r2 bs) (f64< r3 bs))
+           (let* ((w0 (f64< r0 bs)) (b0 (if w0 k best)) (s0 (if w0 r0 bs))
+                  (w1 (f64< r1 s0)) (b1 (if w1 (fx+ k 1) b0)) (s1 (if w1 r1 s0))
+                  (w2 (f64< r2 s1)) (b2 (if w2 (fx+ k 2) b1)) (s2 (if w2 r2 s1))
+                  (w3 (f64< r3 s2)))
+             (tb-argmin-l2 acc (fx+ k 4) cnt (if w3 (fx+ k 3) b2) (if w3 r3 s2)))
+           (tb-argmin-l2 acc (fx+ k 4) cnt best bs))))
+      ((fx< k cnt)
+       (let ((r (f32-vec-ref acc k)))
+         (if (f64< r bs) (tb-argmin-l2 acc (fx+ k 1) cnt k r) (tb-argmin-l2 acc (fx+ k 1) cnt best bs))))
+      (t best)))
+
   ;; Finds argmin over acc[0..cnt) with exact NaN->+inf and IP negation parity and stores it into out[oi].
   (def- tb-argmin-set ((acc &f32-vec) (k i64) (cnt i64) (l2-p bool) (best i64) (bs f64)
                        (out !i64-vec) (oi i64)) -> !i64-vec
-    (if (fx>= k cnt) (i64-vec-set out oi best)
-      (let* ((raw (f32-vec-ref acc k))
-             (r (if l2-p raw (f64* -1.0 raw)))
-             (s (if (f64= r r) r (num/f64-inf))))
-        (if (or (fx< best 0) (f64< s bs))
-          (tb-argmin-set acc (fx+ k 1) cnt l2-p k s out oi)
-          (tb-argmin-set acc (fx+ k 1) cnt l2-p best bs out oi)))))
+    (cond
+      ((and l2-p (fx= k 0) (fx> cnt 0))
+       (let* ((r0 (f32-vec-ref acc 0)) (s0 (if (f64= r0 r0) r0 (num/f64-inf))))
+         (i64-vec-set out oi (tb-argmin-l2 acc 1 cnt 0 s0))))
+      ((fx>= k cnt) (i64-vec-set out oi best))
+      (t
+       (let* ((raw (f32-vec-ref acc k))
+              (r (if l2-p raw (f64* -1.0 raw)))
+              (s (if (f64= r r) r (num/f64-inf))))
+         (if (or (fx< best 0) (f64< s bs))
+           (tb-argmin-set acc (fx+ k 1) cnt l2-p k s out oi)
+           (tb-argmin-set acc (fx+ k 1) cnt l2-p best bs out oi))))))
 
   ;; Assigns rows [i, n) against pre-transposed centroid block ctb[0..d*k) reusing one L1-resident acc vector.
   (def- assign-tb-loop ((x f32-vec) (n i64) (d i64) (ctb f32-vec) (k i64) (l2-p bool) (i i64)
@@ -1068,6 +1122,70 @@
                                  (f64-vec-make k 0.0) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
         (ivf-query-loop x d ids ends rows cidx ucells cent nlist nprobe q nq k metric bm (fx+ qi 1) (cons row acc)))))
 
+  ;; Gathers cnt rows at rows[p0..p0+cnt) of x into transposed [d, cnt] f32-vec tb (4x unrolled on j).
+  (def- ivf-gather-tb ((x f32-vec) (rows i64-vec) (p0 i64) (k i64) (cnt i64) (j i64) (d i64) (tb !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= k cnt) tb)
+      ((fx<= (fx+ j 4) d)
+       (let* ((so (fx+ (fx* (i64-vec-ref rows (fx+ p0 k)) d) j))
+              (t0 (fx+ (fx* j cnt) k)) (t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+              ((b1 !f32-vec) (f32-vec-set tb t0 (f32-vec-ref x so)))
+              ((b2 !f32-vec) (f32-vec-set b1 t1 (f32-vec-ref x (fx+ so 1))))
+              ((b3 !f32-vec) (f32-vec-set b2 t2 (f32-vec-ref x (fx+ so 2))))
+              ((b4 !f32-vec) (f32-vec-set b3 t3 (f32-vec-ref x (fx+ so 3)))))
+         (ivf-gather-tb x rows p0 k cnt (fx+ j 4) d b4)))
+      ((fx< j d)
+       (ivf-gather-tb x rows p0 k cnt (fx+ j 1) d
+                      (f32-vec-set tb (fx+ (fx* j cnt) k) (f32-vec-ref x (fx+ (fx* (i64-vec-ref rows (fx+ p0 k)) d) j)))))
+      (t (ivf-gather-tb x rows p0 (fx+ k 1) cnt 0 d tb))))
+
+  ;; Scans exact rows across batched coarse cells cids[ci..ci-end) using 8-wide AVX2 block-transposed scoring.
+  (def- scan-ivf-tb ((x f32-vec) (ids (? i64-vec)) (ends i64-vec) (rows i64-vec) (cids i64-vec) (ci i64) (ci-end i64)
+                     (p i64) (hi-p i64) (q f32-vec) (qo i64) (d i64) (bsz i64) (k i64) (l2-p bool) (bm (? u8-vec))
+                     (tb !f32-vec) (acc !f32-vec) (b0 i64) (bi i64) (bcnt i64)
+                     (hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (sz i64)) -> (list ScoreId)
+    (cond
+      ((fx< bi bcnt)
+       (let* ((ri (i64-vec-ref rows (fx+ b0 bi))) (id (row-id ids ri)))
+         (if (not (allowed-p bm id))
+           (scan-ivf-tb x ids ends rows cids ci ci-end p hi-p q qo d bsz k l2-p bm tb acc b0 (fx+ bi 1) bcnt hs hi hr sz)
+           (let* ((raw (f32-vec-ref acc bi)) (r (if l2-p raw (f64* -1.0 raw)))
+                  (s (if (f64= r r) r (num/f64-inf))))
+             (cond
+               ((fx<= k 0)
+                (scan-ivf-tb x ids ends rows cids ci ci-end p hi-p q qo d bsz k l2-p bm tb acc b0 (fx+ bi 1) bcnt hs hi hr sz))
+               ((fx< sz k)
+                (let ((dst (hp-plan-up hs hi hr sz s id ri)))
+                  (scan-ivf-tb x ids ends rows cids ci ci-end p hi-p q qo d bsz k l2-p bm tb acc b0 (fx+ bi 1) bcnt
+                               (hp-up-f64 hs sz dst s) (hp-up-i64 hi sz dst id) (hp-up-i64 hr sz dst ri) (fx+ sz 1))))
+               ((worse-p (f64-vec-ref hs 0) (i64-vec-ref hi 0) (i64-vec-ref hr 0) s id ri)
+                (let* ((pl (hp-plan-dn hs hi hr 0 k s id ri 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823)))
+                  (scan-ivf-tb x ids ends rows cids ci ci-end p hi-p q qo d bsz k l2-p bm tb acc b0 (fx+ bi 1) bcnt
+                               (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm ri) sz)))
+               (t (scan-ivf-tb x ids ends rows cids ci ci-end p hi-p q qo d bsz k l2-p bm tb acc b0 (fx+ bi 1) bcnt hs hi hr sz)))))))
+      ((fx< p hi-p)
+       (let* ((rem (fx- hi-p p)) (cnt (if (fx> rem bsz) bsz rem))
+              ((tb1 !f32-vec) (ivf-gather-tb x rows p 0 cnt 0 d tb))
+              ((acc1 !f32-vec) (tb-score-loop tb1 q qo 0 d cnt l2-p acc)))
+         (scan-ivf-tb x ids ends rows cids ci ci-end (fx+ p cnt) hi-p q qo d bsz k l2-p bm tb1 acc1 p 0 cnt hs hi hr sz)))
+      ((fx>= ci ci-end) (hp-drain-scores hs hi hr sz nil))
+      (t
+       (let* ((l (i64-vec-ref cids ci))
+              (lo (if (fx<= l 0) 0 (i64-vec-ref ends (fx- l 1))))
+              (hi-c (if (fx< l 0) 0 (i64-vec-ref ends l))))
+         (scan-ivf-tb x ids ends rows cids (fx+ ci 1) ci-end lo hi-c q qo d bsz k l2-p bm tb acc 0 0 0 hs hi hr sz)))))
+
+  ;; Query loop for batched block-transposed IVF-Flat search; returns rows in query order.
+  (def- ivf-tb-query-loop ((x f32-vec) (d i64) (ids (? i64-vec)) (ends i64-vec) (rows i64-vec) (cids i64-vec)
+                           (nprobe i64) (q f32-vec) (nq i64) (k i64) (bsz i64) (l2-p bool) (bm (? u8-vec))
+                           (qi i64) (acc (list (list ScoreId)))) -> (list (list ScoreId))
+    (if (fx>= qi nq) (reverse acc)
+      (let* ((c0 (fx* qi nprobe))
+             (row (scan-ivf-tb x ids ends rows cids c0 (fx+ c0 nprobe) 0 0 q (fx* qi d) d bsz k l2-p bm
+                               (f32-vec-make (fx* bsz d) 0.0) (f32-vec-make bsz 0.0) 0 0 0
+                               (f64-vec-make k 0.0) (i64-vec-make k 0) (i64-vec-make k 0) 0)))
+        (ivf-tb-query-loop x d ids ends rows cids nprobe q nq k bsz l2-p bm (fx+ qi 1) (cons row acc)))))
+
   ;; IVF-Flat reference: rows pre-bucketed into CSR cells once (O(n)), nprobe best cells scanned via O(log k) heap.
   (def ann-ivf-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64)
                      (q f32-vec) (nq i64) (k i64) (nprobe i64) (metric sym) (bm (? u8-vec))) -> (pair f64-vec i64-vec)
@@ -1084,8 +1202,13 @@
           ((or (fx= nprobe 0) (fx= n 0))
            (cons (f64-vec-make (fx* nq k) (if (eq metric 'l2) (num/f64-inf) (num/f64-ninf)))
                  (i64-vec-make (fx* nq k) -1)))
-          ((fx>= nprobe nlist)
-           (pack-rows (exact-query-loop x n d ids q nq k metric bm 0 nil) nq k metric))
+          ((fx>= nprobe nlist) (ann-exact-topk x n d ids q nq k metric bm))
+          ((and (fx>= d 4) (fx<= d 4096) (fx<= nlist 33554432) (fx<= nprobe 65536) (fx<= nq (fx/ 33554432 nprobe)))
+           (let* ((csr (ann-csr-build (ann-assign x n d cent nlist metric) n nlist nil))
+                  (cids (cdr (ann-exact-topk cent nlist d nil q nq nprobe metric nil)))
+                  (bsz (cond ((fx<= d 64) 96) ((fx<= d 256) 64) ((fx<= d 512) 48) (t 32))))
+             (pack-rows (ivf-tb-query-loop x d ids (at csr 0) (at csr 1) cids nprobe q nq k bsz
+                                           (eq metric 'l2) bm 0 nil) nq k metric)))
           (t
            (let ((csr (ann-csr-build (ann-assign x n d cent nlist metric) n nlist nil)))
              (pack-rows (ivf-query-loop x d ids (at csr 0) (at csr 1) (at csr 2) (at csr 3) cent nlist nprobe
@@ -1146,6 +1269,21 @@
        (let ((c (best-centroid res (fx+ (fx* i d) (fx* m ds)) cb (fx* m (fx* 256 ds)) 256 ds 'l2)))
          (encode-loop res cb i n d pm ds (fx+ m 1) (i64-vec-set out (fx+ (fx* i pm) m) c))))))
 
+  ;; Encodes sub-quantizer m for points i..n-1 against pre-transposed 256 x ds codebook ctb (8-wide AVX2).
+  (def- pq-enc-tb-pts ((res f32-vec) (ctb f32-vec) (i i64) (n i64) (d i64) (pm i64) (ds i64) (m i64)
+                       (moff i64) (acc !f32-vec) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* (((a1 !f32-vec) (tb-score-loop ctb res (fx+ (fx* i d) moff) 0 ds 256 t acc))
+             ((o1 !i64-vec) (tb-argmin-set a1 0 256 t -1 0.0 out (fx+ (fx* i pm) m))))
+        (pq-enc-tb-pts res ctb (fx+ i 1) n d pm ds m moff a1 o1))))
+
+  ;; Loops over sub-quantizers m..pm-1, transposing each 256 x ds codebook once into L1d-resident ctb.
+  (def- pq-enc-tb-m ((res f32-vec) (cb f32-vec) (n i64) (d i64) (pm i64) (ds i64) (m i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= m pm) out
+      (let* ((ctb (tb-transpose cb (fx* m 256) 0 256 0 ds (f32-vec-make (fx* 256 ds) 0.0)))
+             ((out1 !i64-vec) (pq-enc-tb-pts res ctb 0 n d pm ds m (fx* m ds) (f32-vec-make 256 0.0) out)))
+        (pq-enc-tb-m res cb n d pm ds (fx+ m 1) out1))))
+
   ;; Encodes n rows: returns (coarse assignment i64-vec . codes i64-vec of n*pm).
   (def ann-pq-encode ((x f32-vec) (n i64) (d i64) (cent f32-vec) (nlist i64) (cb f32-vec) (pm i64)
                       (metric sym)) -> (pair i64-vec i64-vec)
@@ -1155,8 +1293,12 @@
              (_cx (check-f32-rows "ann-pq-encode" "x" x n d))
              (_cc (check-f32-rows "ann-pq-encode" "cent" cent nlist d))
              (asg (ann-assign x n d cent nlist metric))
-             (res (residual-loop x cent asg 0 n d (f32-vec-make (fx* n d) 0.0))))
-        (cons asg (encode-loop res cb 0 n d pm ds 0 (i64-vec-make (fx* n pm) 0))))))
+             (res (residual-loop x cent asg 0 n d (f32-vec-make (fx* n d) 0.0)))
+             ((codes0 !i64-vec) (i64-vec-make (fx* n pm) 0)))
+        (cons asg
+              (if (and (fx>= n 8) (fx>= ds 4) (fx<= ds 4096))
+                (pq-enc-tb-m res cb n d pm ds 0 codes0)
+                (encode-loop res cb 0 n d pm ds 0 codes0))))))
 
   ;; Fills one lookup table lut[m*256 + c] = SEQ distance of v's sub-vector m to codeword c.
   ;; @opt-hot
@@ -1168,15 +1310,19 @@
                    (f64-vec-set out (fx+ (fx* m 256) c)
                                 (ann-seq-raw-u v (fx* m ds) cb (fx+ (fx* m (fx* 256 ds)) (fx* c ds)) ds metric))))))
 
-  ;; ADC accumulation for row i: init + sum_m lut[m][code] in f32, m ascending; guards code in [0, 256).
-  (def- adc-loop ((codes i64-vec) (i i64) (pm i64) (lut f64-vec) (m i64) (acc f64)) -> f64
-    (if (fx>= m pm)
-      acc
-      (let ((code (i64-vec-ref codes (fx+ (fx* i pm) m))))
+  ;; Inner ADC accumulation with hoisted code-row base and running lut-off (+256 per sub-quantizer).
+  (def- adc-loop-fast ((codes i64-vec) (ci i64) (end i64) (lut f64-vec) (lo i64) (acc f64)) -> f64
+    (if (fx>= ci end) acc
+      (let ((code (i64-vec-ref codes ci)))
         (if (or (fx< code 0) (fx>= code 256))
           (error "ann-ivfpq-topk: PQ code out of range [0, 256)")
-          (adc-loop codes i pm lut (fx+ m 1)
-                    (num/f32-round (f64+ acc (f64-vec-ref lut (fx+ (fx* m 256) code)))))))))
+          (adc-loop-fast codes (fx+ ci 1) end lut (fx+ lo 256)
+                         (num/f32-round (f64+ acc (f64-vec-ref lut (fx+ lo code)))))))))
+
+  ;; ADC accumulation for row i: init + sum_m lut[m][code] in f32, m ascending; guards code in [0, 256).
+  (def- adc-loop ((codes i64-vec) (i i64) (pm i64) (lut f64-vec) (m i64) (acc f64)) -> f64
+    (let ((base (fx* i pm)))
+      (adc-loop-fast codes (fx+ base m) (fx+ base pm) lut (fxshl m 8) acc)))
 
   ;; Strips row indices from ADC candidates when no exact re-ranking pass is requested.
   (def- cands-to-scores ((xs (list CandRow)) (acc (list ScoreId))) -> (list ScoreId)
