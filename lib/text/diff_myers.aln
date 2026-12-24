@@ -359,15 +359,13 @@
               (dw1 (i32-vec-ref v1 tail)))
          (bwd-no-drv v1 xyv (fx+ boff1 hi-lo) (fx+ boff1 (fx+ dhi 1)) x0 kb cboff tail dw1 nil)))))
 
-  ;; Call-free downward overlap scan in [j-lo..j] (4 register params, full Loop BCE): steps jb = j + bo in parallel.
+  ;; Call-free downward overlap scan in [j-lo..j] (4 register params, full Loop BCE): vb[jb] >= 0 always.
   ;; @opt-hot
   (def- find-ov-fwd ((vv &i32-vec) (j i64) (j-lo i64) (jb i64)) -> i64
-    (if (fx< j j-lo)
-      -1
-      (let ((fx (i32-vec-ref vv j)))
-        (if (and (fx>= fx 0) (fx<= (i32-vec-ref vv jb) fx))
-          j
-          (find-ov-fwd vv (fx- j 2) j-lo (fx- jb 2))))))
+    (cond
+      ((fx< j j-lo) -1)
+      ((fx<= (i32-vec-ref vv jb) (i32-vec-ref vv j)) j)
+      (t (find-ov-fwd vv (fx- j 2) j-lo (fx- jb 2)))))
 
   ;; Dispatches forward no-overlap range [dlo..dhi], peeling leftmost border nfmin when flo is set.
   (def- fwd-no-peel ((vv !i32-vec) (xyv i32-vec) (off1 i64) (x1 i64) (kf i64) (cnoff i64)
