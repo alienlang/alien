@@ -1,0 +1,1898 @@
+;;; Pure, zero-alloc, bounded linear O(n) Apache Arrow IPC Stream & File Format
+;;; + FlatBuffers Message/Schema/RecordBatch/DictionaryBatch/Tensor/Footer Hardened
+;;; Checked Validator and Canonical Minimal Arrow IPC Stream Encoder
+;;; (`--caps none --strict-types`, ZERO imports, non-mutual DAG scanners,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Error codes: 0=ok (`arrow-valid?` iff `rc >= 0`), -1=bad args/bounds/flags/caps/
+;;; short meta (<10 cleared), -2=trunc/bad ARROW1 magic or stream under REQUIRE-FILE,
+;;; -3=bad File footer_len/Footer/Block bounds/align/overlap or embedded stream/Footer
+;;; mismatch, -4=bad IPC message framing/align/trunc body, -5=malformed FlatBuffers
+;;; table/vtable/alignment/vector/NUL-terminated string pointer, -6=bad Message/Footer
+;;; version or unknown/unsupported header_type (including SparseTensor=5),
+;;; -7=missing/dup/bad Schema (including missing Schema.fields), bad Field/Type
+;;; parameters, or Big-Endian policy, -8=bad RecordBatch/DictionaryBatch/Tensor,
+;;; null_count, node/buffer count or dict-ID/order mismatch, unaligned/OOB Buffer,
+;;; or max-rows, -9=forbidden compression or unknown codec, -10=message/block/field/
+;;; depth/kv/node/buffer aliased-DAG budget exceeded, -11=max-body-bytes exceeded,
+;;; -12=encoder preflight invalid args or dst too small (dst untouched).
+;;; Dictionary IDs are exact in 0..57; unsupported IDs fail closed with -8.
+;;; Shared IDs require the same value type. Streams require bases before use.
+;;; Files defer presence to EOF. With no batches, either all bases or none may appear.
+;;; Compressed buffers require a signed size prefix; payloads are not decompressed.
+;;; Flags (0..31): 1=REQUIRE-FILE, 2=REQUIRE-V5, 4=FORBID-COMPRESSION,
+;;; 8=FORBID-LEGACY-STREAM, 16=REQUIRE-LITTLE-ENDIAN.
+;;; Meta (10 slots): [0]=is_file (0=stream, 1=file on ok; <0 err), [1]=version,
+;;; [2]=endianness, [3]=field_count, [4]=message_count (1 Schema + dicts + batches
+;;; [+ tensors] consistently for both Stream and File), [5]=batch_count,
+;;; [6]=dict_count, [7]=total_rows, [8]=total_body_bytes, [9]=consumed_bytes.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module arrow_ipc_checked
+  (export arrow-flags-valid? arrow-has-file-magic? arrow-meta-new arrow-meta-rc arrow-fixed-list-length
+          arrow-validate-into arrow-validate arrow-valid?
+          arrow-encode-min-stream-size arrow-encode-min-stream-check
+          arrow-encode-min-stream-into arrow-encode-min-stream arrow-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Bounds, Buffer Access, Flags & 10-Slot Metadata Helpers
+  ;; ============================================================================
+
+  ;; True iff `[pos .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Safe unsigned byte read returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe unsigned byte write leaving `out` unchanged if `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Safe metadata slot read returning `-1` when `i` is out of bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Guarded integer division returning `0` when `den <= 0`.
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read unsigned 16-bit little-endian integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read signed 16-bit little-endian integer at `buf[p..p+2)`.
+  (def- get-le-i16 ((buf &u8-vec) (p i64)) -> i64
+    (let ((u (get-le16 buf p))) (if (>= u 32768) (- u 65536) u)))
+
+  ;; Read unsigned 32-bit little-endian integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Read signed 32-bit little-endian integer at `buf[p..p+4)`.
+  (def- get-le-i32 ((buf &u8-vec) (p i64)) -> i64
+    (let ((u (get-le32 buf p))) (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Read non-negative 60-bit little-endian integer at `buf[p..p+8)`, or `-1` if `>= 2^60` or negative.
+  (def- get-le-u60 ((buf &u8-vec) (p i64)) -> i64
+    (let ((lo (get-le32 buf p)) (hi (get-le32 buf (+ p 4))))
+      (if (>= hi 268435456) -1 (+ (* hi 4294967296) lo))))
+
+  ;; Read 64-bit dictionary ID at `buf[p..p+8)`: exact `0..57` or `-1` sentinel for other signed 64-bit IDs.
+  (def- get-le-dict-id ((buf &u8-vec) (p i64)) -> i64
+    (let ((lo (get-le32 buf p)) (hi (get-le32 buf (+ p 4))))
+      (if (and (= hi 0) (<= lo 57)) lo -1)))
+
+  ;; Map dictionary ID `0..57` to bit `1 << id`, or zero for an unsupported ID.
+  (def- dict-id-bit ((id i64)) -> i64
+    (if (and (>= id 0) (<= id 57)) (fxshl 1 id) 0))
+
+  ;; Write unsigned 16-bit little-endian integer `v` into `out[wp..wp+2)`.
+  (def- put-le16 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 out wp (mod v 256)) (+ wp 1) (mod (div-pos v 256) 256)))
+
+  ;; Write unsigned 32-bit little-endian integer `v` into `out[wp..wp+4)`.
+  (def- put-le32 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 out wp (mod v 256)) (+ wp 1) (mod (div-pos v 256) 256))
+                    (+ wp 2) (mod (div-pos v 65536) 256))
+            (+ wp 3) (mod (div-pos v 16777216) 256)))
+
+  ;; Write unsigned 64-bit little-endian integer `v` into `out[wp..wp+8)`.
+  (def- put-le64 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-le32 (put-le32 out wp (mod v 4294967296)) (+ wp 4) (div-pos v 4294967296)))
+
+  ;; True iff `flags` is within the valid 5-bit policy bitmask `0..31`.
+  (def arrow-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff policy flag bit `bit` (`1`, `2`, `4`, `8`, or `16`) is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1)) (2 (= (mod (div-pos flags 2) 2) 1))
+      (4 (= (mod (div-pos flags 4) 2) 1)) (8 (= (mod (div-pos flags 8) 2) 1))
+      (16 (= (mod (div-pos flags 16) 2) 1)) (else nil)))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
+  (def arrow-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Return `0` when `meta` holds a valid result (`len >= 10` and `meta[0] >= 0`), else negative error code.
+  (def arrow-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (let ((v (get-i64 meta 0))) (if (>= v 0) 0 v))))
+
+  ;; Clear slots `i..i+rem` of an undersized metadata vector to `-1`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) meta) ((>= i (i64-vec-len meta)) meta)
+          (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized (`< 10`-slot) metadata vector to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 10 slots of `meta` (or clear every slot to `-1` when `len < 10`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear slots `1..9` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; True iff `buf[p..p+6)` equals ASCII `"ARROW1"`.
+  (def- match-arrow1? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 65) (= (get-u8 buf (+ p 1)) 82)
+         (= (get-u8 buf (+ p 2)) 82) (= (get-u8 buf (+ p 3)) 79)
+         (= (get-u8 buf (+ p 4)) 87) (= (get-u8 buf (+ p 5)) 49)))
+
+  ;; True iff `buf[pos..end)` begins with the 8-byte Arrow IPC File magic `"ARROW1\0\0"`.
+  (def arrow-has-file-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 8)
+         (match-arrow1? buf pos)
+         (= (get-u8 buf (+ pos 6)) 0)
+         (= (get-u8 buf (+ pos 7)) 0)))
+
+  ;; ============================================================================
+  ;; 2. Safe FlatBuffers Table / VTable / Aligned Field / Vector / String Verifier
+  ;; ============================================================================
+
+  ;; Verify FlatBuffers table at `table-off` inside `[base .. meta-end)`; returns `table-off` or `-5`.
+  (def- fb-verify-table ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64)) -> i64
+    (if (or (< table-off (+ base 4)) (> table-off (- meta-end 4))
+            (not (= (mod (- table-off base) 4) 0)))
+      -5
+      (let ((vt (- table-off (get-le-i32 buf table-off))))
+        (if (or (< vt (+ base 4)) (> vt (- meta-end 4)) (not (= (mod (- vt base) 2) 0)))
+          -5
+          (let ((vtlen (get-le16 buf vt)) (tlen (get-le16 buf (+ vt 2))))
+            (if (or (< vtlen 4) (= (mod vtlen 2) 1) (> vtlen (- meta-end vt))
+                    (< tlen 4) (> tlen (- meta-end table-off))
+                    (and (< vt (+ table-off tlen)) (< table-off (+ vt vtlen))))
+              -5
+              table-off))))))
+
+  ;; Verify FlatBuffers root uoffset at `base` inside `[base .. meta-end)`; returns root table offset or `-5`.
+  (def- fb-root ((buf &u8-vec) (base i64) (meta-end i64)) -> i64
+    (if (< (- meta-end base) 8)
+      -5
+      (let ((uoff (get-le32 buf base)))
+        (if (or (< uoff 4) (> uoff (- meta-end base)))
+          -5
+          (fb-verify-table buf base meta-end (+ base uoff))))))
+
+  ;; True iff `off` is aligned to `al` (`2`, `4`, or `8`; always true for `al <= 1`).
+  (def- aligned-to? ((off i64) (al i64)) -> bool
+    (case al (2 (= (mod off 2) 0)) (4 (= (mod off 4) 0)) (8 (= (mod off 8) 0)) (else t)))
+
+  ;; Locate naturally aligned field `slot` of size `fsize` in `table-off`: `0` absent, `-5` malformed, `> 0` offset.
+  (def- fb-field-off ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64)
+                      (slot i64) (fsize i64)) -> i64
+    (let* ((vt (- table-off (get-le-i32 buf table-off)))
+           (vtlen (get-le16 buf vt))
+           (tlen (get-le16 buf (+ vt 2)))
+           (soff (+ 4 (* slot 2)))
+           (falign (if (> fsize 8) 8 fsize)))
+      (if (> (+ soff 2) vtlen)
+        0
+        (let ((foff (get-le16 buf (+ vt soff))))
+          (cond
+            ((= foff 0) 0)
+            ((or (< foff 4) (> foff (- tlen fsize)) (> (+ table-off foff) (- meta-end fsize))
+                 (not (aligned-to? (- (+ table-off foff) base) falign)))
+             -5)
+            (t (+ table-off foff)))))))
+
+  ;; Follow 4B-aligned uoffset at `slot`: `0` absent, `-5` malformed, `> 0` target offset in `[base .. meta-end)`.
+  (def- fb-ref-target ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64)) -> i64
+    (let ((fp (fb-field-off buf base meta-end table-off slot 4)))
+      (if (<= fp 0)
+        fp
+        (let ((uoff (get-le32 buf fp)))
+          (if (or (< uoff 4) (> uoff (- meta-end fp))) -5 (+ fp uoff))))))
+
+  ;; Follow and verify sub-table at `slot`: `0` absent, `-5` malformed, `> 0` verified table offset.
+  (def- fb-subtable ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64)) -> i64
+    (let ((tgt (fb-ref-target buf base meta-end table-off slot)))
+      (if (<= tgt 0) tgt (fb-verify-table buf base meta-end tgt))))
+
+  ;; Verify vector header at `vec-off` for `elem-size`-byte elements with `elem-align` data alignment; `>= 0` or `-5`.
+  (def- fb-vector-len ((buf &u8-vec) (base i64) (meta-end i64) (vec-off i64)
+                       (elem-size i64) (elem-align i64)) -> i64
+    (if (or (<= elem-size 0) (<= elem-align 0) (< vec-off (+ base 4)) (> vec-off (- meta-end 4))
+            (not (= (mod (- vec-off base) 4) 0)))
+      -5
+      (let ((vlen (get-le32 buf vec-off))
+            (room (- (- meta-end vec-off) 4)))
+        (cond
+          ((and (> vlen 0) (not (aligned-to? (- (+ vec-off 4) base) elem-align)))
+           -5)
+          ((> vlen (div-pos room elem-size)) -5)
+          (t vlen)))))
+
+  ;; Verify NUL-terminated FlatBuffers string at `str-off` inside `[base .. meta-end)`.
+  (def- fb-string-ok? ((buf &u8-vec) (base i64) (meta-end i64) (str-off i64)) -> bool
+    (if (or (< str-off (+ base 4)) (> str-off (- meta-end 4))
+            (not (= (mod (- str-off base) 4) 0)))
+      nil
+      (let ((slen (get-le32 buf str-off)) (room (- (- meta-end str-off) 4)))
+        (and (< slen room) (= (get-u8 buf (+ (+ str-off 4) slen)) 0)))))
+
+  ;; Read optional `u8` field (`dflt` if absent); returns `-5` on malformed/misaligned slot.
+  (def- fb-get-u8 ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64) (dflt i64)) -> i64
+    (let ((fp (fb-field-off buf base meta-end table-off slot 1)))
+      (cond ((= fp 0) dflt) ((< fp 0) -5) (t (get-u8 buf fp)))))
+
+  ;; Read optional `i16` field (`dflt` if absent); returns `-99999` on `-5` malformed/misaligned slot.
+  (def- fb-get-i16 ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64) (dflt i64)) -> i64
+    (let ((fp (fb-field-off buf base meta-end table-off slot 2)))
+      (cond ((= fp 0) dflt) ((< fp 0) -99999) (t (get-le-i16 buf fp)))))
+
+  ;; Read optional `i32` field (`dflt` if absent); returns `-9999999999` on `-5` malformed/misaligned slot.
+  (def- fb-get-i32 ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64) (dflt i64)) -> i64
+    (let ((fp (fb-field-off buf base meta-end table-off slot 4)))
+      (cond ((= fp 0) dflt) ((< fp 0) -9999999999) (t (get-le-i32 buf fp)))))
+
+  ;; Read optional non-negative `< 2^60` `i64` field (`dflt` if absent); `-5` malformed, `-2` neg/OOB.
+  (def- fb-get-u60 ((buf &u8-vec) (base i64) (meta-end i64) (table-off i64) (slot i64) (dflt i64)) -> i64
+    (let ((fp (fb-field-off buf base meta-end table-off slot 8)))
+      (cond ((= fp 0) dflt) ((< fp 0) -5)
+            (t (let ((v (get-le-u60 buf fp))) (if (< v 0) -2 v))))))
+
+  ;; Verify one `KeyValue` table entry at `ep` (optional NUL-terminated `key` and `value` strings); `0` or `-5`.
+  (def- validate-kv-at ((buf &u8-vec) (base i64) (meta-end i64) (ep i64)) -> i64
+    (let ((eu (get-le32 buf ep)))
+      (if (or (< eu 4) (> eu (- meta-end ep)))
+        -5
+        (let ((kt (fb-verify-table buf base meta-end (+ ep eu))))
+          (if (< kt 0)
+            -5
+            (let ((koff (fb-ref-target buf base meta-end kt 0))
+                  (voff (fb-ref-target buf base meta-end kt 1)))
+              (cond
+                ((or (= koff -5) (= voff -5)) -5)
+                ((and (> koff 0) (not (fb-string-ok? buf base meta-end koff))) -5)
+                ((and (> voff 0) (not (fb-string-ok? buf base meta-end voff))) -5)
+                (t 0))))))))
+
+  ;; Verify `cnt` `KeyValue` entries starting at `vdata` under budget `rem-kv`; returns new `rem-kv >= 0` or `-5`/`-10`.
+  (def- validate-kv-loop ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                          (i i64) (cnt i64) (rem-kv i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) rem-kv)
+      ((<= rem 0) -10)
+      ((<= rem-kv 0) -10)
+      (t
+       (let ((rc (validate-kv-at buf base meta-end (+ vdata (* i 4)))))
+         (if (< rc 0) rc (validate-kv-loop buf base meta-end vdata (+ i 1) cnt (- rem-kv 1) (- rem 1)))))))
+
+  ;; Verify optional `[KeyValue]` custom_metadata vector at `slot` of `tbl`; returns new `rem-kv >= 0` or `-5`/`-10`.
+  (def- validate-kv-vec ((buf &u8-vec) (base i64) (meta-end i64) (tbl i64) (slot i64) (rem-kv i64)) -> i64
+    (let ((kv (fb-ref-target buf base meta-end tbl slot)))
+      (cond
+        ((= kv 0) rem-kv)
+        ((< kv 0) -5)
+        (t
+         (let ((kcnt (fb-vector-len buf base meta-end kv 4 4)))
+           (cond
+             ((< kcnt 0) -5)
+             ((> kcnt rem-kv) -10)
+             ((<= kcnt 0) rem-kv)
+             (t (validate-kv-loop buf base meta-end (+ kv 4) 0 kcnt rem-kv kcnt))))))))
+
+  ;; ============================================================================
+  ;; 3. Arrow Schema, Field (Types 1..26), RecordBatch, DictionaryBatch & Tensor
+  ;; ============================================================================
+
+  ;; Verify Arrow MetadataVersion (`0..4`; requires V5 == `4` when `REQUIRE-V5` bit `2` is set).
+  (def- check-version ((ver i64) (flags i64)) -> i64
+    (cond ((or (< ver 0) (> ver 4)) -6) ((and (flag-set? flags 2) (not (= ver 4))) -6) (t 0)))
+
+  ;; Maximum decimal precision for valid Arrow Decimal bit widths (`32->9`, `64->18`, `128->38`, `256->76`).
+  (def- decimal-max-prec ((bits i64)) -> i64
+    (case bits (32 9) (64 18) (128 38) (256 76) (else 0)))
+
+  ;; Verify an Arrow `Int` type table (`bitWidth` in `{8,16,32,64}`, `is_signed` u8); `0`, `-5`, or `-7`.
+  (def- validate-int-table ((buf &u8-vec) (base i64) (meta-end i64) (it i64)) -> i64
+    (let ((bw (fb-get-i32 buf base meta-end it 0 0))
+          (sg (fb-get-u8 buf base meta-end it 1 0)))
+      (cond
+        ((or (= bw -9999999999) (= sg -5)) -5)
+        ((not (or (= bw 8) (= bw 16) (= bw 32) (= bw 64))) -7)
+        (t 0))))
+
+  ;; Verify inner scalar/string/vector fields of Arrow `Field.type` union table for tags `1..26`; `0`, `-5`, or `-7`.
+  (def- validate-type-table ((buf &u8-vec) (base i64) (meta-end i64) (tt i64) (tbl i64)) -> i64
+    (case tt
+      (2 (validate-int-table buf base meta-end tbl))
+      (3 (let ((pr (fb-get-i16 buf base meta-end tbl 0 0)))
+           (cond ((= pr -99999) -5) ((or (< pr 0) (> pr 2)) -7) (t 0))))
+      (7 (let ((pr (fb-get-i32 buf base meta-end tbl 0 0))
+               (sc (fb-get-i32 buf base meta-end tbl 1 0))
+               (bw (fb-get-i32 buf base meta-end tbl 2 128)))
+           (cond
+             ((or (= pr -9999999999) (= sc -9999999999) (= bw -9999999999)) -5)
+             ((or (< pr 1) (> pr (decimal-max-prec bw))) -7)
+             (t 0))))
+      (8 (let ((u (fb-get-i16 buf base meta-end tbl 0 1)))
+           (cond ((= u -99999) -5) ((or (< u 0) (> u 1)) -7) (t 0))))
+      (9 (let ((u (fb-get-i16 buf base meta-end tbl 0 1))
+               (bw (fb-get-i32 buf base meta-end tbl 1 32)))
+           (cond
+             ((or (= u -99999) (= bw -9999999999)) -5)
+             ((or (and (= bw 32) (>= u 0) (<= u 1)) (and (= bw 64) (>= u 2) (<= u 3))) 0)
+             (t -7))))
+      (10 (let ((u (fb-get-i16 buf base meta-end tbl 0 0))
+                (tz (fb-ref-target buf base meta-end tbl 1)))
+            (cond
+              ((or (= u -99999) (= tz -5)) -5)
+              ((and (> tz 0) (not (fb-string-ok? buf base meta-end tz))) -5)
+              ((or (< u 0) (> u 3)) -7)
+              (t 0))))
+      (11 (let ((u (fb-get-i16 buf base meta-end tbl 0 0)))
+            (cond ((= u -99999) -5) ((or (< u 0) (> u 2)) -7) (t 0))))
+      (14 (let ((mode (fb-get-i16 buf base meta-end tbl 0 0))
+                (tids (fb-ref-target buf base meta-end tbl 1)))
+            (cond
+              ((or (= mode -99999) (= tids -5)) -5)
+              ((or (< mode 0) (> mode 1)) -7)
+              ((= tids 0) 0)
+              ((< (fb-vector-len buf base meta-end tids 4 4) 0) -5)
+              (t 0))))
+      (15 (let ((bw (fb-get-i32 buf base meta-end tbl 0 0)))
+            (cond ((= bw -9999999999) -5) ((< bw 0) -7) (t 0))))
+      (16 (let ((ls (fb-get-i32 buf base meta-end tbl 0 0)))
+            (cond ((= ls -9999999999) -5) ((< ls 0) -7) (t 0))))
+      (17 (let ((ks (fb-get-u8 buf base meta-end tbl 0 0)))
+            (if (= ks -5) -5 0)))
+      (18 (let ((u (fb-get-i16 buf base meta-end tbl 0 1)))
+            (cond ((= u -99999) -5) ((or (< u 0) (> u 3)) -7) (t 0))))
+      (else (if (and (>= tt 1) (<= tt 26)) 0 -7))))
+
+  ;; Base IPC buffer count contributed by a non-dictionary `Field` of type `tt` (excluding children/variadic).
+  (def- type-own-buffers ((tt i64) (union-mode i64)) -> i64
+    (case tt
+      (1 0) (22 0)
+      (4 3) (5 3) (19 3) (20 3) (25 3) (26 3)
+      (13 1) (16 1)
+      (14 (if (= union-mode 1) 2 1))
+      (else 2)))
+
+  ;; Mode 2 allows V4 validity slots until the exact versioned preorder check.
+  (def- type-buf-mode ((tt i64)) -> i64
+    (cond ((or (= tt 14) (= tt 22)) 2) ((or (= tt 23) (= tt 24)) 1) (t 0)))
+
+  ;; Combine two buffer-count matching modes (`2` dominates `1`, `1` dominates `0`).
+  (def- merge-buf-mode ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Verify `DictionaryEncoding` table at `dt`; returns positive dict-ID bitmask on ok or `-5`/`-7` on error.
+  (def- validate-dict-encoding ((buf &u8-vec) (base i64) (meta-end i64) (dt i64)) -> i64
+    (let ((id-fp (fb-field-off buf base meta-end dt 0 8))
+          (ix-tbl (fb-subtable buf base meta-end dt 1))
+          (ord (fb-get-u8 buf base meta-end dt 2 0))
+          (dkind (fb-get-i16 buf base meta-end dt 3 0)))
+      (cond
+        ((or (= id-fp -5) (= ix-tbl -5) (= ord -5) (= dkind -99999)) -5)
+        ((not (= dkind 0)) -7)
+        (t
+         (let ((irc (if (= ix-tbl 0) 0 (validate-int-table buf base meta-end ix-tbl))))
+           (if (< irc 0) irc
+             (let ((bit (dict-id-bit (if (= id-fp 0) 0 (get-le-dict-id buf id-fp)))))
+               (if (= bit 0) -8 bit))))))))
+
+  ;; Follow a vector entry before descending into a nested type's required children.
+  (def- child-table ((buf &u8-vec) (base i64) (mend i64) (cv i64)) -> i64
+    (let* ((ep (+ cv 4)) (u (get-le32 buf ep)))
+      (if (or (< u 4) (> u (- mend ep))) -5 (fb-verify-table buf base mend (+ ep u)))))
+
+  ;; Map entries must be non-null structs with two children and non-null keys.
+  (def- map-entries-ok? ((buf &u8-vec) (base i64) (mend i64) (ft i64)) -> bool
+    (let ((v (fb-ref-target buf base mend ft 5)))
+      (and (= (fb-get-u8 buf base mend ft 2 0) 13) (> v 0)
+           (= (fb-vector-len buf base mend v 4 4) 2)
+           (let ((key (child-table buf base mend v)))
+             (and (> key 0) (= (fb-get-u8 buf base mend key 1 0) 0))))))
+
+  ;; Reading the full unsigned word also excludes negative signed values.
+  (def- union-code-ok? ((buf &u8-vec) (p i64)) -> bool
+    (<= (get-le32 buf p) 127))
+
+  ;; PyArrow accepts repeated codes. Check each full word before narrowing.
+  (def- union-ids-ok? ((buf &u8-vec) (p i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) t)
+          ((not (union-code-ok? buf p)) nil)
+          (t (union-ids-ok? buf (+ p 4) (- rem 1)))))
+
+  ;; Validate list arities, union ID cardinality, Map shape and signed run ends.
+  (def- field-shape-ok? ((buf &u8-vec) (base i64) (mend i64) (tt i64) (tbl i64) (cv i64) (n i64)) -> bool
+    (cond
+      ((or (= tt 12) (= tt 16) (= tt 21) (= tt 25) (= tt 26)) (= n 1))
+      ((= tt 13) t)
+      ((= tt 14) (let ((ids (fb-ref-target buf base mend tbl 1)))
+                   (and (> n 0) (if (= ids 0) (<= n 128)
+                     (and (= (get-le32 buf ids) n) (union-ids-ok? buf (+ ids 4) n))))))
+      ((or (= tt 17) (= tt 22))
+       (and (= n (if (= tt 17) 1 2))
+            (let ((ft (child-table buf base mend cv)))
+              (and (> ft 0) (= (fb-get-u8 buf base mend ft 1 0) 0) (= (fb-subtable buf base mend ft 4) 0)
+                   (if (= tt 17) (map-entries-ok? buf base mend ft)
+                     (let ((it (fb-subtable buf base mend ft 3)))
+                       (and (= (fb-get-u8 buf base mend ft 2 0) 2) (> it 0)
+                            (= (fb-get-u8 buf base mend it 1 0) 1)
+                            (>= (fb-get-i32 buf base mend it 0 0) 16))))))))
+      (t (= n 0))))
+
+  ;; Commit validated `Field` metadata updates into `meta` scratch slots `0, 1, 4..9`.
+  (def- field-commit-meta ((buf &u8-vec) (base i64) (meta-end i64) (tt i64) (type-tbl i64)
+                           (has-dict bool) (dbit i64) (kv1 i64) (cv i64) (ccnt i64)
+                           (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let* ((rem-f (get-i64 meta 0))
+           (umode (if (= tt 14) (fb-get-i16 buf base meta-end type-tbl 0 0) 0))
+           (en (get-i64 meta 4))
+           (eb (get-i64 meta 5))
+           (bm (get-i64 meta 6))
+           (dm (get-i64 meta 7))
+           (en1 (if in-dict en (+ en 1)))
+           (eb1 (if in-dict eb (+ eb (if has-dict 2 (type-own-buffers tt umode)))))
+           (bm1 (if (or in-dict has-dict) bm (merge-buf-mode bm (type-buf-mode tt))))
+           (dm1 (if has-dict (fxor dm dbit) dm))
+           (next-cv (if (> ccnt 0) cv 0))
+           (cdict (if (or in-dict has-dict) 1 0)))
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 meta 0 (- rem-f 1)) 1 kv1)
+                 4 en1) 5 eb1) 6 bm1) 7 dm1) 8 next-cv) 9 cdict)))
+
+  ;; Verify verified `Field` table `ft` slots (name, type, dict, kv, children) and commit into `meta`.
+  (def- validate-field-table ((buf &u8-vec) (base i64) (meta-end i64) (ft i64)
+                              (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let ((name-off (fb-ref-target buf base meta-end ft 0))
+          (nul-f (fb-get-u8 buf base meta-end ft 1 0))
+          (tt (fb-get-u8 buf base meta-end ft 2 0))
+          (type-tbl (fb-subtable buf base meta-end ft 3))
+          (dict-tbl (fb-subtable buf base meta-end ft 4))
+          (cv (fb-ref-target buf base meta-end ft 5))
+          (rem-kv (get-i64 meta 1)))
+      (cond
+        ((or (= name-off -5) (= nul-f -5) (= tt -5) (= type-tbl -5) (= dict-tbl -5) (= cv -5))
+         (meta-fail meta -5))
+        ((and (> name-off 0) (not (fb-string-ok? buf base meta-end name-off))) (meta-fail meta -5))
+        ((or (< tt 1) (> tt 26) (= type-tbl 0)) (meta-fail meta -7))
+        (t
+         (let ((trc (validate-type-table buf base meta-end tt type-tbl))
+               (dbit (if (= dict-tbl 0) 0 (validate-dict-encoding buf base meta-end dict-tbl)))
+               (kv1 (validate-kv-vec buf base meta-end ft 6 rem-kv))
+               (ccnt (if (= cv 0) 0 (fb-vector-len buf base meta-end cv 4 4))))
+           (cond
+             ((< trc 0) (meta-fail meta trc))
+             ((< dbit 0) (meta-fail meta dbit))
+             ((< kv1 0) (meta-fail meta kv1))
+             ((< ccnt 0) (meta-fail meta -5))
+             ;; Charge each union code before scanning even aliased type vectors.
+             ((and (= tt 14) (> ccnt kv1)) (meta-fail meta -10))
+             ((not (field-shape-ok? buf base meta-end tt type-tbl cv ccnt)) (meta-fail meta -7))
+             (t (field-commit-meta buf base meta-end tt type-tbl (> dict-tbl 0) dbit
+                  (if (= tt 14) (- kv1 ccnt) kv1) cv ccnt in-dict meta))))))))
+
+  ;; Verify one `Field` header at `ep`, charging `meta[0]` (rem-fields) and `meta[1]` (rem-kv),
+  ;; accumulating `meta[4..7]` (`exp-nodes`, `exp-bufs`, `buf-mode`, `req-dmask`), and storing
+  ;; non-empty `children` vector offset in `meta[8]` (`0` if absent/empty) and child `in-dict` flag in `meta[9]`.
+  (def- validate-field-head ((buf &u8-vec) (base i64) (meta-end i64) (ep i64)
+                             (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (if (<= (get-i64 meta 0) 0)
+      (meta-fail meta -10)
+      (let ((eu (get-le32 buf ep)))
+        (if (or (< eu 4) (> eu (- meta-end ep)))
+          (meta-fail meta -5)
+          (let ((ft (fb-verify-table buf base meta-end (+ ep eu))))
+            (if (< ft 0)
+              (meta-fail meta -5)
+              (validate-field-table buf base meta-end ft in-dict meta)))))))
+
+  ;; Validate `Field` vector entries at max nesting depth (rejects non-empty `children` with `-10`).
+  (def- validate-fields-d0 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (validate-field-head buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (cond
+           ((< (get-i64 m1 0) 0) m1)
+           ((> (get-i64 m1 8) 0) (meta-fail m1 -10))
+           (t (validate-fields-d0 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1))))))))
+
+  ;; Validate one `Field` and its `d0` children (`depth 1`).
+  (def- step-field-d1 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d0 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 1 remaining nesting level (`d1 -> d0`).
+  (def- validate-fields-d1 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d1 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d1 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one `Field` and its `d1` children (`depth 2`).
+  (def- step-field-d2 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d1 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 2 remaining nesting levels (`d2 -> d1`).
+  (def- validate-fields-d2 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d2 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d2 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one `Field` and its `d2` children (`depth 3`).
+  (def- step-field-d3 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d2 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 3 remaining nesting levels (`d3 -> d2`).
+  (def- validate-fields-d3 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d3 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d3 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one `Field` and its `d3` children (`depth 4`).
+  (def- step-field-d4 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d3 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 4 remaining nesting levels (`d4 -> d3`).
+  (def- validate-fields-d4 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d4 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d4 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one `Field` and its `d4` children (`depth 5`).
+  (def- step-field-d5 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d4 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 5 remaining nesting levels (`d5 -> d4`).
+  (def- validate-fields-d5 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d5 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d5 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one `Field` and its `d5` children (`depth 6`).
+  (def- step-field-d6 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d5 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate `Field` vector entries with 6 remaining nesting levels (`d6 -> d5`).
+  (def- validate-fields-d6 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d6 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d6 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate one top-level `Field` and its `d6` children (`depth 7`).
+  (def- step-field-d7 ((buf &u8-vec) (base i64) (meta-end i64) (ep i64) (in-dict bool) (meta !i64-vec)) -> !i64-vec
+    (let (((m1 !i64-vec) (validate-field-head buf base meta-end ep in-dict meta)))
+      (if (< (get-i64 m1 0) 0) m1
+        (let ((cv (get-i64 m1 8)))
+          (if (<= cv 0) m1
+            (let ((ccnt (get-le32 buf cv)))
+              (if (<= ccnt 0) m1
+                (validate-fields-d6 buf base meta-end (+ cv 4) 0 ccnt (= (get-i64 m1 9) 1) m1 ccnt))))))))
+
+  ;; Validate top-level `Schema.fields` entries allowing up to 8 nesting levels (`d7 -> d6 .. d0`).
+  (def- validate-fields-d7 ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                            (i i64) (cnt i64) (in-dict bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) meta)
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let (((m1 !i64-vec) (step-field-d7 buf base meta-end (+ vdata (* i 4)) in-dict meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (validate-fields-d7 buf base meta-end vdata (+ i 1) cnt in-dict m1 (- rem 1)))))))
+
+  ;; Validate `Schema` table (required `fields`, `custom_metadata`, `features`, nested children <= depth 8);
+  ;; leaves `meta[0] >= 0` and `(endian, fcnt, exp-nodes, exp-bufs, buf-mode, req-dmask)` in `meta[2..7]`.
+  (def- validate-schema-table ((buf &u8-vec) (base i64) (meta-end i64) (st i64)
+                               (flags i64) (max-fields i64) (meta !i64-vec)) -> !i64-vec
+    (let ((endian (fb-get-i16 buf base meta-end st 0 0))
+          (fv (fb-ref-target buf base meta-end st 1))
+          (feat-v (fb-ref-target buf base meta-end st 3))
+          (mlen (- meta-end base)))
+      (cond
+        ((or (= endian -99999) (= fv -5) (= feat-v -5)) (meta-fail meta -5))
+        ((or (< endian 0) (> endian 1)) (meta-fail meta -7))
+        ((and (flag-set? flags 16) (not (= endian 0))) (meta-fail meta -7))
+        ((= fv 0) (meta-fail meta -7))
+        ((and (> feat-v 0) (< (fb-vector-len buf base meta-end feat-v 8 8) 0)) (meta-fail meta -5))
+        (t
+         (let ((kv1 (validate-kv-vec buf base meta-end st 2 mlen)))
+           (if (< kv1 0)
+             (meta-fail meta kv1)
+             (let ((fcnt (fb-vector-len buf base meta-end fv 4 4))
+                   (fcap (if (< max-fields mlen) max-fields mlen)))
+               (cond
+                 ((< fcnt 0) (meta-fail meta -5))
+                 ((> fcnt fcap) (meta-fail meta -10))
+                 (t
+                  (let (((m0 !i64-vec) (meta-write meta fcap kv1 endian fcnt 0 0 0 0 0 0)))
+                    (if (<= fcnt 0) m0
+                      (validate-fields-d7 buf base meta-end (+ fv 4) 0 fcnt nil m0 fcnt))))))))))))
+
+  ;; Verify one 16-byte `FieldNode` (`is-buf=nil`) or 8B-aligned `Buffer` (`is-buf=t`) struct at `p`.
+  (def- validate-struct16-at ((buf &u8-vec) (p i64) (body-len i64) (is-buf bool)) -> i64
+    (let ((a (get-le-u60 buf p)) (b (get-le-u60 buf (+ p 8))))
+      (cond
+        ((or (< a 0) (< b 0)) -8)
+        ((not is-buf) (if (> b a) -8 0))
+        ((or (not (= (mod a 8) 0)) (> a body-len) (> b (- body-len a))) -8)
+        (t 0))))
+
+  ;; Verify `FieldNode` 16-byte structs `{length >= 0, 0 <= null_count <= length}` plus row-length match.
+  (def- validate-nodes-loop ((buf &u8-vec) (vdata i64) (i i64) (cnt i64)
+                             (rows i64) (check-all-rows bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) 0)
+      ((<= rem 0) -10)
+      (t
+       (let* ((p (+ vdata (* i 16)))
+              (rc (validate-struct16-at buf p 0 nil)))
+         (cond
+           ((< rc 0) -8)
+           ((and (or (= i 0) check-all-rows) (not (= (get-le-u60 buf p) rows))) -8)
+           (t (validate-nodes-loop buf vdata (+ i 1) cnt rows check-all-rows (- rem 1))))))))
+
+  ;; Verify `Buffer` 16-byte structs `{offset >= 0, offset % 8 == 0, length >= 0, offset + length <= body-len}`.
+  (def- validate-buffers-loop ((buf &u8-vec) (vdata i64) (body-len i64)
+                               (i i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) 0)
+      ((<= rem 0) -10)
+      ((< (validate-struct16-at buf (+ vdata (* i 16)) body-len t) 0) -8)
+      (t (validate-buffers-loop buf vdata body-len (+ i 1) cnt (- rem 1)))))
+
+  ;; Verify `RecordBatch.variadicBufferCounts` 8B `i64` entries >= 0, summing overflow-safely or returning `-8`.
+  (def- validate-vbc-loop ((buf &u8-vec) (vdata i64) (i i64) (cnt i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) acc)
+      ((<= rem 0) -10)
+      (t
+       (let ((v (get-le-u60 buf (+ vdata (* i 8)))))
+         (if (or (< v 0) (> v (- 1152921504606846975 acc)))
+           -8
+           (validate-vbc-loop buf vdata (+ i 1) cnt (+ acc v) (- rem 1)))))))
+
+  ;; Monotonic overflow-safe buffer budget derived from `max-nodes` (`min(3 * max-nodes, MAX_FIXNUM)`).
+  (def- max-buffers-cap ((max-nodes i64)) -> i64
+    (if (> max-nodes 384307168202282325) 1152921504606846975 (* max-nodes 3)))
+
+  ;; Validate optional `BodyCompression` table; returns `0` or `-5`/`-9`.
+  (def- validate-compression ((buf &u8-vec) (base i64) (meta-end i64) (rb i64) (flags i64)) -> i64
+    (let ((ct (fb-subtable buf base meta-end rb 3)))
+      (cond
+        ((= ct 0) 0)
+        ((< ct 0) -5)
+        ((flag-set? flags 4) -9)
+        (t
+         (let ((codec (fb-get-u8 buf base meta-end ct 0 0))
+               (method (fb-get-u8 buf base meta-end ct 1 0)))
+           (cond
+             ((or (= codec -5) (= method -5)) -5)
+             ((or (> codec 1) (not (= method 0))) -9)
+             (t 0)))))))
+
+  ;; Check whether `bcnt` satisfies the Schema's buffer-count requirement for `buf-mode`.
+  (def- batch-buffers-match? ((bcnt i64) (exp-bufs i64) (buf-mode i64) (vbc-sum i64)) -> bool
+    (cond
+      ((= buf-mode 0) (= bcnt exp-bufs))
+      ((= buf-mode 1) (and (>= bcnt exp-bufs) (= vbc-sum (- bcnt exp-bufs))))
+      (t (>= bcnt exp-bufs))))
+
+  ;; Validate `RecordBatch` table (nodes, buffers, compression, variadicBufferCounts, schema consistency, budgets);
+  ;; tracks cumulative node count in `meta[0]`, total rows in `meta[7]`, and cumulative buffer count in `meta[9]`.
+  (def- validate-record-batch ((buf &u8-vec) (base i64) (meta-end i64) (rb i64) (body-len i64)
+                               (flags i64) (max-rows i64) (max-nodes i64) (is-dict bool)
+                               (exp-nodes i64) (exp-bufs i64) (buf-mode i64)
+                               (req-dmask i64) (seen-dmask i64) (meta !i64-vec)) -> !i64-vec
+    (let ((rows (fb-get-u60 buf base meta-end rb 0 0))
+          (nv (fb-ref-target buf base meta-end rb 1))
+          (bv (fb-ref-target buf base meta-end rb 2))
+          (vbcv (fb-ref-target buf base meta-end rb 4))
+          (crc (validate-compression buf base meta-end rb flags))
+          (cur-rows (get-i64 meta 7))
+          (acc-n (get-i64 meta 0))
+          (acc-b (get-i64 meta 9))
+          (fcnt (get-i64 meta 3)))
+      (cond
+        ((or (= rows -5) (= nv -5) (= bv -5) (= vbcv -5)) (meta-fail meta -5))
+        ((< crc 0) (meta-fail meta crc))
+        ((< rows 0) (meta-fail meta -8))
+        ((and (not is-dict) (not (= (fxand req-dmask seen-dmask) req-dmask))) (meta-fail meta -8))
+        ((and (not is-dict) (> rows (- max-rows cur-rows))) (meta-fail meta -8))
+        ((and is-dict (> rows max-rows)) (meta-fail meta -8))
+        (t
+         (let ((ncnt (if (= nv 0) 0 (fb-vector-len buf base meta-end nv 16 8)))
+               (bcnt (if (= bv 0) 0 (fb-vector-len buf base meta-end bv 16 8)))
+               (vcnt (if (= vbcv 0) 0 (fb-vector-len buf base meta-end vbcv 8 8)))
+               (mbuf (max-buffers-cap max-nodes)))
+           (cond
+             ((or (< ncnt 0) (< bcnt 0) (< vcnt 0)) (meta-fail meta -5))
+             ((or (> ncnt (- max-nodes acc-n)) (> bcnt (- mbuf acc-b))) (meta-fail meta -10))
+             ((and (not is-dict) (not (= ncnt exp-nodes))) (meta-fail meta -8))
+             ((and is-dict (< ncnt 1)) (meta-fail meta -8))
+             (t
+              (let ((vsum (if (<= vcnt 0) 0 (validate-vbc-loop buf (+ vbcv 4) 0 vcnt 0 vcnt))))
+                (cond
+                  ((< vsum 0) (meta-fail meta vsum))
+                  ((and (not is-dict) (not (batch-buffers-match? bcnt exp-bufs buf-mode vsum)))
+                   (meta-fail meta -8))
+                  (t
+                   (let* ((flat-schema (and (not is-dict) (= exp-nodes fcnt)))
+                          (nrc (if (<= ncnt 0) 0
+                                 (validate-nodes-loop buf (+ nv 4) 0 ncnt rows flat-schema ncnt))))
+                     (if (< nrc 0)
+                       (meta-fail meta nrc)
+                       (let ((brc (if (<= bcnt 0) 0
+                                    (validate-buffers-loop buf (+ bv 4) body-len 0 bcnt bcnt))))
+                         (if (< brc 0)
+                           (meta-fail meta brc)
+                           (let ((new-rows (if is-dict cur-rows (+ cur-rows rows))))
+                             (put-i64 (put-i64 (put-i64 meta 0 (+ acc-n ncnt)) 9 (+ acc-b bcnt))
+                                      7 new-rows))))))))))))))))
+
+  ;; Read dictionary-ID bit from a verified `DictionaryBatch` table `db` (returns `0` if malformed).
+  (def- dict-batch-id-bit ((buf &u8-vec) (base i64) (meta-end i64) (db i64)) -> i64
+    (let ((id-fp (fb-field-off buf base meta-end db 0 8)))
+      (if (< id-fp 0) 0 (dict-id-bit (if (= id-fp 0) 0 (get-le-dict-id buf id-fp))))))
+
+  ;; Validate `DictionaryBatch` table (`id` matching `req-dmask`, required `data` `RecordBatch`, `isDelta` u8).
+  (def- validate-dict-batch ((buf &u8-vec) (base i64) (meta-end i64) (db i64) (body-len i64)
+                             (flags i64) (max-rows i64) (max-nodes i64) (req-dmask i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (let ((id-fp (fb-field-off buf base meta-end db 0 8))
+          (data-rb (fb-subtable buf base meta-end db 1))
+          (is-delta (fb-get-u8 buf base meta-end db 2 0)))
+      (cond
+        ((or (= id-fp -5) (= data-rb -5) (= is-delta -5)) (meta-fail meta -5))
+        ((= data-rb 0) (meta-fail meta -8))
+        (t
+         (let ((dbit (dict-id-bit (if (= id-fp 0) 0 (get-le-dict-id buf id-fp)))))
+           (if (= (fxand req-dmask dbit) 0)
+             (meta-fail meta -8)
+             (validate-record-batch buf base meta-end data-rb body-len flags max-rows max-nodes
+                                    t 0 0 0 req-dmask 0 meta)))))))
+
+  ;; Enforce base-before-delta in both modes and immutable file bases.
+  (def- dict-order-ok? ((buf &u8-vec) (base i64) (mend i64) (db i64) (seen i64) (file bool)) -> bool
+    (let ((delta (fb-get-u8 buf base mend db 2 0))
+          (known (> (fxand seen (dict-batch-id-bit buf base mend db)) 0)))
+      (or (< delta 0) (and (= delta 1) known) (and (= delta 0) (not (and file known))))))
+
+  ;; Verify one `TensorDim` table entry at `ep` (`size: i64 >= 0`, optional NUL-terminated `name`); `0`, `-5`, or `-8`.
+  (def- validate-tensor-dim-at ((buf &u8-vec) (base i64) (meta-end i64) (ep i64)) -> i64
+    (let ((eu (get-le32 buf ep)))
+      (if (or (< eu 4) (> eu (- meta-end ep)))
+        -5
+        (let ((dt (fb-verify-table buf base meta-end (+ ep eu))))
+          (if (< dt 0)
+            -5
+            (let ((dsz (fb-get-u60 buf base meta-end dt 0 0))
+                  (dname (fb-ref-target buf base meta-end dt 1)))
+              (cond
+                ((or (= dsz -5) (= dname -5)) -5)
+                ((< dsz 0) -8)
+                ((and (> dname 0) (not (fb-string-ok? buf base meta-end dname))) -5)
+                (t 0))))))))
+
+  ;; Verify `Tensor.shape` vector of `TensorDim` tables; `0`, `-5`, `-8`, or `-10`.
+  (def- validate-tensor-dims-loop ((buf &u8-vec) (base i64) (meta-end i64) (vdata i64)
+                                   (i i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) 0)
+      ((<= rem 0) -10)
+      (t
+       (let ((rc (validate-tensor-dim-at buf base meta-end (+ vdata (* i 4)))))
+         (if (< rc 0) rc (validate-tensor-dims-loop buf base meta-end vdata (+ i 1) cnt (- rem 1)))))))
+
+  ;; Physical byte width for fixed storage; bit-packed Bool uses a separate bitmap check.
+  (def- fixed-width ((buf &u8-vec) (base i64) (mend i64) (tt i64) (tbl i64)) -> i64
+    (case tt
+      (2 (div-pos (fb-get-i32 buf base mend tbl 0 0) 8))
+      (3 (case (fb-get-i16 buf base mend tbl 0 0) (0 2) (1 4) (else 8)))
+      (7 (div-pos (fb-get-i32 buf base mend tbl 2 128) 8))
+      (8 (if (= (fb-get-i16 buf base mend tbl 0 1) 0) 4 8))
+      (9 (div-pos (fb-get-i32 buf base mend tbl 1 32) 8))
+      (10 8) (11 (case (fb-get-i16 buf base mend tbl 0 0) (0 4) (1 8) (else 16)))
+      (15 (fb-get-i32 buf base mend tbl 0 0)) (18 8) (23 16) (24 16) (else 0)))
+
+  ;; Saturate at -1 on overflow; a later empty dimension still makes the extent zero.
+  (def- extend-dimension ((sz i64) (extent i64) (stride i64) (limit i64) (contiguous bool)) -> i64
+    (cond ((or (= sz 0) (= extent 0)) 0)
+          ((or (< extent 0) (> extent limit) (< stride 0)) -1)
+          (contiguous (if (> sz (div-pos limit extent)) -1 (* sz extent)))
+          ((= stride 0) extent)
+          ((> (- sz 1) (div-pos (- limit extent) stride)) -1)
+          (t (+ extent (* (- sz 1) stride)))))
+
+  ;; A negative stride is a hard error (-2), even for an empty tensor.
+  (def- dimension-step ((buf &u8-vec) (base i64) (mend i64) (ep i64) (strides i64) (i i64)
+                        (extent i64) (limit i64)) -> i64
+    (let ((sz (fb-get-u60 buf base mend (+ ep (get-le32 buf ep)) 0 0))
+          (stride (if (= strides 0) 0 (get-le-u60 buf (+ strides (* i 8))))))
+      (if (< stride 0) -2 (extend-dimension sz extent stride limit (= strides 0)))))
+
+  ;; Fold dimensions into the maximum addressed byte, checking every stride even on empty tensors.
+  (def- tensor-extent ((buf &u8-vec) (base i64) (mend i64) (dims i64) (strides i64)
+                       (i i64) (extent i64) (limit i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) extent)
+      ((= extent -2) -2)
+      (t (let ((next (dimension-step buf base mend (+ dims (* i 4)) strides i extent limit)))
+           (tensor-extent buf base mend dims strides (+ i 1) next limit (- rem 1))))))
+
+  ;; Scalars address one element; ranked tensors use dense or explicit byte strides.
+  (def- tensor-fits? ((buf &u8-vec) (base i64) (mend i64) (dims i64) (strides i64)
+                      (width i64) (limit i64) (n i64)) -> bool
+    (let ((bytes (if (<= n 0) width (tensor-extent buf base mend dims strides 0 width limit n))))
+      (and (>= bytes 0) (<= bytes limit))))
+
+  ;; Validate `Tensor` message header (`type_type`, `type`, `shape`, `strides`, and required inline `data: Buffer`).
+  (def- validate-tensor ((buf &u8-vec) (base i64) (meta-end i64) (tn i64) (body-len i64)) -> i64
+    (let ((tt (fb-get-u8 buf base meta-end tn 0 0))
+          (type-tbl (fb-subtable buf base meta-end tn 1))
+          (shape-v (fb-ref-target buf base meta-end tn 2))
+          (strides-v (fb-ref-target buf base meta-end tn 3))
+          (data-fp (fb-field-off buf base meta-end tn 4 16)))
+      (cond
+        ((or (= tt -5) (= type-tbl -5) (= shape-v -5) (= strides-v -5) (= data-fp -5)) -5)
+        ((or (< tt 1) (> tt 26) (= type-tbl 0)) -7)
+        ((or (= shape-v 0) (= data-fp 0)) -8)
+        (t
+         (let ((trc (validate-type-table buf base meta-end tt type-tbl)))
+           (if (< trc 0)
+             trc
+             (let ((scnt (fb-vector-len buf base meta-end shape-v 4 4))
+                   (stcnt (if (= strides-v 0) 0 (fb-vector-len buf base meta-end strides-v 8 8))))
+               (cond
+                 ((or (< scnt 0) (< stcnt 0)) -5)
+                 ((and (> stcnt 0) (not (= stcnt scnt))) -8)
+                 (t
+                  (let ((drc (if (<= scnt 0) 0
+                               (validate-tensor-dims-loop buf base meta-end (+ shape-v 4) 0 scnt scnt))))
+                    (cond
+                      ((< drc 0) drc)
+                      ((not (or (= tt 2) (= tt 3) (= tt 6) (= tt 7) (= tt 15))) -8)
+                      ((and (> strides-v 0) (= stcnt 0) (> scnt 0)) -8)
+                      ((not (tensor-fits? buf base meta-end (+ shape-v 4) (if (= stcnt 0) 0 (+ strides-v 4))
+                                          (if (= tt 6) 1 (fixed-width buf base meta-end tt type-tbl))
+                                          (get-le-u60 buf (+ data-fp 8)) scnt)) -8)
+                      (t (validate-struct16-at buf data-fp body-len t)))))))))))))
+
+  ;; ============================================================================
+  ;; 4. Arrow IPC Stream Prefix & Leading Schema Message Helpers
+  ;; ============================================================================
+
+  ;; Parse one stream frame header at `cur`: returns `mlen * 2 + (1 if cont else 0)` (`>= 0`) or `-4`.
+  (def- parse-stream-prefix ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-meta-bytes i64)) -> i64
+    (if (< (- end cur) 4)
+      -4
+      (let* ((w (get-le32 buf cur)) (cont (= w 4294967295)) (pre (if cont 8 4)))
+        (cond
+          ((and cont (< (- end cur) 8)) -4)
+          ((and (not cont) (flag-set? flags 8)) -4)
+          (t
+           (let ((mlen (if cont (get-le32 buf (+ cur 4)) w)))
+             (cond
+               ((= mlen 0) (if cont 1 0))
+               ((or (>= mlen 2147483648) (> mlen max-meta-bytes)
+                    (> mlen (- (- end cur) pre)) (not (= (mod (+ pre mlen) 8) 0)))
+                -4)
+               (t (+ (* mlen 2) (if cont 1 0))))))))))
+
+  ;; Validate the leading IPC `Schema` message inside `[base .. mend)`; on success `meta[0] >= 0`,
+  ;; `meta[1]=version`, `meta[2]=endian`, `meta[3]=fcnt`, `meta[4..7]=(exp-nodes, exp-bufs, buf-mode, req-dmask)`.
+  (def- validate-schema-msg ((buf &u8-vec) (base i64) (mend i64) (flags i64)
+                             (max-fields i64) (meta !i64-vec)) -> !i64-vec
+    (let ((mt (fb-root buf base mend)))
+      (if (< mt 0)
+        (meta-fail meta -5)
+        (let ((mver (fb-get-i16 buf base mend mt 0 0))
+              (htype (fb-get-u8 buf base mend mt 1 0))
+              (htbl (fb-subtable buf base mend mt 2))
+              (blen (fb-get-u60 buf base mend mt 3 0))
+              (kvrc (validate-kv-vec buf base mend mt 4 (- mend base))))
+          (cond
+            ((or (= mver -99999) (= htype -5) (= htbl -5) (= blen -5)) (meta-fail meta -5))
+            ((< kvrc 0) (meta-fail meta kvrc))
+            ((< (check-version mver flags) 0) (meta-fail meta -6))
+            ((or (< htype 1) (> htype 4) (= htbl 0)) (meta-fail meta -6))
+            ((or (not (= htype 1)) (not (= blen 0))) (meta-fail meta -7))
+            (t
+             (let (((m1 !i64-vec) (validate-schema-table buf base mend htbl flags max-fields meta)))
+               (if (< (get-i64 m1 0) 0) m1 (put-i64 m1 1 mver)))))))))
+
+  ;; ============================================================================
+  ;; 5. Arrow IPC File Format Validator (O(n) Block Merge + Stream Reconciliation)
+  ;; ============================================================================
+
+  ;; Number of elements in an already verified optional vector.
+  (def- count-at ((buf &u8-vec) (v i64)) -> i64
+    (if (= v 0) 0 (get-le32 buf v)))
+
+  ;; Match a verified field's dictionary, treating an absent table as no reference.
+  (def- references-id? ((buf &u8-vec) (sb i64) (se i64) (ft i64) (bit i64)) -> bool
+    (let ((dt (fb-subtable buf sb se ft 4)))
+      (and (> dt 0) (= bit (dict-batch-id-bit buf sb se dt)))))
+
+  ;; First field entry for one dictionary ID. Search once per supported ID, not once per delta.
+  (def- find-dict-entry ((buf &u8-vec) (sb i64) (se i64) (ep i64) (n i64) (bit i64) (found i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= n 0) (> found 0)) found)
+      ((<= rem 0) 0)
+      (t
+       (let* ((ft (+ ep (get-le32 buf ep))) (cv (fb-ref-target buf sb se ft 5))
+              (hit (if (references-id? buf sb se ft bit) ep 0))
+              (child (if (or (> hit 0) (= cv 0)) hit
+                       (find-dict-entry buf sb se (+ cv 4) (get-le32 buf cv) bit 0 (- rem 1)))))
+         (find-dict-entry buf sb se (+ ep 4) (- n 1) bit child (- rem 1))))))
+
+  ;; Compare bitmap sizes without adding seven to an untrusted fixnum.
+  (def- bitmap-bytes ((n i64)) -> i64
+    (+ (div-pos n 8) (if (= (mod n 8) 0) 0 1)))
+
+  ;; The first pass proved offset + length fits the body. Zero body means plain IPC.
+  ;; A signed -1 prefix denotes raw bytes. A positive size needs payload after the prefix.
+  (def- storage-bytes ((buf &u8-vec) (lp i64) (body i64)) -> i64
+    (let ((len (get-le-u60 buf lp)))
+      (cond ((or (= body 0) (= len 0)) len)
+            ((< len 8) -1)
+            (t (let ((p (+ body (get-le-u60 buf (- lp 8)))))
+                 (if (and (= (get-le32 buf p) 4294967295) (= (get-le32 buf (+ p 4)) 4294967295))
+                   (- len 8) (let ((u (get-le-u60 buf p))) (if (and (> u 0) (= len 8)) -1 u))))))))
+
+  ;; Include buffers with no physical minimum (optional bitmaps, data and variadic payloads).
+  (def- frames-ok? ((buf &u8-vec) (lp i64) (body i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) t)
+          ((< (storage-bytes buf lp body) 0) nil)
+          (t (frames-ok? buf (+ lp 16) body (- rem 1)))))
+
+  ;; Check physical storage only after validating the Buffer structs and the field's buffer span.
+  (def- physical-ok? ((buf &u8-vec) (sb i64) (se i64) (tt i64) (tbl i64) (dt i64)
+                      (node i64) (bp i64) (legacy bool) (body i64)) -> bool
+    (let* ((n (get-le-u60 buf node))
+           (bits (bitmap-bytes n))
+           (validity (not (or (= tt 1) (= tt 22) (and (= tt 14) (not legacy)))))
+           (ix (if (> dt 0) (fb-subtable buf sb se dt 1) 0))
+           (width
+             (cond
+               ((= dt 0) (fixed-width buf sb se tt tbl))
+               ((= ix 0) 4)
+               (t (div-pos (fb-get-i32 buf sb se ix 0 0) 8)))))
+      (and (or (not validity) (= (get-le-u60 buf (+ node 8)) 0) (>= (storage-bytes buf (+ bp 8) body) bits))
+           (cond ((> width 0) (<= n (div-pos (storage-bytes buf (+ bp 24) body) width)))
+                 ((= tt 6) (>= (storage-bytes buf (+ bp 24) body) bits))
+                 ;; Nonempty arrays need n+1 offsets, views need n offsets and n sizes.
+                 ((or (= tt 4) (= tt 5) (= tt 12) (= tt 17) (= tt 19) (= tt 20) (= tt 21))
+                  (or (= n 0) (< n (div-pos (storage-bytes buf (+ bp 24) body) (if (>= tt 19) 8 4)))))
+                 ((or (= tt 25) (= tt 26))
+                  (let ((w (if (= tt 25) 4 8)))
+                    (and (<= n (div-pos (storage-bytes buf (+ bp 24) body) w))
+                         (<= n (div-pos (storage-bytes buf (+ bp 40) body) w)))))
+                 ((= tt 14) (let ((p (if legacy (+ bp 16) bp)))
+                              (and (>= (storage-bytes buf (+ p 8) body) n)
+                                   (or (= (fb-get-i16 buf sb se tbl 0 0) 0)
+                                       (>= (div-pos (storage-bytes buf (+ p 24) body) 4) n)))))
+                 (t t)))))
+
+  ;; Advance the three independent preorder cursors (node, buffer, variadic count) in slots 0..2.
+  (def- layout-node ((buf &u8-vec) (sb i64) (se i64) (ft i64) (dt i64) (rows i64) (exact bool)
+                     (nv i64) (bv i64) (vv i64) (legacy bool) (body i64) (m !i64-vec)) -> !i64-vec
+    (let* ((i (get-i64 m 0)) (j (get-i64 m 1)) (k (get-i64 m 2))
+           (tt (if (> dt 0) 2 (fb-get-u8 buf sb se ft 2 0))) (tbl (fb-subtable buf sb se ft 3))
+           (mode (if (= tt 14) (fb-get-i16 buf sb se tbl 0 0) 0))
+           (own (+ (type-own-buffers tt mode) (if (and legacy (or (= tt 14) (= tt 22))) 1 0)))
+           (view (= (type-buf-mode tt) 1)) (node (+ (+ nv 4) (* i 16))) (bp (+ (+ bv 4) (* j 16)))
+           (left (- (count-at buf bv) j)))
+      (cond
+        ((or (>= i (count-at buf nv)) (< left own) (and view (>= k (count-at buf vv)))) (meta-fail m -8))
+        ((if exact (not (= (get-le-u60 buf node) rows)) (< (get-le-u60 buf node) rows)) (meta-fail m -8))
+        ((not (physical-ok? buf sb se tt tbl dt node bp legacy body)) (meta-fail m -8))
+        (t (let ((extra (if view (get-le-u60 buf (+ (+ vv 4) (* k 8))) 0)))
+             (if (> extra (- left own)) (meta-fail m -8)
+               (put-i64 (put-i64 (put-i64 m 0 (+ i 1)) 1 (+ (+ j own) extra)) 2 (if view (+ k 1) k))))))))
+
+  ;; Return the required FixedSizeList child length, or -1 for invalid input or overflow.
+  (def arrow-fixed-list-length ((n i64) (sz i64)) -> i64
+    (if (or (< n 0) (< sz 0) (and (> sz 0) (> n (div-pos 1152921504606846975 sz)))) -1 (* n sz)))
+
+  ;; Schema validation proved the first REE child is a signed Int16, Int32 or Int64 leaf.
+  (def- runs-fit? ((buf &u8-vec) (sb i64) (se i64) (ft i64) (n i64)) -> bool
+    (let* ((ends (child-table buf sb se (fb-ref-target buf sb se ft 5)))
+           (width (fb-get-i32 buf sb se (fb-subtable buf sb se ends 3) 0 0)))
+      (case width (16 (<= n 32767)) (32 (<= n 2147483647)) (else (= width 64)))))
+
+  ;; Propagate role constraints in preorder: Map entries and keys are the next two
+  ;; nodes, and the first REE child is a leaf whose count also bounds the values.
+  (def- child-minimum ((buf &u8-vec) (sb i64) (se i64) (ft i64) (nv i64) (next i64)) -> i64
+    (let* ((tt (fb-get-u8 buf sb se ft 2 0)) (tbl (fb-subtable buf sb se ft 3))
+           (p (+ (+ nv 4) (* next 16))) (n (get-le-u60 buf (- p 16))))
+      (cond
+        ((or (= tt 13) (and (= tt 14) (= (fb-get-i16 buf sb se tbl 0 0) 0))) n)
+        ((= tt 16) (arrow-fixed-list-length n (fb-get-i32 buf sb se tbl 0 0)))
+        ((= tt 17) (if (and (< (+ next 1) (count-at buf nv)) (= (get-le-u60 buf (+ p 8)) 0)
+                            (= (get-le-u60 buf (+ p 24)) 0)) 0 -1))
+        ((= tt 22) (if (and (< next (count-at buf nv)) (= (get-le-u60 buf (- p 8)) 0)
+                            (= (get-le-u60 buf (+ p 8)) 0) (runs-fit? buf sb se ft n))
+                     (let ((runs (get-le-u60 buf p))) (if (and (> n 0) (= runs 0)) -1 runs)) -1))
+        (t 0))))
+
+  ;; Walk prevalidated fields in IPC preorder, descending only into physical children.
+  ;; A DictionaryBatch materializes the root value, while dictionary references store indices.
+  (def- layout-fields ((buf &u8-vec) (sb i64) (se i64) (ep i64) (n i64) (values-root bool) (rows i64) (exact bool)
+                       (nv i64) (bv i64) (vv i64) (legacy bool) (body i64) (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= n 0) (< (get-i64 m 0) 0)) m)
+      ((<= rem 0) (meta-fail m -10))
+      (t
+       (let* ((ft (+ ep (get-le32 buf ep))) (dt (if values-root 0 (fb-subtable buf sb se ft 4)))
+              (cv (if (> dt 0) 0 (fb-ref-target buf sb se ft 5)))
+              ((m1 !i64-vec) (layout-node buf sb se ft dt rows exact nv bv vv legacy body m))
+              ((m2 !i64-vec) (if (or (= cv 0) (< (get-i64 m1 0) 0)) m1
+                               (let ((minimum (child-minimum buf sb se ft nv (get-i64 m1 0))))
+                                 (if (< minimum 0) (meta-fail m1 -8)
+                                   (layout-fields buf sb se (+ cv 4) (get-le32 buf cv) nil minimum nil
+                                                  nv bv vv legacy body m1 (- rem 1)))))))
+         (layout-fields buf sb se (+ ep 4) (- n 1) values-root rows exact nv bv vv legacy body m2 (- rem 1))))))
+
+  ;; Exact consumption rejects extra or missing nodes, buffers and view counts, even with unions.
+  (def- layout-batch ((buf &u8-vec) (sb i64) (se i64) (ep i64) (n i64) (values-root bool)
+                      (base i64) (mend i64) (rb i64) (legacy bool) (m !i64-vec)) -> !i64-vec
+    (let* ((nv (fb-ref-target buf base mend rb 1)) (bv (fb-ref-target buf base mend rb 2))
+           (vv (fb-ref-target buf base mend rb 4)) (rows (fb-get-u60 buf base mend rb 0 0))
+           (body (if (> (fb-subtable buf base mend rb 3) 0) mend 0)) (nodes (count-at buf nv)) (buffers (count-at buf bv))
+           ((m0 !i64-vec) (put-i64 (put-i64 (put-i64 m 0 0) 1 0) 2 0))
+           ((m1 !i64-vec) (cond
+             ((and (> body 0) (> buffers 0) (not (frames-ok? buf (+ bv 12) body buffers))) (meta-fail m0 -8))
+             ((<= nodes 0) (if (> n 0) (meta-fail m0 -8) m0))
+             (t (layout-fields buf sb se ep n values-root rows t nv bv vv legacy body m0 nodes)))))
+      (if (and (= (get-i64 m1 0) nodes) (= (get-i64 m1 1) (count-at buf bv)) (= (get-i64 m1 2) (count-at buf vv)))
+        m1 (meta-fail m1 -8))))
+
+  ;; Revisit exactly the successfully framed messages. Bit zero selects ordinary record batches.
+  (def- layout-pass ((buf &u8-vec) (sb i64) (se i64) (ep i64) (n i64) (bit i64)
+                     (cur i64) (end i64) (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) m) ((< (get-i64 m 0) 0) m) (t
+      (let* ((pr (parse-stream-prefix buf cur end 0 (- end cur)))
+             (base (+ cur (if (= (mod pr 2) 1) 8 4))) (mend (+ base (div-pos pr 2)))
+             (mt (fb-root buf base mend)) (tag (fb-get-u8 buf base mend mt 1 0))
+             (ht (fb-subtable buf base mend mt 2)) (blen (fb-get-u60 buf base mend mt 3 0))
+             (legacy (< (fb-get-i16 buf base mend mt 0 0) 4))
+             (rb (cond ((and (= tag 3) (= bit 0)) ht)
+                       ((and (= tag 2) (> bit 0) (= bit (dict-batch-id-bit buf base mend ht))) (fb-subtable buf base mend ht 1))
+                       (t 0)))
+             ((m1 !i64-vec) (if (= rb 0) m (layout-batch buf sb se ep n (> bit 0) base mend rb legacy m))))
+        (layout-pass buf sb se ep n bit (+ mend blen) end m1 (- rem 1))))))
+
+  ;; Compare only the value type at the root: column names, nullability and index
+  ;; encodings belong to the references. Nested fields must agree recursively.
+  (def- shared-value-budget ((buf &u8-vec) (sb i64) (se i64) (a i64) (b i64) (budget i64)) -> i64
+    (let* ((tt (fb-get-u8 buf sb se a 2 0)) (x (fb-ref-target buf sb se a 5))
+           (y (fb-ref-target buf sb se b 5)) (n (count-at buf x)))
+      (cond
+        ((<= se sb) -1)
+        ((or (not (= tt (fb-get-u8 buf sb se b 2 0))) (not (= n (count-at buf y)))) -1)
+        (t (let ((left (match-type-data buf sb se (fb-subtable buf sb se a 3) sb se (fb-subtable buf sb se b 3) tt budget)))
+             (if (or (<= n 0) (< left 0)) left
+               (match-children buf sb se (+ x 4) sb se (+ y 4) n left (- se sb))))))))
+
+  ;; Compare each alias to one representative, threading a single byte budget
+  ;; through siblings and descendants. Field visits are bounded by schema validation.
+  (def- shared-fields-budget ((buf &u8-vec) (sb i64) (se i64) (ep i64) (n i64) (bit i64)
+                              (ref i64) (budget i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= n 0) (< budget 0)) budget)
+      ((<= rem 0) -1)
+      (t (let* ((ft (+ ep (get-le32 buf ep))) (cv (fb-ref-target buf sb se ft 5))
+                (left (if (and (not (= ft ref)) (references-id? buf sb se ft bit))
+                        (shared-value-budget buf sb se ref ft budget) budget))
+                (next (if (or (= cv 0) (< left 0)) left
+                        (shared-fields-budget buf sb se (+ cv 4) (get-le32 buf cv) bit ref left (- rem 1)))))
+           (shared-fields-budget buf sb se (+ ep 4) (- n 1) bit ref next (- rem 1))))))
+
+  ;; At most 58 linear passes, independent of batch count. No per-delta schema search or ID aliasing.
+  (def- layout-dicts ((buf &u8-vec) (sb i64) (se i64) (fv i64) (mask i64) (id i64) (end i64)
+                      (messages i64) (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (= mask 0) (< (get-i64 m 0) 0)) m)
+      ((<= rem 0) (meta-fail m -8))
+      ((<= se sb) (meta-fail m -8))
+      ((< messages 0) (meta-fail m -8))
+      (t
+       (let* ((bit (dict-id-bit id))
+              (hit (fxand mask bit))
+              (ep (if (= hit 0) 0 (find-dict-entry buf sb se (+ fv 4) (get-le32 buf fv) bit 0 (- se sb))))
+              ((m1 !i64-vec)
+                (cond
+                  ((= hit 0) m)
+                  ((= ep 0) (meta-fail m -8))
+                  ((< (shared-fields-budget buf sb se (+ fv 4) (get-le32 buf fv) bit
+                                            (+ ep (get-le32 buf ep)) (- se sb) (- se sb)) 0) (meta-fail m -7))
+                  (t (layout-pass buf sb se ep 1 bit se end m messages)))))
+         (layout-dicts buf sb se fv (- mask hit) (+ id 1) end messages m1 (- rem 1))))))
+
+  ;; Borrow slots 0..2 only after structural success and restore all three on success.
+  (def- finish-layout ((buf &u8-vec) (sb i64) (se i64) (end i64) (mask i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((< (get-i64 m 0) 0) m)
+      ((< (get-i64 m 4) 1) m)
+      (t
+       (let* ((s0 (get-i64 m 0)) (s1 (get-i64 m 1)) (s2 (get-i64 m 2))
+              (messages (- (get-i64 m 4) 1)) (st (fb-subtable buf sb se (fb-root buf sb se) 2))
+              (fv (fb-ref-target buf sb se st 1))
+              ((m1 !i64-vec) (layout-pass buf sb se (+ fv 4) (get-i64 m 3) 0 se end m messages))
+              ((m2 !i64-vec) (if (= mask 0) m1 (layout-dicts buf sb se fv mask 0 end messages m1 58))))
+         (if (< (get-i64 m2 0) 0) m2 (put-i64 (put-i64 (put-i64 m2 0 s0) 1 s1) 2 s2))))))
+
+  ;; True iff the 24-byte Footer `Block` at `p` is 8B-aligned, non-overlapping past `prev-end`, and within `frel`.
+  (def- block-extent-ok? ((buf &u8-vec) (p i64) (prev-end i64) (frel i64) (max-meta-bytes i64)) -> bool
+    (let ((boff (get-le-u60 buf p))
+          (bmeta (get-le-i32 buf (+ p 8)))
+          (bbody (get-le-u60 buf (+ p 16))))
+      (and (>= boff prev-end) (= (mod boff 8) 0)
+           (>= bmeta 8) (= (mod bmeta 8) 0) (<= bmeta max-meta-bytes)
+           (>= bbody 0) (= (mod bbody 8) 0)
+           (<= boff frel) (<= bmeta (- frel boff))
+           (<= bbody (- (- frel boff) bmeta)))))
+
+  ;; End offset `offset + metaDataLength + bodyLength` of a verified 24-byte Footer `Block` at `p`.
+  (def- block-end-off ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-le-u60 buf p) (get-le-i32 buf (+ p 8))) (get-le-u60 buf (+ p 16))))
+
+  ;; Choose the next non-overlapping Footer `Block` to advance in two-pointer merge:
+  ;; returns `1` to advance `di`, `2` to advance `bi`, or `-3` on duplicate/overlap/OOB/misaligned block.
+  (def- pick-next-block ((buf &u8-vec) (ddata i64) (di i64) (dcnt i64)
+                         (bdata i64) (bi i64) (bcnt i64) (prev-end i64)
+                         (frel i64) (max-meta-bytes i64)) -> i64
+    (cond
+      ((>= di dcnt)
+       (if (block-extent-ok? buf (+ bdata (* bi 24)) prev-end frel max-meta-bytes) 2 -3))
+      ((>= bi bcnt)
+       (if (block-extent-ok? buf (+ ddata (* di 24)) prev-end frel max-meta-bytes) 1 -3))
+      (t
+       (let* ((dp (+ ddata (* di 24))) (bp (+ bdata (* bi 24)))
+              (doff (get-le-u60 buf dp)) (boff (get-le-u60 buf bp)))
+         (cond
+           ((or (< doff prev-end) (< boff prev-end) (= doff boff)) -3)
+           ((< doff boff) (if (block-extent-ok? buf dp prev-end frel max-meta-bytes) 1 -3))
+           (t (if (block-extent-ok? buf bp prev-end frel max-meta-bytes) 2 -3)))))))
+
+  ;; Zero-alloc O(dcnt + bcnt) two-pointer merge scan verifying all Footer `dictionaries` and `recordBatches`
+  ;; `Block` extents are strictly non-overlapping, monotonic, 8B-aligned, and within `[8 .. frel)`.
+  (def- check-blocks-monotonic-loop ((buf &u8-vec) (ddata i64) (di i64) (dcnt i64)
+                                     (bdata i64) (bi i64) (bcnt i64) (prev-end i64)
+                                     (frel i64) (max-meta-bytes i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((and (>= di dcnt) (>= bi bcnt)) 0)
+      ((<= rem 0) -10)
+      (t
+       (let ((pick (pick-next-block buf ddata di dcnt bdata bi bcnt prev-end frel max-meta-bytes)))
+         (if (< pick 0)
+           pick
+           (let ((nxt-end (block-end-off buf (if (= pick 1) (+ ddata (* di 24)) (+ bdata (* bi 24))))))
+             (check-blocks-monotonic-loop buf ddata (if (= pick 1) (+ di 1) di) dcnt
+                                          bdata (if (= pick 1) bi (+ bi 1)) bcnt
+                                          nxt-end frel max-meta-bytes (- rem 1))))))))
+
+  ;; True iff `buf[p1..p1+n)` equals `buf[p2..p2+n)` byte-for-byte.
+  (def- bytes-eq-loop ((buf &u8-vec) (p1 i64) (p2 i64) (i i64) (n i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) t)
+      ((<= rem 0) nil)
+      ((not (= (get-u8 buf (+ p1 i)) (get-u8 buf (+ p2 i)))) nil)
+      (t (bytes-eq-loop buf p1 p2 (+ i 1) n (- rem 1)))))
+
+  ;; True iff optional FlatBuffers string fields at `s1` and `s2` match under byte budget `rem-bytes` (`>= 0` left or `-1`).
+  (def- fb-strings-match ((buf &u8-vec) (s1 i64) (s2 i64) (rem-bytes i64)) -> i64
+    (cond
+      ((and (= s1 0) (= s2 0)) rem-bytes)
+      ((or (= s1 0) (= s2 0)) -1)
+      (t
+       (let ((l1 (get-le32 buf s1)) (l2 (get-le32 buf s2)))
+         (cond
+           ((or (< l1 0) (not (= l1 l2))) -1)
+           ((> l1 rem-bytes) -1)
+           ((<= l1 0) rem-bytes)
+           ((not (bytes-eq-loop buf (+ s1 4) (+ s2 4) 0 l1 l1)) -1)
+           (t (- rem-bytes l1)))))))
+
+  ;; Compare validated type parameters using Schema.fbs defaults, not vtable encodings.
+  (def- type-params-match? ((buf &u8-vec) (sb i64) (se i64) (a i64) (fb i64) (fe i64) (b i64) (tt i64)) -> bool
+    (cond
+      ((= tt 2) (and (= (fb-get-i32 buf sb se a 0 0) (fb-get-i32 buf fb fe b 0 0))
+                     (= (fb-get-u8 buf sb se a 1 0) (fb-get-u8 buf fb fe b 1 0))))
+      ((= tt 7) (and (= (fb-get-i32 buf sb se a 0 0) (fb-get-i32 buf fb fe b 0 0))
+                     (= (fb-get-i32 buf sb se a 1 0) (fb-get-i32 buf fb fe b 1 0))
+                     (= (fb-get-i32 buf sb se a 2 128) (fb-get-i32 buf fb fe b 2 128))))
+      ((or (= tt 3) (= tt 10) (= tt 11) (= tt 14)) (= (fb-get-i16 buf sb se a 0 0) (fb-get-i16 buf fb fe b 0 0)))
+      ((or (= tt 8) (= tt 9) (= tt 18))
+       (and (= (fb-get-i16 buf sb se a 0 1) (fb-get-i16 buf fb fe b 0 1))
+            (or (not (= tt 9)) (= (fb-get-i32 buf sb se a 1 32) (fb-get-i32 buf fb fe b 1 32)))))
+      ((or (= tt 15) (= tt 16)) (= (fb-get-i32 buf sb se a 0 0) (fb-get-i32 buf fb fe b 0 0)))
+      ((= tt 17) (= (fb-get-u8 buf sb se a 0 0) (fb-get-u8 buf fb fe b 0 0)))
+      (t t)))
+
+  ;; Absent dictionary indexType defaults to signed Int32.
+  (def- dict-params-match? ((buf &u8-vec) (sb i64) (se i64) (sd i64) (fb i64) (fe i64) (fd i64)) -> bool
+    (let ((a (fb-subtable buf sb se sd 1)) (b (fb-subtable buf fb fe fd 1)))
+      (and (= (fb-get-u8 buf sb se sd 2 0) (fb-get-u8 buf fb fe fd 2 0))
+           (= (if (= a 0) 32 (fb-get-i32 buf sb se a 0 0)) (if (= b 0) 32 (fb-get-i32 buf fb fe b 0 0)))
+           (= (if (= a 0) 1 (fb-get-u8 buf sb se a 1 0)) (if (= b 0) 1 (fb-get-u8 buf fb fe b 1 0))))))
+
+  ;; Charge timezone and Union.typeIds bytes to the same alias budget as field names.
+  (def- match-type-data ((buf &u8-vec) (sb i64) (se i64) (a i64) (fb i64) (fe i64) (b i64)
+                         (tt i64) (budget i64)) -> i64
+    (cond
+      ((not (type-params-match? buf sb se a fb fe b tt)) -1)
+      ((= tt 10) (fb-strings-match buf (fb-ref-target buf sb se a 1) (fb-ref-target buf fb fe b 1) budget))
+      ((= tt 14)
+       (let ((x (fb-ref-target buf sb se a 1)) (y (fb-ref-target buf fb fe b 1)))
+         (cond ((and (= x 0) (= y 0)) budget) ((or (= x 0) (= y 0)) -1)
+               (t (let ((n (* 4 (get-le32 buf x))))
+                    (if (and (<= n budget) (> n 0) (bytes-eq-loop buf (+ x 4) (+ y 4) 0 n n)) (- budget n) -1))))))
+      (t budget)))
+
+  ;; Reconcile one `Field` entry between embedded Stream `Schema` and `Footer.schema`;
+  ;; returns remaining byte budget `>= 0` on match or `-1` on mismatch.
+  (def- schema-field-match-at ((buf &u8-vec) (sb i64) (se i64) (sep i64)
+                               (fb i64) (fe i64) (fep i64) (rem-bytes i64)) -> i64
+    (let* ((sft (+ sep (get-le32 buf sep))) (fft (+ fep (get-le32 buf fep)))
+           (sn (fb-ref-target buf sb se sft 0)) (fn (fb-ref-target buf fb fe fft 0))
+           (snu (fb-get-u8 buf sb se sft 1 0)) (fnu (fb-get-u8 buf fb fe fft 1 0))
+           (stt (fb-get-u8 buf sb se sft 2 0)) (ftt (fb-get-u8 buf fb fe fft 2 0))
+           (sd (fb-subtable buf sb se sft 4)) (fd (fb-subtable buf fb fe fft 4))
+           (scv (fb-ref-target buf sb se sft 5)) (fcv (fb-ref-target buf fb fe fft 5))
+           (scc (if (= scv 0) 0 (get-le32 buf scv))) (fcc (if (= fcv 0) 0 (get-le32 buf fcv)))
+           (sdi (if (= sd 0) 0 (let ((fp (fb-field-off buf sb se sd 0 8)))
+                                 (if (<= fp 0) 0 (get-le-dict-id buf fp)))))
+           (fdi (if (= fd 0) 0 (let ((fp (fb-field-off buf fb fe fd 0 8)))
+                                 (if (<= fp 0) 0 (get-le-dict-id buf fp)))))
+           (rb1 (fb-strings-match buf sn fn rem-bytes)))
+      (if (or (< rb1 0) (not (= snu fnu)) (not (= stt ftt))
+              (not (= (if (> sd 0) 1 0) (if (> fd 0) 1 0)))
+              (not (= sdi fdi)) (not (= scc fcc))
+              (and (> sd 0) (not (dict-params-match? buf sb se sd fb fe fd))))
+        -1
+        (match-type-data buf sb se (fb-subtable buf sb se sft 3) fb fe (fb-subtable buf fb fe fft 3) stt rb1))))
+
+  ;; Compare prevalidated subtrees. Only child calls nest (schema depth <= 8); siblings tail-call.
+  (def- match-children ((buf &u8-vec) (sb i64) (se i64) (sp i64) (fb i64) (fe i64) (fp i64)
+                        (cnt i64) (budget i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= cnt 0) (< budget 0)) budget)
+      ((<= rem 0) -1)
+      (t
+       (let* ((left (schema-field-match-at buf sb se sp fb fe fp budget))
+              (sv (fb-ref-target buf sb se (+ sp (get-le32 buf sp)) 5))
+              (fv (fb-ref-target buf fb fe (+ fp (get-le32 buf fp)) 5))
+              (next (if (or (< left 0) (= sv 0)) left
+                      (match-children buf sb se (+ sv 4) fb fe (+ fv 4) (get-le32 buf sv) left (- rem 1)))))
+         (match-children buf sb se (+ sp 4) fb fe (+ fp 4) (- cnt 1) next (- rem 1))))))
+
+  ;; Reconcile top-level `Field` metadata between embedded Stream `Schema` and `Footer.schema` in O(meta-len).
+  (def- schemas-match-fields-loop ((buf &u8-vec) (sb i64) (se i64) (svdata i64)
+                                   (fb i64) (fe i64) (fvdata i64) (i i64) (cnt i64)
+                                   (rem-bytes i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cnt) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((rb1 (if (<= se sb) -1
+                    (match-children buf sb se (+ svdata (* i 4)) fb fe (+ fvdata (* i 4)) 1 rem-bytes (- se sb)))))
+         (if (< rb1 0) nil
+           (schemas-match-fields-loop buf sb se svdata fb fe fvdata (+ i 1) cnt rb1 (- rem 1)))))))
+
+  ;; True iff 24-byte Footer `Block` at `bp` matches live frame `(frame-rel, frame-meta, blen)` with zero slack.
+  (def- block-matches-frame? ((buf &u8-vec) (bp i64) (frame-rel i64) (frame-meta i64) (blen i64)) -> bool
+    (and (= (get-le-u60 buf bp) frame-rel)
+         (= (get-le-i32 buf (+ bp 8)) frame-meta)
+         (= (get-le-u60 buf (+ bp 16)) blen)))
+
+  ;; Extract updated `seen-dmask` after a verified `DictionaryBatch` message inside `[base .. mend)`.
+  (def- msg-seen-dmask ((buf &u8-vec) (base i64) (mend i64) (seen-dmask i64)) -> i64
+    (let* ((mt (fb-root buf base mend))
+           (htype (if (< mt 0) 0 (fb-get-u8 buf base mend mt 1 0))))
+      (if (= htype 2)
+        (let ((htbl (fb-subtable buf base mend mt 2)))
+          (if (<= htbl 0) seen-dmask (fxor seen-dmask (dict-batch-id-bit buf base mend htbl))))
+        seen-dmask)))
+
+  ;; Validate and reconcile one embedded File message at `[base .. mend)` against its expected Footer `Block`.
+  (def- step-file-msg ((buf &u8-vec) (base i64) (mend i64) (foff i64) (fver i64)
+                       (frame-rel i64) (frame-meta i64)
+                       (ddata i64) (di i64) (dcnt i64) (bdata i64) (bi i64) (bcnt i64)
+                       (flags i64) (max-rows i64) (max-nodes i64) (max-body-bytes i64)
+                       (exp-nodes i64) (exp-bufs i64) (buf-mode i64)
+                       (req-dmask i64) (seen-dmask i64) (meta !i64-vec)) -> !i64-vec
+    (let ((mt (fb-root buf base mend)))
+      (if (< mt 0)
+        (meta-fail meta -5)
+        (let ((mver (fb-get-i16 buf base mend mt 0 0))
+              (htype (fb-get-u8 buf base mend mt 1 0))
+              (htbl (fb-subtable buf base mend mt 2))
+              (blen (fb-get-u60 buf base mend mt 3 0))
+              (kvrc (validate-kv-vec buf base mend mt 4 (- mend base)))
+              (mcnt (get-i64 meta 4))
+              (cur-batches (get-i64 meta 5))
+              (cur-dicts (get-i64 meta 6))
+              (cur-body (get-i64 meta 8)))
+          (cond
+            ((or (= mver -99999) (= htype -5) (= htbl -5) (= blen -5)) (meta-fail meta -5))
+            ((< kvrc 0) (meta-fail meta kvrc))
+            ((< (check-version mver flags) 0) (meta-fail meta -6))
+            ((> mver fver) (meta-fail meta -3))
+            ((or (< htype 1) (> htype 4) (= htbl 0)) (meta-fail meta -6))
+            ((or (< blen 0) (not (= (mod blen 8) 0)) (> blen (- foff mend))) (meta-fail meta -4))
+            ((> blen (- max-body-bytes cur-body)) (meta-fail meta -11))
+            ((= htype 1) (meta-fail meta -7))
+            ((= htype 2)
+             (if (or (>= di dcnt)
+                     (not (block-matches-frame? buf (+ ddata (* di 24)) frame-rel frame-meta blen)))
+               (meta-fail meta -3)
+               (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 6 (+ cur-dicts 1))
+                                             8 (+ cur-body blen))))
+                 (if (dict-order-ok? buf base mend htbl seen-dmask t)
+                   (validate-dict-batch buf base mend htbl blen flags max-rows max-nodes req-dmask m1)
+                   (meta-fail m1 -8)))))
+            ((= htype 3)
+             (if (or (>= bi bcnt)
+                     (not (block-matches-frame? buf (+ bdata (* bi 24)) frame-rel frame-meta blen)))
+               (meta-fail meta -3)
+               (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 5 (+ cur-batches 1))
+                                             8 (+ cur-body blen))))
+                 (validate-record-batch buf base mend htbl blen flags max-rows max-nodes nil
+                                        exp-nodes exp-bufs buf-mode 0 seen-dmask m1))))
+            (t (meta-fail meta -3)))))))
+
+  ;; File dictionaries may be physically later than their first record batch.
+  (def- finish-file-dicts ((required i64) (seen i64) (meta !i64-vec)) -> !i64-vec
+    (if (or (= required seen) (and (= seen 0) (= (get-i64 meta 5) 0))) meta (meta-fail meta -8)))
+
+  ;; Single-pass O(n) embedded File stream walk reconciling every message 1-to-1 against `Footer.dictionaries`
+  ;; and `Footer.recordBatches`, with optional EOS strictly adjacent to `foff` (zero trailing garbage).
+  (def- scan-file-stream-loop ((buf &u8-vec) (pos i64) (cur i64) (foff i64) (fver i64)
+                               (ddata i64) (di i64) (dcnt i64) (bdata i64) (bi i64) (bcnt i64)
+                               (flags i64) (max-messages i64) (max-rows i64) (max-nodes i64)
+                               (max-meta-bytes i64) (max-body-bytes i64)
+                               (exp-nodes i64) (exp-bufs i64) (buf-mode i64)
+                               (req-dmask i64) (seen-dmask i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur foff)
+       (if (and (= cur foff) (= di dcnt) (= bi bcnt)) (finish-file-dicts req-dmask seen-dmask meta) (meta-fail meta -3)))
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let ((pr (parse-stream-prefix buf cur foff flags max-meta-bytes)))
+         (if (< pr 0)
+           (meta-fail meta pr)
+           (let ((pre (if (= (mod pr 2) 1) 8 4)) (mlen (div-pos pr 2)))
+             (cond
+               ((= mlen 0)
+                (if (and (= (+ cur pre) foff) (= di dcnt) (= bi bcnt)) (finish-file-dicts req-dmask seen-dmask meta) (meta-fail meta -3)))
+               ((>= (get-i64 meta 4) max-messages) (meta-fail meta -10))
+               (t
+                (let* ((base (+ cur pre))
+                       (mend (+ base mlen))
+                       (prev-body (get-i64 meta 8))
+                       (prev-dicts (get-i64 meta 6))
+                       ((m1 !i64-vec) (step-file-msg buf base mend foff fver (- cur pos) (+ pre mlen)
+                                                     ddata di dcnt bdata bi bcnt flags max-rows max-nodes
+                                                     max-body-bytes exp-nodes exp-bufs buf-mode
+                                                     req-dmask seen-dmask meta)))
+                  (if (< (get-i64 m1 0) 0)
+                    m1
+                    (let ((blen (- (get-i64 m1 8) prev-body))
+                          (was-dict (> (get-i64 m1 6) prev-dicts))
+                          (sd1 (msg-seen-dmask buf base mend seen-dmask)))
+                      (scan-file-stream-loop buf pos (+ mend blen) foff fver
+                                             ddata (if was-dict (+ di 1) di) dcnt
+                                             bdata (if was-dict bi (+ bi 1)) bcnt
+                                             flags max-messages max-rows max-nodes max-meta-bytes
+                                             max-body-bytes exp-nodes exp-bufs buf-mode
+                                             req-dmask sd1 m1 (- rem 1)))))))))))))
+
+  ;; Validate and reconcile the embedded IPC stream `[pos+8 .. foff)` against verified Footer metadata.
+  (def- validate-file-embedded ((buf &u8-vec) (pos i64) (avail i64) (foff i64) (fend i64)
+                                (fver i64) (st i64) (ddata i64) (dcnt i64) (bdata i64) (bcnt i64)
+                                (flags i64) (max-messages i64) (max-fields i64) (max-rows i64)
+                                (max-nodes i64) (max-meta-bytes i64) (max-body-bytes i64)
+                                (meta !i64-vec)) -> !i64-vec
+    (let* ((f-endian (get-i64 meta 2))
+           (f-fcnt (get-i64 meta 3))
+           (f-en (get-i64 meta 4))
+           (f-eb (get-i64 meta 5))
+           (f-bm (get-i64 meta 6))
+           (f-dm (get-i64 meta 7))
+           (spr (parse-stream-prefix buf (+ pos 8) foff flags max-meta-bytes)))
+      (if (< spr 0)
+        (meta-fail meta spr)
+        (let ((spre (if (= (mod spr 2) 1) 8 4)) (smlen (div-pos spr 2)))
+          (if (= smlen 0)
+            (meta-fail meta -7)
+            (let* ((sbase (+ (+ pos 8) spre))
+                   (smend (+ sbase smlen))
+                   ((m0 !i64-vec) (validate-schema-msg buf sbase smend flags max-fields meta)))
+              (if (< (get-i64 m0 0) 0)
+                m0
+                (let* ((s-ver (get-i64 m0 1)) (s-end (get-i64 m0 2)) (s-fcnt (get-i64 m0 3))
+                       (s-en (get-i64 m0 4)) (s-eb (get-i64 m0 5)) (s-bm (get-i64 m0 6)) (s-dm (get-i64 m0 7))
+                       (smt (fb-root buf sbase smend))
+                       (sst (fb-subtable buf sbase smend smt 2))
+                       (sfv (fb-ref-target buf sbase smend sst 1))
+                       (ffv (fb-ref-target buf foff fend st 1)))
+                  (if (or (> s-ver fver) (not (= s-end f-endian)) (not (= s-fcnt f-fcnt))
+                          (not (= s-en f-en)) (not (= s-eb f-eb)) (not (= s-bm f-bm)) (not (= s-dm f-dm))
+                          (< f-fcnt 0)
+                          (and (> f-fcnt 0)
+                               (not (schemas-match-fields-loop buf sbase smend (+ sfv 4)
+                                                               foff fend (+ ffv 4) 0 f-fcnt smlen f-fcnt))))
+                    (meta-fail m0 -3)
+                    (let ((frem (- foff smend)))
+                      (if (< frem 0)
+                        (meta-fail m0 -4)
+                        (let* (((m1 !i64-vec) (meta-write m0 0 fver f-endian f-fcnt 1 0 0 0 0 0))
+                               ((m2 !i64-vec)
+                                (scan-file-stream-loop
+                                  buf pos smend foff fver ddata 0 dcnt bdata 0 bcnt flags max-messages
+                                  max-rows max-nodes max-meta-bytes max-body-bytes f-en f-eb f-bm f-dm
+                                  0 m1 frem)))
+                          (if (< (get-i64 m2 0) 0) m2
+                            (finish-layout buf sbase smend foff f-dm (put-i64 (put-i64 m2 0 1) 9 avail)))))))))))))))
+
+  ;; Validate Arrow IPC File format (`ARROW1\0\0` + reconciled embedded stream + Footer + `footer_len` + `ARROW1`).
+  (def- validate-file ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                       (max-messages i64) (max-fields i64) (max-rows i64) (max-nodes i64)
+                       (max-meta-bytes i64) (max-body-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (let ((avail (- end pos)))
+      (cond
+        ((or (< avail 18) (not (= (get-u8 buf (+ pos 6)) 0))
+             (not (= (get-u8 buf (+ pos 7)) 0)) (not (match-arrow1? buf (- end 6))))
+         (meta-fail meta -2))
+        (t
+         (let ((flen (get-le32 buf (- end 10))))
+           (if (or (< flen 4) (>= flen 2147483648) (> flen (- avail 18)) (> flen max-meta-bytes))
+             (meta-fail meta -3)
+             (let* ((foff (- (- end 10) flen))
+                    (fend (- end 10))
+                    (ft (fb-root buf foff fend)))
+               (if (< ft 0)
+                 (meta-fail meta -5)
+                 (let ((fver (fb-get-i16 buf foff fend ft 0 0))
+                       (st (fb-subtable buf foff fend ft 1))
+                       (dv (fb-ref-target buf foff fend ft 2))
+                       (bv (fb-ref-target buf foff fend ft 3))
+                       (fkv (validate-kv-vec buf foff fend ft 4 flen)))
+                   (cond
+                     ((or (= fver -99999) (= st -5) (= dv -5) (= bv -5)) (meta-fail meta -5))
+                     ((< fkv 0) (meta-fail meta fkv))
+                     ((< (check-version fver flags) 0) (meta-fail meta -6))
+                     ((= st 0) (meta-fail meta -3))
+                     (t
+                      (let (((ms !i64-vec) (validate-schema-table buf foff fend st flags max-fields meta)))
+                        (if (< (get-i64 ms 0) 0)
+                          ms
+                          (let ((dcnt (if (= dv 0) 0 (fb-vector-len buf foff fend dv 24 8)))
+                                (bcnt (if (= bv 0) 0 (fb-vector-len buf foff fend bv 24 8))))
+                            (cond
+                              ((< dcnt 0) (meta-fail ms -5))
+                              ((< bcnt 0) (meta-fail ms -5))
+                              ((or (> dcnt (- max-messages 1)) (> bcnt (- (- max-messages 1) dcnt)))
+                               (meta-fail ms -10))
+                              (t
+                               (let ((tot (+ dcnt bcnt)))
+                                 (if (< tot 0)
+                                   (meta-fail ms -5)
+                                   (let* ((frel (- foff pos))
+                                          (ddata (if (= dv 0) 0 (+ dv 4)))
+                                          (bdata (if (= bv 0) 0 (+ bv 4)))
+                                          (mrc (check-blocks-monotonic-loop buf ddata 0 dcnt bdata 0 bcnt
+                                                                            8 frel max-meta-bytes tot)))
+                                     (if (< mrc 0)
+                                       (meta-fail ms mrc)
+                                       (validate-file-embedded buf pos avail foff fend fver st ddata dcnt bdata bcnt
+                                                               flags max-messages max-fields max-rows max-nodes
+                                                               max-meta-bytes max-body-bytes ms)))))))))))))))))))))
+
+  ;; ============================================================================
+  ;; 6. Arrow IPC Encapsulated Message Stream Validator
+  ;; ============================================================================
+
+  ;; Validate one post-Schema encapsulated stream `Message` inside `[base .. mend)` with remaining `rem-after-meta`.
+  (def- step-stream-msg ((buf &u8-vec) (base i64) (mend i64) (flags i64)
+                         (max-rows i64) (max-nodes i64) (max-body-bytes i64) (rem-after-meta i64)
+                         (exp-nodes i64) (exp-bufs i64) (buf-mode i64)
+                         (req-dmask i64) (seen-dmask i64) (meta !i64-vec)) -> !i64-vec
+    (let ((mt (fb-root buf base mend)))
+      (if (< mt 0)
+        (meta-fail meta -5)
+        (let ((mver (fb-get-i16 buf base mend mt 0 0))
+              (htype (fb-get-u8 buf base mend mt 1 0))
+              (htbl (fb-subtable buf base mend mt 2))
+              (blen (fb-get-u60 buf base mend mt 3 0))
+              (kvrc (validate-kv-vec buf base mend mt 4 (- mend base)))
+              (mcnt (get-i64 meta 4))
+              (cur-batches (get-i64 meta 5))
+              (cur-dicts (get-i64 meta 6))
+              (cur-body (get-i64 meta 8)))
+          (cond
+            ((or (= mver -99999) (= htype -5) (= htbl -5) (= blen -5)) (meta-fail meta -5))
+            ((< kvrc 0) (meta-fail meta kvrc))
+            ((< (check-version mver flags) 0) (meta-fail meta -6))
+            ((or (< htype 1) (> htype 4) (= htbl 0)) (meta-fail meta -6))
+            ((or (< blen 0) (not (= (mod blen 8) 0)) (> blen rem-after-meta)) (meta-fail meta -4))
+            ((> blen (- max-body-bytes cur-body)) (meta-fail meta -11))
+            ((= htype 1) (meta-fail meta -7))
+            ((= htype 2)
+             (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 6 (+ cur-dicts 1)) 8 (+ cur-body blen))))
+               (if (dict-order-ok? buf base mend htbl seen-dmask nil)
+                 (validate-dict-batch buf base mend htbl blen flags max-rows max-nodes req-dmask m1)
+                 (meta-fail m1 -8))))
+            ((= htype 3)
+             (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 5 (+ cur-batches 1)) 8 (+ cur-body blen))))
+               (validate-record-batch buf base mend htbl blen flags max-rows max-nodes nil
+                                      exp-nodes exp-bufs buf-mode req-dmask seen-dmask m1)))
+            (t
+             (let ((trc (validate-tensor buf base mend htbl blen)))
+               (if (< trc 0)
+                 (meta-fail meta trc)
+                 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 8 (+ cur-body blen))))))))))
+
+  ;; Scan post-Schema encapsulated Arrow IPC stream messages until EOS (`meta_len == 0`) or `cur == end`.
+  (def- scan-stream-loop ((buf &u8-vec) (pos i64) (cur i64) (end i64) (flags i64)
+                          (max-messages i64) (max-rows i64) (max-nodes i64)
+                          (max-meta-bytes i64) (max-body-bytes i64)
+                          (exp-nodes i64) (exp-bufs i64) (buf-mode i64)
+                          (req-dmask i64) (seen-dmask i64) (meta !i64-vec)
+                          (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (finish-file-dicts req-dmask seen-dmask (put-i64 (put-i64 meta 0 0) 9 (- cur pos))))
+      ((<= rem 0) (meta-fail meta -10))
+      (t
+       (let ((pr (parse-stream-prefix buf cur end flags max-meta-bytes)))
+         (if (< pr 0)
+           (meta-fail meta pr)
+           (let ((pre (if (= (mod pr 2) 1) 8 4)) (mlen (div-pos pr 2)))
+             (cond
+               ((= mlen 0) (finish-file-dicts req-dmask seen-dmask (put-i64 (put-i64 meta 0 0) 9 (- (+ cur pre) pos))))
+               ((>= (get-i64 meta 4) max-messages) (meta-fail meta -10))
+               (t
+                (let* ((base (+ cur pre))
+                       (mend (+ base mlen))
+                       (prev-body (get-i64 meta 8))
+                       ((m1 !i64-vec) (step-stream-msg buf base mend flags max-rows max-nodes
+                                                       max-body-bytes (- end mend)
+                                                       exp-nodes exp-bufs buf-mode
+                                                       req-dmask seen-dmask meta)))
+                  (if (< (get-i64 m1 0) 0)
+                    m1
+                    (let ((blen (- (get-i64 m1 8) prev-body))
+                          (sd1 (msg-seen-dmask buf base mend seen-dmask)))
+                      (scan-stream-loop buf pos (+ mend blen) end flags max-messages
+                                        max-rows max-nodes max-meta-bytes max-body-bytes
+                                        exp-nodes exp-bufs buf-mode req-dmask sd1 m1
+                                        (- rem 1)))))))))))))
+
+  ;; Zero-alloc Apache Arrow IPC Stream & File validator populating all 10 slots of `meta`.
+  (def arrow-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (max-messages i64) (max-fields i64) (max-rows i64) (max-nodes i64)
+                            (max-meta-bytes i64) (max-body-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (not (arrow-flags-valid? flags))
+           (<= max-messages 0) (<= max-fields 0) (< max-rows 0) (<= max-nodes 0)
+           (<= max-meta-bytes 0) (< max-body-bytes 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 4) (meta-fail meta -2))
+      ((and (>= (- end pos) 6) (match-arrow1? buf pos))
+       (validate-file buf pos end flags max-messages max-fields max-rows max-nodes
+                      max-meta-bytes max-body-bytes meta))
+      ((flag-set? flags 1) (meta-fail meta -2))
+      (t
+       (let ((pr (parse-stream-prefix buf pos end flags max-meta-bytes)))
+         (if (< pr 0)
+           (meta-fail meta pr)
+           (let ((pre (if (= (mod pr 2) 1) 8 4)) (mlen (div-pos pr 2)))
+             (if (= mlen 0)
+               (meta-fail meta -7)
+               (let* ((base (+ pos pre))
+                      (mend (+ base mlen))
+                      ((ms !i64-vec) (validate-schema-msg buf base mend flags max-fields meta)))
+                 (if (< (get-i64 ms 0) 0)
+                   ms
+                   (let* ((ver (get-i64 ms 1))
+                          (endian (get-i64 ms 2))
+                          (fcnt (get-i64 ms 3))
+                          (en (get-i64 ms 4))
+                          (eb (get-i64 ms 5))
+                          (bm (get-i64 ms 6))
+                          (dm (get-i64 ms 7))
+                          (srem (- end mend))
+                          ((m0 !i64-vec) (meta-write ms 0 ver endian fcnt 1 0 0 0 0 0)))
+                     (if (< srem 0)
+                       (meta-fail m0 -4)
+                       (finish-layout buf base mend end dm
+                         (scan-stream-loop buf pos mend end flags max-messages max-rows max-nodes
+                                           max-meta-bytes max-body-bytes en eb bm dm 0 m0 srem)))))))))))))
+
+  ;; Convenience validator returning `0` on valid Arrow IPC input or `-1..-11` on error.
+  (def arrow-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                       (max-messages i64) (max-fields i64) (max-rows i64) (max-nodes i64)
+                       (max-meta-bytes i64) (max-body-bytes i64)) -> i64
+    (arrow-meta-rc
+      (arrow-validate-into buf pos end flags max-messages max-fields max-rows max-nodes
+                           max-meta-bytes max-body-bytes (arrow-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `arrow-validate` returns `>= 0`.
+  (def arrow-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-messages i64) (max-fields i64) (max-rows i64) (max-nodes i64)
+                     (max-meta-bytes i64) (max-body-bytes i64)) -> bool
+    (>= (arrow-validate buf pos end flags max-messages max-fields max-rows max-nodes
+                        max-meta-bytes max-body-bytes) 0))
+
+  ;; ============================================================================
+  ;; 7. Canonical Minimal V5 Arrow IPC Stream Encoder (1-Column UInt8 + Payload + EOS)
+  ;; ============================================================================
+
+  ;; Round non-negative length `n` up to the next multiple of 8 bytes.
+  (def- pad8 ((n i64)) -> i64
+    (* (div-pos (+ n 7) 8) 8))
+
+  ;; Exact encoded byte length of canonical 1-column UInt8 Arrow IPC Stream, or `-12` on invalid `pay-len`.
+  (def arrow-encode-min-stream-size ((pay-len i64)) -> i64
+    (if (or (< pay-len 0) (> pay-len 67108864)) -12 (+ 288 (pad8 pay-len))))
+
+  ;; Preflight check for `arrow-encode-min-stream-into`; returns `0` if valid or `-12` otherwise.
+  (def arrow-encode-min-stream-check ((src-len i64) (pay-off i64) (pay-len i64)
+                                      (dst-len i64) (wp i64)) -> i64
+    (let ((need (arrow-encode-min-stream-size pay-len)))
+      (if (or (< need 0) (< src-len 0) (< pay-off 0) (> pay-off src-len)
+              (> pay-len (- src-len pay-off))
+              (< dst-len 0) (< wp 0) (> wp dst-len) (> need (- dst-len wp)))
+        -12
+        0)))
+
+  ;; Zero-fill `out[wp+i .. wp+n)` safely in `rem` steps.
+  (def- zero-range-loop ((out !u8-vec) (wp i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((>= i n) out)
+      (t (zero-range-loop (put-u8 out (+ wp i) 0) wp (+ i 1) n (- rem 1)))))
+
+  ;; Copy `src[soff+i .. soff+n)` into `out[doff+i .. doff+n)` safely in `rem` steps.
+  (def- copy-range-loop ((src &u8-vec) (soff i64) (out !u8-vec) (doff i64)
+                         (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((>= i n) out)
+      (t (copy-range-loop src soff (put-u8 out (+ doff i) (get-u8 src (+ soff i)))
+                          doff (+ i 1) n (- rem 1)))))
+
+  ;; Write the 128-byte V5 Schema message (`0xFFFFFFFF` + `120` + 1-column UInt8 `"b"` FlatBuffer).
+  (def- write-min-schema ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (zero-range-loop dst wp 0 128 128))
+           (b (+ wp 8))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 wp 4294967295) (+ wp 4) 120))
+           ((d2 !u8-vec) (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 (put-le32 d1 b 16)
+                           (+ b 4) 12) (+ b 6) 24) (+ b 8) 4) (+ b 10) 6) (+ b 12) 8) (+ b 14) 16))
+           ((d3 !u8-vec) (put-le32 (put-u8 (put-le16 (put-le32 d2 (+ b 16) 12) (+ b 20) 4) (+ b 22) 1) (+ b 24) 24))
+           ((d4 !u8-vec) (put-le32 (put-le32 (put-le32 (put-le32 (put-le16 (put-le16 (put-le16 (put-le16 d3
+                           (+ b 40) 8) (+ b 42) 12) (+ b 44) 4) (+ b 46) 8)
+                           (+ b 48) 8) (+ b 56) 4) (+ b 60) 1) (+ b 64) 16))
+           ((d5 !u8-vec) (put-le32 (put-u8 (put-le32 (put-le32 (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 d4
+                           (+ b 68) 12) (+ b 70) 16) (+ b 72) 4) (+ b 76) 8) (+ b 78) 12)
+                           (+ b 80) 12) (+ b 84) 12) (+ b 88) 2) (+ b 92) 20))
+           ((d6 !u8-vec) (put-le32 (put-le32 (put-le16 (put-le16 (put-le16 (put-u8 (put-le32 d5
+                           (+ b 96) 1) (+ b 100) 98) (+ b 104) 8) (+ b 106) 8) (+ b 108) 4)
+                           (+ b 112) 8) (+ b 116) 8)))
+      d6))
+
+  ;; Write the 152-byte V5 RecordBatch message header (`0xFFFFFFFF` + `144` + FlatBuffer).
+  (def- write-min-batch-hdr ((dst !u8-vec) (wp i64) (pay-len i64) (padded i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (zero-range-loop dst wp 0 152 152))
+           (b (+ wp 8))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 wp 4294967295) (+ wp 4) 144))
+           ((d2 !u8-vec) (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 (put-le32 d1 b 16)
+                           (+ b 4) 12) (+ b 6) 24) (+ b 8) 4) (+ b 10) 6) (+ b 12) 8) (+ b 14) 16))
+           ((d3 !u8-vec) (put-le64 (put-le32 (put-u8 (put-le16 (put-le32 d2 (+ b 16) 12)
+                           (+ b 20) 4) (+ b 22) 3) (+ b 24) 32) (+ b 32) padded))
+           ((d4 !u8-vec) (put-le16 (put-le16 (put-le16 (put-le16 (put-le16 d3
+                           (+ b 40) 10) (+ b 42) 24) (+ b 44) 8) (+ b 46) 16) (+ b 48) 20))
+           ((d5 !u8-vec) (put-le32 (put-le32 (put-le64 (put-le32 d4 (+ b 56) 16)
+                           (+ b 64) pay-len) (+ b 72) 12) (+ b 76) 32))
+           ((d6 !u8-vec) (put-le64 (put-le32 (put-le64 (put-le32 d5 (+ b 84) 1) (+ b 88) pay-len)
+                           (+ b 108) 2) (+ b 136) pay-len)))
+      d6))
+
+  ;; Encode canonical minimal V5 Arrow IPC Stream into `dst[wp..wp+size)`; leaves `dst` untouched on `-12`.
+  (def arrow-encode-min-stream-into ((src &u8-vec) (pay-off i64) (pay-len i64)
+                                     (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< pay-len 0)
+            (< (arrow-encode-min-stream-check (u8-vec-len src) pay-off pay-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((padded (pad8 pay-len))
+             (pad-rem (- padded pay-len))
+             ((d1 !u8-vec) (write-min-schema dst wp))
+             ((d2 !u8-vec) (write-min-batch-hdr d1 (+ wp 128) pay-len padded))
+             ((d3 !u8-vec) (copy-range-loop src pay-off d2 (+ wp 280) 0 pay-len pay-len))
+             ((d4 !u8-vec) (if (<= pad-rem 0) d3 (zero-range-loop d3 (+ (+ wp 280) pay-len) 0 pad-rem pad-rem)))
+             (eos-off (+ (+ wp 280) padded)))
+        (put-le32 (put-le32 d4 eos-off 4294967295) (+ eos-off 4) 0))))
+
+  ;; Allocating wrapper around `arrow-encode-min-stream-into`; returns empty `u8-vec` on invalid args.
+  (def arrow-encode-min-stream ((src &u8-vec) (pay-off i64) (pay-len i64)) -> !u8-vec
+    (let ((sz (arrow-encode-min-stream-size pay-len)))
+      (if (or (< sz 0) (> sz 67109152) (< pay-off 0) (> pay-off (u8-vec-len src))
+              (> pay-len (- (u8-vec-len src) pay-off)))
+        (u8-vec-make 0 0)
+        (arrow-encode-min-stream-into src pay-off pay-len (u8-vec-make sz 0) 0))))
+
+  ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-12`.
+  (def arrow-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad arguments, bounds, flags, caps, or short meta")
+      (-2 "truncated input or invalid ARROW1 magic")
+      (-3 "invalid File footer_len, Footer, Block bounds/overlap, or stream/Footer mismatch")
+      (-4 "invalid IPC message framing, alignment, or truncated body")
+      (-5 "malformed FlatBuffers table, vtable, alignment, vector, or string pointer")
+      (-6 "invalid Message/Footer version or unknown/unsupported header_type")
+      (-7 "missing/duplicate/malformed Schema, invalid Field/Type, or Big-Endian policy")
+      (-8 "malformed RecordBatch/DictionaryBatch/Tensor, schema mismatch, OOB Buffer, or max-rows")
+      (-9 "compressed RecordBatch forbidden by policy or unknown codec")
+      (-10 "message, block, field, depth, kv, node, or buffer budget exceeded")
+      (-11 "cumulative body bytes exceed max-body-bytes")
+      (-12 "encoder invalid arguments or destination buffer too small")
+      (else "unknown arrow_ipc_checked error"))))

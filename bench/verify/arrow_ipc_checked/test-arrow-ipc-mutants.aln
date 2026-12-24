@@ -1,0 +1,1602 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
+;;; + 10,000-iteration raw random-byte robustness sweep for `lib/arrow_ipc_checked.aln`
+;;; (Apache Arrow IPC Stream/File + FlatBuffers hardened checked validator & canonical encoder).
+;;;
+;;; 1. Runs 500,000 decorrelated (xorshift32 + splitmix avalanche rng-mix) property
+;;;    fuzz iterations across 6 zero-alloc suites (fresh independent PRNG draw per
+;;;    field, branch-local draws, rng-advance past byte-fill loops) tracking 36
+;;;    distinct non-coupled scenario buckets (V5 & legacy stream, O(n) File ARROW1 +
+;;;    Footer + monotonic Block merge + embedded Stream/Footer Schema & EOS reconciliation,
+;;;    deep FlatBuffers natural alignment & mandatory NUL strings, optional Field.name,
+;;;    required Schema.fields, KeyValue custom_metadata, nested Field.children depth cap,
+;;;    Arrow Types 1..26 including RunEndEncoded/BinaryView/Utf8View/ListView/LargeListView,
+;;;    valid & OOB Tensor and rejected SparseTensor, RecordBatch & DictionaryBatch
+;;;    Schema/Batch consistency, 8B buffer offset alignment, FieldNode.length,
+;;;    dictionary ID & batch-before-dict ordering, LZ4/ZSTD compression policy,
+;;;    aliased DAG budget -10, cumulative body-bytes bomb -11, all error codes -1..-12,
+;;;    monotonic max-buffers-cap & MAX_FIXNUM caps, short 0..9 meta clearing, and canonical
+;;;    encoder roundtrip at non-zero wp and non-zero pay_off with 0xAA canaries), plus a
+;;;    10,000-iteration raw random-byte robustness sweep.
+;;; 2. Reads bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt, positive-control
+;;;    checks unmutated ArrowIpcCheckedProof.lean on Lean 4.36.0, indexes all top-level
+;;;    public `theorem` declarations in one single-pass O(lines) scan stopping at
+;;;    `#print axioms `, validates catalog ID, needle, and target uniqueness in O(M)
+;;;    via `(map str bool)`, injects 122 real-production planted faults into temp copies
+;;;    of lib/arrow_ipc_checked.aln, re-extracts ArrowIpcCheckedExtracted (--typed
+;;;    --import-prelude), enforces fail-closed result-count == mutant-count across
+;;;    every phase, rejects heartbeat/timeout/resource-exhaustion failures ANYWHERE in
+;;;    the output as NOT kills, rejects inherited `sorryAx`-only kills at the target
+;;;    pin, streams per-batch progress lines, and asserts Lean rejects a genuine proof
+;;;    error DIRECTLY inside the pinned PUBLIC `theorem` declaration span across all
+;;;    40/40 public theorems. The boundary catalog must also fail runtime assertions.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import arrow_ipc_checked :as ac)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed [start . end] spans,
+;; stopping cleanly at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Require a nonempty dotted diagnostic name immediately followed by a close and colon.
+(def- named-error? ((ln str) (i i64) (first bool)) -> bool
+  (and (fx< i (len ln))
+    (let ((c (byte ln i)))
+      (cond
+        ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)
+             (and (not first) (fx>= c 48) (fx<= c 57))) (named-error? ln (fx+ i 1) nil))
+        (first nil)
+        ((fx= c 46) (named-error? ln (fx+ i 1) t))
+        (t (and (fx< (fx+ i 1) (len ln)) (string-eq-at ln i "):")))))))
+
+;; Parse both coordinates, bounding the line before multiplying and never converting the column.
+(def- target-header? ((ln str) (i i64) (row i64) (lo i64) (hi i64) (col bool) (seen bool)) -> bool
+  (and (fx< i (len ln)) (fx<= row hi)
+    (let ((c (byte ln i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (and (or col (fx<= row 100000000))
+              (target-header? ln (fx+ i 1) (if col row (fx+ (fx* row 10) (fx- c 48))) lo hi col t)))
+        ((or (not seen) (not (fx= c 58)) (fx< row lo)) nil)
+        ((not col) (target-header? ln (fx+ i 1) row lo hi t nil))
+        (t (and (fx<= (fx+ i 8) (len ln))
+                (or (string-eq-at ln i ": error:")
+                    (and (string-eq-at ln i ": error(") (named-error? ln (fx+ i 8) t)))))))))
+
+;; True when Lean diagnostic indicates heartbeat/recursion/timeout/OOM/infra exhaustion ANYWHERE
+;; in the output (never a valid kill).
+(def- has-any? ((d str) (terms (list str))) -> bool
+  (and (pairp terms) (or (fx>= (string-find d (car terms) 0) 0) (has-any? d (cdr terms)))))
+
+;; Match the OOM acronym anywhere, but not the suffix of Lean names such as hroom.
+(def- oom? ((d str) (i i64)) -> bool
+  (let ((p (string-find d "oom" i)))
+    (and (fx>= p 0) (or (fx= p 0) (fx< (byte d (fx- p 1)) 97) (fx> (byte d (fx- p 1)) 122)
+                        (oom? d (fx+ p 3))))))
+
+;; Match global vetoes irrespective of case, location or stream.
+(def- diag-has-resource-exhaustion? ((diag str)) -> bool
+  (let ((d (bytes-ascii-downcase diag)))
+    (or (oom? d 0) (has-any? d
+    (list "heartbeat" "deep recursion" "maxrecdepth" "maximum recursion" "timeout" "excessive memory"
+          "out of memory" "bad_alloc" "stack overflow" "interrupted" "abort" "unknown module" "no such file"
+          "segmentation fault" "segfault" "killed" "cannot allocate memory" "memory limit exceeded" "not enough memory"
+          "sigsegv" "timed out" "bus error" "illegal instruction" "panic" "permission denied"
+          "too many open files" "disk quota exceeded" "terminated" "no space left on device" "sigkill"
+          "maximum number of steps" "memory exhausted" "resource temporarily unavailable" "stack exhausted"
+          "sigabrt" "sigbus" "sigill" "sigterm" "core dumped" "unknown option")))))
+
+;; A placeholder or an elaboration/lint failure anywhere in this diagnostic disqualifies it.
+(def- disqualified? ((ln str)) -> bool
+  (has-any? (bytes-ascii-downcase ln)
+    (list "sorry" "linter." "unused" "unknown identifier" "unknown constant" "lean.unknownidentifier")))
+
+;; A separate declaration's diagnostic or the kernel inventory ends this block. The
+;; latter reports recovery placeholders for *failed* proofs, not direct evidence.
+(def- clean-continuation? ((lines (list str)) (pfx str)) -> bool
+  (or (null lines)
+    (let ((ln (car lines)))
+      (or (s/starts-with ln pfx)
+          (and (s/starts-with ln "'ArrowIpcCheckedProof.") (s/contains ln "' depends on axioms:"))
+          (and (not (disqualified? ln)) (clean-continuation? (cdr lines) pfx))))))
+
+;; A tool error on another channel must not be masked by an earlier legitimate hit.
+(def- tool-error? ((lines (list str))) -> bool
+  (and (pairp lines)
+       (let ((ln (s/trim (car lines))))
+         (or (s/starts-with ln "error:") (s/starts-with ln "error(") (tool-error? (cdr lines))))))
+
+;; True when Lean diagnostic reports a genuine proof error DIRECTLY inside [lo, hi] of proof-file.
+;; Inherited `sorryAx`-only taint from an earlier helper is intentionally NOT accepted as a kill.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (or (and (s/starts-with ln pfx) (target-header? ln (len pfx) 0 lo hi nil nil)
+               (not (disqualified? ln)) (clean-continuation? (cdr lines) pfx))
+          (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Only an ordinary Lean rejection with an in-span error and a clean global log counts.
+(def- direct-kill? ((rc i64) (diag str) (pfx str) (lo i64) (hi i64)) -> bool
+  (and (fx= rc 1) (fx> lo 0) (fx>= hi lo) (not (diag-has-resource-exhaustion? diag))
+       (let ((lines (s/split-lines diag)))
+         (and (not (tool-error? lines)) (diag-hits-target-error? lines pfx lo hi)))))
+
+;; Try all process exit codes plus negative signal-style statuses against a genuine error.
+(def- exits-ok? ((rc i64) (msg str)) -> bool
+  (or (fx< rc -255)
+      (and (if (fx= rc 1) (direct-kill? rc msg "P:" 2 3) (not (direct-kill? rc msg "P:" 2 3)))
+           (exits-ok? (fx- rc 1) msg))))
+
+;; A separate diagnostic anywhere must veto even a genuine in-span error.
+(def- vetoes-ok? ((ds (list str)) (msg str)) -> bool
+  (or (null ds) (and (not (direct-kill? 1 (cat msg "\nP:9:1: error: " (car ds)) "P:" 2 3))
+                     (not (direct-kill? 1 (cat (car ds) "\n" msg) "P:" 2 3))
+                     (vetoes-ok? (cdr ds) msg))))
+
+;; Feed deceptive headers and tainted continuations through the production predicate.
+(def- reject-diags? ((ds (list str))) -> bool
+  (or (null ds) (and (not (direct-kill? 1 (car ds) "P:" 2 3)) (reject-diags? (cdr ds)))))
+
+;; Exercise the production classifier, including both line boundaries and quote styles.
+(def- classifier-ok? () -> bool
+  (let ((msg "P:2:1: error: unsolved goals"))
+    (and (exits-ok? 255 msg) (direct-kill? 1 "P:3:7: error: mismatch" "P:" 2 3)
+         (direct-kill? 1 "P:2:0: error(lean.typeMismatch): Type mismatch" "P:" 2 3)
+         (reject-diags? (list "P:2:1: warning: text: error: mismatch" "P:2:1: info: foo: error: bar"
+                              "P:2:1: warning: Q:9:1: error: wrong file" "P:2x:1: error: text"
+                              "P:2:: error: text" "P:2:1x: error: text" "P:2:1: error: declaration uses sorry"
+                              "P:2:1: error(lean.unknownIdentifier): Unknown identifier \xc2\xabunsolved goals\xc2\xbb"
+                              "P:2:1: error(foo: mismatch" "P:2:1: error(): mismatch" "P:2:1: error(foo) mismatch"
+                              "P:2:1: error: unsolved goals\n  sorryAx" "P:2:1: error: mismatch\n  'sorry'"
+                              "P:2:1: error:\n  `sorry`" "P:2:1: error: x\n  declaration uses sorry"
+                              "error: unknown option" (cat msg "\nerror: unknown option") (cat "error: bad flag\n" msg)))
+         (not (direct-kill? 1 "P:1:1: error: x\nP:4:1: error: x\nQ:2:1: error: x" "P:" 2 3))
+         (not (direct-kill? 1 "P:2:1: error: declaration uses 'sorry'" "P:" 2 3))
+         (not (direct-kill? 1 "P:2:1: error: declaration uses `sorry`" "P:" 2 3))
+         (not (direct-kill? 1 "P:2:1: error: sorryAx" "P:" 2 3))
+         (vetoes-ok? (list "(kernel) deep recursion detected" "DEEP recursion" "maxRecDepth" "Maximum Recursion"
+                           "HEARTbeat" "TIMEOUT" "Excessive memory" "Stack overflow" "stack overflow" "OUT OF MEMORY"
+                           "std::bad_alloc" "Interrupted" "Aborting" "unknown module" "No such file"
+                           "Segmentation fault" "SEGFAULT" "Killed" "Cannot allocate memory"
+                           "Memory limit exceeded" "Not enough memory" "SIGSEGV" "OOM" "Timed out" "Bus error"
+                           "Illegal instruction" "panic" "INTERNAL PANIC" "Permission denied" "Too many open files"
+                           "Disk quota exceeded" "Terminated" "No space left on device" "SIGKILL" "Memory exhausted"
+                           "Maximum number of steps" "Resource temporarily unavailable" "Stack exhausted"
+                           "SIGABRT" "SIGBUS" "SIGILL" "SIGTERM" "Core dumped" "Aborted" "Unknown option") msg))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated PRNG, Popcount & Zero-Alloc Buffer Helpers
+;; ============================================================================
+
+;; 32-bit xorshift PRNG (full period 2^32 - 1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((s0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (s1 (fxxor s0 (fxand (fxshl s0 13) 4294967295)))
+         (s2 (fxxor s1 (fxshr s1 17)))
+         (s3 (fxxor s2 (fxand (fxshl s2 5) 4294967295))))
+    (fxand s3 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (odd multipliers < 2^27, strictly < 2^59).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((x0 (fxand x 4294967295))
+         (x1 (fxxor x0 (fxshr x0 16)))
+         (x2 (fxand (fx* x1 73244475) 4294967295))
+         (x3 (fxxor x2 (fxshr x2 15)))
+         (x4 (fxand (fx* x3 110351523) 4294967295)))
+    (fxxor x4 (fxshr x4 16))))
+
+;; Advance xorshift32 state cleanly by k steps (matching fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Exact popcount over bits 0..n-1 of mask.
+(def- popcount-bits ((mask i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (popcount-bits mask (fx+ i 1) n (fx+ acc (fxand (fxshr mask i) 1)))))
+
+;; Set bit b in bitmask mask.
+(def- bit-set ((mask i64) (b i64)) -> i64
+  (fxor mask (fxshl 1 b)))
+
+;; Fill k bytes of b starting at o with constant byte v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes starting at o with fresh independent PRNG draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Copy k bytes from src[so..so+k) into dst[doff..doff+k).
+(def- copy-u8 ((src &u8-vec) (so i64) (dst !u8-vec) (doff i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 src (fx+ so 1) (u8-vec-set dst doff (u8-vec-ref src so)) (fx+ doff 1) (fx- k 1))))
+
+;; Write little-endian u16 v into b at offset o.
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+;; Write little-endian u32 v into b at offset o.
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+;; Write little-endian 64-bit value (lo, hi) into b at offset o.
+(def- w-le64 ((b !u8-vec) (o i64) (lo i64) (hi i64)) -> !u8-vec
+  (w-le32 (w-le32 b o lo) (fx+ o 4) hi))
+
+;; True iff all bytes in b[i..n) equal v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref b i) v) (all-u8-eq? b (fx+ i 1) n v))
+    (t nil)))
+
+;; True iff a[ao..ao+k) equals b[bo..bo+k) byte-for-byte.
+(def- range-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((fx= (u8-vec-ref a ao) (u8-vec-ref b bo)) (range-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))
+    (t nil)))
+
+;; Fill i64-vec slots i..n-1 with constant value v.
+(def- fill-i64 ((m !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+  (if (fx>= i n) m (fill-i64 (i64-vec-set m i v) (fx+ i 1) n v)))
+
+;; True iff all i64-vec slots i..n-1 equal v.
+(def- all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i64-vec-ref m i) v) (all-i64-eq? m (fx+ i 1) n v))
+    (t nil)))
+
+;; Write 6-byte ASCII "ARROW1" at offset o.
+(def- w-arrow1 ((b !u8-vec) (o i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set (u8-vec-set (u8-vec-set b o 65) (fx+ o 1) 82) (fx+ o 2) 82)
+        (fx+ o 3) 79)
+      (fx+ o 4) 87)
+    (fx+ o 5) 49))
+
+;; Write a 466-byte valid V5 Arrow IPC File into dst[0..466) using canonical 296B V5 stream base[0..296):
+;; 8B ARROW1\0\0 + 296B embedded Stream (Schema + RecordBatch + EOS) + 152B aligned Footer + 4B 152 + 6B ARROW1.
+(def- build-v5-file-into ((base &u8-vec) (dst !u8-vec)) -> !u8-vec
+  (let* (((v !u8-vec) (fill-u8 dst 0 466 0))
+         ((v !u8-vec) (w-arrow1 v 0))
+         ((v !u8-vec) (copy-u8 base 0 v 8 296))
+         (fb 304)
+         ((v !u8-vec) (w-le32 v fb 16))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ fb 4) 12)
+                         (fx+ fb 6) 16) (fx+ fb 8) 4) (fx+ fb 10) 8) (fx+ fb 12) 0) (fx+ fb 14) 12))
+         ((v !u8-vec) (w-le32 (w-le32 (w-le16 (w-le32 v (fx+ fb 16) 12) (fx+ fb 20) 4)
+                         (fx+ fb 24) 24) (fx+ fb 28) 96))
+         ((v !u8-vec) (copy-u8 base 48 v (fx+ fb 40) 80))
+         ((v !u8-vec) (w-le32 v (fx+ fb 124) 1))
+         ((v !u8-vec) (w-le64 (w-le32 (w-le64 v (fx+ fb 128) 136 0) (fx+ fb 136) 152) (fx+ fb 144) 8 0))
+         ((v !u8-vec) (w-le32 v 456 152)))
+    (w-arrow1 v 460)))
+
+;; Write a 384-byte DictionaryBatch stream into dst[0..384) with a dict-encoded Schema (id=0 -> req-dmask=1)
+;; followed by a DictionaryBatch (id=dict-id, 1 FieldNode + 2 Buffers, optional missing data table) + EOS.
+(def- build-dict-into ((dst !u8-vec) (missing-data bool) (rows i64) (dict-id i64)) -> !u8-vec
+  (let* (((v !u8-vec) (fill-u8 dst 0 384 0))
+         ((v !u8-vec) (w-le32 (w-le32 v 0 4294967295) 4 152))
+         (sb 8)
+         ((v !u8-vec) (w-le32 v sb 16))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ sb 4) 12)
+                         (fx+ sb 6) 24) (fx+ sb 8) 4) (fx+ sb 10) 6) (fx+ sb 12) 8) (fx+ sb 14) 16))
+         ((v !u8-vec) (w-le32 (u8-vec-set (w-le16 (w-le32 v (fx+ sb 16) 12) (fx+ sb 20) 4)
+                         (fx+ sb 22) 1) (fx+ sb 24) 24))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ sb 40) 8) (fx+ sb 42) 12) (fx+ sb 44) 4) (fx+ sb 46) 8))
+         ((v !u8-vec) (w-le32 (w-le32 (w-le32 (w-le32 v (fx+ sb 48) 8) (fx+ sb 56) 4) (fx+ sb 60) 1) (fx+ sb 64) 20))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ sb 68) 14)
+                         (fx+ sb 70) 20) (fx+ sb 72) 4) (fx+ sb 76) 8) (fx+ sb 78) 12) (fx+ sb 80) 16))
+         ((v !u8-vec) (w-le32 (w-le32 (u8-vec-set (w-le32 (w-le32 v (fx+ sb 84) 16) (fx+ sb 88) 16)
+                         (fx+ sb 92) 2) (fx+ sb 96) 24) (fx+ sb 100) 40))
+         ((v !u8-vec) (u8-vec-set (w-le32 v (fx+ sb 104) 1) (fx+ sb 108) 98))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 v (fx+ sb 112) 8) (fx+ sb 114) 8) (fx+ sb 116) 4))
+         ((v !u8-vec) (w-le32 (w-le32 v (fx+ sb 120) 8) (fx+ sb 124) 8))
+         ((v !u8-vec) (w-le16 (w-le16 v (fx+ sb 132) 4) (fx+ sb 134) 4))
+         ((v !u8-vec) (w-le32 v (fx+ sb 140) 8))
+         ((v !u8-vec) (w-le32 (w-le32 v 160 4294967295) 164 200))
+         (db 168)
+         ((v !u8-vec) (w-le32 v db 16))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ db 4) 12)
+                         (fx+ db 6) 24) (fx+ db 8) 4) (fx+ db 10) 6) (fx+ db 12) 8) (fx+ db 14) 16))
+         ((v !u8-vec) (w-le64 (w-le32 (u8-vec-set (w-le16 (w-le32 v (fx+ db 16) 12) (fx+ db 20) 4)
+                         (fx+ db 22) 2) (fx+ db 24) 24) (fx+ db 32) 8 0))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ db 40) 8) (fx+ db 42) 20)
+                         (fx+ db 44) 8) (fx+ db 46) (if missing-data 0 16)))
+         ((v !u8-vec) (w-le32 (w-le64 (w-le32 v (fx+ db 48) 8) (fx+ db 56) dict-id 0) (fx+ db 64) 24))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ db 72) 10)
+                         (fx+ db 74) 24) (fx+ db 76) 8) (fx+ db 78) 16) (fx+ db 80) 20))
+         ((v !u8-vec) (w-le32 (w-le32 (w-le64 (w-le32 v (fx+ db 88) 16) (fx+ db 96) rows 0)
+                         (fx+ db 104) 12) (fx+ db 108) 32))
+         ((v !u8-vec) (w-le64 (w-le32 v (fx+ db 116) 1) (fx+ db 120) rows 0))
+         ((v !u8-vec) (w-le64 (w-le32 v (fx+ db 140) 2) (fx+ db 168) 8 0)))
+    (w-le32 (w-le32 v 376 4294967295) 380 0)))
+
+;; A 336-byte stream with BodyCompression at 296 and a raw -1 prefix before eight bytes.
+(def- build-comp-into ((base &u8-vec) (dst !u8-vec) (codec i64) (method i64)) -> !u8-vec
+  (let* (((v !u8-vec) (fill-u8 dst 0 336 0))
+         ((v !u8-vec) (copy-u8 base 0 v 0 280))
+         ((v !u8-vec) (w-le32 v 132 176))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 v 176 12) 178 28) 186 24))
+         ((v !u8-vec) (w-le32 v 216 80))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 v 280 8) 282 8) 284 4) 286 5))
+         ((v !u8-vec) (u8-vec-set (u8-vec-set (w-le32 v 296 16) 300 codec) 301 method)))
+    (w-le32 (w-le64 (w-le32 (w-le32 v 168 16) 272 16) 312 4294967295 4294967295) 328 4294967295)))
+
+;; Write a 132-byte legacy-framed Schema + 4B EOS stream into dst[0..132) (4 + 124 = 128 aligned).
+(def- build-legacy-stream-into ((base &u8-vec) (dst !u8-vec)) -> !u8-vec
+  (let* (((v !u8-vec) (fill-u8 dst 0 132 0))
+         ((v !u8-vec) (w-le32 v 0 124)))
+    (copy-u8 base 8 v 4 120)))
+
+;; Write a 272-byte Tensor stream into dst[0..272) (128B Schema + 128B Tensor Message + 8B body + 8B EOS),
+;; with `data: Buffer {offset=0, length=buf-len}` for valid (`<= 8`) or OOB (`> 8`) testing.
+(def- build-tensor-into ((base &u8-vec) (dst !u8-vec) (buf-len i64)) -> !u8-vec
+  (let* (((v !u8-vec) (fill-u8 dst 0 272 0))
+         ((v !u8-vec) (copy-u8 base 0 v 0 128))
+         ((v !u8-vec) (w-le32 (w-le32 v 128 4294967295) 132 120))
+         (tb 136)
+         ((v !u8-vec) (w-le32 v tb 16))
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ tb 4) 12)
+                         (fx+ tb 6) 24) (fx+ tb 8) 4) (fx+ tb 10) 6) (fx+ tb 12) 8) (fx+ tb 14) 16))
+         ((v !u8-vec) (w-le64 (w-le32 (u8-vec-set (w-le16 (w-le32 v (fx+ tb 16) 12) (fx+ tb 20) 4)
+                         (fx+ tb 22) 4) (fx+ tb 24) 32) (fx+ tb 32) 8 0))
+         ;; Tensor table at tb+56 (vt at tb+40: vlen=14, tlen=32, slot0=4 [u8], slot1=8 [type], slot2=12 [shape], slot4=16 [data Buffer 16B])
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v (fx+ tb 40) 14)
+                         (fx+ tb 42) 32) (fx+ tb 44) 4) (fx+ tb 46) 8) (fx+ tb 48) 12) (fx+ tb 52) 16))
+         ((v !u8-vec) (w-le64 (w-le32 (w-le32 (u8-vec-set (w-le32 v (fx+ tb 56) 16) (fx+ tb 60) 2)
+                         (fx+ tb 64) 32) (fx+ tb 68) 36) (fx+ tb 80) buf-len 0))
+         ;; Int8 type table at tb+96 (vt at tb+88)
+         ((v !u8-vec) (w-le16 (w-le16 (w-le16 v (fx+ tb 88) 8) (fx+ tb 90) 8) (fx+ tb 92) 4))
+         ((v !u8-vec) (w-le32 (w-le32 v (fx+ tb 96) 8) (fx+ tb 100) 8))
+         ;; Empty shape vector at tb+104 (len=0)
+         ((v !u8-vec) (w-le32 v (fx+ tb 104) 0)))
+    (w-le32 (w-le32 v 264 4294967295) 268 0)))
+
+;; ============================================================================
+;; 3. 500,000-Iteration Decorrelated Property Fuzzer + 10,000-Iter Raw Sweep
+;; ============================================================================
+
+;; Suite 1: V5 & legacy streams, framing (-4), version/type (-6), schema (-7),
+;; malicious FlatBuffers (-5), DAG budget (-10), and body-bytes bomb (-11) (buckets 0..7).
+(def- fuzz-stream-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                        (src !u8-vec) (dst !u8-vec) (wrk !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 8))
+           (s2 (rng-next s1))
+           (plen (fxand (rng-mix s2) 63))
+           ((src1 !u8-vec) (fill-rand-u8 src 0 plen s2))
+           (s3 (rng-advance s2 plen))
+           (need (ac/arrow-encode-min-stream-size plen))
+           ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src1 0 plen dst 0)))
+      (cond
+        ((fx= kind 0)
+         (let* (((m1 !i64-vec) (ac/arrow-validate-into d1 0 need 30 16 16 200 16 4096 4096 meta))
+                (ok (and (fx= (ac/arrow-meta-rc m1) 0) (fx= (i64-vec-ref m1 0) 0)
+                         (fx= (i64-vec-ref m1 1) 4) (fx= (i64-vec-ref m1 2) 0)
+                         (fx= (i64-vec-ref m1 3) 1) (fx= (i64-vec-ref m1 4) 2)
+                         (fx= (i64-vec-ref m1 5) 1) (fx= (i64-vec-ref m1 7) plen)
+                         (fx= (i64-vec-ref m1 9) need))))
+           (fuzz-stream-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 0) mask) src1 d1 wrk m1)))
+        ((fx= kind 1)
+         (let* (((w1 !u8-vec) (build-legacy-stream-into d1 wrk))
+                (rc-ok (ac/arrow-validate w1 0 132 0 16 16 100 16 4096 4096))
+                (rc-no (ac/arrow-validate w1 0 132 8 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-ok 0) (fx= rc-no -4))))
+           (fuzz-stream-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 1) mask) src1 d1 w1 meta)))
+        ((fx= kind 2)
+         (let* ((s4 (rng-next s3))
+                (subk (fxmod (rng-mix s4) 3))
+                ((w1 !u8-vec) (w-le32 (copy-u8 d1 0 wrk 0 need) 4 124))
+                (rc (cond
+                      ((fx= subk 0) (ac/arrow-validate d1 0 (fx- need 12) 0 16 16 100 16 4096 4096))
+                      ((fx= subk 1) (ac/arrow-validate d1 0 6 0 16 16 100 16 4096 4096))
+                      (t (ac/arrow-validate w1 0 need 0 16 16 100 16 4096 4096))))
+                (ok (fx= rc -4)))
+           (fuzz-stream-loop (fx- rem 1) s4 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 2) mask) src1 d1 w1 meta)))
+        ((fx= kind 3)
+         (let* ((s4 (rng-next s3))
+                (subk (fxmod (rng-mix s4) 3))
+                ((w1 !u8-vec) (copy-u8 d1 0 wrk 0 need))
+                ((w2 !u8-vec) (cond
+                                ((fx= subk 0) (w-le16 w1 28 3))
+                                ((fx= subk 1) (w-le16 w1 28 5))
+                                (t (u8-vec-set w1 30 9))))
+                (rc (ac/arrow-validate w2 0 need (if (fx= subk 0) 2 0) 16 16 100 16 4096 4096))
+                (ok (fx= rc -6)))
+           (fuzz-stream-loop (fx- rem 1) s4 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 3) mask) src1 d1 w2 meta)))
+        ((fx= kind 4)
+         (let* ((s4 (rng-next s3))
+                (subk (fxmod (rng-mix s4) 3))
+                ((w1 !u8-vec) (copy-u8 d1 0 wrk 0 need))
+                ((w2 !u8-vec) (cond
+                                ((fx= subk 0) (w-le16 w1 60 1))
+                                ((fx= subk 1) (u8-vec-set w1 96 0))
+                                (t (w-le32 (w-le32 w1 0 4294967295) 4 0))))
+                (rc (ac/arrow-validate w2 0 (if (fx= subk 2) 8 need) (if (fx= subk 0) 16 0) 16 16 100 16 4096 4096))
+                (ok (fx= rc -7)))
+           (fuzz-stream-loop (fx- rem 1) s4 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 4) mask) src1 d1 w2 meta)))
+        ((fx= kind 5)
+         (let* ((s4 (rng-next s3))
+                (subk (fxmod (rng-mix s4) 4))
+                ((w1 !u8-vec) (copy-u8 d1 0 wrk 0 need))
+                ((w2 !u8-vec) (cond
+                                ((fx= subk 0) (w-le32 w1 24 0))
+                                ((fx= subk 1) (w-le32 w1 24 11))
+                                ((fx= subk 2) (w-le32 w1 8 9999))
+                                (t (w-le32 w1 220 99))))
+                (rc (ac/arrow-validate w2 0 need 0 16 16 100 16 4096 4096))
+                (ok (fx= rc -5)))
+           (fuzz-stream-loop (fx- rem 1) s4 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 5) mask) src1 d1 w2 meta)))
+        ((fx= kind 6)
+         (let* (((d2 !u8-vec) (ac/arrow-encode-min-stream-into src1 0 4 d1 0))
+                ((w1 !u8-vec) (copy-u8 d2 0 wrk 0 288))
+                ((w2 !u8-vec) (copy-u8 d2 128 w1 288 160))
+                ((w3 !u8-vec) (w-le32 (w-le32 w2 448 4294967295) 452 0))
+                (ok (fx= (ac/arrow-validate w3 0 456 0 16 16 100 1 4096 4096) -10)))
+           (fuzz-stream-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 6) mask) src1 d2 w3 meta)))
+        (t
+         (let* (((d2 !u8-vec) (ac/arrow-encode-min-stream-into src1 0 4 d1 0))
+                ((w1 !u8-vec) (copy-u8 d2 0 wrk 0 288))
+                ((w2 !u8-vec) (copy-u8 d2 128 w1 288 160))
+                ((w3 !u8-vec) (w-le32 (w-le32 w2 448 4294967295) 452 0))
+                (ok (fx= (ac/arrow-validate w3 0 456 0 16 16 100 16 4096 12) -11)))
+           (fuzz-stream-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 7) mask) src1 d2 w3 meta)))))))
+
+;; Suite 2: RecordBatch FieldNode/Buffer/max-rows (-8), DictionaryBatch, and
+;; BodyCompression LZ4/ZSTD/unknown codec (-9) (buckets 8..13).
+(def- fuzz-batch-comp-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                            (src !u8-vec) (dst !u8-vec) (wrk !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 6))
+           ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src 0 8 dst 0)))
+      (cond
+        ((fx= kind 0)
+         (let* ((s2 (rng-next s1))
+                (extra (fx+ 9 (fxand (rng-mix s2) 63)))
+                ((w1 !u8-vec) (w-le64 (copy-u8 d1 0 wrk 0 296) 232 extra 0))
+                (ok (fx= (ac/arrow-validate w1 0 296 0 16 16 100 16 4096 4096) -8)))
+           (fuzz-batch-comp-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 8) mask) src d1 w1 meta)))
+        ((fx= kind 1)
+         (let* ((s2 (rng-next s1))
+                (off (fx+ 5 (fxand (rng-mix s2) 3)))
+                ((w1 !u8-vec) (w-le64 (w-le64 (copy-u8 d1 0 wrk 0 296) 264 off 0) 272 5 0))
+                (ok (fx= (ac/arrow-validate w1 0 296 0 16 16 100 16 4096 4096) -8)))
+           (fuzz-batch-comp-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 9) mask) src d1 w1 meta)))
+        ((fx= kind 2)
+         (let* ((s2 (rng-next s1))
+                (lim (fxand (rng-mix s2) 7))
+                (ok (fx= (ac/arrow-validate d1 0 296 0 16 16 lim 16 4096 4096) -8)))
+           (fuzz-batch-comp-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 10) mask) src d1 wrk meta)))
+        ((fx= kind 3)
+         (let* ((s2 (rng-next s1))
+                (rows (fxand (rng-mix s2) 7))
+                ((w1 !u8-vec) (build-dict-into wrk nil rows 0))
+                ((m1 !i64-vec) (ac/arrow-validate-into w1 0 384 30 16 16 100 16 4096 4096 meta))
+                (ok (and (fx= (ac/arrow-meta-rc m1) 0) (fx= (i64-vec-ref m1 5) 0)
+                         (fx= (i64-vec-ref m1 6) 1) (fx= (i64-vec-ref m1 7) 0))))
+           (fuzz-batch-comp-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 11) mask) src d1 w1 m1)))
+        ((fx= kind 4)
+         (let* ((s2 (rng-next s1))
+                (miss (fx= (fxand (rng-mix s2) 1) 0))
+                ((w1 !u8-vec) (build-dict-into wrk miss 20 (if miss 0 1)))
+                (ok (fx= (ac/arrow-validate w1 0 384 0 16 16 10 16 4096 4096) -8)))
+           (fuzz-batch-comp-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 12) mask) src d1 w1 meta)))
+        (t
+         (let* ((s2 (rng-next s1))
+                (codec (fxand (rng-mix s2) 1))
+                (s3 (rng-next s2))
+                (bad-codec (fx+ 2 (fxand (rng-mix s3) 5)))
+                ((w1 !u8-vec) (build-comp-into d1 wrk codec 0))
+                (rc-ok (ac/arrow-validate w1 0 336 0 16 16 100 16 4096 4096))
+                (rc-no (ac/arrow-validate w1 0 336 4 16 16 100 16 4096 4096))
+                ((w2 !u8-vec) (build-comp-into d1 w1 bad-codec 0))
+                (rc-unk (ac/arrow-validate w2 0 336 0 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-ok 0) (fx= rc-no -9) (fx= rc-unk -9))))
+           (fuzz-batch-comp-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 13) mask) src d1 w2 meta)))))))
+
+;; Suite 3: Arrow IPC File format ARROW1 magic, Footer, and O(n) Block/Stream reconciliation (buckets 14..19).
+(def- fuzz-file-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                      (src !u8-vec) (dst !u8-vec) (wrk !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 6))
+           ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src 0 4 dst 0))
+           ((f1 !u8-vec) (build-v5-file-into d1 wrk)))
+      (cond
+        ((fx= kind 0)
+         (let* ((mag (ac/arrow-has-file-magic? f1 0 466))
+                ((m1 !i64-vec) (ac/arrow-validate-into f1 0 466 31 16 16 100 16 4096 4096 meta))
+                (ok (and mag (fx= (ac/arrow-meta-rc m1) 0) (fx= (i64-vec-ref m1 0) 1)
+                         (fx= (i64-vec-ref m1 1) 4) (fx= (i64-vec-ref m1 3) 1)
+                         (fx= (i64-vec-ref m1 4) 2) (fx= (i64-vec-ref m1 5) 1)
+                         (fx= (i64-vec-ref m1 7) 4) (fx= (i64-vec-ref m1 9) 466))))
+           (fuzz-file-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 14) mask) src d1 f1 m1)))
+        ((fx= kind 1)
+         (let* ((s2 (rng-next s1))
+                (subk (fxmod (rng-mix s2) 3))
+                ((f2 !u8-vec) (cond ((fx= subk 0) (u8-vec-set f1 6 1)) ((fx= subk 1) (u8-vec-set f1 465 50)) (t f1)))
+                (rc (if (fx= subk 2)
+                      (ac/arrow-validate d1 0 296 1 16 16 100 16 4096 4096)
+                      (ac/arrow-validate f2 0 466 0 16 16 100 16 4096 4096)))
+                (ok (fx= rc -2)))
+           (fuzz-file-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 15) mask) src d1 f2 meta)))
+        ((fx= kind 2)
+         (let* ((s2 (rng-next s1))
+                (subk (fxmod (rng-mix s2) 3))
+                ((f2 !u8-vec) (cond ((fx= subk 0) (w-le32 f1 456 2)) ((fx= subk 1) (w-le32 f1 456 450)) (t f1)))
+                (rc (ac/arrow-validate f2 0 466 0 16 16 100 16 (if (fx= subk 2) 100 4096) 4096))
+                (ok (fx= rc -3)))
+           (fuzz-file-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 16) mask) src d1 f2 meta)))
+        ((fx= kind 3)
+         (let* ((s2 (rng-next s1))
+                (subk (fxmod (rng-mix s2) 3))
+                ((f2 !u8-vec) (cond
+                                ((fx= subk 0) (w-le64 f1 432 0 0))
+                                ((fx= subk 1) (w-le64 f1 432 140 0))
+                                (t (w-le64 f1 448 16 0))))
+                (ok (fx= (ac/arrow-validate f2 0 466 0 16 16 100 16 4096 4096) -3)))
+           (fuzz-file-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 17) mask) src d1 f2 meta)))
+        ((fx= kind 4)
+         (let* ((s2 (rng-next s1))
+                (subk (fxmod (rng-mix s2) 2))
+                ((f2 !u8-vec) (if (fx= subk 0) (w-le32 f1 440 160) (w-le32 f1 456 2147483648)))
+                (ok (fx= (ac/arrow-validate f2 0 466 0 16 16 100 16 4096 4096) -3)))
+           (fuzz-file-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 18) mask) src d1 f2 meta)))
+        (t
+         (let* (((f2 !u8-vec) (w-le32 f1 136 148))
+                (ok (fx= (ac/arrow-validate f2 0 466 8 16 16 100 16 4096 4096) -4)))
+           (fuzz-file-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 19) mask) src d1 f2 meta)))))))
+
+;; Suite 4: Canonical encoder at non-zero wp & pay_off with 0xAA canaries,
+;; exact payload identity, zeroed padding, and untouched dst on -12 (buckets 20..23).
+(def- fuzz-encoder-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                         (src !u8-vec) (dst !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 4))
+           (s2 (rng-next s1))
+           (wp (fx+ 1 (fxmod (rng-mix s2) 31)))
+           (s3 (rng-next s2))
+           (poff (fx+ 1 (fxmod (rng-mix s3) 31)))
+           (s4 (rng-next s3))
+           (plen (if (fx= kind 1) 0 (fx+ 1 (fxmod (rng-mix s4) 63))))
+           ((src1 !u8-vec) (fill-rand-u8 src poff plen s4))
+           (s5 (rng-advance s4 plen))
+           (need (ac/arrow-encode-min-stream-size plen))
+           (dlen (u8-vec-len dst)))
+      (cond
+        ((or (fx= kind 0) (fx= kind 1))
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 dlen 170))
+                (chk (ac/arrow-encode-min-stream-check (u8-vec-len src1) poff plen dlen wp))
+                ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src1 poff plen d0 wp))
+                (pre-ok (all-u8-eq? d1 0 wp 170))
+                (post-ok (all-u8-eq? d1 (fx+ wp need) dlen 170))
+                (pay-ok (range-u8-eq? src1 poff d1 (fx+ wp 280) plen))
+                (pad-rem (fx- (fx- need 288) plen))
+                (pad-ok (all-u8-eq? d1 (fx+ (fx+ wp 280) plen) (fx+ (fx+ (fx+ wp 280) plen) pad-rem) 0))
+                ((m1 !i64-vec) (ac/arrow-validate-into d1 wp (fx+ wp need) 30 16 16 200 16 4096 4096 meta))
+                (ok (and (fx= chk 0) pre-ok post-ok pay-ok pad-ok
+                         (fx= (ac/arrow-meta-rc m1) 0) (fx= (i64-vec-ref m1 7) plen)
+                         (fx= (i64-vec-ref m1 9) need)))
+                (b (if (fx= kind 1) 21 20)))
+           (fuzz-encoder-loop (fx- rem 1) s5 (if ok fails (fx+ fails 1)) (if ok (bit-set mask b) mask) src1 d1 m1)))
+        ((fx= kind 2)
+         (let* ((s6 (rng-next s5))
+                (subk (fxmod (rng-mix s6) 3))
+                (bad-wp (if (fx= subk 0) (fx+ (fx- dlen need) 1) wp))
+                (bad-poff (if (fx= subk 1) (fx+ (u8-vec-len src1) 1) poff))
+                (bad-plen (if (fx= subk 2) -1 plen))
+                ((d0 !u8-vec) (fill-u8 dst 0 dlen 170))
+                (chk (ac/arrow-encode-min-stream-check (u8-vec-len src1) bad-poff bad-plen dlen bad-wp))
+                ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src1 bad-poff bad-plen d0 bad-wp))
+                (ok (and (fx= chk -12) (all-u8-eq? d1 0 dlen 170))))
+           (fuzz-encoder-loop (fx- rem 1) s6 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 22) mask) src1 d1 meta)))
+        (t
+         (let* ((enc (ac/arrow-encode-min-stream src1 poff plen))
+                (bad (ac/arrow-encode-min-stream src1 poff -1))
+                (ok (and (fx= (u8-vec-len enc) need) (fx= (u8-vec-len bad) 0)
+                         (ac/arrow-valid? enc 0 need 30 16 16 200 16 4096 4096))))
+           (fuzz-encoder-loop (fx- rem 1) s5 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 23) mask) src1 dst meta)))))))
+
+;; Suite 5: Invalid args (-1), short 0..9 meta clearing, MAX_FIXNUM caps,
+;; short 0..3 input (-2), arrow-err-msg, and arrow-valid? iff (buckets 24..29).
+(def- fuzz-args-caps-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                           (src !u8-vec) (dst !u8-vec) (wrk !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 6))
+           ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src 0 4 dst 0)))
+      (cond
+        ((fx= kind 0)
+         (let* ((s2 (rng-next s1))
+                (subk (fxmod (rng-mix s2) 4))
+                (rc (cond
+                      ((fx= subk 0) (ac/arrow-validate d1 -1 296 0 16 16 100 16 4096 4096))
+                      ((fx= subk 1) (ac/arrow-validate d1 0 296 32 16 16 100 16 4096 4096))
+                      ((fx= subk 2) (ac/arrow-validate d1 0 296 0 0 16 100 16 4096 4096))
+                      (t (ac/arrow-validate d1 0 296 0 16 16 -1 16 4096 4096))))
+                (ok (fx= rc -1)))
+           (fuzz-args-caps-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 24) mask) src d1 wrk meta)))
+        ((fx= kind 1)
+         (let* ((s2 (rng-next s1))
+                (mlen (fxmod (rng-mix s2) 10))
+                (s3 (rng-next s2))
+                (seedv (fx+ 1 (fxand (rng-mix s3) 255)))
+                ((sm0 !i64-vec) (fill-i64 (i64-vec-make mlen 0) 0 mlen seedv))
+                ((sm1 !i64-vec) (ac/arrow-validate-into d1 0 296 0 16 16 100 16 4096 4096 sm0))
+                (ok (and (fx= (i64-vec-len sm1) mlen) (fx= (ac/arrow-meta-rc sm1) -1)
+                         (all-i64-eq? sm1 0 mlen -1))))
+           (fuzz-args-caps-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 25) mask) src d1 wrk meta)))
+        ((fx= kind 2)
+         (let* ((maxfx 1152921504606846975)
+                ((f1 !u8-vec) (build-v5-file-into d1 wrk))
+                (rc-s (ac/arrow-validate d1 0 296 30 maxfx maxfx maxfx maxfx maxfx maxfx))
+                (rc-f (ac/arrow-validate f1 0 466 31 maxfx maxfx maxfx maxfx maxfx maxfx))
+                (ok (and (fx= rc-s 0) (fx= rc-f 0))))
+           (fuzz-args-caps-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 26) mask) src d1 f1 meta)))
+        ((fx= kind 3)
+         (let* ((s2 (rng-next s1))
+                (nshort (fxand (rng-mix s2) 3))
+                (ok (fx= (ac/arrow-validate d1 0 nshort 0 16 16 100 16 4096 4096) -2)))
+           (fuzz-args-caps-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 27) mask) src d1 wrk meta)))
+        ((fx= kind 4)
+         (let* ((s2 (rng-next s1))
+                (code (fx- (fxmod (rng-mix s2) 15) 13))
+                (ok (fx> (len (ac/arrow-err-msg code)) 0)))
+           (fuzz-args-caps-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 28) mask) src d1 wrk meta)))
+        (t
+         (let* ((s2 (rng-next s1))
+                (good (fx= (fxand (rng-mix s2) 1) 0))
+                (endv (if good 296 2))
+                (rc (ac/arrow-validate d1 0 endv 0 16 16 100 16 4096 4096))
+                (vp (ac/arrow-valid? d1 0 endv 0 16 16 100 16 4096 4096))
+                (ok (equal vp (fx>= rc 0))))
+           (fuzz-args-caps-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 29) mask) src d1 wrk meta)))))))
+
+;; Suite 6: Round-2 deep FlatBuffers/Arrow invariants: NUL strings & optional Field.name & required Schema.fields (30),
+;; natural scalar/vector alignment (31), Types 22..26 & SparseTensor rejection (32), valid & OOB Tensor (33),
+;; embedded File Schema/EOS mismatch (34), and Schema/Batch node/buffer/row-length consistency (35) (buckets 30..35).
+(def- fuzz-r2-invariants-loop ((rem i64) (s i64) (fails i64) (mask i64)
+                               (src !u8-vec) (dst !u8-vec) (wrk !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values s fails mask)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod (rng-mix s1) 6))
+           ((d1 !u8-vec) (ac/arrow-encode-min-stream-into src 0 4 dst 0)))
+      (cond
+        ((fx= kind 0)
+         ;; Bucket 30: non-NUL Field.name -> -5; omitted Field.name (slot 0 = 0) -> 0; omitted Schema.fields -> -7
+         (let* (((w1 !u8-vec) (u8-vec-set (copy-u8 d1 0 wrk 0 296) 109 65))
+                (rc-nonul (ac/arrow-validate w1 0 296 30 16 16 100 16 4096 4096))
+                ((w2 !u8-vec) (w-le16 (copy-u8 d1 0 w1 0 296) 80 0))
+                (rc-anon (ac/arrow-validate w2 0 296 30 16 16 100 16 4096 4096))
+                ((w3 !u8-vec) (w-le16 (copy-u8 d1 0 w2 0 296) 54 0))
+                (rc-noflds (ac/arrow-validate w3 0 296 30 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-nonul -5) (fx= rc-anon 0) (fx= rc-noflds -7))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 30) mask) src d1 w3 meta)))
+        ((fx= kind 1)
+         ;; Bucket 31: misaligned i16 field slot (foff = 5, odd) -> -5; misaligned 8B Block vector -> -5
+         (let* (((w1 !u8-vec) (w-le16 (copy-u8 d1 0 wrk 0 296) 16 5))
+                (rc-al1 (ac/arrow-validate w1 0 296 0 16 16 100 16 4096 4096))
+                ((f1 !u8-vec) (build-v5-file-into d1 w1))
+                ((f2 !u8-vec) (w-le32 (w-le32 f1 332 92) 424 1))
+                (rc-al2 (ac/arrow-validate f2 0 466 0 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-al1 -5) (fx= rc-al2 -5))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 31) mask) src d1 f2 meta)))
+        ((fx= kind 2)
+         ;; Bucket 32: genuine ListView<Bool> with one child, invalid type and unsupported SparseTensor.
+         (let* (((v !u8-vec) (w-le32 (fill-u8 (copy-u8 d1 0 wrk 0 128) 128 192 0) 4 184))
+                ((v !u8-vec) (w-le32 (u8-vec-set (w-le32 v 88 4294967256) 96 25) 104 40))
+                ((v !u8-vec) (w-le16 (w-le16 (w-le16 (w-le16 (w-le16 v 128 16) 130 20) 136 8) 138 12) 142 16))
+                ((v !u8-vec) (w-le32 (w-le32 (w-le16 (copy-u8 d1 76 v 152 12) 156 0) 144 1) 148 16))
+                ((w1 !u8-vec) (w-le32 (w-le32 (u8-vec-set (w-le32 v 164 12) 172 6) 176 4) 180 68))
+                (rc-t25 (ac/arrow-validate w1 0 192 30 16 16 100 16 4096 4096))
+                ((w2 !u8-vec) (u8-vec-set w1 96 27))
+                (rc-t27 (ac/arrow-validate w2 0 192 30 16 16 100 16 4096 4096))
+                ((w3 !u8-vec) (u8-vec-set (copy-u8 d1 0 w2 0 296) 158 5))
+                (rc-st (ac/arrow-validate w3 0 296 30 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-t25 0) (fx= rc-t27 -7) (fx= rc-st -6))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 32) mask) src d1 w3 meta)))
+        ((fx= kind 3)
+         ;; Bucket 33: Tensor (htype=4) valid data Buffer (<=8) -> 0; OOB data Buffer (16 > 8) -> -8
+         (let* ((s2 (rng-next s1))
+                (good-len (fx+ 1 (fxand (rng-mix s2) 7)))
+                (bad-len (fx+ 9 (fxand (rng-mix s2) 63)))
+                ((w1 !u8-vec) (build-tensor-into d1 wrk good-len))
+                (rc-ok (ac/arrow-validate w1 0 272 30 16 16 100 16 4096 4096))
+                ((w2 !u8-vec) (build-tensor-into d1 w1 bad-len))
+                (rc-oob (ac/arrow-validate w2 0 272 30 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-ok 0) (fx= rc-oob -8))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s2 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 33) mask) src d1 w2 meta)))
+        ((fx= kind 4)
+         ;; Bucket 34: Embedded File Schema field-name mismatch -> -3; missing EOS / trailing bytes -> -3
+         (let* (((f1 !u8-vec) (build-v5-file-into d1 wrk))
+                ((f2 !u8-vec) (u8-vec-set f1 116 99))
+                (rc-smis (ac/arrow-validate f2 0 466 31 16 16 100 16 4096 4096))
+                ((f3 !u8-vec) (w-le32 (build-v5-file-into d1 f2) 296 0))
+                (rc-noeos (ac/arrow-validate f3 0 466 31 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-smis -3) (fx= rc-noeos -4))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 34) mask) src d1 f3 meta)))
+        (t
+         ;; Bucket 35: Schema/Batch consistency: FieldNode[0].length != rows -> -8; 8B misaligned Buffer offset -> -8; wrong buffer count -> -8
+         (let* (((w1 !u8-vec) (w-le64 (copy-u8 d1 0 wrk 0 296) 224 5 0))
+                (rc-nlen (ac/arrow-validate w1 0 296 30 16 16 100 16 4096 4096))
+                ((w2 !u8-vec) (w-le64 (copy-u8 d1 0 w1 0 296) 264 4 0))
+                (rc-bal (ac/arrow-validate w2 0 296 30 16 16 100 16 4096 4096))
+                ((w3 !u8-vec) (w-le32 (copy-u8 d1 0 w2 0 296) 244 1))
+                (rc-bcnt (ac/arrow-validate w3 0 296 30 16 16 100 16 4096 4096))
+                (ok (and (fx= rc-nlen -8) (fx= rc-bal -8) (fx= rc-bcnt -8))))
+           (fuzz-r2-invariants-loop (fx- rem 1) s1 (if ok fails (fx+ fails 1)) (if ok (bit-set mask 35) mask) src d1 w3 meta)))))))
+
+;; 10,000-iteration raw random-byte robustness sweep confirming 0 traps and rc in -11..0.
+(def- raw-sweep-loop ((rem i64) (s i64) (fails i64) (raw !u8-vec) (meta !i64-vec)) -> i64
+  (if (fx<= rem 0)
+    fails
+    (let* ((s1 (rng-next s))
+           (n (fxmod (rng-mix s1) 385))
+           (s2 (rng-next s1))
+           (fl (fxand (rng-mix s2) 31))
+           ((r1 !u8-vec) (fill-rand-u8 raw 0 n s2))
+           (s3 (rng-advance s2 n))
+           ((m1 !i64-vec) (ac/arrow-validate-into r1 0 n fl 16 16 1000 32 4096 4096 meta))
+           (rc (ac/arrow-meta-rc m1))
+           (ok (and (fx>= rc -11) (fx<= rc 0))))
+      (raw-sweep-loop (fx- rem 1) s3 (if ok fails (fx+ fails 1)) r1 m1))))
+
+;; Total required scenario buckets across the 6 decorrelated fuzz suites.
+(def- required-fuzz-buckets () -> i64 36)
+
+;; Run all 6 property fuzz suites + raw random-byte sweep and fail closed on any violation or missed bucket.
+(def- run-fuzz-suite ((iters i64)) -> i64 !io
+  (let* ((q (fx/ iters 6))
+         (r (fxmod iters 6))
+         (n0 (fx+ q (if (fx> r 0) 1 0)))
+         (n1 (fx+ q (if (fx> r 1) 1 0)))
+         (n2 (fx+ q (if (fx> r 2) 1 0)))
+         (n3 (fx+ q (if (fx> r 3) 1 0)))
+         (n4 (fx+ q (if (fx> r 4) 1 0)))
+         (n5 q)
+         (req (required-fuzz-buckets)))
+    (bind ((s1 i64) (f1 i64) (m1 i64))
+        (fuzz-stream-loop n0 305419896 0 0 (u8-vec-make 128 0) (u8-vec-make 512 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+      (bind ((s2 i64) (f2 i64) (m2 i64))
+          (fuzz-batch-comp-loop n1 s1 f1 m1 (u8-vec-make 128 0) (u8-vec-make 512 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+        (bind ((s3 i64) (f3 i64) (m3 i64))
+            (fuzz-file-loop n2 s2 f2 m2 (u8-vec-make 128 0) (u8-vec-make 512 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+          (bind ((s4 i64) (f4 i64) (m4 i64))
+              (fuzz-encoder-loop n3 s3 f3 m3 (u8-vec-make 128 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+            (bind ((s5 i64) (f5 i64) (m5 i64))
+                (fuzz-args-caps-loop n4 s4 f4 m4 (u8-vec-make 128 0) (u8-vec-make 512 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+              (bind ((_s6 i64) (fails i64) (mask i64))
+                  (fuzz-r2-invariants-loop n5 s5 f5 m5 (u8-vec-make 128 0) (u8-vec-make 512 0) (u8-vec-make 512 0) (ac/arrow-meta-new))
+                (let* ((hits (popcount-bits mask 0 req 0))
+                       (raw-iters (if (fx< iters 1000) iters 10000))
+                       (raw-fails (raw-sweep-loop raw-iters 2271560481 0 (u8-vec-make 384 0) (ac/arrow-meta-new))))
+                  (cond
+                    ((or (fx> fails 0) (fx> raw-fails 0))
+                     (progn
+                       (print-err (cat "[FAIL] arrow_ipc_checked fuzzer: " (str fails) " property violations, "
+                                       (str raw-fails) " raw-sweep violations (" (str hits) "/" (str req)
+                                       " scenario buckets hit)"))
+                       1))
+                    ((and (fx>= iters 1000) (fx< hits req))
+                     (progn
+                       (print-err (cat "[FAIL] arrow_ipc_checked fuzzer: only " (str hits) "/" (str req)
+                                       " scenario buckets hit across " (str iters) " iterations"))
+                       1))
+                    (t
+                     (progn
+                       (print (cat "[PASS] arrow_ipc_checked property fuzzer: " (str iters) " iterations, "
+                                   (str hits) "/" (str req) " scenario buckets hit, 0 violations; "
+                                   (str raw-iters) " raw random-byte sweeps, 0 traps"))
+                       0))))))))))))
+
+;; ============================================================================
+;; 4. 122 Real-Production Semantic Mutants Across All 40/40 Public Theorems
+;; ============================================================================
+
+;; Expected size of the real-production semantic mutant catalog.
+(def- expected-mutant-count () -> i64 122)
+
+;; Expected number of distinct public theorems pinned in ArrowIpcCheckedProof.lean.
+(def- expected-public-theorem-count () -> i64 40)
+
+;; Mutants m001..m025 covering bounds/flags, LE codecs, meta clearing, args/MAX_FIXNUM, magic, and FB table verify.
+(def- arrow-mutants-a () -> (list (list str))
+  (list
+    (list "m001" "arrow_ipc_checked.aln" "arrow_bounds_flags_and_err_msg_universal"
+          "(<= pos end) (<= end n)"
+          "(< pos end) (<= end n)")
+    (list "m002" "arrow_ipc_checked.aln" "arrow_bounds_flags_and_err_msg_universal"
+          "(<= flags 31))"
+          "(<= flags 30))")
+    (list "m003" "arrow_ipc_checked.aln" "arrow_bounds_flags_and_err_msg_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 10 0)")
+    (list "m004" "arrow_ipc_checked.aln" "arrow_bounds_flags_and_err_msg_universal"
+          "(* (div-pos (+ n 7) 8) 8)"
+          "(* (div-pos (+ n 6) 8) 8)")
+    (list "m005" "arrow_ipc_checked.aln" "arrow_bounds_flags_and_err_msg_universal"
+          "(-12 \"encoder invalid arguments or destination buffer too small\")"
+          "(-12 \"\")")
+    (list "m006" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(23 16) (24 16)" "(23 8) (24 16)")
+    (list "m007" "arrow_ipc_checked.aln" "arrow_le_codec_and_get_put_universal"
+          "(if (>= u 32768) (- u 65536) u)"
+          "(if (>= u 32768) (- u 32767) u)")
+    (list "m008" "arrow_ipc_checked.aln" "arrow_le_codec_and_get_put_universal"
+          "(if (>= u 2147483648) (- u 4294967296) u)"
+          "(if (>= u 2147483648) (- u 2147483647) u)")
+    (list "m009" "arrow_ipc_checked.aln" "arrow_le_codec_and_get_put_universal"
+          "(if (>= hi 268435456) -1 (+ (* hi 4294967296) lo))"
+          "(if (>= hi 268435455) -1 (+ (* hi 4294967296) lo))")
+    (list "m010" "arrow_ipc_checked.aln" "arrow_field_shape_witnesses"
+          "(= (fb-get-u8 buf base mend key 1 0) 0)" "t")
+    (list "m011" "arrow_ipc_checked.aln" "arrow_clear_short_meta_and_meta_fail_universal"
+          "(clear-short-meta-loop meta 0 n)"
+          "(clear-short-meta-loop meta 1 n)")
+    (list "m012" "arrow_ipc_checked.aln" "arrow_clear_short_meta_and_meta_fail_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(put-i64 meta 0 err)")
+    (list "m013" "arrow_ipc_checked.aln" "arrow_validate_args_short_meta_and_max_fixnum_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((<= (i64-vec-len meta) 10) (clear-short-meta meta))")
+    (list "m014" "arrow_ipc_checked.aln" "arrow_validate_args_short_meta_and_max_fixnum_universal"
+          "(<= max-messages 0) (<= max-fields 0)"
+          "(< max-messages 0) (<= max-fields 0)")
+    (list "m015" "arrow_ipc_checked.aln" "arrow_validate_args_short_meta_and_max_fixnum_universal"
+          "(<= max-fields 0) (< max-rows 0)"
+          "(< max-fields 0) (< max-rows 0)")
+    (list "m016" "arrow_ipc_checked.aln" "arrow_validate_args_short_meta_and_max_fixnum_universal"
+          "(< max-rows 0) (<= max-nodes 0)"
+          "(<= max-rows 0) (<= max-nodes 0)")
+    (list "m017" "arrow_ipc_checked.aln" "arrow_field_shape_witnesses"
+          "(>= (fb-get-i32 buf base mend it 0 0) 16)" "(>= (fb-get-i32 buf base mend it 0 0) 8)")
+    (list "m018" "arrow_ipc_checked.aln" "arrow_validate_args_short_meta_and_max_fixnum_universal"
+          "(<= max-meta-bytes 0) (< max-body-bytes 0))"
+          "(< max-meta-bytes 0) (< max-body-bytes 0))")
+    (list "m019" "arrow_ipc_checked.aln" "arrow_file_magic_and_short_input_universal"
+          "(>= (- end pos) 8)\n         (match-arrow1? buf pos)"
+          "(>= (- end pos) 9)\n         (match-arrow1? buf pos)")
+    (list "m020" "arrow_ipc_checked.aln" "arrow_file_magic_and_short_input_universal"
+          "(match-arrow1? buf pos)\n         (= (get-u8 buf (+ pos 6)) 0)"
+          "(match-arrow1? buf pos)\n         (= (get-u8 buf (+ pos 6)) 1)")
+    (list "m021" "arrow_ipc_checked.aln" "arrow_file_magic_and_short_input_universal"
+          "((< (- end pos) 4) (meta-fail meta -2))"
+          "((< (- end pos) 3) (meta-fail meta -2))")
+    (list "m022" "arrow_ipc_checked.aln" "arrow_file_magic_and_short_input_universal"
+          "((flag-set? flags 1) (meta-fail meta -2))"
+          "((flag-set? flags 1) (meta-fail meta -3))")
+    (list "m023" "arrow_ipc_checked.aln" "arrow_field_shape_witnesses"
+          "(= (fb-get-u8 buf base mend it 1 0) 1)" "t")
+    (list "m024" "arrow_ipc_checked.aln" "arrow_field_shape_witnesses"
+          "(= (fb-get-u8 buf base mend ft 1 0) 0)" "t")
+    (list "m025" "arrow_ipc_checked.aln" "arrow_fb_verify_table_and_root_soundness_universal"
+          "(and (< vt (+ table-off tlen)) (< table-off (+ vt vtlen))))"
+          "(or (< vt (+ table-off tlen)) (< table-off (+ vt vtlen))))")))
+
+;; Mutants m026..m050 covering deep FB alignment/NUL strings, FB getters/KV, version, Field/Type/Dict/Schema, and Struct16.
+(def- arrow-mutants-b () -> (list (list str))
+  (list
+    (list "m026" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "(and legacy (or (= tt 14) (= tt 22)))" "(and legacy (= tt 22))")
+    (list "m027" "arrow_ipc_checked.aln" "arrow_fb_verify_table_and_root_soundness_universal"
+          "(< vt (+ base 4))"
+          "(< vt base)")
+    (list "m028" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "(if (and legacy (or (= tt 14) (= tt 22))) 1 0)" "(if (and legacy (= tt 14)) 1 0)")
+    (list "m029" "arrow_ipc_checked.aln" "arrow_fb_field_ref_subtable_vector_string_universal"
+          "(not (aligned-to? (- (+ table-off foff) base) falign)))"
+          "nil)")
+    (list "m030" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(19 3) (20 3)" "(19 2) (20 3)")
+    (list "m031" "arrow_ipc_checked.aln" "arrow_shared_dictionary_witnesses"
+          "(= (fb-get-u8 buf sb se sd 2 0) (fb-get-u8 buf fb fe fd 2 0))" "t")
+    (list "m032" "arrow_ipc_checked.aln" "arrow_tensor_boundary_witnesses"
+          "(if (< stride 0) -2" "(if (< stride 0) -1")
+    (list "m033" "arrow_ipc_checked.aln" "arrow_fb_field_ref_subtable_vector_string_universal"
+          "(and (< slen room) (= (get-u8 buf (+ (+ str-off 4) slen)) 0)))))"
+          "(<= slen room))))")
+    (list "m034" "arrow_ipc_checked.aln" "arrow_tensor_boundary_witnesses"
+          "(<= bytes limit)" "t")
+    (list "m035" "arrow_ipc_checked.aln" "arrow_fb_getters_and_kv_universal"
+          "((= fp 0) dflt) ((< fp 0) -99999)"
+          "((= fp 0) dflt) ((< fp 0) -5)")
+    (list "m036" "arrow_ipc_checked.aln" "arrow_tensor_boundary_witnesses"
+          "((= extent -2) -2)" "(nil -2)")
+    (list "m037" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "-1 (* n sz)" "-1 n")
+    (list "m038" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "(or (= tt 13) (and (= tt 14)" "(or nil (and (= tt 14)")
+    (list "m039" "arrow_ipc_checked.aln" "arrow_check_version_universal"
+          "((or (< ver 0) (> ver 4)) -6)"
+          "((or (< ver -1) (> ver 4)) -6)")
+    (list "m040" "arrow_ipc_checked.aln" "arrow_check_version_universal"
+          "(> ver 4)) -6)"
+          "(> ver 5)) -6)")
+    (list "m041" "arrow_ipc_checked.aln" "arrow_check_version_universal"
+          "((and (flag-set? flags 2) (not (= ver 4))) -6)"
+          "((and (flag-set? flags 2) (< ver 3)) -6)")
+    (list "m042" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "((not (or (= bw 8) (= bw 16) (= bw 32) (= bw 64))) -7)"
+          "((not (or (= bw 8) (= bw 16) (= bw 32) (= bw 64) (= bw 128))) -7)")
+    (list "m043" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "(else (if (and (>= tt 1) (<= tt 26)) 0 -7))"
+          "(else (if (and (>= tt 1) (<= tt 21)) 0 -7))")
+    (list "m044" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "(and (= tt 14) (= (fb-get-i16 buf sb se tbl 0 0) 0))" "nil")
+    (list "m045" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "((and (> name-off 0) (not (fb-string-ok? buf base meta-end name-off))) (meta-fail meta -5))"
+          "((and (> name-off 0) (not (fb-string-ok? buf base meta-end name-off))) (meta-fail meta -7))")
+    (list "m046" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "((> (get-i64 m1 8) 0) (meta-fail m1 -10))"
+          "((> (get-i64 m1 8) 0) m1)")
+    (list "m047" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "((= fv 0) (meta-fail meta -7))"
+          "((= fv 0) meta)")
+    (list "m048" "arrow_ipc_checked.aln" "arrow_accounting_universal"
+          "(merge-buf-mode bm (type-buf-mode tt))"
+          "bm")
+    (list "m049" "arrow_ipc_checked.aln" "arrow_validate_field_type_dict_and_schema_universal"
+          "((> fcnt fcap) (meta-fail meta -10))"
+          "((> fcnt fcap) (meta-fail meta -7))")
+    (list "m050" "arrow_ipc_checked.aln" "arrow_validate_struct16_nodes_buffers_universal"
+          "((or (not (= (mod a 8) 0)) (> a body-len) (> b (- body-len a))) -8)"
+          "((or (> a body-len) (> b (- body-len a))) -8)")))
+
+;; Mutants m051..m075 covering Struct16/nodes/buffers, compression, RecordBatch/DictBatch, Tensor, and File guards/reconciliation.
+(def- arrow-mutants-c () -> (list (list str))
+  (list
+    (list "m051" "arrow_ipc_checked.aln" "arrow_validate_struct16_nodes_buffers_universal"
+          "((not is-buf) (if (> b a) -8 0))"
+          "((not is-buf) (if (>= b a) -8 0))")
+    (list "m052" "arrow_ipc_checked.aln" "arrow_validate_struct16_nodes_buffers_universal"
+          "(if (> b a) -8 0))"
+          "(if (> b (+ a 1)) -8 0))")
+    (list "m053" "arrow_ipc_checked.aln" "arrow_validate_struct16_nodes_buffers_universal"
+          "((or (< a 0) (< b 0)) -8)"
+          "((< a 0) -8)")
+    (list "m054" "arrow_ipc_checked.aln" "arrow_nested_lengths_and_legacy"
+          "(if (and (> n 0) (= runs 0)) -1 runs)" "0")
+    (list "m055" "arrow_ipc_checked.aln" "arrow_validate_compression_universal"
+          "((flag-set? flags 4) -9)"
+          "((flag-set? flags 4) 0)")
+    (list "m056" "arrow_ipc_checked.aln" "arrow_validate_compression_universal"
+          "((or (> codec 1) (not (= method 0))) -9)"
+          "((or (>= codec 0) (not (= method 0))) -9)")
+    (list "m057" "arrow_ipc_checked.aln" "arrow_shared_dictionary_witnesses"
+          "(or (= required seen) (and (= seen 0) (= (get-i64 meta 5) 0)))" "(= required seen)")
+    (list "m058" "arrow_ipc_checked.aln" "arrow_validate_record_batch_and_dict_batch_universal"
+          "((and (not is-dict) (not (= (fxand req-dmask seen-dmask) req-dmask))) (meta-fail meta -8))"
+          "((and (not is-dict) nil) (meta-fail meta -8))")
+    (list "m059" "arrow_ipc_checked.aln" "arrow_validate_record_batch_and_dict_batch_universal"
+          "((and (not is-dict) (> rows (- max-rows cur-rows))) (meta-fail meta -8))"
+          "((and (not is-dict) (> rows max-rows)) (meta-fail meta -8))")
+    (list "m060" "arrow_ipc_checked.aln" "arrow_validate_record_batch_and_dict_batch_universal"
+          "((and (not is-dict) (not (= ncnt exp-nodes))) (meta-fail meta -8))"
+          "((and (not is-dict) (= ncnt exp-nodes)) (meta-fail meta -8))")
+    (list "m061" "arrow_ipc_checked.aln" "arrow_validate_record_batch_and_dict_batch_universal"
+          "((= buf-mode 1) (and (>= bcnt exp-bufs) (= vbc-sum (- bcnt exp-bufs))))"
+          "((= buf-mode 1) (= bcnt exp-bufs))")
+    (list "m062" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(<= n (div-pos (storage-bytes buf (+ bp 24) body) w))" "t")
+    (list "m063" "arrow_ipc_checked.aln" "arrow_shared_dictionary_witnesses"
+          "(not (= tt (fb-get-u8 buf sb se b 2 0)))" "nil")
+    (list "m064" "arrow_ipc_checked.aln" "arrow_parameter_checks_universal"
+          "(128 38) (256 76)"
+          "(128 39) (256 76)")
+    (list "m065" "arrow_ipc_checked.aln" "arrow_validate_tensor_universal"
+          "((and (> stcnt 0) (not (= stcnt scnt))) -8)"
+          "((and (> stcnt 0) (<= stcnt scnt)) -8)")
+    (list "m066" "arrow_ipc_checked.aln" "arrow_validate_tensor_universal"
+          "(t (validate-struct16-at buf data-fp body-len t))"
+          "(t 0)")
+    (list "m067" "arrow_ipc_checked.aln" "arrow_parameter_checks_universal"
+          "(256 76) (else 0)"
+          "(256 75) (else 0)")
+    (list "m068" "arrow_ipc_checked.aln" "arrow_schema_reconcile_universal"
+          "(not (= snu fnu))"
+          "nil")
+    (list "m069" "arrow_ipc_checked.aln" "arrow_validate_file_header_and_footer_guards_universal"
+          "(not (match-arrow1? buf (- end 6))))"
+          "nil)")
+    (list "m070" "arrow_ipc_checked.aln" "arrow_schema_reconcile_universal"
+          "(not (= sdi fdi))"
+          "nil")
+    (list "m071" "arrow_ipc_checked.aln" "arrow_accounting_universal"
+          "(26 3)"
+          "(26 2)")
+    (list "m072" "arrow_ipc_checked.aln" "arrow_validate_file_header_and_footer_guards_universal"
+          "(> flen (- avail 18)) (> flen max-meta-bytes))\n             (meta-fail meta -3)"
+          "(> flen (- avail 18)) nil)\n             (meta-fail meta -3)")
+    (list "m073" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(>= (storage-bytes buf (+ p 8) body) n)" "t")
+    (list "m074" "arrow_ipc_checked.aln" "arrow_shared_dictionary_witnesses"
+          "(match-type-data buf sb se (fb-subtable buf sb se a 3) sb se (fb-subtable buf sb se b 3) tt budget)" "budget")
+    (list "m075" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(<= n (div-pos (storage-bytes buf (+ bp 40) body) w))" "t")))
+
+;; Mutants m076..m100 covering File reconciliation, stream prefix/step/loop, encoder universal theorems, and all 4 concrete witnesses.
+(def- arrow-mutants-d () -> (list (list str))
+  (list
+    (list "m076" "arrow_ipc_checked.aln" "arrow_file_blocks_monotonic_and_reconcile_universal"
+          "(if (and (= (+ cur pre) foff) (= di dcnt) (= bi bcnt)) (finish-file-dicts req-dmask seen-dmask meta) (meta-fail meta -3))"
+          "(if (and (= di dcnt) (= bi bcnt)) (finish-file-dicts req-dmask seen-dmask meta) (meta-fail meta -3))")
+    (list "m077" "arrow_ipc_checked.aln" "arrow_physical_minima"
+          "(< n (div-pos (storage-bytes buf (+ bp 24) body) (if (>= tt 19) 8 4)))"
+          "(<= n (div-pos (storage-bytes buf (+ bp 24) body) (if (>= tt 19) 8 4)))")
+    (list "m078" "arrow_ipc_checked.aln" "arrow_parse_stream_prefix_universal"
+          "((and cont (< (- end cur) 8)) -4)"
+          "((and cont (< (- end cur) 6)) -4)")
+    (list "m079" "arrow_ipc_checked.aln" "arrow_parse_stream_prefix_universal"
+          "((and (not cont) (flag-set? flags 8)) -4)"
+          "((and (not cont) (flag-set? flags 8)) -2)")
+    (list "m080" "arrow_ipc_checked.aln" "arrow_parse_stream_prefix_universal"
+          "(> mlen (- (- end cur) pre)) (not (= (mod (+ pre mlen) 8) 0)))"
+          "(> mlen (- (- end cur) pre)) nil)")
+    (list "m081" "arrow_ipc_checked.aln" "arrow_validate_record_batch_and_dict_batch_universal"
+          "(+ cur-rows rows)"
+          "rows")
+    (list "m082" "arrow_ipc_checked.aln" "arrow_step_stream_msg_and_schema_msg_universal"
+          "((> blen (- max-body-bytes cur-body)) (meta-fail meta -11))\n            ((= htype 1) (meta-fail meta -7))\n            ((= htype 2)\n             (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 6 (+ cur-dicts 1)) 8 (+ cur-body blen))))"
+          "((> blen max-body-bytes) (meta-fail meta -11))\n            ((= htype 1) (meta-fail meta -7))\n            ((= htype 2)\n             (let (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 4 (+ mcnt 1)) 6 (+ cur-dicts 1)) 8 (+ cur-body blen))))")
+    (list "m083" "arrow_ipc_checked.aln" "arrow_step_stream_msg_and_schema_msg_universal"
+          "((or (< htype 1) (> htype 4) (= htbl 0)) (meta-fail meta -6))\n            ((or (< blen 0) (not (= (mod blen 8) 0)) (> blen rem-after-meta))"
+          "((or (< htype 1) (> htype 5) (= htbl 0)) (meta-fail meta -6))\n            ((or (< blen 0) (not (= (mod blen 8) 0)) (> blen rem-after-meta))")
+    (list "m084" "arrow_ipc_checked.aln" "arrow_field_shape_witnesses"
+          "(<= (get-le32 buf p) 127)" "(<= (get-le32 buf p) 255)")
+    (list "m085" "arrow_ipc_checked.aln" "arrow_step_stream_msg_and_schema_msg_universal"
+          "((or (< blen 0) (not (= (mod blen 8) 0)) (> blen rem-after-meta)) (meta-fail meta -4))"
+          "((or (< blen 0) (> blen rem-after-meta)) (meta-fail meta -4))")
+    (list "m086" "arrow_ipc_checked.aln" "arrow_scan_stream_loop_and_dispatch_universal"
+          "((and (>= (- end pos) 6) (match-arrow1? buf pos))"
+          "((and (>= (- end pos) 8) (match-arrow1? buf pos))")
+    (list "m087" "arrow_ipc_checked.aln" "arrow_scan_stream_loop_and_dispatch_universal"
+          "(if (= mlen 0)\n               (meta-fail meta -7)"
+          "(if (= mlen 0)\n               (meta-fail meta -4)")
+    (list "m088" "arrow_ipc_checked.aln" "arrow_encode_size_and_preflight_universal"
+          "(+ 288 (pad8 pay-len))"
+          "(+ 280 (pad8 pay-len))")
+    (list "m089" "arrow_ipc_checked.aln" "arrow_encode_size_and_preflight_universal"
+          "(> pay-len 67108864)"
+          "(>= pay-len 67108864)")
+    (list "m090" "arrow_ipc_checked.aln" "arrow_encode_size_and_preflight_universal"
+          "(> need (- dst-len wp)))"
+          "(> need dst-len))")
+    (list "m091" "arrow_ipc_checked.aln" "arrow_encode_min_stream_into_fail_untouched_universal"
+          "(< (arrow-encode-min-stream-check (u8-vec-len src) pay-off pay-len (u8-vec-len dst) wp) 0))\n      dst"
+          "(< (arrow-encode-min-stream-check (u8-vec-len src) pay-off pay-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
+    (list "m092" "arrow_ipc_checked.aln" "arrow_encode_min_stream_into_canary_and_framing_universal"
+          "(put-le32 (put-le32 d4 eos-off 4294967295) (+ eos-off 4) 0)"
+          "(put-le32 (put-le32 d4 eos-off 0) (+ eos-off 4) 0)")
+    (list "m093" "arrow_ipc_checked.aln" "arrow_encode_min_stream_into_canary_and_framing_universal"
+          "(zero-range-loop dst wp 0 128 128)"
+          "(zero-range-loop dst (- wp 1) 0 128 128)")
+    (list "m094" "arrow_ipc_checked.aln" "arrow_encode_min_stream_into_payload_identity_universal"
+          "(copy-range-loop src pay-off d2 (+ wp 280) 0 pay-len pay-len)"
+          "(copy-range-loop src 0 d2 (+ wp 280) 0 pay-len pay-len)")
+    (list "m095" "arrow_ipc_checked.aln" "arrow_encode_min_stream_into_payload_identity_universal"
+          "(if (<= pad-rem 0) d3 (zero-range-loop d3 (+ (+ wp 280) pay-len) 0 pad-rem pad-rem))"
+          "d3")
+    (list "m096" "arrow_ipc_checked.aln" "witness_valid_v5_stream_end_to_end"
+          "(put-i64 (put-i64 meta 0 0) 9 (- (+ cur pre) pos))"
+          "(put-i64 (put-i64 meta 0 0) 9 (- cur pos))")
+    (list "m097" "arrow_ipc_checked.aln" "witness_valid_v5_file_end_to_end"
+          "(put-i64 (put-i64 m2 0 1) 9 avail)"
+          "(put-i64 (put-i64 m2 0 0) 9 avail)")
+    (list "m098" "arrow_ipc_checked.aln" "witness_valid_v5_file_end_to_end"
+          "(put-i64 m2 0 1) 9 avail)"
+          "(put-i64 m2 0 1) 9 (- avail 6))")
+    (list "m099" "arrow_ipc_checked.aln" "witness_all_error_codes_neg1_to_neg12_end_to_end"
+          "((>= (get-i64 meta 4) max-messages) (meta-fail meta -10))\n               (t\n                (let* ((base (+ cur pre))\n                       (mend (+ base mlen))\n                       (prev-body (get-i64 meta 8))\n                       ((m1 !i64-vec) (step-stream-msg"
+          "((> (get-i64 meta 4) max-messages) (meta-fail meta -10))\n               (t\n                (let* ((base (+ cur pre))\n                       (mend (+ base mlen))\n                       (prev-body (get-i64 meta 8))\n                       ((m1 !i64-vec) (step-stream-msg")
+    (list "m100" "arrow_ipc_checked.aln" "witness_encode_nonzero_off_wp_canary_roundtrip_end_to_end"
+          "((d0 !u8-vec) (zero-range-loop dst wp 0 128 128))"
+          "((d0 !u8-vec) (zero-range-loop dst wp 0 108 108))")))
+
+;; Boundary mutants require both a named runtime assertion and a pinned proof rejection.
+(def- boundary-mutants () -> (list (list str))
+  (let ((file "arrow_ipc_checked.aln") (prefix "arrow_compressed_prefix_boundaries")
+        (walk "arrow_optional_frame_walk") (shape "arrow_nested_schema_boundaries")
+        (dict "arrow_dictionary_defaults_and_eof") (bits "arrow_bitmap_and_dense_offsets"))
+    (list
+      (list "m101" file prefix "(if (and (> u 0) (= len 8)) -1 u)" "u" "prefix-only-zstd")
+      (list "m102" file prefix "(and (> u 0) (= len 8))" "(and (>= u 0) (= len 8))" "empty-utf8-zero-prefix")
+      (list "m103" file prefix "((< len 8) -1)" "((< len 7) -1)" "seven-byte-frame")
+      (list "m104" file prefix "(= (get-le32 buf (+ p 4)) 4294967295)" "t" "unsigned-low-word")
+      (list "m105" file walk "(not (frames-ok? buf (+ bv 12) body buffers))" "nil" "empty-utf8-second-frame")
+      (list "m106" file walk "(frames-ok? buf (+ lp 16) body (- rem 1))"
+            "(frames-ok? buf lp body (- rem 1))" "empty-utf8-second-frame")
+      (list "m107" file shape "(and (> n 0) (= runs 0))" "(and (> n 1) (= runs 0))" "one-row-no-runs")
+      (list "m108" file shape "(> n 0) (= runs 0)" "t (= runs 0)" "empty-no-runs")
+      (list "m109" file shape "(= (fb-subtable buf base mend ft 4) 0)" "t" "dictionary-ends")
+      (list "m110" file shape "(and (> ft 0) (= (fb-get-u8 buf base mend ft 1 0) 0)"
+            "(and (> ft 0) (or (= tt 17) (= (fb-get-u8 buf base mend ft 1 0) 0))" "map-nullable-entries")
+      (list "m111" file shape "(= (fb-vector-len buf base mend v 4 4) 2)"
+            "(>= (fb-vector-len buf base mend v 4 4) 2)" "map-three-children")
+      (list "m112" file shape "(<= n 128)" "(< n 128)" "implicit-union-128")
+      (list "m113" file shape "(if (= ids 0) (<= n 128)" "(if (= ids 0) (<= n 129)" "implicit-union-129")
+      (list "m114" file dict "(= cur foff) (= di dcnt) (= bi bcnt)) (finish-file-dicts req-dmask seen-dmask meta)"
+            "(= cur foff) (= di dcnt) (= bi bcnt)) meta" "partial-file-eof")
+      (list "m115" file dict "((= ix 0) 4)" "((= ix 0) 8)" "default-index-stream")
+      (list "m116" file dict "(if (= a 0) 32" "(if (= a 0) 16" "default-index-embedded")
+      (list "m117" file dict "(if (= b 0) 32" "(if (= b 0) 16" "default-index-footer")
+      (list "m118" file dict "(if (= a 0) 1 (fb-get-u8" "(if (= a 0) 0 (fb-get-u8" "default-index-embedded")
+      (list "m119" file dict "(if (= b 0) 1 (fb-get-u8" "(if (= b 0) 0 (fb-get-u8" "default-index-footer")
+      (list "m120" file bits "(if (= (mod n 8) 0) 0 1)" "1" "exact-validity-byte")
+      (list "m121" file bits "(>= (storage-bytes buf (+ bp 24) body) bits)" "t" "short-bool-data")
+      (list "m122" file bits "(>= (div-pos (storage-bytes buf (+ p 24) body) 4) n)" "t" "short-dense-offsets"))))
+
+;; Full real-production mutant catalog.
+(def- arrow-mutants () -> (list (list str))
+  (append (boundary-mutants) (append (arrow-mutants-a) (append (arrow-mutants-b) (append (arrow-mutants-c) (arrow-mutants-d))))))
+
+;; Return first duplicate mutant ID in catalog, or "" if all IDs are unique.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Return ID of first mutant with a duplicate needle, or "" if all needles are unique.
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (id (car m))
+           (needle (nth 3 m)))
+      (if (not (null (get seen needle))) id (find-dup-needle (cdr ms) (put seen needle t))))))
+
+;; Count distinct public theorem targets pinned across the mutant catalog.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return first mutant target theorem missing from the indexed proof file, or "" if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Validate catalog size, target coverage, ID/needle uniqueness, and theorem existence before running Lean.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (tcnt (count-unique-targets ms (make-map) 0))
+        (texp (expected-public-theorem-count))
+        (dup-id (find-dup-id ms (make-map)))
+        (dup-ndl (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= tcnt texp))
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: expected " (str texp)
+                              " unique public theorems, found " (str tcnt))) nil))
+      ((fx> (len dup-id) 0)
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: duplicate mutant id " dup-id)) nil))
+      ((fx> (len dup-ndl) 0)
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: duplicate needle in mutant " dup-ndl)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] arrow_ipc mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI (Streaming Progress)
+;; ============================================================================
+
+;; Parse `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel worker count into `[1, 2]`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `ARROW_IPC_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "ARROW_IPC_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Parse `--fuzz-iters <N>` CLI argument (default 500000, minimum 6).
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 6) 6 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+;; True iff CLI argument list contains exact flag string.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated ArrowIpcCheckedExtracted.olean
+;; and verify ArrowIpcCheckedProof.lean compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "ArrowIpcCheckedExtracted.olean")
+                                  "bench/verify/arrow_ipc_checked/ArrowIpcCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated ArrowIpcCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/arrow_ipc_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "arrow_ipc_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories and return count of setup failures.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Resolve the mutant before the standard library. A build failure, timeout or
+;; different failing assertion is not evidence for the named boundary case.
+(def- check-runtime-kills ((dir str) (alien str) (ms (list (list str)))) -> i64 (!io !fs !exec !try)
+  (if (null ms) 0
+    (let* ((m (car ms)) (id (car m)) (name (nth 5 m))
+           (mlib (sh/path-join (sh/path-join dir id) "lib"))
+           (r (sh/exec-cmd (list "timeout" "120" alien "--lib-dir" mlib "--lib-dir" "lib"
+                                 "--file" "tests/stdlib/checked/arrow_ipc_checked_test.aln" "--strict-types" "--caps" "none"
+                                 "--run" "boundary-regressions") ""))
+           (diag (cat (at r 1) "\n" (at r 2)))
+           (hit (and (fx= (at r 0) 1) (s/contains diag (cat "LispError: FAIL " name ": got="))
+                     (not (diag-has-resource-exhaustion? diag)))))
+      (progn
+        (if hit (print (cat "[PASS] runtime " id " rejected by " name " (rc=1)"))
+          (print-err (cat "[FAIL] runtime " id " expected " name ": " diag)))
+        (fx+ (if hit 0 1) (check-runtime-kills dir alien (cdr ms)))))))
+
+;; Take up to n elements from list xs.
+(def- take-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Drop up to n elements from list xs.
+(def- drop-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "arrow_ipc_checked.aln"))
+           (expanded (sh/path-join mdir "ArrowIpcCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "ArrowIpcCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "ArrowIpcCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "ArrowIpcCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 360)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Loop over parallel results asserting every job exited with rc == 0.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+;; Assert result count == expected-n and every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking genuinely (never via timeout/heartbeat/OOM)
+;; specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (rc (at r 1))
+           (diag (cat (at r 2) "\n" (at r 3)))
+           (hit (and (equal label (at r 0)) (direct-kill? rc diag (cat proof-file ":") (car span) (cdr span)))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= rc 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not (fx= rc 1))
+           (progn (print-err (cat "[FAIL] mutant " label " abnormal exit (rc="
+                                  (str rc) ") -- NOT a valid kill: " diag)) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected, rc=1)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+;; Assert proof-phase result count matches batch size and verify all kills in the batch.
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != batch size " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Run a phase in streamed batches so progress is visible continuously on long parallel runs.
+(def- run-rc0-batches ((phase i64) (phase-name str) (dir str) (base-dir str) (alien str)
+                       (alien-lean str) (lean-bin str) (roots str) (proof-file str)
+                       (jobs i64) (bsize i64) (done i64) (total i64) (rem-ms (list (list str)))) -> i64 (!io !fs !exec !actors !try)
+  (if (null rem-ms)
+    0
+    (let* ((batch (take-n rem-ms bsize))
+           (bn (length batch))
+           (rs (sh/run-parallel jobs (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+           (bf (check-all-rc0 phase-name bn rs))
+           (done1 (fx+ done bn)))
+      (progn
+        (print (cat "[INFO] " phase-name ": " (str done1) "/" (str total) " complete (batch failures=" (str bf) ")"))
+        (if (fx> bf 0)
+          bf
+          (run-rc0-batches phase phase-name dir base-dir alien alien-lean lean-bin roots proof-file
+                           jobs bsize done1 total (drop-n rem-ms bsize)))))))
+
+;; Run proof-kill phase in streamed batches so every batch prints live progress.
+(def- run-proof-batches ((dir str) (base-dir str) (alien str) (alien-lean str) (lean-bin str)
+                         (roots str) (proof-file str) (thm-idx (map str (pair i64 i64)))
+                         (jobs i64) (bsize i64) (done i64) (total i64) (rem-ms (list (list str)))) -> i64 (!io !fs !exec !actors !try)
+  (if (null rem-ms)
+    0
+    (let* ((batch (take-n rem-ms bsize))
+           (bn (length batch))
+           (rs (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+           (bf (check-proof-kills proof-file thm-idx batch rs))
+           (done1 (fx+ done bn)))
+      (progn
+        (print (cat "[INFO] proof kill check: " (str done1) "/" (str total) " complete (batch failures=" (str bf) ")"))
+        (fx+ bf (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx
+                                   jobs bsize done1 total (drop-n rem-ms bsize)))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (arrow-mutants))
+         (n-ms (length ms))
+         (bsize (if (fx< jobs 12) (fx* jobs 2) jobs))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "arrow-ipc-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let* ((prep (prep-all-mutants dir ms))
+                     (failures (if (fx> prep 0) prep (check-runtime-kills dir alien (boundary-mutants)))))
+                (if (fx> failures 0)
+                  failures
+                  (let ((f-exp (run-rc0-batches 0 "phase 1/4 expand" dir base-dir alien alien-lean lean-bin roots proof-file
+                                                jobs 25 0 n-ms ms)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let ((f-ext (run-rc0-batches 1 "phase 2/4 alien-lean extract" dir base-dir alien alien-lean lean-bin roots proof-file
+                                                    jobs 25 0 n-ms ms)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let ((f-oln (run-rc0-batches 2 "phase 3/4 compile mutated extracted" dir base-dir alien alien-lean lean-bin roots proof-file
+                                                        jobs bsize 0 n-ms ms)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx
+                                                 jobs bsize 0 n-ms ms))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0
+                    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/arrow_ipc_checked_test.aln"
+                                                "--strict-types" "--caps" "none" "--run" "fuzz-gold") "")))
+                      (if (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "\n0"))
+                        (run-fuzz-suite fuzz-iters)
+                        (progn (print-err (cat "[FAIL] PyArrow seed mutations: " (at r 1) (at r 2))) 1))))))
+    (cond
+      ((not (classifier-ok?)) (progn (print-err "[FAIL] Lean classifier self-check") 1))
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "ArrowIpcCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean")
+              (ms (arrow-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] arrow_ipc mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] arrow_ipc mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] arrow_ipc mutants: missing ArrowIpcCheckedExtracted in arrow_ipc_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] arrow_ipc mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production arrow_ipc mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))

@@ -349,6 +349,9 @@
 ;;;   pdf_checked pdf_checked ISO 32000 PDF 1.0-2.0 classic framing validator and canonical minimal
 ;;;         PDF 1.4 encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact).
+;;;   arrow_ipc_checked arrow_ipc_checked Apache Arrow IPC Stream & File Format + FlatBuffers hardened
+;;;         validator and canonical minimal Arrow IPC Stream encoder (--strict-types --caps none,
+;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -4888,6 +4891,8 @@
     ;; Section ebml_checked: checked RFC 8794 EBML v1 & Matroska/WebM anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ebml_checked" '((rat run-checked-codec "ebml_checked" "tests/stdlib/checked/ebml_checked_test.aln" "EBML_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "pdf_checked" '((rat run-checked-codec "pdf_checked" "tests/stdlib/checked/pdf_checked_test.aln" "PDF_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section arrow_ipc_checked: Arrow IPC conformance on x86-64, AArch64, and Wasm32 compact.
+    (sec "arrow_ipc_checked" '((rat run-checked-codec "arrow_ipc_checked" "tests/stdlib/checked/arrow_ipc_checked_test.aln" "ARROW_IPC_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
     ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
     ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),
@@ -5343,7 +5348,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5391,7 +5396,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
