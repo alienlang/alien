@@ -161,8 +161,8 @@ private theorem paddedRows_bounds (rows R : Nat) (hR : 0 < R) :
 /-- B18 [M] W2: Layout size formula over the complete validator-accepted domain:
     (1) Unconditionally for all `rows, cols : Nat` (no span hypothesis): layouts 0 and 3 occupy
     exactly the GGUF byte size, and layouts 1 and 2 add whole padding rows (`rows <= paddedRows < rows + R`).
-    (2) As a scoped implication for any validated span (`ampk_validate.c`: `spanSize <= 1 GiB = 2^30`
-    and both arrays fit in the span), both array sizes and their sum stay strictly below `2^48`. -/
+    (2) As a scoped implication for any validated span (`ampk_view_tensors` in `ampk_view_s.aln`:
+    `spanSize <= 1 GiB = 2^30` and both arrays fit in the span), both array sizes and their sum stay strictly below `2^48`. -/
 theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
     (_hlay : validLayout dt lay) :
     (lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
@@ -273,7 +273,7 @@ structure WeightSpan where
 def inSpan (s : WeightSpan) (off : Nat) : Prop :=
   s.offset <= off /\ off < s.offset + s.size
 
-/-- Valid span table matching `check_spans` in `ext/ml_mobile/ampk_validate.c`:
+/-- Valid span table matching `ampk_view_tensors` in `ext/ml_mobile/ampk_view_s.aln`:
     every span has 16 KiB-aligned offset and size, positive size at most 1 GiB, and
     spans are strictly ordered and pairwise disjoint (`i < j -> s_i.offset + s_i.size <= s_j.offset`). -/
 def validSpans (spans : List WeightSpan) : Prop :=
@@ -283,7 +283,7 @@ def validSpans (spans : List WeightSpan) : Prop :=
   (forall i j (hi : i < spans.length) (hj : j < spans.length),
     i < j -> spans[i].offset + spans[i].size <= spans[j].offset)
 
-/-- A tensor array `[arrOff, arrOff + arrSize)` lies inside span `s` (matching `inside` in `ampk_validate.c`). -/
+/-- A tensor array `[arrOff, arrOff + arrSize)` lies inside span `s` as checked by `ampk_view_tensors`. -/
 def arrayInSpan (arrOff arrSize : Nat) (s : WeightSpan) : Prop :=
   s.offset <= arrOff /\ arrOff + arrSize <= s.offset + s.size
 
