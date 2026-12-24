@@ -6,8 +6,8 @@
 }
 - (void)ensureAnimDisplayLink {
   if (_animDisplayLink != nil) return;
-  AMUIKitDisplayLinkProxy *proxy = [AMUIKitDisplayLinkProxy new];
-  proxy.target = self;
+  AMUIKitCallbackProxy *proxy = [AMUIKitCallbackProxy new];
+  proxy.controller = self;
   CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
   if (@available(iOS 15.0, *))
     dl.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
