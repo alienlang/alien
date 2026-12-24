@@ -38,10 +38,10 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 46 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
-  PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font & Database Codecs First:** Before authoring
+- **Reuse All 47 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+  PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font, Database & Columnar Codecs First:** Before authoring
   any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, RTP/RTCP, media,
-  archive, compression, audio, font, or database parser/validator, reuse Alien's Lean-4.36.0-extracted checked
+  archive, compression, audio, font, database, or columnar parser/validator, reuse Alien's Lean-4.36.0-extracted checked
   codecs (and any newly landed `lib/*_checked.aln`), preferring allocation-free APIs such as `-into` where
   provided at untrusted boundaries:
   - `lib/wasm_checked.aln` & `lib/hpack_checked.aln` (`make verify-wire-checked`, [`bench/verify/wire_checked/`](../../bench/verify/wire_checked/))
@@ -89,6 +89,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/rtp_rtcp_checked.aln` (`make verify-rtp-rtcp-checked`, [`bench/verify/rtp_rtcp_checked/`](../../bench/verify/rtp_rtcp_checked/))
   - `lib/brotli_checked.aln` (`make verify-brotli-checked`, [`bench/verify/brotli_checked/`](../../bench/verify/brotli_checked/))
   - `lib/tiff_checked.aln` (`make verify-tiff-checked`, [`bench/verify/tiff_checked/`](../../bench/verify/tiff_checked/))
+  - `lib/parquet_checked.aln` (`make verify-parquet-checked`, [`bench/verify/parquet_checked/`](../../bench/verify/parquet_checked/))
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),
   [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow
   [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md)

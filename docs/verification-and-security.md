@@ -619,10 +619,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **404** Lean 4 proof files prove **14,995 public / 21,527 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **406** Lean 4 proof files prove **15,138 public / 21,714 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 137
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 138
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -653,7 +653,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3553,6 +3553,52 @@ promotion into `.github/workflows/multi-target.yml`).
     byte-padded rows (`-10`). Validation does not decompress data or verify palette contents.
   - **Encoder limits:** the canonical 8-bit, uncompressed, single-strip encoder accepts at most
     **16,777,216 gray pixels** or **5,592,405 RGB pixels** (16 MiB payload budget).
+- **Checked Apache Parquet (PAR1) footer, page headers and minimal encoder:**
+  - **Directory / Files:** [`bench/verify/parquet_checked/`](../bench/verify/parquet_checked/) (`ParquetCheckedExtracted`, `ParquetCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 143
+  - **Total Theorems:** 187
+  - **Compatibility:** `dictionary_page_offset == 0` means absent, as in the legacy Apache
+    `dict-page-offset-zero.parquet` fixture. It never authorizes reading a page at byte zero.
+    Polars can double-count dictionary bytes in the deprecated `file_offset`. Only the exact
+    `data_page_offset + total_compressed_size` of a validated dictionary-backed chunk may
+    exceed the file bounds. The validator never reads from this offset.
+  - **Make Target / Notes:** `make verify-parquet-checked` checks the 154 typed roots of checked codec 47,
+    [`lib/parquet_checked.aln`](../lib/parquet_checked.aln), against a fresh extraction. Lean 4.36.0 checks
+    26 generated `*_spec` fuel bounds (not parser correctness), 23 generated representation bridges
+    and 94 public companion theorems (138 including private lemmas).
+    Closed kernel witnesses include scratch reuse across 48-leaf boundaries, repeated subtree
+    boundaries, deferred policy checks, mixed V1/V2 row bounds and compressed dictionary offsets.
+    These examples check the extracted parser on specific inputs, not all possible files.
+    The contracts cover PAR1 framing, Thrift Compact fields and depth limits, schema and column counts,
+    index and dictionary extents, page kinds and V2 level sizes, and PLAIN BYTE_ARRAY framing.
+    Flag 16 reconciles data value counts and both byte totals, including page headers, and requires
+    equal page sizes for uncompressed data. Each data encoding must be advertised (including ALP, ID 10).
+    Dictionary codes require a preceding dictionary page, which may start at the data offset. The
+    cumulative compressed budget bounds work even when multiple chunks reference the same bytes.
+    Row groups sum to the file row count. Each clear column must have at least that group's number
+    of values. A nonempty V2 page must have rows. With flag 16, each V2 page has one value
+    per row (including nulls) unless a repeated leaf or ancestor permits more. The V2 row sum
+    cannot exceed the group count, and must equal it when there are no V1 data pages.
+    The first 48 path bits fit in the ten metadata slots. To avoid temporary allocation on
+    wider schemas, provide one extra scratch slot per 48 additional schema elements (round up).
+    If groups precede the schema, the validator frames them first and checks them once the schema
+    is available. Non-root elements require `repetition_type`. Each group matches the leaf count;
+    clear physical types are compared at positions 0 through 31 and range-checked thereafter.
+    `path_in_schema` is checked as a list of binary strings, not matched to names or resolved.
+    This validator never opens external files. Local extent checks still apply to `_metadata` summaries,
+    and flag 16 rejects nonempty `file_path` with `-7`. Opaque columns cannot certify codec or page
+    policies. A plaintext footer with `encryption_algorithm` requires exactly 28 signature bytes;
+    without that field the footer must end at STOP.
+    Validation does not authenticate signatures, decompress payloads or verify checksums.
+    The encoder writes one required
+    BYTE_ARRAY with a four-byte little-endian length and leaves the destination unchanged on error.
+    The [mutation gate](../bench/verify/parquet_checked/test-parquet-mutants.aln) re-extracts 100
+    production edits covering all 94 public companion theorems. It checks each pin on the original first, then recompiles
+    the affected typed definitions used by that theorem. Only a direct proof failure within the original
+    source span counts. For closed `decide +kernel` witnesses, it also proves the negated claim on the
+    mutant, so a stuck reduction on its own cannot count as a kill. The gate also runs 500,000 generated
+    cases, 2,400 guard cases and 10,000 raw byte inputs.
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -3616,9 +3662,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **404**
-  - **Public Theorems:** **14,995**
-  - **Total Theorems:** **21,527**
+  - **Files:** **406**
+  - **Public Theorems:** **15,138**
+  - **Total Theorems:** **21,714**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
