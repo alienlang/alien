@@ -276,6 +276,8 @@
         nil (vec 'strict-tail "M50_CPU_OPT_HOT_BATCH6_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m52_cpu_opt_hot_batch8_test" "tests/ml/cpu/m52_cpu_opt_hot_batch8_test.aln"
         nil (vec 'strict-tail "M52_CPU_OPT_HOT_BATCH8_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m53_cpu_opt_hot_batch9_test" "tests/ml/cpu/m53_cpu_opt_hot_batch9_test.aln"
+        nil (vec 'strict-tail "M53_CPU_OPT_HOT_BATCH9_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m54_cpu_opt_hot_batch10_test" "tests/ml/cpu/m54_cpu_opt_hot_batch10_test.aln"
         nil (vec 'strict-tail "M54_CPU_OPT_HOT_BATCH10_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m55_cpu_opt_hot_batch11_test" "tests/ml/cpu/m55_cpu_opt_hot_batch11_test.aln"

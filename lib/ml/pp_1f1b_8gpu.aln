@@ -115,35 +115,31 @@
 
   ;; --- Unified 1F1B & Interleaved 1F1B (V >= 1) Schedule Builder ---
 
-  ;; Builds ordered (v . mb) task list for one group g of P micro-batches.
-  (def- group-tasks ((g i64) (p i64) (vs (list i64)) (acc (list any))) -> (list any)
-    (if (null vs) (reverse acc)
-      (let* ((v (car vs)) (base (fx* g p))
-             (ms (group-mb-go v base 0 p nil)))
-        (group-tasks g p (cdr vs) (append (reverse ms) acc)))))
+  ;; Prepend a group by visiting chunks in reverse execution order.
+  ;; @opt-hot
+  (def- group-tasks ((base i64) (p i64) (vs (list i64)) (acc (list any))) -> (list any)
+    (if (null vs) acc (group-tasks base p (cdr vs) (group-mb-go (car vs) base p acc))))
 
-  ;; Builds ((v . base+0) ... (v . base+p-1)) for chunk v.
-  (def- group-mb-go ((v i64) (base i64) (j i64) (p i64) (acc (list any))) -> (list any)
-    (if (fx>= j p) (reverse acc) (group-mb-go v base (fx+ j 1) p (cons (cons v (fx+ base j)) acc))))
+  ;; Prepend microbatches [base, base+p) in ascending order, including the V=1 case.
+  ;; @opt-hot
+  (def- group-mb-go ((v i64) (base i64) (p i64) (acc (list any))) -> (list any)
+    (if (fx<= p 0) acc
+      (let ((j (fx- p 1))) (group-mb-go v base j (cons (cons v (fx+ base j)) acc)))))
 
-  ;; Builds forward or backward (v . mb) sequence across all G = M / P groups.
-  (def- interleaved-tasks-go ((g i64) (ng i64) (p i64) (vs (list i64)) (acc (list any))) -> (list any)
-    (if (fx>= g ng) acc (interleaved-tasks-go (fx+ g 1) ng p vs (append acc (group-tasks g p vs nil)))))
-
-  ;; Builds standard V=1 task list ((0 . 0) ... (0 . M-1)).
-  (def- std-tasks-go ((i i64) (m i64) (acc (list any))) -> (list any)
-    (if (fx>= i m) (reverse acc) (std-tasks-go (fx+ i 1) m (cons (cons 0 i) acc))))
+  ;; Work backwards so every task is allocated directly on its final suffix.
+  ;; @opt-hot
+  (def- interleaved-tasks-go ((ng i64) (p i64) (vs (list i64)) (acc (list any))) -> (list any)
+    (if (fx<= ng 0) acc
+      (let ((g (fx- ng 1))) (interleaved-tasks-go g p vs (group-tasks (fx* g p) p vs acc)))))
 
   ;; Builds a complete deadlock-free 1F1B (V=1) or Interleaved 1F1B (V>=2) schedule for rank ppr.
   ;; Returns map: "warm" "total" "fwd-tasks" "bwd-tasks".
   (def pp-build-schedule ((ppr i64) (pp i64) (v-stages i64) (n-micro i64)) -> any
     (let* ((total (fx* n-micro v-stages))
-           (fwd-t (if (fx= v-stages 1)
-                    (std-tasks-go 0 n-micro nil)
-                    (interleaved-tasks-go 0 (fx/ n-micro pp) pp (range 0 v-stages) nil)))
-           (bwd-t (if (fx= v-stages 1)
-                    (std-tasks-go 0 n-micro nil)
-                    (interleaved-tasks-go 0 (fx/ n-micro pp) pp (reverse (range 0 v-stages)) nil)))
+           (ng (if (fx= v-stages 1) 0 (fx/ n-micro pp)))
+           (vs (if (fx= v-stages 1) nil (range 0 v-stages)))
+           (fwd-t (if (fx= v-stages 1) (group-mb-go 0 0 n-micro nil) (interleaved-tasks-go ng pp (reverse vs) nil)))
+           (bwd-t (if (fx= v-stages 1) (group-mb-go 0 0 n-micro nil) (interleaved-tasks-go ng pp vs nil)))
            (raw-w (if (fx= v-stages 1)
                     (fx- (fx- pp 1) ppr) (fx+ (fx* (fx- (fx- pp 1) ppr) 2) (fx* (fx- v-stages 1) pp))))
            (warm (if (fx< raw-w total) raw-w total)))
@@ -166,8 +162,11 @@
 
   ;; Engine state lookups.
   (def- eg ((e PpEngine) (k str)) -> any (get (ppengine-st e) k))
+  ;; Read a model dimension from the engine.
   (def- dv ((e PpEngine) (k str)) -> any (get (eg e "dm") k))
+  ;; Session owning the stage buffers.
   (def- es ((e PpEngine)) -> rt/RtSession (ppengine-sess e))
+  ;; Resolve a scratch buffer by name.
   (def- sc ((e PpEngine) (k str)) -> any (get (eg e "sc") k))
 
   ;; Returns sorted global layer indices owned by this rank across its virtual stages.
@@ -194,11 +193,11 @@
                     (mru/zeros-rt! sess "pp_1f1b_8gpu" "f32" n "pp buf m") (mru/zeros-rt! sess "pp_1f1b_8gpu" "f32" n "pp buf v")))))
 
   ;; Collects global layer indices owned by rank ppr across v-stages chunks.
-  (def- owned-layers-go ((v i64) (v-stages i64) (ppr i64) (pp i64) (lpc i64) (acc (list i64))) -> (list i64)
-    (if (fx>= v v-stages) acc
-      (let* ((vs (fx+ (fx* v pp) ppr))
-             (lo (fx* vs lpc)))
-        (owned-layers-go (fx+ v 1) v-stages ppr pp lpc (append acc (range lo (fx+ lo lpc)))))))
+  ;; @opt-hot
+  (def- owned-layers-go ((n i64) (ppr i64) (pp i64) (lpc i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc
+      (let* ((v (fx- n 1)) (lo (fx* (fx+ (fx* v pp) ppr) lpc)))
+        (owned-layers-go v ppr pp lpc (_cu/range-go lo (fx+ lo lpc) acc)))))
 
   ;; Maps global layer index -> local buffer index in owned-layer-bufs.
   (def- layer-index-map ((ls (list i64)) (i i64) (acc any)) -> any
@@ -620,7 +619,7 @@
       (must (pt/pt-rt-prepare! sess) "pp pt prepare") (must (fa/flash-attn-prepare! sess) "pp fa prepare")
       (must (ra/scale8-prepare! sess) "pp scale8 prepare") (must (rt/rt-epoch-push sess) "pp epoch push")
       (let* ((dm (dims md tp)) (lpc (fx/ nlay sv))
-             (owned-ls (owned-layers-go 0 v-stages ppr pp lpc nil)) (lmap (layer-index-map owned-ls 0 (map)))
+             (owned-ls (owned-layers-go v-stages ppr pp lpc nil)) (lmap (layer-index-map owned-ls 0 (map)))
              (owns-emb (fx= ppr 0)) (owns-head (fx= ppr (fx- pp 1)))
              (emb-buf (if owns-emb (make-buf! sess dm opts tpr 'emb 0) nil))
              (layer-bufs (map-go! owned-ls (lambda (l) (make-buf! sess dm opts tpr 'layer l)) nil))
