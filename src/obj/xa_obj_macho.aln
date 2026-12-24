@@ -2015,16 +2015,20 @@
 
 ;; Return `td` tagged with `"hidden"` on its implementation chain so all defined globals emit hidden/private-extern.
 (def- xa-tgt-with-hidden (td)
-  (if (or (null td) (xa-tgt-hidden-p td))
-    td
-    (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
-           (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
-      (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
-        (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons "hidden" (car t7)) (cdr t7))))))))))))
+  (if (or (null td) (xa-tgt-hidden-p td)) td (xa-tgt-with-tag td "hidden")))
+
+;; Return `td` with `tag` prepended to its implementation chain (slot 7), other slots kept.
+(def xa-tgt-with-tag (td tag)
+  (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
+         (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
+    (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
+      (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons tag (car t7)) (cdr t7)))))))))))
 
 ;; Validate `--hidden` against target descriptor `td` (rejecting COFF/Wasm32/--emit-lib-rt) and attach `"hidden"` when requested.
 (def- xa-obj-apply-hidden-td (td opts)
   (cond
+    ((not (null (get opts "cli-dispatch")))
+     (xa-obj-apply-hidden-td (xa-obj-apply-cli-td td opts) (del opts "cli-dispatch")))
     ((null (get opts "hidden")) td)
     ((not (null (get opts "emit-lib-rt")))
      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)"))
@@ -2032,6 +2036,16 @@
      (error (cat "Target error: --hidden is only supported on ELF64 and Mach-O64 targets, got "
                  (if (null td) (str (get opts "target")) (xa-tgt-name td)))))
     (t (xa-tgt-with-hidden td))))
+
+;; True when `td` builds a macOS executable whose `_main` serves `--call` (`--cli-dispatch`).
+(def xa-tgt-cli-dispatch-p (td)
+  (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "cli-dispatch")))
+
+;; Attach `"cli-dispatch"` to `td`, which must describe a macOS executable build.
+(def- xa-obj-apply-cli-td (td opts)
+  (if (or (not (xa-tgt-darwin-p td)) (not (null (get opts "lib"))))
+    (error "Target error: --cli-dispatch requires aarch64-apple-darwin without --lib")
+    (xa-tgt-with-tag td "cli-dispatch")))
 
 ;; Mark every resolved ObjBundle global symbol tuple `(nm sec off sz kind)` with `'hidden` visibility.
 (def- xa-obj-mark-hidden-gdefs (gdefs acc)

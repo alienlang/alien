@@ -159,7 +159,9 @@
                (xa-rev-prepend '((movz 0 0 0) (ret))))))
     (reverse a1)))
 ;; Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes)
+;; With `call-p`, `rt_cli_call_main` first serves `--call <fn>` like the packed ELF `_start`:
+;; nil exits 0, and 0 means argv has no `--call`, so the entry function runs as a C main.
+(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes call-p)
   (let* ((_chk (if (and (not (null tgt-desc)) (xa-tgt-darwin-p tgt-desc)) t
                  (error "xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target")))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -203,9 +205,13 @@
                (xa-rev-prepend '((str-x 31 29 0) (stur-x 31 29 -8)))
                ;; Ignore SIGPIPE like the Linux _start (sys-exec stdin writes to an exited child return EPIPE)
                (xa-rev-prepend '((bl "rt_sigaction_ign_pipe") (bl "xa_init_program") (bl "rt_freeze_const_globals")))))
-         (a5b (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
-                (xa-cl2 'bl entry-fn-lbl a5)
-                (cons '(movz 0 0 0) a5)))
+         (a5a (if call-p
+                (xa-rev-prepend '((bl "rt_cli_call_main") (cbnz 0 ".Ldarwin_main_ret")) a5)
+                a5))
+         (a5b0 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
+                 (xa-cl2 'bl entry-fn-lbl a5a)
+                 (cons '(movz 0 0 0) a5a)))
+         (a5b (if call-p (cons '(lbl ".Ldarwin_main_ret") a5b0) a5b0))
          (a5c (->> a5b
                ;; Unbox fixnum exit code if tag==0, else 0
                (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
@@ -221,7 +227,7 @@
     (reverse a6)))
 ;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
 (def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
-  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304))
+  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304 nil))
 ;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
 (def xa-be-a64-emit-linux-c-main (entry-fn-lbl nursery-bytes)
   (let* ((saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -1423,7 +1429,7 @@
          (uses-jit-p (nth 4 mpl))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (main-ir0 (if apple-p
-                     (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-mapp) td nursery-bytes)
+                     (xa-obj-a64-darwin-main fn-lbl-mapp td nursery-bytes)
                      (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-mapp) nursery-bytes)))
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
          (entry-ir (xa-obj-a64-use-err-h htake-p main-ir0))
@@ -1433,6 +1439,7 @@
          (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil)
                         (xa-obj-a64-jit-roots-otel uses-jit-p otel-p
                           (xa-obj-a64-darwin-main-roots apple-p nil
+                            (xa-obj-cli-call-p td fn-lbl-mapp)
                             (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
          (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))

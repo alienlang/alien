@@ -67,7 +67,7 @@ The compiler source is organized into **270 modular `.aln` files** (250 core mod
   - **Responsibility:** AIR-H / AIR-L data structures, op/type/effect/trap tables (`call.ext`/`call.ext.raw`), 10-bit capability mask (`0..1023`), header kinds and TC slots, parser, canonical printer, verifier
 - **n/a:**
   - **Module:** [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)
-  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
+  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1072) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
 - **n/a:**
   - **Module:** [`src/comp/xa_ffi_abi.aln`](../src/comp/xa_ffi_abi.aln)
   - **Responsibility:** `(export-c ...)` / `(extern-c ...)` parsing, closed v1 FFI type and ABI validation, `--lib-prefix` collision checks, and deterministic C99/C++ `--emit-header` generation
@@ -1135,7 +1135,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   models. Unprivileged AIR-L that abuses them can still forge a val.
 
 - **Tail calls from `struct`/`data`/`pvec` (or multi-value) return-guarded functions to unverified
-  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) gives O(1)-stack tail calls on both
+  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1072) gives O(1)-stack tail calls on both
   targets for all primitive return guards (`-> any`, `-> i64`, `-> f64`, `-> str`, `-> list`, `-> vec`,
   `-> map`, packed vectors, etc.), including dynamic `funcall`/`apply` and multi-value callees, and direct
   mutual `struct`/`data`/`pvec` tail recursion sharing the same guard also runs in O(1) stack.
