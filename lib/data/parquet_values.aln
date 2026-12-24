@@ -169,8 +169,11 @@
         (u8-to-i32v-loop (i32-vec-set v5 (fx+ o 6) (u8-int32-at b (fx+ p 24))) b base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian INT32 values from borrowed &u8-vec b[0..4*cnt) into native !i32-vec out[base..base+cnt).
+  ;; Dominating preheader proves 0 <= base, 0 <= cnt, base+cnt <= len(out), and 4*cnt <= len(b) for 0-BCE loop execution.
   (def u8-to-i32v-into! ((b &u8-vec) (out !i32-vec) (base i64) (cnt i64)) -> !i32-vec
-    (u8-to-i32v-loop out b base 0 (fx- cnt 7) cnt))
+    (if (or (fx< base 0) (fx<= cnt 0) (fx> (fx+ base cnt) (i32-vec-len out)) (fx> (fxshl cnt 2) (u8-vec-len b)))
+      (u8-to-i32v-tail out b base 0 cnt)
+      (u8-to-i32v-loop out b base 0 (fx- cnt 7) cnt)))
 
   ;; Scalar tail for copying INT32 values from str s[q..q+4*cnt) into native !i32-vec out[base..base+cnt).
   (def- str-to-i32v-tail ((out !i32-vec) (s str) (q i64) (base i64) (k i64) (cnt i64)) -> !i32-vec
@@ -229,8 +232,11 @@
         (u8-to-i64-loop (i64-vec-set v5 (fx+ o 6) (u8-i64-at b (fx+ p 48))) b base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian INT64 values from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt).
+  ;; Dominating preheader proves 0 <= base, 0 <= cnt, base+cnt <= len(out), and 8*cnt <= len(b) for 0-BCE loop execution.
   (def u8-to-i64-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
-    (u8-to-i64-loop out b base 0 (fx- cnt 7) cnt))
+    (if (or (fx< base 0) (fx<= cnt 0) (fx> (fx+ base cnt) (i64-vec-len out)) (fx> (fxshl cnt 3) (u8-vec-len b)))
+      (u8-to-i64-tail b out base 0 cnt)
+      (u8-to-i64-loop out b base 0 (fx- cnt 7) cnt)))
 
   ;; Loads one IEEE-754 DOUBLE directly from borrowed &u8-vec b at offset p via single unaligned u64 load.
   (defmacro u8-f64-at (b p)
@@ -256,8 +262,11 @@
         (u8-to-f64-loop (put v5 (fx+ o 6) (u8-f64-at b (fx+ p 48))) b base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian DOUBLE values directly from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
+  ;; Dominating preheader proves 0 <= base, 0 <= cnt, base+cnt <= len(out), and 8*cnt <= len(b) for 0-BCE loop execution.
   (def u8-to-f64-into! ((b &u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
-    (u8-to-f64-loop out b base 0 (fx- cnt 7) cnt))
+    (if (or (fx< base 0) (fx<= cnt 0) (fx> (fx+ base cnt) (f64-vec-len out)) (fx> (fxshl cnt 3) (u8-vec-len b)))
+      (u8-to-f64-tail out b base 0 cnt)
+      (u8-to-f64-loop out b base 0 (fx- cnt 7) cnt)))
 
   ;; Fills cnt dense INT64 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
   (def str-to-i64-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
