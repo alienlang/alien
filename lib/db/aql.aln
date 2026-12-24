@@ -323,69 +323,42 @@
   ;; @opt-hot
   (def- filter-int-cmp ((rows (list (vec dbt/DbVal))) (col i64) (op i64) (tv i64) (target dbt/DbVal)
                         (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null rows)
-      (reverse acc)
+    (if (null rows) (reverse acc)
       (let* ((r (car rows)) (cell (if (and (fx>= col 0) (fx< col (len r))) (at r col) (dbt/DbNull)))
              (ok (match cell
-                   ((dbt/DbInt x)
-                    (case op
-                      (0 (fx= x tv))
-                      (1 (not (fx= x tv)))
-                      (2 (fx< x tv))
-                      (3 (fx<= x tv))
-                      (4 (fx> x tv))
-                      (else (fx>= x tv))))
-                   (dbt/DbNull nil)
-                   (_ (fx= (cmp3 cell target op) 1)))))
+                   ((dbt/DbInt x) (case op (0 (fx= x tv)) (1 (not (fx= x tv))) (2 (fx< x tv)) (3 (fx<= x tv)) (4 (fx> x tv)) (else (fx>= x tv))))
+                   (dbt/DbNull nil) (_ (fx= (cmp3 cell target op) 1)))))
         (filter-int-cmp (cdr rows) col op tv target (if ok (cons r acc) acc)))))
 
-  ;; Single-pass DbRow-list filter for aql-where when predicate is a simple DbInt comparison (avoids intermediate aql-scan list).
-  ;; @opt-hot
-  (def- where-int-cmp ((rows (list dbt/DbRow)) (col i64) (op i64) (tv i64) (target dbt/DbVal)
+  ;; Specialized 4-arg DbInt equality filter (eliminates op switch & target register on AqlEq scans).
+  (def- filter-int-eq ((rows (list (vec dbt/DbVal))) (col i64) (tv i64)
                        (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null rows)
-      (reverse acc)
-      (let* ((vs (dbt/dbrow-vals (car rows))) (cell (col-at vs col))
-             (ok (match cell
-                   ((dbt/DbInt x)
-                    (case op
-                      (0 (fx= x tv))
-                      (1 (not (fx= x tv)))
-                      (2 (fx< x tv))
-                      (3 (fx<= x tv))
-                      (4 (fx> x tv))
-                      (else (fx>= x tv))))
-                   (dbt/DbNull nil)
-                   (_ (fx= (cmp3 cell target op) 1)))))
-        (where-int-cmp (cdr rows) col op tv target (if ok (cons vs acc) acc)))))
+    (if (null rows) (reverse acc)
+      (let* ((r (car rows)) (cell (if (and (fx>= col 0) (fx< col (len r))) (at r col) (dbt/DbNull)))
+             (ok (match cell ((dbt/DbInt x) (fx= x tv)) (dbt/DbNull nil) (_ (fx= (cmp3 cell (dbt/DbInt tv) 0) 1)))))
+        (filter-int-eq (cdr rows) col tv (if ok (cons r acc) acc)))))
+
   ;; Rows where p evaluates to true (unknown rows are dropped); compiles large AqlIn lists into O(1) hash sets.
   (def aql-filter ((rows (list (vec dbt/DbVal))) (p AqlPred)) -> (list (vec dbt/DbVal))
     (match p
       ((AqlTrue) rows)
-      (_
-       (if (or (null rows) (null (cdr rows)))
-         (filter-loop rows p nil nil)
-         (match p
-           ((AqlEq c (dbt/DbInt tv)) (filter-int-cmp rows c 0 tv (dbt/DbInt tv) nil))
-           ((AqlNe c (dbt/DbInt tv)) (filter-int-cmp rows c 1 tv (dbt/DbInt tv) nil))
-           ((AqlLt c (dbt/DbInt tv)) (filter-int-cmp rows c 2 tv (dbt/DbInt tv) nil))
-           ((AqlLe c (dbt/DbInt tv)) (filter-int-cmp rows c 3 tv (dbt/DbInt tv) nil))
-           ((AqlGt c (dbt/DbInt tv)) (filter-int-cmp rows c 4 tv (dbt/DbInt tv) nil))
-           ((AqlGe c (dbt/DbInt tv)) (filter-int-cmp rows c 5 tv (dbt/DbInt tv) nil))
-           ((AqlIn c vs)
-            (if (list-gt-p vs 16)
-              (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil)
-              (filter-loop rows p nil nil)))
-           (_ (filter-loop rows p (collect-big-ins (list p) 0 nil) nil)))))))
+      (_ (if (or (null rows) (null (cdr rows))) (filter-loop rows p nil nil)
+           (match p
+             ((AqlEq c (dbt/DbInt tv)) (filter-int-eq rows c tv nil))
+             ((AqlNe c (dbt/DbInt tv)) (filter-int-cmp rows c 1 tv (dbt/DbInt tv) nil))
+             ((AqlLt c (dbt/DbInt tv)) (filter-int-cmp rows c 2 tv (dbt/DbInt tv) nil))
+             ((AqlLe c (dbt/DbInt tv)) (filter-int-cmp rows c 3 tv (dbt/DbInt tv) nil))
+             ((AqlGt c (dbt/DbInt tv)) (filter-int-cmp rows c 4 tv (dbt/DbInt tv) nil))
+             ((AqlGe c (dbt/DbInt tv)) (filter-int-cmp rows c 5 tv (dbt/DbInt tv) nil))
+             ((AqlIn c vs) (if (list-gt-p vs 16) (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil) (filter-loop rows p nil nil)))
+             (_ (filter-loop rows p (collect-big-ins (list p) 0 nil) nil)))))))
 
   ;; Accumulator loop behind aql-filter.
   (def- filter-loop ((rows (list (vec dbt/DbVal))) (p AqlPred)
                      (in-sets (? (map i64 (pair (map str bool) bool))))
                      (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null rows)
-      (reverse acc)
-      (filter-loop (cdr rows) p in-sets
-                   (if (fx= (eval-pred-with p (car rows) in-sets) 1) (cons (car rows) acc) acc))))
+    (if (null rows) (reverse acc)
+      (filter-loop (cdr rows) p in-sets (if (fx= (eval-pred-with p (car rows) in-sets) 1) (cons (car rows) acc) acc))))
 
   ;; Scan table tid and keep rows satisfying p (direct db-snap-all-vals skips intermediate DbRow list).
   (def aql-where ((snap st/DbSnap) (tid i64) (p AqlPred)) -> (list (vec dbt/DbVal))
@@ -903,35 +876,51 @@
                   (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (cond ((not (null hits)) (emit-pairs l hits acc)) (outer (cons (row-concat l pad) acc)) (t acc)))
 
-  ;; Fast 1-column DbInt hash probe against an i64-keyed build map (zero string conversion / join-key allocs).
+  ;; Fast 1-column DbInt hash probe against an i64-keyed build map (inline bounds check, zero col-at call).
   (def- hj-probe-i64 ((ls (list (vec dbt/DbVal))) (col i64) (ht (map i64 (list (vec dbt/DbVal)))) (outer bool)
                       (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null ls)
       (reverse acc)
-      (let* ((l (car ls)) (hits (match (col-at l col) ((dbt/DbInt x) (get-or ht x nil)) (_ nil))))
+      (let* ((l (car ls))
+             (hits (if (and (fx>= col 0) (fx< col (len l)))
+                     (match (at l col) ((dbt/DbInt x) (get-or ht x nil)) (_ nil)) nil)))
         (hj-probe-i64 (cdr ls) col ht outer pad (emit-hit l hits outer pad acc)))))
 
-  ;; Fast 2-column DbInt probe against a singleton right row (0 HAMT lookups for broadcast / 1-row dimension joins!).
+  ;; Zero-spill 6-arg 2-column DbInt INNER probe against singleton right row (packs c0/c1 in c01, inline bounds check!).
+  ;; @opt-hot
+  (def- hj-probe-i64-2-in1 ((ls (list (vec dbt/DbVal))) (c01 i64) (k0 i64) (k1 i64)
+                            (r0 (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls)
+      (reverse acc)
+      (let* ((l (car ls)) (c0 (fxand c01 65535)) (c1 (fxshr c01 16)) (nl (len l))
+             (hit (and (fx< c0 nl) (fx< c1 nl)
+                       (match (at l c0)
+                         ((dbt/DbInt x0) (and (fx= x0 k0) (match (at l c1) ((dbt/DbInt x1) (fx= x1 k1)) (_ nil))))
+                         (_ nil)))))
+        (hj-probe-i64-2-in1 (cdr ls) c01 k0 k1 r0 (if hit (cons (row-concat l r0) acc) acc)))))
+
+  ;; Fast 2-column DbInt probe against a singleton right row (dispatches 6-arg inner fast path when not outer).
   (def- hj-probe-i64-2-one ((ls (list (vec dbt/DbVal))) (c0 i64) (c1 i64) (k0 i64) (k1 i64)
                             (r0 (vec dbt/DbVal)) (outer bool) (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal))))
       -> (list (vec dbt/DbVal))
-    (if (null ls)
-      (reverse acc)
-      (let* ((l (car ls))
-             (hit (match (col-at l c0)
-                    ((dbt/DbInt x0) (if (fx= x0 k0) (match (col-at l c1) ((dbt/DbInt x1) (fx= x1 k1)) (_ nil)) nil))
-                    (_ nil))))
-        (hj-probe-i64-2-one (cdr ls) c0 c1 k0 k1 r0 outer pad
-                            (cond (hit (cons (row-concat l r0) acc)) (outer (cons (row-concat l pad) acc)) (t acc))))))
+    (cond
+      ((and (not outer) (fx>= c0 0) (fx< c0 65536) (fx>= c1 0) (fx< c1 65536))
+       (hj-probe-i64-2-in1 ls (fxor (fxshl c1 16) c0) k0 k1 r0 acc))
+      ((null ls) (reverse acc))
+      (t (let* ((l (car ls))
+                (hit (match (col-at l c0) ((dbt/DbInt x0) (and (fx= x0 k0) (match (col-at l c1) ((dbt/DbInt x1) (fx= x1 k1)) (_ nil)))) (_ nil))))
+           (hj-probe-i64-2-one (cdr ls) c0 c1 k0 k1 r0 outer pad
+                               (cond (hit (cons (row-concat l r0) acc)) (outer (cons (row-concat l pad) acc)) (t acc)))))))
 
-  ;; Fast 2-column DbInt hash probe against nested i64 maps (misses col0 in one integer lookup, zero string allocs).
-  (def- hj-probe-i64-2 ((ls (list (vec dbt/DbVal))) (c0 i64) (c1 i64) (ht (map i64 (map i64 (list (vec dbt/DbVal)))))
+  ;; 6-arg zero-spill 2-column DbInt hash probe against nested i64 maps (packs c0/c1 when non-negative, inline bounds check).
+  (def- hj-probe-i64-2 ((ls (list (vec dbt/DbVal))) (c01 i64) (ht (map i64 (map i64 (list (vec dbt/DbVal)))))
                         (outer bool) (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null ls)
       (reverse acc)
-      (let* ((l (car ls)) (sub (match (col-at l c0) ((dbt/DbInt x0) (get ht x0)) (_ nil)))
-             (hits (if (null sub) nil (match (col-at l c1) ((dbt/DbInt x1) (get-or sub x1 nil)) (_ nil)))))
-        (hj-probe-i64-2 (cdr ls) c0 c1 ht outer pad (emit-hit l hits outer pad acc)))))
+      (let* ((l (car ls)) (c0 (fxand c01 65535)) (c1 (fxshr c01 16)) (nl (len l))
+             (sub (if (fx< c0 nl) (match (at l c0) ((dbt/DbInt x0) (get ht x0)) (_ nil)) nil))
+             (hits (if (or (null sub) (fx>= c1 nl)) nil (match (at l c1) ((dbt/DbInt x1) (get-or sub x1 nil)) (_ nil)))))
+        (hj-probe-i64-2 (cdr ls) c01 ht outer pad (emit-hit l hits outer pad acc)))))
 
   ;; Probe each left row in order, emitting matches in right arrival order (and LEFT padding).
   (def- hj-probe ((ls (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))) (outer bool)
@@ -970,8 +959,8 @@
                           (k1 (match (col-at rr r1k) ((dbt/DbInt x) x) (_ 0))))
                      (hj-probe-i64-2-one left c0 c1 k0 k1 rr outer pad nil)))
                   (t
-                   (let ((ht-2 (hj-build-i64-2 rrev r0k r1k (make-map))))
-                     (if (not (null ht-2)) (hj-probe-i64-2 left c0 c1 ht-2 outer pad nil)
+                   (let ((ht-2 (if (and (fx>= c0 0) (fx< c0 65536) (fx>= c1 0) (fx< c1 65536)) (hj-build-i64-2 rrev r0k r1k (make-map)) nil)))
+                     (if (not (null ht-2)) (hj-probe-i64-2 left (fxor (fxshl c1 16) c0) ht-2 outer pad nil)
                        (hj-generic left rrev lkeys rkeys outer pad)))))))
              (t (hj-generic left rrev lkeys rkeys outer pad))))))))
 

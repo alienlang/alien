@@ -2,7 +2,15 @@
 ;;; Macro-free internal helper sub-module imported by lib/store/sql.aln (not a public API).
 
 (module store.sql_agg
-  (export streamable-specs-p stream-group-agg eval-f64-arith try-fused-agg)
+  (export streamable-specs-p stream-group-agg eval-f64-arith try-fused-agg
+          SArg sarg-code sarg-col sarg-akind sarg-c1 sarg-c2 sarg-c3 sarg-kf sarg-arg sarg-alias
+          JoinStep joinstep-lk-col joinstep-ka0 joinstep-lo joinstep-hi joinstep-ents joinstep-no-ents joinstep-rflat joinstep-w
+          AggSt make-aggst aggst-ng aggst-cap aggst-keys-rev aggst-reps-rev
+          AggCfg aggcfg-c0 aggcfg-c1 aggcfg-gb0 aggcfg-gb1 aggcfg-specs aggcfg-ns aggcfg-ns-eff aggcfg-c0-star aggcfg-gmode aggcfg-env
+          FusedPlan fusedplan-blocks fusedplan-nb fusedplan-tail fusedplan-has-pred fusedplan-pred fusedplan-w0
+          fusedplan-nj fusedplan-j1 fusedplan-j2 fusedplan-w01 fusedplan-maxr fusedplan-empty-r
+          agg-copy-i64 agg-copy-f64 agg-copy-u8 next-agg-cap add-i64-slow eval-spec-slow stream-finish vrow-mat
+          fused-read-gb jstep-slot-slow agg-has-sub prepare-fused-join prepare-fused-agg)
   (import result :as res)
   (import store.sql_bind)
   (import store.sql_num)
@@ -143,6 +151,11 @@
   (def- copy-u8 ((src u8-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst (copy-u8 src (fx+ i 1) n (u8-vec-set dst i (u8-vec-ref src i)))))
 
+  ;; Exported vector-growth wrappers delegating to private @opt-hot copy loops.
+  (def agg-copy-i64 ((src i64-vec) (n i64) (nsz i64)) -> !i64-vec (copy-i64 src 0 n (i64-vec-make nsz 0)))
+  (def agg-copy-f64 ((src f64-vec) (n i64) (nsz i64)) -> !f64-vec (copy-f64 src 0 n (f64-vec-make nsz 0.0)))
+  (def agg-copy-u8 ((src u8-vec) (n i64) (nsz i64)) -> !u8-vec (copy-u8 src 0 n (u8-vec-make nsz 0)))
+
   ;; @opt-hot Unboxed fixnum/f64 evaluator for pure BArith (+, -, *) trees over BCol 0 and BConst leaves (inlines leaf reads to cut recursion!).
   ;; Returns (values kind iv rv): 0 = bailout, 1 = exact fixnum int iv, 2 = exact non-NaN real rv.
   (def (eval-f64-arith v) ((e (BExpr v)) (row (vec v)) (num-fast (fn (v) (values i64 i64 f64)))) -> (values i64 i64 f64)
@@ -276,7 +289,7 @@
             (t (eval-spec-slow sa row cfg)))))))
 
   ;; General expression fallback for eval-spec-num (arbitrary BExpr trees, NULL/NaN/overflow).
-  (def- (eval-spec-slow v ctx) ((sa (SArg v)) (row (vec v)) (cfg (AggCfg v ctx))) -> (values i64 i64 f64 (? Box64))
+  (def (eval-spec-slow v ctx) ((sa (SArg v)) (row (vec v)) (cfg (AggCfg v ctx))) -> (values i64 i64 f64 (? Box64))
     (let ((ex (sarg-arg sa)))
       (if ex
         (bind (k iv rv) (eval-f64-arith ex row (aggcfg-num-fast cfg))
@@ -294,14 +307,14 @@
         (values 0 0 0.0 nil))))
 
   ;; Slow 64-bit integer sum fallback for wide (>60-bit) or boundary sums; boxes result in Box64 to preserve 64-bit range.
-  (def- add-i64-slow ((cur Box64) (kind i64) (iv i64) (wb (? Box64))) -> (values Box64 bool)
+  (def add-i64-slow ((cur Box64) (kind i64) (iv i64) (wb (? Box64))) -> (values Box64 bool)
     (let* ((xv (if (and (fx= kind 3) wb) (box64-v wb) iv))
            (is1 (+ (box64-v cur) xv))
            (bad (or (< is1 -9223372036854775808) (> is1 9223372036854775807))))
       (values (if bad cur (make-box64 is1)) bad)))
 
   ;; Computes new capacity when growing flat accumulator vectors (fails on > 33,554,432 slots).
-  (def- next-agg-cap ((cap i64) (ns i64)) -> i64
+  (def next-agg-cap ((cap i64) (ns i64)) -> i64
     (let* ((max-cap (if (fx> ns 0) (fx/ 33554432 ns) 33554432))
            (ncap (if (fx> cap (fx/ max-cap 2)) max-cap (fx* cap 2))))
       (if (fx<= ncap cap) (fail "aggregate memory limit exceeded") ncap)))
@@ -762,7 +775,7 @@
         (emit-groups (cdr sorted) reps cfg cnts isums rsums flags (cons (funcall (aggcfg-vcat-fn cfg) rep aggs) acc)))))
 
   ;; Sorts the ng distinct group keys and builds the post-aggregation rows.
-  (def- (stream-finish v ctx) ((keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v))) (ng i64)
+  (def (stream-finish v ctx) ((keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v))) (ng i64)
                                (cfg (AggCfg v ctx))
                                (cnts i64-vec) (isums i64-vec) (rsums f64-vec) (flags u8-vec)) -> (list (vec v))
     (if (fx= ng 0)
@@ -848,14 +861,14 @@
       (t (at r2 (fx- col w01)))))
 
   ;; Materializes virtual joined row (r0, r1, r2) only on new distinct group creation or rare non-direct fallback.
-  (def- (vrow-mat v ctx) ((r0 (vec v)) (r1 (vec v)) (r2 (vec v)) (nj i64) (cfg (AggCfg v ctx))) -> (vec v)
+  (def (vrow-mat v ctx) ((r0 (vec v)) (r1 (vec v)) (r2 (vec v)) (nj i64) (cfg (AggCfg v ctx))) -> (vec v)
     (cond
       ((fx= nj 0) r0)
       ((fx= nj 1) (funcall (aggcfg-vcat-fn cfg) r0 r1))
       (t (funcall (aggcfg-vcat-fn cfg) (funcall (aggcfg-vcat-fn cfg) r0 r1) r2))))
 
   ;; Reads a GROUP BY value from virtual joined row (r0, r1, r2).
-  (def- (fused-read-gb v ctx) ((ci i64) (ex (? (BExpr v))) (r0 (vec v)) (r1 (vec v)) (r2 (vec v))
+  (def (fused-read-gb v ctx) ((ci i64) (ex (? (BExpr v))) (r0 (vec v)) (r1 (vec v)) (r2 (vec v))
                                (fp (FusedPlan v)) (cfg (AggCfg v ctx))) -> v
     (cond
       ((fx>= ci 0) (vrow-at r0 r1 r2 (fusedplan-w0 fp) (fusedplan-w01 fp) ci))
@@ -863,7 +876,7 @@
       (t (funcall (aggcfg-mk-null cfg)))))
 
   ;; Cold fallback for rare out-of-fixnum / min-fixnum IntUniqIndex keys.
-  (def- (jstep-slot-slow v) ((js (JoinStep v)) (kv v) (kfn (fn (v i64) (values bool i64)))) -> i64
+  (def (jstep-slot-slow v) ((js (JoinStep v)) (kv v) (kfn (fn (v i64) (values bool i64)))) -> i64
     (bind (ok k) (funcall kfn kv (joinstep-ka0 js))
       (cond
         ((not ok) -1)
@@ -1521,7 +1534,7 @@
                     (i64-vec-make sz 0) (i64-vec-make sz 0) (f64-vec-make sz 0.0) (u8-vec-make sz 0))))))
 
   ;; True when any expression in es holds a subquery.
-  (def- (agg-has-sub v) ((es (list (BExpr v)))) -> bool
+  (def (agg-has-sub v) ((es (list (BExpr v)))) -> bool
     (cond ((null es) nil) ((expr-has-subquery-p (car es)) t) (t (agg-has-sub (cdr es)))))
 
   ;; True when any aggregate spec holds a subquery.
@@ -1636,4 +1649,55 @@
                               (values t (fused-stream-agg (table-rows tb2) (pairp fc2) (funcall mk-pred fc2) lw2
                                                           2 j2 j1 maxr key-fn1 key-fn gb specs env ev ev-plain vkey scalar-key int-key text-of num-fast num-i64 num-f64 val-f64
                                                           null-p num-info vcompare mk-null mk-int mk-real vcat-fn))
-                              (values nil nil))))))))))))))))
+                              (values nil nil)))))))))))))))
+
+  ;; Prepares a FusedPlan for a sorted base RowStore + 0..2 IntUniqIndex INNER JOINs (used by concrete executors in store.sql).
+  (def (prepare-fused-join v n) ((src (Src v)) (sc (Schema v n)) (maxr i64)
+                                 (mk-pred (fn ((list (BExpr v))) (fn ((vec v)) bool)))
+                                 (num-i64 (fn (v) i64)) (key-fn (fn (v i64) (values bool i64))))
+                                -> (values bool (? (FusedPlan v)))
+    (let ((base-n (fused-spine-base-n src sc 2)) (dmy (make-joinstep 0 0 1 0 (map) t (vec) 0)))
+      (if (fx< base-n 0) (values nil nil)
+        (bind (ok0 tb0 fc0) (fused-base-src src sc)
+          (if (and ok0 tb0)
+            (let* ((rs (table-rows tb0)) (bs (rowstore-blocks rs)) (w0 (vec-len (table-cols tb0))))
+              (values t (make-fusedplan bs (pvec-len bs) (rowstore-tail rs) (pairp fc0) (funcall mk-pred fc0) w0 0 dmy dmy w0 maxr num-i64 key-fn (vec))))
+            (bind (ok1 l1 j1 lw1) (fused-join-step src sc base-n mk-pred)
+              (if (not ok1) (values nil nil)
+                (bind (okb1 tb1 fc1) (fused-base-src l1 sc)
+                  (if (and okb1 tb1 (fx= (vec-len (table-cols tb1)) lw1))
+                    (let* ((rs (table-rows tb1)) (bs (rowstore-blocks rs)))
+                      (values t (make-fusedplan bs (pvec-len bs) (rowstore-tail rs) (pairp fc1) (funcall mk-pred fc1) lw1 1 j1 dmy (fx+ lw1 (joinstep-w j1)) maxr num-i64 key-fn (vec))))
+                    (bind (ok2 l2 j2 lw2) (fused-join-step l1 sc base-n mk-pred)
+                      (if (not ok2) (values nil nil)
+                        (bind (okb2 tb2 fc2) (fused-base-src l2 sc)
+                          (if (and okb2 tb2 (fx= (vec-len (table-cols tb2)) lw2))
+                            (let* ((rs (table-rows tb2)) (bs (rowstore-blocks rs)))
+                              (values t (make-fusedplan bs (pvec-len bs) (rowstore-tail rs) (pairp fc2) (funcall mk-pred fc2) lw2 2 j2 j1 (fx+ lw2 (joinstep-w j2)) maxr num-i64 key-fn (vec))))
+                            (values nil nil))))))))))))))
+
+  ;; Prepares both FusedPlan and AggCfg for zero-closure concrete GROUP BY execution in store.sql.
+  (def (prepare-fused-agg v n ctx) ((src (Src v)) (sc (Schema v n)) (gb (list (BExpr v))) (specs (list (AggSpec v)))
+                                    (maxr i64) (mk-pred (fn ((list (BExpr v))) (fn ((vec v)) bool)))
+                                    (key-fn (fn (v i64) (values bool i64)))
+                                    (env ctx) (ev (fn ((BExpr v) (vec v) ctx) v)) (ev-plain (fn ((BExpr v) (vec v) ctx) v))
+                                    (vkey (fn (v) v)) (scalar-key (fn (v) (values i64 i64 str))) (int-key (fn (v) i64))
+                                    (text-of (fn (v) (? str))) (num-fast (fn (v) (values i64 i64 f64))) (num-i64 (fn (v) i64))
+                                    (num-f64 (fn (v) f64)) (val-f64 (fn (v) f64)) (null-p (fn (v) bool))
+                                    (num-info (fn (v) (values i64 i64 f64 (? Box64)))) (vcompare (fn (v v) i64))
+                                    (mk-null (fn () v)) (mk-int (fn (Box64) v)) (mk-real (fn (f64) v))
+                                    (vcat-fn (fn ((vec v) (vec v)) (vec v))))
+                                   -> (values bool (? (FusedPlan v)) (? (AggCfg v ctx)))
+    (if (or (null gb) (fx> (length specs) 255) (not (streamable-specs-p specs)) (agg-has-sub gb) (specs-have-sub specs))
+      (values nil nil nil)
+      (bind (ok fp) (prepare-fused-join src sc maxr mk-pred num-i64 key-fn)
+        (if (or (not ok) (null fp))
+          (values nil nil nil)
+          (let* ((svec (specs-to-vec specs num-fast 0 nil)) (ns (len svec)) (neff (effective-ns svec ns))
+                 (c0s (leading-star-p svec neff))
+                 (gmode (cond ((null gb) 0) ((null (cdr gb)) 1) ((null (cdr (cdr gb))) 2) (t 3)))
+                 (gb0 (if (fx>= gmode 1) (car gb) nil)) (gb1 (if (fx>= gmode 2) (car (cdr gb)) nil))
+                 (c0 (if gb0 (expr-col0 gb0) -1)) (c1 (if gb1 (expr-col0 gb1) -1))
+                 (cfg (make-aggcfg gb gmode c0 c1 gb0 gb1 svec ns neff c0s env ev ev-plain vkey scalar-key int-key text-of
+                                   num-fast num-i64 num-f64 val-f64 null-p num-info vcompare mk-null mk-int mk-real vcat-fn)))
+            (values t fp cfg)))))))

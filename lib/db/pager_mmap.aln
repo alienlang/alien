@@ -536,23 +536,46 @@
       (wr s2 (mx serv) (if (or (fx< e n) (fx= (rd-fx s2 (fx+ p 6)) 0)) 1 0))))
 
   ;; Copy the frame entries at words w .. end-1 with key <= hi to scan pairs cnt..; scan-n gets the count.
-  (def- frame-copy ((st !i64-vec) (w i64) (end i64) (hi i64) (cnt i64)) -> !i64-vec
+  (def- frame-copy-lp ((st !i64-vec) (w i64) (end i64) (hi i64) (cnt i64)) -> !i64-vec
     (if (or (fx>= w end) (fx> (rd-fx st w) hi) (fx>= cnt (pg/pager-scan-max)))
       (wr st (pg/pager-ix-scan-n) cnt)
-      (let ((o (pg/pager-ix-scan-key cnt)) (k (rd-fx st w)) (v (rd st (fx+ w 1))))
-        (frame-copy (wr (wr st o k) (fx+ o 1) v) (fx+ w 2) end hi (fx+ cnt 1)))))
+      (let ((o (fx+ 832 (fxshl cnt 1))) (k (rd-fx st w)) (v (rd st (fx+ w 1))))
+        (frame-copy-lp (wr (wr st o k) (fx+ o 1) v) (fx+ w 2) end hi (fx+ cnt 1)))))
+
+  ;; Frame run copy with 1..2-pair inline peel (skips loop frame/versioning guard on 1..2-word inline rows).
+  (def- frame-copy ((st !i64-vec) (w i64) (end i64) (hi i64) (_c i64)) -> !i64-vec
+    (if (or (fx>= w end) (fx> (rd-fx st w) hi))
+      (wr st 30 0)
+      (let* ((k0 (rd-fx st w)) (v0 (rd st (fx+ w 1))) ((s1 !i64-vec) (wr (wr st 832 k0) 833 v0)) (w1 (fx+ w 2)))
+        (if (or (fx>= w1 end) (fx> (rd-fx s1 w1) hi))
+          (wr s1 30 1)
+          (let* ((k1 (rd-fx s1 w1)) (v1 (rd s1 (fx+ w1 1))) ((s2 !i64-vec) (wr (wr s1 834 k1) 835 v1)) (w2 (fx+ w1 2)))
+            (if (or (fx>= w2 end) (fx> (rd-fx s2 w2) hi)) (wr s2 30 2) (frame-copy-lp s2 w2 end hi 2)))))))
 
   ;; Copy window entries j..15 with key <= hi to scan pairs cnt..; serv becomes 0 if any word lies outside fixnum.
-  (def- win-copy ((st !i64-vec) (wv i64-vec) (j i64) (hi i64) (cnt i64)) -> !i64-vec
+  (def- win-copy-lp ((st !i64-vec) (wv i64-vec) (j i64) (hi i64) (cnt i64)) -> !i64-vec
     (if (fx>= j 16)
-      (wr st (pg/pager-ix-scan-n) cnt)
+      (wr st 30 cnt)
       (let ((k (i64-vec-ref wv (fxshl j 1))) (v (i64-vec-ref wv (fx+ (fxshl j 1) 1))))
         (cond
-          ((not (fixnump k)) (wr st (mx serv) 0))
-          ((fx> k hi) (wr st (pg/pager-ix-scan-n) cnt))
-          ((not (fixnump v)) (wr st (mx serv) 0))
-          (t (let ((o (pg/pager-ix-scan-key cnt)))
-               (win-copy (wr (wr st o k) (fx+ o 1) v) wv (fx+ j 1) hi (fx+ cnt 1))))))))
+          ((not (fixnump k)) (wr st (mx serv) 0)) ((fx> k hi) (wr st 30 cnt)) ((not (fixnump v)) (wr st (mx serv) 0))
+          (t (let ((o (fx+ 832 (fxshl cnt 1)))) (win-copy-lp (wr (wr st o k) (fx+ o 1) v) wv (fx+ j 1) hi (fx+ cnt 1))))))))
+
+  ;; Window run copy with 1..2-pair inline peel (eliminates loop-versioning overhead on 1..2-word mapped lookups).
+  (def- win-copy ((st !i64-vec) (wv i64-vec) (j i64) (hi i64) (_c i64)) -> !i64-vec
+    (if (fx>= j 16) (wr st 30 0)
+      (let ((k0 (i64-vec-ref wv (fxshl j 1))) (v0 (i64-vec-ref wv (fx+ (fxshl j 1) 1))))
+        (cond
+          ((not (fixnump k0)) (wr st (mx serv) 0)) ((fx> k0 hi) (wr st 30 0)) ((not (fixnump v0)) (wr st (mx serv) 0))
+          (t (let (((s1 !i64-vec) (wr (wr st 832 k0) 833 v0)) (j1 (fx+ j 1)))
+               (if (fx>= j1 16) (wr s1 30 1)
+                 (let ((k1 (i64-vec-ref wv (fxshl j1 1))) (v1 (i64-vec-ref wv (fx+ (fxshl j1 1) 1))))
+                   (cond
+                     ((not (fixnump k1)) (wr s1 (mx serv) 0)) ((fx> k1 hi) (wr s1 30 1)) ((not (fixnump v1)) (wr s1 (mx serv) 0))
+                     (t (let (((s2 !i64-vec) (wr (wr s1 834 k1) 835 v1)) (j2 (fx+ j1 1)))
+                          (if (fx>= j2 16) (wr s2 30 2)
+                            (let ((k2 (i64-vec-ref wv (fxshl j2 1))))
+                              (if (and (fixnump k2) (fx> k2 hi)) (wr s2 30 2) (win-copy-lp s2 wv j2 hi 2)))))))))))))))
 
   ;; Mapped leaf run read: 8-word header (already read) + 32-word window (4 cache lines), using hv[6] for right sibling.
   (def- mapped-run-win ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (rr i64) (key i64) (rhi i64) (lo i64) (hb i64))
