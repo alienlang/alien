@@ -294,14 +294,14 @@
              (wt (resampletable-weights ytab))
              (b3 (fx* 3 (resampletable-max-taps ytab)))
              ((v1 !f64-vec)
-              (c/vconv-pairs3 hbuf vrow 0 0 cw
-                (fx* (fxmod (fx- y2 5) slots) rst) (fx* (fxmod (fx+ y2 6) slots) rst) (f64-vec-ref wt (fx+ b3 1))
-                (fx* (fxmod (fx- y2 4) slots) rst) (fx* (fxmod (fx+ y2 5) slots) rst) (f64-vec-ref wt (fx+ b3 2))
-                (fx* (fxmod (fx- y2 3) slots) rst) (fx* (fxmod (fx+ y2 4) slots) rst) (f64-vec-ref wt (fx+ b3 3)))))
-        (c/vconv-acc3 hbuf v1 0 0 cw
-          (fx* (fxmod (fx- y2 2) slots) rst) (fx* (fxmod (fx+ y2 3) slots) rst) (f64-vec-ref wt (fx+ b3 4))
-          (fx* (fxmod (fx- y2 1) slots) rst) (fx* (fxmod (fx+ y2 2) slots) rst) (f64-vec-ref wt (fx+ b3 5))
-          (fx* (fxmod y2 slots) rst) (fx* (fxmod (fx+ y2 1) slots) rst) (f64-vec-ref wt (fx+ b3 6))))
+              (c/vconv-acc3-k (c/fill-f64-span vrow 0 cw 0.0) hbuf wt (fx+ b3 1) 0 cw
+                (fx* (fxmod (fx- y2 5) slots) rst) (fx* (fxmod (fx+ y2 6) slots) rst)
+                (fx* (fxmod (fx- y2 4) slots) rst) (fx* (fxmod (fx+ y2 5) slots) rst)
+                (fx* (fxmod (fx- y2 3) slots) rst) (fx* (fxmod (fx+ y2 4) slots) rst))))
+        (c/vconv-acc3-k v1 hbuf wt (fx+ b3 4) 0 cw
+          (fx* (fxmod (fx- y2 2) slots) rst) (fx* (fxmod (fx+ y2 3) slots) rst)
+          (fx* (fxmod (fx- y2 1) slots) rst) (fx* (fxmod (fx+ y2 2) slots) rst)
+          (fx* (fxmod y2 slots) rst) (fx* (fxmod (fx+ y2 1) slots) rst)))
       (let* ((l (i32-vec-ref (resampletable-lefts ytab) y))
              (cnt (i32-vec-ref (resampletable-counts ytab) y))
              (base (fx* y (resampletable-max-taps ytab)))
