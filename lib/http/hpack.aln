@@ -314,12 +314,12 @@
     (ring (vec (vec HpackField)))
     (geom i64))
 
-  ;; Compact 6-field decoder table: 8x16 chunked ring (only 16 vec-sets/flush!) + flat 128-lane fsizes i32-vec
-  ;; for <= 4096 B tables (1 i32-vec-ref on dynamic hits & evictions -> ZERO HpackField/str tag checks!).
+  ;; Compact 6-field decoder table: 8x16 chunked ring + flat 128 B u8-vec fsizes (2 cache lines vs 8, min(esz, 255))
+  ;; for <= 4096 B tables (1 u8-vec-ref on dynamic hits & evictions -> ZERO HpackField/str tag checks for esz < 255!).
   ;; icnt = inserted | (count<<30); scr = size | (capacity<<22) | (rlen<<44).
   (struct HTable
     (ring (vec (vec HpackField)))
-    (fsizes i32-vec)
+    (fsizes u8-vec)
     (recent (list HpackField))
     (icnt i64)
     (scr i64)
@@ -352,16 +352,16 @@
     (pow2-at-least (fxshr max-size 5) 128))
 
   ;; An empty table whose ring can hold every entry of a max-size table, with current capacity cap.
-  ;; Uses 8x16 chunked ring + flat 128-lane fsizes for <= 4096 B tables, and chunked HTableLarge above 4096 B.
+  ;; Uses 8x16 chunked ring + flat 128 B u8-vec fsizes for <= 4096 B tables, and chunked HTableLarge above 4096 B.
   (def- tb-new ((max-size i64) (cap i64)) -> HTable
     (let ((s (slots-for max-size)))
       (if (fx= s 128)
         (let ((ec (vec-make 16 (empty-field))))
-          (make-htable (vec-make 8 ec) (i32-vec-make 128 0) nil 0 (ht-mk-scr 0 cap 0) nil))
+          (make-htable (vec-make 8 ec) (u8-vec-make 128 0) nil 0 (ht-mk-scr 0 cap 0) nil))
         (let* ((cs (fxshr (fx+ (log2 s 0) 1) 1))
                (n (fxshl 1 cs))
                (ec (vec-make n (empty-field))))
-          (make-htable (vec-make 0 ec) (i32-vec-make 0 0) nil 0 (ht-mk-scr-lg 0 cap 0)
+          (make-htable (vec-make 0 ec) (u8-vec-make 0 0) nil 0 (ht-mk-scr-lg 0 cap 0)
                        (make-htablelarge (vec-make (fxshr s cs) ec) (fxor cs (fxshl (fx- s 1) 4))))))))
 
   ;; Entry stored at chunked ring slot (for > 4096 B tables).
@@ -373,17 +373,7 @@
     (let ((c (fxshr slot cs)))
       (put ring c (put (vec-ref ring c) (fxand slot cm) f))))
 
-  ;; Inline 0..3 fast lookup for short recent lists without jump-table indirect branch mispredicts!
-  (defmacro recent-h-fast (xs d)
-    `(let ((xs# ,xs) (d# ,d))
-       (cond
-         ((fx= d# 0) (car xs#))
-         ((fx= d# 1) (car (cdr xs#)))
-         ((fx= d# 2) (car (cdr (cdr xs#))))
-         ((fx= d# 3) (car (cdr (cdr (cdr xs#)))))
-         (else (recent-h-nth xs# d#)))))
-
-  ;; Returns the d-th element (0 = newest) of a short recent list (d < rlen <= 15); unrolled 0..3 fast path!
+  ;; Returns the d-th element (0 = newest) of a recent list (d < rlen <= 15 for <= 4096 B tables, up to 255 for HTableLarge).
   (def- recent-h-nth ((xs (list HpackField)) (d i64)) -> HpackField
     (cond
       ((fx= d 0) (car xs))
@@ -401,7 +391,7 @@
   ;; Entry at relative index d (0 = newest); constant-shift cshift=4 vec-ref fast path for <= 4096 B tables!
   (def- tb-get ((tb HTable) (d i64)) -> HpackField
     (if (fx< d (ht-rlen tb))
-      (recent-h-fast (htable-recent tb) d)
+      (recent-h-nth (htable-recent tb) d)
       (let ((lg (htable-large tb)))
         (if (null lg)
           (let ((slot (fxand (fx- (ht-ins tb) d) 127)))
@@ -412,6 +402,10 @@
   (defmacro field-size-inline (f)
     `(let ((fs# ,f)) (fx+ (fx+ (len (hpackfield-name fs#)) (len (hpackfield-value fs#))) 32)))
 
+  ;; Section 4.1 size saturated to u8 [0..255] (255 = sentinel to fall back to exact field-size-inline).
+  (defmacro fsz-byte (f)
+    `(let ((z# (field-size-inline ,f))) (if (fx< z# 255) z# 255)))
+
   ;; Section 4.1 size of a stored field.
   (def- field-size ((f HpackField)) -> i64
     (field-size-inline f))
@@ -420,48 +414,48 @@
   (def- take-h ((xs (list HpackField)) (k i64)) -> (list HpackField)
     (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-h (cdr xs) (fx- k 1)))))
 
-  ;; Scatters an aligned 1..16 recent batch into one 16-slot chunk + flat 128-lane fsizes (ch FIRST -> __pwf!).
-  (def- fill-h-chunk-sz ((ch (!vec HpackField)) (sz !i32-vec) (xs (list HpackField)) (slot i64))
-    -> (values (vec HpackField) i32-vec)
+  ;; Scatters an aligned 1..16 recent batch into one 16-slot chunk + flat 128 B u8-vec fsizes (ch FIRST -> __pwf!).
+  (def- fill-h-chunk-sz ((ch (!vec HpackField)) (sz !u8-vec) (xs (list HpackField)) (slot i64))
+    -> (values (vec HpackField) u8-vec)
     (if (null xs) (values ch sz)
       (let* ((f (car xs)) (s (fxand slot 127))
              ((c1 (!vec HpackField)) (vec-set ch (fxand s 15) f))
-             ((z1 !i32-vec) (i32-vec-set sz s (fx+ (field-size-inline f) 268435456))))
+             ((z1 !u8-vec) (u8-vec-set sz s (fsz-byte f))))
         (fill-h-chunk-sz c1 z1 (cdr xs) (fx- slot 1)))))
 
   ;; Clones existing chunk src[0..n) into a fresh !vec before partial-chunk flush (dst FIRST -> __pwf!).
   (def- clone-h-chunk ((dst (!vec HpackField)) (src (vec HpackField)) (i i64) (n i64)) -> (!vec HpackField)
     (if (fx>= i n) dst (clone-h-chunk (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Fills 16 consecutive fsizes[base+j] lanes packed with (1 << 28) for 1-sub SWAR dec-fields-fast!
-  (def- fill-h-sizes-16 ((sz !i32-vec) (ch (vec HpackField)) (j i64) (base i64)) -> i32-vec
+  ;; Compact 16-entry saturated u8 size writer for 128 B u8-vec fsizes (1 copy of fsz-byte -> < 400 B in L1i, 100% __pwf!).
+  (def- fill-h-sizes-u8 ((sz !u8-vec) (ch (vec HpackField)) (j i64) (base i64)) -> u8-vec
     (if (fx>= j 16)
       sz
-      (fill-h-sizes-16 (i32-vec-set sz (fx+ base j) (fx+ (field-size-inline (vec-ref ch j)) 268435456)) ch (fx+ j 1) base)))
+      (fill-h-sizes-u8 (u8-vec-set sz (fx+ base j) (fsz-byte (vec-ref ch j))) ch (fx+ j 1) base)))
 
   ;; Zero-vec-set 16-entry flush for aligned full batches (nxs == 16, 99.99% of flushes!): builds the 16-slot chunk in ONE
-  ;; inline `(vec ...)` allocation (eliminates 16 rt_fbip_vec_set calls + 16 write barriers!). The unreachable `c < 0`
-  ;; self-call prevents -O2 from inlining the 16-arg vec literal into hot tb-insert (preserves L1i & binary size).
-  (def- flush-h-16-fast ((ring (vec (vec HpackField))) (fsizes i32-vec) (z128 i32-vec) (c i64) (xs (list HpackField)))
-    -> (values (vec (vec HpackField)) i32-vec)
+  ;; inline `(vec ...)` allocation and updates flat 128 B u8-vec fsizes; unreachable `(fx< c 0)` self-call prevents -O2 inlining into tb-insert.
+  (def- flush-h-16-fast ((ring (vec (vec HpackField))) (fsizes u8-vec) (c i64) (xs (list HpackField)))
+    -> (values (vec (vec HpackField)) u8-vec)
     (if (fx< c 0)
-      (flush-h-16-fast ring fsizes z128 0 xs)
+      (flush-h-16-fast ring fsizes 0 xs)
       (let* ((f15 (car xs)) (t14 (cdr xs)) (f14 (car t14)) (t13 (cdr t14)) (f13 (car t13)) (t12 (cdr t13)) (f12 (car t12))
              (t11 (cdr t12)) (f11 (car t11)) (t10 (cdr t11)) (f10 (car t10)) (t9 (cdr t10)) (f9 (car t9)) (t8 (cdr t9)) (f8 (car t8))
              (t7 (cdr t8)) (f7 (car t7)) (t6 (cdr t7)) (f6 (car t6)) (t5 (cdr t6)) (f5 (car t5)) (t4 (cdr t5)) (f4 (car t4))
              (t3 (cdr t4)) (f3 (car t3)) (t2 (cdr t3)) (f2 (car t2)) (t1 (cdr t2)) (f1 (car t1)) (f0 (car (cdr t1)))
-             (ch (vec f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15)))
-        (values (put ring c ch) (fill-h-sizes-16 (i32-vec-add fsizes z128) ch 0 (fxshl c 4))))))
+             (ch (vec f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15))
+             ((z0 !u8-vec) (u8-vec-copy (u8-vec-make 128 0) 0 fsizes 0 128)))
+        (values (put ring c ch) (fill-h-sizes-u8 z0 ch 0 (fxshl c 4))))))
 
-  ;; Flushes a 1..16 entry recent batch ending at (id & 15) == 15 into 8x16 ring + flat 128-lane fsizes via cached-zero SIMD copy!
-  (def- flush-h-128 ((ring (vec (vec HpackField))) (fsizes i32-vec) (z128 i32-vec) (id i64) (xs (list HpackField)) (nxs i64))
-    -> (values (vec (vec HpackField)) i32-vec)
+  ;; Flushes a 1..16 entry recent batch ending at (id & 15) == 15 into 8x16 ring + flat 128 B u8-vec fsizes!
+  (def- flush-h-128 ((ring (vec (vec HpackField))) (fsizes u8-vec) (id i64) (xs (list HpackField)) (nxs i64))
+    -> (values (vec (vec HpackField)) u8-vec)
     (let* ((slot (fxand id 127)) (c (fxshr slot 4)))
       (if (fx= nxs 16)
-        (flush-h-16-fast ring fsizes z128 c xs)
+        (flush-h-16-fast ring fsizes c xs)
         (let* (((dst (!vec HpackField)) (clone-h-chunk (vec-make 16 (empty-field)) (vec-ref ring c) 0 16))
-               ((z0 !i32-vec) (i32-vec-add fsizes z128)))
-          (bind ((ch2 (vec HpackField)) (z2 i32-vec)) (fill-h-chunk-sz dst z0 xs slot)
+               ((z0 !u8-vec) (u8-vec-copy (u8-vec-make 128 0) 0 fsizes 0 128)))
+          (bind ((ch2 (vec HpackField)) (z2 u8-vec)) (fill-h-chunk-sz dst z0 xs slot)
             (values (put ring c ch2) z2))))))
 
   ;; Writes an aligned batch of recent entries (id, id-1, ...) into one fresh affine chunk (> 4096 B tables).
@@ -477,8 +471,8 @@
                                       (clone-h-chunk (vec-make clen (empty-field)) (vec-ref ring c) 0 clen))))
       (put ring c (fill-h-chunk dst xs slot cm))))
 
-  ;; 8x16 6-register-arg eviction reading precomputed flat fsizes (ZERO HpackField/str tag checks!); cr = cnt | (rlen<<20).
-  (def- tb-evict-128 ((ring (vec (vec HpackField))) (fsizes i32-vec) (ins i64) (cr i64) (sz i64) (rec (list HpackField)) (target i64))
+  ;; 8x16 eviction reading 128 B u8-vec fsizes (ZERO HpackField/str tag checks for esz < 255!); cr = cnt | (rlen<<20).
+  (def- tb-evict-128 ((ring (vec (vec HpackField))) (fsizes u8-vec) (ins i64) (cr i64) (sz i64) (rec (list HpackField)) (target i64))
     -> (values (vec (vec HpackField)) i64 i64 (list HpackField) i64)
     (let ((cnt (fxand cr 1048575)) (rlen (fxshr cr 20)))
       (if (or (fx<= sz target) (fx<= cnt 0))
@@ -488,7 +482,8 @@
             (let ((esz (field-size-inline (recent-h-nth rec d-old))))
               (tb-evict-128 ring fsizes ins (fx- cr 1) (let ((ns (fx- sz esz))) (if (fx< ns 0) 0 ns)) rec target))
             (let* ((slot (fxand (fx- ins d-old) 127))
-                   (esz (fxand (i32-vec-ref fsizes slot) 268435455))
+                   (fb (u8-vec-ref fsizes slot))
+                   (esz (if (fx< fb 255) fb (field-size-inline (vec-ref (vec-ref ring (fxshr slot 4)) (fxand slot 15)))))
                    (ns (fx- sz esz))
                    (r2 (if (fx> esz 256)
                          (let ((c (fxshr slot 4))) (put ring c (put (vec-ref ring c) (fxand slot 15) (empty-field))))
@@ -551,8 +546,8 @@
 
   ;; Cold decoder table insert slow path (multi-entry eviction or warm-up fill for <= 4096 B, and > 4096 B tables).
   ;; Impossible self-call guard keeps -O2 from inlining cold multi-evict/large code into hot dec-lit-idx-fast (-3.2 KiB L1i!).
-  (def- tb-insert-slow ((tb HTable) (z128 i32-vec) (f HpackField) (esz i64) (cap i64)) -> HTable
-    (if (fx< cap -1) (tb-insert-slow tb z128 f esz 0)
+  (def- tb-insert-slow ((tb HTable) (f HpackField) (esz i64) (cap i64)) -> HTable
+    (if (fx< cap -1) (tb-insert-slow tb f esz 0)
       (let* ((lg (htable-large tb)))
         (if (not (null lg))
           (tb-insert-large tb lg f esz cap)
@@ -565,13 +560,12 @@
                     (tb-evict-128 (htable-ring tb) fsz ins (fxor cnt (fxshl rl 20)) sz (htable-recent tb) tgt))
               (let* ((id (fxand (fx+ ins 1) 1073741823)) (rec2 (cons f rec1)) (rl2 (fx+ rl1 1)))
                 (if (fx= (fxand id 15) 15)
-                  (bind ((r2 (vec (vec HpackField))) (z2 i32-vec)) (flush-h-128 r1 fsz z128 id rec2 rl2)
+                  (bind ((r2 (vec (vec HpackField))) (z2 u8-vec)) (flush-h-128 r1 fsz id rec2 rl2)
                     (make-htable r2 z2 nil (ht-mk-icnt id (fx+ cnt1 1)) (ht-mk-scr (fx+ sz1 esz) cap 0) nil))
                   (make-htable r1 fsz rec2 (ht-mk-icnt id (fx+ cnt1 1)) (ht-mk-scr (fx+ sz1 esz) cap rl2) nil)))))))))
 
-  ;; @opt-hot Adds f (entry size esz) after evicting room: compact steady-state 1-evict hot path with ONE single tb-insert-slow
-  ;; tail-call (prevents -O2 from inlining tb-insert-slow twice into dec-lit-idx-fast, saving ~5.4 KiB of L1i!).
-  (def- tb-insert ((tb HTable) (z128 i32-vec) (f HpackField) (esz i64)) -> HTable
+  ;; @opt-hot Adds f (entry size esz) after evicting room: compact steady-state 1-evict hot path reading 128 B u8-vec fsizes.
+  (def- tb-insert ((tb HTable) (f HpackField) (esz i64)) -> HTable
     (let* ((scr (htable-scr tb)) (cap (fxand (fxshr scr 22) 4194303)))
       (if (fx> esz cap)
         (tb-evict-to tb 0)
@@ -579,17 +573,17 @@
                (sz (fxand scr 4194303)) (rl (fxshr scr 44)) (tgt (fx- cap esz))
                (fsz (htable-fsizes tb))
                (oesz (if (and (fx< rl 16384) (fx> sz tgt) (fx> cnt rl))
-                       (fxand (i32-vec-ref fsz (fxand (fx- ins (fx- cnt 1)) 127)) 268435455)
-                       999))
+                       (u8-vec-ref fsz (fxand (fx- ins (fx- cnt 1)) 127))
+                       255))
                (ns (fx- sz oesz)))
-          (if (and (fx<= oesz 256) (fx<= ns tgt))
+          (if (and (fx< oesz 255) (fx<= ns tgt))
             (let* ((id (fxand (fx+ ins 1) 1073741823)) (rec2 (cons f (htable-recent tb))) (rl2 (fx+ rl 1))
                    (nsz (fx+ (if (fx< ns 0) 0 ns) esz)))
               (if (fx= (fxand id 15) 15)
-                (bind ((r2 (vec (vec HpackField))) (z2 i32-vec)) (flush-h-128 (htable-ring tb) fsz z128 id rec2 rl2)
+                (bind ((r2 (vec (vec HpackField))) (z2 u8-vec)) (flush-h-128 (htable-ring tb) fsz id rec2 rl2)
                   (make-htable r2 z2 nil (ht-mk-icnt id cnt) (ht-mk-scr nsz cap 0) nil))
                 (make-htable (htable-ring tb) fsz rec2 (ht-mk-icnt id cnt) (ht-mk-scr nsz cap rl2) nil)))
-            (tb-insert-slow tb z128 f esz cap))))))
+            (tb-insert-slow tb f esz cap))))))
 
   ;; Sets the current capacity (after evicting down to it), preserving the large-table flag bit 58 in scr.
   (def- tb-set-capacity ((tb HTable) (cap i64)) -> HTable
@@ -600,19 +594,19 @@
 
   ;; Copies the live entries of tb, oldest first, into a fresh table sized for max-size (used when the protocol
   ;; limit grows past the ring).
-  (def- tb-regrow ((src HTable) (z128 i32-vec) (k i64) (dst HTable)) -> HTable
+  (def- tb-regrow ((src HTable) (k i64) (dst HTable)) -> HTable
     (if (fx< k 0)
       dst
       (let ((f (tb-get src k)))
-        (tb-regrow src z128 (fx- k 1) (tb-insert dst z128 f (field-size-inline f))))))
+        (tb-regrow src (fx- k 1) (tb-insert dst f (field-size-inline f))))))
 
   ;; Ensures the ring can hold every entry of a max-size table.
-  (def- tb-fit ((tb HTable) (z128 i32-vec) (max-size i64)) -> HTable
+  (def- tb-fit ((tb HTable) (max-size i64)) -> HTable
     (let* ((lg (htable-large tb))
            (slots (if (null lg) 128 (fx+ (fxshr (htablelarge-geom lg) 4) 1))))
       (if (fx>= slots (fxshr max-size 5))
         tb
-        (tb-regrow tb z128 (fx- (ht-cnt tb) 1) (tb-new max-size (ht-cap tb))))))
+        (tb-regrow tb (fx- (ht-cnt tb) 1) (tb-new max-size (ht-cap tb))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Decoder
@@ -628,7 +622,6 @@
     (statics (vec HpackField))
     (ssizes i32-vec)
     (lut i32-vec)
-    (z128 i32-vec)
     (smax i64)
     (init-rem-bf i64)
     (limits HpackLimits))
@@ -649,7 +642,7 @@
     (let* ((mx (hpacklimits-max-table-size lim)) (cap (if (fx< mx 4096) mx 4096)) (sf (static-fields 0))
            (irbf (fxor (hpacklimits-max-list-bytes lim) (fxshl (hpacklimits-max-fields lim) 28)))
            (cfg (make-hpackdeccfg sf (static-sizes-loop sf 0 (i32-vec-make 61 0)) (hf/huff-lut32-new)
-                                  (i32-vec-make 128 0) (hpacklimits-max-string-bytes lim) irbf lim)))
+                                  (hpacklimits-max-string-bytes lim) irbf lim)))
       (make-hpackdecoder (tb-new (if (fx> mx 4096) mx 4096) cap) cfg mx)))
 
   ;; A decoder with hpack-default-limits.
@@ -661,7 +654,7 @@
   (def hpack-decoder-set-max-table-size ((d HpackDecoder) (v i64)) -> HpackDecoder
     (let* ((mx (clamp v 0 1048576))
            (cfg (hpackdecoder-cfg d))
-           (tb (tb-fit (hpackdecoder-tb d) (hpackdeccfg-z128 cfg) mx)))
+           (tb (tb-fit (hpackdecoder-tb d) mx)))
       (make-hpackdecoder tb cfg (hd-mk-mxn mx (or (hd-need d) (fx> (ht-cap tb) mx))))))
 
   ;; Current dynamic table size in Section 4.1 octets.
@@ -693,7 +686,7 @@
                                  (hpacklimits-max-string-bytes lim))))
       (make-hpackdecoder (hpackdecoder-tb d)
                          (make-hpackdeccfg (hpackdeccfg-statics cfg) (hpackdeccfg-ssizes cfg) (hpackdeccfg-lut cfg)
-                                           (hpackdeccfg-z128 cfg) (hpacklimits-max-string-bytes lim)
+                                           (hpacklimits-max-string-bytes lim)
                                            (fxor (hpacklimits-max-list-bytes nl) (fxshl (hpacklimits-max-fields nl) 28)) nl)
                          (hpackdecoder-mx-need d))))
 
@@ -795,7 +788,7 @@
           (cond
             ((not (fx= code 0)) (values tb nil q2 (str-bad-err code "field value")))
             ((fx= rep 1)
-             (values (tb-insert tb (hpackdeccfg-z128 cfg) (make-hpackfield name value 0) (hpack-entry-size name value))
+             (values (tb-insert tb (make-hpackfield name value 0) (hpack-entry-size name value))
                      (make-hpackfield name value 1) q2 nil))
             (t (values tb (make-hpackfield name value rep) q2 nil)))))))
 
@@ -847,7 +840,7 @@
               (if (fx= vlen 0)
                 (values tb nil -1)
                 (let ((esz (fx+ (fx+ nlen vlen) 32)) (f0 (make-hpackfield name val 0)) (f1 (make-hpackfield name val 1)))
-                  (values (tb-insert tb (hpackdeccfg-z128 cfg) f0 esz) f1 (fxor (fx+ q1 vn) (fxshl esz 28)))))))))))
+                  (values (tb-insert tb f0 esz) f1 (fxor (fx+ q1 vn) (fxshl esz 28)))))))))))
 
   ;; Cold error builder for dec-loop (non-inlined via impossible self-call guard -> cuts ~1.2 KiB L1i from dec-fields-fast!).
   (def- dec-loop-err ((tb HTable) (kind i64) (ix i64)) -> (values HTable (list HpackField) (? HpackError))
@@ -892,7 +885,10 @@
                          (ring-ok (fx>= d0 (fxshr (htable-scr tb) 44)))
                          (slot (if ring-ok (fxand (fx- (ht-ins tb) d0) 127) 0))
                          (f (if ring-ok (vec-ref (vec-ref (htable-ring tb) (fxshr slot 4)) (fxand slot 15)) (tb-get tb d0)))
-                         (u2 (fx+ used (if ring-ok (fxand (i32-vec-ref (htable-fsizes tb) slot) 268435455) (field-size-inline f)))))
+                         (u2 (fx+ used (if ring-ok
+                                         (let ((fb (u8-vec-ref (htable-fsizes tb) slot)))
+                                           (if (fx< fb 255) fb (field-size-inline f)))
+                                         (field-size-inline f)))))
                     (cond
                       ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
                       ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
@@ -1020,7 +1016,8 @@
                      (let* ((ring (htable-ring tb)) (fsz (htable-fsizes tb)) (ins (fxand ic 1073741823))
                             (sl1 (fxand (fx- ins d0) 127))
                             (f (vec-ref (vec-ref ring (fxshr sl1 4)) (fxand sl1 15)))
-                            (r2 (fx- rem-bf (i32-vec-ref fsz sl1))))
+                            (fb (u8-vec-ref fsz sl1))
+                            (r2 (fx- rem-bf (fx+ (if (fx< fb 255) fb (field-size-inline f)) 268435456))))
                        (if (fx= (fxand r2 562950087639040) 0)
                          (let ((p1 (fx+ p 1)))
                            (if (fx< p1 end)
@@ -1030,7 +1027,8 @@
                                    (if (and (fx>= d2 rl) (fx< d2 cnt))
                                      (let* ((sl2 (fxand (fx- ins d2) 127))
                                             (f2 (vec-ref (vec-ref ring (fxshr sl2 4)) (fxand sl2 15)))
-                                            (r3 (fx- r2 (i32-vec-ref fsz sl2))))
+                                            (fb2 (u8-vec-ref fsz sl2))
+                                            (r3 (fx- r2 (fx+ (if (fx< fb2 255) fb2 (field-size-inline f2)) 268435456))))
                                        (if (fx= (fxand r3 562950087639040) 0)
                                          (dec-fields-fast cfg tb s (fx+ p 2) r3 (cons f2 (cons f acc)))
                                          (dec-swar-err tb r3)))
@@ -1041,7 +1039,7 @@
                     (t
                      (let* ((lg (htable-large tb))
                             (f (if (or (null lg) (fx< d0 (ht-rlen tb)))
-                                 (recent-h-fast (htable-recent tb) d0)
+                                 (recent-h-nth (htable-recent tb) d0)
                                  (tb-get-large lg (fxand ic 1073741823) d0)))
                             (r2 (fx- rem-bf (fx+ (field-size-inline f) 268435456))))
                        (if (fx= (fxand r2 562950087639040) 0)
@@ -1176,10 +1174,13 @@
       ((fx= n 1) (fx= (byte a 0) (byte b 0)))
       (t t)))
 
-  ;; Fast string equality: 1-instruction pointer-eq shortcut, then length gate + compact word compare.
+  ;; Fast string equality: 1-instruction pointer-eq shortcut, inline stringp narrowing (ZERO rt_b_len call on vec-ref!), then compact word compare.
   (defmacro str-eq? (a b)
-    `(let (((sa# str) ,a) ((sb# str) ,b))
-       (or (eq sa# sb#) (let ((la# (len sa#))) (and (fx= la# (len sb#)) (str-eq-bytes sa# sb# la#))))))
+    `(let ((sa# ,a) ((sb# str) ,b))
+       (or (eq sa# sb#)
+           (and (stringp sa#)
+                (let ((la# (len sa#)))
+                  (and (fx= la# (len sb#)) (str-eq-bytes sa# sb# la#)))))))
 
   ;; Full-byte 29-bit hash for > 28 B strings: Castagnoli bytes-crc32c, so every input byte (the last ones included)
   ;; reaches the low pflat/nflat/pheads bucket bits; kept out of line so str-hash-inline and enc-loop stay compact in L1i.
