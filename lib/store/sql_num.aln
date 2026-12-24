@@ -7,7 +7,7 @@
           NumScan make-numscan numscan-rc numscan-st numscan-me numscan-ee numscan-digits scan-num
           fix-num-text text-to-real IntScan make-intscan intscan-rc intscan-val text-to-int
           real-to-int-box real-int-p real-same-as-int real-text hex-text real-text-e20 fmt-fixed
-          round-fixed-f64 shl64-box shr64-box)
+          round-fixed-f64 shl64-box shr64-box clamp32-box tdiv-box tmod-box bit-op-box)
 
   ;; Signed 64-bit integer box preserving the full SQLite range past 61-bit fixnums.
   (struct Box64 (v i64))
@@ -416,4 +416,29 @@
 
   ;; Signed 64-bit integer shifted right arithmetically by n bits (boxed to preserve 64-bit range).
   (def shr64-box ((x Box64) (n i64)) -> Box64
-    (if (fx<= n 0) x (shr64-box (make-box64 (/ (box64-v x) 2)) (fx- n 1)))))
+    (if (fx<= n 0) x (shr64-box (make-box64 (/ (box64-v x) 2)) (fx- n 1))))
+
+  ;; Low 32 bits of a 64-bit integer as a signed int (sqlite3_value_int).
+  (def clamp32-box ((b Box64)) -> i64
+    (let ((m (mod (box64-v b) 4294967296))) (if (>= m 2147483648) (- m 4294967296) m)))
+
+  ;; Truncating 64-bit division q = trunc(x / y) (C semantics).
+  (def tdiv-box ((a Box64) (b Box64)) -> Box64
+    (let* ((x (box64-v a)) (y (box64-v b)) (q (/ x y)))
+      (make-box64 (if (and (not (= (mod x y) 0)) (< q 0)) (+ q 1) q))))
+
+  ;; Remainder with the sign of the dividend (C semantics).
+  (def tmod-box ((a Box64) (b Box64)) -> Box64
+    (let* ((x (box64-v a)) (y (box64-v b)) (r (mod x y)))
+      (make-box64 (if (and (not (= r 0)) (not (eq (< r 0) (< x 0)))) (- r y) r))))
+
+  ;; Bitwise operators (17 &, 18 |, 19 <<, 20 >>) on signed 64-bit two's complement integers.
+  (def bit-op-box ((op i64) (a Box64) (b Box64)) -> Box64
+    (let ((x (box64-v a)) (y (box64-v b)))
+      (if (or (fx= op 17) (fx= op 18))
+        (let* ((xl (mod x 4294967296)) (xh (/ x 4294967296)) (yl (mod y 4294967296)) (yh (/ y 4294967296))
+               (lo (if (fx= op 17) (fxand xl yl) (fxor xl yl))) (hi (if (fx= op 17) (fxand xh yh) (fxor xh yh))))
+          (make-box64 (+ (* hi 4294967296) lo)))
+        (let ((n (if (fx= op 19) y (- 0 y))))
+          (cond ((>= n 64) (make-box64 0)) ((>= n 0) (shl64-box a n))
+                ((<= n -64) (make-box64 (if (< x 0) -1 0))) (t (shr64-box a (- 0 n)))))))))
