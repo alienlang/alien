@@ -174,25 +174,6 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and under Valgrind Memcheck), the AlienFSM leaf suite, and the ACR HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).
-- **`make alien-dev`:** Builds the split Pure-Alien interactive hot-reload dev harness
-  (`build/alien-dev` stock `-O2` fast CLI / `serve-stdio` / `serve-mcp` MCP JSON-RPC 2.0 server plus
-  sibling `--acr -O2` `build/alien-dev-daemon` from [`tools/alien_dev.aln`](../tools/alien_dev.aln),
-  [`tools/alien_dev_daemon.aln`](../tools/alien_dev_daemon.aln),
-  [`tools/dev_studio_shell.aln`](../tools/dev_studio_shell.aln), and `lib/devtools/dev_studio_*.aln`;
-  see [`docs/designs/compiler/alien-dev-studio-design.md`](designs/compiler/alien-dev-studio-design.md)
-  and the [A/B iteration benchmark report](../bench/dev_studio/README.md)), unifying Touch UI,
-  AlienGame 2D, and AlienBrowser behind `start` (Linux resident daemon isolated via `setsid` with
-  private `0700` per-UID runtime dir, nonblocking ACR Unix sockets, optional `--mirror`, and optional
-  `--http-port` loopback preview), `reload`, `input`/`step`, `inspect` (with
-  `--diff-only`/`--diff-against`, layout, touch-target, opaque-backing WCAG contrast, truncation, and
-  120 Hz frame-budget linting), `capture` (`--png`/`--gif`/`--diff-against`), `snapshot`/`replay`
-  (`--filmstrip`), `batch`, `amdp-export`/`amdp-push`/`amdp-serve` (live `AMDP v1` Web/Wasm32 +
-  mutual-HMAC TCP iOS/Android bridge), `serve-stdio`, `serve-mcp`, and `export-test`.
-- **`make test-dev-studio`:** Builds `build/alien-dev` and `build/alien-dev-daemon` and runs the
-  Pure-Alien interactive hot-reload dev harness core, security, daemon, MCP, batch, visual-diff,
-  filmstrip, and live AMDP bridge suites
-  ([`tests/tooling/dev_studio_test.aln`](../tests/tooling/dev_studio_test.aln) and
-  [`tests/tooling/dev_studio_phase2_test.aln`](../tests/tooling/dev_studio_phase2_test.aln)).
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).
 - **`make test-ml-dw-gpu`:** Runs the GPU-free AlienDW-GPU Pure-Alien PTX 7.8/8.5 and C-ABI v1 verification suite ([`ext/ml/dw_gpu/Makefile`](../ext/ml/dw_gpu/Makefile) `line-gate`, `c11-check`, `host-test`, `aln-test`, `aln-ffi-check`, and [`tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln`](../tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln)).
 - **`make ptx-check`:** Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`).
