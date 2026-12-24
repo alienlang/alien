@@ -1,14 +1,16 @@
 /* AMUIKitHostAnim.h -- 120 Hz CADisplayLink physics, AMBS streaming, AmVarList & gesture primitives.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
+- (void)animSlot:(AmAnimHandle)h op:(int64_t)op {
+  (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, op);
+}
 - (void)ensureAnimDisplayLink {
   if (_animDisplayLink != nil) return;
-  AMUIKitDisplayLinkProxy *proxy = [[AMUIKitDisplayLinkProxy alloc] init];
+  AMUIKitDisplayLinkProxy *proxy = [AMUIKitDisplayLinkProxy new];
   proxy.target = self;
   CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
-  if (@available(iOS 15.0, *)) {
+  if (@available(iOS 15.0, *))
     dl.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
-  }
   _animLastTs = 0.0;
   _animDisplayLink = dl;
   [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -73,14 +75,14 @@
                                   to:(double)target
                            stiffness:(double)stiffness
                              damping:(double)damping {
-  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
+  assertMain(@"Alien physics animation");
   if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8)
     return AM_ANIM_INVALID_HANDLE;
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
   AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
   if (am_anim_handle_valid(h)) {
-    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, 1);
+    [self animSlot:h op:1];
     [self ensureAnimDisplayLink];
   }
   return h;
@@ -90,12 +92,12 @@
                                 to:(AmHeroRect)toRect
                          stiffness:(double)stiffness
                            damping:(double)damping {
-  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
+  assertMain(@"Alien physics animation");
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
   AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
   if (am_anim_handle_valid(h)) {
-    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, 2);
+    [self animSlot:h op:2];
     _animHeroFrom[h.slot] = fromRect;
     _animHeroTo[h.slot] = toRect;
     [self ensureAnimDisplayLink];
@@ -103,28 +105,27 @@
   return h;
 }
 - (BOOL)retargetSpring:(AmAnimHandle)handle to:(double)newTarget {
-  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
+  assertMain(@"Alien physics animation");
   return am_anim_spring_retarget(&_animEngine, handle, newTarget) ? YES : NO;
 }
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
-  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
+  assertMain(@"Alien physics animation");
   if (am_anim_cancel(&_animEngine, handle)) /* Typed Alien-S: slot < 64 -> {0xFFFF, 0}, hero bit cleared */
-    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt,
-                               (const uint16_t *)(const void *)&handle, 3);
+    [self animSlot:handle op:3];
   if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];
 }
 - (uint32_t)activePhysicsAnimations {
-  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
+  assertMain(@"Alien physics animation");
   return am_anim_active_count(&_animEngine);
 }
 - (int)applyAmbsChunk:(NSData *)chunk {
-  NSCAssert([NSThread isMainThread], @"Alien applyAmbsChunk off main thread");
+  assertMain(@"Alien applyAmbsChunk");
   /* NULL host: AM_ERR_INVALID; else off the owner thread: AM_ERR_THREAD; else an empty chunk: AM_ERR_INVALID. */
   return am_ios_host_apply_ambs_chunk(_alienHost, chunk.bytes, chunk.length, NULL);
 }
 - (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4 {
-  NSCAssert([NSThread isMainThread], @"Alien varlistInit off main thread");
+  assertMain(@"Alien varlistInit");
   return am_ios_host_varlist_init(_alienHost, count, defaultHeightQ4);
 }
 - (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
@@ -132,19 +133,18 @@
                    viewportHQ4:(int64_t)viewportHQ4
                       outDelta:(int64_t *)outDelta
                    outScrollQ4:(int64_t *)outScrollQ4 {
-  NSCAssert([NSThread isMainThread], @"Alien varlistSetHeight off main thread");
+  assertMain(@"Alien varlistSetHeight");
   return am_ios_host_varlist_set_height_anchored(_alienHost, idx, heightQ4, anchorIdx, oldScrollQ4, viewportHQ4,
                                                  outDelta, outScrollQ4);
 }
 - (int)varlistWindowForScrollYQ4:(int64_t)scrollYQ4 viewportHQ4:(int64_t)viewportHQ4
                         overscan:(uint32_t)overscan outWindow:(AmVarListWindow *)outWindow {
-  NSCAssert([NSThread isMainThread], @"Alien varlistWindow off main thread");
-  return _alienHost ? am_ios_host_varlist_window(_alienHost, scrollYQ4, viewportHQ4, overscan, outWindow)
-                    : AM_ERR_INVALID;
+  assertMain(@"Alien varlistWindow");
+  return am_ios_host_varlist_window(_alienHost, scrollYQ4, viewportHQ4, overscan, outWindow);
 }
 - (int)stickyHeaderForSections:(const AmPrimSection *)sections count:(size_t)count
                      scrollYQ4:(int64_t)scrollYQ4 outPinned:(AmPrimPinned *)outPinned {
-  NSCAssert([NSThread isMainThread], @"Alien stickyHeader off main thread");
+  assertMain(@"Alien stickyHeader");
   return am_ios_host_sticky_header(sections, count, scrollYQ4, outPinned);
 }
 - (AmPrimGesture)pullStepState:(AmPrimGesture)state event:(AmPrimEvent)ev dragQ4:(int64_t)dragQ4 {

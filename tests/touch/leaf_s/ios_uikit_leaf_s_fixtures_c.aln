@@ -1,0 +1,458 @@
+;;; UIKit parity driver, Wave 13T part for tests/touch/leaf_s/test_ios_leaf_s.aln (a third fixture file, so
+;;; ios_uikit_leaf_s_fixtures.aln and ios_uikit_leaf_s_fixtures_b.aln stay where they are): exact transliterations
+;;; of the removed ui_create switch, placeholder and bundled photo cache paths, standard native effects and the
+;;; simulator scroll batches and visibility walk, with their differential checks against am_uikit_leaf_s.aln, the
+;;; host pins that tie those models to AMUIKitHost*.{m,h} and sdk/main.m, and the Wave 13T mutant tables.
+
+(module ios_uikit_leaf_s_fixtures_c
+  (import sh :as sh)
+  (import str :as s)
+  (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
+          uikit-w13t-host-mutants)
+
+  ;; am_uikit_s_* parity driver C source (Wave 13T create and photo cache models, part 27).
+  (def uikit-drv-ref-27 () -> str
+    (cat
+      "/* Wave 13T: the removed ui_create switch, placeholder / bundled cache paths, standard native effects,\n"
+      " * simulator scroll batches and visibility walk, against the Typed Alien-S plans and shared host helpers. */\n"
+      "static int t_w13t(int64_t iters);\n"
+      "typedef struct {\n"
+      "  int64_t cls, pool, factory, parked, font, reuse, n, w[6];\n"
+      "} TCreate;\n"
+      "/* Removed ui_create: one case per kind, pooled label / image / plain view, a custom button, else a fresh\n"
+      " * control or scroll view. Write codes name each UIKit setup write in order. */\n"
+      "static void t_ref_create(int64_t k, TCreate *o) {\n"
+      "  switch (k) {\n"
+      "  case 4: *o = (TCreate){.cls=1, .pool=1, .n=3, .w={11,12,13}};\n"
+      "    break;\n"
+      "  case 5: *o = (TCreate){.cls=2, .factory=1, .n=4, .w={21,22,23,24}};\n"
+      "    break;\n"
+      "  case 6: *o = (TCreate){.cls=3, .n=4, .w={31,32,33,34}};\n"
+      "    break;\n"
+      "  case 10: *o = (TCreate){.cls=4, .n=1, .w={41}};\n"
+      "    break;\n"
+      "  case 7: *o = (TCreate){.cls=5, .pool=2, .n=2, .w={51,52}};\n"
+      "    break;\n"
+      "  case 8:\n"
+      "  case 9: *o = (TCreate){.cls=6, .n=2, .w={61,62}};\n"
+      "    break;\n"
+      "  default: *o = (TCreate){.pool=3};\n"
+      "  }\n"
+      "  o->reuse = (ref_kind(k) >> 1) & 3;\n"
+      "  o->font = ref_kind(k) & 1;\n"
+      "  o->parked = k == 9;\n"
+      "}\n"
+      "/* New ui_create over am_uikit_s_kind_bits_v2: class code, create pool, button factory, setup by class. */\n"
+      "static void t_new_create(int64_t k, TCreate *o) {\n"
+      "  memset(o, 0, sizeof(*o));\n"
+      "  int64_t cp = am_uikit_s_kind_bits_v2(k);\n"
+      "  o->cls = (cp >> 4) & 7;\n"
+      "  o->pool = (cp >> 7) & 3;\n"
+      "  o->factory = o->cls == 2;\n"
+      "  o->parked = (cp & 512) != 0;\n"
+      "  o->font = cp & 1;\n"
+      "  o->reuse = (cp >> 1) & 3;\n"
+      "  const int counts[8] = {0, 3, 4, 4, 1, 2, 2, 0};\n"
+      "  o->n = counts[o->cls];\n"
+      "  for (int i = 0; i < o->n; i++) o->w[i] = 10 * o->cls + i + 1;\n"
+      "}\n"
+      "typedef struct {\n"
+      "  int64_t image, contents, cached, named, key_len, decode_ok, inserts, decodes, prefetches, writes;\n"
+      "} TPhoto;\n"
+      "static void t_photo_write(TPhoto *s, int64_t image) {\n"
+      "  s->image = image;\n"
+      "  s->writes++;\n"
+      "}\n"
+      "/* Removed showPlaceholder (k is nil for an icon, so key_len is 0 there). */\n"
+      "static void t_ref_placeholder(TPhoto *s) {\n"
+      "  int64_t ph = s->key_len ? s->cached : 0;\n"
+      "  int64_t named = ph || !s->key_len ? 0 : s->named;\n"
+      "  if (named) s->inserts++;\n"
+      "  ph = ph ? ph : named;\n"
+      "  if (s->image != ph || !s->contents) t_photo_write(s, ph);\n"
+      "  if (!ph && s->key_len) s->decodes++;\n"
+      "}\n"
+      "/* Removed loadBundledImageOffMain. Its placeholder is the same view with the placeholder key, modelled by the\n"
+      " * caller resetting the cache fields, so this part covers the asset key and reports a miss to the caller. */\n"
+      "static int64_t t_ref_bundled(TPhoto *s, int64_t try_named) {\n"
+      "  int64_t im = s->cached;\n"
+      "  int64_t named = im || !try_named ? 0 : s->named;\n"
+      "  if (named) s->inserts++;\n"
+      "  if (named || (im && (s->image != im || !s->contents))) {\n"
+      "    t_photo_write(s, named ? named : im);\n"
+      "    s->prefetches++;\n"
+      "  }\n"
+      "  if (im || named) return 1;\n"
+      "  return 0;\n"
+      "}\n"
+      "/* New applyCachedPhoto. */\n"
+      "static int64_t t_apply_cached(TPhoto *s, int64_t try_named, int64_t clear_on_miss) {\n"
+      "  int64_t im = s->key_len ? s->cached : 0;\n"
+      "  int64_t named = im || !try_named || !s->key_len ? 0 : s->named;\n"
+      "  if (named) s->inserts++;\n"
+      "  int64_t hit = named ? named : im;\n"
+      "  int64_t write = (named && !clear_on_miss) ||\n"
+      "                  ((hit || clear_on_miss) && (s->image != hit || !s->contents));\n"
+      "  if (write) t_photo_write(s, hit);\n"
+      "  return hit ? (write ? 2 : 1) : 0;\n"
+      "}\n"
+      "static void t_new_placeholder(TPhoto *s) {\n"
+      "  if (!t_apply_cached(s, 1, 1) && s->key_len) s->decodes++;\n"
+      "}\n"
+      "static int64_t t_new_bundled(TPhoto *s, int64_t try_named) {\n"
+      "  int64_t hit = t_apply_cached(s, try_named, 0);\n"
+      "  if (hit == 2) s->prefetches++;\n"
+      "  return hit != 0;\n"
+      "}\n"))
+
+  ;; am_uikit_s_* parity driver C source (Wave 13T effects, sort, visibility and scroll, part 28).
+  (def uikit-drv-ref-28 () -> str
+    (cat
+      "/* Standard native effects: service 0 clipboard, 1 open_url, 2 share. The outcome is the error message code\n"
+      " * on an invalid body, else the service action and its completion (2 bad url, 3 unavailable, 4 cancelled). */\n"
+      "static void t_ref_effect(int64_t svc, int64_t valid, int64_t url_ok, int64_t ok, int64_t o[3]) {\n"
+      "  o[0] = o[1] = o[2] = 0;\n"
+      "  if (svc == 0) {\n"
+      "    if (!valid) o[0] = 1;\n"
+      "    else o[1] = 1;\n"
+      "  } else if (svc == 1) {\n"
+      "    if (!valid) o[0] = 2;\n"
+      "    else if (!url_ok) o[2] = 2;\n"
+      "    else {\n"
+      "      o[1] = 2;\n"
+      "      o[2] = ok ? 0 : 3;\n"
+      "    }\n"
+      "  } else if (!valid) {\n"
+      "    o[0] = 3;\n"
+      "  } else {\n"
+      "    o[1] = 3;\n"
+      "    o[2] = ok ? 0 : 4;\n"
+      "  }\n"
+      "}\n"
+      "static void t_new_effect(int64_t svc, int64_t valid, int64_t url_ok, int64_t ok, int64_t o[3]) {\n"
+      "  int64_t clipboard = svc == 0, open_url = svc == 1;\n"
+      "  o[0] = o[1] = o[2] = 0;\n"
+      "  if (!valid) {\n"
+      "    o[0] = clipboard ? 1 : open_url ? 2 : 3;\n"
+      "    return;\n"
+      "  }\n"
+      "  if (clipboard) {\n"
+      "    o[1] = 1;\n"
+      "    return;\n"
+      "  }\n"
+      "  if (open_url) {\n"
+      "    if (!url_ok) {\n"
+      "      o[2] = 2;\n"
+      "      return;\n"
+      "    }\n"
+      "    o[1] = 2;\n"
+      "    o[2] = ok ? 0 : 3;\n"
+      "    return;\n"
+      "  }\n"
+      "  o[1] = 3;\n"
+      "  o[2] = ok ? 0 : 4;\n"
+      "}\n"
+      "/* Removed compareDouble, with a selection sort standing in for qsort on finite samples. */\n"
+      "static int t_compare_double(double x, double y) { return x < y ? -1 : x > y ? 1 : 0; }\n"
+      "static void t_ref_sort(double *a, int64_t n) {\n"
+      "  for (int64_t i = 0; i < n; i++)\n"
+      "    for (int64_t j = i + 1; j < n; j++)\n"
+      "      if (t_compare_double(a[j], a[i]) < 0) {\n"
+      "        double t = a[i];\n"
+      "        a[i] = a[j];\n"
+      "        a[j] = t;\n"
+      "      }\n"
+      "}\n"
+      "/* UIKit view bounds in window coordinates: origins may be negative, widths and heights may not.\n"
+      " * Compare intersection and emptiness on that domain only. A disjoint result ends the walk. */\n"
+      "static void t_view_rect(double *r) {\n"
+      "  for (int k = 0; k < 4; k++)\n"
+      "    r[k] = (double)(rnd() % 800U) / 4.0 - (k < 2 ? 50.0 : 0.0);\n"
+      "}\n"
+      "static int64_t t_ref_visible(double st[5], const double anc[4], double alpha, int64_t flags) {\n"
+      "  st[4] *= alpha;\n"
+      "  if ((flags & 1) || st[4] <= 0.01) return -1;\n"
+      "  if (flags & 2) {\n"
+      "    double x = FMAX(st[0], anc[0]), y = FMAX(st[1], anc[1]);\n"
+      "    double r = FMIN(st[0] + st[2], anc[0] + anc[2]), b = FMIN(st[1] + st[3], anc[1] + anc[3]);\n"
+      "    st[0] = x;\n"
+      "    st[1] = y;\n"
+      "    st[2] = r - x;\n"
+      "    st[3] = b - y;\n"
+      "  }\n"
+      "  if (st[2] <= 0.0 || st[3] <= 0.0) return -1;\n"
+      "  return (flags & 4) ? 1 : 0;\n"
+      "}\n"
+      "typedef struct {\n"
+      "  double content, bounds, offsets[160];\n"
+      "  int64_t n, turns;\n"
+      "} TScroll;\n"
+      "/* A turn may rebase the surface: the model grows the content after every request. */\n"
+      "static void t_scroll_request(TScroll *s, double y) {\n"
+      "  s->offsets[s->n++] = y;\n"
+      "  s->content += 37.0;\n"
+      "  s->turns++;\n"
+      "}\n"
+      "static void t_ref_scroll(TScroll *s, int64_t turns, int64_t per, int64_t warmup) {\n"
+      "  for (int64_t i = 0; i < turns; i++) {\n"
+      "    double max_y = FMAX(0.0, s->content - s->bounds);\n"
+      "    double y = warmup ? max_y * (double)((i % per) + 1) / (double)per : max_y * (double)(i + 1) / (double)per;\n"
+      "    t_scroll_request(s, y);\n"
+      "  }\n"
+      "}\n"
+      "static void t_new_scroll(TScroll *s, int64_t turns, int64_t per) {\n"
+      "  for (int64_t i = 0; i < turns; i++) {\n"
+      "    double max_y = FMAX(0.0, s->content - s->bounds);\n"
+      "    t_scroll_request(s, max_y * (double)((i % per) + 1) / (double)per);\n"
+      "  }\n"
+      "}\n"
+      "/* withSuppressedCallbacks: the body sees suppression on, the caller gets its own setting back. */\n"
+      "static int64_t t_suppressed(int64_t was, int64_t *seen) {\n"
+      "  int64_t suppressed = 1;\n"
+      "  *seen = suppressed;\n"
+      "  suppressed = was;\n"
+      "  return suppressed;\n"
+      "}\n"))
+
+  ;; am_uikit_s_* parity driver C source (Wave 13T t_w13t checks 327..337, part 21).
+  (def uikit-drv-chk-21 () -> str
+    (cat
+      "static int t_w13t(int64_t iters) {\n"
+      "  for (int64_t k = -40; k <= 300; k++) {\n"
+      "    TCreate o, w;\n"
+      "    t_ref_create(k, &o);\n"
+      "    t_new_create(k, &w);\n"
+      "    CHK(memcmp(&o, &w, sizeof(o)) == 0 && (am_uikit_s_kind_bits_v2(k) & 15) == ref_kind(k), 327);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_kind_bits_v2(INT64_MIN) == 384 && am_uikit_s_kind_bits_v2(INT64_MAX) == 384, 327);\n"
+      "  CHK(am_uikit_s_kind_bits_v2(12) == 384 && am_uikit_s_kind_bits_v2(9) == 608, 327);\n"
+      "  CHK(am_uikit_s_kind_bits_v2(5) == 33, 327);\n"
+      "  /* Every current image, contents, cache and named state, for the placeholder and the bundled asset. */\n"
+      "  for (int64_t image = 0; image <= 3; image++)\n"
+      "    for (int64_t contents = 0; contents <= 1; contents++)\n"
+      "      for (int64_t cached = 0; cached <= 1; cached++)\n"
+      "        for (int64_t named = 0; named <= 2; named += 2)\n"
+      "          for (int64_t key = 0; key <= 1; key++) {\n"
+      "            TPhoto o = {image, contents, cached, named, key, 1, 0, 0, 0, 0}, w = o;\n"
+      "            t_ref_placeholder(&o);\n"
+      "            t_new_placeholder(&w);\n"
+      "            CHK(memcmp(&o, &w, sizeof(o)) == 0, 328);\n"
+      "            for (int64_t try_named = 0; try_named <= 1; try_named++) {\n"
+      "              TPhoto a = {image, contents, cached, named, 1, 1, 0, 0, 0, 0}, b = a;\n"
+      "              int64_t ro = t_ref_bundled(&a, try_named), rw = t_new_bundled(&b, try_named);\n"
+      "              CHK(ro == rw && memcmp(&a, &b, sizeof(a)) == 0, 329);\n"
+      "            }\n"
+      "          }\n"
+      "  for (int64_t svc = 0; svc <= 2; svc++)\n"
+      "    for (int64_t valid = 0; valid <= 1; valid++)\n"
+      "      for (int64_t url_ok = 0; url_ok <= 1; url_ok++)\n"
+      "        for (int64_t ok = 0; ok <= 1; ok++) {\n"
+      "          int64_t o[3], w[3];\n"
+      "          t_ref_effect(svc, valid, url_ok, ok, o);\n"
+      "          t_new_effect(svc, valid, url_ok, ok, w);\n"
+      "          CHK(memcmp(o, w, sizeof(o)) == 0, 330);\n"
+      "        }\n"
+      "  for (int64_t it = 0; it < iters / 64 + 16; it++) {\n"
+      "    double a[40], b[40];\n"
+      "    int64_t n = (int64_t)(rnd() % 41U);\n"
+      "    for (int64_t i = 0; i < n; i++)\n"
+      "      a[i] = (it & 1) ? (double)(int64_t)(rnd() % 9U) : (double)(int64_t)(rnd() % 2000001U) / 8.0 - 1000.0;\n"
+      "    memcpy(b, a, sizeof(a));\n"
+      "    t_ref_sort(a, n);\n"
+      "    CHK(am_uikit_s_sort_samples(b, n) == 0 && memcmp(a, b, (size_t)n * sizeof(double)) == 0, 331);\n"
+      "    for (int64_t i = 1; i < n; i++) CHK(b[i - 1] <= b[i], 331);\n"
+      "  }\n"
+      "  double edge[5] = {0.0, -0.0, -1.0, 0.0, 2.0};\n"
+      "  CHK(am_uikit_s_sort_samples(edge, 5) == 0 && edge[0] == -1.0 && edge[4] == 2.0, 332);\n"
+      "  CHK(1.0 / edge[1] > 0.0 && 1.0 / edge[2] < 0.0 && 1.0 / edge[3] > 0.0, 332); /* stable signed zeros */\n"
+      "  double zeros[2] = {-0.0, 0.0};\n"
+      "  CHK(am_uikit_s_sort_samples(zeros, 2) == 0, 332);\n"
+      "  CHK(1.0 / zeros[0] < 0.0 && 1.0 / zeros[1] > 0.0, 332);\n"
+      "  CHK(am_uikit_s_sort_samples(NULL, 3) == -1 && am_uikit_s_sort_samples(edge, -1) == -1, 332);\n"
+      "  double big[65];\n"
+      "  for (int64_t i = 0; i < 65; i++) big[i] = (double)(64 - i);\n"
+      "  CHK(am_uikit_s_sort_samples(big, 0) == 0 && am_uikit_s_sort_samples(big, 65) == -1, 332);\n"
+      "  for (int64_t i = 0; i < 65; i++) CHK(big[i] == (double)(64 - i), 332);\n"
+      "  CHK(am_uikit_s_sort_samples(big, 64) == 0 && big[64] == 0.0, 332);\n"
+      "  for (int64_t i = 0; i < 64; i++) CHK(big[i] == (double)(i + 1), 332);\n"
+      "  /* Check a zero-width intersection before random chains so the exact mutant exit is seed-independent. */\n"
+      "  double st[5] = {0.0, 0.0, 100.0, 100.0, 1.0}, anc[4] = {100.0, 0.0, 100.0, 100.0};\n"
+      "  CHK(am_uikit_s_visible_step(st, anc, 1.0, 6) == -1, 333); /* touching edges clip empty */\n"
+      "  for (int64_t it = 0; it < iters / 16 + 16; it++) {\n"
+      "    double o[5], w[5];\n"
+      "    t_view_rect(o);\n"
+      "    o[4] = 1.0;\n"
+      "    memcpy(w, o, sizeof(o));\n"
+      "    int64_t depth = 1 + (int64_t)(rnd() % 5U);\n"
+      "    for (int64_t d = 0; d < depth; d++) {\n"
+      "      double clip[4];\n"
+      "      t_view_rect(clip);\n"
+      "      double alpha = (double)(rnd() % 101U) / 100.0;\n"
+      "      int64_t flags = (int64_t)(rnd() % 8U);\n"
+      "      if (d == depth - 1) flags |= 6;\n"
+      "      int64_t ro = t_ref_visible(o, clip, alpha, flags);\n"
+      "      int64_t rw = am_uikit_s_visible_step(w, clip, alpha, flags);\n"
+      "      CHK(ro == rw && memcmp(o, w, sizeof(o)) == 0, 333);\n"
+      "      if (ro) break;\n"
+      "    }\n"
+      "  }\n"
+      "  double empty[5] = {RINF, RINF, 0.0, 0.0, 1.0};\n"
+      "  double null_rect[4] = {RINF, RINF, 0.0, 0.0};\n"
+      "  CHK(am_uikit_s_visible_step(empty, null_rect, 1.0, 6) == -1, 334);\n"
+      "  double st2[5] = {0.0, 0.0, 100.0, 100.0, 1.0};\n"
+      "  CHK(am_uikit_s_visible_step(st2, anc, 0.01, 4) == -1 && st2[4] == 0.01, 334);\n"
+      "  double st3[5] = {0.0, 0.0, 100.0, 100.0, 1.0};\n"
+      "  CHK(am_uikit_s_visible_step(st3, anc, 1.0, 1) == -1, 334);\n"
+      "  CHK(am_uikit_s_visible_step(st3, anc, 1.0, 0) == 0 && am_uikit_s_visible_step(st3, anc, 1.0, 4) == 1, 334);\n"
+      "  CHK(am_uikit_s_visible_step(NULL, anc, 1.0, 0) == -2, 334);\n"
+      "  CHK(am_uikit_s_visible_step(st3, NULL, 1.0, 0) == -2, 334);\n"
+      "  CHK(am_uikit_s_visible_step(st3, anc, 1.0, 8) == -2, 334);\n"
+      "  CHK(am_uikit_s_visible_step(st3, anc, 1.0, -1) == -2, 334);\n"
+      "  CHK(st3[2] == 100.0 && st3[4] == 1.0, 334); /* a refused step leaves the state alone */\n"
+      "  CHK(am_uikit_s_visible_step(st3, anc, RINF - RINF, 4) == -1, 334);\n"
+      "  for (int64_t warm = 0; warm <= 1; warm++) {\n"
+      "    TScroll o, w;\n"
+      "    memset(&o, 0, sizeof(o));\n"
+      "    o.content = 5000.0;\n"
+      "    o.bounds = 800.0;\n"
+      "    w = o;\n"
+      "    t_ref_scroll(&o, warm ? 32 : 100, 100, warm);\n"
+      "    t_new_scroll(&w, warm ? 32 : 100, 100);\n"
+      "    CHK(memcmp(&o, &w, sizeof(o)) == 0, 335);\n"
+      "  }\n"
+      "  /* The recognizer class and slots the host now reads from the leaf instead of isKindOfClass:. */\n"
+      "  for (int64_t ev = 0; ev <= 18; ev++)\n"
+      "    for (int64_t k = 0; k <= 12; k++) {\n"
+      "      double gc[7];\n"
+      "      int64_t gb = am_uikit_s_gesture_bind(ev, k, gc);\n"
+      "      if (gb <= 0) continue;\n"
+      "      int64_t ci = (gb >> 8) & 15, count = (gb >> 4) & 15, slot = gb & 15;\n"
+      "      CHK(ci >= 1 && ci <= 5 && slot + count <= 9, 336);\n"
+      "      CHK((ci == 5) == (count == 4) && (ci != 5 || slot == 5), 336);\n"
+      "      CHK(slot != 2 || ci == 2, 336); /* touchFired reads slot 2 as the pinch */\n"
+      "      CHK(slot != 3 || ci == 3, 336); /* and slot 3 as the pan */\n"
+      "    }\n"
+      "  int64_t seen = 0;\n"
+      "  CHK(t_suppressed(0, &seen) == 0 && seen == 1 && t_suppressed(1, &seen) == 1 && seen == 1, 337);\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Check the guard and write within one C definition, never across a missing marker or a neighboring function.
+  (def- owner-before-write ((src str) (signature str) (write str)) -> bool
+    (let* ((start (s/index-of src signature))
+           (tail (if (fx< start 0) "" (sub src start (len src))))
+           (end (s/index-of tail "\n}"))
+           (body (if (fx< end 0) "" (sub tail 0 end)))
+           (guard (s/index-of body "int rc = owner_status(h);\n  if (rc != AM_OK) return rc;"))
+           (out (s/index-of body write)))
+      (and (fx>= guard 0) (fx>= out 0) (fx< guard out))))
+
+  ;; Pin the actual setter sites as well as the model: attach before begin and no shared rebind tail.
+  (def- refresh-pinned ((m str)) -> bool
+    (s/contains m (cat "    if (hd && !n.refreshControl) {\n"
+                       "      UIRefreshControl *rc = [UIRefreshControl new];\n"
+                       "      [rc addTarget:vc action:@selector(touchFired:) "
+                       "forControlEvents:UIControlEventValueChanged];\n"
+                       "      ((UIScrollView *)n.view).refreshControl = n.refreshControl = rc;\n"
+                       "      if (n->_ps[AM_PROP_REFRESHING])\n"
+                       "        [rc beginRefreshing];\n"
+                       "    } else if (!hd && n.refreshControl) {\n"
+                       "      [n.refreshControl endRefreshing];\n"
+                       "      ((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;\n"
+                       "    }\n  }\n  if (ev == AM_EV_TEXT_CHANGE")))
+
+  ;; Wave 13T host pins: the class table and pool pop the create model mirrors, the shared photo, suppression and
+  ;; cache helpers, one standard-effects handler, leaf class and slot codes instead of class queries, the smoke
+  ;; sort, visibility step and scroll batch in sdk/main.m, and an owner check before every out-parameter write.
+  (def uikit-w13t-pinned ((root str)) -> bool (!fs-ro)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (m (read-file (sh/path-join ios "AMUIKitHost.m")))
+           (h (read-file (sh/path-join ios "AMUIKitHostChrome.h")))
+           (p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
+           (a (read-file (sh/path-join ios "AMUIKitHostAnim.h")))
+           (sdk (read-file (sh/path-join ios "sdk/main.m")))
+           (rec (read-file (sh/path-join ios "am_ios_reconciler.c")))
+           (hdr (read-file (sh/path-join ios "am_ios_leaf_s.h"))))
+      (and (s/contains m (cat "  Class cls[7] = {UIView.class, UILabel.class, UIButton.class, UITextField.class,"
+                              " UISwitch.class,\n                  UIImageView.class, UIScrollView.class};\n"))
+           (s/contains m "popPooled(vc->_pools[(cp >> 7) & 3], cls[(cp >> 4) & 7])")
+           (s/contains m "[UIButton buttonWithType:UIButtonTypeCustom]")
+           (s/contains m "(void)am_uikit_s_list_state(n->_ls, 0, NULL, (cp & 512) != 0, 0, 0);")
+           (not (s/contains (cat m hdr) "am_uikit_s_kind_bits("))
+           (s/contains m "if (!applyCachedPhoto(iv, k, YES, YES) && k.length)")
+           (s/contains m "int64_t hit = applyCachedPhoto(iv, assetKey, tryNamed, NO);")
+           (s/contains m "BOOL write = (named && !clearOnMiss) ||")
+           (s/contains m (cat "  BOOL wasSuppressed = vc.suppressCallbacks;\n  vc.suppressCallbacks = YES;\n"
+                              "  body();\n  vc.suppressCallbacks = wasSuppressed;\n}"))
+           (s/contains m "withSuppressedCallbacks(vc, ^{ tf.text = n.pendingText; });")
+           (s/contains m "withSuppressedCallbacks(self, ^{ f.text = n.committedText ?: @\"\"; });")
+           (s/contains m "UICubicTimingParameters")
+           (s/contains m "for (NSString *svc in @[ @\"native.clipboard\", @\"native.open_url\", @\"native.share\" ])")
+           (s/contains m "int64_t pr = ((gb >> 12) & 15) - 1, ci = (gb >> 8) & 15;")
+           (s/contains m "UIPanGestureRecognizer *pg = k == 3 ? (UIPanGestureRecognizer *)g : nil;")
+           (s/contains m "CGFloat sc = k == 2 ? ((UIPinchGestureRecognizer *)g).scale : 1.0;")
+           (s/contains m "AmTapeReplayReport rep = {.failed_turn_idx = -1};")
+           (s/contains m (cat "- (UIScrollView *)primaryScrollView {\n  AMUIKitNode *n;\n"
+                              "  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)\n"
+                              "    if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)\n"
+                              "      return (UIScrollView *)n.view;\n  return nil;\n}"))
+           (s/contains p "if (!n || (n.kind != AM_VIEW_SCROLL_VIEW && n.kind != AM_VIEW_LAZY_LIST))")
+           (s/contains h "static NSCache *newCache(NSUInteger count, NSString *name) {")
+           (s/contains a "return am_ios_host_varlist_window(_alienHost, scrollYQ4, viewportHQ4, overscan, outWindow);")
+           (s/contains sdk "am_uikit_s_visible_step(st, anc, v.alpha,")
+           (s/contains sdk "if (am_uikit_s_sort_samples(samples, runs) != 0) return;")
+           (s/contains sdk "scrollTurns(s, warmup, turnsPerRun);")
+           (s/contains sdk "scrollTurns(s, turnsPerRun, turnsPerRun);")
+           (not (s/contains sdk "qsort")) (not (s/contains sdk "compareDouble"))
+           (not (s/contains m "isKindOfClass:UITapGestureRecognizer.class"))
+           (not (s/contains m "isKindOfClass:UIPinchGestureRecognizer.class"))
+           (refresh-pinned m)
+           (owner-before-write rec "int am_ios_host_varlist_window(" "*out = (AmVarListWindow){0};")
+           (owner-before-write rec "static int run_dev_reload(" "if (kind == 2 && mac) am_memset(mac, 0, 32);")
+           (owner-before-write rec "static int run_dev_reload(" "am_memset(rep, 0, sizeof(AmTapeReplayReport))"))))
+
+  ;; Wave 13T leaf mutants (label, killing check id, old, new).
+  (def uikit-w13t-mutants () -> (list (vec str))
+    (list
+          (vec "kind_bits_v2 invalid kinds" "124" "(or (< k 0) (> k 12)) (return 384)"
+               "(or (< k 0) (> k 12)) (return 0)")
+          (vec "kind_bits_v2 box create pool" "327" "((<= k 3) (return 398))" "((<= k 3) (return 14))")
+          (vec "kind_bits_v2 text class" "327" "((= k 4) (return 155))" "((= k 4) (return 139))")
+          (vec "kind_bits_v2 button class" "327" "((= k 5) (return 33))" "((= k 5) (return 49))")
+          (vec "kind_bits_v2 field font" "123" "((= k 6) (return 49))" "((= k 6) (return 48))")
+          (vec "kind_bits_v2 image create pool" "327" "((= k 7) (return 348))" "((= k 7) (return 92))")
+          (vec "kind_bits_v2 scroll class" "327" "((= k 8) (return 96))" "((= k 8) (return 64))")
+          (vec "kind_bits_v2 lazy parked" "327" "((= k 9) (return 608))" "((= k 9) (return 96))")
+          (vec "kind_bits_v2 toggle class" "327" "((= k 10) (return 64))" "((= k 10) (return 96))")
+          (vec "kind_bits_v2 spacer reuse pool" "123" "((= k 11) (return 390))" "((= k 11) (return 384))")
+          (vec "kind_bits_v2 native plain view" "327" "(t (return 384))))" "(t (return 0))))")
+          (vec "sort_samples direction" "331" "(= (f64-gt (ptr-load-f64 a (- j 1)) x) 1)"
+               "(= (f64-lt (ptr-load-f64 a (- j 1)) x) 1)")
+          (vec "sort_samples stability" "332" "(= (f64-gt (ptr-load-f64 a (- j 1)) x) 1)"
+               "(= (f64-ge (ptr-load-f64 a (- j 1)) x) 1)")
+          (vec "sort_samples bound" "332" "(ptr-null? a) (< n 0) (> n 64)" "(ptr-null? a) (< n 0) (>= n 64)")
+          (vec "sort_samples over cap" "332" "(ptr-null? a) (< n 0) (> n 64)" "(ptr-null? a) (< n 0) (> n 65)")
+          (vec "visible_step alpha floor" "333" "(f64-gt (ptr-load-f64 st 4) 0.01)"
+               "(f64-gt (ptr-load-f64 st 4) 0.001)")
+          (vec "visible_step hidden flag" "333" "(or (!= (bit-and flags 1) 0) (= (f64-gt"
+               "(or (!= (bit-and flags 2) 0) (= (f64-gt")
+          (vec "visible_step intersect x" "333" "(f64-gt (ptr-load-f64 anc 0) (ptr-load-f64 st 0))"
+               "(f64-lt (ptr-load-f64 anc 0) (ptr-load-f64 st 0))")
+          (vec "visible_step touching edge" "333" "(f64-gt (ptr-load-f64 st 2) 0.0)"
+               "(f64-ge (ptr-load-f64 st 2) 0.0)")
+          (vec "visible_step window" "333" "(return (if (= (bit-and flags 4) 0) 0 1))" "(return 0)")))
+
+  ;; Wave 13T host-model mutants of the parity driver source.
+  (def uikit-w13t-host-mutants () -> (list (vec str))
+    (list
+          (vec "create button factory" "327" "  o->factory = o->cls == 2;\n" "  o->factory = o->cls == 3;\n")
+          (vec "create pool bits" "327" "  o->pool = (cp >> 7) & 3;\n" "  o->pool = (cp >> 1) & 3;\n")
+          (vec "photo named write" "329" "(named && !clear_on_miss)" "(named && clear_on_miss)")
+          (vec "photo missing contents" "328" "(s->image != hit || !s->contents)" "(s->image != hit)")
+          (vec "photo cache insert" "329" "  if (named) s->inserts++;\n  int64_t hit" "  int64_t hit")
+          (vec "effect error mapping" "330" "clipboard ? 1 : open_url ? 2 : 3" "clipboard ? 2 : open_url ? 1 : 3")
+          (vec "effect open failure" "330" "o[2] = ok ? 0 : 3;\n    return;" "o[2] = ok ? 3 : 0;\n    return;")
+          (vec "scroll batch offset" "335" "t_scroll_request(s, max_y * (double)((i % per) + 1) / (double)per);"
+               "t_scroll_request(s, max_y * (double)(i % per) / (double)per);")
+          (vec "suppression restore" "337" "  suppressed = was;\n" "  suppressed = 0;\n")))
+)

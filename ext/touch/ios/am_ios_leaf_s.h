@@ -80,7 +80,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_scroll_sample(int64_t *st, int64_t ep, int
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_unit(int64_t rgba, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_style(int64_t id, int64_t dark, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_out(const uint32_t *rec, uint16_t *hs, int64_t *st, uint32_t *xf, double *dv);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_kind_bits(int64_t k);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_kind_bits_v2(int64_t k);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_view_slot(int64_t k, int64_t icon, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_gate(const uint8_t *d_base, int64_t d_len, int64_t mode, int64_t a, int64_t b);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_state(uint32_t *st, int64_t op, int64_t p, int64_t x);
@@ -107,6 +107,8 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_delta_cap(int64_t base, int64_t delta, int
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_map_cap(int64_t count, int64_t cap);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_deep_route(const uint8_t *r_base, int64_t r_len, const uint8_t *h_base,
                                                  int64_t h_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_sort_samples(double *a, int64_t n);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_visible_step(double *st, const double *anc, double alpha, int64_t flags);
 #ifdef __cplusplus
 }
 #endif

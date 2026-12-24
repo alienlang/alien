@@ -52,7 +52,7 @@
     (fc/wr-u32! ow 0 77) (fc/wr-u32! ow 4 88)
     (fc/require! (and (fx= (c-offthread-vl h 0 4800 1 ow orc) 0)
                       (fx= (fc/rd-i32 orc 0) -20)
-                      (fx= (fc/rd-u32 ow 0) 0) (fx= (fc/rd-u32 ow 4) 0)) "off-thread")
+                      (fx= (fc/rd-u32 ow 0) 77) (fx= (fc/rd-u32 ow 4) 88)) "off-thread preserves window")
     (wr-sec! secs 0 10 1000 400) (wr-sec! secs 1 20 2000 400)
     (wr-sec! secs 2 21 2000 400) (wr-sec! secs 3 30 3000 400)
     (wr-sec! uns 0 1 500 100) (wr-sec! uns 1 2 400 100)

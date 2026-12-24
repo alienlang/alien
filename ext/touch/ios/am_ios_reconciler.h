@@ -92,6 +92,7 @@ int am_ios_host_hot_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len);
 int am_ios_host_hot_reload_diff(AmIosHost *host, const uint8_t *ambc, size_t len,
                                 const uint8_t *opt_viewport_amev, size_t opt_vp_len);
+/* NULL hosts and off-owner calls leave the reload MAC and live or tape reports untouched. */
 int am_ios_host_hot_reload_authenticated(AmIosHost *host, AmReloadAuth *auth,
                                          const uint8_t *req, size_t req_len,
                                          const uint8_t *opt_viewport_amev, size_t opt_vp_len,
@@ -190,6 +191,7 @@ int am_ios_host_varlist_set_height_anchored(AmIosHost *host, uint32_t idx, int32
                                             uint32_t anchor_idx, int64_t old_scroll_q4,
                                             int64_t viewport_h_q4, int64_t *out_delta,
                                             int64_t *out_new_scroll);
+/* Off-owner calls return AM_ERR_THREAD without touching out. A NULL host also leaves out untouched. */
 int am_ios_host_varlist_window(const AmIosHost *host, int64_t scroll_y_q4, int64_t viewport_h_q4,
                                uint32_t overscan, AmVarListWindow *out);
 int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t scroll_y_q4,
