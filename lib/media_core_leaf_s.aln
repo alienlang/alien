@@ -1,5 +1,5 @@
 ;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`lib/media_core_leaf_s.aln`).
-;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux,
+;;; Compiled via `build/alien --alien-s --hidden --caps none --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64 Linux,
 ;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
 ;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
 ;;; and output-contract/unpacking logic formerly in `ext/media_mobile/core/amm_core.c`.
@@ -318,6 +318,194 @@
     (if (= sr 1) (return 2))
     (if (= sr 3) (return 3))
     (return 0)))
+
+;; LF-separated diagnostics in validator order. Each row starts with its frozen AmmError digit.
+(const-bytes AMM_GATE_ERRORS
+  "1amm: out must be non-NULL, initialized, with out->data == NULL
+7amm: decode_region disabled in AMM_PROFILE=0 (decode-only)
+7amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)
+1amm: invalid decode_thumbnail max dimensions
+1amm: overlapping image decode arguments
+1amm: out_orientation is NULL
+7amm: camera grading disabled in AMM_PROFILE=0 (decode-only)
+1amm: out must be non-NULL and initialized via amm_probe_init
+7amm: probe disabled in AMM_PROFILE=0 (decode-only)
+1amm: out must be non-NULL, initialized, with all owned pointers NULL
+7amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)")
+(const-bytes AMM_ENCODE_ERRORS
+  "1amm: overlapping encode arguments
+1amm: out_buf and out_len must be non-NULL
+7amm: encode disabled in AMM_PROFILE=0 (decode-only)
+1amm: invalid AmmLimits
+2amm: unsupported destination container format
+1amm: invalid pixel format
+1amm: RGBA8 is not supported by JPEG or WebP-VP8
+1amm: invalid encode argument
+1amm: pixel buffer byte count mismatch or overflow
+3amm: image exceeds encode limits")
+(const-bytes AMM_IMAGE_ERRORS
+  "1amm: overlapping image decode arguments
+1amm: invalid AmmLimits
+1amm: invalid decode_region dimensions
+1amm: invalid input span
+3amm: input exceeds effective max_input_bytes")
+(const-bytes AMM_CAMERA_ERRORS
+  "1amm: invalid camera grade argument
+1amm: invalid NV21 stride
+1amm: NV21 buffer length invalid
+3amm: out_rgba capacity too small
+1amm: nv21 and out_rgba must not overlap")
+(const-bytes AMM_SIMPLE_ERRORS
+  "1amm: overlapping arguments
+1amm: invalid input span
+3amm: input exceeds 64 MiB limit
+1amm: overlapping exif arguments
+1amm: invalid input span
+3amm: input exceeds 64 MiB exif_orientation limit")
+(const-bytes AMM_OUTPUT_ERRORS
+  "8amm: internal image output length mismatch
+8amm: internal encode output length mismatch
+8amm: internal extract_meta output length mismatch")
+
+;; Resolve a one-based diagnostic index on the cold path and terminate even a truncated TLS message.
+;; Negative AmmError distinguishes failure from a valid span. No string pointers escape the leaf.
+(def- amm_s_reject ((err (slice u8 mut)) (rows (slice u8)) (index i64)) -> i64
+  (let ((i i64 0) (row i64 1) (n i64 0))
+    (while (and (< row index) (< i (len rows)))
+      (if (= (at rows i) 10) (set! row (+ row 1)))
+      (set! i (+ i 1)))
+    (if (or (!= row index) (>= i (len rows))) (return -8))
+    (let ((code i64 (- 48 (at rows i))))
+      (set! i (+ i 1))
+      (if (and (not (slice-null? err)) (> (len err) 0))
+        (progn
+          (while (and (< i (len rows)) (< n (- (len err) 1)) (!= (at rows i) 10))
+            (put! err n (at rows i))
+            (set! n (+ n 1))
+            (set! i (+ i 1)))
+          (put! err n 0)))
+      (return code))))
+
+;; Isolate the preflight table from calls that inspect caller-provided records.
+(def- amm_s_gate_error ((err (slice u8 mut)) (index i64)) -> i64
+  (return (call-leaf amm_s_reject err AMM_GATE_ERRORS index)))
+
+;; Only decode, region and thumbnail share the AmmImage output contract.
+(def- amm_s_is_image ((kind i64)) -> i64
+  (return (if (or (= kind 2) (= kind 7) (= kind 9)) 1 0)))
+
+;; Check output ownership and disabled profiles before reading even the limits size word.
+;; In particular, an overlapping image must reject without touching inaccessible limits.
+(def amm_s_gate ((kind i64) (profile i64) (args (ptr i64)) (out (slice u8)) (lim (ptr u32)) (err (slice u8 mut))) -> i64
+  (if (ptr-null? args) (return -1))
+  (if (!= (call-leaf amm_s_is_image kind) 0)
+    (progn
+      (if (or (slice-null? out) (= (call-leaf amm_s_image_out_valid out) 0))
+        (return (call-leaf amm_s_gate_error err 1)))
+      (if (and (= kind 7) (< profile 1))
+        (return (call-leaf amm_s_gate_error err 2)))
+      (if (= kind 9)
+        (progn
+          (if (< profile 1)
+            (return (call-leaf amm_s_gate_error err 3)))
+          (if (= (call-leaf amm_s_check_thumb_dims (ptr-load-i64 args 4) (ptr-load-i64 args 5)) 0)
+            (return (call-leaf amm_s_gate_error err 4)))))
+      (if (!= (call-leaf amm_s_spans_overlap (ptr-load-i64 args 0) (ptr-load-i64 args 1) (ptr-load-i64 args 3) 48) 0)
+        (return (call-leaf amm_s_gate_error err 5)))
+      (return (call-leaf amm_s_lim_span lim))))
+  (if (= kind 3) (return (call-leaf amm_s_lim_span lim)))
+  (if (and (= kind 1) (slice-null? out))
+    (return (call-leaf amm_s_gate_error err 6)))
+  (if (and (= kind 4) (< profile 1))
+    (return (call-leaf amm_s_gate_error err 7)))
+  (if (= kind 6)
+    (progn
+      (if (or (slice-null? out) (= (call-leaf amm_s_probe_out_valid out) 0))
+        (return (call-leaf amm_s_gate_error err 8)))
+      (if (< profile 1) (return (call-leaf amm_s_gate_error err 9)))))
+  (if (= kind 8)
+    (progn
+      (if (or (slice-null? out) (= (call-leaf amm_s_meta_out_valid out) 0))
+        (return (call-leaf amm_s_gate_error err 10)))
+      (if (< profile 1) (return (call-leaf amm_s_gate_error err 11)))))
+  (return 0))
+
+;; Map encode validation indices to the frozen public codes, clearing only disjoint output slots.
+(def- amm_s_encode_status ((v i64) (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (if (!= v 1)
+    (progn
+      (if (not (slice-null? out)) (put-u64! out 0 0))
+      (if (not (slice-null? olen)) (put-u64! olen 0 0))))
+  (if (= v 0) (return 0))
+  (return (call-leaf amm_s_reject err AMM_ENCODE_ERRORS v)))
+
+;; Preserve all outputs on overlap. Only plain decode initializes its image before other admission errors.
+(def- amm_s_image_status ((kind i64) (v i64) (out (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (if (and (= kind 2) (!= v 1)) (call-leaf amm_s_zero_struct out))
+  (if (= v 0) (return 0))
+  (return (call-leaf amm_s_reject err AMM_IMAGE_ERRORS v)))
+
+;; The camera worker receives the exact required extent, not the caller's potentially much larger capacity.
+(def- amm_s_camera_status ((v i64) (err (slice u8 mut))) -> i64
+  (if (>= v 0) (return v))
+  (return (call-leaf amm_s_reject err AMM_CAMERA_ERRORS (- 0 v))))
+
+;; The second set of three rows carries EXIF-specific diagnostics for the same validation indices.
+(def- amm_s_simple_error ((err (slice u8 mut)) (kind i64) (v i64)) -> i64
+  (return (call-leaf amm_s_reject err AMM_SIMPLE_ERRORS (if (= kind 1) (+ 3 v) v))))
+
+;; Keep the address of the output diagnostics local to the cold path, never live across a call.
+(def- amm_s_output_error ((err (slice u8 mut)) (v i64)) -> i64
+  (return (call-leaf amm_s_reject err AMM_OUTPUT_ERRORS v)))
+
+;; After gate succeeds, validate the command-specific argument vector and prepare disjoint outputs.
+;; Return negative AmmError or the required camera extent (zero for other commands).
+(def amm_s_admit ((kind i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
+                  (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (if (ptr-null? args) (return -1))
+  (if (!= (call-leaf amm_s_is_image kind) 0)
+    (return (call-leaf amm_s_image_status kind (call-leaf amm_s_validate_image_op args lim wire) out err)))
+  (if (= kind 3)
+    (return (call-leaf amm_s_encode_status (call-leaf amm_s_validate_encode_args args lim wire) out olen err)))
+  (if (= kind 4) (return (call-leaf amm_s_camera_status (call-leaf amm_s_validate_camera_nv21 args) err)))
+  (let ((v i64 (call-leaf amm_s_validate_simple_op (ptr-load-i64 args 0) (ptr-load-i64 args 1)
+                        (ptr-load-i64 args 2) (len out) 67108864)))
+    (if (and (= kind 1) (!= v 1)) (put! out 0 1))
+    (if (= v 0) (return 0))
+    (return (call-leaf amm_s_simple_error err kind v))))
+
+;; Validate native results on the worker before waking callers. Only -1 latches a trap, not native -8.
+(def amm_s_result ((kind i64) (raw i64) (ctx (slice u8)) (wire (slice u8))) -> i64
+  (if (= kind 1) (return (call-leaf amm_s_classify_raw_rc raw (if (and (>= raw 1) (<= raw 8)) 1 0))))
+  (if (!= raw 1) (return (call-leaf amm_s_classify_raw_rc raw 0)))
+  (if (or (= kind 4) (= kind 6)) (return 0))
+  (if (= kind 8) (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_check_meta_contract ctx wire))))
+  (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_out_contract_ok ctx wire))))
+
+;; Publish ownership on the submitting thread, rechecking lengths before transferring any pointers.
+;; Failed submissions reset image, probe and metadata records; negative status requires host cleanup.
+(def amm_s_publish ((kind i64) (rc i64) (raw i64) (ctx (slice u8)) (wire (slice u8))
+                    (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (if (= kind 4) (return rc))
+  (if (= kind 1) (progn (if (= rc 0) (put! out 0 raw)) (return rc)))
+  (if (!= rc 0) (progn (if (!= kind 3) (call-leaf amm_s_zero_struct out)) (return rc)))
+  (if (= kind 6) (progn (call-leaf amm_s_unpack_probe wire out) (return 0)))
+  (if (= kind 8)
+    (progn
+      (if (!= (call-leaf amm_s_unpack_meta ctx wire out) 0) (return 0))
+      (call-leaf amm_s_zero_struct out)
+      (return (call-leaf amm_s_output_error err 3))))
+  (if (= (call-leaf amm_s_out_contract_ok ctx wire) 0)
+    (progn
+      (if (= kind 3) (return (call-leaf amm_s_output_error err 2)))
+      (call-leaf amm_s_zero_struct out)
+      (return (call-leaf amm_s_output_error err 1))))
+  (if (= kind 3)
+    (progn (put-u64! out 0 (load-u64 ctx 0)) (put-u64! olen 0 (load-u64 ctx 8)) (return 0)))
+  (put-u64! out 8 (load-u64 ctx 0))
+  (put-u64! out 16 (load-u64 ctx 8))
+  (call-leaf amm_s_unpack_image_meta wire out (if (= kind 7) 0 1))
+  (return 0))
 
 ;; Append signed 32-bit decimal integer v into dst at pos (caller guarantees pos+12 <= len(dst)); returns new pos.
 (def- amm_s_put_i32 ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64

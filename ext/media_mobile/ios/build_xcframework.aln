@@ -32,7 +32,7 @@
       (if (not (= (at r1 0) 0))
         (progn (print (cat "build_xcframework: alien compile failed for " slice-name)) 1)
         (let ((rs (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" minos-val
-                                     "-O2" "--verify-ir" "--file" "lib/media_core_leaf_s.aln"
+                                     "-Os" "--verify-ir" "--caps" "none" "--file" "lib/media_core_leaf_s.aln"
                                      "--out-obj" s-obj) "")))
           (if (not (= (at rs 0) 0))
             (progn (print (cat "build_xcframework: alien-s leaf compile failed for " slice-name)) 1)

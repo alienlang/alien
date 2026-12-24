@@ -38,6 +38,10 @@
 (extern-c amm-native-exif "amm_native_exif_orient" ((in c-ptr) (n i64) (e c-ptr) (cap i64)) -> i64)
 (extern-c amm-native-decode "amm_native_decode"
           ((in c-ptr) (n i64) (lim c-ptr) (ctx c-ptr) (meta c-ptr) (e c-ptr) (cap i64)) -> i64)
+(extern-c leaf-result "amm_s_result" ((kind i64) (raw i64) (ctx c-ptr) (n i64) (wire c-ptr) (m i64)) -> i64)
+(extern-c leaf-publish "amm_s_publish"
+  ((kind i64) (rc i64) (raw i64) (ctx c-ptr) (n i64) (wire c-ptr) (m i64) (out c-ptr) (sz i64)
+   (olen c-ptr) (osz i64) (err c-ptr) (cap i64)) -> i64)
 (extern-c b-abi "sdkb_abi" ((i i32)) -> i64)
 (extern-c b-limits-default "sdkb_limits_default" ((out c-ptr)) -> void)
 (extern-c b-fail-meta-slot "amm_test_set_fail_meta_slot" ((s i32)) -> void)
@@ -824,9 +828,43 @@
     (free-all (list px (at o6 0)))
     psm))
 
+;; Distinguish a command's explicit -8 from a sticky runtime trap and reject mismatched ownership twice.
+(def- test-worker-result () -> i64 (!io !ffi)
+  (let* ((ctx (zalloc 48)) (wire (zalloc 32)) (out (img-new)) (err (zalloc 80)))
+    (chk (and (= (leaf-result 1 8 ctx 16 wire 32) 0) (= (leaf-result 1 9 ctx 16 wire 32) -1)
+              (= (leaf-result 2 -8 ctx 16 wire 32) 8) (= (leaf-result 2 0 ctx 16 wire 32) -1)
+              (= (leaf-result 2 -10 ctx 16 wire 32) -1)) "worker trap classification")
+    (ptr! ctx 0 err)
+    (u64! ctx 8 9)
+    (u32! wire 20 9)
+    (chk (= (leaf-result 7 1 ctx 16 wire 32) 0) "worker exact image length")
+    (u32! wire 20 8)
+    (u32! out 24 999)
+    (chk (and (= (leaf-result 7 1 ctx 16 wire 32) -1)
+              (= (leaf-publish 7 0 1 ctx 16 wire 32 out 48 0 0 err 80) -8)
+              (= (img-data out) 0) (= (img-w out) 0) (= (u32@ out 0) 48)
+              (equal (cstr err) "amm: internal image output length mismatch")) "worker rejects length drift")
+    (chk (= (leaf-result 8 1 ctx 48 wire 32) -1) "worker rejects unexpected metadata ownership")
+    (free-all (list ctx wire out err))))
+
+;; Match exact caller TLS strings and preserve the distinction between early and deferred output reset.
+(def- test-admission-errors ((png int) (prof i64)) -> i64 (!io !ffi)
+  (let* ((out (u32! (img-new) 24 987)) (lim (lim-with 32 0)) (ob (zalloc 8)) (ol (zalloc 8)))
+    (chk (and (= (amm-region png (png-n) 0 0 1 1 lim out) (if (= prof 0) 7 1)) (= (img-w out) 987)
+              (equal (last-err) (if (= prof 0) "amm: decode_region disabled in AMM_PROFILE=0 (decode-only)"
+                                    "amm: invalid AmmLimits"))) "region admission preserves output")
+    (chk (and (= (amm-decode png (png-n) lim out) 1) (= (img-w out) 0)
+              (equal (last-err) "amm: invalid AmmLimits")) "decode admission resets output")
+    (chk (and (= (amm-encode png 3 1 1 2 99 75 0 ob ol) (if (= prof 0) 7 2))
+              (equal (last-err) (if (= prof 0) "amm: encode disabled in AMM_PROFILE=0 (decode-only)"
+                                    "amm: unsupported destination container format"))) "encode diagnostic precedence")
+    (free-all (list out lim ob ol))))
+
 ;; Default suite: validation, profile suite, then S1 (AMM_TESTING) or a plain clean shutdown.
 (def- run-default ((png int) (vp8 int) (prof i64) (testing bool)) -> i64 (!io !ffi)
   (progn
+    (test-worker-result)
+    (test-admission-errors png prof)
     (test-abi-and-validation png vp8)
     (let ((psm (if (fx= prof 0) (progn (test-profile-decode-only png) 0)
                    (progn (test-profile-full testing) (pre-shutdown-meta)))))

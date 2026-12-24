@@ -1464,7 +1464,12 @@
                  (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
               0)))))
 
-;; Builds the per-profile Alien --lib objects, the Pure-Alien driver, and the Typed Alien-S leaf; returns a failure tag or "".
+;; Build the standalone and packaged leaf variants with the same checks as the mobile builds.
+(def- sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
+                     "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
+
+;; Builds the per-profile Alien --lib objects, the Pure-Alien driver, and both leaves; returns a failure tag or "".
 (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
   (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
@@ -1475,12 +1480,13 @@
          (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                  "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
                                  "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
-         (leaf (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                                  "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir "amm_core_leaf_s.o")) "")))
+         (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
+         (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
     (cond ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
           ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
           ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
           ((not (= (at leaf 0) 0)) (progn (show (at leaf 1) (at leaf 2)) "amm_core_leaf_s.o"))
+          ((not (= (at small 0) 0)) (progn (show (at small 1) (at small 2)) "amm_core_leaf_os.o"))
           (t ""))))
 
 ;; Resolves canonical Alien host target for Typed Alien-S linking, or "" on unsupported host OS/arch.
@@ -1502,6 +1508,8 @@
                             (list (list "p0" gcc "0" t1 all-m) (list "p1" gcc "1" t1 all-m)
                                   (list "p1_se" gcc "1" (list "-DAMM_TESTING" "-fshort-enums") all-m)
                                   (list "p1_prod" gcc "1" nil (list ""))) nil 0))
+         (fs (sdk-c-configs wdir drv (sh/path-join wdir "amm_core_leaf_os.o")
+                            (list (list "os_p0" gcc "0" t1 all-m) (list "os_p1" gcc "1" t1 all-m)) nil 0))
          (no-clang (fx= (len clang) 0))
          (fc (if no-clang
                (progn (print "[SKIP] sdk_c clang matrix: clang not found (set ALIEN_CLANG_BIN)") 0)
@@ -1510,7 +1518,7 @@
                                     (list "clang_p1_prod" clang "1" nil (list ""))) nil 0)))
          (san (sdk-c-sanitizers wdir drv leaf (if no-clang gcc clang) all-m))
          (vg (sdk-c-valgrind wdir all-m)))
-    (list (+ fg (+ fc (+ (nth 0 san) (nth 0 vg)))) (+ (if no-clang 1 0) (+ (nth 1 san) (nth 1 vg))))))
+    (list (+ (+ fg fs) (+ fc (+ (nth 0 san) (nth 0 vg)))) (+ (if no-clang 1 0) (+ (nth 1 san) (nth 1 vg))))))
 
 ;; Verifies the native C11 ext/media_mobile SDK through the Pure-Alien sdk_c_driver.aln caller. Returns (failures skips).
 (def- sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
@@ -1529,7 +1537,7 @@
            (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0))
            (let ((r (sdk-c-matrix wdir gcc (sdk-c-clang))))
              (if (= (nth 0 r) 0)
-               (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 + -fshort-enums + prod (all 7 AMM_TESTING"
+               (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 (-O2/-Os leaves) + -fshort-enums + prod (all 7 AMM_TESTING"
                            " modes), clang, ASan+UBSan, TSan, valgrind" (if (> (nth 1 r) 0) " (minus the [SKIP] gates above)" "")))
                nil)
              r)))))))
