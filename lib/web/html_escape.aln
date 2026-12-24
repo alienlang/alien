@@ -825,60 +825,60 @@
                ((sb2 !strbuf) (strbuf-push-html-text! (strbuf-push-str! (push-id-word-m sb0 d v) "\">") label)))
           (strbuf-push-str! sb2 "</a>")))))
 
-  ;; 6-arg zero-spill primary-only row loop (uid..end-1): zero per-row escaping, zero alt/tail branches, direct digit
-  ;; formatting with zero pack/unpack or helper calls for 0..9999, full PWF writable-strbuf hoisting.
-  (def- id-rows-pri! ((uid i64) (end i64) (mid1 str) (mid2 str) (tail str) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot 6-arg PWF-hoisted 4-digit (1000..9999) primary row loop (sb FIRST, zero per-row range cond!).
+  (def- id-rows-pri4! ((sb !strbuf) (uid i64) (end i64) (mid1 str) (mid2 str) (tail str)) -> !strbuf
     (if (fx>= uid end)
       sb
-      (let (((s3 !strbuf)
-              (cond
-                ((and (fx>= uid 100) (fx< uid 1000))
-                 (let* ((hi (fxshr (fx* uid 5243) 19))
-                        (lo (fx- uid (fx* hi 100)))
-                        (t2 (fxshr (fx* lo 103) 10))
-                        (d01 (fx+ 12336 (fxor hi (fxshl t2 8))))
-                        (d2 (fx+ 48 (fx- lo (fx* t2 10))))
-                        ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! sb d01) d2) mid1))
-                        ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! s1 d01) d2) mid2)))
-                   (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! s2 d01) d2) tail)))
-                ((and (fx>= uid 1000) (fx< uid 10000))
-                 (let* ((hi (fxshr (fx* uid 5243) 19)) (lo (fx- uid (fx* hi 100)))
-                        (t1 (fxshr (fx* hi 103) 10)) (t2 (fxshr (fx* lo 103) 10))
-                        (w (fx+ 808464432 (fxor (fxor t1 (fxshl (fx- hi (fx* t1 10)) 8))
-                                                (fxor (fxshl t2 16) (fxshl (fx- lo (fx* t2 10)) 24)))))
-                        ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! sb w) mid1))
-                        ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! s1 w) mid2)))
-                   (strbuf-push-str! (strbuf-push-u32! s2 w) tail)))
-                ((and (fx>= uid 10) (fx< uid 100))
-                 (let* ((t1 (fxshr (fx* uid 103) 10))
-                        (d01 (fx+ 12336 (fxor t1 (fxshl (fx- uid (fx* t1 10)) 8))))
-                        ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! sb d01) mid1))
-                        ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u16! s1 d01) mid2)))
-                   (strbuf-push-str! (strbuf-push-u16! s2 d01) tail)))
-                ((and (fx>= uid 0) (fx< uid 10))
-                 (let* ((b0 (fx+ 48 uid))
-                        ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb b0) mid1))
-                        ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! s1 b0) mid2)))
-                   (strbuf-push-str! (strbuf-push-byte! s2 b0) tail)))
-                (t
-                 (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! sb uid) mid1))
-                        ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 uid) mid2)))
-                   (strbuf-push-str! (strbuf-push-i64! s2 uid) tail))))))
-        (id-rows-pri! (fx+ uid 1) end mid1 mid2 tail s3))))
+      (let* ((hi (fxshr (fx* uid 5243) 19)) (lo (fx- uid (fx* hi 100)))
+             (t1 (fxshr (fx* hi 103) 10)) (t2 (fxshr (fx* lo 103) 10))
+             (w (fx+ 808464432 (fxor (fxor t1 (fxshl (fx- hi (fx* t1 10)) 8))
+                                     (fxor (fxshl t2 16) (fxshl (fx- lo (fx* t2 10)) 24)))))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! sb w) mid1))
+             ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! s1 w) mid2)))
+        (id-rows-pri4! (strbuf-push-str! (strbuf-push-u32! s2 w) tail) (fx+ uid 1) end mid1 mid2 tail))))
 
-  ;; 5-arg zero-spill alternate-only row loop (uid..end-1): zero per-row escaping, zero branches, PWF-eligible.
-  (def- id-rows-alt! ((uid i64) (end i64) (mid1 str) (mid2-full str) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot 6-arg PWF-hoisted 3-digit (100..999) primary row loop (sb FIRST, zero per-row range cond!).
+  (def- id-rows-pri3! ((sb !strbuf) (uid i64) (end i64) (mid1 str) (mid2 str) (tail str)) -> !strbuf
+    (if (fx>= uid end)
+      sb
+      (let* ((hi (fxshr (fx* uid 5243) 19)) (lo (fx- uid (fx* hi 100)))
+             (t2 (fxshr (fx* lo 103) 10))
+             (d01 (fx+ 12336 (fxor hi (fxshl t2 8))))
+             (d2 (fx+ 48 (fx- lo (fx* t2 10))))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! sb d01) d2) mid1))
+             ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! s1 d01) d2) mid2)))
+        (id-rows-pri3! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u16! s2 d01) d2) tail) (fx+ uid 1) end mid1 mid2 tail))))
+
+  ;; General fallback primary row loop for ranges outside contiguous 100..999 or 1000..9999 spans.
+  (def- id-rows-pri-gen! ((sb !strbuf) (uid i64) (end i64) (mid1 str) (mid2 str) (tail str)) -> !strbuf
+    (if (fx>= uid end)
+      sb
+      (let* ((d (i64-digit-word uid))
+             ((s1 !strbuf) (strbuf-push-str! (push-id-word-m sb d uid) mid1))
+             ((s2 !strbuf) (strbuf-push-str! (push-id-word-m s1 d uid) mid2)))
+        (id-rows-pri-gen! (strbuf-push-str! (push-id-word-m s2 d uid) tail) (fx+ uid 1) end mid1 mid2 tail))))
+
+  ;; Range-split primary-only row loop (uid..end-1): zero per-row digit-range branching on contiguous 3- and 4-digit spans.
+  (def- id-rows-pri! ((uid i64) (end i64) (mid1 str) (mid2 str) (tail str) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= uid end) sb)
+      ((and (fx>= uid 1000) (fx<= end 10000)) (id-rows-pri4! sb uid end mid1 mid2 tail))
+      ((and (fx>= uid 100) (fx<= end 1000)) (id-rows-pri3! sb uid end mid1 mid2 tail))
+      (t (id-rows-pri-gen! sb uid end mid1 mid2 tail))))
+
+  ;; 5-arg zero-spill alternate-only row loop (sb FIRST -> PWF!, uid..end-1): zero per-row escaping, zero branches.
+  (def- id-rows-alt! ((sb !strbuf) (uid i64) (end i64) (mid1 str) (mid2-full str)) -> !strbuf
     (if (fx>= uid end)
       sb
       (let* ((d (i64-digit-word uid))
              ((s1 !strbuf) (strbuf-push-str! (push-id-word-m sb d uid) mid1))
              ((s2 !strbuf) (strbuf-push-str! (push-id-word-m s1 d uid) mid2-full)))
-        (id-rows-alt! (fx+ uid 1) end mid1 mid2-full s2))))
+        (id-rows-alt! s2 (fx+ uid 1) end mid1 mid2-full))))
 
-  ;; 8-arg zero-spill chunked row loop for any alt-stride >= 2: emits 1 alternate row then delegates the next
-  ;; (stride - 1) primary rows to the branchless 6-arg id-rows-pri! loop.
-  (def- id-rows-chunk! ((uid i64) (end i64) (stride i64) (mid1 str) (mid2-pri str)
-                        (mid2-alt-mid str) (tail-mid str) (sb !strbuf)) -> !strbuf
+  ;; 8-arg zero-spill chunked row loop (sb FIRST -> PWF!) for any alt-stride >= 2: emits 1 alternate row then delegates the next
+  ;; (stride - 1) primary rows to the range-split id-rows-pri! loop.
+  (def- id-rows-chunk! ((sb !strbuf) (uid i64) (end i64) (stride i64) (mid1 str) (mid2-pri str)
+                        (mid2-alt-mid str) (tail-mid str)) -> !strbuf
     (if (fx>= uid end)
       sb
       (let* ((d (i64-digit-word uid))
@@ -887,7 +887,7 @@
              (rem (fx- end uid))
              (pri-end (if (fx< stride rem) (fx+ uid stride) end))
              ((sb2 !strbuf) (id-rows-pri! (fx+ uid 1) pri-end mid1 mid2-pri tail-mid sb1)))
-        (id-rows-chunk! pri-end end stride mid1 mid2-pri mid2-alt-mid tail-mid sb2))))
+        (id-rows-chunk! sb2 pri-end end stride mid1 mid2-pri mid2-alt-mid tail-mid))))
 
   ;; General checked row loop handling rejected prefixes and tight caps: a row starts only when its worst case
   ;; row-max still fits max-bytes, else sb is emptied (the overflow state), so sb never passes max-bytes. A nil upfx
@@ -964,7 +964,7 @@
                           (all-alt
                            (let* (((sb1 !strbuf)
                                     (if (fx> last-i 0)
-                                      (id-rows-alt! base last-uid mid1 (cat mid2-base alt-esc tail-mid) sb)
+                                      (id-rows-alt! sb base last-uid mid1 (cat mid2-base alt-esc tail-mid))
                                       sb)))
                              (push-alt-row! sb1 last-uid mid1 (cat mid2-base alt-esc tail-last))))
                           ((fx= alt-mask -1)
@@ -974,7 +974,7 @@
                           (t
                            (let* ((mid2-pri (cat mid2-base (if (null upfx) "" upfx)))
                                   (mid2-alt-mid (cat mid2-base alt-esc tail-mid))
-                                  ((sb1 !strbuf) (id-rows-chunk! base last-uid alt-stride mid1 mid2-pri mid2-alt-mid tail-mid sb)))
+                                  ((sb1 !strbuf) (id-rows-chunk! sb base last-uid alt-stride mid1 mid2-pri mid2-alt-mid tail-mid)))
                              (if (fx= (fxmod last-i alt-stride) 0)
                                (push-alt-row! sb1 last-uid mid1 (cat mid2-base alt-esc tail-last))
                                (push-pri-row! sb1 last-uid mid1 mid2-pri tail-last)))))))

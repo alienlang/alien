@@ -1176,28 +1176,32 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Dense 18-slot jump-table matcher (separates `#` 35 from `a..r` 97..114 for O(1) indirect jump instead of binary search!).
   (def- fast-ent-w7-u8 ((s str) (j i64) (b i64)) -> i64
-    (let* ((w7 (bytes-u56-at s (fx+ j 1))) (er (fx- b (fx+ j 1))) (c0 (fxand w7 255)))
-      (if (fx= c0 35) (fast-num-u8 s j b w7 er)
-        (case c0
-          ((97) (cond ((and (fx>= er 4) (fx= (fxand w7 4294967295) (lit-le "amp;"))) (ent-pk4 5 1 38 0 0))
-                      ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "apos;"))) (ent-pk4 6 1 39 0 0))
-                      (t 0)))
-          ((99) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "copy;"))) (ent-pk4 6 2 194 169 0) 0))
-          ((103) (if (and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "gt;"))) (ent-pk4 4 1 62 0 0) 0))
-          ((104) (if (and (fx>= er 7) (fx= w7 (lit-le "hellip;"))) (ent-pk4 8 3 226 128 166) 0))
-          ((108) (cond ((and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "lt;"))) (ent-pk4 4 1 60 0 0))
-                       ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ldquo;"))) (ent-pk4 7 3 226 128 156))
-                       ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "lsquo;"))) (ent-pk4 7 3 226 128 152))
+    (let* ((w7 (bytes-u56-at s (fx+ j 1)))
+           (er (fx- b (fx+ j 1)))
+           (c0 (fxand w7 255)))
+      (cond
+        ((fx= c0 35) (fast-num-u8 s j b w7 er))
+        ((fx>= er 7) (fast-ent-w7-checked s j b))
+        (t
+         (case c0
+           ((97) (cond ((and (fx>= er 4) (fx= (fxand w7 4294967295) (lit-le "amp;"))) (ent-pk4 5 1 38 0 0))
+                       ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "apos;"))) (ent-pk4 6 1 39 0 0))
                        (t 0)))
-          ((109) (if (and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "mdash;"))) (ent-pk4 7 3 226 128 148) 0))
-          ((110) (cond ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "nbsp;"))) (ent-pk4 6 2 194 160 0))
-                       ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ndash;"))) (ent-pk4 7 3 226 128 147))
-                       (t 0)))
-          ((113) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "quot;"))) (ent-pk4 6 1 34 0 0) 0))
-          ((114) (cond ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rdquo;"))) (ent-pk4 7 3 226 128 157))
-                       ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rsquo;"))) (ent-pk4 7 3 226 128 153))
-                       (t 0)))
-          (else 0)))))
+           ((99) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "copy;"))) (ent-pk4 6 2 194 169 0) 0))
+           ((103) (if (and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "gt;"))) (ent-pk4 4 1 62 0 0) 0))
+           ((108) (cond ((and (fx>= er 3) (fx= (fxand w7 16777215) (lit-le "lt;"))) (ent-pk4 4 1 60 0 0))
+                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ldquo;"))) (ent-pk4 7 3 226 128 156))
+                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "lsquo;"))) (ent-pk4 7 3 226 128 152))
+                        (t 0)))
+           ((109) (if (and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "mdash;"))) (ent-pk4 7 3 226 128 148) 0))
+           ((110) (cond ((and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "nbsp;"))) (ent-pk4 6 2 194 160 0))
+                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "ndash;"))) (ent-pk4 7 3 226 128 147))
+                        (t 0)))
+           ((113) (if (and (fx>= er 5) (fx= (fxand w7 1099511627775) (lit-le "quot;"))) (ent-pk4 6 1 34 0 0) 0))
+           ((114) (cond ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rdquo;"))) (ent-pk4 7 3 226 128 157))
+                        ((and (fx>= er 6) (fx= (fxand w7 281474976710655) (lit-le "rsquo;"))) (ent-pk4 7 3 226 128 153))
+                        (t 0)))
+           (else 0))))))
 
   ;; Cold non-acyclic single-step fallback for decode-u8-lt-loop/decode-u8-loop (keeps 3 KiB of cold code OUT of hot L1i!).
   ;; Strictly zero-alloc PTW (__pwf)-eligible single-step cold entity decoder covering all 2,231 WHATWG named entities
@@ -1326,21 +1330,20 @@ zscr:1D4CF zwj:200D zwnj:200C")
         (u8-vec-copy (u8-vec-make nc 0) 0 dst 0 p))))
 
   ;; @opt-hot
-  ;; Raw byte copier for already-verified `&`/`<`-free s[i..end): 32 bytes (4x8B) per step via unboxed bytes-u64-at.
+  ;; Raw byte copier for already-verified `&`/`<`-free s[i..end): 32 bytes (4x8B) per step via unboxed bytes-u64-at
+  ;; with descending offset order so bounds-check coalescing folds all 4 loads and all 4 stores into 1 check each.
   (def- u8-copy-raw ((dst !u8-vec) (p i64) (s str) (i i64) (end i64)) -> !u8-vec
     (let ((d (fx- end i)))
       (cond
         ((fx<= d 0) dst)
         ((and (fx>= d 32) (fx<= (fx+ i 32) (len s)))
-         (u8-copy-raw
-           (u8-vec-set-u64
-             (u8-vec-set-u64
-               (u8-vec-set-u64
-                 (u8-vec-set-u64 dst p (bytes-u64-at s i))
-                 (fx+ p 8) (bytes-u64-at s (fx+ i 8)))
-               (fx+ p 16) (bytes-u64-at s (fx+ i 16)))
-             (fx+ p 24) (bytes-u64-at s (fx+ i 24)))
-           (fx+ p 32) s (fx+ i 32) end))
+         (let ((w3 (bytes-u64-at s (fx+ i 24)))
+               (w2 (bytes-u64-at s (fx+ i 16)))
+               (w1 (bytes-u64-at s (fx+ i 8)))
+               (w0 (bytes-u64-at s i)))
+           (u8-copy-raw
+             (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 dst (fx+ p 24) w3) (fx+ p 16) w2) (fx+ p 8) w1) p w0)
+             (fx+ p 32) s (fx+ i 32) end)))
         ((fx<= (fx+ i 8) (len s))
          (if (fx<= d 8) (u8-vec-set-u64 dst p (bytes-u64-at s i))
            (u8-copy-raw (u8-vec-set-u64 dst p (bytes-u64-at s i)) (fx+ p 8) s (fx+ i 8) end)))
@@ -1359,33 +1362,86 @@ zscr:1D4CF zwj:200D zwnj:200C")
                 (p1 (u8-vec-u32-at d1 0)) (nx1 (u8-vec-u32-at d1 4)))
            (decode-u8-lt-tail d1 p1 s nx1 n)))))
 
-  ;; Shared single-site entity/lt match handler for html-decode-until-lt-fast (call-free in hot SWAR loop -> zero spills!).
-  (defmacro ent-hit-step! (dst p s i amp n w h hl)
+  ;; Fast named+numeric entity matcher when caller already proved `j + 8 <= n` (er >= 7; zero er checks on named arm).
+  (def- fast-ent-w7-checked ((s str) (j i64) (n i64)) -> i64
+    (let* ((w7 (bytes-u56-at s (fx+ j 1))) (c0 (fxand w7 255)))
+      (if (fx= c0 35) (fast-num-u8 s j n w7 (fx- n (fx+ j 1)))
+        (case c0
+          ((97) (cond ((fx= (fxand w7 4294967295) (lit-le "amp;")) (ent-pk4 5 1 38 0 0))
+                      ((fx= (fxand w7 1099511627775) (lit-le "apos;")) (ent-pk4 6 1 39 0 0))
+                      (t 0)))
+          ((99) (if (fx= (fxand w7 1099511627775) (lit-le "copy;")) (ent-pk4 6 2 194 169 0) 0))
+          ((103) (if (fx= (fxand w7 16777215) (lit-le "gt;")) (ent-pk4 4 1 62 0 0) 0))
+          ((104) (if (fx= w7 (lit-le "hellip;")) (ent-pk4 8 3 226 128 166) 0))
+          ((108) (cond ((fx= (fxand w7 16777215) (lit-le "lt;")) (ent-pk4 4 1 60 0 0))
+                       ((fx= (fxand w7 281474976710655) (lit-le "ldquo;")) (ent-pk4 7 3 226 128 156))
+                       ((fx= (fxand w7 281474976710655) (lit-le "lsquo;")) (ent-pk4 7 3 226 128 152))
+                       (t 0)))
+          ((109) (if (fx= (fxand w7 281474976710655) (lit-le "mdash;")) (ent-pk4 7 3 226 128 148) 0))
+          ((110) (cond ((fx= (fxand w7 1099511627775) (lit-le "nbsp;")) (ent-pk4 6 2 194 160 0))
+                       ((fx= (fxand w7 281474976710655) (lit-le "ndash;")) (ent-pk4 7 3 226 128 147))
+                       (t 0)))
+          ((113) (if (fx= (fxand w7 1099511627775) (lit-le "quot;")) (ent-pk4 6 1 34 0 0) 0))
+          ((114) (cond ((fx= (fxand w7 281474976710655) (lit-le "rdquo;")) (ent-pk4 7 3 226 128 157))
+                       ((fx= (fxand w7 281474976710655) (lit-le "rsquo;")) (ent-pk4 7 3 226 128 153))
+                       (t 0)))
+          (else 0)))))
+
+  ;; Shared single-site entity/lt match handler for decode-lt-swar (zero bare u64!).
+  (defmacro ent-hit-swar! (dst p s i cap n w h hl)
     `(let* ((eh--k (fxshr (i64-ctz ,h) 3))
             (eh--j (fx+ ,i eh--k))
             (eh--p1 (fx+ ,p eh--k))
             ((eh--d1 !u8-vec) (if (fx= eh--k 0) ,dst (u8-vec-set-u64 ,dst ,p ,w))))
        (cond
-         ((not (u64= (u64-and (u64-and ,h (u64- (u64 0) ,h)) ,hl) (u64 0)))
+         ((not (u64= (u64-and (u64-and ,h (u64- 0 ,h)) ,hl) 0))
           (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 eh--j))
          ((fx> (fx+ eh--j 8) ,n) (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 (fxor eh--j 1073741824)))
          (t
-          (let ((eh--pk (fast-ent-w7-u8 ,s eh--j ,n)))
+          (let ((eh--pk (fast-ent-w7-checked ,s eh--j ,n)))
             (if (not (fx= eh--pk 0))
-              (html-decode-until-lt-fast (u8-vec-set-u32 eh--d1 eh--p1 (fxand eh--pk 4294967295))
-                                         (fx+ eh--p1 (fxand (fxshr eh--pk 32) 7)) ,s (fx+ eh--j (fxshr eh--pk 36)) ,amp ,n)
+              (decode-lt-swar (u8-vec-set-u32 eh--d1 eh--p1 (fxand eh--pk 4294967295))
+                              (fx+ eh--p1 (fxand (fxshr eh--pk 32) 7)) ,s (fx+ eh--j (fxshr eh--pk 36)) ,cap ,n)
               (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 (fxor eh--j 1073741824))))))))
 
   ;; @opt-hot
-  ;; Fused strictly zero-alloc PTW (__pwf)-eligible 8B/16B u64-SWAR entity decoder stopping at `<` OR slice end n.
-  ;; Keeps u8-cold-step and decode-u8-lt-tail OUT of the hot SWAR loop (zero spills, 0 opt fallbacks); returns status
-  ;; (1<<30)|j for cold entity / <8B tail (resumed zero-alloc by html-decode-until-lt-cold) or (1<<31)|i for pool grow.
+  ;; Strictly self-tail-recursive 8B/16B u64-SWAR entity decoder stopping at `<` or slice end n (zero amp>=0 branch per iter,
+  ;; zero er checks on named entities, coalesced 16B store bounds checks, zero bare u64, O(1) Wasm32 stack).
+  (def- decode-lt-swar ((dst !u8-vec) (p i64) (s str) (i i64) (cap i64) (n i64)) -> !u8-vec
+    (cond
+      ((fx> p cap) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648)))
+      ((fx> (fx+ i 8) n) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 1073741824)))
+      (t
+       (let* ((w (bytes-u64-at s i))
+              (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+              (xa (u64-xor w 2748926567846913574))
+              (xl (u64-xor w 4340410370284600380))
+              (hl (u64-and (u64- xl 72340172838076673) (u64-not xl)))
+              (h (u64-and (u64-or (u64-and (u64- xa 72340172838076673) (u64-not xa)) hl) m8)))
+         (if (u64= h 0)
+           (let ((i1 (fx+ i 8)) (p1 (fx+ p 8)))
+             (if (fx<= (fx+ i1 8) n)
+               (let* ((w2 (bytes-u64-at s i1))
+                      (xa2 (u64-xor w2 2748926567846913574))
+                      (xl2 (u64-xor w2 4340410370284600380))
+                      (hl2 (u64-and (u64- xl2 72340172838076673) (u64-not xl2)))
+                      (h2 (u64-and (u64-or (u64-and (u64- xa2 72340172838076673) (u64-not xa2)) hl2) m8)))
+                 (if (u64= h2 0)
+                   (decode-lt-swar (u8-vec-set-u64 (u8-vec-set-u64 dst p1 w2) p w) (fx+ p 16) s (fx+ i 16) cap n)
+                   (ent-hit-swar! (u8-vec-set-u64 dst p w) p1 s i1 cap n w2 h2 hl2)))
+               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u64 dst p w) 0 p1) 4 (fxor i1 1073741824))))
+           (ent-hit-swar! dst p s i cap n w h hl))))))
+
+  ;; @opt-hot
+  ;; Fused strictly zero-alloc PTW (__pwf)-eligible prefix-copy + first-entity entrypoint handing off to `decode-lt-swar`;
+  ;; returns status (1<<30)|j for cold entity or <8B tail (resumed zero-alloc by html-decode-until-lt-cold) or (1<<31)|i for grow.
   (def html-decode-until-lt-fast ((dst !u8-vec) (p i64) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
-    (if (fx>= amp 0)
+    (if (fx< amp 0)
+      (decode-lt-swar dst p s i (fx- 0 amp) n)
       (let* ((d (fx- amp i)) (c0 (u8-vec-len dst)))
         (if (fx> (fx+ p (fx+ d 32)) c0)
           (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648))
-          (let* ((ncap (fx- 24 c0))
+          (let* ((cap (fx- c0 24))
                  (p1 (fx+ p d))
                  (slen (len s))
                  ((d1 !u8-vec)
@@ -1393,39 +1449,15 @@ zscr:1D4CF zwj:200D zwnj:200C")
                     ((fx= d 0) dst)
                     ((and (fx<= d 8) (fx<= (fx+ i 8) slen)) (u8-vec-set-u64 dst p (bytes-u64-at s i)))
                     ((and (fx<= d 16) (fx<= (fx+ i 16) slen))
-                     (u8-vec-set-u64 (u8-vec-set-u64 dst p (bytes-u64-at s i)) (fx+ p 8) (bytes-u64-at s (fx+ i 8))))
+                     (u8-vec-set-u64 (u8-vec-set-u64 dst (fx+ p 8) (bytes-u64-at s (fx+ i 8))) p (bytes-u64-at s i)))
                     (t (u8-copy-raw dst p s i amp)))))
             (if (and (fx<= (fx+ amp 8) n) (fx= (byte s amp) 38))
-              (let ((pk (fast-ent-w7-u8 s amp n)))
+              (let ((pk (fast-ent-w7-checked s amp n)))
                 (if (not (fx= pk 0))
-                  (html-decode-until-lt-fast (u8-vec-set-u32 d1 p1 (fxand pk 4294967295))
-                                             (fx+ p1 (fxand (fxshr pk 32) 7)) s (fx+ amp (fxshr pk 36)) ncap n)
+                  (decode-lt-swar (u8-vec-set-u32 d1 p1 (fxand pk 4294967295))
+                                  (fx+ p1 (fxand (fxshr pk 32) 7)) s (fx+ amp (fxshr pk 36)) cap n)
                   (u8-vec-set-u32 (u8-vec-set-u32 d1 0 p1) 4 (fxor amp 1073741824))))
-              (html-decode-until-lt-fast d1 p1 s amp ncap n)))))
-      (let ((cap (fx- 0 amp)))
-        (cond
-          ((fx> p cap) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 2147483648)))
-          ((fx> (fx+ i 8) n) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 (fxor i 1073741824)))
-          (t
-           (let* ((w (bytes-u64-at s i))
-                  (l8 (u64 72340172838076673)) (m8 (u64 9259542123273814144))
-                  (xa (u64-xor w (u64 2748926567846913574)))
-                  (xl (u64-xor w (u64 4340410370284600380)))
-                  (hl (u64-and (u64- xl l8) (u64-not xl)))
-                  (h (u64-and (u64-or (u64-and (u64- xa l8) (u64-not xa)) hl) m8)))
-             (if (u64= h (u64 0))
-               (let (((d1 !u8-vec) (u8-vec-set-u64 dst p w)) (i1 (fx+ i 8)) (p1 (fx+ p 8)))
-                 (if (fx<= (fx+ i1 8) n)
-                   (let* ((w2 (bytes-u64-at s i1))
-                          (xa2 (u64-xor w2 (u64 2748926567846913574)))
-                          (xl2 (u64-xor w2 (u64 4340410370284600380)))
-                          (hl2 (u64-and (u64- xl2 l8) (u64-not xl2)))
-                          (h2 (u64-and (u64-or (u64-and (u64- xa2 l8) (u64-not xa2)) hl2) m8)))
-                     (if (u64= h2 (u64 0))
-                       (html-decode-until-lt-fast (u8-vec-set-u64 d1 p1 w2) (fx+ p1 8) s (fx+ i1 8) amp n)
-                       (ent-hit-step! d1 p1 s i1 amp n w2 h2 hl2)))
-                   (html-decode-until-lt-fast d1 p1 s i1 amp n)))
-               (ent-hit-step! dst p s i amp n w h hl))))))))
+              (decode-lt-swar d1 p1 s amp cap n)))))))
 
   ;; Strictly zero-alloc self-tail-recursive PTW (__pwf)-eligible cold entity / <8B tail continuation loop (O(1) Wasm32 stack!).
   ;; Stops only when finished (st < 1<<30) or when pool capacity doubling is needed (st >= 1<<31).
@@ -1437,7 +1469,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
       (if (or (fx< st 1073741824) (fx>= st 2147483648))
         d1
         (let ((j (fx- st 1073741824))
-              (ncap (fx- 24 (u8-vec-len d1))))
+              (cap (fx- (u8-vec-len d1) 24)))
           (cond
             ((fx> (fx+ j 8) n1)
              (let (((dt !u8-vec) (decode-u8-lt-tail d1 p1 s j n1)))
@@ -1447,7 +1479,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
             (t
              (let* (((d2 !u8-vec) (u8-cold-step d1 p1 s j n1 nil))
                     (p2 (u8-vec-u32-at d2 0)) (nx2 (u8-vec-u32-at d2 4))
-                    ((d3 !u8-vec) (html-decode-until-lt-fast d2 p2 s nx2 ncap n1)))
+                    ((d3 !u8-vec) (decode-lt-swar d2 p2 s nx2 cap n1)))
                (html-decode-until-lt-cold d3 s n1))))))))
 
   ;; Strictly self-tail-recursive pool-grow + cold-entity resumption loop (O(1) stack on Wasm32 --wasm-no-tail-call!).

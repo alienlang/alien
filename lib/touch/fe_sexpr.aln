@@ -212,13 +212,23 @@
           -1
           (parse-uint-fast s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
-  ;; Lowercase ASCII slice s[i..end) directly into an affine !strbuf without allocating an intermediate substring.
-  (def- ascii-lower-slice ((s str) (i i64) (end i64) (sb !strbuf)) -> str
-    (if (fx>= i end)
-      (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-slice s (fx+ i 1) end (strbuf-push-byte! sb lb)))))
+  ;; Lowercase ASCII slice s[i..end) directly into affine !strbuf (sb FIRST -> PWF!) with 8B u64-SWAR fast path.
+  (def- ascii-lower-slice ((sb !strbuf) (s str) (i i64) (end i64)) -> str
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i))
+              (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+              (m7f (u64-or (u64-shl 2139062143 32) 2139062143))
+              (w7 (u64-and w m7f))
+              (na (u64-and (u64-not w) m8))
+              (geA (u64+ w7 (u64-or (u64-shl 1061109567 32) 1061109567)))
+              (gtZ (u64+ w7 (u64-or (u64-shl 623191333 32) 623191333)))
+              (up (u64-and (u64-and na geA) (u64-not gtZ))))
+         (ascii-lower-slice (strbuf-push-u64! sb (u64-or w (u64-shr up 2))) s (fx+ i 8) end)))
+      ((fx>= i end) (strbuf-to-str sb))
+      (t (let* ((b (byte s i))
+                (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+           (ascii-lower-slice (strbuf-push-byte! sb lb) s (fx+ i 1) end)))))
 
   ;; Static 1-byte string table for common operators and local variable names (single out-of-line copy for Wasm32).
   (def- sym-1byte ((b i64)) -> str
@@ -249,7 +259,7 @@
     (let ((tok (sub s p0 end)))
       (if (looks-like-float? tok)
         (SFloat tok)
-        (SSym (if has-up (ascii-lower-slice tok 0 (fx- end p0) (strbuf-new (fx- end p0))) tok)))))
+        (SSym (if has-up (ascii-lower-slice (strbuf-new (fx- end p0)) tok 0 (fx- end p0)) tok)))))
 
   ;; Classify a scanned bare atom slice s[p0..end) directly without allocating substrings for integers/bools/nil.
   (def- classify-atom-slice ((s str) (p0 i64) (end i64) (has-up bool)) -> SExpr
@@ -292,7 +302,7 @@
                          (or (fx= b3 115) (fx= b3 83)) (or (fx= b4 101) (fx= b4 69)))))
              (SBool nil))
             (t
-             (SSym (if has-up (ascii-lower-slice s p0 end (strbuf-new n)) (sub s p0 end)))))))))
+             (SSym (if has-up (ascii-lower-slice (strbuf-new n) s p0 end) (sub s p0 end)))))))))
 
   ;; Explicit continuation frame for O(1)-stack SExpr parsing on Wasm32 --wasm-compact --wasm-no-tail-call.
   (data ParseFrame
@@ -446,7 +456,7 @@
   (def ascii-lower ((s str)) -> str
     (let ((n (len s)))
       (if (has-ascii-upper? s 0 n)
-        (ascii-lower-slice s 0 n (strbuf-new n))
+        (ascii-lower-slice (strbuf-new n) s 0 n)
         s)))
 
   ;; Return true iff string s starts with prefix pre (zero allocation).
