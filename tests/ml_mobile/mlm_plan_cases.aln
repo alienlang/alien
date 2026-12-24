@@ -573,7 +573,29 @@
                                   (append (repeat-op (af/make-ampkop 7 0 (list 4 4 6) (list 32) 0 0) 16)
                                           (list (af/make-ampkop 7 0 (list 5 3 3) (list 32) 0 0) s1 s2 s3))))
                 "INIT" 18 "earlier write evicted past 16-write window")
-        ;; 129 LIVE_OVERLAP
+        ;; Reuse 5's bytes for 4 after its last op. Only 6 and 7 conflict, exactly at the ADD.
+        (fx/fcw (text-mod b (append (text-role-bufs)
+                          (list (af/make-ampkbuffer nil 4352 1024 6) (af/make-ampkbuffer nil 4288 1024 6)
+                                (af/make-ampkbuffer nil 5376 1024 6) (af/make-ampkbuffer nil 5440 1024 6)))
+                          (append sv (list (af/make-ampkview 5 1 0 256 256 0) (af/make-ampkview 6 1 0 256 256 0)
+                                           (af/make-ampkview 7 1 0 256 256 0)))
+                          (list (af/make-ampkop 1 0 (list 0 1 5) nil 0 0) s0
+                                (af/make-ampkop 1 0 (list 0 1 6) nil 0 0)
+                                (af/make-ampkop 7 0 (list 6 6 7) (list 64) 0 0) s1 s2 s3))
+                "LIVE_OVERLAP" 7 "disjoint lifetimes precede an inclusive endpoint conflict")
+        ;; 129 LIVE_OVERLAP. The collision at 64 is encountered first, but the pair with smaller IDs wins.
+        (fx/fcw (custom-plan b 5312
+                  (list (af/make-ampkbuffer t 4352 16 6) (af/make-ampkbuffer t 0 1024 6)
+                        (af/make-ampkbuffer t 64 64 6) (af/make-ampkbuffer t 1152 3104 6)
+                        (af/make-ampkbuffer nil 4288 1024 6))
+                  (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
+                "LIVE_OVERLAP" 4 "lowest ID starts inside its peer after an earlier collision")
+        (fx/fcw (custom-plan b 5312
+                  (list (af/make-ampkbuffer t 0 16 6) (af/make-ampkbuffer t 4224 1024 6)
+                        (af/make-ampkbuffer t 64 64 6) (af/make-ampkbuffer t 1088 3104 6)
+                        (af/make-ampkbuffer nil 4288 1024 6))
+                  (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
+                "LIVE_OVERLAP" 4 "lowest ID closes after a later start")
         (fx/fcw (text-mod b b6-ov (append sv (list (af/make-ampkview 5 1 0 256 256 0)))
                           (list s0 (af/make-ampkop 7 0 (list 2 2 5) (list 64) 0 0)
                                 (af/make-ampkop 7 0 (list 2 5 2) (list 64) 0 0) s1 s2 s3))

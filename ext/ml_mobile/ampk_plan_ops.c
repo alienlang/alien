@@ -349,10 +349,11 @@ PLAN_NOINLINE void seg_add_col(const sweep_ctx *sc, uint32_t cl, uint32_t ch, in
         tr[c] = (int16_t)(x - mn); tr[c + 1u] = (int16_t)(y - mn); tr[p] = (int16_t)(tr[p] + mn);
     }
 }
-/* O(V log V) 2D sweep-line + segment-tree coverage of [0, target_end) by equal-stride views in a bucket list. */
-PLAN_NOINLINE int check_strided_cover(work_ctx *wc, uint32_t st, uint64_t target_end, uint32_t head) {
-    if (target_end == 0u) return 1;
-    if (st == 0u || head == UINT32_MAX) return 0;
+/* O(V log V) coverage of [0, target_end). Skip sorting for a leading view covering the whole target. */
+PLAN_NOINLINE int covers_buffer(work_ctx *wc, uint32_t b, uint64_t target_end) {
+    uint32_t st = wc->bufs[b].stride, head = wc->vhead[b];
+    if (!target_end) return 1;
+    if (!st || head == UINT32_MAX) return 0;
     uint64_t full = target_end / st, tail = target_end - full * st, end_row = full + (tail > 0u ? 1u : 0u);
     uint32_t *xs = wc->writes, nx = 3u, ne = 0u, idx = 0u;
     uint16_t *vids = (uint16_t *)(xs + (2u * wc->nv + 3u)), *ev = vids + wc->nv;
@@ -362,6 +363,7 @@ PLAN_NOINLINE int check_strided_cover(work_ctx *wc, uint32_t st, uint64_t target
         vids[idx] = (uint16_t)vid; const uint8_t *v = wc->v0 + 32u * vid;
         uint64_t off = ampk_le64(v + AMPK_V_OFFSET), r0 = off / st;
         uint32_t c0 = (uint32_t)(off - r0 * st), rb = ampk_le32(v + AMPK_V_ROW_BYTES), rN = view_rN(v, wc->p_max);
+        if (!off && rb == st && rN >= end_row) return 1;
         uint64_t ce = (uint64_t)c0 + rb; uint32_t nr = ce > st ? 2u : 1u;
         xs[nx++] = c0; xs[nx++] = nr > 1u ? (uint32_t)(ce - st) : (uint32_t)ce;
         for (uint32_t k = 0u; rN && k < nr && r0 + k < end_row; k++) {
@@ -384,21 +386,6 @@ PLAN_NOINLINE int check_strided_cover(work_ctx *wc, uint32_t st, uint64_t target
         if (sc.tr[1] < 1) return 0;
     }
     return 1;
-}
-/* Bucket each used view once. Persistent output coverage counts only writes, never reads. */
-static int covers_buffer(work_ctx *wc, uint32_t b, uint64_t target) {
-    uint32_t head = wc->vhead[b], n = 0;
-    if (wc->bufs[b].has_subrow) return check_strided_cover(wc, wc->bufs[b].stride, target, head);
-    for (uint32_t id = head; id != UINT32_MAX; id = wc->vnext[id]) {
-        vinfo v;
-        load_view(wc->v0 + 32u * id, wc->p_max, &v);
-        uint64_t end = wc->prog == AMPK_PROG_STEP ? v.off + v.rb : (uint64_t)ampk_view_end(v.off, v.st, v.rb, v.rN);
-        wc->spans[n++] = (span_rec){v.off, end, 0, 0};
-    }
-    sort_spans(wc->spans, n);
-    uint64_t reach = 0;
-    for (uint32_t i = 0; i < n && wc->spans[i].lo <= reach; i++) reach = max_u64(reach, wc->spans[i].hi);
-    return reach >= target;
 }
 static int check_canonical_prog(uint32_t prog, work_ctx *wc, ampk_diag *d) {
     /* Preserve diagnostic priority: row ends, contiguous coverage, then strided coverage. */
@@ -519,47 +506,54 @@ PLAN_STAGE int check_one_op(uint32_t i, work_ctx *wc, prog_df *df) {
     df->layer[l]++;
     return AMPK_OK;
 }
-static int buf_live(const buf_state *b, int32_t lo, int32_t hi, int32_t *f, int32_t *l) { if (b->role == 0u && b->first_op < 0) return 0; *f = b->role ? lo : b->first_op; *l = b->role ? hi : b->last_op; return 1; }
 static void bit_add(uint32_t *bit, uint32_t m, uint32_t i, uint32_t delta) { for (; i <= m; i += i & (~i + 1u)) bit[i] += delta; }
-static void bit_pair(uint32_t *base, uint32_t m, uint32_t l, uint32_t r, uint32_t d) { bit_add(base, m, l, d); bit_add(base + m + 1u, m, r, d); }
 static uint32_t bit_sum(const uint32_t *bit, uint32_t i) { uint32_t s = 0u; for (; i > 0u; i &= i - 1u) s += bit[i]; return s; }
-static uint32_t bit_ov(const uint32_t *base, uint32_t m, uint32_t l, uint32_t r) { return bit_sum(base, r) - bit_sum(base + m + 1u, l - 1u); }
-/* Predicate 4: O(nb log nb) worst-case 2D sweep over [off, off+sz) x [first_op, last_op] using dual BITs. */
-PLAN_NOINLINE int check_liveness(work_ctx *wc, int32_t p_lo, int32_t p_hi) {
-    const uint8_t *m = wc->m; ampk_diag *d = wc->d; uint32_t *id = wc->writes, nl = 0u; int32_t af, al, bf, bl;
-    for (uint32_t b = 0u; b < wc->nb; b++) {
-        uint64_t sz = ampk_le64(m + 16u + 32u * b + AMPK_B_SIZE); if (sz == 0u || !buf_live(&wc->bufs[b], p_lo, p_hi, &af, &al)) continue;
-        wc->spans[2u * nl] = (span_rec){(uint64_t)(uint32_t)af, 0u, nl << 1, 0u};
-        wc->spans[2u * nl + 1u] = (span_rec){(uint64_t)(uint32_t)al, 0u, (nl << 1) | 1u, 0u}; id[nl++] = b;
+/* Sweep byte endpoints, closing before opening at ties. The low half counts active buffers and the
+ * high half counts all starts. Both fit even at the 1024-buffer cap. Time intervals are closed. */
+PLAN_NOINLINE int check_liveness(work_ctx *wc) {
+    uint32_t *times = wc->writes, n = 0, first = wc->nb;
+    span_rec *events = wc->spans;
+    for (uint32_t b = 0; b < wc->nb; b++) {
+        buf_state *bs = &wc->bufs[b];
+        const uint8_t *be = wc->m + 16u + 32u * b;
+        uint64_t off = ampk_le64(be + AMPK_B_OFFSET), size = ampk_le64(be + AMPK_B_SIZE);
+        if (bs->role) {
+            bs->first_op = 0;
+            bs->last_op = AMPK_OP_COUNT_MAX;
+        }
+        if (!size || bs->first_op < 0) continue;
+        events[n] = (span_rec){off, 1, b, 0};
+        times[n++] = bs->first_op;
+        events[n] = (span_rec){off + size, 0, b, 0};
+        times[n++] = bs->last_op;
     }
-    if (nl < 2u) return AMPK_OK;
-    uint32_t ne = 2u * nl, m_rk = 0u;
-    sort_spans(wc->spans, ne);
-    uint32_t *L = id + nl, *R = L + nl, *snap = R + nl;
-    for (uint32_t i = 0u; i < ne; i++) {
-        if (i == 0u || wc->spans[i].lo != wc->spans[i - 1u].lo) m_rk++;
-        uint32_t t = wc->spans[i].tag; if (t & 1u) R[t >> 1] = m_rk; else L[t >> 1] = m_rk;
+    if (n < 4) return AMPK_OK;
+    /* Reuse the write log: 2*nb times, nb snapshots and two trees of at most 2*nb+1 words. */
+    _Static_assert(AMPK_INIT_RECENT_WRITES >= 9 && AMPK_BUFFER_COUNT_MAX < 65536, "sweep bounds");
+    uint32_t *snap = times + n, *starts = snap + wc->nb, *ends = starts + n + 1;
+    AMPK_MEMSET(starts, 0, 2u * (n + 1u) * sizeof(uint32_t));
+    heap_sort(times, n, 2u, NULL);
+    sort_spans(events, n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t b = events[i].tag, open = events[i].hi;
+        buf_state *bs = &wc->bufs[b];
+        uint32_t l = lb_u32(times, n, bs->first_op), r = lb_u32(times, n, bs->last_op);
+        uint32_t hits = bit_sum(starts, r + 1) - bit_sum(ends, l);
+        if (open) snap[b] = (hits >> 16) + 1;
+        if ((open ? (hits & 65535u) : (hits >> 16) - snap[b]) && b < first) first = b;
+        uint32_t delta = open ? 65537u : UINT32_MAX;
+        bit_add(starts, n, l + 1, delta);
+        bit_add(ends, n, r + 1, delta);
     }
-    uint32_t bsz_u = m_rk + 1u, *act = snap + nl, *cum = act + 2u * bsz_u; AMPK_MEMSET(act, 0, (size_t)4u * bsz_u * sizeof(uint32_t));
-    for (uint32_t s = 0u; s < nl; s++) {
-        const uint8_t *be = m + 16u + 32u * id[s]; uint64_t off = ampk_le64(be + AMPK_B_OFFSET), sz = ampk_le64(be + AMPK_B_SIZE);
-        wc->spans[2u * s] = (span_rec){off + sz, 0u, s, 0u}; wc->spans[2u * s + 1u] = (span_rec){off, 1u, s, 0u};
-    }
-    sort_spans(wc->spans, ne);
-    uint32_t a_min = UINT32_MAX;
-    for (uint32_t i = 0u; i < ne; i++) {
-        uint32_t s = wc->spans[i].tag, b = id[s], ls = L[s], rs = R[s], st_ev = (uint32_t)wc->spans[i].hi;
-        if (st_ev) snap[s] = bit_ov(cum, m_rk, ls, rs);
-        uint32_t ov = bit_ov(st_ev ? act : cum, m_rk, ls, rs); if ((st_ev ? ov > 0u : ov - snap[s] > 1u) && b < a_min) a_min = b;
-        bit_pair(act, m_rk, ls, rs, st_ev ? 1u : (uint32_t)-1); if (st_ev) bit_pair(cum, m_rk, ls, rs, 1u);
-    }
-    if (a_min == UINT32_MAX) return AMPK_OK;
-    const uint8_t *ba = m + 16u + 32u * a_min; uint64_t aoff = ampk_le64(ba + AMPK_B_OFFSET), asz = ampk_le64(ba + AMPK_B_SIZE);
-    buf_live(&wc->bufs[a_min], p_lo, p_hi, &af, &al);
-    for (uint32_t b = a_min + 1u; b < wc->nb; b++) {
-        if (!buf_live(&wc->bufs[b], p_lo, p_hi, &bf, &bl) || af > bl || bf > al) continue;
-        const uint8_t *be = m + 16u + 32u * b; uint64_t boff = ampk_le64(be + AMPK_B_OFFSET), bsz = ampk_le64(be + AMPK_B_SIZE);
-        if (bsz != 0u && aoff < boff + bsz && boff < aoff + asz) return REJ(LIVE_OVERLAP, b);
+    if (first == wc->nb) return AMPK_OK;
+    /* Report the second ID of the lexicographically first pair, not the first collision in address order. */
+    const uint8_t *a = wc->m + 16u + 32u * first;
+    uint64_t lo = ampk_le64(a + AMPK_B_OFFSET), hi = lo + ampk_le64(a + AMPK_B_SIZE);
+    for (uint32_t b = first + 1; b < wc->nb; b++) {
+        if (wc->bufs[first].first_op > wc->bufs[b].last_op || wc->bufs[b].first_op > wc->bufs[first].last_op) continue;
+        const uint8_t *be = wc->m + 16u + 32u * b;
+        uint64_t off = ampk_le64(be + AMPK_B_OFFSET), size = ampk_le64(be + AMPK_B_SIZE);
+        if (size && lo < off + size && off < hi) return ampk_reject(wc->d, AMPK_CHK_LIVE_OVERLAP, b);
     }
     return AMPK_OK;
 }
@@ -572,6 +566,7 @@ PLAN_STAGE int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, ui
         wc->bufs[b] = (buf_state){.first_op = -1, .last_op = -1, .global_max_end = wc->bufs[b].global_max_end, .used_ever = wc->bufs[b].used_ever, .role = wc->bufs[b].role};
     AMPK_MEMSET(wc->vused, 0, wc->nv); prog_df df = {0}; int rc;
     for (uint32_t i = first; i < first + count; i++) if ((rc = check_one_op(i, wc, &df)) != AMPK_OK) return rc;
+    /* Bucket each used view once. Persistent output coverage counts only writes, never reads. */
     AMPK_MEMSET(wc->vhead, 0xff, wc->nb * sizeof(uint32_t));
     for (uint32_t id = 0; id < wc->nv; id++) {
         if (!wc->vused[id]) continue;
@@ -592,7 +587,7 @@ PLAN_STAGE int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, ui
         if (prog == AMPK_PROG_VAD_STEP && !check_role_written(AMPK_ROLE_VAD_STAGE, wc))
             return REJ(OP_ROLE, AMPK_ROLE_VAD_STAGE);
     }
-    if ((rc = check_liveness(wc, (int32_t)first, (int32_t)(first + count - 1u))) != AMPK_OK) return rc;
+    if ((rc = check_liveness(wc)) != AMPK_OK) return rc;
     return check_canonical_prog(prog, wc, d);
 }
 static int check_tight_memplan(const uint8_t *m, work_ctx *wc, ampk_diag *d) {
