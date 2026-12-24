@@ -14,7 +14,7 @@
           fast-seq-at-indent fast-tail-ok? fast-next-cont?
           tab-coll-at? rest-of-line-empty? skip-doc-ends-loop
           slice-eq-fast? find-nl-swar hash-slice-128 extract-shape-pfx indent-lt-mi? scan-flow-uint
-          YShape make-yshape yshape-mi yshape-slen yshape-pfx yshape-ks
+          YShape make-yshape yshape-mi yshape-slen yshape-pfx yshape-ks yshape-cmask
           rev-small map-keys-fwd kvs-has? key-in-prefix? prefix-keys-map fbm-dup-step
           at-doc-start-pos? at-doc-end-pos? at-doc-marker-pos? push-str-max!
           push-seq-work push-map-work assoc-yval
@@ -665,20 +665,20 @@
       ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n)))
       (t -1)))
 
-  ;; 8B->16B u64 SWAR finder for '\'' (39) or '\n' (10) using direct unboxed l.ctz (zero loads >= n).
+  ;; 8B->16B u64 SWAR finder for '\'' (39) or '\n' (10) extracting hit byte directly from loaded u64 (zero extra byte load).
   (def- find-sq-nl-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
-       (let ((m0 (sq-nl-u64 (bytes-u64-at s i))))
+       (let* ((w0 (bytes-u64-at s i)) (m0 (sq-nl-u64 w0)))
          (if (not (u64= m0 0))
-           (let* ((hit (fx+ i (swar8-hit m0))) (b (byte s hit)))
-             (if (fx>= b 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))
+           (let* ((tz (i64-ctz m0)) (hit (fx+ i (fxshr tz 3))))
+             (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))
            (let ((i1 (fx+ i 8)))
              (if (fx<= (fx+ i1 8) n)
-               (let ((m1 (sq-nl-u64 (bytes-u64-at s i1))))
+               (let* ((w1 (bytes-u64-at s i1)) (m1 (sq-nl-u64 w1)))
                  (if (u64= m1 0) (find-sq-nl-swar s (fx+ i 16) n)
-                   (let* ((hit (fx+ i1 (swar8-hit m1))) (b (byte s hit)))
-                     (if (fx>= b 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))))
+                   (let* ((tz1 (i64-ctz m1)) (hit (fx+ i1 (fxshr tz1 3))))
+                     (if (u64>= (u64-and (u64-shr w1 (fxand tz1 -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))))
                (find-sq-nl-swar s i1 n))))))
       ((fx< i n) (let ((b (byte s i))) (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n))))
       (t n)))
@@ -699,16 +699,24 @@
          (if (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)) i (scan-dq-swar s (fx+ i 1) n))))
       (t n)))
 
-  ;; Fast O(1) check whether non-blank/non-comment line at ls has indent strictly < mi without calling skip-spaces-swar.
+  ;; Fast O(1) check whether non-blank/non-comment line at ls has indent strictly < mi (single u64 XOR+ctz for mi<=8).
   (def- indent-lt-mi? ((s str) (ls i64) (n i64) (mi i64) (k i64)) -> bool
-    (if (fx>= k mi) nil
-      (let ((p (fx+ ls k)))
-        (if (fx>= p n) nil
-          (let ((b (byte s p)))
-            (cond
-              ((fx= b 32) (indent-lt-mi? s ls n mi (fx+ k 1)))
-              ((or (fx= b 10) (fx= b 35) (fx= b 9)) nil)
-              (t t)))))))
+    (cond
+      ((fx>= k mi) nil)
+      ((and (fx= k 0) (fx<= mi 8) (fx<= (fx+ ls 8) n))
+       (let* ((w (bytes-u64-at s ls)) (d (u64-xor w 2314885530818453536)))
+         (if (u64= d 0) nil
+           (let ((j (fxshr (i64-ctz d) 3)))
+             (if (fx>= j mi) nil
+               (let ((b (u64-and (u64-shr w (fxshl j 3)) 255)))
+                 (and (not (u64= b 10)) (not (u64= b 35)) (not (u64= b 9)))))))))
+      (t (let ((p (fx+ ls k)))
+           (if (fx>= p n) nil
+             (let ((b (byte s p)))
+               (cond
+                 ((fx= b 32) (indent-lt-mi? s ls n mi (fx+ k 1)))
+                 ((or (fx= b 10) (fx= b 35) (fx= b 9)) nil)
+                 (t t))))))))
 
   ;; Fast O(1) 7-bit hash into 0..127 for short YAML string value caching.
   (def- hash-slice-128 ((s str) (lo i64) (hi i64)) -> i64
@@ -746,17 +754,24 @@
               (t (intern-slot-probe s lo hi slen (if (fx>= (fx+ h 1) 120) 0 (fx+ h 1)) (fx+ probes 1) kc))))
           (values (sub s lo hi) -1 kc)))))
 
-  ;; First-write-wins 120-slot string interner returning (values str slot kc1) with stringp refinement.
+  ;; First-write-wins 120-slot string interner returning (values str slot kc1) with inlined hash + u32/u64 cmp.
   (def- intern-slot ((s str) (lo i64) (hi i64) (kc (vec str))) -> (values str i64 (vec str))
     (let ((slen (fx- hi lo)))
       (if (or (fx<= slen 0) (fx> slen 48)) (values (sub s lo hi) -1 kc)
-        (let* ((raw-h (hash-slice-128 s lo hi))
+        (let* ((raw-h (fxand (fxxor (fx+ (fxshl (byte s lo) 5) (byte s (fx- hi 1)))
+                                    (fx+ (fxshl (byte s (fxshr (fx+ lo hi) 1)) 2) slen)) 127))
                (h (if (fx>= raw-h 120) (fx- raw-h 120) raw-h))
-               (cached (at kc h)))
+               (cached (vec-ref kc h)))
           (if (stringp cached)
-            (let ((clen (len cached)))
+            (let ((clen (string-length cached)))
               (cond
-                ((and (fx= clen slen) (slice-eq-fast? s lo hi cached slen)) (values cached h kc))
+                ((and (fx= clen slen)
+                      (cond ((and (fx>= slen 4) (fx< slen 8))
+                             (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0)) (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at cached (fx- slen 4)))))
+                            ((and (fx>= slen 8) (fx<= slen 16))
+                             (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0)) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
+                            (t (slice-eq-fast? s lo hi cached slen))))
+                 (values cached h kc))
                 ((fx= clen 0) (let ((st (sub s lo hi))) (values st h (put kc h st))))
                 (t (intern-slot-probe s lo hi slen (if (fx>= (fx+ h 1) 120) 0 (fx+ h 1)) 1 kc))))
             (values (sub s lo hi) -1 kc))))))
@@ -1029,22 +1044,49 @@
           ((fx= e 47) 47) ((fx= e 48) 0) ((fx= e 97) 7) ((fx= e 98) 8) ((fx= e 118) 11)
           ((fx= e 102) 12) ((fx= e 101) 27) ((fx= e 32) 32) ((fx= e 9) 9) (t -1)))
 
-  ;; Escaped single-line double-quoted loop via 16B u64 SWAR (sb param 0, rt_fbip_strbuf_to_str zero-copy freeze).
+  ;; Push low k (0..7) bytes of u64 word w into !strbuf using compact 3-branch u32/u16/byte inline stores.
+  (defmacro push-u64-k-dq! (sb w k)
+    `(let ((__pk ,k) (__pw ,w))
+       (let* (((,sb !strbuf) (if (fx>= __pk 4) (strbuf-push-u32! ,sb (u64-and __pw 4294967295)) ,sb))
+              (__pw1 (if (fx>= __pk 4) (u64-shr __pw 32) __pw))
+              (__pk1 (fxand __pk 3))
+              ((,sb !strbuf) (if (fx>= __pk1 2) (strbuf-push-u16! ,sb (u64-and __pw1 65535)) ,sb))
+              (__pw2 (if (fx>= __pk1 2) (u64-shr __pw1 16) __pw1)))
+         (if (fx= (fxand __pk1 1) 1)
+           (let ((__ub (u64-and __pw2 255))) (if (fixnump __ub) (strbuf-push-byte! ,sb __ub) ,sb))
+           ,sb))))
+
+  ;; Inlined 8B-SWAR PWF double-quoted escape loop (sb param 0, zero scan-dq-swar/push-slice calls, zero-copy freeze).
   (def- scan-fast-dq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
-    (let ((j (scan-dq-swar s p n)))
-      (if (fx>= j n) (values "" -1)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34) (values (strbuf-to-str (if (fx> j p) (strbuf-push-slice! sb s p j) sb)) (fx+ j 1)))
-            ((and (fx= b 92) (fx< (fx+ j 1) n))
-             (let ((out (dq-esc (byte s (fx+ j 1)))))
-               (if (fx< out 0) (values "" -1)
-                 (let (((s1 !strbuf) (if (fx> j p) (strbuf-push-slice! sb s p j) sb)))
-                   (scan-fast-dq-sb (strbuf-push-byte! s1 out) s (fx+ j 2) n)))))
-            ((fx>= b 128)
-             (let (((s1 !strbuf) (if (fx> j p) (strbuf-push-slice! sb s p j) sb)))
-               (scan-fast-dq-sb (strbuf-push-byte! s1 b) s (fx+ j 1) n)))
-            (t (values "" -1)))))))
+    (cond
+      ((fx<= (fx+ p 8) n)
+       (let* ((w0 (bytes-u64-at s p)) (m0 (dq-spec-u64 w0)))
+         (if (u64= m0 0)
+           (scan-fast-dq-sb (strbuf-push-u64! sb w0) s (fx+ p 8) n)
+           (let* ((tz (i64-ctz m0)) (sh (fxand tz -8)) (k (fxshr tz 3)) (b (u64-and (u64-shr w0 sh) 255)))
+             (cond
+               ((u64= b 34) (values (strbuf-to-str (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))) (fx+ (fx+ p k) 1)))
+               ((u64= b 92)
+                (let ((j1 (fx+ (fx+ p k) 1)))
+                  (if (fx>= j1 n) (values "" -1)
+                    (let* ((eb (if (fx< k 7) (let ((v (u64-and (u64-shr w0 (fx+ sh 8)) 255))) (if (fixnump v) v -1)) (byte s j1)))
+                           (out (dq-esc eb)))
+                      (if (fx< out 0) (values "" -1)
+                        (let (((s1 !strbuf) (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))))
+                          (scan-fast-dq-sb (strbuf-push-byte! s1 out) s (fx+ j1 1) n)))))))
+               ((u64>= b 128)
+                (let (((s1 !strbuf) (if (fx= k 7) (strbuf-push-u64! sb w0) (push-u64-k-dq! sb w0 (fx+ k 1)))))
+                  (scan-fast-dq-sb s1 s (fx+ (fx+ p k) 1) n)))
+               (t (values "" -1)))))))
+      ((fx>= p n) (values "" -1))
+      (t (let ((b (byte s p)))
+           (cond
+             ((fx= b 34) (values (strbuf-to-str sb) (fx+ p 1)))
+             ((and (fx= b 92) (fx< (fx+ p 1) n))
+              (let ((out (dq-esc (byte s (fx+ p 1)))))
+                (if (fx< out 0) (values "" -1) (scan-fast-dq-sb (strbuf-push-byte! sb out) s (fx+ p 2) n))))
+             ((fx>= b 32) (scan-fast-dq-sb (strbuf-push-byte! sb b) s (fx+ p 1) n))
+             (t (values "" -1)))))))
 
   ;; Fast single-line double-quoted scalar starting at '"' (p) within s[p..n); 16B SWAR, zero strbuf when unescaped.
   (def- scan-fast-dquote ((s str) (p i64) (n i64)) -> (values str i64)
@@ -1148,7 +1190,10 @@
             (let ((p1 (fx+ nl0 1)))
               (if (fx>= p1 n)
                 (values "" -1)
-                (let* ((sp1 (lex/skip-spaces-idx s p1 n))
+                (let* ((sp1 (if (and (fx<= (fx+ p1 7) n)
+                                     (let* ((w7 (bytes-u56-at s p1)) (b6 (fxshr w7 48)))
+                                       (and (fx= (fxand w7 281474976710655) 35322350018592) (not (fx= b6 32)))))
+                              (fx+ p1 6) (lex/skip-spaces-idx s p1 n)))
                        (cind (fx- sp1 p1)))
                   (if (or (fx>= sp1 n) (fx= (byte s sp1) 10) (fx<= cind parent-indent) (fx>= cind 16777216) (fx= (byte s sp1) 9))
                     (values "" -1)
@@ -1330,8 +1375,8 @@
        (let ((sp (lex/skip-spaces-idx s nxt n)))
          (and (fx< sp n) (fx> (fx- sp nxt) mi) (not (fx= (byte s sp) 10)) (not (fx= (byte s sp) 35)))))))
 
-  ;; Learned dynamic shape for repeated block mappings or sequence-of-mapping items (zero hardcoded keys).
-  (struct YShape (mi i64) (slen i64) (pfx (vec str)) (ks (vec str)))
+  ;; Learned dynamic shape for repeated block mappings or sequence-of-mapping items (cmask bit i=1 iff pfx[i] ends with ':').
+  (struct YShape (mi i64) (slen i64) (pfx (vec str)) (ks (vec str)) (cmask i64))
 
   ;; Zero-reverse helper for <= 4-element lists (eliminates rt_b_reverse on small flow/block collections).
   (def- (rev-small a) ((xs (list a))) -> (list a)
@@ -1410,12 +1455,12 @@
           (skip-child-lines s nxt end-ls mi)
           ls))))
 
-  ;; Populates learned literal line prefixes pfx[0..m-1] and interned keys ks[0..m-1] from one validated map span s[ls0..end-ls).
+  ;; Populates learned literal line prefixes pfx[0..m-1], interned keys ks[0..m-1], and colon-end bitmask cmask from s[ls0..end-ls).
   (def- extract-shape-loop ((s str) (ls i64) (end-ls i64) (mi i64) (seq-ind i64) (idx i64)
-                            (rem (list str)) (pfx (!vec str)) (ks (!vec str))) -> (values (vec str) (vec str) i64)
+                            (rem (list str)) (pfx (!vec str)) (ks (!vec str)) (cmask i64)) -> (values (vec str) (vec str) i64 i64)
     (cond
-      ((null rem) (values pfx ks idx))
-      ((or (fx>= ls end-ls) (fx>= idx 24)) (values pfx ks 0))
+      ((null rem) (values pfx ks idx cmask))
+      ((or (fx>= ls end-ls) (fx>= idx 24)) (values pfx ks 0 0))
       (t
        (let* ((k (car rem)) (kl (len k))
               (col0 (if (and (fx= idx 0) (fx>= seq-ind 0))
@@ -1425,28 +1470,29 @@
                       (fx+ ls mi)))
               (col (if (fx>= col0 0) (fx+ col0 kl) -1)))
          (if (or (fx< col0 0) (fx>= (fx+ col 1) end-ls) (not (fx= (byte s col) 58)) (not (string-eq-at s col0 k)))
-           (values pfx ks 0)
+           (values pfx ks 0 0)
            (let* ((b1 (byte s (fx+ col 1)))
                   (vp (cond ((fx= b1 32) (fx+ col 2)) ((fx= b1 10) (fx+ col 1)) (t -1)))
                   (pl (fx- vp ls)))
              (if (or (fx< vp 0) (fx> pl 28) (and (fx= b1 32) (or (fx>= vp end-ls) (fx<= (byte s vp) 32))))
-               (values pfx ks 0)
+               (values pfx ks 0 0)
                (let* ((nl (find-nl-swar s vp end-ls))
                       (nxt (if (fx< nl 0) end-ls (fx+ nl 1)))
                       (next-ls (if (null (cdr rem)) end-ls (skip-child-lines s nxt end-ls mi)))
                       ((pfx1 (!vec str)) (put pfx idx (sub s ls vp)))
-                      ((ks1 (!vec str)) (put ks idx k)))
-                 (extract-shape-loop s next-ls end-ls mi seq-ind (fx+ idx 1) (cdr rem) pfx1 ks1)))))))))
+                      ((ks1 (!vec str)) (put ks idx k))
+                      (cm1 (if (fx= b1 10) (fxor cmask (fxshl 1 idx)) cmask)))
+                 (extract-shape-loop s next-ls end-ls mi seq-ind (fx+ idx 1) (cdr rem) pfx1 ks1 cm1)))))))))
 
-  ;; Extracts a reusable shape (pfx-vec, ks-vec, slen) from a validated block map span; returns slen = 0 if irregular.
+  ;; Extracts a reusable shape (pfx-vec, ks-vec, slen, cmask) from a validated block map span; returns slen = 0 if irregular.
   (def- extract-shape-pfx ((s str) (ls0 i64) (end-ls i64) (mi i64) (seq-ind i64) (keys (list str)))
-    -> (values (vec str) (vec str) i64)
+    -> (values (vec str) (vec str) i64 i64)
     (let* ((m (len keys))
            ((p0 (!vec str)) (vec-make (if (and (fx>= m 2) (fx<= m 24)) m 1) ""))
            ((k0 (!vec str)) (vec-make (if (and (fx>= m 2) (fx<= m 24)) m 1) "")))
       (if (or (fx< m 2) (fx> m 24))
-        (values p0 k0 0)
-        (extract-shape-loop s ls0 end-ls mi seq-ind 0 keys p0 k0))))
+        (values p0 k0 0 0)
+        (extract-shape-loop s ls0 end-ls mi seq-ind 0 keys p0 k0 0))))
 
   ;; Verifies only optional spaces and `#` comment follow p before '\n'/EOF; returns next line start or -1.
   (def- fast-tail-ok? ((s str) (p i64) (n i64)) -> i64
