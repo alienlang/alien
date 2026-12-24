@@ -214,20 +214,13 @@
   (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
     (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cadr a) (cadr b)))))
 
-  ;; Tail-recursive merge helper matching legacy strict-lt tie order.
-  (def- (merge-dup a) ((xs (list a)) (ys (list a)) (lt (fn (a a) bool)) (acc (list a))) -> (list a)
-    (cond
-      ((null xs) (rev-onto acc ys))
-      ((null ys) (rev-onto acc xs))
-      ((lt (car xs) (car ys)) (merge-dup (cdr xs) ys lt (cons (car xs) acc)))
-      (t (merge-dup xs (cdr ys) lt (cons (car ys) acc)))))
-
   ;; Legacy top-down merge-sort fallback used only when duplicate keys occur.
+  ;; Pass strict lt to the shared merge so equal keys still take the right run first.
   (def (msort-dup a) ((xs (list a)) (lt (fn (a a) bool))) -> (list a)
     (if (or (null xs) (null (cdr xs)))
       xs
       (let ((p (split-dup xs nil nil)))
-        (merge-dup (msort-dup (car p) lt) (msort-dup (cdr p) lt) lt nil))))
+        (msort-merge (msort-dup (car p) lt) (msort-dup (cdr p) lt) lt nil))))
 
   ;; Linear-time radix sort of BPE merge records ascending by (left, right), preserving legacy duplicate-key tie order.
   (def sort-merges ((xs (list (list i64)))) -> (list (list i64))
@@ -255,7 +248,7 @@
       (t (let ((x (car xs)) (y (cadr xs)))
            (msort-runs (cdr (cdr xs)) leq (cons (if (leq x y) (list x y) (list y x)) acc))))))
 
-  ;; Merge two sorted lists stably using leq (a <= b takes a first) in O(|a|+|b|) time, O(1) stack.
+  ;; Tail-recursive O(|xs|+|ys|) merge, O(1) stack. A non-strict comparator preserves ties.
   (def- (msort-merge a) ((xs (list a)) (ys (list a)) (leq (fn (a a) bool)) (acc (list a))) -> (list a)
     (cond
       ((null xs) (rev-onto acc ys))
