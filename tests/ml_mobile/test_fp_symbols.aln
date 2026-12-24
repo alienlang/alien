@@ -81,7 +81,7 @@
           ((s/contains t0 "*UND*") nil)
           (t (symtab-hidden-loop (cdr lines) pfx seen))))))
 
-  ;; Verify hidden visibility of all global definitions in ELF64 / Mach-O 64 object path.
+  ;; Verify hidden visibility of all global definitions in ELF64 / Mach-O 64 / Wasm32 object path.
   (def- check-hidden ((od str) (path str) (apple bool)) -> bool (!io !exec)
     (let* ((r (sh/exec-cmd (list od "-t" path) ""))
            (ok (and (fx= (at r 0) 0) (symtab-hidden-loop (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") nil))))
@@ -100,9 +100,8 @@
              (ok (and (zero-und nm p)
                       (globals nm p apple nil)
                       (check-relocs od p kind)
-                      (if wasm
-                        (fx= (tc/wasm-mem-grow-count (read-file p)) 0)
-                        (check-hidden od p apple)))))
+                      (check-hidden od p apple)
+                      (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
 
   ;; Build and audit all four FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
