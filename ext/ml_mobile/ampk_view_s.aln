@@ -151,6 +151,124 @@
             (set! i (+ i 1)))
           (return (if (= want seen) 0 (+ 110 (* 256 (ctz (bit-xor want seen)))))))))))
 
+;; PLAN records follow the validated META counts. Preserve wire order, including for out-of-order programs.
+(def xa-mlm-plan-src ()
+  '(
+    ;; The high half of the count word is reserved.
+    (struct-layout Program (kind u32) (first u32) (count u64))
+
+    ;; Appendix A.5. As in MEMPLAN the low byte identifies the check and the high bits its location.
+    (def ampk_view_plan ((p (slice u8)) (ts (slice u8)) (a (slice u8))) -> i64
+      (if (or (< (len p) 16) (< (len a) 36) (< (len ts) 16)) (return (+ 80 (* 256 16))))
+      (let* ((np i64 (load-u32 p 0)) (no i64 (load-u32 p 4)) (nv i64 (load-u32 p 8))
+             (v0 i64 (+ 16 (* 16 np))) (o0 i64 (+ v0 (* 32 nv))) (nt i64 (load-u32 ts 0))
+             (i i64 0) (seen i64 0) (total i64 0) (start i64 0) (steps i64 0))
+        (let ((bad i64 (cond
+                         ((!= np (load-u32 a 24)) 0)
+                         ((!= no (load-u32 a 28)) 4)
+                         ((!= nv (load-u32 a 32)) 8)
+                         ((!= (load-u32 p 12) 0) 12)
+                         ((or (!= (len p) (+ o0 (* 64 no))) (> (+ 16 (* 64 nt)) (len ts))) 16)
+                         (t -1))))
+          (if (>= bad 0) (return (+ 80 (* 256 bad)))))
+        (while (< i np)
+          (let* ((b i64 (+ 16 (* 16 i))) (count i64 (field-get Program count p b))
+                 (kind i64 (field-get Program kind p b)) (first i64 (field-get Program first p b))
+                 (j i64 16) (end i64 (+ first count)))
+            ;; At most four previous records: only distinct kinds 1..4 can reach the next iteration.
+            (while (< j b)
+              (let ((lo i64 (load-u32 p (+ j 4))) (n i64 (load-u32 p (+ j 8))))
+                (if (and (< first (+ lo n)) (< lo end)) (break)))
+              (set! j (+ j 16)))
+            (let ((bad i64 (cond
+                             ((or (u>= (- kind 1) 4) (u>= (- count 1) 0xffffffff)) (+ 81 (* 256 i)))
+                             ((or (> end no) (< j b)) (+ 82 (* 256 i)))
+                             ((!= (bit-and seen (shl 1 kind)) 0) (+ 83 (* 256 kind)))
+                             (t 0))))
+              (if (!= bad 0) (return bad)))
+            (if (= kind 1) (progn (set! start first) (set! steps count)))
+            (set! seen (bit-or seen (shl 1 kind)))
+            (set! total (+ total count)))
+          (set! i (+ i 1)))
+        (if (!= total no) (return (+ 82 (* 256 np))))
+        ;; Text, VAD and vision need their own program; Whisper additionally requires STEP.
+        (let* ((model i64 (load-u32 a 0)) (want i64 (if (= model 2) 6 (shl 1 model))))
+          (if (!= seen want) (return (+ 83 (* 256 (ctz (bit-xor seen want)))))))
+        (set! i 0)
+        (while (< i nv)
+          (slice-sub v p (+ v0 (* 32 i)) 32)
+          (let* ((target i64 (load-u32 v 0)) (id i64 (bit-and target 0x7fffffff))
+                 (tensor i64 (shr target 31)) (mode i64 (load-u32 v 4)) (rows i64 (load-u32 v 24))
+                 (bad i64 (cond
+                            ((or (!= (load-u32 v 28) 0) (> mode 2)) 84)
+                            ((>= id (if (= tensor 0) (load-u32 a 16) nt)) 85)
+                            ((or (if (= mode 0) (= rows 0) (!= rows 0)) (and (= mode 1) (= steps 0))
+                                 (and (!= tensor 0) (!= mode 0))) 86)
+                            (t 0))))
+            (if (!= bad 0) (return (+ bad (* 256 i))))
+            ;; A zero-length tensor slice selects buffer geometry.
+            (slice-sub e ts (if (= tensor 0) 0 (+ 16 (* 64 id))) (* 64 tensor))
+            (if (!= (call-leaf ampk_view_check e v) 0) (return (+ 87 (* 256 i)))))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i no)
+          ;; The operand count and all three reserved bytes form a single little-endian word.
+          (let* ((o i64 (+ o0 (* 64 i))) (op i64 (load-u16 p o)) (n i64 (load-u32 p (+ o 4)))
+                 (s i64 0) (fail i64 (+ 88 (* 256 i))))
+            (if (or (u>= (- op 1) 34) (> n 6)) (return fail))
+            (while (< s n)
+              (let ((vid i64 (load-u32 p (+ (+ o 8) (* 4 s)))))
+                (if (>= vid nv) (return fail))
+                (if (and (u>= (- i start) steps) (= (load-u32 p (+ (+ v0 4) (* 32 vid))) 1))
+                  (return (+ 86 (* 256 vid)))))
+              (set! s (+ s 1))))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; The layout builder and op validator use the same aligned per-thread workspace.
+(def xa-mlm-scratch-src ()
+  '(
+    ;; Validated META bounds all products. On validation also check the 48-bit KV and scratch regions;
+    ;; negative results identify the first failed region, not a byte count.
+    (def ampk_view_scratch ((a (slice u8)) (validate i64)) -> i64
+      (if (< (len a) 176) (return -3))
+      (let ((kind i64 (load-u32 a 0)) (need i64 64))
+        (if (= kind 3)
+          (let ((j i64 108) (peak i64 (load-u32 a 104)))
+            (if (< peak 256) (set! peak 256))
+            (while (< j 124)
+              (let ((conv i64 (* (load-u32 a j) (load-u32 a (+ j 16)))))
+                (if (> conv peak) (set! peak conv)))
+              (set! j (+ j 4)))
+            (set! need (* 4 peak)))
+          (let* ((heads i64 (load-u32 a 56)) (dim i64 (load-u32 a 60)) (emb i64 (load-u32 a 44))
+                 (logits i64 (* 36 (shr (+ emb 31) 5))))
+            (if (= heads 0) (return -3))
+            (let ((attn i64 (* (udiv (load-u32 a 52) heads) (+ 264 (* 4 dim)))))
+              (if (> attn need) (set! need attn)))
+            (if (> logits need) (set! need logits))
+            (if (= kind 2)
+              (let* ((mel i64 (load-u32 a 148)) (fft i64 (load-u32 a 152))
+                     (audio i64 (* 12 (if (> mel emb) mel emb))) (window i64 (* 4 (if (> fft 400) fft 400))))
+                (if (> audio need) (set! need audio))
+                (if (> window need) (set! need window))))
+            (if (= kind 4)
+              (let* ((ps i64 (load-u32 a 156)) (patch i64 (* 12 (* ps ps))))
+                (if (> patch need) (set! need patch))))
+            (if (!= validate 0)
+              (progn
+                (if (and (!= kind 1) (= (load-u32 a 88) 0)) (return -3))
+                (if (<= kind 2)
+                  ;; Divide the limit before combining the two u32 products, even for oversized META.
+                  (let* ((row i64 (if (= (load-u32 a 76) 8) (shr (* 34 dim) 5) (* 2 dim)))
+                         (pairs i64 (* heads (load-u32 a 36))) (tokens i64 (load-u32 a 68)))
+                    (if (or (u>= pairs 140737488355328) (= row 0) (= tokens 0)
+                            (> pairs (udiv (udiv 140737488355327 row) tokens))) (return -3))))))))
+        (set! need (bit-and (+ need 63) -64))
+        (if (and (!= validate 0) (or (u>= (- need 1) 281474976710655)
+                                     (u> (load-u32 a 172) (udiv 281474976710655 need)))) (return -4))
+        (return need)))))
+
 ;; Shared by the native archive and the freestanding Wasm32 validator.
 (def xa-mlm-view-src ()
-  (append (xa-mlm-geometry-src) (xa-mlm-memory-src)))
+  (append (xa-mlm-geometry-src) (xa-mlm-memory-src) (xa-mlm-plan-src) (xa-mlm-scratch-src)))
