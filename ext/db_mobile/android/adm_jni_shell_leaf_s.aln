@@ -91,7 +91,28 @@
       (ptr-put-u64! k 19 min_gen)
       (return (+ 2 sy_ok)))))
 
-;; Clear a plaintext response or random scratch span with volatile stores. Empty or absent spans need no write.
+;; Reject failed reads. Requests need 1 byte to 16 MiB; optional defs reserve 20 bytes of that limit for a header.
+;; Non-copying calls pass zero. Return the slot operation directly: 5 for a shell pin or 6 for a DB pin.
+(def adm_jni_s_pin_plan ((n i64) (plan i64)) -> i64
+  (let ((req i64 (bit-and plan 1)))
+    (if (or (< n req) (> n (if (!= req 0) 16777216 16777196))) (return -1))
+    (return (- 6 (bit-and (shr plan 7) 1)))))
+
+;; Volatile wipe of any span: 64-bit stores when its base is 8-byte aligned, plus a byte tail; else bytes only.
+;; Pass the span's base again as `start`: slices expose no address. A wrong value can only trap or use bytes.
+(def adm_jni_s_wipe_aligned ((span (slice u8 mut)) (start (ptr u8))) -> i64
+  (if (or (slice-null? span) (<= (len span) 0)) (return 0))
+  (let ((i i64 0))
+    (if (= (bit-and (ptr-addr start) 7) 0)
+      (while (<= i (- (len span) 8))
+        (mmio-put-u64! span i 0)
+        (set! i (+ i 8))))
+    (while (< i (len span))
+      (mmio-put-u8! span i 0)
+      (set! i (+ i 1)))
+    (return i)))
+
+;; Use volatile bytes for arbitrary input and random scratch slices, including unaligned partial copies.
 (def adm_jni_s_wipe ((buf (slice u8 mut))) -> i64
   (if (or (slice-null? buf) (<= (len buf) 0)) (return 0))
   (secure-wipe! buf)

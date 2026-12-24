@@ -127,30 +127,6 @@
           (set! off (+ off 64)))
         (return 0)))))
 
-;; Shell ops 4 (destroy: return the idle shell in io[0]), 5 (pin: fill AdmJniPin), 7 (release one in-flight pin).
-;; Stale unpins are harmless; destruction while pinned or with open DBs returns -5.
-(def- adm_jni_s_shell_op ((st (slice u8 mut)) (op i64) (h i64) (io (ptr i64 mut))) -> i64
-  (let ((off i64 (call-leaf adm_jni_s_shell_at st h)))
-    (if (or (u> off 360) (< (len st) 4496)) (return (if (= op 7) 0 -1)))
-    (let ((inf i64 (field-get AdmJniShell in_flight st off)))
-      (if (= op 7)
-        (progn
-          (if (!= inf 0) (field-put! AdmJniShell in_flight st off (- inf 1)))
-          (return 0)))
-      (if (= op 4)
-        (progn
-          (if (or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0)) (return -5))
-          (ptr-put-i64! io 0 (field-get AdmJniShell ptr st off))
-          (field-put! AdmJniShell handle st off 0)
-          (return 0)))
-      (if (= inf 4294967295) (return -1))
-      (field-put! AdmJniShell in_flight st off (+ inf 1))
-      (ptr-put-i64! io 0 h)
-      (ptr-put-i64! io 1 (field-get AdmJniShell ptr st off))
-      (ptr-put-i64! io 2 0)
-      (ptr-put-i64! io 3 1)
-      (return 0))))
-
 ;; Consume a loss once. Close replaces the entire three-word frame (including the old DB and response pointers)
 ;; with {lost, from, to}; poll leaves the frame untouched on a miss and forwards only the range on a hit.
 (def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (op i64) (io (ptr i64 mut))) -> i64
@@ -167,7 +143,7 @@
 ;; io[0..1] (returns 1), 6 = pin (busy, io[0..3] = AdmJniPin), 7 = unpin and return the response buffer to the slot,
 ;; 8 = close begin (io[0..1] = { dbh, resp }; the slot stays
 ;; taken so the core's final flush can still record a loss), 9 = close end (free the closing slot, drop its shell's
-;; open-DB count, and return its loss as adm_jni_s_take_loss), 10 = poll loss. Ops 6, 8, and 10 are for the owner
+;; open-DB count, and return its loss frame), 10 = poll loss. Ops 6, 8, and 10 are for the owner
 ;; thread a1. Stale handles return 0 for ops 1 and 7, else -1. Pin or close of a busy DB returns -5.
 (def- adm_jni_s_db_op ((st (slice u8 mut)) (op i64) (h i64) (a1 i64) (io (ptr i64 mut))) -> i64
   (let ((i i64 (- (bit-and h 127) 1)) (off i64 0) (miss i64 (if (or (= op 1) (= op 7)) 0 -1)))
@@ -218,7 +194,7 @@
         (return 0)))))
 
 ;; adm_jni.c slot-table entry over g_tab (`st`), called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
-;; pointer of a0, 2 = record a loss for DB a0, 3 = publish for owner a0 under shell a1, 4 = destroy shell a0,
+;; pointer of a0, 2 = record a loss for DB a0, 3 = publish under shell a0 for owner a1, 4 = destroy shell a0,
 ;; 5 = pin shell a0, 6 = pin DB a0 for owner a1, 7 = unpin io, 8 = begin and 9 = end closing DB a0 (8 for owner a1),
 ;; 10 = poll the loss of DB a0 for owner a1. Ops 9 and 10 require io[0..2] for {lost, from, to}. A NULL or short
 ;; `st`, an op outside 0..10, or a NULL `io` for ops 2..10 fails closed: 0 for ops 0, 1, and 3, else -1.
@@ -235,10 +211,30 @@
         (ptr-put-i64! io 1 0)
         (set! h (ptr-load-i64 io 0))
         (set! shell (ptr-load-i64 io 3))))
-    (if (= op 3) (return (call-leaf adm_jni_s_publish st a0 a1 io)))
+    (if (= op 3) (return (call-leaf adm_jni_s_publish st a1 a0 io)))
     (if (= op 0) (return (call-leaf adm_jni_s_install st h)))
-    (if (or (= op 4) (= op 5) (!= shell 0)) (return (call-leaf adm_jni_s_shell_op st op h io)))
-    (return (call-leaf adm_jni_s_db_op st op h a1 io))))
+    (if (not (or (= op 4) (= op 5) (!= shell 0))) (return (call-leaf adm_jni_s_db_op st op h a1 io)))
+    ;; Shell ops share the checked table and pin frame. A stale unpin is harmless; destroy requires an idle slot.
+    (let ((off i64 (call-leaf adm_jni_s_shell_at st h)))
+      (if (u> off 360) (return (if (= op 7) 0 -1)))
+      (let ((inf i64 (field-get AdmJniShell in_flight st off)))
+        (if (= op 7)
+          (progn
+            (if (!= inf 0) (field-put! AdmJniShell in_flight st off (- inf 1)))
+            (return 0)))
+        (if (= op 4)
+          (progn
+            (if (or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0)) (return -5))
+            (ptr-put-i64! io 0 (field-get AdmJniShell ptr st off))
+            (field-put! AdmJniShell handle st off 0)
+            (return 0)))
+        (if (= inf 4294967295) (return -1))
+        (field-put! AdmJniShell in_flight st off (+ inf 1))
+        (ptr-put-i64! io 0 h)
+        (ptr-put-i64! io 1 (field-get AdmJniShell ptr st off))
+        (ptr-put-i64! io 2 0)
+        (ptr-put-i64! io 3 1)
+        (return 0)))))
 
 ;; Consume the byte plan after the core attempt. Replace flags with the response wipe length even on core failure;
 ;; only a sync-open that actually ran can have produced plaintext. Preserve earlier errors before checking size,
@@ -251,14 +247,8 @@
   (if (u> n 4194304) (return (ptr-load-i64 io 2)))
   (return (if (and (!= n 0) (ptr-null? buf)) (ptr-load-i64 io 1) 0)))
 
-;; Pure validators: mode 0=request bytes, 5=sh_create, 9=jstr, 11=rand. Mode 0 takes the array length `a` (0
-;; for NULL) and the call plan `b`: a required request (plan bit 1) holds 1 B to 16 MiB, and optional open search defs
-;; 0 B to 16 MiB less their 20-byte header. The retired modes 1..4, 6..8, and 10 (now decided by the seal, open,
-;; byte-op, and scalar plans) and any other mode fail closed with -1.
+;; Pure validators: 5=sh_create, 9=jstr, 11=rand. Retired modes (now decided by shell plans) fail closed.
 (def adm_jni_s_check_args ((mode i64) (a i64) (b i64) (c i64)) -> i64
-  (if (= mode 0)
-    (let ((req i64 (bit-and b 1)))
-      (return (if (or (< a req) (> a (if (!= req 0) 16777216 16777196))) -1 0))))
   (if (= mode 5) (return (if (or (< a 0) (<= b 0)) -1 0)))
   ;; Each UTF-16 code unit takes at least one modified UTF-8 byte. Reject empty strings and wrapped UTF lengths
   ;; before GetStringUTFRegion, reserving one byte in c for the terminator.

@@ -176,7 +176,8 @@
                      "ADM_JNI_LOSS_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
                      "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre" "adm_jni_s_seal_plan"
                      "adm_jni_s_slot_op" "adm_jni_s_bytes_post" "adm_jni_s_wipe_inputs(" "adm_jni_s_wipe("
-                     "ADM_JNI_DB_CLOSE_END" "ADM_JNI_UNPIN" "AdmJniPin" "AdmJniCall")
+                     "ADM_JNI_DB_CLOSE_END" "ADM_JNI_UNPIN" "AdmJniPin" "AdmJniCall"
+                     "adm_jni_s_pin_plan(" "adm_jni_s_wipe_aligned(")
                (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "#pragma weak")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
@@ -496,10 +497,12 @@
     "  memcpy(buf, s, strlen((const char *)s));\n"
     "}\n"
     "static void *g_alen_fault, *g_watch;\n"
+    "static char g_destroy_name[] = \"notes\";\n"
     "static int g_reads;\n"
     "static jsize m_alen(JNIEnv *e, void *a) {\n"
     "  (void)e;\n"
     "  if (m_pending()) return 0;\n"
+    "  if (a == g_destroy_name) _exit(13); /* Never use GetArrayLength on the scalar string. */\n"
     "  if (a == g_watch) g_reads++;\n"
     "  if (a == g_alen_fault) g_exc_pending = 1;\n"
     "  return ((MockBytes *)a)->len;\n"
@@ -849,7 +852,8 @@
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss(&env, NULL, dbh, &lcl) != ADM_ERR_DURABILITY_LOST) return 11;\n"
     "  if (closs[0] != 1 || closs[1] != 20 || closs[2] != 25) return 22;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, dbh) != ADM_ERR_BAD_ARG) return 12;\n"
-    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy(&env, NULL, sh, (jstring)\"notes\") != ADM_OK) return 13;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy(&env, NULL, sh, (jstring)g_destroy_name) != ADM_OK)\n"
+    "    return 13;\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1811,7 +1815,7 @@
 ;; wrong status widths and allocation-failure codes, an over-eager plaintext wipe, and core calls that never run or run
 ;; an unknown kind. Each must exit the wrapped driver exactly.
 (def- jni-host-mutants () -> (list (vec str))
-  (list (vec "    if (c->pin.shell != NULL) (void)locked_op(ADM_JNI_UNPIN, 0, 0, (int64_t *)&c->pin);\n" "" "33")
+  (list (vec "    if (c->pin.shell != NULL) (void)locked_op(ADM_JNI_UNPIN, 0, (int64_t *)&c->pin);\n" "" "33")
         (vec "if (c->pin.shell != NULL) (void)locked_op" "(void)locked_op" "97")
         (vec "if (c->pin.shell != NULL) (void)locked_op"
              "if (c->pin.shell != NULL && c->pin.is_shell == 0) (void)locked_op" "97")
@@ -1821,33 +1825,33 @@
         (vec "    call_end(&c);\n    if (write_region(env, out_flags" "    if (write_region(env, out_flags" "26")
         (vec "    call_end(&c);\n    if (write_region(env, out," "    if (write_region(env, out," "33")
         (vec "    call_end(&c);\n    jsize n" "    jsize n" "35")
-        (vec "adm_jni_s_wipe_inputs(plan, c.req, c.req_len," "adm_jni_s_wipe_inputs(plan, c.req, 0," "9")
-        (vec "WIPE_INPUTS(plan[0]);" "int64_t saved = plan[0];" "9"
-             "    adm_jni_s_wipe(c.pin.resp," "    WIPE_INPUTS(saved);\n    adm_jni_s_wipe(c.pin.resp,")
-        (vec "WIPE_INPUTS(io[1]);" "" "9" "    c.status[0] = rc;"
-             "    WIPE_INPUTS(io[1]);\n    c.status[0] = rc;")
-        (vec "WIPE_INPUTS(plan[0]);" "if (c.pin.shell) WIPE_INPUTS(plan[0]);" "84")
-        (vec "sizeof(c.keys.key))" "0)" "82")
-        (vec "sizeof(c.keys.key))" "sizeof(c.keys.key[0]))" "82")
+        (vec "adm_jni_s_wipe_inputs(plan, (c).req, (c).req_len," "adm_jni_s_wipe_inputs(plan, (c).req, 0," "9")
+        (vec "WIPE_INPUTS(c, plan[0]);" "int64_t saved = plan[0];" "9"
+             "    adm_jni_s_wipe_aligned(c.pin.resp,"
+             "    WIPE_INPUTS(c, saved);\n    adm_jni_s_wipe_aligned(c.pin.resp,")
+        (vec "WIPE_INPUTS(c, io[1]);" "" "9" "    c.status[0] = rc;"
+             "    WIPE_INPUTS(c, io[1]);\n    c.status[0] = rc;")
+        (vec "WIPE_INPUTS(c, plan[0]);" "if (c.pin.shell) WIPE_INPUTS(c, plan[0]);" "84")
+        (vec "sizeof((c).keys.key))" "0)" "82")
+        (vec "sizeof((c).keys.key))" "sizeof((c).keys.key[0]))" "82")
         (vec "        if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;\n" "" "104")
         (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL)" "(plan & ADM_JNI_PLAN_RESP) != 0)" "112")
-        (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c" "(plan & ADM_JNI_PLAN_SHELL) == 0 && c" "5")
-        (vec "(plan & ADM_JNI_PLAN_SHELL) ?" "!(plan & ADM_JNI_PLAN_SHELL) ?" "2")
+        (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c" "op == ADM_JNI_PIN_DB && c" "5")
+        (vec "locked_op(op, handle," "locked_op(op == ADM_JNI_PIN_DB ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB, handle," "2")
         (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_REQ" "42")
         (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_DEFS" "5")
         (vec "if ((plan & ADM_JNI_PLAN_NAME)" "if (!(plan & ADM_JNI_PLAN_NAME)" "2")
         (vec "if (plan & ADM_JNI_PLAN_SEAL) {" "if (ka != NULL && ka->arr[2] != NULL) {" "83")
         (vec "    return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "    return ADM_OK;" "102")
         (vec "out_loss_range, -3, io)" "out_loss_range, -3, (jlong[]){1, io[1], io[2]})" "68")
-        (vec "locked_op(ADM_JNI_DB_CLOSE_END, db_handle, 0, io) >= 0" "false" "22")
+        (vec "locked_op(ADM_JNI_DB_CLOSE_END, db_handle, io) >= 0" "false" "22")
         (vec "out_loss_range, -3, io)" "out_loss_range, -2, io)" "22")
         (vec "out_range, -2, io + 1)" "out_range, -2, io)" "20")
         (vec "out_range, -2, io + 1)" "out_range, -1, io + 1)" "20")
         (vec "lost > 0 && !write_region" "lost >= 0 && !write_region" "21")
         (vec "        g_thread_owner = pub[1];\n" "" "8")
-        (vec "ADM_JNI_DB_PUBLISH, g_thread_owner, c.pin.handle, pub)"
-             "ADM_JNI_DB_PUBLISH, 0, c.pin.handle, pub)" "27")
-        (vec "g_thread_owner, c.pin.handle, pub)" "g_thread_owner, c.pin.is_shell, pub)" "6")
+        (vec "int64_t owner = g_thread_owner;" "int64_t owner = op == ADM_JNI_DB_PUBLISH ? 0 : g_thread_owner;" "27")
+        (vec "ADM_JNI_DB_PUBLISH, c.pin.handle, pub)" "ADM_JNI_DB_PUBLISH, c.pin.is_shell, pub)" "6")
         (vec "adm_jni_dur_lost_cb, (void *)(uintptr_t)handle)"
              "adm_jni_dur_lost_cb, (void *)(uintptr_t)c.pin.handle)" "123")
         (vec "(void *)(uintptr_t)p->handle)" "NULL)" "20")
@@ -1890,7 +1894,10 @@
         (vec "(int32_t)plan[1]);" "(int32_t)plan[2]);" "33")
         (vec "(jsize)plan[3], c.status" "plan[3] ? 1 : 0, c.status" "54")
         (vec "(jsize)io[0], c.status" "io[0] == 1 ? 0 : (jsize)io[0], c.status" "52")
-        (vec "(ADM_JNI_CHK_BYTES, n, plan, 0)" "(ADM_JNI_CHK_BYTES, n, ADM_JNI_PLAN_DEFS, 0)" "8")
+        (vec "adm_jni_s_pin_plan(n, plan)" "adm_jni_s_pin_plan(n, plan & ~ADM_JNI_PLAN_REQ)" "8")
+        (vec "kind == SC_DESTROY_DB ? NULL : obj" "obj" "13")
+        (vec "kind == SC_DESTROY_DB ? NULL : obj" "NULL" "3")
+        (vec "op, handle, owner, io)" "op, owner, handle, io)" "1")
         (vec "            c.status[1] = c.status[2] = 0;\n" "" "25")
         (vec "    c->req_len = (size_t)n;\n" "" "5")
         (vec "if (rc != ADM_OK || n == 0) return rc;" "if (n == 0) return rc;" "104")))
@@ -1902,7 +1909,7 @@
              "write_region(env, out_status, jarray_len(env, out_status) > 0, &rc);\n    return handle;" "117")
         (vec "    if (handle != 0) (void)destroy_shell(handle);" "" "118")
         (vec "(void)destroy_shell(handle);" "(void)adm_shell_destroy(shell);" "119")
-        (vec "(void)destroy_shell(handle);" "(void)locked_op(ADM_JNI_SH_DESTROY, handle, 0, &(int64_t){ 0 });"
+        (vec "(void)destroy_shell(handle);" "(void)locked_op(ADM_JNI_SH_DESTROY, handle, &(int64_t){ 0 });"
              "118")))
 
 ;; Treat a negative length as an absent array, consume a loss too early, or leak a successful byte response.
@@ -1916,17 +1923,18 @@
 ;; The copy destination must be wiped and freed whether or not the core ran. Drop each obligation independently.
 (def- request-mutants () -> (list (vec str))
   (list (vec "pending(env) ? -2 : n;" "pending(env) ? -1 : n;" "44")
-        (vec "WIPE_INPUTS(plan[0]);" "if (ran || kind != BYTE_SYNC_SEAL) WIPE_INPUTS(plan[0]);" "59")
-        (vec "WIPE_INPUTS(plan[0]);" "WIPE_INPUTS(plan[0]);\n    if (!ran) c.req = NULL;" "53")
-        (vec "WIPE_INPUTS(plan[0]);" "WIPE_INPUTS(plan[0]);\n    if (ran) c.req = NULL;" "49")
-        (vec "WIPE_INPUTS(plan[0]);" "WIPE_INPUTS(plan[0]);\n    WIPE_INPUTS(plan[0]);" "61")
+        (vec "WIPE_INPUTS(c, plan[0]);" "if (ran || kind != BYTE_SYNC_SEAL) WIPE_INPUTS(c, plan[0]);" "59")
+        (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    if (!ran) c.req = NULL;" "53")
+        (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    if (ran) c.req = NULL;" "49")
+        (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    WIPE_INPUTS(c, plan[0]);" "61")
         (vec "adm_jni_s_wipe(buf, sizeof(buf));" "" "37")
         (vec "adm_jni_s_wipe(buf, sizeof(buf));" "adm_jni_s_wipe(buf, length);" "37")
         (vec "adm_jni_s_wipe(buf, sizeof(buf));" "if (out) adm_jni_s_wipe(buf, sizeof(buf));" "80")
-        (vec "adm_jni_s_wipe(c.pin.resp, plan[0]);" "" "74")
-        (vec "adm_jni_s_wipe(c.pin.resp, plan[0]);" "adm_jni_s_wipe(c.pin.resp, plan[0] / 2);" "74")
-        (vec "adm_jni_s_wipe(c.pin.resp, plan[0]);" "if (res) adm_jni_s_wipe(c.pin.resp, plan[0]);" "76")
-        (vec "WIPE_INPUTS(io[1]);" "if (rc == ADM_OK) WIPE_INPUTS(io[1]);" "98")))
+        (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0], c.pin.resp);" "" "74")
+        (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0]," "adm_jni_s_wipe_aligned(c.pin.resp, plan[0] / 2," "74")
+        (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0],"
+             "if (res) adm_jni_s_wipe_aligned(c.pin.resp, plan[0]," "76")
+        (vec "WIPE_INPUTS(c, io[1]);" "if (rc == ADM_OK) WIPE_INPUTS(c, io[1]);" "98")))
 
 ;; The O(n) UTF length walk moved back above the chars bound, and that bound loosened by one.
 (def- string-bound-mutants () -> (list (vec str))
