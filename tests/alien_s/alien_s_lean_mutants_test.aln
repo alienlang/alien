@@ -1,0 +1,252 @@
+#!/usr/bin/env alien-run
+;;; tests/alien_s/alien_s_lean_mutants_test.aln -- Live semantic mutants of the sources behind the Alien-S Lean proofs.
+;;; Three modules cover code that ships or runs elsewhere: the portable runtime leaves that the compiler emits
+;;; (src/xa_air_rt_w1_*.aln), the AArch64 HAL leaves of the AlienOS example (examples/alien_os/unified_a64/) and the AlienFS
+;;; S2 leaves that the AlienFS benchmark compiles (bench/alien_os/). The fourth, ExtractedIsrAtomics, covers the
+;;; standalone freestanding fixture bench/verify/alien_s/isr_atomics_fixture.aln. That fixture exercises the atomic and ISR
+;;; semantics of the extractor; no kernel or driver calls it, so its kills say nothing about a shipped spinlock.
+;;; Usage: build/alien-run --lib-dir lib tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N]
+;;;        [--only ID,...] [--require-lean]
+;;; Every extracted leaf has at least one fault, planted only in a disposable copy of its source. The gate
+;;; (tests/alien_s/lean_mutant_gate.aln) counts it as killed only when the kernel refutes the committed theorem statement
+;;; over the re-extracted definitions. Runs from tests/alien_s/run_alien_s_lean_extract_test.aln.
+
+(import lean_mutant_gate :as g)
+(import lean_source_manifest :as m)
+
+;; Comparable projections of leaf results plus constant-reply environments, since slices and traps have no equality test.
+(def- result-helpers () -> str
+  (cat "def valueOf {st : Type} : SRes Word st -> Option Word\n  | .ok v _ => some v\n  | _ => none\n"
+       "def eventsOf {st : Type} : SRes Word (IoEnv st) -> List IoEvent\n  | .ok _ e => e.events\n  | .trap e => e.events\n"
+       "  | .outOfFuel e => e.events\n"
+       "def lockWord {st : Type} : SRes Word (Prod Slice st) -> Option Nat\n  | .ok _ e => some (Slice.readLE e.1.data 0 8)\n"
+       "  | _ => none\n"
+       "def counterWord : SRes Word Slice -> Option Nat\n  | .ok _ c => some (Slice.readLE c.data 0 8)\n  | _ => none\n"
+       "def replies (w : Word) (_ : Unit) (_ : IoOp) : Prod IoReply Unit := (.word w, ())\n"
+       "def idle : IoEnv Unit := { state := (), events := [] }\n"
+       "def bytes (bs : List Nat) : Slice := { base := 0#64, len := sWord bs.length, data := fun i => UInt8.ofNat (bs.getD i 0) }\n"
+       "def window (n : Nat) (fill : Nat) : Slice := { base := 0#64, len := BitVec.ofNat 64 n, data := fun _ => UInt8.ofNat fill }\n"))
+
+;; VirtIO slot answering magic at offset 0 and one at every other register: a legacy version-1 network device.
+(def- hal-helpers () -> str
+  (cat (result-helpers)
+       "def legacySlot (_ : Unit) (op : IoOp) : Prod IoReply Unit :=\n  match op with\n"
+       "  | .mmioLoad _ _ off => (.word (if off == 0#64 then sWord 1953655158 else 1#64), ())\n  | _ => (.unit, ())\n"))
+
+;; Access record that is valid in every field except its erased flag (word 1).
+(def- fs-helpers () -> str
+  (cat (result-helpers)
+       "def erasedAccess : Slice := packWords 43 (fun i => sWord ([1, 1, 1, 7, 7, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1,\n"
+       "  63, 4095, 63, 0, 3, 0, 0, 0, 0, 63, 63, 0, 0, 0, 0, 0, 63, 3, 2, 1, 1, 100, 0].getD i 0))\n"))
+
+;; Public definitions of the runtime template modules that are not Typed Alien-S leaves.
+(def- hamt-skipped () -> (list (pair str str))
+  (list
+    (cons "xa-air-rt-w1d-cmp-bytes-routine xa-air-rt-w1d-eq-bytes-raw-routine xa-air-rt-w1d-eq-bytes-raw-portable"
+          "returns a reviewed leaf, with hand-written x86-64 and AArch64 arms that Lean does not model")
+    (cons (cat "xa-air-rt-w1d-hamt-a-tmpls-ctx xa-air-rt-w1d-hamt-a-expand-one xa-air-rt-w1d-hamt-a-routines"
+               " xa-air-rt-w1d-hamt-a-routines-lazy xa-air-rt-w1d-ext-bytes-f32-beam-api")
+          "assembles AIR routine templates; the extractor reads Typed Alien-S only")))
+(def- pvec-skipped () -> (list (pair str str))
+  (list (cons "xa-air-rt-w1d-pvec-tmpls xa-air-rt-w1d-pvec-expand-one xa-air-rt-w1d-pvec-routines xa-air-rt-w1d-pvec-routines-lazy"
+              "assembles AIR routine templates; the extractor reads Typed Alien-S only")))
+(def- num-skipped () -> (list (pair str str))
+  (list
+    (cons "xa-air-rt-w1n-scan-dec-exp-routine" "returns the reviewed leaf rt_w1n_scan_dec_exp")
+    (cons (cat "xa-air-rt-w1n-ryu-bsp-list xa-air-rt-w1n-ryu-binv-list xa-air-rt-w1n-ryu-csp-list xa-air-rt-w1n-ryu-cinv-list"
+               " xa-air-rt-w1n-p5-list-loop xa-air-rt-w1n-ryu-hot xa-air-rt-w1n-p5div-list xa-air-rt-w1n-f64-pow10-list"
+               " xa-air-rt-w1n-pow10-u64-list xa-air-rt-w1n-i100-strs-rev xa-air-rt-w1n-data")
+          "builds constant tables at compile time")
+    (cons (cat "xa-air-rt-w1n-parse-fixnum-fast-routine xa-air-rt-w1n-swar8-binds xa-air-rt-w1n-dlen8 xa-air-rt-w1n-put-d8"
+               " xa-air-rt-w1n-stmpl xa-air-rt-w1n-routines xa-air-rt-w1n-routines-lazy xa-air-rt-w1n-wasm-fma-fast-routines")
+          "returns AIR routines or fragments; the extractor reads Typed Alien-S only")
+    (cons (cat "xa-air-rt-parse-s-eval xa-air-rt-w1n-expand-list xa-air-rt-w1n-lazy-list xa-air-rt-w1n-index-tmpls"
+               " xa-air-rt-w1n-lazy-tmpl-parts xa-air-rt-w1n-expand-lazy-tag-cached xa-air-rt-w1n-expand-lazy-tag"
+               " xa-air-rt-w1n-form-lazy-tag xa-air-rt-w1n-expand-if-lazy-cached xa-air-rt-w1n-expand-lazy-body-cached"
+               " xa-air-rt-w1n-expand-lazy-body xa-air-rt-w1n-expand-lazy-forms")
+          "expands templates inside the compiler")))
+
+(def- rt () -> g/Target
+  (g/make-Target "rt" "ExtractedRuntimeLeaves" "RuntimeLeavesProofs" "AlienRuntime.RuntimeLeavesProofs" "alien-s-rt-leaves" nil "" ""
+    (list (m/make-Source "src/xa_air_rt_w1_data_hamt_a.aln" "rt_w1d_cmp_bytes rt_w1d_eq_bytes_raw" "" (hamt-skipped))
+          (m/make-Source "src/xa_air_rt_w1_data_pvec.aln" "rt_w1d_find_byte_raw" "" (pvec-skipped))
+          (m/make-Source "src/xa_air_rt_w1_num.aln" "rt_w1n_scan_dec_exp" "" (num-skipped)))
+    (list "--alien-s" "--standalone-leaves"
+          "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-portable,xa-air-rt-w1d-eq-bytes-raw-portable"
+          "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
+          "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
+          "--import-prelude" "--module" "AlienRuntime.ExtractedLeaves")
+    (result-helpers)))
+
+(def- hal-source () -> str "examples/alien_os/unified_a64/a64_hal_leaves.aln")
+(def- hal () -> g/Target
+  (g/make-Target "hal" "ExtractedA64Hal" "A64HalRefinementProofs" "AlienOS.A64HalRefinementProofs" "alien-s-a64-hal" nil "" ""
+    (list (m/make-Source (hal-source)
+            (cat "hal_a64_gic_redist_wake hal_a64_gic_dist_enable hal_a64_gic_spi_enable hal_a64_gic_intid_allowed"
+                 " hal_a64_virtio_probe_slot hal_a64_virtio_role_classify hal_a64_virtio_reset_slot hal_a64_virtio_io_admit"
+                 " hal_a64_gic_cpu_init hal_a64_gic_send_sgi0 hal_a64_gic_ack hal_a64_gic_eoi hal_a64_gic_mpidr_aff")
+            ""
+            (list (cons (cat "xa-a64-hal-unpriv-gic-src xa-a64-hal-unpriv-virtio-src xa-a64-hal-unpriv-src xa-a64-hal-priv-src"
+                             " xa-a64-hal-all-src")
+                        "returns the quoted source of the reviewed leaves"))))
+    (list "--alien-s" "--file" (hal-source)
+          "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src,xa-a64-hal-priv-src"
+          "--mmio-model" "trace" "--isa-oracle" "aarch64" "--import-prelude" "--module" "AlienOS.ExtractedA64Hal")
+    (hal-helpers)))
+
+(def- isr-source () -> str "bench/verify/alien_s/isr_atomics_fixture.aln")
+(def- isr () -> g/Target
+  (g/make-Target "isr" "ExtractedIsrAtomics" "IsrAtomicsProofs" "AlienOS.IsrAtomicsProofs" "alien-s-isr-atomics" nil "" ""
+    (list (m/make-Source (isr-source) "isr_spin_trylock isr_spin_unlock isr_spin_lock_wait isr_counter_inc isr_counter_read" "" nil))
+    (list "--alien-s" "--file" (isr-source) "--import-prelude" "--module" "AlienOS.ExtractedIsrAtomics")
+    (result-helpers)))
+
+(def- fs-source () -> str "bench/alien_os/alienfs_s2_leaves.aln")
+(def- fs () -> g/Target
+  (g/make-Target "fs" "ExtractedAlienFsS2" "AlienFsS2Proofs" "AlienOS.AlienFsS2Proofs" "alien-s-alienfs-s2" nil "" ""
+    (list (m/make-Source (fs-source)
+            (cat "os_acc_fs_allowed_s2 crc32c_tbl_init_s2 crc32c_s2 aoslog_frame_verify_s2 hot_log_append_s2 hot_log_read_4k_s2"
+                 " cow_snapshot_pin_s2")
+            ""
+            (list (cons "afs-s2-src" "returns the quoted source of the reviewed leaves"))))
+    (list "--alien-s" "--file" (fs-source) "--quoted-def" "afs-s2-src" "--import-prelude" "--module" "AlienOS.ExtractedAlienFsS2")
+    (fs-helpers)))
+
+;; Runtime byte comparison and equality; the first row reverses the order witness of `rt_w1d_cmp_bytes`.
+(def- rt-hamt-rows () -> (list g/Row)
+  (list
+    (vec "rt_w1d_cmp_bytes_loop_1" "cmp_bytes_eq_spec" "(return (if (< ca cb) -1 1))" "(return (if (< ca cb) 1 -1))"
+         "congrArg valueOf (h (bytes [1]) (bytes [2]) (by decide) (by decide))")
+    (vec "rt_w1d_cmp_bytes" "cmp_bytes_unsigned_high_bytes" "(if (u< (bit-and wa m)" "(if (< (bit-and wa m)"
+         (cat "congrArg valueOf (h (bytes [0,0,0,0,0,0,0,127]) (bytes [0,0,0,0,0,0,0,128]) (by decide) (by decide) 7 (by decide)"
+              " (by decide) (by decide) (by decide))"))
+    (vec "rt_w1d_eq_bytes_raw" "eq_bytes_raw_spec" "(= (load-u64 a last) (load-u64 b last))" "(= (load-u64 a 0) (load-u64 b 0))"
+         "congrArg valueOf (h (bytes [0,0,0,0,0,0,0,0,1]) (bytes [0,0,0,0,0,0,0,0,2]) (by decide) (by decide))")))
+
+;; Byte search and decimal exponent scanning.
+(def- rt-find-rows () -> (list g/Row)
+  (list (vec "rt_w1d_find_byte_raw_loop_0" "find_byte_raw_eq_spec" "(shr (ctz hit) 3)" "(shr (ctz hit) 4)"
+             "congrArg valueOf (h (bytes [0,0,0,9,0,0,0,0]) 0#64 9#64 (by decide) (by decide))")))
+(def- rt-scan-rows () -> (list g/Row)
+  (list (vec "rt_w1n_scan_dec_exp" "scan_dec_exp_kernel_witnesses" "(if (and (!= ce 101) (!= ce 69)) (return 0))"
+             "(if (!= ce 101) (return 0))" "congrArg valueOf h.2.2.1")))
+
+;; GIC distributor, redistributor and ownership leaves.
+(def- hal-gic-rows () -> (list g/Row)
+  (list
+    (vec "hal_a64_gic_intid_allowed" "gic_intid_allowed_iff" "(if (= owner caller_slot) (return 1))"
+         "(if (>= owner caller_slot) (return 1))" "(h (window 384 2) 1#64 0#64).mp rfl")
+    (vec "hal_a64_gic_spi_enable" "gic_spi_enable_exact_trace" "(igroupr i64 (+ 128 (* reg_idx 4)))"
+         "(igroupr i64 (+ 132 (* reg_idx 4)))"
+         "congrArg eventsOf (h (window 4096 0) 40#64 (replies 0#64) idle (by decide) (by decide) (by decide) (by decide))")
+    (vec "hal_a64_gic_dist_enable" "gic_dist_enable_latch_exact_trace" "(bit-or v2 2)" "(bit-or v2 1)"
+         "congrArg eventsOf (h (window 4 0) 0#64 [] (by decide) (by decide) (by decide))")
+    (vec "hal_a64_gic_redist_wake_loop_0" "gic_redist_wake_matching_frame_exact_trace" "(mmio-put-u32! gicr (+ frame 65792) 1)"
+         "(mmio-put-u32! gicr (+ frame 65792) 0)"
+         (cat "congrArg eventsOf (h (window 131072 0) 0#64 (gicrReadyOracle 0#64) idle (by decide) (by decide) (by decide)"
+              " (by decide) (by decide) (by decide))"))))
+
+;; VirtIO admission, role, probe and reset leaves.
+(def- hal-virtio-rows () -> (list g/Row)
+  (list
+    (vec "hal_a64_virtio_io_admit" "virtio_io_admit_exact_spec" "(or (< owner_slot 0) (!= owner_slot caller_slot))"
+         "(or (< owner_slot 0) (< owner_slot caller_slot))"
+         "congrArg valueOf ((h 1#64 1#64 4096#64 2#64 0#64).2.2.1 (by decide) (by decide) (by decide))")
+    (vec "hal_a64_virtio_role_classify" "virtio_role_classify_exact_spec" "13882761409679169) (return 2))"
+         "13882761409679169) (return 0))" "congrArg valueOf ((h (sWord 13882761409679169)).2.1 (by decide) rfl)")
+    (vec "hal_a64_virtio_probe_slot" "virtio_probe_slot_v1_rejected" "(if (!= (mmio-load-u32 mmio 4) 2) (return -2))"
+         "(if (!= (mmio-load-u32 mmio 4) 2) (return dev_id))"
+         "congrArg valueOf (h (window 512 0) legacySlot idle (by decide) (by decide) (by decide) (Or.inl rfl) (by decide))")
+    (vec "hal_a64_virtio_reset_slot" "virtio_reset_slot_succeeds_within_bound" "(mmio-put-u32! mmio 112 0)" "(mmio-put-u32! mmio 112 1)"
+         (cat "show List.head? (eventsOf _) = some (.mmioStore 0#64 4 112#64 0#64) from\n"
+              "    match h (window 512 0) (replies 0#64) idle 0 (by decide) (by decide) (by decide)\n"
+              "      (fun _ j => absurd j (Nat.not_lt_zero _)) (by decide) with\n"
+              "    | .intro _ (.intro _ (.intro _ e)) => congrArg (fun r => List.head? (eventsOf r)) e"))))
+
+;; Privileged CPU-interface leaves.
+(def- hal-priv-rows () -> (list g/Row)
+  (list
+    (vec "hal_a64_gic_mpidr_aff" "gic_mpidr_aff_exact_trace_and_pack" "(shr m 8)" "(shr m 16)"
+         "congrArg valueOf (h (replies (sWord 8589934592)) idle).1")
+    (vec "hal_a64_gic_eoi" "gic_eoi_spurious_noop" "(<= intid 1023)" "(<= intid 1022)"
+         "congrArg eventsOf (h 1023#64 (replies 0#64) idle (by decide))")
+    (vec "hal_a64_gic_ack" "gic_ack_exact_trace_and_mask" "(a64-mrs ICC_IAR1_EL1) 16777215" "(a64-mrs ICC_IAR1_EL1) 1023"
+         "congrArg valueOf (h (replies 5000#64) idle).1")
+    (vec "hal_a64_gic_send_sgi0" "gic_send_sgi0_exact_trace" "(bit-and target_mask 65535)" "(bit-and target_mask 255)"
+         "congrArg eventsOf (h 256#64 (replies 0#64) idle)")
+    (vec "hal_a64_gic_cpu_init" "gic_cpu_init_success_exact_trace" "(a64-msr! ICC_PMR_EL1 255)" "(a64-msr! ICC_PMR_EL1 0)"
+         "congrArg eventsOf (h (replies 1#64) idle (by decide))")))
+
+;; ISR spinlock and counter leaves; `free` and `held` are aligned eight-byte locks.
+(def- isr-rows () -> (list g/Row)
+  (let ((aligned " (replies 0#64) idle (by decide) (by decide)"))
+    (list
+      (vec "isr_spin_lock_wait_loop_0" "isr_spin_lock_wait_timeout_when_held" "(if (= (atomic-cas-u64! lock 0 0 1) 0)"
+           "(if (!= (atomic-cas-u64! lock 0 0 1) 0)"
+           (cat "congrArg valueOf (h (bytes [1,0,0,0,0,0,0,0]) 2#64" aligned " (by decide) (by decide))"))
+      (vec "isr_spin_trylock" "isr_spin_trylock_acquires_when_free" "(old i64 (atomic-cas-u64! lock 0 0 1))"
+           "(old i64 (atomic-cas-u64! lock 0 0 0))" (cat "congrArg lockWord (h (window 8 0)" aligned " (by decide)).1"))
+      (vec "isr_spin_unlock" "isr_spin_unlock_releases_and_reacquires" "(atomic-store-rel-u64! lock 0 0)" "(atomic-store-rel-u64! lock 0 1)"
+           (cat "congrArg lockWord (h (window 8 0)" aligned ").1"))
+      (vec "isr_counter_inc" "isr_counter_inc_and_read_roundtrip" "(atomic-xadd-u64! ctr 0 delta)" "(atomic-xadd-u64! ctr 0 (+ delta 1))"
+           "congrArg counterWord (h (window 8 0) 5#64 (by decide) (by decide)).1")
+      (vec "isr_counter_read" "isr_counter_inc_and_read_roundtrip" "(return (atomic-load-acq-u64 ctr 0))"
+           "(return (+ (atomic-load-acq-u64 ctr 0) 1))" "congrArg valueOf (h (window 8 0) 5#64 (by decide) (by decide)).2.1"))))
+
+;; AlienFS access, checksum, frame, log and snapshot leaves.
+(def- fs-rows () -> (list g/Row)
+  (let ((frame "afs_s2_frame_verify_valid_and_tamper_witnesses"))
+    (list
+      (vec "os_acc_fs_allowed_s2" "afs_s2_access_denies_erased" "(bit-or (- (load-u64 f 0) 1) (load-u64 f 8))"
+           "(bit-or (- (load-u64 f 0) 1) 0)"
+           "congrArg valueOf (h erasedAccess (by decide) (by decide))")
+      (vec "crc32c_tbl_init_s2_loop_1" "afs_s2_crc_tbl_init_inner_256" "(bit-xor (shr c 1) 2197175160)" "(bit-xor (shr c 1) 3988292384)" "h 1")
+      (vec "crc32c_s2" "afs_s2_crc32c_rfc3720_check_value" "(return (bit-xor crc 4294967295))" "(return (bit-xor crc 0))" "h")
+      (vec "aoslog_frame_verify_s2" frame "(load-u32 buf pl_end)) (return -1))" "(load-u32 buf pl_end)) (return pl_end))" "h")
+      (vec "aoslog_frame_verify_s2_loop_3~pad" frame "(if (!= (at buf z) 0) (return -1))" "(if (!= (at buf z) 0) (return 36))" "h")
+      (vec "hot_log_append_s2" "afs_s2_append_full_and_quota_witnesses" "(> nused cap)" "(> nused (+ cap 64))" "h")
+      (vec "hot_log_read_4k_s2" "afs_s2_read_zero_writes_fnv1a_seed_witness" "-3750763034362895579" "-3750763034362895578" "h")
+      (vec "cow_snapshot_pin_s2" "afs_s2_snap_pin_positive_witness" "(field-put! SnapSlot gen tbl so gen)"
+           "(field-put! SnapSlot gen tbl so slot)" "h")
+      (vec "cow_snapshot_pin_s2~layout" "afs_s2_snap_pin_positive_witness" "(struct-layout Cid32 (r0 u64) (r1 u64)"
+           "(struct-layout Cid32 (r1 u64) (r0 u64)" "h"))))
+
+;; Behavior-preserving edits: comments leave extraction fresh, and an equivalent guard breaks the proof script but the
+;; claim still holds, so it is never a kill. Its last column proves the claim over the edited source.
+(def- controls () -> (list g/Case)
+  (append (g/controls-of (rt) "src/xa_air_rt_w1_data_hamt_a.aln" "NO-OP"
+            (list (vec "control~comment" "cmp_bytes_eq_spec" "(return (if (< ca cb) -1 1))"
+                       ";; first difference decides\n (return (if (< ca cb) -1 1))" "h")))
+  (append (g/controls-of (hal) (hal-source) "NO-OP"
+            (list (vec "control~comment" "gic_eoi_spurious_noop" "(<= intid 1023)" "(<=  intid ; special\n 1023)" "h")))
+  (append (g/controls-of (fs) (fs-source) "NO-OP"
+            (list (vec "control~comment" "afs_s2_crc32c_rfc3720_check_value" "(return (bit-xor crc 4294967295))"
+                       "(return\n  (bit-xor crc 4294967295)) ;; final\n" "h")))
+  (append (g/controls-of (isr) (isr-source) "NO-OP"
+            (list (vec "control~comment" "isr_counter_inc_rejects_short" "(return (atomic-xadd-u64! ctr 0 delta))"
+                       "(return  (atomic-xadd-u64! ctr 0 delta))" "h")))
+          (g/controls-of (isr) (isr-source) "UNREFUTED"
+            (list (vec "isr_counter_inc~equivalent" "isr_counter_inc_rejects_short"
+                       "(if (< (len ctr) 8) (return -1))\n  (return (atomic-xadd" "(if (<= (len ctr) 7) (return -1))\n  (return (atomic-xadd"
+                       "congrArg valueOf (h (window 7 0) 5#64 (by decide))"
+                       (cat "intro c d h\n  unfold isr_counter_inc\n  have e : (sWord 7).toInt = 7 := by decide\n"
+                            "  rw [if_pos (by simp only [BitVec.sle, decide_eq_true_eq]; omega)]")))))))))
+
+;; The Alien-S family and its reviewed faults.
+(def- alien-s-suite () -> g/Suite
+  (g/make-Suite "Alien-S Lean mutants" "bench/verify/alien_s" (list "bench/verify/alien_s/AlienSModel.lean")
+    (list "_loop_" "_sizeof" "_off_")
+    (list "bench/verify/alien_s" "bench/verify/verif_targets.aln")
+    (m/make-Family "src" "xa_air_rt_w1_"
+      (list (cons "xa_air_rt_w1_sys.aln" "AIR routines for closures, GC, files and sockets; it defines no Typed Alien-S leaf")))
+    (list (rt) (hal) (isr) (fs))
+    (append (g/cases (rt) "src/xa_air_rt_w1_data_hamt_a.aln" (rt-hamt-rows))
+    (append (g/cases (rt) "src/xa_air_rt_w1_data_pvec.aln" (rt-find-rows))
+    (append (g/cases (rt) "src/xa_air_rt_w1_num.aln" (rt-scan-rows))
+    (append (g/cases (hal) (hal-source) (append (hal-gic-rows) (append (hal-virtio-rows) (hal-priv-rows))))
+    (append (g/cases (isr) (isr-source) (isr-rows)) (g/cases (fs) (fs-source) (fs-rows)))))))
+    (controls)))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (g/run-suite (alien-s-suite) (cdr (sys-argv))))

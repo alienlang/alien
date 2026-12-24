@@ -148,7 +148,8 @@ theorem PQ3_dual_sig_enforced
 
 theorem PQ3_sig_witness_and_reject :
     os_vault_pq_access_os_vlt_pq_sig_ok_typed 2 1 1 0 1 1 1952 3309 1 1 = true /\
-    os_vault_pq_access_os_vlt_pq_sig_ok_typed 2 1 1 0 1 1 1952 3309 1 0 = false := by
+    os_vault_pq_access_os_vlt_pq_sig_ok_typed 2 1 1 0 1 1 1952 3309 1 0 = false /\
+    os_vault_pq_access_pq_role_propose_typed = 1 /\ os_vault_pq_access_pq_role_vote_typed = 2 := by
   decide
 
 -- ---------------------------------------------------------------------------
@@ -179,7 +180,10 @@ theorem PQ4_PQ5_transition_invariants
     (phpq = 1 -> npq = 1 /\ pki = 1) /\
     (nfrz = 1 -> nen = 0 /\ kch = 0) /\
     1 <= act /\ act <= 16 /\ 0 <= tmb /\ tmb <= 64 /\ 0 <= mmq /\ 0 <= tq /\ tq <= 192 /\
-    whp = 1 /\ rwc = 0 /\ ped = 1 /\ (npq = 1 -> pdsa = 1) := by
+    whp = 1 /\ rwc = 0 /\ ped = 1 /\ (npq = 1 -> pdsa = 1) /\
+    -- The exported policy constants name exactly the bounds established above.
+    (os_vault_pq_access_pq_max_ep_typed = 4503599627370495 /\ os_vault_pq_access_pq_max_active_typed = 16 /\
+     os_vault_pq_access_pq_max_tombs_typed = 64 /\ os_vault_pq_access_pq_max_quota_typed = 192) := by
   unfold os_vault_pq_access_os_vlt_pq_epoch_transition_ok_typed at h
   simp +decide only [dite_true_iff, W hvm, W hpep, W hne, W hpmep, W hnmep, W hrevoc, W hpdm,
              W hphpq, W hppq, W hnhpq, W hnpq, W hpfrz, W hnfrz, W hckp, W hpki, W hpip,
@@ -220,7 +224,7 @@ theorem PQ4_PQ5_transition_invariants
     | inl hr0 => have := h10_0 hr0; omega
     | inr hr1 => have := h10_1 hr1; omega
   · intro hf1; rcases h36 with hfz | ⟨hn0, hk0⟩ <;> omega
-  · intro hnp1; rcases h42 with hnp0 | hpd <;> omega
+  . exact And.intro (fun hnp1 => by rcases h42 with hnp0 | hpd <;> omega) (by decide)
 
 -- Direct rejection lemmas for MIG-0 -> MIG-2 jump, MIG-1 -> MIG-1 repeat, revocation_occurred=2, and unfreezing!
 theorem PQ4_forbids_mig0_to_mig2_and_mig1_repeat_and_bad_revoc :
@@ -267,7 +271,8 @@ theorem PQ6_forbids_departing_only_quorum :
   decide
 
 -- ---------------------------------------------------------------------------
--- PQ7: Composite Normal Acceptance Gate (PQ-5) -- Irreversible 1 -> 0 Rejection
+-- PQ7: Composite Normal Acceptance Gate (PQ-5) -- Irreversible 1 -> 0 Rejection, and acceptance only with a
+-- committed wrap key, durable state, a persisted own vote, no conflicting sibling certificate & no sync halt
 -- ---------------------------------------------------------------------------
 theorem PQ7_accept_no_downgrade
     {vm pep nep pmep nmep revoc pdm phpq nhpq pfrz nfrz
@@ -283,7 +288,19 @@ theorem PQ7_accept_no_downgrade
     os_vault_pq_access_os_vlt_pq_epoch_accept_ok_typed
       vm pep nep pmep nmep revoc pdm phpq 1 nhpq 0 pfrz nfrz
       ckp pki pip act tmb nen kch mmq tq pop uk rmon wca whp rwc rcpt ped pdsa
-      pa vs cv dup rev ptbl vdom aed adsa kc ps dv vp noc hlt = false := by
+      pa vs cv dup rev ptbl vdom aed adsa kc ps dv vp noc hlt = false /\
+    (forall ppq npq : Int, inFix61 kc -> inFix61 ps -> inFix61 dv -> inFix61 vp -> inFix61 noc -> inFix61 hlt ->
+      os_vault_pq_access_os_vlt_pq_epoch_accept_ok_typed
+        vm pep nep pmep nmep revoc pdm phpq ppq nhpq npq pfrz nfrz
+        ckp pki pip act tmb nen kch mmq tq pop uk rmon wca whp rwc rcpt ped pdsa
+        pa vs cv dup rev ptbl vdom aed adsa kc ps dv vp noc hlt = true ->
+      kc = 1 /\ ps = 1 /\ (dv = 0 \/ (dv = 1 /\ vp = 1)) /\ noc = 1 /\ hlt = 0) := by
+  refine And.intro ?_ (fun ppq npq hkc hps hdv hvp hnoc hhlt hok => ?_)
+  case refine_2 =>
+    simp +decide only [os_vault_pq_access_os_vlt_pq_epoch_accept_ok_typed, dite_true_iff, Bool.or_eq_true,
+      decide_eq_true_eq, W hkc, W hps, W hdv, W hvp, W hnoc, W hhlt, wl] at hok
+    have hvote := flag_imp hdv hok.2.2.2.2.1
+    omega
   unfold os_vault_pq_access_os_vlt_pq_epoch_accept_ok_typed
   cases ht : os_vault_pq_access_os_vlt_pq_epoch_transition_ok_typed
       vm pep nep pmep nmep revoc pdm phpq 1 nhpq 0 pfrz nfrz

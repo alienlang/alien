@@ -109,12 +109,18 @@ theorem EXT5_ssh_sign_positive_witness :
     os_vault_ext_access_os_vlt_ext_ssh_sign_ok_typed
       18 1 1 4 1 1 1 32 1 1 18 7 32 1 1 1 1 1 1 2000 5000 0 = true /\
     os_vault_ext_access_os_vlt_ext_ssh_sign_ok_typed
-      18 1 1 4 2 1 1 32 1 1 18 7 32 1 1 1 1 1 1 2000 5000 0 = true := by
-  constructor <;> rfl
+      18 1 1 4 2 1 1 32 1 1 18 7 32 1 1 1 1 1 1 2000 5000 0 = true /\
+    os_vault_ext_access_ext_dom_vaultd_typed = 18 /\ os_vault_ext_access_ext_dom_agent_typed = 13 /\
+    os_vault_ext_access_ext_cred_os_ssh_typed = 4 /\ os_vault_ext_access_ext_rcpt_kind_typed = 7 /\
+    os_vault_ext_access_ext_op_ssh_sign_typed = 32 := by
+  decide
 
 -- ---------------------------------------------------------------------------
 -- EXT6..EXT11: AlienBrowser V18 WebAuthn create() Truthful-UV Safety (EXT-2)
 -- ---------------------------------------------------------------------------
+-- The 300 s window needs `0 <= uts`: production checks `uts <= pnm` but no lower bound, so the fixnum age `pnm - uts`
+-- can wrap for a hugely negative `uts` and still pass. Callers must supply a nonnegative clock. Follow-up in
+-- `lib/os/vault_ext_access.aln`: reject a negative `uv-ts`, then drop this premise.
 theorem EXT6_webauthn_create_common_invariants
     {cdom unt ag cdj cid lcid rpm cl ul uvr uvrm uvsl uvlk rv uts nm pnm rexp fl : Int}
     (h1 : inFix61 cdom) (h2 : inFix61 unt) (h3 : inFix61 ag) (h4 : inFix61 cdj)
@@ -128,7 +134,7 @@ theorem EXT6_webauthn_create_common_invariants
     16 <= cl /\ cl <= 128 /\ 1 <= ul /\ ul <= 64 /\
     ((uvr = 0 /\ (cdom = 5 \/ cdom = 19) /\ fl = 65) \/
      (uvr = 1 /\ cdom = 19 /\ uvrm = 1 /\ uvsl = 1 /\ uvlk = 1 /\ rv = 1 /\
-      1 <= nm /\ nm <= pnm /\ pnm <= rexp /\ uts <= pnm /\ fl = 69)) := by
+      1 <= nm /\ nm <= pnm /\ pnm <= rexp /\ uts <= pnm /\ (0 <= uts -> pnm - uts <= 300000) /\ fl = 69)) := by
   unfold os_vault_ext_access_os_vlt_ext_webauthn_create_ok_typed at h
   simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10,
              W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19,
@@ -137,7 +143,12 @@ theorem EXT6_webauthn_create_common_invariants
   refine ⟨hcdj, hunt, hag, hcid, hrpm, hcl1, hcl2, hul1, hul2, ?_⟩
   rcases hbranch with hA | hB
   · left; omega
-  · right; omega
+  . have hage : 0 <= uts -> pnm - uts <= 300000 := by
+      intro h0
+      have hfix : inFix61 (pnm - uts) := by unfold inFix61 at *; omega
+      have hle := hB.1.2
+      rwa [show aFxSubInt pnm uts = pnm - uts by unfold aFxSubInt; rw [W h17, W h15, W hfix], W hfix] at hle
+    right; omega
 
 theorem EXT7_webauthn_create_no_silent_uv_downgrade
     {cdom unt ag cdj cid lcid rpm cl ul uvrm uvsl uvlk rv uts nm pnm rexp : Int} :
@@ -178,8 +189,12 @@ theorem EXT11_webauthn_create_pathA_and_pathB_witnesses :
     os_vault_ext_access_os_vlt_ext_webauthn_create_ok_typed
       5 0 0 1 1 0 1 32 16 0 0 0 0 0 0 1000 1000 5000 65 = true /\
     os_vault_ext_access_os_vlt_ext_webauthn_create_ok_typed
-      19 0 0 1 2 1 1 32 16 1 1 1 1 1 1000 1100 1200 5000 69 = true := by
-  constructor <;> rfl
+      19 0 0 1 2 1 1 32 16 1 1 1 1 1 1000 1100 1200 5000 69 = true /\
+    os_vault_ext_access_ext_dom_browser_typed = 5 /\ os_vault_ext_access_ext_dom_vault_ui_typed = 19 /\
+    os_vault_ext_access_ext_webauthn_flags_up_at_typed = 65 /\
+    os_vault_ext_access_ext_webauthn_flags_uv_at_typed = 69 /\
+    os_vault_ext_access_ext_uv_window_ms_typed = 300000 := by
+  decide
 
 -- ---------------------------------------------------------------------------
 -- EXT12..EXT15: Linear Pinned-Hybrid TLS 1.3 Relay Safety (EXT-3)
@@ -211,7 +226,8 @@ theorem EXT14_tls13_oversize_record_chunk_rejected
   simp only [hgt, Bool.false_and, Bool.and_false]
 
 theorem EXT15_tls13_relay_positive_witness :
-    os_vault_ext_access_os_vlt_ext_tls13_relay_ok_typed 1 1 1 24576 16384 200 = true := by
-  rfl
+    os_vault_ext_access_os_vlt_ext_tls13_relay_ok_typed 1 1 1 24576 16384 200 = true /\
+    os_vault_ext_access_ext_tls_max_record_typed = 16384 /\ os_vault_ext_access_ext_relay_max_pkt_typed = 132000 := by
+  decide
 
 end OsVaultExtSafety

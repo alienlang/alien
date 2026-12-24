@@ -222,7 +222,8 @@ theorem V3_no_os_agent_delegation_and_sink_exclusion :
       rcases hres with ⟨_, _, _, _, _, _, _, ⟨_, hck⟩, _⟩
       omega
 
-/-- V4: Receipt and DECISION-ALLOW (1) enforcement across Roots 8, 7 (receipt-required branches), 15 (kind 4), and 10. -/
+/-- V4: Receipt and DECISION-ALLOW (1) enforcement across Roots 8, 7 (receipt-required branches), 15 (kind 4), and 10,
+    plus the exact Root 1..4 domains behind receipt and lease clocks (live through now = exp, never after). -/
 theorem V4_consent_and_allow_decision_required :
     (∀ cd cu uk ck ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp : Int,
       inFix61 rv -> inFix61 ru -> inFix61 rcd -> inFix61 rtk -> inFix61 ro -> inFix61 ram ->
@@ -247,8 +248,13 @@ theorem V4_consent_and_allow_decision_required :
       inFix61 rle -> inFix61 rde -> inFix61 rdec -> inFix61 nm -> inFix61 rexp ->
       os_vault_access_os_vlt_lease_mint_ok_typed rv ru rcd rtk ram rbe rle rde rdec rst nm rexp mexp
         pmu pmt ad aa ais cat ed ck am rqU rqT cU cT tl uk tot al = true ->
-      rdec = 1 /\ rcd = 18 /\ rtk = 6 /\ ru = 1 /\ ram = 1 /\ rbe = 1 /\ rle = 1 /\ rde = 1 /\ nm <= rexp) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+      rdec = 1 /\ rcd = 18 /\ rtk = 6 /\ ru = 1 /\ ram = 1 /\ rbe = 1 /\ rle = 1 /\ rde = 1 /\ nm <= rexp) /\
+    (forall x y : Int, inFix61 x -> inFix61 y ->
+      (os_vault_access_os_vlt_valid_id_p_typed x = true <-> 1 <= x /\ x <= 4503599627370495) /\
+      (os_vault_access_os_vlt_valid_ts_p_typed x = true <-> 0 <= x /\ x <= 4503599627370495) /\
+      (os_vault_access_os_vlt_flag_p_typed x = true <-> x = 0 \/ x = 1) /\
+      (os_vault_access_os_vlt_lease_time_ok_typed x y = true <-> 1 <= x /\ x <= y /\ y <= 4503599627370495)) := by
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))
   · intro cd cu uk ck ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp
       h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 hok
     unfold os_vault_access_os_vlt_reveal_ok_typed at hok
@@ -299,6 +305,12 @@ theorem V4_consent_and_allow_decision_required :
     have w18 : aFxWrap 18 = 18 := rfl
     rw [w1, w6, w18] at hok
     rcases hok with ⟨_, _, _, _, _, r1, r2, r3, r4, r5, r6, r7, r8, r9, _, _, r10, _⟩
+    omega
+  . intro x y hx hy
+    simp +decide only [os_vault_access_os_vlt_lease_time_ok_typed, os_vault_access_os_vlt_valid_id_p_typed,
+      os_vault_access_os_vlt_valid_ts_p_typed, os_vault_access_os_vlt_flag_p_typed, dite_true_iff,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, W hx, W hy, wl]
+    simp only [true_and]
     omega
 
 /-- V5: Minted leases obey exact policy/request/tier ceilings, SCOPE-ONCE Passkeys, exact mint_exp_ms without wrap. -/

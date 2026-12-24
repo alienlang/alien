@@ -1,0 +1,831 @@
+;;; tests/alien_s/lean_mutant_gate.aln -- Live semantic-mutation gate shared by the vault and Alien-S Lean suites.
+;;; A case edits one unique occurrence in a production `.aln` source inside a disposable snapshot. It counts as KILLED
+;;; only after four checks, in order: the shipped extraction checker calls the committed Lean stale, a fresh extraction
+;;; changes the named definition, Lean rejects the frozen proof of the target theorem, and the kernel accepts a proof
+;;; that the frozen statement is false for the mutated definitions. The statement is read from the committed proof file,
+;;; so weakening a theorem turns its mutants INVALID. A case that passes every check except the last, because Lean
+;;; decides the statement still holds, is UNREFUTED: the required outcome of an equivalent rewrite, never of a mutant.
+;;; An equivalent rewrite must also carry a kernel proof of the whole frozen statement over its own definitions, so a
+;;; broken edit cannot pass as one. Every other failure is INVALID. Lean text in case tables is limited to plain terms and
+;;; declarations. Generated Lean and tracked sources are never edited.
+
+(module lean_mutant_gate
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_source_manifest :as m)
+  (export Suite make-Suite Target make-Target Case make-Case Row cases controls-of run-suite
+          GateOpts parse-gate-opts GateOpts-run GateOpts-required run-owned)
+
+  ;; One extracted module: committed Lean file, frozen proof file, reviewed production sources, extraction arguments, and
+  ;; the Lean helpers its refutations use. `siblings` lists `(check-id . module)` of other extractions of the same sources.
+  (struct Target (tag str) (ext str) (proof str) (ns str) (check-id str) (siblings (list (pair str str))) (def-prefix str)
+                 (def-suffix str) (sources (list m/Source)) (extract (list str)) (helpers str))
+  ;; An extracted-proof family: shared Lean preludes, name marks of derived definitions, files and trees each snapshot
+  ;; needs besides the sources (the checker finds a root by `verif_targets.aln`), the source files the family must
+  ;; account for, and reviewed cases.
+  (struct Suite (name str) (dir str) (preludes (list str)) (marks (list str)) (trees (list str)) (family m/Family)
+                (targets (list Target)) (cases (list Case)) (controls (list Case)))
+  ;; One edit, the definition it must change, the term contradicting the frozen claim, the required outcome, and for an
+  ;; UNREFUTED control the tactic proof that the frozen claim holds over the edited source.
+  (struct Case (target Target) (mut vm/MutantSpec) (def-name str) (term str) (expect str) (holds str))
+  ;; Table row: definition, theorem, needle, replacement, contradiction term built from `h : FrozenClaim`; an UNREFUTED
+  ;; control adds the proof of its claim.
+  (type Row (vec str))
+  ;; A case in flight: `status` stays empty until a stage settles it.
+  (struct Run (c Case) (dir str) (status str) (detail str) (ms i64))
+  ;; Resolved tools and roots shared by every stage.
+  (struct Ctx (suite Suite) (root str) (tmp str) (lean str) (jobs i64))
+  ;; Command line: shared mutant-harness options, and whether a missing Lean is a failure.
+  (struct GateOpts (run vm/RunOpts) (required bool))
+
+  ;; One declaration group of a proof file: theorem name (or "" for context) and text.
+  (type Chunk (pair str str))
+  (type Result (tuple str i64 str str i64))
+  (type JobSpec (tuple str (list str) (list (pair str str)) (? str) i64))
+
+  ;; Build killed-mutant cases for `file` of `target` from table rows; a `name~variant` definition names a second fault.
+  (def cases ((target Target) (file str) (rows (list Row))) -> (list Case) (rows->cases target file rows "KILLED" nil))
+
+  ;; Build negative controls whose required outcome is `expect`; row names are free-form identifiers.
+  (def controls-of ((target Target) (file str) (expect str) (rows (list Row))) -> (list Case)
+    (rows->cases target file rows expect nil))
+
+  ;; Convert rows in order, prefixing identifiers with the target tag.
+  (def- rows->cases ((target Target) (file str) (rows (list Row)) (expect str) (acc (list Case))) -> (list Case)
+    (if (null rows) (reverse acc)
+      (let* ((r (car rows)) (name (car (s/split-str (at r 0) "~")))
+             (id (cat (Target-tag target) "." (s/replace-all (at r 0) "~" "."))))
+        (rows->cases target file (cdr rows) expect
+          (cons (make-Case target (vm/make-file-mutant id file (at r 1) (at r 2) (at r 3)) name (at r 4) expect
+                  (if (equal expect "UNREFUTED") (at r 5) "")) acc)))))
+
+  (def- case-id ((c Case)) -> str (vm/MutantSpec-id (Case-mut c)))
+  (def- case-thm ((c Case)) -> str (vm/MutantSpec-target-thm (Case-mut c)))
+  (def- case-edit ((c Case)) -> vm/MutantEdit (car (vm/MutantSpec-edits (Case-mut c))))
+  (def- run-target ((r Run)) -> Target (Case-target (Run-c r)))
+  (def- live? ((r Run)) -> bool (equal (Run-status r) ""))
+  (def- ext-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-ext tg) ".lean"))
+  (def- proof-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-proof tg) ".lean"))
+  (def- in-root ((ctx Ctx) (rel str)) -> str (sh/path-join (Ctx-root ctx) rel))
+  (def- brief ((res Result)) -> str (s/trunc (s/trim (cat (at res 2) (at res 3))) 700 "..."))
+  (def- settle ((r Run) (status str) (detail str)) -> Run (make-Run (Run-c r) (Run-dir r) status detail (Run-ms r)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frozen statements
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a line starts a new top-level Lean declaration or comment.
+  (def- top-line? ((ln str)) -> bool (and (fx> (len ln) 0) (not (member (byte ln 0) (list 32 9 41 10)))))
+
+  ;; Theorem name declared by a top-level line, or "" for any other line.
+  (def- declared-theorem ((ln str)) -> str
+    (let ((ws (s/split-ws ln)))
+      (cond ((s/starts-with ln "theorem ") (nth 1 ws)) ((s/starts-with ln "private theorem ") (nth 2 ws)) (t ""))))
+
+  ;; Split a proof file into (theorem-name . text) chunks without comments, reports and the closing `end`. Context
+  ;; (imports, options, definitions) carries the empty name.
+  (def- chunk-loop ((lines (list str)) (ns str) (in-doc bool) (keep bool) (name str) (sb !strbuf)
+                      (acc (list Chunk))) -> (list Chunk)
+    (if (null lines) (reverse (cons (cons name (strbuf-to-str sb)) acc))
+      (let* ((ln (car lines)) (rest (cdr lines)) (doc (or in-doc (s/starts-with ln "/-"))))
+        (cond (doc (chunk-loop rest ns (not (s/contains ln "-/")) nil name sb acc))
+              ((not (top-line? ln)) (chunk-loop rest ns nil keep name (if keep (strbuf-push-str! sb (cat ln "\n")) sb) acc))
+              ((or (s/starts-with ln "--") (s/starts-with ln "#") (equal (s/trim ln) (cat "end " ns)))
+               (chunk-loop rest ns nil nil name sb acc))
+              (t (chunk-loop rest ns nil t (declared-theorem ln) (strbuf-push-str! (strbuf-new 256) (cat ln "\n"))
+                   (cons (cons name (strbuf-to-str sb)) acc)))))))
+
+  ;; Chunks of a committed proof file in source order.
+  (def- proof-chunks ((proof str) (ns str)) -> (list Chunk) (chunk-loop (s/split-lines proof) ns nil nil "" (strbuf-new 16) nil))
+
+  ;; Concatenate the context chunks: the definitions the frozen statements depend on.
+  (def- context-text ((chunks (list Chunk)) (sb !strbuf)) -> str
+    (if (null chunks) (strbuf-to-str sb)
+      (context-text (cdr chunks) (if (equal (car (car chunks)) "") (strbuf-push-str! sb (cdr (car chunks))) sb))))
+
+  ;; True iff any of the texts mentions `name`.
+  (def- mentioned? ((name str) (texts (list str))) -> bool
+    (and (pairp texts) (or (s/contains (car texts) name) (mentioned? name (cdr texts)))))
+
+  ;; Walk chunks backwards from the target theorem, keeping context and the lemmas the kept proofs mention.
+  (def- slice-loop ((rev-chunks (list Chunk)) (needed (list str)) (acc (list str))) -> str
+    (if (null rev-chunks) (string-join acc "")
+      (let* ((c (car rev-chunks)) (name (car c)) (txt (cdr c)))
+        (cond ((equal name "") (slice-loop (cdr rev-chunks) needed (cons txt acc)))
+              ((mentioned? name needed) (slice-loop (cdr rev-chunks) (cons txt needed) (cons txt acc)))
+              (t (slice-loop (cdr rev-chunks) needed acc))))))
+
+  ;; Drop chunks until the target theorem heads the reversed list.
+  (def- seek ((rev-chunks (list Chunk)) (thm str)) -> (list Chunk)
+    (cond ((null rev-chunks) nil) ((equal (car (car rev-chunks)) thm) rev-chunks) (t (seek (cdr rev-chunks) thm))))
+
+  ;; Committed proof of `thm` with exactly the context and lemmas it uses.
+  (def- frozen-slice ((chunks (list Chunk)) (thm str)) -> str (slice-loop (seek (reverse chunks) thm) (list thm) nil))
+
+  ;; Index of the first `:` outside brackets at or after i, or -1.
+  (def- top-colon ((txt str) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len txt)) -1
+      (let ((c (byte txt i)))
+        (cond ((or (fx= c 40) (fx= c 91) (fx= c 123)) (top-colon txt (fx+ i 1) (fx+ depth 1)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125)) (top-colon txt (fx+ i 1) (fx- depth 1)))
+              ((and (fx= c 58) (fx= depth 0)) i)
+              (t (top-colon txt (fx+ i 1) depth))))))
+
+  ;; Closed proposition stated by theorem `thm`, or "" when the proof file does not declare it exactly once.
+  (def- frozen-prop ((proof str) (thm str)) -> str
+    (let* ((head (cat "\ntheorem " thm)) (i (string-find proof head 0)) (start (fx+ i (len head))))
+      (if (or (fx< i 0) (not (member (byte proof start) (list 32 10))) (fx>= (string-find proof (cat head " ") (fx+ i 1)) 0)) ""
+        (let* ((stop (string-find proof ":= by" start)) (txt (sub proof start (if (fx< stop 0) start stop)))
+               (colon (top-colon txt 0 0)))
+          (if (fx< colon 0) ""
+            (let ((binders (s/trim (sub txt 0 colon))) (stmt (s/trim (sub txt (fx+ colon 1) (len txt)))))
+              (if (equal binders "") stmt (cat "forall " binders ",\n    " stmt))))))))
+
+  ;; Context of `thm`: the declarations before it. Later ones (a `local notation`, say) must not reach its statement.
+  (def- claim-context ((chunks (list Chunk)) (thm str)) -> str
+    (context-text (reverse (seek (reverse chunks) thm)) (strbuf-new 4096)))
+
+  ;; Refutation helpers and the frozen claim, shared verbatim by the clean control and every refutation.
+  (def- claim-text ((tg Target) (proof str) (thm str)) -> str
+    (cat "\nset_option linter.all false\n" (Target-helpers tg) "\ndef FrozenClaim : Prop :=\n  " (frozen-prop proof thm) "\n\n"))
+
+  ;; Frozen proof of `thm` followed by its axiom report.
+  (def- frozen-source ((tg Target) (proof str) (thm str)) -> str
+    (let ((ns (Target-ns tg)))
+      (cat (frozen-slice (proof-chunks proof ns) thm) "\nend " ns "\n#print axioms " ns "." thm "\n")))
+
+  ;; Clean control: the committed theorem must prove the claim that refutations negate. Reducible unification keeps the
+  ;; two statements on the same constants, so a helper that shadows a generated definition is rejected here.
+  (def- control-source ((tg Target) (proof str) (thm str)) -> str
+    (let ((ns (Target-ns tg)))
+      (cat (frozen-slice (proof-chunks proof ns) thm) (claim-text tg proof thm)
+           "theorem frozen_control : FrozenClaim := by\n  delta FrozenClaim\n  with_reducible exact @" thm
+           "\nend " ns "\n#print axioms " ns ".frozen_control\n")))
+
+  ;; Last step of a refutation: the instantiated conclusion evaluates to false.
+  (def- final-step () -> str "\n  exact absurd k (by decide +kernel)")
+
+  ;; Kernel obligation: the frozen claim is false once its definitions come from the mutated extraction. The case term
+  ;; instantiates the claim; its premises must then evaluate to true and its conclusion to false. A control's term must
+  ;; be an equation as written, so an undischarged premise cannot stand in for a claim that holds.
+  (def- refute-source ((c Case) (proof str)) -> str
+    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)))
+      (cat (claim-context (proof-chunks proof ns) thm) (claim-text tg proof thm)
+           "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n  have k"
+           (if (equal (Case-expect c) "UNREFUTED") " : _ = _ := " " := ")
+           (Case-term c) "\n  repeat replace k := k (by decide)" (final-step) "\nend " ns
+           "\n#print axioms " ns ".frozen_claim_refuted\n")))
+
+  ;; Certificate of an equivalent rewrite: the whole frozen claim holds over the edited definitions, and the case term
+  ;; stops elaborating once `h` is not the claim, so the term really instantiates it.
+  (def- holds-source ((c Case) (proof str)) -> str
+    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)))
+      (cat (claim-context (proof-chunks proof ns) thm) (claim-text tg proof thm)
+           "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n  " (Case-holds c)
+           "\n\ntheorem term_uses_claim (h : Unit) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
+           "\n  trivial\nend " ns "\n#print axioms " ns ".frozen_claim_holds\n#print axioms " ns ".term_uses_claim\n")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lean text of the case tables
+  ;; ---------------------------------------------------------------------------
+
+  ;; Words that could reconfigure Lean, extend its syntax, run code, add axioms or leave the enclosing namespace.
+  (def- banned-words () -> (list str)
+    (s/split-ws
+      (cat "set_option axiom constant opaque unsafe partial implemented_by extern csimp attribute local scoped open end"
+           " namespace section export import universe variable include omit mutual prefix postfix binder_predicate by_elab"
+           " eval native native_decide bv_decide sorry sorryAx admit stop ofReduceBool ofReduceNat trustCompiler Lean")))
+  ;; Families of such words: `macro_rules`, `elab_rules`, `run_cmd`, `infixl`, `declare_syntax_cat` and so on.
+  (def- banned-starts () -> (list str)
+    (s/split-ws "macro elab syntax notation infix run_ declare_ builtin_ initialize simproc dsimproc register_"))
+
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 39)))
+  (def- starts-any? ((w str) (heads (list str))) -> bool
+    (and (pairp heads) (or (s/starts-with w (car heads)) (starts-any? w (cdr heads)))))
+
+  ;; True iff bytes i and after are all decimal digits.
+  (def- digits? ((w str) (i i64)) -> bool
+    (or (fx>= i (len w)) (and (fx>= (byte w i) 48) (fx<= (byte w i) 57) (digits? w (fx+ i 1)))))
+
+  ;; True iff `w` is banned, or is a literal that could hide a banned word: Lean reads `1axiom` as `1` and `axiom`.
+  (def- banned? ((w str)) -> bool
+    (or (pairp (member w (banned-words))) (starts-any? w (banned-starts)) (s/starts-with w "'")
+        (and (starts-any? w (s/split-ws "0 1 2 3 4 5 6 7 8 9")) (not (digits? w 0)))))
+
+  ;; Byte of `txt` at i, or 0 past its end.
+  (def- byte-or ((txt str) (i i64)) -> i64 (if (fx< i (len txt)) (byte txt i) 0))
+
+  ;; Symbol at i that starts a command, attribute, comment, string, quotation or non-ASCII name, or "". Only a digit may
+  ;; follow `#`, as in `0#64`.
+  (def- banned-symbol ((txt str) (i i64)) -> str
+    (let ((c (byte txt i)) (d (byte-or txt (fx+ i 1))))
+      (cond ((and (fx= c 35) (not (and (fx>= d 48) (fx<= d 57)))) "#")
+            ((and (fx= c 64) (fx= d 91)) "@[")
+            ((and (fx= c 45) (fx= d 45)) "--")
+            ((and (fx= c 47) (fx= d 45)) "/-")
+            ((member c (list 34 96)) "a quote")
+            ((or (fx> c 126) (and (fx< c 32) (not (fx= c 10)))) "a non-printable or non-ASCII byte")
+            (t ""))))
+
+  ;; First banned word or symbol of `txt`; `start` is where the current word began.
+  (def- banned-text ((txt str) (i i64) (start i64)) -> str
+    (let ((in-text (fx< i (len txt))))
+      (if (and in-text (word-byte? (byte txt i))) (banned-text txt (fx+ i 1) start)
+        (let ((w (sub txt start i)))
+          (cond ((banned? w) w)
+                ((not in-text) "")
+                (t (let ((sym (banned-symbol txt i))) (if (equal sym "") (banned-text txt (fx+ i 1) (fx+ i 1)) sym))))))))
+
+  ;; First unindented line that does not begin with one of `heads`, or "".
+  (def- stray-line ((lines (list str)) (heads (list str))) -> str
+    (cond ((null lines) "")
+          ((or (equal (car lines) "") (s/starts-with (car lines) " ") (starts-any? (car lines) heads)) (stray-line (cdr lines) heads))
+          (t (car lines))))
+
+  ;; Prepend a complaint when `txt` holds banned text or a stray line.
+  (def- lint-lean ((what str) (txt str) (lines (list str)) (heads (list str)) (acc (list str))) -> (list str)
+    (let ((bad (banned-text txt 0 0)) (line (stray-line lines heads)))
+      (cond ((not (equal bad "")) (cons (cat what ": INVALID, forbidden Lean text: " bad) acc))
+            ((not (equal line "")) (cons (cat what ": INVALID, unindented Lean line: " line) acc))
+            (t acc))))
+
+  ;; Complaints about the helpers of the targets and the terms and proofs of the cases. Helpers may only declare
+  ;; definitions, theorems and instances; every line after the first of a term or proof is indented.
+  (def- helper-errors ((tgs (list Target)) (acc (list str))) -> (list str)
+    (if (null tgs) acc
+      (let ((txt (Target-helpers (car tgs))))
+        (helper-errors (cdr tgs)
+          (lint-lean (cat (Target-tag (car tgs)) " helpers") txt (s/split-lines txt) (list "def " "theorem " "instance ") acc)))))
+  (def- term-errors ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs)) (term (Case-term c)) (holds (Case-holds c)))
+        (term-errors (cdr cs)
+          (lint-lean (cat (case-id c) " proof") holds (cdr (s/split-lines (cat holds "\n"))) nil
+            (lint-lean (cat (case-id c) " term") term (cdr (s/split-lines (cat term "\n"))) nil acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generated definitions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Text of generated definition `name` up to the next blank line, or "" when absent.
+  (def- def-block ((ext str) (name str)) -> str
+    (let* ((i (string-find ext (cat "def " name " ") 0)))
+      (if (fx< i 0) ""
+        (let ((j (string-find ext "\n\n" i))) (sub ext i (if (fx< j 0) (len ext) j))))))
+
+  ;; Definition name of a case as emitted by the extractor.
+  (def- full-def ((c Case)) -> str
+    (let ((tg (Case-target c))) (cat (Target-def-prefix tg) (Case-def-name c) (Target-def-suffix tg))))
+
+  ;; Record the roots changed by the killed runs, folding a loop body into its root.
+  (def- covered-roots ((rs (list Run)) (acc (map str bool))) -> (map str bool)
+    (if (null rs) acc
+      (let* ((r (car rs)) (name (Case-def-name (Run-c r))) (i (string-find name "_loop_" 0)))
+        (covered-roots (cdr rs) (if (equal (Run-status r) "KILLED") (put acc (if (fx< i 0) name (sub name 0 i)) t) acc)))))
+
+  ;; Names absent from the covered set.
+  (def- uncovered ((names (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null names) (reverse acc))
+          ((has have (car names)) (uncovered (cdr names) have acc))
+          (t (uncovered (cdr names) have (cons (car names) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Child processes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Children keep their own temporary files inside the suite's directory, so removing it removes everything.
+  (def- tmp-env ((ctx Ctx)) -> (pair str str) (cons "TMPDIR" (Ctx-tmp ctx)))
+
+  ;; The checkout's extraction checker judging one production source of snapshot `dir`; the snapshot supplies only data.
+  (def- checker-spec ((ctx Ctx) (id str) (dir str) (src str)) -> JobSpec
+    (vec id (list (in-root ctx "build/alien-run") "--lib-dir" (in-root ctx "lib")
+                  (in-root ctx "bench/verify/check-lean-extraction.aln") "--root" dir "--trusted-mode"
+                  "--trusted-scripts-dir" (Ctx-root ctx) "--jobs" "2" "--files" src) (list (tmp-env ctx)) dir 300))
+
+  ;; Fresh extraction of `tg` inside snapshot `dir`, replacing the snapshot's generated file.
+  (def- extract-spec ((ctx Ctx) (id str) (dir str) (tg Target)) -> JobSpec
+    (vec id (append (list (in-root ctx "build/alien-lean")) (append (Target-extract tg)
+              (list "--out" (sh/path-join dir (ext-rel (Ctx-suite ctx) tg))))) (list (tmp-env ctx)) dir 120))
+
+  ;; Single-threaded warnings-as-errors Lean run with module search path `path`.
+  (def- lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> JobSpec
+    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-DwarningAsError=true") args) (list (cons "LEAN_PATH" path) (tmp-env ctx)) nil 300))
+
+  ;; Compile module file `src` from source root `dir` to `out`.
+  (def- olean-spec ((ctx Ctx) (id str) (path str) (dir str) (src str) (out str)) -> JobSpec
+    (lean-spec ctx id path (list "-R" dir "-o" out src)))
+
+  ;; Job specs of the live runs, in order.
+  (def- live-specs ((spec (fn (Run) JobSpec)) (rs (list Run)) (acc (list JobSpec))) -> (list JobSpec)
+    (cond ((null rs) (reverse acc))
+          ((live? (car rs)) (live-specs spec (cdr rs) (cons (funcall spec (car rs)) acc)))
+          (t (live-specs spec (cdr rs) acc))))
+
+  ;; Pair results with their live runs; a missing or misaligned result is INVALID.
+  (def- merge ((judge (fn (Run Result) Run (!fs-ro !try))) (rs (list Run)) (results (list Result)) (acc (list Run)))
+      -> (list Run) (!fs-ro !try)
+    (cond ((null rs) (reverse acc))
+          ((not (live? (car rs))) (merge judge (cdr rs) results (cons (car rs) acc)))
+          ((or (null results) (not (equal (str (at (car results) 0)) (case-id (Run-c (car rs))))))
+           (merge judge (cdr rs) results (cons (settle (car rs) "INVALID" "missing worker result") acc)))
+          (t (let* ((r (car rs)) (res (car results)) (timed (make-Run (Run-c r) (Run-dir r) "" "" (fx+ (Run-ms r) (at res 4)))))
+               (merge judge (cdr rs) (cdr results) (cons (funcall judge timed res) acc))))))
+
+  ;; Run one bounded child per live case and let `judge` settle or pass on each result.
+  (def- stage ((ctx Ctx) (rs (list Run)) (spec (fn (Run) JobSpec)) (judge (fn (Run Result) Run (!fs-ro !try))))
+      -> (list Run) (!io !fs-ro !exec !actors !try)
+    (merge judge rs (sh/run-parallel (Ctx-jobs ctx) (live-specs spec rs nil)) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-case stages
+  ;; ---------------------------------------------------------------------------
+
+  ;; Apply the case's edit to private copies in its hard-linked snapshot and write its Lean inputs.
+  (def- prepare ((ctx Ctx) (r Run)) -> Run (!fs !try)
+    (let* ((suite (Ctx-suite ctx)) (c (Run-c r)) (tg (Case-target c)) (ed (case-edit c)) (dir (Run-dir r))
+           (src (sh/path-join dir (vm/MutantEdit-file ed))) (ext (ext-rel suite tg)) (work (sh/path-join dir "olean"))
+           (proof (sh/read-file-or (in-root ctx (proof-rel suite tg)) "")))
+      (bind ((ok bool) (body str)) (vm/replace-unique (sh/read-file-or src "") (vm/MutantEdit-needle ed) (vm/MutantEdit-repl ed))
+        (cond ((not ok) (settle r "INVALID" "edit does not match exactly one occurrence"))
+              ((equal (frozen-prop proof (case-thm c)) "") (settle r "INVALID" (cat "no frozen statement: " (case-thm c))))
+              ((not (and (sh/write-atomic src body 420)
+                         (sh/write-atomic (sh/path-join dir ext) (sh/read-file-or (in-root ctx ext) "") 420)
+                         (sh/mkdir-p work)
+                         (sh/write-atomic (sh/path-join work "Frozen.lean")
+                           (frozen-source tg proof (case-thm c)) 420)
+                         (sh/write-atomic (sh/path-join work "Refute.lean") (refute-source c proof) 420)
+                         (sh/write-atomic (sh/path-join work "Holds.lean") (holds-source c proof) 420)))
+               (settle r "INVALID" "snapshot write failed"))
+              (t r)))))
+
+  ;; Prepare every run in order.
+  (def- prepare-all ((ctx Ctx) (rs (list Run)) (acc (list Run))) -> (list Run) (!fs !try)
+    (if (null rs) (reverse acc)
+      (prepare-all ctx (cdr rs) (cons (if (live? (car rs)) (prepare ctx (car rs)) (car rs)) acc))))
+
+  ;; Require a completed command, naming the step on failure.
+  (def- judge-ok ((what str) (r Run) (res Result)) -> Run
+    (if (fx= (at res 1) 0) r (settle r "INVALID" (cat what " failed: " (brief res)))))
+
+  ;; True iff the checker ran and passed at least one check, none of them deferred, without a failure line.
+  (def- checked? ((res Result)) -> bool
+    (let ((out (at res 2)))
+      (and (fx= (at res 1) 0) (s/starts-with out "[PASS] check-lean-extraction (targeted): ") (s/contains out " checks passed")
+           (not (s/contains out ": 0/")) (not (s/contains out "DEFER")) (not (s/contains (cat out (at res 3)) "[FAIL]")))))
+
+  ;; True iff `ln` is exactly the checker's report that check `id` finds module `mod`, committed at `path`, stale. The
+  ;; checker has two wordings; both start in column 0, name the generated file and hold no further failure.
+  (def- stale-line? ((ln str) (id str) (mod str) (path str)) -> bool
+    (let ((head (cat "  [FAIL] " id " (rc=1): [FAIL] " mod ": " mod
+                     ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction of ")))
+      (or (equal ln (cat "  [FAIL] " id ": " path " drifted or symlinked vs fresh alien-lean extraction"))
+          (and (s/starts-with ln head) (s/ends-with ln ")") (fx< (string-find ln "[FAIL]" (len head)) 0)))))
+
+  ;; True iff `ln` reports a known sibling extraction of the same source as stale.
+  (def- sibling-line? ((ln str) (sibs (list (pair str str)))) -> bool
+    (and (pairp sibs)
+         (or (stale-line? ln (car (car sibs)) (cdr (car sibs)) (cat (cdr (car sibs)) ".lean")) (sibling-line? ln (cdr sibs)))))
+
+  ;; True iff the report is one summary, one stale line for the target, at most its siblings' stale lines, their
+  ;; regeneration hints and deferral notes. The summary must count exactly those stale lines; any other line fails.
+  (def- stale-report? ((lines (list str)) (tg Target) (path str) (heads (list str)) (own i64) (sibs i64)) -> bool
+    (if (null lines)
+      (and (fx= (len heads) 1) (fx= own 1)
+           (s/starts-with (car heads) (cat "[FAIL] check-lean-extraction (targeted): " (str (fx+ own sibs)) " failure(s) out of ")))
+      (let ((ln (car lines)) (rest (cdr lines)))
+        (cond ((stale-line? ln (Target-check-id tg) (Target-ext tg) path) (stale-report? rest tg path heads (fx+ own 1) sibs))
+              ((sibling-line? ln (Target-siblings tg)) (stale-report? rest tg path heads own (fx+ sibs 1)))
+              ((s/starts-with ln "[FAIL] ") (stale-report? rest tg path (cons ln heads) own sibs))
+              ((or (equal ln "") (s/starts-with ln "    regenerate: ") (s/starts-with ln "[TRUST-DEFER] "))
+               (stale-report? rest tg path heads own sibs))
+              (t nil)))))
+
+  ;; True iff Lean stopped for a reason that says nothing about the statement: a resource limit or an unresolved name.
+  (def- poisoned? ((out str) (marks (list str))) -> bool (and (pairp marks) (or (s/contains out (car marks)) (poisoned? out (cdr marks)))))
+  (def- poison () -> (list str)
+    (list "deterministic) timeout" "timed out" "heartbeats" "maximum recursion depth" "unknown identifier" "unknownidentifier" "unknown constant"))
+
+  ;; Words of a checker, compiler or extractor that failed instead of comparing.
+  (def- breakdown () -> (list str) (append (list "compiler:" "unknown " "panic" "error:") (poison)))
+
+  ;; Require the shipped checker to exit 1 and report the target's committed extraction, and nothing unexpected, as stale.
+  (def- judge-stale ((ctx Ctx) (r Run) (res Result)) -> Run
+    (let ((tg (run-target r)) (out (cat (at res 2) "\n" (at res 3))))
+      (cond ((checked? res) (settle r "NO-OP" "extraction checker accepts the edited source"))
+            ((and (fx= (at res 1) 1) (not (poisoned? (string-downcase out) (breakdown)))
+                  (stale-report? (s/split-lines out) tg (ext-rel (Ctx-suite ctx) tg) nil 0 0)) r)
+            (t (settle r "INVALID" (cat "checker failed for another reason: " (brief res)))))))
+
+  ;; Require the fresh extraction to change the named definition and keep every declaration header.
+  (def- judge-extract ((ctx Ctx) (r Run) (res Result)) -> Run (!fs-ro !try)
+    (let* ((ext (ext-rel (Ctx-suite ctx) (run-target r))) (name (full-def (Run-c r)))
+           (old (sh/read-file-or (in-root ctx ext) "")) (new (sh/read-file-or (sh/path-join (Run-dir r) ext) "")))
+      (cond ((not (fx= (at res 1) 0)) (settle r "INVALID" (cat "re-extraction failed: " (brief res))))
+            ((or (equal (def-block old name) "") (equal (def-block old name) (def-block new name)))
+             (settle r "INVALID" (cat "generated definition unchanged: " name)))
+            ((pairp (vm/diff-extracted-sigs (vm/extract-lean-def-sigs old) (vm/extract-lean-def-sigs new)))
+             (settle r "INVALID" "generated declaration headers changed"))
+            (t r))))
+
+  ;; Line of every Lean error reported in `file`, or -1 for an error located anywhere else.
+  (def- error-lines ((lines (list str)) (file str) (acc (list i64))) -> (list i64)
+    (if (null lines) (reverse acc)
+      (let* ((ln (car lines)) (here (cat file ":")))
+        (error-lines (cdr lines) file
+          (cond ((not (or (s/starts-with ln "error") (s/contains ln ": error:") (s/contains ln ": error("))) acc)
+                ((s/starts-with ln here) (cons (vm/parse-uint ln (len here)) acc))
+                (t (cons -1 acc)))))))
+
+  ;; Theorem spans of a proof slice.
+  (def- all-spans ((ks (list str)) (idx (map str vm/ThmSpan)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
+    (if (null ks) acc (all-spans (cdr ks) idx (cons (get-or idx (car ks) (vm/make-ThmSpan -1 -1 -1 -1)) acc))))
+
+  ;; True iff a line falls inside one of the spans.
+  (def- in-span? ((n i64) (spans (list vm/ThmSpan))) -> bool
+    (and (pairp spans) (or (and (fx>= n (vm/ThmSpan-lo (car spans))) (fx<= n (vm/ThmSpan-hi (car spans)))) (in-span? n (cdr spans)))))
+  (def- all-in-spans? ((ns (list i64)) (spans (list vm/ThmSpan))) -> bool
+    (or (null ns) (and (fx> (car ns) 0) (in-span? (car ns) spans) (all-in-spans? (cdr ns) spans))))
+
+  ;; Require Lean to reject the frozen proof of the target theorem itself, directly or through a lemma it uses: only then
+  ;; does the theorem's axiom report list the recovered error term. Every error must be a failed proof step of one of
+  ;; those theorems; parse errors, unresolved names, limits and errors elsewhere are INVALID.
+  (def- judge-frozen ((r Run) (res Result)) -> Run (!fs-ro !try)
+    (let* ((out (cat (at res 2) "\n" (at res 3))) (thm (cat (Target-ns (run-target r)) "." (case-thm (Run-c r))))
+           (file (sh/path-join (Run-dir r) "olean/Frozen.lean")) (idx (vm/index-thm-col-spans (s/split-lines (sh/read-file-or file ""))))
+           (spans (all-spans (map-keys idx) idx nil)) (errs (error-lines (s/split-lines out) file nil)))
+      (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at res 2))
+        (cond ((fx= (at res 1) 0) (settle r "SURVIVED" (cat "frozen proof accepts the mutant: " thm)))
+              ((or (not (fx= (at res 1) 1)) (poisoned? (string-downcase out) (poison)))
+               (settle r "INVALID" (cat "Lean did not judge the proof: " (brief res))))
+              ((not (and (pairp errs) (all-in-spans? errs spans) (fx> (len (vm/diag-hit-spans-snippet out file spans)) 0)))
+               (settle r "INVALID" (cat "unrelated Lean error: " (brief res))))
+              ((and ok (member "sorryAx" (get-or axioms thm nil))) r)
+              (t (settle r "INVALID" (cat "frozen proof broke, but not for " thm ": " (brief res))))))))
+
+  ;; True iff Lean's only complaint is that the last refutation step fails because the instantiated claim still holds.
+  (def- claim-holds? ((r Run) (res Result)) -> bool (!fs-ro !try)
+    (let* ((file (sh/path-join (Run-dir r) "olean/Refute.lean")) (text (sh/read-file-or file "")) (i (string-find text (final-step) 0))
+           (out (cat (at res 2) "\n" (at res 3))))
+      (and (fx= (at res 1) 1) (fx> i 0) (s/contains out "Tactic `decide` proved that the proposition")
+           (equal (error-lines (s/split-lines out) file nil) (list (fx+ (len (s/split-str (sub text 0 i) "\n")) 1))))))
+
+  ;; Count a kill only for an axiom-clean kernel proof that the frozen claim is false. A control whose claim holds here
+  ;; stays live until `judge-holds`.
+  (def- judge-refuted ((r Run) (res Result)) -> Run (!fs-ro !try)
+    (let ((name (cat (Target-ns (run-target r)) ".frozen_claim_refuted")))
+      (cond ((and (fx= (at res 1) 0) (vm/check-refute-axioms-ok? (cat (at res 2) "\n" (at res 3)) (list name)))
+             (settle r "KILLED" (cat (case-thm (Run-c r)) " refuted")))
+            ((and (claim-holds? r res) (equal (Case-expect (Run-c r)) "UNREFUTED")) r)
+            ((claim-holds? r res)
+             (settle r "UNREFUTED" (cat "frozen proof broke, but `decide` shows " (case-thm (Run-c r)) " still holds here")))
+            (t (settle r "INVALID" (cat "refutation failed for another reason: " (brief res)))))))
+
+  ;; Call a control UNREFUTED only for an axiom-clean kernel proof of its whole claim, with a term that uses the claim.
+  (def- judge-holds ((r Run) (res Result)) -> Run
+    (let ((ns (Target-ns (run-target r))))
+      (if (and (fx= (at res 1) 0)
+               (vm/check-refute-axioms-ok? (cat (at res 2) "\n" (at res 3))
+                 (list (cat ns ".frozen_claim_holds") (cat ns ".term_uses_claim"))))
+        (settle r "UNREFUTED" (cat "frozen proof broke, but the kernel proves " (case-thm (Run-c r)) " still holds"))
+        (settle r "INVALID" (cat "equivalence not proved, or the term ignores the claim: " (brief res))))))
+
+  ;; Fresh runs for the cases, one snapshot directory each.
+  (def- start-runs ((ctx Ctx) (cs (list Case)) (acc (list Run))) -> (list Run)
+    (if (null cs) (reverse acc)
+      (start-runs ctx (cdr cs) (cons (make-Run (car cs) (sh/path-join (Ctx-tmp ctx) (cat "case/" (case-id (car cs)))) "" "" 0) acc))))
+
+  ;; Drive every case through the ordered stages; each stage sees only the still-live cases. Snapshots keep the `build`
+  ;; symlink (`-P`): following it would hard-link the toolchain, whose new change times invalidate every script cache.
+  (def- run-cases ((ctx Ctx) (cs (list Case))) -> (list Run) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx)) (base (sh/path-join (Ctx-tmp ctx) "base")) (pre (sh/path-join (Ctx-tmp ctx) "olean"))
+           (id (lambda ((r Run)) -> str (case-id (Run-c r))))
+           (work (lambda ((r Run) (f str)) -> str (cat (Run-dir r) "/olean/" f)))
+           (path (lambda ((r Run)) -> str (cat (Run-dir r) "/olean:" pre)))
+           (r0 (stage ctx (start-runs ctx cs nil)
+                 (lambda ((r Run)) -> JobSpec (vec (funcall id r) (list "cp" "-R" "-P" "-l" "--" base (Run-dir r)) nil nil 120))
+                 (lambda ((r Run) (res Result)) -> Run (judge-ok "snapshot copy" r res))))
+           (r1 (stage ctx (prepare-all ctx r0 nil)
+                 (lambda ((r Run)) -> JobSpec
+                   (checker-spec ctx (funcall id r) (Run-dir r) (vm/MutantEdit-file (case-edit (Run-c r)))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-stale ctx r res))))
+           (r2 (stage ctx r1
+                 (lambda ((r Run)) -> JobSpec (extract-spec ctx (funcall id r) (Run-dir r) (run-target r)))
+                 (lambda ((r Run) (res Result)) -> Run (judge-extract ctx r res))))
+           (r3 (stage ctx r2
+                 (lambda ((r Run)) -> JobSpec
+                   (olean-spec ctx (funcall id r) pre (sh/path-join (Run-dir r) (Suite-dir suite))
+                     (sh/path-join (Run-dir r) (ext-rel suite (run-target r)))
+                     (funcall work r (cat (Target-ext (run-target r)) ".olean"))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-ok "mutated extraction" r res))))
+           (r4 (stage ctx r3
+                 (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Frozen.lean"))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-frozen r res))))
+           (r5 (stage ctx r4
+                 (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Refute.lean"))))
+                 (lambda ((r Run) (res Result)) -> Run (judge-refuted r res)))))
+      (stage ctx r5
+        (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Holds.lean"))))
+        (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Clean control
+  ;; ---------------------------------------------------------------------------
+
+  ;; Production sources of every target.
+  (def- all-sources ((tgs (list Target)) (acc (list str))) -> (list str)
+    (if (null tgs) acc (all-sources (cdr tgs) (source-files (Target-sources (car tgs)) acc))))
+  (def- source-files ((srcs (list m/Source)) (acc (list str))) -> (list str)
+    (if (null srcs) acc (source-files (cdr srcs) (cons (m/Source-file (car srcs)) acc))))
+
+  ;; Copy the checked trees and production sources into the disposable base snapshot (regular files, private inodes).
+  (def- copy-base ((ctx Ctx)) -> bool (!fs !exec)
+    (let* ((suite (Ctx-suite ctx))
+           (script (cat "set -e; cd \"$1\"; dst=\"$2\"; shift 2; mkdir -p \"$dst/base\" \"$dst/case\" \"$dst/olean\"; "
+                        "for p in \"$@\"; do mkdir -p \"$dst/base/$(dirname \"$p\")\"; cp -R -- \"$p\" \"$dst/base/$p\"; done; "
+                        "ln -s \"$PWD/build\" \"$dst/base/build\""))
+           (r (sh/exec-cmd (append (list "/bin/sh" "-c" script "_" (Ctx-root ctx) (Ctx-tmp ctx))
+                                   (append (Suite-trees suite) (outside-trees (all-sources (Suite-targets suite) nil)
+                                                                              (Suite-trees suite) nil))) "")))
+      (fx= (at r 0) 0)))
+
+  ;; Sources not already covered by a copied tree.
+  (def- outside-trees ((srcs (list str)) (trees (list str)) (acc (list str))) -> (list str)
+    (cond ((null srcs) acc)
+          ((under-tree? (car srcs) trees) (outside-trees (cdr srcs) trees acc))
+          (t (outside-trees (cdr srcs) trees (cons (car srcs) acc)))))
+
+  ;; True iff path lies below one of the trees.
+  (def- under-tree? ((p str) (trees (list str))) -> bool
+    (and (pairp trees) (or (s/starts-with p (cat (car trees) "/")) (under-tree? p (cdr trees)))))
+
+  ;; First failed result as "id: output", or nil.
+  (def- first-failure ((results (list Result))) -> (? str)
+    (cond ((null results) nil)
+          ((fx= (at (car results) 1) 0) (first-failure (cdr results)))
+          (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
+
+  ;; Run control steps in parallel; nil when all succeed.
+  (def- control ((ctx Ctx) (specs (list JobSpec))) -> (? str) (!io !fs-ro !exec !actors !try)
+    (let ((results (sh/run-parallel (Ctx-jobs ctx) specs)))
+      (if (fx= (len results) (len specs)) (first-failure results) "missing control result")))
+
+  ;; Compile the shared preludes in dependency order; nil on success.
+  (def- build-preludes ((ctx Ctx) (files (list str))) -> (? str) (!io !fs-ro !exec !actors !try)
+    (if (null files) nil
+      (let* ((pre (sh/path-join (Ctx-tmp ctx) "olean")) (src (in-root ctx (car files))) (name (sh/basename (car files))))
+        (or (control ctx (list (olean-spec ctx name pre (sh/dirname src) src
+                                 (sh/path-join pre (cat (sub name 0 (fx- (len name) 5)) ".olean")))))
+            (build-preludes ctx (cdr files))))))
+
+  ;; Run the checker on every clean source; nil when each run really checked something and passed.
+  (def- control-checks ((specs (list JobSpec)) (results (list Result))) -> (? str)
+    (cond ((null specs) nil)
+          ((null results) "missing control result")
+          ((checked? (car results)) (control-checks (cdr specs) (cdr results)))
+          (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
+
+  ;; Extraction, compile or proof control specs, one per target.
+  (def- target-specs ((tgs (list Target)) (spec (fn (Target) JobSpec)) (acc (list JobSpec))) -> (list JobSpec)
+    (if (null tgs) (reverse acc) (target-specs (cdr tgs) spec (cons (funcall spec (car tgs)) acc))))
+
+  ;; Checker specs of every production source on the unmutated snapshot.
+  (def- source-specs ((ctx Ctx) (srcs (list str)) (acc (list JobSpec))) -> (list JobSpec)
+    (if (null srcs) (reverse acc)
+      (source-specs ctx (cdr srcs)
+        (cons (checker-spec ctx (cat "checker " (car srcs)) (sh/path-join (Ctx-tmp ctx) "base") (car srcs)) acc))))
+
+  ;; Write and queue one clean run per targeted theorem, paired with the name of its control theorem.
+  (def- claim-specs ((ctx Ctx) (cs (list Case)) (seen (map str bool)) (acc (list (pair str JobSpec)))) -> (list (pair str JobSpec)) (!fs !try)
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs)) (tg (Case-target c)) (thm (case-thm c)) (key (cat (Target-tag tg) "." thm))
+             (dir (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag tg)))) (file (cat dir "/" thm ".lean"))
+             (proof (sh/read-file-or (in-root ctx (proof-rel (Ctx-suite ctx) tg)) "")))
+        (if (has seen key) (claim-specs ctx (cdr cs) seen acc)
+          (let ((_w (sh/write-atomic file (control-source tg proof thm) 420)))
+            (claim-specs ctx (cdr cs) (put seen key t)
+              (cons (cons (cat (Target-ns tg) ".frozen_control")
+                          (lean-spec ctx (cat "frozen claim of " key) (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean")) (list file)))
+                    acc)))))))
+
+  ;; First claim control that fails, warns or depends on more than the standard axioms, or nil.
+  (def- first-bad-claim ((claims (list (pair str JobSpec))) (results (list Result))) -> (? str)
+    (cond ((null claims) nil)
+          ((null results) "missing control result")
+          ((and (fx= (at (car results) 1) 0)
+                (vm/check-refute-axioms-ok? (cat (at (car results) 2) "\n" (at (car results) 3)) (list (car (car claims)))))
+           (first-bad-claim (cdr claims) (cdr results)))
+          (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
+
+  ;; Run every claim control; nil when each proves its claim with standard axioms only.
+  (def- control-claims ((ctx Ctx) (claims (list (pair str JobSpec)))) -> (? str) (!io !fs-ro !exec !actors !try)
+    (first-bad-claim claims (sh/run-parallel (Ctx-jobs ctx) (claim-jobs claims nil))))
+  (def- claim-jobs ((claims (list (pair str JobSpec))) (acc (list JobSpec))) -> (list JobSpec)
+    (if (null claims) (reverse acc) (claim-jobs (cdr claims) (cons (cdr (car claims)) acc))))
+
+  ;; First target whose clean re-extraction differs from the committed file, or nil.
+  (def- clean-drift ((ctx Ctx) (tgs (list Target))) -> (? str) (!fs-ro !try)
+    (if (null tgs) nil
+      (let ((rel (ext-rel (Ctx-suite ctx) (car tgs))))
+        (if (equal (sh/read-file-or (sh/path-join (Ctx-tmp ctx) (cat "base/" rel)) "-") (sh/read-file-or (in-root ctx rel) ""))
+          (clean-drift ctx (cdr tgs)) (cat "clean re-extraction differs: " rel)))))
+
+  ;; Create the per-target clean directories.
+  (def- make-clean-dirs ((ctx Ctx) (tgs (list Target))) -> bool !fs
+    (or (null tgs) (and (sh/mkdir-p (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag (car tgs))))) (make-clean-dirs ctx (cdr tgs)))))
+
+  ;; Clean baseline: every checker passes, re-extraction is byte-identical, and each targeted proof slice proves the
+  ;; claim its refutations negate, with the same helpers in scope and standard axioms only.
+  (def- clean-control ((ctx Ctx) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx)) (tgs (Suite-targets suite)) (pre (sh/path-join (Ctx-tmp ctx) "olean"))
+           (base (sh/path-join (Ctx-tmp ctx) "base"))
+           (dir (lambda ((tg Target)) -> str (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag tg)))))
+           (extract (lambda ((tg Target)) -> JobSpec (extract-spec ctx (cat "extract " (Target-ext tg)) base tg)))
+           (compile (lambda ((tg Target)) -> JobSpec
+                      (olean-spec ctx (Target-ext tg) pre (in-root ctx (Suite-dir suite)) (in-root ctx (ext-rel suite tg))
+                        (cat (funcall dir tg) "/" (Target-ext tg) ".olean")))))
+      (or (if (make-clean-dirs ctx tgs) nil "control directories failed")
+          (let ((specs (source-specs ctx (all-sources tgs nil) nil)))
+            (control-checks specs (sh/run-parallel (Ctx-jobs ctx) specs)))
+          (control ctx (target-specs tgs extract nil))
+          (clean-drift ctx tgs)
+          (build-preludes ctx (Suite-preludes suite))
+          (control ctx (target-specs tgs compile nil))
+          (control-claims ctx (claim-specs ctx cs (make-map) nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Report
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs of one target.
+  (def- of-target ((rs (list Run)) (tag str) (acc (list Run))) -> (list Run)
+    (cond ((null rs) (reverse acc))
+          ((equal (Target-tag (run-target (car rs))) tag) (of-target (cdr rs) tag (cons (car rs) acc)))
+          (t (of-target (cdr rs) tag acc))))
+
+  ;; Count runs with a status, or with their required outcome when status is "expected".
+  (def- tally ((rs (list Run)) (status str) (n i64)) -> i64
+    (if (null rs) n
+      (let ((want (if (equal status "expected") (Case-expect (Run-c (car rs))) status)))
+        (tally (cdr rs) status (if (equal (Run-status (car rs)) want) (fx+ n 1) n)))))
+
+  ;; Total child time of the runs in milliseconds.
+  (def- sum-ms ((rs (list Run)) (n i64)) -> i64 (if (null rs) n (sum-ms (cdr rs) (fx+ n (Run-ms (car rs))))))
+
+  ;; Print one line per run.
+  (def- print-runs ((label str) (rs (list Run))) -> i64 !io
+    (if (null rs) 0
+      (let* ((r (car rs)) (ok (equal (Run-status r) (Case-expect (Run-c r)))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") label " " (case-id (Run-c r)) ": " (Run-status r) " (" (str (Run-ms r)) " ms) "
+                    (Run-detail r)))
+        (print-runs label (cdr rs)))))
+
+  ;; "KILLED=a SURVIVED=b UNREFUTED=c INVALID=d" for the runs of attempted mutants.
+  (def- outcome-text ((ms (list Run))) -> str
+    (cat "attempted=" (str (len ms)) " KILLED=" (str (tally ms "KILLED" 0)) " SURVIVED=" (str (tally ms "SURVIVED" 0))
+         " UNREFUTED=" (str (tally ms "UNREFUTED" 0)) " INVALID=" (str (fx+ (tally ms "INVALID" 0) (tally ms "NO-OP" 0)))))
+
+  ;; Print each target's exact tally and return the number of targets that miss a case or a control. A full run must
+  ;; also attempt a mutant and a control of every target and kill a mutant of every reviewed root.
+  (def- report-targets ((tgs (list Target)) (muts (list Run)) (ctls (list Run)) (full bool) (bad i64)) -> i64 !io
+    (if (null tgs) bad
+      (let* ((tg (car tgs)) (ms (of-target muts (Target-tag tg) nil)) (cs (of-target ctls (Target-tag tg) nil))
+             (roots (m/reviewed-roots (Target-sources tg) nil)) (gap (uncovered roots (covered-roots ms (make-map)) nil))
+             (held (tally cs "expected" 0))
+             (ok (and (fx= (tally ms "KILLED" 0) (len ms)) (fx= held (len cs))
+                      (or (not full) (and (null gap) (pairp ms) (pairp cs))))))
+        (if (and full (pairp gap)) (print (cat "[FAIL] " (Target-ext tg) " roots without a killed mutant: " (string-join gap ", "))) nil)
+        (print (cat (if ok "[PASS] " "[FAIL] ") (Target-ext tg) ": " (outcome-text ms) " controls=" (str held) "/" (str (len cs))
+                    " roots=" (str (fx- (len roots) (len gap))) "/" (str (len roots)) " child_ms=" (str (sum-ms cs (sum-ms ms 0)))))
+        (report-targets (cdr tgs) muts ctls full (if ok bad (fx+ bad 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Entry point
+  ;; ---------------------------------------------------------------------------
+
+  ;; Keep the cases whose identifiers were selected with --only.
+  (def- select ((cs (list Case)) (only (list str)) (acc (list Case))) -> (list Case)
+    (cond ((null only) cs)
+          ((null cs) (reverse acc))
+          (t (select (cdr cs) only (if (member (case-id (car cs)) only) (cons (car cs) acc) acc)))))
+
+  ;; Edits of the cases, for identifier lookup.
+  (def- case-muts ((cs (list Case)) (acc (list vm/MutantSpec))) -> (list vm/MutantSpec)
+    (if (null cs) acc (case-muts (cdr cs) (cons (Case-mut (car cs)) acc))))
+
+  ;; Split a run list after its first n elements.
+  (def- split-runs ((rs (list Run)) (n i64) (acc (list Run))) -> (pair (list Run) (list Run))
+    (if (or (null rs) (fx<= n 0)) (cons (reverse acc) rs) (split-runs (cdr rs) (fx- n 1) (cons (car rs) acc))))
+
+  ;; Run controls and cases inside the temporary directory and print the tally.
+  (def- run-in ((ctx Ctx) (muts (list Case)) (ctls (list Case)) (full bool) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx)) (all (append muts ctls))
+           (why (if (copy-base ctx) (clean-control ctx all) "snapshot copy failed")))
+      (if why (progn (print (cat "[FAIL] " (Suite-name suite) " clean control: " why)) 1)
+        (let* ((split (split-runs (run-cases ctx all) (len muts) nil)) (ms (car split)) (cs (cdr split))
+               (_m (print-runs "mutant" ms)) (_c (print-runs "control" cs))
+               (bad (report-targets (Suite-targets suite) ms cs full 0))
+               (ok (and (fx= bad 0) (pairp ms))))
+          (print (cat (if ok "[PASS] " "[FAIL] ") (Suite-name suite) (if full ": " " (--only selection, not a full run): ")
+                      (outcome-text ms) "; clean control passed; negative controls " (str (tally cs "expected" 0)) "/"
+                      (str (len cs)) "; jobs=" (str (Ctx-jobs ctx)) "; " (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+          (if ok 0 1)))))
+
+  ;; Nearest ancestor of `dir` holding the extraction checker.
+  (def- find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond ((or (null dir) (equal dir "")) nil)
+          ((sh/file-p (sh/path-join dir "bench/verify/check-lean-extraction.aln")) dir)
+          (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+  ;; Detached watcher for directory $1 of the calling process: once that process is gone, however it died, kill every
+  ;; child still using the directory and delete it. Timed children lead their own process groups, so the signal that
+  ;; ends their parent does not reach them.
+  (def- reaper-script () -> str
+    (cat "command -v setsid >/dev/null && s=setsid; $s /bin/sh -c '"
+         "trap \"\" HUP INT TERM; while kill -0 \"$2\"; do sleep 1; done; n=0; "
+         "while [ -e \"$1\" ] && [ $n -lt 60 ]; do "
+         "for e in $(grep -lsF \"TMPDIR=$1\" /proc/[0-9]*/environ); do p=${e#/proc/}; kill -9 \"${p%/environ}\"; done; "
+         "chmod -R u+rwx \"$1\"; rm -rf \"$1\"; n=$((n+1)); [ ! -e \"$1\" ] || sleep 1; done"
+         "' _ \"$1\" \"$PPID\" </dev/null >/dev/null 2>&1 &"))
+
+  ;; Run `thunk` in a private temporary directory that is removed even if this process is killed.
+  (def- with-owned-temp ((prefix str) (thunk (fn (str) i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (sh/with-temp-dir prefix
+      (lambda ((dir str)) -> i64
+        (let ((_r (sh/exec-cmd (list "/bin/sh" "-c" (reaper-script) "_" dir) ""))) (funcall thunk dir)))))
+
+  ;; Run `body` in a bounded child: the same script and arguments with a TMPDIR that this process owns, so a timeout or a
+  ;; signal leaves no files. The child recognizes itself by its environment and calls `body`.
+  (def run-owned ((prefix str) (secs i64) (body (fn () i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (if (equal (sh/getenv-or "ALIEN_OWNED_TMPDIR" "none") (sh/getenv-or "TMPDIR" "")) (funcall body)
+      (with-owned-temp prefix
+        (lambda ((dir str)) -> i64
+          (let ((r (sh/exec-timeout secs (list (cons "TMPDIR" dir) (cons "ALIEN_OWNED_TMPDIR" dir)) (sys-argv) "")))
+            (print (s/rstrip-nl (at r 1)))
+            (if (equal (at r 2) "") nil (print-err (s/rstrip-nl (at r 2))))
+            (at r 0))))))
+
+  ;; Remove every occurrence of a flag.
+  (def- without ((args (list str)) (flag str) (acc (list str))) -> (list str)
+    (cond ((null args) (reverse acc))
+          ((equal (car args) flag) (without (cdr args) flag acc))
+          (t (without (cdr args) flag (cons (car args) acc)))))
+
+  ;; Parse `--lean FILE`, `--jobs N` (at most 16 and the CPU count), `--only ID,...` and `--require-lean`, which
+  ;; `ALIEN_REQUIRE_LEAN=1` also turns on.
+  (def parse-gate-opts ((args (list str))) -> (values bool GateOpts str) (!fs-ro !exec)
+    (let ((flag (pairp (member "--require-lean" args))) (env (sh/getenv-or "ALIEN_REQUIRE_LEAN" "")))
+      (bind ((ok bool) (o vm/RunOpts) (err str)) (vm/parse-cli-opts (without args "--require-lean" nil) 16)
+        (let ((cpus (sh/nproc)) (jobs (vm/RunOpts-jobs o)))
+          (values ok (make-GateOpts (vm/make-RunOpts (vm/RunOpts-lean-bin o) (if (fx< cpus jobs) cpus jobs) (vm/RunOpts-only-ids o)
+                                      nil nil "" "")
+                       (or flag (not (member env (list "" "0"))))) err)))))
+
+  ;; Problems of the reviewed manifest: the family's files, each target's sources, and its committed extraction.
+  (def- manifest-errors ((root str) (suite Suite) (tgs (list Target)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null tgs) (append acc (m/review-family root (Suite-family suite) (all-sources (Suite-targets suite) nil)))
+      (let* ((tg (car tgs)) (defs (vm/extract-lean-defs (sh/read-file-or (sh/path-join root (ext-rel suite tg)) ""))))
+        (manifest-errors root suite (cdr tgs)
+          (append acc (m/review-target root (Target-sources tg) (Target-def-prefix tg) (Suite-marks suite) defs))))))
+
+  ;; Reviewed roots over every target.
+  (def- count-roots ((tgs (list Target)) (n i64)) -> i64
+    (if (null tgs) n (count-roots (cdr tgs) (fx+ n (len (m/reviewed-roots (Target-sources (car tgs)) nil))))))
+
+  ;; Problems found before anything runs: banned Lean text, then the source manifest.
+  (def- static-errors ((root str) (suite Suite)) -> (list str) (!fs-ro !try)
+    (append (helper-errors (Suite-targets suite) (term-errors (append (Suite-cases suite) (Suite-controls suite)) nil))
+            (manifest-errors root suite (Suite-targets suite) nil)))
+
+  ;; Run the selected cases once the manifest holds and Lean is found.
+  (def- run-checked ((suite Suite) (root str) (o GateOpts) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((opts (GateOpts-run o)) (only (vm/RunOpts-only-ids opts)) (asked (vm/RunOpts-lean-bin opts)) (name (Suite-name suite))
+           (errs (static-errors root suite)))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
+        (cond ((pairp errs) (print (cat "[FAIL] " name " source manifest and case tables:\n  " (string-join errs "\n  "))) 1)
+              ((and (not found) (or (GateOpts-required o) (not (equal asked ""))))
+               (print (cat "[FAIL] " name ": Lean 4.36.0 is required (" ver ")")) 1)
+              ((not found) (print (cat "[SKIP] " name ": lean 4.36.0 not found (" ver ")")) 0)
+              (t (print (cat "[PASS] " name " source manifest: " (str (count-roots (Suite-targets suite) 0)) " reviewed roots"))
+                 (with-owned-temp "lean-mutant-gate"
+                   (lambda ((tmp str)) -> i64
+                     (run-in (make-Ctx suite (sh/abs-path root) tmp lean (vm/RunOpts-jobs opts))
+                       (select (Suite-cases suite) only nil) (select (Suite-controls suite) only nil) (null only) t0))))))))
+
+  ;; Run a suite. Exit codes: 0 pass (or skip when Lean 4.36.0 is absent and optional), 1 failure, 2 bad arguments,
+  ;; including a selection without any mutant.
+  (def run-suite ((suite Suite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns)) (script (sh/getenv "ALIEN_SCRIPT_PATH")) (name (Suite-name suite))
+           (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+      (bind ((ok bool) (o GateOpts) (err str)) (parse-gate-opts args)
+        (bind ((known bool) (_kept (list vm/MutantSpec)) (miss str))
+            (vm/filter-mutants (case-muts (append (Suite-cases suite) (Suite-controls suite)) nil) (vm/RunOpts-only-ids (GateOpts-run o)))
+          (cond ((not ok) (print-err (cat "[FAIL] " name ": " err)) 2)
+                ((not known) (print-err (cat "[FAIL] " name ": " miss)) 2)
+                ((null (select (Suite-cases suite) (vm/RunOpts-only-ids (GateOpts-run o)) nil))
+                 (print-err (cat "[FAIL] " name ": --only selects no mutant (attempted=0); add at least one")) 2)
+                ((null root) (print-err (cat "[FAIL] " name ": run from an Alien checkout")) 1)
+                (t (run-checked suite root o t0))))))))
