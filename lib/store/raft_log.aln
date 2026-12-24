@@ -12,6 +12,7 @@
 (module store.raft_log
   (import result :as r)
   (import common_util :as _cu)
+  (import internal_util :only (u64->fx))
   (export raft-vec-cap raft-str-cap raft-fixnum-max raft-max-term raft-max-index
           RaftLimits RaftLimitsImpl make-raftlimits raftlimits-p raftlimits-max-entries raftlimits-max-entry-bytes
           raftlimits-max-snapshot-bytes raftlimits-max-rpc-bytes raftlimits-max-state-bytes raftlimits-max-peers
@@ -1905,17 +1906,20 @@
               ((fx= kind 6) (decode-append-resp raw end from to))
               (t (decode-rpc-cold raw end kind from to lim))))))))
 
-  ;; Fused GF(2) CRC-32 + left-associative u56 zero-spill decoder for 69-byte AppendResp frames (arbitrary seq/mi < 2^24).
+  ;; Aligned 8B-load GF(2) CRC-32 decoder for 69-byte AppendResp frames (exact store-forwarding match with encode-resp-emit!).
   (def- decode-append-resp-gf2 ((raw str) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
-    (let* ((got (bytes-u32-at raw 65)) (z0 (fxor (bytes-u32-at raw 61) (bytes-u56-at raw 50)))
-           (z1 (fxor z0 (bytes-u56-at raw 43))) (z2 (fxor z1 (bytes-u56-at raw 36)))
-           (z3 (fxor z2 (bytes-u56-at raw 25))) (z4 (fxor z3 (bytes-u56-at raw 17)))
-           (z5 (fxor z4 (bytes-u56-at raw 9))) (z6 (fxor z5 (fxxor (byte raw 32) 1)))
-           (mi (bytes-u32-at raw 33)) (seq (bytes-u32-at raw 57)) (z7 (fxor z6 (fxshr (fxor mi seq) 24))))
-      (if (and (fx= z7 0) (fx>= (i32-vec-len tbl) 7168))
-        (let* ((from (byte raw 8)) (to (byte raw 16)) (tm (byte raw 24))
+    (let* ((w8 (bytes-u64-at raw 8)) (w16 (bytes-u64-at raw 16)) (w24 (bytes-u64-at raw 24))
+           (w33 (bytes-u64-at raw 33)) (w41 (bytes-u64-at raw 41)) (w49 (bytes-u64-at raw 49))
+           (w57 (bytes-u64-at raw 57))
+           (ok0 (u64-or (u64-or w41 w49)
+                        (u64-or (u64-shr (u64-or w8 (u64-or w16 w24)) 8)
+                                (u64-shr (u64-or w33 w57) 24)))))
+      (if (and (u64= ok0 0) (fx= (byte raw 32) 1) (fx>= (i32-vec-len tbl) 7168))
+        (let* ((from (u64->fx (u64-and w8 255))) (to (u64->fx (u64-and w16 255))) (tm (u64->fx (u64-and w24 255)))
+               (mi (u64->fx (u64-and w33 16777215))) (seq (u64->fx (u64-and w57 16777215)))
+               (got (bytes-u32-at raw 65))
                (exp (if (fx= seq mi)
-                      (crc-resp-bytes-inline tbl from to tm (byte raw 33) (byte raw 34) (byte raw 35))
+                      (crc-resp-bytes-inline tbl from to tm (fxand mi 255) (fxand (fxshr mi 8) 255) (fxshr mi 16))
                       (crc-resp-gf2 tbl from to tm mi seq))))
           (cond
             ((not (fx= got exp)) (r/Err "raft: frame crc32 mismatch"))
@@ -1941,26 +1945,26 @@
          (decode-req-ok ftm pli seq (if (fx= dl 0) "" (sub raw 97 end))))
         (t (decode-rpc-general raw end 1281 lim)))))
 
-  ;; Unified GF(2) + byte-direct slice-by-16 AppendReq decoder (frameless 16B hot path + shared result builder).
+  ;; Aligned 8B-load GF(2) + byte-direct slice-by-16 AppendReq decoder (10 aligned loads vs 22 overlapping loads!).
   (def- decode-append-req-gf2 ((raw str) (end i64) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
     (let ((dl (fx- end 97)))
       (if (fx= (fxor (fxor (fxxor (bytes-u32-at raw 93) dl) (byte raw 92)) (fxxor (bytes-u32-at raw 72) 1)) 0)
-        (let* ((c2 (fxor (bytes-u32-at raw 88) (bytes-u56-at raw 77)))
-               (c3 (fxor c2 (bytes-u32-at raw 68))) (c4 (fxor c3 (bytes-u32-at raw 60)))
-               (c5 (fxor c4 (bytes-u56-at raw 49))) (c6 (fxor c5 (bytes-u32-at raw 44)))
-               (c7 (fxor c6 (bytes-u56-at raw 33))) (c8 (fxor c7 (bytes-u56-at raw 25)))
-               (c9 (fxor c8 (bytes-u56-at raw 17))) (z (fxor c9 (bytes-u56-at raw 9))))
-          (if (and (fx= z 0) (fx>= (i32-vec-len tbl) 7168))
-            (let* ((from (byte raw 8)) (tm (byte raw 24))
-                   (pli (bytes-u32-at raw 40)) (eidx (fx+ pli 1)) (seq (bytes-u32-at raw 64))
-                   (q0 (fxxor (byte raw 32) from)) (q1 (fxor q0 (fxxor (byte raw 48) tm)))
-                   (q2 (fxor q1 (fxxor (byte raw 76) tm))) (q3 (fxor q2 (fxxor (bytes-u32-at raw 56) pli)))
-                   (q4 (fxor q3 (fxxor (bytes-u32-at raw 84) eidx)))
-                   (eq-chk (fxor q4 (fxshr (fxor pli seq) 24))))
-              (if (and (fx= eq-chk 0) (fx< pli 16777215))
-                (let* ((to (byte raw 16)) (ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16)))))
-                  (if (and (fx= dl 16) (fx= seq eidx) (fx< (fxand pli 255) 255))
-                    (let ((exp (crc-req113-bytes-inline tbl from to tm (byte raw 40) (byte raw 41) (byte raw 42) raw 97)))
+        (let* ((w8 (bytes-u64-at raw 8)) (w16 (bytes-u64-at raw 16)) (w24 (bytes-u64-at raw 24))
+               (w32 (bytes-u64-at raw 32)) (w40 (bytes-u64-at raw 40)) (w48 (bytes-u64-at raw 48))
+               (w56 (bytes-u64-at raw 56)) (w64 (bytes-u64-at raw 64)) (w76 (bytes-u64-at raw 76))
+               (w84 (bytes-u64-at raw 84))
+               (chk (u64-or (u64-or (u64-xor w32 w8) (u64-xor w48 w24))
+                            (u64-or (u64-or (u64-xor w76 w24) (u64-xor w56 w40))
+                                    (u64-or (u64-xor w84 (u64+ w40 1))
+                                            (u64-or (u64-shr (u64-or w8 (u64-or w16 w24)) 8)
+                                                    (u64-shr (u64-or w40 w64) 24)))))))
+          (if (and (u64= chk 0) (fx>= (i32-vec-len tbl) 7168))
+            (let* ((from (u64->fx (u64-and w8 255))) (to (u64->fx (u64-and w16 255))) (tm (u64->fx (u64-and w24 255)))
+                   (pli (u64->fx (u64-and w40 16777215))) (seq (u64->fx (u64-and w64 16777215))))
+              (if (fx< pli 16777215)
+                (let ((ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16)))))
+                  (if (and (fx= dl 16) (fx= seq (fx+ pli 1)) (fx< (fxand pli 255) 255))
+                    (let ((exp (crc-req113-bytes-inline tbl from to tm (fxand pli 255) (fxand (fxshr pli 8) 255) (fxshr pli 16) raw 97)))
                       (cond
                         ((not (fx= (bytes-u32-at raw 113) exp)) (r/Err "raft: frame crc32 mismatch"))
                         ((and (fx> from 0) (fx> to 0) (fx> tm 0) (fx> pli 0) (fx>= (raftlimitsimpl-max-entries lim) 1)
@@ -1974,24 +1978,21 @@
 
   ;; Cold error return helper for raft-decode-rpc so all valid RPC dispatches stay 100% frameless.
   (def- decode-rpc-err ((code i64)) -> (r/Result RaftRpc str)
-    (cond
-      ((fx= code 1) (r/Err "raft: frame exceeds size limit"))
-      ((fx= code 2) (r/Err "raft: truncated frame"))
-      (t (r/Err "raft: bad frame magic"))))
+    (cond ((fx= code 1) (r/Err "raft: frame exceeds size limit")) ((fx= code 2) (r/Err "raft: truncated frame")) (t (r/Err "raft: bad frame magic"))))
 
-  ;; Decode a CRC-32 framed binary RPC under RaftLimits without raising (frameless single-u56-hdr dispatch for all RPCs).
+  ;; Decode a CRC-32 framed binary RPC under RaftLimits without raising (aligned bytes-u64-at 0 eliminates STLF stall!).
   (def raft-decode-rpc ((raw str) (lim RaftLimits)) -> (r/Result RaftRpc str)
     (let ((n (len raw)))
       (cond
         ((or (fx> n (raftlimitsimpl-max-rpc-bytes lim)) (fx> n (raft-str-cap))) (decode-rpc-err 1))
         ((fx< n 28) (decode-rpc-err 2))
         (t
-         (let ((b7 (byte raw 7)) (h7 (bytes-u56-at raw 0)))
+         (let ((h8 (bytes-u64-at raw 0)))
            (cond
-             ((and (fx= h7 5503200675410) (fx= b7 0) (fx>= n 101) (fx< n 65637))
+             ((and (u64= h8 5503200675410) (fx>= n 101) (fx< n 65637))
               (decode-append-req-gf2 raw (fx- n 4) lim (raftlimitsimpl-crc-tbl lim)))
-             ((and (fx= n 69) (fx= h7 6602712303186) (fx= b7 0))
+             ((and (fx= n 69) (u64= h8 6602712303186))
               (decode-append-resp-gf2 raw lim (raftlimitsimpl-crc-tbl lim)))
-             ((fx= (fxand h7 4294967295) 1347569234)
-              (decode-rpc-general raw (fx- n 4) (fxor (fxshr h7 32) (fxshl b7 24)) lim))
+             ((u64= (u64-and h8 4294967295) 1347569234)
+              (decode-rpc-general raw (fx- n 4) (u64->fx (u64-shr h8 32)) lim))
              (t (decode-rpc-err 3)))))))))

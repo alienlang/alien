@@ -4,7 +4,10 @@
 (module store.sql_eval_ops
   (export take-n drop-list vcat-vec vtake-vec true-const-cond-p eval-hoist-maybe eval-hoist-specs
           eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred make-scan-pred-ex
-          copy-row-vec distinct-vals count-nonnull core-dist-p core-one-row-p)
+          copy-row-vec distinct-vals count-nonnull core-dist-p core-one-row-p core-hidden-p
+          eval-trim-rows eval-filter-rows eval-filter-rows-limit eval-project-rows eval-col-rows eval-values-rows
+          eval-group-rows eval-build-hash Jout make-jout jout-rows jout-n jout-scanned eval-jout-add eval-join-cands
+          eval-minmax-loop eval-minmax-rep eval-gc-loop eval-minmax-fn eval-lit-rows eval-updated-rows eval-insert-vals)
   (import store.sql_bind)
   (import store.sql_util)
 
@@ -560,6 +563,142 @@
   ;; True when a core is a single-row aggregate with no GROUP BY (DISTINCT is a no-op and OFFSET precedes outputs).
   (def (core-one-row-p v) ((c (CorePlan v))) -> bool
     (match c ((CorePlan _s _w _wh agg gb _sp _h _o _n _d vals) (and (null vals) agg (null gb)))))
+
+  ;; True when a core carries hidden sort columns.
+  (def (core-hidden-p v) ((c (CorePlan v))) -> bool
+    (match c ((CorePlan _s _w _wh _a _g _sp _h outs nout _d vals) (and (null vals) (fx> (length outs) nout)))))
+
+  ;; Rows cut to their first n values.
+  (def (eval-trim-rows v) ((rows (list (vec v))) (n i64) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc) (eval-trim-rows (cdr rows) n (cons (vtake-vec (car rows) n) acc))))
+
+  ;; Rows passing predicate p.
+  (def (eval-filter-rows v) ((rows (list (vec v))) (p (fn ((vec v)) bool)) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc)
+      (eval-filter-rows (cdr rows) p (if (funcall p (car rows)) (cons (car rows) acc) acc))))
+
+  ;; Rows passing optional predicate p, stopping once need rows have matched and checking row cap via chk.
+  (def (eval-filter-rows-limit v) ((rows (list (vec v))) (has-c bool) (p (fn ((vec v)) bool)) (chk (fn (i64) bool))
+                                   (need i64) (n i64) (acc (list (vec v)))) -> (list (vec v))
+    (cond
+      ((or (fx>= n need) (null rows)) (reverse acc))
+      ((or (not has-c) (funcall p (car rows)))
+       (progn (funcall chk (fx+ n 1)) (eval-filter-rows-limit (cdr rows) has-c p chk need (fx+ n 1) (cons (car rows) acc))))
+      (t (eval-filter-rows-limit (cdr rows) has-c p chk need n acc))))
+
+  ;; Rows projected through pr.
+  (def (eval-project-rows v) ((rows (list (vec v))) (pr (fn ((vec v)) (vec v))) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc) (eval-project-rows (cdr rows) pr (cons (funcall pr (car rows)) acc))))
+
+  ;; Values of one expression over rows via ev1.
+  (def (eval-col-rows v) ((rows (list (vec v))) (ev1 (fn ((vec v)) v)) (acc (list v))) -> (list v)
+    (if (null rows) (reverse acc) (eval-col-rows (cdr rows) ev1 (cons (funcall ev1 (car rows)) acc))))
+
+  ;; Rows of a VALUES list via mk.
+  (def (eval-values-rows v) ((vals (list (list (BExpr v)))) (mk (fn ((list (BExpr v))) (vec v))) (acc (list (vec v)))) -> (list (vec v))
+    (if (null vals) (reverse acc) (eval-values-rows (cdr vals) mk (cons (funcall mk (car vals)) acc))))
+
+  ;; Accumulates rows by group key (each bucket in reverse input order).
+  (def- (group-collect-g v) ((rows (list (vec v))) (gk (fn ((vec v)) (list v))) (m (map (list v) (list (vec v))))) -> (map (list v) (list (vec v)))
+    (if (null rows) m
+      (let ((k (funcall gk (car rows))))
+        (group-collect-g (cdr rows) gk (put m k (cons (car rows) (get-or m k nil)))))))
+
+  ;; Groups rows by key: the row lists of the groups (rows in input order) sorted by cmp.
+  (def (eval-group-rows v) ((rows (list (vec v))) (gk (fn ((vec v)) (list v))) (cmp (fn (v v) i64))) -> (list (list (vec v)))
+    (let* ((m (group-collect-g rows gk (map))) (ks (map-keys m)))
+      (group-lists (eval-sort-keys ks (length ks) cmp) m nil)))
+
+  ;; Hash table of right rows by join key (buckets keep row order).
+  (def (eval-build-hash v) ((rows (list (vec v))) (jk (fn ((vec v)) (? (list v))))
+                            (m (!map (list v) (list (vec v))))) -> (map (list v) (list (vec v)))
+    (if (null rows) m
+      (let ((k (funcall jk (car rows))))
+        (eval-build-hash (cdr rows) jk (if k (put m k (cons (car rows) (get-or m k nil))) m)))))
+
+  ;; Join output state: rows produced so far (reversed), output row count, and candidate pair evaluations.
+  (struct (Jout v) (rows (list (vec v))) (n i64) (scanned i64))
+
+  ;; Output with one more row, enforcing the row cap via chk.
+  (def (eval-jout-add v) ((o (Jout v)) (row (vec v)) (chk (fn (i64) bool))) -> (Jout v)
+    (progn (funcall chk (fx+ (jout-n o) 1)) (make-jout (cons row (jout-rows o)) (fx+ (jout-n o) 1) (jout-scanned o))))
+
+  ;; Matches of one left row against candidate right rows; enforces candidate-pair cap even when predicates reject rows.
+  (def (eval-join-cands v) ((lrow (vec v)) (cands (list (vec v))) (p (fn ((vec v)) bool)) (chk (fn (i64) bool))
+                            (mr i64) (fail-fn (fn (str) bool)) (o (Jout v)) (any bool)) -> (values (Jout v) bool)
+    (if (null cands) (values o any)
+      (let* ((sc (fx+ (jout-scanned o) 1))
+             (_sc (if (fx> sc (if (fx> mr 100000000) 1000000000 (fx* mr 10))) (funcall fail-fn "row limit exceeded") t))
+             (o1 (make-jout (jout-rows o) (jout-n o) sc))
+             (row (vcat-vec lrow (car cands))))
+        (if (funcall p row)
+          (eval-join-cands lrow (cdr cands) p chk mr fail-fn (eval-jout-add o1 row chk) t)
+          (eval-join-cands lrow (cdr cands) p chk mr fail-fn o1 any)))))
+
+  ;; Best value for min() (want = -1) or max() (want = 1), skipping NULLs.
+  (def (eval-minmax-loop v) ((vs (list v)) (want i64) (best v) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> v
+    (cond
+      ((null vs) best)
+      ((funcall np (car vs)) (eval-minmax-loop (cdr vs) want best np cmp))
+      ((funcall np best) (eval-minmax-loop (cdr vs) want (car vs) np cmp))
+      ((fx= (funcall cmp (car vs) best) want) (eval-minmax-loop (cdr vs) want (car vs) np cmp))
+      (t (eval-minmax-loop (cdr vs) want best np cmp))))
+
+  ;; Single-pass min/max over a non-empty group returning both best value and the representative row.
+  (def (eval-minmax-rep v) ((rows (list (vec v))) (ev1 (fn ((vec v)) v)) (want i64) (best v) (rep (vec v))
+                            (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (values v (vec v))
+    (if (null rows) (values best rep)
+      (let ((x (funcall ev1 (car rows))))
+        (cond
+          ((funcall np x) (eval-minmax-rep (cdr rows) ev1 want best (if (funcall np best) (car rows) rep) np cmp))
+          ((or (funcall np best) (fx= (funcall cmp x best) want)) (eval-minmax-rep (cdr rows) ev1 want x (car rows) np cmp))
+          (t (eval-minmax-rep (cdr rows) ev1 want best rep np cmp))))))
+
+  ;; group_concat pieces with total length cap enforced via fail-fn.
+  (def (eval-gc-loop v) ((vs (list v)) (seps (list v)) (first bool) (acc (list str)) (total i64) (mx i64)
+                         (np (fn (v) bool)) (tt (fn (v) str)) (fail-fn (fn (str) bool))) -> (list str)
+    (cond
+      ((fx> total mx) (progn (funcall fail-fn "string length limit exceeded") nil))
+      ((null vs) (reverse acc))
+      ((funcall np (car vs)) (eval-gc-loop (cdr vs) (cdr seps) first acc total mx np tt fail-fn))
+      (first (let ((s (funcall tt (car vs)))) (eval-gc-loop (cdr vs) (cdr seps) nil (cons s acc) (fx+ total (len s)) mx np tt fail-fn)))
+      (t (let ((s (funcall tt (car vs))) (sp (funcall tt (car seps))))
+           (eval-gc-loop (cdr vs) (cdr seps) nil (cons s (cons sp acc)) (fx+ total (fx+ (len s) (len sp))) mx np tt fail-fn)))))
+
+  ;; Scalar min/max over arguments: returns nul if any is NULL.
+  (def (eval-minmax-fn v) ((vs (list v)) (is-max bool) (best v) (nul v) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> v
+    (cond
+      ((null vs) best)
+      ((funcall np (car vs)) nul)
+      (t (let ((c (funcall cmp best (car vs))))
+           (eval-minmax-fn (cdr vs) is-max (if (if is-max (fx< c 0) (fx>= c 0)) (car vs) best) nul np cmp)))))
+
+  ;; Fills one literal VALUES row vector in place from es using precomputed column affinities.
+  (def- (lit-row-fill-g e v) ((es (list e)) (affs (vec i64)) (i i64) (dst (!vec v)) (cv (fn (e i64) v))) -> (vec v)
+    (if (null es) dst (lit-row-fill-g (cdr es) affs (fx+ i 1) (vec-set dst i (funcall cv (car es) (at affs i))) cv)))
+
+  ;; Converts all verified literal VALUES rows into typed vectors.
+  (def (eval-lit-rows e v) ((rows (list (list e))) (affs (vec i64)) (nul v) (cv (fn (e i64) v)) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc)
+      (eval-lit-rows (cdr rows) affs nul cv (cons (lit-row-fill-g (car rows) affs 0 (vec-make (len affs) nul) cv) acc))))
+
+  ;; Replaces assigned columns in an affine row vector via set1.
+  (def- (set-vals-g e v) ((row (!vec v)) (pos (list i64)) (exprs (list e)) (old (vec v)) (set1 (fn (i64 e (vec v)) v))) -> (vec v)
+    (if (null pos) row (set-vals-g (put row (car pos) (funcall set1 (car pos) (car exprs) old)) (cdr pos) (cdr exprs) old set1)))
+
+  ;; Computes updated rows for UPDATE slots via rd and set1.
+  (def (eval-updated-rows e v) ((slots (list i64)) (pos (list i64)) (exprs (list e)) (rd (fn (i64) (vec v)))
+                                (set1 (fn (i64 e (vec v)) v)) (acc (list (vec v)))) -> (list (vec v))
+    (if (null slots) (reverse acc)
+      (let* ((old (funcall rd (car slots))) (n (len old))
+             (row (if (or (null pos) (fx= n 0)) old (set-vals-g (copy-row-vec old 0 n (vec-make n (at old 0))) pos exprs old set1))))
+        (eval-updated-rows (cdr slots) pos exprs rd set1 (cons row acc)))))
+
+  ;; Builds INSERT row values for columns i down to 0, prepended to acc.
+  (def (eval-insert-vals v) ((pos (list i64)) (vals (vec v)) (i i64) (dflt (fn (i64) v)) (aff (fn (i64 v) v)) (acc (list v))) -> (list v)
+    (if (fx< i 0) acc
+      (let* ((k (int-pos pos i 0)) (x (if (fx>= k 0) (at vals k) (funcall dflt i))))
+        (eval-insert-vals pos vals (fx- i 1) dflt aff (cons (funcall aff i x) acc)))))
 
   ;; Combines term results with compound operators; set operators return distinct rows in sorted order.
   (def (eval-compound tm v) ((terms (list tm)) (ops (list i64)) (n i64) (srt bool) (need i64)
