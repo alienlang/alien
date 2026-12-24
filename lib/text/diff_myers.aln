@@ -95,23 +95,31 @@
         (intern-plain a b na 0 n tab 0 out)
         (intern-a a b 0 na nb tab 0 out))))
 
-  ;; Counts ids[i..e) into slot 2*id + side of cnt, setting cnt[2*k+1] = -1 if any id falls outside [0, k).
+  ;; 2x-unrolled occurrence counter (cnt at param 0 -> __pwf, 2-way MLP, combined bitwise range check).
   ;; @opt-hot
-  (def- count-side ((ids i32-vec) (i i64) (e i64) (side i64) (k i64) (cnt !i32-vec)) -> !i32-vec
-    (if (fx>= i e)
-      cnt
-      (let ((id (i32-vec-ref ids i)))
-        (if (or (fx< id 0) (fx>= id k))
-          (i32-vec-set cnt (fx+ (fxshl k 1) 1) -1)
-          (let ((slot (fx+ (fxshl id 1) side)))
-            (count-side ids (fx+ i 1) e side k (i32-vec-set cnt slot (fx+ (i32-vec-ref cnt slot) 1))))))))
+  (def- count-side ((cnt !i32-vec) (ids i32-vec) (i i64) (e i64) (side i64) (k i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 2) e)
+       (let ((id0 (i32-vec-ref ids i)) (id1 (i32-vec-ref ids (fx+ i 1))) (k1 (fx- k 1)))
+         (if (fx>= (fxor (fxor id0 id1) (fxor (fx- k1 id0) (fx- k1 id1))) 0)
+           (let* ((s0 (fx+ (fxshl id0 1) side)) (s1 (fx+ (fxshl id1 1) side))
+                  ((c1 !i32-vec) (i32-vec-set cnt s0 (fx+ (i32-vec-ref cnt s0) 1))))
+             (count-side (i32-vec-set c1 s1 (fx+ (i32-vec-ref c1 s1) 1)) ids (fx+ i 2) e side k))
+           (i32-vec-set cnt (fx+ (fxshl k 1) 1) -1))))
+      ((fx>= i e) cnt)
+      (t
+       (let ((id (i32-vec-ref ids i)))
+         (if (or (fx< id 0) (fx>= id k))
+           (i32-vec-set cnt (fx+ (fxshl k 1) 1) -1)
+           (let ((slot (fx+ (fxshl id 1) side)))
+             (i32-vec-set cnt slot (fx+ (i32-vec-ref cnt slot) 1))))))))
 
   ;; Occurrence counts per id (2*id for a, 2*id+1 for b), setting cnt[2*k+1] = -1 if any id falls outside [0, k).
   (def- count-ids ((ids i32-vec) (na i64) (n i64) (k i64) (cnt !i32-vec)) -> !i32-vec
-    (let (((c1 !i32-vec) (count-side ids 0 na 0 k cnt)))
+    (let (((c1 !i32-vec) (count-side cnt ids 0 na 0 k)))
       (if (fx< (i32-vec-ref c1 (fx+ (fxshl k 1) 1)) 0)
         c1
-        (count-side ids na n 1 k c1))))
+        (count-side c1 ids na n 1 k))))
 
   ;; Stride per direction band (forward / backward) in the flat i32-vec frontier table.
   (def- band-words ((cn i64) (cm i64)) -> i64
@@ -772,6 +780,17 @@
   (def- sb-scan-marked ((mk &u8-vec) (base i64) (idx i64) (step i64)) -> i64
     (if (fx= (u8-vec-ref mk (fx+ base idx)) 0) idx (sb-scan-marked mk base (fx+ idx step) step)))
 
+  ;; 8-byte u64 unchanged-run skipper for sb-loop phase 0: advances (i, j) by k while both mk[fb+i..] and mk[ob+j..] are 0.
+  ;; @opt-hot
+  (def- sb-skip-clear ((mk &u8-vec) (fb i64) (ob i64) (i i64) (j i64) (iend i64)) -> i64
+    (let ((ml (u8-vec-len mk)))
+      (if (and (fx<= (fx+ i 8) iend) (fx<= (fx+ ob (fx+ j 8)) ml))
+        (let ((w (u64-or (u8-vec-u64-at mk (fx+ fb i)) (u8-vec-u64-at mk (fx+ ob j)))))
+          (if (u64= w 0)
+            (sb-skip-clear mk fb ob (fx+ i 8) (fx+ j 8) iend)
+            (fx+ i (fxshr (i64-ctz w) 3))))
+        i)))
+
   ;; Self-tail-recursive boundary shifter: phase 0=scan-clear, 1=pull-back, 2=push-fwd, 3=align (O(1) Wasm32 stack).
   (def- sb-loop ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec)
                  (phase i64) (start i64) (i i64) (j i64) (rl i64) (corr i64)) -> !u8-vec
@@ -780,8 +799,12 @@
        (cond
          ((fx>= i iend) mk)
          ((fx= (u8-vec-ref mk (fx+ fb i)) 0)
-          (let ((j1 (if (fx= (u8-vec-ref mk (fx+ ob j)) 0) j (sb-scan-marked mk ob (fx+ j 1) 1))))
-            (sb-loop ids eo fb ob iend mk 0 0 (fx+ i 1) (fx+ j1 1) 0 0)))
+          (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
+            (let* ((ni (sb-skip-clear mk fb ob (fx+ i 1) (fx+ j 1) iend))
+                   (nj (fx+ j (fx- ni i))))
+              (sb-loop ids eo fb ob iend mk 0 0 ni nj 0 0))
+            (let ((j1 (sb-scan-marked mk ob (fx+ j 1) 1)))
+              (sb-loop ids eo fb ob iend mk 0 0 (fx+ i 1) (fx+ j1 1) 0 0))))
          (t
           (let* ((i1 (sb-scan-marked mk fb (fx+ i 1) 1))
                  (j1 (sb-scan-marked mk ob j 1)))
@@ -813,11 +836,14 @@
            (sb-loop ids eo fb ob iend m1 3 (fx- start 1) (fx- i 1) j1 rl corr))
          (sb-loop ids eo fb ob iend mk 0 0 i j 0 0)))))
 
-  ;; Counts zero entries in mk[i..end) to verify balanced unmarked runs before boundary shifting.
+  ;; Counts zero entries in mk[i..end) using branchless 16-byte SIMD eq16+popcnt with byte tail.
   ;; @opt-hot
   (def- count-zeros ((mk &u8-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc
-      (count-zeros mk (fx+ i 1) end (if (fx= (u8-vec-ref mk i) 0) (fx+ acc 1) acc))))
+    (cond
+      ((fx<= (fx+ i 16) end)
+       (count-zeros mk (fx+ i 16) end (fx+ acc (i64-popcnt (u8-vec-eq16-mask mk i 0)))))
+      ((fx>= i end) acc)
+      (t (count-zeros mk (fx+ i 1) end (if (fx= (u8-vec-ref mk i) 0) (fx+ acc 1) acc)))))
 
   ;; Verifies every token id in ids[i..n) lies in [0, k).
   (def- ids-in-range? ((ids i32-vec) (i i64) (n i64) (k i64)) -> bool
@@ -1162,8 +1188,8 @@
         (mm-fail (u8-vec-make 5 0) 1)
         (let* ((n (fx+ na nb))
                (k (i32-vec-ref ids n))
-               (cnt (count-side ids p0 e0 0 k (count-side ids (fx+ na p1) (fx+ na e1) 1 k
-                                                          (i32-vec-make (fx+ (fx* 2 k) 2) 0))))
+               (cnt (count-side (count-side (i32-vec-make (fx+ (fx* 2 k) 2) 0) ids (fx+ na p1) (fx+ na e1) 1 k)
+                                ids p0 e0 0 k))
                (da (dcl-for ids cnt 1 p0 e0))
                (db (dcl-for ids cnt 0 (fx+ na p1) (fx+ na e1)))
                (xi (i32-vec-from-list (kept-idx da p0 nil)))
