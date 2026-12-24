@@ -1575,10 +1575,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **Touch-to-frame (p50 / max):** **24.3 us** p50 / **242.8 us** max iOS / **277.0 us** p50 Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
   - **Engine W1-W5 (best Alien arm `#1` on 5/5 vs fastest V8 JIT arm, 30-run per-frame `p50`) & 120 Hz
-    `ScrollView` fast scroll:** `alien-aot-release` **111.05 / 132.64 / 9.17 / 3.26 / 21.93 us** (`#1` on
-    `w1`..`w4`) and pure-Alien `alien-native` **130.30 / 149.58 / 11.88 / 3.82 / 20.73 us** (`#1` overall on
-    `w5`; beats `js-boundary-v8-jit` by `1.86x-4.83x` across `w1`..`w5`, trailing `pure-js-v8-jit` on `w3`
-    by `1.52 us` due to `AMBP v1` wire framing); 64-row `AM_VIEW_SCROLL_VIEW` intra-frame scroll drops
+    `ScrollView` fast scroll:** `alien-aot-release` **98.21 / 110.36 / 8.12 / 3.27 / 19.35 us** (`#1` on
+    `w1`, `w3`, `w4`) and pure-Alien `alien-native` **107.04 / 110.08 / 10.39 / 3.70 / 13.21 us** (`#1` overall on
+    `w2` and `w5`; beats `js-boundary-v8-jit` by `2.17x-4.18x` across `w1`..`w5`, trailing `pure-js-v8-jit` on `w3`
+    by `1.19 us` due to `AMBP v1` wire framing); 64-row `AM_VIEW_SCROLL_VIEW` intra-frame scroll drops
     `43.99 -> 0.24 us` p50 C11 (**183.3x**) and `16.44 -> 0.99 us` avg pure Alien (**16.6x**, `0 B` slab
     growth).
   - **Direct ARM64 AOT & Web/PWA footprint:** **9.17 us** min / **9.67 us** p50 pinch on Apple Silicon M4 Pro (**1.13x** p50 vs Clang `-O2` `10.88 us`), **1.46 us** min / **1.58 us** p50 `w3_lazy10k` (**1.06x** p50 vs Clang `-O2` `1.67 us`), direct `TgtIosSimArm64` (`PLATFORM_IOSSIMULATOR=7`) + `AM_PROFILE_UI_V1=2` verified live under Apple `ld64 -Wl,-fatal_warnings` against Xcode iOS 27.1 Simulator SDK on iPhone 17 Pro / iOS 26.2 Simulator runtime, **64.80 KiB** (`66,357 B` gz9) cold Web/PWA shell (**30.23 KiB** / `30,959 B` AOT-only core, including 120 Hz `AM_VIEW_SCROLL_VIEW` fast scroll; `17.48 KiB` `core-js`; `16.80 / 18.90 KiB` pure-Wasm32 core modules with `poly_rt_hits=0`), and **475** public (**504** total) core/host + **35** compiler-extracted (**510** combined) Init-only Lean 4 proofs.

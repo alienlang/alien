@@ -79,8 +79,8 @@ No. **Release builds strip the VM and every reload symbol completely at compile 
 Measured on the `W1` benchmark suite in [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json) (identical FNV-1a trace `6c1e8d2ff7c86d80` across all Alien and JS-boundary arms):
 
 - **Execution latency (`W1`, core turn):**
-  - **Alien AOT Release:** **`111.05 us`** p50 / **`132.96 us`** p99 (`115.95 us` p50 / `157.65 us` p99 end-to-end), **2.13x faster** p50 and **2.20x faster** p99 than **Alien Dev VM** (`236.56 us` p50 / `292.81 us` p99).
-  - **Comparison to V8 JS-boundary engines:** Alien AOT Release is **2.29x faster** p50 and **4.89x faster** p99 than **V8 JIT JS-boundary** (`254.55 us` p50 / `650.78 us` p99), and **22.8x faster** p50 / **25.9x faster** p99 than **V8 JIT-less JS-boundary** (`2,537.39 us` p50 / `3,449.09 us` p99, approximating iOS non-JIT JS execution, though Hermes on iOS uses a bytecode interpreter rather than V8 JIT-less).
+  - **Alien AOT Release:** **`98.21 us`** p50 / **`171.88 us`** p99 (`139.51 us` p50 / `172.33 us` p99 end-to-end), **2.12x faster** p50 and **2.11x faster** p99 than **Alien Dev VM** (`207.75 us` p50 / `363.15 us` p99).
+  - **Comparison to V8 JS-boundary engines:** Alien AOT Release is **2.36x faster** p50 and **4.37x faster** p99 than **V8 JIT JS-boundary** (`232.19 us` p50 / `751.91 us` p99), and **21.8x faster** p50 / **24.2x faster** p99 than **V8 JIT-less JS-boundary** (`2,136.96 us` p50 / `4,165.55 us` p99, approximating iOS non-JIT JS execution, though Hermes on iOS uses a bytecode interpreter rather than V8 JIT-less).
 - **Pre-allocated static memory slab tiers (Zero-VM AOT-Only vs. Dev/VM Release):**
   - `AM_SLAB_WIDGET`: **`614.3 KiB`** (`629,056 B`) AOT-only vs **`886.8 KiB`** (`908,096 B`) with VM (`-30.7%`).
   - `AM_SLAB_COMPACT`: **`1.99 MiB`** (`2,086,208 B`) AOT-only vs **`2.94 MiB`** (`3,086,144 B`) with VM (`-32.4%`).

@@ -74,13 +74,13 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
 - **Pay-For-What-You-Import Wasm32 AOT Sizes (App Module Only):**
   - Theme-only app ([`tk_theme.aln`](../lib/touch_kit/mob/tk_theme.aln)): **3,233 B** raw (**1,771 B** gz9; budget `<= 8 KiB` / `<= 4 KiB`)
   - Nav + Forms + List app ([`tk_nav.aln`](../lib/touch_kit/mob/tk_nav.aln), [`tk_forms.aln`](../lib/touch_kit/mob/tk_forms.aln), [`tk_list.aln`](../lib/touch_kit/mob/tk_list.aln)): **8,654 B** raw (**4,015 B** gz9; budget `<= 28 KiB` / `<= 12 KiB`)
-  - Full 8-fragment [`touch_kit_showcase`](../examples/touch_kit_showcase/app.aln) (`showcase.aot.wasm` via [`build_web.aln`](../examples/touch_kit_showcase/build_web.aln)): **49,092 B** raw (**17,957 B** gz9)
-  - Core Web runtime (`alien_touch_core.wasm` + 7 split [`ext/touch/web/`](../ext/touch/web/) modules, reported separately): **68,014 B** raw (**31,288 B** gz9) Wasm + **54,840 B** raw (**23,489 B** gz9) JS
+  - Full 8-fragment [`touch_kit_showcase`](../examples/touch_kit_showcase/app.aln) (`showcase.aot.wasm` via [`build_web.aln`](../examples/touch_kit_showcase/build_web.aln)): **49,118 B** raw (**17,965 B** gz9)
+  - Core Web runtime (`alien_touch_core.wasm` + 7 split [`ext/touch/web/`](../ext/touch/web/) modules, reported separately): **66,999 B** raw (**31,035 B** gz9) Wasm + **54,408 B** raw (**23,449 B** gz9) JS
   - Opt-in Web companion core ([`touch_kit_web.mjs`](../ext/touch_kit/web/touch_kit_web.mjs) + [`touch_kit.css`](../ext/touch_kit/web/touch_kit.css), unminified, zero static import of [`touch_kit_scroll.mjs`](../ext/touch_kit/web/touch_kit_scroll.mjs)): **29,320 B** raw (**10,211 B** gz9)
-  - Opt-in Mode 2 scroll & single pure gesture arbiter ([`touch_kit_scroll.mjs`](../ext/touch_kit/web/touch_kit_scroll.mjs), reported separately): **12,218 B** raw (**3,395 B** gz9; budget `<= 12 KiB` / `<= 3.5 KiB`)
+  - Opt-in Mode 2 scroll & single pure gesture arbiter ([`touch_kit_scroll.mjs`](../ext/touch_kit/web/touch_kit_scroll.mjs), reported separately): **12,209 B** raw (**3,402 B** gz9; budget `<= 12 KiB` / `<= 3.5 KiB`)
 - **Sub-Millisecond `AMDP v1` Compiler Delta & Host Apply:**
-  - Native x86-64 `AMDP v1` compiler delta (`INC-MODE-FAST`, 1 fn): **0.130 ms** median (**337 B** forward / **308 B** reverse patch, **39.9x** faster than `5.210 ms` cold compile; `15/15` fast hits, `0` fallbacks) on the full 9-module showcase (`1,337 LOC`, `48,862 B` `AMBC`).
-  - Native C11 host apply + live commit (excluding platform display paint): **0.712 ms** `am_bc_apply_delta` (SHA-256 verify + splice) + **0.569 ms** `am_app_hot_reload_live` + `am_app_commit` = **1.280 ms** combined.
+  - Native x86-64 `AMDP v1` compiler delta (`INC-MODE-FAST`, 1 fn): **0.126 ms** median (**337 B** forward / **308 B** reverse patch, **38.2x** faster than `4.807 ms` cold compile; `15/15` fast hits, `0` fallbacks) on the full 9-module showcase (`1,344 LOC`, `49,070 B` `AMBC`).
+  - Native C11 host apply + live commit (excluding platform display paint): **0.712 ms** `am_bc_apply_delta` (SHA-256 verify + splice) + **0.569 ms** `am_app_hot_reload_live` + `am_app_commit` = **1.280 ms** combined (host apply and the reverse patch size were not re-measured in the latest refresh).
 - **22 Mechanized Lean 4 Proofs (Zero-Drift Extraction):**
   - All 18 scalar roots in [`lib/touch_kit/kernel.aln`](../lib/touch_kit/kernel.aln) extract via
     `alien-lean` into [`TouchKitExtracted.lean`](../bench/verify/touch_kit/TouchKitExtracted.lean) and are

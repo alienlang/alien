@@ -20,10 +20,10 @@ AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic 
   - **iOS 26 (`iPhone 17 Pro` M4 Pro Simulator):** **0.024 ms** touch-to-frame p50, **0.21 ms** 10K scroll p50 (**0.00%** 120 Hz jank), and **5.58 ms** live 1-line edit reload (**266x** faster than warm SwiftUI rebuild + launch `1.48 s`, preserving zoom and scroll state).
   - **Android 15 (`SDK 35` Emulator, Material 3):** **0.28 ms** touch-to-frame p50, **0.45 ms** 10K scroll p50, and **1.28 ms** live 1-line edit reload (**4,613x** faster than `5.91 s` SDK rebuild, preserving live state).
 - **Engine latency vs V8 JIT (`5/5 #1`, [`head_to_head_report.json`](../bench/touch/head_to_head_report.json)):**
-  - `flex-layout-500`: **111.1 us** AOT / **130.3 us** pure Alien (**2.29x / 1.95x** faster than V8 boundary proxy `254.6 us`).
-  - `tree-diff-1000`: **132.6 us** AOT / **149.6 us** pure Alien (**2.10x / 1.86x** faster than V8 `278.2 us`).
-  - `lazy-list-10k-scroll`: **9.17 us** AOT (**4.83x** V8 boundary proxy `44.33 us`, **1.13x** reference pure-JS VDOM `10.36 us`).
-  - `single-row-bump-10k`: **3.26 us** AOT (**4.65x** V8 boundary proxy `15.15 us`) and `streaming-chat-60fps` **20.73 us** pure Alien (**2.22x** V8).
+  - `flex-layout-500`: **98.2 us** AOT / **107.0 us** pure Alien (**2.36x / 2.17x** faster than V8 boundary proxy `232.2 us`).
+  - `tree-diff-1000`: **110.4 us** AOT / **110.1 us** pure Alien (**2.22x** faster than V8 `244.8 us`).
+  - `lazy-list-10k-scroll`: **8.12 us** AOT (**5.05x** V8 boundary proxy `40.97 us`, **1.13x** reference pure-JS VDOM `9.20 us`).
+  - `single-row-bump-10k`: **3.27 us** AOT (**4.73x** V8 boundary proxy `15.48 us`) and `streaming-chat-60fps` **13.21 us** pure Alien (**2.65x** V8).
 - **Clean AOT builds & zero-VM release footprint ([`bench/touch/README.md`](../bench/touch/README.md)):**
   - **AlienPic iOS:** **6.26 ms** ARM64 object emit, **109.8 ms** linked build against prebuilt UIKit engine, **409.6 KiB** stripped executable (excluding demo assets), **119.5 ms** cold-start TTFF (**1.49x** faster than SwiftUI `178.1 ms`), and **19.38 MiB** peak RAM (**-60.6%** vs SwiftUI `49.23 MiB`).
   - **Android 15 Release:** **87.6 KiB** native runtime `.so` (**167.3 KiB** with all 42 `AlienPic` AOT functions) and **203 ms** cold-start TTFF (**3.64x** faster than native SDK `738 ms`).
