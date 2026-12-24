@@ -64,14 +64,13 @@
       (if (and (fx< sl 0) (fx< bk 0)) (cons 'ok s)
         (strip-blk-cmts-go s 0 (len s) sl bk nil))))
   ;; Splits PTX source into trimmed non-empty //-comment-stripped, ';'-split statement lines.
+  ;; @opt-hot
   (def- split-ptx-lines ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx> pos n) (reverse acc)
-      (let* ((nl (string-find s "\n" pos)) (seg (sub s pos (if (fx< nl 0) n nl))) (cm (string-find seg "//" 0))
-             (line (isa/trim-s (if (fx< cm 0) seg (sub seg 0 cm))))
+      ;; strip-ptx-comments already removed every //, so each line needs no second comment scan.
+      (let* ((nl (string-find s "\n" pos)) (line (isa/trim-s (sub s pos (if (fx< nl 0) n nl))))
              (acc1 (if (fx> (len line) 0) (split-semi line 0 (len line) acc) acc)))
         (if (fx< nl 0) (reverse acc1) (split-ptx-lines s (fx+ nl 1) n acc1)))))
-  ;; Returns t iff NUL byte occurs anywhere in s[i..n-1].
-  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
   ;; Scans backward to the start of the trailing whitespace/comma-delimited token.
   (def- scan-rev-arg ((s str) (i i64)) -> i64
     (if (fx<= i 0) i (let ((b (byte s (fx- i 1)))) (if (or (fx= b 32) (fx= b 9) (fx= b 44)) i (scan-rev-arg s (fx- i 1))))))
@@ -179,18 +178,20 @@
         (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
                 (and (fx>= b 97) (fx<= b 122)) (fx= b 95))
           (scan-reg-tok-end s (fx+ i 1) n) i))))
-  ;; Adds all %register tokens in s[i..n) into set map acc.
+  ;; Adds all %register tokens in s[i..n) into set map acc, jumping between '%' bytes.
+  ;; @opt-hot
   (def- collect-regs ((s str) (i i64) (n i64) (acc any)) -> any
-    (cond ((fx>= i n) acc)
-          ((not (fx= (byte s i) 37)) (collect-regs s (fx+ i 1) n acc))
-          (t (let ((e (scan-reg-tok-end s (fx+ i 1) n)))
-               (collect-regs s e n (put acc (sub s i e) t))))))
+    (let ((p (string-find s "%" i)))
+      (if (or (fx< p 0) (fx>= p n)) acc
+        (let* ((e (scan-reg-tok-end s (fx+ p 1) n)) (nm (sub s p e)))
+          (collect-regs s e n (if (has acc nm) acc (put acc nm t)))))))
   ;; Scans s for any %register token present in live map, returning the hit name or nil.
+  ;; @opt-hot
   (def- find-live-reg ((s str) (i i64) (n i64) (live any)) -> any
-    (cond ((fx>= i n) nil)
-          ((not (fx= (byte s i) 37)) (find-live-reg s (fx+ i 1) n live))
-          (t (let* ((e (scan-reg-tok-end s (fx+ i 1) n)) (nm (sub s i e)))
-               (if (has live nm) nm (find-live-reg s e n live))))))
+    (let ((p (string-find s "%" i)))
+      (if (or (fx< p 0) (fx>= p n)) nil
+        (let* ((e (scan-reg-tok-end s (fx+ p 1) n)) (nm (sub s p e)))
+          (if (has live nm) nm (find-live-reg s e n live))))))
   ;; Adds all %register tokens inside braced ranges "{...}" of body (WGMMA acc/RS operands) into map acc.
   (def- collect-wgmma-braced ((s str) (i i64) (n i64) (in-b bool) (acc any)) -> any
     (if (fx>= i n) acc
@@ -239,7 +240,8 @@
         (pack-set (pack-cp j (nth 0 j) in1 tl1) 11 tin1))))
   ;; Applies cp.async / cp.async.bulk issue, commit_group, wait_group N, and wait_all to packed state p.
   (def- ptx-cp-step ((op str) (mods (list str)) (body str) (p any) (strict-proxy bool)) -> (pair sym any)
-    (let ((u (nth 0 p)) (in (nth 1 p)) (tl (nth 2 p)) (wn (extract-int-arg body nil)) (w (extract-int-arg body t))
+    (let ((u (nth 0 p)) (in (nth 1 p)) (tl (nth 2 p)) (wn (if (isa/str-in-p "wait_group" mods) (extract-int-arg body nil) -1))
+          (w (if (and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca"))) (extract-int-arg body t) -1))
           (tu (nth 10 p)) (tin (nth 11 p)))
       (cond ((equal op "cp.async.commit_group") (cons 'ok (if (fx> u 0) (pack-cp p 0 (fx+ in 1) 0) (pack-cp p 0 in (fx+ tl 1)))))
             ((equal op "cp.async.wait_all") (cons 'ok (pack-cp p 0 0 0)))
@@ -337,6 +339,7 @@
   (def- ptx-pred-pack ((pred bool) (p any) (r any)) -> (pair sym any)
     (if (and pred (eq (car r) 'ok)) (cons 'ok (pack-join p (cdr r))) r))
   ;; Steps one parsed block instruction list for strict single-stage/WGMMA CFG checker.
+  ;; @opt-hot
   (def- cfg-step-insns ((insns (list any)) (fall i64) (cfg PtxCfg) (p any) (strict-proxy bool)) -> (pair sym any)
     (if (null insns)
       (cons 'ok (cons p (list fall)))
@@ -427,9 +430,10 @@
   (def- entry-has-tmem-rw-p ((items (list any))) -> bool
     (cond ((null items) nil)
           ((eq (car (car items)) 'lbl) (entry-has-tmem-rw-p (cdr items)))
-          ((or (fx>= (string-find (cdr (car items)) "tcgen05.ld." 0) 0)
-               (fx>= (string-find (cdr (car items)) "tcgen05.st." 0) 0)
-               (fx>= (string-find (cdr (car items)) "tcgen05.mma." 0) 0)) t)
+          ((and (fx>= (string-find (cdr (car items)) "tcgen05." 0) 0)
+                (or (fx>= (string-find (cdr (car items)) "tcgen05.ld." 0) 0)
+                    (fx>= (string-find (cdr (car items)) "tcgen05.st." 0) 0)
+                    (fx>= (string-find (cdr (car items)) "tcgen05.mma." 0) 0))) t)
           (t (entry-has-tmem-rw-p (cdr items)))))
   ;; Returns t iff root/mods/op0 writes NO destination register (excludes bar.red and value-returning mbarrier forms;
   ;; any bracketed operand 0 "[...]" is a memory address and never writes a register).
@@ -489,6 +493,7 @@
     (if (null ks) acc
       (let* ((k (car ks)) (k1 (cb-step-clobber k dst-r)))
         (cbs-step-clobber cbs (cdr ks) dst-r (if (equal k1 "__CLOBBERED__") acc (put acc k1 t))))))
+  ;; Drops committed barriers whose identity registers dst-r overwrites; empty inputs stay untouched.
   (def- cbs-clobber ((cbs any) (dst-r (list str))) -> any
     (if (or (fx= (len cbs) 0) (null dst-r)) cbs (cbs-step-clobber cbs (map-keys cbs) dst-r (map))))
   ;; Adds committed barrier cmb to bounded barrier set cbs (<= 8 entries; a newer tcgen05.commit drains all prior MMAs in FIFO order).
@@ -497,16 +502,17 @@
           ((has cbs cmb) cbs)
           ((fx>= (len cbs) 8) (put (map) cmb t))
           (t (put cbs cmb t))))
-  ;; Joins committed-barrier sets by exact intersection across paths with pending MMAs (must-cover all incoming MMAs).
-  (def- cbs-inter-go ((ks (list any)) (b any) (acc any)) -> any
+  ;; Keeps the keys of ks that b also holds: exact set intersection for barrier sets.
+  (def- map-inter-go ((ks (list any)) (b any) (acc any)) -> any
     (cond ((null ks) acc)
-          ((has b (car ks)) (cbs-inter-go (cdr ks) b (put acc (car ks) t)))
-          (t (cbs-inter-go (cdr ks) b acc))))
+          ((has b (car ks)) (map-inter-go (cdr ks) b (put acc (car ks) t)))
+          (t (map-inter-go (cdr ks) b acc))))
+  ;; Joins committed-barrier sets, taking the live side when the other path has no pending MMA.
   (def- cbs-join ((m1 i64) (a any) (m2 i64) (b any)) -> any
     (cond ((fx= m1 0) b)
           ((fx= m2 0) a)
           ((or (fx= (len a) 0) (fx= (len b) 0)) (map))
-          (t (cbs-inter-go (map-keys a) b (map)))))
+          (t (map-inter-go (map-keys a) b (map)))))
   ;; Returns t iff wmb strictly matches an unclobbered committed barrier in cbs.
   (def- cbs-match-p ((cbs any) (wmb str)) -> bool (and (fx> (len wmb) 0) (has cbs wmb)))
   ;; Initial TMEM dataflow state: (0:ldm 1:stm 2:mst 3:cbs-map 4:wp 5:dirty 6:epreds 7:shptrs 8:esplit).
@@ -788,9 +794,11 @@
         (if (and (not (isa/pfx-p oid "#D:")) (has m oid) (not (eq os 'any)) (not (pairp os))
                  (ranges-hit-exact-p (get m oid) os w))
           t (grp-hits-objs-exact-loop m (cdr objs) w)))))
+  ;; Group-level exact-offset overlap test, skipping empty groups and dead object lists.
   (def- grp-hits-objs-exact-p ((g (list any)) (objs any) (w i64)) -> bool
     (cond ((or (not (nth 2 g)) (eq objs 'dead) (null objs)) nil)
           (t (grp-hits-objs-exact-loop (nth 0 g) objs w))))
+  ;; Exact-offset overlap test across every group in the FIFO queue.
   (def- grps-hit-objs-exact-p ((gs (list any)) (objs any) (w i64)) -> bool
     (cond ((null gs) nil)
           ((grp-hits-objs-exact-p (car gs) objs w) t)
@@ -814,9 +822,7 @@
   ;; Strips trailing 0-op empty groups from newest-first FIFO list gs.
   (def- grps-trim ((gs (list any))) -> (list any) (grps-trim-rev (reverse gs)))
   ;; Takes the newest n entries of FIFO list gs (n=0 -> nil) and trims trailing empties.
-  (def- grps-take ((gs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (null gs) (fx<= n 0)) (grps-trim (reverse acc))
-      (grps-take (cdr gs) (fx- n 1) (cons (car gs) acc))))
+  (def- grps-take ((gs (list any)) (n i64) (acc (list any))) -> (list any) (grps-trim (grps-take-raw gs n acc)))
   ;; Takes raw prefix of n elements without trimming.
   (def- grps-take-raw ((gs (list any)) (n i64) (acc (list any))) -> (list any)
     (if (or (null gs) (fx<= n 0)) (reverse acc) (grps-take-raw (cdr gs) (fx- n 1) (cons (car gs) acc))))
@@ -851,20 +857,24 @@
   ;; Positional boolean FIFO helpers for TMA full global completion (preserves empty bulk commit slots).
   (def- bools-trim-rev ((xs (list bool))) -> (list bool)
     (cond ((null xs) nil) ((car xs) (reverse xs)) (t (bools-trim-rev (cdr xs)))))
+  ;; Strips trailing empty completion slots from a newest-first boolean FIFO.
   (def- bools-trim ((xs (list bool))) -> (list bool) (bools-trim-rev (reverse xs)))
+  ;; True when any completion slot in the FIFO is still pending.
   (def- bools-any-p ((xs (list bool))) -> bool (cond ((null xs) nil) ((car xs) t) (t (bools-any-p (cdr xs)))))
+  ;; Prepends a completion slot, folding the tail into one slot past 17 entries.
   (def- bools-push ((v bool) (xs (list bool))) -> (list bool)
     (let ((xs1 (cons v xs)))
       (if (fx<= (length xs1) 17) (bools-trim xs1)
         (bools-trim (append (grps-take-raw xs1 16 nil) (list (bools-any-p (grps-drop xs1 16))))))))
-  (def- bools-take ((xs (list bool)) (n i64) (acc (list bool))) -> (list bool)
-    (if (or (null xs) (fx<= n 0)) (bools-trim (reverse acc))
-      (bools-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Keeps the newest n completion slots and strips trailing empties.
+  (def- bools-take ((xs (list bool)) (n i64) (acc (list bool))) -> (list bool) (bools-trim (grps-take-raw xs n acc)))
+  ;; Joins completion FIFOs slot by slot; a slot pending on either path stays pending.
   (def- bools-join ((a (list bool)) (b (list bool)) (acc (list bool))) -> (list bool)
     (cond ((and (null a) (null b)) (bools-trim (reverse acc)))
           ((null a) (bools-join nil (cdr b) (cons (car b) acc)))
           ((null b) (bools-join (cdr a) nil (cons (car a) acc)))
           (t (bools-join (cdr a) (cdr b) (cons (or (car a) (car b)) acc)))))
+  ;; True when every pending slot of a is also pending in b.
   (def- bools-le-p ((a (list bool)) (b (list bool))) -> bool
     (cond ((null a) t) ((null b) nil)
           ((or (car b) (not (car a))) (bools-le-p (cdr a) (cdr b)))
@@ -911,6 +921,7 @@
     (cond ((or (eq a 'dead) (eq b 'dead)) 'dead)
           ((null a) b)
           (t (objs-union-go (cdr a) (objs-add b (car (car a)) (cdr (car a)))))))
+  ;; Unions object lists after dropping dynamic value-numbers that cannot match across paths.
   (def- objs-union ((a any) (b any)) -> any
     (cond ((or (eq a 'dead) (eq b 'dead)) 'dead)
           ((equal a b) a)
@@ -967,6 +978,7 @@
              (objs-le-p va vb))
            (alias-le-go (cdr ks) a b))
           (t nil)))
+  ;; True when alias maps cover each other, counting absent registers as their canonical roots.
   (def- alias-le-p ((a any) (b any)) -> bool
     (or (eq a b) (and (alias-le-go (map-keys a) a b) (alias-le-go (map-keys b) b a))))
   ;; Resolves register r to its current object-offset list in am (defaulting to its own canonical base #R:r @ 0).
@@ -1107,6 +1119,7 @@
     (cond ((null b) nil)
           ((and (equal (car (car b)) mb) (grp-le-p g (cdr (car b)))) t)
           (t (tlds-has-le-p mb g (cdr b)))))
+  ;; True when every TMA-load mbarrier entry in a is covered by b.
   (def- tlds-le-p ((a (list any)) (b (list any))) -> bool
     (cond ((null a) t)
           ((tlds-has-le-p (car (car a)) (cdr (car a)) b) (tlds-le-p (cdr a) b))
@@ -1134,9 +1147,11 @@
   (def- entry-has-async-p ((items (list any))) -> bool
     (cond ((null items) nil)
           ((eq (car (car items)) 'lbl) (entry-has-async-p (cdr items)))
-          ((or (fx>= (string-find (cdr (car items)) "cp.async." 0) 0)
-               (fx>= (string-find (cdr (car items)) "cp.reduce.async.bulk." 0) 0)
-               (fx>= (string-find (cdr (car items)) "mbarrier.init" 0) 0)) t)
+          ((and (or (fx>= (string-find (cdr (car items)) "cp." 0) 0)
+                    (fx>= (string-find (cdr (car items)) "mbarrier.init" 0) 0))
+                (or (fx>= (string-find (cdr (car items)) "cp.async." 0) 0)
+                    (fx>= (string-find (cdr (car items)) "cp.reduce.async.bulk." 0) 0)
+                    (fx>= (string-find (cdr (car items)) "mbarrier.init" 0) 0))) t)
           (t (entry-has-async-p (cdr items)))))
   ;; Collects mbarrier operands waited on in CFG-reachable blocks and counts reachable predecessors per block.
   (def- collect-blk-mbws ((insns (list any)) (acc any)) -> any
@@ -1149,24 +1164,23 @@
                  (wmb (if (fx> (length ops) mb-idx) (bracket-inner-norm (nth mb-idx ops)) "")))
             (collect-blk-mbws (cdr insns) (if (fx> (len wmb) 0) (put acc wmb t) acc)))
           (collect-blk-mbws (cdr insns) acc)))))
+  ;; Counts one more reachable predecessor for each successor block.
   (def- bump-preds ((ss (list i64)) (pm any)) -> any
     (if (null ss) pm
       (let ((s (car ss)))
         (bump-preds (cdr ss) (if (fx>= s 0) (put pm s (fx+ (get-or pm s 0) 1)) pm)))))
+  ;; Collects waited-on mbarriers and predecessor counts over reachable blocks.
   (def- cfg-reach-info-go ((bids (list any)) (cfg PtxCfg) (mbws any) (pm any)) -> (pair any any)
     (if (null bids) (cons mbws pm)
       (let* ((b (car bids)) (blk (get (ptxcfg-blks cfg) b))
              (mbws1 (collect-blk-mbws (car blk) mbws))
              (pm1 (bump-preds (cfg-blk-succs cfg b) pm)))
         (cfg-reach-info-go (cdr bids) cfg mbws1 pm1))))
+  ;; Reachable mbarrier waits and predecessor counts for the C-ABI async worklist.
   (def- cfg-reach-info ((cfg PtxCfg) (rpo any)) -> (pair any any)
     (cfg-reach-info-go (map-keys rpo) cfg (map) (map)))
-  ;; Joins post-fence arrived mbarrier maps by intersection (must-arrive on all incoming paths).
-  (def- rdy-inter-go ((ks (list any)) (b any) (acc any)) -> any
-    (cond ((null ks) acc)
-          ((has b (car ks)) (rdy-inter-go (cdr ks) b (put acc (car ks) t)))
-          (t (rdy-inter-go (cdr ks) b acc))))
-  (def- rdy-join ((a any) (b any)) -> any (if (fx= (len a) 0) a (rdy-inter-go (map-keys a) b (map))))
+  ;; Joins arrived mbarrier maps by intersection, so only barriers reached on every path survive.
+  (def- rdy-join ((a any) (b any)) -> any (if (fx= (len a) 0) a (map-inter-go (map-keys a) b (map))))
   ;; Initial C-ABI async state:
   ;; (0:cp-u 1:cp-cur 2:cp-grps 3:tma-u 4:tma-cur 5:tma-rgrps 6:tma-cgs 7:dirty-3st 8:alias 9:sh-ptrs 10:tma-lds 11:wpred 12:rdy-mbs 13:tma-unsync 14:mbu-4st).
   ;; mbu-4st lattice: 0=clean, 1=arrived(need cluster.wait), 2=fenced(need arrive+wait), 3=init(need fence+arrive+wait).
@@ -1211,7 +1225,8 @@
     (let ((u (nth 0 st)) (cur (nth 1 st)) (gs (nth 2 st)) (tu (nth 3 st)) (tcur (nth 4 st))
           (trgs (nth 5 st)) (tcgs (nth 6 st)) (dirty (nth 7 st)) (am (nth 8 st)) (shp (nth 9 st))
           (tlds (nth 10 st)) (wp (nth 11 st)) (rdy (nth 12 st)) (tus (nth 13 st)) (mbu (nth 14 st))
-          (wn (extract-int-arg body nil)) (w (extract-int-arg body t)))
+          (wn (if (isa/str-in-p "wait_group" mods) (extract-int-arg body nil) -1))
+          (w (if (and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca"))) (extract-int-arg body t) -1)))
       (cond
         ((equal op "cp.async.commit_group")
          (let ((gs1 (grps-push (if (fx> u 0) cur (empty-grp)) gs)))
@@ -1469,6 +1484,7 @@
                          (cabi-async-wl cfg (nth 0 ns) (nth 1 ns) (nth 2 ns) (nth 3 ns) rpo (fx- fuel 1) rinfo))))))))))
   ;; Builds basic blocks and label map for one .entry body while validating ALL instructions' opcodes,
   ;; category-specific modifiers, operand counts/widths, feature floors, and unmodeled cp.async variants.
+  ;; @opt-hot
   (def- build-cfg-blocks ((items (list any)) (v i64) (tgt str) (sm i64) (mset any) (reqntid i64) (rtypes any) (bid i64)
                          (cur (list any)) (blks any) (lmap any) (has-lbl bool)) -> (pair sym any)
     (if (null items)
@@ -1704,6 +1720,7 @@
         (and (dir-match-p line ".visible")
              (dir-match-p (isa/trim-s (sub line 8 (len line))) ".entry"))))
   ;; Scans all stripped PTX lines to validate module headers, zero .local, braces, and collect per-.entry items.
+  ;; @opt-hot
   (def- scan-ptx ((lines (list str)) (st PtxHdr) (allow-legacy bool)) -> (pair sym any)
     (if (null lines) (cons 'ok st)
       (let* ((line (car lines)) (d (ptxhdr-depth st)) (hr (ptx-header line st allow-legacy))
@@ -1738,6 +1755,7 @@
   ;; Normalizes 1D/2D .maxntid/.reqntid directives to 3D for ml.ptx_parse and drops optional perf hints.
   (def- ptx-parse-view ((lines (list str)) (acc (list str))) -> (list str)
     (cond ((null lines) (reverse acc))
+          ((not (fx= (byte (car lines) 0) 46)) (ptx-parse-view (cdr lines) (cons (car lines) acc)))
           ((or (dir-match-p (car lines) ".minnctapersm") (dir-match-p (car lines) ".maxnreg")
                (dir-match-p (car lines) ".maxclusterrank") (dir-match-p (car lines) ".reqnctapercluster"))
            (ptx-parse-view (cdr lines) acc))
@@ -1817,7 +1835,7 @@
         (if (eq (car pr) 'ok) (parse-entries-loop base-hdr emap (cdr ents)) pr))))
   ;; Shared implementation for Oracle 2 structural + mode-selected CFG worklist + O(N) per-entry ml.ptx_parse verification.
   (def- verify-lowered-ptx-core ((ptx-text str) (strict-proxy bool) (wl-mode sym)) -> (pair sym any)
-    (if (or (not (stringp ptx-text)) (fx= (len ptx-text) 0) (has-nul-p ptx-text 0 (len ptx-text)))
+    (if (or (not (stringp ptx-text)) (fx= (len ptx-text) 0) (fx>= (bytes-find-byte ptx-text 0 0) 0))
       (cons 'err "Oracle 2: empty PTX text or embedded NUL byte")
       (let ((cr (strip-ptx-comments ptx-text)))
         (if (not (eq (car cr) 'ok)) cr

@@ -40,6 +40,7 @@
 
   ;; --- Codegen state and register/label allocators ---
 
+  ;; Register and label counters, bindings, and reversed lines for one kernel.
   (struct EmitState
     (n-p i64) (n-r i64) (n-ru i64) (n-rd i64) (n-rdu i64) (n-f i64) (n-fd i64) (n-rb i64) (n-rdb i64) (n-rhb i64)
     (n-rhu i64) (n-lbl i64) (checked bool) (warp-aligned bool) (err-reg str) (vars any) (slices any) (smems any)
@@ -91,6 +92,7 @@
       ((eq cls 'rhu) (emitstate-n-rhu st)) (t (emitstate-n-rdb st))))
 
   ;; Parses unsigned decimal digits in s[i..n-1] into a non-negative fixnum, or -1 if invalid.
+  ;; @opt-hot
   (def- parse-reg-num ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((c (byte s i)))
@@ -633,17 +635,23 @@
          (emit-line s1 (cat "st." space ".u16 [" addr "], " (car rh) ";"))))
       (t (emit-line st (cat "st." space "." (gir-to-ptx-ty ty) " [" addr "], " val ";")))))
 
-  ;; Emits a global memory access (load/store/atomic) with optional checked OOB guard and zero-on-OOB.
+  ;; Dispatch directly: stores have no destination, loads have an empty value register.
+  ;; Keep the address stride separate from the result width for widening u16 loads.
+  (def- global-inst ((ap (pair str EmitState)) (ty sym) (result-ty sym) (dst (? str)) (val str)) -> EmitState
+    (cond ((null dst) (emit-store-inst (cdr ap) "global" ty (car ap) val))
+          ((fx= (len val) 0) (emit-load-global-inst (cdr ap) ty result-ty dst (car ap)))
+          (t (emit-atomic-add-inst (cdr ap) ty dst (car ap) val))))
+
+  ;; Emit checked or unchecked global access without allocating a per-access closure.
   (def- emit-global-access ((st EmitState) (ty sym) (ptr-reg str) (len-reg str) (idx-reg str)
-                            (always-cvt bool) (zero-dst (? str))
-                            (body-fn (fn (EmitState str) EmitState))) -> EmitState
+                            (result-ty sym) (dst (? str)) (val str)) -> EmitState
     (if (not (emitstate-checked st))
-      (if (or always-cvt (fx= (ir/ty-bytes ty) 1))
-        (let* ((ruidx (alloc-reg st 'rdu))
-               (s1 (emit-line (cdr ruidx) (cat "cvt.u64.s64 " (car ruidx) ", " idx-reg ";")))
-               (ap (emit-global-addr s1 ptr-reg (car ruidx) ty)))
-          (funcall body-fn (cdr ap) (car ap)))
-        (let ((ap (emit-global-addr st ptr-reg idx-reg ty))) (funcall body-fn (cdr ap) (car ap))))
+      (let ((ap (if (or (and (not (null dst)) (fx> (len val) 0)) (fx= (ir/ty-bytes ty) 1))
+                  (let* ((ruidx (alloc-reg st 'rdu))
+                         (s1 (emit-line (cdr ruidx) (cat "cvt.u64.s64 " (car ruidx) ", " idx-reg ";"))))
+                    (emit-global-addr s1 ptr-reg (car ruidx) ty))
+                  (emit-global-addr st ptr-reg idx-reg ty))))
+        (global-inst ap ty result-ty dst val))
       (let* ((ruidx (alloc-reg st 'rdu))
              (s1 (emit-line (cdr ruidx) (cat "cvt.u64.s64 " (car ruidx) ", " idx-reg ";")))
              (pneg (alloc-reg s1 'p)) (pge (alloc-reg (cdr pneg) 'p)) (poob (alloc-reg (cdr pge) 'p))
@@ -652,24 +660,27 @@
              (t2 (emit-line t1 (cat "setp.ge.u64 " (car pge) ", " (car ruidx) ", " len-reg ";")))
              (t3 (emit-line t2 (cat "or.pred " (car poob) ", " (car pneg) ", " (car pge) ";")))
              (t4 (emit-line t3 (cat "@" (car poob) " bra " (car loob) ";")))
-             (ap (emit-global-addr t4 ptr-reg (car ruidx) ty)) (t5 (funcall body-fn (cdr ap) (car ap)))
+             (ap (emit-global-addr t4 ptr-reg (car ruidx) ty)) (t5 (global-inst ap ty result-ty dst val))
              (t6 (emit-line t5 (cat "bra " (car ldone) ";"))) (t7 (emit-fault-flag (emit-label t6 (car loob))))
-             (t8 (if (null zero-dst) t7 (emit-zero-into t7 ty zero-dst))))
+             (t8 (if (or (null dst) (not (eq ty result-ty))) t7 (emit-zero-into t7 ty dst))))
         (emit-label t8 (car ldone)))))
 
+  ;; Emit a shared load or store at the computed address without capturing registers.
+  (def- shared-inst ((ap (pair str EmitState)) (ty sym) (dst (? str)) (val str)) -> EmitState
+    (if (null dst) (emit-store-inst (cdr ap) "shared" ty (car ap) val) (emit-load-inst (cdr ap) "shared" ty dst (car ap))))
+
   ;; Emits a shared memory access (load/store) with optional checked OOB guard and zero-on-OOB.
-  (def- emit-shared-access ((st EmitState) (aname str) (ty sym) (cnt i64) (idx-reg str) (zero-dst (? str))
-                            (body-fn (fn (EmitState str) EmitState))) -> EmitState
+  (def- emit-shared-access ((st EmitState) (aname str) (ty sym) (cnt i64) (idx-reg str) (dst (? str)) (val str)) -> EmitState
     (if (not (emitstate-checked st))
-      (let ((ap (emit-shared-addr st aname idx-reg ty))) (funcall body-fn (cdr ap) (car ap)))
+      (shared-inst (emit-shared-addr st aname idx-reg ty) ty dst val)
       (let* ((ruidx (alloc-reg st 'ru)) (poob (alloc-reg (cdr ruidx) 'p))
              (loob (alloc-lbl (cdr poob))) (ldone (alloc-lbl (cdr loob)))
              (t1 (emit-line (cdr ldone) (cat "cvt.u32.s32 " (car ruidx) ", " idx-reg ";")))
              (t2 (emit-line t1 (cat "setp.ge.u32 " (car poob) ", " (car ruidx) ", " (str cnt) ";")))
              (t3 (emit-line t2 (cat "@" (car poob) " bra " (car loob) ";")))
-             (ap (emit-shared-addr t3 aname idx-reg ty)) (t4 (funcall body-fn (cdr ap) (car ap)))
+             (ap (emit-shared-addr t3 aname idx-reg ty)) (t4 (shared-inst ap ty dst val))
              (t5 (emit-line t4 (cat "bra " (car ldone) ";"))) (t6 (emit-fault-flag (emit-label t5 (car loob))))
-             (t7 (if (null zero-dst) t6 (emit-zero-into t6 ty zero-dst))))
+             (t7 (if (null dst) t6 (emit-zero-into t6 ty dst))))
         (emit-label t7 (car ldone)))))
 
   ;; Emits shfl.sync.<mode>.b32 of src into a fresh ty register; 64-bit values move as two exact 32-bit halves.
@@ -700,16 +711,14 @@
       (if (null sinfo) (cons 'err (cat "unknown slice in load-global: " sname))
         (let* ((rd (alloc-ty st ty)) (dst (car rd)) (ety (car sinfo)) (u16 (and (eq ety 'u16) (eq ty 'u32)))
                (s0 (if (and u16 (emitstate-checked st)) (emit-zero-into (cdr rd) ty dst) (cdr rd))))
-          (cons 'ok (cons dst (emit-global-access s0 (if u16 ety ty) (nth 1 sinfo) (nth 2 sinfo) idx-reg nil (if u16 nil dst)
-                                                  (lambda (s addr) (emit-load-global-inst s ety ty dst addr)))))))))
+          (cons 'ok (cons dst (emit-global-access s0 (if u16 ety ty) (nth 1 sinfo) (nth 2 sinfo) idx-reg ty dst "")))))))
 
   ;; Emits PTX for shared memory load with optional checked OOB handling.
   (def- emit-load-shared ((st EmitState) (ty sym) (aname str) (idx-reg str)) -> (pair sym any)
     (let ((sinfo (map-get-or (emitstate-smems st) aname nil)))
       (if (null sinfo) (cons 'err (cat "unknown shared array in load-shared: " aname))
         (let* ((rd (alloc-ty st ty)) (dst (car rd)))
-          (cons 'ok (cons dst (emit-shared-access (cdr rd) aname ty (cdr sinfo) idx-reg dst
-                                                  (lambda (s addr) (emit-load-inst s "shared" ty dst addr)))))))))
+          (cons 'ok (cons dst (emit-shared-access (cdr rd) aname ty (cdr sinfo) idx-reg dst "")))))))
 
   ;; Emits a global atomic-add instruction, lowering i64 via u64 since PTX lacks atom.add.s64.
   (def- emit-atomic-add-inst ((st EmitState) (ty sym) (dst str) (addr str) (val-reg str)) -> EmitState
@@ -726,8 +735,7 @@
     (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
       (if (null sinfo) (cons 'err (cat "unknown slice in atomic-add: " sname))
         (let* ((rd (alloc-ty st ty)) (dst (car rd)))
-          (cons 'ok (cons dst (emit-global-access (cdr rd) ty (nth 1 sinfo) (nth 2 sinfo) idx-reg t dst
-                                                  (lambda (s addr) (emit-atomic-add-inst s ty dst addr val-reg)))))))))
+          (cons 'ok (cons dst (emit-global-access (cdr rd) ty (nth 1 sinfo) (nth 2 sinfo) idx-reg ty dst val-reg)))))))
 
   ;; Sequence emit results left to right, returning the first error without evaluating later forms.
   (defmacro with-emitted (bindings body)
@@ -1019,15 +1027,13 @@
     (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
       (if (null sinfo) (cons 'err (cat "unknown slice in store-global: " sname))
         (let ((ty (car sinfo)))
-          (cons 'ok (emit-global-access st ty (nth 1 sinfo) (nth 2 sinfo) idx-reg nil nil
-                                        (lambda (s addr) (emit-store-inst s "global" ty addr val-reg))))))))
+          (cons 'ok (emit-global-access st ty (nth 1 sinfo) (nth 2 sinfo) idx-reg ty nil val-reg))))))
 
   ;; Emits PTX for shared memory store statement with optional checked OOB handling.
   (def- emit-store-shared ((st EmitState) (aname str) (ty sym) (idx-reg str) (val-reg str)) -> (pair sym any)
     (let ((sinfo (map-get-or (emitstate-smems st) aname nil)))
       (if (null sinfo) (cons 'err (cat "unknown shared array in store-shared: " aname))
-        (cons 'ok (emit-shared-access st aname ty (cdr sinfo) idx-reg nil
-                                      (lambda (s addr) (emit-store-inst s "shared" ty addr val-reg)))))))
+        (cons 'ok (emit-shared-access st aname ty (cdr sinfo) idx-reg nil val-reg)))))
 
   ;; Emits PTX for async 4-byte global-to-shared copy (cp.async.ca.shared.global) with optional checked OOB.
   (def- emit-cp-async ((st EmitState) (aname str) (ty sym) (sidx-reg str) (sname str) (gidx-reg str)) -> (pair sym any)
@@ -1226,6 +1232,7 @@
         (t (cons 'err (cat "unsupported statement tag: " (str tag)))))))
 
   ;; Emits PTX for a sequence of GIR statements.
+  ;; @opt-hot
   (def- emit-stmts ((st EmitState) (ss (list any))) -> (pair sym any)
     (if (null ss) (cons 'ok st)
       (let ((r (emit-stmt st (car ss)))) (if (eq (car r) 'err) r (emit-stmts (cdr r) (cdr ss))))))
@@ -1273,6 +1280,7 @@
     (if (null es) acc (collect-exprs-lens (cdr es) (collect-expr-lens (car es) acc))))
 
   ;; Collects slice names referenced by e-slice-len across a statement list into map-set acc.
+  ;; @opt-hot
   (def- collect-stmts-lens ((ss (list any)) (acc any)) -> any
     (if (null ss) acc
       (let* ((s (car ss))
@@ -1292,6 +1300,7 @@
         (collect-stmts-lens (cdr ss) acc1))))
 
   ;; Emits prologue parameter loads for all kernel params and optional _err_flag, eliding dead _len loads.
+  ;; @opt-hot
   (def- emit-prologue-params ((st EmitState) (ps (list ir/GirParam)) (used-lens any)) -> EmitState
     (if (null ps)
       (if (emitstate-checked st)
@@ -1405,7 +1414,7 @@
                            (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k)) (bsz (fx* (fx* bx by) bz))
                            (warp-ok (and (fx> bsz 0) (fx= (fxand bsz 31) 0)))
                            (smem-map (build-smem-map (ir/girkernel-smem k) (map)))
-                           (used-lens (if (ir/girkernel-checked k)
+                           (used-lens (if (or (ir/girkernel-checked k) (null (ir/girkernel-params k)))
                                         (map) (collect-stmts-lens (ir/girkernel-body k) (map))))
                            (st0 (init-state (ir/girkernel-checked k) warp-ok smem-map))
                            (st1 (emit-prologue-params st0 (ir/girkernel-params k) used-lens))
