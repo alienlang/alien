@@ -1185,6 +1185,112 @@
       (values (tensor-pure-vec x) 0)
       (values (ensure-pure-contiguous-vec x) 1)))
 
+  ;; Vectorized flat f32-vec binary ops (16-wide AVX-512 / 8-wide AVX2; exact binary32 single-rounding parity).
+  (def- bin-f32-vv-add ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vv-add a b (fx+ i 1) n (f32-vec-set dst i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))))))
+  (def- bin-f32-vv-sub ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vv-sub a b (fx+ i 1) n (f32-vec-set dst i (f64- (f32-vec-ref a i) (f32-vec-ref b i))))))
+  (def- bin-f32-vv-mul ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vv-mul a b (fx+ i 1) n (f32-vec-set dst i (f64* (f32-vec-ref a i) (f32-vec-ref b i))))))
+  (def- bin-f32-vv-div ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vv-div a b (fx+ i 1) n (f32-vec-set dst i (f64/ (f32-vec-ref a i) (f32-vec-ref b i))))))
+  (def- bin-f32-vs-add ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vs-add a s (fx+ i 1) n (f32-vec-set dst i (f64+ (f32-vec-ref a i) s)))))
+  (def- bin-f32-vs-sub ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vs-sub a s (fx+ i 1) n (f32-vec-set dst i (f64- (f32-vec-ref a i) s)))))
+  (def- bin-f32-sv-sub ((s f64) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-sv-sub s b (fx+ i 1) n (f32-vec-set dst i (f64- s (f32-vec-ref b i))))))
+  (def- bin-f32-vs-mul ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vs-mul a s (fx+ i 1) n (f32-vec-set dst i (f64* (f32-vec-ref a i) s)))))
+  (def- bin-f32-vs-div ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-vs-div a s (fx+ i 1) n (f32-vec-set dst i (f64/ (f32-vec-ref a i) s)))))
+  (def- bin-f32-sv-div ((s f64) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (bin-f32-sv-div s b (fx+ i 1) n (f32-vec-set dst i (f64/ s (f32-vec-ref b i))))))
+
+  ;; Vectorized flat f64-vec binary ops (8-wide AVX-512 / 4-wide AVX2).
+  (def- bin-f64-vv-add ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vv-add a b (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))))))
+  (def- bin-f64-vv-sub ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vv-sub a b (fx+ i 1) n (f64-vec-set dst i (f64- (f64-vec-ref a i) (f64-vec-ref b i))))))
+  (def- bin-f64-vv-mul ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vv-mul a b (fx+ i 1) n (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+  (def- bin-f64-vv-div ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vv-div a b (fx+ i 1) n (f64-vec-set dst i (f64/ (f64-vec-ref a i) (f64-vec-ref b i))))))
+  (def- bin-f64-vs-add ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vs-add a s (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref a i) s)))))
+  (def- bin-f64-vs-sub ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vs-sub a s (fx+ i 1) n (f64-vec-set dst i (f64- (f64-vec-ref a i) s)))))
+  (def- bin-f64-sv-sub ((s f64) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-sv-sub s b (fx+ i 1) n (f64-vec-set dst i (f64- s (f64-vec-ref b i))))))
+  (def- bin-f64-vs-mul ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vs-mul a s (fx+ i 1) n (f64-vec-set dst i (f64* (f64-vec-ref a i) s)))))
+  (def- bin-f64-vs-div ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-vs-div a s (fx+ i 1) n (f64-vec-set dst i (f64/ (f64-vec-ref a i) s)))))
+  (def- bin-f64-sv-div ((s f64) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (bin-f64-sv-div s b (fx+ i 1) n (f64-vec-set dst i (f64/ s (f64-vec-ref b i))))))
+
+  ;; Vectorized flat f32-vec / f64-vec sqrt (16-wide / 8-wide AVX-512 vsqrtps/vsqrtpd, 0 ULP diff).
+  (def- un-f32-sqrt ((a f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (un-f32-sqrt a (fx+ i 1) n (f32-vec-set dst i (f64sqrt (f32-vec-ref a i))))))
+  (def- un-f64-sqrt ((a f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (un-f64-sqrt a (fx+ i 1) n (f64-vec-set dst i (f64sqrt (f64-vec-ref a i))))))
+
+  ;; Dispatches fast SIMD binary add/sub/mul/div over flat f32-vec operands (returns nil when fallback needed).
+  (def- try-binary-f32 ((op sym) (apv f32-vec) (bpv f32-vec) (ast i64) (bst i64) (n i64)) -> any
+    (cond
+      ((and (fx= ast 1) (fx= bst 1))
+       (case op
+         (add (bin-f32-vv-add apv bpv 0 n (f32-vec-make n 0.0)))
+         (sub (bin-f32-vv-sub apv bpv 0 n (f32-vec-make n 0.0)))
+         (mul (bin-f32-vv-mul apv bpv 0 n (f32-vec-make n 0.0)))
+         (div (bin-f32-vv-div apv bpv 0 n (f32-vec-make n 0.0)))
+         (else nil)))
+      ((and (fx= ast 1) (fx= bst 0))
+       (let ((s (f32-vec-ref bpv 0)))
+         (case op
+           (add (bin-f32-vs-add apv s 0 n (f32-vec-make n 0.0)))
+           (sub (bin-f32-vs-sub apv s 0 n (f32-vec-make n 0.0)))
+           (mul (bin-f32-vs-mul apv s 0 n (f32-vec-make n 0.0)))
+           (div (bin-f32-vs-div apv s 0 n (f32-vec-make n 0.0)))
+           (else nil))))
+      ((and (fx= ast 0) (fx= bst 1))
+       (let ((s (f32-vec-ref apv 0)))
+         (case op
+           (add (bin-f32-vs-add bpv s 0 n (f32-vec-make n 0.0)))
+           (sub (bin-f32-sv-sub s bpv 0 n (f32-vec-make n 0.0)))
+           (mul (bin-f32-vs-mul bpv s 0 n (f32-vec-make n 0.0)))
+           (div (bin-f32-sv-div s bpv 0 n (f32-vec-make n 0.0)))
+           (else nil))))
+      (t nil)))
+
+  ;; Dispatches fast SIMD binary add/sub/mul/div over flat f64-vec operands (returns nil when fallback needed).
+  (def- try-binary-f64 ((op sym) (apv f64-vec) (bpv f64-vec) (ast i64) (bst i64) (n i64)) -> any
+    (cond
+      ((and (fx= ast 1) (fx= bst 1))
+       (case op
+         (add (bin-f64-vv-add apv bpv 0 n (f64-vec-make n 0.0)))
+         (sub (bin-f64-vv-sub apv bpv 0 n (f64-vec-make n 0.0)))
+         (mul (bin-f64-vv-mul apv bpv 0 n (f64-vec-make n 0.0)))
+         (div (bin-f64-vv-div apv bpv 0 n (f64-vec-make n 0.0)))
+         (else nil)))
+      ((and (fx= ast 1) (fx= bst 0))
+       (let ((s (f64-vec-ref bpv 0)))
+         (case op
+           (add (bin-f64-vs-add apv s 0 n (f64-vec-make n 0.0)))
+           (sub (bin-f64-vs-sub apv s 0 n (f64-vec-make n 0.0)))
+           (mul (bin-f64-vs-mul apv s 0 n (f64-vec-make n 0.0)))
+           (div (bin-f64-vs-div apv s 0 n (f64-vec-make n 0.0)))
+           (else nil))))
+      ((and (fx= ast 0) (fx= bst 1))
+       (let ((s (f64-vec-ref apv 0)))
+         (case op
+           (add (bin-f64-vs-add bpv s 0 n (f64-vec-make n 0.0)))
+           (sub (bin-f64-sv-sub s bpv 0 n (f64-vec-make n 0.0)))
+           (mul (bin-f64-vs-mul bpv s 0 n (f64-vec-make n 0.0)))
+           (div (bin-f64-sv-div s bpv 0 n (f64-vec-make n 0.0)))
+           (else nil))))
+      (t nil)))
+
   ;; Evaluates a binary op elementwise into a pvec, keeping scalar broadcasts as stride-zero reads.
   (def- eval-binary-loop ((op sym) (in-dt sym) (out-dt sym) (apv any) (bpv any)
                           (ai i64) (bi i64) (ast i64) (bst i64) (left i64) (dst any)) -> any
@@ -1214,9 +1320,17 @@
   (def- pack-matmul-fill ((pv any) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (pack-matmul-fill pv (fx+ i 1) n (ten-f64v-set dst i (pvec-ref pv i) ""))))
 
-  ;; Copies a flat f32-vec operand into a pre-allocated affine !f64-vec (compact ascending BCE loop).
+  ;; Copies a flat f32-vec operand into a pre-allocated affine !f64-vec (4x unrolled ascending BCE loop).
   (def- pack-matmul-f32 ((v f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (pack-matmul-f32 v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !f64-vec) (f64-vec-set dst i (f32-vec-ref v i)))
+              ((d2 !f64-vec) (f64-vec-set d1 (fx+ i 1) (f32-vec-ref v (fx+ i 1))))
+              ((d3 !f64-vec) (f64-vec-set d2 (fx+ i 2) (f32-vec-ref v (fx+ i 2))))
+              ((d4 !f64-vec) (f64-vec-set d3 (fx+ i 3) (f32-vec-ref v (fx+ i 3)))))
+         (pack-matmul-f32 v (fx+ i 4) n d4)))
+      ((fx< i n) (pack-matmul-f32 v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i))))
+      (t dst)))
 
   ;; Non-acyclic packer converting a contiguous pure buffer (f64-vec, f32-vec, or pvec) into a flat f64-vec once per operand.
   (def- pack-matmul-input ((pv any) (tag str)) -> f64-vec
@@ -1363,48 +1477,67 @@
       (t (matmul-r2-k-loop apv bpv (fx+ a0 1) (fx+ a1 1) (fx+ bk n) (fx- left 1) n tc
                            (matmul-r2-axpy1 bpv bk (f64-vec-ref apv a0) (f64-vec-ref apv a1) 0 tc acc)))))
 
-  ;; Stores acc[soff..soff+cnt) directly into flat !f32-vec dst[doff..doff+cnt) (narrowing to f32 or exact bf16).
-  (def- matmul-store-f32 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (bf16-p bool) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j cnt) dst
-      (let* ((v (f64-vec-ref acc (fx+ soff j)))
-             (rv (if bf16-p (round-bf16-fast v) v)))
-        (matmul-store-f32 acc soff doff (fx+ j 1) cnt bf16-p (f32-vec-set dst (fx+ doff j) rv)))))
+  ;; Stores acc[soff..soff+cnt) directly into flat !f32-vec dst[doff..doff+cnt) (4x unrolled f32 narrowing).
+  (def- matmul-store-f32-only ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((s0 (fx+ soff j)) (d0 (fx+ doff j))
+              ((v1 !f32-vec) (f32-vec-set dst d0 (f64-vec-ref acc s0)))
+              ((v2 !f32-vec) (f32-vec-set v1 (fx+ d0 1) (f64-vec-ref acc (fx+ s0 1))))
+              ((v3 !f32-vec) (f32-vec-set v2 (fx+ d0 2) (f64-vec-ref acc (fx+ s0 2))))
+              ((v4 !f32-vec) (f32-vec-set v3 (fx+ d0 3) (f64-vec-ref acc (fx+ s0 3)))))
+         (matmul-store-f32-only acc soff doff (fx+ j 4) cnt v4)))
+      ((fx< j cnt) (matmul-store-f32-only acc soff doff (fx+ j 1) cnt (f32-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j)))))
+      (t dst)))
 
-  ;; Stores acc[soff..soff+cnt) directly into flat !f64-vec dst[doff..doff+cnt) (4-wide AVX2 memcpy).
+  ;; Stores acc[soff..soff+cnt) directly into flat !f32-vec dst[doff..doff+cnt) with exact bf16 rounding.
+  (def- matmul-store-bf16-only ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j cnt) dst
+      (matmul-store-bf16-only acc soff doff (fx+ j 1) cnt
+                              (f32-vec-set dst (fx+ doff j) (round-bf16-fast (f64-vec-ref acc (fx+ soff j)))))))
+
+  ;; Stores acc[soff..soff+cnt) directly into flat !f64-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2 memcpy).
   (def- matmul-store-f64 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j cnt) dst
       (matmul-store-f64 acc soff doff (fx+ j 1) cnt (f64-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
 
-  ;; Unified 64-col tiled 2-row/1-row batch loop into flat !f32-vec dst (reuses ONE acc buffer across all rows/tiles!).
+  ;; Column-panel-outer (j0 outer, i inner) 64-col tiled 2-row/1-row batch loop into flat !f32-vec dst.
   (def- matmul-batch-f32-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
-                               (bf16-p bool) (b i64) (nb i64) (i i64) (j0 i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
+                               (bf16-p bool) (b i64) (nb i64) (j0 i64) (i i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
                                (acc !f64-vec) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx>= b nb) dst)
-      ((fx>= i m)
-       (let ((b1 (fx+ b 1)))
-         (if (fx>= b1 nb) dst
-           (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b1 nb 0 0 m
-                                  (linear-to-offset-loop b1 bsh-rev ast-rev 0)
-                                  (linear-to-offset-loop b1 bsh-rev bst-rev 0) k n acc dst))))
+      ((fx>= j0 n)
+       (if (fx= (fxand m 1) 1)
+         (let* ((last (fx- m 1)) (ar (fx+ ab (fx* last k))) (doff (fx* (fx+ (fx* b m) last) n))
+                ((acc0 !f64-vec) (matmul-zero-acc acc 0 n))
+                ((acc1 !f64-vec) (matmul-row-k-loop apv bpv ar bb k n acc0))
+                ((d1 !f32-vec) (if bf16-p (matmul-store-bf16-only acc1 0 doff 0 n dst)
+                                 (matmul-store-f32-only acc1 0 doff 0 n dst)))
+                (b1 (fx+ b 1)))
+           (if (fx>= b1 nb) d1
+             (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b1 nb 0 0 m
+                                    (linear-to-offset-loop b1 bsh-rev ast-rev 0)
+                                    (linear-to-offset-loop b1 bsh-rev bst-rev 0) k n acc1 d1)))
+         (let ((b1 (fx+ b 1)))
+           (if (fx>= b1 nb) dst
+             (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b1 nb 0 0 m
+                                    (linear-to-offset-loop b1 bsh-rev ast-rev 0)
+                                    (linear-to-offset-loop b1 bsh-rev bst-rev 0) k n acc dst)))))
       ((fx<= (fx+ i 2) m)
-       (if (fx>= j0 n)
-         (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb (fx+ i 2) 0 m ab bb k n acc dst)
-         (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
-                (a0 (fx+ ab (fx* i k))) (c0 (fx* (fx+ (fx* b m) i) n))
-                ((acc0 !f64-vec) (matmul-zero-acc (matmul-zero-acc acc 0 tc) 64 (fx+ 64 tc)))
-                ((acc1 !f64-vec) (matmul-r2-k-loop apv bpv a0 (fx+ a0 k) (fx+ bb j0) k n tc acc0))
-                ((d1 !f32-vec) (matmul-store-f32 acc1 0 (fx+ c0 j0) 0 tc bf16-p dst))
-                ((d2 !f32-vec) (matmul-store-f32 acc1 64 (fx+ (fx+ c0 n) j0) 0 tc bf16-p d1)))
-           (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb i (fx+ j0 64) m ab bb k n acc1 d2))))
-      (t
-       (let* ((ar (fx+ ab (fx* i k)))
-              ((acc0 !f64-vec) (matmul-zero-acc acc 0 n))
-              ((acc1 !f64-vec) (matmul-row-k-loop apv bpv ar bb k n acc0))
-              ((dst1 !f32-vec) (matmul-store-f32 acc1 0 (fx* (fx+ (fx* b m) i) n) 0 n bf16-p dst)))
-         (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb (fx+ i 1) 0 m ab bb k n acc1 dst1)))))
+       (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
+              (a0 (fx+ ab (fx* i k))) (c0 (fx* (fx+ (fx* b m) i) n))
+              ((acc0 !f64-vec) (matmul-zero-acc (matmul-zero-acc acc 0 tc) 64 (fx+ 64 tc)))
+              ((acc1 !f64-vec) (matmul-r2-k-loop apv bpv a0 (fx+ a0 k) (fx+ bb j0) k n tc acc0))
+              ((d1 !f32-vec) (if bf16-p
+                               (matmul-store-bf16-only acc1 64 (fx+ (fx+ c0 n) j0) 0 tc
+                                                       (matmul-store-bf16-only acc1 0 (fx+ c0 j0) 0 tc dst))
+                               (matmul-store-f32-only acc1 64 (fx+ (fx+ c0 n) j0) 0 tc
+                                                      (matmul-store-f32-only acc1 0 (fx+ c0 j0) 0 tc dst)))))
+         (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb j0 (fx+ i 2) m ab bb k n acc1 d1)))
+      (t (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb (fx+ j0 64) 0 m ab bb k n acc dst))))
 
-  ;; Unified 64-col tiled 2-row/1-row batch loop into flat !f64-vec dst (reuses ONE acc buffer across all rows/tiles!).
+  ;; Runs 64-col tiled 2-row/1-row batch loop directly into flat !f64-vec dst (zero pvec).
   (def- matmul-batch-f64-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                                (b i64) (nb i64) (i i64) (j0 i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
                                (acc !f64-vec) (dst !f64-vec)) -> f64-vec
@@ -1700,10 +1833,19 @@
       (eval-node-binary x ins op dt tag)
       (let* ((a (car ins))
              (b (cadr ins))
+             (in-dt (tensor-dtype a))
              (n (tensor-numel x)))
         (bind (apv ast) (binary-operand a n)
           (bind (bpv bst) (binary-operand b n)
-            (eval-binary-loop op (tensor-dtype a) dt apv bpv 0 0 ast bst n (empty-pv "")))))))
+            (let ((fast (cond
+                          ((not (and (eq in-dt dt) (fx<= n 33554432))) nil)
+                          ((and (eq dt 'f32) (f32-vecp apv) (f32-vecp bpv))
+                           (if (fx= n 0) (f32-vec-make 0 0.0) (try-binary-f32 op apv bpv ast bst n)))
+                          ((and (eq dt 'f64) (f64-vecp apv) (f64-vecp bpv))
+                           (if (fx= n 0) (f64-vec-make 0 0.0) (try-binary-f64 op apv bpv ast bst n)))
+                          (t nil))))
+              (if (not (null fast)) fast
+                (eval-binary-loop op in-dt dt apv bpv 0 0 ast bst n (empty-pv "")))))))))
 
   ;; Casts a contiguous pure-buf directly into a flat !f32-vec (for f32 or exact bf16 output).
   (def- eval-cast-f32v ((src any) (i i64) (n i64) (bf16-p bool) (dst !f32-vec)) -> f32-vec
@@ -1727,9 +1869,14 @@
       ((neg abs exp log sqrt rsqrt tanh sigmoid relu silu gelu sin cos cast)
        (let* ((pv (ensure-pure-contiguous-vec (car ins)))
               (n (kern/pure-buf-len pv)))
-         (if (and (eq op 'cast) (or (eq dt 'f32) (eq dt 'bf16)) (fx<= n 33554432))
-           (eval-cast-f32v pv 0 n (eq dt 'bf16) (f32-vec-make n 0.0))
-           (eval-unary-loop op dt pv 0 n (empty-pv "")))))
+         (cond
+           ((and (eq op 'sqrt) (eq dt 'f32) (f32-vecp pv) (fx<= n 33554432))
+            (un-f32-sqrt pv 0 n (f32-vec-make n 0.0)))
+           ((and (eq op 'sqrt) (eq dt 'f64) (f64-vecp pv) (fx<= n 33554432))
+            (un-f64-sqrt pv 0 n (f64-vec-make n 0.0)))
+           ((and (eq op 'cast) (or (eq dt 'f32) (eq dt 'bf16)) (fx<= n 33554432))
+            (eval-cast-f32v pv 0 n (eq dt 'bf16) (f32-vec-make n 0.0)))
+           (t (eval-unary-loop op dt pv 0 n (empty-pv ""))))))
       ((add sub mul div pow max min eq ne lt le gt ge) (eval-node-binary x ins op dt ""))
       (where
        (let ((cpv (ensure-pure-contiguous-vec (car ins))))
@@ -1801,9 +1948,7 @@
                                (let ((pvs (collect-pvecs-loop real-ins nil nil))
                                      (verb (car fused))
                                      (fargs (car (cddr fused))))
-                                 (if (symbolp verb)
-                                   (kern/eval-pure-fused-op verb pvs fargs)
-                                   (funcall verb pvs fargs)))))))
+                                 (funcall verb pvs fargs))))))
                  (eval-dag-loop rest (put memo key out))))))
           ((tensor-is-pure-p x) (eval-dag-loop rest (put memo key x)))
           ((tensor-is-symbolic-p x) (error "ml-eval-pure: cannot evaluate symbolic tensor"))

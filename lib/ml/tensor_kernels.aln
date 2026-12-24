@@ -16,7 +16,9 @@
           eval-dot-interact-bwd-pv eval-tbe-fwd-pv eval-ln-fwd-rows
           eval-pure-fused-op eval-fused-op-node eval-sdpa-pure-cb
           eval-ln-fwd-cb eval-ln-bwd-cb eval-eb-fwd-cb eval-eb-bwd-cb
-          eval-hstu-fwd-cb eval-hstu-bwd-cb eval-di-fwd-cb eval-di-bwd-cb eval-tbe-fwd-cb)
+          eval-hstu-fwd-cb eval-hstu-bwd-cb eval-di-fwd-cb eval-di-bwd-cb eval-tbe-fwd-cb
+          eval-softmax-fwd-cb eval-rmsnorm-fwd-cb eval-relu-cb eval-silu-cb
+          eval-unary-flat-cb eval-sum-cb eval-rmax-cb)
 
   ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
   (def- empty-pv ((tag str)) -> any
@@ -552,6 +554,31 @@
              (nv (f64+ (f64-vec-ref dst idx) (f64* alpha (f64-vec-ref src (fx+ src-off k))))))
         (hstu-axpy-f64v src src-off alpha dst-off (fx+ k 1) d (f64-vec-set dst idx nv)))))
 
+  ;; Computes 4 Q.K dot products for p in [q-off..end) into tmp[0..3] (4-wide AVX2 lv3, 2x fewer Q loads).
+  (def- hstu-dot4-f64v ((qv f64-vec) (kv f64-vec) (p i64) (end i64)
+                       (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= p end)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tmp 0 s0) 1 s1) 2 s2) 3 s3)
+      (let ((q0 (f64-vec-ref qv p)))
+        (hstu-dot4-f64v qv kv (fx+ p 1) end d0 d1 d2 d3
+                        (f64+ s0 (f64* q0 (f64-vec-ref kv (fx+ p d0))))
+                        (f64+ s1 (f64* q0 (f64-vec-ref kv (fx+ p d1))))
+                        (f64+ s2 (f64* q0 (f64-vec-ref kv (fx+ p d2))))
+                        (f64+ s3 (f64* q0 (f64-vec-ref kv (fx+ p d3)))) tmp))))
+
+  ;; Accumulates a0*src[s0+k] + a1*src[s1+k] + a2*src[s2+k] + a3*src[s3+k] in exact left-to-right order (8-wide AVX-512 / 4-wide AVX2).
+  (def- hstu-axpy4-f64v ((src f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                         (a0 f64) (a1 f64) (a2 f64) (a3 f64) (dst-off i64)
+                         (k i64) (d i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k d) dst
+      (let* ((idx (fx+ dst-off k))
+             (nv (f64+ (f64+ (f64+ (f64+ (f64-vec-ref dst idx) (f64* a0 (f64-vec-ref src (fx+ s0 k))))
+                                   (f64* a1 (f64-vec-ref src (fx+ s1 k))))
+                             (f64* a2 (f64-vec-ref src (fx+ s2 k))))
+                       (f64* a3 (f64-vec-ref src (fx+ s3 k))))))
+        (hstu-axpy4-f64v src s0 s1 s2 s3 a0 a1 a2 a3 dst-off (fx+ k 1) d (f64-vec-set dst idx nv)))))
+
   ;; Accumulates a0*src[s0+k] + a1*src[s1+k] in exact order into dst[dst-off+k] (4-wide AVX2, 2x fewer dst loads/stores).
   (def- hstu-axpy2-f64v ((src f64-vec) (s0 i64) (s1 i64) (a0 f64) (a1 f64) (dst-off i64)
                          (k i64) (d i64) (dst !f64-vec)) -> !f64-vec
@@ -578,12 +605,24 @@
            (s1v (if (f64-vecp bv) (f64+ s0v (f64-vec-ref bv (eval-hstu-bias-idx b-row-off i j max-s))) s0v)))
       (f64* (eval-hstu-silu-impl s1v "") nscale)))
 
-  ;; Inner key loop j in [0, j-end) for pure HSTU forward (2-key lv3 AVX2 dot + 2-key AVX2 axpy).
+  ;; Inner key loop j in [0, j-end) for pure HSTU forward (4-key lv3 AVX2 dot + 4-key 8-wide AVX-512 axpy).
   (def- hstu-fwd-j-f64v ((qv f64-vec) (kv f64-vec) (vv f64-vec) (bv any)
                          (q-off i64) (k-off i64) (k-stride i64) (d i64)
                          (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64)
                          (scale f64) (nscale f64) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
     (cond
+      ((fx<= (fx+ j 4) j-end)
+       (let* ((k1 (fx+ k-off k-stride)) (k2 (fx+ k1 k-stride)) (k3 (fx+ k2 k-stride))
+              ((t1 !f64-vec) (hstu-dot4-f64v qv kv q-off (fx+ q-off d)
+                                             (fx- k-off q-off) (fx- k1 q-off) (fx- k2 q-off) (fx- k3 q-off)
+                                             0.0 0.0 0.0 0.0 tmp))
+              (w0 (hstu-fwd-weight (f64-vec-ref t1 0) bv b-row-off i j max-s scale nscale))
+              (w1 (hstu-fwd-weight (f64-vec-ref t1 1) bv b-row-off i (fx+ j 1) max-s scale nscale))
+              (w2 (hstu-fwd-weight (f64-vec-ref t1 2) bv b-row-off i (fx+ j 2) max-s scale nscale))
+              (w3 (hstu-fwd-weight (f64-vec-ref t1 3) bv b-row-off i (fx+ j 3) max-s scale nscale))
+              ((dst1 !f64-vec) (hstu-axpy4-f64v vv k-off k1 k2 k3 w0 w1 w2 w3 q-off 0 d dst)))
+         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k3 k-stride) k-stride d
+                          i (fx+ j 4) j-end max-s b-row-off scale nscale t1 dst1)))
       ((fx<= (fx+ j 2) j-end)
        (let* ((k1 (fx+ k-off k-stride))
               ((t1 !f64-vec) (hstu-dot2-f64v qv kv qv kv q-off (fx+ q-off d) (fx- k-off q-off) (fx- k1 q-off) 0.0 0.0 tmp))
@@ -633,17 +672,17 @@
         (hstu-bwd-j-f64v dov qv kv vv bv q-off (fx+ k-off k-stride) k-stride d n-qkv
                          i (fx+ j 1) j-end max-s b-row-off scale nscale t1 dst3))))
 
-  ;; Unified (b, h, i) loop for pure HSTU forward and backward over pre-validated offsets (1 function instead of 2).
+  ;; Unified (b, h, i) loop for pure HSTU forward and backward over pre-validated offsets (threads 4-slot tmp per row).
   (def- hstu-bhi-f64v ((dov any) (qv f64-vec) (kv f64-vec) (vv f64-vec) (opv any) (bv any)
                       (b i64) (bsz i64) (h i64) (nh i64) (d i64) (n-qkv i64)
                       (i i64) (lb i64) (k0 i64) (q-off i64) (b-row-off i64) (nscale f64)
                       (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
-                      (causal-p bool) (dst !f64-vec)) -> !f64-vec
+                      (causal-p bool) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
     (cond
       ((fx>= b bsz) dst)
       ((fx>= h nh)
        (hstu-bhi-f64v dov qv kv vv opv bv (fx+ b 1) bsz 0 nh d n-qkv 0 -1 0 0 0 0.0
-                      max-s bias-h scale norm-mode causal-p dst))
+                      max-s bias-h scale norm-mode causal-p tmp dst))
       ((fx< lb 0)
        (let* ((s0 (pure-buf-ref opv b))
               (nlb (fx- (pure-buf-ref opv (fx+ b 1)) s0))
@@ -652,14 +691,13 @@
               (bro (if (null bv) 0 (eval-hstu-bias-row-off bias-h b h nh max-s (fx- (fx* 2 max-s) 1))))
               (nk0 (fx* (fx+ (fx* s0 nh) h) d)))
          (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv 0 nlb nk0 nk0 bro nsc
-                        max-s bias-h scale norm-mode causal-p dst)))
+                        max-s bias-h scale norm-mode causal-p tmp dst)))
       ((fx>= i lb)
        (hstu-bhi-f64v dov qv kv vv opv bv b bsz (fx+ h 1) nh d n-qkv 0 -1 0 0 0 0.0
-                      max-s bias-h scale norm-mode causal-p dst))
+                      max-s bias-h scale norm-mode causal-p tmp dst))
       (t
        (let* ((k-stride (fx* nh d))
               (j-end (if causal-p (fx+ i 1) lb))
-              ((tmp !f64-vec) (f64-vec-make 4 0.0))
               ((dst1 !f64-vec)
                (if (f64-vecp dov)
                  (hstu-bwd-j-f64v dov qv kv vv bv q-off k0 k-stride d n-qkv i 0 j-end
@@ -667,7 +705,7 @@
                  (hstu-fwd-j-f64v qv kv vv bv q-off k0 k-stride d i 0 j-end
                                   max-s b-row-off scale nscale tmp dst))))
          (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv (fx+ i 1) lb k0 (fx+ q-off k-stride) b-row-off nscale
-                        max-s bias-h scale norm-mode causal-p dst1)))))
+                        max-s bias-h scale norm-mode causal-p (f64-vec-make 4 0.0) dst1)))))
 
   ;; Validates seq_offsets endpoints (when check-ends) and all spans before packing Q/K/V/dO/bias.
   (def- hstu-chk-off ((opv any) (b i64) (bsz i64) (total-l i64) (max-s i64)
@@ -706,7 +744,7 @@
              (bv (if (null bpv) nil (pvec->f64-vec bpv)))
              ((init !f64-vec) (if (null dst) (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
              (out1 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv 0 -1 0 0 0 0.0
-                                  max-s bias-h scale norm-mode causal-p init)))
+                                  max-s bias-h scale norm-mode causal-p (f64-vec-make 4 0.0) init)))
         (if out-f32
           (pack-f64-slice out1 0 0 n-out (f32-vec-make n-out 0.0))
           (f64-vec->pvec-loop out1 0 n-out 1.0 round-f32 (empty-pv ""))))))
@@ -1175,33 +1213,16 @@
         (sm-row-max-f32v xv base (fx+ j 1) d
                          (cond ((not (f64= mx mx)) mx) ((not (f64= v v)) v) ((f64> v mx) v) (t mx))))))
 
-  ;; In-place softmax over sc[0..lim): exponentiates, sums, and divides by f32(sum) (zero aliasing).
-  (def- sdpa-sm-inplace ((sc !f32-vec) (mx f64) (j i64) (lim i64) (acc f64)) -> !f32-vec
-    (if (fx>= j lim)
-      (sm-row-div-f32v 0 (f32-round acc) 0 lim sc)
-      (let ((ej (f32-round (mp/exp (f32-round (f64- (f32-vec-ref sc j) mx))))))
-        (sdpa-sm-inplace (f32-vec-set sc j ej) mx (fx+ j 1) lim (f64+ acc ej)))))
+  ;; In-place softmax over sc[0..lim) using inline exp-fast-from 2x-unrolled kernel in ml.math_pure (0 ULP diff).
+  (def- sdpa-sm-inplace ((sc !f32-vec) (mx f64) (lim i64)) -> !f32-vec
+    (mp/softmax-inplace-f32v sc mx lim))
 
-  ;; Divides dst[base..base+d) by binary32 row sum in place (ascending direct f32-vec-set, 8-wide AVX2 v8f32).
-  (def- sm-row-div-f32v ((base i64) (denom f64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j d) dst
-      (let ((idx (fx+ base j)))
-        (sm-row-div-f32v base denom (fx+ j 1) d (f32-vec-set dst idx (f64/ (f32-vec-ref dst idx) denom))))))
-
-  ;; Phase 0 of fused softmax: writes exp(x - mx) into dst[base..base+d) and then divides by f32(sum).
-  (def- sm-row-exp-f32v ((xv f32-vec) (base i64) (mx f64) (j i64) (d i64) (acc f64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j d)
-      (sm-row-div-f32v base (f32-round acc) 0 d dst)
-      (let* ((idx (fx+ base j))
-             (ej (f32-round (mp/exp (f32-round (f64- (f32-vec-ref xv idx) mx))))))
-        (sm-row-exp-f32v xv base mx (fx+ j 1) d (f64+ acc ej) (f32-vec-set dst idx ej)))))
-
-  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (f32 input normalized to binary32).
+  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted exp-tab, 0 ULP diff).
   (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= r m) dst
       (let* ((base (fx* r d))
              (mx (sm-row-max-f32v xv base 1 d (f32-vec-ref xv base)))
-             ((dst1 !f32-vec) (sm-row-exp-f32v xv base mx 0 d 0.0 dst)))
+             ((dst1 !f32-vec) (mp/softmax-row-f32v xv base mx d dst)))
         (sm-rows-f32v xv (fx+ r 1) m d dst1))))
 
   ;; Computes 2 Q.K dot products for p in [q-off..end) directly into sc[j..j+1] (4-wide AVX2 lv3, zero fallbacks).
@@ -1238,10 +1259,17 @@
   (def- f32v-fill-range ((dst !f32-vec) (j i64) (n i64) (val f64)) -> !f32-vec
     (if (fx>= j n) dst (f32v-fill-range (f32-vec-set dst j val) (fx+ j 1) n val)))
 
-  ;; Accumulates probs[0..p-lim) @ V[v-base..] into acc[0..dv) reusing 4-wide AVX2 hstu-axpy2-f64v.
+  ;; Accumulates probs[0..p-lim) @ V[v-base..] into acc[0..dv) using 4-key 8-wide AVX-512 hstu-axpy4-f64v.
   (def- sdpa-pv-accum ((probs &f32-vec) (v64 f64-vec) (v-base i64) (j i64) (p-lim i64)
                        (dv i64) (acc !f64-vec)) -> !f64-vec
     (cond
+      ((fx<= (fx+ j 4) p-lim)
+       (let* ((v0 (fx+ v-base (fx* j dv))) (v1 (fx+ v0 dv)) (v2 (fx+ v1 dv))
+              ((a1 !f64-vec) (hstu-axpy4-f64v v64 v0 v1 v2 (fx+ v2 dv)
+                                              (f32-vec-ref probs j) (f32-vec-ref probs (fx+ j 1))
+                                              (f32-vec-ref probs (fx+ j 2)) (f32-vec-ref probs (fx+ j 3))
+                                              0 0 dv acc)))
+         (sdpa-pv-accum probs v64 v-base (fx+ j 4) p-lim dv a1)))
       ((fx<= (fx+ j 2) p-lim)
        (let* ((v0 (fx+ v-base (fx* j dv)))
               ((a1 !f64-vec) (hstu-axpy2-f64v v64 v0 (fx+ v0 dv)
@@ -1282,7 +1310,7 @@
                   ((sc2 !f32-vec)
                    (if bad-mx
                      (f32v-fill-range sc1 0 sk (f64/ 0.0 0.0))
-                     (let (((s0 !f32-vec) (sdpa-sm-inplace sc1 mx 0 lim 0.0)))
+                     (let (((s0 !f32-vec) (sdpa-sm-inplace sc1 mx lim)))
                        (if (and (fx< lim sk) (not v-finite)) (f32v-fill-range s0 lim sk 0.0) s0))))
                   (p-lim (if (or bad-mx (not v-finite)) sk lim))
                   ((a0 !f64-vec) (f64v-zero acc 0 dv))
@@ -1307,6 +1335,254 @@
                (n-out (fx* (fx* bh-cnt sq) dv)))
           (sdpa-bh-rows qv kv v64 0 bh-cnt 0 sq sk d dv causal-p scale32 zero-neginf v-finite
                         (f32-vec-make sk 0.0) (f64-vec-make dv 0.0) (f32-vec-make n-out 0.0))))))
+
+  ;; DCE-friendly Softmax forward callback attached by ml.ops (0 Wasm32 bytes when unused).
+  (def eval-softmax-fwd-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((m (car args)) (d (cadr args)))
+      (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
+        (sm-rows-f32v (pure-buf->f32-vec (car pvs)) 0 m d (f32-vec-make (fx* m d) 0.0)))))
+
+  ;; DCE-friendly RMSNorm forward callback attached by ml.ops (0 Wasm32 bytes when unused).
+  (def eval-rmsnorm-fwd-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((m (car args)) (d (cadr args)))
+      (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
+        (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))))
+
+  ;; Vectorized 8-wide AVX2 flat f32-vec ReLU (exact NaN propagation & -0.0 -> +0.0 parity).
+  (def- relu-f32v-go ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (let ((x (f32-vec-ref src i)))
+        (relu-f32v-go src (fx+ i 1) n (f32-vec-set dst i (if (f64> x 0.0) x (if (f64= x x) 0.0 x)))))))
+
+  ;; Vectorized 4-wide AVX2 flat f64-vec ReLU (exact NaN propagation & -0.0 -> +0.0 parity).
+  (def- relu-f64v-go ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (let ((x (f64-vec-ref src i)))
+        (relu-f64v-go src (fx+ i 1) n (f64-vec-set dst i (if (f64> x 0.0) x (if (f64= x x) 0.0 x)))))))
+
+  ;; DCE-friendly ReLU callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
+  (def eval-relu-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((pv (car pvs)) (dt (car args)))
+      (if (eq dt 'f32)
+        (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
+          (relu-f32v-go v 0 n (f32-vec-make n 0.0)))
+        (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
+          (relu-f64v-go v 0 n (f64-vec-make n 0.0))))))
+
+  ;; DCE-friendly SiLU callback attached by ml.ops for f32/f64 tensors (in-module math_pure loop, 0 Wasm32 bytes when unused).
+  (def eval-silu-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((pv (car pvs)) (dt (car args)))
+      (if (eq dt 'f32)
+        (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
+          (mp/silu-f32v-into v n (f32-vec-make n 0.0)))
+        (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
+          (mp/silu-f64v-into v n (f64-vec-make n 0.0))))))
+
+  ;; Flat f32-vec neg/abs/rsqrt/transcendental unary loop (zero pvec boxing).
+  (def- un-f32v-loop ((op sym) (src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (let* ((x (f32-vec-ref src i))
+             (r (case op
+                  (neg (num/f64-neg x))
+                  (abs (num/f64-abs x))
+                  (rsqrt (mp/rsqrt x))
+                  (exp (mp/exp x))
+                  (log (mp/log x))
+                  (tanh (mp/tanh x))
+                  (sigmoid (mp/sigmoid x))
+                  (gelu (mp/gelu-exact x))
+                  (sin (mp/sin x))
+                  (else (mp/cos x)))))
+        (un-f32v-loop op src (fx+ i 1) n (f32-vec-set dst i r)))))
+
+  ;; Flat f64-vec neg/abs/rsqrt/transcendental unary loop (zero pvec boxing).
+  (def- un-f64v-loop ((op sym) (src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (let* ((x (f64-vec-ref src i))
+             (r (case op
+                  (neg (num/f64-neg x))
+                  (abs (num/f64-abs x))
+                  (rsqrt (mp/rsqrt x))
+                  (exp (mp/exp x))
+                  (log (mp/log x))
+                  (tanh (mp/tanh x))
+                  (sigmoid (mp/sigmoid x))
+                  (gelu (mp/gelu-exact x))
+                  (sin (mp/sin x))
+                  (else (mp/cos x)))))
+        (un-f64v-loop op src (fx+ i 1) n (f64-vec-set dst i r)))))
+
+  ;; DCE-friendly flat unary callback for neg/abs/rsqrt/exp/log/tanh/sigmoid/gelu/sin/cos (0 Wasm32 bytes when unused).
+  (def eval-unary-flat-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((pv (car pvs)) (op (car args)) (dt (cadr args)))
+      (if (eq dt 'f32)
+        (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
+          (un-f32v-loop op v 0 n (f32-vec-make n 0.0)))
+        (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
+          (un-f64v-loop op v 0 n (f64-vec-make n 0.0))))))
+
+  ;; 4-row parallel AVX2 lv3 widened f64 sum over 4 consecutive f32-vec rows (0 ULP diff vs sequential f64+).
+  (def- sum4-f32v-lv3 ((xv f32-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j end)
+      (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
+      (sum4-f32v-lv3 xv (fx+ j 1) end d d2 d3
+                     (f64+ s0 (f32-vec-ref xv j)) (f64+ s1 (f32-vec-ref xv (fx+ j d)))
+                     (f64+ s2 (f32-vec-ref xv (fx+ j d2))) (f64+ s3 (f32-vec-ref xv (fx+ j d3)))
+                     dst oi)))
+
+  ;; 1-row sequential f64 sum over f32-vec row xv[j..end).
+  (def- sum1-f32v ((xv f32-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (sum1-f32v xv (fx+ j 1) end (f64+ acc (f32-vec-ref xv j)))))
+
+  ;; Last-axis (inner == 1) sum over f32-vec [outer, alen] using 4-row lv3 AVX2.
+  (def- sum-last-f32v ((xv f32-vec) (o i64) (outer i64) (alen i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx<= (fx+ o 4) outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f32v xv (fx+ o 4) outer alen
+                        (sum4-f32v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
+      ((fx< o outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f32v xv (fx+ o 1) outer alen (f32-vec-set dst o (sum1-f32v xv b (fx+ b alen) 0.0)))))
+      (t dst)))
+
+  ;; 4-row parallel AVX2 lv3 f64 sum over 4 consecutive f64-vec rows (0 ULP diff).
+  (def- sum4-f64v-lv3 ((xv f64-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f64-vec) (oi i64)) -> !f64-vec
+    (if (fx>= j end)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
+      (sum4-f64v-lv3 xv (fx+ j 1) end d d2 d3
+                     (f64+ s0 (f64-vec-ref xv j)) (f64+ s1 (f64-vec-ref xv (fx+ j d)))
+                     (f64+ s2 (f64-vec-ref xv (fx+ j d2))) (f64+ s3 (f64-vec-ref xv (fx+ j d3)))
+                     dst oi)))
+
+  ;; 1-row sequential f64 sum over f64-vec row xv[j..end).
+  (def- sum1-f64v ((xv f64-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (sum1-f64v xv (fx+ j 1) end (f64+ acc (f64-vec-ref xv j)))))
+
+  ;; Last-axis (inner == 1) sum over f64-vec [outer, alen] using 4-row lv3 AVX2.
+  (def- sum-last-f64v ((xv f64-vec) (o i64) (outer i64) (alen i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx<= (fx+ o 4) outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f64v xv (fx+ o 4) outer alen
+                        (sum4-f64v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
+      ((fx< o outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f64v xv (fx+ o 1) outer alen (f64-vec-set dst o (sum1-f64v xv b (fx+ b alen) 0.0)))))
+      (t dst)))
+
+  ;; Non-last-axis f64 sum: dst[db+c] += xv[sb+c] (8-wide AVX-512 / 4-wide AVX2).
+  (def- sum-inner-add-f64 ((xv f64-vec) (sb i64) (db i64) (c i64) (inner i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= c inner) dst
+      (let ((di (fx+ db c)))
+        (sum-inner-add-f64 xv sb db (fx+ c 1) inner (f64-vec-set dst di (f64+ (f64-vec-ref dst di) (f64-vec-ref xv (fx+ sb c))))))))
+
+  ;; Non-last-axis f64 reduction over j in [0..alen) for outer slice o.
+  (def- sum-inner-f64-slices ((xv f64-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= j alen) (sum-inner-f64-slices xv (fx+ o 1) outer 0 alen inner dst))
+      (t (sum-inner-f64-slices xv o outer (fx+ j 1) alen inner
+                               (sum-inner-add-f64 xv (fx* (fx+ (fx* o alen) j) inner) (fx* o inner) 0 inner dst)))))
+
+  ;; Non-last-axis f32 sum into f64 accumulator: acc[c] += xv[sb+c].
+  (def- sum-inner-add-f32 ((xv f32-vec) (sb i64) (c i64) (inner i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= c inner) acc
+      (sum-inner-add-f32 xv sb (fx+ c 1) inner (f64-vec-set acc c (f64+ (f64-vec-ref acc c) (f32-vec-ref xv (fx+ sb c)))))))
+
+  ;; Copies f64 acc[0..inner) into f32-vec dst[db..db+inner).
+  (def- copy-f64->f32 ((acc &f64-vec) (db i64) (c i64) (inner i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= c inner) dst
+      (copy-f64->f32 acc db (fx+ c 1) inner (f32-vec-set dst (fx+ db c) (f64-vec-ref acc c)))))
+
+  ;; Zeroes !f64-vec acc[c..inner).
+  (def- zero-f64-acc ((acc !f64-vec) (c i64) (inner i64)) -> !f64-vec
+    (if (fx>= c inner) acc (zero-f64-acc (f64-vec-set acc c 0.0) (fx+ c 1) inner)))
+
+  ;; Non-last-axis f32 reduction over outer slices using exact f64 accumulation.
+  (def- sum-inner-f32-slices ((xv f32-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64)
+                              (acc !f64-vec) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= j alen)
+       (let* (((d1 !f32-vec) (copy-f64->f32 acc (fx* o inner) 0 inner dst))
+              ((a1 !f64-vec) (if (fx< (fx+ o 1) outer) (zero-f64-acc acc 0 inner) acc)))
+         (sum-inner-f32-slices xv (fx+ o 1) outer 0 alen inner a1 d1)))
+      (t (sum-inner-f32-slices xv o outer (fx+ j 1) alen inner
+                               (sum-inner-add-f32 xv (fx* (fx+ (fx* o alen) j) inner) 0 inner acc) dst))))
+
+  ;; DCE-friendly sum callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
+  (def eval-sum-cb ((pvs (list any)) (args (list any))) -> any
+    (let* ((pv (car pvs)) (dt (car args)) (outer (cadr args)) (alen (at args 2)) (inner (at args 3))
+           (out-n (fx* outer inner)))
+      (if (eq dt 'f32)
+        (cond
+          ((or (fx<= out-n 0) (fx<= alen 0)) (f32-vec-make out-n 0.0))
+          ((fx= inner 1) (sum-last-f32v (pure-buf->f32-vec pv) 0 outer alen (f32-vec-make out-n 0.0)))
+          (t (sum-inner-f32-slices (pure-buf->f32-vec pv) 0 outer 0 alen inner (f64-vec-make inner 0.0) (f32-vec-make out-n 0.0))))
+        (let ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))))
+          (cond
+            ((or (fx<= out-n 0) (fx<= alen 0)) (f64-vec-make out-n 0.0))
+            ((fx= inner 1) (sum-last-f64v v 0 outer alen (f64-vec-make out-n 0.0)))
+            (t (sum-inner-f64-slices v 0 outer 0 alen inner (f64-vec-make out-n 0.0))))))))
+
+  ;; Exact NaN-propagating last-axis reduce-max over f32-vec row xv[j..end), storing directly into dst[oi] (0 boxing).
+  (def- rmax1-f32v-set ((xv f32-vec) (j i64) (end i64) (acc f64) (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j end) (f32-vec-set dst oi acc)
+      (rmax1-f32v-set xv (fx+ j 1) end (num/f64-max-nan acc (f32-vec-ref xv j)) dst oi)))
+
+  ;; Strided NaN-propagating reduce-max over f32-vec, storing directly into dst[oi] (0 boxing).
+  (def- rmax-strided-f32v-set ((xv f32-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
+                               (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j alen) (f32-vec-set dst oi acc)
+      (rmax-strided-f32v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f32-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
+
+  ;; Exact NaN-propagating reduce-max over f32-vec [outer, alen, inner].
+  (def- rmax-f32v-loop ((xv f32-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= c inner) (rmax-f32v-loop xv (fx+ o 1) outer 0 inner alen dst))
+      ((fx= inner 1)
+       (let ((b (fx* o alen)))
+         (rmax-f32v-loop xv (fx+ o 1) outer 0 1 alen (rmax1-f32v-set xv (fx+ b 1) (fx+ b alen) (f32-vec-ref xv b) dst o))))
+      (t
+       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
+         (rmax-f32v-loop xv o outer (fx+ c 1) inner alen
+                         (rmax-strided-f32v-set xv b inner 1 alen (f32-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
+
+  ;; Strided NaN-propagating reduce-max over f64-vec, storing directly into dst[oi] (0 boxing).
+  (def- rmax-strided-f64v-set ((xv f64-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
+                               (dst !f64-vec) (oi i64)) -> !f64-vec
+    (if (fx>= j alen) (f64-vec-set dst oi acc)
+      (rmax-strided-f64v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f64-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
+
+  ;; Exact NaN-propagating reduce-max over f64-vec [outer, alen, inner].
+  (def- rmax-f64v-loop ((xv f64-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= c inner) (rmax-f64v-loop xv (fx+ o 1) outer 0 inner alen dst))
+      (t
+       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
+         (rmax-f64v-loop xv o outer (fx+ c 1) inner alen
+                         (rmax-strided-f64v-set xv b inner 1 alen (f64-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
+
+  ;; DCE-friendly reduce-max callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
+  (def eval-rmax-cb ((pvs (list any)) (args (list any))) -> any
+    (let* ((pv (car pvs))
+           (dt (car args))
+           (outer (cadr args))
+           (alen (at args 2))
+           (inner (at args 3))
+           (out-n (fx* outer inner)))
+      (cond
+        ((eq dt 'f32)
+         (if (fx<= out-n 0) (f32-vec-make 0 0.0)
+           (rmax-f32v-loop (pure-buf->f32-vec pv) 0 outer 0 inner alen (f32-vec-make out-n 0.0))))
+        ((fx<= out-n 0) (f64-vec-make 0 0.0))
+        (t
+         (rmax-f64v-loop (if (f64-vecp pv) pv (pvec->f64-vec pv)) 0 outer 0 inner alen (f64-vec-make out-n 0.0))))))
 
   ;; Evaluates validated pure-fusion specs (softmax-fwd / rmsnorm-fwd) returning flat f32-vec with bit-exact semantics.
   (def eval-pure-fused-op ((verb sym) (pvs (list any)) (args (list any))) -> any

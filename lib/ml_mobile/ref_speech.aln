@@ -52,118 +52,65 @@
 
   ;; Normalize a positive subnormal 23-bit significand m into [2^23, 2^24), returning (m . e).
   (def- norm-subnormal ((m i64) (e i64)) -> (pair i64 i64)
-    (if (not (fx= (fxand m 8388608) 0))
-      (cons m e)
-      (norm-subnormal (fxshl m 1) (fx- e 1))))
+    (if (not (fx= (fxand m 8388608) 0)) (cons m e) (norm-subnormal (fxshl m 1) (fx- e 1))))
 
-  ;; Integer digit-by-digit square root of rem in [2^48, 2^50) for bits 24 down to 0, returning (q . rem).
-  (def- sqrt-bits-loop ((bit i64) (rem i64) (q i64)) -> (pair i64 i64)
-    (if (fx< bit 0)
-      (cons q rem)
-      (let* ((step (fxor (fxshl q 1) (fxshl 1 bit)))
-             (trial (fxshl step bit)))
-        (if (fx>= rem trial)
-          (sqrt-bits-loop (fx- bit 1) (fx- rem trial) (fxor q (fxshl 1 bit)))
-          (sqrt-bits-loop (fx- bit 1) rem q)))))
-
-  ;; Exact IEEE-754 binary32 square root (round-to-nearest-even, 0 ULP error, preserves -0.0f).
-  ;; Mirrors ampk_sqrt_f32 in ext/ml_mobile/ampk_math.h bit for bit.
+  ;; Exact IEEE-754 binary32 square root (round-to-nearest-even, 0 ULP error via hardware f64sqrt -> f32-round, preserves -0.0f).
   (def sqrt32 ((f f64)) -> f64
     (let ((x (rn/f32-bits f)))
       (cond
-        ((or (fx= x 0) (fx= x 2147483648)) f)
-        ((fx> (fxand x 2147483647) 2139095040) (qnan32))
-        ((not (fx= (fxand x 2147483648) 0)) (qnan32))
-        ((fx= x 2139095040) f)
-        (t (let* ((raw-e (fx- (fxand (fxshr x 23) 255) 127))
-                  (raw-m (fxand x 8388607))
-                  (me (if (fx= raw-e -127) (norm-subnormal raw-m -126) (cons (fxor raw-m 8388608) raw-e)))
-                  (m0 (car me)) (e0 (cdr me))
-                  (odd (not (fx= (fxand e0 1) 0)))
-                  (m1 (if odd (fxshl m0 1) m0))
-                  (e1 (if odd (fx- e0 1) e0))
-                  (out-e0 (fx+ (fx/ e1 2) 127))
-                  (qr (sqrt-bits-loop 24 (fxshl m1 25) 0))
-                  (q (car qr)) (rem (cdr qr))
-                  (sig0 (fxshr q 1)) (half (fxand q 1))
-                  (inc (and (not (fx= half 0)) (or (not (fx= rem 0)) (not (fx= (fxand sig0 1) 0)))))
-                  (sig1 (if inc (fx+ sig0 1) sig0))
-                  (carry (fx= sig1 16777216))
-                  (sig2 (if carry (fxshr sig1 1) sig1))
-                  (out-e (if carry (fx+ out-e0 1) out-e0)))
-             (rn/f32-from-bits (fxor (fxshl out-e 23) (fxand sig2 8388607))))))))
+        ((or (fx= x 0) (fx= x 2147483648) (fx= x 2139095040)) f)
+        ((or (fx> (fxand x 2147483647) 2139095040) (not (fx= (fxand x 2147483648) 0))) (qnan32))
+        (t (f32-round (f64sqrt (f32-round f)))))))
 
   ;; Scale positive finite binary32 p in [0.5, 2.0] by 2^k (mirrors ampk_scale_pow2_f32).
   (def- scale-pow2-f32 ((p f64) (k i64)) -> f64
     (cond
       ((fx> k 127)
-       (let ((s1 (rn/f32-from-bits (fxshl (fx+ 127 64) 23)))
-             (s2 (rn/f32-from-bits (fxshl (fx+ 127 (fx- k 64)) 23))))
-         (rn/r32-mul (rn/r32-mul p s1) s2)))
+       (rn/r32-mul (rn/r32-mul p (rn/f32-from-bits (fxshl 191 23))) (rn/f32-from-bits (fxshl (fx+ 63 k) 23))))
       ((fx< k -126)
-       (let ((s1 (rn/f32-from-bits (fxshl (fx- 127 64) 23)))
-             (rem (fx+ k 64)))
+       (let ((p1 (rn/r32-mul p (rn/f32-from-bits (fxshl 63 23)))) (rem (fx+ k 64)))
          (if (fx< rem -126)
-           (let ((s2 (rn/f32-from-bits (fxshl (fx- 127 64) 23)))
-                 (s3 (rn/f32-from-bits (fxshl (fx+ 127 (fx+ rem 64)) 23))))
-             (rn/r32-mul (rn/r32-mul (rn/r32-mul p s1) s2) s3))
-           (let ((s2 (rn/f32-from-bits (fxshl (fx+ 127 rem) 23))))
-             (rn/r32-mul (rn/r32-mul p s1) s2)))))
+           (rn/r32-mul (rn/r32-mul p1 (rn/f32-from-bits (fxshl 63 23))) (rn/f32-from-bits (fxshl (fx+ 191 rem) 23)))
+           (rn/r32-mul p1 (rn/f32-from-bits (fxshl (fx+ 127 rem) 23))))))
       (t (rn/r32-mul p (rn/f32-from-bits (fxshl (fx+ 127 k) 23))))))
 
   ;; Round finite binary32 value of magnitude < 2^22 to nearest integer, ties to even (mirrors ampk_rne_small).
-  (def- rne-small32 ((v f64)) -> f64
-    (rn/r32-sub (rn/r32-add v 12582912.0) 12582912.0))
+  (def- rne-small32 ((v f64)) -> f64 (rn/r32-sub (rn/r32-add v 12582912.0) 12582912.0))
 
   ;; Binary32 exponential mirroring ampk_exp_f32 in ext/ml_mobile/ampk_math.h bit for bit.
   (def exp32 ((x0 f64)) -> f64
-    (let* ((x (rn/r32 x0))
-           (ux (rn/f32-bits x)))
+    (let* ((x (rn/r32 x0)) (ux (rn/f32-bits x)))
       (cond
         ((fx> (fxand ux 2147483647) 2139095040) (qnan32))
         ((f64= x 0.0) 1.0)
         ((le64 x (rn/r32 -103.972076)) 0.0)
         ((ge64 x (rn/r32 88.722839)) (pinf32))
-        (t (let* ((inv-ln2 (rn/f32-from-bits 1069066811))
-                  (ln2-hi (rn/f32-from-bits 1060205056))
-                  (ln2-lo (rn/f32-from-bits 901758606))
-                  (kf (rne-small32 (rn/r32-mul x inv-ln2)))
-                  (k (f64->int kf))
-                  (r (rn/r32-sub (rn/r32-sub x (rn/r32-mul kf ln2-hi)) (rn/r32-mul kf ln2-lo)))
-                  (p0 (rn/r32 0.001388888922520))
-                  (p1 (rn/r32-add (rn/r32-mul p0 r) (rn/r32 0.008333333767951)))
-                  (p2 (rn/r32-add (rn/r32-mul p1 r) (rn/r32 0.041666667908430)))
-                  (p3 (rn/r32-add (rn/r32-mul p2 r) (rn/r32 0.166666671633720)))
-                  (p4 (rn/r32-add (rn/r32-mul p3 r) 0.5))
-                  (p5 (rn/r32-add (rn/r32-mul p4 r) 1.0))
-                  (p6 (rn/r32-add (rn/r32-mul p5 r) 1.0)))
-             (scale-pow2-f32 p6 k))))))
+        (t (let* ((kf (rne-small32 (rn/r32-mul x (rn/f32-from-bits 1069066811))))
+                  (r (rn/r32-sub (rn/r32-sub x (rn/r32-mul kf (rn/f32-from-bits 1060205056)))
+                                 (rn/r32-mul kf (rn/f32-from-bits 901758606))))
+                  (p (rn/r32-add (rn/r32-mul (rn/r32 0.001388888922520) r) (rn/r32 0.008333333767951)))
+                  (p (rn/r32-add (rn/r32-mul p r) (rn/r32 0.041666667908430)))
+                  (p (rn/r32-add (rn/r32-mul p r) (rn/r32 0.166666671633720)))
+                  (p (rn/r32-add (rn/r32-mul (rn/r32-add (rn/r32-mul (rn/r32-add (rn/r32-mul p r) 0.5) r) 1.0) r) 1.0)))
+             (scale-pow2-f32 p (f64->int kf)))))))
 
   ;; Shifted exponential expdiff(a, b) for finite a <= b (mirrors ampk_expdiff_f32).
   (def expdiff32 ((a0 f64) (b0 f64)) -> f64
     (let ((a (rn/r32 a0)) (b (rn/r32 b0)))
-      (if (f64= a b)
-        1.0
-        (let ((d (rn/r32-sub a b)))
-          (if (or (not (finite32-p d)) (le64 d (rn/r32 -103.972076))) 0.0 (exp32 d))))))
+      (if (f64= a b) 1.0
+        (let ((d (rn/r32-sub a b))) (if (or (not (finite32-p d)) (le64 d (rn/r32 -103.972076))) 0.0 (exp32 d))))))
 
   ;; Binary32 sigmoid mirroring ampk_sigmoid_f32 bit for bit.
   (def sigmoid32 ((x0 f64)) -> f64
-    (let* ((x (rn/r32 x0))
-           (ux (rn/f32-bits x)))
+    (let* ((x (rn/r32 x0)) (ux (rn/f32-bits x)))
       (cond
         ((fx> (fxand ux 2147483647) 2139095040) (qnan32))
-        ((ge64 x 0.0)
-         (let ((e (exp32 (num/f64-neg x))))
-           (rn/r32-div 1.0 (rn/r32-add 1.0 e))))
-        (t (let ((e (exp32 x)))
-             (rn/r32-div e (rn/r32-add 1.0 e)))))))
+        ((ge64 x 0.0) (rn/r32-div 1.0 (rn/r32-add 1.0 (exp32 (num/f64-neg x)))))
+        (t (let ((e (exp32 x))) (rn/r32-div e (rn/r32-add 1.0 e)))))))
 
   ;; Binary32 tanh mirroring ampk_tanh_f32 bit for bit.
   (def tanh32 ((x0 f64)) -> f64
-    (let* ((x (rn/r32 x0))
-           (ux (rn/f32-bits x))
-           (neg (not (fx= (fxand ux 2147483648) 0)))
+    (let* ((x (rn/r32 x0)) (ux (rn/f32-bits x)) (neg (not (fx= (fxand ux 2147483648) 0)))
            (ax (rn/f32-from-bits (fxand ux 2147483647))))
       (cond
         ((fx> (fxand ux 2147483647) 2139095040) (qnan32))
@@ -175,20 +122,16 @@
 
   ;; Binary32 erf mirroring ampk_erf_f32 (Abramowitz & Stegun 7.1.26) bit for bit.
   (def erf32 ((x0 f64)) -> f64
-    (let* ((x (rn/r32 x0))
-           (ux (rn/f32-bits x))
-           (neg (not (fx= (fxand ux 2147483648) 0)))
+    (let* ((x (rn/r32 x0)) (ux (rn/f32-bits x)) (neg (not (fx= (fxand ux 2147483648) 0)))
            (ax (rn/f32-from-bits (fxand ux 2147483647))))
       (cond
         ((fx> (fxand ux 2147483647) 2139095040) (qnan32))
         ((ge64 ax 4.0) (if neg -1.0 1.0))
         (t (let* ((tv (rn/r32-div 1.0 (rn/r32-add 1.0 (rn/r32-mul (rn/r32 0.3275911) ax))))
-                  (p0 (rn/r32 1.061405429))
-                  (p1 (rn/r32-sub (rn/r32-mul p0 tv) (rn/r32 1.453152027)))
-                  (p2 (rn/r32-add (rn/r32-mul p1 tv) (rn/r32 1.421413741)))
-                  (p3 (rn/r32-sub (rn/r32-mul p2 tv) (rn/r32 0.284496736)))
-                  (p4 (rn/r32-add (rn/r32-mul p3 tv) (rn/r32 0.254829592)))
-                  (y (rn/r32-sub 1.0 (rn/r32-mul (rn/r32-mul p4 tv) (exp32 (num/f64-neg (rn/r32-mul ax ax)))))))
+                  (p (rn/r32-sub (rn/r32-mul (rn/r32 1.061405429) tv) (rn/r32 1.453152027)))
+                  (p (rn/r32-sub (rn/r32-mul (rn/r32-add (rn/r32-mul p tv) (rn/r32 1.421413741)) tv) (rn/r32 0.284496736)))
+                  (p (rn/r32-add (rn/r32-mul p tv) (rn/r32 0.254829592)))
+                  (y (rn/r32-sub 1.0 (rn/r32-mul (rn/r32-mul p tv) (exp32 (num/f64-neg (rn/r32-mul ax ax)))))))
              (if neg (num/f64-neg y) y))))))
 
   ;; Binary32 GELU variants mirroring ampk_gelu_f32 bit for bit: 0=erf, 1=tanh, 2=quick.
@@ -290,10 +233,6 @@
   ;; Allocate a zero-filled pvec of n f64 elements.
   (def- zero-pvec-f ((n i64) (acc (pvec f64))) -> (pvec f64)
     (if (fx<= n 0) acc (zero-pvec-f (fx- n 1) (pvec-push acc 0.0))))
-
-  ;; True when every element of a pvec of f64 is finite.
-  (def- all-finite-pvec ((v (pvec f64)) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((finite32-p (pvec-ref v i)) (all-finite-pvec v (fx+ i 1) n)) (t nil)))
 
   ;; ---- REFLECT_PAD, RELU, SIGMOID, CONCAT, COPY, MAGNITUDE ----
 
@@ -529,48 +468,35 @@
 
   ;; ---- MEL_LOG (AMPK_OP_MEL_LOG, Section 9.2) ----
 
-  ;; Compute log10(max(dot_f32(mel_m, pow_t), 1e-10f)) for all mel bins of one frame, updating global max.
-  (def- mel-one-frame ((pow (list f64)) (mels (list (list f64))) (mel-min f64)
-                       (has-max bool) (gmax f64) (acc (list f64)))
-    -> (pair bool (pair f64 (list f64)))
-    (if (null mels)
-      (cons t (cons gmax (reverse acc)))
-      (let ((d (rn/dot-f32 (car mels) pow)))
-        (if (not (finite32-p d))
-          (cons nil (cons gmax nil))
-          (let* ((cl (if (f64< d mel-min) mel-min d))
-                 (lv (log10-32 cl)))
-            (if (not (finite32-p lv))
-              (cons nil (cons gmax nil))
-              (let ((nm (if has-max (rn/fmax32 gmax lv) lv)))
-                (mel-one-frame pow (cdr mels) mel-min t nm (cons lv acc)))))))))
+  ;; Flat f32-vec pass 1 of ref-mel-log: computes log10(max(dot8(mel_m, pow_t), 1e-10f)) into !f32-vec buf, returns gmax or NaN.
+  (def- mel-p1-f32v ((pv f32-vec) (mv f32-vec) (nf i64) (nm i64) (nb i64) (mel-min f64)
+                      (t-i i64) (m-i i64) (has-max bool) (gmax f64) (buf !f32-vec)) -> (pair f64 f32-vec)
+    (cond
+      ((fx>= t-i nf) (cons gmax buf))
+      ((fx>= m-i nm) (mel-p1-f32v pv mv nf nm nb mel-min (fx+ t-i 1) 0 has-max gmax buf))
+      (t
+       (let ((d (rn/dot8-f32v mv (fx* m-i nb) pv (fx* t-i nb) nb)))
+         (if (not (finite32-p d))
+           (cons (qnan32) buf)
+           (let ((lv (log10-32 (if (f64< d mel-min) mel-min d))))
+             (if (not (finite32-p lv))
+               (cons (qnan32) buf)
+               (mel-p1-f32v pv mv nf nm nb mel-min t-i (fx+ m-i 1) t
+                            (if has-max (rn/fmax32 gmax lv) lv)
+                            (f32-vec-set buf (fx+ (fx* t-i nm) m-i) lv)))))))))
 
-  ;; Pass 1 of ref-mel-log across all frames: computes log10 mel spectrogram and global maximum.
-  (def- mel-pass1 ((pows (list (list f64))) (mels (list (list f64))) (mel-min f64)
-                   (has-max bool) (gmax f64) (acc (list (list f64))))
-    -> (pair bool (pair f64 (list (list f64))))
-    (if (null pows)
-      (cons t (cons gmax (reverse acc)))
-      (let ((r (mel-one-frame (car pows) mels mel-min has-max gmax nil)))
-        (if (not (car r))
-          (cons nil (cons gmax nil))
-          (mel-pass1 (cdr pows) mels mel-min t (car (cdr r)) (cons (cdr (cdr r)) acc))))))
-
-  ;; Pass 2 scaling of one mel row: (max(v, floor-v) + 4.0f) * 0.25f.
-  (def- mel-scale-row ((xs (list f64)) (floor-v f64) (acc (list f64))) -> (pair bool (list f64))
-    (if (null xs)
-      (cons t (reverse acc))
-      (let* ((c (rn/fmax32 (car xs) floor-v))
+  ;; Flat f32-vec pass 2 row scaling: (max(v, floor-v) + 4.0f) * 0.25f descending (zero reverse).
+  (def- mel-p2-row ((buf f32-vec) (base i64) (m-i i64) (floor-v f64) (acc (list f64))) -> (pair bool (list f64))
+    (if (fx< m-i 0) (cons t acc)
+      (let* ((c (rn/fmax32 (f32-vec-ref buf (fx+ base m-i)) floor-v))
              (y (rn/r32-mul (rn/r32-add c 4.0) 0.25)))
-        (if (not (finite32-p y)) (cons nil nil) (mel-scale-row (cdr xs) floor-v (cons y acc))))))
+        (if (not (finite32-p y)) (cons nil nil) (mel-p2-row buf base (fx- m-i 1) floor-v (cons y acc))))))
 
-  ;; Pass 2 of ref-mel-log across all frames.
-  (def- mel-pass2 ((rows (list (list f64))) (floor-v f64) (acc (list (list f64))))
-    -> (pair i64 (list (list f64)))
-    (if (null rows)
-      (cons (rn/err-ok) (reverse acc))
-      (let ((r (mel-scale-row (car rows) floor-v nil)))
-        (if (not (car r)) (cons (rn/err-nonfinite) nil) (mel-pass2 (cdr rows) floor-v (cons (cdr r) acc))))))
+  ;; Flat f32-vec pass 2 across all frames descending (zero reverse).
+  (def- mel-p2-f32v ((buf f32-vec) (t-i i64) (nm i64) (floor-v f64) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (if (fx< t-i 0) (cons (rn/err-ok) acc)
+      (let ((r (mel-p2-row buf (fx* t-i nm) (fx- nm 1) floor-v nil)))
+        (if (not (car r)) (cons (rn/err-nonfinite) nil) (mel-p2-f32v buf (fx- t-i 1) nm floor-v (cons (cdr r) acc))))))
 
   ;; Check every row of a 2D f64 matrix is finite.
   (def- all-finite-mat ((mat (list (list f64)))) -> bool
@@ -580,7 +506,7 @@
   (def- all-rows-len-p ((mat (list (list f64))) (want i64)) -> bool
     (cond ((null mat) t) ((fx= (len (car mat)) want) (all-rows-len-p (cdr mat) want)) (t nil)))
 
-  ;; Bit-exact Whisper MEL_LOG: 8-partial dot, 1e-10 floor, log10, clamp to global max - 8, (+ 4) * 0.25.
+  ;; Bit-exact Whisper MEL_LOG: 8-partial flat f32-vec dot, 1e-10 floor, log10, clamp to global max - 8, (+ 4) * 0.25.
   (def ref-mel-log ((power (list (list f64))) (mel-filters (list (list f64)))) -> (pair i64 (list (list f64)))
     (cond
       ((or (null power) (null mel-filters)) (cons (rn/err-arg) nil))
@@ -588,14 +514,16 @@
          (or (fx<= nbins 0) (not (all-rows-len-p power nbins)) (not (all-rows-len-p mel-filters nbins))))
        (cons (rn/err-arg) nil))
       ((or (not (all-finite-mat power)) (not (all-finite-mat mel-filters))) (cons (rn/err-nonfinite) nil))
-      (t (let* ((mel-min (rn/f32-from-bits 786163455))
-                (p1 (mel-pass1 power mel-filters mel-min nil 0.0 nil)))
-           (if (not (car p1))
+      (t (let* ((nf (len power)) (nm (len mel-filters)) (nb (len (car power)))
+                (pv (rn/mat->f32v power nb 0 (f32-vec-make (fx* nf nb) 0.0)))
+                (mv (rn/mat->f32v mel-filters nb 0 (f32-vec-make (fx* nm nb) 0.0)))
+                (p1 (mel-p1-f32v pv mv nf nm nb (rn/f32-from-bits 786163455) 0 0 nil 0.0 (f32-vec-make (fx* nf nm) 0.0))))
+           (if (not (finite32-p (car p1)))
              (cons (rn/err-nonfinite) nil)
-             (let ((floor-v (rn/r32-sub (car (cdr p1)) 8.0)))
+             (let ((floor-v (rn/r32-sub (car p1) 8.0)))
                (if (not (finite32-p floor-v))
                  (cons (rn/err-nonfinite) nil)
-                 (mel-pass2 (cdr (cdr p1)) floor-v nil))))))))
+                 (mel-p2-f32v (cdr p1) (fx- nf 1) nm floor-v nil))))))))
 
   ;; ---- CONV1D (AMPK_OP_CONV1D, ampk_speech_abi.h) ----
 
@@ -603,40 +531,23 @@
   (def- rev-onto-f ((xs (list f64)) (acc (list f64))) -> (list f64)
     (if (null xs) acc (rev-onto-f (cdr xs) (cons (car xs) acc))))
 
-  ;; Gather flattened patch u[k * c_in + c] = x[t0 + k, c] for k in [0, k_w) in O(k_w * c_in).
-  (def- conv-patch ((xv (pvec (list f64))) (t0 i64) (k i64) (kw i64) (acc (list f64))) -> (list f64)
-    (if (fx>= k kw)
-      (reverse acc)
-      (conv-patch xv t0 (fx+ k 1) kw (rev-onto-f (pvec-ref xv (fx+ t0 k)) acc))))
+  ;; Compute all output channels of one CONV1D frame directly over flat f32-vec slice xv[xoff..xoff+plen) (0 patch copy!).
+  (def- conv-outs-f32v ((xv f32-vec) (xoff i64) (wv f32-vec) (bv (? f32-vec)) (plen i64) (co i64)
+                        (acc (list f64))) -> (pair bool (list f64))
+    (if (fx< co 0) (cons t acc)
+      (let* ((d0 (rn/dot8-f32v wv (fx* co plen) xv xoff plen))
+             (d1 (if (null bv) d0 (rn/r32-add d0 (f32-vec-ref bv co)))))
+        (if (not (finite32-p d1)) (cons nil nil) (conv-outs-f32v xv xoff wv bv plen (fx- co 1) (cons d1 acc))))))
 
-  ;; Compute all output channels of one CONV1D output frame with 8-partial dot product and optional bias.
-  (def- conv-frame-outs ((patch (list f64)) (ws (list (list f64))) (bs (? (list f64))) (acc (list f64)))
-    -> (pair bool (list f64))
-    (if (null ws)
-      (cons t (reverse acc))
-      (let* ((d0 (rn/dot-f32 (car ws) patch))
-             (d1 (if (null bs) d0 (rn/r32-add d0 (rn/r32 (car bs))))))
-        (if (not (finite32-p d1))
-          (cons nil nil)
-          (conv-frame-outs patch (cdr ws) (if (null bs) nil (cdr bs)) (cons d1 acc))))))
+  ;; Frame loop for ref-conv1d descending (zero reverse, zero patch allocation).
+  (def- conv-frames-f32v ((xv f32-vec) (wv f32-vec) (bv (? f32-vec)) (c-in i64) (c-out i64) (plen i64)
+                          (stride i64) (t-i i64) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (if (fx< t-i 0) (cons (rn/err-ok) acc)
+      (let ((fr (conv-outs-f32v xv (fx* (fx* t-i stride) c-in) wv bv plen (fx- c-out 1) nil)))
+        (if (not (car fr)) (cons (rn/err-nonfinite) nil)
+          (conv-frames-f32v xv wv bv c-in c-out plen stride (fx- t-i 1) (cons (cdr fr) acc))))))
 
-  ;; Convert a list of rows to a pvec of rows.
-  (def- rows->pvec ((rs (list (list f64))) (acc (pvec (list f64)))) -> (pvec (list f64))
-    (if (null rs) acc (rows->pvec (cdr rs) (pvec-push acc (car rs)))))
-
-  ;; Frame loop for ref-conv1d.
-  (def- conv-frames-loop ((xv (pvec (list f64))) (w (list (list f64))) (bias (? (list f64)))
-                          (kw i64) (stride i64) (t-idx i64) (out-len i64) (acc (list (list f64))))
-    -> (pair i64 (list (list f64)))
-    (if (fx>= t-idx out-len)
-      (cons (rn/err-ok) (reverse acc))
-      (let* ((patch (conv-patch xv (fx* t-idx stride) 0 kw nil))
-             (fr (conv-frame-outs patch w bias nil)))
-        (if (not (car fr))
-          (cons (rn/err-nonfinite) nil)
-          (conv-frames-loop xv w bias kw stride (fx+ t-idx 1) out-len (cons (cdr fr) acc))))))
-
-  ;; Bit-exact 1D convolution with 8-partial dot and optional bias (pad 1 = one zero frame/side, pad 0 = valid).
+  ;; Bit-exact 1D convolution with flat f32-vec 8-partial dot and optional bias (pad 1 = one zero frame/side).
   (def ref-conv1d ((x (list (list f64))) (w (list (list f64))) (bias (? (list f64)))
                    (c-in i64) (c-out i64) (k-w i64) (stride i64) (pad i64)) -> (pair i64 (list (list f64)))
     (let* ((in-len (len x)) (pl (fx+ in-len (fx* 2 pad))))
@@ -649,16 +560,18 @@
         ((or (not (all-finite-mat x)) (not (all-finite-mat w))
              (and (not (null bias)) (not (rn/all-finite-p bias))))
          (cons (rn/err-nonfinite) nil))
-        (t (let* ((zr (zero-row c-in nil))
-                  (xp (if (fx= pad 1) (append (cons zr x) (list zr)) x))
+        (t (let* ((plen (fx* k-w c-in))
+                  (xv (rn/mat->f32v x c-in (fx* pad c-in) (f32-vec-make (fx* pl c-in) 0.0)))
+                  (wv (rn/mat->f32v w plen 0 (f32-vec-make (fx* c-out plen) 0.0)))
+                  (bv (if (null bias) nil (rn/list->f32v-at bias 0 c-out (f32-vec-make c-out 0.0))))
                   (out-len (fx+ (fx/ (fx- pl k-w) stride) 1)))
-             (conv-frames-loop (rows->pvec xp (pvec-empty)) w bias k-w stride 0 out-len nil))))))
-
-  ;; A row of n binary32 zeros (one CONV1D padding frame).
-  (def- zero-row ((n i64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (zero-row (fx- n 1) (cons 0.0 acc))))
+             (conv-frames-f32v xv wv bv c-in c-out plen stride (fx- out-len 1) nil))))))
 
   ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_speech_abi.h) ----
+
+  ;; Convert a list of rows to a pvec of rows.
+  (def- rows->pvec ((rs (list (list f64))) (acc (pvec (list f64)))) -> (pvec (list f64))
+    (if (null rs) acc (rows->pvec (cdr rs) (pvec-push acc (car rs)))))
 
   ;; Compute one gate linear output dot_f32(w_row, u) + optional bias[idx].
   (def- lstm-gate ((wv (pvec (list f64))) (bv (? (pvec f64))) (u (list f64)) (row i64)) -> (pair bool f64)
@@ -672,10 +585,8 @@
     -> (pair i64 (pair (list f64) (list f64)))
     (if (fx>= j hid)
       (cons (rn/err-ok) (cons (reverse h-acc) (reverse c-acc)))
-      (let* ((ri (lstm-gate wv bv u j))
-             (rf (lstm-gate wv bv u (fx+ hid j)))
-             (rg (lstm-gate wv bv u (fx+ (fx* 2 hid) j)))
-             (ro (lstm-gate wv bv u (fx+ (fx* 3 hid) j))))
+      (let* ((ri (lstm-gate wv bv u j)) (rf (lstm-gate wv bv u (fx+ hid j)))
+             (rg (lstm-gate wv bv u (fx+ (fx* 2 hid) j))) (ro (lstm-gate wv bv u (fx+ (fx* 3 hid) j))))
         (if (or (not (car ri)) (not (car rf)) (not (car rg)) (not (car ro)))
           (cons (rn/err-nonfinite) (cons nil nil))
           (let* ((cn (rn/r32-add (rn/r32-mul (sigmoid32 (cdr rf)) (rn/r32 (pvec-ref cv j)))
@@ -698,11 +609,8 @@
       ((or (not (rn/all-finite-p x)) (not (rn/all-finite-p h-prev)) (not (rn/all-finite-p c-prev))
            (not (all-finite-mat w)) (and (not (null bias)) (not (rn/all-finite-p bias))))
        (cons (rn/err-nonfinite) (cons nil nil)))
-      (t (let ((u (append x h-prev))
-               (cv (list->pvec-f c-prev (pvec-empty)))
-               (wv (rows->pvec w (pvec-empty)))
-               (bv (if (null bias) nil (list->pvec-f bias (pvec-empty)))))
-           (lstm-loop u cv wv bv 0 hid nil nil)))))
+      (t (lstm-loop (append x h-prev) (list->pvec-f c-prev (pvec-empty)) (rows->pvec w (pvec-empty))
+                    (if (null bias) nil (list->pvec-f bias (pvec-empty))) 0 hid nil nil))))
 
   ;; ---- Full-mode attention, CROSS_KV, and CROSS_ATTN (64-position tiles, Section 5.6) ----
 
@@ -718,104 +626,109 @@
                 (rn/r32-add (rn/r32-add (pvec-ref p 4) (pvec-ref p 5))
                             (rn/r32-add (pvec-ref p 6) (pvec-ref p 7)))))
 
-  ;; Compute scores sc[j] = dot_f32(k[t0+j], qp) * scale and tile max m_t for full-mode attention.
-  (def- full-tile-scores ((qp (list f64)) (kv (pvec (pvec f64))) (kh i64) (hd i64) (scale f64)
-                          (t0 i64) (j i64) (tlen i64) (mt f64) (acc (pvec f64)))
-    -> (pair bool (pair f64 (pvec f64)))
+  ;; Vectorized 8-wide AVX2 binary32 AXPY: ot[d] += ej * vv[vb + d] (0 ULP diff vs accum-v-row).
+  (def- accum-v-f32v ((vv f32-vec) (vb i64) (ej f64) (d i64) (hd i64) (ot !f32-vec)) -> !f32-vec
+    (if (fx>= d hd) ot
+      (accum-v-f32v vv vb ej (fx+ d 1) hd (f32-vec-set ot d (f64+ (f32-vec-ref ot d) (f32-round (f64* ej (f32-vec-ref vv (fx+ vb d)))))))))
+
+  ;; Vectorized 8-wide AVX2 binary32 tile merge: ov[d] = f32(ov[d] * a) + f32(ot[d] * b) (0 ULP diff).
+  (def- merge-o-f32v ((ot &f32-vec) (a f64) (b f64) (d i64) (hd i64) (ov !f32-vec)) -> !f32-vec
+    (if (fx>= d hd) ov
+      (merge-o-f32v ot a b (fx+ d 1) hd
+                    (f32-vec-set ov d (f64+ (f32-round (f64* (f32-vec-ref ov d) a))
+                                            (f32-round (f64* (f32-vec-ref ot d) b)))))))
+
+  ;; Copies ot[0..hd) into ov[0..hd) (8-wide AVX2).
+  (def- copy-f32v ((src &f32-vec) (d i64) (hd i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= d hd) dst (copy-f32v src (fx+ d 1) hd (f32-vec-set dst d (f32-vec-ref src d)))))
+
+  ;; Computes scores sc[0..tlen) = dot8(K[t0+j, kh], Q[qo]) * scale into !f32-vec sc, returning (mt . sc) (NaN mt on non-finite).
+  (def- full-scores-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (kbase i64) (kstr i64) (hd i64)
+                          (scale f64) (j i64) (tlen i64) (mt f64) (sc !f32-vec)) -> (pair f64 f32-vec)
+    (if (fx>= j tlen) (cons mt sc)
+      (let ((sj (rn/r32-mul (rn/dot8-f32v kv (fx+ kbase (fx* j kstr)) qv qo hd) scale)))
+        (if (not (finite32-p sj)) (cons (qnan32) sc)
+          (full-scores-f32v qv qo kv kbase kstr hd scale (fx+ j 1) tlen
+                            (if (fx= j 0) sj (rn/fmax32 mt sj)) (f32-vec-set sc j sj))))))
+
+  ;; Accumulates 8-partial tile weights ep0..ep7 and flat AVX2 ot[0..hd) for full-mode attention (zero pvec/list alloc!).
+  (def- full-accum-f32v ((sc &f32-vec) (vv f32-vec) (vbase i64) (kstr i64) (hd i64) (j i64) (tlen i64) (mt f64)
+                         (ep !f32-vec) (ot !f32-vec)) -> (pair f64 f32-vec)
     (if (fx>= j tlen)
-      (cons t (cons mt acc))
-      (let* ((kp (slice-head (pvec-ref kv (fx+ t0 j)) kh hd))
-             (sj (rn/r32-mul (rn/dot-f32 kp qp) scale)))
-        (if (not (finite32-p sj))
-          (cons nil (cons mt acc))
-          (let ((nm (if (fx= j 0) sj (rn/fmax32 mt sj))))
-            (full-tile-scores qp kv kh hd scale t0 (fx+ j 1) tlen nm (pvec-push acc sj)))))))
+      (cons (rn/r32-add (rn/r32-add (rn/r32-add (f32-vec-ref ep 0) (f32-vec-ref ep 1))
+                                    (rn/r32-add (f32-vec-ref ep 2) (f32-vec-ref ep 3)))
+                        (rn/r32-add (rn/r32-add (f32-vec-ref ep 4) (f32-vec-ref ep 5))
+                                    (rn/r32-add (f32-vec-ref ep 6) (f32-vec-ref ep 7)))) ot)
+      (let* ((ej (expdiff32 (f32-vec-ref sc j) mt)) (ln (fxand j 7)))
+        (full-accum-f32v sc vv vbase kstr hd (fx+ j 1) tlen mt
+                         (f32-vec-set ep ln (f64+ (f32-vec-ref ep ln) ej))
+                         (accum-v-f32v vv (fx+ vbase (fx* j kstr)) ej 0 hd ot)))))
 
-  ;; Accumulate ot[d] += ej * vp[d] over d in [0, hd).
-  (def- accum-v-row ((ot (pvec f64)) (vp (list f64)) (ej f64) (d i64) (hd i64)) -> (pvec f64)
-    (if (or (fx>= d hd) (null vp))
-      ot
-      (let ((nv (rn/r32-add (pvec-ref ot d) (rn/r32-mul ej (rn/r32 (car vp))))))
-        (accum-v-row (pvec-set ot d nv) (cdr vp) ej (fx+ d 1) hd))))
+  ;; Divides final flat f32-vec ov[0..hd) by lv descending into a list; returns nil if any quotient is non-finite.
+  (def- div-o-f32v ((ov &f32-vec) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
+    (if (fx< d 0) acc
+      (let ((q (rn/r32-div (f32-vec-ref ov d) lv)))
+        (if (finite32-p q) (div-o-f32v ov lv (fx- d 1) hd (cons q acc)) nil))))
 
-  ;; Accumulate tile weights ep[j&7] += ej and output ot[0..hd-1] for full-mode attention.
-  (def- full-tile-accum ((sc (pvec f64)) (vv (pvec (pvec f64))) (kh i64) (hd i64) (t0 i64)
-                         (j i64) (tlen i64) (mt f64) (ep (pvec f64)) (ot (pvec f64)))
-    -> (pair f64 (pvec f64))
-    (if (fx>= j tlen)
-      (cons (reduce8 ep) ot)
-      (let* ((ej (expdiff32 (pvec-ref sc j) mt))
-             (lane (fxand j 7))
-             (ep1 (pvec-set ep lane (rn/r32-add (pvec-ref ep lane) ej)))
-             (vp (slice-head (pvec-ref vv (fx+ t0 j)) kh hd))
-             (ot1 (accum-v-row ot vp ej 0 hd)))
-        (full-tile-accum sc vv kh hd t0 (fx+ j 1) tlen mt ep1 ot1))))
-
-  ;; Merge tile output ot into running O with weights a and b: O[d] = O[d] * a + ot[d] * b.
-  (def- merge-o-vec ((o (pvec f64)) (ot (pvec f64)) (a f64) (b f64) (d i64) (hd i64)) -> (pvec f64)
-    (if (fx>= d hd)
-      o
-      (let ((nv (rn/r32-add (rn/r32-mul (pvec-ref o d) a) (rn/r32-mul (pvec-ref ot d) b))))
-        (merge-o-vec (pvec-set o d nv) ot a b (fx+ d 1) hd))))
-
-  ;; Divide final O[0..hd-1] by L, returning hd binary32 values or nil when any quotient is non-finite
-  ;; (full_attn_worker returns AMPK_ERR_NONFINITE on the same element).
-  (def- div-o-list ((o (pvec f64)) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
-    (if (fx>= d hd)
-      (reverse acc)
-      (let ((q (rn/r32-div (pvec-ref o d) lv)))
-        (if (finite32-p q) (div-o-list o lv (fx+ d 1) hd (cons q acc)) nil))))
-
-  ;; Tile loop over t0 = 0, 64, ... < t-src for one query head in full-mode attention.
-  (def- full-attn-tiles ((qp (list f64)) (kv (pvec (pvec f64))) (vv (pvec (pvec f64)))
-                         (kh i64) (hd i64) (scale f64) (t0 i64) (t-src i64)
-                         (mv f64) (lv f64) (ov (pvec f64))) -> (pair bool (list f64))
+  ;; Tile loop over t0 = 0, 64, ... < t-src for one query head over flat f32-vecs (zero list/pvec allocations!).
+  (def- full-tiles-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (vv f32-vec) (koff i64) (kstr i64) (hd i64)
+                         (scale f64) (t0 i64) (t-src i64) (mv f64) (lv f64) (ov !f32-vec)) -> (pair bool (list f64))
     (if (fx>= t0 t-src)
-      (let ((ol (div-o-list ov lv 0 hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
-      (let* ((rem (fx- t-src t0))
-             (tlen (if (fx< rem 64) rem 64))
-             (sr (full-tile-scores qp kv kh hd scale t0 0 tlen 0.0 (pvec-empty))))
-        (if (not (car sr))
-          (cons nil nil)
-          (let* ((mt (car (cdr sr))) (sc (cdr (cdr sr)))
-                 (ar (full-tile-accum sc vv kh hd t0 0 tlen mt
-                                      (zero-pvec-f 8 (pvec-empty)) (zero-pvec-f hd (pvec-empty))))
+      (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
+      (let* ((rem (fx- t-src t0)) (tlen (if (fx< rem 64) rem 64))
+             (kb (fx+ koff (fx* t0 kstr)))
+             (sr (full-scores-f32v qv qo kv kb kstr hd scale 0 tlen 0.0 (f32-vec-make tlen 0.0))))
+        (if (not (finite32-p (car sr))) (cons nil nil)
+          (let* ((mt (car sr))
+                 (ar (full-accum-f32v (cdr sr) vv kb kstr hd 0 tlen mt (f32-vec-make 8 0.0) (f32-vec-make hd 0.0)))
                  (lt (car ar)) (ot (cdr ar)))
             (if (fx= t0 0)
-              (full-attn-tiles qp kv vv kh hd scale (fx+ t0 64) t-src mt lt ot)
+              (full-tiles-f32v qv qo kv vv koff kstr hd scale (fx+ t0 64) t-src mt lt (copy-f32v ot 0 hd ov))
               (let* ((mnew (rn/fmax32 mv mt))
                      (a (expdiff32 mv mnew)) (b (expdiff32 mt mnew))
-                     (lnew (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b)))
-                     (onew (merge-o-vec ov ot a b 0 hd)))
-                (full-attn-tiles qp kv vv kh hd scale (fx+ t0 64) t-src mnew lnew onew))))))))
+                     (lnew (rn/r32-add (rn/r32-mul lv a) (rn/r32-mul lt b))))
+                (full-tiles-f32v qv qo kv vv koff kstr hd scale (fx+ t0 64) t-src mnew lnew
+                                 (merge-o-f32v ot a b 0 hd ov)))))))))
 
-  ;; Compute all heads of one query row for full-mode attention in O(heads * hd).
-  (def- full-attn-heads ((qrow (pvec f64)) (kv (pvec (pvec f64))) (vv (pvec (pvec f64)))
-                         (qh i64) (heads i64) (qpk i64) (hd i64) (scale f64) (t-src i64) (acc (list f64)))
-    -> (pair bool (list f64))
-    (if (fx>= qh heads)
-      (cons t (reverse acc))
+  ;; Compute all heads of one query row over flat f32-vecs Q/K/V.
+  (def- full-heads-f32v ((qv f32-vec) (qbase i64) (kv f32-vec) (vv f32-vec) (kstr i64)
+                         (qh i64) (heads i64) (qpk i64) (hd i64) (scale f64) (t-src i64)
+                         (acc (list f64))) -> (pair bool (list f64))
+    (if (fx>= qh heads) (cons t (reverse acc))
       (let* ((kh (fx/ qh qpk))
-             (qp (slice-head qrow qh hd))
-             (hr (full-attn-tiles qp kv vv kh hd scale 0 t-src 0.0 0.0 (zero-pvec-f hd (pvec-empty)))))
-        (if (not (car hr))
-          (cons nil nil)
-          (full-attn-heads qrow kv vv (fx+ qh 1) heads qpk hd scale t-src (rev-onto-f (cdr hr) acc))))))
+             (hr (full-tiles-f32v qv (fx+ qbase (fx* qh hd)) kv vv (fx* kh hd) kstr hd scale 0 t-src 0.0 0.0
+                                  (f32-vec-make hd 0.0))))
+        (if (not (car hr)) (cons nil nil)
+          (full-heads-f32v qv qbase kv vv kstr (fx+ qh 1) heads qpk hd scale t-src (rev-onto-f (cdr hr) acc))))))
+
+  ;; Accumulate ot[d] += ej * vp[d] over d in [0, hd) (retained for cross-attn).
+  (def- accum-v-row ((ot (pvec f64)) (vp (list f64)) (ej f64) (d i64) (hd i64)) -> (pvec f64)
+    (if (or (fx>= d hd) (null vp)) ot
+      (accum-v-row (pvec-set ot d (rn/r32-add (pvec-ref ot d) (rn/r32-mul ej (rn/r32 (car vp))))) (cdr vp) ej (fx+ d 1) hd)))
+
+  ;; Merge tile output ot into running O with weights a and b (retained for cross-attn).
+  (def- merge-o-vec ((o (pvec f64)) (ot (pvec f64)) (a f64) (b f64) (d i64) (hd i64)) -> (pvec f64)
+    (if (fx>= d hd) o
+      (merge-o-vec (pvec-set o d (rn/r32-add (rn/r32-mul (pvec-ref o d) a) (rn/r32-mul (pvec-ref ot d) b))) ot a b (fx+ d 1) hd)))
+
+  ;; Divide final O[0..hd-1] by L (retained for cross-attn).
+  (def- div-o-list ((o (pvec f64)) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
+    (if (fx>= d hd) (reverse acc)
+      (let ((q (rn/r32-div (pvec-ref o d) lv)))
+        (if (finite32-p q) (div-o-list o lv (fx+ d 1) hd (cons q acc)) nil))))
 
   ;; Convert 2D list of f64 into pvec of pvec of f64.
   (def- mat->pvec ((rows (list (list f64))) (acc (pvec (pvec f64)))) -> (pvec (pvec f64))
     (if (null rows) acc (mat->pvec (cdr rows) (pvec-push acc (list->pvec-f (car rows) (pvec-empty))))))
 
-  ;; Row loop for ref-full-attn.
-  (def- full-attn-rows ((qv (pvec (pvec f64))) (kv (pvec (pvec f64))) (vv (pvec (pvec f64)))
+  ;; Row loop for ref-full-attn over flat f32-vecs.
+  (def- full-attn-rows ((qv f32-vec) (kv f32-vec) (vv f32-vec) (qstr i64) (kstr i64)
                         (r i64) (n-q i64) (t-src i64) (heads i64) (qpk i64) (hd i64) (scale f64)
                         (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx>= r n-q)
-      (cons (rn/err-ok) (reverse acc))
-      (let ((hr (full-attn-heads (pvec-ref qv r) kv vv 0 heads qpk hd scale t-src nil)))
-        (if (not (car hr))
-          (cons (rn/err-nonfinite) nil)
-          (full-attn-rows qv kv vv (fx+ r 1) n-q t-src heads qpk hd scale (cons (cdr hr) acc))))))
+    (if (fx>= r n-q) (cons (rn/err-ok) (reverse acc))
+      (let ((hr (full-heads-f32v qv (fx* r qstr) kv vv kstr 0 heads qpk hd scale t-src nil)))
+        (if (not (car hr)) (cons (rn/err-nonfinite) nil)
+          (full-attn-rows qv kv vv qstr kstr (fx+ r 1) n-q t-src heads qpk hd scale (cons (cdr hr) acc))))))
 
   ;; True when every row in a 2D float matrix has length >= want.
   (def- mat-rows-min-len? ((rows (list (list f64))) (want i64)) -> bool
@@ -836,7 +749,7 @@
           ((not (kv-head-rows-ok? (car cache) want-bytes)) nil)
           (t (kv-cache-ok? (cdr cache) tsrc want-bytes))))
 
-  ;; Bit-exact full-mode bidirectional 64-position tiled attention (AMPK_OP_ATTN full mode).
+  ;; Bit-exact full-mode bidirectional 64-position tiled attention (AMPK_OP_ATTN full mode, flat AVX2 f32-vec).
   (def ref-full-attn ((q (list (list f64))) (k (list (list f64))) (v (list (list f64)))
                       (heads i64) (kvh i64) (hd i64) (scale f64)) -> (pair i64 (list (list f64)))
     (let ((nq (len q)) (tsrc (len k)) (sc (rn/r32 scale)))
@@ -848,8 +761,11 @@
              (not (mat-rows-min-len? k (fx* kvh hd)))
              (not (mat-rows-min-len? v (fx* kvh hd))))
          (cons (rn/err-arg) nil))
-        (t (full-attn-rows (mat->pvec q (pvec-empty)) (mat->pvec k (pvec-empty)) (mat->pvec v (pvec-empty))
-                           0 nq tsrc heads (fx/ heads kvh) hd sc nil)))))
+        (t (let* ((qstr (fx* heads hd)) (kstr (fx* kvh hd))
+                  (qv (rn/mat->f32v q qstr 0 (f32-vec-make (fx* nq qstr) 0.0)))
+                  (kv (rn/mat->f32v k kstr 0 (f32-vec-make (fx* tsrc kstr) 0.0)))
+                  (vv (rn/mat->f32v v kstr 0 (f32-vec-make (fx* tsrc kstr) 0.0))))
+             (full-attn-rows qv kv vv qstr kstr 0 nq tsrc heads (fx/ heads kvh) hd sc nil))))))
 
   ;; Convert one F32 KV head row into F16 (2*hd) or Q8_0 (34*hd/32) bytes, mirroring C store_kv_row bit-exact.
   (def- encode-kv-row ((xs (list f64)) (kv-fmt i64)) -> (pair i64 (list i64))

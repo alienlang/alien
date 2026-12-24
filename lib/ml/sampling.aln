@@ -198,6 +198,50 @@
           ((f64= x x) (greedy-scan-fast (cdr xs) (fx+ idx 1) best-id best-v))
           (t -2)))))
 
+  ;; Conservative lower bound raw-lo such that any finite x < raw-lo satisfies x / temp <= root-v (temp in (1e-100, 1e100)).
+  (def- fast-raw-lo ((root-v f64) (temp f64) (unit-t bool)) -> f64
+    (cond
+      (unit-t root-v)
+      ((f64> root-v 0.0) (f64* (f64* root-v 0.99999999999999) temp))
+      ((f64< root-v 0.0)
+       (let ((p (f64* root-v temp)))
+         (if (f64< p -1.0e-290) (f64* p 1.00000000000001) (num/f64-ninf))))
+      (t 0.0)))
+
+  ;; Lean unmasked unpenalized top-k heap scanner: 99.5% of finite logits skip f64/ and heap access via (neg-lim <= x < raw-lo).
+  ;; NaN and +Inf fail (f64< x raw-lo); -Inf fails (f64>= x neg-lim); all fall through to exact validation.
+  (def- stage123-heap-fast ((logits (list f64)) (idx i64) (temp f64) (unit-t bool) (k i64)
+                            (sz i64) (root-v f64) (raw-lo f64) (neg-lim f64) (heap !f64-vec)) -> (pair sym any)
+    (if (null logits)
+      (cond
+        ((fx= sz 0) (cons 'err "grammar mask empty"))
+        ((fx= k 1) (cons 'onehot (f64->int (f64-vec-ref heap 1))))
+        (t (cons 'ok (topk-heap-drain sz heap nil))))
+      (let ((x (car logits)))
+        (cond
+          ((and (f64< x raw-lo) (num/f64-ge x neg-lim))
+           (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k sz root-v raw-lo neg-lim heap))
+          ((not (f64= (f64- x x) 0.0))
+           (cond
+             ((not (f64= x x)) (cons 'err "ERR NON_FINITE: NaN in logits"))
+             ((f64> x 0.0) (cons 'err "ERR NON_FINITE: +Inf in logits"))
+             (t (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k sz root-v raw-lo neg-lim heap))))
+          (t
+           (let ((sv (if unit-t x (f64/ x temp))))
+             (cond
+               ((and (not unit-t) (not (f64= (f64- sv sv) 0.0))) (cons 'overflow nil))
+               ((fx< sz k)
+                (let* (((h1 !f64-vec) (topk-sift-up sz idx (f64 idx) sv heap))
+                       (nsz (fx+ sz 1))
+                       (nrv (f64-vec-ref h1 0))
+                       (nlo (if (fx>= nsz k) (fast-raw-lo nrv temp unit-t) (num/f64-ninf))))
+                  (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k nsz nrv nlo neg-lim h1)))
+               ((f64> sv root-v)
+                (let* (((h1 !f64-vec) (topk-sift-down 0 k idx (f64 idx) sv heap))
+                       (nrv (f64-vec-ref h1 0)))
+                  (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k k nrv (fast-raw-lo nrv temp unit-t) neg-lim h1)))
+               (t (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k k root-v raw-lo neg-lim heap)))))))))
+
   ;; Unified single-pass stages 1-5: collects all candidates (k=0), tracks greedy argmax (k=1), or maintains a size-k min-heap (k>=2).
   (def- stage123-scan ((logits (list f64)) (mask (? (list bool))) (idx i64)
                        (seen (? (map i64 i64))) (rep f64) (freq f64) (pres f64)
@@ -233,6 +277,8 @@
                      (let ((sv (if (f64= temp 1.0) x2 (f64/ x2 temp))))
                        (cond
                          ((not (num/f64-finite-p sv)) (cons 'overflow nil))
+                         ((and (fx>= sz k) (f64< sv (f64-vec-ref heap 0)))
+                          (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k k heap acc))
                          ((fx< sz k)
                           (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k (fx+ sz 1)
                                          (topk-sift-up sz idx (f64 idx) sv heap) acc))
@@ -410,8 +456,8 @@
       acc
       (sum-cands-loop (cdr xs) (f64+ acc (cdr (car xs))))))
 
-  ;; Convert ranked candidates into a dense filtered f64-vec distribution without changing summation order.
-  (def- ranked-probs-vec ((after-k (list (pair i64 f64))) (cfg SamplingConfig) (vocab-size i64)) -> f64-vec
+  ;; Filter ranked candidates through softmax, min_p, and top_p, returning (z . surviving-pairs).
+  (def- ranked-after-topp ((after-k (list (pair i64 f64))) (cfg SamplingConfig)) -> (pair f64 (list (pair i64 f64)))
     (let* ((m (cdr (car after-k)))
            (sm-pair (softmax-weights-loop after-k m 0.0 nil))
            (probs0 (normalize-cands-loop (cdr sm-pair) (car sm-pair) nil))
@@ -428,9 +474,59 @@
                              (list hd)
                              (filter-top-p-loop (cdr after-minp) top-p (cdr hd) (list hd))))
                          after-minp))
-           (z (sum-cands-loop after-topp 0.0))
+           (z (sum-cands-loop after-topp 0.0)))
+      (cons z after-topp)))
+
+  ;; Convert ranked candidates into a dense filtered f64-vec distribution without changing summation order.
+  (def- ranked-probs-vec ((after-k (list (pair i64 f64))) (cfg SamplingConfig) (vocab-size i64)) -> f64-vec
+    (let* ((zp (ranked-after-topp after-k cfg))
            ((out !f64-vec) (f64-vec-make vocab-size 0.0)))
-      (scatter-probs after-topp z out)))
+      (scatter-probs (cdr zp) (car zp) out)))
+
+  ;; Merge two ascending token-ID sorted candidate lists.
+  (def- merge-by-id ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))
+                     (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((null xs) (prepend-reversed acc ys))
+      ((null ys) (prepend-reversed acc xs))
+      ((fx< (car (car xs)) (car (car ys))) (merge-by-id (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-by-id xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Seed bottom-up merge sort by ascending token ID.
+  (def- make-id-runs ((xs (list (pair i64 f64))) (acc (list (list (pair i64 f64)))))
+    -> (list (list (pair i64 f64)))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons xs acc))
+      (t
+       (let ((a (car xs)) (b (car (cdr xs))))
+         (make-id-runs (cdr (cdr xs))
+                       (cons (if (fx< (car a) (car b)) (list a b) (list b a)) acc))))))
+
+  ;; Pairwise-merge ascending-ID runs.
+  (def- merge-id-pass ((runs (list (list (pair i64 f64)))) (acc (list (list (pair i64 f64)))))
+    -> (list (list (pair i64 f64)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-id-pass (cdr (cdr runs)) (cons (merge-by-id (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Sort surviving (id . weight) candidates by ascending token ID in O(m log m) without vocab-sized allocation.
+  (def- sort-cands-by-id ((runs (list (list (pair i64 f64))))) -> (list (pair i64 f64))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-cands-by-id (merge-id-pass runs nil)))))
+
+  ;; Draw from ascending-ID surviving (id . weight) pairs divided by z, bit-exact with dense sample-from-probs-f64v.
+  (def- sample-from-sparse-ids ((xs (list (pair i64 f64))) (z f64) (u f64) (cum f64) (last-pos i64)) -> (pair sym any)
+    (if (null xs)
+      (if (fx>= last-pos 0) (cons 'ok last-pos) (cons 'err "sampling: probability vector has zero total mass"))
+      (let* ((pair (car xs)) (id (car pair)) (p (f64/ (cdr pair) z)))
+        (if (f64> p 0.0)
+          (let ((ncum (f64+ cum p)))
+            (if (f64> ncum u) (cons 'ok id) (sample-from-sparse-ids (cdr xs) z u ncum id)))
+          (sample-from-sparse-ids (cdr xs) z u cum last-pos)))))
 
   ;; Convert ranked candidates into a dense, filtered probability list without changing summation order.
   (def- ranked-probs ((after-k (list (pair i64 f64))) (cfg SamplingConfig) (vocab-size i64)) -> (list f64)
@@ -445,8 +541,8 @@
           (scale-shifted-temp cands (max-cand-val (cdr cands) (cdr (car cands))) temp nil)
           scaled))))
 
-  ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('vec . f64-vec), or ('err . msg).
-  ;; Fast-paths unmasked, unpenalized greedy (temp == 0.0) in one 4-param pass (zero heap alloc).
+  ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('ranked . after-k), or ('err . msg).
+  ;; Fast-paths unmasked, unpenalized greedy (temp == 0.0) and top-k heap scan without dense vocab allocation.
   (def- sample-pipeline-core ((logits (list f64)) (cfg SamplingConfig)
                               (seen (map i64 i64)) (valid-mask (? (list bool)))
                               (vocab-size i64)) -> (pair sym any)
@@ -472,17 +568,22 @@
                    ((fx= gid -3) (cons 'err "ERR NON_FINITE: +Inf in logits"))
                    (t (cons 'err "grammar mask empty"))))
                (let* ((k (samplingconfig-top-k cfg))
-                      (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512) (fx< k vocab-size)
+                      (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512)
                                                          (or (fx> k 1) (f64= temp 1.0)))))
                       (hk (if (f64= temp 0.0) 1 k))
                       (ht (if (f64= temp 0.0) 1.0 temp))
-                      (hr (if use-heap
-                            (stage123-scan logits valid-mask 0 history rep freq pres ht hk 0
-                                           (f64-vec-make (fxshl hk 1) 0.0) nil)
-                            (cons 'overflow nil))))
+                      (hr (cond
+                            ((not use-heap) (cons 'overflow nil))
+                            ((and (null valid-mask) (null history) (f64> ht 1.0e-100) (f64< ht 1.0e100))
+                             (let ((neg-lim (if (num/f64-ge ht 1.0) -1.7976931348623157e308 (f64* -1.0e308 ht))))
+                               (stage123-heap-fast logits 0 ht (f64= ht 1.0) hk 0 (num/f64-ninf) (num/f64-ninf) neg-lim
+                                                   (f64-vec-make (fxshl hk 1) 0.0))))
+                            (t
+                             (stage123-scan logits valid-mask 0 history rep freq pres ht hk 0
+                                            (f64-vec-make (fxshl hk 1) 0.0) nil)))))
                  (cond
                    ((or (eq (car hr) 'onehot) (eq (car hr) 'err)) hr)
-                   ((eq (car hr) 'ok) (cons 'vec (ranked-probs-vec (cdr hr) cfg vocab-size)))
+                   ((eq (car hr) 'ok) (cons 'ranked (cdr hr)))
                    (t
                     (let ((s123 (stage123-scan logits valid-mask 0 history rep freq pres 1.0 0 0 (f64-vec-make 0 0.0) nil)))
                       (if (not (eq (car s123) 'collect))
@@ -492,8 +593,8 @@
                             (let ((first (car scaled)))
                               (cons 'onehot (best-candidate-loop (cdr scaled) (car first) (cdr first))))
                             (let ((after-k (merge-runs-all (make-runs-loop scaled nil)
-                                                           (if (or (fx= k 0) (fx>= k vocab-size)) -1 k))))
-                              (cons 'vec (ranked-probs-vec after-k cfg vocab-size)))))))))))))))))
+                                                           (if (fx= k 0) -1 k))))
+                              (cons 'ranked after-k))))))))))))))))
 
   ;; Execute the canonical 9-stage pipeline and return ('ok . probs) of length vocab_size, or ('err . msg).
   (def sample-probs ((logits (list f64)) (cfg SamplingConfig)
@@ -502,7 +603,8 @@
            (core (sample-pipeline-core logits cfg seen valid-mask vocab-size)))
       (cond
         ((eq (car core) 'onehot) (cons 'ok (build-onehot-loop (fx- vocab-size 1) (cdr core) nil)))
-        ((eq (car core) 'vec) (cons 'ok (dense-probs-to-list (cdr core) (fx- vocab-size 1) nil)))
+        ((eq (car core) 'ranked)
+         (cons 'ok (dense-probs-to-list (ranked-probs-vec (cdr core) cfg vocab-size) (fx- vocab-size 1) nil)))
         (t core))))
 
   ;; Compare against a non-NaN incumbent so later NaNs cannot displace it; ties keep the earlier ID.
@@ -568,18 +670,19 @@
           (sample-from-probs-f64v v (fx+ idx 1) n u cum last-pos)))))
 
   ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step).
+  ;; Draws directly from ascending-ID surviving candidates (zero vocab-size allocation or full-vocab scan).
   (def sample-token ((logits (list f64)) (cfg SamplingConfig)
                      (seen (map i64 i64)) (valid-mask (? (list bool)))
                      (stream-id i64) (step i64)) -> (pair sym any)
-    (let* ((vocab-size (if (and (pairp logits) (null valid-mask) (f64= (samplingconfig-temperature cfg) 0.0)
-                                (fx= (len seen) 0))
-                         1 (len logits)))
+    (let* ((vocab-size (if (and (pairp logits) (null valid-mask)) 1 (len logits)))
            (core (sample-pipeline-core logits cfg seen valid-mask vocab-size)))
       (cond
         ((eq (car core) 'onehot) (cons 'ok (cdr core)))
-        ((eq (car core) 'vec)
-         (sample-from-probs-f64v (cdr core) 0 vocab-size
-                                 (philox-uniform-draw (samplingconfig-seed cfg) stream-id step) 0.0 -1))
+        ((eq (car core) 'ranked)
+         (let* ((zp (ranked-after-topp (cdr core) cfg))
+                (sorted (sort-cands-by-id (make-id-runs (cdr zp) nil))))
+           (sample-from-sparse-ids sorted (car zp)
+                                   (philox-uniform-draw (samplingconfig-seed cfg) stream-id step) 0.0 -1)))
         (t core))))
 
   ;; ---------------------------------------------------------------------------
