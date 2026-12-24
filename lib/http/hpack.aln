@@ -223,10 +223,11 @@
              (f (make-hpackfield (sub s pos end) (static-val-at (fx+ idx 1)) 0)))
         (unpack-static-fields s (fx+ end 1) n (fx+ idx 1) (vec-set out idx f)))))
 
-  ;; Builds the 61 static fields vector for a decoder.
-  (def- static-fields () -> (vec HpackField)
-    (let ((s (static-names-packed)))
-      (unpack-static-fields s 0 (len s) 0 (vec-make 61 (empty-field)))))
+  ;; Builds the 61 static fields vector for a decoder (cold non-inlined guard prevents LICM pressure bloat in hpack-decoder-new-limits).
+  (def- static-fields ((g i64)) -> (vec HpackField)
+    (if (fx< g 0) (static-fields 0)
+      (let ((s (static-names-packed)))
+        (unpack-static-fields s 0 (len s) 0 (vec-make 61 (empty-field))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Prefix integers (Section 5.1)
@@ -645,7 +646,7 @@
 
   ;; A decoder with the given limits; the initial table size is min(4096, max-table-size) as HTTP/2 requires.
   (def hpack-decoder-new-limits ((lim HpackLimits)) -> HpackDecoder
-    (let* ((mx (hpacklimits-max-table-size lim)) (cap (if (fx< mx 4096) mx 4096)) (sf (static-fields))
+    (let* ((mx (hpacklimits-max-table-size lim)) (cap (if (fx< mx 4096) mx 4096)) (sf (static-fields 0))
            (irbf (fxor (hpacklimits-max-list-bytes lim) (fxshl (hpacklimits-max-fields lim) 28)))
            (cfg (make-hpackdeccfg sf (static-sizes-loop sf 0 (i32-vec-make 61 0)) (hf/huff-lut32-new)
                                   (i32-vec-make 128 0) (hpacklimits-max-string-bytes lim) irbf lim)))
@@ -1718,21 +1719,11 @@
                (name-index-large lg ins min-live nm nh))))))))
 
   ;; Zero-tag-check, zero-jump-table frequency-ordered inline static-name classifier (1-2 branches for 70%+ of HTTP/2 headers!):
-  ;; returns > 0 static index, -1 definitely non-static, or 0 fall back to zero-collision O(1) sprobe perfect hash!
+  ;; checks ':' (58) pseudo-headers FIRST, then 'a'/'c'/'u'/...; returns > 0 static index, -1 non-static, or 0 -> sprobe.
   (defmacro static-name-fast-inline (nm n)
     `(if (fx= ,n 0) -1
        (let ((b0# (byte ,nm 0)))
          (cond
-           ((fx= b0# 97)
-            (cond
-              ((fx= ,n 15) (if (fx= (bytes-u56-at ,nm 0) 12794400038151009)
-                             (let ((b14# (byte ,nm 14)) (w1# (bytes-u56-at ,nm 7)))
-                               (cond ((and (fx= b14# 103) (fx= w1# 31078127524605541)) 16)
-                                     ((and (fx= b14# 101) (fx= w1# 29099079475552620)) 17)
-                                     (t 0))) 0))
-              ((fx= ,n 13) (if (and (fx= (bytes-u56-at ,nm 6) 31084746152966761) (fx= (bytes-u56-at ,nm 0) 29680695374017889)) 23 0))
-              ((fx= ,n 6) (if (and (fx= (bytes-u16-at ,nm 4) 29808) (fx= (bytes-u32-at ,nm 0) 1701012321)) 19 0))
-              (t 0)))
            ((fx= b0# 58)
             (cond
               ((fx= ,n 5) (if (fx= (bytes-u32-at ,nm 1) 1752457584) 4 -1))
@@ -1743,6 +1734,16 @@
                                   (t -1))))
               ((fx= ,n 10) (if (and (fx= (bytes-u56-at ,nm 3) 34186468422281332) (fx= (bytes-u56-at ,nm 0) 32210641766146362)) 1 -1))
               (t -1)))
+           ((fx= b0# 97)
+            (cond
+              ((fx= ,n 15) (if (fx= (bytes-u56-at ,nm 0) 12794400038151009)
+                             (let ((b14# (byte ,nm 14)) (w1# (bytes-u56-at ,nm 7)))
+                               (cond ((and (fx= b14# 103) (fx= w1# 31078127524605541)) 16)
+                                     ((and (fx= b14# 101) (fx= w1# 29099079475552620)) 17)
+                                     (t 0))) 0))
+              ((fx= ,n 13) (if (and (fx= (bytes-u56-at ,nm 6) 31084746152966761) (fx= (bytes-u56-at ,nm 0) 29680695374017889)) 23 0))
+              ((fx= ,n 6) (if (and (fx= (bytes-u16-at ,nm 4) 29808) (fx= (bytes-u32-at ,nm 0) 1701012321)) 19 0))
+              (t 0)))
            ((fx= b0# 99)
             (cond
               ((fx= ,n 6) (if (and (fx= (bytes-u16-at ,nm 4) 25961) (fx= (bytes-u32-at ,nm 0) 1802465123)) 32 0))
@@ -1932,7 +1933,7 @@
   (def- enc-loop ((sb !strbuf) (cfg HpackEncCfg) (fs (list HpackField)) (tb ETable)
                   (hcodes i32-vec) (huff i64)) -> (values HpackEncoder str)
     (if (null fs)
-      (let ((cfg2 (if (and (fx> huff 0) (fx>= (et-ins tb) 16) (fx< (i32-vec-len hcodes) 17408))
+      (let ((cfg2 (if (and (fx> huff 0) (fx< (i32-vec-len hcodes) 17408) (fx>= (et-ins tb) 16))
                     (promote-enc-cfg cfg 0) cfg)))
         (values (make-hpackencoder tb cfg2 -1) (freeze-sb sb 0)))
       (let* ((f (car fs))

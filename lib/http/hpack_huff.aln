@@ -90,27 +90,26 @@
   (def- copy-enc32-lo ((src i32-vec) (i i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i 771) dst (copy-enc32-lo src (fx+ i 1) (i32-vec-set dst i (i32-vec-ref src i)))))
 
-  ;; Fills column b0 of the compact 128x128 ASCII 2-byte pair encode table at dst[1024 + ((b1<<7) | b0)] for b1 in 0..127:
-  ;; admits all <=14-bit ASCII pairs with combined length l0+l1 <= 26 (fits signed i32 >= 0); indexed in 3 ops via w16 - ((w16 >> 1) & 16256)!
-  (def- fill-pair-row ((src i32-vec) (c0 i64) (l0 i64) (b0 i64) (b1 i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= b1 128)
-      dst
-      (let ((t1 (i32-vec-ref src b1)))
-        (if (and (fx< t1 1048576) (fx<= (fx+ l0 (fxand t1 31)) 26))
-          (let* ((l1 (fxand t1 31))
-                 (v (fxor (fxshl (fxor (fxshl c0 l1) (fxshr t1 5)) 5) (fx+ l0 l1))))
-            (fill-pair-row src c0 l0 b0 (fx+ b1 1) (i32-vec-set dst (fx+ 1024 (fxor (fxshl b1 7) b0)) v)))
-          (fill-pair-row src c0 l0 b0 (fx+ b1 1) dst)))))
-
-  ;; Fills all 128 columns of the compact 128x128 ASCII 2-byte pair encode table (all <=14-bit pairs with l0+l1 <= 26 -> >= 0, else -1).
-  (def- fill-pair-rows ((src i32-vec) (b0 i64) (dst !i32-vec)) -> i32-vec
+  ;; Fills row b1 of the compact 128x128 ASCII 2-byte pair encode table at dst[1024 + ((b1<<7) | b0)] for b0 in 0..127
+  ;; (sequential contiguous cache-line writes!): admits all <=14-bit ASCII pairs with combined length l0+l1 <= 26 (signed i32 >= 0).
+  (def- fill-pair-row ((src i32-vec) (c1 i64) (l1 i64) (row i64) (b0 i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= b0 128)
       dst
       (let ((t0 (i32-vec-ref src b0)))
-        (if (fx< t0 1048576)
-          (fill-pair-rows src (fx+ b0 1)
-                          (fill-pair-row src (fxshr t0 5) (fxand t0 31) b0 0 dst))
-          (fill-pair-rows src (fx+ b0 1) dst)))))
+        (if (and (fx< t0 1048576) (fx<= (fx+ (fxand t0 31) l1) 26))
+          (let ((v (fxor (fxshl (fxor (fxshl (fxshr t0 5) l1) c1) 5) (fx+ (fxand t0 31) l1))))
+            (fill-pair-row src c1 l1 row (fx+ b0 1) (i32-vec-set dst (fx+ row b0) v)))
+          (fill-pair-row src c1 l1 row (fx+ b0 1) dst)))))
+
+  ;; Fills all 128 rows of the compact 128x128 ASCII 2-byte pair encode table (all <=14-bit pairs with l0+l1 <= 26 -> >= 0, else -1).
+  (def- fill-pair-rows ((src i32-vec) (b1 i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= b1 128)
+      dst
+      (let ((t1 (i32-vec-ref src b1)))
+        (if (fx< t1 1048576)
+          (fill-pair-rows src (fx+ b1 1)
+                          (fill-pair-row src (fxshr t1 5) (fxand t1 31) (fx+ 1024 (fxshl b1 7)) 0 dst))
+          (fill-pair-rows src (fx+ b1 1) dst)))))
 
   ;; Promotes a 771-lane encode table into a fused 17,408-lane table ([0..770] single-byte, [1024..17407] 128x128 ASCII pairs, 68 KiB).
   ;; Tables with len >= 17,408 use the pair layout; shorter tables (>= 771 lanes) use the base single-byte layout.
@@ -635,12 +634,15 @@
                          (i32-vec-set cur l idx) (i32-vec-set nxt l code)
                          (i32-vec-set l1 (fx+ (fx+ off 64) l) idx)))))
 
-  ;; Parameterized i32-vec Huffman LUT builder (bits in 12..14; total lanes = (1<<bits) + 353).
+  ;; Parameterized i32-vec Huffman LUT builder (bits in 12..14; total lanes = (1<<bits) + 353; cold non-inlined guard
+  ;; prevents inlining into hpack-decoder-new-limits / hpack-huffman-decode -> 0 LICM fallbacks and smaller RX/.code!).
   (def- lut-build32 ((bits i64)) -> i32-vec
-    (let* ((off (fxshl 1 bits))
-           (ls (huff-lens-str))
-           ((l0 !i32-vec) (lut-count-lens ls 0 off (fill32 (i32-vec-make (fx+ off 353) 0) 0 off -2147483648))))
-      (lut-first-codes ls 1 0 0 bits off (i32-vec-make 31 0) (i32-vec-make 31 0) l0)))
+    (if (fx< bits 0)
+      (lut-build32 13)
+      (let* ((off (fxshl 1 bits))
+             (ls (huff-lens-str))
+             ((l0 !i32-vec) (lut-count-lens ls 0 off (fill32 (i32-vec-make (fx+ off 353) 0) 0 off -2147483648))))
+        (lut-first-codes ls 1 0 0 bits off (i32-vec-make 31 0) (i32-vec-make 31 0) l0))))
 
   ;; Builds a 13-bit 8,545-lane i32-vec decode table (34.2 KiB, decodes all 6+7 and 5+8 ASCII pairs in ONE single load!).
   (def huff-lut32-new () -> i32-vec
