@@ -39,6 +39,8 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Verification, Cryptography & Security
 
+- **[Lean Proof Authoring](agents/proof-authoring.md)**: Choosing tests or proofs, binding claims to production
+  and reporting verified guarantees.
 - **[Verification & Security](verification-and-security.md)**: Contracts and refinements, mechanized Lean 4.36.0 extraction (`--lean`/`--verify`), certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capability/effect soundness, W^X and `seccomp-bpf` sandboxes, and complete Lean 4 theorem inventory.
 - **[Translation Validation (`--verify-compile`)](translation-validation.md)**: Per-compile Lean 4.36.0 translation validation (`build/alien-tv`), CLI flags, certificate bundles, and guarantee boundaries.
 - **[Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)**: Unified dual-body convention pairing pure reference bodies with fast SIMD/hardware leaves under `DualBodyLeafContract.lean` and `make verify-hw-leaves`.
@@ -104,7 +106,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-22-docs),
-    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-28-docs),
+    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-29-docs),
     [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs),
     [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
     [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-8-docs),
@@ -112,6 +114,8 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
     [`designs/audio/`](designs/README.md#audio-dsp-docsdesignsaudio-3-docs),
     [`designs/crypto/`](designs/README.md#cryptography--audit-scopes-docsdesignscrypto-3-docs),
     [`designs/games/`](designs/README.md#aliengames-docsdesignsgames-1-docs)
+- **[Lean Proof Coupling (draft)](designs/compiler/lean-coupling-remediation-design.md)**:
+  File decisions, production mutation gates, replacement tests and reporting rules.
 - **[Large Cold `-O2` & Self-Compile Speed, Phase 2 (approved)](designs/compiler/alien-large-compile-speed-p2-design.md)**:
   Six-lane design (leaf-pass gates and batched window-guard hoists, revision-tagged function contexts and
   fixnum dom-prop keys, an `-O1` x86-64 backend tier, flat AIR records and interned opcodes, IPA traversal
