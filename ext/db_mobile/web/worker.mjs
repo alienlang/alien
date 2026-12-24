@@ -12,7 +12,7 @@ export const DEFAULT_MAX_SLOTS = 4, DEFAULT_WORKER_MEMORY_BUDGET = 256 * 1024 * 
 export const DEFAULT_DB_HEAP_BUDGET = 16 * 1024 * 1024, DEFAULT_GC_HEADROOM = 1024 * 1024;
 export const STATIC_QUARANTINE_OVERHEAD = 8192, BOOTSTRAP_ALLOWANCE = 262144;
 export const DESTROY_ALLOWANCE = 262144, BASE_WASM_RUNTIME_OVERHEAD = 2 * 1024 * 1024;
-const WEB_CHUNK_BYTES = 1048576, WEB_MAX_SEALED_SEG = 67371192;
+const WEB_CHUNK_BYTES = 1048576;
 const { OP, dbErr, assertI61: i61, assertU60: u60, toOwnedBytes, snapSealCfg, wipeSealCfg, defaultRng, errStr } = C;
 const randomU60 = (rng) => (C.readU64LE(rng(8), 0) & C.U60_MAX) || 1n;
 const wipeAll = (...xs) => { for (const x of xs) if (x instanceof Uint8Array) x.fill(0); };
@@ -291,60 +291,57 @@ export class AlienDBWorkerHost {
   }
   async _publishWritableOpen(br, ctx, openOut, sealSt, dm, dc, hb, reqWr, toRo) {
     const [, , tgtSlot, manB, newLog, newHdr, newlyObs] = openOut.endBody;
+    const fallback = async () => ({ fallbackRo: true, live: await toRo() });
     try { await this.adapter.runCreationBarrierAndStabilize(ctx); }
-    catch (e) { if (ctx.isUnstable || reqWr) throw e; await toRo(); return { fallbackRo: true }; }
+    catch (e) {
+      if (ctx.isUnstable || reqWr) throw e;
+      return fallback();
+    }
     const sess = ctx.createSession(dm, dc, hb), doFl = dm !== C.DUR_MODE_NONE, newGen = openOut.selGen + 1n;
-    let pSeq = 0n, pFirst = 0n, pSalt = null;
+    let pair, published = false;
     try {
-      let hdrW = newHdr, manW = manB;
-      if (sealSt) {
-        pSeq = C.parseLogSeq(newLog) ?? 0n;
-        const lm = this._sealLogAndMan(sealSt.bridge, sealSt.kr, pSeq, newHdr, manB, sealSt.logs);
-        hdrW = lm.hdrW; manW = lm.manW; pFirst = lm.firstLsn; pSalt = lm.salt;
-      }
-      await sess.writeFile(newLog, hdrW, { pin: true, truncate: true });
+      const seq = sealSt ? C.parseLogSeq(newLog) ?? 0n : 0n;
+      pair = sealSt ? this._sealLogAndMan(sealSt.sealBridge, sealSt.sealKr, seq, newHdr, manB, sealSt.sealLogs)
+        : { hdrW: newHdr, manW: manB };
+      await sess.writeFile(newLog, pair.hdrW, { pin: true, truncate: true });
       if (doFl) await sess.flushFile(newLog);
-      await sess.writeManifestSlot(Number(tgtSlot), manW, doFl);
-      if (sealSt && pSalt) {
-        this._recSealLog(sealSt.logs, pSeq, pSalt, pFirst, 0n);
-        sealSt.activeLogSeq = pSeq; sealSt.activeLogSalt = pSalt.slice(); sealSt.activeLogOffset = 100n;
-        wipeAll(pSalt); pSalt = null;
+      await sess.writeManifestSlot(Number(tgtSlot), pair.manW, doFl);
+      if (sealSt) {
+        this._recSealLog(sealSt.sealLogs, seq, pair.salt, pair.firstLsn, 0n);
+        Object.assign(sealSt, { activeLogSeq: seq, activeLogSalt: pair.salt });
       }
-    } catch (e) { wipeAll(pSalt); sess.closeHandles(); if (reqWr) throw e; await toRo(); return { fallbackRo: true }; }
-    try {
+      published = true;
       execOk(br, OP.MANIFEST_PUBLISHED, [newGen]);
       await sess.pinFile('manifest.0', false); await sess.pinFile('manifest.1', false);
       await sess.setActiveLog(newLog, false);
       if (Array.isArray(newlyObs)) await this._deleteObsoleteFiles(sess, newLog, newlyObs);
       return { fallbackRo: false, session: sess, activeLogName: newLog, finalManifestGen: newGen };
-    } catch (e) { sess.closeHandles(); throw e; }
-  }
-  async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl) {
-    let s0 = ctx.slot0Bytes, s1 = ctx.slot1Bytes;
-    if (!sealSnap) {
-      if (C.isSealedManifestSlotBytes(s0) || C.isSealedManifestSlotBytes(s1))
-        throw dbErr('unsupported-profile', 'sealed db requires seal key');
-      return { s0, s1, sb: null, kr: 0n, sealSt: null };
+    } catch (e) {
+      wipeAll(pair?.salt);
+      sess.closeHandles();
+      if (published || reqWr) throw e;
+      return fallback();
     }
-    const sb = await this._resolveSealBridge(sealSrc, sealWasmUrl); let kr = 0n;
-    try {
-      kr = sb.openKeyring(sealSnap);
-      const pk = sb.selectAndOpenManifest(kr, sealSnap.minGeneration ?? 0n, s0, s1);
-      const sealSt = {
-        bridge: sb, kr, cutLsn: pk.cutLsn, durableFrontier: pk.durableFrontier, logs: pk.logs,
-        activeLogSeq: 0n, activeLogSalt: new Uint8Array(24), activeLogOffset: 100n,
-      };
-      s0 = pk.selectedSlot === 0 ? pk.unsealedSlot : new Uint8Array(0);
-      s1 = pk.selectedSlot === 1 ? pk.unsealedSlot : new Uint8Array(0);
-      return { s0, s1, sb, kr, sealSt };
-    } catch (e) { if (kr >= 1n) sb.closeKeyring(kr); sb.dispose(); throw e; }
+  }
+  async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}) {
+    const slots = [ctx.slot0Bytes, ctx.slot1Bytes];
+    if (!sealSnap) return C.need(slots.some(C.isSealedManifestSlotBytes) ? null : { slots },
+      'unsupported-profile', 'sealed db requires seal key');
+    state.sealBridge = await this._resolveSealBridge(sealSrc, sealWasmUrl);
+    state.sealKr = state.sealBridge.openKeyring(sealSnap);
+    const pk = state.sealBridge.selectAndOpenManifest(state.sealKr, sealSnap.minGeneration ?? 0n, ...slots);
+    state.sealLogs = pk.logs;
+    const tails = C.wcCtl(39, [pk.cutLsn, pk.durableFrontier, pk.logs.map((l) => [l.firstLsn, l.replayEndLsn])]);
+    if (!Array.isArray(tails) || tails.length !== pk.logs.length) throw dbErr('database-corrupt', 'seal ring');
+    // Insert backwards so the first entry still wins on duplicate sequences.
+    const windows = new Map(pk.logs.map(({ seq, salt }, i) => [seq, [seq, salt, ...tails[i]]]).reverse());
+    const empty = new Uint8Array(0);
+    return { slots: pk.selectedSlot ? [empty, pk.unsealedSlot] : [pk.unsealedSlot, empty], windows };
   }
   open(options) {
     return this._withSetup(options, async (o, wasmSrc, sealSrc, sealSnap) => {
-      const {
-        name, expectedSchemaVersion: sv = 1n, requireWritable: reqWr = false,
-        gcHeadroom: gc = BigInt(DEFAULT_GC_HEADROOM), profile = 'core', wasmUrl, openVerify, segFormat,
-        sealWasmUrl,
+      const { name, expectedSchemaVersion: sv = 1n, requireWritable: reqWr = false,
+        gcHeadroom: gc = BigInt(DEFAULT_GC_HEADROOM), profile = 'core', wasmUrl, openVerify, segFormat, sealWasmUrl
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
       // Wasm op 34 takes openVerify as an enum string or safe Number, segFormat as a Number or 1n/2n, gc as u60 bigint,
@@ -354,127 +351,113 @@ export class AlienDBWorkerHost {
       if (!Array.isArray(obTail)) throw dbErr('bad-arg', 'invalid open options');
       const sds = encodeSearchDefs(o.searchDefs ?? []);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
-      let ctx = null, br = null, sess = null, ok = false, sb = null, kr = 0n, sealSt = null;
+      const sealSt = sealSnap ? {} : null;
+      let ctx, br, sess, ok = false;
       try {
         ctx = await this.adapter.openPrepare(name);
-        const { mode: dm, cls: dc } = ctx.rec, aCls = this._probeCls(dm);
+        const { mode: dm, cls: dc, heapBudget: hb } = ctx.rec, aCls = this._probeCls(dm);
         const pol0 = C.planOpenPolicy((ctx.quarantined ? 1 : 0) | (ctx.isUnstable ? 2 : 0), dm, dc, aCls);
         if (pol0 === -2) throw dbErr('durability-unavailable', 'unstable requires writable');
-        const sr = await this._openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl); ({ sb, kr, sealSt } = sr);
+        const { slots, windows } = await this._openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, sealSt);
         const mod = await this._resolveWasm(profile, wasmSrc, wasmUrl);
-        const selectMan = (b) => {
-          const sel = execOk(b, OP.OPEN_SELECT, [sr.s0, sr.s1]), [, , mB, cB, hb] = sel[0];
-          if (C.planOpenPolicy(4, dm, dc, aCls, Number(mB), Number(cB), ctx.rec.heapBudget, hb) === -1)
+        let freeBytes, inc;
+        const replay = async (retry) => {
+          if (retry) br.dispose();
+          br = this._createBridge(mod, expLvl);
+          const sel = execOk(br, OP.OPEN_SELECT, slots), [, , m, c, budget] = sel[0];
+          if (C.planOpenPolicy(4, dm, dc, aCls, Number(m), Number(c), hb, budget) === -1)
             throw dbErr('database-corrupt', 'manifest mismatch');
-          return { sel, hb };
+          if (!retry) {
+            rsv.addBytes(Number(hb));
+            freeBytes = await this.adapter.sampleFreeSpace(true);
+          }
+          inc = this._nextIncarnation++;
+          return this._continueOpen(br, ctx, sel, { expectedSchemaVersion: sv, adapterClass: aCls, freeBytes,
+            gcHeadroom: gc, incarnation: inc, sealState: sealSt, windows, sds, obTail,
+            adapterWritable: !retry && pol0 === 1, requireWritable: !retry && Boolean(reqWr || ctx.isUnstable) });
         };
-        br = this._createBridge(mod, expLvl);
-        const { sel, hb } = selectMan(br); rsv.addBytes(Number(hb));
-        const freeB = await this.adapter.sampleFreeSpace(true); let inc = this._nextIncarnation++;
-        const cOpts = { expectedSchemaVersion: sv, adapterClass: aCls, freeBytes: freeB, gcHeadroom: gc,
-          sealState: sealSt, sds, obTail };
-        const out = await this._continueOpen(br, ctx, sel, {
-          ...cOpts, requireWritable: Boolean(reqWr || ctx.isUnstable), adapterWritable: pol0 === 1, incarnation: inc,
-        });
-        const [wr, deg, , , , , , needFence] = out.endBody;
-        const st = { ro: !wr, deg: Boolean(deg), log: `log-${out.activeLogSeq}.adml`, lsn: out.finalLsn,
-          gen: out.selGen };
-        const toRo = async () => {
-          if (sess) sess.closeHandles(); br.dispose();
-          const b2 = this._createBridge(mod, expLvl), i2 = this._nextIncarnation++;
-          try {
-            const roOut = await this._continueOpen(b2, ctx, selectMan(b2).sel, {
-              ...cOpts, requireWritable: false, adapterWritable: false, incarnation: i2,
-            });
-            br = b2; inc = i2; st.ro = st.deg = true; st.lsn = roOut.finalLsn;
-            st.gen = roOut.selGen; st.log = `log-${roOut.activeLogSeq}.adml`; sess = ctx.createSession(dm, dc, hb);
-          } catch (e) { b2.dispose(); throw e; }
-        };
-        if (!wr) {
-          if (ctx.isUnstable) throw dbErr('capacity-exceeded', 'refused writable for unstable');
-          sess = ctx.createSession(dm, dc, hb);
-        } else {
-          const pub = await this._publishWritableOpen(br, ctx, out, sealSt, dm, dc, hb, reqWr, toRo);
-          if (!pub.fallbackRo) { sess = pub.session; st.log = pub.activeLogName; st.gen = pub.finalManifestGen; }
-        }
-        const dbId = `db-${this._nextDbHandle++}`;
-        const ledger = new Map([[st.log, { appendedLsn: st.lsn, flushedLsn: st.lsn }]]);
+        const out = await replay(false), [wr, deg, , , , , , needFence] = out.endBody;
+        if (!wr && ctx.isUnstable) throw dbErr('capacity-exceeded', 'refused writable for unstable');
+        const pub = wr && await this._publishWritableOpen(br, ctx, out, sealSt, dm, dc, hb, reqWr, () => replay(true));
+        const { finalLsn, activeLogSeq, selGen } = pub?.live ?? out;
+        sess = pub?.session ?? ctx.createSession(dm, dc, hb);
+        const log = pub?.activeLogName ?? `log-${activeLogSeq}.adml`, dbId = `db-${this._nextDbHandle++}`;
+        const ledger = new Map([[log, { appendedLsn: finalLsn, flushedLsn: finalLsn }]]);
         sess.onLogFlushed = (fn) => {
           const l = ledger.get(fn); if (l && l.appendedLsn > l.flushedLsn) l.flushedLsn = l.appendedLsn;
         };
-        const meta = {
-          dbId, name, profile, readOnly: st.ro, durabilityDegraded: st.deg,
-          manifestGeneration: st.gen, persisted: this._persisted,
-        };
+        const meta = { dbId, name, profile, readOnly: !pub?.session, durabilityDegraded: !!(pub?.fallbackRo || deg),
+          manifestGeneration: pub?.finalManifestGen ?? selGen, persisted: this._persisted };
         const rec = {
           ...meta, incarnation: inc, durMode: dm, durClass: dc, heapBudget: hb, bridge: br, session: sess,
-          reservation: rsv, activeLogName: st.log, nextCkptId: (out.maxCkptId ?? 0n) + 1n,
+          reservation: rsv, activeLogName: log, nextCkptId: (out.maxCkptId ?? 0n) + 1n,
           hasMoreObsolete: out.hasMoreObsolete, logLedger: ledger, inFlightStorageOps: new Set(),
           pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
           trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
-          sealed: Boolean(sealSt), sealBridge: sealSt?.bridge ?? null, sealKr: sealSt?.kr ?? 0n,
-          sealLogs: sealSt?.logs ?? [], activeLogSeq: sealSt ? sealSt.activeLogSeq : (C.parseLogSeq(st.log) ?? 0n),
-          activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(0), activeLogOffset: sealSt?.activeLogOffset ?? 0n,
+          sealed: Boolean(sealSt), sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
+          activeLogSeq: sealSt ? sealSt.activeLogSeq ?? 0n : C.parseLogSeq(log) ?? 0n,
+          activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(sealSt ? 24 : 0), activeLogOffset: sealSt ? 100n : 0n,
         };
         this._openDbs.set(dbId, rec);
-        if (!st.ro && needFence) {
+        if (!meta.readOnly && needFence) {
           try { await this.maintainCheckpoint(dbId); meta.manifestGeneration = rec.manifestGeneration; }
           catch (e) { this._openDbs.delete(dbId); throw e; }
         }
         ok = true; return meta;
       } finally {
         if (!ok) {
-          this._teardownSeal({
-            activeLogSalt: sealSt?.activeLogSalt, sealLogs: sealSt?.logs, sealBridge: sb, sealKr: kr,
-          });
+          this._teardownSeal(sealSt);
           try { if (sess) await sess.close(); else if (ctx) await ctx.release(); }
           finally { if (br) br.dispose(); rsv.release(); }
         }
       }
     });
   }
-  async _readReq(dir, fn, opts = null) {
-    const rv = await this.adapter._readFileVal(dir, fn, opts);
-    if (rv.kind !== 'ok') throw dbErr(rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `load ${fn}`);
-    return rv;
+  _readReq(r, f) {
+    if (r.kind !== 'ok') throw dbErr(r.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `load ${f}`);
+    return r;
   }
-  _loadChunked(br, nm, total, readFn) {
-    for (let off = 0; off < total;) {
-      const ch = readFn(off, Math.min(WEB_CHUNK_BYTES, total - off));
-      if (!ch?.length) throw dbErr('persist-failed', `chunk ${nm}`);
-      execOk(br, OP.LOAD_CHUNK, [nm, BigInt(off), BigInt(total), ch, false]); off += ch.length;
+  _loadChunked(br, nm, total, sh, bytes) {
+    // LOAD_CHUNK consumes bytes synchronously. Reuse full chunks within this read only.
+    for (let off = 0, ch; off < total;) {
+      const n = Math.min(WEB_CHUNK_BYTES, total - off);
+      ch = sh ? this.adapter._readSh(sh, off, n, ch) : bytes.subarray(off, off + n);
+      if (ch?.length !== n) throw dbErr('persist-failed', `chunk ${nm}`);
+      execOk(br, OP.LOAD_CHUNK, [nm, BigInt(off), BigInt(total), ch, false]);
+      off += n;
     }
   }
   async _loadOpenSeg(br, edDir, seg, sealSt) {
-    const nm = seg[1], expL = Number(seg[2] ?? 0n);
-    if (!sealSt && expL > WEB_CHUNK_BYTES) {
-      const rd = await this.adapter._openChunkReader(edDir, nm);
-      if (rd.kind !== 'ok') throw dbErr(rd.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `open ${nm}`);
-      try {
-        if (rd.totalSize !== expL) throw dbErr('database-corrupt', `${nm} size`);
-        this._loadChunked(br, nm, expL, (o, n) => rd.readAt(o, n));
-      } finally { rd.close(); }
-      return;
-    }
-    const opts = sealSt
-      ? { maxBytes: WEB_MAX_SEALED_SEG } : (expL > 0 ? { exactBytes: expL } : { maxBytes: WEB_CHUNK_BYTES });
-    const rv = await this._readReq(edDir, nm, opts);
-    if ((!sealSt && expL > 0 && rv.actualSize !== expL) || (sealSt && rv.actualSize > WEB_MAX_SEALED_SEG))
-      throw dbErr('database-corrupt', `${nm} size`);
-    let sb = rv.bytes;
-    if (sealSt) {
-      sb = sealSt.bridge.openSegment(sealSt.kr, C.segKindFromName(nm), nm, sb);
-      if (sb.byteLength < 8 || C.wcCtl(18, [sb.subarray(0, 8), sb.byteLength]) !== true)
-        throw dbErr('database-corrupt', `${nm} inner ADMS`);
-      if (sb.length > WEB_CHUNK_BYTES) {
-        this._loadChunked(br, nm, sb.length, (o, n) => sb.subarray(o, o + n)); return;
+    const nm = seg[1], exp = seg[2] ?? 0n, a = this.adapter;
+    const { sh } = this._readReq(await a._openRead(edDir, nm), nm);
+    let sb, size;
+    try {
+      try { size = sh.getSize(); }
+      catch { throw dbErr('persist-failed', `size ${nm}`); }
+      if (!Number.isSafeInteger(size) || size < 0) throw dbErr('database-corrupt', `${nm} size`);
+      const exact = exp === size || (typeof exp === 'bigint' && Number(exp) === size);
+      let len = size;
+      if (sealSt || !exact || size > WEB_CHUNK_BYTES) {
+        const n = C.wcCtl(38, [!!sealSt, exp, size]);
+        if (!sealSt && exact && size > WEB_CHUNK_BYTES && n === -2n) return this._loadChunked(br, nm, size, sh);
+        const unknown = exp === 0n || exp === 0;
+        if (!sealSt && unknown && size > WEB_CHUNK_BYTES) len = 0;
+        if (n !== BigInt(len) || len > (sealSt ? 67371192 : WEB_CHUNK_BYTES)
+            || (!sealSt && !unknown && !exact)) throw dbErr('database-corrupt', `${nm} size`);
       }
+      sb = a._readSh(sh, 0, len);
+      if (!sb) throw dbErr('persist-failed', `load ${nm}`);
+    } finally { a._closeRead(sh); }
+    if (sealSt) {
+      sb = sealSt.sealBridge.openSegment(sealSt.sealKr, C.segKindFromName(nm), nm, sb);
+      if (C.wcCtl(18, [sb.subarray(0, 8), sb.byteLength]) !== true) throw dbErr('database-corrupt', `${nm} inner ADMS`);
+      if (sb.length > WEB_CHUNK_BYTES) return this._loadChunked(br, nm, sb.length, null, sb);
     }
     execOk(br, OP.LOAD, [0n, nm, sb, false]);
   }
   async _continueOpen(br, ctx, selBody, {
     expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
-    incarnation, sealState = null, sds = [], obTail = [],
+    incarnation, sealState = null, windows, sds = [], obTail = [],
   }) {
     const [hdr, , actSeq, , segs, logs] = selBody, [, selGen] = hdr;
     execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
@@ -487,10 +470,9 @@ export class AlienDBWorkerHost {
       for (const sn of suspects) {
         const seq = C.parseLogSeq(sn); if (seq === null) throw dbErr('database-corrupt', `suspect ${sn}`);
         const rv = await this.adapter._readFileVal(ctx.ed.edDir, sn);
-        if (rv.kind !== 'ok') throw dbErr('persist-failed', `read ${sn}`);
-        let raw = rv.bytes;
-        if (sealState && raw.byteLength >= 100 && sealState.bridge.isSealedMagic(raw))
-          try { raw = sealState.bridge.checkHigherUnlistedLog(sealState.kr, seq, raw); } catch {}
+        let raw = C.need(rv.kind === 'ok' ? rv.bytes : null, 'persist-failed', `read ${sn}`);
+        if (sealState && raw.byteLength >= 100 && sealState.sealBridge.isSealedMagic(raw))
+          try { raw = sealState.sealBridge.checkHigherUnlistedLog(sealState.sealKr, seq, raw); } catch {}
         samps.push([seq, raw]);
       }
       [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [null, samps, 64n]);
@@ -498,15 +480,11 @@ export class AlienDBWorkerHost {
     if (sds.length) execOk(br, OP.OPEN_DEFS, sds);
     for (const seg of segs) await this._loadOpenSeg(br, ctx.ed.edDir, seg, sealState);
     for (const lg of logs) {
-      const ln = lg[1]; let lb = (await this._readReq(ctx.ed.edDir, ln)).bytes;
+      const ln = lg[1];
+      let lb = this._readReq(await this.adapter._readFileVal(ctx.ed.edDir, ln), ln).bytes;
       if (sealState) {
-        const lseq = C.parseLogSeq(ln) ?? 0n, ls = sealState.logs;
-        const w = C.wcCtl(23, [lseq, ls.map((e) => [e.seq, e.firstLsn, e.replayEndLsn]), sealState.durableFrontier]);
-        if (!Array.isArray(w)) throw dbErr('database-corrupt', `sealed log ${ln}`);
-        const ent = ls[Number(w[3])];
-        lb = sealState.bridge.unsealLog(
-          sealState.kr, lseq, ent.salt, ent.firstLsn, sealState.cutLsn, w[0], w[1], w[2], 1000000, lb,
-        );
+        const args = C.need(windows.get(C.parseLogSeq(ln) ?? 0n), 'database-corrupt', `sealed log ${ln}`);
+        lb = sealState.sealBridge.unsealLog(sealState.sealKr, ...args, lb);
       }
       execOk(br, OP.LOAD, [1n, ln, lb, false]);
     }
