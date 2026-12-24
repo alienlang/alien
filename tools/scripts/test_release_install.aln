@@ -183,6 +183,8 @@
     (must "mkdir -p \"$1/mock\" \"$1/badsum\" \"$1/mirror/latest\" \"$1/home\" \"$1/platform\"" (list tmp))
     (put-exe (cat tmp "/mock/curl") (curl-shim)) (put-exe (cat tmp "/mock/uname") "#!/bin/sh\n[ \"$1\" = -s ] && echo \"$MOCK_OS\" || echo \"$MOCK_ARCH\"\n")
     (put-exe (cat tmp "/mock/sysctl") "#!/bin/sh\necho \"$MOCK_ROSETTA\"\n")
+    ;; Model a sed implementation that terminates the last line even when its input has no newline.
+    (put-exe (cat tmp "/mock/sed") "#!/bin/sh\nPATH=/usr/bin:/bin\nsed \"$@\" | awk '{print}'\n")
     (put-exe (cat tmp "/badsum/sha256sum") "#!/bin/sh\nPATH=/usr/bin:/bin\nsha256sum || shasum -a 256\nexit 3\n")
     (if archive (progn (must "cp \"$1\" \"$2\"" (list archive (cat tmp "/mirror/latest/" asset))) (write-sums tmp "latest" asset))
       (publish tmp "latest" asset tag (cat "echo alien " tag) (list "alien")))
