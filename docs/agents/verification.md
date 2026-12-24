@@ -38,7 +38,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 44 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+- **Reuse All 45 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
   PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font & Database Codecs First:** Before authoring
   any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, RTP/RTCP, media,
   archive, compression, audio, font, or database parser/validator, reuse Alien's Lean-4.36.0-extracted checked
@@ -87,6 +87,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/pcap_checked.aln` (`make verify-pcap-checked`, [`bench/verify/pcap_checked/`](../../bench/verify/pcap_checked/))
   - `lib/net_pkt_checked.aln` (`make verify-net-pkt-checked`, [`bench/verify/net_pkt_checked/`](../../bench/verify/net_pkt_checked/))
   - `lib/rtp_rtcp_checked.aln` (`make verify-rtp-rtcp-checked`, [`bench/verify/rtp_rtcp_checked/`](../../bench/verify/rtp_rtcp_checked/))
+  - `lib/brotli_checked.aln` (`make verify-brotli-checked`, [`bench/verify/brotli_checked/`](../../bench/verify/brotli_checked/))
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),
   [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow
   [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md)

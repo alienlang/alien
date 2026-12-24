@@ -1,0 +1,608 @@
+;;; Pure, zero-alloc, bounded linear O(n) RFC 7932 Brotli Stream, Window (WBITS),
+;;; Meta-Block & Decompression-Bomb Anti-CVE Checked Codec and Canonical Uncompressed
+;;; Stream Encoder (`--caps none --strict-types`, ZERO imports, 100% tail-recursive DAG,
+;;; zero mutual recursion, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Honest RFC 7932 Scope:
+;;;   - End-to-end byte-for-byte framing validation for uncompressed, metadata, and
+;;;     empty-last multi-meta-block streams:
+;;;       * Exact RFC 7932 section 9.1 variable-length WBITS prefix decoding (10..24), rejecting
+;;;         the reserved/large-window prefix `0x11` (`b0=1, b1=0, b2=1`) and enforcing
+;;;         `wbits <= max-wbits` and `BR-FLAG-LIMIT-WBITS-16`.
+;;;       * Exact RFC 7932 section 9.2 meta-block loop: `ISLAST`, `ISLASTEMPTY`, `MNIBBLES`
+;;;         (`4/5/6` nibbles; 2-bit code `3` represents RFC `MNIBBLES = 0` metadata),
+;;;         mandatory canonical `MLEN` (rejecting top zero nibble when `MNIBBLES > 4`),
+;;;         metadata reserved bit `0`, canonical `MSKIPLEN` (rejecting top zero byte when
+;;;         `MSKIPBYTES >= 2`), mandatory zero padding bits before every byte alignment
+;;;         (uncompressed payload, metadata payload, and `ISLASTEMPTY` EOF), exact
+;;;         `consumed_bytes` & `trailing_bytes`, `max-blocks` cap (excludes the
+;;;         `ISLASTEMPTY` terminator), and overflow-safe `max-uncompressed` bomb cap.
+;;;   - Compressed meta-block header pre-validation (unless rejected by
+;;;     `BR-FLAG-FORBID-COMPRESSED`): validates `WBITS`, `ISLAST`, `MNIBBLES`/canonical
+;;;     `MLEN`, `MLEN <= max-uncompressed` bomb cap, `NBLTYPESL`/`NBLTYPESI`/`NBLTYPESD`
+;;;     (`DecodeVarLenUint8`, `1..256`; when `NBLTYPES > 1`, inspection stops before
+;;;     intervening Huffman tables), and when all `NBLTYPES == 1` validates `NPOSTFIX`
+;;;     (2b), `NDIRECT` (4b), literal context mode (2b), `NTREESL` (`1..256`), and
+;;;     (when `NTREESL == 1`) `NTREESD` (`1..256`). Stops at the first compressed
+;;;     meta-block returning explicit prefix-only status `rc = 1` (`meta[7] = 1`,
+;;;     `meta[8] = -1`, `meta[9] = -1`, `meta[6]` = validated prefix lower bound);
+;;;     caps `-6`/`-10`/`-11` apply only to leading blocks and the first compressed
+;;;     header, NOT past a compressed block. Full LZ77/Huffman symbol decoding and any
+;;;     meta-blocks following a compressed meta-block are performed downstream by
+;;;     `lib/brotli.aln`.
+;;;
+;;; Return codes:
+;;;    0  complete end-to-end stream valid (`meta[7]=0`, exact `meta[8]=trailing_bytes >= 0`,
+;;;       exact `meta[9]=consumed_bytes <= slen`)
+;;;    1  prefix-only valid up to first compressed meta-block (`meta[7]=1`, `meta[8]=-1`,
+;;;       `meta[9]=-1`, `meta[6]` = validated prefix lower bound of uncompressed bytes)
+;;;   -1  bad args, slice, flags (`> 31`), caps (`max-wbits` outside `10..24`,
+;;;       `max-uncompressed < 0`, `max-blocks <= 0`), or short `< 10`-slot `meta`
+;;;   -2  truncated stream (empty input or truncated WBITS / header / payload, including
+;;;       truncated compressed header)
+;;;   -3  invalid or forbidden WBITS (reserved `0x11`, `> max-wbits`, or `> 16` under
+;;;       `BR-FLAG-LIMIT-WBITS-16`)
+;;;   -4  non-canonical `MNIBBLES`/`MLEN`, non-canonical `MSKIPLEN`, or non-zero
+;;;       reserved metadata bit
+;;;   -5  non-zero byte-alignment padding bits (uncompressed, metadata, or `ISLASTEMPTY`)
+;;;   -6  meta-block count exceeds `max-blocks` (excludes `ISLASTEMPTY` terminator)
+;;;   -7  metadata block rejected by `BR-FLAG-FORBID-METADATA`
+;;;   -8  compressed meta-block rejected by `BR-FLAG-FORBID-COMPRESSED`
+;;;   -9  empty uncompressed stream rejected by `BR-FLAG-REQUIRE-NONEMPTY`
+;;;  -10  trailing bytes after stream end rejected by `BR-FLAG-FORBID-TRAILING`
+;;;  -11  cumulative uncompressed size exceeds `max-uncompressed` (decompression bomb)
+;;;  -12  encoder `-size`/`-check` invalid args or `dst` too small (`>= 1` on success:
+;;;       `1` for empty `0x06`, `>= 5` for non-empty; `-into` returns unchanged `!u8-vec`
+;;;       on failure)
+;;;
+;;; Predicates:
+;;;   `brotli-valid?` fails closed: returns `t` iff `rc == 0` (complete end-to-end stream).
+;;;   `brotli-prefix-valid?` returns `t` iff `rc >= 0` (`0` complete or `1` prefix-only).
+;;;
+;;; Policy flags (`0..31`):
+;;;   1=BR-FLAG-FORBID-METADATA, 2=BR-FLAG-FORBID-COMPRESSED,
+;;;   4=BR-FLAG-FORBID-TRAILING, 8=BR-FLAG-LIMIT-WBITS-16,
+;;;  16=BR-FLAG-REQUIRE-NONEMPTY.
+;;;
+;;; Meta `!i64-vec` layout (10 slots):
+;;;   [0]=rc (0 complete, 1 prefix-only compressed stop, -1..-11 on err), [1]=wbits,
+;;;   [2]=meta_blocks, [3]=uncompressed_blocks, [4]=compressed_blocks,
+;;;   [5]=metadata_blocks, [6]=total_uncompressed (prefix lower bound when rc=1),
+;;;   [7]=prefix_only (0 when rc=0, 1 when rc=1), [8]=trailing_bytes (-1 when rc=1),
+;;;   [9]=consumed_bytes (-1 when rc=1).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module brotli_checked
+  (export BR-FLAG-NONE BR-FLAG-FORBID-METADATA BR-FLAG-FORBID-COMPRESSED
+          BR-FLAG-FORBID-TRAILING BR-FLAG-LIMIT-WBITS-16 BR-FLAG-REQUIRE-NONEMPTY
+          brotli-flags-valid? brotli-meta-new brotli-meta-rc
+          brotli-validate-into brotli-validate brotli-valid? brotli-prefix-valid? brotli-err-msg
+          varu8-val
+          brotli-encode-uncompressed-size brotli-encode-uncompressed-check
+          brotli-encode-uncompressed-into brotli-encode-uncompressed)
+
+  ;; 1. Policy Flag Constants & Overflow-Free Bounds / Buffer Helpers
+  ;; Default policy: allow metadata, compressed headers, trailing bytes, any WBITS 10..24, empty streams.
+  (def BR-FLAG-NONE () -> i64 0)
+  ;; Reject RFC 7932 metadata meta-blocks (`MNIBBLES == 3`) with `-7`.
+  (def BR-FLAG-FORBID-METADATA () -> i64 1)
+  ;; Reject compressed meta-blocks with `-8` (strict uncompressed/metadata/empty-last mode).
+  (def BR-FLAG-FORBID-COMPRESSED () -> i64 2)
+  ;; Reject trailing bytes after `ISLASTEMPTY` or final metadata block with `-10`.
+  (def BR-FLAG-FORBID-TRAILING () -> i64 4)
+  ;; Reject streams with `WBITS > 16` (`> 64 KiB` window) with `-3`.
+  (def BR-FLAG-LIMIT-WBITS-16 () -> i64 8)
+  ;; Reject streams whose cumulative uncompressed size is `0` with `-9`.
+  (def BR-FLAG-REQUIRE-NONEMPTY () -> i64 16)
+
+  ;; True iff `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def brotli-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer initialized to `-1`.
+  (def brotli-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status code from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def brotli-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Tail-recursive helper clearing slots `i..n-1` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (n i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i n) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) n (- rem 1)))))
+
+  ;; Clear every available slot `0..len(meta)-1` of an undersized `meta` to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n n))))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      (clear-short-meta meta)
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. O(1) Pure LSB-First Bit Reader & RFC 7932 Primitives
+  ;; Read `nbits` (`1..24`) LSB-first bits at absolute bit offset `bitpos` in `buf`.
+  ;; Caller guarantees `bitpos >= 0`, `1 <= nbits <= 24`, and `bitpos + nbits <= end * 8`.
+  (def- read-bits ((buf &u8-vec) (bitpos i64) (nbits i64)) -> i64
+    (let* ((bp (fxshr bitpos 3))
+           (bo (fxand bitpos 7))
+           (b0 (get-u8 buf bp))
+           (b1 (get-u8 buf (+ bp 1)))
+           (b2 (get-u8 buf (+ bp 2)))
+           (b3 (get-u8 buf (+ bp 3)))
+           (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))
+           (mask (fx- (fxshl 1 nbits) 1)))
+      (fxand (fxshr w bo) mask)))
+
+  ;; Align `bitpos` to the next byte boundary, verifying all skipped padding bits are `0`.
+  ;; Returns aligned byte index (`>= 0`), or `-5` if any skipped padding bit is non-zero.
+  (def- align-zero-byte ((buf &u8-vec) (bitpos i64)) -> i64
+    (let ((bp (fxshr bitpos 3))
+          (bo (fxand bitpos 7)))
+      (cond
+        ((= bo 0) bp)
+        ((= (fxshr (get-u8 buf bp) bo) 0) (+ bp 1))
+        (t -5))))
+
+  ;; Decode RFC 7932 section 9.1 `WBITS` value (`10..24`), returning `-2` on truncation or `-3` on reserved `0x11`.
+  (def- decode-wbits-val ((buf &u8-vec) (bp i64) (end-bit i64)) -> i64
+    (cond
+      ((< (- end-bit bp) 1) -2)
+      ((= (read-bits buf bp 1) 0) 16)
+      ((< (- end-bit bp) 4) -2)
+      (t
+       (let ((b1 (read-bits buf (+ bp 1) 3)))
+         (cond
+           ((not (= b1 0)) (+ 17 b1))
+           ((< (- end-bit bp) 7) -2)
+           (t
+            (let ((b2 (read-bits buf (+ bp 4) 3)))
+              (cond
+                ((= b2 0) 17)
+                ((= b2 1) -3)
+                (t (+ 8 b2))))))))))
+
+  ;; Bit width (`1`, `4`, or `7`) consumed by a valid `WBITS` prefix at `bp`.
+  (def- decode-wbits-bits ((buf &u8-vec) (bp i64)) -> i64
+    (cond
+      ((= (read-bits buf bp 1) 0) 1)
+      ((not (= (read-bits buf (+ bp 1) 3) 0)) 4)
+      (t 7)))
+
+  ;; Decode RFC 7932 section 9.2 `DecodeVarLenUint8` value (`1..256`), or `-2` on truncation
+  ;; or out-of-range bit bounds (`bp < 0`, `end-bit < bp`, or `end-bit > 8 * len(buf)`).
+  (def varu8-val ((buf &u8-vec) (bp i64) (end-bit i64)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (cond
+        ((or (< bp 0) (< end-bit bp)
+             (> (/ end-bit 8) blen)
+             (and (= (/ end-bit 8) blen) (not (= (mod end-bit 8) 0))))
+         -2)
+        ((< (- end-bit bp) 1) -2)
+        ((= (read-bits buf bp 1) 0) 1)
+        ((< (- end-bit bp) 4) -2)
+        (t
+         (let ((n (read-bits buf (+ bp 1) 3)))
+           (cond
+             ((= n 0) 2)
+             ((< (- end-bit bp) (+ 4 n)) -2)
+             (t (+ (+ (fxshl 1 n) (read-bits buf (+ bp 4) n)) 1))))))))
+
+  ;; Bit width (`1`, `4`, or `4 + n`) consumed by a valid `DecodeVarLenUint8` at `bp`.
+  (def- varu8-bits ((buf &u8-vec) (bp i64)) -> i64
+    (if (= (read-bits buf bp 1) 0)
+      1
+      (let ((n (read-bits buf (+ bp 1) 3)))
+        (+ 4 n))))
+
+  ;; 3. Compressed Meta-Block Header Pre-Validator (RFC 7932 section 9.2)
+  ;; Validate `NBLTYPESL`, `NBLTYPESI`, `NBLTYPESD`, and (when all are `1`) `NPOSTFIX`,
+  ;; `NDIRECT`, literal context mode, `NTREESL`, and (when `NTREESL == 1`) `NTREESD`.
+  ;; Returns `0` on valid header or `-2` on truncation (caller returns `-8` under
+  ;; `BR-FLAG-FORBID-COMPRESSED`).
+  (def- validate-comp-hdr ((buf &u8-vec) (bp i64) (end-bit i64)) -> i64
+    (let ((ntl (varu8-val buf bp end-bit)))
+      (if (< ntl 0)
+        ntl
+        (let ((bp1 (+ bp (varu8-bits buf bp))))
+          (if (> ntl 1)
+            (if (< bp1 end-bit) 0 -2)
+            (let ((nti (varu8-val buf bp1 end-bit)))
+              (if (< nti 0)
+                nti
+                (let ((bp2 (+ bp1 (varu8-bits buf bp1))))
+                  (if (> nti 1)
+                    (if (< bp2 end-bit) 0 -2)
+                    (let ((ntd (varu8-val buf bp2 end-bit)))
+                      (if (< ntd 0)
+                        ntd
+                        (let ((bp3 (+ bp2 (varu8-bits buf bp2))))
+                          (cond
+                            ((> ntd 1) (if (< bp3 end-bit) 0 -2))
+                            ((< (- end-bit bp3) 8) -2)
+                            (t
+                             (let* ((bp4 (+ bp3 8))
+                                    (ntrees-l (varu8-val buf bp4 end-bit)))
+                               (if (< ntrees-l 0)
+                                 ntrees-l
+                                 (let ((bp5 (+ bp4 (varu8-bits buf bp4))))
+                                   (if (> ntrees-l 1)
+                                     (if (< bp5 end-bit) 0 -2)
+                                     (let ((ntrees-d (varu8-val buf bp5 end-bit)))
+                                       (cond
+                                         ((< ntrees-d 0) ntrees-d)
+                                         ((< (+ bp5 (varu8-bits buf bp5)) end-bit)
+                                          0)
+                                         (t -2)))))))))))))))))))))
+
+  ;; 4. Stream Finalizer & Tail-Recursive Meta-Block Framing Loop
+  ;; Finalize a fully framed stream ending at byte offset `end-byte`, checking trailing
+  ;; bytes (`-10`) and non-empty policy (`-9`), then populate all 10 `meta` slots.
+  (def- finish-framed ((meta !i64-vec) (pos i64) (end i64) (flags i64) (wbits i64)
+                       (end-byte i64) (mblks i64) (ublks i64) (mdblks i64)
+                       (tot-u i64)) -> !i64-vec
+    (let ((trailing (- end end-byte))
+          (consumed (- end-byte pos)))
+      (cond
+        ((and (> trailing 0) (flag-set? flags 4)) (meta-fail meta -10))
+        ((and (= tot-u 0) (flag-set? flags 16)) (meta-fail meta -9))
+        (t (meta-write meta 0 wbits mblks ublks 0 mdblks tot-u 0 trailing consumed)))))
+
+  ;; Parse and advance past one RFC 7932 metadata meta-block (`MNIBBLES == 3`).
+  ;; Returns next aligned byte offset (`>= 0`), or negative error (`-2`, `-4`, `-5`).
+  (def- parse-metadata-end ((buf &u8-vec) (bp i64) (end i64) (end-bit i64)) -> i64
+    (cond
+      ((< (- end-bit bp) 3) -2)
+      ((not (= (read-bits buf bp 1) 0)) -4)
+      (t
+       (let ((mskip (read-bits buf (+ bp 1) 2))
+             (bp1 (+ bp 3)))
+         (if (= mskip 0)
+           (align-zero-byte buf bp1)
+           (let ((lbits (fxshl mskip 3)))
+             (if (< (- end-bit bp1) lbits)
+               -2
+               (let ((raw (read-bits buf bp1 lbits)))
+                 (if (and (> mskip 1) (= (fxshr raw (fxshl (fx- mskip 1) 3)) 0))
+                   -4
+                   (let ((ab (align-zero-byte buf (+ bp1 lbits)))
+                         (skiplen (+ raw 1)))
+                     (cond
+                       ((< ab 0) ab)
+                       ((> skiplen (- end ab)) -2)
+                       (t (+ ab skiplen)))))))))))))
+
+  ;; Execute one RFC 7932 meta-block step, reading live counters from `meta[1..9]` and
+  ;; setting `meta[0] = 2` (continue, next bitpos in `meta[9]`), `0` (complete valid EOF),
+  ;; `1` (prefix-only valid compressed stop), or `< 0` (err).
+  (def- step-meta-block ((buf &u8-vec) (pos i64) (end i64) (end-bit i64) (flags i64)
+                         (max-uncomp i64) (max-blocks i64) (meta !i64-vec)) -> !i64-vec
+    (let ((wbits (get-i64 meta 1))
+          (mblks (get-i64 meta 2))
+          (ublks (get-i64 meta 3))
+          (mdblks (get-i64 meta 5))
+          (tot-u (get-i64 meta 6))
+          (bp (get-i64 meta 9)))
+      (if (< (- end-bit bp) 1)
+        (meta-fail meta -2)
+        (let ((is-last (read-bits buf bp 1))
+              (bp1 (+ bp 1)))
+          (if (and (= is-last 1) (< (- end-bit bp1) 1))
+            (meta-fail meta -2)
+            (let ((is-empty (if (= is-last 1) (read-bits buf bp1 1) 0))
+                  (bp2 (if (= is-last 1) (+ bp1 1) bp1)))
+              (cond
+                ((and (= is-last 1) (= is-empty 1))
+                 (let ((ab (align-zero-byte buf bp2)))
+                   (if (< ab 0)
+                     (meta-fail meta ab)
+                     (finish-framed meta pos end flags wbits ab mblks ublks mdblks tot-u))))
+                ((>= mblks max-blocks) (meta-fail meta -6))
+                ((< (- end-bit bp2) 2) (meta-fail meta -2))
+                (t
+                 (let ((mnc (read-bits buf bp2 2))
+                       (bp3 (+ bp2 2)))
+                   (if (= mnc 3)
+                     (if (flag-set? flags 1)
+                       (meta-fail meta -7)
+                       (let ((next-b (parse-metadata-end buf bp3 end end-bit)))
+                         (cond
+                           ((< next-b 0) (meta-fail meta next-b))
+                           ((= is-last 1)
+                            (finish-framed meta pos end flags wbits next-b
+                                           (+ mblks 1) ublks (+ mdblks 1) tot-u))
+                           (t
+                            (meta-write meta 2 wbits (+ mblks 1) ublks 0 (+ mdblks 1) tot-u 0 0
+                                        (fxshl next-b 3))))))
+                     (let* ((mn (fx+ 4 mnc))
+                            (mbits (fxshl mn 2)))
+                       (if (< (- end-bit bp3) mbits)
+                         (meta-fail meta -2)
+                         (let ((raw-ml (read-bits buf bp3 mbits))
+                               (bp4 (+ bp3 mbits)))
+                           (cond
+                             ((and (> mn 4) (= (fxshr raw-ml (fxshl (fx- mn 1) 2)) 0))
+                              (meta-fail meta -4))
+                             ((> (+ raw-ml 1) (- max-uncomp tot-u))
+                              (meta-fail meta -11))
+                             (t
+                              (let ((mlen (fx+ raw-ml 1))
+                                    (new-tot (+ tot-u (+ raw-ml 1))))
+                                (if (and (= is-last 0) (< (- end-bit bp4) 1))
+                                  (meta-fail meta -2)
+                                  (let ((is-uncomp (if (= is-last 1) 0 (read-bits buf bp4 1)))
+                                        (bp5 (if (= is-last 1) bp4 (+ bp4 1))))
+                                    (cond
+                                      ((= is-uncomp 1)
+                                       (let ((ab (align-zero-byte buf bp5)))
+                                         (cond
+                                           ((< ab 0) (meta-fail meta ab))
+                                           ((> mlen (- end ab)) (meta-fail meta -2))
+                                           (t
+                                            (meta-write meta 2 wbits (+ mblks 1) (+ ublks 1) 0 mdblks
+                                                        new-tot 0 0 (fxshl (fx+ ab mlen) 3))))))
+                                      ((flag-set? flags 2) (meta-fail meta -8))
+                                      (t
+                                       (let ((crc (validate-comp-hdr buf bp5 end-bit)))
+                                         (if (< crc 0)
+                                           (meta-fail meta crc)
+                                           (meta-write meta 1 wbits (+ mblks 1) ublks 1 mdblks
+                                                       new-tot 1 -1 -1)))))))))))))))))))))))
+
+  ;; Strictly self-tail-recursive RFC 7932 meta-block loop (`O(n)` total, `O(1)` stack).
+  (def- meta-loop ((buf &u8-vec) (pos i64) (end i64) (end-bit i64) (flags i64)
+                   (max-uncomp i64) (max-blocks i64) (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (if (<= fuel 0)
+      (meta-fail meta -6)
+      (let (((m2 !i64-vec) (step-meta-block buf pos end end-bit flags max-uncomp max-blocks meta)))
+        (if (= (get-i64 m2 0) 2)
+          (meta-loop buf pos end end-bit flags max-uncomp max-blocks (- fuel 1) m2)
+          m2))))
+
+  ;; 5. Public Zero-Alloc Validator API
+  ;; Validate RFC 7932 Brotli stream in `buf[off..off+slen)` with explicit caps and policy
+  ;; `flags`, writing all 10 slots of `meta` in-place (zero GC allocation).
+  (def brotli-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                             (max-wbits i64) (max-uncomp i64) (max-blocks i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (< (i64-vec-len meta) 10)
+           (not (brotli-flags-valid? flags))
+           (< max-wbits 10) (> max-wbits 24)
+           (< max-uncomp 0) (<= max-blocks 0)
+           (not (check-span (u8-vec-len buf) off slen))
+           (> (+ off slen) 144115188075855871))
+       (meta-fail meta -1))
+      ((= slen 0) (meta-fail meta -2))
+      (t
+       (let* ((end (fx+ off slen))
+              (start-bit (fxshl off 3))
+              (end-bit (fxshl end 3))
+              (wb (decode-wbits-val buf start-bit end-bit)))
+         (cond
+           ((< wb 0) (meta-fail meta wb))
+           ((> wb max-wbits) (meta-fail meta -3))
+           ((and (flag-set? flags 8) (> wb 16)) (meta-fail meta -3))
+           (t
+            (let* ((bp (+ start-bit (decode-wbits-bits buf start-bit)))
+                   (max-steps (+ slen 2))
+                   (fuel (if (< max-blocks max-steps) (+ max-blocks 1) max-steps))
+                   ((m0 !i64-vec) (meta-write meta 2 wb 0 0 0 0 0 0 0 bp)))
+              (meta-loop buf off end end-bit flags max-uncomp max-blocks fuel m0))))))))
+
+  ;; Convenience validator returning `rc` (`0` complete valid, `1` prefix-only compressed stop, `-1..-11` error).
+  (def brotli-validate ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                        (max-wbits i64) (max-uncomp i64) (max-blocks i64)) -> i64
+    (brotli-meta-rc
+      (brotli-validate-into buf off slen flags max-wbits max-uncomp max-blocks
+                            (brotli-meta-new))))
+
+  ;; Fail-closed predicate returning `t` iff `buf[off..off+slen)` is complete end-to-end valid (`rc == 0`).
+  (def brotli-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)) -> bool
+    (= (brotli-validate buf off slen flags 24 1073741824 65536) 0))
+
+  ;; Prefix predicate returning `t` iff `buf[off..off+slen)` is complete valid (`0`) or
+  ;; prefix-only valid up to the first compressed meta-block (`1`) under default caps.
+  (def brotli-prefix-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)) -> bool
+    (>= (brotli-validate buf off slen flags 24 1073741824 65536) 0))
+
+  ;; Deterministic human-readable error message for every status code `1`, `0`, and `-1..-12`.
+  (def brotli-err-msg ((rc i64)) -> str
+    (case rc
+      (1 "brotli: ok (prefix-only: stopped at compressed meta-block)")
+      (0 "brotli: ok")
+      (-1 "brotli: bad args, slice, flags, caps, or short meta")
+      (-2 "brotli: truncated stream or payload")
+      (-3 "brotli: invalid or forbidden WBITS window size")
+      (-4 "brotli: non-canonical MLEN/MSKIPLEN or reserved metadata bit")
+      (-5 "brotli: non-zero byte-alignment padding bits")
+      (-6 "brotli: meta-block count cap exceeded")
+      (-7 "brotli: metadata block forbidden by policy")
+      (-8 "brotli: compressed meta-block forbidden by policy")
+      (-9 "brotli: empty uncompressed stream forbidden by policy")
+      (-10 "brotli: trailing bytes forbidden by policy")
+      (-11 "brotli: uncompressed size cap exceeded (decompression bomb)")
+      (-12 "brotli: invalid encoder arguments or destination too small")
+      (else "brotli: unknown error")))
+
+  ;; 6. Canonical RFC 7932 Uncompressed Stream Encoder (WBITS = 16)
+  ;; Exact encoded byte length for an uncompressed RFC 7932 Brotli stream of `src-len` bytes,
+  ;; or `-12` if `src-len < 0` or the encoded size would overflow `MAX_FIXNUM`.
+  (def brotli-encode-uncompressed-size ((src-len i64)) -> i64
+    (cond
+      ((< src-len 0) -12)
+      ((= src-len 0) 1)
+      ((<= src-len 65536) (+ src-len 4))
+      ((<= src-len 16777216) (+ src-len 5))
+      (t
+       (let* ((full (/ src-len 16777216))
+              (rem (mod src-len 16777216))
+              (tail-hdr (cond ((= rem 0) 0) ((<= rem 1048576) 3) (t 4)))
+              (overhead (+ (+ (* full 4) tail-hdr) 1)))
+         (if (> src-len (- 1152921504606846975 overhead)) -12 (+ src-len overhead))))))
+
+  ;; Preflight check for `brotli-encode-uncompressed-into`: returns encoded byte count (`> 0`)
+  ;; if all spans are valid and `dst[wp..)` has enough space, or `-12` otherwise.
+  (def brotli-encode-uncompressed-check ((src-total i64) (src-off i64) (src-len i64)
+                                         (dst-total i64) (wp i64)) -> i64
+    (if (not (check-span src-total src-off src-len))
+      -12
+      (let ((need (brotli-encode-uncompressed-size src-len)))
+        (cond
+          ((< need 0) -12)
+          ((not (check-span dst-total wp need)) -12)
+          (t need)))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into `dst[dp..dp+rem)` in-place (tail-recursive).
+  (def- copy-u8-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop (put-u8 dst dp (get-u8 src sp)) (+ dp 1) src (+ sp 1) (- rem 1))))
+
+  ;; Write the canonical uncompressed header for chunk 0 (includes 1-bit `WBITS = 16`).
+  (def- write-first-hdr ((dst !u8-vec) (wp i64) (clen i64)) -> !u8-vec
+    (let ((m (fx- clen 1)))
+      (cond
+        ((<= clen 65536)
+         (put-u8
+           (put-u8
+             (put-u8 dst wp (fxshl (fxand m 15) 4))
+             (+ wp 1) (fxand (fxshr m 4) 255))
+           (+ wp 2) (fxor (fxand (fxshr m 12) 15) 16)))
+        ((<= clen 1048576)
+         (put-u8
+           (put-u8
+             (put-u8
+               (put-u8 dst wp (fxor 4 (fxshl (fxand m 15) 4)))
+               (+ wp 1) (fxand (fxshr m 4) 255))
+             (+ wp 2) (fxand (fxshr m 12) 255))
+           (+ wp 3) 1))
+        (t
+         (put-u8
+           (put-u8
+             (put-u8
+               (put-u8 dst wp (fxor 8 (fxshl (fxand m 15) 4)))
+               (+ wp 1) (fxand (fxshr m 4) 255))
+             (+ wp 2) (fxand (fxshr m 12) 255))
+           (+ wp 3) (fxor (fxand (fxshr m 20) 15) 16))))))
+
+  ;; Write the canonical uncompressed header for a byte-aligned subsequent chunk (`chunk > 0`).
+  (def- write-next-hdr ((dst !u8-vec) (wp i64) (clen i64)) -> !u8-vec
+    (let ((m (fx- clen 1)))
+      (cond
+        ((<= clen 65536)
+         (put-u8
+           (put-u8
+             (put-u8 dst wp (fxshl (fxand m 31) 3))
+             (+ wp 1) (fxand (fxshr m 5) 255))
+           (+ wp 2) (fxor (fxand (fxshr m 13) 7) 8)))
+        ((<= clen 1048576)
+         (put-u8
+           (put-u8
+             (put-u8 dst wp (fxor 2 (fxshl (fxand m 31) 3)))
+             (+ wp 1) (fxand (fxshr m 5) 255))
+           (+ wp 2) (fxor (fxand (fxshr m 13) 127) 128)))
+        (t
+         (put-u8
+           (put-u8
+             (put-u8
+               (put-u8 dst wp (fxor 4 (fxshl (fxand m 31) 3)))
+               (+ wp 1) (fxand (fxshr m 5) 255))
+             (+ wp 2) (fxand (fxshr m 13) 255))
+           (+ wp 3) (fxor (fxand (fxshr m 21) 7) 8))))))
+
+  ;; Tail-recursive chunk loop emitting `<= 16 MiB` uncompressed meta-blocks + final `0x03`.
+  (def- encode-chunks-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64)
+                            (rem i64) (first bool)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (put-u8 dst wp 3)
+      (let* ((clen (if (> rem 16777216) 16777216 rem))
+             (hlen
+               (cond
+                 (first (if (<= clen 65536) 3 4))
+                 ((<= clen 1048576) 3)
+                 (t 4)))
+             ((d1 !u8-vec) (if first (write-first-hdr dst wp clen) (write-next-hdr dst wp clen)))
+             ((d2 !u8-vec) (copy-u8-loop d1 (+ wp hlen) src sp clen)))
+        (encode-chunks-loop d2 (+ (+ wp hlen) clen) src (+ sp clen) (- rem clen) nil))))
+
+  ;; Encode `src[src-off..src-off+src-len)` as a canonical RFC 7932 uncompressed Brotli
+  ;; stream (`WBITS = 16`) into `dst[wp..)`. Leaves `dst` completely untouched on preflight `-12`.
+  (def brotli-encode-uncompressed-into ((dst !u8-vec) (wp i64) (src &u8-vec)
+                                        (src-off i64) (src-len i64)) -> !u8-vec
+    (let ((need (brotli-encode-uncompressed-check (u8-vec-len src) src-off src-len
+                                                  (u8-vec-len dst) wp)))
+      (cond
+        ((< need 0) dst)
+        ((= src-len 0) (put-u8 dst wp 6))
+        (t (encode-chunks-loop dst wp src src-off src-len t)))))
+
+  ;; Allocating convenience wrapper encoding `src[src-off..src-off+src-len)` into a fresh `!u8-vec`
+  ;; (up to `256 MiB` encoded size; returns empty `!u8-vec` if preflight fails or exceeds cap).
+  (def brotli-encode-uncompressed ((src &u8-vec) (src-off i64) (src-len i64)) -> !u8-vec
+    (let ((need (brotli-encode-uncompressed-size src-len)))
+      (if (and (>= need 1) (<= need 268435456) (check-span (u8-vec-len src) src-off src-len))
+        (brotli-encode-uncompressed-into (u8-vec-make need 0) 0 src src-off src-len)
+        (u8-vec-make 0 0)))))

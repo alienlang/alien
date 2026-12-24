@@ -1,0 +1,1514 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
+;;; + 10,000-iteration raw random-byte robustness sweep for `lib/brotli_checked.aln`
+;;; (RFC 7932 Brotli WBITS, meta-block framing, decompression-bomb anti-CVE checked
+;;; validator & canonical uncompressed stream encoder).
+;;;
+;;; 1. Runs 500,000 decorrelated (xorshift32 + splitmix avalanche rng-mix) property
+;;;    fuzz iterations across 5 property suites (reusing pre-allocated work/meta
+;;;    buffers across iterations except the short 0..9-slot meta-clearing branch,
+;;;    with fresh independent PRNG draw per field, branch-local draws, and
+;;;    rng-advance past byte-fill loops) tracking 35 distinct non-coupled scenario
+;;;    buckets across all RFC 7932 paths, compressed header edges (`02 00 00 00`,
+;;;    `02 00 20 00`, `81 00 00 00 80`), error codes -1..-12, MAX_FIXNUM caps,
+;;;    short 0..9-slot meta clearing, and canonical encoder roundtrip at non-zero
+;;;    wp and non-zero src_off with 0xAA canaries and exact byte-for-byte payload
+;;;    comparison; prints actual measured popcount on short runs and fails closed
+;;;    if iters >= 1000 and popcount < 35.
+;;; 2. Runs a 10,000-iteration raw random-byte robustness sweep confirming 0 traps,
+;;;    result in -11..1, clean stale-slot clearing on error, and invariant consistency.
+;;; 3. Reads bench/verify/brotli_checked/brotli_roots.txt, precompiles AlienPrelude,
+;;;    AlienTypedPrelude, and BrotliCheckedExtracted once per run, positive-control
+;;;    checks unmutated BrotliCheckedProof.lean on Lean 4.36.0, indexes all top-level
+;;;    public `theorem` declarations in one single-pass O(lines) scan stopping at
+;;;    `#print axioms `, checks catalog ID/needle/target uniqueness in O(M) via
+;;;    `(map str bool)` with pinned counts (100 mutants, 29 public theorems), injects
+;;;    100 real-production semantic faults into temp copies of lib/brotli_checked.aln,
+;;;    re-extracts BrotliCheckedExtracted (--typed --import-prelude), enforces
+;;;    result-count == mutant-count across every phase, rejects global heartbeat,
+;;;    recursion, aborts and timeouts anywhere in Lean output, requires rc = 1, and
+;;;    asserts Lean rejects the SPECIFIC pinned PUBLIC `theorem` declaration via a
+;;;    direct in-span substantive proof error (zero sorryAx-taint fallback) across
+;;;    29/29 public theorems using an O(n) multiline diagnostic collector.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import brotli_checked :as br)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/brotli_checked/brotli_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed [start . end] spans,
+;; stopping cleanly at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when a diagnostic block reports Lean resource/heartbeat exhaustion rather than a semantic proof refutation.
+(def- diag-is-resource-err? ((txt str)) -> bool
+  (let ((lc (string-downcase txt)))
+    (or (s/contains lc "heartbeat") (s/contains lc "timeout") (s/contains lc "time limit exceeded")
+        (s/contains lc "stack overflow") (s/contains lc "deep recursion") (s/contains lc "maxrecdepth")
+        (s/contains lc "maximum recursion") (s/contains lc "excessive memory") (s/contains lc "out of memory")
+        (s/contains lc "not enough memory") (s/contains lc "memory exhausted") (s/contains lc "memory limit")
+        (s/contains lc "oom") (s/contains lc "bad_alloc") (s/contains lc "interrupted") (s/contains lc "abort")
+        (s/contains lc "unknown module") (s/contains lc "no such file"))))
+
+;; True when line starts a new Lean diagnostic header for proof-file (`pfx`).
+(def- is-diag-hdr? ((ln str) (pfx str)) -> bool
+  (and (s/starts-with ln pfx)
+       (or (fx>= (string-find ln ": error:" 0) 0)
+           (fx>= (string-find ln ": warning:" 0) 0)
+           (fx>= (string-find ln ": info:" 0) 0))))
+
+;; Group multi-line Lean diagnostics for proof-file into `(cons line-no full-block-text)` entries in O(n) time.
+(def- collect-diag-blocks-loop ((lines (list str)) (pfx str) (cur-line i64) (cur-rev (list str))
+                                (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null lines)
+    (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc)))
+      (reverse acc1))
+    (let ((ln (car lines)))
+      (cond
+        ((is-diag-hdr? ln pfx)
+         (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc))
+               (lno (parse-uint ln (len pfx) 0 nil)))
+           (collect-diag-blocks-loop (cdr lines) pfx lno (list ln) acc1)))
+        ((s/starts-with ln "'BrotliCheckedProof.")
+         (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc)))
+           (collect-diag-blocks-loop (cdr lines) pfx -1 nil acc1)))
+        ((fx>= cur-line 0)
+         (collect-diag-blocks-loop (cdr lines) pfx cur-line (cons ln cur-rev) acc))
+        (t
+         (collect-diag-blocks-loop (cdr lines) pfx cur-line cur-rev acc))))))
+
+;; Parse Lean output lines into per-diagnostic `(line-no . full-block)` records for proof-file.
+(def- collect-diag-blocks ((lines (list str)) (pfx str)) -> (list (pair i64 str))
+  (collect-diag-blocks-loop lines pfx -1 nil nil))
+
+;; After the global resource check, exclude linter noise and both spellings of Lean placeholder diagnostics.
+(def- block-is-substantive-err? ((blk str)) -> bool
+  (and (fx>= (string-find blk ": error:" 0) 0)
+       (fx< (string-find blk "linter." 0) 0)
+       (fx< (string-find blk "unused" 0) 0)
+       (not (s/contains blk "declaration uses 'sorry'"))
+       (not (s/contains blk "declaration uses `sorry`"))
+       (not (s/contains blk "sorryAx"))))
+
+;; True when any parsed diagnostic block reports a substantive proof error inside [lo, hi] of proof-file.
+(def- blocks-hit-target-substantive? ((blks (list (pair i64 str))) (lo i64) (hi i64)) -> bool
+  (if (null blks)
+    nil
+    (let* ((b (car blks))
+           (lno (car b))
+           (txt (cdr b)))
+      (if (and (fx>= lno lo) (fx<= lno hi) (block-is-substantive-err? txt))
+        t
+        (blocks-hit-target-substantive? (cdr blks) lo hi)))))
+
+;; Classify both streams before matching spans: 0 direct kill, 1 wrong exit, 2 resource, 3 no proof error.
+(def- classify-proof ((rc i64) (diag str) (pfx str) (lo i64) (hi i64)) -> i64
+  (cond
+    ((or (fx= rc 124) (diag-is-resource-err? diag)) 2)
+    ((not (fx= rc 1)) 1)
+    ((blocks-hit-target-substantive? (collect-diag-blocks (s/split-lines diag) pfx) lo hi) 0)
+    (t 3)))
+
+;; An otherwise credible in-span error cannot rescue an abnormal exit or an unrelated resource failure.
+(def- classifier-self-check? () -> bool
+  (let* ((p "Proof.lean:")
+         (hdr (cat p "12:1: error: "))
+         (hit (cat hdr "unsolved goals\n")))
+    (and (fx= (classify-proof 1 hit p 10 15) 0)
+         (fx= (classify-proof 1 hit p 13 15) 3)
+         (fx= (classify-proof 0 hit p 10 15) 1)
+         (fx= (classify-proof 2 hit p 10 15) 1)
+         (fx= (classify-proof 124 hit p 10 15) 2)
+         (fx= (classify-proof 134 hit p 10 15) 1)
+         (fx= (classify-proof 137 hit p 10 15) 1)
+         (fx= (classify-proof 139 hit p 10 15) 1)
+         (fx= (classify-proof 1 (cat hdr "declaration uses 'sorry'") p 10 15) 3)
+         (fx= (classify-proof 1 (cat hdr "declaration uses `sorry`") p 10 15) 3)
+         (fx= (classify-proof 1 (cat hdr "sorryAx") p 10 15) 3)
+         (fx= (classify-proof 1 (cat "Stack overflow\n" hit) p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "Other.lean:99:1: error: deep recursion") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "maxRecDepth") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "maximum recursion") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "maxHeartbeats") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "TIMEOUT") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "excessive memory") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "Out of memory") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "not enough memory") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "std::bad_alloc") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "memory exhausted") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "interrupted") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit "Aborting") p 10 15) 2))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated PRNG, Popcount, Buffer & RFC 7932 Stream Builders
+;; ============================================================================
+
+;; 32-bit xorshift PRNG (full period 2^32 - 1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((s0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (s1 (fxxor s0 (fxand (fxshl s0 13) 4294967295)))
+         (s2 (fxxor s1 (fxshr s1 17)))
+         (s3 (fxxor s2 (fxand (fxshl s2 5) 4294967295))))
+    (fxand s3 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (odd multipliers < 2^27, strictly < 2^59).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((x0 (fxand x 4294967295))
+         (x1 (fxxor x0 (fxshr x0 16)))
+         (x2 (fxand (fx* x1 73244475) 4294967295))
+         (x3 (fxxor x2 (fxshr x2 15)))
+         (x4 (fxand (fx* x3 110351523) 4294967295)))
+    (fxxor x4 (fxshr x4 16))))
+
+;; Advance xorshift32 state cleanly by k steps (matching fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Exact popcount over bits 0..n-1 of mask.
+(def- popcount-bits ((mask i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (popcount-bits mask (fx+ i 1) n (fx+ acc (fxand (fxshr mask i) 1)))))
+
+;; Set bit b in integer bitmask mask.
+(def- bit-set ((mask i64) (b i64)) -> i64
+  (fxor mask (fxshl 1 b)))
+
+;; Fill k bytes of !u8-vec b starting at offset o with constant byte v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes starting at o with fresh independent PRNG draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+;; True iff every byte in b[i..n) equals v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; True iff byte spans a[ao..ao+k) and b[bo..bo+k) are equal byte-for-byte.
+(def- bytes-eq-span? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (bytes-eq-span? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+;; Fill slots i..n-1 of !i64-vec v with sentinel value val to test stale-slot overwrite.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; True iff every slot in v[i..n) equals val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Write `nbits` (1..24) LSB-first at absolute bit offset `bitpos` into zero-cleared `b`.
+(def- write-bits ((b !u8-vec) (bitpos i64) (nbits i64) (val i64)) -> !u8-vec
+  (if (fx<= nbits 0)
+    b
+    (let* ((bp (fxshr bitpos 3))
+           (bo (fxand bitpos 7))
+           (cur (u8-vec-ref b bp))
+           (bit (fxand val 1))
+           (nxt (if (fx= bit 1) (fxor cur (fxshl 1 bo)) cur)))
+      (write-bits (u8-vec-set b bp nxt) (fx+ bitpos 1) (fx- nbits 1) (fxshr val 1)))))
+
+;; Bit width of RFC 7932 WBITS prefix for wb in 10..24.
+(def- wbits-prefix-bits ((wb i64)) -> i64
+  (cond ((fx= wb 16) 1) ((and (fx>= wb 18) (fx<= wb 24)) 4) (t 7)))
+
+;; Byte length of an empty stream (WBITS + ISLAST=1 + ISLASTEMPTY=1) for wb in 10..24.
+(def- empty-stream-len ((wb i64)) -> i64
+  (fxshr (fx+ (fx+ (wbits-prefix-bits wb) 2) 7) 3))
+
+;; Emit RFC 7932 WBITS prefix for wbits in 10..24.
+(def- emit-wbits ((b !u8-vec) (bp i64) (wb i64)) -> !u8-vec
+  (cond
+    ((fx= wb 16) (write-bits b bp 1 0))
+    ((and (fx>= wb 18) (fx<= wb 24)) (write-bits b bp 4 (fxor 1 (fxshl (fx- wb 17) 1))))
+    ((fx= wb 17) (write-bits b bp 7 1))
+    (t (write-bits b bp 7 (fxor 1 (fxshl (fx- wb 8) 4))))))
+
+;; Build a valid empty stream (WBITS + ISLAST=1 + ISLASTEMPTY=1) at buf[pos..).
+(def- build-empty-stream ((b !u8-vec) (pos i64) (wb i64) (bad-pad bool)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b pos 4 0))
+         (bp0 (fxshl pos 3))
+         ((b1 !u8-vec) (emit-wbits b0 bp0 wb))
+         (bp1 (fx+ bp0 (wbits-prefix-bits wb)))
+         ((b2 !u8-vec) (write-bits b1 bp1 2 3))
+         (bp2 (fx+ bp1 2)))
+    (if bad-pad (write-bits b2 bp2 1 1) b2)))
+
+;; Build a valid WBITS=16 uncompressed stream with 1 block of `plen` bytes + ISLASTEMPTY at buf[pos..).
+(def- build-uncomp-4nib ((b !u8-vec) (pos i64) (plen i64) (bad-pad bool) (s i64)) -> !u8-vec
+  (let* ((m (fx- plen 1))
+         ((b0 !u8-vec) (fill-u8 b pos (fx+ plen 5) 0))
+         ((b1 !u8-vec) (u8-vec-set b0 pos (fxshl (fxand m 15) 4)))
+         ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) (fxand (fxshr m 4) 255)))
+         (hdr2 (fxor (fxand (fxshr m 12) 15) (if bad-pad 48 16)))
+         ((b3 !u8-vec) (u8-vec-set b2 (fx+ pos 2) hdr2))
+         ((b4 !u8-vec) (fill-rand-u8 b3 (fx+ pos 3) plen s)))
+    (u8-vec-set b4 (fx+ pos (fx+ 3 plen)) 3)))
+
+;; Byte length of metadata stream built by build-metadata-stream for mskip in {0, 1, 2}.
+(def- metadata-stream-len ((mskip i64)) -> i64
+  (cond ((fx= mskip 0) 2) ((fx= mskip 1) 5) (t 10)))
+
+;; Build a WBITS=16 metadata block (mskip=0, 1, or 2 noncan) + ISLASTEMPTY at buf[pos..).
+(def- build-metadata-stream ((b !u8-vec) (pos i64) (mskip i64) (resv i64) (bad-pad bool)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b pos 12 0))
+         (bp0 (fxshl pos 3))
+         ((b1 !u8-vec) (write-bits b0 bp0 4 12))
+         ((b2 !u8-vec) (write-bits b1 (fx+ bp0 4) 1 resv))
+         ((b3 !u8-vec) (write-bits b2 (fx+ bp0 5) 2 mskip)))
+    (cond
+      ((fx= mskip 0)
+       (let (((b4 !u8-vec) (if bad-pad (write-bits b3 (fx+ bp0 7) 1 1) b3)))
+         (u8-vec-set b4 (fx+ pos 1) 3)))
+      ((fx= mskip 1)
+       (let* (((b4 !u8-vec) (write-bits b3 (fx+ bp0 7) 8 1))
+              ((b5 !u8-vec) (if bad-pad (write-bits b4 (fx+ bp0 15) 1 1) b4)))
+         (u8-vec-set (u8-vec-set (u8-vec-set b5 (fx+ pos 2) 65) (fx+ pos 3) 66) (fx+ pos 4) 3)))
+      (t
+       (let* (((b4 !u8-vec) (write-bits b3 (fx+ bp0 7) 16 5))
+              ((b5 !u8-vec) (if bad-pad (write-bits b4 (fx+ bp0 23) 1 1) b4)))
+         (u8-vec-set b5 (fx+ pos 9) 3))))))
+
+;; ============================================================================
+;; 3. 500,000-Iteration Decorrelated Property Fuzzer (5 Suites, 35 Buckets)
+;;    + 10,000-Iteration Raw Random-Byte Robustness Sweep
+;; ============================================================================
+
+;; Suite 1: API flags/err-msg/MAX_FIXNUM caps, bad args (-1), and short 0..9-slot meta clearing.
+(def- fuzz-api-caps-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (mode (fxmod (rng-mix s1) 3))
+           (pos (fxmod (rng-mix s2) 12))
+           (sub (rng-mix s3))
+           (fl (fx- (fxmod (rng-mix s4) 40) 4))
+           (ec (fx- 0 (fxmod (rng-mix s5) 14)))
+           ((w0 !u8-vec) (u8-vec-set work pos 6))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= mode 0)
+         (let* ((maxfx 1152921504606846975)
+                (k (fxmod sub 6))
+                (sz-ok (cond
+                         ((fx= k 0) (fx= (br/brotli-encode-uncompressed-size -1) -12))
+                         ((fx= k 1) (fx= (br/brotli-encode-uncompressed-size 0) 1))
+                         ((fx= k 2) (fx= (br/brotli-encode-uncompressed-size 65536) 65540))
+                         ((fx= k 3) (fx= (br/brotli-encode-uncompressed-size 65537) 65542))
+                         ((fx= k 4) (fx= (br/brotli-encode-uncompressed-size 16777216) 16777221))
+                         (t (fx= (br/brotli-encode-uncompressed-size maxfx) -12))))
+                (msg-ok (and (fx> (len (br/brotli-err-msg ec)) 0)
+                             (not (equal (br/brotli-err-msg 0) (br/brotli-err-msg -1)))
+                             (not (equal (br/brotli-err-msg -12) (br/brotli-err-msg -99)))))
+                (fl-ok (equal (br/brotli-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31)))))
+           (if (and sz-ok msg-ok fl-ok)
+             (fuzz-api-caps-loop (fx- rem 1) s5 w0 m0 (bit-set cov 27))
+             (values 1 s5 cov))))
+        ((fx= mode 1)
+         (let* ((mlen (fxmod sub 10))
+                ((sm0 !i64-vec) (i64-vec-make mlen 999))
+                ((sm1 !i64-vec) (br/brotli-validate-into w0 pos 1 0 24 1024 16 sm0)))
+           (if (and (fx= (i64-vec-len sm1) mlen) (fx= (br/brotli-meta-rc sm1) -1) (all-i64-eq? sm1 0 mlen -1))
+             (fuzz-api-caps-loop (fx- rem 1) s5 w0 m0 (bit-set cov 26))
+             (values 2 s5 cov))))
+        (t
+         (let* ((k (fxmod sub 6))
+                (bad-fl (if (fx= k 0) 32 0))
+                (bad-wb (cond ((fx= k 1) 9) ((fx= k 2) 25) (t 24)))
+                (bad-mu (if (fx= k 3) -1 1024))
+                (bad-mb (if (fx= k 4) 0 16))
+                (bad-off (if (fx= k 5) -1 pos))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 bad-off 1 bad-fl bad-wb bad-mu bad-mb m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-api-caps-loop (fx- rem 1) s5 w0 m1 (bit-set cov 25))
+             (values 3 s5 cov))))))))
+
+;; Suite 2: Canonical encoder roundtrip at non-zero wp & non-zero src_off with 0xAA canaries + -12 preflight.
+(def- fuzz-encoder-loop ((rem i64) (s i64) (pay !u8-vec) (dst !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (pay-len (fx+ 1 (fxmod (rng-mix s1) 48)))
+           (src-off (fx+ 1 (fxmod (rng-mix s2) 15)))
+           (wp (fx+ 1 (fxmod (rng-mix s3) 19)))
+           (mode (fxmod (rng-mix s4) 4))
+           ((p1 !u8-vec) (fill-rand-u8 pay 0 64 s4))
+           (s5 (rng-advance s4 64))
+           ((d0 !u8-vec) (fill-u8 dst 0 128 170))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (if (fx= mode 0)
+        (let* ((s6 (rng-next s5))
+               (k (fxmod (rng-mix s6) 3))
+               (bad-wp (if (fx= k 0) (fx- 128 (fx+ 3 pay-len)) wp))
+               (bad-off (if (fx= k 1) 65 src-off))
+               (bad-len (if (fx= k 2) -1 pay-len))
+               (chk (br/brotli-encode-uncompressed-check 64 bad-off bad-len 128 bad-wp))
+               ((d1 !u8-vec) (br/brotli-encode-uncompressed-into d0 bad-wp p1 bad-off bad-len))
+               (alloc-ok (if (fx= k 0) t (fx= (u8-vec-len (br/brotli-encode-uncompressed p1 bad-off bad-len)) 0))))
+          (if (and (fx= chk -12) (all-u8-eq? d1 0 128 170) alloc-ok)
+            (fuzz-encoder-loop (fx- rem 1) s6 p1 d1 m0 (bit-set cov 29))
+            (values 10 s6 cov)))
+        (let* ((need (fx+ pay-len 4))
+               (chk (br/brotli-encode-uncompressed-check 64 src-off pay-len 128 wp))
+               ((d1 !u8-vec) (br/brotli-encode-uncompressed-into d0 wp p1 src-off pay-len))
+               ((m1 !i64-vec) (br/brotli-validate-into d1 wp need 31 16 pay-len 1 m0))
+               (ok (and (fx= chk need)
+                        (all-u8-eq? d1 0 wp 170)
+                        (all-u8-eq? d1 (fx+ wp need) 128 170)
+                        (bytes-eq-span? d1 (fx+ wp 3) p1 src-off pay-len)
+                        (fx= (br/brotli-meta-rc m1) 0)
+                        (fx= (i64-vec-ref m1 1) 16) (fx= (i64-vec-ref m1 2) 1)
+                        (fx= (i64-vec-ref m1 3) 1) (fx= (i64-vec-ref m1 4) 0)
+                        (fx= (i64-vec-ref m1 5) 0) (fx= (i64-vec-ref m1 6) pay-len)
+                        (fx= (i64-vec-ref m1 8) 0) (fx= (i64-vec-ref m1 9) need))))
+          (if ok
+            (fuzz-encoder-loop (fx- rem 1) s5 p1 d1 m1 (bit-set cov 28))
+            (values 11 s5 cov)))))))
+
+;; Suite 3: All WBITS 10..24 + reserved 0x11 + LIMIT-WBITS-16 + ISLASTEMPTY + trailing + require-nonempty + pad.
+(def- fuzz-wbits-empty-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (pos (fxmod (rng-mix s1) 12))
+           (mode (fxmod (rng-mix s2) 9))
+           (sub (rng-mix s3))
+           (trail (fx+ 1 (fxmod (rng-mix s4) 5)))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 666)))
+      (cond
+        ((fx= mode 0)
+         (let* (((w0 !u8-vec) (build-empty-stream work pos 16 nil))
+                (slen (empty-stream-len 16))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 16)
+                    (fx= (i64-vec-ref m1 6) 0) (fx= (i64-vec-ref m1 9) slen))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 0))
+             (values 20 s4 cov))))
+        ((fx= mode 1)
+         (let* ((wb (fx+ 18 (fxmod sub 7)))
+                ((w0 !u8-vec) (build-empty-stream work pos wb nil))
+                (slen (empty-stream-len wb))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) wb))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 1))
+             (values 21 s4 cov))))
+        ((fx= mode 2)
+         (let* (((w0 !u8-vec) (build-empty-stream work pos 17 nil))
+                (slen (empty-stream-len 17))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 17))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 2))
+             (values 22 s4 cov))))
+        ((fx= mode 3)
+         (let* ((wb (fx+ 10 (fxmod sub 6)))
+                ((w0 !u8-vec) (build-empty-stream work pos wb nil))
+                (slen (empty-stream-len wb))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) wb))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 3))
+             (values 23 s4 cov))))
+        ((fx= mode 4)
+         (let* (((w0 !u8-vec) (u8-vec-set work pos 17))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos 1 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 4))
+             (values 24 s4 cov))))
+        ((fx= mode 5)
+         (let* ((s5 (rng-next s4))
+                (wb (fx+ 17 (fxmod sub 8)))
+                ((w0 !u8-vec) (build-empty-stream work pos wb nil))
+                (slen (empty-stream-len wb))
+                (lim-flag (fx= (fxand (rng-mix s5) 1) 0))
+                (wb-odd (fx= (fxand wb 1) 1))
+                (fl (if lim-flag 8 0))
+                (mw (if lim-flag 24 (fx- wb 1)))
+                (bkt (cond
+                       ((and lim-flag wb-odd) 31)
+                       (lim-flag 6)
+                       (wb-odd 30)
+                       (t 5)))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen fl mw 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-wbits-empty-loop (fx- rem 1) s5 w0 m1 (bit-set cov bkt))
+             (values 25 s5 cov))))
+        ((fx= mode 6)
+         (let* (((w0 !u8-vec) (build-empty-stream work pos 16 nil))
+                (slen (empty-stream-len 16))
+                (req (fx= (fxand sub 1) 1))
+                (fl (if req 16 0))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen fl 24 1024 16 m0)))
+           (if (if req (fx= (br/brotli-meta-rc m1) -9) (fx= (br/brotli-meta-rc m1) 0))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov (if req 8 7)))
+             (values 26 s4 cov))))
+        ((fx= mode 7)
+         (let* (((w0 !u8-vec) (build-empty-stream work pos 16 nil))
+                (slen (empty-stream-len 16))
+                (forbid (fx= (fxand sub 1) 1))
+                (fl (if forbid 4 0))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos (fx+ slen trail) fl 24 1024 16 m0)))
+           (if (if forbid
+                 (fx= (br/brotli-meta-rc m1) -10)
+                 (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 8) trail)))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov (if forbid 10 9)))
+             (values 27 s4 cov))))
+        (t
+         (let* (((w0 !u8-vec) (build-empty-stream work pos 16 t))
+                (slen (empty-stream-len 16))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-wbits-empty-loop (fx- rem 1) s4 w0 m1 (bit-set cov 11))
+             (values 28 s4 cov))))))))
+
+;; Suite 4: Uncompressed 4/5/6-nibble MLEN, non-canonical MLEN (-4), pad (-5), trunc (-2), bomb (-11), max-blocks (-6).
+(def- fuzz-uncomp-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (pos (fxmod (rng-mix s1) 8))
+           (plen (fx+ 2 (fxmod (rng-mix s2) 30)))
+           (mode (fxmod (rng-mix s3) 7))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 555)))
+      (cond
+        ((fx= mode 0)
+         (let* (((w0 !u8-vec) (build-uncomp-4nib work pos plen nil s3))
+                (slen (fx+ plen 4))
+                (s4 (rng-advance s3 plen))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 31 24 plen 1 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 3) 1)
+                    (fx= (i64-vec-ref m1 6) plen) (fx= (i64-vec-ref m1 9) slen)
+                    (br/brotli-valid? w0 pos slen 31))
+             (fuzz-uncomp-loop (fx- rem 1) s4 w0 m1 (bit-set cov 12))
+             (values 30 s4 cov))))
+        ((fx= mode 1)
+         ;; 5-nibble non-canonical MLEN (mnc=1, raw-ml top nibble = 0) -> -4
+         (let* (((w0 !u8-vec) (fill-u8 work pos 8 0))
+                ((w1 !u8-vec) (write-bits w0 (fxshl pos 3) 4 4))
+                ((w2 !u8-vec) (write-bits w1 (fx+ (fxshl pos 3) 4) 20 15))
+                ((m1 !i64-vec) (br/brotli-validate-into w2 pos 4 0 24 1048576 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s3 w2 m1 (bit-set cov 13))
+             (values 31 s3 cov))))
+        ((fx= mode 2)
+         ;; 6-nibble non-canonical MLEN (mnc=2, raw-ml top nibble = 0) -> -4
+         (let* (((w0 !u8-vec) (fill-u8 work pos 8 0))
+                ((w1 !u8-vec) (write-bits w0 (fxshl pos 3) 4 8))
+                ((w2 !u8-vec) (write-bits w1 (fx+ (fxshl pos 3) 4) 24 65535))
+                ((m1 !i64-vec) (br/brotli-validate-into w2 pos 5 0 24 16777216 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s3 w2 m1 (bit-set cov 14))
+             (values 32 s3 cov))))
+        ((fx= mode 3)
+         (let* (((w0 !u8-vec) (build-uncomp-4nib work pos plen t s3))
+                (slen (fx+ plen 4))
+                (s4 (rng-advance s3 plen))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s4 w0 m1 (bit-set cov 15))
+             (values 33 s4 cov))))
+        ((fx= mode 4)
+         (let* (((w0 !u8-vec) (build-uncomp-4nib work pos plen nil s3))
+                (slen (fx+ plen 4))
+                (s4 (rng-advance s3 plen))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos (fx- slen 2) 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s4 w0 m1 (bit-set cov 16))
+             (values 34 s4 cov))))
+        ((fx= mode 5)
+         (let* (((w0 !u8-vec) (build-uncomp-4nib work pos plen nil s3))
+                (slen (fx+ plen 4))
+                (s4 (rng-advance s3 plen))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 (fx- plen 1) 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s4 w0 m1 (bit-set cov 17))
+             (values 35 s4 cov))))
+        (t
+         ;; Two uncompressed blocks with max-blocks = 1 -> -6
+         (let* (((w0 !u8-vec) (build-uncomp-4nib work pos 2 nil s3))
+                (s4 (rng-advance s3 2))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 (fx+ pos 5) 0)
+                                                                              (fx+ pos 6) 0)
+                                                                  (fx+ pos 7) 8)
+                                                      (fx+ pos 8) 99)
+                                          (fx+ pos 9) 3))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 10 0 24 1024 1 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-uncomp-loop (fx- rem 1) s4 w1 m1 (bit-set cov 24))
+             (values 36 s4 cov))))))))
+
+;; Suite 5: Metadata blocks (valid, forbid -7, resv/noncan -4, pad -5) & compressed headers
+;; (valid all-1s, forbid -8, 02 00 00 00 -> -2, 02 00 20 00 -> 1, 81 00 00 00 80 -> -2).
+(def- fuzz-meta-comp-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (pos (fxmod (rng-mix s1) 8))
+           (mode (fxmod (rng-mix s2) 9))
+           (sub (rng-mix s3))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 444)))
+      (cond
+        ((fx= mode 0)
+         (let* ((mskip (fxand sub 1))
+                ((w0 !u8-vec) (build-metadata-stream work pos mskip 0 nil))
+                (slen (metadata-stream-len mskip))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 0) (fx= (i64-vec-ref m1 5) 1) (fx= (i64-vec-ref m1 9) slen))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w0 m1 (bit-set cov 18))
+             (values 40 s3 cov))))
+        ((fx= mode 1)
+         (let* (((w0 !u8-vec) (build-metadata-stream work pos 1 0 nil))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos 5 1 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w0 m1 (bit-set cov 19))
+             (values 41 s3 cov))))
+        ((fx= mode 2)
+         (let* ((use-resv (fx= (fxand sub 1) 0))
+                (mskip (if use-resv 0 2))
+                ((w0 !u8-vec) (build-metadata-stream work pos mskip (if use-resv 1 0) nil))
+                (slen (metadata-stream-len mskip))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos slen 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w0 m1 (bit-set cov 20))
+             (values 42 s3 cov))))
+        ((fx= mode 3)
+         (let* (((w0 !u8-vec) (build-metadata-stream work pos 0 0 t))
+                ((m1 !i64-vec) (br/brotli-validate-into w0 pos 2 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w0 m1 (bit-set cov 21))
+             (values 43 s3 cov))))
+        ((fx= mode 4)
+         ;; Valid compressed last meta-block header: WBITS=16, ISLAST=1, ISEMPTY=0, MNIB=4, MLEN=1, NBLTYPES=1, NTREES=1
+         (let* (((w0 !u8-vec) (fill-u8 work pos 6 0))
+                ((w1 !u8-vec) (u8-vec-set w0 pos 2))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 5 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 1) (fx= (i64-vec-ref m1 4) 1)
+                    (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 8) -1)
+                    (fx= (i64-vec-ref m1 9) -1)
+                    (not (br/brotli-valid? w1 pos 5 0))
+                    (br/brotli-prefix-valid? w1 pos 5 0))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w1 m1 (bit-set cov 22))
+             (values 44 s3 cov))))
+        ((fx= mode 5)
+         (let* (((w0 !u8-vec) (fill-u8 work pos 6 0))
+                ((w1 !u8-vec) (u8-vec-set w0 pos 2))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 5 2 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w1 m1 (bit-set cov 23))
+             (values 45 s3 cov))))
+        ((fx= mode 6)
+         ;; Truncated 4-byte ISLAST=1 compressed header (02 00 00 00 -> -2)
+         (let* (((w0 !u8-vec) (fill-u8 work pos 6 0))
+                ((w1 !u8-vec) (u8-vec-set w0 pos 2))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 4 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w1 m1 (bit-set cov 32))
+             (values 46 s3 cov))))
+        ((fx= mode 7)
+         ;; Valid non-all-zero ISLAST=1 compressed header (02 00 20 00 -> rc=1)
+         (let* (((w0 !u8-vec) (fill-u8 work pos 6 0))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set w0 pos 2) (fx+ pos 2) 32))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 4 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) 1) (fx= (i64-vec-ref m1 4) 1)
+                    (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 8) -1)
+                    (fx= (i64-vec-ref m1 9) -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w1 m1 (bit-set cov 33))
+             (values 47 s3 cov))))
+        (t
+         ;; WBITS=17 ISLAST=1 compressed header with truncated NTREESD (81 00 00 00 80 -> -2)
+         (let* (((w0 !u8-vec) (fill-u8 work pos 6 0))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set w0 pos 129) (fx+ pos 4) 128))
+                ((m1 !i64-vec) (br/brotli-validate-into w1 pos 5 0 24 1024 16 m0)))
+           (if (and (fx= (br/brotli-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-meta-comp-loop (fx- rem 1) s3 w1 m1 (bit-set cov 34))
+             (values 48 s3 cov))))))))
+
+;; Suite 6: 10,000-iteration raw random-byte robustness sweep (0 traps, rc in -11..1, clean invariants).
+(def- fuzz-raw-random-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (off (fxmod (rng-mix s1) 16))
+           (slen (fxmod (rng-mix s2) 65))
+           (fl (fxmod (rng-mix s3) 32))
+           (mw (fx+ 10 (fxmod (rng-mix s4) 15)))
+           (mu (fxmod (rng-mix s5) 4096))
+           (mb (fx+ 1 (fxmod (rng-mix s6) 16)))
+           ((b1 !u8-vec) (fill-rand-u8 buf off slen s6))
+           (s7 (rng-advance s6 slen))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+           ((m1 !i64-vec) (br/brotli-validate-into b1 off slen fl mw mu mb m0))
+           (rc (br/brotli-meta-rc m1))
+           (ok (and (fx>= rc -11) (fx<= rc 1)
+                    (cond
+                      ((fx< rc 0) (all-i64-eq? m1 1 10 -1))
+                      ((fx= rc 1)
+                       (let ((wb (i64-vec-ref m1 1))
+                             (mblks (i64-vec-ref m1 2))
+                             (cblks (i64-vec-ref m1 4))
+                             (tot-u (i64-vec-ref m1 6))
+                             (po (i64-vec-ref m1 7))
+                             (tr (i64-vec-ref m1 8))
+                             (cs (i64-vec-ref m1 9)))
+                         (and (fx>= wb 10) (fx<= wb mw) (fx<= mblks mb)
+                              (fx= cblks 1) (fx>= tot-u 0) (fx<= tot-u mu)
+                              (fx= po 1) (fx= tr -1) (fx= cs -1)
+                              (fx= (br/brotli-validate b1 off slen fl mw mu mb) 1))))
+                      (t
+                       (let ((wb (i64-vec-ref m1 1))
+                             (mblks (i64-vec-ref m1 2))
+                             (tot-u (i64-vec-ref m1 6))
+                             (po (i64-vec-ref m1 7))
+                             (tr (i64-vec-ref m1 8))
+                             (cs (i64-vec-ref m1 9)))
+                         (and (fx>= wb 10) (fx<= wb mw) (fx<= mblks mb)
+                              (fx>= tot-u 0) (fx<= tot-u mu) (fx= po 0)
+                              (fx>= cs 1) (fx<= cs slen) (fx>= tr 0) (fx= (fx+ cs tr) slen)
+                              (fx= (br/brotli-validate b1 off slen fl mw mu mb) 0))))))))
+      (if ok
+        (fuzz-raw-random-loop (fx- rem 1) s7 b1 m1)
+        (values 50 s7)))))
+
+;; Run 5 decorrelated property suites totaling `total-iters` + 10,000 raw random-byte robustness sweep.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         (total-buckets 35))
+    (bind ((e1 i64) (s1 i64) (c1 i64))
+      (fuzz-api-caps-loop per 2463534242 (u8-vec-make 64 0) (br/brotli-meta-new) 0)
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] brotli fuzz suite 1 (api-caps) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64) (c2 i64))
+          (fuzz-encoder-loop per s1 (u8-vec-make 64 0) (u8-vec-make 128 170) (br/brotli-meta-new) c1)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] brotli fuzz suite 2 (encoder) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64) (c3 i64))
+              (fuzz-wbits-empty-loop per s2 (u8-vec-make 64 0) (br/brotli-meta-new) c2)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] brotli fuzz suite 3 (wbits-empty) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64) (c4 i64))
+                  (fuzz-uncomp-loop per s3 (u8-vec-make 96 0) (br/brotli-meta-new) c3)
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] brotli fuzz suite 4 (uncomp) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64) (c5 i64))
+                      (fuzz-meta-comp-loop rem-last s4 (u8-vec-make 64 0) (br/brotli-meta-new) c4)
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] brotli fuzz suite 5 (meta-comp) violation code=" (str e5))) 1)
+                        (bind ((e6 i64) (s6 i64))
+                          (fuzz-raw-random-loop 10000 s5 (u8-vec-make 96 0) (br/brotli-meta-new))
+                          (if (not (fx= e6 0))
+                            (progn (print-err (cat "[FAIL] brotli raw random-byte sweep violation code=" (str e6))) 1)
+                            (let ((hits (popcount-bits c5 0 total-buckets 0)))
+                              (if (and (fx>= total-iters 1000) (not (fx= hits total-buckets)))
+                                (progn
+                                  (print-err (cat "[FAIL] brotli fuzzer: " (str hits) "/" (str total-buckets)
+                                                  " scenario buckets hit (mask=" (str c5) ")"))
+                                  1)
+                                (progn
+                                  (print (cat "[PASS] brotli decorrelated property fuzzer: " (str total-iters)
+                                              " iterations + 10000 raw random-byte sweep, " (str hits) "/"
+                                              (str total-buckets) " scenario buckets hit, 0 violations (popcount="
+                                              (str hits) ", seed_out=" (str s6) ")"))
+                                  0)))))))))))))))))
+
+;; ============================================================================
+;; 4. 100 Real-Production Semantic Mutants of `lib/brotli_checked.aln`
+;;    Covering 100% (29/29) of Public Theorems in BrotliCheckedProof.lean
+;; ============================================================================
+
+;; Catalog A: Flags, Check-Span, Short-Meta, Bad-Args & VarU8 Bounds (25 mutants: B001..B025).
+(def- brotli-mutants-a () -> (list (list str))
+  (list
+    (list "B001_flag_none_1" "brotli_checked.aln" "brotli_flag_constants_and_valid_iff"
+          "(def BR-FLAG-NONE () -> i64 0)"
+          "(def BR-FLAG-NONE () -> i64 1)")
+    (list "B002_prefix_valid_p_gt0" "brotli_checked.aln" "brotli_valid_p_iff_validate_zero"
+          "(>= (brotli-validate buf off slen flags 24 1073741824 65536) 0)"
+          "(> (brotli-validate buf off slen flags 24 1073741824 65536) 0)")
+    (list "B003_comp_stop_rc0" "brotli_checked.aln" "brotli_step_meta_block_uncomp_and_comp_policy"
+          "(meta-write meta 1 wbits (+ mblks 1) ublks 1 mdblks"
+          "(meta-write meta 0 wbits (+ mblks 1) ublks 1 mdblks")
+    (list "B004_X10_next_hdr_5nib_no_uncomp" "brotli_checked.aln" "brotli_write_hdr_exact_bytes_and_canaries"
+          "(fxor (fxand (fxshr m 13) 127) 128)"
+          "(fxor (fxand (fxshr m 13) 127) 0)")
+    (list "B005_X22_next_hdr_6nib_no_uncomp" "brotli_checked.aln" "brotli_write_hdr_exact_bytes_and_canaries"
+          "(fxor (fxand (fxshr m 21) 7) 8)"
+          "(fxor (fxand (fxshr m 21) 7) 0)")
+    (list "B006_flag_req_nonempty_32" "brotli_checked.aln" "brotli_flag_constants_and_valid_iff"
+          "(def BR-FLAG-REQUIRE-NONEMPTY () -> i64 16)"
+          "(def BR-FLAG-REQUIRE-NONEMPTY () -> i64 32)")
+    (list "B007_flags_valid_lo1" "brotli_checked.aln" "brotli_flag_constants_and_valid_iff"
+          "(>= flags 0)"
+          "(>= flags 1)")
+    (list "B008_flags_valid_hi30" "brotli_checked.aln" "brotli_flag_constants_and_valid_iff"
+          "(<= flags 31)"
+          "(<= flags 30)")
+    (list "B009_flag_set_bit1_zero" "brotli_checked.aln" "brotli_flag_constants_and_valid_iff"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "B010_span_pos_neg1" "brotli_checked.aln" "brotli_check_span_and_bounds_safety"
+          "(>= pos 0)"
+          "(>= pos -1)")
+    (list "B011_span_k_ge1" "brotli_checked.aln" "brotli_check_span_and_bounds_safety"
+          "(>= k 0)"
+          "(>= k 1)")
+    (list "B012_span_k_oob1" "brotli_checked.aln" "brotli_check_span_and_bounds_safety"
+          "(<= k (- n pos))"
+          "(<= k (+ (- n pos) 1))")
+    (list "B013_meta_new_init0" "brotli_checked.aln" "brotli_check_span_and_bounds_safety"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 10 0)")
+    (list "B014_meta_rc_short_0" "brotli_checked.aln" "brotli_clear_short_meta_and_meta_fail"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "B015_clear_short_meta_val0" "brotli_checked.aln" "brotli_clear_short_meta_and_meta_fail"
+          "(clear-short-meta-loop (put-i64 meta i -1) (+ i 1) n (- rem 1))"
+          "(clear-short-meta-loop (put-i64 meta i 0) (+ i 1) n (- rem 1))")
+    (list "B016_clear_short_meta_skip_last" "brotli_checked.aln" "brotli_clear_short_meta_and_meta_fail"
+          "(clear-short-meta-loop meta 0 n n)"
+          "(clear-short-meta-loop meta 0 n (- n 1))")
+    (list "B017_meta_write_short_noop" "brotli_checked.aln" "brotli_clear_short_meta_and_meta_fail"
+          "(if (< (i64-vec-len meta) 10)\n      (clear-short-meta meta)"
+          "(if (< (i64-vec-len meta) 10)\n      meta")
+    (list "B018_meta_fail_stale_s1" "brotli_checked.aln" "brotli_clear_short_meta_and_meta_fail"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "B019_val_skip_flags" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "(not (brotli-flags-valid? flags))"
+          "nil")
+    (list "B020_val_max_wb_lt9" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "(< max-wbits 10)"
+          "(< max-wbits 9)")
+    (list "B021_varu8_neg_bp_skip" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "((or (< bp 0) (< end-bit bp)"
+          "((or nil (< end-bit bp)")
+    (list "B022_val_max_uncomp_neg1" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "(< max-uncomp 0)"
+          "(< max-uncomp -1)")
+    (list "B023_val_max_blocks_lt0" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "(<= max-blocks 0)"
+          "(< max-blocks 0)")
+    (list "B024_val_off_slen_cap16" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "(> (+ off slen) 144115188075855871)"
+          "(> (+ off slen) 16)")
+    (list "B025_val_empty_err1" "brotli_checked.aln" "brotli_validate_into_bad_args_and_empty"
+          "((= slen 0) (meta-fail meta -2))"
+          "((= slen 0) (meta-fail meta -1))")))
+
+;; Catalog B: Valid?/ErrMsg, WBITS Table, WBITS Policy, Align, VarU8 & Comp-Hdr (28 mutants: B026..B053).
+(def- brotli-mutants-b () -> (list (list str))
+  (list
+    (list "B026_valid_p_allow_neg1" "brotli_checked.aln" "brotli_valid_p_iff_validate_zero"
+          "(= (brotli-validate buf off slen flags 24 1073741824 65536) 0)"
+          "(>= (brotli-validate buf off slen flags 24 1073741824 65536) -1)")
+    (list "B027_valid_p_wb16" "brotli_checked.aln" "brotli_valid_p_iff_validate_zero"
+          "(def brotli-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)) -> bool\n    (= (brotli-validate buf off slen flags 24 1073741824 65536) 0))"
+          "(def brotli-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)) -> bool\n    (= (brotli-validate buf off slen flags 16 1073741824 65536) 0))")
+    (list "B028_varu8_hi_bound_skip" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "(> (/ end-bit 8) blen)"
+          "nil")
+    (list "B029_errmsg_neg12_same" "brotli_checked.aln" "brotli_valid_p_iff_validate_zero"
+          "(-12 \"brotli: invalid encoder arguments or destination too small\")"
+          "(-12 \"brotli: unknown error\")")
+    (list "B030_comp_hdr_ntd_gt2" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "((> ntd 1) (if (< bp3 end-bit) 0 -2))"
+          "((> ntd 2) (if (< bp3 end-bit) 0 -2))")
+    (list "B031_wbits_0_is_17" "brotli_checked.aln" "brotli_wbits_decode_exact_table"
+          "((= (read-bits buf bp 1) 0) 16)"
+          "((= (read-bits buf bp 1) 0) 17)")
+    (list "B032_wbits_b1_plus16" "brotli_checked.aln" "brotli_wbits_decode_exact_table"
+          "((not (= b1 0)) (+ 17 b1))"
+          "((not (= b1 0)) (+ 16 b1))")
+    (list "B033_comp_hdr_ntreesd_anybit" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "(let ((ntrees-d (varu8-val buf bp5 end-bit)))\n                                       (cond\n                                         ((< ntrees-d 0) ntrees-d)\n                                         ((< (+ bp5 (varu8-bits buf bp5)) end-bit)\n                                          0)\n                                         (t -2)))"
+          "(if (< bp5 end-bit) 0 -2)")
+    (list "B034_wbits_b2_1_allow" "brotli_checked.aln" "brotli_wbits_decode_exact_table"
+          "((= b2 1) -3)"
+          "((= b2 1) 9)")
+    (list "B035_step_islast_bp5_plus1" "brotli_checked.aln" "brotli_step_meta_block_islast_and_mnibbles_comp_policy"
+          "(bp5 (if (= is-last 1) bp4 (+ bp4 1)))"
+          "(bp5 (+ bp4 1))")
+    (list "B036_wbits_bits_1_to_2" "brotli_checked.aln" "brotli_wbits_decode_exact_table"
+          "((= (read-bits buf bp 1) 0) 1)\n      ((not (= (read-bits buf (+ bp 1) 3) 0)) 4)"
+          "((= (read-bits buf bp 1) 0) 2)\n      ((not (= (read-bits buf (+ bp 1) 3) 0)) 4)")
+    (list "B037_wbits_bits_4_to_5" "brotli_checked.aln" "brotli_wbits_decode_exact_table"
+          "((not (= (read-bits buf (+ bp 1) 3) 0)) 4)"
+          "((not (= (read-bits buf (+ bp 1) 3) 0)) 5)")
+    (list "B038_val_wb_neg_err4" "brotli_checked.aln" "brotli_validate_into_wbits_policy_reject"
+          "((< wb 0) (meta-fail meta wb))"
+          "((< wb 0) (meta-fail meta -4))")
+    (list "B039_val_wb_gt_max_p1" "brotli_checked.aln" "brotli_validate_into_wbits_policy_reject"
+          "((> wb max-wbits) (meta-fail meta -3))"
+          "((> wb (+ max-wbits 1)) (meta-fail meta -3))")
+    (list "B040_val_wb_lim16_gt17" "brotli_checked.aln" "brotli_validate_into_wbits_policy_reject"
+          "(> wb 16)"
+          "(> wb 17)")
+    (list "B041_val_wb_lim16_skip" "brotli_checked.aln" "brotli_validate_into_wbits_policy_reject"
+          "(flag-set? flags 8)"
+          "nil")
+    (list "B042_align_bo0_plus1" "brotli_checked.aln" "brotli_align_zero_byte_exact"
+          "((= bo 0) bp)"
+          "((= bo 0) (+ bp 1))")
+    (list "B043_align_nonzero_ok" "brotli_checked.aln" "brotli_align_zero_byte_exact"
+          "(= (fxshr (get-u8 buf bp) bo) 0)"
+          "t")
+    (list "B044_align_pad_err4" "brotli_checked.aln" "brotli_align_zero_byte_exact"
+          "(t -5)"
+          "(t -4)")
+    (list "B045_varu8_bit0_is2" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "((= (read-bits buf bp 1) 0) 1)\n        ((< (- end-bit bp) 4) -2)"
+          "((= (read-bits buf bp 1) 0) 2)\n        ((< (- end-bit bp) 4) -2)")
+    (list "B046_varu8_n0_is1" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "((= n 0) 2)"
+          "((= n 0) 1)")
+    (list "B047_X08_varu8_drop_plus1" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "(t (+ (+ (fxshl 1 n) (read-bits buf (+ bp 4) n)) 1))"
+          "(t (+ (fxshl 1 n) (read-bits buf (+ bp 4) n)))")
+    (list "B048_varu8_bits_0_is2" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "(if (= (read-bits buf bp 1) 0)\n      1"
+          "(if (= (read-bits buf bp 1) 0)\n      2")
+    (list "B049_varu8_bits_4_is5" "brotli_checked.aln" "brotli_varu8_decode_exact"
+          "(let ((n (read-bits buf (+ bp 1) 3)))\n        (+ 4 n))"
+          "(let ((n (read-bits buf (+ bp 1) 3)))\n        (+ 5 n))")
+    (list "B050_comp_hdr_ntl_neg_ret0" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "(if (< ntl 0)\n        ntl"
+          "(if (< ntl 0)\n        0")
+    (list "B051_comp_hdr_ntl_gt2" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "(if (> ntl 1)"
+          "(if (> ntl 2)")
+    (list "B052_comp_hdr_ntl_le_end" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "(if (< bp1 end-bit) 0 -2)"
+          "(if (<= bp1 end-bit) 0 -2)")
+    (list "B053_comp_hdr_ntd8_err8" "brotli_checked.aln" "brotli_validate_comp_hdr_sound"
+          "((< (- end-bit bp3) 8) -2)"
+          "((< (- end-bit bp3) 8) -8)")))
+
+;; Catalog C: Metadata-End, Finish-Framed, Step-Meta-Block & Meta-Loop (26 mutants: B054..B079).
+(def- brotli-mutants-c () -> (list (list str))
+  (list
+    (list "B054_X07_meta_skip_oob_p1" "brotli_checked.aln" "brotli_parse_metadata_end_canonical_and_pad"
+          "((> skiplen (- end ab)) -2)"
+          "((> skiplen (+ (- end ab) 1)) -2)")
+    (list "B055_meta_end_resv_err5" "brotli_checked.aln" "brotli_parse_metadata_end_canonical_and_pad"
+          "((not (= (read-bits buf bp 1) 0)) -4)"
+          "((not (= (read-bits buf bp 1) 0)) -5)")
+    (list "B056_meta_end_resv_allow" "brotli_checked.aln" "brotli_parse_metadata_end_canonical_and_pad"
+          "(not (= (read-bits buf bp 1) 0))"
+          "nil")
+    (list "B057_meta_end_noncan_skip" "brotli_checked.aln" "brotli_parse_metadata_end_canonical_and_pad"
+          "(and (> mskip 1) (= (fxshr raw (fxshl (fx- mskip 1) 3)) 0))"
+          "nil")
+    (list "B058_finish_trail_err9" "brotli_checked.aln" "brotli_finish_framed_policy_exact"
+          "(meta-fail meta -10)"
+          "(meta-fail meta -9)")
+    (list "B059_finish_trail_ignore" "brotli_checked.aln" "brotli_finish_framed_policy_exact"
+          "(and (> trailing 0) (flag-set? flags 4))"
+          "nil")
+    (list "B060_step_islast_read_uncomp" "brotli_checked.aln" "brotli_step_meta_block_islast_and_mnibbles_comp_policy"
+          "(is-uncomp (if (= is-last 1) 0 (read-bits buf bp4 1)))"
+          "(is-uncomp (read-bits buf bp4 1))")
+    (list "B061_finish_nonempty_ignore" "brotli_checked.aln" "brotli_finish_framed_policy_exact"
+          "(and (= tot-u 0) (flag-set? flags 16))"
+          "nil")
+    (list "B062_finish_consumed_add1" "brotli_checked.aln" "brotli_finish_framed_policy_exact"
+          "(consumed (- end-byte pos))"
+          "(consumed (+ (- end-byte pos) 1))")
+    (list "B063_step_eof_err5" "brotli_checked.aln" "brotli_step_meta_block_islastempty_and_max_blocks"
+          "(if (< (- end-bit bp) 1)\n        (meta-fail meta -2)"
+          "(if (< (- end-bit bp) 1)\n        (meta-fail meta -5)")
+    (list "B064_step_islast_no_empty_err5" "brotli_checked.aln" "brotli_step_meta_block_islastempty_and_max_blocks"
+          "(if (and (= is-last 1) (< (- end-bit bp1) 1))\n            (meta-fail meta -2)"
+          "(if (and (= is-last 1) (< (- end-bit bp1) 1))\n            (meta-fail meta -5)")
+    (list "B065_step_islastempty_align_bp1" "brotli_checked.aln" "brotli_step_meta_block_islastempty_and_max_blocks"
+          "(let ((ab (align-zero-byte buf bp2)))"
+          "(let ((ab (align-zero-byte buf bp1)))")
+    (list "B066_step_max_blocks_gt" "brotli_checked.aln" "brotli_step_meta_block_islastempty_and_max_blocks"
+          "(>= mblks max-blocks)"
+          "(> mblks max-blocks)")
+    (list "B067_step_max_blocks_err11" "brotli_checked.aln" "brotli_step_meta_block_islastempty_and_max_blocks"
+          "((>= mblks max-blocks) (meta-fail meta -6))"
+          "((>= mblks max-blocks) (meta-fail meta -11))")
+    (list "B068_step_forbid_meta_ignore" "brotli_checked.aln" "brotli_step_meta_block_metadata_policy"
+          "(if (flag-set? flags 1)\n                       (meta-fail meta -7)"
+          "(if nil\n                       (meta-fail meta -7)")
+    (list "B069_step_forbid_meta_err8" "brotli_checked.aln" "brotli_step_meta_block_metadata_policy"
+          "(meta-fail meta -7)"
+          "(meta-fail meta -8)")
+    (list "B070_step_meta_mdblks_plus2" "brotli_checked.aln" "brotli_step_meta_block_metadata_policy"
+          "(+ mdblks 1) tot-u 0 0"
+          "(+ mdblks 2) tot-u 0 0")
+    (list "B071_step_meta_next_bit_shl2" "brotli_checked.aln" "brotli_step_meta_block_metadata_policy"
+          "(fxshl next-b 3)"
+          "(fxshl next-b 2)")
+    (list "B072_step_mlen_trunc_err4" "brotli_checked.aln" "brotli_step_meta_block_mlen_canonical_and_bomb_cap"
+          "(if (< (- end-bit bp3) mbits)\n                         (meta-fail meta -2)"
+          "(if (< (- end-bit bp3) mbits)\n                         (meta-fail meta -4)")
+    (list "B073_step_mlen_noncan_skip" "brotli_checked.aln" "brotli_step_meta_block_mlen_canonical_and_bomb_cap"
+          "(and (> mn 4) (= (fxshr raw-ml (fxshl (fx- mn 1) 2)) 0))"
+          "nil")
+    (list "B074_step_bomb_cap_plus1" "brotli_checked.aln" "brotli_step_meta_block_mlen_canonical_and_bomb_cap"
+          "(> (+ raw-ml 1) (- max-uncomp tot-u))"
+          "(> (+ raw-ml 1) (+ (- max-uncomp tot-u) 1))")
+    (list "B075_step_bomb_cap_err6" "brotli_checked.aln" "brotli_step_meta_block_mlen_canonical_and_bomb_cap"
+          "(meta-fail meta -11)"
+          "(meta-fail meta -6)")
+    (list "B076_step_uncomp_trunc_err5" "brotli_checked.aln" "brotli_step_meta_block_uncomp_and_comp_policy"
+          "((> mlen (- end ab)) (meta-fail meta -2))"
+          "((> mlen (- end ab)) (meta-fail meta -5))")
+    (list "B077_step_uncomp_align_bp4" "brotli_checked.aln" "brotli_step_meta_block_uncomp_and_comp_policy"
+          "(let ((ab (align-zero-byte buf bp5)))"
+          "(let ((ab (align-zero-byte buf bp4)))")
+    (list "B078_step_forbid_comp_err7" "brotli_checked.aln" "brotli_step_meta_block_uncomp_and_comp_policy"
+          "((flag-set? flags 2) (meta-fail meta -8))"
+          "((flag-set? flags 2) (meta-fail meta -7))")
+    (list "B079_F3_wide_drop_mdblks" "brotli_checked.aln" "brotli_uncompressed_continuation_all_widths"
+          "(+ ublks 1) 0 mdblks"
+          "(+ ublks 1) 0 (if (= mn 4) mdblks 0)")))
+
+;; Catalog D: Meta-Loop, Encoder Size/Check/Copy/Headers/Universal Canary & 4 Witnesses (21 mutants: B080..B100).
+(def- brotli-mutants-d () -> (list (list str))
+  (list
+    (list "B080_loop_fuel_no_plus1" "brotli_checked.aln" "brotli_meta_loop_fuel_and_dispatch_wiring"
+          "(+ max-blocks 1)"
+          "max-blocks")
+    (list "B081_dispatch_init_mblks1" "brotli_checked.aln" "brotli_meta_loop_fuel_and_dispatch_wiring"
+          "(meta-write meta 2 wb 0 0 0 0 0 0 0 bp)"
+          "(meta-write meta 2 wb 1 0 0 0 0 0 0 bp)")
+    (list "B082_dispatch_init_bp_p1" "brotli_checked.aln" "brotli_meta_loop_fuel_and_dispatch_wiring"
+          "(+ start-bit (decode-wbits-bits buf start-bit))"
+          "(+ (+ start-bit 1) (decode-wbits-bits buf start-bit))")
+    (list "B083_enc_size_empty_2" "brotli_checked.aln" "brotli_encode_uncompressed_size_and_fixnum_cap"
+          "((= src-len 0) 1)"
+          "((= src-len 0) 2)")
+    (list "B084_enc_size_64k_plus3" "brotli_checked.aln" "brotli_encode_uncompressed_size_and_fixnum_cap"
+          "((<= src-len 65536) (+ src-len 4))"
+          "((<= src-len 65536) (+ src-len 3))")
+    (list "B085_enc_size_16m_plus4" "brotli_checked.aln" "brotli_encode_uncompressed_size_and_fixnum_cap"
+          "((<= src-len 16777216) (+ src-len 5))"
+          "((<= src-len 16777216) (+ src-len 4))")
+    (list "B086_enc_size_fixnum_err1" "brotli_checked.aln" "brotli_encode_uncompressed_size_and_fixnum_cap"
+          "(if (> src-len (- 1152921504606846975 overhead)) -12 (+ src-len overhead))"
+          "(if (> src-len (- 1152921504606846975 overhead)) -1 (+ src-len overhead))")
+    (list "B087_F1_N01_wrapper_drop_off" "brotli_checked.aln" "brotli_encode_uncompressed_check_and_untouched_on_err"
+          "(u8-vec-make need 0) 0 src src-off src-len"
+          "(u8-vec-make need 0) 0 src 0 src-len")
+    (list "B088_F2_stale_chunk_cursor" "brotli_checked.aln" "brotli_next_chunk_step"
+          "src (+ sp clen) (- rem clen) nil"
+          "src (if first (+ sp clen) sp) (- rem clen) nil")
+    (list "B089_enc_into_clobber_err" "brotli_checked.aln" "brotli_encode_uncompressed_check_and_untouched_on_err"
+          "((< need 0) dst)"
+          "((< need 0) (put-u8 dst 0 0))")
+    (list "B090_copy_u8_xor1" "brotli_checked.aln" "brotli_copy_u8_loop_exact_and_frame_preservation"
+          "(put-u8 dst dp (get-u8 src sp))"
+          "(put-u8 dst dp (fxxor (get-u8 src sp) 1))")
+    (list "B091_copy_u8_skip_last" "brotli_checked.aln" "brotli_copy_u8_loop_exact_and_frame_preservation"
+          "(if (<= rem 0)\n      dst"
+          "(if (<= rem 1)\n      dst")
+    (list "B092_hdr_byte0_shl3" "brotli_checked.aln" "brotli_write_hdr_exact_bytes_and_canaries"
+          "(put-u8 dst wp (fxshl (fxand m 15) 4))"
+          "(put-u8 dst wp (fxshl (fxand m 15) 3))")
+    (list "B093_hdr_byte2_no16" "brotli_checked.aln" "brotli_write_hdr_exact_bytes_and_canaries"
+          "(fxor (fxand (fxshr m 12) 15) 16)"
+          "(fxor (fxand (fxshr m 12) 15) 0)")
+    (list "B094_enc_empty_byte_7" "brotli_checked.aln" "brotli_encode_uncompressed_into_universal_canary_and_payload"
+          "((= src-len 0) (put-u8 dst wp 6))"
+          "((= src-len 0) (put-u8 dst wp 7))")
+    (list "B095_enc_drop_src_off" "brotli_checked.aln" "brotli_encode_uncompressed_into_universal_canary_and_payload"
+          "(encode-chunks-loop dst wp src src-off src-len t)"
+          "(encode-chunks-loop dst wp src 0 src-len t)")
+    (list "B096_enc_trailer_byte_2" "brotli_checked.aln" "brotli_encode_uncompressed_into_universal_canary_and_payload"
+          "(put-u8 dst wp 3)"
+          "(put-u8 dst wp 2)")
+    (list "B097_wit_uncomp_cnt_p2" "brotli_checked.aln" "witness_valid_multi_block_uncomp_metadata_empty"
+          "(+ ublks 1)"
+          "(+ ublks 2)")
+    (list "B098_wit_comp_trail_zero" "brotli_checked.aln" "witness_valid_compressed_header_and_forbid_compressed"
+          "new-tot 1 -1 -1"
+          "new-tot 1 0 -1")
+    (list "B099_wit_flag_trail_flip" "brotli_checked.aln" "witness_all_error_codes_end_to_end"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 0))")
+    (list "B100_wit_start_bit_shl2" "brotli_checked.aln" "witness_encode_nonzero_off_wp_canaries_roundtrip"
+          "(start-bit (fxshl off 3))"
+          "(start-bit (fxshl off 2))")))
+
+;; Full mutant catalog: 100 real-production semantic mutants across 29/29 public theorems.
+(def- brotli-mutants () -> (list (list str))
+  (append (brotli-mutants-a) (append (brotli-mutants-b) (append (brotli-mutants-c) (brotli-mutants-d)))))
+
+;; Pinned total mutant count enforced at catalog validation time.
+(def- expected-mutant-count () -> i64 100)
+
+;; Pinned total public theorem count in BrotliCheckedProof.lean enforced at catalog validation time.
+(def- expected-public-theorem-count () -> i64 29)
+
+;; Return the first duplicate mutant ID in ms, or "" if all IDs are unique.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Return the ID of the first mutant whose needle duplicates an earlier mutant, or "".
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (id (car m))
+           (needle (nth 3 m)))
+      (if (not (null (get seen needle))) id (find-dup-needle (cdr ms) (put seen needle t))))))
+
+;; Count distinct target public theorems covered by mutant list ms.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem name missing from public theorem index thm-idx, or "".
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Validate catalog size, target coverage, ID uniqueness, needle uniqueness, and public theorem existence.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (tcnt (count-unique-targets ms (make-map) 0))
+        (texp (expected-public-theorem-count))
+        (dup-id (find-dup-id ms (make-map)))
+        (dup-ndl (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] brotli mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= tcnt texp))
+       (progn (print-err (cat "[FAIL] brotli mutants: expected " (str texp) " unique public theorems, found " (str tcnt))) nil))
+      ((fx> (len dup-id) 0)
+       (progn (print-err (cat "[FAIL] brotli mutants: duplicate mutant id " dup-id)) nil))
+      ((fx> (len dup-ndl) 0)
+       (progn (print-err (cat "[FAIL] brotli mutants: duplicate needle in mutant " dup-ndl)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] brotli mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+;; Parse `--lean <path>` CLI argument or fall back to PATH lookup via sh/find-lean.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count into safe range [1, 32].
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or BROTLI_MUTANT_JOBS env var (default 16).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "BROTLI_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Parse `--fuzz-iters <N>` CLI argument (default 500,000, minimum 5).
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+;; True iff flag appears in CLI argument list args.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated BrotliCheckedExtracted.olean
+;; once per run and verify BrotliCheckedProof.lean compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "BrotliCheckedExtracted.olean")
+                                  "bench/verify/brotli_checked/BrotliCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated BrotliCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/brotli_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "brotli_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare scratch workspaces for every mutant in ms, returning count of setup failures.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "brotli_checked.aln"))
+           (expanded (sh/path-join mdir "BrotliCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "BrotliCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "BrotliCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "BrotliCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 300)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Take up to n elements from the front of list xs.
+(def- take-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0))
+    nil
+    (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Drop up to n elements from the front of list xs.
+(def- drop-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0))
+    xs
+    (drop-n (cdr xs) (fx- n 1))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+;; Verify job result count matches expected-n and every job exited cleanly with rc == 0.
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking via a DIRECT substantive proof error STRICTLY
+;; inside [lo, hi] of its pinned PUBLIC theorem span (ZERO sorryAx-taint fallback) AND triggered
+;; ZERO global resource/heartbeat/recursion timeouts anywhere in Lean output (including exit 124).
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64))) (fails i64) (res-hits i64))
+    -> (pair i64 i64) !io
+  (if (or (null ms) (null rs))
+    (cons fails res-hits)
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (rc (at r 1))
+           (diag (cat (at r 2) "\n" (at r 3)))
+           (outcome (classify-proof rc diag (cat proof-file ":") (car span) (cdr span)))
+           (any-res (fx= outcome 2))
+           (next-res (if any-res (fx+ res-hits 1) res-hits))
+           (step-fail
+             (cond
+               ((fx< (car span) 0)
+                (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+               ((not (equal label (at r 0)))
+                (progn (print-err (cat "[FAIL] unexpected proof result for " label)) 1))
+               ((fx= outcome 1)
+                (progn (print-err (cat "[FAIL] mutant " label " expected Lean rc=1, got " (str rc))) 1))
+               (any-res
+                (progn (print-err (cat "[FAIL] mutant " label " GLOBAL RESOURCE-EXHAUSTION / TIMEOUT (rc="
+                                       (str rc) ", rejected everywhere, NOT a semantic kill) on "
+                                       target-thm ": " diag)) 1))
+               ((not (fx= outcome 0))
+                (progn (print-err (cat "[FAIL] mutant " label " did not fail with direct substantive proof error inside public theorem "
+                                       target-thm " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+               (else
+                (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                                   " (" lib-file " -> re-extracted -> direct in-span substantive proof error, rc=1, 0 global resource timeouts)")) 0)))))
+      (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs) (fx+ fails step-fail) next-res))))
+
+;; Verify proof result count matches mutant count and every mutant is a substantive semantic kill with 0 resource timeouts.
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> (pair i64 i64) !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      (cons 1 0))
+    (check-proof-kills-loop proof-file thm-idx ms rs 0 0)))
+
+;; Run Phase 3 (Lean proof checking) in streaming batches of `batch-sz` mutants with progress lines.
+(def- run-proof-batches ((dir str) (base-dir str) (alien str) (alien-lean str) (lean-bin str)
+                         (roots str) (proof-file str) (thm-idx (map str (pair i64 i64)))
+                         (jobs i64) (ms (list (list str))) (batch-idx i64) (total-batches i64)
+                         (done-so-far i64) (total-n i64) (fails-acc i64) (res-acc i64))
+    -> (pair i64 i64) (!io !fs !exec !actors !try)
+  (if (null ms)
+    (cons fails-acc res-acc)
+    (let* ((batch (take-n ms 20))
+           (rest (drop-n ms 20))
+           (bn (length batch))
+           (_p0 (print (cat "[PROGRESS] Phase 3/4 proof batch " (str batch-idx) "/" (str total-batches)
+                            " (" (str done-so-far) ".." (str (fx+ done-so-far bn)) "/" (str total-n)
+                            ", jobs=" (str jobs) ")...")))
+           (r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+           (br (check-proof-kills proof-file thm-idx batch r-prf))
+           (nf (fx+ fails-acc (car br)))
+           (nr (fx+ res-acc (cdr br)))
+           (nd (fx+ done-so-far bn))
+           (_p1 (print (cat "[PROGRESS] Phase 3/4 batch " (str batch-idx) "/" (str total-batches)
+                            " done (" (str nd) "/" (str total-n) ", fails=" (str nf)
+                            ", resource_timeouts=" (str nr) ")"))))
+      (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx
+                         jobs rest (fx+ batch-idx 1) total-batches nd total-n nf nr))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (brotli-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "brotli-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((_p0 (print (cat "[PROGRESS] Phase 0/4: macro-expanding " (str n-ms) " mutants (jobs=" (str jobs) ")...")))
+                         (r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((_p1 (print (cat "[PROGRESS] Phase 1/4: alien-lean --typed extracting " (str n-ms) " mutants (jobs=" (str jobs) ")...")))
+                             (r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((_p2 (print (cat "[PROGRESS] Phase 2/4: compiling " (str n-ms) " mutated BrotliCheckedExtracted.olean files (jobs=" (str jobs) ")...")))
+                                 (r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated BrotliCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let* ((batches (fx/ (fx+ n-ms 19) 20))
+                                     (pr (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file
+                                                            thm-idx jobs ms 1 batches 0 n-ms 0 0))
+                                     (_p3 (print (cat "[SUMMARY] proof phase complete: " (str n-ms) " mutants checked, fails="
+                                                      (str (car pr)) ", resource_timeouts=" (str (cdr pr))))))
+                                (fx+ (car pr) (cdr pr))))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (classifier-self-check?)) (progn (print-err "[FAIL] proof classifier self-check") 1))
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/brotli_checked/brotli_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "BrotliCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/brotli_checked/BrotliCheckedProof.lean")
+              (ms (brotli-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] brotli mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] brotli mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] brotli mutants: missing BrotliCheckedExtracted in brotli_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] brotli mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production brotli mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
