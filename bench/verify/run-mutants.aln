@@ -1,0 +1,423 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root. See --help for selectors and options.
+;;; Keep the reviewed inventory independent of the data: removing a manifest,
+;;; dropping a mutant or disabling a runtime gate must not silently shrink --all.
+;;; Clean-room proof mutation pattern inspired by https://github.com/anthropics/rattle.
+(import fs_safe :as fs)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import verify_mutants_guard :as guard)
+
+;; Short CLI name, proof directory, expected count, worker defaults and companion gate.
+(struct Entry (key str) (name str) (count i64) (jobs i64) (env str) (gate sym))
+
+;; Stable ordering for --list and --all. No suite name from argv becomes a path.
+(def- entries () -> (list Entry)
+  (list
+    (make-Entry "asn1" "asn1_checked" 41 12 "ASN1_MUTANT_JOBS" 'plain)
+    (make-Entry "bmp" "bmp_checked" 100 8 "BMP_MUTANT_JOBS" 'fuzz)
+    (make-Entry "bzip2" "bzip2_checked" 100 8 "BZIP2_MUTANT_JOBS" 'fuzz)
+    (make-Entry "cbor" "cbor_checked" 31 8 "" 'plain)
+    (make-Entry "cose" "cose_checked" 88 16 "COSE_MUTANT_JOBS" 'plain)
+    (make-Entry "dns" "dns_checked" 43 8 "" 'plain)
+    (make-Entry "elf" "elf_checked" 167 16 "ELF_MUTANT_JOBS" 'corpus)
+    (make-Entry "flac" "flac_checked" 100 8 "FLAC_MUTANT_JOBS" 'fuzz)
+    (make-Entry "gif" "gif_checked" 100 8 "GIF_MUTANT_JOBS" 'fuzz)
+    (make-Entry "gzip" "gzip_checked" 104 8 "GZIP_MUTANT_JOBS" 'fuzz)
+    (make-Entry "http1" "http1_checked" 107 12 "HTTP1_MUTANT_JOBS" 'plain)
+    (make-Entry "http2" "http2_checked" 89 12 "HTTP2_MUTANT_JOBS" 'plain)
+    (make-Entry "jpeg" "jpeg_checked" 117 16 "JPEG_MUTANT_JOBS" 'fuzz)
+    (make-Entry "jwt" "jwt_checked" 70 12 "JWT_MUTANT_JOBS" 'plain)
+    (make-Entry "lz4" "lz4_checked" 100 8 "LZ4_MUTANT_JOBS" 'fuzz)
+    (make-Entry "macho" "macho_checked" 100 8 "MACHO_MUTANT_JOBS" 'fuzz)
+    (make-Entry "msgpack" "msgpack_checked" 69 12 "MSGPACK_MUTANT_JOBS" 'plain)
+    (make-Entry "multipart" "multipart_checked" 93 16 "MP_MUTANT_JOBS" 'plain)
+    (make-Entry "pe" "pe_checked" 100 8 "PE_MUTANT_JOBS" 'fuzz)
+    (make-Entry "pem" "pem_checked" 83 16 "PEM_MUTANT_JOBS" 'plain)
+    (make-Entry "png" "png_checked" 101 8 "PNG_MUTANT_JOBS" 'fuzz)
+    (make-Entry "proto" "proto_checked" 27 8 "" 'plain)
+    (make-Entry "quic" "quic_checked" 45 12 "QUIC_MUTANT_JOBS" 'plain)
+    (make-Entry "snappy" "snappy_checked" 100 8 "SNAPPY_MUTANT_JOBS" 'fuzz)
+    (make-Entry "sqlite" "sqlite_checked" 100 8 "SQLITE_MUTANT_JOBS" 'fuzz)
+    (make-Entry "ssh" "ssh_checked" 106 16 "SSH_MUTANT_JOBS" 'plain)
+    (make-Entry "swiss" "swiss_map" 26 6 "" 'plain)
+    (make-Entry "tar" "tar_checked" 96 12 "TAR_MUTANT_JOBS" 'fuzz)
+    (make-Entry "tls13" "tls13_checked" 84 8 "TLS13_MUTANT_JOBS" 'plain)
+    (make-Entry "ttf" "ttf_checked" 100 8 "TTF_MUTANT_JOBS" 'fuzz)
+    (make-Entry "uri" "uri_checked" 75 16 "URI_MUTANT_JOBS" 'plain)
+    (make-Entry "wav" "wav_checked" 100 8 "WAV_MUTANT_JOBS" 'fuzz)
+    (make-Entry "webp" "webp_checked" 101 8 "WEBP_MUTANT_JOBS" 'fuzz)
+    (make-Entry "wire" "wire_checked" 47 6 "" 'plain)
+    (make-Entry "ws" "ws_checked" 35 8 "" 'plain)
+    (make-Entry "x509" "x509_checked" 102 16 "X509_MUTANT_JOBS" 'plain)
+    (make-Entry "xz" "xz_checked" 100 8 "XZ_MUTANT_JOBS" 'fuzz)
+    (make-Entry "zip" "zip_checked" 104 12 "ZIP_MUTANT_JOBS" 'fuzz)
+    (make-Entry "zstd" "zstd_checked" 100 8 "ZSTD_MUTANT_JOBS" 'fuzz)))
+
+;; Guard against ambiguous aliases and accidental duplicate registrations.
+(def- valid-index? ((xs (list Entry)) (seen (map str bool))) -> bool
+  (if (null xs) t
+    (let ((key (Entry-key (car xs))) (name (Entry-name (car xs))))
+      (and (not (has seen key)) (not (has seen name))
+           (valid-index? (cdr xs) (put (put seen key t) name t))))))
+
+;; Accept the short name and the exact suite name used in engine reports.
+(def- lookup-suite ((xs (list Entry)) (key str)) -> (? Entry)
+  (cond
+    ((null xs) nil)
+    ((or (equal key (Entry-key (car xs))) (equal key (Entry-name (car xs)))) (car xs))
+    (t (lookup-suite (cdr xs) key))))
+
+;; Paths to data and companion programs are fixed, never read from the data itself.
+(def- directory ((e Entry)) -> str (cat "bench/verify/" (Entry-name e) "/"))
+
+;; Keep the independent full-public-coverage guards and their private theorem controls.
+(def- coverage ((key str)) -> (pair i64 str)
+  (cond
+    ((equal key "xz") (cons 23 "meta_fail_len"))
+    ((equal key "pe") (cons 28 "u8Len_nonneg"))
+    ((equal key "macho") (cons 27 "i64Len_nonneg"))
+    ((equal key "snappy") (cons 25 "i64Len_set"))
+    ((equal key "sqlite") (cons 24 "i64Len_set"))
+    (t (cons 0 ""))))
+
+;; Only probe validated repo-relative paths. Check every prefix before following the leaf.
+(def- suite-file? ((path str)) -> bool (!fs-ro !try)
+  (and (not (fs/symlink-ancestor-p path nil)) (sh/file-p path)))
+
+;; Never read a linked or non-regular input, even during manifest inspection.
+(def- read-input ((path str)) -> str (!fs-ro !try)
+  (if (suite-file? path) (sh/read-file-or path "") ""))
+
+;; Wire uses an import-only entry. Do not let a sibling file shadow lib/ in staging.
+(def- sources ((libs (list str)) (dir str) (acc (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null libs) acc
+    (let* ((file (car libs)) (body (read-input (cat "lib/" file))) (sibling (sh/path-join dir file)))
+      (if (or (equal body "") (and (not (equal dir "lib"))
+                               (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling))))
+        (make-map)
+        (sources (cdr libs) dir (put acc file body))))))
+
+;; Follow the engine's normalized imports once per module, without expanding the editable file set.
+(def- check-imports ((todo (list str)) (dir str) (seen (map str bool))) -> str (!fs-ro !try)
+  (if (null todo) ""
+    (let* ((file (car todo)) (path (cat "lib/" file)) (sibling (sh/path-join dir file)))
+      (cond
+        ((has seen file) (check-imports (cdr todo) dir seen))
+        ((and (not (equal dir "lib")) (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling)))
+         (cat "shadowed import: " sibling))
+        (t (let ((body (read-input path)))
+             (if (equal body "") (cat "missing or linked import: " path)
+               (check-imports (append (vm/extract-aln-imports body) (cdr todo)) dir (put seen file t)))))))))
+
+;; Check the implicit prelude modules compiled by the positive control and all source imports.
+(def- check-dependencies ((e Entry) (raw str) (src str) (body str)) -> str (!fs-ro !try)
+  (let* ((proof (cat "\n" raw)) (simp (s/contains proof "\nimport AlienSimp"))
+         (typed (or simp (s/contains proof "\nimport AlienTypedPrelude")))
+         (gate (Entry-gate e)) (companion (if (eq gate 'corpus) "kernel-corpus.aln" "fuzz.aln"))
+         (extra (if (eq gate 'plain) nil (vm/extract-aln-imports (read-input (cat (directory e) companion))))))
+    (cond
+      ((and typed (not (suite-file? "bench/verify/AlienTypedPrelude.lean"))) "missing or linked AlienTypedPrelude.lean")
+      ((and simp (not (suite-file? "bench/verify/AlienSimp.lean"))) "missing or linked AlienSimp.lean")
+      (t (check-imports (append (vm/extract-aln-imports body) extra) (sh/dirname src)
+           (put (make-map) (sh/basename src) t))))))
+
+;; Validate the entire catalog before --only filtering. Each row names exactly one
+;; live source edit and a theorem indexed by the same scanner used to judge kills.
+(def- check-rows ((ms (list vm/MutantSpec)) (files (map str str)) (spans (map str vm/ThmSpan))
+                  (seen (map str bool)) (pairs (list (pair str str)))) -> (values str (list (pair str str)))
+  (if (null ms) (values "" (reverse pairs))
+    (let* ((m (car ms)) (id (vm/MutantSpec-id m)) (thm (vm/MutantSpec-target-thm m))
+           (edits (vm/MutantSpec-edits m)))
+      (cond
+        ((or (not (fx= (len edits) 1)) (not (equal (vm/MutantSpec-roots m) ""))
+             (not (equal (vm/MutantSpec-oracle m) ""))) (values (cat "unexpected mutation mode: " id) nil))
+        ((not (has spans thm)) (values (cat id ": unknown theorem " thm) nil))
+        (t
+         (let* ((edit (car edits)) (file (vm/MutantEdit-file edit)) (body (get-or files file ""))
+                (needle (vm/MutantEdit-needle edit)) (repl (vm/MutantEdit-repl edit))
+                (pos (string-find body needle 0))
+                (tag (cat file ":" (str (len needle)) ":" needle repl)))
+           (cond
+             ((or (fx< pos 0) (fx>= (string-find body needle (fx+ pos 1)) 0))
+              (values (cat id ": missing or non-unique needle in " (if (equal file "") "suite source" file)) nil))
+             ((or (equal needle repl) (has seen tag)) (values (cat id ": unchanged or duplicate edit") nil))
+             (t (check-rows (cdr ms) files spans (put seen tag t) (cons (cons id thm) pairs))))))))))
+
+;; Bind a manifest to its own proof tree and the production source, not arbitrary files.
+(def- check-suite ((e Entry) (suite vm/MutantSuite)) -> str (!fs-ro !try)
+  (let* ((key (Entry-key e)) (dir (directory e)) (ms (vm/MutantSuite-mutants suite))
+         (wire (equal key "wire")) (mod (vm/MutantSuite-extracted-mod suite))
+         (src (if wire (cat dir "WireCheckedExtracted.entry.aln") (cat "lib/" (Entry-name e) ".aln")))
+         (proof (vm/MutantSuite-proof-file suite)) (roots (cat dir key "_roots.txt"))
+         (libs (vm/MutantSuite-copy-libs suite)) (guard (coverage key))
+         (expected-libs (cond (wire (list "result.aln" "wasm_checked.aln" "hpack_checked.aln"))
+                              ((member key (list "elf" "jpeg" "png" "ssh")) (list "result.aln"))
+                              (t nil))))
+    (cond
+      ((not (equal (Entry-name e) (vm/MutantSuite-name suite))) "wrong suite name")
+      ((not (fx= (len ms) (Entry-count e))) (cat "expected " (str (Entry-count e)) " mutants, got " (str (len ms))))
+      ((or (not (equal (vm/MutantSuite-lean-version suite) "4.36.0"))
+           (not (equal (vm/MutantSuite-prelude suite) "bench/verify/AlienPrelude.lean"))
+           (not (equal (vm/MutantSuite-oracle-prefix suite) ""))
+           (not (equal (vm/MutantSuite-expand-args suite) (list "--no-macro-cache")))
+           (not (equal (vm/MutantSuite-extract-args suite) (list "--import-prelude")))
+           (not (equal (vm/MutantSuite-lean-args suite) (list "-DwarningAsError=true")))) "unexpected tool settings")
+      ((or (not (equal src (vm/MutantSuite-source suite))) (not (equal roots (vm/MutantSuite-roots-file suite)))
+           (not (equal mod (vm/MutantSuite-roots-module suite))) (not (equal "" (vm/MutantSuite-roots suite)))
+           (not (s/ends-with mod "Extracted")) (not (equal proof (cat dir (sub mod 0 (fx- (len mod) 9)) "Proof.lean"))))
+       "wrong source, extraction or proof path")
+      ((not (equal libs expected-libs)) "unexpected copy-libs")
+      ((and (eq (Entry-gate e) 'fuzz) (not (suite-file? (cat dir "fuzz.aln")))) "missing or linked fuzz.aln")
+      ((and (eq (Entry-gate e) 'corpus) (not (suite-file? (cat dir "kernel-corpus.aln"))))
+       "missing or linked kernel-corpus.aln")
+      ((or (not (suite-file? (vm/MutantSuite-prelude suite)))
+           (equal "" (vm/find-manifest-roots (s/split-lines (read-input roots)) mod))) "missing or linked prelude or roots")
+      (t
+       (let* ((raw (read-input proof)) (body (read-input src))
+              (files (sources libs (sh/dirname src) (put (make-map) "" body)))
+              (dep-err (check-dependencies e raw src body)))
+         (bind ((err str) (pairs (list (pair str str))))
+           (check-rows ms files (vm/index-thm-col-spans (s/split-lines raw)) (make-map) nil)
+           (cond
+             ((equal raw "") (cat "missing, unreadable or linked proof: " proof))
+             ((or (not (has files "")) (equal body "")) "missing or linked source or missing/linked/shadowed library")
+             ((not (equal dep-err "")) dep-err)
+             ((not (equal err "")) err)
+             ((fx= (car guard) 0) "")
+             (t (let ((res (guard/check-proof-catalog raw pairs (Entry-count e) (car guard) (cdr guard))))
+                  (if (car res) "" (cdr res)))))))))))
+
+;; Reuse the strict engine parser, including duplicate-field and duplicate-ID rejection.
+(def- load-suite ((e Entry) (text str)) -> (values (? vm/MutantSuite) str) (!fs-ro !try)
+  (bind ((ok bool) (suite (? vm/MutantSuite)) (err str)) (vm/parse-manifest text)
+    (if (or (not ok) (null suite)) (values nil err)
+      (let ((problem (check-suite e suite)))
+        (if (equal problem "") (values suite "") (values nil problem))))))
+
+;; Report missing inputs before the S-expression parser sees an empty fallback.
+(def- read-suite ((e Entry) (path str)) -> (values (? vm/MutantSuite) str) (!fs-ro !try)
+  (let ((text (read-input path)))
+    (cond
+      ((not (equal text "")) (load-suite e text))
+      ((fs/symlink-ancestor-p path nil) (values nil "missing or unreadable manifest (symlink or inaccessible path)"))
+      (t (values nil "missing or unreadable manifest")))))
+
+;; Companion programs use alien-run's exit-code convention. Forward both streams.
+(def- run-alien ((path str) (args (list str))) -> i64 (!io !exec)
+  (let ((res (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" path) args) "")))
+    (if (fx> (len (at res 1)) 0) (write-stdout (at res 1)) nil)
+    (if (fx> (len (at res 2)) 0) (print-err (at res 2)) nil)
+    (at res 0)))
+
+;; Runtime oracles remain independent of proof extraction. ELF's corpus is mandatory.
+(def- runtime-gate ((e Entry) (opts vm/RunOpts) (iters i64) (mutants-only bool)) -> i64 (!io !exec)
+  (let* ((quiet (or (vm/RunOpts-json-out opts)
+                    (and (vm/RunOpts-quiet opts) (member (Entry-key e) (list "png" "tar" "zip" "elf")))))
+         (flags (if quiet (list "--quiet") nil)))
+    (cond
+      ((eq (Entry-gate e) 'corpus) (run-alien (cat (directory e) "kernel-corpus.aln") flags))
+      ((or mutants-only (eq (Entry-gate e) 'plain)) 0)
+      (t (run-alien (cat (directory e) "fuzz.aln") (cons (str iters) flags))))))
+
+;; Configuration failures are distinct from a failed proof or a surviving mutant.
+(def- fail ((msg str)) -> i64 !io (print-err (cat "[FAIL] mutants: " msg)) 2)
+
+;; Preserve suite-specific minimum fuzz budgets and filtering rules.
+(def- check-options ((e Entry) (opts vm/RunOpts) (fo bool) (mo bool) (n i64)) -> str
+  (let ((key (Entry-key e)))
+    (cond
+      ((and fo mo) "conflicting --fuzz-only and --mutants-only")
+      ((and (not (eq (Entry-gate e) 'fuzz)) (or fo (fx>= n 0))) "suite has no fuzzer")
+      ((and fo (not (null (vm/RunOpts-only-ids opts))) (not (member key (list "png" "zip" "tar"))))
+       "cannot combine --fuzz-only and --only")
+      ((fx< n 0) "")
+      ((and (equal key "ttf") (fx< n 6)) "--fuzz-iters must be >= 6")
+      ((equal key "jpeg") (if (and fo (fx= n 0)) "--fuzz-iters must be >= 1" ""))
+      ((fx< n 5) "--fuzz-iters must be >= 5")
+      (t ""))))
+
+;; The engine owns the positive control, extraction, target-pinned kills and exit status.
+(def- execute ((e Entry) (suite vm/MutantSuite) (opts vm/RunOpts) (fo bool) (mo bool) (n i64))
+    -> i64 (!io !fs !exec !actors !try)
+  ;; TAR and ZIP run five equal groups. Pass and report the same rounded count.
+  (let ((problem (check-options e opts fo mo n))
+        (iters (cond ((fx< n 0) 500000)
+                     ((member (Entry-key e) (list "tar" "zip")) (fx* 5 (fx/ (fx+ n 4) 5)))
+                     (t n))))
+    (bind ((ok bool) (_kept (list vm/MutantSpec)) (err str))
+      (vm/filter-mutants (vm/MutantSuite-mutants suite) (vm/RunOpts-only-ids opts))
+      (cond
+        ((not (equal problem "")) (fail problem))
+        ((not ok) (vm/print-report (vm/make-SuiteReport (Entry-name e) "" (Entry-count e) 0 0 1 0 nil nil err) opts))
+        (t (let ((rc (runtime-gate e opts iters mo)))
+             (cond
+               (fo
+                (if (vm/RunOpts-json-out opts)
+                  (print (cat "{\"suite\":\"" (Entry-name e) "\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                              (str iters) ",\"status\":\"" (if (fx= rc 0) "pass" "fail") "\"}")) nil)
+                rc)
+               ((not (fx= rc 0)) rc)
+               (t (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))
+
+;; With a suite selector, --list shows individual mutant IDs and pinned targets.
+(def- list-ids ((ms (list vm/MutantSpec))) -> i64 !io
+  (if (null ms) 0
+    (progn
+      (print (cat (vm/MutantSpec-id (car ms)) " " (vm/MutantSpec-target-thm (car ms))))
+      (list-ids (cdr ms)))))
+
+;; Use the original environment overrides unless an explicit --jobs wins.
+(def- default-jobs ((e Entry)) -> i64 !exec
+  (if (equal (Entry-env e) "") (Entry-jobs e)
+    (let* ((raw (sh/getenv-or (Entry-env e) "")) (n (vm/parse-uint-token raw 0)) (key (Entry-key e)))
+      (cond
+        ((or (equal key "ttf") (equal key "bzip2") (fx> (car (coverage key)) 0))
+         (guard/parse-strict-jobs raw (Entry-jobs e)))
+        ((equal raw "") (Entry-jobs e))
+        ((member key (list "cose" "multipart" "ssh" "elf" "png" "tar" "zip")) n)
+        ((or (eq (Entry-gate e) 'fuzz) (member key (list "asn1" "quic"))) (if (fx>= n 0) n (Entry-jobs e)))
+        ((and (fx>= n 1) (equal raw (str n))) n)
+        (t (Entry-jobs e))))))
+
+;; Keep one global worker budget: suites do not multiply the engine's parallelism.
+(def- run-selected ((xs (list Entry)) (mode str) (single bool) (args (list str)) (fo bool) (mo bool)
+                    (iters i64) (total i64)) -> i64 (!io !fs !exec !actors !try)
+  (if (null xs)
+    (progn (if (equal mode "--check-manifest") (print (cat "[PASS] checked " (str total) " mutants")) nil) 0)
+    (let* ((e (car xs)) (path (cat (directory e) "mutants.sexp")))
+      (bind ((suite (? vm/MutantSuite)) (err str)) (read-suite e path)
+        (if (null suite) (fail (cat path ": " err))
+          (let ((rc (cond
+                      ((equal mode "--check-manifest") 0)
+                      ((equal mode "--list")
+                       (print (cat (Entry-key e) " " (Entry-name e) " " (str (Entry-count e))))
+                       (if single (list-ids (vm/MutantSuite-mutants suite)) 0))
+                      (t (bind ((ok bool) (opts vm/RunOpts) (problem str)) (vm/parse-cli-opts args (default-jobs e))
+                           (if ok (execute e suite opts fo mo iters) (fail problem)))))))
+            (if (not (fx= rc 0)) rc
+              (run-selected (cdr xs) mode single args fo mo iters (fx+ total (Entry-count e))))))))))
+
+;; Re-enter the compiled CLI, not just the option validator, and check the runtime JSON count.
+(def- test-budgets ((keys (list str)) (n i64)) -> bool (!io !exec)
+  (if (null keys) t
+    (let* ((key (car keys)) (argv (list (car (sys-argv)) "--suite" key "--fuzz-only" "--json" "--fuzz-iters" (str n)))
+           (res (sh/exec-cmd argv "")) (out (at res 1)) (err (at res 2))
+           (expected (cat "{\"suite\":\"" key "_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                          (if (fx= n 6) "10" "5") ",\"status\":\"pass\"}"))
+           (ok (if (fx< n 5)
+                 (and (fx= (at res 0) 2) (equal out "") (fx>= (string-find err "--fuzz-iters must be >= 5" 0) 0))
+                 (and (fx= (at res 0) 0) (equal (s/trim out) expected)))))
+      (cond
+        ((not ok) (print-err (cat key " budget " (str n) ": " out err)) nil)
+        ((or (fx< n 5) (and (fx= n 5) (member key (list "tar" "zip")))) (test-budgets keys (fx+ n 1)))
+        (t (test-budgets (cdr keys) 0))))))
+
+;; Require the specific path failure, not a later error due to the intentionally minimal checkout.
+(def- rejects-path? ((root str) (key str) (reason str)) -> bool (!io !fs-ro !exec)
+  (let ((res (sh/exec-in-dir root nil (list (sh/abs-path (car (sys-argv))) "--suite" key "--check-manifest") "")))
+    (and (fx= (at res 0) 2) (fx>= (string-find (at res 2) reason 0) 0))))
+
+;; Build a minimal DNS checkout with real imports so unrelated missing inputs cannot mask a link.
+(def- copy-fixture ((root str) (files (list str))) -> bool (!fs-ro !exec !try)
+  (or (null files) (and (suite-file? (car files)) (sh/cp-file (car files) (sh/path-join root (car files)))
+                        (copy-fixture root (cdr files)))))
+
+;; Link from a private fixture to a real input. Never move or overwrite a checkout file.
+(def- link-fixture ((root str) (path str)) -> bool (!fs-ro !exec)
+  (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/abs-path path) (sh/path-join root path)) "") 0) 0))
+
+;; Exercise both kinds of undeclared dependencies with an otherwise valid suite.
+(def- test-imports ((root str)) -> bool (!io !fs !exec !try)
+  (let ((simp "bench/verify/AlienSimp.lean") (emit "lib/codec_emit.aln"))
+    (and (sh/mkdir-p (cat root "/bench/verify/dns_checked")) (sh/mkdir-p (cat root "/lib"))
+         (copy-fixture root (list "bench/verify/dns_checked/mutants.sexp" "bench/verify/dns_checked/dns_roots.txt"
+                                  "bench/verify/dns_checked/DnsCheckedProof.lean" "bench/verify/AlienPrelude.lean"
+                                  "bench/verify/AlienTypedPrelude.lean" "lib/dns_checked.aln" "lib/result.aln"))
+         (link-fixture root simp) (link-fixture root emit)
+         (rejects-path? root "dns" "missing or linked AlienSimp.lean")
+         (sys-unlink (sh/path-join root simp)) (copy-fixture root (list simp))
+         (rejects-path? root "dns" "missing or linked import: lib/codec_emit.aln"))))
+
+;; Probe missing and linked inputs using the same manifest inspection path as normal runs.
+(def- test-paths ((root str)) -> bool (!io !fs !exec !try)
+  (let* ((dir "bench/verify/bmp_checked/") (manifest (cat dir "mutants.sexp")) (fuzz (cat dir "fuzz.aln"))
+         (dst (sh/path-join root manifest)) (linked "symlink or inaccessible path"))
+    (and (suite-file? manifest) (suite-file? fuzz)
+         (sh/mkdir-p (sh/path-join root dir)) (rejects-path? root "bmp" "missing or unreadable manifest")
+         (link-fixture root manifest) (rejects-path? root "bmp" linked) (sys-unlink dst) (sh/cp-file manifest dst)
+         (link-fixture root fuzz) (rejects-path? root "bmp" "missing or linked fuzz.aln")
+         (sh/mkdir-p (cat root "/other")) (link-fixture (cat root "/other") "bench")
+         (rejects-path? (cat root "/other") "bmp" linked) (test-imports root))))
+
+;; Require real Lean, even when the shared engine self-test would otherwise allow a skip.
+(def- self-test ((args (list str))) -> i64 (!io !fs !exec !try)
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 4)
+    (bind ((bad (? vm/MutantSuite)) (_msg str)) (load-suite (car (entries)) "(suite (name 1))")
+      (cond
+        ((not ok) (fail err))
+        ((or (not (null bad)) (not (null (lookup-suite (entries) "no-such-suite"))))
+         (fail "malformed data or missing suite accepted"))
+        ((not (sh/with-temp-dir "mutant-paths" (lambda ((root str)) -> bool (test-paths root))))
+         (fail "manifest or companion path checks"))
+        ((not (test-budgets (list "bmp" "flac" "gif" "gzip" "lz4" "png" "tar" "wav" "webp" "zip" "zstd") 0))
+         (fail "fuzz budget checks"))
+        (t (bind ((found bool) (lean str) (detail str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+             (if (not found) (fail detail)
+               (progn
+                 (print "[PASS] missing suite and malformed manifest rejected")
+                 (print "[PASS] missing manifest and symlinked manifest, companion and ancestor rejected (exit 2)")
+                 (print "[PASS] linked implicit Lean prelude and Alien import rejected (exit 2)")
+                 (print "[PASS] 11 fuzz suites: budgets 0..4 rejected (exit 2), 5 passed with fuzz_iters=5")
+                 (print "[PASS] tar and zip: budget 6 ran and reported 10 iterations")
+                 (run-alien "tools/scripts/check_mutations.aln"
+                   (list "--self-test" "--lean" lean "--jobs" (str (vm/RunOpts-jobs opts))))))))))))
+
+;; Reject ambiguous modes instead of letting a listing or a filter mask a requested run.
+(def- dispatch ((mode str) (key str) (args (list str)) (fo bool) (mo bool) (iters i64))
+    -> i64 (!io !fs !exec !actors !try)
+  (let* ((single (not (equal key ""))) (e (lookup-suite (entries) key))
+         (fuzz (or fo mo (fx>= iters 0))))
+    (cond
+      ((or (null (entries)) (not (valid-index? (entries) (make-map)))) (fail "empty or duplicate suite index"))
+      ((and single (null e)) (fail (cat "unknown suite: " key)))
+      ((and single (member mode (list "--all" "--self-test"))) (fail "conflicting selectors"))
+      ((and (not single) (equal mode "")) (fail "select --suite NAME or --all"))
+      ((and (member mode (list "--list" "--check-manifest")) (or fuzz (not (null args))))
+       (fail "unexpected run options for inspection"))
+      ((and (not single) (or fo (fx>= iters 0) (member "--only" args))) (fail "filter requires --suite"))
+      ((equal mode "--self-test") (if fuzz (fail "unexpected fuzz flags") (self-test args)))
+      (t (run-selected (if (null e) (entries) (list e)) mode single args fo mo iters 0)))))
+
+;; Consume flag/value pairs together so a missing argument cannot swallow a selector.
+(def- parse-args ((xs (list str)) (mode str) (key str) (acc (list str)) (fo bool) (mo bool) (iters i64))
+    -> i64 (!io !fs !exec !actors !try)
+  (if (null xs) (dispatch mode key (reverse acc) fo mo iters)
+    (let ((a (car xs)) (rest (cdr xs)))
+      (cond
+        ((member a (list "--all" "--list" "--check-manifest" "--self-test"))
+         (if (equal mode "") (parse-args rest a key acc fo mo iters) (fail "duplicate or conflicting modes")))
+        ((equal a "--fuzz-only") (parse-args rest mode key acc t mo iters))
+        ((equal a "--mutants-only") (parse-args rest mode key acc fo t iters))
+        ((member a (list "--json" "--quiet")) (parse-args rest mode key (cons a acc) fo mo iters))
+        ((not (member a (list "--jobs" "--lean" "--only" "--suite" "--fuzz-iters"))) (fail (cat "unknown option: " a)))
+        ((or (null rest) (equal (car rest) "") (s/starts-with (car rest) "-")) (fail (cat "missing value for " a)))
+        ((equal a "--suite")
+         (if (equal key "") (parse-args (cdr rest) mode (car rest) acc fo mo iters) (fail "duplicate suite")))
+        ((and (equal a "--fuzz-iters") (fx>= iters 0)) (fail "duplicate --fuzz-iters"))
+        ((equal a "--fuzz-iters")
+         (let ((n (vm/parse-uint-token (car rest) 0)))
+           (if (or (fx< n 0) (not (equal (str n) (car rest)))) (fail "invalid fuzz budget")
+             (parse-args (cdr rest) mode key acc fo mo n))))
+        (t (parse-args (cdr rest) mode key (cons (car rest) (cons a acc)) fo mo iters))))))
+
+;; Script exit codes: zero for success, nonzero for invalid data, failed gates or survivors.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--help"))
+      (progn
+        (print "run-mutants.aln --suite NAME [--list | --check-manifest] | --all | --list | --check-manifest | --self-test")
+        (print "  [--lean PATH] [--jobs N] [--only ID,...] [--json] [--quiet]")
+        (print "  [--mutants-only | --fuzz-only] [--fuzz-iters N]") 0)
+      (parse-args args "" "" nil nil nil -1))))

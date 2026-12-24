@@ -1,0 +1,690 @@
+#!/usr/bin/env alien-run
+;;; ttf_checked runtime checks for bench/verify/run-mutants.aln.
+(import ttf_checked :as ttf)
+
+;; 32-bit xorshift PRNG (full period 2^32 - 1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((s0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (s1 (fxxor s0 (fxand (fxshl s0 13) 4294967295)))
+         (s2 (fxxor s1 (fxshr s1 17)))
+         (s3 (fxxor s2 (fxand (fxshl s2 5) 4294967295))))
+    (fxand s3 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (odd multipliers < 2^27, strictly < 2^59).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((x0 (fxand x 4294967295))
+         (x1 (fxxor x0 (fxshr x0 16)))
+         (x2 (fxand (fx* x1 73244475) 4294967295))
+         (x3 (fxxor x2 (fxshr x2 15)))
+         (x4 (fxand (fx* x3 110351523) 4294967295)))
+    (fxxor x4 (fxshr x4 16))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Advance xorshift32 state cleanly by k steps (matching fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Fill k bytes starting at o with fresh PRNG draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w-be16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand (fxshr v 8) 255)) (fx+ o 1) (fxand v 255)))
+
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand (fxshr v 24) 255)) (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+(def- r-be16 ((b &u8-vec) (o i64)) -> i64
+  (fx+ (fxshl (u8-vec-ref b o) 8) (u8-vec-ref b (fx+ o 1))))
+
+(def- r-be32 ((b &u8-vec) (o i64)) -> i64
+  (fx+ (fx+ (fxshl (u8-vec-ref b o) 24) (fxshl (u8-vec-ref b (fx+ o 1)) 16))
+       (fx+ (fxshl (u8-vec-ref b (fx+ o 2)) 8) (u8-vec-ref b (fx+ o 3)))))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Independent reference OpenType u32-sum checksum oracle.
+(def- ref-checksum-loop ((b &u8-vec) (off i64) (tlen i64) (is-head bool) (i i64) (acc i64)) -> i64
+  (if (fx>= i tlen)
+    acc
+    (let* ((b0 (u8-vec-ref b (fx+ off i)))
+           (b1 (if (fx< (fx+ i 1) tlen) (u8-vec-ref b (fx+ off (fx+ i 1))) 0))
+           (b2 (if (fx< (fx+ i 2) tlen) (u8-vec-ref b (fx+ off (fx+ i 2))) 0))
+           (b3 (if (fx< (fx+ i 3) tlen) (u8-vec-ref b (fx+ off (fx+ i 3))) 0))
+           (w (if (and is-head (fx= i 8))
+                0
+                (fx+ (fx+ (fxshl b0 24) (fxshl b1 16)) (fx+ (fxshl b2 8) b3))))
+           (nacc (fxand (fx+ acc w) 4294967295)))
+      (ref-checksum-loop b off tlen is-head (fx+ i 4) nacc))))
+
+(def- ref-table-checksum ((b &u8-vec) (off i64) (tlen i64) (is-head bool)) -> i64
+  (let ((n (u8-vec-len b)))
+    (if (or (fx< tlen 0) (fx< off 0) (fx> off n) (fx> tlen (fx- n off)))
+      -1
+      (ref-checksum-loop b off tlen is-head 0 0))))
+
+;; Write a 16-byte Table Directory entry with exact OpenType checksum.
+(def- w-dir-rec ((b !u8-vec) (base i64) (idx i64) (tag i64) (off i64) (tlen i64) (is-head bool)) -> !u8-vec
+  (let* ((ck (ttf/ttf-table-checksum b (fx+ base off) tlen is-head))
+         (rec (fx+ (fx+ base 12) (fx* idx 16))))
+    (w-be32 (w-be32 (w-be32 (w-be32 b rec tag) (fx+ rec 4) ck) (fx+ rec 8) off) (fx+ rec 12) tlen)))
+
+;; Synthesize a valid 6-table 'OTTO' CFF/CFF2 font (252 B) at buf[pos..pos+252) with exact
+;; Format 4 cmap subtable and whole-font 0xB1B0AFBA head.checkSumAdjustment.
+;; Tables: CFF /CFF2 @108 (4B), cmap @112 (36B), head @148 (54B+2B pad), hhea @204 (36B),
+;; hmtx @240 (4B), maxp @244 (6B+2B pad -> max_end=250, aligned_end=252).
+(def- build-otto-font ((b !u8-vec) (pos i64) (upem i64) (adv i64) (use-cff2 bool)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b pos 252 0))
+         ;; Offset Table: 'OTTO', numTables=6, sr=64, es=2, rs=32
+         ((b1 !u8-vec) (w-be16 (w-be16 (w-be16 (w-be16 (w-be32 b0 pos 1330926671) (fx+ pos 4) 6)
+                                               (fx+ pos 6) 64)
+                                       (fx+ pos 8) 2)
+                               (fx+ pos 10) 32))
+         ;; CFF /CFF2 @108 (4 B)
+         ((b2 !u8-vec) (w-be32 b1 (fx+ pos 108) 16843009))
+         ;; cmap @112 (36 B): ver=0, nsub=1, rec=(3,1,12), valid 24 B Format 4 subtable @124
+         ((b3 !u8-vec) (w-be32 (w-be16 (w-be16 (w-be16 b2 (fx+ pos 114) 1) (fx+ pos 116) 3) (fx+ pos 118) 1)
+                               (fx+ pos 120) 12))
+         ((b3b !u8-vec) (w-be16 (w-be16 (w-be16 (w-be16 b3 (fx+ pos 124) 4) (fx+ pos 126) 24)
+                                        (fx+ pos 130) 2)
+                                (fx+ pos 132) 2))
+         ((b3c !u8-vec) (w-be16 (w-be16 (w-be16 b3b (fx+ pos 138) 65535) (fx+ pos 142) 65535)
+                                (fx+ pos 144) 1))
+         ;; head @148 (54 B): ver 1.0, magic 0x5F0F3CF5, unitsPerEm
+         ((b4 !u8-vec) (w-be16 (w-be32 (w-be32 b3c (fx+ pos 148) 65536) (fx+ pos 160) 1594834165)
+                               (fx+ pos 166) upem))
+         ;; hhea @204 (36 B): ver 1.0, numberOfHMetrics=1
+         ((b5 !u8-vec) (w-be16 (w-be32 b4 (fx+ pos 204) 65536) (fx+ pos 238) 1))
+         ;; hmtx @240 (4 B): adv, lsb=0; maxp @244 (6 B): ver 0.5 (0x00005000), numGlyphs=1
+         ((b6 !u8-vec) (w-be16 (w-be32 (w-be16 b5 (fx+ pos 240) adv) (fx+ pos 244) 20480) (fx+ pos 248) 1))
+         (cff-tag (if use-cff2 1128678962 1128678944))
+         ((b7 !u8-vec) (w-dir-rec b6 pos 0 cff-tag 108 4 nil))
+         ((b8 !u8-vec) (w-dir-rec b7 pos 1 1668112752 112 36 nil))
+         ((b9 !u8-vec) (w-dir-rec b8 pos 2 1751474532 148 54 t))
+         ((b10 !u8-vec) (w-dir-rec b9 pos 3 1751672161 204 36 nil))
+         ((b11 !u8-vec) (w-dir-rec b10 pos 4 1752003704 240 4 nil))
+         ((b12 !u8-vec) (w-dir-rec b11 pos 5 1835104368 244 6 nil))
+         (wsum (ttf/ttf-table-checksum b12 pos 252 nil))
+         (adj (fxmod (fx- (fx+ 2981146554 4294967296) wsum) 4294967296)))
+    (w-be32 b12 (fx+ pos 156) adj)))
+
+;; Write k ascending cmap encoding records pointing to shared Format 4 subtable at offset csub.
+(def- w-cmap-recs ((b !u8-vec) (base i64) (i i64) (k i64) (csub i64)) -> !u8-vec
+  (if (fx>= i k)
+    b
+    (let ((p (fx+ base (fx* i 8))))
+      (w-cmap-recs (w-be32 (w-be16 (w-be16 b p 3) (fx+ p 2) i) (fx+ p 4) csub) base (fx+ i 1) k csub))))
+
+;; Write (ng+1) monotonic short-loca entries (0, 2, 4, ..., 2*ng) at base.
+(def- w-short-loca ((b !u8-vec) (base i64) (i i64) (ng i64)) -> !u8-vec
+  (if (fx> i ng)
+    b
+    (w-short-loca (w-be16 b (fx+ base (fx* i 2)) i) base (fx+ i 1) ng)))
+
+;; Write ng hmtx records (advanceWidth=adv, lsb=0) at base.
+(def- w-hmtx-recs ((b !u8-vec) (base i64) (i i64) (ng i64) (adv i64)) -> !u8-vec
+  (if (fx>= i ng)
+    b
+    (w-hmtx-recs (w-be16 b (fx+ base (fx* i 4)) adv) base (fx+ i 1) ng adv)))
+
+;; Exact byte length of build-multiglyph-tt for ng glyphs and nsub cmap records.
+(def- multiglyph-tt-len ((ng i64) (nsub i64)) -> i64
+  (let* ((cmap-len (fx+ (fx+ 4 (fx* nsub 8)) 24))
+         (cmap-pad (fx* (fx/ (fx+ cmap-len 3) 4) 4))
+         (glyf-len (fx* ng 4))
+         (hmtx-len (fx* ng 4))
+         (loca-len (fx* (fx+ ng 1) 2))
+         (loca-pad (fx* (fx/ (fx+ loca-len 3) 4) 4)))
+    (fx+ (fx+ (fx+ (fx+ (fx+ 124 cmap-pad) glyf-len) 92) hmtx-len) (fx+ loca-pad 32))))
+
+;; Synthesize a valid 7-table multi-glyph (ng in 2..8), multi-record cmap (nsub in 2..4) TrueType font
+;; at buf[pos..pos+flen) with exact checksums and head.checkSumAdjustment.
+(def- build-multiglyph-tt ((b !u8-vec) (pos i64) (upem i64) (adv i64)
+                           (ng i64) (nsub i64)) -> !u8-vec
+  (let* ((cmap-off 124)
+         (csub-rel (fx+ 4 (fx* nsub 8)))
+         (cmap-len (fx+ csub-rel 24))
+         (cmap-pad (fx* (fx/ (fx+ cmap-len 3) 4) 4))
+         (glyf-off (fx+ cmap-off cmap-pad))
+         (glyf-len (fx* ng 4))
+         (head-off (fx+ glyf-off glyf-len))
+         (hhea-off (fx+ head-off 56))
+         (hmtx-off (fx+ hhea-off 36))
+         (hmtx-len (fx* ng 4))
+         (loca-off (fx+ hmtx-off hmtx-len))
+         (loca-len (fx* (fx+ ng 1) 2))
+         (loca-pad (fx* (fx/ (fx+ loca-len 3) 4) 4))
+         (maxp-off (fx+ loca-off loca-pad))
+         (flen (fx+ maxp-off 32))
+         ((b0 !u8-vec) (fill-u8 b pos flen 0))
+         ;; Offset table: 0x00010000, numTables=7, sr=64, es=2, rs=48
+         ((b1 !u8-vec) (w-be16 (w-be16 (w-be16 (w-be16 (w-be32 b0 pos 65536) (fx+ pos 4) 7)
+                                               (fx+ pos 6) 64)
+                                       (fx+ pos 8) 2)
+                               (fx+ pos 10) 48))
+         ;; cmap @cmap-off: ver=0, nsub, nsub recs -> Format 4 subtable (24 B)
+         ((b2 !u8-vec) (w-cmap-recs (w-be16 b1 (fx+ (fx+ pos cmap-off) 2) nsub)
+                                    (fx+ (fx+ pos cmap-off) 4) 0 nsub csub-rel))
+         (csub-abs (fx+ (fx+ pos cmap-off) csub-rel))
+         ((b3 !u8-vec) (w-be16 (w-be16 (w-be16 (w-be16 b2 csub-abs 4) (fx+ csub-abs 2) 24)
+                                       (fx+ csub-abs 6) 2)
+                               (fx+ csub-abs 8) 2))
+         ((b4 !u8-vec) (w-be16 (w-be16 (w-be16 b3 (fx+ csub-abs 14) 65535) (fx+ csub-abs 18) 65535)
+                               (fx+ csub-abs 20) 1))
+         ;; head @head-off (54 B)
+         ((b5 !u8-vec) (w-be16 (w-be32 (w-be32 b4 (fx+ pos head-off) 65536)
+                                       (fx+ (fx+ pos head-off) 12) 1594834165)
+                               (fx+ (fx+ pos head-off) 18) upem))
+         ;; hhea @hhea-off (36 B): ver 1.0, numberOfHMetrics=ng
+         ((b6 !u8-vec) (w-be16 (w-be32 b5 (fx+ pos hhea-off) 65536) (fx+ (fx+ pos hhea-off) 34) ng))
+         ;; hmtx @hmtx-off (4*ng B), loca @loca-off (2*(ng+1) B), maxp @maxp-off (32 B)
+         ((b7 !u8-vec) (w-hmtx-recs b6 (fx+ pos hmtx-off) 0 ng adv))
+         ((b8 !u8-vec) (w-short-loca b7 (fx+ pos loca-off) 0 ng))
+         ((b9 !u8-vec) (w-be16 (w-be32 b8 (fx+ pos maxp-off) 65536) (fx+ (fx+ pos maxp-off) 4) ng))
+         ((d0 !u8-vec) (w-dir-rec b9 pos 0 1668112752 cmap-off cmap-len nil))
+         ((d1 !u8-vec) (w-dir-rec d0 pos 1 1735162214 glyf-off glyf-len nil))
+         ((d2 !u8-vec) (w-dir-rec d1 pos 2 1751474532 head-off 54 t))
+         ((d3 !u8-vec) (w-dir-rec d2 pos 3 1751672161 hhea-off 36 nil))
+         ((d4 !u8-vec) (w-dir-rec d3 pos 4 1752003704 hmtx-off hmtx-len nil))
+         ((d5 !u8-vec) (w-dir-rec d4 pos 5 1819239265 loca-off loca-len nil))
+         ((d6 !u8-vec) (w-dir-rec d5 pos 6 1835104368 maxp-off 32 nil))
+         (wsum (ttf/ttf-table-checksum d6 pos flen nil))
+         (adj (fxmod (fx- (fx+ 2981146554 4294967296) wsum) 4294967296)))
+    (w-be32 d6 (fx+ (fx+ pos head-off) 8) adj)))
+
+;; Fuzz Suite 1: ttf-flags-valid?, ttf-sfnt-kind, ttf-table-checksum & ttf-err-msg.
+(def- fuzz-flags-sfnt-cksum-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (s7 (rng-next s6))
+           (fl (fx- (fxmod (rng-mix s1) 44) 6))
+           (sfnt (case (fxmod (rng-mix s2) 6)
+                   (0 65536) (1 1953658213) (2 1330926671)
+                   (3 0) (4 65537) (else 1330926672)))
+           (exp-kind (cond ((fx= sfnt 65536) 1) ((fx= sfnt 1953658213) 2) ((fx= sfnt 1330926671) 3) (t 0)))
+           (ec (fx- 0 (fx+ 1 (fxmod (rng-mix s3) 12))))
+           (oob (fx= (fxmod (rng-mix s4) 7) 0))
+           (off (if oob
+                  (if (fx= (fxand (rng-mix s5) 1) 0) -1 33)
+                  (fxmod (rng-mix s5) 9)))
+           (tlen (if oob
+                   (if (fx= (fxand (rng-mix s6) 1) 0) -1 30)
+                   (fxmod (rng-mix s6) 24)))
+           (is-head (fx= (fxand (rng-mix s7) 1) 1))
+           ((b1 !u8-vec) (fill-rand-u8 buf 0 32 s7))
+           (s8 (rng-advance s7 32))
+           (got-ck (ttf/ttf-table-checksum b1 off tlen is-head))
+           (exp-ck (ref-table-checksum b1 off tlen is-head))
+           (ok (and (equal (ttf/ttf-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31)))
+                    (fx= (ttf/ttf-sfnt-kind sfnt) exp-kind)
+                    (fx= got-ck exp-ck)
+                    (fx> (len (ttf/ttf-err-msg ec)) 0)
+                    (not (equal (ttf/ttf-err-msg ec) (ttf/ttf-err-msg 0))))))
+      (if ok (fuzz-flags-sfnt-cksum-loop (fx- rem 1) s8 b1) (values 1 s8)))))
+
+;; Fuzz Suite 2: ttf-encode-minimal-into into 0xAA-filled buffers at non-zero wp -> flags=31 round-trips.
+(def- fuzz-encoder-roundtrip-loop ((rem i64) (s i64) (dst !u8-vec) (small !u8-vec)
+                                   (meta !i64-vec) (bad-u0 i64) (bad-u1 i64) (min-hit i64)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (if (and (fx>= bad-u0 min-hit) (fx>= bad-u1 min-hit)) (values 0 s) (values 40 s))
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (upem (fx+ 16 (fxmod (rng-mix s1) 16369)))
+           (adv (fxmod (rng-mix s2) 65536))
+           (wp (fx+ 1 (fxmod (rng-mix s3) 31)))
+           (mode (fxmod (rng-mix s4) 10)))
+      (cond
+        ((fx= mode 0)
+         ;; -12 undersized dst canary (295 B < 296 B, 0xAA untouched)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 295 170))
+                ((sm2 !u8-vec) (ttf/ttf-encode-minimal-into upem adv sm1 0))
+                (chk (ttf/ttf-encode-minimal-check upem adv 295 0)))
+           (if (and (fx= chk -12) (all-u8-eq? sm2 0 295 170))
+             (fuzz-encoder-roundtrip-loop (fx- rem 1) s4 dst sm2 meta bad-u0 bad-u1 min-hit)
+             (values 2 s4))))
+        ((fx= mode 1)
+         ;; -1 bad-arg canary with independent fresh draw selecting bad upem or bad adv
+         (let* ((s5 (rng-next s4))
+                (pick (fxmod (rng-mix s5) 4))
+                (bu (cond ((fx= pick 0) 15) ((fx= pick 1) 16385) (t upem)))
+                (ba (cond ((fx= pick 2) -1) ((fx= pick 3) 65536) (t adv)))
+                ((sm1 !u8-vec) (fill-u8 small 0 295 170))
+                ((sm2 !u8-vec) (ttf/ttf-encode-minimal-into bu ba sm1 0))
+                (chk (ttf/ttf-encode-minimal-check bu ba 336 wp)))
+           (if (and (fx= chk -1) (all-u8-eq? sm2 0 295 170))
+             (fuzz-encoder-roundtrip-loop (fx- rem 1) s5 dst sm2 meta
+                                          (if (fx= pick 0) (fx+ bad-u0 1) bad-u0)
+                                          (if (fx= pick 1) (fx+ bad-u1 1) bad-u1)
+                                          min-hit)
+             (values 3 s5))))
+        (t
+         ;; Valid round-trip at non-zero wp inside 0xAA-filled 336 B buffer under flags=31
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 336 170))
+                ((d1 !u8-vec) (ttf/ttf-encode-minimal-into upem adv d0 wp))
+                ((mt0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into d1 wp (fx+ wp 296) 31 64 65536 64 mt0))
+                (ok (and (fx= (ttf/ttf-encode-minimal-size) 296)
+                         (fx= (ttf/ttf-encode-minimal-check upem adv 336 wp) 296)
+                         (fx= (r-be32 d1 wp) 65536)
+                         (fx= (r-be16 d1 (fx+ wp 4)) 7)
+                         (fx= (r-be16 d1 (fx+ wp 182)) upem)
+                         (fx= (r-be16 d1 (fx+ wp 256)) adv)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp 296) 336 170)
+                         (fx= (ttf/ttf-meta-rc mt1) 296)
+                         (fx= (i64-vec-ref mt1 1) 1) (fx= (i64-vec-ref mt1 2) 7)
+                         (fx= (i64-vec-ref mt1 3) 1) (fx= (i64-vec-ref mt1 4) upem)
+                         (fx= (i64-vec-ref mt1 5) 0) (fx= (i64-vec-ref mt1 6) 1)
+                         (fx= (i64-vec-ref mt1 7) 1) (fx= (i64-vec-ref mt1 8) 296)
+                         (fx= (i64-vec-ref mt1 9) 31)
+                         (ttf/ttf-valid? d1 wp (fx+ wp 296) 31 64 65536 64))))
+           (if ok
+             (fuzz-encoder-roundtrip-loop (fx- rem 1) s4 d1 small mt1 bad-u0 bad-u1 min-hit)
+             (values 4 s4))))))))
+
+;; Fuzz Suite 3A: randomized TrueType (0x00010000 / 'true') mutations (-1..-5 & short 0..9-slot meta).
+(def- fuzz-tt-low-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (pos (fxmod (rng-mix s1) 16))
+           (upem (fx+ 16 (fxmod (rng-mix s2) 16369)))
+           (adv (fxmod (rng-mix s3) 65536))
+           (use-true (fx= (fxand (rng-mix s4) 1) 1))
+           (kind (fxmod (rng-mix s5) 6))
+           (sub (rng-mix s6))
+           ((w0 !u8-vec) (ttf/ttf-encode-minimal-into upem adv work pos))
+           ((w !u8-vec) (if use-true (w-be32 w0 pos 1953658213) w0))
+           ((mt0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= kind 0)
+         (let* ((fl (if (fx= (fxand sub 1) 0) -1 32))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w pos (fx+ pos 296) fl 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -1) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w mt1) (values 10 s6))))
+        ((fx= kind 1)
+         (let* ((slen (fxmod sub 10))
+                ((sm0 !i64-vec) (i64-vec-make slen 999))
+                ((sm1 !i64-vec) (ttf/ttf-validate-into w pos (fx+ pos 296) 0 64 65536 64 sm0)))
+           (if (and (fx= (i64-vec-len sm1) slen) (fx= (ttf/ttf-meta-rc sm1) -1) (all-i64-eq? sm1 0 slen -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w mt0) (values 11 s6))))
+        ((fx= kind 2)
+         (let* ((m (fxmod sub 3))
+                ((w1 !u8-vec) (cond ((fx= m 0) (w-be32 w pos 12345)) ((fx= m 1) (w-be16 w (fx+ pos 4) 0)) (t w)))
+                (end1 (if (fx= m 2) (fx+ pos 11) (fx+ pos 296)))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos end1 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -2) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w1 mt1) (values 12 s6))))
+        ((fx= kind 3)
+         (let* ((m (fxmod sub 4))
+                ((w1 !u8-vec) (cond
+                                ((fx= m 0) (w-be32 w (fx+ pos 28) 1668112752))
+                                ((fx= m 1) (w-be32 w (fx+ pos 20) 125))
+                                ((fx= m 2) (u8-vec-set w (fx+ pos 218) 1))
+                                (t (w-be16 w (fx+ pos 6) 32))))
+                (fl (cond ((or (fx= m 1) (fx= m 2)) 2) ((fx= m 3) 1) (t 0)))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) fl 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -3) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w1 mt1) (values 13 s6))))
+        ((fx= kind 4)
+         (let* (((w1 !u8-vec) (w-be32 w (fx+ pos 36) 156))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -4) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w1 mt1) (values 14 s6))))
+        (t
+         (let* (((w1 !u8-vec) (w-be32 w (fx+ pos 108) 2054847098))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -5) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-low-loop (fx- rem 1) s6 w1 mt1) (values 15 s6))))))))
+
+;; Fuzz Suite 3B: randomized TrueType mutations (-6..-11: head, maxp/hhea/hmtx, loca/glyf, cmap, checksums, trailing).
+(def- fuzz-tt-high-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (pos (fxmod (rng-mix s1) 16))
+           (upem (fx+ 16 (fxmod (rng-mix s2) 16369)))
+           (adv (fxmod (rng-mix s3) 65536))
+           (use-true (fx= (fxand (rng-mix s4) 1) 1))
+           (kind (fxmod (rng-mix s5) 6))
+           (sub (rng-mix s6))
+           ((w0 !u8-vec) (ttf/ttf-encode-minimal-into upem adv work pos))
+           ((w !u8-vec) (if use-true (w-be32 w0 pos 1953658213) w0))
+           ((mt0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= kind 0)
+         (let* ((m (fxmod sub 5))
+                ((w1 !u8-vec) (cond
+                                ((fx= m 0) (w-be32 w (fx+ pos 176) 0))
+                                ((fx= m 1) (w-be16 w (fx+ pos 182) 15))
+                                ((fx= m 2) (w-be16 w (fx+ pos 214) 2))
+                                ((fx= m 3) (w-be32 w (fx+ pos 56) 55))
+                                (t (w-be16 (w-be16 w (fx+ pos 200) 10) (fx+ pos 204) 5))))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -6) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-high-loop (fx- rem 1) s6 w1 mt1) (values 16 s6))))
+        ((fx= kind 1)
+         (let* ((m (fxmod sub 3))
+                ((w1 !u8-vec) (cond
+                                ((fx= m 0) (w-be32 w (fx+ pos 264) 20480))
+                                ((fx= m 1) (w-be16 w (fx+ pos 268) 0))
+                                (t (w-be32 w (fx+ pos 88) 2))))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -7) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-high-loop (fx- rem 1) s6 w1 mt1) (values 17 s6))))
+        ((fx= kind 2)
+         ;; Vary loca offsets (non-monotonic, OOB) AND exact loca.len != need (too short 2, too long 6)
+         (let* ((m (fxmod sub 4))
+                ((w1 !u8-vec) (cond
+                                ((fx= m 0) (w-be16 w (fx+ pos 260) 1))
+                                ((fx= m 1) (w-be16 w (fx+ pos 262) 3))
+                                ((fx= m 2) (w-be32 w (fx+ pos 104) 2))
+                                (t
+                                 ;; Shift maxp 32B from 264 -> 268 so loca.len=6 does not overlap maxp
+                                 (let* (((w0a !u8-vec) (fill-u8 w (fx+ pos 268) 32 0))
+                                        ((w0b !u8-vec) (w-be16 (w-be32 w0a (fx+ pos 268) 65536) (fx+ pos 272) 1)))
+                                   (w-be32 (w-be32 w0b (fx+ pos 104) 6) (fx+ pos 116) 268)))))
+                (end1 (if (fx= m 3) (fx+ pos 300) (fx+ pos 296)))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos end1 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -8) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-tt-high-loop (fx- rem 1) s6 w1 mt1) (values 18 s6))))
+        ((fx= kind 3)
+         ;; Test malformed cmap Format 4/other, Format 12 group shapes, overlapping distinct-offset
+         ;; Format 14 byte budget rejection (m=12), and shared-offset dedup acceptance (m=13)
+         (let* ((m (fxmod sub 14)))
+           (cond
+             ((fx< m 8)
+              (let* (((w1 !u8-vec) (cond
+                                     ((fx= m 0) (w-be16 w (fx+ pos 124) 1))
+                                     ((fx= m 1) (w-be16 w (fx+ pos 126) 0))
+                                     ((fx= m 2) (w-be32 w (fx+ pos 132) 10))
+                                     ((fx= m 3) (w-be16 w (fx+ pos 152) 1))
+                                     ((fx= m 4) (w-be16 w (fx+ pos 150) 65534))
+                                     ((fx= m 5) (w-be16 w (fx+ pos 158) 2))
+                                     ((fx= m 6) (w-be32 (w-be32 (w-be16 w (fx+ pos 136) 12) (fx+ pos 140) 16) (fx+ pos 148) 1))
+                                     (t (w-be16 w (fx+ pos 136) 99))))
+                     ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 296) 0 64 65536 64 mt0)))
+                (if (and (fx= (ttf/ttf-meta-rc mt1) -9) (all-i64-eq? mt1 1 10 -1))
+                  (fuzz-tt-high-loop (fx- rem 1) s6 w1 mt1) (values 19 s6))))
+             ((fx< m 12)
+              ;; Format 12 with 2 groups @296 (cmap len=52, total=348): valid (m=8) vs malformed shapes (m=9..11)
+              (let* ((s7 (rng-next s6))
+                     (s8 (rng-next s7))
+                     (g0s (fxmod (rng-mix s7) 50000))
+                     (g0e (fx+ g0s (fxmod (rng-mix s8) 500)))
+                     (g1s (fx+ g0e 1))
+                     (g1e (fx+ g1s 50))
+                     ((f0 !u8-vec) (fill-u8 w (fx+ pos 296) 52 0))
+                     ((f1 !u8-vec) (w-be32 (w-be32 f0 (fx+ pos 20) 296) (fx+ pos 24) 52))
+                     ((f2 !u8-vec) (w-be32 (w-be16 (w-be16 (w-be16 f1 (fx+ pos 298) 1) (fx+ pos 300) 3) (fx+ pos 302) 10)
+                                           (fx+ pos 304) 12))
+                     ((f3 !u8-vec) (w-be32 (w-be32 (w-be16 f2 (fx+ pos 308) 12) (fx+ pos 312) 40) (fx+ pos 320) 2))
+                     ((f4 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 f3 (fx+ pos 324) g0s) (fx+ pos 328) g0e)
+                                                   (fx+ pos 336) g1s)
+                                           (fx+ pos 340) g1e))
+                     ((f5 !u8-vec) (cond
+                                     ((fx= m 8) f4)
+                                     ((fx= m 9) (w-be32 f4 (fx+ pos 324) (fx+ g0e 1)))
+                                     ((fx= m 10) (w-be32 f4 (fx+ pos 336) g0e))
+                                     (t (w-be32 f4 (fx+ pos 340) 1114112))))
+                     ((mt1 !i64-vec) (ttf/ttf-validate-into f5 pos (fx+ pos 348) 0 64 65536 64 mt0))
+                     (ok (if (fx= m 8)
+                           (fx= (ttf/ttf-meta-rc mt1) 348)
+                           (and (fx= (ttf/ttf-meta-rc mt1) -9) (all-i64-eq? mt1 1 10 -1)))))
+                (if ok (fuzz-tt-high-loop (fx- rem 1) s8 f5 mt1) (values 19 s8))))
+             ((fx= m 12)
+              ;; Overlapping distinct-offset Format 14 subtables: cmap @296 len=50 (cdir=20, budget=30),
+              ;; rec0->off=20 (fmt=14, slen=20), rec1->off=30 (fmt=14, slen=20): 20+20=40 > 30 -> -9
+              (let* (((o0 !u8-vec) (fill-u8 w (fx+ pos 296) 50 0))
+                     ((o1 !u8-vec) (w-be32 (w-be32 o0 (fx+ pos 20) 296) (fx+ pos 24) 50))
+                     ((o2 !u8-vec) (w-be32 (w-be32 (w-be16 o1 (fx+ pos 298) 2) (fx+ pos 304) 20) (fx+ pos 312) 30))
+                     ((o3 !u8-vec) (w-be32 (w-be16 o2 (fx+ pos 316) 14) (fx+ pos 318) 20))
+                     ((o4 !u8-vec) (w-be32 (w-be16 o3 (fx+ pos 326) 14) (fx+ pos 328) 20))
+                     ((mt1 !i64-vec) (ttf/ttf-validate-into o4 pos (fx+ pos 346) 0 64 65536 64 mt0)))
+                (if (and (fx= (ttf/ttf-meta-rc mt1) -9) (all-i64-eq? mt1 1 10 -1))
+                  (fuzz-tt-high-loop (fx- rem 1) s6 o4 mt1) (values 19 s6))))
+             (t
+              ;; Shared-offset dedup: 3 records sharing sub-off=28 (cdir=28, clen=52, budget=24, sub-len=24):
+              ;; 3 * 24 = 72 > 24 STILL PASSES (rc=348), proving repeat validation & budget are skipped!
+              (let* (((sh0 !u8-vec) (fill-u8 w (fx+ pos 296) 52 0))
+                     ((sh1 !u8-vec) (w-be32 (w-be32 sh0 (fx+ pos 20) 296) (fx+ pos 24) 52))
+                     ((sh2 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be16 sh1 (fx+ pos 298) 3)
+                                                            (fx+ pos 304) 28)
+                                                    (fx+ pos 312) 28)
+                                            (fx+ pos 320) 28))
+                     ((sh3 !u8-vec) (w-be16 (w-be16 (w-be16 (w-be16 sh2 (fx+ pos 324) 4)
+                                                            (fx+ pos 326) 24)
+                                                    (fx+ pos 330) 2)
+                                            (fx+ pos 332) 2))
+                     ((sh4 !u8-vec) (w-be16 (w-be16 (w-be16 sh3 (fx+ pos 338) 65535)
+                                                    (fx+ pos 342) 65535)
+                                            (fx+ pos 344) 1))
+                     ((mt1 !i64-vec) (ttf/ttf-validate-into sh4 pos (fx+ pos 348) 0 64 65536 64 mt0)))
+                (if (fx= (ttf/ttf-meta-rc mt1) 348)
+                  (fuzz-tt-high-loop (fx- rem 1) s6 sh4 mt1) (values 19 s6)))))))
+        ((fx= kind 4)
+         ;; Fresh PRNG draws (s7, s8, ZERO shared draws): tamper directory checksum, head.checkSumAdjustment,
+         ;; OR trailing suffix in a 308-byte font span under FLAG-VERIFY-CHECKSUMS (4) alone
+         (let* ((s7 (rng-next s6))
+                (s8 (rng-next s7))
+                (ck-mode (fxmod (rng-mix s7) 3))
+                (tbl-idx (fxmod (rng-mix s8) 7))
+                (is-trail (fx= ck-mode 2))
+                (end1 (if is-trail (fx+ pos 308) (fx+ pos 296)))
+                ((w0t !u8-vec) (if is-trail (fill-u8 w (fx+ pos 296) 12 0) w))
+                (ck-off (cond
+                          ((fx= ck-mode 0) (fx+ (fx+ pos 16) (fx* tbl-idx 16)))
+                          ((fx= ck-mode 1) (fx+ pos 175))
+                          (t (fx+ pos 307))))
+                ((w1 !u8-vec) (u8-vec-set w0t ck-off (fxxor (u8-vec-ref w0t ck-off) 1)))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos end1 4 64 65536 64 mt0))
+                (r0 (ttf/ttf-meta-rc mt1))
+                (c0 (all-i64-eq? mt1 1 10 -1))
+                ((mt2 !i64-vec) (ttf/ttf-validate-into w1 pos end1 0 64 65536 64 mt1))
+                (exp-ok (if is-trail 308 296)))
+           (if (and (fx= r0 -10) c0 (fx= (ttf/ttf-meta-rc mt2) exp-ok))
+             (fuzz-tt-high-loop (fx- rem 1) s8 w1 mt2) (values 20 s8))))
+        (t
+         (let* ((extra (fx+ 1 (fxmod sub 12)))
+                (end2 (fx+ (fx+ pos 296) extra))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w pos end2 8 64 65536 64 mt0))
+                (r0 (ttf/ttf-meta-rc mt1))
+                (c0 (all-i64-eq? mt1 1 10 -1))
+                ((mt2 !i64-vec) (ttf/ttf-validate-into w pos end2 0 64 65536 64 mt1)))
+           (if (and (fx= r0 -11) c0 (fx= (ttf/ttf-meta-rc mt2) (fx+ 296 extra)))
+             (fuzz-tt-high-loop (fx- rem 1) s6 w mt2) (values 21 s6))))))))
+
+;; Fuzz Suite 4: randomized 'OTTO' CFF ('CFF ' / 'CFF2') fonts, TRUETYPE-ONLY, maxp v0.5 & checksums.
+(def- fuzz-otto-cff-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (pos (fxmod (rng-mix s1) 16))
+           (upem (fx+ 16 (fxmod (rng-mix s2) 16369)))
+           (adv (fxmod (rng-mix s3) 65536))
+           (use-cff2 (fx= (fxand (rng-mix s4) 1) 1))
+           (mode (fxmod (rng-mix s5) 5))
+           (extra (fx+ 1 (fxmod (rng-mix s6) 8)))
+           ((w0 !u8-vec) (build-otto-font work pos upem adv use-cff2))
+           ((mt0 !i64-vec) (dirty-i64 meta 0 10 666)))
+      (cond
+        ((fx= mode 0)
+         ;; Valid 'OTTO' under flags=15 (STRICT-HEADER|STRICT-ALIGN|VERIFY-CHECKSUMS|FORBID-TRAILING)
+         ;; max_end=250 -> aligned_end=252; pass avail=252
+         (let* (((mt1 !i64-vec) (ttf/ttf-validate-into w0 pos (fx+ pos 252) 15 64 65536 64 mt0))
+                (ok (and (fx= (ttf/ttf-meta-rc mt1) 252)
+                         (fx= (i64-vec-ref mt1 1) 3) (fx= (i64-vec-ref mt1 2) 6)
+                         (fx= (i64-vec-ref mt1 3) 1) (fx= (i64-vec-ref mt1 4) upem)
+                         (fx= (i64-vec-ref mt1 8) 250) (fx= (i64-vec-ref mt1 9) 15))))
+           (if ok (fuzz-otto-cff-loop (fx- rem 1) s6 w0 mt1) (values 25 s6))))
+        ((fx= mode 1)
+         ;; Rejected with -11 under FLAG-TRUETYPE-ONLY (16)
+         (let* (((mt1 !i64-vec) (ttf/ttf-validate-into w0 pos (fx+ pos 252) 16 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -11) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-otto-cff-loop (fx- rem 1) s6 w0 mt1) (values 26 s6))))
+        ((fx= mode 2)
+         ;; Rejected with -7 if maxp version is 1.0 (0x00010000) instead of 0.5 (0x00005000)
+         (let* (((w1 !u8-vec) (w-be32 w0 (fx+ pos 244) 65536))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 252) 0 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -7) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-otto-cff-loop (fx- rem 1) s6 w1 mt1) (values 27 s6))))
+        ((fx= mode 3)
+         ;; Rejected with -10 when CFF byte OR head.checkSumAdjustment is flipped under flags=4
+         (let* ((flip-off (if (fx= (fxand extra 1) 0) (fx+ pos 108) (fx+ pos 159)))
+                ((w1 !u8-vec) (u8-vec-set w0 flip-off (fxxor (u8-vec-ref w0 flip-off) 1)))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w1 pos (fx+ pos 252) 4 64 65536 64 mt0)))
+           (if (and (fx= (ttf/ttf-meta-rc mt1) -10) (all-i64-eq? mt1 1 10 -1))
+             (fuzz-otto-cff-loop (fx- rem 1) s6 w1 mt1) (values 28 s6))))
+        (t
+         ;; Rejected with -11 when avail = 252 + extra under FLAG-FORBID-TRAILING (8), accepted under 0
+         (let* ((end2 (fx+ (fx+ pos 252) extra))
+                ((mt1 !i64-vec) (ttf/ttf-validate-into w0 pos end2 8 64 65536 64 mt0))
+                (r0 (ttf/ttf-meta-rc mt1))
+                (c0 (all-i64-eq? mt1 1 10 -1))
+                ((mt2 !i64-vec) (ttf/ttf-validate-into w0 pos end2 0 64 65536 64 mt1)))
+           (if (and (fx= r0 -11) c0 (fx= (ttf/ttf-meta-rc mt2) (fx+ 252 extra)))
+             (fuzz-otto-cff-loop (fx- rem 1) s6 w0 mt2) (values 29 s6))))))))
+
+;; Fuzz Suite 5: Multi-glyph (2..8) & multi-record cmap (2..4) TrueType + 'OTTO' DoS cap monotonicity
+;; (exercising public cap maxima 64 / 65536 / 64) & API consistency.
+(def- fuzz-cap-mono-loop ((rem i64) (s i64) (work !u8-vec) (m1 !i64-vec) (m2 !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (s7 (rng-next s6))
+           (s8 (rng-next s7))
+           (s9 (rng-next s8))
+           (s10 (rng-next s9))
+           (s11 (rng-next s10))
+           (s12 (rng-next s11))
+           (s13 (rng-next s12))
+           (s14 (rng-next s13))
+           (s15 (rng-next s14))
+           (variant (fxmod (rng-mix s1) 3))
+           (pos (fxmod (rng-mix s2) 12))
+           (upem (fx+ 16 (fxmod (rng-mix s3) 16369)))
+           (fl (fxand (rng-mix s4) 31))
+           (ng (fx+ 2 (fxmod (rng-mix s5) 7)))
+           (nsub (fx+ 2 (fxmod (rng-mix s6) 3)))
+           (mt1 (fxmod (rng-mix s7) 12))
+           (mt2 (if (fx= (fxmod (rng-mix s13) 4) 0) 64 (fx+ mt1 (fxmod (rng-mix s8) 12))))
+           (mg1 (fxmod (rng-mix s9) 10))
+           (mg2 (if (fx= (fxmod (rng-mix s14) 4) 0) 65536 (fx+ mg1 (fxmod (rng-mix s10) 10))))
+           (mc1 (fxmod (rng-mix s11) 6))
+           (mc2 (if (fx= (fxmod (rng-mix s15) 4) 0) 64 (fx+ mc1 (fxmod (rng-mix s12) 6))))
+           (flen (cond ((fx= variant 0) 252) ((fx= variant 1) 296) (t (multiglyph-tt-len ng nsub))))
+           ((w0 !u8-vec) (cond
+                           ((fx= variant 0) (build-otto-font work pos upem 500 nil))
+                           ((fx= variant 1) (ttf/ttf-encode-minimal-into upem 500 work pos))
+                           (t (build-multiglyph-tt work pos upem 500 ng nsub))))
+           ((r1 !i64-vec) (ttf/ttf-validate-into w0 pos (fx+ pos flen) fl mt1 mg1 mc1 m1))
+           ((r2 !i64-vec) (ttf/ttf-validate-into w0 pos (fx+ pos flen) fl mt2 mg2 mc2 m2))
+           (rc1 (ttf/ttf-meta-rc r1))
+           (rc2 (ttf/ttf-meta-rc r2))
+           (v1 (ttf/ttf-validate w0 pos (fx+ pos flen) fl mt1 mg1 mc1))
+           (p1 (ttf/ttf-valid? w0 pos (fx+ pos flen) fl mt1 mg1 mc1))
+           (api-ok (and (fx= rc1 v1) (equal p1 (fx> rc1 0))))
+           (mono-ok (if (fx> rc1 0) (and (fx= rc2 flen) (meta-eq? r1 r2 0)) t)))
+      (if (and api-ok mono-ok)
+        (fuzz-cap-mono-loop (fx- rem 1) s15 w0 r1 r2)
+        (values 30 s15)))))
+
+;; Run all 6 fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (fx/ total-iters 6))
+         (rem-last (fx- total-iters (fx* per 5)))
+         (min-hit (if (fx>= per 200) 1 0)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-flags-sfnt-cksum-loop per 2463534242 (u8-vec-make 32 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] ttf fuzz suite 1 (flags-sfnt-cksum) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64))
+          (fuzz-encoder-roundtrip-loop per s1 (u8-vec-make 336 170) (u8-vec-make 295 170)
+                                       (ttf/ttf-meta-new) 0 0 min-hit)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] ttf fuzz suite 2 (encoder) violation code=" (str e2))) 1)
+            (bind ((e3a i64) (s3a i64))
+              (fuzz-tt-low-loop per s2 (u8-vec-make 336 0) (ttf/ttf-meta-new))
+              (if (not (fx= e3a 0))
+                (progn (print-err (cat "[FAIL] ttf fuzz suite 3a (tt-low) violation code=" (str e3a))) 1)
+                (bind ((e3b i64) (s3b i64))
+                  (fuzz-tt-high-loop per s3a (u8-vec-make 384 0) (ttf/ttf-meta-new))
+                  (if (not (fx= e3b 0))
+                    (progn (print-err (cat "[FAIL] ttf fuzz suite 3b (tt-high) violation code=" (str e3b))) 1)
+                    (bind ((e4 i64) (s4 i64))
+                      (fuzz-otto-cff-loop per s3b (u8-vec-make 300 0) (ttf/ttf-meta-new))
+                      (if (not (fx= e4 0))
+                        (progn (print-err (cat "[FAIL] ttf fuzz suite 4 (otto-cff) violation code=" (str e4))) 1)
+                        (bind ((e5 i64) (s5 i64))
+                          (fuzz-cap-mono-loop rem-last s4 (u8-vec-make 512 0) (ttf/ttf-meta-new) (ttf/ttf-meta-new))
+                          (if (not (fx= e5 0))
+                            (progn (print-err (cat "[FAIL] ttf fuzz suite 5 (cap-mono) violation code=" (str e5))) 1)
+                            (progn
+                              (if (not json-p)
+                                (print (cat "[PASS] ttf differential/property fuzzer: " (str total-iters)
+                                            " iterations, 0 violations (seed_out=" (str s5)
+                                            (if (fx> min-hit 0)
+                                              ")"
+                                              "; suite-2 bad-arg hit-count check active at >= 1200 iterations)")))
+                                0)
+                              0)))))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

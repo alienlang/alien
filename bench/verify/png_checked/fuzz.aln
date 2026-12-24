@@ -1,0 +1,366 @@
+#!/usr/bin/env alien-run
+;;; png_checked runtime checks for bench/verify/run-mutants.aln.
+(import png_checked :as png)
+
+;; Park-Miller MINSTD PRNG (full period 2^31-2, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let ((x (fxmod (fx* s 48271) 2147483647)))
+    (if (fx<= x 0) 1 x)))
+
+;; Fill k bytes of b starting at o with value v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes of b starting at o with pseudo-random bytes from PRNG seed s.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxmod s1 256)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Copy k bytes from src[sp..] into dst[dp..].
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+;; Write a 32-bit big-endian integer v into b[o..o+4).
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set b o (fxand (fxshr v 24) 255))
+        (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+;; True iff every byte in b[i..n) equals v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; Fill slots v[i..n) with sentinel val to test reused metadata overwriting.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; True iff every slot in v[i..n) equals val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; True iff all 10 PNG metadata slots of a and b match from index i..9.
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Independent bit-by-bit IEEE 802.3 CRC-32 reference oracle.
+(def- ref-crc-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let ((nc (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
+      (ref-crc-bits nc (fx- k 1)))))
+
+;; Inner byte loop for bit-by-bit IEEE 802.3 CRC-32 reference oracle.
+(def- ref-crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    (fxxor c 4294967295)
+    (ref-crc32-loop buf (fx+ i 1) end (ref-crc-bits (fxxor c (u8-vec-ref buf i)) 8))))
+
+;; Reference IEEE 802.3 CRC-32 over buf[pos..pos+n), returning -1 on out-of-bounds span.
+(def- ref-crc32 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-crc32-loop buf pos (fx+ pos n) 4294967295)))
+
+;; Independent RFC 2083 s11.2.2 (ct, bd) validity oracle.
+(def- ref-ct-bd-valid? ((ct i64) (bd i64)) -> bool
+  (cond
+    ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+    ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
+    (t nil)))
+
+;; Reference bits-per-pixel calculation for (ct, bd).
+(def- ref-bpp ((ct i64) (bd i64)) -> i64
+  (cond
+    ((not (ref-ct-bd-valid? ct bd)) -1)
+    ((or (fx= ct 0) (fx= ct 3)) bd)
+    ((fx= ct 2) (fx* 3 bd))
+    ((fx= ct 4) (fx* 2 bd))
+    (t (fx* 4 bd))))
+
+;; Reference single-pass decoded-bytes calculation with 61-bit fixnum overflow check.
+(def- ref-pass-bytes ((pw i64) (ph i64) (bpp i64)) -> i64
+  (if (or (fx<= pw 0) (fx<= ph 0))
+    0
+    (let ((rb (fx+ 1 (fx/ (fx+ (fx* pw bpp) 7) 8))))
+      (if (fx> ph (fx/ 1152921504606846975 rb)) -1 (fx* ph rb)))))
+
+;; Accumulate one Adam7 interlace pass into decoded-bytes total.
+(def- ref-add-a7 ((acc i64) (w i64) (h i64) (bpp i64) (x0 i64) (dx i64) (y0 i64) (dy i64)) -> i64
+  (if (fx< acc 0)
+    -1
+    (let* ((pw (if (fx<= w x0) 0 (fx+ 1 (fx/ (fx- (fx- w 1) x0) dx))))
+           (ph (if (fx<= h y0) 0 (fx+ 1 (fx/ (fx- (fx- h 1) y0) dy))))
+           (pb (ref-pass-bytes pw ph bpp)))
+      (if (or (fx< pb 0) (fx> pb (fx- 1152921504606846975 acc))) -1 (fx+ acc pb)))))
+
+;; Independent RFC 2083 decoded-bytes reference oracle (non-interlaced and Adam7).
+(def- ref-decoded-bytes ((w i64) (h i64) (ct i64) (bd i64) (im i64)) -> i64
+  (let ((bpp (ref-bpp ct bd)))
+    (cond
+      ((or (fx< w 1) (fx> w 2147483647) (fx< h 1) (fx> h 2147483647) (fx< bpp 1)) -1)
+      ((fx= im 0) (ref-pass-bytes w h bpp))
+      ((fx= im 1)
+       (let* ((a1 (ref-add-a7 0 w h bpp 0 8 0 8))
+              (a2 (ref-add-a7 a1 w h bpp 4 8 0 8))
+              (a3 (ref-add-a7 a2 w h bpp 0 4 4 8))
+              (a4 (ref-add-a7 a3 w h bpp 2 4 0 4))
+              (a5 (ref-add-a7 a4 w h bpp 0 2 2 4))
+              (a6 (ref-add-a7 a5 w h bpp 1 2 0 2)))
+         (ref-add-a7 a6 w h bpp 0 1 1 2)))
+      (t -1))))
+
+;; Fuzz Suite 1: differential IEEE 802.3 CRC-32 oracle over random slices + OOB spans.
+(def- fuzz-crc32-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (oob (fx= (fxmod rem 16) 0))
+           (pos (if oob (if (fx= (fxmod s1 2) 0) -1 20) (fxmod s1 8)))
+           (n (if oob 16 (fxmod s2 17)))
+           ((b1 !u8-vec) (if oob buf (fill-rand-u8 buf pos n s2)))
+           (got (png/png-crc32 b1 pos n))
+           (exp (ref-crc32 b1 pos n)))
+      (if (fx= got exp)
+        (fuzz-crc32-loop (fx- rem 1) (rng-next s2) b1)
+        (values 1 s2)))))
+
+;; Fuzz Suite 2: differential (ct, bd), bpp, decoded-bytes, flags & CRC policy oracle.
+(def- fuzz-ihdr-math-loop ((rem i64) (s i64)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (ct (fx- (fxmod s1 10) 1))
+           (bd (case (fxmod s2 10)
+                 (0 0) (1 1) (2 2) (3 3) (4 4) (5 8) (6 16) (7 32) (8 -1) (else 6)))
+           (w (case (fxmod s3 6)
+                (0 0) (1 1) (2 2147483647) (3 2147483648) (4 (fx+ 1 (fxmod s1 100000))) (else 1000000000)))
+           (h (case (fxmod (fx/ s3 6) 6)
+                (0 0) (1 1) (2 2147483647) (3 2147483648) (4 (fx+ 1 (fxmod s2 100000))) (else 1000000000)))
+           (im (fxmod (fx/ s3 36) 3))
+           (fl (fx- (fxmod s1 40) 4))
+           (fv-ok (equal (png/png-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31))))
+           (crc-ok (if (and (fx>= fl 0) (fx<= fl 31))
+                     (equal (png/png-crc-enabled? fl)
+                            (or (fx= (fxand fl 16) 16) (fx= (fxand fl 8) 0)))
+                     t))
+           (ok (and fv-ok crc-ok
+                    (equal (png/png-ct-bd-valid? ct bd) (ref-ct-bd-valid? ct bd))
+                    (fx= (png/png-bpp ct bd) (ref-bpp ct bd))
+                    (fx= (png/png-decoded-bytes w h ct bd im) (ref-decoded-bytes w h ct bd im)))))
+      (if ok
+        (fuzz-ihdr-math-loop (fx- rem 1) (rng-next s3))
+        (values 2 s3)))))
+
+;; Fuzz Suite 3: 0xAA-filled 1x1 RGBA8 encoder -> validator round-trips + -1/-13 dst canaries.
+(def- fuzz-encoder-loop ((rem i64) (s i64) (dst !u8-vec) (small !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (r (fxmod s1 256))
+           (g (fxmod (fx/ s1 256) 256))
+           (b (fxmod s2 256))
+           (a (fxmod (fx/ s2 256) 256))
+           (off (fxmod s3 16))
+           (bad-mode (fxmod rem 8)))
+      (cond
+        ((fx= bad-mode 0)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 72 170))
+                ((sm2 !u8-vec) (png/png-encode-1x1-rgba-into r g b a sm1 0))
+                (chk (png/png-encode-1x1-rgba-check r g b a 72 0)))
+           (if (and (fx= chk -13) (all-u8-eq? sm2 0 72 170))
+             (fuzz-encoder-loop (fx- rem 1) (rng-next s3) dst sm2 meta)
+             (values 3 s3))))
+        ((fx= bad-mode 1)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 72 170))
+                (bad-r (if (fx= (fxmod s3 2) 0) -1 256))
+                ((sm2 !u8-vec) (png/png-encode-1x1-rgba-into bad-r g b a sm1 0))
+                (chk (png/png-encode-1x1-rgba-check bad-r g b a 73 0)))
+           (if (and (fx= chk -1) (all-u8-eq? sm2 0 72 170))
+             (fuzz-encoder-loop (fx- rem 1) (rng-next s3) dst sm2 meta)
+             (values 4 s3))))
+        (t
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 96 170))
+                ((d1 !u8-vec) (png/png-encode-1x1-rgba-into r g b a d0 off))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (png/png-validate-into d1 off (fx+ off 73) 0 16 256 1024 16 1024 1024 m0))
+                (ok (and (fx= (png/png-meta-rc m1) (fx+ off 73))
+                         (fx= (i64-vec-ref m1 1) 1) (fx= (i64-vec-ref m1 2) 1)
+                         (fx= (i64-vec-ref m1 3) 8) (fx= (i64-vec-ref m1 4) 6)
+                         (fx= (i64-vec-ref m1 6) 5) (fx= (i64-vec-ref m1 7) 3)
+                         (fx= (i64-vec-ref m1 8) 16) (fx= (i64-vec-ref m1 9) 0)
+                         (all-u8-eq? d1 0 off 170)
+                         (all-u8-eq? d1 (fx+ off 73) 96 170))))
+           (if ok
+             (fuzz-encoder-loop (fx- rem 1) (rng-next s3) d1 small m1)
+             (values 5 s3))))))))
+
+;; Fuzz Suite 4: malformed PNG stream mutations (-1..-12) + dirty meta[1..9] clear hygiene.
+(def- fuzz-mutated-png-loop ((rem i64) (s i64) (base &u8-vec) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (fxmod rem 8))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 73))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= kind 0)
+         (let* ((idx (fxmod s1 8))
+                ((w1 !u8-vec) (u8-vec-set w0 idx (fxxor (u8-vec-ref w0 idx) (fx+ 1 (fxmod s2 255)))))
+                ((m1 !i64-vec) (png/png-validate-into w1 0 73 0 16 256 1024 16 1024 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w1 m1)
+             (values 6 s2))))
+        ((fx= kind 1)
+         (let* (((w1 !u8-vec) (w-be32 w0 8 (fx+ 2147483648 (fxmod s1 1024))))
+                ((m1 !i64-vec) (png/png-validate-into w1 0 73 0 16 256 1024 16 1024 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w1 m1)
+             (values 7 s2))))
+        ((fx= kind 2)
+         (let* ((off (fx+ 12 (fxmod s1 4)))
+                (bad-b (case (fxmod s2 4) (0 48) (1 64) (2 91) (else 123)))
+                ((w1 !u8-vec) (u8-vec-set w0 off bad-b))
+                ((m1 !i64-vec) (png/png-validate-into w1 0 73 0 16 256 1024 16 1024 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w1 m1)
+             (values 8 s2))))
+        ((fx= kind 3)
+         (let* ((tlen (fx+ 8 (fxmod s1 65)))
+                ((m1 !i64-vec) (png/png-validate-into w0 0 tlen 0 16 256 1024 16 1024 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w0 m1)
+             (values 9 s2))))
+        ((fx= kind 4)
+         (let* ((idx (fx+ 57 (fxmod s1 4)))
+                ((w1 !u8-vec) (u8-vec-set w0 idx (fxxor (u8-vec-ref w0 idx) 1)))
+                ((m1 !i64-vec) (png/png-validate-into w1 0 73 0 16 256 1024 16 1024 1024 m0))
+                (r0 (png/png-meta-rc m1))
+                (c0 (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (png/png-validate-into w1 0 73 8 16 256 1024 16 1024 1024 m1))
+                (r8 (png/png-meta-rc m2))
+                ((m3 !i64-vec) (png/png-validate-into w1 0 73 24 16 256 1024 16 1024 1024 m2)))
+           (if (and (fx= r0 -5) c0 (fx= r8 73) (fx= (png/png-meta-rc m3) -5))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w1 m3)
+             (values 10 s2))))
+        ((fx= kind 5)
+         (let* ((tlen (fx+ 74 (fxmod s1 10)))
+                ((w1 !u8-vec) (u8-vec-set w0 73 (fxmod s2 256)))
+                ((m1 !i64-vec) (png/png-validate-into w1 0 tlen 0 16 256 1024 16 1024 1024 m0))
+                (r0 (png/png-meta-rc m1))
+                ((m2 !i64-vec) (png/png-validate-into w1 0 tlen 1 16 256 1024 16 1024 1024 m1)))
+           (if (and (fx= r0 -12) (fx= (png/png-meta-rc m2) 73))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w1 m2)
+             (values 11 s2))))
+        ((fx= kind 6)
+         (let* ((mc (if (fx= (fxmod s1 2) 0) (fxmod s2 3) 16))
+                (mi (if (fx= mc 16) (fxmod s2 16) 1024))
+                ((m1 !i64-vec) (png/png-validate-into w0 0 73 0 16 256 1024 mc mi 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w0 m1)
+             (values 12 s2))))
+        (t
+         (let* ((fl (if (fx= (fxmod s1 2) 0) -1 32))
+                ((m1 !i64-vec) (png/png-validate-into w0 0 73 fl 16 256 1024 16 1024 1024 m0)))
+           (if (and (fx= (png/png-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-png-loop (fx- rem 1) (rng-next s2) base w0 m1)
+             (values 13 s2))))))))
+
+;; Fuzz Suite 5: IHDR bomb caps & DoS cap monotonicity property check.
+(def- fuzz-ihdr-mono-loop ((rem i64) (s i64) (ihdr !u8-vec) (base &u8-vec)
+                           (m1 !i64-vec) (m2 !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2)))
+      (if (fx= (fxmod rem 2) 0)
+        (let* ((w (fx+ 1 (fxmod s1 64)))
+               (h (fx+ 1 (fxmod s2 64)))
+               (ct (case (fxmod s3 5) (0 0) (1 2) (2 3) (3 4) (else 6)))
+               (bd (cond ((or (fx= ct 0) (fx= ct 3)) 8) ((fx= (fxmod s1 2) 0) 8) (t 16)))
+               (im (fxmod s2 3))
+               (fl (if (fx= (fxmod s3 2) 0) 0 2))
+               (md (fx+ 1 (fxmod s1 80)))
+               (mp (fx+ 1 (fxmod s2 5000)))
+               (mdb (fx+ 1 (fxmod s3 50000)))
+               ((ih0 !u8-vec) (w-be32 (w-be32 ihdr 0 w) 4 h))
+               ((ih1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set ih0 8 bd) 9 ct) 10 0) 11 0) 12 im))
+               ((r1 !i64-vec) (png/png-parse-ihdr-into ih1 0 13 fl md mp mdb m1))
+               (dec (ref-decoded-bytes w h ct bd im))
+               (want-ok (and (fx<= w md) (fx<= h md) (fx<= (fx* w h) mp)
+                             (or (fx= im 0) (and (fx= im 1) (fx= fl 0)))
+                             (fx>= dec 1) (fx<= dec mdb)))
+               (got-rc (png/png-meta-rc r1))
+               (ok (if want-ok (and (fx= got-rc 13) (fx= (i64-vec-ref r1 5) im) (fx= (i64-vec-ref r1 6) dec))
+                               (and (fx= got-rc -7) (all-i64-eq? r1 1 10 -1)))))
+          (if ok
+            (fuzz-ihdr-mono-loop (fx- rem 1) (rng-next s3) ih1 base r1 m2)
+            (values 14 s3)))
+        (let* ((mc1 (fxmod s1 6))
+               (mc2 (fx+ mc1 (fxmod s2 6)))
+               (mi1 (fxmod s2 24))
+               (mi2 (fx+ mi1 (fxmod s3 24)))
+               ((r1 !i64-vec) (png/png-validate-into base 0 73 0 16 256 1024 mc1 mi1 1024 m1))
+               ((r2 !i64-vec) (png/png-validate-into base 0 73 0 16 256 1024 mc2 mi2 1024 m2))
+               (ok (if (fx>= (png/png-meta-rc r1) 0) (meta-eq? r1 r2 0) t)))
+          (if ok
+            (fuzz-ihdr-mono-loop (fx- rem 1) (rng-next s3) ihdr base r1 r2)
+            (values 15 s3)))))))
+
+;; Run all 5 fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (quiet bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         ((base !u8-vec) (png/png-encode-1x1-rgba-into 255 128 64 200 (u8-vec-make 73 170) 0)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-crc32-loop per 1357911 (u8-vec-make 32 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] png fuzz suite 1 (crc32) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-ihdr-math-loop per s1)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] png fuzz suite 2 (ihdr-math) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64)) (fuzz-encoder-loop per s2 (u8-vec-make 96 170) (u8-vec-make 72 170) (png/png-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] png fuzz suite 3 (encoder) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-mutated-png-loop per s3 base (u8-vec-make 96 0) (png/png-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] png fuzz suite 4 (mutated-png) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64)) (fuzz-ihdr-mono-loop rem-last s4 (u8-vec-make 13 0) base (png/png-meta-new) (png/png-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] png fuzz suite 5 (ihdr-mono) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not quiet)
+                            (print (cat "[PASS] png differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

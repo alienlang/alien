@@ -1,0 +1,574 @@
+#!/usr/bin/env alien-run
+;;; bmp_checked runtime checks for bench/verify/run-mutants.aln.
+(import bmp_checked :as bmp)
+
+;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (let ((m (fxand s 4294967295))) (if (fx= m 0) 2463534242 m)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Overflow-free 32-bit SplitMix-style avalanche mixer (multipliers < 2^28 => product < 2^60).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((z0 (fxand (fx+ x 2654435769) 4294967295))
+         (z1 (fxand (fx* (fxxor z0 (fxshr z0 16)) 134775813) 4294967295))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 13)) 114007149) 4294967295)))
+    (fxxor z2 (fxshr z2 16))))
+
+;; Draw one decorrelated mixed value in [0, 2^32) and advance state.
+(def- rng-draw ((s i64)) -> (values i64 i64)
+  (let ((s1 (rng-next s)))
+    (values (rng-mix s1) s1)))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Advance PRNG state by k xorshift32 steps (exact final state past fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Fill k bytes starting at o with decorrelated random bytes.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let* ((s1 (rng-next s))
+           (v (fxand (rng-mix s1) 255)))
+      (fill-rand-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w-u16le ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- w-u32le ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set b o (fxand v 255))
+        (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Write a canonical Windows BMP header into work[0..bf-size) (reusable zero-alloc buffer).
+(def- write-win-hdr ((b !u8-vec) (bi-sz i64) (w i64) (h-u32 i64) (planes i64) (bpp i64)
+                     (comp i64) (img-sz i64) (clr-used i64) (bf-off i64) (bf-size i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b 0 bf-size 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
+         ((b2 !u8-vec) (w-u32le (w-u32le (w-u32le b1 2 bf-size) 6 0) 10 bf-off))
+         ((b3 !u8-vec) (w-u32le (w-u32le (w-u32le b2 14 bi-sz) 18 w) 22 h-u32))
+         ((b4 !u8-vec) (w-u16le (w-u16le b3 26 planes) 28 bpp))
+         ((b5 !u8-vec) (w-u32le (w-u32le b4 30 comp) 34 img-sz)))
+    (w-u32le b5 46 clr-used)))
+
+;; Write an OS/2 BITMAPCOREHEADER (biSize=12) BMP into work[0..bf-size).
+(def- write-os2-hdr ((b !u8-vec) (w i64) (h i64) (planes i64) (bpp i64)
+                     (bf-off i64) (bf-size i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b 0 bf-size 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
+         ((b2 !u8-vec) (w-u32le (w-u32le (w-u32le b1 2 bf-size) 6 0) 10 bf-off))
+         ((b3 !u8-vec) (w-u32le b2 14 12))
+         ((b4 !u8-vec) (w-u16le (w-u16le b3 18 w) 20 h)))
+    (w-u16le (w-u16le b4 22 planes) 24 bpp)))
+
+;; Independent reference oracles for math & predicates.
+(def- ref-dib-valid? ((sz i64)) -> bool
+  (or (fx= sz 12) (fx= sz 40) (fx= sz 52) (fx= sz 56) (fx= sz 108) (fx= sz 124)))
+
+(def- ref-row-stride ((w i64) (bpp i64)) -> i64
+  (if (or (fx< w 1) (fx> w 2147483647) (fx< bpp 1) (fx> bpp 32))
+    -1
+    (fx* (fx/ (fx+ (fx* w bpp) 31) 32) 4)))
+
+(def- ref-decoded-bytes ((w i64) (h i64)) -> i64
+  (cond
+    ((or (fx< w 1) (fx> w 2147483647) (fx< h 1) (fx> h 2147483647)) -1)
+    ((fx> h (fx/ 288230376151711743 w)) -1)
+    (t (fx* (fx* w h) 4))))
+
+(def- ref-enc-size ((w i64) (h i64)) -> i64
+  (if (or (fx< w 1) (fx> w 2147483647) (fx< h 1) (fx> h 2147483647))
+    -1
+    (let ((st (fx* (fx/ (fx+ (fx* w 3) 3) 4) 4)))
+      (if (fx> h (fx/ 4294967241 st)) -1 (fx+ 54 (fx* st h))))))
+
+;; Fuzz Suite 1: differential math, flags, DIB size & signature oracles (every field uses a fresh PRNG draw).
+(def- fuzz-primitives-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (bind ((r-fl i64) (s1 i64)) (rng-draw s)
+      (bind ((r-dib i64) (s2 i64)) (rng-draw s1)
+        (bind ((r-wk i64) (s3 i64)) (rng-draw s2)
+          (bind ((r-wv i64) (s4 i64)) (rng-draw s3)
+            (bind ((r-hk i64) (s5 i64)) (rng-draw s4)
+              (bind ((r-hv i64) (s6 i64)) (rng-draw s5)
+                (bind ((r-bpp i64) (s7 i64)) (rng-draw s6)
+                  (bind ((r-b0 i64) (s8 i64)) (rng-draw s7)
+                    (bind ((r-b1 i64) (s9 i64)) (rng-draw s8)
+                      (bind ((r-se i64) (s10 i64)) (rng-draw s9)
+                        (let* ((fl (fx- (fxmod r-fl 10) 2))
+                               (dib (case (fxmod r-dib 10)
+                                      (0 12) (1 40) (2 52) (3 56) (4 108) (5 124) (6 0) (7 64) (8 -1) (else 44)))
+                               (w (case (fxmod r-wk 6)
+                                    (0 0) (1 1) (2 2147483647) (3 2147483648) (4 (fx+ 1 (fxmod r-wv 65536))) (else 536870912)))
+                               (h (case (fxmod r-hk 6)
+                                    (0 0) (1 1) (2 2147483647) (3 2147483648) (4 (fx+ 1 (fxmod r-hv 65536))) (else 536870912)))
+                               (bpp (fx- (fxmod r-bpp 38) 2))
+                               (b0 (if (fx= (fxmod r-b0 3) 0) 66 (fxand (fxshr r-b0 8) 255)))
+                               (b1 (if (fx= (fxmod r-b1 3) 0) 77 (fxand (fxshr r-b1 8) 255)))
+                               ((bf1 !u8-vec) (u8-vec-set (u8-vec-set buf 0 b0) 1 b1))
+                               (sig-end
+                                 (cond
+                                   ((fx= (fxmod r-se 8) 0) 1)
+                                   ((fx= (fxmod r-se 8) 1) 5)
+                                   (t 2)))
+                               (exp-sig (and (fx<= sig-end 4) (fx>= sig-end 2) (fx= b0 66) (fx= b1 77)))
+                               (ok (and (equal (bmp/bmp-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 3)))
+                                        (equal (bmp/bmp-dib-size-valid? dib) (ref-dib-valid? dib))
+                                        (fx= (bmp/bmp-row-stride w bpp) (ref-row-stride w bpp))
+                                        (fx= (bmp/bmp-decoded-bytes w h) (ref-decoded-bytes w h))
+                                        (fx= (bmp/bmp-encode-rgb24-size w h) (ref-enc-size w h))
+                                        (equal (bmp/bmp-has-sig? bf1 0 sig-end) exp-sig))))
+                          (if ok (fuzz-primitives-loop (fx- rem 1) s10 bf1) (values 1 s10)))))))))))))))
+
+;; Fuzz Suite 2 helper: valid DIB versions (12/40/52/56/108/124) & BI_BITFIELDS (modes 0..2).
+(def- fuzz-dib-step-a ((rem i64) (s1 i64) (mode i64)
+                       (work !u8-vec) (m0 !i64-vec)) -> (values i64 i64)
+  (cond
+    ((fx= mode 0)
+     ;; OS/2 BITMAPCOREHEADER (biSize=12), valid 24-bit or 4-bit indexed
+     (bind ((r-w i64) (s2 i64)) (rng-draw s1)
+       (bind ((r-h i64) (s3 i64)) (rng-draw s2)
+         (bind ((r-idx i64) (s4 i64)) (rng-draw s3)
+           (let* ((w (fx+ 1 (fxmod r-w 6)))
+                  (h (fx+ 1 (fxmod r-h 4)))
+                  (idx (fx= (fxand r-idx 1) 1))
+                  (bpp (if idx 4 24))
+                  (bf-off (if idx 74 26))
+                  (st (ref-row-stride w bpp))
+                  (bf-sz (fx+ bf-off (fx* st h)))
+                  ((w1 !u8-vec) (write-os2-hdr work w h 1 bpp bf-off bf-sz))
+                  ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0))
+                  (ok (and (fx= (bmp/bmp-meta-rc m1) bf-sz) (fx= (i64-vec-ref m1 1) w)
+                           (fx= (i64-vec-ref m1 2) h) (fx= (i64-vec-ref m1 3) bpp)
+                           (fx= (i64-vec-ref m1 6) bf-off) (fx= (i64-vec-ref m1 7) st))))
+             (if ok (fuzz-dib-and-format-loop (fx- rem 1) s4 w1 m1) (values 2 s4)))))))
+    ((fx= mode 1)
+     ;; Windows V3/V3+/V4/V5 (40/52/56/108/124), bottom-up or top-down BI_RGB
+     (bind ((r-bi i64) (s2 i64)) (rng-draw s1)
+       (bind ((r-w i64) (s3 i64)) (rng-draw s2)
+         (bind ((r-h i64) (s4 i64)) (rng-draw s3)
+           (bind ((r-td i64) (s5 i64)) (rng-draw s4)
+             (bind ((r-bpp i64) (s6 i64)) (rng-draw s5)
+               (let* ((bi-sz (case (fxmod r-bi 5) (0 40) (1 52) (2 56) (3 108) (else 124)))
+                      (w (fx+ 1 (fxmod r-w 5)))
+                      (h (fx+ 1 (fxmod r-h 4)))
+                      (td (fxand r-td 1))
+                      (h-u32 (if (fx= td 0) h (fx- 4294967296 h)))
+                      (bpp (if (fx= (fxand r-bpp 1) 0) 24 32))
+                      (st (ref-row-stride w bpp))
+                      (bf-off (fx+ 14 bi-sz))
+                      (bf-sz (fx+ bf-off (fx* st h)))
+                      ((w1 !u8-vec) (write-win-hdr work bi-sz w h-u32 1 bpp 0 (fx* st h) 0 bf-off bf-sz))
+                      ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 2 64 4096 16384 m0))
+                      (ok (and (fx= (bmp/bmp-meta-rc m1) bf-sz) (fx= (i64-vec-ref m1 2) h)
+                               (fx= (i64-vec-ref m1 5) td)
+                               (bmp/bmp-valid? w1 0 bf-sz 2 64 4096 16384))))
+                 (if ok (fuzz-dib-and-format-loop (fx- rem 1) s6 w1 m1) (values 3 s6)))))))))
+    (t
+     ;; BI_BITFIELDS (16-bit 565 or 32-bit 8888) valid vs non-contiguous/OOB/alpha-overlap (-5)
+     (bind ((r-16 i64) (s2 i64)) (rng-draw s1)
+       (bind ((r-case i64) (s3 i64)) (rng-draw s2)
+         (bind ((r-bi i64) (s4 i64)) (rng-draw s3)
+           (let* ((is16 (fx= (fxand r-16 1) 0))
+                  (ck (fxmod r-case 4))
+                  (bad-mask (fx> ck 0))
+                  (bpp (if is16 16 32))
+                  (bi-sz (if (or (fx= ck 3) (fx= (fxand r-bi 1) 1)) 108 40))
+                  (bf-off (if (fx= bi-sz 40) 66 122))
+                  (bf-sz (fx+ bf-off 8))
+                  (rm
+                    (cond
+                      ((fx= ck 1) (if is16 65536 0))
+                      ((fx= ck 2) (if is16 61441 15728655))
+                      (is16 63488)
+                      (t 16711680)))
+                  (gm (if is16 2016 65280))
+                  (bm
+                    (cond
+                      ((and (fx= ck 2) is16) 30)
+                      (is16 31)
+                      (t 255)))
+                  (am
+                    (cond
+                      ((fx= bi-sz 40) 0)
+                      ((fx= ck 3) (if is16 65536 16711680))
+                      (is16 0)
+                      (t 4278190080)))
+                  ((w0 !u8-vec) (write-win-hdr work bi-sz 2 1 1 bpp 3 8 0 bf-off bf-sz))
+                  ((w1 !u8-vec) (w-u32le (w-u32le (w-u32le w0 54 rm) 58 gm) 62 bm))
+                  ((w2 !u8-vec) (if (fx>= bi-sz 56) (w-u32le w1 66 am) w1))
+                  ((m1 !i64-vec) (bmp/bmp-validate-into w2 0 bf-sz 0 64 4096 16384 m0))
+                  (ok (if bad-mask (and (fx= (bmp/bmp-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+                                   (and (fx= (bmp/bmp-meta-rc m1) bf-sz) (fx= (i64-vec-ref m1 4) 3)))))
+             (if ok (fuzz-dib-and-format-loop (fx- rem 1) s4 w2 m1) (values 4 s4)))))))))
+
+;; Fuzz Suite 2 helper: INT_MIN (-4), strict reserved (-3), palette (-6), bombs/desync (-7/-10), trunc/trailing (-8/-12).
+(def- fuzz-dib-step-b ((rem i64) (s1 i64) (mode i64)
+                       (work !u8-vec) (m0 !i64-vec)) -> (values i64 i64)
+  (cond
+    ((fx= mode 3)
+     ;; INT_MIN (-2147483648 = 2147483648 u32) height CVE -> -4
+     (bind ((r-w i64) (s2 i64)) (rng-draw s1)
+       (let* ((w (fx+ 1 (fxmod r-w 16)))
+              ((w1 !u8-vec) (write-win-hdr work 40 w 2147483648 1 24 0 0 0 54 70))
+              ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 70 0 16384 268435456 1073741824 m0)))
+         (if (and (fx= (bmp/bmp-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+           (fuzz-dib-and-format-loop (fx- rem 1) s2 w1 m1)
+           (values 5 s2)))))
+    ((fx= mode 4)
+     ;; FLAG-STRICT-RESERVED (-3) vs permissive (0) on non-zero bfReserved1/2
+     (bind ((r-wh i64) (s2 i64)) (rng-draw s1)
+       (bind ((r-rv i64) (s3 i64)) (rng-draw s2)
+         (let* ((which (if (fx= (fxand r-wh 1) 0) 6 8))
+                (rv (fx+ 1 (fxmod r-rv 65535)))
+                ((w0 !u8-vec) (write-win-hdr work 40 2 1 1 24 0 8 0 54 62))
+                ((w1 !u8-vec) (w-u16le w0 which rv))
+                ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 62 2 64 4096 16384 m0))
+                (r-strict (bmp/bmp-meta-rc m1))
+                (c-strict (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (bmp/bmp-validate-into w1 0 62 0 64 4096 16384 m1)))
+           (if (and (fx= r-strict -3) c-strict (fx= (bmp/bmp-meta-rc m2) 62))
+             (fuzz-dib-and-format-loop (fx- rem 1) s3 w1 m2)
+             (values 6 s3))))))
+    ((fx= mode 5)
+     ;; Palette / bfOffBits out of range -> -6
+     (bind ((r-clr i64) (s2 i64)) (rng-draw s1)
+       (let* ((clr (fx+ 17 (fxmod r-clr 20)))
+              ((w1 !u8-vec) (write-win-hdr work 40 2 1 1 4 0 4 clr 180 184))
+              ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 184 0 64 4096 16384 m0)))
+         (if (and (fx= (bmp/bmp-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+           (fuzz-dib-and-format-loop (fx- rem 1) s2 w1 m1)
+           (values 7 s2)))))
+    ((fx= mode 6)
+     ;; Bomb cap (-7) or biSizeImage desync (-10)
+     (bind ((r-ds i64) (s2 i64)) (rng-draw s1)
+       (bind ((r-hi i64) (s3 i64)) (rng-draw s2)
+         (let* ((desync (fx= (fxand r-ds 1) 0))
+                (img-sz (if desync (if (fx= (fxand r-hi 1) 0) 12 4) 8))
+                (mb (if desync 16384 4))
+                ((w1 !u8-vec) (write-win-hdr work 40 2 1 1 24 0 img-sz 0 54 62))
+                ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 62 0 64 4096 mb m0))
+                (want (if desync -10 -7)))
+           (if (and (fx= (bmp/bmp-meta-rc m1) want) (all-i64-eq? m1 1 10 -1))
+             (fuzz-dib-and-format-loop (fx- rem 1) s3 w1 m1)
+             (values 8 s3))))))
+    ((fx= mode 7)
+     ;; Truncated uncompressed pixel array -> -8
+     (bind ((r-sh i64) (s2 i64)) (rng-draw s1)
+       (let* ((short (fx+ 1 (fxmod r-sh 7)))
+              (bf-sz (fx- 62 short))
+              ((w1 !u8-vec) (write-win-hdr work 40 2 1 1 24 0 0 0 54 bf-sz))
+              ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0)))
+         (if (and (fx= (bmp/bmp-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+           (fuzz-dib-and-format-loop (fx- rem 1) s2 w1 m1)
+           (values 9 s2)))))
+    (t
+     ;; Trailing bytes -> -12 without FLAG-ALLOW-TRAILING, accepted with flags=1
+     (bind ((r-ex i64) (s2 i64)) (rng-draw s1)
+       (let* ((extra (fx+ 1 (fxmod r-ex 16)))
+              ((w1 !u8-vec) (write-win-hdr work 40 2 1 1 24 0 8 0 54 62))
+              ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 (fx+ 62 extra) 0 64 4096 16384 m0))
+              (r0 (bmp/bmp-meta-rc m1))
+              (c0 (all-i64-eq? m1 1 10 -1))
+              ((m2 !i64-vec) (bmp/bmp-validate-into w1 0 (fx+ 62 extra) 1 64 4096 16384 m1)))
+         (if (and (fx= r0 -12) c0 (fx= (bmp/bmp-meta-rc m2) 62))
+           (fuzz-dib-and-format-loop (fx- rem 1) s2 w1 m2)
+           (values 10 s2)))))))
+
+;; Fuzz Suite 2: all 6 DIB versions (12/40/52/56/108/124), INT_MIN, BI_BITFIELDS, caps & errors.
+(def- fuzz-dib-and-format-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (bind ((r-mode i64) (s1 i64)) (rng-draw s)
+      (let* ((mode (fxmod r-mode 9))
+             ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+        (if (fx<= mode 2)
+          (fuzz-dib-step-a rem s1 mode work m0)
+          (fuzz-dib-step-b rem s1 mode work m0))))))
+
+;; Fuzz Suite 3: BI_RLE8 & BI_RLE4 valid streams + anti-CVE OOB/biSizeImage/pal-idx/missing-EOB streams (-9).
+(def- fuzz-rle-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (bind ((r-rle4 i64) (s1 i64)) (rng-draw s)
+      (bind ((r-kind i64) (s2 i64)) (rng-draw s1)
+        (bind ((r-w i64) (s3 i64)) (rng-draw s2)
+          (bind ((r-h i64) (s4 i64)) (rng-draw s3)
+            (let* ((is-rle4 (fx= (fxand r-rle4 1) 1))
+                   (comp (if is-rle4 2 1))
+                   (bpp (if is-rle4 4 8))
+                   (w (fx+ 4 (fxmod r-w 5)))
+                   (h (fx+ 2 (fxmod r-h 4)))
+                   (kind (fxmod r-kind 8))
+                   ((m0 !i64-vec) (dirty-i64 meta 0 10 555)))
+              (cond
+                ((fx= kind 0)
+                 ;; Valid RLE8/RLE4: encoded run(w) + EOL + abs(3) padded + EOB
+                 (let* ((plen (if is-rle4 10 12))
+                        (bf-sz (fx+ 62 plen))
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp plen 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 w) 63 1) 64 0) 65 0))
+                        ((w2 !u8-vec) (u8-vec-set (u8-vec-set w1 66 0) 67 3))
+                        ((w3 !u8-vec) (u8-vec-set (u8-vec-set w2 (fx- bf-sz 2) 0) (fx- bf-sz 1) 1))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w3 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) bf-sz) (fx= (i64-vec-ref m1 4) comp))
+                     (fuzz-rle-loop (fx- rem 1) s4 w3 m1)
+                     (values 11 s4))))
+                ((fx= kind 1)
+                 ;; Valid RLE8/RLE4 with independent in-bounds delta escape (0x00 0x02 dx dy) + EOB
+                 (bind ((r-dx i64) (s5 i64)) (rng-draw s4)
+                   (bind ((r-dy i64) (s6 i64)) (rng-draw s5)
+                     (let* ((dx (fxmod r-dx w))
+                            (dy (fxmod r-dy h))
+                            (bf-sz 68)
+                            ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 6 2 62 bf-sz))
+                            ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 0) 63 2) 64 dx) 65 dy))
+                            ((w2 !u8-vec) (u8-vec-set (u8-vec-set w1 66 0) 67 1))
+                            ((m1 !i64-vec) (bmp/bmp-validate-into w2 0 bf-sz 0 64 4096 16384 m0)))
+                       (if (fx= (bmp/bmp-meta-rc m1) bf-sz)
+                         (fuzz-rle-loop (fx- rem 1) s6 w2 m1)
+                         (values 12 s6))))))
+                ((fx= kind 2)
+                 ;; OOB encoded run (x + cnt > w) -> -9
+                 (let* ((bf-sz 66)
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 4 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 (fx+ w 1)) 63 1) 64 0) 65 1))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                     (fuzz-rle-loop (fx- rem 1) s4 w1 m1)
+                     (values 13 s4))))
+                ((fx= kind 3)
+                 ;; OOB delta escape (dx >= w or dy >= h) -> -9
+                 (bind ((r-ox i64) (s5 i64)) (rng-draw s4)
+                   (let* ((oob-x (fx= (fxand r-ox 1) 0))
+                          (dx (if oob-x w 0))
+                          (dy (if oob-x 0 h))
+                          (bf-sz 68)
+                          ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 6 2 62 bf-sz))
+                          ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 0) 63 2) 64 dx) 65 dy))
+                          ((w2 !u8-vec) (u8-vec-set (u8-vec-set w1 66 0) 67 1))
+                          ((m1 !i64-vec) (bmp/bmp-validate-into w2 0 bf-sz 0 64 4096 16384 m0)))
+                     (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                       (fuzz-rle-loop (fx- rem 1) s5 w2 m1)
+                       (values 14 s5)))))
+                ((fx= kind 4)
+                 ;; OOB absolute mode (val > w) -> -9
+                 (let* ((val (fx+ w 1))
+                        (raw (if is-rle4 (fx/ (fx+ val 1) 2) val))
+                        (padded (fx+ raw (fxmod raw 2)))
+                        (plen (fx+ 4 padded))
+                        (bf-sz (fx+ 62 plen))
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp plen 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set w0 62 0) 63 val))
+                        ((w2 !u8-vec) (u8-vec-set (u8-vec-set w1 (fx- bf-sz 2) 0) (fx- bf-sz 1) 1))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w2 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                     (fuzz-rle-loop (fx- rem 1) s4 w2 m1)
+                     (values 15 s4))))
+                ((fx= kind 5)
+                 ;; EOB after bfOffBits + biSizeImage -> -9
+                 (let* ((bf-sz 66)
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 2 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 2) 63 1) 64 0) 65 1))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                     (fuzz-rle-loop (fx- rem 1) s4 w1 m1)
+                     (values 24 s4))))
+                ((fx= kind 6)
+                 ;; Palette index OOB (>= clr_used=2) in encoded run -> -9
+                 (let* ((bf-sz 66)
+                        (bad-val (if is-rle4 32 2))
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 4 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 62 2) 63 bad-val) 64 0) 65 1))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                     (fuzz-rle-loop (fx- rem 1) s4 w1 m1)
+                     (values 25 s4))))
+                (t
+                 ;; Missing EOB (truncated 2-byte stream) -> -9
+                 (let* ((bf-sz 64)
+                        ((w0 !u8-vec) (write-win-hdr work 40 w h 1 bpp comp 2 2 62 bf-sz))
+                        ((w1 !u8-vec) (u8-vec-set (u8-vec-set w0 62 1) 63 0))
+                        ((m1 !i64-vec) (bmp/bmp-validate-into w1 0 bf-sz 0 64 4096 16384 m0)))
+                   (if (and (fx= (bmp/bmp-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+                     (fuzz-rle-loop (fx- rem 1) s4 w1 m1)
+                     (values 16 s4))))))))))))
+
+;; Fuzz Suite 4: RGB24 encoder round-trips into 0xAA buffers at non-zero wp + -1/-11 canaries.
+(def- fuzz-encoder-loop ((rem i64) (s i64) (rgb !u8-vec) (dst !u8-vec) (small !u8-vec)
+                         (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (bind ((r-mode i64) (s1 i64)) (rng-draw s)
+      (bind ((r-w i64) (s2 i64)) (rng-draw s1)
+        (bind ((r-h i64) (s3 i64)) (rng-draw s2)
+          (bind ((r-wp i64) (s4 i64)) (rng-draw s3)
+            (bind ((r-off i64) (s5 i64)) (rng-draw s4)
+              (let* ((w (fx+ 1 (fxmod r-w 6)))
+                     (h (fx+ 1 (fxmod r-h 5)))
+                     (wp (fxmod r-wp 16))
+                     (rgb-off (fxmod r-off 8))
+                     (nbytes (fx* (fx* w h) 3))
+                     (mode (fxmod r-mode 10)))
+                (cond
+                  ((fx= mode 0)
+                   ;; Undersized dst -> -11 and 0xAA dst completely untouched
+                   (let* (((sm0 !u8-vec) (fill-u8 small 0 57 170))
+                          (chk (bmp/bmp-encode-rgb24-check w h rgb rgb-off 57 0))
+                          ((sm1 !u8-vec) (bmp/bmp-encode-rgb24-into w h rgb rgb-off sm0 0)))
+                     (if (and (fx= chk -11) (all-u8-eq? sm1 0 57 170))
+                       (fuzz-encoder-loop (fx- rem 1) s5 rgb dst sm1 meta)
+                       (values 17 s5))))
+                  ((fx= mode 1)
+                   ;; Invalid args (w=0 or short rgb span) -> -1 and 0xAA dst untouched
+                   (bind ((r-bw i64) (s6 i64)) (rng-draw s5)
+                     (let* ((bad-w (if (fx= (fxand r-bw 1) 0) 0 w))
+                            (bad-off (if (fx= bad-w 0) 0 126))
+                            ((sm0 !u8-vec) (fill-u8 small 0 57 170))
+                            (chk (bmp/bmp-encode-rgb24-check bad-w h rgb bad-off 57 0))
+                            ((sm1 !u8-vec) (bmp/bmp-encode-rgb24-into bad-w h rgb bad-off sm0 0)))
+                       (if (and (fx= chk -1) (all-u8-eq? sm1 0 57 170))
+                         (fuzz-encoder-loop (fx- rem 1) s6 rgb dst sm1 meta)
+                         (values 18 s6)))))
+                  (t
+                   ;; Full encode -> validate round-trip with 0xAA prefix/suffix & BGR pixel check
+                   (let* (((rgb1 !u8-vec) (fill-rand-u8 rgb rgb-off nbytes s5))
+                          (s6 (rng-advance s5 nbytes))
+                          (total (ref-enc-size w h))
+                          (stride (ref-row-stride w 24))
+                          ((d0 !u8-vec) (fill-u8 dst 0 200 170))
+                          ((d1 !u8-vec) (bmp/bmp-encode-rgb24-into w h rgb1 rgb-off d0 wp))
+                          ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                          ((m1 !i64-vec) (bmp/bmp-validate-into d1 wp (fx+ wp total) 2 64 4096 16384 m0))
+                          ;; Bottom-most source row y = h - 1 lands at dst[wp + 54 ..] in BGR order
+                          (bot-sp (fx+ rgb-off (fx* (fx- h 1) (fx* w 3))))
+                          (pix-ok (and (fx= (u8-vec-ref d1 (fx+ wp 54)) (u8-vec-ref rgb1 (fx+ bot-sp 2)))
+                                       (fx= (u8-vec-ref d1 (fx+ wp 55)) (u8-vec-ref rgb1 (fx+ bot-sp 1)))
+                                       (fx= (u8-vec-ref d1 (fx+ wp 56)) (u8-vec-ref rgb1 bot-sp))))
+                          (ok (and (fx= (bmp/bmp-meta-rc m1) (fx+ wp total))
+                                   (fx= (i64-vec-ref m1 1) w) (fx= (i64-vec-ref m1 2) h)
+                                   (fx= (i64-vec-ref m1 3) 24) (fx= (i64-vec-ref m1 4) 0)
+                                   (fx= (i64-vec-ref m1 5) 0) (fx= (i64-vec-ref m1 6) 54)
+                                   (fx= (i64-vec-ref m1 7) stride) (fx= (i64-vec-ref m1 8) (fx* (fx* w h) 4))
+                                   (fx= (i64-vec-ref m1 9) (fx+ wp total))
+                                   pix-ok
+                                   (all-u8-eq? d1 0 wp 170)
+                                   (all-u8-eq? d1 (fx+ wp total) 200 170))))
+                     (if ok
+                       (fuzz-encoder-loop (fx- rem 1) s6 rgb1 d1 small m1)
+                       (values 19 s6)))))))))))))
+
+;; Fuzz Suite 5: error paths (-1..-3), undersized meta clearing, bmp-valid? & cap monotonicity.
+(def- fuzz-hygiene-mono-loop ((rem i64) (s i64) (base &u8-vec) (work !u8-vec)
+                              (m1 !i64-vec) (m2 !i64-vec) (short-m !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (bind ((r-kind i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod r-kind 4)))
+        (cond
+          ((fx= kind 0)
+           ;; Cap monotonicity on valid 62-byte BMP (independent PRNG draws for every bound)
+           (bind ((r-md1 i64) (s2 i64)) (rng-draw s1)
+             (bind ((r-md2 i64) (s3 i64)) (rng-draw s2)
+               (bind ((r-mp1 i64) (s4 i64)) (rng-draw s3)
+                 (bind ((r-mp2 i64) (s5 i64)) (rng-draw s4)
+                   (let* ((md1 (fxmod r-md1 5))
+                          (md2 (fx+ md1 (fxmod r-md2 5)))
+                          (mp1 (fxmod r-mp1 5))
+                          (mp2 (fx+ mp1 (fxmod r-mp2 5)))
+                          ((a !i64-vec) (bmp/bmp-validate-into base 0 62 0 md1 mp1 1024 m1))
+                          ((b !i64-vec) (bmp/bmp-validate-into base 0 62 0 md2 mp2 1024 m2))
+                          (ok (if (fx>= (bmp/bmp-meta-rc a) 0) (meta-eq? a b 0) t)))
+                     (if ok (fuzz-hygiene-mono-loop (fx- rem 1) s5 base work a b short-m) (values 20 s5))))))))
+          ((fx= kind 1)
+           ;; Bad magic or truncated < 14 bytes -> -2 and bmp-valid? == nil
+           (bind ((r-b0 i64) (s2 i64)) (rng-draw s1)
+             (let* ((b0 (fxand r-b0 255))
+                    (b0-bad (if (fx= b0 66) 65 b0))
+                    ((w1 !u8-vec) (u8-vec-set (u8-vec-set work 0 b0-bad) 1 77))
+                    ((a !i64-vec) (bmp/bmp-validate-into w1 0 62 0 64 4096 16384 (dirty-i64 m1 0 10 333))))
+               (if (and (fx= (bmp/bmp-meta-rc a) -2) (all-i64-eq? a 1 10 -1)
+                        (not (bmp/bmp-valid? w1 0 62 0 64 4096 16384)))
+                 (fuzz-hygiene-mono-loop (fx- rem 1) s2 base w1 a m2 short-m)
+                 (values 21 s2)))))
+          ((fx= kind 2)
+           ;; Bad flags/caps -> -1
+           (bind ((r-fl i64) (s2 i64)) (rng-draw s1)
+             (let* ((fl (if (fx= (fxand r-fl 1) 0) -1 4))
+                    ((a !i64-vec) (bmp/bmp-validate-into base 0 62 fl 64 4096 16384 (dirty-i64 m1 0 10 444))))
+               (if (and (fx= (bmp/bmp-meta-rc a) -1) (all-i64-eq? a 1 10 -1))
+                 (fuzz-hygiene-mono-loop (fx- rem 1) s2 base work a m2 short-m)
+                 (values 22 s2)))))
+          (t
+           ;; Undersized meta (len=9, filled with 170) has all 9 slots cleared to -1 and bmp-meta-rc == -1
+           (let* (((sm0 !i64-vec) (dirty-i64 short-m 0 9 170))
+                  ((sm1 !i64-vec) (bmp/bmp-validate-into base 0 62 0 64 4096 16384 sm0)))
+             (if (and (fx= (bmp/bmp-meta-rc sm1) -1) (all-i64-eq? sm1 0 9 -1))
+               (fuzz-hygiene-mono-loop (fx- rem 1) s1 base work m1 m2 sm1)
+               (values 23 s1)))))))))
+
+;; Run all 5 fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         ((base !u8-vec) (bmp/bmp-encode-rgb24-into 2 1 (u8-vec-make 6 42) 0 (u8-vec-make 62 170) 0)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-primitives-loop per 2463534242 (u8-vec-make 4 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] bmp fuzz suite 1 (primitives) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-dib-and-format-loop per s1 (u8-vec-make 256 0) (bmp/bmp-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] bmp fuzz suite 2 (dib/format) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64)) (fuzz-rle-loop per s2 (u8-vec-make 256 0) (bmp/bmp-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] bmp fuzz suite 3 (rle) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-encoder-loop per s3 (u8-vec-make 128 0) (u8-vec-make 200 170)
+                                                             (u8-vec-make 57 170) (bmp/bmp-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] bmp fuzz suite 4 (encoder) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64)) (fuzz-hygiene-mono-loop rem-last s4 base (u8-vec-make 64 0)
+                                                                      (bmp/bmp-meta-new) (bmp/bmp-meta-new)
+                                                                      (i64-vec-make 9 77))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] bmp fuzz suite 5 (hygiene/mono) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not json-p)
+                            (print (cat "[PASS] bmp differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

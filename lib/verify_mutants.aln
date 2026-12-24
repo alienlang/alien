@@ -29,7 +29,7 @@
           extract-lean-def-sigs diff-extracted-sigs diff-extracted-sigs-for-proof extract-refute-thms parse-axioms-output
           check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
-          parse-manifest filter-mutants suite-passed? suite-exit-code report->json
+          parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
           format-summary print-report discover-lean run-mutant-suite)
 
   ;; Single unique substring edit against a relative file ("" targets the suite source file).
@@ -1523,7 +1523,7 @@
            (collect-sexp-imports (cdr forms) (push-all-rev (collect-sexp-imports (cddr f) nil) acc)))
           (t (collect-sexp-imports (cdr forms) acc))))))
   ;; Extract all `(import ...)` relative module paths using Alien's real S-expression reader (handles multiline, comments, strings) (Sol M3).
-  (def- extract-aln-imports ((body str)) -> (list str)
+  (def extract-aln-imports ((body str)) -> (list str)
     (let ((parsed (try-parse-lisp body)))
       (if (eq (at parsed 0) 'ok) (collect-sexp-imports (at parsed 1) nil) nil)))
   ;; Copy one imported module into dst-dir if not already staged (never overwriting mutated files) (Sol M1).

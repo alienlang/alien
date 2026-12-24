@@ -1,0 +1,471 @@
+#!/usr/bin/env alien-run
+;;; tar_checked runtime checks for bench/verify/run-mutants.aln.
+(import tar_checked :as tar)
+
+;; Park-Miller MINSTD PRNG (full period 2^31-2, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let ((x (fxmod (fx* s 48271) 2147483647)))
+    (if (fx<= x 0) 1 x)))
+
+;; Fill k bytes of b starting at o with value v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Write ASCII string s into b starting at offset o.
+(def- write-str ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (write-str (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+;; Convert string s to an owned u8-vec.
+(def- u8-from-str ((s str)) -> u8-vec
+  (write-str (u8-vec-make (len s) 0) 0 s 0))
+
+;; Write k octal digits of v backward ending at index p in b.
+(def- write-oct6 ((b !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) b (write-oct6 (u8-vec-set b p (fx+ 48 (fxmod v 8))) (fx- p 1) (fx/ v 8) (fx- k 1))))
+
+;; Recompute and stamp the 8-byte ustar header checksum at off+148..off+156.
+(def- fix-hdr-chk ((b !u8-vec) (off i64)) -> !u8-vec
+  (let ((c (tar/tar-hdr-checksum b off)))
+    (u8-vec-set (u8-vec-set (write-oct6 b (fx+ off 153) c 6) (fx+ off 154) 0) (fx+ off 155) 32)))
+
+;; True iff every byte in b[i..n) equals v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; Fill slots v[i..n) with sentinel val to test reused metadata overwriting.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; True iff every slot in v[i..n) equals val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Round sz up to the next multiple of 512 bytes.
+(def- pad512 ((sz i64)) -> i64
+  (let ((r (fxmod sz 512)))
+    (if (fx= r 0) sz (fx+ sz (fx- 512 r)))))
+
+;; Independent reference forbidden-byte predicate for Tar-Slip & link oracle.
+(def- ref-seg-bad-byte? ((b i64)) -> bool
+  (or (fx< b 32) (fx= b 127) (fx= b 92) (fx= b 58)))
+
+;; Segment-by-segment downward-only Tar-Slip & link reference scanner.
+(def- ref-link-scan ((buf &u8-vec) (i i64) (end i64) (seg-s i64)) -> bool
+  (if (fx= i end)
+    (let ((slen (fx- end seg-s)))
+      (cond
+        ((fx= slen 0) nil)
+        ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
+        ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46)) nil)
+        (t t)))
+    (let ((b (u8-vec-ref buf i)))
+      (cond
+        ((ref-seg-bad-byte? b) nil)
+        ((fx= b 47)
+         (let ((slen (fx- i seg-s)))
+           (cond
+             ((fx= slen 0) nil)
+             ((and (fx= slen 1) (fx= (u8-vec-ref buf seg-s) 46)) nil)
+             ((and (fx= slen 2) (fx= (u8-vec-ref buf seg-s) 46) (fx= (u8-vec-ref buf (fx+ seg-s 1)) 46)) nil)
+             (t (ref-link-scan buf (fx+ i 1) end (fx+ i 1))))))
+        (t (ref-link-scan buf (fx+ i 1) end seg-s))))))
+
+;; Reference link/path safety oracle for Fuzz Suite 1.
+(def- ref-link-safe? ((buf &u8-vec) (n i64) (pdepth i64) (_is-sym bool)) -> bool
+  (if (or (fx<= n 0) (fx> n (u8-vec-len buf)) (fx< pdepth 0) (fx> pdepth 1048576))
+    nil
+    (ref-link-scan buf 0 n 0)))
+
+;; Pick an adversarial path byte for Fuzz Suite 1.
+(def- adv-path-byte ((k i64)) -> i64
+  (case (fxmod k 16)
+    (0 97) (1 98) (2 47) (3 46) (4 46) (5 47) (6 99) (7 45)
+    (8 92) (9 58) (10 0) (11 31) (12 32) (13 127) (14 128) (else 255)))
+
+;; Fill b[i..n) with adversarial path bytes from PRNG seed s.
+(def- fill-adv-path ((b !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-adv-path (u8-vec-set b i (adv-path-byte s1)) (fx+ i 1) n s1))))
+
+;; Targeted Tar-Slip & relative-symlink patterns injected on every 4th path-fuzz iteration.
+(def- targeted-path-str ((which i64)) -> str
+  (case (fxmod which 12)
+    (0 "../etc/passwd") (1 "/etc/shadow") (2 "a/../b") (3 "a//b")
+    (4 "..") (5 ".") (6 "a/") (7 "a\\b") (8 "C:foo")
+    (9 "../b") (10 "../../b") (else "a/b/c.txt")))
+
+;; Fuzz Suite 1: 100,000 differential tar-path-safe? + tar-link-safe? iterations.
+(def- fuzz-paths-loop ((rem i64) (s i64) (b !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (pdepth (fxmod s2 5))
+           (is-sym (fx= (fxmod (fx/ s2 5) 2) 1))
+           (targeted (fx= (fxmod rem 4) 0))
+           (pat (if targeted (targeted-path-str (fx/ rem 4)) ""))
+           (plen (if targeted (len pat) (fxmod s1 17)))
+           ((b1 !u8-vec) (if targeted (write-str b 0 pat 0) (fill-adv-path b 0 plen s2)))
+           (ok-p (equal (tar/tar-path-safe? b1 0 plen) (ref-link-safe? b1 plen 0 nil)))
+           (ok-l (equal (tar/tar-link-safe? b1 0 plen pdepth is-sym)
+                        (ref-link-safe? b1 plen pdepth is-sym))))
+      (if (and ok-p ok-l)
+        (fuzz-paths-loop (fx- rem 1) (rng-next s2) b1)
+        (values 1 s2)))))
+
+;; Independent simple byte-by-byte unsigned 512-byte ustar checksum reference.
+(def- ref-hdr-chk-loop ((b &u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 512)
+    acc
+    (let ((v (if (and (fx>= i 148) (fx< i 156)) 32 (u8-vec-ref b i))))
+      (ref-hdr-chk-loop b (fx+ i 1) (fx+ acc v)))))
+
+;; Randomly mutate k bytes of a 512-byte tar header.
+(def- rand-mut-hdr ((b !u8-vec) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (off (fxmod s1 512))
+           (val (fxmod s2 256)))
+      (rand-mut-hdr (u8-vec-set b off val) (fx- k 1) s2))))
+
+;; Pick one of the 8 ustar octal field offsets.
+(def- octal-field-off ((idx i64)) -> i64
+  (case (fxmod idx 8)
+    (0 100) (1 108) (2 116) (3 124) (4 136) (5 148) (6 329) (else 337)))
+
+;; Fuzz Suite 2: 100,000 differential checksum + strict octal / base-256 iterations.
+(def- fuzz-chk-oct-loop ((rem i64) (s i64) (buf !u8-vec) (nm u8-vec) (eb u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (fxmod rem 4))
+           ((b0 !u8-vec) (tar/tar-encode-hdr-into nm 0 5 eb 0 0 eb 0 0 420 10 20 0 100 48 buf 0)))
+      (cond
+        ((fx= kind 0)
+         (let (((b1 !u8-vec) (rand-mut-hdr b0 16 s2)))
+           (if (fx= (tar/tar-hdr-checksum b1 0) (ref-hdr-chk-loop b1 0 0))
+             (fuzz-chk-oct-loop (fx- rem 1) (rng-next s2) b1 nm eb)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((off (fxmod s1 100))
+                (old (u8-vec-ref b0 off))
+                ((b1 !u8-vec) (u8-vec-set b0 off (fxmod (fx+ old (fx+ 1 (fxmod s2 250))) 256)))
+                (rc (tar/tar-validate b1 0 1536 0 8 4096 4096)))
+           (if (fx= rc -4)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b1 nm eb)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((foff (octal-field-off s1))
+                (bad (case (fxmod s2 5) (0 128) (1 56) (2 57) (3 45) (else 255)))
+                ((b1 !u8-vec) (u8-vec-set b0 foff bad))
+                ((b2 !u8-vec) (if (fx= foff 148) b1 (fix-hdr-chk b1 0)))
+                (rc (tar/tar-validate b2 0 1536 0 8 4096 4096)))
+           (if (fx= rc -5)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b2 nm eb)
+             (values 3 s2))))
+        (t
+         (let* (((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 100 32) 101 32))
+                ((b2 !u8-vec) (fix-hdr-chk b1 0))
+                (rc (tar/tar-validate b2 0 1536 0 8 4096 4096)))
+           (if (fx= rc 1536)
+             (fuzz-chk-oct-loop (fx- rem 1) s2 b2 nm eb)
+             (values 4 s2))))))))
+
+;; Check meta + parse-into invariants for Fuzz Suite 3 on caller-borrowed views.
+(def- archive-invariants-ok? ((b &u8-vec) (start i64) (end i64) (fl i64)
+                              (m1 &i64-vec) (p1 &i64-vec)) -> bool
+  (let* ((rc (tar/tar-meta-rc m1))
+         (vp (tar/tar-valid? b start end fl 8 4096 4096))
+         (rc-ok (or (and (fx>= rc -13) (fx<= rc -1))
+                    (and (fx>= rc 1024) (fx<= rc (fx- end start)) (fx= (fxmod rc 512) 0))))
+         (vp-ok (equal vp (fx>= rc 0)))
+         (clean-ok (if (fx< rc 0)
+                     (and (all-i64-eq? m1 1 8 -1) (fx= (i64-vec-ref p1 0) rc) (all-i64-eq? p1 1 8 -1))
+                     (and (fx= (i64-vec-ref p1 0) rc) (fx= (i64-vec-ref m1 1) rc)
+                          (fx= (i64-vec-ref m1 2) (i64-vec-ref p1 2))))))
+    (and rc-ok vp-ok clean-ok)))
+
+;; Fuzz Suite 3: 100,000 malformed archive + targeted anti-CVE + reused-buffer hygiene iterations.
+(def- fuzz-archive-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec) (pout !i64-vec)
+                         (nm u8-vec) (eb u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           ((b0 !u8-vec) (tar/tar-encode-hdr-into nm 0 5 eb 0 0 eb 0 0 420 0 0 5 100 48 buf 0))
+           ((b1 !u8-vec) (tar/tar-encode-eof-into (fill-u8 (write-str b0 512 "hello" 0) 517 507 0) 1024))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* ((off (fxmod s1 2048))
+                ((b2 !u8-vec) (u8-vec-set b1 off (fxmod s2 256)))
+                (fl (fx- (fxmod (fx/ s2 256) 18) 1))
+                ((m1 !i64-vec) (tar/tar-validate-into b2 0 2048 fl 8 4096 4096 (dirty-i64 meta 0 8 999)))
+                ((p1 !i64-vec) (tar/tar-parse-into b2 0 2048 fl 8 4096 4096 (dirty-i64 pout 0 56 888))))
+           (if (archive-invariants-ok? b2 0 2048 fl m1 p1)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 m1 p1 nm eb)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((tlen (fxmod s1 1537))
+                (fl (fxmod s2 16))
+                ((m1 !i64-vec) (tar/tar-validate-into b1 0 tlen fl 8 4096 4096 (dirty-i64 meta 0 8 999)))
+                ((p1 !i64-vec) (tar/tar-parse-into b1 0 tlen fl 8 4096 4096 (dirty-i64 pout 0 56 888))))
+           (if (archive-invariants-ok? b1 0 tlen fl m1 p1)
+             (fuzz-archive-loop (fx- rem 1) s2 b1 m1 p1 nm eb)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((bad-tf (case (fxmod s1 6) (0 51) (1 52) (2 54) (3 103) (4 76) (else 75)))
+                ((b2 !u8-vec) (fix-hdr-chk (u8-vec-set b1 156 bad-tf) 0)))
+           (if (fx= (tar/tar-validate b2 0 2048 15 8 4096 4096) -6)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 3 s2))))
+        ((fx= kind 3)
+         (let* ((suid (case (fxmod s1 3) (0 52) (1 50) (else 49)))
+                ((b2 !u8-vec) (fix-hdr-chk (u8-vec-set b1 103 suid) 0)))
+           (if (fx= (tar/tar-validate b2 0 2048 15 8 4096 4096) -13)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 4 s2))))
+        ((fx= kind 4)
+         (let* ((poff (fx+ 517 (fxmod s1 507)))
+                ((b2 !u8-vec) (u8-vec-set b1 poff (fx+ 1 (fxmod s2 255)))))
+           (if (fx= (tar/tar-validate b2 0 2048 0 8 4096 4096) -12)
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 5 s2))))
+        ((fx= kind 5)
+         (let* (((b2 !u8-vec) (fix-hdr-chk (u8-vec-set (write-str b1 257 "ustar  " 0) 264 0) 0)))
+           (if (and (fx= (tar/tar-validate b2 0 2048 0 8 4096 4096) -3)
+                    (fx= (tar/tar-validate b2 0 2048 4 8 4096 4096) 2048))
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 6 s2))))
+        ((fx= kind 6)
+         (let* (((b2 !u8-vec) (u8-vec-set (fill-u8 b1 0 1024 0) 1024 65)))
+           (if (and (fx= (tar/tar-validate b2 0 1536 0 8 4096 4096) -12)
+                    (fx= (tar/tar-validate b2 0 1536 8 8 4096 4096) 1024))
+             (fuzz-archive-loop (fx- rem 1) s2 b2 meta pout nm eb)
+             (values 7 s2))))
+        (t
+         (let ((cap (fxmod s1 5)))
+           (if (fx= (tar/tar-validate b1 0 2048 0 8 cap 4096) -11)
+             (fuzz-archive-loop (fx- rem 1) s2 b1 meta pout nm eb)
+             (values 8 s2))))))))
+
+;; Compute total byte size of a single-entry PAX archive with psz PAX bytes and pay-len payload bytes.
+(def- pax-buf-total ((psz i64) (pay-len i64)) -> i64
+  (fx+ (fx+ (fx+ 512 (pad512 psz)) (fx+ 512 (pad512 pay-len))) 1024))
+
+;; Build a PAX archive into reusable 3072-byte buffer `buf`.
+(def- build-pax-buf ((buf !u8-vec) (pax-rec str) (ename str) (tflag i64) (lnk str)
+                     (usz i64) (pay-len i64)) -> !u8-vec
+  (let* ((psz (len pax-rec))
+         (ppad (pad512 psz))
+         (dpad (pad512 pay-len))
+         (eoff (fx+ 512 ppad))
+         (tot (pax-buf-total psz pay-len))
+         (eb (u8-vec-make 0 0))
+         ((b0 !u8-vec) (fill-u8 buf 0 tot 0))
+         ((b1 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str "pax/x0") 0 6 eb 0 0 eb 0 0
+                                                420 0 0 psz 0 120 b0 0))
+         ((b2 !u8-vec) (write-str b1 512 pax-rec 0))
+         ((b3 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str ename) 0 (len ename) eb 0 0
+                                                (u8-from-str lnk) 0 (len lnk)
+                                                420 0 0 usz 100 tflag b2 eoff))
+         ((b4 !u8-vec) (fill-u8 b3 (fx+ eoff 512) pay-len 65)))
+    (tar/tar-encode-eof-into b4 (fx+ (fx+ eoff 512) dpad))))
+
+;; Fuzz Suite 4: 100,000 PAX 'x' extended header grammar & anti-smuggling iterations.
+(def- fuzz-pax-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* ((rec (if (fx= (fxmod s1 2) 0)
+                       "16 path=x/y.txt\n10 size=5\n16 mtime=1234.5\n"
+                       "12 path=a/b\n10 size=3\n12 mtime=99\n"))
+                (plen (if (fx= (fxmod s1 2) 0) 5 3))
+                (tot (pax-buf-total (len rec) plen))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" plen plen)))
+           (if (and (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) tot)
+                    (fx= (tar/tar-validate b1 0 tot 0 8 4096 4096) -6))
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 1 s1))))
+        ((fx= kind 1)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "015 path=a.txt\n") (1 "99 path=a.txt\n")
+                       (2 "12 path=a/bX") (else "10 noequals\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 2 s1))))
+        ((fx= kind 2)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "8 uid=0\n") (1 "13 mode=4755\n")
+                       (2 "13 uname=root\n") (else "20 SCHILY.xattr.a=1\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 3 s1))))
+        ((fx= kind 3)
+         (let* ((rec (case (fxmod s1 4)
+                       (0 "13 path=../e\n") (1 "14 path=/etc/p\n")
+                       (2 "12 path=a\\b\n") (else "12 path=a.t\n12 path=b.t\n")))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 4 s1))))
+        ((fx= kind 4)
+         (let* ((rec "20 linkpath=../../e\n")
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "a/l" 50 "ok" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 3 8 4096 4096) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 5 s1))))
+        ((fx= kind 5)
+         (if (fx= (fxmod s1 2) 0)
+           (let* ((rec "17 linkpath=../b\n")
+                  (tot (pax-buf-total (len rec) 0))
+                  ((b1 !u8-vec) (build-pax-buf buf rec "a/l" 50 "ok" 0 0)))
+             (if (fx= (tar/tar-validate b1 0 tot 3 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b1)
+               (values 6 s1)))
+           (let* ((rec "12 size=512\n")
+                  (tot (pax-buf-total (len rec) 512))
+                  ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 512)))
+             (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b1)
+               (values 6 s1)))))
+        ((fx= kind 6)
+         (if (fx= (fxmod s1 2) 0)
+           (let* ((rec "14 linkpath=a\n")
+                  (tot (pax-buf-total (len rec) 0))
+                  ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+             (if (fx= (tar/tar-validate b1 0 tot 2 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b1)
+               (values 7 s1)))
+           (let* ((eb (u8-vec-make 0 0))
+                  ((b0 !u8-vec) (fill-u8 buf 0 2048 0))
+                  ((b1 !u8-vec) (tar/tar-encode-hdr-into (u8-from-str "pax/x") 0 5 eb 0 0 eb 0 0
+                                                         420 0 0 12 0 120 b0 0))
+                  ((b2 !u8-vec) (tar/tar-encode-eof-into (write-str b1 512 "12 path=a.t\n" 0) 1024)))
+             (if (fx= (tar/tar-validate b2 0 2048 2 8 4096 4096) -9)
+               (fuzz-pax-loop (fx- rem 1) s1 b2)
+               (values 8 s1)))))
+        (t
+         (let* ((rec (if (fx= (fxmod s1 2) 0)
+                       "19 size=8589934592\n"
+                       "28 size=1152921504606846975\n"))
+                (tot (pax-buf-total (len rec) 0))
+                ((b1 !u8-vec) (build-pax-buf buf rec "pax/f0" 48 "" 0 0)))
+           (if (fx= (tar/tar-validate b1 0 tot 2 8 1152921504606846975 1152921504606846975) -9)
+             (fuzz-pax-loop (fx- rem 1) s1 b1)
+             (values 9 s1))))))))
+
+;; Fuzz Suite 5: 100,000 multi-entry encode -> validate -> index round-trip & -14 untouched dst.
+(def- fuzz-enc-rt-loop ((rem i64) (s i64) (buf !u8-vec) (canary !u8-vec) (pout !i64-vec)
+                        (eb u8-vec) (dnm u8-vec) (fnm u8-vec) (pfx u8-vec)
+                        (lnm u8-vec) (ltgt u8-vec) (badnm u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (mode1 (fxmod s1 512))
+           (mode2 (fxmod s2 512))
+           (fsz (fxmod (fx/ s1 512) 513))
+           (fpad (pad512 fsz))
+           (mtime1 (fxmod s1 1000000))
+           (mtime2 (fxmod s2 1000000))
+           (off2 (fx+ 512 (fx+ 512 fpad)))
+           (eof-off (fx+ off2 512))
+           (tot (fx+ eof-off 1024))
+           (c0 (tar/tar-encode-hdr-check dnm 0 4 eb 0 0 eb 0 0 mode1 1 2 0 mtime1 53 4096 0))
+           (c1 (tar/tar-encode-hdr-check fnm 0 5 pfx 0 3 eb 0 0 mode2 3 4 fsz mtime2 48 4096 512))
+           (c2 (tar/tar-encode-hdr-check lnm 0 5 eb 0 0 ltgt 0 4 511 0 0 0 77 50 4096 off2))
+           (ce (tar/tar-encode-eof-check 4096 eof-off)))
+      (if (not (and (fx= c0 512) (fx= c1 512) (fx= c2 512) (fx= ce 1024)))
+        (values 1 s2)
+        (let* (((b0 !u8-vec) (tar/tar-encode-hdr-into dnm 0 4 eb 0 0 eb 0 0 mode1 1 2 0 mtime1 53 buf 0))
+               ((b1 !u8-vec) (tar/tar-encode-hdr-into fnm 0 5 pfx 0 3 eb 0 0 mode2 3 4 fsz mtime2 48 b0 512))
+               ((b2 !u8-vec) (fill-u8 (fill-u8 b1 1024 fsz 88) (fx+ 1024 fsz) (fx- fpad fsz) 0))
+               ((b3 !u8-vec) (tar/tar-encode-hdr-into lnm 0 5 eb 0 0 ltgt 0 4 511 0 0 0 77 50 b2 off2))
+               ((b4 !u8-vec) (tar/tar-encode-eof-into b3 eof-off))
+               ((p1 !i64-vec) (tar/tar-parse-into b4 0 tot 1 8 4096 4096 pout))
+               (rt-ok (and (fx= (i64-vec-ref p1 0) tot) (fx= (i64-vec-ref p1 2) 3)
+                           (fx= (i64-vec-ref p1 3) fsz) (fx= (i64-vec-ref p1 4) 1)
+                           (fx= (i64-vec-ref p1 5) 1) (fx= (i64-vec-ref p1 8) 0)
+                           (fx= (i64-vec-ref p1 11) 53) (fx= (i64-vec-ref p1 12) mode1)
+                           (fx= (i64-vec-ref p1 14) 512) (fx= (i64-vec-ref p1 15) 1024)
+                           (fx= (i64-vec-ref p1 16) fsz) (fx= (i64-vec-ref p1 18) mode2)
+                           (fx= (i64-vec-ref p1 20) off2) (fx= (i64-vec-ref p1 23) 50)))
+               (neg-case (fxmod rem 4))
+               (neg-chk (cond
+                          ((fx= neg-case 0)
+                           (tar/tar-encode-hdr-check badnm 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 512 0))
+                          ((fx= neg-case 1)
+                           (tar/tar-encode-hdr-check fnm 0 5 eb 0 0 eb 0 0 (fx+ 512 mode1) 0 0 0 0 48 512 0))
+                          ((fx= neg-case 2)
+                           (tar/tar-encode-hdr-check dnm 0 4 eb 0 0 eb 0 0 420 0 0 1 0 53 512 0))
+                          (t (tar/tar-encode-eof-check 512 0))))
+               ((can1 !u8-vec) (cond
+                                 ((fx= neg-case 0)
+                                  (tar/tar-encode-hdr-into badnm 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 canary 0))
+                                 ((fx= neg-case 1)
+                                  (tar/tar-encode-hdr-into fnm 0 5 eb 0 0 eb 0 0 (fx+ 512 mode1) 0 0 0 0 48 canary 0))
+                                 ((fx= neg-case 2)
+                                  (tar/tar-encode-hdr-into dnm 0 4 eb 0 0 eb 0 0 420 0 0 1 0 53 canary 0))
+                                 (t (tar/tar-encode-eof-into canary 0))))
+               (neg-ok (and (fx= neg-chk -14) (all-u8-eq? can1 0 512 165))))
+          (if (and rt-ok neg-ok)
+            (fuzz-enc-rt-loop (fx- rem 1) s2 b4 can1 p1 eb dnm fnm pfx lnm ltgt badnm)
+            (values 2 s2)))))))
+
+;; Execute all 5 fuzz suites totaling >= `total-iters` iterations (default 500,000).
+(def- run-fuzz-suite ((total-iters i64) (quiet bool)) -> i64 !io
+  (let* ((per (fx/ (fx+ total-iters 4) 5))
+         (actual (fx* per 5))
+         (eb (u8-vec-make 0 0))
+         (nm (u8-from-str "a.txt")))
+    (bind ((e1 i64) (s1 i64)) (fuzz-paths-loop per 1337421 (u8-vec-make 32 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] fuzz suite 1 (paths/links) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-chk-oct-loop per s1 (u8-vec-make 1536 0) nm eb)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] fuzz suite 2 (checksum/octal) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-archive-loop per s2 (u8-vec-make 2048 0) (tar/tar-meta-new) (i64-vec-make 56 -1) nm eb)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] fuzz suite 3 (archive/hygiene) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-pax-loop per s3 (u8-vec-make 3072 0))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] fuzz suite 4 (PAX grammar) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (_s5 i64))
+                      (fuzz-enc-rt-loop per s4 (u8-vec-make 4096 0) (u8-vec-make 512 165) (i64-vec-make 56 -1)
+                                        eb (u8-from-str "pkg/") nm (u8-from-str "pkg")
+                                        (u8-from-str "pkg/l") (u8-from-str "subb") (u8-from-str "../x"))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] fuzz suite 5 (encode roundtrip) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not quiet)
+                            (print (cat "[PASS] differential/property fuzzer: " (str actual)
+                                        " iterations (5 x " (str per) "), 0 violations"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

@@ -1,0 +1,581 @@
+#!/usr/bin/env alien-run
+;;; zip_checked runtime checks for bench/verify/run-mutants.aln.
+(import zip_checked :as zip)
+
+;; Park-Miller MINSTD PRNG (full period 2^31-2, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let ((x (fxmod (fx* s 48271) 2147483647)))
+    (if (fx<= x 0) 1 x)))
+
+;; Fill k bytes of b starting at o with value v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Write ASCII string s into b starting at offset o.
+(def- write-str ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (write-str (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+;; Convert string s to an owned u8-vec.
+(def- u8-from-str ((s str)) -> u8-vec
+  (write-str (u8-vec-make (len s) 0) 0 s 0))
+
+;; Write a 16-bit little-endian integer v into b[o..o+2).
+(def- w-u16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+;; Write a 32-bit little-endian integer v into b[o..o+4).
+(def- w-u32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (w-u16 (w-u16 b o (fxand v 65535)) (fx+ o 2) (fxand (fxshr v 16) 65535)))
+
+;; Write a 64-bit little-endian integer (lo, hi) into b[o..o+8).
+(def- w-u64 ((b !u8-vec) (o i64) (lo i64) (hi i64)) -> !u8-vec
+  (w-u32 (w-u32 b o lo) (fx+ o 4) hi))
+
+;; True iff every byte in b[i..n) equals v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; True iff slices a[ao..ao+n) and b[bo..bo+n) are byte-identical.
+(def- slice-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (slice-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1)))))
+
+;; Fill slots v[i..n) with sentinel val to test reused metadata overwriting.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; True iff every slot in v[i..n) equals val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Fill k bytes of b starting at o with pseudo-random bytes from PRNG seed s.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxmod s1 256)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Write a 30-byte LFH header at b[o..o+30).
+(def- put-lfh ((b !u8-vec) (o i64) (gpbf i64) (meth i64) (crc i64) (comp i64)
+               (uncomp i64) (nlen i64) (exlen i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w-u16 (w-u32 b o 67324752) (fx+ o 4) 20))
+         ((b1 !u8-vec) (w-u16 (w-u16 b0 (fx+ o 6) gpbf) (fx+ o 8) meth))
+         ((b2 !u8-vec) (w-u16 (w-u16 b1 (fx+ o 10) 0) (fx+ o 12) 33))
+         ((b3 !u8-vec) (w-u32 (w-u32 b2 (fx+ o 14) crc) (fx+ o 18) comp)))
+    (w-u16 (w-u16 (w-u32 b3 (fx+ o 22) uncomp) (fx+ o 26) nlen) (fx+ o 28) exlen)))
+
+;; Write a 46-byte CD header at b[o..o+46).
+(def- put-cd ((b !u8-vec) (o i64) (vm i64) (gpbf i64) (meth i64) (crc i64) (comp i64)
+              (uncomp i64) (nlen i64) (exlen i64) (disk i64) (eattr i64) (loff i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w-u16 (w-u16 (w-u32 b o 33639248) (fx+ o 4) vm) (fx+ o 6) 20))
+         ((b1 !u8-vec) (w-u16 (w-u16 b0 (fx+ o 8) gpbf) (fx+ o 10) meth))
+         ((b2 !u8-vec) (w-u16 (w-u16 b1 (fx+ o 12) 0) (fx+ o 14) 33))
+         ((b3 !u8-vec) (w-u32 (w-u32 b2 (fx+ o 16) crc) (fx+ o 20) comp))
+         ((b4 !u8-vec) (w-u16 (w-u32 b3 (fx+ o 24) uncomp) (fx+ o 28) nlen))
+         ((b5 !u8-vec) (w-u16 (w-u16 (w-u16 b4 (fx+ o 30) exlen) (fx+ o 32) 0) (fx+ o 34) disk)))
+    (w-u32 (w-u32 (w-u16 b5 (fx+ o 36) 0) (fx+ o 38) eattr) (fx+ o 42) loff)))
+
+;; Write a 22-byte EOCD record at b[o..o+22).
+(def- put-eocd ((b !u8-vec) (o i64) (disk i64) (cd-disk i64) (dent i64) (tent i64)
+                (cd-sz i64) (cd-off i64) (clen i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w-u16 (w-u16 (w-u32 b o 101010256) (fx+ o 4) disk) (fx+ o 6) cd-disk))
+         ((b1 !u8-vec) (w-u16 (w-u16 b0 (fx+ o 8) dent) (fx+ o 10) tent)))
+    (w-u16 (w-u32 (w-u32 b1 (fx+ o 12) cd-sz) (fx+ o 16) cd-off) (fx+ o 20) clen)))
+
+;; Independent reference forbidden-byte predicate for Zip-Slip path oracle.
+(def- ref-path-bad-byte? ((b i64)) -> bool
+  (or (fx< b 32) (fx= b 127) (fx= b 92) (fx= b 58)))
+
+;; True iff path segment buf[s..e) is non-empty and neither "." nor "..".
+(def- ref-seg-ok? ((buf &u8-vec) (s i64) (e i64)) -> bool
+  (let ((n (fx- e s)))
+    (cond
+      ((fx<= n 0) nil)
+      ((and (fx= n 1) (fx= (u8-vec-ref buf s) 46)) nil)
+      ((and (fx= n 2) (fx= (u8-vec-ref buf s) 46) (fx= (u8-vec-ref buf (fx+ s 1)) 46)) nil)
+      (t t))))
+
+;; Reference segment-by-segment Zip-Slip path scanner.
+(def- ref-path-scan ((buf &u8-vec) (i i64) (end i64) (seg-s i64)) -> bool
+  (if (fx= i end)
+    (ref-seg-ok? buf seg-s end)
+    (let ((b (u8-vec-ref buf i)))
+      (cond
+        ((ref-path-bad-byte? b) nil)
+        ((fx= b 47)
+         (if (ref-seg-ok? buf seg-s i)
+           (ref-path-scan buf (fx+ i 1) end (fx+ i 1))
+           nil))
+        (t (ref-path-scan buf (fx+ i 1) end seg-s))))))
+
+;; Independent Zip-Slip path safety oracle for Fuzz Suite 1.
+(def- ref-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
+  (cond
+    ((or (fx<= plen 0) (fx> plen 4096) (fx< pos 0) (fx> (fx+ pos plen) (u8-vec-len buf))) nil)
+    ((and (fx> plen 1) (fx= (u8-vec-ref buf (fx+ pos (fx- plen 1))) 47))
+     (ref-path-scan buf pos (fx+ pos (fx- plen 1)) pos))
+    (t (ref-path-scan buf pos (fx+ pos plen) pos))))
+
+;; Pick an adversarial path byte for Fuzz Suite 1.
+(def- adv-path-byte ((k i64)) -> i64
+  (case (fxmod k 16)
+    (0 97) (1 98) (2 47) (3 46) (4 46) (5 47) (6 99) (7 45)
+    (8 92) (9 58) (10 0) (11 31) (12 32) (13 127) (14 128) (else 255)))
+
+;; Fill k bytes of b starting at o with adversarial path bytes from PRNG seed s.
+(def- fill-adv-path ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-adv-path (u8-vec-set b o (adv-path-byte s1)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Targeted Zip-Slip patterns injected on every 4th path-fuzz iteration.
+(def- targeted-path-str ((which i64)) -> str
+  (case (fxmod which 16)
+    (0 "../etc/passwd") (1 "/etc/shadow") (2 "a/../b") (3 "a//b")
+    (4 "..") (5 ".") (6 "/") (7 "a/..")
+    (8 "a/.") (9 "a\\b") (10 "C:foo") (11 "dir/")
+    (12 "a..b/c.txt") (13 ".../ok") (14 ".hidden/f") (else "a/b/c.txt")))
+
+;; Fuzz Suite 1: 100,000 differential zip-path-safe? iterations.
+(def- fuzz-paths-loop ((rem i64) (s i64) (b !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (targeted (fx= (fxmod rem 4) 0))
+           (pat (if targeted (targeted-path-str (fx/ rem 4)) ""))
+           (plen (if targeted (len pat) (fxmod s1 19)))
+           (pos (fxmod s2 5))
+           ((b1 !u8-vec) (if targeted (write-str b pos pat 0) (fill-adv-path b pos plen s2)))
+           (got (zip/zip-path-safe? b1 pos plen))
+           (exp (ref-path-safe? b1 pos plen)))
+      (if (equal got exp)
+        (fuzz-paths-loop (fx- rem 1) (rng-next s2) b1)
+        (values 1 s2)))))
+
+;; Independent bit-by-bit IEEE 802.3 CRC-32 reference oracle.
+(def- ref-crc-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let ((nc (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
+      (ref-crc-bits nc (fx- k 1)))))
+
+;; Inner byte loop for bit-by-bit IEEE 802.3 CRC-32 reference oracle.
+(def- ref-crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    (fxxor c 4294967295)
+    (ref-crc32-loop buf (fx+ i 1) end (ref-crc-bits (fxxor c (u8-vec-ref buf i)) 8))))
+
+;; Reference IEEE 802.3 CRC-32 over buf[pos..pos+n), returning -1 on out-of-bounds span.
+(def- ref-crc32 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-crc32-loop buf pos (fx+ pos n) 4294967295)))
+
+;; Fuzz Suite 2: 100,000 differential zip-crc32 + entry-header hygiene iterations.
+(def- fuzz-crc-entry-loop ((rem i64) (s i64) (buf !u8-vec) (arch !u8-vec) (meta !i64-vec)
+                           (nm u8-vec) (vec9 u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (fxmod rem 4)))
+      (cond
+        ((fx= kind 0)
+         (let* ((pos (fxmod s1 5))
+                (n (fxmod s2 25))
+                ((b1 !u8-vec) (fill-rand-u8 buf pos n s2))
+                (got (zip/zip-crc32 b1 pos n))
+                (exp (ref-crc32 b1 pos n)))
+           (if (and (fx= got exp) (fx= (zip/zip-crc32 vec9 0 9) 3421780262))
+             (fuzz-crc-entry-loop (fx- rem 1) (rng-next s2) b1 arch meta nm vec9)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((bad-pos (if (fx= (fxmod s1 2) 0) -1 40))
+                (bad-len (if (fx= (fxmod s2 2) 0) -1 41)))
+           (if (and (fx= (zip/zip-crc32 buf bad-pos 1) -1)
+                    (fx= (zip/zip-crc32 buf 0 bad-len) -1))
+             (fuzz-crc-entry-loop (fx- rem 1) s2 buf arch meta nm vec9)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((dlen (fxmod s1 17))
+                ((b1 !u8-vec) (fill-rand-u8 buf 0 dlen s2))
+                (crc (zip/zip-crc32 b1 0 dlen))
+                (tot (zip/zip-single-file-archive-size 5 dlen))
+                (cd-off (fx+ 35 dlen))
+                (cd-end (fx+ cd-off 51))
+                ((a1 !u8-vec) (zip/zip-encode-single-file-archive-into nm 0 5 b1 0 dlen crc arch 0))
+                ((m1 !i64-vec) (zip/zip-validate-entry-header-into a1 0 tot cd-off cd-end cd-off 8 100
+                                                                   (dirty-i64 meta 0 10 777)))
+                (ok (and (fx= (i64-vec-ref m1 0) cd-end) (fx= (i64-vec-ref m1 1) 0)
+                         (fx= (i64-vec-ref m1 2) cd-off) (fx= (i64-vec-ref m1 3) 35)
+                         (fx= (i64-vec-ref m1 4) dlen) (fx= (i64-vec-ref m1 5) dlen)
+                         (fx= (i64-vec-ref m1 6) crc) (fx= (i64-vec-ref m1 7) 0)
+                         (fx= (i64-vec-ref m1 9) 5))))
+           (if ok
+             (fuzz-crc-entry-loop (fx- rem 1) (rng-next s2) b1 a1 m1 nm vec9)
+             (values 3 s2))))
+        (t
+         (let* ((tot (zip/zip-single-file-archive-size 5 4))
+                ((a1 !u8-vec) (zip/zip-encode-single-file-archive-into nm 0 5 vec9 0 4 -1 arch 0))
+                (moff (fxmod s1 tot))
+                ((a2 !u8-vec) (u8-vec-set a1 moff (fxxor (u8-vec-ref a1 moff) (fx+ 1 (fxmod s2 255)))))
+                ((m1 !i64-vec) (zip/zip-validate-entry-header-into a2 0 tot 39 90 39 0 100
+                                                                   (dirty-i64 meta 0 10 888)))
+                (rc (zip/zip-meta-rc m1))
+                (ok (if (fx< rc 0)
+                      (and (fx>= rc -13) (fx<= rc -1) (all-i64-eq? m1 1 10 -1))
+                      (fx= rc 90))))
+           (if ok
+             (fuzz-crc-entry-loop (fx- rem 1) s2 buf a2 m1 nm vec9)
+             (values 4 s2))))))))
+
+;; Assert archive validator invariants and reused dirty meta-vec hygiene.
+(def- archive-hygiene-ok? ((b &u8-vec) (start i64) (end i64) (fl i64) (m1 &i64-vec)) -> bool
+  (let* ((span (fx- end start))
+         (rc (zip/zip-meta-rc m1))
+         (rc2 (zip/zip-validate-archive b start end fl 16 4096 100))
+         (vp (zip/zip-valid? b start end fl 16 4096 100))
+         (rc-ok (or (and (fx>= rc -13) (fx<= rc -1)) (fx= rc span)))
+         (clean-ok (if (fx< rc 0)
+                     (all-i64-eq? m1 1 10 -1)
+                     (and (fx= (i64-vec-ref m1 0) span) (fx>= (i64-vec-ref m1 1) 0)))))
+    (and rc-ok (fx= rc rc2) (equal vp (fx>= rc 0)) clean-ok)))
+
+;; Fuzz Suite 3: 100,000 malformed archive mutations, error codes -1..-10 & dirty meta hygiene.
+(def- fuzz-archive-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)
+                         (nm u8-vec) (dat u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (tot 112)
+           ((a0 !u8-vec) (zip/zip-encode-single-file-archive-into nm 0 5 dat 0 4 -1 buf 0))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* ((off (fxmod s1 tot))
+                ((a1 !u8-vec) (u8-vec-set a0 off (fxmod s2 256)))
+                (fl (fx- (fxmod (fx/ s2 256) 34) 1))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into a1 0 tot fl 16 4096 100
+                                                              (dirty-i64 meta 0 10 999))))
+           (if (archive-hygiene-ok? a1 0 tot fl m1)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 m1 nm dat)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((tlen (fxmod s1 (fx+ tot 1)))
+                (fl (fxmod s2 32))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into a0 0 tlen fl 16 4096 100
+                                                              (dirty-i64 meta 0 10 999))))
+           (if (archive-hygiene-ok? a0 0 tlen fl m1)
+             (fuzz-archive-loop (fx- rem 1) s2 a0 m1 nm dat)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* (((a1 !u8-vec) (u8-vec-set a0 tot (fxmod s1 256)))
+                (r1 (zip/zip-validate-archive a1 0 (fx+ tot 1) 0 16 4096 100))
+                ((a2 !u8-vec) (w-u16 a1 (fx+ 90 4) 1))
+                (r2 (zip/zip-validate-archive a2 0 tot 0 16 4096 100)))
+           (if (and (fx= r1 -2) (fx= r2 -2))
+             (fuzz-archive-loop (fx- rem 1) s2 a2 meta nm dat)
+             (values 3 s2))))
+        ((fx= kind 3)
+         (let* (((a1 !u8-vec) (if (fx= (fxmod s1 2) 0) (u8-vec-set a0 39 0) (w-u16 a0 (fx+ 39 34) 1)))
+                (rc (zip/zip-validate-archive a1 0 tot 0 16 4096 100)))
+           (if (fx= rc -5)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 meta nm dat)
+             (values 4 s2))))
+        ((fx= kind 4)
+         (let* (((a1 !u8-vec) (if (fx= (fxmod s1 2) 0) (u8-vec-set a0 0 0) (w-u16 a0 26 500)))
+                (rc (zip/zip-validate-archive a1 0 tot 0 16 4096 100)))
+           (if (fx= rc -6)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 meta nm dat)
+             (values 5 s2))))
+        ((fx= kind 5)
+         (let* (((a1 !u8-vec) (case (fxmod s1 4)
+                                (0 (u8-vec-set a0 30 122))
+                                (1 (w-u32 a0 14 (fxxor (zip/zip-crc32 dat 0 4) 1)))
+                                (2 (w-u16 a0 8 8))
+                                (else (w-u32 a0 18 3))))
+                (rc (zip/zip-validate-archive a1 0 tot 0 16 4096 100)))
+           (if (fx= rc -7)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 meta nm dat)
+             (values 6 s2))))
+        ((fx= kind 6)
+         (let* ((sub (fxmod s1 4))
+                ((a1 !u8-vec) (case sub
+                                (0 (w-u16 (w-u16 a0 6 1) (fx+ 39 8) 1))
+                                (1 (w-u16 (w-u16 a0 6 64) (fx+ 39 8) 64))
+                                (2 (w-u16 (w-u16 a0 8 12) (fx+ 39 10) 12))
+                                (else (w-u32 (w-u32 a0 22 5) (fx+ 39 24) 5))))
+                (exp (if (fx< sub 2) -8 -9))
+                (rc (zip/zip-validate-archive a1 0 tot 31 16 4096 100)))
+           (if (fx= rc exp)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 meta nm dat)
+             (values 7 s2))))
+        (t
+         (let* ((bad (case (fxmod s1 4) (0 "../ab") (1 "/abcd") (2 "a\\bcd") (else "dir1/")))
+                ((a1 !u8-vec) (write-str (write-str a0 30 bad 0) (fx+ 39 46) bad 0))
+                (rc (zip/zip-validate-archive a1 0 tot 0 16 4096 100)))
+           (if (fx= rc -10)
+             (fuzz-archive-loop (fx- rem 1) s2 a1 meta nm dat)
+             (values 8 s2))))))))
+
+;; Build a minimal valid 1-entry ZIP64 archive (224 bytes) in reusable buffer `b`.
+(def- build-z64-buf ((b !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b 0 224 0))
+         ((b1 !u8-vec) (put-lfh b0 0 0 0 0 4294967295 4294967295 1 20))
+         ((b2 !u8-vec) (u8-vec-set b1 30 97))
+         ((b3 !u8-vec) (w-u16 (w-u16 b2 31 1) 33 16))
+         ((b4 !u8-vec) (put-cd b3 51 788 0 0 0 4294967295 4294967295 1 28 0 2175008768 4294967295))
+         ((b5 !u8-vec) (w-u16 (w-u16 (u8-vec-set b4 97 97) 98 1) 100 24))
+         ((b6 !u8-vec) (w-u64 (w-u32 b5 126 101075792) 130 44 0))
+         ((b7 !u8-vec) (w-u16 (w-u16 b6 138 45) 140 45))
+         ((b8 !u8-vec) (w-u64 (w-u64 b7 150 1 0) 158 1 0))
+         ((b9 !u8-vec) (w-u64 (w-u64 b8 166 75 0) 174 51 0))
+         ((ba !u8-vec) (w-u32 (w-u64 (w-u32 (w-u32 b9 182 117853008) 186 0) 190 126 0) 198 1)))
+    (put-eocd ba 202 0 0 65535 65535 4294967295 4294967295 0)))
+
+;; Build a 1-entry archive with configurable preamble, gpbf, method, comp, uncomp, ext-attr, and optional DD.
+(def- build-corner-zip ((b !u8-vec) (pre i64) (gpbf i64) (meth i64) (comp i64) (uncomp i64)
+                        (eattr i64) (dd-sz i64) (dd-crc i64)) -> !u8-vec
+  (let* ((lfh-sz (fx+ (fx+ 31 comp) dd-sz))
+         (cd-off (fx+ pre lfh-sz))
+         (eocd-off (fx+ cd-off 47))
+         ((b0 !u8-vec) (fill-u8 b 0 (fx+ eocd-off 22) 0))
+         ((b1 !u8-vec) (fill-u8 b0 0 pre 100))
+         ((b2 !u8-vec) (u8-vec-set (put-lfh b1 pre gpbf meth 0 comp uncomp 1 0) (fx+ pre 30) 97))
+         ((b3 !u8-vec)
+           (cond
+             ((fx= dd-sz 16)
+              (w-u32 (w-u32 (w-u32 (w-u32 b2 (fx+ (fx+ pre 31) comp) 134695760)
+                                   (fx+ (fx+ pre 35) comp) dd-crc)
+                            (fx+ (fx+ pre 39) comp) comp)
+                     (fx+ (fx+ pre 43) comp) uncomp))
+             ((fx= dd-sz 12)
+              (w-u32 (w-u32 (w-u32 b2 (fx+ (fx+ pre 31) comp) dd-crc)
+                            (fx+ (fx+ pre 35) comp) comp)
+                     (fx+ (fx+ pre 39) comp) uncomp))
+             (t b2)))
+         ((b4 !u8-vec) (u8-vec-set (put-cd b3 cd-off 788 gpbf meth 0 comp uncomp 1 0 0 eattr pre)
+                                   (fx+ cd-off 46) 97)))
+    (put-eocd b4 eocd-off 0 0 1 1 47 cd-off 0)))
+
+;; Build a 2-entry archive (overlapping at LFH 0 when overlap=t, or distinct LFH 0 & 31 when nil).
+(def- build-two-zip ((b !u8-vec) (overlap bool)) -> !u8-vec
+  (if overlap
+    (let* (((b0 !u8-vec) (fill-u8 b 0 147 0))
+           ((b1 !u8-vec) (u8-vec-set (put-lfh b0 0 0 0 0 0 0 1 0) 30 97))
+           ((b2 !u8-vec) (u8-vec-set (put-cd b1 31 788 0 0 0 0 0 1 0 0 2175008768 0) 77 97))
+           ((b3 !u8-vec) (u8-vec-set (put-cd b2 78 788 0 0 0 0 0 1 0 0 2175008768 0) 124 97)))
+      (put-eocd b3 125 0 0 2 2 94 31 0))
+    (let* (((b0 !u8-vec) (fill-u8 b 0 178 0))
+           ((b1 !u8-vec) (u8-vec-set (put-lfh b0 0 0 0 0 0 0 1 0) 30 97))
+           ((b2 !u8-vec) (u8-vec-set (put-lfh b1 31 0 0 0 0 0 1 0) 61 98))
+           ((b3 !u8-vec) (u8-vec-set (put-cd b2 62 788 0 0 0 0 0 1 0 0 2175008768 0) 108 97))
+           ((b4 !u8-vec) (u8-vec-set (put-cd b3 109 788 0 0 0 0 0 1 0 0 2175008768 31) 155 98)))
+      (put-eocd b4 156 0 0 2 2 94 62 0))))
+
+;; Fuzz Suite 4: 100,000 ZIP64, Janus, Data Descriptor, Unix mode & zip-bomb anti-CVE corners.
+(def- fuzz-corners-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (fxmod rem 8)))
+      (cond
+        ((fx= kind 0)
+         (let* (((b1 !u8-vec) (build-z64-buf buf))
+                (r0 (zip/zip-validate-archive b1 0 224 0 16 1024 100))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into b1 0 224 1 16 1024 100 (dirty-i64 meta 0 10 999)))
+                ((b2 !u8-vec) (u8-vec-set b1 197 (fx+ 16 (fxmod s1 240))))
+                (r2 (zip/zip-validate-archive b2 0 224 1 16 1024 100)))
+           (if (and (fx= r0 -3) (fx= (i64-vec-ref m1 0) 224) (fx= (i64-vec-ref m1 9) 1) (fx= r2 -3))
+             (fuzz-corners-loop (fx- rem 1) s2 b2 m1)
+             (values 1 s2))))
+        ((fx= kind 1)
+         (let* ((pre (fx+ 1 (fxmod s1 16)))
+                (tot (fx+ 100 pre))
+                ((b1 !u8-vec) (build-corner-zip buf pre 0 0 0 0 2175008768 0 0))
+                (r0 (zip/zip-validate-archive b1 0 tot 0 16 1024 100))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into b1 0 tot 2 16 1024 100 (dirty-i64 meta 0 10 999))))
+           (if (and (fx= r0 -4) (fx= (i64-vec-ref m1 0) tot)
+                    (fx= (i64-vec-ref m1 7) pre) (fx= (i64-vec-ref m1 9) 2))
+             (fuzz-corners-loop (fx- rem 1) s2 b1 m1)
+             (values 2 s2))))
+        ((fx= kind 2)
+         (let* ((dd-sz (if (fx= (fxmod s1 2) 0) 16 12))
+                (tot (fx+ 100 dd-sz))
+                ((b1 !u8-vec) (build-corner-zip buf 0 8 0 0 0 2175008768 dd-sz 0))
+                (r0 (zip/zip-validate-archive b1 0 tot 0 16 1024 100))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into b1 0 tot 4 16 1024 100 (dirty-i64 meta 0 10 999)))
+                ((b2 !u8-vec) (build-corner-zip b1 0 8 0 0 0 2175008768 dd-sz 777))
+                (r2 (zip/zip-validate-archive b2 0 tot 4 16 1024 100)))
+           (if (and (fx= r0 -8) (fx= (i64-vec-ref m1 0) tot) (fx= (i64-vec-ref m1 9) 4) (fx= r2 -7))
+             (fuzz-corners-loop (fx- rem 1) s2 b2 m1)
+             (values 3 s2))))
+        ((fx= kind 3)
+         (let* (((b1 !u8-vec) (u8-vec-set (build-corner-zip buf 0 0 0 1 1 2717843456 0 0) 31 98))
+                (r0 (zip/zip-validate-archive b1 0 101 0 16 1024 100))
+                ((m1 !i64-vec) (zip/zip-validate-archive-into b1 0 101 16 16 1024 100 (dirty-i64 meta 0 10 999)))
+                ((b2 !u8-vec) (build-corner-zip b1 0 0 0 0 0 2717843456 0 0))
+                (r-emp (zip/zip-validate-archive b2 0 100 16 16 1024 100)))
+           (if (and (fx= r0 -11) (fx= (i64-vec-ref m1 0) 101) (fx= (i64-vec-ref m1 9) 16) (fx= r-emp -10))
+             (fuzz-corners-loop (fx- rem 1) s2 b2 m1)
+             (values 4 s2))))
+        ((fx= kind 4)
+         (let* ((eattr (case (fxmod s1 4) (0 301924352) (1 570359808) (2 1644101632) (else 3254714368)))
+                ((b1 !u8-vec) (build-corner-zip buf 0 0 0 0 0 eattr 0 0))
+                (r0 (zip/zip-validate-archive b1 0 100 31 16 1024 100)))
+           (if (fx= r0 -11)
+             (fuzz-corners-loop (fx- rem 1) s2 b1 meta)
+             (values 5 s2))))
+        ((fx= kind 5)
+         (let* (((b1 !u8-vec) (build-two-zip buf t))
+                (r0 (zip/zip-validate-archive b1 0 147 0 16 1024 100))
+                ((b2 !u8-vec) (build-two-zip b1 nil))
+                (r1 (zip/zip-validate-archive b2 0 178 0 16 1024 100)))
+           (if (and (fx= r0 -12) (fx= r1 178))
+             (fuzz-corners-loop (fx- rem 1) s2 b2 meta)
+             (values 6 s2))))
+        ((fx= kind 6)
+         (let* ((comp (fx+ 1 (fxmod s1 4)))
+                (mr (fx+ 5 (fxmod s2 20)))
+                (exact-u (fx* comp mr))
+                ((b1 !u8-vec) (build-corner-zip buf 0 0 8 comp exact-u 2175008768 0 0))
+                (r-ok (zip/zip-validate-archive b1 0 (fx+ 100 comp) 0 16 10000 mr))
+                ((b2 !u8-vec) (build-corner-zip b1 0 0 8 comp (fx+ exact-u 1) 2175008768 0 0))
+                (r-over (zip/zip-validate-archive b2 0 (fx+ 100 comp) 0 16 10000 mr))
+                ((b3 !u8-vec) (build-corner-zip b2 0 0 8 0 1 2175008768 0 0))
+                (r-zcomp (zip/zip-validate-archive b3 0 100 0 16 10000 mr)))
+           (if (and (fx= r-ok (fx+ 100 comp)) (fx= r-over -13) (fx= r-zcomp -13))
+             (fuzz-corners-loop (fx- rem 1) s2 b3 meta)
+             (values 7 s2))))
+        (t
+         (let* (((b1 !u8-vec) (build-two-zip buf nil))
+                (r-ent (zip/zip-validate-archive b1 0 178 0 1 1024 100))
+                ((b2 !u8-vec) (build-corner-zip b1 0 0 8 1 200 2175008768 0 0))
+                (r-tot (zip/zip-validate-archive b2 0 101 0 16 199 1000)))
+           (if (and (fx= r-ent -13) (fx= r-tot -13))
+             (fuzz-corners-loop (fx- rem 1) s2 b2 meta)
+             (values 8 s2))))))))
+
+;; Pick one of 4 safe filenames for Fuzz Suite 5 (including a directory entry).
+(def- pick-enc-name ((k i64) (n0 u8-vec) (n1 u8-vec) (n2 u8-vec) (n3 u8-vec)) -> u8-vec
+  (case (fxmod k 4) (0 n0) (1 n1) (2 n2) (else n3)))
+
+;; Fuzz Suite 5: 100,000 STORED encode -> validate round-trips + -14 0xAA untouched dst canary.
+(def- fuzz-enc-rt-loop ((rem i64) (s i64) (dat !u8-vec) (arch !u8-vec) (lfh !u8-vec)
+                        (can !u8-vec) (meta !i64-vec) (emeta !i64-vec)
+                        (n0 u8-vec) (n1 u8-vec) (n2 u8-vec) (n3 u8-vec) (badnm u8-vec))
+    -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (nk (fxmod s1 4))
+           (nm (pick-enc-name nk n0 n1 n2 n3))
+           (nlen (u8-vec-len nm))
+           (dlen (if (fx= nk 3) 0 (fxmod (fx/ s1 4) 65)))
+           (doff (fxmod s2 16))
+           ((d1 !u8-vec) (fill-rand-u8 dat 0 dlen s2))
+           (crc-arg (if (fx= (fxmod rem 2) 0) -1 (zip/zip-crc32 d1 0 dlen)))
+           (exp-crc (zip/zip-crc32 d1 0 dlen))
+           (lfh-sz (zip/zip-stored-lfh-size nlen dlen))
+           (tot (zip/zip-single-file-archive-size nlen dlen))
+           (chk-l (zip/zip-encode-stored-entry-check nm 0 nlen d1 0 dlen crc-arg 256 doff))
+           (chk-a (zip/zip-encode-single-file-archive-check nm 0 nlen d1 0 dlen crc-arg 256 doff)))
+      (if (not (and (fx= chk-l lfh-sz) (fx= chk-a tot)))
+        (values 1 s2)
+        (let* (((a1 !u8-vec) (zip/zip-encode-single-file-archive-into nm 0 nlen d1 0 dlen crc-arg arch doff))
+               ((l1 !u8-vec) (zip/zip-encode-stored-entry-into nm 0 nlen d1 0 dlen crc-arg lfh doff))
+               ((m1 !i64-vec) (zip/zip-validate-archive-into a1 doff (fx+ doff tot) 8 16 4096 100
+                                                             (dirty-i64 meta 0 10 999)))
+               (cd-sz (fx+ 46 nlen))
+               ((em1 !i64-vec) (zip/zip-validate-entry-header-into a1 doff (fx+ doff tot) lfh-sz
+                                                                   (fx+ lfh-sz cd-sz) lfh-sz 8 100
+                                                                   (dirty-i64 emeta 0 10 888)))
+               (rt-ok (and (slice-u8-eq? a1 doff l1 doff lfh-sz)
+                           (fx= (i64-vec-ref m1 0) tot) (fx= (i64-vec-ref m1 1) 1)
+                           (fx= (i64-vec-ref m1 2) lfh-sz) (fx= (i64-vec-ref m1 3) cd-sz)
+                           (fx= (i64-vec-ref m1 5) dlen) (fx= (i64-vec-ref m1 6) dlen)
+                           (fx= (i64-vec-ref em1 0) (fx+ lfh-sz cd-sz))
+                           (fx= (i64-vec-ref em1 1) 0) (fx= (i64-vec-ref em1 2) lfh-sz)
+                           (fx= (i64-vec-ref em1 4) dlen) (fx= (i64-vec-ref em1 5) dlen)
+                           (fx= (i64-vec-ref em1 6) exp-crc) (fx= (i64-vec-ref em1 7) 0)
+                           (fx= (i64-vec-ref em1 9) nlen)))
+               (nc (fxmod rem 4))
+               (nchk-a (case nc
+                         (0 (zip/zip-encode-single-file-archive-check badnm 0 4 d1 0 0 -1 128 0))
+                         (1 (zip/zip-encode-single-file-archive-check n3 0 4 d1 0 1 -1 128 0))
+                         (2 (zip/zip-encode-single-file-archive-check n0 0 1 d1 0 0 -2 128 0))
+                         (else (zip/zip-encode-single-file-archive-check n0 0 1 d1 0 0 -1 128 64))))
+               (nchk-l (case nc
+                         (0 (zip/zip-encode-stored-entry-check badnm 0 4 d1 0 0 -1 128 0))
+                         (1 (zip/zip-encode-stored-entry-check n3 0 4 d1 0 1 -1 128 0))
+                         (2 (zip/zip-encode-stored-entry-check n0 0 1 d1 0 0 4294967296 128 0))
+                         (else (zip/zip-encode-stored-entry-check n0 0 1 d1 0 0 -1 128 100))))
+               ((c1 !u8-vec) (case nc
+                               (0 (zip/zip-encode-single-file-archive-into badnm 0 4 d1 0 0 -1 can 0))
+                               (1 (zip/zip-encode-single-file-archive-into n3 0 4 d1 0 1 -1 can 0))
+                               (2 (zip/zip-encode-single-file-archive-into n0 0 1 d1 0 0 -2 can 0))
+                               (else (zip/zip-encode-single-file-archive-into n0 0 1 d1 0 0 -1 can 64))))
+               ((c2 !u8-vec) (case nc
+                               (0 (zip/zip-encode-stored-entry-into badnm 0 4 d1 0 0 -1 c1 0))
+                               (1 (zip/zip-encode-stored-entry-into n3 0 4 d1 0 1 -1 c1 0))
+                               (2 (zip/zip-encode-stored-entry-into n0 0 1 d1 0 0 4294967296 c1 0))
+                               (else (zip/zip-encode-stored-entry-into n0 0 1 d1 0 0 -1 c1 100))))
+               (neg-ok (and (fx= nchk-a -14) (fx= nchk-l -14) (all-u8-eq? c2 0 128 170))))
+          (if (and rt-ok neg-ok)
+            (fuzz-enc-rt-loop (fx- rem 1) (rng-next s2) d1 a1 l1 c2 m1 em1 n0 n1 n2 n3 badnm)
+            (values 2 s2)))))))
+
+;; Execute all 5 fuzz suites totaling >= `total-iters` iterations (default 500,000).
+(def- run-fuzz-suite ((total-iters i64) (quiet bool)) -> i64 !io
+  (let* ((per (fx/ (fx+ total-iters 4) 5))
+         (actual (fx* per 5))
+         (nm5 (u8-from-str "a.txt"))
+         (dat4 (u8-from-str "test"))
+         (vec9 (u8-from-str "123456789")))
+    (bind ((e1 i64) (s1 i64)) (fuzz-paths-loop per 1337421 (u8-vec-make 32 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] fuzz suite 1 (paths) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64))
+          (fuzz-crc-entry-loop per s1 (u8-vec-make 40 0) (u8-vec-make 160 0) (zip/zip-meta-new) nm5 vec9)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] fuzz suite 2 (crc32/entry) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-archive-loop per s2 (u8-vec-make 160 0) (zip/zip-meta-new) nm5 dat4)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] fuzz suite 3 (archive/hygiene) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64))
+                  (fuzz-corners-loop per s3 (u8-vec-make 256 0) (zip/zip-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] fuzz suite 4 (zip64/janus/bombs) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (_s5 i64))
+                      (fuzz-enc-rt-loop per s4 (u8-vec-make 80 0) (u8-vec-make 256 0) (u8-vec-make 256 0)
+                                        (u8-vec-make 128 170) (zip/zip-meta-new) (zip/zip-meta-new)
+                                        (u8-from-str "a") (u8-from-str "dir/sub.bin")
+                                        (u8-from-str "pkg/data.txt") (u8-from-str "dir/")
+                                        (u8-from-str "../x"))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] fuzz suite 5 (encode roundtrip) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not quiet)
+                            (print (cat "[PASS] differential/property fuzzer: " (str actual)
+                                        " iterations (5 x " (str per) "), 0 violations"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))
