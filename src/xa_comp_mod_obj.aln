@@ -481,9 +481,19 @@
     (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-x64-pthread-tramp-ir))
     (cons fns nil)))
 ;; Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
-;; (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
-(def xa-obj-a64-darwin-main-roots (apple-p lib-p roots)
-  (if (and apple-p (not lib-p)) (cons "rt_sigaction_ign_pipe" roots) roots))
+;; (rt_sigaction_ign_pipe, plus the `--call` dispatcher when call-p) to roots for Apple
+;; executables; libraries and non-Apple objects keep roots unchanged.
+(def xa-obj-a64-darwin-main-roots (apple-p lib-p call-p roots)
+  (if (and apple-p (not lib-p))
+    (cons "rt_sigaction_ign_pipe" (if call-p (cons "rt_cli_call_main" roots) roots))
+    roots))
+;; True when Darwin `_main` dispatches `--call`: a `--cli-dispatch` build with no xa-cli-main.
+(def xa-obj-cli-call-p (td fn-lbl-map)
+  (and (xa-tgt-cli-dispatch-p td) (null (xa-sb-get "xa-cli-main" fn-lbl-map))))
+;; Emit the Darwin C `_main` for the entry function (and `--call` dispatch) of fn-lbl-map.
+(def xa-obj-a64-darwin-main (fn-lbl-map td nursery-bytes)
+  (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) td nursery-bytes
+    (xa-obj-cli-call-p td fn-lbl-map)))
 ;; Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths.
 (def xa-obj-a64-rt-tramps-shaken (strip-clone-p ffi-p uses-jit-p gc-rt-p ref-m shani-p crc32c-p cpu-det-p)
   (let* ((gc-p (or uses-jit-p gc-rt-p (xa-sb-has-p "rt_gc_entry" ref-m)))
@@ -1504,7 +1514,7 @@
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
                      (lib-p nil)
-                     (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes))
+                     (apple-p (xa-obj-a64-darwin-main fn-lbl-map tgt-desc nursery-bytes))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
          (u-refs0 (xa-air-rt-shake-scan-mod-fns-nofpx (xa-air-mod-funcs lmod1) nil))
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
@@ -1530,7 +1540,10 @@
          (eb-roots (if (and eb-p (not eb-stub-p)) (xa-ffi-eb-rt-roots) nil)) (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
          (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots
                         (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
-                          (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
+                          (xa-obj-a64-darwin-main-roots apple-p lib-p
+                            (xa-obj-cli-call-p tgt-desc fn-lbl-map)
+                            (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil
+                              ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (tgt-desc1 (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0))) (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc1))
          (obj-alts (if uses-jit-p nil
@@ -2320,6 +2333,7 @@
           ((equal a "--otel") (xa-obj-cli-parse rest (put opts "otel" t)))
           ((equal a "--no-otel") (xa-obj-cli-parse rest (put opts "otel" nil)))
           ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
+          ((equal a "--cli-dispatch") (xa-obj-cli-parse rest (put opts "cli-dispatch" t)))
           ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
           ((or (equal a "--a64-dotprod") (equal a "--no-a64-dotprod")) (xa-obj-cli-parse rest opts))
           ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))

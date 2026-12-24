@@ -163,6 +163,7 @@
                      (t (xa-air-rt-w1d-aead-nonx64-stubs)))
                (if x64-p nil (xa-air-rt-w1d-modexp-nonx64-stubs))
                (if x64-p nil (xa-air-rt-pal-ffi-bmi2-nonx64-stubs))
+               (if (xa-tgt-cli-dispatch-p target) (xa-air-rt-w1s-cli-call-routines) nil)
                ot))))))
 
 ;; Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).

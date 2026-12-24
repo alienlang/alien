@@ -934,6 +934,10 @@ make test-mt
 - **`--call` on the Mach-O compiler:**
   - While Linux `build/alien-compiler` dispatches `--call <fn>` in its ELF runtime, macOS appends [`tools/cli/xa_compiler_main.aln`](../tools/cli/xa_compiler_main.aln) as `xa-cli-main`.
   - It accepts `--call`, `--aln-file-arg`, `--aln-manifest`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--out`, `--out-elf`, and `--raw` for every compiler entry point invoked by `Makefile`, `build/alien`, `alien-link`, and `alien-run`.
+- **`--call` on Mach-O programs:**
+  - An executable linked by `build/alien` (`--bin`, `--link-exe`, or a temporary `--run` build) serves `--call <fn>` like the packed Linux ELF: it applies the exported function to the `--args`, prints the return value (`--raw`, `--format-program`, and `--out` work too), and exits 0.
+  - Without `--call` it runs `main` as a C `main`, whose integer result is the exit code; a program that defines `xa-cli-main` owns its command line. `--bench`, `--gc-stats`, and `--profile` are accepted without effect.
+  - `build/alien` passes `--cli-dispatch` to the object compiler for these links; plain `--out-obj` objects keep the bare C `main`.
 - **Linking:** `build/alien` uses `$CC` (when vetted) or `cc` with `SDKROOT` from the environment; `--minos` sets `LC_BUILD_VERSION.minos` and `-mmacosx-version-min` (default `14.0`). Builds with no output flag link and run a temporary executable under `--run` or `--acr`.
 - **Make variables & caching:**
   - `MACOS_MINOS` (`14.0`), `DARWIN_CC` (`$(CC)`), `DARWIN_LDFLAGS` (`-lpthread -lm`), `DARWIN_COMPILER_OPT` (`-O2`), and `DARWIN_TOOL_OPT` (`-O1`).
