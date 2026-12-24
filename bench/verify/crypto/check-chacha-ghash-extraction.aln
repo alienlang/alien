@@ -52,6 +52,10 @@
       ((and rewrite (sh/write-atomic (lean-path) fresh 420)) (progn (print (cat "Updated " (lean-path))) 0))
       (else (progn (print-err (cat "[FAIL] " (lean-path) " is stale or hand-edited (rerun with --generate)")) 1)))))
 
+;; True when --check inspects a file already migrated to alien-lean --typed (one-way transition prep).
+(def- typed-check-p ((path str) (rewrite bool)) -> bool (!fs-ro !try)
+  (and (not rewrite) (s/contains (sh/read-file-or path "") "\nimport AlienTypedPrelude\n")))
+
 ;; Slice, expand the macros, run alien-lean on the roots and compare (or rewrite) the checked-in module.
 (def- extract ((alien str) (tool str) (dir str) (rewrite bool)) -> i64 (!io !fs !exec !try)
   (let* ((slice (slice-all (sources) ""))
@@ -63,8 +67,12 @@
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
-          (let ((r2 (sh/exec-cmd (list tool "--file" expanded "--roots" (roots) "--module" (module-name)
-                                       "--import-prelude" "--out" output) "")))
+          (let* ((args (if (typed-check-p (lean-path) rewrite)
+                         (list tool "--typed" "--file" expanded "--roots" (roots) "--module" (module-name)
+                               "--import-prelude" "--out" output)
+                         (list tool "--file" expanded "--roots" (roots) "--module" (module-name)
+                               "--import-prelude" "--out" output)))
+                 (r2 (sh/exec-cmd args "")))
             (if (fx= (at r2 0) 0)
               (compare-lean (sh/read-file-or output "") rewrite)
               (progn (print-err (cat "[FAIL] alien-lean: " (at r2 1) (at r2 2))) 1))))))))
