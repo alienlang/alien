@@ -1,0 +1,161 @@
+;;; CPU-only ordering, validation and optimizer checks for batch 11. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import common_util :as cu)
+(import ml.cuda_dcn_tc_dyn :as dyn)
+(import ml.cuda_dcn_tc_gemm :as gemm)
+(import ml.hybrid_tbe :as ht)
+(import ml.cuda_mem_plan :as mp)
+(import ml.cluster_migrate_70b :as cm)
+(import ml.featprep :as fp)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.qwen3_omni_serve :as om)
+(import ml.qwen3_omni_enc :as oe)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M55: " label))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("cuda_dcn_tc_dyn" "layer-param-keys")
+    ("cuda_dcn_tc_gemm" "layer-param-keys")
+    ("hybrid_tbe" "distinct-count-loop")
+    ("cuda_mem_plan" "pin-outputs")
+    ("cluster_migrate_70b" "plan-pairs-go")
+    ("featprep" "skip-row" "slice-loop")
+    ("llm_pretrain_4gpu" "all-layer-spans" "bwd-all" "concat-go" "fwd-all" "layout-layers")
+    ("qwen3_omni_serve" "expert-specs" "lm-layer-specs" "rope-walk")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 180) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (cat m ": " (at r 3)) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check m (eq (car doc) 'ok))) (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Check all layer suffixes, including transitions through two and three decimal digits.
+(def- ordered ((xs (list str)) (p str) (i i64) (n i64)) -> bool
+  (if (fx= i n) (null xs)
+    (and (pairp xs) (pairp (cdr xs)) (equal (car xs) (cat p "w." (str i)))
+         (equal (car (cdr xs)) (cat p "b." (str i))) (ordered (cdr (cdr xs)) p (fx+ i 1) n))))
+
+;; Both planners share a wire order, but have independent validators and train/infer paths.
+(def- keys ((n i64) (train bool)) -> bool
+  (let* ((d (dyn/make-dcntcdyncfg 64 128 n 'bf16 train t 'f32))
+         (g (gemm/make-dcntccfg 64 128 n 'bf16 train t 'f32))
+         (ins (dyn/dcn-tc-dyn-input-keys d)) (outs (gemm/dcn-tc-output-keys g)))
+    (check "inputs" (and (equal ins (gemm/dcn-tc-input-keys g)) (equal (car ins) "x0")
+                         (or (not train) (equal (nth 1 ins) "d_out"))
+                         (ordered (if train (cdr (cdr ins)) (cdr ins)) "" 0 n)))
+    (check "outputs" (and (equal outs (dyn/dcn-tc-dyn-output-keys d))
+                          (if train (and (equal (car outs) "out") (equal (nth 1 outs) "dx0")
+                                         (ordered (cdr (cdr outs)) "d" 0 n))
+                            (equal outs '("out")))))))
+
+;; Verify span boundaries rather than only the total number of model elements.
+(def- layout ((xs (list any)) (i i64) (n i64) (off i64) (end i64)) -> bool
+  (let ((x (car xs)))
+    (and (fx= off (nth 1 x)) (fx> (nth 2 x) 0)
+         (if (fx= i n)
+           (and (null (cdr xs)) (equal (car x) "head") (fx= end (fx+ off (nth 2 x))))
+           (and (equal (car x) (cat "layer" (str i)))
+                (layout (cdr xs) (fx+ i 1) n (fx+ off (nth 2 x)) end))))))
+
+;; Cover every small layer count, plus the largest supported DCN depth.
+(def- sweep ((n i64)) -> bool
+  (let* ((md (pt/make-ptmodel 'llama 32000 1024 n 16 4 3072 2048 10000.0 0.00001))
+         (xs (pt/pt-full-layout md)) (emb (car xs)) (ids (cu/range-go 0 n nil)))
+    (keys n t)
+    (keys n nil)
+    (check "flat layout" (and (equal (car emb) "emb") (fx= (nth 1 emb) 0)
+                              (layout (cdr xs) 0 n (nth 2 emb) (pt/pt-full-n md))))
+    (check "suffix" (equal (fp/list-slice-ref (append ids ids) n t nil) ids))
+    (check "text positions" (equal (om/omni-rope-index (oe/omni-config-tiny) ids 1 1)
+                                   (list (append ids ids ids) nil nil 0)))
+    (cond ((fx< n 16) (sweep (fx+ n 1))) ((fx= n 16) (sweep 256)) (t t))))
+
+;; Preserve validation precedence, multiplicity, and empty or oversize windows.
+(def- rows () -> bool
+  (let ((cfg (ht/make-hybridtbeconfig 4 16 2 'bf16 'ram "-" "-")))
+    (check "empty" (equal (ht/hybrid-tbe-validate-ids cfg nil) (cons 'ok nil)))
+    (check "duplicates" (equal (ht/hybrid-tbe-validate-ids cfg '(3 0 0 3)) '(ok 3 0 0 3)))
+    (check "capacity" (equal (ht/hybrid-tbe-validate-ids cfg '(0 1 2))
+                             (cons 'err "hybrid-tbe: distinct ids per batch must be <= cache-rows")))
+    (check "range first" (equal (ht/hybrid-tbe-validate-ids cfg '(0 1 2 4))
+                                (cons 'err "hybrid-tbe: ids must be in [0, rows)")))
+    (check "late negative before capacity"
+           (equal (ht/hybrid-tbe-validate-ids cfg '(0 1 2 3 0 1 2 3 -1))
+                  (cons 'err "hybrid-tbe: ids must be in [0, rows)")))
+    (check "unique prefix one" (equal (fp/list-slice-ref '(1 2 2) 1 nil t) '(1)))
+    (check "unique suffix one" (equal (fp/list-slice-ref '(1 2 2) 1 t t) '(2)))
+    (check "slice before unique" (equal (fp/list-slice-ref '(1 2 3 3) 2 t t) '(3)))
+    (check "oversize" (equal (fp/list-slice-ref '(2 2 3) 5 t nil) '(2 2 3)))
+    (check "zero" (null (fp/list-slice-ref '(2) 0 t nil)))
+    (check "prefix" (equal (fp/list-slice-ref '(2 2 3) 2 nil nil) '(2 2)))))
+
+;; Pinned output zero must survive to commit. Repeated and invalid indices are harmless.
+(def- plans () -> bool
+  (let ((ops '("ALLOC f32 8 UNINIT" "ALLOC bf16 8 UNINIT" "ALLOC u8 8 UNINIT")))
+    (check "empty plan" (fx= (mp/estimate-batch-peak nil '(0)) 0))
+    (check "released" (fx= (mp/estimate-batch-peak ops nil) 32))
+    (check "pinned" (fx= (mp/estimate-batch-peak ops '(0 -1 3 0)) 48))
+    (check "rewrite output and operand order"
+           (equal (mp/rewrite-batch '("FILL f32 8 7.0" "ALLOC f32 8 UNINIT" "EW_BINARY add r:1 r:1"
+                                      "ALLOC f32 8 UNINIT") '(3 2 1 2) (map))
+                  (cons '(2 1 0 1) '("FILL f32 8 7.0" "EW_BINARY add r:0 r:0" "ALLOC f32 8 UNINIT"))))
+    (check "migration" (equal (cm/mig-plan-rebalance 10 3) '((7 . 3) (8 . 4) (9 . 5))))
+    (check "balanced" (null (cm/mig-plan-rebalance 4 3)))
+    (check "invalid" (null (cm/mig-plan-rebalance -1 3)))
+    (check "empty prompt" (equal (om/omni-rope-index (oe/omni-config-tiny) nil 2 2) '(nil nil nil 0)))
+    (check "truncated grid" (equal (om/omni-rope-index (oe/omni-config-tiny) '(504 503) 2 2)
+                                   '((0 1 1 1 1 0 1 1 2 2 0 1 2 1 2) nil (1 2 3 4) 1)))
+    (check "image grid" (equal (om/omni-rope-index (oe/omni-config-tiny) '(504 503 503 503 503 500) 2 2)
+                               '((0 1 1 1 1 3 0 1 1 2 2 3 0 1 2 1 2 3) (5) (1 2 3 4) -2)))))
+
+;; Compile the real split binding and private planner without the following distributed barrier.
+;; The public balancing policy alone cannot exercise arbitrary move counts.
+(def- split-pairs ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "lib/ml/cluster_migrate_70b.aln"))
+         (call (string-find src "(take-p " (string-find src "(def mig-rebalance-split! " 0)))
+         (barrier (string-find src "(wb0 " call))
+         (plan (string-find src "(def- plan-pairs-go " 0))
+         (end (string-find src "\n\n" plan))
+         (file (sh/path-join dir "split.aln")))
+    (check "split source" (and (fx>= call 0) (fx> barrier call) (fx>= plan 0) (fx> end plan)))
+    (write-file file
+      (cat (sub src plan end) "\n(def- split ((b-total i64) (k-move i64)) (let* (" (sub src call barrier) ") take-p))\n"
+           "(def main () (and (equal (split 8 4) '((4 . 0) (5 . 1) (6 . 2) (7 . 3)))\n"
+           " (equal (split 8 1) '((7 . 0))) (equal (split 4 3) '((1 . 0) (2 . 1) (3 . 2)))\n"
+           " (equal (split 10 3) '((7 . 0) (8 . 1) (9 . 2)))))\n"))
+    (let* ((r (sh/exec-cmd (list "./build/alien" "--file" file "-O2" "--run" "main" "--json") ""))
+           (doc (j/decode (at r 1))))
+      (check (cat "split order: " (at r 1) (at r 2))
+             (and (fx= (at r 0) 0) (eq (car doc) 'ok) (equal (get (cdr doc) "stdout") "t\n"))))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (rows)
+  (plans)
+  (sh/with-temp-dir "m55-split" (lambda (dir) (split-pairs dir)))
+  (sweep 1)
+  (verify (targets) (sh/run-parallel 4 (jobs (targets))))
+  (print "M55_CPU_OPT_HOT_BATCH11_OK")
+  0)

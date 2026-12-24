@@ -275,7 +275,7 @@
       ((and (on-replica-p m 0) (fx< (len last-toks) b-total))
        (cons 'err "mig-rebalance-split!: last-toks shorter than b-total"))
       (t
-       (let* ((take-p (plan-pairs-go (fx- b-total k-move) 0 k-move nil))
+       (let* ((take-p (plan-pairs-go b-total k-move k-move nil))
               (wb0 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
          (if (eq (car wb0) 'err)
            wb0
@@ -350,13 +350,13 @@
     (if (or (fx< load0 0) (fx< load1 0) (fx<= load0 (fx+ load1 1)))
       nil
       (let ((k (fx/ (fx- load0 load1) 2)))
-        (plan-pairs-go (fx- load0 k) load1 k nil))))
+        (plan-pairs-go load0 (fx+ load1 k) k nil))))
 
-  ;; Accumulates contiguous (src-slot . dst-slot) migration pairs in ascending order.
+  ;; Walk exclusive ends backwards so the result is already in transfer order.
+  ;; @opt-hot
   (def- plan-pairs-go ((src i64) (dst i64) (rem i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (fx<= rem 0)
-      (reverse acc)
-      (plan-pairs-go (fx+ src 1) (fx+ dst 1) (fx- rem 1) (cons (cons src dst) acc))))
+    (if (fx<= rem 0) acc
+      (let ((s (fx- src 1)) (d (fx- dst 1))) (plan-pairs-go s d (fx- rem 1) (cons (cons s d) acc)))))
 
   ;; Linear cluster scaling efficiency in percent for DP=2 (agg / (2 * single) * 100).
   (def mig-linear-scale-pct ((single-tok-s f64) (agg-tok-s f64)) -> f64

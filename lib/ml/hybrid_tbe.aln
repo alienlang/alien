@@ -52,8 +52,9 @@
     (hbm-bytes i64)
     (host-bytes i64))
 
-  ;; Maximum cache rows, and maximum backing bytes (64 GiB) for one table.
+  ;; Maximum cache rows per table.
   (def- max-cache-rows () -> i64 1048576)
+  ;; Bound backing storage to 64 GiB per table.
   (def- max-backing-bytes () -> i64 68719476736)
 
   ;; Constructs a HybridTbeConfig; use "-" for a missing weights or accumulator path.
@@ -220,13 +221,13 @@
       (cons 'err "hybrid-tbe: mode must be 'sum or 'mean")
       (cons 'ok mode)))
 
-  ;; Counts distinct ids in xs, tracking which ids have already been seen.
+  ;; Count distinct ids only after the entire batch passes the range check.
+  ;; @opt-hot
   (def- distinct-count-loop ((xs (list i64)) (seen (map i64 bool))) -> i64
-    (if (null xs)
-      (len seen)
+    (if (null xs) (len seen)
       (distinct-count-loop (cdr xs) (put seen (car xs) t))))
 
-  ;; Returns t iff every id in xs lies in [0, rows).
+  ;; Reject invalid batches without allocating a map, even for a bad final id.
   (def- hybrid-tbe-ids-in-range-p ((xs (list i64)) (rows i64)) -> bool
     (cond
       ((null xs) t)
