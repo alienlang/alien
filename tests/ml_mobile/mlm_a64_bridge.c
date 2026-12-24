@@ -1,8 +1,8 @@
-/* Minimal freestanding zero-libc AArch64 mapped-slab and C ABI bridge for Pure-Alien E2E binaries:
+/* AArch64 primitives and LP64 layout pins that Pure-Alien E2E binaries cannot express themselves:
  *   - `-DAMPK_A64_BRIDGE_RUNTIME`: rt_runtime_a64.aln (text Llama / Q8_0 KV / K-quant / GQA5)
  *   - `-DAMPK_A64_BRIDGE_SPEECH`:  rt_speech_a64.aln  (Whisper en+multi / Silero VAD v5)
  *   - (no domain define needed):   rt_vision_a64.aln  (SigLIP / CLIP; calls ampk_image_embed directly)
- * Linked with tests/ml_mobile/nolibc_start.c under qemu-aarch64. */
+ * rt_a64_common.aln maps, binds and loads the model. Linked with nolibc_start.c under qemu-aarch64. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -11,162 +11,83 @@
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 #include "ampk_meta_tail.h"
-#include "harness_io.h"
+#include "harness_io.h" /* Pins AMPK_OK, the block sizes and the 22-slot ampk_tier vtable. */
 
-_Static_assert(AMPK_OK == 0, "AMPK_OK must remain 0 for rt_*_a64.aln");
-_Static_assert(AMPK_M_VOCAB == 64u && AMPK_M_AUDIO_WINDOW == 92u && AMPK_M_IMAGE_SIZE == 96u &&
-               AMPK_META_PREFIX_BYTES == 512u && AMPK_A8_32_BYTES == 36u && AMPK_ROLE_MAX == 13u &&
-               AMPK_ROLE_LOGIT_MASK == 13u && sizeof(void *) == 8u && sizeof(uintptr_t) == 8u &&
-               __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(ampk_xxh64_state) <= 128u &&
-               _Alignof(ampk_xxh64_state) <= 8u,
-               "a64 META, role, XXH64, and LP64 little-endian ABI pin");
-_Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperature) == 0u &&
-               offsetof(ampk_sampling, top_k) == 8u && offsetof(ampk_sampling, top_p) == 16u &&
-               offsetof(ampk_sampling, min_p) == 24u && offsetof(ampk_sampling, repetition_penalty) == 32u &&
-               offsetof(ampk_sampling, seed) == 40u,
-               "ampk_sampling ABI pin");
-/* ampk_tier 22-slot LP64 vtable ABI and block-byte constants are _Static_assert-pinned in harness_io.h. */
-
-#ifndef MLM_A64_SLAB_BYTES
-#define MLM_A64_SLAB_BYTES (4u * 1024u * 1024u)
+#if !defined(__aarch64__)
+#error "mlm_a64_bridge.c needs AArch64"
 #endif
 
-#define MLM_A64_MAP_BYTES ((size_t)MLM_A64_SLAB_BYTES + 65536u)
-
-/* The one live model mapping. Each open replaces it with fresh anonymous storage, which has no declared type
- * (C11 6.5p6), unlike a static uint8_t array; the validators may therefore store ampk_model, trie nodes and the
- * uint32_t vocabulary index in it. A pointer from an earlier open is invalid once the next open allocates. */
-static void *g_a64_map;
-
-typedef struct {
-    int32_t v;
-    uint32_t scale_bits;
-    uint32_t out_bits;
-} a64_scale_req;
-
-static int a64_scale_cb(void *arg) {
-    a64_scale_req *r = (a64_scale_req *)arg;
-    r->out_bits = ampk_f32_bits((float)r->v * ampk_bits_f32(r->scale_bits));
-    return AMPK_OK;
-}
+#define FIELD(T, f, off, n) (offsetof(T, f) == (off) && sizeof(((T *)0)->f) == (n))
+_Static_assert(sizeof(void *) == 8u && sizeof(size_t) == 8u && sizeof(int) == 4u &&
+               __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(ampk_xxh64_state) <= 128u &&
+               _Alignof(ampk_xxh64_state) <= 8u, "a64 LP64 little-endian and XXH64 ABI pin");
+_Static_assert(AMPK_M_MODEL_KIND == 0u && AMPK_M_VOCAB == 64u && AMPK_M_AUDIO_WINDOW == 92u &&
+               AMPK_M_IMAGE_SIZE == 96u && AMPK_M_MERGES == 164u && AMPK_META_PREFIX_BYTES == 512u &&
+               AMPK_PREFIX_BYTES == 1152u && AMPK_MIN_WORKER_STACK == 65536u && AMPK_ROLE_MAX == 13u &&
+               AMPK_ROLE_LOGIT_MASK == 13u && AMPK_SEC_META == 1 && AMPK_SEC_TENSORS == 2 && AMPK_SEC_WEIGHTS == 3 &&
+               AMPK_SEC_PLAN == 4 && AMPK_SEC_MEMPLAN == 5 && AMPK_SEC_TOKENIZER == 6, "META, section and role pin");
+_Static_assert(sizeof(ampk_sampling) == 48u && FIELD(ampk_sampling, temperature, 0, 8) &&
+               FIELD(ampk_sampling, top_k, 8, 4) && FIELD(ampk_sampling, top_p, 16, 8) &&
+               FIELD(ampk_sampling, min_p, 24, 8) && FIELD(ampk_sampling, repetition_penalty, 32, 8) &&
+               FIELD(ampk_sampling, seed, 40, 8), "ampk_sampling ABI pin");
+_Static_assert(sizeof(ampk_open_opts) == 64u && FIELD(ampk_open_opts, threads, 8, 4) && sizeof(ampk_diag) == 16u &&
+               sizeof(ampk_err) == 16u && sizeof(ampk_section) == 32u && FIELD(ampk_section, offset, 8, 8) &&
+               FIELD(ampk_section, size, 16, 8) && sizeof(ampk_prefix_info) == 576u &&
+               FIELD(ampk_prefix_info, sec, 16, 512) && FIELD(ampk_prefix_info, idx, 528, 28) &&
+               FIELD(ampk_prefix_info, idx[0], 528, 4), "a64 open options, scratch and section table pin");
+#define LAY(f, off, n) FIELD(ampk_layout, f, off, n)
+_Static_assert(sizeof(ampk_layout) == 296u && LAY(r1_off, 24, 8) && LAY(r2_off, 40, 8) && LAY(r3_off, 56, 8) &&
+               LAY(r3_size, 64, 8) && LAY(r4_off, 72, 8) && LAY(r5_off, 88, 8) && LAY(slab_size, 104, 8) &&
+               LAY(meta_off, 216, 8) && LAY(tensors_off, 224, 8) && LAY(plan_off, 232, 8) &&
+               LAY(memplan_off, 240, 8) && LAY(tok_off, 248, 8) && LAY(eff_ctx, 288, 4), "ampk_layout ABI pin");
+#define MODEL(f, off, n) FIELD(ampk_model, f, off, n)
+_Static_assert(sizeof(ampk_model) == 3792u && MODEL(eff_ctx, 8, 4) && MODEL(eff_threads, 12, 4) &&
+               MODEL(slab_base, 32, 8) && MODEL(slab_size, 40, 8) && MODEL(weights_base, 48, 8) &&
+               MODEL(weights_size, 56, 8) && MODEL(pi, 104, 576) && MODEL(pi.sec[0].offset, 128, 8) &&
+               MODEL(pi.sec[0].size, 136, 8) && MODEL(pi.meta, 672, 8) && MODEL(lay, 680, 296) &&
+               MODEL(meta_sec, 2112, 8) && MODEL(tensors_sec, 2120, 8) && MODEL(plan_sec, 2128, 8) &&
+               MODEL(memplan_sec, 2136, 8) && MODEL(r2_static, 2144, 8) && MODEL(r3_kv, 2152, 8) &&
+               MODEL(r4_scratch, 2160, 8) && MODEL(role_ptr, 2176, 112) && MODEL(role_ptr[0], 2176, 8) &&
+               MODEL(role_size, 2288, 112) && MODEL(role_size[0], 2288, 8) && MODEL(tier, 2400, 8) &&
+               MODEL(wm, 2476, 1096), "ampk_model ABI pin, including 14-entry role tables");
 
 const void *a64_tier_canon(int32_t kind);
 uint32_t a64_fpcr_get(void);
 void a64_fpcr_set(uint32_t v);
 uint32_t a64_scale_f32(int32_t v, uint32_t scale_bits);
-void *a64_open_pkg(const char *path, const void *tier);
-uint32_t a64_meta32(const void *m, uint32_t key);
+int a64_validate_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *err);
+int a64_validate_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t meta_end, ampk_err *err);
 
 const void *a64_tier_canon(int32_t kind) {
-    if (kind == 0) return (const void *)&ampk_tier_scalar;
-#if defined(__aarch64__)
-    if (kind == 1) return (const void *)&ampk_tier_neon;
-    if (kind == 2) return (const void *)&ampk_tier_dotprod;
-    if (kind == 3) return (const void *)&ampk_tier_i8mm;
-#endif
-    return NULL;
+    const ampk_tier *const tiers[4] = {&ampk_tier_scalar, &ampk_tier_neon, &ampk_tier_dotprod, &ampk_tier_i8mm};
+    return (kind >= 0 && kind < 4) ? (const void *)tiers[kind] : NULL;
 }
 
 uint32_t a64_fpcr_get(void) {
-#if defined(__aarch64__)
     uint64_t v = 0u;
     __asm__ volatile("mrs %0, fpcr" : "=r"(v) :: "memory");
     return (uint32_t)v;
-#else
-    return 0u;
-#endif
 }
+void a64_fpcr_set(uint32_t v) { __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)v) : "memory"); }
 
-void a64_fpcr_set(uint32_t v) {
-#if defined(__aarch64__)
-    uint64_t w = (uint64_t)v;
-    __asm__ volatile("msr fpcr, %0" :: "r"(w) : "memory");
-#else
-    (void)v;
-#endif
+typedef struct { int32_t v; uint32_t scale_bits, out_bits; } a64_scale_req;
+static int a64_scale_cb(void *arg) {
+    a64_scale_req *r = (a64_scale_req *)arg;
+    r->out_bits = ampk_f32_bits((float)r->v * ampk_bits_f32(r->scale_bits));
+    return AMPK_OK;
 }
-
 uint32_t a64_scale_f32(int32_t v, uint32_t scale_bits) {
     a64_scale_req req = {v, scale_bits, 0u};
     (void)ampk_fenv_call(a64_scale_cb, &req);
     return req.out_bits;
 }
 
-void *a64_open_pkg(const char *path, const void *tier) {
-    if (!path || !tier) return NULL;
-    char *raw = NULL;
-    long n = hx_read_file(path, &raw);
-    if (n < (long)AMPK_PREFIX_BYTES || !raw) return NULL;
-    const uint8_t *pkg = (const uint8_t *)raw;
-    ampk_prefix_info pi;
-    ampk_diag diag;
-    ampk_err err = {0, NULL};
-    if (ampk_validate_prefix(pkg, (size_t)n, 0, &pi, &diag) != AMPK_OK) return NULL;
-    ampk_open_opts opts;
-    AMPK_MEMSET(&opts, 0, sizeof(opts));
-    opts.threads = 1u;
-    ampk_layout lay;
-    uint64_t r0s = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u;
-    if (ampk_compute_layout(&pi, &opts, r0s, AMPK_MIN_WORKER_STACK, &lay, NULL, &err) != AMPK_OK) {
-        return NULL;
-    }
-    if (lay.slab_size > MLM_A64_SLAB_BYTES) return NULL;
-    void *map = hx_alloc_untyped(MLM_A64_MAP_BYTES);
-    if (!map) return NULL;
-    hx_guarded_free(g_a64_map, MLM_A64_MAP_BYTES, 0);
-    g_a64_map = map;
-    uintptr_t p = (uintptr_t)map;
-    uint8_t *slab = (uint8_t *)((p + 65535u) & ~(uintptr_t)65535u);
-    AMPK_MEMSET(slab, 0, (size_t)lay.slab_size);
-    ampk_model *m = (ampk_model *)(void *)slab;
-    uint8_t *r1 = slab + lay.r1_off;
-    m->slab_base = slab;
-    m->slab_size = lay.slab_size;
-    m->eff_ctx = lay.eff_ctx;
-    m->eff_threads = 1u;
-    m->lay = lay;
-    m->pi = pi;
-    m->tier = (const ampk_tier *)tier;
-    m->r2_static = slab + lay.r2_off;
-    m->r3_kv = (lay.r3_size > 0u) ? (slab + lay.r3_off) : NULL;
-    m->r4_scratch = slab + lay.r4_off;
-    const ampk_section *sm = &pi.sec[0];
-    const ampk_section *st = &pi.sec[pi.idx[AMPK_SEC_TENSORS]];
-    const ampk_section *sp = &pi.sec[pi.idx[AMPK_SEC_PLAN]];
-    const ampk_section *smp = &pi.sec[pi.idx[AMPK_SEC_MEMPLAN]];
-    const ampk_section *sw = &pi.sec[pi.idx[AMPK_SEC_WEIGHTS]];
-    AMPK_MEMCPY(r1 + lay.meta_off, pkg + sm->offset, (size_t)sm->size);
-    AMPK_MEMCPY(r1 + lay.tensors_off, pkg + st->offset, (size_t)st->size);
-    AMPK_MEMCPY(r1 + lay.plan_off, pkg + sp->offset, (size_t)sp->size);
-    AMPK_MEMCPY(r1 + lay.memplan_off, pkg + smp->offset, (size_t)smp->size);
-    AMPK_MEMCPY(slab + lay.r5_off, pkg + sw->offset, (size_t)sw->size);
-    m->pi.meta = r1 + lay.meta_off;
-    m->meta_sec = m->pi.meta;
-    m->tensors_sec = r1 + lay.tensors_off;
-    m->plan_sec = r1 + lay.plan_off;
-    m->memplan_sec = r1 + lay.memplan_off;
-    m->weights_base = slab + lay.r5_off;
-    m->weights_size = sw->size;
-    if (pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
-        const ampk_section *stk = &pi.sec[pi.idx[AMPK_SEC_TOKENIZER]];
-        AMPK_MEMCPY(r1 + lay.tok_off, pkg + stk->offset, (size_t)stk->size);
-    }
-    /* Use the same META, tensor, plan, tokenizer and Whisper validators as the hosted loader. */
-    uint64_t meta_end = sm->offset + sm->size;
-    if (meta_end > AMPK_PREFIX_BYTES &&
-        ampk_validate_meta_tail(m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end - AMPK_PREFIX_BYTES,
-                                ampk_meta32(&m->pi, AMPK_M_VOCAB), ampk_meta32(&m->pi, AMPK_M_MODEL_KIND),
-                                &err) != AMPK_OK) return NULL;
-    if (ampk_validate_loaded_sections(m, r1, meta_end, &err) != AMPK_OK) return NULL;
-    if (ampk_init_roles(m, &err) != AMPK_OK) return NULL;
-    return m;
+/* The hosted loader's validators are static functions in ampk_meta_tail.h, so Alien cannot link to them. */
+int a64_validate_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *err) {
+    return ampk_validate_meta_tail(tail, n, vocab, kind, err);
 }
-
-uint32_t a64_meta32(const void *m, uint32_t key) {
-    if (!m) return 0u;
-    const ampk_model *mm = (const ampk_model *)m;
-    if (!mm->pi.meta || key > AMPK_META_PREFIX_BYTES - 4u) return 0u;
-    return ampk_meta32(&mm->pi, key);
+int a64_validate_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t meta_end, ampk_err *err) {
+    return ampk_validate_loaded_sections(m, r1, meta_end, err);
 }
 
 #if defined(AMPK_A64_BRIDGE_RUNTIME)
@@ -182,27 +103,7 @@ uint32_t a64_expdiff_f32(uint32_t a, uint32_t b) {
 #endif
 
 #if defined(AMPK_A64_BRIDGE_SPEECH)
-_Static_assert(offsetof(ampk_whisper_meta, valid) == 0u && offsetof(ampk_whisper_meta, multilingual) == 8u &&
-               offsetof(ampk_whisper_meta, sot) == 16u && offsetof(ampk_whisper_meta, prev) == 20u &&
-               offsetof(ampk_whisper_meta, nots) == 24u && offsetof(ampk_whisper_meta, transcribe) == 36u &&
-               offsetof(ampk_whisper_meta, lang_count) == 64u && offsetof(ampk_whisper_meta, langs) == 72u &&
-               sizeof(((ampk_whisper_meta *)0)->valid) == 4u && sizeof(((ampk_whisper_meta *)0)->multilingual) == 4u &&
-               sizeof(((ampk_whisper_meta *)0)->sot) == 4u && sizeof(((ampk_whisper_meta *)0)->prev) == 4u &&
-               sizeof(((ampk_whisper_meta *)0)->nots) == 4u && sizeof(((ampk_whisper_meta *)0)->transcribe) == 4u &&
-               sizeof(((ampk_whisper_meta *)0)->lang_count) == 4u && sizeof(((ampk_whisper_meta *)0)->langs[0]) == 4u &&
-               sizeof(((ampk_model *)0)->role_ptr) / sizeof(((ampk_model *)0)->role_ptr[0]) == AMPK_ROLE_MAX + 1u &&
-               sizeof(((ampk_model *)0)->role_size) / sizeof(((ampk_model *)0)->role_size[0]) == AMPK_ROLE_MAX + 1u,
-               "a64 speech ampk_whisper_meta and role-table ABI pin");
-
-const void *a64_whisper_wm(const void *vp);
-const uint8_t *a64_role_ptr(const void *vp, uint32_t role);
-uint64_t a64_role_size(const void *vp, uint32_t role);
-
-const void *a64_whisper_wm(const void *vp) { return vp ? (const void *)&((const ampk_model *)vp)->wm : NULL; }
-const uint8_t *a64_role_ptr(const void *vp, uint32_t role) {
-    return (vp && role <= AMPK_ROLE_MAX) ? ((const ampk_model *)vp)->role_ptr[role] : NULL;
-}
-uint64_t a64_role_size(const void *vp, uint32_t role) {
-    return (vp && role <= AMPK_ROLE_MAX) ? ((const ampk_model *)vp)->role_size[role] : 0u;
-}
+#define WM(f, off, n) FIELD(ampk_whisper_meta, f, off, n)
+_Static_assert(WM(valid, 0, 4) && WM(multilingual, 8, 4) && WM(sot, 16, 4) && WM(prev, 20, 4) && WM(nots, 24, 4) &&
+               WM(transcribe, 36, 4) && WM(lang_count, 64, 4) && WM(langs[0], 72, 4), "ampk_whisper_meta ABI pin");
 #endif

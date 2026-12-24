@@ -1268,8 +1268,8 @@
               (c2e (if (fx= (at c2d 0) 0) (tc/build-metal-e3-obj "aarch64-linux" m3obj) c2d))
               (c3 (if (fx= (at c2e 0) 0)
                     (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                  (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME" "-DMLM_A64_SLAB_BYTES=3145728u"
-                                                                    "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                  (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME" "-nostdlib" "-static"
+                                                                    (cat "--ld-path=" lld))
                                                           (append (a64-c-units)
                                                                   (list (input-of "a64-bridge") (input-of "nolibc")
                                                                         alno mobj m3obj

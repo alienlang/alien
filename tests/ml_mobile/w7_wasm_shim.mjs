@@ -5,6 +5,11 @@ const [alienPath, cPath, benchPath] = process.argv.slice(2);
 const input = fs.readFileSync(0);
 const end = input.indexOf(10);
 const { cases, timing, tail, capacity } = JSON.parse(input.subarray(0, end));
+// The i32 allocator parameter wraps a larger number, so check every capacity before it reaches Wasm.
+if (!Array.isArray(capacity) || capacity.length !== 3 ||
+    !capacity.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 0x7fffffff)) {
+  throw new Error('invalid Wasm capacity');
+}
 const pack = input.subarray(end + 1), bench = fs.readFileSync(benchPath);
 function instantiate(file) {
   const mod = new WebAssembly.Module(fs.readFileSync(file));
@@ -15,8 +20,10 @@ const init = a.alien_lib_init?.() ?? 0;
 const [c, cImports] = cPath === '-' ? [null, 0] : instantiate(cPath);
 const cDot = c?.ampk_dot_q8_0_a8_32_wasm;
 const cw = c ? c.memory.grow(8) * 65536 : 0, ca = cw + capacity[0] + 64;
-const allocs = capacity.map(n => a.alien_wasm_alloc(n)), [w, x, out] = allocs;
-if (!w || !x || !out) throw new Error('Wasm allocation failed');
+const allocs = capacity.map(n => a.alien_wasm_alloc(n) >>> 0), [w, x, out] = allocs;
+if (allocs.some((p, i) => (capacity[i] > 0 && p === 0) || p + capacity[i] > a.memory.buffer.byteLength)) {
+  throw new Error('Wasm allocation failed');
+}
 const put = (e, p, b) => new Uint8Array(e.memory.buffer, p, b.length).set(b);
 const words = n => new Uint32Array(a.memory.buffer, out, n);
 const f32 = v => new Uint32Array(Float32Array.of(v).buffer)[0];
@@ -42,6 +49,9 @@ const ops = {
 };
 const run = calls => calls.map(([op, ...args]) => ops[op](...args));
 
+// These timing operations read a row on every iteration, so they need at least one. GEMV accepts m = 0.
+const rowOps = new Set(['copy', 'copy_only', 'cDot', 'bench_resident', 'dot_row', 'dot_row_nocopy']);
+
 // Only the JS-to-Wasm crossing, host copies and hrtime interval belong inside each measurement. The
 // activations close the payload, so an op timing fewer rows must not slice them from the end of its rows.
 function time([op, count, m, nb, mode]) {
@@ -52,6 +62,7 @@ function time([op, count, m, nb, mode]) {
   if (m * row > capacity[0] || nb * 36 > capacity[1] || m * 4 > capacity[2]) {
     throw new Error('timing shape exceeds Wasm allocation');
   }
+  if (m === 0 && rowOps.has(op)) throw new Error('row timing needs at least one row');
   const weights = bench.subarray(0, m * row), act = bench.subarray(actAt);
   const first = weights.subarray(0, row), kernel = fn(op);
   let sink = 0n, sum = 0;

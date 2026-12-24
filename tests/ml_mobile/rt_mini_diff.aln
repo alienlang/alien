@@ -60,11 +60,11 @@
   (def- k-hdr-wcur () -> i64 80)
   ;; Byte extent of mini_env r2 and weights slabs (1 MiB), pinned in mlm_mini_env.h.
   (def- k-slab-bytes () -> i64 1048576)
-  ;; Maximum tensor table entries in mini_env (MLM_MINI_MAX_TEN), pinned in mlm_mini_env.h.
+  ;; Tensor table entries in the 528-byte mini_env tensors slab (16 + 8 * 64), pinned in mlm_mini_env.h.
   (def- k-max-ten () -> i64 8)
-  ;; Maximum buffer table entries in mini_env (MLM_MINI_MAX_BUF), pinned in mlm_mini_env.h.
+  ;; Buffer table entries in the 272-byte mini_env memplan slab (16 + 8 * 32), pinned in mlm_mini_env.h.
   (def- k-max-buf () -> i64 8)
-  ;; Maximum plan view entries in mini_env (MLM_MINI_MAX_VIEW), pinned in mlm_mini_env.h.
+  ;; Plan view entries in the 608-byte mini_env plan slab (32 + 16 * 32 + 64), pinned in mlm_mini_env.h.
   (def- k-max-view () -> i64 16)
   ;; Maximum valid PLAN opcode id (AMPK_OP_MAX), pinned in mlm_mini_env.h.
   (def- k-op-max () -> i64 34)
