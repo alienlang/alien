@@ -333,9 +333,8 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
     if (!rt_streams_wait_event_on(st, ss, L->stream, wait_eid, errcode, errbuf, errsz)) return false;
     ss->comm_seq++;
     L->seq++;
-    rt_streams_lane_mark(st, ss, pg_id);
     RtFxAuditRec arec = {pg_id, RT_FX_AUDIT_ASYNC + 6, total_numel, (int32_t)s_slots[0]->dtype, n_pairs, 0};
-    if (!rt_fx_audit_async(st, pg, L->stream, &arec, errcode, errbuf, errsz)) return false;
+    if (!rt_streams_lane_audit(st, ss, pg, &arec, errcode, errbuf, errsz)) return false;
 
     CUstream cstream = L->stream;
     uint64_t rops[RT_SCALE8_RING_MAX_PAIRS][5];
@@ -344,6 +343,7 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
                                      (int64_t)sizeof(pl), (uint8_t *)rops, (int64_t)sizeof(rops));
     if (nrops < 0)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC plan failed");
+    if (nrops > 0) rt_streams_lane_mark(st, ss, pg_id);
     if (pl.aux0 != 0) {
         for (int64_t i = 0; i < nrops; ++i) {
             CUresult cr = st->cu.cuMemcpyDtoDAsync_v2

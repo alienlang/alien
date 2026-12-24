@@ -620,11 +620,11 @@ static bool rt_nccl_alltoall_async(RtState *st, int pg_id, uint64_t in_h, uint64
     if (!rt_streams_wait_event_on(st, ss, L->stream, wait_eid, errcode, errbuf, errsz)) return false;
     ss->comm_seq++;
     L->seq++;
-    rt_streams_lane_mark(st, ss, pg_id);
     RtFxAuditRec ar = {pg_id, RT_FX_AUDIT_ASYNC + 5, in->numel, (int32_t)in->dtype, 0, 0};
-    if (!rt_fx_audit_async(st, pg, L->stream, &ar, errcode, errbuf, errsz)) return false;
+    if (!rt_streams_lane_audit(st, ss, pg, &ar, errcode, errbuf, errsz)) return false;
     CUstream cstream = L->stream;
     size_t cbytes = (size_t)pl.cbytes;
+    if (cbytes > 0 || pl.use_direct) rt_streams_lane_mark(st, ss, pg_id);
     if (cbytes > 0) {
         CUresult cr = st->cu.cuMemcpyDtoDAsync_v2
             ? st->cu.cuMemcpyDtoDAsync_v2(out->dev_ptr + (size_t)pl.full_stride,

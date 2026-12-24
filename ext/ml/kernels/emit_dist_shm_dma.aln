@@ -9,7 +9,7 @@
   (import ptx_emit_cabi :as cg)
   (export emit-dist-shm-dma-ptx emit-dist-shm-dma-ptx-header)
 
-  ;; Emits 1-thread spin-wait, abort check, timeout watchdog, and nanosleep for wait_slot_free/wait_all_up.
+  ;; Emits 1-thread spin-wait, abort check (escalating nonzero hab to FAULT=1), timeout watchdog, and nanosleep.
   (def- stmts-dma-wait-spin ((flag-ptr-e any) (need-e any)) -> (list any)
     (list
       (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
@@ -22,6 +22,7 @@
               (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (u/vp "hab_p")))
               (cg/c-if (cg/c-cmp 'ne 'u32 (u/vu "hab") (u/lu 0))
                 (list
+                  (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
                   (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
                   (cg/c-return))
                 (list
