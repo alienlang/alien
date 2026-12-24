@@ -2,8 +2,9 @@
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
 ;;;
 ;;; A post-pass over the finished `.o` that `xa-obj-elf-emit` wrote (its fixed ten-section layout): it names and lines
-;;; the functions from the object's own symbols (`xfn_<fid>` code labels, `xen_<fid>` name strings, `xclo_lam_*`
-;;; closure labels), computes CFI from `.text`, and appends `.debug_abbrev`, `.debug_info`, `.debug_line`,
+;;; the functions from the object's own symbols (`xfn_<fid>` code labels, `xen_<fid>` name strings) and the pre-shake
+;;; `xa-dwo-cmod-extra` lambda-owner map (merged with any surviving `xclo_lam_*` symbols), computes CFI from `.text`,
+;;; and appends `.debug_abbrev`, `.debug_info`, `.debug_line`,
 ;;; `.debug_ranges`, `.debug_aranges` and `.debug_frame` with `.rela.debug_*` sections, so a linker places the debug
 ;;; info with the code. Section symbols for the debug sections are inserted after the `.text`/`.data`/`.bss` ones and
 ;;; the existing relocations are renumbered; local `xfn_*` symbols are renamed to their source names for profilers.
@@ -537,7 +538,19 @@
       (xa-dwo-shift-tbl-loop (cdr ks) tbl troots cum-pad
         (put out k (if (numberp v) (xa-obj-elf-gc-shift-off troots cum-pad v) v))))))
 
-;; Shift `-g` `extra` vector (`#(tbl dctx funs ftypes leaf-unw)`) when ELF64 `--function-sections` inserted NOP prefix pads.
+;; Build `-g` object-file `extra` vector `#(xdbg-tbl dctx funs ftypes leaf-unw lam-owners)` from `cmod`,
+;; carrying pre-shake `xcmdata` lambda-owner mappings so `-g` DWARF and `.symtab` keep `<owner>.lambda<idx>`
+;; names even after unreferenced `xclo_lam_*` closure records are shaken from `.data`.
+(def xa-dwo-cmod-extra (xdbg-tbl dctx cmod leaf-unw)
+  (let ((tt (xa-cmod-typtbl cmod)))
+    (vec xdbg-tbl dctx (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil) leaf-unw
+         (xa-dw-xcmdata-lam-owners (xa-cmod-xcmdata cmod) (map)))))
+
+;; Extract pre-shake lambda-owner map from `extra` slot 5 when present, else an empty map.
+(def xa-dwo-extra-lam-owners (extra)
+  (if (and (vecp extra) (fx> (vec-len extra) 5) (mapp (at extra 5))) (at extra 5) (map)))
+
+;; Shift `-g` `extra` vector (`#(tbl dctx funs ftypes leaf-unw lam-owners)`) when ELF64 `--function-sections` inserted NOP prefix pads.
 (def xa-dwo-shift-extra (extra shift-info)
   (if (or (null shift-info) (not (vecp extra)))
     extra
@@ -545,8 +558,9 @@
            (tbl0 (at extra 0))
            (tbl1 (if (mapp tbl0) (xa-dwo-shift-tbl-loop (map-keys tbl0) tbl0 troots cum-pad (map)) tbl0))
            (unw0 (if (fx> (vec-len extra) 4) (at extra 4) nil))
-           (unw1 (if (stringp unw0) (xa-be-leaf-md-shift-unw unw0 troots cum-pad) unw0)))
-      (vec tbl1 (at extra 1) (at extra 2) (at extra 3) unw1))))
+           (unw1 (if (stringp unw0) (xa-be-leaf-md-shift-unw unw0 troots cum-pad) unw0))
+           (lam0 (if (fx> (vec-len extra) 5) (at extra 5) nil)))
+      (vec tbl1 (at extra 1) (at extra 2) (at extra 3) unw1 lam0))))
 
 ;; Read signed 32-bit addend sign-extended in an ELF64 8-byte `r_addend` field, or `'oob` if outside signed 32-bit.
 (def- xa-dwo-rd-s32-in-s64 (b off)
@@ -598,7 +612,7 @@
          (snms (xa-dwo-sym-names syms nil))
          (usrcs (nth 1 dbg)) (rsrcs (nth 2 dbg)) (sc (xa-dw-scan-sources usrcs))
          (fidn (xa-dwo-funs-fid-names extra (xa-dwo-fid-names syms data rodata (map))))
-         (ctx (vec lmap fidn (xa-dw-lam-owners snms (map)) (at sc 0)
+         (ctx (vec lmap fidn (xa-dw-lam-owners snms (xa-dwo-extra-lam-owners extra)) (at sc 0)
                    (at sc 1) (xa-dw-scan-rt-sources-ex rsrcs 1 (map) a64 aos-p) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (if gc-p (cons (string-length text) vstarts) (string-length text)) ctx nil) (at sc 2)))
          (cf (xa-be-leaf-cfi-funcs (xa-dw-cfi-funcs fs 0 nil) (xa-be-leaf-extra-recs extra) nil))
@@ -2105,7 +2119,7 @@
            (usrcs (nth 1 dbg))
            (rsrcs (nth 2 dbg))
            (sc (xa-dw-scan-sources usrcs))
-           (ctx (vec lmap (xa-dwo-funs-fid-names extra (at bs 1)) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
+           (ctx (vec lmap (xa-dwo-funs-fid-names extra (at bs 1)) (xa-dw-lam-owners (at bs 2) (xa-dwo-extra-lam-owners extra)) (at sc 0) (at sc 1)
                      (xa-dw-scan-rt-sources rsrcs 1 (map) t) (fx+ (length rsrcs) 1)))
            (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (cons text-sz matoms) ctx nil) (at sc 2)))
            (fs-cfi (let ((ff (xa-dwo-m-filter-fs fs lmap-cfi nil)))

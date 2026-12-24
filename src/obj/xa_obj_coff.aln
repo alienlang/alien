@@ -642,7 +642,7 @@
       (xa-obj-coff-proc-dw-rels (cdr rels) sec-sz pm1 (xa-cl3 off sidx rtype acc)))))
 
 ;; Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
-;; and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+;; and optional `extra` (`#(xdbg-tbl dctx funs ftypes [leaf-unw lam-owners])` for locals, lines, inlined frames, structs and lambda owners).
 ;; Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 (def- xa-obj-coff-build-dwarf (text-s data-s ro-s locals globals dbg extra) (!fs-ro !try)
   (let* ((bs (xa-dwo-m-bundle-syms (append locals globals) data-s ro-s (map) (map) nil))
@@ -650,7 +650,7 @@
          (usrcs (nth 1 dbg))
          (rsrcs (nth 2 dbg))
          (sc (xa-dw-scan-sources usrcs))
-         (ctx (vec lmap (at bs 1) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
+         (ctx (vec lmap (at bs 1) (xa-dw-lam-owners (at bs 2) (xa-dwo-extra-lam-owners extra)) (at sc 0) (at sc 1)
                    (xa-dw-scan-rt-sources rsrcs 1 (map) nil) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (string-length text-s) ctx nil) (at sc 2)))
          (ufs (xa-dw-filter-user fs t nil))
