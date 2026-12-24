@@ -246,14 +246,14 @@
 
 ;; Consume the byte plan after the core attempt. Replace flags with the response wipe length even on core failure;
 ;; only a sync-open that actually ran can have produced plaintext. Preserve earlier errors before checking size,
-;; then a missing nonempty buffer. io[1..3] retain the JNI allocation error, oversize error, and status width.
-(def adm_jni_s_bytes_post ((rc i64) (ran i64) (n i64) (has_buf i64) (io (ptr i64 mut))) -> i64
+;; then a missing nonempty buffer. Inspect the pointer without reading its contents; io[1..4] stay intact.
+(def adm_jni_s_bytes_post ((rc i64) (ran i64) (n i64) (buf (ptr u8)) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (let ((wipe i64 (bit-and (ptr-load-i64 io 0) 64)))
     (ptr-put-i64! io 0 (if (and (!= ran 0) (!= wipe 0)) 4194304 0)))
   (if (!= rc 0) (return rc))
   (if (u> n 4194304) (return (ptr-load-i64 io 2)))
-  (return (if (and (!= n 0) (= has_buf 0)) (ptr-load-i64 io 1) 0)))
+  (return (if (and (!= n 0) (ptr-null? buf)) (ptr-load-i64 io 1) 0)))
 
 ;; Pure validators: mode 0=request bytes, 5=sh_create, 9=jstr, 11=rand. Mode 0 takes the array length `a` (0
 ;; for NULL) and the call plan `b`: a required request (plan bit 1) holds 1 B to 16 MiB, and optional open search defs
