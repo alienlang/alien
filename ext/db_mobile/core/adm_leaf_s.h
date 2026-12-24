@@ -33,8 +33,8 @@ int64_t adm_s_rd_bool_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos
 int64_t adm_s_rd_list_cnt(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
 int64_t adm_s_mv_skip_one(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
 int64_t adm_s_parse_create_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_open_select_hdr(const uint8_t *body_base, int64_t body_len, int64_t *out);
-int64_t adm_s_parse_open_select_seg(const uint8_t *body_base, int64_t body_len, int64_t pos, int64_t *out);
+int64_t adm_s_open_select_plan(const uint8_t *body, int64_t blen, int64_t gen, int64_t *out);
+int64_t adm_s_open_bind_reply(int64_t direct, int64_t st, int64_t rc);
 int64_t adm_s_parse_open_end_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
 int64_t adm_s_parse_rotate_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
 int64_t adm_s_parse_write_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
@@ -158,7 +158,8 @@ int64_t adm_s_slot_plan(int64_t phase, int64_t a, int64_t b, int64_t hint);
 int64_t adm_s_open_flow_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
 int64_t adm_s_sync_cap(int64_t pass, int64_t peer, int64_t raw);
 int64_t adm_s_core_op_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
-int64_t adm_s_open_select_parse_segs(const uint8_t *body_base, int64_t body_len, uint8_t *segs, int64_t slen, const int64_t *vals, int64_t *out); /* writes exact out[0..2] */
+int64_t adm_s_open_select_index(const uint8_t *body, int64_t blen, uint8_t *segs_base, int64_t segs_len,
+                                uint32_t *ht, const int64_t *vals, int64_t *out);
 int64_t adm_s_adrs_verify_step(int64_t mode, const uint8_t *p0, int64_t n0, const uint8_t *p1, int64_t n1, int64_t *io);
 int64_t adm_s_admn_seg_meta_and_seal(int64_t mode, const uint8_t *buf, int64_t blen, const uint8_t *name, int64_t nlen, int64_t *out);
 int64_t adm_s_admq_policy(int64_t prof, const uint8_t *buf, int64_t n, int64_t calc_crc, int64_t *out_op);
