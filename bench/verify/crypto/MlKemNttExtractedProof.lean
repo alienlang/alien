@@ -3,7 +3,7 @@
   `Compress_d` / `Decompress_d` of `lib/crypto_mlkem_ntt.aln` (FIPS 203 ML-KEM, `q = 3329`).
 
   `MlKemNttExtracted` is NOT hand-written: `alien --expand-macros` followed by `alien-lean --roots
-  montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d` produces it byte for byte, and both
+  mlkem-q,montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d` produces it byte for byte, and both
   `run_verify.aln --verify-acr-file` and `check-crypto-extraction.aln --check` regenerate it and reject any drift.
   The `mont-red` and `barrett-red` macros are expanded into the extracted bodies, so the same arithmetic is the
   one inlined by every NTT, inverse NTT and base-multiplication loop of the module. The theorems hold for EVERY
@@ -44,6 +44,11 @@ open MlKemProofs (Q fxWrap fxAdd fxSub fxMul fxShr fxShl fxAnd fxXor toU fromU f
 set_option linter.unusedSectionVars false
 set_option linter.unusedSimpArgs false
 variable [AValModel]
+
+/-- The exported accessor is independent of the literals in the arithmetic roots. Pin both views to FIPS 203. -/
+private theorem mlkem_q_eq : MlKemNttExtracted.crypto_mlkem_ntt_mlkem_q = AVal.int 3329 /\
+    crypto_mlkem_ntt_mlkem_q_typed = 3329 /\ crypto_mlkem_ntt_mlkem_q_typed = Q := by
+  exact And.intro rfl (And.intro rfl rfl)
 
 /-! ## Fixnum layer: the extracted 61-bit operations equal the hand model of `MlKemProofs` -/
 
@@ -139,7 +144,7 @@ theorem fqmul_eq (a b : Int) : crypto_mlkem_ntt_fqmul_typed a b = fxFqmul a b :=
 
 theorem barrett_reduce_eq (a : Int) : crypto_mlkem_ntt_barrett_reduce_typed a = fxBarrettRed a := by
   simp only [crypto_mlkem_ntt_barrett_reduce_typed, subInt_eq, addInt_eq, mulInt_eq]
-  rw [shrInt_eq _ _ (fxAdd_range _ _) (by decide)]
+  rw [shrInt_eq _ _ (fxAdd_range _ _) (by decide), mlkem_q_eq.2.1.symm, mlkem_q_eq.2.2]
   rfl
 
 theorem compress_d_eq (x : Int) (d : Nat) (hd : d < 64) :
@@ -147,7 +152,8 @@ theorem compress_d_eq (x : Int) (d : Nat) (hd : d < 64) :
   simp only [crypto_mlkem_ntt_compress_d_typed, subInt_eq, addInt_eq, mulInt_eq, andInt_eq]
   rw [shlInt_eq _ _ (by omega), shlInt_eq _ _ (by omega), Int.toNat_natCast,
     shrInt_eq _ _ (fxMul_range _ _) (by decide)]
-  rfl
+  -- Compare the rounding term structurally, without reducing the entire symbolic bitwise operation.
+  simp only [fxCompressD, MlKemProofs.COMPRESS_M, Int.reduceNatCast', show (40 : Int).toNat = 40 by rfl]
 
 theorem decompress_d_eq (y : Int) (d : Nat) (hd1 : 1 ≤ d) (hd : d < 64) :
     crypto_mlkem_ntt_decompress_d_typed y d = fxDecompressD y d := by
@@ -613,7 +619,8 @@ private theorem inverse_eq (f g : Poly) (e0 : Agrees f g) (hg : Bounded Q g) :
     intro j hj
     obtain ⟨_, _, _, _, _, _, _, _, lo, hi, _⟩ := b j hj
     exact ⟨lo, hi⟩
-  have b64 : Bounded (2 * Q) (MlKemProofs.invnttLayerUnred 64 (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g))) := by
+  have b64 : Bounded (2 * Q)
+      (MlKemProofs.invnttLayerUnred 64 (MlKemProofs.invnttPass2 (MlKemProofs.invnttPass1 g))) := by
     intro j hj
     obtain ⟨_, _, _, _, _, _, _, _, _, _, lo, hi, _⟩ := b j hj
     exact ⟨lo, hi⟩

@@ -38,7 +38,7 @@ open Poly1305Extracted
 open Poly1305Proofs (fxWrap fxAdd fxSub fxMul fxShr fxAnd fxOr fxXor toU fromU Limbs5 FxLimbs5 toFx limbsVal
   B P1305 MASK26 ClampedR LoopInv BlockBound ReachableDomain StandaloneDomain AllLtB polyStep fxPolyStep
   fxCarry2 carry2 fxSelectCanon selectCanonNat clampRLimbs fxClampRLimbs u32At ValidBytes16 le16Val
-  CLAMP_MASK128)
+  CLAMP_MASK128 CLAMP_R0 CLAMP_R1 CLAMP_R2 CLAMP_R3 CLAMP_R4)
 
 /-! ## The extracted fixnum operations are the hand model's fixnum operations on fixnums -/
 
@@ -226,8 +226,8 @@ theorem clampE_fx (key : List Nat) (hv : ValidBytes16 key) : clampE key = fxClam
       (hv _ (by omega))) (by decide))
   unfold clampE poly1305_clamp_limb_typed fxClampRLimbs
   simp only [and_br, shr2 _ (hu 3 (by decide)), shr4 _ (hu 6 (by decide)), shr6 _ (hu 9 (by decide)),
-    shr8 _ (hu 12 (by decide)), wv, dite_true, dite_false, Int.reduceEq]
-  rfl
+    shr8 _ (hu 12 (by decide)), wv, dite_true, dite_false, Int.reduceEq,
+    CLAMP_R0, CLAMP_R1, CLAMP_R2, CLAMP_R3, CLAMP_R4, Int.reduceNatCast']
 
 /-- RFC 8439 2.5: the extracted limbs are the clamped `r` (each limb within its mask, so `r < 2^124` and
   every later product stays below 2^58), their value is the 128-bit little-endian key with the RFC mask
