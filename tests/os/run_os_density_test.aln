@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_density_test.aln -- End-to-end hardening and functional test suite for AlienOS K4 density KVM.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_density_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
+(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
 (import os_test_check :only (check-rc77-loop run-bad-cli))
@@ -135,21 +135,6 @@
                        (stale-files-p dir names nil) (null (sys-lstat dangling)))))
          (report ok "kvm_build.aln stale-artifact cleanup (regular files + dangling symlink + blocker)"
                  (if ok "failed closed with zero surviving stale files" (s/trim (at r 2)))))))))
-
-;; Compile and run the pure host-side K4 policy unit test suite (IO policy, payload overflow, CLI parsers).
-(def- check-policy-unit ((work str)) -> sym (!fs-ro !exec !io)
-  (let ((gcc (sh/which "gcc")))
-    (if (null gcc) (skip "K4 host policy unit tests (kvm_policy_test.c)" "gcc not found")
-      (let* ((bin (cat work "/kvm_policy_test"))
-             (b (sh/exec-timeout 60 nil
-                  (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-I" "bench/alien_os/density"
-                        "bench/alien_os/density/kvm_policy_test.c" "-o" bin) nil)))
-        (if (not (fx= (at b 0) 0))
-          (report nil "K4 host policy unit tests (kvm_policy_test.c)" (cat "build failed: " (at b 2)))
-          (let ((r (sh/exec-timeout 20 nil (list bin) nil)))
-            (report (and (fx= (at r 0) 0) (s/contains (at r 1) "K4-POLICY-UNIT PASS"))
-                    "K4 host policy unit tests (kvm_policy_test.c)"
-                    (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2))))))))))
 
 ;; Emit, compile, and run the Typed Alien-S C ABI negative security test against the emitted K4 leaves.
 (def- check-leaves-c-abi ((work str)) -> sym (!fs-ro !exec !io)
@@ -439,7 +424,7 @@
                      (check-direct-mir work)
                      (list (check-mir-gate work b-out)
                            (check-stale-cleanup work)
-                           (check-policy-unit work)
+                           (check-policy-unit work "K4")
                            (check-leaves-c-abi work)
                            (check-malformed-elfs work)
                            (check-cli-args work))

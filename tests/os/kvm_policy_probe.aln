@@ -1,0 +1,146 @@
+;;; Strict native test of the production K1, K3 and K4 header-only host policies. The suite links
+;;; the common entry points to the selected VMM's actual helpers, not a model of their decisions.
+
+(extern-c allowed "probe_allowed" ((port u32) (dir u32) (size u32) (count u32)) -> i32)
+(extern-c run-size "probe_size" () -> u64)
+(extern-c payload "probe_payload" ((run c-ptr) (limit u64) (off u64) (size u32) (count u32)) -> i32)
+(extern-c path-valid "probe_path" ((path c-str)) -> i32)
+(extern-c null-path "probe_null_path" ((path c-ptr)) -> i32)
+(extern-c parse-num "probe_parse" ((text c-str) (lo u64) (hi u64) (out c-ptr)) -> i32)
+(extern-c null-num "probe_null_parse" ((text c-ptr) (lo u64) (hi u64) (out c-ptr)) -> i32)
+(extern-c classify "probe_class" ((port u32) (dir u32) (size u32) (count u32)) -> i32)
+(extern-c reason "probe_reason" ((cls i32)) -> c-ptr)
+(extern-c page-floor "probe_floor" ((a u64)) -> u64)
+(extern-c page-ceil "probe_ceil" ((a u64)) -> u64)
+(extern-c digest "probe_hash" ((text c-str) (n u64)) -> u64)
+(extern-c matches "probe_matches" ((layout c-ptr) (expected c-ptr)) -> i32)
+
+;; Exact integers keep unsigned offsets and overflow controls intact beyond the fixnum range.
+(def- umax () -> int 18446744073709551615)
+
+;; Check both the boolean rule and K1's ordered rejection class: port, then direction, then shape.
+(def- io-case ((k1 bool) (p i64) (d i64) (sz i64) (n i64) (cls i64)) -> bool (!ffi !io)
+  (or (and (= (allowed p d sz n) (if (fx= cls 0) 1 0)) (or (not k1) (= (classify p d sz n) cls)))
+      (progn (print-err (cat "I/O port/dir/width/count: " (str (list p d sz n)))) nil)))
+
+;; Cover every port, adjacent boundaries included, with both valid and invalid transfer shapes.
+(def- ports ((k1 bool) (port i64) (i i64)) -> bool (!ffi !io)
+  (or (fx= i 65536)
+      (and (io-case k1 i 1 1 1 (if (fx= i port) 0 1)) (io-case k1 i 0 4 7 (if (fx= i port) 2 1))
+           (ports k1 port (fx+ i 1)))))
+
+;; Direction and width are independent byte fields; include all encodings, not just IN and OUT.
+(def- shapes ((k1 bool) (p i64) (i i64)) -> bool (!ffi !io)
+  (or (fx= i 256)
+      (and (io-case k1 p i 1 1 (if (fx= i 1) 0 2)) (io-case k1 p 1 i 1 (if (fx= i 1) 0 3))
+           (shapes k1 p (fx+ i 1)))))
+
+;; Keep string I/O, mixed errors and the public K1 diagnostics pinned independently.
+(def- io-policy ((k1 bool) (p i64)) -> bool (!ffi !io)
+  (and (ports k1 p 0) (shapes k1 p 0) (io-case k1 1540 1 2 1 1) (io-case k1 p 0 2 3 2)
+       (io-case k1 p 1 1 0 3) (io-case k1 p 1 1 2 3) (io-case k1 p 1 1 16 3) (io-case k1 p 1 1 4294967295 3)
+       (or (not k1)
+           (and (equal (ffi-read-cstr (reason 1) 80) "access to an unmodeled I/O port")
+                (equal (ffi-read-cstr (reason 2) 80) "disallowed I/O port direction")
+                (equal (ffi-read-cstr (reason 3) 80) "disallowed I/O access width or count")))))
+
+;; Exercise exact ends, missing/short maps, offset wrap, zero dimensions and products above UINT32_MAX.
+(def- bounds ((r int) (n int)) -> bool !ffi
+  (let ((end (+ n 64)) (big (+ n 4096)))
+    (and (= (payload r (+ n 1) n 1 1) 1) (= (payload r big n 1 1) 1) (= (payload 0 big n 1 1) 0)
+         (= (payload r n n 1 1) 0) (= (payload r (- n 1) n 1 1) 0) (= (payload r 0 n 1 1) 0)
+         (= (payload r end (+ n 63) 1 1) 1) (= (payload r end end 1 1) 0)
+         (= (payload r end (- n 1) 1 1) 0) (= (payload r end 0 1 1) 0)
+         (= (payload r end (umax) 1 1) 0) (= (payload r end (- (umax) 1) 1 1) 0)
+         (= (payload r end n 0 1) 0) (= (payload r end n 1 0) 0)
+         (= (payload r end n 4 16) 1) (= (payload r (+ n 63) n 4 16) 0)
+         (= (payload r big n 4 4294967295) 0) (= (payload r big n 255 4294967295) 0)
+         (= (payload r big n 2 2147483648) 0))))
+
+;; K1 forbids every leading dash. K3 and K4 forbid only long options.
+(def- paths ((k1 bool)) -> bool !ffi
+  (and (= (path-valid "aos.elf") 1) (= (path-valid "kvm_guest.elf") 1) (= (path-valid "/dev/kvm") 1)
+       (= (path-valid "./kvm_os_bench") 1) (= (null-path 0) 0) (= (path-valid "") 0)
+       (= (path-valid "-") (if k1 0 1)) (= (path-valid "-x") (if k1 0 1))
+       (= (path-valid "--") 0) (= (path-valid "--kernel") 0)))
+
+;; A rejected parse must leave the destination untouched, even on overflow after a long valid prefix.
+(def- number ((out int) (text str) (lo int) (hi int) (want int)) -> bool (!ffi !io)
+  (ffi-write-u64 out 0 7)
+  (or (and (= (parse-num text lo hi out) (if (< want 0) 0 1))
+           (= (ffi-read-u64 out 0) (if (< want 0) 7 want)))
+      (progn (print-err (cat "decimal input: [" text "]")) nil)))
+
+;; Include unsigned extrema, reversed ranges, null pointers, invalid syntax and both inclusive endpoints.
+(def- numbers ((out int)) -> bool (!ffi !io)
+  (and (number out "0" 0 3 0) (number out "3" 0 3 3) (number out "3600" 1 3600 3600)
+       (number out "1000" 1000 50000000 1000) (number out "50000000" 1000 50000000 50000000)
+       (number out "18446744073709551615" 0 (umax) (umax)) (number out "18446744073709551616" 0 (umax) -1)
+       (number out "99999999999999999999999" 0 (umax) -1) (number out "" 0 3 -1)
+       (= (null-num 0 0 3 out) 0) (= (ffi-read-u64 out 0) 7) (= (parse-num "1" 0 3 0) 0)
+       (number out "1" 3 0 -1) (number out " 1" 0 3 -1) (number out "1 " 0 3 -1)
+       (number out "+1" 0 3 -1) (number out "-1" 0 3 -1) (number out "1x" 0 3 -1)
+       (number out "/" 0 (umax) -1) (number out "1:" 0 (umax) -1)
+       (number out "0x10" 0 100 -1) (number out "4" 0 3 -1) (number out "0" 1 3600 -1)
+       (number out "999" 1000 50000000 -1) (number out "50000001" 1000 50000000 -1)))
+
+;; Ceiling saturates rather than wrapping past the last page.
+(def- pages () -> bool !ffi
+  (let ((last (- (umax) 4095)))
+    (and (= (page-floor 0) 0) (= (page-floor 4095) 0) (= (page-floor 4096) 4096)
+         (= (page-floor 4235372) 4235264) (= (page-floor (umax)) last)
+         (= (page-ceil 0) 0) (= (page-ceil 1) 4096) (= (page-ceil 4096) 4096)
+         (= (page-ceil 4235373) 4239360) (= (page-ceil last) last)
+         (= (page-ceil (+ last 1)) (umax)) (= (page-ceil (umax)) (umax)))))
+
+;; Flip each of the twelve serialized words in turn, always comparing to the pristine record.
+(def- mutants ((actual int) (expected int) (i i64)) -> bool (!ffi !io)
+  (if (fx= i 12) t
+    (let* ((off (fx* i 8)) (low (ffi-read-u8 expected off)))
+      (ffi-write-u8 actual off (if (fx= i 9) 19 (fxxor low 1)))
+      (let ((ok (= (matches actual expected) 0)))
+        (ffi-write-u8 actual off low)
+        (if ok (mutants actual expected (fx+ i 1))
+          (progn (print-err (cat "accepted layout mutation at word " (str i))) nil))))))
+
+;; K3's on-disk layout is exactly 12 little-endian u64 words. Pin the FNV vector and every field.
+(def- layout ((p int)) -> bool (!ffi !io)
+  (let* ((h (digest "Hello, AlienOS K3!" 18)) (copy (ffi-ptr-add p 96)))
+    (ffi-write-u64 p 0 5418758620211795284) ;; K3LAYOUT
+    (ffi-write-u64 p 8 1)
+    (ffi-write-u64 p 16 4194496)
+    (ffi-write-u64 p 24 4194304)
+    (ffi-write-u64 p 32 7051)
+    (ffi-write-u64 p 40 4202496)
+    (ffi-write-u64 p 48 4202496)
+    (ffi-write-u64 p 56 8192)
+    (ffi-write-u64 p 64 7039)
+    (ffi-write-u64 p 72 20)
+    (ffi-write-u64 p 80 h)
+    (ffi-write-u64 p 88 h)
+    (ffi-write-u8 p 88 (fxxor (ffi-read-u8 p 80) 85))
+    (ffi-copy-at copy 0 p 0 96)
+    (and (= h 4268009621150056365) (= (matches copy p) 1) (= (matches 0 p) 0) (mutants copy p 0))))
+
+;; Allocate enough for the host kernel header or the two layout records, reused between checks.
+(def- run-suite ((id str) (p int) (n int)) -> i64 (!ffi !io)
+  (let ((k1 (equal id "K1")) (k3 (equal id "K3")))
+    (cond
+      ((not (or k1 k3 (equal id "K4"))) 2)
+      ((not (io-policy k1 (if k3 244 233))) (print-err "I/O policy") 1)
+      ((not (bounds p n)) (print-err "kvm_run payload bounds") 1)
+      ((not (paths k1)) (print-err "path policy") 1)
+      ((not (numbers p)) (print-err "decimal parser") 1)
+      ((and k1 (not (pages))) (print-err "page rounding") 1)
+      ((and k3 (not (layout p))) (print-err "layout or digest") 1)
+      (t (print (cat id "-POLICY-UNIT PASS ports=65536")) 0))))
+
+;; Never rely on assertions that a release build could remove.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (let ((args (cdr (sys-argv))) (n (run-size)))
+    (if (not (and (fx= (length args) 1) (fixnump n) (>= n 192))) 2
+      (let ((p (ffi-alloc-buf n)))
+        (if (= p 0) 1
+          (progn
+            (ffi-memset p 0 n)
+            (let ((rc (run-suite (car args) p n))) (ffi-free-buf p n) rc)))))))

@@ -1,0 +1,76 @@
+;;; Native K1 probe linked against the emitted aos.S with -rdynamic. Resolve the actual linked symbols,
+;;; not just the wrapper text. The suite runs the trapping store separately and requires exit 99.
+
+(extern-c lookup "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c mix "os_ipra_mix" ((x i64) (y i64)) -> i64)
+(extern-c null-call "sys_null" ((x i64) (y i64) (p c-ptr) (n i64) (q c-ptr) (m i64)) -> i64)
+(extern-c alloc-call "sys_frame_alloc" ((x i64) (y i64) (p c-ptr) (n i64) (q c-ptr) (m i64)) -> i64)
+(extern-c map-call "sys_pte_map" ((x i64) (y i64) (p c-ptr) (n i64) (q c-ptr) (m i64)) -> i64)
+(extern-c alloc-frame "phys_alloc_frame" ((p c-ptr) (n i64)) -> i64)
+(extern-c free-frame "phys_free_frame" ((p c-ptr) (n i64) (frame i64)) -> i64)
+(extern-c mint "cap_mint" ((p c-ptr) (n i64) (q c-ptr) (m i64) (slot u64) (rights u64)) -> i64)
+(extern-c check "cap_check" ((p c-ptr) (n i64) (q c-ptr) (m i64) (slot i64) (rights u64)) -> i64)
+(extern-c push-item "ipc_ring_push" ((p c-ptr) (n i64) (item i64) (x u64) (y u64) (z u64)) -> i64)
+(extern-c pop-item "ipc_ring_pop" ((p c-ptr) (n i64)) -> i64)
+
+;; Independent expected order, including the handlers not invoked by the host.
+(def- exports () -> (list str)
+  (list "os_alu_check" "pte_encode" "pte_phys" "pte_check" "phys_alloc_frame" "phys_free_frame"
+        "obj_get_epoch" "obj_init" "obj_revoke_all" "cap_mint" "cap_check" "cap_derive" "cap_revoke_slot"
+        "ipc_ring_push" "ipc_ring_pop" "os_ipra_mix" "os_slot_reject_check" "os_slot_bounds_check"
+        "os_kernel_e2e" "sys_null" "sys_cap_check" "sys_frame_alloc" "sys_frame_free" "sys_pte_map"
+        "sys_ipc_send" "sys_ipc_recv" "sys_cap_mint" "sys_cap_revoke"))
+
+;; The linker can rebase the blob, but every symbol must have the same address minus file offset.
+(def- map-ok ((names (list str)) (text str) (pos i64) (bias int) (prev int)) -> bool !ffi
+  (if (null names) (fx= pos (len text))
+    (let* ((name (car names)) (i (fx+ pos (fx+ (len name) 1))) (end (bytes-find-byte text pos 10))
+           (addr (lookup 0 name)))
+      (and (fx> end i) (fx<= (fx- end i) 18) (> addr 0)
+           (let ((off (int (sub text i end))))
+             (and (> off prev) (equal (sub text pos end) (cat name " " (str off)))
+                  (or (< prev 0) (= (- addr off) bias))
+                  (map-ok (cdr names) text (fx+ end 1) (- addr off) off)))))))
+
+;; Exercise the checked short bitmap, the exact next free bit and both release outcomes.
+(def- frames ((p int)) -> bool !ffi
+  (ffi-write-i64 p 0 -1)
+  (ffi-write-u64 p 8 31)
+  (and (= (alloc-frame p 7) -1) (= (alloc-frame p 16) 69) (= (ffi-read-u64 p 8) 63)
+       (= (free-frame p 16 69) 0) (= (ffi-read-u64 p 8) 31) (= (free-frame p 16 128) -1)
+       (= (alloc-call 0 0 p 16 0 0) 69)))
+
+;; Use nonoverlapping object, capability and ring slices in the same clean allocation.
+(def- ipc-and-caps ((p int)) -> bool !ffi
+  (let ((caps (ffi-ptr-add p 16)) (ring (ffi-ptr-add p 144)))
+    (ffi-memset p 0 208)
+    (ffi-write-u8 p 0 1)
+    (ffi-write-u8 ring 8 3)
+    (and (= (mint caps 128 p 16 0 3) 0) (= (check caps 128 p 16 0 3) 1) (= (check caps 128 p 16 0 4) 0)
+         (= (push-item ring 64 501 1 2 64) 0) (= (pop-item ring 64) 501) (= (pop-item ring 64) -1))))
+
+;; Catch only the read so an inaccessible map is distinct from a linked export mismatch.
+(def- check-map ((path str)) -> bool (!fs-ro !try !ffi !io)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (print-err (cat "K1 cannot read export map: " path)) nil)
+      ((map-ok (exports) (at r 1) 0 0 -1) t)
+      (t (print-err "K1 export map mismatch") nil))))
+
+;; The hosted Alien runtime already supplies the thread state for direct calls to the exported leaves.
+(def- probe ((arg str) (p int)) -> i64 (!ffi !io !fs-ro !try)
+  (cond
+    ((equal arg "--trap") (ffi-memset p 0 8) (map-call 5 5 p 8 0 0) (print-err "checked store returned") 1)
+    ((not (check-map arg)) 1)
+    ((not (and (= (mix 8192 12288) 114701) (= (null-call 0 0 0 0 0 0) 0))) (print-err "K1 mix/null") 1)
+    ((not (frames p)) (print-err "K1 frame allocation/release") 1)
+    ((not (ipc-and-caps p)) (print-err "K1 capability or IPC ring") 1)
+    (t (print "K1-AOS-LINK PASS exports=28/28 map=ok leaf_calls=ok") 0)))
+
+;; Only the explicit trap mode may terminate before returning to this caller.
+(def xa-cli-main () -> i64 (!ffi !io !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (length args) 1)) 2
+      (let ((p (ffi-alloc-buf 208)))
+        (if (= p 0) 1
+          (let ((rc (probe (car args) p))) (ffi-free-buf p 208) rc))))))

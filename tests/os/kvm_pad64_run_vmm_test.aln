@@ -276,6 +276,10 @@
       "    (rvt-chk (equal (read-file sentinel) \"done\") \"2 MiB producer finished writing before exit\")"
       "    t))"
       ""
+      ";; Start each producer with the same empty sample accumulator as the benchmark."
+      "(def- rvt-run ((args (list str))) -> samples/Parsed (!fs-ro !exec !try)"
+      "  (run-vmm args (samples/make-parsed (map) nil nil (map))))"
+      ""
       ";; Runs `n` (> 64) mixed normal, non-zero, and early-abort cycles to rule out rt_proc_tab slot or fd leaks."
       "(def- rvt-slot-loop ((prod str) (work str) (i i64) (n i64)) -> bool (!fs-ro !exec !try)"
       "  (if (>= i n)"
@@ -283,10 +287,10 @@
       "    (let ((m (mod i 3)))"
       "      (cond"
       "        ((fx= m 0)"
-      "         (let ((p (run-vmm (list prod \"ok\") (make-parsed (map) nil nil (map)))))"
-      "           (rvt-chk (equal (get-or (Parsed-meta p) \"tsc_khz\" \"\") \"2400000\") \"slot ok parse\")))"
+      "         (let ((p (rvt-run (list prod \"ok\"))))"
+      "           (rvt-chk (equal (get-or (samples/parsed-meta p) \"tsc_khz\" \"\") \"2400000\") \"slot ok parse\")))"
       "        ((fx= m 1)"
-      "         (let ((e (xa-try (lambda () (run-vmm (list prod \"fast-err\") (make-parsed (map) nil nil (map)))))))"
+      "         (let ((e (xa-try (lambda () (rvt-run (list prod \"fast-err\"))))))"
       "           (rvt-chk (and (eq (at e 0) 'err) (rvt-has-p (at e 1) \"exited 3\")) \"slot fast-err\")))"
       "        (t"
       "         (let* ((timeout (or (sh/sys-which \"timeout\") (error \"timeout not found\")))"
@@ -305,11 +309,11 @@
       "         (s-ok (cat work \"/sent_ok.txt\"))"
       "         (s-big (cat work \"/sent_big.txt\"))"
       "         (s-mb (cat work \"/sent_mb.txt\"))"
-      "         (p-ok (run-vmm (list prod \"ok\" s-ok) (make-parsed (map) nil nil (map))))"
-      "         (e-fail (xa-try (lambda () (run-vmm (list prod \"fail-partial\") (make-parsed (map) nil nil (map))))))"
-      "         (e-big (xa-try (lambda () (run-vmm (list prod \"big-line\" s-big) (make-parsed (map) nil nil (map)))))))"
-      "    (rvt-chk (equal (get-or (Parsed-meta p-ok) \"tsc_khz\" \"\") \"2400000\") \"ok meta parsed\")"
-      "    (rvt-chk (= (length (Parsed-keys p-ok)) 1) \"ok sample parsed\")"
+      "         (p-ok (rvt-run (list prod \"ok\" s-ok)))"
+      "         (e-fail (xa-try (lambda () (rvt-run (list prod \"fail-partial\")))))"
+      "         (e-big (xa-try (lambda () (rvt-run (list prod \"big-line\" s-big))))))"
+      "    (rvt-chk (equal (get-or (samples/parsed-meta p-ok) \"tsc_khz\" \"\") \"2400000\") \"ok meta parsed\")"
+      "    (rvt-chk (= (length (samples/parsed-keys p-ok)) 1) \"ok sample parsed\")"
       "    (rvt-chk (equal (read-file s-ok) \"done\") \"ok sentinel\")"
       "    (rvt-chk (and (eq (at e-fail 0) 'err) (rvt-has-p (at e-fail 1) \"exited 7\")) \"non-zero exit rejected without parsing partial stdout\")"
       "    (rvt-chk (and (eq (at e-big 0) 'err) (rvt-has-p (at e-big 1) \"KVM multi-domain output:\") (rvt-has-p (at e-big 1) \"16 MiB\")) \"17 MiB line overflow caught\")"
@@ -393,8 +397,10 @@
          (adapted (cat (adapt-run-kvm-md-src (read-file "bench/alien_os/run_kvm_md_bench.aln"))
                        "\n" (run-vmm-test-payload) "\n"))
          (_ (write-file drv-src adapted))
+         ;; Moving the driver into scratch removes its implicit sibling search path for os_kvm_samples.
          (dbr (sh/exec-timeout 300 nil
-                (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" drv-src "--out-elf" drv-bin) ""))
+                (list "./build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "bench/alien_os"
+                      "--file" drv-src "--out-elf" drv-bin) ""))
          (_ (check (fx= (at dbr 0) 0) (cat "compile run_vmm_drv: " (at dbr 1) (at dbr 2))))
          (rr (sh/exec-timeout 180 nil (list drv-bin prod-bin work) "")))
     (check (fx= (at rr 0) 0) (cat "run_vmm_drv failed: stdout=" (at rr 1) " stderr=" (at rr 2)))

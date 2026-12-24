@@ -3,7 +3,7 @@
 (module os_kvm_test_helpers
   (export report skip skip-host tally line-with field ifield u16-le u32-le u64-le
           patch-bytes patch-all find-phdr kvm-available-p host-cpu-flag-p stale-files-p
-          parse-cli-args apply-elf-patches)
+          parse-cli-args apply-elf-patches check-policy-unit compile-probe)
   (import sh :as sh)
   (import str :as s)
 
@@ -88,6 +88,53 @@
         (if (fx= (u32-le buf off) tag)
           (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
           (find-phdr buf phoff (fx+ i 1) n tag want)))))
+
+  ;; Compile the native FFI probes separately so the policy and link tests always run under strict typing and IR checks.
+  (def compile-probe ((name str) (obj str)) -> bool (!fs-ro !exec !io)
+    (let ((r (sh/exec-timeout 90 nil (list "./build/alien" "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib"
+                                         "--file" (cat "tests/os/" name ".aln") "--out-obj" obj) nil)))
+      (or (fx= (at r 0) 0) (progn (print-err (cat (at r 1) (at r 2))) nil))))
+
+  ;; Expose only the header-local functions and Linux struct layout at the FFI boundary. No test cases or
+  ;; expected decisions live here. Narrow port/byte arguments in C since extern-c takes 32-bit words.
+  (def- policy-abi ((id str)) -> str
+    (let ((prefix (cond ((equal id "K1") "k1") ((equal id "K3") "kmd") (t "k4"))))
+      (cat "#ifdef NDEBUG\n#error policy probe must not be built with NDEBUG\n#endif\n"
+           "#include \"kvm/kvm_policy.h\"\n#include \"kvm_md/kvm_md_policy.h\"\n#include \"density/kvm_policy.h\"\n"
+           "#define BIND(sym,fn) extern __typeof__(fn) probe_##sym __attribute__((alias(#fn)));\n"
+           "BIND(path," prefix "_path_arg_valid) BIND(null_path," prefix "_path_arg_valid)\n"
+           "BIND(parse," prefix "_parse_u64_range) BIND(null_parse," prefix "_parse_u64_range)\n"
+           "BIND(reason,k1_io_reason) BIND(floor,k1_page_floor) BIND(ceil,k1_page_ceil) BIND(hash,kmd_fnv1a64)\n"
+           "int probe_class(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_classify(p,d,s,n);}\n"
+           "int probe_allowed(unsigned p,unsigned d,unsigned s,unsigned n){return " prefix "_io_allowed(p,d,s,n);}\n"
+           "size_t probe_size(void){return sizeof(struct kvm_run);}\n"
+           "int probe_payload(struct kvm_run *r,size_t len,uint64_t off,unsigned s,unsigned n){\n"
+           "  if(r){r->io.data_offset=off; r->io.size=s; r->io.count=n;}\n"
+           "  return " prefix "_io_payload_valid(r,len);\n}\n"
+           "int probe_matches(const struct kmd_aos_layout *l,const struct kmd_aos_layout *e){\n"
+           "  return kmd_layout_matches(l,e->entry,e->rx_lo,e->rx_filesz,e->rx_pg_hi,e->rw_lo,\n"
+           "                            e->file_size,e->trap_off,e->elf_hash,e->offsets_hash);\n}\n")))
+
+  ;; Require the specific NDEBUG rejection, a working normal link, and the selected profile's exact success line.
+  (def check-policy-unit ((work str) (id str)) -> sym (!fs-ro !exec !io)
+    (let* ((name (cat id " host policy and NDEBUG guard")) (gcc (sh/which "gcc"))
+           (obj (cat work "/policy.o")) (bin (cat work "/policy-test")))
+      (cond
+        ((null gcc) (skip name "gcc not found"))
+        ((not (compile-probe "kvm_policy_probe" obj)) (report nil name "probe compilation failed"))
+        (t
+         (let* ((abi (policy-abi id))
+                (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os" "-x" "c" "-"))
+                (nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-fsyntax-only")) abi))
+                (b (sh/exec-timeout 60 nil (append flags (list "-x" "none" obj "-lm" "-ldl" "-lpthread" "-o" bin)) abi)))
+           (cond
+             ((not (and (fx= (at nd 0) 1) (s/contains (at nd 2) "policy probe must not be built with NDEBUG")))
+              (report nil name (cat "missing NDEBUG rejection: " (at nd 2))))
+             ((not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2))))
+             (t
+              (let ((r (sh/exec-timeout 20 nil (list bin id) nil)))
+                (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat id "-POLICY-UNIT PASS ports=65536")))
+                        name (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2)))))))))))))
 
   ;; Check whether /dev/kvm exists and can be opened read-write on this host.
   (def kvm-available-p () -> bool (!fs-ro !exec)
